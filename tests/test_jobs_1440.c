@@ -19,8 +19,14 @@
  *   finished ... and nobody else: a creator that ended, a program that broke away, one of a job that lives on
  *   member   QueryInformationJobObject(NULL): the job of the caller
  *   used     what the members of a job used: times, page faults, bytes read, memory
- *   named    a named job in two processes is one job. Red until MULTI-4 (members and limits are each process's own), so it has
- *            no entry in run_tests.sh yet */
+ *   named    a job that two processes hold, by its name, by inheritance or DuplicateHandle, is one job: members, limits, TerminateJobObject
+ *   elsewhere what the second process does with it: puts itself and others in, associates a port; the creator closes first; KILL_ON_JOB_CLOSE
+ *            taken back by one and set again by the other (Windows 11 26100: q1440.second.clears_the_flag.first_holder_sets_it_again)
+ *            ... or by the creator for good: nobody ends. together: both close at once (hook). reused: a process number that means another program (hook)
+ *   after    maker ends while second holds job/port (JBW-1/2/3, JOBS-2) + review regressions: SetInfo after maker exit, grandchild inheritance,
+ *            IOJ-4 post-maker-exit, closed nested ancestor self-lifeline, nested JOB_LIST CreateProcess, close-race Query, Create/Open race
+ *   lives    the last handle of a job is closed, a member runs: it is in the job, its children too, the limits count, no message comes (Windows 11
+ *            26100: sweep448, RUN29-ANSWERS.md KB 2); the same for the creator as a member, and while another process has a handle */
 #define COBJMACROS
 #include <windows.h>
 #include <shellapi.h>
@@ -617,9 +623,10 @@ static void used(const char *tn, const char *exe, int deep)
 }
 
 /* ---- named ---- */
-static int named_other(const char *name, HANDLE done)
+static int named_other(const char *name, HANDLE done, HANDLE map, HANDLE ready)
 {
-    HANDLE job = OpenJobObjectA(JOB_OBJECT_ALL_ACCESS, FALSE, name);
+    if (*name == '=' && WaitForSingleObject(ready, 5000)) return 20;
+    HANDLE job = *name == '=' ? (HANDLE)(UINT_PTR)view(map)->job : OpenJobObjectA(JOB_OBJECT_ALL_ACCESS, FALSE, name);
     if (!job) return 21;
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION a;
     if (!QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &a, sizeof a, NULL)) return 22;
@@ -638,15 +645,21 @@ static int named_other(const char *name, HANDLE done)
     SetEvent(done);
     return 0x77;
 }
-static void named(const char *tn, const char *exe)
+static void named(const char *tn, const char *exe, char how)   /* how: n by its name, i inherited, d duplicated */
 {
-    HANDLE go = event(), done = event();
-    HANDLE job = CreateJobObjectA(NULL, "tt-jobs-1440"), t = start(self, "target %u w", val(go));
+    HANDLE go = event(), done = event(), ready = event(), dup = NULL;
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, how == 'i' };
+    HANDLE job = CreateJobObjectA(&sa, how == 'n' ? "tt-jobs-1440" : NULL), t = start(self, "target %u w", val(go));
     CHECK(job && AssignProcessToJobObject(job, t), "%lu", GetLastError());
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION li = { 0 };
     li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_ACTIVE_PROCESS; li.BasicLimitInformation.ActiveProcessLimit = 7;   /* (after the assignment) */
     CHECK(SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li), "%lu", GetLastError());
-    HANDLE o = start(exe, "named-other tt-jobs-1440 %u", val(done));
+    HANDLE o = start(exe, "named-other %s %u %u %u", how == 'n' ? "tt-jobs-1440" : "=", val(done), val(map_h), val(ready));
+    if (how == 'd') CHECK(DuplicateHandle(GetCurrentProcess(), job, o, &dup, 0, FALSE, DUPLICATE_SAME_ACCESS), "%s: %lu", tn, GetLastError());
+    HANDLE back = NULL;   /* and from there to here again */
+    if (how == 'd') CHECK(DuplicateHandle(o, dup, GetCurrentProcess(), &back, 0, FALSE, DUPLICATE_SAME_ACCESS), "%s: %lu", tn, GetLastError());
+    sh->job = val(how == 'd' ? dup : job);
+    SetEvent(ready);
     DWORD c = ended(o);
     CHECK(c == 0x77, "%s: the other process stopped at %lx", tn, c);
     if (c == 0x77) {
@@ -655,10 +668,486 @@ static void named(const char *tn, const char *exe)
         CHECK(tc == 0x61, "%s: exit code %lx, not 61", tn, tc);
         CHECK(QueryInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li, NULL) && li.BasicLimitInformation.ActiveProcessLimit == 9,
               "%s: the limit the other process set reads %lu", tn, li.BasicLimitInformation.ActiveProcessLimit);
+        if (back) CHECK(QueryInformationJobObject(back, JobObjectExtendedLimitInformation, &li, sizeof li, NULL) && li.BasicLimitInformation.ActiveProcessLimit == 9,
+                        "%s: by the handle that came back %lu", tn, li.BasicLimitInformation.ActiveProcessLimit);
     }
     TerminateProcess(t, 0);
     WaitForSingleObject(t, 2000);
-    CloseHandle(t); CloseHandle(o); CloseHandle(job); CloseHandle(go); CloseHandle(done);
+    CloseHandle(t); CloseHandle(o); CloseHandle(job); CloseHandle(go); CloseHandle(done); CloseHandle(ready); if (back) CloseHandle(back);
+}
+
+/* ---- elsewhere ---- */
+static BOOL kill_flag(HANDLE job, BOOL on)
+{
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION li = { 0 };
+    li.BasicLimitInformation.LimitFlags = on ? JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE : 0;
+    return SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li);
+}
+static DWORD active(HANDLE job) { JOBOBJECT_BASIC_ACCOUNTING_INFORMATION a; return QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &a, sizeof a, NULL) ? a.ActiveProcesses : 99; }
+static HANDLE sleeper(void) { return start(self, "target %u x", sh->opened); }
+static int second(HANDLE map, HANDLE job, HANDLE ready, HANDLE go, char what)
+{
+    sh = view(map);
+    if (what == 'c' && !(job = OpenJobObjectA(JOB_OBJECT_QUERY, FALSE, "tt-jobs-1440-c"))) return 30;
+    if (what == 'j') {   /* puts itself in, and with it what it creates; then a program that is there already */
+        BOOL in = FALSE;
+        if (!AssignProcessToJobObject(job, GetCurrentProcess()) || !IsProcessInJob(GetCurrentProcess(), job, &in) || !in) return 31;
+        if (!IsProcessInJob(GetCurrentProcess(), NULL, &in) || !in) return 32;
+        HANDLE c = sleeper();
+        if (!c || !IsProcessInJob(c, job, &in) || !in) return 33;
+        HANDLE p = OpenProcess(PROCESS_ALL_ACCESS, FALSE, sh->pid[0]);
+        if (!AssignProcessToJobObject(job, p) || !IsProcessInJob(p, job, &in) || !in) return 34;
+        if (active(job) != 3 || active(NULL) != 3) return 35;
+        SetEvent(ready);
+        Sleep(8000);
+        return 36;
+    }
+    HANDLE port = NULL;
+    if (what == 'p') {
+        JOBOBJECT_ASSOCIATE_COMPLETION_PORT a = { (void *)5, port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0) };
+        if (!SetInformationJobObject(job, JobObjectAssociateCompletionPortInformation, &a, sizeof a)) return 41;
+    }
+    if (what == 'r' && !kill_flag(job, FALSE)) return 42;
+    if ((what == 's' || what == 'S') && !AssignProcessToJobObject(job, GetCurrentProcess())) return 47;
+    if ((what == 'm' || what == 'M' || what == 'f') && !AssignProcessToJobObject(job, OpenProcess(PROCESS_ALL_ACCESS, FALSE, sh->pid[0]))) return 48;
+    if (what == 'f' && !kill_flag(job, TRUE)) return 49;
+    if (what == 'x' && (AssignProcessToJobObject(job, OpenProcess(PROCESS_ALL_ACCESS, FALSE, sh->pid[0])) || GetLastError() != ERROR_ACCESS_DENIED)) return 50;
+    SetEvent(ready);
+    if (port) {   /* the creator puts a program in, which ends */
+        DWORD m; ULONG_PTR k; OVERLAPPED *o;
+        for (int i = 0; i < 3; i++)
+            if (!GetQueuedCompletionStatus(port, &m, &k, &o, 5000) || k != 5 || m != (i == 0 ? JOB_OBJECT_MSG_NEW_PROCESS : i == 1 ? JOB_OBJECT_MSG_EXIT_PROCESS : JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO)) return 43 + i;
+    }
+    if (WaitForSingleObject(go, 5000)) return 46;
+    if (what == 'c') SetEvent(ready);
+    CloseHandle(job);
+    SetEvent(ready);
+    Sleep(what == 'p' ? 0 : 150);   /* (it is this CloseHandle, not the end) */
+    return 0x77;
+}
+static void elsewhere(const char *tn, const char *exe, char what)
+{
+    HANDLE ready = CreateEventA(&(SECURITY_ATTRIBUTES){ sizeof(SECURITY_ATTRIBUTES), NULL, TRUE }, FALSE, FALSE, NULL), go = event(), hold = event();
+    HANDLE job = CreateJobObjectA(NULL, what == 'c' ? "tt-jobs-1440-c" : NULL), port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
+    JOBOBJECT_ASSOCIATE_COMPLETION_PORT a = { (void *)3, port };
+    DWORD c = 0;
+    sh->opened = val(hold);   /* (for sleeper) */
+    if (what == 'j') CHECK(SetInformationJobObject(job, JobObjectAssociateCompletionPortInformation, &a, sizeof a), "%s: %lu", tn, GetLastError());
+    HANDLE t = sleeper();
+    sh->pid[0] = GetProcessId(t);
+    if (strchr("krc", what)) CHECK(kill_flag(job, TRUE) && AssignProcessToJobObject(job, t), "%s: %lu", tn, GetLastError());
+    if (strchr("mMsS", what)) CHECK(kill_flag(job, TRUE), "%s: %lu", tn, GetLastError());
+    if (what != 'c') SetHandleInformation(job, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);   /* (for the second process alone) */
+    HANDLE o = start(exe, "second %u %u %u %u %c", val(map_h), val(job), val(ready), val(go), what), w[2] = { ready, o };
+    SetHandleInformation(job, HANDLE_FLAG_INHERIT, 0);
+    if (WaitForMultipleObjects(2, w, FALSE, 6000)) { CHECK(0, "%s: the second process said %lu", tn, ended(o)); TerminateProcess(o, 0); TerminateProcess(t, 0); return; }
+    if (what == 'j') {
+        CHECK(active(job) == 3, "%s: %lu processes in the job, not 3", tn, active(job));
+        DWORD m[3]; for (int i = 0; i < 3; i++) m[i] = message(port, 2000);
+        CHECK(m[0] == JOB_OBJECT_MSG_NEW_PROCESS && m[1] == JOB_OBJECT_MSG_NEW_PROCESS && m[2] == JOB_OBJECT_MSG_NEW_PROCESS, "%s: messages %lu %lu %lu", tn, m[0], m[1], m[2]);
+        CHECK(TerminateJobObject(job, 0x62) && ended(o) == 0x62 && ended(t) == 0x62, "%s: TerminateJobObject: %lx, %lx", tn, ended(o), ended(t));
+        CHECK((c = message(port, 2000)) == JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO && !active(job), "%s: then message %lu, %lu processes", tn, c, active(job));
+        CloseHandle(job);
+    } else if (what == 'p') {
+        CHECK(AssignProcessToJobObject(job, t), "%s: %lu", tn, GetLastError());
+        SetEvent(hold);   /* it ends */
+        SetEvent(go);
+        CHECK((c = ended(o)) == 0x77, "%s: the messages in the second process: %lu", tn, c);
+        CloseHandle(job);
+    } else if (what == 'x') {   /* its number is that of this program now */
+        BOOL in = FALSE;
+        CHECK(IsProcessInJob(GetCurrentProcess(), job, &in) && !in && !active(job), "%s: this program is in the job, %lu processes", tn, active(job));
+        SetEvent(go);
+        CHECK((c = ended(o)) == 0x77, "%s: the second process: %lu", tn, c);
+        CloseHandle(job);
+    } else if (what == 'c') {   /* the second process is inside its CloseHandle (TITANIA_TEST_JOB_CLOSE_DELAY) */
+        SetEvent(go);
+        CHECK(!WaitForSingleObject(ready, 5000), "%s: %lu", tn, GetLastError());
+        Sleep(100);
+        CloseHandle(job);
+        CHECK(WaitForSingleObject(t, 2000) == 0 && !(c = ended(t)), "%s: lives on after both CloseHandle, or its code %lx", tn, c);
+        CHECK((c = ended(o)) == 0x77, "%s: the second process: %lu", tn, c);
+    } else if (strchr("msfS", what)) {   /* the creator takes the flag back (not S), the second process closes last */
+        if (what != 'S') CHECK(kill_flag(job, FALSE), "%s: %lu", tn, GetLastError());
+        CloseHandle(job);
+        CHECK(WaitForSingleObject(o, 100) == WAIT_TIMEOUT, "%s: the second process ended before its CloseHandle", tn);
+        SetEvent(go);
+        WaitForMultipleObjects(2, w, FALSE, 5000);
+        CHECK((c = ended(o)) == (what == 'S' ? 0 : 0x77), "%s: the second process: %lx", tn, c);
+        CHECK(WaitForSingleObject(t, 0) == WAIT_TIMEOUT, "%s: the program was ended", tn);
+    } else {
+        if (what == 'r') CHECK(kill_flag(job, TRUE), "%s: %lu", tn, GetLastError());
+        CloseHandle(job);
+        CHECK(WaitForSingleObject(t, 100) == WAIT_TIMEOUT, "%s: ended although the second process has a handle", tn);
+        SetEvent(go);
+        WaitForSingleObject(ready, 5000);
+        CHECK(WaitForSingleObject(t, 2000) == 0 && !(c = ended(t)), "%s: lives on after the last CloseHandle, or its code %lx", tn, c);
+        CHECK((c = ended(o)) == 0x77, "%s: the second process: %lu", tn, c);
+    }
+    TerminateProcess(t, 0); TerminateProcess(o, 0);
+    CloseHandle(t); CloseHandle(o); CloseHandle(ready); CloseHandle(go); CloseHandle(hold); CloseHandle(port);
+}
+
+/* ---- after_maker (JBW-1, JBW-2, JBW-3, JOBS-2, and review regressions) ---- */
+static int child_deep(HANDLE map, HANDLE ready, HANDLE hold)
+{
+    sh = view(map);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION li = { 0 };
+    if (!QueryInformationJobObject(NULL, JobObjectExtendedLimitInformation, &li, sizeof li, NULL) ||
+        li.BasicLimitInformation.LimitFlags != JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) return 101;
+    HANDLE gc = sleeper(); BOOL in = FALSE;
+    if (!gc || !IsProcessInJob(gc, NULL, &in) || !in) { if (gc) TerminateProcess(gc, 0); return 102; }
+    sh->assigned = GetProcessId(gc);
+    SetEvent(ready);
+    WaitForSingleObject(hold, 5000);
+    TerminateProcess(gc, 0);
+    return 103;
+}
+static int after_holder(HANDLE map, HANDLE job, HANDLE r1, HANDLE g1, HANDLE r2, HANDLE g2, char what)
+{
+    sh = view(map);
+    if (what == 'N') job = OpenJobObjectA(JOB_OBJECT_ALL_ACCESS, FALSE, "tt-jobs-1440-w1");
+    else if (what == '5') job = OpenJobObjectA(JOB_OBJECT_ALL_ACCESS, FALSE, "tt-jobs-1440-j2");
+    if (!job) return 60;
+    if (what == '1' || what == 'N' || what == 'K') {
+        SetHandleInformation(job, HANDLE_FLAG_INHERIT, 0);   /* child c must not inherit a 3rd handle */
+        if (!AssignProcessToJobObject(job, GetCurrentProcess())) return 61;
+        SetEvent(r1);
+        if (WaitForSingleObject(g1, 5000)) return 62;
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION li = { 0 };
+        if (!QueryInformationJobObject(NULL, JobObjectExtendedLimitInformation, &li, sizeof li, NULL) ||
+            li.BasicLimitInformation.LimitFlags != JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) return 63;
+        if (what == 'K' && !kill_flag(job, TRUE)) return 69;   /* Finding 1: re-setting flag after maker exits must not disarm children */
+        char cmd[MAX_PATH + 32]; STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi;
+        snprintf(cmd, sizeof cmd, "\"%s\" target 0 x", self);
+        if (CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_BREAKAWAY_FROM_JOB | CREATE_SUSPENDED, NULL, NULL, &si, &pi)) {
+            TerminateProcess(pi.hProcess, 0); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+            return 64;
+        }
+        if (GetLastError() != ERROR_ACCESS_DENIED) return 65;
+        HANDLE cr = what == '1' ? event() : NULL;
+        HANDLE c = what == '1' ? start(self, "child-deep %u %u %u", val(map), val(cr), sh->opened) : sleeper();
+        BOOL in = FALSE;
+        if (!c || !IsProcessInJob(c, job, &in) || !in || !IsProcessInJob(c, NULL, &in) || !in) { if (c) TerminateProcess(c, 0); return 66; }
+        if (cr) {
+            HANDLE w[2] = { cr, c };
+            if (WaitForMultipleObjects(2, w, FALSE, 5000) != 0) { DWORD ec = ended(c); TerminateProcess(c, 0); return (int)(ec ? ec : 66); }
+            CloseHandle(cr);
+        }
+        sh->pid[0] = GetProcessId(c);
+        SetEvent(r2);
+        if (WaitForSingleObject(g2, 5000)) { TerminateProcess(c, 0); return 67; }
+        CloseHandle(job);
+        Sleep(200);   /* expected to be killed by CloseHandle */
+        TerminateProcess(c, 0);
+        return 68;
+    }
+    if (what == 'L') {   /* Finding 5b: IOJ-4 after maker exits and second holder closes last handle */
+        SetHandleInformation(job, HANDLE_FLAG_INHERIT, 0);
+        if (!AssignProcessToJobObject(job, GetCurrentProcess())) return 110;
+        SetEvent(r1);
+        if (WaitForSingleObject(g1, 5000)) return 111;
+        CloseHandle(job);
+        char cmd[MAX_PATH + 32]; STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi;
+        snprintf(cmd, sizeof cmd, "\"%s\" target 0 x", self);
+        if (CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi)) {
+            TerminateProcess(pi.hProcess, 0); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+            return 112;
+        }
+        return GetLastError() == ERROR_NOT_ENOUGH_QUOTA ? 0x77 : (int)GetLastError();
+    }
+    if (what == 'A') {   /* Finding 2: closed nested ancestor self-lifeline */
+        HANDLE parent_job = (HANDLE)(UINT_PTR)sh->job;
+        SetEvent(r1);
+        if (WaitForSingleObject(g1, 5000)) return 120;
+        HANDLE mp = OpenProcess(PROCESS_ALL_ACCESS, FALSE, sh->pid[0]);
+        if (!mp || !AssignProcessToJobObject(job, mp)) return 121;
+        CloseHandle(mp);
+        CloseHandle(job);
+        CloseHandle(parent_job);
+        return 0x77;
+    }
+    if (what == 'B') {   /* Finding 3: nested JOB_LIST CreateProcess must not stall maker's broker */
+        SetHandleInformation(job, HANDLE_FLAG_INHERIT, 0);
+        SIZE_T sz = 0;
+        InitializeProcThreadAttributeList(NULL, 1, 0, &sz);
+        LPPROC_THREAD_ATTRIBUTE_LIST al = (LPPROC_THREAD_ATTRIBUTE_LIST)calloc(1, sz);
+        if (!al || !InitializeProcThreadAttributeList(al, 1, 0, &sz) ||
+            !UpdateProcThreadAttribute(al, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, &job, sizeof job, NULL, NULL)) return 130;
+        STARTUPINFOEXA si = { { sizeof si }, al }; PROCESS_INFORMATION pi;
+        char cmd[MAX_PATH + 32];
+        snprintf(cmd, sizeof cmd, "\"%s\" target %u x", self, sh->opened);
+        ULONGLONG t0 = GetTickCount64();
+        BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED, NULL, NULL, &si.StartupInfo, &pi);
+        DeleteProcThreadAttributeList(al); free(al);
+        if (!ok || GetTickCount64() - t0 > 3000) { if (ok) TerminateProcess(pi.hProcess, 0); return 131; }
+        sh->pid[0] = pi.dwProcessId;
+        ResumeThread(pi.hThread);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        CloseHandle(job);
+        SetEvent(r1);
+        return 0x77;
+    }
+    if (what == '2') {
+        HANDLE port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
+        JOBOBJECT_ASSOCIATE_COMPLETION_PORT a = { (void *)9, port };
+        if (!SetInformationJobObject(job, JobObjectAssociateCompletionPortInformation, &a, sizeof a)) return 70;
+        HANDLE t = sleeper();
+        if (!t || !AssignProcessToJobObject(job, t)) { if (t) TerminateProcess(t, 0); return 71; }
+        DWORD m; ULONG_PTR k; OVERLAPPED *o;
+        if (!GetQueuedCompletionStatus(port, &m, &k, &o, 2000) || k != 9 || m != JOB_OBJECT_MSG_NEW_PROCESS) { TerminateProcess(t, 0); return 72; }
+        SetEvent(r1);
+        if (WaitForSingleObject(g1, 5000)) { TerminateProcess(t, 0); return 73; }
+        for (int i = 0; i < 2; i++)
+            if (!GetQueuedCompletionStatus(port, &m, &k, &o, 2000) || k != 9 || m != (i == 0 ? JOB_OBJECT_MSG_EXIT_PROCESS : JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO)) { TerminateProcess(t, 0); return 74 + i; }
+        a.CompletionKey = NULL; a.CompletionPort = NULL;
+        if (!SetInformationJobObject(job, JobObjectAssociateCompletionPortInformation, &a, sizeof a)) return 76;
+        HANDLE port2 = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
+        a.CompletionKey = (void *)10; a.CompletionPort = port2;
+        if (!SetInformationJobObject(job, JobObjectAssociateCompletionPortInformation, &a, sizeof a)) return 77;
+        CloseHandle(job); CloseHandle(t); CloseHandle(port); CloseHandle(port2);
+        return 0x77;
+    }
+    SetEvent(r1);
+    if (WaitForSingleObject(g1, 5000)) return 80;
+    if (what == '4' && !kill_flag(job, TRUE)) return 81;
+    if (what == '5' && !kill_flag(job, FALSE)) return 82;
+    CloseHandle(job);
+    return 0x77;
+}
+static int maker2(HANDLE map, HANDLE r1, HANDLE g1, HANDLE r2, HANDLE g2, char what)
+{
+    sh = view(map);
+    HANDLE pjob = NULL;
+    HANDLE job = CreateJobObjectA(NULL, what == 'N' ? "tt-jobs-1440-w1" : what == '5' ? "tt-jobs-1440-j2" : NULL);
+    if (!job) return 90;
+    if (what == 'A' || what == 'B') {
+        pjob = CreateJobObjectA(NULL, NULL);
+        if (!pjob || !kill_flag(pjob, TRUE)) return 96;
+        if (what == 'B' && !kill_flag(job, TRUE)) return 97;
+        HANDLE d = start_ex(self, CREATE_SUSPENDED, NULL, "target 0 x");
+        if (!d || !AssignProcessToJobObject(pjob, d) || !AssignProcessToJobObject(job, d)) { if (d) TerminateProcess(d, 0); return 98; }
+        TerminateProcess(d, 0); WaitForSingleObject(d, 2000); CloseHandle(d);
+        if (what == 'A') {
+            SetHandleInformation(pjob, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+            sh->job = val(pjob);
+            sh->pid[0] = GetCurrentProcessId();
+        }
+    } else if (what == 'L') {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION li = { 0 };
+        li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_ACTIVE_PROCESS; li.BasicLimitInformation.ActiveProcessLimit = 1;
+        if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li)) return 91;
+    } else if (strchr("1NK35", what) && !kill_flag(job, TRUE)) return 91;
+    HANDLE t = NULL;
+    if (what == '5') {
+        t = sleeper();
+        if (!t || !AssignProcessToJobObject(job, t)) { if (t) TerminateProcess(t, 0); return 93; }
+        sh->pid[0] = GetProcessId(t);
+    }
+    if (!strchr("N5", what)) SetHandleInformation(job, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+    HANDLE s = start(self, "after-holder %u %u %u %u %u %u %c", val(map), val(job), val(r1), val(g1), val(r2), val(g2), what), w[2] = { r1, s };
+    SetHandleInformation(job, HANDLE_FLAG_INHERIT, 0);
+    if (pjob) SetHandleInformation(pjob, HANDLE_FLAG_INHERIT, 0);
+    if (strchr("34", what) && !AssignProcessToJobObject(job, GetCurrentProcess())) { TerminateProcess(s, 0); return 92; }
+    sh->pid[1] = GetProcessId(s);
+    if (WaitForMultipleObjects(2, w, FALSE, 5000)) { TerminateProcess(s, 0); if (t) TerminateProcess(t, 0); return 94; }
+    if (strchr("34A", what)) {
+        CloseHandle(job);
+        if (pjob) CloseHandle(pjob);
+        SetEvent(r2);
+        WaitForSingleObject((HANDLE)(UINT_PTR)sh->opened, 5000);
+        return 95;   /* expected to be killed when second holder closes last */
+    }
+    if (what == 'B') {
+        DWORD sc = ended(s);
+        CloseHandle(job); CloseHandle(pjob);
+        return (int)sc;
+    }
+    return 0x77;
+}
+static void after_maker(const char *tn, char what)
+{
+    HANDLE r1 = event(), g1 = event(), r2 = event(), g2 = event(), hold = event();
+    sh->opened = val(hold); sh->pid[0] = sh->pid[1] = sh->assigned = 0;
+    HANDLE m = start(self, "maker2 %u %u %u %u %u %c", val(map_h), val(r1), val(g1), val(r2), val(g2), what);
+    DWORD c;
+    if (strchr("34A", what)) {
+        HANDLE w[2] = { r2, m };
+        CHECK(WaitForMultipleObjects(2, w, FALSE, 5000) == 0, "%s: maker ended early: %lx", tn, ended(m));
+        HANDLE s = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, sh->pid[1]);
+        CHECK(s && WaitForSingleObject(m, 100) == WAIT_TIMEOUT, "%s: maker ended before last CloseHandle", tn);
+        SetEvent(g1);
+        CHECK(WaitForSingleObject(m, 2000) == 0 && !(c = ended(m)), "%s: maker lived after last CloseHandle or code %lx", tn, c);
+        if (s) { CHECK((c = ended(s)) == 0x77, "%s: second holder said %lu", tn, c); CloseHandle(s); }
+    } else if (what == 'B') {
+        CHECK((c = ended(m)) == 0x77, "%s: nested JOB_LIST failed: %lu", tn, c);
+        HANDLE ch = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, sh->pid[0]);
+        if (ch) {
+            CHECK(WaitForSingleObject(ch, 2000) == 0 && !(c = ended(ch)), "%s: child lived after nested jobs closed or code %lx", tn, c);
+            TerminateProcess(ch, 0); CloseHandle(ch);
+        }
+    } else {
+        CHECK((c = ended(m)) == 0x77, "%s: maker said %lu", tn, c);
+        HANDLE s = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, sh->pid[1]);
+        HANDLE t = what == '5' ? OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, sh->pid[0]) : NULL;
+        CHECK(s != NULL, "%s: open second holder %lu", tn, GetLastError());
+        if (what == '2') SetEvent(hold);
+        SetEvent(g1);
+        if (what == '1' || what == 'N' || what == 'K') {
+            HANDLE w[2] = { r2, s };
+            if (WaitForMultipleObjects(2, w, FALSE, 5000) != 0) {
+                CHECK(0, "%s: second holder stopped at %lu", tn, ended(s));
+            } else {
+                HANDLE ch = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, sh->pid[0]);
+                HANDLE gc = what == '1' ? OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, sh->assigned) : NULL;
+                CHECK(ch != NULL && (what != '1' || gc != NULL), "%s: open child/grandchild %lu", tn, GetLastError());
+                SetEvent(g2);
+                CHECK(WaitForSingleObject(s, 2000) == 0 && !(c = ended(s)), "%s: second holder lived or code %lx", tn, c);
+                if (ch) {
+                    CHECK(WaitForSingleObject(ch, 2000) == 0 && !(c = ended(ch)), "%s: child lived after last CloseHandle or code %lx", tn, c);
+                    TerminateProcess(ch, 0); CloseHandle(ch);
+                }
+                if (gc) {
+                    CHECK(WaitForSingleObject(gc, 2000) == 0 && !(c = ended(gc)), "%s: grandchild lived after last CloseHandle or code %lx", tn, c);
+                    TerminateProcess(gc, 0); CloseHandle(gc);
+                }
+            }
+        } else if (what == '2' || what == 'L') {
+            CHECK((c = ended(s)) == 0x77, "%s: second holder said %lu", tn, c);
+        } else if (what == '5') {
+            CHECK((c = ended(s)) == 0x77, "%s: second holder said %lu", tn, c);
+            CHECK(t && WaitForSingleObject(t, 100) == WAIT_TIMEOUT, "%s: member was killed after flag cleared", tn);
+        }
+        if (s) { TerminateProcess(s, 0); CloseHandle(s); }
+        if (t) { TerminateProcess(t, 0); CloseHandle(t); }
+    }
+    SetEvent(hold); TerminateProcess(m, 0);
+    CloseHandle(m); CloseHandle(r1); CloseHandle(g1); CloseHandle(r2); CloseHandle(g2); CloseHandle(hold);
+}
+/* Finding 4: query across maker CloseHandle race */
+static int close_race_other(HANDLE map, HANDLE go, HANDLE done)
+{
+    sh = view(map);
+    for (int i = 0; i < 30; i++) {
+        if (WaitForSingleObject(go, 5000)) return 140;
+        HANDLE j = (HANDLE)(UINT_PTR)sh->job;
+        SetEvent(done);
+        for (int k = 0; k < 25; k++) {
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION a;
+            if (!QueryInformationJobObject(j, JobObjectBasicAccountingInformation, &a, sizeof a, NULL)) return 141;
+        }
+        CloseHandle(j);
+        SetEvent(done);
+    }
+    return 0x77;
+}
+static void close_race(void)
+{
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    HANDLE go = CreateEventA(&sa, FALSE, FALSE, NULL), done = CreateEventA(&sa, FALSE, FALSE, NULL);
+    HANDLE o = start(self, "close-race %u %u %u", val(map_h), val(go), val(done));
+    for (int i = 0; i < 30; i++) {
+        HANDLE j = CreateJobObjectA(NULL, NULL), dup = NULL;
+        CHECK(j && DuplicateHandle(GetCurrentProcess(), j, o, &dup, 0, FALSE, DUPLICATE_SAME_ACCESS), "close-race dup %lu", GetLastError());
+        sh->job = val(dup);
+        SetEvent(go);
+        CHECK(!WaitForSingleObject(done, 5000), "close-race sync1");
+        CloseHandle(j);
+        CHECK(!WaitForSingleObject(done, 5000), "close-race sync2");
+    }
+    DWORD c = ended(o);
+    CHECK(c == 0x77, "close-race: query failed during maker CloseHandle: %lu", c);
+    CloseHandle(o); CloseHandle(go); CloseHandle(done);
+}
+/* Finding 6: same-process CreateJobObject + OpenJobObject race + remote TerminateJobObject */
+struct open_race_arg { const char *name; volatile LONG go; HANDLE h; };
+static DWORD WINAPI open_race_thr(void *p)
+{
+    struct open_race_arg *a = (struct open_race_arg *)p;
+    while (!InterlockedCompareExchange(&a->go, 0, 0)) Sleep(0);
+    for (int i = 0; i < 200 && !a->h; i++) a->h = OpenJobObjectA(JOB_OBJECT_ALL_ACCESS, FALSE, a->name);
+    return 0;
+}
+static int term_name(const char *name)
+{
+    HANDLE j = OpenJobObjectA(JOB_OBJECT_ALL_ACCESS, FALSE, name);
+    if (!j) return 150;
+    BOOL ok = TerminateJobObject(j, 0x55);
+    CloseHandle(j);
+    return ok ? 0x77 : 151;
+}
+static void create_open_race(void)
+{
+    for (int i = 0; i < 15; i++) {
+        char name[48];
+        snprintf(name, sizeof name, "tt-jobs-1440-r-%lu-%d", GetCurrentProcessId(), i);
+        struct open_race_arg a = { name, 0, NULL };
+        HANDLE th = CreateThread(NULL, 0, open_race_thr, &a, 0, NULL);
+        InterlockedExchange(&a.go, 1);
+        HANDLE j = CreateJobObjectA(NULL, name);
+        WaitForSingleObject(th, 5000); CloseHandle(th);
+        CHECK(j != NULL, "create-open-race create %d: %lu", i, GetLastError());
+        HANDLE o = start(self, "term-name %s", name);
+        CHECK(ended(o) == 0x77, "create-open-race term %d", i);
+        CloseHandle(o);
+        if (j) CHECK(WaitForSingleObject(j, 1000) == 0, "create-open-race create handle %d not signaled", i);
+        if (a.h) CHECK(WaitForSingleObject(a.h, 1000) == 0, "create-open-race open handle %d not signaled", i);
+        if (a.h) CloseHandle(a.h);
+        if (j) CloseHandle(j);
+    }
+}
+
+/* ---- lives ---- */
+static int lodger(HANDLE go, DWORD want)   /* a member; want: the error of its CreateProcess, 0: the program is in the job */
+{
+    char cmd[MAX_PATH + 32]; STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi; BOOL in = FALSE;
+    if (WaitForSingleObject(go, 5000)) return 51;
+    if (!IsProcessInJob(GetCurrentProcess(), NULL, &in) || !in) return 52;
+    const DWORD before = active(NULL);
+    snprintf(cmd, sizeof cmd, "\"%s\" target 0 x", self);
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi)) return GetLastError() == want ? 0x77 : (int)GetLastError();
+    int r = want ? 53 : !IsProcessInJob(pi.hProcess, NULL, &in) || !in ? 54 : active(NULL) != before + 1 ? 55 : 0x77;
+    TerminateProcess(pi.hProcess, 0);
+    WaitForSingleObject(pi.hProcess, 5000);
+    return r;
+}
+static HANDLE job_with(DWORD limit, HANDLE port)
+{
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION li = { 0 };
+    JOBOBJECT_ASSOCIATE_COMPLETION_PORT a = { (void *)3, port };
+    HANDLE job = CreateJobObjectA(NULL, port ? "tt-jobs-1440-l" : NULL);
+    li.BasicLimitInformation.LimitFlags = limit ? JOB_OBJECT_LIMIT_ACTIVE_PROCESS : 0; li.BasicLimitInformation.ActiveProcessLimit = limit;
+    CHECK(SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li) &&
+          (!port || SetInformationJobObject(job, JobObjectAssociateCompletionPortInformation, &a, sizeof a)), "%lu", GetLastError());
+    return job;
+}
+static void lives(const char *tn, const char *exe, DWORD limit, int second_holder)
+{
+    HANDLE go = event(), hold = event(), th, port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0), job = job_with(limit, port), h = NULL, dup = NULL;
+    HANDLE m = start_ex(exe, CREATE_SUSPENDED, &th, "lodger %u %u", val(go), limit ? ERROR_NOT_ENOUGH_QUOTA : 0);
+    DWORD c;
+    CHECK(AssignProcessToJobObject(job, m) && message(port, 2000) == JOB_OBJECT_MSG_NEW_PROCESS, "%s: %lu", tn, GetLastError());
+    if (second_holder) {
+        h = start(self, "target %u x", val(hold));
+        CHECK(DuplicateHandle(GetCurrentProcess(), job, h, &dup, 0, FALSE, DUPLICATE_SAME_ACCESS), "%s: %lu", tn, GetLastError());
+    }
+    CloseHandle(job);
+    if (!second_holder) CHECK(!OpenJobObjectA(JOB_OBJECT_QUERY, FALSE, "tt-jobs-1440-l") && GetLastError() == ERROR_FILE_NOT_FOUND, "%s: the name after the last CloseHandle: %lu", tn, GetLastError());
+    if (second_holder) CHECK(DuplicateHandle(h, dup, GetCurrentProcess(), &job, 0, FALSE, DUPLICATE_SAME_ACCESS) && active(job) == 1, "%s: by the other handle %lu processes", tn, active(job));
+    ResumeThread(th); SetEvent(go);
+    CHECK((c = ended(m)) == 0x77, "%s: the member said %lu", tn, c);
+    if (second_holder) {
+        CHECK(message(port, 2000) == JOB_OBJECT_MSG_NEW_PROCESS && !active(job), "%s: the messages go on", tn);
+        CloseHandle(job); SetEvent(hold); ended(h); CloseHandle(h);
+    } else CHECK(!(c = message(port, 100)), "%s: message %lu after the last CloseHandle", tn, c);
+    CloseHandle(m); CloseHandle(th); CloseHandle(go); CloseHandle(hold); CloseHandle(port);
+}
+static int own(DWORD limit)   /* the member is the process that made the job */
+{
+    HANDLE job = job_with(limit, NULL), go = event();
+    if (!AssignProcessToJobObject(job, GetCurrentProcess())) return 50;
+    CloseHandle(job); SetEvent(go);
+    return lodger(go, limit ? ERROR_NOT_ENOUGH_QUOTA : 0);
 }
 
 int main(int argc, char **argv)
@@ -675,7 +1164,15 @@ int main(int argc, char **argv)
     if (!strcmp(mode, "maker")) return maker(hnd(argv[2]), *argv[3]);
     if (!strcmp(mode, "asker")) return asker(strtoul(argv[2], NULL, 10), strtoul(argv[3], NULL, 10), strtoul(argv[4], NULL, 10));
     if (!strcmp(mode, "user")) return user(hnd(argv[2]), hnd(argv[3]), atoi(argv[4]));
-    if (!strcmp(mode, "named-other")) return named_other(argv[2], hnd(argv[3]));
+    if (!strcmp(mode, "named-other")) return named_other(argv[2], hnd(argv[3]), hnd(argv[4]), hnd(argv[5]));
+    if (!strcmp(mode, "lodger")) return lodger(hnd(argv[2]), strtoul(argv[3], NULL, 10));
+    if (!strcmp(mode, "own")) return own(strtoul(argv[2], NULL, 10));
+    if (!strcmp(mode, "second")) return second(hnd(argv[2]), hnd(argv[3]), hnd(argv[4]), hnd(argv[5]), *argv[6]);
+    if (!strcmp(mode, "maker2")) return maker2(hnd(argv[2]), hnd(argv[3]), hnd(argv[4]), hnd(argv[5]), hnd(argv[6]), *argv[7]);
+    if (!strcmp(mode, "after-holder")) return after_holder(hnd(argv[2]), hnd(argv[3]), hnd(argv[4]), hnd(argv[5]), hnd(argv[6]), hnd(argv[7]), *argv[8]);
+    if (!strcmp(mode, "child-deep")) return child_deep(hnd(argv[2]), hnd(argv[3]), hnd(argv[4]));
+    if (!strcmp(mode, "close-race")) return close_race_other(hnd(argv[2]), hnd(argv[3]), hnd(argv[4]));
+    if (!strcmp(mode, "term-name")) return term_name(argv[2]);
     if (!strcmp(mode, "watch-file")) {
         char line[32]; DWORD n;
         const int c = watch(strtoul(argv[2], NULL, 10), hnd(argv[3]), "n");
@@ -793,8 +1290,48 @@ int main(int argc, char **argv)
             CHECK(!IsUserAnAdmin(), "elevated");
             others(0, 3, 5);
         } else if (!strcmp(mode, "named")) {
-            named("this architecture", self);
-            if (other[0]) named("the other architecture", other);
+            named("this architecture", self, 'n');
+            named("an inherited handle", self, 'i');
+            named("a duplicated handle", self, 'd');
+            if (other[0]) named("the other architecture", other, 'n');
+            if (other[0]) named("the other architecture, an inherited handle", other, 'i');
+        } else if (!strcmp(mode, "elsewhere")) {
+            elsewhere("puts programs in", self, 'j');
+            elsewhere("associates a port", self, 'p');
+            elsewhere("closes last", self, 'k');
+            elsewhere("takes the flag back, the creator sets it again", self, 'r');
+            elsewhere("puts a program in, the creator takes the flag back", self, 'm');
+            elsewhere("puts itself in, the creator takes the flag back", self, 's');
+            elsewhere("sets the flag, the creator takes it back", self, 'f');
+            elsewhere("puts itself in and closes last", self, 'S');
+            elsewhere("puts a program in and closes last", self, 'M');
+            if (other[0]) elsewhere("the other architecture puts programs in", other, 'j');
+            if (other[0]) elsewhere("the other architecture associates a port", other, 'p');
+        } else if (!strcmp(mode, "after")) {
+            after_maker("maker ends, second holder self-assigned + grandchild (inherited)", '1');
+            after_maker("maker ends, second holder self-assigned (named)", 'N');
+            after_maker("maker ends, second holder re-sets kill flag (Finding 1)", 'K');
+            after_maker("maker ends, second holder port still gets exit/zero", '2');
+            after_maker("maker is member, closes handle, second holder closes last", '3');
+            after_maker("maker is member, closes handle, second holder sets kill flag and closes last", '4');
+            after_maker("closed nested ancestor self-lifeline (Finding 2)", 'A');
+            after_maker("nested JOB_LIST CreateProcess no broker stall (Finding 3)", 'B');
+            after_maker("maker ends, second holder closes non-kill job (IOJ-4 Finding 5b)", 'L');
+            after_maker("named job, maker ends, second holder clears kill flag", '5');
+            close_race();
+            create_open_race();
+        } else if (!strcmp(mode, "together")) {   /* (with TITANIA_TEST_JOB_CLOSE_DELAY) */
+            elsewhere("both close at once", self, 'c');
+        } else if (!strcmp(mode, "reused")) {     /* (with TITANIA_TEST_JOB_PUT_PARENT) */
+            elsewhere("the process number was used again", self, 'x');
+        } else if (!strcmp(mode, "lives")) {
+            DWORD c;
+            lives("no limit", self, 0, 0);
+            lives("one process", self, 1, 0);
+            lives("another process has a handle", self, 0, 1);
+            if (other[0]) lives("a member of the other architecture", other, 0, 0);
+            CHECK((c = ended(start(self, "own 0"))) == 0x77, "the creator is the member: %lu", c);
+            CHECK((c = ended(start(self, "own 1"))) == 0x77, "the creator is the member, one process: %lu", c);
         } else { printf("which part?\n"); return 2; }
     }
     if (!fails) printf("JOBS %s OK\n", mode);
