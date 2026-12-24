@@ -94,7 +94,11 @@ static_assert(sizeof(ns_slot) == 112 && offsetof(ns_slot, gen) == 16 && offsetof
 constexpr uint32_t NS_MAGIC = 0x54504E37;   /* "TPN7" */
 constexpr uint32_t SQOS_STATIC = 0x100;   /* c_sqos: static context tracking, captured at open */
 constexpr uint32_t SQOS_EFFECTIVE_ONLY = 0x200;   /* c_sqos: strip disabled privileges */
-constexpr uint32_t FLUSH_OF_SERVER = 0x10000, FLUSH_OF_CLIENT = 0x20000;   /* c_sqos: a FlushFileBuffers of that end waits for the other's reads */
+/* c_sqos: two bits each, the server's end and (<< 1) the client's (end_bit). A new client clears all but SHARED_END of the server */
+constexpr uint32_t FLUSH_OF = 0x10000,     /* a FlushFileBuffers of that end waits for the other's reads */
+                   SHARED_END = 0x40000,   /* another process got that end */
+                   HOLDS_REST = 0x100000;  /* a read of that end left a part of a message, which is no longer in the socket */
+constexpr uint32_t end_bit(uint32_t b, bool server) { return server ? b : b << 1; }
 constexpr uint8_t TT_PORT_IO_CLOSED = 8u;         /* bit 3 of tt_object::port_flags: set by tt_io_last_close */
 constexpr DWORD ERROR_PIPE_BUSY_ = 231, ERROR_NO_DATA_ = 232, ERROR_PIPE_NOT_CONNECTED_ = 233, ERROR_PIPE_CONNECTED_ = 535,
                 ERROR_PIPE_LISTENING_ = 536, ERROR_BROKEN_PIPE_ = 109, ERROR_BAD_PIPE_ = 230, ERROR_SEM_TIMEOUT_ = 121,
@@ -832,6 +836,13 @@ DWORD msg_avail_bytes(tt_pipe *p, int q, DWORD msg_hint)
     return total;
 }
 
+/* p's end takes a message out of the socket that it cannot give away whole: said before it does, so a flush that finds the socket
+ * empty knows that something is unread (recv_locked clears it) */
+void hold_rest(tt_pipe *p)
+{
+    ns_slot *sl = slot_of(p);
+    if (sl && (p->server || __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) == p->gen)) __atomic_or_fetch(&sl->c_sqos, end_bit(HOLDS_REST, p->server), __ATOMIC_SEQ_CST);
+}
 /* One read attempt that never blocks (pipe read lock held). *got is IN/OUT progress so multi-chunk
  * message reads resume across EAGAIN without premature ST_BUFFER_OVERFLOW. Message read mode returns
  * one message (ST_BUFFER_OVERFLOW with the rest kept when it does not fit); byte mode fills the
@@ -955,6 +966,7 @@ NTSTATUS recv_locked_body(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
             recv(fd, &hdr, sizeof hdr, MSG_DONTWAIT);
             return 0;
         }
+        if (total_msg > n - *got) hold_rest(p);
         if (n == 0) return msg_mode ? ST_BUFFER_OVERFLOW : 0;
         if (pkt_pay <= n - *got) {
             if (pkt_pay) tt_vm_cow_materialize(buf + *got, pkt_pay);
@@ -1011,12 +1023,15 @@ NTSTATUS recv_locked_body(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
         continue;
     }
 }
-/* p's end has read, and a FlushFileBuffers may wait for that: when nothing is unread any more it looks again; it watches the
- * namespace file (SidecarWatch). Asked after the count went up, as the flush sets its flag before it looks at the count. */
+/* p's end has read (rl held): it says whether it holds a rest now, and a FlushFileBuffers may wait for that: when nothing is unread any
+ * more it looks again; it watches the namespace file (SidecarWatch). Asked after the count went up, as the flush sets its flag before it
+ * looks at the count. */
 [[gnu::noinline, gnu::cold]] void wake_flush(tt_pipe *p, ns_slot *sl)
 {
     if (!p->server && __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) != p->gen) return;
-    const uint32_t flag = p->server ? FLUSH_OF_CLIENT : FLUSH_OF_SERVER;
+    const uint32_t flag = end_bit(FLUSH_OF, !p->server), rest = end_bit(HOLDS_REST, p->server);
+    if (p->left_size() || p->msg_rem) __atomic_or_fetch(&sl->c_sqos, rest, __ATOMIC_SEQ_CST);
+    else __atomic_and_fetch(&sl->c_sqos, ~rest, __ATOMIC_SEQ_CST);
     if (__atomic_load_n(p->server ? &sl->s_rd : &sl->c_rd, __ATOMIC_SEQ_CST) < __atomic_load_n(p->server ? &sl->c_wr : &sl->s_wr, __ATOMIC_SEQ_CST)) return;
     if (__atomic_fetch_and(&sl->c_sqos, ~flag, __ATOMIC_SEQ_CST) & flag) fchmod(p->n->fd, 0600);
 }
@@ -1030,7 +1045,7 @@ NTSTATUS recv_locked(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
             if (p->server || __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) == p->gen)
                 __atomic_add_fetch(p->server ? &sl->s_rd : &sl->c_rd, (uint64_t)delta, __ATOMIC_SEQ_CST);
         }
-        if (__builtin_expect(__atomic_load_n(&sl->c_sqos, __ATOMIC_SEQ_CST) & (FLUSH_OF_SERVER | FLUSH_OF_CLIENT), 0)) wake_flush(p, sl);
+        if (__builtin_expect((__atomic_load_n(&sl->c_sqos, __ATOMIC_SEQ_CST) & (3 * FLUSH_OF | 3 * HOLDS_REST)) || p->left_size() || p->msg_rem, 0)) wake_flush(p, sl);
         if (p->server && (st == 0 || st == ST_BUFFER_OVERFLOW))
             __atomic_store_n(&p->read_gen, __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
     }
@@ -3650,9 +3665,9 @@ void tt_pipe_last_close(tt_object *o)
             tt::ScopedLock l(p->rl);
             if (p->left_size() && (p->server || __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) == p->gen)) {
                 __atomic_add_fetch(p->server ? &sl->s_rd : &sl->c_rd, (uint64_t)p->left_size(), __ATOMIC_SEQ_CST);
+                p->left.clear(); p->loff = 0; p->msg_rem = 0;
                 wake_flush(p, sl);
             }
-            p->left.clear(); p->loff = 0;
         }
         if (pipe_conn *c = conn_acquire(o, p, true)) {
             {
@@ -3928,6 +3943,7 @@ static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD 
     __atomic_store_n(&s->server_pid, (uint32_t)tt_self_pid(), __ATOMIC_RELEASE);
     __atomic_store_n(&s->client_pid, (uint32_t)0, __ATOMIC_RELEASE);
     s->open_mode = access;
+    s->c_sqos = 0;
     s->listen_seq = __atomic_add_fetch(&pg->seq, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&s->gen, (uint64_t)0, __ATOMIC_RELEASE);
     s->out_size = out_size; s->in_size = in_size; s->sock_id = (uint32_t)tt_self_pid(); s->accepting = 0;
@@ -4338,7 +4354,8 @@ HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
             ? ((flags >> 16 & 3u) | (flags & 0x00040000u /* SECURITY_CONTEXT_TRACKING */ ? 0u : SQOS_STATIC)
                | (flags & 0x00080000u /* SECURITY_EFFECTIVE_ONLY */ ? SQOS_EFFECTIVE_ONLY : 0u))
             : (2u /* SecurityImpersonation */ | SQOS_EFFECTIVE_ONLY);
-        sl->c_sqos = new_sqos;
+        const uint32_t given = prev_sqos & SHARED_END;   /* of the server's end */
+        sl->c_sqos = new_sqos | given;
         __atomic_store_n(&sl->client_pid, (uint32_t)tt_self_pid(), __ATOMIC_RELEASE);
         __atomic_store_n(&sl->gen, gen, __ATOMIC_RELEASE);
         __atomic_store_n(&sl->s_wr, (uint64_t)0, __ATOMIC_RELEASE);
@@ -4657,10 +4674,13 @@ BOOL tt_pipe_flush(tt_object *o)
         }
         uint32_t conn_broken = 0;
         const bool queued = conn_has_pending_writes(o, p, &conn_broken);
-        /* The rest of a message that the other end has read a part of is in that process, no longer in the socket: only the counters
-         * know (bug: the flush came back, and the DisconnectNamedPipe after it threw the rest away). */
+        ns_slot *const sl = slot_of(p);
+        const uint32_t bits = sl ? __atomic_load_n(&sl->c_sqos, __ATOMIC_SEQ_CST) : 0;
+        /* The rest of a message that the other end has read a part of is in that process, no longer in the socket: it says so (bugs: the
+         * flush came back, and the DisconnectNamedPipe after it threw the rest away; then the counters were asked, which a pseudo console
+         * and _getch, plain reads of the socket, do not count: it never came back). */
         bool rest = false;
-        if (q <= 0 && !queued && slot_of(p) && !peer_read_all()) {
+        if (q <= 0 && !queued && (bits & end_bit(HOLDS_REST, !p->server))) {
             struct pollfd pf0 = { fd, POLLRDHUP, 0 };
             rest = !(poll(&pf0, 1, 0) == 1 && (pf0.revents & (POLLHUP | POLLRDHUP | POLLERR | POLLNVAL)));
         }
@@ -4686,14 +4706,14 @@ BOOL tt_pipe_flush(tt_object *o)
         had_unread = true;
         /* The reader of the last byte tells us (wake_flush; bug: only looks here, up to 16 ms apart). Watch, flag, then another look: a
          * read that did not see the flag is in that look. */
-        if (ns_slot *sl = slot_of(p)) {
-            const uint32_t flag = p->server ? FLUSH_OF_SERVER : FLUSH_OF_CLIENT;
+        if (sl) {
+            const uint32_t flag = end_bit(FLUSH_OF, p->server);
             const bool watched = side.fd >= 0 || !side.open(p);
             if (!(__atomic_fetch_or(&sl->c_sqos, flag, __ATOMIC_SEQ_CST) & flag) || !watched) continue;
         }
-        /* Nobody tells of a write that leaves this process' queue, nor of the last CloseHandle of an end that another process has too:
-         * looks as before. Else they are for a program of an older Titania at the other end, and become rare. */
-        const bool told = side.fd >= 0 && !queued && !__atomic_load_n(&p->shared, __ATOMIC_ACQUIRE);
+        /* Nobody tells of a write that leaves this process' queue, nor of the last CloseHandle of an end that another process has too, nor of
+         * the plain reads of a process that was given the other end: looks as before. Else they are for a program of an older Titania at the other end, and become rare. */
+        const bool told = side.fd >= 0 && !queued && !(bits & 3 * SHARED_END) && !__atomic_load_n(&p->shared, __ATOMIC_ACQUIRE);
         struct pollfd pfs[3] = { { fd, POLLRDHUP, 0 }, { side.fd, POLLIN, 0 }, { side.fd >= 0 ? side_ino : -1, POLLIN, 0 } }, &pf = pfs[0];
         int pr = pipe_sio_poll_n(sio, !o->u.file.overlapped && p->alertable, pfs, 3, told ? 16 * wait_ms : std::min(wait_ms, 16));
         if (pr < 0) {
@@ -4790,7 +4810,7 @@ int64_t tt_pipe_anon_io(tt_object *o, void *buf, DWORD n, bool write)
     if (write) {
         int used = 0;
         if (ioctl(fd, FIONREAD, &used) < 0) used = 0;
-        if ((uint64_t)used + n > std::max<DWORD>(anon_pipe_size(o), 4096)) {   /* (Windows rounds the size up to a page) */
+        if ((uint64_t)used + n > std::max<DWORD>(anon_pipe_size(o), 4096)) {   /* (less than a page is a page) */
             struct pollfd pf = { fd, 0, 0 };
             if (poll(&pf, 1, 0) == 1 && (pf.revents & POLLERR)) { errno = EPIPE; return -1; }   /* nobody can read it */
             return 0;
@@ -5281,6 +5301,11 @@ void tt_pipe_shared(tt_object *o)
     tt_pipe *p = o ? o->u.file.pipe : nullptr;
     if (!p) return;
     __atomic_store_n(&p->shared, true, __ATOMIC_RELEASE);
+    if (ns_slot *sl = slot_of(p)) {   /* (under the guard: a client that opens now sees it, or its connection is found below) */
+        guard(p->n);
+        if (p->server || sl->gen == p->gen) __atomic_or_fetch(&sl->c_sqos, end_bit(SHARED_END, p->server), __ATOMIC_SEQ_CST);
+        unguard(p->n);
+    }
     pipe_conn *c = conn_acquire(o, p, true);
     if (!c) return;
     std::vector<pipe_pw *> pws[2];

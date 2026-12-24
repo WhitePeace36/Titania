@@ -1,5 +1,5 @@
 /*
- * Two rules of pipe ends (wave 1440).
+ * Three rules of pipe ends (wave 1440).
  *
  *  nowait   PCN-1: PIPE_NOWAIT on an end of CreatePipe is kept and used (bug: TRUE and ignored, the next ReadFile of the empty pipe
  *           or WriteFile into the full one never returned). Empty: ERROR_NO_DATA. A write without room: TRUE and 0 bytes at once,
@@ -7,10 +7,13 @@
  *           runtime. A call that waits already goes on waiting. With a path: a FIFO made by Linux, which knows no RWF_NOWAIT.
  *  flush    PCP-1: FlushFileBuffers waits until the client has read everything, not only a part of a message (bug: the
  *           DisconnectNamedPipe after it threw the rest away: 233). PCN-7: the last read wakes it (bug: looks up to 16 ms apart).
+ *  raw      PAR-1: the same when the reader is no ReadFile: the pipe is the input of a pseudo console, or _getch reads it as the
+ *           standard input. All is read and the reader lives on: the flush returns (bug: never).
  */
 #include <windows.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <conio.h>
 #include <io.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -316,6 +319,53 @@ static void test_flush(void)
     for (int i = 0; i < 4; i++) { CloseHandle(e[i]); CloseHandle(o[i]); }
 }
 
+/* ---- raw */
+static int child_raw(const char *read_all, const char *end)
+{
+    HANDLE e = OpenEventA(EVENT_MODIFY_STATE, FALSE, read_all), q = OpenEventA(SYNCHRONIZE, FALSE, end);
+    for (int i = 0; i < 5; i++) if (_getch() != "hello"[i]) return 1;
+    SetEvent(e);
+    return WaitForSingleObject(q, 20000);
+}
+static void test_raw(void)
+{
+    typedef HRESULT (WINAPI *create_t)(COORD, HANDLE, HANDLE, DWORD, void **); typedef void (WINAPI *close_t)(void *);
+    create_t create = (create_t)(void *)GetProcAddress(GetModuleHandleA("kernel32"), "CreatePseudoConsole");
+    close_t destroy = (close_t)(void *)GetProcAddress(GetModuleHandleA("kernel32"), "ClosePseudoConsole");
+    for (int pcon = 0; pcon < 2; pcon++) {
+        const char *t = pcon ? "a pseudo console" : "_getch";
+        char name[80], self[MAX_PATH], cmd[MAX_PATH + 200], ev[2][60]; DWORD n; call c; HANDLE e[2], or, ow; void *pc = NULL;
+        SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+        ULONGLONG room[32]; SIZE_T size = sizeof room; LPPROC_THREAD_ATTRIBUTE_LIST at = (void *)room;
+        STARTUPINFOEXA si = { { sizeof si } }; PROCESS_INFORMATION pi = { 0 };
+        for (int i = 0; i < 2; i++) { sprintf(ev[i], "tt_ends_%lu_%d_%d", GetCurrentProcessId(), pcon, i); e[i] = CreateEventA(NULL, TRUE, FALSE, ev[i]); }
+        HANDLE s = server(FALSE, name), cl = client(name, 0, TRUE);
+        CreatePipe(&or, &ow, &sa, 0);
+        GetModuleFileNameA(NULL, self, sizeof self); sprintf(cmd, "\"%s\" child_raw %s %s", self, ev[0], ev[1]);
+        if (pcon) {
+            CHECK(create((COORD){ 80, 25 }, cl, ow, 0, &pc) == S_OK, "CreatePseudoConsole");
+            CHECK(InitializeProcThreadAttributeList(at, 1, 0, &size) &&
+                  UpdateProcThreadAttribute(at, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, pc, sizeof pc, NULL, NULL), "the attribute: %lu", GetLastError());
+            si.lpAttributeList = at;
+        } else {
+            si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            si.StartupInfo.hStdInput = cl; si.StartupInfo.hStdOutput = si.StartupInfo.hStdError = ow;
+        }
+        CHECK(CreateProcessA(NULL, cmd, NULL, NULL, !pcon, pcon ? EXTENDED_STARTUPINFO_PRESENT : DETACHED_PROCESS, NULL, NULL, &si.StartupInfo, &pi), "%s: CreateProcess: %lu", t, GetLastError());
+        CHECK(WriteFile(s, "hello", 5, &n, NULL) && n == 5, "WriteFile: %lu", GetLastError());
+        start(&c, s, FLUSH);
+        CHECK(!WaitForSingleObject(e[0], 10000), "%s: the child reads all", t);
+        CHECK(over(&c, SOON) && c.ok, "%s: FlushFileBuffers after the last read: %d, %lu", t, c.ok, c.err);
+        c = done(s, FLUSH, 0);
+        CHECK(c.ok == TRUE, "%s: another one: %d, %lu", t, c.ok, c.err);
+        CHECK(WaitForSingleObject(pi.hProcess, 0) == WAIT_TIMEOUT, "%s: the child is there", t);
+        SetEvent(e[1]);
+        CHECK(!WaitForSingleObject(pi.hProcess, 10000) && GetExitCodeProcess(pi.hProcess, &n) && !n, "%s: the child: %lu", t, n);
+        if (pc) destroy(pc);
+        CloseHandle(s); CloseHandle(cl); CloseHandle(or); CloseHandle(ow);
+    }
+}
+
 static DWORD WINAPI too_long(void *p)   /* a call of the main thread that never returns */
 {
     (void)p; Sleep(15000); printf("FAIL: hangs\nPIPE ENDS FAIL (%d)\n", fails + 1); TerminateProcess(GetCurrentProcess(), 1); return 0;
@@ -328,11 +378,13 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IONBF, 0);
     if (!strcmp(what, "child_nowait")) return child_nowait();
     if (!strcmp(what, "child_client")) return child_client(argv[2], strtoul(argv[3], NULL, 10));
+    if (!strcmp(what, "child_raw")) return child_raw(argv[2], argv[3]);
     if (!strcmp(what, "hold")) { ReadFile(GetStdHandle(STD_INPUT_HANDLE), &x, 1, &n, NULL); return 0; }
     DWORD t0 = GetTickCount();
     CreateThread(NULL, 0, too_long, NULL, 0, NULL);
     if (!strcmp(what, "nowait")) test_nowait(argc > 2 ? argv[2] : NULL);
     else if (!strcmp(what, "flush")) test_flush();
+    else if (!strcmp(what, "raw")) test_raw();
     else fails = printf("which test?\n");
     printf("%s: %lu ms\n", what, GetTickCount() - t0);
     printf(fails ? "PIPE ENDS FAIL (%d)\n" : "PIPE ENDS OK\n", fails);
