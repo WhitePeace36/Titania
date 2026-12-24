@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "k32_names.h"
 
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL line %d: " #c " ", __LINE__); printf("" __VA_ARGS__); printf("\n"); fails++; } } while (0)
@@ -358,7 +359,7 @@ static void test_cat_b(void)
     /* ConvertToGlobalHandle */
     {
         typedef HANDLE (WINAPI *ctgh_t)(HANDLE);
-        ctgh_t pCtgh = (ctgh_t)GetProcAddress(k32, "ConvertToGlobalHandle");
+        ctgh_t pCtgh = (ctgh_t)k32_fn("ConvertToGlobalHandle");
         if (pCtgh) {
             HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
             HANDLE gh = pCtgh(ev);

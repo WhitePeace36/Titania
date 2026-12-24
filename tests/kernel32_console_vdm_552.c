@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "k32_names.h"
 #include "abi32.h"
 
 static int fails;
@@ -251,38 +252,39 @@ static void test_resolution(HMODULE k32)
     /* Windows 11 26100 exports no ConsoleSubst (x64 and x86) */
     CHECK(GetProcAddress(k32, "ConsoleSubst") == NULL, "ConsoleSubst exported");
     for (size_t i = 0; i < count; i++) {
-        FARPROC p = GetProcAddress(k32, kAll71Exports[i]);
+        FARPROC p = k32_fn(kAll71Exports[i]);
         CHECK(p != NULL, "missing on kernel32: %s", kAll71Exports[i]);
-        CHECK(in_module_image(k32, p), "not in kernel32 image: %s", kAll71Exports[i]);
-        CHECK(in_pe_eat(k32, kAll71Exports[i]), "not in kernel32 EAT: %s", kAll71Exports[i]);
+        int has = k32_recorded(kAll71Exports[i]);
+        CHECK(in_module_image(has ? k32 : GetModuleHandleA("kernelbase.dll"), p), "not in %s image: %s", has ? "kernel32" : "kernelbase", kAll71Exports[i]);
+        CHECK(in_pe_eat(k32, kAll71Exports[i]) == has, "%s in kernel32's EAT, Windows: %d", kAll71Exports[i], has);
     }
 }
 
 static void test_console_internals(HMODULE k32)
 {
-    PFN_ConsoleMenuControl          pMenuCtrl   = (PFN_ConsoleMenuControl)GetProcAddress(k32, "ConsoleMenuControl");
-    PFN_GetConsoleCharType          pCharType   = (PFN_GetConsoleCharType)GetProcAddress(k32, "GetConsoleCharType");
-    PFN_GetConsoleCursorMode        pGetCurMode = (PFN_GetConsoleCursorMode)GetProcAddress(k32, "GetConsoleCursorMode");
-    PFN_SetConsoleCursorMode        pSetCurMode = (PFN_SetConsoleCursorMode)GetProcAddress(k32, "SetConsoleCursorMode");
-    PFN_GetConsoleHardwareState     pGetHw      = (PFN_GetConsoleHardwareState)GetProcAddress(k32, "GetConsoleHardwareState");
-    PFN_SetConsoleHardwareState     pSetHw      = (PFN_SetConsoleHardwareState)GetProcAddress(k32, "SetConsoleHardwareState");
-    PFN_GetConsoleHistoryInfo       pGetHist    = (PFN_GetConsoleHistoryInfo)GetProcAddress(k32, "GetConsoleHistoryInfo");
-    PFN_SetConsoleHistoryInfo       pSetHist    = (PFN_SetConsoleHistoryInfo)GetProcAddress(k32, "SetConsoleHistoryInfo");
-    PFN_InvalidateConsoleDIBits     pInvDI      = (PFN_InvalidateConsoleDIBits)GetProcAddress(k32, "InvalidateConsoleDIBits");
-    PFN_RegisterConsoleIME          pRegIME     = (PFN_RegisterConsoleIME)GetProcAddress(k32, "RegisterConsoleIME");
-    PFN_UnregisterConsoleIME        pUnregIME   = (PFN_UnregisterConsoleIME)GetProcAddress(k32, "UnregisterConsoleIME");
-    PFN_RegisterConsoleOS2          pRegOS2     = (PFN_RegisterConsoleOS2)GetProcAddress(k32, "RegisterConsoleOS2");
-    PFN_RegisterConsoleVDM          pRegVDM     = (PFN_RegisterConsoleVDM)GetProcAddress(k32, "RegisterConsoleVDM");
-    PFN_SetConsoleCommandHistoryMode pSetHistMode = (PFN_SetConsoleCommandHistoryMode)GetProcAddress(k32, "SetConsoleCommandHistoryMode");
-    PFN_SetConsoleCursor            pSetCursor  = (PFN_SetConsoleCursor)GetProcAddress(k32, "SetConsoleCursor");
-    PFN_SetConsoleLocalEUDC         pSetEUDC    = (PFN_SetConsoleLocalEUDC)GetProcAddress(k32, "SetConsoleLocalEUDC");
-    PFN_SetConsoleMaximumWindowSize pSetMaxWin  = (PFN_SetConsoleMaximumWindowSize)GetProcAddress(k32, "SetConsoleMaximumWindowSize");
-    PFN_SetConsoleMenuClose         pSetMenuCls = (PFN_SetConsoleMenuClose)GetProcAddress(k32, "SetConsoleMenuClose");
-    PFN_SetConsoleNumberOfCommandsA pSetNumA    = (PFN_SetConsoleNumberOfCommandsA)GetProcAddress(k32, "SetConsoleNumberOfCommandsA");
-    PFN_SetConsoleNumberOfCommandsW pSetNumW    = (PFN_SetConsoleNumberOfCommandsW)GetProcAddress(k32, "SetConsoleNumberOfCommandsW");
-    PFN_SetConsoleOS2OemFormat      pSetOS2Oem  = (PFN_SetConsoleOS2OemFormat)GetProcAddress(k32, "SetConsoleOS2OemFormat");
-    PFN_SetConsolePalette           pSetPal     = (PFN_SetConsolePalette)GetProcAddress(k32, "SetConsolePalette");
-    PFN_ShowConsoleCursor           pShowCur    = (PFN_ShowConsoleCursor)GetProcAddress(k32, "ShowConsoleCursor");
+    PFN_ConsoleMenuControl          pMenuCtrl   = (PFN_ConsoleMenuControl)k32_fn("ConsoleMenuControl");
+    PFN_GetConsoleCharType          pCharType   = (PFN_GetConsoleCharType)k32_fn("GetConsoleCharType");
+    PFN_GetConsoleCursorMode        pGetCurMode = (PFN_GetConsoleCursorMode)k32_fn("GetConsoleCursorMode");
+    PFN_SetConsoleCursorMode        pSetCurMode = (PFN_SetConsoleCursorMode)k32_fn("SetConsoleCursorMode");
+    PFN_GetConsoleHardwareState     pGetHw      = (PFN_GetConsoleHardwareState)k32_fn("GetConsoleHardwareState");
+    PFN_SetConsoleHardwareState     pSetHw      = (PFN_SetConsoleHardwareState)k32_fn("SetConsoleHardwareState");
+    PFN_GetConsoleHistoryInfo       pGetHist    = (PFN_GetConsoleHistoryInfo)k32_fn("GetConsoleHistoryInfo");
+    PFN_SetConsoleHistoryInfo       pSetHist    = (PFN_SetConsoleHistoryInfo)k32_fn("SetConsoleHistoryInfo");
+    PFN_InvalidateConsoleDIBits     pInvDI      = (PFN_InvalidateConsoleDIBits)k32_fn("InvalidateConsoleDIBits");
+    PFN_RegisterConsoleIME          pRegIME     = (PFN_RegisterConsoleIME)k32_fn("RegisterConsoleIME");
+    PFN_UnregisterConsoleIME        pUnregIME   = (PFN_UnregisterConsoleIME)k32_fn("UnregisterConsoleIME");
+    PFN_RegisterConsoleOS2          pRegOS2     = (PFN_RegisterConsoleOS2)k32_fn("RegisterConsoleOS2");
+    PFN_RegisterConsoleVDM          pRegVDM     = (PFN_RegisterConsoleVDM)k32_fn("RegisterConsoleVDM");
+    PFN_SetConsoleCommandHistoryMode pSetHistMode = (PFN_SetConsoleCommandHistoryMode)k32_fn("SetConsoleCommandHistoryMode");
+    PFN_SetConsoleCursor            pSetCursor  = (PFN_SetConsoleCursor)k32_fn("SetConsoleCursor");
+    PFN_SetConsoleLocalEUDC         pSetEUDC    = (PFN_SetConsoleLocalEUDC)k32_fn("SetConsoleLocalEUDC");
+    PFN_SetConsoleMaximumWindowSize pSetMaxWin  = (PFN_SetConsoleMaximumWindowSize)k32_fn("SetConsoleMaximumWindowSize");
+    PFN_SetConsoleMenuClose         pSetMenuCls = (PFN_SetConsoleMenuClose)k32_fn("SetConsoleMenuClose");
+    PFN_SetConsoleNumberOfCommandsA pSetNumA    = (PFN_SetConsoleNumberOfCommandsA)k32_fn("SetConsoleNumberOfCommandsA");
+    PFN_SetConsoleNumberOfCommandsW pSetNumW    = (PFN_SetConsoleNumberOfCommandsW)k32_fn("SetConsoleNumberOfCommandsW");
+    PFN_SetConsoleOS2OemFormat      pSetOS2Oem  = (PFN_SetConsoleOS2OemFormat)k32_fn("SetConsoleOS2OemFormat");
+    PFN_SetConsolePalette           pSetPal     = (PFN_SetConsolePalette)k32_fn("SetConsolePalette");
+    PFN_ShowConsoleCursor           pShowCur    = (PFN_ShowConsoleCursor)k32_fn("ShowConsoleCursor");
 
     HANDLE badH = (HANDLE)(uintptr_t)0xdead0u;
     HANDLE hBuf = CreateConsoleScreenBuffer(GENERIC_READ | GENERIC_WRITE, 0, NULL, CONSOLE_TEXTMODE_BUFFER, NULL);
@@ -448,18 +450,18 @@ static void test_console_internals(HMODULE k32)
 
 static void test_vdm_and_session_path(HMODULE k32)
 {
-    PFN_DosPathToSessionPathW    pDosW      = (PFN_DosPathToSessionPathW)GetProcAddress(k32, "DosPathToSessionPathW");
-    PFN_DosPathToSessionPathA    pDosA      = (PFN_DosPathToSessionPathA)GetProcAddress(k32, "DosPathToSessionPathA");
-    PFN_ExitVDM                  pExitVDM   = (PFN_ExitVDM)GetProcAddress(k32, "ExitVDM");
-    PFN_GetNextVDMCommand        pNextVDM   = (PFN_GetNextVDMCommand)GetProcAddress(k32, "GetNextVDMCommand");
-    PFN_GetVDMCurrentDirectories pGetVdmDir = (PFN_GetVDMCurrentDirectories)GetProcAddress(k32, "GetVDMCurrentDirectories");
-    PFN_SetVDMCurrentDirectories pSetVdmDir = (PFN_SetVDMCurrentDirectories)GetProcAddress(k32, "SetVDMCurrentDirectories");
-    PFN_RegisterWowBaseHandlers  pRegWowH   = (PFN_RegisterWowBaseHandlers)GetProcAddress(k32, "RegisterWowBaseHandlers");
-    PFN_RegisterWowExec          pRegWowE   = (PFN_RegisterWowExec)GetProcAddress(k32, "RegisterWowExec");
-    PFN_VDMConsoleOperation      pVdmConOp  = (PFN_VDMConsoleOperation)GetProcAddress(k32, "VDMConsoleOperation");
-    PFN_VDMOperationStarted      pVdmStart  = (PFN_VDMOperationStarted)GetProcAddress(k32, "VDMOperationStarted");
-    PFN_WriteConsoleInputVDMA    pWciA      = (PFN_WriteConsoleInputVDMA)GetProcAddress(k32, "WriteConsoleInputVDMA");
-    PFN_WriteConsoleInputVDMW    pWciW      = (PFN_WriteConsoleInputVDMW)GetProcAddress(k32, "WriteConsoleInputVDMW");
+    PFN_DosPathToSessionPathW    pDosW      = (PFN_DosPathToSessionPathW)k32_fn("DosPathToSessionPathW");
+    PFN_DosPathToSessionPathA    pDosA      = (PFN_DosPathToSessionPathA)k32_fn("DosPathToSessionPathA");
+    PFN_ExitVDM                  pExitVDM   = (PFN_ExitVDM)k32_fn("ExitVDM");
+    PFN_GetNextVDMCommand        pNextVDM   = (PFN_GetNextVDMCommand)k32_fn("GetNextVDMCommand");
+    PFN_GetVDMCurrentDirectories pGetVdmDir = (PFN_GetVDMCurrentDirectories)k32_fn("GetVDMCurrentDirectories");
+    PFN_SetVDMCurrentDirectories pSetVdmDir = (PFN_SetVDMCurrentDirectories)k32_fn("SetVDMCurrentDirectories");
+    PFN_RegisterWowBaseHandlers  pRegWowH   = (PFN_RegisterWowBaseHandlers)k32_fn("RegisterWowBaseHandlers");
+    PFN_RegisterWowExec          pRegWowE   = (PFN_RegisterWowExec)k32_fn("RegisterWowExec");
+    PFN_VDMConsoleOperation      pVdmConOp  = (PFN_VDMConsoleOperation)k32_fn("VDMConsoleOperation");
+    PFN_VDMOperationStarted      pVdmStart  = (PFN_VDMOperationStarted)k32_fn("VDMOperationStarted");
+    PFN_WriteConsoleInputVDMA    pWciA      = (PFN_WriteConsoleInputVDMA)k32_fn("WriteConsoleInputVDMA");
+    PFN_WriteConsoleInputVDMW    pWciW      = (PFN_WriteConsoleInputVDMW)k32_fn("WriteConsoleInputVDMW");
 
     /* DosPathToSessionPathW / A */
     LPWSTR outW = NULL;
@@ -545,44 +547,44 @@ static void test_vdm_and_session_path(HMODULE k32)
 
 static void test_base_appcompat_wer_callbacks(HMODULE k32, HMODULE ntdll)
 {
-    PFN_AllocLSCallback          pAllocLS   = (PFN_AllocLSCallback)GetProcAddress(k32, "AllocLSCallback");
-    PFN_FreeLSCallback           pFreeLS    = (PFN_FreeLSCallback)GetProcAddress(k32, "FreeLSCallback");
-    PFN_IsLSCallback             pIsLS      = (PFN_IsLSCallback)GetProcAddress(k32, "IsLSCallback");
-    PFN_GetLSCallbackTarget      pGetLSTgt  = (PFN_GetLSCallbackTarget)GetProcAddress(k32, "GetLSCallbackTarget");
-    PFN_GetLSCallbackTemplate    pGetLSTmpl = (PFN_GetLSCallbackTemplate)GetProcAddress(k32, "GetLSCallbackTemplate");
-    PFN_IsSLCallback             pIsSL      = (PFN_IsSLCallback)GetProcAddress(k32, "IsSLCallback");
-    PFN_GetSLCallbackTarget      pGetSLTgt  = (PFN_GetSLCallbackTarget)GetProcAddress(k32, "GetSLCallbackTarget");
-    PFN_GetSLCallbackTemplate    pGetSLTmpl = (PFN_GetSLCallbackTemplate)GetProcAddress(k32, "GetSLCallbackTemplate");
-    PFN_AllocSLCallback          pAllocSL   = (PFN_AllocSLCallback)GetProcAddress(k32, "AllocSLCallback");
-    PFN_FreeSLCallback           pFreeSL    = (PFN_FreeSLCallback)GetProcAddress(k32, "FreeSLCallback");
+    PFN_AllocLSCallback          pAllocLS   = (PFN_AllocLSCallback)k32_fn("AllocLSCallback");
+    PFN_FreeLSCallback           pFreeLS    = (PFN_FreeLSCallback)k32_fn("FreeLSCallback");
+    PFN_IsLSCallback             pIsLS      = (PFN_IsLSCallback)k32_fn("IsLSCallback");
+    PFN_GetLSCallbackTarget      pGetLSTgt  = (PFN_GetLSCallbackTarget)k32_fn("GetLSCallbackTarget");
+    PFN_GetLSCallbackTemplate    pGetLSTmpl = (PFN_GetLSCallbackTemplate)k32_fn("GetLSCallbackTemplate");
+    PFN_IsSLCallback             pIsSL      = (PFN_IsSLCallback)k32_fn("IsSLCallback");
+    PFN_GetSLCallbackTarget      pGetSLTgt  = (PFN_GetSLCallbackTarget)k32_fn("GetSLCallbackTarget");
+    PFN_GetSLCallbackTemplate    pGetSLTmpl = (PFN_GetSLCallbackTemplate)k32_fn("GetSLCallbackTemplate");
+    PFN_AllocSLCallback          pAllocSL   = (PFN_AllocSLCallback)k32_fn("AllocSLCallback");
+    PFN_FreeSLCallback           pFreeSL    = (PFN_FreeSLCallback)k32_fn("FreeSLCallback");
 
-    PFN_BaseAttachCompleteThunk  pAttachThk = (PFN_BaseAttachCompleteThunk)GetProcAddress(k32, "BaseAttachCompleteThunk");
-    PFN_BaseCheckRunApp          pChkRunApp = (PFN_BaseCheckRunApp)GetProcAddress(k32, "BaseCheckRunApp");
-    PFN_BaseCleanupAppcompatCache pClnAc    = (PFN_BaseCleanupAppcompatCache)GetProcAddress(k32, "BaseCleanupAppcompatCache");
-    PFN_BaseInitAppcompatCache   pInitAc    = (PFN_BaseInitAppcompatCache)GetProcAddress(k32, "BaseInitAppcompatCache");
-    PFN_BaseFormatTimeOut        pFmtTo     = (PFN_BaseFormatTimeOut)GetProcAddress(k32, "BaseFormatTimeOut");
-    PFN_BaseGenerateAppCompatData pGenAc    = (PFN_BaseGenerateAppCompatData)GetProcAddress(k32, "BaseGenerateAppCompatData");
-    PFN_BaseProcessInitPostImport pPostImp  = (PFN_BaseProcessInitPostImport)GetProcAddress(k32, "BaseProcessInitPostImport");
-    PFN_BaseQueryModuleData      pQryMod    = (PFN_BaseQueryModuleData)GetProcAddress(k32, "BaseQueryModuleData");
-    PFN_BaseSetLastNTError       pSetLastNt = (PFN_BaseSetLastNTError)GetProcAddress(k32, "BaseSetLastNTError");
-    PFN_BaseVerifyUnicodeString  pVerifyU   = (PFN_BaseVerifyUnicodeString)GetProcAddress(k32, "BaseVerifyUnicodeString");
-    PFN_Basep8BitToDynU          p8BitToU   = (PFN_Basep8BitToDynU)GetProcAddress(k32, "Basep8BitStringToDynamicUnicodeString");
-    PFN_BasepAnsiToDynU          pAnsiToU   = (PFN_BasepAnsiToDynU)GetProcAddress(k32, "BasepAnsiStringToDynamicUnicodeString");
-    PFN_BasepAllocActCtxBlk      pAllocAct  = (PFN_BasepAllocActCtxBlk)GetProcAddress(k32, "BasepAllocateActivationContextActivationBlock");
-    PFN_BasepFreeActCtxBlk       pFreeAct   = (PFN_BasepFreeActCtxBlk)GetProcAddress(k32, "BasepFreeActivationContextActivationBlock");
-    PFN_BasepCheckAppCompat      pChkAc     = (PFN_BasepCheckAppCompat)GetProcAddress(k32, "BasepCheckAppCompat");
-    PFN_BasepCheckBadapp         pChkBad    = (PFN_BasepCheckBadapp)GetProcAddress(k32, "BasepCheckBadapp");
-    PFN_BasepCheckWinSafer       pChkSafer  = (PFN_BasepCheckWinSafer)GetProcAddress(k32, "BasepCheckWinSaferRestrictions");
-    PFN_BasepFreeAppCompatData   pFreeAc    = (PFN_BasepFreeAppCompatData)GetProcAddress(k32, "BasepFreeAppCompatData");
-    PFN_BasepMapModuleHandle     pMapMod    = (PFN_BasepMapModuleHandle)GetProcAddress(k32, "BasepMapModuleHandle");
-    PFN_CheckElevation           pChkElev   = (PFN_CheckElevation)GetProcAddress(k32, "CheckElevation");
-    PFN_CheckElevationEnabled    pChkElevEn = (PFN_CheckElevationEnabled)GetProcAddress(k32, "CheckElevationEnabled");
-    PFN_CheckForReadOnlyResource pChkRoRes  = (PFN_CheckForReadOnlyResource)GetProcAddress(k32, "CheckForReadOnlyResource");
-    PFN_RegisterSysMsgHandler    pRegSysMsg = (PFN_RegisterSysMsgHandler)GetProcAddress(k32, "RegisterSysMsgHandler");
-    PFN_WerpCleanupMessageMapping pWerCln   = (PFN_WerpCleanupMessageMapping)GetProcAddress(k32, "WerpCleanupMessageMapping");
-    PFN_WerpInitiateRemoteRecovery pWerRec  = (PFN_WerpInitiateRemoteRecovery)GetProcAddress(k32, "WerpInitiateRemoteRecovery");
-    PFN_WerpNotifyLoadStringResourceEx pWerNtf = (PFN_WerpNotifyLoadStringResourceEx)GetProcAddress(k32, "WerpNotifyLoadStringResourceEx");
-    PFN_WerpStringLookup         pWerLkp    = (PFN_WerpStringLookup)GetProcAddress(k32, "WerpStringLookup");
+    PFN_BaseAttachCompleteThunk  pAttachThk = (PFN_BaseAttachCompleteThunk)k32_fn("BaseAttachCompleteThunk");
+    PFN_BaseCheckRunApp          pChkRunApp = (PFN_BaseCheckRunApp)k32_fn("BaseCheckRunApp");
+    PFN_BaseCleanupAppcompatCache pClnAc    = (PFN_BaseCleanupAppcompatCache)k32_fn("BaseCleanupAppcompatCache");
+    PFN_BaseInitAppcompatCache   pInitAc    = (PFN_BaseInitAppcompatCache)k32_fn("BaseInitAppcompatCache");
+    PFN_BaseFormatTimeOut        pFmtTo     = (PFN_BaseFormatTimeOut)k32_fn("BaseFormatTimeOut");
+    PFN_BaseGenerateAppCompatData pGenAc    = (PFN_BaseGenerateAppCompatData)k32_fn("BaseGenerateAppCompatData");
+    PFN_BaseProcessInitPostImport pPostImp  = (PFN_BaseProcessInitPostImport)k32_fn("BaseProcessInitPostImport");
+    PFN_BaseQueryModuleData      pQryMod    = (PFN_BaseQueryModuleData)k32_fn("BaseQueryModuleData");
+    PFN_BaseSetLastNTError       pSetLastNt = (PFN_BaseSetLastNTError)k32_fn("BaseSetLastNTError");
+    PFN_BaseVerifyUnicodeString  pVerifyU   = (PFN_BaseVerifyUnicodeString)k32_fn("BaseVerifyUnicodeString");
+    PFN_Basep8BitToDynU          p8BitToU   = (PFN_Basep8BitToDynU)k32_fn("Basep8BitStringToDynamicUnicodeString");
+    PFN_BasepAnsiToDynU          pAnsiToU   = (PFN_BasepAnsiToDynU)k32_fn("BasepAnsiStringToDynamicUnicodeString");
+    PFN_BasepAllocActCtxBlk      pAllocAct  = (PFN_BasepAllocActCtxBlk)k32_fn("BasepAllocateActivationContextActivationBlock");
+    PFN_BasepFreeActCtxBlk       pFreeAct   = (PFN_BasepFreeActCtxBlk)k32_fn("BasepFreeActivationContextActivationBlock");
+    PFN_BasepCheckAppCompat      pChkAc     = (PFN_BasepCheckAppCompat)k32_fn("BasepCheckAppCompat");
+    PFN_BasepCheckBadapp         pChkBad    = (PFN_BasepCheckBadapp)k32_fn("BasepCheckBadapp");
+    PFN_BasepCheckWinSafer       pChkSafer  = (PFN_BasepCheckWinSafer)k32_fn("BasepCheckWinSaferRestrictions");
+    PFN_BasepFreeAppCompatData   pFreeAc    = (PFN_BasepFreeAppCompatData)k32_fn("BasepFreeAppCompatData");
+    PFN_BasepMapModuleHandle     pMapMod    = (PFN_BasepMapModuleHandle)k32_fn("BasepMapModuleHandle");
+    PFN_CheckElevation           pChkElev   = (PFN_CheckElevation)k32_fn("CheckElevation");
+    PFN_CheckElevationEnabled    pChkElevEn = (PFN_CheckElevationEnabled)k32_fn("CheckElevationEnabled");
+    PFN_CheckForReadOnlyResource pChkRoRes  = (PFN_CheckForReadOnlyResource)k32_fn("CheckForReadOnlyResource");
+    PFN_RegisterSysMsgHandler    pRegSysMsg = (PFN_RegisterSysMsgHandler)k32_fn("RegisterSysMsgHandler");
+    PFN_WerpCleanupMessageMapping pWerCln   = (PFN_WerpCleanupMessageMapping)k32_fn("WerpCleanupMessageMapping");
+    PFN_WerpInitiateRemoteRecovery pWerRec  = (PFN_WerpInitiateRemoteRecovery)k32_fn("WerpInitiateRemoteRecovery");
+    PFN_WerpNotifyLoadStringResourceEx pWerNtf = (PFN_WerpNotifyLoadStringResourceEx)k32_fn("WerpNotifyLoadStringResourceEx");
+    PFN_WerpStringLookup         pWerLkp    = (PFN_WerpStringLookup)k32_fn("WerpStringLookup");
     PFN_RtlFreeUnicodeString     pRtlFreeU  = (PFN_RtlFreeUnicodeString)GetProcAddress(ntdll, "RtlFreeUnicodeString");
 
     /* BaseFormatTimeOut */
@@ -643,7 +645,7 @@ static void test_base_appcompat_wer_callbacks(HMODULE k32, HMODULE ntdll)
               dyn.Buffer[2] == L'f' && dyn.Buffer[3] == (WCHAR)0x00E9u);
         pRtlFreeU(&dyn);
 
-        PFN_DosPathToSessionPathA pDosA_m1 = (PFN_DosPathToSessionPathA)GetProcAddress(k32, "DosPathToSessionPathA");
+        PFN_DosPathToSessionPathA pDosA_m1 = (PFN_DosPathToSessionPathA)k32_fn("DosPathToSessionPathA");
         const char cp1252_path[] = { 'C', ':', '\\', 'c', 'a', 'f', (char)0xE9, '\0' };
         LPSTR outA_m1 = NULL;
         CHECK(pDosA_m1(5, cp1252_path, &outA_m1) && outA_m1 != NULL);
@@ -812,36 +814,36 @@ static void test_i386_stdcall_arities(HMODULE k32)
     CHECK(hBuf != INVALID_HANDLE_VALUE);
 
     /* 0-arg */
-    CHECK(abi32_esp_drift((const void *)GetProcAddress(k32, "BaseAttachCompleteThunk"), a14, 0, 0, &eax) == 0);
-    CHECK(abi32_esp_drift((const void *)GetProcAddress(k32, "WerpCleanupMessageMapping"), a14, 0, 0, &eax) == 0);
-    CHECK(abi32_esp_drift((const void *)GetProcAddress(k32, "UnregisterConsoleIME"), a14, 0, 0, &eax) == 0);
+    CHECK(abi32_esp_drift((const void *)k32_fn("BaseAttachCompleteThunk"), a14, 0, 0, &eax) == 0);
+    CHECK(abi32_esp_drift((const void *)k32_fn("WerpCleanupMessageMapping"), a14, 0, 0, &eax) == 0);
+    CHECK(abi32_esp_drift((const void *)k32_fn("UnregisterConsoleIME"), a14, 0, 0, &eax) == 0);
 
     /* COORD by value (4 bytes) & SMALL_RECT* (4 bytes) */
     DWORD ctype = 0;
     a14[0] = (unsigned)(uintptr_t)hBuf;
     a14[1] = 0u; /* COORD {0,0} */
     a14[2] = (unsigned)(uintptr_t)&ctype;
-    CHECK(abi32_esp_drift((const void *)GetProcAddress(k32, "GetConsoleCharType"), a14, 3, 0, &eax) == 0 && eax == 1);
+    CHECK(abi32_esp_drift((const void *)k32_fn("GetConsoleCharType"), a14, 3, 0, &eax) == 0 && eax == 1);
 
     SMALL_RECT sr = { 0, 0, 1, 1 };
     a14[0] = (unsigned)(uintptr_t)hBuf;
     a14[1] = (unsigned)(uintptr_t)&sr;
-    CHECK(abi32_esp_drift((const void *)GetProcAddress(k32, "InvalidateConsoleDIBits"), a14, 2, 0, &eax) == 0 && eax == 1);
+    CHECK(abi32_esp_drift((const void *)k32_fn("InvalidateConsoleDIBits"), a14, 2, 0, &eax) == 0 && eax == 1);
 
     a14[0] = (unsigned)(uintptr_t)hBuf;
     a14[1] = (80u) | (25u << 16); /* COORD {80,25} */
-    CHECK(abi32_esp_drift((const void *)GetProcAddress(k32, "SetConsoleMaximumWindowSize"), a14, 2, 0, &eax) == 0 && eax == 1);
+    CHECK(abi32_esp_drift((const void *)k32_fn("SetConsoleMaximumWindowSize"), a14, 2, 0, &eax) == 0 && eax == 1);
 
     /* Large arity: RegisterConsoleVDM (11), BaseCheckRunApp (13), BasepCheckBadapp (14) */
     memset(a14, 0, sizeof(a14));
-    CHECK(abi32_esp_drift((const void *)GetProcAddress(k32, "RegisterConsoleVDM"), a14, 11, 0, &eax) == 0 && eax == 1);
-    CHECK(abi32_esp_drift((const void *)GetProcAddress(k32, "BaseCheckRunApp"), a14, 13, 0, &eax) == 0 && eax == 1);
-    CHECK(abi32_esp_drift((const void *)GetProcAddress(k32, "BasepCheckBadapp"), a14, 14, 0, &eax) == 0 && eax == 0);
-    CHECK(abi32_esp_drift((const void *)GetProcAddress(k32, "BaseQueryModuleData"), a14, 7, 0, &eax) == 0);
-    CHECK(abi32_esp_drift((const void *)GetProcAddress(k32, "BasepCheckWinSaferRestrictions"), a14, 7, 0, &eax) == 0 && eax == 0);
-    CHECK(abi32_esp_drift((const void *)GetProcAddress(k32, "CheckElevation"), a14, 5, 0, &eax) == 0);
-    CHECK(abi32_esp_drift((const void *)GetProcAddress(k32, "WerpNotifyLoadStringResourceEx"), a14, 5, 0, &eax) == 0);
-    CHECK(abi32_esp_drift((const void *)GetProcAddress(k32, "BaseGenerateAppCompatData"), a14, 6, 0, &eax) == 0);
+    CHECK(abi32_esp_drift((const void *)k32_fn("RegisterConsoleVDM"), a14, 11, 0, &eax) == 0 && eax == 1);
+    CHECK(abi32_esp_drift((const void *)k32_fn("BaseCheckRunApp"), a14, 13, 0, &eax) == 0 && eax == 1);
+    CHECK(abi32_esp_drift((const void *)k32_fn("BasepCheckBadapp"), a14, 14, 0, &eax) == 0 && eax == 0);
+    CHECK(abi32_esp_drift((const void *)k32_fn("BaseQueryModuleData"), a14, 7, 0, &eax) == 0);
+    CHECK(abi32_esp_drift((const void *)k32_fn("BasepCheckWinSaferRestrictions"), a14, 7, 0, &eax) == 0 && eax == 0);
+    CHECK(abi32_esp_drift((const void *)k32_fn("CheckElevation"), a14, 5, 0, &eax) == 0);
+    CHECK(abi32_esp_drift((const void *)k32_fn("WerpNotifyLoadStringResourceEx"), a14, 5, 0, &eax) == 0);
+    CHECK(abi32_esp_drift((const void *)k32_fn("BaseGenerateAppCompatData"), a14, 6, 0, &eax) == 0);
 
     CloseHandle(hBuf);
 }

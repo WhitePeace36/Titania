@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include "k32_names.h"
 
 static int failures = 0;
 #define CHECK(cond, fmt, ...) do { \
@@ -275,7 +276,7 @@ static DWORD WINAPI fls_worker(LPVOID arg)
 {
     struct fls_ctx *c = (struct fls_ctx *)arg;
     HMODULE k32 = GetModuleHandleA("kernel32.dll");
-    pFlsSetValue2 fnSet2 = k32 ? (pFlsSetValue2)GetProcAddress(k32, "FlsSetValue2") : NULL;
+    pFlsSetValue2 fnSet2 = k32 ? (pFlsSetValue2)k32_fn("FlsSetValue2") : NULL;
     pFlsGetValue2 fnGet2 = k32 ? (pFlsGetValue2)GetProcAddress(k32, "FlsGetValue2") : NULL;
     c->ok = 1;
     /* Fresh thread: TEB::FlsSlots is NULL initially -> exercises ms_fls_block_new + ms_fls_chunk_new for chunks 0, 1, 2 */

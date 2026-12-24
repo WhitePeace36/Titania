@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include "k32_names.h"
 
 static int g_fails = 0;
 
@@ -270,7 +271,7 @@ int main(void)
         stzi_fn pSTZI = (stzi_fn)GetProcAddress(kb, "SetTimeZoneInformation");
         tzex_fn pS2L = (tzex_fn)GetProcAddress(kb, "SystemTimeToTzSpecificLocalTimeEx");
         tzex_fn pL2S = (tzex_fn)GetProcAddress(kb, "TzSpecificLocalTimeToSystemTimeEx");
-        gdf_fn pGDF = (gdf_fn)GetProcAddress(k32, "GetDaylightFlag");
+        gdf_fn pGDF = (gdf_fn)k32_fn("GetDaylightFlag");
         CHECK(pA2P && pP2A && pSSTA && pSTZI && pS2L && pL2S && pGDF, "time/tz exports missing");
 
         ULONGLONG out = 77, err = 99;
@@ -795,14 +796,14 @@ int main(void)
         CloseHandle(r1); CloseHandle(w1); CloseHandle(r2); CloseHandle(w2);
 
         /* UMS + C4 crafted pointer rejection + M8 DequeueUmsCompletionListItems timeout=0/nonzero */
-        cucl_fn pCUCL = (cucl_fn)GetProcAddress(k32, "CreateUmsCompletionList");
-        ducl_fn pDUCL = (ducl_fn)GetProcAddress(k32, "DeleteUmsCompletionList");
-        ducl_items_fn pDeq = (ducl_items_fn)GetProcAddress(k32, "DequeueUmsCompletionListItems");
-        cutc_fn pCUTC = (cutc_fn)GetProcAddress(k32, "CreateUmsThreadContext");
-        dutc_fn pDUTC = (dutc_fn)GetProcAddress(k32, "DeleteUmsThreadContext");
-        suti_fn pSUTI = (suti_fn)GetProcAddress(k32, "SetUmsThreadInformation");
-        quti_fn pQUTI = (quti_fn)GetProcAddress(k32, "QueryUmsThreadInformation");
-        eum_fn pEUM = (eum_fn)GetProcAddress(k32, "EnterUmsSchedulingMode");
+        cucl_fn pCUCL = (cucl_fn)k32_fn("CreateUmsCompletionList");
+        ducl_fn pDUCL = (ducl_fn)k32_fn("DeleteUmsCompletionList");
+        ducl_items_fn pDeq = (ducl_items_fn)k32_fn("DequeueUmsCompletionListItems");
+        cutc_fn pCUTC = (cutc_fn)k32_fn("CreateUmsThreadContext");
+        dutc_fn pDUTC = (dutc_fn)k32_fn("DeleteUmsThreadContext");
+        suti_fn pSUTI = (suti_fn)k32_fn("SetUmsThreadInformation");
+        quti_fn pQUTI = (quti_fn)k32_fn("QueryUmsThreadInformation");
+        eum_fn pEUM = (eum_fn)k32_fn("EnterUmsSchedulingMode");
         CHECK(pCUCL && pDUCL && pDeq && pCUTC && pDUTC && pSUTI && pQUTI && pEUM, "UMS exports missing");
         {
             DWORD fake_ums[16] = { 0x554D534Cu, 0 };
@@ -857,9 +858,9 @@ int main(void)
         CHECK(pTBP && pTEP && pTBP(1) == 0 && pTEP(1) == 0, "kernel32 timeBeginPeriod/timeEndPeriod failed");
 
         /* Legacy MapLS/MapSL/UnMapLS */
-        mapls_fn pMLS = (mapls_fn)GetProcAddress(k32, "MapLS");
-        mapsl_fn pMSL = (mapsl_fn)GetProcAddress(k32, "MapSL");
-        unmapls_fn pUMLS = (unmapls_fn)GetProcAddress(k32, "UnMapLS");
+        mapls_fn pMLS = (mapls_fn)k32_fn("MapLS");
+        mapsl_fn pMSL = (mapsl_fn)k32_fn("MapSL");
+        unmapls_fn pUMLS = (unmapls_fn)k32_fn("UnMapLS");
         CHECK(pMLS && pMSL && pUMLS, "MapLS/MapSL/UnMapLS missing");
         int dummy = 42;
         DWORD sel = pMLS(&dummy);

@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "k32_names.h"
 
 static int g_failures = 0;
 
@@ -79,7 +80,7 @@ static void test_heaplock_abba(void)
     HMODULE k32 = GetModuleHandleA("kernel32.dll");
     SetThreadDescription_t pSetDesc = (SetThreadDescription_t)(void *)GetProcAddress(k32, "SetThreadDescription");
     GetThreadDescription_t pGetDesc = (GetThreadDescription_t)(void *)GetProcAddress(k32, "GetThreadDescription");
-    HeapCreateTagsW_t pHeapCreateTagsW = (HeapCreateTagsW_t)(void *)GetProcAddress(k32, "HeapCreateTagsW");
+    HeapCreateTagsW_t pHeapCreateTagsW = (HeapCreateTagsW_t)(void *)k32_fn("HeapCreateTagsW");
 
     HGLOBAL hMov = LocalAlloc(LMEM_MOVEABLE | LMEM_ZEROINIT, 64);
     HGLOBAL hWork = LocalAlloc(LMEM_MOVEABLE | LMEM_ZEROINIT, 64);

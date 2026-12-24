@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <wchar.h>
+#include "k32_names.h"
 
 static int fails = 0;
 #define CHECK(cond, fmt, ...) do { \
@@ -123,8 +124,7 @@ static void *get_kb(const char *name)
 
 static void *get_k32(const char *name)
 {
-    HMODULE k32 = GetModuleHandleA("kernel32.dll");
-    return k32 ? (void *)GetProcAddress(k32, name) : NULL;
+    return (void *)k32_fn(name);
 }
 
 static void test_resolution_and_hygiene(void)
@@ -141,7 +141,7 @@ static void test_resolution_and_hygiene(void)
         void *pkb  = (void *)GetProcAddress(kb, kShared18[i]);
         void *pk32 = (void *)GetProcAddress(k32, kShared18[i]);
         CHECK(pkb != NULL, "shared %s missing on kernelbase", kShared18[i]);
-        CHECK(pk32 != NULL, "shared %s missing on kernel32", kShared18[i]);
+        CHECK((pk32 != NULL) == k32_recorded(kShared18[i]), "shared %s on kernel32: %p", kShared18[i], pk32);
     }
     for (size_t i = 0; i < sizeof(kKbOnly38) / sizeof(kKbOnly38[0]); i++) {
         void *pkb  = (void *)GetProcAddress(kb, kKbOnly38[i]);
