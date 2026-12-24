@@ -17,6 +17,7 @@
 #include "console_session.h"
 #include "util/endian.h"
 #include "util/pe_view.h"
+#include "util/res_lang.h"
 #include "util/unwind_lock.h"
 #include "nt_internal.h"
 #include "module_lookup.h"
@@ -1058,24 +1059,10 @@ NTSTATUS res_find_ex(const ResView &rv, const ULONG_PTR *path, ULONG level, bool
         } else {
             if (!n) return ST_RESOURCE_LANG_NOT_FOUND;
             WORD lang = (WORD)(path[2] & 0xFFFFu);
-            auto find_lang = [&](auto pred) -> const RES_ENTRY_ * {
-                for (uint32_t i = 0; i < n; i++)
-                    if (!(ents[i].Name & 0x80000000u) && pred((WORD)ents[i].Name)) return &ents[i];
-                return nullptr;
-            };
             if (exact_lang) {
-                hit = find_lang([&](WORD l) { return l == lang; });
-            } else if (lang && (lang & 0x3FFu) != 0) {
-                hit = find_lang([&](WORD l) { return l == lang; });
-                if (!hit) hit = find_lang([&](WORD l) { return (l & 0x3FFu) == (lang & 0x3FFu); });
-                if (!hit) hit = find_lang([](WORD l) { return (l & 0x3FFu) == 0; });
-            } else {
-                hit = find_lang([&](WORD l) { return l == lang; });
-                if (!hit) hit = find_lang([](WORD l) { return (l & 0x3FFu) == 0; });
-                if (!hit) hit = find_lang([](WORD l) { return l == 0x0409u; });
-                if (!hit) hit = find_lang([](WORD l) { return (l & 0x3FFu) == 9; });
-                if (!hit) hit = &ents[0];
-            }
+                for (uint32_t i = 0; i < n && !hit; i++)
+                    if (!(ents[i].Name & 0x80000000u) && (WORD)ents[i].Name == lang) hit = &ents[i];
+            } else hit = tt::res_pick_language(ents, n, lang);
             if (!hit) return ST_RESOURCE_LANG_NOT_FOUND;
             if (hit->OffsetToData & 0x80000000u) return ST_RESOURCE_DATA_NOT_FOUND;
             if (hit->OffsetToData > rv.lim || rv.lim - hit->OffsetToData < sizeof(RES_DATA_)) return ST_RESOURCE_DATA_NOT_FOUND;

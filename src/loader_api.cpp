@@ -7,6 +7,7 @@
 #include "fingerprint.h"
 #include "util/pe_view.h"
 #include "util/pe_image.h"
+#include "util/res_lang.h"
 #include "util/traced.h"
 #include <new>
 
@@ -2422,10 +2423,6 @@ static bool res_root_at(uint8_t *base, size_t size, res_ctx *c, bool raw_file)
     int n;
     return res_dir(*c, 0, &n) != NULL;   /* a root whose entries run off the image: no resources */
 }
-/* Languages: a specific language matches exactly, then its primary language (SUBLANG_NEUTRAL first), then a neutral
- * resource; otherwise ERROR_RESOURCE_LANG_NOT_FOUND. Language 0 (LANG_NEUTRAL/SUBLANG_NEUTRAL,
- * FindResource) takes neutral, then the user's language (en-US here), any English one, then the
- * first. */
 constexpr NTSTATUS RES_DATA_NOT_FOUND = (NTSTATUS)0xC0000089, RES_TYPE_NOT_FOUND = (NTSTATUS)0xC000008A,
     RES_NAME_NOT_FOUND = (NTSTATUS)0xC000008B, RES_LANG_NOT_FOUND = (NTSTATUS)0xC0000204;
 /* levels as LdrFindResource(Directory)_U: 0 the root directory, 1 the type's directory, 2 the name's
@@ -2448,23 +2445,8 @@ static NTSTATUS res_locate(const res_ctx *c, LPCWSTR type, LPCWSTR name, WORD la
     if (level == 2) { *out = ld; return 0; }
     RES_ENTRY *le = (RES_ENTRY *)(ld + 1);
     if (!n) return RES_LANG_NOT_FOUND;
-    auto find_lang = [&](auto pred) -> RES_ENTRY * { for (int i = 0; i < n; i++) if (!(le[i].Name & 0x80000000) && pred((WORD)le[i].Name)) return &le[i]; return nullptr; };
-    RES_ENTRY *hit = nullptr;
-    if (lang && (lang & 0x3FF) != 0 /* a specific language */) {
-        hit = find_lang([&](WORD l) { return l == lang; });
-        if (!hit) hit = find_lang([&](WORD l) { return l == (lang & 0x3FF); });   /* its SUBLANG_NEUTRAL form */
-        /* then another sublanguage of it, for a specific one only: 0x0807 finds 0x0407, 0x0009 not 0x0409 (Windows 26100,
-         * oracle p13.res.find.ex_en_neutral) */
-        if (!hit && (lang >> 10)) hit = find_lang([&](WORD l) { return (l & 0x3FF) == (lang & 0x3FF); });
-        if (!hit) hit = find_lang([](WORD l) { return (l & 0x3FF) == 0; });
-        if (!hit) return RES_LANG_NOT_FOUND;
-    } else {
-        hit = find_lang([&](WORD l) { return l == lang; });
-        if (!hit) hit = find_lang([](WORD l) { return (l & 0x3FF) == 0; });
-        if (!hit) hit = find_lang([](WORD l) { return l == 0x409; });
-        if (!hit) hit = find_lang([](WORD l) { return (l & 0x3FF) == 9; });
-        if (!hit) hit = &le[0];
-    }
+    const RES_ENTRY *hit = tt::res_pick_language(le, (uint32_t)n, lang);
+    if (!hit) return RES_LANG_NOT_FOUND;
     if (hit->OffsetToData & 0x80000000) return RES_DATA_NOT_FOUND;   /* a directory where data belongs */
     /* the data entry, and the data it names, inside the image */
     if (hit->OffsetToData > c->lim || c->lim - hit->OffsetToData < sizeof(RES_DATA)) return RES_DATA_NOT_FOUND;

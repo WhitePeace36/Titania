@@ -17,6 +17,7 @@
  */
 #include "titania.h"
 #include "module_lookup.h"
+#include "nls.h"
 #include <limits.h>
 #include <string>
 #include <unordered_map>
@@ -154,12 +155,14 @@ const char *system_message(DWORD id)
     if (!s && (id & 0x10000000)) s = table_find(ntdll_messages, sizeof ntdll_messages / sizeof *ntdll_messages, id & ~0x10000000u);
     return s;
 }
-/* the system tables exist in English only; mask to 16-bit LANGID and accept any English sublanguage
- * (en-GB 0x0809, en-AU 0x0C09, en-CA 0x1009, etc.), matching Windows/Wine primary-language fallback */
+/* The system tables exist in English only; mask to 16-bit LANGID and accept any English sublanguage
+ * (en-GB 0x0809, en-AU 0x0C09, en-CA 0x1009, etc.), and the display language Titania reports: a Windows in that
+ * language has the texts, so a program that asks for them gets the English ones, not an empty error text. */
 bool english_ok(DWORD lang)
 {
     WORD primary = (WORD)lang & 0x3FF;
-    return primary == 0 /* LANG_NEUTRAL / USER_DEFAULT / SYSTEM_DEFAULT */ || primary == 9 /* LANG_ENGLISH */;
+    return primary == 0 /* LANG_NEUTRAL / USER_DEFAULT / SYSTEM_DEFAULT */ || primary == 9 /* LANG_ENGLISH */ ||
+           primary == (tt_nls_lcid(tt_nls_ui()) & 0x3FF);
 }
 
 template <typename F> F k32(const char *name) { return (F)tt_builtin_lookup("kernel32", name); }

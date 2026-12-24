@@ -654,8 +654,8 @@ static void test_ldr(void)
     CHECK((void *)de == (void *)FindResourceExW(self, (LPCWSTR)RT_RCDATA, MAKEINTRESOURCEW(100), MAKELANGID(LANG_GERMAN, SUBLANG_GERMAN)));
     ri.Language = MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US);
     CHECK(pLdrFindResource_U(self, &ri, 3, (void **)&en) == 0 && en != de && pLdrAccessResource(self, en, &ptr, NULL) == 0 && !strcmp((char *)ptr, "en-us data"));
-    ri.Language = MAKELANGID(LANG_GERMAN, SUBLANG_GERMAN_SWISS);    /* the primary language matches */
-    CHECK(pLdrFindResource_U(self, &ri, 3, (void **)&p) == 0 && p == de);
+    ri.Language = MAKELANGID(LANG_GERMAN, SUBLANG_GERMAN_SWISS);    /* the primary language is not enough: Windows 11 26100, run 23 q1440.sets.0407,0411.*: ex0807=error_1815 */
+    CHECK(pLdrFindResource_U(self, &ri, 3, (void **)&p) == (NTSTATUS)0xC0000204);
     ri.Language = MAKELANGID(LANG_FRENCH, SUBLANG_FRENCH);
     CHECK(pLdrFindResource_U(self, &ri, 3, &p) == (NTSTATUS)0xC0000204);                    /* STATUS_RESOURCE_LANG_NOT_FOUND */
     ri.Name = 101;
