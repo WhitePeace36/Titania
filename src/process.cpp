@@ -1264,8 +1264,7 @@ static void thread_free_memory(tt_thread *t)
  * its host thread is really gone: that still runs on the TEB's selector and may take a signal on the alt
  * stack while libc winds it down. Every thread start and end frees the listed threads that are gone by
  * then (never waiting for one), so only the last few ended threads are held. Threads ended by
- * TerminateThread or ExitProcess stay parked and keep their memory (Windows does not free a terminated
- * thread's stack either). */
+ * TerminateThread or ExitProcess stay parked and keep their memory (but the program's stack: tt_stopped_stack_free). */
 static void reap_threads(tt_thread *ended)
 {
     tt_thread *gone = NULL;
@@ -2109,6 +2108,19 @@ static void win_stack_free(tt_thread *t)
         __atomic_store_n(&t->stack_base, (void *)NULL, __ATOMIC_RELEASE);
         tt_vm_stack_free(ws);
     }
+}
+/* TerminateThread has stopped t for good and taken apart what it left: its stack goes at once, as on Windows (recorded,
+ * q1440.terminate.2000_threads; bug, NTF-3: it stayed, 1.25 to 2.25 MB of a 32-bit program's 2 GB each time). The host thread
+ * stays in the stop handler, on its signal stack. Kept: a stack that somebody else may still write to or go on with: stopped
+ * in another call of the runtime than a plain wait (a job or a sent message in its frames; with ntdll patched any call may be around the program's code), a user32 thread, a fiber. */
+void tt_stopped_stack_free(tt_thread *t)
+{
+    const tt_win_stack *ws = tt_win_stack_of(t);
+    if (!ws->base || t == main_thread || __atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE) != 1 || !ws->idle || t->msgq ||
+        *(void **)(t->teb + TEB_DeallocationStack) != ws->base || (*(const uint16_t *)(t->teb + TEB_SameTebFlags) & TEB_STF_HAS_FIBER_DATA)) return;
+    tt_nosuspend_enter();
+    win_stack_free(t);
+    tt_nosuspend_leave();
 }
 /* A stack for the program (tt_vm_stack_alloc), with room below it for the host's code: as much as the main thread of a Linux
  * program has. With 32-bit addresses the threads share that room with the program's memory: with their stack 2 MB. */

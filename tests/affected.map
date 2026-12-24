@@ -10263,3 +10263,10 @@ src/winmm_wave.cpp             ^test_sound_callbacks_1440\b
 src/winmm_midi.cpp             ^test_sound_callbacks_1440\b
 src/util/io_threads.h          ^test_sound_callbacks_1440\b
 tests/test_sound_callbacks_1440.c ^test_sound_callbacks_1440\b
+# test_thread_memory_1440: what threads leave of the address space
+src/process.cpp                ^test_thread_memory_1440\b
+src/process_thread.cpp         ^test_thread_memory_1440\b
+src/process_suspend.cpp        ^test_thread_memory_1440\b
+src/stack_room.h               ^test_thread_memory_1440\b
+src/sync.cpp                   ^test_thread_memory_1440\b
+tests/test_thread_memory_1440.c ^test_thread_memory_1440\b
