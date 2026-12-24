@@ -67,7 +67,10 @@ follows it and destroys what it leads to, also outside the named key, and with a
 SHDeleteKey crash (`q1440.regdel.*.link_*`). Here the target is the user's data and stays; no program can depend on losing it. A named key that is itself a link is followed, as
 on Windows; when it leads to a key that it is in, the walk ends at the first link that leads there again (8), and what comes after
 it stays, as recorded (`*_of_the_link.*`).
-`HKCU` is `HKU\.Default`; sign-extended predefined
+`HKCU` is `HKU\<the user's SID>`. The rest of `HKEY_USERS` (`.DEFAULT`, `S-1-5-19`, `S-1-5-20`, loaded hives) is stored in `system.reg` below
+`HKLM\SECURITY\Runtime\Users` (`USERS_KEY`; `key_path`, `apply` and `sync_machine` translate, no tree shows it there); `S-1-5-18` and
+`<SID>_Classes` are links that every process makes. A prefix from before gets the empty accounts at its first start; an older Titania keeps
+the keys as private data it does not show. Sign-extended predefined
 handles (`0xFFFFFFFF80000002`, as 64-bit code passes them) are normalised.
 
 Defaults (`seed_defaults`, every start; written only where missing): the identity values, Windows NT\CurrentVersion,
@@ -136,8 +139,9 @@ The complete `Reg*` A/W API is exported, including `RegGetValue` type filtering 
 their own (`RegSaveKey`, `RegRestoreKey`, `RegLoadKey`, `RegLoadAppKey`, `RegReplaceKey`, and
 `NtSaveKey`/`NtLoadKey`) use the same text format; a loaded hive's file is written anew
 (temp file, fsync, rename) by each change, before the call returns, and by nothing else. The files of the hives below `HKLM` are listed in a
-private volatile key (`mount_files`), so every process can change and unload them; an application hive another process
-has changed is read again first (`refresh_private_hives`). Hives loaded below `HKEY_USERS` exist in the loading process only.
+private volatile key (`mount_files`; one below `HKEY_USERS` as `USER\<name>`), so every process can change and unload them; an application hive another process
+has changed is read again first (`refresh_private_hives`). A file loaded below `HKEY_USERS` is in use (Windows 11 26100,
+`q1440.hives.*`): the same name and file again is 0, another file 5, another name or `RegLoadAppKey` 32; a missing or empty file is a new hive there.
 After `RegReplaceKey` the loaded hive goes on in the old file, the new one is what is loaded next. A key's class name is a `#class="..."` line (a `K` record in the log; older builds
 skip both). Names of `Nt*Key` may hold NULs: such a key or value is one of its own, `\x00` in the files.
 
