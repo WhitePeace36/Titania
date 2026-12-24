@@ -11,6 +11,9 @@
  *   cxxeh64.exe sehdtorthrow     the same with an __except below the destructor's frame
  *   cxxeh64.exe nesteddtorthrow  the same after a collided unwind inside the destructor
  *   cxxeh64.exe nxtry     a throw leaving a noexcept function that has a try block: terminate
+ *   cxxeh64.exe copythrow a copy constructor that throws while the catch variable is made: terminate
+ *   cxxeh64.exe left      catch blocks left by a structured exception or a longjmp (prints CXXEH64 LEFT OK)
+ *   cxxeh64.exe jumps     destructors and copy constructors left without a return, stacks switched in them (prints CXXEH64 JUMPS OK)
  *   cxxeh64.exe stacks    catch blocks on several fibers and on stacks switched by hand (prints CXXEH64 STACKS OK) */
 extern "C" {
 int __cdecl printf(const char *, ...);
@@ -550,6 +553,111 @@ static void stacks()
 
 /* noexcept holds when the function has a try block that does not catch it (EHR-10) */
 NOINLINE void nx_try() noexcept { Local l; try { thrower(6); } catch (int) { printf("FAIL: a double caught as int\n"); } }
+/* a copy constructor that throws while the catch variable is made (EHR-9), also with an exception that it catches itself */
+struct CopyThrows { int v; CopyThrows(int i) : v(i) {} CopyThrows(const CopyThrows &o) : v(o.v) { try { thrower(1); } catch (int i) { v += i; } if (v != 43) throw 5; } };
+NOINLINE void copy_throws(int v) { try { throw CopyThrows(v); } catch (CopyThrows c) { CHECK(c.v == 43); } }
+
+/* ---- a catch block left by what no C++ handler takes: its object is destroyed then, once, while its memory is there (FIS-3, x64: at the
+ * next catch, on a stack used for something else by then) ---- */
+extern "C" int __cdecl _setjmp(void *);
+extern "C" __declspec(noreturn) void __cdecl longjmp(void *, int);
+extern "C" int eha_left(void);
+alignas(16) static char jump[256];
+static int held_live, held_dead;                          /* held_dead: destroyed in memory that is no object any more */
+struct Held { int tag; Held() : tag(0x1440) { held_live++; } Held(const Held &) : tag(0x1440) { held_live++; } ~Held() { if (tag != 0x1440) held_dead++; tag = 0; held_live--; } };
+static bool by_jump;
+NOINLINE void leave() { if (by_jump) longjmp(jump, 1); RaiseException(0xE000123A, 0, 0, nullptr); }
+NOINLINE void leave_catch() { try { throw Held(); } catch (Held &h) { leave(); h.tag = 1; } }
+NOINLINE void leave_two() { Local l; try { throw Held(); } catch (Held &h) { leave_catch(); h.tag = 1; } }
+NOINLINE void leave_nested() { try { throw Held(); } catch (Held &h) { Local l; try { throw Held(); } catch (Held &) { leave(); } h.tag = 1; } }
+NOINLINE int left_by_raise(void (*f)()) { __try { f(); } __except (GetExceptionCode() == 0xE000123A) { return held_live; } return -1; }
+NOINLINE void leave_inner() { try { throw Held(); } catch (Held &h) { if (!by_jump) CHECK(left_by_raise(leave_catch) == 1); CHECK(h.tag == 0x1440); } leave(); }
+NOINLINE int left_by_jump(void (*f)()) { if (_setjmp(jump)) return held_live; f(); return -1; }
+NOINLINE void jump_back() { longjmp(jump, 1); }
+NOINLINE int jump_same() { if (_setjmp(jump)) return held_live; try { throw Held(); } catch (Held &) { longjmp(jump, 1); } return -1; }
+NOINLINE int jump_inside()                                /* a jump inside the catch block leaves nothing */
+{
+    try { throw Held(); } catch (Held &h) { volatile int n = 0; _setjmp(jump); if (!n++) jump_back(); CHECK(n == 2 && held_live == 1 && h.tag == 0x1440); }
+    return held_live;
+}
+NOINLINE int again_inside()                               /* thrown again and caught inside the catch block (FIR-4, FH4: the outer one lost it) */
+{
+    try { throw Held(); } catch (Held &h) { Local l; try { throw; } catch (Held &a) { CHECK(&a == &h); } CHECK(held_live == 1 && h.tag == 0x1440); }
+    return held_live;
+}
+NOINLINE void scribble(int n = 40) { volatile char b[0x700]; for (int i = 0; i < (int)sizeof b; i++) b[i] = 1; if (n) scribble(n - 1); b[0] = 1; }
+static void left()
+{
+    void (*const f[])() = { leave_catch, leave_two, leave_nested, leave_inner };
+    CHECK(again_inside() == 0);
+    for (int i = 0; i < 10; i++) {
+        by_jump = i & 4; held_live = held_dead = 0;
+        int live = i == 9 ? jump_inside() : i == 8 ? jump_same() : (by_jump ? left_by_jump : left_by_raise)(f[i & 3]);
+        scribble();
+        int v = 0;
+        try { throw 2; } catch (int n) { v = n; }
+        if (live || held_live || held_dead || v != 2) printf("FAIL left %d: %d live after it, %d after the next catch, %d destroyed on dead stack, caught %d\n", i, live, held_live, held_dead, v), fails++;
+    }
+    by_jump = false;
+    fails += eha_left();
+}
+
+/* ---- destructors during unwinding and copy constructors of catch variables that do not return: later exceptions are caught as
+ * usual, whoever took this one (FIR-1, FIR-6, FIS-1, FIS-2: what the handler had noted for the call outlived it) ---- */
+extern "C" int eha_jumps(void);
+struct JumpDtor { ~JumpDtor() noexcept(false) { longjmp(jump, 1); } };
+struct JumpCopy { JumpCopy() {} JumpCopy(const JumpCopy &) { longjmp(jump, 1); } };
+NOINLINE void jump_dtor() { JumpDtor d; thrower(1); }
+NOINLINE void throw_jump_copy() { throw JumpCopy(); }
+NOINLINE void dtor_jumps() { try { jump_dtor(); } catch (int) { CHECK(false); } }
+NOINLINE void copy_jumps() { try { throw_jump_copy(); } catch (JumpCopy c) { CHECK(false); } }
+NOINLINE int jump_to(void (*f)()) { if (_setjmp(jump)) return 1; f(); return 0; }
+NOINLINE int dtor_same_jump() { if (_setjmp(jump)) return 1; try { jump_dtor(); } catch (int) {} return 0; }
+NOINLINE int copy_same_jump() { if (_setjmp(jump)) return 1; try { throw_jump_copy(); } catch (JumpCopy c) {} return 0; }
+NOINLINE int plain_seh() { __try { leave(); } __except (1) { return 1; } return 0; }
+NOINLINE int plain_catch() { try { thrower(1); } catch (int i) { return i == 42; } return 0; }
+NOINLINE int deeper(int (*f)(), int n = 4) { volatile char r[0x1000]; r[0] = 1; int v = n ? deeper(f, n - 1) : f(); r[1] = r[0]; return v; }
+static void as_usual(int what)
+{
+    scribble();
+    int a = plain_seh(), b = plain_catch(), c = deeper(plain_seh), d = deeper(plain_catch);
+    if (!(a && b && c && d)) printf("FAIL jumps %d: %d %d %d %d\n", what, a, b, c, d), fails++;
+}
+/* the call switches by hand to a stack at a higher address, where exceptions are caught, and returns */
+static Stack work, upper;
+static int upper_ok, work_ok, work_kind;
+struct SwitchDtor { ~SwitchDtor() noexcept(false) { go(work, upper); } };
+struct SwitchCopy { SwitchCopy() {} SwitchCopy(const SwitchCopy &) { go(work, upper); } };
+NOINLINE void switch_dtor() { SwitchDtor d; thrower(1); }
+NOINLINE void throw_switch_copy() { throw SwitchCopy(); }
+NOINLINE int switches(int dtor) { try { if (dtor) switch_dtor(); else throw_switch_copy(); } catch (SwitchCopy c) { return 1; } catch (int) { return 1; } return 0; }
+static void __cdecl on_upper(void) { for (;;) { upper_ok += plain_catch() + plain_seh(); go(upper, work); } }
+static void __cdecl on_work(void) { for (;;) { work_ok += switches(work_kind); go(work, on_main); } }
+static Stack stack_at(char *room, int size, void (__cdecl *f)(void))
+{
+    void **sp = (void **)(room + size) - 16 + 1;           /* as two_stacks */
+    if (sizeof(void *) == 4) sp += 2;
+    *--sp = (void *)f;
+    for (int i = 0; i < SAVED_REGS; i++) *--sp = nullptr;
+    return { sp, room + size, room, room, (void *)~(decltype(sizeof 0))0, nullptr };
+}
+static void jumps()
+{
+    CHECK(jump_to(dtor_jumps)); as_usual(0);
+    CHECK(jump_to(copy_jumps)); as_usual(1);
+    CHECK(dtor_same_jump()); as_usual(2);
+    CHECK(copy_same_jump()); as_usual(3);
+    fails += eha_jumps(); as_usual(4);
+    char *room = (char *)VirtualAlloc(nullptr, 0x80000, 0x3000, 4);
+    work = stack_at(room, 0x40000, on_work);
+    upper = stack_at(room + 0x40000, 0x40000, on_upper);
+    by_hand = true;
+    for (work_kind = 0; work_kind < 2; work_kind++) {
+        go(on_main, work);
+        CHECK(work_ok == work_kind + 1 && upper_ok == 2 * (work_kind + 1));
+    }
+    as_usual(5);
+}
 int main()
 {
     const char *cmd = GetCommandLineA();
@@ -562,6 +670,23 @@ int main()
         set_terminate(on_terminate);
         try { nx_try(); } catch (double) { printf("FAIL: caught past noexcept\n"); }
         return 1;
+    }
+    if (strstr(cmd, " copythrow")) {
+        set_terminate(on_terminate);
+        copy_throws(1);
+        CHECK(!*__processing_throw());
+        try { copy_throws(2); } catch (int) { printf("FAIL: caught a throw from the copy constructor of a catch variable\n"); }
+        return 1;
+    }
+    if (strstr(cmd, " left")) {
+        left();
+        if (!fails) printf("CXXEH64 LEFT OK\n");
+        return fails != 0;
+    }
+    if (strstr(cmd, " jumps")) {
+        jumps();
+        if (!fails) printf("CXXEH64 JUMPS OK\n");
+        return fails != 0;
     }
     if (strstr(cmd, " stacks")) {
         stacks();
