@@ -101,7 +101,7 @@ bool suspend_begin(tt_thread *t, uint32_t *gen);
 extern pthread_mutex_t suspend_lock;
 bool suspend_signal(tt_thread *t);
 DWORD suspend_thread(tt_thread *t, bool locked, DWORD *err = NULL);
-void suspend_wait(tt_thread *t, uint32_t gen, uint64_t start, uint64_t seen);
+void suspend_wait(tt_thread *t, uint32_t gen, uint64_t start, uint64_t seen, bool event = false);
 void susp_release(tt_thread *t);
 DWORD thread_context(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm = nullptr);
 tt_thread *thread_from_handle(HANDLE h, tt::Ref &ref);

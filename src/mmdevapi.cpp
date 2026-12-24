@@ -17,6 +17,7 @@
 #include "titania.h"
 #include "com.h"
 #include "com_server.h"
+#include "util/stdcall_takes.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "winrt.h"
@@ -508,17 +509,17 @@ WINAPI int64_t tt_TitaniaAudioTest(int what);   /* audio.cpp: test hook */
 TT_EXPORTS("mmdevapi", mmdevapi, TT_X(ActivateAudioInterfaceAsync), TT_X(DriverProc), TT_X(auxMessage), TT_X(midMessage), TT_X(modMessage), TT_X(TitaniaAudioTest),
     { "DllGetClassObject", (void *)tt_mmdevapi_DllGetClassObject }, { "DllCanUnloadNow", (void *)tt_mmdevapi_DllCanUnloadNow },
     { "DllRegisterServer", (void *)tt_mmdevapi_DllRegisterServer }, { "DllUnregisterServer", (void *)tt_mmdevapi_DllRegisterServer },
-    { "#2", (void *)tt_mmdevapi_ord_stub }, { "#3", (void *)tt_mmdevapi_ord_stub }, { "#4", (void *)tt_mmdevapi_ord_stub },
-    { "#5", (void *)tt_mmdevapi_ord_stub }, { "#6", (void *)tt_mmdevapi_ord_stub }, { "#7", (void *)tt_mmdevapi_ord_stub },
-    { "#8", (void *)tt_mmdevapi_ord_stub }, { "#9", (void *)tt_mmdevapi_ord_stub }, { "#10", (void *)tt_mmdevapi_ord_stub },
-    { "#11", (void *)tt_mmdevapi_ord_stub }, { "#12", (void *)tt_mmdevapi_ord_stub }, { "#13", (void *)tt_mmdevapi_ord_stub },
-    { "#14", (void *)tt_mmdevapi_ord_stub }, { "#15", (void *)tt_mmdevapi_ord_stub }, { "#16", (void *)tt_mmdevapi_ord_stub },
-    { "#18", (void *)tt_mmdevapi_ord_stub }, { "#19", (void *)tt_mmdevapi_ord_stub }, { "#20", (void *)tt_mmdevapi_ord_stub },
-    { "#21", (void *)tt_mmdevapi_ord_stub }, { "#22", (void *)tt_mmdevapi_ord_stub }, { "#23", (void *)tt_mmdevapi_ord_stub },
-    { "#24", (void *)tt_mmdevapi_ord_stub }, { "#25", (void *)tt_mmdevapi_ord_stub }, { "#26", (void *)tt_mmdevapi_ord_stub },
-    { "#27", (void *)tt_mmdevapi_ord_stub }, { "#28", (void *)tt_mmdevapi_ord_stub }, { "#29", (void *)tt_mmdevapi_ord_stub },
-    { "#30", (void *)tt_mmdevapi_ord_stub }, { "#31", (void *)tt_mmdevapi_ord_stub }, { "#32", (void *)tt_mmdevapi_ord_stub },
-    { "#33", (void *)tt_mmdevapi_ord_stub }, { "#34", (void *)tt_mmdevapi_ord_stub })
+    { "#2", (void *)tt_mmdevapi_ord_stub }, { "#3", (void *)tt_mmdevapi_ord_stub }, { "#4", (void *)TT_TAKES(tt_mmdevapi_ord_stub, 3) },
+    { "#5", (void *)TT_TAKES(tt_mmdevapi_ord_stub, 1) }, { "#6", (void *)TT_TAKES(tt_mmdevapi_ord_stub, 1) }, { "#7", (void *)TT_TAKES(tt_mmdevapi_ord_stub, 1) },
+    { "#8", (void *)TT_TAKES(tt_mmdevapi_ord_stub, 2) }, { "#9", (void *)TT_TAKES(tt_mmdevapi_ord_stub, 1) }, { "#10", (void *)TT_TAKES(tt_mmdevapi_ord_stub, 2) },
+    { "#11", (void *)TT_TAKES(tt_mmdevapi_ord_stub, 1) }, { "#12", (void *)TT_TAKES(tt_mmdevapi_ord_stub, 2) }, { "#13", (void *)tt_mmdevapi_ord_stub },
+    { "#14", (void *)TT_TAKES(tt_mmdevapi_ord_stub, 1) }, { "#15", (void *)TT_TAKES(tt_mmdevapi_ord_stub, 1) }, { "#16", (void *)TT_TAKES(tt_mmdevapi_ord_stub, 4) },
+    { "#18", (void *)TT_TAKES(tt_mmdevapi_ord_stub, 2) }, { "#19", (void *)TT_TAKES(tt_mmdevapi_ord_stub, 3) }, { "#20", (void *)TT_TAKES(tt_mmdevapi_ord_stub, 3) },
+    { "#21", (void *)TT_TAKES(tt_mmdevapi_ord_stub, 2) }, { "#22", (void *)TT_TAKES(tt_mmdevapi_ord_stub, 2) }, { "#23", (void *)TT_TAKES(tt_mmdevapi_ord_stub, 2) },
+    { "#24", (void *)TT_TAKES(tt_mmdevapi_ord_stub, 2) }, { "#25", (void *)TT_TAKES(tt_mmdevapi_ord_stub, 2) }, { "#26", (void *)TT_TAKES(tt_mmdevapi_ord_stub, 2) },
+    { "#27", (void *)TT_TAKES(tt_mmdevapi_ord_stub, 6) }, { "#28", (void *)TT_TAKES(tt_mmdevapi_ord_stub, 2) }, { "#29", (void *)TT_TAKES(tt_mmdevapi_ord_stub, 2) },
+    { "#30", (void *)TT_TAKES(tt_mmdevapi_ord_stub, 2) }, { "#31", (void *)TT_TAKES(tt_mmdevapi_ord_stub, 2) }, { "#32", (void *)TT_TAKES(tt_mmdevapi_ord_stub, 4) },
+    { "#33", (void *)TT_TAKES(tt_mmdevapi_ord_stub, 2) }, { "#34", (void *)TT_TAKES(tt_mmdevapi_ord_stub, 2) })
 TT_EXPORTS("audioses", audioses,
     { "DllGetClassObject", (void *)tt_audioses_DllGetClassObject }, { "DllCanUnloadNow", (void *)tt_audioses_DllCanUnloadNow },
     { "DllRegisterServer", (void *)tt_audioses_DllRegisterServer }, { "DllUnregisterServer", (void *)tt_audioses_DllRegisterServer })

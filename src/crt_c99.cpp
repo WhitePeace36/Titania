@@ -32,18 +32,19 @@ constexpr int EINVAL_ = 22, ERANGE_ = 34, EDOM_ = 33;
 /* a forbidden argument: ucrtbase.dll calls the program's handler, msvcrt.dll has none (Win11 26100, sweep324 p3.*) */
 template <bool ucrt> constexpr crt_dll ENDS = ucrt ? CRT_UCRT : CRT_MSVCRT;   /* ends a program without a handler: only the recorded calls (sweep324 bare.*) */
 template <bool ucrt> int invalid() { return ucrt ? crt_einval() : fail(EINVAL_); }
-/* domain and range errors set the CRT's errno as the UCRT does */
-template <class T> T checked(T r, T x)
+/* domain and range errors set the CRT's errno as the UCRT does. clear: the sign of a new NaN is clear (Win11 26100, sweep458 crt.ucrtbase.dll.nan.*
+ * of acosh, atanh, log1p, tgamma; bug: the sign the host's libm gives) */
+template <bool clear = false, class T> T checked(T r, T x)
 {
-    if (isnan(r) && !isnan(x)) fail(EDOM_);
+    if (isnan(r) && !isnan(x)) { fail(EDOM_); if (clear) return (T)NAN; }
     else if (isinf(r) && !isinf(x)) fail(ERANGE_);
     return r;
 }
 }
 
 /* ------------------------------------------------------------------ math */
-#define F1(n, c) static CDECL float tt_##n##f(float x) { X87LibmPrecision p; return checked(p.out(c##f(p.in(x))), x); } \
-                 static CDECL double tt_##n##l(double x) { X87LibmPrecision p; return checked(p.out(c(p.in(x))), x); }
+#define F1(n, c) static CDECL float tt_##n##f(float x) { X87LibmPrecision p; return checked<true>(p.out(c##f(p.in(x))), x); } \
+                 static CDECL double tt_##n##l(double x) { X87LibmPrecision p; return checked<true>(p.out(c(p.in(x))), x); }
 #define L1(n) static CDECL double tt_##n##l(double x) { X87LibmPrecision p; return checked(p.out(n(p.in(x))), x); }
 F1(acosh, acosh) F1(asinh, asinh) F1(atanh, atanh) F1(expm1, expm1) F1(log1p, log1p) F1(erf, erf) F1(erfc, erfc)
 F1(tgamma, tgamma) F1(lgamma, lgamma) F1(logb, logb)

@@ -31,6 +31,7 @@
 #include "fingerprint.h"
 #include "util/told_version.h"
 #include "util/guid.h"
+#include "util/ascii.h"
 #include "util/guid_hash.h"
 #include "util/rwlock.h"
 #include "util/pe_view.h"
@@ -102,10 +103,10 @@ struct sxs_set {
     std::unordered_map<std::string, sxs_wc_loc> wndclass_map; /* lowercase windowClass -> entry in wndclass_sec */
     std::unordered_map<std::string, sxs_wc_loc> activatable_map; /* lowercase classId -> entry in activatable_sec */
 };
-/* text: made from a file that is the manifest itself. refs: every reference, 0: not a context (any more). handles: those the program has and gives back with ReleaseActCtx (bug: one release
+/* refs: every reference, 0: not a context (any more). handles: those the program has and gives back with ReleaseActCtx (bug: one release
  * too many took the reference of a thread's frame). names: see redirected_names. The memory of one that ended is used for the next context
  * and for nothing else (next_free), so refs may be looked at without live_lock. */
-struct actctx { DWORD magic; LONG refs, handles; WCHAR *source; WCHAR *asm_dir; bool zombie, no_inherit, text; char *manifest; size_t manifest_len; sxs_set *sxs; alignas(8) uint64_t names; actctx *next_free; };
+struct actctx { DWORD magic; LONG refs, handles; WCHAR *source; WCHAR *asm_dir; bool zombie, no_inherit; char *manifest; size_t manifest_len; sxs_set *sxs; alignas(8) uint64_t names; actctx *next_free; };
 /* What the TEB shows of the thread's stack of activated contexts, Windows' layout: TEB.ActivationContextStackPointer
  * -> ACTIVATION_CONTEXT_STACK.ActiveFrame -> RTL_ACTIVATION_CONTEXT_STACK_FRAME (Previous, ActivationContext, Flags).
  * Programs and Microsoft's DLLs read it directly (bug: the pointer stayed NULL). */
@@ -121,7 +122,7 @@ struct act_frame { actctx *ctx; ULONG_PTR cookie; RTL_ACTCTX_FRAME_ rtl; RTL_ACT
 #define ACTCTX_MAGIC 0x58544341u   /* "ACTX" */
 /* one per thread (act_own), and one per fiber CreateFiber made, as on Windows: act_cur is the running fiber's, NULL
  * for the thread's own (bug: a fiber's activations stayed active in the fiber switched to) */
-#define ACT_FRAMES_MAX 4096   /* Windows: unbounded; a cap keeps a loop that never deactivates from eating the heap */
+#define ACT_FRAMES_MAX (1 << 20)   /* Windows: unbounded (recorded up to 20000, sweep439 many.*); a cap keeps a loop that never deactivates from eating the heap */
 struct act_state { act_frame *stack; int depth, cap; ACTCTX_STACK_ teb; };   /* stack: allocated by the first activation, which few threads and fibers make; grows */
 static __thread act_state act_own, *act_cur, *act_thread_heap;
 static inline act_state &act(void) { return act_cur ? *act_cur : act_own; }
@@ -231,7 +232,7 @@ void tt_actctx_thread_init(void)
     auto it = m.find(t->serial);
     if (it != m.end()) { c = it->second; m.erase(it); __atomic_sub_fetch(&inherit_count, 1, __ATOMIC_RELEASE); }
     pthread_mutex_unlock(&inherit_lock);
-    if (c) act_push(c);
+    if (c && act_push(c)) act_stack[act_depth - 1].cookie = 0;   /* (tt_actctx_thread_ends) */
 }
 extern "C" {
 void tt_combase_winrt_thread_exit(uint64_t serial);
@@ -349,7 +350,7 @@ static void ctx_free(actctx *c)   /* its refs are 0 */
 {
     free(c->source); free(c->asm_dir); free(c->manifest); delete c->sxs;
     c->source = c->asm_dir = nullptr; c->manifest = nullptr; c->sxs = nullptr;
-    c->magic = 0; c->handles = 0; c->zombie = c->no_inherit = c->text = false; c->manifest_len = 0; c->names = 0;
+    c->magic = 0; c->handles = 0; c->zombie = c->no_inherit = false; c->manifest_len = 0; c->names = 0;
     tt::ScopedWrLock lk(live_lock);
     c->next_free = ctx_unused;
     ctx_unused = c;
@@ -409,18 +410,57 @@ void *tt_actctx_hold(void *h)
     return c;
 }
 void tt_actctx_unhold(void *c) { ctx_release((actctx *)c); }
-int tt_actctx_enter(void *c)   /* -> for tt_actctx_leave */
+int tt_actctx_enter(void *c)   /* -> for tt_actctx_leave, tt_actctx_alone; -1: no memory */
 {
     const int depth = act_depth;
     __atomic_add_fetch(&((actctx *)c)->refs, 1, __ATOMIC_ACQ_REL);
-    act_push((actctx *)c);
-    return depth;
+    return act_push((actctx *)c) ? depth : -1;
+}
+/* what tt_actctx_enter made active is on top, and nothing else was left above `depth` (the program can also change the list in the TEB) */
+bool tt_actctx_alone(int depth, void *c)
+{
+    return act_depth == depth + 1 && act_stack[depth].ctx == c && act_teb.ActiveFrame == act_stack[depth].shown;
 }
 void tt_actctx_leave(int depth)   /* and what was activated since (0: all) */
 {
     while (act_depth > depth) ctx_release(act_stack[--act_depth].ctx);
     act_publish();
     if (!act_depth) tt_actctx_used = false;
+}
+/* loader.cpp, around a DLL's entry point: its own context (-> cookie, 0: none). It goes wherever it stands by then: what the DLL activated itself
+ * stays until the DLL gives it back (ACV-3; not recorded, as before) */
+ULONG_PTR tt_actctx_enter_own(void *h)
+{
+    actctx *c = ctx_ref((HANDLE)h);
+    return c ? act_push(c) : 0;
+}
+void tt_actctx_leave_own(ULONG_PTR cookie)
+{
+    act_state &s = act();
+    int i = s.depth - 1;
+    while (i >= 0 && s.stack[i].cookie != cookie) i--;
+    if (i < 0) return;
+    actctx *c = s.stack[i].ctx;
+    for (s.depth--; i < s.depth; i++) {   /* those above move down one */
+        act_frame &f = s.stack[i];
+        const bool callers = s.stack[i + 1].shown != &s.stack[i + 1].rtl;   /* (its Previous only if it still names the frame that was here) */
+        RTL_ACTCTX_FRAME_ *was = nullptr;
+        NTSTATUS st = 0;
+        f = s.stack[i + 1];
+        f.rtl.Previous = i ? s.stack[i - 1].shown : nullptr;
+        if (!callers) f.shown = &f.rtl;
+        else if (tt_probe_read_val(&f.shown->Previous, &was, &st) && was == &f.rtl) tt_probe_write_val(&f.shown->Previous, f.rtl.Previous, &st);
+    }
+    act_publish();
+    if (!s.depth) tt_actctx_used = false;
+    ctx_release(c);
+}
+/* loader.cpp, a thread that ends: what was activated on it goes, also the context of the DLL whose DllMain it ended in; the one it was made
+ * with stays for the DLLs' detach calls (sweep422 inside, thread_that_leaves_A_active) */
+void tt_actctx_thread_ends(void)
+{
+    const int inherited = act_depth && !act_stack[0].cookie;
+    if (act_depth > inherited) tt_actctx_leave(inherited);
 }
 /* a reference of ours becomes one of the program's */
 static inline void ctx_give(actctx *c) { if (c) __atomic_add_fetch(&c->handles, 1, __ATOMIC_ACQ_REL); }
@@ -476,8 +516,7 @@ static int open_reg_ro_nb(const char *path, struct stat *st_out)
     if (st_out) *st_out = st;
     return fd;
 }
-/* *text: from a file that is the manifest itself, not a program or DLL */
-static char *file_manifest(const WCHAR *path, LPCWSTR resname, size_t *len, DWORD *why, bool *text)
+static char *file_manifest(const WCHAR *path, LPCWSTR resname, size_t *len, DWORD *why)
 {
     tt::U8 u(path);
     char *p = tt_win_to_unix(u.c_str());
@@ -508,7 +547,6 @@ static char *file_manifest(const WCHAR *path, LPCWSTR resname, size_t *len, DWOR
         if (!r) *why = rwhy ? rwhy : 1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */;
         return r;
     }
-    *text = true;
     char *m = st.st_size > 0 && (uint64_t)st.st_size < (64u << 20) ? (char *)malloc((size_t)st.st_size + 1) : nullptr;
     if (m) {
         size_t n = (size_t)st.st_size;
@@ -699,8 +737,8 @@ static bool validate_manifest_doc(xmlDocPtr d)
             if (v) xmlFree(v);
             if (!ok) return false;
             has_ver = true;
-        } else if (strcmp((const char *)a->name, "copyright") && (!a->ns || !strcmp((const char *)a->ns->href, "urn:schemas-microsoft-com:asm.v1"))) {
-            return false;   /* (those of other namespaces are ignored, xsi:schemaLocation too: sweep413) */
+        } else if (strcmp((const char *)a->name, "copyright") && !a->ns) {
+            return false;   /* (those with a namespace are ignored: sweep413, sweep437 unknown_attribute) */
         }
     }
     if (!has_ver) return false;
@@ -714,7 +752,10 @@ static bool validate_manifest_doc(xmlDocPtr d)
         const char *nm = colon ? colon + 1 : raw_nm;
         if (!strcmp(nm, "assemblyIdentity") || !strcmp(nm, "dependency") || !strcmp(nm, "noInheritable") ||
             !strcmp(nm, "noInherit") || !strcmp(nm, "comInterfaceExternalProxyStub") || !strcmp(nm, "clrClass") ||
-            !strcmp(nm, "clrSurrogate") || !strcmp(nm, "description")) {
+            !strcmp(nm, "clrSurrogate") || !strcmp(nm, "description") ||
+            /* ignored, but taken (sweep438 list_assembly) */
+            !strcmp(nm, "deployment") || !strcmp(nm, "entryPoint") || !strcmp(nm, "publisherIdentity") || !strcmp(nm, "registryKeys") ||
+            !strcmp(nm, "memberships") || !strcmp(nm, "configuration") || !strcmp(nm, "localization") || !strcmp(nm, "migration") || !strcmp(nm, "feature")) {
             continue;
         } else if (!strcmp(nm, "file")) {
             std::string fn = attr(ch, "name");
@@ -1936,6 +1977,8 @@ static void resolve_set(sxs_set &set, const char *xml, size_t len, const std::st
             if (there && i >= direct) continue;
             ULONG roster = (ULONG)set.asms.size() + 2;
             std::string dep_win_m = unix_to_win_str(a.manifest);
+            if (!a.manifest_xml.empty())   /* a private one: Windows adds .MANIFEST or .DLL to the name (sweep442) */
+                for (size_t k = dep_win_m.rfind('.'); k < dep_win_m.size(); k++) dep_win_m[k] = (char)tt_ascii_toupper((unsigned char)dep_win_m[k]);
             std::string dep_win_d = unix_to_win_str(a.dir);
             if (!dep_win_d.empty() && dep_win_d.back() != '\\') dep_win_d += '\\';
             std::string text = a.manifest_xml;
@@ -2049,7 +2092,9 @@ static void ctx_sxs_make(actctx *c)
         }
     }
     resolve_set(*fresh, c->manifest, c->manifest_len, search_dir, src.c_str(), adir_win);
-    if (c->text) fresh->own_dir = dir_of(u);   /* (recorded for manifest files; the assembly directory does not matter: sweep422 file) */
+    /* the DLL's for a manifest in a DLL; the assembly directory does not matter (sweep422 file, sweep442 res). The program's own manifest was
+     * not asked: as before */
+    if (!u || !tt_main_module || !tt_main_module->unix_path || strcmp(u, tt_main_module->unix_path)) fresh->own_dir = dir_of(u);
     free(u);
     {
         tt::ScopedWrLock wl(sxs_lock);
@@ -2117,7 +2162,9 @@ template <class F> static bool with_sxs_sets(actctx *c, bool want_proc, F &&fn)
 /* The loader, before its ordinary search: the file an activation context redirects `name` (a bare
  * DLL name) to. Looked up in the importing module's own manifest (a DLL's resource 2), the calling
  * thread's active context, then the program's. Called with the loader lock held. */
-extern "C" char *tt_sxs_dll_path(tt_module *importer, const char *name)   /* free it; NULL: not redirected */
+extern "C" char *tt_sxs_dll_path(tt_module *importer, const char *name, bool *missing)   /* free it; NULL: not redirected */
+/* missing: set, and the path is where the file would be, when the active context's own manifest names it and no manifest's file is there: a loaded
+ * module of that name from elsewhere is not it (sweep442 res). NULL: not redirected then */
 {
     const bool want_imp = importer && importer != tt_main_module && !importer->builtin && importer->unix_path;
     actctx *c = act_depth ? act_stack[act_depth - 1].ctx : nullptr;
@@ -2128,7 +2175,7 @@ extern "C" char *tt_sxs_dll_path(tt_module *importer, const char *name)   /* fre
     }
     std::string lname = lower(name);
     if (lname.find('.') == std::string::npos) lname += ".dll";
-    std::string path;
+    std::string path, gone;
     std::vector<std::string> dirs;   /* of the importer's manifest first, then of the active context, then of the program */
     for (;;) {
         bool imp_ready = true;
@@ -2142,7 +2189,11 @@ extern "C" char *tt_sxs_dll_path(tt_module *importer, const char *name)   /* fre
             }
             if (imp_ready && (!c || ctx_sxs_ready(c)) && (!tt_main_module || process_sxs_ready())) {
                 if (imp_set) set_dirs(*imp_set, lname, dirs);
-                if (c) set_dirs(ctx_sxs_rd(c), lname, dirs);
+                if (c) {
+                    const sxs_set &set = ctx_sxs_rd(c);
+                    set_dirs(set, lname, dirs);
+                    if (missing && !set.own_dir.empty() && std::find(set.own_files.begin(), set.own_files.end(), lname) != set.own_files.end()) gone = set.own_dir;
+                }
                 if (tt_main_module) set_dirs(process_sxs_rd(), lname, dirs);
                 break;
             }
@@ -2153,11 +2204,17 @@ extern "C" char *tt_sxs_dll_path(tt_module *importer, const char *name)   /* fre
     }
     const bool found = find_in_dirs(dirs, lname, &path);
     if (found) TT_TRACE("sxs: %s -> %s\n", name, path.c_str());
-    return found ? strdup(path.c_str()) : NULL;
+    else if (!gone.empty()) {
+        char *real = realpath(gone.c_str(), nullptr);   /* (as tt_module.unix_path) */
+        path = std::string(real ? real : gone.c_str()) + "/" + lname;
+        free(real);
+        *missing = true;
+    }
+    return found || !gone.empty() ? strdup(path.c_str()) : NULL;
 }
-extern "C" bool tt_sxs_find_dll(tt_module *importer, const char *name, char *out, size_t outsz)
+extern "C" bool tt_sxs_find_dll(tt_module *importer, const char *name, char *out, size_t outsz, bool *missing)
 {
-    char *path = tt_sxs_dll_path(importer, name);
+    char *path = tt_sxs_dll_path(importer, name, missing);
     if (path) snprintf(out, outsz, "%s", path);
     free(path);
     return path != NULL;
@@ -2332,7 +2389,7 @@ static HANDLE create(const WCHAR *source, bool from_module, HMODULE mod, LPCWSTR
     if (asm_dir && asm_dir[0] && !(c->asm_dir = copy(full_path(asm_dir)))) return fail(ERROR_NOT_ENOUGH_MEMORY);
     DWORD why = 0;
     if (from_module) c->manifest = module_manifest(mod, resname ? resname : (LPCWSTR)(uintptr_t)1, &c->manifest_len, &why);
-    else c->manifest = file_manifest(c->source, resname, &c->manifest_len, &why, &c->text);
+    else c->manifest = file_manifest(c->source, resname, &c->manifest_len, &why);
     if (!c->manifest) {
         if (!resname && why == 1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */) why = 1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */;
         return fail(why ? why : (from_module ? 1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */ : 14001 /* ERROR_SXS_CANT_GEN_ACTCTX */));
@@ -2363,6 +2420,18 @@ static HANDLE create(const WCHAR *source, bool from_module, HMODULE mod, LPCWSTR
     ctx_publish(c);
     tt_set_last_error(0);
     return (HANDLE)c;
+}
+/* loader.cpp: a DLL's own context, from its manifest resource 2; NULL: it has none, or Windows would not make one of it */
+void *tt_actctx_of_dll(HMODULE dll)
+{
+    size_t len = 0;
+    char *xml = module_manifest(dll, (LPCWSTR)(uintptr_t)2, &len);
+    if (!xml) return nullptr;
+    free(xml);
+    const DWORD err = tt_get_last_error();
+    HANDLE h = create(nullptr, true, dll, (LPCWSTR)(uintptr_t)2, nullptr, false);
+    tt_set_last_error(err);
+    return h == INVALID_HANDLE_VALUE ? nullptr : h;
 }
 template <class T> static size_t actctx_min_size(DWORD flags)
 {
@@ -2431,6 +2500,7 @@ static WINAPI HANDLE tt_CreateActCtxA(const ACTCTXA_ *a)
 }
 static WINAPI void tt_AddRefActCtx(HANDLE h) { ctx_give(ctx_ref(h)); }
 static WINAPI void tt_ReleaseActCtx(HANDLE h) { ctx_release_handle(h); }
+void tt_actctx_release(void *h) { ctx_release_handle((HANDLE)h); }   /* loader_api.cpp: tt_actctx_of_dll's */
 static WINAPI BOOL tt_ZombifyActCtx(HANDLE h)
 {
     actctx *c = ctx_ref(h);

@@ -227,6 +227,16 @@ static inline Fn w32_resolve(Fn *slot, const char *dll, const char *name)
 #define W32_FN(ret, dll, name, ...) \
     static ret (WINAPI *s_##name)(__VA_ARGS__) = nullptr; \
     auto fn = w32_resolve(&s_##name, dll, #name)
+/* x86 takes the arguments off the stack, so there an export has as many as Windows' (tests/conformance/
+ * windows-26100-i386-pops.tsv). Those behind Titania's own are not known: W32_X86_MORE takes them and ignores them.
+ * Where Windows has fewer, x86 has W32_X64_ONLY's not. x64 is not recorded: it keeps the arguments it had. */
+#if TT_64
+#define W32_X86_MORE(...)
+#define W32_X64_ONLY(...) , __VA_ARGS__
+#else
+#define W32_X86_MORE(...) , __VA_ARGS__
+#define W32_X64_ONLY(...)
+#endif
 #define W32_FN2(ret, dll, name, ...) \
     static ret (WINAPI *s_##name)(__VA_ARGS__) = nullptr; \
     auto p_##name = w32_resolve(&s_##name, dll, #name)
@@ -1409,7 +1419,7 @@ static WINAPI INT tt_NtGdiOffsetClipRgn(HDC hdc, INT x, INT y)
 }
 
 static WINAPI HDC tt_NtGdiOpenDCW(UNICODE_STRING *device, const void *devmode, UNICODE_STRING *output,
-    ULONG type, BOOL is_display, HANDLE hspool, void *driver_info, void *pdev)
+    ULONG type, BOOL is_display, HANDLE hspool, void *driver_info, void *pdev W32_X86_MORE(ULONG))
 {
     (void)type; (void)hspool; (void)driver_info; (void)pdev;
     std::u16string dev_buf, out_buf;
@@ -2550,8 +2560,11 @@ static WINAPI ULONG_PTR tt_NtUserCallHwndParam(HWND hwnd, ULONG_PTR param, DWORD
     }
 }
 
-static WINAPI LONG tt_NtUserChangeDisplaySettings(UNICODE_STRING *devname, void *devmode, HWND hwnd, DWORD flags, void *lparam)
+static WINAPI LONG tt_NtUserChangeDisplaySettings(UNICODE_STRING *devname, void *devmode W32_X64_ONLY(HWND hwnd), DWORD flags, void *lparam)
 {
+#if !TT_64
+    HWND hwnd = nullptr;   /* reserved, always NULL: taken for the one that Windows' four are without */
+#endif
     std::u16string d;
     const WCHAR *dw = nullptr;
     if (!w32_probe_us(devname, false, d, &dw)) return -2 /* DISP_CHANGE_BADMODE */;
@@ -2602,7 +2615,8 @@ static WINAPI HWND tt_NtUserCreateWindowEx(DWORD ex_style, UNICODE_STRING *class
     return fn ? fn(ex_style, cw, ww, style, x, y, cx, cy, parent, menu, instance, params) : nullptr;
 }
 
-static WINAPI HANDLE tt_NtUserCreateWindowStation(void *attr, DWORD mask, ULONG arg3, ULONG arg4, ULONG arg5, ULONG arg6, ULONG arg7)
+static WINAPI HANDLE tt_NtUserCreateWindowStation(void *attr, DWORD mask, ULONG arg3, ULONG arg4, ULONG arg5, ULONG arg6, ULONG arg7
+    W32_X86_MORE(ULONG))
 {
     (void)arg3; (void)arg4; (void)arg5; (void)arg6; (void)arg7;
     tt_oa oa{};
@@ -2662,7 +2676,7 @@ static WINAPI BOOL tt_NtUserDragDetect(HWND hwnd, int x, int y)
 }
 
 static WINAPI BOOL tt_NtUserDrawIconEx(HDC hdc, INT x0, INT y0, HANDLE icon, INT width, INT height,
-    UINT istep, HANDLE hbr, UINT flags)
+    UINT istep, HANDLE hbr, UINT flags W32_X86_MORE(ULONG, ULONG))
 {
     W32_FN(BOOL, "user32", DrawIconEx, HDC, INT, INT, HANDLE, INT, INT, UINT, HANDLE, UINT);
     return fn ? fn(hdc, x0, y0, icon, width, height, istep, hbr, flags) : FALSE;
@@ -2860,7 +2874,7 @@ static WINAPI HANDLE tt_NtUserGetCursorFrameInfo(HANDLE hCursor, DWORD istep, DW
     return fn ? fn(hCursor, nullptr, istep, rate_jiffies, num_steps) : nullptr;
 }
 
-static WINAPI BOOL tt_NtUserGetCursorPos(W32_POINT *pt)
+static WINAPI BOOL tt_NtUserGetCursorPos(W32_POINT *pt W32_X86_MORE(ULONG))
 {
     if (!pt || !w32_probe_w(pt, sizeof(*pt))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     W32_FN(BOOL, "user32", GetCursorPos, W32_POINT *);
@@ -3145,7 +3159,7 @@ static WINAPI BOOL tt_NtUserIsChildWindowDpiMessageEnabled(HWND hwnd)
     return ((ctx & 0xFu) == 2u && ((ctx >> 4) & 0xFu) >= 2u) ? TRUE : FALSE;
 }
 
-static WINAPI UINT tt_NtUserMapVirtualKeyEx(UINT code, UINT type, HANDLE layout)
+static WINAPI UINT tt_NtUserMapVirtualKeyEx(UINT code, UINT type, HANDLE layout W32_X86_MORE(ULONG))
 {
     W32_FN(UINT, "user32", MapVirtualKeyExW, UINT, UINT, HANDLE);
     return fn ? fn(code, type, layout) : 0;
@@ -3474,7 +3488,7 @@ static WINAPI BOOL tt_NtUserModifyUserStartupInfoFlags(DWORD mask, DWORD flags)
     return TRUE;
 }
 
-static WINAPI void tt_NtUserNotifyIMEStatus(HWND hwnd, UINT status)
+static WINAPI void tt_NtUserNotifyIMEStatus(HWND hwnd, UINT status W32_X86_MORE(ULONG))
 {
     W32_FN(BOOL, "user32", IsWindow, HWND);
     if (!fn || !fn(hwnd)) return;
@@ -3513,7 +3527,7 @@ static WINAPI HANDLE tt_NtUserOpenWindowStation(void *attr, DWORD access)
     return fn ? fn((const WCHAR *)oa.name.c_str(), FALSE, access) : nullptr;
 }
 
-static WINAPI BOOL tt_NtUserPeekMessage(W32_MSG *msg_out, HWND hwnd, UINT first, UINT last, UINT flags)
+static WINAPI BOOL tt_NtUserPeekMessage(W32_MSG *msg_out, HWND hwnd, UINT first, UINT last, UINT flags W32_X86_MORE(ULONG))
 {
     if (!msg_out || !w32_probe_w(msg_out, sizeof(*msg_out))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     W32_FN(BOOL, "user32", PeekMessageW, W32_MSG *, HWND, UINT, UINT, UINT);
@@ -3535,8 +3549,11 @@ static WINAPI BOOL tt_NtUserPostQuitMessage(INT exit_code)
 }
 
 static WINAPI LONG tt_NtUserQueryDisplayConfig(UINT32 flags, UINT32 *paths_count, void *paths,
-    UINT32 *modes_count, void *modes, UINT32 *topology_id)
+    UINT32 *modes_count, void *modes W32_X64_ONLY(UINT32 *topology_id))
 {
+#if !TT_64
+    UINT32 *topology_id = nullptr;
+#endif
     if (!paths_count || !modes_count || !w32_probe_w(paths_count, sizeof(UINT32)) ||
         !w32_probe_w(modes_count, sizeof(UINT32)))
         return ERROR_INVALID_PARAMETER;
@@ -3772,7 +3789,7 @@ static WINAPI BOOL tt_NtUserSetProp(HWND hwnd, const WCHAR *str, HANDLE handle)
     return fn(hwnd, str, handle);
 }
 
-static WINAPI BOOL tt_NtUserSetSysColors(INT count, const INT *colors, const DWORD *values)
+static WINAPI BOOL tt_NtUserSetSysColors(INT count, const INT *colors, const DWORD *values W32_X86_MORE(ULONG))
 {
     if (count < 0) return FALSE;
     if (!count) return TRUE;
@@ -3971,7 +3988,7 @@ static WINAPI BOOL tt_NtUserUpdateLayeredWindow(HWND hwnd, HDC hdc_dst, const W3
     return fn ? fn(hwnd, hdc_dst, pts_dst, size, hdc_src, pts_src, key, blend, flags) : FALSE;
 }
 
-static WINAPI WORD tt_NtUserVkKeyScanEx(WCHAR chr, HANDLE layout)
+static WINAPI WORD tt_NtUserVkKeyScanEx(WCHAR chr, HANDLE layout W32_X86_MORE(ULONG))
 {
     W32_FN(SHORT, "user32", VkKeyScanExW, WCHAR, HANDLE);
     return fn ? (WORD)fn(chr, layout) : (WORD)-1;
@@ -4430,7 +4447,17 @@ static WINAPI ULONG_PTR tt_NtUserGetCursor(void) { W32_FN(ULONG_PTR, "user32", G
 static WINAPI ULONG_PTR tt_NtUserGetCursorInfo(ULONG_PTR a1) { W32_FN(ULONG_PTR, "user32", GetCursorInfo, ULONG_PTR); return fn ? fn(a1) : 0; }
 static WINAPI ULONG_PTR tt_NtUserGetDC(ULONG_PTR a1) { W32_FN(ULONG_PTR, "user32", GetDC, ULONG_PTR); return fn ? fn(a1) : 0; }
 static WINAPI ULONG_PTR tt_NtUserGetDCEx(ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3) { W32_FN(ULONG_PTR, "user32", GetDCEx, ULONG_PTR, ULONG_PTR, ULONG_PTR); return fn ? fn(a1, a2, a3) : 0; }
+#if TT_64
 static WINAPI ULONG_PTR tt_NtUserGetDisplayConfigBufferSizes(ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3) { W32_FN(ULONG_PTR, "user32", GetDisplayConfigBufferSizes, ULONG_PTR, ULONG_PTR, ULONG_PTR); return fn ? fn(a1, a2, a3) : 0; }
+#else
+/* two arguments: the number of modes has no place in them */
+static WINAPI LONG tt_NtUserGetDisplayConfigBufferSizes(UINT flags, UINT *paths)
+{
+    UINT modes = 0;
+    W32_FN(LONG, "user32", GetDisplayConfigBufferSizes, UINT, UINT *, UINT *);
+    return fn ? fn(flags, paths, &modes) : 0;
+}
+#endif
 static WINAPI ULONG_PTR tt_NtUserGetDoubleClickTime(void) { W32_FN(ULONG_PTR, "user32", GetDoubleClickTime, void); return fn ? fn() : 0; }
 static WINAPI ULONG_PTR tt_NtUserGetDpiForMonitor(ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, ULONG_PTR a4) { W32_FN(ULONG_PTR, "user32", GetDpiForMonitorInternal, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR); return fn ? fn(a1, a2, a3, a4) : 0; }
 static WINAPI ULONG_PTR tt_NtUserGetForegroundWindow(void) { W32_FN(ULONG_PTR, "user32", GetForegroundWindow, void); return fn ? fn() : 0; }
@@ -4506,7 +4533,16 @@ static WINAPI ULONG_PTR tt_NtUserRedrawWindow(ULONG_PTR a1, ULONG_PTR a2, ULONG_
 static WINAPI ULONG_PTR tt_NtUserRegisterHotKey(ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, ULONG_PTR a4) { W32_FN(ULONG_PTR, "user32", RegisterHotKey, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR); return fn ? fn(a1, a2, a3, a4) : 0; }
 static WINAPI ULONG_PTR tt_NtUserRegisterRawInputDevices(ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3) { W32_FN(ULONG_PTR, "user32", RegisterRawInputDevices, ULONG_PTR, ULONG_PTR, ULONG_PTR); return fn ? fn(a1, a2, a3) : 0; }
 static WINAPI ULONG_PTR tt_NtUserReleaseCapture(void) { W32_FN(ULONG_PTR, "user32", ReleaseCapture, void); return fn ? fn() : 0; }
+#if TT_64
 static WINAPI ULONG_PTR tt_NtUserReleaseDC(ULONG_PTR a1, ULONG_PTR a2) { W32_FN(ULONG_PTR, "user32", ReleaseDC, ULONG_PTR, ULONG_PTR); return fn ? fn(a1, a2) : 0; }
+#else
+/* one argument, and only the DC says what is to be released */
+static WINAPI INT tt_NtUserReleaseDC(HDC dc)
+{
+    W32_FN(INT, "user32", ReleaseDC, HWND, HDC);
+    return fn ? fn(nullptr, dc) : 0;
+}
+#endif
 static WINAPI ULONG_PTR tt_NtUserRemoveClipboardFormatListener(ULONG_PTR a1) { W32_FN(ULONG_PTR, "user32", RemoveClipboardFormatListener, ULONG_PTR); return fn ? fn(a1) : 0; }
 static WINAPI ULONG_PTR tt_NtUserRemoveMenu(ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3) { W32_FN(ULONG_PTR, "user32", RemoveMenu, ULONG_PTR, ULONG_PTR, ULONG_PTR); return fn ? fn(a1, a2, a3) : 0; }
 static WINAPI ULONG_PTR tt_NtUserReplyMessage(ULONG_PTR a1) { W32_FN(ULONG_PTR, "user32", ReplyMessage, ULONG_PTR); return fn ? fn(a1) : 0; }
@@ -4552,7 +4588,7 @@ static WINAPI ULONG_PTR tt_NtUserShowOwnedPopups(ULONG_PTR a1, ULONG_PTR a2) { W
 static WINAPI ULONG_PTR tt_NtUserShowScrollBar(ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3) { W32_FN(ULONG_PTR, "user32", ShowScrollBar, ULONG_PTR, ULONG_PTR, ULONG_PTR); return fn ? fn(a1, a2, a3) : 0; }
 static WINAPI ULONG_PTR tt_NtUserShowWindow(ULONG_PTR a1, ULONG_PTR a2) { W32_FN(ULONG_PTR, "user32", ShowWindow, ULONG_PTR, ULONG_PTR); return fn ? fn(a1, a2) : 0; }
 static WINAPI ULONG_PTR tt_NtUserShowWindowAsync(ULONG_PTR a1, ULONG_PTR a2) { W32_FN(ULONG_PTR, "user32", ShowWindowAsync, ULONG_PTR, ULONG_PTR); return fn ? fn(a1, a2) : 0; }
-static WINAPI ULONG_PTR tt_NtUserSwitchDesktop(ULONG_PTR a1) { W32_FN(ULONG_PTR, "user32", SwitchDesktop, ULONG_PTR); return fn ? fn(a1) : 0; }
+static WINAPI ULONG_PTR tt_NtUserSwitchDesktop(ULONG_PTR a1 W32_X86_MORE(ULONG, ULONG)) { W32_FN(ULONG_PTR, "user32", SwitchDesktop, ULONG_PTR); return fn ? fn(a1) : 0; }
 static WINAPI ULONG_PTR tt_NtUserToUnicodeEx(ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, ULONG_PTR a4, ULONG_PTR a5, ULONG_PTR a6, ULONG_PTR a7) { W32_FN(ULONG_PTR, "user32", ToUnicodeEx, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR); return fn ? fn(a1, a2, a3, a4, a5, a6, a7) : 0; }
 static WINAPI ULONG_PTR tt_NtUserTrackMouseEvent(ULONG_PTR a1) { W32_FN(ULONG_PTR, "user32", TrackMouseEvent, ULONG_PTR); return fn ? fn(a1) : 0; }
 static WINAPI ULONG_PTR tt_NtUserTrackPopupMenuEx(ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, ULONG_PTR a4, ULONG_PTR a5, ULONG_PTR a6) { W32_FN(ULONG_PTR, "user32", TrackPopupMenuEx, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR); return fn ? fn(a1, a2, a3, a4, a5, a6) : 0; }
@@ -4597,7 +4633,7 @@ static WINAPI uint64_t tt_ABI_Get_currentMonitorTopologyId(void)
 }
 static WINAPI const void *tt_ABI_Get_tooltipStrings(void) { return g_abi_tooltip_strings; }
 
-static WINAPI NTSTATUS tt_NtDCompositionCreateBufferCollection(HANDLE *pHandle)
+static WINAPI NTSTATUS tt_NtDCompositionCreateBufferCollection(HANDLE *pHandle W32_X86_MORE(ULONG, ULONG, ULONG, ULONG))
 {
     NTSTATUS pst = 0;
     if (!pHandle) return (NTSTATUS)0xC000000Du /* STATUS_INVALID_PARAMETER */;
@@ -4623,17 +4659,20 @@ static WINAPI NTSTATUS tt_NtDCompositionSendDwmLpcMessage(void *msg, ULONG size)
 /* the foreground permission is the compositor's activation token (user32 AllowSetForegroundWindow) */
 static WINAPI BOOL tt_NtUserCanCurrentThreadChangeForeground(void) { return tt_wl_may_activate() ? TRUE : FALSE; }
 
-static WINAPI BOOL tt_NtUserConvertToInterceptWindow(HWND hwnd, BOOL fConvert)
+static WINAPI BOOL tt_NtUserConvertToInterceptWindow(HWND hwnd W32_X64_ONLY(BOOL fConvert))
 {
+#if !TT_64
+    BOOL fConvert = TRUE;
+#endif
     W32_FN(BOOL, "user32", ConvertToInterceptWindow, HWND, BOOL);
     return fn ? fn(hwnd, fConvert) : FALSE;
 }
 
 static WINAPI HANDLE tt_NtUserCreateWindowStationEx(void *attr, DWORD mask, HANDLE kbd_file, ULONG kbd_off,
-                                                     void *kbd_names, ULONG kbd_len, DWORD flags)
+                                                     void *kbd_names, ULONG kbd_len, DWORD flags W32_X86_MORE(ULONG, ULONG))
 {
     (void)kbd_file; (void)kbd_off; (void)kbd_names; (void)kbd_len; (void)flags;
-    return tt_NtUserCreateWindowStation(attr, mask, 0, 0, 0, 0, 0);
+    return tt_NtUserCreateWindowStation(attr, mask, 0, 0, 0, 0, 0 W32_X86_MORE(0));
 }
 
 static WINAPI BOOL tt_NtUserEnterMoveSizeLoop(HWND hwnd, W32_POINT pt, UINT hitTest)
@@ -4658,8 +4697,11 @@ static WINAPI DWORD tt_NtUserGetKeyboardInputThreadId(void)
     return fg && p_GetWindowThreadProcessId ? p_GetWindowThreadProcessId(fg, nullptr) : 0;
 }
 
-static WINAPI BOOL tt_NtUserGetLatestInputMessageData(void *data, ULONG size)
+static WINAPI BOOL tt_NtUserGetLatestInputMessageData(void *data W32_X64_ONLY(ULONG size))
 {
+#if !TT_64
+    ULONG size = 4;   /* no size on x86: the least x64 takes */
+#endif
     NTSTATUS pst = 0;
     if (!data || size < 4u || !tt_probe_write_range(data, size, &pst)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -4669,6 +4711,7 @@ static WINAPI BOOL tt_NtUserGetLatestInputMessageData(void *data, ULONG size)
     return TRUE;
 }
 
+#if TT_64
 static WINAPI BOOL tt_NtUserGetPointerIdForPromotion(HWND hwnd, uint32_t *pPointerId)
 {
     NTSTATUS pst = 0;
@@ -4684,6 +4727,9 @@ static WINAPI BOOL tt_NtUserGetPointerIdForPromotion(HWND hwnd, uint32_t *pPoint
     tt_set_last_error(1168u /* ERROR_NOT_FOUND */);
     return FALSE;
 }
+#else
+static WINAPI DWORD tt_NtUserGetPointerIdForPromotion(void) { tt_set_last_error(1168u /* ERROR_NOT_FOUND */); return 0; }
+#endif
 
 static const void *w32_job_key(HANDLE hJob, tt::Ref &pin)
 {
@@ -4733,7 +4779,7 @@ void tt_win32u_job_destroyed(const void *job_data)
 }
 }
 
-static WINAPI BOOL tt_NtUserGrantJobUIRestrictionException(HANDLE hJob, DWORD flags)
+static WINAPI BOOL tt_NtUserGrantJobUIRestrictionException(HANDLE hJob, DWORD flags W32_X86_MORE(ULONG))
 {
     tt::Ref pin;
     const void *key = w32_job_key(hJob, pin);
@@ -4765,12 +4811,18 @@ static WINAPI BOOL tt_NtUserIsInterceptWindow(HWND hwnd, BOOL *pfIntercept)
     return fn ? fn(hwnd, pfIntercept) : FALSE;
 }
 
+#if TT_64
 static WINAPI BOOL tt_NtUserPromotePrimaryPointerToDrag(uint32_t pointerId)
+#else
+static WINAPI BOOL tt_NtUserPromotePrimaryPointerToDrag(void)
+#endif
 {
+#if TT_64
     if (!pointerId) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+#endif
     tt_set_last_error(1168u /* ERROR_NOT_FOUND */);
     return FALSE;
 }
@@ -4797,7 +4849,7 @@ static WINAPI BOOL tt_NtUserRegisterTouchpadCapableWindow(HWND hwnd, BOOL fCapab
     return fn ? fn(hwnd, fCapable) : FALSE;
 }
 
-static WINAPI BOOL tt_NtUserSetAdditionalPowerThrottlingProcess(DWORD pid, DWORD flags)
+static WINAPI BOOL tt_NtUserSetAdditionalPowerThrottlingProcess(DWORD pid, DWORD flags W32_X86_MORE(ULONG))
 {
     if (!pid) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -4827,7 +4879,7 @@ static WINAPI BOOL tt_NtUserSetMaxTouchpadSensitivity(DWORD level)
     return fn ? fn(level) : FALSE;
 }
 
-static WINAPI BOOL tt_NtUserSetProcessWin32Capabilities(DWORD caps)
+static WINAPI BOOL tt_NtUserSetProcessWin32Capabilities(DWORD caps W32_X86_MORE(ULONG))
 {
     tt::ScopedLock lk(g_w32_ext26_lock);
     g_w32_process_caps = caps;

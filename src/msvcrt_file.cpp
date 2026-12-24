@@ -370,17 +370,20 @@ static intptr_t spawn_a(int mode, const char *path, const char *const *argv, con
     free(p); argv_w_free(a); argv_w_free(e);
     return r;
 }
-static CDECL intptr_t tt__wspawnv(int m, const WCHAR *p, const WCHAR *const *a) { return spawn_w(m, p, a, NULL, false); }
-static CDECL intptr_t tt__wspawnve(int m, const WCHAR *p, const WCHAR *const *a, const WCHAR *const *e) { return spawn_w(m, p, a, e, false); }
-static CDECL intptr_t tt__wspawnvp(int m, const WCHAR *p, const WCHAR *const *a) { return spawn_w(m, p, a, NULL, true); }
-static CDECL intptr_t tt__wspawnvpe(int m, const WCHAR *p, const WCHAR *const *a, const WCHAR *const *e) { return spawn_w(m, p, a, e, true); }
-static CDECL intptr_t tt__spawnv(int m, const char *p, const char *const *a) { return spawn_a(m, p, a, NULL, false); }
-static CDECL intptr_t tt__spawnve(int m, const char *p, const char *const *a, const char *const *e) { return spawn_a(m, p, a, e, false); }
-static CDECL intptr_t tt__spawnvp(int m, const char *p, const char *const *a) { return spawn_a(m, p, a, NULL, true); }
-static CDECL intptr_t tt__spawnvpe(int m, const char *p, const char *const *a, const char *const *e) { return spawn_a(m, p, a, e, true); }
+/* a mode that is none is refused before anything else; the handler of ucrtbase.dll, msvcrt.dll has none (Win11 26100, sweep458 crt.*._spawnvp).
+ * Without a handler the call goes on: no recording. D: SHARED for ucrtbase.dll */
+template <crt_dll D> static bool bad_mode(int m) { return (m < 0 || m > 4 /* _P_DETACH */) && crt_refuse<D>(); }
+template <crt_dll D> static CDECL intptr_t tt__wspawnv(int m, const WCHAR *p, const WCHAR *const *a) { return bad_mode<D>(m) ? -1 : spawn_w(m, p, a, NULL, false); }
+template <crt_dll D> static CDECL intptr_t tt__wspawnve(int m, const WCHAR *p, const WCHAR *const *a, const WCHAR *const *e) { return bad_mode<D>(m) ? -1 : spawn_w(m, p, a, e, false); }
+template <crt_dll D> static CDECL intptr_t tt__wspawnvp(int m, const WCHAR *p, const WCHAR *const *a) { return bad_mode<D>(m) ? -1 : spawn_w(m, p, a, NULL, true); }
+template <crt_dll D> static CDECL intptr_t tt__wspawnvpe(int m, const WCHAR *p, const WCHAR *const *a, const WCHAR *const *e) { return bad_mode<D>(m) ? -1 : spawn_w(m, p, a, e, true); }
+template <crt_dll D> static CDECL intptr_t tt__spawnv(int m, const char *p, const char *const *a) { return bad_mode<D>(m) ? -1 : spawn_a(m, p, a, NULL, false); }
+template <crt_dll D> static CDECL intptr_t tt__spawnve(int m, const char *p, const char *const *a, const char *const *e) { return bad_mode<D>(m) ? -1 : spawn_a(m, p, a, e, false); }
+template <crt_dll D> static CDECL intptr_t tt__spawnvp(int m, const char *p, const char *const *a) { return bad_mode<D>(m) ? -1 : spawn_a(m, p, a, NULL, true); }
+template <crt_dll D> static CDECL intptr_t tt__spawnvpe(int m, const char *p, const char *const *a, const char *const *e) { return bad_mode<D>(m) ? -1 : spawn_a(m, p, a, e, true); }
 /* the l variants: argument lists ending with NULL (and the environment after it for le/lpe) */
 #define SPAWN_L(name, C, fn, search, env)                                                              \
-    static CDECL intptr_t name(int m, const C *p, const C *a0, ...)                                    \
+    template <crt_dll D> static CDECL intptr_t name(int m, const C *p, const C *a0, ...)               \
     {                                                                                                  \
         const C *args[256]; int n = 0; args[n++] = a0;                                                 \
         tt_va_list ap; tt_va_start(ap, a0);                                                            \
@@ -389,6 +392,7 @@ static CDECL intptr_t tt__spawnvpe(int m, const char *p, const char *const *a, c
         args[n] = NULL;                                                                                \
         const C *const *e = env ? __builtin_va_arg(ap, const C *const *) : NULL;                       \
         tt_va_end(ap);                                                                                 \
+        if (bad_mode<D>(m)) return -1;                                                                 \
         if (many) { errno = E2BIG; return -1; }                                                        \
         return fn(m, p, args, e, search);                                                              \
     }
@@ -396,10 +400,16 @@ SPAWN_L(tt__spawnl, char, spawn_a, false, false) SPAWN_L(tt__spawnle, char, spaw
 SPAWN_L(tt__spawnlp, char, spawn_a, true, false) SPAWN_L(tt__spawnlpe, char, spawn_a, true, true)
 SPAWN_L(tt__wspawnl, WCHAR, spawn_w, false, false) SPAWN_L(tt__wspawnle, WCHAR, spawn_w, false, true)
 SPAWN_L(tt__wspawnlp, WCHAR, spawn_w, true, false) SPAWN_L(tt__wspawnlpe, WCHAR, spawn_w, true, true)
-static CDECL intptr_t tt__cwait(int *status, intptr_t h, int action)
+template <crt_dll D> static CDECL intptr_t tt__cwait(int *status, intptr_t h, int action)
 {
     (void)action;
-    if (((crt_wait_t)tt_builtin_lookup("kernel32", "WaitForSingleObject"))((HANDLE)h, 0xFFFFFFFF) != 0) { errno = ECHILD; return -1; }
+    /* -1, what a failed _spawn gave, and -2 are the own process and thread here: no wait for them, and msvcrt.dll leaves the status alone
+     * (Win11 26100, sweep458 crt.*._cwait; bug: waited for ever) */
+    const bool own = h == -1 || h == -2;
+    if (own || ((crt_wait_t)tt_builtin_lookup("kernel32", "WaitForSingleObject"))((HANDLE)h, 0xFFFFFFFF) != 0) {
+        if (status && !(own && D == CRT_MSVCRT)) *status = -1;
+        errno = ECHILD; return -1;
+    }
     DWORD code = 0;
     ((crt_gec_t)tt_builtin_lookup("kernel32", "GetExitCodeProcess"))((HANDLE)h, &code);
     if (status) *status = (int)code;
@@ -572,6 +582,13 @@ int64_t tt_crt::ft_to_time(const DWORD *ft) { uint64_t v = ((uint64_t)ft[1] << 3
 /* _stat on a path, as Windows: GetFileAttributesEx's view of the file (read-only flag, Windows path
  * rules: trailing spaces do not count), "X:" alone is not a file, and msvcrt.dll (not the UCRT) refuses
  * a trailing slash except on a root ("C:\"). st_dev and st_rdev are the drive number (C: = 2). */
+/* before 1970 and after 3000 there is no time_t: -1, and EINVAL beside the 0 (Win11 26100, sweep327 stat.*; bug: the number) */
+static int64_t stat_time(int64_t t)
+{
+    if (t >= 0 && t <= MAX_TIME64) return t;
+    errno = EINVAL;
+    return -1;
+}
 extern "C" int tt_crt_stat_path(const WCHAR *path, ms_stat64 *m, bool ucrt)
 {
     if (!m) { crt_einval(); return -1; }
@@ -620,9 +637,9 @@ extern "C" int tt_crt_stat_path(const WCHAR *path, ms_stat64 *m, bool ucrt)
     m->st_mode = win_mode(dir ? 0x4000 : 0x8000, fa.attrs & 0x01, dir || exec_ext(p, n));
     m->st_nlink = 1;
     m->st_size = dir ? 0 : (int64_t)(((uint64_t)fa.size_hi << 32) | fa.size_lo);
-    m->st_mtime_ = ft_to_time(fa.ftw);
-    m->st_atime_ = fa.fta[0] | fa.fta[1] ? ft_to_time(fa.fta) : m->st_mtime_;
-    m->st_ctime_ = fa.ftc[0] | fa.ftc[1] ? ft_to_time(fa.ftc) : m->st_mtime_;
+    m->st_mtime_ = stat_time(ft_to_time(fa.ftw));
+    m->st_atime_ = fa.fta[0] | fa.fta[1] ? stat_time(ft_to_time(fa.fta)) : m->st_mtime_;
+    m->st_ctime_ = fa.ftc[0] | fa.ftc[1] ? stat_time(ft_to_time(fa.ftc)) : m->st_mtime_;
     free(p);
     return 0;
 }
@@ -647,7 +664,7 @@ extern "C" int tt_crt_stat_fd(int fd, ms_stat64 *m)
     m->st_mode = win_mode(dir ? 0x4000 : 0x8000, !(s.st_mode & 0222), dir);
     m->st_size = dir ? 0 : s.st_size;
     tt_file_stamp_seen(s);   /* time() is not a second behind st_mtime */
-    m->st_atime_ = tt_atime(s, birth).tv_sec; m->st_mtime_ = tt_mtime(s, birth).tv_sec; m->st_ctime_ = birth.tv_sec;   /* MS st_ctime: creation */
+    m->st_atime_ = stat_time(tt_atime(s, birth).tv_sec); m->st_mtime_ = stat_time(tt_mtime(s, birth).tv_sec); m->st_ctime_ = stat_time(birth.tv_sec);   /* MS st_ctime: creation */
     return 0;
 }
 static CDECL int tt__wstat64(const WCHAR *p, ms_stat64 *m) { if (!m || !p) return crt_null<CRT_MSVCRT>(); ms_stat64 s; int r = tt_crt_stat_path(p, &s, false); if (!r) *m = s; return r; }   /* a failure leaves *m alone (sweep324 p3._stat64 none) */
@@ -676,11 +693,17 @@ static CDECL int tt__fstat32i64(int fd, ms_stati64 *m)
 TT_EXPORTS("msvcrt", crt_file, TT_X(_fstat32i64), { "_fstati64", TT_64 ? (void *)tt__fstat64 : (void *)tt__fstat32i64 }, TT_X(remove), TT_X(_wremove),
     TT_X(_unlink), TT_X(_wunlink), TT_MSVCRT(rename), TT_X(_wrename), { "_access", (void *)tt__access<false> }, { "_waccess", (void *)tt__waccess<false> },
     { "_access_s", (void *)tt__access_s<false> }, { "_waccess_s", (void *)tt__waccess_s<false> }, TT_X(_mkdir), TT_X(_wmkdir), TT_X(_rmdir), TT_X(_wrmdir), TT_MSVCRT(_chdir), TT_MSVCRT(_chdrive),
-    TT_MSVCRT(_getcwd), TT_MSVCRT(_getdcwd), TT_X(_getdiskfree), TT_X(_stat64), TT_X(_wstat64), { "_fstat64", (void *)fstat64_<CRT_MSVCRT> }, TT_X(_set_abort_behavior), TT_X(_wspawnv), TT_X(_wspawnve), TT_X(_wspawnvp),
-    TT_X(_wspawnvpe), TT_X(_spawnv), TT_X(_spawnve), TT_X(_spawnvp), TT_X(_spawnvpe), TT_X(_spawnl), TT_X(_spawnle), TT_X(_spawnlp), TT_X(_spawnlpe), TT_X(_wspawnl), TT_X(_wspawnle), TT_X(_wspawnlp), TT_X(_wspawnlpe), TT_X(_cwait), TT_X(_wsystem),
+    TT_MSVCRT(_getcwd), TT_MSVCRT(_getdcwd), TT_X(_getdiskfree), TT_X(_stat64), TT_X(_wstat64), { "_fstat64", (void *)fstat64_<CRT_MSVCRT> }, TT_X(_set_abort_behavior), TT_MSVCRT(_wspawnv), TT_MSVCRT(_wspawnve), TT_MSVCRT(_wspawnvp),
+    TT_MSVCRT(_wspawnvpe), TT_MSVCRT(_spawnv), TT_MSVCRT(_spawnve), TT_MSVCRT(_spawnvp), TT_MSVCRT(_spawnvpe), TT_MSVCRT(_spawnl), TT_MSVCRT(_spawnle), TT_MSVCRT(_spawnlp), TT_MSVCRT(_spawnlpe), TT_MSVCRT(_wspawnl), TT_MSVCRT(_wspawnle), TT_MSVCRT(_wspawnlp), TT_MSVCRT(_wspawnlpe), TT_MSVCRT(_cwait), TT_X(_wsystem),
     TT_X(_popen), TT_X(_wpopen), TT_X(_pclose), TT_X(_execv), TT_X(_execve), TT_X(_execvp), TT_X(_execvpe), TT_X(_wexecv), TT_X(_wexecve),
     TT_X(_wexecvp), TT_X(_wexecvpe), TT_X(_execl), TT_X(_execle), TT_X(_execlp), TT_X(_execlpe), TT_X(_wexecl), TT_X(_wexecle), TT_X(_wexeclp),
     TT_X(_wexeclpe), TT_MSVCRT(_chmod), TT_MSVCRT(_wchmod), TT_X(system))
+TT_EXPORTS("ucrtbase", ucrt_spawn,
+    { "_wspawnv", (void *)tt__wspawnv<CRT_SHARED> }, { "_wspawnve", (void *)tt__wspawnve<CRT_SHARED> }, { "_wspawnvp", (void *)tt__wspawnvp<CRT_SHARED> }, { "_wspawnvpe", (void *)tt__wspawnvpe<CRT_SHARED> },
+    { "_spawnv", (void *)tt__spawnv<CRT_SHARED> }, { "_spawnve", (void *)tt__spawnve<CRT_SHARED> }, { "_spawnvp", (void *)tt__spawnvp<CRT_SHARED> }, { "_spawnvpe", (void *)tt__spawnvpe<CRT_SHARED> },
+    { "_spawnl", (void *)tt__spawnl<CRT_SHARED> }, { "_spawnle", (void *)tt__spawnle<CRT_SHARED> }, { "_spawnlp", (void *)tt__spawnlp<CRT_SHARED> }, { "_spawnlpe", (void *)tt__spawnlpe<CRT_SHARED> },
+    { "_wspawnl", (void *)tt__wspawnl<CRT_SHARED> }, { "_wspawnle", (void *)tt__wspawnle<CRT_SHARED> }, { "_wspawnlp", (void *)tt__wspawnlp<CRT_SHARED> }, { "_wspawnlpe", (void *)tt__wspawnlpe<CRT_SHARED> },
+    { "_cwait", (void *)tt__cwait<CRT_SHARED> })
 TT_EXPORTS("ucrtbase", ucrt_access, { "_access", (void *)tt__access<true> }, { "_waccess", (void *)tt__waccess<true> },
     { "_access_s", (void *)tt__access_s<true> }, { "_waccess_s", (void *)tt__waccess_s<true> },
     TT_UCRT(_chdir), TT_UCRT(_getcwd), TT_UCRT(_getdcwd), TT_UCRT(_chmod), TT_UCRT(_wchmod),

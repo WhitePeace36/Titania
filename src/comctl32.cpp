@@ -15,6 +15,7 @@
 #include "com.h"
 #include "nls.h"
 #include "controls_ref.h"
+#include "util/stdcall_takes.h"
 #include "util/endian.h"
 #include "util/guest_probe.h"
 #include <string>
@@ -7249,7 +7250,7 @@ TT_EXPORTS("comctl32", comctl32,
     TT_X(_TrackMouseEvent), TT_X(LoadIconWithScaleDown), TT_X(LoadIconMetric),
     { "#380", (void *)tt_LoadIconMetric }, { "#381", (void *)tt_LoadIconWithScaleDown },
     TT_X(TaskDialogIndirect), TT_X(TaskDialog), { "#344", (void *)tt_TaskDialog }, { "#345", (void *)tt_TaskDialogIndirect },
-    { "#163", (void *)tt_comctl32_ord_stub }, { "#164", (void *)tt_comctl32_ord_stub },
+    { "#163", (void *)TT_TAKES(tt_comctl32_ord_stub, 2) }, { "#164", (void *)TT_TAKES(tt_comctl32_ord_stub, 2) },
     TT_X(SendNotify), { "#341", (void *)tt_SendNotify }, TT_X(SendNotifyEx), { "#342", (void *)tt_SendNotifyEx },
     TT_X(SmoothScrollWindow), { "#382", (void *)tt_SmoothScrollWindow }, { "#383", (void *)tt_DoReaderMode },
     { "#384", (void *)tt_SetPathWordBreakProc } /* ordinal-only: no name in comctl32, shell32 or shlwapi (Win11 26100) */, { "#389", (void *)tt_SHGetProcessDword },

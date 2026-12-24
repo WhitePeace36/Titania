@@ -20,6 +20,12 @@ Two codebase-wide static checks:
       - Checks compilation across src/ with -Waddress-of-packed-member and
         -Wpacked-not-aligned.
 
+  (C) Windows' own numbers (--check-windows-pops, needs neither DWARF nor Wine):
+      what each export takes off the i386 stack against the numbers read from the code of Windows 11's DLLs
+      (tests/conformance/windows-26100-i386-pops.tsv, gen/gen_stack_bytes.py), and the counts of win32u_table.inc and
+      syscall_table.inc, which the system call stubs pop. tools/stack_bytes_known.tsv lists the differences that are
+      known and why they are left; the list only gets shorter: a new difference fails, and so does a line that is right now.
+
 Usage:
   tools/audit_abi.py [options]
   tools/audit_abi.py --binary build32/titania \\
@@ -1336,6 +1342,43 @@ PTR_ALIGN_GUARD_RE = re.compile(r'\btest[blqw]?\s+\$(?:15|0xf)\b|alignas\s*\(\s*
 LOCAL_PIC_CALL_RE = re.compile(r'^(\d+[fb]|__x86\.get_pc_thunk)', re.IGNORECASE)
 
 
+def audit_windows_pops(root: str, exports, disasm):
+    def rows(path):
+        with open(os.path.join(root, path), encoding='utf-8') as f:
+            return [l.rstrip('\n').split('\t') for l in f if l.strip() and l[0] != '#']
+
+    windows = {(d, n): int(b) for d, n, b, _ in rows('tests/conformance/windows-26100-i386-pops.tsv')}
+    known = {(r[0], r[1]): r[2:4] for r in rows('tools/stack_bytes_known.tsv')}
+    with open(os.path.join(root, 'src/ordinals.inc'), encoding='utf-8') as f:
+        ordinals = {(d, n): '#' + o for d, o, n in re.findall(r'\{ "([^"]+)", (\d+), "([^"]+)" \}', f.read())}
+    have, unknown = defaultdict(set), 0
+    for e in exports:   # by its name, and by the ordinal that Windows exports without a name
+        keys = [k for k in ((e.dll, e.name), (e.dll, ordinals.get((e.dll, e.name)))) if k in windows]
+        pops = resolve_pops(e.fn_va, disasm) if keys else set()
+        for k in keys:
+            have[k] |= pops
+            unknown += not pops
+    for path, macro, dll in (('src/win32u_table.inc', r'TT_WIN32U\(', 'win32u'),
+                             ('src/syscall_table.inc', r'TT_SYSCALL\(\w+, ', 'ntdll')):
+        with open(os.path.join(root, path), encoding='utf-8') as f:
+            for m in re.finditer(r'^' + macro + r'(\w+), (?:TT_64 \? -?\d+ : )?(-?\d+)\)', f.read(), re.M):
+                if int(m[2]) >= 0:
+                    have[dll, m[1]].add(4 * int(m[2]))
+    compared, bad = 0, []
+    for key, pops in sorted(have.items()):
+        if key not in windows or not pops:
+            continue
+        compared += 1
+        want = windows[key]
+        if pops == {want}:
+            if key in known:
+                bad.append(f'{key[0]}!{key[1]}: right now ({want}), take its line out of tools/stack_bytes_known.tsv')
+        elif known.get(key) != [str(want), '/'.join(map(str, sorted(pops)))]:
+            bad.append(f'{key[0]}!{key[1]}: takes {sorted(pops)} bytes, Windows {want}')
+    bad += [f'{d}!{n}: in tools/stack_bytes_known.tsv, but not compared' for d, n in known if not have.get((d, n))]
+    return compared, unknown, len(known), bad
+
+
 def audit_asm_alignment(src_dir: str, inc_dir: str):
     """Scan all src/*.S and __asm__/asm blocks in src/ and include/."""
     findings = []
@@ -1598,6 +1641,7 @@ def main():
     ap.add_argument('--src', default=os.path.join(root, 'src'), help='Titania src/ directory')
     ap.add_argument('--include', default=os.path.join(root, 'include'), help='Titania include/ directory')
     ap.add_argument('--check-arity', action='store_true', help='Run Part A: i386 stdcall/cdecl/arity audit')
+    ap.add_argument('--check-windows-pops', action='store_true', help="Run Part C: stack bytes against Windows 11's own code")
     ap.add_argument('--check-align', action='store_true', help='Run Part B1/B3: asm alignment & i386 struct alignment')
     ap.add_argument('--check-packed-warnings', action='store_true',
                     help='Run Part B2: compile check with -Waddress-of-packed-member -Wpacked-not-aligned')
@@ -1605,9 +1649,10 @@ def main():
     ap.add_argument('--report', default='', help='Optional output file path for full audit report')
     args = ap.parse_args()
 
-    run_all = not (args.check_arity or args.check_align or args.check_packed_warnings)
+    run_all = not (args.check_arity or args.check_align or args.check_packed_warnings or args.check_windows_pops)
     do_arity = run_all or args.check_arity
     do_align = run_all or args.check_align
+    do_windows = run_all or args.check_windows_pops
     do_packed = run_all or args.check_packed_warnings
 
     out_lines = []
@@ -1621,27 +1666,37 @@ def main():
     dwarf_subprogs = {}
     struct_findings = []
 
-    if do_arity or do_align:
+    if do_arity or do_align or do_windows:
         if os.path.isfile(args.binary):
             elf = Elf32(args.binary)
             exports, tables_read, src_tt_count, dyn_tables = extract_exports_elf32(elf, args.src)
             target_addrs = {e.fn_va for e in exports}
             emit(f'[ELF32] {args.binary}: {len(exports)} exports from {tables_read} static tables '
                  f'(src TT_EXPORTS count: {src_tt_count}; dynamic/empty tables: {dyn_tables})')
-            dwarf_subprogs, struct_findings = parse_dwarf(
-                args.binary, target_addrs, args.src, args.include, check_structs=do_align
-            )
-            emit(f'[DWARF] resolved {len(dwarf_subprogs)}/{len(target_addrs)} unique export functions'
-                 + (f'; {len(struct_findings)} i386 64-bit struct alignment candidates' if do_align else ''))
-        elif do_arity:
+            if do_arity or do_align:
+                dwarf_subprogs, struct_findings = parse_dwarf(
+                    args.binary, target_addrs, args.src, args.include, check_structs=do_align
+                )
+                emit(f'[DWARF] resolved {len(dwarf_subprogs)}/{len(target_addrs)} unique export functions'
+                     + (f'; {len(struct_findings)} i386 64-bit struct alignment candidates' if do_align else ''))
+        elif do_arity or do_windows:
             sys.exit(f'error: {args.binary} not found; build with `nice -n 12 make -j2 ARCH=i386 runtime`')
+
+    disasm = scan_disasm_i386(args.binary) if do_arity or do_windows else {}
+    if do_windows:
+        compared, unknown, known, bad = audit_windows_pops(root, exports, disasm)
+        emit(f"PART C: stack bytes against Windows 11's own code: {compared} compared, {unknown} not readable, "
+             f"{known} known differences, {len(bad)} findings")
+        for it in bad:
+            emit(f'  {it}')
+        if bad:
+            any_issue = True
 
     if do_arity:
         emit()
         emit('=' * 78)
         emit('PART A: i386 CALLING CONVENTION & ARITY AUDIT (vs Wine upstream .spec)')
         emit('=' * 78)
-        disasm = scan_disasm_i386(args.binary)
         wine_by_dll, wine_by_name = parse_wine_specs(args.wine_specs)
         emit(f'[WINE] parsed {len(wine_by_dll)} Win32 .spec files from {args.wine_specs}')
         stats, findings = audit_arity(exports, disasm, dwarf_subprogs, wine_by_dll, wine_by_name)

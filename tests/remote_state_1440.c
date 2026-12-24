@@ -524,7 +524,8 @@ static void test_monitor(void)
     Sleep(200);
     sh->pad = 1;                        /* then our child */
     CHECK(WaitForSingleObject(own.hProcess, 2000) == WAIT_OBJECT_0);
-    CHECK(WaitForSingleObject(t, 0) == WAIT_TIMEOUT);   /* (TITANIA_TEST_HB_ACCEPT_DELAY: the slow process has not answered yet) */
+    /* the thread too, however slow its process is to answer (recorded: RUN30 KN, sweep468 *.idle.return_77: signaled, 77 after 200 ms) */
+    CHECK(WaitForSingleObject(t, 0) == WAIT_OBJECT_0);
     GetSystemTimeAsFileTime(&after);
     CHECK(GetExitCodeProcess(own.hProcess, &code) && code == 7);
     CHECK(WaitForSingleObject(t, 60000) == WAIT_OBJECT_0);

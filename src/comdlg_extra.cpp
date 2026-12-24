@@ -5,6 +5,7 @@
  *   ChooseFontA/W (modal font face/style/size/effects picker dialog).
  */
 #include "titania.h"
+#include "util/stdcall_takes.h"
 #include "controls_ref.h"
 #include "ui.h"
 #include <mutex>
@@ -1034,4 +1035,4 @@ TT_EXPORTS("comdlg32", comdlg32_extra,
     TT_X(dwLBSubclass), TT_X(dwOKSubclass),
     TT_X(DllCanUnloadNow), TT_X(DllGetClassObject),
     TT_X(Ssync_ANSI_UNICODE_Struct_For_WOW),
-    { "#100", (void *)tt_comdlg32_ord_stub }, { "#101", (void *)tt_comdlg32_ord_stub })
+    { "#100", (void *)TT_TAKES(tt_comdlg32_ord_stub, 4) }, { "#101", (void *)TT_TAKES(tt_comdlg32_ord_stub, 3) })

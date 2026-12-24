@@ -19,15 +19,18 @@
  */
 #include "titania.h"
 #include "console_session.h"
+#include "file_internal.h"
 #include "nt_io.h"
 #include "nt_due.h"
 extern void tt_ov_wake_if_needed(void *ovp);
 extern void tt_complete_io_apc(tt_thread *th, void (WINAPI *apc)(DWORD, DWORD, void *), void *ov, DWORD nt_status, DWORD bytes);
 extern bool tt_console_get_win_dims(HANDLE h, int *win_w, int *win_h, int *max_w, int *max_h);
 #include "nls.h"
+#include "util/stdcall_takes.h"
 #include "util/ascii.h"
 #include "util/exit_code.h"
 #include "util/completing.h"
+#include "util/dos_attrib.h"
 #include "util/guest_probe.h"
 #include "util/host_move.h"
 #include "util/sd_tail.h"
@@ -254,8 +257,11 @@ static bool tx_copy_file_unix(const char *src, const char *dst, int *err_out = n
     int in_fd = open(src, O_RDONLY | O_CLOEXEC);
     if (in_fd < 0) { if (err_out) *err_out = errno; return false; }
     struct stat st{};
-    mode_t mode = (fstat(in_fd, &st) == 0) ? (st.st_mode & 0777u) : 0600u;
-    int out_fd = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode ? mode : 0600u);
+    tt_btime birth{};
+    if (tt_stat_birth(in_fd, "", AT_EMPTY_PATH, &st, &birth)) { if (err_out) *err_out = errno; close(in_fd); return false; }
+    const mode_t mode = st.st_mode & 0777u ? st.st_mode & 0777u : 0600u;
+    /* writable until the end: a read-only file takes no attribute (bug: a transaction with one failed with ERROR_ACCESS_DENIED) */
+    int out_fd = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode | 0200u);
     if (out_fd < 0) {
         int e = errno;
         close(in_fd);
@@ -263,11 +269,15 @@ static bool tx_copy_file_unix(const char *src, const char *dst, int *err_out = n
         return false;
     }
     char buf[16384];
-    /* what the commit puts in the file's place is protected as it was (bug: it had lost its descriptor and attributes) */
+    /* what the commit puts in the file's place is protected as it was (bug: it had lost its descriptor, attributes and times) */
     int copy_err = tt_sd_file_copy(in_fd, out_fd);
     bool ok = !copy_err;
-    ssize_t xl = ok ? fgetxattr(in_fd, "user.DOSATTRIB", buf, 32) : -1;
-    if (xl > 0) fsetxattr(out_fd, "user.DOSATTRIB", buf, (size_t)xl, 0);
+    tt_dos_attrib d{ 0x20 /* FILE_ATTRIBUTE_ARCHIVE */ };
+    const char *leaf = strrchr(src, '/');
+    if (ok && (tt_dos_attrib_get(in_fd, &d) || (leaf && leaf[1] != '.') /* hidden by its name */)) {
+        if (!d.created) d.created = (uint64_t)tt_unix_ft64(&birth);
+        tt_dos_attrib_set(out_fd, d);
+    }
     if (ok && tt_has_streams(src)) tt_mark_streams(dst);   /* they stay under the name: DeleteFile looks for them */
     while (ok && data) {
         ssize_t nr;
@@ -284,6 +294,12 @@ static bool tx_copy_file_unix(const char *src, const char *dst, int *err_out = n
         if (!ok) break;
     }
     close(in_fd);
+    const tt_ftime times[2] = { tt_atime(st, birth), tt_mtime(st, birth) };
+    if (ok && data) tt_set_ftimes(out_fd, nullptr, times);
+    if (ok && !(mode & 0200u)) {   /* a FAT or NTFS drive whose files are root's refuses it, and the copy goes on */
+        (void)!fchmod(out_fd, mode);
+        tt_readonly_attr(out_fd, true);
+    }
     if (close(out_fd) != 0) { if (!copy_err) copy_err = errno; ok = false; }
     if (!ok) {
         (void)unlink(dst);
@@ -767,22 +783,22 @@ DWORD tt_vol_mount_find_take(HANDLE h, DWORD (*accept)(const std::string &item, 
     return err;
 }
 
+bool tt_volume_root(LPCWSTR r, int *drive);   /* file_path.cpp */
 namespace {
 
 static BOOL set_volume_label_impl(const std::u16string *rp_w, const std::u16string *lbl_w)
 {
-    std::string key = "c:\\";
-    if (rp_w) {
-        std::string ru = tt_u16_to_utf8(*rp_w);
-        if (ru.empty()) { tt_set_last_error(ERROR_INVALID_NAME); return FALSE; }
-        key = to_lower_ascii(ru);
-        if (key.size() == 2 && key[1] == ':') key.push_back('\\');
-    }
+    std::u16string root = rp_w ? *rp_w : u"C:\\";
+    if (root.size() == 2 && root[1] == u':') root += u'\\';
     std::u16string lbl = lbl_w ? *lbl_w : std::u16string();
     if (lbl.size() > 32) {
         tt_set_last_error(ERROR_LABEL_TOO_LONG);
         return FALSE;
     }
+    /* as GetVolumeInformation (bug: TRUE for any text, which was then kept for ever) */
+    int drive;
+    if (!tt_volume_root((const WCHAR *)root.c_str(), &drive)) return FALSE;
+    const std::string key = { (char)('a' + drive), ':', '\\' };
     tt::ScopedLock lk(g_dosdev_lock);
     g_vol_labels[key] = std::move(lbl);
     return TRUE;
@@ -791,7 +807,8 @@ static BOOL set_volume_label_impl(const std::u16string *rp_w, const std::u16stri
 static WINAPI BOOL tt_SetVolumeLabelW(const WCHAR *root_path, const WCHAR *volume_name)
 {
     std::u16string rp_w, lbl;
-    if (root_path && !tt_probe_copy_wstr(root_path, rp_w, 4096)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    DWORD err = ERROR_NOACCESS;
+    if (root_path && !tt_probe_copy_wstr_err(root_path, rp_w, 32768, &err, ERROR_PATH_NOT_FOUND)) { tt_set_last_error(err); return FALSE; }
     if (volume_name && !tt_probe_copy_wstr(volume_name, lbl, 64)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return set_volume_label_impl(root_path ? &rp_w : nullptr, volume_name ? &lbl : nullptr);
 }
@@ -801,7 +818,8 @@ static WINAPI BOOL tt_SetVolumeLabelA(const char *root_path, const char *volume_
     std::u16string rp_w, lbl;
     if (root_path) {
         std::string rs;
-        if (!tt_probe_copy_astr(root_path, rs, 4096)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        DWORD err = ERROR_NOACCESS;
+        if (!tt_probe_copy_astr_err(root_path, rs, 32768, &err)) { tt_set_last_error(err); return FALSE; }
         tt::A16 wr(rs.c_str());
         rp_w = wptr_to_u16(wr.c_str());
     }
@@ -4430,52 +4448,49 @@ static WINAPI void tt_UTUnRegister(HMODULE hmod)
 }
 
 /* 0-argument 16-bit flat-thunk / SMapLS / MapHInst helpers (exact 0-byte pop on i386) */
-static std::atomic<uint32_t> g_thunk16_calls{0};
-static DWORD thunk16_nop(uint32_t id) { g_thunk16_calls.fetch_add(id ? 1u : 1u, std::memory_order_relaxed); return 0; }
-
-#define DEF_THUNK0(name, id) static WINAPI DWORD tt_##name(void) { return thunk16_nop(id); }
-DEF_THUNK0(FT_Prolog, 1)
-DEF_THUNK0(FT_Thunk, 2)
-DEF_THUNK0(QT_Thunk, 3)
-DEF_THUNK0(FT_Exit0, 10)
-DEF_THUNK0(FT_Exit4, 11)
-DEF_THUNK0(FT_Exit8, 12)
-DEF_THUNK0(FT_Exit12, 13)
-DEF_THUNK0(FT_Exit16, 14)
-DEF_THUNK0(FT_Exit20, 15)
-DEF_THUNK0(FT_Exit24, 16)
-DEF_THUNK0(FT_Exit28, 17)
-DEF_THUNK0(FT_Exit32, 18)
-DEF_THUNK0(FT_Exit36, 19)
-DEF_THUNK0(FT_Exit40, 20)
-DEF_THUNK0(FT_Exit44, 21)
-DEF_THUNK0(FT_Exit48, 22)
-DEF_THUNK0(FT_Exit52, 23)
-DEF_THUNK0(FT_Exit56, 24)
-DEF_THUNK0(MapHInstLS, 30)
-DEF_THUNK0(MapHInstLS_PN, 31)
-DEF_THUNK0(MapHInstSL, 32)
-DEF_THUNK0(MapHInstSL_PN, 33)
-DEF_THUNK0(SMapLS, 40)
-DEF_THUNK0(SMapLS_IP_EBP_8, 41)
-DEF_THUNK0(SMapLS_IP_EBP_12, 42)
-DEF_THUNK0(SMapLS_IP_EBP_16, 43)
-DEF_THUNK0(SMapLS_IP_EBP_20, 44)
-DEF_THUNK0(SMapLS_IP_EBP_24, 45)
-DEF_THUNK0(SMapLS_IP_EBP_28, 46)
-DEF_THUNK0(SMapLS_IP_EBP_32, 47)
-DEF_THUNK0(SMapLS_IP_EBP_36, 48)
-DEF_THUNK0(SMapLS_IP_EBP_40, 49)
-DEF_THUNK0(SUnMapLS, 50)
-DEF_THUNK0(SUnMapLS_IP_EBP_8, 51)
-DEF_THUNK0(SUnMapLS_IP_EBP_12, 52)
-DEF_THUNK0(SUnMapLS_IP_EBP_16, 53)
-DEF_THUNK0(SUnMapLS_IP_EBP_20, 54)
-DEF_THUNK0(SUnMapLS_IP_EBP_24, 55)
-DEF_THUNK0(SUnMapLS_IP_EBP_28, 56)
-DEF_THUNK0(SUnMapLS_IP_EBP_32, 57)
-DEF_THUNK0(SUnMapLS_IP_EBP_36, 58)
-DEF_THUNK0(SUnMapLS_IP_EBP_40, 59)
+#define DEF_THUNK0(name) static WINAPI DWORD tt_##name(void) { return 0; }
+DEF_THUNK0(FT_Prolog)
+DEF_THUNK0(FT_Thunk)
+DEF_THUNK0(QT_Thunk)
+DEF_THUNK0(FT_Exit0)
+DEF_THUNK0(FT_Exit4)
+DEF_THUNK0(FT_Exit8)
+DEF_THUNK0(FT_Exit12)
+DEF_THUNK0(FT_Exit16)
+DEF_THUNK0(FT_Exit20)
+DEF_THUNK0(FT_Exit24)
+DEF_THUNK0(FT_Exit28)
+DEF_THUNK0(FT_Exit32)
+DEF_THUNK0(FT_Exit36)
+DEF_THUNK0(FT_Exit40)
+DEF_THUNK0(FT_Exit44)
+DEF_THUNK0(FT_Exit48)
+DEF_THUNK0(FT_Exit52)
+DEF_THUNK0(FT_Exit56)
+DEF_THUNK0(MapHInstLS)
+DEF_THUNK0(MapHInstLS_PN)
+DEF_THUNK0(MapHInstSL)
+DEF_THUNK0(MapHInstSL_PN)
+DEF_THUNK0(SMapLS)
+DEF_THUNK0(SMapLS_IP_EBP_8)
+DEF_THUNK0(SMapLS_IP_EBP_12)
+DEF_THUNK0(SMapLS_IP_EBP_16)
+DEF_THUNK0(SMapLS_IP_EBP_20)
+DEF_THUNK0(SMapLS_IP_EBP_24)
+DEF_THUNK0(SMapLS_IP_EBP_28)
+DEF_THUNK0(SMapLS_IP_EBP_32)
+DEF_THUNK0(SMapLS_IP_EBP_36)
+DEF_THUNK0(SMapLS_IP_EBP_40)
+DEF_THUNK0(SUnMapLS)
+DEF_THUNK0(SUnMapLS_IP_EBP_8)
+DEF_THUNK0(SUnMapLS_IP_EBP_12)
+DEF_THUNK0(SUnMapLS_IP_EBP_16)
+DEF_THUNK0(SUnMapLS_IP_EBP_20)
+DEF_THUNK0(SUnMapLS_IP_EBP_24)
+DEF_THUNK0(SUnMapLS_IP_EBP_28)
+DEF_THUNK0(SUnMapLS_IP_EBP_32)
+DEF_THUNK0(SUnMapLS_IP_EBP_36)
+DEF_THUNK0(SUnMapLS_IP_EBP_40)
 #undef DEF_THUNK0
 
 /* ============================================================================
@@ -4829,13 +4844,13 @@ TT_EXPORTS("sechost", sechost_p3_ext,
 
 static WINAPI HRESULT tt_userenv_ord_stub(void) { return (HRESULT)0x80004001u; /* E_NOTIMPL */ }
 TT_EXPORTS("userenv", userenv_win26100_ord,
-    { "#104", (void *)tt_userenv_ord_stub }, { "#122", (void *)tt_userenv_ord_stub }, { "#135", (void *)tt_userenv_ord_stub },
-    { "#137", (void *)tt_userenv_ord_stub }, { "#139", (void *)tt_userenv_ord_stub }, { "#175", (void *)tt_userenv_ord_stub },
-    { "#202", (void *)tt_userenv_ord_stub }, { "#203", (void *)tt_userenv_ord_stub }, { "#206", (void *)tt_userenv_ord_stub },
-    { "#207", (void *)tt_userenv_ord_stub }, { "#208", (void *)tt_userenv_ord_stub }, { "#209", (void *)tt_userenv_ord_stub },
-    { "#210", (void *)tt_userenv_ord_stub }, { "#211", (void *)tt_userenv_ord_stub }, { "#212", (void *)tt_userenv_ord_stub },
-    { "#213", (void *)tt_userenv_ord_stub }, { "#214", (void *)tt_userenv_ord_stub }, { "#217", (void *)tt_userenv_ord_stub },
-    { "#218", (void *)tt_userenv_ord_stub }, { "#219", (void *)tt_userenv_ord_stub })
+    { "#104", (void *)TT_TAKES(tt_userenv_ord_stub, 2) }, { "#122", (void *)TT_TAKES(tt_userenv_ord_stub, 4) }, { "#135", (void *)TT_TAKES(tt_userenv_ord_stub, 2) },
+    { "#137", (void *)TT_TAKES(tt_userenv_ord_stub, 4) }, { "#139", (void *)TT_TAKES(tt_userenv_ord_stub, 12) }, { "#175", (void *)TT_TAKES(tt_userenv_ord_stub, 1) },
+    { "#202", (void *)TT_TAKES(tt_userenv_ord_stub, 3) }, { "#203", (void *)TT_TAKES(tt_userenv_ord_stub, 3) }, { "#206", (void *)tt_userenv_ord_stub },
+    { "#207", (void *)TT_TAKES(tt_userenv_ord_stub, 1) }, { "#208", (void *)TT_TAKES(tt_userenv_ord_stub, 3) }, { "#209", (void *)TT_TAKES(tt_userenv_ord_stub, 7) },
+    { "#210", (void *)TT_TAKES(tt_userenv_ord_stub, 7) }, { "#211", (void *)TT_TAKES(tt_userenv_ord_stub, 2) }, { "#212", (void *)TT_TAKES(tt_userenv_ord_stub, 7) },
+    { "#213", (void *)TT_TAKES(tt_userenv_ord_stub, 2) }, { "#214", (void *)TT_TAKES(tt_userenv_ord_stub, 3) }, { "#217", (void *)TT_TAKES(tt_userenv_ord_stub, 3) },
+    { "#218", (void *)TT_TAKES(tt_userenv_ord_stub, 3) }, { "#219", (void *)TT_TAKES(tt_userenv_ord_stub, 4) })
 
 static WINAPI HRESULT tt_profapi_ord_stub(void) { return (HRESULT)0x80004001u; /* E_NOTIMPL */ }
 TT_EXPORTS("profapi", profapi_win26100_ord,

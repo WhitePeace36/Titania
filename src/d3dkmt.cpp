@@ -959,7 +959,9 @@ struct kmt_mutex_shm {
 
     uint32_t priv_inline_valid;
     uint32_t priv_size;
-    uint64_t reserved[5];
+    uint32_t releasing;       /* with held: a Vulkan submission of the owner releases it when the card has finished */
+    uint32_t reserved0;
+    uint64_t reserved[4];
 
     uint8_t  priv_inline[KMT_KM_INLINE_MAX];
 };
@@ -1217,7 +1219,8 @@ struct kmt_mutex_obj {
             bool wake = false;
             {
                 KmtShmGuard g(shm);
-                if (shm->held && shm->owner_local == 0 && shm->owner_pid == pid && shm->owner_start == start) {
+                /* (releasing: whoever releases it has a reference of his own, this is another one of the same mutex) */
+                if (shm->held && !shm->releasing && shm->owner_local == 0 && shm->owner_pid == pid && shm->owner_start == start) {
                     __atomic_store_n(&shm->held, 0u, __ATOMIC_RELEASE);
                     shm->owner_pid = 0;
                     shm->owner_tid = 0;
@@ -4315,6 +4318,7 @@ static NTSTATUS kmt_acquire_mutex_shm(const std::shared_ptr<kmt_mutex_obj> &obj,
     uint32_t my_tid = kmt_my_tid();
     uint64_t my_start = kmt_my_start();
 
+    bool flushed = false;
     KmtShmGuard g(shm);
     for (;;) {
         if (local_alive && !*local_alive) return KMT_STATUS_INVALID_HANDLE;
@@ -4364,6 +4368,13 @@ static NTSTATUS kmt_acquire_mutex_shm(const std::shared_ptr<kmt_mutex_obj> &obj,
             if (!shm->held && shm->key == key) continue;
         }
 
+        if (!flushed && shm->held && shm->releasing && shm->owner_pid == my_pid) {
+            flushed = true;
+            g.unlock();
+            tt_vk_km_flush();
+            g.relock();
+            continue;
+        }
         if (immediate) return KMT_STATUS_TIMEOUT;
 
         struct timespec now = {};
@@ -5415,10 +5426,17 @@ int tt_kmt_vk_keyed_mutex_acquire(const std::shared_ptr<kmt_mutex_obj> &km, uint
     {
         uint32_t my_pid = kmt_my_pid();
         uint64_t my_start = kmt_my_start();
-        KmtShmGuard g(km->shm);
-        if (km->shm->held && km->shm->owner_pid == my_pid &&
-            km->shm->owner_start == my_start && km->shm->owner_local == 0)
-            return -2;   /* Win11: double-acquiring a Vulkan-owned keyed mutex fails with VK_ERROR_UNKNOWN */
+        kmt_mutex_shm *shm = km->shm;
+        KmtShmGuard g(shm);
+        while (shm->held && shm->owner_pid == my_pid && shm->owner_start == my_start && shm->owner_local == 0) {
+            if (!shm->releasing) return -2;   /* Win11: double-acquiring a Vulkan-owned keyed mutex fails with VK_ERROR_UNKNOWN */
+            uint32_t seq = __atomic_load_n(&shm->wait_seq, __ATOMIC_RELAXED);
+            shm->waiters++;
+            g.unlock();
+            kmt_futex_wait_rel(&shm->wait_seq, seq, nullptr);
+            g.relock();
+            if (shm->waiters > 0) shm->waiters--;
+        }
     }
     bool immediate = (timeout_ms == 0);
     bool timed = (timeout_ms != 0 && timeout_ms != 0xFFFFFFFFu);
@@ -5452,10 +5470,18 @@ void tt_kmt_vk_keyed_mutex_release(const std::shared_ptr<kmt_mutex_obj> &km, uin
         km->shm->owner_tid = 0;
         km->shm->owner_start = 0;
         km->shm->owner_local = 0;
+        km->shm->releasing = 0;
         kmt_shm_bump_seq_locked(km->shm);
         wake = km->shm->waiters > 0;
     }
     if (wake) kmt_shm_wake_all(km->shm);
+}
+
+void tt_kmt_vk_keyed_mutex_releasing(const std::shared_ptr<kmt_mutex_obj> &km)
+{
+    if (!km || !km->shm) return;
+    KmtShmGuard g(km->shm);
+    if (km->shm->held && km->shm->owner_local == 0 && km->shm->owner_pid == kmt_my_pid() && km->shm->owner_start == kmt_my_start()) km->shm->releasing = 1;
 }
 
 static std::shared_ptr<kmt_mutex_obj> kmt_resource_get_km(const std::shared_ptr<kmt_resource_obj> &res,

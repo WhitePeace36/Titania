@@ -550,6 +550,26 @@ static void member(const char *tn, const char *exe, DWORD flags)
     for (int i = 0; i < 2; i++) { CloseHandle(p[i]); CloseHandle(th[i]); }
     CloseHandle(job); CloseHandle(go);
 }
+/* NCJ-1: PRESERVE_JOB_TIME with JOB_TIME takes the new time over the old one. Windows 11 26100, x64 and x86: sweep460 q1440.jobtime.after_4.*, after_44.* */
+static void job_time(void)
+{
+    static const LONGLONG t[] = { 200000000, -1, 1, 0 };
+    for (int first = 0x4; first <= 0x44; first += 0x40) for (int i = 0; i < 4; i++) {
+        HANDLE job = CreateJobObjectA(NULL, NULL); JOBOBJECT_BASIC_LIMIT_INFORMATION b = { 0 }; const LONGLONG want = t[i] ? t[i] : 700000000;
+        b.LimitFlags = first; b.PerJobUserTimeLimit.QuadPart = 700000000;
+        CHECK(SetInformationJobObject(job, JobObjectBasicLimitInformation, &b, sizeof b), "%x: %lu", first, GetLastError());
+        b.LimitFlags = 0x44; b.PerJobUserTimeLimit.QuadPart = t[i]; SetLastError(0);
+        const BOOL r = SetInformationJobObject(job, JobObjectBasicLimitInformation, &b, sizeof b);
+        CHECK(r == !!t[i] && GetLastError() == (t[i] ? 0u : 87u), "44h with %lld after %x: %d, %lu", t[i], first, r, GetLastError());
+        for (int k = 0; k < 2; k++) {   /* then 40h alone: it stays */
+            CHECK(QueryInformationJobObject(job, JobObjectBasicLimitInformation, &b, sizeof b, NULL) && b.LimitFlags == 4 && b.PerJobUserTimeLimit.QuadPart == want,
+                  "%lld after %x, %d: flags %lx, time %lld", t[i], first, k, b.LimitFlags, b.PerJobUserTimeLimit.QuadPart);
+            b.LimitFlags = 0x40; b.PerJobUserTimeLimit.QuadPart = 5;
+            CHECK(SetInformationJobObject(job, JobObjectBasicLimitInformation, &b, sizeof b), "40h: %lu", GetLastError());
+        }
+        CloseHandle(job);
+    }
+}
 enum { U_MS = 150, U_MEM = 20 << 20, U_READ = 1 << 20 };
 static ULONGLONG cpu(void) { FILETIME c, e, k, u; GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u); return u.dwLowDateTime | (ULONGLONG)u.dwHighDateTime << 32; }
 static int user(HANDLE done, HANDLE go, int deep)   /* deep: its own child does it */
@@ -758,6 +778,7 @@ int main(int argc, char **argv)
         } else if (!strcmp(mode, "finished")) {
             finished();
         } else if (!strcmp(mode, "member")) {
+            job_time();
             member("this architecture", self, JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK);
             member("this architecture", self, JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_PROCESS_MEMORY);
             if (other[0]) member("the other architecture", other, JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_PROCESS_MEMORY);

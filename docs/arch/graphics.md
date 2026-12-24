@@ -27,6 +27,8 @@
 - Function pointers come from the host loader's instance-level trampolines, which are valid
   for every device. With one driver installed, a device's functions (`vkCmd*` too) are the driver's own, without the
   loader's hop (`real_gdpa`, `special_direct_ok` in `src/vulkan.cpp`).
+- **Keyed mutexes** (`VK_KHR_win32_keyed_mutex`): a submission that releases one returns at once; a thread of its queue releases when the card has
+  finished (`km_releaser`). A Vulkan acquire in the same process waits for a release under way, a D3DKMT one keeps its time limit.
 - **DXVK requirements** (from its import table: 237 imports across kernel32, msvcrt, user32,
   gdi32, advapi32, setupapi and version) are all provided. The D3DKMT entry points (shared resources, synchronisation objects) are in `src/d3dkmt.cpp`. `D3DKMTGetScanLine` and `D3DKMTWaitForVerticalBlankEvent(2)` follow
   the monitor's vblank grid from `wp_presentation` feedback (`src/vblank.cpp`; scan lines from the

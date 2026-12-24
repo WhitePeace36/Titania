@@ -148,7 +148,8 @@ process and its children always see each other.
   The settings another process may set and read (priority class and base priority, boost, page and I/O priority,
   throttling, working-set limits) need no answer: they are kept only in the one page each process shares
   (`src/proc_page.h`), read and written there by both sides. The monitor thread, which sees every child end, never waits
-  for another process: a thread's exit code is asked for on a thread of its own (`rthread_code_worker`).
+  for another process. The end of another process's thread: that process writes it down in its page and wakes the futex
+  `watch` there; one thread of ours for each process with opened threads sleeps on it (`rthread_watcher` in `src/spawn.cpp`).
 - **A process that is still starting** (`put_off_reason` in `src/hbroker.cpp`): calls that need its image or its main thread
   (CreateRemoteThread, a debugger, memory layout, suspend, contexts, APCs) stay unread in their socket until
   `tt_hbroker_ready()`, just before the main thread waits for its start; so a `CREATE_SUSPENDED` process answers at once. The

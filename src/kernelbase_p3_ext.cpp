@@ -2996,7 +2996,8 @@ static WINAPI void tt_BaseThreadInitThunk(DWORD unknown, THREAD_ENTRY_FN entry, 
 
 static WINAPI BOOLEAN tt_RtlIsEcCode(ULONG_PTR addr)
 {
-    return (addr == 0) ? 0 : 0;
+    (void)addr;
+    return FALSE;
 }
 
 } // namespace

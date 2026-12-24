@@ -40,6 +40,7 @@
  * enters a builtin function ends there: the program runs on to the next breakpoint).
  */
 #include "titania.h"
+#include "util/nosuspend.h"
 #include "util/sa_copy.h"
 #include "util/exit_code.h"
 #include "console_session.h"
@@ -51,7 +52,6 @@
 #include "util/tls_pointer.h"
 #include "remote_thread.h"
 #include "loader_internal.h"
-#include "util/lock_for.h"
 #include "seh_diag.h"
 #include "nt_internal.h"
 #include "module_lookup.h"
@@ -74,6 +74,7 @@ namespace tt_sec { bool probe_sd_read(const SD_ *sd, NTSTATUS *status); }
 #include <unistd.h>
 #include <linux/perf_event.h>
 #include <linux/hw_breakpoint.h>
+#include <algorithm>
 #include <vector>
 #include <time.h>
 extern __thread bool tt_spawn_no_job;   /* spawn.cpp */
@@ -138,7 +139,7 @@ DWORD tt_spawn_pid(HANDLE h);
 bool tt_spawn_ended(HANDLE h);
 int tt_process_is_32bit(HANDLE h);
 bool tt_pid_alive(pid_t pid);
-HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);   /* process.cpp: CreateThread without a TEB */
+HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);   /* process.cpp: CreateThread without a TEB, no DLL hears of it */
 
 #define DBG_CONTINUE_              0x00010002u
 #define DBG_EXCEPTION_HANDLED_     0x00010001u
@@ -257,12 +258,22 @@ uint64_t port_stall_until;   /* test hook (TitaniaDebugTest 3): the port thread 
 /* the event lock: 0 free, 1 held, 2 held with waiters (a futex mutex that the port thread releases for the event's
  * thread) */
 uint32_t ev_lock_word, ev_serial, ev_exc_waiting;
+/* the threads that wait for it inside a no-suspend region (the loader lock's): whoever has it need not wait for their stop
+ * (tt_dbg_waits_for_event). One without room here is waited for. Only in a region: there nobody ends a thread before it is out */
+tt_thread *ev_waiting[64];
 void ev_lock(void)
 {
     uint32_t c = 0;
     if (__atomic_compare_exchange_n(&ev_lock_word, &c, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+    tt_thread **mark = nullptr, *self = tt_nosuspend && tt_thread_has_teb() ? tt_current() : nullptr;
+    for (tt_thread *&w : ev_waiting) {
+        tt_thread *none = nullptr;
+        if (self && __atomic_compare_exchange_n(&w, &none, self, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) { mark = &w; break; }
+    }
+    if (mark && __atomic_load_n(&self->susp_count, __ATOMIC_SEQ_CST) > 0) tt_futex_wake(&self->susp_ack, INT32_MAX);   /* (a freeze may wait for us already) */
     if (c != 2) c = __atomic_exchange_n(&ev_lock_word, 2, __ATOMIC_ACQUIRE);
     while (c != 0) { tt_futex_wait(&ev_lock_word, 2, NULL); c = __atomic_exchange_n(&ev_lock_word, 2, __ATOMIC_ACQUIRE); }
+    if (mark) __atomic_store_n(mark, (tt_thread *)nullptr, __ATOMIC_RELEASE);
 }
 void ev_unlock(void)
 {
@@ -299,6 +310,18 @@ void resume_attach_susp(DWORD tid)
     resume_attach_susp_list(to_res);
 }
 
+/* Every detach is one more; how many sends are under way. An event goes out only on the port that was there when it began, and the
+ * port is closed only when nobody sends on it. (Bug: the next debugger's port got the same descriptor, and the event went there, while
+ * its attach waited for the event lock: the program and the debugger hung) */
+uint32_t port_serial, port_sending;
+bool port_send(uint32_t serial, int fd, const dbg_msg &m, int img_fd)
+{
+    tt::NoSuspend whole;   /* (stopped in here, the detach would wait for us) */
+    __atomic_add_fetch(&port_sending, 1, __ATOMIC_SEQ_CST);
+    const bool sent = __atomic_load_n(&port_serial, __ATOMIC_SEQ_CST) == serial && send_rec(fd, m, img_fd);
+    __atomic_sub_fetch(&port_sending, 1, __ATOMIC_SEQ_CST);
+    return sent;
+}
 void set_being_debugged(bool on)
 {
     uint8_t v = on ? 1 : 0;
@@ -328,6 +351,7 @@ void detach(void)
     std::vector<DWORD> to_res;
     pthread_mutex_lock(&state_lock);
     int fd = port_fd;
+    __atomic_add_fetch(&port_serial, 1, __ATOMIC_SEQ_CST);
     __atomic_store_n(&port_fd, -1, __ATOMIC_RELEASE);
     __atomic_store_n(&port_created, false, __ATOMIC_RELEASE);
     __atomic_store_n(&attach_pending, 0, __ATOMIC_RELEASE);
@@ -337,9 +361,12 @@ void detach(void)
     pthread_mutex_unlock(&state_lock);
     resume_attach_susp_list(to_res);
     tt_futex_wake(&ev_exc_waiting, INT32_MAX);
-    if (ev_wait *w = __atomic_load_n(&ev_current, __ATOMIC_ACQUIRE)) complete(w, w->exc ? DBG_EXCEPTION_NOT_HANDLED_ : DBG_CONTINUE_);
+    if (ev_wait *w = __atomic_load_n(&ev_current, __ATOMIC_SEQ_CST)) complete(w, w->exc ? DBG_EXCEPTION_NOT_HANDLED_ : DBG_CONTINUE_);
     /* Close port_fd LAST so the debugger's POLLHUP wait in DebugActiveProcessStop sees BeingDebugged=0 and all resumes done. */
-    if (fd >= 0) close(fd);
+    if (fd < 0) return;
+    shutdown(fd, SHUT_RDWR);   /* (a send that waits for room comes back) */
+    while (__atomic_load_n(&port_sending, __ATOMIC_SEQ_CST)) usleep(50);
+    close(fd);
 }
 void hangup(void)
 {
@@ -488,16 +515,23 @@ void fill_dll(dbg_msg *m, const mod_info &i, DWORD tid)
     m->a[0] = i.base; m->a[3] = i.name_ptr; m->a[4] = i.dbg_off; m->a[5] = i.dbg_size;
     snprintf(m->path, sizeof m->path, "%s", i.path.c_str());
 }
-/* locked: the caller holds the loader lock, or is in a read section of the list */
-std::vector<mod_info> modules_now(bool skip_main, bool locked = false)
+/* The debugger hears of each DLL once, though the list below is read at any moment of a load: `told` are those it was given with the
+ * attach, whose own LOAD_DLL may still come; `leaving` those whose UNLOAD_DLL came before the list was read (event lock) */
+std::vector<const tt_module *> attach_told, attach_leaving;
+/* attach: for an attach, in a read section of the list, without the loader lock */
+std::vector<mod_info> modules_now(bool skip_main, bool attach = false)
 {
     std::vector<mod_info> v;
-    if (!locked) pthread_mutex_lock(&tt_loader_lock);
+    if (!attach) pthread_mutex_lock(&tt_loader_lock);
     for (tt_module *m = tt_modules; m; m = m->next) {
         if ((skip_main && m == tt_main_module) || (m->builtin && m->refcount <= 0)) continue;   /* (freed) */
+        if (attach) {
+            if (std::find(attach_leaving.begin(), attach_leaving.end(), m) != attach_leaving.end()) continue;
+            attach_told.push_back(m);
+        }
         mod_info i; module_info(m, &i); v.push_back(i);
     }
-    if (!locked) pthread_mutex_unlock(&tt_loader_lock);
+    if (!attach) pthread_mutex_unlock(&tt_loader_lock);
     return v;
 }
 void fill_process(dbg_msg *m, DWORD tid, uint64_t teb, uint64_t start, int *img)
@@ -528,44 +562,26 @@ static bool is_ntdll_mod(const mod_info &i)
     const char *base = sl && (!sl2 || sl > sl2) ? sl + 1 : sl2 ? sl2 + 1 : s;
     return !strcasecmp(base, "ntdll.dll") || !strcasecmp(base, "ntdll");
 }
-/* The others are stopped and somebody else has the loader lock: does it load a DLL? The list of modules is no answer then: a DLL
- * is in it and its LOAD_DLL is still to come, or it is not in it yet and nobody would report it. A thread that did not stop is in the
- * runtime, perhaps in a load. */
-bool load_under_way(void)
+/* (event lock held) does this LOAD_DLL (UNLOAD_DLL) of mod go to the debugger? */
+bool dll_is_news(const tt_module *mod, bool load)
 {
-    const pid_t owner = __atomic_load_n(&tt_loader_lock.__data.__owner, __ATOMIC_ACQUIRE);
-    bool stopped = false;
-    {
-        tt::ScopedRdLock rlk(tt_threads_lock);
-        for (tt_thread *t = tt_threads; t; t = t->next)
-            if (__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) == owner) stopped = (__atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE) & 3) == 1;
+    const bool told = std::erase(attach_told, mod) != 0;
+    if (!__atomic_load_n(&start_sent, __ATOMIC_ACQUIRE)) {   /* the attach is about to read the list */
+        if (!load) attach_leaving.push_back(mod);
+        else std::erase(attach_leaving, mod);
+        return false;
     }
-    if (!stopped) return true;
-    tt::ModListRead rd;
-    TT_FOR_EACH_MODULE(m) {
-        if (m->builtin || m == tt_main_module) continue;   /* (a builtin is in the list and reported without a call into the program in between) */
-        if (!m->initialized && !(tt_module_ldr_flags(m) & LDRP_LOAD_NOTIFICATIONS_SENT)) return true;   /* (initialized without the flag: DONT_RESOLVE_DLL_REFERENCES) */
-    }
-    return false;
+    return load ? !told : told || mod->builtin || (tt_module_ldr_flags(mod) & LDRP_LOAD_NOTIFICATIONS_SENT);   /* (a load that fails: only when it was told) */
 }
 /* false: detached, this port thread ends */
 bool attach_events(void)
 {
-    /* the loader lock first (notify_dll's order: it holds it and takes the event lock), then the freeze: no thread is
-     * stopped holding it (DllMain, TLS callbacks, LdrLockLoaderLock). Bug: frozen first, a thread stopped in a DllMain
-     * deadlocked the attach (review 157 H1). Released before the debugger's round trips. A program that keeps it, in a
-     * DllMain that hangs, is debugged all the same (bug: the attach waited for it), but a load under way is waited for (bug:
-     * its LOAD_DLL came twice), 3 s at most: a DLL notification callback need not return, and its thread can have been ended
-     * in it. shortcut: a load that takes longer and then goes on reports its DLL twice; leave such DLLs out here if that is seen */
-    bool loader;
-    for (unsigned n = 0;; n++) {
-        loader = !tt_mutex_lock_for(&tt_loader_lock, n ? 1000 : 200);
-        ev_lock();
-        tt_freeze_others();
-        if (loader || n == 3 || !load_under_way()) break;
-        tt_unfreeze();
-        ev_unlock();
-    }
+    /* Without the loader lock, whoever holds it and whatever for: a DllMain or a notification callback that does not come back, a thread
+     * that was ended in one (recorded, RUN28 JW: every event at once. Bugs: the attach waited for it; a DLL that was being loaded came
+     * twice). Nothing below may take it */
+    ev_lock();
+    attach_told.clear();
+    tt_freeze_others();
     struct th { DWORD tid; uint64_t teb, start; };
     std::vector<th> threads;
     DWORD main_tid = tt_main_thread_id();
@@ -582,7 +598,7 @@ bool attach_events(void)
     }
     std::vector<mod_info> mods;
     { tt::ModListRead rd; mods = modules_now(true, true); }
-    if (loader) pthread_mutex_unlock(&tt_loader_lock);
+    attach_leaving.clear();
     /* Win11 DbgkpPostFakeThreadMessages suspends every existing thread during NtDebugActiveProcess
      * (so ResumeThread before WaitForDebugEvent sees +1, ContinueDebugEvent on the fake CREATE event
      * resumes it via DBGM_ATTACH_RESUME, and detach/hangup resumes any un-continued threads). */
@@ -718,7 +734,7 @@ __attribute__((noinline, cold)) void late_set(tt_thread *t)
 /* An event from the calling thread: sent, then the thread waits for the debugger's answer. ctx: the thread's context
  * at the event (GetThreadContext shows it; SetThreadContext changes it). The status, or what goes without a
  * debugger. */
-uint32_t send_event(dbg_msg *m, CONTEXT *ctx, int img_fd = -1, bool *delivered = nullptr)
+uint32_t send_event(dbg_msg *m, CONTEXT *ctx, int img_fd = -1, bool *delivered = nullptr, const tt_module *dll = nullptr)
 {
     struct img_close { int fd; ~img_close() { if (fd >= 0) close(fd); } } img_owner = { img_fd };   /* (sent with every try) */
     tt_thread *self = tt_thread_has_teb() ? tt_current() : NULL;
@@ -728,7 +744,8 @@ uint32_t send_event(dbg_msg *m, CONTEXT *ctx, int img_fd = -1, bool *delivered =
     if (port_thread_set && pthread_equal(pthread_self(), port_thread)) return none;   /* (not from the port thread itself) */
     /* a created process: nothing before its CREATE_PROCESS (the port arrives while its imports load; those DLLs are
      * reported after it, as on Windows. Bug: they went out first, then again) */
-    if (!__atomic_load_n(&start_sent, __ATOMIC_ACQUIRE) && m->code != 3) return none;
+    const bool attaching = dll && __atomic_load_n(&attach_pending, __ATOMIC_ACQUIRE);   /* (read first: start_sent is set before it is cleared) */
+    if (!attaching && !__atomic_load_n(&start_sent, __ATOMIC_ACQUIRE) && m->code != 3) return none;
     for (;;) {
         if (m->code == 4 /* EXIT_THREAD_DEBUG_EVENT */) {
             for (;;) {
@@ -750,8 +767,10 @@ uint32_t send_event(dbg_msg *m, CONTEXT *ctx, int img_fd = -1, bool *delivered =
             if (__atomic_sub_fetch(&ev_exc_waiting, 1, __ATOMIC_ACQ_REL) == 0)
                 tt_futex_wake(&ev_exc_waiting, INT32_MAX);
         }
+        const uint32_t port = __atomic_load_n(&port_serial, __ATOMIC_SEQ_CST);
         int fd = __atomic_load_n(&port_fd, __ATOMIC_ACQUIRE);
-        if (fd < 0) { ev_unlock(); return none; }
+        /* (start_sent again: the port can be the next debugger's by now, whose attach is still to come) */
+        if (fd < 0 || (dll ? !dll_is_news(dll, m->code == 6) : m->code != 3 && !__atomic_load_n(&start_sent, __ATOMIC_ACQUIRE))) { ev_unlock(); return none; }
         ev_wait w = {}; w.exc = m->code == 1;
         if (self && ctx) {
             pthread_mutex_lock(&state_lock);
@@ -760,10 +779,10 @@ uint32_t send_event(dbg_msg *m, CONTEXT *ctx, int img_fd = -1, bool *delivered =
             pthread_mutex_unlock(&state_lock);
         }
         tt_freeze_for_event(); w.frozen = w.locked = true;   /* (not ended or stopped before the event is out) */
-        __atomic_store_n(&ev_current, &w, __ATOMIC_RELEASE);
+        __atomic_store_n(&ev_current, &w, __ATOMIC_SEQ_CST);
         __atomic_add_fetch(&ev_serial, 1, __ATOMIC_ACQ_REL);
         unsigned alarm_left = alarm(0);   /* (ExitProcess's watchdog: the debugger's time is not the shutdown's) */
-        bool sent = send_rec(fd, *m, img_fd);
+        bool sent = port_send(port, fd, *m, img_fd);
         if (!sent && !complete(&w, none)) sent = true;   /* (a detach meanwhile ended it: its status) */
         tt_nosuspend_leave();
         if (sent) while (!__atomic_load_n(&w.done, __ATOMIC_ACQUIRE)) tt_futex_wait(&w.done, 0, NULL);
@@ -907,6 +926,12 @@ DWORD install_port(int fd, bool created, bool only_this, bool auto_breakin = tru
 }
 }   /* namespace */
 
+/* t waits for the event lock in a no-suspend region: it runs nothing of the program before that is free (freeze_others) */
+bool tt_dbg_waits_for_event(const tt_thread *t)
+{
+    for (tt_thread *&w : ev_waiting) if (__atomic_load_n(&w, __ATOMIC_SEQ_CST) == t) return true;
+    return false;
+}
 bool tt_dbg_attaching(void) { return __atomic_load_n(&attach_pending, __ATOMIC_ACQUIRE) != 0; }
 /* The answer to HD_ATTACH went out. Until then the end of the port is a debugger that gave up (we were stopped from Linux)
  * and was told that it failed: we go on. Bug: we were killed. */
@@ -1052,8 +1077,9 @@ void tt_dbg_process_exit(DWORD code)
      * EXIT_PROCESS, the process hung for 5 s). An event in flight and an attach still end as always */
     const bool lock = !tt_process_is_terminating() || __atomic_load_n(&ev_current, __ATOMIC_ACQUIRE) || __atomic_load_n(&attach_pending, __ATOMIC_ACQUIRE);
     if (lock) ev_lock();
+    const uint32_t port = __atomic_load_n(&port_serial, __ATOMIC_SEQ_CST);
     int fd = __atomic_load_n(&port_fd, __ATOMIC_ACQUIRE);
-    if (fd >= 0) send_rec(fd, m, -1);
+    if (fd >= 0) port_send(port, fd, m, -1);
     if (lock) ev_unlock();
 }
 void tt_dbg_dll(const tt_module *mod, bool load)
@@ -1064,7 +1090,15 @@ void tt_dbg_dll(const tt_module *mod, bool load)
     if (load) { mod_info i; module_info(mod, &i); fill_dll(&m, i, gettid_()); img = image_fd(i); }
     else { memset(&m, 0, sizeof m); m.op = DBGM_EVENT; m.tid = gettid_(); m.code = 7; m.a[0] = (uint64_t)(uintptr_t)mod->base; }   /* UNLOAD_DLL_DEBUG_EVENT */
     alignas(16) CONTEXT c; capture(&c);
-    send_event(&m, &c, img);
+    send_event(&m, &c, img, nullptr, mod);
+}
+/* mod has left the list of modules, its memory may be the next one's (bug: that one counted as told and had no LOAD_DLL: a DLL that goes
+ * without an UNLOAD_DLL, or by a thread that is hidden from the debugger) */
+void tt_dbg_dll_gone(const tt_module *mod)
+{
+    ev_lock();
+    std::erase(attach_told, mod);
+    ev_unlock();
 }
 bool tt_dbg_sec_image(void *base, int fd, bool load)
 {

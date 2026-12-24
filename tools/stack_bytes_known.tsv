@@ -1,0 +1,344 @@
+# x86 exports that take another number of bytes off the stack than on Windows 11, known and left (tools/audit_abi.py --check-windows-pops)
+# Windows' number is from a walk through its code. This list only gets shorter: repair the export, then take its line out.
+# dll	name	Windows	Titania	why it is left
+advapi32	LsaQueryLocalSystemAccessAll	4	8	prototype not known, Windows by a walk
+advapi32	LsaSetLocalSystemAccess	4	8	prototype not known, Windows by a walk
+avrt	AvCreateTaskIndex	12	16	prototype not known, Windows by a walk
+avrt	AvQueryTaskIndexValue	8	20	prototype not known, Windows by a walk
+avrt	AvTaskIndexYield	12	8	prototype not known, Windows by a walk
+cfgmgr32	CM_Export_Pnp_StateW	28	8	prototype not known, Windows by a walk
+combase	CoCreateInstanceExFromPackage	24	28	prototype not known, Windows by a walk
+combase	CoGetClassObjectFromPackage	20	24	prototype not known, Windows by a walk
+combase	CoRevokeConsoleHandles	8	4	prototype not known, Windows by a walk
+combase	FreePropVariantArrayWorker	12	8	prototype not known, Windows by a walk
+combase	InternalCMLSendReceive	16	12	prototype not known, Windows by a walk
+combase	InternalCStdIdentityGetIProxyManager	4	8	prototype not known, Windows by a walk
+combase	InternalCStdIdentityGetInternalUnk	4	8	prototype not known, Windows by a walk
+combase	InternalCallFrameExceptionFilter	8	4	prototype not known, Windows by a walk
+combase	InternalCanMakeOutCall	4	8	prototype not known, Windows by a walk
+combase	InternalCanMakeOutCall2	4	8	prototype not known, Windows by a walk
+combase	InternalCoRegisterDisconnectCallback	20	24	prototype not known, Windows by a walk
+combase	InternalCoStdMarshalObject	28	16	prototype not known, Windows by a walk
+combase	InternalCreateCAggId	8	20	prototype not known, Windows by a walk
+combase	InternalCreateIdentityHandler	12	24	prototype not known, Windows by a walk
+combase	InternalGetWindowPropInterface2	24	20	prototype not known, Windows by a walk
+combase	InternalIrotEnumRunning2	8	4	prototype not known, Windows by a walk
+combase	InternalIrotGetObject2	24	16	prototype not known, Windows by a walk
+combase	InternalIrotGetObject3	28	20	prototype not known, Windows by a walk
+combase	InternalRegisterWindowPropInterface	20	16	prototype not known, Windows by a walk
+combase	InternalRevokeWindowPropInterface	20	8	prototype not known, Windows by a walk
+combase	InternalSTAInvoke	28	24	prototype not known, Windows by a walk
+crypt32	I_PFXDecrypt	36	32	prototype not known, Windows by a walk
+crypt32	I_PFXHMAC	40	24	prototype not known, Windows by a walk
+dbghelp	SymGetParentWindow	4	0	prototype not known, Windows by a walk
+dbghelp	SymGetSourceFileTokenByTokenName	32	28	prototype not known, Windows by a walk
+dbghelp	SymGetSourceFileTokenByTokenNameW	32	28	prototype not known, Windows by a walk
+dbghelp	_EFN_DumpImage	12	24	prototype not known, Windows by a walk
+dnsapi	CreateSendBlob	4	16	prototype not known, Windows by a walk
+dnsapi	DnsApiOnNetworkChange	8	0	prototype not known, Windows by a walk
+dnsapi	DnsDeleteSettings	8	4	prototype not known, Windows by a walk
+dnsapi	DnsFreeNetworkServers	8	4	prototype not known, Windows by a walk
+dnsapi	DnsFreeZtRules	8	4	prototype not known, Windows by a walk
+dnsapi	DnsFreeZtTrustedServers	8	4	prototype not known, Windows by a walk
+dnsapi	DnsGetCacheRecords	12	16	prototype not known, Windows by a walk
+dnsapi	DnsGetInterfaceSettingsInProc	20	8	prototype not known, Windows by a walk
+dnsapi	DnsGetNetworkServers	24	8	prototype not known, Windows by a walk
+dnsapi	DnsGetProxyInformationEx	28	24	prototype not known, Windows by a walk
+dnsapi	DnsGetWellKnownServers	16	8	prototype not known, Windows by a walk
+dnsapi	DnsGetZtClientCertConfig	16	4	prototype not known, Windows by a walk
+dnsapi	DnsGetZtConfig	12	4	prototype not known, Windows by a walk
+dnsapi	DnsGetZtRules	24	8	prototype not known, Windows by a walk
+dnsapi	DnsGetZtTrustedCa	20	8	prototype not known, Windows by a walk
+dnsapi	DnsGetZtTrustedServers	24	8	prototype not known, Windows by a walk
+dnsapi	DnsIp6AddressToReverseNameW	20	8	prototype not known, Windows by a walk
+dnsapi	DnsIsFlatRecord	16	4	prototype not known, Windows by a walk
+dnsapi	DnsSetWellKnownServerProperty	12	16	prototype not known, Windows by a walk
+dnsapi	DnsSetZtSettings	12	4	prototype not known, Windows by a walk
+dnsapi	DnsStringToAddress	24	20	prototype not known, Windows by a walk
+dnsapi	DnsZtHelperGetSettings	24	4	prototype not known, Windows by a walk
+dnsapi	DnsZtHelperProcessClientCerts	8	4	prototype not known, Windows by a walk
+dnsapi	DnsZtNotifyDnscache	12	0	prototype not known, Windows by a walk
+dnsapi	Dns_CacheServiceInitEx	12	4	prototype not known, Windows by a walk
+dnsapi	Dns_SetRecordsScopeId	12	8	prototype not known, Windows by a walk
+dnsapi	NetInfo_BuildEx	12	8	prototype not known, Windows by a walk
+dnsapi	Query_InProcSetCompletion	4	8	prototype not known, Windows by a walk
+dwmapi	#112	4	8	ordinal: Windows has another argument than Titania knows, or fewer
+gdi32	DdEntry0	24	16	prototype not known, Windows by a walk
+gdi32	DdEntry1	16	4	prototype not known, Windows by a walk
+gdi32	DdEntry15	4	8	prototype not known, Windows by a walk
+gdi32	DdEntry17	32	8	prototype not known, Windows by a walk
+gdi32	DdEntry18	8	32	prototype not known, Windows by a walk
+gdi32	DdEntry22	8	4	prototype not known, Windows by a walk
+gdi32	DdEntry23	8	4	prototype not known, Windows by a walk
+gdi32	DdEntry24	4	8	prototype not known, Windows by a walk
+gdi32	DdEntry27	8	12	prototype not known, Windows by a walk
+gdi32	DdEntry32	12	8	prototype not known, Windows by a walk
+gdi32	DdEntry34	8	4	prototype not known, Windows by a walk
+gdi32	DdEntry39	12	8	prototype not known, Windows by a walk
+gdi32	DdEntry4	4	8	prototype not known, Windows by a walk
+gdi32	DdEntry44	4	8	prototype not known, Windows by a walk
+gdi32	DdEntry5	28	4	prototype not known, Windows by a walk
+gdi32	DdEntry55	12	8	prototype not known, Windows by a walk
+gdi32	DdEntry8	12	8	prototype not known, Windows by a walk
+gdi32	GdiPrinterThunk	16	12	import library: 12
+gdi32	GdipIsAssertEnabled	4	0	prototype not known, Windows by a walk
+gdi32	GditPushCallerInfo	4	8	prototype not known, Windows by a walk
+gdi32	InternalDeleteDC	4	8	import library: 8
+gdi32	cGetTTFFromFOT	28	32	prototype not known, Windows by a walk
+gdi32	ftsWordBreak	20	16	prototype not known, Windows by a walk
+kernel32	BackupReadEx	24	32	prototype not known, Windows by a walk
+kernel32	BackupWriteEx	24	32	prototype not known, Windows by a walk
+kernel32	BasepCheckWinSaferRestrictions	16	28	import library: 28
+kernel32	BasepFinishPackageActivation	28	12	prototype not known, Windows by a walk
+kernel32	BasepFinishPackageActivationForSxS	24	12	prototype not known, Windows by a walk
+kernel32	BasepGetPackageActivationTokenForFilePath2	12	16	prototype not known, Windows by a walk
+kernel32	BasepGetPackageActivationTokenForSxS2	12	16	prototype not known, Windows by a walk
+kernel32	BasepGetPackageActivationTokenForSxS3	16	20	prototype not known, Windows by a walk
+kernel32	BasepGetPackagedAppInfoForFile	16	12	prototype not known, Windows by a walk
+kernel32	BasepQueryModuleChpeSettings	44	40	import library: 40
+kernel32	RegisterConsoleVDM	36	44	import library: 44
+kernelbase	AcquireStateLock	12	8	prototype not known, Windows by a walk
+kernelbase	AddDependencyToProcessPackageGraph	16	12	prototype not known, Windows by a walk
+kernelbase	AppXGetApplicationData	32	16	prototype not known, Windows by a walk
+kernelbase	AppXGetPackageCapabilities	16	20	prototype not known, Windows by a walk
+kernelbase	AppXPreCreationExtension	28	20	prototype not known, Windows by a walk
+kernelbase	AppXUpdatePackageCapabilities	16	20	prototype not known, Windows by a walk
+kernelbase	BaseCheckAppcompatCacheEx	36	24	import library: 24
+kernelbase	BasepCopyFileCallback	8	52	prototype not known, Windows by a walk
+kernelbase	BasepCopyFileExW	64	36	prototype not known, Windows by a walk
+kernelbase	CLOSE_LOCAL_HANDLE_INTERNAL	8	4	prototype not known, Windows by a walk
+kernelbase	CheckGroupPolicyEnabled	8	0	prototype not known, Windows by a walk
+kernelbase	CheckIfStateChangeNotificationExists	8	12	prototype not known, Windows by a walk
+kernelbase	CommitStateAtom	12	4	prototype not known, Windows by a walk
+kernelbase	CreateStateChangeNotification	4	8	prototype not known, Windows by a walk
+kernelbase	CreateStateLock	4	8	prototype not known, Windows by a walk
+kernelbase	DelayLoadFailureHookLookup	12	8	prototype not known, Windows by a walk
+kernelbase	DeletePersistedRegistryValue	12	16	prototype not known, Windows by a walk
+kernelbase	DeleteStateContainer	8	12	prototype not known, Windows by a walk
+kernelbase	EnumerateExtensionNames	24	12	prototype not known, Windows by a walk
+kernelbase	ExtensionProgIdExists	12	8	prototype not known, Windows by a walk
+kernelbase	GetCurrentPackageInfo_PackageNameAliases	16	12	prototype not known, Windows by a walk
+kernelbase	GetCurrentPackageSecurityContext	8	12	prototype not known, Windows by a walk
+kernelbase	GetCurrentTargetPlatformContext	8	12	prototype not known, Windows by a walk
+kernelbase	GetDiskSpaceInformationWCOS	16	8	prototype not known, Windows by a walk
+kernelbase	GetExtensionApplicationUserModelId	20	16	prototype not known, Windows by a walk
+kernelbase	GetExtensionProgIds	20	12	prototype not known, Windows by a walk
+kernelbase	GetExtensionProperty	28	20	prototype not known, Windows by a walk
+kernelbase	GetExtensionProperty2	32	24	prototype not known, Windows by a walk
+kernelbase	GetFallbackDisplayName	4	16	prototype not known, Windows by a walk
+kernelbase	GetFeatureToggleConfiguration	16	12	prototype not known, Windows by a walk
+kernelbase	GetHivePath	16	12	prototype not known, Windows by a walk
+kernelbase	GetMemoryNumaPerformanceInformation	12	16	prototype not known, Windows by a walk
+kernelbase	GetPackageNameAliasesByPackageFullName	12	16	prototype not known, Windows by a walk
+kernelbase	GetPackageResourcesProperty	20	16	prototype not known, Windows by a walk
+kernelbase	GetPackageSecurityContext	12	16	prototype not known, Windows by a walk
+kernelbase	GetPackagedDataForFile	16	12	prototype not known, Windows by a walk
+kernelbase	GetPersistedFileLocationW	20	24	prototype not known, Windows by a walk
+kernelbase	GetPersistedRegistryValueW	32	36	prototype not known, Windows by a walk
+kernelbase	GetProtocolAumid	16	12	prototype not known, Windows by a walk
+kernelbase	GetProtocolProperty	24	16	prototype not known, Windows by a walk
+kernelbase	GetPtrCalData	16	12	prototype not known, Windows by a walk
+kernelbase	GetPtrCalDataArray	12	16	prototype not known, Windows by a walk
+kernelbase	GetRegistryExtensionFlags	4	0	prototype not known, Windows by a walk
+kernelbase	GetStateVersion	12	8	prototype not known, Windows by a walk
+kernelbase	GetTargetPlatformContext	12	16	prototype not known, Windows by a walk
+kernelbase	GetUserInfoWord	12	8	prototype not known, Windows by a walk
+kernelbase	GetUserOverrideString	24	16	prototype not known, Windows by a walk
+kernelbase	GetUserOverrideWord	16	12	prototype not known, Windows by a walk
+kernelbase	Internal_EnumSystemLocales	24	20	prototype not known, Windows by a walk
+kernelbase	IsMrtResourceRedirectionEnabled	8	0	prototype not known, Windows by a walk
+kernelbase	IsSyncForegroundPolicyRefresh	12	8	prototype not known, Windows by a walk
+kernelbase	MsixIsSystemPackageByAppUserModelId	12	8	prototype not known, Windows by a walk
+kernelbase	NlsGetACPFromLocale	8	12	prototype not known, Windows by a walk
+kernelbase	NotifyFeatureToggleUsage	16	8	prototype not known, Windows by a walk
+kernelbase	NotifyRedirectedStringChange	4	0	prototype not known, Windows by a walk
+kernelbase	OpenRegKey	20	16	prototype not known, Windows by a walk
+kernelbase	PackageFullNameFromProductId	20	12	prototype not known, Windows by a walk
+kernelbase	PackageIdFromProductId	24	16	prototype not known, Windows by a walk
+kernelbase	PackagePublisherAddUserIfNecessary	12	8	prototype not known, Windows by a walk
+kernelbase	PackageSidFromFamilyName	8	12	prototype not known, Windows by a walk
+kernelbase	PackageSidFromProductId	8	12	prototype not known, Windows by a walk
+kernelbase	ProductIdFromPackageFamilyName	8	12	prototype not known, Windows by a walk
+kernelbase	PsmGetKeyFromProcess	16	12	prototype not known, Windows by a walk
+kernelbase	PsmGetKeyFromToken	16	12	prototype not known, Windows by a walk
+kernelbase	QueryGlobalizationUserSettingsStatus	8	4	prototype not known, Windows by a walk
+kernelbase	QueryStateAtomValueInfo	12	16	prototype not known, Windows by a walk
+kernelbase	QueryStateContainerItemInfo	12	20	prototype not known, Windows by a walk
+kernelbase	RecordFeatureUsage2	12	16	prototype not known, Windows by a walk
+kernelbase	RegisterStateLock	4	8	prototype not known, Windows by a walk
+kernelbase	RemoveExtensionProgIds	4	8	prototype not known, Windows by a walk
+kernelbase	ReplaceFileExInternal	32	24	prototype not known, Windows by a walk
+kernelbase	SHLoadIndirectStringInternal	16	24	prototype not known, Windows by a walk
+kernelbase	SaveAlternatePackageRootPath	4	8	prototype not known, Windows by a walk
+kernelbase	SetExtensionProperty	24	16	prototype not known, Windows by a walk
+kernelbase	SetPersistedRegistryBOOL	16	20	prototype not known, Windows by a walk
+kernelbase	SetPersistedRegistryDWORD	16	20	prototype not known, Windows by a walk
+kernelbase	SetPersistedRegistryString	16	20	prototype not known, Windows by a walk
+kernelbase	SetPersistedRegistryValue	24	28	prototype not known, Windows by a walk
+kernelbase	SetProtocolProperty	20	12	prototype not known, Windows by a walk
+kernelbase	StrChrA_MB	12	8	prototype not known, Windows by a walk
+kernelbase	SubscribeFeatureUsageFlush	8	12	prototype not known, Windows by a walk
+kernelbase	SubscribeStateChangeNotification	12	16	prototype not known, Windows by a walk
+kernelbase	TestOpen	20	16	prototype not known, Windows by a walk
+kernelbase	UnregisterStateChangeNotification	4	8	prototype not known, Windows by a walk
+kernelbase	UpdatePackageStatus	12	8	prototype not known, Windows by a walk
+kernelbase	UpdatePackageStatusForUser	16	12	prototype not known, Windows by a walk
+kernelbase	UpdatePackageStatusForUserSid	16	12	prototype not known, Windows by a walk
+kernelbase	VerifyPackagePublisher	8	4	prototype not known, Windows by a walk
+kernelbase	VerifyPackagePublisherA	8	4	prototype not known, Windows by a walk
+kernelbase	WilFailureNotifyWatchers	12	4	prototype not known, Windows by a walk
+kernelbase	WilFailureWatcherSubscribe	16	12	prototype not known, Windows by a walk
+kernelbase	WriteStateContainerValue	24	20	prototype not known, Windows by a walk
+kernelbase	_AddMUIStringToCache	16	12	prototype not known, Windows by a walk
+kernelbase	_GetMUIStringFromCache	24	16	prototype not known, Windows by a walk
+kernelbase	_OpenMuiStringCache	24	4	prototype not known, Windows by a walk
+kernelbase	__FC_Query_Config	12	16	prototype not known, Windows by a walk
+kernelbase	__FC_Report	24	16	prototype not known, Windows by a walk
+kernelbase	__FC_Subscribe	16	12	prototype not known, Windows by a walk
+ntdll	ApiSetGetImplementationHost	12	20	prototype not known, Windows by a walk
+ntdll	ApiSetQuerySchema	8	16	prototype not known, Windows by a walk
+ntdll	EtwpGetCpuSpeed	4	8	import library: 8
+ntdll	LdrAddLoadAsDataTable	20	16	import library: 16
+ntdll	LdrHotPatchNotify	4	8	prototype not known, Windows by a walk
+ntdll	LdrInitShimEngineDynamic	8	4	import library: 4
+ntdll	LdrInitializeThunk	8	16	import library: 16
+ntdll	RtlConvertHostPerfCounterToPerfCounter	20	12	prototype not known, Windows by a walk
+ntdll	RtlFirstGroupAffinityEx	8	4	prototype not known, Windows by a walk
+ntdll	RtlGetFeatureToggleConfiguration	16	8	prototype not known, Windows by a walk
+ntdll	RtlInitializeAffinityEx	4	12	prototype not known, Windows by a walk
+ntdll	RtlIsSingleGroupAffinityEx	8	4	prototype not known, Windows by a walk
+ntdll	RtlNotifyFeatureToggleUsage	16	8	prototype not known, Windows by a walk
+ntdll	RtlOverwriteFeatureConfigurationBuffer	16	12	prototype not known, Windows by a walk
+ntdll	RtlQueryAllInternalRuntimeFeatureConfigurations	20	12	prototype not known, Windows by a walk
+ntdll	RtlQueryCriticalSectionOwner	8	4	import library: 4
+ntdll	RtlQueryProcessAvailableCpus	16	20	prototype not known, Windows by a walk
+ntdll	RtlTlsAlloc	4	0	prototype not known, Windows by a walk
+ntdll	RtlValidateUserCallTarget	8	4	prototype not known, Windows by a walk
+ntdll	RtlWerpReportException	24	16	import library: 16
+ntdll	RtlpGetSystemDefaultUILanguage	8	4	import library: 4
+ntdll	TpWorkOnBehalfSetTicket	8	4	prototype not known, Windows by a walk
+ntmarta	AccConvertAccessMaskToActrlAccess	16	12	prototype not known, Windows by a walk
+ntmarta	AccConvertAccessToSD	36	24	prototype not known, Windows by a walk
+ntmarta	AccConvertAclToAccess	12	8	prototype not known, Windows by a walk
+ntmarta	AccGetAccessForTrustee	24	16	prototype not known, Windows by a walk
+ntmarta	AccGetExplicitEntries	24	12	prototype not known, Windows by a walk
+ntmarta	AccLookupAccountName	20	28	prototype not known, Windows by a walk
+ntmarta	AccLookupAccountSid	16	28	prototype not known, Windows by a walk
+ntmarta	AccProvGetAccessInfoPerObjectType	32	24	prototype not known, Windows by a walk
+ntmarta	AccProvGetOperationResults	12	8	prototype not known, Windows by a walk
+ntmarta	AccProvHandleGetAccessInfoPerObjectType	32	24	prototype not known, Windows by a walk
+ntmarta	AccRewriteSetNamedRights	20	16	prototype not known, Windows by a walk
+ntmarta	AccSetEntriesInAList	32	24	prototype not known, Windows by a walk
+ntmarta	EventGuidToName	12	8	prototype not known, Windows by a walk
+ole32	WriteStorageProperties	16	24	prototype not known, Windows by a walk
+powrprof	PowerRestoreACDefaultIndex	16	20	import library: 20
+powrprof	PowerRestoreACProfileIndex	12	16	prototype not known, Windows by a walk
+powrprof	PowerRestoreDCDefaultIndex	16	20	import library: 20
+powrprof	PowerRestoreDCProfileIndex	12	16	prototype not known, Windows by a walk
+rpcrt4	I_RpcTransServerNewConnection	4	12	import library: 12
+rpcrt4	NdrFullPointerInsertRefId	16	12	import library: 12
+rpcrt4	NdrFullPointerQueryPointer	20	16	import library: 16
+rpcrt4	NdrFullPointerQueryRefId	20	16	import library: 16
+sechost	BuildSecurityDescriptorForSharingAccess	16	20	prototype not known, Windows by a walk
+sechost	BuildSecurityDescriptorForSharingAccessEx	20	24	prototype not known, Windows by a walk
+sechost	CreateIsolatedProcess	28	44	prototype not known, Windows by a walk
+sechost	CreateIsolationContainer	16	24	prototype not known, Windows by a walk
+sechost	DecodeAttributeName	12	16	prototype not known, Windows by a walk
+sechost	DeleteIsolationContainer	12	4	prototype not known, Windows by a walk
+sechost	EncodeAttributeName	12	16	prototype not known, Windows by a walk
+sechost	GetCharFromDigit	8	4	prototype not known, Windows by a walk
+sechost	GetDefaultIdentityProvider	4	8	prototype not known, Windows by a walk
+sechost	GetEmbeddedImageMitigationPolicy	16	8	prototype not known, Windows by a walk
+sechost	GetIdentityProviderInfoByGUID	12	8	prototype not known, Windows by a walk
+sechost	GetIdentityProviderInfoByName	12	8	prototype not known, Windows by a walk
+sechost	GetOperandValue	36	16	prototype not known, Windows by a walk
+sechost	GetOperatorCodeAtIndex	4	8	prototype not known, Windows by a walk
+sechost	GetOperatorIndexByToken	4	12	prototype not known, Windows by a walk
+sechost	GetOperatorUnaryAtIndex	4	8	prototype not known, Windows by a walk
+sechost	GetPrintableOperandValue	32	16	prototype not known, Windows by a walk
+sechost	GetServiceProcessToken	12	8	prototype not known, Windows by a walk
+sechost	I_RegisterSvchostNotificationCallback	4	16	prototype not known, Windows by a walk
+sechost	I_ScRegisterPreshutdownRestart	8	12	prototype not known, Windows by a walk
+sechost	I_ScRpcBindA	4	8	prototype not known, Windows by a walk
+sechost	I_ScRpcBindW	4	8	prototype not known, Windows by a walk
+sechost	I_ScSendPnPMessage	28	24	import library: 24
+sechost	I_ScValidatePnPService	16	12	import library: 12
+sechost	LocalGetConditionForString	36	12	prototype not known, Windows by a walk
+sechost	LocalGetSidForString	32	12	prototype not known, Windows by a walk
+sechost	LocalGetStringForCondition	28	12	prototype not known, Windows by a walk
+sechost	LocalGetStringForRelativeAttribute	28	12	prototype not known, Windows by a walk
+sechost	LocalRpcBindingCreateWithSecurity	20	16	prototype not known, Windows by a walk
+sechost	LocalRpcBindingSetAuthInfoEx	8	24	prototype not known, Windows by a walk
+sechost	LsaIOpenPolicyWithCreds	24	20	prototype not known, Windows by a walk
+sechost	QueryUserServiceName	20	16	prototype not known, Windows by a walk
+sechost	QueryUserServiceNameForContext	20	16	prototype not known, Windows by a walk
+sechost	ReparseServiceConfig	12	8	prototype not known, Windows by a walk
+sechost	RpcClientCapabilityCheck	4	12	prototype not known, Windows by a walk
+sechost	ScSendSynchronousPowerMessage	20	16	prototype not known, Windows by a walk
+setupapi	pSetupDiCrimsonLogDeviceInstall	28	24	import library: 24
+setupapi	pSetupGetSourceInfFilename	4	16	prototype not known, Windows by a walk
+setupapi	pSetupGetUniqueServiceName	16	12	prototype not known, Windows by a walk
+setupapi	pSetupScanFileQueue	36	24	prototype not known, Windows by a walk
+shell32	#200	4	8	ordinal: Windows has another argument than Titania knows, or fewer
+shell32	#206	4	8	ordinal: Windows has another argument than Titania knows, or fewer
+shell32	#259	4	0	ordinal: Windows has another argument than Titania knows, or fewer
+shell32	CallFileCopyHook	32	28	prototype not known, Windows by a walk
+shell32	SHCreateCategoryEnum	44	16	prototype not known, Windows by a walk
+shell32	SHELL32_AddToBackIconTable	8	16	prototype not known, Windows by a walk
+shell32	SHELL32_CDBurn_GetLiveFSDiscInfo	12	8	prototype not known, Windows by a walk
+shell32	SHELL32_CDBurn_GetStagingPathOrNormalPath	8	12	prototype not known, Windows by a walk
+shell32	SHELL32_CDBurn_GetTaskInfo	20	12	prototype not known, Windows by a walk
+shell32	SHELL32_CDBurn_IsBlankDisc2	4	8	prototype not known, Windows by a walk
+shell32	SHELL32_CDBurn_IsLiveFS	8	4	prototype not known, Windows by a walk
+shell32	SHELL32_CDrivesContextMenu_Create	20	28	prototype not known, Windows by a walk
+shell32	SHELL32_CFillPropertiesTask_CreateInstance	16	12	prototype not known, Windows by a walk
+shell32	SHELL32_CLibraryDropTarget_CreateInstance	16	12	prototype not known, Windows by a walk
+shell32	SHELL32_CLocationContextMenu_Create	16	28	prototype not known, Windows by a walk
+shell32	SHELL32_CLocationFolderUI_CreateInstance	16	12	prototype not known, Windows by a walk
+shell32	SHELL32_CPL_CategoryIdArrayFromVariant	8	16	prototype not known, Windows by a walk
+shell32	SHELL32_CopySecondaryTiles	4	8	prototype not known, Windows by a walk
+shell32	SHELL32_CreateConflictInterrupt	20	12	prototype not known, Windows by a walk
+shell32	SHELL32_CreateFileFolderContextMenu	20	28	prototype not known, Windows by a walk
+shell32	SHELL32_CreateQosRecorder	12	8	prototype not known, Windows by a walk
+shell32	SHELL32_GetAppIDRoot	16	8	prototype not known, Windows by a walk
+shell32	SHELL32_GetRatingBucket	8	4	prototype not known, Windows by a walk
+shell32	SHELL32_IconCacheDestroy	4	0	prototype not known, Windows by a walk
+shell32	SHELL32_IconCache_RememberRecentlyExtractedIconsW	20	16	prototype not known, Windows by a walk
+shell32	SHELL32_NormalizeRating	8	4	prototype not known, Windows by a walk
+shell32	SHELL32_Printers_CreateBindInfo	20	12	prototype not known, Windows by a walk
+shell32	SHELL32_Printjob_GetPidl	8	12	prototype not known, Windows by a walk
+shell32	SHELL32_SHEncryptFile	16	8	prototype not known, Windows by a walk
+shell32	SHELL32_SHLaunchPropSheet	12	8	prototype not known, Windows by a walk
+shell32	SHELL32_SendToMenu_VerifyTargetedCommand	16	12	prototype not known, Windows by a walk
+shell32	SHELL32_SimpleRatingToFilterCondition	12	8	prototype not known, Windows by a walk
+shell32	SHELL32_TryVirtualDiscImageDriveEject	12	8	prototype not known, Windows by a walk
+shell32	SHExecuteErrorMessageBox	20	16	prototype not known, Windows by a walk
+shell32	UsersLibrariesFolderUI_CreateInstance	16	12	prototype not known, Windows by a walk
+shlwapi	#266	24	16	ordinal: Windows has another argument than Titania knows, or fewer
+shlwapi	#344	24	20	ordinal: Windows has another argument than Titania knows, or fewer
+ucrtbase	_NLG_Return	12	0	prototype not known, Windows by a walk
+user32	#2695	8	20	ordinal: Windows has another argument than Titania knows, or fewer
+user32	ConvertToInterceptWindow	4	8	prototype not known, Windows by a walk
+user32	CreateSystemThreads	4	16	import library: 16
+user32	DwmWindowNotificationsEnabled	4	0	prototype not known, Windows by a walk
+user32	GetClipboardMetadata	8	12	prototype not known, Windows by a walk
+user32	RIMOnTimerNotification	4	8	import library: 8
+user32	RIMRegisterForInput	36	40	import library: 40
+user32	RIMRegisterForInputEx	40	44	prototype not known, Windows by a walk
+user32	RegisterForCustomDockTargets	4	8	prototype not known, Windows by a walk
+user32	SetCoveredWindowStates	12	8	prototype not known, Windows by a walk
+user32	SetUserObjectCapability	16	12	prototype not known, Windows by a walk
+user32	SetWindowMessageCapability	16	12	prototype not known, Windows by a walk
+user32	ShellRegisterHotKey	20	24	prototype not known, Windows by a walk
+userenv	LoadProfileExtender	4	12	prototype not known, Windows by a walk
+winhttp	WinHttpConnectionOnlyReceive	24	16	prototype not known, Windows by a walk
+winhttp	WinHttpConnectionOnlySend	20	12	prototype not known, Windows by a walk
+winhttp	WinHttpCreateProxyList	20	8	prototype not known, Windows by a walk
+winhttp	WinHttpCreateProxyManager	16	8	prototype not known, Windows by a walk
+winhttp	WinHttpCreateProxyResult	24	8	prototype not known, Windows by a walk
+winhttp	WinHttpRefreshProxySettings	16	8	prototype not known, Windows by a walk
+winhttp	WinHttpResolverGetProxyForUrl	28	16	prototype not known, Windows by a walk
+wintrust	WTLogConfigCiScriptEvent2	28	20	prototype not known, Windows by a walk
+wintrust	WTLogSmartAppControlDefenderInfo	12	8	prototype not known, Windows by a walk
+wintrust	WintrustAddProviderToProcess	4	8	prototype not known, Windows by a walk
+wtsapi32	IsInteractiveUserSession	4	8	prototype not known, Windows by a walk

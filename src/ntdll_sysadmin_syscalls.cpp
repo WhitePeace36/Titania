@@ -1462,7 +1462,11 @@ static WINAPI NTSTATUS tt_NtChangeThreadState(HANDLE state_h, HANDLE thr, ULONG 
     return ST_OK;
 }
 
-static WINAPI NTSTATUS tt_NtCreateCpuPartition(HANDLE *out, DWORD access, const void *oa, ULONG flags)
+static WINAPI NTSTATUS tt_NtCreateCpuPartition(HANDLE *out, DWORD access, const void *oa, ULONG flags
+#if !TT_64
+    , ULONG /* x86 has a fifth (its stub: ret 20); what it says is not proven */
+#endif
+    )
 {
     NTSTATUS st = 0;
     if (!wr(out, sizeof *out, sizeof(void *), &st)) return st;
