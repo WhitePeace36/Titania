@@ -11,7 +11,9 @@ K32 char *__stdcall GetCommandLineA(void);
 K32 void *__stdcall GetModuleHandleA(const char *);
 K32 void *__stdcall GetProcAddress(void *, const char *);
 K32 int __stdcall wvsprintfA(char *, const char *, va_list);
-#ifndef REALCL
+#ifdef REALCL
+unsigned long __cdecl _exception_code(void);
+#else
 int __cdecl _setjmp(void *);
 __declspec(noreturn) void __cdecl longjmp(void *, int);
 #endif
@@ -57,9 +59,17 @@ NI static void unwound() { L a('a'); { L b('b'); DRaise r; L c('c'); thr(1); } }
 NI static void scope_left() { L a('a'); { L b('b'); DRaise r; L c('c'); } }
 NI static void o_unwound() { L z('z'); unwound(); }
 NI static void o_scope_left() { L z('z'); scope_left(); }
+// EHV-2 a, b: a catch (...) around in the same function; an __except between the throw and the catch whose variable is made. EHV-3, EHW-4: from an inner catch block to a setjmp in the outer one
+NI static void copy_same() { try { try { throw CRaise(); } catch (CRaise c) { say(" block tag=%x", c.tag); } say(" inside"); } catch (...) { say(" same_function(...)"); } say(" after live=%d", live); }
+NI static void throw_raise() { throw CRaise(); }
+static int asked(unsigned long c) { say(" filter=%lX", c); return c == 0xE0001239; }
+NI static void between() { __try { throw_raise(); } __except (asked(_exception_code())) { say(" between_taken"); } }
+NI static void copy_between() { try { between(); say(" inside"); } catch (CRaise c) { say(" block tag=%x", c.tag); } say(" after live=%d", live); }
+NI static void nest_ref() { try { throw H(); } catch (H &h) { volatile int n = 0; SETJMP; n = n + 1; if (n == 1) { try { thr(2); } catch (O &) { jump(); } } say(" back n=%d live=%d tag=%x", n, live, h.tag); } say(" after live=%d", live); }
+NI static void nest_val() { try { throw H(); } catch (H h) { volatile int n = 0; SETJMP; n = n + 1; if (n == 1) { try { thr(2); } catch (O &) { jump(); } } say(" back n=%d live=%d tag=%x", n, live, h.tag); } say(" after live=%d", live); }
 NI static void nothing() {}
 typedef void (*F)();
-static F const fn[] = { c_raise, c_fault, c_throw, d_throw, in_ref, in_val, left_raise, left_jump, out_ref, nothing, o_unwound, o_scope_left };
+static F const fn[] = { c_raise, c_fault, c_throw, d_throw, in_ref, in_val, left_raise, left_jump, out_ref, nothing, o_unwound, o_scope_left, copy_same, copy_between, nest_ref, nest_val };
 NI static void with_except(F f) { __try { f(); say(" returned"); } __except (1) { say(" taken"); } }
 NI static void with_catch_all(F f) { try { f(); say(" returned"); } catch (...) { say(" caught(...)"); } }
 NI static void with_catch_int(F f) { try { f(); say(" returned"); } catch (int i) { say(" caught(int %d)", i); } }
@@ -78,7 +88,7 @@ static int prog()
 #endif
         if (st) st(term); else say(" NO set_terminate");
     }
-    if (f < 0 || f > 11) return 1;
+    if (f < 0 || f > 15) return 1;
     switch (how) { case 0: fn[f](); say(" returned"); break; case 1: with_except(fn[f]); break; case 2: with_catch_all(fn[f]); break; case 3: with_catch_int(fn[f]); break; case 4: with_setjmp(fn[f]); break; }
     say(" end live=%d", live);
     return 77;

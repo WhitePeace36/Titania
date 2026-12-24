@@ -14,7 +14,7 @@ static void sv_work(int m) { (void)m; }
 #define EH_SUITE "q1440eh27"
 #endif
 static const char *const cs[] = { EH_CASES };
-static const char *const fn[] = { "copy_raises_E0001239", "copy_faults", "copy_throws_5", "destructor_of_the_caught_object_throws_5", "longjmp_to_a_setjmp_in_the_catch_block.by_reference", "longjmp_to_a_setjmp_in_the_catch_block.by_value", "raise_out_of_an_inner_catch_block", "longjmp_out_of_an_inner_catch_block", "longjmp_out_of_a_catch_block", "", "a_destructor_raises_while_unwinding", "a_destructor_raises_at_the_end_of_its_block" };
+static const char *const fn[] = { "copy_raises_E0001239", "copy_faults", "copy_throws_5", "destructor_of_the_caught_object_throws_5", "longjmp_to_a_setjmp_in_the_catch_block.by_reference", "longjmp_to_a_setjmp_in_the_catch_block.by_value", "raise_out_of_an_inner_catch_block", "longjmp_out_of_an_inner_catch_block", "longjmp_out_of_a_catch_block", "", "a_destructor_raises_while_unwinding", "a_destructor_raises_at_the_end_of_its_block", "copy_raises.catch_all_in_the_same_function", "copy_raises.except_between_the_throw_and_the_catch", "longjmp_from_an_inner_catch_block_to_a_setjmp_in_the_outer.by_reference", "longjmp_from_an_inner_catch_block_to_a_setjmp_in_the_outer.by_value" };
 static const char *const wn[] = { "alone", "except_around", "catch_all_around", "catch_int_around", "setjmp_around" };
 static void grp_eh(int part)
 {

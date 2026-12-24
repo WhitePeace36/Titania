@@ -129,6 +129,7 @@ static void grp_gone(int arg)
     static const char *const to[] = { "MTA", "STA", "server_program" }; int a, b, n = 100; WCHAR me[MAX_PATH]; (void)arg; GetModuleFileNameW(NULL, me, MAX_PATH);
     for (a = 0; a < 2; a++) for (b = 0; b < 3; b++, n++) if ((a || b) && CASE("%s_to_%s", ap[a], to[b])) { char c[40]; o_[0] = 0; if (b == 2) put_server(n, 0, 'r', 0); snprintf(c, 40, "gone %d %d %d", a, b, n); one(me, c, 500 + n, 12000, 500); if (b == 2) drop_class(n, L"LocalServer32", 0); put_row(); }
 }
+#ifndef Q425_PART
 #ifdef Q425_SERVERS
 #define SUITE_ "q1440srv27"
 static const Group groups[] = { { "server", grp_server, 0, 0, 48000 }, { "unload", grp_unload, 0, 0, 30000 }, { "view", grp_view, 0, 0, 40000 } };
@@ -144,3 +145,4 @@ int main(int argc, char **argv)
     if (argc == 5 && !strcmp(argv[1], "gone")) return gone(atoi(argv[2]), atoi(argv[3]), atoi(argv[4]));
     return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, SUITE_);
 }
+#endif
