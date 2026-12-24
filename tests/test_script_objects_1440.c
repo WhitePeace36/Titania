@@ -13,6 +13,7 @@
 #include <knownfolders.h>
 #include <stdio.h>
 #include <string.h>
+#include <wchar.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -486,6 +487,7 @@ static HRESULT move_pics(IKnownFolderManager *m, const WCHAR *target)
     wcscpy(to, target);
     CreateDirectoryW(in_dir(L"p"), NULL); CreateDirectoryW(in_dir(L"p\\Pics"), NULL); CreateDirectoryW(in_dir(L"p\\Pics\\Pics"), NULL);
     write_file(in_dir(L"p\\Pics\\top.txt"), "top");
+    write_file(in_dir(L"p\\Pics\\top.txt:note"), "stream");
     write_file(in_dir(L"p\\Pics\\Pics\\only.txt"), "only");
     HR(SHSetFolderPathW(CSIDL_MYPICTURES, NULL, 0, in_dir(L"p\\Pics")), S_OK);
     return IKnownFolderManager_Redirect(m, &FOLDERID_Pictures, NULL, KF_REDIRECT_COPY_CONTENTS | KF_REDIRECT_DEL_SOURCE_CONTENTS, to, 0, NULL, NULL);
@@ -511,9 +513,26 @@ static void redirect_loses_nothing(IKnownFolderManager *m)
     write_file(in_dir(L"var\\Pics\\other.txt"), "other");
     SetEnvironmentVariableW(L"SO1440_DIR", dir);
     HR(move_pics(m, L"%SO1440_DIR%\\var"), S_OK);
-    CHECK(known_is(&FOLDERID_Pictures, in_dir(L"var")) && !there(in_dir(L"%SO1440_DIR%")) && !there(in_dir(L"p\\Pics")));
+    CHECK(known_is(&FOLDERID_Pictures, in_dir(L"var")) && !there(in_dir(L"%SO1440_DIR%")));
     TEXT_IS(L"var\\top.txt", "top"); TEXT_IS(L"var\\Pics\\only.txt", "only"); TEXT_IS(L"var\\Pics\\other.txt", "other");
+    /* the originals stay, whole, until the deletion comes back (row KF-DEL) */
+    TEXT_IS(L"p\\Pics\\top.txt", "top"); TEXT_IS(L"p\\Pics\\top.txt:note", "stream"); TEXT_IS(L"p\\Pics\\Pics\\only.txt", "only");
     CHECK(SetCurrentDirectoryW(cwd));
+
+    /* 260 or more characters: a folder that the program registered itself goes there, a Windows one does not */
+    static const KNOWNFOLDERID own = { 0x1440f001, 0x1440, 0x4a4a, { 0x90, 0x01, 1, 2, 3, 4, 5, 6 } };
+    KNOWNFOLDER_DEFINITION def = { .category = KF_CATEGORY_PERUSER, .pszName = (LPWSTR)L"so1440", .fidParent = FOLDERID_LocalAppData, .pszRelativePath = (LPWSTR)L"so1440_own" };
+    WCHAR part[101], lng[MAX_PATH + 400], file[MAX_PATH + 400];
+    wmemset(part, L'l', 100); part[100] = 0;
+    swprintf(lng, MAX_PATH + 400, L"%ls\\%ls\\%ls\\%ls", dir, part, part, part);
+    HR(IKnownFolderManager_Redirect(m, &FOLDERID_Pictures, NULL, 0, lng, 0, NULL, NULL), HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE));
+    HR(IKnownFolderManager_RegisterFolder(m, &own, &def), S_OK);
+    HR(SHSetKnownFolderPath(&own, 0, NULL, in_dir(L"p\\Pics\\Pics")), S_OK);
+    HR(IKnownFolderManager_Redirect(m, &own, NULL, KF_REDIRECT_COPY_CONTENTS, lng, 0, NULL, NULL), S_OK);
+    CHECK(known_is(&own, lng));
+    swprintf(file, MAX_PATH + 400, L"\\\\?\\%ls\\only.txt", lng);
+    CHECK(there(file));
+    HR(IKnownFolderManager_UnregisterFolder(m, &own), S_OK);
 
     STAYS(in_dir(L"p\\Pics\\Pics"));        /* a folder in it, one that is not there yet */
     STAYS(in_dir(L"p\\Pics\\new\\deep"));
@@ -561,7 +580,8 @@ static void test_folders(void)
     if (m) {
         wcscpy(old, in_dir(L"oldpics"));
         HR(IKnownFolderManager_Redirect(m, &FOLDERID_Pictures, NULL, KF_REDIRECT_COPY_CONTENTS | KF_REDIRECT_DEL_SOURCE_CONTENTS, in_dir(L"newpics"), 0, NULL, NULL), S_OK);
-        CHECK(known_is(&FOLDERID_Pictures, in_dir(L"newpics")) && there(in_dir(L"newpics\\p.txt")) && !there(in_dir(L"oldpics\\p.txt")));
+        CHECK(known_is(&FOLDERID_Pictures, in_dir(L"newpics")));
+        TEXT_IS(L"newpics\\p.txt", "picture"); TEXT_IS(L"oldpics\\p.txt", "picture");   /* the original stays: row KF-DEL */
         CHECK(FAILED(IKnownFolderManager_Redirect(m, &FOLDERID_Windows, NULL, 0, dir, 0, NULL, NULL)));
         redirect_loses_nothing(m);
         IKnownFolderManager_Release(m);
