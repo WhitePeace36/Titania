@@ -29,7 +29,8 @@
     sorted by due time, an absolute-deadline futex sleep): cancel, re-arm, periodic (drift-free)
     and completion routines are exact: a timer has one APC to the arming thread, as Windows'
     timer has one KAPC, so expiries while it is queued add none and it keeps the time of the
-    first; cancel and re-arm take it back; closing the last handle of an armed timer stops the
+    first; cancel and re-arm take it back; a relative timer without a routine that only this process has is
+    watched by its only waiter instead (`timer_look`); closing the last handle of an armed timer stops the
     timer, a routine already due still runs. Named and inherited timers keep their state in a shared page like
     events: every process holding one schedules it, the first to see it due fires it under the
     page lock, so it keeps running after the setter exits; unnamed ones stay process-local.

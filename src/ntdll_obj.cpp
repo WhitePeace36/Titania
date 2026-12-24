@@ -25,6 +25,7 @@
 #include "util/traced.h"
 #include "util/endian.h"
 #include "util/wow64_out.h"
+#include "util/live_thread.h"
 #include "nt_internal.h"
 #include "display.h"
 #include "fingerprint.h"
@@ -2371,7 +2372,7 @@ static WINAPI NTSTATUS tt_NtOpenTimer(HANDLE *out, ACCESS_MASK access, const OA 
 {
     return TT_TRACED(nt_NtOpenTimer, TRACE_OBJ("NtOpenTimer", false), out, access, oa);
 }
-static bool timer_signaled(tt_object *o) { tt_obj_lock(o); tt_shobj_lock(o); bool s = tt_tms(o)->signaled; tt_shobj_unlock(o); tt_obj_unlock(o); return s; }
+static bool timer_signaled(tt_object *o) { extern void tt_timer_look(tt_object *o); tt_timer_look(o); /* (sync.cpp) */ tt_obj_lock(o); tt_shobj_lock(o); bool s = tt_tms(o)->signaled; tt_shobj_unlock(o); tt_obj_unlock(o); return s; }
 /* the APC routine has the PTIMERAPCROUTINE signature; period in ms */
 static NTSTATUS nt_set_timer_impl(HANDLE h, int64_t due_val, void *apc, void *ctx, BOOLEAN resume, LONG period, BOOLEAN *prev)
 {
@@ -2381,7 +2382,7 @@ static NTSTATUS nt_set_timer_impl(HANDLE h, int64_t due_val, void *apc, void *ct
     KeepLastError keep;
     tt::Ref r; st = typed(h, TT_OBJ_TIMER, r);
     if (st) return st;
-    if (r->u.timer.is_ir_timer) return ST_OBJECT_TYPE_MISMATCH;
+    if (r->u.timer.is_ir_timer) { extern NTSTATUS tt_timer_no_nt(tt_object *o); return tt_timer_no_nt(r.get()); }   /* sync.cpp */
     DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x2 /* TIMER_MODIFY_STATE */)) return ST_ACCESS_DENIED;
     bool was = prev ? timer_signaled(r.get()) : false;
@@ -2404,7 +2405,7 @@ static WINAPI NTSTATUS tt_NtCancelTimer(HANDLE h, BOOLEAN *state)
     KeepLastError keep;
     tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_TIMER, r);
     if (st) return st;
-    if (r->u.timer.is_ir_timer) return ST_OBJECT_TYPE_MISMATCH;
+    if (r->u.timer.is_ir_timer) { extern NTSTATUS tt_timer_no_nt(tt_object *o); return tt_timer_no_nt(r.get()); }   /* sync.cpp */
     DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x2 /* TIMER_MODIFY_STATE */)) return ST_ACCESS_DENIED;
     extern bool tt_timer_cancel(tt_object *o);   /* sync.cpp */
@@ -2426,15 +2427,17 @@ static WINAPI NTSTATUS tt_NtQueryTimer(HANDLE h, int cls, void *buf, ULONG len, 
     DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x1 /* TIMER_QUERY_STATE */)) return ST_ACCESS_DENIED;
     if (!buf) return ST_ACCESS_VIOLATION;
+    extern void tt_timer_look(tt_object *o);   /* sync.cpp */
+    tt_timer_look(r.get());
     tt_obj_lock(r.get()); tt_shobj_lock(r.get());
     tt_timer_state *ts = tt_tms(r.get());
     bool armed = ts->armed, sig = ts->signaled;
     int64_t due = ts->due;
     tt_shobj_unlock(r.get()); tt_obj_unlock(r.get());
-    int64_t left = armed ? (due - mono_ns()) / 100 : 0;
-    LONGLONG rem = left > 0 ? left : 0;
-    /* never set: Windows reports DueTime (0) minus the interrupt time, a negative value (Win11 26100) */
-    if (!armed && !due) rem = -(LONGLONG)(mono_ns() / 100);
+    /* due time minus interrupt time; the due time of a timer that does not run (never set, expired, cancelled) is 0 (Windows 11
+     * 26100, q1440.timer.*: "minus_the_uptime"; bug: 0 after it had expired or was cancelled) */
+    int64_t now = mono_ns(), left = (due - now) / 100;
+    LONGLONG rem = !armed ? -(LONGLONG)(now / 100) : left > 0 ? left : 0;
     BYTE *p = (BYTE *)buf;
     memcpy(p, &rem, sizeof rem);
     p[8] = (BOOLEAN)sig;
@@ -2950,13 +2953,10 @@ static WINAPI NTSTATUS tt_NtAlertThreadByThreadId(HANDLE tid)
     tt_thread *target = nullptr;
     {
         tt::ScopedRdLock rlk(tt_threads_lock);
-        for (tt_thread *t = tt_threads; t; t = t->next) {
-            if (t->tid == want && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
-                tt_thread_ref(t);
-                tt_nosuspend_enter();   /* stay non-suspendable across unlock + alert_word exchange + wake + unref */
-                target = t;
-                break;
-            }
+        target = tt_live_thread_by_id(want);
+        if (target) {
+            tt_thread_ref(target);
+            tt_nosuspend_enter();   /* stay non-suspendable across unlock + alert_word exchange + wake + unref */
         }
     }
     if (!target) {

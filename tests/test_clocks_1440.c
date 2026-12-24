@@ -320,8 +320,8 @@ static void test_timers(void)   /* one kind after the other: what one does for t
 {
     never = CreateEventA(NULL, TRUE, FALSE, NULL); port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
     for (int k = 0; k < WAITS; k++) {
-        waits[k].wait((LONGLONG)c_st());   /* (its thread is there) */
         const char *const comm = waits[k].wait == w_waitable ? "tt-timers" : NULL;
+        waits[k].wait((LONGLONG)c_st() + (comm ? 1000000 : 0));   /* (its thread is there: only a time still to come needs one) */
         const long slept = sleeps(comm); int over = 0;
         for (int i = 0; i < 50; i++) {   /* from "over already on the exact clock" to 2 ms ahead, at every place of a tick */
             ULONGLONG due = c_st() + 1000 + i * 1777 % 20000, now;
