@@ -301,7 +301,9 @@ static bool instance_join_locked(tt_dirwatch *w)
     w->ino = n;
     return true;
 }
-static void instance_leave_locked(tt_dirwatch *w)
+/* The descriptor that the caller closes after dw_lock, or -1: the kernel takes up to milliseconds to end an instance (bug: all calls for
+ * other folders waited) */
+[[nodiscard]] static int instance_leave_locked(tt_dirwatch *w)
 {
     dw_ino *n = w->ino;
     w->ino = nullptr;
@@ -313,12 +315,13 @@ static void instance_leave_locked(tt_dirwatch *w)
             inotify_rm_watch(n->fd, s->first);
             s = n->subs.erase(s);
         }
-        return;
+        return -1;
     }
     inos.erase(n->id);
     if (n->polled) epoll_ctl(ep, EPOLL_CTL_DEL, n->fd, nullptr);
-    close(n->fd);
+    const int fd = n->fd;
     delete n;
+    return fd;
 }
 static bool under(const std::string &p, const std::string &dir)   /* dir itself or below it */
 {
@@ -1332,8 +1335,9 @@ static void scanner_start_locked()   /* (no thread now: tried again with the nex
 static void watch_discard(tt_dirwatch *w)
 {
     pthread_mutex_lock(&dw_lock);
-    instance_leave_locked(w);
+    const int fd = instance_leave_locked(w);
     pthread_mutex_unlock(&dw_lock);
+    if (fd >= 0) close(fd);
     delete w;
 }
 /* build a watch tree outside dw_lock (may recurse up to MAX_SUBDIRS dirs) */
@@ -1372,7 +1376,7 @@ static NTSTATUS end_status(const tt_dirwatch *w, const dw_req &r)
 {
     return !r.sync_done && w->owner && __atomic_load_n(&w->owner->handles, __ATOMIC_ACQUIRE) <= 0 ? ST_NOTIFY_CLEANUP : ST_CANCELLED;
 }
-static void watch_free_locked(tt_dirwatch *w, std::vector<dw_completion> *comps, tt_object **ev_out = nullptr)
+[[nodiscard]] static int watch_free_locked(tt_dirwatch *w, std::vector<dw_completion> *comps, tt_object **ev_out = nullptr)
 {
     for (auto &r : w->reqs) {
         dw_completion c = finish_req_locked(w->owner, r, end_status(w, r), 0, false, false);
@@ -1380,10 +1384,11 @@ static void watch_free_locked(tt_dirwatch *w, std::vector<dw_completion> *comps,
     }
     w->reqs.clear();
     if (live.erase(w->id)) __atomic_sub_fetch(&live_count, 1u, __ATOMIC_RELEASE);
-    instance_leave_locked(w);
+    const int fd = instance_leave_locked(w);
     if (ev_out) *ev_out = w->event;
     else if (w->event) tt_object_release(w->event);
     delete w;
+    return fd;
 }
 
 /* file.cpp: the directory handle's object goes away */
@@ -1392,12 +1397,14 @@ void tt_dirwatch_destroy(tt_object *o)
     std::vector<dw_completion> comps;
     tt_object *ev = nullptr;
     bool had_watch = false;
+    int fd = -1;
     pthread_mutex_lock(&dw_lock);
-    if (o->u.file.watch) { had_watch = true; watch_free_locked(o->u.file.watch, &comps, &ev); }
+    if (o->u.file.watch) { had_watch = true; fd = watch_free_locked(o->u.file.watch, &comps, &ev); }
     o->u.file.watch = nullptr;
     if (!comps.empty()) dw_completing.begin();
     pthread_mutex_unlock(&dw_lock);
     complete_all_unlocked(comps);
+    if (fd >= 0) close(fd);
     if (ev) tt_object_release(ev);
     if (had_watch) wait_completing_unlocked();
 }
@@ -1709,6 +1716,7 @@ static WINAPI HANDLE tt_FindFirstChangeNotificationW(const WCHAR *path, BOOL sub
     w->event = ev;
     std::vector<dw_completion> comps;
     tt_object *ev_rel = nullptr;
+    int fd = -1;
     pthread_mutex_lock(&dw_lock);
     watch_register_locked(w);
     __atomic_add_fetch(&notify_count, 1u, __ATOMIC_RELEASE);
@@ -1716,11 +1724,12 @@ static WINAPI HANDLE tt_FindFirstChangeNotificationW(const WCHAR *path, BOOL sub
     if (h) notify_handles[ev] = w;
     else {
         __atomic_sub_fetch(&notify_count, 1u, __ATOMIC_RELEASE);
-        watch_free_locked(w, &comps, &ev_rel);
+        fd = watch_free_locked(w, &comps, &ev_rel);
     }
     if (!comps.empty()) dw_completing.begin();
     pthread_mutex_unlock(&dw_lock);
     complete_all_unlocked(comps);
+    if (fd >= 0) close(fd);
     if (ev_rel) tt_object_release(ev_rel);
     if (!h) { tt_object_release(ev); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return bad; }
     return h;
@@ -1753,16 +1762,18 @@ void tt_dirwatch_event_last_close(tt_object *o)
     if (!o || !__atomic_load_n(&notify_count, __ATOMIC_ACQUIRE)) return;
     std::vector<dw_completion> comps;
     tt_object *ev = nullptr;
+    int fd = -1;
     pthread_mutex_lock(&dw_lock);
     auto it = notify_handles.find(o);
     if (it != notify_handles.end()) {
-        watch_free_locked(it->second, &comps, &ev);
+        fd = watch_free_locked(it->second, &comps, &ev);
         notify_handles.erase(it);
         __atomic_sub_fetch(&notify_count, 1u, __ATOMIC_RELEASE);
     }
     if (!comps.empty()) dw_completing.begin();
     pthread_mutex_unlock(&dw_lock);
     complete_all_unlocked(comps);
+    if (fd >= 0) close(fd);
     if (ev) tt_object_release(ev);
 }
 static WINAPI BOOL tt_FindCloseChangeNotification(HANDLE h)
