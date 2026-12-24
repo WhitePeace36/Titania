@@ -4898,6 +4898,26 @@ run "test_conf_b_1440 stub (the first bytes of the system call functions in memo
 run "test_conf_b_1440 names (native names and folder handles of a 32-bit program lead to System32 or SysWOW64 as on Windows 11)" "CONF B 1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_conf_b_1440.exe names
 run "test_conf_b_1440 roots (16 operations by 16 kinds of names in System32, WOW64 redirection on and off: each ends in the folder recorded on Windows 11)" "CONF B 1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_conf_b_1440.exe roots
 run "test_conf_b_1440 handles (GetHandleInformation of the pseudo handles, a folder's classes on a file, as recorded)" "CONF B 1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_conf_b_1440.exe handles
+run "test_loader_2_1440 tls (LOAD-1: the thread-local block of every thread is aligned as the TLS directory says, 16 to 16384, for DLLs loaded while threads run and for a program; LDR2-1: a block the program put into the slot itself is left alone)" "LOADER 2 tls OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_loader_2_1440.exe tls
+run "test_loader_2_1440 names (LOAD-2: DLLs whose names differ only after 63 characters are different DLLs, GetModuleHandle finds them)" "LOADER 2 names OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_loader_2_1440.exe names
+run "test_loader_2_1440 missing (LOAD-3: a function missing in one of the programs own DLLs: LoadLibrary fails with 127, by ordinal 182, a program does not start; a forwarder to what kernel32 lacks still loads)" "LOADER 2 missing OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_loader_2_1440.exe missing
+run "test_loader_2_1440 folders (LOAD-6: 60 folders of AddDllDirectory, the newest first, each cookie removes its own)" "LOADER 2 folders OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_loader_2_1440.exe folders
+run "test_loader_2_1440 order (LOAD-5: thread calls in the order of the start, each once, also with a changed loader list)" "LOADER 2 order OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_loader_2_1440.exe order
+run "test_loader_2_1440 cost (LOAD-5: start and end of a thread cost the same for each DLL more, with 50 and with 200 DLLs)" "LOADER 2 COUNTED" skip="^SKIP: " env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh -c '
+    count() { python3 -I ../../tests/count_instructions.py ../titania test_loader_2_1440.exe cost "$@" 2>&1 | tr -d "\r"; }
+    count 0 0 >/dev/null   # (the first start makes the prefix)
+    for w in "" quiet; do
+        s=
+        for n in 50 200; do
+            a=$(count $n 0 $w) b=$(count $n 60 $w)
+            case $a in *SKIP:*) echo "$a" | grep SKIP:; exit 0 ;; *"cost OK"*) ;; *) echo "$a"; exit 1 ;; esac
+            s="$s $(( (${b##*INSTRUCTIONS } - ${a##*INSTRUCTIONS }) / 60 ))" || exit 1
+        done
+        set -- $s; n=$(( ($2 - $1) / 150 ))
+        echo "${w:-with calls}: a thread costs $1 with 50 DLLs, $2 with 200: $n for each more"   # were 2419 and 1861, on i386 2470 and 1994
+        [ $n -lt $([ -n "$w" ] && echo 900 || echo 1800) ] || exit 1
+    done
+    echo "LOADER 2 COUNTED"'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

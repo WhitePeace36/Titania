@@ -4,7 +4,9 @@
 resolves imports, applies section protections, and handles:
 
 - **Static TLS** (`IMAGE_TLS_DIRECTORY`, `ThreadLocalStoragePointer`) including modules
-  loaded after threads already exist, and TLS callbacks (mingw relies on them).
+  loaded after threads already exist, and TLS callbacks (mingw relies on them). Each block is aligned
+  as `IMAGE_TLS_DIRECTORY.Characteristics` says; the start of its heap block and a mark stand in front of it. A block
+  without the mark is one that the program has put into the slot itself.
 - **Exports** with binary search, ordinals and forwarders (`NTDLL.RtlAllocateHeap`); a forwarder
   target is loaded and initialised once as a dependency of the forwarding DLL and released with it.
 - **What a system DLL brings along.** `builtin_deps` (loader_builtin.cpp) lists the DLLs Windows 11 loads with one, in its
@@ -52,6 +54,8 @@ resolves imports, applies section protections, and handles:
   with `ERROR_CALL_NOT_IMPLEMENTED`, so a missing API never crashes the loader.
   `TITANIA_STRICT=1` aborts instead, and `GetProcAddress` returns NULL for unknown names
   so feature detection works.
+  Only for DLLs that stand for one of Windows' (builtins, DXVK, Wine's): a function missing in one of the program's own
+  DLLs fails the load as on Windows (127, by ordinal 182; a program ends with `C0000139` or `C0000138`).
 - **PEB->Ldr lists** and resource lookup (`FindResource*`) for code that walks them.
 - **Image cache.** Most PE files use a 0x200 file alignment, so sections cannot be mapped from
   the file directly. Images of 1 MiB and more are laid out once, as in memory, in

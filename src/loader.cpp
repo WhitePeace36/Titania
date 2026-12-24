@@ -53,10 +53,10 @@ static void modtab_fill_names(tt_modtab *t)
         __atomic_store_n(&slots[k].mod, (tt_module *)NULL, __ATOMIC_RELAXED);
     }
     unsigned inserted = 0;
-    char lname[64];
+    char lname[tt::module_name_max];
     TT_FOR_EACH_MODULE(x) {
         if (inserted + 1u >= hcap) break;   /* always keep at least one empty sentinel slot */
-        tt::module_lname_normalize(x->name, lname, sizeof lname);
+        tt::module_lname_normalize(tt::module_full_name(x), lname, sizeof lname);
         uint32_t h = tt::module_lname_hash(lname, strlen(lname));
         unsigned idx = h & mask;
         while (slots[idx].mod) idx = (idx + 1u) & mask;
@@ -121,6 +121,7 @@ static tt_module **dyn_tls_modules;
 static int dyn_tls_cap;
 static pthread_mutex_t tls_lock = PTHREAD_MUTEX_INITIALIZER;
 static int tls_module_count;
+static uint16_t dyn_tls_align[0xFFFF];   /* by index: the alignment its module had when it was loaded (untouched pages cost nothing) */
 static std::unordered_map<tt_thread *, std::vector<void **>> &tls_retired_map()
 {
     static auto *m = new std::unordered_map<tt_thread *, std::vector<void **>>();
@@ -697,7 +698,7 @@ void *tt_loader::module_base_by_name(const char *name, bool *redirected, bool sy
             tt_module *m = __atomic_load_n(&slots[idx].mod, __ATOMIC_RELAXED);
             if (!m) break;
             if (__atomic_load_n(&slots[idx].hash, __ATOMIC_RELAXED) != h) continue;
-            if (!tt::module_lname_eq(m->name, name, wl)) continue;
+            if (!tt::module_lname_eq(tt::module_full_name(m), name, wl)) continue;
             if (tt_module_ldr_flags(m) & LDRP_REDIRECTED) { saw_redir = true; continue; }
             if (m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0) continue;
             if (sys_only && !m->builtin && !(m->unix_path && in_system_dir(m->unix_path))) continue;
@@ -712,7 +713,7 @@ void *tt_loader::module_base_by_name(const char *name, bool *redirected, bool sy
     }
     void *dying = NULL;
     TT_FOR_EACH_MODULE(m) {
-        if (!tt::module_lname_eq(m->name, name, wl)) continue;
+        if (!tt::module_lname_eq(tt::module_full_name(m), name, wl)) continue;
         if (tt_module_ldr_flags(m) & LDRP_REDIRECTED) { if (redirected) *redirected = true; continue; }   /* as find_live_module_by_name_locked */
         if (m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0) continue;
         if (sys_only && !m->builtin && !(m->unix_path && in_system_dir(m->unix_path))) continue;
@@ -5097,8 +5098,9 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
     if (!strcmp(lname_noext, "win32u")) tt_win32u_init();
     const bool cc6 = is_comctl32_v6_lname(lname_noext);
     const char *mod_stem = eat_dll_stem(lname_noext);
-    tt_module *m = ((tt_module*)calloc(1, sizeof *m));
-    snprintf(m->name, sizeof m->name, "%s%s", mod_stem, lname_has_ext(mod_stem) ? "" : ".dll");
+    char mod_name[tt::module_name_max];
+    snprintf(mod_name, sizeof mod_name, "%s%s", mod_stem, lname_has_ext(mod_stem) ? "" : ".dll");
+    tt_module *m = module_alloc(mod_name);
     m->builtin = true;
     m->builtin_group = builtin_group(mod_stem);
     bool dir_slot = lazy_dir_count < (int)LAZY_DIR_MAX && strlen(lname_noext) < sizeof(lazy_dir::lname);
@@ -5545,17 +5547,9 @@ static bool file_exists_ci(const char *dir, const char *name, char *out, size_t 
 
 /* AddDllDirectory's and SetDllDirectory's directories (host paths, loader lock): searched right after the application
  * directory (search_dll), AddDllDirectory's newest first, then SetDllDirectory's (Windows; Wine's module tests) */
-static char *user_dll_dirs[32];
-static unsigned user_dll_seq[32], user_dll_next = 1;   /* when each was added */
+struct user_dll_dir { user_dll_dir *older; std::string path; };   /* its address is the program's cookie */
+static user_dll_dir *user_dll_dirs;                               /* the newest */
 static char *set_dll_dir;
-/* the slot of the newest directory added before seq `below` (UINT_MAX: any), -1 when there is none */
-static int user_dll_newest(unsigned below)
-{
-    int best = -1;
-    for (int i = 0; i < 32; i++)
-        if (user_dll_dirs[i] && user_dll_seq[i] < below && (best < 0 || user_dll_seq[i] > user_dll_seq[best])) best = i;
-    return best;
-}
 DWORD tt_default_dll_dirs(void);   /* kernel32_ext.cpp: SetDefaultDllDirectories' flags */
 void tt_dll_dir_set(const char *unix_dir)   /* NULL: none */
 {
@@ -5566,29 +5560,27 @@ void tt_dll_dir_set(const char *unix_dir)   /* NULL: none */
 }
 void *tt_dll_dir_add(const char *unix_dir)
 {
+    if (!unix_dir) return NULL;
     tt::ScopedLock l(tt_loader_lock);
-    for (int i = 0; i < 32; i++)
-        if (!user_dll_dirs[i]) {
-            if (!(user_dll_dirs[i] = strdup(unix_dir))) return NULL;
-            user_dll_seq[i] = user_dll_next++;
-            return &user_dll_dirs[i];
-        }
-    return NULL;
+    return user_dll_dirs = new user_dll_dir{ user_dll_dirs, unix_dir };
 }
 bool tt_dll_dir_remove(void *cookie)
 {
     tt::ScopedLock l(tt_loader_lock);
-    char **slot = (char **)cookie;
-    uintptr_t off = (uintptr_t)cookie - (uintptr_t)user_dll_dirs;   /* a cookie of ours: a slot, not a pointer into one */
-    if (off >= sizeof user_dll_dirs || off % sizeof *user_dll_dirs || !*slot) return false;
-    free(*slot); *slot = NULL;
-    return true;
+    for (user_dll_dir **p = &user_dll_dirs; *p; p = &(*p)->older)
+        if (*p == cookie) {
+            user_dll_dir *d = *p;
+            *p = d->older;
+            delete d;
+            return true;
+        }
+    return false;
 }
 std::vector<std::string> tt_dll_dirs_copy(void)
 {
     tt::ScopedLock l(tt_loader_lock);
     std::vector<std::string> out;
-    for (int i = user_dll_newest(~0u); i >= 0; i = user_dll_newest(user_dll_seq[i])) out.emplace_back(user_dll_dirs[i]);
+    for (const user_dll_dir *d = user_dll_dirs; d; d = d->older) out.push_back(d->path);
     return out;
 }
 
@@ -5794,6 +5786,13 @@ static bool is_known_dll(const char *lname)
     for (const char *k : known) if (!strcmp(lname, k)) return true;
     return false;
 }
+static bool is_direct3d_name(const char *lname)
+{
+    static const char *const d3d[] = { "wined3d", "d3d8", "d3d9", "d3d10", "d3d10_1", "d3d10core", "d3d11", "d3d12", "d3d12core",
+                                       "dxgi", "ddraw", NULL };
+    for (int i = 0; d3d[i]; i++) if (!strcmp(lname, d3d[i])) return true;
+    return false;
+}
 static bool wine_fallback_ok(const char *fname, const char *path)
 {
     char lname[128];
@@ -5802,9 +5801,7 @@ static bool wine_fallback_ok(const char *fname, const char *path)
     /* never over a builtin unless the user said native only (=n): bug, Wine's gdiplus.dll in a Wine-made prefix won
      * over the builtin default (review 261 M1); wine_dll_allowed names those Wine's file may serve */
     if (builtin_group(lname) && dll_override_mode(lname) != OVR_NATIVE_ONLY) return false;
-    static const char *const d3d[] = { "wined3d", "d3d8", "d3d9", "d3d10", "d3d10_1", "d3d10core", "d3d11", "d3d12", "d3d12core",
-                                       "dxgi", "ddraw", NULL };
-    for (int i = 0; d3d[i]; i++) if (!strcmp(lname, d3d[i])) return false;
+    if (is_direct3d_name(lname)) return false;
     std::vector<std::string> imports;
     std::string manifest;
     file_scan(path, imports, manifest);
@@ -5930,8 +5927,8 @@ static bool search_order(const char *name, char *out, size_t outsz, bool system,
         if (real_hit(file_exists_ci(dir, fname, out, outsz))) return true;
     }
     if (user_dirs)
-        for (int i = user_dll_newest(~0u); i >= 0; i = user_dll_newest(user_dll_seq[i]))
-            if (real_hit(file_exists_ci(user_dll_dirs[i], fname, out, outsz))) return true;
+        for (const user_dll_dir *d = user_dll_dirs; d; d = d->older)
+            if (real_hit(file_exists_ci(d->path.c_str(), fname, out, outsz))) return true;
     if (set_dir && set_dll_dir && *set_dll_dir && real_hit(file_exists_ci(set_dll_dir, fname, out, outsz))) return true;
     if (!sys_dirs) return false;
     if (tt_dll_path) {
@@ -6102,7 +6099,7 @@ static void scan_closure(tt_module *exe, std::vector<std::pair<std::string, int>
     for (size_t i = 0; i < todo.size(); i++) {
         const std::string name = todo[i].first;
         const int from = todo[i].second;
-        char lname[64], low[128], found[4096];
+        char lname[64], low[tt::module_name_max], found[4096];
         base_name_lower(name.c_str(), lname, sizeof lname, true);
         if (!strncmp(lname, "api-ms-", 7) || !strncmp(lname, "ext-ms-", 7)) continue;
         DllOverride ovr = dll_override_mode(lname);
@@ -6155,7 +6152,7 @@ static void scan_closure(tt_module *exe, std::vector<std::pair<std::string, int>
 static int scan_cached(const char *name, char *path, size_t n)
 {
     if (!scan_hits || !sxs_importer || !sxs_importer->unix_path) return -1;
-    char low[128];
+    char low[tt::module_name_max];
     snprintf(low, sizeof low, "%s", name);
     for (char *c = low; *c; c++) *c = (char)tt_ascii_tolower((unsigned char)*c);
     for (const scan_hit &h : *scan_hits)
@@ -6372,7 +6369,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
             }
         }
         if (!have_file) {   /* the scan's result where it searched this already (review 120 M3) */
-            char bn[128]; base_name_lower(name, bn, sizeof bn, false);
+            char bn[tt::module_name_max]; base_name_lower(name, bn, sizeof bn, false);
             if (sys_only_disk) {
                 have_file = allow_sys_builtin && search_dll(bn, path, sizeof path, true);
             } else {
@@ -6414,7 +6411,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
                 if (m && !module_dying(m)) return take(m);
                 m = NULL;
                 if (installed && !have_file) {
-                    char bn[128]; base_name_lower(name, bn, sizeof bn, false);
+                    char bn[tt::module_name_max]; base_name_lower(name, bn, sizeof bn, false);
                     have_file = (sys_only_disk ? (allow_sys_builtin && search_dll(bn, path, sizeof path, true))
                                                : find_dll(name, path, sizeof path)) &&
                                 !(in_system_dir(path) && tt_builtin_stub_file(path));
@@ -6424,7 +6421,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
         /* not found: the runtime that has it installs in the background (a nested load must not wait under the loader
          * lock), or an install this process did not wait for put it on the Path (1: search again) */
         if (!have_file && !by_path && !has_builtin && !tt_list_imports && tt_redist_dll_missing(lname, loading_exe_imports)) {
-            char bn[128]; base_name_lower(name, bn, sizeof bn, false);
+            char bn[tt::module_name_max]; base_name_lower(name, bn, sizeof bn, false);
             have_file = (sys_only_disk ? (allow_sys_builtin && search_dll(bn, path, sizeof path, true))
                                        : find_dll(name, path, sizeof path)) &&
                         !(in_system_dir(path) && tt_builtin_stub_file(path));
@@ -6490,6 +6487,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
                 for (; sb[i] && i + 1 < sizeof m->name; i++) m->name[i] = (char)tt_ascii_tolower((unsigned char)sb[i]);
                 m->name[i] = 0;
             }
+            /* (written in place: these names are short, tt::module_full_name) */
             m->wine_names = 1;   /* a Proton runtime's module: GetProcAddress resolves the wine_* names for it (loader_api.cpp) */
         }
         bool had_stands_for = stands_for != nullptr;
@@ -8766,6 +8764,28 @@ void tt_loader_commit_deferred_iat(void)
     commit_deferred_iat_slots(slots, exe_base);
 }
 
+/* Does an import that find_export did not find fail the load of its DLL, as on Windows (STATUS_ENTRYPOINT_NOT_FOUND, by
+ * ordinal STATUS_ORDINAL_NOT_FOUND)? Only when dep is a DLL of the program's and its export directory has no such entry:
+ * a DLL that stands for one of Windows' (a builtin, DXVK, NVIDIA's, Wine's) may lack what Windows' has: it gets a stub.
+ * So does an entry that is there but leads nowhere: a forwarder to such a DLL, or to a function that another DLL of the
+ * program's lacks (Windows fails there, LDR2-2). */
+static __attribute__((noinline, cold)) bool import_must_exist(tt_module *dep, const char *name, WORD ordinal)
+{
+    if (dep->builtin || dep->steam_redirected || dep->wine_names > 0) return false;
+    char lname[64];
+    base_name_lower(tt::module_full_name(dep), lname, sizeof lname, true);
+    if (builtin_group(lname, false) || is_direct3d_name(lname) || tt_str_starts(lname, "nvapi") || tt_str_starts(lname, "nvofapi") ||
+        tt_str_starts(lname, "amdxcffx") || (dep->unix_path && tt_wine_builtin_file(dep->unix_path))) return false;
+    const IMAGE_DATA_DIRECTORY *dd = pe_dir(dep->base, DIR_EXPORT);
+    if (!dd->Size || !export_dir_ok(dep->base, dep->size, dd)) return true;
+    const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)rva(dep, dd->VirtualAddress);
+    if (!name) return ordinal < ed->Base || ordinal - ed->Base >= ed->NumberOfFunctions || !((const DWORD *)rva(dep, ed->AddressOfFunctions))[ordinal - ed->Base];
+    const DWORD *names = (const DWORD *)rva(dep, ed->AddressOfNames);
+    for (DWORD i = 0; i < ed->NumberOfNames; i++)   /* each one: a table that is not sorted has it for Windows, which looks at the hint first */
+        if (rva_str(dep->base, dep->size, names[i]) && !strcmp((const char *)rva(dep, names[i]), name)) return false;
+    return true;
+}
+
 bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
 {
     DWORD *const err_out = err;   /* (the loop shadows err) */
@@ -8806,19 +8826,32 @@ bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
          * a DLL it imports that Titania lacks (imagehlp.dll) gets stubs instead of failing the load, as tier0 does
          * (bug: steamclient64.dll did not load, so steam_api64's SteamAPI_Init failed) */
         bool stub_all = !dep && m->steam_redirected;   /* only a client that was redirected (re-check N3) */
-        if (!dep && !stub_all) { LOAD_LOG("%s: cannot load dependency %s (error %u)\n", m->name, dll, err); rollback_deps(); return false; }
+        if (!dep && !stub_all) {
+            LOAD_LOG("%s: cannot load dependency %s (error %u)\n", m->name, dll, err);
+            if (err_out && (err == ERROR_PROC_NOT_FOUND || err == 182 /* ERROR_INVALID_ORDINAL */)) *err_out = err;   /* what dll's own load failed with */
+            rollback_deps();
+            return false;
+        }
         for (; *ilt; ilt++, iat++) {
             void *fn; char fname[96];
+            const char *n = NULL;
+            WORD ord = 0;
             if (*ilt >> ord_bit) {
-                WORD ord = (WORD)(*ilt & 0xFFFF);
+                ord = (WORD)(*ilt & 0xFFFF);
                 snprintf(fname, sizeof fname, "#%u", ord);
                 fn = stub_all ? NULL : find_export(dep, NULL, ord, 0);
             } else {
-                const char *n = (const char *)rva(m, (DWORD)*ilt) + 2;
+                n = (const char *)rva(m, (DWORD)*ilt) + 2;
                 snprintf(fname, sizeof fname, "%s", n);
                 fn = stub_all ? NULL : find_export(dep, n, 0, 0);
             }
             if (!fn) {
+                if (!stub_all && !m->steam_redirected && !tt_list_imports && import_must_exist(dep, n, ord)) {
+                    LOAD_LOG("%s: %s has no function %s\n", m->name, dep->name, fname);
+                    if (err_out) *err_out = n ? ERROR_PROC_NOT_FOUND : 182 /* ERROR_INVALID_ORDINAL */;
+                    rollback_deps();
+                    return false;
+                }
                 /* at the default log level (topic 231): a program that quits before it calls the stub (AION 2) still
                  * leaves the missing names in its log; the redirected Steam client's expected stubs stay at debug */
                 if (stub_all || m->steam_redirected) TT_TRACE("%s: import %s!%s unresolved, stubbing\n", m->name, orig_dll, fname);
@@ -8927,6 +8960,26 @@ void tt_loader::ddag_unlink_and_free(LDR_DDAG_NODE *dag)
 
 /* ------------------------------------------------------------------ static TLS */
 
+/* IMAGE_TLS_DIRECTORY.Characteristics bits 20 to 23, values as IMAGE_SCN_ALIGN_*: alignas(64) thread_local data wants 0x700000.
+ * Windows 11 takes 0xF00000 (16384), too, which has no name there (recorded: RUN23 FW 2) */
+static size_t tls_align(DWORD characteristics)
+{
+    unsigned v = (characteristics >> 20) & 15;
+    return v > 5 ? (size_t)1 << (v - 1) : 16;
+}
+/* The start of the heap block and a mark stand in front of the aligned one. The slots are the program's memory: one may
+ * hold a block that a manual mapper or a protector has put there. Without the mark it is freed as it is. */
+static uintptr_t tls_mark(const void *b, const void *raw) { return (uintptr_t)b ^ (uintptr_t)raw ^ (uintptr_t)0x544C53426C6F636Bull; }
+static void tls_free_block(void *b)
+{
+    void *raw = NULL, *mark = NULL;
+    if (!b) return;
+    if (tt_peek_ptr((void **)b - 1, &raw) && tt_peek_ptr((void **)b - 2, &mark) && (uintptr_t)mark == tls_mark(b, raw)) {
+        ((void **)b)[-2] = NULL;   /* (the memory's next owner may leave it as it is) */
+        b = raw;
+    }
+    tt_heap_free(b);
+}
 /* The main executable always gets TLS index 0, as on Windows: linkers resolve an EXE's
  * __declspec(thread) accesses with a hardcoded slot 0 (no _tls_index load), and its imports are
  * set up before it. DLLs take indexes from 1. */
@@ -8936,6 +8989,7 @@ static uint8_t *tls_alloc_block(tt_module *m)
     uintptr_t lo = (uintptr_t)m->base, hi = lo + m->size;
     uintptr_t start = m->tls_raw_start, end = m->tls_raw_end;
     DWORD zero_fill = m->tls_zero_fill;
+    size_t align = dyn_tls_align[m->tls_index];
     /* Re-validate live IMAGE_TLS_DIRECTORY bounds in case an in-place unpacker overwrote the packed
      * directory; fall back to the load-time snapshot if the live fields are unreadable or out of bounds. */
     if (tls && tt_mem_readable(tls, sizeof *tls)) {
@@ -8944,13 +8998,17 @@ static uint8_t *tls_alloc_block(tt_module *m)
             start = ls;
             end = le;
             zero_fill = tls->SizeOfZeroFill;
+            align = tls_align(tls->Characteristics);
         }
     }
     size_t data = (end >= start && start >= lo && end <= hi) ? (size_t)(end - start) : 0;
-    uint64_t want = (uint64_t)data + zero_fill + 16;
+    uint64_t want = (uint64_t)data + zero_fill + 16 + align;
     /* review 116 F4: SizeOfZeroFill comes from the image: the sum wrapped in 32 bits, and a failed calloc was copied to */
-    uint8_t *b = want <= SIZE_MAX ? (uint8_t *)tt_heap_alloc((size_t)want, true) : NULL;
-    if (!b) { tt_log("%s: no memory for its TLS block (%llu bytes)\n", m->name, (unsigned long long)want); return NULL; }
+    uint8_t *raw = want <= SIZE_MAX ? (uint8_t *)tt_heap_alloc((size_t)want, true) : NULL;
+    if (!raw) { tt_log("%s: no memory for its TLS block (%llu bytes)\n", m->name, (unsigned long long)want); return NULL; }
+    uint8_t *b = (uint8_t *)(((uintptr_t)raw + align) & ~(uintptr_t)(align - 1));   /* (a heap block is aligned to 16, on i386 to 8 at least: two words are in front) */
+    ((void **)b)[-1] = raw;
+    ((void **)b)[-2] = (void *)tls_mark(b, raw);
     if (data && tt_mem_readable((const void *)start, data)) memcpy(b, (const void *)start, data);
     return b;
 }
@@ -8993,6 +9051,7 @@ bool tt_loader::tls_register(tt_module *m)
     }
     if (slot >= tls_module_count) tls_module_count = slot + 1;
     m->tls_index = slot;
+    dyn_tls_align[slot] = (uint16_t)tls_align(tls->Characteristics);
     dyn_tls_modules[m->tls_index] = m;
     if (m->ldr) __atomic_store_n(&m->ldr->TlsIndex, (USHORT)0xFFFFu, __ATOMIC_RELEASE);
     if (tls->AddressOfIndex) *(DWORD *)(uintptr_t)tls->AddressOfIndex = (DWORD)m->tls_index;
@@ -9077,7 +9136,7 @@ bool tt_loader::tls_register(tt_module *m)
         }
         for (const auto &rp : retired_batch) tls_retired_map()[rp.first].push_back(rp.second);
         for (void **a : spare_arrs) tt_heap_free(a);
-        for (int i = 0; i < nmods; i++) for (void *b : spare_blks[i]) tt_heap_free(b);
+        for (int i = 0; i < nmods; i++) for (void *b : spare_blks[i]) tls_free_block(b);
         if (oom) { backfill_oom = true; break; }
         if (!more) break;
     }
@@ -9097,7 +9156,7 @@ bool tt_loader::tls_register(tt_module *m)
         m->tls_dir = NULL;
         if (m->ldr) __atomic_store_n(&m->ldr->TlsIndex, (USHORT)0, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&tls_lock);
-        for (void *b : rollback_blks) tt_heap_free(b);
+        for (void *b : rollback_blks) tls_free_block(b);
         return false;
     }
     pthread_mutex_unlock(&tls_lock);
@@ -9166,7 +9225,7 @@ void tt_tls_unregister_module(tt_module *m)
         }
     }
     pthread_mutex_unlock(&tls_lock);
-    for (void *blk : freed_tls) tt_heap_free(blk);
+    for (void *blk : freed_tls) tls_free_block(blk);
 }
 
 /* Reclaim a dead thread's static TLS blocks plus any pointer arrays retired while it ran. */
@@ -9189,7 +9248,7 @@ void tt_tls_free_thread(tt_thread *t)
     }
     pthread_mutex_unlock(&tls_lock);
     if (blocks) {
-        for (int i = 0; i < count; i++) tt_heap_free(blocks[i]);
+        for (int i = 0; i < count; i++) tls_free_block(blocks[i]);
         tt_heap_free(blocks);
     }
     for (void **old_arr : retired) tt_heap_free(old_arr);
@@ -9242,12 +9301,17 @@ BOOL tt_loader::call_dllmain(tt_module *m, DWORD reason, void *reserved)
 }
 namespace { struct tls_call { tt_module *m; DWORD reason; void *cbs; }; }
 static void tls_callbacks_run(void *p);
-void tt_loader::call_tls_callbacks(tt_module *m, DWORD reason)
+/* m's list of TLS callbacks, NULL when it has none to call (the list often is there and empty: MinGW, MSVC's /MT) */
+static void *tls_callbacks(tt_module *m)
 {
     IMAGE_TLS_DIRECTORY_N *tls = ((IMAGE_TLS_DIRECTORY_N*)m->tls_dir);
-    if (!tls) return;
-    void *cbs = NULL;
-    if (!tt_peek_ptr(&tls->AddressOfCallBacks, &cbs) || !cbs) return;
+    void *cbs = NULL, *first = NULL;
+    return tls && tt_peek_ptr(&tls->AddressOfCallBacks, &cbs) && cbs && tt_peek_ptr(cbs, &first) && first ? cbs : NULL;
+}
+void tt_loader::call_tls_callbacks(tt_module *m, DWORD reason)
+{
+    void *cbs = tls_callbacks(m);
+    if (!cbs) return;
     tt::AppCall app;   /* the program's code under the loader lock: the thread can be stopped here, as on Windows */
     tls_call c = { m, reason, cbs };
     DWORD code = 0;
@@ -9593,6 +9657,10 @@ void tt_process_attach_all(void)
     }
 }
 
+static bool wants_thread_calls(const tt_module *m)
+{
+    return !m->no_thread_calls && !(tt_module_ldr_flags(m) & LDRP_DONT_CALL_FOR_THREADS) && tt_module_entry(m);
+}
 void tt_thread_attach_all(tt_thread *t, DWORD reason)
 {
     if (t && t->teb) {
@@ -9612,20 +9680,24 @@ void tt_thread_attach_all(tt_thread *t, DWORD reason)
     bool reverse = (reason == DLL_THREAD_DETACH);
     if (ldr_data) {
         LIST_ENTRY *head = &ldr_data->InInitializationOrderModuleList;
-        void *cur_raw = NULL;
+        void *cur_raw = NULL, *prev = head;
+        bool changed = false;
         bool ok = tt_peek_ptr(reverse ? (const void *)&head->Blink : (const void *)&head->Flink, &cur_raw);
         for (int steps = 0; ok && cur_raw && cur_raw != head && steps < 4096; steps++) {
             LIST_ENTRY *e = (LIST_ENTRY *)cur_raw;
             LDR_DATA_TABLE_ENTRY *le = (LDR_DATA_TABLE_ENTRY *)((uint8_t *)e - offsetof(LDR_DATA_TABLE_ENTRY, InInitializationOrderLinks));
             void *dll_base = NULL;
             if (!tt_peek_ptr(&le->DllBase, &dll_base)) break;
-            void *next_raw = NULL;
+            void *next_raw = NULL, *back = NULL;
             ok = tt_peek_ptr(reverse ? (const void *)&e->Blink : (const void *)&e->Flink, &next_raw);
             tt_module *m = dll_base ? tt::find_module_by_addr_locked(dll_base) : NULL;
-            if (m && !m->builtin && !module_dying(m) && m->initialized && m != tt_main_module && m->base == (uint8_t *)dll_base) {
-                bool dup = false;
-                for (tt_module *s : snap) if (s == m) { dup = true; break; }
-                if (!dup) {
+            /* No entry comes twice as long as each points back at the one before it and is its module's own. Only behind a
+             * place that the program has changed is every module looked for among those before it. */
+            changed = changed || !tt_peek_ptr(reverse ? (const void *)&e->Flink : (const void *)&e->Blink, &back) || back != prev || (m && m->ldr != le);
+            prev = cur_raw;
+            if (m && !m->builtin && !module_dying(m) && m->initialized && m != tt_main_module && m->base == (uint8_t *)dll_base &&
+                (wants_thread_calls(m) || tls_callbacks(m))) {
+                if (!changed || std::find(snap.begin(), snap.end(), m) == snap.end()) {
                     module_ref(m);
                     snap.push_back(m);
                 }
@@ -9646,10 +9718,7 @@ void tt_thread_attach_all(tt_thread *t, DWORD reason)
     for (tt_module *m : snap) {
         if (!m->initialized) continue;
         call_tls_callbacks(m, reason);
-        if (m != tt_main_module && !m->no_thread_calls &&
-            !(tt_module_ldr_flags(m) & LDRP_DONT_CALL_FOR_THREADS) &&
-            tt_module_entry(m))
-            call_dllmain(m, reason, NULL);
+        if (m != tt_main_module && wants_thread_calls(m)) call_dllmain(m, reason, NULL);
     }
     loader_mirror_leave();
     tl_snap_top = sf.prev;
@@ -9777,7 +9846,8 @@ tt_module *tt_load_exe(const char *unix_path)
     scan_clear();
     if (!ok) {
         /* the exit status Windows gives a program its loader refused (review 120 L2) */
-        tt_exe_load_status = ierr == 127 ? 0xC0000139 /* STATUS_ENTRYPOINT_NOT_FOUND */ : ierr == 193 ? 0xC000007B /* STATUS_INVALID_IMAGE_FORMAT */
+        tt_exe_load_status = ierr == 127 ? 0xC0000139 /* STATUS_ENTRYPOINT_NOT_FOUND */ : ierr == 182 ? 0xC0000138 /* STATUS_ORDINAL_NOT_FOUND */
+                           : ierr == 193 ? 0xC000007B /* STATUS_INVALID_IMAGE_FORMAT */
                            : 0xC0000135 /* STATUS_DLL_NOT_FOUND */;
         pthread_mutex_unlock(&tt_loader_lock);
         return NULL;

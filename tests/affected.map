@@ -10646,3 +10646,8 @@ src/http.cpp                   ^test_http_upload_1440\b
 src/winhttp.cpp                ^test_http_upload_1440\b
 src/wininet.cpp                ^test_http_upload_1440\b
 src/urlmon.cpp                 ^test_http_upload_1440\b
+# LOAD-1, 2, 3, 5, 6
+src/loader*.cpp                ^test_loader_2_1440\b
+src/loader_internal.h          ^test_loader_2_1440\b
+include/module_lookup.h        ^test_loader_2_1440 names\b
+tests/test_loader_2_*          ^test_loader_2_1440\b

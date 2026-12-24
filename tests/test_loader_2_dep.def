@@ -1,0 +1,6 @@
+LIBRARY test_loader_2_dep.dll
+EXPORTS
+l2_present @5
+l2_id @6 DATA
+l2_note @7 DATA
+l2_fwd = kernel32.NoSuchFunctionL2 @9
