@@ -70,6 +70,7 @@ extern uint8_t *tt_current_peb(void);
 
 HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 bool tt_host_protected(const WCHAR *dir);   /* shell_fileop.cpp */
+int tt_file_operation_skip(void *op);        /* shell_fileop.cpp */
 
 LRESULT tt_call_proc_raw(LRESULT (WINAPI *p)(HWND, UINT, WPARAM, LPARAM), HWND h, UINT m, WPARAM wp, LPARAM lp);
 
@@ -10846,7 +10847,6 @@ public:
 #else
         static_assert(sizeof(SHFILEOPSTRUCTW_) == 56 && offsetof(SHFILEOPSTRUCTW_, fAnyOperationsAborted) == 36);
 #endif
-        auto fn_shfo = lookup_api<int (WINAPI *)(SHFILEOPSTRUCTW_ *)>("shell32", "SHFileOperationW");
         auto fn_gfa  = lookup_api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
         auto fn_mkd  = lookup_api<BOOL (WINAPI *)(const WCHAR *, void *)>("kernel32", "CreateDirectoryW");
         auto fn_rmd  = lookup_api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "RemoveDirectoryW");
@@ -10861,7 +10861,6 @@ public:
 
         BOOL any_aborted = FALSE;
         auto run_shfo = [&](UINT func, const std::u16string &src, const std::u16string *dst) -> HRESULT {
-            if (!fn_shfo) return E_FAIL;
             auto has_wild = [](const std::u16string &p) {
                 size_t off = (!p.compare(0, 4, u"\\\\?\\") || !p.compare(0, 4, u"//?/")) ? 4 : 0;
                 return p.find_first_of(u"*?", off) != std::u16string::npos;
@@ -10883,7 +10882,7 @@ public:
             s.pFrom = reinterpret_cast<const WCHAR *>(from.c_str());
             s.pTo = dst ? reinterpret_cast<const WCHAR *>(to.c_str()) : nullptr;
             s.fFlags = fl;
-            int r = fn_shfo(&s);
+            int r = tt_file_operation_skip(&s);   /* what may not be listed stays, the rest is done */
             if (s.fAnyOperationsAborted) any_aborted = TRUE;
             if (r == 0) return S_OK;
             if (r == 0x74 /* DE_ROOTDIR */ || r == 0x78 /* DE_ACCESSDENIEDSRC */ || r == 5 /* ERROR_ACCESS_DENIED */) return E_ACCESSDENIED_;
@@ -10953,6 +10952,7 @@ public:
                 /* Directory merge: PostMoveItem with COPYENGINE_S_NOT_HANDLED, then move children (files before subdirs, sorted) */
                 IShellItem_ *tgt_it = make_item_for_path(target);
                 notify_post_move(post_tsf, src_it, dst_it, post_name, kCopyEngineNotHandled, tgt_it, item_sink);
+                bool broke = false;   /* not all of it was listed */
                 if (fn_fff && fn_fnf && fn_fc) {
                     struct FindDataW_ {
                         DWORD attrs; DWORD ft[6]; DWORD sz_hi, sz_lo, r0, r1; WCHAR name[260]; WCHAR alt[14];
@@ -10970,14 +10970,14 @@ public:
                             }
                             kids.push_back({ (fd.attrs & 0x10u) != 0, nm });
                         } while (fn_fnf(h, &fd));
-                        if (tt_get_last_error() != ERROR_NO_MORE_FILES) any_aborted = TRUE;   /* not all of it was listed: the rest stays */
+                        broke = tt_get_last_error() != ERROR_NO_MORE_FILES;
                         fn_fc(h);
-                    } else if (tt_get_last_error() != ERROR_FILE_NOT_FOUND) any_aborted = TRUE;
+                    } else broke = tt_get_last_error() != ERROR_FILE_NOT_FOUND;
                     std::sort(kids.begin(), kids.end());
                     for (const auto &k : kids)
                         self(path_join(sp, k.second), target, tgt_it, std::u16string(), kMergeTsf, true, item_sink, depth + 1, self);
                 }
-                if (fn_rmd) fn_rmd((const WCHAR *)sp.c_str());
+                if (fn_rmd && !fn_rmd((const WCHAR *)sp.c_str()) && broke) any_aborted = TRUE;   /* the rest stays */
                 if (tgt_it) tgt_it->Release();
                 if (src_it) src_it->Release();
                 guest_release(dst_it);
