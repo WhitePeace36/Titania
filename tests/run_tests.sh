@@ -4833,6 +4833,7 @@ run "test_env_start_1440 names (ENV-15: a Linux user name that ends in dots or b
 if bwrap --dev-bind / / true 2>/dev/null; then
     run "test_env_start_1440 home (ENV-8: without HOME the prefix is in the home folder of the user database, never in /tmp; without that a message and exit code 2)" "ENV START 1440 OK" sh ../../tests/env_start_1440.sh ../titania home
 else skip "test_env_start_1440 home" "bwrap is missing or cannot make a namespace here"; fi
+run "test_crt_files_1440 (the file functions of both C runtimes as recorded on Windows 11: a file that grows, fseek in the read buffer, text written in one piece, reading from a stream for writing, fscanf in two threads, a _fmode each, _O_OBTAIN_DIR, setvbuf, fflush of a reading stream)" "TEST_CRT_FILES_1440 OK" env TITANIA_STRICT=1 ../titania test_crt_files_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
