@@ -8557,6 +8557,7 @@ src/winspool_ext.cpp           ^(test_p5b2_cups_devchange_1440|printing|p3_ui_pr
 src/devenum.cpp                ^(test_p5b2_cups_devchange_1440|hid|wave_cc_u32_aux_marshal_1439)\b
 src/user32_window.cpp          ^test_p5b2_cups_devchange_1440\b
 tests/test_p5b2_cups_devchange_1440.c ^test_p5b2_cups_devchange_1440\b
+tests/mount_loop.py            ^test_p5b2_cups_devchange_1440 mounts\b
 src/dstorage.cpp               ^(test_p6c_dstorage_1440|redist dstorage)\b
 src/util/gdeflate.h            ^test_p6c_dstorage_1440\b
 tests/test_p6c_dstorage_1440.c ^test_p6c_dstorage_1440\b

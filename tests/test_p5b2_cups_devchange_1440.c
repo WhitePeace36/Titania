@@ -324,6 +324,7 @@ static int write_text_file(const WCHAR *wpath, const char *text)
     return ok ? 1 : 0;
 }
 
+static BOOL g_mounts;   /* argument "mounts": only the devices, while the real mounts change */
 static void test_devnotify_and_hotplug(void)
 {
     void *noacc = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
@@ -495,6 +496,11 @@ static void test_devnotify_and_hotplug(void)
 
         /* Unmount USB (flags=0) + optical (flags=DBTF_MEDIA) simultaneously */
         CHECK(write_text_file(mi_w, "20 1 8:1 / / rw,relatime - ext4 /dev/nvme0n1p1 rw\n"), "write removal mountinfo");
+        if (g_mounts) {   /* tests/mount_loop.py: the watcher looks at the real mounts now, where stick and disc are not (RED3-20) */
+            Sleep(100);
+            pump_messages();
+            CHECK(top_log.removals == 0 && msg_all_log.removals == 0, "the real mounts took the fed ones away (%d, %d)", top_log.removals, msg_all_log.removals);
+        }
         CHECK(pTestMount(mi_unix), "trigger removal");
         pump_messages();
         CHECK(top_log.removals == 2 && (top_log.last_removal_mask & (usb_mask | cd_mask)) == (usb_mask | cd_mask),
@@ -537,9 +543,10 @@ static void test_devnotify_and_hotplug(void)
     VirtualFree(noacc, 0, MEM_RELEASE);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
-    test_winspool_and_pdf();
+    g_mounts = argc > 1 && !strcmp(argv[1], "mounts");
+    if (!g_mounts) test_winspool_and_pdf();
     test_devnotify_and_hotplug();
     if (g_fails) {
         printf("TEST_P5B2_CUPS_DEVCHANGE_1440 FAILED (%d failures)\n", g_fails);

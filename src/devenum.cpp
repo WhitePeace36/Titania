@@ -7315,6 +7315,7 @@ struct MountVol {
 pthread_mutex_t mount_lock = PTHREAD_MUTEX_INITIALIZER;
 std::map<std::string, MountVol> known_mounts;
 bool mounts_initialized = false;
+bool mounts_fed = false;   /* the test hook gives the mounts (TitaniaDevNotifyTestMount): the real ones no longer count */
 
 std::string unescape_mountinfo(const std::string &s)
 {
@@ -7562,6 +7563,7 @@ void rescan_mounts_text(const std::string &text, bool notify, bool synthetic)
     bool should_notify = false;
     {
         tt::ScopedLock l(mount_lock);
+        if (mounts_fed && !synthetic) return;
         bool was_init = mounts_initialized;
         mounts_initialized = true;
         should_notify = notify && was_init;
@@ -8001,6 +8003,10 @@ static WINAPI BOOL tt_TitaniaDevNotifyTestMount(const char *mountinfo_path)
 {
     const char *e = getenv("TITANIA_TEST_HOOKS");
     if (!e || e[0] != '1') { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    {
+        tt::ScopedLock l(mount_lock);
+        mounts_fed = true;
+    }
     if (!mountinfo_path) {
         tt::ScopedLock l(mount_lock);
         for (const auto &kv : known_mounts) {
