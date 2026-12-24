@@ -2,10 +2,13 @@
  * own-tests presentation.c:323, :326, wave_1372:157, :158, wave_906.c:374, wave_1374b:280; RUN18 CE b6): GetVersion, GetVersionEx, VerifyVersionInfo and
  * the C runtime tell 6.2.9200, 6.3.9600 or 10.0.26100, GetFileVersionInfo the same major.minor for the files of Windows by full path;
  * everything else says 10.0.26100. Without an argument: this program has no manifest; "10": test_told_version10_1440.exe, whose
- * manifest names Windows 10; "cases": copies of the program with other manifests and PE headers. */
+ * manifest names Windows 10; "cases": copies of the program with other manifests and PE headers; "forms": with a manifest that names Windows 10
+ * in unusual forms. Which files count as files of Windows and the forms: sweep339_oracle.c, run21 p40_sweep339, rows q1440.files.* and
+ * q1440.manifest.*. */
 #include <windows.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int fails;
@@ -100,6 +103,82 @@ static void told(DWORD maj, DWORD min, DWORD build)
     file_version(L"kernel32.dll", MAKELONG(0, 10));
 }
 
+/* ==== the files (sweep339_oracle.c: q1440.files.*) ==== */
+static void files(void)
+{
+    static const WCHAR *const windows[] = {
+        L"kernel32.dll", L"C:\\WINDOWS\\SYSTEM32\\KERNEL32.DLL", L"C:/Windows/System32/kernel32.dll", L"C:\\Windows\\.\\System32\\..\\System32\\kernel32.dll",
+        L"\\\\?\\C:\\Windows\\System32\\kernel32.dll", L"\\\\.\\C:\\Windows\\System32\\kernel32.dll", L"\\Windows\\System32\\kernel32.dll", L"C:kernel32.dll",
+        L".\\kernel32.dll", L"..\\System32\\kernel32.dll", L"C:\\Windows\\System32\\version.dll", L"C:\\Windows\\regedit.exe", L"C:\\Windows\\System32\\mscoree.dll",
+        L"C:\\Windows\\System32\\ucrtbase.dll", L"C:\\Windows\\System32\\cmd.exe",
+        L"C:\\Windows\\System32\\oleaut32.dll", L"C:\\Windows\\System32\\wbem\\wmiutils.dll",
+    };
+    static const struct { const WCHAR *file; WORD build, revision; } made[] = {   /* put into System32, under names Windows does not have */
+        { L"C:\\Windows\\System32\\told_copy.dll", 0, 0 }, { L"C:\\Windows\\System32\\told_40219.dll", 40219, 325 },
+        { L"C:\\Windows\\System32\\told_26100.dll", 26100, 1 }, { L"C:\\Windows\\System32\\told_19041.dll", 19041, 1 },
+    };
+    static const struct { const WCHAR *file; DWORD version, product; const WCHAR *text; } own[] = {   /* another version than Windows', whoever asks */
+        { L"C:\\Windows\\System32\\msvcrt.dll", MAKELONG(0, 7), MAKELONG(0, 10), L"7.0.26100." },
+        { L"C:\\Windows\\System32\\comctl32.dll", MAKELONG(82, 5), MAKELONG(0, 10), L"5.82 (WinBuild" },
+        { L"C:\\Windows\\System32\\msxml3.dll", MAKELONG(110, 8), MAKELONG(110, 8), NULL },
+        { L"C:\\Windows\\System32\\mshtml.dll", MAKELONG(0, 11), MAKELONG(0, 11), L"11.00.26100." },
+        { L"C:\\Windows\\System32\\ieframe.dll", MAKELONG(0, 11), MAKELONG(0, 11), L"11.00.26100." },
+    };
+    for (unsigned i = 0; i < sizeof own / sizeof *own; i++) {
+        static BYTE data[8192];
+        VS_FIXEDFILEINFO *f = NULL;
+        WCHAR *s = NULL;
+        UINT n = 0;
+        CHECK(GetFileVersionInfoW(own[i].file, 0, sizeof data, data) && VerQueryValueW(data, L"\\", (void **)&f, &n));
+        CHECK(f && f->dwFileVersionMS == own[i].version && f->dwProductVersionMS == own[i].product && HIWORD(f->dwFileVersionLS) == 26100);
+        if (f && f->dwFileVersionMS != own[i].version) printf("  %ls: %u.%u\n", own[i].file, HIWORD(f->dwFileVersionMS), LOWORD(f->dwFileVersionMS));
+        CHECK(!own[i].text || (VerQueryValueW(data, L"\\StringFileInfo\\040904B0\\FileVersion", (void **)&s, &n) && s && !wcsncmp(s, own[i].text, wcslen(own[i].text))));
+    }
+    WCHAR before[MAX_PATH];
+    GetCurrentDirectoryW(MAX_PATH, before);
+    CHECK(SetCurrentDirectoryW(L"C:\\Windows\\System32"));   /* so a bare name is a full path to it */
+    for (unsigned i = 0; i < sizeof windows / sizeof *windows; i++) file_version(windows[i], MAKELONG(2, 6));
+    file_version(L"KERNEL32", MAKELONG(0, 10));
+    file_version(L"C:\\Windows\\System32\\kernel32", MAKELONG(0, 10));
+    CHECK(SetCurrentDirectoryW(before));
+    for (unsigned i = 0; i < sizeof made / sizeof *made; i++) {
+        static BYTE data[8192];
+        VS_FIXEDFILEINFO *f = NULL;
+        UINT n = 0;
+        DWORD got = 0;
+        CHECK(CopyFileW(L"C:\\Windows\\System32\\kernel32.dll", made[i].file, FALSE));
+        if (made[i].build) {
+            HANDLE h = CreateFileW(made[i].file, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+            const DWORD size = GetFileSize(h, NULL);
+            BYTE *b = malloc(size);
+            CHECK(b && ReadFile(h, b, size, &got, NULL) && got == size);
+            for (DWORD at = 0; at + sizeof *f <= got && !f; at += 4)
+                if (*(DWORD *)(b + at) == VS_FFI_SIGNATURE && *(DWORD *)(b + at + 4) == VS_FFI_STRUCVERSION) f = (void *)(b + at);
+            CHECK(f != NULL);
+            if (f) f->dwFileVersionLS = MAKELONG(made[i].revision, made[i].build);
+            SetFilePointer(h, 0, NULL, FILE_BEGIN);
+            CHECK(WriteFile(h, b, size, &got, NULL) && got == size);
+            CloseHandle(h);
+            free(b);
+            f = NULL;
+        }
+        CHECK(GetFileVersionInfoW(made[i].file, 0, sizeof data, data) && VerQueryValueW(data, L"\\", (void **)&f, &n));
+        CHECK(f && f->dwFileVersionMS == MAKELONG(0, 10) && (!made[i].build || f->dwFileVersionLS == (DWORD)MAKELONG(made[i].revision, made[i].build)));
+        CHECK(DeleteFileW(made[i].file));
+    }
+}
+/* not recorded, the real version as before (WW7S-4) */
+static void by_handle(void)
+{
+    static BYTE data[8192];
+    VS_FIXEDFILEINFO *f = NULL;
+    UINT n = 0;
+    BOOL (WINAPI *info)(DWORD, HANDLE, DWORD, void *) = (void *)GetProcAddress(LoadLibraryA("version.dll"), "GetFileVersionInfoByHandle");
+    HANDLE h = CreateFileW(L"C:\\Windows\\System32\\kernel32.dll", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(info && info(0, h, sizeof data, data) && VerQueryValueW(data, L"\\", (void **)&f, &n) && f->dwFileVersionMS == MAKELONG(0, 10));
+    CloseHandle(h);
+}
+
 #define OS(id) "<supportedOS Id=\"{" id "}\"/>"
 #define COMPAT(inner) "<compatibility xmlns=\"urn:schemas-microsoft-com:compatibility.v1\"><application>" inner "</application></compatibility>"
 #define VISTA OS("e2011457-1546-43c5-a5fe-008deee3d3f0")
@@ -122,6 +201,7 @@ static const struct { const char *name, *manifest; WORD os_major, os_minor; cons
     { "Windows 10", COMPAT(WIN10), 6, 0, "10", NULL },
     { "Windows 7 and 10", COMPAT(WIN7 WIN10), 6, 0, "10", NULL },
     { "OS version 6.3 in the header", NULL, 6, 3, "63", NULL },
+    { "a manifest without compatibility, OS version 6.3 in the header", TRUST, 6, 3, "63", NULL },
     { "OS version 10.0 in the header", NULL, 10, 0, "10", NULL },
     { "OS version 4.0 in the header", NULL, 4, 0, "62", NULL },
     /* the program decides, whatever context is active */
@@ -137,6 +217,20 @@ static void write_manifest(const char *path, const char *inner)
     fprintf(f, "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">"
                "<assemblyIdentity type=\"win32\" name=\"Told\" version=\"1.0.0.0\"/>%s</assembly>", inner);
     fclose(f);
+}
+static void start(const char *name, char *cmd)
+{
+    STARTUPINFOA si = { .cb = sizeof si };
+    PROCESS_INFORMATION pi;
+    DWORD code = 99;
+    if (CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
+        CHECK(WaitForSingleObject(pi.hProcess, 4000) == WAIT_OBJECT_0);
+        GetExitCodeProcess(pi.hProcess, &code);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    if (code) { printf("FAIL %s: exit code %lu\n", name, code); fails++; }
+    fflush(stdout);
 }
 static void run_case(int i, const char *self)
 {
@@ -154,20 +248,101 @@ static void run_case(int i, const char *self)
     if (cases[i].manifest) write_manifest(manifest, cases[i].manifest);
     if (cases[i].context) write_manifest(context, cases[i].context);
     snprintf(cmd, sizeof cmd, "\"%s\" %s \"%s\" \"%s\"", exe, cases[i].want, dir, cases[i].context ? context : "");
-    STARTUPINFOA si = { .cb = sizeof si };
-    PROCESS_INFORMATION pi;
-    DWORD code = 99;
-    if (CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
-        CHECK(WaitForSingleObject(pi.hProcess, 4000) == WAIT_OBJECT_0);
-        GetExitCodeProcess(pi.hProcess, &code);
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-    }
-    if (code) { printf("FAIL %s: exit code %lu\n", cases[i].name, code); fails++; }
-    fflush(stdout);
+    start(cases[i].name, cmd);
     DeleteFileA(exe); DeleteFileA(manifest); DeleteFileA(context);
 }
-static void all_cases(void)
+/* ==== the forms of a manifest (sweep339_oracle.c: q1440.manifest.*), as resource 1 of the program unless it says otherwise ==== */
+#define XD "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+#define XD16 "<?xml version=\"1.0\" encoding=\"UTF-16\" standalone=\"yes\"?>"
+#define A1 "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">"
+#define A2 "</assembly>"
+#define C1 "<compatibility xmlns=\"urn:schemas-microsoft-com:compatibility.v1\"><application>"
+#define C2 "</application></compatibility>"
+#define ID10 "{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"
+#define UNKNOWN OS("14401440-1440-1440-1440-144014401440")
+enum { AS_IS, UTF16, UTF16_MARK, UTF16_ZEROS /* a mark, zeros behind the end */, UTF8_MARK, BESIDE, CAPITALS /* beside it: F0.EXE.MANIFEST */, WIN81_INSIDE /* and this one beside it */,
+       RESOURCE_2, NEUTRAL, EMPTY };
+static const struct { const char *name, *text; int how; const char *want; } forms[] = {
+    { "id in capitals", XD A1 C1 OS("8E0F7A12-BFB3-4FE8-B9A5-48FD50A15A9A") C2 A2, AS_IS, "10" },
+    { "no XML declaration", A1 COMPAT(WIN10) A2, AS_IS, "10" },
+    { "blank lines before the declaration", "\r\n\r\n" XD A1 COMPAT(WIN10) A2, AS_IS, "10" },
+    { "blank lines and no declaration", "\r\n\r\n" A1 COMPAT(WIN10) A2, AS_IS, "10" },
+    { "a prefix for every element", XD "<asmv1:assembly xmlns:asmv1=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\"><c:compatibility xmlns:c=\"urn:schemas-microsoft-com:compatibility.v1\">"
+      "<c:application><c:supportedOS Id=\"" ID10 "\"/></c:application></c:compatibility></asmv1:assembly>", AS_IS, "10" },
+    { "compatibility without its namespace", XD A1 "<compatibility><application>" WIN10 C2 A2, AS_IS, "62" },
+    { "compatibility by prefix, application in asm.v1", XD "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" xmlns:c=\"urn:schemas-microsoft-com:compatibility.v1\" manifestVersion=\"1.0\">"
+      "<c:compatibility><application>" WIN10 "</application></c:compatibility>" A2, AS_IS, "62" },
+    { "supportedOS without application", XD A1 "<compatibility xmlns=\"urn:schemas-microsoft-com:compatibility.v1\">" WIN10 "</compatibility>" A2, AS_IS, "62" },
+    { "two compatibility elements", XD A1 COMPAT(WIN81) COMPAT(WIN10) A2, AS_IS, "10" },
+    { "two application elements", XD A1 C1 WIN81 "</application><application>" WIN10 C2 A2, AS_IS, "10" },
+    { "8.1 after 10", XD A1 COMPAT(WIN10 WIN81) A2, AS_IS, "10" },
+    { "10 twice", XD A1 COMPAT(WIN10 WIN10) A2, AS_IS, "10" },
+    { "an unknown id and 10", XD A1 COMPAT(UNKNOWN WIN10) A2, AS_IS, "10" },
+    { "an unknown id only", XD A1 COMPAT(UNKNOWN) A2, AS_IS, "62" },
+    { "in a comment", XD A1 COMPAT("<!-- " WIN10 " -->") A2, AS_IS, "62" },
+    { "comments beside it", XD "<!-- x -->" A1 "<!-- y -->" COMPAT("<!-- z -->" WIN10) A2, AS_IS, "10" },
+    { "single quotes", "<?xml version='1.0' encoding='UTF-8'?><assembly xmlns='urn:schemas-microsoft-com:asm.v1' manifestVersion='1.0'><compatibility xmlns='urn:schemas-microsoft-com:compatibility.v1'>"
+      "<application><supportedOS Id='" ID10 "'/></application></compatibility></assembly>", AS_IS, "10" },
+    { "supportedOS with an end tag", XD A1 COMPAT("<supportedOS Id=\"" ID10 "\"></supportedOS>") A2, AS_IS, "10" },
+    { "supportedOS with text", XD A1 COMPAT("<supportedOS Id=\"" ID10 "\">x</supportedOS>") A2, AS_IS, "10" },
+    { "UTF-16 with a mark", XD16 A1 COMPAT(WIN10) A2, UTF16_MARK, "10" },
+    { "UTF-8 with a mark", XD A1 COMPAT(WIN10) A2, UTF8_MARK, "10" },
+    { "beside the program", XD A1 COMPAT(WIN10) A2, BESIDE, "10" },
+    { "8.1 inside, 10 beside the program", XD A1 COMPAT(WIN10) A2, WIN81_INSIDE, "63" },
+    { "resource 2", XD A1 COMPAT(WIN10) A2, RESOURCE_2, "62" },
+    { "language neutral", XD A1 COMPAT(WIN10) A2, NEUTRAL, "10" },
+    { "maxversiontested", XD A1 COMPAT("<maxversiontested Id=\"10.0.18362.0\"/>" WIN10) A2, AS_IS, "10" },
+    { "an unknown element inside", XD A1 COMPAT("<foo bar=\"1\"/>" WIN10) A2, AS_IS, "10" },
+    { "an empty resource", "", EMPTY, "62" },
+    /* not recorded: a file system without case */
+    { "beside the program, in capitals", XD A1 COMPAT(WIN10) A2, CAPITALS, "10" },
+    /* Windows does not start these (error 14001), Titania does and tells the real version */
+    { "a byte that is no UTF-8", XD A1 "<description>caf\xE9 </description>" COMPAT(WIN10) A2, AS_IS, "10" },
+    { "two hyphens in a comment", XD A1 "<!-- a -- b -->" COMPAT(WIN10) A2, AS_IS, "10" },
+    { "a bare &", XD A1 "<description>a & b</description>" COMPAT(WIN10) A2, AS_IS, "10" },
+    { "a missing end tag", XD A1 COMPAT(WIN10), AS_IS, "10" },
+    { "UTF-16 without a mark", XD16 A1 COMPAT(WIN10) A2, UTF16, "10" },
+    { "UTF-16, zeros behind the end", XD16 A1 COMPAT(WIN10) A2, UTF16_ZEROS, "10" },
+};
+static void run_form(int i, const char *self)
+{
+    static BYTE text[4096];
+    static const char win81[] = XD A1 COMPAT(WIN81) A2;
+    const int how = forms[i].how;
+    char exe[MAX_PATH], beside[MAX_PATH] = "", cmd[4 * MAX_PATH];
+    int n = (int)strlen(forms[i].text);
+    if (how == UTF16 || how == UTF16_MARK || how == UTF16_ZEROS) {
+        WCHAR *w = (WCHAR *)text;
+        if (how != UTF16) *w++ = 0xFEFF;
+        for (int k = 0; k < n; k++) *w++ = (BYTE)forms[i].text[k];
+        if (how == UTF16_ZEROS) { *w++ = 0; *w++ = 0; }
+        n = (int)((BYTE *)w - text);
+    } else if (how == UTF8_MARK) {
+        memcpy(text, "\xEF\xBB\xBF", 3);
+        memcpy(text + 3, forms[i].text, n);
+        n += 3;
+    } else memcpy(text, forms[i].text, n + 1);
+    if (how == EMPTY) n = 1;   /* one zero */
+    snprintf(exe, sizeof exe, "%s\\f%d.exe", dir, i);
+    CHECK(CopyFileA(self, exe, FALSE));
+    if (how == BESIDE || how == CAPITALS || how == WIN81_INSIDE) {
+        snprintf(beside, sizeof beside, how == CAPITALS ? "%s\\F%d.EXE.MANIFEST" : "%s\\f%d.exe.manifest", dir, i);
+        FILE *f = fopen(beside, "wb");
+        CHECK(f && fwrite(text, 1, n, f) == (size_t)n);
+        if (f) fclose(f);
+    }
+    if (how != BESIDE && how != CAPITALS) {
+        HANDLE u = BeginUpdateResourceA(exe, TRUE);
+        CHECK(UpdateResourceA(u, (char *)24 /* RT_MANIFEST */, (char *)(INT_PTR)(how == RESOURCE_2 ? 2 : 1), how == NEUTRAL ? 0 : 0x409,
+                              how == WIN81_INSIDE ? (void *)win81 : text, how == WIN81_INSIDE ? sizeof win81 - 1 : (DWORD)n));
+        CHECK(EndUpdateResourceA(u, FALSE));
+    }
+    snprintf(cmd, sizeof cmd, "\"%s\" %s \"%s\"", exe, forms[i].want, dir);
+    start(forms[i].name, cmd);
+    DeleteFileA(exe);
+    if (*beside) DeleteFileA(beside);
+}
+static void all_cases(BOOL of_forms)
 {
     char self[MAX_PATH], tmp[MAX_PATH - 64], path[MAX_PATH];
     GetModuleFileNameA(NULL, self, MAX_PATH);
@@ -178,7 +353,8 @@ static void all_cases(void)
     CHECK(CopyFileA("C:\\Windows\\System32\\kernel32.dll", path, FALSE));
     snprintf(path, sizeof path, "%s\\explorer.exe", dir);
     CHECK(CopyFileA("C:\\Windows\\explorer.exe", path, FALSE));
-    for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++) run_case((int)i, self);
+    if (of_forms) for (unsigned i = 0; i < sizeof forms / sizeof *forms; i++) run_form((int)i, self);
+    else for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++) run_case((int)i, self);
     DeleteFileA(path);
     snprintf(path, sizeof path, "%s\\kernel32.dll", dir);
     DeleteFileA(path);
@@ -187,7 +363,7 @@ static void all_cases(void)
 int main(int argc, char **argv)
 {
     const char *want = argc > 1 ? argv[1] : "62";
-    if (!strcmp(want, "cases")) all_cases();
+    if (!strcmp(want, "cases") || !strcmp(want, "forms")) all_cases(*want == 'f');
     else {
         if (argc > 3 && *argv[3]) {   /* a case with an active context */
             ACTCTXA c = { .cbSize = sizeof c, .lpSource = argv[3] };
@@ -198,6 +374,7 @@ int main(int argc, char **argv)
         if (!strcmp(want, "10")) told(10, 0, 26100);
         else if (!strcmp(want, "63")) told(6, 3, 9600);
         else told(6, 2, 9200);
+        if (argc == 1) { files(); by_handle(); }
         if (argc > 2) {   /* copies of Windows' files in another folder */
             WCHAR w[MAX_PATH];
             swprintf(w, MAX_PATH, L"%hs\\kernel32.dll", argv[2]);

@@ -1452,6 +1452,13 @@ bool tt_builtin_own_file(const char *unix_path)
     base = base ? base + 1 : unix_path;
     return file_is_image(unix_path) || file_is_stub(unix_path, base, is_dll_file(base));
 }
+/* the same under the name Titania gave it: a copy with another name is the program's */
+bool tt_builtin_named_file(const char *unix_path)
+{
+    const char *base = strrchr(unix_path, '/');
+    base = base ? base + 1 : unix_path;
+    return tt_builtin_image_at(unix_path) || file_is_stub(unix_path, base, is_dll_file(base));
+}
 uint32_t tt_builtin_image_nt_off(const uint8_t *b, size_t n) { return image_nt_off(b, n); }
 void tt_builtin_dos_header(uint8_t *b)
 {

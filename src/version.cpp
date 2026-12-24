@@ -26,6 +26,7 @@
 extern bool tt_is_builtin_dll(const char *lname);
 
 bool tt_builtin_image_at(const char *unix_path);   /* builtin_programs.cpp */
+bool tt_builtin_named_file(const char *unix_path);
 namespace tt_loader { bool in_system_dir(const char *unix_path); }   /* loader.cpp */
 namespace {
 /* ---- reading RT_VERSION from a PE file via pread (headers + resource directory + RT_VERSION block only) */
@@ -233,21 +234,35 @@ std::string description(const std::string &lfile)
 static std::string own_name(const std::string &lfile) { return lfile == "kernel32.dll" ? "kernel32" : lfile; }
 std::vector<uint8_t> synth(const std::string &file)
 {
-    const uint32_t ms = (TT_WIN_MAJOR << 16) | TT_WIN_MINOR, ls = ((uint32_t)TT_WIN_BUILD << 16) | TT_WIN_UBR;
+    uint32_t ms = (TT_WIN_MAJOR << 16) | TT_WIN_MINOR, product_ms = ms;
+    const uint32_t ls = ((uint32_t)TT_WIN_BUILD << 16) | TT_WIN_UBR;
     std::string lfile;
     for (char c : file) lfile += (char)tolower((unsigned char)c);
+    std::string ver = "10.0." TT_WIN_BUILD_STR "." TT_FP_STR(TT_WIN_UBR), product = ver;
+    /* files with a version of their own (recorded: run21 q1440.files; bug: an installer that wants Internet Explorer 11 or msvcrt.dll 7
+     * was told 6.2 when it had no manifest) */
+    static const struct { const char *name; uint32_t file, product; const char *text; } own[] = {
+        { "msvcrt.dll", 7 << 16, 10 << 16, "7.0." TT_WIN_BUILD_STR "." TT_FP_STR(TT_WIN_UBR) }, { "comctl32.dll", 5 << 16 | 82, 10 << 16, "5.82" },
+        { "msxml3.dll", 8 << 16 | 110, 8 << 16 | 110, "8.110." TT_WIN_BUILD_STR "." TT_FP_STR(TT_WIN_UBR) },
+        { "mshtml.dll", 11 << 16, 11 << 16, "11.00." TT_WIN_BUILD_STR "." TT_FP_STR(TT_WIN_UBR) },
+        { "ieframe.dll", 11 << 16, 11 << 16, "11.00." TT_WIN_BUILD_STR "." TT_FP_STR(TT_WIN_UBR) },
+    };
+    for (auto &o : own)
+        if (lfile == o.name) {
+            ms = o.file; product_ms = o.product; ver = o.text;
+            if (o.product >> 16 != 10) product = ver;
+        }
     const std::string ext = lfile.size() > 4 ? lfile.substr(lfile.size() - 4) : "";
     node root; root.key = u"VS_VERSION_INFO"; root.text = false;
-    uint32_t fixed[13] = { 0xFEEF04BD, 0x10000, ms, ls, ms, ls, 0x3F, 0, 0x40004 /* VOS_NT_WINDOWS32 */,
+    uint32_t fixed[13] = { 0xFEEF04BD, 0x10000, ms, ls, product_ms, ls, 0x3F, 0, 0x40004 /* VOS_NT_WINDOWS32 */,
                            ext == ".exe" ? 1u /* VFT_APP */ : ext == ".sys" ? 3u /* VFT_DRV */ : 2u /* VFT_DLL */, 0, 0, 0 };
     root.value.assign((uint8_t *)fixed, (uint8_t *)fixed + sizeof fixed);
     node sfi; sfi.key = u"StringFileInfo"; sfi.text = true;
     node table; table.key = u"040904B0"; table.text = true;
-    const std::string ver = "10.0." TT_WIN_BUILD_STR "." TT_FP_STR(TT_WIN_UBR);
     table.children = { str(u"CompanyName", "Microsoft Corporation"), str(u"FileDescription", description(lfile)),
                        str(u"FileVersion", ver + " (WinBuild.160101.0800)"), str(u"InternalName", own_name(lfile)),
                        str(u"LegalCopyright", "\u00A9 Microsoft Corporation. All rights reserved."), str(u"OriginalFilename", own_name(lfile)),
-                       str(u"ProductName", "Microsoft\u00AE Windows\u00AE Operating System"), str(u"ProductVersion", ver) };
+                       str(u"ProductName", "Microsoft\u00AE Windows\u00AE Operating System"), str(u"ProductVersion", product) };
     sfi.children = { table };
     node vfi; vfi.key = u"VarFileInfo"; vfi.text = true;
     node tr; tr.key = u"Translation"; tr.text = false;
@@ -561,8 +576,23 @@ static DWORD version_info_size(LPCWSTR file, DWORD *handle)
 }
 static WINAPI DWORD tt_GetFileVersionInfoSizeW(LPCWSTR file, DWORD *handle) { return TT_TRACED(version_info_size, trace_version_size, file, handle); }
 static WINAPI DWORD tt_GetFileVersionInfoSizeA(LPCSTR file, DWORD *handle) { tt::A16 w(file); return tt_GetFileVersionInfoSizeW(file ? w.c_str() : nullptr, handle); }
+/* one of Windows' own files, however its path is written: not a copy under another name or in another folder, nor a name without
+ * its .dll (recorded: q1440vers, run21 q1440.files) */
+static bool file_of_windows(LPCWSTR file)
+{
+    typedef DWORD (WINAPI *gfp_t)(LPCWSTR, DWORD, LPWSTR, LPWSTR *);
+    WCHAR full[1024];
+    const DWORD n = ((gfp_t)tt_builtin_lookup("kernel32", "GetFullPathNameW"))(file, 1024, full, nullptr);
+    if (!n || n >= 1024) return false;
+    char *u = tt_win_to_unix(tt::U8(full).c_str());
+    const std::string win = std::string(tt_prefix) + "/drive_c/windows/";   /* explorer.exe, regedit.exe, ... */
+    const bool yes = u && (tt_loader::in_system_dir(u) || (!strncasecmp(u, win.c_str(), win.size()) && !strchr(u + win.size(), '/'))) &&
+                     tt_builtin_named_file(u);
+    free(u);
+    return yes;
+}
 /* 10.0 as the file version becomes the told one; build, product version and strings stay (RUN18 CE b6, RUN16, q1440vers) */
-static void told_file_version(std::vector<uint8_t> &b, const tt_version3 *told)
+static void told_file_version(LPCWSTR file, std::vector<uint8_t> &b, const tt_version3 *told)
 {
     const uint8_t *val = nullptr;
     UINT len = 0;
@@ -572,21 +602,9 @@ static void told_file_version(std::vector<uint8_t> &b, const tt_version3 *told)
     uint32_t ms;
     if (at + sizeof ms > b.size()) return;
     memcpy(&ms, &b[at], sizeof ms);
-    if (ms != (TT_WIN_MAJOR << 16 | TT_WIN_MINOR)) return;
+    if (ms != (TT_WIN_MAJOR << 16 | TT_WIN_MINOR) || !file_of_windows(file)) return;
     ms = told->major << 16 | told->minor;
     memcpy(&b[at], &ms, sizeof ms);
-}
-/* a full path to one of Windows' own files: a bare name and a copy in another folder tell the real version (recorded: q1440vers) */
-static bool file_of_windows(LPCWSTR file)
-{
-    tt::U8 name(file);
-    const char *colon = strchr(name.c_str(), ':');
-    if (!colon || (colon[1] != '\\' && colon[1] != '/')) return false;
-    char *u = tt_win_to_unix(name.c_str());
-    const std::string win = std::string(tt_prefix) + "/drive_c/windows/";   /* explorer.exe, regedit.exe, ... */
-    const bool yes = u && (tt_loader::in_system_dir(u) || (!strncasecmp(u, win.c_str(), win.size()) && !strchr(u + win.size(), '/')));
-    free(u);
-    return yes;
 }
 static BOOL version_info(LPCWSTR file, DWORD n, void *data, const tt_version3 *told)
 {
@@ -596,7 +614,7 @@ static BOOL version_info(LPCWSTR file, DWORD n, void *data, const tt_version3 *t
     }
     std::vector<uint8_t> b;
     if (!block_of(file, b)) return FALSE;
-    if (told && file_of_windows(file)) told_file_version(b, told);
+    if (told) told_file_version(file, b, told);
     memset(data, 0, n);
     size_t raw = version_raw_len(b);
     size_t copied = std::min<size_t>(n, std::min(b.size(), raw));
@@ -633,7 +651,7 @@ static WINAPI BOOL tt_GetFileVersionInfoByHandle(DWORD flags, HANDLE file, DWORD
     if (!len || len >= 1024) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     const WCHAR *p = path;
     if (len > 4 && p[0] == '\\' && p[1] == '\\' && p[2] == '?' && p[3] == '\\') p += 4;   /* \\?\C:\... */
-    return info_told(p, n, data, tt_version_told_to(__builtin_return_address(0)));
+    return info_told(p, n, data, nullptr);   /* the real version: what Windows tells is not recorded */
 }
 static WINAPI BOOL tt_VerQueryValueW(const void *block, LPCWSTR sub, void **out, UINT *len)
 {
