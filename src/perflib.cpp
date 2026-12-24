@@ -14,6 +14,7 @@
 #include "util/ascii.h"
 #include "util/clock_sync.h"
 #include "util/filetime.h"
+#include "util/guid.h"
 #include "com.h"
 #include "fingerprint.h"
 #include <ctype.h>
@@ -216,14 +217,7 @@ static bool u16_ieq(const std::u16string &a, const std::u16string &b) { return t
 
 static std::u16string guid_to_u16(const GUID &g)
 {
-    char buf[64];
-    snprintf(buf, sizeof buf, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
-             (unsigned)g.d1, (unsigned)g.d2, (unsigned)g.d3,
-             g.d4[0], g.d4[1], g.d4[2], g.d4[3],
-             g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
-    std::u16string out;
-    for (const char *p = buf; *p; p++) out.push_back((char16_t)(unsigned char)*p);
-    return out;
+    return tt_guid_format_w(g, true, true);
 }
 
 static ULONG check_local_machine(const WCHAR *machine)

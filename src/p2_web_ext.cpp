@@ -14,6 +14,7 @@
 #include "oleauto.h"
 #include "com_moniker.h"
 #include "util/com_alloc.h"
+#include "util/fnv1a.h"
 #include <cstring>
 #include <pthread.h>
 #include <stddef.h>
@@ -798,8 +799,8 @@ static WINAPI HRESULT tt_iertutil_DllGetActivationFactory(void *cls, void **fact
 static WINAPI DWORD tt_iertutil_CreateStringHashN(const WCHAR *s, DWORD len)
 {
     if (!s || !len || (size_t)len > SIZE_MAX / sizeof(WCHAR) || !tt_mem_readable(s, (size_t)len * sizeof(WCHAR))) return 0;
-    DWORD h = 2166136261u;
-    for (DWORD i = 0; i < len; i++) { h ^= (DWORD)s[i]; h *= 16777619u; }
+    DWORD h = TT_FNV1A_32_OFFSET;
+    for (DWORD i = 0; i < len; i++) { h ^= (DWORD)s[i]; h *= TT_FNV1A_32_PRIME; }
     return h;
 }
 static WINAPI HRESULT tt_iertutil_GetPortFromUrlScheme(DWORD scheme, DWORD *port)

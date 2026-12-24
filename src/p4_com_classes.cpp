@@ -1051,7 +1051,14 @@ static std::shared_ptr<DxDiagNode> build_dxdiag_tree()
         const char *drv_sys = ad.ven == 0x10DE ? "nvlddmkm.sys" : ad.ven == 0x1002 ? "amdkmdag.sys" :
                               ad.ven == 0x8086 ? "igdkmd64.sys" : "BasicDisplay.sys";
         gpu->add_str("szDriverName", drv_sys);
-        gpu->add_str("szDriverVersion", !drv.version.empty() ? drv.version : "31.0.100.0");
+        if (!drv.version.empty()) gpu->add_str("szDriverVersion", drv.version);
+        else {
+            snprintf(buf, sizeof buf, "%u.%u.%u.%u", (unsigned)(TT_DISPLAY_DRIVER_VERSION >> 48),
+                     (unsigned)(TT_DISPLAY_DRIVER_VERSION >> 32) & 0xFFFFu,
+                     (unsigned)(TT_DISPLAY_DRIVER_VERSION >> 16) & 0xFFFFu,
+                     (unsigned)TT_DISPLAY_DRIVER_VERSION & 0xFFFFu);
+            gpu->add_str("szDriverVersion", buf);
+        }
         gpu->add_str("szDriverAttributes", "Final Retail");
         gpu->add_str("szDriverLanguageEnglish", "English");
         gpu->add_str("szDriverLanguageLocalized", "English");
@@ -9529,10 +9536,7 @@ class DataConvertObj final : public tt::Com<DataConvertObj, IDataConvert_> {
         case 72: { /* DBTYPE_GUID */
             GUID g; if (!pSrc || !tt_mem_readable(pSrc, sizeof(GUID))) return E_INVALIDARG;
             memcpy(&g, pSrc, sizeof(GUID));
-            snprintf(buf, sizeof buf, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
-                     (unsigned)g.d1, (unsigned)g.d2, (unsigned)g.d3,
-                     g.d4[0], g.d4[1], g.d4[2], g.d4[3],
-                     g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
+            tt_guid_format_a(g, buf, sizeof buf, true, true);
             return set_ascii(buf);
         }
         case 128: { /* DBTYPE_BYTES -> uppercase hex */
@@ -19454,12 +19458,7 @@ public:
     HRESULT WINAPI CreateNewGuid(BSTR *retGuid) override
     {
         GUID g = make_unique_guid();
-        char buf[64];
-        snprintf(buf, sizeof(buf), "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
-                 (unsigned)g.d1, (unsigned)g.d2, (unsigned)g.d3,
-                 (unsigned)g.d4[0], (unsigned)g.d4[1], (unsigned)g.d4[2], (unsigned)g.d4[3],
-                 (unsigned)g.d4[4], (unsigned)g.d4[5], (unsigned)g.d4[6], (unsigned)g.d4[7]);
-        return copy_bstr_out(tt_ascii_to_u16(buf), retGuid);
+        return copy_bstr_out(tt_guid_format_w(g, true, true), retGuid);
     }
     HRESULT WINAPI DirectPlayVoiceClientCreate(IUnknown **r) override { return dx8_make_sub(r); }
     HRESULT WINAPI DirectPlayVoiceServerCreate(IUnknown **r) override { return dx8_make_sub(r); }

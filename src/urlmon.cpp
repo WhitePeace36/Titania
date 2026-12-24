@@ -28,6 +28,7 @@
 #include "util/close_error.h"
 #include "util/fd_io.h"
 #include "util/file_save.h"
+#include "util/fnv1a.h"
 #include "util/guid.h"
 #include "util/save_beside.h"
 #include "util/str_conv.h"
@@ -2965,10 +2966,10 @@ public:
         if (!pdwHash || !tt_mem_writable(pdwHash, sizeof(DWORD))) return E_POINTER;
         const std::u16string &s = u_.has(Uri_PROPERTY_ABSOLUTE_URI_) ? u_.str[Uri_PROPERTY_ABSOLUTE_URI_]
                                                                      : u_.str[Uri_PROPERTY_DISPLAY_URI_];
-        DWORD h = 2166136261u;
+        DWORD h = TT_FNV1A_32_OFFSET;
         for (char16_t c : s) {
             h ^= (DWORD)c;
-            h *= 16777619u;
+            h *= TT_FNV1A_32_PRIME;
         }
         memcpy(pdwHash, &h, sizeof h);
         return S_OK;
@@ -12388,13 +12389,7 @@ static WINAPI HRESULT tt_GetComponentIDFromCLSSPEC(uCLSSPEC_ *pClassspec, char *
     memcpy(&spec, pClassspec, sizeof spec);
     std::string id;
     if (spec.tyspec == 0 /* TYSPEC_CLSID */) {
-        const GUID &g = spec.tagged_union.clsid;
-        char buf[64];
-        snprintf(buf, sizeof buf, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
-                 (unsigned)g.d1, (unsigned)g.d2, (unsigned)g.d3,
-                 g.d4[0], g.d4[1], g.d4[2], g.d4[3],
-                 g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
-        id = buf;
+        id = tt_guid_format_a(spec.tagged_union.clsid, true, true);
     } else if (spec.tyspec == 1 || spec.tyspec == 2 || spec.tyspec == 3 || spec.tyspec == 4) {
         const WCHAR *ws = spec.tagged_union.pFileExt;
         std::u16string u;

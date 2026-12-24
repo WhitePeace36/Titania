@@ -26,6 +26,8 @@
 #include "util/k32_alloc.h"
 #include "util/lru_map.h"
 #include "util/guest_probe.h"
+#include "util/fnv1a.h"
+#include "util/guid.h"
 #include "util/oleaut_decl.h"
 #include "util/stack_room.h"
 #include "util/time64.h"
@@ -36642,8 +36644,8 @@ public:
     HRESULT WINAPI Hash(DWORD *out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(DWORD))) return E_POINTER;
-        DWORD h = 2166136261u;
-        for (char16_t c : disp_name_) h = (h ^ (DWORD)c) * 16777619u;
+        DWORD h = TT_FNV1A_32_OFFSET;
+        for (char16_t c : disp_name_) h = (h ^ (DWORD)c) * TT_FNV1A_32_PRIME;
         *out = h;
         return S_OK;
     }
@@ -38071,11 +38073,9 @@ static HRESULT scrobj_dll_install(BOOL bInstall, LPCWSTR pszCmdLine)
 
 static HRESULT scrobj_get_scriptlet_cf(const GUID &clsid, const GUID &iid, void **out)
 {
-    char gbuf[64];
-    snprintf(gbuf, sizeof(gbuf), "CLSID\\{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}\\ScriptletURL",
-             (unsigned)clsid.d1, (unsigned)clsid.d2, (unsigned)clsid.d3,
-             (unsigned)clsid.d4[0], (unsigned)clsid.d4[1], (unsigned)clsid.d4[2], (unsigned)clsid.d4[3],
-             (unsigned)clsid.d4[4], (unsigned)clsid.d4[5], (unsigned)clsid.d4[6], (unsigned)clsid.d4[7]);
+    char g[40], gbuf[64];
+    tt_guid_format_a(clsid, g, sizeof g, false, true);
+    snprintf(gbuf, sizeof(gbuf), "CLSID\\%s\\ScriptletURL", g);
     std::u16string key = tt_ascii_to_u16(gbuf);
     auto open_k = lookup_fn<LONG (WINAPI *)(void *, const WCHAR *, DWORD, DWORD, void **)>("advapi32", "RegOpenKeyExW");
     auto query_v = lookup_fn<LONG (WINAPI *)(void *, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)>("advapi32", "RegQueryValueExW");

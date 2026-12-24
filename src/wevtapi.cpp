@@ -1059,15 +1059,7 @@ void reg_delete_val(HANDLE k, const char16_t *val_name)
 
 std::u16string guid_to_u16(const GUID &g)
 {
-    char buf[64];
-    snprintf(buf, sizeof buf, "{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
-             (unsigned)g.d1, (unsigned)g.d2, (unsigned)g.d3,
-             g.d4[0], g.d4[1], g.d4[2], g.d4[3],
-             g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
-    std::u16string out;
-    out.reserve(38);
-    for (const char *p = buf; *p; p++) out.push_back((char16_t)(unsigned char)*p);
-    return out;
+    return tt_guid_format_w(g, false, true);
 }
 
 bool parse_guid_u16(const std::u16string &s, GUID &out)

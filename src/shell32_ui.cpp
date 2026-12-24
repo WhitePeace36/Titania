@@ -1143,6 +1143,7 @@ class ShellFolderViewImpl final : public IShellView3, public IDropTarget_u32,
         return -1;
     }
 
+public:
     static LRESULT WINAPI defview_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     {
         auto gwl = TT_BUILTIN_FN("user32", GetWindowLongPtrW, LONG_PTR, HWND, int);
@@ -1160,7 +1161,6 @@ class ShellFolderViewImpl final : public IShellView3, public IDropTarget_u32,
         return def ? def(hwnd, msg, wp, lp) : 0;
     }
 
-public:
     explicit ShellFolderViewImpl(tt::IUnknown *psf) : psf_(psf) { if (psf_) psf_->AddRef(); }
     ~ShellFolderViewImpl()
     {
@@ -1235,6 +1235,13 @@ public:
         if (tt_mem_readable(psb, sizeof(void *))) {
             IOleWindow_u32 *ow = static_cast<IOleWindow_u32 *>(psb);
             ow->GetWindow(&parent);
+        }
+        static bool shell32_mod_loaded;
+        if (!__atomic_load_n(&shell32_mod_loaded, __ATOMIC_ACQUIRE)) {
+            DWORD saved_gle = tt_get_last_error();
+            if (tt_load_library("shell32.dll", nullptr))
+                __atomic_store_n(&shell32_mod_loaded, true, __ATOMIC_RELEASE);
+            tt_set_last_error(saved_gle);
         }
         static const WCHAR cls[] = { 'S','H','E','L','L','D','L','L','_','D','e','f','V','i','e','w',0 };
         static const bool regged = [&]() {
@@ -2122,6 +2129,7 @@ public:
         return S_OK;
     }
 };
+TT_IMAGE_PROCS("shell32", wndproc_shell_defview, (void *)ShellFolderViewImpl::defview_wndproc)
 
 class AssocHandlerInvokerImpl final : public tt::Com<AssocHandlerInvokerImpl, IAssocHandlerInvoker> {
     wstr exe_;

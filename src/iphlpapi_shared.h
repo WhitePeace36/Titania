@@ -125,7 +125,14 @@ void put_inet(SOCKADDR_INET_ *s, int fam, const uint8_t *a, uint32_t scope);
 std::vector<route_row> list_routes(int fam);
 std::vector<neigh_row> list_neighbors(int fam);
 std::vector<conn> connections(bool tcp, bool v6, bool owners);
+struct icmp_stats_ex {
+    DWORD in_msgs, in_errors, in_type_counts[256];
+    DWORD out_msgs, out_errors, out_type_counts[256];
+};
+static_assert(sizeof(icmp_stats_ex) == 2064, "icmp_stats_ex layout");
+
 snmp_vals read_snmp();
+void fill_icmp_stats(bool v6, icmp_stats_ex *out);
 
 /* NSI change notifications backed by iphlpapi's shared rtnetlink monitor */
 DWORD nsi_request_change(uint32_t mod_tag, uint32_t table, void *ovr, HANDLE *handle);

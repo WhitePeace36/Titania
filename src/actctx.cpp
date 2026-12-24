@@ -31,6 +31,7 @@
 #include "util/wow64_mirror.h"
 #include "fingerprint.h"
 #include "util/told_version.h"
+#include "util/fnv1a.h"
 #include "util/guid.h"
 #include "util/ascii.h"
 #include "util/guid_hash.h"
@@ -1033,8 +1034,7 @@ static void write_new(const std::string &path, const std::string &body)
  * stable value does (msi_package.cpp does the same for the assemblies it installs) */
 static std::string key_hash(const std::string &s)
 {
-    uint64_t h = 0xcbf29ce484222325ull;
-    for (unsigned char c : s) { h ^= c; h *= 0x100000001b3ull; }
+    uint64_t h = tt_fnv1a_64(s.data(), s.size());
     char b[17]; snprintf(b, sizeof b, "%016llx", (unsigned long long)h);
     return b;
 }

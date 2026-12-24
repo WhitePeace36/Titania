@@ -14,6 +14,7 @@
 #include "lnk.h"
 #include "util/file_save.h"
 #include "util/file_url.h"
+#include "util/guid.h"
 #include "util/k32_alloc.h"
 #include "util/sized_read.h"
 #include "util/reg_list.h"
@@ -254,14 +255,7 @@ static bool decode_base85_guid_u16(const char16_t *s, ustr &out_guid)
         raw[g * 4 + 2] = (uint8_t)((words[g] >> 16) & 0xFF);
         raw[g * 4 + 3] = (uint8_t)((words[g] >> 24) & 0xFF);
     }
-    uint32_t d1 = (uint32_t)raw[0] | ((uint32_t)raw[1] << 8) | ((uint32_t)raw[2] << 16) | ((uint32_t)raw[3] << 24);
-    uint16_t d2 = (uint16_t)(raw[4] | (raw[5] << 8));
-    uint16_t d3 = (uint16_t)(raw[6] | (raw[7] << 8));
-    char buf[48];
-    snprintf(buf, sizeof buf, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
-             d1, (unsigned)d2, (unsigned)d3,
-             raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15]);
-    out_guid = S(buf);
+    out_guid = tt_guid_format_w(raw, true, true);
     return true;
 }
 

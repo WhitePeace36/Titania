@@ -22,6 +22,7 @@
 #include "util/rwlock.h"
 #include "util/random.h"
 #include "util/fnv1a.h"
+#include "util/guid.h"
 #include "util/url_pct.h"
 #include "util/flock_ns.h"
 #include "util/poll_eintr.h"
@@ -99,9 +100,7 @@ std::string from_a(const char *a) { tt::AU u(a); return u ? std::string(u) : std
 std::string from_w(const WCHAR *w) { if (!w) return std::string(); tt::U8 u(w); return u.c_str() ? std::string(u.c_str()) : std::string(); }
 std::string guid_text(const GUID &g)
 {
-    char b[40];
-    snprintf(b, sizeof b, "%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x", g.d1, g.d2, g.d3, g.d4[0], g.d4[1], g.d4[2], g.d4[3], g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
-    return b;
+    return tt_guid_format_a(g, false, false);
 }
 bool parse_guid(const std::string &s, GUID *g)
 {

@@ -175,21 +175,7 @@ struct prov_entry {
     tt_wstr dll;
     bool builtin = false;
 };
-struct driver_entry {
-    DWORD version = 3;
-    tt_wstr name;
-    tt_wstr env;
-    tt_wstr driver_path;
-    tt_wstr data_file;
-    tt_wstr config_file;
-    tt_wstr help_file;
-    tt_wstr monitor_name;
-    tt_wstr default_datatype;
-    tt_wstr mfg;
-    tt_wstr provider;
-    tt_wstr print_processor;
-    bool builtin = false;
-};
+using driver_entry = tt_driver_entry;
 struct reg_value {
     DWORD type = 1;
     std::vector<uint8_t> data;
@@ -341,25 +327,10 @@ struct job_info_4_ {
     DWORD Time, PagesPrinted;
     LONG SizeHigh;
 };
-struct driver_info_1_ { void *pName; };
-struct driver_info_2_ { DWORD cVersion; void *pName, *pEnvironment, *pDriverPath, *pDataFile, *pConfigFile; };
-struct driver_info_3_ { DWORD cVersion; void *pName, *pEnvironment, *pDriverPath, *pDataFile, *pConfigFile,
-                        *pHelpFile, *pDependentFiles, *pMonitorName, *pDefaultDataType; };
-struct driver_info_4_ { DWORD cVersion; void *pName, *pEnvironment, *pDriverPath, *pDataFile, *pConfigFile,
-                        *pHelpFile, *pDependentFiles, *pMonitorName, *pDefaultDataType, *pszzPreviousNames; };
-struct driver_info_5_ { DWORD cVersion; void *pName, *pEnvironment, *pDriverPath, *pDataFile, *pConfigFile;
-                        DWORD dwDriverAttributes, dwConfigVersion, dwDriverVersion; };
-struct driver_info_6_ { DWORD cVersion; void *pName, *pEnvironment, *pDriverPath, *pDataFile, *pConfigFile,
-                        *pHelpFile, *pDependentFiles, *pMonitorName, *pDefaultDataType, *pszzPreviousNames;
-                        DWORD ftLow, ftHigh; alignas(8) uint64_t dwlDriverVersion;
-                        void *pszMfgName, *pszOEMUrl, *pszHardwareID, *pszProvider; };
-struct driver_info_8_ { DWORD cVersion; void *pName, *pEnvironment, *pDriverPath, *pDataFile, *pConfigFile,
-                        *pHelpFile, *pDependentFiles, *pMonitorName, *pDefaultDataType, *pszzPreviousNames;
-                        DWORD ftLow, ftHigh; alignas(8) uint64_t dwlDriverVersion;
-                        void *pszMfgName, *pszOEMUrl, *pszHardwareID, *pszProvider;
-                        void *pszPrintProcessor, *pszVendorSetup, *pszzColorProfiles, *pszInfPath;
-                        DWORD dwPrinterDriverAttributes; void *pszzCoreDriverDependencies;
-                        DWORD minFtLow, minFtHigh; alignas(8) uint64_t dwlMinInboxDriverVerVersion; };
+using driver_info_2_ = tt_driver_info_2;
+using driver_info_3_ = tt_driver_info_3;
+using driver_info_6_ = tt_driver_info_6;
+using driver_info_8_ = tt_driver_info_8;
 struct printer_enum_values_ { void *pValueName; DWORD cbValueName, dwType; void *pData; DWORD cbData; };
 struct printer_notify_info_data_ {
     WORD Type, Field; DWORD Reserved, Id;
@@ -375,87 +346,6 @@ static_assert(sizeof(job_info_3_) == 12, "JOB_INFO_3 ABI");
 static_assert(sizeof(printer_enum_values_) == (TT_64 ? 32 : 20), "PRINTER_ENUM_VALUES ABI");
 static_assert(sizeof(port_info_2_) == (TT_64 ? 32 : 20), "PORT_INFO_2 ABI");
 static_assert(sizeof(monitor_info_2_) == (TT_64 ? 24 : 12), "MONITOR_INFO_2 ABI");
-
-size_t drv_info_sz(DWORD lv)
-{
-    switch (lv) {
-    case 1: return sizeof(driver_info_1_); case 2: return sizeof(driver_info_2_); case 3: return sizeof(driver_info_3_);
-    case 4: return sizeof(driver_info_4_); case 5: return sizeof(driver_info_5_); case 6: return sizeof(driver_info_6_);
-    case 8: return sizeof(driver_info_8_);
-    }
-    return 0;
-}
-
-void pack_drv_entry(ext_packer &pk, uint8_t *at, DWORD level, const driver_entry &d, const tt_wstr &env)
-{
-    bool w = pk.fits();
-    constexpr DWORD DRV_DATE_LO = 0x3D62B800u, DRV_DATE_HI = 0x01C694C5u;
-    constexpr uint64_t DRV_VER = ((uint64_t)TT_WIN_MAJOR << 48) | ((uint64_t)TT_WIN_MINOR << 32) | ((uint64_t)TT_WIN_BUILD << 16) | 1ull;
-    tt_wstr empty;
-    switch (level) {
-    case 1: {
-        driver_info_1_ i = {}; i.pName = pk.str(d.name);
-        if (w && pk.fits()) memcpy(at, &i, sizeof i);
-        break;
-    }
-    case 2: {
-        driver_info_2_ i = {}; i.cVersion = d.version;
-        i.pName = pk.str(d.name); i.pEnvironment = pk.str(env);
-        i.pDriverPath = pk.str(d.driver_path); i.pDataFile = pk.str(d.data_file); i.pConfigFile = pk.str(d.config_file);
-        if (w && pk.fits()) memcpy(at, &i, sizeof i);
-        break;
-    }
-    case 3: {
-        driver_info_3_ i = {}; i.cVersion = d.version;
-        i.pName = pk.str(d.name); i.pEnvironment = pk.str(env);
-        i.pDriverPath = pk.str(d.driver_path); i.pDataFile = pk.str(d.data_file); i.pConfigFile = pk.str(d.config_file);
-        i.pHelpFile = pk.str(d.help_file); i.pMonitorName = pk.str_opt(d.monitor_name);
-        i.pDefaultDataType = pk.str(d.default_datatype.empty() ? w_of(u"RAW") : d.default_datatype);
-        if (w && pk.fits()) memcpy(at, &i, sizeof i);
-        break;
-    }
-    case 4: {
-        driver_info_4_ i = {}; i.cVersion = d.version;
-        i.pName = pk.str(d.name); i.pEnvironment = pk.str(env);
-        i.pDriverPath = pk.str(d.driver_path); i.pDataFile = pk.str(d.data_file); i.pConfigFile = pk.str(d.config_file);
-        i.pHelpFile = pk.str(d.help_file); i.pMonitorName = pk.str_opt(d.monitor_name);
-        i.pDefaultDataType = pk.str(d.default_datatype.empty() ? w_of(u"RAW") : d.default_datatype);
-        if (w && pk.fits()) memcpy(at, &i, sizeof i);
-        break;
-    }
-    case 5: {
-        driver_info_5_ i = {}; i.cVersion = d.version;
-        i.pName = pk.str(d.name); i.pEnvironment = pk.str(env);
-        i.pDriverPath = pk.str(d.driver_path); i.pDataFile = pk.str(d.data_file); i.pConfigFile = pk.str(d.config_file);
-        i.dwConfigVersion = d.version; i.dwDriverVersion = d.version;
-        if (w && pk.fits()) memcpy(at, &i, sizeof i);
-        break;
-    }
-    case 6: {
-        driver_info_6_ i = {}; i.cVersion = d.version;
-        i.pName = pk.str(d.name); i.pEnvironment = pk.str(env);
-        i.pDriverPath = pk.str(d.driver_path); i.pDataFile = pk.str(d.data_file); i.pConfigFile = pk.str(d.config_file);
-        i.pHelpFile = pk.str(d.help_file); i.pDefaultDataType = pk.str(d.default_datatype.empty() ? w_of(u"RAW") : d.default_datatype);
-        i.ftLow = DRV_DATE_LO; i.ftHigh = DRV_DATE_HI; i.dwlDriverVersion = DRV_VER;
-        i.pszMfgName = pk.str(d.mfg.empty() ? w_of(u"Microsoft") : d.mfg);
-        i.pszProvider = pk.str(d.provider.empty() ? w_of(u"Microsoft") : d.provider);
-        if (w && pk.fits()) memcpy(at, &i, sizeof i);
-        break;
-    }
-    case 8: {
-        driver_info_8_ i = {}; i.cVersion = d.version;
-        i.pName = pk.str(d.name); i.pEnvironment = pk.str(env);
-        i.pDriverPath = pk.str(d.driver_path); i.pDataFile = pk.str(d.data_file); i.pConfigFile = pk.str(d.config_file);
-        i.pHelpFile = pk.str(d.help_file); i.pDefaultDataType = pk.str(d.default_datatype.empty() ? w_of(u"RAW") : d.default_datatype);
-        i.ftLow = DRV_DATE_LO; i.ftHigh = DRV_DATE_HI; i.dwlDriverVersion = DRV_VER;
-        i.pszMfgName = pk.str(d.mfg.empty() ? w_of(u"Microsoft") : d.mfg);
-        i.pszProvider = pk.str(d.provider.empty() ? w_of(u"Microsoft") : d.provider);
-        i.pszPrintProcessor = pk.str(d.print_processor.empty() ? w_of(u"winprint") : d.print_processor);
-        if (w && pk.fits()) memcpy(at, &i, sizeof i);
-        break;
-    }
-    }
-}
 
 void pack_job(ext_packer &pk, uint8_t *at, DWORD level, const tt_job_record &j)
 {
@@ -1294,7 +1184,7 @@ static WINAPI BOOL tt_DeletePrintProvidorA(LPSTR srv, LPSTR env, LPSTR name)
 static BOOL enum_printer_drivers_impl(const WCHAR *server, const WCHAR *env, DWORD level, void *buf, DWORD cb, DWORD *needed, DWORD *returned, bool wide)
 {
     if (!needed || !returned) { tt_set_last_error(ERR_RPC_NULL_PTR_); return FALSE; }
-    size_t sz = drv_info_sz(level);
+    size_t sz = tt_driver_info_size(level);
     if (!sz) { tt_set_last_error(ERR_INVALID_LEVEL_); return FALSE; }
     if (!buf && cb) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     if (!is_local_server(server)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
@@ -1313,7 +1203,7 @@ static BOOL enum_printer_drivers_impl(const WCHAR *server, const WCHAR *env, DWO
     }
     ext_packer pk(buf, cb, sz * list.size(), wide);
     for (size_t i = 0; i < list.size(); i++) {
-        pack_drv_entry(pk, pk.buf ? pk.buf + i * sz : nullptr, level, list[i], list[i].env);
+        tt_pack_driver_info(pk, pk.buf ? pk.buf + i * sz : nullptr, level, list[i], list[i].env);
     }
     *needed = (DWORD)pk.need;
     if (!pk.fits() && pk.need) {
@@ -1340,7 +1230,7 @@ static BOOL add_printer_driver_ex_impl(const WCHAR *server, DWORD level, const v
     if (!is_local_server(server)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
     if (level != 2 && level != 3 && level != 4 && level != 6 && level != 8) { tt_set_last_error(ERR_INVALID_LEVEL_); return FALSE; }
     NTSTATUS st = 0;
-    size_t sz = drv_info_sz(level);
+    size_t sz = tt_driver_info_size(level);
     if (!info || !tt_probe_read_range(info, sz, &st)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     driver_info_2_ d2 = {};
     memcpy(&d2, info, sizeof d2);

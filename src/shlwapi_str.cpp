@@ -8,6 +8,7 @@
  */
 #include "shlwapi_int.h"
 #include "util/com_alloc.h"
+#include "util/guid.h"
 #include <vector>
 
 using namespace shl;
@@ -288,10 +289,7 @@ template <class C> BOOL WINAPI guid_from_string(const C *s, GUID *g)
 template <class C> int WINAPI string_from_guid(const GUID *g, C *out, int cch)
 {
     if (!g || !out || cch < 39) return 0;
-    char s[40];
-    snprintf(s, sizeof s, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", (unsigned)g->d1, g->d2, g->d3,
-             g->d4[0], g->d4[1], g->d4[2], g->d4[3], g->d4[4], g->d4[5], g->d4[6], g->d4[7]);
-    for (int i = 0; i < 39; i++) out[i] = (C)s[i];
+    tt_guid_format_impl(*g, out, (size_t)cch, true, true);
     return 39;
 }
 

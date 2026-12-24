@@ -35,6 +35,7 @@
 #include "titania.h"
 #include "util/win_path.h"
 #include "util/com_alloc.h"
+#include "util/fnv1a.h"
 #include "util/guid.h"
 #include "util/service_profile.h"
 #include "util/disp_table.h"
@@ -6745,10 +6746,10 @@ class LocalThumbnailCacheImpl final : public IThumbnailCache_ {
 
     static WTS_THUMBNAILID_ hash_key(const std::u16string &s, UINT cxy)
     {
-        uint64_t h1 = 0xcbf29ce484222325ull ^ (uint64_t)cxy;
-        uint64_t h2 = 0x100000001b3ull ^ ((uint64_t)cxy << 32);
+        uint64_t h1 = TT_FNV1A_64_OFFSET ^ (uint64_t)cxy;
+        uint64_t h2 = TT_FNV1A_64_PRIME ^ ((uint64_t)cxy << 32);
         for (char16_t c : s) {
-            h1 ^= (uint64_t)c; h1 *= 0x100000001b3ull;
+            h1 ^= (uint64_t)c; h1 *= TT_FNV1A_64_PRIME;
             h2 ^= (uint64_t)(c + 1); h2 *= 0x9e3779b97f4a7c15ull;
         }
         WTS_THUMBNAILID_ id = {};

@@ -12138,3 +12138,17 @@ src/kernelbase_win10_sec.cpp         ^test_tokens_lua_1440\b
 src/proton_ntdll.cpp                 ^test_tokens_lua_1440\b
 src/misc.cpp                         ^test_tokens_lua_1440\b
 tests/test_tokens_lua_1440.c         ^test_tokens_lua_1440\b
+
+# test_unify_cleanup_1440: #607 TT_IMAGE_PROCS siblings, UNF-8, UNF-13, UNF-20, UNF-16/17
+src/user32_window.cpp                ^test_unify_cleanup_1440\b
+src/comctl32.cpp                     ^test_unify_cleanup_1440\b
+src/shell32_ui.cpp                   ^test_unify_cleanup_1440\b
+src/iocp.cpp                         ^test_unify_cleanup_1440\b
+src/hid.cpp                          ^test_unify_cleanup_1440\b
+src/print_internal.h                 ^test_unify_cleanup_1440\b
+src/winspool.cpp                     ^test_unify_cleanup_1440\b
+src/winspool_ext.cpp                 ^test_unify_cleanup_1440\b
+src/iphlpapi_shared.h                ^test_unify_cleanup_1440\b
+src/iphlpapi.cpp                     ^test_unify_cleanup_1440\b
+src/nsi.cpp                          ^test_unify_cleanup_1440\b
+tests/test_unify_cleanup_1440.c      ^test_unify_cleanup_1440\b

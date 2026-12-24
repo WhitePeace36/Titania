@@ -27,6 +27,7 @@
 #include "com_server.h"
 #include "util/com_alloc.h"
 #include "util/com_identity.h"
+#include "util/fnv1a.h"
 #include <dirent.h>
 #include <limits.h>
 #include <string>
@@ -836,8 +837,7 @@ public:
         {
             if (!v) return E_POINTER;
             const tt_joy_info &j = o_->dev->info;
-            uint64_t h = 0xcbf29ce484222325ull;
-            for (const char *p = j.path; *p; p++) h = (h ^ (unsigned char)*p) * 0x100000001b3ull;
+            uint64_t h = tt_fnv1a_64(j.path, strlen(j.path));
             char b[96];
             snprintf(b, sizeof b, "{wgi/nrid/%04X%04X-%016llX}", j.vendor, j.product, (unsigned long long)h);
             return tt_hstring_create(utf16(b).c_str(), v);

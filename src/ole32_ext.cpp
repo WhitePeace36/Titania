@@ -24,6 +24,7 @@
 #include "util/com_alloc.h"
 #include "util/k32_alloc.h"
 #include "util/guest_probe.h"
+#include "util/guid.h"
 #include "util/oleaut_decl.h"
 #include <new>
 #include <pthread.h>
@@ -597,10 +598,9 @@ public:
     HRESULT WINAPI GetDisplayName(IBindCtx *, IMoniker *, WCHAR **out) override
     {
         if (!out) return E_POINTER;
-        char b[64];
-        snprintf(b, sizeof b, "clsid:%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X",
-                 clsid_.d1, clsid_.d2, clsid_.d3, clsid_.d4[0], clsid_.d4[1], clsid_.d4[2], clsid_.d4[3],
-                 clsid_.d4[4], clsid_.d4[5], clsid_.d4[6], clsid_.d4[7]);
+        char b[64], g[40];
+        tt_guid_format_a(clsid_, g, sizeof g, true, false);
+        snprintf(b, sizeof b, "clsid:%s", g);
         size_t n = strlen(b);
         WCHAR *s = (WCHAR *)co_alloc((ULONG)((n + data_.size() + 2) * sizeof(WCHAR)));
         *out = s;
@@ -3710,10 +3710,9 @@ static WINAPI BOOL tt_CoIsHandlerConnected(tt::IUnknown *unk)
 static WINAPI BOOL tt_CoIsOle1Class(const GUID *clsid)
 {
     if (!clsid) return FALSE;
-    char key[96];
-    snprintf(key, sizeof key, "CLSID\\{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}\\Ole1Class",
-             clsid->d1, clsid->d2, clsid->d3, clsid->d4[0], clsid->d4[1], clsid->d4[2], clsid->d4[3],
-             clsid->d4[4], clsid->d4[5], clsid->d4[6], clsid->d4[7]);
+    char key[96], g[40];
+    tt_guid_format_a(*clsid, g, sizeof g, true, true);
+    snprintf(key, sizeof key, "CLSID\\%s\\Ole1Class", g);
     HANDLE hk = nullptr;
     if (api<LONG (WINAPI *)(HANDLE, const char *, DWORD, DWORD, HANDLE *)>("advapi32", "RegOpenKeyExA")(
             (HANDLE)(uintptr_t)0x80000000u /* HKEY_CLASSES_ROOT */, key, 0, 0x20019 /* KEY_READ */, &hk) == 0 && hk) {
@@ -4428,10 +4427,9 @@ static WINAPI HRESULT tt_OleRegEnumFormatEtc(const GUID *clsid, DWORD dir, IEnum
     if (!out) return E_POINTER;
     *out = nullptr;
     if (!clsid) return E_INVALIDARG;
-    char key[128];
-    snprintf(key, sizeof key, "CLSID\\{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}\\DataFormats\\GetSet",
-             clsid->d1, clsid->d2, clsid->d3, clsid->d4[0], clsid->d4[1], clsid->d4[2], clsid->d4[3],
-             clsid->d4[4], clsid->d4[5], clsid->d4[6], clsid->d4[7]);
+    char key[128], g[40];
+    tt_guid_format_a(*clsid, g, sizeof g, true, true);
+    snprintf(key, sizeof key, "CLSID\\%s\\DataFormats\\GetSet", g);
     HANDLE hk = nullptr;
     if (api<LONG (WINAPI *)(HANDLE, const char *, DWORD, DWORD, HANDLE *)>("advapi32", "RegOpenKeyExA")(
             (HANDLE)(uintptr_t)0x80000000u, key, 0, 0x20019, &hk) != 0 || !hk)
@@ -4492,9 +4490,7 @@ static WINAPI HRESULT tt_OleConvertIStorageToOLESTREAM(IStorage *stg, OLESTREAM_
     /* Write OLE 1.0 header: version (0x00000501), format (OT_EMBEDDED=2), class string, topic, item, native data */
     if (!olestm_put_u32(os, put_fn, 0x00000501u) || !olestm_put_u32(os, put_fn, 2u)) return (HRESULT)0x800401C1; /* CONVERT10_E_OLESTREAM_PUT */
     char cls_str[40];
-    snprintf(cls_str, sizeof cls_str, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
-             clsid.d1, clsid.d2, clsid.d3, clsid.d4[0], clsid.d4[1], clsid.d4[2], clsid.d4[3],
-             clsid.d4[4], clsid.d4[5], clsid.d4[6], clsid.d4[7]);
+    tt_guid_format_a(clsid, cls_str, sizeof cls_str, true, true);
     DWORD clen = (DWORD)strlen(cls_str) + 1;
     if (!olestm_put_u32(os, put_fn, clen) || olestm_put(os, put_fn, cls_str, clen) != clen) return (HRESULT)0x800401C1;
     if (!olestm_put_u32(os, put_fn, 0) || !olestm_put_u32(os, put_fn, 0)) return (HRESULT)0x800401C1; /* empty topic & item */

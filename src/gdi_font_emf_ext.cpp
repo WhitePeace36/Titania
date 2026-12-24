@@ -22,6 +22,7 @@
  */
 #include "titania.h"
 #include "util/endian.h"
+#include "util/fnv1a.h"
 #include "nls.h"
 #include "gdi_internal.h"
 #include "print.h"
@@ -308,13 +309,7 @@ bool is_unc_path_u16(const std::u16string &s)
 
 uint32_t fnv1a_u16(const std::u16string &s)
 {
-    uint32_t h = 2166136261u;
-    for (char16_t c : s) {
-        h ^= (uint32_t)(c & 0xFFu);
-        h *= 16777619u;
-        h ^= (uint32_t)((c >> 8) & 0xFFu);
-        h *= 16777619u;
-    }
+    uint32_t h = tt_fnv1a_32(s.data(), s.size() * sizeof(char16_t));
     return h ? h : 1u;
 }
 

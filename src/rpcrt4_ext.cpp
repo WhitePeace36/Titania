@@ -11,6 +11,7 @@
  *  - Low-level I_Rpc* transport/memory/async/status/window/UUID helpers
  */
 #include "ndr.h"
+#include "util/guid.h"
 #include <arpa/inet.h>
 #include <atomic>
 #include <errno.h>
@@ -2920,9 +2921,7 @@ static WINAPI LONG tt_RpcBindingCreateA(const RPC_BINDING_HANDLE_TEMPLATE_V1_A_ 
     char uuid_a[40] = {};
     char *uuid_ptr = nullptr;
     if (tmpl->Flags & 1u /* RPC_BHT_OBJECT_UUID_VALID */) {
-        const GUID &g = tmpl->ObjectUuid;
-        snprintf(uuid_a, sizeof uuid_a, "%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
-                 g.d1, g.d2, g.d3, g.d4[0], g.d4[1], g.d4[2], g.d4[3], g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
+        tt_guid_format_a(tmpl->ObjectUuid, uuid_a, sizeof uuid_a, false, false);
         uuid_ptr = uuid_a;
     }
     char *sb = nullptr;
@@ -2957,11 +2956,7 @@ static WINAPI LONG tt_RpcBindingCreateW(const RPC_BINDING_HANDLE_TEMPLATE_V1_W_ 
     WCHAR uuid_w[40] = {};
     WCHAR *uuid_ptr = nullptr;
     if (tmpl->Flags & 1u /* RPC_BHT_OBJECT_UUID_VALID */) {
-        const GUID &g = tmpl->ObjectUuid;
-        char uuid_a[40];
-        snprintf(uuid_a, sizeof uuid_a, "%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
-                 g.d1, g.d2, g.d3, g.d4[0], g.d4[1], g.d4[2], g.d4[3], g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
-        tt_utf8_to_utf16(uuid_a, -1, uuid_w, 40);
+        tt_guid_format_w(tmpl->ObjectUuid, uuid_w, sizeof uuid_w / sizeof *uuid_w, false, false);
         uuid_ptr = uuid_w;
     }
     WCHAR *sb = nullptr;

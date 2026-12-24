@@ -13,6 +13,7 @@
 #include "util/com_alloc.h"
 #include <pthread.h>
 #include "util/guest_probe.h"
+#include "util/guid.h"
 #include "util/reg_list.h"
 
 static inline bool rpc_probe_slot(const void *obj, size_t slot)
@@ -99,9 +100,7 @@ bool find_interface(const ProxyFileInfo_ **list, const GUID &iid, const ProxyFil
 }
 void guid_text(const GUID &g, WCHAR *out)
 {
-    char b[40];
-    snprintf(b, sizeof b, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", g.d1, g.d2, g.d3, g.d4[0], g.d4[1], g.d4[2], g.d4[3], g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
-    tt_utf8_to_utf16(b, -1, out, 40);
+    tt_guid_format_w(g, out, 40, true, true);
 }
 }   /* namespace */
 

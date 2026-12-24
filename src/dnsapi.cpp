@@ -10,6 +10,7 @@
 #include "iphlpapi_shared.h"
 #include "nls.h"
 #include "util/ascii.h"
+#include "util/fnv1a.h"
 #include "util/idn.h"
 #include "util/poll_eintr.h"
 #include "util/random.h"
@@ -2629,12 +2630,7 @@ constexpr size_t SD_SENT_RING_CAP = 64;
 
 uint64_t sd_pkt_hash(const BYTE *buf, size_t len)
 {
-    uint64_t h = 14695981039346656037ULL;
-    for (size_t i = 0; i < len; i++) {
-        h ^= buf[i];
-        h *= 1099511628211ULL;
-    }
-    return h;
+    return tt_fnv1a_64(buf, len);
 }
 
 void sd_record_sent_resp(const std::vector<BYTE> &pkt)

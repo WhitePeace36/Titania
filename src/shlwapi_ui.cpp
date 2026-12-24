@@ -8,6 +8,7 @@
  */
 #include "shlwapi_int.h"
 #include "util/k32_alloc.h"
+#include "util/guid.h"
 #include <memory>
 #include <new>
 #include <vector>
@@ -556,10 +557,9 @@ static WINAPI DWORD tt_SHGetObjectCompatFlags(IUnknown *obj, const GUID *clsid)
         if (hr < 0) return 0;
         clsid = &g;
     }
-    char path[160];
-    snprintf(path, sizeof path, "Software\\Microsoft\\Windows\\CurrentVersion\\ShellCompatibility\\Objects\\{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
-             (unsigned)clsid->d1, clsid->d2, clsid->d3, clsid->d4[0], clsid->d4[1], clsid->d4[2], clsid->d4[3],
-             clsid->d4[4], clsid->d4[5], clsid->d4[6], clsid->d4[7]);
+    char gbuf[40], path[160];
+    tt_guid_format_a(*clsid, gbuf, sizeof gbuf, true, true);
+    snprintf(path, sizeof path, "Software\\Microsoft\\Windows\\CurrentVersion\\ShellCompatibility\\Objects\\%s", gbuf);
     wstr wp = to_w(path);
     HANDLE k = nullptr;
     if (ADV(RegOpenKeyExW, LONG, HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *)(HKLM, wp.c_str(), 0, 0x20019, &k)) return 0;

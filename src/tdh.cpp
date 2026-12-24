@@ -3,6 +3,7 @@
  * properties (TdhFormatProperty), manages manifest paths, and creates/aggregates/cleans up payload filters. */
 #include "titania.h"
 #include "util/filetime.h"
+#include "util/fnv1a.h"
 #include "util/guid.h"
 #include "util/str_conv.h"
 #include "com.h"
@@ -895,8 +896,7 @@ static WINAPI ULONG tt_TdhLoadManifestFromBinary(WCHAR *binary)
 static bool memory_manifest_key(const void *data, ULONG cb, std::string &key)
 {
     if (!data || !cb || !tt_mem_readable(data, cb)) return false;
-    uint64_t h = 0xcbf29ce484222325ull;   /* FNV-1a */
-    for (ULONG i = 0; i < cb; i++) h = (h ^ ((const uint8_t *)data)[i]) * 0x100000001b3ull;
+    uint64_t h = tt_fnv1a_64(data, cb);
     char buf[48];
     snprintf(buf, sizeof buf, "\x01mem:%016llx:%lu", (unsigned long long)h, (unsigned long)cb);
     key = buf;

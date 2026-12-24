@@ -2425,12 +2425,25 @@ static bool register_one_class(size_t i, bool v6)
     free(w);
     return ok;
 }
+static uint8_t comctl32_mod_loaded;
+static void ensure_comctl32_loaded(bool v6)
+{
+    /* Ensure comctl32.dll is loaded before RegisterClassW (outside pthread_once to avoid
+     * AB-BA deadlock with tt_loader_lock / DllMain) so TT_IMAGE_PROCS thunks resolve into comctl32. */
+    uint8_t bit = v6 ? 2u : 1u;
+    if (!(__atomic_load_n(&comctl32_mod_loaded, __ATOMIC_ACQUIRE) & bit)) {
+        DWORD saved_gle = tt_get_last_error();
+        if (tt_load_library("comctl32.dll", nullptr))
+            __atomic_fetch_or(&comctl32_mod_loaded, bit, __ATOMIC_RELEASE);
+        tt_set_last_error(saved_gle);
+    }
+}
 static void register_classes(void)
 {
     bool v6 = comctl_v6_active();
+    ensure_comctl32_loaded(v6);
     for (size_t i = 0; i < sizeof(class_names) / sizeof(*class_names); i++) register_one_class(i, v6);
 }
-static bool comctl32_mod_loaded;
 /* registers the classes when name is one of them (user32.cpp, a window of a class nobody registered) */
 bool tt_comctl32_register(const WCHAR *name)
 {
@@ -2441,14 +2454,7 @@ bool tt_comctl32_register(const WCHAR *name)
         while (n[i] && tt_downcase16_hot((WCHAR)(unsigned char)n[i]) == tt_downcase16_hot(name[i])) i++;
         if (!n[i] && !name[i]) {
             if (!strcmp(n, "SysLink") && !v6) return false;
-            /* Ensure comctl32.dll is loaded before RegisterClassW (outside pthread_once to avoid
-             * AB-BA deadlock with tt_loader_lock / DllMain) so TT_IMAGE_PROCS thunks resolve into comctl32. */
-            if (!__atomic_load_n(&comctl32_mod_loaded, __ATOMIC_ACQUIRE)) {
-                DWORD saved_gle = tt_get_last_error();
-                if (tt_load_library("comctl32.dll", nullptr))
-                    __atomic_store_n(&comctl32_mod_loaded, true, __ATOMIC_RELEASE);
-                tt_set_last_error(saved_gle);
-            }
+            ensure_comctl32_loaded(v6);
             return register_one_class(idx, v6);
         }
     }

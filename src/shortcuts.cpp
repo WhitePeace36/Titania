@@ -29,6 +29,7 @@
 #include "util/dib.h"
 #include "util/runtime_exe.h"
 #include "util/endian.h"
+#include "util/fnv1a.h"
 #include "util/home_dir.h"
 #include <dirent.h>
 #include <errno.h>
@@ -91,9 +92,7 @@ bool write_file(const std::string &p, const std::string &data, mode_t mode = 064
 }
 uint64_t fnv1a(const std::string &s)
 {
-    uint64_t h = 0xcbf29ce484222325ull;
-    for (unsigned char c : s) { h ^= c; h *= 0x100000001b3ull; }
-    return h;
+    return tt_fnv1a_64(s.data(), s.size());
 }
 std::string data_home() { return tt_xdg_dir("XDG_DATA_HOME", "/.local/share"); }
 std::string config_home() { return tt_xdg_dir("XDG_CONFIG_HOME", "/.config"); }

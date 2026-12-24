@@ -2287,7 +2287,7 @@ struct Reg {
 };
 void gstr(const GUID &g, char *b)
 {
-    snprintf(b, 40, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", (unsigned)g.d1, g.d2, g.d3, g.d4[0], g.d4[1], g.d4[2], g.d4[3], g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
+    tt_guid_format_a(g, b, 40, true, true);
 }
 const char *platform(int syskind) { return syskind == SYS_WIN64 ? "win64" : syskind == SYS_WIN32 ? "win32" : syskind == SYS_WIN16 ? "win16" : nullptr; }
 /* the automation interfaces of a library: (IID, name, dispinterface?) */
