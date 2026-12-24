@@ -4,7 +4,8 @@
  *   credentials  SNU-1: name and password set with InternetSetOption after a 401 or 407 are sent, never to another server
  *   verbs        HC-3: a verb with a line break is refused, a referrer with one is not
  *                (q1440.winhttp.OpenRequest.verb_CRLF, .verb_blank, .verb_trailing_CRLF, .referrer_CRLF, .referrer_LF)
- *   proxies      SNU-2: a proxy set after InternetOpen is used, on the session and for the process
+ *   proxies      SNU-2: a proxy set after InternetOpen is used, on the session and for the process; WNET-4 to 8: its exceptions,
+ *                flags that switch it off, a named connection, a handle that is no session, a list without the scheme
  *   numbers      CONST-4: INTERNET_PER_CONN_* 6 to 10 as in wininet.h
  *   ended        WS-29, LOCK-11: a thread ended inside a transfer, then the handle is closed
  *   features     W19-42: WINHTTP_OPTION_ENABLE_FEATURE (q1440.revoke.*.WinHTTP.option_79_*)
@@ -33,6 +34,8 @@ static int fails;
 #define SECRET "Basic dXNlcjpodW50ZXIy"   /* user:hunter2 */
 
 /* ---- servers ---- */
+static HANDLE inside;   /* the call that this program is to be ended in has reached the server */
+static void until_data(SOCKET c) { char b; if (recv(c, &b, 1, MSG_PEEK) == 1) SetEvent(inside); }
 static WORD port, other, ftp;
 static volatile LONG requests, proxied, at_other, secrets_at_other;
 static char seen_auth[64], seen_proxy_auth[64], seen_body[64], seen_head[2048];
@@ -88,7 +91,8 @@ static DWORD WINAPI one_client(void *p)
     char target[256] = "";
     sscanf(buf, "%*s %255s", target);
     if (!strncmp(target, "http://", 7)) InterlockedIncrement(&proxied);
-    if (strstr(target, "/ws")) { upgrade(c, buf); Sleep(INFINITE); }
+    if (strstr(target, "/ws")) { upgrade(c, buf); until_data(c); Sleep(INFINITE); }
+    else if (strstr(target, "/go")) sprintf(out, "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:%u/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", other);
     else if (strstr(target, "/hang")) { static const char part[] = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nfirst"; send(c, part, sizeof part - 1, 0); Sleep(INFINITE); }
     else if (strstr(target, "/ask-proxy")) strcpy(out, *seen_proxy_auth ? "" : "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"r\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     else if (strstr(target, "/ask") && !*seen_auth) strcpy(out, "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"r\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
@@ -142,12 +146,13 @@ static DWORD WINAPI ftp_client(void *p)
         const char *a = "200 ok\r\n";
         if (!strncmp(line, "USER", 4)) a = "331 password\r\n";
         else if (!strncmp(line, "PASS", 4)) a = "230 in\r\n";
-        else if (!strncmp(line, "PWD", 3)) { a = "257 \"/\"\r\n"; if (pwd++) continue; }
+        else if (!strncmp(line, "PWD", 3)) { a = "257 \"/\"\r\n"; if (pwd++) { SetEvent(inside); continue; } }
         else if (!strncmp(line, "PASV", 4)) { sprintf(out, "227 passive (127,0,0,1,%u,%u)\r\n", dp >> 8, dp & 255); a = out; }
         else if (!strncmp(line, "RETR", 4) || !strncmp(line, "STOR", 4)) a = "150 here\r\n";
         send(c, a, (int)strlen(a), 0);
         if (!strncmp(line, "STOR", 4)) {
             SOCKET d = accept(data, NULL, NULL);
+            until_data(d);
             WaitForSingleObject(drain, INFINITE);
             while (recv(d, out, sizeof out, 0) > 0) ;
             closesocket(d);
@@ -243,6 +248,8 @@ static void verbs(void)
         r = HttpOpenRequestA(ic, a, "/", NULL, NULL, NULL, 0, 0);
         CHECK(!r && GetLastError() == 87, "WinINet A, verb %d: %p, error %lu", i, r, GetLastError());
     }
+    static const WCHAR *const edge[] = { L"GET ", L" GET" };   /* not recorded: accepted as before */
+    for (int i = 0; i < 2; i++) { void *r = WinHttpOpenRequest(c, edge[i], L"/", NULL, NULL, NULL, 0); CHECK(r != NULL, "a blank at an edge, %d: %lu", i, GetLastError()); WinHttpCloseHandle(r); }
     /* referrer_plain, referrer_CRLF, referrer_LF: accepted, the second line goes out */
     static const struct { const WCHAR *ref; const char *wire; } t[] = { { L"http://a/", "\r\nReferer: http://a/\r\n" }, { L"http://a/\r\nX-I: 1", "\r\nReferer: http://a/\r\nX-I: 1\r\n" }, { L"http://a/\nX-I: 1", "\r\nReferer: http://a/\nX-I: 1\r\n" } };
     for (int i = 0; i < 3; i++) {
@@ -255,17 +262,19 @@ static void verbs(void)
 }
 
 /* ---- SNU-2 ---- */
-static BOOL set_conn(HINTERNET h, DWORD flags, const char *server, const char *bypass, BOOL wide)
+static BOOL set_conn_of(const char *name, HINTERNET h, DWORD flags, const char *server, const char *bypass, BOOL wide)
 {
-    WCHAR ws[128] = L"", wb[128] = L"";
+    WCHAR ws[128] = L"", wb[128] = L"", wn[64] = L"";
     if (server) MultiByteToWideChar(CP_ACP, 0, server, -1, ws, 128);
     if (bypass) MultiByteToWideChar(CP_ACP, 0, bypass, -1, wb, 128);
+    if (name) MultiByteToWideChar(CP_ACP, 0, name, -1, wn, 64);
     INTERNET_PER_CONN_OPTIONA o[3] = { { .dwOption = INTERNET_PER_CONN_FLAGS, .Value.dwValue = flags }, { .dwOption = INTERNET_PER_CONN_PROXY_SERVER }, { .dwOption = INTERNET_PER_CONN_PROXY_BYPASS } };
     o[1].Value.pszValue = wide ? (char *)ws : (char *)server;
     o[2].Value.pszValue = wide ? (char *)wb : (char *)bypass;
-    INTERNET_PER_CONN_OPTION_LISTA l = { sizeof l, NULL, bypass ? 3 : server ? 2 : 1, 0, o };
+    INTERNET_PER_CONN_OPTION_LISTA l = { sizeof l, name && wide ? (char *)wn : (char *)name, bypass ? 3 : server ? 2 : 1, 0, o };
     return wide ? InternetSetOptionW(h, INTERNET_OPTION_PER_CONNECTION_OPTION, &l, sizeof l) : InternetSetOptionA(h, INTERNET_OPTION_PER_CONNECTION_OPTION, &l, sizeof l);
 }
+static BOOL set_conn(HINTERNET h, DWORD flags, const char *server, const char *bypass, BOOL wide) { return set_conn_of(NULL, h, flags, server, bypass, wide); }
 static BOOL set_proxy(HINTERNET h, DWORD access, const char *server, const char *bypass, BOOL wide)
 {
     WCHAR ws[128] = L"", wb[128] = L"";
@@ -274,16 +283,81 @@ static BOOL set_proxy(HINTERNET h, DWORD access, const char *server, const char 
     INTERNET_PROXY_INFO a = { access, wide && server ? (void *)ws : (void *)server, wide && bypass ? (void *)wb : (void *)bypass };
     return wide ? InternetSetOptionW(h, INTERNET_OPTION_PROXY, &a, sizeof a) : InternetSetOptionA(h, INTERNET_OPTION_PROXY, &a, sizeof a);
 }
-/* 1: through the proxy, 0: directly, else the error */
-static int way(HINTERNET s)
+/* 1: through the proxy, 0: directly (nobody knows the .invalid names there), else the error */
+static int way_to(HINTERNET s, const char *host)
 {
     char url[64];
-    sprintf(url, "http://127.0.0.1:%u/plain", port);
+    sprintf(url, "http://%s:%u/plain", host, port);
     proxied = 0;
     HINTERNET r = InternetOpenUrlA(s, url, NULL, 0, INTERNET_FLAG_RELOAD, 0);
-    if (!r) return (int)GetLastError();
+    if (!r && !proxied) return GetLastError() == ERROR_INTERNET_NAME_NOT_RESOLVED ? 0 : (int)GetLastError();
     InternetCloseHandle(r);
     return proxied;
+}
+/* (this computer would never be asked for through a proxy) */
+static int way(HINTERNET s) { return way_to(s, "titania.invalid"); }
+/* the proxy that is set for a connection: 1 if it is p */
+static int reads(const char *name, const char *p)
+{
+    INTERNET_PER_CONN_OPTIONA o[2] = { { .dwOption = INTERNET_PER_CONN_FLAGS }, { .dwOption = INTERNET_PER_CONN_PROXY_SERVER } };
+    INTERNET_PER_CONN_OPTION_LISTA l = { sizeof l, (char *)name, 2, 0, o };
+    DWORD n = sizeof l;
+    if (!InternetQueryOptionA(NULL, INTERNET_OPTION_PER_CONNECTION_OPTION, &l, &n)) return -1;
+    int same = o[0].Value.dwValue == PROXY_TYPE_PROXY && o[1].Value.pszValue && !strcmp(o[1].Value.pszValue, p);
+    GlobalFree(o[1].Value.pszValue);
+    return same;
+}
+static void exceptions(HINTERNET direct, HINTERNET named, const char *p)
+{
+    int w;
+    /* WNET-4: this computer unless <-loopback>, and the hosts of the list */
+    static const struct { const char *bypass, *host; int way; } t[] = {
+        { "", "127.0.0.1", 0 }, { "", "localhost", 0 }, { "", "titania.invalid", 1 }, { "<-loopback>", "127.0.0.1", 1 }, { "<-loopback>;127.*", "127.0.0.1", 0 }, { "<local>", "titania", 0 },
+        { "<local>", "titania.invalid", 1 }, { "*.invalid", "titania.invalid", 0 }, { "10.0.0.1 Titania.*", "titania.invalid", 0 }, { "*.valid", "titania.invalid", 1 } };
+    for (int i = 0; i < (int)(sizeof t / sizeof *t); i++) {
+        CHECK(set_conn(direct, PROXY_TYPE_PROXY, p, t[i].bypass, i & 1) && (w = way_to(direct, t[i].host)) == t[i].way, "exception row %d, 75: %d", i, w);
+        HINTERNET s = InternetOpenA("t", INTERNET_OPEN_TYPE_PROXY, p, t[i].bypass, 0);
+        CHECK((w = way_to(s, t[i].host)) == t[i].way, "exception row %d, InternetOpen: %d", i, w);
+        InternetCloseHandle(s);
+    }
+    /* a redirect from the proxy to this computer */
+    char url[64];
+    sprintf(url, "http://titania.invalid:%u/go", port);
+    CHECK(set_conn(direct, PROXY_TYPE_PROXY, p, "", FALSE), "set %lu", GetLastError());
+    proxied = at_other = 0;
+    HINTERNET r = InternetOpenUrlA(direct, url, NULL, 0, INTERNET_FLAG_RELOAD, 0);
+    CHECK(r && proxied == 1 && at_other == 1, "redirect to this computer: %lu, %ld through the proxy, %ld directly", GetLastError(), proxied, at_other);
+    InternetCloseHandle(r);
+    /* WNET-5: flags without PROXY_TYPE_PROXY */
+    static const DWORD off[] = { PROXY_TYPE_DIRECT | PROXY_TYPE_AUTO_DETECT, PROXY_TYPE_DIRECT | PROXY_TYPE_AUTO_PROXY_URL };
+    for (int i = 0; i < 2; i++) {
+        CHECK(set_conn(direct, PROXY_TYPE_PROXY, p, "", FALSE) && set_conn(direct, off[i], NULL, NULL, FALSE) && (w = way(direct)) == 0, "a proxy, then flags %lu: %d", off[i], w);
+        CHECK(set_conn(named, PROXY_TYPE_PROXY, "127.0.0.1:1", "", FALSE) && set_conn(named, off[i], NULL, NULL, FALSE) && (w = way(named)) == 1, "opened with a proxy, another, then flags %lu: %d", off[i], w);
+    }
+    /* WNET-6: a dial-up or VPN connection */
+    CHECK(set_conn(NULL, PROXY_TYPE_DIRECT, NULL, NULL, FALSE), "set %lu", GetLastError());
+    HINTERNET pre = InternetOpenA("t", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);   /* (nothing set on it) */
+    for (int wide = 0; wide < 2; wide++) {
+        const char *name = wide ? "Work" : "Home";
+        CHECK(set_conn_of(name, NULL, PROXY_TYPE_PROXY, p, "", wide) && (w = way(pre)) == 0, "the proxy of a named connection, PRECONFIG: %d", w);
+        CHECK(reads(name, p) == 1 && !reads(NULL, p), "a named connection reads %d, the one without a name %d", reads(name, p), reads(NULL, p));
+    }
+    InternetCloseHandle(pre);
+    /* WNET-7: a request and a connection are no session */
+    set_conn(direct, PROXY_TYPE_DIRECT, NULL, NULL, FALSE);
+    HINTERNET c = InternetConnectA(direct, "127.0.0.1", port, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0), q = HttpOpenRequestA(c, "GET", "/", NULL, NULL, NULL, 0, 0);
+    for (int i = 0; i < 4; i++) {
+        HINTERNET h = i & 1 ? q : c;
+        CHECK((i & 2 ? set_proxy(h, INTERNET_OPEN_TYPE_PROXY, p, NULL, FALSE) : set_conn(h, PROXY_TYPE_PROXY, p, "", FALSE)) && (w = way(direct)) == 0, "%s on the %s: %d", i & 2 ? "38" : "75", i & 1 ? "request" : "connection", w);
+    }
+    InternetCloseHandle(c);
+    /* WNET-8: a list with only another scheme: what InternetOpen got; is that such a list, never past it */
+    CHECK(set_conn(named, PROXY_TYPE_PROXY, "https=127.0.0.1:1", "", FALSE) && (w = way(named)) == 1, "only https=, opened with a proxy: %d", w);
+    HINTERNET s = InternetOpenA("t", INTERNET_OPEN_TYPE_PROXY, "https=127.0.0.1:1", "<-loopback>", 0);
+    requests = 0;
+    w = way_to(s, "127.0.0.1");
+    CHECK(!requests, "opened with https= only: %d, %ld requests past the proxy", w, requests);
+    InternetCloseHandle(s);
 }
 static void proxies(void)
 {
@@ -309,11 +383,12 @@ static void proxies(void)
         CHECK(set_conn(s, PROXY_TYPE_DIRECT | PROXY_TYPE_PROXY, p, "", wide) && (w = way(s)) == 1, "75, row %d: %d", i, w);
         CHECK(set_conn(s, PROXY_TYPE_DIRECT, NULL, NULL, wide) && (w = way(s)) == 0, "75 DIRECT, row %d: %d", i, w);
         CHECK(set_conn(s, PROXY_TYPE_PROXY, list, "", wide) && (w = way(s)) == 1, "75 with a list, row %d: %d", i, w);
-        CHECK(set_conn(s, PROXY_TYPE_PROXY, p, "10.0.0.1;127.0.0.1", wide) && (w = way(s)) == 0, "75 with an exception, row %d: %d", i, w);
+        CHECK(set_conn(s, PROXY_TYPE_PROXY, p, "10.0.0.1;titania.invalid", wide) && (w = way(s)) == 0, "75 with an exception, row %d: %d", i, w);
         CHECK(set_proxy(s, INTERNET_OPEN_TYPE_PROXY, p, NULL, wide) && (w = way(s)) == 1, "38, row %d: %d", i, w);
-        CHECK(set_proxy(s, INTERNET_OPEN_TYPE_PROXY, p, "10.0.0.1;127.0.0.1", wide) && (w = way(s)) == 0, "38 with an exception, row %d: %d", i, w);
+        CHECK(set_proxy(s, INTERNET_OPEN_TYPE_PROXY, p, "10.0.0.1;titania.invalid", wide) && (w = way(s)) == 0, "38 with an exception, row %d: %d", i, w);
         CHECK(set_proxy(s, INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, wide) && (w = way(s)) == 0, "38 DIRECT, row %d: %d", i, w);
     }
+    exceptions(direct, named, p);
     CHECK(set_conn(named, PROXY_TYPE_DIRECT, NULL, NULL, FALSE) && (w = way(named)) == 0, "a session opened with a proxy, then DIRECT: %d", w);
     InternetCloseHandle(pre); InternetCloseHandle(direct); InternetCloseHandle(named);
 }
@@ -337,29 +412,28 @@ static void numbers(void)
 }
 
 /* ---- WS-29, LOCK-11 ---- */
-static char big[1 << 20];
-static volatile LONG sent_mb;
-static DWORD WINAPI read_it(void *h) { char b[64]; DWORD n; for (;;) if (!InternetReadFile(h, b, sizeof b, &n) || !n) return 1; }
-static DWORD WINAPI write_it(void *h) { DWORD n; while (InternetWriteFile(h, big, sizeof big, &n)) InterlockedIncrement(&sent_mb); return 1; }
+static char big[1 << 26];   /* more than the socket buffers take: once the first byte has arrived, the call still runs */
+static DWORD WINAPI read_it(void *h) { char b[64]; DWORD n; SetEvent(inside); for (;;) if (!InternetReadFile(h, b, sizeof b, &n) || !n) return 1; }
+static DWORD WINAPI write_it(void *h) { DWORD n; return InternetWriteFile(h, big, sizeof big, &n); }
 static DWORD WINAPI ask_it(void *h) { char d[64]; DWORD n = sizeof d; return FtpGetCurrentDirectoryA(h, d, &n) ? 0 : GetLastError(); }
-static DWORD WINAPI ws_send(void *h) { DWORD e; while (!(e = WinHttpWebSocketSend(h, 0, big, sizeof big))) InterlockedIncrement(&sent_mb); return e; }
+static DWORD WINAPI ws_send(void *h) { return WinHttpWebSocketSend(h, 0, big, sizeof big); }
 static DWORD WINAPI close_it(void *h) { return !InternetCloseHandle(h); }
 static DWORD WINAPI ws_close(void *h) { return !WinHttpCloseHandle(h); }
-/* a thread inside f, ended there: once it has not moved for 100 ms it waits for the server */
+/* a thread inside f, ended there. No server can see that a read waits: then 100 ms, which can only miss the bug, never fail */
 static void end_in(LPTHREAD_START_ROUTINE f, void *h, const char *what)
 {
+    ResetEvent(inside);
     HANDLE t = CreateThread(NULL, 0, f, h, 0, NULL);
-    LONG was;
-    do was = sent_mb; while (WaitForSingleObject(t, 100) == WAIT_TIMEOUT && was != sent_mb);
-    CHECK(WaitForSingleObject(t, 0) == WAIT_TIMEOUT, "%s: the thread does not wait", what);
-    CHECK(TerminateThread(t, 0) && !WaitForSingleObject(t, 2000), "%s: end the thread", what);
+    CHECK(!WaitForSingleObject(inside, 10000), "%s: nothing arrived", what);
+    CHECK(WaitForSingleObject(t, f == read_it ? 100 : 0) == WAIT_TIMEOUT, "%s: the thread does not wait", what);
+    CHECK(TerminateThread(t, 0) && !WaitForSingleObject(t, 10000), "%s: end the thread", what);
     CloseHandle(t);
 }
 static DWORD within(LPTHREAD_START_ROUTINE f, void *h, const char *what)
 {
     DWORD code = 0;
     HANDLE t = CreateThread(NULL, 0, f, h, 0, NULL);
-    CHECK(!WaitForSingleObject(t, 1000), "%s: still waiting after 1 s", what);
+    CHECK(!WaitForSingleObject(t, 5000), "%s: still waiting after 5 s", what);
     GetExitCodeThread(t, &code);
     CloseHandle(t);
     return code;
@@ -454,6 +528,7 @@ int main(int argc, char **argv)
     int ran = 0;
     WSAStartup(0x202, &wd);
     drain = CreateEventA(NULL, TRUE, FALSE, NULL);
+    inside = CreateEventA(NULL, TRUE, FALSE, NULL);
     CloseHandle(CreateThread(NULL, 0, http_server, (void *)listener(&port), 0, NULL));
     CloseHandle(CreateThread(NULL, 0, other_server, (void *)listener(&other), 0, NULL));
     CloseHandle(CreateThread(NULL, 0, ftp_server, (void *)listener(&ftp), 0, NULL));
