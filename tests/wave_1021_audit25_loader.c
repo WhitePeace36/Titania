@@ -308,8 +308,11 @@ static void test_delay_failure(void)
     *(ULONG_PTR *)(b + 0x200) = 0x300;   /* IMAGE_IMPORT_BY_NAME: hint, then a stdcall name with 12 argument bytes */
     strcpy((char *)b + 0x302, "W1021Missing@12");
     void **thunk = (void **)(b + 0x400);
-    void *f = rdla(b, &d, NULL, NULL, thunk, 0);
-    CHECK(f != NULL && *thunk == f);
+    /* recorded (RUN23 GG 1, q1440.delay.function_missing.*): no hook: NULL; a hook's answer is the result; the entry stays as it is */
+    void *hook0 = (void *)GetProcAddress(kb ? kb : GetModuleHandleA("kernel32.dll"), "DelayLoadFailureHook");
+    CHECK(rdla(b, &d, NULL, NULL, thunk, 0) == NULL && *thunk == NULL);
+    void *f = rdla(b, &d, NULL, hook0, thunk, 0);
+    CHECK(f != NULL && *thunk == NULL);
     if (f) {
         SetLastError(0);
 #ifdef _WIN64

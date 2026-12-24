@@ -1849,6 +1849,16 @@ static bool write_delay_thunk(void **thunk, void *val)
     vp(thunk, sizeof(*thunk), old_prot, &tmp);
     return true;
 }
+/* As recorded (RUN23 GG 1): a hook is asked once, with reason 4 for a missing DLL too, and gives the result; nothing is written, so
+ * the next call asks again; NULL without a hook. The last error stays the program's. */
+static void *delay_failed(delay_info *info, LPCSTR proc, DWORD error, DWORD old_err, delay_hook_t dll_hook, delay_sys_hook_t sys_hook)
+{
+    DWORD le = tt_get_last_error();
+    info->error = le ? le : error;
+    tt_set_last_error(old_err);
+    void *r = dll_hook ? dll_hook(4 /* dliFailGetProc */, info) : nullptr;
+    return r || !sys_hook ? r : sys_hook(info->dll, proc);
+}
 static WINAPI void *tt_ResolveDelayLoadedAPI(void *base, const delay_desc *d, delay_hook_t dll_hook, delay_sys_hook_t sys_hook, void **thunk, ULONG flags)
 {
     if (!base || !d || !thunk || flags) return nullptr;
@@ -1857,6 +1867,12 @@ static WINAPI void *tt_ResolveDelayLoadedAPI(void *base, const delay_desc *d, de
     if (!tt_probe_read_val(d, &desc, &pst) || !tt_probe_read_range(thunk, sizeof(*thunk), &pst))
         return nullptr;
     if (!tt_mem_readable(base, 2)) return nullptr;
+    const DWORD old_err = tt_get_last_error();
+    /* an entry that leads out of the image is resolved already (recorded); 0 was not recorded */
+    if (void *now = __atomic_load_n(thunk, __ATOMIC_ACQUIRE)) {
+        tt::module_loc self = tt::locate_module_by_addr(base);
+        if (self.base == (uint8_t *)base && (uintptr_t)now - (uintptr_t)base >= self.size) return now;
+    }
     uintptr_t b = (uintptr_t)base;
     uintptr_t iat_addr = b + (uintptr_t)desc.iat;
     uintptr_t int_addr = b + (uintptr_t)desc.int_;
@@ -1897,11 +1913,7 @@ static WINAPI void *tt_ResolveDelayLoadedAPI(void *base, const delay_desc *d, de
         if (m) {
             from_load = true;
         } else {
-            DWORD le = tt_get_last_error();
-            info.error = le ? le : ERROR_MOD_NOT_FOUND;
-            void *r = dll_hook ? dll_hook(3 /* dliFailLoadLib */, &info) : nullptr;
-            if (r) m = (HMODULE)r;
-            else { void *f = sys_hook ? sys_hook(info.dll, proc) : tt_DelayLoadFailureHook(info.dll, proc); write_delay_thunk(thunk, f); return f; }
+            return delay_failed(&info, proc, ERROR_MOD_NOT_FOUND, old_err, dll_hook, sys_hook);
         }
         if (slot) {
             HMODULE expected = nullptr;
@@ -1916,10 +1928,8 @@ static WINAPI void *tt_ResolveDelayLoadedAPI(void *base, const delay_desc *d, de
      * GetProcAddress itself; this code is Titania's and would always be allowed (DECISIONS 46) */
     void *p = tt_is_wine_name(proc) ? (void *)gpa_wine(m, proc, base, nullptr) : (void *)tt_GetProcAddress(m, proc);
     if (!p) {
-        DWORD le = tt_get_last_error();
-        info.error = le ? le : ERROR_PROC_NOT_FOUND;
-        p = dll_hook ? dll_hook(4 /* dliFailGetProc */, &info) : nullptr;
-        if (!p) p = sys_hook ? sys_hook(info.dll, proc) : tt_DelayLoadFailureHook(info.dll, proc);
+        p = delay_failed(&info, proc, ERROR_PROC_NOT_FOUND, old_err, dll_hook, sys_hook);
+        if (info.proc.by_name || !p) return p;   /* (Windows writes what a hook gives for an ordinal, not for a name) */
     }
     write_delay_thunk(thunk, p);
     return p;
