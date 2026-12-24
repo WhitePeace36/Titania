@@ -11522,3 +11522,11 @@ src/util/memory_fault.h       ^test_faults_1440 com\b
 src/com_runtime.cpp           ^test_faults_1440 com\b
 src/marshal.cpp               ^test_faults_1440 com\b
 src/orpc.cpp                  ^test_faults_1440 com\b
+
+# test_int3_way_1440: a thread stopped in the exception dispatcher or on the way back (INT3-1)
+src/process_suspend.cpp        ^test_int3_way_1440\b
+src/seh.cpp                    ^test_int3_way_1440\b
+src/seh32.cpp                  ^test_int3_way_1440\b
+src/seh_asm.S                  ^test_int3_way_1440\b
+src/syscall.cpp                ^test_int3_way_1440 dispatch\b
+tests/test_int3_way_1440.c     ^test_int3_way_1440\b

@@ -529,6 +529,7 @@ extern "C" char tt_syscall_fast_dispatch[];
 __asm__(".pushsection .text\n"
         ".globl tt_syscall_fast_dispatch\n.hidden tt_syscall_fast_dispatch\n.type tt_syscall_fast_dispatch,@function\n"
         "tt_syscall_fast_dispatch:\n"
+        "    .cfi_startproc\n"                  /* (a thread stopped here is shown where the call came from) */
         "    andl $0x1FFF, %eax\n"              /* as tt_sud_nt_entry: the kernel looks at bits 0-12 */
         "    cmpl tt_nt_syscall_count(%rip), %eax\n"
         "    jae 1f\n"
@@ -543,6 +544,7 @@ __asm__(".pushsection .text\n"
         "    jmpq *%r11\n"
         "2:  movl $0xC000001C, %eax\n"
         "    ret\n"
+        "    .cfi_endproc\n"
         ".size tt_syscall_fast_dispatch, . - tt_syscall_fast_dispatch\n"
         ".popsection\n");
 size_t tt_syscall_stub_span(int set) { return ((set == TT_STUBS_WIN32U ? NW32 : NSYS) * 32 + 0xFFF) & ~(size_t)0xFFF; }

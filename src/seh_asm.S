@@ -1010,6 +1010,8 @@ tt_jump_kued:
     movq %rdx, %r12
     movq %rsi, %rsp
     jmpq *%rdi
+    .globl tt_jump_kued_end
+tt_jump_kued_end:
 
 /* Off-signal trampoline for __fastfail (int 0x29) when a debugger is attached: %rsp = &ff.ctx. */
     .globl tt_fastfail_trampoline
@@ -1310,7 +1312,7 @@ tt_manual_builtin_tramp:
 
 /* fill the CONTEXT at %eax with the current registers (Eip/Esp are fixed up by the caller);
  * clobbers %ecx */
-.macro SAVE32
+.macro SAVE32 cfi=0
     movl $0x10007, 0x00(%eax)          /* CONTEXT_FULL */
     movl %edi, 0x9c(%eax)
     movl %esi, 0xa0(%eax)
@@ -1318,7 +1320,13 @@ tt_manual_builtin_tramp:
     movl %edx, 0xa8(%eax)
     movl %ebp, 0xb4(%eax)
     pushfl
+.if \cfi
+    .cfi_adjust_cfa_offset 4
+.endif
     popl 0xc0(%eax)
+.if \cfi
+    .cfi_adjust_cfa_offset -4
+.endif
     movl $0, %ecx                      /* (not xorl: RtlCaptureContext leaves the caller's flags alone, as Windows') */
     movw %cs, %cx;  movl %ecx, 0xbc(%eax)
     movw %ss, %cx;  movl %ecx, 0xc8(%eax)
@@ -1474,6 +1482,8 @@ tt_restore_context32:
     popl %edx
     popfl
     ret
+    .globl tt_restore_context32_end
+tt_restore_context32_end:
 
 /* a CONTEXT on the stack for the stdcall entries below, with room behind it for its CONTEXT_EX and XSTATE (a raise's,
  * tt_xstate_raise: up to 0x460) and the saved ebp at CTX-4 (tt_raise_exception_impl32) */
@@ -1482,8 +1492,12 @@ tt_restore_context32:
 /* Snapshot caller GP and XMM regs and MXCSR before any C++ prologue for NtContinue/NtContinueEx (stdcall 2 args =
  * ret $8), NtSetContextThread and SetThreadContext (the same), and RtlRestoreContext (cdecl). */
 .macro NT_CONT32_BODY target, pop=8
+    .cfi_startproc
     pushl %ebp
+    .cfi_def_cfa_offset 8
+    .cfi_offset %ebp, -8
     movl %esp, %ebp
+    .cfi_def_cfa_register %ebp
     andl $-16, %esp
     subl $0x2e0, %esp
     movl %edi, 0x9c(%esp)
@@ -1515,7 +1529,9 @@ tt_restore_context32:
     call \target
     movl %ebp, %esp
     popl %ebp
+    .cfi_def_cfa %esp, 4
     ret $\pop
+    .cfi_endproc
 .endm
 
     .globl tt_NtContinue
@@ -1550,14 +1566,17 @@ tt_SetThreadContext:
     .globl tt_RaiseException
     .type tt_RaiseException, @function
 tt_RaiseException:
+    .cfi_startproc
     subl $CTX, %esp
+    .cfi_def_cfa_offset CTX + 4
     movl %eax, 0xb0(%esp)
     movl %ecx, 0xac(%esp)
     movl %esp, %eax
-    SAVE32
+    SAVE32 1
     movl CTX(%esp), %ecx;    movl %ecx, 0xb8(%esp)     /* Eip: our return address */
     leal CTX+20(%esp), %ecx; movl %ecx, 0xc4(%esp)     /* Esp after "ret 16" */
     movl %esp, %edx
+    .cfi_def_cfa %edx, CTX + 4
     andl $-16, %esp
     subl $12, %esp
     pushl %edx                                         /* ctx */
@@ -1565,27 +1584,36 @@ tt_RaiseException:
     pushl CTX+12(%edx)                                 /* nargs */
     pushl CTX+8(%edx)                                  /* flags */
     pushl CTX+4(%edx)                                  /* code */
+    .cfi_escape 0x0f,0x06,0x74,0x10,0x06,0x23,0xf4,0x08   /* CFA: [ctx pushed above] + CTX + 4 */
     call tt_raise_exception_impl32                     /* does not return */
     ud2
+    leave; ret $16                                     /* never reached: what it takes off the stack (process_suspend.cpp ret_pop) */
+    .cfi_endproc
 
 /* void WINAPI RtlRaiseException(EXCEPTION_RECORD *rec) */
     .globl tt_RtlRaiseException
     .type tt_RtlRaiseException, @function
 tt_RtlRaiseException:
+    .cfi_startproc
     subl $CTX, %esp
+    .cfi_def_cfa_offset CTX + 4
     movl %eax, 0xb0(%esp)
     movl %ecx, 0xac(%esp)
     movl %esp, %eax
-    SAVE32
+    SAVE32 1
     movl CTX(%esp), %ecx;    movl %ecx, 0xb8(%esp)
     leal CTX+8(%esp), %ecx;  movl %ecx, 0xc4(%esp)     /* Esp after "ret 4" */
     movl %esp, %edx
+    .cfi_def_cfa %edx, CTX + 4
     andl $-16, %esp
     subl $8, %esp
     pushl %edx
     pushl CTX+4(%edx)
+    .cfi_escape 0x0f,0x06,0x74,0x04,0x06,0x23,0xf4,0x08   /* CFA: [ctx pushed above] + CTX + 4 */
     call tt_rtl_raise_impl32
     ud2
+    leave; ret $4
+    .cfi_endproc
 
 /* void WINAPI RtlUnwind(void *frame, void *ip, EXCEPTION_RECORD *rec, void *retval):
  * calls the handlers of the frames above 'frame' with EXCEPTION_UNWINDING, removes them from
@@ -1593,14 +1621,17 @@ tt_RtlRaiseException:
     .globl tt_RtlUnwind
     .type tt_RtlUnwind, @function
 tt_RtlUnwind:
+    .cfi_startproc
     subl $CTX, %esp
+    .cfi_def_cfa_offset CTX + 4
     movl %eax, 0xb0(%esp)
     movl %ecx, 0xac(%esp)
     movl %esp, %eax
-    SAVE32
+    SAVE32 1
     movl CTX(%esp), %ecx;    movl %ecx, 0xb8(%esp)
     leal CTX+20(%esp), %ecx; movl %ecx, 0xc4(%esp)     /* Esp after "ret 16" */
     movl %esp, %edx
+    .cfi_def_cfa %edx, CTX + 4
     andl $-16, %esp
     subl $12, %esp
     pushl %edx
@@ -1608,8 +1639,13 @@ tt_RtlUnwind:
     pushl CTX+12(%edx)
     pushl CTX+8(%edx)
     pushl CTX+4(%edx)
+    .cfi_escape 0x0f,0x06,0x74,0x10,0x06,0x23,0xf4,0x08   /* CFA: [ctx pushed above] + CTX + 4 */
     call tt_rtl_unwind_impl32
     ud2
+    leave; ret $16
+    .cfi_endproc
+    .globl tt_raise32_end
+tt_raise32_end:
 
 /* ntdll!KiUserExceptionDispatcher (i386): entered from the fault handler (by rewriting the signal frame; seh32.cpp)
  * with Windows' i386 layout: [esp+0] = EXCEPTION_RECORD *, [esp+4] = CONTEXT * (no return address). Aligns %esp
@@ -1645,6 +1681,8 @@ tt_jump_kued32:
     movl 8(%esp), %edx
     movl %edx, %esp
     jmpl *%eax
+    .globl tt_jump_kued32_end
+tt_jump_kued32_end:
 
 /* Off-signal trampoline for __fastfail (int 0x29) when a debugger is attached (i386). */
     .globl tt_fastfail_trampoline32

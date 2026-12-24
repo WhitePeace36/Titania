@@ -2750,6 +2750,64 @@ static void stub_stack_end(void (*fn)(void *))
 static void x_stub_stack_end(void) { stub_stack_end(end_sort); }
 static void x_stub_stack_end_rtl(void) { stub_stack_end(end_rtl); }
 static void x_stub_stack_end_jump(void) { stub_stack_end(end_jump); }
+static NTSTATUS (WINAPI *g_nt_continue)(CONTEXT *, BOOLEAN);
+static NTSTATUS (WINAPI *g_nt_set_ctx)(HANDLE, const CONTEXT *);
+static CONTEXT g_cont_ctx;
+static volatile int g_cont_landed;
+static int g_cont_mode;
+static void end_cont_call(void *p)
+{
+    (void)p;
+    if (g_cont_mode == 0) g_nt_continue(&g_cont_ctx, FALSE);
+    else if (g_cont_mode == 1) g_nt_set_ctx(GetCurrentThread(), &g_cont_ctx);
+    else {
+        CONTEXT dr;
+        memset(&dr, 0, sizeof dr);
+        dr.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        NTSTATUS st = g_nt_set_ctx(GetCurrentThread(), &dr);
+        CHECK(!st, "NtSetContextThread(DR) failed: %#lx", (long)st);
+        g_cont_landed = 2;
+    }
+}
+#ifdef __i386__
+static __attribute__((noinline, optimize("no-omit-frame-pointer"))) void cap_cont_ctx(void) { RtlCaptureContext(&g_cont_ctx); }
+#else
+#define cap_cont_ctx() RtlCaptureContext(&g_cont_ctx)
+#endif
+static __attribute__((noinline)) void run_cont_once(void *p)
+{
+    g_cont_landed = 0;
+    cap_cont_ctx();
+    if (!g_cont_landed) {
+        g_cont_landed = 1;
+        with_left((size_t)p, end_cont_call, NULL);
+        if (g_cont_mode < 2) CHECK(0, "did not jump (mode %d)", g_cont_mode);
+    }
+}
+static DWORD WINAPI cont_end_thread(void *p)
+{
+    struct node n = { take, NULL, 0, 0, 0 };
+    int want = g_cont_mode == 2 ? 2 : 1;
+    int r = seh_call(run_cont_once, p, &n);
+    if (r && n.code == STATUS_STACK_OVERFLOW) r = seh_call(run_cont_once, p, &n);
+    CHECK(!r && g_cont_landed == want, "%#lx bytes left, mode %d: exc %d (%#lx), landed %d", (long)(size_t)p, g_cont_mode, r, n.code, g_cont_landed);
+    return 0;
+}
+static void x_stub_stack_end_continue(void)
+{
+    size_t left;
+    g_nt_continue = GET(L"ntdll", "NtContinue");
+    g_nt_set_ctx = GET(L"ntdll", "NtSetContextThread");
+    CHECK(g_nt_continue && g_nt_set_ctx, "missing NtContinue/NtSetContextThread");
+    if (!g_nt_continue || !g_nt_set_ctx) return;
+    for (g_cont_mode = 0; g_cont_mode < 3; g_cont_mode++) {
+        for (left = 0x7F00; left < LAST_STUB_LEFT; left = NEXT_LEFT(left + (left < 0x9000 ? 0x10 : 0x40))) {
+            HANDLE t = CreateThread(NULL, 0x100000, cont_end_thread, (void *)left, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+            CHECK(!WaitForSingleObject(t, 3000), "%#lx mode %d hangs", (long)left, g_cont_mode);
+            CloseHandle(t);
+        }
+    }
+}
 /* ---- the function table of a module is found on the first look and on every later one, also once it was let go and loaded again ---- */
 static void x_builtin_tables(void)
 {
@@ -2800,7 +2858,7 @@ static const struct { const char *name; void (*fn)(void); } more[] = {
     { "stacks", x_stacks }, { "stacks_seh", x_stacks_seh }, { "stacks_timer", x_stacks_timer }, { "stacks_given_up", x_stacks_given_up }, { "stacks_kernel", x_stacks_kernel }, { "exception_list", x_exception_list }, { "acm_remove_twice", x_acm_remove_twice }, { "thread_killed", x_thread_killed }, { "kill_storm", x_kill_storm }, { "remover_killed", x_remover_killed },
     { "thread_ends", x_thread_ends }, { "main_ends", x_main_ends }, { "jump_event", x_jump_event }, { "metafile_jumps", x_metafile_jumps }, { "close_acm", x_close_acm }, { "close_acm_inside", x_close_acm_inside },
     { "close_ip", x_close_ip }, { "close_ip_inside", x_close_ip_inside }, { "close_etw", x_close_etw }, { "jump_bounded", x_jump_bounded },
-    { "kernel_stack_end", x_kernel_stack_end }, { "stub_stack_end", x_stub_stack_end }, { "builtin_tables", x_builtin_tables },
+    { "kernel_stack_end", x_kernel_stack_end }, { "stub_stack_end", x_stub_stack_end }, { "stub_stack_end_continue", x_stub_stack_end_continue }, { "builtin_tables", x_builtin_tables },
     { "etw", x_etw }, { "script", x_script }, { "metafile", x_metafile }, { "combase", x_combase }, { "mshtml", x_mshtml },
 };
 enum { NMORE = sizeof more / sizeof *more };

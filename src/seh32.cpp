@@ -358,6 +358,7 @@ static LONG call_veh(veh *head, EXCEPTION_RECORD *rec, CONTEXT *ctx, void **hand
     size_t k = 0;
     uint64_t snap_gen = 0;
     bool first_pinned = false;
+    tt_nosuspend_enter();   /* no stop between a reference and its entry: SetThreadContext may take the thread away for good */
     {
         unsigned stripe = veh_stripe_idx();
         __atomic_fetch_add(&veh_reader_stripes[stripe].n, 1u, __ATOMIC_SEQ_CST);
@@ -381,7 +382,7 @@ static LONG call_veh(veh *head, EXCEPTION_RECORD *rec, CONTEXT *ctx, void **hand
         }
         __atomic_fetch_sub(&veh_reader_stripes[stripe].n, 1u, __ATOMIC_RELEASE);
     }
-    if (!k) return 0;
+    if (!k) { tt_nosuspend_leave(); return 0; }
     EXCEPTION_POINTERS ep = { rec, ctx };
     LONG r = 0;
     void *last_fn = nullptr;
@@ -399,8 +400,9 @@ static LONG call_veh(veh *head, EXCEPTION_RECORD *rec, CONTEXT *ctx, void **hand
         veh_fn fn = snap[i].fn;
         uint64_t id = snap[i].id;
         if (i == 0) {
-            if (!first_pinned) continue;
+            if (!first_pinned) { tt_nosuspend_leave(); continue; }
         } else {
+            tt_nosuspend_enter();
             bool pinned = false;
             unsigned stripe = veh_stripe_idx();
             __atomic_fetch_add(&veh_reader_stripes[stripe].n, 1u, __ATOMIC_SEQ_CST);
@@ -418,10 +420,11 @@ static LONG call_veh(veh *head, EXCEPTION_RECORD *rec, CONTEXT *ctx, void **hand
                 }
             }
             __atomic_fetch_sub(&veh_reader_stripes[stripe].n, 1u, __ATOMIC_RELEASE);
-            if (!pinned) continue;
+            if (!pinned) { tt_nosuspend_leave(); continue; }
         }
         uintptr_t vsp = (uintptr_t)&cur;
         bool pushed = veh_calls.push(vsp, head, cur, id, av_fault_addr);
+        tt_nosuspend_leave();
         uintptr_t orig_pc = 0;
         if (fn) {
             last_fn = (void *)fn;
@@ -434,7 +437,9 @@ static LONG call_veh(veh *head, EXCEPTION_RECORD *rec, CONTEXT *ctx, void **hand
         }
         if (__builtin_expect(r == -1 && dbg_eligible && fn && veh_trace32_has_budget(exc_code, &veh_cont32_rare_n, &veh_cont32_gen_n), 0))
             trace_veh_cont32(rec, orig_pc, ctx);
+        tt_nosuspend_enter();
         veh_calls.leave(vsp, pushed, head, cur, id);
+        tt_nosuspend_leave();
     }
     if (handled_fn_out) *handled_fn_out = last_fn;
     if (snap != stack_snap) free(snap);
@@ -506,7 +511,9 @@ bool veh_call_stack::push(uintptr_t sp, veh *head, veh *v, uint64_t id, uintptr_
     if (__builtin_expect(n != 0, 0))
         unwind(sp + 1);   /* drop frames skipped by raw/compiler longjmp (e.g. __builtin_longjmp), incl. same-depth loops */
     if (n >= sizeof items / sizeof items[0]) return false;
-    items[n++] = { sp, head, v, id, fault_addr };
+    items[n] = { sp, head, v, id, fault_addr };
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);   /* the entry first (bug: a thread moved out in between dropped the old entry's reference again) */
+    n++;
     return true;
 }
 /* the call at sp returned: its frame and those above it on this stack (nested calls a jump left) come off, each dropping
@@ -805,7 +812,9 @@ static void __attribute__((noreturn)) restore_context_local(CONTEXT *sc_p, const
     if (sc.EFlags & 0x10100u) tt_restore_context32_iret(&sc);   /* TF/RF: iretl (seh.cpp) */
     tt_restore_context32(&sc);
 }
-static void __attribute__((noreturn)) restore_context(CONTEXT *c, const FLOATING_SAVE_AREA *orig_fp = nullptr, const CONTEXT *xs = nullptr, const uint8_t *ymmh_pre = nullptr)
+/* (its own function under this name: the stop handler looks for its frame, process_suspend.cpp) */
+extern void __attribute__((noreturn, noinline, noclone, visibility("hidden"))) restore_context(CONTEXT *c, const FLOATING_SAVE_AREA *orig_fp = nullptr, const CONTEXT *xs = nullptr, const uint8_t *ymmh_pre = nullptr) __asm__("tt_restore_context_cpp32");
+void restore_context(CONTEXT *c, const FLOATING_SAVE_AREA *orig_fp, const CONTEXT *xs, const uint8_t *ymmh_pre)
 {
     alignas(16) CONTEXT sc = *c;
     restore_context_local(&sc, c, orig_fp, xs, ymmh_pre);
@@ -1671,12 +1680,17 @@ extern "C" void *tt_stack_zone_return(tt_thread *t, void **addr);
 /* the runtime's code touched the zone at the end of the stack: where its return address into the program's code
  * lies (see seh.cpp) */
 static bool program_code(uintptr_t ip) { return ip && !in_host_code(ip) && (tt::with_module_by_addr_signal((void *)ip, [](tt_module *m) { return m != nullptr; }) || tt_vm_program_prot((const void *)ip) >= 0); }
-struct ret_walk { void **slot; int frames; uintptr_t after; };   /* after: the runtime's own frames count too, behind the one at this address (1: passed) */
+extern "C" const char seh32_nonret_start[] __asm__("tt_NtContinue"), seh32_nonret_end[] __asm__("tt_raise32_end");   /* seh_asm.S: NtContinue..RtlUnwind */
+struct ret_walk { void **slot; int frames; uintptr_t after; bool sig; };   /* after: the runtime's own frames count too, behind the one at this address (1: passed) */
 static _Unwind_Reason_Code ret_frame(struct _Unwind_Context *uc, void *arg)
 {
     ret_walk *w = (ret_walk *)arg;
-    uintptr_t ip = (uintptr_t)_Unwind_GetIP(uc);
+    int before = 0;
+    uintptr_t ip = (uintptr_t)_Unwind_GetIPInfo(uc, &before);
     if (!ip || ++w->frames > 8192) return _URC_END_OF_STACK;   /* (128 were too few for a compiler in a graphics driver) */
+    if (before) { if (w->sig) return _URC_END_OF_STACK; w->sig = true; }   /* an outer signal frame (KiUserExceptionDispatcher): not a returning call */
+    /* non-returning stubs (NtContinue..RtlUnwind): never arm a pending overflow on a caller slot that is not returned to */
+    if (ip - (uintptr_t)seh32_nonret_start < (uintptr_t)(seh32_nonret_end - seh32_nonret_start)) return _URC_END_OF_STACK;
     const bool own = w->after == 1 && tt_code_is_titania((void *)ip);
     if (w->after == ip) w->after = 1;
     if (own || program_code(ip) || ip == (uintptr_t)tt_pe_ret_tramp) { if (w->frames > 1) w->slot = (void **)((uintptr_t)_Unwind_GetCFA(uc) - sizeof(void *)); return _URC_END_OF_STACK; }
@@ -1692,7 +1706,7 @@ static void **program_return_slot(tt_thread *t, uintptr_t sp, uintptr_t after = 
      * jumps back here). */
     if (sigsetjmp(jb, 1) == 0) {
         tt_unwind_guard = &jb;
-        ret_walk w = { NULL, 0, after };
+        ret_walk w = { NULL, 0, after, false };
         _Unwind_Backtrace(ret_frame, &w);
         if (w.slot && (uintptr_t)w.slot >= sp && (uint8_t *)w.slot < *(uint8_t **)(t->teb + TEB_StackBase) && !((uintptr_t)w.slot & 3)
             && (program_code((uintptr_t)*w.slot) || (after && tt_code_is_titania(*w.slot)) || *w.slot == (void *)tt_pe_ret_tramp)) found = w.slot;
