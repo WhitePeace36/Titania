@@ -11,7 +11,7 @@
  *  - next (review of POOL-5; TITANIA_TEST_TP_REAP=1 holds the threads in this order): a job that finds no thread just when the pool stops to
  *    look for one, because the job before it is served, runs too, once a thread has ended.
  *  - work, wait (POOL-5, POOL-2): queued and armed at the limit of threads (RLIMIT_NPROC), they run once ONE thread has ended (wait: two, its
- *    wait thread and a worker). Bug: never.
+ *    wait thread and a worker). Bug: never. work also (review): closed pools get workers, a wait given up without a thread lets its object go.
  */
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
@@ -223,6 +223,34 @@ static int child(const char *kind)
     Sleep(LONG_WAIT);
     return 1;
 }
+static HANDLE puts_on_top;
+static void CALLBACK c_leaves(PTP_CALLBACK_INSTANCE i, void *c, PTP_WORK w) { ULONG_PTR k; (void)i; (void)c; (void)w; ActivateActCtx(puts_on_top, &k); }
+static PTP_WORK made_with(PTP_WORK_CALLBACK cb, HANDLE ctx, TP_CALLBACK_ENVIRON *env)
+{
+    ULONG_PTR k = 0;
+    if (ctx) ActivateActCtx(ctx, &k);
+    PTP_WORK w = CreateThreadpoolWork(cb, NULL, env);
+    if (ctx) DeactivateActCtx(0, k);
+    return w;
+}
+/* the process ends only where that is recorded (PLU-1): not when the worker has no room for the context of the object any more, not for NULL on top */
+static void lives(void)
+{
+    TP_CALLBACK_ENVIRON env;
+    PTP_POOL pool = one_thread(&env);
+    PTP_WORK w[] = { made_with(c_leaves, ctx_a, &env), made_with(c_leaves, NULL, &env), made_with(c_work, ctx_a, &env) };
+    printf("(a process that ends here with C0150010: ActivateActCtx(NULL) left on top)\n");
+    puts_on_top = NULL;
+    SubmitThreadpoolWork(w[0]); WaitForThreadpoolWorkCallbacks(w[0], FALSE);
+    printf("(and here: 4200 contexts left on the worker by an object made without one)\n");
+    puts_on_top = ctx_b;
+    for (int i = 0; i < 4200; i++) SubmitThreadpoolWork(w[1]);
+    WaitForThreadpoolWorkCallbacks(w[1], FALSE);
+    SubmitThreadpoolWork(w[2]); WaitForThreadpoolWorkCallbacks(w[2], FALSE);
+    CHECK(ARRIVES(inside), "no callback");
+    for (int i = 0; i < 3; i++) CloseThreadpoolWork(w[i]);
+    CloseThreadpool(pool);
+}
 static void test_contexts(const char *exe)
 {
     ctx_a = new_context("a"); ctx_b = new_context("b");
@@ -243,6 +271,7 @@ static void test_contexts(const char *exe)
         if (code == STILL_ACTIVE) TerminateProcess(pi.hProcess, 1);
         CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
     }
+    lives();
 }
 
 /* ---- work, wait ---- */
@@ -251,9 +280,53 @@ static HANDLE t[MOST];
 static int n;
 static DWORD WINAPI blocks(void *c) { WaitForSingleObject(c, INFINITE); return 0; }
 static DWORD WINAPI item(void *c) { SetEvent(c); return 0; }
+/* the threads of the process that Linux knows by this name */
+static int named(const char *name, int *all)
+{
+    WIN32_FIND_DATAA d; char path[MAX_PATH + 40], got[16]; DWORD k; int with = 0;
+    HANDLE f = FindFirstFileA("Z:\\proc\\self\\task\\*", &d);
+    *all = 0;
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    do {
+        if (d.cFileName[0] == '.') continue;
+        snprintf(path, sizeof path, "Z:\\proc\\self\\task\\%s\\comm", d.cFileName);
+        HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        memset(got, 0, sizeof got);
+        if (ReadFile(h, got, sizeof got - 1, &k, NULL) && k) { ++*all; with += !strncmp(got, name, strlen(name)); }
+        CloseHandle(h);
+    } while (FindNextFileA(f, &d));
+    FindClose(f);
+    return with;
+}
 static void CALLBACK fires(void *c, BOOLEAN f) { (void)f; SetEvent(c); }
 static void CALLBACK w_fires(PTP_CALLBACK_INSTANCE i, void *c, PTP_WAIT w, TP_WAIT_RESULT r) { (void)i; (void)w; (void)r; SetEvent(c); }
 static HANDLE last;   /* lets the thread made last end */
+static void CALLBACK says_work(PTP_CALLBACK_INSTANCE i, void *c, PTP_WORK w) { (void)i; (void)w; SetEvent(c); }
+static PTP_POOL one_thread_later(TP_CALLBACK_ENVIRON *env)   /* (no minimum: at the limit of threads that would fail) */
+{
+    PTP_POOL p = CreateThreadpool(NULL);
+    SetThreadpoolThreadMaximum(p, 1);
+    InitializeThreadpoolEnvironment(env);
+    SetThreadpoolCallbackPool(env, p);
+    return p;
+}
+static volatile LONG meet;
+static void CALLBACK meets(PTP_CALLBACK_INSTANCE i, void *c, PTP_WORK w) { (void)i; (void)w; if (!InterlockedDecrement(&meet)) SetEvent(c); WaitForSingleObject(c, 2 * LONG_WAIT); }
+/* PLU-3: more callbacks than a submit starts workers for (max(4, processors)), in a pool that is closed */
+static void all_wait_for_each_other(void)
+{
+    HANDLE met = CreateEventW(NULL, TRUE, FALSE, NULL);
+    TP_CALLBACK_ENVIRON env;
+    PTP_POOL p = CreateThreadpool(NULL);
+    InitializeThreadpoolEnvironment(&env); SetThreadpoolCallbackPool(&env, p);
+    PTP_WORK w = CreateThreadpoolWork(meets, met, &env);
+    const LONG many = meet = max(4, (LONG)GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)) + 4;
+    for (LONG i = 0; i < many; i++) SubmitThreadpoolWork(w);
+    CloseThreadpool(p);
+    CHECK(ARRIVES(met), "%ld callbacks of a closed pool that wait for each other: %ld never start", many, meet);
+    WaitForThreadpoolWorkCallbacks(w, FALSE); CloseThreadpoolWork(w);
+}
 static void to_the_limit(HANDLE all)
 {
     while (n < MOST && (t[n] = CreateThread(NULL, 0x10000, blocks, n < 2 ? last : all, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL))) n++;
@@ -282,8 +355,35 @@ static void test_limit(int waits)
         CHECK(WaitForSingleObject(done[1], 0) == WAIT_TIMEOUT && UnregisterWaitEx(r, INVALID_HANDLE_VALUE), "%lu", GetLastError());
         for (int i = 0; i < 2; i++) CloseThreadpoolWait(w[i]);
     }
+    else {
+        int threads, clocks = named("tt-kuser", &threads);
+        CHECK(threads > n / 2 && clocks == 1, "%d of %d threads have the name of the one that keeps the clocks: a worker, too (PLU-4)", clocks, threads);
+        /* PLU-3: closed pools, still at the limit: a work object, and a simple callback, which nothing but the queue knows */
+        PTP_POOL p[2]; TP_CALLBACK_ENVIRON env[2];
+        for (int i = 0; i < 2; i++) p[i] = one_thread_later(&env[i]);
+        PTP_WORK k = CreateThreadpoolWork(says_work, done[1], &env[0]);
+        SubmitThreadpoolWork(k);
+        CHECK(TrySubmitThreadpoolCallback(says, done[2], &env[1]), "%lu", GetLastError());
+        for (int i = 0; i < 2; i++) CloseThreadpool(p[i]);
+        /* PLU-2: a wait that is given up before its thread could be made */
+        HANDLE named = CreateEventA(NULL, TRUE, FALSE, "q1440.pool_timers.given_up"), left;
+        w[0] = CreateThreadpoolWait(w_fires, done[0], NULL);
+        SetThreadpoolWait(w[0], named, NULL);
+        SetThreadpoolWait(w[0], NULL, NULL);
+        CloseHandle(named);
+        more = CreateThread(NULL, 0x10000, blocks, all, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+        CHECK(!more, "the limit was not reached");
+        SetEvent(all); SetEvent(last);
+        CHECK(ARRIVES(done[1]), "a work object of a pool closed at the limit of threads: never runs");
+        CHECK(ARRIVES(done[2]), "a simple callback of a pool closed at the limit of threads: never runs");
+        const ULONGLONG until = GetTickCount64() + LONG_WAIT;
+        while ((left = OpenEventA(SYNCHRONIZE, FALSE, "q1440.pool_timers.given_up")) && GetTickCount64() < until) { CloseHandle(left); Sleep(2); }
+        CHECK(!left, "a wait given up at the limit of threads keeps its event");
+        CloseThreadpoolWork(k); CloseThreadpoolWait(w[0]);
+    }
     SetEvent(all); SetEvent(last);
     for (int i = 0; i < n; i++) { ARRIVES(t[i]); SetEvent(last); CloseHandle(t[i]); }
+    if (!waits) all_wait_for_each_other();
 }
 
 static TP_CALLBACK_ENVIRON one_env[2];

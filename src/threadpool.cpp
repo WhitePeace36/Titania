@@ -12,10 +12,13 @@
 #include "titania.h"
 #include "nt_due.h"
 #include "nt_io.h"
+#include "util/fd_io.h"
 #include "util/io_threads.h"
 #include "util/random.h"
 #include "util/rwlock.h"
 #include "util/stack_sizes.h"
+#include <fcntl.h>
+#include <sys/prctl.h>
 #include <sys/sysinfo.h>
 #include <errno.h>
 #include <time.h>
@@ -189,6 +192,7 @@ struct tp_pool {
     DWORD max = 512, min = 0;    /* Windows' defaults for a new pool */
     int64_t grown_ns = 0;        /* when the injector last added a worker */
     bool closed = false, is_default = false;
+    bool kept = false;   /* closed with simple callbacks queued, which hold no reference: the program's is given back by a worker once they have run */
     SIZE_T stack_reserve = 0, stack_commit = 0;   /* SetThreadpoolStackInformation; from the program image at first */
 };
 
@@ -435,11 +439,12 @@ __attribute__((cold)) void run_env(item_owner *o, instance *in, void *arg)
     in->finalization_ctx = o->ctx;
     in->at_end = true;
     void *const ctx = o->actctx;
-    const bool made = o->actctx_made;
     const int depth = ctx ? tt_actctx_enter(ctx) : -1;
+    const bool made = o->actctx_made && tt_actctx_active() == ctx;   /* (no: the thread has no room for one more) */
     o->run_bare(o, in, arg);   /* (o may be gone) */
-    /* the callback left another one active on top of it: the process ends (sweep423 left.*.made_while_A) */
-    if (made && tt_actctx_active() != ctx) raise_status((NTSTATUS)0xC0150010 /* STATUS_SXS_INVALID_DEACTIVATION */);
+    /* the callback left another one active on top of it: the process ends (sweep423 left.*.made_while_A; ActivateActCtx(NULL): not recorded) */
+    void *const top = made ? tt_actctx_active() : nullptr;
+    if (top && top != ctx) raise_status((NTSTATUS)0xC0150010 /* STATUS_SXS_INVALID_DEACTIVATION */);
     if (depth >= 0) tt_actctx_leave(depth);
 }
 
@@ -596,7 +601,9 @@ DWORD WINAPI worker_main(void *arg)
             if (!woken && p->jobs.empty() && (DWORD)p->workers > keep) leave = true;
         }
         if (leave) {
-            p->workers--; pthread_mutex_unlock(&p->lock); pool_unref(p);
+            const int refs = p->kept && p->jobs.empty() ? 2 : 1;
+            if (refs == 2) p->kept = false;
+            p->workers--; pthread_mutex_unlock(&p->lock); pool_unref(p, refs);
             if (self != &local) delete self;
             return 0;
         }
@@ -694,7 +701,7 @@ bool inject_round(void)
             unlock_and_wake(p, wk, nwk);
             continue;
         }
-        if (p->jobs.empty() || p->closed || (DWORD)p->workers >= p->max) {
+        if (p->jobs.empty() || (DWORD)p->workers >= p->max) {   /* (a closed one with jobs is alive: their objects, or kept) */
             pthread_mutex_unlock(&p->lock);
             continue;
         }
@@ -1189,11 +1196,11 @@ uint64_t wait_seq;                /* wq_lock: arm ids (a fired snapshot entry is
 typedef BOOL (WINAPI *DupHandle_fn)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD);
 typedef DWORD (WINAPI *WaitOne_fn)(HANDLE, DWORD);
 
-/* a waiter with waits whose thread could not be made: marked started, for waiter_start */
+/* a waiter with waits, or with handles of waits given up meanwhile, whose thread could not be made: marked started, for waiter_start */
 waiter *waiter_unstarted(void)
 {
     tt::ScopedLock l(wq_lock);
-    if (waiters) for (waiter *t : *waiters) if (!t->started && t->n) { t->started = true; return t; }
+    if (waiters) for (waiter *t : *waiters) if (!t->started && (t->n || !t->stale.empty())) { t->started = true; return t; }
     return nullptr;
 }
 /* off its waiter's list (wq_lock held). -> the waiter, when its wait may still take a signal of the object: for waiter_fence_locked */
@@ -1505,8 +1512,17 @@ void tt_tp_tick(void)
     int64_t now = pool_now_ns();
     if (now - __atomic_load_n(&last, __ATOMIC_RELAXED) < INJECT_NS / 2) return;
     __atomic_store_n(&last, now, __ATOMIC_RELAXED);
-    tt::ScopedLock l(pools_lock);
-    if (!inject_round()) { tp_test_hold(100); __atomic_store_n(&tt_tp_starved, false, __ATOMIC_RELEASE); }
+    /* a thread takes over the name of the one that starts it: the program's meanwhile, as the others have (PLU-4: tt-kuser) */
+    char own[16], name[16] = {};
+    prctl(PR_GET_NAME, own, 0, 0, 0);
+    int fd = open("/proc/self/comm", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) { ssize_t k = tt_read_some_fd(fd, name, sizeof name - 1); close(fd); if (k > 0 && name[k - 1] == '\n') name[k - 1] = 0; }
+    if (name[0]) prctl(PR_SET_NAME, name, 0, 0, 0);
+    {
+        tt::ScopedLock l(pools_lock);
+        if (!inject_round()) { tp_test_hold(100); __atomic_store_n(&tt_tp_starved, false, __ATOMIC_RELEASE); }
+    }
+    prctl(PR_SET_NAME, own, 0, 0, 0);
 }
 
 WINAPI DWORD tt_tp_worker_main(void *arg) { return worker_main(arg); }
@@ -2273,9 +2289,11 @@ static WINAPI void tt_CloseThreadpool(tp_pool *p)
     pthread_mutex_lock(&p->lock);
     if (p->closed) { pthread_mutex_unlock(&p->lock); return; }
     p->closed = true;
+    for (const job &j : p->jobs) if (j.owner == &simple_owner) { p->kept = true; break; }
+    const bool kept = p->kept;
     wake_all_idle_locked(p);
     pthread_mutex_unlock(&p->lock);
-    pool_unref(p);
+    if (!kept) pool_unref(p);
 }
 /* as Windows: a maximum of 0 is 1; the minimum follows a lower maximum (busy workers above it leave when done) */
 static WINAPI void tt_SetThreadpoolThreadMaximum(tp_pool *p, DWORD n)
