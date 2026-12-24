@@ -3850,6 +3850,9 @@ void tt_thread_end_self(tt_thread *t)
 /* t: the calling thread */
 void tt_thread_finished(tt_thread *t)
 {
+    /* before its code is published: ExitProcess that stops waiting for it from here on keeps that code (tt_thread_terminated_at_exit;
+     * bug: it published the code of the process behind it) */
+    if (!tt_thread_end_of(t)->exit_ft) tt_thread_end_self(t);
     tt_proclist_thread_remove((DWORD)t->tid, t->exit_code);
     cancel_wait(t);
     abandon_mutexes(t);
@@ -3857,7 +3860,6 @@ void tt_thread_finished(tt_thread *t)
     extern void tt_heap_thread_end(void);   /* kernel32_heap.cpp */
     tt_heap_thread_end();
     tt_apc_drain_free(t);
-    if (!tt_thread_end_of(t)->exit_ft) tt_thread_end_self(t);
     tt_object *o = t->handle_obj;
     if (!o) {
         __atomic_store_n(&t->finished, 1, __ATOMIC_SEQ_CST);

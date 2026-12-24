@@ -838,6 +838,20 @@ DWORD tt_file_xattr_access_check(const char *upath, bool is_dir, DWORD desired, 
     if (!e && granted_out) *granted_out = g;
     return e;
 }
+/* May the image file be started or loaded (desired)? ERROR_ACCESS_DENIED only if an access list that a program set on this very file
+ * says no: a file without a descriptor, on a file system that keeps none or with what it inherited is not refused here (PCR-1) */
+DWORD tt_file_own_dacl_denies(const char *upath, DWORD desired)
+{
+    const DWORD e = tt_file_xattr_access_check(upath, false, desired, nullptr);
+    if (!e) return 0;
+    stored_t st = stored_sd(-1, upath);
+    sd_view v;
+    if (st.sd.empty() || !view_sd((const SD_ *)st.sd.data(), st.sd.size(), v) || !(v.ctrl & 4) || !v.part[3]) return 0;
+    const ACL_ *a = (const ACL_ *)v.part[3]; const BYTE *p = (const BYTE *)(a + 1);
+    if (!a->AceCount && !st.dyn) return e;   /* set, and nobody is in it */
+    for (WORD i = 0; i < a->AceCount; i++, p += tt_rd16_le(p + 2)) if (!(p[1] & 0x10 /* INHERITED_ACE */)) return e;
+    return 0;
+}
 /* a Windows path's file: the Unix path, or the error */
 static DWORD file_path(const char *path, char **u, int *is_dir = nullptr)
 {

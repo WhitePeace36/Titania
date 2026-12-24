@@ -12,6 +12,7 @@
 #include "util/rwlock.h"
 #include "console_session.h"
 #include "util/filetime.h"
+#include "util/handle_rights.h"
 #include "util/host_move.h"
 #include "util/com_alloc.h"
 #include "util/service_profile.h"
@@ -3509,16 +3510,18 @@ static DWORD tt_vm_write_impl(HANDLE p, void *addr, const void *buf, SIZE_T n, S
     pid_t pid = 0; int pidfd = -1;
     NTSTATUS st = tt_vm_target_nt(p, unprotect ? (0x20 | 0x8) /* PROCESS_VM_WRITE | PROCESS_VM_OPERATION */ : 0x20, &pid);
     if (st) {
-        /* Win 10.0.26100 kernelbase!WriteProcessMemory calls NtProtectVirtualMemory first (requiring PROCESS_VM_OPERATION):
-         * STATUS_ACCESS_DENIED there maps to STATUS_ACCESS_VIOLATION (ERROR_NOACCESS), whereas PROCESS_VM_OPERATION without
-         * PROCESS_VM_WRITE reaches NtWriteVirtualMemory and fails with STATUS_ACCESS_DENIED (ERROR_ACCESS_DENIED). */
-        if (unprotect && st == (NTSTATUS)0xC0000022 && p != (HANDLE)(LONG_PTR)-1) {
-            DWORD granted = tt_handle_access(p);
-            tt::Ref po = tt::handle(p, TT_OBJ_PROCESS);
-            vm_region rg;
-            bool self_writable = po && tt_process_is_self(po.get()) &&
-                                 (!n || (query_region(0, (uintptr_t)addr, rg) && writable_prot(rg.state, rg.protect)));
-            if (!self_writable && (!granted || !(granted & 0x8 /* PROCESS_VM_OPERATION */))) st = (NTSTATUS)0xC0000005;
+        /* Recorded on Windows 11 26100 (sweep427, q1440.write): kernelbase asks for the page first. Without a right to query it is
+         * ERROR_ACCESS_DENIED. With one, but no VM right, a page that would not be written with all rights either is ERROR_NOACCESS,
+         * a writable or executable one ERROR_ACCESS_DENIED, with the count 0 for the writable. A right to query and one VM right
+         * other than PROCESS_VM_OPERATION are not recorded: ERROR_NOACCESS as before (tests/process.c). */
+        const DWORD granted = tt_handle_access(p);
+        if (unprotect && st == (NTSTATUS)0xC0000022 && (granted & 0x1400) && !(granted & 0x8 /* PROCESS_VM_OPERATION */)) {
+            const bool no_vm = !(granted & 0x30 /* PROCESS_VM_READ | PROCESS_VM_WRITE */);
+            vm_region rg = {};
+            if (!tt_vm_target_nt(p, 0, &pid)) query_region(pid, (uintptr_t)addr, rg);
+            const bool writable = writable_prot(rg.state, rg.protect) || (!pid && !n);
+            if (!(writable ? !pid || no_vm : no_vm && (rg.protect & 0x30 /* PAGE_EXECUTE, PAGE_EXECUTE_READ */))) st = (NTSTATUS)0xC0000005;
+            else if (writable && pid && done) *done = 0;
         }
         if (nt_out) *nt_out = st;
         return tt_ntstatus_to_dos_error(st);
@@ -4264,6 +4267,7 @@ static WINAPI BOOL tt_IsWow64Process2(HANDLE p, USHORT *proc_machine, USHORT *na
     extern int tt_process_is_32bit(HANDLE h);
     int r = tt_process_is_32bit(p);
     if (r < 0) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
+    if (!tt_rights_any(tt_handle_access(p), 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_nt_error((NTSTATUS)0xC0000022); return FALSE; }
     if (!proc_machine) { ULONG_PTR info[2] = { 1, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return FALSE; }
     *proc_machine = r ? 0x014C /* IMAGE_FILE_MACHINE_I386 */ : 0 /* not a WOW64 process */;
     if (native_machine) *native_machine = 0x8664;
@@ -6351,24 +6355,18 @@ static WINAPI BOOL tt_GetBinaryTypeW(const WCHAR *name, DWORD *type)
     int64_t size = 0;
     gs(h, &size);
     /* what the image section would report */
-    enum { IMG_OK32, IMG_OK64, IMG_DLL, IMG_WIN16, IMG_NE_OS2, IMG_DOS, IMG_NOT_MZ, IMG_EMPTY, IMG_OTHER } kind = IMG_NOT_MZ;
+    enum { IMG_OK32, IMG_OK64, IMG_WIN16, IMG_DOS, IMG_NOT_MZ, IMG_BAD } kind = IMG_NOT_MZ;   /* (recorded, sweep419 q1440.kinds) */
     BYTE mz[64];
-    if (!size) kind = IMG_EMPTY;
-    else if (size >= 64 && gbt_read(h, 0, mz, 64) && mz[0] == 'M' && mz[1] == 'Z') {
+    if (!size) kind = IMG_BAD;
+    else if (size >= 2 && gbt_read(h, 0, mz, size < 64 ? (DWORD)size : 64) && mz[0] == 'M' && mz[1] == 'Z') kind = IMG_DOS;
+    if (kind == IMG_DOS && size >= 64) {
         uint32_t lfanew = mz[0x3c] | mz[0x3d] << 8 | mz[0x3e] << 16 | (uint32_t)mz[0x3f] << 24;
         BYTE nh[0x60];
-        kind = IMG_DOS;
         if (lfanew >= 0x40 && (uint64_t)lfanew + sizeof nh <= (uint64_t)size && gbt_read(h, lfanew, nh, sizeof nh)) {
             if (!memcmp(nh, "PE\0\0", 4)) {
-                uint16_t machine = nh[4] | nh[5] << 8, chars = nh[22] | nh[23] << 8, magic = nh[24] | nh[25] << 8;
-                if (chars & 0x2000 /* IMAGE_FILE_DLL */) kind = IMG_DLL;
-                else if (machine == 0x14c || machine == 0x1c4) kind = IMG_OK32;            /* i386, ARMNT */
-                else if (machine == 0x8664 || machine == 0xaa64) kind = IMG_OK64;          /* AMD64, ARM64 */
-                else if (magic == 0x10b) kind = IMG_OK32;                                   /* STATUS_INVALID_IMAGE_WIN_32 */
-                else if (magic == 0x20b) kind = IMG_OK64;                                   /* STATUS_INVALID_IMAGE_WIN_64 */
-                else kind = IMG_OTHER;
-            } else if (nh[0] == 'N' && nh[1] == 'E') kind = nh[0x36] == 1 ? IMG_NE_OS2 : IMG_WIN16;   /* ne_exetyp 1: OS/2 */
-            else if (nh[0] == 'L' && (nh[1] == 'E' || nh[1] == 'X')) kind = IMG_OTHER;
+                const uint16_t machine = nh[4] | nh[5] << 8, chars = nh[22] | nh[23] << 8;
+                if (machine) kind = (chars & 0x2002) != 2 /* a DLL, or not IMAGE_FILE_EXECUTABLE_IMAGE */ ? IMG_BAD : machine == 0x14c ? IMG_OK32 : machine == 0x8664 ? IMG_OK64 : IMG_BAD;
+            } else if (nh[0] == 'N' && nh[1] == 'E' && nh[0x36] > 1) kind = IMG_WIN16;   /* ne_exetyp 0 (none) and 1 (OS/2): as for DOS */
         }
     }
     cl(h);
@@ -6376,18 +6374,16 @@ static WINAPI BOOL tt_GetBinaryTypeW(const WCHAR *name, DWORD *type)
     case IMG_OK32: *type = SCS_32BIT_BINARY; return TRUE;
     case IMG_OK64: *type = SCS_64BIT_BINARY; return TRUE;
     case IMG_WIN16: *type = SCS_WOW_BINARY; return TRUE;
-    case IMG_NE_OS2: *type = SCS_OS216_BINARY; return TRUE;
     case IMG_DOS: *type = SCS_DOS_BINARY; return TRUE;
     case IMG_NOT_MZ: {
         const WCHAR *dot = nullptr;
         for (const WCHAR *p = name; *p; p++) if (*p == '.') dot = p; else if (*p == '\\' || *p == '/') dot = nullptr;
         auto is = [&](const char *ext) { if (!dot) return false; for (int i = 0; i < 4; i++) if (tt_downcase16_hot(dot[i]) != (WCHAR)(unsigned char)ext[i]) return false; return !dot[4]; };
-        if (is(".com")) { *type = SCS_DOS_BINARY; return TRUE; }
+        if (is(".com") || is(".exe")) { *type = SCS_DOS_BINARY; return TRUE; }
         if (is(".pif")) { *type = SCS_PIF_BINARY; return TRUE; }
         tt_set_last_error(193 /* ERROR_BAD_EXE_FORMAT */);
         return FALSE;
     }
-    case IMG_EMPTY: tt_set_last_error(1006 /* ERROR_FILE_INVALID: STATUS_MAPPED_FILE_SIZE_ZERO */); return FALSE;
     default: tt_set_last_error(193 /* ERROR_BAD_EXE_FORMAT */); return FALSE;
     }
 }

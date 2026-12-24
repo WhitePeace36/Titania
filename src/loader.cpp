@@ -6293,6 +6293,17 @@ bool tt_loader::wow64_system_dll(const char *name)
     free(up);
     return r;
 }
+/* A native image for Windows 8.1 or newer without a load configuration: Windows 11 26100 ends such a program with C000007B and refuses
+ * such a DLL with 193 (recorded: sweep329 q1440.subsys.no_load_configuration, sweep428 q1440.loadcfg; .NET programs start). Not
+ * Titania's own files, which have none, nor DLLs without code of their own (not recorded: they only name others) */
+static bool lacks_load_config(tt_module *m)
+{
+    const auto &nt = *nt_headers(m->base); const auto &oh = nt.OptionalHeader;
+    if (oh.MajorSubsystemVersion * 256 + oh.MinorSubsystemVersion < 0x603 || !oh.AddressOfEntryPoint || oh.NumberOfRvaAndSizes <= 10 ||
+        nt.FileHeader.TimeDateStamp == TT_BUILTIN_TIMESTAMP) return false;
+    const IMAGE_DATA_DIRECTORY &config = oh.DataDirectory[10 /* IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG */];   /* (pe_dir gives no size without an address) */
+    return !config.VirtualAddress && !config.Size && !pe_dir(m->base, 14)->VirtualAddress;
+}
 
 tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked, bool dependency)
 {
@@ -6543,7 +6554,11 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
             tt_log("%s: Microsoft's 64-bit XAudio2 2.0-2.7 needs program memory below 8 TB, which this process does not have "
                    "(TITANIA_VM_LAYOUT=legacy, an RLIMIT_AS limit or the kernel's legacy layout): it may crash\n", name);
         }
-        if (loader_lock_depth() == 1) {
+        /* a DLL that LoadLibrary names by its path: read and execute (recorded, sweep428 q1440.rights; other ways are not) */
+        const DWORD denied = direct_by_path && !dependency && !sxs_redirect && !no_resolve && !stands_for
+                             ? tt_file_own_dacl_denies(path, 0x100021 /* FILE_READ_DATA | FILE_EXECUTE | SYNCHRONIZE */) : 0;
+        if (denied) *err = denied;
+        else if (loader_lock_depth() == 1) {
             tt_module *mine = map_pe_unlocked(path, err);
             m = by_path ? NULL : find_live_module_by_name_locked(name, from_apiset);   /* another thread was first: its module */
             if (!m) m = from_file();
@@ -6632,6 +6647,10 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
             /* a subsystem newer than Windows 10 (not for DONT_RESOLVE_DLL_REFERENCES, as on Windows) */
             if (!no_resolve && nth->OptionalHeader.MajorSubsystemVersion > 10) {
                 LOAD_LOG("%s: subsystem version %u is newer than this Windows\n", m->name, nth->OptionalHeader.MajorSubsystemVersion);
+                pre = 193;
+            }
+            if (!m->exe_as_library && !dependency && !loading_exe_imports && lacks_load_config(m)) {
+                LOAD_LOG("%s: subsystem version 6.3 or newer and no load configuration\n", m->name);
                 pre = 193;
             }
             if (pre) ierr = pre;
@@ -9916,7 +9935,8 @@ tt_module *tt_load_exe(const char *unix_path)
     loading_exe_imports = true;
     defer_exe_iat_out = tt_spawn_main_is_suspended() ? &local_deferred : nullptr;
     DWORD ierr = ERROR_MOD_NOT_FOUND;
-    bool ok = tls_dir_ok(m->base, m->size, pe_dir(m->base, DIR_TLS)) && resolve_imports(m, &ierr);
+    if (lacks_load_config(m)) ierr = 193;
+    bool ok = ierr != 193 && tls_dir_ok(m->base, m->size, pe_dir(m->base, DIR_TLS)) && resolve_imports(m, &ierr);
     defer_exe_iat_out = nullptr;
     loading_exe_imports = false;
     scan_clear();

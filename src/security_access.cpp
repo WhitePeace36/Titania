@@ -1164,9 +1164,12 @@ void tt_spawn_token_leave(void *saved, void *held)
 
 static WINAPI BOOL tt_CreateProcessAsUserW(HANDLE tok, const WCHAR *app, WCHAR *cmd, void *pa, void *ta, BOOL inh, DWORD flags, void *env, const WCHAR *dir, void *si, void *pi)
 { return create_process_token(tok, app, cmd, pa, ta, inh, flags, env, dir, si, pi); }
+bool tt_ansi_cmdline_refused(const char *cmdline, const WCHAR *c);   /* spawn.cpp */
 static WINAPI BOOL tt_CreateProcessAsUserA(HANDLE tok, const char *app, char *cmd, void *pa, void *ta, BOOL inh, DWORD flags, void *env, const char *dir, void *si, void *pi)
 {   /* STARTUPINFOA and the environment block as CreateProcessA (spawn.cpp) passes them */
-    WCHAR *a = app ? tt_acp2w(app, -1) : NULL, *c = cmd ? tt_acp2w(cmd, -1) : NULL, *d = dir ? tt_acp2w(dir, -1) : NULL;
+    WCHAR *c = cmd ? tt_acp2w(cmd, -1) : NULL;
+    if (tt_ansi_cmdline_refused(cmd, c)) { free(c); return FALSE; }
+    WCHAR *a = app ? tt_acp2w(app, -1) : NULL, *d = dir ? tt_acp2w(dir, -1) : NULL;
     BOOL r = create_process_token(tok, a, c, pa, ta, inh, flags, env, d, si, pi);
     free(a); free(c); free(d);
     return r;

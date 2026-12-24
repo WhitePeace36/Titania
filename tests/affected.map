@@ -11164,3 +11164,18 @@ src/wgi.cpp                    ^test_cancel_stop_1440 hooks\b
 src/cxa_guard.cpp              ^test_once_locks_1440\b
 tests/test_once_locks_1440.c   ^test_once_locks_1440\b
 tests/test_once_locks_dll.c    ^test_once_locks_1440 (dcomp|again|left)\b
+src/spawn.cpp           ^test_processes_2_1440\b
+src/proclist.cpp        ^test_processes_2_1440 poll\b
+src/security_objects.cpp ^test_processes_2_1440 rights\b
+src/security_access.cpp ^test_processes_2_1440 lists\b
+src/share.cpp           ^test_processes_2_1440 busy\b
+src/loader*.cpp         ^test_processes_2_1440\b
+src/kernel32_ext.cpp    ^test_processes_2_1440 (ask|kinds)\b
+src/process_thread.cpp  ^test_processes_2_1440 ask\b
+src/ntdll.cpp           ^test_processes_2_1440 poll\b
+src/kernel32_vm.cpp     ^test_processes_2_1440 (ask|quiet)\b
+src/cmd_exe.cpp         ^test_processes_2_1440 kinds\b
+src/shell_ext.cpp       ^test_processes_2_1440 (rights|busy|kinds)\b
+src/sync.cpp            ^test_p7p_packaging_prefix_1440\b
+tests/processes_2.sh    ^test_processes_2_1440 (search|quiet)\b
+tests/test_processes_2_1440.c ^test_processes_2_1440\b

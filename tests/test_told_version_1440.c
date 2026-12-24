@@ -313,8 +313,11 @@ static void start(const char *name, char *cmd)
     if (code) { printf("FAIL %s: exit code %lu\n", name, code); fails++; }
     fflush(stdout);
 }
+/* a program for Windows 8.1 or newer has a load configuration, or it does not start (q1440.subsys.no_load_configuration, sweep329) */
+static const IMAGE_LOAD_CONFIG_DIRECTORY load_config = { .Size = sizeof load_config };
 static void run_case(int i, const char *self)
 {
+    const IMAGE_DATA_DIRECTORY config = { (DWORD)((const BYTE *)&load_config - (const BYTE *)GetModuleHandleA(NULL)), sizeof load_config };
     char exe[MAX_PATH], manifest[MAX_PATH], context[MAX_PATH], cmd[4 * MAX_PATH];
     snprintf(exe, sizeof exe, "%s\\t%d.exe", dir, i);
     snprintf(manifest, sizeof manifest, "%s\\t%d.exe.manifest", dir, i);
@@ -326,7 +329,8 @@ static void run_case(int i, const char *self)
           !fseek(f, nt + (LONG)offsetof(IMAGE_NT_HEADERS, OptionalHeader.MajorOperatingSystemVersion), SEEK_SET) &&
           fwrite(&cases[i].os_major, 2, 1, f) == 1 && fwrite(&cases[i].os_minor, 2, 1, f) == 1);
     CHECK(!cases[i].sub_major || (!fseek(f, nt + (LONG)offsetof(IMAGE_NT_HEADERS, OptionalHeader.MajorSubsystemVersion), SEEK_SET) &&
-                                  fwrite(&cases[i].sub_major, 2, 1, f) == 1 && fwrite(&cases[i].sub_minor, 2, 1, f) == 1));
+                                  fwrite(&cases[i].sub_major, 2, 1, f) == 1 && fwrite(&cases[i].sub_minor, 2, 1, f) == 1 &&
+                                  !fseek(f, nt + (LONG)offsetof(IMAGE_NT_HEADERS, OptionalHeader.DataDirectory[10]), SEEK_SET) && fwrite(&config, sizeof config, 1, f) == 1));
     if (f) fclose(f);
     if (cases[i].manifest) write_manifest(manifest, cases[i].manifest);
     if (cases[i].context) write_manifest(context, cases[i].context);

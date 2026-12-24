@@ -6425,9 +6425,9 @@ static NTSTATUS_ sysinfo_handles(bool ext, void *buf, ULONG len, ULONG *ret)
     std::vector<source> others;
     size_t count = (size_t)tt_handle_enum(NULL, 0, false);
     const uint64_t until = tt_monotonic_100ns() + 20000000;   /* 2 s for those that are starting, together */
-    for (DWORD pid : tt_visible_pids()) {
-        source s = { pid, 0, {} }; DWORD open;
-        if (pid == (DWORD)tt_self_pid() || !tt_process_handle_table(pid, &s.start, &s.t, &open, until)) continue;
+    for (const tt_procinfo &p : tt_visible_processes()) {
+        source s = { p.pid, 0, {} }; DWORD open;
+        if (p.pid == (DWORD)tt_self_pid() || !tt_listed_handle_table(p, &s.start, &s.t, &open, until)) continue;
         others.push_back(s); count += open;
     }
     ULONG total;

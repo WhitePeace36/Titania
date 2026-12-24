@@ -2339,7 +2339,7 @@ int run_simple(ws text, IO io, int &el_policy)
     HANDLE p = spawn(W(path), text, io, &err_code);
     if (!p) {
         if (con_out_is_console) set_con_mode(con_out_handle, con_out_orig_mode | CMD_CON_OUT_MODE);
-        if (err_code == 193) { fail(io, u"This version of " + prog + u" is not compatible with the version of Windows you're running.\n"); return 216; }
+        if (err_code == 193 || err_code == 216 /* ERROR_EXE_MACHINE_TYPE_MISMATCH */) { fail(io, u"This version of " + prog + u" is not compatible with the version of Windows you're running.\n"); return 216; }
         fail(io, u"The system cannot execute the specified program.\n");
         return 1;
     }
