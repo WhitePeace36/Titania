@@ -15,6 +15,7 @@
   mode N MODE                      permissions of its node
   replug NODE KIND PID             unplug and plug while the process PID stands still: it finds both at once
   rehid N KIND PID                 the same for a hidpad
+  nodes N                          N event nodes that are no controllers, one every 40 ms, each with three changes of its mode as udev makes them
   uevent SUBSYSTEM                 a kernel event of that subsystem (needs a user and network namespace of its own)
   instances N                      how many inotify instances the user of this namespace may have
   quit
@@ -132,6 +133,11 @@ def frozen(pid, change):
     os.kill(pid, signal.SIGCONT)
 def replug(node, kind): pads.pop(node).unplug(); pads[node] = Pad(node, kind)
 def rehid(n, kind): hidpads.pop(n).unplug(); hidpads[n] = HidPad(n, kind)
+def nodes(n):
+    for i in range(n):
+        write(f"{d}/input/event{20 + i}", "")
+        for mode in (0o600, 0o640, 0o660): time.sleep(0.01); os.chmod(f"{d}/input/event{20 + i}", mode)
+        time.sleep(0.01)
 def uevent(subsystem):
     msg = f"add@/test\0ACTION=add\0DEVPATH=/test\0SUBSYSTEM={subsystem}\0".encode()
     with socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, 15) as s: s.sendto(struct.pack("IHHII", 16 + len(msg), 16, 1, 0, 0) + msg, (0, 0))
@@ -168,6 +174,7 @@ while time.time() < end:
     elif a[0] == "replug": frozen(int(a[3]), lambda: replug(a[1], a[2]))
     elif a[0] == "rehid": frozen(int(a[3]), lambda: rehid(a[1], a[2]))
     elif a[0] == "uevent": uevent(a[1])
+    elif a[0] == "nodes": nodes(int(a[1]))
     elif a[0] == "instances": write("/proc/sys/user/max_inotify_instances", a[1])
     os.unlink(cmd)
     if a[0] == "quit": break

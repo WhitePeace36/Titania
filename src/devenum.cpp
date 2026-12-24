@@ -517,7 +517,8 @@ void sync_nodes(bool force)
     /* Collect hardware/sysfs/HID/display snapshots off sync_lock so I/O never blocks lock waiters. */
     int n = tt_hid_refresh();
     /* the pads: for XUSB nodes, and to name the game collection of an XInput pad's HID device */
-    bool want_pads = __atomic_load_n(&xusb_on, __ATOMIC_ACQUIRE);
+    const bool pads_on = __atomic_load_n(&xusb_on, __ATOMIC_ACQUIRE);   /* read once: a list without pads is not their first listing */
+    bool want_pads = pads_on;
     for (int di = 0; di < n && !want_pads; di++) {
         tt_hid_dev *d = tt_hid_get(di);
         want_pads = tt_hid_present(d) && game_coll(d) >= 0;
@@ -634,7 +635,7 @@ void sync_nodes(bool force)
      * is a hidraw device too, else a USB device of their own (named after the physical device, so a pad that
      * comes back is the same node); one without hidraw node has its HID device here too */
     static bool pads_listed;   /* nodes_lock */
-    if (__atomic_load_n(&xusb_on, __ATOMIC_ACQUIRE)) {
+    if (pads_on) {
     for (auto &j : pads) {
         bool xusb = xinput_served(j) && tt_joy_is_gamepad(&j);
         int di = hid_of_input(j.syspath, n), ni, pd = -1;
@@ -7884,8 +7885,11 @@ WINAPI DWORD watcher(void *)
         if (nl_fd >= 0 && (w[3].revents & (POLLIN | POLLERR | POLLHUP))) got |= uevents(nl_fd) & (in < 0 ? ~0u : (unsigned)EV_BLOCK);
         if ((got & EV_INPUT) || pads) {
             __atomic_add_fetch(&sync_dirty_gen, 1, __ATOMIC_RELEASE);
-            /* udev sets permissions right after the node appears: let it, then gather the burst */
-            for (int i = 0; i < 4 && tt_poll_fd_eintr(in >= 0 ? in : nl_fd, POLLIN, 50) > 0; i++) got |= in >= 0 ? node_events(in) : uevents(nl_fd);
+            /* udev sets permissions right after the node appears: let it, and gather the burst until 50 ms are quiet, for 500 ms at most
+             * (bug: until the fourth wake-up; one plug makes a dozen, and gave several DBT_DEVNODES_CHANGED) */
+            const uint64_t end = sync_now_ms() + 500;
+            for (uint64_t now; (now = sync_now_ms()) < end && tt_poll_fd_eintr(in >= 0 ? in : nl_fd, POLLIN, (int)std::min<uint64_t>(50, end - now)) > 0; )
+                got |= in >= 0 ? node_events(in) : uevents(nl_fd);
             if (in < 0) in = watch_nodes();   /* an instance may be free again */
             rescan_and_notify(got & EV_INPUT);
         }

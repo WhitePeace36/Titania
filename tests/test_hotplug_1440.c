@@ -84,6 +84,12 @@ static void pump_for(DWORD ms)
     }
 }
 static void reset(void) { memset(&plain, 0, sizeof plain); memset(&reg, 0, sizeof reg); }
+static void started(void)                    /* what was there before the program is no change */
+{
+    pump_for(100);
+    CHECK(!plain.nodes && !plain.n && !reg.nodes && !reg.n, "at the start: %d \"%s\", %d \"%s\"", plain.nodes, plain.order, reg.nodes, reg.order);
+    reset();
+}
 /* the registered window gets `order`, the plain one a single DBT_DEVNODES_CHANGED; then nothing follows (a burst is over after 250 ms) */
 static void expect(int line, const char *what, const char *order)
 {
@@ -133,8 +139,7 @@ static void test_pads(void)
     CHECK(xinput(0), "pad 0");
     want_hid(b);
     CHECK(listed("IG_") == 1, "%d", listed("IG_"));
-    pump_for(100);
-    reset();
+    started();
 
     cmd("plug event2 gaspad");
     EXPECT("an event-only pad comes", "+");
@@ -205,8 +210,7 @@ static void test_hid(void)                   /* pads with a hidraw node; nobody 
     const DWORD pid = linux_id(GetCurrentProcessId());
     window(&plain, NULL);
     want_hid(window(&reg, NULL));
-    pump_for(100);
-    reset();
+    started();
     cmd("hidpad 5 sony");
     EXPECT("a HID pad with two collections comes", "++");
     CHECK(strstr(reg.path, "VID_054C&PID_0CE6"), "%s", reg.path);
@@ -222,14 +226,16 @@ static void test_hid(void)                   /* pads with a hidraw node; nobody 
     reset();
     cmd("unhid 5");
     EXPECT("it goes", "--");
+    reset();
+    cmd("nodes 5");                          /* DVR-1: one plug, 20 changes over 200 ms */
+    EXPECT("a device with five nodes comes", "");
 }
 
 static void test_uevents(void)               /* no inotify instance is left when the watcher starts */
 {
     window(&plain, NULL);
     want_hid(window(&reg, NULL));
-    pump_for(100);
-    reset();
+    started();
     cmd("hidpad 5 stick");
     cmd("uevent hidraw");
     EXPECT("without inotify", "+");
@@ -261,7 +267,7 @@ static void test_disk(void)                  /* HPL-10: DIR/sys/dev/block/8:33 l
     CHECK(mounts && mounts(NULL) && mounts(unix_path), "hook");
     struct { const char *line; const char *order; } t[] = {
         { "99 20 8:33 / /run/media/u/Disk rw - ext4 /dev/mapped rw\n", "+" },
-        { "99 20 8:33 / /media/Disk rw - btrfs /dev/mapped rw\n", "+" },
+        { "99 20 8:33 / /media/Disk rw - xfs /dev/mapped rw\n", "+" },
         { "99 20 8:33 / /mnt/dock rw - ext4 /dev/mapped rw\n", "" },            /* mounted by the user himself */
         { "99 20 8:33 / /run/mediator rw - ext4 /dev/mapped rw\n", "" },
         { "99 20 8:49 / /run/media/u/Inner rw - ext4 /dev/mapped rw\n", "" },   /* a disk inside the PC */

@@ -87,8 +87,8 @@ tools) talks to `/dev/hidraw*`.
   by a native reader thread; overlapped reads complete from it or wait.
 - **Hotplug** (the watcher of `src/devenum.cpp`): inotify on `/dev` (hidraw) and `/dev/input` (event nodes), or the kernel's uevents
   while no inotify instance is free, drives `CM_Register_Notification` callbacks and `WM_DEVICECHANGE`: arrival and removal for
-  `RegisterDeviceNotification` windows, one `DBT_DEVNODES_CHANGED` per burst (50 to 200 ms) for every top-level window, sent without
-  waiting. A device that went and came back within the burst (another inode, another joystick id) gives removal, then arrival.
+  `RegisterDeviceNotification` windows, one `DBT_DEVNODES_CHANGED` per burst (until 50 ms are quiet, 500 ms at most) for every top-level
+  window, sent without waiting. A device that went and came back within the burst (another inode, another joystick id) gives removal, then arrival.
 - **A pad without a hidraw node** (xpad, a virtual pad) is a HID device too, below its XUSB device, with the path raw input and DirectInput
   give it and raw input's report descriptor (`tt_hid_pads`). Its handles answer queries; opening it to read or write is `ERROR_ACCESS_DENIED`.
 - `TITANIA_HID_ROOT` points enumeration at a fake sysfs/dev tree (tests/fake_hid.py).
