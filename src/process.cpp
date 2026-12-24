@@ -32,6 +32,7 @@
 #include <spawn.h>
 #include <sys/random.h>
 #include <sys/wait.h>
+#include <fenv.h>
 #include <termios.h>
 #include <threads.h>
 #include <link.h>
@@ -2010,9 +2011,12 @@ __attribute__((constructor)) static void load_blocked_calls(void)
     extern "C" ret (name) params ex { if (!next_##name) load_blocked_calls(); touch_stack(1); return next_##name args; }
 TT_BLOCKED_CALLS(X)
 #undef X
+/* A new thread starts with the control words of the one that made it: not with the exceptions, the precision and the rounding a
+ * program has set (bug: the runtime's sound or a driver's thread died of the first one, signal 8) */
+struct default_fenv { fenv_t e; default_fenv() { fegetenv(&e); fesetenv(FE_DFL_ENV); } ~default_fenv() { fesetenv(&e); } };
 /* every thread and every process of the runtime and of the host libraries starts here */
 #define X(ret, name, params, args, ex) \
-    extern "C" ret (name) params ex { if (!next_##name) load_blocked_calls(); touch_stack(1); start_mask cpus(false); return next_##name args; }
+    extern "C" ret (name) params ex { if (!next_##name) load_blocked_calls(); touch_stack(1); start_mask cpus(false); default_fenv words; return next_##name args; }
 TT_THREAD_CALLS(X)
 #undef X
 #define X(ret, name, params, args, ex) \
@@ -2042,6 +2046,16 @@ static WINAPI LONG tt_TitaniaStackCallTest(DWORD which)
     if (!on) return -1;
     if (which == 0) return sigaction(SIGABRT, nullptr, &a);
     if (which == 1) return signal(SIGABRT, SIG_DFL) == SIG_ERR;
+    if (which == 4) {   /* tests/test_fp_unmasked_1440.c: x87 word << 16 | MXCSR a thread of the runtime starts with */
+        pthread_t th;
+        void *words = nullptr;
+        if (pthread_create(&th, nullptr, [](void *) -> void * {
+                unsigned mxcsr; unsigned short cw;
+                __asm__ volatile("stmxcsr %0\n\tfnstcw %1" : "=m"(mxcsr), "=m"(cw));
+                return (void *)(uintptr_t)((unsigned)cw << 16 | (mxcsr & 0xffffu));
+            }, nullptr) == 0) pthread_join(th, &words);
+        return (LONG)(uintptr_t)words;
+    }
     return which == 2 ? get_nprocs() : (LONG)sysconf(_SC_NPROCESSORS_ONLN);
 }
 struct tt_fiber_park;
