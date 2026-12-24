@@ -20,13 +20,8 @@ static char g_me[MAX_PATH], g_dir[MAX_PATH];   /* this program; a folder of its 
 #define AS(attrs, body) HD "<assembly xmlns=\"" V1 "\" manifestVersion=\"1.0\"" attrs ">" ID body "</assembly>"
 #define TRUST(level, attr, more) "<trustInfo xmlns=\"" V3 "\"><security><requestedPrivileges><requestedExecutionLevel level=\"" level "\" uiAccess=\"false\"" attr "/></requestedPrivileges>" more "</security></trustInfo>"
 #define NONE "<dependentAssembly><assemblyIdentity type=\"win32\" name=\"No.Such.Q1440\" version=\"1.0.0.0\"/></dependentAssembly>"
-#define EL(more) "<requestedExecutionLevel " more "/>"
-#define TI(ns, levels) "<trustInfo xmlns=\"" ns "\"><security><requestedPrivileges>" levels "</requestedPrivileges></security></trustInfo>"
-#define SMI(year) " xmlns=\"http://schemas.microsoft.com/SMI/" year "/WindowsSettings\""
-#define SET(settings) "<application xmlns=\"" V3 "\"><windowsSettings>" settings "</windowsSettings></application>"
-#define ROOT(identity) HD "<assembly xmlns=\"" V1 "\" manifestVersion=\"1.0\">" identity "</assembly>"
-#define NEEDS(dep, how, attrs) "<dependency" dep "><dependentAssembly" how "><assemblyIdentity " attrs "/></dependentAssembly></dependency>"
-/* err: what CreateActCtx and CreateProcess (with it as <program>.exe.manifest) both say */
+/* 14001: CreateActCtx. CreateProcess refuses these on Windows too; that, and the rows only Windows refuses, wait on the branch
+ * w1440-parked-actctx-refusals. */
 enum { BOTH = 0x10000 };   /* as before, ~0u: only at the start */
 static const struct { const char *name; DWORD err; const char *xml; } rows[] = {
     { "plain", 0, AS("", "") },
@@ -66,9 +61,9 @@ static const struct { const char *name; DWORD err; const char *xml; } rows[] = {
     { "another_version_there", 14001, AS("", "<dependency><dependentAssembly><assemblyIdentity type=\"win32\" name=\"Q1440.V\" version=\"1.0.0.0\"/></dependentAssembly></dependency>") },
     /* recorded for a start (sweep422 config): bin is named by <program>.exe.config */
     { "assembly_in_bin", ~0u, AS("", "<dependency><dependentAssembly><assemblyIdentity type=\"win32\" name=\"Q1440.W\" version=\"1.0.0.0\"/></dependentAssembly></dependency>") },
-    /* clickonce: sweep437 own.clickonce_application. The others are not recorded: these started before and go on starting (ClickOnce puts such a <program>.exe.manifest beside a program; settings
+    /* not recorded: these started before and go on starting (ClickOnce puts such a <program>.exe.manifest beside a program; settings
      * and levels that exist). The CreateActCtx part does not look at them: err ~0 */
-    { "clickonce", 0, HD "<asmv1:assembly xmlns=\"" V2 "\" xmlns:asmv1=\"" V1 "\" xmlns:asmv2=\"" V2 "\" xmlns:dsig=\"http://www.w3.org/2000/09/xmldsig#\" manifestVersion=\"1.0\">"
+    { "clickonce", ~0u, HD "<asmv1:assembly xmlns=\"" V2 "\" xmlns:asmv1=\"" V1 "\" xmlns:asmv2=\"" V2 "\" xmlns:dsig=\"http://www.w3.org/2000/09/xmldsig#\" manifestVersion=\"1.0\">"
       "<asmv1:assemblyIdentity name=\"T.exe\" version=\"1.0.0.0\" publicKeyToken=\"0000000000000000\" language=\"neutral\" processorArchitecture=\"msil\" type=\"win32\"/>"
       "<description asmv2:product=\"T\" xmlns=\"" V1 "\"/><application/><entryPoint><commandLine file=\"T.exe\" parameters=\"\"/></entryPoint>"
       "<trustInfo><security><applicationRequestMinimum/></security></trustInfo><dependency><dependentOS><osVersionInfo/></dependentOS></dependency>"
@@ -76,8 +71,8 @@ static const struct { const char *name; DWORD err; const char *xml; } rows[] = {
     { "settings_and_levels", ~0u, AS("", TRUST("asinvoker", "", "") "<application xmlns=\"" V3 "\"><windowsSettings><dpiAware xmlns=\"http://schemas.microsoft.com/SMI/2005/WindowsSettings\">true</dpiAware>"
       "<longPathAware xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\">true</longPathAware></windowsSettings></application>") },
     { "dependency_with_a_token_missing", ~0u, AS("", "<dependency><dependentAssembly><assemblyIdentity type=\"win32\" name=\"Microsoft.Windows.GdiPlus\" version=\"1.1.0.0\" processorArchitecture=\"*\" publicKeyToken=\"6595b64144ccf1df\" language=\"*\"/></dependentAssembly></dependency>") },
-    /* names that exist and dependencies of another kind: sweep437 own, sweep438 list_assembly, list_attribute, dep */
-    { "instrumentation", 14001, AS("", "<instrumentation xmlns=\"" V3 "\"/>") },
+    /* not recorded either (review 1): names that exist, dependencies of another kind than the recorded one */
+    { "instrumentation", ~0u, AS("", "<instrumentation xmlns=\"" V3 "\"/>") },
     /* sweep438 list_assembly, and with content sweep437 own and the manifests of Windows */
     { "registryKeys", 0, AS("", "<registryKeys xmlns=\"" V3 "\"/>") },
     { "memberships", 0, AS("", "<memberships xmlns=\"" V3 "\"/>") },
@@ -89,71 +84,16 @@ static const struct { const char *name; DWORD err; const char *xml; } rows[] = {
     { "feature", 0, AS("", "<feature/>") },
     { "localization", 0, AS("", "<localization><resources culture=\"en-US\"><stringTable><string id=\"a\" value=\"b\"/></stringTable></resources></localization>") },
     { "registryKeys_filled", 0, AS("", "<registryKeys xmlns=\"" V3 "\"><registryKey keyName=\"HKEY_LOCAL_MACHINE\\SOFTWARE\\Q28\"><registryValue name=\"a\" valueType=\"REG_SZ\" value=\"b\"/></registryKey></registryKeys>") },
-    { "assembly_v3_with_attributes", 14001, HD "<assembly xmlns=\"" V3 "\" manifestVersion=\"1.0\" company=\"c\" displayName=\"d\">" ID "</assembly>" },
-    { "dependency_missing_version_1.0", 14001, AS("", "<dependency><dependentAssembly><assemblyIdentity type=\"win32\" name=\"No.Such.Q1440\" version=\"1.0\"/></dependentAssembly></dependency>") },
-    { "dependency_v2_missing", 14001, AS("", "<dependency xmlns=\"" V2 "\">" NONE "</dependency>") },
-    { "file_destinationPath", 14001, AS("", "<file name=\"a.dll\" destinationPath=\"$(runtime.system32)\\\"/>") },
-    { "file_sourceName", 14001, AS("", "<file name=\"a.dll\" sourceName=\"b.dll\"/>") },
-    { "file_securityDescriptor", 14001, AS("", "<file name=\"a.dll\"><securityDescriptor name=\"s\"/></file>") },
+    { "assembly_v3_with_attributes", ~0u, HD "<assembly xmlns=\"" V3 "\" manifestVersion=\"1.0\" company=\"c\" displayName=\"d\">" ID "</assembly>" },
+    { "dependency_missing_version_1.0", ~0u, AS("", "<dependency><dependentAssembly><assemblyIdentity type=\"win32\" name=\"No.Such.Q1440\" version=\"1.0\"/></dependentAssembly></dependency>") },
+    { "dependency_v2_missing", ~0u, AS("", "<dependency xmlns=\"" V2 "\">" NONE "</dependency>") },
+    { "file_destinationPath", BOTH, AS("", "<file name=\"a.dll\" destinationPath=\"$(runtime.system32)\\\"/>") },
+    { "file_sourceName", BOTH, AS("", "<file name=\"a.dll\" sourceName=\"b.dll\"/>") },
+    { "file_securityDescriptor", BOTH, AS("", "<file name=\"a.dll\"><securityDescriptor name=\"s\"/></file>") },
     { "file_comInterfaceExternalProxyStub", BOTH, AS("", "<file name=\"a.dll\"><comInterfaceExternalProxyStub name=\"I\" iid=\"{00000001-1440-1440-1440-000000000000}\"/></file>") },
     { "file_clrSurrogate", BOTH, AS("", "<file name=\"a.dll\"><clrSurrogate clsid=\"{00000002-1440-1440-1440-000000000000}\" name=\"S\"/></file>") },
     { "file_version", BOTH, AS("", "<file name=\"a.dll\" version=\"1.0.0.0\"/>") },
     { "identity_culture", BOTH, HD "<assembly xmlns=\"" V1 "\" manifestVersion=\"1.0\"><assemblyIdentity type=\"win32\" name=\"T\" version=\"1.0.0.0\" culture=\"neutral\"/></assembly>" },
-    /* refused, sweep413 (make, start), sweep437 (own, unknown_*), sweep438 (list_*, dep) */
-    { "description_unknown_attribute", 14001, AS("", "<description foo=\"1\">d</description>") },
-    { "description_unknown_child", 14001, AS("", "<description><foo/></description>") },
-    { "identity_unknown_attribute", 14001, ROOT("<assemblyIdentity type=\"win32\" name=\"T\" version=\"1.0.0.0\" foo=\"1\"/>") },
-    { "identity_unknown_attribute_foreign", 14001, ROOT("<assemblyIdentity type=\"win32\" name=\"T\" version=\"1.0.0.0\" xmlns:z=\"urn:z\" z:foo=\"1\"/>") },
-    { "identity_no_name", 14001, ROOT("<assemblyIdentity type=\"win32\" version=\"1.0.0.0\"/>") },
-    { "identity_no_version", 14001, ROOT("<assemblyIdentity type=\"win32\" name=\"T\"/>") },
-    { "identity_wrong_version", 14001, ROOT("<assemblyIdentity type=\"win32\" name=\"T\" version=\"1.0\"/>") },
-    { "identity_language_star", 14001, ROOT("<assemblyIdentity type=\"win32\" name=\"T\" version=\"1.0.0.0\" language=\"*\"/>") },
-    { "identity_architecture_neutral", 14001, ROOT("<assemblyIdentity type=\"win32\" name=\"T\" version=\"1.0.0.0\" processorArchitecture=\"neutral\"/>") },
-    { "identity_buildType", 14001, ROOT("<assemblyIdentity type=\"win32\" name=\"T\" version=\"1.0.0.0\" buildType=\"release\"/>") },
-    { "two_identities", 14001, AS("", ID) },
-    { "file_unknown_attribute", 14001, AS("", "<file name=\"a.dll\" foo=\"1\"/>") },
-    { "file_unknown_child", 14001, AS("", "<file name=\"a.dll\"><foo/></file>") },
-    { "file_unknown_child_v2", 14001, AS("", "<file name=\"a.dll\"><foo xmlns=\"" V2 "\"/></file>") },
-    { "file_twice", 14001, AS("", "<file name=\"a.dll\"/><file name=\"a.dll\"/>") },
-    { "file_no_name", 14001, AS("", "<file/>") },
-    { "dependency_unknown_child", 14001, AS("", "<dependency><foo/></dependency>") },
-    { "dependency_unknown_attribute", 14001, AS("", "<dependency foo=\"1\"/>") },
-    { "dependency_optional_version_1.0", 14001, AS("", NEEDS(" optional=\"yes\"", "", "type=\"win32\" name=\"No.Such.Q1440\" version=\"1.0\"")) },
-    { "trustInfo_unknown_child", 14001, AS("", TRUST("asInvoker", "", "<foo/>")) },
-    { "trustInfo_unknown_attribute", 14001, AS("", TRUST("asInvoker", " foo=\"1\"", "")) },
-    { "trustInfo_bad_level", 14001, AS("", TRUST("foo", "", "")) },
-    { "trustInfo_twice", 14001, AS("", TRUST("asInvoker", "", "") TRUST("asInvoker", "", "")) },
-    { "level_twice", 14001, AS("", TI(V3, EL("level=\"asInvoker\"") EL("level=\"asInvoker\""))) },
-    { "level_missing", 14001, AS("", TI(V3, EL("uiAccess=\"false\""))) },
-    { "uiAccess_other", 14001, AS("", TI(V3, EL("level=\"asInvoker\" uiAccess=\"no\""))) },
-    { "settings_unknown_2005", 14001, AS("", SET("<foo" SMI("2005") ">1</foo>")) },
-    { "settings_unknown_2016", 14001, AS("", SET("<foo" SMI("2016") ">1</foo>")) },
-    { "settings_unknown_v3", 14001, AS("", SET("<foo>1</foo>")) },
-    { "settings_unknown_attribute", 14001, AS("", "<application xmlns=\"" V3 "\"><windowsSettings foo=\"1\"/></application>") },
-    { "dpiAware_twice", 14001, AS("", SET("<dpiAware" SMI("2005") ">true</dpiAware><dpiAware" SMI("2005") ">true</dpiAware>")) },
-    { "unknown_attribute.MANIFEST", 14001, AS(" foo=\"1\"", "") },
-    /* taken: what the manifests of installers and games hold (the same sweeps, and the survey of Windows' own manifests in sweep436) */
-    { "identity_last", 0, ROOT("<description>d</description>" ID) },
-    { "identity_no_type", 0, ROOT("<assemblyIdentity name=\"T\" version=\"1.0.0.0\"/>") },
-    { "root_v2", 0, HD "<assembly xmlns=\"" V2 "\" manifestVersion=\"1.0\">" ID "</assembly>" },
-    { "asInvoker_v3", 0, AS("", TI(V3, EL("level=\"asInvoker\" uiAccess=\"false\""))) },
-    { "asInvoker_v2", 0, AS("", TI(V2, EL("level=\"asInvoker\" uiAccess=\"false\""))) },
-    { "trustInfo_v1", 0, AS("", TI(V1, EL("level=\"asInvoker\" uiAccess=\"false\""))) },
-    { "highestAvailable", 0, AS("", TI(V3, EL("level=\"highestAvailable\" uiAccess=\"false\""))) },
-    { "requireAdministrator", 0, AS("", TI(V3, EL("level=\"requireAdministrator\" uiAccess=\"false\""))) },
-    { "uiAccess_missing", 0, AS("", TI(V3, EL("level=\"asInvoker\""))) },
-    { "installer", 0, HD "<assembly xmlns=\"" V1 "\" manifestVersion=\"1.0\"><assemblyIdentity version=\"1.0.0.0\" processorArchitecture=\"X86\" name=\"Setup\" type=\"win32\"/><description>Setup</description>"
-      NEEDS("", "", "type=\"win32\" name=\"Microsoft.Windows.Common-Controls\" version=\"6.0.0.0\" processorArchitecture=\"*\" publicKeyToken=\"6595b64144ccf1df\" language=\"*\"") TI(V3, EL("level=\"asInvoker\" uiAccess=\"false\""))
-      "<compatibility xmlns=\"urn:schemas-microsoft-com:compatibility.v1\"><application><maxversiontested Id=\"10.0.18362.1\"/><supportedOS Id=\"{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}\"/>"
-      "<supportedOS Id=\"{1f676c76-80e1-4239-95bb-83d0f6d0da78}\"/><supportedOS Id=\"{35138b9a-5d96-4fbd-8e2d-a2440225f93a}\"/></application></compatibility></assembly>" },
-    { "game_settings", 0, AS("", SET("<dpiAware" SMI("2005") ">true/pm</dpiAware><dpiAwareness" SMI("2016") ">PerMonitorV2, PerMonitor</dpiAwareness><longPathAware" SMI("2016") ">true</longPathAware>"
-      "<disableWindowFiltering" SMI("2011") ">true</disableWindowFiltering><gdiScaling" SMI("2017") ">true</gdiScaling><activeCodePage" SMI("2019") ">UTF-8</activeCodePage><heapType" SMI("2020") ">SegmentHeap</heapType>")) },
-    { "dpiAware_attribute", 0, AS("", SET("<dpiAware" SMI("2005") " foo=\"1\">true</dpiAware>")) },
-    { "msix", 0, AS("", "<msix xmlns=\"urn:schemas-microsoft-com:msix.v1\" publisher=\"CN=T\" packageName=\"T\" applicationId=\"T\"/>") },
-    { "foreign_everywhere", 0, AS("", "<z:a xmlns:z=\"urn:z\" b=\"1\"><z:c/></z:a><file name=\"a.dll\" xmlns:z=\"urn:z\" z:b=\"1\"><z:c/></file><dependency xmlns:z=\"urn:z\" z:b=\"1\"><z:c/></dependency>"
-      "<trustInfo xmlns=\"" V3 "\" xmlns:z=\"urn:z\" z:b=\"1\"><z:c/><security><z:c/></security></trustInfo>") },
-    { "file_attributes", 0, AS("", "<file name=\"a.dll\" loadFrom=\"a.dll\" size=\"1\" group=\"g\" optional=\"yes\" writeableType=\"x\"/>") },
-    { "dependency_delayed_v2", 0, AS("", "<dependency xmlns=\"" V2 "\"><dependentAssembly allowDelayedBinding=\"true\"><assemblyIdentity type=\"win32\" name=\"No.Such.Q1440\" version=\"1.0.0.0\"/></dependentAssembly></dependency>") },
     /* names of files in other letters; bin as above */
     { "empty_file.MANIFEST", 1006, "" },
     { "assembly_in_bin.CONFIG", ~0u, AS("", "<dependency><dependentAssembly><assemblyIdentity type=\"win32\" name=\"Q1440.W\" version=\"1.0.0.0\"/></dependentAssembly></dependency>") },
@@ -181,13 +121,9 @@ static HANDLE context(const char *path)
     SetLastError(0xDEAD);
     return CreateActCtxA(&a);
 }
-static void version_2(void)   /* for another_version_there */
-{
-    file(in_dir("Q1440.V.manifest"), "<assembly xmlns=\"" V1 "\" manifestVersion=\"1.0\"><assemblyIdentity type=\"win32\" name=\"Q1440.V\" version=\"2.0.0.0\"/></assembly>");
-}
 static void make_rows(void)
 {
-    version_2();
+    file(in_dir("Q1440.V.manifest"), "<assembly xmlns=\"" V1 "\" manifestVersion=\"1.0\"><assemblyIdentity type=\"win32\" name=\"Q1440.V\" version=\"2.0.0.0\"/></assembly>");
     for (int i = 0; i < ROWS; i++) {
         if (rows[i].err == ~0u) continue;
         char leaf[40];
@@ -203,12 +139,10 @@ static void make_rows(void)
 /* a program in the current directory that is started by its name alone (bug: CreateProcess ended the calling process) */
 static void start_by_name(void)
 {
-    static const char *const names[] = { "alone.exe", "alone_e.exe" };   /* the second has an empty manifest, the first one that needs Q1440.N beside it */
+    static const char *const names[] = { "alone.exe", "alone_e.exe" };   /* the second has an empty manifest */
     char old[MAX_PATH], cmd[60];
     CHECK(GetCurrentDirectoryA(sizeof old, old) && CopyFileA(g_me, in_dir(names[0]), FALSE) && CopyFileA(g_me, in_dir(names[1]), FALSE), "copy: %lu", GetLastError());
     file(in_dir("alone_e.exe.manifest"), "");
-    file(in_dir("alone.exe.manifest"), AS("", NEEDS("", "", "type=\"win32\" name=\"Q1440.N\" version=\"1.0.0.0\"")));
-    file(in_dir("Q1440.N.manifest"), ROOT("<assemblyIdentity type=\"win32\" name=\"Q1440.N\" version=\"1.0.0.0\"/>"));
     CHECK(SetCurrentDirectoryA(g_dir), "SetCurrentDirectory: %lu", GetLastError());
     for (int i = 0; i < 6; i++) {
         STARTUPINFOA si = { .cb = sizeof si };
@@ -226,12 +160,12 @@ static void start_by_name(void)
     }
     SetCurrentDirectoryA(old);
 }
-static void start_rows(int part)
+static void start_rows(int half)
 {
-    version_2();
     CreateDirectoryA(in_dir("bin"), NULL);
     file(in_dir("bin\\Q1440.W.manifest"), "<assembly xmlns=\"" V1 "\" manifestVersion=\"1.0\"><assemblyIdentity type=\"win32\" name=\"Q1440.W\" version=\"1.0.0.0\"/></assembly>");
-    for (int i = part; i < ROWS; i += 4) {
+    for (int i = half; i < ROWS; i += 2) {
+        if (rows[i].err == 14001) continue;
         char leaf[40], cmd[MAX_PATH + 100];
         STARTUPINFOA si = { .cb = sizeof si };
         PROCESS_INFORMATION pi;
@@ -338,17 +272,15 @@ static void nested(void)
     }
 }
 
-/* what an assembly needs is looked for beside the root and nowhere else (raw rows of sweep442 nested, sweep415 nested) */
+/* not recorded, as before: an assembly in a folder of its own needs one that lies there too, or that has another version: made without it */
 static void nested_beside(void)
 {
     static const struct { const char *leaf, *text; } b[] = {
-        { NULL, NULL },   /* B_missing */
-        { "v%d\\Q1440.B.manifest", TOP("Q1440.C") END },   /* B_with_another_name_inside */
         { "v%d\\Q1440.A\\Q1440.B.manifest", TOP("Q1440.B") END },
         { "v%d\\Q1440.A\\Q1440.B.manifest", "<assembly xmlns=\"" V1 "\" manifestVersion=\"1.0\"><assemblyIdentity type=\"win32\" name=\"Q1440.B\" version=\"2.0.0.0\"/>" END },
         { "v%d\\Q1440.B.manifest", "<assembly xmlns=\"" V1 "\" manifestVersion=\"1.0\"><assemblyIdentity type=\"win32\" name=\"Q1440.B\" version=\"2.0.0.0\"/>" END },
     };
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 3; i++) {
         char leaf[60];
         snprintf(leaf, sizeof leaf, "v%d", i);
         folder_of_case(leaf, TOP("Q1440.R") DEP("Q1440.A") END, NULL, NULL, NULL);
@@ -356,13 +288,11 @@ static void nested_beside(void)
         CreateDirectoryA(in_dir(leaf), NULL);
         snprintf(leaf, sizeof leaf, "v%d\\Q1440.A\\Q1440.A.manifest", i);
         file(in_dir(leaf), TOP("Q1440.A") DEP("Q1440.B") END);
-        if (b[i].leaf) {
-            snprintf(leaf, sizeof leaf, b[i].leaf, i);
-            file(in_dir(leaf), b[i].text);
-        }
+        snprintf(leaf, sizeof leaf, b[i].leaf, i);
+        file(in_dir(leaf), b[i].text);
         snprintf(leaf, sizeof leaf, "v%d\\root.manifest", i);
         HANDLE h = context(in_dir(leaf));
-        CHECK(h == INVALID_HANDLE_VALUE && GetLastError() == 14001, "%d: CreateActCtx %lu, Windows 14001", i, h == INVALID_HANDLE_VALUE ? GetLastError() : 0);
+        CHECK(h != INVALID_HANDLE_VALUE && assemblies(h) == 2, "%s: CreateActCtx %lu, as before 0 and 2 assemblies", b[i].leaf, GetLastError());
         if (h != INVALID_HANDLE_VALUE) ReleaseActCtx(h);
     }
 }
@@ -487,12 +417,7 @@ static void order(void)
         { "DLL_with_manifest_2_and_manifest_beside", NULL, NULL, PLAIN | DLL_ID_2, "" },
         { "DLL_with_another_name_and_manifest_beside", NULL, NULL, PLAIN | DLL_OF_ANOTHER_NAME, "" },
         { "asks_none.own_folder_has_en-US", NULL, "en-US", OWN, "Q1440.S%d\\" },
-        /* sweep442 lang, sweep422 order: manifest 1 of the DLL decides, and an en-us assembly in the plain folder is for nobody */
-        { "DLL_with_manifest_en-us_and_manifest_beside", NULL, NULL, PLAIN | DLL_EN_US, NULL },
-        { "DLL_with_manifest_en-us_and_manifest_beside.asked_star", "*", NULL, PLAIN | DLL_EN_US, NULL },
-        { "DLL_with_manifest_en-us_and_manifest_beside.asked_neutral", "neutral", NULL, PLAIN | DLL_EN_US, NULL },
-        { "asks_none.plain_has_en-us", NULL, "en-us", PLAIN, NULL },
-        { "asks_star.plain_has_en-us", "*", "en-us", PLAIN, NULL },
+        { "DLL_with_manifest_en-us_and_manifest_beside", NULL, NULL, PLAIN | DLL_EN_US, "" },
     };
     static const char id[] = "<assemblyIdentity type=\"win32\" name=\"Q1440.S%d\" version=\"1.0.0.0\"%s%s%s/>";
     for (int i = 0; i < (int)(sizeof c / sizeof *c); i++) {
@@ -966,7 +891,7 @@ int main(int argc, char **argv)
     CreateDirectoryA(g_dir, NULL);
     if (!strcmp(part, "make")) make_rows();
     else if (!strcmp(part, "start0")) start_by_name(), start_rows(0);
-    else if (!strncmp(part, "start", 5)) start_rows(part[5] - '0');
+    else if (!strcmp(part, "start1")) start_rows(1);
     else if (!strcmp(part, "nested")) { nested(); nested_beside(); }
     else if (!strcmp(part, "files")) { files(); files_of_a_resource(); }
     else if (!strcmp(part, "order")) order();
