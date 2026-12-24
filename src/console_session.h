@@ -62,7 +62,8 @@ struct tt_console_shm {
     uint32_t orphaned;         /* atomic: 1 once owner allocates a new console (old handles signaled) */
     uint32_t input_count;      /* atomic: queued input events on this console */
     uint32_t has_window;       /* 1 unless CREATE_NO_WINDOW */
-    int32_t  w, h;             /* primary screen buffer dimensions */
+    uint32_t dims;             /* atomic: low 16 = w, high 16 = h (both 1..32767) */
+    uint32_t _dims_pad;
     int32_t  cx, cy;           /* primary cursor position */
     int32_t  top;              /* primary scroll ring top */
     int16_t  win_l, win_t, win_r, win_b;
@@ -75,6 +76,11 @@ struct tt_console_shm {
     tt_console_inq inq;
     tt_console_cell cells[TT_CONSOLE_SHM_CELLS];   /* (last: console_tty.cpp maps what is before them) */
 };
+static_assert(sizeof(tt_console_tty) == 616, "console tty layout");
+static_assert(offsetof(tt_console_shm, tty) == 384, "console shm tty offset");
+static_assert(offsetof(tt_console_shm, inq) == 1000, "console shm inq offset");
+static_assert(offsetof(tt_console_shm, cells) == 164864, "console shm cells offset");
+static_assert(sizeof(tt_console_shm) == 427008, "console shm size");
 
 struct tt_console_sess {
     int fd;
@@ -84,6 +90,8 @@ struct tt_console_sess {
 
 /* Session lifecycle & accessors (implemented in console_output.cpp) */
 tt_console_sess *tt_console_sess_current(void);           /* returns ref'd current session (creates if attached) */
+tt_console_sess *tt_console_sess_peek(void);              /* leaf-locked ref'd current session (NULL if detached/uninit) */
+uint32_t tt_console_sess_peek_input_count(void);          /* leaf-locked atomic input_count read */
 void tt_console_sess_release(tt_console_sess *s);
 int tt_console_current_shm_fd(void);                      /* dup'd fd of current session, or -1 if not attached */
 bool tt_console_sess_attach_fd(int fd);                   /* adopts fd (takes ownership), joins pids[], binds primary_buf */
@@ -98,7 +106,6 @@ bool tt_console_cp_io(bool output, UINT *get, const UINT *set);
 /* console_tty.cpp */
 void tt_tty_bind(int fd);
 bool tt_tty_bound(void);
-tt_console_shm *tt_tty_shm(void);
 bool tt_tty_pid_alive(uint32_t pid);
 bool tt_tty_fg(void);
 void tt_tty_signals(void);

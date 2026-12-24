@@ -10,6 +10,7 @@
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <conio.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -636,11 +637,246 @@ static void test_co3(void)
     CloseHandle(in);
 }
 
+/* --- Review #1 regression: ConPTY FreeConsole must NOT wipe shared console input queue --- */
+static int conpty_free_grandchild(const char *ev_ready_name, const char *ev_check_name)
+{
+    HANDLE in = CreateFileA("CONIN$", GENERIC_READ | GENERIC_WRITE,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    HANDLE ev_ready = OpenEventA(EVENT_MODIFY_STATE, FALSE, ev_ready_name);
+    HANDLE ev_check = OpenEventA(SYNCHRONIZE, FALSE, ev_check_name);
+    CHECK(in != INVALID_HANDLE_VALUE && ev_ready && ev_check, "conpty_free_grandchild open failed %lu", GetLastError());
+    if (ev_ready) SetEvent(ev_ready);
+    if (ev_check) WaitForSingleObject(ev_check, 4000);
+
+    DWORD cnt = 0, n = 0;
+    CHECK(GetNumberOfConsoleInputEvents(in, &cnt) && cnt == 1,
+          "Review #1: ConPTY FreeConsole wiped shared queue (cnt=%lu, want 1)", (unsigned long)cnt);
+    if (cnt == 1) {
+        INPUT_RECORD rd;
+        memset(&rd, 0, sizeof(rd));
+        CHECK(ReadConsoleInputW(in, &rd, 1, &n) && n == 1 && rd.Event.KeyEvent.uChar.UnicodeChar == L'K',
+              "Review #1: read 'K' mismatch ch=%04x", rd.Event.KeyEvent.uChar.UnicodeChar);
+    }
+    if (ev_ready) CloseHandle(ev_ready);
+    if (ev_check) CloseHandle(ev_check);
+    if (in != INVALID_HANDLE_VALUE) CloseHandle(in);
+    return g_fail ? 1 : 0;
+}
+
+static int conpty_free_child(void)
+{
+    HANDLE in = CreateFileA("CONIN$", GENERIC_READ | GENERIC_WRITE,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(in != INVALID_HANDLE_VALUE, "conpty_free_child CONIN$ failed %lu", GetLastError());
+    if (in == INVALID_HANDLE_VALUE) return 1;
+    CHECK(FlushConsoleInputBuffer(in), "conpty_free_child flush failed");
+
+    INPUT_RECORD wr;
+    memset(&wr, 0, sizeof(wr));
+    wr.EventType = KEY_EVENT;
+    wr.Event.KeyEvent.bKeyDown = TRUE;
+    wr.Event.KeyEvent.wRepeatCount = 1;
+    wr.Event.KeyEvent.wVirtualKeyCode = 'K';
+    wr.Event.KeyEvent.uChar.UnicodeChar = L'K';
+    DWORD n = 0;
+    CHECK(WriteConsoleInputW(in, &wr, 1, &n) && n == 1, "conpty_free_child write 'K' failed");
+    CloseHandle(in);
+
+    char ev_r[64], ev_c[64];
+    snprintf(ev_r, sizeof(ev_r), "Local\\tt_pcon_r_%lu", (unsigned long)GetCurrentProcessId());
+    snprintf(ev_c, sizeof(ev_c), "Local\\tt_pcon_c_%lu", (unsigned long)GetCurrentProcessId());
+    HANDLE hr = CreateEventA(NULL, TRUE, FALSE, ev_r);
+    HANDLE hc = CreateEventA(NULL, TRUE, FALSE, ev_c);
+
+    char self[MAX_PATH], cmd[MAX_PATH + 192];
+    GetModuleFileNameA(NULL, self, MAX_PATH);
+    snprintf(cmd, sizeof(cmd), "\"%s\" conpty-free-grandchild %s %s", self, ev_r, ev_c);
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    memset(&pi, 0, sizeof(pi));
+    CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi),
+          "conpty_free_child spawn grandchild failed %lu", GetLastError());
+    if (pi.hProcess) {
+        CHECK(WaitForSingleObject(hr, 4000) == WAIT_OBJECT_0, "grandchild did not start");
+        /* This process IS the ConPTY child (tt_pcon_in_fd() >= 0): FreeConsole must NOT wipe shared shm->inq! */
+        CHECK(FreeConsole(), "conpty_free_child FreeConsole failed %lu", GetLastError());
+        SetEvent(hc);
+        DWORD w = WaitForSingleObject(pi.hProcess, 4000);
+        CHECK(w == WAIT_OBJECT_0, "grandchild timed out");
+        if (w != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 1);
+        DWORD code = 99;
+        GetExitCodeProcess(pi.hProcess, &code);
+        CHECK(code == 0, "grandchild exited %lu", (unsigned long)code);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    CloseHandle(hr);
+    CloseHandle(hc);
+    return g_fail ? 1 : 0;
+}
+
+static void test_conpty_freecon(void)
+{
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    fn_CreatePseudoConsole pCPC = (fn_CreatePseudoConsole)GetProcAddress(k32, "CreatePseudoConsole");
+    fn_ClosePseudoConsole pClPC = (fn_ClosePseudoConsole)GetProcAddress(k32, "ClosePseudoConsole");
+    if (!pCPC || !pClPC) return;
+
+    char pname[128];
+    snprintf(pname, sizeof(pname), "\\\\.\\pipe\\tt_conpty_fc_%lu", (unsigned long)GetCurrentProcessId());
+    HANDLE srv = CreateNamedPipeA(pname, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                                  PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 8192, 8192, 0, NULL);
+    HANDLE cli = CreateFileA(pname, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+    CHECK(srv != INVALID_HANDLE_VALUE && cli != INVALID_HANDLE_VALUE, "Review #1 pipe setup failed");
+    HPCON hpc = NULL;
+    COORD sz = { 40, 10 };
+    HRESULT hr = pCPC(sz, cli, cli, 0, &hpc);
+    CloseHandle(cli);
+    CHECK(hr == S_OK && hpc != NULL, "Review #1 CreatePseudoConsole hr=0x%lx", (unsigned long)hr);
+    if (hr != S_OK || !hpc) { CloseHandle(srv); return; }
+
+    SIZE_T attr_sz = 0;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &attr_sz);
+    LPPROC_THREAD_ATTRIBUTE_LIST alist = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(attr_sz);
+    InitializeProcThreadAttributeList(alist, 1, 0, &attr_sz);
+    UpdateProcThreadAttribute(alist, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, hpc, sizeof(hpc), NULL, NULL);
+
+    STARTUPINFOEXA si;
+    memset(&si, 0, sizeof(si));
+    si.StartupInfo.cb = sizeof(si);
+    si.lpAttributeList = alist;
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof(pi));
+    char self[MAX_PATH], cmd[MAX_PATH + 48];
+    GetModuleFileNameA(NULL, self, MAX_PATH);
+    snprintf(cmd, sizeof(cmd), "\"%s\" conpty-free-child", self);
+    CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, EXTENDED_STARTUPINFO_PRESENT, NULL, NULL, &si.StartupInfo, &pi),
+          "Review #1 CreateProcess failed %lu", GetLastError());
+    if (pi.hProcess) {
+        DWORD w = WaitForSingleObject(pi.hProcess, 4000);
+        CHECK(w == WAIT_OBJECT_0, "Review #1 child timed out");
+        if (w != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 1);
+        DWORD code = 99;
+        GetExitCodeProcess(pi.hProcess, &code);
+        CHECK(code == 0, "Review #1 ConPTY FreeConsole child failed (exit=%lu)", (unsigned long)code);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    pClPC(hpc);
+    CloseHandle(srv);
+    DeleteProcThreadAttributeList(alist);
+    free(alist);
+}
+
+/* --- Review #3 regression: >8192 overflow into priv_queue + cross-process drain of shm->inq --- */
+static int co3_drain_child(void)
+{
+    HANDLE in = CreateFileA("CONIN$", GENERIC_READ | GENERIC_WRITE,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(in != INVALID_HANDLE_VALUE, "co3_drain_child CONIN$ failed");
+    if (in == INVALID_HANDLE_VALUE) return 1;
+    INPUT_RECORD buf[512];
+    DWORD total = 0;
+    for (;;) {
+        DWORD cnt = 0, got = 0;
+        if (!GetNumberOfConsoleInputEvents(in, &cnt) || cnt == 0) break;
+        DWORD want = cnt < 512 ? cnt : 512;
+        if (!ReadConsoleInputW(in, buf, want, &got) || !got) break;
+        total += got;
+    }
+    CHECK(total == 8192, "co3_drain_child expected to drain 8192 shm records, got %lu", (unsigned long)total);
+    CloseHandle(in);
+    return g_fail ? 1 : 0;
+}
+
+static DWORD WINAPI overflow_read_thread(LPVOID arg)
+{
+    HANDLE in = (HANDLE)arg;
+    static WCHAR wbuf[512];
+    DWORD got = 0;
+    if (!ReadConsoleW(in, wbuf, 512, &got, NULL)) return 10000;
+    if (got != 309 || wbuf[0] != L'a' || wbuf[306] != L'a' || wbuf[307] != L'\r' || wbuf[308] != L'\n') return 20000 + got;
+    return 0;
+}
+
+static void test_co3_overflow(void)
+{
+    HANDLE in = CreateFileA("CONIN$", GENERIC_READ | GENERIC_WRITE,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(in != INVALID_HANDLE_VALUE, "Review #3 CONIN$ failed");
+    if (in == INVALID_HANDLE_VALUE) return;
+    CHECK(FlushConsoleInputBuffer(in), "Review #3 flush failed");
+    CHECK(SetConsoleMode(in, ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT), "Review #3 SetConsoleMode failed");
+
+    /* Push 8500 key-down records: 8192 enter shm->inq, 308 overflow into parent's priv_queue (last is '\r') */
+    static INPUT_RECORD batch[500];
+    for (int i = 0; i < 500; i++) {
+        memset(&batch[i], 0, sizeof(batch[i]));
+        batch[i].EventType = KEY_EVENT;
+        batch[i].Event.KeyEvent.bKeyDown = TRUE;
+        batch[i].Event.KeyEvent.wRepeatCount = 1;
+        batch[i].Event.KeyEvent.wVirtualKeyCode = 'A';
+        batch[i].Event.KeyEvent.uChar.UnicodeChar = L'a';
+    }
+    DWORD wr = 0;
+    for (int b = 0; b < 16; b++) {
+        CHECK(WriteConsoleInputW(in, batch, 500, &wr) && wr == 500, "Review #3 batch %d failed", b);
+    }
+    batch[499].Event.KeyEvent.wVirtualKeyCode = VK_RETURN;
+    batch[499].Event.KeyEvent.uChar.UnicodeChar = L'\r';
+    CHECK(WriteConsoleInputW(in, batch, 500, &wr) && wr == 500, "Review #3 final batch failed");
+
+    /* Child drains all 8192 records from shm->inq, leaving shm->inq.count == 0 and parent priv_queue == 308 */
+    char self[MAX_PATH], cmd[MAX_PATH + 48];
+    GetModuleFileNameA(NULL, self, MAX_PATH);
+    snprintf(cmd, sizeof(cmd), "\"%s\" co3-drain-child", self);
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    memset(&pi, 0, sizeof(pi));
+    CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi), "Review #3 spawn failed");
+    if (pi.hProcess) {
+        CHECK(WaitForSingleObject(pi.hProcess, 4000) == WAIT_OBJECT_0, "Review #3 drain child timed out");
+        DWORD code = 99;
+        GetExitCodeProcess(pi.hProcess, &code);
+        CHECK(code == 0, "Review #3 drain child failed exit=%lu", (unsigned long)code);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+
+    /* _kbhit() must see the 308 records still in priv_queue */
+    CHECK(_kbhit() != 0, "Review #3: _kbhit() missed records in priv_queue when shm->inq drained to 0");
+
+    /* ReadConsoleW must drain priv_queue -> shm->inq and return all 309 WCHARs without livelocking */
+    HANDLE thr = CreateThread(NULL, 0, overflow_read_thread, in, 0, NULL);
+    CHECK(thr != NULL, "Review #3 CreateThread failed");
+    if (thr) {
+        DWORD w = WaitForSingleObject(thr, 1500);
+        CHECK(w == WAIT_OBJECT_0, "Review #3: ReadConsoleW livelocked on priv_queue overflow after shm drain!");
+        if (w == WAIT_OBJECT_0) {
+            DWORD code = 99;
+            GetExitCodeThread(thr, &code);
+            CHECK(code == 0, "Review #3: ReadConsoleW returned wrong data (code=%lu)", (unsigned long)code);
+        } else {
+            CancelSynchronousIo(thr);
+            WaitForSingleObject(thr, 500);
+        }
+        CloseHandle(thr);
+    }
+    CloseHandle(in);
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 2 && strcmp(argv[1], "pcn4-child") == 0) return pcn4_child();
     if (argc >= 2 && strcmp(argv[1], "pcn6-child") == 0) return pcn6_child();
     if (argc >= 4 && strcmp(argv[1], "co3-child") == 0) return co3_child(argv[2], argv[3]);
+    if (argc >= 2 && strcmp(argv[1], "conpty-free-child") == 0) return conpty_free_child();
+    if (argc >= 4 && strcmp(argv[1], "conpty-free-grandchild") == 0) return conpty_free_grandchild(argv[2], argv[3]);
+    if (argc >= 2 && strcmp(argv[1], "co3-drain-child") == 0) return co3_drain_child();
     if (argc >= 2 && strcmp(argv[1], "pty-resize") == 0) return pty_resize_mode();
     if (argc >= 2 && strcmp(argv[1], "pty-pcn5") == 0) return pty_pcn5_mode();
     if (argc >= 2 && strcmp(argv[1], "pty-con3") == 0) return pty_con3_silent_parent();
@@ -651,6 +887,8 @@ int main(int argc, char **argv)
     test_pcn9();
     test_h7s9();
     test_co3();
+    test_conpty_freecon();
+    test_co3_overflow();
     if (g_fail) {
         fprintf(stderr, "TEST_CONSOLE_TTY_1440 FAILED (%d)\n", g_fail);
         return 1;

@@ -73,6 +73,15 @@ std::deque<INPUT_RECORD_> priv_queue;          /* fallback only when detached / 
 WORD push_pad = 0;                             /* qlock: pad applied to pushed records (SHOWN in take_shown) */
 static_assert(sizeof(INPUT_RECORD_) == sizeof(tt_console_in_rec), "shared input record size");
 
+struct SessRef {
+    tt_console_sess *s;
+    SessRef() : s(tt_console_sess_peek()) {}
+    ~SessRef() { tt_console_sess_release(s); }
+    tt_console_shm *shm() const { return s ? s->shm : nullptr; }
+    SessRef(const SessRef &) = delete;
+    SessRef &operator=(const SessRef &) = delete;
+};
+
 class InqLock {
     tt_console_inq *const q;
     const uint32_t me = (uint32_t)getpid();
@@ -81,11 +90,19 @@ public:
     {
         if (!q) return;
         tt_nosuspend_enter();
-        for (int tries = 1;; tries++) {
-            uint32_t v = 0;
+        uint32_t v = 0;
+        if (__atomic_compare_exchange_n(&q->lock, &v, me, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+        const uint64_t t0 = tt_monotonic_100ns();
+        uint64_t next_check = t0 + 20000ull;       /* 2 ms */
+        const uint64_t steal_at = t0 + 5000000ull; /* 500 ms */
+        for (;;) {
+            v = 0;
             if (__atomic_compare_exchange_n(&q->lock, &v, me, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
-            if ((tries % 20 == 0 && !tt_tty_pid_alive(v)) || tries > 1000)
+            const uint64_t now = tt_monotonic_100ns();
+            if (v && ((now >= next_check && !tt_tty_pid_alive(v)) || now >= steal_at)) {
                 if (__atomic_compare_exchange_n(&q->lock, &v, me, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+            }
+            if (now >= next_check) next_check = now + 20000ull;
             const struct timespec wait = { 0, 100000 };
             nanosleep(&wait, nullptr);
         }
@@ -113,36 +130,42 @@ static inline void inq_sync_locked(tt_console_shm *s)
 }
 static inline size_t q_size()
 {
-    if (tt_console_shm *s = tt_tty_shm()) return __atomic_load_n(&s->inq.count, __ATOMIC_ACQUIRE) + priv_queue.size();
+    SessRef sr;
+    if (tt_console_shm *s = sr.shm()) return __atomic_load_n(&s->inq.count, __ATOMIC_ACQUIRE) + priv_queue.size();
     return priv_queue.size();
 }
-static inline void inq_drain_overflow_locked(tt_console_shm *s)
+static inline bool inq_drain_overflow_locked(tt_console_shm *s)
 {
+    bool moved = false;
     while (!priv_queue.empty() && s->inq.count < TT_CONSOLE_SHM_INQ_CAP) {
         uint32_t idx = (s->inq.head + s->inq.count) % (uint32_t)TT_CONSOLE_SHM_INQ_CAP;
         INPUT_RECORD_ r = priv_queue.front();
         priv_queue.pop_front();
         memcpy(&s->inq.recs[idx], &r, sizeof r);
         __atomic_store_n(&s->inq.count, s->inq.count + 1u, __ATOMIC_RELEASE);
+        moved = true;
     }
+    return moved;
 }
 static inline bool q_empty() { return q_size() == 0; }
 static inline void q_push_back(INPUT_RECORD_ r)
 {
     if (push_pad) r.pad = push_pad;
-    if (tt_console_shm *s = tt_tty_shm()) {
+    SessRef sr;
+    if (tt_console_shm *s = sr.shm()) {
         bool pushed = false;
         {
             InqLock il(&s->inq);
+            if (inq_drain_overflow_locked(s)) pushed = true;
             if (priv_queue.empty() && s->inq.count < TT_CONSOLE_SHM_INQ_CAP) {
                 uint32_t idx = (s->inq.head + s->inq.count) % (uint32_t)TT_CONSOLE_SHM_INQ_CAP;
                 memcpy(&s->inq.recs[idx], &r, sizeof r);
                 __atomic_store_n(&s->inq.count, s->inq.count + 1u, __ATOMIC_RELEASE);
-                inq_sync_locked(s);
                 pushed = true;
             } else {
                 priv_queue.push_back(r);
             }
+            if (pushed) inq_sync_locked(s);
         }
         if (pushed) inq_wake(s);
         return;
@@ -151,7 +174,8 @@ static inline void q_push_back(INPUT_RECORD_ r)
 }
 static inline void q_push_front(INPUT_RECORD_ r)
 {
-    if (tt_console_shm *s = tt_tty_shm()) {
+    SessRef sr;
+    if (tt_console_shm *s = sr.shm()) {
         bool pushed = false;
         {
             InqLock il(&s->inq);
@@ -176,7 +200,8 @@ static inline void q_push_front(INPUT_RECORD_ r)
 static inline void q_clear()
 {
     priv_queue.clear();
-    if (tt_console_shm *s = tt_tty_shm()) {
+    SessRef sr;
+    if (tt_console_shm *s = sr.shm()) {
         InqLock il(&s->inq);
         s->inq.head = 0;
         __atomic_store_n(&s->inq.count, 0u, __ATOMIC_RELEASE);
@@ -265,7 +290,8 @@ void inq_watch_kick()
     __atomic_add_fetch(&inq_watch_gen, 1u, __ATOMIC_SEQ_CST);
     __atomic_store_n(&inq_watch_arm, 1u, __ATOMIC_SEQ_CST);
     syscall(SYS_futex, &inq_watch_arm, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
-    if (tt_console_shm *s = tt_tty_shm()) inq_wake(s);
+    SessRef sr;
+    if (tt_console_shm *s = sr.shm()) inq_wake(s);
 }
 /* qlock; its end shows the echo of reads and wakes the waiters publish_locked found */
 void flush_echo();
@@ -292,7 +318,10 @@ public:
 void publish_locked()
 {
     const uint32_t cnt = (uint32_t)q_size();
-    if (!tt_tty_shm()) tt_console_sess_set_input_count(cnt);
+    {
+        SessRef sr;
+        if (!sr.shm()) tt_console_sess_set_input_count(cnt);
+    }
     __atomic_store_n(&queued, cnt, __ATOMIC_SEQ_CST);
     wake_due = any_waited() && cnt;
     if (!cnt && any_waited()) watch_kick();
@@ -989,48 +1018,57 @@ struct Records {
 void take_events(Records &out, DWORD n, bool remove, bool ansi)
 {
     size_t taken = 0;
-    tt_console_shm *s = tt_tty_shm();
     {
-        InqLock il(s ? &s->inq : nullptr);
-        auto sz = [&]() -> size_t { return s ? (s->inq.count + priv_queue.size()) : priv_queue.size(); };
-        auto get_at = [&](size_t idx) -> INPUT_RECORD_ {
-            if (!s) return priv_queue[idx];
-            if (idx >= s->inq.count) return priv_queue[idx - s->inq.count];
-            INPUT_RECORD_ r;
-            memcpy(&r, &s->inq.recs[(s->inq.head + idx) % TT_CONSOLE_SHM_INQ_CAP], sizeof r);
-            return r;
-        };
-        const size_t avail = sz();
-        if (ansi) {
-            std::deque<INPUT_RECORD_> a = remove || ansi_peek.empty() ? ansi_rem : ansi_peek;
-            for (; a.size() < n && taken < avail; taken++) append_ansi(a, get_at(taken));
-            out.n = a.size() < n ? a.size() : n;
-            out.many.assign(a.begin(), a.begin() + (ptrdiff_t)out.n);
-            if (remove || taken) (remove ? ansi_rem : ansi_peek).assign(a.begin() + (ptrdiff_t)out.n, a.end());
-        } else {
-            out.n = taken = avail < n ? avail : n;
-            if (taken > sizeof out.few / sizeof *out.few) {
-                out.many.resize(taken);
-                for (size_t i = 0; i < taken; i++) out.many[i] = get_at(i);
+        SessRef sr;
+        tt_console_shm *s = sr.shm();
+        bool drained_only = false;
+        {
+            InqLock il(s ? &s->inq : nullptr);
+            if (s && inq_drain_overflow_locked(s)) drained_only = true;
+            auto sz = [&]() -> size_t { return s ? (s->inq.count + priv_queue.size()) : priv_queue.size(); };
+            auto get_at = [&](size_t idx) -> INPUT_RECORD_ {
+                if (!s) return priv_queue[idx];
+                if (idx >= s->inq.count) return priv_queue[idx - s->inq.count];
+                INPUT_RECORD_ r;
+                memcpy(&r, &s->inq.recs[(s->inq.head + idx) % TT_CONSOLE_SHM_INQ_CAP], sizeof r);
+                return r;
+            };
+            const size_t avail = sz();
+            if (ansi) {
+                std::deque<INPUT_RECORD_> a = remove || ansi_peek.empty() ? ansi_rem : ansi_peek;
+                for (; a.size() < n && taken < avail; taken++) append_ansi(a, get_at(taken));
+                out.n = a.size() < n ? a.size() : n;
+                out.many.assign(a.begin(), a.begin() + (ptrdiff_t)out.n);
+                if (remove || taken) (remove ? ansi_rem : ansi_peek).assign(a.begin() + (ptrdiff_t)out.n, a.end());
             } else {
-                for (size_t i = 0; i < taken; i++) out.few[i] = get_at(i);
+                out.n = taken = avail < n ? avail : n;
+                if (taken > sizeof out.few / sizeof *out.few) {
+                    out.many.resize(taken);
+                    for (size_t i = 0; i < taken; i++) out.many[i] = get_at(i);
+                } else {
+                    for (size_t i = 0; i < taken; i++) out.few[i] = get_at(i);
+                }
             }
-        }
-        for (INPUT_RECORD_ *p = out.many.empty() ? out.few : out.many.data(), *e = p + out.n; p < e; p++) p->pad = 0;
-        if (remove || !ansi) ansi_peek.clear();
-        if (remove && taken) {
-            if (s) {
-                size_t from_shm = taken < s->inq.count ? taken : s->inq.count;
-                size_t from_priv = taken - from_shm;
-                s->inq.head = (s->inq.head + (uint32_t)from_shm) % (uint32_t)TT_CONSOLE_SHM_INQ_CAP;
-                __atomic_store_n(&s->inq.count, s->inq.count - (uint32_t)from_shm, __ATOMIC_RELEASE);
-                if (from_priv) priv_queue.erase(priv_queue.begin(), priv_queue.begin() + (ptrdiff_t)from_priv);
-                inq_drain_overflow_locked(s);
+            for (INPUT_RECORD_ *p = out.many.empty() ? out.few : out.many.data(), *e = p + out.n; p < e; p++) p->pad = 0;
+            if (remove || !ansi) ansi_peek.clear();
+            if (remove && taken) {
+                if (s) {
+                    size_t from_shm = taken < s->inq.count ? taken : s->inq.count;
+                    size_t from_priv = taken - from_shm;
+                    s->inq.head = (s->inq.head + (uint32_t)from_shm) % (uint32_t)TT_CONSOLE_SHM_INQ_CAP;
+                    __atomic_store_n(&s->inq.count, s->inq.count - (uint32_t)from_shm, __ATOMIC_RELEASE);
+                    if (from_priv) priv_queue.erase(priv_queue.begin(), priv_queue.begin() + (ptrdiff_t)from_priv);
+                    inq_drain_overflow_locked(s);
+                    inq_sync_locked(s);
+                    drained_only = false;
+                } else {
+                    priv_queue.erase(priv_queue.begin(), priv_queue.begin() + (ptrdiff_t)taken);
+                }
+            } else if (s && drained_only) {
                 inq_sync_locked(s);
-            } else {
-                priv_queue.erase(priv_queue.begin(), priv_queue.begin() + (ptrdiff_t)taken);
             }
         }
+        if (s && drained_only) inq_wake(s);
     }
     publish_locked();
 }
@@ -1162,23 +1200,28 @@ static BOOL write_events(HANDLE h, const INPUT_RECORD_ *b, DWORD n, DWORD *done,
             if (ansi && r.EventType == KEY_EVENT) { char c = r.Event.Key.uChar.AsciiChar; WCHAR w = (unsigned char)c; if ((unsigned char)c >= 0x80) tt_mb_to_utf16(tt_console_cp(false), &c, 1, &w, 1); r.Event.Key.uChar.UnicodeChar = w; }
             if (vt && r.EventType == KEY_EVENT) push_vt_key(r.Event.Key);
             else if (n == 1 && r.EventType == MOUSE_EVENT) {
-                tt_console_shm *s = tt_tty_shm();
-                bool coalesced = false;
-                if (!priv_queue.empty()) {
-                    if (priv_queue.back().EventType == MOUSE_EVENT) { priv_queue.back() = r; coalesced = true; }
-                } else if (s) {
+                SessRef sr;
+                tt_console_shm *s = sr.shm();
+                bool coalesced = false, drained = false;
+                if (s) {
                     InqLock il(&s->inq);
-                    if (s->inq.count > 0) {
+                    drained = inq_drain_overflow_locked(s);
+                    if (!priv_queue.empty()) {
+                        if (priv_queue.back().EventType == MOUSE_EVENT) { priv_queue.back() = r; coalesced = true; }
+                    } else if (s->inq.count > 0) {
                         uint32_t last = (s->inq.head + s->inq.count - 1u) % (uint32_t)TT_CONSOLE_SHM_INQ_CAP;
                         if (s->inq.recs[last].EventType == MOUSE_EVENT) {
                             memcpy(&s->inq.recs[last], &r, sizeof r);
-                            inq_sync_locked(s);
                             coalesced = true;
                         }
                     }
+                    if (drained || coalesced) inq_sync_locked(s);
+                } else if (!priv_queue.empty() && priv_queue.back().EventType == MOUSE_EVENT) {
+                    priv_queue.back() = r;
+                    coalesced = true;
                 }
-                if (coalesced) inq_wake(s);
-                else q_push_back(r);
+                if (drained || coalesced) inq_wake(s);
+                if (!coalesced) q_push_back(r);
             } else q_push_back(r);
         }
         serve_readers();
@@ -1199,24 +1242,30 @@ namespace {
 /* is there a character in the queue? The events before it are dropped. qlock held */
 bool next_char()
 {
-    if (tt_console_shm *s = tt_tty_shm()) {
-        InqLock il(&s->inq);
-        bool dropped = false;
-        while (s->inq.count > 0) {
-            INPUT_RECORD_ r;
-            memcpy(&r, &s->inq.recs[s->inq.head], sizeof r);
-            const KEY_EVENT_RECORD_ &k = r.Event.Key;
-            if (r.EventType == KEY_EVENT && k.uChar.UnicodeChar && (k.bKeyDown || k.wVirtualKeyCode == 0x12 /* VK_MENU */)) {
-                if (dropped) inq_sync_locked(s);
-                return true;
+    SessRef sr;
+    if (tt_console_shm *s = sr.shm()) {
+        bool found = false, drained = false;
+        {
+            InqLock il(&s->inq);
+            bool changed = inq_drain_overflow_locked(s);
+            drained = changed;
+            while (s->inq.count > 0) {
+                INPUT_RECORD_ r;
+                memcpy(&r, &s->inq.recs[s->inq.head], sizeof r);
+                const KEY_EVENT_RECORD_ &k = r.Event.Key;
+                if (r.EventType == KEY_EVENT && k.uChar.UnicodeChar && (k.bKeyDown || k.wVirtualKeyCode == 0x12 /* VK_MENU */)) {
+                    found = true;
+                    break;
+                }
+                s->inq.head = (s->inq.head + 1u) % (uint32_t)TT_CONSOLE_SHM_INQ_CAP;
+                __atomic_store_n(&s->inq.count, s->inq.count - 1u, __ATOMIC_RELEASE);
+                inq_drain_overflow_locked(s);
+                changed = true;
             }
-            s->inq.head = (s->inq.head + 1u) % (uint32_t)TT_CONSOLE_SHM_INQ_CAP;
-            __atomic_store_n(&s->inq.count, s->inq.count - 1u, __ATOMIC_RELEASE);
-            inq_drain_overflow_locked(s);
-            dropped = true;
+            if (changed) inq_sync_locked(s);
         }
-        if (dropped) inq_sync_locked(s);
-        return false;
+        if (drained) inq_wake(s);
+        return found;
     }
     for (; !priv_queue.empty(); priv_queue.pop_front()) {
         const KEY_EVENT_RECORD_ &k = priv_queue.front().Event.Key;
@@ -1228,33 +1277,40 @@ bool next_char()
 /* takes it; *shown: the terminal showed it already */
 bool pop_char(WCHAR *c, bool *shown, DWORD *state)
 {
-    if (tt_console_shm *s = tt_tty_shm()) {
-        InqLock il(&s->inq);
-        bool changed = false;
-        while (s->inq.count > 0) {
-            INPUT_RECORD_ r;
-            memcpy(&r, &s->inq.recs[s->inq.head], sizeof r);
-            KEY_EVENT_RECORD_ &k = r.Event.Key;
-            if (r.EventType == KEY_EVENT && k.uChar.UnicodeChar && (k.bKeyDown || k.wVirtualKeyCode == 0x12 /* VK_MENU */)) {
-                *c = k.uChar.UnicodeChar; *shown = r.pad == SHOWN; *state = k.dwControlKeyState;
-                if (k.bKeyDown && k.wRepeatCount > 1) {
-                    k.wRepeatCount--;
-                    memcpy(&s->inq.recs[s->inq.head], &r, sizeof r);
-                } else {
-                    s->inq.head = (s->inq.head + 1u) % (uint32_t)TT_CONSOLE_SHM_INQ_CAP;
-                    __atomic_store_n(&s->inq.count, s->inq.count - 1u, __ATOMIC_RELEASE);
-                    inq_drain_overflow_locked(s);
+    SessRef sr;
+    if (tt_console_shm *s = sr.shm()) {
+        bool found = false, drained = false;
+        {
+            InqLock il(&s->inq);
+            bool changed = inq_drain_overflow_locked(s);
+            drained = changed;
+            while (s->inq.count > 0) {
+                INPUT_RECORD_ r;
+                memcpy(&r, &s->inq.recs[s->inq.head], sizeof r);
+                KEY_EVENT_RECORD_ &k = r.Event.Key;
+                if (r.EventType == KEY_EVENT && k.uChar.UnicodeChar && (k.bKeyDown || k.wVirtualKeyCode == 0x12 /* VK_MENU */)) {
+                    *c = k.uChar.UnicodeChar; *shown = r.pad == SHOWN; *state = k.dwControlKeyState;
+                    if (k.bKeyDown && k.wRepeatCount > 1) {
+                        k.wRepeatCount--;
+                        memcpy(&s->inq.recs[s->inq.head], &r, sizeof r);
+                    } else {
+                        s->inq.head = (s->inq.head + 1u) % (uint32_t)TT_CONSOLE_SHM_INQ_CAP;
+                        __atomic_store_n(&s->inq.count, s->inq.count - 1u, __ATOMIC_RELEASE);
+                        inq_drain_overflow_locked(s);
+                    }
+                    changed = true;
+                    found = true;
+                    break;
                 }
-                inq_sync_locked(s);
-                return true;
+                s->inq.head = (s->inq.head + 1u) % (uint32_t)TT_CONSOLE_SHM_INQ_CAP;
+                __atomic_store_n(&s->inq.count, s->inq.count - 1u, __ATOMIC_RELEASE);
+                inq_drain_overflow_locked(s);
+                changed = true;
             }
-            s->inq.head = (s->inq.head + 1u) % (uint32_t)TT_CONSOLE_SHM_INQ_CAP;
-            __atomic_store_n(&s->inq.count, s->inq.count - 1u, __ATOMIC_RELEASE);
-            inq_drain_overflow_locked(s);
-            changed = true;
+            if (changed) inq_sync_locked(s);
         }
-        if (changed) inq_sync_locked(s);
-        return false;
+        if (drained) inq_wake(s);
+        return found;
     }
     if (!next_char()) return false;
     INPUT_RECORD_ &r = priv_queue.front();
@@ -1489,13 +1545,20 @@ int64_t tt_console_getch(bool wide, bool look)
         publish_locked();
         bool found = std::any_of(ansi_rem.begin(), ansi_rem.end(), has_key);
         if (!found) {
-            if (tt_console_shm *s = tt_tty_shm()) {
-                InqLock il(&s->inq);
-                for (uint32_t i = 0; i < s->inq.count; i++) {
-                    INPUT_RECORD_ r;
-                    memcpy(&r, &s->inq.recs[(s->inq.head + i) % (uint32_t)TT_CONSOLE_SHM_INQ_CAP], sizeof r);
-                    if (has_key(r)) { found = true; break; }
+            SessRef sr;
+            if (tt_console_shm *s = sr.shm()) {
+                bool drained = false;
+                {
+                    InqLock il(&s->inq);
+                    if (inq_drain_overflow_locked(s)) { inq_sync_locked(s); drained = true; }
+                    for (uint32_t i = 0; i < s->inq.count; i++) {
+                        INPUT_RECORD_ r;
+                        memcpy(&r, &s->inq.recs[(s->inq.head + i) % (uint32_t)TT_CONSOLE_SHM_INQ_CAP], sizeof r);
+                        if (has_key(r)) { found = true; break; }
+                    }
+                    if (!found) found = std::any_of(priv_queue.begin(), priv_queue.end(), has_key);
                 }
+                if (drained) inq_wake(s);
             } else {
                 found = std::any_of(priv_queue.begin(), priv_queue.end(), has_key);
             }
@@ -1530,9 +1593,8 @@ static bool wait_is_input(const tt_object *o)
 extern "C" WINAPI bool tt_console_file_signaled(const tt_object *o)
 {
     if (!wait_is_input(o)) return true;
-    tt_console_shm *s = tt_tty_shm();
     return __atomic_load_n(&queued, __ATOMIC_SEQ_CST) != 0 ||
-           (s && __atomic_load_n(&s->input_count, __ATOMIC_ACQUIRE) != 0) ||
+           tt_console_sess_peek_input_count() != 0 ||
            tt_console_input_ready();
 }
 /* the same before a wait: with what was typed meanwhile (no lock held) */
@@ -1556,7 +1618,7 @@ extern "C" WINAPI void tt_console_wait_changed(tt_object *o, bool starts)
     }
     if (!starts) return;
     inq_watch_kick();
-    if (headless() && !q_size()) return;
+    if (headless() && !__atomic_load_n(&queued, __ATOMIC_SEQ_CST) && !tt_console_sess_peek_input_count()) return;
     static pthread_once_t once = PTHREAD_ONCE_INIT;   /* looks at the terminal, or wakes for events that came just now */
     pthread_once(&once, watch_start);
     watch_kick();

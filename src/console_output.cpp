@@ -24,6 +24,8 @@
 #include "util/mb_tail.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <linux/futex.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -120,7 +122,7 @@ struct Buffer {
     }
     bool resize(int nw, int nh)
     {
-        if (nw <= 0 || nh <= 0 || (uint64_t)nw * (uint64_t)nh > MAX_CONSOLE_CELLS) return false;
+        if (nw <= 0 || nh <= 0 || nw > 32767 || nh > 32767 || (uint64_t)nw * (uint64_t)nh > MAX_CONSOLE_CELLS) return false;
         size_t total = (size_t)nw * (size_t)nh;
         Cell *n = (Cell *)malloc(total * sizeof(Cell));
         if (!n) return false;
@@ -197,9 +199,15 @@ static tt_console_sess *sess_from_fd(int fd)
     if (!s) { munmap(m, sizeof(tt_console_shm)); close(fd); return nullptr; }
     return s;
 }
+static inline uint32_t pack_dims(int w, int h) { return (uint32_t)(uint16_t)w | ((uint32_t)(uint16_t)h << 16); }
+static inline void wake_shm_inq(tt_console_sess *s)
+{
+    if (s && s->shm && __atomic_load_n(&s->shm->inq.waiters, __ATOMIC_ACQUIRE))
+        syscall(SYS_futex, &s->shm->inq.seq, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
+}
 static tt_console_sess *sess_create_new(int w, int h, bool has_window)
 {
-    if (w <= 0 || h <= 0 || (uint64_t)w * (uint64_t)h > TT_CONSOLE_SHM_CELLS) { w = 80; h = 25; }
+    if (w <= 0 || h <= 0 || w > 32767 || h > 32767 || (uint64_t)w * (uint64_t)h > TT_CONSOLE_SHM_CELLS) { w = 80; h = 25; }
     int fd = (int)syscall(SYS_memfd_create, "titania-con2", 1u /* MFD_CLOEXEC */);
     if (fd < 0) return nullptr;
     if (!tt_fd_fill(fd, sizeof(tt_console_shm))) { close(fd); return nullptr; }
@@ -210,7 +218,7 @@ static tt_console_sess *sess_create_new(int w, int h, bool has_window)
     shm->orphaned = 0;
     shm->input_count = 0;
     shm->has_window = has_window ? 1u : 0u;
-    shm->w = w; shm->h = h;
+    shm->dims = pack_dims(w, h);
     shm->cx = 0; shm->cy = 0; shm->top = 0;
     shm->win_l = 0; shm->win_t = 0; shm->win_r = (int16_t)(w - 1); shm->win_b = (int16_t)(h - 1);
     shm->attr = 0x07; shm->popup = 0xF5;
@@ -227,13 +235,9 @@ static void shm_pull(Buffer *b)
 {
     if (!b || !b->primary || !b->sess || !b->sess->shm) return;
     tt_console_shm *shm = b->sess->shm;
-    int sw = 0, sh = 0;
-    for (int tries = 0; tries < 4; tries++) {
-        sw = __atomic_load_n(&shm->w, __ATOMIC_ACQUIRE);
-        sh = __atomic_load_n(&shm->h, __ATOMIC_ACQUIRE);
-        if (sw == __atomic_load_n(&shm->w, __ATOMIC_ACQUIRE) && sh == __atomic_load_n(&shm->h, __ATOMIC_ACQUIRE)) break;
-    }
-    if (sw > 0 && sh > 0 && (uint64_t)sw * (uint64_t)sh <= MAX_CONSOLE_CELLS &&
+    const uint32_t dims = __atomic_load_n(&shm->dims, __ATOMIC_ACQUIRE);
+    const int sw = (int)(dims & 0xFFFFu), sh = (int)(dims >> 16);
+    if (sw > 0 && sh > 0 && sw <= 32767 && sh <= 32767 && (uint64_t)sw * (uint64_t)sh <= MAX_CONSOLE_CELLS &&
         b->shm_ensure_cells((size_t)sw * (size_t)sh, false)) {
         b->w = sw; b->h = sh;
         b->top = shm->top % b->h;
@@ -260,8 +264,7 @@ static void shm_push(Buffer *b)
         shm->popup = b->popup;
         shm->out_mode = b->mode;
         memcpy(shm->colors, b->colors, sizeof shm->colors);
-        __atomic_store_n(&shm->w, b->w, __ATOMIC_RELEASE);
-        __atomic_store_n(&shm->h, b->h, __ATOMIC_RELEASE);
+        __atomic_store_n(&shm->dims, pack_dims(b->w, b->h), __ATOMIC_RELEASE);
     }
 }
 static tt_console_sess *ensure_sess_locked(int def_w = 80, int def_h = 25)
@@ -623,7 +626,7 @@ static void sync_winch(Buffer *b)
     struct winsize ws = {};
     if (ioctl(b->fd, TIOCGWINSZ, &ws) || !ws.ws_col || !ws.ws_row) return;
     int nw = ws.ws_col, nh = ws.ws_row;
-    if ((uint64_t)nw * (uint64_t)nh > MAX_CONSOLE_CELLS) return;
+    if (nw > 32767 || nh > 32767 || (uint64_t)nw * (uint64_t)nh > MAX_CONSOLE_CELLS) return;
     int old_ww = b->window.Right - b->window.Left + 1;
     int old_wh = b->window.Bottom - b->window.Top + 1;
     if (nw == old_ww && nh == old_wh) return;
@@ -654,13 +657,14 @@ Buffer *primary(int fd)
         if (fd >= 0 && isatty(fd) && pcon_out_fd() < 0) tt_console_ensure_winch();
         if (tt_spawn_console_info(&sflags, &pw, &ph) && (sflags & TT_SCON_PSEUDOCONSOLE) && pw > 0 && ph > 0) {
             w = pw; h = ph;
-        } else if (fd >= 0 && !ioctl(fd, TIOCGWINSZ, &ws) && ws.ws_col && ws.ws_row && (uint64_t)ws.ws_col * (uint64_t)ws.ws_row <= MAX_CONSOLE_CELLS) {
+        } else if (fd >= 0 && !ioctl(fd, TIOCGWINSZ, &ws) && ws.ws_col && ws.ws_row &&
+                   ws.ws_col <= 32767 && ws.ws_row <= 32767 && (uint64_t)ws.ws_col * (uint64_t)ws.ws_row <= MAX_CONSOLE_CELLS) {
             w = ws.ws_col; h = ws.ws_row;
         }
         tt_console_sess *s = ensure_sess_locked(w, h);
-        int sw = (s && s->shm) ? __atomic_load_n(&s->shm->w, __ATOMIC_ACQUIRE) : 0;
-        int sh = (s && s->shm) ? __atomic_load_n(&s->shm->h, __ATOMIC_ACQUIRE) : 0;
-        if (s && s->shm && sw > 0 && sh > 0 && (uint64_t)sw * (uint64_t)sh <= MAX_CONSOLE_CELLS) {
+        const uint32_t sdims = (s && s->shm) ? __atomic_load_n(&s->shm->dims, __ATOMIC_ACQUIRE) : 0;
+        const int sw = (int)(sdims & 0xFFFFu), sh = (int)(sdims >> 16);
+        if (s && s->shm && sw > 0 && sh > 0 && sw <= 32767 && sh <= 32767 && (uint64_t)sw * (uint64_t)sh <= MAX_CONSOLE_CELLS) {
             primary_buf = new (std::nothrow) Buffer;
             if (!primary_buf) return nullptr;
             primary_buf->primary = true;
@@ -1344,6 +1348,18 @@ void tt_console_written(int fd, const void *buf, size_t n)
     }
     free(raw_u);
 }
+static void write_active_tty(Buffer *b, const WCHAR *s, size_t n)
+{
+    if (!s || !n) return;
+    std::string out;
+    if (b->sync_cursor) { b->sync_cursor = false; move(out, b, b->cx, b->cy); }
+    out += tt_u16_to_utf8(s, n);
+    flush_fd(b->fd, out);
+    int x0 = b->w, y0 = b->h, x1 = -1, y1 = -1;
+    put_text(b, s, n, &x0, &y0, &x1, &y1);
+    shm_push(b);
+}
+
 void tt_console_output_winch(void) { __atomic_store_n(&out_resized, 1, __ATOMIC_RELEASE); }
 
 /* file.cpp: WriteFile on an off-screen buffer or ConDrv\Output handle; false when h is neither */
@@ -1363,15 +1379,7 @@ bool tt_console_buffer_write(HANDLE h, const void *buf, DWORD n, DWORD *written,
         if (pcon_out_fd() >= 0) {
             if (w.data && w.len) pcon_write_console(b, w.data, w.len);
         } else if (b == active && b->primary && b->fd >= 0) {
-            if (w.data && w.len) {
-                std::string out;
-                if (b->sync_cursor) { b->sync_cursor = false; move(out, b, b->cx, b->cy); }
-                out += tt_u16_to_utf8(w.data, w.len);
-                flush_fd(b->fd, out);
-                int x0 = b->w, y0 = b->h, x1 = -1, y1 = -1;
-                put_text(b, w.data, w.len, &x0, &y0, &x1, &y1);
-                shm_push(b);
-            }
+            write_active_tty(b, w.data, w.len);
         } else {
             int x0 = b->w, y0 = b->h, x1 = -1, y1 = -1;
             if (w.data && w.len) put_text(b, w.data, w.len, &x0, &y0, &x1, &y1);
@@ -1397,15 +1405,7 @@ static BOOL write_console_w_host(HANDLE h, const WCHAR *s, DWORD n, DWORD *writt
         if (pcon_out_fd() >= 0) {
             if (n) pcon_write_console(b, s, n);
         } else if (b == active && b->primary && b->fd >= 0) {
-            if (n) {
-                std::string out;
-                if (b->sync_cursor) { b->sync_cursor = false; move(out, b, b->cx, b->cy); }
-                out += tt_u16_to_utf8(s, n);
-                flush_fd(b->fd, out);
-                int x0 = b->w, y0 = b->h, x1 = -1, y1 = -1;
-                put_text(b, s, n, &x0, &y0, &x1, &y1);
-                shm_push(b);
-            }
+            write_active_tty(b, s, n);
         } else {
             int x0 = b->w, y0 = b->h, x1 = -1, y1 = -1;
             if (n) put_text(b, s, n, &x0, &y0, &x1, &y1);
@@ -2338,6 +2338,20 @@ tt_console_sess *tt_console_sess_current(void)
     tt::ScopedLock l(lock);
     return sess_ref(ensure_sess_locked());
 }
+tt_console_sess *tt_console_sess_peek(void)
+{
+    pthread_mutex_lock(&sess_cnt_lock);
+    tt_console_sess *s = sess_ref(g_sess);
+    pthread_mutex_unlock(&sess_cnt_lock);
+    return s;
+}
+uint32_t tt_console_sess_peek_input_count(void)
+{
+    pthread_mutex_lock(&sess_cnt_lock);
+    uint32_t n = (g_sess && g_sess->shm) ? __atomic_load_n(&g_sess->shm->input_count, __ATOMIC_ACQUIRE) : 0u;
+    pthread_mutex_unlock(&sess_cnt_lock);
+    return n;
+}
 int tt_console_current_shm_fd(void)
 {
     if (!tt_console_attached()) return -1;
@@ -2359,6 +2373,7 @@ bool tt_console_sess_attach_fd(int fd)
     g_sess = s;
     pthread_mutex_unlock(&sess_cnt_lock);
     if (old) {
+        wake_shm_inq(old);
         sess_remove_pid(old->shm, (uint32_t)getpid());
         tt_console_sess_release(old);
     }
@@ -2410,6 +2425,7 @@ void tt_console_sess_alloc_new(int w, int h, bool has_window)
     pthread_mutex_unlock(&sess_cnt_lock);
     tt_tty_bind(ns ? ns->fd : -1);
     if (old) {
+        wake_shm_inq(old);
         sess_remove_pid(old->shm, (uint32_t)getpid());
         tt_console_sess_release(old);
     }
@@ -2432,6 +2448,7 @@ void tt_console_sess_detach(void)
         pthread_mutex_unlock(&sess_cnt_lock);
         tt_tty_bind(-1);
         if (old) {
+            wake_shm_inq(old);
             bool still_shared = false;
             if (old->shm) {
                 sess_remove_pid(old->shm, (uint32_t)getpid());

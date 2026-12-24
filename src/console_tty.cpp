@@ -258,6 +258,7 @@ static void leave(bool ends);
 void tt_tty_bind(int fd)
 {
     leave(false);
+    __atomic_store_n(&bound, false, __ATOMIC_RELEASE);
     if (view && __atomic_load_n(&view->inq.waiters, __ATOMIC_ACQUIRE))
         syscall(SYS_futex, &view->inq.seq, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
     if (fd < 0) return;
@@ -282,7 +283,6 @@ void tt_tty_bind(int fd)
     __atomic_store_n(&bound, true, __ATOMIC_RELEASE);
 }
 bool tt_tty_bound(void) { return __atomic_load_n(&bound, __ATOMIC_ACQUIRE); }
-tt_console_shm *tt_tty_shm(void) { return __atomic_load_n(&bound, __ATOMIC_ACQUIRE) ? view : nullptr; }
 bool tt_tty_pid_alive(uint32_t pid) { return alive(pid); }
 /* what this process does with the terminal from now on. false: the terminal is not its to change, and nothing is claimed */
 bool tt_tty_claim(uint32_t what)
