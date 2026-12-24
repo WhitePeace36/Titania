@@ -453,23 +453,17 @@ static WINAPI BOOLEAN tt_CreateSymbolicLinkW(const WCHAR *link, const WCHAR *tar
             save_rt = true; rt_flags = 0;
             rt_sub = std::string("\\??\\") + rest;
             rt_print = (tu[1] == '\\') ? orig_t : std::string(rest);
-            if (is_vol) t = tt_win_to_unix((orig_t + (rest[44] ? "" : "\\")).c_str());
-            /* what has no Linux path (a volume that is not there; bug: read through NULL) is kept as it is written */
-            if (!t && !(is_vol && strchr(rest, '/'))) t = strdup((std::string(".tt-nt-target/") + rest).c_str());
-            free(tu); tu = nullptr;
-        }
-    } else if (tt_win_path_is_unc(tu) && tu[2] && !strchr("\\/.", tu[2])) {   /* a server's (bug: ERROR_PATH_NOT_FOUND) */
-        size_t fo;
-        tt::Malloc<WCHAR> full(tt_rtl_full_alloc(tt::U16(tu), &fo, nullptr));
-        if (full && full[0] == '\\' && full[1] == '\\' && full[2] != '.') {
-            save_rt = true; rt_flags = 0;
-            rt_sub = std::string("\\??\\UNC") + (tt::U8(full).c_str() + 1);
-            rt_print = orig_t;
-            t = strdup((".tt-nt-target/" + rt_sub.substr(4)).c_str());
-            free(tu); tu = nullptr;
+            if (!is_vol) {
+                t = strdup((std::string(".tt-nt-target/") + rest).c_str());
+                free(tu); tu = nullptr;
+            } else if (!rest[44]) {
+                std::string vp = std::string(tu) + "\\";
+                t = tt_win_to_unix(vp.c_str());
+                free(tu); tu = nullptr;
+            }
         }
     }
-    if (!t && tu) {
+    if (!t && tu) {   /* (without tu: a volume that is not there; bug: read through NULL) */
         bool absolute = (tu[0] && tu[1] == ':') || tu[0] == '\\' || tu[0] == '/';
         if (absolute) {
             if (!save_rt && tu[0] && tu[1] == ':') {
