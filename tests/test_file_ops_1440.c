@@ -171,6 +171,23 @@ static BOOL set_dacl_rights(const WCHAR *p, DWORD allow_mask, DWORD deny_mask, B
     SetSecurityDescriptorControl(&sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED);
     return SetFileSecurityW(p, DACL_SECURITY_INFORMATION, &sd);
 }
+static BOOL set_label(const WCHAR *p, BYTE *il_sid)
+{
+    SECURITY_DESCRIPTOR sd;
+    BYTE sacl_buf[64];
+    memset(sacl_buf, 0, sizeof sacl_buf);
+    ACL *sacl = (ACL *)sacl_buf;
+    InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION);
+    InitializeAcl(sacl, sizeof sacl_buf, ACL_REVISION);
+    /* SYSTEM_MANDATORY_LABEL_ACE: type 0x11, flags 0, size 20, mask 1 (NO_WRITE_UP), 12-byte SID */
+    BYTE *ace = sacl_buf + sizeof(ACL);
+    ace[0] = 0x11; ace[1] = 0; ace[2] = 20; ace[3] = 0;
+    ace[4] = 1; ace[5] = 0; ace[6] = 0; ace[7] = 0;
+    memcpy(ace + 8, il_sid, 12);
+    sacl->AceCount = 1;
+    SetSecurityDescriptorSacl(&sd, TRUE, sacl, FALSE);
+    return SetFileSecurityW(p, LABEL_SECURITY_INFORMATION, &sd);
+}
 static void test_w19_98(void)
 {
     const WCHAR *d_nodc = join(g_dir, L"w19_98_nodc");
@@ -237,6 +254,68 @@ static void test_w19_98(void)
     SetLastError(0);
     CHECK(!RemoveDirectoryW(gsub_empty) && GetLastError() == ERROR_ACCESS_DENIED && GetFileAttributesW(gsub_empty) != INVALID_FILE_ATTRIBUTES,
           "RemoveDirectory(gsub_empty) lacks SYNCHRONIZE: err=%lu", GLE);
+
+    /* W19-98 MIC/IL checks (RUN20 DJ.2): Low-IL vs default-Medium, Med-IL vs High-label file/folder */
+    {
+        static BYTE sid_il_low[12]  = { 1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x10, 0, 0 }; /* S-1-16-4096 */
+        static BYTE sid_il_med[12]  = { 1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x20, 0, 0 }; /* S-1-16-8192 */
+        static BYTE sid_il_high[12] = { 1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x30, 0, 0 }; /* S-1-16-12288 */
+        const WCHAR *d_med = join(g_dir, L"w19_98_il_med");
+        const WCHAR *d_high = join(g_dir, L"w19_98_il_high");
+        const WCHAR *f_def = join(d_med, L"f_def");
+        const WCHAR *sub_def = join(d_med, L"sub_def");
+        const WCHAR *f_low = join(d_med, L"f_low");
+        const WCHAR *f_hi_in_med = join(d_med, L"f_hi");
+        const WCHAR *f_hi_in_hi = join(d_high, L"f_hi");
+        const WCHAR *sub_hi_in_hi = join(d_high, L"sub_hi");
+        CHECK(CreateDirectoryW(d_med, NULL) && CreateDirectoryW(d_high, NULL), "il dirs");
+        CHECK(write_text(f_def, "1") && CreateDirectoryW(sub_def, NULL) && write_text(f_low, "2") &&
+              write_text(f_hi_in_med, "3") && write_text(f_hi_in_hi, "4") && CreateDirectoryW(sub_hi_in_hi, NULL), "il targets");
+        CHECK(set_dacl_rights(d_med, FILE_ALL_ACCESS, 0, FALSE) && set_dacl_rights(d_high, FILE_ALL_ACCESS, 0, FALSE), "il dir dacls");
+        CHECK(set_label(f_low, sid_il_low) && set_label(f_hi_in_med, sid_il_high) &&
+              set_label(d_high, sid_il_high) && set_label(f_hi_in_hi, sid_il_high) && set_label(sub_hi_in_hi, sid_il_high), "il labels: %lu", GLE);
+
+        HANDLE ptok = NULL, ltok = NULL, mtok = NULL;
+        CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &ptok), "OpenProcessToken: %lu", GLE);
+        if (ptok) {
+            if (DuplicateTokenEx(ptok, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &ltok)) {
+                TOKEN_MANDATORY_LABEL tml = { { sid_il_low, SE_GROUP_INTEGRITY } };
+                CHECK(SetTokenInformation(ltok, TokenIntegrityLevel, &tml, sizeof tml), "set low il: %lu", GLE);
+                CHECK(ImpersonateLoggedOnUser(ltok), "imp low: %lu", GLE);
+                /* Low-IL cannot delete default-Medium file or dir (no user.wine.sd), CAN delete low-label file */
+                SetLastError(0);
+                CHECK(!DeleteFileW(f_def) && GetLastError() == ERROR_ACCESS_DENIED && GetFileAttributesW(f_def) != INVALID_FILE_ATTRIBUTES,
+                      "Low-IL DeleteFile(default-Med): err=%lu", GLE);
+                SetLastError(0);
+                CHECK(!RemoveDirectoryW(sub_def) && GetLastError() == ERROR_ACCESS_DENIED && GetFileAttributesW(sub_def) != INVALID_FILE_ATTRIBUTES,
+                      "Low-IL RemoveDirectory(default-Med): err=%lu", GLE);
+                CHECK(DeleteFileW(f_low) && GetFileAttributesW(f_low) == INVALID_FILE_ATTRIBUTES,
+                      "Low-IL DeleteFile(label_low): err=%lu", GLE);
+                RevertToSelf();
+                CloseHandle(ltok);
+            }
+            if (DuplicateTokenEx(ptok, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &mtok)) {
+                TOKEN_MANDATORY_LABEL tml = { { sid_il_med, SE_GROUP_INTEGRITY } };
+                CHECK(SetTokenInformation(mtok, TokenIntegrityLevel, &tml, sizeof tml), "set med il: %lu", GLE);
+                CHECK(ImpersonateLoggedOnUser(mtok), "imp med: %lu", GLE);
+                /* Med-IL CANNOT delete High-label file/dir in High-label folder, CAN delete High-label file in Med folder via DELETE_CHILD */
+                SetLastError(0);
+                CHECK(!DeleteFileW(f_hi_in_hi) && GetLastError() == ERROR_ACCESS_DENIED && GetFileAttributesW(f_hi_in_hi) != INVALID_FILE_ATTRIBUTES,
+                      "Med-IL DeleteFile(high in high): err=%lu", GLE);
+                SetLastError(0);
+                CHECK(!RemoveDirectoryW(sub_hi_in_hi) && GetLastError() == ERROR_ACCESS_DENIED && GetFileAttributesW(sub_hi_in_hi) != INVALID_FILE_ATTRIBUTES,
+                      "Med-IL RemoveDirectory(high in high): err=%lu", GLE);
+                CHECK(DeleteFileW(f_hi_in_med) && GetFileAttributesW(f_hi_in_med) == INVALID_FILE_ATTRIBUTES,
+                      "Med-IL DeleteFile(high in med): err=%lu", GLE);
+                RevertToSelf();
+                CloseHandle(mtok);
+            }
+            CloseHandle(ptok);
+        }
+        DeleteFileW(f_def); RemoveDirectoryW(sub_def); DeleteFileW(f_low); DeleteFileW(f_hi_in_med);
+        DeleteFileW(f_hi_in_hi); RemoveDirectoryW(sub_hi_in_hi);
+        RemoveDirectoryW(d_med); RemoveDirectoryW(d_high);
+    }
 
     /* cleanup */
     set_dacl_rights(d_nodc, FILE_ALL_ACCESS, 0, FALSE);
@@ -396,6 +475,43 @@ static void test_sd_207a(void)
     CHECK(m1 != NULL && GetLastError() == ERROR_ALREADY_EXISTS, "ex CreateFileMappingW foreign owner: h=%p err=%lu", (void *)m1, GLE);
     if (m1) CloseHandle(m1);
     if (m0) CloseHandle(m0);
+
+    /* SD-207a review #247: foreign_owner + real/NULL SACL without SeSecurityPrivilege MUST NOT bypass 1314 on existing targets */
+    {
+        SECURITY_DESCRIPTOR sd_sacl;
+        BYTE sacl_buf[128];
+        ACL *sacl = (ACL *)sacl_buf;
+        InitializeSecurityDescriptor(&sd_sacl, SECURITY_DESCRIPTOR_REVISION);
+        InitializeAcl(sacl, sizeof sacl_buf, ACL_REVISION);
+        AddAuditAccessAce(sacl, ACL_REVISION, GENERIC_ALL, g_everyone, TRUE, TRUE);
+        SetSecurityDescriptorDacl(&sd_sacl, TRUE, acl, FALSE);
+        SetSecurityDescriptorOwner(&sd_sacl, foreign_sid, FALSE);
+        SetSecurityDescriptorSacl(&sd_sacl, TRUE, sacl, FALSE);
+        SECURITY_ATTRIBUTES sa_sacl = { sizeof sa_sacl, &sd_sacl, FALSE };
+        SetLastError(0);
+        h = CreateFileW(ex_f, GENERIC_READ, 7, &sa_sacl, OPEN_EXISTING, 0, NULL);
+        CHECK(h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PRIVILEGE_NOT_HELD,
+              "ex file foreign+SACL: h=%p err=%lu (want 1314)", (void *)h, GLE);
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+
+        /* foreign_owner + NULL SACL (SE_SACL_PRESENT, Sacl == NULL) */
+        SetSecurityDescriptorSacl(&sd_sacl, TRUE, NULL, FALSE);
+        SetLastError(0);
+        h = CreateFileW(ex_f, GENERIC_READ, 7, &sa_sacl, OPEN_EXISTING, 0, NULL);
+        CHECK(h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PRIVILEGE_NOT_HELD,
+              "ex file foreign+NULL SACL: h=%p err=%lu (want 1314)", (void *)h, GLE);
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+
+        _snwprintf(nm, 64, L"sd207_ev_sacl_%lu", pid);
+        HANDLE e0 = CreateEventW(NULL, TRUE, FALSE, nm);
+        CHECK(e0 != NULL, "e0");
+        SetLastError(0);
+        HANDLE e1 = CreateEventW(&sa_sacl, TRUE, FALSE, nm);
+        CHECK(e1 == NULL && (GetLastError() == ERROR_INVALID_OWNER || GetLastError() == ERROR_PRIVILEGE_NOT_HELD),
+              "ex event foreign+NULL SACL: h=%p err=%lu", (void *)e1, GLE);
+        if (e1) CloseHandle(e1);
+        if (e0) CloseHandle(e0);
+    }
 
     DeleteFileW(ex_f);
     RemoveDirectoryW(ex_d);

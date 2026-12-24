@@ -53,6 +53,7 @@
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/xattr.h>
+extern void tt_dir_unmark_dosattrib(dev_t dev, ino_t ino);
 #include <unistd.h>
 #include <string>
 #include <unordered_map>
@@ -840,15 +841,17 @@ void leave(entry *e)
     entry_unref(e);
 }
 /* remove the name if it still names this file (dev/ino) */
-int remove_name(const char *path, dev_t dev, ino_t ino)
+int remove_name(const char *path, dev_t dev, ino_t ino, bool no_mark_streams = false)
 {
     struct stat st;
     if (lstat(path, &st)) return errno;
     if (st.st_dev != dev || st.st_ino != ino) return ENOENT;
-    const bool streams = S_ISREG(st.st_mode) && st.st_nlink == 1 && tt_has_streams(path);   /* shortcut: another link keeps the file, and they stay under this name (RH-44) */
+    const bool streams = ((S_ISREG(st.st_mode) && st.st_nlink == 1 && (tt_has_streams(path) || no_mark_streams)) ||
+                          (no_mark_streams && S_ISLNK(st.st_mode)));   /* shortcut: another link keeps the file, and they stay under this name (RH-44) */
     int r = S_ISDIR(st.st_mode) ? rmdir(path) : unlink(path);
     if (r) return errno;
     if (streams) tt_streams_unlink(path);
+    if (S_ISDIR(st.st_mode)) ::tt_dir_unmark_dosattrib(st.st_dev, st.st_ino);
     tt_ci_cache_invalidate_dir(path);
     tt_link_mark_drop(path, &st);
     tt_shortcuts_changed_unix(path);
@@ -867,6 +870,7 @@ int remove_at_verified(int folder, const std::string &path, dev_t dev, ino_t ino
     int r = unlinkat(folder, leaf, S_ISDIR(st.st_mode) ? AT_REMOVEDIR : 0);
     if (r) return errno;
     if (streams) tt_streams_unlink(path.c_str());
+    if (S_ISDIR(st.st_mode)) ::tt_dir_unmark_dosattrib(st.st_dev, st.st_ino);
     tt_ci_cache_invalidate_dir(path.c_str());
     tt_link_mark_drop(path.c_str(), &st);
     tt_shortcuts_changed_unix(path.c_str());
@@ -1837,7 +1841,7 @@ void tt_share_settle(bool own)
 /* DeleteFile / RemoveDirectory (dir): what Windows does with an open for DELETE (sharing everything)
  * and a POSIX disposition: ERROR_SHARING_VIOLATION when an open does not share delete,
  * ERROR_ACCESS_DENIED when the file is delete-pending; the name goes at once */
-DWORD tt_share_delete_path(const char *path, bool dir)
+DWORD tt_share_delete_path_ex(const char *path, bool dir, bool no_mark_streams)
 {
     struct stat st;
     extern DWORD tt_path_error(const char *unix_path, int e);
@@ -1860,12 +1864,16 @@ DWORD tt_share_delete_path(const char *path, bool dir)
     if (e && (is_pend || held(e, B_IMAGE))) err = ERROR_ACCESS_DENIED;
     else if (e && held(e, B_DENY(2))) err = ERROR_SHARING_VIOLATION_;
     else {
-        int r = remove_name(path, st.st_dev, st.st_ino);
+        int r = remove_name(path, st.st_dev, st.st_ino, no_mark_streams);
         err = r == ENOTEMPTY || r == EEXIST ? ERROR_DIR_NOT_EMPTY : r ? tt_errno_to_win(r) : 0;
         if (!err && e && have_canon) lnk_unlink_drop(e, canon_p);
     }
     if (e) release(e);
     return err;
+}
+DWORD tt_share_delete_path(const char *path, bool dir)
+{
+    return tt_share_delete_path_ex(path, dir, false);
 }
 
 /* The names that transactions hold, in every process (kernel32_p3_ext.cpp tt_tx_name_taken). key: tt_name_fold of the absolute path */
@@ -2178,6 +2186,10 @@ NTSTATUS tt_share_link(tt_object *o, const char *dst, ULONG flags, std::string *
         else if (target && rename(to, dst)) { st = new_name_status(errno); unlink(to); }
         else {
             if (target) name_as_written(dst, name);
+            {
+                extern void tt_dir_mark_dosattrib_if_has(const char *path);
+                tt_dir_mark_dosattrib_if_has(name ? name->c_str() : dst);
+            }
             tt_ci_cache_invalidate_dir(dst);
             if (target) tt_link_mark_drop(dst, &ds);   /* a replaced link's mark goes with it */
             tt_shortcuts_changed_unix(dst);

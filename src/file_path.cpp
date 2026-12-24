@@ -6,6 +6,8 @@
 #include "util/ctime_proof.h"
 #include "util/dir_sort.h"
 #include "util/dos_attrib.h"
+#include "util/endian.h"
+#include "util/fd_io.h"
 #include "util/dos_wild.h"
 #include "util/drive_links.h"
 #include "util/close_error.h"
@@ -500,6 +502,7 @@ extern bool tt_pfr_record_rename(const char *src_nt_u8, const char *dst_nt_u8);
  * (ERROR_ACCESS_DENIED where unlink would succeed: it only needs a writable directory), an open
  * that does not share delete blocks it (ERROR_SHARING_VIOLATION), the name goes at once */
 extern DWORD tt_share_delete_path(const char *path, bool dir);
+extern DWORD tt_share_delete_path_ex(const char *path, bool dir, bool no_mark_streams);
 extern bool tt_drive_root_path(const char *u);
 extern void tt_reparse_raw_del(dev_t dev, ino_t ino);
 /* w names a drive root (u: its unix path): never deleted, as on Windows (ERROR_ACCESS_DENIED), so a drive's
@@ -510,27 +513,83 @@ static bool drive_root_refused(const char *w, const char *u)
     if (w && (w[0] == '\\' || w[0] == '/') && (w[1] == '\\' || w[1] == '/') && (w[2] == '?' || w[2] == '.') && (w[3] == '\\' || w[3] == '/')) w += 4;
     return strcmp(u, "/") == 0 || !w || !((w[0] == 'z' || w[0] == 'Z') && w[1] == ':');
 }
+/* W19-98 (RUN20 DJ): parse mandatory integrity label from user.wine.sd (default Medium 0x2000, NO_WRITE_UP = 1). */
+static bool file_mic_blocks_delete(const char *upath, DWORD caller_il, bool *has_sd_out)
+{
+    BYTE sbuf[4096];
+    std::vector<BYTE> big;
+    const BYTE *b = sbuf;
+    ssize_t n = getxattr(upath, "user.wine.sd", sbuf, sizeof sbuf);
+    if (n < 0 && errno == ERANGE) {
+        ssize_t need = getxattr(upath, "user.wine.sd", nullptr, 0);
+        if (need > 0 && need <= 65536) {
+            big.resize((size_t)need);
+            n = getxattr(upath, "user.wine.sd", big.data(), big.size());
+            b = big.data();
+        }
+    }
+    if (n < 0) {
+        *has_sd_out = false;
+        return 0x2000u > caller_il;   /* no stored SD: default Medium label, NO_WRITE_UP */
+    }
+    *has_sd_out = true;
+    /* LONG_SD ref: "TSD\x01" + 32-byte SHA-256 stored in <tt_prefix>/security/<hex> */
+    if (n == 36 && b[0] == 'T' && b[1] == 'S' && b[2] == 'D' && b[3] == 1 && tt_prefix && *tt_prefix) {
+        char sp[PATH_MAX];
+        int k = snprintf(sp, sizeof sp, "%s/security/", tt_prefix);
+        if (k > 0 && (size_t)k + 65 < sizeof sp) {
+            for (int i = 0; i < 32; i++) snprintf(sp + k + i * 2, 3, "%02x", b[4 + i]);
+            if (tt_read_regular_file(sp, big, 65536) && !big.empty()) { b = big.data(); n = (ssize_t)big.size(); }
+        }
+    }
+    DWORD label = 0x2000u, policy = 1u;
+    if (n >= 22 && b[0] == 1 && b[1] == 0) {
+        DWORD hdr[5];
+        memcpy(hdr, b + 2, sizeof hdr);
+        uint64_t sacl_off = 22ull + hdr[1] + hdr[2];
+        if ((hdr[0] & 0x10u /* SE_SACL_PRESENT */) && hdr[3] >= 8 && sacl_off + hdr[3] <= (uint64_t)n) {
+            const BYTE *sacl = b + sacl_off;
+            WORD ace_cnt = tt_rd16_le(sacl + 4);
+            size_t pos = 8, end = hdr[3];
+            for (WORD i = 0; i < ace_cnt && pos + 4 <= end; i++) {
+                const BYTE *p = sacl + pos;
+                WORD sz = tt_rd16_le(p + 2);
+                if (sz < 4 || pos + sz > end) break;
+                if (p[0] == 0x11 && !(p[1] & 0x08) && sz >= 16 && p[9] >= 1 && (size_t)(16 + 4 * p[9]) <= sz) {
+                    policy = tt_rd32_le(p + 4);
+                    label = tt_rd32_le(p + 8 + 8 + 4 * (p[9] - 1));
+                    break;
+                }
+                pos += sz;
+            }
+        }
+    }
+    return label > caller_il && (policy & 1u /* SYSTEM_MANDATORY_LABEL_NO_WRITE_UP */);
+}
 /* W19-98 (RUN20 DJ): DeleteFileW requires DELETE; RemoveDirectoryW requires DELETE | SYNCHRONIZE.
  * Parent folder's FILE_DELETE_CHILD grants DELETE (not SYNCHRONIZE) when the parent's label allows the caller. */
 static DWORD delete_access_check(const char *u, bool dir)
 {
     extern DWORD tt_file_xattr_access_check(const char *upath, bool is_dir, DWORD desired, DWORD *granted_out);
     extern DWORD tt_caller_il(void);
+    const DWORD caller_il = tt_caller_il();
+    bool has_u_sd = false;
+    const bool u_mic_blocks = file_mic_blocks_delete(u, caller_il, &has_u_sd);
     const DWORD needed = dir ? 0x00110000u /* DELETE | SYNCHRONIZE */ : 0x00010000u /* DELETE */;
-    DWORD se = tt_file_xattr_access_check(u, dir, needed, nullptr);
-    if (!se) return 0;
-    if (dir && tt_file_xattr_access_check(u, true, 0x00100000u /* SYNCHRONIZE */, nullptr) != 0)
+    if (!u_mic_blocks && (!has_u_sd || tt_file_xattr_access_check(u, dir, needed, nullptr) == 0)) return 0;
+    if (dir && has_u_sd && tt_file_xattr_access_check(u, true, 0x00100000u /* SYNCHRONIZE */, nullptr) != 0)
         return ERROR_ACCESS_DENIED;
     std::string par(u);
     while (par.size() > 1 && par.back() == '/') par.pop_back();
     size_t sl = par.rfind('/');
-    if (sl == std::string::npos) return se;
+    if (sl == std::string::npos) return ERROR_ACCESS_DENIED;
     par.resize(sl ? sl : 1);
-    if (getxattr(par.c_str(), "user.wine.sd", nullptr, 0) < 0)
-        return tt_caller_il() < 0x2000u ? ERROR_ACCESS_DENIED : 0;   /* default folder: Medium label, grants DELETE_CHILD */
+    bool has_p_sd = false;
+    if (file_mic_blocks_delete(par.c_str(), caller_il, &has_p_sd)) return ERROR_ACCESS_DENIED;
+    if (!has_p_sd) return 0;   /* default folder: Medium label (checked above), grants FILE_DELETE_CHILD */
     return tt_file_xattr_access_check(par.c_str(), true, 0x00000040u /* FILE_DELETE_CHILD */, nullptr);
 }
-static BOOL delete_path(const char *w, const char *u, bool dir)
+static BOOL delete_path(const char *w, const char *u, bool dir, bool no_mark_streams = false)
 {
     if (!u || !*u) { tt_set_last_error(name_error(w, ERROR_PATH_NOT_FOUND)); return FALSE; }
     if (drive_root_refused(w, u)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
@@ -549,7 +608,7 @@ static BOOL delete_path(const char *w, const char *u, bool dir)
             return FALSE;
         }
     }
-    DWORD e = tt_share_delete_path(u, dir);
+    DWORD e = tt_share_delete_path_ex(u, dir, no_mark_streams);
     if (e) { tt_set_last_error(name_error(w, e)); return FALSE; }
     if (has_del_st) tt_reparse_raw_del(del_st.st_dev, del_st.st_ino);
     return TRUE;
@@ -610,10 +669,9 @@ static BOOL u8_DeleteFile(LPCSTR p)
         tt_set_last_error(err);
         return FALSE;
     }
-    struct stat del_nlink_st{};
-    const bool streams = u && !is_ads && !lstat(u, &del_nlink_st) && S_ISREG(del_nlink_st.st_mode) && del_nlink_st.st_nlink == 1 && has_streams(u, false);
-    BOOL r = delete_path(p, u, false);
-    if (r && streams) tt_streams_unlink(u);
+    /* Ensure legacy unmarked streams are marked once; remove_name unlinks them atomically under entry lock if st_nlink == 1. */
+    const bool no_mark_streams = u && !is_ads && !tt_has_streams(u) && has_streams(u, false) && !tt_has_streams(u);
+    BOOL r = delete_path(p, u, false, no_mark_streams);
     free(u);
     return r;
 }
@@ -1084,7 +1142,12 @@ static bool keep_merged(HANDLE from, HANDLE to)
     const bool stored = tt_dos_attrib_get(f->u.file.fd, &d);
     d.attrs |= FILE_ATTRIBUTE_ARCHIVE;
     d.created = created_of(d, birth);
-    return !tt_dos_attrib_set(t->u.file.fd, d) || errno == ENOTSUP || !stored;   /* (a full disk: the time alone is no reason to fail) */
+    if (!tt_dos_attrib_set(t->u.file.fd, d)) {
+        extern void tt_dir_mark_dosattrib_fd(int fd);
+        tt_dir_mark_dosattrib_fd(t->u.file.fd);
+        return true;
+    }
+    return errno == ENOTSUP || !stored;   /* (a full disk: the time alone is no reason to fail) */
 }
 extern DWORD tt_share_check(dev_t dev, ino_t ino, DWORD access, DWORD share);   /* share.cpp */
 /* an older backup that is open or read-only stays, as for a rename over it (sweep113 link.ReplaceFile.backup_open; bug: it was replaced).

@@ -1242,9 +1242,10 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         if (tt_vm_file_is_mapped(fst.st_dev, fst.st_ino)) {   /* (or has a section) */
             tt_object_release(o); set_file_win_err(1224 /* ERROR_USER_MAPPED_FILE */); return INVALID_HANDLE_VALUE;
         }
-        __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);   /* fd stays this file's until it is cut */
     }
-    tt::Ref held(truncate ? o : nullptr);
+    const bool keep_ref = truncate || dos != 0 || (existed && disp == CREATE_ALWAYS && (flags & FILE_ATTRIBUTE_READONLY));
+    if (keep_ref) __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);   /* fd stays this file's until post-publish cut/attrs finish */
+    tt::Ref held(keep_ref ? o : nullptr);
     o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
     o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;
     /* the sector rules apply to regular files (unbuffered_misaligned) */
@@ -1259,8 +1260,8 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     }
     if (dos) {
         tt_dos_attrib_set(fd, { dos, created });   /* (before the mode: user.* attributes need write permission) */
-        extern void tt_dir_mark_dosattrib(const char *path);
-        tt_dir_mark_dosattrib(up);
+        extern void tt_dir_mark_dosattrib_fd(int fd);
+        tt_dir_mark_dosattrib_fd(fd);
     }
     if (existed && disp == CREATE_ALWAYS && (flags & FILE_ATTRIBUTE_READONLY)) { fchmod(fd, 0444); tt_readonly_attr(fd, true); }
     tt_set_last_error(existed && (disp == CREATE_ALWAYS || disp == OPEN_ALWAYS) ? ERROR_ALREADY_EXISTS : 0);
@@ -3327,7 +3328,10 @@ const DWORD tt_file::DOSATTRIB_STORED = 0x2 /* HIDDEN */ | 0x4 /* SYSTEM */ | 0x
                                       0x1000 /* OFFLINE */ | 0x2000 /* NOT_CONTENT_INDEXED */;
 /* FSR-5: on SMB/NFS a per-entry getxattr(user.DOSATTRIB) during directory listings triggers one server round-trip
  * per file. Mark the parent folder with user.titania.dosattrs whenever Titania stores user.DOSATTRIB on a network FS,
- * and check that mark once per listing (and skip on FAT32/exFAT or after ENOTSUP). Local FS with xattrs stay unchanged. */
+ * and check that mark once per listing (and skip on FAT32/exFAT or after ENOTSUP). Local FS with xattrs stay unchanged.
+ * shortcut: pre-existing server-side user.DOSATTRIB written by Wine/Samba/older Titania without user.titania.dosattrs
+ * is skipped in SMB/NFS listings (single-file GetFileAttributes still reads it), and cross-process marks on SMB/NFS
+ * take up to 50 ms in NtQueryDirectoryFile; upgrade if a real SMB/NFS share requires reading unmarked legacy attrs. */
 static constexpr const char *TT_DIR_DOSATTRS_XATTR = "user.titania.dosattrs";
 static uint64_t g_dosattrs_mark_gen = 1;
 static pthread_mutex_t g_dosattrs_mark_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -3349,17 +3353,35 @@ static void mark_parent_net_dir(const char *path)
     if (!sl) return;
     std::string par(path, sl == path ? 1u : (size_t)(sl - path));
     struct stat pst;
-    if (!stat(par.c_str(), &pst)) {
+    uint64_t h = 0;
+    const bool have_st = !stat(par.c_str(), &pst);
+    if (have_st) {
         const uint64_t k[2] = { (uint64_t)pst.st_dev, (uint64_t)pst.st_ino };
-        const uint64_t h = tt_fnv1a_64(k, sizeof k);
+        h = tt_fnv1a_64(k, sizeof k);
+        tt::ScopedLock lk(g_dosattrs_mark_lock);
+        if (g_dosattrs_marked_dirs && g_dosattrs_marked_dirs->count(h)) return;
+    }
+    if (setxattr(par.c_str(), TT_DIR_DOSATTRS_XATTR, "1", 1, 0) != 0) return;
+    __atomic_add_fetch(&g_dosattrs_mark_gen, 1, __ATOMIC_RELEASE);
+    if (have_st) {
         tt::ScopedLock lk(g_dosattrs_mark_lock);
         if (!g_dosattrs_marked_dirs) g_dosattrs_marked_dirs = new (std::nothrow) std::unordered_set<uint64_t>();
-        if (g_dosattrs_marked_dirs && g_dosattrs_marked_dirs->count(h)) return;
-        if (g_dosattrs_marked_dirs && g_dosattrs_marked_dirs->size() >= 4096) g_dosattrs_marked_dirs->clear();
-        if (g_dosattrs_marked_dirs) g_dosattrs_marked_dirs->insert(h);
+        if (g_dosattrs_marked_dirs) {
+            if (g_dosattrs_marked_dirs->size() >= 4096) g_dosattrs_marked_dirs->clear();
+            g_dosattrs_marked_dirs->insert(h);
+        }
     }
-    setxattr(par.c_str(), TT_DIR_DOSATTRS_XATTR, "1", 1, 0);
-    __atomic_add_fetch(&g_dosattrs_mark_gen, 1, __ATOMIC_RELEASE);
+}
+void tt_dir_unmark_dosattrib(dev_t dev, ino_t ino)
+{
+    const uint64_t k[2] = { (uint64_t)dev, (uint64_t)ino };
+    const uint64_t h = tt_fnv1a_64(k, sizeof k);
+    bool erased = false;
+    {
+        tt::ScopedLock lk(g_dosattrs_mark_lock);
+        if (g_dosattrs_marked_dirs) erased = g_dosattrs_marked_dirs->erase(h) != 0;
+    }
+    if (erased) __atomic_add_fetch(&g_dosattrs_mark_gen, 1, __ATOMIC_RELEASE);
 }
 void tt_dir_mark_dosattrib_fd(int fd)
 {
@@ -3461,35 +3483,40 @@ __attribute__((no_stack_protector)) DWORD tt_file::attrs_from_stat(const struct 
 }
 extern "C" DWORD tt_file_attrs_from_stat(const struct stat *st, const char *path, tt_btime *birth)
 {
-    bool skip = false;
+    bool skip = false, tls_valid = false;
     int no_xattr = 0;
     struct dir_dos_tls { uint64_t hash; size_t len; uint64_t gen; int64_t until; uint8_t skip; };
     static __thread dir_dos_tls tls;
     if (path && st && !S_ISLNK(st->st_mode)) {
         const char *sl = strrchr(path, '/');
-        if (sl && sl > path) {
-            const size_t dlen = (size_t)(sl - path);
-            const uint64_t dh = tt_fnv1a_64(path, dlen) ^ ((uint64_t)st->st_dev * 0x9e3779b97f4a7c15ULL);
-            const uint64_t gen = __atomic_load_n(&g_dosattrs_mark_gen, __ATOMIC_ACQUIRE);
-            const int64_t now = (int64_t)tt_host_monotonic_100ns();
-            if (tls.hash == dh && tls.len == dlen && tls.gen == gen && now <= tls.until) {
-                skip = tls.skip != 0;
-            } else {
-                std::string dir(path, dlen);
-                struct statfs fs;
-                uint8_t s = 0;
-                if (!statfs(dir.c_str(), &fs)) {
-                    const unsigned long t = (unsigned long)fs.f_type;
-                    if (is_no_xattr_fs_type(t)) s = 1;
-                    else if (is_net_fs_type(t)) s = getxattr(dir.c_str(), TT_DIR_DOSATTRS_XATTR, nullptr, 0) >= 0 ? 0 : 1;
+        if (sl) {
+            const size_t dlen = sl == path ? 1u : (size_t)(sl - path);
+            if (dlen < PATH_MAX) {
+                const uint64_t dh = tt_fnv1a_64(path, dlen) ^ ((uint64_t)st->st_dev * 0x9e3779b97f4a7c15ULL);
+                const uint64_t gen = __atomic_load_n(&g_dosattrs_mark_gen, __ATOMIC_ACQUIRE);
+                const int64_t now = (int64_t)tt_host_monotonic_100ns();
+                if (tls.hash == dh && tls.len == dlen && tls.gen == gen && now <= tls.until) {
+                    skip = tls.skip != 0;
+                } else {
+                    char dir[PATH_MAX];
+                    memcpy(dir, path, dlen);
+                    dir[dlen] = 0;
+                    struct statfs fs;
+                    uint8_t s = 0;
+                    if (!statfs(dir, &fs)) {
+                        const unsigned long t = (unsigned long)fs.f_type;
+                        if (is_no_xattr_fs_type(t)) s = 1;
+                        else if (is_net_fs_type(t)) s = getxattr(dir, TT_DIR_DOSATTRS_XATTR, nullptr, 0) >= 0 ? 0 : 1;
+                    }
+                    tls = { dh, dlen, gen, now + 500000 /* 50 ms */, s };
+                    skip = s != 0;
                 }
-                tls = { dh, dlen, gen, now + 500000 /* 50 ms */, s };
-                skip = s != 0;
+                tls_valid = true;
             }
         }
     }
-    DWORD r = tt_file_attrs_from_stat_ex(st, path, path, birth, skip, &no_xattr);
-    if (no_xattr) tls.skip = 1;
+    DWORD r = tt_file_attrs_from_stat_ex(st, path, path, birth, skip, tls_valid ? &no_xattr : nullptr);
+    if (tls_valid && no_xattr) tls.skip = 1;
     return r;
 }
 
