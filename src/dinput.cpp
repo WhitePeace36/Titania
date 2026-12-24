@@ -498,6 +498,7 @@ struct Effect final : public tt::Com<Effect, IDirectInputEffect> {
     HRESULT WINAPI Escape(DIEFFESCAPE_ *) override { return DIERR_UNSUPPORTED; }
     HRESULT build(struct ff_effect *fe);
     bool play(uint32_t joy, int id, DWORD n);           /* NO locks held */
+    bool still_playing_locked();                        /* dev->lock held: false once its time is over, too */
 };
 /* effects to stop once the locks are released */
 struct ff_stops {
@@ -2404,6 +2405,7 @@ HRESULT Effect::SetParameters(const DIEFFECT_ *e, DWORD flags)
         }
     }
     /* apply */
+    bool was_playing = still_playing_locked();             /* with the duration it was started with */
     if (flags & DIEP_DURATION) p.dwDuration = in.dwDuration;
     if (flags & DIEP_SAMPLEPERIOD) p.dwSamplePeriod = in.dwSamplePeriod;
     if (flags & DIEP_GAIN) p.dwGain = in.dwGain;
@@ -2417,7 +2419,6 @@ HRESULT Effect::SetParameters(const DIEFFECT_ *e, DWORD flags)
     set_flags |= flags & DIEP_ALLPARAMS;
     bool nodl = (flags & DIEP_NODOWNLOAD) != 0;
     bool excl = !nodl && exclusive_acquired(dev);
-    bool was_playing = playing;
     pthread_mutex_unlock(&dev->lock);
     if (nodl || !excl) return DI_DOWNLOADSKIPPED;
     HRESULT hr = Download();
@@ -2516,6 +2517,14 @@ HRESULT Effect::Stop()
     if (id >= 0) tt_joy_ff_play(jid, id, 0);
     return DI_OK;
 }
+bool Effect::still_playing_locked()
+{
+    if (playing && p.dwDuration != INFINITE_ && iterations != INFINITE_) {
+        uint64_t total = (uint64_t)p.dwDuration / 1000 * iterations + p.dwStartDelay / 1000;
+        if (now_ms() - started >= total) playing = false;
+    }
+    return playing;
+}
 HRESULT Effect::GetEffectStatus(DWORD *s)
 {
     if (!s) return E_POINTER_;
@@ -2524,11 +2533,7 @@ HRESULT Effect::GetEffectStatus(DWORD *s)
     DWORD status = 0;
     pthread_mutex_lock(&dev->lock);
     if (!exclusive_acquired(dev)) { pthread_mutex_unlock(&dev->lock); return DIERR_NOTEXCLUSIVEACQUIRED; }
-    if (playing && p.dwDuration != INFINITE_ && iterations != INFINITE_) {
-        uint64_t total = (uint64_t)p.dwDuration / 1000 * iterations + p.dwStartDelay / 1000;
-        if (now_ms() - started >= total) playing = false;
-    }
-    status = playing ? (DWORD)DIEGES_PLAYING : 0u;
+    status = still_playing_locked() ? (DWORD)DIEGES_PLAYING : 0u;
     pthread_mutex_unlock(&dev->lock);
     *s = status;
     return DI_OK;
@@ -2594,7 +2599,7 @@ template <class C> HRESULT WINAPI DeviceT<C>::GetForceFeedbackState(DWORD *out)
     if (!exclusive_acquired(v_)) hr = DIERR_NOTEXCLUSIVEACQUIRED;
     else {
         bool any_dl = false, any_play = false;
-        for (Effect *e : v_->effects) { any_dl |= e->ff_id >= 0; any_play |= e->playing; }
+        for (Effect *e : v_->effects) { any_dl |= e->ff_id >= 0; any_play |= e->still_playing_locked(); }
         state = (any_dl ? 0u : (DWORD)DIGFFS_EMPTY) | (any_play ? 0u : (DWORD)DIGFFS_STOPPED) | (v_->paused ? (DWORD)DIGFFS_PAUSED : 0u) |
                 (v_->actuators ? DIGFFS_ACTUATORSON : DIGFFS_ACTUATORSOFF) | DIGFFS_POWERON;
     }
