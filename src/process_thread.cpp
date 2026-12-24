@@ -1281,6 +1281,7 @@ void tt_process::freeze_gate(tt_thread *t)
 extern void tt_io_thread_exit(tt_thread *);
 extern void tt_reg_thread_exit(tt_thread *t);     /* registry.cpp */
 extern void tt_token_thread_exit(tt_thread *t);   /* security.cpp */
+extern void tt_user_thread_terminated(tt_thread *t); /* user32_rawinput.cpp */
 extern void tt_console_thread_gone(tt_thread *t); /* console_input.cpp */
 /* what tt_thread_finished does for a thread that ends itself, for one stopped for good (off suspend_lock) */
 static void rundown_owned(tt_thread *t)
@@ -1294,6 +1295,7 @@ extern void tt_heap_thread_gone(uint64_t serial);   /* kernel32_heap.cpp: what i
 void tt_process::rundown_terminated(tt_thread *t)
 {
     ::tt_undo_thread_ended(t);   /* what others wait for in a call it was ended in */
+    ::tt_user_thread_terminated(t);   /* the senders of its messages */
     thread_teardown_subsys(t);
     ::tt_console_thread_gone(t);
     ::tt_heap_thread_gone(t->serial);

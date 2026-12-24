@@ -2856,6 +2856,7 @@ static void __attribute__((noreturn)) main_thread_exit(tt_thread *t, DWORD code)
         { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit(t); }   /* user32: message queue, raw input scratch */
     } else {
         { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(false); }
+        { extern void tt_user_thread_terminated(tt_thread *); tt_user_thread_terminated(t); }
     }
     tt_teardown_exit_jmp = nullptr;
     /* the program's code on it is done. (Bug: the parent heard of it only at the end; a process that ended meanwhile

@@ -3439,6 +3439,7 @@ void tt_thread_finished(tt_thread *t)
     tt_object *o = t->handle_obj;
     if (!o) {
         __atomic_store_n(&t->finished, 1, __ATOMIC_SEQ_CST);
+        { extern void tt_user_thread_terminated(tt_thread *); tt_user_thread_terminated(t); }
         if (__atomic_load_n(&t->susp_count, __ATOMIC_SEQ_CST) > 0) tt_futex_wake(&t->susp_ack, INT32_MAX);
         tt_token_thread_exit(t);
         tt_timer_rundown(t);
@@ -3449,6 +3450,7 @@ void tt_thread_finished(tt_thread *t)
     __atomic_store_n(&t->finished, 1, __ATOMIC_RELEASE);
     if (o->wait_head) wake_locked(o);
     ounlock(o);
+    { extern void tt_user_thread_terminated(tt_thread *); tt_user_thread_terminated(t); }   /* who sent to a window it left before it counted as ended */
     if (__atomic_load_n(&t->susp_count, __ATOMIC_SEQ_CST) > 0) tt_futex_wake(&t->susp_ack, INT32_MAX);
     tt_token_thread_exit(t);
     tt_timer_rundown(t);

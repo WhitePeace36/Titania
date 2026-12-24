@@ -2411,7 +2411,7 @@ static void *thread_trampoline(void *p)
             if (tt_dbg_on) tt_dbg_thread_exit(t, t->exit_code);   /* EXIT_THREAD_DEBUG_EVENT (the last thread's is EXIT_PROCESS, from drop_live) */
             /* user32: message queue, raw input scratch */
             win_stack_call(t, [](void *p) { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit((tt_thread *)p); }, end_sp, !end_stack);
-        }
+        } else { extern void tt_user_thread_terminated(tt_thread *); tt_user_thread_terminated(t); }   /* ExitThread again in there: who waits for an answer hears of the end */
         tt_teardown_exit_jmp = nullptr;
         if (end_stack) {
             /* another stack in the TEB: a callback switched to a fiber that ended the thread, and what it left on this one may
@@ -2511,7 +2511,7 @@ extern "C" void __attribute__((noreturn)) tt_thread_exit_off_stack(tt_thread *t,
             { extern void tt_thread_shutdown_detach(tt_thread *t); tt_thread_shutdown_detach(t); }
             if (tt_dbg_on) tt_dbg_thread_exit(t, code);
             { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit(t); }
-        }
+        } else { extern void tt_user_thread_terminated(tt_thread *); tt_user_thread_terminated(t); }
         tt_teardown_exit_jmp = nullptr;
         tt_dbg_thread_teardown(t);
         if (t->dr7) tt_dr_clear(t);

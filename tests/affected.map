@@ -10378,3 +10378,13 @@ src/wininet.cpp            ^test_wininet_1440\b
 src/winhttp.cpp            ^test_wininet_1440\b
 src/http.cpp               ^test_wininet_1440\b
 tests/test_wininet_1440.c  ^test_wininet_1440\b
+# test_sent_messages_1440: how long and how often a sender sleeps, and what ends its wait
+src/user32_xlate.cpp             ^test_sent_messages_1440\b
+src/user32_xproc.cpp             ^test_sent_messages_1440 (xproc|late)\b
+src/user32_rawinput.cpp          ^test_sent_messages_1440\b
+src/user32_window.cpp            ^test_sent_messages_1440\b
+src/process_thread.cpp           ^test_sent_messages_1440 \(
+src/process.cpp                  ^test_sent_messages_1440( xproc)? \(
+src/process_suspend.cpp          ^test_sent_messages_1440 (xproc|ended)\b
+src/sync.cpp                     ^test_sent_messages_1440 (\(|ended\b)
+tests/test_sent_messages_1440.c  ^test_sent_messages_1440\b
