@@ -414,12 +414,17 @@ static void catch_done(uintptr_t frame, int start_level)
 /* catches of this frame and deeper ones are left by an unwind that is no catch of this runtime (__except,
  * longjmp, another runtime's catch), but not those around the state it goes on in (-1: none): their objects are destroyed now,
  * while their frames are intact, as the __finally of Windows' CallCatchBlock (bug: the entries stayed, and the next catch destroyed the
- * objects on dead stack). A catch further out of this frame keeps them: RtlUnwind never calls the target frame's handler. */
-static void catches_left(uintptr_t frame, int state)
+ * objects on dead stack). A catch further out of this frame keeps them: RtlUnwind never calls the target frame's handler.
+ * d: frame's function goes on (NULL: it ends): the catch block wrote its own esp into the frame's slot, and after a jump out of it nobody
+ * else puts the old one back (EHV-1; the outermost block's is the last written). Not from an old entry of another function (d) */
+static void catches_left(uintptr_t frame, int state, const cxx_function_descr *d)
 {
     for (int i = cdepth - 1; i >= 0; i--) {
         const catch_entry &e = cstack[i];
-        if (e.frame <= frame && !(e.frame == frame && state > e.end_level && state <= e.catch_level) && tt_same_stack(frame, e.frame)) drop_entry(i);
+        if (e.frame <= frame && !(e.frame == frame && state > e.end_level && state <= e.catch_level) && tt_same_stack(frame, e.frame)) {
+            if (d && e.frame == frame && e.d == d) ((void **)frame)[-1] = e.saved_esp;
+            drop_entry(i);
+        }
     }
 }
 static void cxx_local_unwind(cxx_frame *f, const cxx_function_descr *d, int last)
@@ -466,7 +471,7 @@ extern "C" EXCEPTION_DISPOSITION cxx_frame_handler(EXCEPTION_RECORD *rec, cxx_fr
         }
     }
     if (rec->ExceptionFlags & (EH_UNWINDING | EH_EXIT_UNWIND)) {
-        if (cdepth) catches_left((uintptr_t)f, -1);
+        if (cdepth) catches_left((uintptr_t)f, -1, NULL);
         if (d->unwind_count) unwind_guarded(f, d, -1);
         return ExceptionContinueSearch;
     }
@@ -649,7 +654,7 @@ constexpr DWORD JMP_COOKIE = 0x56433230;   /* "VC20" */
 static WINAPI void tt___CxxLongjmpUnwind(const jump_buffer32 *buf)
 {
     if (!buf || buf->Cookie != JMP_COOKIE || !buf->Registration || !buf->UnwindData[0]) return;
-    catches_left(buf->Registration, (int)buf->TryLevel);   /* (bug, EMK-1: a jump out of a catch block into its own function left it to the next catch) */
+    catches_left(buf->Registration, (int)buf->TryLevel, (const cxx_function_descr *)buf->UnwindData[0]);   /* (bug, EMK-1: a jump out of a catch block into its own function left it to the next catch) */
     cxx_local_unwind((cxx_frame *)buf->Registration, (const cxx_function_descr *)buf->UnwindData[0], (int)buf->TryLevel);
 }
 static WINAPI void tt__seh_longjmp_unwind(const jump_buffer32 *buf)

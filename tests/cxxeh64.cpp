@@ -580,6 +580,16 @@ NOINLINE int jump_inside()                                /* a jump inside the c
     try { throw Held(); } catch (Held &h) { volatile int n = 0; _setjmp(jump); if (!n++) jump_back(); CHECK(n == 2 && held_live == 1 && h.tag == 0x1440); }
     return held_live;
 }
+NOINLINE void jump_then_catch()                           /* a jump out of a catch block into its own function, which catches again (EHV-1, x86: on the dead block's stack) */
+{
+    volatile int n = 0;
+    try {
+        if (_setjmp(jump)) {} else { n = 1; try { throw Held(); } catch (Held &) { jump_back(); } }
+        if (n < 2) { n = 2; throw 7; }
+    } catch (int i) { CHECK(i == 7); n = n + 1; }
+    CHECK(n == 3 && held_live == 0 && held_dead == 0);
+}
+NOINLINE void catch_nested() { int v = 0; try { try { throw 8; } catch (int) { throw; } } catch (int i) { v = i; } CHECK(v == 8); }
 NOINLINE int again_inside()                               /* thrown again and caught inside the catch block (FIR-4, FH4: the outer one lost it) */
 {
     try { throw Held(); } catch (Held &h) { Local l; try { throw; } catch (Held &a) { CHECK(&a == &h); } CHECK(held_live == 1 && h.tag == 0x1440); }
@@ -598,6 +608,7 @@ static void left()
         try { throw 2; } catch (int n) { v = n; }
         if (live || held_live || held_dead || v != 2) printf("FAIL left %d: %d live after it, %d after the next catch, %d destroyed on dead stack, caught %d\n", i, live, held_live, held_dead, v), fails++;
     }
+    held_live = held_dead = 0; jump_then_catch(); catch_nested();
     by_jump = false;
     fails += eha_left();
 }
