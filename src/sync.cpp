@@ -2059,6 +2059,9 @@ static WINAPI void wake_locked(tt_object *o)
         }
         tt_wait_q *q = e->q;
         if (__atomic_load_n(&q->signaled, __ATOMIC_ACQUIRE) != Q_PENDING) continue;
+        /* a stopped thread gets no mutex, others can take it (q1440.suspended.mutex.released): it looks itself when it goes on
+         * (wait_core `again`; suspend_handler clears susp_in, then wakes it) */
+        if (o->type == TT_OBJ_MUTEX && (__atomic_load_n(&q->thread->susp_in, __ATOMIC_ACQUIRE) & 3) == 1) continue;
         if (q->all == 2) wake_deferred(q->thread);
         else if (q->all) wake_all_try(q, o);
         else if (obj_signaled(o, q->tid) && q_claim(q, Q_CLAIMING)) {
@@ -2650,11 +2653,15 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
         bool spun = false, timed_out = false;
         tt_wait_deadline dl;
         dl.armed = false;
-        for (;;) {
+        for (bool again = false;; again = true) {
             uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
             if (__atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) != Q_PENDING) break;
             if (all && count && (!extra || ms_call_extra(extra))) {
                 all_lock(&al); all_try_locked(&q); all_unlock(&al);
+                if (__atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) != Q_PENDING) break;
+            }
+            if (!all && again) {   /* woken for nothing: maybe it was suspended when a mutex was released (wake_locked) */
+                for (DWORD i = 0; i < count && __atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) == Q_PENDING; i++) if (objs[i]->type == TT_OBJ_MUTEX) any_try(&q, i);
                 if (__atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) != Q_PENDING) break;
             }
             if (__builtin_expect(special_apc_pending(me), 0)) { run_special_apcs(me); continue; }

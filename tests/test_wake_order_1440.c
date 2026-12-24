@@ -310,6 +310,9 @@ static DWORD WINAPI bench_partner(void *arg)   /* answers every turn */
         if (quit) return 0;
     }
 }
+static HANDLE there, back;
+static DWORD WINAPI bench_event_partner(void *arg) { (void)arg; while (!quit) { WaitForSingleObject(there, INFINITE); SetEvent(back); } return 0; }
+static DWORD WINAPI bench_mutex_partner(void *arg) { for (int i = 0; i < (int)(INT_PTR)arg; i++) { WaitForSingleObject(there, INFINITE); Sleep(0); ReleaseMutex(there); } return 0; }
 static DWORD WINAPI bench_worker(void *arg)   /* a pool of workers: a job is short */
 {
     int with_cv = (int)(INT_PTR)arg;
@@ -333,7 +336,16 @@ static int bench(const char *what, int n, int threads)
     else if (!strcmp(what, "address")) for (int i = 0; i < n; i++) WakeByAddressSingle((void *)&word);
     else if (!strcmp(what, "cv")) for (int i = 0; i < n; i++) WakeConditionVariable(&cv);
     else if (!strcmp(what, "mutex")) for (int i = 0; i < n; i++) { WaitForSingleObject(m, INFINITE); ReleaseMutex(m); }
-    else if (!strncmp(what, "turns", 5)) {   /* turns-address, turns-cv: n wake-ups there and back, one waiter each */
+    else if (!strcmp(what, "turns-event")) {
+        there = CreateEventW(NULL, FALSE, FALSE, NULL); back = CreateEventW(NULL, FALSE, FALSE, NULL);
+        t[0] = start(bench_event_partner, 0);
+        for (int i = 0; i < n; i++) { SetEvent(there); WaitForSingleObject(back, INFINITE); }
+        quit = 1; SetEvent(there); WaitForSingleObject(t[0], LONG_MS);
+    } else if (!strcmp(what, "crowd-mutex")) {   /* n turns each */
+        there = CreateMutexW(NULL, FALSE, NULL);
+        for (int i = 0; i < threads; i++) t[i] = start(bench_mutex_partner, n);
+        WaitForMultipleObjects(threads, t, TRUE, INFINITE);
+    } else if (!strncmp(what, "turns", 5)) {   /* turns-address, turns-cv: n wake-ups there and back, one waiter each */
         t[0] = start(bench_partner, with_cv);
         for (LONG i = 0; i < n; i++) {
             if (with_cv) { AcquireSRWLockExclusive(&srw); turn++; ReleaseSRWLockExclusive(&srw); WakeConditionVariable(&cv); AcquireSRWLockExclusive(&srw); while (turn < 2 * i + 2) SleepConditionVariableSRW(&cv, &srw, INFINITE, 0); ReleaseSRWLockExclusive(&srw); }

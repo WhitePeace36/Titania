@@ -1807,6 +1807,7 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
         if (at_overflow_return && t->so_slot && UC_PC(ucv) == (uintptr_t)t->so_ret) UC_PC_LV(ucv) = (greg_t)tt_stack_overflow_magic();
     }
     __atomic_store_n(&t->susp_in, 0, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&t->wake_seq, 1, __ATOMIC_SEQ_CST);   /* a wait looks at its mutexes again (sync.cpp wake_locked passed over it) */
 }
 __thread int tt_nosuspend, tt_suspend_pending, tt_ns_blocked, tt_in_fault_handler;
 __thread uint32_t *tt_count_lock_wait;
