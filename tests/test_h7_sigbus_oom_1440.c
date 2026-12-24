@@ -598,6 +598,17 @@ static void test_h7p14_lzms(void)
             memset(dst, 0, n);
             CHECK(pDecomp(hd, cmp, csz, dst, n, &dsz) && dsz == n && memcmp(src, dst, n) == 0);
         }
+        /* Buffer-mode LZMS round-trip (exercises compress_raw_algo -> tt::TryBuf bridge) */
+        void *hcb = NULL, *hdb = NULL;
+        CHECK(pCreateC(COMPRESS_ALGORITHM_LZMS_, NULL, &hcb) && hcb);
+        CHECK(pCreateD(COMPRESS_ALGORITHM_LZMS_, NULL, &hdb) && hdb);
+        if (hcb && hdb) {
+            SIZE_T csz = 0, dsz = 0;
+            CHECK(pComp(hcb, src, n, cmp, n * 2, &csz) && csz > 0);
+            memset(dst, 0, n);
+            CHECK(pDecomp(hdb, cmp, csz, dst, n, &dsz) && dsz == n && memcmp(src, dst, n) == 0);
+            pCloseC(hcb); pCloseD(hdb);
+        }
     }
     free(src); free(cmp); free(dst);
 
@@ -776,6 +787,62 @@ static void test_h7p16_regf(void)
     LONG r2 = pLoadApp(dup_p, &hk, KEY_READ, 0, 0);
     CHECK(r2 == ERROR_BADDB);
     if (r2 == ERROR_SUCCESS && hk) { RegCloseKey(hk); hk = NULL; }
+
+    /* 2b. Review #2: nseg=1 with oversize raw_dsz > nseg * 16344 (must reject before db allocation) */
+    CHECK(write_crafted_db_hive(dup_p, 0x10000u, 1u, 16344u * 2u));
+    LONG r2b = pLoadApp(dup_p, &hk, KEY_READ, 0, 0);
+    CHECK(r2b == ERROR_BADDB);
+    if (r2b == ERROR_SUCCESS && hk) { RegCloseKey(hk); hk = NULL; }
+
+    /* 2c. Review #2: 4 distinct vk entries sharing one 16 KiB data cell on a 20 KiB hbin (64 KiB > bins_size*2 = 40 KiB) */
+    {
+        uint32_t bins_size = 0x5000u;
+        size_t total = 0x1000u + bins_size;
+        BYTE *buf = (BYTE *)calloc(1, total);
+        CHECK(buf != NULL);
+        if (buf) {
+            memcpy(buf, "regf", 4);
+            wr32_le(buf + 0x04, 1); wr32_le(buf + 0x08, 1);
+            wr64_le(buf + 0x0C, 0x01D0000000000000ULL);
+            wr32_le(buf + 0x14, 1); wr32_le(buf + 0x18, 5);
+            wr32_le(buf + 0x20, 1); wr32_le(buf + 0x24, 0x20u);
+            wr32_le(buf + 0x28, bins_size); wr32_le(buf + 0x2C, 1);
+            wr32_le(buf + 0x1FC, regf_checksum(buf));
+            BYTE *bins = buf + 0x1000u;
+            memcpy(bins, "hbin", 4); wr32_le(bins + 4, 0); wr32_le(bins + 8, bins_size);
+            uint32_t pos = 0x20u;
+            uint32_t nk_off = alloc_cell(bins, &pos, 0x4Cu + 4u);
+            uint32_t vl_off = alloc_cell(bins, &pos, 4u * 4u);
+            uint32_t vk_off[4];
+            for (int i = 0; i < 4; i++) vk_off[i] = alloc_cell(bins, &pos, 0x14u + 2u);
+            uint32_t dat_off = alloc_cell(bins, &pos, 16000u);
+            CHECK(pos <= bins_size);
+            memset(bins + dat_off + 4u, 0x42, 16000u);
+            BYTE *nk = bins + nk_off + 4u;
+            nk[0] = 'n'; nk[1] = 'k';
+            wr16_le(nk + 0x02, 0x0024u);
+            wr32_le(nk + 0x1C, 0xFFFFFFFFu);
+            wr32_le(nk + 0x24, 4u); wr32_le(nk + 0x28, vl_off);
+            wr32_le(nk + 0x2C, 0xFFFFFFFFu); wr32_le(nk + 0x30, 0xFFFFFFFFu);
+            wr16_le(nk + 0x48, 4u); memcpy(nk + 0x4C, "ROOT", 4);
+            for (int i = 0; i < 4; i++) {
+                wr32_le(bins + vl_off + 4u + (size_t)i * 4u, vk_off[i]);
+                BYTE *vk = bins + vk_off[i] + 4u;
+                vk[0] = 'v'; vk[1] = 'k';
+                wr16_le(vk + 0x02, 2u);
+                wr32_le(vk + 0x04, 16000u);
+                wr32_le(vk + 0x08, dat_off);
+                wr32_le(vk + 0x0C, REG_BINARY);
+                wr16_le(vk + 0x10, 0x0001u);
+                vk[0x14] = 'V'; vk[0x15] = (BYTE)('0' + i);
+            }
+            CHECK(write_file_bytes_w(dup_p, buf, (DWORD)total));
+            free(buf);
+            LONG r2c = pLoadApp(dup_p, &hk, KEY_READ, 0, 0);
+            CHECK(r2c == ERROR_BADDB);
+            if (r2c == ERROR_SUCCESS && hk) { RegCloseKey(hk); hk = NULL; }
+        }
+    }
 
     /* 3. Legitimate big-data (40 KiB = 3 distinct db segments) round-trip via RegSaveKeyExW + RegLoadAppKeyW */
     WCHAR subkey[64];

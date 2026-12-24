@@ -4807,9 +4807,8 @@ static bool read_pe_index_details(const char *unix_path, DWORD &ts, DWORD &imgsz
         return false;
     FileSnap snap;
     if (read_file_snap(unix_path, true, 0x80u, 256u * 1024u * 1024u, snap)) {
-        {
-            const uint8_t *b = snap.data;
-            size_t fsz = snap.size;
+        const uint8_t *b = snap.data;
+        size_t fsz = snap.size;
             uint32_t lfanew = 0;
             memcpy(&lfanew, b + 0x3C, 4);
             if (lfanew <= fsz && fsz - lfanew >= 24) {
@@ -4890,7 +4889,6 @@ static bool read_pe_index_details(const char *unix_path, DWORD &ts, DWORD &imgsz
                     }
                 }
             }
-        }
     }
     return true;
 }

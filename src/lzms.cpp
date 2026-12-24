@@ -520,9 +520,9 @@ inline size_t match_len(const uint8_t *a, const uint8_t *b, size_t max)
 
 /* shortcut: greedy parse (hash chains over a 1 MiB window, repeat offsets, no delta matches); upgrade to
  * a cost-based near-optimal parse if LZMS ratios matter to a real program. Output is valid LZMS either way. */
-bool tt_lzms_compress(const uint8_t *in, size_t n, bool max_effort, std::vector<uint8_t> &out)
+bool tt_lzms_compress(const uint8_t *in, size_t n, bool max_effort, tt::TryBuf &out)
 {
-    out.clear();
+    out = tt::TryBuf();
     if (n > MAX_BLOCK) return false;
     RangeOut rc;
     BitsOut bs;
@@ -613,17 +613,19 @@ bool tt_lzms_compress(const uint8_t *in, size_t n, bool max_effort, std::vector<
         bs.flush();
     }
     if (rc.oom || bs.oom) return false;
-    size_t front = rc.out.size(), back = bs.units.size(), total = 0;
-    if (__builtin_add_overflow(front, back, &total)) return false;
-    if (total) {
-        void *probe = malloc(total);
-        if (!probe) return false;
-        free(probe);
-    }
-    out.resize(total);
-    if (front) memcpy(out.data(), rc.out.data(), front);
+    size_t back = bs.units.size();
     const char *src = bs.units.data();
-    uint8_t *w = out.data() + front;
-    for (size_t k = back; k >= 2; k -= 2, w += 2) { w[0] = (uint8_t)src[k - 2]; w[1] = (uint8_t)src[k - 1]; }
+    uint8_t rev[4096];
+    while (back >= 2) {
+        size_t chunk = back < sizeof rev ? back : sizeof rev;
+        chunk &= ~(size_t)1;
+        for (size_t i = 0; i < chunk; i += 2) {
+            rev[i]     = (uint8_t)src[back - 2 - i];
+            rev[i + 1] = (uint8_t)src[back - 1 - i];
+        }
+        if (!rc.out.append(rev, chunk)) return false;
+        back -= chunk;
+    }
+    out.swap(rc.out);
     return true;
 }

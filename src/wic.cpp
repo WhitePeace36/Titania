@@ -397,6 +397,7 @@ public:
 HRESULT wic_create_stream(IWICStream_ **out)
 {
     if (!out) return E_INVALIDARG;
+    *out = nullptr;
     WicStream *s = new (std::nothrow) WicStream();
     if (!s) return E_OUTOFMEMORY;
     *out = s;
@@ -1546,8 +1547,10 @@ public:
     {
         if (!name) return E_INVALIDARG;
         if (type == 2) return WINCODEC_ERR_WRONGSTATE;
-        IWICStream_ *s; wic_create_stream(&s);
-        HRESULT hr = s->InitializeFromFilename(name, 0x80000000);
+        IWICStream_ *s = nullptr;
+        HRESULT hr = wic_create_stream(&s);
+        if (FAILED(hr)) return hr;
+        hr = s->InitializeFromFilename(name, 0x80000000);
         std::shared_ptr<wic_bytes> b;
         if (SUCCEEDED(hr)) hr = wic_stream_bytes(s, b);
         s->Release();
@@ -1794,8 +1797,10 @@ public:
     {
         if (!name || !d) return E_INVALIDARG;
         *d = nullptr;
-        IWICStream_ *s; wic_create_stream(&s);
-        HRESULT hr = s->InitializeFromFilename(name, access ? access : 0x80000000);
+        IWICStream_ *s = nullptr;
+        HRESULT hr = wic_create_stream(&s);
+        if (FAILED(hr)) return hr;
+        hr = s->InitializeFromFilename(name, access ? access : 0x80000000);
         if (SUCCEEDED(hr)) hr = CreateDecoderFromStream(s, vendor, opt, d);
         s->Release();
         return hr;

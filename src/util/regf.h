@@ -585,6 +585,7 @@ struct ReaderCtx {
                         const uint8_t *slp = nullptr;
                         uint32_t sllen = 0;
                         if (!get_cell(seg_list_off, &slp, &sllen) || (uint32_t)nseg > sllen / 4u) return false;
+                        if (raw_dsz > bins_size || (uint64_t)raw_dsz > (uint64_t)nseg * TT_REGF_BIG_DATA_LIMIT) return false;
                         std::unique_ptr<uint8_t[]> big(new (std::nothrow) uint8_t[raw_dsz]);
                         if (!big) return false;
                         std::unordered_set<uint32_t> seen_segs;
@@ -699,7 +700,7 @@ static inline bool tt_regf_read(const uint8_t *buf, size_t len, typename Builder
     ctx.bins = bins;
     ctx.bins_size = bins_size;
     ctx.minor = minor;
-    ctx.max_val_bytes = std::min<uint64_t>((uint64_t)bins_size * 4ULL, 64ULL << 20);
+    ctx.max_val_bytes = std::min<uint64_t>((uint64_t)bins_size * 2ULL, 256ULL << 20);
     return ctx.read_nk(root_off, root, true, b, 0u);
 }
 

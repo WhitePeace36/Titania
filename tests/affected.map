@@ -11794,5 +11794,7 @@ src/msi_db.cpp                   ^test_h7_sigbus_oom_1440\b
 src/dbghelp.cpp                  ^test_h7_sigbus_oom_1440\b
 src/wic.cpp                      ^test_h7_sigbus_oom_1440\b
 src/lzms.cpp                     ^test_h7_sigbus_oom_1440\b
+src/cab.h                        ^test_h7_sigbus_oom_1440\b
+src/cabinet.cpp                  ^test_h7_sigbus_oom_1440\b
 src/util/regf.h                  ^test_h7_sigbus_oom_1440\b
 tests/test_h7_sigbus_oom_1440.c  ^test_h7_sigbus_oom_1440\b

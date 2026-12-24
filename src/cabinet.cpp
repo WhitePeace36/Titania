@@ -2167,7 +2167,13 @@ bool compress_raw_algo(DWORD algo, const uint8_t *in, size_t in_size, uint32_t l
     case COMP_ALG_MSZIP:       return mszip_compress_raw(in, in_size, level, out);
     case COMP_ALG_XPRESS:      return xpress_compress_raw(in, in_size, level, out);
     case COMP_ALG_XPRESS_HUFF: return xhuff_compress_raw(in, in_size, level, out);
-    case COMP_ALG_LZMS:        return tt_lzms_compress(in, in_size, level != 0, out);
+    case COMP_ALG_LZMS: {
+        tt::TryBuf tb;
+        if (!tt_lzms_compress(in, in_size, level != 0, tb)) return false;
+        out.clear();
+        if (tb.size()) out.assign((const uint8_t *)tb.data(), (const uint8_t *)tb.data() + tb.size());
+        return true;
+    }
     default:                   return false;
     }
 }
@@ -2558,25 +2564,37 @@ static WINAPI BOOL tt_Compress(void *CompressorHandle, const void *UncompressedD
     pthread_mutex_unlock(&obj->cfg_lock);
 
     std::vector<uint8_t> out;
-    bool ok = obj->raw
-        ? compress_raw_algo(obj->algo, (const uint8_t *)UncompressedData, (size_t)UncompressedDataSize, level, out)
-        : compress_buffer_mode(obj->algo, block_size, level, (const uint8_t *)UncompressedData, (size_t)UncompressedDataSize, out);
+    tt::TryBuf lzms_out;
+    const uint8_t *out_ptr = nullptr;
+    size_t out_len = 0;
+    bool ok;
+    if (obj->raw && obj->algo == COMP_ALG_LZMS) {
+        ok = tt_lzms_compress((const uint8_t *)UncompressedData, (size_t)UncompressedDataSize, level != 0, lzms_out);
+        out_ptr = (const uint8_t *)lzms_out.data();
+        out_len = lzms_out.size();
+    } else {
+        ok = obj->raw
+            ? compress_raw_algo(obj->algo, (const uint8_t *)UncompressedData, (size_t)UncompressedDataSize, level, out)
+            : compress_buffer_mode(obj->algo, block_size, level, (const uint8_t *)UncompressedData, (size_t)UncompressedDataSize, out);
+        out_ptr = out.data();
+        out_len = out.size();
+    }
     if (!ok) {
         tt_set_last_error(COMP_ERR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
 
-    *CompressedDataSize = (SIZE_T)out.size();
-    if (!CompressedBuffer || CompressedBufferSize < (SIZE_T)out.size()) {
+    *CompressedDataSize = (SIZE_T)out_len;
+    if (!CompressedBuffer || CompressedBufferSize < (SIZE_T)out_len) {
         tt_set_last_error(COMP_ERR_INSUFFICIENT_BUF);
         return FALSE;
     }
-    if (!out.empty()) {
-        if (!tt_mem_writable(CompressedBuffer, out.size())) {
+    if (out_len) {
+        if (!tt_mem_writable(CompressedBuffer, out_len)) {
             tt_set_last_error(COMP_ERR_NOACCESS);
             return FALSE;
         }
-        memcpy(CompressedBuffer, out.data(), out.size());
+        memcpy(CompressedBuffer, out_ptr, out_len);
     }
     return TRUE;
 }
