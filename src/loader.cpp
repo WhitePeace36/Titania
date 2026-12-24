@@ -9215,12 +9215,17 @@ BOOL tt_loader::call_dllmain(tt_module *m, DWORD reason, void *reserved)
 }
 namespace { struct tls_call { tt_module *m; DWORD reason; void *cbs; }; }
 static void tls_callbacks_run(void *p);
-void tt_loader::call_tls_callbacks(tt_module *m, DWORD reason)
+/* m's list of TLS callbacks, NULL when it has none to call (the list often is there and empty: MinGW, MSVC's /MT) */
+static void *tls_callbacks(tt_module *m)
 {
     IMAGE_TLS_DIRECTORY_N *tls = ((IMAGE_TLS_DIRECTORY_N*)m->tls_dir);
-    if (!tls) return;
-    void *cbs = NULL;
-    if (!tt_peek_ptr(&tls->AddressOfCallBacks, &cbs) || !cbs) return;
+    void *cbs = NULL, *first = NULL;
+    return tls && tt_peek_ptr(&tls->AddressOfCallBacks, &cbs) && cbs && tt_peek_ptr(cbs, &first) && first ? cbs : NULL;
+}
+void tt_loader::call_tls_callbacks(tt_module *m, DWORD reason)
+{
+    void *cbs = tls_callbacks(m);
+    if (!cbs) return;
     tt::AppCall app;   /* the program's code under the loader lock: the thread can be stopped here, as on Windows */
     tls_call c = { m, reason, cbs };
     DWORD code = 0;
@@ -9566,6 +9571,10 @@ void tt_process_attach_all(void)
     }
 }
 
+static bool wants_thread_calls(const tt_module *m)
+{
+    return !m->no_thread_calls && !(tt_module_ldr_flags(m) & LDRP_DONT_CALL_FOR_THREADS) && tt_module_entry(m);
+}
 void tt_thread_attach_all(tt_thread *t, DWORD reason)
 {
     if (t && t->teb) {
@@ -9585,20 +9594,24 @@ void tt_thread_attach_all(tt_thread *t, DWORD reason)
     bool reverse = (reason == DLL_THREAD_DETACH);
     if (ldr_data) {
         LIST_ENTRY *head = &ldr_data->InInitializationOrderModuleList;
-        void *cur_raw = NULL;
+        void *cur_raw = NULL, *prev = head;
+        bool changed = false;
         bool ok = tt_peek_ptr(reverse ? (const void *)&head->Blink : (const void *)&head->Flink, &cur_raw);
         for (int steps = 0; ok && cur_raw && cur_raw != head && steps < 4096; steps++) {
             LIST_ENTRY *e = (LIST_ENTRY *)cur_raw;
             LDR_DATA_TABLE_ENTRY *le = (LDR_DATA_TABLE_ENTRY *)((uint8_t *)e - offsetof(LDR_DATA_TABLE_ENTRY, InInitializationOrderLinks));
             void *dll_base = NULL;
             if (!tt_peek_ptr(&le->DllBase, &dll_base)) break;
-            void *next_raw = NULL;
+            void *next_raw = NULL, *back = NULL;
             ok = tt_peek_ptr(reverse ? (const void *)&e->Blink : (const void *)&e->Flink, &next_raw);
             tt_module *m = dll_base ? tt::find_module_by_addr_locked(dll_base) : NULL;
-            if (m && !m->builtin && !module_dying(m) && m->initialized && m != tt_main_module && m->base == (uint8_t *)dll_base) {
-                bool dup = false;
-                for (tt_module *s : snap) if (s == m) { dup = true; break; }
-                if (!dup) {
+            /* No entry comes twice as long as each points back at the one before it and is its module's own. Only behind a
+             * place that the program has changed is every module looked for among those before it. */
+            changed = changed || !tt_peek_ptr(reverse ? (const void *)&e->Flink : (const void *)&e->Blink, &back) || back != prev || (m && m->ldr != le);
+            prev = cur_raw;
+            if (m && !m->builtin && !module_dying(m) && m->initialized && m != tt_main_module && m->base == (uint8_t *)dll_base &&
+                (wants_thread_calls(m) || tls_callbacks(m))) {
+                if (!changed || std::find(snap.begin(), snap.end(), m) == snap.end()) {
                     module_ref(m);
                     snap.push_back(m);
                 }
@@ -9619,10 +9632,7 @@ void tt_thread_attach_all(tt_thread *t, DWORD reason)
     for (tt_module *m : snap) {
         if (!m->initialized) continue;
         call_tls_callbacks(m, reason);
-        if (m != tt_main_module && !m->no_thread_calls &&
-            !(tt_module_ldr_flags(m) & LDRP_DONT_CALL_FOR_THREADS) &&
-            tt_module_entry(m))
-            call_dllmain(m, reason, NULL);
+        if (m != tt_main_module && wants_thread_calls(m)) call_dllmain(m, reason, NULL);
     }
     loader_mirror_leave();
     tl_snap_top = sf.prev;
