@@ -1011,7 +1011,6 @@ static void exit_teardown(int code)
     tt_console_exit();   /* the terminal's mode (console_input.cpp) */
     tt_registry_save();
     { extern void tt_shortcuts_exit(void); tt_shortcuts_exit(); }
-    { extern void tt_share_exit(void); tt_share_exit(); }   /* lock files of closed files (share.cpp) */
     tt_proclist_unregister();   /* (late: a process that is still saving its registry is a process) */
     { extern void tt_hbroker_stop(void); tt_hbroker_stop(); }   /* its socket file, last before _exit so peers never race a dead broker while we flush/save */
     if (tt_spawn_info && tt_spawn_info->size >= sizeof(tt_spawn_shared))

@@ -10388,3 +10388,7 @@ src/process.cpp                  ^test_sent_messages_1440( xproc)? \(
 src/process_suspend.cpp          ^test_sent_messages_1440 (xproc|ended)\b
 src/sync.cpp                     ^test_sent_messages_1440 (\(|ended\b)
 tests/test_sent_messages_1440.c  ^test_sent_messages_1440\b
+src/share.cpp                  ^test_file_sharing_1440\b
+src/spawn.cpp                  ^test_file_sharing_1440\b
+tests/file_calls.c             ^test_file_sharing_1440\b
+tests/test_file_sharing_1440.c ^test_file_sharing_1440\b
