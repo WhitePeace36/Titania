@@ -5,7 +5,7 @@ B=$1; shift
 T=${TT_RUNTIME:-$B/../titania} X=$B/test_big_folders_1440.exe
 # D: on the disk of the build folder (btrfs gives new names a place behind the end of a reading that has begun), O: tmpfs
 D=$(mktemp -d "$B/ttbf-XXXXXX") O=$(mktemp -d /dev/shm/ttbf-XXXXXX) || exit 1
-trap 'rm -rf "$D" "$O"' EXIT
+trap 'rm_prefixes "$T" "$D" "$O"' EXIT
 win() { printf 'Z:%s' "$(echo "$1" | tr / '\\')"; }
 fail=0
 bad() { echo "FAIL: $*"; fail=1; }
