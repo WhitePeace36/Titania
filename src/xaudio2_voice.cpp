@@ -81,7 +81,7 @@ HRESULT set_sends(Engine *e, Voice *v, const XAUDIO2_VOICE_SENDS *sends, std::ve
     if (!sends) {   /* default: the mastering voice */
         if (v->kind == MASTER) return S_OK;
         if (!e->master) return XAUDIO2_E_INVALID_CALL;
-        ns.push_back({ e->master, 0, {}, {}, {} });
+        ns.push_back({ e->master, 0, {} });
     } else {
         if (!tt_mem_readable(sends, sizeof *sends)) return XAUDIO2_E_INVALID_CALL;
         XAUDIO2_VOICE_SENDS vs = {};
@@ -103,7 +103,7 @@ HRESULT set_sends(Engine *e, Voice *v, const XAUDIO2_VOICE_SENDS *sends, std::ve
                 return XAUDIO2_E_INVALID_CALL;
             for (Send &s : ns) if (s.dst == d) return XAUDIO2_E_INVALID_CALL;
             if (!ns.empty() && ns[0].dst->in_rate != d->in_rate) return XAUDIO2_E_INVALID_CALL;   /* one output rate */
-            ns.push_back({ d, sd.Flags, {}, {}, {} });
+            ns.push_back({ d, sd.Flags, {} });   /* (a {} for the filter made it one that lets nothing through) */
         }
     }
     if (v->kind == SOURCE && (v->flags & XAUDIO2_VOICE_NOSRC) && !ns.empty() && ns[0].dst->in_rate != v->in_rate) return XAUDIO2_E_INVALID_CALL;
@@ -493,7 +493,7 @@ public:
     {
         if (flags) return XAUDIO2_E_INVALID_CALL;
         EngineHold l(e()->lock);
-        if (opset == XAUDIO2_COMMIT_NOW) { v_->started = true; return S_OK; }
+        if (opset == XAUDIO2_COMMIT_NOW) { v_->started = true; v_->tails = 0; return S_OK; }
         e()->push_pending(opset, v_, nullptr, OP_START);
         return S_OK;
     }
@@ -501,8 +501,8 @@ public:
     {
         if (flags & ~XAUDIO2_PLAY_TAILS) return XAUDIO2_E_INVALID_CALL;
         EngineHold l(e()->lock);
-        if (opset == XAUDIO2_COMMIT_NOW) { v_->started = false; return S_OK; }
-        e()->push_pending(opset, v_, nullptr, OP_STOP);
+        if (opset == XAUDIO2_COMMIT_NOW) { v_->started = false; v_->tails = flags ? TAIL_PASSES : 0; return S_OK; }
+        e()->push_pending(opset, v_, nullptr, OP_STOP).flag = flags;
         return S_OK;
     }
     HRESULT WINAPI SubmitSourceBuffer(const XAUDIO2_BUFFER *b, const XAUDIO2_BUFFER_WMA *wma) override
@@ -563,7 +563,13 @@ public:
         size_t old = v_->flushed.size();   /* entries already reported (a flush from OnBufferEnd) keep their place */
         while (v_->q.size() > keep) { void *ctx = v_->q.back().b.pContext; v_->flushed.push_back(ctx); v_->q.pop_back(); }
         std::reverse(v_->flushed.begin() + (ptrdiff_t)old, v_->flushed.end());   /* in queue order */
-        if (!keep) { v_->rs.reset(v_->in_ch); v_->cdata = nullptr; }
+        if (!v_->started) { v_->was.started = false; v_->was.tails = v_->tails; }   /* HELD: what comes now is not for the pass that runs */
+        if (!keep) {
+            v_->rs.reset(v_->in_ch);
+            v_->cdata = v_->cached_data = nullptr;
+            v_->fstate.clear();
+            for (Send &s : v_->sends) s.fstate.clear();
+        }
         return S_OK;
     }
     HRESULT WINAPI Discontinuity() override
@@ -854,7 +860,14 @@ public:
             }
             snap.GlitchesSinceEngineStarted = e->glitches;
             if (e->master) snap.CurrentLatencyInSamples = e->master->bufsize;
-            snap.MinimumCyclesPerQuantum = snap.MaximumCyclesPerQuantum = 1;
+            if (e->pass_tsc) e->count_pass();
+            UINT64 t = __builtin_ia32_rdtsc();
+            UINT64 total = t > e->perf_since ? t - e->perf_since : 1;   /* (programs divide by it) */
+            snap.TotalCyclesSinceLastQuery = total;
+            snap.AudioCyclesSinceLastQuery = std::min(e->pass_cycles, total);
+            snap.MinimumCyclesPerQuantum = e->pass_min ? e->pass_min : 1;
+            snap.MaximumCyclesPerQuantum = e->pass_max ? e->pass_max : 1;
+            e->perf_since = t; e->pass_cycles = 0; e->pass_min = e->pass_max = 0;
         }
         memcpy(p, &snap, sizeof snap);
     }

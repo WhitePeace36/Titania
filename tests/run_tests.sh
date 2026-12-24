@@ -4979,6 +4979,10 @@ run "test_affinity_1440 refused (CPU2-18: Linux refuses a mask: threads start al
     out=$(LD_PRELOAD=./affinity_faults.so ../titania test_affinity_1440.exe refused 2>&1); printf "%s\n" "$out" | grep -a "FAIL\|AFFINITY\|refuses"
     case $out in *"Linux refuses"*"AFFINITY refused OK"*) echo AFFINITY REFUSED OK ;; esac'
 run "test_affinity_1440 spin (CPU2-19: a wait of a process on one processor does not spin; instructions counted)" "AFFINITY spin OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 python3 -I ../../tests/step_count.py ../titania test_affinity_1440.exe spin
+run "test_xaudio_engine_1440 (XAudio2 pass by pass: an operation set committed in the middle of a pass, ADPCM in memory used again, XAPO_BUFFER_SILENT, XAUDIO2_PLAY_TAILS, the cycles of GetPerformanceData, filters opened, closed and never set)" "TEST_XAUDIO_ENGINE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_AUDIO_MOCK=480 ../titania test_xaudio_engine_1440.exe
+if have_av; then
+    run "test_xaudio_engine_1440 broken (xWMA and XMA2 buffers that cannot be decoded, looped for ever or submitted again and again: the engine goes on)" "TEST_XAUDIO_ENGINE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_AUDIO_MOCK=480 ../titania test_xaudio_engine_1440.exe broken
+else skip "test_xaudio_engine_1440 broken" "no FFmpeg for this runtime"; fi
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

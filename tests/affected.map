@@ -10730,3 +10730,8 @@ src/iocp.cpp                   ^test_affinity_1440 spin\b
 src/kernel32_sysinfo.cpp       ^test_affinity_1440\b
 tests/test_affinity_1440.c     ^test_affinity_1440\b
 tests/affinity_faults.c        ^test_affinity_1440 (refused|creator)\b
+src/xaudio2.cpp                ^test_xaudio_engine_1440\b
+src/xaudio2_codec.cpp          ^test_xaudio_engine_1440\b
+src/xaudio2_internal.h         ^test_xaudio_engine_1440\b
+src/xaudio2_voice.cpp          ^test_xaudio_engine_1440\b
+tests/test_xaudio_engine_1440.c ^test_xaudio_engine_1440\b

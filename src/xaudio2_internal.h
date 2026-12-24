@@ -321,18 +321,21 @@ struct Send {
     std::vector<float> m;
     XAUDIO2_FILTER_PARAMETERS filt = { LowPassFilter, 1.0f, 1.0f };
     std::vector<Svf> fstate;
+    std::vector<float> was_m;             /* while the voice is HELD (empty: a send made since) */
+    XAUDIO2_FILTER_PARAMETERS was_filt = {};
 };
 struct Fx {
     IXAPO *xapo;
     IXAPOParameters *params;
     bool enabled, inplace, locked;
     UINT32 out_ch;
+    int8_t was = -1;   /* enabled while the voice is HELD (-1: an effect set since) */
 };
 void release_fx_list(std::vector<Fx> &list);
 struct QBuf {
     XAUDIO2_BUFFER b;
     UINT32 total, play_end, loop_begin, loop_end, pos, loops;
-    bool started, exit_loop;
+    bool started, exit_loop, was_exit;   /* was_exit: exit_loop while the voice is HELD */
     std::vector<UINT32> dpds;   /* xWMA: owned copy of XAUDIO2_BUFFER_WMA::pDecodedPacketCumulativeBytes */
 };
 enum Kind { SOURCE, SUBMIX, MASTER };
@@ -352,14 +355,25 @@ struct SendList {
     auto begin() const { return v.begin(); }
     auto end() const { return v.end(); }
 };
-struct Voice {
+/* what operation sets change, beside sends, effects and loops */
+struct Settings {
+    float vol = 1.0f, ratio = 1.0f, chvol[XAUDIO2_MAX_AUDIO_CHANNELS];
+    XAUDIO2_FILTER_PARAMETERS filt = { LowPassFilter, 1.0f, 1.0f };
+    bool started = false;
+    int tails = 0;   /* stopped with XAUDIO2_PLAY_TAILS: passes that the effects still run when nothing is heard */
+};
+constexpr int TAIL_PASSES = 250;   /* shortcut: 2.5 s, FXEcho pauses for 2; an effect of a program with a longer pause would need more */
+struct Voice : Settings {
+    /* TO_COME: the pass that runs has not come to this voice yet. HELD: it goes by `was` (Engine::hold) */
+    enum : uint8_t { TO_COME = 1, HELD = 2 };
+    uint8_t walk = 0;
+    Settings was;
+    const Settings &now() const { return walk & HELD ? was : *this; }
     Kind kind;
     Engine *e;
     IXAudio2Voice *iface;
     UINT32 flags = 0, in_ch = 0, in_rate = 0, out_ch = 0, stage = 0, fx_rate = 0;
     DWORD in_mask = 0;
-    float vol = 1.0f, chvol[XAUDIO2_MAX_AUDIO_CHANNELS];
-    XAUDIO2_FILTER_PARAMETERS filt = { LowPassFilter, 1.0f, 1.0f };
     std::vector<Svf> fstate;
     SendList sends;
     std::vector<Fx> fx;
@@ -367,8 +381,7 @@ struct Voice {
     /* source voices */
     SrcFormat fmt;
     IXAudio2VoiceCallback *cb = nullptr;
-    float ratio = 1.0f, max_ratio = 2.0f;
-    bool started = false;
+    float max_ratio = 2.0f;
     std::deque<QBuf> q;
     std::vector<void *> flushed;   /* OnBufferEnd for these at the next pass */
     Resampler rs;
@@ -536,6 +549,10 @@ public:
     bool self_delete = false;   /* the final Release came from a callback: the engine thread frees the engine */
     UINT64 pass = 0;
     UINT32 glitches = 0;
+    /* GetPerformanceData, in cycles of the TSC: when it was last called, spent in passes since, the pass that runs (0: none) */
+    UINT64 perf_since = __builtin_ia32_rdtsc(), pass_cycles = 0, pass_tsc = 0;
+    UINT32 pass_min = 0, pass_max = 0;
+    void count_pass() { UINT64 t = __builtin_ia32_rdtsc(); if (t > pass_tsc) pass_cycles += t - pass_tsc; pass_tsc = t; }
     HANDLE thread = nullptr, wake = nullptr, dev_event = nullptr;
     DWORD thread_id = 0;
     /* Application code (voice and engine callbacks, XAPO Process) and voice DSP math (decode, resample,
@@ -638,8 +655,8 @@ public:
         case OP_FX_ENABLE:
             if (p.idx < v->fx.size()) v->fx[p.idx].enabled = p.flag;
             break;
-        case OP_START: v->started = true; break;
-        case OP_STOP: v->started = false; break;
+        case OP_START: v->started = true; v->tails = 0; break;
+        case OP_STOP: v->started = false; v->tails = p.flag ? TAIL_PASSES : 0; break;
         case OP_EXIT_LOOP:
             if (!v->q.empty()) v->q.front().exit_loop = true;
             break;
@@ -652,6 +669,30 @@ public:
         Pending &p = pending.back();
         p.opset = opset; p.v = v; p.d = d; p.op = op;
         return p;
+    }
+    /* the pass that runs still sees this voice as it is now */
+    static void hold(Voice *v)
+    {
+        if (v->walk & Voice::HELD) return;
+        v->walk |= Voice::HELD;
+        v->was = *v;
+        for (Send &s : v->sends) { s.was_m = s.m; s.was_filt = s.filt; }
+        for (Fx &f : v->fx) f.was = f.enabled;
+        if (!v->q.empty()) v->q.front().was_exit = v->q.front().exit_loop;
+    }
+    /* A set takes effect in one pass: when the pass that runs has already come to one of its voices, all of them wait for the
+     * next (they started 10 ms apart, and stayed so). The parameters of effects are the effect's own: they change at once */
+    static void hold_set(std::vector<Pending> &due)
+    {
+        Voice *first = nullptr;
+        bool several = false, late = false;
+        for (Pending &p : due) {
+            if (p.dropped || p.op == OP_FX_PARAMS) continue;
+            if (!first) first = p.v;
+            several |= p.v != first;
+            late |= p.v->walk != Voice::TO_COME;   /* (one that waits already makes the others wait) */
+        }
+        if (several && late) for (Pending &p : due) if (!p.dropped && p.op != OP_FX_PARAMS) hold(p.v);
     }
     HRESULT commit(UINT32 opset)
     {
@@ -671,7 +712,10 @@ public:
         committing = scope;
         {
             tt_unwind_entry on_unwind(scope, commit_end);
-            for (Pending &p : due) if (!p.dropped) run_pending(p);
+            /* SetParameters runs without the lock: first, so that no pass comes between the others */
+            for (Pending &p : due) if (!p.dropped && p.op == OP_FX_PARAMS) run_pending(p);
+            if (in_pass) hold_set(due);
+            for (Pending &p : due) if (!p.dropped && p.op != OP_FX_PARAMS) run_pending(p);
         }
         commit_end(scope);
         return S_OK;
@@ -776,7 +820,8 @@ public:
     void process_mix(Voice *v, float *master_out, UINT32 master_frames);
     void snapshot_sends(Voice *v);
     void mix_to_sends_unlocked(Voice *v, float *buf, UINT32 frames, UINT32 ch);
-    void apply_fx(Voice *v, std::vector<float> *&buf, UINT32 frames, UINT32 *ch);
+    bool apply_fx(Voice *v, std::vector<float> *&buf, UINT32 frames, UINT32 *ch);
+    void mix_fx(Voice *v, UINT32 n);
     UINT32 out_rate(Voice *v) { return v->sends.empty() ? (v->kind == MASTER ? v->in_rate : v->in_rate) : v->sends[0].dst->in_rate; }
     bool decode(Voice *v, UINT32 need);
     UINT32 bytes_required(Voice *v, UINT32 need);
