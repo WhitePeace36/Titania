@@ -314,11 +314,11 @@ template <class C> void fmt_float(out_buf<C> &o, const spec &sp, double v, uint6
     bool neg = signbit(v);
     std::string prefix = neg ? "-" : s.plus ? "+" : s.space ? " " : "";
     bool three = opt & O_THREE_DIGIT_EXP, standard = opt & O_STANDARD_ROUNDING;
-    if (!isfinite(v)) {
+    if (!tt_fp_finite(v)) {
         uint64_t bits; memcpy(&bits, &v, 8);
-        bool ind = isnan(v) && bits == 0xFFF8000000000000ull, snan = isnan(v) && !(bits & 0x0008000000000000ull);
+        bool ind = tt_fp_nan(v) && bits == 0xFFF8000000000000ull, snan = tt_fp_nan(v) && !(bits & 0x0008000000000000ull);
         if (opt & O_LEGACY_MSVCRT) {
-            const char *frac = isinf(v) ? "#INF" : ind ? "#IND" : snan ? "#SNAN" : "#QNAN";
+            const char *frac = !tt_fp_nan(v) ? "#INF" : ind ? "#IND" : snan ? "#SNAN" : "#QNAN";
             int prec = s.prec >= 0 ? s.prec : 6;
             std::string body;
             if (lc == 'a') body = std::string(upper ? "0X1" : "0x1") + "." + special_digits(frac, s.prec >= 0 ? s.prec : 13, true) + (upper ? "P+0" : "p+0");
@@ -333,9 +333,9 @@ template <class C> void fmt_float(out_buf<C> &o, const spec &sp, double v, uint6
             emit_padded(o, s, widen_ascii<C>(prefix), widen_number<C>(body, loc), s.zero && !s.minus);
             return;
         }
-        std::string body = isinf(v) ? "inf" : ind ? "nan(ind)" : snan ? "nan(snan)" : "nan";
+        std::string body = !tt_fp_nan(v) ? "inf" : ind ? "nan(ind)" : snan ? "nan(snan)" : "nan";
         if (upper) for (char &c : body) c = (char)toupper((unsigned char)c);
-        if (isnan(v) && !ind && !neg) prefix = s.plus ? "+" : s.space ? " " : "";
+        if (tt_fp_nan(v) && !ind && !neg) prefix = s.plus ? "+" : s.space ? " " : "";
         emit_padded(o, s, widen_ascii<C>(prefix), widen_ascii<C>(body), false);
         return;
     }

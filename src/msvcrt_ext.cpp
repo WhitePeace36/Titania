@@ -6,6 +6,7 @@
  */
 #include "msvcrt_internal.h"
 #include "util/decimal_digits.h"
+#include "util/fp_mask.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,7 +25,7 @@ constexpr size_t EFCVT_TLS_CAP = 1024;
    pads them with zeros */
 int cvt_special(char *buf, size_t bufsz, double number, int n, int *decpt)
 {
-    const char *name = isinf(number) ? "1#INF" : signbit(number) ? "1#IND" : "1#QNAN";   /* the negative quiet NaN is the indefinite one */
+    const char *name = !tt_fp_nan(number) ? "1#INF" : signbit(number) ? "1#IND" : "1#QNAN";   /* the negative quiet NaN is the indefinite one */
     size_t len = strlen(name), want = n > 0 ? (size_t)n : 0;
     if (want >= bufsz) { buf[0] = 0; tt_crt_invalid_parameter(); errno = ERANGE; return ERANGE; }
     *decpt = 1;
@@ -74,9 +75,9 @@ int ecvt_impl(char *buf, size_t bufsz, double number, int ndigits, int *decpt, i
         return ERANGE;
     }
     *sign = signbit(number) ? 1 : 0;
-    if (!isfinite(number)) return cvt_special(buf, bufsz, number, want, decpt);
+    if (!tt_fp_finite(number)) return cvt_special(buf, bufsz, number, want, decpt);
     double mag = fabs(number);
-    if (mag == 0.0) {
+    if (tt_fp_zero(mag)) {
         *decpt = 0;
         if (want > 0) memset(buf, '0', (size_t)want);
         buf[want] = 0;
@@ -85,6 +86,7 @@ int ecvt_impl(char *buf, size_t bufsz, double number, int ndigits, int *decpt, i
     if (want == 0) {
         /* Format at full double precision to avoid double-rounding when deciding whether leading digit >= 5 */
         char ebuf[64];
+        tt_fp_mask mask;
         int len = snprintf(ebuf, sizeof ebuf, "%.16e", mag);
         if (len <= 0) { buf[0] = 0; errno = EINVAL; return EINVAL; }
         const char *ep = strchr(ebuf, 'e');
@@ -115,14 +117,15 @@ int fcvt_impl(char *buf, size_t bufsz, double number, int ndigits, int *decpt, i
         return EINVAL;
     }
     *sign = signbit(number) ? 1 : 0;
-    if (!isfinite(number)) return cvt_special(buf, bufsz, number, ndigits > 1000 ? 1000 : ndigits + 1, decpt);
+    if (!tt_fp_finite(number)) return cvt_special(buf, bufsz, number, ndigits > 1000 ? 1000 : ndigits + 1, decpt);
     double mag = fabs(number);
     int frac = ndigits > 350 ? 350 : ndigits < -350 ? -350 : ndigits;   /* below 0: tens, hundreds ... (Win11 26100: 25 at -1 is "3", 2) */
     int e10 = 0;
-    std::string out = mag != 0.0 ? cvt_digits(mag, frac, true, &e10) : std::string((size_t)(frac < 0 ? 0 : frac), '0');
-    int dp = mag != 0.0 ? e10 + 1 : 0;
-    if (mag != 0.0 && out.empty()) {   /* rounded away: no digits, the number's own exponent */
+    std::string out = !tt_fp_zero(mag) ? cvt_digits(mag, frac, true, &e10) : std::string((size_t)(frac < 0 ? 0 : frac), '0');
+    int dp = !tt_fp_zero(mag) ? e10 + 1 : 0;
+    if (!tt_fp_zero(mag) && out.empty()) {   /* rounded away: no digits, the number's own exponent */
         char ebuf[64];
+        tt_fp_mask mask;
         snprintf(ebuf, sizeof ebuf, "%.17e", mag);
         dp = atoi(strchr(ebuf, 'e') + 1) + 1;
     }
@@ -190,9 +193,9 @@ static CDECL char *tt__fcvt(double number, int ndigits, int *decpt, int *sign)
  * need: the characters _gcvt_s asks for beside the end, one too few for "0.10000", which it takes at size 7 */
 static std::string gcvt_text(double number, int digits, size_t &need)
 {
-    if (!isfinite(number)) { char name[8]; need = (size_t)snprintf(name, sizeof name, "%g", number); return name; }
+    if (!tt_fp_finite(number)) { std::string name = signbit(number) ? "-" : ""; name += tt_fp_nan(number) ? "nan" : "inf"; need = name.size(); return name; }
     int e = -1, first = -1;                                  /* zero: "0.0000" */
-    std::string s = number != 0.0 ? cvt_digits(fabs(number), digits, false, &e, &first) : std::string((size_t)digits, '0');
+    std::string s = !tt_fp_zero(number) ? cvt_digits(fabs(number), digits, false, &e, &first) : std::string((size_t)digits, '0');
     bool below = first == -1;
     if (first < -1 || first >= digits) {
         if (digits > 1) s.insert(1, ".");

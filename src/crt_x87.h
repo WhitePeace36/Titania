@@ -1,6 +1,7 @@
 /* crt_x87.h: the x87 state the host needs around the CRT's calls into it: libm's precision (i386), strtod's rounding */
 #pragma once
 #include <xmmintrin.h>
+#include "util/fp_mask.h"
 #include <type_traits>
 #include <limits>
 #include <math.h>
@@ -14,16 +15,22 @@
  * the flags libm raised. Costs nothing on x64 and with the precision already at 64 bits.
  * GCC knows libm functions do not touch memory, so the "memory" clobbers alone let it move the call out
  * past either fldcw: take every argument through in() and the result through out(), e.g.
- * r = p.out(sin(p.in(x))). */
+ * r = p.out(sin(p.in(x))).
+ * The exceptions the program has unmasked are raised at the end, under its own control word: an x87 instruction that raises one leaves
+ * no result, so a handler that masks it and goes on would get garbage. One of an SSE instruction comes from the middle (seh32.cpp
+ * gives it to the program), and the handler may leave: tt_x87_libm_word is the program's control word for that, 0 outside. */
+#ifdef __i386__
+extern __thread unsigned short tt_x87_libm_word;   /* seh32.cpp */
+#endif
 struct __attribute__((unused)) X87LibmPrecision {   /* empty on x64: no unused-variable warnings */
 #ifdef __i386__
     unsigned short cw;
     X87LibmPrecision()
     {
         __asm__ volatile("fnstcw %0" : "=m"(cw) : : "memory");
-        if ((cw & 0x300) != 0x300) { unsigned short full = (unsigned short)(cw | 0x300); __asm__ volatile("fldcw %0" : : "m"(full) : "memory"); }
+        if ((cw & 0x33f) != 0x33f) { unsigned short full = (unsigned short)(cw | 0x33f); tt_x87_libm_word = cw | 0x40; __asm__ volatile("fldcw %0" : : "m"(full) : "memory"); }
     }
-    ~X87LibmPrecision() { if ((cw & 0x300) != 0x300) __asm__ volatile("fldcw %0" : : "m"(cw) : "memory"); }
+    ~X87LibmPrecision() { if ((cw & 0x33f) != 0x33f) { tt_x87_libm_word = 0; __asm__ volatile("fldcw %0\n\tfwait" : : "m"(cw) : "memory"); } }
     template <class T> static T in(T v) { pin(v); return v; }
     template <class T> static T out(T v) { pin(v); return v; }
 private:
@@ -39,32 +46,47 @@ private:
 #endif
 };
 
-/* The host's strtof, strtod and strtold round as the x87 control word says, Windows' readers do not: msvcrt.dll's round to
- * nearest whatever the program has set, as ucrtbase.dll's _atoldbl does; ucrtbase.dll's others follow MXCSR in a 64-bit program and
- * both words in a 32-bit one, which cuts where they disagree (Win11 26100, sweep250; every pair of words: sweep315). Hold one of
- * these around the call. No access to the program's memory meanwhile: a fault there would leave the word changed. */
-struct __attribute__((unused)) X87ReadRounding {
+struct x87_words {
+    unsigned mxcsr = _mm_getcsr();
     unsigned short cw;
-    bool changed;
-    static unsigned word() { unsigned short w; __asm__ volatile("fnstcw %0" : "=m"(w) : : "memory"); return w >> 10 & 3u; }
-    /* ucrtbase.dll's mode for the words as they are: 0 nearest, 1 down, 2 up, 3 cut */
-    static unsigned ucrt()
+    [[gnu::always_inline]] x87_words() { __asm__ volatile("fnstcw %0" : "=m"(cw) : : "memory"); }
+    /* ucrtbase.dll's mode for these words: 0 nearest, 1 down, 2 up, 3 cut */
+    unsigned ucrt() const
     {
-        unsigned sse = (_mm_getcsr() & _MM_ROUND_MASK) >> 13;
+        unsigned sse = (mxcsr & _MM_ROUND_MASK) >> 13;
 #ifdef __i386__
-        if (sse != word()) return 3;
+        if (sse != (cw >> 10 & 3u)) return 3;
 #endif
         return sse;
     }
-    X87ReadRounding(unsigned mode)
+    /* that mode with all masked needs other words; if not, the call may read the program's memory */
+    bool other(unsigned mode) const { return ((cw ^ (mode << 10 | 0x3f)) & 0xc3f) | (~mxcsr & 0x1f80); }
+};
+/* The host's strtof, strtod and strtold round as the x87 control word says, Windows' readers do not: msvcrt.dll's round to
+ * nearest whatever the program has set, as ucrtbase.dll's _atoldbl does; ucrtbase.dll's others follow MXCSR in a 64-bit program and
+ * both words in a 32-bit one, which cuts where they disagree (Win11 26100, sweep250; every pair of words: sweep315). Hold one of
+ * these around the call. No access to the program's memory meanwhile: a fault there would leave the word changed.
+ * The program's unmasked exceptions are masked meanwhile (bug: atof("1e400") ended a Delphi program). */
+struct __attribute__((unused)) X87ReadRounding {
+    const x87_words was;
+    const bool other;
+    static unsigned ucrt() { return x87_words().ucrt(); }
+    [[gnu::always_inline]] X87ReadRounding(unsigned mode, x87_words now = {}) : was(now), other(now.other(mode)) { if (__builtin_expect(other, 0)) enter(mode); }
+    [[gnu::always_inline]] ~X87ReadRounding()
     {
-        __asm__ volatile("fnstcw %0" : "=m"(cw) : : "memory");
-        changed = (cw >> 10 & 3u) != mode;
-        if (__builtin_expect(!changed, 1)) return;
-        unsigned short as_mode = (unsigned short)((cw & ~0xC00) | mode << 10);
-        __asm__ volatile("fldcw %0" : : "m"(as_mode) : "memory");
+        if (__builtin_expect(other, 0)) leave();
+        else if (_mm_getcsr() != was.mxcsr) _mm_setcsr(was.mxcsr);
     }
-    ~X87ReadRounding() { if (__builtin_expect(changed, 0)) __asm__ volatile("fldcw %0" : : "m"(cw) : "memory"); }
+    X87ReadRounding(const X87ReadRounding &) = delete;
+private:
+    fenv_t env;
+    [[gnu::noinline, gnu::cold]] void enter(unsigned mode)
+    {
+        feholdexcept(&env);
+        unsigned short w = (unsigned short)((was.cw & ~0xC00) | 0x3f | mode << 10);
+        __asm__ volatile("fldcw %0" : : "m"(w) : "memory");
+    }
+    [[gnu::noinline, gnu::cold]] void leave() { fesetenv(&env); }
 };
 
 /* The host said ERANGE for num and gave r: what Windows gives in that rounding mode (Win11 26100, sweep315 read.*). Too large is
@@ -74,6 +96,8 @@ struct __attribute__((unused)) X87ReadRounding {
  * text just above the half to the half, and for the half itself the host gives 0.) */
 template <class T> [[gnu::noinline, gnu::cold, maybe_unused]] static T crt_out_of_range(T r, const char *num, unsigned mode)
 {
+    tt_fp_mask mask;
+    r = mask.pin(r);
     if (r > 1 || r < -1) return copysign(std::numeric_limits<T>::infinity(), r);
     if constexpr (sizeof(T) <= 8) {
         constexpr T least = std::numeric_limits<T>::denorm_min();

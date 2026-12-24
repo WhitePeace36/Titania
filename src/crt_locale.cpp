@@ -11,6 +11,7 @@
  */
 #include "crt_locale.h"
 #include "crt_x87.h"
+#include "util/decimal_digits.h"
 #include "nls.h"
 #include "codepage.h"
 #include <string>
@@ -926,8 +927,9 @@ namespace {
  * underflows to zero; a denormal result is no error (the host parser says ERANGE for it) */
 template <class T> [[gnu::noinline, gnu::cold]] T range_found(T r, const char *num, unsigned rounding, int *e, int saved)
 {
+    tt_fp_mask mask;
     r = crt_out_of_range(r, num, rounding);
-    *e = r == 0 || __builtin_isinf(r) ? ERANGE : saved;
+    *e = mask.pin(r == 0 || __builtin_isinf(r) ? ERANGE : saved);
     return r;
 }
 template <class T> [[gnu::always_inline]] inline void range_errno(T &r, const char *num, unsigned rounding, int saved)
@@ -1024,6 +1026,13 @@ template <class C> size_t c99_span(const C *s, const C *dp, size_t dl, size_t &a
     if ((s[n] | 0x20) == (hex ? 'p' : 'e')) { n++; sign(); digits(false); }
     return n;
 }
+template <class T> [[gnu::noinline, gnu::cold]] T c99_long(const char *text, size_t used, unsigned rounding)
+{
+    std::string cut(text, used);
+    crt_cut_digits(cut.data(), 768);
+    X87ReadRounding mode(rounding);
+    return sizeof(T) == 4 ? strtof(cut.c_str(), nullptr) : strtod(cut.c_str(), nullptr);
+}
 /* the UCRT's: C99 (INF, NAN, hex floats; no 'd' exponent), the host parser, which gets the number alone with '.' for the
  * locale's decimal point (bug: a copy of up to 4096 characters of whatever followed, and no digit beyond them) */
 /* ends: NULL ends a program without a handler (Win11 26100, sweep241 errno.*: strtod, wcstod, atof, _wtof, _atof_l, _wtof_l) */
@@ -1042,8 +1051,9 @@ template <class T, bool keep_errno = false, bool ends = keep_errno, class C> T c
     std::string big;
     size_t at = SIZE_MAX, dl = 0;
     while (dp[dl]) dl++;
-    unsigned rounding = X87ReadRounding::ucrt();
-    if (sizeof(C) == 1 && dl == 1 && dp[0] == '.' && rounding == X87ReadRounding::word()) text = (const char *)s;
+    const x87_words words;
+    unsigned rounding = words.ucrt();
+    if (sizeof(C) == 1 && dl == 1 && dp[0] == '.' && !words.other(rounding)) text = (const char *)s;
     else {
         size_t n = c99_span(s, dp, dl, at);
         if (n >= sizeof small) { big.resize(n); text = t = big.data(); }
@@ -1053,27 +1063,27 @@ template <class T, bool keep_errno = false, bool ends = keep_errno, class C> T c
     int saved = errno;
     errno = 0;
     T r;
-    { X87ReadRounding mode(rounding); r = sizeof(T) == 4 ? strtof(text, &te) : strtod(text, &te); }
+    { X87ReadRounding mode(rounding, words); r = sizeof(T) == 4 ? strtof(text, &te) : strtod(text, &te); }
     size_t used = (size_t)(te - text);
-    if (__builtin_expect(used > 768, 0)) {
-        std::string cut(text, used);
-        crt_cut_digits(cut.data(), 768);
-        X87ReadRounding mode(rounding);
-        r = sizeof(T) == 4 ? strtof(cut.c_str(), nullptr) : strtod(cut.c_str(), nullptr);
-    }
+    if (__builtin_expect(used > 768, 0)) r = c99_long<T>(text, used, rounding);
     range_errno(r, text, rounding, saved);
     if (keep_errno) errno = saved;
     if (end) *end = (C *)s + (used > at ? used + dl - 1 : used);
-    return r != r ? ucrt_nan<T>(s) : r;
+    return tt_fp_nan(r) ? ucrt_nan<T>(s) : r;
 }
 /* _atodbl/_atoflt/_atoldbl: msvcrt.dll's syntax, _OVERFLOW (3) or _UNDERFLOW (4, a denormal or a value
  * lost to zero) instead of errno */
-template <class T> int ato_status(T v, T min, int err) { return __builtin_isinf(v) ? 3 : ((v != 0 || err == ERANGE) && v > -min && v < min) ? 4 : 0; }
+template <class T> int ato_status(T v, T min, int err) { tt_fp_mask mask; v = mask.pin(v); return mask.pin(__builtin_isinf(v) ? 3 : ((v != 0 || err == ERANGE) && v > -min && v < min) ? 4 : 0); }
 }
 double crt_strtod(const char *s, char **end, void *loc) { return ms_strto<double>(s, end, loc); }
 
 /* msvcrt.dll's */
-static CDECL double tt_strtod(const char *s, char **e) { return ms_strto<double>(s, e, nullptr); }
+static CDECL double tt_strtod(const char *s, char **e)
+{
+    double r = ms_strto<double>(s, e, nullptr);
+    if (__builtin_expect(!(tt_double_bits(r) >> 53) && !tt_fp_zero(r), 0)) _mm_setcsr(_mm_getcsr() | _MM_EXCEPT_DENORM);   /* a denormal; none of the others does (Win11 26100, sweep392 num.*) */
+    return r;
+}
 static CDECL double tt__strtod_l(const char *s, char **e, void *l) { return ms_strto<double>(s, e, l); }
 static CDECL float tt_strtof(const char *s, char **e) { return ms_strto<float>(s, e, nullptr); }
 static CDECL float tt__strtof_l(const char *s, char **e, void *l) { return ms_strto<float>(s, e, l); }
@@ -1141,6 +1151,8 @@ static CDECL int tt___STRINGTOLD(void *v, char **endptr, const char *s, int flag
     if (endptr) *endptr = ep ? ep : (char *)s;
     memcpy(v, &x, 10);
     if (!ep || ep == s) return 4;
+    tt_fp_mask mask;
+    x = mask.pin(x);
     if (__builtin_isinf(x)) return 2;
     /* Subnormals (x != 0) are not underflow; _LDBL12 has 16 extra mantissa bits (~5 decimal digits) before underflow. */
     if (x == 0.0L && err == ERANGE) {

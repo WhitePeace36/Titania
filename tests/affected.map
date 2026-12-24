@@ -10903,3 +10903,18 @@ src/audio.cpp                  ^test_sound_clock_1440\b
 src/audio_be.h                 ^test_sound_clock_1440\b
 src/audio_pw.cpp               ^test_sound_clock_1440\b
 tests/test_sound_clock_1440.c  ^test_sound_clock_1440\b
+src/util/fp_mask.h             ^test_fp_unmasked_1440\b
+src/util/decimal_digits.h      ^test_fp_unmasked_1440 read\b
+src/crt_x87.h                  ^test_fp_unmasked_1440 (read|math|pending)\b
+src/crt_locale.cpp             ^test_fp_unmasked_1440 read\b
+src/msvcrt_scanf.cpp           ^test_fp_unmasked_1440 read\b
+src/msvcrt_printf.cpp          ^test_fp_unmasked_1440 read\b
+src/msvcrt_ext.cpp             ^test_fp_unmasked_1440 read\b
+src/msvcrt.cpp                 ^test_fp_unmasked_1440\b
+src/seh.cpp                    ^test_fp_unmasked_1440 math\b
+src/seh32.cpp                  ^test_fp_unmasked_1440 (math|pending)\b
+src/seh_diag.h                 ^test_fp_unmasked_1440 (math|pending)\b
+src/oleaut32_var.cpp           ^test_fp_unmasked_1440 read\b
+src/process.cpp                ^test_fp_unmasked_1440 thread\b
+tests/test_fp_unmasked_1440.c  ^test_fp_unmasked_1440\b
+src/util/fp_mask.h             ^(test_crt_numbers_1440|gdiplus\w*)\b

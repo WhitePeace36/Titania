@@ -3,6 +3,14 @@
 #include <stdint.h>
 #include <string.h>
 
+/* What kind a number is, by its bits: isnan, isfinite and == 0 raise the program's unmasked exceptions, of a signalling NaN and of a
+ * denormal (util/fp_mask.h) */
+static inline uint64_t tt_double_bits(double v) { uint64_t u; memcpy(&u, &v, 8); return u << 1; }   /* without the sign */
+static inline bool tt_fp_finite(double v) { return tt_double_bits(v) < 0xFFE0000000000000ull; }
+static inline bool tt_fp_nan(double v) { return tt_double_bits(v) > 0xFFE0000000000000ull; }
+static inline bool tt_fp_nan(float v) { uint32_t u; memcpy(&u, &v, 4); return u << 1 > 0xFF000000u; }
+static inline bool tt_fp_zero(double v) { return !tt_double_bits(v); }
+
 /* |v| = 0.D * 10^(e10 + 1), D = d[0..n) without zeros at its ends; zero is "0" with e10 0. No double has more than 767
  * significant digits; they come nine at a time. worked: the digits worked out, zeros before and behind D too. */
 struct tt_decimal { int n, e10, worked; char d[800]; };

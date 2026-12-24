@@ -670,7 +670,13 @@ static inline bool tt_gp_privileged_insn(const uint8_t *pc)
     return reg == 6 || m == 0xD1 || m == 0xF8 || (m >= 0xD8 && m <= 0xDF && m != 0xD9) || m >= 0xFE;
 }
 
-/* A memory fault of host code on a program thread is the program's access violation (a bad pointer handed to an API)
+/* A fault of host code that Windows has inside its DLLs, too, for the program's handlers: a memory fault, and a floating-point
+ * exception, which only a program that unmasked it gets (bug: sqrt(-1) ended it). Not an integer division by zero: the runtime's bug. */
+static inline bool tt_program_fault(int sig, const siginfo_t *si)
+{
+    return sig == SIGSEGV || sig == SIGBUS || (sig == SIGFPE && si->si_code >= FPE_FLTDIV && si->si_code <= FPE_FLTINV);
+}
+/* Such a fault of host code on a program thread is the program's exception (a bad pointer handed to an API)
  * unless it can only be a bug of the runtime; then it stays fatal, with this reason in the log. sp: the stack pointer
  * at the fault. Async-signal-safe and lock-free (_dl_find_object is what the unwinder relies on).
  * - a no-suspend region: the host frames hold one of the runtime's locks (object, address bucket, module list,
@@ -684,7 +690,7 @@ static inline const char *tt_host_fault_fatal(const siginfo_t *si, uintptr_t sp)
     if (sigaltstack(NULL, &ss) == 0 && !(ss.ss_flags & SS_DISABLE) && sp - (uintptr_t)ss.ss_sp < ss.ss_size)
         return "it is on the signal stack (inside a handler of the runtime)";
     struct dl_find_object o;
-    if ((uintptr_t)si->si_addr >= 0x10000 && _dl_find_object(si->si_addr, &o) == 0)
+    if (si->si_signo != SIGFPE /* there: the instruction */ && (uintptr_t)si->si_addr >= 0x10000 && _dl_find_object(si->si_addr, &o) == 0)
         return "the address is the runtime's own memory (a host object)";
     return NULL;
 }
