@@ -627,7 +627,7 @@ static int env_put_u8(const char *s, bool wide, bool ucrt, bool raw_narrow = fal
 /* the value of name: the pointer into the table (dup false, getenv) or a malloc'd copy made under the lock
    (the _s forms: another thread's _putenv frees the entry). The name is measured before the lock is taken, so a
    bad pointer faults in the caller's code while the runtime holds no lock. raise false: a table that cannot be read has nothing */
-template <bool dup, bool raise = true, class C> static C *env_value(CrtEnv<C> &t, const C *name)
+template <bool dup, bool raise = true, class C> [[gnu::always_inline]] static inline C *env_value(CrtEnv<C> &t, const C *name)   /* (each DLL has a getenv: a call costs it 8 instructions) */
 {
     size_t l = env_len(name);
     for (;;) {
