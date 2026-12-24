@@ -1,7 +1,8 @@
 /*
  * What the names of files and modules cost, and that searches for one full name answer as before (DEAR-2 to DEAR-5).
  * argv: cost        instructions, counted by tests/step_count.py, so no result depends on the load of the PC: how much each further
- *                   character of a name costs, and LoadLibrary of a loaded DLL
+ *                   character of a name costs, LoadLibrary of a loaded DLL, and GetFileSizeEx
+ *       threads N   starts N threads, one after the other
  *       names       names with other letters than ASCII, up to every length, in files and modules
  *       find DIR    FindFirstFile of one full name in DIR\dir, a folder that did not change for two seconds, while tests/run_tests.sh
  *                   counts how often it is opened (tests/dir_opens.py): hardly ever, not each time. Then after changes: a new file, a
@@ -32,6 +33,9 @@ static HMODULE mod;
 static void attr(void) { attrs = GetFileAttributesW(name); }
 static void handle(void) { mod = GetModuleHandleW(name); }
 static void load(void) { mod = LoadLibraryW(L"kernel32.dll"); }
+static HANDLE file;
+static LARGE_INTEGER size;
+static void file_size(void) { size.QuadPart = -1; GetFileSizeEx(file, &size); }
 static void full(const WCHAR *front, int n)   /* front, then n letters */
 {
     int k = lstrlenW(lstrcpyW(name, front));
@@ -58,6 +62,12 @@ static void cost(void)
     printf("LoadLibraryW of a loaded DLL: %d instructions\n", c[0]);
     CHECK(mod == GetModuleHandleW(L"KERNEL32"), "%p", (void *)mod);
     CHECK(c[0] < (sizeof(void *) == 8 ? 3400 : 4300), "%d instructions", c[0]);   /* 2741, on i386 3797; was 3525 and 4804. With the string functions of glibc: 3159 on a processor without AVX and BMI2 */
+    file = CreateFileW(L"C:\\ttnames\\size", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    c[0] = steps(file_size);
+    printf("GetFileSizeEx: %d instructions\n", c[0]);
+    CHECK(size.QuadPart == 0, "%lld, error %lu", size.QuadPart, GetLastError());
+    CHECK(c[0] > 20 && c[0] < (sizeof(void *) == 8 ? 275 : 601), "%d instructions", c[0]);   /* 253, on i386 574; was 602 there (DEAR-8) */
+    CloseHandle(file);
 }
 
 static void names(void)
@@ -148,6 +158,16 @@ static void find(void)
     CHECK(e == all && e == ERROR_ACCESS_DENIED, "error %lu, listed %lu", e, all);
 }
 
+static DWORD WINAPI thread(void *p) { return p == NULL; }
+static void threads(int n)   /* tests/run_tests.sh counts what each start asks the kernel for */
+{
+    while (n--) {
+        HANDLE t = CreateThread(NULL, 0, thread, &fails, 0, NULL);
+        CHECK(t && WaitForSingleObject(t, 20000) == WAIT_OBJECT_0, "error %lu", GetLastError());
+        CloseHandle(t);
+    }
+}
+
 int main(int c, char **v)
 {
     const char *m = c > 1 ? v[1] : "";
@@ -156,6 +176,7 @@ int main(int c, char **v)
     if (!strcmp(m, "cost")) cost();
     else if (!strcmp(m, "names")) names();
     else if (!strcmp(m, "find") && c > 2) find();
+    else if (!strcmp(m, "threads") && c > 2) threads(wcstol(dir, NULL, 10));
     else return 2;
     if (!fails) printf("NAME CALLS %s OK\n", m);
     return fails != 0;

@@ -10552,6 +10552,8 @@ src/loader_builtin.cpp         ^test_name_calls_1440 (cost|names)\b
 src/loader_api.cpp             ^test_name_calls_1440 (cost|names)\b
 src/loader.cpp                 ^test_name_calls_1440 (cost|names)\b
 src/file_path.cpp              ^test_name_calls_1440\b
+src/syscall.cpp                ^test_name_calls_1440 threads\b
+src/util/host_stat.h           ^test_name_calls_1440 cost\b
 tests/utf16_unix.cpp           ^utf16\b
 tests/test_name_calls_1440.c   ^test_name_calls_1440\b
 # test_told_version_1440: the Windows version told to a program, by its manifest and PE header
