@@ -1907,7 +1907,14 @@ wayland_tests() {  # compositor-label
             elif [ -n "$NO_VK" ] && grep -q 'DCOMP GFX SKIP' "$sd/out"; then skip "$gn" "$(grep -m1 -o 'SKIP.*' "$sd/out")"
             elif ! grep -q "TEST_DCOMP_GFX_1440 $gm OK" "$sd/out"; then cannot_run "$gn" "its program did not finish: $(tail -1 "$sd/out")"
             elif [ -z "$png" ]; then cannot_run "$gn" "weston-screenshooter failed"
-            else run "$gn" "^ok" sh -c "python3 ../../gen/png_colors.py '$png' $gc && echo ok"; fi
+            else case $gm in
+                dc1-screen)
+                    run "test_dcomp_gfx_1440 dc1-screen (DC-1 topmost=FALSE below child / DC-3 D3D12 smaller swapchain cleared, on screen)" "^ok" sh -c "python3 ../../gen/png_colors.py '$png' $gc && echo ok" ;;
+                dc1-d3d12-screen)
+                    run "test_dcomp_gfx_1440 dc1-d3d12-screen (DC-1 topmost=FALSE below child / DC-3 D3D12 smaller swapchain cleared, on screen)" "^ok" sh -c "python3 ../../gen/png_colors.py '$png' $gc && echo ok" ;;
+                dc3-screen)
+                    run "test_dcomp_gfx_1440 dc3-screen (DC-1 topmost=FALSE below child / DC-3 D3D12 smaller swapchain cleared, on screen)" "^ok" sh -c "python3 ../../gen/png_colors.py '$png' $gc && echo ok" ;;
+            esac; fi
             rm -rf "$sd"
         done
     else skip d3d11clear "set TITANIA_DLL_PATH to a DXVK build"; fi
