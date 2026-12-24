@@ -104,16 +104,19 @@ kill -CONT "$p5"
 wait "$p5" 2>/dev/null || :
 [ "$(cat "$d/m5_a" 2>/dev/null)" = mine ] || fail "MPY-5 (stopped parent + kill + edit + resume): edited file deleted!"
 
-# 7. F1_NEW: P1 opens DOC, P2 inherits, P1 closes h, Linux edits a, TerminateProcess(P1), unseen SIGKILL of P2 -> edited a MUST STAY
-echo data >"$d/f1_a"
-env XDG_RUNTIME_DIR="$d/run" "$1" "$2" linux f1_driver "Z:$d/f1_a" "Z:$d/f1.r1" "Z:$d/f1.g1" & pf1=$!
-wait_file "$d/f1.r1"
-echo mine >"$d/f1_a"
-: >"$d/f1.g1"
-wait "$pf1" 2>/dev/null || :
+# 7. F1_NEW + BUG1 (#86): (a) P1 opens DOC, P2 inherits, P1 closes h; (b) P1 opens plain, P2 inherits, P1 calls Ex(9).
+# In both cases Linux edits file, TerminateProcess(P1), unseen SIGKILL of P2 -> edited file MUST STAY
+echo data >"$d/f1_a"; echo data >"$d/b1_a"
+env XDG_RUNTIME_DIR="$d/run" "$1" "$2" linux f1_driver "Z:$d/f1_a" "Z:$d/f1.r1" "Z:$d/f1.g1" 0 & pf1=$!
+env XDG_RUNTIME_DIR="$d/run" "$1" "$2" linux f1_driver "Z:$d/b1_a" "Z:$d/b1.r1" "Z:$d/b1.g1" 1 & pb1=$!
+wait_file "$d/f1.r1"; wait_file "$d/b1.r1"
+echo mine >"$d/f1_a"; echo mine >"$d/b1_a"
+: >"$d/f1.g1"; : >"$d/b1.g1"
+wait "$pf1" "$pb1" 2>/dev/null || :
 kill_all
 env XDG_RUNTIME_DIR="$d/run" "$1" "$2" linux none >/dev/null 2>&1 || :
 [ "$(cat "$d/f1_a" 2>/dev/null)" = mine ] || fail "F1_NEW (P1 closed inherited DOC + edit + TerminateProcess(P1) + kill P2): edited file deleted!"
+[ "$(cat "$d/b1_a" 2>/dev/null)" = mine ] || fail "BUG1 (inherited plain + Ex(9) + edit + TerminateProcess(P1) + kill P2): edited file deleted!"
 
 # 8. F2 (native ln): 1-link plain open h2, native ln u t, DOC close on u -> u stays until h2 closes, then u goes and t stays
 echo data >"$d/f2_u"

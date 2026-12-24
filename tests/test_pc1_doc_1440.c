@@ -554,6 +554,48 @@ static void part_names(void)
         CHECK(!on_disk(u) && there(t), "F6 end: u=%d t=%d", on_disk(u), there(t));
         DeleteFileW(t);
     }
+
+    /* BUG2 (#86): 1-link plain h2 on u, CreateHardLink(t, u), DeleteFile(u), DOC close on t -> t MUST go immediately (and h3 on t holds t!) */
+    for (int with_h3 = 0; with_h3 < 2; with_h3++) {
+        WCHAR n1[64], n2[64];
+        swprintf(n1, 64, L"b2_%d_u", with_h3); in_dir(u, n1);
+        swprintf(n2, 64, L"b2_%d_t", with_h3); in_dir(t, n2);
+        CHECK(put(u), "B2 %d put", with_h3);
+        HANDLE h2 = open_f(u, 0, FALSE);
+        CHECK(h2 != INVALID_HANDLE_VALUE && CreateHardLinkW(t, u, NULL) && DeleteFileW(u), "B2 %d setup", with_h3);
+        HANDLE h3 = with_h3 ? open_f(t, 0, FALSE) : INVALID_HANDLE_VALUE;
+        if (with_h3) CHECK(h3 != INVALID_HANDLE_VALUE, "B2 h3 open");
+        HANDLE h1 = open_f(t, FILE_FLAG_DELETE_ON_CLOSE, FALSE);
+        CHECK(h1 != INVALID_HANDLE_VALUE, "B2 %d open t DOC", with_h3);
+        CloseHandle(h1);
+        if (!with_h3) {
+            CHECK(!on_disk(t), "B2: t held up by deleted u's B_PLAIN1 handle!");
+            CloseHandle(h2);
+        } else {
+            CHECK(on_disk(t) && try_open(t) == ERROR_ACCESS_DENIED, "B2+h3: t prematurely unlinked under h3!");
+            CloseHandle(h2);
+            CHECK(on_disk(t) && try_open(t) == ERROR_ACCESS_DENIED, "B2+h3: closing h2 deleted t under h3!");
+            CloseHandle(h3);
+            CHECK(!on_disk(t), "B2+h3: t stayed after h3 close!");
+        }
+    }
+
+    /* BUG4 (#86): stale lr.changed after TRUE->FALSE + write before DOC->pending promotion + TerminateProcess(child) */
+    make_pair(L"b4", u, t);
+    {
+        HANDLE h1 = open_f(u, FILE_FLAG_DELETE_ON_CLOSE, FALSE);
+        swprintf(args, 3 * MAX_PATH, L"open_kill \"%ls\"", u);
+        HANDLE c = start_child(args, FALSE);
+        CHECK(h1 != INVALID_HANDLE_VALUE && c && came(c), "B4 setup");
+        CHECK(set_disp(h1, TRUE) && set_disp(h1, FALSE), "B4 TRUE->FALSE");
+        DWORD w = 0;
+        CHECK(WriteFile(h1, "updated!", 8, &w, NULL) && w == 8, "B4 write");
+        CloseHandle(h1);
+        CHECK(on_disk(u) && try_open(u) == ERROR_ACCESS_DENIED && try_open(t) == 0, "B4 pending");
+        run_end(c, W_KILL);
+        CHECK(!on_disk(u) && there(t), "B4 after kill: u=%d t=%d", on_disk(u), there(t));
+        DeleteFileW(t);
+    }
 }
 
 /* ---- Child modes ---- */
@@ -701,10 +743,11 @@ static int run_linux(int argc, WCHAR **argv)
         return 0;
     }
     if (!wcscmp(cmd, L"f1_driver")) {
-        /* f1_driver FILE READY1 GO1: spawns P1 (f1_p1), waits READY1 (P1 spawned P2 and closed h), waits GO1 (script edited FILE), TerminateProcess(P1) */
+        /* f1_driver FILE READY1 GO1 [EX9]: spawns P1 (f1_p1), waits READY1, waits GO1 (script edited FILE), TerminateProcess(P1) */
+        int ex9 = argc > 6 ? _wtoi(argv[6]) : 0;
         WCHAR cmdl[3 * MAX_PATH];
         STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi = { 0 };
-        swprintf(cmdl, 3 * MAX_PATH, L"\"%ls\" linux f1_p1 \"%ls\" \"%ls\"", g_self, argv[3], argv[4]);
+        swprintf(cmdl, 3 * MAX_PATH, L"\"%ls\" linux f1_p1 \"%ls\" \"%ls\" %d", g_self, argv[3], argv[4], ex9);
         if (!CreateProcessW(g_self, cmdl, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) return 92;
         CloseHandle(pi.hThread);
         wait_flag(argv[4]);
@@ -715,8 +758,9 @@ static int run_linux(int argc, WCHAR **argv)
         return 0;
     }
     if (!wcscmp(cmd, L"f1_p1")) {
-        /* opens FILE DOC inheritable, spawns P2 (inh_hold_sig), waits P2 adopted, closes h, touches READY1, sleeps until terminated */
-        HANDLE h = open_f(argv[3], FILE_FLAG_DELETE_ON_CLOSE, TRUE);
+        /* ex9=0: opens DOC inheritable, spawns P2, waits P2, closes h; ex9=1 (BUG1): opens plain inheritable, spawns P2, waits P2, calls Ex(9) */
+        int ex9 = argc > 5 ? _wtoi(argv[5]) : 0;
+        HANDLE h = open_f(argv[3], ex9 ? 0 : FILE_FLAG_DELETE_ON_CLOSE, TRUE);
         if (h == INVALID_HANDLE_VALUE) return 93;
         WCHAR cmdl[3 * MAX_PATH], p2r[MAX_PATH];
         swprintf(p2r, MAX_PATH, L"%ls.p2", argv[4]);
@@ -725,7 +769,8 @@ static int run_linux(int argc, WCHAR **argv)
         if (!CreateProcessW(g_self, cmdl, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) return 94;
         CloseHandle(pi.hThread);
         wait_flag(p2r);
-        CloseHandle(h);
+        if (ex9) { if (!set_disp_ex(h, 9)) return 95; }
+        else CloseHandle(h);
         touch_flag(argv[4]);
         Sleep(60000);
         CloseHandle(pi.hProcess);
