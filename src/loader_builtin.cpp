@@ -6,6 +6,7 @@
 #include "util/fnv1a.h"
 #include "util/str_is.h"
 #include <algorithm>
+#include <array>
 #include <deque>
 #include <new>
 #include <unordered_set>
@@ -119,7 +120,7 @@ const char *tt_builtin_symbol(const void *addr, const char **dll)
  * d3dcompiler_47, ...) prefer a native PE file when one is found. Each builtin is served from a group
  * of export tables; functions are looked up in the DLL's own table first, then in its group (so
  * psapi!GetModuleBaseNameA finds kernel32's implementation). API sets resolve to their host. */
-static const struct { const char *name; const char *group; } builtins[] = {
+static constexpr struct { const char *name; const char *group; } builtins[] = {
     /* core */
     { "kernel32", "kernel32" }, { "kernelbase", "kernel32" }, { "kernel.appcore", "kernel32" }, { "ntdll", "kernel32" }, { "advapi32", "kernel32" }, { "sechost", "kernel32" },
     { "powrprof", "powrprof" }, { "version", "version" }, { "psapi", "psapi" }, { "devobj", "devobj" },
@@ -283,11 +284,25 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "windows.gaming.ui.gamebar", "windows.gaming.ui.gamebar" },
 };
 
+/* where a name stands in builtins[] (its first place), -1: nowhere. Sorted by the compiler: also asked in a fault handler */
+static int builtin_at(const char *lname)
+{
+    static constexpr auto order = [] {
+        std::array<uint16_t, std::size(builtins)> r{};
+        for (size_t i = 0; i < r.size(); i++) r[i] = (uint16_t)i;
+        std::sort(r.begin(), r.end(), [](uint16_t a, uint16_t b) {
+            const std::string_view x(builtins[a].name), y(builtins[b].name);
+            return x != y ? x < y : a < b;
+        });
+        return r;
+    }();
+    auto i = std::lower_bound(order.begin(), order.end(), lname, [](uint16_t a, const char *n) { return strcmp(builtins[a].name, n) < 0; });
+    return i != order.end() && !strcmp(builtins[*i].name, lname) ? *i : -1;
+}
 /* listed DLLs never load from disk; ucrtbase/msvcr* and API sets are served by builtin_group() */
 bool tt_loader::is_builtin_only(const char *lname)
 {
-    for (const auto &b : builtins) if (!strcmp(lname, b.name)) return true;
-    return false;
+    return builtin_at(lname) >= 0;
 }
 
 bool tt_loader::is_apiset_name(const char *lname)
@@ -716,8 +731,8 @@ const char *tt_loader::builtin_group(const char *lname /* lowercase, no .dll */,
     if (!strcmp(lname, "dstoragecore")) return "dstoragecore";
     if (!strcmp(lname, "nvcuda")) return "nvcuda";
     if (!strcmp(lname, "directml")) return "directml";
-    for (const auto &b : builtins) if (!strcmp(lname, b.name)) return b.group;
-    return NULL;
+    const int at = builtin_at(lname);
+    return at >= 0 ? builtins[at].group : NULL;
 }
 
 /* The DLLs that are loaded with a system DLL, in the order and spelling of Windows 11 26100 (each by LoadLibrary in a program

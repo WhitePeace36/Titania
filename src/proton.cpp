@@ -248,6 +248,8 @@ static void bundled_init(void)
         std::string ly = tt_bundled_path("dxvk-nvapi/layer");
         char real[4096];   /* canonical: it goes into VK_ADD_IMPLICIT_LAYER_PATH and is looked for there again */
         if (!ly.empty() && realpath(ly.c_str(), real)) bundled_nvapi_layer = real;
+        /* once, not for each DLL: the manifest names the files so */
+        for (std::string *d : { &bundled_dxvk, &bundled_vkd3d, &bundled_nvapi, &bundled_d7vk }) if (!d->empty() && realpath(d->c_str(), real)) *d = real;
         if (!bundled_dxvk.empty()) TT_TRACE("bundled DXVK: %s\n", bundled_dxvk.c_str());
         if (!bundled_vkd3d.empty()) TT_TRACE("bundled VKD3D-Proton: %s\n", bundled_vkd3d.c_str());
         if (!bundled_nvapi.empty()) TT_TRACE("bundled dxvk-nvapi: %s\n", bundled_nvapi.c_str());
@@ -290,6 +292,8 @@ static void proton_init_impl(void)
         scan("/usr/share/steam/compatibilitytools.d", NULL, best, best_has_ls, best_t);
         proton_root = best;
     }
+    char real[PATH_MAX];   /* once, as above */
+    if (!proton_root.empty() && realpath(proton_root.c_str(), real)) proton_root = real;
     if (!proton_root.empty()) TT_TRACE("proton: using %s\n", proton_root.c_str());
 }
 static void proton_init(void) { pthread_once(&proton_init_once, proton_init_impl); }
@@ -348,17 +352,17 @@ static bool nvapi_enabled(void)
     if (env_on("PROTON_FORCE_NVAPI")) return true;
     if (env_on("PROTON_DISABLE_NVAPI")) return false;
     if (const char *en = getenv("PROTON_ENABLE_NVAPI"); en && !strcmp(en, "0")) return false;
-    return nvidia_gpu();
+    static const bool nvidia = nvidia_gpu();
+    return nvidia;
 }
 
+bool tt_resolve_comp_in_dir(const char *dir_path, const char *comp, size_t cl, char out[NAME_MAX + 1]);   /* process_env.cpp */
 static bool exists_ci(const std::string &dir, const char *name, char *out, size_t n)
 {
-    DIR *d = opendir(dir.c_str());
-    if (!d) return false;
-    bool hit = false;
-    while (dirent *e = readdir(d)) if (!strcasecmp(e->d_name, name)) { snprintf(out, n, "%s/%s", dir.c_str(), e->d_name); hit = true; break; }
-    closedir(d);
-    return hit;
+    char real[NAME_MAX + 1];
+    if (dir.empty() || !tt_resolve_comp_in_dir(dir.c_str(), name, strlen(name), real)) return false;
+    snprintf(out, n, "%s/%s", dir.c_str(), real);
+    return true;
 }
 static bool in_list(const char *l, const char *const *names) { for (int i = 0; names[i]; i++) if (!strcasecmp(l, names[i])) return true; return false; }
 
@@ -512,15 +516,9 @@ static std::string find_entry_ci(int dirfd, const char *name)
 {
     struct stat st;
     if (!fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW)) return name;
-    int dfd = openat(dirfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dfd < 0) return name;
-    DIR *d = fdopendir(dfd);
-    if (!d) { close(dfd); return name; }
-    std::string hit = name;
-    while (dirent *e = readdir(d))
-        if (!strcasecmp(e->d_name, name)) { hit = e->d_name; break; }
-    closedir(d);
-    return hit;
+    char dir[32], real[NAME_MAX + 1];
+    snprintf(dir, sizeof dir, "/proc/self/fd/%d", dirfd);
+    return tt_resolve_comp_in_dir(dir, name, strlen(name), real) ? real : name;
 }
 
 /* Reconcile one staged file inside dirfd; recs: the list in the file mp.
@@ -563,11 +561,12 @@ static bool stage_reconcile_one(int dirfd, const char *dir_path, const std::stri
     struct stat src_st;
     if (stat(src, &src_st) || !S_ISREG(src_st.st_mode)) return false;
     char real_src[PATH_MAX];
-    const char *canon_src = realpath(src, real_src) ? real_src : src;
+    const char *canon_src = src;
 
     bool can_write = !exists;
     if (exists) {
         if (it != recs.end() && rec_matches_dst(*it, dst_st)) {
+            if (!rec_matches_src(*it, src, src_st) && realpath(src, real_src)) canon_src = real_src;
             if (rec_matches_src(*it, canon_src, src_st)) {
                 if (actual_out) *actual_out = actual;
                 return true;
@@ -591,6 +590,7 @@ static bool stage_reconcile_one(int dirfd, const char *dir_path, const std::stri
 
     struct stat new_src = {}, new_dst = {};
     char tmp[128];
+    if (canon_src == src && realpath(src, real_src)) canon_src = real_src;
     if (!stage_copy_at(dirfd, canon_src, tmp, &new_src, &new_dst)) return false;
     StageRec nr;
     nr.name = actual; nr.src = canon_src;

@@ -750,7 +750,7 @@ static tt_module *builtin_by_lname(const char *lname)
     tt::ModListRead rd;
     return builtin_by_lname_locked(lname);
 }
-static bool amd64_image(const char *path);
+static bool other_arch_image(const char *path);
 std::string tt_loader::in_program_dir(const char *name, bool load)
 {
     std::string at;
@@ -760,7 +760,7 @@ std::string tt_loader::in_program_dir(const char *name, bool load)
     if (at.empty()) return at;
     at += name;
     char *up = dll_unix_path(at.c_str(), true);
-    if (!up || access(up, F_OK) || (load && amd64_image(up))) at.clear();
+    if (!up || access(up, F_OK) || (load && other_arch_image(up))) at.clear();
     free(up);
     return at;
 }
@@ -4326,7 +4326,7 @@ extern "C" const void *tt_image_proc_host(const void *p)
 /* the headers of a builtin image into the zeroed page b. Every section's file data lies at its RVA (PointerToRawData ==
  * VirtualAddress), so the system32 file is the image as memory has it; the table is zeros on disk (i386: no raw data)
  * or the sentinels of its used slots (x86-64: Topic 525). */
-static void builtin_headers(uint8_t *b, const builtin_layout &L, uint64_t image_base)
+static void builtin_headers(uint8_t *b, const char *lname, const builtin_layout &L, uint64_t image_base)
 {
     tt_builtin_dos_header(b);
     IMAGE_NT_HEADERS_N *nt = builtin_nt(b);
@@ -4342,6 +4342,8 @@ static void builtin_headers(uint8_t *b, const builtin_layout &L, uint64_t image_
     nt->OptionalHeader.MajorImageVersion = 10; nt->OptionalHeader.MinorImageVersion = 0;
     nt->OptionalHeader.MajorSubsystemVersion = 10; nt->OptionalHeader.MinorSubsystemVersion = 0;
     nt->OptionalHeader.Subsystem = 3 /* IMAGE_SUBSYSTEM_WINDOWS_CUI */;
+    for (const char *gui : { "user32", "win32u", "shlwapi", "crypt32", "wintrust", "msvcrt" })   /* as recorded (RUN18 CE b 5) */
+        if (!strcmp(lname, gui)) nt->OptionalHeader.Subsystem = 2 /* IMAGE_SUBSYSTEM_WINDOWS_GUI */;
     nt->OptionalHeader.DllCharacteristics = TT_64 ? 0x0160 /* HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT */
                                                   : 0x0140 /* DYNAMIC_BASE | NX_COMPAT */;
     nt->OptionalHeader.SectionAlignment = 0x1000;
@@ -4494,7 +4496,7 @@ bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out)
 #endif
     out.assign(fsize, 0);
     const uint64_t image_base = TT_64 ? 0x180000000ull : 0x10000000ull;
-    builtin_headers(out.data(), L, image_base);
+    builtin_headers(out.data(), lname, L, image_base);
     uint8_t *b = out.data();
     if (L.dir) {
         uint32_t pdata_bytes = 0, reloc_bytes = 0;
@@ -5161,7 +5163,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
                                        TT_VM_TOP_DOWN | TT_VM_HEADROOM | TT_VM_BUILTIN_GAP);
     if (!m->base) { tt_log("out of address space for %s\n", m->name); abort(); }
     if (dir) mprotect(m->base, 0x1000, PROT_READ | PROT_WRITE);
-    builtin_headers(m->base, L, (uintptr_t)m->base);
+    builtin_headers(m->base, lname_noext, L, (uintptr_t)m->base);
     if (dir && !L.nt_body) m->entry = m->base + (L.thunk_end - LAZY_THUNK);
     m->relocated = ((uintptr_t)m->base != m->original_base);
     /* image memory of the module, as every DLL on Windows: VirtualQuery says MEM_IMAGE with the module as
@@ -5544,43 +5546,28 @@ static void builtin_load_deps(tt_module *m, const char *lname)
 
 /* ------------------------------------------------------------------ file search */
 
+bool tt_resolve_comp_in_dir(const char *dir_path, const char *comp, size_t cl, char out[NAME_MAX + 1]);   /* process_env.cpp */
+/* the file name (or sub\\name) in dir, spelt as it is on disk. The list of a folder is read once and again when the folder has changed; what it
+ * does not have is asked for by its exact name too: some file systems do not tell of a change */
 static bool file_exists_ci(const char *dir, const char *name, char *out, size_t outsz)
 {
-    const char *sep = strpbrk(name, "\\/");
-    if (sep) {
-        std::string cur(dir);
-        const char *p = name;
-        while (*p) {
-            while (*p == '\\' || *p == '/') p++;
-            if (!*p) break;
-            const char *q = strpbrk(p, "\\/");
-            size_t len = q ? (size_t)(q - p) : strlen(p);
-            std::string seg(p, len);
-            if (seg == ".") { p += len; continue; }
-            DIR *d = opendir(cur.c_str());
-            if (!d) return false;
-            struct dirent *de; bool hit = false;
-            while ((de = readdir(d))) {
-                if (tt_name_eq(de->d_name, strlen(de->d_name), seg.c_str(), seg.size())) {
-                    cur += '/'; cur += de->d_name; hit = true; break;
-                }
-            }
-            closedir(d);
-            if (!hit) return false;
-            p += len;
-        }
-        if (cur.size() >= outsz) return false;
-        memcpy(out, cur.c_str(), cur.size() + 1);
-        struct stat st;
-        return stat(out, &st) == 0 && S_ISREG(st.st_mode) && access(out, R_OK) == 0;
+    if (!*dir) return false;
+    std::string cur(dir);
+    struct stat st;
+    for (const char *p = name; *p;) {
+        const size_t len = strcspn(p, "\\/");
+        const std::string seg(p, len);
+        p += len;
+        if (*p) p++;
+        if (seg.empty() || seg == ".") continue;
+        char real[NAME_MAX + 1];
+        const bool listed = seg != ".." && tt_resolve_comp_in_dir(cur.c_str(), seg.c_str(), len, real);
+        cur += '/'; cur += listed ? real : seg.c_str();
+        if (!listed && lstat(cur.c_str(), &st)) return false;
     }
-    DIR *d = opendir(dir);
-    if (!d) return false;
-    struct dirent *de; bool found = false;
-    while ((de = readdir(d)))
-        if (tt_name_eq(de->d_name, strlen(de->d_name), name, strlen(name))) { snprintf(out, outsz, "%s/%s", dir, de->d_name); found = true; break; }
-    closedir(d);
-    return found;
+    if (cur.size() >= outsz) return false;
+    memcpy(out, cur.c_str(), cur.size() + 1);
+    return !strpbrk(name, "\\/") || (stat(out, &st) == 0 && S_ISREG(st.st_mode) && access(out, R_OK) == 0);
 }
 
 /* AddDllDirectory's and SetDllDirectory's directories (host paths, loader lock): searched right after the application
@@ -5896,23 +5883,28 @@ const char *tt_loader_swap_explicit_path(const char *p) { const char *old = expl
 /* system: a path into the system directory; only where Titania keeps what Windows has there (TITANIA_DLL_PATH,
  * its own and Proton's DXVK etc., the prefix's system directory), never load_dir or the program's directories, and
  * whatever the LoadLibraryEx flags */
-/* an x86-64 image: a 32-bit (WOW64) process's search passes over it to the next directory (Windows 26100:
- * kernel32:loader 710); found nowhere else, it still loads and fails as such (ERROR_BAD_EXE_FORMAT) */
-static bool amd64_image(const char *path)
+/* an image of the other architecture: the search passes over it to the next directory (Windows 26100: kernel32:loader 710,
+ * RUN25 HX 2); found nowhere else, it still loads and fails as such (ERROR_BAD_EXE_FORMAT). Not a 32-bit .NET one: a
+ * 64-bit process loads it */
+static bool other_arch_image(const char *path)
 {
-    if (TT_64) return false;
     int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return false;
     struct stat st;
     if (fstat(fd, &st) || !S_ISREG(st.st_mode)) { close(fd); return false; }
-    uint8_t h[1024];
+    uint8_t h[4096];
     ssize_t n = tt_pread_some(fd, h, sizeof h, 0);
     close(fd);
-    uint32_t pe = 0; uint16_t mach = 0;
-    return n > 0 && tt_pe_parse_coff(h, (size_t)n, &pe, &mach) && mach == 0x8664 && (uint64_t)pe + 26 <= (uint64_t)n &&
-           tt_pe_rd16(h + pe + 24) == 0x20B;
+    uint32_t pe = 0, clr = 0; uint16_t mach = 0;
+    if (n <= 0 || !tt_pe_parse_coff(h, (size_t)n, &pe, &mach) || mach != (TT_64 ? 0x14C : 0x8664) || (uint64_t)pe + 26 > (uint64_t)n ||
+        tt_pe_rd16(h + pe + 24) != (TT_64 ? 0x10B : 0x20B)) return false;
+    if (!TT_64) return true;
+    tt_pe_view pv{};
+    if (!tt_pe_parse(h, (size_t)n, &pv, true)) return false;
+    tt_pe_dir(&pv, 14u, &clr, nullptr);
+    return !clr;
 }
-static bool search_order(const char *name, char *out, size_t outsz, bool system, bool skip_stub, char (&amd64_hit)[4096])
+static bool search_order(const char *name, char *out, size_t outsz, bool system, bool skip_stub, char (&other_hit)[4096])
 {
     char fname[4096];
     snprintf(fname, sizeof fname, "%s", name);
@@ -5930,8 +5922,8 @@ static bool search_order(const char *name, char *out, size_t outsz, bool system,
                 free(rp);
                 if (stub) return false;
             }
-            if (amd64_image(out)) {
-                if (!*amd64_hit) snprintf(amd64_hit, sizeof amd64_hit, "%s", out);
+            if (other_arch_image(out)) {
+                if (!*other_hit) snprintf(other_hit, sizeof other_hit, "%s", out);
                 return false;
             }
         }
@@ -6017,10 +6009,10 @@ static bool search_order(const char *name, char *out, size_t outsz, bool system,
 }
 bool tt_loader::search_dll(const char *name, char *out, size_t outsz, bool system, bool skip_stub)
 {
-    char amd64_hit[4096] = "";
-    if (search_order(name, out, outsz, system, skip_stub, amd64_hit)) return true;
-    if (!*amd64_hit) return false;
-    snprintf(out, outsz, "%s", amd64_hit);
+    char other_hit[4096] = "";
+    if (search_order(name, out, outsz, system, skip_stub, other_hit)) return true;
+    if (!*other_hit) return false;
+    snprintf(out, outsz, "%s", other_hit);
     return true;
 }
 
@@ -6427,6 +6419,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
          * default proxy-eligible builtins only load native proxies placed outside system32/SysWOW64. */
         if (have_file && in_system_dir(path) && (tt_builtin_stub_file(path) || (builtin_only_dll && ovr == OVR_NONE))) have_file = false;
         bool has_builtin = builtin_group(lname) && ovr != OVR_NATIVE_ONLY;
+        if (have_file && has_builtin && !by_path && allow_sys_builtin && other_arch_image(path)) have_file = false;   /* the builtin is what system32 has */
         /* a load from outside a scan (a LoadLibrary; the program's start has its own, redist_start_scan): the import
          * closure of the file found, or the name itself (a bare name: a full path that does not exist is a missing
          * file, not a missing runtime, review 73b L6), installed before anything maps, without the loader lock */
