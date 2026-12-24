@@ -5,6 +5,7 @@
 #include "nt_io.h"   /* tt_poke */
 #include "util/ascii.h"
 #include "util/crc32.h"
+#include "util/drive_links.h"
 #include "util/flock_ns.h"
 #include "util/guest_probe.h"
 #include "util/wow64_mirror.h"
@@ -1439,7 +1440,6 @@ char *tt_unix_to_win(const char *up)
                         cacheable = (now_ts.tv_sec >= dst.st_ctim.tv_sec) &&
                                     (dsec > 1 || (dsec == 1 && dnsec >= -950000000L) || (dsec == 0 && dnsec >= 50000000L));
                     }
-                    extern uint32_t tt_drive_links(void);   /* file_path.cpp */
                     const uint32_t links = tt_drive_links();
                     for (char d = 'a'; d <= 'y'; d++) {
                         if (d == 'c' || !(links >> (d - 'a') & 1)) continue;
@@ -2453,7 +2453,7 @@ char *tt_env_get(const char *name)
  * or with a blank or a quote; backslashes doubled before a quote and before the closing quote (bug: only the quote
  * was escaped, so "C:\my dir\" ended in a literal quote and swallowed the next argument, and a\"b lost its
  * backslash) */
-static void append_arg(char **cl, size_t *len, const char *a)
+void tt_append_arg(char **cl, size_t *len, const char *a)
 {
     bool quote = !*a || strpbrk(a, " \t\"");
     size_t need = *len + strlen(a) * 2 + 4;
@@ -2744,7 +2744,7 @@ void tt_init_environment(int argc, char **argv, const char *exe_unix)
     if (const char *raw = getenv("TITANIA_RAW_ARGS")) {
         char *w = start_need(tt_unix_to_win(exe_unix));
         size_t len = 0;
-        append_arg(&tt_cmdline_a, &len, w);
+        tt_append_arg(&tt_cmdline_a, &len, w);
         free(w);
         if (char *tmp = (char *)realloc(tt_cmdline_a, len + strlen(raw) + 2)) {
             tt_cmdline_a = tmp;
@@ -2763,7 +2763,7 @@ void tt_init_environment(int argc, char **argv, const char *exe_unix)
     tt_argv[0] = start_need(tt_unix_to_win(exe_unix));
     for (int i = 1; i < argc; i++) tt_argv[i] = start_need(strdup(argv[i]));
     size_t len = 0;
-    for (int i = 0; i < argc; i++) append_arg(&tt_cmdline_a, &len, tt_argv[i]);
+    for (int i = 0; i < argc; i++) tt_append_arg(&tt_cmdline_a, &len, tt_argv[i]);
     if (!tt_cmdline_a) tt_cmdline_a = start_need(strdup(""));
     tt_cmdline_w = start_need(tt_u2w(tt_cmdline_a, -1));
 }

@@ -12,12 +12,15 @@ static char here[MAX_PATH], tmp[MAX_PATH];
 static LONG attaches, detaches;
 static int free_self, answer = TRUE;
 static BOOL freed[2];
+static const char *load_inside;   /* DLL_PROCESS_ATTACH of llk_outer.dll loads this one */
+static HMODULE inside;
 __declspec(dllexport) BOOL llk_note(HMODULE h, DWORD reason)   /* the DllMain of test_loader_lock_dll.dll */
 {
     if (reason == DLL_PROCESS_DETACH) InterlockedIncrement(&detaches);
     if (reason != DLL_PROCESS_ATTACH) return TRUE;
     InterlockedIncrement(&attaches);
     for (int i = 0; i < free_self; i++) freed[i] = FreeLibrary(h);
+    if (load_inside && h == GetModuleHandleA("llk_outer.dll")) inside = LoadLibraryA(load_inside);
     return answer;
 }
 static char *at(char (*p)[2 * MAX_PATH], const char *name) { snprintf(*p, sizeof *p, "%s\\%s", tmp, name); return *p; }
@@ -135,6 +138,136 @@ static void load(void)
     gone("llk_slow4.dll", n);
 }
 
+/* ---- fixed: a DLL without relocations has one place: no load may find it taken by another load of the same file (LLR-1) ---- */
+static void change(const char *from, const char *to, int stripped, const char *dll, const char *function)   /* a copy that imports `function` of `dll` */
+{
+    static char data[1 << 20];
+    char p[2 * MAX_PATH];
+    DWORD n = 0;
+    snprintf(p, sizeof p, "%s\\%s", here, from);
+    HANDLE f = CreateFileA(p, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    ReadFile(f, data, sizeof data, &n, NULL); CloseHandle(f);
+    CHECK(n && n < sizeof data, "%s: %lu", p, GetLastError());
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(data + ((IMAGE_DOS_HEADER *)data)->e_lfanew);
+    if (stripped) nt->FileHeader.Characteristics |= IMAGE_FILE_RELOCS_STRIPPED;
+    int changed = 0;
+    for (DWORD i = 0; dll && i + 24 < n; i++) {
+        if (!_strnicmp(data + i, "version.dll", 12)) { strcpy(data + i, dll); changed |= 1; }
+        if (!strcmp(data + i, "GetFileVersionInfoSizeA")) { strcpy(data + i, function); changed |= 2; }
+    }
+    CHECK(!dll || changed == 3, "the import: %d", changed);
+    f = CreateFileA(at(&p, to), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    CHECK(WriteFile(f, data, n, &n, NULL), "%s: %lu", p, GetLastError()); CloseHandle(f);
+}
+static LONG (WINAPI *ldr_lock)(ULONG, ULONG *, ULONG_PTR *);
+static LONG (WINAPI *ldr_unlock)(ULONG, ULONG_PTR);
+static ULONG_PTR lock_now(int *was_free)   /* the loader lock at once if the load that stands does not hold it; else that load goes on first */
+{
+    ULONG_PTR cookie = 0;
+    ULONG got = 0;
+    LONG s = ldr_lock(2 /* only try */, &got, &cookie);
+    *was_free = !s && got == 1;
+    if (!*was_free) { make("go"); s = ldr_lock(0, NULL, &cookie); }
+    CHECK(!s, "LdrLockLoaderLock: %lx", s);
+    return cookie;
+}
+static void fixed(void)
+{
+    char p[2 * MAX_PATH], outer[2 * MAX_PATH];
+    LoadLibraryA("version.dll");
+    SetDllDirectoryA(tmp);
+    change("test_loader_lock_fix.dll", "llk_slow.fx", 1, NULL, NULL);
+    for (int how = 0; how < 3; how++) {   /* the second load: LoadLibrary, an import, LoadLibrary in a DllMain */
+        load_job a;
+        int was_free;
+        attaches = detaches = 0; inside = NULL;
+        if (how == 1) change("test_loader_lock_dll.dll", "llk_outer.dll", 0, "llk_slow.fx", "llk_version");
+        if (how == 2) copy("test_loader_lock_dll.dll", "llk_outer.dll");
+        start(&a, "llk_slow.fx");
+        ULONG_PTR cookie = lock_now(&was_free);
+        load_inside = how == 2 ? at(&p, "llk_slow.fx") : NULL;
+        HMODULE m = LoadLibraryA(at(&outer, how ? "llk_outer.dll" : "llk_slow.fx"));
+        const DWORD e = GetLastError();
+        load_inside = NULL;
+        if (was_free) make("go");
+        ldr_unlock(0, cookie); end(&a);
+        HMODULE f = GetModuleHandleA("llk_slow.fx");
+        CHECK(m && f && a.m == f && (how != 0 || m == f) && (how != 2 || inside == f) && (ULONG_PTR)f == 0x6a000000,
+              "without relocations, %d: %p, error %lu; %p, error %lu; %p; %p", how, (void *)m, e, (void *)a.m, a.error, (void *)inside, (void *)f);
+        CHECK(attaches == 1 + (how > 0), "without relocations, %d: %ld attaches", how, attaches);
+        if (m) FreeLibrary(m);
+        if (inside) FreeLibrary(inside);
+        if (a.m) FreeLibrary(a.m);
+        CHECK(!GetModuleHandleA("llk_slow.fx") && detaches == attaches, "without relocations, %d: it stays, %ld detaches", how, detaches);
+    }
+}
+
+/* ---- links: one file with several names is one module, whatever name each load gives (LLR-2) ---- */
+enum { LOADERS = 6 };
+static HANDLE go_on[LOADERS], loaded;
+static HMODULE got_module[LOADERS];
+static LONG busy, over;
+static DWORD WINAPI link_loader(void *n)
+{
+    const ULONG_PTR k = (ULONG_PTR)n;
+    char p[2 * MAX_PATH];
+    at(&p, k & 1 ? "llk_two.dll" : "llk_one.dll");
+    while (!WaitForSingleObject(go_on[k], 5000) && !over) {
+        got_module[k] = LoadLibraryA(p);
+        if (!InterlockedDecrement(&busy)) SetEvent(loaded);
+    }
+    return 0;
+}
+static void links(void)
+{
+    char p[2 * MAX_PATH], q[2 * MAX_PATH];
+    static const char *const names[] = { "llk_slow1.dll", "llk_two.dll", "llk_three.dll" };
+    LoadLibraryA("version.dll");
+    copy("test_loader_lock_dll.dll", names[0]);
+    for (int i = 1; i < 3; i++) CHECK(CreateHardLinkA(at(&p, names[i]), at(&q, names[0]), NULL), "CreateHardLink: %lu", GetLastError());
+
+    /* the first load has mapped the file (nobody may write to it any more) and waits for the loader lock; two others come under the lock */
+    load_job a;
+    int was_free;
+    start(&a, names[0]);
+    ULONG_PTR cookie = lock_now(&was_free);
+    if (was_free) make("go");
+    DWORD e = 0;
+    for (int i = 0; i < 4000; i++) {
+        HANDLE f = CreateFileA(at(&p, names[1]), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+        if (f == INVALID_HANDLE_VALUE) { e = GetLastError(); break; }
+        CloseHandle(f); Sleep(1);
+    }
+    CHECK(e == ERROR_SHARING_VIOLATION, "the file of a mapped image can be written: %lu", e);
+    HMODULE b = LoadLibraryA(at(&p, names[1])), c = LoadLibraryA(at(&p, names[2])), h = GetModuleHandleA(at(&p, names[2]));
+    ldr_unlock(0, cookie); end(&a);
+    CHECK(a.m && a.m == b && b == c && c == h && attaches == 1, "one file, three names: %p, %p, %p, GetModuleHandle %p, %ld attaches", (void *)a.m, (void *)b, (void *)c, (void *)h, attaches);
+    FreeLibrary(a.m); FreeLibrary(b);
+    CHECK(!detaches && FreeLibrary(c) && detaches == 1 && !GetModuleHandleA(at(&p, names[0])) && !GetModuleHandleA(at(&p, names[1])), "%ld detaches", detaches);
+    for (int i = 0; i < 3; i++) CHECK(DeleteFileA(at(&p, names[i])), "%s is still in use: %lu", names[i], GetLastError());
+
+    /* six threads, two names, for a second */
+    copy("test_loader_lock_dll.dll", "llk_one.dll");
+    CHECK(CreateHardLinkA(at(&p, "llk_two.dll"), at(&q, "llk_one.dll"), NULL), "CreateHardLink: %lu", GetLastError());
+    HANDLE t[LOADERS];
+    loaded = CreateEventA(NULL, FALSE, FALSE, NULL);
+    for (ULONG_PTR i = 0; i < LOADERS; i++) { go_on[i] = CreateEventA(NULL, FALSE, FALSE, NULL); t[i] = CreateThread(NULL, 0, link_loader, (void *)i, 0, NULL); }
+    int rounds = 0, wrong = 0;
+    for (DWORD t0 = GetTickCount(); GetTickCount() - t0 < 1000; rounds++) {
+        attaches = detaches = 0; busy = LOADERS;
+        for (int i = 0; i < LOADERS; i++) SetEvent(go_on[i]);
+        if (WaitForSingleObject(loaded, 5000)) { CHECK(0, "the loads do not end"); return; }
+        int same = attaches == 1;
+        for (int i = 0; i < LOADERS; i++) same &= got_module[i] && got_module[i] == got_module[0];
+        for (int i = 0; i < LOADERS; i++) if (got_module[i]) FreeLibrary(got_module[i]);
+        wrong += !same || detaches != 1;
+    }
+    over = 1;
+    for (int i = 0; i < LOADERS; i++) SetEvent(go_on[i]);
+    WaitForMultipleObjects(LOADERS, t, TRUE, 5000);
+    CHECK(rounds > 20 && !wrong, "one file, two names, six threads: %d of %d rounds with more than one module", wrong, rounds);
+}
+
 /* ---- scan: another architecture's file beside the program, named as a system DLL (LSR-1), and a 32-bit .NET file (LSR-2) ---- */
 static void other(const char *to, int net)
 {
@@ -237,6 +370,11 @@ static void stay(void)
     /* the 32-bit DLLs of Windows by their path */
     static const char *const names[] = { "ddraw.dll", "wbem\\wbemprox.dll", "user32.dll" };
     GetWindowsDirectoryA(dir, sizeof dir);
+    if (sizeof(void *) == 8) other("llk_wow.dll", 0);   /* (a new prefix has them only once a 32-bit program has run) */
+    for (int i = 0; i < 3 && sizeof(void *) == 8; i++) {
+        snprintf(wow, sizeof wow, "%s\\SysWOW64\\%s", dir, names[i]);
+        CHECK(CopyFileA(at(&p, "llk_wow.dll"), wow, TRUE) || GetLastError() == ERROR_FILE_EXISTS, "%s: %lu", wow, GetLastError());
+    }
     for (int i = 0; i < 3; i++) {
         snprintf(wow, sizeof wow, "%s\\SysWOW64\\%s", dir, names[i]);
         SetLastError(77);
@@ -247,6 +385,47 @@ static void stay(void)
         snprintf(p, sizeof p, "%s\\System32\\%s", dir, names[i]);
         HMODULE s = LoadLibraryA(p);
         CHECK(s && GetModuleHandleA(p) == s && (sizeof(void *) == 8 || s == m), "%s: %p, error %lu", p, (void *)s, GetLastError());
+    }
+}
+
+/* ---- tools: regsvr32 and rundll32 of both architectures with a DLL of each: the 64-bit one leaves a 32-bit DLL to that of SysWOW64 (LLR-3) ---- */
+static DWORD run(const char *line)
+{
+    char l[4 * MAX_PATH];
+    STARTUPINFOA si = { .cb = sizeof si };
+    PROCESS_INFORMATION pi;
+    DWORD code = 12345;
+    snprintf(l, sizeof l, "%s", line);
+    if (!CreateProcessA(NULL, l, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) { CHECK(0, "%s: %lu", line, GetLastError()); return code; }
+    CHECK(!WaitForSingleObject(pi.hProcess, 10000), "%s does not end", line);
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    return code;
+}
+static void tools(const char *other_dll)
+{
+    char win[MAX_PATH], dll[2][MAX_PATH + 40], l[4 * MAX_PATH];   /* [0]: 32 bits, [1]: 64 bits */
+    const int own = sizeof(void *) == 8;
+    const char *const sys[2] = { "SysWOW64", own ? "System32" : "Sysnative" };
+    GetWindowsDirectoryA(win, sizeof win);
+    snprintf(dll[own], sizeof dll[own], "%s\\test_loader_lock_dll.dll", here);
+    snprintf(dll[!own], sizeof dll[!own], "%s", other_dll);
+    for (int i = 0; i < 2; i++) {   /* the second time after the 32-bit program has run */
+        snprintf(l, sizeof l, "%s\\%s\\regsvr32.exe /s %s\\SysWOW64\\quartz.dll", win, sys[1], win);
+        DWORD c = run(l);
+        CHECK(c == 0, "%s: %lu", l, c);
+        for (int prog = 0; prog < 2 && !i; prog++) for (int d = 0; d < 2; d++) {
+            const int loads = d <= prog;   /* a 32-bit program has nobody for a 64-bit DLL */
+            snprintf(l, sizeof l, "%s\\%s\\regsvr32.exe /s /i:\"bits \\\"%d\\\" \" \"%s\"", win, sys[prog], d ? 8 : 4, dll[d]);
+            c = run(l);
+            CHECK(c == (loads ? 0u : 3u), "%s: %lu", l, c);
+            snprintf(l, sizeof l, "%s\\%s\\regsvr32.exe /s /i:none \"%s\"", win, sys[prog], dll[d]);
+            c = run(l);
+            CHECK(c == (loads ? 5u : 3u), "%s: %lu", l, c);
+            snprintf(l, sizeof l, "%s\\%s\\rundll32.exe \"%s\",llk_run one  \"two 2\" 3", win, sys[prog], dll[d]);
+            c = run(l);
+            CHECK(c == (loads ? d ? 48u : 44u : 1u), "%s: %lu", l, c);
+        }
     }
 }
 
@@ -342,19 +521,24 @@ int main(int argc, char **argv)
     char base[MAX_PATH];
     GetModuleFileNameA(NULL, here, sizeof here);
     *strrchr(here, '\\') = 0;
-    if (argc > 2 && strcmp(what, "speed")) snprintf(tmp, sizeof tmp, "Z:%s", argv[2]);   /* $LLK_DIR */
+    if (argc > 2 && strcmp(what, "speed") && strcmp(what, "tools")) snprintf(tmp, sizeof tmp, "Z:%s", argv[2]);   /* $LLK_DIR */
     else {
         GetTempPathA(sizeof base, base);
         snprintf(tmp, sizeof tmp, "%sllk_%lu", base, GetCurrentProcessId());
         CreateDirectoryA(tmp, NULL);
     }
     for (char *c = tmp; *c; c++) if (*c == '/') *c = '\\';
+    ldr_lock = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "LdrLockLoaderLock");
+    ldr_unlock = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "LdrUnlockLoaderLock");
     if (!strcmp(what, "load") && argc > 2) load();
+    else if (!strcmp(what, "fixed") && argc > 2) fixed();
+    else if (!strcmp(what, "links") && argc > 2) links();
+    else if (!strcmp(what, "tools") && argc > 2) tools(argv[2]);
     else if (!strcmp(what, "scan") && argc > 2) scan();
     else if (!strcmp(what, "stay")) stay();
     else if (!strcmp(what, "first")) first();
     else if (!strcmp(what, "speed") && argc > 4) speed(argv[2], atoi(argv[3]), atoi(argv[4]));
-    else { printf("load DIR, scan DIR, stay, first or speed DLL ROUNDS THREADS\n"); return 2; }
+    else { printf("load DIR, fixed DIR, links DIR, scan DIR, tools DLL, stay, first or speed DLL ROUNDS THREADS\n"); return 2; }
     printf("LOADER LOCK %s %s\n", what, fails ? "FAILED" : "OK");
     return fails != 0;
 }

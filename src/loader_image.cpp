@@ -327,17 +327,17 @@ struct img_sec { size_t va, off, len; };
 
 static const char *image_cache_dir(void)
 {
-    static char dir[4096];
-    if (__atomic_load_n(&dir[0], __ATOMIC_ACQUIRE)) return dir;   /* under the loader lock */
-    char d[4096];
-    const char *x = getenv("XDG_CACHE_HOME"), *h = getenv("HOME");
-    if (x && *x) { mkdir(x, 0700); snprintf(d, sizeof d, "%s/titania", x); }
-    else if (h && *h) snprintf(d, sizeof d, "%s/.cache/titania", h);
-    else return NULL;
-    mkdir(d, 0700);
-    strncat(d, "/images", sizeof d - strlen(d) - 1);
-    mkdir(d, 0700);
-    memcpy(dir, d, sizeof dir);
+    static const char *const dir = []() -> const char * {   /* once: images are mapped with and without the loader lock */
+        char d[4096];
+        const char *x = getenv("XDG_CACHE_HOME"), *h = getenv("HOME");
+        if (x && *x) { mkdir(x, 0700); snprintf(d, sizeof d, "%s/titania", x); }
+        else if (h && *h) snprintf(d, sizeof d, "%s/.cache/titania", h);
+        else return NULL;
+        mkdir(d, 0700);
+        strncat(d, "/images", sizeof d - strlen(d) - 1);
+        mkdir(d, 0700);
+        return strdup(d);
+    }();
     return dir;
 }
 
@@ -711,6 +711,7 @@ __thread NTSTATUS tt_loader::image_status;
 uintptr_t tt_vm_place_top(void);         /* kernel32_vm.cpp */
 int tt_builtin_image_view_fill(uint8_t *base, size_t size);   /* loader.cpp */
 /* no file at the path: ERROR_MOD_NOT_FOUND; no right to read it, no memory, no descriptor left: that */
+bool tt_loader_lock_held(void);   /* loader.cpp */
 static DWORD map_errno(int e) { return e == ENOENT || e == ENOTDIR ? (DWORD)ERROR_MOD_NOT_FOUND : tt_errno_to_win(e); }
 tt_module *tt_loader::map_pe(const char *path, DWORD *err)
 {
@@ -761,6 +762,8 @@ tt_module *tt_loader::map_pe(const char *path, DWORD *err)
     if (!size) return bad();
     /* address space from the runtime's allocator (kernel32.cpp tt_vm_map: the preferred base may lie in its pools) */
     const bool fixed = nt->FileHeader.Characteristics & 1 /* RELOCS_STRIPPED */;
+    /* it has only this one place: whoever takes it holds the loader lock, or a load under the lock finds it taken (map_pe_unlocked) */
+    if (fixed && !tt_loader_lock_held()) { *err = 0; return NULL; }
     const bool too_high = !fixed && oh->ImageBase > tt_vm_place_top();   /* a program that is not large-address-aware, a DLL linked for more */
     uint8_t *base = (oh->ImageBase & 0xFFFF) || !oh->ImageBase || too_high ? NULL : (uint8_t *)tt_vm_map((void *)oh->ImageBase, size, PROT_READ | PROT_WRITE, 0);
     if (!base) {

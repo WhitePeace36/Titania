@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <ctype.h>
+#include "util/drive_links.h"
 #include "util/random.h"
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -42,7 +43,6 @@
 extern bool tt_sha256(const void *data, size_t n, uint8_t out[32]);
 
 extern uint32_t tt_drive_lists;   /* file_path.cpp */
-uint32_t tt_drive_links(void);
 extern LONG tt_reg_open_top(DWORD sam, HANDLE *out);   /* registry.cpp */
 namespace tt_file { bool drive_present(int i); }   /* file_path.cpp */
 namespace tt_fp {

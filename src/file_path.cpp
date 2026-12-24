@@ -6,6 +6,7 @@
 #include "util/ctime_proof.h"
 #include "util/dir_sort.h"
 #include "util/dos_wild.h"
+#include "util/drive_links.h"
 #include "util/close_error.h"
 #include "util/fd_sync.h"
 #include "util/flock_ns.h"

@@ -137,7 +137,7 @@ extern bool tt_amd_gpu_installed(void);
 extern bool tt_gameinput_present(void);
 extern void tt_share_image_add(const void *key, const char *path);
 extern bool tt_share_image_can_map(const char *path);
-extern const void *tt_share_image_by_inode(const char *path, const void *not_this = nullptr);   /* not_this: a key that does not count */
+extern const void *tt_share_image_by_inode(const char *path);   /* the module of this file */
 extern __thread bool tt_fwd_loop_err;
 extern tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked, bool dependency = false);   /* keep_locked: gets whether the loader lock is still held for a native module */
 

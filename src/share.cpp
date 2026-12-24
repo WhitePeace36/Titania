@@ -35,6 +35,7 @@
  */
 #include "titania.h"
 #include "nls.h"
+#include "loader_internal.h"
 #include "util/rwlock.h"
 #include "util/host_move.h"
 #include "util/readdir.h"
@@ -1091,20 +1092,25 @@ bool tt_share_image_can_map(const char *path)
     release(e);
     return ok;
 }
-static const void *image_key(const struct stat &st, const void *not_this)
+/* the module of this file, one that is being unloaded only if there is no other; an image that a load has mapped and not
+ * listed yet is nobody's (loader.cpp map_pe_unlocked) */
+const void *tt_share_image_by_stat(const struct stat &st)
 {
     if (!S_ISREG(st.st_mode)) return nullptr;
+    const void *dying = nullptr;
     tt::ScopedLock il(images_mu);
     for (const auto &h : images) {
-        if (h.key != not_this && h.e && h.e->dev == st.st_dev && h.e->ino == st.st_ino) return h.key;
+        if (!h.e || h.e->dev != st.st_dev || h.e->ino != st.st_ino) continue;
+        const int is = tt::with_module_by_addr(h.key, [&](tt_module *m) { return !m || m->base != h.key ? 0 : module_dying(m) ? 1 : 2; });
+        if (is == 2) return h.key;
+        if (is) dying = h.key;
     }
-    return nullptr;
+    return dying;
 }
-const void *tt_share_image_by_stat(const struct stat &st) { return image_key(st, nullptr); }
-const void *tt_share_image_by_inode(const char *path, const void *not_this)
+const void *tt_share_image_by_inode(const char *path)
 {
     struct stat st;
-    return path && !stat(path, &st) ? image_key(st, not_this) : nullptr;
+    return path && !stat(path, &st) ? tt_share_image_by_stat(st) : nullptr;
 }
 void tt_share_image_add(const void *key, const char *path)
 {

@@ -6266,8 +6266,8 @@ static void drop_image(tt_module *m)
 }
 /* map_pe with the loader lock (held once) free: reading the file, its entry in the image cache and the relocations take
  * milliseconds, and every thread that starts or ends waits for that lock (LONG-9). Nobody knows the image before module_link;
- * the caller looks again whether the file was loaded meanwhile. NULL without an error: another thread is just loading the
- * file, it is not mapped twice. Lock order: map_lock before the loader lock, never taken under it. */
+ * the caller looks again whether the file was loaded meanwhile. NULL without an error: it has been loaded meanwhile, or it can
+ * only be mapped under the lock (no relocations). Lock order: map_lock before the loader lock, never taken under it. */
 static tt_module *map_pe_unlocked(const char *path, DWORD *err)
 {
     static pthread_mutex_t map_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -6281,15 +6281,12 @@ static tt_module *map_pe_unlocked(const char *path, DWORD *err)
     pthread_mutex_lock(&tt_loader_lock);
     return m;
 }
-/* x64: a DLL of Windows named by its path in SysWOW64 is the 32-bit one (Windows 26100, RUN17 X: 193, GetModuleHandle NULL); Titania
- * keeps no such file, or a 32-bit one. A 64-bit file that somebody put there is that file */
+/* x64: a 32-bit file named by its path in SysWOW64 is not the builtin of that name (Windows 26100, RUN17 X: 193, GetModuleHandle NULL) */
 bool tt_loader::wow64_system_dll(const char *name)
 {
     if (!TT_64 || !strcasestr(name, "syswow64")) return false;
-    char *up = dll_unix_path(name, true), lname[64];
-    base_name_lower(name, lname, sizeof lname, true);
-    const bool r = up && in_system_dir(up) && !strncasecmp(up + strlen(tt_prefix) + strlen("/drive_c/windows"), "/syswow64/", 10) &&
-                   builtin_group(lname) && (access(up, F_OK) || tt_builtin_stub_file(up) || other_arch_image(up));
+    char *up = dll_unix_path(name, true);
+    const bool r = up && in_system_dir(up) && !strncasecmp(up + strlen(tt_prefix) + strlen("/drive_c/windows"), "/syswow64/", 10) && other_arch_image(up);
     free(up);
     return r;
 }
@@ -6420,12 +6417,12 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
     struct ScanOwner { bool on = false; ~ScanOwner() { if (on) scan_clear(); } } scan_owner;   /* this load's scan */
     bool direct_by_path = false;
     /* the module this file is loaded as (under any name or hardlink/8.3 alias) */
-    auto from_file = [&](const void *not_this) -> tt_module * {
+    auto from_file = [&]() -> tt_module * {
         char *rp = realpath(path, NULL);
         if (!rp) return NULL;
         tt_module *o = module_by_file(rp);
         if (!o)
-            if (const void *ib = ::tt_share_image_by_inode(rp, not_this)) o = tt::find_module_by_addr_locked(ib);
+            if (const void *ib = ::tt_share_image_by_inode(rp)) o = tt::find_module_by_addr_locked(ib);
         free(rp);
         return o && !o->builtin && !module_dying(o) ? o : NULL;
     };
@@ -6446,7 +6443,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
             direct_by_path = have_file;
             /* this file is loaded already: an in-memory hit, before the redist scan and its PE parsing (review 138 F1) */
             if (have_file)
-                if (tt_module *o = from_file(nullptr)) return take(o);
+                if (tt_module *o = from_file()) return take(o);
         }
         if (!have_file) {   /* the scan's result where it searched this already (review 120 M3) */
             char bn[tt::module_name_max]; base_name_lower(name, bn, sizeof bn, false);
@@ -6532,7 +6529,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
         }
     }
     if (have_file) {
-        if (tt_module *o = from_file(nullptr)) { free(stands_for); return take(o); }
+        if (tt_module *o = from_file()) { free(stands_for); return take(o); }
         TT_TRACE("loading native %s from %s\n", name, path);
         /* Microsoft's 64-bit XAudio2 2.0-2.7 keeps heap pointers in 43 bits (Windows 7's 8 TB user space): it runs on the
          * low address-space layout only (src/kernel32.cpp; review 120 L4) */
@@ -6546,7 +6543,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
         if (loader_lock_depth() == 1) {
             tt_module *mine = map_pe_unlocked(path, err);
             m = by_path ? NULL : find_live_module_by_name_locked(name, from_apiset);   /* another thread was first: its module */
-            if (!m) m = from_file(mine ? mine->base : nullptr);
+            if (!m) m = from_file();
             if (m) {
                 if (mine) drop_image(mine);
                 free(stands_for);

@@ -1397,9 +1397,9 @@ $(BUILD)/tests/test_loader_3_dll.dll: tests/test_loader_3_dll.c | $(BUILD)/tests
 	$(MINGW) -O2 -shared -static -o $@ $<
 $(BUILD)/tests/test_loader_3_1440.exe: $(BUILD)/tests/test_loader_2_dll.dll $(BUILD)/tests/test_loader_2_dep.dll $(BUILD)/tests/test_loader_3_dll.dll
 $(BUILD)/tests/test_loader_search_1440.exe: $(BUILD)/tests/test_loader_2_dep.dll | $(BUILD)/tests/dir_reads.so
-$(BUILD)/tests/test_loader_lock_dll.dll: tests/test_loader_lock_dll.c | $(BUILD)/tests
-	$(MINGW) -O2 -s -shared -nostdlib -Wl,-e,$(if $(filter i386,$(ARCH)),_DllMain@12,DllMain) -o $@ $< -lversion -lkernel32
-$(BUILD)/tests/test_loader_lock_1440.exe: $(BUILD)/tests/test_loader_lock_dll.dll $(BUILD)/tests/test_loader_2_dep.dll | $(BUILD)/tests/load_pause.so
+$(BUILD)/tests/test_loader_lock_dll.dll $(BUILD)/tests/test_loader_lock_fix.dll: tests/test_loader_lock_dll.c | $(BUILD)/tests
+	$(MINGW) -O2 -s -shared -nostdlib -Wl,-e,$(if $(filter i386,$(ARCH)),_DllMain@12,DllMain) -Wl,--kill-at $(if $(findstring _fix,$@),-Xlinker --image-base=0x6a000000) -o $@ $< -lversion -lkernel32
+$(BUILD)/tests/test_loader_lock_1440.exe: $(BUILD)/tests/test_loader_lock_dll.dll $(BUILD)/tests/test_loader_lock_fix.dll $(BUILD)/tests/test_loader_2_dep.dll | $(BUILD)/tests/load_pause.so
 $(BUILD)/tests/test_pool_dll_1440.exe: | $(BUILD)/tests/test_loader_2_dep.dll $(BUILD)/tests/unload_cyc_a.dll $(BUILD)/tests/unload_cyc_b.dll
 $(BUILD)/tests/test_dll_headers_1440.exe: $(BUILD)/tests/unload_dll.dll | $(BUILD)/tests/msi.exe   # msi_ca32.dll, msi_ca64.dll
 $(BUILD)/tests/media_misc_618.exe: TEST_LIBS += -lole32 -loleaut32 -luuid

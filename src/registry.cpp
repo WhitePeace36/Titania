@@ -26,6 +26,7 @@
 #include "nt_io.h"
 #include "util/reg_name.h"
 #include "util/crc32.h"
+#include "util/drive_links.h"
 #include "util/display_guid.h"
 #include "util/fd_sync.h"
 #include "util/filetime.h"
@@ -2165,7 +2166,6 @@ unsigned mac_cp(unsigned acp)
     return 10000;
 }
 } // namespace
-uint32_t tt_drive_links(void);   /* file_path.cpp */
 bool tt_tz_host_registry(uint8_t tzi[44], uint8_t years[][44], WCHAR key[128], WCHAR std_name[32], WCHAR dlt_name[32]);   /* kernel32.cpp */
 namespace {
 /* What Titania's locale, code page and zone functions report, mirrored where Windows keeps it. These follow the host, so

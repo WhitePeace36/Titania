@@ -8,3 +8,11 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID r)
     (void)r;
     return note ? note(h, reason) : TRUE;
 }
+/* for regsvr32 /i:"bits N" and rundll32 DLL,llk_run bits N: which program has loaded the DLL, and whether its arguments came whole */
+__declspec(dllexport) HRESULT WINAPI DllRegisterServer(void) { return S_OK; }
+__declspec(dllexport) HRESULT WINAPI DllInstall(BOOL install, LPCWSTR args) { return install && !lstrcmpW(args, sizeof(void *) == 8 ? L"bits \"8\" " : L"bits \"4\" ") ? S_OK : E_FAIL; }
+__declspec(dllexport) void CALLBACK llk_run(HWND w, HINSTANCE h, LPSTR args, int show)
+{
+    (void)w; (void)h; (void)show;
+    ExitProcess(lstrcmpA(args, "one  \"two 2\" 3") ? 99 : 40 + sizeof(void *));
+}

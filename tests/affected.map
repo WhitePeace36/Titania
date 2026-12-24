@@ -11057,3 +11057,6 @@ tests/load_pause.c             ^test_loader_lock_1440\b
 src/file_path.cpp              ^test_loader_search_1440 start\b
 src/fingerprint.cpp            ^test_loader_search_1440 start\b
 src/process_env.cpp            ^test_loader_search_1440 start\b
+src/regsvr32.cpp               ^test_loader_lock_1440 tools\b
+src/builtin_programs.cpp       ^test_loader_lock_1440 tools\b
+src/file_map.cpp               ^test_loader_lock_1440 links\b
