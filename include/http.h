@@ -7,6 +7,7 @@
  */
 #pragma once
 #include "titania.h"
+#include "../src/util/try_alloc.h"
 #include <pthread.h>
 #include <deque>
 #include <functional>
@@ -51,6 +52,7 @@ struct tt_http_conn_info {
 };
 
 constexpr size_t TT_HTTP_UPLOAD_MAX = 256u << 20;
+constexpr size_t TT_HTTP_UPLOAD_WAIT = 4u << 20;             /* so much of a body in pieces may lie here unsent, then the writer waits */
 
 struct tt_http_req {
     /* request: set before tt_http_start */
@@ -92,8 +94,9 @@ struct tt_http_req {
     tt_http_tls tls;
     tt_http_conn_info conn_info;
     std::string body; size_t body_pos = 0; uint64_t received = 0;
-    std::string up; size_t up_pos = 0; uint64_t up_base = 0, up_sent = 0;
+    tt::TryBuf up; size_t up_pos = 0; uint64_t up_base = 0, up_sent = 0;
     uint64_t last_data_ms = 0;
+    uint64_t up_moved = 0; bool up_ask = false;                /* a writer that waits: the server took something then; asks the transfer to look */
     bool websocket = false;                                   /* WinHTTP upgrade: ws/wss handshake, the connection is kept */
     void *ws_curl = nullptr; void *ws_hdrs = nullptr;          /* after a 101: the libcurl handle (tt_ws_take moves it out) */
     tt_http_share *xfer_share = nullptr;                       /* pinned ref for the active transfer thread */
@@ -116,7 +119,11 @@ inline void tt_http_end_upload(tt_http_req *r) { pthread_mutex_lock(&r->mu); r->
 
 bool tt_http_available(void);                          /* libcurl could be loaded */
 bool tt_http_start(tt_http_req *r);                    /* false: TT_HTTP_NOLIB (r->err set) */
-bool tt_http_write(tt_http_req *r, const void *p, size_t n);
+/* A piece of the body. send_ms < 0: never waits, up to TT_HTTP_UPLOAD_MAX lie here. Else the call waits for the network, at most
+ * send_ms while the server takes nothing (0: no limit). Once the server has answered nobody takes the rest: true, as if it were sent.
+ * false: *why, TT_HTTP_OK for no memory or a buffer that cannot be read */
+bool tt_http_write(tt_http_req *r, const void *p, size_t n, long send_ms = -1, tt_http_err *why = nullptr);
+bool tt_http_write_waits(tt_http_req *r, size_t n);    /* a write of n bytes would have to wait now */
 bool tt_http_wait_sent(tt_http_req *r, uint64_t bytes);   /* connected and `bytes` of the body sent; false: failed (r->err) */
 bool tt_http_wait_headers(tt_http_req *r);             /* final response headers here; false: failed (r->err) */
 size_t tt_http_avail(tt_http_req *r, bool wait);       /* bytes ready (wait: until > 0 or the end) */

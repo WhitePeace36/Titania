@@ -10,6 +10,7 @@
  */
 #include "http.h"
 #include "util/filetime.h"
+#include "util/guest_copy.h"
 #include "util/url_pct.h"
 unsigned tt_tls_trust_generation(void);                                                                  /* src/crypt32.cpp */
 DWORD tt_tls_revocation(const std::vector<std::string> &ders);   /* src/crypt_chain.cpp */
@@ -890,6 +891,7 @@ struct xfer {
     tt_http_req *r; CURL *h; tt_http_share *sh;
     bool full_in_mem = false, prereq_ck = false, has_app_ck = false, ck_set = false, seen_https = false, jar_enabled = true, in_head = false, hopped = false;
     uint64_t acked = 0;   /* see quiet_ms */
+    uint64_t up_acked = 0;   /* what the server had taken when a waiting writer asked last; 0: not since the last piece */
     std::string ck, app_ck_val, ck_url;   /* ck_url: cookie_url of this hop */
     curl_slist *hl = nullptr, *hop_hl = nullptr;   /* the request's headers; for a hop to another origin */
 };
@@ -1108,9 +1110,20 @@ size_t on_body(char *p, size_t sz, size_t n, void *u)
     pthread_mutex_unlock(&r->mu);
     return len;
 }
+/* (r->mu) What went out is kept, for a 401 or a redirect that wants it again, until it is more than 4 MB and half of all: each byte
+ * is then moved once at most (bug: with every piece everything that waited was moved, 96 MB took 4 s of processor time) */
+void drop_sent(tt_http_req *r)
+{
+    constexpr size_t REPLAY_MAX = 4u << 20;
+    if (r->up_pos <= REPLAY_MAX || r->up_pos < r->up.size() / 2) return;
+    r->up_base += r->up_pos;
+    r->up.drop_front(r->up_pos);
+    r->up_pos = 0;
+}
 size_t on_upload(char *p, size_t sz, size_t n, void *u)
 {
-    tt_http_req *r = ((xfer *)u)->r;
+    xfer *x = (xfer *)u;
+    tt_http_req *r = x->r;
     pthread_mutex_lock(&r->mu);
     while (!r->cancel && r->up_pos == r->up.size() &&
            (r->chunked_upload ? !r->upload_eof : r->up_sent < r->upload_total))
@@ -1118,17 +1131,13 @@ size_t on_upload(char *p, size_t sz, size_t n, void *u)
     if (r->cancel) { pthread_mutex_unlock(&r->mu); return CURL_READFUNC_ABORT; }
     size_t k = r->up.size() - r->up_pos;
     if (k > sz * n) k = sz * n;
-    constexpr size_t REPLAY_MAX = 4u << 20;
     if (k) {
         memcpy(p, r->up.data() + r->up_pos, k);
         r->up_pos += k; r->up_sent += k;
-        r->last_data_ms = now_ms();
+        r->last_data_ms = r->up_moved = now_ms();
+        x->up_acked = 0;
     }
-    if (r->up_pos > 0 && r->up.size() > REPLAY_MAX) {
-        r->up_base += r->up_pos;
-        r->up.erase(0, r->up_pos);
-        r->up_pos = 0;
-    }
+    drop_sent(r);
     pthread_cond_broadcast(&r->cv);
     pthread_mutex_unlock(&r->mu);
     return k;
@@ -1162,16 +1171,31 @@ uint64_t quiet_ms(xfer *x)
     x->acked = ti.tcpi_bytes_acked;
     return std::min(ti.tcpi_last_data_recv, ti.tcpi_last_ack_recv);
 }
+/* (r->mu) libcurl asks for the next piece only when the socket has much room again: over a slow line that takes longer than the limit for
+ * sending. A waiting writer therefore wants to know whether the server has taken anything since it asked before */
+void look_at_upload(xfer *x)
+{
+    curl_socket_t s = CURL_SOCKET_BAD;
+    tcp_info ti{};
+    socklen_t n = sizeof ti;
+    x->r->up_ask = false;
+    if (cu.easy_getinfo(x->h, CURLINFO_ACTIVESOCKET, &s) != CURLE_OK || s == CURL_SOCKET_BAD || getsockopt(s, IPPROTO_TCP, TCP_INFO, &ti, &n) ||
+        n < offsetof(tcp_info, tcpi_bytes_acked) + sizeof ti.tcpi_bytes_acked) return;
+    if (x->up_acked && ti.tcpi_bytes_acked != x->up_acked) x->r->up_moved = now_ms();
+    x->up_acked = ti.tcpi_bytes_acked;
+}
 int on_progress(void *u, curl_off_t, curl_off_t, curl_off_t, curl_off_t)
 {
     xfer *x = (xfer *)u; tt_http_req *r = x->r;
     pthread_mutex_lock(&r->mu);
+    if (__builtin_expect(r->up_ask, 0)) look_at_upload(x);
     bool cancel = r->cancel, resume = r->paused && r->body.size() - r->body_pos < BODY_MAX / 2;
     if (resume) { r->paused = false; r->last_data_ms = now_ms(); }
     bool stalled = r->recv_ms > 0 && r->sent && !r->paused && r->last_data_ms && now_ms() - r->last_data_ms > (uint64_t)r->recv_ms;
     if (stalled)
         if (uint64_t q = quiet_ms(x); q <= (uint64_t)r->recv_ms) { r->last_data_ms = now_ms() - q; stalled = false; }
     if (stalled) r->timed_out = true;
+    stalled = r->timed_out;   /* also a writer whose limit is over (wait_for_room) */
     pthread_mutex_unlock(&r->mu);
     if (resume) cu.easy_pause(x->h, CURLPAUSE_CONT);
     return cancel || stalled;
@@ -1664,14 +1688,13 @@ void transfer_one(tt_http_req *r)
         if (sh) jar_load(&x);   /* no on_prereq: all cookies once, for every hop */
     }
     const std::string &m = r->method;
-    std::string post_buf;
+    tt::TryBuf post_buf;
     if (m == "HEAD") cu.easy_setopt(h, CURLOPT_NOBODY, 1L);
     else if (r->chunked_upload || r->upload_total || m == "POST" || m == "PUT" || m == "PATCH") {
         pthread_mutex_lock(&r->mu);
         bool full_in_mem = !r->chunked_upload && r->upload_total > 0 && r->up_pos == 0 && r->up.size() == r->upload_total;
         if (full_in_mem) {
             post_buf = std::move(r->up);
-            r->up.clear();
             x.full_in_mem = true;
             if (cu_version < 0x075000) r->up_sent = r->upload_total;
         }
@@ -1981,42 +2004,70 @@ bool tt_http_start(tt_http_req *r)
     }
     return true;
 }
-bool tt_http_write(tt_http_req *r, const void *p, size_t n)
+/* (r->mu) */
+static size_t unsent(const tt_http_req *r) { return r->up.size() - r->up_pos; }
+bool tt_http_write_waits(tt_http_req *r, size_t n)
 {
+    pthread_mutex_lock(&r->mu);
+    bool w = n > TT_HTTP_UPLOAD_WAIT || unsent(r) > TT_HTTP_UPLOAD_WAIT - n;
+    pthread_mutex_unlock(&r->mu);
+    return w;
+}
+/* (r->mu) until c more bytes have room: 1. 0: nobody will take them, the server has answered. -1: *why */
+static int wait_for_room(tt_http_req *r, size_t c, long send_ms, tt_http_err *why)
+{
+    /* before SENDING_REQUEST has returned nothing goes out: a write from inside that callback must not wait for itself */
+    const bool wait = send_ms >= 0 && !(r->hold_send && !r->send_go);
+    const size_t max = wait ? TT_HTTP_UPLOAD_WAIT : TT_HTTP_UPLOAD_MAX;
+    uint64_t begin = 0, ask = 0;
+    while (unsent(r) > max - c) {
+        if (!wait) return -1;
+        if (r->cancel) { *why = TT_HTTP_CANCELLED; return -1; }
+        if (r->headers_done && r->status >= 300) return 0;   /* libcurl sends no more of the body then, but may still read the answer */
+        if (r->timed_out) { *why = TT_HTTP_TIMEOUT; return -1; }
+        if (r->done) {
+            if (r->err == TT_HTTP_OK || r->status) return 0;
+            *why = r->err;
+            return -1;
+        }
+        if (!send_ms) { pthread_cond_wait(&r->cv, &r->mu); continue; }
+        const uint64_t now = now_ms(), step = std::max(send_ms / 4, 1l);
+        if (!begin) { begin = now; ask = now + step; }
+        const uint64_t end = std::max(begin, r->up_moved) + (uint64_t)send_ms;
+        if (now >= end || now >= ask) {
+            if (now >= end) r->timed_out = true;   /* a part of the piece is gone already: the request ends here, or a second try would send it twice */
+            r->up_ask = true; ask = now + step;
+            if (r->multi) cu.multi_wakeup((CURLM *)r->multi);
+            continue;
+        }
+        const uint64_t until = std::min(ask, end);
+        timespec ts = { (time_t)(until / 1000), (long)(until % 1000) * 1000000 };
+        pthread_cond_clockwait(&r->cv, &r->mu, CLOCK_MONOTONIC, &ts);
+    }
+    return 1;
+}
+bool tt_http_write(tt_http_req *r, const void *p, size_t n, long send_ms, tt_http_err *why)
+{
+    tt_http_err none;
+    if (!why) why = &none;
+    *why = TT_HTTP_OK;
     if (!n) return true;
     if (!p || n > TT_HTTP_UPLOAD_MAX) return false;
-    constexpr size_t REPLAY_MAX = 4u << 20;
-    pthread_mutex_lock(&r->mu);
-    if (r->up_pos > 0 && r->up.size() > REPLAY_MAX) { r->up_base += r->up_pos; r->up.erase(0, r->up_pos); r->up_pos = 0; }
-    if (r->up.size() - r->up_pos > TT_HTTP_UPLOAD_MAX - n) {
-        pthread_mutex_unlock(&r->mu);
-        return false;
-    }
-    pthread_mutex_unlock(&r->mu);
-
     size_t csz = n < 16384 ? n : 16384;
     std::unique_ptr<char[]> chunk(new (std::nothrow) char[csz]);
     if (!chunk) return false;
-    size_t off = 0;
-    while (off < n) {
-        size_t c = n - off;
-        if (c > csz) c = csz;
-        if (!tt_mem_readable((const char *)p + off, c)) return false;
-        memcpy(chunk.get(), (const char *)p + off, c);
+    for (size_t off = 0, c; off < n; off += c) {
+        c = std::min(n - off, csz);
+        if (!tt_peek_copy(chunk.get(), (const char *)p + off, c)) return false;
         pthread_mutex_lock(&r->mu);
-        if (r->up_pos > 0 && r->up.size() + c > REPLAY_MAX) {
-            r->up_base += r->up_pos;
-            r->up.erase(0, r->up_pos);
-            r->up_pos = 0;
+        int room = wait_for_room(r, c, send_ms, why);
+        if (room > 0) {
+            drop_sent(r);
+            if (!r->up.append(chunk.get(), c)) room = -1;
+            else pthread_cond_broadcast(&r->cv);
         }
-        if (r->up.size() - r->up_pos > TT_HTTP_UPLOAD_MAX - c) {
-            pthread_mutex_unlock(&r->mu);
-            return false;
-        }
-        r->up.append(chunk.get(), c);
-        pthread_cond_broadcast(&r->cv);
         pthread_mutex_unlock(&r->mu);
-        off += c;
+        if (room <= 0) return !room;
     }
     return true;
 }

@@ -116,6 +116,7 @@ struct whandle {
     tt_http_worker *worker = nullptr;
     bool ws_upgrade = false;                              /* request: WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET */
     bool received = false;   /* request: WinHttpReceiveResponse got the headers; cleared by the next send (__atomic) */
+    bool writing = false;    /* request: a WinHttpWriteData waits for the network in its job (__atomic) */
     bool send_failed = false;   /* request: the last send failed, nothing to receive (__atomic; cleared by the next send) */
     HANDLE unload_event = nullptr;                        /* session: WINHTTP_OPTION_UNLOAD_NOTIFY_EVENT */
     struct wsock *ws = nullptr;                           /* socket handle (WinHttpWebSocketCompleteUpgrade) */
@@ -1109,12 +1110,12 @@ static WINAPI BOOL tt_WinHttpAddRequestHeaders(void *r, const WCHAR *hd, DWORD n
 static bool start(whandle *h, const void *opt, DWORD optlen, DWORD total)
 {
     if (__atomic_load_n(&h->closed, __ATOMIC_SEQ_CST)) { tt_set_last_error(ERROR_WINHTTP(17) /* OPERATION_CANCELLED */); return false; }
-    std::string up_copy;
+    tt::TryBuf up_copy;
     if (optlen) {
         if (!opt) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
         if (optlen > TT_HTTP_UPLOAD_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
         if (!tt_mem_readable(opt, optlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
-        up_copy.assign((const char *)opt, optlen);
+        if (!up_copy.append(opt, optlen)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
     }
     tt_http_req *r = h->req;
     pthread_mutex_lock(&r->start_mu);
@@ -1296,9 +1297,28 @@ static WINAPI BOOL tt_WinHttpWriteData(void *r, const void *buf, DWORD n, DWORD 
     if (n > TT_HTTP_UPLOAD_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     if (n && !tt_mem_readable(buf, n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!h->req || !tt_http_is_started(h->req)) { tt_set_last_error(ERROR_WINHTTP_CANNOT_CALL_BEFORE_SEND); return FALSE; }
-    if (!tt_http_write(h->req, buf, n)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    if (!h->async) { if (written) *written = n; tt_set_last_error(0); return TRUE; }
+    const long send_ms = h->send_ms == ~0u ? 0 : (long)std::min(h->send_ms, (DWORD)INT_MAX);
     whandle *hp = h.get();
+    auto write = [hp, buf, n, send_ms] {
+        tt_http_err e;
+        return tt_http_write(hp->req, buf, n, send_ms, &e) ? 0 : e == TT_HTTP_OK ? ERROR_NOT_ENOUGH_MEMORY : (DWORD)map_err(e);
+    };
+    if (h->async && __atomic_load_n(&hp->writing, __ATOMIC_ACQUIRE)) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_STATE); return FALSE; }   /* run21 sweep330 q1440.write.asynchronous.* */
+    if (h->async && tt_http_write_waits(h->req, n)) {   /* the job reads the program's buffer, which stays until WRITE_COMPLETE */
+        if (__atomic_exchange_n(&hp->writing, true, __ATOMIC_ACQ_REL)) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_STATE); return FALSE; }
+        if (post_job(hp, [hp, n, write] {
+            const DWORD e = __atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE) ? ERROR_WINHTTP(17) : write();
+            __atomic_store_n(&hp->writing, false, __ATOMIC_RELEASE);
+            DWORD w = n;
+            if (e) fail_async(hp, 4 /* API_WRITE_DATA */, e);
+            else if (!__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) notify(hp, 0x100000 /* WRITE_COMPLETE */, &w, sizeof w);
+        })) return TRUE;
+        __atomic_store_n(&hp->writing, false, __ATOMIC_RELEASE);
+        tt_set_last_error(__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE) ? 6 /* ERROR_INVALID_HANDLE */ : ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    if (DWORD e = write()) { tt_set_last_error(e); return FALSE; }
+    if (!h->async) { if (written) *written = n; tt_set_last_error(0); return TRUE; }
     if (!post_job(hp, [hp, n] { DWORD w = n; if (!__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) notify(hp, 0x100000 /* WRITE_COMPLETE */, &w, sizeof w); })) {
         tt_set_last_error(__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE) ? 6 /* ERROR_INVALID_HANDLE */ : ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
