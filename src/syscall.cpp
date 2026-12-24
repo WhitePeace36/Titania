@@ -2052,20 +2052,183 @@ TT_EXPORTS("ntdll", syscall_wow64,
     { "KiFastSystemCall", (void *)tt_KiFastSystemCall },
     { "KiFastSystemCallRet", (void *)tt_KiFastSystemCallRet },
     { "KiIntSystemCall", (void *)tt_KiIntSystemCall })
-void tt_syscall_thread_init(size_t) {}
+/* i386 Syscall User Dispatch (W19-147): intercept guest `int 0x80` before it reaches the Linux kernel.
+ * On 32-bit x86 Linux, glibc routes normal host syscalls and rt_sigreturn through vDSO (`__kernel_vsyscall`
+ * and `__kernel_rt_sigreturn`), so allowing `[vdso32_lo, vdso32_lo + vdso32_len)` gives zero SIGSYS traps
+ * on normal host syscalls. Rare host inline `int 0x80` sites (e.g. ld.so statx) replay via tt_sud32_host_entry;
+ * glibc clone/fork/spawn paths hold Sud32AllowGuard (process.cpp) while signals are blocked. */
+extern "C" char tt_sud32_host_entry[], tt_sud32_host_after[];
+__asm__(".pushsection .text\n"
+        ".globl tt_sud32_host_entry, tt_sud32_host_after\n"
+        ".hidden tt_sud32_host_entry, tt_sud32_host_after\n"
+        ".type tt_sud32_host_entry, @function\n"
+        "tt_sud32_host_entry:\n"
+        "    int $0x80\n"
+        "tt_sud32_host_after:\n"
+        "    pushl %eax\n"
+        "    movl 8(%esp), %eax\n"
+        "    movb $1, (%eax)\n"
+        "    popl %eax\n"
+        "    ret $4\n"
+        ".size tt_sud32_host_entry, .-tt_sud32_host_entry\n"
+        ".popsection\n");
+static bool sud32_on, sud32_inited;
+static uintptr_t vdso32_lo, vdso32_len, vdso32_vsyscall;
+static struct sigaction prev_sigsys32;
+static __thread uint8_t tt_sud32_selector;
+
+extern "C" uint8_t tt_sud32_allow_enter(void)
+{
+    if (!sud32_on) return 0;
+    return __atomic_exchange_n(&tt_sud32_selector, 0, __ATOMIC_RELAXED);
+}
+extern "C" void tt_sud32_allow_leave(uint8_t prev)
+{
+    if (sud32_on) __atomic_store_n(&tt_sud32_selector, prev, __ATOMIC_RELAXED);
+}
+extern "C" bool tt_fault_gp32(void *ucv, uint16_t err);
+static void sigsys_handler32(int sig, siginfo_t *si, void *ucv)
+{
+    if (!si || si->si_code != SYS_USER_DISPATCH) {
+        if ((prev_sigsys32.sa_flags & SA_SIGINFO) && prev_sigsys32.sa_sigaction) {
+            prev_sigsys32.sa_sigaction(sig, si, ucv);
+            return;
+        }
+        if (!(prev_sigsys32.sa_flags & SA_SIGINFO) && prev_sigsys32.sa_handler &&
+            prev_sigsys32.sa_handler != SIG_DFL && prev_sigsys32.sa_handler != SIG_IGN) {
+            prev_sigsys32.sa_handler(sig);
+            return;
+        }
+        sigaction(SIGSYS, &prev_sigsys32, NULL);
+        raise(SIGSYS);
+        return;
+    }
+    ucontext_t *uc = (ucontext_t *)ucv;
+    greg_t *g = uc->uc_mcontext.gregs;
+    uintptr_t pc = (uintptr_t)g[REG_EIP];
+    if (pc == (uintptr_t)tt_sud32_host_after) {
+        g[REG_EIP] = (greg_t)(uintptr_t)tt_sud32_host_entry;
+        __atomic_store_n(&tt_sud32_selector, 0, __ATOMIC_RELAXED);
+        return;
+    }
+    uint16_t insn = 0;
+    if (pc >= 2 && tt_peek_u16((const void *)(pc - 2), &insn) && insn == 0x80CDu) {
+        g[REG_EIP] = (greg_t)(pc - 2);
+        if (tt_fault_gp32(ucv, (uint16_t)((0x80u << 3) | 2u))) return;
+        g[REG_EIP] = (greg_t)pc;
+    }
+    /* Host inline `int 0x80` outside vDSO (e.g. ld.so statx): replay via tt_sud32_host_entry. */
+    uint32_t sp = (uint32_t)g[REG_ESP];
+    sp -= 8u;
+    ((uint32_t *)(uintptr_t)sp)[0] = (uint32_t)pc;
+    ((uint32_t *)(uintptr_t)sp)[1] = (uint32_t)(uintptr_t)&tt_sud32_selector;
+    g[REG_ESP] = (greg_t)sp;
+    g[REG_EIP] = (greg_t)(uintptr_t)tt_sud32_host_entry;
+    __atomic_store_n(&tt_sud32_selector, 0, __ATOMIC_RELAXED);
+}
+[[gnu::no_stack_protector, gnu::noinline, gnu::noipa]] static void sigsys_entry32(int sig, siginfo_t *si, void *ucv)
+{
+    if (__builtin_expect(tt_sig_stack_low(ucv), 0)) {
+        /* Emergency path (hostfault lost): TLS (%gs) is unreachable and tt_sig_last_words ran raw
+         * `int $0x80`. Disable SUD via vDSO __kernel_vsyscall (zero TLS, inside allowed vDSO range)
+         * and retry the instruction so last-words writes its diagnostic and dies with SIGSEGV. */
+        uintptr_t vsys = vdso32_vsyscall;
+        if (vsys) {
+            __asm__ volatile(
+                "pushl %%ebx\n\t"
+                "pushl %%esi\n\t"
+                "pushl %%edi\n\t"
+                "pushl %%ebp\n\t"
+                "movl %0, %%ebp\n\t"
+                "movl %1, %%eax\n\t"
+                "movl %2, %%ebx\n\t"
+                "xorl %%ecx, %%ecx\n\t"
+                "xorl %%edx, %%edx\n\t"
+                "xorl %%esi, %%esi\n\t"
+                "xorl %%edi, %%edi\n\t"
+                "call *%%ebp\n\t"
+                "popl %%ebp\n\t"
+                "popl %%edi\n\t"
+                "popl %%esi\n\t"
+                "popl %%ebx\n\t"
+                :
+                : "r"(vsys), "i"(SYS_prctl), "i"(PR_SET_SYSCALL_USER_DISPATCH)
+                : "eax", "ecx", "edx", "cc", "memory");
+        }
+        ucontext_t *uc = (ucontext_t *)ucv;
+        if (si && si->si_code == SYS_USER_DISPATCH && uc->uc_mcontext.gregs[REG_EIP] >= 2)
+            uc->uc_mcontext.gregs[REG_EIP] -= 2;
+        return;
+    }
+    tt_sig_entry<sigsys_handler32>(sig, si, ucv);
+}
+static void sud32_init(const char *exe)
+{
+    if (sud32_inited) return;
+    sud32_inited = true;
+    if (!exe) return;
+    if (const char *env = getenv("TITANIA_SYSCALL_DISPATCH"); env && !strcmp(env, "0")) return;
+    const uint8_t *b = (const uint8_t *)getauxval(AT_SYSINFO_EHDR);
+    if (!b) return;
+    const ElfW(Ehdr) *eh = (const ElfW(Ehdr) *)b;
+    const ElfW(Phdr) *ph = (const ElfW(Phdr) *)(b + eh->e_phoff);
+    uintptr_t load = 0, lo = 0, hi = 0;
+    for (int i = 0; i < eh->e_phnum; i++)
+        if (ph[i].p_type == PT_LOAD) { load = (uintptr_t)b - ph[i].p_vaddr + ph[i].p_offset; break; }
+    for (int i = 0; i < eh->e_phnum; i++) {
+        if (ph[i].p_type != PT_LOAD || !(ph[i].p_flags & PF_X)) continue;
+        uintptr_t l = load + ph[i].p_vaddr, h = l + ph[i].p_memsz;
+        if (!lo || l < lo) lo = l;
+        if (h > hi) hi = h;
+    }
+    if (hi <= lo) return;
+    vdso32_lo = lo;
+    vdso32_len = hi - lo;
+    vdso32_vsyscall = (uintptr_t)getauxval(AT_SYSINFO);
+    uint8_t probe_sel = 0;
+    if (prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, vdso32_lo, vdso32_len, &probe_sel) != 0)
+        return;
+    prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
+    struct sigaction sa = {};
+    sa.sa_sigaction = sigsys_entry32;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigfillset(&sa.sa_mask);
+    sigdelset(&sa.sa_mask, SIGSEGV);
+    sigdelset(&sa.sa_mask, SIGBUS);
+    sigdelset(&sa.sa_mask, SIGILL);
+    sigdelset(&sa.sa_mask, SIGFPE);
+    if (sigaction(SIGSYS, &sa, &prev_sigsys32) != 0) return;
+    sud32_on = true;
+}
+void tt_syscall_thread_init(size_t)
+{
+    if (!sud32_on) return;
+    sigset_t unb;
+    sigemptyset(&unb);
+    sigaddset(&unb, SIGSYS);
+    sigprocmask(SIG_UNBLOCK, &unb, NULL);
+    __atomic_store_n(&tt_sud32_selector, 1, __ATOMIC_RELAXED);
+    if (prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, vdso32_lo, vdso32_len, &tt_sud32_selector) != 0)
+        __atomic_store_n(&tt_sud32_selector, 0, __ATOMIC_RELAXED);
+}
 void tt_syscall_stack_init(void *, void *) {}
 bool tt_syscall_on_stack(uintptr_t) { return false; }
 bool tt_syscall_stack_bounds(uintptr_t *, uintptr_t *) { return false; }
 void tt_syscall_stack_unwind(uintptr_t) {}
 void tt_syscall_fiber_park(int) {}
-void tt_syscall_pc_set(uintptr_t) {}
-void tt_syscall_context_moved(uintptr_t, uintptr_t) {}
+void tt_syscall_pc_set(uintptr_t pc)
+{
+    if (!sud32_on) return;
+    bool allow = (pc == (uintptr_t)tt_sud32_host_entry);
+    __atomic_store_n(&tt_sud32_selector, allow ? 0 : 1, __ATOMIC_RELAXED);
+}
+void tt_syscall_context_moved(uintptr_t, uintptr_t new_pc) { tt_syscall_pc_set(new_pc); }
 long tt_syscall_resume_depth(void) { return 0; }
 uintptr_t tt_syscall_host_syscall_pc(void) { return 0; }
 int tt_syscall_host_entry_pc(uintptr_t, uintptr_t *) { return 0; }
 bool tt_signal_host_chain(int, siginfo_t *, void *) { return false; }
 bool tt_signal_foreign(int, siginfo_t *, void *) { return false; }
-bool tt_syscall_dispatch_active(void) { return false; }
+bool tt_syscall_dispatch_active(void) { return sud32_on; }
 bool tt_syscall_stubs_native(void) { return false; }
 bool tt_syscall_stub_unchanged(const void *, const char *) { return false; }
 bool tt_syscall_instrument(bool) { return false; }
@@ -2104,7 +2267,7 @@ void tt_syscall_init(const char *exe)
     sud_init(exe);
     stubs_init();
 #else
-    (void)exe;
+    sud32_init(exe);
     tt_wow64_after_callback(false);
 #endif
 }

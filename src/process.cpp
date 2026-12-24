@@ -1908,11 +1908,19 @@ template <typename F> static void tt_libc_resolve(F &fn, const char *name)
 }
 static void touch_stack(int pages);
 #define TT_LIBC_REALIGN extern "C" __attribute__((visibility("default"), force_align_arg_pointer))
+extern "C" uint8_t tt_sud32_allow_enter(void);
+extern "C" void tt_sud32_allow_leave(uint8_t prev);
+struct Sud32AllowGuard {
+    uint8_t prev;
+    Sud32AllowGuard() : prev(tt_sud32_allow_enter()) {}
+    ~Sud32AllowGuard() { tt_sud32_allow_leave(prev); }
+};
 TT_LIBC_REALIGN pid_t fork(void) noexcept
 {
     if (!real_fork) { errno = ENOSYS; return -1; }
     touch_stack(1);   /* (below) */
     start_mask cpus(true);
+    Sud32AllowGuard sud_allow;
     return real_fork();
 }
 TT_LIBC_REALIGN int getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res)
@@ -2063,30 +2071,39 @@ TT_BLOCKED_CALLS(X)
 /* A new thread starts with the control words of the one that made it: not with the exceptions, the precision and the rounding a
  * program has set (bug: the runtime's sound or a driver's thread died of the first one, signal 8) */
 struct default_fenv { fenv_t e; default_fenv() { fegetenv(&e); fesetenv(FE_DFL_ENV); } ~default_fenv() { fesetenv(&e); } };
+#ifdef __x86_64__
+struct Sud32AllowGuard { Sud32AllowGuard() {} };
+#endif
 /* every thread and every process of the runtime and of the host libraries starts here */
 #define X(ret, name, params, args, ex) \
-    extern "C" ret (name) params ex { if (!next_##name) load_blocked_calls(); touch_stack(1); start_mask cpus(false); default_fenv words; return next_##name args; }
+    extern "C" ret (name) params ex { if (!next_##name) load_blocked_calls(); touch_stack(1); start_mask cpus(false); default_fenv words; Sud32AllowGuard sud_allow; return next_##name args; }
 TT_THREAD_CALLS(X)
 #undef X
 #define X(ret, name, params, args, ex) \
-    extern "C" ret (name) params ex { if (!next_##name) load_blocked_calls(); touch_stack(1); start_mask cpus(true); return next_##name args; }
+    extern "C" ret (name) params ex { if (!next_##name) load_blocked_calls(); touch_stack(1); start_mask cpus(true); Sud32AllowGuard sud_allow; return next_##name args; }
 TT_PROCESS_CALLS(X)
 #undef X
 #define X(ret, name, params, args, ex) \
     extern "C" ret (name) params ex { if (!next_##name) load_blocked_calls(); touch_stack(2); return next_##name args; }
 TT_PAGE_CALLS(X)
 #undef X
+#ifdef __x86_64__
+#define TT_UNBLOCK_SIGSYS(m) ((void)0)
+#else
+#define TT_UNBLOCK_SIGSYS(m) sigdelset(&(m), SIGSYS)
+#endif
 #define X(name) \
     extern "C" __attribute__((visibility("default"))) int name(int how, const sigset_t *set, sigset_t *old) noexcept \
     { \
         sigset_t most; \
         if (!next_##name) load_blocked_calls(); \
         touch_stack(1); \
-        if (set && how != SIG_UNBLOCK) { most = *set; sigdelset(&most, SIGSEGV); set = &most; } \
+        if (set && how != SIG_UNBLOCK) { most = *set; sigdelset(&most, SIGSEGV); TT_UNBLOCK_SIGSYS(most); set = &most; } \
         return next_##name(how, set, old); \
     }
 TT_MASK_CALLS(X)
 #undef X
+#undef TT_UNBLOCK_SIGSYS
 /* for tests/test_process_start_1440.c, from every position of a program's stack: 0 for done, or the number of processors */
 static WINAPI LONG tt_TitaniaStackCallTest(DWORD which)
 {
@@ -2721,7 +2738,7 @@ void tt_suspended_peb_restore(void)
 
 /* as pthread_create, but without start_mask: the thread sets its processors itself (apply_pending), and its creator, often a pinned
  * render or job thread, pays nothing for it (bug: two system calls more, twice the time) */
-static int start_trampoline(pthread_t *th, const pthread_attr_t *a, tt_thread *t) { touch_stack(1); return next_pthread_create(th, a, thread_trampoline, t); }
+static int start_trampoline(pthread_t *th, const pthread_attr_t *a, tt_thread *t) { touch_stack(1); Sud32AllowGuard sud_allow; return next_pthread_create(th, a, thread_trampoline, t); }
 /* err: the error goes there, not to the TEB (a native thread: the debug port's, the handle broker's; review 157 L5) */
 HANDLE tt_thread_create_ex(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bits, DWORD (WINAPI *start)(void *), void *arg, DWORD flags, DWORD *tid, DWORD *err, NTSTATUS *nt_err)
 {
