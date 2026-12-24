@@ -3256,15 +3256,17 @@ static char *pfr_nt_path_to_unix(const std::u16string &s_in, std::string *new_na
 }
 
 /* the names in the folder of path are on the disk (SNR-5) */
-static void pfr_sync_folder(const char *path)
+static int pfr_sync_folder(const char *path)   /* 0 or errno */
 {
     const char *sl = strrchr(path, '/');
     const int fd = sl ? (int)TEMP_FAILURE_RETRY(open(std::string(path, (size_t)(sl - path) + 1).c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)) : -1;
-    if (fd < 0) return;
-    if (const int e = tt_fd_sync(fd, false)) tt_log("rename at the start: %s is not on the disk (%s)\n", path, strerror(e));
+    if (fd < 0) return 0;   /* (a folder that may not be read) */
+    const int e = tt_fd_sync(fd, false);
+    if (e) tt_log("rename at the start: %s is not on the disk (%s)\n", path, strerror(e));
     close(fd);
+    return e;
 }
-/* usrc to another file system, on the disk with all it has but its streams. usrc stays */
+/* usrc to another file system, on the disk with all it has but its streams. usrc stays. False: errno */
 static bool pfr_copy_replace(const char *usrc, const char *udst, bool replace)
 {
     int sfd;
@@ -3284,39 +3286,40 @@ static bool pfr_copy_replace(const char *usrc, const char *udst, bool replace)
     while (dfd < 0 && errno == EINTR);
     if (dfd < 0) { close(sfd); return false; }
     char buf[65536];
-    bool ok = true;
+    int err = 0;
     for (;;) {
         ssize_t r;
         do r = read(sfd, buf, sizeof buf); while (r < 0 && errno == EINTR);
-        if (r < 0) { ok = false; break; }
+        if (r < 0) { err = errno; break; }
         if (r == 0) break;
         ssize_t off = 0;
         while (off < r) {
             ssize_t w;
             do w = write(dfd, buf + off, (size_t)(r - off)); while (w < 0 && errno == EINTR);
-            if (w <= 0) { ok = false; break; }
+            if (w <= 0) { err = w ? errno : ENOSPC; break; }
             off += w;
         }
-        if (!ok) break;
+        if (err) break;
     }
-    if (ok) {   /* (what the other file system does not know, FAT, stays behind) */
+    if (!err) {   /* (what the other file system does not know, FAT, stays behind; what a full disk does not take is an error) */
         const struct timespec times[2] = { st.st_atim, st.st_mtim };
-        (void)tt_copy_xattrs(sfd, dfd);
+        errno = 0;
+        if (!tt_copy_xattrs(sfd, dfd) && (errno == ENOSPC || errno == EDQUOT)) err = errno;
         (void)fchmod(dfd, st.st_mode & 0777);
         (void)futimens(dfd, times);
-        ok = !tt_fd_sync(dfd, false);
+        if (!err) err = tt_fd_sync(dfd, false);
     }
     close(sfd);
-    if (close(dfd) != 0) ok = false;
-    if (!ok) { unlink(tmp.c_str()); return false; }
-    int rr = replace ? rename(tmp.c_str(), udst) : tt_move_noreplace(AT_FDCWD, tmp.c_str(), AT_FDCWD, udst);
-    if (rr != 0) { unlink(tmp.c_str()); return false; }
-    pfr_sync_folder(udst);
-    return true;
+    if (close(dfd) && !err) err = errno;
+    if (!err && (replace ? rename(tmp.c_str(), udst) : tt_move_noreplace(AT_FDCWD, tmp.c_str(), AT_FDCWD, udst))) err = errno;
+    if (err) unlink(tmp.c_str());
+    else err = pfr_sync_folder(udst);
+    errno = err;
+    return !err;
 }
 
-/* true: it changed something, which is on the disk */
-static bool pfr_execute(const std::pair<std::u16string, std::u16string> &pr)
+/* true: it changed something, which is on the disk, but for a deletion: its folder is added to unsynced */
+static bool pfr_execute(const std::pair<std::u16string, std::u16string> &pr, std::unordered_set<std::string> &unsynced)
 {
     char *usrc = pfr_nt_path_to_unix(pr.first);
     if (!usrc) return false;
@@ -3327,7 +3330,7 @@ static bool pfr_execute(const std::pair<std::u16string, std::u16string> &pr)
         if (r == 0) {
             tt_ci_cache_invalidate_dir(usrc);
             tt_shortcuts_changed_unix(usrc);
-            pfr_sync_folder(usrc);
+            unsynced.emplace(usrc, (size_t)(strrchr(usrc, '/') - usrc) + 1);
         }
         free(usrc);
         return r == 0;
@@ -3346,14 +3349,21 @@ static bool pfr_execute(const std::pair<std::u16string, std::u16string> &pr)
     const bool moved = !tt_host_move(usrc, udst, replace, &name) || (errno == EXDEV && S_ISREG(ss.st_mode) && (copied = pfr_copy_replace(usrc, udst, replace)));
     if (moved) {
         if (old_streams) tt_streams_unlink(udst);   /* (bug: the new file had them) */
-        if (copied) {   /* the source goes when everything is there: a start that is killed before that does it again */
+        if (copied) {   /* the source goes when everything is there. A start that is killed before that does it again, or leaves both (no replace) */
             static std::vector<std::string> streams;   /* (pfr_reg_mu is held) */
             streams.clear();
-            tt_any_stream(usrc, [](const char *path) { streams.push_back(path); return false; });
+            if (tt_has_streams(usrc)) tt_any_stream(usrc, [](const char *path) { streams.push_back(path); return false; });
+            bool keep = false;   /* the disk is full or broken */
             for (std::string &s : streams)
-                if (!pfr_copy_replace(s.c_str(), (udst + s.substr(strlen(usrc))).c_str(), true)) { tt_log("rename at the start: %s left (%s)\n", s.c_str(), strerror(errno)); s.clear(); }
-            unlink(usrc);
-            for (const std::string &s : streams) if (!s.empty()) unlink(s.c_str());
+                if (!pfr_copy_replace(s.c_str(), (udst + s.substr(strlen(usrc))).c_str(), true)) {
+                    keep |= errno == ENOSPC || errno == EDQUOT || errno == EIO;
+                    tt_log("rename at the start: %s left (%s)\n", s.c_str(), strerror(errno));
+                    s.clear();
+                }
+            if (!keep) {
+                unlink(usrc);
+                for (const std::string &s : streams) if (!s.empty()) unlink(s.c_str());
+            }
         } else {
             if (S_ISREG(ss.st_mode)) tt_streams_move(usrc, name.c_str(), true);
             pfr_sync_folder(udst);
@@ -3431,12 +3441,18 @@ static void pfr_execute_all_locked(void)
             };
             while (now.n < done.n && now.n < pairs.size()) count(pairs[now.n]);
             if (now.n != done.n || now.crc != done.crc) now = {};
+            std::unordered_set<std::string> unsynced;   /* folders of deleted files */
             while (now.n < pairs.size()) {
-                const bool changed = pfr_execute(pairs[now.n]);
+                const bool changed = pfr_execute(pairs[now.n], unsynced);
                 if (now.n == 1 && (rename_faults() & RF_PFRKILL)) kill(getpid(), SIGKILL);
                 count(pairs[now.n]);
+                /* a run of deletions can be done twice: counted once, at its end */
+                if (now.n < pairs.size() && pairs[now.n].second.empty() && pairs[now.n - 1].second.empty()) continue;
+                const bool flush = changed || !unsynced.empty();
+                for (const std::string &f : unsynced) pfr_sync_folder(f.c_str());
+                unsynced.clear();
                 reg_setv(hk, (const WCHAR *)done_name, 0, 3 /* REG_BINARY */, (const BYTE *)&now, sizeof now);
-                if (changed) reg_flush(hk);   /* a power loss: what is counted is done, and only the last one can be done twice (SNR-5) */
+                if (flush) reg_flush(hk);   /* a power loss: what is counted is done, and only the last one can be done twice (SNR-5) */
             }
             reg_delv(hk, (const WCHAR *)val_names[vi]);
             if (rename_faults() & RF_PFRKILL) kill(getpid(), SIGKILL);
