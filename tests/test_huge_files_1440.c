@@ -175,8 +175,7 @@ static void own(void)
     }
     fclose(f);
     printf("%d KB of variables, %d KB in use, %d KB of that in huge pages\n", kb, rss, huge);
-    /* HFR-3: ld.so writes the first page before any of the runtime's code runs. Where that is the first of a huge page (1 start in 512) it is one */
-    CHECK(kb > 8192 && (!huge || (huge == 2048 && first % (2 << 20) == 0)) && rss < kb / 4, "from %llx", first);
+    CHECK(kb > 8192 && !huge && rss < kb / 4, "%d KB in huge pages, variables from %llx (at a multiple of 2 MB: HFR-3, ld.so wrote there first)", huge, first);
 }
 
 /* ---- CRS-5: one thread closes its watch of a folder, which the script makes last CLOSE_MS; the other goes on with its own */
