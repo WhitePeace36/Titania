@@ -22,7 +22,8 @@
  * OFD locks belong to the lock file's open file description and vanish with a crashed process, so
  * stale state never blocks anyone; a delete-pending mark nobody holds byte 4 for is stale and
  * cleared. A process opens a lock file when it first needs it and keeps it: closing any other descriptor of it loses
- * nothing (they are no POSIX locks), and none is ever passed on. It counts its own opens per byte; F_OFD_GETLK
+ * nothing (they are no POSIX locks), and none is ever passed on; what a new process will hold goes to it in open file
+ * descriptions of their own (tt_share_hand_over). It counts its own opens per byte; F_OFD_GETLK
  * reports what the other processes hold. Byte-range locks (LockFile) use the data file, never these.
  *
  * Deleting: the last open of a delete-pending file (no byte-4 holder left anywhere) removes it, by
@@ -34,6 +35,7 @@
 #include "nls.h"
 #include "util/rwlock.h"
 #include "util/host_move.h"
+#include "util/share_hold.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -132,7 +134,7 @@ void entry_unlock(entry *e)
     tt_nosuspend_leave();
 }
 
-bool lk(int fd, int cmd, short type, off_t start, int len = 1)
+bool lk(int fd, int cmd, short type, off_t start, off_t len = 1)
 {
     struct flock f = {};
     f.l_type = type; f.l_whence = SEEK_SET; f.l_start = start; f.l_len = len;
@@ -958,6 +960,36 @@ NTSTATUS tt_share_link(tt_object *o, const char *dst, ULONG flags, std::string *
     return st;
 }
 
+/* A new process holds its inherited files and its program file from CreateProcess on, not from when it has registered them (bug: until
+ * then they could be deleted or opened by one alone): the parent takes the locks the child will have, each lock file in an open file
+ * description of its own, which goes to the child. The locks last until both have closed it, or have ended. */
+void tt_share_hand_over(std::vector<tt_share_hold> &v, const struct stat &st, uint8_t acc, uint8_t deny, bool image)
+{
+    if (!(S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) return;
+    size_t i = 0;
+    while (i < v.size() && (v[i].dev != st.st_dev || v[i].ino % LOCK_FILES != st.st_ino % LOCK_FILES)) i++;
+    if (i == v.size()) {
+        const int fd = open_lock_file(st.st_dev, st.st_ino);
+        if (fd < 0) return;
+        v.push_back({ st.st_dev, st.st_ino, fd, 0 });
+    }
+    v[i].what |= image ? TT_HOLD_IMAGE : TT_HOLD_FILES;
+    if (image) v[i].ino = st.st_ino;
+    lock_bytes(v[i].fd, lock_place(st.st_ino), image ? IMAGE_BYTES : open_bytes(acc, deny), F_RDLCK);
+}
+/* the child, once the handles are registered: only the program file stays held, until it is mapped (tt_share_image_add) */
+static tt_share_hold program = { 0, 0, -1, 0 };
+void tt_share_hold_take(const tt_share_hold &h)
+{
+    if (!(h.what & TT_HOLD_IMAGE)) { close(h.fd); return; }
+    if (h.what & TT_HOLD_FILES) {
+        const off_t at = lock_place(h.ino);
+        if (at) lk(h.fd, F_OFD_SETLK, F_UNLCK, 0, at);
+        lk(h.fd, F_OFD_SETLK, F_UNLCK, at + SLOT, 0 /* to the end */);
+    }
+    program = h;
+}
+
 /* images the loader mapped (the process' EXE and its DLLs): held until FreeLibrary unloads them */
 namespace { struct image_hold { const void *key; entry *e; }; std::vector<image_hold> images; }
 bool tt_share_image_can_map(const char *path)
@@ -991,6 +1023,7 @@ void tt_share_image_add(const void *key, const char *path)
     {
         tt::ScopedLock il(images_mu);
         images.push_back({ key, e });
+        if (program.fd >= 0 && program.dev == e->dev && program.ino == e->ino) { close(program.fd); program.fd = -1; }
     }
     release(e);
 }

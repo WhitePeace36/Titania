@@ -34,6 +34,7 @@
 #include "util/sd_tail.h"
 #include "thread_times.h"
 #include "util/sa_copy.h"
+#include "util/share_hold.h"
 extern uint64_t tt_proclist_create_time_ft(DWORD pid);
 #include <errno.h>
 #include <fcntl.h>
@@ -1147,6 +1148,7 @@ void tt_spawn_child_init(void)
             if (nfd >= 0) { close(ifd); ifd = nfd; }
         }
         if (ifd >= 0) fcntl(ifd, F_SETFD, FD_CLOEXEC);
+        if (ec.type == TT_OBJ_FREE) { tt_share_hold_take({ (dev_t)ec.a, (ino_t)ec.b, ifd, ec.flags }); continue; }
         tt_object *o = tt_object_import(&ec, ifd, ec.path_off ? (const char *)m + ec.path_off : NULL);
         if (!o) TT_TRACE("inherited handle %#x (object type %u) could not be imported\n", ec.handle, ec.type);
         else if (!tt_handle_install((HANDLE)(uintptr_t)ec.handle, o, hflags)) {
@@ -2284,6 +2286,19 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
                 if (opt.has_pcon && !exported) std_explicit = false;
             }
         }
+    }
+    /* its open files and its program file are held for it until it has registered them (share.cpp): entries without a type, the last ones */
+    std::vector<tt_share_hold> holds;
+    struct stat hst;
+    for (const tt_inherit_entry &e : inh)
+        if ((e.type & 0xFFFFu) == TT_OBJ_FILE && (e.flags & 0x8010u) == 0x8000u && !fstat(inh_fds[e.fd_slot], &hst))
+            tt_share_hand_over(holds, hst, (e.flags >> 8) & 7, (e.flags >> 11) & 7, false);
+    if (!stat(opt.exe.c_str(), &hst)) tt_share_hand_over(holds, hst, 0, 0, true);
+    for (const tt_share_hold &h : holds) {
+        tt_inherit_entry e = {};
+        e.type = TT_OBJ_FREE; e.flags = h.what; e.a = h.dev; e.b = h.ino; e.fd_slot = (uint32_t)inh_fds.size();
+        inh_fds.push_back(h.fd);
+        inh.push_back(e);
     }
     /* the child's dup2s into 3.. (the page, then these, then the end pipe + pcon pipes) run in order: none of ours below them */
     int fd_floor = 7 + (int)inh_fds.size();
