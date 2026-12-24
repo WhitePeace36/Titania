@@ -1111,7 +1111,16 @@ static HWND bg_focus_get_queue(DWORD tid);
 static HWND bg_focus_swap_queue(DWORD tid, HWND nh);
 static void embed_capture_note(HWND o);
 extern bool tt_post_thread_call(tt_thread *t, void (*fn)(void *), void *arg);
+extern void tt_wnf_foreground_hwnd(bool set, HWND h);   /* wnf.cpp */
+extern void tt_wnf_foreground_update(HWND h);
+extern HWND tt_wnf_foreground_window(pid_t *out_pid, uint32_t *out_tid);
+extern bool tt_xwin_set_foreground(pid_t pid, HWND h, const char *token);   /* xwindow.cpp */
 static HWND pending_fg_hwnd;   /* cross-thread SetForegroundWindow target waiting for its thread to pump */
+HWND tt_user_fg_window(void)
+{
+    HWND h = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
+    return h ? h : __atomic_load_n(&pending_fg_hwnd, __ATOMIC_ACQUIRE);
+}
 
 struct async_fg_ctx {
     HWND hwnd;
@@ -1302,6 +1311,7 @@ retry:
         if (!from_async && (!had_prev || async_deact_prev) && ++cas_retry < 8) goto retry;
         return;
     }
+    if (nw) tt_wnf_foreground_update(nh);
     HWND stolen_pending_fg = NULL;
     if (nw) {
         HWND pfg = __atomic_exchange_n(&pending_fg_hwnd, (HWND)NULL, __ATOMIC_ACQ_REL);
@@ -1456,16 +1466,77 @@ static bool foreground(tt_window *w, bool flash)
     activate_change(w);
     return true;
 }
+/* WND-11: cross-process SetForegroundWindow target side (called on tt-xmsg native thread). */
+bool tt_user_xproc_set_foreground(HWND h, const uint8_t *tok, size_t n)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w || w->destroyed || tt_is_child(w) || !w->enabled || (w->style & WS_DISABLED) || w->message_only || !w->thread)
+        return false;
+    if (desktop_window_obj(h) != get_input_desktop_obj()) return false;
+    __atomic_store_n(&desktop_fg, false, __ATOMIC_RELEASE);
+    xproc_fg_clear();
+    if (tok && n > 0 && n < 512) {
+        char tbuf[512];
+        memcpy(tbuf, tok, n);
+        tbuf[n] = 0;
+        tt_wl_set_activation_token(tbuf);
+    }
+    if (tt_wl_available()) {
+        if (w->wl) return tt_wl_activate(w->wl) != 0;
+        return tt_wl_may_activate();
+    }
+    HWND cur_fg = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
+    if (cur_fg == h) {
+        tt_wnf_foreground_hwnd(true, h);
+        return true;
+    }
+    if (cur_fg) {
+        tt_window *cur_w = tt_window_get(cur_fg);
+        if (cur_w && !cur_w->destroyed && cur_w->thread && cur_w->thread != w->thread) {
+            HWND exp_fg = cur_fg;
+            if (__atomic_compare_exchange_n(&active_hwnd, &exp_fg, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                queue_async_fg(cur_w, false, true, (DWORD)w->thread->tid, true);
+        }
+    }
+    __atomic_store_n(&pending_fg_hwnd, h, __ATOMIC_RELEASE);
+    queue_async_fg(w, true, true, 0, false);
+    tt_wnf_foreground_hwnd(true, h);
+    return true;
+}
 static WINAPI BOOL tt_SetForegroundWindow(HWND h)
 {
     if (h == tt_GetDesktopWindow()) {
         __atomic_store_n(&desktop_fg, true, __ATOMIC_RELEASE);
         xproc_fg_clear();
         activate_change(nullptr);
+        tt_wnf_foreground(false);
         return TRUE;
     }
     tt_window *w = tt_window_get(h);
-    if (!w) { if (!tt_xwin_owner(h, NULL)) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (!w) {
+        pid_t owner = tt_xwin_owner(h, NULL);
+        if (!owner) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+        if (!thread_on_input_desktop() || !fg_allowed()) return FALSE;
+        char tok[512] = "";
+        if (tt_wl_available()) {
+            void *ct = tt_wl_child_token_begin();
+            tt_wl_child_token_end(ct, tok, sizeof tok);
+        }
+        if (!tt_xwin_set_foreground(owner, h, tok)) return FALSE;
+        if (!tt_wl_available()) {
+            HWND cur = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
+            if (cur) {
+                tt_window *cw = tt_window_get(cur);
+                if (cw && !cw->destroyed && own_input_queue(cw)) activate_change(nullptr);
+                else if (cw && !cw->destroyed && cw->thread) {
+                    HWND exp = cur;
+                    if (__atomic_compare_exchange_n(&active_hwnd, &exp, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                        queue_async_fg(cw, false, true, 0, true);
+                }
+            }
+        }
+        return TRUE;
+    }
     if (desktop_window_obj(h) != get_input_desktop_obj()) return FALSE;
     if (tt_is_child(w) || !w->enabled || (w->style & WS_DISABLED) || w->message_only) return FALSE;
     if (!own_input_queue(w) && w->thread) {
@@ -1477,7 +1548,7 @@ static WINAPI BOOL tt_SetForegroundWindow(HWND h)
         }
         HWND cur_fg = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
         if (cur_fg == h) {
-            tt_wnf_foreground(true);
+            tt_wnf_foreground_hwnd(true, h);
             xproc_notify_foreground(h);
             return TRUE;
         }
@@ -1517,7 +1588,7 @@ static WINAPI BOOL tt_SetForegroundWindow(HWND h)
                 HWND rf = bg_focus_swap_queue((DWORD)w->thread->tid, NULL);
                 if (rf && tt_window_get(rf)) __atomic_store_n(&focus_hwnd, rf, __ATOMIC_RELEASE);
                 if (w_act != h) queue_async_fg(w, true, false, my_tid, false);
-                tt_wnf_foreground(true);
+                tt_wnf_foreground_hwnd(true, h);
                 xproc_notify_foreground(h);
                 return TRUE;
             }
@@ -1528,7 +1599,7 @@ static WINAPI BOOL tt_SetForegroundWindow(HWND h)
                 queue_async_fg(opfw, false, true, tgt_tid, false);
         }
         queue_async_fg(w, true, !same_tgt_fg, my_tid, false);
-        tt_wnf_foreground(true);
+        tt_wnf_foreground_hwnd(true, h);
         xproc_notify_foreground(h);
         return TRUE;
     }
@@ -1558,6 +1629,7 @@ static WINAPI void tt_SwitchToThisWindow(HWND h, BOOL alt_tab)
         if (foreign(h, &xi) && xi.visible) {
             if (xi.iconic && alt_tab) tt_ShowWindow(h, SW_RESTORE);
             tt_BringWindowToTop(h);
+            tt_SetForegroundWindow(h);
         } else {
             tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         }
@@ -1597,18 +1669,23 @@ static inline bool own_input_queue(const tt_window *w)
     return w && w->thread && same_input_queue((DWORD)tt_ensure_thread()->tid, (DWORD)w->thread->tid);
 }
 HWND tt_user_focus_window(void) { return __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE); }
+static WINAPI __attribute__((noinline, cold)) HWND get_foreground_remote(void)
+{
+    return tt_wnf_foreground_window(NULL, NULL);
+}
 static WINAPI __attribute__((noinline, cold)) HWND get_foreground_window_cold(void)
 {
     if (!thread_on_input_desktop()) return NULL;
     HWND h = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
-    if (h && desktop_window_obj(h) != get_input_desktop_obj()) return NULL;
-    return h;
+    if (h) return desktop_window_obj(h) == get_input_desktop_obj() ? h : NULL;
+    return get_foreground_remote();
 }
 static WINAPI TT_NOSP HWND tt_GetForegroundWindow(void)
 {
     if (__builtin_expect(__atomic_load_n(&has_custom_desktop, __ATOMIC_ACQUIRE), 0))
         return get_foreground_window_cold();
-    return __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
+    HWND h = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
+    return __builtin_expect(h != NULL, 1) ? h : get_foreground_remote();
 }
 static pthread_mutex_t bg_focus_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<DWORD, HWND> bg_focus_map;

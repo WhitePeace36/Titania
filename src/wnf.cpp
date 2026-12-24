@@ -105,9 +105,9 @@ void wnf_signal_notify_locked(tt_object **ev_out)
     }
 }
 
-struct page { uint32_t magic, seq, cookie, pad; uint64_t fg; };
-static_assert(sizeof(page) == 24 && offsetof(page, fg) == 16, "one layout for 32- and 64-bit processes");
-const uint32_t MAGIC = 0x666e7754u;   /* 'Twnf' */
+struct page { uint32_t magic, seq, cookie, pad; uint64_t fg, fg_win; };
+static_assert(sizeof(page) == 32 && offsetof(page, fg) == 16 && offsetof(page, fg_win) == 24, "one layout for 32- and 64-bit processes");
+const uint32_t MAGIC = 0x326e7754u;   /* 'Twn2' */
 page *shared;
 int shared_state;   /* 0 not tried, 1 mapped */
 pthread_mutex_t init_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -118,10 +118,22 @@ pthread_mutex_t init_lock = PTHREAD_MUTEX_INITIALIZER;
 void adopt_page(page *pg, uint32_t c)
 {
     uint64_t fg = __atomic_load_n(&pg->fg, __ATOMIC_ACQUIRE);
+    uint64_t fw = __atomic_load_n(&pg->fg_win, __ATOMIC_ACQUIRE);
     uint32_t old = __atomic_load_n(&pg->cookie, __ATOMIC_ACQUIRE);
     if (old == c) return;
     __atomic_compare_exchange_n(&pg->fg, &fg, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    __atomic_compare_exchange_n(&pg->fg_win, &fw, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
     __atomic_compare_exchange_n(&pg->cookie, &old, c, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+/* Monotonic stamp in low 32 bits prevents a preempted writer from clobbering a newer foreground HWND. */
+void write_fg_win(page *pg, uint32_t stamp, uint32_t hwnd)
+{
+    uint64_t cur = __atomic_load_n(&pg->fg_win, __ATOMIC_ACQUIRE);
+    uint64_t next = ((uint64_t)hwnd << 32) | stamp;
+    while ((int32_t)((uint32_t)cur - stamp) <= 0) {
+        if (cur == next) return;
+        if (__atomic_compare_exchange_n(&pg->fg_win, &cur, next, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+    }
 }
 page *map_page()
 {
@@ -238,20 +250,70 @@ DWORD WINAPI watcher(void *)
 }
 } // namespace
 
+extern HWND tt_user_fg_window(void);   /* user32_geom.cpp */
 /* user32: a window of this process became the foreground window (set) or stopped being it (clears only our pid) */
-void tt_wnf_foreground(bool set)
+void tt_wnf_foreground_hwnd(bool set, HWND h)
 {
     page *pg = map_page();
     if (!pg) return;
     uint32_t me = tt_self_pid();
+    uint32_t hw = set ? (uint32_t)(uintptr_t)h : 0;
     uint64_t w = __atomic_load_n(&pg->fg, __ATOMIC_ACQUIRE);
     for (;;) {
         uint32_t pid = (uint32_t)w;
-        if (set ? pid == me : pid != me) return;   /* no change */
-        uint64_t n = ((w >> 32) + 1) << 32 | (set ? me : 0);
-        if (__atomic_compare_exchange_n(&pg->fg, &w, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) break;
+        uint32_t st = (uint32_t)(w >> 32);
+        if (set ? pid == me : pid != me) {
+            if (set && hw) write_fg_win(pg, st, hw);
+            return;   /* no pid change */
+        }
+        uint32_t nst = st + 1;
+        uint64_t n = ((uint64_t)nst << 32) | (set ? me : 0);
+        if (__atomic_compare_exchange_n(&pg->fg, &w, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            write_fg_win(pg, nst, hw);
+            break;
+        }
     }
     bump(pg);
+}
+void tt_wnf_foreground_update(HWND h)
+{
+    if (!h) return;
+    page *pg = map_page();
+    if (!pg) return;
+    uint64_t w = __atomic_load_n(&pg->fg, __ATOMIC_ACQUIRE);
+    if ((uint32_t)w == tt_self_pid())
+        write_fg_win(pg, (uint32_t)(w >> 32), (uint32_t)(uintptr_t)h);
+}
+void tt_wnf_foreground(bool set)
+{
+    tt_wnf_foreground_hwnd(set, set ? tt_user_fg_window() : NULL);
+}
+HWND tt_wnf_foreground_window(pid_t *out_pid, uint32_t *out_tid)
+{
+    page *pg = map_page();
+    if (!pg) return NULL;
+    uint32_t me = tt_self_pid();
+    for (int tries = 0; tries < 2; tries++) {
+        uint64_t w = __atomic_load_n(&pg->fg, __ATOMIC_ACQUIRE);
+        uint32_t pid = (uint32_t)w;
+        if (!pid || pid == me) return NULL;
+        uint64_t fw = __atomic_load_n(&pg->fg_win, __ATOMIC_ACQUIRE);
+        uint32_t hw = (uint32_t)(fw >> 32);
+        if (!hw) {
+            if ((uint32_t)fw != (uint32_t)(w >> 32)) continue;
+            return NULL;
+        }
+        HWND h = (HWND)(uintptr_t)hw;
+        uint32_t tid = 0;
+        if (tt_xwin_owner(h, &tid) == (pid_t)pid) {
+            if (out_pid) *out_pid = (pid_t)pid;
+            if (out_tid) *out_tid = tid;
+            return h;
+        }
+        if ((uint32_t)fw != (uint32_t)(w >> 32)) continue;
+        return NULL;
+    }
+    return NULL;
 }
 
 /* the name's lifetime (bits 4-5 of the decoded name): 0 well known (registered by Windows), 1 permanent,

@@ -414,11 +414,60 @@ bool tt_xwin_serve_info(uint32_t hwnd, void *out, size_t n)
 /* ------------------------------------------------------------------ messages between processes */
 
 namespace {
-/* the calling thread's connections (a thread talks to few processes); busy: a request waits on it.
- * Free: pid 0 (fd 0 is a valid descriptor: a process started with stdin closed gets it) */
-struct xm_conn { pid_t pid; int fd; bool busy; };
-__thread xm_conn xm_conns[8];
-__thread unsigned xm_next;
+/* Idle message connections belong to the process (MULTI-7: thread-local idle connections starved
+ * the 65th thread against TT_XM_MAX_PEER_CONNS). Busy entries stay in the list so a nested send
+ * never reuses the outer call's connection and tt_xm_release knows which fds are pooled. */
+struct xm_conn { pid_t pid; int fd; bool busy; uint32_t used; };
+std::vector<xm_conn> *xm_pool;
+uint32_t xm_pool_clock;
+pthread_mutex_t xm_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+constexpr size_t XM_POOL_MAX_IDLE = 32;
+constexpr size_t XM_POOL_PEER_IDLE = 16;
+
+int xm_pool_take_idle(pid_t pid)
+{
+    int stale[XM_POOL_MAX_IDLE + 8];
+    size_t nstale = 0;
+    int got = -1;
+    {
+        tt::ScopedLock l(xm_pool_lock);
+        if (xm_pool) {
+            for (size_t i = 0; i < xm_pool->size(); ) {
+                xm_conn &c = (*xm_pool)[i];
+                if (c.pid != pid || c.busy) { i++; continue; }
+                pollfd pf = { c.fd, POLLIN, 0 };
+                if (poll(&pf, 1, 0) > 0) {
+                    if (nstale < sizeof(stale) / sizeof(stale[0])) stale[nstale++] = c.fd;
+                    else close(c.fd);
+                    xm_pool->erase(xm_pool->begin() + (long)i);
+                    continue;
+                }
+                c.busy = true;
+                c.used = ++xm_pool_clock;
+                got = c.fd;
+                break;
+            }
+        }
+    }
+    for (size_t i = 0; i < nstale; i++) close(stale[i]);
+    return got;
+}
+void xm_pool_drain_idle(pid_t pid)
+{
+    std::vector<int> drop;
+    {
+        tt::ScopedLock l(xm_pool_lock);
+        if (xm_pool) {
+            for (size_t i = 0; i < xm_pool->size(); ) {
+                if ((*xm_pool)[i].pid == pid && !(*xm_pool)[i].busy) {
+                    drop.push_back((*xm_pool)[i].fd);
+                    xm_pool->erase(xm_pool->begin() + (long)i);
+                } else i++;
+            }
+        }
+    }
+    for (int fd : drop) close(fd);
+}
 /* processes that did not answer (stopped, hung broker, a process of another sandbox): skipped for a
  * while, so FindWindow, EnumWindows and broadcasts do not wait for them again and again (M4) */
 struct xm_bad { pid_t pid; uint64_t until; };
@@ -446,32 +495,69 @@ void tt_xm_unreachable(pid_t pid)
 int tt_xm_acquire(pid_t pid, bool enumerate, int *err)
 {
     *err = 0;
-    for (xm_conn &c : xm_conns) if (c.pid == pid && !c.busy) { c.busy = true; return c.fd; }
+    if (int fd = xm_pool_take_idle(pid); fd >= 0) return fd;
     /* enumeration: skips a process that did not answer lately, and keeps no connection (a process with many
      * threads that each listed windows once would hold that many connections at the owner, up to its limit) */
     if (enumerate && xm_skipped(pid)) { *err = 1460; return -1; }
     int fd = tt_hbroker_window_messages(pid, enumerate, err);
-    if (fd < 0) { if (enumerate && *err != 1816) tt_xm_unreachable(pid); return -1; }   /* (the limit: not unreachable) */
+    if (fd < 0) {
+        if (*err == 1816) {
+            if (int reuse = xm_pool_take_idle(pid); reuse >= 0) { *err = 0; return reuse; }
+        }
+        if (enumerate && *err != 1816) tt_xm_unreachable(pid);
+        return -1;   /* (the limit: not unreachable) */
+    }
     if (enumerate) return fd;
-    xm_conn *slot = NULL;
-    for (xm_conn &c : xm_conns) if (!c.pid) { slot = &c; break; }
-    for (unsigned k = 0; !slot && k < 8; k++) { xm_conn &c = xm_conns[xm_next++ % 8]; if (!c.busy) { close(c.fd); slot = &c; } }   /* an idle one goes */
-    if (slot) { slot->pid = pid; slot->fd = fd; slot->busy = true; }
-    return fd;   /* all busy (deep nesting): a connection for this request only */
+    tt::ScopedLock l(xm_pool_lock);
+    if (!xm_pool) xm_pool = new std::vector<xm_conn>();
+    xm_pool->push_back({ pid, fd, true, ++xm_pool_clock });
+    return fd;
 }
 void tt_xm_release(int fd, bool ok)
 {
-    for (xm_conn &c : xm_conns) if (c.pid && c.fd == fd) {
-        c.busy = false;
-        if (!ok) { close(fd); c.fd = -1; c.pid = 0; }
-        return;
+    int drop[8];
+    size_t ndrop = 0;
+    bool close_self = false;
+    {
+        tt::ScopedLock l(xm_pool_lock);
+        if (!xm_pool) { close_self = true; }
+        else {
+            size_t idx = xm_pool->size();
+            for (size_t i = 0; i < xm_pool->size(); i++) if ((*xm_pool)[i].fd == fd) { idx = i; break; }
+            if (idx == xm_pool->size()) { close_self = true; }
+            else if (!ok) {
+                xm_pool->erase(xm_pool->begin() + (long)idx);
+                close_self = true;
+            } else {
+                pid_t pid = (*xm_pool)[idx].pid;
+                (*xm_pool)[idx].busy = false;
+                (*xm_pool)[idx].used = ++xm_pool_clock;
+                auto evict_oldest = [&](pid_t only_pid) {
+                    size_t victim = xm_pool->size();
+                    for (size_t i = 0; i < xm_pool->size(); i++) {
+                        const xm_conn &c = (*xm_pool)[i];
+                        if (c.busy || (only_pid && c.pid != only_pid)) continue;
+                        if (victim == xm_pool->size() || (int32_t)(c.used - (*xm_pool)[victim].used) < 0) victim = i;
+                    }
+                    if (victim < xm_pool->size()) {
+                        if (ndrop < sizeof(drop) / sizeof(drop[0])) drop[ndrop++] = (*xm_pool)[victim].fd;
+                        else close((*xm_pool)[victim].fd);
+                        xm_pool->erase(xm_pool->begin() + (long)victim);
+                    }
+                };
+                size_t peer_idle = 0, total_idle = 0;
+                for (const xm_conn &c : *xm_pool) {
+                    if (!c.busy) { total_idle++; if (c.pid == pid) peer_idle++; }
+                }
+                while (peer_idle > XM_POOL_PEER_IDLE) { evict_oldest(pid); peer_idle--; total_idle--; }
+                while (total_idle > XM_POOL_MAX_IDLE) { evict_oldest(0); total_idle--; }
+            }
+        }
     }
-    close(fd);
+    if (close_self) close(fd);
+    for (size_t i = 0; i < ndrop; i++) close(drop[i]);
 }
-void tt_xm_thread_exit(void)
-{
-    for (xm_conn &c : xm_conns) if (c.pid) { close(c.fd); c.fd = -1; c.pid = 0; c.busy = false; }
-}
+void tt_xm_thread_exit(void) {}   /* connections are process-pooled (MULTI-7) */
 void tt_xwin_pids(std::vector<pid_t> *out)
 {
     if (!table_ready()) return;
@@ -576,44 +662,128 @@ bool tt_xm_read(int fd, tt_xm_hdr *h, std::vector<uint8_t> *out)
 /* the owner's side: one native thread per connection, requests answered in order. At most 64 connections
  * per peer process and 512 in all (M7: each costs a thread; a peer that opens connections without end is
  * refused beyond that) */
+extern bool tt_user_xproc_set_foreground(HWND h, const uint8_t *tok, size_t n);   /* user32_geom.cpp */
 namespace {
+constexpr uint32_t XM_SETFG = 10;   /* cross-process SetForegroundWindow (payload: optional xdg_activation token) */
+constexpr uint64_t XM_IDLE_EVICT_MS = 1000;
 struct xm_peer { pid_t pid; int n; };
+struct xm_srv { pid_t pid; int sock; bool idle, closing, counted; uint64_t idle_since; };
 xm_peer xm_peers[64];
+std::vector<xm_srv *> *xm_srvs;
 int xm_live;
 pthread_mutex_t xm_peer_lock = PTHREAD_MUTEX_INITIALIZER;
+void peer_drop_locked(pid_t pid)
+{
+    for (xm_peer &e : xm_peers) if (e.n && e.pid == pid) { e.n--; xm_live--; return; }
+}
+bool evict_idle_locked(pid_t match_pid)
+{
+    if (!xm_srvs) return false;
+    uint64_t now = xm_now_ms();
+    xm_srv *best = NULL;
+    for (xm_srv *s : *xm_srvs) {
+        if (!s->idle || s->closing || !s->counted) continue;
+        if (match_pid && s->pid != match_pid) continue;
+        if (now < s->idle_since || now - s->idle_since < XM_IDLE_EVICT_MS) continue;
+        if (best && s->idle_since >= best->idle_since) continue;
+        pollfd pf = { s->sock, POLLIN, 0 };
+        if (poll(&pf, 1, 0) != 0) continue;   /* readable or HUP: let xm_thread handle it */
+        best = s;
+    }
+    if (!best) return false;
+    best->closing = true;
+    best->idle = false;
+    best->counted = false;
+    peer_drop_locked(best->pid);
+    shutdown(best->sock, SHUT_RDWR);
+    return true;
+}
 bool peer_take(pid_t pid)
 {
     tt::ScopedLock l(xm_peer_lock);
-    if (xm_live >= TT_XM_MAX_CONNS) return false;
+    if (xm_live >= TT_XM_MAX_CONNS && !evict_idle_locked(0)) return false;
     xm_peer *p = NULL, *free_ = NULL;
     for (xm_peer &e : xm_peers) { if (e.n && e.pid == pid) p = &e; if (!e.n && !free_) free_ = &e; }
     if (!p) { if (!free_) return false; p = free_; p->pid = pid; p->n = 0; }
-    if (p->n >= TT_XM_MAX_PEER_CONNS) return false;
+    if (p->n >= TT_XM_MAX_PEER_CONNS && !evict_idle_locked(pid)) return false;
     p->n++; xm_live++;
     return true;
 }
 void peer_drop(pid_t pid)
 {
     tt::ScopedLock l(xm_peer_lock);
-    for (xm_peer &e : xm_peers) if (e.n && e.pid == pid) { e.n--; xm_live--; return; }
+    peer_drop_locked(pid);
 }
-struct xm_arg { int sock; pid_t peer; };
+}
+bool tt_xwin_set_foreground(pid_t pid, HWND h, const char *token)
+{
+    size_t tlen = token ? strlen(token) : 0;
+    if (tlen >= 512) tlen = 0;
+    tt_xm_hdr req = {};
+    req.op = XM_SETFG;
+    req.hwnd = (uint32_t)(uintptr_t)h;
+    int fd = -1, broken = 0;
+    uint64_t deadline = xm_now_ms() + 500;
+    for (;;) {
+        int err = 0;
+        fd = tt_xm_acquire(pid, false, &err);
+        if (fd >= 0) {
+            if (tt_xm_write(fd, &req, tlen ? token : NULL, tlen)) break;
+            tt_xm_release(fd, false);
+            fd = -1;
+            if (++broken > 2) return false;
+            continue;
+        }
+        if ((err != 1460 && err != 1816) || tt_xwin_owner(h, NULL) != pid || xm_now_ms() >= deadline) return false;
+        usleep(5000);
+    }
+    tt_xm_hdr rep = {};
+    std::vector<uint8_t> out;
+    bool ok = tt_poll_fd_eintr(fd, POLLIN, 1000) > 0 && tt_xm_read(fd, &rep, &out) && rep.op == XM_SETFG;
+    tt_xm_release(fd, ok);
+    return ok && rep.result != 0;
 }
 static void *xm_thread(void *arg)
 {
-    xm_arg a = *(xm_arg *)arg; free(arg);
-    int sock = a.sock;
+    xm_srv *s = (xm_srv *)arg;
+    int sock = s->sock;
+    pid_t peer = s->pid;
     pthread_setname_np(pthread_self(), "tt-xmsg");
     std::vector<uint8_t> in, out;
     tt_xm_hdr h;
-    while (tt_xm_read(sock, &h, &in)) {
+    for (;;) {
+        {
+            tt::ScopedLock l(xm_peer_lock);
+            if (s->closing) break;
+            s->idle = true;
+            s->idle_since = xm_now_ms();
+        }
+        int pr = tt_poll_fd_eintr(sock, POLLIN, -1);
+        {
+            tt::ScopedLock l(xm_peer_lock);
+            s->idle = false;
+            if (s->closing || pr <= 0) break;
+        }
+        if (!tt_xm_read(sock, &h, &in)) break;
         tt_xm_hdr r = {}; r.op = h.op; r.hwnd = h.hwnd; r.msg = h.msg;
         out.clear();
-        tt_user_xm_serve(&h, in.data(), in.size(), &r, &out, sock, a.peer);
+        if (h.op == XM_SETFG)
+            r.result = tt_user_xproc_set_foreground((HWND)(uintptr_t)h.hwnd, in.data(), in.size()) ? 1 : 0;
+        else
+            tt_user_xm_serve(&h, in.data(), in.size(), &r, &out, sock, peer);
         if (r.op && !tt_xm_write(sock, &r, out.data(), out.size())) break;   /* op 0: answered already (by the window's thread) */
     }
+    {
+        tt::ScopedLock l(xm_peer_lock);
+        if (xm_srvs) {
+            for (size_t i = 0; i < xm_srvs->size(); i++) {
+                if ((*xm_srvs)[i] == s) { xm_srvs->erase(xm_srvs->begin() + (long)i); break; }
+            }
+        }
+        if (s->counted) { s->counted = false; peer_drop_locked(peer); }
+    }
     close(sock);
-    peer_drop(a.peer);
+    delete s;
     return NULL;
 }
 static pid_t sock_peer(int sock)
@@ -627,14 +797,27 @@ void tt_xwin_msg_unadmit(int sock) { pid_t p = sock_peer(sock); if (p > 0) peer_
 bool tt_xwin_serve_messages(int sock)   /* (admitted) */
 {
     pid_t peer = sock_peer(sock);
-    xm_arg *a = (xm_arg *)malloc(sizeof *a);
-    if (!a) { tt_xwin_msg_unadmit(sock); return false; }
-    a->sock = sock; a->peer = peer;
+    xm_srv *s = new (std::nothrow) xm_srv{ peer, sock, false, false, true, 0 };
+    if (!s) { tt_xwin_msg_unadmit(sock); return false; }
+    {
+        tt::ScopedLock l(xm_peer_lock);
+        if (!xm_srvs) xm_srvs = new std::vector<xm_srv *>();
+        xm_srvs->push_back(s);
+    }
     pthread_t t; pthread_attr_t at; pthread_attr_init(&at);
     pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&at, 256 << 10);
-    bool ok = pthread_create(&t, &at, xm_thread, a) == 0;
+    bool ok = pthread_create(&t, &at, xm_thread, s) == 0;
     pthread_attr_destroy(&at);
-    if (!ok) { free(a); peer_drop(peer); }
+    if (!ok) {
+        {
+            tt::ScopedLock l(xm_peer_lock);
+            for (size_t i = 0; i < xm_srvs->size(); i++) {
+                if ((*xm_srvs)[i] == s) { xm_srvs->erase(xm_srvs->begin() + (long)i); break; }
+            }
+            if (s->counted) { s->counted = false; peer_drop_locked(peer); }
+        }
+        delete s;
+    }
     return ok;
 }
 int tt_xm_live_connections(void) { tt::ScopedLock l(xm_peer_lock); return xm_live; }
@@ -1298,6 +1481,8 @@ bool embed_message(channel *c, const tt_xp_msg &m)
         if (take) {
             /* an embed of another process had it: it is told (review 104b R4) */
             if (kbd && kbd != e) { kbd->focus = false; kbd->refocus = NULL; embed_post(kbd, XE_KILLFOCUS, 0, 0, 0, 0, (uint64_t)(uintptr_t)f); }
+            /* WGS2-1: another child of the same toplevel waiting to refocus loses its claim and is told */
+            for (embed *x : embeds) if (x != e && x->top == e->top && x->refocus) { x->refocus = NULL; embed_post(x, XE_KILLFOCUS, 0, 0, 0, 0, (uint64_t)(uintptr_t)f); }
             /* refocus: an activation from here on gives it the focus, whatever is answered below (review WGR-2). A child that
              * focuses itself when it is made, before the compositor activated us, is refused only for that: kept, as Windows
              * keeps the thread's focus (review 104b R3) */
@@ -1698,6 +1883,7 @@ int tt_xm_test_conns(pid_t pid, int count)
 {
     tt::ScopedLock l(test_conns_lock);
     if (!count) { for (int fd : test_conns) close(fd); test_conns.clear(); return 0; }
+    xm_pool_drain_idle(pid);   /* saturate all 64 peer slots cleanly for M7/R1 */
     int ok = 0;
     for (int i = 0; i < count; i++) {
         int fd = tt_hbroker_window_messages(pid, false, NULL);
@@ -1951,7 +2137,7 @@ HWND tt_xembed_activate(HWND top, bool active)
             if (kbd == e) { kbd = NULL; e->focus = false; e->refocus = r = e->focus_win; e->deact_kill = true; embed_post(e, XE_KILLFOCUS, 0, 0, 0); }
         } else if (e->refocus) {
             HWND f = e->refocus; e->refocus = NULL;
-            if (r || !e->focusable()) continue;
+            if (r || !e->focusable()) { embed_post(e, XE_KILLFOCUS, 0, 0, 0); continue; }
             r = f; kbd = e; e->focus = true; e->focus_win = f;
             embed_post(e, XE_FOCUSIN, 0, 0, 0, 0, (uint64_t)(uintptr_t)f);
         }

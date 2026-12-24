@@ -2631,7 +2631,23 @@ static WINAPI BOOL tt_GetGUIThreadInfo(DWORD tid, GUITHREADINFO_ *gi)
     HWND act_h = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
     tt_window *act = tt_window_get(act_h);
     if (!tid) tid = act && act->thread ? (DWORD)act->thread->tid : 0;   /* 0: the foreground thread */
-    if (!tid || !thread_exists(tid)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tid || !thread_exists(tid)) {
+        if (!(__atomic_load_n(&has_custom_desktop, __ATOMIC_ACQUIRE) && !thread_on_input_desktop())) {
+            extern HWND tt_wnf_foreground_window(pid_t *out_pid, uint32_t *out_tid);
+            extern uint32_t tt_hbroker_window_focus(pid_t pid, uint32_t hwnd);
+            pid_t fg_pid = 0;
+            uint32_t fg_tid = 0;
+            HWND fg = tt_wnf_foreground_window(&fg_pid, &fg_tid);
+            if (fg && fg_pid && (!tid || fg_tid == tid)) {
+                memset((char *)gi + sizeof(DWORD), 0, sizeof *gi - sizeof(DWORD));
+                gi->hwndActive = fg;
+                gi->hwndFocus = (HWND)(uintptr_t)tt_hbroker_window_focus(fg_pid, (uint32_t)(uintptr_t)fg);
+                return TRUE;
+            }
+        }
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     auto mine = [&](HWND h) -> HWND { tt_window *w = tt_window_get(h); return w && w->thread && same_input_queue(tid, (DWORD)w->thread->tid) ? h : NULL; };
     memset((char *)gi + sizeof(DWORD), 0, sizeof *gi - sizeof(DWORD));
     gi->hwndActive = mine(act_h);
