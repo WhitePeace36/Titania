@@ -1729,9 +1729,7 @@ static void socket_notifications(void)
     CHECK(psn_reg(port, s, (void *)0x51, SOCK_NOTIFY_REGISTER_EVENT_IN, SOCK_NOTIFY_OP_ENABLE, SOCK_NOTIFY_TRIGGER_PERSISTENT | SOCK_NOTIFY_TRIGGER_EDGE) == WSAEINVAL);
     CHECK(psn_reg(port, s, (void *)0x61, 0, SOCK_NOTIFY_OP_REMOVE, 0) == 0);
     CHECK(psn_next(port, (void *)0x61, 2000) == SOCK_NOTIFY_EVENT_REMOVE);
-    closesocket(c); closesocket(s);
-    CloseHandle(port);
-    return;
+    closesocket(s);
 #else
     /* persistent edge-triggered input: one notification per arrival into an empty buffer (Win11 26100 RUN24 GT.2/GT.8) */
     CHECK(psn_reg(port, s, (void *)0x51, SOCK_NOTIFY_REGISTER_EVENT_IN, SOCK_NOTIFY_OP_ENABLE, SOCK_NOTIFY_TRIGGER_PERSISTENT | SOCK_NOTIFY_TRIGGER_EDGE) == 0);
@@ -1764,7 +1762,6 @@ static void socket_notifications(void)
     CHECK(psn_reg(port, s, (void *)0x71, SOCK_NOTIFY_REGISTER_EVENT_HANGUP, SOCK_NOTIFY_OP_ENABLE, SOCK_NOTIFY_TRIGGER_PERSISTENT | SOCK_NOTIFY_TRIGGER_EDGE) == 0);
     CHECK(closesocket(s) == 0);
     CHECK(psn_next(port, (void *)0x71, 150) == 0);
-#endif
     /* a one-shot on an unconnected socket (its host fd is always OUT|HUP, nothing Windows reports) stays
      * quiet without spinning the reactor (bug: re-arming it each pass burnt a core), and fires once connected */
     SOCKET f = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -1802,7 +1799,8 @@ static void socket_notifications(void)
     CHECK(psn_reg(port, g, NULL, 0, SOCK_NOTIFY_OP_REMOVE, 0) == 0);
     CHECK(psn_next(port, (void *)0x91, 2000) == SOCK_NOTIFY_EVENT_REMOVE);
     closesocket(g);
-    /* misuse */
+#endif
+    /* misuse (runs on both x64 and WoW64 x86 per sweep373) */
     OVERLAPPED_ENTRY e[2]; UINT32 got = 99;
     CHECK(pPSN(NULL, 0, NULL, 0, 1, e, &got) == ERROR_INVALID_HANDLE);
     CHECK(pPSN(port, 0, NULL, 0, 1, NULL, &got) == ERROR_INVALID_PARAMETER);

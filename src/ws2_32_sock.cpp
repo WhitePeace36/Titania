@@ -2338,17 +2338,24 @@ WINAPI int tt_ws2::tt_ioctlsocket(SOCKET h, LONG cmd, ULONG *arg)
                         n = 0;
                     } else {
                         saw_empty = (k == 0);
+                        /* Register before setsockopt(SO_PEEK_OFF, 0) so concurrent recv(MSG_PEEK) cannot observe
+                         * SO_PEEK_OFF=0 while tt_ws2_udp_peek_tracked() is still false. */
+                        bool inserted = false;
+                        {
+                            tt::ScopedLock pl(udp_peek_m);
+                            inserted = udp_peek_map.emplace(r.s, udp_peek_ent{ false, saw_empty, 0 }).second;
+                            if (inserted) __atomic_add_fetch(&tt_ws2_udp_peek_socks, 1, __ATOMIC_RELEASE);
+                        }
                         int zero = 0;
                         if (!setsockopt(r.fd, SOL_SOCKET, SO_PEEK_OFF, &zero, sizeof zero)) {
-                            {
-                                tt::ScopedLock pl(udp_peek_m);
-                                if (udp_peek_map.emplace(r.s, udp_peek_ent{ false, saw_empty, 0 }).second)
-                                    __atomic_add_fetch(&tt_ws2_udp_peek_socks, 1, __ATOMIC_RELEASE);
-                            }
                             tracked = true;
                             dirty = false;
                             maybe_empty = saw_empty;
                         } else {
+                            if (inserted) {
+                                tt::ScopedLock pl(udp_peek_m);
+                                if (udp_peek_map.erase(r.s)) __atomic_sub_fetch(&tt_ws2_udp_peek_socks, 1, __ATOMIC_RELEASE);
+                            }
                             n = k ? (int)k : 1;
                         }
                     }

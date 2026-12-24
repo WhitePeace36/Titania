@@ -1077,16 +1077,17 @@ struct OverlappedEntry_ {
 constexpr uint32_t SN_IN = 0x01, SN_OUT = 0x02, SN_HANGUP = 0x04, SN_ERR = 0x40, SN_REMOVE = 0x80;
 constexpr uint8_t SN_ONESHOT = 0x01, SN_PERSISTENT = 0x02, SN_LEVEL = 0x04, SN_EDGE = 0x08;
 
-struct psn_extra {
-    tt_sock *s = nullptr;
+struct sock_notify_ext : sock_notify {
     bool edge_in_high = false;
     bool edge_out_high = false;
     bool edge_hup_sent = false;
     bool err_sent = false;
     bool level_queued = false;
+    uint32_t queued_ev = 0;
 };
+inline sock_notify_ext *psn_ext(sock_notify *n) { return static_cast<sock_notify_ext *>(n); }
+
 pthread_mutex_t g_psn_mu = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_map<const sock_notify *, psn_extra> g_psn_ex;
 std::unordered_map<tt_object *, std::vector<tt_sock *>> g_psn_level;
 
 void psn_level_add(tt_object *port, tt_sock *s)
@@ -1102,24 +1103,25 @@ void psn_level_del(tt_object *port, tt_sock *s)
     v.erase(std::remove(v.begin(), v.end(), s), v.end());
     if (v.empty()) g_psn_level.erase(it);
 }
-void psn_drop_extra(const sock_notify *n, tt_sock *s)
+void psn_disarm_locked(sock_notify *n, int fd)
 {
-    tt::ScopedLock pl(g_psn_mu);
-    if (n->port) psn_level_del(n->port, s);
-    g_psn_ex.erase(n);
+    if (n->in_nt_epoll && fd >= 0) {
+        epoll_event e = {};
+        epoll_ctl(nt_fd, EPOLL_CTL_DEL, fd, &e);
+        n->in_nt_epoll = false;
+    }
 }
 } // namespace
 
 /* Registrations are packets the reactor posts to the port (nt_fd: one epoll entry per registered socket),
- * so the wait is the port's: PostQueuedCompletionStatus wakes it. Level registrations use EPOLLONESHOT
- * (re-evaluated on dequeue when persistent); edge registrations use EPOLLET and track empty-buffer /
- * already-writable transitions to match Win11 26100 (sweep373, sweep382). */
+ * so the wait is the port's: PostQueuedCompletionStatus wakes it. All enabled registrations stay armed with
+ * plain EPOLLET (never EPOLLONESHOT, so non-delivering wakeups never permanently disarm the fd and concurrent
+ * waiters/GQCS are never starved); ONESHOT disarms explicitly on fire. Persistent level registrations also
+ * re-evaluate on ProcessSocketNotifications entry if unread bytes remain (Win11 26100 sweep373, sweep382). */
 static uint32_t notify_events(const sock_notify *n)
 {
-    uint32_t ev = (n->filter & SN_IN ? (uint32_t)EPOLLIN : 0u) | (n->filter & SN_OUT ? (uint32_t)EPOLLOUT : 0u) |
-                  (n->filter & SN_HANGUP ? (uint32_t)EPOLLRDHUP : 0u) | (uint32_t)EPOLLET;
-    if ((n->trigger & SN_ONESHOT) || (n->trigger & SN_LEVEL)) ev |= (uint32_t)EPOLLONESHOT;
-    return ev;
+    return (n->filter & SN_IN ? (uint32_t)EPOLLIN : 0u) | (n->filter & SN_OUT ? (uint32_t)EPOLLOUT : 0u) |
+           (n->filter & SN_HANGUP ? (uint32_t)EPOLLRDHUP : 0u) | (uint32_t)EPOLLET;
 }
 /* s->m held: evaluate Win11 ProcessSocketNotifications event mask from live kernel state + epoll bits */
 static uint32_t notify_eval_locked(tt_sock *s, int fd, sock_notify *n, uint32_t ep_ev, bool from_epoll)
@@ -1140,15 +1142,12 @@ static uint32_t notify_eval_locked(tt_sock *s, int fd, sock_notify *n, uint32_t 
     pollfd pf = { fd, (short)(POLLIN | POLLOUT | POLLRDHUP), 0 };
     if (poll(&pf, 1, 0) > 0) pe |= pf.revents;
 
+    sock_notify_ext *ex = psn_ext(n);
     bool is_err = (pe & POLLERR) != 0 || __atomic_load_n(&s->reset_err, __ATOMIC_ACQUIRE) != 0;
     if (is_err) {
         if (n->trigger & SN_EDGE) {
-            tt::ScopedLock pl(g_psn_mu);
-            auto it = g_psn_ex.find(n);
-            if (it != g_psn_ex.end()) {
-                if (it->second.err_sent) return 0;
-                it->second.err_sent = true;
-            }
+            if (ex->err_sent) return 0;
+            ex->err_sent = true;
         }
         return SN_ERR;   /* Win11 sweep382: reset reports 0x40 alone */
     }
@@ -1166,46 +1165,39 @@ static uint32_t notify_eval_locked(tt_sock *s, int fd, sock_notify *n, uint32_t 
 
     uint32_t ev = 0;
     if (n->trigger & SN_LEVEL) {
-        if ((n->filter & SN_IN) && (has_data || peer_hup)) ev |= SN_IN;
+        /* Win11 26100 (p52_sweep382:61,63): EVENT_IN requires unread bytes (peer FIN alone is HANGUP, not IN) */
+        if ((n->filter & SN_IN) && has_data) ev |= SN_IN;
         if ((n->filter & SN_OUT) && writable) ev |= SN_OUT;
         if ((n->filter & SN_HANGUP) && peer_hup) ev |= SN_HANGUP;
         return ev;
     }
     /* EDGE: only on transition from empty/unready (sweep373/382) */
-    tt::ScopedLock pl(g_psn_mu);
-    auto it = g_psn_ex.find(n);
-    if (it == g_psn_ex.end()) return 0;
-    psn_extra &ex = it->second;
     if (n->filter & SN_IN) {
-        if (has_data && !ex.edge_in_high) { ev |= SN_IN; ex.edge_in_high = true; }
-        else if (!has_data) ex.edge_in_high = false;
+        if (has_data && !ex->edge_in_high) { ev |= SN_IN; ex->edge_in_high = true; }
+        else if (!has_data) ex->edge_in_high = false;
     }
     if (n->filter & SN_OUT) {
-        if (writable && !ex.edge_out_high) { ev |= SN_OUT; ex.edge_out_high = true; }
-        else if (!writable) ex.edge_out_high = false;
+        if (writable && !ex->edge_out_high) { ev |= SN_OUT; ex->edge_out_high = true; }
+        else if (!writable) ex->edge_out_high = false;
     }
-    if ((n->filter & SN_HANGUP) && peer_hup && !ex.edge_hup_sent) { ev |= SN_HANGUP; ex.edge_hup_sent = true; }
+    if ((n->filter & SN_HANGUP) && peer_hup && !ex->edge_hup_sent) { ev |= SN_HANGUP; ex->edge_hup_sent = true; }
     return ev;
 }
-void tt_ws2_notify_on_recv(tt_sock *s, int fd)
+void tt_ws2_notify_on_recv(tt_sock *s, int fd, bool locked)
 {
     int avail = 0;
     if (fd < 0 || ioctl(fd, FIONREAD, &avail) || avail > 0) return;
-    tt::ScopedLock l(s->m);
+    if (!locked) pthread_mutex_lock(&s->m);
     sock_notify *n = s->notify;
-    if (!n || !(n->trigger & SN_EDGE)) return;
-    tt::ScopedLock pl(g_psn_mu);
-    auto it = g_psn_ex.find(n);
-    if (it != g_psn_ex.end()) it->second.edge_in_high = false;
+    if (n && (n->trigger & SN_EDGE)) psn_ext(n)->edge_in_high = false;
+    if (!locked) pthread_mutex_unlock(&s->m);
 }
-void tt_ws2_notify_on_eagain_send(tt_sock *s)
+void tt_ws2_notify_on_eagain_send(tt_sock *s, bool locked)
 {
-    tt::ScopedLock l(s->m);
+    if (!locked) pthread_mutex_lock(&s->m);
     sock_notify *n = s->notify;
-    if (!n || !(n->trigger & SN_EDGE)) return;
-    tt::ScopedLock pl(g_psn_mu);
-    auto it = g_psn_ex.find(n);
-    if (it != g_psn_ex.end()) it->second.edge_out_high = false;
+    if (n && (n->trigger & SN_EDGE)) psn_ext(n)->edge_out_high = false;
+    if (!locked) pthread_mutex_unlock(&s->m);
 }
 /* s->m held: put the enabled registration on fd in nt_fd; 0 or the host error */
 int tt_ws2::notify_arm_locked(tt_sock *s, int fd)
@@ -1222,11 +1214,7 @@ int tt_ws2::notify_arm_locked(tt_sock *s, int fd)
 /* s->m held: the socket changed its fd (TF_REUSE_SOCKET, AcceptEx) */
 void tt_ws2::notify_refd_locked(tt_sock *s, int old_fd, int new_fd)
 {
-    if (s->notify->in_nt_epoll) {
-        epoll_event e = {};
-        epoll_ctl(nt_fd, EPOLL_CTL_DEL, old_fd, &e);
-        s->notify->in_nt_epoll = false;
-    }
+    psn_disarm_locked(s->notify, old_fd);
     if (s->notify->enabled) notify_arm_locked(s, new_fd);
 }
 /* s->m held: the registration leaves the socket; notify_removed or tt_ws2_notify_closed after unlocking */
@@ -1234,12 +1222,8 @@ sock_notify *tt_ws2::notify_take_locked(tt_sock *s, int fd)
 {
     sock_notify *n = s->notify;
     if (!n) return nullptr;
-    if (n->in_nt_epoll && fd >= 0) {
-        epoll_event e = {};
-        epoll_ctl(nt_fd, EPOLL_CTL_DEL, fd, &e);
-        n->in_nt_epoll = false;
-    }
-    psn_drop_extra(n, s);
+    psn_disarm_locked(n, fd);
+    if (n->port) { tt::ScopedLock pl(g_psn_mu); psn_level_del(n->port, s); }
     s->notify = nullptr;
     return n;
 }
@@ -1247,7 +1231,7 @@ sock_notify *tt_ws2::notify_take_locked(tt_sock *s, int fd)
 void tt_ws2_notify_closed(tt_sock *s, sock_notify *n)
 {
     if (n->port) tt_object_release(n->port);
-    delete n;
+    delete psn_ext(n);
     defer_release(s->o);
 }
 /* no lock: explicit REMOVE's last notification, then its references go */
@@ -1268,19 +1252,21 @@ void tt_ws2::notify_drain()
         tt_object *port = nullptr; ULONG_PTR key = 0;
         pthread_mutex_lock(&s->m);
         if (sock_notify *n = s->notify; n && n->enabled && !s->closed) {
+            sock_notify_ext *ex = psn_ext(n);
             int fd = s->o->u.file.fd;
-            ev = notify_eval_locked(s, fd, n, e, true);
-            if (ev) {
-                port = n->port; key = n->key;
-                __atomic_add_fetch(&port->refs, 1, __ATOMIC_ACQ_REL);
-                if (n->trigger & SN_ONESHOT) n->enabled = false;
-                else if (n->trigger & SN_LEVEL) {
-                    tt::ScopedLock pl(g_psn_mu);
-                    auto it = g_psn_ex.find(n);
-                    if (it != g_psn_ex.end()) it->second.level_queued = true;
+            if (!((n->trigger & SN_LEVEL) && (n->trigger & SN_PERSISTENT) && ex->level_queued)) {
+                ev = notify_eval_locked(s, fd, n, e, true);
+                if (ev) {
+                    port = n->port; key = n->key;
+                    __atomic_add_fetch(&port->refs, 1, __ATOMIC_ACQ_REL);
+                    if (n->trigger & SN_ONESHOT) {
+                        n->enabled = false;
+                        psn_disarm_locked(n, fd);
+                    } else if (n->trigger & SN_LEVEL) {
+                        ex->level_queued = true;
+                        ex->queued_ev = ev;
+                    }
                 }
-            } else if ((n->trigger & SN_LEVEL) && !(n->trigger & SN_ONESHOT) && (s->type != SOCK_STREAM || s->state != ST_FRESH)) {
-                notify_arm_locked(s, fd);
             }
         }
         pthread_mutex_unlock(&s->m);
@@ -1314,7 +1300,7 @@ static DWORD notify_register(tt_object *port, SockNotifyReg_ &r)
     sock_notify *n = s->notify;
     if (s->closed || fd < 0) res = WSAENOTSOCK;
     else if (r.operation == 0x01u) {
-        if (!n && (n = new (std::nothrow) sock_notify{}) != nullptr) { __atomic_add_fetch(&s->o->refs, 1, __ATOMIC_ACQ_REL); s->notify = n; }
+        if (!n && (n = new (std::nothrow) sock_notify_ext{}) != nullptr) { __atomic_add_fetch(&s->o->refs, 1, __ATOMIC_ACQ_REL); s->notify = n; }
         if (!n) res = ERROR_NOT_ENOUGH_MEMORY;
         else {
             if (n->port != port) {
@@ -1324,19 +1310,20 @@ static DWORD notify_register(tt_object *port, SockNotifyReg_ &r)
                 __atomic_add_fetch(&port->refs, 1, __ATOMIC_ACQ_REL);
             }
             n->key = (ULONG_PTR)r.completion_key; n->filter = r.event_filter; n->trigger = r.trigger_flags; n->enabled = true;
-            psn_extra ex{}; ex.s = s;
+            sock_notify_ext *ex = psn_ext(n);
+            ex->edge_in_high = ex->edge_out_high = ex->edge_hup_sent = ex->err_sent = ex->level_queued = false;
+            ex->queued_ev = 0;
             if (n->trigger & SN_EDGE) {
                 /* Edge never reports state that is already present at ENABLE time (sweep373/382) */
                 pollfd pf = { fd, (short)(POLLIN | POLLOUT | POLLRDHUP), 0 };
                 short pe = (poll(&pf, 1, 0) > 0) ? pf.revents : 0;
                 int avail = 0;
-                ex.edge_in_high = (pe & POLLIN) && (s->type != SOCK_STREAM || (!ioctl(fd, FIONREAD, &avail) && avail > 0));
-                ex.edge_out_high = (pe & POLLOUT) != 0 && !__atomic_load_n(&s->wr_shut, __ATOMIC_ACQUIRE);
-                ex.edge_hup_sent = (pe & (POLLRDHUP | POLLHUP)) != 0;
+                ex->edge_in_high = (pe & POLLIN) && (s->type != SOCK_STREAM || (!ioctl(fd, FIONREAD, &avail) && avail > 0));
+                ex->edge_out_high = (pe & POLLOUT) != 0 && !__atomic_load_n(&s->wr_shut, __ATOMIC_ACQUIRE);
+                ex->edge_hup_sent = (pe & (POLLRDHUP | POLLHUP)) != 0;
             }
             {
                 tt::ScopedLock pl(g_psn_mu);
-                g_psn_ex[n] = ex;
                 if ((n->trigger & SN_LEVEL) && (n->trigger & SN_PERSISTENT)) psn_level_add(port, s);
                 else psn_level_del(port, s);
             }
@@ -1345,14 +1332,13 @@ static DWORD notify_register(tt_object *port, SockNotifyReg_ &r)
                 if (imm_ev) {
                     imm_port = port; imm_key = n->key;
                     __atomic_add_fetch(&imm_port->refs, 1, __ATOMIC_ACQ_REL);
-                    if (n->trigger & SN_ONESHOT) n->enabled = false;
-                    else {
-                        tt::ScopedLock pl(g_psn_mu);
-                        g_psn_ex[n].level_queued = true;
-                    }
-                    if (n->in_nt_epoll) {
-                        epoll_event e = {}; e.data.ptr = s; e.events = EPOLLONESHOT;
-                        epoll_ctl(nt_fd, EPOLL_CTL_MOD, fd, &e);
+                    if (n->trigger & SN_ONESHOT) {
+                        n->enabled = false;
+                        psn_disarm_locked(n, fd);
+                    } else {
+                        ex->level_queued = true;
+                        ex->queued_ev = imm_ev;
+                        notify_arm_locked(s, fd);   /* keep armed in nt_fd so concurrent waiters / GQCS wake on future edges */
                     }
                 } else if (int err = notify_arm_locked(s, fd)) {
                     n->enabled = false; res = (DWORD)errno_to_wsa(err);
@@ -1371,11 +1357,9 @@ static DWORD notify_register(tt_object *port, SockNotifyReg_ &r)
     } else if (n && n->port == port) {
         if (n->enabled) {
             n->enabled = false;
+            psn_ext(n)->level_queued = false;
             { tt::ScopedLock pl(g_psn_mu); psn_level_del(port, s); }
-            if (n->in_nt_epoll) {
-                epoll_event e = {}; e.data.ptr = s; e.events = EPOLLONESHOT;
-                epoll_ctl(nt_fd, EPOLL_CTL_MOD, fd, &e);
-            }
+            psn_disarm_locked(n, fd);
         }
     }
     pthread_mutex_unlock(&s->m);
@@ -1399,18 +1383,14 @@ static void psn_level_pump(tt_object *port)
         pthread_mutex_lock(&s->m);
         sock_notify *n = s->notify;
         if (n && n->enabled && n->port == port && !s->closed && (n->trigger & SN_LEVEL) && (n->trigger & SN_PERSISTENT)) {
-            bool queued = false;
-            { tt::ScopedLock pl(g_psn_mu); auto it = g_psn_ex.find(n); if (it != g_psn_ex.end()) queued = it->second.level_queued; }
-            if (!queued) {
+            sock_notify_ext *ex = psn_ext(n);
+            if (!ex->level_queued) {
                 int fd = s->o->u.file.fd;
                 ev = notify_eval_locked(s, fd, n, 0, false);
                 if (ev) {
                     key = n->key;
-                    tt::ScopedLock pl(g_psn_mu);
-                    auto it = g_psn_ex.find(n);
-                    if (it != g_psn_ex.end()) it->second.level_queued = true;
-                } else {
-                    notify_arm_locked(s, fd);
+                    ex->level_queued = true;
+                    ex->queued_ev = ev;
                 }
             }
         }
@@ -1429,16 +1409,24 @@ static void psn_level_dequeued(tt_object *port, const OverlappedEntry_ *entries,
         socks = it->second;
         for (tt_sock *s : socks) __atomic_add_fetch(&s->o->refs, 1, __ATOMIC_ACQ_REL);
     }
+    uint8_t used_s[64];
+    std::vector<uint8_t> used_h;
+    uint8_t *used = removed <= 64 ? used_s : (used_h.assign(removed, 0), used_h.data());
+    if (removed <= 64) memset(used_s, 0, removed);
     for (tt_sock *s : socks) {
         pthread_mutex_lock(&s->m);
         sock_notify *n = s->notify;
         if (n && n->enabled && n->port == port && !s->closed) {
-            for (ULONG i = 0; i < removed; i++) {
-                if (entries[i].overlapped == nullptr && entries[i].completion_key == n->key) {
-                    tt::ScopedLock pl(g_psn_mu);
-                    auto it = g_psn_ex.find(n);
-                    if (it != g_psn_ex.end()) it->second.level_queued = false;
-                    break;
+            sock_notify_ext *ex = psn_ext(n);
+            if (ex->level_queued) {
+                for (ULONG i = 0; i < removed; i++) {
+                    if (!used[i] && entries[i].overlapped == nullptr && entries[i].completion_key == n->key &&
+                        entries[i].bytes_transferred == ex->queued_ev) {
+                        used[i] = 1;
+                        ex->level_queued = false;
+                        ex->queued_ev = 0;
+                        break;
+                    }
                 }
             }
         }

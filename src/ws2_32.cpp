@@ -256,8 +256,8 @@ extern bool tt_ws2_udp_peek_tracked(const tt_sock *s);
 extern void tt_ws2_udp_peek_before_msgpeek(tt_sock *s, int fd);
 extern void tt_ws2_udp_peek_after_recv(tt_sock *s, ssize_t n, bool trunc);
 extern void tt_ws2_udp_peek_drop(tt_sock *s, int fd, bool reset_opt);
-extern void tt_ws2_notify_on_recv(tt_sock *s, int fd);   /* ws2_32_ext.cpp */
-extern void tt_ws2_notify_on_eagain_send(tt_sock *s);    /* ws2_32_ext.cpp */
+extern void tt_ws2_notify_on_recv(tt_sock *s, int fd, bool locked);   /* ws2_32_ext.cpp */
+extern void tt_ws2_notify_on_eagain_send(tt_sock *s, bool locked);    /* ws2_32_ext.cpp */
 
 static __attribute__((noinline, cold)) ssize_t recv_bad_buffer(tt_sock *s, int fd, msghdr *m, int flags, bool at_once, bool locked)
 {
@@ -323,7 +323,7 @@ static inline __attribute__((always_inline)) ssize_t recv_user(tt_sock *s, int f
 /* A queued receive whose pages lost their rights or were freed meanwhile. Windows locked them when the call began: the data comes with
  * success and stands there when the program gives the rights back (run20 sweep321 q1440.recv.waiting.*). What cannot be put there
  * stays in the socket (EFAULT). */
-static __attribute__((noinline, cold)) ssize_t recv_lost_pages(int fd, msghdr *m, int flags)
+static __attribute__((noinline, cold)) ssize_t recv_lost_pages(tt_sock *s, int fd, msghdr *m, int flags)
 {
     int waits = 0;
     size_t total = iov_total(m);
@@ -331,6 +331,8 @@ static __attribute__((noinline, cold)) ssize_t recv_lost_pages(int fd, msghdr *m
     total = std::min(total, std::max((size_t)waits, (size_t)1));
     std::unique_ptr<char, void (*)(void *)> own((char *)malloc(total), free);
     if (!own) { errno = EFAULT; return -1; }
+    bool udp_pk = (s->type == SOCK_DGRAM && __atomic_load_n(&tt_ws2_udp_peek_socks, __ATOMIC_ACQUIRE) != 0);
+    if (udp_pk) tt_ws2_udp_peek_before_msgpeek(s, fd);
     iovec v = { own.get(), total };
     msghdr peek = {};
     peek.msg_iov = &v; peek.msg_iovlen = 1;
@@ -359,6 +361,7 @@ static __attribute__((noinline, cold)) ssize_t recv_lost_pages(int fd, msghdr *m
     v = { own.get(), (size_t)std::max(n, (ssize_t)1) };
     take.msg_iov = &v; take.msg_iovlen = 1;
     do n = recvmsg(fd, &take, flags); while (n < 0 && errno == EINTR);
+    if (udp_pk && n >= 0) tt_ws2_udp_peek_after_recv(s, n, (take.msg_flags & MSG_TRUNC) != 0);
     m->msg_namelen = take.msg_namelen; m->msg_controllen = take.msg_controllen; m->msg_flags = take.msg_flags;
     return n;
 }
@@ -1882,7 +1885,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st, bool at_once = false)
             ssize_t ob = take_oob_locked(s, op->iov_data(), op->iov_size(), (op->flags & MSG_PEEK) != 0);
             if (ob == -2) { *st = 0xC0000005u; return 1; }
             if (ob >= 0) {
-                if (s->notify && !(op->flags & MSG_PEEK) && s->type == SOCK_STREAM) tt_ws2_notify_on_recv(s, fd);
+                if (s->notify && !(op->flags & MSG_PEEK) && s->type == SOCK_STREAM) tt_ws2_notify_on_recv(s, fd, true);
         reenable_locked(s, WS_FD_READ | WS_FD_OOB, !(op->flags & MSG_PEEK), false);
                 op->done = (size_t)ob;
                 if (op->msg) tt_poke(&op->msg->dwFlags, (ULONG)0);
@@ -1893,7 +1896,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st, bool at_once = false)
             ssize_t ob = take_oob_locked(s, op->iov_data(), op->iov_size(), (op->flags & MSG_PEEK) != 0);
             if (ob == -2) { *st = 0xC0000005u; return 1; }
             if (ob >= 0) {
-                if (s->notify && !(op->flags & MSG_PEEK) && s->type == SOCK_STREAM) tt_ws2_notify_on_recv(s, fd);
+                if (s->notify && !(op->flags & MSG_PEEK) && s->type == SOCK_STREAM) tt_ws2_notify_on_recv(s, fd, true);
         reenable_locked(s, WS_FD_READ | WS_FD_OOB, !(op->flags & MSG_PEEK), false);
                 op->done = (size_t)ob;
                 if (op->msg) tt_poke(&op->msg->dwFlags, (ULONG)0);
@@ -1917,6 +1920,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st, bool at_once = false)
                     complete_connecting_locked(s);
                     op->done += (size_t)r;
                     if (op->done >= op->total) {
+                        if (s->notify) tt_ws2_notify_on_recv(s, fd, true);
                         reenable_locked(s, WS_FD_READ | WS_FD_OOB, true, false);
                         *st = 0;
                         return 1;
@@ -1963,7 +1967,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st, bool at_once = false)
         for (;;) {
             r = recv_user(s, fd, &m, (op->flags & ~MSG_WAITALL) | MSG_DONTWAIT, at_once && !(op->flags & MSG_WAITALL), true);
             if (__builtin_expect(r < 0 && errno == EFAULT, 0) && !at_once && !(op->flags & (MSG_PEEK | MSG_WAITALL | MSG_OOB)))
-                r = recv_lost_pages(fd, &m, op->flags | MSG_DONTWAIT);
+                r = recv_lost_pages(s, fd, &m, op->flags | MSG_DONTWAIT);
             if (r >= 0) break;
             int u = udp_icmp_recv(s, fd, errno);
             if (u == 1) errno = ECONNRESET;
@@ -1983,7 +1987,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st, bool at_once = false)
             *st = recv_status(s, e);
             return 1;
         }
-        if (s->notify && !(op->flags & MSG_PEEK) && s->type == SOCK_STREAM) tt_ws2_notify_on_recv(s, fd);
+        if (s->notify && !(op->flags & MSG_PEEK) && s->type == SOCK_STREAM) tt_ws2_notify_on_recv(s, fd, true);
         reenable_locked(s, WS_FD_READ | WS_FD_OOB, !(op->flags & MSG_PEEK), false);
         complete_connecting_locked(s);
         op->done = (size_t)r;
@@ -2539,7 +2543,8 @@ int tt_ws2::submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
         s->wq.push_back(op);
         op_mark_busy(op);
         __atomic_store_n(&s->wq_len, (uint32_t)s->wq.size(), __ATOMIC_RELEASE);
-        reenable_locked(s, WS_FD_WRITE, true, false);
+        if (__builtin_expect(s->notify != nullptr, 0)) tt_ws2_notify_on_eagain_send(s, true);
+    reenable_locked(s, WS_FD_WRITE, true, false);
         return queued_unlock(s);
     }
     pthread_mutex_lock(&s->m);
@@ -2599,6 +2604,7 @@ int tt_ws2::submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
     s->wq.push_back(op);
     op_mark_busy(op);
     __atomic_store_n(&s->wq_len, (uint32_t)s->wq.size(), __ATOMIC_RELEASE);
+    if (__builtin_expect(s->notify != nullptr, 0)) tt_ws2_notify_on_eagain_send(s, true);
     reenable_locked(s, WS_FD_WRITE, true, false);
     int qrc = queued_unlock(s);
     if (!afd_done.empty()) afd_finish(afd_done);
@@ -2754,6 +2760,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
                     return SOCKET_ERROR;
                 }
                 if (ob >= 0) {
+                    if (__builtin_expect(s->notify != nullptr, 0) && !(flags & MSG_PEEK)) tt_ws2_notify_on_recv(s, fd, true);
                     if (msg) tt_poke(&msg->dwFlags, (ULONG)0);
                     reenable_locked(s, WS_FD_READ | WS_FD_OOB, !(flags & MSG_PEEK), true);
                     pthread_mutex_unlock(&s->m);
@@ -2794,6 +2801,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
                             return SOCKET_ERROR;
                         }
                     }
+                    if (__builtin_expect(s->notify != nullptr, 0)) tt_ws2_notify_on_recv(s, fd, true);
                     reenable_locked(s, WS_FD_READ | WS_FD_OOB, true, true);
                     pthread_mutex_unlock(&s->m);
                     if (!afd_done.empty()) afd_finish(afd_done);
@@ -2860,6 +2868,8 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
                     ctrunc = (wf & WMSG_CTRUNC) != 0;
                 }
                 DWORD st = (trunc || ctrunc) ? S_BUFFER_OVERFLOW : 0;
+                if (__builtin_expect(s->notify != nullptr, 0) && !(flags & MSG_PEEK) && s->type == SOCK_STREAM)
+                    tt_ws2_notify_on_recv(s, fd, true);
                 reenable_locked(s, WS_FD_READ | WS_FD_OOB, !(flags & MSG_PEEK), true);
                 pthread_mutex_unlock(&s->m);
                 if (!afd_done.empty()) afd_finish(afd_done);
@@ -3900,7 +3910,7 @@ ssize_t tt_ws2::do_recvmsg(sref &r, msghdr *m, int flags, bool alertable, bool f
     if (n > 0 && r.s->type == SOCK_STREAM && !(flags & MSG_PEEK))
         __atomic_store_n(&r.s->oob_consumed, (flags & MSG_OOB) != 0, __ATOMIC_RELEASE);
     bool consumed = (n >= 0 && !(flags & MSG_PEEK)) || (e == ECONNRESET && is_udp(r.s));
-    if (__builtin_expect(r.s->notify != nullptr, 0) && consumed && r.s->type == SOCK_STREAM) tt_ws2_notify_on_recv(r.s, r.fd);
+    if (__builtin_expect(r.s->notify != nullptr, 0) && consumed && r.s->type == SOCK_STREAM) tt_ws2_notify_on_recv(r.s, r.fd, false);
     if (n >= 0 || e == EAGAIN || (e == ECONNRESET && is_udp(r.s))) reenable(r.s, WS_FD_READ | WS_FD_OOB, consumed);
     errno = e;
     return n;
@@ -3959,7 +3969,7 @@ ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockad
                 if (r.s->nonblock) {
                     reenable_locked(r.s, WS_FD_WRITE, true, true);
                     pthread_mutex_unlock(&r.s->m);
-                    if (__builtin_expect(r.s->notify != nullptr, 0)) tt_ws2_notify_on_eagain_send(r.s);
+                    if (__builtin_expect(r.s->notify != nullptr, 0)) tt_ws2_notify_on_eagain_send(r.s, false);
                     errno = EAGAIN;
                     return -1;
                 }
@@ -3976,12 +3986,12 @@ ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockad
                     if (r.s->nonblock) {
                         reenable_locked(r.s, WS_FD_WRITE, true, true);
                         pthread_mutex_unlock(&r.s->m);
-                        if (__builtin_expect(r.s->notify != nullptr, 0)) tt_ws2_notify_on_eagain_send(r.s);
+                        if (__builtin_expect(r.s->notify != nullptr, 0)) tt_ws2_notify_on_eagain_send(r.s, false);
                         errno = EAGAIN;
                         return -1;
                     }
                     pthread_mutex_unlock(&r.s->m);
-                    if (__builtin_expect(r.s->notify != nullptr, 0)) tt_ws2_notify_on_eagain_send(r.s);
+                    if (__builtin_expect(r.s->notify != nullptr, 0)) tt_ws2_notify_on_eagain_send(r.s, false);
                     if (!wait_fd(r, POLLOUT, r.s->snd_ms, alertable)) { if (sent) return (ssize_t)sent; return -1; }
                     continue;
                 }

@@ -22,6 +22,7 @@ unsigned tt_tls_get_trust_ders(std::vector<std::string> &roots, std::vector<std:
 #include <poll.h>
 #include <netinet/tcp.h>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <time.h>
@@ -903,17 +904,33 @@ struct HostSlots {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
     std::unordered_map<std::string, DWORD> active;
-    bool acquire(const std::string &origin, DWORD limit, tt_http_req *r)
+    /* returns 1: acquired, 0: cancelled, -1: timed out */
+    int acquire(const std::string &origin, DWORD limit, tt_http_req *r, long wait_ms)
     {
+        timespec dl{};
+        bool bounded = wait_ms > 0;
+        if (bounded) {
+            clock_gettime(CLOCK_MONOTONIC, &dl);
+            dl.tv_sec += wait_ms / 1000;
+            dl.tv_nsec += (wait_ms % 1000) * 1000000L;
+            if (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
+        }
         pthread_mutex_lock(&mu);
         for (;;) {
             pthread_mutex_lock(&r->mu);
             bool c = r->cancel;
             pthread_mutex_unlock(&r->mu);
-            if (c) { pthread_mutex_unlock(&mu); return false; }
+            if (c) { pthread_mutex_unlock(&mu); return 0; }
             DWORD &cnt = active[origin];
-            if (cnt < limit) { cnt++; pthread_mutex_unlock(&mu); return true; }
-            pthread_cond_wait(&cv, &mu);
+            if (cnt < limit) { cnt++; pthread_mutex_unlock(&mu); return 1; }
+            int wr = bounded ? pthread_cond_clockwait(&cv, &mu, CLOCK_MONOTONIC, &dl) : pthread_cond_wait(&cv, &mu);
+            if (wr == ETIMEDOUT) {
+                pthread_mutex_unlock(&mu);
+                pthread_mutex_lock(&r->mu);
+                r->timed_out = true;
+                pthread_mutex_unlock(&r->mu);
+                return -1;
+            }
         }
     }
     void release(const std::string &origin)
@@ -1092,6 +1109,9 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
             cu.easy_setopt(x->h, CURLOPT_REQUEST_TARGET, nullptr);
             if (r->status == 303)
                 cu.easy_setopt(x->h, CURLOPT_CUSTOMREQUEST, nullptr);
+            /* Reset DNS/start timer so a redirect to a new host enforces resolve_ms fresh */
+            __atomic_store_n(&x->resolved, false, __ATOMIC_RELEASE);
+            x->start_ms = now_ms();
         } else if (!interim) {
             bool is_chunked = false, is_encoded = false;
             for (const auto &h : r->resp) {
@@ -1104,6 +1124,7 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
             char *eff = nullptr;
             cu.easy_getinfo(((xfer *)u)->h, CURLINFO_EFFECTIVE_URL, &eff);
             if (eff) r->effective_url = eff;   /* after redirects: the URL this response came from */
+            r->last_data_ms = now_ms();
             if (auth_wait) r->auth_wait = true;
             else { r->headers_done = true; r->sent = true; pthread_cond_broadcast(&r->cv); }
         }
@@ -1239,15 +1260,24 @@ bool check_timeouts(xfer *x, uint64_t now, curl_off_t ultotal = 0, curl_off_t ul
     }
     long sm = (r->send_ms > 0 && r->data_send_ms > 0) ? std::min(r->send_ms, r->data_send_ms)
             : (r->data_send_ms > 0 ? r->data_send_ms : r->send_ms);
-    bool uploading = x->full_in_mem && r->sent && !r->headers_done &&
-        ((ultotal > 0 && ulnow < ultotal) || (r->upload_total > 0 && x->last_ul < (curl_off_t)r->upload_total));
+    bool uploading = x->full_in_mem && r->sent && !r->headers_done && r->upload_total > 0;
     if (sm > 0 && uploading && x->ul_ms && now - x->ul_chk_ms >= 50) {
         x->ul_chk_ms = now;
-        tcp_info ti{};
-        if (tcp_state(x, ti)) {
-            if (ti.tcpi_bytes_acked != x->acked) { x->acked = ti.tcpi_bytes_acked; x->ul_ms = now; r->last_data_ms = now; }
-            else if (now - x->ul_ms > (uint64_t)sm) { r->timed_out = true; return true; }
-        } else if (now - x->ul_ms > (uint64_t)sm) { r->timed_out = true; return true; }
+        bool still_sending = (ultotal > 0 && ulnow < ultotal) || x->last_ul < (curl_off_t)r->upload_total;
+        if (!still_sending) {
+            int outq = 0;
+            curl_socket_t sfd = CURL_SOCKET_BAD;
+            if (cu.easy_getinfo(x->h, CURLINFO_ACTIVESOCKET, &sfd) == CURLE_OK && sfd != CURL_SOCKET_BAD &&
+                !ioctl((int)sfd, TIOCOUTQ, &outq) && outq > 0)
+                still_sending = true;
+        }
+        if (still_sending) {
+            tcp_info ti{};
+            if (tcp_state(x, ti)) {
+                if (ti.tcpi_bytes_acked != x->acked) { x->acked = ti.tcpi_bytes_acked; x->ul_ms = now; r->last_data_ms = now; }
+                else if (now - x->ul_ms > (uint64_t)sm) { r->timed_out = true; return true; }
+            } else if (now - x->ul_ms > (uint64_t)sm) { r->timed_out = true; return true; }
+        }
     }
     long rm = (r->headers_done && r->data_recv_ms > 0)
             ? (r->recv_ms > 0 ? std::min(r->recv_ms, r->data_recv_ms) : r->data_recv_ms)
@@ -1530,7 +1560,12 @@ CURLcode perform(tt_http_req *r, CURL *h, tt_http_share_box *b, xfer *x)
     size_t sch = r->url.find("://");
     std::string origin = r->url.substr(0, sch == std::string::npos ? sch : r->url.find_first_of("/?#", sch + 3));
     bool slotted = r->max_conns > 0 && !origin.empty();
-    if (slotted && !host_slots().acquire(origin, r->max_conns, r)) return CURLE_ABORTED_BY_CALLBACK;
+    if (slotted) {
+        long wait_ms = (r->connect_ms > 0 && r->total_ms > 0) ? std::min(r->connect_ms, r->total_ms)
+                     : (r->connect_ms > 0 ? r->connect_ms : r->total_ms);
+        int aq = host_slots().acquire(origin, r->max_conns, r, wait_ms);
+        if (aq <= 0) return aq < 0 ? CURLE_OPERATION_TIMEDOUT : CURLE_ABORTED_BY_CALLBACK;
+    }
     x->start_ms = now_ms();
     CURLM *m = nullptr;
     if (cu.multi_init && !r->websocket) m = b ? box_take_multi(b, origin) : multi_new();

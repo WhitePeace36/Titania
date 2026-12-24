@@ -314,6 +314,87 @@ static void part_psn(void)
     /* REMOVE queues {0x80} */
     CHECK(psn_op(port, s, (void *)0x3333, 0, 4, 0, &res) == 0 && res == 0, "REMOVE s");
     CHECK(psn_deq(port, 500, &k, &ev, &got) == 0 && got == 1 && k == 0x3333 && ev == 0x80, "REMOVE -> {0x80} got %#lx", ev);
+
+    /* Review #1 (P0 self-deadlock): overlapped WSARecv draining to FIONREAD==0 on PSN-registered TCP socket must not deadlock */
+    {
+        SOCKET oc, os; tcp_pair(&oc, &os);
+        CHECK(psn_op(port, os, (void *)0x6601, 0x01, 1, 0x0A /* PERSISTENT|EDGE */, &res) == 0 && res == 0, "ov edge reg");
+        CHECK(send(oc, "wxyz", 4, 0) == 4, "ov send 4");
+        CHECK(psn_deq(port, 1000, &k, &ev, &got) == 0 && got == 1 && ev == 0x01, "ov first notify");
+        char ob[8] = { 0 }; WSABUF wb = { 4, ob }; DWORD gotb = 0, fl = 0;
+        WSAOVERLAPPED ov = { 0 }; ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        int rc = WSARecv(os, &wb, 1, &gotb, &fl, &ov, NULL);
+        if (rc == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING) {
+            CHECK(WaitForSingleObject(ov.hEvent, 2000) == WAIT_OBJECT_0 && WSAGetOverlappedResult(os, &ov, &gotb, FALSE, &fl), "ov WSARecv wait");
+            rc = 0;
+        }
+        CHECK(rc == 0 && gotb == 4 && !memcmp(ob, "wxyz", 4), "ov WSARecv rc=%d got=%lu", rc, gotb);
+        /* Buffer drained via inline overlapped WSARecv -> next send into empty buffer must re-notify */
+        CHECK(send(oc, "q", 1, 0) == 1, "ov send q");
+        CHECK(psn_deq(port, 1000, &k, &ev, &got) == 0 && got == 1 && k == 0x6601 && ev == 0x01, "ov re-notify after drain: ev=%#lx", ev);
+        CHECK(recv(os, ob, 1, 0) == 1 && ob[0] == 'q', "ov drain q");
+        /* Queued overlapped WSARecv (completed on reactor via attempt() with s->m held -> tests P0 self-deadlock) */
+        ResetEvent(ov.hEvent);
+        wb.len = 4; gotb = 0; fl = 0;
+        rc = WSARecv(os, &wb, 1, &gotb, &fl, &ov, NULL);
+        CHECK(rc == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING, "queued ov WSARecv pending rc=%d err=%d", rc, WSAGetLastError());
+        CHECK(send(oc, "1234", 4, 0) == 4, "queued ov send 1234");
+        CHECK(WaitForSingleObject(ov.hEvent, 2000) == WAIT_OBJECT_0 && WSAGetOverlappedResult(os, &ov, &gotb, FALSE, &fl) && gotb == 4 && !memcmp(ob, "1234", 4),
+              "queued ov WSARecv complete (no deadlock): got=%lu", gotb);
+        CloseHandle(ov.hEvent);
+        /* Drain any pending notify from the queued send, then verify fresh send still notifies */
+        psn_deq(port, 30, &k, &ev, &got);
+        CHECK(send(oc, "z", 1, 0) == 1, "queued ov send z");
+        CHECK(psn_deq(port, 1000, &k, &ev, &got) == 0 && got == 1 && k == 0x6601 && ev == 0x01, "queued ov re-notify: ev=%#lx", ev);
+        closesocket(oc); closesocket(os);
+    }
+
+    /* Review #2 (Win11 p52_sweep382:61,63): LEVEL|ONESHOT IN alone stays quiet on peer FIN with empty buffer */
+    {
+        SOCKET fc, fs; tcp_pair(&fc, &fs);
+        CHECK(psn_op(port, fs, (void *)0x6602, 0x01, 1, 0x05 /* ONESHOT|LEVEL */, &res) == 0 && res == 0, "level_oneshot IN reg");
+        shutdown(fc, SD_SEND);
+        CHECK(psn_deq(port, 80, &k, &ev, &got) == WAIT_TIMEOUT && got == 0, "level_oneshot IN quiet on peer FIN (ev=%#lx)", ev);
+        closesocket(fc); closesocket(fs);
+    }
+
+    /* Review #3a: EDGE|ONESHOT must NOT be permanently disarmed by a non-delivering wakeup (2nd unread byte) */
+    {
+        SOCKET ec, es; tcp_pair(&ec, &es);
+        CHECK(send(ec, "a", 1, 0) == 1, "eo send a");
+        Sleep(10);
+        CHECK(psn_op(port, es, (void *)0x6603, 0x01, 1, 0x09 /* ONESHOT|EDGE */, &res) == 0 && res == 0, "edge_oneshot reg");
+        CHECK(send(ec, "b", 1, 0) == 1, "eo send b while a unread");
+        CHECK(psn_deq(port, 60, &k, &ev, &got) == WAIT_TIMEOUT && got == 0, "eo quiet on 2nd unread byte");
+        CHECK(recv(es, b, 2, 0) == 2, "eo drain ab");
+        CHECK(send(ec, "c", 1, 0) == 1, "eo send c after drain");
+        CHECK(psn_deq(port, 1000, &k, &ev, &got) == 0 && got == 1 && k == 0x6603 && ev == 0x01, "eo still armed after non-delivering wakeup: ev=%#lx", ev);
+        closesocket(ec); closesocket(es);
+    }
+
+    /* Review #3b: two LEVEL|PERSISTENT sockets sharing NULL completion_key + GQCS wakeup after drain */
+    {
+        HANDLE p2 = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
+        SOCKET c1, s1, c2k, s2k; tcp_pair(&c1, &s1); tcp_pair(&c2k, &s2k);
+        CHECK(psn_op(p2, s1, NULL, 0x01, 1, 0x06, &res) == 0 && res == 0, "nullkey s1");
+        CHECK(psn_op(p2, s2k, NULL, 0x01, 1, 0x06, &res) == 0 && res == 0, "nullkey s2");
+        CHECK(send(c1, "1", 1, 0) == 1 && send(c2k, "2", 1, 0) == 1, "nullkey send both");
+        Sleep(20);
+        OVERLAPPED_ENTRY e1[1]; got = 0;
+        CHECK(g_psn(p2, 0, NULL, 500, 1, e1, &got) == 0 && got == 1 && e1[0].lpCompletionKey == 0 && e1[0].dwNumberOfBytesTransferred == 0x01, "nullkey deq 1");
+        CHECK(recv(s1, b, 1, 0) == 1 && recv(s2k, b, 1, 0) == 1, "nullkey drain both");
+        /* Second queued packet still present, then after draining both, no duplicate third packet */
+        got = 0;
+        CHECK(g_psn(p2, 0, NULL, 500, 1, e1, &got) == 0 && got == 1 && e1[0].dwNumberOfBytesTransferred == 0x01, "nullkey deq 2");
+        got = 0;
+        CHECK(g_psn(p2, 0, NULL, 60, 1, e1, &got) == WAIT_TIMEOUT && got == 0, "nullkey no extra dup packet (got=%u)", got);
+        /* Plain GetQueuedCompletionStatus must still wake when new data arrives on s1 */
+        CHECK(send(c1, "3", 1, 0) == 1, "nullkey send 3 for GQCS");
+        DWORD tr = 0; ULONG_PTR gkey = 99; LPOVERLAPPED gov = (LPOVERLAPPED)1;
+        CHECK(GetQueuedCompletionStatus(p2, &tr, &gkey, &gov, 1000) && gkey == 0 && gov == NULL && tr == 0x01, "GQCS wakes after level drain");
+        closesocket(c1); closesocket(s1); closesocket(c2k); closesocket(s2k);
+        CloseHandle(p2);
+    }
 #endif
     closesocket(c);
     closesocket(s);
@@ -404,6 +485,9 @@ static void part_send(void)
     CHECK(!WSAIoctl(rs, SIO_GET_EXTENSION_FUNCTION_POINTER, &g_cex, sizeof g_cex, &fn_cex, sizeof fn_cex, &cb, NULL, NULL) && fn_cex, "load ConnectEx");
     CHECK(!WSAIoctl(rs, SIO_GET_EXTENSION_FUNCTION_POINTER, &g_dex, sizeof g_dex, &fn_dex, sizeof fn_dex, &cb, NULL, NULL) && fn_dex, "load DisconnectEx");
     HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    close_arg ca[15];
+    HANDLE ths[15];
+    int nth = 0;
     for (int i = 0; i < 15 && fn_cex && fn_dex; i++) {
         OVERLAPPED ov = { 0 };
         ov.hEvent = ev;
@@ -424,12 +508,14 @@ static void part_send(void)
         CHECK(!getsockname(rs, (struct sockaddr *)&cur, &curl) && cur.sin_port == orig_port,
               "NETST-14 same local port iter %d: %u vs %u", i, ntohs(cur.sin_port), ntohs(orig_port));
         /* Close peer 20 ms later on a background thread while DisconnectEx(TF_REUSE_SOCKET) runs now */
-        close_arg ca = { acc, 20 };
-        HANDLE th = CreateThread(NULL, 0, delayed_close, &ca, 0, NULL);
+        ca[nth].s = acc; ca[nth].delay_ms = 20;
+        ths[nth] = CreateThread(NULL, 0, delayed_close, &ca[nth], 0, NULL);
+        nth++;
         CHECK(fn_dex(rs, NULL, TF_REUSE_SOCKET, 0), "NETST-14 DisconnectEx iter %d err=%d", i, WSAGetLastError());
-        /* Immediately loop to next ConnectEx while acc is still open for ~20 ms (wait for thread after ConnectEx on last iter) */
-        if (i == 14) { WaitForSingleObject(th, 2000); CloseHandle(th); }
-        else CloseHandle(th);
+    }
+    if (nth) {
+        WaitForMultipleObjects((DWORD)nth, ths, TRUE, 3000);
+        for (int i = 0; i < nth; i++) CloseHandle(ths[i]);
     }
     CloseHandle(ev);
     closesocket(rs);
@@ -618,6 +704,16 @@ static DWORD WINAPI http_conn_worker(void *p)
         const char *resp = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n";
         send(s, resp, (int)strlen(resp), 0);
         WaitForSingleObject(g_srv_stop, 8000);
+    } else if (strstr(hdr, " /stuck_med")) {
+        int rcv = 4096;
+        setsockopt(s, SOL_SOCKET, SO_RCVBUF, (char *)&rcv, sizeof rcv);
+        WaitForSingleObject(g_srv_stop, 8000);
+    } else if (strstr(hdr, " /hold_long")) {
+        InterlockedIncrement(&g_active_conns);
+        WaitForSingleObject(g_srv_stop, 800);
+        const char *resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        send(s, resp, (int)strlen(resp), 0);
+        InterlockedDecrement(&g_active_conns);
     } else if (strstr(hdr, " /hold")) {
         LONG cur = InterlockedIncrement(&g_active_conns);
         for (;;) {
@@ -641,13 +737,13 @@ static DWORD WINAPI http_srv_accept(void *p)
     return 0;
 }
 
-typedef struct { int port; int ok; } hold_arg;
+typedef struct { int port; int ok; const WCHAR *path; } hold_arg;
 static DWORD WINAPI wininet_hold_worker(void *p)
 {
     hold_arg *a = (hold_arg *)p;
     void *s = pInetOpen(L"test", 1, NULL, NULL, 0);
     void *c = pInetConn(s, L"127.0.0.1", (WORD)a->port, NULL, NULL, 3, 0, 0);
-    void *r = pInetReq(c, L"GET", L"/hold", NULL, NULL, NULL, 0x84000000u, 0);
+    void *r = pInetReq(c, L"GET", a->path ? a->path : L"/hold", NULL, NULL, NULL, 0x84000000u, 0);
     char b[16]; DWORD got = 0;
     BOOL ok = pInetSend(r, NULL, 0, NULL, 0) && pInetRead(r, b, sizeof b, &got) && got == 2;
     a->ok = ok ? 1 : 0;
@@ -746,12 +842,50 @@ static void part_http(void)
         pInetQueryOpt(NULL, 73, &old, &len);
         CHECK(pInetSetOpt(NULL, 73, &two, 4), "set MAX_CONNS_PER_SERVER=2");
         g_active_conns = 0; g_max_active_conns = 0;
-        hold_arg ha[4] = { { port, 0 }, { port, 0 }, { port, 0 }, { port, 0 } };
+        hold_arg ha[4] = { { port, 0, L"/hold" }, { port, 0, L"/hold" }, { port, 0, L"/hold" }, { port, 0, L"/hold" } };
         HANDLE th[4];
         for (int i = 0; i < 4; i++) th[i] = CreateThread(NULL, 0, wininet_hold_worker, &ha[i], 0, NULL);
         CHECK(WaitForMultipleObjects(4, th, TRUE, 5000) == WAIT_OBJECT_0, "max_conns join");
         for (int i = 0; i < 4; i++) { CloseHandle(th[i]); CHECK(ha[i].ok, "max_conns req %d ok", i); }
         CHECK(g_max_active_conns <= 2 && g_max_active_conns >= 1, "max_conns peak=%ld want <=2", g_max_active_conns);
+
+        /* Review #6 (SNU-16): 3rd request waiting for full HostSlots must obey connect_ms timeout instead of hanging */
+        g_active_conns = 0;
+        hold_arg hb[2] = { { port, 0, L"/hold_long" }, { port, 0, L"/hold_long" } };
+        HANDLE th2[2];
+        for (int i = 0; i < 2; i++) th2[i] = CreateThread(NULL, 0, wininet_hold_worker, &hb[i], 0, NULL);
+        for (int w = 0; w < 50 && g_active_conns < 2; w++) Sleep(10);
+        {
+            DWORD cm = 250;
+            void *s = pInetOpen(L"t", 1, NULL, NULL, 0);
+            CHECK(pInetSetOpt(s, 2 /* CONNECT_TIMEOUT */, &cm, 4), "set connect_ms=250");
+            void *c = pInetConn(s, L"127.0.0.1", (WORD)port, NULL, NULL, 3, 0, 0);
+            void *r = pInetReq(c, L"GET", L"/hold", NULL, NULL, NULL, 0x84000000u, 0);
+            ULONGLONG t0 = GetTickCount64();
+            BOOL ok = pInetSend(r, NULL, 0, NULL, 0);
+            DWORD e = GetLastError();
+            ULONGLONG dt = GetTickCount64() - t0;
+            CHECK(!ok && e == 12002 && dt >= 200 && dt < 750, "HostSlots timeout: ok=%d err=%lu dt=%llu ms", ok, e, dt);
+            pInetClose(r); pInetClose(c); pInetClose(s);
+        }
+        CHECK(WaitForMultipleObjects(2, th2, TRUE, 3000) == WAIT_OBJECT_0, "hold_long join");
+        for (int i = 0; i < 2; i++) CloseHandle(th2[i]);
+
+        /* Review #7b (NAMESRV-1): medium upload buffered in kernel SO_SNDBUF (TIOCOUTQ>0) obeys send_ms */
+        {
+            HINTERNET s = WinHttpOpen(L"t", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0);
+            CHECK(WinHttpSetTimeouts(s, 0, 60000, 300, 60000), "med send_ms=300");
+            HINTERNET c = WinHttpConnect(s, L"127.0.0.1", (INTERNET_PORT)port, 0);
+            HINTERNET r = WinHttpOpenRequest(c, L"POST", L"/stuck_med", NULL, NULL, NULL, 0);
+            DWORD msz = 512 << 10;
+            ULONGLONG t0 = GetTickCount64();
+            BOOL ok = WinHttpSendRequest(r, NULL, 0, up, msz, msz, 0) && WinHttpReceiveResponse(r, NULL);
+            DWORD e = GetLastError();
+            ULONGLONG dt = GetTickCount64() - t0;
+            CHECK(!ok && e == ERROR_WINHTTP_TIMEOUT && dt < 1500,
+                  "WinHTTP 512KB TIOCOUTQ send_ms=300: ok=%d err=%lu dt=%llu ms", ok, e, dt);
+            WinHttpCloseHandle(r); WinHttpCloseHandle(c); WinHttpCloseHandle(s);
+        }
         if (old) pInetSetOpt(NULL, 73, &old, 4);
     }
 
@@ -763,6 +897,18 @@ static void part_http(void)
 }
 
 /* ---- NAMESRV-1: WinHttpSetTimeouts resolve_ms (run under tests/name_server.sh) ---- */
+static DWORD WINAPI redir_srv_worker(void *p)
+{
+    SOCKET a = accept((SOCKET)p, NULL, NULL);
+    if (a != INVALID_SOCKET) {
+        char buf[512]; recv(a, buf, sizeof buf, 0);
+        const char *rep = "HTTP/1.1 302 Found\r\nLocation: http://redir-dead.titania.test/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        send(a, rep, (int)strlen(rep), 0);
+        closesocket(a);
+    }
+    return 0;
+}
+
 static void part_resolve(void)
 {
     int cases[2][2] = { { 300, 60000 }, { 300, 0 } };
@@ -779,6 +925,27 @@ static void part_resolve(void)
         ULONGLONG all = GetTickCount64() - t0;
         CHECK(!ok && e == ERROR_WINHTTP_TIMEOUT && all < 1500,
               "NAMESRV-1 resolve=%d connect=%d: ok=%d err=%lu dt=%llu ms all=%llu ms", cases[i][0], cases[i][1], ok, e, dt, all);
+    }
+
+    /* Review #7a (NAMESRV-1): 302 redirect to a silent-DNS host must reset and obey resolve_ms */
+    {
+        SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        struct sockaddr_in sa = { 0 }; int sal = sizeof sa;
+        sa.sin_family = AF_INET; sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        CHECK(!bind(ls, (struct sockaddr *)&sa, sizeof sa) && !getsockname(ls, (struct sockaddr *)&sa, &sal) && !listen(ls, 2), "redir listen");
+        HANDLE rth = CreateThread(NULL, 0, redir_srv_worker, (void *)ls, 0, NULL);
+        HINTERNET s = WinHttpOpen(L"t", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0);
+        CHECK(WinHttpSetTimeouts(s, 300, 60000, 60000, 60000), "redir set resolve=300");
+        HINTERNET c = WinHttpConnect(s, L"127.0.0.1", ntohs(sa.sin_port), 0);
+        HINTERNET r = WinHttpOpenRequest(c, L"GET", L"/", NULL, NULL, NULL, 0);
+        ULONGLONG t0 = GetTickCount64();
+        BOOL ok = WinHttpSendRequest(r, NULL, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(r, NULL);
+        DWORD e = GetLastError();
+        WinHttpCloseHandle(r); WinHttpCloseHandle(c); WinHttpCloseHandle(s);
+        ULONGLONG all = GetTickCount64() - t0;
+        CHECK(!ok && e == ERROR_WINHTTP_TIMEOUT && all < 1500, "NAMESRV-1 redirect resolve=300: ok=%d err=%lu all=%llu ms", ok, e, all);
+        closesocket(ls);
+        WaitForSingleObject(rth, 2000); CloseHandle(rth);
     }
 }
 
