@@ -145,6 +145,11 @@ process and its children always see each other.
   throttling, working-set limits) need no answer: they are kept only in the one page each process shares
   (`src/proc_page.h`), read and written there by both sides. The monitor thread, which sees every child end, never waits
   for another process: a thread's exit code is asked for on a thread of its own (`rthread_code_worker`).
+- **A process that is still starting** (`put_off_reason` in `src/hbroker.cpp`): calls that need its image or its main thread
+  (CreateRemoteThread, a debugger, memory layout, suspend, contexts, APCs) stay unread in their socket until
+  `tt_hbroker_ready()`, just before the main thread waits for its start; so a `CREATE_SUSPENDED` process answers at once. After 30 s
+  all but the new thread and the debugger are served in any case. Queries and handles are served at once. The listener never waits itself. A thread
+  call whose sender has four at work waits in the same way. Thread calls keep their connection for the next one (`HB_KEEP`).
 
 ## Address space
 

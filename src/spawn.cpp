@@ -1317,6 +1317,7 @@ bool tt_spawn_child_wait_resume(const CONTEXT *init, CONTEXT *start)
         __atomic_compare_exchange_n(&sh->main_state, &st, TT_MAIN_READY, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
         futex(&sh->main_state, FUTEX_WAKE, INT32_MAX);
     }
+    { extern void tt_hbroker_ready(void); tt_hbroker_ready(); }   /* what others than the parent wait for */
     bool tok = sh->flags & TT_SPAWN_HAS_TOKEN;
     for (uint32_t s = __atomic_load_n(&sh->suspended, __ATOMIC_ACQUIRE); s; s = __atomic_load_n(&sh->suspended, __ATOMIC_ACQUIRE))
         futex(&sh->suspended, FUTEX_WAIT, s);
@@ -3553,6 +3554,8 @@ BOOL tt_rthread_terminate(tt_object *t, DWORD code)
     if (t->u.thread.byid) {
         DWORD out, err = byid_call(t, TT_MT_TERMINATE, code, NULL, 0, 0, &out);
         if (err && !rthread_gone(t)) { tt_set_last_error(err); return FALSE; }
+        tt_rthread_info info = {};   /* (its host thread stays in the stop handler: end_fd does not tell. Bug: a wait for it did not return) */
+        if (!err && !tt_hbroker_tthread(t->u.thread.proc->u.process.pid, t->u.thread.tid, TT_MT_INFO, 0, NULL, 0, 0, &out, &info, NULL, NULL) && info.ended) rthread_signal(t, info.exit_code);
         return TRUE;
     }
     tt_object *p = t->u.thread.proc;

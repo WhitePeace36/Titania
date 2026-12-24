@@ -49,6 +49,7 @@
 #include "util/poll_eintr.h"
 #include "util/sig_entry.h"
 #include "util/tls_pointer.h"
+#include "remote_thread.h"
 #include "seh_diag.h"
 #include "nt_internal.h"
 #include "module_lookup.h"
@@ -73,6 +74,7 @@ namespace tt_sec { bool probe_sd_read(const SD_ *sd, NTSTATUS *status); }
 #include <vector>
 #include <time.h>
 extern __thread bool tt_spawn_no_job;   /* spawn.cpp */
+extern bool tt_process_is_terminating(void);   /* process_thread.cpp */
 
 #ifndef __x86_64__
 extern void tt_capture_fp_context32(CONTEXT *ctx);   /* seh32.cpp */
@@ -157,8 +159,6 @@ struct dbg_msg {
     char path[1024];                    /* CREATE_PROCESS, LOAD_DLL: the image's Windows path (UTF-8) */
 };
 static_assert(sizeof(dbg_msg) == 1256, "dbg_msg: one layout for both runtimes");
-/* HB_DEBUG's calls (hbroker.cpp) */
-enum { HD_ATTACH = 1, HD_CREATED, HD_QUERY, HD_BREAK, HD_ORIGIN };
 
 /* nowait: the debugger's side, which never blocks on a debuggee that stopped reading its port (false: treat it as hung) */
 bool send_rec(int fd, const dbg_msg &m, int pass_fd = -1, bool nowait = false)
@@ -483,7 +483,7 @@ void fill_dll(dbg_msg *m, const mod_info &i, DWORD tid)
     m->a[0] = i.base; m->a[3] = i.name_ptr; m->a[4] = i.dbg_off; m->a[5] = i.dbg_size;
     snprintf(m->path, sizeof m->path, "%s", i.path.c_str());
 }
-/* locked: the caller holds the loader lock */
+/* locked: the caller holds the loader lock, or is in a read section of the list */
 std::vector<mod_info> modules_now(bool skip_main, bool locked = false)
 {
     std::vector<mod_info> v;
@@ -528,8 +528,12 @@ bool attach_events(void)
 {
     /* the loader lock first (notify_dll's order: it holds it and takes the event lock), then the freeze: no thread is
      * stopped holding it (DllMain, TLS callbacks, LdrLockLoaderLock). Bug: frozen first, a thread stopped in a DllMain
-     * deadlocked the attach (review 157 H1). Released before the debugger's round trips. */
-    pthread_mutex_lock(&tt_loader_lock);
+     * deadlocked the attach (review 157 H1). Released before the debugger's round trips. A program that keeps it, in a
+     * DllMain that hangs, is debugged all the same: nothing here needs the lock (bug: the attach waited for it) */
+    timespec until;
+    clock_gettime(CLOCK_MONOTONIC, &until);
+    if ((until.tv_nsec += 200000000) >= 1000000000) { until.tv_sec++; until.tv_nsec -= 1000000000; }
+    const bool loader = !pthread_mutex_clocklock(&tt_loader_lock, CLOCK_MONOTONIC, &until);
     ev_lock();
     tt_freeze_others();
     struct th { DWORD tid; uint64_t teb, start; };
@@ -546,8 +550,9 @@ bool attach_events(void)
             else threads.insert(threads.begin() + have_main, e);
         }
     }
-    std::vector<mod_info> mods = modules_now(true, true);
-    pthread_mutex_unlock(&tt_loader_lock);
+    std::vector<mod_info> mods;
+    { tt::ModListRead rd; mods = modules_now(true, true); }
+    if (loader) pthread_mutex_unlock(&tt_loader_lock);
     /* Win11 DbgkpPostFakeThreadMessages suspends every existing thread during NtDebugActiveProcess
      * (so ResumeThread before WaitForDebugEvent sees +1, ContinueDebugEvent on the fake CREATE event
      * resumes it via DBGM_ATTACH_RESUME, and detach/hangup resumes any un-continued threads). */
@@ -1010,11 +1015,14 @@ void tt_dbg_process_exit(DWORD code)
     dbg_msg m = {};
     m.op = DBGM_EVENT; m.tid = gettid_(); m.code = 5; m.a[0] = code;   /* EXIT_PROCESS_DEBUG_EVENT */
     /* Win11 DbgkExitProcess queues EXIT_PROCESS_DEBUG_EVENT with DEBUG_EVENT_NOWAIT so the process
-     * finishes exiting even if the debugger waits on hProcess before calling ContinueDebugEvent. */
-    ev_lock();
+     * finishes exiting even if the debugger waits on hProcess before calling ContinueDebugEvent.
+     * The other threads were ended: one that was about to send its event took the lock with it (bug: we waited for it, no
+     * EXIT_PROCESS, the process hung for 5 s). An event in flight and an attach still end as always */
+    const bool lock = !tt_process_is_terminating() || __atomic_load_n(&ev_current, __ATOMIC_ACQUIRE) || __atomic_load_n(&attach_pending, __ATOMIC_ACQUIRE);
+    if (lock) ev_lock();
     int fd = __atomic_load_n(&port_fd, __ATOMIC_ACQUIRE);
     if (fd >= 0) send_rec(fd, m, -1);
-    ev_unlock();
+    if (lock) ev_unlock();
 }
 void tt_dbg_dll(const tt_module *mod, bool load)
 {
@@ -2206,15 +2214,24 @@ static WINAPI NTSTATUS tt_NtDebugActiveProcess(HANDLE process, HANDLE dbg_handle
     }
 
     /* Drain initial attach snapshot events synchronously (until DBGM_ATTACH_DONE) before returning so
-     * WaitForDebugEvent(0) immediately observes CREATE_PROCESS / LOAD_DLL / CREATE_THREAD as on Windows. */
+     * WaitForDebugEvent(0) immediately observes CREATE_PROCESS / LOAD_DLL / CREATE_THREAD as on Windows. All of them, however
+     * long the process takes (bug: after 5 s success without them; what came later was taken for events that happen then,
+     * and a continue for one of them answered an exception the debugger had not seen). One that Linux has stopped for 5 s is let go */
     std::vector<queued_ev> init_q;
-    uint64_t deadline = tt_monotonic_100ns() + 50000000ULL; /* 5 s */
+    uint64_t ran = tt_monotonic_100ns();
     for (;;) {
-        uint64_t now = tt_monotonic_100ns();
-        if (now >= deadline) break;
-        int rem_ms = (int)((deadline - now + 9999ULL) / 10000ULL);
-        int pr = tt_poll_fd_eintr(sv[0], POLLIN, rem_ms);
-        if (pr <= 0) break;
+        int pr = tt_poll_fd_eintr(sv[0], POLLIN, 250);
+        if (pr < 0) break;
+        if (!pr) {
+            const uint64_t now = tt_monotonic_100ns();
+            if (!tt_proc_stopped((pid_t)pid)) ran = now;
+            if (now - ran < 50000000ULL) continue;
+            dbg_msg m = {}; m.op = DBGM_DETACH;
+            send_rec(sv[0], m, -1, true);
+            for (const queued_ev &q : init_q) if (q.fd >= 0) close(q.fd);
+            close(sv[0]); if (hp_obj) tt_handle_close_if(hp, hp_obj.get());
+            return DBG_ST_ACC_DENIED;
+        }
         dbg_msg m; int fd = -1;
         int k = recv_rec(sv[0], &m, &fd, MSG_DONTWAIT);
         if (k == -2) continue;

@@ -10948,3 +10948,9 @@ src/hid.h                      ^test_pads_raw_1440\b
 src/devenum.cpp                ^test_pads_raw_1440\b
 tests/fake_dinput.py           ^test_pads_raw_1440\b
 tests/test_pads_raw_1440.c     ^test_pads_raw_1440\b
+src/hbroker.cpp            ^test_remote_start_1440\b
+src/debugapi.cpp           ^test_remote_start_1440\b
+src/process.cpp            ^test_remote_start_1440\b
+src/spawn.cpp              ^test_remote_start_1440\b
+src/process_thread.cpp     ^test_remote_start_1440\b
+tests/test_remote_start_1440.c ^test_remote_start_1440\b

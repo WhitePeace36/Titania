@@ -3011,6 +3011,7 @@ static __attribute__((noinline, cold)) bool main_debug_start(tt_module *m, CONTE
     start_ctx->ContextFlags &= ~0x10u;   /* (the debug registers are the thread's own by then: written again they would go over the debugger's) */
     return tt_dbg_process_start(m, start_ctx);
 }
+void tt_hbroker_ready(void);   /* hbroker.cpp */
 static void *win_main_thread(void *p)
 {
     (void)p;
@@ -3136,6 +3137,7 @@ static void *win_main_thread(void *p)
             tt_dr_set(t, &start_ctx);
         }
     }
+    tt_hbroker_ready();   /* (started from Linux; else tt_spawn_child_wait_resume did it) */
     tt_suspended_peb_restore();
     tt_call_at_sp([](void *p) {
         tt_module *m = (tt_module *)p;
