@@ -605,16 +605,18 @@ DWORD WINAPI worker(void *arg)
     }
     auto wait = api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject");
     std::vector<WAVEHDR_ *> done;
-    bool rests = false;   /* until waveOutWrite, waveOutRestart, waveOutClose or the end of the device */
+    DWORD ms = 10;
     for (tt_own_thread own;;) {
-        wait(w->event, w->keep.active() ? 10 : rests ? 0xFFFFFFFF : 100);   /* the stream gives an event each period */
+        wait(w->event, w->keep.active() ? 10 : ms);
         bool lost;
         {
             tt::ScopedLock l(w->lock);
             if (w->quit) break;
             pump(w, done);
             lost = w->lost;
-            rests = w->paused || w->queue.empty();
+            /* nothing to do: until waveOutWrite, waveOutRestart, waveOutClose or the end of the device. The stream gives an event
+             * each period while it holds something; a header without a whole frame gives it nothing and is done in the next round */
+            ms = w->paused || w->queue.empty() ? 0xFFFFFFFF : w->held ? 100 : 10;
         }
         for (auto *h : done) callback(w, WOM_DONE, (DWORD_PTR)h);
         done.clear();

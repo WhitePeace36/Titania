@@ -423,6 +423,7 @@ DWORD WINAPI render_thread(void *)
     };
     double last_target = 0;
     auto wait = api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject");
+    tt_own_thread own;
     ss.client->Start();
     while (!g.quit.load(std::memory_order_acquire)) {
         if (g.idle.load(std::memory_order_acquire)) {   /* stopped: wait for an event, then start again on a fresh clock */

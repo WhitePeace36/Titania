@@ -269,14 +269,6 @@ static void part_idle(void)
     check_idle("everything open, nothing plays");
 }
 
-static void part_midi(void)
-{
-    HMIDIOUT m;
-    CHECK(!midiOutOpen(&m, MIDI_MAPPER, 0, 0, CALLBACK_NULL), "midiOutOpen");
-    Sleep(4150);
-    check_idle("midiOut open, silent");
-}
-
 /* ---- "playing" */
 static void check_playing(const char *what)
 {
@@ -302,6 +294,19 @@ static void part_playing(void)
     Sleep(100);
     check_playing("xaudio2 playing");
     IXAudio2_Release(g_xa);
+}
+
+/* ---- "midi" */
+static void part_midi(void)
+{
+    HMIDIOUT m;
+    CHECK(!midiOutOpen(&m, MIDI_MAPPER, 0, 0, CALLBACK_NULL), "midiOutOpen");
+    const DWORD t0 = GetTickCount();
+    Sleep(100);
+    check_playing("midiOut open, the stream still runs");
+    LONGLONG q = -1, n;                 /* until the stream is stopped: no quantum of 21 ms for 60 ms */
+    for (DWORD since = GetTickCount(), now; (now = GetTickCount()) - since < 60 && now - t0 < 4150; Sleep(5)) if ((n = hook(QUANTA)) != q) { q = n; since = now; }
+    check_idle("midiOut open, silent");
 }
 
 /* ---- "sound" */
@@ -350,6 +355,18 @@ static void part_sound(void)
     wave_write(&g_wh[2], 100, 0);
     through("waveOut after the device was lost at rest", t, 4800, SOON);
     CHECK(WaitForSingleObject(done, 100) == WAIT_OBJECT_0 && (g_wh[2].dwFlags & WHDR_DONE), "WOM_DONE after the loss");
+    for (DWORD bytes = 0; bytes <= 2; bytes += 2) {   /* no whole frame: nothing is queued that could give an event */
+        static WAVEHDR h;
+        Sleep(100);
+        ResetEvent(done);
+        ZeroMemory(&h, sizeof h);
+        h.lpData = (char *)g_tone; h.dwBufferLength = bytes;
+        waveOutPrepareHeader(g_wo, &h, sizeof h);
+        CHECK(!waveOutWrite(g_wo, &h, sizeof h), "waveOutWrite of %lu bytes", bytes);
+        CHECK(WaitForSingleObject(done, 30) == WAIT_OBJECT_0 && (h.dwFlags & WHDR_DONE), "a header of %lu bytes after a rest: no WOM_DONE within 30 ms", bytes);
+        Sleep(100);
+        waveOutUnprepareHeader(g_wo, &h, sizeof h);
+    }
     waveOutClose(g_wo);
 
     XAUDIO2_VOICE_STATE st, st2;
