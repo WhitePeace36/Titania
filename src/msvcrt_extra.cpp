@@ -168,8 +168,8 @@ template <crt_dll D, class C> static int split_path_s(const C *p, C *d, size_t d
 {
     int r = split_path(p, d, dn, dir, dirn, f, fn, e, en);
     if (D == CRT_UCRT && r == EINVAL_ && d && !dn) *d = 0;   /* (sweep324 p3._splitpath_s ptr,0) */
-    if (r == EINVAL_ || (r && D == CRT_SHARED)) return crt_refuse<D>(r);
-    return r ? fail(r) : 0;   /* no room: no handler in the plain names (sweep341 none.*._splitpath_s(short)) */
+    if (r == EINVAL_) return crt_refuse<D>(r);
+    return r ? fail(r) : 0;   /* no room: no handler (sweep341 none.*._splitpath_s(short), sweep420 o.*_splitpath_s.*) */
 }
 static CDECL void tt__wsplitpath(const WCHAR *p, WCHAR *d, WCHAR *dir, WCHAR *f, WCHAR *e) { split_path_max(p, d, dir, f, e); }
 template <crt_dll D> static CDECL int tt__wsplitpath_s(const WCHAR *p, WCHAR *d, size_t dn, WCHAR *dir, size_t dirn, WCHAR *f, size_t fn, WCHAR *e, size_t en)
@@ -479,9 +479,12 @@ static CDECL WCHAR *tt__wtempnam(const WCHAR *dir, const WCHAR *prefix)
 
 template <class C> static bool templ_free(const C *t)
 {
-    if constexpr (sizeof(C) == 1)
-        return name_free(crt_ctype_cp(nullptr) == 65001 ? (const char *)t : tt::AU((const char *)t).c_str());
-    else return name_free(u8((const WCHAR *)t));
+    const int saved = errno;   /* the program's stays (sweep420 o.*mktemp*, old.msvcrt.*mktemp*) */
+    bool r;
+    if constexpr (sizeof(C) == 1) r = name_free(crt_ctype_cp(nullptr) == 65001 ? (const char *)t : tt::AU((const char *)t).c_str());
+    else r = name_free(u8((const WCHAR *)t));
+    errno = saved;
+    return r;
 }
 static unsigned mktemp_id(void) { return k32<DWORD (WINAPI *)(void)>("GetCurrentThreadId")(); }
 /* msvcrt.dll's _mktemp: a template under six characters stays as it is (sweep324 p3._mktemp shortX), one with
@@ -519,10 +522,9 @@ template <crt_dll D, class C> static int mktemp_s_impl(C *t, size_t size)
     while (p > t && p[-1] == 'X' && xcount < 5) { *--p = (C)('0' + number % 10); number /= 10; xcount++; }
     if (p == t || p[-1] != 'X' || xcount < 5) { t[0] = 0; return crt_refuse<D>(EINVAL_); }
     p--;
-    int saved = errno;
     for (C letter = 'a'; letter <= 'z'; letter++) {
         *p = letter;
-        if (templ_free(t)) { if (D != CRT_SHARED) errno = saved; return 0; }   /* (sweep324 p3._mktemp_s ok) */
+        if (templ_free(t)) return 0;
     }
     t[0] = 0;
     return fail(EEXIST_);
@@ -763,6 +765,8 @@ template <crt_dll D> static int mbstowcs_s_l(size_t *ret, WCHAR *dst, size_t n, 
     return out < (size_t)need ? STRUNCATE_ : 0;
 }
 template <crt_dll D> static CDECL int tt_mbstowcs_s(size_t *ret, WCHAR *dst, size_t n, const char *src, size_t count) { return mbstowcs_s_l<D>(ret, dst, n, src, count, nullptr); }
+/* the "_o_" one always writes *ret, as before: not asked (windows-questions-26 39) */
+static CDECL int o_mbstowcs_s(size_t *ret, WCHAR *dst, size_t n, const char *src, size_t count) { if (ret) *ret = 0; return tt_mbstowcs_s<CRT_UCRT>(ret, dst, n, src, count); }
 static CDECL int tt__mbstowcs_s_l(size_t *ret, WCHAR *dst, size_t n, const char *src, size_t count, void *loc) { return mbstowcs_s_l<CRT_SHARED>(ret, dst, n, src, count, loc); }
 /* multibyte strings: locale codepage characters */
 static CDECL size_t tt__mbstrlen_l(const char *s, void *loc)
@@ -855,7 +859,6 @@ template <crt_dll D> static CDECL int tt__strerror_s(char *buf, size_t sz, const
     std::string out;
     if (prefix && *prefix) { out = prefix; out += ": "; }
     out += msg ? msg : "Unknown error";
-    if (D == CRT_SHARED) out += '\n';                        /* not the plain names (sweep324 p3._strerror_s ok) */
     /* a prefix without room for ": " ends the program in ucrtbase.dll, with a handler too; with less than six
      * characters behind it it is left out (sweep357 err.*._strerror_s_mess.size_*). msvcrt.dll below that: any text */
     if (prefix && *prefix) {
@@ -1049,10 +1052,7 @@ TT_EXPORTS("ucrtbase", ucrt_extra_end,
     TT_UCRT(_ui64toa_s), TT_UCRT(mbstowcs_s), TT_UCRT(_strerror_s), TT_UCRT(_strset_s),
     TT_O(_wsplitpath_s), TT_O(_splitpath_s), TT_O(_splitpath), TT_O(_localtime64_s), TT_O(_makepath_s), { "_o__lfind", (void *)lfind_<CRT_SHARED> }, TT_O(_wmakepath_s), TT_O(_searchenv_s),
     TT_O(_mktemp_s), TT_O(_wmktemp_s), TT_O(_strdate_s), TT_O(_strtime_s), TT_O(_wstrdate_s), TT_O(_wstrtime_s), TT_O(_itow_s), TT_O(_ltow_s),
-    TT_O(_ui64tow_s), TT_O(_ultow_s), TT_O(_i64tow_s), TT_O(_itoa_s), TT_O(_ltoa_s), TT_O(_ultoa_s), TT_O(_i64toa_s), TT_O(_ui64toa_s),
-    TT_O(mbstowcs_s))
-/* the "_o_" one refuses without the program's handler and errno (sweep368 *.ucrtbase._o__stat64(x,NULL)); no path: no recording */
-static CDECL int o__stat64(const char *p, ms_stat64 *o) { return p && !o ? -1 : stat_to<CRT_SHARED, ms_stat64, true, true>(p, nullptr, -1, o, true); }
+    TT_O(_ui64tow_s), TT_O(_ultow_s), TT_O(_i64tow_s), TT_O(_itoa_s), TT_O(_ltoa_s), TT_O(_ultoa_s), TT_O(_i64toa_s), TT_O(_ui64toa_s))
 static CDECL int o__wstat64(const WCHAR *p, ms_stat64 *o) { return stat_to<CRT_SHARED, ms_stat64, true, true>(nullptr, p, -1, o, true); }
 TT_EXPORTS("ucrtbase", ucrt_ftime, { "_ftime64", (void *)ftime_v<CRT_UCRT, timeb64_, false> }, { "_ftime64_s", (void *)ftime_s<CRT_UCRT, timeb64_, false> },
     { "_ftime32", (void *)ftime_v<CRT_SHARED, timeb32_, false> }, { "_ftime32_s", (void *)ftime_s<CRT_SHARED, timeb32_, false> },
@@ -1070,4 +1070,4 @@ TT_EXPORTS("ucrtbase", ucrt_stat,
     TT_X(__dcrt_get_wide_environment_from_os),
     { "__dcrt_initial_narrow_environment", (void *)&ucrt_init_narrow_env },
     { "_o__lsearch_s", (void *)tt__lsearch_s }, { "_o__strerror_s", (void *)tt__strerror_s<CRT_SHARED> }, { "_o__strset_s", (void *)tt__strset_s<CRT_SHARED> },
-    { "_o__stat64", (void *)o__stat64 }, { "_o__wstat64", (void *)o__wstat64 }, { "_o__mktemp", (void *)ucrt__mktemp<CRT_SHARED> }, { "_o__wmktemp", (void *)ucrt_mktemp<CRT_SHARED, WCHAR> })
+    { "_o__wstat64", (void *)o__wstat64 }, { "_o_mbstowcs_s", (void *)o_mbstowcs_s }, { "_o__mktemp", (void *)ucrt__mktemp<CRT_SHARED> }, { "_o__wmktemp", (void *)ucrt_mktemp<CRT_SHARED, WCHAR> })

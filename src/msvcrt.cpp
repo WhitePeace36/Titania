@@ -15,6 +15,7 @@
  */
 #include "msvcrt_internal.h"
 #include "crt_refuse.h"
+#include "crt_o.h"
 #include "crt_locale.h"
 #include "crt_x87.h"
 #include "util/endian.h"
@@ -370,11 +371,14 @@ static CDECL void *tt__set_invalid_parameter_handler(void *h) { return __atomic_
 static CDECL void *tt__get_invalid_parameter_handler(void) { return __atomic_load_n(&crt_ip_handler, __ATOMIC_ACQUIRE); }
 /* the UCRT's only: msvcrt.dll exports neither (Win11 26100; mingw-w64's msvcrt-os emulates them), its checks report here too */
 TT_EXPORTS("ucrtbase", ucrt_iph_exp, TT_X(_set_invalid_parameter_handler), TT_X(_get_invalid_parameter_handler))
+static CDECL void tt__invoke_watson(const WCHAR *a, const WCHAR *b, const WCHAR *c, unsigned l, uintptr_t r);
 static CDECL void tt__invalid_parameter(const WCHAR *expr, const WCHAR *func, const WCHAR *file, unsigned line, uintptr_t r)
 {
-    void *h = tt_crt_tl_ip_handler();
-    if (!h) h = __atomic_load_n(&crt_ip_handler, __ATOMIC_ACQUIRE);
-    if (h) { tt::AppCall app; ((ip_handler_t)h)(expr, func, file, line, r); }
+    const bool o = tt_crt_in_o();   /* an "_o_" call has handlers of its own; set to NULL, it ends the program (sweep406 *.o_set_to_NULL.*) */
+    void *h = o ? tt_crt_o.handler : tt_crt_tl_ip_handler();
+    if (!h) h = __atomic_load_n(o ? &tt_crt_o_handler : &crt_ip_handler, __ATOMIC_ACQUIRE);
+    if (h) { tt_crt_o_pause pause; tt::AppCall app; ((ip_handler_t)h)(expr, func, file, line, r); }
+    else if (o) tt__invoke_watson(expr, func, file, line, r);
     else TT_TRACE("CRT invalid parameter\n");
 }
 static CDECL void tt__invalid_parameter_noinfo(void) { tt__invalid_parameter(NULL, NULL, NULL, 0, 0); }
@@ -395,9 +399,11 @@ static CDECL void tt__invoke_watson(const WCHAR *a, const WCHAR *b, const WCHAR 
  * (win-26100-q1440, sweep241); the others still go on after tt_crt_invalid_parameter */
 extern "C" void tt_crt_invalid_or_end(void)
 {
-    if (tt_crt_tl_ip_handler() || __atomic_load_n(&crt_ip_handler, __ATOMIC_ACQUIRE)) tt_crt_invalid_parameter();
+    if (tt_crt_in_o() || tt_crt_tl_ip_handler() || __atomic_load_n(&crt_ip_handler, __ATOMIC_ACQUIRE)) tt_crt_invalid_parameter();
     else tt__invoke_watson(NULL, NULL, NULL, 0, 0);
 }
+static CDECL void ucrt__invalid_parameter_noinfo(void) { tt_crt_invalid_or_end(); }   /* (sweep406 set.raise.*) */
+TT_EXPORTS("ucrtbase", ucrt_noinfo, { "_invalid_parameter_noinfo", (void *)ucrt__invalid_parameter_noinfo })
 extern "C" void tt_crt_end(void) { tt__invoke_watson(NULL, NULL, NULL, 0, 0); __builtin_unreachable(); }
 static CDECL int tt__crt_debugger_hook(int x) { return x; }
 static CDECL int tt__fpclass(double x) { switch (fpclassify(x)) { case FP_NAN: return 2; case FP_INFINITE: return signbit(x) ? 4 : 0x200; case FP_ZERO: return signbit(x) ? 0x20 : 0x40; case FP_SUBNORMAL: return signbit(x) ? 0x10 : 0x80; default: return signbit(x) ? 8 : 0x100; } }
@@ -758,6 +764,7 @@ static int new_mode;
 static CDECL int tt__callnewh(size_t n)
 {
     new_handler_t h = __atomic_load_n(&new_handler, __ATOMIC_ACQUIRE);
+    tt_crt_o_pause pause;
     return h && h(n) ? 1 : 0;
 }
 static CDECL int tt__query_new_mode(void) { return __atomic_load_n(&new_mode, __ATOMIC_RELAXED); }
@@ -1016,7 +1023,7 @@ template <crt_dll D> static CDECL __attribute__((no_stack_protector)) int tt_wme
 template <crt_dll D> static CDECL WCHAR *tt__wgetdcwd(int drive, WCHAR *b, int n)
 {
     if (drive < 0 || drive > 26) { if (D != CRT_SHARED) crt_invalid<D>(); crt_refuse<D>(EACCES); return NULL; }   /* the handler is called twice (sweep324 p3._wgetdcwd 99) */
-    if (!b && n < 0) { crt_refuse<D == CRT_UCRT ? CRT_UCRT : CRT_SHARED>(); return NULL; }   /* (sweep396 misc.*) */
+    if (!b && n < 0) { if (D != CRT_MSVCRT) { crt_refuse<D>(); return NULL; } n = 0; }   /* (sweep396 misc.*: msvcrt.dll gives the folder) */
     if (b && n <= 0) { crt_refuse<CRT_SHARED>(); return NULL; }   /* no recording */
     if (drive == 0) return tt__wgetcwd<CRT_SHARED>(b, n);
     DWORD drives = k32f<DWORD (WINAPI *)(void)>("GetLogicalDrives")();
@@ -1123,7 +1130,6 @@ static __thread char asc_buf[26];
 static __thread WCHAR wasc_buf[26];
 static CDECL char *tt_asctime(const ms_tm *t) { if (!asc_format(t, asc_buf, false)) { crt_refuse<CRT_MSVCRT>(); return NULL; } return asc_buf; }
 template <crt_dll D> static CDECL char *ucrt_asctime(const ms_tm *t) { if (!asc_format(t, asc_buf, true, D == CRT_UCRT ? 60 : 59)) { crt_refuse<D>(); return NULL; } return asc_buf; }   /* 60: sweep368 *.asctime(tm_sec=60) */
-static CDECL char *o_asctime(const ms_tm *t) { return t ? ucrt_asctime<CRT_SHARED>(t) : NULL; }   /* NULL in silence (sweep368 *.ucrtbase._o_asctime(NULL)) */
 static CDECL WCHAR *tt__wasctime(const ms_tm *t)
 {
     char b[26];
@@ -1663,7 +1669,7 @@ TT_EXPORTS("ucrtbase", ucrt_math,
 /* sharing flags (_SH_DENYRW ...) have no POSIX equivalent; Windows apps use them on their own files */
 template <crt_dll D> static CDECL WCHAR *tt__wgetcwd(WCHAR *b, int n)
 {
-    if (!b && n < 0) { crt_refuse<D == CRT_UCRT ? CRT_UCRT : CRT_SHARED>(); return NULL; }   /* (sweep396 misc.*; shortcut: msvcrt.dll gives the folder there) */
+    if (!b && n < 0) { if (D != CRT_MSVCRT) { crt_refuse<D>(); return NULL; } n = 0; }   /* (sweep396 misc.*: msvcrt.dll gives the folder) */
     if (b && n <= 0) { crt_refuse<D>(D == CRT_MSVCRT ? ERANGE : EINVAL); return NULL; }
     char *a = u8_getcwd(NULL, 0);
     if (!a) return NULL;
@@ -1954,7 +1960,7 @@ static CDECL int tt___fpe_flt_rounds(void)
 TT_EXPORTS("ucrtbase", ucrt_abort_exp, { "abort", (void *)ucrt_abort }, { "terminate", (void *)ucrt_terminate },
     { "__std_terminate", (void *)ucrt_terminate })
 TT_EXPORTS("ucrtbase", ucrt_asctime_exp,
-    { "asctime", (void *)ucrt_asctime<CRT_UCRT> }, { "_wasctime", (void *)ucrt__wasctime<CRT_UCRT> }, { "_o_asctime", (void *)o_asctime }, { "_o__wasctime", (void *)ucrt__wasctime<CRT_SHARED> },
+    { "asctime", (void *)ucrt_asctime<CRT_UCRT> }, { "_wasctime", (void *)ucrt__wasctime<CRT_UCRT> }, { "_o__wasctime", (void *)ucrt__wasctime<CRT_SHARED> },
     { "_o_asctime_s", (void *)ucrt_asctime_s<CRT_SHARED> }, { "_o__wasctime_s", (void *)ucrt__wasctime_s<CRT_SHARED> },
     { "asctime_s", (void *)ucrt_asctime_s<CRT_UCRT> }, { "_wasctime_s", (void *)ucrt__wasctime_s<CRT_UCRT> },
 #ifdef __x86_64__
@@ -1969,7 +1975,7 @@ TT_EXPORTS("ucrtbase", ucrt_end,
     TT_UCRT(_msize), TT_UCRT(_expand), TT_UCRT(_ctime64_s), TT_UCRT(_wctime64_s), TT_UCRT(_ctime64), TT_UCRT(_ctime32), TT_UCRT(_wctime64), TT_UCRT(_wctime32),
     TT_UCRT(_ctime32_s), TT_UCRT(_strnset_s), TT_UCRT(_wcsnset_s), TT_UCRT(_wcsset_s),
     TT_UCRT(_wgetcwd), TT_UCRT(_wchdir), TT_UCRT(signal), TT_UCRT(_fullpath),
-    TT_O(wmemmove_s), TT_O(_wgetdcwd), TT_O(wcstombs_s), TT_O(_get_errno), TT_O(_get_doserrno), TT_O(_msize), TT_O(_expand),
+    TT_O(wmemmove_s), TT_O(_wgetdcwd), TT_O(_get_errno), TT_O(_get_doserrno), TT_O(_msize), TT_O(_expand),
     TT_O(_ctime64_s), TT_O(_wctime64_s), TT_O(_wctime64), TT_O(_wctime32), TT_O(_ctime32_s), TT_O(_strnset_s),
     TT_O(_wcsnset_s), TT_O(_wcsset_s), TT_O(_wgetcwd), TT_O(_wchdir), TT_O(_fullpath))
 
@@ -1979,7 +1985,7 @@ TT_EXPORTS("ucrtbase", ucrt_end,
 TT_EXPORTS("ucrtbase", ucrt_find, TT_UCRT(_wfullpath), FIND_EXPORTS(32, CRT_SHARED), FIND_EXPORTS(32i64, CRT_SHARED), FIND_EXPORTS(64i32, CRT_SHARED), 
     { "_findfirst64", (void *)tt__findfirst64<CRT_UCRT> }, { "_wfindfirst64", (void *)tt__wfindfirst64<CRT_UCRT> },
     { "_findnext64", (void *)tt__findnext64<CRT_UCRT> }, { "_wfindnext64", (void *)tt__wfindnext64<CRT_SHARED> },
-    TT_O(_wfullpath), TT_O(_findfirst64), TT_O(_wfindfirst64), TT_O(_findnext64), TT_O(_findclose))
+    TT_O(_wfullpath), TT_O(_findfirst64), TT_O(_wfindfirst64), TT_O(_findnext64))
 TT_EXPORTS("msvcrt", crt_find,
     FIND_EXPORTS(32, CRT_MSVCRT), FIND_EXPORTS(32i64, CRT_MSVCRT), FIND_EXPORTS(64i32, CRT_MSVCRT), FIND_EXPORTS(64, CRT_MSVCRT), TT_MSVCRT(_findclose),
     /* msvcrt.dll names: _finddata_t = 64-bit times (x86: 32-bit), 32-bit size; *i64 = 64-bit size */

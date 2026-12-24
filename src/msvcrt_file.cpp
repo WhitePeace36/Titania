@@ -104,13 +104,13 @@ template <crt_dll D> static CDECL int tt__chdrive(int drive)
     WCHAR buf[4] = { (WCHAR)('A' + drive - 1), ':', '\\', 0 };
     typedef BOOL (WINAPI *scd_t)(const WCHAR *);
     static scd_t scd = (scd_t)tt_builtin_lookup("kernel32", "SetCurrentDirectoryW");
-    if (!scd || !scd(buf)) { errno = EACCES; return -1; }
+    if (!scd || !scd(buf)) return crt_dosmaperr(tt_get_last_error());   /* no such drive: 2 (sweep396 misc.*._chdrive(26)) */
     return 0;
 }
 template <crt_dll D> static CDECL char *tt__getdcwd(int drive, char *buf, int size)
 {
     if (drive < 0 || drive > 26) { if (D != CRT_SHARED) crt_invalid<D>(); crt_refuse<D>(EACCES); return NULL; }   /* the handler is called twice (sweep324 p3._getdcwd 99) */
-    if (!buf && size < 0) { crt_refuse<D == CRT_UCRT ? CRT_UCRT : CRT_SHARED>(); return NULL; }   /* (sweep396 misc.*; shortcut: msvcrt.dll gives the folder there) */
+    if (!buf && size < 0 && D != CRT_MSVCRT) { crt_refuse<D>(); return NULL; }   /* (sweep396 misc.*: msvcrt.dll gives the folder) */
     if (buf && size <= 0) { crt_refuse<D>(D == CRT_MSVCRT ? ERANGE : EINVAL); return NULL; }
     typedef WCHAR *(CDECL *wgetdcwd_t)(int, WCHAR *, int);
     static wgetdcwd_t wg = (wgetdcwd_t)tt_builtin_lookup("msvcrt", "_wgetdcwd");
@@ -187,15 +187,14 @@ CDECL char *tt_crt::u8_getcwd(char *b, int n) { char *w = tt_cwd_get(); if (!w) 
 /* the narrow functions: paths in the ANSI code page (the u8_ forms take UTF-8, for the wide ones) */
 template <crt_dll D> static CDECL int tt_rename(const char *a, const char *b)
 {
-    if (D == CRT_SHARED && (!a || !b)) return crt_null();
     if (!a || (!b && D == CRT_UCRT)) return crt_no_name();   /* (sweep368 none.ucrtbase.rename(ab,NULL)) */
     if (!b) return crt_null();   /* msvcrt.dll reads through it (EXC C0000005): that Titania does not copy */
     WCHAR *x = crt_path_to_w(a), *y = crt_path_to_w(b); int r = tt__wrename(x, y); free(x); free(y); return r;
 }
 static CDECL int tt__mkdir(const char *p) { return crt_acp1(p, [](const WCHAR *w) { return tt__wmkdir(w); }); }
-/* the "_o_" names: no recording of NULL, so the handler as before */
-#define PATH_O(name, C) static CDECL int o_##name(const C *p) { return p ? tt_##name(p) : crt_null(); }
-PATH_O(_mkdir, char) PATH_O(_wmkdir, WCHAR) PATH_O(_rmdir, char) PATH_O(_wrmdir, WCHAR) PATH_O(remove, char) PATH_O(_unlink, char) PATH_O(_wunlink, WCHAR)
+/* the "_o_" wide names: no recording of NULL, so the handler as before */
+#define PATH_O(name) static CDECL int o_##name(const WCHAR *p) { return p ? tt_##name(p) : crt_null(); }
+PATH_O(_wmkdir) PATH_O(_wrmdir) PATH_O(_wunlink)
 static CDECL int o__wrename(const WCHAR *a, const WCHAR *b) { return a && b ? tt__wrename(a, b) : crt_null(); }
 template <crt_dll D> static CDECL int tt__chdir(const char *p) { if (!p && D != CRT_SHARED) return crt_null<D>(); return crt_ctype_cp(nullptr) == 65001 ? u8_chdir(p) : u8_chdir(tt::AU(p)); }
 template <crt_dll D> static CDECL char *tt__getcwd(char *b, int n)
@@ -688,6 +687,6 @@ TT_EXPORTS("ucrtbase", ucrt_access, { "_access", (void *)tt__access<true> }, { "
     TT_UCRT(rename), TT_UCRT(_chdrive), { "_fstat64", (void *)fstat64_<CRT_UCRT> },
     { "_o__access", (void *)tt__access<true, CRT_SHARED> }, { "_o__waccess", (void *)tt__waccess<true, CRT_SHARED> },
     { "_o__access_s", (void *)tt__access_s<true, CRT_SHARED> }, { "_o__waccess_s", (void *)tt__waccess_s<true, CRT_SHARED> },
-    TT_O(_chdir), TT_O(_getcwd), TT_O(_getdcwd), TT_O(_chmod), TT_O(_wchmod), TT_O(rename), TT_O(_chdrive), { "_o__fstat64", (void *)tt__fstat64 },
-    { "_o__mkdir", (void *)o__mkdir }, { "_o__wmkdir", (void *)o__wmkdir }, { "_o__rmdir", (void *)o__rmdir }, { "_o__wrmdir", (void *)o__wrmdir }, { "_o_remove", (void *)o_remove },
-    { "_o__unlink", (void *)o__unlink }, { "_o__wunlink", (void *)o__wunlink }, { "_o__wrename", (void *)o__wrename })
+    TT_O(_chdir), TT_O(_getcwd), TT_O(_getdcwd), TT_O(_chmod), TT_O(_wchmod), TT_O(_chdrive), { "_o__fstat64", (void *)tt__fstat64 },
+    { "_o__wmkdir", (void *)o__wmkdir }, { "_o__wrmdir", (void *)o__wrmdir },
+    { "_o__wunlink", (void *)o__wunlink }, { "_o__wrename", (void *)o__wrename })

@@ -838,8 +838,6 @@ TT_SEH_PASS_API(void, tt_qsort, (void *b, size_t n, size_t sz, cmp_fn f))
     if (qs_args_ok<CRT_MSVCRT>(b, n, sz, f)) qs_sort((char *)b, n, sz, [f](const void *x, const void *y) { return f(x, y); });
 }
 template <crt_dll D> static CDECL void ucrt_qsort(void *b, size_t n, size_t sz, cmp_fn f) { if (qs_args_ok<D>(b, n, sz, f)) tt_qsort(b, n, sz, f); }
-/* the "_o_" one refuses a width of 0 in silence (sweep368 *.ucrtbase._o_qsort(p,3,0,compare)); the rest: no recording */
-static CDECL void o_qsort(void *b, size_t n, size_t sz, cmp_fn f) { if (sz || !b || !n || !f) ucrt_qsort<CRT_SHARED>(b, n, sz, f); }
 TT_SEH_PASS_API(void, tt_qsort_s, (void *b, size_t n, size_t sz, cmp_s_fn f, void *ctx))
 {
     if (b || !n ? qs_args_ok<CRT_MSVCRT>(b, n, sz, f) : qs_args_ok<CRT_SHARED>(b, n, sz, f)) qs_sort((char *)b, n, sz, [f, ctx](const void *x, const void *y) { return f(ctx, x, y); });
@@ -925,8 +923,6 @@ template <crt_dll D, class C> static inline __attribute__((always_inline)) int s
 }
 template <crt_dll D> static CDECL TT_NOSP int tt_strcpy_s(char *d, size_t n, const char *s) { return sec_cpy<D>(d, n, s); }
 template <crt_dll D> static CDECL TT_NOSP int tt_strcat_s(char *d, size_t n, const char *s) { return sec_cat<D>(d, n, s); }
-/* the "_o_" one refuses a NULL destination in silence (sweep368 *.ucrtbase._o_strcat_s(NULL,10,a)); the rest: no recording */
-static CDECL TT_NOSP int o_strcat_s(char *d, size_t n, const char *s) { return !d && n && s ? EINVAL : tt_strcat_s<CRT_SHARED>(d, n, s); }
 template <crt_dll D> static CDECL TT_NOSP int tt_strncpy_s(char *d, size_t n, const char *s, size_t c) { return sec_ncpy<D>(d, n, s, c); }
 template <crt_dll D> static CDECL TT_NOSP int tt_strncat_s(char *d, size_t n, const char *s, size_t c) { return sec_ncat<D>(d, n, s, c); }
 template <crt_dll D> static CDECL TT_NOSP int tt_wcscpy_s(WCHAR *d, size_t n, const WCHAR *s) { return sec_cpy<D>(d, n, s); }
@@ -1243,7 +1239,6 @@ template <crt_dll D> static CDECL LONG wcstol_(const WCHAR *s, WCHAR **e, int b)
 static CDECL LONG end_strtol(const char *s, char **e, int b) { return wto_signed<int32_t, false, CRT_UCRT>(s, e, b); }
 static CDECL ULONG end_strtoul(const char *s, char **e, int b) { return ucrt_unsigned<uint32_t, CRT_UCRT>(s, e, b); }
 /* the bodies of the "_o_" names */
-static CDECL LONG strtol_o(const char *s, char **e, int b) { return wto_signed<int32_t>(s, e, b); }
 template <class R, class T, class C> static CDECL R strtou_o(const C *s, C **e, int b) { return ucrt_unsigned<T>(s, e, b); }
 template <class R, class T, class C> static CDECL R ato_o(const C *s) { return wto_signed<T>(s, nullptr, 10); }
 /* out of line: atoi(text) stays as short as it was */
@@ -1773,14 +1768,14 @@ TT_EXPORTS("ucrtbase", ucrt_str_end,
     /* the "_o_" names: no recording, so the handler and never the end; but for the calls of sweep368 */
     { "_o_strtok_s", (void *)tt_strtok_s<CRT_SHARED> }, { "_o_wcstok_s", (void *)tt_wcstok_s<CRT_SHARED> }, { "_o_strerror_s", (void *)ucrt_strerror_s<CRT_SHARED> },
     { "_o_wcstombs", (void *)ucrt_wcstombs<CRT_SHARED> }, { "_o_mbstowcs", (void *)mbstowcs_<CRT_SHARED> }, { "_o_mbsrtowcs", (void *)ucrt_mbsrtowcs<CRT_SHARED> },
-    { "_o__wcsicmp", (void *)tt_crt::tt__wcsicmp }, { "_o_qsort", (void *)o_qsort }, { "_o_qsort_s", (void *)ucrt_qsort_s<CRT_SHARED> }, { "_o_bsearch", (void *)tt_bsearch },
-    { "_o_strtol", (void *)strtol_o }, { "_o_strtoul", (void *)strtou_o<ULONG, uint32_t, char> }, { "_o__strtoi64", (void *)strtoi64_<CRT_SHARED> },
+    { "_o__wcsicmp", (void *)tt_crt::tt__wcsicmp }, { "_o_qsort_s", (void *)ucrt_qsort_s<CRT_SHARED> }, { "_o_bsearch", (void *)tt_bsearch },
+    { "_o_strtoul", (void *)strtou_o<ULONG, uint32_t, char> }, { "_o__strtoi64", (void *)strtoi64_<CRT_SHARED> },
     { "_o__strtoui64", (void *)strtou_o<uint64_t, uint64_t, char> }, { "_o_wcstol", (void *)wcstol_<CRT_SHARED> }, { "_o_wcstoul", (void *)strtou_o<ULONG, uint32_t, WCHAR> },
     { "_o__wcstoi64", (void *)wcstoi64_<CRT_SHARED> }, { "_o_atoi", (void *)ato_o<int, int32_t, char> }, { "_o_atol", (void *)ato_o<int, int32_t, char> },
     { "_o__atoi64", (void *)ato_o<int64_t, int64_t, char> }, { "_o__wtoi", (void *)ato_o<int, int32_t, WCHAR> }, { "_o__wtol", (void *)ato_o<int, int32_t, WCHAR> },
     { "_o__wtoi64", (void *)ato_o<int64_t, int64_t, WCHAR> },
-    TT_O(wcsncat_s), TT_O(memcpy_s), TT_O(_stricmp), TT_O(_strnicmp), TT_O(strcpy_s), { "_o_strcat_s", (void *)o_strcat_s }, TT_O(strncpy_s),
-    TT_O(strncat_s), TT_O(_strlwr_s), TT_O(_strupr_s), TT_O(rand_s), TT_O(getenv), TT_O(getenv_s), TT_O(_wgetenv_s), TT_O(_wputenv), TT_O(_wputenv_s),
+    TT_O(wcsncat_s), TT_O(memcpy_s), TT_O(_stricmp), TT_O(_strnicmp), TT_O(strcpy_s), TT_O(strncpy_s),
+    TT_O(strncat_s), TT_O(_strlwr_s), TT_O(_strupr_s), TT_O(rand_s), TT_O(getenv_s), TT_O(_wgetenv_s), TT_O(_wputenv), TT_O(_wputenv_s),
     TT_O(_putenv), TT_O(_putenv_s), TT_O(wcscpy_s), TT_O(wcscat_s), TT_O(wcsncpy_s), TT_O(wctomb_s), TT_O(_dupenv_s), TT_O(wcsrtombs))
 TT_EXPORTS("ntdll", ntdll_str_conv,
     { "wcstol", (void *)ntdll_wcstol }, { "wcstoul", (void *)ntdll_wcstoul },

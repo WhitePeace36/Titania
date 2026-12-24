@@ -1964,10 +1964,12 @@ uint32_t tt_drive_links(void)
 }
 static WINAPI DWORD tt_GetLogicalDrives(void)
 {
+    const int saved = errno;   /* the program's: _getdrives keeps it */
     __atomic_fetch_add(&tt_drive_lists, 1, __ATOMIC_RELAXED);
     DWORD m = 0;
     const uint32_t links = tt_drive_links();
     for (int i = 0; i < 26; i++) if ((i == 2 || i == 25 || (links >> i & 1) || tt_no_z_exe_drive_root((char)('a' + i))) && drive_present(i)) m |= 1u << i;
+    errno = saved;
     return m;
 }
 /* the test hook (TITANIA_TEST_HOOKS=1, files.exe ntpaths) */

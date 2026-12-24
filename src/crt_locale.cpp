@@ -1394,7 +1394,9 @@ static bool format_one(TimeOut &t, char c, bool alt, const struct tm *h, const c
         int d = c == 'U' ? h->tm_wday : (h->tm_wday + 6) % 7;
         return t.num(h->tm_yday / 7 + (d <= h->tm_yday % 7), w2, 0, 53);
     }
-    case 'y': return t.check(c99 ? year >= 0 && year <= 9999 : year >= 1900) && t.num(year % 100, w2, 0, 99);
+    case 'y':
+        if (!c99 && !alt && (h->tm_year == -1900 || h->tm_year == -1901 || h->tm_year == INT_MIN)) { const int y = h->tm_year % 100; t.o += (char)('0' + y / 10); t.o += (char)('0' + y % 10); return true; }   /* (sweep396 time.none.msvcrt.strftime.%y.*; the other years before 1900: windows-questions-26 39) */
+        return t.check(c99 ? year >= 0 && year <= 9999 : year >= 1900) && t.num(year % 100, w2, 0, 99);
     case 'Y': return t.num(year, alt ? 0 : 4, 0, 9999);
     case 'z':
         if (c99) {   /* +hhmm east of UTC */
