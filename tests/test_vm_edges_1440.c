@@ -49,11 +49,18 @@ static void test_kuser(void)
     void *h = AddVectoredExceptionHandler(1, skip_store);
     for (int i = 0; i < 5; i++) {
         DWORD old = 0x5555;
+        if (prot[i] == PAGE_READONLY) {   /* what the page has: Titania's answer, Windows was not asked (windows-questions-26.md, 56) */
+            CHECK(VirtualProtect(k, 0x1000, prot[i], &old) && old == PAGE_READONLY, "old %lx", old);
+            old = 0x5555;
+            CHECK(VirtualProtect(k + 0x274, 4, prot[i], &old) && old == PAGE_READONLY, "a part: old %lx", old);
+            goto unchanged;
+        }
         SetLastError(SEED);
         CHECK(!VirtualProtect(k, 0x1000, prot[i], &old) && GetLastError() == ERROR_INVALID_PARAMETER && old == PAGE_NOACCESS, "protection %lx: old %lx", prot[i], old);
         old = 0x5555;
         SetLastError(SEED);
         CHECK(!VirtualProtect(k + 0x274, 4, prot[i], &old) && GetLastError() == ERROR_INVALID_PARAMETER && old == PAGE_NOACCESS, "a part, %lx: old %lx", prot[i], old);
+    unchanged:
         CHECK(VirtualQuery(k, &m, sizeof m) == sizeof m && m.State == MEM_COMMIT && m.Protect == PAGE_READONLY && m.AllocationProtect == PAGE_READONLY &&
               m.Type == MEM_PRIVATE && m.RegionSize == 0x1000, "protection %lx: state %lx protect %lx allocation %lx type %lx", prot[i], m.State, m.Protect, m.AllocationProtect, m.Type);
         BYTE was = k[0x274];

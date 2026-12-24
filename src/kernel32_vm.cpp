@@ -3126,11 +3126,13 @@ static bool kept_range(uintptr_t a, uintptr_t *lo, uintptr_t *last)
     return a >= above && a <= 0xFFFFFFFFu;
 }
 /* VirtualProtect at a, where no memory of the program's lies: STATUS_INVALID_PAGE_PROTECTION inside of such a range, a conflict else
- * (Win11 26100, sweep111 q1440.vm.*.NtProtectVirtualMemory.*; bug: KUSER_SHARED_DATA became writable) */
-static __attribute__((noinline, cold)) NTSTATUS protect_kept(uintptr_t a, size_t size)
+ * (Win11 26100, sweep111 q1440.vm.*.NtProtectVirtualMemory.*; bug: KUSER_SHARED_DATA became writable). PAGE_READONLY passes that check, and
+ * the range above the limit is not committed (own-tests/classified.tsv vm.c:2896, x86; x64 inferred) */
+static __attribute__((noinline, cold)) NTSTATUS protect_kept(uintptr_t a, size_t size, DWORD prot)
 {
     uintptr_t lo, last;
-    return (NTSTATUS)(kept_range(a, &lo, &last) && a + size - 1 >= a && a + size - 1 <= last ? 0xC0000045 : 0xC0000018);
+    if (!kept_range(a, &lo, &last) || a + size - 1 < a || a + size - 1 > last) return (NTSTATUS)0xC0000018;
+    return (NTSTATUS)(prot == 0x02 /* PAGE_READONLY */ ? 0xC000002D : 0xC0000045);
 }
 void tt_protect_put_out(void *dst, const void *src, size_t n, const void *a, size_t len, DWORD prot);
 static __attribute__((noinline, cold)) NTSTATUS protect_conflict(DWORD *old, bool probe_user, const void *a)
@@ -3142,7 +3144,7 @@ static __attribute__((noinline, cold)) NTSTATUS protect_conflict(DWORD *old, boo
 }
 /* the same beyond the limit of a 32-bit program: its last page may be the last one of the 4 GiB. A start in the program's own memory was not
  * recorded: STATUS_INVALID_PARAMETER as before */
-static __attribute__((noinline, cold)) NTSTATUS protect_past_limit(uintptr_t a, size_t size, DWORD *old, bool probe_user)
+static __attribute__((noinline, cold)) NTSTATUS protect_past_limit(uintptr_t a, size_t size, DWORD prot, DWORD *old, bool probe_user)
 {
     NTSTATUS st = (NTSTATUS)0xC0000005;
     if (!old || (probe_user && !tt_probe_write_range(old, sizeof *old, &st))) return st;
@@ -3152,7 +3154,7 @@ static __attribute__((noinline, cold)) NTSTATUS protect_past_limit(uintptr_t a, 
     mem_lock_leave();
     if (own) return (NTSTATUS)0xC000000D;
     *old = 0x01;
-    return protect_kept(a, size);
+    return protect_kept(a, size, prot);
 }
 /* VirtualFree and NtFreeVirtualMemory where nothing of the program's lies (st: what they say then) or where Windows keeps the memory for
  * itself (sweep111 q1440.vm.*.NtFreeVirtualMemory.*, VirtualFree.*) */
@@ -5743,7 +5745,7 @@ template <bool TR> static NTSTATUS virtual_protect_as(void *addr, SIZE_T size, D
     if (!tt_valid_protect_prot(prot) || ((prot & 0x100) && base_acc == 0x01))
         return (NTSTATUS)0xC0000045;   /* STATUS_INVALID_PAGE_PROTECTION */
     if (!size || beyond_limit(addr, size) || (uintptr_t)addr + size < (uintptr_t)addr || (uintptr_t)addr + size > ~(uintptr_t)0 - 0xFFFul)
-        return TT_64 || !size ? (NTSTATUS)0xC000000D /* STATUS_INVALID_PARAMETER */ : protect_past_limit((uintptr_t)addr, size, old, probe_user);
+        return TT_64 || !size ? (NTSTATUS)0xC000000D /* STATUS_INVALID_PARAMETER */ : protect_past_limit((uintptr_t)addr, size, prot, old, probe_user);
     tt_lazy_export_dir(addr, size);   /* a builtin's export directory not built yet: its real contents first */
     /* lpflOldProtect is probed before anything changes and written after mem_lock is dropped (bug: written under
      * it, an invalid or guard-page pointer was a fatal fault in the runtime; Windows: ERROR_NOACCESS).
@@ -5767,7 +5769,8 @@ template <bool TR> static NTSTATUS virtual_protect_as(void *addr, SIZE_T size, D
          * host ELFs/vDSO, uncommitted host PROT_NONE/MADV_GUARD_INSTALL guards, and ranges crossing
          * into regions[]. */
         uintptr_t lo_a = (uintptr_t)a, hi_a = lo_a + len;
-        if (uintptr_t kl, kh; old && kept_range(lo_a, &kl, &kh)) return refuse((uint32_t)protect_kept(lo_a, len));
+        /* (PAGE_READONLY, what KUSER_SHARED_DATA has: succeeds below, Windows was not asked) */
+        if (uintptr_t kl, kh; old && prot != 0x02 && kept_range(lo_a, &kl, &kh)) return refuse((uint32_t)protect_kept(lo_a, len, prot));
         bool free_pool = vm_touches_pool(lo_a, hi_a);
         region_node *ub = region_upper_bound(lo_a);
         bool crosses_reg = ub && (uintptr_t)ub->r.base < hi_a;
@@ -5863,7 +5866,7 @@ template <bool TR> static NTSTATUS virtual_protect_as(void *addr, SIZE_T size, D
         return conflict();   /* unallocated or cross-allocation range */
     }
     if (single_reg ? (n->r.state != MEM_COMMIT) : !range_in_allocation(n, a, len, true))
-        return refuse((n->r.flags & REG_F_SECURED) ? (uint32_t)protect_kept((uintptr_t)a, len) : 0xC000002D);   /* STATUS_NOT_COMMITTED: uncommitted MEM_RESERVE pages */
+        return refuse((n->r.flags & REG_F_SECURED) ? (uint32_t)protect_kept((uintptr_t)a, len, prot) : 0xC000002D);   /* STATUS_NOT_COMMITTED: uncommitted MEM_RESERVE pages */
     if ((n->r.flags & (1 | REG_F_SECURED)) && ((n->r.flags & 1) || secured_refuses(n->r.flags, prot)))
         return refuse(0xC0000045);   /* STATUS_INVALID_PAGE_PROTECTION: SEC_NO_CHANGE, a DIB section's bits */
     const DWORD rtype = n->r.type;
