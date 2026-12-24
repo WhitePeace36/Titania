@@ -6,6 +6,8 @@
  *           freed in larger portions, not one for each lock
  *           HEAP-RES-1 (i386): the address space is full: of the empty slabs kept for four heaps all but 2 MB are the program's to
  *           allocate with VirtualAlloc; the 2 MB are there for the next small blocks
+ *           HPU-1 (i386): a view that is refused because its address is in use, or no address of a program, is no lack of room: the heaps
+ *           keep their depots
  *   steps   WM5-7: a private heap that grows for blocks of two sizes in turn, with many free chunks that are a little too small for
  *           the smaller one: they are not all looked at with each block (instructions counted by tests/step_count.py)
  */
@@ -38,7 +40,7 @@ static void test_commits(void)
         end = now;
     }
     printf("%d blocks of 24000 bytes: pages were committed %d times\n", BLOCKS, commits);
-    CHECK(commits <= 100, "%d", commits);
+    CHECK(commits <= 100, "%d", commits);   /* (79 measured, 977 when each block had its own) */
     for (int i = 0; i < BLOCKS; i++) CHECK(b[i][0] == (BYTE)i && b[i][23999] == (BYTE)i, "block %d", i);
     CHECK(HeapValidate(h, 0, NULL), "the heap");
     for (int i = 0; i < BLOCKS; i++) CHECK(HeapFree(h, 0, b[i]), "block %d", i);
@@ -84,7 +86,7 @@ static void test_portions(void)
         CHECK(HeapValidate(h, 0, NULL) && HeapDestroy(h), "%lu", GetLastError());
     }
     printf("%d blocks for a thread with full caches: %d locks at most\n", TAKE, most);
-    CHECK(most <= 24, "%d", most);
+    CHECK(most <= 24, "%d", most);   /* (9 measured, 57 with a lock for each block) */
 }
 
 /* ---- HEAP-RES-1 */
@@ -107,10 +109,31 @@ static void test_reserve(void)
     for (int i = 0; i < small; i++) HeapFree(h, 0, b[i]);
     while (g_nhold) VirtualFree(g_hold[--g_nhold], 0, MEM_RELEASE);
     printf("full address space, %d KB of small blocks freed: VirtualAlloc finds %d KB\n", SLABS * 64, got * 64);
-    CHECK(got >= SLABS - 32 - 16, "%d of %d pieces of 64 KB", got, SLABS);
+    CHECK(got >= SLABS - 32 - 16, "%d of %d pieces of 64 KB", got, SLABS);   /* (32: the 2 MB that stay; 16: slack, the thread's cache and slabs with other blocks; 86 measured, 0 before) */
     CHECK(small == 200, "%d small blocks after that", small);
     for (int i = 0; i < 3; i++) CHECK(HeapDestroy(more[i]), "%lu", GetLastError());
     CHECK(HeapValidate(h, 0, NULL), "the heap");
+}
+
+/* ---- HPU-1 */
+static void test_refused_view(void)
+{
+    static void *b[MANY];
+    HANDLE h = GetProcessHeap(), map = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 65536, NULL);
+    void *at = map ? MapViewOfFile(map, FILE_MAP_WRITE, 0, 0, 0) : NULL;
+    CHECK(at != NULL, "%lu", GetLastError());
+    for (int beyond = 0; beyond <= !X64; beyond++) {   /* (a 64-bit program has 0x90000000) */
+        for (int i = 0; i < MANY; i++) b[i] = HeapAlloc(h, 0, BYTES);
+        for (int i = 0; i < MANY; i++) CHECK(HeapFree(h, 0, b[i]), "block %d", i);   /* (more than a thread keeps: the depot has them) */
+        LONGLONG before = p_test ? p_test(h, 0) : 0;
+        void *v = MapViewOfFileEx(map, FILE_MAP_WRITE, 0, 0, 0, beyond ? (void *)(ULONG_PTR)0x90000000 : at);
+        DWORD e = GetLastError();
+        int locks = (int)((p_test ? p_test(h, 0) : 0) - before);
+        printf("a view refused, address %s: %d locks of the heap\n", beyond ? "no program's" : "in use", locks);
+        CHECK(!v && (beyond || e == ERROR_INVALID_ADDRESS), "%p, error %lu", v, e);
+        CHECK(p_test && !locks, "%d", locks);
+    }
+    CHECK(UnmapViewOfFile(at) && CloseHandle(map), "%lu", GetLastError());
 }
 
 /* ---- WM5-7 */
@@ -136,7 +159,7 @@ static void test_two_sizes(void)
     for (int i = 0; i < CHUNKS; i++) CHECK(HeapFree(h, 0, small[i]), "block %d", i);
     with = two_sizes(h, ROUNDS);
     printf("a block of 28000 or 40000 bytes in turn: %d instructions, %d with %d free chunks that are too small\n", without, with, CHUNKS);
-    CHECK(with <= without + 5000, "%d, %d", without, with);
+    CHECK(with <= without + 5000, "%d, %d", without, with);   /* (322 more measured, 9000 when all were looked at each time) */
     CHECK(HeapValidate(h, 0, NULL) && HeapDestroy(h), "%lu", GetLastError());
 }
 
@@ -148,6 +171,7 @@ int main(int argc, char **argv)
     if (!strcmp(part, "grow")) {
         test_commits();
         test_portions();
+        test_refused_view();
         if (!X64) test_reserve();   /* (a 64-bit program cannot fill its address space) */
     } else if (!strcmp(part, "steps")) {
         test_two_sizes();
