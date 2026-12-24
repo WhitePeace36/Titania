@@ -2037,8 +2037,9 @@ int tt_mutex_lock_blocked(pthread_mutex_t *m)
     return r;
 }
 /* Whoever comes first takes a free lock, also ahead of the thread that was woken for it: no switch of threads for each short call.
- * A thread that uses the lock without a pause has it again each time, though, so after 1 ms of waiting it is kept for those that
- * wait (4; bug: measuring a layout that three threads measured in a loop took a fourth hundreds of turns). Never handed to one of
+ * A thread that uses the lock without a pause has it again each time, though, so while one sleeps that has waited for 1 ms it is
+ * kept for those that wait (4; bug: measuring a layout that three threads measured in a loop took a fourth hundreds of turns; again
+ * when only every second unlock did so: the same thread was woken for the others each time). Never handed to one of
  * them: it may be suspended. Who comes then waits 1 ms at most, and has waited too. */
 WINAPI bool tt::CallMutex::wait()
 {
@@ -2050,16 +2051,18 @@ WINAPI bool tt::CallMutex::wait()
             continue;
         }
         const uint64_t now = tt_monotonic_100ns();
-        if (c != 4) {
-            const uint32_t mark = since && now - since > 10000 ? 3 : 2;
-            if (c < mark && !state.compare_exchange_strong(c, mark, std::memory_order_relaxed)) continue;
-            if (c < mark) c = mark;
+        if (c == 1) {
+            if (!state.compare_exchange_strong(c, 2, std::memory_order_relaxed)) continue;
+            c = 2;
         }
         if (!since) since = now;
+        const bool is_late = now - since > 10000;
+        if (is_late) { late.fetch_add(2, std::memory_order_relaxed); tt_count_lock_wait = (uint32_t *)&late; }
         tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
         bool stop = tt_stop_due();
         if (!stop) tt_futex_wait((uint32_t *)&state, c, c == 4 ? &one_ms : NULL);
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+        if (is_late) { tt_count_lock_wait = NULL; late.fetch_sub(2, std::memory_order_relaxed); }
         if (stop) return false;
     }
     owner.store((uintptr_t)&tt_unwind_locks, std::memory_order_relaxed);
@@ -2069,7 +2072,7 @@ WINAPI bool tt::CallMutex::wait()
 /* (another thread may take the lock and free the object as soon as state says so: only its address is used after that) */
 WINAPI void tt::CallMutex::unlock_waited()
 {
-    state.exchange(state.load(std::memory_order_relaxed) == 3 ? 4 : 0, std::memory_order_release);
+    state.exchange(late.load(std::memory_order_relaxed) ? 4 : 0, std::memory_order_release);
     tt_futex_wake((uint32_t *)&state, 1);
 }
 /* Condition variables: a sequence word and a waiter count in the pthread_cond_t's storage, on futexes

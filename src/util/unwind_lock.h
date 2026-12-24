@@ -15,10 +15,11 @@ namespace tt {
 /* A recursive lock for the entries below, cheaper than a pthread mutex: a free one is a compare-and-swap, inline. No
  * no-suspend region. Its owner is named by the address of a variable of the thread. */
 struct CallMutex {
-    /* futex word: 0 free, 1 held, 2 held with waiters, 3 the same and one has waited for long, 4 free, but for those that waited */
+    /* futex word: 0 free, 1 held, 2 held with waiters, 4 free, but for those that waited */
     std::atomic<uint32_t> state{0};
     std::atomic<uintptr_t> owner{0};
     unsigned depth = 0;
+    std::atomic<uint32_t> late{0};   /* +2 for each that has waited for long and sleeps (tt_count_lock_wait: not one that is stopped) */
     __attribute__((always_inline)) bool try_lock()
     {
         uintptr_t self = (uintptr_t)&tt_unwind_locks;
