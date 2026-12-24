@@ -369,8 +369,10 @@ NTSTATUS alloc_ex(void **base, SIZE_T *size, ULONG type, ULONG prot, const ADDR_
     void *r = NULL;
     DWORD va_err = 0;
     if (constrained) {
-        uintptr_t lo = (uintptr_t)req.LowestStartingAddress, hi = req.HighestEndingAddress ? (uintptr_t)req.HighestEndingAddress : tt_max_app_address();
+        uintptr_t lo = (uintptr_t)req.LowestStartingAddress;
+        uintptr_t hi = req.HighestEndingAddress ? (uintptr_t)req.HighestEndingAddress : tt_vm_place_top();
         SIZE_T align = req.Alignment ? req.Alignment : 0x10000;
+        if (lo > hi || (lo && align > 0x10000 && (lo & (align - 1)))) return ST_INVALID_PARAMETER;
         /* from the runtime's own bookkeeping where it places the program's memory (64-bit), else searched */
         void *placed = tt_virtual_alloc_placed(n, type | MEM_RESERVE_, prot, lo, hi, align);
         if (placed != (void *)-1) {

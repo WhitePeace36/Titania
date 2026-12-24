@@ -1202,8 +1202,10 @@ static void thread_free_memory(tt_thread *t)
 #endif
     tt_tls_free_thread(t);
     free(t->init_ctx); t->init_ctx = NULL;
+    extern void tt_vm_gen_bump(void);
     if (t->owned_stack) {
         syscall(SYS_munmap, t->owned_stack, t->owned_stack_size);
+        tt_vm_gen_bump();
         t->owned_stack = NULL;
         t->owned_stack_size = 0;
     }
@@ -1215,6 +1217,7 @@ static void thread_free_memory(tt_thread *t)
     if (t->ntb_stack) {
         tt_vm_unhide_range(t->ntb_stack, t->ntb_stack_size);
         syscall(SYS_munmap, t->ntb_stack, t->ntb_stack_size);
+        tt_vm_gen_bump();
         t->ntb_stack = NULL;
         t->ntb_stack_size = 0;
     }
@@ -1225,6 +1228,7 @@ static void thread_free_memory(tt_thread *t)
     if (blk) {
         tt_vm_unhide_range(blk, SYSSTACK_TOTAL + ALTSTACK_SIZE);
         syscall(SYS_munmap, blk, (size_t)THREAD_BLOCK);
+        tt_vm_gen_bump();
     }
 }
 /* An ended CreateThread thread (ended: the caller, about to return from its start routine) is listed until
@@ -4124,5 +4128,10 @@ extern "C" int munmap(void *addr, size_t len)
             }
         }
     }
-    return (int)syscall(SYS_munmap, addr, len);
+    int r = (int)syscall(SYS_munmap, addr, len);
+    if (r == 0) {
+        extern void tt_vm_gen_bump(void);
+        tt_vm_gen_bump();
+    }
+    return r;
 }

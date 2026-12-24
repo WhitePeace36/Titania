@@ -6134,6 +6134,12 @@ run "test_startup_perf_p3_1440 vdf (UNF-12, UNF-19: Valve VDF parser with commen
     mkfifo "$d/steam/config/libraryfolders.vdf" 2>/dev/null || true
     env -u TITANIA_PROTON HOME="$d" STEAM_COMPAT_CLIENT_INSTALL_PATH="$d/steam" WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_BUNDLED=0 TITANIA_STRICT=1 ../titania hello.exe >/dev/null
     rc=$?; command rm -rf "$d"; [ "$rc" = 7 ] && echo "STARTUP_PERF_P3 VDF OK"'
+if [ -e "$_other/tests/test_vm_hbroker_p2p3_1440.exe" ]; then
+    run "test_vm_hbroker_p2p3_1440 xthread (W19-189: cross-bitness CreateRemoteThread/Ex, NtCreateThreadEx, RtlCreateUserThread, GetThreadContext)" "TEST_VM_HBROKER_P2P3_1440 XTHREAD OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_vm_hbroker_p2p3_1440.exe xthread "Z:$PWD/$_other/tests/test_vm_hbroker_p2p3_1440.exe"
+fi
+run "test_vm_hbroker_p2p3_1440 nonlaa (W11-3g: non-LAA VirtualAlloc2 LowestStartingAddress stays below 2 GiB and boundary 0x7FFF0000)" "TEST_VM_HBROKER_P2P3_1440 NONLAA OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_vm_hbroker_p2p3_1440.exe nonlaa
+run "test_vm_hbroker_p2p3_1440 vqbatch (ANTI-13: batched cross-process VirtualQueryEx coherence and RPC speedup)" "TEST_VM_HBROKER_P2P3_1440 VQBATCH OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_vm_hbroker_p2p3_1440.exe vqbatch
+run "test_vm_hbroker_p2p3_1440 turn (LPF-9: hbroker turn_enter/turn_leave waiter-gated condvar stress)" "TEST_VM_HBROKER_P2P3_1440 TURN OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_vm_hbroker_p2p3_1440.exe turn
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

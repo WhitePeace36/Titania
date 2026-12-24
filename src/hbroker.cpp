@@ -72,7 +72,6 @@ uint64_t tt_proc_start(pid_t pid);
 bool tt_proc_alive(pid_t pid, uint64_t start);
 bool tt_pid_alive(pid_t pid);
 uint64_t tt_pidns_id(void);
-bool tt_other_runtime_candidates(char cand[4][PATH_MAX]);   /* process.cpp */
 extern bool tt_xembed_serve(int sock, uint32_t child, uint32_t parent, pid_t peer, uint32_t via, int *redirect, uint64_t *asked);   /* xwindow.cpp */
 void tt_memory_mark_no_change(void *alloc_base);   /* kernel32_vm.cpp */
 NTSTATUS tt_memory_unmap_refused(const void *p);   /* kernel32_vm.cpp */
@@ -94,6 +93,7 @@ bool tt_vm_ws_materialize(const void *addr, size_t len);                        
 DWORD tt_ntstatus_to_dos_error(NTSTATUS s);                                       /* kernel32.cpp */
 ULONG tt_vm_region_type(const void *addr, DWORD type);                            /* kernel32_ext.cpp */
 int tt_virtual_query_region(const void *, void **, DWORD *, DWORD *, SIZE_T *, SIZE_T *); /* kernel32_vm.cpp */
+uint32_t tt_virtual_query_batch(const void *, tt_vm_mbi *, uint32_t, uint32_t *, uint64_t *, DWORD *); /* kernel32_vm.cpp */
 
 int tt_hb_test_winask_delay;   /* test hook (TitaniaXembedTest -5): ms our listener waits before answering HB_WINASK */
 namespace {
@@ -128,6 +128,23 @@ static_assert(sizeof(tt_vm_mbi) == 40 && offsetof(tt_vm_mbi, alloc_prot) == 24 &
 static_assert(sizeof(tt_vm_region) == 32 && offsetof(tt_vm_region, alloc_prot) == 24 && offsetof(tt_vm_region, region_type) == 28 &&
               sizeof(hb_vm) + sizeof(tt_vm_region) < sizeof(hb_msg::path), "one layout for 32- and 64-bit processes");
 static_assert(sizeof(hb_msg) == 1088 && offsetof(hb_msg, status) == 16 && offsetof(hb_msg, e) == 24 && offsetof(hb_msg, path) == 64, "one layout for 32- and 64-bit processes");
+constexpr uint32_t VQ_BATCH_EXTRA_MAX = 23;   /* 1 in a.mbi + 23 in r.path tail = 24 regions/RPC (ANTI-13) */
+static_assert(sizeof(hb_vm) + VQ_BATCH_EXTRA_MAX * sizeof(tt_vm_mbi) <= sizeof(hb_msg::path), "VQ batch fits in hb_msg::path");
+struct vq_cache_slot {
+    pid_t pid;
+    uint64_t start;
+    DWORD il;
+    const uint64_t *gen_ptr;
+    uint64_t gen_val;
+    uint32_t count;
+    uint32_t priv_mask;
+    uint64_t stamp;
+    tt_vm_mbi entries[VQ_BATCH_EXTRA_MAX + 1];
+};
+constexpr int VQ_CACHE_SLOTS = 4;
+pthread_mutex_t vq_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+vq_cache_slot vq_cache[VQ_CACHE_SLOTS];
+uint64_t vq_cache_seq;
 
 const char *rt_dir;   /* tt_rt_dir, "" when none is usable */
 pthread_mutex_t rt_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -236,77 +253,21 @@ bool peer_same_ns(pid_t pid)
     if (stat(p, &st)) return tt_pidns_id() <= 1;   /* (no /proc of ours: the uid decides, as before) */
     return (uint64_t)st.st_ino == tt_pidns_id();
 }
-/* The Titania runtimes a peer may run (S1): this one and the other architecture's (tt_other_runtime_candidates), by
- * file (dev, inode: also the "wine64-preloader"/"wine-preloader" hard link) and by path. Set up once (runtimes_once) before the first
- * check, read-only after that. */
-struct rt_file { dev_t dev; ino_t ino; char path[PATH_MAX]; };
-rt_file runtimes[8];
-int n_runtimes;
-void runtimes_init()
-{
-    auto add = [](const char *p, bool link) {
-        if (n_runtimes >= 8 || !p[0]) return;
-        rt_file &r = runtimes[n_runtimes];
-        struct stat st;
-        if (stat(p, &st)) return;
-        if (link) { if (!tt_exe_link_path(p, r.path)) r.path[0] = 0; }
-        else if (!realpath(p, r.path)) r.path[0] = 0;
-        r.dev = st.st_dev; r.ino = st.st_ino;
-        n_runtimes++;
-    };
-    add("/proc/self/exe", true);
-    /* this runtime's directory under both names (L2: across an upgrade, "<dir>/wine64-preloader (deleted)" or
-     * ".../wine-preloader (deleted)" is the runtime as much as "<dir>/titania (deleted)", and a listener running as a
-     * preloader knows "titania") */
-    static char cand[4][PATH_MAX], own[3][PATH_MAX];   /* (the listener's small stack) */
-    if (n_runtimes && runtimes[0].path[0]) {
-        const char *sl = strrchr(runtimes[0].path, '/');
-        int dl = sl ? (int)(sl - runtimes[0].path) : 0;
-        snprintf(own[0], PATH_MAX, "%.*s/titania", dl, runtimes[0].path);
-        snprintf(own[1], PATH_MAX, "%.*s/%s", dl, runtimes[0].path, TT_64 ? "wine64-preloader" : "wine-preloader");
-        /* and the other runtime's preloader in the installed layout (review 184 L3; its titania is a candidate) */
-        int pl = dl;   /* the parent of this runtime's directory: compared with /proc/<pid>/exe, so no ".." */
-        while (pl > 0 && runtimes[0].path[pl - 1] != '/') pl--;
-        snprintf(own[2], PATH_MAX, "%.*s%s", pl, runtimes[0].path, TT_64 ? "i386/wine-preloader" : "x86_64/wine64-preloader");
-        for (char *o : { own[0], own[1], own[2] }) {
-            if (!strcmp(o, runtimes[0].path) || n_runtimes >= 8) continue;
-            rt_file &r = runtimes[n_runtimes++];   /* by path alone: the file there may be the new one of an upgrade */
-            snprintf(r.path, PATH_MAX, "%s", o); r.dev = (dev_t)-1; r.ino = (ino_t)-1;
-        }
-    }
-    if (tt_other_runtime_candidates(cand)) for (auto &c : cand) add(c, false);
-}
 /* test hook (TITANIA_TEST_HOOKS=1): ms the variable names, slept where a loaded machine preempts (review 141 R1) */
 int test_delay(const char *var)
 {
     const char *h = getenv("TITANIA_TEST_HOOKS"), *v = getenv(var);
     return h && *h == '1' && v ? atoi(v) : 0;
 }
-pthread_once_t runtimes_once = PTHREAD_ONCE_INIT;   /* the listener, and tt_hb_peer_ok on any thread */
-/* S1: the peer is a Titania process. The broker exports, installs and closes handles and drives windows for whoever
- * asks, so a request is served only for a process that runs a Titania runtime (its /proc/<pid>/exe is one of
- * `runtimes`); Titania's own access checks (the PROCESS_DUP_HANDLE right of the caller's process handles:
- * DuplicateHandle, sync.cpp; the creator alone for HB_THREAD) run in that process, whose handle tables are its own.
- * A program that does not speak through a Titania runtime is refused. This is not a boundary between programs of one
- * user (review 141 H1): such code can run a Titania runtime itself (a PE that calls OpenProcess and DuplicateHandle,
- * as Windows allows a same-user process), or exec one right after sending. pidfd: the process's pidfd (SO_PEERPIDFD,
- * SCM_PIDFD), so a process that ended before the check cannot have left its pid to another one; -1 with
- * need_pidfd: refused (it was reaped), without: an old kernel, the pid alone. Without a /proc of this namespace
- * nothing can be checked and the uid decides, as before. */
-/* 1: /proc/<pid>/exe matches one of `runtimes`, 0: readable and not ours, -1: stat failed (gone / EACCES / no /proc) */
+/* S1: the peer is a Titania process. Shared allowlist lives in util/runtime_exe.h / proclist.cpp (UNF-14). */
+/* 1: /proc/<pid>/exe matches one of the Titania runtimes, 0: readable and not ours, -1: stat failed (gone / EACCES / no /proc) */
 int exe_matches_runtime(pid_t pid)
 {
     if (pid <= 0) return 0;
     if (pid == getpid()) return 1;
     static const int foreign = test_delay("TITANIA_TEST_HB_FOREIGN");   /* test hook: every other process runs another Titania (2: serve finds out) */
     if (foreign == 1) return 0;
-    char p[48]; snprintf(p, sizeof p, "/proc/%d/exe", (int)pid);
-    struct stat st;
-    if (stat(p, &st)) return -1;
-    for (int i = 0; i < n_runtimes; i++) if (runtimes[i].dev == st.st_dev && runtimes[i].ino == st.st_ino) return 1;
-    char path[PATH_MAX];
-    if (tt_exe_link_path(p, path)) for (int i = 0; i < n_runtimes; i++) if (runtimes[i].path[0] && !strcmp(runtimes[i].path, path)) return 1;
-    return 0;
+    return tt_pid_is_runtime_exe(pid);
 }
 bool peer_is_titania(pid_t pid, int pidfd, bool need_pidfd)
 {
@@ -465,12 +426,13 @@ struct op_turn { int c; op_turn *next; };
 op_turn *turns;
 pthread_mutex_t turn_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t turn_cond = PTHREAD_COND_INITIALIZER;
+int turn_waiters;
 void turn_enter(op_turn *t, int c)
 {
     tt::ScopedLock l(turn_lock);
     *t = { c, turns }; turns = t;
     for (op_turn *o = t->next; o; ) {
-        if (gave_up(o->c)) { pthread_cond_wait(&turn_cond, &turn_lock); o = t->next; }
+        if (gave_up(o->c)) { turn_waiters++; pthread_cond_wait(&turn_cond, &turn_lock); turn_waiters--; o = t->next; }
         else o = o->next;
     }
 }
@@ -478,7 +440,7 @@ void turn_leave(op_turn *t)   /* before its socket is closed */
 {
     tt::ScopedLock l(turn_lock);
     for (op_turn **o = &turns; *o; o = &(*o)->next) if (*o == t) { *o = t->next; break; }
-    pthread_cond_broadcast(&turn_cond);
+    if (turn_waiters > 0) pthread_cond_broadcast(&turn_cond);
 }
 /* HB_THREAD (our main thread) and HB_TTHREAD (any thread of ours by its id: another process's OpenThread handle, a
  * debugger's thread handles): the operation and its answer on c. HB_TTHREAD's rights were checked on its side, by its
@@ -494,7 +456,7 @@ bool thread_op_work(int c, const hb_msg &m, CONTEXT *ctx, size_t ctx_got, pid_t 
     DWORD il = q.il, rec;
     if (m.op != HB_THREAD && tt_spawn_child_il(sender, &rec) && rec < il) il = rec;
     if (m.op == HB_THREAD ? !tt_spawn_thread_caller_ok(sender) : il < tt_process_il()) r.status = ERROR_ACCESS_DENIED;
-    else if (has_ctx && m.access != (TT_64 ? 0x8664u : 0x14Cu)) r.status = ERROR_NOT_SUPPORTED;   /* the other runtime's CONTEXT */
+    else if (has_ctx && m.access != (TT_64 ? 0x8664u : 0x14Cu)) r.status = TT_64 && m.access == 0x14Cu ? ERROR_INVALID_PARAMETER : ERROR_NOT_SUPPORTED;   /* 32->64 GetThreadContext: 87 (Win11 26100) */
     else if (ctx_got != (has_ctx ? sizeof *ctx : 0) && !(has_ctx && ctx_got == sizeof(tt_ctx_ymm<CONTEXT>))) r.status = ERROR_INVALID_PARAMETER;
     else if (m.op == HB_THREAD) {
         DWORD out = 0;
@@ -887,7 +849,7 @@ int serve(int c, bool need_pidfd)
         uint64_t hi = q.hi;
         if (m.access == 0x14Cu && (!hi || hi > 0xFFFFFFFFull)) hi = 0xFFFFFFFFull;   /* a 32-bit caller: what it can address */
         void *addr = (void *)(uintptr_t)q.addr;
-        if (m.handle == TT_VM_CREATE_THREAD && m.access != (TT_64 ? 0x8664u : 0x14Cu)) { err = ERROR_NOT_SUPPORTED; a.ntst = 0xC00000BBu; }
+        if (m.handle == TT_VM_CREATE_THREAD && TT_64 && m.access != 0x8664u) { err = ERROR_ACCESS_DENIED; a.ntst = 0xC0000022u; }   /* 32->64 refused, 64->32 allowed (Win11 26100 W19-189) */
         else if (!TT_64 && m.handle == TT_VM_QUERY && q.type && q.addr > tt_max_app_address() && q.addr < 0x7FFFFFFF0000ull) {
             /* a 64-bit program walks our address space, which goes on for it (tt_vm_query_other): reserved, as we see it below
              * 4 GB. addr 2: it knows the 64-bit modules up there */
@@ -932,12 +894,26 @@ int serve(int c, bool need_pidfd)
         case TT_VM_QUERY: {
             /* a ReadProcessMemory failed there: memory of ours that is only filled or opened when it is touched (before the
              * query, which fills an export directory too; bug: then it was said to be nothing new) */
-            if (q.size) a.size = (uint64_t)tt_lazy_export_dir(addr, (size_t)q.size) | (uint64_t)tt_vm_ws_materialize(addr, (size_t)q.size);
-            struct { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; TT_PAD64(pad0) SIZE_T RegionSize; DWORD State, Protect, Type; TT_PAD64(pad1) } mb;
-            if (!tt_virtual_query(addr, &mb, sizeof mb, &err)) { if (!err) err = ERROR_INVALID_PARAMETER; break; }
-            a.mbi.base = (uintptr_t)mb.BaseAddress; a.mbi.alloc_base = (uintptr_t)mb.AllocationBase; a.mbi.size = mb.RegionSize;
-            a.mbi.alloc_prot = mb.AllocationProtect; a.mbi.state = mb.State; a.mbi.protect = mb.Protect; a.mbi.type = mb.Type;
-            a.addr = tt_vm_page_is_private(addr) ? 1u : 0u;
+            if (q.size) {
+                a.size = (uint64_t)tt_lazy_export_dir(addr, (size_t)q.size) | (uint64_t)tt_vm_ws_materialize(addr, (size_t)q.size);
+                struct { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; TT_PAD64(pad0) SIZE_T RegionSize; DWORD State, Protect, Type; TT_PAD64(pad1) } mb;
+                if (!tt_virtual_query(addr, &mb, sizeof mb, &err)) { if (!err) err = ERROR_INVALID_PARAMETER; break; }
+                a.mbi.base = (uintptr_t)mb.BaseAddress; a.mbi.alloc_base = (uintptr_t)mb.AllocationBase; a.mbi.size = mb.RegionSize;
+                a.mbi.alloc_prot = mb.AllocationProtect; a.mbi.state = mb.State; a.mbi.protect = mb.Protect; a.mbi.type = mb.Type;
+                a.addr = tt_vm_page_is_private(addr) ? 1u : 0u;
+                break;
+            }
+            tt_vm_mbi batch[VQ_BATCH_EXTRA_MAX + 1];
+            uint32_t pmask = 0;
+            uint64_t g0 = 0;
+            uint32_t got = tt_virtual_query_batch(addr, batch, VQ_BATCH_EXTRA_MAX + 1, &pmask, &g0, &err);
+            if (!got) { if (!err) err = ERROR_INVALID_PARAMETER; break; }
+            a.mbi = batch[0];
+            a.addr = pmask & 1u;
+            a.hi = g0;
+            a.old = pmask;
+            a.prot = got - 1u;
+            if (got > 1) memcpy(r.path + sizeof a, &batch[1], (size_t)(got - 1u) * sizeof(tt_vm_mbi));
             break;
         }
         case TT_VM_HCOUNT: a.addr = (uint64_t)tt_handle_enum(NULL, 0, false); break;
@@ -1114,7 +1090,7 @@ void *listener(void *arg)
 {
     int s = (int)(intptr_t)arg;
     pthread_setname_np(pthread_self(), "tt-hbroker");
-    pthread_once(&runtimes_once, runtimes_init);
+    tt_runtime_exe_init();
     const int accept_delay = test_delay("TITANIA_TEST_HB_ACCEPT_DELAY");   /* between accept and the connector's check */
     int busy = test_delay("TITANIA_TEST_HB_BUSY");   /* before the first request is served, once */
     enum { MAXC = 64, KEEP_MS = 1000 };
@@ -1295,7 +1271,7 @@ bool connect_thread_op(int s, pid_t pid, uint64_t start, bool once, int step = 1
     for (int ms = 0; connect(s, (sockaddr *)&a, al); ) {
         if (errno == EINTR) continue;
         if (once || (errno != ECONNREFUSED && errno != ENOENT && errno != EAGAIN) || (ms += step) > WAIT_MAX_MS || !peer_runs(pid, start)) return false;
-        if (ms == 10) { pthread_once(&runtimes_once, runtimes_init); if (exe_matches_runtime(pid) != 1) return false; }
+        if (ms == 10) { if (exe_matches_runtime(pid) != 1) return false; }
         usleep((useconds_t)step * 1000);
     }
     return true;
@@ -1374,12 +1350,11 @@ int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *
     int tries = 0;
     int titania_peer = -1;   /* fast + ENOENT: a newly started Titania sibling may not have bound its socket yet; host processes fail at once */
     /* a host program has no broker and never gets one, and would not be a peer (bug: each request about one took 5 s) */
-    auto host = [pid] { pthread_once(&runtimes_once, runtimes_init); return exe_matches_runtime(pid) == 0; };
+    auto host = [pid] { return exe_matches_runtime(pid) == 0; };
     while (connect(s, (sockaddr *)&a, al)) {
         int e = errno;
         if (e == EINTR) continue;
         if (!win && titania_peer < 0) {
-            pthread_once(&runtimes_once, runtimes_init);
             titania_peer = exe_matches_runtime(pid) == 1 ? 1 : 0;
         }
         bool fast_retry = fast && (e == ECONNREFUSED || (e == ENOENT && titania_peer == 1)) && !tt_proc_stopped(pid);
@@ -1406,7 +1381,7 @@ int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *
     /* closed before it was read (these two errors say so: the listener had no place for it): not carried out, asked again.
      * Not of a process of another Titania installation: it refuses us for good (connector_ok) */
     if (!win && (io_err == ECONNRESET || io_err == EPIPE) && again < 50 && peer_runs(pid, start) &&
-        (pthread_once(&runtimes_once, runtimes_init), exe_matches_runtime(pid) == 1)) {
+        exe_matches_runtime(pid) == 1) {
         usleep(1000);
         return call(pid, m, fd, reply, reply_fd, keep, transport_err, extra, extra_len, extra_got, req, req_len, again + 1);
     }
@@ -1420,7 +1395,7 @@ int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *
  * side connected. */
 bool tt_hb_peer_ok(int c)
 {
-    pthread_once(&runtimes_once, runtimes_init);
+    tt_runtime_exe_init();
     return connector_ok(c);
 }
 /* the directory for the brokers' sockets (see the top), "" when there is none */
@@ -1706,7 +1681,6 @@ static bool peer_dead_on_err(pid_t pid, bool transport_err)
 {
     if (!transport_err) return false;
     int saved_errno = errno;
-    pthread_once(&runtimes_once, runtimes_init);
     bool dead = exe_matches_runtime(pid) != 0;
     errno = saved_errno;
     return dead;
@@ -2047,6 +2021,17 @@ void tt_hbroker_forget(pid_t pid)
         tt::ScopedLock l(idle_lock);
         for (idle_conn &x : idle) if (x.pid == pid) idle_drop(x);
     }
+    void *drop_vq_gen = nullptr;
+    {
+        tt::ScopedLock l(vq_cache_lock);
+        for (vq_cache_slot &s : vq_cache) {
+            if (s.pid == pid) {
+                if (s.gen_ptr) drop_vq_gen = (void *)s.gen_ptr;
+                s = {};
+            }
+        }
+    }
+    if (drop_vq_gen) munmap(drop_vq_gen, 4096);
     tt::ScopedLock l(pc_lock);   /* and what tt_proc_alive keeps to watch it: made again when someone asks */
     for (pcache &c : pc) if (c.pid == pid) { if (c.pidfd >= 0) close(c.pidfd); c = { 0, 0, -1, false, false }; }
 }
@@ -2054,12 +2039,82 @@ void tt_hbroker_forget(pid_t pid)
 DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type, DWORD prot, uint64_t hi, uint64_t *out, tt_vm_mbi *mbi, NTSTATUS *ntst_out, uint64_t *out_size)
 {
     static_assert(sizeof(hb_vm) <= sizeof(((hb_msg *)0)->path), "HB_VM in the message");
-    hb_msg m = {}; m.op = HB_VM; m.handle = (uint32_t)op; m.access = TT_64 ? 0x8664u : 0x14Cu;
-    if (op == TT_VM_QUERY || op == TT_VM_HCOUNT || op == TT_VM_IL) m.flags = HB_KEEP;
-    hb_vm q = {}; q.addr = addr; q.size = size; q.hi = hi; q.type = type; q.prot = prot; q.il = tt_process_il();
+    DWORD il = tt_process_il();
     /* test hook: a sender that claims a level it does not have (the receiver caps a child's claim at what it recorded) */
     static const int claim = test_delay("TITANIA_TEST_HB_CLAIM_IL");
-    if (claim) q.il = (uint32_t)claim;
+    if (claim) il = (uint32_t)claim;
+
+    /* ANTI-13: serve sequential cross-process VirtualQueryEx / NtQueryVirtualMemory walks from the
+     * vm_gen-validated batch cache whenever target vm_gen is unchanged and target is still alive. */
+    const bool can_vq_cache = (op == TT_VM_QUERY && size == 0);
+    uint64_t slot_start = 0;
+    if (can_vq_cache) {
+        const uint64_t page = addr & ~UINT64_C(0xFFF);
+        bool hit = false;
+        tt_vm_mbi hit_mbi = {};
+        uint64_t hit_priv = 0, hit_start = 0;
+        {
+            tt::ScopedLock l(vq_cache_lock);
+            for (vq_cache_slot &s : vq_cache) {
+                if (s.pid != pid) continue;
+                if (s.gen_ptr) slot_start = s.start;
+                if (s.il != il || !s.gen_ptr || !s.count) break;
+                if (__atomic_load_n(s.gen_ptr, __ATOMIC_ACQUIRE) != s.gen_val) { s.count = 0; break; }
+                for (uint32_t i = 0; i < s.count; i++) {
+                    const tt_vm_mbi &e = s.entries[i];
+                    if (page < e.base || page - e.base >= e.size) continue;
+                    /* For out != NULL && type == 0 (QueryWorkingSetEx private bit), per-page COW flags
+                     * can differ inside a merged committed image/mapped region unless page == e.base. */
+                    if (out && type == 0 && page != e.base && e.state == 0x1000 /* MEM_COMMIT */ && e.type != 0x20000 /* MEM_PRIVATE */)
+                        break;
+                    hit_mbi = e;
+                    hit_mbi.base = page;
+                    hit_mbi.size = (e.base + e.size) - page;
+                    hit_priv = (s.priv_mask >> i) & 1u;
+                    hit_start = s.start;
+                    s.stamp = ++vq_cache_seq;
+                    hit = true;
+                    break;
+                }
+                break;
+            }
+        }
+        if (hit) {
+            if (tt_proc_alive(pid, hit_start)) {
+                tt_hb_vm_noanswer = false;
+                if (ntst_out) *ntst_out = 0;
+                if (out) *out = hit_priv;
+                if (out_size) *out_size = 0;
+                if (mbi) *mbi = hit_mbi;
+                return 0;
+            }
+            /* Target exited or PID recycled: evict stale entry and fall through to RPC (which fails). */
+            void *dead_gen = nullptr;
+            {
+                tt::ScopedLock l(vq_cache_lock);
+                for (vq_cache_slot &s : vq_cache) {
+                    if (s.pid == pid && s.start == hit_start) {
+                        dead_gen = (void *)s.gen_ptr;
+                        s = {};
+                        break;
+                    }
+                }
+            }
+            if (dead_gen) munmap(dead_gen, 4096);
+            slot_start = 0;
+        }
+    }
+
+    /* Snapshot peer start time BEFORE the RPC to prevent cross-RPC PID-reuse ABA when populating vq_cache. */
+    uint64_t req_start = 0;
+    if (can_vq_cache) {
+        if (slot_start && tt_proc_alive(pid, slot_start)) req_start = slot_start;
+        else req_start = tt_proc_start(pid);
+    }
+
+    hb_msg m = {}; m.op = HB_VM; m.handle = (uint32_t)op; m.access = TT_64 ? 0x8664u : 0x14Cu;
+    if (op == TT_VM_QUERY || op == TT_VM_HCOUNT || op == TT_VM_IL) m.flags = HB_KEEP;
+    hb_vm q = {}; q.addr = addr; q.size = size; q.hi = hi; q.type = type; q.prot = prot; q.il = il;
     memcpy(m.path, &q, sizeof q);
     hb_msg r; int fd;
     DWORD err = (DWORD)call(pid, m, -1, &r, &fd);
@@ -2074,6 +2129,74 @@ DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type,
     if (a.err) return a.err;
     if (out_size) *out_size = a.size;
     if (mbi && op == TT_VM_QUERY) *mbi = a.mbi;
+
+    if (can_vq_cache && req_start && a.hi != 0 && a.addr != 2 && a.prot <= VQ_BATCH_EXTRA_MAX && tt_proc_alive(pid, req_start)) {
+        const uint32_t cnt = 1u + a.prot;
+        const uint64_t *have_gen = nullptr;
+        uint64_t have_start = 0;
+        {
+            tt::ScopedLock l(vq_cache_lock);
+            for (const vq_cache_slot &s : vq_cache) {
+                if (s.pid == pid && s.gen_ptr) { have_gen = s.gen_ptr; have_start = s.start; break; }
+            }
+        }
+        const bool stale_gen = have_gen && have_start != req_start;
+        const uint64_t *new_gen = nullptr;
+        if ((!have_gen || stale_gen) && !tt_proc_stopped(pid)) {
+            const uint64_t *gp = tt_hbroker_vm_gen(pid);
+            /* Re-verify peer identity after fetching gen fd so a recycled PID cannot bind P1's MBI batch to P2's gen page. */
+            if (gp) {
+                if (tt_proc_alive(pid, req_start) && tt_proc_start(pid) == req_start) new_gen = gp;
+                else munmap((void *)gp, 4096);
+            }
+        }
+        void *drop1 = nullptr, *drop2 = nullptr;
+        {
+            tt::ScopedLock l(vq_cache_lock);
+            int idx = -1;
+            for (int i = 0; i < VQ_CACHE_SLOTS; i++) {
+                if (vq_cache[i].pid == pid) { idx = i; break; }
+            }
+            if (idx < 0) {
+                for (int i = 0; i < VQ_CACHE_SLOTS; i++) {
+                    if (!vq_cache[i].pid) { idx = i; break; }
+                }
+            }
+            if (idx < 0) {
+                idx = 0;
+                for (int i = 1; i < VQ_CACHE_SLOTS; i++)
+                    if (vq_cache[i].stamp < vq_cache[idx].stamp) idx = i;
+            }
+            vq_cache_slot &s = vq_cache[idx];
+            if (s.pid != pid) {
+                drop1 = (void *)s.gen_ptr;
+                s = {};
+                s.pid = pid;
+            } else if (stale_gen && s.gen_ptr == have_gen) {
+                drop1 = (void *)s.gen_ptr;
+                s.gen_ptr = nullptr;
+                s.start = 0;
+                s.count = 0;
+            }
+            if (new_gen) {
+                if (!s.gen_ptr) { s.gen_ptr = new_gen; s.start = req_start; }
+                else drop2 = (void *)new_gen;
+            }
+            if (s.gen_ptr && s.start == req_start && __atomic_load_n(s.gen_ptr, __ATOMIC_ACQUIRE) == a.hi) {
+                s.il = il;
+                s.gen_val = a.hi;
+                s.priv_mask = a.old;
+                s.count = cnt;
+                s.stamp = ++vq_cache_seq;
+                s.entries[0] = a.mbi;
+                if (cnt > 1) memcpy(&s.entries[1], r.path + sizeof a, (size_t)(cnt - 1u) * sizeof(tt_vm_mbi));
+            } else {
+                s.count = 0;
+            }
+        }
+        if (drop1) munmap(drop1, 4096);
+        if (drop2) munmap(drop2, 4096);
+    }
     return 0;
 }
 /* remote MemoryMappedFilenameInformation (TT_VM_MAPPED_NAME): returns 0 + UTF-8 NT path, or exact NTSTATUS */

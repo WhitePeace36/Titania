@@ -12111,3 +12111,13 @@ src/util/vdf.h                  ^test_startup_perf_p3_1440 vdf\b
 src/anticheat.cpp               ^test_startup_perf_p3_1440 vdf\b
 src/proton.cpp                  ^test_startup_perf_p3_1440 vdf\b
 tests/test_startup_perf_p3_1440.c ^test_startup_perf_p3_1440\b
+# test_vm_hbroker_p2p3_1440: W19-189, W11-3g, ANTI-13, LPF-9, UNF-14
+src/hbroker.cpp                      ^test_vm_hbroker_p2p3_1440\b
+src/proclist.cpp                     ^test_vm_hbroker_p2p3_1440\b
+src/ntdll_thread.cpp                 ^test_vm_hbroker_p2p3_1440\b
+src/process_thread.cpp               ^test_vm_hbroker_p2p3_1440\b
+src/kernel32_vm.cpp                  ^test_vm_hbroker_p2p3_1440\b
+src/ntdll_vm.cpp                     ^test_vm_hbroker_p2p3_1440\b
+src/process.cpp                      ^test_vm_hbroker_p2p3_1440\b
+src/util/runtime_exe.h               ^test_vm_hbroker_p2p3_1440\b
+tests/test_vm_hbroker_p2p3_1440.c    ^test_vm_hbroker_p2p3_1440\b
