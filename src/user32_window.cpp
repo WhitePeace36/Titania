@@ -494,6 +494,13 @@ static void unpromote_owners_locked(tt_window *w);
 /* unicode: the strings' kind; kind: the window's kind for the system controls (the creating API's) */
 static void apply_create_minmax(tt_window *w, int cmd);
 extern "C" { void tt_mdi_child_created(HWND client, HWND child); }
+/* w is marked destroyed: nobody gets an answer from it any more */
+static void sent_drop_to(tt_window *w)
+{
+    if (!w->thread) return;
+    queue_ref ref(w->thread);
+    if (ref.q != &dead_queue) sent_drop_waiting(ref.q, w->hwnd);
+}
 static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWORD style, int x, int y, int cx, int cy,
                           HWND parent, HMENU menu, HINSTANCE inst, void *param, bool unicode, bool kind)
 {
@@ -720,6 +727,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
             TT_TRACE("CreateWindow cancelled by a CBT hook\n");
             if (!__atomic_exchange_n(&w->destroyed, true, __ATOMIC_SEQ_CST))
                 __atomic_sub_fetch(&win_live_count, 1, __ATOMIC_RELEASE);
+            sent_drop_to(w);
             implicit_attach_detach(w->hwnd);
             { extern void tt_scroll_forget(HWND); tt_scroll_forget(w->hwnd); }   /* tt_scroll_created ran above */
             tt_menu_window_destroyed(w->hwnd, class_menu);
@@ -1794,7 +1802,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     implicit_attach_detach(h);
     tt_user32_focus_window_destroyed(h);   /* shell_ext: property store, animations, appbar, theme/notify state */
     tt_user32_purge_window_msgs(w->thread, h);
-    if (w->thread) { queue_ref ref(w->thread); if (ref.q != &dead_queue) sent_drop_waiting(ref.q, h); }
+    sent_drop_to(w);
     props_free(w);              /* the system removes properties left after WM_NCDESTROY */
     if (w->wrgn) {
         pthread_mutex_lock(&tt_wrgn_lock);

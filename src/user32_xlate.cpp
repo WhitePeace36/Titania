@@ -624,8 +624,7 @@ bool tt_user32::send_message_ex(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t fr
          * and the end of the window or its thread (sent_drop). Those two are looked at once more here: they may have come before
          * the message was queued. A handler that destroys its own window and goes on (WM_CLOSE, a "quit" message) still answers:
          * only a message not started yet is given up with its window (M5: the result was lost) */
-        bool window_gone = __atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE) || !same_hwnd(w->hwnd, h) /* its place has a new window */;
-        if (__atomic_load_n(&receiver->finished, __ATOMIC_ACQUIRE) || (window_gone && !late && !__atomic_load_n(&s->started, __ATOMIC_ACQUIRE))) {
+        if (__atomic_load_n(&receiver->finished, __ATOMIC_ACQUIRE) || (__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE) && !late && !__atomic_load_n(&s->started, __ATOMIC_ACQUIRE))) {
             int z = 5;
             if (!late) give_up(2);
             else if (__atomic_compare_exchange_n(&s->done, &z, 2, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) gave_up = late;

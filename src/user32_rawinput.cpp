@@ -1,5 +1,6 @@
 /* user32_rawinput.cpp: raw input, thread exit, test hooks, TrackMouseEvent, SendInput (split from user32.cpp) */
 #include "user32_internal.h"
+#include "util/nosuspend.h"
 #include "util/tls_pointer.h"
 
 /* raw input */
@@ -436,10 +437,13 @@ static __attribute__((noinline)) void user_thread_exit(tt_thread *t)
         }
         FOR_WINDOWS(c) if (c->thread == t && !c->destroyed) return;   /* its windows still post to it */
         struct retired_q *r = (struct retired_q *)malloc(sizeof *r);
-        msgq_lock(q);   /* a poster inside queue_post finishes first */
-        __atomic_store_n(&t->msgq, &dead_queue, __ATOMIC_SEQ_CST);
-        msgq_unlock(q);
-        sent_drop_waiting(q, NULL);
+        {
+            tt::NoSuspend whole;   /* terminated in between, tt_user_thread_terminated would find the queue dead and leave its senders waiting */
+            msgq_lock(q);   /* a poster inside queue_post finishes first */
+            __atomic_store_n(&t->msgq, &dead_queue, __ATOMIC_SEQ_CST);
+            msgq_unlock(q);
+            sent_drop_waiting(q, NULL);
+        }
         if (!r) return;   /* (no memory: the queue stays) */
         r->q = q;
         pthread_mutex_lock(&retired_lock);

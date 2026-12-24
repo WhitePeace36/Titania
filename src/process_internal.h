@@ -105,3 +105,15 @@ int tt_log_fd_cached(void);
 extern int bind_delay_ms, create_delay_ms;
 } // namespace tt_process
 using namespace tt_process;
+extern __thread sigjmp_buf *tt_teardown_exit_jmp;
+/* Runs a part of the end of the calling thread that may reach the program's code (FLS callbacks, DLL_THREAD_DETACH). An ExitThread
+ * there ends this part only (false): what stands after it still has to happen, others wait for it */
+template <class F> [[gnu::noinline]] static bool teardown_part(const F &part)
+{
+    sigjmp_buf jb;
+    tt_teardown_exit_jmp = &jb;
+    if (sigsetjmp(jb, 0)) return false;   /* (tt_ExitThread cleared the pointer) */
+    part();
+    tt_teardown_exit_jmp = nullptr;
+    return true;
+}

@@ -2762,7 +2762,6 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set, tt_self_context *self, tt
 struct tt_fiber_park;
 extern "C" void tt_fiber_thread_exiting(tt_thread *t, uintptr_t cur_sp);
 extern "C" void tt_call_at_sp(void (*fn)(void *), void *arg, uintptr_t sp);
-extern __thread sigjmp_buf *tt_teardown_exit_jmp;
 extern __thread uintptr_t tt_exit_sp;
 struct main_exit_park_arg { tt_thread *t; DWORD code; };
 static void __attribute__((noreturn)) main_thread_finish_and_park(void *p)
@@ -2780,17 +2779,12 @@ static void __attribute__((noreturn)) main_thread_exit(tt_thread *t, DWORD code)
 {
     t->exit_code = code;
     drop_live(t, code);
-    sigjmp_buf td_jb;
-    tt_teardown_exit_jmp = &td_jb;
-    if (!sigsetjmp(td_jb, 0)) {
+    if (!teardown_part([&] {
         { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(true); }
         { extern void tt_thread_shutdown_detach(tt_thread *t); tt_thread_shutdown_detach(t); }
         if (tt_dbg_on) tt_dbg_thread_exit(t, t->exit_code);
-        { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit(t); }   /* user32: message queue, raw input scratch */
-    } else {
-        { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(false); }
-    }
-    tt_teardown_exit_jmp = nullptr;
+    })) { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(false); }
+    teardown_part([&] { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit(t); });   /* user32: message queue, raw input scratch */
     /* the program's code on it is done. (Bug: the parent heard of it only at the end; a process that ended meanwhile
      * gave the thread its own exit code.) */
     tt_nosuspend_enter();   /* (whoever stops the thread finds both or neither: tt_thread_terminated_at_exit keeps the code then) */
