@@ -3,7 +3,7 @@
 Usage: fake_controllers.py DIR    DIR/input: TITANIA_INPUT_DIR, DIR: TITANIA_SYSFS
 test_pads_1440.exe creates DIR/goN, N = 1, 2, ..., for each step below; DIR/go0 ends the script.
 """
-import os, struct, sys, time
+import fcntl, os, select, struct, sys, time
 
 EV_FMT = "iiHHi" if os.environ.get("FAKE_PAD_32") else "llHHi"
 WORD = 32 if os.environ.get("FAKE_PAD_32") else 64   # sysfs prints capabilities in words of the reading program's long
@@ -28,8 +28,8 @@ def bitmap(bits):
 def send(node, *events):
     os.write(dev[node], b"".join(struct.pack(EV_FMT, 0, 0, *e) for e in (*events, (SYN, 0, 0))))
 
-def capabilities(node, keys, axes):   # what the kernel shows in sysfs without opening the device
-    c = os.path.join(root, "sys/class/input", node, "device/capabilities")
+def capabilities(node, keys, axes, under="class/input"):   # what the kernel shows in sysfs without opening the device
+    c = os.path.join(root, "sys", under, node, "device/capabilities")
     os.makedirs(c)
     for name, bits in (("key", keys), ("abs", axes)):
         with open(os.path.join(c, name), "w") as f: f.write(bitmap(bits))
@@ -96,7 +96,22 @@ def step7():   # no gamepads: buttons of a joystick only
     plug("event4", "Joystick with 12 buttons", 0x1209, 0x0014, list(range(TRIGGER, TRIGGER + 12)), [(a, 0, 255) for a in (X, Y, Z, RZ)] + HAT,
          [(a, 128) for a in (X, Y, Z, RZ)])
 
+def link(node, named, is_pad):   # a character device under a name of its own (a link; a container's /dev/input), as a terminal
+    m = os.open("/dev/ptmx", os.O_RDWR | os.O_NOCTTY)
+    fcntl.ioctl(m, 0x40045431, struct.pack("i", 0))                                      # TIOCSPTLCK
+    slave = "/dev/pts/%d" % struct.unpack("I", fcntl.ioctl(m, 0x80045430, bytes(4)))     # TIOCGPTN
+    dev_no = os.stat(slave).st_rdev
+    capabilities(node, *((XBOX, [X, Y]) if named else ([1, 2], [])))
+    capabilities(f"{os.major(dev_no)}:{os.minor(dev_no)}", *((XBOX, [X, Y]) if is_pad else ([1, 2], [])), under="dev/char")
+    os.symlink(slave, os.path.join(d, node))
+    return m
+def was_opened(m):   # the terminal's other side was opened and closed again
+    p = select.poll()
+    p.register(m, 0)
+    return any(ev & select.POLLHUP for _, ev in p.poll(0))
+
 def step8():
+    pad, keyboard = link("event10", False, True), link("event11", True, False)
     capabilities("event6", [1, 2, 0x1c, 0x110, 0x2ff], [])                        # a keyboard
     capabilities("event7", [A - WORD, A + WORD, 0x110], [X, Y])                      # a touchpad: no button of a controller
     capabilities("event8", ALL, [Y, Z, RX, HAT0X])                                  # no X axis
@@ -104,6 +119,8 @@ def step8():
     for n in (6, 7, 8):   # opened, each would be a pad
         plug(f"event{n}", "Not a controller", 0x1209, 0x0020 + n, XBOX, [(X, 0, 255), (Y, 0, 255)], must_open=False)
     plug("event9", "Last pad", 0x1209, 0x0009, XBOX, [(a, 0, 255) for a in (X, Y, RX, RY, Z, RZ)], [(a, 128) for a in (X, Y, RX, RY)])
+    with open(os.path.join(root, "opened.tmp"), "w") as f: f.write(f"{was_opened(pad):d}{was_opened(keyboard):d}")   # event9 came after them
+    os.rename(os.path.join(root, "opened.tmp"), os.path.join(root, "opened"))
 
 def step9():   # the kernel dropped events: B is held, X is 255 and A was released, but of that only the old part is in the queue
     with open(os.path.join(d, "event9.state"), "w") as f: f.write(f"{KEY} {A} 0\n{KEY} {B} 1\n{ABS} {X} 255\n")

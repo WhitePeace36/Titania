@@ -113,6 +113,13 @@ int main(int argc, char **argv)
     step(8);
     STATE(0, "0000 0 0 128,-128 128,-128", "a pad beside four joysticks");
     CHECK(devices() == 5, "%d controllers: a device that is none was opened", devices());
+    char p[MAX_PATH], opened[3] = "";   /* PADR-1: a node's name may be the number of another device (a link, a container) */
+    DWORD n;
+    snprintf(p, sizeof p, "Z:%s/opened", dir);
+    HANDLE h = INVALID_HANDLE_VALUE;
+    for (int i = 0; i < 100 && h == INVALID_HANDLE_VALUE; i++) { h = CreateFileA(p, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL); if (h == INVALID_HANDLE_VALUE) Sleep(10); }
+    CHECK(ReadFile(h, opened, 2, &n, NULL) && !strcmp(opened, "10"), "opened (a pad with a keyboard's number, a keyboard with a pad's number): %s", opened);
+    CloseHandle(h);
 
     /* PLUG-13 */
     step(9);
