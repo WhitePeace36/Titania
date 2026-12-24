@@ -9150,6 +9150,8 @@ tests/test_ldap_rows_1440.c      ^test_ldap_rows_1440\b
 tests/test_ws_rows_1440.c        ^test_ws_rows_1440\b
 tests/test_ws_tls_duplex_1440.c  ^test_ws_tls_duplex_1440\b
 src/schannel.cpp                 ^(test_tls_1440|test_schannel_fault_1440|test_ws_tls_duplex_1440)\b
+src/schannel.cpp                 ^test_schannel_renegotiate_1440\b
+tests/test_schannel_renegotiate_1440.c ^test_schannel_renegotiate_1440\b
 tests/test_tls_1440.c            ^test_tls_1440\b
 src/crypt_chain.cpp              ^test_tls_1440\b
 src/cryptnet.cpp                 ^test_tls_1440\b

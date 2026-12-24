@@ -54,6 +54,7 @@ typedef LONG SECURITY_STATUS;
 #define SEC_I_CONTINUE_NEEDED      0x00090312
 #define SEC_I_CONTEXT_EXPIRED      0x00090317
 #define SEC_I_RENEGOTIATE          0x00090321
+#define SEC_I_NO_RENEGOTIATION     0x00090360
 #define SEC_E_INSUFFICIENT_MEMORY  ((LONG)0x80090300)
 #define SEC_E_INVALID_HANDLE       ((LONG)0x80090301)
 #define SEC_E_UNSUPPORTED_FUNCTION ((LONG)0x80090302)
@@ -165,6 +166,8 @@ struct sch_ctx {
     bool ntlm = false, ntlm_server = false, ntlm_mutual = false, has_auth_id = false, nego = false, is_dtls = false, dtls_started = false;
     bool alert_pending = false;
     uint8_t alert_level = 0, alert_desc = 0;
+    bool hello_asked = false;            /* a TLS 1.2 server asked for a new handshake: the next InitializeSecurityContext begins it */
+    ULONG rec_hdr = 5;                   /* the header of a record as DecryptMessage gives it out (keep_overhead) */
     uint8_t ntlm_stage = 0;
     ULONG ntlm_flags = 0;
     uint32_t ntlm_counter = 0;
@@ -284,10 +287,11 @@ static int on_new_session(SSL *ssl, SSL_SESSION *sess)
     return 1;   /* cache took ownership of sess */
 }
 
-/* the program uses the connection, so it accepted the server's certificate: publish a held-back session */
+/* the program uses the connection, so it accepted the server's certificate: publish a held-back session. Not during a new
+ * handshake, whose certificate it has not seen yet */
 static void accept_peer(sch_ctx *c)
 {
-    if (c->accepted) return;
+    if (c->accepted || SSL_in_init(c->ssl)) return;
     c->accepted = true;
     if (!c->pending_sess) return;
     sess_cache_put(sess_key(c->target, c->min_ver, c->max_ver, c->kind()), c->pending_sess, c->pending_chain, c->trust_gen);
@@ -799,6 +803,36 @@ void record_overhead(SSL *ssl, ULONG *hdr, ULONG *trl)
     bool chacha = c && strstr(SSL_CIPHER_get_name(c), "CHACHA20");
     *hdr = rec_hdr + (chacha ? 0 : 8);   /* TLS 1.2 / DTLS 1.2 AES-GCM/CCM: explicit 8-byte nonce */
     *trl = 16;                            /* AEAD tag */
+}
+/* after a handshake, the lock held: DecryptMessage counts the nonce of a TLS 1.2 record to its header, as SECPKG_ATTR_STREAM_SIZES
+ * does (Win11 26100, q1440.sspi_sizes.*); of older versions nothing is recorded */
+void keep_overhead(sch_ctx *c)
+{
+    ULONG hdr = 5, trl;
+    if (SSL_version(c->ssl) == TLS1_2_VERSION) record_overhead(c->ssl, &hdr, &trl);
+    __atomic_store_n(&c->rec_hdr, hdr, __ATOMIC_RELAXED);
+}
+/* a new handshake on a finished TLS connection up to 1.2 (the lock held); how: SSL_renegotiate or SSL_renegotiate_abbreviated.
+ * SSL_OP_NO_RENEGOTIATION is there against what the peer begins by itself */
+bool renegotiate(SSL *ssl, int (*how)(SSL *))
+{
+    ERR_clear_error();
+    SSL_clear_options(ssl, SSL_OP_NO_RENEGOTIATION);
+    const bool ok = how(ssl) == 1;
+    SSL_set_options(ssl, SSL_OP_NO_RENEGOTIATION);
+    return ok;
+}
+/* the token for ApplyControlToken's alert or shutdown (the lock held) */
+void queue_alert(sch_ctx *c)
+{
+    if (!c->done) {
+        uint8_t rec[7] = { 0x15, 0x03, 0x01, 0x00, 0x02, c->alert_level, c->alert_desc };
+        BIO_write(c->wb, rec, sizeof rec);
+    } else if (c->alert_level == 1 && c->alert_desc == 0) {
+        SSL_shutdown(c->ssl);
+    }
+    c->alert_pending = false;
+    c->closed = true;
 }
 /* Tracked context-buffer allocator so FreeContextBuffer safely ignores double-frees & foreign pointers */
 static pthread_mutex_t ctx_buf_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1845,10 +1879,28 @@ static SECURITY_STATUS tls_server_accept(sch_cred *cr, ctx_ref &c, SecHandle *ct
     if (c->pending_out) {
         st = c->pending_st;
         extra = c->pending_extra;
+    } else if (c->alert_pending && c->done) {   /* (bug: a server had no close_notify to send) */
+        if (tin) extra = tin->cbBuffer;
+        queue_alert(c.get());
+    } else if (c->done && !c->is_dtls && !SSL_in_init(c->ssl) && !BIO_ctrl_pending(c->wb) && (!tin || !tin->cbBuffer)) {
+        /* the program asks for a new handshake (Win11 26100, q1440.sspi_reneg.*, feed.*.nothing), it does not fetch the answer to
+         * a KeyUpdate (DecryptMessage said SEC_I_RENEGOTIATE) */
+        if (c->closed) return SEC_E_INCOMPLETE_MESSAGE;
+        if (SSL_version(c->ssl) == TLS1_3_VERSION) st = SEC_I_NO_RENEGOTIATION;
+        else {
+            if (req & 0x2u /* ASC_REQ_MUTUAL_AUTH */) {
+                SSL_set_verify(c->ssl, SSL_VERIFY_PEER, [](int, X509_STORE_CTX *) { return 1; });
+                SSL_set_options(c->ssl, SSL_OP_NO_SESSION_RESUMPTION_ON_RENEGOTIATION);   /* a resumed session asks for no certificate */
+            }
+            if (!renegotiate(c->ssl, SSL_renegotiate) || SSL_do_handshake(c->ssl) != 1) return SEC_E_INTERNAL_ERROR;   /* the HelloRequest */
+        }
     } else {
         size_t used = 0;
         if (tin && tin->cbBuffer) {
             if (!tok_ok) return SEC_E_INVALID_TOKEN;
+            /* the client's answer to a HelloRequest: only reading begins the handshake. Anything else is no token and goes back
+             * whole (below), or DecryptMessage would miss it */
+            const bool answer = c->done && !c->is_dtls && !SSL_in_init(c->ssl) && SSL_renegotiate_pending(c->ssl) && tok[0] == 0x16;
             if (c->is_dtls) {
                 BIO_write(c->rb, tok.data(), (int)tok.size());
             } else {
@@ -1858,8 +1910,12 @@ static SECURITY_STATUS tls_server_accept(sch_cred *cr, ctx_ref &c, SecHandle *ct
                     if (in_s.count > 1 && btype(in_s.bufs[1]) == SECBUFFER_EMPTY) put_buf(&in_s.guest[1], SECBUFFER_MISSING, need);
                     return SEC_E_INCOMPLETE_MESSAGE;
                 }
+                if (answer) used = first_record(tok.data(), tok.size(), &need);
                 BIO_write(c->rb, tok.data(), (int)used);
                 extra = tok.size() - used;
+                char b;
+                ERR_clear_error();
+                if (answer) SSL_peek(c->ssl, &b, 1);
             }
         }
         ERR_clear_error();
@@ -1867,6 +1923,7 @@ static SECURITY_STATUS tls_server_accept(sch_cred *cr, ctx_ref &c, SecHandle *ct
         if (r == 1) {
             c->done = true;
             if (!c->is_dtls) {
+                keep_overhead(c.get());
                 size_t rem = BIO_ctrl_pending(c->rb);
                 if (rem > 0 && rem <= used) {
                     BIO_reset(c->rb);
@@ -2386,7 +2443,17 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
         extra = c->pending_extra;
     } else if (c->done && !c->alert_pending && BIO_ctrl_pending(c->wb) > 0) {
         if (tin && tin->cbBuffer) extra = tin->cbBuffer;
-    } else if (!is_new && !c->done && !c->alert_pending && !c->is_dtls && (!tin || !tin->cbBuffer)) {
+    } else if (c->hello_asked && !c->alert_pending) {   /* the ClientHello (bug: OpenSSL refused, and the server ended the connection) */
+        if (tin) extra = tin->cbBuffer;   /* not looked at */
+        c->hello_asked = false;
+        /* the server's certificate is judged again, by the program or here */
+        c->accepted = false;
+        c->revocation_known = false; c->revocation_st = SEC_E_OK;
+        if (!renegotiate(c->ssl, SSL_renegotiate_abbreviated)) return SEC_E_INTERNAL_ERROR;
+        const int r = SSL_do_handshake(c->ssl);
+        if (r == 1 || SSL_get_error(c->ssl, r) != SSL_ERROR_WANT_READ) return SEC_E_INTERNAL_ERROR;
+        st = SEC_I_CONTINUE_NEEDED;
+    } else if (!is_new && (!c->done || c->closed) && !c->alert_pending && !c->is_dtls && (!tin || !tin->cbBuffer)) {
         return SEC_E_INCOMPLETE_MESSAGE;
     } else {
         if (c->is_dtls && !is_new && (!tin || !tin->cbBuffer) && !c->dtls_hello.empty() && !c->alert_pending) {
@@ -2413,15 +2480,7 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
                 }
             }
             if (c->alert_pending) {
-                if (!c->done) {
-                    uint8_t rec[7] = { 0x15, 0x03, 0x01, 0x00, 0x02, c->alert_level, c->alert_desc };
-                    BIO_write(c->wb, rec, sizeof rec);
-                } else if (c->alert_level == 1 && c->alert_desc == 0) {
-                    SSL_shutdown(c->ssl);
-                }
-                c->alert_pending = false;
-                c->closed = true;
-                st = SEC_E_OK;
+                queue_alert(c.get());
             } else {
                 ERR_clear_error();
                 int r = SSL_do_handshake(c->ssl), e = r == 1 ? SSL_ERROR_NONE : SSL_get_error(c->ssl, r);
@@ -2440,6 +2499,7 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
                     st = SEC_E_OK;
                     c->done = true;
                     if (!c->is_dtls) {
+                        keep_overhead(c.get());
                         size_t rem = BIO_ctrl_pending(c->rb);
                         if (rem > 0 && rem <= used) {
                             BIO_reset(c->rb);
@@ -2543,13 +2603,14 @@ __attribute__((noinline, cold)) void trace_ssl_error(const char *api, int e)
 /* EncryptMessage and DecryptMessage on a TLS context raise in the program for memory of it that is not there (Windows 11 26100,
  * sweep142 q1440.sspi_msg_tls12.*, tls13.*), so no lock and nothing that needs a destructor is held while they touch it: they have the
  * context only inside the noinline functions below. */
-struct tls_look { ULONG hdr, trl; bool dtls; };
+struct tls_look { ULONG hdr, trl; bool dtls; };   /* (trl: only when sealing) */
 /* false: no TLS context, or (sealing) not connected yet */
 __attribute__((noinline)) bool tls_ready(const SecHandle &h, bool seal, tls_look *t)
 {
     ctx_ref c(ctx_table.get(h));
     if (!c || c->ntlm) return false;
     t->dtls = c->is_dtls;
+    t->hdr = t->dtls ? 13 : __atomic_load_n(&c->rec_hdr, __ATOMIC_RELAXED);
     if (!seal) return true;
     tt::ScopedLock l(c->lock);
     if (!c->done) return false;
@@ -2583,13 +2644,21 @@ __attribute__((noinline)) SECURITY_STATUS tls_seal(const SecHandle &h, uint8_t *
     BIO_read(c->wb, rec, (int)n);
     return SEC_E_OK;
 }
-/* the record at the start of rec becomes its plaintext (*got bytes) */
-__attribute__((noinline)) SECURITY_STATUS tls_open(const SecHandle &h, uint8_t *rec, size_t len, size_t cap, size_t *got)
+/* the record at the start of rec becomes its plaintext (*got bytes). *token: it belongs to a new handshake, nothing was done with
+ * it, the program hands it to AcceptSecurityContext or InitializeSecurityContext */
+__attribute__((noinline)) SECURITY_STATUS tls_open(const SecHandle &h, uint8_t *rec, size_t len, size_t cap, size_t *got, bool *token)
 {
     ctx_ref c(ctx_table.get(h));
     if (!c) return SEC_E_INVALID_HANDLE;
     tt::ScopedLock l(c->lock);
     if (c->manual && c->done) accept_peer(c.get());   /* before SSL_read: TLS 1.3 tickets arrive in it */
+    int shut = -1;   /* a server's request for a new handshake: SSL_get_shutdown before it */
+    if (__builtin_expect(rec[0] != 0x17, 0) && c->done && !c->closed && !c->is_dtls && SSL_version(c->ssl) <= TLS1_2_VERSION) {
+        if ((rec[0] == 0x16 || rec[0] == 0x14) && SSL_renegotiate_pending(c->ssl)) { *token = true; return SEC_I_RENEGOTIATE; }
+        /* OpenSSL checks and drops handshake messages once it has sent a close_notify. Else it would refuse the request, or begin
+         * the handshake here, and on Windows messages still go out until the program calls InitializeSecurityContext (recorded) */
+        if (rec[0] == 0x16 && !SSL_is_server(c->ssl)) SSL_set_shutdown(c->ssl, (shut = SSL_get_shutdown(c->ssl)) | SSL_SENT_SHUTDOWN);
+    }
     BIO_write(c->rb, rec, (int)len);
     SECURITY_STATUS st = SEC_E_OK;
     for (;;) {
@@ -2600,7 +2669,13 @@ __attribute__((noinline)) SECURITY_STATUS tls_open(const SecHandle &h, uint8_t *
         if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) break;   /* the record is used up */
         if (e == SSL_ERROR_ZERO_RETURN) { st = SEC_I_CONTEXT_EXPIRED; break; }   /* close_notify */
         if (__builtin_expect(tt_debug, 0)) trace_ssl_error("DecryptMessage", e);
+        if (shut >= 0) SSL_set_shutdown(c->ssl, shut);
         return SEC_E_DECRYPT_FAILURE;
+    }
+    if (shut >= 0) {
+        SSL_set_shutdown(c->ssl, shut);
+        c->hello_asked = true;
+        return SEC_I_RENEGOTIATE;
     }
     /* Flush a pending TLS 1.3 KeyUpdate reply into c->wb and signal SEC_I_RENEGOTIATE
      * instead of dropping c->wb (which would desynchronize traffic keys). */
@@ -2653,8 +2728,9 @@ SECURITY_STATUS tls_encrypt(const SecHandle &h, SecBufferDesc *d, const tls_look
     tt_guest_write(&s.guest[ti].cbBuffer, &trl, sizeof trl);
     return SEC_E_OK;
 }
-SECURITY_STATUS tls_decrypt(const SecHandle &h, SecBufferDesc *d, bool dtls)
+SECURITY_STATUS tls_decrypt(const SecHandle &h, SecBufferDesc *d, const tls_look &t)
 {
+    const bool dtls = t.dtls;
     SecBufSnap s;
     if (!read_bufdesc(d, s)) return SEC_E_INVALID_TOKEN;
     int di = snap_find(s, SECBUFFER_DATA);
@@ -2666,6 +2742,7 @@ SECURITY_STATUS tls_decrypt(const SecHandle &h, SecBufferDesc *d, bool dtls)
     tt_guest_read(rec, p, std::min<size_t>(total, 13));
     size_t len = first_record(rec, total, &need, dtls);
     if (!len) {
+        if (total < 5) need = t.hdr - total;   /* recorded: 10 of 13 when 3 bytes are there */
         for (ULONG i = 0; i < s.count; i++) if (btype(s.bufs[i]) == SECBUFFER_EMPTY) { put_buf(&s.guest[i], SECBUFFER_MISSING, need); break; }
         return SEC_E_INCOMPLETE_MESSAGE;
     }
@@ -2674,14 +2751,16 @@ SECURITY_STATUS tls_decrypt(const SecHandle &h, SecBufferDesc *d, bool dtls)
     tt_guest_read(rec, p, wire);
     tt_guest_touch(p, len);   /* before the record counts: recorded, the next message cannot be read then */
     size_t got = 0;
-    SECURITY_STATUS st = tls_open(h, rec, wire, sizeof rec, &got);
+    bool token = false;
+    SECURITY_STATUS st = tls_open(h, rec, wire, sizeof rec, &got, &token);
     if (st < 0) return st;
-    /* in place, like Schannel: header, plaintext, trailer, then the bytes of the next records */
-    const ULONG hdr = dtls ? 13u : 5u;
+    /* in place, like Schannel: header, plaintext, trailer, then the bytes of the next records (a token itself too, q1440.reneg.*) */
+    const ULONG hdr = (ULONG)std::min<size_t>(t.hdr, len);
+    const size_t next = token ? 0 : len;
     if (got > len - hdr) got = len - hdr;
     const SecBuffer b[4] = { { hdr, SECBUFFER_STREAM_HEADER, p }, { (ULONG)got, SECBUFFER_DATA, p + hdr },
                              { (ULONG)(len - hdr - got), SECBUFFER_STREAM_TRAILER, p + hdr + got },
-                             { (ULONG)(total - len), (ULONG)(total > len ? SECBUFFER_EXTRA : SECBUFFER_EMPTY), total > len ? p + len : nullptr } };
+                             { (ULONG)(total - next), (ULONG)(total > next ? SECBUFFER_EXTRA : SECBUFFER_EMPTY), total > next ? p + next : nullptr } };
     tt_guest_write(p + hdr, rec, got);
     tt_guest_write(s.guest, b, sizeof b);   /* recorded: the record has counted when the array turns out to be read-only */
     return st;
@@ -3460,7 +3539,7 @@ static WINAPI SECURITY_STATUS tt_DecryptMessage(SecHandle *h, SecBufferDesc *d, 
     SECURITY_STATUS st;
     if (tls_ready(hc, false, &t)) {
         if (qop) tt_poke(qop, (ULONG)0);   /* one that cannot be written is no error (recorded) */
-        st = tls_decrypt(hc, d, t.dtls);
+        st = tls_decrypt(hc, d, t);
     } else st = other_message(hc, false, 0, d, seq, qop);
     if (__builtin_expect(tt_debug >= 2, 0)) trace_bufs("DecryptMessage", d, st);
     return st;
