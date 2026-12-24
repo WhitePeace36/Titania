@@ -1115,6 +1115,10 @@ extern void tt_wnf_foreground_hwnd(bool set, HWND h);   /* wnf.cpp */
 extern void tt_wnf_foreground_update(HWND h);
 extern HWND tt_wnf_foreground_window(pid_t *out_pid, uint32_t *out_tid);
 extern bool tt_xwin_set_foreground(pid_t pid, HWND h, const char *token);   /* xwindow.cpp */
+extern "C" {
+void tt_shm_fg_publish(uint32_t pid, uint32_t hwnd);   /* user32_input.cpp */
+void tt_shm_fg_clear_if(uint64_t expected);
+}
 static HWND pending_fg_hwnd;   /* cross-thread SetForegroundWindow target waiting for its thread to pump */
 HWND tt_user_fg_window(void)
 {
@@ -1490,6 +1494,7 @@ bool tt_user_xproc_set_foreground(HWND h, const uint8_t *tok, size_t n)
     HWND cur_fg = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
     if (cur_fg == h) {
         tt_wnf_foreground_hwnd(true, h);
+        tt_shm_fg_publish(tt_self_pid(), (uint32_t)(uintptr_t)h);
         return true;
     }
     if (cur_fg) {
@@ -1513,6 +1518,7 @@ bool tt_user_xproc_set_foreground(HWND h, const uint8_t *tok, size_t n)
     }
     queue_async_fg(w, true, true, 0, false);
     tt_wnf_foreground_hwnd(true, h);
+    tt_shm_fg_publish(tt_self_pid(), (uint32_t)(uintptr_t)h);
     return true;
 }
 static WINAPI BOOL tt_SetForegroundWindow(HWND h)
@@ -1520,6 +1526,8 @@ static WINAPI BOOL tt_SetForegroundWindow(HWND h)
     if (h == tt_GetDesktopWindow()) {
         __atomic_store_n(&desktop_fg, true, __ATOMIC_RELEASE);
         xproc_fg_clear();
+        if (HWND prev = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE))
+            tt_shm_fg_clear_if(((uint64_t)tt_self_pid() << 32) | (uint32_t)(uintptr_t)prev);
         activate_change(nullptr);
         tt_wnf_foreground(false);
         return TRUE;
