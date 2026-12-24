@@ -24,6 +24,7 @@
 #include "titania.h"
 #include "com.h"
 #include "module_lookup.h"
+#include "util/same_stack.h"
 #include <sys/mman.h>
 
 namespace {
@@ -264,7 +265,7 @@ void drop_entry(int i)
     cdepth--;
 }
 /* a catch block begins in orig_frame for the try block [start, end] with the object obj: entries of frames that
- * are gone are dead. obj itself now belongs to the new catch: a dead entry's copy of it is not destroyed, and
+ * are gone are dead (on this stack: another one's may be suspended in its catch). obj itself now belongs to the new catch: a dead entry's copy of it is not destroyed, and
  * a live (outer) catch that rethrew it no longer counts as rethrowing, since the rethrow was caught again
  * (bug: "throw;" in a function called from a catch block, caught there, leaked the object; the usual
  * exception-to-error mapper `try { throw; } catch (E &) {...}`) */
@@ -274,11 +275,21 @@ void retire_dead(ULONG64 orig_frame, int start_level, ULONG_PTR obj)
         catch_entry &e = cstack[i];
         bool nested_in_it = e.orig_frame == orig_frame && start_level > e.end_level && start_level <= e.catch_level;
         bool mine = obj && e.rec.ExceptionInformation[1] == obj;
-        if (e.orig_frame < orig_frame || (e.orig_frame == orig_frame && !nested_in_it)) {
+        if (e.orig_frame < orig_frame ? tt_same_stack(orig_frame, e.orig_frame) : e.orig_frame == orig_frame && !nested_in_it) {
             if (mine) e.rethrown = true;
             drop_entry(i);
         } else if (mine) e.rethrown = false;
     }
+}
+/* the catch block of that try block in orig_frame completed: it and the entries above it on this stack (inner catches left by
+ * exceptions) are done. Not found by its place: a stack switched to by hand may have entered or ended catches since */
+void catch_done(ULONG64 orig_frame, int start_level)
+{
+    int mine = cdepth - 1;
+    while (mine >= 0 && (cstack[mine].orig_frame != orig_frame || cstack[mine].start_level != start_level)) mine--;
+    if (mine < 0) return;
+    for (int i = cdepth - 1; i > mine; i--) if (cstack[i].orig_frame == ~0ull || tt_same_stack(orig_frame, cstack[i].orig_frame)) drop_entry(i);
+    drop_entry(mine);
 }
 catch_entry *active_for(ULONG64 frame)
 {
@@ -366,12 +377,10 @@ void *WINAPI call_catch_block(EXCEPTION_RECORD *rec)
     if (ctx) e.ctx = *ctx; else memset(&e.ctx, 0, sizeof e.ctx);
     e.orig_frame = frame; e.start_level = start; e.end_level = end; e.catch_level = catch_level;
     e.rethrown = false; e.fh4 = fh4;
-    int mine = cdepth - 1;
     set_current();
     eh_tls.processing_throw--;
     void *ret = tt_cxx_call_funclet((void *)rec->ExceptionInformation[5], frame, 0x100, tt_eh_low());
-    /* the catch completed: entries above ours (inner catches left by exceptions) and ours are done */
-    while (cdepth > mine) drop_entry(cdepth - 1);
+    catch_done(frame, start);
     set_current();
     if (fh4) {
         ULONG_PTR r0 = rec->ExceptionInformation[8], r1 = rec->ExceptionInformation[4];
