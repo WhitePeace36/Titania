@@ -86,6 +86,13 @@ static void grp_heap(int arg)
 }
 /* ==== timer ==== */
 static HANDLE tm_t; static HWND tm_w; static volatile LONG tm_apc, tm_sp; static volatile DWORD tm_r, tm_left; static HANDLE tm_ready;
+/* a wrong call shape gave C0000008 on x86: there QueueUserAPC2 with the flag for a special APC, 0 = queued */
+static void WINAPI special1(ULONG_PTR a) { (void)a; tm_sp++; Sleep(300); }
+#ifdef _WIN64
+#define TM_QUEUE(t) NT(NTS, "NtQueueApcThreadEx", HANDLE, HANDLE, void *, void *, void *, void *)(t, (HANDLE)1, (void *)special, NULL, NULL, NULL)
+#else
+#define TM_QUEUE(t) (((BOOL (WINAPI *)(void *, HANDLE, ULONG_PTR, int))GET(LoadLibraryW(L"kernelbase.dll"), "QueueUserAPC2"))((void *)special1, t, 0, 1) ? 0 : (NTS)GetLastError())
+#endif
 static void WINAPI special(ULONG_PTR a, ULONG_PTR b, ULONG_PTR c) { (void)a; (void)b; (void)c; tm_sp++; Sleep(300); }
 static void CALLBACK normal(ULONG_PTR a) { (void)a; tm_apc++; }
 static LRESULT CALLBACK tm_proc(HWND h, UINT m, WPARAM w, LPARAM l) { if (m == WM_APP) { tm_sp++; Sleep(300); return 5; } return DefWindowProcW(h, m, w, l); }
@@ -101,7 +108,7 @@ static void grp_timer(int arg)
 {
     static const char *const cn[] = { "special_apc.then_user_apc", "special_apc.then_alert", "special_apc.then_nothing", "special_apc.user_apc_before_the_timer", "sent_message.QS_POSTMESSAGE.then_post", "sent_message.QS_POSTMESSAGE.then_user_apc", "sent_message.QS_POSTMESSAGE.then_nothing", "sent_message.QS_ALLINPUT.then_post" }; int i, mr; (void)arg;
     for (mr = 0; mr < 2; mr++) for (i = 0; i < 8; i++) if (CASE("%s.%s", mr ? "notification_timer" : "synchronization_timer", cn[i])) { HANDLE t, s = NULL; NTS q = 0; tm_r = tm_left = 0xEEEE; tm_ready = CreateEventW(NULL, 0, 0, NULL); tm_t = CreateWaitableTimerW(NULL, mr, NULL); t = CreateThread(NULL, 0, tm_thread, (void *)(INT_PTR)i, 0, NULL); WaitForSingleObject(tm_ready, 3000); Sleep(30);
-        if (i < 4) q = NT(NTS, "NtQueueApcThreadEx", HANDLE, HANDLE, void *, void *, void *, void *)(t, (HANDLE)1, (void *)special, NULL, NULL, NULL); else s = CreateThread(NULL, 0, tm_send, NULL, 0, NULL);
+        if (i < 4) q = TM_QUEUE(t); else s = CreateThread(NULL, 0, tm_send, NULL, 0, NULL);
         Sleep(i == 3 ? 40 : 200); if (i == 0 || i == 3 || i == 5) QueueUserAPC(normal, t, 0); if (i == 1) NT(NTS, "NtAlertThread", HANDLE)(t); if (i == 4 || i == 7) PostMessageW(tm_w, WM_APP + 1, 0, 0); WaitForSingleObject(t, 4000); o_[0] = 0; SAY("queue=%08lX wait=%lX busy=%ld user_apcs=%ld timer afterwards %s", q, tm_r, tm_sp, tm_apc, tm_left == 0 ? "signaled" : "not signaled"); put_row(); (void)s; NEXT_PROCESS(); }
 }
 /* ==== notify, attach ==== */
@@ -125,5 +132,7 @@ static void grp_attach(int arg)
         t = CreateThread(NULL, 0, idle, NULL, 0, NULL); SAY("ready=%lX", WaitForSingleObject(r, 3000)); SAY(" read=%lu Internal=%lX", *(DWORD *)GET(m, "a_err"), (unsigned long)ov->Internal); if (!i) { SAY(" TerminateThread=%d", TerminateThread(t, 7)); SAY(" thread=%lX", WaitForSingleObject(t, 2000)); } Sleep(100); SAY(" Internal=%lX event=%lX", (unsigned long)ov->Internal, WaitForSingleObject(ov->hEvent, 0));
         SAY(" WriteFile=%d", WriteFile(cl, "0123", 4, &w, NULL)); Sleep(100); PeekNamedPipe(srv, NULL, 0, NULL, &av, NULL); SAY(" afterwards: Internal=%lX/%lu buffer=%.4s waiting in the pipe=%lu", (unsigned long)ov->Internal, (unsigned long)ov->InternalHigh, b, av); put_row(); NEXT_PROCESS(); }
 }
+#ifndef Q327_PART
 static const Group groups[] = { { "low", grp_low, 0, 1, 8000 }, { "low_large_address_aware", grp_low, 0, 2, 8000 }, { "stat", grp_stat, 0, 0, 12000 }, { "over", grp_over, 0, 0, 30000 }, { "heap", grp_heap, 0, 0, 12000 }, { "timer", grp_timer, 0, 0, 25000 }, { "notify", grp_notify, 0, 0, 15000 }, { "attach", grp_attach, 0, 0, 12000 } };
 int main(int argc, char **argv) { (void)grp_env; (void)guarded; (void)sv_run; return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440core7"); }
+#endif
