@@ -1,6 +1,6 @@
 /* Named objects and what a program's start and its first sorted list cost; tests/named_objects_1440.sh starts it.
  * It answers commands from its input, one line each: "= <command> <last error or result>".
- *   open N, create N, close, miss N   an event by name (create keeps its handle, close closes the last one kept);
+ *   open N, create N, close, miss N   an event by name (create and mutex N keep the handle, close closes the last one kept);
  *                                     miss: the name does not exist, asked 100 times between two events that mark it
  *   pairs N                           100 events created and closed, between the same marks
  *   section N                         a named section of 64 KB
@@ -27,6 +27,7 @@ static DWORD command(char *c, char *arg)
     SetLastError(0);
     if (!strcmp(c, "open")) { HANDLE h = OpenEventA(SYNCHRONIZE, FALSE, arg); DWORD e = h ? 0 : GetLastError(); if (h) CloseHandle(h); return e; }
     if (!strcmp(c, "create")) { HANDLE h = CreateEventA(NULL, FALSE, FALSE, arg); DWORD e = GetLastError(); if (h && nkept < 64) kept[nkept++] = h; return e; }
+    if (!strcmp(c, "mutex")) { HANDLE h = CreateMutexA(NULL, FALSE, arg); DWORD e = GetLastError(); if (h && nkept < 64) kept[nkept++] = h; return h || e ? e : 0xFFFFFFFF; }
     if (!strcmp(c, "section")) { HANDLE h = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 65536, arg); DWORD e = GetLastError(); if (h && nkept < 64) kept[nkept++] = h; return e; }
     if (!strcmp(c, "close")) return nkept && CloseHandle(kept[--nkept]) ? 0 : 1;
     if (!strcmp(c, "miss") || !strcmp(c, "pairs")) {
