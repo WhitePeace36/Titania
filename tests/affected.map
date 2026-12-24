@@ -10884,3 +10884,9 @@ src/audio.cpp                  ^test_sound_clock_1440\b
 src/audio_be.h                 ^test_sound_clock_1440\b
 src/audio_pw.cpp               ^test_sound_clock_1440\b
 tests/test_sound_clock_1440.c  ^test_sound_clock_1440\b
+# test_pool_dll_1440: activation context and DLL of a pool callback, ExitThread in a thread of the pool
+src/threadpool.cpp             ^test_pool_dll_1440\b
+src/actctx.cpp                 ^test_pool_dll_1440 context\b
+src/loader_api.cpp             ^test_pool_dll_1440 (library|detach)\b
+src/process_suspend.cpp        ^test_pool_dll_1440 ends\b
+tests/test_pool_dll_1440.c     ^test_pool_dll_1440\b

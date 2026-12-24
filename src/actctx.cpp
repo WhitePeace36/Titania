@@ -131,6 +131,7 @@ static void act_publish(void)
 }
 static void ctx_release(actctx *c);
 static ULONG_PTR next_cookie = 0x1000;
+__thread bool tt_actctx_used;   /* a context was activated on this thread since tt_actctx_leave_all (threadpool.cpp asks after a callback) */
 /* pushes c (the frame takes its reference) on the running stack; its cookie, 0 when there is no room (c released) */
 static ULONG_PTR act_push(actctx *c)
 {
@@ -163,6 +164,7 @@ static ULONG_PTR act_push(actctx *c)
     f = { c, k, { s.depth ? s.stack[s.depth - 1].shown : nullptr, c, 8 /* heap allocated: not a caller's frame */ }, nullptr };
     f.shown = &f.rtl;
     s.depth++;
+    tt_actctx_used = true;
     act_publish();
     return k;
 }
@@ -179,10 +181,12 @@ static std::unordered_map<uint64_t, actctx *> &inherit_map()
     static auto *m = new std::unordered_map<uint64_t, actctx *>;
     return *m;
 }
-void tt_actctx_thread_prepare(uint64_t serial)
+extern bool tt_tp_owns_thread(const tt_thread *t);   /* threadpool.cpp */
+void tt_actctx_thread_prepare(const tt_thread *t)
 {
     actctx *c = act_depth ? act_stack[act_depth - 1].ctx : nullptr;
-    if (!c) return;
+    if (!c || tt_tp_owns_thread(t)) return;   /* (a thread of a pool serves everybody, not the one that caused its start) */
+    const uint64_t serial = t->serial;
     __atomic_add_fetch(&c->refs, 1, __ATOMIC_ACQ_REL);
     actctx *old = nullptr;
     pthread_mutex_lock(&inherit_lock);
@@ -346,6 +350,11 @@ static void ctx_release(actctx *c)
     }
     if (last) { tt::kill_magic(c->magic); free(c->source); free(c->asm_dir); free(c->manifest); delete c->sxs; free(c); }
 }
+/* threadpool.cpp: the context of a callback environment, held by its object (NULL: h is none), and active around a callback */
+void *tt_actctx_hold(void *h) { return ctx_ref((HANDLE)h); }
+void tt_actctx_unhold(void *c) { ctx_release((actctx *)c); }
+void tt_actctx_enter(void *c) { __atomic_add_fetch(&((actctx *)c)->refs, 1, __ATOMIC_ACQ_REL); act_push((actctx *)c); }
+void tt_actctx_leave_all(void) { tt_RtlFreeThreadActivationContextStack(); tt_actctx_used = false; }
 /* ReleaseActCtx on a handle: the lookup and the release are one step too */
 static void ctx_release_handle(HANDLE h)
 {
