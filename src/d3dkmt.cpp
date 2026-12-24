@@ -1062,6 +1062,13 @@ static inline void kmt_shm_publish_owner(kmt_mutex_shm *shm, uint32_t tid, uint3
     __atomic_store_n(&shm->lock_tid, tid, __ATOMIC_RELEASE);
 }
 
+static inline int64_t kmt_mono_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
 static __attribute__((noinline)) void kmt_shm_lock_slow(kmt_mutex_shm *shm, uint32_t tid, uint32_t pid, uint64_t start)
 {
     uint32_t *w = &shm->lock_futex;
@@ -1076,6 +1083,7 @@ static __attribute__((noinline)) void kmt_shm_lock_slow(kmt_mutex_shm *shm, uint
     }
     uint32_t suspect = 0;
     unsigned waits = 0;
+    int64_t next_check_ns = 0;
     for (;;) {
         uint32_t v = __atomic_load_n(w, __ATOMIC_RELAXED);
         if (!v) {
@@ -1090,15 +1098,24 @@ static __attribute__((noinline)) void kmt_shm_lock_slow(kmt_mutex_shm *shm, uint
                 continue;
             v |= KMT_KM_LOCK_WAITERS;
         }
-        struct timespec ts = { 0, 50000000L }; /* 50 ms */
-        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        long fr = kmt_futex_wait_rel(w, v, &ts);
-        int ferr = errno;
-        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
-        if (fr == 0 || ferr != ETIMEDOUT) continue;
+        int64_t now = kmt_mono_ns();
+        if (suspect != v) {
+            suspect = v;
+            waits = 0;
+            next_check_ns = now + 50000000LL;
+        }
+        if (now < next_check_ns) {
+            struct timespec abs_ts = { (time_t)(next_check_ns / 1000000000LL), (long)(next_check_ns % 1000000000LL) };
+            tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            long fr = kmt_futex_wait_abs_mono(w, v, &abs_ts);
+            int ferr = errno;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
+            if (fr == 0 || (ferr != ETIMEDOUT && ferr != EINTR)) continue;
+            if (ferr == EINTR && kmt_mono_ns() < next_check_ns) continue;
+        }
         if (__atomic_load_n(w, __ATOMIC_ACQUIRE) != v) continue;
-        waits = (suspect == v) ? waits + 1 : 1;
-        suspect = v;
+        waits++;
+        next_check_ns = kmt_mono_ns() + 50000000LL;
         if (waits < 2) continue;
         uint32_t ltid = v & KMT_KM_LOCK_TIDMASK;
         uint32_t seen_ltid = __atomic_load_n(&shm->lock_tid, __ATOMIC_ACQUIRE);
@@ -2369,6 +2386,8 @@ static WINAPI NTSTATUS tt_D3DKMTCreateDevice(void *p)
     return KMT_STATUS_SUCCESS;
 }
 
+static void kmt_aux_purge_device(UINT hDevice);
+
 static WINAPI NTSTATUS tt_D3DKMTDestroyDevice(void *p)
 {
     if (!p) return KMT_STATUS_INVALID_PARAMETER;
@@ -2437,6 +2456,7 @@ static WINAPI NTSTATUS tt_D3DKMTDestroyDevice(void *p)
             }
         }
     }
+    kmt_aux_purge_device(hDevice);
     kmt_sync_mark_dead(st, dead_alives, dead_objs);
     return KMT_STATUS_SUCCESS;
 }
@@ -3588,14 +3608,9 @@ static WINAPI NTSTATUS tt_D3DKMTCreateSynchronizationObject(void *p)
     return st;
 }
 
-static WINAPI NTSTATUS tt_D3DKMTDestroySynchronizationObject(void *p)
+static NTSTATUS kmt_destroy_sync_handle(UINT hSyncObject)
 {
-    if (!p) return KMT_STATUS_INVALID_PARAMETER;
-    NTSTATUS pst = 0;
-    if (!kmt_probe_read(p, sizeof(KMT_DESTROYSYNCHRONIZATIONOBJECT), &pst)) return pst;
-    KMT_DESTROYSYNCHRONIZATIONOBJECT d;
-    memcpy(&d, p, sizeof d);
-    if (!d.hSyncObject) return KMT_STATUS_INVALID_PARAMETER;
+    if (!hSyncObject) return KMT_STATUS_INVALID_PARAMETER;
 
     kmt_state *st = kmt();
     std::shared_ptr<kmt_sync_obj> dropped;
@@ -3604,7 +3619,7 @@ static WINAPI NTSTATUS tt_D3DKMTDestroySynchronizationObject(void *p)
     UINT gh = 0;
     {
         tt::ScopedWrLock l(st->lock);
-        auto it = st->syncs.find(d.hSyncObject);
+        auto it = st->syncs.find(hSyncObject);
         if (it == st->syncs.end()) return KMT_STATUS_INVALID_PARAMETER;
         dropped = std::move(it->second.obj);
         dead_alive = std::move(it->second.alive);
@@ -3622,6 +3637,16 @@ static WINAPI NTSTATUS tt_D3DKMTDestroySynchronizationObject(void *p)
     }
     kmt_sync_mark_dead(st, { dead_alive }, wake_obj ? std::vector<std::shared_ptr<kmt_sync_obj>>{ wake_obj } : std::vector<std::shared_ptr<kmt_sync_obj>>{});
     return KMT_STATUS_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_D3DKMTDestroySynchronizationObject(void *p)
+{
+    if (!p) return KMT_STATUS_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!kmt_probe_read(p, sizeof(KMT_DESTROYSYNCHRONIZATIONOBJECT), &pst)) return pst;
+    KMT_DESTROYSYNCHRONIZATIONOBJECT d;
+    memcpy(&d, p, sizeof d);
+    return kmt_destroy_sync_handle(d.hSyncObject);
 }
 
 static WINAPI NTSTATUS tt_D3DKMTOpenSynchronizationObject(void *p)
@@ -4320,6 +4345,15 @@ static NTSTATUS kmt_acquire_mutex_shm(const std::shared_ptr<kmt_mutex_obj> &obj,
 
     bool flushed = false;
     KmtShmGuard g(shm);
+    static const int shm_die_ms = [] {
+        const char *h = getenv("TITANIA_TEST_HOOKS");
+        if (!h || h[0] != '1') return 0;
+        char *d = tt_env_get("TT_TEST_KMT_SHM_DIE_MS");
+        int ms = d ? atoi(d) : 0;
+        free(d);
+        return ms;
+    }();
+    if (__builtin_expect(shm_die_ms > 0, 0)) { usleep((useconds_t)shm_die_ms * 1000u); _exit(3); }
     for (;;) {
         if (local_alive && !*local_alive) return KMT_STATUS_INVALID_HANDLE;
         if (shm->abandoned) {
@@ -6417,7 +6451,8 @@ DWORD tt_kmt_serve_broker(uint32_t is_global, uint32_t handle, uint32_t want_kin
 namespace {
 pthread_mutex_t g_kmt_ext_lock = PTHREAD_MUTEX_INITIALIZER;
 uint32_t g_kmt_ext_next_h = 0x50000001u;
-std::unordered_map<uint32_t, uint32_t> g_kmt_aux_handles; /* handle -> kind */
+struct kmt_aux_entry { uint32_t kind; uint32_t device; uint32_t sync; };
+std::unordered_map<uint32_t, kmt_aux_entry> g_kmt_aux_handles; /* handle -> {kind, hDevice, hSync} */
 std::unordered_map<uint32_t, int> g_kmt_ctx_prio;
 std::unordered_map<uint32_t, int> g_kmt_ctx_inproc_prio;
 uint64_t g_kmt_next_gpu_va = 0x0000001000000000ull;
@@ -6427,11 +6462,12 @@ uint32_t g_kmt_yield_pct = 0;
 uint32_t g_kmt_mem_budget_target = 0;
 BOOL g_kmt_stereo_enabled = FALSE;
 
-static uint32_t kmt_aux_alloc(uint32_t kind)
+static uint32_t kmt_aux_alloc(uint32_t kind, uint32_t device = 0, uint32_t sync = 0)
 {
     tt::ScopedLock l(g_kmt_ext_lock);
     uint32_t h = ++g_kmt_ext_next_h;
-    g_kmt_aux_handles[h] = kind;
+    if (!h) h = ++g_kmt_ext_next_h;
+    g_kmt_aux_handles[h] = { kind, device, sync };
     return h;
 }
 static bool kmt_aux_free(uint32_t h)
@@ -6452,6 +6488,21 @@ static NTSTATUS kmt_probe_unsup(void *p, size_t min_sz = 4)
     return KMT_STATUS_NOT_SUPPORTED;
 }
 } // namespace
+
+static void kmt_aux_purge_device(UINT hDevice)
+{
+    if (!hDevice) return;
+    tt::ScopedLock l(g_kmt_ext_lock);
+    for (auto it = g_kmt_aux_handles.begin(); it != g_kmt_aux_handles.end(); ) {
+        if (it->second.device == hDevice) {
+            g_kmt_ctx_prio.erase(it->first);
+            g_kmt_ctx_inproc_prio.erase(it->first);
+            it = g_kmt_aux_handles.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
 
 /* Adapters, ownership, priority, stereo, budget, clock, features */
 static WINAPI NTSTATUS tt_D3DKMTEnumAdapters3(void *p)
@@ -6692,7 +6743,9 @@ static WINAPI NTSTATUS tt_D3DKMTCreateContext(void *p)
     };
     static_assert(offsetof(KMT_CREATE_CTX_, hContext) == (TT_64 ? 32 : 28));
     if (!p || !tt_mem_writable(p, sizeof(KMT_CREATE_CTX_))) return KMT_STATUS_INVALID_PARAMETER;
-    uint32_t h = kmt_aux_alloc(1u);
+    uint32_t hDev = 0;
+    memcpy(&hDev, p, sizeof hDev);
+    uint32_t h = kmt_aux_alloc(1u, hDev);
     memcpy((BYTE *)p + offsetof(KMT_CREATE_CTX_, hContext), &h, sizeof h);
     return KMT_STATUS_SUCCESS;
 }
@@ -6716,7 +6769,9 @@ static WINAPI NTSTATUS tt_D3DKMTCreateHwContext(void *p)
     };
     static_assert(offsetof(KMT_CREATE_HWCTX_, hHwContext) == (TT_64 ? 32 : 24));
     if (!p || !tt_mem_writable(p, sizeof(KMT_CREATE_HWCTX_))) return KMT_STATUS_INVALID_PARAMETER;
-    uint32_t h = kmt_aux_alloc(2u);
+    uint32_t hDev = 0;
+    memcpy(&hDev, p, sizeof hDev);
+    uint32_t h = kmt_aux_alloc(2u, hDev);
     memcpy((BYTE *)p + offsetof(KMT_CREATE_HWCTX_, hHwContext), &h, sizeof h);
     return KMT_STATUS_SUCCESS;
 }
@@ -6732,7 +6787,17 @@ static WINAPI NTSTATUS tt_D3DKMTCreateHwQueue(void *p)
     };
     static_assert(offsetof(KMT_CREATE_HWQ_, hHwQueue) == (TT_64 ? 24 : 16));
     if (!p || !tt_mem_writable(p, sizeof(KMT_CREATE_HWQ_))) return KMT_STATUS_INVALID_PARAMETER;
-    uint32_t h = kmt_aux_alloc(3u);
+    uint32_t hHwCtx = 0;
+    memcpy(&hHwCtx, p, sizeof hHwCtx);
+    uint32_t h = 0;
+    {
+        tt::ScopedLock l(g_kmt_ext_lock);
+        auto it = g_kmt_aux_handles.find(hHwCtx);
+        uint32_t hDev = (it != g_kmt_aux_handles.end()) ? it->second.device : 0u;
+        h = ++g_kmt_ext_next_h;
+        if (!h) h = ++g_kmt_ext_next_h;
+        g_kmt_aux_handles[h] = { 3u, hDev, 0u };
+    }
     memcpy((BYTE *)p + offsetof(KMT_CREATE_HWQ_, hHwQueue), &h, sizeof h);
     return KMT_STATUS_SUCCESS;
 }
@@ -6744,14 +6809,57 @@ static WINAPI NTSTATUS tt_D3DKMTCreatePagingQueue(void *p)
         uint32_t Priority;
         uint32_t hPagingQueue;
         uint32_t hSyncObject;
+        void    *FenceValueCPUVirtualAddress;
+        uint32_t PhysicalAdapterIndex;
     };
     static_assert(offsetof(KMT_CREATE_PQ_, hPagingQueue) == 8);
-    if (!p || !tt_mem_writable(p, sizeof(KMT_CREATE_PQ_))) return KMT_STATUS_INVALID_PARAMETER;
-    uint32_t h = kmt_aux_alloc(4u);
-    memcpy((BYTE *)p + offsetof(KMT_CREATE_PQ_, hPagingQueue), &h, sizeof h);
+    static_assert(offsetof(KMT_CREATE_PQ_, hSyncObject) == 12);
+    static_assert(offsetof(KMT_CREATE_PQ_, FenceValueCPUVirtualAddress) == 16);
+    static_assert(offsetof(KMT_CREATE_PQ_, PhysicalAdapterIndex) == (TT_64 ? 24 : 20));
+    static_assert(sizeof(KMT_CREATE_PQ_) == (TT_64 ? 32 : 24));
+    if (!p) return KMT_STATUS_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!kmt_probe_write(p, sizeof(KMT_CREATE_PQ_), &pst)) return pst;
+    KMT_CREATE_PQ_ d;
+    memcpy(&d, p, sizeof d);
+    KMT_CREATESYNCHRONIZATIONOBJECT2 sd = {};
+    sd.hDevice = d.hDevice;
+    sd.Info.Type = KMT_SYNC_MONITORED_FENCE;
+    NTSTATUS st = kmt_create_sync_impl(sd);
+    if (st != KMT_STATUS_SUCCESS) return st;
+    uint32_t h = kmt_aux_alloc(4u, d.hDevice, sd.hSyncObject);
+    {
+        kmt_state *kst = kmt();
+        tt::ScopedRdLock l(kst->lock);
+        if (!find_device_locked(kst, d.hDevice)) {
+            l.unlock();
+            kmt_aux_free(h);
+            kmt_destroy_sync_handle(sd.hSyncObject);
+            return KMT_STATUS_INVALID_PARAMETER;
+        }
+    }
+    d.hPagingQueue = h;
+    d.hSyncObject = sd.hSyncObject;
+    d.FenceValueCPUVirtualAddress = sd.Info.MonitoredFence.FenceValueCPUVirtualAddress;
+    memcpy(p, &d, sizeof d);
     return KMT_STATUS_SUCCESS;
 }
-static WINAPI NTSTATUS tt_D3DKMTDestroyPagingQueue(void *p) { return tt_D3DKMTDestroyContext(p); }
+static WINAPI NTSTATUS tt_D3DKMTDestroyPagingQueue(void *p)
+{
+    if (!p || !tt_mem_readable(p, 4)) return KMT_STATUS_INVALID_PARAMETER;
+    uint32_t h = 0; memcpy(&h, p, 4);
+    uint32_t hSync = 0;
+    {
+        tt::ScopedLock l(g_kmt_ext_lock);
+        auto it = g_kmt_aux_handles.find(h);
+        if (it == g_kmt_aux_handles.end() || it->second.kind != 4u)
+            return KMT_STATUS_INVALID_PARAMETER;
+        hSync = it->second.sync;
+        g_kmt_aux_handles.erase(it);
+    }
+    if (hSync) kmt_destroy_sync_handle(hSync);
+    return KMT_STATUS_SUCCESS;
+}
 static WINAPI NTSTATUS tt_D3DKMTCreateOverlay(void *p) { return kmt_probe_unsup(p, 16); }
 static WINAPI NTSTATUS tt_D3DKMTDestroyOverlay(void *p) { return kmt_probe_unsup(p, 8); }
 static WINAPI NTSTATUS tt_D3DKMTCreateDoorbell(void *p) { return kmt_probe_unsup(p, 16); }

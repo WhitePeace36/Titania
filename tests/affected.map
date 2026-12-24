@@ -11773,3 +11773,8 @@ src/ws2_32_sock.cpp             ^test_h7_net_sock_1440 core\b
 src/ws2_32_afd.cpp              ^test_h7_net_sock_1440 core\b
 src/ws2_32_dns.cpp              ^test_h7_net_sock_1440 dns\b
 tests/test_h7_net_sock_1440.c   ^test_h7_net_sock_1440\b
+# test_h7_sync_d3dkmt_1440: DLS-2, TMR-1, H7S-3, H7S-4, LPF-7
+src/sync.cpp                    ^test_h7_sync_d3dkmt_1440\b
+src/shobj.cpp                   ^test_h7_sync_d3dkmt_1440\b
+src/d3dkmt.cpp                  ^test_h7_sync_d3dkmt_1440\b
+tests/test_h7_sync_d3dkmt_1440.c ^test_h7_sync_d3dkmt_1440\b

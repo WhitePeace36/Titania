@@ -753,15 +753,16 @@ bool tt_sa_inherit(const void *sa)
 }
 HANDLE tt_handle_alloc_sa(tt_object *o, const void *sa)
 {
-    HANDLE h = tt_handle_alloc(o);
-    if (h && sa) {
-        if (tt_sa_inherit(sa)) tt_handle_set_flags(h, 1, 1);
+    if (!o) return NULL;
+    uint8_t flags = 0;
+    if (sa) {
+        if (tt_sa_inherit(sa)) flags = 1;
         if (o->type == TT_OBJ_FILE && !o->u.file.pipe && !o->sd && o->u.file.fd >= 0) {
             struct stat st;
             if (fstat(o->u.file.fd, &st) == 0 && S_ISFIFO(st.st_mode)) tt_object_created(o, sa);
         }
     }
-    return h;
+    return handle_alloc_flags_access(o, flags, 0);
 }
 /* a process started by CreateProcess: inherited handles keep their values */
 bool tt_handle_install(HANDLE h, tt_object *o, uint8_t flags)
@@ -4704,11 +4705,12 @@ static void timer_unlink_locked(tt_object *o)
         timer_heap[idx] = timer_heap[last];
         timer_heap_set_idx(timer_heap[idx], idx);
     }
-    o->u.timer.next = NULL; o->u.timer.listed = false;
+    o->u.timer.next = NULL;
     if (idx < timer_heap_n) {
         timer_heap_sift_up(idx);
         timer_heap_sift_down(idx);
     }
+    __atomic_store_n(&o->u.timer.listed, false, __ATOMIC_RELEASE);
 }
 static __thread bool on_timer_thread;
 static void timer_wake_locked(void)
@@ -4740,7 +4742,7 @@ static void timer_insert_locked(tt_object *o)
     size_t idx = timer_heap_n++;
     timer_heap[idx] = o;
     timer_heap_set_idx(o, idx);
-    o->u.timer.listed = true;
+    __atomic_store_n(&o->u.timer.listed, true, __ATOMIC_RELEASE);
     timer_heap_sift_up(idx);
     if (timer_heap[0]->u.timer.ldue < old_root) timer_wake_locked();
 }
@@ -4750,6 +4752,7 @@ static void timer_sched_locked(tt_object *o)
     tt_timer_state *s = tt_tms(o);
     const bool looked_at = s->armed && !o->sh && !s->due_ft && !o->u.timer.apc && !o->wait_head;   /* (above: not on the list) */
     __atomic_store_n(&o->sock_ev_dirty, looked_at, __ATOMIC_RELEASE);
+    if ((!s->armed || looked_at) && !__atomic_load_n(&o->u.timer.listed, __ATOMIC_ACQUIRE)) return;
     pthread_mutex_lock(&timer_lock);
     if (s->armed && !looked_at && !timer_started) timer_start_locked();
     if (!s->armed || looked_at) timer_unlink_locked(o);
@@ -4786,9 +4789,11 @@ static void timer_apc_drop_locked(tt_object *o)
 void tt_timer_destroy(tt_object *o)   /* object_destroy: refs are 0 */
 {
     timer_set_apc_thread_locked(o, NULL);
-    pthread_mutex_lock(&timer_lock);
-    timer_unlink_locked(o);
-    pthread_mutex_unlock(&timer_lock);
+    if (__atomic_load_n(&o->u.timer.listed, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_lock(&timer_lock);
+        timer_unlink_locked(o);
+        pthread_mutex_unlock(&timer_lock);
+    }
     timer_apc *k = (timer_apc *)o->u.timer.apc;
     if (!k) return;
     if (tt_thread *t = __atomic_load_n(&k->on, __ATOMIC_ACQUIRE)) {
@@ -5004,10 +5009,10 @@ static void *timer_main(void *)
         int64_t now = mono_ns();
         while (timer_heap_n && timer_heap[0]->u.timer.ldue <= now && n < 32) {
             tt_object *o = timer_heap[0];
-            timer_unlink_locked(o);
             int r = __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE);
             while (r > 0 && !__atomic_compare_exchange_n(&o->refs, &r, r + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
             if (r > 0) fire[n++] = o;
+            timer_unlink_locked(o);
         }
         int64_t next = timer_heap_n ? timer_heap[0]->u.timer.ldue : -1;
         uint32_t seq = __atomic_load_n(&timer_seq, __ATOMIC_ACQUIRE);

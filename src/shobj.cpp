@@ -489,6 +489,12 @@ static bool owner_alive(uint32_t tid, uint32_t lock_pid, bool held_long)
     if (st && (st[8] == 'T' || st[8] == 't')) return true;   /* stopped or traced: maybe between its CAS and lock_pid */
     return !held_long || tgid == lock_pid;
 }
+static inline int64_t shobj_mono_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
 static __attribute__((noinline)) void page_lock_slow(tt_shared_page *pg, uint32_t tid)
 {
     uint32_t *w = &pg->lock;
@@ -497,7 +503,8 @@ static __attribute__((noinline)) void page_lock_slow(tt_shared_page *pg, uint32_
         uint32_t v = 0;
         if (!__atomic_load_n(w, __ATOMIC_RELAXED) && __atomic_compare_exchange_n(w, &v, tid, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
     }
-    uint32_t suspect = 0, waits = 0;   /* the word of the last timed-out wait; timed-out waits in a row that saw it */
+    uint32_t suspect = 0, waits = 0;   /* the word being timed; >=50 ms probes in a row that saw it */
+    int64_t next_check_ns = 0;
     for (;;) {
         uint32_t v = __atomic_load_n(w, __ATOMIC_RELAXED);
         if (!v) {   /* (others may sleep: keep the waiters bit) */
@@ -508,15 +515,29 @@ static __attribute__((noinline)) void page_lock_slow(tt_shared_page *pg, uint32_
             if (!__atomic_compare_exchange_n(w, &v, v | TT_PAGE_WAITERS, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) continue;
             v |= TT_PAGE_WAITERS;
         }
-        struct timespec ts = { 0, 50000000 };
-        tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        long fr = syscall(SYS_futex, w, FUTEX_WAIT, v, &ts, NULL, 0);
-        int ferr = errno;
-        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
-        if (fr == 0 || ferr != ETIMEDOUT) continue;
+        int64_t now = shobj_mono_ns();
+        if (suspect != v) {
+            suspect = v;
+            waits = 0;
+            next_check_ns = now + 50000000LL;
+        }
+        if (now < next_check_ns) {
+            struct timespec abs = { (time_t)(next_check_ns / 1000000000LL), (long)(next_check_ns % 1000000000LL) };
+#ifdef SYS_futex_time64
+            long nr = sizeof(abs.tv_sec) > sizeof(long) ? SYS_futex_time64 : SYS_futex;
+#else
+            long nr = SYS_futex;
+#endif
+            tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            long fr = syscall(nr, w, FUTEX_WAIT_BITSET, v, &abs, NULL, FUTEX_BITSET_MATCH_ANY);
+            int ferr = errno;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
+            if (fr == 0 || (ferr != ETIMEDOUT && ferr != EINTR)) continue;
+            if (ferr == EINTR && shobj_mono_ns() < next_check_ns) continue;
+        }
         if (__atomic_load_n(w, __ATOMIC_RELAXED) != v) continue;
-        waits = suspect == v ? waits + 1 : 1;
-        suspect = v;
+        waits++;
+        next_check_ns = shobj_mono_ns() + 50000000LL;
         bool held_long = waits >= 3;
         if (owner_alive(v & TT_PAGE_TID, pg->lock_pid, held_long)) continue;
         if (page_test_hooks) usleep(60000);   /* test hook: slow judges (the other waiters judge the same word meanwhile) */
@@ -1178,8 +1199,7 @@ HANDLE pns_open(void *sa, const void *bd, const WCHAR *alias, bool create, bool 
     pthread_mutex_unlock(&pns_lock);
     HANDLE h;
     if (final_access) {
-        h = tt_handle_alloc_access(o, final_access);
-        if (h && (inherit || (create && tt_sa_inherit(sa)))) tt_handle_set_flags(h, 1, 1);
+        h = tt_handle_alloc_counted(o, final_access, inherit || (create && tt_sa_inherit(sa)), false);
     } else {
         h = create ? tt_handle_alloc_sa(o, sa) : tt_handle_alloc(o);
     }
