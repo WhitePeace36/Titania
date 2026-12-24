@@ -8737,7 +8737,7 @@ bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
             if (!fn) {
                 /* at the default log level (topic 231): a program that quits before it calls the stub (AION 2) still
                  * leaves the missing names in its log; the redirected Steam client's expected stubs stay at debug */
-                if (stub_all) TT_TRACE("%s: import %s!%s unresolved, stubbing\n", m->name, orig_dll, fname);
+                if (stub_all || m->steam_redirected) TT_TRACE("%s: import %s!%s unresolved, stubbing\n", m->name, orig_dll, fname);
                 else if (unresolved_first(orig_dll, fname)) tt_log("%s: import %s!%s unresolved, stubbing\n", m->name, orig_dll, fname);
                 else { repeated++; TT_TRACE("%s: import %s!%s unresolved, stubbing\n", m->name, orig_dll, fname); }
                 if (tt_list_imports) printf("%s!%s\t%s\tunresolved\n", orig_dll, fname, m->name);
