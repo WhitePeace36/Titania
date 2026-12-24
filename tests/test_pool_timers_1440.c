@@ -4,17 +4,25 @@
  *  - timers (SHE-2, SHE-3; recorded: sweep404 cancel.*, race.*, fired.*): what SetThreadpoolTimerEx says and does. TRUE: the timer was
  *    cancelled, its callback does not come, also when it waits for a thread already. A one-shot timer has nothing to cancel from the start
  *    of its callback on, a periodic one always; IsThreadpoolTimerSet stays TRUE until the NULL. Bug: TRUE everywhere, and the queued
- *    callback of a one-shot timer still came: a program that drops a reference on TRUE dropped it twice.
+ *    callback of a one-shot timer still came: a program that drops a reference on TRUE dropped it twice. CloseThreadpoolTimer and
+ *    CloseThreadpoolWait take a queued callback back, too (sweep440 timer.*, sweep439 wait.queued_behind_a_busy_pool.*).
  *  - contexts (PLD-4; recorded: sweep423 which.*, environment.*, left.*): the activation context of I/O callbacks and of
  *    WT_EXECUTEINWAITTHREAD is the one active when the object was made; an object made with a context whose callback leaves another one
  *    active ends the process with C0150010.
+ *  - left (PLU-1, PLU-5; recorded: sweep439 left.*, left_old.*, many.*): the same for a context in the environment, simple callbacks and work
+ *    items, and for whatever else is not just that context, once, at the end of the callback; above contexts that callbacks before it
+ *    left (any number) C015000F for another one on top. What a timer queue's or a registered wait's callback leaves is not seen by the next work item.
+ *    PCV-2, 4: what was not recorded answers as before: callbacks that Titania's own work items call (MFPutWorkItem), the old functions
+ *    with WT_ flags, other kinds than work above older contexts.
  *  - next (review of POOL-5; TITANIA_TEST_TP_REAP=1 holds the threads in this order): a job that finds no thread just when the pool stops to
  *    look for one, because the job before it is served, runs too, once a thread has ended.
  *  - work, wait (POOL-5, POOL-2): queued and armed at the limit of threads (RLIMIT_NPROC), they run once ONE thread has ended (wait: two, its
  *    wait thread and a worker). Bug: never. work also (review): closed pools get workers, a wait given up without a thread lets its object go.
  */
 #define _WIN32_WINNT 0x0A00
+#define COBJMACROS
 #include <windows.h>
+#include <mfobjects.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -52,6 +60,7 @@ static void CALLBACK timer_cb(PTP_CALLBACK_INSTANCE i, void *c, PTP_TIMER t)
     SetEvent(inside);
     if (in_call == STAYS) ARRIVES(go);
 }
+static void CALLBACK wait_cb(PTP_CALLBACK_INSTANCE i, void *c, PTP_WAIT w, TP_WAIT_RESULT r) { (void)i; (void)c; (void)w; (void)r; InterlockedIncrement(&calls); SetEvent(inside); }
 static void CALLBACK blocker(PTP_CALLBACK_INSTANCE i, void *c) { (void)i; (void)c; SetEvent(inside); ARRIVES(go); }
 static void CALLBACK says(PTP_CALLBACK_INSTANCE i, void *c) { (void)i; SetEvent(c); }
 static void CALLBACK later_cb(PTP_CALLBACK_INSTANCE i, void *c, PTP_TIMER t) { (void)i; (void)c; (void)t; SetEvent(later); }
@@ -136,25 +145,43 @@ static void test_timers(void)
             CloseThreadpoolTimer(t); CloseThreadpool(pool);
         }
     }
-    /* a closed timer's queued callback still comes, as before */
-    PTP_POOL pool = one_thread(&env);
-    PTP_TIMER t = CreateThreadpoolTimer(timer_cb, NULL, &env);
-    calls = 0;
-    CHECK(TrySubmitThreadpoolCallback(blocker, NULL, &env) && ARRIVES(inside), "the blocker");
-    SetThreadpoolTimer(t, in_ms(&f, 0), 0, 0); all_due_queued(); CloseThreadpoolTimer(t);
-    SetEvent(go); TrySubmitThreadpoolCallback(says, over, &env);
-    CHECK(ARRIVES(over) && calls == 1, "closed while its callback was queued: %ld callbacks", calls);
-    CloseThreadpool(pool);
+    /* the queued callback of a timer or a wait that is closed does not come */
+    LONG (NTAPI *query)(HANDLE, int, void *, ULONG, ULONG *) = (LONG (NTAPI *)(HANDLE, int, void *, ULONG, ULONG *))(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryEvent");
+    for (int wait = 0; wait < 2; wait++) {
+        PTP_POOL pool = one_thread(&env);
+        PTP_TIMER t = CreateThreadpoolTimer(timer_cb, NULL, &env);
+        PTP_WAIT a = CreateThreadpoolWait(wait_cb, NULL, &env);
+        HANDLE e = CreateEventW(NULL, FALSE, TRUE, NULL);
+        LONG state[2] = { 0, 1 };
+        calls = 0; in_call = NOTHING;
+        CHECK(TrySubmitThreadpoolCallback(blocker, NULL, &env) && ARRIVES(inside), "the blocker");
+        if (wait) { SetThreadpoolWait(a, e, NULL); while (state[1]) { Sleep(1); query(e, 0, state, sizeof state, NULL); } }   /* the wait took it */
+        else SetThreadpoolTimer(t, in_ms(&f, 0), 0, 0);
+        all_due_queued();
+        CloseThreadpoolTimer(t); CloseThreadpoolWait(a);
+        SetEvent(go); TrySubmitThreadpoolCallback(says, over, &env);
+        CHECK(ARRIVES(over) && calls == 0, "%s closed while its callback was queued: %ld callbacks", wait ? "a wait" : "a timer", calls);
+        ResetEvent(inside);
+        CloseThreadpool(pool); CloseHandle(e);
+    }
 }
 
 /* ---- contexts ---- */
 static HANDLE seen, leaves, ctx_a, ctx_b;
+static DWORD seen_tid;
+enum { W_C, W_NULL, W_A, W_C_A, W_A_NULL, W_FREE_STACK, W_EMPTY, W_WAYS };
+static const char *const wn[] = { "another one", "NULL", "its own once more", "another one and its own", "its own and NULL", "RtlFreeThreadActivationContextStack", "an empty stack" };
+static int way;
 static void look(void)
 {
     ULONG_PTR k;
-    seen = (HANDLE)1;
+    seen = (HANDLE)1; seen_tid = GetCurrentThreadId();
     if (GetCurrentActCtx(&seen) && seen) ReleaseActCtx(seen);
-    if (leaves) ActivateActCtx(leaves, &k);
+    if (leaves && (way == W_C || way == W_C_A)) ActivateActCtx(leaves, &k);
+    if (way == W_A || way == W_C_A || way == W_A_NULL) ActivateActCtx(ctx_a, &k);
+    if (way == W_NULL || way == W_A_NULL) ActivateActCtx(NULL, &k);
+    if (way == W_FREE_STACK) ((void (NTAPI *)(void))(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlFreeThreadActivationContextStack"))();
+    if (way == W_EMPTY) **(void ***)((char *)NtCurrentTeb() + (sizeof(void *) == 8 ? 0x2C8 : 0x1A8)) = NULL;   /* ActivationContextStackPointer->ActiveFrame */
     SetEvent(inside);
 }
 static void CALLBACK c_work(PTP_CALLBACK_INSTANCE i, void *c, PTP_WORK w) { (void)i; (void)c; (void)w; look(); }
@@ -163,6 +190,7 @@ static void CALLBACK c_timer(PTP_CALLBACK_INSTANCE i, void *c, PTP_TIMER t) { (v
 static void CALLBACK c_wait(PTP_CALLBACK_INSTANCE i, void *c, PTP_WAIT w, TP_WAIT_RESULT r) { (void)i; (void)c; (void)w; (void)r; look(); }
 static void CALLBACK c_io(PTP_CALLBACK_INSTANCE i, void *c, void *ov, ULONG err, ULONG_PTR n, PTP_IO io) { (void)i; (void)c; (void)ov; (void)err; (void)n; (void)io; look(); }
 static void CALLBACK c_old(void *c, BOOLEAN f) { (void)c; (void)f; look(); }
+static DWORD WINAPI c_item(void *c) { (void)c; look(); return 0; }
 static void CALLBACK c_bound(DWORD e, DWORD n, OVERLAPPED *ov) { (void)e; (void)n; (void)ov; look(); }
 static HANDLE new_context(const char *name)
 {
@@ -178,8 +206,9 @@ static HANDLE new_context(const char *name)
     DeleteFileA(path);
     return h;
 }
-enum { K_WORK, K_TIMER, K_WAIT, K_IO, K_SIMPLE, K_BOUND, K_QUEUE_TIMER, K_TIMER_THREAD, K_REGISTERED, K_WAIT_THREAD, K_LONG_FUNCTION, K_KINDS };
-static const char *const kn[] = { "work", "timer", "wait", "I/O", "simple", "BindIoCompletionCallback", "timer queue", "WT_EXECUTEINTIMERTHREAD", "registered wait", "WT_EXECUTEINWAITTHREAD", "WT_EXECUTELONGFUNCTION" };
+enum { K_WORK, K_TIMER, K_WAIT, K_IO, K_SIMPLE, K_BOUND, K_QUEUE_TIMER, K_TIMER_THREAD, K_REGISTERED, K_WAIT_THREAD, K_LONG_FUNCTION, K_ITEM, K_KINDS, K_ITEM_LONG = K_KINDS };
+static const char *const kn[] = { "work", "timer", "wait", "I/O", "simple", "BindIoCompletionCallback", "timer queue", "WT_EXECUTEINTIMERTHREAD", "registered wait", "WT_EXECUTEINWAITTHREAD", "WT_EXECUTELONGFUNCTION", "work item", "work item, WT_EXECUTELONGFUNCTION" };
+static PTP_POOL in_pool;
 /* one callback of an object made while `made` is active -> the context it sees; its object stays */
 static HANDLE sees(int k, HANDLE made, HANDLE in_env)
 {
@@ -192,6 +221,7 @@ static HANDLE sees(int k, HANDLE made, HANDLE in_env)
     char dir[MAX_PATH], path[MAX_PATH + 60];
     FILETIME now = { 0, 0 };
     InitializeThreadpoolEnvironment(&env); env.ActivationContext = in_env;
+    if (in_pool) SetThreadpoolCallbackPool(&env, in_pool);
     if (k == K_IO || k == K_BOUND) {
         GetTempPathA(sizeof dir, dir);
         snprintf(path, sizeof path, "%spool_timers_%lu_%d.io", dir, GetCurrentProcessId(), ++no);
@@ -205,7 +235,8 @@ static HANDLE sees(int k, HANDLE made, HANDLE in_env)
     if (k == K_SIMPLE) TrySubmitThreadpoolCallback(c_simple, NULL, &env);
     if (k == K_BOUND) BindIoCompletionCallback(f, c_bound, 0);
     if (k == K_QUEUE_TIMER || k == K_TIMER_THREAD) CreateTimerQueueTimer(&r, NULL, c_old, NULL, 0, 0, k == K_TIMER_THREAD ? WT_EXECUTEINTIMERTHREAD : 0);
-    if (k >= K_REGISTERED) RegisterWaitForSingleObject(&r, ev, c_old, NULL, INFINITE, WT_EXECUTEONLYONCE | (k == K_WAIT_THREAD ? WT_EXECUTEINWAITTHREAD : k == K_LONG_FUNCTION ? WT_EXECUTELONGFUNCTION : 0));
+    if (k == K_ITEM || k == K_ITEM_LONG) QueueUserWorkItem(c_item, NULL, k == K_ITEM ? 0 : WT_EXECUTELONGFUNCTION);
+    if (k >= K_REGISTERED && k < K_ITEM) RegisterWaitForSingleObject(&r, ev, c_old, NULL, INFINITE, WT_EXECUTEONLYONCE | (k == K_WAIT_THREAD ? WT_EXECUTEINWAITTHREAD : k == K_LONG_FUNCTION ? WT_EXECUTELONGFUNCTION : 0));
     if (made) CHECK(DeactivateActCtx(0, cookie), "%lu", GetLastError());
     if (w) SubmitThreadpoolWork(w);
     if (t) SetThreadpoolTimer(t, &now, 0, 0);
@@ -214,14 +245,6 @@ static HANDLE sees(int k, HANDLE made, HANDLE in_env)
     if (f) CHECK(WriteFile(f, "x", 1, NULL, &ov[no & 63]) || GetLastError() == ERROR_IO_PENDING, "%lu", GetLastError());
     CHECK(ARRIVES(inside), "%s: no callback", kn[k]);
     return seen;
-}
-static int child(const char *kind)
-{
-    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
-    leaves = new_context("c");
-    sees(atoi(kind), new_context("d"), NULL);
-    Sleep(LONG_WAIT);
-    return 1;
 }
 static HANDLE puts_on_top;
 static void CALLBACK c_leaves(PTP_CALLBACK_INSTANCE i, void *c, PTP_WORK w) { ULONG_PTR k; (void)i; (void)c; (void)w; ActivateActCtx(puts_on_top, &k); }
@@ -233,23 +256,113 @@ static PTP_WORK made_with(PTP_WORK_CALLBACK cb, HANDLE ctx, TP_CALLBACK_ENVIRON 
     if (ctx) DeactivateActCtx(0, k);
     return w;
 }
-/* the process ends only where that is recorded (PLU-1): not when the worker has no room for the context of the object any more, not for NULL on top */
-static void lives(void)
+/* a callback above many contexts that callbacks before it left has its own all the same */
+static void lives(int many)
 {
     TP_CALLBACK_ENVIRON env;
     PTP_POOL pool = one_thread(&env);
-    PTP_WORK w[] = { made_with(c_leaves, ctx_a, &env), made_with(c_leaves, NULL, &env), made_with(c_work, ctx_a, &env) };
-    printf("(a process that ends here with C0150010: ActivateActCtx(NULL) left on top)\n");
-    puts_on_top = NULL;
-    SubmitThreadpoolWork(w[0]); WaitForThreadpoolWorkCallbacks(w[0], FALSE);
-    printf("(and here: 4200 contexts left on the worker by an object made without one)\n");
+    PTP_WORK w[] = { made_with(c_work, NULL, &env), made_with(c_leaves, NULL, &env), made_with(c_work, ctx_a, &env) };
+    printf("(a process that ends here: %d contexts left on the worker by an object made without one)\n", many);
     puts_on_top = ctx_b;
-    for (int i = 0; i < 4200; i++) SubmitThreadpoolWork(w[1]);
+    for (int i = 0; i < many; i++) SubmitThreadpoolWork(w[1]);
     WaitForThreadpoolWorkCallbacks(w[1], FALSE);
     SubmitThreadpoolWork(w[2]); WaitForThreadpoolWorkCallbacks(w[2], FALSE);
     CHECK(ARRIVES(inside), "no callback");
+    CHECK(seen == ctx_a, "above %d others: %p, not %p", many, seen, ctx_a);
+    SubmitThreadpoolWork(w[0]); WaitForThreadpoolWorkCallbacks(w[0], FALSE);
+    CHECK(ARRIVES(inside) && seen == ctx_b, "the next one after %d others: %p, not %p", many, seen, ctx_b);
     for (int i = 0; i < 3; i++) CloseThreadpoolWork(w[i]);
     CloseThreadpool(pool);
+}
+static HRESULT WINAPI mf_qi(IMFAsyncCallback *t, REFIID iid, void **out) { (void)iid; *out = t; return S_OK; }
+static ULONG WINAPI mf_ref(IMFAsyncCallback *t) { (void)t; return 2; }
+static HRESULT WINAPI mf_params(IMFAsyncCallback *t, DWORD *f, DWORD *q) { (void)t; (void)f; (void)q; return E_NOTIMPL; }
+static HRESULT WINAPI mf_invoke(IMFAsyncCallback *t, IMFAsyncResult *r) { (void)t; (void)r; look(); return S_OK; }
+static HRESULT (WINAPI *put)(DWORD, IMFAsyncCallback *, IUnknown *);
+static void sees_mf(void)   /* a callback that a work item of Titania's own calls */
+{
+    static IMFAsyncCallbackVtbl v = { mf_qi, mf_ref, mf_ref, mf_params, mf_invoke };
+    static IMFAsyncCallback cb = { &v };
+    ULONG_PTR k;
+    ActivateActCtx(ctx_a, &k);
+    CHECK(put(1 /* MFASYNC_CALLBACK_QUEUE_STANDARD */, &cb, NULL) == S_OK && ARRIVES(inside), "MFPutWorkItem");
+    DeactivateActCtx(0, k);
+}
+/* child KIND MADE(0: in the environment, 1: active when made) WAY; child many N; child old KIND; child lives KIND(-1: MFPutWorkItem) WAY; child above KIND */
+static int child(char **a, int n)
+{
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+    HANDLE c = new_context("c");
+    ctx_a = new_context("d");
+    if (!strcmp(a[0], "many")) {
+        ctx_b = leaves = c;
+        lives(atoi(a[1]));   /* its last callback but one ends the process */
+    } else if (!strcmp(a[0], "old")) {
+        leaves = c;
+        sees(atoi(a[1]), NULL, NULL);
+        const DWORD on = seen_tid;
+        leaves = NULL; seen_tid = 0;
+        for (int i = 0; i < 1000 && seen_tid != on; i++) { Sleep(2); sees(K_ITEM, NULL, NULL); }   /* (until that thread takes one) */
+        return seen_tid != on ? 2 : seen ? 3 : 27;
+    } else if (!strcmp(a[0], "lives")) {   /* its thread takes another one after it */
+        const int k = atoi(a[1]);
+        HMODULE mf = LoadLibraryA("mfplat.dll");
+        put = (void *)GetProcAddress(mf, "MFPutWorkItem");
+        if (k < 0) ((HRESULT (WINAPI *)(ULONG, DWORD))(void *)GetProcAddress(mf, "MFStartup"))(0x20070, 0);
+        leaves = c; way = atoi(a[2]);
+        if (k < 0) sees_mf(); else sees(k, ctx_a, NULL);
+        const DWORD on = seen_tid;
+        leaves = NULL; way = W_C; seen_tid = 0;
+        for (int i = 0; i < 1000 && seen_tid != on; i++) { Sleep(2); if (k < 0) sees_mf(); else sees(k, NULL, NULL); }
+        return seen_tid != on ? 2 : 27;
+    } else if (!strcmp(a[0], "above")) {   /* on top of what one before it left */
+        TP_CALLBACK_ENVIRON env;
+        in_pool = one_thread(&env);
+        leaves = c;
+        sees(K_WORK, NULL, NULL); sees(atoi(a[1]), ctx_a, NULL); sees(K_WORK, NULL, NULL);
+        return 27;
+    } else {
+        leaves = c; way = n > 2 ? atoi(a[2]) : W_C;
+        const int made = n > 1 ? atoi(a[1]) : 1;
+        sees(atoi(a[0]), made ? ctx_a : NULL, made ? NULL : ctx_a);
+    }
+    Sleep(LONG_WAIT);
+    return 1;
+}
+static void ends(const char *exe, const char *args, DWORD want, const char *what, const char *left)
+{
+    char cmd[MAX_PATH + 40]; STARTUPINFOA si; PROCESS_INFORMATION pi; DWORD code = 0;
+    memset(&si, 0, sizeof si); si.cb = sizeof si;
+    snprintf(cmd, sizeof cmd, "\"%s\" child %s", exe, args);
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) { CHECK(0, "%lu", GetLastError()); return; }
+    CHECK(ARRIVES(pi.hProcess) && GetExitCodeProcess(pi.hProcess, &code) && code == want, "%s leaves %s active: the process ended with %lX, not %lX", what, left, code, want);
+    if (code == STILL_ACTIVE) TerminateProcess(pi.hProcess, 1);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+}
+static void test_left(const char *exe)
+{
+    static const int kinds[] = { K_WORK, K_TIMER, K_WAIT, K_SIMPLE, K_QUEUE_TIMER, K_REGISTERED, K_ITEM };
+    char a[40], what[80];
+    for (int i = 0; i < 7; i++) for (int w = W_NULL; w < W_WAYS; w++) {
+        if (i && (w + i) % 3) continue;   /* all ways of work, two of every other kind */
+        snprintf(a, sizeof a, "%d 1 %d", kinds[i], w); snprintf(what, sizeof what, "%s, made with a context,", kn[kinds[i]]);
+        ends(exe, a, 0xC0150010, what, wn[w]);
+    }
+    for (int i = 0; i < 4; i++) for (int w = W_C; w <= i; w += i ? i : 1) {
+        snprintf(a, sizeof a, "%d 0 %d", kinds[i], w); snprintf(what, sizeof what, "%s, a context in the environment,", kn[kinds[i]]);
+        ends(exe, a, 0xC0150010, what, wn[w]);
+    }
+    ends(exe, "many 10", 0xC015000F, "work above 10 contexts", wn[W_C]);
+    ends(exe, "many 4200", 0xC015000F, "work above 4200 contexts", wn[W_C]);
+    snprintf(a, sizeof a, "above %d", K_TIMER); ends(exe, a, 0xC0150010, "a timer above another context", wn[W_C]);   /* these as before: not recorded */
+    snprintf(a, sizeof a, "above %d", K_SIMPLE); ends(exe, a, 27, "a simple callback above another context", wn[W_C]);
+    snprintf(a, sizeof a, "lives -1 %d", W_C); ends(exe, a, 27, "MFPutWorkItem's callback", wn[W_C]);
+    snprintf(a, sizeof a, "lives -1 %d", W_NULL); ends(exe, a, 27, "MFPutWorkItem's callback", wn[W_NULL]);
+    snprintf(a, sizeof a, "lives %d %d", K_TIMER_THREAD, W_NULL); ends(exe, a, 27, kn[K_TIMER_THREAD], wn[W_NULL]);
+    snprintf(a, sizeof a, "lives %d %d", K_LONG_FUNCTION, W_NULL); ends(exe, a, 27, kn[K_LONG_FUNCTION], wn[W_NULL]);
+    snprintf(a, sizeof a, "lives %d %d", K_ITEM_LONG, W_C); ends(exe, a, 27, kn[K_ITEM_LONG], wn[W_C]);
+    snprintf(a, sizeof a, "old %d", K_QUEUE_TIMER); ends(exe, a, 27, "a timer queue's callback before a work item", wn[W_C]);
+    snprintf(a, sizeof a, "old %d", K_REGISTERED); ends(exe, a, 27, "a registered wait's callback before a work item", wn[W_C]);
 }
 static void test_contexts(const char *exe)
 {
@@ -262,16 +375,12 @@ static void test_contexts(const char *exe)
         if (k <= K_SIMPLE) { got = sees(k, ctx_b, ctx_a); CHECK(got == ctx_a, "%s, a context in the environment while another one is active: %p, not %p", kn[k], got, ctx_a); }
     }
     for (int k = 0; k < K_KINDS; k++) {
-        char cmd[MAX_PATH + 40]; STARTUPINFOA si; PROCESS_INFORMATION pi; DWORD code = 0;
-        if (k == K_SIMPLE || k == K_BOUND) continue;   /* (simple: not recorded; bound: has none) */
-        memset(&si, 0, sizeof si); si.cb = sizeof si;
-        snprintf(cmd, sizeof cmd, "\"%s\" child %d", exe, k);
-        if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) { CHECK(0, "%lu", GetLastError()); continue; }
-        CHECK(ARRIVES(pi.hProcess) && GetExitCodeProcess(pi.hProcess, &code) && code == 0xC0150010, "%s, made with a context, leaves another one active: the process ended with %lX", kn[k], code);
-        if (code == STILL_ACTIVE) TerminateProcess(pi.hProcess, 1);
-        CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+        char a[16], what[80];
+        if (k == K_BOUND) continue;   /* (has none) */
+        snprintf(a, sizeof a, "%d", k); snprintf(what, sizeof what, "%s, made with a context,", kn[k]);
+        ends(exe, a, 0xC0150010, what, wn[W_C]);
     }
-    lives();
+    lives(4200);
 }
 
 /* ---- work, wait ---- */
@@ -416,6 +525,7 @@ static void test_next(void)
 
 static void CALLBACK cost_timer(PTP_CALLBACK_INSTANCE i, void *c, PTP_TIMER x) { FILETIME f; (void)i; (void)c; if (InterlockedDecrement(&calls) > 0) SetThreadpoolTimer(x, in_ms(&f, 0), 0, 0); else SetEvent(over); }
 static void CALLBACK cost_simple(PTP_CALLBACK_INSTANCE i, void *c) { (void)i; (void)c; if (InterlockedDecrement(&calls) > 0) TrySubmitThreadpoolCallback(cost_simple, NULL, NULL); else SetEvent(over); }
+static DWORD WINAPI cost_item(void *c) { (void)c; if (InterlockedDecrement(&calls) > 0) QueueUserWorkItem(cost_item, NULL, 0); else SetEvent(over); return 0; }
 static void CALLBACK cost_work(PTP_CALLBACK_INSTANCE i, void *c, PTP_WORK w) { (void)i; (void)c; if (InterlockedDecrement(&calls) > 0) SubmitThreadpoolWork(w); else SetEvent(over); }
 /* "cost KIND N": N times one thing after another, for tests/count_instructions.py (by hand) */
 static int cost(const char *kind, LONG rounds)
@@ -426,6 +536,7 @@ static int cost(const char *kind, LONG rounds)
     else if (!strcmp(kind, "simple")) TrySubmitThreadpoolCallback(cost_simple, NULL, NULL);
     else if (!strcmp(kind, "work")) SubmitThreadpoolWork(CreateThreadpoolWork(cost_work, NULL, NULL));
     else if (!strcmp(kind, "set")) { PTP_TIMER x = CreateThreadpoolTimer(timer_cb, NULL, NULL); while (calls-- > 0) SetThreadpoolTimer(x, in_ms(&f, 60000 + (calls & 7)), 0, 0); SetEvent(over); }
+    else if (!strcmp(kind, "item")) QueueUserWorkItem(cost_item, NULL, 0);
     else { PTP_WAIT x = CreateThreadpoolWait(w_fires, NULL, NULL); (void)x; while (calls-- > 0) SetThreadpoolWait(x, NULL, NULL); SetEvent(over); }
     return WaitForSingleObject(over, INFINITE) != WAIT_OBJECT_0;
 }
@@ -437,14 +548,15 @@ int main(int argc, char **argv)
     set_ex = (void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadpoolTimerEx");
     wait_ex = (void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadpoolWaitEx");
     go = CreateEventW(NULL, FALSE, FALSE, NULL); inside = CreateEventW(NULL, FALSE, FALSE, NULL); over = CreateEventW(NULL, FALSE, FALSE, NULL); later = CreateEventW(NULL, FALSE, FALSE, NULL);
-    if (argc > 2 && !strcmp(what, "child")) return child(argv[2]);
+    if (argc > 2 && !strcmp(what, "child")) return child(argv + 2, argc - 2);
     if (argc > 3 && !strcmp(what, "cost")) return cost(argv[2], atoi(argv[3]));
     if (!strcmp(what, "timers")) test_timers();
     else if (!strcmp(what, "contexts")) test_contexts(argv[0]);
+    else if (!strcmp(what, "left")) test_left(argv[0]);
     else if (!strcmp(what, "work")) test_limit(0);
     else if (!strcmp(what, "next")) test_next();
     else if (!strcmp(what, "wait")) test_limit(1);
-    else { printf("usage: test_pool_timers_1440 timers|contexts|work|wait|next\n"); return 2; }
+    else { printf("usage: test_pool_timers_1440 timers|contexts|left|work|wait|next\n"); return 2; }
     if (fails) { printf("TEST_POOL_TIMERS_1440 FAILED (%ld)\n", fails); return 1; }
     printf("TEST_POOL_TIMERS_1440 %s OK\n", what);
     return 0;

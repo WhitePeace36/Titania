@@ -122,7 +122,7 @@ struct act_frame { actctx *ctx; ULONG_PTR cookie; RTL_ACTCTX_FRAME_ rtl; RTL_ACT
 #define ACTCTX_MAGIC 0x58544341u   /* "ACTX" */
 /* one per thread (act_own), and one per fiber CreateFiber made, as on Windows: act_cur is the running fiber's, NULL
  * for the thread's own (bug: a fiber's activations stayed active in the fiber switched to) */
-#define ACT_FRAMES_MAX 4096   /* Windows: unbounded; a cap keeps a loop that never deactivates from eating the heap */
+#define ACT_FRAMES_MAX (1 << 20)   /* Windows: unbounded (recorded up to 20000, sweep439 many.*); a cap keeps a loop that never deactivates from eating the heap */
 struct act_state { act_frame *stack; int depth, cap; ACTCTX_STACK_ teb; };   /* stack: allocated by the first activation, which few threads and fibers make; grows */
 static __thread act_state act_own, *act_cur, *act_thread_heap;
 static inline act_state &act(void) { return act_cur ? *act_cur : act_own; }
@@ -410,12 +410,16 @@ void *tt_actctx_hold(void *h)
     return c;
 }
 void tt_actctx_unhold(void *c) { ctx_release((actctx *)c); }
-int tt_actctx_enter(void *c)   /* -> for tt_actctx_leave */
+int tt_actctx_enter(void *c)   /* -> for tt_actctx_leave, tt_actctx_alone; -1: no memory */
 {
     const int depth = act_depth;
     __atomic_add_fetch(&((actctx *)c)->refs, 1, __ATOMIC_ACQ_REL);
-    act_push((actctx *)c);
-    return depth;
+    return act_push((actctx *)c) ? depth : -1;
+}
+/* what tt_actctx_enter made active is on top, and nothing else was left above `depth` (the program can also change the list in the TEB) */
+bool tt_actctx_alone(int depth, void *c)
+{
+    return act_depth == depth + 1 && act_stack[depth].ctx == c && act_teb.ActiveFrame == act_stack[depth].shown;
 }
 void tt_actctx_leave(int depth)   /* and what was activated since (0: all) */
 {
