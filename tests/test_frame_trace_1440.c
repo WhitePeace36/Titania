@@ -20,10 +20,12 @@
  *             at once: "IdleThread" has waited, but not in that frame
  *   where     in three frames in a row a thread holds the frame up by computing for 100 ms: "OwnCode" in this program, "InTitania" in CompareStringOrdinal (after
  *             40 ms in which nobody computes, and reading 8 MB), "Spinner" in SleepEx(0). It prints the number of those calls
+ *             (TITANIA_FRAME_TEST=full: another thread computes too, half as much)
  *   touch     a thread that touches 5000 new pages, while the presenting thread has touched 8000; then one that computes for 1100 ms (it is
  *             looked at for 1000) and touches them after that
  *   many      520 threads that sleep, then "LastThread" (a name of 70 bytes), which computes: its CPU time is not known; in a later frame a
- *             wait for an event that runs into its time limit. Prints the names of the trace's own threads
+ *             wait for an event that runs into its time limit. The presenting thread has only Linux's name, cut within a
+ *             character by the kernel. Prints the names of the trace's own threads
  *   port      GetQueuedCompletionStatus without a time limit: "PostThread" posts a packet after 100 ms
  *   own       own_wait.so (LD_PRELOAD; TITANIA_FRAME_TEST=own calls it in each present) waits for 100 ms in a system call of its own
  *   shown     vkWaitForPresentKHR for a frame that is never presented, 100 ms
@@ -306,6 +308,16 @@ static DWORD WINAPI last_thread(void *unused)
     Sleep(INFINITE);
     return 0;
 }
+static DWORD WINAPI less_busy(void *unused) { (void)unused; for (;;) { compute(1); Sleep(1); } }
+static void linux_name(const char *name)
+{
+    char path[64];
+    DWORD n;
+    snprintf(path, sizeof path, "Z:\\proc\\self\\task\\%lu\\comm", (unsigned long)GetCurrentThreadId());
+    HANDLE f = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE || !WriteFile(f, name, (DWORD)strlen(name), &n, NULL)) DIE("the name");
+    CloseHandle(f);
+}
 static void own_threads(void)
 {
     WIN32_FIND_DATAA d;
@@ -516,6 +528,8 @@ static int frames_on_a_device(const char *mode, bool other)
     }
     const bool where = !strcmp(mode, "where");
     if (where) {
+        const char *test = getenv("TITANIA_FRAME_TEST");
+        if (test && !strcmp(test, "full")) CloseHandle(CreateThread(NULL, 0, less_busy, NULL, 0, NULL));
         fed = CreateSemaphoreW(NULL, 0, 1, NULL);
         for (int k = 0; k < 3; k++) {
             go[k] = CreateEventW(NULL, FALSE, FALSE, NULL);
@@ -523,6 +537,7 @@ static int frames_on_a_device(const char *mode, bool other)
         }
     }
     const bool touch = !strcmp(mode, "touch"), many = !strcmp(mode, "many");
+    if (many) linux_name("PresentingName\xc3\xa4");   /* (16 bytes, it keeps 15) */
     if (touch || many) {
         fed = CreateSemaphoreW(NULL, 0, 1, NULL);
         go[0] = CreateEventW(NULL, FALSE, FALSE, NULL);

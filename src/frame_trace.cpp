@@ -109,7 +109,7 @@ constexpr uint64_t SAMPLE_FOR = 1000 * MS;   /* of one frame: what the rings hol
 constexpr uint64_t LEAST = 3 * MS, SOME = 50000;   /* the CPU time (samples) and the bytes read that a line is written about */
 constexpr size_t PAGE = 4096, RING = 4 * PAGE;
 struct sampled { uint32_t tid, zero_sleeps; int fd; perf_event_mmap_page *ring; uint64_t from, to, faults[2]; } samples[48];   /* to: 0 while it goes on; faults: as it began, then how many (all ones: it has ended) */
-struct { uint32_t tid; int error; } no_samples;   /* the last thread that the kernel gave none of, and why */
+int no_samples;   /* why the kernel gave none of a thread, or 0 */
 int refused = -1;   /* why the kernel does not let us (errno); -1: not known yet */
 pthread_mutex_t late_mu = PTHREAD_MUTEX_INITIALIZER;   /* late, at_end, samples, no_samples */
 
@@ -287,7 +287,7 @@ void forget_samples(void)
         close(old.fd);
     }
     tt::ScopedLock l(late_mu);
-    no_samples = {};
+    no_samples = 0;
 }
 /* the page faults of a thread so far: of memory, and from the disk. false: it has ended */
 bool page_faults(uint32_t id, uint64_t (&n)[2])
@@ -342,7 +342,7 @@ void sample_busy(void)
         else if (fresh.fd >= 0) close(fresh.fd);
         tt::ScopedLock l(late_mu);
         if (ring == MAP_FAILED) {
-            if (error != ESRCH) no_samples = { fresh.tid, error };   /* (else it has ended) */
+            if (error != ESRCH) no_samples = error;   /* (else it has ended) */
             continue;
         }
         fresh.ring = (perf_event_mmap_page *)ring;
@@ -713,8 +713,8 @@ int put_name(char *out, size_t size, uint32_t id)
         snprintf(path, sizeof path, "/proc/self/task/%u/comm", id);
         if (FILE *f = fopen(path, "re")) { if (!fgets(name, sizeof name, f)) name[0] = 0; fclose(f); }
     }
-    name[strlen(name) - tt_mb_tail(65001, name, strlen(name))] = 0;   /* (cut within a character) */
     for (char *p = name; *p; p++) if ((unsigned char)*p < ' ' || *p == '"') *p = p[1] ? ' ' : 0;
+    name[strlen(name) - tt_mb_tail(65001, name, strlen(name))] = 0;   /* (cut within a character; behind Linux's name was a line feed) */
     return snprintf(out, size, "%u \"%s\"", id, name);
 }
 int put_wait(char *out, size_t size, const waited &w)
@@ -762,8 +762,8 @@ void put_threads(char *out, size_t size, uint32_t who, uint64_t from, uint64_t t
             if (t[most].cpu >= LEAST) {
                 busiest.tid = t[most].tid;
                 busiest.in_chain = most < chained;
-                for (const sampled &s : samples) if (s.ring && s.tid == busiest.tid) copy_samples(s, busiest);
-                if (no_samples.tid == busiest.tid) busiest.error = no_samples.error;
+                busiest.error = no_samples;
+                for (const sampled &s : samples) if (s.ring && s.tid == busiest.tid) { busiest.error = 0; copy_samples(s, busiest); }
             }
         }
     }

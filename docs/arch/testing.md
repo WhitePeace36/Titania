@@ -68,7 +68,7 @@ in the last 82.0 ms: ...; all threads: 2.7 ms, usually 2.1 ms per frame; calls: 
 presenting thread; each thread is shown with the wait of 5 ms or more that took the most of this frame (what for, and where the
 program made the call) and who ended it; what of a wait lies before the frame does not count. A thread of the chain with most of
 the CPU time held the frame up: it computed. If there is none, the last one decides: with a wait it waited for that (`time`:
-`Sleep`; `for an event until its time limit`: nobody set it in time; `a wake`: another thread ended a wait of which nothing more is known, on a
+`Sleep`, or `GetQueuedCompletionStatus` until its time limit; `for an event until its time limit`: nobody set it in time; `a wake`: another thread ended a wait of which nothing more is known, on a
 completion port for example); `without a long wait`
 it was in a call the trace does not see as a wait (reading a file, a pipe or a socket, `select`, the driver: see `fence
 waits` and `present waits`), or was kept from running. The CPU times begin when the frame became late (1.5 times the
