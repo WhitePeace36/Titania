@@ -1,9 +1,10 @@
 # Roadmap
 
-What is still to be done, in order. What works is in [arch/status.md](arch/status.md); what Titania will never do is in
-[UNSUPPORTED.md](UNSUPPORTED.md). A finished item is removed here; git has the history.
+What is still to be done, in order. What works is in [arch/status.md](arch/status.md); what Titania will NEVER implement is in
+[UNSUPPORTED.md](UNSUPPORTED.md); permanent intentional decisions (NEVER revert or copy plain-wrong Windows behaviors) are in
+[DECISIONS.md](DECISIONS.md). A finished item is removed here; git has the history.
 
-The goal: programs behave as on Windows 11 (`10.0.26100`), at the best possible speed, without a bug.
+The goal: programs behave as on Windows 11 (`10.0.26100`) — EXCEPT NEVER implementing Windows bugs, security holes, or plain-wrong behaviors ([DECISIONS.md](DECISIONS.md)) — at the best possible speed, without a bug.
 
 ## Now
 
