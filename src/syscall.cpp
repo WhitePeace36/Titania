@@ -1854,8 +1854,9 @@ static void sud_init(const char *exe)
     sud_on = true;
     TT_TRACE("syscall: Syscall User Dispatch on, libc's code %#lx-%#lx\n", (unsigned long)sud_lo, (unsigned long)(sud_lo + sud_len));
 }
-/* thread_bind (process.cpp): the calling thread runs Windows code from now on */
-void tt_syscall_thread_init(void)
+/* thread_bind (process.cpp): the calling thread runs Windows code from now on. stack: the size its creator, which is ours, asked for;
+ * 0: a thread of the host, whose stack only pthread_getattr_np knows (it asks the kernel for the thread's processors besides) */
+void tt_syscall_thread_init(size_t stack)
 {
     if (!sud_on) return;
     /* A host thread given a TEB (a GL/Vulkan debug callback, unixlib) may have started with every signal blocked:
@@ -1864,7 +1865,10 @@ void tt_syscall_thread_init(void)
     sigset_t s; sigemptyset(&s); sigaddset(&s, SIGSYS);
     pthread_sigmask(SIG_UNBLOCK, &s, NULL);
     pthread_attr_t a;
-    if (pthread_getattr_np(pthread_self(), &a) == 0) {
+    if (stack) {
+        /* glibc puts the thread's own block, less than a page, at the top of the stack; older ones the guard page inside the size */
+        sud_stk_hi = (uintptr_t)pthread_self(); sud_stk_lo = sud_stk_hi + 0x2000 - stack;
+    } else if (pthread_getattr_np(pthread_self(), &a) == 0) {
         void *lo; size_t sz;
         if (!pthread_attr_getstack(&a, &lo, &sz)) { sud_stk_lo = (uintptr_t)lo; sud_stk_hi = (uintptr_t)lo + sz; }
         pthread_attr_destroy(&a);
@@ -2011,7 +2015,7 @@ TT_EXPORTS("ntdll", syscall_wow64,
     { "KiFastSystemCall", (void *)tt_KiFastSystemCall },
     { "KiFastSystemCallRet", (void *)tt_KiFastSystemCallRet },
     { "KiIntSystemCall", (void *)tt_KiIntSystemCall })
-void tt_syscall_thread_init(void) {}
+void tt_syscall_thread_init(size_t) {}
 void tt_syscall_stack_init(void *, void *) {}
 bool tt_syscall_on_stack(uintptr_t) { return false; }
 bool tt_syscall_stack_bounds(uintptr_t *, uintptr_t *) { return false; }

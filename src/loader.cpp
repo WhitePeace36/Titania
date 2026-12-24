@@ -4671,11 +4671,11 @@ static int builtin_view_fill(uint8_t *base, size_t size, bool manual, uintptr_t 
     char lname[96] = "";
     size_t dl = dll ? strlen(dll) : 0;
     if (dl > 4 && dl - 4 < sizeof lname && !strcasecmp(dll + dl - 4, ".dll"))
-        for (size_t i = 0; i < dl - 4; i++) lname[i] = (char)tolower((unsigned char)dll[i]);
+        for (size_t i = 0; i < dl - 4; i++) lname[i] = (char)tt_ascii_tolower((unsigned char)dll[i]);
     else if ((dl > 4 && dl < sizeof lname &&
               (!strcasecmp(dll + dl - 4, ".drv") || !strcasecmp(dll + dl - 4, ".acm") || !strcasecmp(dll + dl - 4, ".ocx") || !strcasecmp(dll + dl - 4, ".cpl"))) ||
              (dl > 3 && dl < sizeof lname && !strcasecmp(dll + dl - 3, ".ax")))
-        for (size_t i = 0; i < dl; i++) lname[i] = (char)tolower((unsigned char)dll[i]);
+        for (size_t i = 0; i < dl; i++) lname[i] = (char)tt_ascii_tolower((unsigned char)dll[i]);
     if (!lname[0]) return 0;
     if (!strcmp(lname, "win32u")) tt_win32u_init();
     uint32_t rsrc_sz = (nt->OptionalHeader.NumberOfRvaAndSizes > DIR_RESOURCE &&
@@ -5575,7 +5575,7 @@ static bool wine_dll_allowed(const char *fname)
      * d3dcompiler (vkd3d-shader), DXVK, VKD3D-Proton and d7vk serve those. Never what a Microsoft redistributable
      * has (d3dx9_*, d3dx10_*, d3dx11_*, xactengine*: the DirectX runtime, src/redist.cpp installs Microsoft's) */
     char l[128]; size_t i = 0;
-    for (; fname[i] && i < sizeof l - 1; i++) l[i] = (char)tolower((unsigned char)fname[i]);
+    for (; fname[i] && i < sizeof l - 1; i++) l[i] = (char)tt_ascii_tolower((unsigned char)fname[i]);
     l[i] = 0;
     /* gdiplus: the builtin (src/gdiplus*.cpp, every Windows 10 export) by default; TITANIA_GDIPLUS=proton prefers
      * Wine's/Proton's PE build where one is found (=builtin, the default, never takes it) */
@@ -5669,7 +5669,7 @@ static void parse_dll_override_env(const char *env, const char *lname, DllOverri
                 while (e > s && (e[-1] == ' ' || e[-1] == '\t')) e--;
                 size_t n = (size_t)(e - s);
                 if (n == 1) {
-                    char c = (char)tolower((unsigned char)s[0]);
+                    char c = (char)tt_ascii_tolower((unsigned char)s[0]);
                     return (c == 'n' || c == 'b' || c == 'd') ? c : 0;
                 }
                 if (n == 6 && !strncasecmp(s, "native", 6)) return 'n';
@@ -6081,7 +6081,7 @@ static void scan_closure(tt_module *exe, std::vector<std::pair<std::string, int>
         if ((ovr == OVR_BUILTIN_ONLY || ovr == OVR_BUILTIN_NATIVE) && builtin_group(lname)) continue;
         if (tt::with_module_by_name(name.c_str(), [](tt_module *m) { return m != nullptr; })) continue;   /* loaded already: the load takes that module, no search */
         snprintf(low, sizeof low, "%s", name.c_str());
-        for (char *c = low; *c; c++) *c = (char)tolower((unsigned char)*c);
+        for (char *c = low; *c; c++) *c = (char)tt_ascii_tolower((unsigned char)*c);
         std::string imp = from < 0 ? (exe->unix_path ? exe->unix_path : "") : files[from].path;
         bool dup = false;
         for (const scan_hit &h : *scan_hits) if (h.name == low && h.importer == imp) { dup = true; break; }
@@ -6125,7 +6125,7 @@ static int scan_cached(const char *name, char *path, size_t n)
     if (!scan_hits || !sxs_importer || !sxs_importer->unix_path) return -1;
     char low[128];
     snprintf(low, sizeof low, "%s", name);
-    for (char *c = low; *c; c++) *c = (char)tolower((unsigned char)*c);
+    for (char *c = low; *c; c++) *c = (char)tt_ascii_tolower((unsigned char)*c);
     for (const scan_hit &h : *scan_hits)
         if (h.cached && h.name == low && h.importer == sxs_importer->unix_path) {
             if (h.path.empty()) return 0;
@@ -6226,7 +6226,9 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
         from_apiset = true;
     }
     bool by_path = strchr(name, '\\') || strchr(name, '/');   /* by path: matched by the file below */
-    char lname[64]; base_name_lower(name, lname, sizeof lname, true);
+    char lname[64];
+    if (!from_apiset && strlen(name) < sizeof lname && strlen(apiset_lname) < sizeof lname - 4) strcpy(lname, apiset_lname);   /* (neither was cut) */
+    else base_name_lower(name, lname, sizeof lname, true);
     bool known = is_known_dll(lname);
     bool builtin_only_dll = is_builtin_only(lname);
     /* A DLL the program has loaded is found before the overrides are read (Wine's order, too): they are in the program's
@@ -6453,7 +6455,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
             sb = sb ? sb + 1 : stands_for;
             if (*sb) {
                 size_t i = 0;
-                for (; sb[i] && i + 1 < sizeof m->name; i++) m->name[i] = (char)tolower((unsigned char)sb[i]);
+                for (; sb[i] && i + 1 < sizeof m->name; i++) m->name[i] = (char)tt_ascii_tolower((unsigned char)sb[i]);
                 m->name[i] = 0;
             }
             m->wine_names = 1;   /* a Proton runtime's module: GetProcAddress resolves the wine_* names for it (loader_api.cpp) */

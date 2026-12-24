@@ -10542,3 +10542,13 @@ src/xinput.cpp                 ^test_dinput_replug_1440\b
 src/joystick.h                 ^test_dinput_replug_1440\b
 tests/fake_dinput.py           ^test_dinput_replug_1440\b
 tests/test_dinput_replug_1440.c ^test_dinput_replug_1440\b
+# names between UTF-16 and UTF-8, and the calls that take them
+src/util/utf16.h               ^(utf16|test_name_calls_1440|codepage|codepage_utf8)\b
+src/util/page_scan.h           ^utf16\b
+src/process.cpp                ^test_name_calls_1440\b
+src/loader_builtin.cpp         ^test_name_calls_1440 (cost|names)\b
+src/loader_api.cpp             ^test_name_calls_1440 (cost|names)\b
+src/loader.cpp                 ^test_name_calls_1440 (cost|names)\b
+src/file_path.cpp              ^test_name_calls_1440\b
+tests/utf16_unix.cpp           ^utf16\b
+tests/test_name_calls_1440.c   ^test_name_calls_1440\b

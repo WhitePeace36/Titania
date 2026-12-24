@@ -4837,6 +4837,14 @@ run "test_env_start_1440 names (ENV-15: a Linux user name that ends in dots or b
 if bwrap --dev-bind / / true 2>/dev/null; then
     run "test_env_start_1440 home (ENV-8: without HOME the prefix is in the home folder of the user database, never in /tmp; without that a message and exit code 2)" "ENV START 1440 OK" sh ../../tests/env_start_1440.sh ../titania home
 else skip "test_env_start_1440 home" "bwrap is missing or cannot make a namespace here"; fi
+run "utf16 (src/util/utf16.h: UTF-16 and UTF-8 eight ASCII characters at a time, the same as one at a time for every length, start, room and place of another character, nothing read behind the end)" "UTF16 OK" ./utf16
+run "test_name_calls_1440 cost (GetFileAttributesW, GetModuleHandleW and LoadLibraryW: instructions for each character of a name counted)" "NAME CALLS cost OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 python3 -I ../../tests/step_count.py ../titania test_name_calls_1440.exe cost
+run "test_name_calls_1440 names (files and modules with other letters than ASCII at each place of the name, any case)" "NAME CALLS names OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_name_calls_1440.exe names
+run "test_name_calls_1440 find (FindFirstFile of one full name does not open its folder each time; right after each change of the folder and its rights)" "NAME CALLS FIND OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh -c '
+    d=$(mktemp -d /tmp/ttnames.XXXXXX) && mkdir "$d/dir" "$d/shut" && printf abc >"$d/dir/Some File.dat" && : >"$d/shut/in it" && : >"$d/file" || exit 1
+    (i=0; while [ ! -e "$d/go" ] && [ $i -lt 1500 ]; do sleep 0.01; i=$((i + 1)); done; chmod 300 "$d/shut"; : >"$d/went") &
+    out=$(python3 -I ../../tests/dir_opens.py "$d/dir" ../titania test_name_calls_1440.exe find "Z:$d" | tr -d "\r"); : >"$d/go"; wait; chmod 700 "$d/shut"; rm -rf "$d"
+    echo "$out"; n=${out#OPENS }; n=${n%%[!0-9]*}; case $out in *"NAME CALLS find OK"*"RC 0"*) [ "$n" -lt 20 ] && echo NAME CALLS FIND OK ;; esac'   # (8; was 67)
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

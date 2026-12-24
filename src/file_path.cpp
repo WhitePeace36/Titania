@@ -7,6 +7,7 @@
 #include "util/dos_wild.h"
 #include "util/fd_sync.h"
 #include "util/flock_ns.h"
+#include "util/fnv1a.h"
 #include "util/host_move.h"
 #include "util/sa_copy.h"
 #include "util/sd_tail.h"
@@ -116,9 +117,14 @@ DWORD tt_ads_resolve_unix_ex(const char *wpath, char *sbo_buf, size_t sbo_cap, c
 
     const char *last_sep = nullptr;
     const char *comp_start = p;
+    const char *colon = nullptr;   /* the first one behind the drive: hardly a path has one, and without it nothing below looks for streams */
     size_t seg_u16 = 0;
     for (const char *q = p; *q; q++) {
         unsigned char c = (unsigned char)*q;
+        if ((c | 0x20u) - 'a' < 26u || c - (unsigned)'0' < 10u) {   /* nearly all of them */
+            if (++seg_u16 > 255 && ext) return 123 /* ERROR_INVALID_NAME */;
+            continue;
+        }
         if (c < 0x20u || c == '<' || c == '>' || c == '"' || c == '|' || c == '?' || c == '*')
             return 123 /* ERROR_INVALID_NAME */;
         if (verbatim_q && !is_unix_ns && c == '/')
@@ -138,6 +144,7 @@ DWORD tt_ads_resolve_unix_ex(const char *wpath, char *sbo_buf, size_t sbo_cap, c
             comp_start = q + 1;
             seg_u16 = 0;
         } else if (c == ':') {
+            if (!colon) colon = q;
             seg_u16 = 0;   /* NTFS ADS: filename and stream name each have a 255-WCHAR limit */
         } else if (c < 0x80u || c >= 0xC0u) {
             seg_u16 += (c >= 0xF0u) ? 2 : 1;
@@ -151,7 +158,7 @@ DWORD tt_ads_resolve_unix_ex(const char *wpath, char *sbo_buf, size_t sbo_cap, c
             return 123 /* ERROR_INVALID_NAME */;
     }
     const char *tail = last_sep ? last_sep + 1 : p;
-    for (const char *q = p; q < tail; q++) {
+    for (const char *q = colon ? colon : tail; q < tail; q++) {
         if (*q == ':') {
             if (is_z_drive) {
                 /* Allow existing host Linux directory components containing ':' under Z:
@@ -169,7 +176,7 @@ DWORD tt_ads_resolve_unix_ex(const char *wpath, char *sbo_buf, size_t sbo_cap, c
         }
     }
 
-    const char *c1 = strchr(tail, ':');
+    const char *c1 = colon ? strchr(tail, ':') : nullptr;
     if (!c1 || (is_z_drive && c1 == tail + 1 && isalpha((unsigned char)tail[0]) && !c1[1])) {
         if (out_unix) {
             *out_unix = tt_win_to_unix_ex(wpath, sbo_buf, sbo_cap, out_st, out_state);
@@ -2201,6 +2208,24 @@ bool tt_dir_case_exact(int dfd)
     int fl = 0;
     return ioctl(dfd, FS_IOC_GETFLAGS, &fl) || !(fl & 0x40000000);   /* FS_CASEFOLD_FL; no flags support: no casefold */
 }
+/* Folders that could be opened for a listing and compare names exactly, by what lstat says of them, so that a search for one full
+ * name in them need not open them each time. A chmod, a new ACL and chattr +F give a folder another change time (so does each entry
+ * that comes or goes: it is opened again, once). Hashes only: a full table forgets. */
+static uint64_t exact_dirs[256];
+static uint64_t exact_dir_key(const struct stat &st)
+{
+    const uint64_t k[] = { (uint64_t)st.st_dev, (uint64_t)st.st_ino, (uint64_t)st.st_ctim.tv_sec, (uint64_t)st.st_ctim.tv_nsec };
+    return tt_fnv1a_64(k, sizeof k);
+}
+static bool exact_dir_known(uint64_t key) { return __atomic_load_n(&exact_dirs[key % 256], __ATOMIC_RELAXED) == key; }
+/* before: what lstat said before the folder was opened as dfd. A change of this moment is not kept: the next one could get the same
+ * time (file systems count in ticks of up to 10 ms, old ones in seconds) */
+static void exact_dir_keep(const struct stat &before, int dfd)
+{
+    struct stat st;
+    const uint64_t key = exact_dir_key(before);
+    if (time(nullptr) - before.st_ctim.tv_sec >= 2 && !fstat(dfd, &st) && exact_dir_key(st) == key) __atomic_store_n(&exact_dirs[key % 256], key, __ATOMIC_RELAXED);
+}
 /* the unix path inside the prefix, or NULL: "<prefix>" + rest, rest starting with '/' */
 static const char *in_prefix(const char *u)
 {
@@ -2741,6 +2766,26 @@ static bool is_drive_root_dir(const char *dp)
     if (!strncmp(r, "dosdevices/", 11) && r[11] && r[12] == ':' && (!r[13] || (r[13] == '/' && !r[14]))) return true;
     return false;
 }
+/* A literal name pat in the folder ud: the entry itself by its case-insensitively resolved path, one stat instead of reading the whole
+ * directory (a game probing files in a folder of thousands). false: links (a case alias is left out of listings), a redirected
+ * path, a name whose case differs beyond ASCII take the scan. found: the name on disk, empty: there is none */
+static bool find_literal(const char *wpat, const char *ud, const std::string &pat, std::string &found)
+{
+    struct stat st;
+    int state = 0;
+    char *full = tt_win_to_unix_ex(wpat, nullptr, 0, &st, &state);
+    const char *base = full ? strrchr(full, '/') : nullptr;
+    size_t dl = strlen(ud);
+    while (dl > 1 && ud[dl - 1] == '/') dl--;
+    bool ok = false;
+    if (base && (size_t)(base - full) == dl && !strncmp(full, ud, dl) && !strcasecmp(base + 1, pat.c_str())) {
+        if (!state) state = !lstat(full, &st) ? 1 : errno == ENOENT || errno == ENOTDIR ? -1 : 0;
+        ok = state == -1 || (state == 1 && !S_ISLNK(st.st_mode));
+        if (ok && state == 1) found = base + 1;
+    }
+    free(full);
+    return ok;
+}
 static tt_object *find_open(const char *wpat)
 {
     auto slash = [](char c) { return c == '\\' || c == '/'; };
@@ -2809,9 +2854,18 @@ static tt_object *find_open(const char *wpat)
     bool is_unc = (slash(wpat[0]) && slash(wpat[1]) && wpat[2] != '.' && wpat[2] != '?') ||
                   (slash(wpat[0]) && slash(wpat[1]) && (wpat[2] == '?' || wpat[2] == '.') && slash(wpat[3]) &&
                    (!strncasecmp(wpat + 4, "UNC\\", 4) || !strncasecmp(wpat + 4, "UNC/", 4)));
-    char *ud = tt_win_to_unix(dir.c_str());
-    DIR *d = ud ? opendir(ud) : nullptr;
-    if (!d) {
+    struct stat ds;
+    int dstate = 0;
+    char *ud = tt_win_to_unix_ex(dir.c_str(), nullptr, 0, &ds, &dstate);
+    const std::string q = win32_find_mask(pat.c_str());
+    /* a name without a wildcard or a '~' a short name could match, in a folder that does not fold the case (only the listing has the
+     * on-disk casing there) */
+    const bool literal = q == pat && !pat.empty() && pat != "." && pat != ".." && !strpbrk(pat.c_str(), "*?<>\"~");
+    const bool plain_dir = dstate == 1 && S_ISDIR(ds.st_mode), known = literal && plain_dir && exact_dir_known(exact_dir_key(ds));
+    std::string found;
+    bool settled = known && find_literal(wpat, ud, pat, found);
+    DIR *d = ud && !settled ? opendir(ud) : nullptr;
+    if (!d && !settled) {
         DWORD err = !ud ? (is_unc ? 53 /* ERROR_BAD_NETPATH */ : ERROR_PATH_NOT_FOUND)
                         : (errno == ENOTDIR ? 267 /* ERROR_DIRECTORY */ : errno == ENOENT ? ERROR_PATH_NOT_FOUND : tt_errno_to_win(errno));
         err = name_error((dir + "\\x").c_str(), err);   /* every component of dir as a folder ("C:\a:b\*") */
@@ -2828,33 +2882,19 @@ static tt_object *find_open(const char *wpat)
         return NULL;
     }
     tt_object *o = tt_object_new(TT_OBJ_FIND);
-    if (!o) { closedir(d); free(ud); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    if (!o) { if (d) closedir(d); free(ud); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     auto *l = new (std::nothrow) find_list;
-    if (!l) { closedir(d); free(ud); tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    if (!l) { if (d) closedir(d); free(ud); tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     l->dir = d;
     o->u.find.dir = l; o->u.find.dirpath = ud;
-    std::string q = win32_find_mask(pat.c_str());
     o->u.find.pattern = strdup(q.c_str());
     if (!o->u.find.pattern) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-    /* A literal name (no wildcard, no '~' a short name could match): the entry itself by its case-insensitively
-     * resolved path, one stat instead of reading the whole directory (a game probing files in a folder of
-     * thousands). Not for links (a case alias is left out of listings), a redirected path, a name whose case differs
-     * beyond ASCII, or a case-folding folder (only the listing has the on-disk casing): those take the scan. */
-    if (q == pat && !pat.empty() && pat != "." && pat != ".." && !strpbrk(pat.c_str(), "*?<>\"~") && tt_dir_case_exact(dirfd(d))) {
-        char *full = tt_win_to_unix(wpat);
-        const char *base = full ? strrchr(full, '/') : nullptr;
-        size_t dl = strlen(ud);
-        while (dl > 1 && ud[dl - 1] == '/') dl--;
-        struct stat st;
-        if (base && (size_t)(base - full) == dl && !strncmp(full, ud, dl) && !strcasecmp(base + 1, pat.c_str())) {
-            int r = lstat(full, &st);
-            if (r ? errno == ENOENT || errno == ENOTDIR : !S_ISLNK(st.st_mode)) {
-                closedir(d); l->dir = nullptr;
-                if (!r) l->names.push_back(base + 1);   /* none: ERROR_FILE_NOT_FOUND */
-            }
-        }
-        free(full);
+    if (d && literal && !known && tt_dir_case_exact(dirfd(d))) {
+        if (plain_dir) exact_dir_keep(ds, dirfd(d));
+        settled = find_literal(wpat, ud, pat, found);
+        if (settled) { closedir(d); l->dir = nullptr; }
     }
+    if (!found.empty()) l->names.push_back(std::move(found));   /* none: ERROR_FILE_NOT_FOUND */
     if (l->dir && !is_drive_root_dir(ud)) for (const char *dot : { ".", ".." }) if (find_match_dos(ud, o->u.find.pattern, dot)) l->names.push_back(dot);
     return o;
 }

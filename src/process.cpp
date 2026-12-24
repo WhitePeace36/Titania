@@ -20,6 +20,7 @@
 #include "util/fd_io.h"
 #include "util/host_stat.h"
 #include "util/home_dir.h"
+#include "util/utf16.h"
 #include "util/filetime.h"
 #include "util/pe_view.h"
 #include "util/reg_list.h"
@@ -247,62 +248,26 @@ int64_t tt_suspend_bias_ns(void) { return tt_suspend_bias_ns_at(clock_ns(CLOCK_M
 
 /* ------------------------------------------------------------------ unicode */
 
-size_t tt_wcslen(const WCHAR *w) { size_t n = 0; if (w) while (w[n]) n++; return n; }
+size_t tt_wcslen(const WCHAR *w) { return w ? tt_u16_len(w) : 0; }
 
-static int utf8_to_utf16_impl(const char *s, int slen, WCHAR *out, int outlen, bool wtf8)
+static __attribute__((noinline)) int u8_to_u16(const char *s, int slen, WCHAR *out, int outlen, bool wtf8)
 {
-    const unsigned char *p = (const unsigned char *)s, *e = p + (slen < 0 ? strlen(s) + 1 : (size_t)slen);
-    int n = 0;
-    while (p < e) {
-        uint32_t c = *p++;
-        if (c >= 0x80) {   /* a broken sequence, an overlong one too, is U+FFFD: "..\xC0\xAF.." as a host name is no "../.." */
-            int more = c < 0xC0 ? 0 : c < 0xE0 ? 1 : c < 0xF0 ? 2 : c < 0xF8 ? 3 : 0;
-            uint32_t v = more == 1 ? c & 0x1F : more == 2 ? c & 0x0F : c & 0x07;
-            int i = 0;
-            for (; i < more && p + i < e && (p[i] & 0xC0) == 0x80; i++) v = (v << 6) | (p[i] & 0x3F);
-            static constexpr uint32_t least[] = { 0xFFFFFFFF, 0x80, 0x800, 0x10000 };
-            if (i == more && v >= least[more] && v <= 0x10FFFF && (wtf8 || v < 0xD800 || v > 0xDFFF)) { c = v; p += more; }
-            else c = 0xFFFD;
-        }
-        if (c >= 0x10000) {
-            if (out) { if (n + 2 > outlen) return -1; out[n] = 0xD800 + ((c - 0x10000) >> 10); out[n + 1] = 0xDC00 + ((c - 0x10000) & 0x3FF); }
-            n += 2;
-        } else {
-            if (out) { if (n + 1 > outlen) return -1; out[n] = (WCHAR)c; }
-            n++;
-        }
-    }
-    return n;
+    return tt_u8_to_u16(s, slen < 0 ? strlen(s) + 1 : (size_t)slen, out, outlen, wtf8);
 }
 
 int tt_utf8_to_utf16(const char *s, int slen, WCHAR *out, int outlen)
 {
-    return utf8_to_utf16_impl(s, slen, out, outlen, false);
+    return u8_to_u16(s, slen, out, outlen, false);
 }
 
 int tt_wtf8_to_utf16(const char *s, int slen, WCHAR *out, int outlen)
 {
-    return utf8_to_utf16_impl(s, slen, out, outlen, true);
+    return u8_to_u16(s, slen, out, outlen, true);
 }
 
 int tt_utf16_to_utf8(const WCHAR *w, int wlen, char *out, int outlen)
 {
-    size_t len = wlen < 0 ? tt_wcslen(w) + 1 : (size_t)wlen;
-    int n = 0;
-    for (size_t i = 0; i < len; i++) {
-        uint32_t c = w[i];
-        if (c >= 0xD800 && c < 0xDC00 && i + 1 < len && w[i + 1] >= 0xDC00 && w[i + 1] < 0xE000) {
-            c = 0x10000 + ((c - 0xD800) << 10) + (w[i + 1] - 0xDC00); i++;
-        }
-        char b[4]; int k;
-        if (c < 0x80) { b[0] = (char)c; k = 1; }
-        else if (c < 0x800) { b[0] = 0xC0 | (c >> 6); b[1] = 0x80 | (c & 0x3F); k = 2; }
-        else if (c < 0x10000) { b[0] = 0xE0 | (c >> 12); b[1] = 0x80 | ((c >> 6) & 0x3F); b[2] = 0x80 | (c & 0x3F); k = 3; }
-        else { b[0] = 0xF0 | (c >> 18); b[1] = 0x80 | ((c >> 12) & 0x3F); b[2] = 0x80 | ((c >> 6) & 0x3F); b[3] = 0x80 | (c & 0x3F); k = 4; }
-        if (out) { if (n + k > outlen) return -1; memcpy(out + n, b, k); }
-        n += k;
-    }
-    return n;
+    return tt_u16_to_wtf8(w, wlen < 0 ? tt_wcslen(w) + 1 : (size_t)wlen, out, outlen);
 }
 
 char *tt_w2u(const WCHAR *w, int len)
@@ -1348,6 +1313,7 @@ static void thread_bind_stack(tt_thread *t, uintptr_t prog_sb)
         { extern void tt_stack_guard_arm(tt_thread *t, void *lo, size_t size); tt_stack_guard_arm(t, lo, main_thread ? sz : 0); }
     }
 }
+static constexpr size_t TRAMPOLINE_STACK = 256u << 10, OWN_CODE_STACK = TT_64 ? 8u << 20 : 2u << 20;   /* the host stacks thread_trampoline runs on (the least) */
 /* bind the calling host thread to t: GS, ids, stack bounds (thread_bind_stack). All of it is there when the id is (bug: a
  * creator that read the TEB of its suspended thread at once found StackBase 0) */
 static void thread_bind(tt_thread *t, uintptr_t prog_sb)
@@ -1377,7 +1343,10 @@ static void thread_bind(tt_thread *t, uintptr_t prog_sb)
 #endif
     /* system calls the program makes itself (syscall.cpp): Syscall User Dispatch on x86-64, after the alt stack
      * (its SIGSYS handler runs there); WOW64's "call fs:[0xC0]" (WOW32Reserved) on i386 */
-    { extern void tt_syscall_thread_init(void); tt_syscall_thread_init(); }
+    {
+        extern void tt_syscall_thread_init(size_t stack);
+        tt_syscall_thread_init(!prog_sb ? 0 : tt_win_stack_of(t)->base ? TRAMPOLINE_STACK : OWN_CODE_STACK);
+    }
     { extern void tt_relay_thread_init(void); tt_relay_thread_init(); }
 #ifndef __x86_64__
     { extern void *tt_syscall_wow64_transition(void); *(void **)(t->teb + 0xC0) = tt_syscall_wow64_transition(); }
@@ -2747,9 +2716,9 @@ HANDLE tt_thread_create_ex(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bit
         } else {
             *tt_win_stack_of(t) = { (uint8_t *)wbase, rsv, com };
         }
-        ss = 256u << 10;
+        ss = TRAMPOLINE_STACK;
     } else {
-        ss = TT_64 ? 8u << 20 : 2u << 20;
+        ss = OWN_CODE_STACK;
         if (stack > ss) ss = stack;
     }
 #ifndef __x86_64__
