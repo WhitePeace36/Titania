@@ -7,6 +7,7 @@
 #include "util/filetime.h"
 #include "util/clock_sync.h"
 #include "util/random.h"
+#include "util/win_id.h"
 #include "proclist.h"
 #include "fingerprint.h"
 #include "com.h"
@@ -1305,7 +1306,7 @@ BOOL enum_processes_impl(HANDLE srv, DWORD session_filter, void **out, DWORD *co
         if constexpr (EX) {
             WtsProcInfo1<C> *arr = (WtsProcInfo1<C> *)blk;
             arr[i].SessionId = pr.session_id;
-            arr[i].ProcessId = pr.pid;
+            arr[i].ProcessId = tt_win_id(pr.pid);
             arr[i].pProcessName = pname;
             arr[i].pUserSid = psid;
             arr[i].NumberOfThreads = pr.threads;
@@ -1319,7 +1320,7 @@ BOOL enum_processes_impl(HANDLE srv, DWORD session_filter, void **out, DWORD *co
         } else {
             WtsProcInfo0<C> *arr = (WtsProcInfo0<C> *)blk;
             arr[i].SessionId = pr.session_id;
-            arr[i].ProcessId = pr.pid;
+            arr[i].ProcessId = tt_win_id(pr.pid);
             arr[i].pProcessName = pname;
             arr[i].pUserSid = psid;
         }
@@ -1792,7 +1793,7 @@ static WINAPI BOOL tt_WTSTerminateProcess(HANDLE srv, DWORD pid, DWORD exit_code
     typedef BOOL (WINAPI *termp_t)(HANDLE, UINT);
     typedef BOOL (WINAPI *close_t)(HANDLE);
     termp_t termp = (termp_t)tt_builtin_lookup("kernel32", "TerminateProcess");
-    if (pid == (DWORD)getpid()) return termp ? termp((HANDLE)(intptr_t)-1, exit_code) : FALSE;
+    if (tt_linux_id(pid) == getpid()) return termp ? termp((HANDLE)(intptr_t)-1, exit_code) : FALSE;
     /* only a Windows process of this world ends (proclist.cpp; OpenProcess below refuses the same way): no host
      * process is told apart from a pid nobody has (bug, topic 581: EPERM / "not ours" said ERROR_ACCESS_DENIED) */
     openp_t openp = (openp_t)tt_builtin_lookup("kernel32", "OpenProcess");
@@ -2435,7 +2436,7 @@ static WINAPI HRESULT tt_GetApplicationRestartSettings(HANDLE process, WCHAR *cm
     static void *gcpi_slot;
     DWORD pid = process == (HANDLE)(LONG_PTR)-1 ? tt_self_pid() : tt_spawn_pid(process);   /* (PROCESS_VM_READ is enough: not GetProcessId) */
     if (!pid) return (HRESULT)0x80070006;    /* HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE) */
-    if (pid != ((gcpi_t)tt_cached_builtin(&gcpi_slot, "kernel32", "GetCurrentProcessId"))())
+    if (tt_win_id(pid) != ((gcpi_t)tt_cached_builtin(&gcpi_slot, "kernel32", "GetCurrentProcessId"))())
         return (HRESULT)0x80070490;          /* another process's registration: not visible here (ERROR_NOT_FOUND) */
     DWORD avail = 0;
     memcpy(&avail, size, sizeof avail);
@@ -2499,7 +2500,7 @@ static WINAPI HRESULT tt_GetApplicationRecoveryCallback(HANDLE process, void **c
     static void *gcpi_slot;
     DWORD pid = process == (HANDLE)(LONG_PTR)-1 ? tt_self_pid() : tt_spawn_pid(process);   /* (PROCESS_VM_READ is enough: not GetProcessId) */
     if (!pid) return (HRESULT)0x80070006;    /* HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE) */
-    if (pid != ((gcpi_t)tt_cached_builtin(&gcpi_slot, "kernel32", "GetCurrentProcessId"))())
+    if (tt_win_id(pid) != ((gcpi_t)tt_cached_builtin(&gcpi_slot, "kernel32", "GetCurrentProcessId"))())
         return 1 /* S_FALSE */;              /* another process's registration: not visible here */
     pthread_mutex_lock(&restart_lock);
     auto r = recovery;

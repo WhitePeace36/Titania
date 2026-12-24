@@ -42,6 +42,7 @@
 #define VK_NO_PROTOTYPES
 #include <windows.h>
 #include <vulkan/vulkan.h>
+#include "linux_id.h"
 #define COBJMACROS
 #include <initguid.h>
 #include <d3d11.h>
@@ -313,7 +314,7 @@ static void linux_name(const char *name)
 {
     char path[64];
     DWORD n;
-    snprintf(path, sizeof path, "Z:\\proc\\self\\task\\%lu\\comm", (unsigned long)GetCurrentThreadId());
+    snprintf(path, sizeof path, "Z:\\proc\\self\\task\\%lu\\comm", linux_id(GetCurrentThreadId()));
     HANDLE f = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     if (f == INVALID_HANDLE_VALUE || !WriteFile(f, name, (DWORD)strlen(name), &n, NULL)) DIE("the name");
     CloseHandle(f);

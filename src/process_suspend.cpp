@@ -8,6 +8,7 @@
 #include "stack_room.h"
 #include "util/sig_entry.h"
 #include "util/known_wait.h"
+#include "util/win_id.h"
 #include <spawn.h>
 #include <sys/random.h>
 #include <sys/wait.h>
@@ -3000,32 +3001,15 @@ static WINAPI BOOL tt_GetExitCodeThread(HANDLE h, DWORD *code)
 
 static WINAPI DWORD tt_GetThreadId(HANDLE h)
 {
-    if (h == (HANDLE)(LONG_PTR)-2) return (DWORD)tt_current()->tid;
+    if (h == (HANDLE)(LONG_PTR)-2) return tt_win_id(tt_current()->tid);
     tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     if (!tt_process_access_ok(h, 0x0840 /* THREAD_QUERY_LIMITED_INFORMATION | THREAD_QUERY_INFORMATION */)) {
         tt_set_last_error(ERROR_ACCESS_DENIED);
         return 0;
     }
-    if (tt_thread_obj_remote(o.get())) return tt_rthread_tid(o.get());   /* a child's primary thread */
-    return tt_thread_id(o->u.thread.t);   /* bug: 0 for a thread that had not started running yet */
-}
-static DWORD g_cached_pid;
-static void cached_pid_atfork_child(void) { __atomic_store_n(&g_cached_pid, 0, __ATOMIC_RELAXED); }
-static __attribute__((noinline, cold)) DWORD cached_pid_slow(void)
-{
-    static pthread_once_t once = PTHREAD_ONCE_INIT;
-    pthread_once(&once, [] { pthread_atfork(NULL, NULL, cached_pid_atfork_child); });
-    DWORD p = (DWORD)getpid();
-    __atomic_store_n(&g_cached_pid, p, __ATOMIC_RELEASE);
-    return p;
-}
-extern "C" {
-DWORD tt_cached_pid(void)
-{
-    DWORD p = __atomic_load_n(&g_cached_pid, __ATOMIC_RELAXED);
-    return __builtin_expect(p != 0, 1) ? p : cached_pid_slow();
-}
+    if (tt_thread_obj_remote(o.get())) return tt_win_id(tt_rthread_tid(o.get()));   /* a child's primary thread */
+    return tt_win_id(tt_thread_id(o->u.thread.t));   /* bug: 0 for a thread that had not started running yet */
 }
 static WINAPI DWORD tt_GetCurrentThreadId(void) { return (DWORD)*(volatile ULONG_PTR *)(tt_teb() + TEB_ClientId + sizeof(ULONG_PTR)); }
 static WINAPI DWORD tt_GetCurrentProcessId(void) { return (DWORD)*(volatile ULONG_PTR *)(tt_teb() + TEB_ClientId); }
@@ -3040,11 +3024,11 @@ TT_EXPORTS("kernel32", process_suspend_teb, TT_X(NtCurrentTeb))
 static WINAPI DWORD tt_GetProcessId(HANDLE h)
 {
     extern DWORD tt_spawn_pid(HANDLE h);
-    if (h == (HANDLE)(LONG_PTR)-1) return tt_cached_pid();
+    if (h == (HANDLE)(LONG_PTR)-1) return tt_win_id(tt_self_pid());
     DWORD pid = tt_spawn_pid(h);
     if (pid && !tt_process_access_ok(h, 0x1400 /* PROCESS_QUERY_INFORMATION, _LIMITED_ */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0; }
     if (!pid) tt_set_last_error(ERROR_INVALID_HANDLE);
-    return pid;
+    return tt_win_id(pid);
 }
 
 TT_EXPORTS("kernel32", process_suspend, TT_X(ResumeThread), TT_X(SuspendThread), TT_X(TitaniaRegionTest), TT_X(GetThreadPriorityBoost),

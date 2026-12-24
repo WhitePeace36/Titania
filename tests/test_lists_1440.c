@@ -17,6 +17,7 @@
 #include <msi.h>
 #include <msiquery.h>
 #include <ctype.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -370,11 +371,30 @@ static const struct { const char *key, *text; } rows_350[] = {
     { "prog.xcopy_E_I_star.top_folder_denied_with_files", "exit code=5 output:Access is denied.   ; source: a.txt m m\\in.txt y.txt z z\\in.txt; target: an empty folder" },
     { "prog.xcopy_E_I_star.nothing_denied", "exit code=0 output:4 File(s) copied  ; source: a.txt m m\\in.txt y.txt z z\\in.txt; target: a.txt m m\\in.txt y.txt z z\\in.txt" },
     { "prog.xcopy_E_I_star.only_a_denied_empty_subfolder", "exit code=4 output:Access denied  Unable to create directory - p35_t\\m  0 File(s) copied  ; source: m; target: an empty folder" },
-    /* (rmdir_s_q.subfolder_denied_with_a_file and .top_folder_denied_with_files are red: LST-10, they come in with its repair) */
+    { "prog.rmdir_s_q.subfolder_denied_with_a_file", "exit code=0 output:p61\\m - The directory is not empty.  ; source: m m\\in.txt" },
+    { "prog.rmdir_s_q.top_folder_denied_with_files", "exit code=145 output:The directory is not empty.  ; source: a.txt m m\\in.txt y.txt z z\\in.txt" },
     { "prog.rmdir_s_q.subfolder_denied_and_empty", "exit code=0 output:; source: gone" },
     { "prog.rmdir_s_q.top_folder_denied_and_empty", "exit code=0 output:; source: gone" },
     { "prog.rmdir_s_q.nothing_denied", "exit code=0 output:; source: gone" },
     { "prog.rmdir_s_q.only_a_denied_empty_subfolder", "exit code=0 output:; source: gone" },
+    { "prog.copy.subfolder_denied_and_empty", "exit code=0 output:p50\\a.txt  p50\\y.txt          1 file(s) copied.  ; source: a.txt m y.txt z z\\in.txt; target: an empty folder" },
+    { "prog.copy.subfolder_denied_with_a_file", "exit code=0 output:p51\\a.txt  p51\\y.txt          1 file(s) copied.  ; source: a.txt m m\\in.txt y.txt z z\\in.txt; target: an empty folder" },
+    { "prog.copy.top_folder_denied_and_empty", "exit code=1 output:p52\\*   Access is denied.          0 file(s) copied.  ; source: an empty folder; target: gone" },
+    { "prog.copy.top_folder_denied_with_files", "exit code=1 output:p53\\*   Access is denied.          0 file(s) copied.  ; source: a.txt m m\\in.txt y.txt z z\\in.txt; target: gone" },
+    { "prog.copy.nothing_denied", "exit code=0 output:p54\\a.txt  p54\\y.txt          1 file(s) copied.  ; source: a.txt m m\\in.txt y.txt z z\\in.txt; target: an empty folder" },
+    { "prog.copy.only_a_denied_empty_subfolder", "exit code=1 output:p55\\*   The system cannot find the file specified.          0 file(s) copied.  ; source: m; target: gone" },
+    { "prog.del_s_q.subfolder_denied_and_empty", "exit code=0 output:Deleted file - p70\\a.txt  Deleted file - p70\\y.txt  Deleted file - p70\\z\\in.txt  ; source: m z" },
+    { "prog.del_s_q.subfolder_denied_with_a_file", "exit code=0 output:Deleted file - p71\\a.txt  Deleted file - p71\\y.txt  Deleted file - p71\\z\\in.txt  ; source: m m\\in.txt z" },
+    { "prog.del_s_q.top_folder_denied_and_empty", "exit code=0 output:Could Not Find p72\\*  ; source: an empty folder" },
+    { "prog.del_s_q.top_folder_denied_with_files", "exit code=0 output:Could Not Find p73\\*  ; source: a.txt m m\\in.txt y.txt z z\\in.txt" },
+    { "prog.del_s_q.nothing_denied", "exit code=0 output:Deleted file - p74\\a.txt  Deleted file - p74\\y.txt  Deleted file - p74\\m\\in.txt  Deleted file - p74\\z\\in.txt  ; source: m z" },
+    { "prog.del_s_q.only_a_denied_empty_subfolder", "exit code=0 output:; source: m" },
+    { "prog.dir_s_b.subfolder_denied_and_empty", "exit code=0 output:p80\\a.txt  p80\\m  p80\\y.txt  p80\\z  p80\\z\\in.txt  ; source: a.txt m y.txt z z\\in.txt" },
+    { "prog.dir_s_b.subfolder_denied_with_a_file", "exit code=0 output:p81\\a.txt  p81\\m  p81\\y.txt  p81\\z  p81\\z\\in.txt  ; source: a.txt m m\\in.txt y.txt z z\\in.txt" },
+    { "prog.dir_s_b.top_folder_denied_and_empty", "exit code=1 output:File Not Found  ; source: an empty folder" },
+    { "prog.dir_s_b.top_folder_denied_with_files", "exit code=1 output:File Not Found  ; source: a.txt m m\\in.txt y.txt z z\\in.txt" },
+    { "prog.dir_s_b.nothing_denied", "exit code=0 output:p84\\a.txt  p84\\m  p84\\y.txt  p84\\z  p84\\m\\in.txt  p84\\z\\in.txt  ; source: a.txt m m\\in.txt y.txt z z\\in.txt" },
+    { "prog.dir_s_b.only_a_denied_empty_subfolder", "exit code=0 output:p85\\m  ; source: m" },
 };
 static const char *const what[] = { "subfolder_denied_and_empty", "subfolder_denied_with_a_file", "top_folder_denied_and_empty", "top_folder_denied_with_files", "nothing_denied", "only_a_denied_empty_subfolder" };
 static const char *const nm[] = { "a.txt", "m", "m\\in.txt", "y.txt", "z", "z\\in.txt" };
@@ -397,19 +417,29 @@ static void left(const char *n, const char *s)
     for (int i = 0; i < 6; i++) if (GetFileAttributesA(in(s, nm[i])) != INVALID_FILE_ATTRIBUTES) SAY(" %s", nm[i]);
     if (g_t[strlen(g_t) - 1] == ':') SAY(" an empty folder");
 }
-static void run_prog(const char *opts, const char *s, const char *d)
+static char g_out[3000];
+static DWORD run_cmd(char *c)   /* the exit code; what it said is in g_out */
 {
-    static char b[3000]; char c[3 * MAX_PATH], dir[MAX_PATH], *q, *z; DWORD e = 0, g = 0;
-    if (!strcmp(opts, "rmdir")) snprintf(c, sizeof c, "cmd.exe /c rmdir /s /q \"%s\"", s);
-    else snprintf(c, sizeof c, "xcopy.exe \"%s%s\" \"%s\" %s", s, strstr(opts, "star") ? "\\*" : "", d, strstr(opts, "S_I") ? "/S /I /Q" : strstr(opts, "I_C") ? "/E /I /Q /C" : "/E /I /Q");
+    DWORD e = 0, g = 0;
     SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE }; PROCESS_INFORMATION pi; STARTUPINFOA si = { sizeof si };
     HANDLE h = CreateFileA(at("out.txt"), GENERIC_READ | GENERIC_WRITE, 7, &sa, CREATE_ALWAYS, 0, NULL);
     si.dwFlags = STARTF_USESTDHANDLES; si.hStdOutput = si.hStdError = h;
-    if (!CreateProcessA(NULL, c, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) { SAY("not started %lu", GLE); CloseHandle(h); return; }
+    memset(g_out, 0, sizeof g_out);
+    if (!CreateProcessA(NULL, c, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) { SAY("not started %lu", GLE); CloseHandle(h); return ~0u; }
     WaitForSingleObject(pi.hProcess, 10000); GetExitCodeProcess(pi.hProcess, &e);
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
-    SetFilePointer(h, 0, NULL, FILE_BEGIN); memset(b, 0, sizeof b); ReadFile(h, b, sizeof b - 1, &g, NULL); CloseHandle(h);
-    SAY("exit code=%lu output:", e);
+    SetFilePointer(h, 0, NULL, FILE_BEGIN); ReadFile(h, g_out, sizeof g_out - 1, &g, NULL); CloseHandle(h);
+    return e;
+}
+static void run_prog(const char *opts, const char *s, const char *d)
+{
+    char c[3 * MAX_PATH], dir[MAX_PATH], *q, *z, *b = g_out;
+    if (!strcmp(opts, "rmdir")) snprintf(c, sizeof c, "cmd.exe /c rmdir /s /q \"%s\"", s);
+    else if (!strncmp(opts, "prog.copy", 9)) snprintf(c, sizeof c, "cmd.exe /c copy \"%s\" \"%s\"", s, d);
+    else if (!strncmp(opts, "prog.del", 8)) snprintf(c, sizeof c, "cmd.exe /c del /s /q \"%s\"", s);
+    else if (!strncmp(opts, "prog.dir", 8)) snprintf(c, sizeof c, "cmd.exe /c dir /s /b \"%s\"", s);
+    else snprintf(c, sizeof c, "xcopy.exe \"%s%s\" \"%s\" %s", s, strstr(opts, "star") ? "\\*" : "", d, strstr(opts, "S_I") ? "/S /I /Q" : strstr(opts, "I_C") ? "/E /I /Q /C" : "/E /I /Q");
+    SAY("exit code=%lu output:", run_cmd(c));
     snprintf(dir, sizeof dir, "%s\\", D);
     for (q = b; *q; q++) if (*q == '\r' || *q == '\n' || *q == '\t') *q = ' ';
     for (q = b; (z = strstr(q, dir)); q = z + strlen(dir)) { *z = 0; SAY("%s", q); }
@@ -421,10 +451,12 @@ static void rows(const char *other, int progs)
     for (int i = 0; i < (int)(sizeof rows_350 / sizeof *rows_350); i++) {
         const char *key = rows_350[i].key; char s[MAX_PATH], d[MAX_PATH], n[12]; int k = 0;
         while (!strstr(key, what[k])) k++;
-        if (progs != !strncmp(key, "prog.", 5)) continue;
+        const int cmd = !strncmp(key, "prog.copy", 9) || !strncmp(key, "prog.d", 6);
+        if (progs != (strncmp(key, "prog.", 5) ? 0 : 1 + cmd)) continue;
         /* (the names in the recorded output of the programs: p00 is the first command, the first shape) */
-        const char *t = progs ? strstr(rows_350[i].text, " - p") : NULL;
-        if (t && isdigit((unsigned char)t[4])) snprintf(n, sizeof n, "%.3s", t + 3); else snprintf(n, sizeof n, "r%d", i);
+        const char *t = progs ? rows_350[i].text + 1 : NULL;
+        while (t && *t && !(strchr(" :", t[-1]) && *t == 'p' && isdigit((unsigned char)t[1]) && isdigit((unsigned char)t[2]))) t++;
+        if (t && *t) snprintf(n, sizeof n, "%.3s", t); else snprintf(n, sizeof n, "r%d", i);
         const int away = strstr(key, "other_drive") != NULL, star = strstr(key, ".star.") != NULL;
         snprintf(s, sizeof s, "%s", at(n)); snprintf(d, sizeof d, "%s\\%s_t", away ? other : D, n);
         make(s, k); g_t[0] = 0;
@@ -442,11 +474,122 @@ static void rows(const char *other, int progs)
             hr = ifo(strstr(key, "Copy") ? 0 : strstr(key, "Move") ? 1 : 2, s, d, &ab);
             SAY("item=00000000 perform=%08lX aborted=00000000/%d", hr, ab);
         }
-        const int no_target = strstr(key, "DELETE") || strstr(key, "DeleteItem") || strstr(key, "rmdir");
+        const int no_target = strstr(key, "DELETE") || strstr(key, "DeleteItem") || strstr(key, "rmdir") || !strncmp(key, "prog.d", 6);
         left("source", s);
         if (!no_target) left("target", !strncmp(key, "ifo.", 4) ? in(d, n) : d);
         CHECK(!strcmp(g_t, rows_350[i].text), "%s\n  Windows: %s\n  here:    %s", key, rows_350[i].text, g_t);
     }
+}
+/* cmd.exe: a list that breaks off, a full disk, a read error, a file in use: an exit code and the system's text, and no file lost */
+static DWORD cmd(const char *fmt, ...)   /* @ in it: the folder of the test */
+{
+    char f[600], c[3000]; int n = snprintf(c, sizeof c, "cmd.exe /c "); va_list a;
+    va_start(a, fmt); vsnprintf(f, sizeof f, fmt, a); va_end(a);
+    for (const char *p = f; *p; p++) n += *p == '@' ? snprintf(c + n, sizeof c - n, "%s", D) : (c[n] = *p, c[n + 1] = 0, 1);
+    return run_cmd(c);
+}
+static int there(const char *dir) { int n = 0; for (int i = 1; i < 4; i++) { char x[8]; snprintf(x, sizeof x, "x%d", i); n += GetFileAttributesA(in(at(dir), x)) != INVALID_FILE_ATTRIBUTES; } return n; }
+static int is(const char *leaf) { return GetFileAttributesA(at(leaf)) != INVALID_FILE_ATTRIBUTES; }
+static DWORD size(const char *leaf) { WIN32_FILE_ATTRIBUTE_DATA d = { 0 }; return GetFileAttributesExA(at(leaf), GetFileExInfoStandard, &d) ? d.nFileSizeLow : ~0u; }
+#define IO_ERR "The request could not be performed because of an I/O device error."
+#define FULL "There is not enough space on the disk."
+#define IN_USE "The process cannot access the file because it is being used by another process."
+#define SAID(c, code, text) do { DWORD e_ = (c); CHECK(e_ == (code) && strstr(g_out, text), "exit code %lu, said: %s", e_, g_out); } while (0)
+/* several files to a target that is no folder: all of them are still there, whole */
+static void parts(void)
+{
+    CreateDirectoryA(at("p"), NULL);
+    for (int i = 1; i < 4; i++) {
+        char x[8]; DWORD n; snprintf(x, sizeof x, "p\\x%d", i);
+        HANDLE h = CreateFileA(at(x), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); WriteFile(h, "333", i, &n, NULL); CloseHandle(h);
+    }
+}
+static void targets(void)
+{
+    static const char *const no[] = { "nodir\\", "nodir\\y" }, *const dev[] = { "nul", "nul:", "con", "\\\\.\\nul" };
+#define WHOLE() (size("p\\x1") == 1 && size("p\\x2") == 2 && size("p\\x3") == 3)
+    for (int i = 0; i < 2; i++) {
+        parts(); SAID(cmd("move /y @\\p\\* @\\%s", no[i]), 1, "Cannot move multiple files to a single file."); CHECK(WHOLE() && !is("nodir"), "%s", no[i]);
+        parts(); DeleteFileA(at("nodir")); SAID(cmd("copy /b @\\p\\* @\\%s", no[i]), 1, "0 file(s) copied."); CHECK(WHOLE() && !is("nodir"), "%s", no[i]);
+        SAID(cmd("copy /a @\\p\\* @\\%s", no[i]), 1, "0 file(s) copied."); CHECK(WHOLE() && !is("nodir"), "%s: size %lu", no[i], size("nodir"));
+        SAID(cmd("copy /b @\\p\\x2+@\\p\\x3 @\\%s", no[i]), 1, "0 file(s) copied."); CHECK(WHOLE() && !is("nodir"), "%s: size %lu", no[i], size("nodir"));
+        DeleteFileA(at("nodir"));
+    }
+    for (int i = 0; i < 4; i++) {
+        parts(); SAID(cmd("move /y @\\p\\* %s", dev[i]), 1, "Cannot move multiple files to a single file."); CHECK(WHOLE(), "%s", dev[i]);
+        parts(); SAID(cmd("copy /b @\\p\\x2+@\\p\\x3 %s", dev[i]), 0, "1 file(s) copied."); CHECK(WHOLE(), "%s", dev[i]);
+        SAID(cmd("copy /b @\\p\\* %s", dev[i]), 0, "file(s) copied."); CHECK(WHOLE(), "%s", dev[i]);
+    }
+}
+static void broken(void)
+{
+    CreateDirectoryA(at("to"), NULL); CreateDirectoryA(at("moved"), NULL);
+    SAID(cmd("copy @\\b_copy\\* @\\to"), 1, IO_ERR); CHECK(there("to") == 3 && there("b_copy") == 3, "%d", there("to"));
+    SAID(cmd("copy /b @\\b_copy\\* @\\joined"), 1, IO_ERR); CHECK(!is("joined"));
+    SAID(cmd("move @\\b_move\\* @\\moved"), 1, IO_ERR); CHECK(there("moved") == 3 && !there("b_move") && is("b_move\\tt_breaks"), "%d", there("moved"));
+    SAID(cmd("ren @\\b_ren\\x* *.y"), 1, IO_ERR); CHECK(is("b_ren\\x1.y"));
+    SAID(cmd("type @\\b_copy\\x*"), 1, IO_ERR);
+    SAID(cmd("dir /b @\\b_copy"), 1, IO_ERR); CHECK(strstr(g_out, "x1"), "%s", g_out);
+    SAID(cmd("for %%f in (@\\b_copy\\*) do echo %%f"), 1, IO_ERR); CHECK(strstr(g_out, "x1"), "%s", g_out);
+    SAID(cmd("for /r @\\b_copy %%f in (*) do echo %%f"), 1, IO_ERR);
+    SAID(cmd("del /q @\\b_del\\*"), 0, IO_ERR); CHECK(!there("b_del") && is("b_del\\tt_breaks"));
+    SAID(cmd("del /q @\\tt_empty\\"), 0, "\\cmd\\tt_empty\\*");
+    SAID(cmd("rd /s /q @\\b_rd"), 145, "The directory is not empty."); CHECK(is("b_rd\\tt_breaks"));
+    /* several files moved to one name that is no folder: each would replace the one before */
+    SAID(cmd("move /y @\\whole\\* @\\no_folder"), 1, "Cannot move multiple files to a single file."); CHECK(there("whole") == 3 && !is("no_folder"));
+    targets();
+}
+static void full(const char *other)
+{
+    HANDLE h; DWORD n;
+    h = CreateFileA(at("data.txt"), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); WriteFile(h, "hello\r\n", 7, &n, NULL); CloseHandle(h);
+    SAID(cmd("echo x >Z:\\dev\\full"), 1, FULL);
+    SAID(cmd("echo x >>@\\tt_full_log"), 1, FULL);
+    SAID(cmd("type @\\data.txt >Z:\\dev\\full"), 1, FULL);
+    SAID(cmd("dir /b @ >Z:\\dev\\full"), 1, FULL);
+    SAID(cmd("set >Z:\\dev\\full"), 1, FULL);
+    SAID(cmd("copy @\\data.txt @\\tt_full_c"), 1, FULL); CHECK(!is("tt_full_c"));
+    SAID(cmd("copy /a @\\data.txt @\\tt_full_a"), 1, FULL);
+    SAID(cmd("move @\\data.txt %s\\tt_full_m", other), 1, FULL); CHECK(size("data.txt") == 7, "%lu", size("data.txt"));
+    /* a+b to a: what a had is still there */
+    SAID(cmd("copy /b @\\tt_full_first+@\\data.txt @\\tt_full_first"), 1, FULL); CHECK(size("tt_full_first") == 5, "%lu", size("tt_full_first"));
+    SAID(cmd("copy /b @\\data.txt+@\\tt_unreadable @\\joined"), 1, IO_ERR); CHECK(!is("joined"));
+    SAID(cmd("copy /a @\\tt_unreadable @\\joined"), 1, IO_ERR); CHECK(!is("joined"));
+    SAID(cmd("type @\\tt_unreadable"), 1, IO_ERR);
+    /* with room: a+b to a shorter by what follows the end */
+    SAID(cmd("copy /b @\\data.txt+@\\data.txt @\\data.txt"), 0, "1 file(s) copied."); CHECK(size("data.txt") == 7, "%lu", size("data.txt"));
+    h = CreateFileA(at("held.txt"), GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    SAID(cmd("del /q @\\held.txt"), 0, IN_USE);
+    SAID(cmd("copy @\\held.txt @\\c.txt"), 1, IN_USE);
+    SAID(cmd("ren @\\held.txt c.txt"), 1, IN_USE);
+    CHECK(is("held.txt") && !is("c.txt"));
+    CloseHandle(h);
+}
+/* the walks of the runtime itself */
+static void walks(void)
+{
+    /* a folder whose first name cannot be read is not an empty one: no junction may cover what is in it */
+    static const WCHAR to[] = L"\\??\\C:\\windows"; BYTE b[100] = { 0 }; DWORD n; const WORD l = sizeof to - 2;
+    *(DWORD *)b = IO_REPARSE_TAG_MOUNT_POINT; *(WORD *)(b + 4) = 8 + l + 4; *(WORD *)(b + 10) = l; *(WORD *)(b + 12) = l + 2; memcpy(b + 16, to, l);
+    HANDLE h = CreateFileA(at("tt_first_held"), GENERIC_WRITE, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    BOOL ok = DeviceIoControl(h, 0x900A4 /* FSCTL_SET_REPARSE_POINT */, b, 8 + 8 + l + 4, NULL, 0, &n, NULL);
+    CHECK(!ok && GLE == ERROR_DIR_NOT_EMPTY, "%d %lu", ok, GLE);
+    CloseHandle(h);
+    /* nor is it one that a handle can delete */
+    FILE_DISPOSITION_INFO del = { TRUE };
+    h = CreateFileA(at("tt_first_held"), DELETE, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    ok = SetFileInformationByHandle(h, FileDispositionInfo, &del, sizeof del);
+    CHECK(!ok && GLE == ERROR_DIR_NOT_EMPTY, "%d %lu", ok, GLE);
+    CloseHandle(h);
+    /* lists.sh: no file keeps its descriptor */
+    static const char *const f[] = { "sd\\x1", "sd\\x2", "sd\\x3" };
+    for (int i = 0; i < 3; i++) acl(at(f[i]), "D:P(A;;FA;;;WD)");
+    SHFILEOPSTRUCTW o = { 0 };
+    o.wFunc = FO_MOVE; o.pFrom = w(at("sd")); o.pTo = w(at("tt_eintr_sd")); o.fFlags = FOF_SILENT | FOF_NOERRORUI | FOF_NOCONFIRMATION | FOF_NOCOPYSECURITYATTRIBS;
+    int r = SHFileOperationW(&o); CHECK(!r && there("tt_eintr_sd") == 3, "%X", r);
+    /* lists.sh: a folder in the bin, a drive Q: */
+    HRESULT hr = SHEmptyRecycleBinW(NULL, NULL, SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND); CHECK(hr == S_OK, "%08lX", hr);
+    CHECK(GetLogicalDrives() >> 16 & 1, "%lX", GetLogicalDrives());
 }
 /* the FileSystemObject's CopyFolder */
 static HRESULT copy_folder(IDispatch *fso, const char *from, const char *to)
@@ -595,6 +738,10 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "shell") && argc > 3) shell(argv[3]);
     else if (!strcmp(argv[1], "rows") && argc > 3) rows(argv[3], 0);
     else if (!strcmp(argv[1], "progs") && argc > 3) rows(argv[3], 1);
+    else if (!strcmp(argv[1], "cmdrows") && argc > 3) rows(argv[3], 2);
+    else if (!strcmp(argv[1], "cmd")) broken();
+    else if (!strcmp(argv[1], "cmdfull") && argc > 3) full(argv[3]);
+    else if (!strcmp(argv[1], "walks")) walks();
     else if (!strcmp(argv[1], "script")) script();
     else if (!strcmp(argv[1], "xcopy")) copies();
     else if (!strcmp(argv[1], "pbk") && argc > 3) phonebook(argv[3]);

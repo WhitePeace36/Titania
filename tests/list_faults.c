@@ -1,7 +1,8 @@
 /* LD_PRELOAD for test_lists_1440.exe: folders and attribute lists that cannot be read to their end, as on a network or FUSE file system.
  * A folder with a file "tt_breaks": reading it fails with EIO at that file. "tt_first" in its path: at the first name. "tt_emfile" and
  * "tt_eacces" in its path: it cannot be opened for a listing. "tt_grows" in the path of a file: its list of attributes has grown each time between the
- * question for its size and the one for its names; "tt_endless": each time. "tt_eintr" in the path of a folder: a signal at every second name. */
+ * question for its size and the one for its names; "tt_endless": each time. "tt_eintr" (or $TT_EINTR_IN) in the path of a folder: a signal at every
+ * second name. "tt_full" in the path of a file: no write finds room; "tt_unreadable": no read succeeds. */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <dlfcn.h>
@@ -58,11 +59,16 @@ DIR *opendir(const char *path)
     if (strstr(path, "tt_eacces")) { errno = EACCES; return NULL; }
     return next(path);
 }
+static int signals(const char *path)
+{
+    const char *in = getenv("TT_EINTR_IN");
+    return strstr(path, "tt_eintr") || (in && strstr(path, in));
+}
 #define BREAKS(type, name) \
 struct type *name(DIR *d) \
 { \
     NEXT(name); char p[4096]; static int calls; \
-    if (strstr(path_of(dirfd(d), p, sizeof p), "tt_eintr") && calls++ & 1) { errno = EINTR; return NULL; } \
+    if (signals(path_of(dirfd(d), p, sizeof p)) && calls++ & 1) { errno = EINTR; return NULL; } \
     struct type *e = next(d); \
     if (!e || (strcmp(e->d_name, "tt_breaks") && !strstr(path_of(dirfd(d), p, sizeof p), "tt_first"))) return e; \
     errno = EIO; \
@@ -90,3 +96,11 @@ int setxattr(const char *path, const char *name, const void *v, size_t n, int fl
     errno = ENOSPC;
     return -1;
 }
+
+static int fails(int fd, const char *mark, int e) { char p[4096]; if (!strstr(path_of(fd, p, sizeof p), mark)) return 0; errno = e; return 1; }
+ssize_t write(int fd, const void *b, size_t n) { NEXT(write); return fails(fd, "tt_full", ENOSPC) ? -1 : next(fd, b, n); }
+ssize_t pwrite(int fd, const void *b, size_t n, off_t at) { NEXT(pwrite); return fails(fd, "tt_full", ENOSPC) ? -1 : next(fd, b, n, at); }
+ssize_t pwrite64(int fd, const void *b, size_t n, off64_t at) { NEXT(pwrite64); return fails(fd, "tt_full", ENOSPC) ? -1 : next(fd, b, n, at); }
+ssize_t read(int fd, void *b, size_t n) { NEXT(read); return fails(fd, "tt_unreadable", EIO) ? -1 : next(fd, b, n); }
+ssize_t pread(int fd, void *b, size_t n, off_t at) { NEXT(pread); return fails(fd, "tt_unreadable", EIO) ? -1 : next(fd, b, n, at); }
+ssize_t pread64(int fd, void *b, size_t n, off64_t at) { NEXT(pread64); return fails(fd, "tt_unreadable", EIO) ? -1 : next(fd, b, n, at); }

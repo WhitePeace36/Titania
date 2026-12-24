@@ -13,6 +13,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include "linux_id.h"
 
 typedef LONG NTSTATUS_;
 #define ST_MISMATCH ((NTSTATUS_)0xC0000004)
@@ -446,9 +447,9 @@ static void test_steam(DWORD pid)
 }
 static void linux_stop(DWORD pid, BOOL on)
 {
-    printf("%s %lu\n", on ? "STOPME" : "CONTME", pid); fflush(stdout);
+    printf("%s %lu\n", on ? "STOPME" : "CONTME", linux_id(pid)); fflush(stdout);
     for (char s = 0; s != 'Z'; Sleep(1)) {
-        char path[64], buf[512] = ""; snprintf(path, sizeof path, "Z:\\proc\\%lu\\stat", pid);
+        char path[64], buf[512] = ""; snprintf(path, sizeof path, "Z:\\proc\\%lu\\stat", linux_id(pid));
         FILE *f = fopen(path, "r"); if (!f) return;
         if (!fgets(buf, sizeof buf, f)) buf[0] = 0;
         fclose(f);
@@ -542,7 +543,7 @@ int main(int argc, char **argv)
     if (is_child) return child((DWORD)strtoul(argv[3], NULL, 10));
     if (argc > 1 && !strcmp(argv[1], "cost")) { more_handles = argc > 3 ? atoi(argv[3]) : 0; cost(argc > 2 ? atoi(argv[2]) : 4); return 0; }
     if (argc > 2 && !strcmp(argv[1], "steam")) {
-        test_steam((DWORD)strtoul(argv[2], NULL, 10));
+        test_steam(windows_id(strtoul(argv[2], NULL, 10)));
         printf(fails ? "%ld FAILURES\n" : "HANDLE_LIST_1440 OK\n", fails);
         return fails != 0;
     }

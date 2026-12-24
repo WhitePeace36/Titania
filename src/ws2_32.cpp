@@ -97,7 +97,8 @@ static inline ssize_t sendmsg_user(int fd, const msghdr *m, int flags)
 {
     ssize_t r;
     do r = sendmsg(fd, m, flags); while (r < 0 && errno == EINTR);
-    if (__builtin_expect(r < 0 && errno == EFAULT, 0) && materialize_iov(m, false)) {
+    if (__builtin_expect(r < 0 && errno == EFAULT, 0)) {
+        materialize_iov(m, false);   /* again also when nothing was left to do there: another thread was faster */
         do r = sendmsg(fd, m, flags); while (r < 0 && errno == EINTR);
     }
     return r;

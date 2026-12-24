@@ -26,6 +26,7 @@
 #include "util/flock_ns.h"
 #include "util/time64.h"
 #include "util/walk_module.h"
+#include "util/win_id.h"
 #include <sys/stat.h>
 /* ------------------------------------------------------------------ last error */
 
@@ -1653,15 +1654,15 @@ static WINAPI BOOL tt_AttachConsole(DWORD dwProcessId)
     bool is_parent = (dwProcessId == (DWORD)-1 /* ATTACH_PARENT_PROCESS */);
     if (is_parent) {
         target_pid = (tt_spawn_info && tt_spawn_info->parent_pid) ? (pid_t)tt_spawn_info->parent_pid : getppid();
-    } else if (dwProcessId == (DWORD)getpid()) {
+    } else if (tt_linux_id(dwProcessId) == getpid()) {
         pthread_mutex_unlock(&console_attach_lock);
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     } else {
-        target_pid = (pid_t)dwProcessId;
+        target_pid = tt_linux_id(dwProcessId);
     }
     pthread_mutex_unlock(&console_attach_lock);
-    if (!is_parent && !tt_process_scope(dwProcessId)) {
+    if (!is_parent && !tt_process_scope(target_pid)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }

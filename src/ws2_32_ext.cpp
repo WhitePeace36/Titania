@@ -1,5 +1,6 @@
 /* ws2_32_ext.cpp: extension functions (AcceptEx & co, WSAIoctl), WSAEventSelect, the catalog (split from ws2_32.cpp) */
 #include "ws2_32_internal.h"
+#include "util/win_id.h"
 #include "netlist.h"
 #include <new>
 #include <sys/eventfd.h>
@@ -1004,7 +1005,7 @@ WINAPI int tt_ws2::tt_WSADuplicateSocketW(SOCKET h, DWORD pid, WSAPROTOCOL_INFOW
     /* a new handle of the same socket in the target process (the handle broker for another one);
      * WSASocket(FROM_PROTOCOL_INFO) there takes it over. The socket lives until its last handle closes. */
     uint32_t v = 0;
-    if (pid == (DWORD)getpid()) {
+    if (tt_linux_id(pid) == getpid()) {
         __atomic_add_fetch(&r.o->refs, 1, __ATOMIC_ACQ_REL);
         HANDLE d = tt_handle_alloc(r.o.get());
         if (!d) { tt_object_release(r.o.get()); set_wsa(WSAEMFILE); return SOCKET_ERROR; }
@@ -1012,7 +1013,7 @@ WINAPI int tt_ws2::tt_WSADuplicateSocketW(SOCKET h, DWORD pid, WSAPROTOCOL_INFOW
     } else {
         ::tt_sock_mark_shared(r.o.get());
         DWORD err = 0;
-        v = tt_hbroker_put((pid_t)pid, (HANDLE)h, 0, false, &err);
+        v = tt_hbroker_put(tt_linux_id(pid), (HANDLE)h, 0, false, &err);
         if (!v) {
             if (err == 4 /* ERROR_TOO_MANY_OPEN_FILES */) set_wsa(WSAEMFILE);
             else if (err == 8 /* ERROR_NOT_ENOUGH_MEMORY */) set_wsa(WSAENOBUFS);
@@ -1399,7 +1400,7 @@ static WINAPI DWORD tt_WahOpenCurrentThread(HANDLE helper, WahThreadId_ *tid)
     if (!dup || !dup((HANDLE)(LONG_PTR)-1, (HANDLE)(LONG_PTR)-2, (HANDLE)(LONG_PTR)-1, &out, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */))
         return tt_get_last_error() ? tt_get_last_error() : ERROR_INVALID_HANDLE;
     tid->ThreadHandle = out;
-    tid->Reserved = (DWORD_PTR)syscall(SYS_gettid);
+    tid->Reserved = tt_win_id((uint32_t)syscall(SYS_gettid));
     return 0;
 }
 static WINAPI DWORD tt_WahCloseThread(HANDLE helper, WahThreadId_ *tid)

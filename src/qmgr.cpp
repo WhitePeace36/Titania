@@ -31,6 +31,7 @@
 #include <new>
 #include <string>
 #include <vector>
+extern __thread bool tt_spawn_no_job;   /* spawn.cpp */
 
 namespace tt_qmgr {
 
@@ -1682,9 +1683,12 @@ static void notify_end(const std::shared_ptr<JobData> &job, uint32_t run)
     struct { HANDLE process, thread; DWORD pid, tid; } pi = {};
     si.cb = sizeof si;
     /* shortcut: started once; Windows starts it again after the retry delay when it returns an error and the job is still there */
-    if (!api<BOOL (WINAPI *)(LPCWSTR, LPWSTR, void *, void *, BOOL, DWORD, void *, LPCWSTR, void *, void *)>("kernel32", "CreateProcessW")(
+    tt_spawn_no_job = true;   /* BITS' service starts it on Windows */
+    const BOOL ok = api<BOOL (WINAPI *)(LPCWSTR, LPWSTR, void *, void *, BOOL, DWORD, void *, LPCWSTR, void *, void *)>("kernel32", "CreateProcessW")(
             (LPCWSTR)prog.c_str(), params.empty() ? nullptr : (LPWSTR)params.data(), nullptr, nullptr, FALSE, 0x10 /* CREATE_NEW_CONSOLE: a service has none */,
-            nullptr, nullptr, &si, &pi)) {
+            nullptr, nullptr, &si, &pi);
+    tt_spawn_no_job = false;
+    if (!ok) {
         TT_FIXME("BITS: the notification program of a job does not start (error %u)\n", (unsigned)tt_get_last_error());
         return;
     }

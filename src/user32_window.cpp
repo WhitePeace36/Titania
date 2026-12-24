@@ -1,6 +1,7 @@
 /* user32_window.cpp: WinEvent hooks, CreateWindow, update regions, DestroyWindow, ShowWindow, the window tree, FindWindow and EnumWindows (split from user32.cpp) */
 #include "user32_internal.h"
 #include "util/rwlock.h"
+#include "util/win_id.h"
 #include <unordered_map>
 #include <unordered_set>
 extern "C" void tt_clear_real_class(HWND);
@@ -281,7 +282,7 @@ static void wev_call(tt_wehook *k, DWORD ev, HWND h, LONG obj, LONG child, DWORD
     tt::UnwindUndo on_unwind(&wev_depth, [](void *p) { --*(int *)p; });   /* a longjmp */
     tt::KernelCallback kernel;
     wev_depth++;
-    k->fn((HANDLE)k, ev, h, obj, child, tid, time);
+    k->fn((HANDLE)k, ev, h, obj, child, tt_win_id(tid), time);
     wev_depth--;
 }
 static void wev_unref(tt_wehook *k) { if (!__atomic_sub_fetch(&k->refs, 1, __ATOMIC_ACQ_REL)) free(k); }
@@ -373,6 +374,7 @@ static WINAPI HANDLE tt_SetWinEventHook(DWORD min, DWORD max, HMODULE mod, void 
     if ((flags & WINEVENT_INCONTEXT_) && !mod) { tt_set_last_error(1428 /* ERROR_HOOK_NEEDS_HMOD */); return NULL; }
     if (min > max) { tt_set_last_error(1426 /* ERROR_INVALID_HOOK_FILTER */); return NULL; }
     if (!fn) { tt_set_last_error(1427 /* ERROR_INVALID_FILTER_PROC */); return NULL; }
+    idproc = tt_linux_id(idproc); idthread = tt_linux_id(idthread);
     if (idthread && (!idproc || idproc == tt_self_pid())) {
         bool live = false;
         {
@@ -3189,29 +3191,29 @@ static WINAPI __attribute__((noinline, cold)) DWORD get_window_thread_process_id
 {
     if (tt_window *w = tt_window_get(h); w && !w->thread) {
         if (pid && tt_mem_writable(pid, sizeof(DWORD))) {
-            DWORD p = 1;
+            DWORD p = tt_win_id(1);
             memcpy(pid, &p, sizeof p);
         }
-        return 1;
+        return tt_win_id(1);
     }
     if (h == tt_GetDesktopWindow() || h == message_window()) {
         if (pid && tt_mem_writable(pid, sizeof(DWORD))) {
-            DWORD p = tt_self_pid();
+            DWORD p = tt_win_id(tt_self_pid());
             memcpy(pid, &p, sizeof p);
         }
-        return (DWORD)tt_ensure_thread()->tid;
+        return tt_win_id(tt_ensure_thread()->tid);
     }
     uint32_t tid = 0; pid_t p = tt_xwin_owner(h, &tid);
     if (!p) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
-    if (pid) *pid = (DWORD)p;
-    return tid;
+    if (pid) *pid = tt_win_id(p);
+    return tt_win_id(tid);
 }
 static WINAPI TT_NOSP DWORD tt_GetWindowThreadProcessId(HWND h, DWORD *pid)
 {
     tt_window *w = tt_window_get(h);
     if (__builtin_expect(!w || !w->thread, 0)) return get_window_thread_process_id_cold(h, pid);
-    if (pid) *pid = tt_self_pid();
-    return (DWORD)w->thread->tid;
+    if (pid) *pid = tt_win_id(tt_self_pid());
+    return tt_win_id(w->thread->tid);
 }
 
 static std::vector<HWND> g_tray_minimized;
@@ -3389,6 +3391,7 @@ static WINAPI BOOL tt_EnumWindows(wndenum_fn fn, LPARAM lp)
 static WINAPI BOOL tt_EnumThreadWindows(DWORD tid, wndenum_fn fn, LPARAM lp)
 {
     std::vector<HWND> all, list;
+    tid = tt_linux_id(tid);
     pthread_mutex_lock(&win_lock);
     sorted_children(NULL, all); sorted_children(NULL, all, true);
     for (HWND h : all) { tt_window *w = tt_window_get(h); if (w && w->thread && (DWORD)w->thread->tid == tid) list.push_back(h); }

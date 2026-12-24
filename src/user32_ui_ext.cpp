@@ -8,6 +8,7 @@
  * and undocumented shell/desktop/hook/compat helpers.
  */
 #include "user32_internal.h"
+#include "util/win_id.h"
 #include "proclist.h"
 #include <list>
 #include <map>
@@ -126,6 +127,7 @@ extern "C" void tt_user32_ui_ext_window_destroyed(HWND h)
 extern "C" void tt_user32_ui_ext_thread_exit(DWORD tid)
 {
     if (!tid || !__atomic_load_n(&g_uext_tid_live, __ATOMIC_ACQUIRE)) return;
+    tid = tt_win_id(tid);   /* (kept as GetCurrentThreadId gives it) */
     tt::ScopedLock l(uext_lock);
     if (auto it = g_sys_thread_flags.find(tid); it != g_sys_thread_flags.end()) {
         g_sys_thread_flags_lru.erase(it->second.second);
@@ -1750,7 +1752,7 @@ static WINAPI BOOL tt_SetMessageQueue(int cMessagesMax)
 
 static WINAPI BOOL tt_SetProcessLaunchForegroundPolicy(DWORD pid, DWORD policy)
 {
-    if (!pid || !tt_process_scope(pid)) {
+    if (!pid || !tt_process_scope(tt_linux_id(pid))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }

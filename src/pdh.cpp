@@ -22,6 +22,7 @@
 #include "util/filetime.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
+#include "util/win_id.h"
 #include "proclist.h"
 #include "rpc_server_flag.h"
 #include "fingerprint.h"
@@ -1355,8 +1356,8 @@ std::vector<BYTE> perf_block(const char16_t *query)
                 perf_inst_row r{};
                 r.name = p.name;
                 r.vals[0] = (p.utime + p.stime) * ticks_to_100ns;
-                r.vals[1] = (uint64_t)(DWORD)p.pid;
-                r.vals[2] = p.ppid;
+                r.vals[1] = tt_win_id(p.pid);
+                r.vals[2] = tt_win_id(p.ppid);
                 r.vals[3] = p.threads;
                 r.vals[4] = p.handles;
                 r.vals[5] = p.vm_rss;
@@ -1770,7 +1771,7 @@ bool sample_one_instance(const counter_desc *desc, const std::string &inst_name,
         }
         if (!matched) { raw.CStatus = PDH_CSTATUS_NO_INSTANCE_; return false; }
         switch (desc->kind) {
-        case K_PROC_PID:        raw.FirstValue = (LONGLONG)agg.pid; break;
+        case K_PROC_PID:        raw.FirstValue = tt_win_id(agg.pid); break;
         case K_PROC_WS:         raw.FirstValue = (LONGLONG)agg.vm_rss; break;
         case K_PROC_WS_PRIV:    raw.FirstValue = (LONGLONG)agg.rss_anon; break;
         case K_PROC_PRIV_BYTES: raw.FirstValue = (LONGLONG)agg.vm_data; break;

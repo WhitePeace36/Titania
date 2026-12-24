@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "linux_id.h"
 
 static int table_size(void)
 {
@@ -61,7 +62,7 @@ int main(int argc, char **argv)
     if (!strcmp(mode, "quit")) ExitProcess((UINT)arg);
     if (!strcmp(mode, "self")) TerminateProcess(GetCurrentProcess(), (UINT)arg);
     if (!strcmp(mode, "crash")) *(volatile int *)0x10 = 1;
-    if (!strcmp(mode, "wait")) { printf("WAITS %lu\n", (unsigned long)GetCurrentProcessId()); Sleep(30000); return 0; }
+    if (!strcmp(mode, "wait")) { printf("WAITS %lu\n", linux_id(GetCurrentProcessId())); Sleep(30000); return 0; }
     if (!strcmp(mode, "stage")) {
         SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
         HANDLE out = CreateFileA(argv[2], GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS, 0, NULL);

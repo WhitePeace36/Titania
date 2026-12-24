@@ -67,6 +67,7 @@ extern uint8_t *tt_current_peb(void);
 #include <utility>
 #include <unordered_set>
 #include <vector>
+extern __thread bool tt_spawn_no_job;   /* spawn.cpp */
 
 HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 bool tt_host_protected(const WCHAR *dir);   /* shell_fileop.cpp */
@@ -11095,7 +11096,10 @@ class ApplicationActivationManagerImpl final : public IApplicationActivationMana
         STARTUPINFOW_p2 si = {};
         si.cb = sizeof(si);
         PROCESS_INFORMATION_p2 pi = {};
-        if (!cp((const WCHAR *)exe.c_str(), cmdbuf.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        tt_spawn_no_job = true;   /* a system process activates it (its job is not recorded: in doubt nobody ends it) */
+        const BOOL ok = cp((const WCHAR *)exe.c_str(), cmdbuf.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi);
+        tt_spawn_no_job = false;
+        if (!ok) {
             DWORD e = tt_get_last_error();
             return e ? hresult_from_win32_err(e) : E_FAIL;
         }

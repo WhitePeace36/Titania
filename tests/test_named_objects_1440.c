@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "linux_id.h"
 
 static const GUID CLSID_None = { 0x5d1b7a10, 0x1440, 0x4c8e, { 0x9f, 0x61, 0x0d, 0x2b, 0x3a, 0x4c, 0x5e, 0x13 } };
 static HANDLE kept[64];
@@ -197,7 +198,7 @@ int main(int argc, char **argv)
             RegSetValueExA(k, NULL, 0, REG_SZ, (BYTE *)self, (DWORD)strlen(self) + 1); RegCloseKey(k);
         }
     }
-    printf("= ready %lu\n", GetCurrentProcessId());
+    printf("= ready %lu\n", linux_id(GetCurrentProcessId()));
     while (fgets(line, sizeof line, stdin)) {
         char *c = strtok(line, " \r\n"), *arg = strtok(NULL, " \r\n");
         if (c) { DWORD r = command(c, arg ? arg : ""); printf("= %s %s %lu\n", c, arg ? arg : "", r); }

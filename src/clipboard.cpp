@@ -37,6 +37,7 @@
 #include "util/owned_calls.h"
 #include "util/poll_eintr.h"
 #include "util/url_pct.h"
+#include "util/win_id.h"
 #include <fcntl.h>
 #include <png.h>
 #include <string>
@@ -1470,7 +1471,7 @@ HANDLE get(UINT fmt)
             tt_window *ow = tt_window_get(owner);
             pid_t xpid = ow ? getpid() : tt_xwin_owner(owner, nullptr);
             if (!ow && !xpid) return nullptr;
-            DWORD owner_tid = (ow && ow->thread) ? (DWORD)ow->thread->tid : (clip_owner_thread ? (DWORD)clip_owner_thread->tid : cur_tid());
+            DWORD owner_tid = (ow && ow->thread) ? tt_win_id(ow->thread->tid) : (clip_owner_thread ? tt_win_id(clip_owner_thread->tid) : cur_tid());
             bool remote = !ow;
             if (!remote) clip_render_tids.push_back(owner_tid);
             in_render_format = true;
@@ -2228,7 +2229,7 @@ void tt_clip_thread_exit(tt_thread *t)
 {
     tt_ole_thread_exit(t);
     /* (what is this thread's changes on this thread only; the lock may be held while a clipboard is read) */
-    if (t->tid && __atomic_load_n(&clip_open_tid, __ATOMIC_ACQUIRE) == (DWORD)t->tid) tt_CloseClipboard();
+    if (t->tid && __atomic_load_n(&clip_open_tid, __ATOMIC_ACQUIRE) == tt_win_id(t->tid)) tt_CloseClipboard();
     if (!__atomic_load_n(&clip_owner, __ATOMIC_ACQUIRE) && __atomic_load_n(&clip_owner_thread, __ATOMIC_ACQUIRE) != t && delayed_jobs.empty()) return;
     tt::ScopedLock l(clip_lock);
     if (clip_owner_thread == t) clip_owner_thread = nullptr;

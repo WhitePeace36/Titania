@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "linux_id.h"
 
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { DWORD e_ = GetLastError(); fails++; printf("FAIL line %d: %s (error %lu) ", __LINE__, #c, e_); printf(__VA_ARGS__); printf("\n"); fflush(stdout); } } while (0)
@@ -207,7 +208,7 @@ int main(void)
         what = argv[2];
         return StartServiceCtrlDispatcherW(t) ? 0 : (int)GetLastError();
     }
-    if (!wcscmp(argv[1], L"sleep")) { WCHAR id[32]; swprintf(id, 32, L"helper %lu", GetCurrentProcessId()); note("", id); Sleep(8000); return 0; }
+    if (!wcscmp(argv[1], L"sleep")) { WCHAR id[32]; swprintf(id, 32, L"helper %lu", linux_id(GetCurrentProcessId())); note("", id); Sleep(8000); return 0; }
     CloseHandle(CreateThread(NULL, 0, watchdog, (void *)20000, 0, NULL));
     scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_ALL_ACCESS);
     if (!wcscmp(argv[1], L"depend")) depend();

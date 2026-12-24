@@ -18,6 +18,7 @@
 #include "proclist.h"
 #include "util/guest_copy.h"
 #include "util/traced.h"
+#include "util/win_id.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -627,7 +628,7 @@ static __attribute__((noinline, cold)) void trace_open_process(NTSTATUS st, cons
     HANDLE h = NULL;
     if (!tt_debug || !cid || !tt_peek_copy(&c, cid, sizeof c) || (st >= 0 && !tt_peek_copy(&h, out, sizeof h))) return;
     const DWORD pid = (DWORD)(ULONG_PTR)c.UniqueProcess, tid = (DWORD)(ULONG_PTR)c.UniqueThread;
-    if (st >= 0 && pid == (DWORD)getpid()) return;
+    if (st >= 0 && tt_linux_id(pid) == getpid()) return;
     const void *caller = tt_sud_unwrap_caller(ra);
     bool tt_trace_budget(unsigned *n, const char *what);
     if (tt_code_is_titania(caller) || !tt_trace_budget(&n[(unsigned)st % 64], "NtOpenProcess")) return;
@@ -689,16 +690,16 @@ static NTSTATUS nt_open_process_impl(HANDLE *out, DWORD access, const OBJECT_ATT
         extern tt_object *tt_thread_object_by_id(DWORD tid);
         pid_t owner = 0;
         bool found = false;
-        if (tt_object *own = tt_thread_object_by_id((DWORD)tid)) {
+        if (tt_object *own = tt_thread_object_by_id(tt_linux_id((DWORD)tid))) {
             tt_object_release(own);
             owner = getpid();
             found = true;
         } else {
-            found = tt_thread_scope((DWORD)tid, &owner);
+            found = tt_thread_scope(tt_linux_id((DWORD)tid), &owner);
         }
         if (!found) return ST_INVALID_CID;
-        if (pid == 0) pid = (DWORD)owner;
-        else if ((DWORD)owner != pid) return ST_INVALID_CID;
+        if (pid == 0) pid = tt_win_id(owner);
+        else if (owner != tt_linux_id((DWORD)pid)) return ST_INVALID_CID;
     }
     DWORD saved = tt_get_last_error();
     auto op = api<HANDLE (WINAPI *)(DWORD, BOOL, DWORD)>("kernel32", "OpenProcess");

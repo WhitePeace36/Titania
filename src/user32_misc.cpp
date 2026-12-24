@@ -7,6 +7,7 @@
 #include "util/fd_io.h"
 #include "util/guest_probe.h"
 #include "util/rwlock.h"
+#include "util/win_id.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -81,7 +82,7 @@ static WINAPI UINT tt_RegisterWindowMessageA(LPCSTR n)
  * with its start (CreateProcess hands it a token); one already running cannot be given one afterwards. */
 static WINAPI BOOL tt_AllowSetForegroundWindow(DWORD pid)
 {
-    if (pid != (DWORD)-1 /* ASFW_ANY */ && !tt_process_scope(pid)) {
+    if (pid != (DWORD)-1 /* ASFW_ANY */ && !tt_process_scope(tt_linux_id(pid))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -235,7 +236,7 @@ uint64_t find_live_thread_serial_desk(DWORD tid)
     uint64_t ser = 0;
     tt::ScopedRdLock rlk(tt_threads_lock);
     for (tt_thread *t = tt_threads; t; t = t->next) {
-        if ((DWORD)t->tid == tid && !t->finished) { ser = t->serial; break; }
+        if (t->tid == tt_linux_id(tid) && !t->finished) { ser = t->serial; break; }
     }
     return ser;
 }
@@ -2619,6 +2620,7 @@ static bool thread_exists(DWORD tid)
 }
 static WINAPI BOOL tt_GetGUIThreadInfo(DWORD tid, GUITHREADINFO_ *gi)
 {
+    tid = tt_linux_id(tid);
     NTSTATUS pst = 0;
     if (!gi) { tt_set_last_error(tid ? ERROR_INVALID_PARAMETER : ERROR_NOACCESS_); return FALSE; }
     if (!tt_probe_read_range(gi, sizeof(DWORD), &pst)) { tt_set_last_error(tid && !thread_exists(tid) ? ERROR_INVALID_PARAMETER : ERROR_NOACCESS_); return FALSE; }
@@ -2780,10 +2782,11 @@ extern "C" void tt_user32_on_attach_input(DWORD from, DWORD to, bool attach);
 static WINAPI BOOL tt_AttachThreadInput(DWORD from, DWORD to, BOOL attach);
 BOOL tt_user32::attach_thread_input_internal(DWORD from, DWORD to, BOOL attach)
 {
-    return tt_AttachThreadInput(from, to, attach);
+    return tt_AttachThreadInput(tt_win_id(from), tt_win_id(to), attach);
 }
 static WINAPI BOOL tt_AttachThreadInput(DWORD from, DWORD to, BOOL attach)
 {
+    from = tt_linux_id(from); to = tt_linux_id(to);
     if (!from || !to || from == to) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     (void)my_queue();   /* Win11: calling thread gets a message queue on any win32k call */
     DWORD lo = from < to ? from : to, hi = from < to ? to : from;

@@ -21,6 +21,7 @@
 #include "util/random.h"
 #include "util/str_is.h"
 #include "util/x64_thunk.h"
+#include "util/win_id.h"
 #include <sys/uio.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -9735,7 +9736,7 @@ void tt_loader_mark_shutdown(void)
 {
     if (!ldr_data) return;
     DWORD tid = tt_thread_has_teb() && tt_current() ? tt_current()->tid : (DWORD)syscall(SYS_gettid);
-    __atomic_store_n(&ldr_data->ShutdownThreadId, (HANDLE)(uintptr_t)tid, __ATOMIC_RELEASE);
+    __atomic_store_n(&ldr_data->ShutdownThreadId, (HANDLE)(uintptr_t)tt_win_id(tid), __ATOMIC_RELEASE);
     __atomic_store_n(&ldr_data->ShutdownInProgress, (BOOLEAN)1, __ATOMIC_RELEASE);
 #if !TT_64
     if (ldr_global_mem *g = __atomic_load_n(&g_ldr_globals, __ATOMIC_ACQUIRE)) {

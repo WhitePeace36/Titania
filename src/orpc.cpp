@@ -49,6 +49,7 @@
 #include <vector>
 #include "util/fnv1a.h"
 #include "util/known_wait.h"
+#include "util/win_id.h"
 
 using namespace orpc;
 extern "C" void tt_extconn_acquire(tt::IUnknown *identity, const GUID &iid);
@@ -2029,7 +2030,7 @@ HRESULT service_class_object(const GUID &clsid, const WCHAR *svc_name, const GUI
 }
 }
 
-extern __thread bool tt_spawn_deelevate;
+extern __thread bool tt_spawn_deelevate, tt_spawn_no_job;
 HRESULT orpc::local_class_object(const GUID &clsid, const GUID &iid, void **out)
 {
     if (!com_ok()) return CO_E_SERVER_EXEC_FAILURE_;   /* no private directory to meet servers in */
@@ -2081,17 +2082,18 @@ HRESULT orpc::local_class_object(const GUID &clsid, const GUID &iid, void **out)
         si.cb = sizeof si;
         struct { HANDLE process, thread; DWORD pid, tid; } pi = {};
         tt_spawn_deelevate = explorer;   /* Explorer runs with the user's filtered token, whoever starts it */
+        tt_spawn_no_job = true;      /* RPCSS starts it on Windows */
         BOOL ok = create_proc(nullptr, cmd, nullptr, nullptr, FALSE, 0, nullptr,
                               (const WCHAR *)u"C:\\windows\\system32" /* as RPCSS, not the client's directory */, &si, &pi);
-        tt_spawn_deelevate = false;
+        tt_spawn_deelevate = tt_spawn_no_job = false;
         if (!ok) {
             TT_TRACE("COM: cannot start the server of {%08x-...}\n", clsid.d1);
             continue;
         }
-        std::string mine = cp + "." + std::to_string(pi.pid);
+        std::string mine = cp + "." + std::to_string(tt_linux_id(pi.pid));
         bool exited = false;
         for (int ms = 0; tt_monotonic_100ns() < end;) {
-            if (!access(mine.c_str(), F_OK)) { hr = ask_class(pi.pid, clsid, iid, out); break; }
+            if (!access(mine.c_str(), F_OK)) { hr = ask_class(tt_linux_id(pi.pid), clsid, iid, out); break; }
             if (!wait(pi.process, ms < 100 ? 1 : 10)) { TT_TRACE("COM: the server of {%08x-...} exited before registering\n", clsid.d1); exited = true; break; }
             ms += ms < 100 ? 1 : 10;
         }

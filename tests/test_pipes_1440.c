@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "linux_id.h"
 
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL line %d: %s: ", __LINE__, #c); printf(__VA_ARGS__); printf("\n"); fails++; } } while (0)
@@ -59,7 +60,7 @@ static DWORD WINAPI call_thread(void *p)
 static char thread_state(DWORD tid, ULONGLONG *sleeps)
 {
     char p[100], l[256]; char s = '?';
-    snprintf(p, sizeof p, "Z:\\proc\\%lu\\task\\%lu\\status", GetCurrentProcessId(), tid);
+    snprintf(p, sizeof p, "Z:\\proc\\%lu\\task\\%lu\\status", linux_id(GetCurrentProcessId()), linux_id(tid));
     FILE *f = fopen(p, "r");
     while (f && fgets(l, sizeof l, f)) {
         if (!strncmp(l, "State:", 6)) sscanf(l + 6, " %c", &s);
@@ -357,13 +358,13 @@ struct count { DWORD tid; ULONGLONG n; };
 static int counts(struct count *c)
 {
     char p[MAX_PATH]; WIN32_FIND_DATAA fd; int k = 0;
-    snprintf(p, sizeof p, "Z:\\proc\\%lu\\task\\*", GetCurrentProcessId());
+    snprintf(p, sizeof p, "Z:\\proc\\%lu\\task\\*", linux_id(GetCurrentProcessId()));
     HANDLE f = FindFirstFileA(p, &fd);
     CHECK(f != INVALID_HANDLE_VALUE, "%s", p);
     do {
-        DWORD tid = strtoul(fd.cFileName, NULL, 10); char name[64] = "";
+        DWORD tid = windows_id(strtoul(fd.cFileName, NULL, 10)); char name[64] = "";
         if (!tid || tid == GetCurrentThreadId() || k == 64) continue;
-        snprintf(p, sizeof p, "Z:\\proc\\%lu\\task\\%lu\\comm", GetCurrentProcessId(), tid);
+        snprintf(p, sizeof p, "Z:\\proc\\%lu\\task\\%lu\\comm", linux_id(GetCurrentProcessId()), linux_id(tid));
         FILE *n = fopen(p, "r"); if (n) { fgets(name, sizeof name, n); fclose(n); }
         if (!strncmp(name, "tt-kuser", 8)) continue;   /* the clock */
         c[k].tid = tid; c[k].n = 0; thread_state(tid, &c[k].n); k++;
@@ -413,7 +414,7 @@ static void test_idle(void)
 static int descriptors(void)
 {
     char p[MAX_PATH]; WIN32_FIND_DATAA fd; int k = 0;
-    snprintf(p, sizeof p, "Z:\\proc\\%lu\\fd\\*", GetCurrentProcessId());
+    snprintf(p, sizeof p, "Z:\\proc\\%lu\\fd\\*", linux_id(GetCurrentProcessId()));
     HANDLE f = FindFirstFileA(p, &fd);
     CHECK(f != INVALID_HANDLE_VALUE, "%s", p);
     do k += fd.cFileName[0] != '.'; while (FindNextFileA(f, &fd));

@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <sddl.h>
 #include <shlobj.h>
+#include "linux_id.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (error %lu)\n", __LINE__, #c, GetLastError()); fails++; } } while (0)
@@ -371,7 +372,7 @@ static int peer_mode(const char *dir)
     CHECK(StartServiceW(svc, 0, NULL) && wait_state(svc, SERVICE_RUNNING) == SERVICE_RUNNING);
     SERVICE_STATUS_PROCESS sp; DWORD need;
     CHECK(QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, (BYTE *)&sp, sizeof sp, &need) && sp.dwProcessId);
-    FILE *f = fopen(ready, "w"); if (f) { fprintf(f, "%lu", sp.dwProcessId); fclose(f); }   /* whose channel it is */
+    FILE *f = fopen(ready, "w"); if (f) { fprintf(f, "%lu", linux_id(sp.dwProcessId)); fclose(f); }   /* whose channel it is */
     int i;
     for (i = 0; i < 300 && GetFileAttributesA(go) == INVALID_FILE_ATTRIBUTES; i++) Sleep(100);
     CHECK(i < 300);

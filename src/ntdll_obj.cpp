@@ -26,6 +26,7 @@
 #include "util/endian.h"
 #include "util/wow64_out.h"
 #include "util/live_thread.h"
+#include "util/win_id.h"
 #include "nt_internal.h"
 #include "display.h"
 #include "fingerprint.h"
@@ -2238,8 +2239,8 @@ static WINAPI NTSTATUS tt_NtQueryMutant(HANDLE h, int cls, void *buf, ULONG len,
         tt_obj_lock(r.get()); tt_shobj_lock(r.get());
         const tt_mutex_state *ms = tt_mxs(r.get());
         if (ms->owner) {
-            cid[0] = (ULONG_PTR)getpid();
-            cid[1] = (ULONG_PTR)ms->owner;
+            cid[0] = tt_win_id(getpid());
+            cid[1] = tt_win_id(ms->owner);
         }
         tt_shobj_unlock(r.get()); tt_obj_unlock(r.get());
         memcpy(buf, cid, sizeof cid);
@@ -2942,7 +2943,7 @@ static WINAPI NTSTATUS tt_NtReleaseKeyedEvent(HANDLE h, const void *key, BOOLEAN
 tt_object *tt_thread_object_by_id(DWORD tid);   /* process.cpp: also a thread that ended while its object lives */
 static WINAPI NTSTATUS tt_NtAlertThreadByThreadId(HANDLE tid)
 {
-    pid_t want = (pid_t)(ULONG_PTR)tid;
+    pid_t want = tt_linux_id((DWORD)(ULONG_PTR)tid);
     if (tt_thread_has_teb()) {
         tt_thread *me = tt_current();
         if (me->tid == want) {

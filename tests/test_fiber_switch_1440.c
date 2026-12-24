@@ -9,6 +9,7 @@
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
+#include "linux_id.h"
 
 static LONG fails;
 #define CHECK(c, ...) do { if (!(c)) { InterlockedIncrement(&fails); printf("FAIL line %d: %s: ", __LINE__, #c); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -219,7 +220,7 @@ static DWORD WINAPI exit_by_hand(void *p)
 static BOOL linux_thread_gone(DWORD tid)   /* (Windows has no such file) */
 {
     char path[64];
-    snprintf(path, sizeof path, "Z:\\proc\\self\\task\\%lu", tid);
+    snprintf(path, sizeof path, "Z:\\proc\\self\\task\\%lu", linux_id(tid));
     for (int i = 0; i < 200; i++, Sleep(5)) if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) return TRUE;
     return FALSE;
 }

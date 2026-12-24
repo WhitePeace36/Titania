@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "test_hooks.h"
+#include "linux_id.h"
 
 static volatile LONG fails;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL line %d: %s: ", __LINE__, #c); printf(__VA_ARGS__); printf("\n"); InterlockedIncrement(&fails); } } while (0)
@@ -48,15 +49,15 @@ static int answering(DWORD pid, unsigned long long *sleeps)
     HANDLE f;
     int n = 0;
     *sleeps = 0;
-    snprintf(dir, sizeof dir, "Z:\\proc\\%lu\\task\\*", pid);
+    snprintf(dir, sizeof dir, "Z:\\proc\\%lu\\task\\*", linux_id(pid));
     if ((f = FindFirstFileA(dir, &d)) == INVALID_HANDLE_VALUE) return -1;
     do {
         FILE *c;
         if (d.cFileName[0] == '.') continue;
-        snprintf(name, sizeof name, "Z:\\proc\\%lu\\task\\%s\\comm", pid, d.cFileName);
+        snprintf(name, sizeof name, "Z:\\proc\\%lu\\task\\%s\\comm", linux_id(pid), d.cFileName);
         if (!(c = fopen(name, "r"))) continue;
         if (fgets(comm, sizeof comm, c) && !strncmp(comm, "tt-xmsg", 7)) {
-            snprintf(name, sizeof name, "Z:\\proc\\%lu\\task\\%s\\status", pid, d.cFileName);
+            snprintf(name, sizeof name, "Z:\\proc\\%lu\\task\\%s\\status", linux_id(pid), d.cFileName);
             *sleeps += sleeps_in(name); n++;
         }
         fclose(c);

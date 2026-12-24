@@ -13,6 +13,7 @@
 #include "util/poll_eintr.h"
 #include "util/random.h"
 #include "util/str_conv.h"
+#include "util/win_id.h"
 #include "proclist.h"
 #include <dirent.h>
 #include <fcntl.h>
@@ -790,6 +791,7 @@ static WINAPI DWORD tt_RmRegisterResources(DWORD dwSessionHandle,
         if (!tt_mem_readable(rgApplications, arr_bytes)) return RM_ERR_NOACCESS;
         new_procs.resize(nApplications);
         memcpy(new_procs.data(), rgApplications, arr_bytes);
+        for (RM_UNIQUE_PROCESS_ &p : new_procs) p.dwProcessId = tt_linux_id(p.dwProcessId);
     }
 
     std::vector<std::u16string> new_svcs;
@@ -875,6 +877,7 @@ static WINAPI DWORD tt_RmGetList(DWORD dwSessionHandle, UINT *pnProcInfoNeeded, 
     std::vector<DiscoveredApp> apps;
     DWORD reboot_reasons = RM_REBOOT_NONE;
     discover_affected_apps(snap, apps, reboot_reasons);
+    for (DiscoveredApp &a : apps) a.info.Process.dwProcessId = tt_win_id(a.info.Process.dwProcessId);
 
     UINT needed = (UINT)apps.size();
     memcpy(pnProcInfoNeeded, &needed, sizeof(needed));
@@ -924,7 +927,7 @@ static bool rm_post_graceful_close(DWORD target_pid)
     auto pPid = (gwtpid_fn_t)tt_builtin_lookup("user32", "GetWindowThreadProcessId");
     auto pPost = (post_fn_t)tt_builtin_lookup("user32", "PostMessageW");
     if (!pEnum || !pPid || !pPost) return false;
-    RmEnumWinCtx ctx{ target_pid, pPid, {} };
+    RmEnumWinCtx ctx{ tt_win_id(target_pid), pPid, {} };
     pEnum(rm_enum_windows_cb, (LPARAM)(intptr_t)&ctx);
     for (HWND h : ctx.hwnds) {
         pPost(h, 0x0011 /* WM_QUERYENDSESSION */, 0, 1 /* ENDSESSION_CLOSEAPP */);
@@ -1099,6 +1102,7 @@ static WINAPI DWORD tt_RmAddFilter(DWORD dwSessionHandle, const WCHAR *strModule
         if (!tt_mem_readable(pProcess, sizeof(RM_UNIQUE_PROCESS_))) return RM_ERR_NOACCESS;
         entry.trigger = RM_FILTER_TRIGGER_PROCESS;
         memcpy(&entry.proc, pProcess, sizeof(RM_UNIQUE_PROCESS_));
+        entry.proc.dwProcessId = tt_linux_id(entry.proc.dwProcessId);
     } else {
         DWORD err = RM_ERR_SUCCESS;
         if (!read_guest_wstr(strServiceShortName, entry.str, &err)) return err;
@@ -1144,6 +1148,7 @@ static WINAPI DWORD tt_RmRemoveFilter(DWORD dwSessionHandle, const WCHAR *strMod
     } else if (pProcess) {
         if (!tt_mem_readable(pProcess, sizeof(RM_UNIQUE_PROCESS_))) return RM_ERR_NOACCESS;
         memcpy(&target_proc, pProcess, sizeof(RM_UNIQUE_PROCESS_));
+        target_proc.dwProcessId = tt_linux_id(target_proc.dwProcessId);
         trigger = RM_FILTER_TRIGGER_PROCESS;
     } else {
         DWORD err = RM_ERR_SUCCESS;
@@ -1228,6 +1233,7 @@ static WINAPI DWORD tt_RmGetFilterList(DWORD dwSessionHandle, BYTE *pbFilterBuf,
 
         if (f.trigger == RM_FILTER_TRIGGER_PROCESS) {
             info.Process = f.proc;
+            info.Process.dwProcessId = tt_win_id(info.Process.dwProcessId);
         } else {
             WCHAR *str_dst = (WCHAR *)(pbFilterBuf + off + sizeof(RM_FILTER_INFO_));
             copy_u16_to_wbuf(f.str, str_dst, f.str.size() + 1);

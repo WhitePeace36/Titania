@@ -26,6 +26,7 @@
 #include "util/unwind_undo.h"
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
+#include "util/win_id.h"
 extern "C" void tt_com_safe_release(void *);
 #include "user.h"
 #include "com.h"
@@ -148,13 +149,13 @@ inline bool probe_fn_ptr(const void *p)
 inline DWORD current_tid(void)
 {
     auto fn = cb_api<DWORD (WINAPI *)(void)>("kernel32", "GetCurrentThreadId");
-    return fn ? fn() : (DWORD)syscall(SYS_gettid);
+    return fn ? fn() : tt_win_id((uint32_t)syscall(SYS_gettid));
 }
 
 inline DWORD current_pid(void)
 {
     auto fn = cb_api<DWORD (WINAPI *)(void)>("kernel32", "GetCurrentProcessId");
-    return fn ? fn() : (DWORD)getpid();
+    return fn ? fn() : tt_win_id(getpid());
 }
 
 /* ---- Windows COM/RPC/SEH ABI structures ---- */

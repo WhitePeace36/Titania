@@ -19,6 +19,7 @@
 #include "util/ldr_walk.h"
 #include "util/k32_alloc.h"
 #include "util/oleaut_decl.h"
+#include "util/win_id.h"
 #include "nt_internal.h"
 #include "remote_thread.h"
 #include "module_lookup.h"
@@ -207,7 +208,7 @@ WCHAR global_home_dir_w[1024] = {};
 void *windbg_ext_apis = nullptr;
 WORD windbg_ext_major = 0, windbg_ext_minor = 0;
 
-bool is_self(HANDLE p) { return p == (HANDLE)(LONG_PTR)-1 || api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetProcessId")(p) == (DWORD)getpid(); }
+bool is_self(HANDLE p) { return p == (HANDLE)(LONG_PTR)-1 || tt_linux_id(api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetProcessId")(p)) == getpid(); }
 sym_process *find_proc(HANDLE h)
 {
     for (sym_process *p : procs) if (p->handle == h) return p;
@@ -399,7 +400,7 @@ bool collect_remote_modules_dbg(HANDLE process, std::vector<remote_mod_dbg> &out
     if (is_wow && is_wow(process, &wow64) && wow64 && !out.empty()) {
         std::vector<remote_mod_dbg> host_mods;
         Ctx hctx = { process, &host_mods };
-        tt_k32_enum_wow64_host_modules(pid, on_mod, &hctx);
+        tt_k32_enum_wow64_host_modules(tt_linux_id(pid), on_mod, &hctx);
         for (auto &hm : host_mods) if (!hm.machine) hm.machine = 0x8664u;
         DWORD eff_opts = (opts == 0xFFFFFFFFu) ? __atomic_load_n(&global_options, __ATOMIC_RELAXED) : opts;
         std::vector<remote_mod_dbg> combined;
@@ -5755,7 +5756,7 @@ void remote_threads(HANDLE p, DWORD pid, std::vector<thread_dump> &out)
     std::vector<tt_rthread_ent> ids;
     for (uint32_t skip = 0; ids.size() < 4096;) {   /* its Windows threads, in pages */
         tt_rthread_ent page[63]; uint32_t n = 63;
-        if (tt_hbroker_tthread((pid_t)pid, 0, TT_MT_LIST, skip, nullptr, 0, 0, nullptr, nullptr, page, &n) || !n) break;
+        if (tt_hbroker_tthread(tt_linux_id(pid), 0, TT_MT_LIST, skip, nullptr, 0, 0, nullptr, nullptr, page, &n) || !n) break;
         ids.insert(ids.end(), page, page + n);
         skip += n;
         if (n < 63) break;
@@ -5763,8 +5764,8 @@ void remote_threads(HANDLE p, DWORD pid, std::vector<thread_dump> &out)
     (void)p;
     bool names = true;   /* (a process that gave no name is not asked for every other thread's) */
     for (const tt_rthread_ent &e : ids) {
-        thread_dump t = {}; t.id = e.tid; t.teb = e.teb;
-        HANDLE h = api<ot_t>("kernel32", "OpenThread")(0x1FFFFF /* THREAD_ALL_ACCESS */, FALSE, e.tid);
+        thread_dump t = {}; t.id = tt_win_id(e.tid); t.teb = e.teb;
+        HANDLE h = api<ot_t>("kernel32", "OpenThread")(0x1FFFFF /* THREAD_ALL_ACCESS */, FALSE, tt_win_id(e.tid));
         if (!h) continue;
         alignas(16) CONTEXT c = {};
         c.ContextFlags = TT_64 ? 0x10001Fu : 0x1003Fu;   /* CONTEXT_ALL */
@@ -5885,7 +5886,7 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
     if (!file || file == INVALID_HANDLE_VALUE) return fail(ERROR_INVALID_HANDLE_);
     DWORD hpid = api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetProcessId")(process);
     if (!hpid || hpid != pid) return fail(hpid ? ERROR_INVALID_PARAMETER_ : ERROR_INVALID_HANDLE_);   /* the handle and the id name one process */
-    bool remote = pid != (DWORD)getpid();
+    bool remote = tt_linux_id(pid) != getpid();
     if (remote) {
         extern int tt_process_is_32bit(HANDLE h);
         if (tt_process_is_32bit(process) != (TT_64 ? 0 : 1)) return fail(ERROR_NOT_SUPPORTED_);   /* the other architecture */
@@ -5946,7 +5947,7 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
         std::vector<DWORD> ids;
         if (snap != INVALID_HANDLE_VALUE) {
             for (BOOL ok = api<t32_t>("kernel32", "Thread32First")(snap, &te); ok; ok = api<t32_t>("kernel32", "Thread32Next")(snap, &te))
-                if (te.th32OwnerProcessID == (DWORD)getpid()) ids.push_back(te.th32ThreadID);
+                if (te.th32OwnerProcessID == tt_win_id(getpid())) ids.push_back(te.th32ThreadID);
             tt_handle_close(snap);
         }
         if (std::find(ids.begin(), ids.end(), self_tid) == ids.end()) ids.push_back(self_tid);
@@ -6354,7 +6355,7 @@ static WINAPI BOOL tt_DbgHelpCreateUserDumpW(const WCHAR *file_name, void *cb, v
     if (!create_file || !close_handle) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
     HANDLE hf = create_file(wpath.c_str(), 0x40000000u /* GENERIC_WRITE */, 0, nullptr, 2 /* CREATE_ALWAYS */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
     if (!hf || hf == (HANDLE)(LONG_PTR)-1) return FALSE;
-    BOOL ok = tt_MiniDumpWriteDump((HANDLE)(LONG_PTR)-1, (DWORD)getpid(), hf, 0 /* MiniDumpNormal */, nullptr, nullptr, nullptr);
+    BOOL ok = tt_MiniDumpWriteDump((HANDLE)(LONG_PTR)-1, tt_win_id(getpid()), hf, 0 /* MiniDumpNormal */, nullptr, nullptr, nullptr);
     close_handle(hf);
     return ok;
 }

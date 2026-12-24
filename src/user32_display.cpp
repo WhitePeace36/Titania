@@ -3,6 +3,7 @@
 #include "monitor_list.h"
 #include "util/display_guid.h"
 #include "util/guest_probe.h"
+#include "util/win_id.h"
 #include "nls.h"
 #include <limits.h>
 extern int tt_mouse_buttons_swapped;
@@ -1478,7 +1479,7 @@ static bool own_process(HANDLE p, bool *valid)
     DWORD pid = gpi ? gpi(p) : 0;
     tt_set_last_error(err);
     if (!pid) { *valid = false; return false; }
-    return pid == tt_self_pid();
+    return pid == tt_win_id(tt_self_pid());
 }
 static WINAPI BOOL tt_GetProcessDpiAwarenessInternal(HANDLE p, int *awareness)
 {

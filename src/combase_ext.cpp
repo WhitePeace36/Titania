@@ -14,6 +14,7 @@
  */
 #include "titania.h"
 #include "util/com_alloc.h"
+#include "util/win_id.h"
 #include "winrt.h"
 #include "com.h"
 #include "orpc.h"
@@ -192,7 +193,7 @@ static WINAPI HRESULT tt_CoDecodeProxy(DWORD client_pid, uint64_t proxy_addr, Se
     uint64_t oid = 0;
     if (!orpc::is_proxy(u, &pid, &oid)) return (HRESULT)0x80010113u /* RPC_E_INVALID_IPID */;
     memset(info, 0, sizeof *info);
-    info->dwServerPid = pid;
+    info->dwServerPid = tt_win_id(pid);
     info->dwServerTid = 0;
     info->ui64ServerAddress = oid;
     return S_OK;
