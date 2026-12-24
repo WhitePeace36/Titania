@@ -93,7 +93,11 @@ no line. So a frame of 30 ms has about 15 samples: believe only what several hit
   call that Titania repeats for a driver is `tt_sud_host_entry`. A stripped `titania` has addresses instead of names.
   `Titania's kernel32.dll`: the stubs in the images of its own DLLs.
 - `lib...so`: the driver or another library of the host. `code in no module`: made at run time, by the program (a protector, a
-  script engine) or by Titania.
+  script engine) or by Titania. One more line then says where that is: `code in no module: 97 % of it in one place (0x1faa8230404), in an
+  exception at 14 of 19 looks; private memory 0x1faa8230000, 64 KB, protection 0x40: 100 % (+0x400 97 %, +0x0 3 %)`; all shares are of
+  these samples. `One place` is 64 bytes: nearly all of it there means a loop that waits for something. `In an exception`: a look, every
+  5 ms, found the thread between the start of an exception's handlers and their end (whatever it did there; left out when no look did). Then the
+  three allocations with the most samples: base, size, the protection of those pages as `VirtualQuery` has it, and three blocks of 512 bytes.
 - `kernel`: in system calls and page faults: what is left when the samples outside the kernel are taken off (`kernel, or not
   sampled`: the kernel has left some out).
 - `SleepEx(0)`: how often it called `Sleep(0)` or `SleepEx(0)`: thousands mean that it waited for something by asking again and
@@ -111,6 +115,10 @@ wait through `libc.so`. The others are the return addresses found on the stack, 
 to Titania (`...`: there were more): `perhaps`, because what calls that are over have left there looks the same. The one
 that is waited for is most often the first `perhaps`, but believe it only when several hitches name it. A
 `libVkLayer_...` or overlay library before the driver means a layer.
+
+`usual frame: 16.7 ms, usually 16.6 ms (...)` instead of `frame hitch:` is one frame of each 10 s that was not late, with the same lines (`into the
+usual frame of`), looked at from its first ms or two on: what holds a program that is slow all the time. It is within 1.5 times the usual length;
+under about 5 ms it has too few samples to say where a thread was. `calls:` has its exceptions.
 
 Ten lines per swapchain and 10 s, a frame of 100 ms or longer than all before it in those 10 s always; the summary (`frames: ...
 hitches: ...`) counts all of them. It also has the length that 5 % and 95 % of the frames stay below, and `changes`:

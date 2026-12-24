@@ -31,6 +31,8 @@
  *   shown     vkWaitForPresentKHR for a frame that is never presented, 100 ms
  *   two       as log, with two swapchains in one vkQueuePresentKHR
  *   later     17 frames of 4 ms, then thirteen hitches: 160 ms, nine of 40 ms (that is ten), 110, 40, 110 ms: only the 40 ms one has no line
+ *   made      "MadeCode" computes for 60 ms in code that it has written into memory of VirtualAlloc; in a later frame an exception handler does
+ *   usual     every frame computes for 20 ms and raises 5 exceptions: none is late (TITANIA_FRAME_TEST=usual: one is written every 100 ms, not 10 s)
  *   gl        Sleep(100) between two SwapBuffers
  *   glwait    a SwapBuffers that waits for eight frames of the compositor
  *   d3dbusy, d3dsleep, d3dfaults   Direct3D 11 (DXVK presents on a thread of its own): this thread computes for 150 ms,
@@ -312,6 +314,37 @@ static DWORD WINAPI toucher(void *unused)
     Sleep(INFINITE);
     return 0;
 }
+static void (*made)(int);
+static LONG CALLBACK compute_in_handler(EXCEPTION_POINTERS *e)
+{
+    if (e->ExceptionRecord->ExceptionCode != 0xE0001441) return EXCEPTION_CONTINUE_SEARCH;
+    for (double t = cpu_ms(); cpu_ms() - t < 60;) made(200000);
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+static DWORD WINAPI made_code(void *unused)
+{
+#ifdef _WIN64
+    static const unsigned char code[] = { 0x89, 0xC8, 0xFF, 0xC8, 0x75, 0xFC, 0xC3 };         /* mov eax, ecx; again: dec eax; jnz again; ret */
+#else
+    static const unsigned char code[] = { 0x8B, 0x44, 0x24, 0x04, 0x48, 0x75, 0xFD, 0xC3 };   /* mov eax, [esp + 4]; the same */
+#endif
+    (void)unused;
+    named(L"MadeCode");
+    char *p = VirtualAlloc(NULL, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    if (!p) DIE("VirtualAlloc");
+    memcpy(p + 0x400, code, sizeof code);
+    made = (void (*)(int))(void *)(p + 0x400);
+    printf("MADE 0x%llx\n", (unsigned long long)(uintptr_t)p);
+    AddVectoredExceptionHandler(1, compute_in_handler);
+    WaitForSingleObject(go[0], INFINITE);
+    for (double t = cpu_ms(); cpu_ms() - t < 60;) made(200000);
+    ReleaseSemaphore(fed, 1, NULL);
+    WaitForSingleObject(go[0], INFINITE);
+    RaiseException(0xE0001441, 0, 0, NULL);
+    ReleaseSemaphore(fed, 1, NULL);
+    Sleep(INFINITE);
+    return 0;
+}
 static DWORD WINAPI sleeper(void *unused) { (void)unused; Sleep(INFINITE); return 0; }
 static DWORD WINAPI last_thread(void *unused)
 {
@@ -553,7 +586,9 @@ static int frames_on_a_device(const char *mode, bool other)
     }
     const bool touch = !strcmp(mode, "touch"), many = !strcmp(mode, "many");
     if (many) linux_name("PresentingName\xc3\xa4");   /* (16 bytes, it keeps 15) */
-    if (touch || many) {
+    const bool makes = !strcmp(mode, "made"), usual = !strcmp(mode, "usual");
+    if (usual) AddVectoredExceptionHandler(1, go_on);
+    if (touch || many || makes) {
         fed = CreateSemaphoreW(NULL, 0, 1, NULL);
         go[0] = CreateEventW(NULL, FALSE, FALSE, NULL);
         for (int i = 0; many && i < 520; i++) {
@@ -561,7 +596,7 @@ static int frames_on_a_device(const char *mode, bool other)
             if (!t) DIE("thread %d", i);
             CloseHandle(t);
         }
-        CloseHandle(CreateThread(NULL, 0, touch ? toucher : last_thread, NULL, 0, NULL));
+        CloseHandle(CreateThread(NULL, 0, touch ? toucher : makes ? made_code : last_thread, NULL, 0, NULL));
     }
     for (int f = 0; f < (other ? 6 : FRAMES); f++) {
         if (other) {
@@ -576,13 +611,14 @@ static int frames_on_a_device(const char *mode, bool other)
         else if (where && f >= WARM && f < WARM + 3) {
             if (!SetEvent(go[f - WARM]) || WaitForSingleObject(fed, 60000) != WAIT_OBJECT_0) DIE("the worker");
         }
-        else if ((touch && (f == WARM || f == WARM + 3)) || (many && f == WARM)) {
+        else if (((touch || makes) && (f == WARM || f == WARM + 3)) || (many && f == WARM)) {
             if (touch) touch_pages(8000);
             if (!SetEvent(go[0]) || WaitForSingleObject(fed, INFINITE) != WAIT_OBJECT_0) DIE("the thread");
         }
         else if (many && f == WARM + 3) { if (WaitForSingleObject(go[0], 100) != WAIT_TIMEOUT) DIE("the event"); }
         else if (!strcmp(mode, "uneven")) Sleep(f % 2 ? 9 : 4);
-        else if (fed && !idle && !where && !touch && !many) {
+        else if (usual) { for (double t = cpu_ms(); cpu_ms() - t < 20;) for (int i = 0; i < 200000; i++) sink += (unsigned)i; for (int i = 0; i < 5; i++) RaiseException(0xE0001440, 0, 0, NULL); }
+        else if (fed && !idle && !where && !touch && !many && !makes) {
             if (WaitForSingleObject(fed, 20000) != WAIT_OBJECT_0) DIE("the feeder");
             if (f == WARM + 3) Sleep(25);   /* (both threads wait again before the frame ends: that must not hide the long wait) */
         }
@@ -592,7 +628,7 @@ static int frames_on_a_device(const char *mode, bool other)
             if (r != VK_TIMEOUT) DIE("vkWaitForPresentKHR -> %d", (int)r);
         }
         else if (!strcmp(mode, "later")) Sleep(f < 17 ? 4 : f == 17 ? 160 : f == 27 || f == 29 ? 110 : 40);
-        else if (f == WARM && !waits_in_present && !where && strcmp(mode, "own") && !touch && !many) long_frame(mode, dev);
+        else if (f == WARM && !waits_in_present && !where && strcmp(mode, "own") && !touch && !many && !makes) long_frame(mode, dev);
         else Sleep(12);
         uint32_t index[2];
         VkSwapchainKHR sc[2];
