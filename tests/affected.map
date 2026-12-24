@@ -11658,3 +11658,4 @@ src/user32_msg.cpp            ^test_sec8_tokens_1440 objects\b
 src/advapi32_ext.cpp          ^test_sec8_tokens_1440 tokens\b
 src/kernelbase_p3_ext.cpp     ^test_sec8_tokens_1440 tokens\b
 tests/test_sec8_tokens_1440.c ^test_sec8_tokens_1440\b
+src/wayland_internal.h         ^test_dwm_glass_1440\b

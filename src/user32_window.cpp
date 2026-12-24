@@ -21,7 +21,7 @@ void tt_wl_sync_gl_children(struct tt_wl_window *ww);
 void tt_timers_window_destroyed(tt_thread *th, HWND h);
 void tt_dinput_foreground_lost(void);   /* dinput.cpp */
 extern "C" void tt_shell_window_destroyed(HWND h);
-extern "C" { void tt_clip_window_destroyed(HWND h); }
+extern "C" { void tt_clip_window_destroyed(HWND h); void tt_window_glass_destroyed(HWND h); }
 extern "C" void tt_user32_focus_window_destroyed(HWND h);
 extern "C" void tt_user32_purge_window_msgs(tt_thread *t, HWND h);
 uint32_t tt_user32::win_live_count = 0;
@@ -1806,6 +1806,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
         if (ref.q != &dead_queue) paint_dirty_set(ref.q, w, false);
     }
     pthread_mutex_unlock(&upd_lock);
+    tt_window_glass_destroyed(h);
     { tt_scroll_forget(h); }   /* a later window with this handle starts without scroll state */
     placement_forget(h);
     tt_menu_window_destroyed(h, tt_is_child(w) ? NULL : w->menu);   /* a window takes its menu with it */

@@ -7,6 +7,7 @@
 #include "kbdlayout.h"
 #include <wctype.h>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace tt_user32 { bool xproc_print_window(HWND h, HDC dc, UINT flags); std::vector<tt_window *> visible_children(tt_window *w); }
@@ -239,7 +240,7 @@ static WINAPI BOOL tt_GetKeyboardLayoutNameA(LPSTR buf)
 #define ULW_EX_NORESIZE_ 8
 /* Bits of tt_window::ulw_flags above the ULW_* flags */
 enum : uint8_t { ULW_F_DRAWN = 0x10 /* UpdateLayeredWindow has drawn */, W_F_LATE = 0x20 /* WS_EX_LAYERED came after creation */,
-                 W_F_FRAME = 0x08 /* its frame is not plain white */, W_F_SHEET = 0x40 /* DwmExtendFrameIntoClientArea(-1) */,
+                 W_F_SHEET = 0x40 /* DwmExtendFrameIntoClientArea non-zero margins */,
                  W_F_BLUR = 0x80 /* DwmEnableBlurBehindWindow; both: gdi_region.cpp collect_surface_locked knows them too */ };
 /* Which windows have a bitmap to draw into, and whether the screen shows it: as recorded on Windows 11 26100 (sweep121,
  * rows q1440.top.* and q1440.child.aware.*). A top-level and a layered window have one of their own, other children use
@@ -335,37 +336,118 @@ void tt_layered_sync_input_region(tt_window *w)
     tt_wl_set_input_region(wl, has ? &in : nullptr);
     if (has) pixman_region32_fini(&in);
 }
-/* Does the alpha of a window's pixels count? 0: no, it is opaque; 1: yes, what is behind the window shows; 2: yes, over the
- * white frame, the window stays opaque.
- * Recorded (Windows 11 26100, sweep180, rows q1440.glass.*, GDI content): 1 after blur behind the whole window or an empty
- * region, with and without a frame; 1 after the margins -1 (all four) without a frame; 2 after them with the normal frame.
- * Documented by Microsoft: one negative margin does the same (the sample MARGINS {-1}); with blur the alpha of the window
- * counts (whatever its frame is), also outside a region that is a part of it.
- * Inferred: 2 while the window is inactive; 1 for a window nothing was drawn on, and for blur and margins without a frame.
- * Everything else is not recorded and stays as it was, opaque: layered windows, frames that WM_NCCALCSIZE took away or cut
- * (borderless launchers; bug DGR-1: they were all white), partial, dark and coloured ones, blur and margins with a frame. */
-int tt_window_glass(const tt_window *w)
+/* Per-window DWM glass margins and frame attributes (Windows 11 26100, run 30 sweep467, rows q1440.{margins,frames,layered}.*):
+ *   0: opaque; 1: see-through (what is behind shows, premultiplied); 2: composited over frame_rgb (surface stays opaque).
+ *   - Blur behind (any region/frame, also together with ExtendFrame): always 1 (behind).
+ *   - Non-zero margins (negative = whole client area; positive/one-sided = edges only, interior added to c_solid):
+ *     backdrop 2/3/4 -> 2 (F3F3F3/D3D3D3/E8E8E8, even on frameless popups); else WS_THICKFRAME or WS_CAPTION (regardless of
+ *     WM_NCCALCSIZE), overridden by DWMWA_NCRENDERING_POLICY -> 2 (caption colour, dark mode black, or white); else 1 (behind).
+ *   - Layered top-level: LWA_ALPHA works with glass; LWA_COLORKEY ignores pixel alpha (key reveals frame_rgb when 2, else behind);
+ *     UpdateLayeredWindow (lw_state == 2) uses its own ULW_ALPHA / ULW_COLORKEY. Non-client areas (scrollbars) stay in c_solid. */
+struct dwm_glass_state {
+    int32_t m[4] = {};        /* MARGINS: left, right, top, bottom */
+    uint32_t caption_rgb = 0; /* 0x00RRGGBB when has_caption_rgb */
+    uint8_t ncrp = 0;         /* DWMWA_NCRENDERING_POLICY: 0 style, 1 disabled, 2 enabled */
+    uint8_t backdrop = 0;     /* DWMWA_SYSTEMBACKDROP_TYPE: 0..4 */
+    bool has_caption_rgb = false, dark = false, mica = false;
+    bool operator==(const dwm_glass_state &) const = default;
+};
+static pthread_mutex_t glass_lock = PTHREAD_MUTEX_INITIALIZER;
+__attribute__((constructor)) static void glass_lock_region(void) { tt_mutex_region(&glass_lock); }
+static std::unordered_map<HWND, dwm_glass_state> glass_map;
+static uint32_t glass_map_count;
+extern "C" {
+void tt_window_glass_destroyed(HWND h)
+{
+    if (!__atomic_load_n(&glass_map_count, __ATOMIC_RELAXED)) return;
+    tt::ScopedLock lk(glass_lock);
+    if (glass_map.erase(h)) __atomic_sub_fetch(&glass_map_count, 1u, __ATOMIC_RELAXED);
+}
+}
+int tt_window_glass_info(const tt_window *w, uint32_t *frame_rgb_out)
 {
     uint8_t f = __atomic_load_n(&w->ulw_flags, __ATOMIC_ACQUIRE);
-    if (!(f & (W_F_SHEET | W_F_BLUR)) || tt_is_child(w) || (w->exstyle & WS_EX_LAYERED_)) return 0;
-    if (!(f & W_F_SHEET)) return 1;
-    /* no caption, sizing border or scroll bar, and none that WM_NCCALCSIZE made */
-    if (!(w->style & 0x00F40000u) && !__atomic_load_n(&w->client.left, __ATOMIC_RELAXED) && !__atomic_load_n(&w->client.top, __ATOMIC_RELAXED)) return 1;
-    return (w->style & 0x00C40000u) == 0x00C40000u && tt_window_wants_ssd(w) && !(f & (W_F_BLUR | W_F_FRAME)) ? 2 : 0;
+    if (!(f & (W_F_SHEET | W_F_BLUR)) || tt_is_child(w)) return 0;
+    if ((w->exstyle & WS_EX_LAYERED_) && __atomic_load_n(&w->lw_state, __ATOMIC_ACQUIRE) == 2) return 0;
+    if (f & W_F_BLUR) return 1;
+    dwm_glass_state st;
+    if (__atomic_load_n(&glass_map_count, __ATOMIC_RELAXED)) {
+        tt::ScopedLock lk(glass_lock);
+        if (auto it = glass_map.find(w->hwnd); it != glass_map.end()) st = it->second;
+    }
+    if (st.backdrop >= 2 && st.backdrop <= 4) {
+        static const uint32_t bd_rgb[3] = { 0xF3F3F3u, 0xD3D3D3u, 0xE8E8E8u };
+        if (frame_rgb_out) *frame_rgb_out = bd_rgb[st.backdrop - 2];
+        return 2;
+    }
+    bool style_frame = (w->style & 0x00040000u /* WS_THICKFRAME */) != 0 ||
+                       (w->style & 0x00C00000u /* WS_CAPTION */) == 0x00C00000u;
+    bool has_frame = st.ncrp == 1 ? false : st.ncrp == 2 ? true : style_frame;
+    if (!has_frame) return 1;
+    if (frame_rgb_out) *frame_rgb_out = st.has_caption_rgb ? st.caption_rgb : st.dark ? 0x000000u : st.mica ? 0xF3F3F3u : 0xFFFFFFu;
+    return 2;
 }
+int tt_window_glass(const tt_window *w) { return tt_window_glass_info(w, nullptr); }
 void tt_gdi_window_glass(HWND h, bool see_through);   /* gdi_region.cpp */
 void tt_wl_set_glass(struct tt_wl_window *ww, const pixman_region32_t *solid);   /* wayland_surface.cpp */
-/* what: 0 the colour of the frame, 1 the sheet of glass, 2 blur behind */
-void tt_window_set_glass(tt_window *w, int what, bool on)
+static void glass_apply(tt_window *w)
 {
-    int before = tt_window_glass(w);
-    uint8_t bit = what == 0 ? W_F_FRAME : what == 1 ? W_F_SHEET : W_F_BLUR;
-    uint8_t old = on ? __atomic_fetch_or(&w->ulw_flags, bit, __ATOMIC_ACQ_REL) : __atomic_fetch_and(&w->ulw_flags, (uint8_t)~bit, __ATOMIC_ACQ_REL);
     int now = tt_window_glass(w);
-    if (now == before && (on || !(old & bit))) return;   /* (off: the surface may still have what an older style meant) */
     if (!now) tt_wl_set_glass(__atomic_load_n(&w->wl, __ATOMIC_ACQUIRE), nullptr);
     tt_layered_compose(w);
     tt_gdi_window_glass(w->hwnd, now == 1);
+}
+void tt_window_set_glass_margins(tt_window *w, const int32_t mg[4])
+{
+    bool any = (mg[0] | mg[1] | mg[2] | mg[3]) != 0, changed = false;
+    {
+        tt::ScopedLock lk(glass_lock);
+        auto it = glass_map.find(w->hwnd);
+        if (it == glass_map.end()) {
+            if (!any && !(__atomic_load_n(&w->ulw_flags, __ATOMIC_ACQUIRE) & W_F_SHEET)) return;
+            dwm_glass_state st; memcpy(st.m, mg, 16);
+            glass_map.emplace(w->hwnd, st);
+            __atomic_add_fetch(&glass_map_count, 1u, __ATOMIC_RELAXED);
+            changed = true;
+        } else {
+            if (memcmp(it->second.m, mg, 16) != 0) { memcpy(it->second.m, mg, 16); changed = true; }
+        }
+        uint8_t old = any ? __atomic_fetch_or(&w->ulw_flags, W_F_SHEET, __ATOMIC_ACQ_REL)
+                          : __atomic_fetch_and(&w->ulw_flags, (uint8_t)~W_F_SHEET, __ATOMIC_ACQ_REL);
+        if (!any && (old & W_F_SHEET)) changed = true;
+    }
+    if (changed) glass_apply(w);
+}
+void tt_window_set_glass_blur(tt_window *w, bool on)
+{
+    uint8_t old = on ? __atomic_fetch_or(&w->ulw_flags, W_F_BLUR, __ATOMIC_ACQ_REL)
+                     : __atomic_fetch_and(&w->ulw_flags, (uint8_t)~W_F_BLUR, __ATOMIC_ACQ_REL);
+    if (((old & W_F_BLUR) != 0) != on) glass_apply(w);
+}
+void tt_window_set_glass_attr(tt_window *w, DWORD a, DWORD val)
+{
+    bool changed = false;
+    {
+        tt::ScopedLock lk(glass_lock);
+        auto it = glass_map.find(w->hwnd);
+        dwm_glass_state st = it != glass_map.end() ? it->second : dwm_glass_state{};
+        dwm_glass_state before = st;
+        if (a == 2 /* DWMWA_NCRENDERING_POLICY */ && val <= 2) st.ncrp = (uint8_t)val;
+        else if (a == 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */) st.dark = val != 0;
+        else if (a == 35 /* DWMWA_CAPTION_COLOR */) {
+            if (val == 0xFFFFFFFFu || val == 0xFFFFFFFEu) { st.has_caption_rgb = false; st.caption_rgb = 0; }
+            else { st.has_caption_rgb = true; st.caption_rgb = ((val & 0xFFu) << 16) | (val & 0xFF00u) | ((val >> 16) & 0xFFu); }
+        } else if (a == 38 /* DWMWA_SYSTEMBACKDROP_TYPE */ && val <= 4) st.backdrop = (uint8_t)val;
+        else if (a == 1029 /* DWMWA_MICA_EFFECT */) st.mica = val != 0;
+        if (!(st == before)) {
+            if (it == glass_map.end()) {
+                glass_map.emplace(w->hwnd, st);
+                __atomic_add_fetch(&glass_map_count, 1u, __ATOMIC_RELAXED);
+            } else it->second = st;
+            changed = true;
+        }
+    }
+    if (changed && (__atomic_load_n(&w->ulw_flags, __ATOMIC_ACQUIRE) & (W_F_SHEET | W_F_BLUR))) glass_apply(w);
 }
 int tt_glass_test_off;   /* test hook (user32_msg.cpp TitaniaTestMsg 3) */
 void tt_layered_compose(tt_window *w)
@@ -385,11 +467,40 @@ void tt_layered_compose(tt_window *w)
             if (w->ulw_flags & ULW_COLORKEY_) key = w->ulw_key & 0xFFFFFF;
         }
     }
-    if (w->ulw_flags & (W_F_SHEET | W_F_BLUR)) {
-        pixman_region32_t solid;   /* its layered children are opaque, their alpha means nothing */
+    uint8_t uf = __atomic_load_n(&w->ulw_flags, __ATOMIC_ACQUIRE);
+    if (uf & (W_F_SHEET | W_F_BLUR)) {
+        pixman_region32_t solid;   /* layered children, non-client area (scrollbars), and non-margin interior stay opaque */
         pixman_region32_init(&solid);
         layers_below(w, false, 0, &solid);
-        if (__builtin_expect(tt_glass_test_off, 0)) { tt_glass_test_off = 0; tt_window_set_glass(w, 1, false); }
+        RECT sr; tt_window_surface_rect(w, &sr);
+        int sw = (int)(sr.right - sr.left), sh = (int)(sr.bottom - sr.top);
+        LONG cx, cy; tt_window_client_origin(w, &cx, &cy);
+        RECT cr = tt_rect_load(&w->client);
+        int cw = std::max<int>(0, (int)(cr.right - cr.left)), ch = std::max<int>(0, (int)(cr.bottom - cr.top));
+        int cl = (int)(cx - sr.left), ct = (int)(cy - sr.top);
+        if (sw > 0 && sh > 0 && (cl > 0 || ct > 0 || cl + cw < sw || ct + ch < sh)) {
+            pixman_region32_t nc, cli;
+            pixman_region32_init_rect(&nc, 0, 0, (unsigned)sw, (unsigned)sh);
+            pixman_region32_init_rect(&cli, cl, ct, (unsigned)cw, (unsigned)ch);
+            pixman_region32_subtract(&nc, &nc, &cli);
+            pixman_region32_union(&solid, &solid, &nc);
+            pixman_region32_fini(&nc);
+            pixman_region32_fini(&cli);
+        }
+        if (!(uf & W_F_BLUR) && (uf & W_F_SHEET)) {
+            int32_t m[4] = {};
+            if (__atomic_load_n(&glass_map_count, __ATOMIC_RELAXED)) {
+                tt::ScopedLock lk(glass_lock);
+                if (auto it = glass_map.find(w->hwnd); it != glass_map.end()) memcpy(m, it->second.m, sizeof m);
+            }
+            if ((m[0] | m[1] | m[2] | m[3]) >= 0) {
+                int64_t ix1 = (int64_t)cl + m[0], iy1 = (int64_t)ct + m[2];
+                int64_t ix2 = (int64_t)cl + cw - m[1], iy2 = (int64_t)ct + ch - m[3];
+                if (ix1 < ix2 && iy1 < iy2)
+                    pixman_region32_union_rect(&solid, &solid, (int)ix1, (int)iy1, (unsigned)(ix2 - ix1), (unsigned)(iy2 - iy1));
+            }
+        }
+        if (__builtin_expect(tt_glass_test_off, 0)) { tt_glass_test_off = 0; static const int32_t z[4] = {}; tt_window_set_glass_margins(w, z); }
         tt_wl_set_glass(wl, &solid);
         pixman_region32_fini(&solid);
     }
@@ -498,7 +609,7 @@ static BOOL update_layered(HWND h, POINT *pt, SIZE *sz, HDC src, POINT *spt, DWO
         }
     }
     bool drawn = __atomic_load_n(&w->lw_state, __ATOMIC_ACQUIRE) == 2;
-    __atomic_and_fetch(&w->ulw_flags, (uint8_t)(W_F_LATE | W_F_FRAME | W_F_SHEET | W_F_BLUR | (drawn ? ULW_F_DRAWN : 0)), __ATOMIC_ACQ_REL);
+    __atomic_and_fetch(&w->ulw_flags, (uint8_t)(W_F_LATE | W_F_SHEET | W_F_BLUR | (drawn ? ULW_F_DRAWN : 0)), __ATOMIC_ACQ_REL);
     __atomic_or_fetch(&w->ulw_flags, (uint8_t)(flags & (ULW_COLORKEY_ | ULW_ALPHA_ | ULW_OPAQUE_)), __ATOMIC_RELEASE);
     w->ulw_key = key;
     w->ulw_alpha = (flags & ULW_ALPHA_) && bf ? bf[2] : 255;               /* BLENDFUNCTION.SourceConstantAlpha */

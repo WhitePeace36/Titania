@@ -176,8 +176,15 @@ static uint32_t background_fill(const struct tt_wl_window *ww)
 {
     bool bars = fullscreen_bars(ww);
     if (!bars && (tt_window_is_unredirected_layered(ww->win) || (ww->win && (ww->win->exstyle & 0x00200000u /* WS_EX_NOREDIRECTIONBITMAP */)))) return 0;
-    /* glass that nothing was drawn on shows what is behind it, but for an opaque swapchain that does not fill it */
+    /* glass that nothing was drawn on shows what is behind it (1) or the frame colour (2), except fullscreen bars */
     if (!bars && ww->c_pixel_alpha == 1 && ww->vk_opaque_state != 1) return 0;
+    if (!bars && ww->c_pixel_alpha == 2 && ww->vk_opaque_state != 1) {
+        uint32_t ca = wl.alpha_mgr ? 255u : (uint32_t)ww->c_alpha;
+        uint32_t r = (((ww->c_frame >> 16) & 0xFFu) * ca + 127u) / 255u;
+        uint32_t g = (((ww->c_frame >> 8) & 0xFFu) * ca + 127u) / 255u;
+        uint32_t b = ((ww->c_frame & 0xFFu) * ca + 127u) / 255u;
+        return (ca << 24) | (r << 16) | (g << 8) | b;
+    }
     return (wl.alpha_mgr ? 255u : (uint32_t)ww->c_alpha) << 24;   /* (else apply_alpha_modifier does the constant alpha) */
 }
 static void attach_background_buf(struct tt_wl_window *ww)
@@ -302,7 +309,7 @@ static void apply_alpha_modifier(struct tt_wl_window *ww)
 struct compose_snap {
     bool alpha, c_key_on, c_clip_on;
     uint8_t c_pixel_alpha;
-    uint32_t ca, c_key, gen;
+    uint32_t ca, c_key, c_frame, gen;
     size_t nclip;                         /* the first boxes: c_clip; the others: c_solid */
     std::vector<pixman_box32_t> boxes;
 };
@@ -375,6 +382,7 @@ static void snap_compose_locked(const struct tt_wl_window *ww, compose_snap &s)
     s.ca = ww->c_alpha < 255 && !wl.alpha_mgr ? (uint32_t)ww->c_alpha : 255;
     s.c_key_on = ww->c_key_on;
     s.c_key = ww->c_key;
+    s.c_frame = ww->c_frame;
     s.c_pixel_alpha = ww->c_pixel_alpha;
     s.c_clip_on = ww->c_clip_on;
     s.boxes.clear();
@@ -390,6 +398,14 @@ static void snap_compose_locked(const struct tt_wl_window *ww, compose_snap &s)
         s.boxes.insert(s.boxes.end(), bx, bx + nb);
     }
 }
+static bool in_solid_boxes(const compose_snap &s, int x, int y)
+{
+    for (size_t i = s.nclip; i < s.boxes.size(); i++) {
+        const pixman_box32_t &b = s.boxes[i];
+        if (x >= b.x1 && x < b.x2 && y >= b.y1 && y < b.y2) return true;
+    }
+    return false;
+}
 static void compose_rect_snap(const compose_snap &s, uint32_t *px, int w, int h, int rx1, int ry1, int rx2, int ry2)
 {
     if (!s.alpha) return;
@@ -400,24 +416,37 @@ static void compose_rect_snap(const compose_snap &s, uint32_t *px, int w, int h,
     rx2 = std::max(rx1, std::min(w, rx2));
     ry2 = std::max(ry1, std::min(h, ry2));
     if (rx2 <= rx1 || ry2 <= ry1) return;
-    for (size_t i = s.nclip; i < s.boxes.size(); i++) {
-        const pixman_box32_t &b = s.boxes[i];
-        for (int y = std::max<int>(ry1, b.y1); y < std::min<int>(ry2, b.y2); y++)
-            for (int x = std::max<int>(rx1, b.x1); x < std::min<int>(rx2, b.x2); x++) px[(size_t)y * w + x] |= 0xFF000000u;
+    if (!s.c_key_on) {
+        for (size_t i = s.nclip; i < s.boxes.size(); i++) {
+            const pixman_box32_t &b = s.boxes[i];
+            for (int y = std::max<int>(ry1, b.y1); y < std::min<int>(ry2, b.y2); y++)
+                for (int x = std::max<int>(rx1, b.x1); x < std::min<int>(rx2, b.x2); x++) px[(size_t)y * w + x] |= 0xFF000000u;
+        }
     }
     if (as_is) return;
     int nb = (int)s.nclip;
     const pixman_box32_t *bx = s.boxes.data();
     int bi = 0;
+    uint32_t fr = (s.c_frame >> 16) & 0xFFu, fg = (s.c_frame >> 8) & 0xFFu, fb = s.c_frame & 0xFFu;
     for (int y = ry1; y < ry2; y++) {
         uint32_t *row = px + (size_t)y * w;
         for (int x = rx1; x < rx2; x++) {
             uint32_t p = row[x];
-            if (s.c_key_on && (p & 0xFFFFFF) == s.c_key) { row[x] = 0; continue; }
-            if (!s.c_pixel_alpha) p |= 0xFF000000u;
-            else if (s.c_pixel_alpha == 2) {   /* over the white frame */
-                uint32_t u = 255 - (p >> 24);
-                p = 0xFF000000u | std::min(255u, ((p >> 16) & 0xFF) + u) << 16 | std::min(255u, ((p >> 8) & 0xFF) + u) << 8 | std::min(255u, (p & 0xFF) + u);
+            if (s.c_key_on && (p & 0xFFFFFFu) == s.c_key) {
+                if (s.c_pixel_alpha == 2 && !in_solid_boxes(s, x, y)) p = 0xFF000000u | s.c_frame;
+                else { row[x] = 0; continue; }
+            } else if (!s.c_pixel_alpha || (s.c_key_on && s.c_pixel_alpha == 2)) {
+                p |= 0xFF000000u;
+            } else if (s.c_pixel_alpha == 2) {   /* over the frame colour (white, dark, caption, backdrop) */
+                uint32_t u = 255u - (p >> 24);
+                if (u) {
+                    uint32_t r = std::min(255u, ((p >> 16) & 0xFFu) + (fr * u + 127u) / 255u);
+                    uint32_t g = std::min(255u, ((p >> 8) & 0xFFu) + (fg * u + 127u) / 255u);
+                    uint32_t b = std::min(255u, (p & 0xFFu) + (fb * u + 127u) / 255u);
+                    p = 0xFF000000u | (r << 16) | (g << 8) | b;
+                } else {
+                    p |= 0xFF000000u;
+                }
             }
             if (s.ca < 255) {
                 uint32_t a = (p >> 24) * s.ca, r = ((p >> 16) & 0xFF) * s.ca, g = ((p >> 8) & 0xFF) * s.ca, b = (p & 0xFF) * s.ca;
@@ -792,14 +821,15 @@ void tt_wl_set_alpha(struct tt_wl_window *ww, bool on)
     if (ww->alpha != on) { ww->alpha = ww->composes = on; ww->compose_gen++; }
     tt_wl_unlock();
 }
-extern int tt_window_glass(const tt_window *w);   /* user32_ext.cpp */
-/* Takes over tt_window_glass and the parts that are opaque all the same (buffer pixels). tt_wl_set_compose comes after it. */
+extern int tt_window_glass_info(const tt_window *w, uint32_t *frame_rgb);   /* user32_ext.cpp */
+/* Takes over tt_window_glass_info and the parts that are opaque all the same (buffer pixels). tt_wl_set_compose comes after it. */
 void tt_wl_set_glass(struct tt_wl_window *ww, const pixman_region32_t *solid)
 {
     if (!ww) return;
     tt_wl_lock();
     /* asked under the lock: who switches glass off comes here after it, no older answer is stored over that one (DGR-2) */
-    int glass = ww->win ? tt_window_glass(ww->win) : 0;
+    uint32_t frame_rgb = 0xFFFFFFu;
+    int glass = ww->win ? tt_window_glass_info(ww->win, &frame_rgb) : 0;
     bool on = glass && solid && pixman_region32_not_empty((pixman_region32_t *)solid);
     if (ww->c_solid_on != on || (on && !pixman_region32_equal(&ww->c_solid, (pixman_region32_t *)solid))) {
         if (ww->c_solid_on) pixman_region32_fini(&ww->c_solid);
@@ -807,7 +837,11 @@ void tt_wl_set_glass(struct tt_wl_window *ww, const pixman_region32_t *solid)
         if (on) { pixman_region32_init(&ww->c_solid); pixman_region32_copy(&ww->c_solid, (pixman_region32_t *)solid); }
         ww->compose_gen++;
     }
-    ww->c_glass = (uint8_t)glass;
+    if (ww->c_glass != (uint8_t)glass || (glass == 2 && ww->c_frame != frame_rgb)) {
+        ww->c_glass = (uint8_t)glass;
+        ww->c_frame = frame_rgb;
+        ww->compose_gen++;
+    }
     tt_wl_unlock();
 }
 /* layered windows (SetLayeredWindowAttributes, UpdateLayeredWindow) and window regions: see compose_rect_snap.
@@ -822,7 +856,7 @@ void tt_wl_set_compose(struct tt_wl_window *ww, int const_alpha, uint32_t key, c
     bool new_clip_on = clip != nullptr;
     bool clip_changed = (ww->c_clip_on != new_clip_on) ||
         (new_clip_on && !pixman_region32_equal(&ww->c_clip, (pixman_region32_t *)clip));
-    uint8_t pixels = pixel_alpha ? 1 : ww->c_glass;
+    uint8_t pixels = pixel_alpha ? 1 : (new_key_on && ww->c_glass == 1) ? 0 : ww->c_glass;
     bool new_alpha = pixels == 1 || new_key_on || new_clip_on || (new_ca < 255 && !wl.alpha_mgr);
     bool px_changed = (ww->alpha != new_alpha) || (ww->c_key_on != new_key_on) ||
         (new_key_on && ww->c_key != new_key) || clip_changed || (ww->c_pixel_alpha != pixels) ||
@@ -2143,7 +2177,7 @@ struct tt_wl_window *tt_wl_create_toplevel(tt_window *w)
     ww->cached_title = wire_title(tt_user32_dup_title_utf8(w));
     ww->scale = 0.0;   /* 0: no fractional scale received yet (dpi_scale_locked falls back to monitor scale) */
     ww->gdi_last = -1;
-    ww->c_alpha = 255; ww->amod_sent = UINT32_MAX; ww->input_rects = -1;   /* not layered, no region */
+    ww->c_alpha = 255; ww->c_frame = 0xFFFFFFu; ww->amod_sent = UINT32_MAX; ww->input_rects = -1;   /* not layered, no region */
     for (int i = 0; i < 3; i++) ww->gdi[i].owner = ww;
     RECT sr; tt_window_surface_rect(w, &sr);   /* client area plus menu bar and scroll bars */
     ww->app_w = ww->surf_w = sr.right - sr.left;

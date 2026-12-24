@@ -1637,7 +1637,7 @@ wayland_tests() {  # compositor-label
     fi
     # windows made transparent with DwmExtendFrameIntoClientArea or DwmEnableBlurBehindWindow were black: one after the other over
     # a green window, the program says which colours the compositor's picture must have
-    for dm in "0 2" "3 5" "6 7" "8 9" "10 12" "13 15"; do
+    for dm in "0 2" "3 5" "6 7" "8 9" "10 12" "13 15" "16 18" "19 21"; do
         dn="test_dwm_glass_1440 shots $dm (windows with a sheet of glass, margins of 0 and 1, blur: what is behind them, on screen)"
         [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null && picked "$dn" || continue
         sd=$(mktemp -d); k=${dm% *}; bad=
@@ -1654,6 +1654,8 @@ wayland_tests() {  # compositor-label
         run "$dn" "^ok" sh -c "cat '$sd/res'; grep FAIL '$sd/out'; [ -z '$bad' ] && grep -q 'DWM GLASS OK' '$sd/out' && echo ok || { echo 'FAIL: shots$bad'; exit 1; }"
         rm -rf "$sd"
     done
+    run "test_dwm_glass_1440 rules (Win11 26100 DWM glass margins, frames, attributes, blur, layered, VSCROLL)" "DWM GLASS OK" \
+        env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_dwm_glass_1440.exe rules
     run "test_dwm_glass_1440 opaque (windows that stay opaque: buffers without alpha, opaque regions; WAYLAND_DEBUG)" "GLASS WIRE OK" \
         sh -c "out=\$(WAYLAND_DEBUG=1 TITANIA_STRICT=1 ../titania test_dwm_glass_1440.exe opaque 2>&1); rc=\$?; printf '%s\n' \"\$out\" | awk -f ../../tests/glass_wire.awk || exit 1; exit \$rc"
     # another process's child window in a host window: its pixels on screen (the compositor's screenshot)

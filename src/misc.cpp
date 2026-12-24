@@ -2012,7 +2012,9 @@ static WINAPI LONG tt_DwmGetWindowAttribute(HWND h, DWORD a, void *v, DWORD n)
     else if (a == 14 /* DWMWA_CLOAKED */ && w && w->dwm_cloaked) { DWORD app = 1; memcpy(v, &app, 4); }   /* DWM_CLOAKED_APP */
     return S_OK;
 }
-void tt_window_set_glass(tt_window *w, int what, bool on);   /* user32_ext.cpp */
+void tt_window_set_glass_margins(tt_window *w, const int32_t mg[4]);   /* user32_ext.cpp */
+void tt_window_set_glass_blur(tt_window *w, bool on);
+void tt_window_set_glass_attr(tt_window *w, DWORD a, DWORD val);
 /* Audit 5.5 (was S_OK for anything): an invalid window is E_HANDLE; an attribute that cannot be set (the get-only
  * NCRENDERING_ENABLED 1, CAPTION_BUTTON_BOUNDS 5, EXTENDED_FRAME_BOUNDS 9, CLOAKED 14, VISIBLE_FRAME_BORDER_THICKNESS 37;
  * 0 and unknown ones), a size other than the 4 bytes of every settable one, or no value is E_INVALIDARG, as on Windows.
@@ -2031,20 +2033,19 @@ static WINAPI LONG tt_DwmSetWindowAttribute(HWND h, DWORD a, const void *v, DWOR
     if (!w && !dwm_is_desktop(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return (LONG)0x80070006; }   /* E_HANDLE */
     /* shortcut: the cloak is reported (DWMWA_CLOAKED) but the surface stays drawn; hide it when an app relies on that */
     if (a == 13 /* DWMWA_CLOAK */ && w) w->dwm_cloaked = val != 0;
-    /* a frame that is not the plain white one: DWMWA_USE_IMMERSIVE_DARK_MODE, a caption colour, a backdrop, Mica */
-    if (w && ((a == 20 && val) || (a == 35 && val != ~0u) || (a == 38 && val > 1) || (a == 1029 && val))) tt_window_set_glass(w, 0, true);
+    /* frame/backdrop attributes affecting glass composition: NCRENDERING_POLICY, DARK_MODE, CAPTION_COLOR, BACKDROP, Mica */
+    if (w && (a == 2 || a == 20 || a == 35 || a == 38 || a == 1029)) tt_window_set_glass_attr(w, a, val);
     return S_OK;
 }
 /* An invalid window or NULL margins is E_INVALIDARG (setting ERROR_INVALID_WINDOW_HANDLE on invalid HWND).
- * Any negative margin is the "sheet of glass" (documented; tt_window_glass). Others change nothing on screen: recorded
- * for 0, and games and launchers use 1 for a shadow only */
+ * Any negative margin is the "sheet of glass"; positive/one-sided margins extend glass into those edges only (Win11 26100). */
 static WINAPI LONG tt_DwmExtendFrameIntoClientArea(HWND h, const void *m)
 {
     tt_window *w = tt_window_get(h);
     if (!w && !dwm_is_desktop(h)) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return E_INVALIDARG; }
     if (!m || !tt_mem_readable(m, 16)) return E_INVALIDARG;
     int32_t mg[4]; memcpy(mg, m, sizeof mg);
-    if (w) tt_window_set_glass(w, 1, (mg[0] | mg[1] | mg[2] | mg[3]) < 0);
+    if (w) tt_window_set_glass_margins(w, mg);
     return S_OK;
 }
 /* MMCSS scheduling of the process's DWM client: host Linux thread priorities/scheduling stay as they are (left to the
@@ -2170,7 +2171,7 @@ static WINAPI LONG tt_DwmEnableBlurBehindWindow(HWND h, const void *b)
     tt_window *w = tt_window_get(h);
     if (!w) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return E_INVALIDARG; }
     DWORD bb[2];   /* dwFlags, fEnable (valid with DWM_BB_ENABLE 1) */
-    if (tt_peek_copy(bb, b, sizeof bb) && (bb[0] & 1)) tt_window_set_glass(w, 2, bb[1] != 0);
+    if (tt_peek_copy(bb, b, sizeof bb) && (bb[0] & 1)) tt_window_set_glass_blur(w, bb[1] != 0);
     return S_OK;
 }
 TT_EXPORTS("winmm", winmm,
