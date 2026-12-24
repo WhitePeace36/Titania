@@ -2973,9 +2973,14 @@ char *tt_cmdline_acp(void)
     static std::atomic<char *> c;
     char *r = c.load(std::memory_order_acquire);
     if (r) return r;
-    r = tt_cp_is_utf8(tt_acp) ? tt_cmdline_a : tt_u2a(tt_cmdline_a, -1, tt_acp);
+    char *host = tt_cp_is_utf8(tt_acp) ? tt_cmdline_a : tt_u2a(tt_cmdline_a, -1, tt_acp);
+    if (!host) return NULL;
+    size_t n = strlen(host) + 1;
+    if ((r = (char *)tt_heap_alloc(n, false))) memcpy(r, host, n);   /* the program sees this address: from its heap */
+    if (host != tt_cmdline_a) free(host);
+    if (!r) return tt_cmdline_a;
     char *expected = nullptr;
-    if (!c.compare_exchange_strong(expected, r, std::memory_order_acq_rel)) { if (r != tt_cmdline_a) free(r); r = expected; }
+    if (!c.compare_exchange_strong(expected, r, std::memory_order_acq_rel)) { tt_heap_free(r); r = expected; }
     return r;
 }
 static WINAPI LPSTR tt_GetCommandLineA(void) { return tt_cmdline_acp(); }

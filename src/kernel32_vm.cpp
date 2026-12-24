@@ -95,6 +95,17 @@ static inline void mem_lock_leave(void)
     if (__builtin_expect(mem_warn_kind != 0, 0)) mem_lock_leave_warn();
     else mem_lock_release();
 }
+/* In a long loop: whoever waits for mem_lock gets it now. Bug: let go and taken again at once, it stayed with the loop, which was
+ * faster than the thread it had just woken. 100 us at most: the waiter may have been ended, or get no processor. */
+static void mem_lock_give_turn(void)
+{
+    const bool waited = __atomic_load_n(&mem_lock.__data.__lock, __ATOMIC_RELAXED) > 1;
+    const unsigned left = vm_seq + 1;
+    mem_lock_leave();
+    if (waited)
+        for (const uint64_t end = tt_monotonic_100ns() + 1000; __atomic_load_n(&vm_seq, __ATOMIC_RELAXED) == left && tt_monotonic_100ns() < end; ) __builtin_ia32_pause();
+    mem_lock_enter();
+}
 /* Runs the read-only f over the tables mem_lock guards without taking it (async-signal-safe). A read that races a
  * change may see stale nodes, but nodes live in slabs that are never unmapped (and the walks are bounded), and the
  * result is thrown away. false: the tables were being changed throughout (or f gave up): take mem_lock. */
@@ -2706,6 +2717,14 @@ struct vm_free_node {
 static vm_free_node *vm_free_root;
 static vm_free_node *vm_free_slab_head;
 static uintptr_t vm_start = 0x10000;                       /* where bottom-up placement begins */
+/* The highest address for what is placed without one (tt_vm_place_top): 0x7FFEFFFF in a program that is not large-address-aware,
+ * which keeps pointers in 32 bits. What it asks for by address may lie above 4 GiB, as on Windows. */
+#ifdef __x86_64__
+static uintptr_t vm_place_max = 0x7FFFFFFEFFFFull;
+static constexpr uintptr_t VM_BELOW_2G = 0x7FFEFFFF;
+/* For such a program, left out of the pools: where tt_vm_mmap_user puts TEBs, the PEB and the like, whose owners give them back with munmap */
+static constexpr uintptr_t VM_SMALL_LO = 0x70000000, VM_SMALL_HI = 0x7FFE0000;
+#endif
 uint64_t tt_k32::vm_free_bytes;                             /* atomic: reserved and not allocated */
 bool tt_vm_low;                                            /* pools are in use: program memory lies below 8 TB */
 static inline uintptr_t up64k(uintptr_t v) { return (v + 0xFFFF) & ~(uintptr_t)0xFFFF; }
@@ -2976,6 +2995,7 @@ static bool beyond_limit(const void *addr, size_t size)
     uintptr_t max = tt_max_app_address();
     return (uintptr_t)addr > max || size > max - (uintptr_t)addr + 1;
 }
+uintptr_t tt_vm_place_top(void);
 /* the error for memory there. Win11 26100: STATUS_INVALID_PARAMETER on x64, STATUS_CONFLICTING_ADDRESSES under WoW64,
  * large-address-aware or not */
 DWORD tt_beyond_limit_error(void) { return TT_64 ? ERROR_INVALID_PARAMETER : 487 /* ERROR_INVALID_ADDRESS */; }
@@ -3138,7 +3158,8 @@ static void *vm_map_locked(void *addr, size_t size, int prot, bool top_down, uin
             }
         } else {
             uintptr_t max = tt_max_app_address();
-            if (!hi || hi > max) hi = max;
+            if (!hi) hi = tt_vm_place_top();
+            else if (hi >= max) hi = lo ? max : tt_vm_place_top();
             if (!bounded && !top_down) a = vm_place(span, vm_start, hi, align, false, &fn);   /* below the start only when all above is taken */
             if (!a) a = vm_place(span, lo > 0x10000 ? lo : 0x10000, hi, align, top_down, &fn);
             if (!a) { errno = ENOMEM; return NULL; }
@@ -3399,7 +3420,8 @@ static void *vm_map_try(void *addr, size_t size, int prot, unsigned flags)
     mem_lock_enter();
     void *p = NULL;
 #ifdef __x86_64__
-    if (!addr && (flags & TT_VM_TOP_DOWN) && (flags & (TT_VM_HEADROOM | TT_VM_BUILTIN_GAP)) && (vm_npool || (flags & TT_VM_BUILTIN_GAP))) {
+    if (!addr && (flags & TT_VM_TOP_DOWN) && (flags & (TT_VM_HEADROOM | TT_VM_BUILTIN_GAP)) && (vm_npool || (flags & TT_VM_BUILTIN_GAP)) &&
+        (vm_place_max != VM_BELOW_2G || !vm_image_hi)) {   /* (of a program that is not large-address-aware only ntdll, the first one, lies up there) */
         constexpr size_t HEADROOM = VM_HEADROOM;
         constexpr size_t BUILTIN_GAP = (size_t)1 << 20;
         uintptr_t span = up64k(size);
@@ -3625,8 +3647,9 @@ bool tt_vm_consume_guard_page(uintptr_t addr)
 }
 
 /* a free address for size bytes inside [lo, hi] (not taken: the caller maps there and retries when another
- * thread was faster). 0: none; (uintptr_t)-1: no pools / scan budget exhausted. */
-static uintptr_t vm_find_try(size_t size, uintptr_t lo, uintptr_t hi, size_t align, bool top_down)
+ * thread was faster). 0: none; (uintptr_t)-1: no pools / scan budget exhausted.
+ * pools false: outside them, from the kernel's list. */
+static uintptr_t vm_find_try(size_t size, uintptr_t lo, uintptr_t hi, size_t align, bool top_down, bool pools)
 {
     uintptr_t max = tt_max_app_address();
     uintptr_t alo = lo > 0x10000 ? lo : 0x10000;
@@ -3634,7 +3657,7 @@ static uintptr_t vm_find_try(size_t size, uintptr_t lo, uintptr_t hi, size_t ali
     size_t aalign = align < 0x10000 ? 0x10000 : align;
     size_t span = up64k(size);
     if (!span || span < size || alo > ahi) return 0;
-    if (!vm_npool) {
+    if (!pools) {
         uintptr_t mask = aalign - 1;
         uintptr_t a = (alo + mask) & ~mask;
         if (a < alo) return 0;
@@ -3692,7 +3715,7 @@ uintptr_t tt_vm_find(size_t size, uintptr_t lo, uintptr_t hi, size_t align, bool
 {
     for (int round = 1;; round++) {
         const uint32_t seen = tt_vm_away_seen();
-        uintptr_t a = vm_find_try(size, lo, hi, align, top_down);
+        uintptr_t a = vm_find_try(size, lo, hi, align, top_down, vm_npool);
         if (a || round == 8 || !tt_vm_away_wait(seen)) return a;
     }
 }
@@ -3919,7 +3942,7 @@ static void vm_reset(uint8_t *a, size_t size)
         if ((size_t)(e - cur) > 64 * 4096) e = cur + 64 * 4096;
         if (e > cur && reset_writable(n->r)) madvise(cur, (size_t)(e - cur), MADV_FREE);
         cur = e;
-        if (cur < end) { mem_lock_leave(); mem_lock_enter(); }
+        if (cur < end) mem_lock_give_turn();
     }
 }
 /* MEM_RESET_UNDO: success means every page kept its data. A page counts as kept when it holds a nonzero word that a
@@ -3948,7 +3971,7 @@ static DWORD vm_reset_undo(uint8_t *a, size_t size)
             if (!v || (!__atomic_compare_exchange_n(w, &v, v, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED) && !v)) return 170;
         }
         cur = e;
-        if (cur < end) { mem_lock_leave(); mem_lock_enter(); }
+        if (cur < end) mem_lock_give_turn();
     }
     return 0;
 }
@@ -4144,7 +4167,8 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
     if (res && !(type & MEM_RESERVE)) maybe_shrink_stack_limit((uintptr_t)res, size, type & MEM_COMMIT ? prot : 0);
     /* a given address that is taken: ERROR_INVALID_ADDRESS (STATUS_CONFLICTING_ADDRESSES), as on Windows; callers
      * that place memory themselves (NtAllocateVirtualMemoryEx with limits) tell a lost race from no memory by it */
-    if (!res) *err = (addr && (type & MEM_RESERVE) && errno == EEXIST ? 487 /* ERROR_INVALID_ADDRESS */ : errno == ENOTSUP ? 50 /* ERROR_NOT_SUPPORTED */ : ERROR_NOT_ENOUGH_MEMORY);
+    if (!res) *err = (addr && (type & MEM_RESERVE) && errno == EEXIST ? 487 /* ERROR_INVALID_ADDRESS */ : errno == ENOTSUP ? 50 /* ERROR_NOT_SUPPORTED */ :
+                      addr || size <= tt_vm_place_top() ? ERROR_NOT_ENOUGH_MEMORY : size == tt_vm_place_top() + 1 ? 487 : ERROR_INVALID_PARAMETER);   /* (more than fits below 2 GiB: the first lines' answers, recorded for x64 too) */
     return res;
 }
 bool tt_trace_budget(unsigned *n, const char *what);   /* process.cpp */
@@ -6850,8 +6874,28 @@ bool tt_kuser_reserved;   /* 0x7FFE0000 is ours to map over (kuser.cpp) */
 #ifdef __x86_64__
 uintptr_t tt_max_app_address(void) { return (uintptr_t)0x7FFFFFFEFFFFull; }
 void tt_vm_seal_above_user_limit(void) {}
+uintptr_t tt_vm_place_top(void) { return vm_place_max; }
+/* shortcut: the program sees an address above 2 GiB when these 256 MB are full, and before Linux 6.11 when the next place is taken
+ * (vm_find_try has no list then); give such mappings a place in the pools and a call that frees it if programs get there */
+static __attribute__((noinline, cold)) void *mmap_below_2g(size_t size, int prot, int flags, int fd, off_t off)
+{
+    static uintptr_t next = VM_SMALL_HI;   /* atomic: the last place given; they go down from there */
+    const uintptr_t span = up64k(size), last = __atomic_load_n(&next, __ATOMIC_RELAXED);
+    if (span < size || span > VM_SMALL_HI - VM_SMALL_LO) return MAP_FAILED;
+    uintptr_t at = last - VM_SMALL_LO >= span ? last - span : VM_SMALL_HI - span;
+    for (int tries = 0; tries < 8 && at && at != (uintptr_t)-1; tries++) {
+        void *p = mmap((void *)at, size, prot, flags | MAP_FIXED_NOREPLACE, fd, off);
+        if (p == (void *)at) { __atomic_store_n(&next, at, __ATOMIC_RELAXED); return p; }
+        if (p != MAP_FAILED) munmap(p, size);   /* (a kernel without MAP_FIXED_NOREPLACE) */
+        else if (errno != EEXIST) return MAP_FAILED;
+        at = vm_find_try(span, VM_SMALL_LO, VM_SMALL_HI - 1, 0x10000, true, false);
+    }
+    return MAP_FAILED;
+}
 void *tt_vm_mmap_user(size_t size, int prot, int flags, int fd, off_t off)
 {
+    if (__builtin_expect(vm_place_max == VM_BELOW_2G, 0))
+        if (void *p = mmap_below_2g(size, prot, flags, fd, off); p != MAP_FAILED) return p;
     return mmap(NULL, size, prot, flags, fd, off);
 }
 static bool beyond_user_space(const void *a) { return (uintptr_t)a > tt_max_app_address(); }   /* the host has nothing of the program's up there */
@@ -6875,6 +6919,18 @@ static void drain_high_heap(void)
         for (;; n++) { void *q = malloc(sz); __asm__ volatile("" : "+r"(q)); if (!q) break; if ((uintptr_t)q < VM_HOST_HI) { free(q); break; } }
 }
 static uintptr_t eos_pending_lo, eos_pending_sz;
+/* a 64-bit program's file header flags and DLL characteristics */
+static bool exe_flags(const char *exe, uint16_t *file, uint16_t *dll)
+{
+    int fd = open(exe, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    uint8_t h[0x40]; uint32_t pe = 0; uint8_t nt[24 + 72];
+    bool ok = tt_pread_all(fd, h, sizeof h, 0) && h[0] == 'M' && h[1] == 'Z' && (pe = tt_rd32_le(h + 0x3C), true) &&
+              tt_pread_all(fd, nt, sizeof nt, (uint64_t)pe) && !memcmp(nt, "PE\0\0", 4) && tt_rd16_le(nt + 24) == 0x20B;
+    if (ok) { *file = tt_rd16_le(nt + 4 + 18); *dll = tt_rd16_le(nt + 24 + 70); }
+    close(fd);
+    return ok;
+}
 void tt_address_space_init(const char *exe, char **argv)
 {
     const char *mode = getenv("TITANIA_VM_LAYOUT");
@@ -6914,6 +6970,9 @@ void tt_address_space_init(const char *exe, char **argv)
     close(fd);
     if (r < 0 || n >= sizeof buf - 1) return;
     buf[n] = 0;
+    uint16_t file_flags = 0x20, dll_flags = 0;
+    exe_flags(exe, &file_flags, &dll_flags);
+    const bool below_2g = !(file_flags & 0x20 /* IMAGE_FILE_LARGE_ADDRESS_AWARE */);
     const uintptr_t kuser = 0x7FFE0000, top = tt_max_app_address() + 1;
     /* a pool is whole 64 KiB units; what is cut off at its ends is reserved too (bug while writing this: the
      * kernel put the PEB into such a sliver, above 8 TB) */
@@ -6933,7 +6992,7 @@ void tt_address_space_init(const char *exe, char **argv)
     /* a free range, cut at the layout's borders: pool | KUSER_SHARED_DATA | pool | host | pool | beyond user space */
     auto gap = [&](uintptr_t a, uintptr_t e) {
         const struct { uintptr_t lo, hi; int kind; } part[] = {
-            { min_addr, kuser, 1 }, { kuser, kuser + 0x10000, 2 }, { kuser + 0x10000, VM_HOST_LO, 1 }, { VM_HOST_HI, top, 1 }, { top, ~(uintptr_t)0, 0 } };
+            { min_addr, below_2g ? VM_SMALL_LO : kuser, 1 }, { kuser, kuser + 0x10000, 2 }, { kuser + 0x10000, VM_HOST_LO, 1 }, { VM_HOST_HI, top, 1 }, { top, ~(uintptr_t)0, 0 } };
         for (auto &pt : part) {
             uintptr_t lo = a > pt.lo ? a : pt.lo, hi = e < pt.hi ? e : pt.hi;
             if (lo >= hi) continue;
@@ -7028,23 +7087,26 @@ void tt_address_space_init(const char *exe, char **argv)
         }
     }
     drain_high_heap();
+    if (below_2g) {
+        vm_place_max = VM_BELOW_2G;
+        /* Windows keeps the rest of the 4 GiB as one reserved region that the program can neither use nor free */
+        const uintptr_t lo = VM_BELOW_2G + 1, hi = 0x100000000;
+        vm_free_node *fn = vm_free_at(lo);
+        if (fn && fn->lo <= lo && hi <= fn->hi && vm_cut(fn, lo, hi))
+            region_insert((region){ (uint8_t *)lo, (uint8_t *)lo, hi - lo, 0, MEM_PRIVATE, 0x02, MEM_RESERVE, 4 | REG_F_SECURED });
+        return;   /* (nor is it spread over the address space with /HIGHENTROPYVA: recorded) */
+    }
     /* Where bottom-up placement starts. Windows: low, right above 64 KiB; for an executable linked
      * /HIGHENTROPYVA (IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA) a random 64 KiB boundary with 24 bits of
      * entropy, which puts data at 1 TB and above and leaves the low 4 GiB to images and to allocations that
      * ask for them (zero_bits). TITANIA_ASLR=0: always low, the same addresses in every run. */
     const char *aslr = getenv("TITANIA_ASLR");
     if (aslr && !strcmp(aslr, "0")) return;
-    fd = open(exe, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return;
-    uint8_t h[0x40]; uint32_t pe = 0; uint8_t nt[24 + 72];
-    if (tt_pread_all(fd, h, sizeof h, 0) && h[0] == 'M' && h[1] == 'Z' && (pe = tt_rd32_le(h + 0x3C), true) &&
-        tt_pread_all(fd, nt, sizeof nt, (uint64_t)pe) && !memcmp(nt, "PE\0\0", 4) && tt_rd16_le(nt + 24) == 0x20B &&
-        (tt_rd16_le(nt + 24 + 70) & 0x20)) {
+    if (dll_flags & 0x20) {
         uint32_t rnd = 0;
         if (!tt_getrandom_full(&rnd, sizeof rnd, 0)) rnd = (uint32_t)getpid() * 2654435761u;
         vm_start = (uintptr_t)0x10000000000ull + ((uintptr_t)(rnd & 0xFFFFFF) << 16);
     }
-    close(fd);
 }
 void tt_vm_release_eos_page(void)
 {
@@ -7058,6 +7120,7 @@ void tt_vm_release_eos_page(void)
 void tt_vm_release_eos_page(void) {}
 static uintptr_t user_limit = 0x7FFEFFFFu;
 uintptr_t tt_max_app_address(void) { return user_limit; }
+uintptr_t tt_vm_place_top(void) { return user_limit; }
 /* Core system DLLs (KnownDlls) share fixed bases across all 32-bit processes (both LAA and non-LAA,
  * below 0x7FFE0000 KUSER_SHARED_DATA) so cross-process CreateRemoteThread(ExitThread/LoadLibrary*)
  * resolves identically regardless of fresh-prefix init or host mmap drift. */

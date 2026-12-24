@@ -59,13 +59,17 @@ struct tt_fiber {
     uint32_t magic;
     alignas(16) uint8_t fx[512];  /* FXSAVE area for FIBER_FLAG_FLOAT_SWITCH */
 };
+/* The program sees this address: from its heap, as on Windows (bug: host memory above 2 GiB in a 64-bit program that is not
+ * large-address-aware). 32-bit: host memory lies in reach, and the heap aligns to 8 bytes only. */
 static tt_fiber *fiber_alloc(void)
 {
+    if (TT_64) return (tt_fiber *)tt_heap_alloc(sizeof(tt_fiber), true);
     size_t sz = (sizeof(tt_fiber) + 15u) & ~(size_t)15u;
     tt_fiber *f = (tt_fiber *)aligned_alloc(16, sz);
     if (f) memset(f, 0, sizeof *f);
     return f;
 }
+static void fiber_free(tt_fiber *f) { if (TT_64) tt_heap_free(f); else free(f); }
 static void fiber_init_fx(uint8_t fx[512])
 {
     memset(fx, 0, 512);
@@ -489,11 +493,11 @@ static WINAPI void *tt_ConvertThreadToFiberEx(void *param, DWORD flags)
     f->dealloc = TEB_FIELD(void *, TEB_DeallocationStack);
     f->actctx = tt_actctx_fiber_promote();
     if (!f->actctx) {
-        free(f); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL;
+        fiber_free(f); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL;
     }
     if (!conv_fiber_register(f, tt_current(), (uintptr_t)__builtin_frame_address(0))) {
         tt_actctx_fiber_demote();
-        free(f); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL;
+        fiber_free(f); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL;
     }
     f->runner = tt_current();
     live_fiber_add(f);
@@ -555,7 +559,7 @@ static WINAPI BOOL tt_ConvertFiberToThread(void)
         pthread_mutex_unlock(&conv_fiber_lock);
     }
     tt::kill_magic(f->magic);
-    free(f);
+    fiber_free(f);
     return TRUE;
 }
 static WINAPI BOOL tt_IsThreadAFiber(void)
@@ -574,7 +578,7 @@ static WINAPI void *tt_CreateFiberEx(SIZE_T commit, SIZE_T reserve, DWORD flags,
     if (mem == MAP_FAILED) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     mprotect(mem, TT_FIBER_GUARD, PROT_NONE);                /* opened at its first touch, STATUS_STACK_OVERFLOW (kernel32_vm.cpp) */
     tt_fiber *f = fiber_alloc();
-    if (!f || !(f->actctx = tt_actctx_fiber_new())) { free(f); munmap(mem, size); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    if (!f || !(f->actctx = tt_actctx_fiber_new())) { fiber_free(f); munmap(mem, size); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     f->param = param; f->proc = proc; f->flags = flags; f->magic = FIBER_MAGIC;
     fiber_init_fx(f->fx);
     f->dealloc = f->mem = mem; f->alloc_size = size;
@@ -778,7 +782,7 @@ static WINAPI void tt_DeleteFiber(void *fiber)
     if (unmap_size) tt_pe_stack_gone(unmap_addr, (uint8_t *)unmap_addr + unmap_size);
     else tt_pe_stack_gone(f->stack_limit, f->stack_base);
     if (unmap_size) munmap(unmap_addr, unmap_size);
-    free(f);
+    fiber_free(f);
     if (park) fiber_park_wake(park);
 }
 
