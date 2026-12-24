@@ -740,6 +740,55 @@ s_cls, _ = a.touched_in_text(sample_cpp, [17], set())
 assert 'CLSID_MyTestObj' in s_cls, f'TT_COM_CLASS extraction failed: {s_cls}'
 s_ord, _ = a.touched_in_text('{ "dwmapi", 119, "DwmEnableBlurBehindWindow" },\n', [1], set())
 assert s_ord == {'DwmEnableBlurBehindWindow'}, f'ordinals.inc extraction failed: {s_ord}'
+# regression tests for rev-tier1-tooling findings (#1..#4, #6):
+# 1) semicolon-less macro prefix, nested-paren __attribute__, struct MACRO(...) S
+s_f1 = '''
+TT_IMAGE_PROCS(foo)
+__attribute__((visibility("hidden"), used)) static WINAPI int tt_AttrMacroApi(int x) { return x; }
+struct MY_ALIGN(16) MyBox {
+    WINAPI int tt_BoxMethod(void) { return 1; }
+};
+'''
+syms1, int1 = a.touched_in_text(s_f1, [3], {'AttrMacroApi', 'BoxMethod'})
+assert syms1 == {'AttrMacroApi'} and 'tt_AttrMacroApi' in int1, f'finding #1 attr/macro failed: {syms1} {int1}'
+syms1b, int1b = a.touched_in_text(s_f1, [5], {'AttrMacroApi', 'BoxMethod'})
+assert syms1b == {'BoxMethod'}, f'finding #1 struct macro method failed: {syms1b} {int1b}'
+# 2) >8-line signature and edits on signature lines above '{'
+s_f2 = 'static WINAPI int tt_LongSigApi(\n' + ''.join(f'    int p{k},\n' for k in range(12)) + '    int last)\n{\n    return last;\n}\n'
+syms2a, _ = a.touched_in_text(s_f2, [3], {'LongSigApi'})
+syms2b, _ = a.touched_in_text(s_f2, [16], {'LongSigApi'})
+assert syms2a == {'LongSigApi'} and syms2b == {'LongSigApi'}, f'finding #2 long/header sig failed: {syms2a} {syms2b}'
+# 3) #ifdef ... { #else ... { #endif does not blind subsequent functions
+s_f3 = '''
+static WINAPI int tt_SplitHeader(int a,
+#ifdef _WIN64
+    int b)
+{
+#else
+    long b)
+{
+#endif
+    return a + (int)b;
+}
+static WINAPI int tt_AfterIfdef(void) { return 42; }
+'''
+syms3a, _ = a.touched_in_text(s_f3, [10], {'SplitHeader', 'AfterIfdef'})
+syms3b, _ = a.touched_in_text(s_f3, [12], {'SplitHeader', 'AfterIfdef'})
+assert syms3a == {'SplitHeader'} and syms3b == {'AfterIfdef'}, f'finding #3 ifdef braces failed: {syms3a} {syms3b}'
+# 4) file-scope RHS literals (false/true/nullptr) must not poison 1-hop matching
+s_f4 = '''
+static bool g_special_flag = false;
+static void *g_special_ptr = nullptr;
+static WINAPI int tt_UsesFlag(void) { return g_special_flag ? 1 : 0; }
+static WINAPI int tt_UsesFalseOnly(void) { bool ok = false; void *p = nullptr; return ok || p != nullptr; }
+'''
+syms4a, _ = a.touched_in_text(s_f4, [2], {'UsesFlag', 'UsesFalseOnly'})
+syms4b, _ = a.touched_in_text(s_f4, [3], {'UsesFlag', 'UsesFalseOnly'})
+assert syms4a == {'UsesFlag'} and syms4b == set(), f'finding #4 RHS literal leak: {syms4a} {syms4b}'
+# 6) .inc syscall tables (TT_SYSCALL / TT_SYSCALL_NOSTUB / TT_WIN32U)
+s_inc = 'TT_SYSCALL(0x0006, NtReadFile, 9)\nTT_SYSCALL_NOSTUB(0x005A, NtQuerySystemTime, 1)\nTT_WIN32U(NtBindCompositionSurface, 6)\n'
+syms6, _ = a.touched_in_text(s_inc, [1, 2, 3], set())
+assert syms6 == {'NtReadFile', 'NtQuerySystemTime', 'NtBindCompositionSurface'}, f'finding #6 .inc syscalls failed: {syms6}'
 # direct module test mapping (including suffix match kernel32_vm -> vm)
 assert any(n.startswith('vm (') for n in a.direct_module_tests(idx, 'src/kernel32_vm.cpp'))
 assert any(n.startswith('dcomp (') for n in a.direct_module_tests(idx, 'src/dcomp.cpp'))

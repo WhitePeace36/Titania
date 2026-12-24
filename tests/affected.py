@@ -64,6 +64,11 @@ SMOKE_PATTERNS = (
 )
 _CTL = frozenset(('if', 'for', 'while', 'switch', 'catch', 'do', 'else', 'try', 'return',
                   'sizeof', 'decltype', 'alignas', 'static_assert', 'TT_EXPORTS', 'TT_COM_CLASS'))
+_KW = _CTL | frozenset(('true', 'false', 'nullptr', 'NULL', 'void', 'const', 'volatile', 'static',
+                        'inline', 'extern', 'break', 'continue', 'default', 'struct', 'class',
+                        'enum', 'union', 'typedef', 'using', 'auto', 'bool', 'char', 'short',
+                        'int', 'long', 'float', 'double', 'unsigned', 'signed', 'noexcept'))
+_FN_TRAIL = re.compile(r'^(?:(?:const|volatile|noexcept|override|final|mutable|&|&&)\s*)*(?:->.*)?$')
 CALLS = r'(?:^|[\s;&|(])(run|run_serial|run_dxvk|remote_test)\s+"((?:[^"\\]|\\.)*)"'
 SKIPS = r'(?:^|[\s;&|(])(?:skip|kwin_missing)\s+(?:"((?:[^"\\]|\\.)*)"|(\w+))'
 STOP = re.compile(r'\s*(run|run_serial|run_dxvk|remote_test|par_group|par_flush|par_defer|par_serial_begin|par_serial_end|skip|fi|done|else|elif|esac|if|for|while|#|\}|\w+=)')
@@ -413,56 +418,92 @@ def strip_code(text):
                   lambda m: '\n' * m.group(0).count('\n') or ' ', text, flags=re.S)
 
 
+def _strip_attrs(s):
+    """Strip [[...]], balanced __attribute__((...)) and noexcept(...) from a C++ header."""
+    s = re.sub(r'\[\[[^\]]*\]\]', ' ', s)
+    while True:
+        m = re.search(r'\b(?:__attribute__|noexcept)\s*\(', s)
+        if not m: return s
+        d, i = 0, m.end() - 1
+        while i < len(s):
+            if s[i] == '(': d += 1
+            elif s[i] == ')':
+                d -= 1
+                if d == 0: i += 1; break
+            i += 1
+        s = s[:m.start()] + ' ' + s[i:]
+
+
 def _fn_name_from_hdr(hdr):
-    h = re.sub(r'__attribute__\s*\(\([^)]*\)\)|\[\[[^\]]*\]\]', ' ', hdr)
-    ang = 0
+    h = _strip_attrs(hdr).strip()
+    spans, d, o = [], 0, -1
     for i, ch in enumerate(h):
-        if ch == '<': ang += 1
-        elif ch == '>' and ang > 0: ang -= 1
-        elif ch == '(' and ang == 0:
-            before = h[:i]
-            if '=' in before: return None
-            m = re.search(r'([A-Za-z_]\w*)\s*$', before)
-            if not m or m.group(1) in _CTL: return None
-            return m.group(1)
-    return None
+        if ch == '(':
+            if d == 0: o = i
+            d += 1
+        elif ch == ')' and d > 0:
+            d -= 1
+            if d == 0: spans.append((o, i))
+        elif ch == ':' and d == 0 and spans:
+            if (i == 0 or h[i - 1] != ':') and (i + 1 >= len(h) or h[i + 1] != ':'):
+                h = h[:i].strip()
+                break
+    if not spans: return None
+    o, c = spans[-1]
+    if not _FN_TRAIL.match(h[c + 1:].strip()): return None
+    seg = h[spans[-2][1] + 1:o] if len(spans) >= 2 else h[:o]
+    if '=' in seg: return None
+    m = re.search(r'([A-Za-z_]\w*)\s*$', h[:o])
+    if not m or m.group(1) in _CTL: return None
+    return m.group(1)
 
 
 def cpp_functions(text):
     """Return [(start_line, end_line, name, is_api, stripped_body)] (1-based inclusive) for C/C++ functions."""
     raw_lines = text.split('\n')
     st_lines = strip_code(text).split('\n')
-    stack, fns = [], []
+    stack, pp, fns = [], [], []
     for i, sl in enumerate(st_lines):
+        ls = raw_lines[i].lstrip()
+        if ls.startswith('#'):
+            if re.match(r'#\s*if(?:n?def)?\b', ls): pp.append(list(stack))
+            elif re.match(r'#\s*(?:else|elif)\b', ls) and pp: stack = list(pp[-1])
+            elif re.match(r'#\s*endif\b', ls) and pp: pp.pop()
+            continue
         for j, ch in enumerate(sl):
             if ch == '{':
                 if not any(isinstance(x, tuple) for x in stack):
                     hdr_parts = [sl[:j]]
-                    raw_parts = [raw_lines[i][:j] if j <= len(raw_lines[i]) else raw_lines[i]]
-                    k = i - 1
-                    while k >= 0 and i - k <= 8:
+                    sig_start = i + 1
+                    k, pp_nest, pp_skip = i - 1, 0, False
+                    while k >= 0 and i - k <= 25:
+                        kl = raw_lines[k].lstrip()
+                        if kl.startswith('#'):
+                            if re.match(r'#\s*endif\b', kl): pp_nest += 1
+                            elif re.match(r'#\s*if(?:n?def)?\b', kl):
+                                if pp_nest > 0: pp_nest -= 1
+                                elif pp_skip: pp_skip = False
+                            elif re.match(r'#\s*(?:else|elif)\b', kl) and pp_nest == 0:
+                                pp_skip = True
+                            k -= 1; continue
+                        if pp_skip:
+                            k -= 1; continue
                         prev = st_lines[k]
                         if re.search(r'[;{}]', prev):
                             tail = re.split(r'[;{}]', prev)[-1]
-                            if tail.strip() and not raw_lines[k].lstrip().startswith('#'):
-                                hdr_parts.append(tail); raw_parts.append(raw_lines[k])
+                            if tail.strip():
+                                hdr_parts.append(tail)
+                                sig_start = k + 1
                             break
-                        if not raw_lines[k].lstrip().startswith('#'):
-                            hdr_parts.append(prev); raw_parts.append(raw_lines[k])
+                        if prev.strip():
+                            hdr_parts.append(prev)
+                            sig_start = k + 1
                         k -= 1
                     hdr = ' '.join(reversed(hdr_parts))
-                    raw_hdr = ' '.join(reversed(raw_parts))
-                    if re.search(r'\bextern\s+"C"\s*$', raw_hdr) or re.search(r'\bnamespace\b[^{;=()]*$', hdr):
-                        stack.append('ns')
-                    elif re.search(r'\b(?:struct|class|union|enum)\b[^{;=()]*$', hdr):
-                        stack.append('type')
-                    elif '(' in hdr and ')' in hdr:
-                        name = _fn_name_from_hdr(hdr)
-                        if name:
-                            is_api = bool(re.search(r'\b(?:WINAPI|STDMETHODCALLTYPE)\b', hdr))
-                            stack.append(('fn', name, i + 1, is_api))
-                        else:
-                            stack.append('blk')
+                    name = _fn_name_from_hdr(hdr) if '(' in hdr and ')' in hdr else None
+                    if name:
+                        is_api = bool(re.search(r'\b(?:WINAPI|STDMETHODCALLTYPE)\b', hdr))
+                        stack.append(('fn', name, sig_start, is_api))
                     else:
                         stack.append('blk')
                 else:
@@ -509,6 +550,8 @@ def touched_in_text(text, nums, all_exports):
         if n < 1 or n > len(nc_lines): continue
         l = nc_lines[n - 1]
         for m in re.finditer(r'TT_X\((\w+)\)', l): direct_syms.add(m.group(1))
+        for m in re.finditer(r'TT_SYSCALL(?:_NOSTUB)?\(\s*[^,]+,\s*([A-Za-z_]\w*)|TT_WIN32U\(\s*([A-Za-z_]\w*)', l):
+            direct_syms.add(m.group(1) or m.group(2))
         for m in re.finditer(r'\{\s*"[^"]+"\s*,\s*\d+\s*,\s*"([A-Za-z_]\w*)"', l): direct_syms.add(m.group(1))
         for m in re.finditer(r'\{\s*"([A-Za-z_]\w*)"\s*,', l):
             if m.group(1) in known_exp: direct_syms.add(m.group(1))
@@ -520,7 +563,10 @@ def touched_in_text(text, nums, all_exports):
             m = re.match(r'\s*#\s*define\s+([A-Za-z_]\w*)', l)
             if m: scope_ids.add(m.group(1))
             else:
-                for m in re.finditer(r'\b([A-Za-z_]\w*)\s*(?:=|\[|;)', l): scope_ids.add(m.group(1))
+                lhs = l.split('=', 1)[0]
+                m = re.search(r'\b([A-Za-z_]\w*)\s*(?:\[[^\];]*\]\s*)?(?:;|\s*$)', lhs)
+                if m and m.group(1) not in _KW:
+                    scope_ids.add(m.group(1))
     # 1-hop same-file callers of touched functions or file-scope variables/macros
     targets = {t for t in (hit_fns | scope_ids) if len(t) > 3}
     all_fns = set(hit_fns)
