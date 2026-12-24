@@ -3287,7 +3287,8 @@ int main(void)
     vs = GetFileVersionInfoSizeW(L"kernel32.dll", &vh);
     CHECK(vs > 0);
     vb = malloc(vs);
-    CHECK(GetFileVersionInfoW(L"kernel32.dll", 0, vs, vb) && VerQueryValueW(vb, L"\\", (void **)&ffi, &fl) && HIWORD(ffi->dwFileVersionMS) == 10);
+    CHECK(GetFileVersionInfoW(L"kernel32.dll", 0, vs, vb) && VerQueryValueW(vb, L"\\", (void **)&ffi, &fl) &&
+          ffi->dwFileVersionMS == MAKELONG(2, 6) && ffi->dwProductVersionMS == MAKELONG(0, 10));   /* no manifest: RUN18 CE b6 */
     free(vb);
     {   /* the system32 files of the base DLLs by full path (review 216 L2: answered without reading the 2 MB file), and
          * one of a header page: the same block as by name */
@@ -3310,14 +3311,16 @@ int main(void)
             { L"kernel32.dll", L"Windows NT BASE API Client DLL" }, { L"user32.dll", L"Multi-User Windows USER API Client DLL" },
             { L"gdi32.dll", L"GDI Client DLL" }, { L"ntdll.dll", L"NT Layer DLL" } };
         OSVERSIONINFOW ov = { sizeof ov };
-        GetVersionExW(&ov);
+        LONG (NTAPI *rgv)(OSVERSIONINFOW *) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlGetVersion");
+        CHECK(rgv && !rgv(&ov) && ov.dwMajorVersion == 10);
         for (int i = 0; i < 4; i++) {
             vs = GetFileVersionInfoSizeW(sys[i].file, &vh);
             CHECK(vs > 0);
             vb = calloc(1, vs);
             CHECK(GetFileVersionInfoW(sys[i].file, 0, vs, vb) && VerQueryValueW(vb, L"\\", (void **)&ffi, &fl));
-            CHECK(ffi->dwFileVersionMS == MAKELONG(ov.dwMinorVersion, ov.dwMajorVersion) && HIWORD(ffi->dwFileVersionLS) == ov.dwBuildNumber &&
-                  ffi->dwProductVersionMS == ffi->dwFileVersionMS && ffi->dwProductVersionLS == ffi->dwFileVersionLS && ffi->dwFileType == VFT_DLL);
+            /* (no manifest: the file version's first half is 6.2, everything else the real one: RUN18 CE b6) */
+            CHECK(ffi->dwFileVersionMS == MAKELONG(2, 6) && HIWORD(ffi->dwFileVersionLS) == ov.dwBuildNumber &&
+                  ffi->dwProductVersionMS == MAKELONG(ov.dwMinorVersion, ov.dwMajorVersion) && ffi->dwProductVersionLS == ffi->dwFileVersionLS && ffi->dwFileType == VFT_DLL);
             WCHAR want[64]; swprintf(want, 64, L"%lu.%lu.%lu.%u", (unsigned long)ov.dwMajorVersion, (unsigned long)ov.dwMinorVersion,
                                      (unsigned long)ov.dwBuildNumber, LOWORD(ffi->dwFileVersionLS));
             WCHAR *v = NULL;

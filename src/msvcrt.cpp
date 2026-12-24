@@ -312,6 +312,12 @@ int tt_crt::mb_cur_max_var = 1;   /* __mb_cur_max: the data export older program
 extern "C" void tt_crt_invalid_parameter(void);
 static char *crt_pgmptr; static WCHAR *crt_wpgmptr;
 static unsigned crt_winmajor = TT_WIN_MAJOR, crt_winminor = TT_WIN_MINOR, crt_winver = TT_WIN_MAJOR << 8 | TT_WIN_MINOR, crt_osver = TT_WIN_BUILD, crt_osplatform = 2;
+void tt_crt_told_version(unsigned major, unsigned minor, unsigned build)   /* as GetVersionEx (recorded: crtext.c:1149) */
+{
+    extern unsigned crtdll_basemajor, crtdll_baseminor;   /* crt_legacy.cpp: crtdll's halves of _osver */
+    crt_winmajor = major; crt_winminor = minor; crt_winver = major << 8 | minor; crt_osver = build;
+    crtdll_basemajor = build >> 8; crtdll_baseminor = build & 0xFF;
+}
 static void build_pgmptr(void)
 {
     if (__atomic_load_n(&crt_wpgmptr, __ATOMIC_ACQUIRE)) return;

@@ -359,6 +359,7 @@ static void test_file_and_volume(void)
 }
 
 /* 6. VerifyVersionInfoA + CAL_SRELATIVELONGDATE */
+static BOOL win10_manifest;   /* wave_906_win10.exe */
 static void test_version_and_calendar(void)
 {
     OSVERSIONINFOEXA vi;
@@ -371,6 +372,11 @@ static void test_version_and_calendar(void)
     cond = VerSetConditionMask(cond, VER_MAJORVERSION, VER_GREATER_EQUAL);
     cond = VerSetConditionMask(cond, VER_MINORVERSION, VER_GREATER_EQUAL);
     cond = VerSetConditionMask(cond, VER_SERVICEPACKMAJOR, VER_GREATER_EQUAL);
+    SetLastError(0);
+    if (!win10_manifest)   /* 1150: recorded on Windows 11 26100 for the line below, x86, in this program without a manifest */
+        CHECK(!VerifyVersionInfoA(&vi, VER_MAJORVERSION | VER_MINORVERSION | VER_SERVICEPACKMAJOR, cond) &&
+              GetLastError() == ERROR_OLD_WIN_VERSION, "VerifyVersionInfoA >= 10.0 without a manifest gle=%lu", GetLastError());
+    else
     CHECK(VerifyVersionInfoA(&vi, VER_MAJORVERSION | VER_MINORVERSION | VER_SERVICEPACKMAJOR, cond),
           "VerifyVersionInfoA >= 10.0 SP0 failed gle=%lu", GetLastError());
 
@@ -757,6 +763,12 @@ int main(int argc, char **argv)
         return 9;
     }
 
+    if (argc > 1 && !strcmp(argv[1], "version")) {
+        win10_manifest = TRUE;
+        test_version_and_calendar();
+        printf(g_fail ? "WAVE_906 VERSION FAILED\n" : "WAVE_906 VERSION OK\n");
+        return g_fail != 0;
+    }
     test_sync_flags_before_name();
     test_fls_and_tls0();
     test_format_message();

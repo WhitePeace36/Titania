@@ -29,6 +29,7 @@
 #include "titania.h"
 #include "util/wow64_mirror.h"
 #include "fingerprint.h"
+#include "util/told_version.h"
 #include "util/guid.h"
 #include "util/rwlock.h"
 #include "util/pe_view.h"
@@ -2498,8 +2499,11 @@ static std::vector<COMPAT_ELEM_> manifest_compat_elems(const char *xml, size_t l
     return out;
 }
 
-/* Win11 PEB OS version from main EXE's <compatibility> manifest & PE Major/MinorOperatingSystemVersion.
- * Applied only when the EXE ships a <compatibility> section so manifest-less builds keep native Win11 version. */
+tt_version3 tt_told_version;
+bool tt_peb_version_told;
+/* The version the program is told. No manifest: 6.2.9200, the PEB keeps the real one (recorded, wave_1372 and presentation), but
+ * not for a file made for Windows 8.1 or later by its PE header (Titania's own programs say 10.0). A <compatibility> section:
+ * from it and the header into the PEB. A manifest without one: the real version (what Windows does there is not recorded). */
 void tt_actctx_apply_exe_os_version(WORD pe_major, WORD pe_minor)
 {
     if (!tt_peb) return;
@@ -2507,7 +2511,13 @@ void tt_actctx_apply_exe_os_version(WORD pe_major, WORD pe_minor)
     with_sxs_sets(nullptr, true, [](const sxs_set *, const sxs_set *) { return true; });
     size_t len = 0;
     const char *xml = default_manifest(&len);
-    if (!xml || !len) return;
+    if (!xml || !len) {
+        if (pe_major > 6 || (pe_major == 6 && pe_minor >= 3)) return;
+        tt_told_version = { 6, 2, 9200 };
+        extern void tt_crt_told_version(unsigned major, unsigned minor, unsigned build);   /* msvcrt.cpp */
+        tt_crt_told_version(6, 2, 9200);
+        return;
+    }
     bool has_compat = false;
     std::vector<COMPAT_ELEM_> elems = manifest_compat_elems(xml, len, &has_compat);
     if (!has_compat) return;
@@ -2529,6 +2539,7 @@ void tt_actctx_apply_exe_os_version(WORD pe_major, WORD pe_minor)
         if (pe_major >= 10) { maj = 10; min = 0; bld = *(USHORT *)(tt_peb + PEB_OSBuildNumber); }
         else if (pe_major > 6 || (pe_major == 6 && pe_minor >= 3)) { maj = 6; min = 3; bld = 9600; }
     }
+    tt_peb_version_told = maj != 10;
     *(ULONG *)(tt_peb + PEB_OSMajorVersion) = maj;
     *(ULONG *)(tt_peb + PEB_OSMinorVersion) = min;
     *(USHORT *)(tt_peb + PEB_OSBuildNumber) = bld;

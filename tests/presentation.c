@@ -266,7 +266,8 @@ static void leak(void)
         }
         CHECK(n >= 3 && k32seen);
     }
-    /* version resources: the builtins have one, Windows-like (major 10, Microsoft's company name) */
+    /* version resources: the builtins have one, Windows-like (Microsoft's company name). This program has no manifest: the file
+     * version it is told is 6.2, the product version stays 10.0 (recorded on Windows 11 26100: RUN18 CE b6, RUN16) */
     static const char *const vdlls[] = { "kernel32.dll", "ntdll.dll", "user32.dll", "gdi32.dll", "advapi32.dll", "ws2_32.dll", NULL };
     for (int i = 0; vdlls[i]; i++) {
         char path[MAX_PATH]; GetModuleFileNameA(LoadLibraryA(vdlls[i]), path, MAX_PATH);
@@ -277,7 +278,7 @@ static void leak(void)
         void *vb = malloc(vs); VS_FIXEDFILEINFO *fi = NULL; UINT fl = 0;
         CHECK(GetFileVersionInfoA(path, 0, vs, vb));
         CHECK(VerQueryValueA(vb, "\\", (void **)&fi, &fl) && fi && fl == sizeof *fi);
-        if (fi) CHECK(fi->dwSignature == 0xFEEF04BD && HIWORD(fi->dwFileVersionMS) == 10 && HIWORD(fi->dwProductVersionMS) == 10);
+        if (fi) CHECK(fi->dwSignature == 0xFEEF04BD && fi->dwFileVersionMS == MAKELONG(2, 6) && HIWORD(fi->dwFileVersionLS) == 26100 && fi->dwProductVersionMS == MAKELONG(0, 10));
         struct { WORD lang, cp; } *tr = NULL; UINT tl = 0;
         char *s = NULL; UINT n = 0;
         if (VerQueryValueA(vb, "\\VarFileInfo\\Translation", (void **)&tr, &tl) && tl >= 4) {
@@ -317,13 +318,12 @@ static void version(void)
 #endif
     CHECK(*(ULONG *)(peb + po) == rv.dwMajorVersion && *(ULONG *)(peb + po + 4) == rv.dwMinorVersion);
     CHECK(*(USHORT *)(peb + po + 8) == (USHORT)rv.dwBuildNumber && *(ULONG *)(peb + po + 12) == VER_PLATFORM_WIN32_NT);
-    /* GetVersionEx: the same version (Windows tells a program without a supportedOS manifest 6.2 build 9200; Titania
-     * reports the real one to every program, an open item) */
+    /* GetVersionEx: a program without a manifest is told 6.2.9200 (recorded for these lines on Windows 11 26100) */
     OSVERSIONINFOEXA va = { sizeof va };
-    CHECK(GetVersionExA((OSVERSIONINFOA *)&va) && va.dwMajorVersion == rv.dwMajorVersion && va.dwMinorVersion == rv.dwMinorVersion
-          && va.dwBuildNumber == rv.dwBuildNumber && va.dwPlatformId == 2 && va.wProductType == VER_NT_WORKSTATION && !va.szCSDVersion[0]);
+    CHECK(GetVersionExA((OSVERSIONINFOA *)&va) && va.dwMajorVersion == 6 && va.dwMinorVersion == 2
+          && va.dwBuildNumber == 9200 && va.dwPlatformId == 2 && va.wProductType == VER_NT_WORKSTATION && !va.szCSDVersion[0]);
     OSVERSIONINFOW vw; memset(&vw, 0xcc, sizeof vw); vw.dwOSVersionInfoSize = sizeof vw;
-    CHECK(GetVersionExW(&vw) && vw.dwBuildNumber == rv.dwBuildNumber && !vw.szCSDVersion[0] && vw.dwOSVersionInfoSize == sizeof vw);
+    CHECK(GetVersionExW(&vw) && vw.dwMajorVersion == 6 && vw.dwMinorVersion == 2 && vw.dwBuildNumber == 9200 && !vw.szCSDVersion[0] && vw.dwOSVersionInfoSize == sizeof vw);
     DWORD gv = GetVersion();
     CHECK(LOBYTE(LOWORD(gv)) == va.dwMajorVersion && HIBYTE(LOWORD(gv)) == va.dwMinorVersion && HIWORD(gv) == va.dwBuildNumber);
     /* the registry */

@@ -2660,6 +2660,7 @@ run "wave_904 (Wave 904: Win11 26100 ole32 Wine conformance + Matrix OK->EXC zer
 run "wave_905 (Wave 905: ntdll Wine conformance Win11 26100 parity, Matrix OK->EXC zero-kill, QIT(9) & DelayLoadFailureHook)" "WAVE_905 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_905.exe
 run "wave_907 (Wave 907: urlmon+wininet+winhttp Wine conformance & Win11 26100 Matrix OK->EXC zero-kill)" "WAVE_907 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_907.exe
 run "wave_906 (Wave 906: kernel32+kernelbase Wine conformance & Win11 26100 parity + Matrix OK->EXC zero-kill)" "WAVE_906 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_906.exe
+run "wave_906 version (its VerifyVersionInfo and calendar part in a program with a manifest for Windows 10)" "WAVE_906 VERSION OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_906_win10.exe version
 run "wave_908 (Wave 908: DirectShow quartz+qcap Wine conformance Win11 26100 pass & Matrix OK->EXC zero-kill)" "WAVE_908 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania wave_908.exe
 run "wave_909 (Wave 909: Win11 26100 dinput + ddraw Wine conformance + Matrix OK->EXC zero-kill)" "WAVE_909 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_BUNDLED=0 TITANIA_STRICT=1 ../titania wave_909.exe
 run "wave_913 (Wave 913: Cross-DLL Matrix OK->EXC/TIMEOUT zero-kill & conformance carryovers)" "WAVE_913 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_913.exe
@@ -4628,6 +4629,8 @@ run "test_loaded_modules_1440 trace (a line for NtOpenProcess and each version q
         done
     done
     echo "LOADED MODULES TRACE CHECKED"'
+run "test_told_version_1440 (a program without a manifest is told Windows 6.2.9200 and 6.2 file versions of system DLLs, ntdll and the PEB say 10.0, as recorded on Windows)" "TOLD VERSION OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_told_version_1440.exe
+run "test_told_version_1440 manifest (the same program with a manifest for Windows 10: 10.0.26100)" "TOLD VERSION OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_told_version10_1440.exe 10
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -126,7 +126,8 @@ static void test_wave4_peb_teb(HMODULE ntdll)
         }
     }
 
-    /* #9: GetVersion & GetVersionExA/W read live PEB OS version fields; RtlGetVersion reads real OS */
+    /* #9: RtlGetVersion reads the live PEB OS version fields; GetVersion & GetVersionExA/W tell a program without a manifest
+     * 6.2.9200 and take only the service pack and the platform from the PEB (recorded for these lines on Windows 11 26100) */
     {
         volatile ULONG *maj = (volatile ULONG *)(peb + (sizeof(void *) == 8 ? 0x118 : 0x0A4));
         volatile ULONG *min = (volatile ULONG *)(peb + (sizeof(void *) == 8 ? 0x11C : 0x0A8));
@@ -154,17 +155,17 @@ static void test_wave4_peb_teb(HMODULE ntdll)
 
         *maj = o_maj; *min = o_min; *bld = o_bld; *csd = o_csd; *plat = o_plat;
 
-        CHECK(gv == ((9600u << 16) | (3u << 8) | 6u), "GetVersion live PEB=%#lx", (unsigned long)gv);
-        CHECK(okw && viw.dwMajorVersion == 6 && viw.dwMinorVersion == 3 && viw.dwBuildNumber == 9600 &&
+        CHECK(gv == ((9200u << 16) | (2u << 8) | 6u), "GetVersion live PEB=%#lx", (unsigned long)gv);
+        CHECK(okw && viw.dwMajorVersion == 6 && viw.dwMinorVersion == 2 && viw.dwBuildNumber == 9200 &&
               viw.dwPlatformId == 2 && viw.wServicePackMajor == 2 && viw.wServicePackMinor == 1,
               "GetVersionExW=%d %lu.%lu.%lu sp=%u.%u", okw,
               (unsigned long)viw.dwMajorVersion, (unsigned long)viw.dwMinorVersion, (unsigned long)viw.dwBuildNumber,
               viw.wServicePackMajor, viw.wServicePackMinor);
-        CHECK(oka && via.dwMajorVersion == 6 && via.dwMinorVersion == 3 && via.dwBuildNumber == 9600 &&
+        CHECK(oka && via.dwMajorVersion == 6 && via.dwMinorVersion == 2 && via.dwBuildNumber == 9200 &&
               via.wServicePackMajor == 2 && via.wServicePackMinor == 1,
               "GetVersionExA=%d %lu.%lu.%lu", oka,
               (unsigned long)via.dwMajorVersion, (unsigned long)via.dwMinorVersion, (unsigned long)via.dwBuildNumber);
-        CHECK(rst == 0 && rvi.dwMajorVersion == 10 && rvi.dwBuildNumber >= 26100,
+        CHECK(rst == 0 && rvi.dwMajorVersion == 6 && rvi.dwMinorVersion == 3 && rvi.dwBuildNumber == 9600,
               "RtlGetVersion st=%#lx %lu.%lu.%lu", (unsigned long)rst,
               (unsigned long)rvi.dwMajorVersion, (unsigned long)rvi.dwMinorVersion, (unsigned long)rvi.dwBuildNumber);
     }

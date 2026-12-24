@@ -3,7 +3,7 @@
  *
  * GetFileVersionInfo reads RT_VERSION straight from the PE file on disk. Titania's builtin DLLs
  * have no files: for them a version block is synthesised with the Windows 10 22H2 file version
- * (10.0.19041.x, matching the build GetVersionEx reports), which is what programs that check
+ * (10.0, the version Titania reports), which is what programs that check
  * kernel32.dll's version expect. VerQueryValue walks the VS_VERSIONINFO tree; the ANSI variant
  * converts strings into the spare half of the buffer, as Windows does.
  */
@@ -11,6 +11,7 @@
 #include "nls.h"
 #include "fingerprint.h"
 #include "util/fd_io.h"
+#include "util/told_version.h"
 #include "util/traced.h"
 #include "util/pe_view.h"
 #include "util/str_conv.h"
@@ -25,6 +26,7 @@
 extern bool tt_is_builtin_dll(const char *lname);
 
 bool tt_builtin_image_at(const char *unix_path);   /* builtin_programs.cpp */
+namespace tt_loader { bool in_system_dir(const char *unix_path); }   /* loader.cpp */
 namespace {
 /* ---- reading RT_VERSION from a PE file via pread (headers + resource directory + RT_VERSION block only) */
 bool pread_all(int fd, void *buf, size_t n, uint64_t off)
@@ -257,9 +259,12 @@ std::vector<uint8_t> synth(const std::string &file)
     return o;
 }
 
-/* the version block of a file, or false with the error set */
-bool block_of(LPCWSTR file, std::vector<uint8_t> &out, bool allow_loaded = true)
+/* the version block of a file, or false with the error set; *windows: it is one of Windows' own files */
+bool block_of(LPCWSTR file, std::vector<uint8_t> &out, bool allow_loaded = true, bool *windows = nullptr)
 {
+    bool own;
+    if (!windows) windows = &own;
+    *windows = false;
     if (!file || !*file) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return false; }
     tt::U8 name(file);
     std::string n = name.c_str();
@@ -302,7 +307,13 @@ bool block_of(LPCWSTR file, std::vector<uint8_t> &out, bool allow_loaded = true)
                 ok = true;
             }
             if (fl) fl(hm);
-            if (ok) { tt_set_last_error(0); return true; }
+            if (ok) {
+                char *lu = tt_win_to_unix(n.c_str());
+                *windows = lu && tt_loader::in_system_dir(lu);
+                free(lu);
+                tt_set_last_error(0);
+                return true;
+            }
         }
     }
 #endif
@@ -310,9 +321,10 @@ bool block_of(LPCWSTR file, std::vector<uint8_t> &out, bool allow_loaded = true)
     char *u = tt_win_to_unix(n.c_str());
     /* a builtin's system32 file (review 216 L2: a base DLL's is 2 MB of mostly zeros, read per call): no resources,
      * the synthesised block without reading it */
-    if (u && tt_builtin_image_at(u) && tt_is_builtin_dll(stem.c_str())) { free(u); out = synth(base); tt_set_last_error(0); return true; }
+    if (u && tt_builtin_image_at(u) && tt_is_builtin_dll(stem.c_str())) { free(u); *windows = true; out = synth(base); tt_set_last_error(0); return true; }
     bool have_file = false, no_type = false;
     bool have_res = u && read_version_resource(u, out, &have_file, &no_type);
+    *windows = u && tt_loader::in_system_dir(u);
     free(u);
     if (!have_file && slash == std::string::npos) {   /* a bare name: the module search path */
         typedef DWORD (WINAPI *sp_t)(LPCWSTR, LPCWSTR, LPCWSTR, DWORD, LPWSTR, LPWSTR *);
@@ -320,6 +332,7 @@ bool block_of(LPCWSTR file, std::vector<uint8_t> &out, bool allow_loaded = true)
         if (((sp_t)tt_builtin_lookup("kernel32", "SearchPathW"))(nullptr, file, nullptr, 1024, full, nullptr)) {
             tt::U8 fu(full); char *uu = tt_win_to_unix(fu.c_str());
             have_res = uu && read_version_resource(uu, out, &have_file, &no_type);
+            *windows = uu && tt_loader::in_system_dir(uu);
             free(uu);
         }
     }
@@ -327,7 +340,7 @@ bool block_of(LPCWSTR file, std::vector<uint8_t> &out, bool allow_loaded = true)
     /* a game's amd_ags DLL the builtin stands in for (src/amd_ags.cpp) is the game's file: without a version
      * resource (AGS 4.0.3, 6.0) it has none, as on Windows (bug: it got Titania's synthesised block) */
     bool ags_file = have_file && (stem == "amd_ags_x64" || stem == "amd_ags_x86");
-    if (tt_is_builtin_dll(stem.c_str()) && !ags_file) { out = synth(base); tt_set_last_error(0); return true; }
+    if (tt_is_builtin_dll(stem.c_str()) && !ags_file) { *windows = true; out = synth(base); tt_set_last_error(0); return true; }
     tt_set_last_error(!have_file ? 2 : no_type ? 1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */ : 1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */);
     return false;
 }
@@ -547,7 +560,7 @@ static __attribute__((noinline, cold)) void trace_version(const char *fn, LPCWST
     tt_set_last_error(err);
 }
 static __attribute__((noinline, cold)) void trace_version_size(DWORD r, const void *, LPCWSTR file, DWORD *) { trace_version("GetFileVersionInfoSize", file, r); }
-static __attribute__((noinline, cold)) void trace_version_info(BOOL r, const void *, LPCWSTR file, DWORD, void *) { trace_version("GetFileVersionInfo", file, (DWORD)r); }
+static __attribute__((noinline, cold)) void trace_version_info(BOOL r, const void *, LPCWSTR file, DWORD, void *, const tt_version3 *) { trace_version("GetFileVersionInfo", file, (DWORD)r); }
 static DWORD version_info_size(LPCWSTR file, DWORD *handle)
 {
     if (handle) *handle = 0;
@@ -559,14 +572,31 @@ static DWORD version_info_size(LPCWSTR file, DWORD *handle)
 }
 static WINAPI DWORD tt_GetFileVersionInfoSizeW(LPCWSTR file, DWORD *handle) { return TT_TRACED(version_info_size, trace_version_size, file, handle); }
 static WINAPI DWORD tt_GetFileVersionInfoSizeA(LPCSTR file, DWORD *handle) { tt::A16 w(file); return tt_GetFileVersionInfoSizeW(file ? w.c_str() : nullptr, handle); }
-static BOOL version_info(LPCWSTR file, DWORD n, void *data)
+/* 10.0 as the file version becomes the told one; build, product version and strings stay (RUN18 CE b6, RUN16) */
+static void told_file_version(std::vector<uint8_t> &b, const tt_version3 *told)
+{
+    const uint8_t *val = nullptr;
+    UINT len = 0;
+    bool text = false;
+    if (b.size() < 6 || !query(b.data(), u"\\", &val, &len, &text) || text || !val || len < 16) return;
+    const size_t at = (size_t)(val - b.data()) + 8;   /* dwFileVersionMS */
+    uint32_t ms;
+    if (at + sizeof ms > b.size()) return;
+    memcpy(&ms, &b[at], sizeof ms);
+    if (ms != (TT_WIN_MAJOR << 16 | TT_WIN_MINOR)) return;
+    ms = told->major << 16 | told->minor;
+    memcpy(&b[at], &ms, sizeof ms);
+}
+static BOOL version_info(LPCWSTR file, DWORD n, void *data, const tt_version3 *told)
 {
     if (n < 92 /* sizeof(VERHEAD) */ || !data) {
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
     std::vector<uint8_t> b;
-    if (!block_of(file, b)) return FALSE;
+    bool windows;
+    if (!block_of(file, b, true, &windows)) return FALSE;
+    if (told && windows) told_file_version(b, told);
     memset(data, 0, n);
     size_t raw = version_raw_len(b);
     size_t copied = std::min<size_t>(n, std::min(b.size(), raw));
@@ -584,12 +614,13 @@ static BOOL version_info(LPCWSTR file, DWORD n, void *data)
     memcpy((uint8_t *)data + raw, "FE2X", 4);
     return TRUE;
 }
-static WINAPI BOOL tt_GetFileVersionInfoW(LPCWSTR file, DWORD, DWORD n, void *data) { return TT_TRACED(version_info, trace_version_info, file, n, data); }
-static WINAPI BOOL tt_GetFileVersionInfoA(LPCSTR file, DWORD handle, DWORD n, void *data) { tt::A16 w(file); return tt_GetFileVersionInfoW(file ? w.c_str() : nullptr, handle, n, data); }
+static BOOL info_told(LPCWSTR file, DWORD n, void *data, const tt_version3 *told) { return TT_TRACED(version_info, trace_version_info, file, n, data, told); }
+static WINAPI BOOL tt_GetFileVersionInfoW(LPCWSTR file, DWORD, DWORD n, void *data) { return info_told(file, n, data, tt_version_told_to(__builtin_return_address(0))); }
+static WINAPI BOOL tt_GetFileVersionInfoA(LPCSTR file, DWORD, DWORD n, void *data) { tt::A16 w(file); return info_told(file ? w.c_str() : nullptr, n, data, tt_version_told_to(__builtin_return_address(0))); }
 static WINAPI DWORD tt_GetFileVersionInfoSizeExW(DWORD fl, LPCWSTR f, DWORD *h) { (void)fl; return tt_GetFileVersionInfoSizeW(f, h); }
-static WINAPI BOOL tt_GetFileVersionInfoExW(DWORD fl, LPCWSTR f, DWORD h, DWORD n, void *d) { (void)fl; return tt_GetFileVersionInfoW(f, h, n, d); }
+static WINAPI BOOL tt_GetFileVersionInfoExW(DWORD, LPCWSTR f, DWORD, DWORD n, void *d) { return info_told(f, n, d, tt_version_told_to(__builtin_return_address(0))); }
 static WINAPI DWORD tt_GetFileVersionInfoSizeExA(DWORD fl, LPCSTR f, DWORD *h) { (void)fl; return tt_GetFileVersionInfoSizeA(f, h); }
-static WINAPI BOOL tt_GetFileVersionInfoExA(DWORD fl, LPCSTR f, DWORD h, DWORD n, void *d) { (void)fl; return tt_GetFileVersionInfoA(f, h, n, d); }
+static WINAPI BOOL tt_GetFileVersionInfoExA(DWORD, LPCSTR f, DWORD, DWORD n, void *d) { tt::A16 w(f); return info_told(f ? w.c_str() : nullptr, n, d, tt_version_told_to(__builtin_return_address(0))); }
 /* undocumented (version.dll, kernelbase): GetFileVersionInfo on an open file handle */
 static WINAPI BOOL tt_GetFileVersionInfoByHandle(DWORD flags, HANDLE file, DWORD n, void *data)
 {
@@ -602,7 +633,7 @@ static WINAPI BOOL tt_GetFileVersionInfoByHandle(DWORD flags, HANDLE file, DWORD
     if (!len || len >= 1024) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     const WCHAR *p = path;
     if (len > 4 && p[0] == '\\' && p[1] == '\\' && p[2] == '?' && p[3] == '\\') p += 4;   /* \\?\C:\... */
-    return tt_GetFileVersionInfoW(p, 0, n, data);
+    return info_told(p, n, data, tt_version_told_to(__builtin_return_address(0)));
 }
 static WINAPI BOOL tt_VerQueryValueW(const void *block, LPCWSTR sub, void **out, UINT *len)
 {

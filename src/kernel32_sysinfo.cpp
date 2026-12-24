@@ -4,6 +4,7 @@
 #include "util/clock_sync.h"
 #include "util/endian.h"
 #include "util/secureboot.h"
+#include "util/told_version.h"
 #include "nt_hook_call.h"
 #include "thread_times.h"
 #include <limits.h>
@@ -198,13 +199,12 @@ static BYTE live_product_type(void)
 }
 /* the version into the OSVERSIONINFO(EX) of `sz` bytes (base: the non-Ex size): the Ex part only when there is room
  * for it, nothing past the structure (bug: memset of dwOSVersionInfoSize bytes, whatever the caller put there).
- * GetVersionEx reads live PEB OS version fields (Win11 parity); RtlGetVersion reads the real OS constants. */
-template <class V> static void fill_version(V *v, DWORD sz, DWORD base, bool from_peb)
+ * From the live PEB; told: these three numbers in place of the PEB's (recorded: wave_1372, no manifest and a changed PEB). */
+template <class V> static void fill_version(V *v, DWORD sz, DWORD base, const tt_version3 *told)
 {
     memset(v, 0, sz >= sizeof *v ? sizeof *v : base);
     v->dwOSVersionInfoSize = sz;
-    uint8_t *peb = from_peb ? live_peb() : nullptr;
-    if (peb) {
+    if (uint8_t *peb = live_peb()) {
         v->dwMajorVersion = *(volatile ULONG *)(peb + PEB_OSMajorVersion);
         v->dwMinorVersion = *(volatile ULONG *)(peb + PEB_OSMinorVersion);
         v->dwBuildNumber  = *(volatile USHORT *)(peb + PEB_OSBuildNumber);
@@ -220,6 +220,7 @@ template <class V> static void fill_version(V *v, DWORD sz, DWORD base, bool fro
         v->dwMajorVersion = TT_WIN_MAJOR; v->dwMinorVersion = TT_WIN_MINOR; v->dwBuildNumber = TT_WIN_BUILD; v->dwPlatformId = 2;
         if (sz >= sizeof *v) { v->wSuiteMask = live_suite_mask(); v->wProductType = live_product_type(); }
     }
+    if (told) { v->dwMajorVersion = told->major; v->dwMinorVersion = told->minor; v->dwBuildNumber = told->build; }
 }
 /* GetVersionEx: only the two sizes of the structure, else ERROR_INSUFFICIENT_BUFFER, as Windows */
 static WINAPI BOOL tt_GetVersionExA(OSVERSIONINFOEXA *v)
@@ -230,7 +231,7 @@ static WINAPI BOOL tt_GetVersionExA(OSVERSIONINFOEXA *v)
     DWORD base = offsetof(OSVERSIONINFOEXA, wSP);
     if (sz != base && sz != sizeof *v) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     if (!tt_mem_writable(v, sz)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    fill_version(v, sz, base, true);
+    fill_version(v, sz, base, tt_version_told_to(__builtin_return_address(0)));
     return TRUE;
 }
 static WINAPI BOOL tt_GetVersionExW(OSVERSIONINFOEXW *v)
@@ -241,7 +242,7 @@ static WINAPI BOOL tt_GetVersionExW(OSVERSIONINFOEXW *v)
     DWORD base = offsetof(OSVERSIONINFOEXW, wSP);
     if (sz != base && sz != sizeof *v) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     if (!tt_mem_writable(v, sz)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    fill_version(v, sz, base, true);
+    fill_version(v, sz, base, tt_version_told_to(__builtin_return_address(0)));
     return TRUE;
 }
 /* RtlGetVersion: always succeeds and fills the base structure, whatever the size says (as Wine; programs pass a zeroed
@@ -255,7 +256,8 @@ static WINAPI NTSTATUS tt_RtlGetVersion(OSVERSIONINFOEXW *v)
     DWORD base = offsetof(OSVERSIONINFOEXW, wSP);
     DWORD fill_sz = sz == sizeof *v ? sz : base;
     if (!tt_mem_writable(v, fill_sz)) return (NTSTATUS)0xC0000005;
-    fill_version(v, fill_sz, base, false);
+    static const tt_version3 real = { TT_WIN_MAJOR, TT_WIN_MINOR, TT_WIN_BUILD };
+    fill_version(v, fill_sz, base, tt_peb_version_told ? &real : nullptr);
     v->dwOSVersionInfoSize = sz;
     return 0;
 }
@@ -266,6 +268,7 @@ static WINAPI DWORD tt_GetVersion(void)
     DWORD min = peb ? *(volatile ULONG *)(peb + PEB_OSMinorVersion) : (DWORD)TT_WIN_MINOR;
     DWORD bld = peb ? *(volatile USHORT *)(peb + PEB_OSBuildNumber) : (DWORD)TT_WIN_BUILD;
     DWORD plat = peb ? *(volatile ULONG *)(peb + PEB_OSPlatformId) : 2u;
+    if (const tt_version3 *told = tt_version_told_to(__builtin_return_address(0))) { maj = told->major; min = told->minor; bld = told->build; }
     DWORD r = (bld << 16) | ((min & 0xFFu) << 8) | (maj & 0xFFu);
     if (plat != 2u) r |= 0x80000000u;
     return r;
@@ -289,7 +292,7 @@ static bool ver_cmp(uint64_t have, uint64_t want, int cond)
 }
 /* the comparison: 0 (STATUS_SUCCESS), STATUS_INVALID_PARAMETER (no structure, no types or no conditions) or
  * STATUS_REVISION_MISMATCH */
-static NTSTATUS verify_version(const OSVERSIONINFOEXW_ *v, DWORD types, ULONGLONG mask)
+static NTSTATUS verify_version(const OSVERSIONINFOEXW_ *v, DWORD types, ULONGLONG mask, const tt_version3 *told)
 {
     if (!v || !types || !mask) return (NTSTATUS)0xC000000D;
     if (!tt_mem_readable(v, sizeof *v)) return (NTSTATUS)0xC0000005;
@@ -297,8 +300,8 @@ static NTSTATUS verify_version(const OSVERSIONINFOEXW_ *v, DWORD types, ULONGLON
     memcpy(&lv, v, sizeof lv);
     auto cond = [&](int bit) { return (int)(mask >> (3 * bit) & 7); };
     uint8_t *peb = live_peb();
-    const uint64_t have_major = peb ? *(volatile ULONG *)(peb + PEB_OSMajorVersion) : (uint64_t)TT_WIN_MAJOR;
-    const uint64_t have_minor = peb ? *(volatile ULONG *)(peb + PEB_OSMinorVersion) : (uint64_t)TT_WIN_MINOR;
+    const uint64_t have_major = told ? told->major : peb ? *(volatile ULONG *)(peb + PEB_OSMajorVersion) : (uint64_t)TT_WIN_MAJOR;
+    const uint64_t have_minor = told ? told->minor : peb ? *(volatile ULONG *)(peb + PEB_OSMinorVersion) : (uint64_t)TT_WIN_MINOR;
     const uint64_t have_build = peb ? *(volatile USHORT *)(peb + PEB_OSBuildNumber) : (uint64_t)TT_WIN_BUILD;
     const uint64_t have_platform = peb ? *(volatile ULONG *)(peb + PEB_OSPlatformId) : 2u;
     const USHORT have_csd = peb ? *(volatile USHORT *)(peb + PEB_OSBuildNumber + 2 /* PEB.OSCSDVersion */) : 0u;
@@ -346,7 +349,8 @@ static NTSTATUS verify_version(const OSVERSIONINFOEXW_ *v, DWORD types, ULONGLON
 static WINAPI BOOL tt_VerifyVersionInfoW(OSVERSIONINFOEXW_ *v, DWORD types, ULONGLONG mask)
 {
     if (v && types && !mask) { tt_set_last_error(1150 /* ERROR_OLD_WIN_VERSION */); return FALSE; }
-    NTSTATUS st = verify_version(v, types, mask);
+    /* (the build stays the real one: what Windows compares it with is not recorded) */
+    NTSTATUS st = verify_version(v, types, mask, tt_told_version.major ? &tt_told_version : nullptr);
     if (st) {
         tt_set_last_error(st == (NTSTATUS)0xC0000059 ? 1150 /* ERROR_OLD_WIN_VERSION */
                         : st == (NTSTATUS)0xC0000005 ? ERROR_NOACCESS
@@ -357,7 +361,7 @@ static WINAPI BOOL tt_VerifyVersionInfoW(OSVERSIONINFOEXW_ *v, DWORD types, ULON
 }
 /* RtlVerifyVersionInfo: the same comparison as an NTSTATUS (the .NET Framework's clr.dll and WPF ask it; the missing
  * export returned 0 = success for every version, so a check for a newer Windows passed) */
-static WINAPI NTSTATUS tt_RtlVerifyVersionInfo(OSVERSIONINFOEXW_ *v, DWORD types, ULONGLONG mask) { return verify_version(v, types, mask); }
+static WINAPI NTSTATUS tt_RtlVerifyVersionInfo(OSVERSIONINFOEXW_ *v, DWORD types, ULONGLONG mask) { return verify_version(v, types, mask, nullptr); }
 static WINAPI void tt_RtlGetNtVersionNumbers(DWORD *maj, DWORD *min, DWORD *build) { if (maj) *maj = TT_WIN_MAJOR; if (min) *min = TT_WIN_MINOR; if (build) *build = 0xF0000000 | TT_WIN_BUILD; }
 /* RtlGetDeviceFamilyInfoEnum: the version as four 16-bit parts (10.0.19045.3803: the build and UBR of the registry's
  * CurrentVersion key), the family DEVICEFAMILYINFOENUM_DESKTOP and the device form DEVICEFAMILYDEVICEFORM_UNKNOWN (a PC
