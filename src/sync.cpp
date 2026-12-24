@@ -5752,8 +5752,8 @@ static TT_AI bool spin_for_change(const uint32_t *word, uint32_t v)
 /* 1024 cache-line-aligned buckets per table (separate tables for WaitOnAddress and CONDITION_VARIABLE so
  * they never collide), each holding a doubly-linked list of per-key waiters guarded by a 3-state
  * futex mutex. Wakers have a read-only lockless fast path (b->count == 0 after a seq_cst fence) that
- * never dirties the bucket cache line; single-wake wakes strictly 1 matching waiter (LIFO / spinning-waiter-first
- * from b->tail), and wake-all wakes all pre-existing matching waiters (FIFO from b->head) in bounded
+ * never dirties the bucket cache line; single-wake wakes strictly 1 matching waiter (the oldest, or
+ * one that still spins), and wake-all wakes all pre-existing matching waiters (FIFO from b->head) in bounded
  * batches without disturbing colliding keys. */
 struct addr_bucket;
 struct addr_waiter {
@@ -5764,6 +5764,7 @@ struct addr_waiter {
     void *outer;                /* enclosing wait_q entry (for TerminateThread / SEH unwind) */
     uint32_t woken;             /* private per-waiter flag: 0 = waiting, 1 = woken, 2 = native futex done */
     bool linked;
+    uint16_t passed;            /* single wake-ups that went to a later waiter (bucket lock) */
 };
 static_assert(alignof(addr_waiter) >= 2, "addr_waiter must be at least 2-byte aligned for wait_q tagging");
 struct alignas(64) addr_bucket {
@@ -5886,9 +5887,10 @@ static TT_AI void wake_addr_thread(tt_thread *t)
         ms_futex_wake(&t->wake_seq, 1);
 }
 /* Cold slow paths for WakeByAddressSingle / WakeByAddressAll / Wake*ConditionVariable (entered only
- * when b->count != 0). Single-wake scans LIFO from b->tail, preferring a spinning waiter
- * (!wake_sleeping) within the top 4 matching waiters so hot workers hand off with zero futex syscall
- * while idle workers stay deeply asleep; otherwise wakes the newest matching waiter (cache-hot LIFO).
+ * when b->count != 0). Single-wake takes the waiter that has waited longest, as Windows does (q1440.order.*;
+ * bug: the newest). Only a waiter that still spins (!wake_sleeping, within the newest 4) goes before one that
+ * sleeps, 1000 times at most: hot workers hand off with zero futex syscalls while idle workers stay deeply asleep.
+ * (Strictly by age all workers of a pool take turns and spin: three times the processor time with 8 of them.)
  * Waker unlinks w, decrements b->count under b->lock, pins t via thread_ref_inline(t), and publishes
  * w->woken = 1 BEFORE unlocking b->lock; w is never touched after storing w->woken = 1. */
 TT_COLD_FN static TT_NOSP uintptr_t cold_wake_address_single(uintptr_t bp, uintptr_t ap)
@@ -5897,16 +5899,19 @@ TT_COLD_FN static TT_NOSP uintptr_t cold_wake_address_single(uintptr_t bp, uintp
     const void *addr = (const void *)ap;
     tt_thread *t = NULL;
     ablock(b);
-    addr_waiter *pick = NULL;
-    int seen = 0;
-    for (addr_waiter *w = b->tail; w; w = w->prev) {
-        if (w->addr != addr) continue;
-        if (!pick) pick = w;
-        if (w->thread && !__atomic_load_n(&w->thread->wake_sleeping, __ATOMIC_RELAXED)) {
-            pick = w;
-            break;
+    addr_waiter *pick = b->head;
+    while (pick && pick->addr != addr) pick = pick->next;
+    if (pick && pick->passed < 1000) {
+        int seen = 0;
+        for (addr_waiter *w = b->tail; w != pick; w = w->prev) {
+            if (w->addr != addr) continue;
+            if (w->thread && !__atomic_load_n(&w->thread->wake_sleeping, __ATOMIC_RELAXED)) {
+                pick->passed++;
+                pick = w;
+                break;
+            }
+            if (++seen >= 4) break;
         }
-        if (++seen >= 4) break;
     }
     if (pick) {
         addr_unlink(b, pick);
@@ -6021,6 +6026,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP bool cv_sleep_slow(CONDITION_VAR
     w.outer = me ? me->wait_q : NULL;
     w.woken = 0;
     w.linked = false;
+    w.passed = 0;
 
     ablock(b);
     __atomic_add_fetch(&b->count, 1, __ATOMIC_SEQ_CST);
@@ -6166,6 +6172,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP bool wait_on_address_slow(volati
     w.outer = me ? me->wait_q : NULL;
     w.woken = 0;
     w.linked = false;
+    w.passed = 0;
 
     /* Snapshot *cmp before taking b->lock (tt_nosuspend) so we never dereference cmp under the lock */
     uint64_t cmp_val = 0;

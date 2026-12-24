@@ -10574,3 +10574,7 @@ src/spawn.cpp                  ^test_debug_answers_1440\b
 src/sync.cpp                   ^test_debug_answers_1440\b
 src/remote_thread.h            ^test_debug_answers_1440\b
 tests/test_debug_answers_1440.c ^test_debug_answers_1440\b
+# test_wake_order_1440: which waiter a single wake-up goes to, locks whose waiter is suspended
+src/sync.cpp                   ^test_wake_order_1440\b
+src/process_suspend.cpp        ^test_wake_order_1440\b
+tests/test_wake_order_1440.c   ^test_wake_order_1440\b

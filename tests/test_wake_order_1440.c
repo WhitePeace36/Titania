@@ -1,0 +1,368 @@
+/*
+ * Who gets a lock or a wake-up, as recorded on Windows 11 10.0.26100, x64 = x86 (sweep338, suite q1440fair).
+ *
+ *  - order (YZ-2; q1440.order.*): four threads wait one after another, every single wake-up goes to the one that has waited longest.
+ *    Bug: WakeByAddressSingle and WakeConditionVariable woke the newest one first, the oldest could wait for ever.
+ *  - turns: the oldest gets one of 2000 wake-ups even while another one is quicker every time (Titania passes it over 1000 times at most).
+ *    Bug: it got none.
+ *  - locks (q1440.suspended.SRW.*, critical_section.*) and mutex (q1440.suspended.mutex.released): a thread that waits is suspended and
+ *    the lock is released: others get it. Bug (YZ-1): no reader got in, and the mutex went to the suspended thread.
+ *  - resumed: after ResumeThread the thread gets what became free meanwhile, whatever way it waits.
+ *  - bench WHAT N: for measurements (instructions, system calls, throughput), not part of the test.
+ *
+ * Every step waits for the event itself, 10 s at most; only "still waits" is looked at after a time (100 ms).
+ */
+#include <windows.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static volatile LONG fails;
+#define CHECK(c, ...) do { if (!(c)) { printf("FAIL line %d: %s: ", __LINE__, #c); printf(__VA_ARGS__); printf("\n"); InterlockedIncrement(&fails); } } while (0)
+#define LONG_MS 10000
+static int (WINAPI *queued)(HANDLE);   /* TITANIA_TEST_HOOKS: wait-list entries of a thread */
+
+static SRWLOCK srw;
+static CRITICAL_SECTION cs;
+static CONDITION_VARIABLE cv;
+static HANDLE obj, never;
+
+static HANDLE start(LPTHREAD_START_ROUTINE f, int arg)
+{
+    HANDLE t = CreateThread(NULL, 0, f, (void *)(INT_PTR)arg, 0, NULL);
+    if (!t) { printf("FAIL: CreateThread: error %lu\n", GetLastError()); exit(1); }
+    return t;
+}
+/* a thread in a SRW lock or critical section is in no list the hook knows: said that it goes there now, and Linux says that it sleeps */
+static volatile LONG going;
+static BOOL sleeps(HANDLE t)
+{
+    char path[64], line[128];
+    for (DWORD t0 = GetTickCount(); GetTickCount() - t0 <= LONG_MS; Sleep(1)) {
+        if (!going) continue;
+        snprintf(path, sizeof path, "Z:\\proc\\self\\task\\%lu\\status", GetThreadId(t));
+        FILE *f = fopen(path, "rb");
+        BOOL asleep = FALSE;
+        while (f && !asleep && fgets(line, sizeof line, f)) asleep = !strncmp(line, "State:\tS", 8);
+        if (f) fclose(f);
+        if (asleep) { going = 0; return TRUE; }
+    }
+    return FALSE;
+}
+static BOOL wait_queued(HANDLE t)
+{
+    for (DWORD t0 = GetTickCount(); queued(t) < 1; Sleep(1)) if (GetTickCount() - t0 > LONG_MS) return FALSE;
+    return TRUE;
+}
+
+/* ---- order ---- */
+enum { ADDRESS, CV_SRW, CV_SHARED, CV_CS, SRW, CRITSEC, EVENT, SEMAPHORE, MUTEX, EVENT_MULTIPLE, KINDS };
+static const char *const kind_name[] = { "WakeByAddressSingle", "WakeConditionVariable, SRW", "WakeConditionVariable, SRW shared", "WakeConditionVariable, critical section",
+    "ReleaseSRWLockExclusive", "LeaveCriticalSection", "SetEvent", "ReleaseSemaphore", "ReleaseMutex", "SetEvent, WaitForMultipleObjects" };
+static int kind;
+static volatile LONG word, came;
+static char order[8];
+static void came_back(int me) { order[InterlockedIncrement(&came) - 1] = (char)('1' + me); }
+
+static DWORD WINAPI order_waiter(void *arg)
+{
+    int me = (int)(INT_PTR)arg;
+    LONG zero = 0;
+    HANDLE two[2] = { never, obj };
+    going = 1;
+    switch (kind) {
+    case ADDRESS: WaitOnAddress(&word, &zero, sizeof word, INFINITE); came_back(me); break;
+    case CV_SRW: AcquireSRWLockExclusive(&srw); SleepConditionVariableSRW(&cv, &srw, INFINITE, 0); came_back(me); ReleaseSRWLockExclusive(&srw); break;
+    case CV_SHARED: AcquireSRWLockShared(&srw); SleepConditionVariableSRW(&cv, &srw, INFINITE, CONDITION_VARIABLE_LOCKMODE_SHARED); came_back(me); ReleaseSRWLockShared(&srw); break;
+    case CV_CS: EnterCriticalSection(&cs); SleepConditionVariableCS(&cv, &cs, INFINITE); came_back(me); LeaveCriticalSection(&cs); break;
+    case SRW: AcquireSRWLockExclusive(&srw); came_back(me); ReleaseSRWLockExclusive(&srw); break;
+    case CRITSEC: EnterCriticalSection(&cs); came_back(me); LeaveCriticalSection(&cs); break;
+    case MUTEX: WaitForSingleObject(obj, INFINITE); came_back(me); ReleaseMutex(obj); break;
+    case EVENT_MULTIPLE: WaitForMultipleObjects(2, two, FALSE, INFINITE); came_back(me); break;
+    default: WaitForSingleObject(obj, INFINITE); came_back(me); break;
+    }
+    return 0;
+}
+static void wake_one(void)
+{
+    switch (kind) {
+    case ADDRESS: WakeByAddressSingle((void *)&word); break;
+    case CV_SRW: case CV_SHARED: case CV_CS: WakeConditionVariable(&cv); break;
+    case SEMAPHORE: ReleaseSemaphore(obj, 1, NULL); break;
+    default: SetEvent(obj); break;
+    }
+}
+static void test_order(void)
+{
+    never = CreateEventW(NULL, TRUE, FALSE, NULL);
+    for (kind = 0; kind < KINDS; kind++)
+        for (int round = 0; round < 10; round++) {
+            HANDLE t[4];
+            obj = kind == SEMAPHORE ? CreateSemaphoreW(NULL, 0, 9, NULL) : kind == MUTEX ? CreateMutexW(NULL, TRUE, NULL) : CreateEventW(NULL, FALSE, FALSE, NULL);
+            came = 0;
+            memset(order, 0, sizeof order);
+            if (kind == SRW) AcquireSRWLockExclusive(&srw);
+            if (kind == CRITSEC) EnterCriticalSection(&cs);
+            for (int i = 0; i < 4; i++) {
+                t[i] = start(order_waiter, i);
+                BOOL waits = (kind == SRW || kind == CRITSEC || wait_queued(t[i])) && sleeps(t[i]);
+                CHECK(waits, "%s: thread %d does not wait", kind_name[kind], i + 1);
+            }
+            if (kind == SRW) ReleaseSRWLockExclusive(&srw);
+            else if (kind == CRITSEC) LeaveCriticalSection(&cs);
+            else if (kind == MUTEX) ReleaseMutex(obj);
+            else for (LONG i = 0; i < 4; i++) {
+                CHECK(came == i, "%s: %ld threads came back after %ld wake-ups", kind_name[kind], came, i);
+                wake_one();
+                for (DWORD t0 = GetTickCount(); came <= i && GetTickCount() - t0 < LONG_MS;) Sleep(0);
+            }
+            DWORD r = WaitForMultipleObjects(4, t, TRUE, LONG_MS);
+            if (r >= WAIT_OBJECT_0 + 4) { printf("FAIL: %s: only %ld threads came back\n", kind_name[kind], came); exit(1); }
+            CHECK(!strcmp(order, "1234"), "%s, round %d: %s", kind_name[kind], round + 1, order);
+            for (int i = 0; i < 4; i++) CloseHandle(t[i]);
+            CloseHandle(obj);
+        }
+    CloseHandle(never);
+}
+
+/* ---- turns: one waits, another one comes back again and again and is still awake when the next wake-up comes ---- */
+static volatile LONG over;
+static DWORD WINAPI old_waiter(void *arg)
+{
+    LONG zero = 0;
+    going = 1;
+    if (arg) { AcquireSRWLockExclusive(&srw); SleepConditionVariableSRW(&cv, &srw, INFINITE, 0); ReleaseSRWLockExclusive(&srw); }
+    else WaitOnAddress(&word, &zero, sizeof word, INFINITE);
+    return 0;
+}
+static DWORD WINAPI eager_waiter(void *arg)
+{
+    LONG zero = 0;
+    while (!over) {
+        if (arg) { AcquireSRWLockExclusive(&srw); if (!over) SleepConditionVariableSRW(&cv, &srw, INFINITE, 0); ReleaseSRWLockExclusive(&srw); }
+        else WaitOnAddress(&word, &zero, sizeof word, INFINITE);
+        came++;
+    }
+    return 0;
+}
+static void test_turns(void)
+{
+    for (int with_cv = 0; with_cv < 2; with_cv++) {
+        over = came = 0;
+        HANDLE old = start(old_waiter, with_cv), eager;
+        CHECK(wait_queued(old) && sleeps(old), "the first thread does not wait");
+        eager = start(eager_waiter, with_cv);
+        int wakes = 0;
+        for (; wakes < 2000 && WaitForSingleObject(old, 0) == WAIT_TIMEOUT; wakes++) {
+            LONG n = came;
+            while (queued(eager) < 1) YieldProcessor();
+            if (with_cv) WakeConditionVariable(&cv); else WakeByAddressSingle((void *)&word);
+            while (came == n && WaitForSingleObject(old, 0) == WAIT_TIMEOUT) YieldProcessor();
+        }
+        CHECK(wakes < 2000, "%s: the first of two threads still waits after %d wake-ups", with_cv ? "WakeConditionVariable" : "WakeByAddressSingle", wakes);
+        AcquireSRWLockExclusive(&srw); over = 1; word = 1; ReleaseSRWLockExclusive(&srw);
+        WakeAllConditionVariable(&cv); WakeByAddressAll((void *)&word);
+        HANDLE both[2] = { old, eager };
+        if (WaitForMultipleObjects(2, both, TRUE, LONG_MS) >= WAIT_OBJECT_0 + 2) { printf("FAIL: the threads do not come back\n"); exit(1); }
+        word = 0;
+        CloseHandle(old); CloseHandle(eager);
+    }
+}
+
+/* ---- locks, mutex ---- */
+enum { EXCL, SHARED, SECTION, MUTANT };
+enum { TRY_SHARED, TRY_EXCL, GET_SHARED, GET_EXCL };
+static const char *const op_name[] = { "try shared", "try exclusive", "acquire shared", "acquire exclusive" };
+static void take(int k)
+{
+    if (k == EXCL) AcquireSRWLockExclusive(&srw); else if (k == SHARED) AcquireSRWLockShared(&srw);
+    else if (k == SECTION) EnterCriticalSection(&cs); else WaitForSingleObject(obj, INFINITE);
+}
+static void drop(int k)
+{
+    if (k == EXCL) ReleaseSRWLockExclusive(&srw); else if (k == SHARED) ReleaseSRWLockShared(&srw);
+    else if (k == SECTION) LeaveCriticalSection(&cs); else ReleaseMutex(obj);
+}
+static DWORD WINAPI holder(void *arg) { going = 1; take((int)(INT_PTR)arg); drop((int)(INT_PTR)arg); return 0; }
+static volatile LONG got;   /* 1 yes, -1 no */
+static DWORD WINAPI taker(void *arg)
+{
+    int k = (int)(INT_PTR)arg & 15, op = (int)(INT_PTR)arg >> 4;
+    BOOL ok = TRUE;
+    if (k <= SHARED) k = op == TRY_SHARED || op == GET_SHARED ? SHARED : EXCL;
+    if (op >= GET_SHARED) take(k);
+    else ok = k == EXCL ? TryAcquireSRWLockExclusive(&srw) : k == SHARED ? TryAcquireSRWLockShared(&srw) : k == SECTION ? TryEnterCriticalSection(&cs) : WaitForSingleObject(obj, 0) == WAIT_OBJECT_0;
+    if (ok) drop(k);
+    got = ok ? 1 : -1;
+    return 0;
+}
+static void stop(HANDLE t)
+{
+    CONTEXT c;
+    c.ContextFlags = CONTEXT_INTEGER;
+    CHECK(SuspendThread(t) == 0, "error %lu", GetLastError());
+    CHECK(GetThreadContext(t, &c), "error %lu", GetLastError());   /* (it stands still now) */
+}
+/* want: for each op '1' it gets the lock, '0' it is refused, 'w' it waits, '-' does not exist */
+static const struct { const char *name; int held, waits; BOOL writer_first, released; const char *want; } rows[] = {
+    { "held shared, a writer waits", SHARED, EXCL, FALSE, FALSE, "00ww" },
+    { "held shared, a writer waits, released", SHARED, EXCL, FALSE, TRUE, "1111" },
+    { "held exclusive, a writer waits", EXCL, EXCL, FALSE, FALSE, "00ww" },
+    { "held exclusive, a writer waits, released", EXCL, EXCL, FALSE, TRUE, "1111" },
+    { "held exclusive, a reader waits, released", EXCL, SHARED, FALSE, TRUE, "1111" },
+    { "held shared, a writer and a reader behind it wait, released", SHARED, SHARED, TRUE, TRUE, "0111" },
+    { "critical section, released", SECTION, SECTION, FALSE, TRUE, "-1-1" },
+    { "mutex, released", MUTANT, MUTANT, FALSE, TRUE, "-1-1" },
+};
+static HANDLE start_waiting(int k)
+{
+    going = 0;
+    HANDLE t = start(holder, k);
+    CHECK(k == MUTANT ? wait_queued(t) : sleeps(t), "the thread does not wait");
+    stop(t);
+    return t;
+}
+static void test_suspended(BOOL mutex)
+{
+    for (size_t i = 0; i < sizeof rows / sizeof *rows; i++)
+        for (int op = 0; op < 4; op++) {
+            char want = rows[i].want[op];
+            if (want == '-' || (rows[i].held == MUTANT) != mutex) continue;
+            obj = CreateMutexW(NULL, FALSE, NULL);
+            got = 0;
+            take(rows[i].held);
+            HANDLE first = rows[i].writer_first ? start_waiting(EXCL) : NULL, t = start_waiting(rows[i].waits);
+            if (rows[i].released) drop(rows[i].held);
+            HANDLE other = start(taker, rows[i].held | op << 4);
+            WaitForSingleObject(other, want == 'w' ? 100 : want == '1' ? 2000 : LONG_MS);
+            CHECK(got == (want == '1' ? 1 : want == '0' ? -1 : 0), "%s: %s: %s", rows[i].name, op_name[op], got > 0 ? "yes" : got < 0 ? "no" : "waits");
+            if (!rows[i].released) drop(rows[i].held);
+            ResumeThread(t);
+            if (first) ResumeThread(first);
+            HANDLE all[3] = { other, t, first };
+            DWORD r = WaitForMultipleObjects(first ? 3 : 2, all, TRUE, LONG_MS);
+            if (r >= WAIT_OBJECT_0 + 3) { printf("FAIL: %s: %s: not all threads get the lock in the end\n", rows[i].name, op_name[op]); exit(1); }
+            CloseHandle(other); CloseHandle(t); if (first) CloseHandle(first);
+            CloseHandle(obj);
+        }
+}
+
+/* ---- resumed ---- */
+static DWORD WINAPI mutex_waiter(void *arg)
+{
+    HANDLE two[2] = { obj, never };
+    DWORD r;
+    switch ((int)(INT_PTR)arg) {
+    case 0: r = WaitForSingleObject(obj, INFINITE); break;
+    case 1: r = WaitForSingleObject(obj, 60000); break;
+    case 2: r = WaitForSingleObjectEx(obj, INFINITE, TRUE); break;
+    case 3: r = WaitForMultipleObjects(2, two, FALSE, INFINITE); break;
+    default: SetEvent(never); r = WaitForMultipleObjects(2, two, TRUE, INFINITE); break;
+    }
+    if (r == WAIT_OBJECT_0) ReleaseMutex(obj);
+    return r;
+}
+static void test_resumed(void)
+{
+    never = CreateEventW(NULL, TRUE, FALSE, NULL);
+    for (int how = 0; how < 5; how++) {
+        obj = CreateMutexW(NULL, TRUE, NULL);
+        HANDLE t = start(mutex_waiter, how), behind;
+        CHECK(wait_queued(t), "way %d: the thread does not wait", how);
+        stop(t);
+        behind = start(mutex_waiter, 0);
+        CHECK(wait_queued(behind), "way %d: the second thread does not wait", how);
+        ReleaseMutex(obj);
+        DWORD r = WaitForSingleObject(behind, 2000);   /* it does not wait for the suspended one */
+        CHECK(r == WAIT_OBJECT_0, "way %d: the thread behind the suspended one: %lu", how, r);
+        CHECK(WaitForSingleObject(t, 0) == WAIT_TIMEOUT, "way %d: it runs", how);
+        ResumeThread(t);
+        r = WaitForSingleObject(t, LONG_MS);
+        if (r != WAIT_OBJECT_0) { printf("FAIL: way %d: the resumed thread does not get the free mutex\n", how); exit(1); }
+        CHECK(GetExitCodeThread(t, &r) && r == WAIT_OBJECT_0, "way %d: the wait ended with %lu", how, r);
+        CloseHandle(t); CloseHandle(behind); CloseHandle(obj);
+    }
+    CloseHandle(never);
+}
+
+/* ---- bench ---- */
+static volatile LONG quit, turn, jobs, done;
+static DWORD WINAPI bench_partner(void *arg)   /* answers every turn */
+{
+    int with_cv = (int)(INT_PTR)arg;
+    for (LONG mine = 1;; mine += 2) {
+        if (with_cv) { AcquireSRWLockExclusive(&srw); while (turn < mine && !quit) SleepConditionVariableSRW(&cv, &srw, INFINITE, 0); turn++; ReleaseSRWLockExclusive(&srw); WakeConditionVariable(&cv); }
+        else { LONG v; while ((v = turn) < mine && !quit) WaitOnAddress(&turn, &v, 4, INFINITE); InterlockedIncrement(&turn); WakeByAddressSingle((void *)&turn); }
+        if (quit) return 0;
+    }
+}
+static DWORD WINAPI bench_worker(void *arg)   /* a pool of workers: a job is short */
+{
+    int with_cv = (int)(INT_PTR)arg;
+    while (!quit) {
+        if (with_cv) {
+            AcquireSRWLockExclusive(&srw);
+            while (!jobs && !quit) SleepConditionVariableSRW(&cv, &srw, INFINITE, 0);
+            if (jobs) jobs--;
+            ReleaseSRWLockExclusive(&srw);
+        } else for (LONG v; !quit;) { v = jobs; if (!v) WaitOnAddress(&jobs, &v, 4, INFINITE); else if (InterlockedCompareExchange(&jobs, v - 1, v) == v) break; }
+        for (int i = 0; i < 40; i++) YieldProcessor();
+        InterlockedIncrement(&done);
+    }
+    return 0;
+}
+static int bench(const char *what, int n, int threads)
+{
+    HANDLE t[8], m = CreateMutexW(NULL, FALSE, NULL);
+    int with_cv = strstr(what, "cv") != NULL;
+    if (!strcmp(what, "srw")) for (int i = 0; i < n; i++) { AcquireSRWLockExclusive(&srw); ReleaseSRWLockExclusive(&srw); AcquireSRWLockShared(&srw); ReleaseSRWLockShared(&srw); if (TryAcquireSRWLockShared(&srw)) ReleaseSRWLockShared(&srw); }
+    else if (!strcmp(what, "address")) for (int i = 0; i < n; i++) WakeByAddressSingle((void *)&word);
+    else if (!strcmp(what, "cv")) for (int i = 0; i < n; i++) WakeConditionVariable(&cv);
+    else if (!strcmp(what, "mutex")) for (int i = 0; i < n; i++) { WaitForSingleObject(m, INFINITE); ReleaseMutex(m); }
+    else if (!strncmp(what, "turns", 5)) {   /* turns-address, turns-cv: n wake-ups there and back, one waiter each */
+        t[0] = start(bench_partner, with_cv);
+        for (LONG i = 0; i < n; i++) {
+            if (with_cv) { AcquireSRWLockExclusive(&srw); turn++; ReleaseSRWLockExclusive(&srw); WakeConditionVariable(&cv); AcquireSRWLockExclusive(&srw); while (turn < 2 * i + 2) SleepConditionVariableSRW(&cv, &srw, INFINITE, 0); ReleaseSRWLockExclusive(&srw); }
+            else { LONG v; InterlockedIncrement(&turn); WakeByAddressSingle((void *)&turn); while ((v = turn) < 2 * i + 2) WaitOnAddress(&turn, &v, 4, INFINITE); }
+        }
+        quit = 1; WakeAllConditionVariable(&cv); WakeByAddressAll((void *)&turn);
+        WaitForSingleObject(t[0], LONG_MS);
+    } else if (!strncmp(what, "pool", 4)) {   /* pool-address, pool-cv: n ms, one thread gives out jobs, 8 at most wait to be done */
+        LARGE_INTEGER a, b, f; FILETIME c, e, k0, u0, k1, u1;
+        for (int i = 0; i < threads; i++) t[i] = start(bench_worker, with_cv);
+        Sleep(50);
+        QueryPerformanceFrequency(&f); QueryPerformanceCounter(&a); GetProcessTimes(GetCurrentProcess(), &c, &e, &k0, &u0);
+        LONG first = done;
+        do {
+            if (with_cv) { AcquireSRWLockExclusive(&srw); if (jobs < 8) jobs++; ReleaseSRWLockExclusive(&srw); WakeConditionVariable(&cv); }
+            else { if (jobs < 8) InterlockedIncrement(&jobs); WakeByAddressSingle((void *)&jobs); }
+            for (int i = 0; i < 40; i++) YieldProcessor();
+            QueryPerformanceCounter(&b);
+        } while ((b.QuadPart - a.QuadPart) * 1000 / f.QuadPart < n);
+        LONG last = done;
+        GetProcessTimes(GetCurrentProcess(), &c, &e, &k1, &u1);
+        printf("%s %d: %ld jobs in %d ms, processor time %lu ms user, %lu ms kernel\n", what, threads, last - first, n, (u1.dwLowDateTime - u0.dwLowDateTime) / 10000, (k1.dwLowDateTime - k0.dwLowDateTime) / 10000);
+        quit = 1;
+        for (int i = 0; i < 50; i++) { jobs = 8; WakeAllConditionVariable(&cv); WakeByAddressAll((void *)&jobs); Sleep(1); }
+        WaitForMultipleObjects(threads, t, TRUE, LONG_MS);
+    } else return 1;
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    const char *part = argc > 1 ? argv[1] : "";
+    setvbuf(stdout, NULL, _IONBF, 0);   /* (what was found is seen even if it hangs later) */
+    InitializeCriticalSection(&cs);
+    if (!strcmp(part, "bench") && argc > 3) return bench(argv[2], atoi(argv[3]), argc > 4 ? atoi(argv[4]) : 1);
+    queued = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaTestWaitQueued");
+    if (!queued) { printf("FAIL: TitaniaTestWaitQueued is missing\n"); return 1; }
+#define PART(n, call) do { if (!*part || !strcmp(part, n)) call; } while (0)
+    PART("order", test_order());
+    PART("turns", test_turns());
+    PART("locks", test_suspended(FALSE));
+    PART("mutex", test_suspended(TRUE));
+    PART("resumed", test_resumed());
+    if (!fails) printf("TEST_WAKE_ORDER_1440 OK\n");
+    return fails != 0;
+}
