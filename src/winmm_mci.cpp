@@ -23,6 +23,7 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "util/dib.h"
 #include "util/unwind_lock.h"
 #include "util/guest_raise.h"
 #include "winmm_int.h"
@@ -36,6 +37,8 @@
 #include <vector>
 #include <algorithm>
 #include <atomic>
+#include <memory>
+#include <unordered_map>
 
 namespace {
 
@@ -311,6 +314,292 @@ struct AvSource : Source {
         return done;
     }
 };
+
+/* decoded BGRA32 frame shared between the video decoder, player thread, and WM_PAINT */
+struct VideoSurface {
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    int w = 0, h = 0;
+    RECT src_rc = {}, dest_rc = {};
+    bool is_child = false;
+    bool has_frame = false;
+    std::vector<uint8_t> bgra;
+    ~VideoSurface() { pthread_mutex_destroy(&mu); }
+};
+
+pthread_mutex_t g_vid_map_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<HWND, std::shared_ptr<VideoSurface>> g_vid_surfaces;
+pthread_mutex_t g_vid_cls_lock = PTHREAD_MUTEX_INITIALIZER;
+bool g_vid_cls_reg = false;
+const WCHAR kMciVideoCls[] = { 'T','i','t','a','n','i','a','M','c','i','V','i','d','e','o', 0 };
+
+struct MCI_PAINTSTRUCT {
+    HDC hdc; BOOL fErase; RECT rcPaint; BOOL fRestore; BOOL fIncUpdate; BYTE rgbReserved[32];
+};
+struct MCI_WNDCLASSEXW {
+    UINT cbSize, style; void *lpfnWndProc; int cbClsExtra, cbWndExtra;
+    HANDLE hInstance, hIcon, hCursor, hbrBackground;
+    const WCHAR *lpszMenuName, *lpszClassName; HANDLE hIconSm;
+};
+
+void draw_video_to_dc(HDC hdc, HWND hwnd, const std::shared_ptr<VideoSurface> &surf)
+{
+    if (!hdc || !surf) return;
+    int fw = 0, fh = 0;
+    RECT src{}, dst{};
+    bool child = false;
+    std::vector<uint8_t> pix;
+    {
+        tt::ScopedLock l(surf->mu);
+        if (!surf->has_frame || surf->w <= 0 || surf->h <= 0 || surf->bgra.empty()) return;
+        fw = surf->w; fh = surf->h;
+        src = surf->src_rc; dst = surf->dest_rc;
+        child = surf->is_child;
+        pix = surf->bgra;
+    }
+    RECT cl{};
+    if (auto gcr = (BOOL (WINAPI *)(HWND, RECT *))tt_builtin_lookup("user32", "GetClientRect"))
+        gcr(hwnd, &cl);
+    int dx = child ? 0 : dst.left;
+    int dy = child ? 0 : dst.top;
+    int dw = dst.right > 0 ? dst.right : (cl.right - cl.left);
+    int dh = dst.bottom > 0 ? dst.bottom : (cl.bottom - cl.top);
+    if (dw <= 0) dw = fw;
+    if (dh <= 0) dh = fh;
+    int sx = src.left >= 0 && src.left < fw ? src.left : 0;
+    int sy = src.top >= 0 && src.top < fh ? src.top : 0;
+    int sw = src.right > 0 && src.right <= fw - sx ? src.right : (fw - sx);
+    int sh = src.bottom > 0 && src.bottom <= fh - sy ? src.bottom : (fh - sy);
+    BITMAPINFOHEADER_ bih{};
+    bih.biSize = sizeof(bih);
+    bih.biWidth = fw;
+    bih.biHeight = -fh; /* top-down BGRA */
+    bih.biPlanes = 1;
+    bih.biBitCount = 32;
+    bih.biCompression = 0;
+    if (auto sdi = (int (WINAPI *)(HDC, int, int, int, int, int, int, int, int, const void *, const void *, UINT, DWORD))
+            tt_builtin_lookup("gdi32", "StretchDIBits")) {
+        sdi(hdc, dx, dy, dw, dh, sx, sy, sw, sh, pix.data(), &bih, 0 /* DIB_RGB_COLORS */, 0x00CC0020u /* SRCCOPY */);
+    }
+}
+
+WINAPI LONG_PTR mci_video_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == 0x0014 /* WM_ERASEBKGND */) {
+        std::shared_ptr<VideoSurface> surf;
+        { tt::ScopedLock l(g_vid_map_lock); auto it = g_vid_surfaces.find(hwnd); if (it != g_vid_surfaces.end()) surf = it->second; }
+        if (surf) {
+            tt::ScopedLock l(surf->mu);
+            if (surf->has_frame) return 1;
+        }
+    } else if (msg == 0x000F /* WM_PAINT */) {
+        auto bp = (HDC (WINAPI *)(HWND, MCI_PAINTSTRUCT *))tt_builtin_lookup("user32", "BeginPaint");
+        auto ep = (BOOL (WINAPI *)(HWND, const MCI_PAINTSTRUCT *))tt_builtin_lookup("user32", "EndPaint");
+        if (bp && ep) {
+            MCI_PAINTSTRUCT ps{};
+            HDC dc = bp(hwnd, &ps);
+            std::shared_ptr<VideoSurface> surf;
+            { tt::ScopedLock l(g_vid_map_lock); auto it = g_vid_surfaces.find(hwnd); if (it != g_vid_surfaces.end()) surf = it->second; }
+            if (dc && surf) draw_video_to_dc(dc, hwnd, surf);
+            ep(hwnd, &ps);
+            return 0;
+        }
+    } else if (msg == 0x0082 /* WM_NCDESTROY */) {
+        tt::ScopedLock l(g_vid_map_lock);
+        g_vid_surfaces.erase(hwnd);
+    }
+    auto dp = (LONG_PTR (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "DefWindowProcW");
+    return dp ? dp(hwnd, msg, wp, lp) : 0;
+}
+
+const WCHAR *ensure_mci_video_class()
+{
+    {
+        tt::ScopedLock l(g_vid_cls_lock);
+        if (g_vid_cls_reg) return kMciVideoCls;
+    }
+    if (auto reg = (WORD (WINAPI *)(const MCI_WNDCLASSEXW *))tt_builtin_lookup("user32", "RegisterClassExW")) {
+        MCI_WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.style = 0x000B; /* CS_VREDRAW | CS_HREDRAW | CS_DBLCLKS */
+        wc.lpfnWndProc = (void *)mci_video_wndproc;
+        wc.lpszClassName = kMciVideoCls;
+        reg(&wc);
+        tt::ScopedLock l(g_vid_cls_lock);
+        g_vid_cls_reg = true;
+    }
+    return kMciVideoCls;
+}
+
+void bind_video_surface(HWND hwnd, const std::shared_ptr<VideoSurface> &surf)
+{
+    if (!hwnd || !surf) return;
+    tt::ScopedLock l(g_vid_map_lock);
+    g_vid_surfaces[hwnd] = surf;
+}
+
+void blit_video_hwnd(HWND hwnd, const std::shared_ptr<VideoSurface> &surf)
+{
+    if (!hwnd || !surf) return;
+    auto gdc = (HDC (WINAPI *)(HWND))tt_builtin_lookup("user32", "GetDC");
+    auto rdc = (int (WINAPI *)(HWND, HDC))tt_builtin_lookup("user32", "ReleaseDC");
+    if (!gdc || !rdc) return;
+    HDC dc = gdc(hwnd);
+    if (dc) {
+        draw_video_to_dc(dc, hwnd, surf);
+        rdc(hwnd, dc);
+    }
+}
+
+/* independent FFmpeg video decoder for mpegvideo/avivideo (handles both compressed & raw AVI) */
+struct VideoDec {
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    AVFormatContext *fc = nullptr;
+    AVIOContext *io = nullptr;
+    AVCodecContext *cc = nullptr;
+    SwsContext *sws = nullptr;
+    AVPacket *pkt = nullptr;
+    AVFrame *fr = nullptr;
+    int si = -1, w = 0, h = 0;
+    int sws_w = 0, sws_h = 0, sws_fmt = -1;
+    bool raw_avi = false, eof = false, has_frame = false;
+    double cur_ms = -1e9;
+    std::shared_ptr<VideoSurface> surf;
+
+    ~VideoDec()
+    {
+        if (sws) av.sws_freeContext(sws);
+        if (cc) av.avcodec_free_context(&cc);
+        if (fr) av.av_frame_free(&fr);
+        if (pkt) av.av_packet_free(&pkt);
+        tt_av_close(&fc, &io);
+        pthread_mutex_destroy(&mu);
+    }
+
+    bool open(const char *upath, const std::shared_ptr<VideoSurface> &s)
+    {
+        surf = s;
+        if (tt_av_open(upath, nullptr, &fc, &io) != S_OK) return false;
+        for (unsigned i = 0; i < fc->nb_streams; i++) {
+            AVCodecParameters *cp = fc->streams[i]->codecpar;
+            if (cp->codec_type == AVMEDIA_TYPE_VIDEO && cp->width > 0 && cp->height > 0) {
+                si = (int)i; w = cp->width; h = cp->height; break;
+            }
+        }
+        if (si < 0 || w > 8192 || h > 8192) return false;
+        uint64_t stride = 0, frame_bytes = 0;
+        if (!tt_dib_size((uint64_t)w, (uint64_t)h, 32, &stride, &frame_bytes, 64u * 1024u * 1024u) || frame_bytes == 0)
+            return false;
+        AVCodecParameters *cp = fc->streams[si]->codecpar;
+        if (tt_av_raw_format(cp) != AV_PIX_FMT_NONE) {
+            raw_avi = true;
+        } else {
+            const AVCodec *codec = av.avcodec_find_decoder(cp->codec_id);
+            if (!codec || !(cc = av.avcodec_alloc_context3(codec)) ||
+                av.avcodec_parameters_to_context(cc, cp) < 0 ||
+                av.avcodec_open2(cc, codec, nullptr) < 0)
+                return false;
+        }
+        pkt = av.av_packet_alloc();
+        fr = av.av_frame_alloc();
+        if (!pkt || !fr) return false;
+        {
+            tt::ScopedLock l(surf->mu);
+            surf->w = w; surf->h = h;
+            surf->src_rc = { 0, 0, w, h };
+            surf->dest_rc = { 0, 0, w, h };
+            surf->bgra.assign((size_t)frame_bytes, 0);
+        }
+        decode_at(0.0);
+        return true;
+    }
+
+    void store_frame(AVFrame *f)
+    {
+        if (!f || f->width <= 0 || f->height <= 0 || f->width > 8192 || f->height > 8192 || f->format < 0) return;
+        uint64_t stride = 0, frame_bytes = 0;
+        if (!tt_dib_size((uint64_t)w, (uint64_t)h, 32, &stride, &frame_bytes, 64u * 1024u * 1024u) || frame_bytes == 0)
+            return;
+        if (!sws || sws_w != f->width || sws_h != f->height || sws_fmt != f->format) {
+            if (sws) av.sws_freeContext(sws);
+            sws = av.sws_getContext(f->width, f->height, (AVPixelFormat)f->format,
+                                    w, h, AV_PIX_FMT_BGRA, SWS_BILINEAR, nullptr, nullptr, nullptr);
+            sws_w = f->width; sws_h = f->height; sws_fmt = f->format;
+        }
+        if (!sws) return;
+        std::vector<uint8_t> tmp((size_t)frame_bytes);
+        uint8_t *dst[4] = { tmp.data(), nullptr, nullptr, nullptr };
+        int dlines[4] = { (int)stride, 0, 0, 0 };
+        av.sws_scale(sws, f->data, f->linesize, 0, f->height, dst, dlines);
+        tt::ScopedLock l(surf->mu);
+        surf->bgra.swap(tmp);
+        surf->has_frame = true;
+    }
+
+    bool step_one_frame(double &out_ms)
+    {
+        AVStream *st = fc->streams[si];
+        auto pts_to_ms = [&](int64_t pts) {
+            if (pts == AV_NOPTS_VALUE || !st->time_base.den) return has_frame ? cur_ms : 0.0;
+            return (double)pts * 1000.0 * st->time_base.num / st->time_base.den;
+        };
+        if (raw_avi) {
+            while (av.av_read_frame(fc, pkt) >= 0) {
+                bool ok = (pkt->stream_index == si && tt_av_raw_frame(st->codecpar, pkt, fr));
+                if (ok) {
+                    out_ms = pts_to_ms(fr->best_effort_timestamp);
+                    store_frame(fr);
+                    av.av_packet_unref(pkt);
+                    return true;
+                }
+                av.av_packet_unref(pkt);
+            }
+            eof = true;
+            return false;
+        }
+        for (;;) {
+            int r = av.avcodec_receive_frame(cc, fr);
+            if (r >= 0) {
+                out_ms = pts_to_ms(fr->best_effort_timestamp);
+                store_frame(fr);
+                av.av_frame_unref(fr);
+                return true;
+            }
+            if (eof) return false;
+            if (av.av_read_frame(fc, pkt) < 0) {
+                av.avcodec_send_packet(cc, nullptr);
+                eof = true;
+                continue;
+            }
+            if (pkt->stream_index == si) av.avcodec_send_packet(cc, pkt);
+            av.av_packet_unref(pkt);
+        }
+    }
+
+    bool decode_at(double target_ms)
+    {
+        tt::ScopedLock l(mu);
+        if (target_ms < 0.0) target_ms = 0.0;
+        if (has_frame && (target_ms < cur_ms - 1.0 || target_ms > cur_ms + 2000.0)) {
+            AVStream *st = fc->streams[si];
+            int64_t ts = st->time_base.num ? (int64_t)(target_ms / 1000.0 * st->time_base.den / st->time_base.num) : 0;
+            if (av.av_seek_frame(fc, si, ts, AVSEEK_FLAG_BACKWARD) < 0)
+                av.av_seek_frame(fc, si, 0, AVSEEK_FLAG_BACKWARD);
+            if (cc) av.avcodec_flush_buffers(cc);
+            eof = false;
+            has_frame = false;
+            cur_ms = -1e9;
+        }
+        bool updated = false;
+        while (!eof && (!has_frame || cur_ms < target_ms - 0.5)) {
+            double fms = 0.0;
+            if (!step_one_frame(fms)) break;
+            cur_ms = fms;
+            has_frame = true;
+            updated = true;
+        }
+        return updated;
+    }
+};
 #endif
 
 struct Device {
@@ -356,6 +645,10 @@ struct Device {
     HWND video_hwnd = nullptr, ext_hwnd = nullptr, child_hwnd = nullptr;
     bool video_shown = false, has_dest_rc = false;
     RECT src_rc = {}, dest_rc = {};
+#ifdef TT_HAVE_FFMPEG
+    std::shared_ptr<VideoSurface> video_surf;
+    VideoDec *vdec = nullptr;
+#endif
 
     Device()
     {
@@ -367,6 +660,9 @@ struct Device {
     }
     ~Device()
     {
+#ifdef TT_HAVE_FFMPEG
+        delete vdec;
+#endif
         delete src;
         pthread_cond_destroy(&cv);
         pthread_mutex_destroy(&lock);
@@ -468,6 +764,7 @@ MCIERROR load_media(Device *d)
     if (K32(DWORD (WINAPI *)(const WCHAR *), "GetFileAttributesW")(full.data()) == 0xFFFFFFFF) return MCIERR_FILE_NOT_FOUND;
     char *upath = tt_win_to_unix(from_w(full.data()).c_str());
     if (!upath) return MCIERR_FILE_NOT_FOUND;
+    str upath_keep = upath;
     AvSource *a = new AvSource;
     HRESULT hr = tt_av_open(upath, nullptr, &a->fc, &a->io);
     free(upath);
@@ -481,6 +778,16 @@ MCIERROR load_media(Device *d)
             if (fr.num > 0 && fr.den > 0) d->video_fps = (double)fr.num / fr.den;
         }
         if (cp->codec_type == AVMEDIA_TYPE_AUDIO && a->si < 0) a->si = (int)i;
+    }
+    if (d->video_w > 0 && d->video_h > 0) {
+        auto surf = std::make_shared<VideoSurface>();
+        VideoDec *vd = new (std::nothrow) VideoDec;
+        if (vd && vd->open(upath_keep.c_str(), surf)) {
+            d->video_surf = surf;
+            d->vdec = vd;
+        } else {
+            delete vd;
+        }
     }
     double secs = a->fc->duration > 0 ? a->fc->duration / 1e6 : 0;
     if (a->si < 0) {   /* a video without sound plays silently for its duration */
@@ -643,6 +950,20 @@ void wave_play(Device *d)
         d->started_at = tt_monotonic_100ns();
     }
     d->src->seek(cur);
+#ifdef TT_HAVE_FFMPEG
+    auto render_video_at = [&](double ms, bool force) {
+        if (!d->vdec || !d->video_surf) return;
+        bool changed = d->vdec->decode_at(ms);
+        if (!changed && !force) return;
+        HWND target = nullptr;
+        {
+            tt::ScopedLock l(d->lock);
+            target = d->child_hwnd ? d->child_hwnd : (d->ext_hwnd ? d->ext_hwnd : d->video_hwnd);
+        }
+        if (target) blit_video_hwnd(target, d->video_surf);
+    };
+    render_video_at(d->position(), true);
+#endif
     DWORD applied = 0xFFFFFFFF;
     while (mem) {
         bool stop;
@@ -673,8 +994,21 @@ void wave_play(Device *d)
             cur += n;
             busy = true;
         }
+#ifdef TT_HAVE_FFMPEG
+        if (d->vdec) render_video_at(d->position(), false);
+        if (!busy) {
+            if (d->vdec) {
+                double fin_ms = 0;
+                { tt::ScopedLock l(d->lock); fin_ms = d->to_ms; }
+                render_video_at(fin_ms, true);
+            }
+            break;   /* everything played */
+        }
+        wait(d->out_event, d->vdec ? 16 : 50);
+#else
         if (!busy) break;   /* everything played */
         wait(d->out_event, 50);
+#endif
     }
     ((UINT (WINAPI *)(HANDLE))wapi("waveOutReset"))(wo);
     for (auto &h : hdr) if (h.dwFlags & 2) wunprep(wo, &h, sizeof h);
@@ -803,6 +1137,9 @@ MCIERROR start_player(Device *d)
 void destroy_hwnd(HWND h)
 {
     if (!h) return;
+#ifdef TT_HAVE_FFMPEG
+    { tt::ScopedLock l(g_vid_map_lock); g_vid_surfaces.erase(h); }
+#endif
     auto dw = api<BOOL (WINAPI *)(HWND)>("user32", "DestroyWindow");
     if (!dw || !dw(h)) {
         if (auto pm = api<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "PostMessageW"))
@@ -959,9 +1296,14 @@ MCIERROR do_open(DWORD flags, OPEN_PARMS *p, const str &type_in, const str &elem
         HWND parent = (dp && (flags & MCI_DGV_OPEN_PARENT)) ? dp->hWndParent : nullptr;
         RECT rc = { 0, 0, d->video_w, d->video_h };
         RECT client_rc = rc;
-        static const WCHAR kCls[] = { 'S', 'T', 'A', 'T', 'I', 'C', 0 };
         static const WCHAR kEmpty[] = { 0 };
         if (lk) pthread_mutex_unlock(lk);
+#ifdef TT_HAVE_FFMPEG
+        const WCHAR *cls = ensure_mci_video_class();
+#else
+        static const WCHAR kCls[] = { 'S', 'T', 'A', 'T', 'I', 'C', 0 };
+        const WCHAR *cls = kCls;
+#endif
         if (auto adj = api<BOOL (WINAPI *)(RECT *, DWORD, BOOL, DWORD)>("user32", "AdjustWindowRectEx"))
             adj(&rc, (is_mpeg && !(flags & MCI_DGV_OPEN_WS)) ? 0x00CF0000u /* WS_OVERLAPPEDWINDOW: matches Windows mciqtz32 */ : style, FALSE, 0);
         int w = rc.right - rc.left, h = rc.bottom - rc.top;
@@ -973,9 +1315,12 @@ MCIERROR do_open(DWORD flags, OPEN_PARMS *p, const str &type_in, const str &elem
         }
         HWND vh = nullptr;
         if (auto cw = api<HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HANDLE, void *)>("user32", "CreateWindowExW"))
-            vh = cw(0, kCls, kEmpty, style, 0, 0, w, h, parent, nullptr, nullptr, nullptr);
+            vh = cw(0, cls, kEmpty, style, 0, 0, w, h, parent, nullptr, nullptr, nullptr);
         if (vh) {
             if (auto gcr = api<BOOL (WINAPI *)(HWND, RECT *)>("user32", "GetClientRect")) gcr(vh, &client_rc);
+#ifdef TT_HAVE_FFMPEG
+            if (d->video_surf) bind_video_surface(vh, d->video_surf);
+#endif
         }
         if (lk) pthread_mutex_lock(lk);
         if (by_alias(alias)) {
@@ -991,6 +1336,14 @@ MCIERROR do_open(DWORD flags, OPEN_PARMS *p, const str &type_in, const str &elem
         } else {
             d->dest_rc = d->src_rc;
         }
+#ifdef TT_HAVE_FFMPEG
+        if (d->video_surf) {
+            tt::ScopedLock sl(d->video_surf->mu);
+            d->video_surf->src_rc = d->src_rc;
+            d->video_surf->dest_rc = d->dest_rc;
+            d->video_surf->is_child = false;
+        }
+#endif
     }
     UINT id = 1;
     while (by_id(id)) id++;
@@ -1189,8 +1542,24 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
         double len = d->length(), to = flags & MCI_SEEK_TO_END ? len : 0;
         if (flags & MCI_TO) { to = to_ms(d, p->dwTo); if (to > len + 0.5) return MCIERR_OUTOFRANGE; }
         stop_player(d);
-        tt::ScopedLock l(d->lock);
-        d->pos_ms = to; d->paused = false;
+        {
+            tt::ScopedLock l(d->lock);
+            d->pos_ms = to; d->paused = false;
+        }
+#ifdef TT_HAVE_FFMPEG
+        if (d->vdec && d->video_surf) {
+            d->vdec->decode_at(to);
+            HWND target = d->child_hwnd ? d->child_hwnd : (d->ext_hwnd ? d->ext_hwnd : d->video_hwnd);
+            auto surf = d->video_surf;
+            if (target) {
+                if (cx.lk) pthread_mutex_unlock(cx.lk);
+                blit_video_hwnd(target, surf);
+                if (cx.lk) pthread_mutex_lock(cx.lk);
+                d = by_id(id);
+                if (!d) return MCIERR_INVALID_DEVICE_ID;
+            }
+        }
+#endif
         break;
     }
     case MCI_CUE:
@@ -1406,10 +1775,48 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
         if (flags & MCI_DGV_PUT_DESTINATION) {
             d->dest_rc = (flags & MCI_DGV_RECT) ? p->rc : RECT{ 0, 0, d->video_w, d->video_h };
             d->has_dest_rc = true;
+#ifdef TT_HAVE_FFMPEG
+            if (d->video_surf) {
+                {
+                    tt::ScopedLock sl(d->video_surf->mu);
+                    d->video_surf->dest_rc = d->dest_rc;
+                }
+                HWND ch = d->child_hwnd;
+                HWND target = ch ? ch : d->video_hwnd;
+                RECT rc = d->dest_rc;
+                auto surf = d->video_surf;
+                if (cx.lk) pthread_mutex_unlock(cx.lk);
+                if (ch) {
+                    if (auto mw = api<BOOL (WINAPI *)(HWND, int, int, int, int, BOOL)>("user32", "MoveWindow"))
+                        mw(ch, rc.left, rc.top, rc.right > 0 ? rc.right : 1, rc.bottom > 0 ? rc.bottom : 1, TRUE);
+                }
+                if (target) blit_video_hwnd(target, surf);
+                if (cx.lk) pthread_mutex_lock(cx.lk);
+                d = by_id(id);
+                if (!d) return MCIERR_INVALID_DEVICE_ID;
+            }
+#endif
             break;
         }
         if (flags & MCI_DGV_PUT_SOURCE) {
             d->src_rc = (flags & MCI_DGV_RECT) ? p->rc : RECT{ 0, 0, d->video_w, d->video_h };
+#ifdef TT_HAVE_FFMPEG
+            if (d->video_surf) {
+                {
+                    tt::ScopedLock sl(d->video_surf->mu);
+                    d->video_surf->src_rc = d->src_rc;
+                }
+                HWND target = d->child_hwnd ? d->child_hwnd : d->video_hwnd;
+                auto surf = d->video_surf;
+                if (target) {
+                    if (cx.lk) pthread_mutex_unlock(cx.lk);
+                    blit_video_hwnd(target, surf);
+                    if (cx.lk) pthread_mutex_lock(cx.lk);
+                    d = by_id(id);
+                    if (!d) return MCIERR_INVALID_DEVICE_ID;
+                }
+            }
+#endif
             break;
         }
         if (flags & MCI_DGV_PUT_WINDOW) {
@@ -1441,26 +1848,50 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
                 d = by_id(id);
                 if (!d) return MCIERR_INVALID_DEVICE_ID;
                 if (target != d->ext_hwnd) {
-                    HWND old_child = d->child_hwnd; d->child_hwnd = nullptr;
+                    HWND old_child = nullptr;
+                    { tt::ScopedLock l(d->lock); old_child = d->child_hwnd; d->child_hwnd = nullptr; }
                     HWND def_vh = d->video_hwnd;
                     int vw = d->video_w, vh_px = d->video_h;
-                    static const WCHAR kCls[] = { 'S', 'T', 'A', 'T', 'I', 'C', 0 };
                     static const WCHAR kEmpty[] = { 0 };
+#ifdef TT_HAVE_FFMPEG
+                    auto surf = d->video_surf;
+#endif
                     if (cx.lk) pthread_mutex_unlock(cx.lk);
+#ifdef TT_HAVE_FFMPEG
+                    const WCHAR *cls = ensure_mci_video_class();
+#else
+                    static const WCHAR kCls[] = { 'S', 'T', 'A', 'T', 'I', 'C', 0 };
+                    const WCHAR *cls = kCls;
+#endif
                     destroy_hwnd(old_child);
                     if (def_vh) if (auto sw = api<BOOL (WINAPI *)(HWND, int)>("user32", "ShowWindow")) sw(def_vh, 0 /* SW_HIDE */);
                     HWND new_child = nullptr;
                     if (auto cw = api<HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HANDLE, void *)>("user32", "CreateWindowExW"))
-                        new_child = cw(0, kCls, kEmpty, 0x50000000u /* WS_CHILD | WS_VISIBLE */, 0, 0, vw, vh_px, target, nullptr, nullptr, nullptr);
+                        new_child = cw(0, cls, kEmpty, 0x50000000u /* WS_CHILD | WS_VISIBLE */, 0, 0, vw, vh_px, target, nullptr, nullptr, nullptr);
+#ifdef TT_HAVE_FFMPEG
+                    if (new_child && surf) {
+                        {
+                            tt::ScopedLock sl(surf->mu);
+                            surf->dest_rc = { 0, 0, vw, vh_px };
+                            surf->is_child = true;
+                        }
+                        bind_video_surface(new_child, surf);
+                        blit_video_hwnd(new_child, surf);
+                    }
+#endif
                     if (cx.lk) pthread_mutex_lock(cx.lk);
                     d = by_id(id);
                     if (!d) {
                         destroy_video_hwnds(nullptr, new_child, cx.lk);
                         return MCIERR_INVALID_DEVICE_ID;
                     }
-                    HWND displaced = d->child_hwnd;
-                    d->ext_hwnd = target;
-                    d->child_hwnd = new_child;
+                    HWND displaced = nullptr;
+                    {
+                        tt::ScopedLock l(d->lock);
+                        displaced = d->child_hwnd;
+                        d->ext_hwnd = target;
+                        d->child_hwnd = new_child;
+                    }
                     d->dest_rc = { 0, 0, d->video_w, d->video_h };
                     d->has_dest_rc = true;
                     if (displaced) {
@@ -1470,17 +1901,33 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
                     }
                 }
             } else if (d->ext_hwnd) {
-                HWND old_child = d->child_hwnd; d->child_hwnd = nullptr;
-                HWND prev_ext = d->ext_hwnd; d->ext_hwnd = nullptr;
+                HWND old_child = nullptr, prev_ext = nullptr;
+                {
+                    tt::ScopedLock l(d->lock);
+                    old_child = d->child_hwnd; d->child_hwnd = nullptr;
+                    prev_ext = d->ext_hwnd; d->ext_hwnd = nullptr;
+                }
                 HWND def_vh = d->video_hwnd;
                 bool should_show = d->video_shown;
                 d->dest_rc = { 0, 0, d->video_w, d->video_h };
                 d->has_dest_rc = true;
+#ifdef TT_HAVE_FFMPEG
+                auto surf = d->video_surf;
+                if (surf) {
+                    tt::ScopedLock sl(surf->mu);
+                    surf->dest_rc = d->dest_rc;
+                    surf->is_child = false;
+                }
+#endif
                 if (cx.lk) pthread_mutex_unlock(cx.lk);
                 BOOL ext_vis = api<BOOL (WINAPI *)(HWND)>("user32", "IsWindowVisible")(prev_ext);
                 destroy_hwnd(old_child);
-                if (def_vh && (should_show || ext_vis))
+                if (def_vh && (should_show || ext_vis)) {
                     if (auto sw = api<BOOL (WINAPI *)(HWND, int)>("user32", "ShowWindow")) sw(def_vh, 5 /* SW_SHOW */);
+#ifdef TT_HAVE_FFMPEG
+                    if (surf) blit_video_hwnd(def_vh, surf);
+#endif
+                }
                 if (cx.lk) pthread_mutex_lock(cx.lk);
                 d = by_id(id);
                 if (!d) return MCIERR_INVALID_DEVICE_ID;
@@ -1533,8 +1980,24 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
         if (!(flags & MCI_TEST)) {
             stop_player(d);
             double dst_ms = dst_fr == max_fr ? d->length() : (double)dst_fr * 1000.0 / fps;
-            tt::ScopedLock l(d->lock);
-            d->pos_ms = dst_ms; d->paused = false;
+            {
+                tt::ScopedLock l(d->lock);
+                d->pos_ms = dst_ms; d->paused = false;
+            }
+#ifdef TT_HAVE_FFMPEG
+            if (d->vdec && d->video_surf) {
+                d->vdec->decode_at(dst_ms);
+                HWND target = d->child_hwnd ? d->child_hwnd : (d->ext_hwnd ? d->ext_hwnd : d->video_hwnd);
+                auto surf = d->video_surf;
+                if (target) {
+                    if (cx.lk) pthread_mutex_unlock(cx.lk);
+                    blit_video_hwnd(target, surf);
+                    if (cx.lk) pthread_mutex_lock(cx.lk);
+                    d = by_id(id);
+                    if (!d) return MCIERR_INVALID_DEVICE_ID;
+                }
+            }
+#endif
         }
         break;
     }

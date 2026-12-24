@@ -658,6 +658,8 @@ class StreamByteStream final : public tt::Com<StreamByteStream, IMFByteStream_> 
     IStream_ *s_;
     static inline void *own_vtbl_;
     QWORD pos_ = 0;
+    bool closed_ = false;
+    bool is_closed() const { return __atomic_load_n(&closed_, __ATOMIC_ACQUIRE); }
     StreamAttrs attrs_{ this };
     tt_mf_ifaces::ByteStreamExtState *ext_ = nullptr;
     HRESULT complete(HRESULT hr, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state)
@@ -739,6 +741,7 @@ public:
     HRESULT WINAPI GetCapabilities(DWORD *caps) override
     {
         if (!caps || !tt_mem_writable(caps, sizeof(*caps))) return E_POINTER;
+        if (is_closed()) return MF_E_INVALIDREQUEST;
         AddRef();
         STATSTG_ st = {};
         HRESULT hr;
@@ -752,6 +755,7 @@ public:
     {
         if (!len) return E_INVALIDARG;
         if (!tt_mem_writable(len, sizeof(*len))) return E_POINTER;
+        if (is_closed()) return MF_E_INVALIDREQUEST;
         AddRef();
         STATSTG_ st = {};
         HRESULT hr;
@@ -762,6 +766,7 @@ public:
     }
     HRESULT WINAPI SetLength(QWORD len) override
     {
+        if (is_closed()) return MF_E_INVALIDREQUEST;
         AddRef();
         HRESULT hr;
         { tt::AppCall app; hr = s_->SetSize(len); }
@@ -772,12 +777,26 @@ public:
         Release();
         return hr;
     }
-    HRESULT WINAPI GetCurrentPosition(QWORD *pos) override { if (!pos) return E_INVALIDARG; if (!tt_mem_writable(pos, sizeof(*pos))) return E_POINTER; *pos = tt::locked_copy(lock_, pos_); return S_OK; }
-    HRESULT WINAPI SetCurrentPosition(QWORD pos) override { tt::ScopedLock l(lock_); pos_ = pos; return S_OK; }
+    HRESULT WINAPI GetCurrentPosition(QWORD *pos) override
+    {
+        if (!pos) return E_INVALIDARG;
+        if (!tt_mem_writable(pos, sizeof(*pos))) return E_POINTER;
+        if (is_closed()) return MF_E_INVALIDREQUEST;
+        *pos = tt::locked_copy(lock_, pos_);
+        return S_OK;
+    }
+    HRESULT WINAPI SetCurrentPosition(QWORD pos) override
+    {
+        if (is_closed()) return MF_E_INVALIDREQUEST;
+        tt::ScopedLock l(lock_);
+        pos_ = pos;
+        return S_OK;
+    }
     HRESULT WINAPI IsEndOfStream(BOOL *eos) override
     {
         if (!eos) return E_INVALIDARG;
         if (!tt_mem_writable(eos, sizeof(*eos))) return E_POINTER;
+        if (is_closed()) return MF_E_INVALIDREQUEST;
         AddRef();
         QWORD len = 0;
         HRESULT hr = GetLength(&len);
@@ -789,8 +808,10 @@ public:
     {
         if (!buf || (n && !tt_mem_writable(buf, n))) return E_INVALIDARG;
         if (got && !tt_mem_writable(got, sizeof(*got))) return E_POINTER;
+        if (is_closed()) { if (got) *got = 0; return MF_E_INVALIDREQUEST; }
         AddRef();
         tt_mutex_lock_plain(&io_);
+        if (is_closed()) { tt_mutex_unlock_plain(&io_); Release(); if (got) *got = 0; return MF_E_INVALIDREQUEST; }
         QWORD pos = 0;
         { tt::ScopedLock l(lock_); pos = pos_; }
         ULONG done = 0;
@@ -819,6 +840,7 @@ public:
     HRESULT WINAPI BeginRead(BYTE *buf, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state) override
     {
         if (!buf || !tt_probe_com_iface(cb, 5, true) || (state && !tt_probe_com_iface(state, 3, true))) return E_INVALIDARG;
+        if (is_closed()) return MF_E_INVALIDREQUEST;
         AsyncIoJob *j = new (std::nothrow) AsyncIoJob{ this, buf, nullptr, n, cb, state, false };
         if (!j) return E_OUTOFMEMORY;
         AddRef();
@@ -835,8 +857,10 @@ public:
     {
         if (!buf || (n && !tt_mem_readable(buf, n))) return E_INVALIDARG;
         if (written && !tt_mem_writable(written, sizeof(*written))) return E_POINTER;
+        if (is_closed()) { if (written) *written = 0; return MF_E_INVALIDREQUEST; }
         AddRef();
         tt_mutex_lock_plain(&io_);
+        if (is_closed()) { tt_mutex_unlock_plain(&io_); Release(); if (written) *written = 0; return MF_E_INVALIDREQUEST; }
         QWORD pos = 0;
         { tt::ScopedLock l(lock_); pos = pos_; }
         ULONG done = 0;
@@ -865,6 +889,7 @@ public:
     HRESULT WINAPI BeginWrite(const BYTE *buf, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state) override
     {
         if (!buf || !tt_probe_com_iface(cb, 5, true) || (state && !tt_probe_com_iface(state, 3, true))) return E_INVALIDARG;
+        if (is_closed()) return MF_E_INVALIDREQUEST;
         AsyncIoJob *j = new (std::nothrow) AsyncIoJob{ this, nullptr, buf, n, cb, state, true };
         if (!j) return E_OUTOFMEMORY;
         AddRef();
@@ -877,9 +902,31 @@ public:
         return S_OK;
     }
     HRESULT WINAPI EndWrite(IMFAsyncResult_ *r, ULONG *written) override { return end_count(r, written); }
-    HRESULT WINAPI Seek(int origin, LONGLONG off, DWORD flags, QWORD *pos) override { return seek_pos(lock_, pos_, origin, off, flags, pos); }
-    HRESULT WINAPI Flush() override { return S_OK; }
-    HRESULT WINAPI Close() override { return S_OK; }
+    HRESULT WINAPI Seek(int origin, LONGLONG off, DWORD flags, QWORD *pos) override
+    {
+        if (is_closed()) return MF_E_INVALIDREQUEST;
+        return seek_pos(lock_, pos_, origin, off, flags, pos);
+    }
+    HRESULT WINAPI Flush() override
+    {
+        if (is_closed()) return MF_E_INVALIDREQUEST;
+        AddRef();
+        tt_mutex_lock_plain(&io_);
+        HRESULT hr = MF_E_INVALIDREQUEST;
+        if (!is_closed()) {
+            tt_unwind_entry u(this, io_unwound);
+            tt::AppCall app;
+            hr = s_->Commit(0);
+        }
+        tt_mutex_unlock_plain(&io_);
+        Release();
+        return hr;
+    }
+    HRESULT WINAPI Close() override
+    {
+        __atomic_store_n(&closed_, true, __ATOMIC_RELEASE);
+        return S_OK;
+    }
 };
 
 /* MFBeginCreateFile requests: the result the caller's callback gets, and the stream once opened */
