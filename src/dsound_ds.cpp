@@ -235,7 +235,7 @@ HRESULT WINAPI DSound::Initialize(const GUID *guid)
     d->guid = g;
     WAVEFORMATEX pf = { 1, 2, 22050, 22050 * 2, 2, 8, 0 };   /* Windows' initial primary format: 22.05 kHz 8-bit stereo */
     d->primary_fmt = copy_format(&pf);
-    hr = d->open(mm);
+    hr = d->open(mm, default_role(0, guid));
     mm->Release();
     if (hr != DS_OK_) { d->shutdown(); d->release(); return hr; }
     dev = d;

@@ -490,6 +490,7 @@ void post_device_event(int kind, const std::string &id, DWORD state, int flow)
 void post_volume_event(Device *d, const GUID &ctx);
 void wake_pinned_clients(Device *removed);
 void rebind_default_clients(int flow, Device *new_def);
+void lose_all_clients();
 
 /* applies a report ignored during an own request's window once the window has closed (vlock held) */
 bool reconcile_locked(Device *d)
@@ -1053,6 +1054,7 @@ void backend_init()
  * 2 brings that endpoint back,
  * 4 injects a fatal PipeWire core_error(-EPIPE) to exercise daemon-restart fault recovery,
  * 10..15 / 0x10000+q / 0x20000+ms: query/configure mock quantum backend stats;
+ * 18 every open stream is lost, those on the default devices too, as by a restart of the server (the devices are still there);
  * 0x30000+on: the mock's streams opened from now on have the virtual clock; 17 its time in ns; 0x40000+us: the stream's
  *   thread finishes what it has to do, then the clock goes on to the next thing due, by us at most (0: stands), and that is done too;
  * 0 done, -1 nothing to do, -3 without test hooks */
@@ -1077,6 +1079,7 @@ WINAPI int64_t tt_TitaniaAudioTest(int what)
         __atomic_store_n(&mock_audio.early_first_ms, (uint32_t)(what & 0xFFFF), __ATOMIC_RELEASE);
         return 0;
     }
+    if (what == 18) { lose_all_clients(); return 0; }
     if (what == 17) return mock_audio.virt_stream ? mock_audio.virt_stream->virtual_ns() : -1;
     if (what >= 0x30000 && what < 0x40000) { mock_audio.virt = what & 1; return 0; }
     if (what >= 0x40000 && what < 0x50000) return mock_audio.virt_stream && mock_audio.virt_stream->virtual_step((what & 0xFFFF) * 1000LL) ? 0 : -1;
@@ -3262,6 +3265,12 @@ void wake_pinned_clients(Device *removed)
     for (AudioClient *c : g_clients)
         if (!c->follow_default() && c->device() == removed)
             c->wake_for_invalidation();
+}
+
+void lose_all_clients()
+{
+    tt::ScopedLock cl(g_clients_lock);
+    for (AudioClient *c : g_clients) c->wake_for_invalidation();
 }
 
 void rebind_default_clients(int flow, Device *new_def)

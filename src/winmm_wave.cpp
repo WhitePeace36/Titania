@@ -23,6 +23,7 @@
  * may call waveOut/waveIn functions.
  */
 #include "titania.h"
+#include "util/audio_keep.h"
 #include "util/com_alloc.h"
 #include "util/endian.h"
 #include "util/guest_copy.h"
@@ -209,7 +210,10 @@ struct wave_out {
     std::vector<BYTE> raw;                   /* the encoded block being decoded */
     std::vector<int16_t> dec;                /* decoded frames of the current header not yet in the endpoint */
     DWORD dec_pos = 0, dec_frames = 0;
-    bool paused = false, quit = false, reset_req = false, self_close = false, invalidated = false;
+    bool paused = false, quit = false, reset_req = false, self_close = false;
+    bool lost = false;                       /* the device went away: the worker renews the stream */
+    UINT32 held = 0;                         /* frames the device had left to play when it was last asked */
+    tt::AudioKeep keep;
     DWORD volume = 0xFFFFFFFF;
     IAudioClient_ *client = nullptr;
     IAudioRenderClient_ *render = nullptr;
@@ -430,26 +434,30 @@ MMRESULT check_format(const WAVEFORMATEX_ *f, bool direct)
 }
 bool valid_format(const WAVEFORMATEX_ *f) { return check_format(f, false) == MMSYSERR_NOERROR; }
 
-constexpr HRESULT AUDCLNT_E_DEVICE_INVALIDATED_ = (HRESULT)0x88890004L;
-void drain_invalidated(wave_out *w, std::vector<WAVEHDR_ *> &done)
+/* how the stream of a handle is opened (the caller sets flow, dur and event) */
+HRESULT open_stream(UINT dev, const WFX_EXT &fmt, tt::AudioSpec &spec, IAudioClient_ **client, void **service)
 {
-    w->invalidated = true;
-    w->paused = true;
-    for (auto &q : w->queue) { hdr_done(q.hdr); done.push_back(q.hdr); }
-    w->queue.clear();
-    w->pending.clear();
-    w->cur = 0; w->cur_off = 0; w->loop_start = (size_t)-1; w->break_loop = false;
-    w->dec_pos = w->dec_frames = 0;
+    spec.flags = 0x80040000u /* AUTOCONVERTPCM | EVENTCALLBACK */;
+    memcpy(&spec.fmt, &fmt, sizeof spec.fmt);
+    if (dev != WAVE_MAPPER && !(spec.dev = get_dev(spec.flow, dev))) return E_FAIL;
+    HRESULT hr = spec.open(client, service);
+    return hr == S_OK ? (*client)->SetEventHandle(spec.event) : hr;
+}
+/* the frames written and not yet played (lock held); of a device that went away, as many as it said last */
+UINT32 left_to_play(wave_out *w)
+{
+    UINT32 pad;
+    HRESULT hr = w->client->GetCurrentPadding(&pad);
+    if (hr == S_OK) w->held = pad;
+    else if (hr == tt::AUDIO_DEVICE_LOST) w->lost = true;
+    return w->held;
 }
 
 /* copy queued data into the endpoint buffer; returns headers that completed (to call back outside the lock) */
 void pump(wave_out *w, std::vector<WAVEHDR_ *> &done)
 {
-    if (w->invalidated) { drain_invalidated(w, done); return; }
-    UINT32 pad = 0;
-    HRESULT hr = w->client->GetCurrentPadding(&pad);
-    if (hr == AUDCLNT_E_DEVICE_INVALIDATED_) { drain_invalidated(w, done); return; }
-    if (hr != S_OK) return;
+    const UINT32 pad = left_to_play(w);
+    if (w->lost) return;
     uint64_t played = w->copied_bytes - (uint64_t)pad * w->ep_align;
     while (!w->pending.empty() && w->pending.front().second <= played) {
         WAVEHDR_ *h = w->pending.front().first;
@@ -481,14 +489,14 @@ void pump(wave_out *w, std::vector<WAVEHDR_ *> &done)
             if (frames) {
                 BYTE *dst;
                 HRESULT ghr = w->render->GetBuffer(frames, &dst);
-                if (ghr == AUDCLNT_E_DEVICE_INVALIDATED_) { drain_invalidated(w, done); return; }
-                if (ghr != S_OK) break;
+                if (ghr != S_OK) break;   /* lost: the next round notices */
                 /* samples the program has freed play as silence (inferred, Windows not recorded): the other headers and the
                  * completions keep their times */
                 bool ok = tt_poke_copy(dst, q.data + w->cur_off, (size_t)frames * w->fmt.nBlockAlign);
-                if (w->render->ReleaseBuffer(frames, ok ? 0 : 2 /* AUDCLNT_BUFFERFLAGS_SILENT */) == AUDCLNT_E_DEVICE_INVALIDATED_) { drain_invalidated(w, done); return; }
+                if (w->render->ReleaseBuffer(frames, ok ? 0 : 2 /* AUDCLNT_BUFFERFLAGS_SILENT */) == tt::AUDIO_DEVICE_LOST) break;
                 w->cur_off += frames * w->fmt.nBlockAlign;
                 w->copied_bytes += (uint64_t)frames * w->ep_align;
+                w->held += frames;
                 room -= frames;
             }
         } else {
@@ -514,12 +522,12 @@ void pump(wave_out *w, std::vector<WAVEHDR_ *> &done)
             if (frames) {
                 BYTE *dst;
                 HRESULT ghr = w->render->GetBuffer(frames, &dst);
-                if (ghr == AUDCLNT_E_DEVICE_INVALIDATED_) { drain_invalidated(w, done); return; }
-                if (ghr != S_OK) break;
+                if (ghr != S_OK) break;   /* lost: the next round notices */
                 memcpy(dst, w->dec.data() + (size_t)w->dec_pos * w->acm.channels, (size_t)frames * w->ep_align);
-                if (w->render->ReleaseBuffer(frames, 0) == AUDCLNT_E_DEVICE_INVALIDATED_) { drain_invalidated(w, done); return; }
+                if (w->render->ReleaseBuffer(frames, 0) == tt::AUDIO_DEVICE_LOST) break;
                 w->dec_pos += frames;
                 w->copied_bytes += (uint64_t)frames * w->ep_align;
+                w->held += frames;
                 room -= frames;
             }
         }
@@ -536,20 +544,47 @@ void pump(wave_out *w, std::vector<WAVEHDR_ *> &done)
     }
 }
 
+float volume_level(DWORD vol) { return (float)std::max((WORD)vol, (WORD)(vol >> 16)) / 65535.0f; }
+/* The device went away (bug: every header came back at once, for good, and a program that takes its time from the sound ran
+ * 80 times too fast), or it may be back. Without the lock; ctrl_lock keeps the stream started or stopped meanwhile. */
+void renew(wave_out *w)
+{
+    IAudioClient_ *c = nullptr;
+    ISimpleAudioVolume_ *v = nullptr;
+    void *r = nullptr;
+    bool lost;
+    {
+        tt::ScopedLock cl_guard(w->ctrl_lock);
+        UINT32 held;
+        { tt::ScopedLock l(w->lock); lost = w->lost; held = w->held; }
+        if (!w->keep.renew(lost, !w->paused, held, w->bufsize, &c, &r)) return;
+        if (!lost) c->GetService(IID_ISimpleAudioVolume_, (void **)&v);
+        tt::ScopedLock l(w->lock);
+        w->lost = false;
+        std::swap(c, w->client);
+        if (!lost) std::swap(v, w->simple);   /* lost: the old one still sets the volume, its session outlives the stream */
+        void *old = w->render;
+        w->render = (IAudioRenderClient_ *)r;
+        r = old;
+        w->client->GetBufferSize(&w->bufsize);
+        if (w->simple && w->volume != 0xFFFFFFFF) w->simple->SetMasterVolume(volume_level(w->volume), nullptr);
+    }
+    if (lost) tt_log("winmm: the audio device went away; opening it again\n");
+    if (v) v->Release();
+    w->keep.drop(c, r, eRender_);
+}
+
 DWORD WINAPI worker(void *arg)
 {
     wave_out *w = (wave_out *)arg;
     tt_mmcss_scope mmcss("Audio");
     HRESULT co_hr = api<HRESULT (WINAPI *)(void *, DWORD)>("ole32", "CoInitializeEx")(nullptr, 0 /* COINIT_MULTITHREADED */);
-    IMMDevice_ *dev = get_dev(eRender_, w->dev);
-    HRESULT hr = dev ? dev->Activate(IID_IAudioClient_, 1, nullptr, (void **)&w->client) : E_FAIL;
-    if (hr == S_OK) hr = w->client->Initialize(0 /* SHARED */, 0x80040000u /* AUTOCONVERTPCM | EVENTCALLBACK */, 1000000 /* 100 ms */, 0, (const WAVEFORMATEX_ *)&w->wfx, nullptr);
-    if (hr == S_OK) hr = w->client->SetEventHandle(w->event);
+    w->keep.spec.dur = 1000000;   /* 100 ms */
+    w->keep.spec.event = w->event;
+    HRESULT hr = open_stream(w->dev, w->wfx, w->keep.spec, &w->client, (void **)&w->render);
     if (hr == S_OK) hr = w->client->GetBufferSize(&w->bufsize);
-    if (hr == S_OK) hr = w->client->GetService(IID_IAudioRenderClient_, (void **)&w->render);
     if (hr == S_OK) w->client->GetService(IID_ISimpleAudioVolume_, (void **)&w->simple);
     if (hr == S_OK) hr = w->client->Start();
-    if (dev) dev->Release();
     if (hr != S_OK) {
         if (w->simple) { w->simple->Release(); w->simple = nullptr; }
         if (w->render) { w->render->Release(); w->render = nullptr; }
@@ -569,13 +604,16 @@ DWORD WINAPI worker(void *arg)
     std::vector<WAVEHDR_ *> done;
     for (;;) {
         wait(w->event, 10);
+        bool lost;
         {
             tt::ScopedLock l(w->lock);
             if (w->quit) break;
             pump(w, done);
+            lost = w->lost;
         }
         for (auto *h : done) callback(w, WOM_DONE, (DWORD_PTR)h);
         done.clear();
+        if (lost || w->keep.active()) renew(w);
     }
     w->client->Stop();
     if (w->simple) { w->simple->Release(); w->simple = nullptr; }
@@ -867,7 +905,7 @@ static WINAPI MMRESULT tt_waveOutReset(HANDLE h)
             tt::ScopedLock l(w->lock);
             for (auto &q : w->queue) { hdr_done(q.hdr); done.push_back(q.hdr); }
             w->queue.clear(); w->pending.clear();
-            w->cur = 0; w->cur_off = 0; w->copied_bytes = 0; w->loop_start = (size_t)-1; w->break_loop = false;
+            w->cur = 0; w->cur_off = 0; w->copied_bytes = 0; w->held = 0; w->loop_start = (size_t)-1; w->break_loop = false;
             w->dec_pos = w->dec_frames = 0;
             w->paused = false;
         }
@@ -895,8 +933,7 @@ static WINAPI MMRESULT tt_waveOutGetPosition(HANDLE h, MMTIME_ *t, UINT size)
     uint64_t frames;
     {
         tt::ScopedLock l(w->lock);
-        UINT32 pad = 0;
-        w->client->GetCurrentPadding(&pad);
+        const UINT32 pad = left_to_play(w);
         frames = div_u64_u16(w->copied_bytes, (uint16_t)w->ep_align) - pad;
     }
     /* a decoded format counts in its own bytes: frames at its average byte rate, as Wine's mapper does */
@@ -911,7 +948,6 @@ static WINAPI MMRESULT tt_waveOutGetPosition(HANDLE h, MMTIME_ *t, UINT size)
 }
 namespace {
 ISimpleAudioVolume_ *mixer_volume(UINT id, IAudioSessionControl_ **ctl = nullptr);
-float volume_level(DWORD vol) { return (float)std::max((WORD)vol, (WORD)(vol >> 16)) / 65535.0f; }
 /* the device number that waveOutGetVolume and waveOutSetVolume were given instead of a handle; -1: a handle, or nothing */
 int volume_device(HANDLE h)
 {
@@ -1038,7 +1074,9 @@ struct wave_in {
     pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
     std::deque<queued> queue;      /* added, not yet returned (WHDR_INQUEUE), filled in order */
     uint64_t bytes = 0;            /* recorded since the last reset (waveInGetPosition) */
-    bool started = false, quit = false, self_close = false, invalidated = false;
+    bool started = false, quit = false, self_close = false;
+    bool lost = false;             /* the device went away: the worker renews the stream */
+    tt::AudioKeep keep;
     IAudioClient_ *client = nullptr;
     IAudioCaptureClient_ *capture = nullptr;
     HANDLE thread = nullptr, event = nullptr;
@@ -1080,30 +1118,18 @@ void in_complete(WAVEHDR_ *h, std::vector<WAVEHDR_ *> &done)
     hdr_done(h);
     done.push_back(h);
 }
-void in_drain_invalidated(wave_in *w, std::vector<WAVEHDR_ *> &done)
-{
-    w->invalidated = true;
-    w->started = false;
-    while (!w->queue.empty()) {
-        WAVEHDR_ *hd = w->queue.front().hdr;
-        w->queue.pop_front();
-        in_complete(hd, done);
-    }
-}
 /* moves recorded packets into the queued headers (lock held); data without a header is lost, like
  * on Windows, but still counts for the position */
 void in_pump(wave_in *w, std::vector<WAVEHDR_ *> &done)
 {
-    if (w->invalidated) { in_drain_invalidated(w, done); return; }
     for (;;) {
         UINT32 next = 0;
         HRESULT hr = w->capture->GetNextPacketSize(&next);
-        if (hr == AUDCLNT_E_DEVICE_INVALIDATED_) { in_drain_invalidated(w, done); return; }
+        if (hr == tt::AUDIO_DEVICE_LOST) w->lost = true;
         if (hr != S_OK || !next) break;
         BYTE *data = nullptr; UINT32 frames = 0; DWORD flags = 0;
         hr = w->capture->GetBuffer(&data, &frames, &flags, nullptr, nullptr);
-        if (hr == AUDCLNT_E_DEVICE_INVALIDATED_) { in_drain_invalidated(w, done); return; }
-        if (hr != S_OK) break;
+        if (hr != S_OK) break;   /* lost: the next round notices */
         size_t n = (size_t)frames * w->fmt.nBlockAlign, off = 0;
         if (w->started && w->g711) {
             w->enc.resize(n);
@@ -1132,20 +1158,38 @@ void in_pump(wave_in *w, std::vector<WAVEHDR_ *> &done)
                 if (!ok || q.rec >= q.len) { WAVEHDR_ *h = q.hdr; w->queue.pop_front(); in_complete(h, done); }
             }
         }
-        if (w->capture->ReleaseBuffer(frames) == AUDCLNT_E_DEVICE_INVALIDATED_) { in_drain_invalidated(w, done); return; }
+        w->capture->ReleaseBuffer(frames);
     }
+}
+/* the device went away (bug: every header came back at once, empty, for good), or it may be back; as renew() above */
+void in_renew(wave_in *w)
+{
+    IAudioClient_ *c = nullptr;
+    void *s = nullptr;
+    bool lost;
+    {
+        tt::ScopedLock cl_guard(w->ctrl_lock);
+        { tt::ScopedLock l(w->lock); lost = w->lost; }
+        if (!w->keep.renew(lost, w->started, 0, w->wfx.rate / 5 /* 200 ms */, &c, &s)) return;
+        tt::ScopedLock l(w->lock);
+        w->lost = false;
+        std::swap(c, w->client);
+        void *old = w->capture;
+        w->capture = (IAudioCaptureClient_ *)s;
+        s = old;
+    }
+    if (lost) tt_log("winmm: the recording device went away; opening it again\n");
+    w->keep.drop(c, s, eCapture_);
 }
 DWORD WINAPI in_worker(void *arg)
 {
     wave_in *w = (wave_in *)arg;
     tt_mmcss_scope mmcss("Capture");
     HRESULT co_hr = api<HRESULT (WINAPI *)(void *, DWORD)>("ole32", "CoInitializeEx")(nullptr, 0 /* COINIT_MULTITHREADED */);
-    IMMDevice_ *dev = get_dev(eCapture_, w->dev);
-    HRESULT hr = dev ? dev->Activate(IID_IAudioClient_, 1, nullptr, (void **)&w->client) : E_FAIL;
-    if (hr == S_OK) hr = w->client->Initialize(0 /* SHARED */, 0x80040000u /* AUTOCONVERTPCM | EVENTCALLBACK */, 2000000 /* 200 ms */, 0, (const WAVEFORMATEX_ *)&w->wfx, nullptr);
-    if (hr == S_OK) hr = w->client->SetEventHandle(w->event);
-    if (hr == S_OK) hr = w->client->GetService(IID_IAudioCaptureClient_, (void **)&w->capture);
-    if (dev) dev->Release();
+    w->keep.spec.flow = eCapture_;
+    w->keep.spec.dur = 2000000;   /* 200 ms */
+    w->keep.spec.event = w->event;
+    HRESULT hr = open_stream(w->dev, w->wfx, w->keep.spec, &w->client, (void **)&w->capture);
     if (hr != S_OK) {
         if (w->capture) { w->capture->Release(); w->capture = nullptr; }
         if (w->client) { w->client->Release(); w->client = nullptr; }
@@ -1164,13 +1208,16 @@ DWORD WINAPI in_worker(void *arg)
     std::vector<WAVEHDR_ *> done;
     for (;;) {
         wait(w->event, 20);
+        bool lost;
         {
             tt::ScopedLock l(w->lock);
             if (w->quit) break;
             in_pump(w, done);
+            lost = w->lost;
         }
         for (auto *h : done) in_callback(w, WIM_DATA, (DWORD_PTR)h);
         done.clear();
+        if (lost || w->keep.active()) in_renew(w);
     }
     w->client->Stop();
     w->capture->Release();
