@@ -68,18 +68,18 @@ in the last 82.0 ms: ...; all threads: 2.7 ms, usually 2.1 ms per frame; calls: 
 presenting thread; each thread is shown with the wait of 5 ms or more that took the most of this frame (what for, and where the
 program made the call) and who ended it; what of a wait lies before the frame does not count. A thread of the chain with most of
 the CPU time held the frame up: it computed. If there is none, the last one decides: with a wait it waited for that (`time`:
-`Sleep`, or a wait that ran into its time limit; `a wake`: another thread ended a wait of which nothing more is known, on a
+`Sleep`; `for an event until its time limit`: nobody set it in time; `a wake`: another thread ended a wait of which nothing more is known, on a
 completion port for example); `without a long wait`
 it was in a call the trace does not see as a wait (reading a file, a pipe or a socket, `select`, the driver: see `fence
 waits` and `present waits`), or was kept from running. The CPU times begin when the frame became late (1.5 times the
 usual length, 5 ms at least), for the threads of the chain and the three busiest others; a busy thread outside the chain
 is not what the frame waited for. A name is the one the program gave (`SetThreadDescription`), or Linux's; a thread that is gone can have
-none, and has `(ended)` for its CPU time. The first thread after a
+none, and has `(ended)` for its CPU time; `not measured`: there are more than 512 threads. The first thread after a
 wake that Titania or the kernel made (a timer, the end of I/O) can be a helper of Titania.
 
 A line of its own, some ms after the others, says in whose code that thread computed: `82968 "Logic" from 14.1 to 60.1
 ms into the frame of 60.1 ms (44.8 ms on the CPU) was in: game.exe 71 % (+0x3e0e600 40 %, +0x299800 12 %), kernel 12 %,
-d3d12core.dll 9 %, Titania 8 % (tt_HeapAlloc 6 %); SleepEx(0) 0 x; the process read 12.3 MB, 8.1 MB from the disk` (an
+d3d12core.dll 9 %, Titania 8 % (tt_HeapAlloc 6 %); 5012 page faults + 0 from the disk; SleepEx(0) 0 x; the process read 12.3 MB, 8.1 MB from the disk` (an
 example). It is the thread of the chain with the most CPU time, or the busiest of all when none of the chain had a
 quarter of the late part: then `(not in the chain above)`, and it may have nothing to do with the frame. The kernel
 notes where it is after every ms on the CPU (`perf_event_open`; nothing runs in the thread and no signal is sent to it),
