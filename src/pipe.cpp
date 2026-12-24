@@ -2021,10 +2021,11 @@ static pipe_conn *conn_acquire(tt_object *o, tt_pipe *p, bool allow_shared = fal
     if (!allow_shared && __atomic_load_n(&p->shared, __ATOMIC_ACQUIRE)) return nullptr;
     ns_slot *sl = slot_of(p);
     uint64_t cur_gen = p->server ? (sl ? __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) : 0) : p->gen;
-    if (!cur_gen) return nullptr;
+    const bool closed = __atomic_load_n(&p->closed, __ATOMIC_ACQUIRE);   /* the slot may be another instance's, without a client too */
+    if (!cur_gen && !closed) return nullptr;
     {
         tt::ScopedLock l(p->fd_lock);
-        if (p->conn && p->conn->gen == cur_gen) {
+        if (p->conn && (p->conn->gen == cur_gen || closed)) {
             if (!allow_shared && __atomic_load_n(&p->conn->shared, __ATOMIC_ACQUIRE)) return nullptr;
             conn_ref(p->conn);
             return p->conn;
@@ -3443,7 +3444,7 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
             DWORD got = 0;
             NTSTATUS st;
             { tt::ScopedLock rl(p->rl); st = recv_locked(p, fd, (char *)buf, n, &got); }
-            if (st != ST_PENDING) {
+            if (st != ST_PENDING && !(st == ST_PIPE_BROKEN && !dq.writes.empty())) {   /* (a closed end's writes wait there) */
                 if (st == 0 || st == ST_BUFFER_OVERFLOW) { conn_drain_writes_locked(c, d, sl, done.items); conn_wake_flush(dq); }
                 action = 1; out_st = st; out_bytes = got;
             } else if (!dq.writes.empty()) {
@@ -3642,11 +3643,13 @@ void tt_pipe_last_close(tt_object *o)
                     tt::ScopedLock l(c->mu);
                     if (c->ends[wr_dir] == o) c->ends[wr_dir] = nullptr;
                     NTSTATUS self_st = sh ? ST_CANCELLED : ST_PIPE_BROKEN;
-                    /* Cancel this end's own pending ops (including synchronous queued writes where writer_obj == nullptr) */
+                    /* This end's own pending reads and synchronous queued writes (writer_obj == nullptr) end; an overlapped
+                     * write stays until the other end reads it or closes (q1440.broken.write.*.overlapped.own_handle_closed:
+                     * ends=0 Internal 103; bug: it ended with C000014B and its data was lost) */
                     auto &wqs = c->dir[wr_dir].writes;
                     for (auto it = wqs.begin(); it != wqs.end(); ) {
                         pipe_pw *w = *it;
-                        if (w->writer_obj == o || w->sync_efd >= 0) {
+                        if ((sh && w->writer_obj == o) || w->sync_efd >= 0) {
                             pipe_pw_dec_bytes(c->dir[wr_dir], w->len - w->off);
                             it = wqs.erase(it);
                             pipe_pw_finish_locked(w, self_st, done.items);
@@ -4164,7 +4167,7 @@ static WINAPI BOOL tt_DisconnectNamedPipe(HANDLE h)
     pipe_conn *disc_conn = nullptr;
     {
         auto it = p->n->conns.find(p->slot);
-        if (it != p->n->conns.end()) { disc_conn = it->second; p->n->conns.erase(it); }
+        if (it != p->n->conns.end() && it->second->gen == s->gen) { disc_conn = it->second; p->n->conns.erase(it); }   /* (not that of a closed instance which had the slot: its write goes on) */
     }
     __atomic_and_fetch(&ref->port_flags, (uint8_t)~0x20u, __ATOMIC_RELEASE);
     bump(p->n);
@@ -4889,7 +4892,7 @@ static BOOL peek_pipe(tt_object *o, tt_pipe *p, void *buf, DWORD n, DWORD *read,
     if (st) { tt_set_last_nt_error(p->server ? (NTSTATUS)0xC00000AD /* STATUS_INVALID_PIPE_STATE */ : st); return FALSE; }
     int fd = pin.fd;
     DWORD total = 0, msg = 0, got = 0;
-    bool bad = false;
+    bool bad = false, eof = false;
     {
         tt::ScopedLock l(p->rl);
         int q = 0;
@@ -4898,11 +4901,7 @@ static BOOL peek_pipe(tt_object *o, tt_pipe *p, void *buf, DWORD n, DWORD *read,
         total = lft + (DWORD)q;
         if (!total && !p->msg_rem) {
             struct pollfd pf = { fd, POLLIN | POLLRDHUP, 0 };
-            if (poll(&pf, 1, 0) == 1 && (pf.revents & (POLLHUP | POLLRDHUP)) && (ioctl(fd, FIONREAD, &q) < 0 || !(total = (DWORD)q))) {   /* eof_recheck */
-                NTSTATUS e = eof_status(p);
-                tt_set_last_nt_error(e);
-                return FALSE;
-            }
+            eof = poll(&pf, 1, 0) == 1 && (pf.revents & (POLLHUP | POLLRDHUP)) && (ioctl(fd, FIONREAD, &q) < 0 || !(total = (DWORD)q));   /* eof_recheck */
         }
         if (p->message) {
             if (lft || p->msg_rem) msg = lft + p->msg_rem;
@@ -4952,6 +4951,7 @@ static BOOL peek_pipe(tt_object *o, tt_pipe *p, void *buf, DWORD n, DWORD *read,
             tt::ScopedLock cl(c->mu);
             const auto &wqs = c->dir[rd_dir].writes;
             if (!wqs.empty()) {
+                eof = false;   /* (what a closed end still had to write) */
                 uint64_t pw_sum = c->dir[rd_dir].write_bytes;
                 if (p->message) {
                     if (total == 0 && msg == 0) {
@@ -4981,9 +4981,10 @@ static BOOL peek_pipe(tt_object *o, tt_pipe *p, void *buf, DWORD n, DWORD *read,
             }
         }
         conn_unref(c);
-    } else {
+    } else if (!eof) {
         xpw_peek(p, buf, n, got, total, msg, bad);
     }
+    if (eof) { tt_set_last_nt_error(eof_status(p)); return FALSE; }
     return peek_out(bad, read, got, avail, total, left, msg - got);
 }
 /* an anonymous pipe or another fd: bytes available, peeked without consuming (tee) */

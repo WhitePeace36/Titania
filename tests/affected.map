@@ -8878,6 +8878,7 @@ src/spawn.cpp                  ^test_pipes_1440_others\b
 src/util/sleep_flag.h          ^(test_pipes_1440|test_cancel_stop_1440|pipe\b)
 tests/test_pipes_1440.c        ^(test_pipes_1440|pipes_wakes)
 # test_ports_1440: completion packets and the results they belong to; writes that outlive their handle
+src/pipe.cpp                   ^test_ports_1440_closed\b
 src/iocp.cpp                   ^test_ports_1440
 src/iocp_post.h                ^test_ports_1440_order\b
 src/nt_io.cpp                  ^test_ports_1440_order\b
