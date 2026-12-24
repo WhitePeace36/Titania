@@ -7,6 +7,7 @@
 #include "util/dir_sort.h"
 #include "util/dos_attrib.h"
 #include "util/dos_wild.h"
+#include "util/drive_links.h"
 #include "util/close_error.h"
 #include "util/fd_sync.h"
 #include "util/flock_ns.h"
@@ -1945,13 +1946,12 @@ bool tt_file::drive_present(int i)
     return !stat(link, &st) && S_ISDIR(st.st_mode);
 }
 uint32_t tt_drive_lists;   /* atomic: how often the drives or the disks (fingerprint.cpp) were listed, for the hook below */
-static WINAPI DWORD tt_GetLogicalDrives(void)
+/* the letters with a link in dosdevices (bit 0: A), read at once and not a look at each of 24 names; all when it cannot be read */
+uint32_t tt_drive_links(void)
 {
-    /* the links there are, not a look at each of 24 names */
-    DWORD m = 0, links = 0;
+    uint32_t links = 0;
     char dir[PATH_MAX];
     snprintf(dir, sizeof dir, "%s/dosdevices", tt_prefix);
-    __atomic_fetch_add(&tt_drive_lists, 1, __ATOMIC_RELAXED);
     if (DIR *d = opendir(dir)) {
         while (dirent *e = tt_readdir(d)) {
             char l = e->d_name[0] | 0x20;   /* ("D:" where the host's file system ignores case) */
@@ -1960,6 +1960,13 @@ static WINAPI DWORD tt_GetLogicalDrives(void)
         if (errno) links = ~0u;
         closedir(d);
     } else if (errno != ENOENT) links = ~0u;
+    return links;
+}
+static WINAPI DWORD tt_GetLogicalDrives(void)
+{
+    __atomic_fetch_add(&tt_drive_lists, 1, __ATOMIC_RELAXED);
+    DWORD m = 0;
+    const uint32_t links = tt_drive_links();
     for (int i = 0; i < 26; i++) if ((i == 2 || i == 25 || (links >> i & 1) || tt_no_z_exe_drive_root((char)('a' + i))) && drive_present(i)) m |= 1u << i;
     return m;
 }

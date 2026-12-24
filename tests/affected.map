@@ -11104,3 +11104,14 @@ tests/test_pool_dll_1440.c     ^test_pool_dll_1440\b
 src/threadpool.cpp             ^test_pool_timers_1440\b
 src/kuser.cpp                  ^test_pool_timers_1440 (work|wait|next)\b
 tests/test_pool_timers_1440.c  ^test_pool_timers_1440\b
+src/loader*.cpp                ^test_loader_lock_1440\b
+src/loader_internal.h          ^test_loader_lock_1440\b
+src/share.cpp                  ^test_loader_lock_1440 load\b
+tests/test_loader_lock_*       ^test_loader_lock_1440\b
+tests/load_pause.c             ^test_loader_lock_1440\b
+src/file_path.cpp              ^test_loader_search_1440 start\b
+src/fingerprint.cpp            ^test_loader_search_1440 start\b
+src/process_env.cpp            ^test_loader_search_1440 start\b
+src/regsvr32.cpp               ^test_loader_lock_1440 tools\b
+src/builtin_programs.cpp       ^test_loader_lock_1440 tools\b
+src/file_map.cpp               ^test_loader_lock_1440 links\b

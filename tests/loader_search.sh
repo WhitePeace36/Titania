@@ -12,7 +12,7 @@ ln -s proton "$t/link"
 export TITANIA_PROTON="$t/link"
 "$1" test_loader_search_1440.exe start >/dev/null 2>&1   # stages the DLLs and starts the services, which strace would wait for
 sleep 0.1                                                # (a folder that changed just now is read again)
-strace -ff --seccomp-bpf -qq -y -e trace=getdents64,readlink,openat,read -e signal=none -o "$t/s" "$1" test_loader_search_1440.exe start 2>&1 | grep -q "LOADER SEARCH start OK" || { echo "FAIL: it did not start"; exit 1; }
+strace -ff --seccomp-bpf -qq -y -e trace=getdents64,readlink,openat,read,%%stat -e signal=none -o "$t/s" "$1" test_loader_search_1440.exe start 2>&1 | grep -q "LOADER SEARCH start OK" || { echo "FAIL: it did not start"; exit 1; }
 cat "$t"/s.* >"$t/all"; ok=1
 most() { echo "$2: $1, at most $3"; [ "$1" -le "$3" ] || { echo "FAIL: $2"; ok=0; }; }
 twice=$(sed -n 's/^getdents64([0-9]*<\(.*\)>, .* = 0$/\1/p' "$t/all" | grep -e "^$t/proton" -e "/windows/sys" | sort | uniq -c | awk '$1 > 1')
@@ -21,4 +21,5 @@ twice=$(sed -n 's/^getdents64([0-9]*<\(.*\)>, .* = 0$/\1/p' "$t/all" | grep -e "
 most "$(grep -c "^readlink(\"$t/" "$t/all")" "links looked for in the path of the Proton" 8
 most "$(grep -c '^openat(.*"/proc/modules"' "$t/all")" "openings of /proc/modules" 1
 most "$(grep -c '^read([0-9]*</proc/cpuinfo>' "$t/all")" "reads of /proc/cpuinfo" 6
+most "$(grep -c '^[a-z0-9]*stat[a-z0-9]*(.*/dosdevices/[a-z]:".*ENOENT' "$t/all")" "looks at drive letters that are not there (LSE-2)" 0
 [ $ok = 1 ] && echo "LOADER SEARCH start COUNTED"

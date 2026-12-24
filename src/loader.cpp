@@ -6155,6 +6155,7 @@ static void scan_closure(tt_module *exe, std::vector<std::pair<std::string, int>
             sxs_importer = from < 0 ? exe : nullptr;
             there = find_dll(name.c_str(), found, sizeof found);
             sxs_importer = prev;
+            if (there && builtin_group(lname) && ovr != OVR_NATIVE_ONLY && other_arch_image(found)) there = false;   /* the load takes the builtin (LSR-1) */
         }
         scan_hits->push_back({ imp, low, there ? found : "", cached });
         if (there) {
@@ -6252,6 +6253,44 @@ static bool coreclr_il_image(tt_module *m)
     return tt::find_module_by_name_locked("coreclr.dll") != nullptr;
 }
 
+/* an image that map_pe made and no list has (any more) */
+static void drop_image(tt_module *m)
+{
+    extern void tt_share_image_remove(const void *key);
+    tt_share_image_remove(m->base);   /* the file is free again */
+    tt_memory_unregister(m->base);
+    tt_vm_unmap(m->base, m->size);
+    free(m->unix_path);
+    tt_heap_free(m->win_path);
+    module_free(m);
+}
+/* map_pe with the loader lock (held once) free: reading the file, its entry in the image cache and the relocations take
+ * milliseconds, and every thread that starts or ends waits for that lock (LONG-9). Nobody knows the image before module_link;
+ * the caller looks again whether the file was loaded meanwhile. NULL without an error: it has been loaded meanwhile, or it can
+ * only be mapped under the lock (no relocations). Lock order: map_lock before the loader lock, never taken under it. */
+static tt_module *map_pe_unlocked(const char *path, DWORD *err)
+{
+    static pthread_mutex_t map_lock = PTHREAD_MUTEX_INITIALIZER;
+    tt_module *m = nullptr;
+    *err = 0;
+    pthread_mutex_unlock(&tt_loader_lock);
+    {
+        tt::ScopedLock l(map_lock);
+        if (!::tt_share_image_by_inode(path)) m = map_pe(path, err);
+    }
+    pthread_mutex_lock(&tt_loader_lock);
+    return m;
+}
+/* x64: a 32-bit file named by its path in SysWOW64 is not the builtin of that name (Windows 26100, RUN17 X: 193, GetModuleHandle NULL) */
+bool tt_loader::wow64_system_dll(const char *name)
+{
+    if (!TT_64 || !strcasestr(name, "syswow64")) return false;
+    char *up = dll_unix_path(name, true);
+    const bool r = up && in_system_dir(up) && !strncasecmp(up + strlen(tt_prefix) + strlen("/drive_c/windows"), "/syswow64/", 10) && other_arch_image(up);
+    free(up);
+    return r;
+}
+
 tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked, bool dependency)
 {
     DWORD dummy; if (!err) err = &dummy;
@@ -6294,6 +6333,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
         if (full_name.empty()) full_name = in_current_dir(name);
         if (!full_name.empty()) name = full_name.c_str();
     }
+    if (by_path && wow64_system_dll(name)) { *err = 193 /* ERROR_BAD_EXE_FORMAT */; image_status = (NTSTATUS)0xC000007B; return NULL; }
     char lname[64];
     if (!from_apiset && strlen(name) < sizeof lname && strlen(apiset_lname) < sizeof lname - 4) strcpy(lname, apiset_lname);   /* (neither was cut) */
     else base_name_lower(name, lname, sizeof lname, true);
@@ -6376,6 +6416,16 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
     bool have_file = false, new_builtin = false;
     struct ScanOwner { bool on = false; ~ScanOwner() { if (on) scan_clear(); } } scan_owner;   /* this load's scan */
     bool direct_by_path = false;
+    /* the module this file is loaded as (under any name or hardlink/8.3 alias) */
+    auto from_file = [&]() -> tt_module * {
+        char *rp = realpath(path, NULL);
+        if (!rp) return NULL;
+        tt_module *o = module_by_file(rp);
+        if (!o)
+            if (const void *ib = ::tt_share_image_by_inode(rp)) o = tt::find_module_by_addr_locked(ib);
+        free(rp);
+        return o && !o->builtin && !module_dying(o) ? o : NULL;
+    };
     if (!only_builtin) {
         bool sys_path = false;
         if (by_path && !restrict_rel) {
@@ -6392,17 +6442,8 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
                 have_file = false;
             direct_by_path = have_file;
             /* this file is loaded already: an in-memory hit, before the redist scan and its PE parsing (review 138 F1) */
-            if (have_file) {
-                if (char *rp = realpath(path, NULL)) {
-                    tt_module *o = module_by_file(rp);
-                    if (!o) {
-                        if (const void *ib = ::tt_share_image_by_inode(rp))
-                            o = tt::find_module_by_addr_locked(ib);
-                    }
-                    free(rp);
-                    if (o && !o->builtin && !module_dying(o)) { module_ref(o); ldr_sync_refs(o); if (!keep_locked) pthread_mutex_unlock(&tt_loader_lock); return o; }
-                }
-            }
+            if (have_file)
+                if (tt_module *o = from_file()) return take(o);
         }
         if (!have_file) {   /* the scan's result where it searched this already (review 120 M3) */
             char bn[tt::module_name_max]; base_name_lower(name, bn, sizeof bn, false);
@@ -6488,15 +6529,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
         }
     }
     if (have_file) {
-        if (char *rp = realpath(path, NULL)) {   /* this file is loaded already (under any name or hardlink/8.3 alias) */
-            tt_module *o = module_by_file(rp);
-            if (!o) {
-                if (const void *ib = ::tt_share_image_by_inode(rp))
-                    o = tt::find_module_by_addr_locked(ib);
-            }
-            free(rp);
-            if (o && !o->builtin && !module_dying(o)) { module_ref(o); ldr_sync_refs(o); free(stands_for); if (!keep_locked) pthread_mutex_unlock(&tt_loader_lock); return o; }
-        }
+        if (tt_module *o = from_file()) { free(stands_for); return take(o); }
         TT_TRACE("loading native %s from %s\n", name, path);
         /* Microsoft's 64-bit XAudio2 2.0-2.7 keeps heap pointers in 43 bits (Windows 7's 8 TB user space): it runs on the
          * low address-space layout only (src/kernel32.cpp; review 120 L4) */
@@ -6507,7 +6540,17 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
             tt_log("%s: Microsoft's 64-bit XAudio2 2.0-2.7 needs program memory below 8 TB, which this process does not have "
                    "(TITANIA_VM_LAYOUT=legacy, an RLIMIT_AS limit or the kernel's legacy layout): it may crash\n", name);
         }
-        m = map_pe(path, err);
+        if (loader_lock_depth() == 1) {
+            tt_module *mine = map_pe_unlocked(path, err);
+            m = by_path ? NULL : find_live_module_by_name_locked(name, from_apiset);   /* another thread was first: its module */
+            if (!m) m = from_file();
+            if (m) {
+                if (mine) drop_image(mine);
+                free(stands_for);
+                return take(m);
+            }
+            m = mine || *err ? mine : map_pe(path, err);
+        } else m = map_pe(path, err);
         if (m && !strcmp(m->name, "lsteamclient.dll")) {
             extern bool tt_stage_is_owned(const char *unix_path, const char *dst_name, const char *manifest_rel);
             if (tt_stage_is_owned(path, "lsteamclient.dll", TT_64 ? ".titania-proton-dlls-64" : ".titania-proton-dlls-32"))
@@ -6594,8 +6637,6 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
              * callbacks either. No static TLS slot left: the load fails, its TLS would alias the program's block */
             if (!failed && !skip_imports && !tls_register(m)) { ierr = 8 /* ERROR_NOT_ENOUGH_MEMORY */; failed = true; }
             if (failed) {
-                extern void tt_share_image_remove(const void *key);
-                tt_share_image_remove(m->base);   /* the file is free again */
                 module_unlink(m);
                 modlist_synchronize();
                 drop_refs_to(m);   /* a cycle member it loaded (B in A->B->A) recorded m in its import_deps */
@@ -6603,13 +6644,9 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
                 free(m->fwd_deps); m->fwd_deps = NULL; m->nfwd_deps = 0;
                 for (int i = 0; i < m->nimport_deps; i++) release_and_collect(m->import_deps[i]);   /* (resolve_imports succeeded) */
                 free(m->import_deps); m->import_deps = NULL; m->nimport_deps = 0;
-                tt_memory_unregister(m->base);
-                tt_vm_unmap(m->base, m->size);
                 if (m->ldr) ddag_unlink_and_free(m->ldr->DdagNode);
                 tt_heap_free(m->ldr);
-                free(m->unix_path);
-                tt_heap_free(m->win_path);
-                module_free(m);
+                drop_image(m);
                 pthread_mutex_unlock(&tt_loader_lock); *err = ierr; return NULL;
             }
             /* Initialize MSVC /GS SecurityCookie from IMAGE_LOAD_CONFIG_DIRECTORY before sections become read-only. */

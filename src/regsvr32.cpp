@@ -5,13 +5,16 @@
  * cmdline) after DllRegisterServer, /n with /i: DllInstall only. Each DLL is loaded with
  * LOAD_WITH_ALTERED_SEARCH_PATH after OleInitialize, as Windows' regsvr32 does. Exit codes are
  * Windows': 0 done, 1 bad arguments, 2 OleInitialize failed, 3 the DLL did not load, 4 it lacks the
- * entry point, 5 the entry point failed. Without /s the result is a message box (headless Titania logs it).
+ * entry point, 5 the entry point failed. A 32-bit DLL given to the 64-bit program: that of SysWOW64 does it. Without /s the result is a message box (headless Titania logs it).
  */
 #include "titania.h"
 #include "util/ascii.h"
 #include "util/k32_alloc.h"
 #include <string>
 #include <vector>
+
+bool tt_run_in_syswow64(const char16_t *exe, const WCHAR *args, DWORD *code);   /* builtin_programs.cpp */
+void tt_append_arg(char **cl, size_t *len, const char *a);   /* process_env.cpp */
 
 namespace {
 
@@ -33,6 +36,18 @@ void message(bool silent, UINT icon, const char *fmt, const char *dll, DWORD cod
     static const char16_t cap[] = u"RegSvr32";
     api<int (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, UINT)>("user32", "MessageBoxW")(nullptr, w, (const WCHAR *)cap, icon);
     free(w);
+}
+
+/* the same switches for this one DLL */
+bool wow64_child(int argc, WCHAR **argv, const WCHAR *dll, DWORD *code)
+{
+    char *args = nullptr; size_t len = 0;
+    for (int i = 1; i < argc; i++) if (argv[i][0] == '/' || argv[i][0] == '-') tt_append_arg(&args, &len, tt::U8(argv[i]).c_str());
+    tt_append_arg(&args, &len, tt::U8(dll).c_str());
+    WCHAR *w = args ? tt_u2w(args, -1) : nullptr;
+    const bool ok = w && tt_run_in_syswow64(u"regsvr32.exe", w, code);
+    free(w); free(args);
+    return ok;
 }
 
 int regsvr32_main()
@@ -66,7 +81,8 @@ int regsvr32_main()
         tt::U8 name(d);
         HANDLE m = api<HANDLE (WINAPI *)(const WCHAR *, HANDLE, DWORD)>("kernel32", "LoadLibraryExW")(d, nullptr, 0x8);
         if (!m) {
-            DWORD e = api<DWORD (WINAPI *)(void)>("kernel32", "GetLastError")();
+            DWORD e = api<DWORD (WINAPI *)(void)>("kernel32", "GetLastError")(), code = 3;
+            if (e == 193 /* ERROR_BAD_EXE_FORMAT */ && wow64_child(argc, argv, d, &code)) { if (code) rc = (int)code; continue; }
             message(silent, 0x10, "The module \"%s\" failed to load (error %u).", name.c_str(), e);
             rc = 3;
             continue;

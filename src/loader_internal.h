@@ -137,7 +137,7 @@ extern bool tt_amd_gpu_installed(void);
 extern bool tt_gameinput_present(void);
 extern void tt_share_image_add(const void *key, const char *path);
 extern bool tt_share_image_can_map(const char *path);
-extern const void *tt_share_image_by_inode(const char *path);
+extern const void *tt_share_image_by_inode(const char *path);   /* the module of this file */
 extern __thread bool tt_fwd_loop_err;
 extern tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked, bool dependency = false);   /* keep_locked: gets whether the loader lock is still held for a native module */
 
@@ -174,6 +174,7 @@ bool msvcrt_debug_name(const char *n);   /* msvcrt.dll's debug-CRT exports, whic
 bool i386_only_export(const char *lname, const char *n);
 const char *import_dll_name(tt_module *m, const char *dll);
 bool in_system_dir(const char *unix_path);
+bool wow64_system_dll(const char *name);
 char *dll_unix_path(const char *name, bool current_only = false);   /* a by-path DLL name as a Unix path, ".dll" added as Windows does */
 std::string in_program_dir(const char *name, bool load = false);   /* a relative path as the full one of the file in the program's folder; empty: not there, or (load) of the other architecture */
 bool is_builtin_only(const char *lname);

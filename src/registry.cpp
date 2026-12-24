@@ -26,6 +26,7 @@
 #include "nt_io.h"
 #include "util/reg_name.h"
 #include "util/crc32.h"
+#include "util/drive_links.h"
 #include "util/display_guid.h"
 #include "util/fd_sync.h"
 #include "util/filetime.h"
@@ -2747,8 +2748,10 @@ std::vector<uint8_t> digital_product_id4(const std::string &pid, uint32_t instal
 static void seed_mounted_devices(Key *m)
 {
     Key *md = walk(m, u"SYSTEM\\MountedDevices", true);
+    const uint32_t links = tt_drive_links();
     for (char l = 'a'; l <= 'z'; l++) {
         if (l != 'c' && l != 'z') {
+            if (!(links >> (l - 'a') & 1)) continue;
             char p[16]; snprintf(p, sizeof p, "/dosdevices/%c:", l);
             struct stat st;
             if (stat((std::string(tt_prefix) + p).c_str(), &st) || !S_ISDIR(st.st_mode)) continue;

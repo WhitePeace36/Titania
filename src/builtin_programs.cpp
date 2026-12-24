@@ -88,6 +88,31 @@ extern int tt_conhost_main(void);     /* cli_sys_exe.cpp */
 extern int tt_wscript_main(void);     /* cli_wscript_exe.cpp */
 extern int tt_cscript_main(void);     /* cli_wscript_exe.cpp */
 
+/* rundll32 and regsvr32 of 64 bits for a 32-bit DLL (LoadLibrary: 193): as on Windows the program of that name in SysWOW64 does
+ * it, with these arguments, in this one's window and folder; its exit code. false: it did not start */
+bool tt_run_in_syswow64(const char16_t *exe, const WCHAR *args, DWORD *code)
+{
+    auto dir = (UINT (WINAPI *)(WCHAR *, UINT))tt_builtin_lookup("kernel32", "GetSystemWow64DirectoryW");
+    auto startup = (void (WINAPI *)(void *))tt_builtin_lookup("kernel32", "GetStartupInfoW");
+    auto create = (BOOL (WINAPI *)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *))tt_builtin_lookup("kernel32", "CreateProcessW");
+    auto wait = (DWORD (WINAPI *)(HANDLE, DWORD))tt_builtin_lookup("kernel32", "WaitForSingleObject");
+    auto exit_code = (BOOL (WINAPI *)(HANDLE, DWORD *))tt_builtin_lookup("kernel32", "GetExitCodeProcess");
+    auto close = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
+    WCHAR d[260];
+    if (!TT_64 || !dir(d, 260)) return false;
+    const std::u16string app = std::u16string((const char16_t *)d) + u"\\" + exe;
+    std::u16string cl = u"\"" + app + u"\" " + (const char16_t *)args;
+    alignas(16) uint8_t si[128] = {};   /* STARTUPINFOW: 104 bytes */
+    struct { HANDLE process, thread; DWORD pid, tid; } pi = {};
+    startup(si);
+    if (!create((const WCHAR *)app.c_str(), (WCHAR *)cl.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, si, &pi)) return false;
+    close(pi.thread);
+    wait(pi.process, 0xFFFFFFFFu);
+    const bool ok = exit_code(pi.process, code);
+    close(pi.process);
+    return ok;
+}
+
 static int tt_rundll32_main(void)
 {
     auto gcl = (const WCHAR *(WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCommandLineW");
@@ -102,6 +127,7 @@ static int tt_rundll32_main(void)
     else { while (*p && *p != ' ' && *p != '\t') p++; }
     while (*p == ' ' || *p == '\t') p++;
     if (!*p) return 0;
+    const WCHAR *const args = p;
     std::u16string dll;
     if (*p == '"') {
         p++;
@@ -117,7 +143,10 @@ static int tt_rundll32_main(void)
     while (*p == ' ' || *p == '\t') p++;
     if (dll.empty() || ep.empty()) return 0;
     HMODULE mod = llw((const WCHAR *)dll.c_str());
-    if (!mod) return 1;
+    if (!mod) {
+        DWORD code = 1;
+        return tt_get_last_error() == 193 /* ERROR_BAD_EXE_FORMAT */ && tt_run_in_syswow64(u"rundll32.exe", args, &code) ? (int)code : 1;
+    }
     std::string epW = ep + "W";
     if (auto fn = (void (WINAPI *)(HWND, HINSTANCE, const WCHAR *, int))gpa(mod, epW.c_str())) {
         fn(nullptr, (HINSTANCE)mod, p, 1 /* SW_SHOWNORMAL */);
