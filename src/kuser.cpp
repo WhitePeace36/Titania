@@ -560,6 +560,8 @@ static void slow_down(void)
 static int64_t cpu_ns(clockid_t id) { struct timespec ts = {}; clock_gettime(id, &ts); return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec; }
 extern bool tt_tp_starved;   /* threadpool.cpp */
 void tt_tp_tick(void);
+extern bool tt_apc_late;     /* process_suspend.cpp */
+void tt_special_apc_tick(void);
 /* our own threads (known_wait.h tt_own_thread), and their CPU time: sound that plays does not mean that the program runs.
  * One without a place counts as the program's here: the clock runs on */
 static pid_t own_tids[16];
@@ -598,6 +600,7 @@ static void *updater(void *)
         syscall(SYS_futex, &period_wake, FUTEX_WAIT_BITSET_PRIVATE, seen, &abs, NULL, FUTEX_BITSET_MATCH_ANY);
         update_clocks();
         if (__builtin_expect(__atomic_load_n(&tt_tp_starved, __ATOMIC_ACQUIRE), 0)) tt_tp_tick();   /* (the pool can make no thread: this one is there and awake) */
+        if (__builtin_expect(__atomic_load_n(&tt_apc_late, __ATOMIC_ACQUIRE), 0)) tt_special_apc_tick();
         if (__atomic_load_n(&period_wake, __ATOMIC_ACQUIRE) != seen) { look = tt_monotonic_100ns() * 100 + LOOK; continue; }   /* the program runs */
         if (st == CLOCK_RUNS && next < look) continue;
         look = next + LOOK;

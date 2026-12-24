@@ -247,6 +247,7 @@ static DWORD WINAPI sapc_inf_worker(LPVOID arg)
     Sleep(INFINITE);
     return 0;
 }
+static DWORD WINAPI sapc_fin_worker(LPVOID arg) { SetEvent((HANDLE)arg); Sleep(100); return 0; }
 static DWORD WINAPI sapc_worker(LPVOID arg)
 {
     HANDLE *evs = (HANDLE *)arg;
@@ -345,16 +346,25 @@ static void test_vm_section_rvm_direx_apc(HMODULE nt)
 #ifdef _WIN64
             CHECK(ok && g_sapc_cnt == 7);
             (void)gle;
-            /* Special APC wakes non-alertable Sleep(INFINITE) immediately */
+            /* recorded on Windows 11 26100 x64: not during a Sleep that is not alertable (q1440.special.special.Sleep; this line, wave_850.c:355:
+             * 102h), but at its end; it had to run during the Sleep here */
             HANDLE ev_r = CreateEventW(NULL, TRUE, FALSE, NULL);
             HANDLE ev_d = CreateEventW(NULL, TRUE, FALSE, NULL);
             HANDLE hinf = CreateThread(NULL, 0, sapc_inf_worker, ev_r, 0, NULL);
             WaitForSingleObject(ev_r, 2000);
             Sleep(10);
             CHECK(pQApc2(sapc_set_ev, hinf, (ULONG_PTR)ev_d, 1u));
-            CHECK(WaitForSingleObject(ev_d, 2000) == WAIT_OBJECT_0);
+            CHECK(WaitForSingleObject(ev_d, 100) == WAIT_TIMEOUT);
             TerminateThread(hinf, 0);
             WaitForSingleObject(hinf, 2000);
+            CHECK(WaitForSingleObject(ev_d, 0) == WAIT_TIMEOUT);
+            ResetEvent(ev_r);
+            HANDLE hfin = CreateThread(NULL, 0, sapc_fin_worker, ev_r, 0, NULL);
+            CHECK(WaitForSingleObject(ev_r, 2000) == WAIT_OBJECT_0);
+            Sleep(10);
+            CHECK(pQApc2(sapc_set_ev, hfin, (ULONG_PTR)ev_d, 1u));
+            CHECK(WaitForSingleObject(ev_d, 2000) == WAIT_OBJECT_0);
+            WaitForSingleObject(hfin, 2000); CloseHandle(hfin);
             CloseHandle(hinf); CloseHandle(ev_r); CloseHandle(ev_d);
 #else
             CHECK(!ok && gle == ERROR_NOT_SUPPORTED && g_sapc_cnt == 0);

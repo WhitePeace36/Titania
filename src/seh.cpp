@@ -3327,6 +3327,15 @@ extern "C" __attribute__((visibility("hidden"))) bool tt_seh_apc_enter(tt_apc_ds
     }
     return tt_nosuspend != 0;   /* false -> caller captures live host CONTEXT for lazy tag-3 unwind */
 }
+/* the calling thread's special APCs, which interrupted the program at c: walks and exceptions that leave a routine go on there */
+void tt_special_apcs_at(CONTEXT *c)
+{
+    extern void tt_run_special_apcs(void);   /* sync.cpp */
+    CONTEXT *prev = nt_continue_apc_ctx;
+    nt_continue_apc_ctx = c;
+    tt_run_special_apcs();
+    nt_continue_apc_ctx = prev;
+}
 extern "C" __attribute__((visibility("hidden"))) void tt_seh_apc_push_lazy(tt_apc_dstack_guard *g)
 {
     dstack_push((CONTEXT *)((uintptr_t)&g->caller | 3));

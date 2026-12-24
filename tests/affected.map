@@ -10972,6 +10972,16 @@ src/process_thread.cpp         ^test_exit_waits_1440\b
 src/sync.cpp                   ^test_exit_waits_1440\b
 src/threadpool.cpp             ^test_exit_waits_1440\b
 tests/test_exit_waits_1440.c   ^test_exit_waits_1440\b
+# test_special_apc_1440: when the routine of QueueUserAPC2's special flag runs (CRR-1)
+src/process_suspend.cpp        ^test_special_apc_1440\b
+src/sync.cpp                   ^test_special_apc_1440\b
+src/seh.cpp                    ^test_special_apc_1440\b
+src/instrcb.cpp                ^test_special_apc_1440\b
+src/kuser.cpp                  ^test_special_apc_1440\b
+src/ntdll_thread.cpp           ^test_special_apc_1440\b
+tests/test_special_apc_1440.c  ^test_special_apc_1440\b
+src/sync.cpp                   ^wave_850\b
+src/process_suspend.cpp        ^wave_850\b
 # Wave 1440 GL-A (wglCreateContext and other threads, wglChoosePixelFormatARB)
 src/opengl.cpp                 ^test_gl_current_1440\b
 tests/test_gl_current_1440.c   ^test_gl_current_1440\b

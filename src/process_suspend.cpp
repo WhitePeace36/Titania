@@ -10,6 +10,7 @@
 #include "util/sig_entry.h"
 #include "util/known_wait.h"
 #include "util/parked_stop.h"
+#include "util/rwlock.h"
 #include "util/win_id.h"
 #include <spawn.h>
 #include <sys/random.h>
@@ -1041,7 +1042,7 @@ static void pe_xmm_frame(pe_walk *w, struct _Unwind_Context *uc, uintptr_t ip, b
  * 1 being written or applied, 2 pending. Only the thread that runs the stack arms, shows and applies a record. */
 struct alignas(16) pe_ctx16 { CONTEXT c; };
 struct pe_rec { pe_ctx16 set, shown; uintptr_t *slot, ra, orig_slot, at; uint32_t state; uint8_t ymm; alignas(16) uint8_t ymmh[256]; };   /* ymm: the Set's YMM upper halves (ymmh) load too */
-enum { PE_RECS = 16 };
+enum { PE_RECS = 16, PE_ALL = 64 };   /* (behind PE_RECS: the returns at which a special APC runs, so that they take no Set's place) */
 static pe_rec *pe_recs;   /* allocated with the first suspension (suspend_begin) */
 /* The thread armed a record since it last looked. A raise, an unwind and a longjmp leave the call without a return to its slot:
  * seh.cpp looks before its steps into the program, and in tt_seh_leaving's instructions no thread is stopped. Without a look: the
@@ -1054,7 +1055,7 @@ static bool pe_rec_take(pe_rec *r, uint32_t v, uint32_t to) { return __atomic_co
 static int pe_rec_at(const uintptr_t *slot)
 {
     pe_rec *tab = __atomic_load_n(&pe_recs, __ATOMIC_ACQUIRE);
-    for (int i = 0; tab && i < PE_RECS; i++)
+    for (int i = 0; tab && i < PE_ALL; i++)
         if ((__atomic_load_n(&tab[i].state, __ATOMIC_ACQUIRE) & 3) == 2 && tab[i].slot == slot) return i;
     return -1;
 }
@@ -1066,19 +1067,19 @@ static uintptr_t pe_at(const uintptr_t *slot, const CONTEXT *shown)
 /* a record for a new Set pending at slot, taken (state 1; *gen: its state). Records of returns that cannot come any
  * more are freed first: the same slot (its call was left another way), slots of this stack below where it stopped
  * (sp); when none is free, slots that no longer hold tt_pe_ret_tramp or are gone (read under the guard). */
-static pe_rec *pe_rec_claim(tt_thread *t, uintptr_t *slot, uintptr_t sp, uint32_t *gen)
+static pe_rec *pe_rec_claim(tt_thread *t, uintptr_t *slot, uintptr_t sp, uint32_t *gen, bool apc = false)
 {
     pe_rec *tab = __atomic_load_n(&pe_recs, __ATOMIC_ACQUIRE);
     if (!tab) return NULL;
     uintptr_t lo = (uintptr_t)t->stack_limit, hi = (uintptr_t)t->stack_base;
     bool own = lo && sp >= lo && sp < hi;
     for (int pass = 0; pass < 2; pass++) {
-        for (int i = 0; i < PE_RECS; i++) {
+        for (int i = 0; i < PE_ALL; i++) {
             uint32_t v = __atomic_load_n(&tab[i].state, __ATOMIC_ACQUIRE);
             uintptr_t s = tab[i].at;
             if ((v & 3) == 2 && (tab[i].slot == slot || (own && s >= lo && s < sp))) pe_rec_take(&tab[i], v, 0);
         }
-        for (int i = 0; i < PE_RECS; i++) {
+        for (int i = apc ? PE_RECS : 0; i < (apc ? PE_ALL : PE_RECS); i++) {
             uint32_t v = __atomic_load_n(&tab[i].state, __ATOMIC_ACQUIRE);
             if ((v & 3) == 0 && __atomic_compare_exchange_n(&tab[i].state, &v, v + 5, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
                 *gen = v + 5;
@@ -1091,7 +1092,7 @@ static pe_rec *pe_rec_claim(tt_thread *t, uintptr_t *slot, uintptr_t sp, uint32_
         volatile uint32_t v = 0;
         if (sigsetjmp(jb, 1)) { pe_rec_take(&tab[i], v, 0); i = i + 1; }   /* its stack is gone */
         tt_unwind_guard = &jb;
-        for (; i < PE_RECS; i = i + 1) {
+        for (; i < PE_ALL; i = i + 1) {
             v = __atomic_load_n(&tab[i].state, __ATOMIC_ACQUIRE);
             if ((v & 3) == 2 && *tab[i].slot != (uintptr_t)tt_pe_ret_tramp && *tab[i].slot != tt_stack_overflow_magic()) pe_rec_take(&tab[i], v, 0);
         }
@@ -1121,7 +1122,7 @@ static void pe_unreserve(tt_thread *t)
 extern "C" void tt_pe_stack_gone(const void *lo, const void *hi)
 {
     pe_rec *tab = __atomic_load_n(&pe_recs, __ATOMIC_ACQUIRE);
-    for (int i = 0; tab && lo && i < PE_RECS; i++) {
+    for (int i = 0; tab && lo && i < PE_ALL; i++) {
         uint32_t v = __atomic_load_n(&tab[i].state, __ATOMIC_ACQUIRE);
         if ((v & 3) == 2 && (const void *)tab[i].at >= lo && (const void *)tab[i].at < hi) pe_rec_take(&tab[i], v, 0);
     }
@@ -1370,13 +1371,15 @@ static bool pe_changed(const CONTEXT *set, const CONTEXT *shown)
 }
 /* At the end of the stop (uc: where it stopped): a SetThreadContext changed the program's last frame shown; it
  * applies on the return. Bug: one record per thread: a Set inside a callback gave up one pending further out, and
- * a fiber that went on on another thread found none there (abort). */
-static void pe_arm(tt_thread *t, void *uc)
+ * a fiber that went on on another thread found none there (abort). apc: also without a change, a special APC runs there. true: pending */
+static bool pe_arm(tt_thread *t, void *uc, bool apc)
 {
     pe_rec *tab = __atomic_load_n(&pe_recs, __ATOMIC_ACQUIRE);
     CONTEXT *sctx = __atomic_load_n(&t->susp_ctx, __ATOMIC_ACQUIRE);
     CONTEXT *sshown = __atomic_load_n(&t->susp_shown, __ATOMIC_ACQUIRE);
-    if (!tab || !sctx || !sshown || (!pe_changed(sctx, sshown) && !(t->susp_ymm & 2))) return;   /* a round trip: nothing to do */
+    if (!tab || !sctx || !sshown) return false;
+    const bool set = pe_changed(sctx, sshown) || (t->susp_ymm & 2);
+    if (!set && !(apc && !t->susp_pe_pend)) return t->susp_pe_pend;   /* a round trip: nothing to do */
     uintptr_t *slot = t->susp_pe_slot;
     if (t->susp_pe_pend) {   /* still pending there: the context set is replaced (it applies against the first view) */
         pe_rec *r = &tab[t->susp_pe_rec];
@@ -1387,16 +1390,17 @@ static void pe_arm(tt_thread *t, void *uc)
             __atomic_store_n(&r->state, (v & ~3u) | 2, __ATOMIC_RELEASE);
             tt_pe_new = 1;
         }
-        return;
+        return true;
     }
     uint32_t gen;
     pe_rec *r;
     if (t->susp_pe_resv) { r = &tab[t->susp_pe_resv - 1]; gen = __atomic_load_n(&r->state, __ATOMIC_ACQUIRE); t->susp_pe_resv = 0; }
-    else r = pe_rec_claim(t, slot, UC_SP(uc), &gen);
+    else r = pe_rec_claim(t, slot, UC_SP(uc), &gen, !set);
+    if (!r && !set) return false;
     if (!r) {
         static const char msg[] = "SetThreadContext: pending return table full, dropping context change\n";
         susp_fatal_log(msg, sizeof msg - 1);
-        return;
+        return false;
     }
     r->slot = slot; r->at = pe_at(slot, sshown); r->ra = t->susp_pe_ra; r->orig_slot = tt_real_return(*slot, (uintptr_t)slot);
     memcpy(&r->shown.c, sshown, sizeof r->shown.c);
@@ -1408,6 +1412,7 @@ static void pe_arm(tt_thread *t, void *uc)
     else *slot = (uintptr_t)tt_pe_ret_tramp;
     __atomic_store_n(&r->state, (gen & ~3u) | 2, __ATOMIC_RELEASE);
     tt_pe_new = 1;
+    return true;
 }
 #ifdef __x86_64__
 /* what tt_pe_ret_tramp, read at slot, stands for */
@@ -1441,6 +1446,89 @@ extern "C" uintptr_t tt_pe_take(CONTEXT *c, uint8_t *ymmh, bool *ymm)
     return at;
 }
 #endif
+/* ---- special APCs (QueueUserAPC2 with QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC) ----
+ * The routine runs at once in a thread that computes, and when it is over in one that waits (recorded on Win11 26100, q1440.special.special.*,
+ * sweep383). The sender signals the thread (tt_special_apc_lead). In the program's code the handler sends it to tt_apc_code; in a call of the
+ * runtime, which may hold locks, the return to the program gets the trampoline above, and tt_pe_ret_apply does the same there. */
+bool tt_apc_late;   /* a thread could not be led there: tt_special_apc_tick */
+#ifdef __x86_64__
+struct apc_frame { uint64_t rip, cs, flags, rsp, ss, ax, cx, dx, bx, bp, si, di, r[8], pad[4]; uint8_t x[2752]; };   /* the first five: iretq's */
+static_assert(offsetof(apc_frame, x) == 192 && sizeof(apc_frame) == 2944, "in tt_apc_code");
+static __thread struct { uint64_t rip, rsp, flags; } apc_from;   /* where the handler took the thread from, until tt_apc_run reads it */
+extern "C" char tt_apc_code[], tt_apc_again[], tt_apc_look[], tt_apc_end[];
+/* Entered with the program's registers but rip, rsp and the flags; the stack pointer is the same from tt_apc_again to the end, so that the
+ * handler can send the thread back there when another one comes after the look at the list. (The vector registers up to AVX-512, 0xE7) */
+__asm__(".pushsection .text\n.type tt_apc_code,@function\n"
+        "    .cfi_startproc\n    .cfi_undefined %rip\n    nop\n"
+        ".globl tt_apc_code, tt_apc_again, tt_apc_look, tt_apc_end\n.hidden tt_apc_code, tt_apc_again, tt_apc_look, tt_apc_end\n"
+        "tt_apc_code:\n"
+        "    leaq -2944(%rsp), %rsp\n"
+        "    movq %rax, 40(%rsp)\n    movq %rcx, 48(%rsp)\n    movq %rdx, 56(%rsp)\n    movq %rbx, 64(%rsp)\n    movq %rbp, 72(%rsp)\n    movq %rsi, 80(%rsp)\n    movq %rdi, 88(%rsp)\n"
+        "    movq %r8, 96(%rsp)\n    movq %r9, 104(%rsp)\n    movq %r10, 112(%rsp)\n    movq %r11, 120(%rsp)\n    movq %r12, 128(%rsp)\n    movq %r13, 136(%rsp)\n    movq %r14, 144(%rsp)\n    movq %r15, 152(%rsp)\n"
+        "    xorl %eax, %eax\n    movq %rax, (%rsp)\n"
+        ".irp o,0,8,16,24,32,40,48,56\n    movq %rax, 192+512+\\o(%rsp)\n.endr\n"   /* (XSAVE's header) */
+        "    xorl %edx, %edx\n    movl $0xE7, %eax\n    xsave64 192(%rsp)\n"
+        "tt_apc_again:\n"
+        "    emms\n"   /* (room for the runtime's x87 code) */
+        "    movq %rsp, %rdi\n    call tt_apc_run\n"
+        "tt_apc_look:\n"
+        "    cmpq $0, (%rax)\n    jne tt_apc_again\n"
+        "    xorl %edx, %edx\n    movl $0xE7, %eax\n    xrstor64 192(%rsp)\n"
+        "    movq 40(%rsp), %rax\n    movq 48(%rsp), %rcx\n    movq 56(%rsp), %rdx\n    movq 64(%rsp), %rbx\n    movq 72(%rsp), %rbp\n    movq 80(%rsp), %rsi\n    movq 88(%rsp), %rdi\n"
+        "    movq 96(%rsp), %r8\n    movq 104(%rsp), %r9\n    movq 112(%rsp), %r10\n    movq 120(%rsp), %r11\n    movq 128(%rsp), %r12\n    movq 136(%rsp), %r13\n    movq 144(%rsp), %r14\n    movq 152(%rsp), %r15\n"
+        "    iretq\n"
+        "tt_apc_end:\n    .cfi_endproc\n.size tt_apc_code,.-tt_apc_code\n.popsection\n");
+extern void tt_special_apcs_at(CONTEXT *c);   /* seh.cpp */
+/* the APCs, seen by walks as interruptions of the program at f; the list, for the last look */
+extern "C" __attribute__((visibility("hidden"), used)) void *tt_apc_run(apc_frame *f)
+{
+    if (!f->rip) {
+        f->rip = apc_from.rip; f->rsp = apc_from.rsp; f->flags = apc_from.flags & ~0x4000ull;   /* (NT: iretq would fault) */
+        __asm__("movl %%cs, %k0\n    movl %%ss, %k1" : "=r"(f->cs), "=r"(f->ss));
+    }
+    alignas(16) CONTEXT c;
+    memset(&c, 0, sizeof c);
+    c.ContextFlags = CONTEXT_FULL; c.SegCs = (WORD)f->cs; c.SegSs = (WORD)f->ss; c.EFlags = (DWORD)f->flags;
+    c.Rip = f->rip; c.Rsp = f->rsp; c.Rax = f->ax; c.Rcx = f->cx; c.Rdx = f->dx; c.Rbx = f->bx; c.Rbp = f->bp; c.Rsi = f->si; c.Rdi = f->di;
+    memcpy(&c.R8, f->r, sizeof f->r);
+    memcpy(&c.FltSave, f->x, sizeof c.FltSave); c.MxCsr = c.FltSave.MxCsr;
+    tt_special_apcs_at(&c);
+    return &tt_current()->special_apcs;   /* (a routine that switches fibers may come back on another thread) */
+}
+extern "C" int tt_vm_program_prot(const void *addr);   /* kernel32_vm.cpp */
+/* From a signal handler that returns to uc: into the APC, when that is the program's code. true: it runs, or the thread looks at the list anyway */
+static bool apc_place(tt_thread *t, void *ucv)
+{
+    greg_t *g = ((ucontext_t *)ucv)->uc_mcontext.gregs;
+    const uintptr_t pc = (uintptr_t)g[REG_RIP], sp = (uintptr_t)g[REG_RSP];
+    if (pc >= (uintptr_t)tt_apc_code && pc < (uintptr_t)tt_apc_end) {
+        if (pc > (uintptr_t)tt_apc_look) g[REG_RIP] = (greg_t)(uintptr_t)tt_apc_again;
+        return true;
+    }
+    const stack_t *ss = &((ucontext_t *)ucv)->uc_stack;
+    if (tt_nosuspend || (ss->ss_size && sp - (uintptr_t)ss->ss_sp < ss->ss_size) || is_host_elf_pc(pc)) return false;
+    if (!tt_pe_code_addr(pc)) { const int prot = tt_vm_program_prot((const void *)pc); if (prot <= 0 || !(prot & 0xF0 /* PAGE_EXECUTE* */)) return false; }
+    if (sp > *(uintptr_t *)(t->teb + TEB_StackBase) || sp < *(uintptr_t *)(t->teb + TEB_StackLimit)) return false;   /* (no stack pointer now) */
+    apc_from.rip = pc; apc_from.rsp = sp; apc_from.flags = (uint64_t)g[REG_EFL];
+    g[REG_RIP] = (greg_t)(uintptr_t)tt_apc_code;
+    g[REG_RSP] = (greg_t)((sp - 128) & ~(uintptr_t)63);
+    g[REG_EFL] &= ~(greg_t)0x500;   /* DF and TF */
+    return true;
+}
+/* the processor has XSAVE, and its parts up to AVX-512 lie within apc_frame.x */
+static bool xsave_fits(void)
+{
+    unsigned a, b, c, d;
+    __asm__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
+    if (!(c >> 27 & 1)) return false;   /* OSXSAVE */
+    for (unsigned i = 2; i < 8; i++) {
+        if (!(0xE4 >> i & 1)) continue;
+        __asm__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0xD), "c"(i));
+        if (a && b + a > sizeof(apc_frame::x)) return false;
+    }
+    return true;
+}
+#endif
 /* From the fault handlers (seh.cpp, seh32.cpp): the ud2 of tt_pe_ret_tramp, reached by the return to the program.
  * The pending context goes into the signal frame. false: none is pending for this return. */
 extern "C" bool tt_pe_ret_apply(void *uc)
@@ -1452,7 +1540,7 @@ extern "C" bool tt_pe_ret_apply(void *uc)
     uintptr_t lo = t && t->stack_limit ? (uintptr_t)t->stack_limit : sp - sizeof(void *);
     int best = -1;
     uint32_t bv = 0;
-    for (int i = 0; i < PE_RECS; i++) {
+    for (int i = 0; i < PE_ALL; i++) {
         uint32_t v = __atomic_load_n(&tab[i].state, __ATOMIC_ACQUIRE);
         uintptr_t s = (uintptr_t)tab[i].slot;
         if ((v & 3) != 2) continue;
@@ -1486,6 +1574,9 @@ extern "C" bool tt_pe_ret_apply(void *uc)
     tt_context_to_ucontext(&live, uc);
     if (uint8_t *y = ymm ? tt_uc_ymmh(uc, true) : NULL) memcpy(y, ymmh, 256);
     { extern void tt_syscall_pc_set(uintptr_t pc); tt_syscall_pc_set(UC_PC(uc)); }
+#ifdef __x86_64__
+    if (t && t->special_apcs && !apc_place(t, uc)) __atomic_store_n(&tt_apc_late, true, __ATOMIC_RELEASE);
+#endif
     return true;
 }
 /* tt_thread.susp_in: 0 running; 1 stopped in the handler, susp_ctx saved; 5 the same, holding locks of an interrupted
@@ -1745,6 +1836,7 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
         __atomic_add_fetch(&susp_busy_answers, 1, __ATOMIC_RELAXED);
         __atomic_store_n(&t->susp_in, 3, __ATOMIC_RELEASE);
         futex_op(&t->susp_ack, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);
+        if (t->special_apcs) __atomic_store_n(&tt_apc_late, true, __ATOMIC_RELEASE);
         return;
     }
     /* stopped asleep for a count lock: not counted meanwhile, as TerminateThread may leave it here for good */
@@ -1801,7 +1893,11 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
     sctx = __atomic_load_n(&t->susp_ctx, __ATOMIC_ACQUIRE);
     sshown = __atomic_load_n(&t->susp_shown, __ATOMIC_ACQUIRE);
     bool dirty = t->susp_dirty, at_pe = dirty && t->susp_pe;
-    if (at_pe) pe_arm(t, ucv);   /* shown the program's last frame: applies on the return to it */
+    const bool apc = TT_64 && __atomic_load_n(&t->special_apcs, __ATOMIC_ACQUIRE);
+    /* (a wait for objects, tt_wait_q, further in than the program's frame runs it itself, at its end) */
+    bool apc_runs = apc && pe && !((uintptr_t)t->wait_q & 3) && (uintptr_t)t->wait_q >= old_sp && (uintptr_t)t->wait_q < (uintptr_t)pw.slot;
+    [[maybe_unused]] const bool at_apc = apc && !apc_runs;
+    if (at_pe || (at_apc && t->susp_pe)) apc_runs |= pe_arm(t, ucv, at_apc);   /* shown the program's last frame: applies on the return to it */
     else if (dirty && t->susp_rgn && sctx && sshown) {   /* set while it was inside a region: the changes, onto where it stopped */
         CONTEXT now;
         tt_ucontext_to_context(ucv, &now);
@@ -1838,6 +1934,10 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
         /* a context written back with the program counter it was shown: the overflow is still to come */
         if (at_overflow_return && t->so_slot && UC_PC(ucv) == (uintptr_t)t->so_ret) UC_PC_LV(ucv) = (greg_t)tt_stack_overflow_magic();
     }
+#ifdef __x86_64__
+    /* (on its way back to the program it may call the program first, a window procedure: asked again until it has returned) */
+    if (apc && (apc_runs ? at_apc && !in_waiting_syscall(ucv) : !apc_place(t, ucv))) __atomic_store_n(&tt_apc_late, true, __ATOMIC_RELEASE);
+#endif
     __atomic_store_n(&t->susp_in, 0, __ATOMIC_RELEASE);
     stop_over(t);
 }
@@ -2126,6 +2226,47 @@ WINAPI DWORD tt_SuspendThread(HANDLE h)   /* (ntdll_thread.cpp too) */
     if (t->finished) { tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1; }
     return suspend_thread(t, false);
 }
+/* what the stop handler writes to, there before the first signal (suspend_lock) */
+static void susp_alloc(tt_thread *t)
+{
+    if (!__atomic_load_n(&t->susp_ctx, __ATOMIC_ACQUIRE)) {
+        if (CONTEXT *c = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15)) {
+            memset(c, 0, sizeof(CONTEXT));
+            __atomic_store_n(&t->susp_ctx, c, __ATOMIC_RELEASE);
+        }
+    }
+    if (!__atomic_load_n(&t->susp_shown, __ATOMIC_ACQUIRE)) {
+        if (CONTEXT *c = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15)) {
+            memset(c, 0, sizeof(CONTEXT));
+            __atomic_store_n(&t->susp_shown, c, __ATOMIC_RELEASE);
+        }
+    }
+    if (!__atomic_load_n(&pe_recs, __ATOMIC_ACQUIRE)) {
+        void *n = mmap(NULL, PE_ALL * sizeof(pe_rec), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);   /* (only what is used costs memory) */
+        if (n != MAP_FAILED) __atomic_store_n(&pe_recs, (pe_rec *)n, __ATOMIC_RELEASE);
+    }
+}
+#ifdef __x86_64__
+/* t has a special APC to run (sync.cpp): it is led there by the signal of SuspendThread, without a stop */
+void tt_special_apc_lead(tt_thread *t)
+{
+    static const bool can = xsave_fits();
+    if (!can) return;   /* (a processor without XSAVE: at the end of its next wait) */
+    if (!__atomic_load_n(&t->susp_shown, __ATOMIC_ACQUIRE) || !__atomic_load_n(&pe_recs, __ATOMIC_ACQUIRE)) { tt::ScopedLock l(suspend_lock); susp_alloc(t); }
+    if (__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) && !t->suspended && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) suspend_signal(t);   /* (not started: at its start) */
+}
+/* kuser.cpp's updater: threads that were met where they could not be led into it (a few instructions, or a call of libc) are asked again */
+void tt_special_apc_tick(void)
+{
+    __atomic_store_n(&tt_apc_late, false, __ATOMIC_SEQ_CST);
+    tt::ScopedRdLock rlk(tt_threads_lock);
+    for (tt_thread *t = tt_threads; t; t = t->next)
+        if (__atomic_load_n(&t->special_apcs, __ATOMIC_ACQUIRE) && __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) && !t->suspended && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) suspend_signal(t);
+}
+#else
+void tt_special_apc_lead(tt_thread *) {}
+void tt_special_apc_tick(void) {}
+#endif
 /* The three steps of a suspension, under suspend_lock. begin: one more on the count; true if the thread has
  * to be stopped by a signal for it (gen: the request it has to acknowledge). */
 bool tt_process::suspend_begin(tt_thread *t, uint32_t *gen)
@@ -2144,23 +2285,7 @@ bool tt_process::suspend_begin(tt_thread *t, uint32_t *gen)
     const bool first = !__atomic_load_n(&t->susp_shown, __ATOMIC_ACQUIRE);
     if (first) __asm__ volatile("fxsave %0" : "=m"(fx));
 #endif
-    if (!__atomic_load_n(&t->susp_ctx, __ATOMIC_ACQUIRE)) {
-        if (CONTEXT *c = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15)) {
-            memset(c, 0, sizeof(CONTEXT));
-            __atomic_store_n(&t->susp_ctx, c, __ATOMIC_RELEASE);
-        }
-    }
-    if (!__atomic_load_n(&t->susp_shown, __ATOMIC_ACQUIRE)) {
-        if (CONTEXT *c = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15)) {
-            memset(c, 0, sizeof(CONTEXT));
-            __atomic_store_n(&t->susp_shown, c, __ATOMIC_RELEASE);
-        }
-    }
-    if (!__atomic_load_n(&pe_recs, __ATOMIC_ACQUIRE)) {
-        pe_rec *n = (pe_rec *)aligned_alloc(alignof(pe_rec), PE_RECS * sizeof(pe_rec)), *none = NULL;
-        if (n) memset(n, 0, PE_RECS * sizeof(pe_rec));
-        if (n && !__atomic_compare_exchange_n(&pe_recs, &none, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) free(n);
-    }
+    susp_alloc(t);
 #if !TT_64
     if (first) __asm__ volatile("fxrstor %0" : : "m"(fx));
 #endif
@@ -3048,6 +3173,7 @@ static void __attribute__((noreturn)) main_thread_exit(tt_thread *t, DWORD code)
     main_thread_finish_and_park(&fallback);
 }
 extern void tt_loader_unlock_for_thread_exit(void);
+extern void tt_run_special_apcs(void);   /* sync.cpp */
 extern "C" void tt_wait_cancel(tt_thread *t);   /* src/sync.cpp */
 extern "C" struct tt_fiber_park *tt_fiber_thread_exiting_off_stack(tt_thread *t, uintptr_t cur_sp);
 extern "C" void __attribute__((noreturn)) tt_thread_exit_off_stack(tt_thread *t, DWORD code, struct tt_fiber_park *park, void *exit_jmp);
@@ -3065,6 +3191,7 @@ WINAPI void __attribute__((noreturn)) tt_process::tt_ExitThread(DWORD code)
     if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);   /* from an APC or hook inside a Winsock call: no destructor runs */
     if (t->sio & 3) tt_sio_drop(t);   /* the same for a synchronous I/O wait's mark (tt::SyncIo) */
     if (__atomic_load_n(&t->wait_q, __ATOMIC_RELAXED)) tt_wait_cancel(t);   /* from WndProc inside MsgWaitForMultipleObjects: unlink stack wait blocks before siglongjmp */
+    if (__builtin_expect(t->special_apcs != NULL, 0)) tt_run_special_apcs();   /* (its call does not return, where they would run) */
     tt_seh_thread_exit();   /* drain VEH call refs & top-level filter guard if ExitThread ran inside a VEH/filter */
     if (void *ej = t->exit_jmp) {
         t->exit_jmp = nullptr;
