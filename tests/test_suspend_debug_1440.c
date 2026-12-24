@@ -10,6 +10,7 @@
  *   ticks     q1440.ways.periodic_*: a periodic timer that ticks three times meanwhile is one signal
  *   pulse     EVT-2: PulseEvent and NtPulseEvent release the threads of other processes too: a manual event's all, an automatic event's one
  *             each, none that comes later. Bug: none
+ *   pulses    EVT-2: how many of three waiters a pulse releases, as recorded (q1440.pulse.*)
  *   context   KR1-3: NtGetContextThread of the calling thread shows 53h and 2Bh in FS and GS. W19-211: ContextSwitches counts
  *             (q1440.read.*: the same while a thread waits, more after it was woken)
  *   ended     RRH-6: the main thread, and one whose own stack is a fiber's, end on an 8 KiB stack: FLS callbacks do not write below it
@@ -331,6 +332,56 @@ static void group_pulse(void)
     if (fails) TerminateProcess(pi.hProcess, 1);
 }
 
+/* ---------------------------------------------------------------- pulses: q1440.pulse.{named,inherited}.*.3_waiters, x64 = x86 */
+static const char *const pulse_way[] = { "PulseEvent", "NtPulseEvent", "PulseEvent twice" };
+static DWORD WINAPI pulsed(void *e) { return WaitForSingleObject((HANDLE)e, INFINITE); }
+/* three threads of this process wait, the other one pulses: a manual event releases all, an automatic one a thread for each pulse */
+static int pulses_child(HANDLE inh_manual, HANDLE inh_auto)
+{
+    HANDLE ev[4] = { named("p-manual", TRUE), named("p-auto", FALSE), inh_manual, inh_auto }, ready = named("p-ready", FALSE), done = named("p-done", FALSE);
+    for (int c = 0; c < 12; c++) {
+        HANDLE t[3], e = ev[c / 3];
+        const int want = c / 3 % 2 == 0 ? 3 : c % 3 == 2 ? 2 : 1;
+        int back = 0;
+        for (int i = 0; i < 3; i++) { t[i] = start(pulsed, e); if (!asleep(t[i], NULL)) { printf("FAIL: a waiter does not sleep\n"); return 1; } }
+        SetEvent(ready);
+        if (WaitForSingleObject(done, LONG_MS)) { printf("FAIL: no pulse\n"); return 1; }
+        for (DWORD t0 = GetTickCount(); back < want && GetTickCount() - t0 < 1000; Sleep(1))
+            for (int i = back = 0; i < 3; i++) back += WaitForSingleObject(t[i], 0) == WAIT_OBJECT_0;
+        Sleep(30);
+        for (int i = back = 0; i < 3; i++) back += WaitForSingleObject(t[i], 0) == WAIT_OBJECT_0;
+        CHECK(back == want, "%s %s event, %s: %d of 3 released, Windows %d", c < 6 ? "named" : "inherited", c / 3 % 2 ? "automatic" : "manual", pulse_way[c % 3], back, want);
+        CHECK(WaitForSingleObject(e, 0) == WAIT_TIMEOUT, "case %d: the event is signaled afterwards", c);
+        for (int i = 0; i < 3; i++) { while (WaitForSingleObject(t[i], 5) == WAIT_TIMEOUT) SetEvent(e); CloseHandle(t[i]); }
+        ResetEvent(e);
+    }
+    return fails != 0;
+}
+static void group_pulses(void)
+{
+    SECURITY_ATTRIBUTES inherit = { sizeof inherit, NULL, TRUE };
+    char cmd[MAX_PATH + 64];
+    STARTUPINFOA si = { .cb = sizeof si };
+    PROCESS_INFORMATION pi;
+    LONG (WINAPI *nt_pulse)(HANDLE, LONG *) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtPulseEvent");
+    HANDLE ev[4] = { named("p-manual", TRUE), named("p-auto", FALSE), CreateEventA(&inherit, TRUE, FALSE, NULL), CreateEventA(&inherit, FALSE, FALSE, NULL) };
+    HANDLE done = named("p-done", FALSE), w[2] = { named("p-ready", FALSE), NULL };
+    DWORD code = 99;
+    snprintf(cmd, sizeof cmd, "\"%s\" pulses-child %llu %llu", _pgmptr, (unsigned long long)(ULONG_PTR)ev[2], (unsigned long long)(ULONG_PTR)ev[3]);
+    fflush(stdout);
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) { printf("FAIL: CreateProcess: error %lu\n", GetLastError()); exit(1); }
+    w[1] = pi.hProcess;
+    for (int c = 0; c < 12; c++) {
+        LONG prev = 9;
+        if (WaitForMultipleObjects(2, w, FALSE, LONG_MS)) break;
+        if (c % 3 == 1) CHECK(nt_pulse(ev[c / 3], &prev) == 0 && !prev, "NtPulseEvent: previous %ld", prev);
+        else for (int i = 0; i <= c % 3 / 2; i++) CHECK(PulseEvent(ev[c / 3]), "PulseEvent: error %lu", GetLastError());
+        SetEvent(done);
+    }
+    CHECK(WaitForSingleObject(pi.hProcess, LONG_MS) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code) && !code, "the other process: %lu", code);
+    if (fails) TerminateProcess(pi.hProcess, 1);
+}
+
 /* ---------------------------------------------------------------- context */
 static DWORD WINAPI answers(void *p) { while (WaitForSingleObject((HANDLE)p, INFINITE) == WAIT_OBJECT_0 && !stop) SetEvent(spare); return 0; }
 static ULONG switches(DWORD tid)
@@ -471,11 +522,13 @@ int main(int argc, char **argv)
     never = CreateEventA(NULL, TRUE, FALSE, NULL);
     if (!queued || !hook) { printf("FAIL: no test hooks\n"); return 1; }
     if (!strcmp(g, "pulse-child")) return pulse_child();
+    if (!strcmp(g, "pulses-child") && argc > 3) return pulses_child((HANDLE)(ULONG_PTR)strtoull(argv[2], NULL, 10), (HANDLE)(ULONG_PTR)strtoull(argv[3], NULL, 10));
     if (!strcmp(g, "asleep")) group_asleep();
     else if (!strcmp(g, "storm")) group_storm();
     else if (!strcmp(g, "apc")) group_apc();
     else if (!strcmp(g, "ticks")) group_ticks();
     else if (!strcmp(g, "pulse")) group_pulse();
+    else if (!strcmp(g, "pulses")) group_pulses();
     else if (!strcmp(g, "context")) group_context();
     else if (!strcmp(g, "ended")) group_ended();
     else if (!strcmp(g, "moved")) group_moved();
