@@ -1637,13 +1637,14 @@ extern bool tt_mailslot_any(void);                                       /* kern
 extern bool tt_mailslot_cancel(tt_object *o, void *ov, tt_thread *only);
 extern void tt_mailslot_last_close(tt_object *o);
 extern bool tt_mailslot_cancel_sync(uint64_t serial);
-/* the object's pending operations: all, the one with this OVERLAPPED, or those a thread issued */
+/* the object's pending operations: all, the one with this OVERLAPPED, or those a thread issued. ST_PIPE_BROKEN is the last close of a pipe
+ * end: its writes wait on (tt_pipe_last_close) */
 static bool cancel_matching(tt_object *o, OVERLAPPED_ *ov, tt_thread *only, DWORD status = ST_CANCELLED)
 {
     bool any = false;
     tt::ScopedLock l(pend_lock);
     for (pending *p : pend)
-        if ((!o || p->o == o) && (!ov || p->ov == ov) && (!only || p->issuer == only->serial) && !p->cancelled && !p->finishing) {
+        if ((!o || p->o == o) && (!ov || p->ov == ov) && (!only || p->issuer == only->serial) && !p->cancelled && !p->finishing && !(status == ST_PIPE_BROKEN && p->write)) {
             p->cancelled = true;
             __atomic_store_n(&p->cancel_status, status, __ATOMIC_RELEASE);
             uint64_t one = 1; if (write(p->cancel, &one, 8) == 8) any = true;
@@ -1723,8 +1724,8 @@ extern void tt_pipe_last_close(tt_object *o);
 extern void tt_file_last_close(tt_object *o);
 /* the last handle of the object was closed (sync.cpp): every pending operation ends with
  * STATUS_CANCELLED, whichever thread issued it (Windows: IRP_MJ_CLEANUP); on a pipe end with STATUS_PIPE_BROKEN,
- * as NPFS completes the reads and listens it still holds (Win11: ERROR_BROKEN_PIPE, not 995; an overlapped write in
- * this process goes on, tt_pipe_last_close). The operations keep
+ * as NPFS completes the reads and listens it still holds (Win11: ERROR_BROKEN_PIPE, not 995; an overlapped write
+ * goes on, tt_pipe_last_close). The operations keep
  * their references until they complete, so the object goes away after the last completion. One that is completing
  * right now is waited for. The share mode and delete on close do not wait for the references (tt_file_last_close).
  * A synchronous ReadDirectoryChangesW ends too (Windows' CloseHandle would wait for it: see tt_dirwatch_cancel). */

@@ -102,7 +102,8 @@ constexpr uint32_t FLUSH_OF = 0x10000,     /* a FlushFileBuffers of that end wai
                    SHARED_END = 0x40000,   /* another process got that end */
                    HOLDS_REST = 0x100000,  /* a read of that end left a part of a message, which is no longer in the socket */
                    TOOK_BACK = 0x400000,   /* that end took back a long message: its empty packet may still be there (long_msg) */
-                   MANY = 0x2000000;       /* the limit of that end's socket is raised for many small pieces (quota_send) */
+                   MANY = 0x2000000,       /* the limit of that end's socket is raised for many small pieces (quota_send) */
+                   WRITES_ON = 0x8000000;  /* that end is closed, writes of its own still wait to be read (end_disconnect) */
 /* The packets of long messages (long_msg) are younger than the page: an end that knows them says so where a program of an older Titania,
  * which may have the other end, writes anew: the client in c_sqos, the server in sock_id (in the name of its socket, too; no process id
  * has this bit). */
@@ -827,6 +828,17 @@ NTSTATUS end_fd_pin(tt_object *o, tt_pipe *p, PipeFdPin &pin)
     NTSTATUS st = end_fd(o, p, &pin.fd);
     if (st || pin.fd < 0) { pin.release(); return st ? st : ST_PIPE_DISCONNECTED; }
     return 0;
+}
+/* the other end is closed, but its socket is not shut down yet (end_disconnect) */
+bool writes_on(tt_pipe *p)
+{
+    ns_slot *sl = slot_of(p);
+    return sl && ((!p->server && __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) != p->gen) || (__atomic_load_n(&sl->c_sqos, __ATOMIC_ACQUIRE) & end_bit(WRITES_ON, !p->server)));
+}
+bool other_closed(tt_pipe *p, int fd)
+{
+    struct pollfd pf = { fd, POLLRDHUP, 0 };
+    return (poll(&pf, 1, 0) == 1 && (pf.revents & (POLLHUP | POLLRDHUP | POLLERR | POLLNVAL))) || writes_on(p);
 }
 /* end of data from the other end: closed (broken), or this client was disconnected */
 NTSTATUS eof_status(tt_pipe *p) { return client_dropped(p) ? ST_PIPE_DISCONNECTED : ST_PIPE_BROKEN; }
@@ -1563,8 +1575,7 @@ static DWORD nowait_room(tt_pipe *p, int fd)
     ns_slot *sl = slot_of(p);
     uint32_t quota = sl ? (p->server ? sl->out_size : sl->in_size) : 0;
     struct pollfd pf = { fd, 0, 0 };
-    if (!quota || (!p->server && __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) != p->gen)
-        || (poll(&pf, 1, 0) == 1 && (pf.revents & (POLLHUP | POLLERR | POLLNVAL)))) return UINT32_MAX;
+    if (!quota || writes_on(p) || (poll(&pf, 1, 0) == 1 && (pf.revents & (POLLHUP | POLLERR | POLLNVAL)))) return UINT32_MAX;
     uint64_t wr = __atomic_load_n(p->server ? &sl->s_wr : &sl->c_wr, __ATOMIC_ACQUIRE);
     uint64_t rd = __atomic_load_n(p->server ? &sl->c_rd : &sl->s_rd, __ATOMIC_ACQUIRE);
     uint64_t used = wr > rd ? wr - rd : 0;
@@ -1920,7 +1931,7 @@ static void slot_accept_drop(tt_pipe *p)
 {
     if (p->n) slot_accept_drop_locked(p, 1);
 }
-static void end_disconnect(tt_object *o, tt_pipe *p);
+static void end_disconnect(tt_object *o, tt_pipe *p, bool writes_wait = false);
 /* iocp.cpp: an overlapped ConnectNamedPipe has completed (OVERLAPPED, event and port written), with
  * the client's socket fd or -1 */
 void tt_pipe_accept_done(tt_object *o, int fd)
@@ -2532,6 +2543,8 @@ static void xpw_signal_cancel(tt_pipe *p, void *ovp, tt_thread *only, DWORD stat
     }
     if (!done_out) flush_pipe_done(local_done);
 }
+/* what poll says of the socket without what the close of this end itself has brought (end_disconnect shuts it down for reads) */
+static short own_close(tt_pipe *p, short events) { return __atomic_load_n(&p->closed, __ATOMIC_ACQUIRE) ? events & ~POLLRDHUP : events; }
 static void *xpw_watcher(void *arg)
 {
     xpw_op *op = (xpw_op *)arg;
@@ -2551,11 +2564,11 @@ static void *xpw_watcher(void *arg)
         for (;;) {
             uint32_t cst = __atomic_load_n(&op->cancel_status, __ATOMIC_ACQUIRE);
             if (cst) { comp_st = (NTSTATUS)cst; comp_bytes = 0; break; }
-            if (!p || !sl || __atomic_load_n(&p->closed, __ATOMIC_ACQUIRE)) {
+            if (!p || !sl) {
                 comp_st = ST_PIPE_BROKEN; comp_bytes = 0; break;
             }
             uint64_t cur_gen = __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE);
-            if (cur_gen != op->gen || __atomic_load_n(&sl->state, __ATOMIC_ACQUIRE) != S_CONNECTED) {
+            if (cur_gen != op->gen || (__atomic_load_n(&sl->state, __ATOMIC_ACQUIRE) != S_CONNECTED && !__atomic_load_n(&p->released, __ATOMIC_ACQUIRE))) {
                 comp_st = (p && !p->server && client_dropped(p)) ? ST_PIPE_DISCONNECTED : ST_PIPE_BROKEN;
                 comp_bytes = 0;
                 break;
@@ -2564,11 +2577,11 @@ static void *xpw_watcher(void *arg)
             if (!(fl & 2u) || (fl & 4u) != my_dir) {
                 comp_st = 0; comp_bytes = op->orig_n; break;
             }
-            if (peer_gone) { comp_st = ST_PIPE_BROKEN; comp_bytes = 0; break; }   /* (bug: it stayed pending for ever) */
+            if (peer_gone || writes_on(p)) { comp_st = ST_PIPE_BROKEN; comp_bytes = 0; break; }   /* (bug: it stayed pending for ever) */
             int ms = side_ms(p, side, looks, false);
-            struct pollfd pfs[4] = { { op->cancel_fd, POLLIN, 0 }, { pin.fd, POLLRDHUP, 0 }, { side.fd, POLLIN, 0 }, { side.fd >= 0 ? side_ino : -1, POLLIN, 0 } };
+            struct pollfd pfs[4] = { { op->cancel_fd, POLLIN, 0 }, { pin.fd, own_close(p, POLLRDHUP), 0 }, { side.fd, POLLIN, 0 }, { side.fd >= 0 ? side_ino : -1, POLLIN, 0 } };
             if (tt_poll_eintr(pfs, 4, ms) <= 0) continue;
-            peer_gone = pfs[1].revents;
+            peer_gone = own_close(p, pfs[1].revents);
             if (pfs[2].revents || pfs[3].revents) side.woke(pfs[3].revents);
         }
         pin.release();
@@ -2626,9 +2639,10 @@ static void *xpw_watcher(void *arg)
         } else {
             break;
         }
+        /* an overlapped write goes on when its handle is closed (tt_pipe_last_close), a blocking one and that of a shared end do not */
+        auto ends = [&]() { return __atomic_load_n(&p->closed, __ATOMIC_ACQUIRE) && (!d->ov || __atomic_load_n(&p->shared, __ATOMIC_ACQUIRE)); };
         NTSTATUS dst = (NTSTATUS)__atomic_load_n(&d->cancel_status, __ATOMIC_ACQUIRE);
-        if (!dst && (__atomic_load_n(&p->closed, __ATOMIC_ACQUIRE) ||
-                     (__atomic_load_n(&d->o->port_flags, __ATOMIC_ACQUIRE) & TT_PORT_IO_CLOSED))) {
+        if (!dst && ends()) {
             dst = __atomic_load_n(&p->shared, __ATOMIC_ACQUIRE) ? ST_CANCELLED : ST_PIPE_BROKEN;
         }
         if (!dst) {
@@ -2641,15 +2655,14 @@ static void *xpw_watcher(void *arg)
                 while (sent < rem || (d->is_msg && rem == 0)) {
                     uint32_t cst = __atomic_load_n(&d->cancel_status, __ATOMIC_ACQUIRE);
                     if (cst) { if (m.take_back(p)) dst = (NTSTATUS)cst; break; }
-                    if (__atomic_load_n(&p->closed, __ATOMIC_ACQUIRE) ||
-                        __atomic_load_n(&d->o->u.file.fd, __ATOMIC_ACQUIRE) != pin.fd) {
+                    if (ends() || __atomic_load_n(&d->o->u.file.fd, __ATOMIC_ACQUIRE) != pin.fd) {
                         dst = client_dropped(p) ? ST_PIPE_DISCONNECTED : ST_PIPE_BROKEN;
                         break;
                     }
                     NTSTATUS sst = m.sent ? m.state() : pipe_send(p, pin.fd, d->data + d->off, rem, false, &sent, false, d->o, /*xpw_drain=*/true, &m);
                     if (sst == 0) break;
                     if (sst != ST_PENDING) { dst = sst; break; }
-                    struct pollfd pf[3] = { { pin.fd, (short)(m.sent ? POLLRDHUP : POLLOUT), 0 }, { op->cancel_fd, POLLIN, 0 }, { m.told, POLLIN, 0 } };
+                    struct pollfd pf[3] = { { pin.fd, m.sent ? own_close(p, POLLRDHUP) : (short)POLLOUT, 0 }, { op->cancel_fd, POLLIN, 0 }, { m.told, POLLIN, 0 } };
                     int pr = tt_poll_eintr(pf, 3, m.sent && d->ov ? -1 : 50);   /* (a close wakes only for what has an OVERLAPPED) */
                     if (pr < 0) { dst = ST_IO_DEVICE_ERROR; break; }
                     if (pf[1].revents & POLLIN) {
@@ -2660,7 +2673,7 @@ static void *xpw_watcher(void *arg)
                     }
                     if (pf[0].revents & POLLNVAL) { dst = ST_PIPE_DISCONNECTED; break; }
                     if (m.sent && !m.state()) break;
-                    if (pf[0].revents & (POLLHUP | POLLRDHUP | POLLERR)) { dst = client_dropped(p) ? ST_PIPE_DISCONNECTED : ST_PIPE_CLOSING; break; }
+                    if (own_close(p, pf[0].revents) & (POLLHUP | POLLRDHUP | POLLERR)) { dst = client_dropped(p) ? ST_PIPE_DISCONNECTED : ST_PIPE_CLOSING; break; }
                 }
             }
         }
@@ -2918,7 +2931,7 @@ static int xpw_try_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD 
     if (!n) return 0;
     int my_d = p->server ? 0 : 1;
     uint32_t Q = p->server ? sl->out_size : sl->in_size;
-    if (!Q || n <= Q) return 0;
+    if (!Q || n <= Q || other_closed(p, o->u.file.fd)) return 0;   /* (closed: the send says so) */
     uint64_t g = p->server ? __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) : p->gen;
     if (!g) return 0;
     uint32_t *peer_rd_pend = p->server ? &sl->c_rd_pend : &sl->s_rd_pend;
@@ -3813,7 +3826,7 @@ ssize_t tt_pipe_raw_read(int fd, void *buf, size_t n, bool *rest)
 
 /* a server end gives up its instance: the slot (unless an inheriting process still holds it) and
  * the socket name, so no client can open it any more */
-static void release_instance(tt_pipe *p)
+static void release_instance(tt_pipe *p, bool writes_wait = false)
 {
     if (ns_slot *sl = p->server ? nullptr : slot_of(p); sl && (__atomic_load_n(&sl->pw_flags, __ATOMIC_ACQUIRE) & 6u) == 2u) {   /* so of a killed server: its client closes */
         guard(p->n);
@@ -3824,11 +3837,13 @@ static void release_instance(tt_pipe *p)
     guard(p->n);
     if (__atomic_exchange_n(&p->released, true, __ATOMIC_ACQ_REL)) { unguard(p->n); return; }
     if (p->slot >= 0) slot_accept_drop_locked(p, UINT32_MAX);   /* its pending connects no longer count (they complete or are cancelled later) */
-    if (p->inst_fd >= 0) { close(p->inst_fd); p->inst_fd = -1; }   /* drops this process' hold on the slot */
-    if (p->slot >= 0 && !slot_alive(p->n, p->slot)) {   /* (an inheriting process may hold it too) */
+    /* drops this process' hold on the slot. (writes_wait: the instance is gone, but its place, with their sidecar and counters, is kept
+     * until they are over: tt_pipe_release) */
+    if (p->inst_fd >= 0 && !writes_wait) { close(p->inst_fd); p->inst_fd = -1; }
+    if (p->slot >= 0 && (writes_wait || !slot_alive(p->n, p->slot))) {   /* (an inheriting process may hold it too) */
         if (p->listen_fd >= 0) unlink(sock_path(p->n, p->slot, p->sock_id).c_str());
         ns_slot *s = &p->n->pg->slots[p->slot];
-        unlink(pw_sidecar_path(p->n, p->slot, s->gen).c_str());   /* what a killed client still had to write (bug: in memory until logout) */
+        if (!writes_wait) unlink(pw_sidecar_path(p->n, p->slot, s->gen).c_str());   /* what a killed client still had to write (bug: in memory until logout) */
         __atomic_store_n(&s->state, (uint32_t)S_FREE, __ATOMIC_RELEASE);   /* disc_gen stays: a client DisconnectNamedPipe dropped is still told so (connection numbers are not reused) */
         if (!live_count(p->n)) unlink((p->n->base + ".ns").c_str());
         bump(p->n);
@@ -3839,13 +3854,23 @@ static void release_instance(tt_pipe *p)
  * reads end with ERROR_BROKEN_PIPE after the data already sent. An operation that is completing still holds the object
  * and its own copy of the socket (bug: the connection lasted until then, and the server's write right after the
  * client's CloseHandle succeeded: mio's write_disconnected, tokio's test_named_pipe_client_drop). The data the end
- * wrote is in the peer's queue already (AF_UNIX); an end another process holds too stays connected. */
-static void end_disconnect(tt_object *o, tt_pipe *p)
+ * wrote is in the peer's queue already (AF_UNIX); an end another process holds too stays connected.
+ * writes_wait: this end takes nothing any more, which WRITES_ON tells where Linux does not, but overlapped writes of its own go on. Each
+ * has a reference: the last one closes the socket. */
+static void end_disconnect(tt_object *o, tt_pipe *p, bool writes_wait)
 {
     if (__atomic_load_n(&p->shared, __ATOMIC_ACQUIRE)) return;
     __atomic_add_fetch(&p->fd_inflight, 1u, __ATOMIC_SEQ_CST);   /* a retired fd stays open (its number not reused) meanwhile */
     int fd = __atomic_load_n(&o->u.file.fd, __ATOMIC_SEQ_CST);
-    if (fd >= 0) shutdown(fd, SHUT_RDWR);
+    if (fd >= 0) shutdown(fd, writes_wait ? SHUT_RD : SHUT_RDWR);
+    if (ns_slot *sl = writes_wait ? slot_of(p) : nullptr) {
+        guard(p->n);
+        if (p->server || sl->gen == p->gen) __atomic_or_fetch(&sl->c_sqos, end_bit(WRITES_ON, p->server), __ATOMIC_SEQ_CST);
+        fchmod(p->n->fd, 0600);   /* a sidecar of the other end */
+        unguard(p->n);
+        char gone[4096];   /* what nobody reads any more: whoever waits for room in the socket finds it closed */
+        while (fd >= 0 && recv(fd, gone, sizeof gone, MSG_DONTWAIT) > 0) {}
+    }
     pipe_fd_unref(p);
 }
 /* the last handle of a pipe end was closed (iocp.cpp's tt_io_last_close): the instance goes away now,
@@ -3911,9 +3936,11 @@ void tt_pipe_last_close(tt_object *o)
             pipe_conn_finishing(c);
             conn_unref(c);
         }
-        xpw_signal_cancel(p, nullptr, nullptr, (DWORD)(sh ? ST_CANCELLED : ST_PIPE_BROKEN));
-        release_instance(p);
-        end_disconnect(o, p);
+        if (sh) xpw_signal_cancel(p, nullptr, nullptr, (DWORD)ST_CANCELLED);
+        /* overlapped writes to another process wait on, as those in this one above */
+        const bool writes_wait = !sh && (__atomic_load_n(&p->xpw_busy, __ATOMIC_ACQUIRE) || tt_async_behind(o, true));
+        release_instance(p, writes_wait);
+        end_disconnect(o, p, writes_wait);
     }
 }
 static pthread_mutex_t g_live_pipes_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -4108,7 +4135,7 @@ static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD 
         if (must_exist) err = ERROR_FILE_NOT_FOUND;
         else if (refused) err = refused;   /* (another instance of a pipe takes no descriptor) */
         else {
-            uint64_t g = pg->magic == NS_MAGIC ? pg->next_gen : 0;
+            uint64_t g = pg->magic == NS_MAGIC ? pg->next_gen : tt_monotonic_100ns();   /* (no number again that a sidecar of the name still has) */
             memset(pg, 0, sizeof *pg);
             pg->magic = NS_MAGIC; pg->next_gen = g; pg->max_inst = max_inst; pg->pipe_mode = pipe_mode & 12 /* TYPE_MESSAGE, REJECT_REMOTE_CLIENTS */;
             pg->timeout = timeout ? timeout : 50;
@@ -4135,7 +4162,7 @@ static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD 
         }
     }
     int slot = -1;
-    if (!err) { for (int i = 0; i < NSLOTS && slot < 0; i++) if (!slot_used(n, i)) slot = i; if (slot < 0) err = ERROR_PIPE_BUSY_; }
+    if (!err) { for (int i = 0; i < NSLOTS && slot < 0; i++) if (!slot_alive(n, i)) slot = i;   /* (S_FREE and alive: writes of a closed instance go on) */ if (slot < 0) err = ERROR_PIPE_BUSY_; }
     int inst = -1, ls = -1;
     tt_object *o = nullptr;
     tt_pipe *p = nullptr;
@@ -4235,11 +4262,9 @@ static WINAPI HANDLE tt_CreateNamedPipeA(const char *name, DWORD om, DWORD pm, D
 }
 /* a client came first: ERROR_PIPE_CONNECTED, or ERROR_NO_DATA when it has gone again (the server
  * must DisconnectNamedPipe; what it wrote can still be read) */
-static BOOL came_first(int fd)
+static BOOL came_first(tt_pipe *p, int fd)
 {
-    struct pollfd pf = { fd, POLLIN | POLLRDHUP, 0 };
-    bool gone = poll(&pf, 1, 0) == 1 && (pf.revents & (POLLHUP | POLLRDHUP));
-    tt_set_last_error(gone ? ERROR_NO_DATA_ : ERROR_PIPE_CONNECTED_);
+    tt_set_last_error(other_closed(p, fd) ? ERROR_NO_DATA_ : ERROR_PIPE_CONNECTED_);
     return FALSE;
 }
 /* atomically install an accepted client socket on a server pipe object; closes c if disconnected or already set */
@@ -4343,7 +4368,7 @@ static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
         PipeFdPin pin;
         if (!end_fd_pin(ref.get(), p, pin) && pin.fd >= 0) {
             mark_ov_pending();
-            return trace_ret(came_first(pin.fd));
+            return trace_ret(came_first(p, pin.fd));
         }
     }
     /* A client that is there now came before this call, unless the call itself let clients in again: that one ends the
@@ -4357,7 +4382,7 @@ static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
         if (fd < 0) { tt_set_last_error(ERROR_PIPE_NOT_CONNECTED_); return trace_ret(FALSE); }
         pin.fd = fd;
         mark_ov_pending();
-        return trace_ret(came_first(fd));
+        return trace_ret(came_first(p, fd));
     }
     if (ov) tt_overlapped_start(ov);
     if (p->nowait) { tt_set_last_error(ERROR_PIPE_LISTENING_); return trace_ret(FALSE); }
@@ -4931,18 +4956,14 @@ BOOL tt_pipe_flush(tt_object *o)
          * flush came back, and the DisconnectNamedPipe after it threw the rest away; then the counters were asked, which a pseudo console
          * and _getch, plain reads of the socket, do not count: it never came back). */
         bool rest = false;
-        if (q <= 0 && !queued && !void_only && (bits & end_bit(HOLDS_REST, !p->server))) {
-            struct pollfd pf0 = { fd, POLLRDHUP, 0 };
-            rest = !(poll(&pf0, 1, 0) == 1 && (pf0.revents & (POLLHUP | POLLRDHUP | POLLERR | POLLNVAL)));
-        }
+        if (q <= 0 && !queued && !void_only && (bits & end_bit(HOLDS_REST, !p->server))) rest = !other_closed(p, fd);
         if (q <= 0 && !queued && !rest) {
             if (had_unread && conn_broken) {
                 tt_set_last_error(conn_broken == 2u ? ERROR_PIPE_NOT_CONNECTED_ : ERROR_BROKEN_PIPE_);
                 return FALSE;
             }
             if (had_unread && !peer_read_all()) {
-                struct pollfd pf0 = { fd, POLLRDHUP, 0 };
-                if (poll(&pf0, 1, 0) == 1 && (pf0.revents & (POLLHUP | POLLRDHUP | POLLERR | POLLNVAL))) {
+                if (other_closed(p, fd)) {
                     tt_set_last_error((__atomic_load_n(&p->closed, __ATOMIC_ACQUIRE) ||
                                        __atomic_load_n(&o->u.file.fd, __ATOMIC_ACQUIRE) != fd ||
                                        client_dropped(p))
@@ -5442,8 +5463,7 @@ static WINAPI BOOL tt_TransactNamedPipe(HANDLE h, void *in, DWORD in_len, void *
     if (!p->message || !p->read_mode) return refuse((NTSTATUS)0xC00000AD /* STATUS_INVALID_PIPE_STATE */);
     int fd = pin.fd;
     /* the other end has closed: 230, also with data left; a bad buffer comes before data that waits (26100, run 26 IO, run 27 JB) */
-    struct pollfd hup = { fd, POLLRDHUP, 0 };
-    if (poll(&hup, 1, 0) == 1 && (hup.revents & (POLLRDHUP | POLLHUP))) return refuse((NTSTATUS)0xC00000AD);
+    if (other_closed(p, fd)) return refuse((NTSTATUS)0xC00000AD);
     if (out_len && !tt_mem_writable(out, out_len)) return refuse((NTSTATUS)0xC0000005);
     bool busy = false;
     {
@@ -6112,8 +6132,7 @@ static ULONG pipe_nt_state(tt_object *o, tt_pipe *p)
     DWORD le = tt_get_last_error();
     int pfd = tt_pipe_fd_acquire(o);
     if (pfd < 0) { tt_set_last_error(le); return 3; }
-    struct pollfd pf = { pfd, POLLRDHUP, 0 };
-    bool closing = poll(&pf, 1, 0) == 1 && (pf.revents & (POLLHUP | POLLRDHUP | POLLERR | POLLNVAL));
+    bool closing = other_closed(p, pfd);
     tt_pipe_fd_release(o);
     return closing ? 4 : 3;
 }

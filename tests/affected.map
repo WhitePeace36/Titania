@@ -11493,3 +11493,8 @@ src/fiber.cpp                 ^test_stack_room_1440 (fiber|sizes|locked)\b
 src/user32_hooks.cpp           ^test_stack_room_1440 hook\b
 src/sync.cpp                  ^test_stack_room_1440 (fiber|apc)\b
 tests/test_stack_room_1440.c  ^test_stack_room_1440\b
+# test_pipe_data_1440: data on its way in a pipe between two processes
+src/pipe.cpp                  ^test_pipe_data_1440\b
+src/iocp.cpp                  ^test_pipe_data_1440\b
+src/uring.cpp                 ^test_pipe_data_1440\b
+tests/test_pipe_data_1440.c   ^test_pipe_data_1440\b
