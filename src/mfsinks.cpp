@@ -13,6 +13,7 @@
  * answers end-of-segment markers once everything before them was rendered.
  */
 #include "mf_ext.h"
+#include "util/audio_keep.h"
 #include "util/clock_sync.h"
 #include "util/endian.h"
 #include "util/guest_probe.h"
@@ -179,6 +180,7 @@ constexpr const GUID &IID_IAudioRenderClient_mf = tt_wasapi::IID_IAudioRenderCli
 
 namespace tt_mfsinks {
 class Sink;
+constexpr DWORD MEAudioSessionDeviceRemoved = 315;
 
 /* what differs between the sinks */
 class Renderer {
@@ -490,6 +492,11 @@ public:
             outstanding_++;
             stream_.event(MEStreamSinkRequestSample);
         }
+    }
+    void device_removed()
+    {
+        static const GUID null = {};
+        stream_.queue()->QueueEventParamVar(MEAudioSessionDeviceRemoved, null, S_OK, nullptr);
     }
     void marker_done(Item &i, HRESULT status)
     {
@@ -1757,6 +1764,8 @@ public:
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;   /* serializes WASAPI, playback state, and volume */
     IAudioClient_ *client_ = nullptr;
     IAudioRenderClient_ *render_ = nullptr;
+    tt::AudioKeep keep_;
+    bool lost_ = false;   /* the device went away: the next render() renews the stream */
     UINT32 bufsize_ = 0, rate_ = 48000, channels_ = 2;
     DWORD mask_ = 3;
     bool playing_ = false, shut_down_ = false, eos_seen_ = false;
@@ -1842,7 +1851,7 @@ public:
         en->Release();
         if (!dev) return MF_E_NO_AUDIO_PLAYBACK_DEVICE;
         HRESULT hr = dev->Activate(IID_IAudioClient_mf, 1, nullptr, (void **)&client_);
-        dev->Release();
+        if (has_id) keep_.spec.dev = dev; else { keep_.spec.role = (int)role; dev->Release(); }
         if (hr < 0 || !client_) { client_ = nullptr; return MF_E_NO_AUDIO_PLAYBACK_DEVICE; }
         WAVEFORMATEX_ *mf = nullptr;
         client_->GetMixFormat(&mf);
@@ -1857,9 +1866,12 @@ public:
         f.Format.wFormatTag = 0xFFFE; f.Format.nChannels = (WORD)channels_; f.Format.nSamplesPerSec = rate_; f.Format.wBitsPerSample = 32;
         f.Format.nBlockAlign = (WORD)(4 * channels_); f.Format.nAvgBytesPerSec = rate_ * 4 * channels_; f.Format.cbSize = 22;
         f.wValidBitsPerSample = 32; f.dwChannelMask = mask_; f.SubFormat = MFAudioFormat_Float;
-        GUID sid = {};
-        const GUID *psid = (attrs && attrs->GetGUID(MF_AUDIO_RENDERER_ATTRIBUTE_SESSION_ID, &sid) >= 0) ? &sid : nullptr;
-        hr = client_->Initialize(0 /* shared */, 0x80000000u /* AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM */, 10000000 /* 1 s */, 0, &f.Format, psid);
+        tt::AudioSpec &spec = keep_.spec;
+        spec.flags = 0x80000000u /* AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM */;
+        spec.dur = 10000000;   /* 1 s */
+        spec.fmt = f;
+        if (attrs && attrs->GetGUID(MF_AUDIO_RENDERER_ATTRIBUTE_SESSION_ID, &spec.session) < 0) spec.session = GUID{};
+        hr = client_->Initialize(0 /* shared */, spec.flags, spec.dur, 0, &f.Format, &spec.session);
         if (hr >= 0) hr = client_->GetBufferSize(&bufsize_);
         if (hr >= 0) hr = client_->GetService(IID_IAudioRenderClient_mf, (void **)&render_);
         if (hr < 0) { tt_log("mf: the audio renderer cannot open its WASAPI stream (0x%08x)\n", (unsigned)hr); return MF_E_NO_AUDIO_PLAYBACK_DEVICE; }
@@ -1928,7 +1940,8 @@ public:
         /* no audio up to t (a gap, or a device that took nothing): silence, and the clock goes on */
         extend_locked(t);
         UINT32 pad = 0;
-        client_->GetCurrentPadding(&pad);
+        lost_ = client_->GetCurrentPadding(&pad) == tt::AUDIO_DEVICE_LOST;
+        if (lost_) pad = left_locked(now);   /* what it had would play until then: the next sample comes in time */
         LONGLONG lead = (LONGLONG)pad * 10000000 / rate_;   /* what is queued plays before this sample */
         if (t + d < now - 2000000) return DROP;              /* 200 ms late (after a seek) */
         UINT frames = len / (in_bits_ / 8 * channels_);
@@ -1937,6 +1950,37 @@ public:
         render_gen_ = gen_;
         silence_ = t > end_ + 10000 && t > now + lead ? t - now - lead : 0;
         return RENDER;
+    }
+    /* frames written and not yet due at that time */
+    UINT32 left_locked(LONGLONG now) const
+    {
+        return end_ > now ? (UINT32)std::min<LONGLONG>((end_ - now) * rate_ / 10000000, bufsize_) : 0;
+    }
+    /* The device went away, or it may be back (no lock held; bug: silence to the end, and nobody was told). On the default
+     * device the sound goes on where the default is now. The chosen device: "MEAudioSessionDeviceRemoved: raised by the audio
+     * renderer when the audio device is removed. The audio renderer is now invalid" (learn.microsoft.com): it stays silent, and
+     * its clock, which the video goes by, runs on. */
+    void renew()
+    {
+        IAudioClient_ *c = nullptr;
+        void *r = nullptr;
+        bool lost;
+        {
+            tt::ScopedLock l(lock_);
+            lost = lost_;
+            if (shut_down_ || !client_ || !(lost || keep_.active())) return;
+            if (!keep_.renew(lost, playing_, left_locked(compute_time_locked(mono_100ns())), bufsize_, &c, &r, !keep_.spec.dev)) return;
+            lost_ = false;
+            std::swap(c, client_);
+            void *old = render_;
+            render_ = (IAudioRenderClient_ *)r;
+            r = old;
+            client_->GetBufferSize(&bufsize_);
+        }
+        keep_.drop(c, r, 0);
+        if (!lost) return;
+        tt_log("mf: the audio device went away%s\n", keep_.spec.dev ? "" : "; opening it again");
+        if (keep_.spec.dev) sink->device_removed();
     }
     void render(IMFSample_ *s) override
     {
@@ -1948,9 +1992,10 @@ public:
         s->GetSampleTime(&t);
         /* in pieces of the buffer's free room: a sample longer than the buffer (over a second) never fits at once;
          * lock_ is dropped while the queued audio plays so the clock calls are not held up. A pause is waited out; a
-         * stop or a new start drops the rest, Shutdown ends the loop through abort(), a device error (unplugged) at once */
+         * stop or a new start drops the rest, Shutdown ends the loop through abort(), a device error at once */
         UINT done = 0, frames = 0, bpf = 0;
         for (;;) {
+            renew();
             {
                 tt::UnwindLock l(lock_);
                 if (shut_down_ || !client_ || !render_ || !p) break;
@@ -1959,7 +2004,9 @@ public:
                 if (!bpf) { bpf = in_bits_ / 8 * channels_; frames = len / bpf; }
                 else if (bpf != in_bits_ / 8 * channels_) break;   /* the type changed between pieces */
                 UINT32 pad = 0;
-                if (client_->GetCurrentPadding(&pad) < 0) break;
+                HRESULT hr = client_->GetCurrentPadding(&pad);
+                if (hr == tt::AUDIO_DEVICE_LOST && !lost_) { lost_ = true; continue; }
+                if (hr < 0) break;
                 BYTE *dst = nullptr;
                 UINT quiet = std::min((UINT)(silence_ * rate_ / 10000000), bufsize_ > pad ? bufsize_ - pad : 0u);
                 silence_ = 0;
@@ -1994,8 +2041,7 @@ public:
         tt::ScopedLock l(lock_);
         if (shut_down_ || !client_) return true;
         UINT32 pad = 0;
-        client_->GetCurrentPadding(&pad);
-        return !pad || now >= end_;
+        return (client_->GetCurrentPadding(&pad) == S_OK && !pad) || now >= end_;
     }
     void on_eos_marker() override
     {
