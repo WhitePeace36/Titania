@@ -495,6 +495,32 @@ static DWORD size(const char *leaf) { WIN32_FILE_ATTRIBUTE_DATA d = { 0 }; retur
 #define FULL "There is not enough space on the disk."
 #define IN_USE "The process cannot access the file because it is being used by another process."
 #define SAID(c, code, text) do { DWORD e_ = (c); CHECK(e_ == (code) && strstr(g_out, text), "exit code %lu, said: %s", e_, g_out); } while (0)
+/* several files to a target that is no folder: all of them are still there, whole */
+static void parts(void)
+{
+    CreateDirectoryA(at("p"), NULL);
+    for (int i = 1; i < 4; i++) {
+        char x[8]; DWORD n; snprintf(x, sizeof x, "p\\x%d", i);
+        HANDLE h = CreateFileA(at(x), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); WriteFile(h, "333", i, &n, NULL); CloseHandle(h);
+    }
+}
+static void targets(void)
+{
+    static const char *const no[] = { "nodir\\", "nodir\\y" }, *const dev[] = { "nul", "nul:", "con", "\\\\.\\nul" };
+#define WHOLE() (size("p\\x1") == 1 && size("p\\x2") == 2 && size("p\\x3") == 3)
+    for (int i = 0; i < 2; i++) {
+        parts(); SAID(cmd("move /y @\\p\\* @\\%s", no[i]), 1, "Cannot move multiple files to a single file."); CHECK(WHOLE() && !is("nodir"), "%s", no[i]);
+        parts(); DeleteFileA(at("nodir")); SAID(cmd("copy /b @\\p\\* @\\%s", no[i]), 1, "0 file(s) copied."); CHECK(WHOLE() && !is("nodir"), "%s", no[i]);
+        SAID(cmd("copy /a @\\p\\* @\\%s", no[i]), 1, "0 file(s) copied."); CHECK(WHOLE() && !is("nodir"), "%s: size %lu", no[i], size("nodir"));
+        SAID(cmd("copy /b @\\p\\x2+@\\p\\x3 @\\%s", no[i]), 1, "0 file(s) copied."); CHECK(WHOLE() && !is("nodir"), "%s: size %lu", no[i], size("nodir"));
+        DeleteFileA(at("nodir"));
+    }
+    for (int i = 0; i < 4; i++) {
+        parts(); SAID(cmd("move /y @\\p\\* %s", dev[i]), 1, "Cannot move multiple files to a single file."); CHECK(WHOLE(), "%s", dev[i]);
+        parts(); SAID(cmd("copy /b @\\p\\x2+@\\p\\x3 %s", dev[i]), 0, "1 file(s) copied."); CHECK(WHOLE(), "%s", dev[i]);
+        SAID(cmd("copy /b @\\p\\* %s", dev[i]), 0, "file(s) copied."); CHECK(WHOLE(), "%s", dev[i]);
+    }
+}
 static void broken(void)
 {
     CreateDirectoryA(at("to"), NULL); CreateDirectoryA(at("moved"), NULL);
@@ -511,6 +537,7 @@ static void broken(void)
     SAID(cmd("rd /s /q @\\b_rd"), 145, "The directory is not empty."); CHECK(is("b_rd\\tt_breaks"));
     /* several files moved to one name that is no folder: each would replace the one before */
     SAID(cmd("move /y @\\whole\\* @\\no_folder"), 1, "Cannot move multiple files to a single file."); CHECK(there("whole") == 3 && !is("no_folder"));
+    targets();
 }
 static void full(const char *other)
 {
