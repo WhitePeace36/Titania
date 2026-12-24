@@ -28,7 +28,7 @@ static bool make_whole(void)
         void *p = map_piece(), *none = NULL;
         if (p == MAP_FAILED) return false;
         tt_vm_hide_range(p, PIECE);
-        if (!__atomic_compare_exchange_n(&at, &none, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) munmap(p, PIECE);
+        if (!__atomic_compare_exchange_n(&at, &none, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { tt_vm_unhide_range(p, PIECE); munmap(p, PIECE); }
     }
     return true;
 }
@@ -57,6 +57,7 @@ static void give_back(void)
     for (void *&at : pieces)
         if (void *p = __atomic_exchange_n(&at, NULL, __ATOMIC_ACQ_REL)) {
             refuse_from_now();
+            tt_vm_unhide_range(p, PIECE);   /* (static tables, nothing allocates under their lock; first: the place may be another's at once) */
             munmap(p, PIECE);
             return;
         }

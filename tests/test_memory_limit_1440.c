@@ -167,6 +167,28 @@ static BOOL names_there(void)
     for (int i = 0; i < 8000; i++) if (atoms[i] && (GetAtomNameW(atoms[i], w, 256) != 255 || w[0] != L'0' + i % 10 || w[254] != L'a')) return FALSE;
     return TRUE;
 }
+/* MLV-1: what the runtime's reserve gave back is ordinary memory for whoever gets it next, a new thread's TEB here */
+static HANDLE all_run;
+static volatile LONG nteb, nhidden;
+static DWORD CALLBACK own_teb(void *a)
+{
+    MEMORY_BASIC_INFORMATION m = { 0 };
+    (void)a;
+    if (!VirtualQuery(NtCurrentTeb(), &m, sizeof m) || m.State != MEM_COMMIT) InterlockedIncrement(&nhidden);
+    InterlockedIncrement(&nteb);
+    WaitForSingleObject(all_run, INFINITE);   /* (all of them at once: each has its own place) */
+    return 0;
+}
+static void test_tebs(void)
+{
+    HANDLE th[40];
+    all_run = CreateEventW(NULL, TRUE, FALSE, NULL);
+    for (int i = 0; i < 40; i++) { th[i] = CreateThread(NULL, 0, own_teb, NULL, 0, NULL); CHECK(th[i] != NULL, "thread %d", i); }
+    SetEvent(all_run);
+    for (int i = 0; i < 40; i++) if (th[i]) { WaitForSingleObject(th[i], INFINITE); CloseHandle(th[i]); }
+    CloseHandle(all_run);
+    CHECK(nteb == 40 && !nhidden, "VirtualQuery does not find the own TEB in %ld of %ld threads", nhidden, nteb);
+}
 static void test_full(void)
 {
     HANDLE th[THREADS];
@@ -182,6 +204,7 @@ static void test_full(void)
     CHECK(VirtualAlloc(taken[0], 0x1000, MEM_COMMIT, PAGE_READWRITE) && (*taken[0] = 1, VirtualProtect(taken[0], 0x1000, PAGE_READONLY, &old)), "reserved memory can still be used");
     /* memory given back can be had again */
     give_all();
+    test_tebs();
     BYTE *p = VirtualAlloc(NULL, 16u << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     CHECK(p != NULL, "after the program gave everything back");
     if (p) { p[0] = 1; VirtualFree(p, 0, MEM_RELEASE); }
