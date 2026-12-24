@@ -7,6 +7,11 @@
  *           (Bug: by its own instruction the thread left the wait at once, the event stayed set, a second Set found it ended.)
  *  regs     (x64) only Rip is changed in such a wait: every other register is the program's own (PTB-8; bug: the stack pointer was
  *           that of the runtime's system call stack).
+ *  below    (x86) a hijacker lays a call (8 arguments, the return address) directly below the Esp shown for a thread that waits by
+ *           ntdll's function: the call runs (SPV-1; bug: frames of the wait that went on lay there, C0000005).
+ *  step     (x64) the trap flag, set or not by the system call itself and by SetThreadContext, with the same and with a new Rip: after
+ *           the wait there is one single step at the place where the thread goes on, or none (SPV-2).
+ *  place on x86 has no entry in run_tests.sh yet and is red: there the wait still ends at once (the x86 half of PTR3-3 is open).
  */
 #include <windows.h>
 #include <winternl.h>
@@ -154,6 +159,78 @@ static void test_regs(void)
 }
 #endif
 
+#ifndef _WIN64
+/* ---- below */
+static volatile DWORD below_sum;
+static WINAPI int below_call(DWORD a, DWORD b, DWORD c, DWORD d, DWORD e, DWORD f, DWORD g, DWORD h)
+{
+    below_sum = a | b << 4 | c << 8 | d << 12 | e << 16 | f << 20 | g << 24 | h << 28;
+    return 0;
+}
+static void below_back(void) { ExitThread(6); }
+static void test_below(void)
+{
+    context c;
+    HANDLE t = CreateThread(NULL, 0, waiter, NULL, 0, NULL);
+    until_waiting(t);
+    get(t, &c);
+    DWORD frame[9] = { (DWORD)below_back, 1, 2, 3, 4, 5, 6, 7, 8 };
+    c.Esp -= sizeof frame;
+    memcpy((void *)c.Esp, frame, sizeof frame);
+    c.Eip = (DWORD)below_call;
+    set(t, &c);
+    SetEvent(event);
+    DWORD code = 0;
+    CHECK(WaitForSingleObject(t, SOON) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code == 6, "the thread's end: %lx", code);
+    CHECK(below_sum == 0x87654321, "the arguments: %lx", below_sum);
+    CloseHandle(t);
+}
+#else
+/* ---- step */
+void step_wait(HANDLE h, DWORD flag);
+extern char step_back[], step_there[];
+__asm__(".text\n"
+        "step_wait:\n movq %rcx, %r10\n movl %edx, %r11d\n xorl %edx, %edx\n xorl %r8d, %r8d\n movl $4, %eax\n"
+        " pushfq\n orq %r11, (%rsp)\n popfq\n syscall\n"
+        "step_back:\n nop\n nop\n ret\n"
+        "step_there:\n nop\n nop\n jmp step_landed\n");
+void step_landed(void) { ExitThread(6); }
+static volatile LONG steps;
+static void *volatile step_at;
+static LONG CALLBACK on_step(EXCEPTION_POINTERS *e)
+{
+    if (e->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP) return EXCEPTION_CONTINUE_SEARCH;
+    if (!steps++) step_at = e->ExceptionRecord->ExceptionAddress;
+    e->ContextRecord->EFlags &= ~0x100u;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+static DWORD WINAPI step_waiter(void *p) { step_wait(event, (DWORD)(ULONG_PTR)p); return 5; }
+static void test_step(void)
+{
+    void *veh = AddVectoredExceptionHandler(1, on_step);
+    for (int i = 0; i < 8; i++) {
+        const int made = i & 1, want = i >> 1 & 1, moved = i >> 2;
+        context c;
+        steps = 0; step_at = NULL;
+        HANDLE t = CreateThread(NULL, 0, step_waiter, (void *)(ULONG_PTR)(made ? 0x100 : 0), 0, NULL);
+        until_waiting(t);
+        get(t, &c);
+        c.EFlags = (c.EFlags & ~0x100u) | (want ? 0x100u : 0);
+        if (moved) c.Rip = (ULONG_PTR)step_there;
+        set(t, &c);
+        CHECK(WaitForSingleObject(t, 40) == WAIT_TIMEOUT && !steps, "case %d: the wait is over already, %ld steps", i, steps);
+        SetEvent(event);
+        DWORD code = 0;
+        CHECK(WaitForSingleObject(t, SOON) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code == (moved ? 6 : 5), "case %d: the thread's end: %lx", i, code);
+        /* the flag loaded with the context: behind the first instruction. The system call's own, nothing changed: at its return */
+        char *at = !want ? NULL : moved ? step_there + 1 : made ? step_back : step_back + 1;
+        CHECK(steps == want && step_at == at, "case %d (made %d, set %d, moved %d): %ld steps, at %p, not %p", i, made, want, moved, steps, step_at, (void *)at);
+        CloseHandle(t);
+    }
+    RemoveVectoredExceptionHandler(veh);
+}
+#endif
+
 int main(int argc, char **argv)
 {
     HMODULE n = GetModuleHandleA("ntdll.dll");
@@ -170,6 +247,9 @@ int main(int argc, char **argv)
     if (!strcmp(part, "place")) test_place();
 #ifdef _WIN64
     else if (!strcmp(part, "regs")) test_regs();
+    else if (!strcmp(part, "step")) test_step();
+#else
+    else if (!strcmp(part, "below")) test_below();
 #endif
     else { printf("which part?\n"); return 2; }
     CloseHandle(event); CloseHandle(port);

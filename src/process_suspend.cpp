@@ -782,8 +782,8 @@ static void context_merge(CONTEXT *now, const CONTEXT *set, const CONTEXT *shown
  * replaced by tt_pe_ret_tramp, whose ud2 the fault handlers give to tt_pe_ret_apply. Through the signal frame every
  * register and the trap flag are applied at once, so a single step traps after the first instruction of the
  * program's. The program's own system call (x64: tt_sud_nt_entry, whose frame holds the address and the stack pointer it goes on
- * with) and on i386 the call of ntdll's stub return to the program the same way: a thread that waits there goes on waiting and
- * takes the new context when the wait is over (recorded on Win11 26100, run29 sweep460 q1440.context.*).
+ * with) returns to the program the same way: a thread that waits there goes on waiting and takes the new context when the wait is
+ * over (recorded on Win11 26100, run29 sweep460 q1440.context.*; i386 through ntdll's stub leaves the wait at once, open: PTR3-3).
  * Not found (no unwind table on the way, a signal frame in between: a fault's dispatch): the host context, as before.
  * Bug: the context of a thread stopped in host code was Titania's: stack walks met host frames, a SetThreadContext
  * that moved the stack pointer left it in a dead part of the host stack, and the trap flag trapped in host code
@@ -965,7 +965,7 @@ static int cfi_enc_size(uint8_t enc)
 #endif
 struct pe_walk {
     uintptr_t pc, ra, *slot, host_ip, host_fn, called, gr[16];   /* the start of the function of host_ip (1: stopped in the program's code), and of the one it called */
-    bool started, pend, sys;   /* sys: the program's frame is a system call's (own instruction; i386: ntdll's stub) */
+    bool started, pend, sys;   /* sys: the program's frame is its own system call instruction's (x64) */
     int frames, rec;
 #ifdef __x86_64__
     uintptr_t sp0;      /* the stack pointer where the thread stopped */
@@ -1130,13 +1130,11 @@ void tt_process::pe_thread_gone(tt_thread *t)
     pe_unreserve(t);
     tt_pe_stack_gone(t->stack_limit, t->stack_base);
 }
-/* the program's own way into a system call: the function whose return goes to the program, whatever memory that lies in */
 #ifdef __x86_64__
-extern "C" char tt_sud_nt_entry[];   /* syscall.cpp: its header (guest_rsp, resume_rip = the slot, guest_rflags, ..) */
-#define PE_SYS_ENTRY tt_sud_nt_entry
-#else
-extern "C" char tt_wow64_transition[];
-#define PE_SYS_ENTRY tt_wow64_transition
+/* syscall.cpp, the program's own way into a system call: it returns to the program, whatever memory that lies in. Its header:
+ * guest_rsp, resume_rip (the slot), guest_rflags, .. Not on i386 (tt_wow64_transition): its frames and the wait's lie on the
+ * program's stack, directly below the stack pointer that would be shown, where a hijacker writes (SPV-1: it crashed the wait). */
+extern "C" char tt_sud_nt_entry[];
 #endif
 static _Unwind_Reason_Code pe_frame(struct _Unwind_Context *uc, void *arg)
 {
@@ -1161,7 +1159,9 @@ static _Unwind_Reason_Code pe_frame(struct _Unwind_Context *uc, void *arg)
     if (before) return _URC_END_OF_STACK;   /* a signal handler's code: not a call that returns to the program */
     uintptr_t *slot = (uintptr_t *)_Unwind_GetCFA(uc) - 1;   /* the callee's CFA: right above this return address */
     ip = tt_real_return(ip, (uintptr_t)slot);   /* (bug: with an overflow pending there the program's frame was not found) */
-    w->sys = w->host_fn == (uintptr_t)PE_SYS_ENTRY;
+#ifdef __x86_64__
+    w->sys = w->host_fn == (uintptr_t)tt_sud_nt_entry;
+#endif
     if (ip == (uintptr_t)tt_pe_ret_tramp) { w->slot = slot; w->pend = true; return _URC_END_OF_STACK; }
     if (!w->sys && !tt_pe_code_addr(ip)) {
         if (tt_fiber_switch_fn((uintptr_t)_Unwind_GetRegionStart(uc))) return _URC_END_OF_STACK;
@@ -1204,7 +1204,7 @@ static bool pe_find(tt_thread *t, void *uc, pe_walk *w)
             if (w->pend) ok = held == (uintptr_t)tt_pe_ret_tramp && (w->rec = pe_rec_at(w->slot)) >= 0;
             else ok = held == w->ra && w->ra > 16 && (w->sys || tt::call_before((const uint8_t *)w->ra));
 #ifndef __x86_64__
-            if (ok && !w->pend && !w->sys) w->gr[4] += ret_pop(w->host_ip);
+            if (ok && !w->pend) w->gr[4] += ret_pop(w->host_ip);
 #endif
         }
     }
