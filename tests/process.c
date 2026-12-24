@@ -1175,16 +1175,27 @@ static DWORD WINAPI tl_racer(void *arg)
     }
     return 0;
 }
-/* round 1: each thread was suspended once */
+/* what the process heap keeps of freed memory for the next blocks */
+static SIZE_T heap_free(void)
+{
+    struct { DWORD cb; SIZE_T allocated, committed, reserved, max; } hs = { sizeof hs };   /* HEAP_SUMMARY */
+    BOOL (WINAPI *summary)(HANDLE, DWORD, void *) = (void *)GetProcAddress(GetModuleHandleA("kernelbase"), "HeapSummary");
+    CHECK(summary && summary(GetProcessHeap(), 0, &hs) && hs.committed > hs.allocated);
+    return hs.committed - hs.allocated;
+}
+/* round 1: each thread was suspended once. The heap keeps more and more freed blocks until about thread 14500, 2 MB on i386 (NCE-1),
+ * which a run of 12000 threads took for 155 to 189 bytes that each one left: all of them are measured, that memory is also taken off,
+ * and the last threads must not add to it */
 static void ended_threads(int round)
 {
     tl_go = CreateEventA(NULL, TRUE, FALSE, NULL);
     DWORD code;
-    int n = sizeof(void *) == 4 ? 12000 : 20000;
+    int n = sizeof(void *) == 4 ? 18500 : 20000;
     {
-        SIZE_T before = 0;
+        SIZE_T before = 0, kept = 0, late = 0;
         for (int i = 0; i < n + 500; i++) {
-            if (i == 500) before = private_bytes();   /* (after the stack cache and the heap have settled) */
+            if (i == 500) { before = private_bytes(); kept = before - heap_free(); }   /* (after the stack cache and the heap have settled) */
+            if (i == n - 3500) late = private_bytes();
             ResetEvent(tl_go);
             HANDLE h = CreateThread(NULL, 0, tl_job, (void *)(ULONG_PTR)i, 0, NULL);
             if (!h) { CHECK(h != NULL); break; }
@@ -1195,6 +1206,10 @@ static void ended_threads(int round)
         }
         SIZE_T after = private_bytes();
         if (after > before + (SIZE_T)n * 160) { printf("FAIL: %d ended threads (%s) left %lu bytes each\n", n, round ? "suspended once" : "named", (unsigned long)((after - before) / n)); fails++; }
+        if (after > late + 4000 * 24) { printf("FAIL: the last 4000 ended threads (%s) left %lu bytes each\n", round ? "suspended once" : "named", (unsigned long)((after - late) / 4000)); fails++; }
+        const SIZE_T bare = after - heap_free();
+        if (bare > kept + (SIZE_T)n * (sizeof(void *) == 4 ? 5 : 16)) { printf("FAIL: %d ended threads (%s) left %lu bytes each beside the heap's free memory\n", n, round ? "suspended once" : "named", (unsigned long)((bare - kept) / n)); fails++; }
+        printf("%d threads: %ld bytes, the last 4000 %ld, without the heap's free memory %ld\n", n, (long)(after - before), (long)(after - late), (long)(bare - kept));
     }
     CloseHandle(tl_go);
 }
