@@ -1,6 +1,7 @@
 #!/bin/sh
 # test_env_rundir_1440: env_rundir_1440.sh TITANIA PART. Folders and limits of the host that are not the usual ones, all inside of a private folder;
 # the size of a file system, noexec and the filter of system calls need bwrap and unshare: "SKIP: ..." where they cannot be used.
+. "$(dirname "$0")/in_sandbox.sh"
 RT=$1 PART=$2 X=test_env_rundir_1440.exe
 D=$(mktemp -d /tmp/tt-env.XXXXXX) || exit 1
 trap 'rm -rf "$D"' EXIT
