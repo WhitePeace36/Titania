@@ -321,18 +321,21 @@ struct Send {
     std::vector<float> m;
     XAUDIO2_FILTER_PARAMETERS filt = { LowPassFilter, 1.0f, 1.0f };
     std::vector<Svf> fstate;
+    std::vector<float> was_m;             /* while the voice is HELD (empty: a send made since) */
+    XAUDIO2_FILTER_PARAMETERS was_filt = {};
 };
 struct Fx {
     IXAPO *xapo;
     IXAPOParameters *params;
     bool enabled, inplace, locked;
     UINT32 out_ch;
+    int8_t was = -1;   /* enabled while the voice is HELD (-1: an effect set since) */
 };
 void release_fx_list(std::vector<Fx> &list);
 struct QBuf {
     XAUDIO2_BUFFER b;
     UINT32 total, play_end, loop_begin, loop_end, pos, loops;
-    bool started, exit_loop;
+    bool started, exit_loop, was_exit;   /* was_exit: exit_loop while the voice is HELD */
     std::vector<UINT32> dpds;   /* xWMA: owned copy of XAUDIO2_BUFFER_WMA::pDecodedPacketCumulativeBytes */
 };
 enum Kind { SOURCE, SUBMIX, MASTER };
@@ -352,14 +355,23 @@ struct SendList {
     auto begin() const { return v.begin(); }
     auto end() const { return v.end(); }
 };
-struct Voice {
+/* what operation sets change, beside sends, effects and loops */
+struct Settings {
+    float vol = 1.0f, ratio = 1.0f, chvol[XAUDIO2_MAX_AUDIO_CHANNELS];
+    XAUDIO2_FILTER_PARAMETERS filt = { LowPassFilter, 1.0f, 1.0f };
+    bool started = false;
+};
+struct Voice : Settings {
+    /* TO_COME: the pass that runs has not come to this voice yet. HELD: it goes by `was` (Engine::hold) */
+    enum : uint8_t { TO_COME = 1, HELD = 2 };
+    uint8_t walk = 0;
+    Settings was;
+    const Settings &now() const { return walk & HELD ? was : *this; }
     Kind kind;
     Engine *e;
     IXAudio2Voice *iface;
     UINT32 flags = 0, in_ch = 0, in_rate = 0, out_ch = 0, stage = 0, fx_rate = 0;
     DWORD in_mask = 0;
-    float vol = 1.0f, chvol[XAUDIO2_MAX_AUDIO_CHANNELS];
-    XAUDIO2_FILTER_PARAMETERS filt = { LowPassFilter, 1.0f, 1.0f };
     std::vector<Svf> fstate;
     SendList sends;
     std::vector<Fx> fx;
@@ -367,8 +379,7 @@ struct Voice {
     /* source voices */
     SrcFormat fmt;
     IXAudio2VoiceCallback *cb = nullptr;
-    float ratio = 1.0f, max_ratio = 2.0f;
-    bool started = false;
+    float max_ratio = 2.0f;
     std::deque<QBuf> q;
     std::vector<void *> flushed;   /* OnBufferEnd for these at the next pass */
     Resampler rs;
@@ -653,6 +664,30 @@ public:
         p.opset = opset; p.v = v; p.d = d; p.op = op;
         return p;
     }
+    /* the pass that runs still sees this voice as it is now */
+    static void hold(Voice *v)
+    {
+        if (v->walk & Voice::HELD) return;
+        v->walk |= Voice::HELD;
+        v->was = *v;
+        for (Send &s : v->sends) { s.was_m = s.m; s.was_filt = s.filt; }
+        for (Fx &f : v->fx) f.was = f.enabled;
+        if (!v->q.empty()) v->q.front().was_exit = v->q.front().exit_loop;
+    }
+    /* A set takes effect in one pass: when the pass that runs has already come to one of its voices, all of them wait for the
+     * next (they started 10 ms apart, and stayed so). The parameters of effects are the effect's own: they change at once */
+    static void hold_set(std::vector<Pending> &due)
+    {
+        Voice *first = nullptr;
+        bool several = false, late = false;
+        for (Pending &p : due) {
+            if (p.dropped || p.op == OP_FX_PARAMS) continue;
+            if (!first) first = p.v;
+            several |= p.v != first;
+            late |= !(p.v->walk & Voice::TO_COME);
+        }
+        if (several && late) for (Pending &p : due) if (!p.dropped && p.op != OP_FX_PARAMS) hold(p.v);
+    }
     HRESULT commit(UINT32 opset)
     {
         EngineHold l(lock);
@@ -671,7 +706,10 @@ public:
         committing = scope;
         {
             tt_unwind_entry on_unwind(scope, commit_end);
-            for (Pending &p : due) if (!p.dropped) run_pending(p);
+            /* SetParameters runs without the lock: first, so that no pass comes between the others */
+            for (Pending &p : due) if (!p.dropped && p.op == OP_FX_PARAMS) run_pending(p);
+            if (in_pass) hold_set(due);
+            for (Pending &p : due) if (!p.dropped && p.op != OP_FX_PARAMS) run_pending(p);
         }
         commit_end(scope);
         return S_OK;

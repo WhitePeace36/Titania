@@ -385,7 +385,7 @@ void Engine::apply_fx(Voice *v, std::vector<float> *&buf, UINT32 frames, UINT32 
             out = { outb->data(), 1, frames };
         }
         IXAPO *x = f.xapo;
-        BOOL en = f.enabled;
+        BOOL en = v->walk & Voice::HELD && f.was >= 0 ? f.was : f.enabled;
         UINT32 och = f.out_ch;
         callout([&]() { tt::AppCall app; x->Process(1, &in, 1, &out, en); });
         if (out.pBuffer != in.pBuffer) buf = outb;
@@ -398,7 +398,7 @@ void Engine::apply_fx(Voice *v, std::vector<float> *&buf, UINT32 frames, UINT32 
 struct Gain {
     float g[XAUDIO2_MAX_AUDIO_CHANNELS];
     bool unity = true;
-    Gain(const Voice *v, UINT32 c) { for (UINT32 k = 0; k < c; k++) { g[k] = v->vol * v->chvol[k]; if (g[k] != 1.0f) unity = false; } }
+    Gain(const Voice *v, UINT32 c) { const Settings &s = v->now(); for (UINT32 k = 0; k < c; k++) { g[k] = s.vol * s.chvol[k]; if (g[k] != 1.0f) unity = false; } }
 };
 static void apply_gain_unlocked(float *p, UINT32 n, UINT32 c, const Gain &gain)
 {
@@ -416,8 +416,10 @@ void Engine::snapshot_sends(Voice *v)
     for (size_t i = 0; i < v->sends.size(); i++) {
         const Send &s = v->sends[i];
         size_t off = snap_mat.size();
-        snap_mat.insert(snap_mat.end(), s.m.begin(), s.m.end());
-        snap_sends.push_back({ s.dst, s.flags, s.filt, off, s.m.size(), i });
+        const bool was = v->walk & Voice::HELD && s.was_m.size() == s.m.size();
+        const std::vector<float> &m = was ? s.was_m : s.m;
+        snap_mat.insert(snap_mat.end(), m.begin(), m.end());
+        snap_sends.push_back({ s.dst, s.flags, was ? s.was_filt : s.filt, off, m.size(), i });
     }
 }
 
@@ -593,6 +595,12 @@ static void decode_pcm_adpcm(Voice *v, const SrcFormat &f, const BYTE *data, UIN
     }
 }
 
+static bool leaves_loop(const Voice *v, const QBuf &qb) { return v->walk & Voice::HELD ? qb.was_exit : qb.exit_loop; }
+static bool loops(const Voice *v, const QBuf &qb)
+{
+    return qb.b.LoopCount && !leaves_loop(v, qb) && (qb.b.LoopCount == XAUDIO2_LOOP_INFINITE || qb.loops < qb.b.LoopCount);
+}
+
 /* decodes queued data into the resampler FIFO until it holds `need` frames; makes the buffer callbacks.
  * Each decode chunk runs unlocked under dsp_busy == v, committing qb.pos under lock before clearing dsp_busy. */
 bool Engine::decode(Voice *v, UINT32 need)
@@ -608,7 +616,7 @@ bool Engine::decode(Voice *v, UINT32 need)
             if (v->dead || quit) return false;
             continue;   /* Stop+FlushSourceBuffers (from the callback or another thread) may have freed qb: read the front again */
         }
-        bool looping = qb.b.LoopCount && !qb.exit_loop && (qb.b.LoopCount == XAUDIO2_LOOP_INFINITE || qb.loops < qb.b.LoopCount);
+        bool looping = loops(v, qb);
         UINT32 end = looping ? qb.loop_end : qb.play_end;
         if (qb.pos < end) {
             UINT32 n = need - v->rs.frames;
@@ -674,9 +682,9 @@ UINT32 Engine::bytes_required(Voice *v, UINT32 need)
 {
     UINT64 have = v->rs.frames;
     for (QBuf &qb : v->q) {
-        if (qb.b.LoopCount == XAUDIO2_LOOP_INFINITE && !qb.exit_loop) return 0;
+        if (qb.b.LoopCount == XAUDIO2_LOOP_INFINITE && !leaves_loop(v, qb)) return 0;
         UINT32 pos = qb.started ? qb.pos : qb.b.PlayBegin, loops_left = qb.b.LoopCount > qb.loops ? qb.b.LoopCount - qb.loops : 0;
-        if (qb.exit_loop) loops_left = 0;
+        if (leaves_loop(v, qb)) loops_left = 0;
         UINT64 rest = loops_left ? (UINT64)(qb.loop_end > pos ? qb.loop_end - pos : 0) + (UINT64)(loops_left - 1) * (qb.loop_end - qb.loop_begin) +
                                    (qb.play_end - qb.loop_begin)
                                  : (qb.play_end > pos ? qb.play_end - pos : 0);
@@ -691,22 +699,23 @@ UINT32 Engine::bytes_required(Voice *v, UINT32 need)
 
 void Engine::process_source(Voice *v)
 {
+    v->walk &= (uint8_t)~Voice::TO_COME;
     for (size_t i = 0; i < v->flushed.size() && v->cb && !v->dead && !quit; i++) {   /* may flush again */
         void *ctx = v->flushed[i];
         voice_cb(v, [&](IXAudio2VoiceCallback *cb) { tt::AppCall app; cb->OnBufferEnd(ctx); });
     }
     v->flushed.clear();
-    if (!v->started || v->dead || quit) return;   /* also destroyed from the callback */
+    if (!v->now().started || v->dead || quit) return;   /* also destroyed from the callback */
     UINT32 orate = out_rate(v), n = pass_frames(orate, pass), ch = v->in_ch;
-    double step = (double)v->in_rate * v->ratio / orate;
+    double step = (double)v->in_rate * v->now().ratio / orate;
     UINT32 need = v->rs.need(n, step);
     if (v->cb) {
         UINT32 req = bytes_required(v, need);
         voice_cb(v, [&](IXAudio2VoiceCallback *cb) { tt::AppCall app; cb->OnVoiceProcessingPassStart(req); });
         if (v->dead || quit) return;
-        if (!v->started) { voice_cb(v, [&](IXAudio2VoiceCallback *cb) { tt::AppCall app; cb->OnVoiceProcessingPassEnd(); }); return; }   /* stopped meanwhile */
+        if (!v->now().started) { voice_cb(v, [&](IXAudio2VoiceCallback *cb) { tt::AppCall app; cb->OnVoiceProcessingPassEnd(); }); return; }   /* stopped meanwhile */
         orate = out_rate(v); n = pass_frames(orate, pass);
-        step = (double)v->in_rate * v->ratio / orate;
+        step = (double)v->in_rate * v->now().ratio / orate;
         need = v->rs.need(n, step);
     }
     v->rs.unpad();
@@ -715,7 +724,7 @@ void Engine::process_source(Voice *v)
      * no XAPO effects -> combine decode + resample + filter + gain + mix into ONE unlocked DSP call! */
     if (!v->q.empty() && v->q.front().started && !compressed(v->fmt) && v->fx.empty()) {
         QBuf &qb = v->q.front();
-        bool looping = qb.b.LoopCount && !qb.exit_loop && (qb.b.LoopCount == XAUDIO2_LOOP_INFINITE || qb.loops < qb.b.LoopCount);
+        bool looping = loops(v, qb);
         UINT32 end = looping ? qb.loop_end : qb.play_end;
         UINT32 dec_n = v->rs.frames < need ? need - v->rs.frames : 0;
         if (dec_n <= (end > qb.pos ? end - qb.pos : 0)) {
@@ -724,7 +733,7 @@ void Engine::process_source(Voice *v)
             UINT32 pos = qb.pos;
             const Gain gain(v, ch);
             bool use_filt = (v->flags & XAUDIO2_VOICE_USEFILTER) != 0;
-            XAUDIO2_FILTER_PARAMETERS filt = v->filt;
+            XAUDIO2_FILTER_PARAMETERS filt = v->now().filt;
             bool unity = v->rs.is_unity(step);
             snapshot_sends(v);
             UINT32 used = 0;
@@ -773,7 +782,7 @@ void Engine::process_source(Voice *v)
     UINT32 run_need = need;
     if (pad_needed && !v->rs.unplayed()) run_need = 0;
     bool use_filt = (v->flags & XAUDIO2_VOICE_USEFILTER) != 0;
-    XAUDIO2_FILTER_PARAMETERS filt = v->filt;
+    XAUDIO2_FILTER_PARAMETERS filt = v->now().filt;
     UINT32 used = 0;
     if (v->fx.empty()) {
         const Gain gain(v, ch);
@@ -844,11 +853,12 @@ static void clamp_to_master(float *master_out, UINT32 master_frames, UINT32 in_c
 /* submix and mastering voices: their mixed input -> filter -> effects -> volume -> rate conversion -> sends/clamp */
 void Engine::process_mix(Voice *v, float *master_out, UINT32 master_frames)
 {
+    v->walk &= (uint8_t)~Voice::TO_COME;
     UINT32 n = pass_frames(v->in_rate, pass), c = v->in_ch;
     std::vector<float> *buf = &v->in;
     bool use_filt = v->kind == SUBMIX && (v->flags & XAUDIO2_VOICE_USEFILTER);
     if (v->fx.empty()) {
-        XAUDIO2_FILTER_PARAMETERS filt = v->filt;
+        XAUDIO2_FILTER_PARAMETERS filt = v->now().filt;
         const Gain gain(v, c);
         UINT32 orate = v->kind == SUBMIX ? out_rate(v) : v->in_rate;
         UINT32 on = v->kind == SUBMIX && orate != v->in_rate ? pass_frames(orate, pass) : n;
@@ -875,7 +885,7 @@ void Engine::process_mix(Voice *v, float *master_out, UINT32 master_frames)
         return;
     }
     if (use_filt) {
-        XAUDIO2_FILTER_PARAMETERS filt = v->filt;
+        XAUDIO2_FILTER_PARAMETERS filt = v->now().filt;
         set_busy(&dsp_busy, v);
         callout([&]() { run_filter(filt, v->fstate, buf->data(), n, c); });
         clear_busy(&dsp_busy);
@@ -926,7 +936,10 @@ void Engine::process_pass(float *out, UINT32 frames)
     };
     engine_cbs(true);
     order.assign(voices.begin(), voices.end());   /* voices created by callbacks start with the next pass */
-    for (Voice *v : order) if (v->kind != SOURCE && !v->dead) v->in.assign((size_t)pass_frames(v->in_rate, pass) * v->in_ch, 0.0f);
+    for (Voice *v : order) {
+        v->walk = Voice::TO_COME;
+        if (v->kind != SOURCE && !v->dead) v->in.assign((size_t)pass_frames(v->in_rate, pass) * v->in_ch, 0.0f);
+    }
     for (Voice *v : order) if (v->kind == SOURCE && !v->dead && !quit) process_source(v);
     if (!quit) {   /* after the final Release no effect (XAPO) and no callback runs */
         subs.clear();
