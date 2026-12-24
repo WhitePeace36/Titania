@@ -10639,6 +10639,12 @@ src/spawn.cpp                  ^test_debug_answers_1440\b
 src/sync.cpp                   ^test_debug_answers_1440\b
 src/remote_thread.h            ^test_debug_answers_1440\b
 tests/test_debug_answers_1440.c ^test_debug_answers_1440\b
+# test_event_share_1440: an object changes while it is handed to another process for the first time; two cancels of one pool timer
+src/sync.cpp                   ^test_event_share_1440\b
+src/shobj.cpp                  ^test_event_share_1440\b
+src/spawn.cpp                  ^test_event_share_1440\b
+src/threadpool.cpp             ^test_event_share_1440 cancel\b
+tests/test_event_share_1440.c  ^test_event_share_1440\b
 # test_wake_order_1440: which waiter a single wake-up goes to, locks whose waiter is suspended
 src/sync.cpp                   ^test_wake_order_1440\b
 src/process_suspend.cpp        ^test_wake_order_1440\b

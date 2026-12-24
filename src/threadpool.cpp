@@ -953,10 +953,11 @@ void *timer_main(void *)
     }
     return nullptr;
 }
-/* -> disarmed: the period it had */
-DWORD timer_arm(timer_entry *t, int64_t due_ns, DWORD period, bool armed, int64_t due_ft = 0)
+/* -> disarmed: the period it had. was_set: whether it was set before, from the same step (SHE-2: two cancels both got TRUE) */
+DWORD timer_arm(timer_entry *t, int64_t due_ns, DWORD period, bool armed, int64_t due_ft = 0, bool *was_set = nullptr)
 {
     pthread_mutex_lock(&t_lock);
+    if (was_set) *was_set = t->is_set;
     if (!armed || t->dead) {
         DWORD had = t->period_ms;
         t->armed = false; t->is_set = false; t->due_ft = 0;
@@ -1623,28 +1624,23 @@ static WINAPI tp_timer *tt_CreateThreadpoolTimer(TP_TIMER_CALLBACK cb, void *ctx
     apply_env(&t->owner, env);
     return t;
 }
-static WINAPI void tt_SetThreadpoolTimer(tp_timer *t, const int64_t *due, DWORD period, DWORD window)
-{
-    (void)window;
-    if (!t) return;
-    item_owner *o = tp_pin_owner(t, TP_KIND_TIMER);
-    if (!o) return;
-    if (!due) {   /* NULL cancels; the callback a periodic one has queued goes, too */
-        if (timer_arm(&t->entry, 0, 0, false) && st_queued(__atomic_load_n(&o->state, __ATOMIC_ACQUIRE))) cancel_queued(o);
-    }
-    else if (tt_mem_readable(due, sizeof(int64_t))) { int64_t ft; int64_t ns = due_from_filetime(due, &ft); timer_arm(&t->entry, ns, period, true, ft); }
-    owner_unref(o);
-}
+static WINAPI BOOL tt_IsThreadpoolTimerSet(tp_timer *t);
 static WINAPI BOOL tt_SetThreadpoolTimerEx(tp_timer *t, const int64_t *due, DWORD period, DWORD window)
 {
+    (void)window;
     if (!t) return FALSE;
     item_owner *o = tp_pin_owner(t, TP_KIND_TIMER);
     if (!o) return FALSE;
-    pthread_mutex_lock(&t_lock); bool was = t->entry.is_set; pthread_mutex_unlock(&t_lock);
-    tt_SetThreadpoolTimer(t, due, period, window);
+    bool was;
+    if (!due) {   /* NULL cancels; the callback a periodic one has queued goes, too */
+        if (timer_arm(&t->entry, 0, 0, false, 0, &was) && st_queued(__atomic_load_n(&o->state, __ATOMIC_ACQUIRE))) cancel_queued(o);
+    }
+    else if (tt_mem_readable(due, sizeof(int64_t))) { int64_t ft; int64_t ns = due_from_filetime(due, &ft); timer_arm(&t->entry, ns, period, true, ft, &was); }
+    else was = tt_IsThreadpoolTimerSet(t);
     owner_unref(o);
     return was;
 }
+static WINAPI void tt_SetThreadpoolTimer(tp_timer *t, const int64_t *due, DWORD period, DWORD window) { tt_SetThreadpoolTimerEx(t, due, period, window); }
 static WINAPI BOOL tt_IsThreadpoolTimerSet(tp_timer *t)
 {
     if (!t) return FALSE;

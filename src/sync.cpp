@@ -2282,6 +2282,11 @@ static WINAPI void wake_locked(tt_object *o)
     }
 }
 void tt_obj_wake_locked(tt_object *o) { if (o->wait_head) wake_locked(o); }
+/* o locked, a mutex that has just been shared: its waiters look at it again, from now on its owner can die in another process (SHE-5) */
+void tt_mutex_shared(tt_object *o)
+{
+    for (tt_wait_entry *e = o->wait_head; e; e = e->next) if (!((uintptr_t)e->q & 1u)) wake_deferred(e->q->thread);
+}
 /* changes made by another process (the shobj relay thread) */
 void tt_obj_wake(tt_object *o)
 {
@@ -2354,32 +2359,37 @@ WINAPI TT_NOSP tt_object *tt_handle_get_ms(HANDLE h, int type, DWORD *access_out
 }
 
 /* ---- state changes ---- */
-static TT_AI void event_set_local(tt_object *o)
+/* Local or shared is decided under the object lock, not before (SHE-1: another thread shared the event meanwhile, the change went into
+ * the old state). This is the shared way: o is locked, and unlocked at the end. -> the state before */
+static WINAPI __attribute__((noinline)) bool event_op_shared_locked(tt_object *o, int op)
 {
-    olock(o);
-    __atomic_store_n(&o->u.event.signaled, true, __ATOMIC_RELAXED);
-    if (o->wait_head) wake_locked(o);
-    ounlock(o);
-}
-static WINAPI __attribute__((noinline)) void event_op_shared(tt_object *o, int op)
-{
-    olock(o); plock(o);
+    ms_page_lock(o);
+    bool prev = tt_evs(o)->signaled;
     __atomic_store_n(&tt_evs(o)->signaled, op != 1, __ATOMIC_RELAXED);
     if (op != 1 && o->wait_head) wake_locked(o);
     if (op == 2) __atomic_store_n(&tt_evs(o)->signaled, false, __ATOMIC_RELAXED);
     overlay_sync(o, tt_evs(o)->signaled);
-    bool is_shared = o->sh != nullptr;
-    punlock(o);
+    ms_page_unlock(o);
     ounlock(o);
-    if (op != 1 && is_shared) ms_page_notify(o);
+    if (op != 1) ms_page_notify(o);
+    return prev;
 }
-void tt_event_set(tt_object *o) { if (o->sh) event_op_shared(o, 0); else event_set_local(o); }
+void tt_event_set(tt_object *o)
+{
+    olock(o);
+    if (__builtin_expect(o->sh != NULL, 0)) { event_op_shared_locked(o, 0); return; }
+    __atomic_store_n(&o->u.event.signaled, true, __ATOMIC_RELAXED);
+    if (o->wait_head) wake_locked(o);
+    ounlock(o);
+}
 /* an event of the runtime itself, for the one thread that waits for it: that wait ends now, also while the thread is suspended */
 void tt_event_set_own(tt_object *o) { to_stopped = true; tt_event_set(o); to_stopped = false; }
 void tt_event_reset(tt_object *o)
 {
-    if (o->sh) { event_op_shared(o, 1); return; }
-    olock(o); __atomic_store_n(&o->u.event.signaled, false, __ATOMIC_RELAXED); ounlock(o);
+    olock(o);
+    if (__builtin_expect(o->sh != NULL, 0)) { event_op_shared_locked(o, 1); return; }
+    __atomic_store_n(&o->u.event.signaled, false, __ATOMIC_RELAXED);
+    ounlock(o);
 }
 
 /* SignalObjectAndWait's signal on a locked object (and page); false + *err when it fails.
@@ -2681,11 +2691,22 @@ int tt_wait_spin_budget(void)
     return n < 0 ? ms_wait_spin_init() : n;
 }
 
-/* lock all objects of a wait-all in address order, then their shared pages in inode order */
+/* lock all objects of a wait-all in address order, then the pages of those that are shared by now (SHE-4) in inode order */
 struct all_locks { tt_object *sorted[64]; tt_object *pages[64]; int n, npages; };
 static WINAPI __attribute__((noinline)) void all_lock(all_locks *l)
 {
     for (int i = 0; i < l->n; i++) olock(l->sorted[i]);
+    l->npages = 0;
+    for (int i = 0; i < l->n; i++) {
+        tt_object *o = l->sorted[i];
+        if (!o->sh) continue;
+        bool dup = false;
+        for (int j = 0; j < l->npages; j++) if (l->pages[j]->sh->p == o->sh->p) dup = true;
+        if (dup) continue;
+        int k = l->npages++;
+        while (k > 0 && l->pages[k - 1]->sh->id > o->sh->id) { l->pages[k] = l->pages[k - 1]; k--; }
+        l->pages[k] = o;
+    }
     for (int i = 0; i < l->npages; i++) ms_page_lock(l->pages[i]);
 }
 static WINAPI __attribute__((noinline)) void all_unlock(all_locks *l)
@@ -2752,20 +2773,12 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
     uint32_t poll = 0;   /* a shared mutex: its owner may die in another process without telling us; a timer nobody else watches */
     int64_t timer_due;   /* POLL_TIMER */
     __asm__("" : "=m"(timer_due));   /* (without it no value: a store would be one more instruction for every other wait) */
-    for (DWORD i = 0; i < count; i++) if (objs[i]->sh && objs[i]->type == TT_OBJ_MUTEX) poll = POLL_MUTEX;
     if (all) {
-        al.n = (int)count; al.npages = 0;
+        al.n = (int)count;
         for (DWORD i = 0; i < count; i++) {   /* insertion sorts: count <= 64 */
             int k = (int)i;
             while (k > 0 && al.sorted[k - 1] > objs[i]) { al.sorted[k] = al.sorted[k - 1]; k--; }
             al.sorted[k] = objs[i];
-            if (!objs[i]->sh) continue;
-            bool dup = false;
-            for (int j = 0; j < al.npages; j++) if (al.pages[j]->sh->p == objs[i]->sh->p) dup = true;
-            if (dup) continue;
-            k = al.npages++;
-            while (k > 0 && al.pages[k - 1]->sh->id > objs[i]->sh->id) { al.pages[k] = al.pages[k - 1]; k--; }
-            al.pages[k] = objs[i];
         }
     }
 
@@ -2810,11 +2823,11 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
                 /* one wait object: both objects locked (address order, pages in inode order) while
                  * this thread joins the wait list and the signal happens */
                 tt_object *w = objs[0], *a = sig < w ? sig : w, *b = sig < w ? w : sig;
+                olock(a); if (b != a) olock(b);
                 tt_object *pa = a->sh ? a : NULL, *pb = b->sh ? b : NULL;
                 if (pa && pb && pa->sh->p == pb->sh->p) pb = NULL;
                 if (pa && pb && pa->sh->id > pb->sh->id) { tt_object *t = pa; pa = pb; pb = t; }
                 if (!pa) { pa = pb; pb = NULL; }
-                olock(a); if (b != a) olock(b);
                 if (pa) ms_page_lock(pa);
                 if (pb) ms_page_lock(pb);
                 if (!signal_apply_locked(sig, me, err, &freed)) failed = true;
@@ -2878,6 +2891,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
         for (;;) {
             uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
             if (__atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) != Q_PENDING) break;
+            for (DWORD i = 0; i < count; i++) if (objs[i]->sh && objs[i]->type == TT_OBJ_MUTEX) poll |= POLL_MUTEX;   /* (maybe since the last round: tt_mutex_shared) */
             if (uint32_t now = __atomic_load_n(&tt_stops, __ATOMIC_ACQUIRE); __builtin_expect(now != stops, 0)) {   /* it was suspended: signals passed over it (wake_locked) */
                 if (poll & POLL_TIMER) timer_due = timers_look(objs, count, stops);
                 stops = now;
@@ -3177,7 +3191,8 @@ static TT_AI DWORD wait_single(HANDLE h, DWORD timeout, bool alertable, bool ker
         bool apc_first = alertable && apc_pending(me);   /* wait_core ends the wait for it before taking the object */
         if (!apc_first && obj_maybe_signaled(o, me->tid)) {
             olock(o);
-            if (obj_signaled(o, me->tid)) {
+            const bool shared = o->sh != NULL;   /* (meanwhile, SHE-4) */
+            if (__builtin_expect(!shared, 1) && obj_signaled(o, me->tid)) {
                 bool ab = obj_abandoned(o);
                 satisfy(o, me->tid, me);
                 ounlock(o);
@@ -3185,10 +3200,12 @@ static TT_AI DWORD wait_single(HANDLE h, DWORD timeout, bool alertable, bool ker
                 return ab ? WAIT_ABANDONED_0 : WAIT_OBJECT_0;
             }
             ounlock(o);
+            if (shared) goto queue;
         }
         if (timeout == 0 && !(alertable && (apc_pending(me) || alert_pending(me)))) { oref_drop(o); return WAIT_TIMEOUT; }
         tried = timeout != 0 && !apc_first;   /* wait_core queues and checks under one lock */
     }
+queue:
     DWORD err = 0;
     struct timespec ts, end = {};
     if (kernel32 && alertable && timeout != INFINITE && timeout != 0) wait_deadline(timeout, &end);
@@ -3239,7 +3256,8 @@ static TT_AI NTSTATUS tt_wait_single_nt_any(HANDLE h, bool alertable, const LONG
         bool apc_first = alertable && apc_pending(me);   /* wait_core ends the wait for it before taking the object */
         if (!apc_first && obj_maybe_signaled(o, me->tid)) {
             olock(o);
-            if (obj_signaled(o, me->tid)) {
+            const bool shared = o->sh != NULL;   /* (meanwhile, SHE-4) */
+            if (__builtin_expect(!shared, 1) && obj_signaled(o, me->tid)) {
                 bool ab = obj_abandoned(o);
                 satisfy(o, me->tid, me);
                 ounlock(o);
@@ -3247,6 +3265,7 @@ static TT_AI NTSTATUS tt_wait_single_nt_any(HANDLE h, bool alertable, const LONG
                 return (NTSTATUS)(ab ? WAIT_ABANDONED_0 : WAIT_OBJECT_0);
             }
             ounlock(o);
+            if (shared) goto queue;
         }
         bool immediate = prel && !prel->tv_sec && !prel->tv_nsec;
         if (immediate && !(alertable && (apc_pending(me) || alert_pending(me)))) {
@@ -3255,6 +3274,7 @@ static TT_AI NTSTATUS tt_wait_single_nt_any(HANDLE h, bool alertable, const LONG
         }
         tried = !immediate && !apc_first;
     }
+queue:
     DWORD err = 0;
     DWORD r = wait_core(&o, 1, false, prel, alertable, NULL, NULL, &err, tried);
     oref_drop(o);
@@ -3362,6 +3382,23 @@ static WINAPI BOOL tt_TitaniaTestHoldObject(HANDLE h, LONG *ready, LONG *go)
     while (!__atomic_load_n(go, __ATOMIC_ACQUIRE)) __builtin_ia32_pause();
     ounlock(o.get());
     return TRUE;
+}
+/* test hook: shares the object as its way into another process does, and has its page locked until *go, as if that process used it */
+static WINAPI BOOL tt_TitaniaTestShareObject(HANDLE h, LONG *held, LONG *go)
+{
+    const char *e = getenv("TITANIA_TEST_HOOKS");
+    tt::Ref o = tt::handle(h);
+    if (!e || e[0] != '1' || !o) return FALSE;
+    tt_nosuspend_enter();
+    olock(o.get());
+    const bool ok = tt_shobj_promote(o.get());
+    plock(o.get());
+    ounlock(o.get());
+    __atomic_store_n(held, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(go, __ATOMIC_ACQUIRE)) __builtin_ia32_pause();
+    punlock(o.get());
+    tt_nosuspend_leave();
+    return ok;
 }
 TT_BEHIND DWORD wait_single_behind(HANDLE h, DWORD ms, bool alertable) { return wait_single(h, ms, alertable, true); }
 static WINAPI TT_NOSP DWORD tt_WaitForSingleObject(HANDLE h, DWORD ms) { return BEHIND_ARRAYS(h) ? wait_single_behind(h, ms, false) : wait_single(h, ms, false, true); }
@@ -4105,9 +4142,9 @@ static TT_AI BOOL event_op(HANDLE h, int op)
     tt_object *o = href(h, TT_OBJ_EVENT);
     if (!o) return ms_bool_fail_nt((NTSTATUS)0xC0000008);
     if (!handle_has_right(h, 0x2u /* EVENT_MODIFY_STATE */)) { oref_drop(o); return ms_bool_fail_nt((NTSTATUS)0xC0000022); }
-    if (o->sh) event_op_shared(o, op);
+    olock(o);
+    if (__builtin_expect(o->sh != NULL, 0)) event_op_shared_locked(o, op);
     else {
-        olock(o);
         __atomic_store_n(&o->u.event.signaled, op != 1, __ATOMIC_RELAXED);
         if (op != 1 && o->wait_head) wake_locked(o);
         if (op == 2) __atomic_store_n(&o->u.event.signaled, false, __ATOMIC_RELAXED);
@@ -4288,20 +4325,6 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS ms_nt_bad_handle(HANDLE h
     if (v == -1 || v == -2 || v == -4 || v == -5 || v == -6) return (NTSTATUS)0xC0000024; /* STATUS_OBJECT_TYPE_MISMATCH */
     return (NTSTATUS)0xC0000008; /* STATUS_INVALID_HANDLE */
 }
-static WINAPI __attribute__((noinline, cold)) bool ms_event_op_shared_prev(tt_object *o, int op)
-{
-    olock(o); plock(o);
-    bool prev = tt_evs(o)->signaled;
-    __atomic_store_n(&tt_evs(o)->signaled, op != 1, __ATOMIC_RELAXED);
-    if (op != 1 && o->wait_head) wake_locked(o);
-    if (op == 2) __atomic_store_n(&tt_evs(o)->signaled, false, __ATOMIC_RELAXED);
-    overlay_sync(o, tt_evs(o)->signaled);
-    bool is_shared = o->sh != nullptr;
-    punlock(o);
-    ounlock(o);
-    if (op != 1 && is_shared) ms_page_notify(o);
-    return prev;
-}
 static TT_AI NTSTATUS tt_nt_event_op_any(HANDLE h, int op, LONG *prev)
 {
     NTSTATUS pst = 0;
@@ -4311,10 +4334,10 @@ static TT_AI NTSTATUS tt_nt_event_op_any(HANDLE h, int op, LONG *prev)
     if (__builtin_expect(o->type != TT_OBJ_EVENT, 0)) { oref_drop(o); return (NTSTATUS)0xC0000024; }
     if (__builtin_expect(!handle_has_right(h, 0x2u /* EVENT_MODIFY_STATE */), 0)) { oref_drop(o); return (NTSTATUS)0xC0000022; }
     bool was;
+    olock(o);
     if (__builtin_expect(o->sh != NULL, 0)) {
-        was = ms_event_op_shared_prev(o, op);
+        was = event_op_shared_locked(o, op);
     } else {
-        olock(o);
         was = o->u.event.signaled;
         __atomic_store_n(&o->u.event.signaled, op != 1, __ATOMIC_RELAXED);
         if (op != 1 && o->wait_head) wake_locked(o);
@@ -7343,7 +7366,7 @@ extern "C" WINAPI BOOL tt_sync_release_sem(HANDLE h, LONG n, LONG *prev) { retur
 
 /* x86-64: through tt_ntb_bridge while ntdll is patched (they may call a program hook on an ntdll export) */
 TT_NT_BRIDGE(CloseHandle)
-TT_EXPORTS("kernel32", sync, TT_X(TitaniaTestNamedGap), TT_X(TitaniaTestWaitQueued), TT_X(TitaniaTestCountLockSleep), TT_X(TitaniaTestHoldObject), TT_X(TitaniaTestClockStep),
+TT_EXPORTS("kernel32", sync, TT_X(TitaniaTestNamedGap), TT_X(TitaniaTestWaitQueued), TT_X(TitaniaTestCountLockSleep), TT_X(TitaniaTestHoldObject), TT_X(TitaniaTestShareObject), TT_X(TitaniaTestClockStep),
     TT_XNT(CloseHandle), TT_X(DuplicateHandle), TT_X(GetHandleInformation), TT_X(SetHandleInformation),
     TT_X(WaitForSingleObject), TT_X(WaitForSingleObjectEx), TT_X(WaitForMultipleObjects), TT_X(WaitForMultipleObjectsEx),
     TT_X(SignalObjectAndWait), TT_X(QueueUserAPC), TT_X(Sleep), TT_X(SleepEx), TT_X(NtDelayExecution),
