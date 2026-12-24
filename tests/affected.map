@@ -10918,3 +10918,10 @@ src/oleaut32_var.cpp           ^test_fp_unmasked_1440 read\b
 src/process.cpp                ^test_fp_unmasked_1440 thread\b
 tests/test_fp_unmasked_1440.c  ^test_fp_unmasked_1440\b
 src/util/fp_mask.h             ^(test_crt_numbers_1440|gdiplus\w*)\b
+src/msvcrt_str.cpp             ^test_crt_env_1440\b
+src/msvcrt_file.cpp            ^test_crt_env_1440 spawn\b
+src/util/peek_len.h            ^test_crt_env_1440\b
+src/process_env.cpp            ^(test_crt_env_1440 spawn|shelldefaults)\b
+src/kernel32_ext.cpp           ^test_crt_env_1440 spawn\b
+src/process.cpp                ^test_crt_env_1440 spawn\b
+tests/test_crt_env_1440.c      ^test_crt_env_1440\b

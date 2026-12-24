@@ -3268,7 +3268,7 @@ void seed_defaults()
     /* standard Win11 boot/service control values (leading space on SystemStartOptions matches ntoskrnl) */
     Key *ctrl = walk(cs001, u"Control", true);
     if (!has(ctrl, u"SystemStartOptions")) set_sz(ctrl, u"SystemStartOptions", " NOEXECUTE=OPTIN");
-    {   /* NUMBER_OF_PROCESSORS + PROCESSOR_*: host CPU identity matching process_env.cpp cpu_environment() */
+    {   /* NUMBER_OF_PROCESSORS + PROCESSOR_*: host CPU identity matching process_env.cpp tt_system_environment() */
         Key *env = walk(cs001, u"Control\\Session Manager\\Environment", true);
         static const long n = [] { long v = sysconf(_SC_NPROCESSORS_ONLN); return v > 0 ? v : 1L; }();
         std::string want = std::to_string(n), have;
