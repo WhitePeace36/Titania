@@ -1615,19 +1615,29 @@ struct simple_pair { void *fn; void *ctx; ULONG flags; void *actctx; };   /* fla
 #define WT_EXECUTELONGFUNCTION 0x10
 static WINAPI BOOL tt_CallbackMayRunLong(instance *in);
 typedef DWORD (WINAPI *LPTHREAD_START)(void *);
+static __thread void *tp_shared_fn;   /* the function of the simple callback or work item that runs (tp_current is the owner all of them share) */
 static void run_simple(item_owner *, instance *in, void *arg)
 {
-    simple_pair *q = (simple_pair *)arg; TP_SIMPLE_CALLBACK f = (TP_SIMPLE_CALLBACK)q->fn; void *c = q->ctx; free(q); f(in, c);
+    simple_pair *q = (simple_pair *)arg; TP_SIMPLE_CALLBACK f = (TP_SIMPLE_CALLBACK)q->fn; void *c = q->ctx; free(q); tp_shared_fn = (void *)f; f(in, c);
 }
 static void run_legacy(item_owner *, instance *in, void *arg)
 {
     simple_pair *q = (simple_pair *)arg; LPTHREAD_START f = (LPTHREAD_START)q->fn; void *c = q->ctx, *actctx = q->actctx; ULONG fl = q->flags; free(q);
+    tp_shared_fn = (void *)f;
     if (__builtin_expect(actctx != nullptr, 0)) { tt_actctx_enter(actctx); tt_actctx_unhold(actctx); }   /* (left_behind leaves it) */
     if (fl & WT_EXECUTELONGFUNCTION) tt_CallbackMayRunLong(in);   /* may block: callbacks queued behind it get workers */
     tt_call_entry(f, c, TT_ENTRY_WORKITEM);
 }
 static item_owner make_simple_owner(void (*run)(item_owner *, instance *, void *)) { item_owner o; o.kind = 'S'; o.run = run; return o; }
 static item_owner simple_owner = make_simple_owner(run_simple), legacy_owner = make_simple_owner(run_legacy);
+/* this thread runs a callback of one of our own DLLs (rtworkq's queues, rtutils, cfgmgr32, comsvcs ...): what it calls of the program is no
+ * callback of a pool object of the program. (A registered wait or timer queue timer has our function in cb, but is the program's) */
+bool tt_tp_runs_own_callback(void)
+{
+    item_owner *o = tp_current;
+    if (!o || o->free_legacy) return false;
+    return tt_code_is_titania(o == &simple_owner || o == &legacy_owner ? tp_shared_fn : o->cb);
+}
 /* Every kind loses the token. The rest only for the kinds that were recorded: work, timer, simple callbacks and work items;
  * nothing else happens in the wait thread. Waits, I/O and timer queues were not. o null: the callback let go of its object. */
 namespace {
