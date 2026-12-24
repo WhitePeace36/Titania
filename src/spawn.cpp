@@ -77,10 +77,16 @@ extern pthread_mutex_t tt_env_lock;
  * taken once, right before the child starts: /proc has the start in clock ticks only, up to 10 ms early. */
 namespace {
 struct tt_spawn_times { uint64_t created, main_created, main_ended, main_kernel, main_user, affinity /* the process mask it inherits, 0: all */; };
-static_assert(sizeof(tt_spawn_times) == 48 && sizeof(tt_spawn_shared) % 8 == 0, "tt_spawn_times: one layout for both runtimes");
+/* and for one that waits until it is in its jobs: 1: their only holder is its creator, which ends them with its own end; the creator's page */
+struct tt_spawn_creator { uint32_t holds_job; int32_t page_fd; };
+static_assert(sizeof(tt_spawn_times) == 48 && sizeof(tt_spawn_creator) == 8 && sizeof(tt_spawn_shared) % 8 == 0, "tt_spawn_times: one layout for both runtimes");
 tt_spawn_times *spawn_times(tt_spawn_shared *sh)
 {
     return sh && sh->cmdline_off >= sizeof *sh + sizeof(tt_spawn_times) ? (tt_spawn_times *)(sh + 1) : nullptr;
+}
+tt_spawn_creator *spawn_creator(tt_spawn_shared *sh)
+{
+    return sh && sh->cmdline_off >= sizeof *sh + sizeof(tt_spawn_times) + sizeof(tt_spawn_creator) ? (tt_spawn_creator *)(spawn_times(sh) + 1) : nullptr;
 }
 }
 
@@ -166,6 +172,11 @@ static void test_look_delay(void)
     static const int ms = getenv("TITANIA_TEST_HOOKS") && getenv("TITANIA_TEST_LOOK_DELAY") ? atoi(getenv("TITANIA_TEST_LOOK_DELAY")) : 0;
     if (__builtin_expect(ms, 0)) { timespec t = { ms / 1000, (ms % 1000) * 1000000L }; while (nanosleep(&t, &t) && errno == EINTR) { } }   /* (the child's end interrupts it) */
 }
+/* the same: TITANIA_TEST_JOB_JOIN_DELAY ms before CreateProcess puts the new process into its jobs, TITANIA_TEST_JOB_END_DELAY ms
+ * between the look at a job's members and their end */
+static int test_ms(const char *var) { return getenv("TITANIA_TEST_HOOKS") && getenv(var) ? atoi(getenv(var)) : 0; }
+static void test_job_join_delay(void) { static const int ms = test_ms("TITANIA_TEST_JOB_JOIN_DELAY"); if (__builtin_expect(ms, 0)) usleep((useconds_t)ms * 1000); }
+static void test_job_end_delay(void) { static const int ms = test_ms("TITANIA_TEST_JOB_END_DELAY"); if (__builtin_expect(ms, 0)) usleep((useconds_t)ms * 1000); }
 /* poll() on a pidfd with EINTR retry and monotonic deadline recomputation: returns true ONLY when
  * poll() reported revents > 0 (never treats -1 / EINTR as readable). */
 static bool pidfd_readable(int pfd, int timeout_ms)
@@ -290,12 +301,13 @@ void exit_code_keep(const tt_object *o, tt_exit_ref e)
     tt::ScopedLock lk(proc_times_lock);
     if (auto it = proc_times_map.find(o); it != proc_times_map.end()) it->second.exit = std::move(e);
 }
-/* ends the process with code; when another end came first its code stays */
-void end_process(tt_object *o, uint32_t code)
+/* ends the process with code; when another end came first its code stays. by_job: as a member of a job that ends */
+void end_process(tt_object *o, uint32_t code, bool by_job = false)
 {
     tt_spawn_shared *sh = o->u.process.shared;
     if (o->u.process.pidfd < 0 || __atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE)) return;
     const tt_exit_ref e = exit_code_at(o);
+    if (by_job && e) tt_exit_by_job(e);   /* (first: a program it is just creating looks when it is gone) */
     const bool first = !e || tt_exit_claim(e.get(), code);
     if (sh && (!first || !tt_spawn_claim_exit(sh, code))) return;   /* (it is on its way out: it saves its registry) */
     pidfd_kill(o->u.process.pidfd, SIGKILL);
@@ -1086,6 +1098,7 @@ bool tt_spawn_child_il(pid_t pid, DWORD *il)
     return have && start && tt_proc_start(pid) == start;
 }
 
+static int creator_page = -1;  /* tt_spawn_creator, until the start wait is over */
 static int main_end_fd = -1;   /* the end pipe of our primary thread (TT_SPAWN_MAIN_THREAD) */
 static int g_pcon_in_fd = -1, g_pcon_out_fd = -1;
 int tt_pcon_in_fd(void) { return __atomic_load_n(&g_pcon_in_fd, __ATOMIC_ACQUIRE); }
@@ -1177,6 +1190,8 @@ void tt_spawn_child_init(void)
          * the descriptor table of a process with threads waits for an RCU grace period: 5 ms on every start) */
         int efd = tt_spawn_info->main_end_fd;
         if (efd >= 3) { main_end_fd = fcntl(efd, F_DUPFD_CLOEXEC, crt_count > 16 ? crt_count : 16); close(efd); }
+        const tt_spawn_creator *cr = spawn_creator(tt_spawn_info);
+        if (cr && cr->page_fd >= 3) { creator_page = fcntl(cr->page_fd, F_DUPFD_CLOEXEC, crt_count > 16 ? crt_count : 16); close(cr->page_fd); }
     }
     {
         int pin = -1, pout = -1;
@@ -1307,6 +1322,20 @@ void tt_spawn_run_start_apcs(void)
     }
     tt_run_apcs();
 }
+/* who would have put us into the jobs has ended before that. When it was ended by its job, or the job ends with it, so do we: on
+ * Windows a process is in its jobs from the start (bug: it ran on, in no job). Else nobody ends us */
+static void creator_gone(tt_spawn_shared *sh)
+{
+    const tt_spawn_creator *cr = spawn_creator(sh);
+    uint32_t code = 0;
+    if ((creator_page >= 0 && tt_page_by_job(creator_page, &code)) || (cr && cr->holds_job)) {
+        tt_own_exit_claim(code);
+        tt_console_exit();   /* the terminal's mode */
+        kill(getpid(), SIGKILL);
+        for (;;) pause();
+    }
+    __atomic_fetch_and(&sh->suspended, ~4u, __ATOMIC_ACQ_REL);
+}
 bool tt_spawn_child_wait_resume(const CONTEXT *init, CONTEXT *start)
 {
     if (!tt_spawn_info) return false;
@@ -1324,8 +1353,10 @@ bool tt_spawn_child_wait_resume(const CONTEXT *init, CONTEXT *start)
     for (uint32_t s = __atomic_load_n(&sh->suspended, __ATOMIC_ACQUIRE); s; s = __atomic_load_n(&sh->suspended, __ATOMIC_ACQUIRE)) {
         const struct timespec look = { 0, 100000000 };
         futex(&sh->suspended, FUTEX_WAIT, s, s & 4u ? &look : NULL);
-        if (s & 4u && getppid() != (pid_t)sh->parent_pid) __atomic_fetch_and(&sh->suspended, ~4u, __ATOMIC_ACQ_REL);   /* who would have put us into the job has ended */
+        /* (read again: it may have ended right after it had put us in) */
+        if (s & 4u && getppid() != (pid_t)sh->parent_pid && __atomic_load_n(&sh->suspended, __ATOMIC_ACQUIRE) & 4u) creator_gone(sh);
     }
+    if (creator_page >= 0) { close(creator_page); creator_page = -1; }
     /* the impersonation token the parent put on this thread while it waited (Chromium's sandbox: its initial token) */
     uint32_t isz = tok ? __atomic_load_n(&sh->imp_size, __ATOMIC_ACQUIRE) : 0;
     if (isz && isz <= sh->imp_cap && (uint64_t)sh->imp_off + sh->imp_cap <= sh->size) tt_token_adopt((const uint8_t *)sh + sh->imp_off, isz, true);
@@ -2014,6 +2045,7 @@ struct spawn_opts {
     bool suspended = false;
     bool proc_suspended = false;
     bool job_hold = false;    /* its main thread waits for spawn_joined */
+    bool holds_job = false;   /* with it: tt_spawn_creator */
     bool new_group = false;
     bool no_window_or_detached = false;
     bool detached = false;
@@ -2443,7 +2475,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
         inh.push_back(e);
     }
     /* the child's dup2s into 3.. (the page, then these, then the end pipe + pcon pipes) run in order: none of ours below them */
-    int fd_floor = 7 + (int)inh_fds.size();
+    int fd_floor = 8 + (int)inh_fds.size();
     for (int &f : inh_fds)
         if (!fd_at_least(f, fd_floor)) {
             abort_inh();
@@ -2453,7 +2485,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     if (opt.pcon_out_fd >= 0 && !fd_at_least(opt.pcon_out_fd, fd_floor)) { abort_inh(); return ERROR_TOO_MANY_OPEN_FILES; }
 
     /* the shared page */
-    uint32_t hdr = (sizeof(tt_spawn_shared) + sizeof(tt_spawn_times) + 15) & ~15u;
+    uint32_t hdr = (sizeof(tt_spawn_shared) + sizeof(tt_spawn_times) + sizeof(tt_spawn_creator) + 15) & ~15u;
     uint32_t inh_off = (hdr + (uint32_t)(opt.cmd.size() + 1) * 2 + (uint32_t)opt.envb.size() * 2 + 7) & ~7u;
     uint32_t r2_size = opt.reserved2 && opt.reserved2_size ? opt.reserved2_size : 0;
     uint32_t size = inh_off + (uint32_t)(inh.size() * sizeof(tt_inherit_entry)) + (uint32_t)inh_paths.size() + 1;
@@ -2636,6 +2668,10 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
         }
         memcpy((uint8_t *)sh + st_off, &ext, sizeof ext);
     }
+    int page_fd = opt.job_hold ? tt_own_page_fd() : -1;
+    if (page_fd >= 0 && !fd_at_least(page_fd, fd_floor)) { close(page_fd); page_fd = -1; }
+    if (page_fd >= 0) posix_spawn_file_actions_adddup2(&fa, page_fd, spawn_creator(sh)->page_fd = next_fd++);
+    spawn_creator(sh)->holds_job = opt.holds_job;
     posix_spawn_file_actions_addclosefrom_np(&fa, next_fd);
     if (!opt.cwd.empty()) posix_spawn_file_actions_addchdir_np(&fa, opt.cwd.c_str());
 
@@ -2702,6 +2738,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     close_std_tmp();
     close_inh_fds();
     close(end_pipe[1]); end_pipe[1] = -1;   /* only the child holds it */
+    if (page_fd >= 0) close(page_fd);
     if (r) { discard_inh_sds(); close(mfd); close_end_pipe(); munmap(sh, size); return r == ENOENT ? ERROR_FILE_NOT_FOUND : ERROR_ACCESS_DENIED; }
     TT_TRACE("CreateProcess: pid %d %s\n", pid, opt.exe.c_str());
     int pfd = pidfd_open(pid);
@@ -2795,7 +2832,7 @@ extern DWORD tt_set_last_nt_error(NTSTATUS s);
 static NTSTATUS spawn_validate_jobs(const std::vector<HANDLE> &job_list, bool breakaway, DWORD parent);
 static NTSTATUS spawn_assign_jobs(HANDLE hproc, const std::vector<HANDLE> &job_list, bool breakaway, DWORD parent);
 static DWORD spawn_job_error(NTSTATUS st);
-static bool spawn_has_jobs(const std::vector<HANDLE> &job_list);
+static bool spawn_has_jobs(const std::vector<HANDLE> &job_list, bool breakaway, DWORD parent, bool *ours);
 static void spawn_joined(tt_object *o);
 
 namespace { bool job_probe_sd_read(const void *sd, NTSTATUS *status); }
@@ -3002,9 +3039,10 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     opt.thread_inherit = tattr && tattr_snap.inh != FALSE;
     PROCESS_INFORMATION_ local_pi = {};
     tt::Ref proc_hold, thr_hold;
-    opt.job_hold = spawn_has_jobs(job_list);
+    opt.job_hold = spawn_has_jobs(job_list, breakaway, opt.attr_ppid, &opt.holds_job);
     DWORD err = spawn_child(opt, &local_pi, &proc_hold, &thr_hold);
     if (err) { tt_set_last_error(err); return FALSE; }
+    if (opt.job_hold) test_job_join_delay();
     if (NTSTATUS jst = spawn_assign_jobs(local_pi.hProcess, job_list, breakaway, opt.attr_ppid)) {
         tt_spawn_terminate(local_pi.hProcess, 0);
         tt_handle_close_if(local_pi.hThread, thr_hold.get());
@@ -3910,6 +3948,7 @@ struct job { std::vector<tt_object *> procs; std::vector<pid_t> member_pids; boo
               * set), user time limits, working set, memory limits, CPU rate */
              DWORD priority_class = 0x20, sched_class = 5, cpu_flags = 0, cpu_rate = 0; ULONG_PTR proc_mem = 0, job_mem = 0, ws[2] = { 0, 0 };
              LONGLONG proc_time = 0, job_time = 0;
+             bool self_ends = false;   /* TerminateJobObject: we are a member and about to end */
              std::vector<tt_object *> term_kill;   /* members TerminateJobObject ended: their end posts no EXIT_PROCESS */
              pid_t owner = 0; uint32_t owner_id = 0;   /* an inherited or duplicated handle's job: the process that holds it, its id there */
              bool signaled = false;   /* waits see it: set by TerminateJobObject (Windows), under the object lock */
@@ -3940,6 +3979,10 @@ std::vector<job *> all_jobs;   /* under job_lock */
 std::vector<job *> self_jobs;  /* parent jobs this process belongs to, outer -> inner; under job_lock */
 uint32_t job_serial;           /* under job_lock */
 pthread_mutex_t job_lock = PTHREAD_MUTEX_INITIALIZER;
+/* held (before job_lock) from when a job is no longer in all_jobs until its members have been ended: who does not find a job waits, and
+ * a member that asked does not live to see the answer */
+pthread_mutex_t job_end_lock = PTHREAD_MUTEX_INITIALIZER;
+void job_ends_wait(void) { tt::ScopedLock l(job_end_lock); }
 enum { JOB_MSG_ACTIVE_PROCESS_LIMIT = 3, JOB_MSG_ACTIVE_PROCESS_ZERO = 4, JOB_MSG_NEW_PROCESS = 6, JOB_MSG_EXIT_PROCESS = 7, JOB_MSG_ABNORMAL_EXIT_PROCESS = 8 };
 void job_post(job *j, DWORD msg, ULONG_PTR pid) { if (j->port) tt_iocp_post(j->port, j->key, (void *)(ULONG_PTR)tt_win_id((uint32_t)pid), 0, msg); }
 extern "C" {
@@ -3952,6 +3995,7 @@ void job_destroy(void *p)
 {
     job *j = (job *)p;
     bool self;
+    tt::ScopedLock ending(job_end_lock);
     {
         tt::ScopedLock l(job_lock);
         self = j->has_self && (j->limit_flags & 0x2000);
@@ -3959,6 +4003,7 @@ void job_destroy(void *p)
         if (j->parent_id) for (job *c : all_jobs) if (c->parent_id == j->id) c->parent_id = j->parent_id;
         for (size_t i = 0; i < self_jobs.size(); i++) if (self_jobs[i] == j) { self_jobs.erase(self_jobs.begin() + (ptrdiff_t)i); break; }
     }
+    test_job_end_delay();
     if (j->port) tt_object_release(j->port);
     bool last_holder = true;
     if (j->shm_fd >= 0) last_holder = !job_ofd_held(j->shm_fd, 0);
@@ -3988,7 +4033,7 @@ void job_destroy(void *p)
     }
     for (tt_object *o : j->procs) {
         if (last_holder && (j->limit_flags & 0x2000 /* KILL_ON_JOB_CLOSE */) && !__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE))
-            end_process(o, 0);
+            end_process(o, 0, true);
         tt_object_release(o);
     }
     /* (the members a holder that is gone had: the kernel ends them now, if we were the last one) */
@@ -4000,7 +4045,10 @@ void job_destroy(void *p)
     delete j;
     /* we are a member ourselves (Windows 11 26100: ends as the others). By a signal, as they do: this may be the broker's thread
      * (no TEB). One that is ending has its code already */
-    if (self && last_holder && tt_own_exit_claim(0)) { tt_console_exit(); kill(getpid(), SIGKILL); }
+    if (self && last_holder) {
+        tt_exit_by_job(nullptr);
+        if (tt_own_exit_claim(0)) { tt_console_exit(); kill(getpid(), SIGKILL); }
+    }
 }
 }
 /* (job_lock) the job's life pipe; false: it has none */
@@ -5203,9 +5251,11 @@ NTSTATUS job_terminate(HANDLE jh, UINT code)
                 j->term_kill.push_back(o);
         }
         self = j->has_self;
+        if (self) { j->self_ends = true; tt_exit_by_job(nullptr); }
     }
+    test_job_end_delay();
     for (tt_object *o : procs) {
-        end_process(o, code);
+        end_process(o, code, true);
         tt_object_release(o);
     }
     tt_obj_lock(jr.get());
@@ -5310,6 +5360,12 @@ static bool job_live_member_locked(const job *j, pid_t pid)
     for (tt_object *m : j->procs) if (m->u.process.pid == pid && !__atomic_load_n(&m->u.process.exited, __ATOMIC_ACQUIRE)) return true;
     return false;
 }
+/* TerminateJobObject has ended pid, or does so now: what it creates does not get in any more (bug: it did, and nobody ended it) */
+static bool job_ends_member_locked(const job *j, pid_t pid)
+{
+    if (pid == getpid()) return j->self_ends;
+    return std::any_of(j->term_kill.begin(), j->term_kill.end(), [pid](const tt_object *o) { return o->u.process.pid == pid; });
+}
 /* what a system process starts on Windows. ca_depth: this thread runs a DLL or script action of an MSI, which has a process of its own there
  * (its job is not recorded, JBU-1: in doubt nobody ends it). shortcut: not on a thread the action makes itself */
 static bool spawn_no_job(void) { return tt_spawn_no_job || msi::ca_depth > 0; }
@@ -5321,6 +5377,17 @@ static size_t own_jobs_locked(DWORD parent)   /* how many of self_jobs, from the
     size_t n = spawn_no_job() ? 0 : self_jobs.size();
     while (parent && n && !job_live_member_locked(self_jobs[n - 1], (pid_t)parent)) n--;
     return n;
+}
+static size_t kept_jobs_locked(bool breakaway, DWORD parent)   /* ... and does not leave */
+{
+    size_t keep = own_jobs_locked(parent);
+    while (keep > 0) {
+        job *j = self_jobs[keep - 1];
+        if (j->limit_flags & 0x1000u /* SILENT_BREAKAWAY_OK */) { keep--; continue; }
+        if (breakaway && (j->limit_flags & 0x0800u /* BREAKAWAY_OK */)) { keep--; continue; }
+        break;
+    }
+    return keep;
 }
 static bool held_job_applies(const tt_spawn_shared *sh, uint32_t i, DWORD parent)
 {
@@ -5381,15 +5448,41 @@ static NTSTATUS held_jobs_assign(tt_object *o, bool breakaway, bool skipping, bo
     }
     return J_SUCCESS;
 }
-/* perhaps a job to put a new process into: it does not run before it is in there (bug: it ran, and started others, outside) */
-static bool spawn_has_jobs(const std::vector<HANDLE> &job_list)
+/* perhaps a job to put a new process into: it does not run before it is in there (bug: it ran, and started others, outside).
+ * *ours: one of them has KILL_ON_JOB_CLOSE and ends with us. shortcut: only when no other process ever had a handle of it (in
+ * doubt nobody is ended); until holders are one shared list (MULTI-4) */
+static bool spawn_has_jobs(const std::vector<HANDLE> &job_list, bool breakaway, DWORD parent, bool *ours)
 {
-    if (!job_list.empty() || (tt_spawn_info && __atomic_load_n(&tt_spawn_info->job_n, __ATOMIC_ACQUIRE))) return true;
-    tt::ScopedLock l(job_lock);
-    return !self_jobs.empty();
+    const auto ends_with_us = [](const job *j) { return (j->limit_flags & 0x2000u /* KILL_ON_JOB_CLOSE */) && !j->owner && !job_shared_locked(j); };
+    for (HANDLE jh : job_list) {
+        tt::Ref jr; job *j;
+        if (job_ref(jh, jr, &j)) continue;
+        tt::ScopedLock l(job_lock);
+        *ours |= ends_with_us(j);
+    }
+    if (spawn_no_job()) return !job_list.empty();
+    uint32_t fl;
+    {
+        tt::ScopedLock l(job_lock);
+        fl = (breakaway ? 1u : 0u) | 2u | (own_jobs_locked(parent) ? 0u : 4u) | 8u;
+        const size_t keep = kept_jobs_locked(breakaway, parent);
+        for (size_t i = 0; i < keep; i++) *ours |= ends_with_us(self_jobs[i]);
+        if (keep || !job_list.empty()) return true;
+    }
+    job_ends_wait();   /* (one may be closed right now, and we end) */
+    /* one that breaks away from all of them does not wait: it lives on when its creator is ended with its job meanwhile */
+    const tt_spawn_shared *sh = tt_spawn_info;
+    for (uint32_t i = sh ? std::min(__atomic_load_n(&sh->job_n, __ATOMIC_ACQUIRE), 4u) : 0; i-- > 0;) {
+        if (!held_job_applies(sh, i, parent)) continue;
+        uint32_t out = JOB_OUT;
+        if (tt_hbroker_job((pid_t)sh->job_owner[i], sh->job_id[i], 0, fl, &out) || out != JOB_OUT) return true;
+        fl &= ~4u;
+    }
+    return false;
 }
 static void spawn_joined(tt_object *o)
 {
+    job_ends_wait();
     tt_spawn_shared *sh = o->u.process.shared;
     if (__atomic_fetch_and(&sh->suspended, ~4u, __ATOMIC_ACQ_REL) == 4u) futex(&sh->suspended, FUTEX_WAKE, 1);
 }
@@ -5401,15 +5494,9 @@ static NTSTATUS spawn_assign_jobs(HANDLE hproc, const std::vector<HANDLE> &job_l
     if (proc_ref) {
         tt_object *o = proc_ref.get();
         tt::ScopedLock l(job_lock);
-        size_t keep = own_jobs_locked(parent);
-        innermost = keep == 0;
-        bool breaking = breakaway;
-        while (keep > 0) {
-            job *j = self_jobs[keep - 1];
-            if (j->limit_flags & 0x1000u /* SILENT_BREAKAWAY_OK */) { keep--; continue; }
-            if (breaking && (j->limit_flags & 0x0800u /* BREAKAWAY_OK */)) { keep--; continue; }
-            break;
-        }
+        innermost = own_jobs_locked(parent) == 0;
+        const size_t keep = kept_jobs_locked(breakaway, parent);
+        for (size_t idx = 0; idx < keep; idx++) if (job_ends_member_locked(self_jobs[idx], getpid())) return (NTSTATUS)0xC000010Au;   /* STATUS_PROCESS_IS_TERMINATING */
         for (size_t idx = 0; idx < keep; idx++)
             if (job_active_limit_hit_locked(self_jobs[idx])) {
                 job_post(self_jobs[idx], JOB_MSG_ACTIVE_PROCESS_LIMIT, 0);
@@ -5488,7 +5575,8 @@ DWORD tt_job_serve(uint32_t id, uint32_t flags, pid_t child, pid_t sender, uint3
     {   /* decided before the child is looked at: one that ended at once is refused all the same */
         tt::ScopedLock l(job_lock);
         job *j = job_find_locked(id);
-        if (!j || j->owner || !job_live_member_locked(j, sender)) return 0;
+        if (!j) { l.unlock(); job_ends_wait(); return 0; }
+        if (j->owner || !job_live_member_locked(j, sender)) return 0;
         if (flags == JOB_SERVE_IS_MEMBER) { if (job_live_member_locked(j, child)) *out = JOB_IN; return 0; }
         if ((flags & 2) && ((j->limit_flags & 0x1000u /* SILENT_BREAKAWAY_OK */) || ((flags & 1) && (j->limit_flags & 0x0800u /* BREAKAWAY_OK */)))) return 0;
         if ((flags & 5) == 5) { *out = JOB_DENIED; return 0; }
@@ -5502,7 +5590,8 @@ DWORD tt_job_serve(uint32_t id, uint32_t flags, pid_t child, pid_t sender, uint3
         job *j = job_find_locked(id);
         /* a member's own child, or one it gave a PARENT_PROCESS that is a member too (Windows: the parent's jobs) */
         if (j && (c->u.process.ppid == sender || job_live_member_locked(j, c->u.process.ppid))) {
-            if (job_active_limit_hit_locked(j)) { job_post(j, JOB_MSG_ACTIVE_PROCESS_LIMIT, 0); *out = JOB_QUOTA; }
+            if (job_ends_member_locked(j, sender)) *out = JOB_DENIED;
+            else if (job_active_limit_hit_locked(j)) { job_post(j, JOB_MSG_ACTIVE_PROCESS_LIMIT, 0); *out = JOB_QUOTA; }
             else {
                 job_attach_locked(j, c); *out = JOB_IN;
                 std::vector<job_send> lines;   /* the child's, and nobody else's: the others have theirs */
@@ -5510,6 +5599,7 @@ DWORD tt_job_serve(uint32_t id, uint32_t flags, pid_t child, pid_t sender, uint3
                 for (const job_send &s : lines) if (s.pid == child && *life < 0) *life = s.fd; else close(s.fd);
             }
         }
+        if (!j) { l.unlock(); job_ends_wait(); }
     }
     tt_object_release(c);
     return 0;
@@ -6477,7 +6567,7 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
     }
     PROCESS_INFORMATION_ pi = {};
     tt::Ref proc_hold, thr_hold;
-    opt.job_hold = spawn_has_jobs(job_list);
+    opt.job_hold = spawn_has_jobs(job_list, breakaway, opt.attr_ppid, &opt.holds_job);
     DWORD err = spawn_child(opt, &pi, &proc_hold, &thr_hold);
     tt_spawn_token_leave(tok_saved, tok_held);
     if (err) {

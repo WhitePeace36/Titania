@@ -15,6 +15,7 @@
 #include "handle_table.h"
 #include "util/clock_sync.h"
 #include "util/exit_code.h"
+#include "util/fd_io.h"
 #include "util/filetime.h"
 #include "util/proc_id.h"
 #include "util/runtime_exe.h"
@@ -71,7 +72,7 @@ struct tt_proc_page {
     tt_open_handles open[TT_HANDLE_STRIPES];
     /* the last threads that ended, id | exit code << 32: who has a handle to one finds its code here when we have ended too */
     uint64_t ended[63];
-    uint32_t nended, pad;
+    uint32_t nended, by_job;   /* by_job: tt_exit_by_job */
     const uint32_t *end() const { uint32_t n = __atomic_load_n(&top, __ATOMIC_ACQUIRE); return tids + (n < 4092 ? n : 4092); }   /* (another process writes it) */
     uint32_t handles() const { uint32_t n = 0; for (const tt_open_handles &o : open) n += __atomic_load_n(&o.n, __ATOMIC_RELAXED); return n; }
 };
@@ -165,6 +166,26 @@ void tt_own_exit_by_job(void)
 {
     tt_exit_code *own = &__atomic_load_n(&own_page, __ATOMIC_ACQUIRE)->exit, runs = { 1, 0 }, by_job = { 0, 0 };
     __atomic_compare_exchange(own, &runs, &by_job, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);   /* (as one: not over a code that is being written) */
+}
+
+void tt_exit_by_job(const tt_exit_ref &exit)
+{
+    tt_proc_page *p = exit ? (tt_proc_page *)((char *)exit.get() - offsetof(tt_proc_page, exit)) : __atomic_load_n(&own_page, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&p->by_job, 1u, __ATOMIC_RELEASE);
+}
+int tt_own_page_fd(void)
+{
+    const std::string f = entry_file((DWORD)getpid());
+    return f.empty() ? -1 : open((f + ".t").c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);   /* (as map_page) */
+}
+bool tt_page_by_job(int fd, uint32_t *code)
+{
+    tt_exit_code e;
+    uint32_t by_job;
+    if (!tt_pread_all(fd, &e, sizeof e, offsetof(tt_proc_page, exit)) || !tt_pread_all(fd, &by_job, sizeof by_job, offsetof(tt_proc_page, by_job))) return false;
+    if (!by_job && (e.state || e.code)) return false;   /* (no code and no word: by the last handle, tt_own_exit_by_job) */
+    *code = e.state == 1 ? e.code : 0;
+    return true;
 }
 
 /* before the process's id is told (process.cpp): who opens it finds the page */

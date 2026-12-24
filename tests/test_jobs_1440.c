@@ -13,6 +13,12 @@
  *   others   ... nor what a system process starts on Windows, or has a part in: a service, a COM server, Win32_Process.Create,
  *            an MSI custom action; ShellExecute "runas" and CreateProcessWithLogonW: o_in_job
  *   runas    ... the last two for a member that is not elevated
+ *   creating a job ends while a member is inside CreateProcess, held there by TITANIA_TEST_JOB_JOIN_DELAY: the program it creates ends too
+ *            and never ran. creating-other: the member is one of the other architecture
+ *   joining  ... the new program gets into the job between the end of the job and that of the member (TITANIA_TEST_JOB_END_DELAY)
+ *   finished ... and nobody else: a creator that ended, a program that broke away, one of a job that lives on
+ *   member   QueryInformationJobObject(NULL): the job of the caller
+ *   used     what the members of a job used: times, page faults, bytes read, memory
  *   named    a named job in two processes is one job. Red until MULTI-4 (members and limits are each process's own), so it has
  *            no entry in run_tests.sh yet */
 #define COBJMACROS
@@ -22,6 +28,7 @@
 #include <msi.h>
 #include <msiquery.h>
 #include <wbemidl.h>
+#include <tlhelp32.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -380,6 +387,215 @@ static void others(int own, int first, int end)
     UnmapViewOfFile(pid); CloseHandle(m); CloseHandle(s); CloseHandle(ready);
 }
 
+/* ---- creating, joining, finished ---- */
+static int orphan(HANDLE map) { InterlockedIncrement((LONG *)&view(map)->assigned); Sleep(8000); return 4; }   /* the program that is being created */
+static DWORD WINAPI end_own_job(void *how)   /* a second thread, while the first one is in CreateProcess */
+{
+    HANDLE job = *(HANDLE *)how;
+    while (!sh->opened) Sleep(1);
+    if (*((HANDLE *)how + 1)) TerminateJobObject(job, 0x61); else CloseHandle(job);
+    return 0;
+}
+/* a program that starts another one. how: t, c: its creator has put it into a job, h: into its own, l: only the new program
+ * (PROC_THREAD_ATTRIBUTE_JOB_LIST), T, C: into its own, which it ends itself meanwhile */
+static int maker(HANDLE map, char how)
+{
+    char cmd[MAX_PATH + 32], buf[256]; SIZE_T n = sizeof buf;
+    STARTUPINFOEXA si = { { sizeof si } }; PROCESS_INFORMATION pi;
+    HANDLE job[2] = { NULL, how == 'T' ? map : NULL };
+    sh = view(map);
+    if (how != 't' && how != 'c') {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION li = { 0 };
+        li.BasicLimitInformation.LimitFlags = how == 'T' ? 0 : JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        job[0] = CreateJobObjectA(NULL, NULL);
+        if (!SetInformationJobObject(job[0], JobObjectExtendedLimitInformation, &li, sizeof li)) return 51;
+        if (how != 'l' && !AssignProcessToJobObject(job[0], GetCurrentProcess())) return 52;
+        if (how == 'T' || how == 'C') CreateThread(NULL, 0, end_own_job, job, 0, NULL);
+    }
+    if (how == 'l') {
+        si.lpAttributeList = (void *)buf;
+        if (!InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &n) ||
+            !UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, job, sizeof *job, NULL, NULL)) return 53;
+    }
+    snprintf(cmd, sizeof cmd, "\"%s\" orphan %u", self, val(map));
+    CreateProcessA(NULL, cmd, NULL, NULL, TRUE, how == 'l' ? EXTENDED_STARTUPINFO_PRESENT : 0, NULL, NULL, &si.StartupInfo, &pi);
+    sh->job = 1;   /* CreateProcess has returned */
+    Sleep(8000);
+    return 54;
+}
+static DWORD child_of(DWORD pid)
+{
+    for (int i = 0; i < 5000; i++, Sleep(1)) {
+        PROCESSENTRY32 e = { sizeof e }; HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0); DWORD c = 0;
+        for (BOOL ok = Process32First(s, &e); ok && !c; ok = Process32Next(s, &e)) if (e.th32ParentProcessID == pid) c = e.th32ProcessID;
+        CloseHandle(s);
+        if (c) return c;
+    }
+    return 0;
+}
+static DWORD message(HANDLE port, DWORD ms) { DWORD m = 0; ULONG_PTR k; OVERLAPPED *o; return GetQueuedCompletionStatus(port, &m, &k, &o, ms) ? m : 0; }
+/* late: ms the job's end is later than the look at the new program, so that it falls into the time CreateProcess takes to put it into the job */
+static void creating(const char *name, const char *exe, char how, DWORD late)
+{
+    HANDLE th, job = NULL, port = NULL, p = start_ex(exe, CREATE_SUSPENDED, &th, "maker %u %c", val(map_h), how);
+    const DWORD want = how == 't' ? 0x61 : 0;
+    memset(sh, 0, sizeof *sh);
+    if (!p) return;
+    if (how == 't' || how == 'c') {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION li = { 0 }; JOBOBJECT_ASSOCIATE_COMPLETION_PORT a = { NULL, NULL };
+        li.BasicLimitInformation.LimitFlags = how == 'c' ? JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE : 0;
+        a.CompletionPort = port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
+        job = CreateJobObjectA(NULL, NULL);
+        CHECK(SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li) &&
+              SetInformationJobObject(job, JobObjectAssociateCompletionPortInformation, &a, sizeof a) && AssignProcessToJobObject(job, p), "%s: %lu", name, GetLastError());
+    }
+    ResumeThread(th);
+    const DWORD pid = child_of(GetProcessId(p));
+    HANDLE c = pid ? OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) : NULL;
+    CHECK(c, "%s: no new program", name);
+    Sleep(late);
+    CHECK(!sh->job, "%s: CreateProcess was too fast: this tests nothing", name);
+    if (how == 't') CHECK(TerminateJobObject(job, 0x61), "%s: %lu", name, GetLastError());
+    if (how == 'c') CloseHandle(job);
+    if (how == 'h' || how == 'l') TerminateProcess(p, 5);   /* the last handle of the job goes with it */
+    if (how == 'T' || how == 'C') sh->opened = 1;
+    DWORD got = 0xDEAD;
+    CHECK(!WaitForSingleObject(p, 2000), "%s: the member lives on", name);
+    CHECK(!WaitForSingleObject(c, 2000), "%s: the program it was creating lives on", name);
+    CHECK(!sh->assigned, "%s: the program it was creating ran", name);
+    CHECK(GetExitCodeProcess(c, &got) && (got == want || late || how == 'T'), "%s: its exit code is %lx, not %lx", name, got, want);
+    if (how == 't') {   /* one member came, none is left */
+        const DWORD m1 = message(port, 1000), m2 = message(port, 1000), m3 = message(port, 50);
+        CHECK(m1 == JOB_OBJECT_MSG_NEW_PROCESS && m2 == JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO && !m3, "%s: messages %lu %lu %lu", name, m1, m2, m3);
+        CloseHandle(job);
+    }
+    TerminateProcess(c, 0); TerminateProcess(p, 0);
+    CloseHandle(c); CloseHandle(p); CloseHandle(th); if (port) CloseHandle(port);
+}
+/* starts four programs and ends at once: one like itself, one suspended, one that breaks away, one of the other architecture */
+static int leaver(HANDLE map)
+{
+    DWORD *pid = view(map)->pid; HANDLE p[4], th;
+    p[0] = start(self, "orphan %u", val(map));
+    p[1] = start_ex(self, CREATE_SUSPENDED, &th, "orphan %u", val(map));
+    p[2] = start_ex(self, CREATE_BREAKAWAY_FROM_JOB, NULL, "orphan %u", val(map));
+    p[3] = start(other[0] ? other : self, "orphan %u", val(map));
+    for (int i = 0; i < 4; i++) pid[i < 2 ? i : i + 3] = GetProcessId(p[i]);
+    return fails;
+}
+static void finished(void)
+{
+    static const char *const what[] = { "its program", "its suspended program", "the program that broke away", "its program of the other architecture" };
+    struct { struct shared s; DWORD more[2]; } *m = (void *)sh;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION li = { 0 };
+    li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    HANDLE th, p[4], job = CreateJobObjectA(NULL, NULL), l = start_ex(self, CREATE_SUSPENDED, &th, "leaver %u", val(map_h));
+    memset(m, 0, sizeof *m);
+    CHECK(SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li) && AssignProcessToJobObject(job, l), "%lu", GetLastError());
+    ResumeThread(th);
+    CHECK(!ended(l), "the creator said %lx", ended(l));
+    for (int i = 0; i < 4; i++) {
+        BOOL in = 2;
+        p[i] = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, i < 2 ? sh->pid[i] : m->more[i - 2]);
+        CHECK(p[i] && WaitForSingleObject(p[i], i ? 0 : 200) == WAIT_TIMEOUT, "%s ended with its creator", what[i]);
+        CHECK(IsProcessInJob(p[i], job, &in) && in == (i != 2), "%s: in the job %d", what[i], in);
+    }
+    for (int i = 0; i < 2000 && sh->assigned < 3; i++) Sleep(1);
+    CHECK(sh->assigned == 3, "%lu of 3 programs ran", sh->assigned);
+    CHECK(TerminateJobObject(job, 0x61), "%lu", GetLastError());
+    for (int i = 0; i < 4; i++) {
+        CHECK(WaitForSingleObject(p[i], i == 2 ? 150 : 2000) == (i == 2 ? WAIT_TIMEOUT : 0), "%s %s the job", what[i], i == 2 ? "ended with" : "lives on after");
+        TerminateProcess(p[i], 0); CloseHandle(p[i]);
+    }
+    CloseHandle(job);
+}
+
+/* ---- member, used ---- */
+/* asks for its own job: its creator's, then one of its own inside that */
+static int asker(DWORD flags, DWORD active, DWORD creator)
+{
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION li; JOBOBJECT_BASIC_LIMIT_INFORMATION b; JOBOBJECT_BASIC_UI_RESTRICTIONS ui; DWORD n = 0;
+    struct { DWORD n, k; ULONG_PTR pid[8]; } l;
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION a;
+#define ASK(cls, v) (memset(&v, 0xCC, sizeof v), QueryInformationJobObject(NULL, cls, &v, sizeof v, &n))
+    if (!ASK(JobObjectExtendedLimitInformation, li) || n != sizeof li || li.BasicLimitInformation.LimitFlags != flags ||
+        li.BasicLimitInformation.ActiveProcessLimit != active || li.ProcessMemoryLimit != (flags & JOB_OBJECT_LIMIT_PROCESS_MEMORY ? 0x40000000u : 0)) return 61;
+    if (!ASK(JobObjectBasicLimitInformation, b) || b.ActiveProcessLimit != active) return 62;
+    if (!ASK(JobObjectBasicProcessIdList, l) || l.n != 2 || l.k != 2) return 63;
+    if (l.pid[0] + l.pid[1] != (ULONG_PTR)GetCurrentProcessId() + creator || (l.pid[0] != creator && l.pid[1] != creator)) return 64;
+    if (!ASK(JobObjectBasicAccountingInformation, a) || a.TotalProcesses != 2 || a.ActiveProcesses != 2) return 65;
+    if (!ASK(JobObjectBasicUIRestrictions, ui) || ui.UIRestrictionsClass != JOB_OBJECT_UILIMIT_EXITWINDOWS) return 66;
+    HANDLE job = CreateJobObjectA(NULL, NULL);
+    memset(&li, 0, sizeof li);
+    li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li) || !AssignProcessToJobObject(job, GetCurrentProcess())) return 67;
+    if (!ASK(JobObjectExtendedLimitInformation, li) || li.BasicLimitInformation.LimitFlags != JOB_OBJECT_LIMIT_BREAKAWAY_OK) return 68;
+    if (!ASK(JobObjectBasicProcessIdList, l) || l.k != 1 || l.pid[0] != GetCurrentProcessId()) return 69;
+    return 60;
+}
+static void member(const char *tn, const char *exe, DWORD flags)
+{
+    HANDLE go = event(), th[2], p[2], job = CreateJobObjectA(NULL, NULL);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION li = { 0 }; JOBOBJECT_BASIC_UI_RESTRICTIONS ui = { JOB_OBJECT_UILIMIT_EXITWINDOWS };
+    li.BasicLimitInformation.LimitFlags = flags; li.BasicLimitInformation.ActiveProcessLimit = 7; li.ProcessMemoryLimit = 0x40000000;
+    const DWORD active = flags & JOB_OBJECT_LIMIT_ACTIVE_PROCESS ? 7 : 0;
+    p[0] = start_ex(self, CREATE_SUSPENDED, &th[0], "target %u w", val(go));
+    p[1] = start_ex(exe, CREATE_SUSPENDED, &th[1], "asker %lu %lu %lu", flags, active, GetProcessId(p[0]));
+    CHECK(SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li) && SetInformationJobObject(job, JobObjectBasicUIRestrictions, &ui, sizeof ui) &&
+          AssignProcessToJobObject(job, p[0]) && AssignProcessToJobObject(job, p[1]), "%s: %lu", tn, GetLastError());
+    ResumeThread(th[1]);
+    const DWORD c = ended(p[1]);
+    CHECK(c == 60, "%s, flags %lx: the member stopped at %lu", tn, flags, c);
+    TerminateJobObject(job, 0);
+    for (int i = 0; i < 2; i++) { CloseHandle(p[i]); CloseHandle(th[i]); }
+    CloseHandle(job); CloseHandle(go);
+}
+enum { U_MS = 150, U_MEM = 20 << 20, U_READ = 1 << 20 };
+static ULONGLONG cpu(void) { FILETIME c, e, k, u; GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u); return u.dwLowDateTime | (ULONGLONG)u.dwHighDateTime << 32; }
+static int user(HANDLE done, HANDLE go, int deep)   /* deep: its own child does it */
+{
+    if (deep) { HANDLE c = start(self, "user %u %u 0", val(done), val(go)); return c ? (int)ended(c) : 71; }
+    static char buf[65536]; volatile unsigned x = 0; DWORD n; LARGE_INTEGER zero = { { 0, 0 } };
+    char *m = VirtualAlloc(NULL, U_MEM, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    HANDLE f = CreateFileA(self, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    for (int i = 0; i < U_MEM; i += 4096) m[i] = 1;
+    for (DWORD got = 0; got < U_READ; got += n) if (!ReadFile(f, buf, sizeof buf, &n, NULL)) return 72; else if (!n) SetFilePointerEx(f, zero, NULL, FILE_BEGIN);
+    while (cpu() < U_MS * 10000ull) for (int i = 0; i < 100000; i++) x += i;
+    SetEvent(done);
+    WaitForSingleObject(go, 8000);
+    return 0;
+}
+static void used(const char *tn, const char *exe, int deep)
+{
+    HANDLE done = event(), go = event(), th, job = CreateJobObjectA(NULL, NULL), p = start_ex(exe, CREATE_SUSPENDED, &th, "user %u %u %d", val(done), val(go), deep);
+    JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION a[2]; JOBOBJECT_EXTENDED_LIMIT_INFORMATION li[2];
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION b;
+    CHECK(AssignProcessToJobObject(job, p), "%lu", GetLastError());
+    ResumeThread(th);
+    CHECK(!WaitForSingleObject(done, 6000), "%s: not done", tn);
+    for (int i = 0; i < 2; i++) {   /* it runs; it has ended */
+        const char *when = i ? "ended" : "running";
+        if (i) { SetEvent(go); CHECK(!ended(p), "%s: exit code %lx", tn, ended(p)); }
+        CHECK(QueryInformationJobObject(job, JobObjectBasicAndIoAccountingInformation, &a[i], sizeof a[i], NULL) && QueryInformationJobObject(job, JobObjectExtendedLimitInformation, &li[i], sizeof li[i], NULL), "%lu", GetLastError());
+        CHECK(a[i].BasicInfo.TotalProcesses == 1u + deep && a[i].BasicInfo.ActiveProcesses == (i ? 0 : 1u + deep), "%s, %s: processes %lu, %lu", tn, when, a[i].BasicInfo.TotalProcesses, a[i].BasicInfo.ActiveProcesses);
+        CHECK(a[i].BasicInfo.TotalUserTime.QuadPart >= (U_MS - 20) * 10000 && a[i].BasicInfo.TotalUserTime.QuadPart < 60000000, "%s, %s: user time %lld", tn, when, a[i].BasicInfo.TotalUserTime.QuadPart);
+        CHECK(a[i].BasicInfo.ThisPeriodTotalUserTime.QuadPart == a[i].BasicInfo.TotalUserTime.QuadPart, "%s, %s: this period %lld", tn, when, a[i].BasicInfo.ThisPeriodTotalUserTime.QuadPart);
+        CHECK(a[i].BasicInfo.TotalKernelTime.QuadPart > 0, "%s, %s: kernel time", tn, when);
+        CHECK(a[i].BasicInfo.TotalPageFaultCount > 100, "%s, %s: page faults %lu", tn, when, a[i].BasicInfo.TotalPageFaultCount);
+        CHECK(a[i].IoInfo.ReadTransferCount >= U_READ && a[i].IoInfo.ReadOperationCount >= U_READ / 65536, "%s, %s: read %llu in %llu", tn, when, a[i].IoInfo.ReadTransferCount, a[i].IoInfo.ReadOperationCount);
+        CHECK(li[i].PeakProcessMemoryUsed >= U_MEM && li[i].PeakJobMemoryUsed >= li[i].PeakProcessMemoryUsed, "%s, %s: peaks %llu, %llu", tn, when, (ULONGLONG)li[i].PeakProcessMemoryUsed, (ULONGLONG)li[i].PeakJobMemoryUsed);
+    }
+    CHECK(a[1].BasicInfo.TotalUserTime.QuadPart >= a[0].BasicInfo.TotalUserTime.QuadPart && a[1].BasicInfo.TotalKernelTime.QuadPart >= a[0].BasicInfo.TotalKernelTime.QuadPart &&
+          a[1].BasicInfo.TotalPageFaultCount >= a[0].BasicInfo.TotalPageFaultCount && a[1].IoInfo.ReadTransferCount >= a[0].IoInfo.ReadTransferCount &&
+          li[1].PeakJobMemoryUsed >= li[0].PeakJobMemoryUsed, "%s: less than before after its end", tn);
+    /* a new limit for the job's time begins a new period */
+    memset(&li[0], 0, sizeof li[0]);
+    li[0].BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_JOB_TIME; li[0].BasicLimitInformation.PerJobUserTimeLimit.QuadPart = 1000000000;
+    CHECK(SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li[0], sizeof li[0]) && QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &b, sizeof b, NULL) &&
+          !b.ThisPeriodTotalUserTime.QuadPart && b.TotalUserTime.QuadPart == a[1].BasicInfo.TotalUserTime.QuadPart, "%s: a new period: %lld of %lld", tn, b.ThisPeriodTotalUserTime.QuadPart, b.TotalUserTime.QuadPart);
+    CloseHandle(p); CloseHandle(th); CloseHandle(job); CloseHandle(done); CloseHandle(go);
+}
+
 /* ---- named ---- */
 static int named_other(const char *name, HANDLE done)
 {
@@ -435,6 +651,10 @@ int main(int argc, char **argv)
     if (!strcmp(mode, "holder")) return holder(hnd(argv[2]), hnd(argv[3]), hnd(argv[4]), argv[5], argv[6]);
     if (!strcmp(mode, "outsider")) return outsider(atoi(argv[2]));
     if (!strcmp(mode, "starter")) return starter(hnd(argv[2]), atoi(argv[3]), atoi(argv[4]), atoi(argv[5]));
+    if (!strcmp(mode, "orphan")) return orphan(hnd(argv[2]));
+    if (!strcmp(mode, "maker")) return maker(hnd(argv[2]), *argv[3]);
+    if (!strcmp(mode, "asker")) return asker(strtoul(argv[2], NULL, 10), strtoul(argv[3], NULL, 10), strtoul(argv[4], NULL, 10));
+    if (!strcmp(mode, "user")) return user(hnd(argv[2]), hnd(argv[3]), atoi(argv[4]));
     if (!strcmp(mode, "named-other")) return named_other(argv[2], hnd(argv[3]));
     if (!strcmp(mode, "watch-file")) {
         char line[32]; DWORD n;
@@ -445,6 +665,7 @@ int main(int argc, char **argv)
     }
     GetFullPathNameA(sizeof(void *) == 8 ? "..\\..\\build32\\tests\\test_jobs_1440.exe" : "..\\..\\build\\tests\\test_jobs_1440.exe", sizeof other, other, NULL);
     if (GetFileAttributesA(other) == INVALID_FILE_ATTRIBUTES) { other[0] = 0; printf("(the other architecture's program is not built: only this one's processes)\n"); }
+    if (!strcmp(mode, "leaver")) return leaver(hnd(argv[2]));
 
     if (!strcmp(mode, "codes")) {
         codes("one architecture", self, self);
@@ -490,7 +711,7 @@ int main(int argc, char **argv)
         RegCloseKey(k);
     } else {
         SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
-        map_h = CreateFileMappingA(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, sizeof *sh, NULL);
+        map_h = CreateFileMappingA(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, 4096, NULL);
         sh = view(map_h);
         if (!strcmp(mode, "ends")) {
             job_case("ExitProcess", self, "x", "k", END_ALL);
@@ -521,6 +742,29 @@ int main(int argc, char **argv)
         } else if (!strcmp(mode, "late")) {
             job_case("the holder ends right after it set the flag", self, "t", "l", END_ALL);
             job_case("the holder is ended right after another one set the flag", self, "w", "n", SECOND_HANDLE | SET_HERE);
+        } else if (!strcmp(mode, "creating")) {
+            creating("TerminateJobObject", self, 't', 0);
+            creating("the last CloseHandle", self, 'c', 0);
+            creating("the end of the holder, a member", self, 'h', 0);
+            creating("the end of the holder, JOB_LIST", self, 'l', 0);
+        } else if (!strcmp(mode, "creating-other")) {
+            if (other[0]) creating("TerminateJobObject, a member of the other architecture", other, 't', 0);
+            if (other[0]) creating("the last CloseHandle, a member of the other architecture", other, 'c', 0);
+        } else if (!strcmp(mode, "joining")) {
+            creating("TerminateJobObject", self, 't', 100);
+            creating("the last CloseHandle", self, 'c', 100);
+            creating("TerminateJobObject by the member", self, 'T', 100);
+            creating("the last CloseHandle by the member", self, 'C', 100);
+        } else if (!strcmp(mode, "finished")) {
+            finished();
+        } else if (!strcmp(mode, "member")) {
+            member("this architecture", self, JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK);
+            member("this architecture", self, JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_PROCESS_MEMORY);
+            if (other[0]) member("the other architecture", other, JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_PROCESS_MEMORY);
+        } else if (!strcmp(mode, "used")) {
+            used("a member", self, 0);
+            used("a member's child", self, 1);
+            if (other[0]) used("a member of the other architecture", other, 0);
         } else if (!strcmp(mode, "others")) {
             others(0, 0, O_ALL);
             others(1, 2, O_ALL);

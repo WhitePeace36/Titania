@@ -11043,3 +11043,6 @@ src/loader_image.cpp    ^test_processes_1440\b
 src/util/exit_code.h    ^test_processes_1440\b
 src/ntdll.cpp           ^test_processes_1440\b
 src/proclist.h          ^test_processes_1440\b
+src/hbroker.cpp                ^test_jobs_1440 (creating|joining|finished)
+src/proclist.cpp               ^test_jobs_1440 (creating|joining|finished)
+src/util/exit_code.h           ^test_jobs_1440 (creating|joining|finished)
