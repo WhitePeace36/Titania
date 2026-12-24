@@ -78,7 +78,7 @@ void initial_context(const tt_thread *t, CONTEXT *c);
 extern int live_threads;
 extern int log_fd_cached;
 extern tt_thread *main_thread;
-void mkdirs(const char *path);
+bool mkdirs(const char *path);
 void pe_thread_gone(tt_thread *t);
 const char *prefix_path(char *buf, size_t n);
 DWORD resume_thread(tt_thread *t);

@@ -4818,6 +4818,15 @@ run "test_script_limits_1440 cost (SSPD-5: a(i) = x and x = a(i) cost the same i
         echo "$w: $n instructions for each element that is not used, limit 1000"; [ $n -lt 1000 ] || exit 1   # were 55542 and 27917, on i386 more
     done
     echo "SCRIPT LIMITS COUNTED"'
+run "test_env_start_1440 staged (ENV-2: a prefix that was copied, cloned or restored from an archive gets new DXVK DLLs; DLLs the user put there stay)" "ENV START 1440 OK" sh ../../tests/env_start_1440.sh ../titania staged
+run "test_env_start_1440 killed (ENV-2, ENV-13: a start killed while the DLLs were copied: they are Titania's and get newer ones, no half copy is left)" "ENV START 1440 OK" sh ../../tests/env_start_1440.sh ../titania killed
+run "test_env_start_1440 leftovers (ENV-13, ENV-14: files of killed starts are removed, others stay; win.ini and system.ini after a full disk)" "ENV START 1440 OK" sh ../../tests/env_start_1440.sh ../titania leftovers
+run "test_env_start_1440 signals (ENV-16: a starter that has signals blocked: the program starts, SuspendThread comes back)" "ENV START 1440 OK" sh ../../tests/env_start_1440.sh ../titania signals
+run "test_env_start_1440 noprefix (ENV-9: a prefix that cannot be made: a message and exit code 2; a read-only one still works)" "ENV START 1440 OK" sh ../../tests/env_start_1440.sh ../titania noprefix
+run "test_env_start_1440 names (ENV-15: a Linux user name that ends in dots or blanks)" "ENV START 1440 OK" sh ../../tests/env_start_1440.sh ../titania names
+if bwrap --dev-bind / / true 2>/dev/null; then
+    run "test_env_start_1440 home (ENV-8: without HOME the prefix is in the home folder of the user database, never in /tmp; without that a message and exit code 2)" "ENV START 1440 OK" sh ../../tests/env_start_1440.sh ../titania home
+else skip "test_env_start_1440 home" "bwrap is missing or cannot make a namespace here"; fi
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

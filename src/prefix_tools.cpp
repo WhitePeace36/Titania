@@ -10,6 +10,7 @@
 #include "prefix_tools.h"
 #include "util/ascii.h"
 #include "util/runtime_exe.h"
+#include "util/home_dir.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -465,8 +466,8 @@ std::string proc_prefix_of(pid_t pid)
         pos = end + 1;
     }
     if (pfx.empty()) {
-        const char *h = !home.empty() ? home.c_str() : getenv("HOME");
-        pfx = std::string(h ? h : "/tmp") + "/.local/share/titania/default";
+        if (home.empty() && (home = tt_passwd_home()).empty()) return "";
+        pfx = tt_home_prefix(home);
     } else if (pfx[0] != '/') {
         char cp[64], cwd[PATH_MAX];
         snprintf(cp, sizeof cp, "/proc/%d/cwd", (int)pid);

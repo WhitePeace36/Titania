@@ -19,6 +19,7 @@
 #include "util/known_wait.h"
 #include "util/fd_io.h"
 #include "util/host_stat.h"
+#include "util/home_dir.h"
 #include "util/filetime.h"
 #include "util/pe_view.h"
 #include "util/reg_list.h"
@@ -3459,6 +3460,8 @@ static void leave_system_pid(void)
 
 int main(int argc, char **argv)
 {
+    /* signals the starter had blocked stay blocked over exec (bug: SuspendThread hung, a blocked SIGSYS or SIGSEGV killed the start) */
+    { sigset_t none; sigemptyset(&none); sigprocmask(SIG_SETMASK, &none, nullptr); }
     leave_system_pid();
     argc = wine_cli_drop_loader(argc, argv);
     if (const char *m = getenv("TITANIA_MILESTONES")) tt_milestones_on = (*m && strcmp(m, "0")) ? 1 : 0;
@@ -3468,6 +3471,7 @@ int main(int argc, char **argv)
      * - Mesa accepts "#extension" after code in a GLSL shader as Windows drivers do (Unigine Heaven/Valley) */
     setenv("RES_OPTIONS", "timeout:1 attempts:3", 0);
     setenv("allow_glsl_extension_directive_midshader", "true", 0);
+    tt_home_init();
     /* descriptors up to the hard limit, as Wine and Proton do: a Windows process has thousands of handles, and systemd's
      * soft limit of 1024 is far below that (host programs Titania starts inherit the raised limit) */
     if (struct rlimit rl; !getrlimit(RLIMIT_NOFILE, &rl)) {
@@ -3798,10 +3802,11 @@ int main(int argc, char **argv)
     {
         char pbuf[PATH_MAX];
         const char *p = prefix_path(pbuf, sizeof pbuf);
-        mkdirs(p);
+        const int err = mkdirs(p) ? 0 : errno;
         char *old = tt_prefix;
         char *rp = realpath(p, NULL);
-        tt_prefix = rp ? rp : strdup(p);
+        if (!rp) { fprintf(stderr, "titania: cannot make the prefix %s: %s\n", p, strerror(err ? err : errno)); return 2; }
+        tt_prefix = rp;
         free(old);
         tt_no_z_register_exe_dir(exe_path);
         tt_no_z_ensure_safe_cwd();

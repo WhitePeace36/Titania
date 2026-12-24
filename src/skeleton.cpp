@@ -19,6 +19,7 @@
 #include "titania.h"
 #include "skeleton.h"
 #include "fingerprint.h"
+#include "util/stale_temp.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -143,6 +144,7 @@ int open_dir(int root, const std::vector<std::string> &c, size_t n, bool create,
 bool write_missing_at(int dfd, const std::string &name, const char *data, size_t len)
 {
     if (!find_ci(dfd, name, false).empty()) return true;
+    tt_stale_temps_remove(dfd, ".tt-skel-");   /* of a start that was killed here */
     static uint64_t seq;
     char tmp[64];
     snprintf(tmp, sizeof tmp, ".tt-skel-%d-%llu.tmp", (int)getpid(), (unsigned long long)__atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED));

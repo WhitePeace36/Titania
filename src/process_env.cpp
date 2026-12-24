@@ -13,6 +13,7 @@
 #include "util/fd_sync.h"
 #include "util/file_times.h"
 #include "util/xattr_copy.h"
+#include "util/home_dir.h"
 #include <list>
 #include <memory>
 #include <string_view>
@@ -1477,12 +1478,17 @@ char *tt_unix_to_win(const char *up)
     return strdup(out.c_str());
 }
 
-void tt_process::mkdirs(const char *path)
+/* false: not there and cannot be made, errno says why (of the first folder on the way that could not) */
+bool tt_process::mkdirs(const char *path)
 {
     char tmp[PATH_MAX]; snprintf(tmp, sizeof tmp, "%s", path);
-    if (!mkdir(tmp, 0755) || errno != ENOENT) return;   /* (each start asks for a dozen that are there) */
-    for (char *p = tmp + 1; *p; p++) if (*p == '/') { *p = 0; mkdir(tmp, 0755); *p = '/'; }
-    mkdir(tmp, 0755);
+    if (!mkdir(tmp, 0755) || errno == EEXIST) return true;   /* (each start asks for a dozen that are there) */
+    if (errno != ENOENT) return false;
+    int first = 0;
+    for (char *p = tmp + 1; *p; p++) if (*p == '/') { *p = 0; if (mkdir(tmp, 0755) && errno != EEXIST && !first) first = errno; *p = '/'; }
+    if (!mkdir(tmp, 0755) || errno == EEXIST) return true;
+    if (first) errno = first;
+    return false;
 }
 
 /* TITANIA_USERNAME: the Steam tool sets it to steamuser, the name Proton prefixes have and Steam
@@ -1505,12 +1511,13 @@ const char *tt_user_name(void)
         u = NULL;
     }
     /* the host's name: anything a folder name can hold (a '/' or "..": C:\users\<name> would lie elsewhere) */
-    auto usable = [](const char *n) { return n && *n && !strpbrk(n, "/\\:") && strcmp(n, ".") && strcmp(n, "..") && strlen(n) < 128; };
+    auto usable = [](const char *n) { return n && n[strspn(n, ". ")] && !strpbrk(n, "/\\:") && strlen(n) < 128; };
     if (!usable(u)) u = getenv("USER");
     if (!usable(u)) { struct passwd *pw = getpwuid(getuid()); u = pw ? pw->pw_name : nullptr; }
     if (!usable(u)) u = "user";
     char *d = strdup(u);
     if (!d) return "user";   /* out of memory: not cached, the next call tries again */
+    for (size_t l = strlen(d); l > 1 && strchr(". ", d[l - 1]); ) d[--l] = 0;   /* Windows drops them from a path: C:\users\max. was not found */
     const char *expect = NULL;
     if (!cached.compare_exchange_strong(expect, d, std::memory_order_acq_rel)) { free(d); return expect; }
     return d;
@@ -1941,8 +1948,7 @@ const char *tt_process::prefix_path(char *buf, size_t n)
 {
     const char *p = getenv("TITANIA_PREFIX");
     if (p && *p) return p;
-    const char *h = getenv("HOME");
-    snprintf(buf, n, "%s/.local/share/titania/default", h ? h : "/tmp");
+    snprintf(buf, n, "%s", tt_default_prefix().c_str());
     return buf;
 }
 
@@ -2040,7 +2046,14 @@ static void prefix_init(void)
      * twin (audit 6.6) */
     const char *dirs[] = { "drive_c/windows/system32", "drive_c/windows/SysWOW64", "drive_c/windows/temp", "drive_c/ProgramData",
                            "drive_c/Program Files", "drive_c/Program Files (x86)", "dosdevices", NULL };
-    for (int i = 0; dirs[i]; i++) if (*tt_prefix_path(buf, sizeof buf, tt_prefix, dirs[i])) mkdirs(buf);
+    for (int i = 0; dirs[i]; i++) {
+        if (!*tt_prefix_path(buf, sizeof buf, tt_prefix, dirs[i]) || mkdirs(buf) || i) continue;
+        const int err = errno;
+        snprintf(buf, sizeof buf, "%s/drive_c", tt_prefix);
+        if (!access(buf, F_OK)) continue;
+        fprintf(stderr, "titania: cannot make the prefix %s: %s\n", tt_prefix, strerror(err));
+        _exit(2);   /* no drive C: */
+    }
     /* windows/syswow64 -> SysWOW64: Wine's name, by which winetricks tells a 64-bit prefix (and copies 32-bit DLLs
      * there); hidden from directory listings (tt_dir_case_alias). Only beside Titania's own SysWOW64. */
     tt_prefix_path(buf, sizeof buf, tt_prefix, "drive_c/windows/SysWOW64");
@@ -2060,17 +2073,8 @@ static void prefix_init(void)
     for (auto &ini : inis) {
         char rel[64]; snprintf(rel, sizeof rel, "drive_c/windows/%s", ini[0]);
         tt_prefix_path(buf, sizeof buf, tt_prefix, rel);
-        int fd = open(buf, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
-        if (fd >= 0) {
-            size_t len = strlen(ini[1]), o = 0;
-            while (o < len) {
-                ssize_t w = write(fd, ini[1] + o, len - o);
-                if (w < 0 && errno == EINTR) continue;
-                if (w <= 0) break;
-                o += (size_t)w;
-            }
-            close(fd);
-        }
+        extern bool tt_write_missing(const char *path, const uint8_t *b, size_t n);   /* src/builtin_programs.cpp */
+        tt_write_missing(buf, (const uint8_t *)ini[1], strlen(ini[1]));
     }
     const char *ud[] = { "AppData/Roaming", "AppData/Local/Temp", "Documents", "Saved Games", NULL };
     for (int i = 0; ud[i]; i++) {
