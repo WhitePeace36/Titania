@@ -30,6 +30,7 @@
 #include "nt_internal.h"
 #include "util/host_move.h"
 #include "util/random.h"
+#include "util/named_object.h"
 #include <algorithm>
 #include <cstddef>
 #include <cstdio>
@@ -387,14 +388,13 @@ NTSTATUS ref_regtx(HANDLE h, DWORD right, tt_ktm::KtmRef<tt_ktm::regtx_state> &o
     return ref_custom(h, tt_ktm::KIND_REGTX, tt_ktm::regtx_destroy, right, out);
 }
 
-/* A handle to an existing object (a reference, taken over), as its descriptor allows. */
-NTSTATUS open_existing(tt_object *o, DWORD access, ULONG oa_attrs, HANDLE *out_handle)
+/* A handle to an existing object (a reference, taken over; counted: the handle is counted already), as its descriptor allows. */
+NTSTATUS open_existing(tt_object *o, DWORD access, ULONG oa_attrs, HANDLE *out_handle, bool counted = false)
 {
     DWORD rights = 0;
-    if (DWORD e = tt_ktm_open_rights(o, access, &rights)) { tt_object_release(o); return e == 1314 ? (NTSTATUS)0xC0000061 : ST_ACCESS_DENIED; }
-    HANDLE h = tt_handle_alloc_access(o, rights);
+    if (DWORD e = tt_ktm_open_rights(o, access, &rights)) { counted ? tt_object_handle_unpin(o) : tt_object_release(o); return e == 1314 ? (NTSTATUS)0xC0000061 : ST_ACCESS_DENIED; }
+    HANDLE h = tt_handle_alloc_counted(o, rights, (oa_attrs & OBJ_INHERIT_) != 0, counted);
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
-    if (oa_attrs & OBJ_INHERIT_) tt_handle_set_flags(h, 1, 1);
     memcpy(out_handle, &h, sizeof h);
     return ST_OK;
 }
@@ -418,22 +418,21 @@ NTSTATUS publish_object(tt_object *o, int want_kind, const std::u16string &canon
         if (tt_object *ex = tt_named_insert(o)) {
             tt_object_release(o);
             if (ex->type != TT_OBJ_CUSTOM || ex->u.custom.kind != want_kind) {
-                tt_object_release(ex);
+                tt_object_handle_unpin(ex);
                 return ST_OBJECT_TYPE_MISMATCH;
             }
             if (!(oa_attrs & OBJ_OPENIF_)) {
-                tt_object_release(ex);
+                tt_object_handle_unpin(ex);
                 return ST_OBJECT_NAME_COLLISION;
             }
-            NTSTATUS st = open_existing(ex, access, oa_attrs, out_handle);
+            NTSTATUS st = open_existing(ex, access, oa_attrs, out_handle, true);
             return st ? st : ST_OBJECT_NAME_EXISTS;
         }
     }
     DWORD granted = 0;
     tt_ktm_map_rights(o, access, &granted);
-    HANDLE h = tt_handle_alloc_access(o, granted);
+    HANDLE h = tt_handle_alloc_counted(o, granted, (oa_attrs & OBJ_INHERIT_) != 0, !canon_name.empty());
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
-    if (oa_attrs & OBJ_INHERIT_) tt_handle_set_flags(h, 1, 1);
     memcpy(out_handle, &h, sizeof h);
     return ST_OK;
 }

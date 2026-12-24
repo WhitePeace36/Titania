@@ -6,6 +6,7 @@
 #include "util/sa_copy.h"
 #include "util/sd_tail.h"
 #include "util/token_serial.h"
+#include "util/named_object.h"
 #include <fcntl.h>
 #include <limits.h>
 
@@ -1109,6 +1110,7 @@ static WINAPI DWORD tt_GetSecurityInfo(HANDLE h, int type, DWORD what, void **ow
     if (err) { tt_set_last_error(err); return err; }
     return return_sd(k, what, owner, group, dacl, sacl, sd);
 }
+/* the object, held as by a handle: tt_object_handle_unpin (util/named_object.h) */
 static tt_object *open_named_kernel_obj(const char *n, DWORD need, DWORD *err)
 {
     *err = 0;
@@ -1117,7 +1119,7 @@ static tt_object *open_named_kernel_obj(const char *n, DWORD need, DWORD *err)
     char *pn = tt_pns_translate(n, &pe);
     if (pe) { *err = pe; return nullptr; }
     const char *nm = pn ? pn : n;
-    tt_object *o = tt_named_lookup(nm);
+    tt_object *o = tt_named_open(nm);
     if (!o) {
         static const int types[] = { TT_OBJ_EVENT, TT_OBJ_MUTEX, TT_OBJ_SEMAPHORE, TT_OBJ_TIMER };
         for (int tp : types) {
@@ -1132,7 +1134,7 @@ static tt_object *open_named_kernel_obj(const char *n, DWORD need, DWORD *err)
             o = tt_object_new(TT_OBJ_MAPPING);
             if (o) {
                 o->u.mapping.fd = s.fd; o->u.mapping.size = s.size; o->u.mapping.prot = s.prot;
-                o->name = strdup(nm);
+                o->name = strdup(nm); o->handles = 1;
                 if (s.hold >= 0) { o->u.mapping.hold = s.hold; o->u.mapping.slot = s.slot; o->u.mapping.held = true; }
             } else {
                 extern void tt_named_section_release(int fd, const char *name);
@@ -1146,7 +1148,7 @@ static tt_object *open_named_kernel_obj(const char *n, DWORD need, DWORD *err)
     if (!o) { *err = ERROR_FILE_NOT_FOUND; return nullptr; }
     if (need) {
         if (DWORD ae = tt_object_access_check(o, need, false, nullptr)) {
-            tt_object_release(o);
+            tt_object_handle_unpin(o);
             *err = ae;
             return nullptr;
         }
@@ -1181,7 +1183,7 @@ static DWORD named_security(const char *n, int type, DWORD what, void **o, void 
         tt_object *ko = open_named_kernel_obj(n, tt_sec_info_rights(what, false), &e);
         if (!ko) return e;
         k = kobj_sd(ko, kobj_mapping(ko), what & 0x1F, nullptr);
-        tt_object_release(ko);
+        tt_object_handle_unpin(ko);
     } else k = kobj_sd(nullptr, kobj_mapping(nullptr), what & 0x1F, nullptr);
     return return_sd(k, what, o, g, d, s, sd);
 }
@@ -1265,7 +1267,7 @@ static DWORD set_named_security(const char *n, int type, DWORD what, void *o, vo
         tt_object *ko = open_named_kernel_obj(n, tt_sec_info_rights(what, true), &e);
         if (!ko) return e;
         e = kobj_store(ko, what, &sd, nullptr, false);
-        tt_object_release(ko);
+        tt_object_handle_unpin(ko);
         return e;
     }
     if (type != 1) { sd_snap v; return check_set_sd(&sd, what & 0xF, v, true); }

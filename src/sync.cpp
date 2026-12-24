@@ -17,6 +17,7 @@
 #include "util/leaf.h"
 #include "util/rwlock.h"
 #include "util/sa_copy.h"
+#include "util/named_object.h"
 #include <stddef.h>
 #include <sys/stat.h>
 #include <string>
@@ -439,7 +440,7 @@ static __attribute__((noinline, cold)) HANDLE handle_alloc_elsewhere(tt_object *
     if (reserved) handle_count_drop(o);
     return NULL;
 }
-/* reserved: named_find already counted the handle (dropped again when no slot is free) */
+/* reserved: the handle is counted already (util/named_object.h; dropped again when no slot is free) */
 static HANDLE handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access, bool reserved = false)
 {
     uint32_t s = my_hstripe();
@@ -483,6 +484,7 @@ TT_BEHIND tt_object *href_behind(HANDLE h, int type)
     }
 }
 HANDLE tt_handle_alloc_access(tt_object *o, DWORD access) { return handle_alloc_flags_access(o, 0, access); }
+HANDLE tt_handle_alloc_counted(tt_object *o, DWORD access, bool inherit, bool counted) { return handle_alloc_flags_access(o, inherit ? 1 : 0, access, counted); }
 
 tt_object *tt_handle_get(HANDLE h, int type)
 {
@@ -1681,9 +1683,32 @@ static inline __attribute__((always_inline)) void overlay_sync(const tt_object *
         overlay_set(sig);
 }
 
+/* test hook (TITANIA_TEST_HOOKS=1, test_named_objects_1440.exe gap): the next thread that comes between a name and the handle of
+ * its object sets *gap to 1 and waits (at most 10 s) until the test sets 2 */
+static volatile LONG *named_gap;
+static __attribute__((noinline, cold)) void named_gap_wait()
+{
+    volatile LONG *g = __atomic_exchange_n(&named_gap, nullptr, __ATOMIC_ACQ_REL);
+    if (!g) return;
+    __atomic_store_n(g, 1, __ATOMIC_RELEASE);
+    for (int t = 0; t < 10000 && __atomic_load_n(g, __ATOMIC_ACQUIRE) != 2; t++) usleep(1000);
+}
+static inline void named_gap_test() { if (__builtin_expect(__atomic_load_n(&named_gap, __ATOMIC_RELAXED) != nullptr, 0)) named_gap_wait(); }
+struct NamedGap { ~NamedGap() { named_gap_test(); } };
+static WINAPI BOOL tt_TitaniaTestNamedGap(volatile LONG *gap)   /* NULL turns it off; FALSE without test hooks */
+{
+    const char *e = getenv("TITANIA_TEST_HOOKS");
+    if (!e || e[0] != '1') return FALSE;
+    __atomic_store_n(&named_gap, gap, __ATOMIC_RELEASE);
+    return TRUE;
+}
+
 void tt_named_register(tt_object *o)
 {
-    if (!o || !o->name) return;
+    if (!o) return;
+    o->handles = 1;   /* the caller's, before anybody can find the name (util/named_object.h) */
+    if (!o->name) return;
+    NamedGap gap;   /* (after the unlock) */
     tt::ScopedWrLock l(named_lock);
     auto [it, added] = named_index.emplace(o->name, o);   /* the first object of a name stays the one found */
     if (added && is_steam_overlay_event(o)) {
@@ -1716,7 +1741,7 @@ static bool handle_count_dec(tt_object *o)
     }
     return true;
 }
-/* reserve: an object of that type (a timer: with that is_ir_timer) also counts the handle the caller makes with
+/* reserve: an object of that type (a timer: with that is_ir_timer; -1: of any type) also counts the handle the caller makes with
  * handle_alloc_flags_access(..., true); another type gets no count */
 static tt_object *named_find(const char *name, int type, int reserve = 0, bool ir = false)
 {
@@ -1729,13 +1754,14 @@ static tt_object *named_find(const char *name, int type, int reserve = 0, bool i
         auto n = __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE);
         while (n > 0 && !__atomic_compare_exchange_n(&o->refs, &n, n + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
         if (n > 0) {
-            if (reserve && o->type == reserve && (reserve != TT_OBJ_TIMER || o->u.timer.is_ir_timer == ir)) __atomic_add_fetch(&o->handles, 1, __ATOMIC_ACQ_REL);
+            if (reserve && ((o->type == reserve && (reserve != TT_OBJ_TIMER || o->u.timer.is_ir_timer == ir)) || reserve < 0)) __atomic_add_fetch(&o->handles, 1, __ATOMIC_ACQ_REL);
             r = o;
         }
     }
     return r;
 }
 tt_object *tt_named_lookup(const char *name) { return named_find(name, 0); }
+tt_object *tt_named_open(const char *name) { tt_object *o = named_find(name, 0, -1); if (o) named_gap_test(); return o; }
 void tt_named_enumerate(std::vector<std::tuple<std::string, int, int>> &out)
 {
     tt::ScopedRdLock l(named_lock);
@@ -1750,9 +1776,11 @@ void tt_named_enumerate(std::vector<std::tuple<std::string, int, int>> &out)
 }
 tt_object *tt_named_insert(tt_object *o)
 {
+    NamedGap gap;
     tt::ScopedWrLock l(named_lock);
     auto [it, added] = named_index.emplace(o->name, o);
     if (added) {
+        o->handles = 1;
         if (is_steam_overlay_event(o)) {
             __atomic_store_n(&steam_overlay_ev, o, __ATOMIC_RELEASE);
             overlay_set(__atomic_load_n(&tt_evs(o)->signaled, __ATOMIC_ACQUIRE));
@@ -1762,7 +1790,8 @@ tt_object *tt_named_insert(tt_object *o)
     tt_object *ex = it->second;
     auto n = __atomic_load_n(&ex->refs, __ATOMIC_ACQUIRE);
     while (n > 0 && !__atomic_compare_exchange_n(&ex->refs, &n, n + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
-    if (n > 0) return ex;
+    if (n > 0) { __atomic_add_fetch(&ex->handles, 1, __ATOMIC_ACQ_REL); return ex; }
+    o->handles = 1;
     it->second = o;   /* the old one is being destroyed (its unregister skips an entry that is no longer its own) */
     if (is_steam_overlay_event(o)) {
         __atomic_store_n(&steam_overlay_ev, o, __ATOMIC_RELEASE);
@@ -3774,21 +3803,21 @@ static HANDLE create_named_(tt_object *o, const char *name, int type, const void
     DWORD eff = tracked_access | (raw_access & 0x01000000u);
     if (existed) {
         if (tt_nt_create_no_openif) {
-            tt_object_release(sh);
+            tt_object_handle_unpin(sh);
             tt_set_last_nt_error((NTSTATUS)0xC0000035 /* STATUS_OBJECT_NAME_COLLISION */);
             return NULL;
         }
         DWORD granted_sd = 0;
         if (raw_access) {
             if (DWORD se = tt_object_access_check(sh, raw_access, false, &granted_sd)) {
-                tt_object_release(sh);
+                tt_object_handle_unpin(sh);
                 tt_set_last_nt_error(sync_named_nt(se));
                 return NULL;
             }
         }
         if ((raw_access & 0x02000000u) && granted_sd) eff = granted_sd | (raw_access & 0x01000000u) | TT_ACCESS_TRACKED_;
     }
-    HANDLE h = sync_handle(sh, flags, eff);
+    HANDLE h = sync_handle(sh, flags, eff, true);
     if (h) tt_set_last_error(existed ? ERROR_ALREADY_EXISTS : 0);
     return h;
 }
@@ -3801,7 +3830,6 @@ static HANDLE open_named_(const char *name, int type, BOOL inherit, DWORD tracke
     if (o && (o->type != type || (type == TT_OBJ_TIMER && o->u.timer.is_ir_timer))) {   /* (not reserved) */
         tt_object_release(o); tt_set_last_nt_error((NTSTATUS)0xC0000024); return NULL;
     }
-    bool reserved = o != NULL;
     if (!o) {
         bool existed; DWORD err = ERROR_FILE_NOT_FOUND;
         o = tt_shobj_named(type, name, NULL, false, &existed, &err);
@@ -3809,22 +3837,20 @@ static HANDLE open_named_(const char *name, int type, BOOL inherit, DWORD tracke
     }
     DWORD req = tracked_access & ~TT_ACCESS_TRACKED_;
     if (!req && !(raw_access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */)) {
-        if (reserved) handle_count_drop(o);
-        tt_object_release(o);
+        tt_object_handle_unpin(o);
         tt_set_last_nt_error((NTSTATUS)0xC0000022);
         return NULL;
     }
     extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
     DWORD granted_sd = 0;
     if (DWORD se = tt_object_access_check(o, raw_access, false, &granted_sd)) {
-        if (reserved) handle_count_drop(o);
-        tt_object_release(o);
+        tt_object_handle_unpin(o);
         tt_set_last_nt_error(sync_named_nt(se));
         return NULL;
     }
     if ((raw_access & 0x02000000u) && granted_sd) tracked_access = granted_sd | TT_ACCESS_TRACKED_;
     else if (raw_access & 0x01000000u) tracked_access |= 0x01000000u;
-    return sync_handle(o, inherit ? 1 : 0, tracked_access, reserved);
+    return sync_handle(o, inherit ? 1 : 0, tracked_access, true);
 }
 
 /* TITANIA_DEBUG=1: the named kernel objects a program opens, and the ones it creates that already exist or fail (a protector
@@ -7047,7 +7073,7 @@ extern "C" WINAPI BOOL tt_sync_release_sem(HANDLE h, LONG n, LONG *prev) { retur
 
 /* x86-64: through tt_ntb_bridge while ntdll is patched (they may call a program hook on an ntdll export) */
 TT_NT_BRIDGE(CloseHandle)
-TT_EXPORTS("kernel32", sync, TT_X(TitaniaTestWaitQueued), TT_X(TitaniaTestCountLockSleep), TT_X(TitaniaTestClockStep),
+TT_EXPORTS("kernel32", sync, TT_X(TitaniaTestNamedGap), TT_X(TitaniaTestWaitQueued), TT_X(TitaniaTestCountLockSleep), TT_X(TitaniaTestClockStep),
     TT_XNT(CloseHandle), TT_X(DuplicateHandle), TT_X(GetHandleInformation), TT_X(SetHandleInformation),
     TT_X(WaitForSingleObject), TT_X(WaitForSingleObjectEx), TT_X(WaitForMultipleObjects), TT_X(WaitForMultipleObjectsEx),
     TT_X(SignalObjectAndWait), TT_X(QueueUserAPC), TT_X(Sleep), TT_X(SleepEx), TT_X(NtDelayExecution),

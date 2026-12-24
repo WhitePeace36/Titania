@@ -14,6 +14,7 @@
 #include "util/flock_ns.h"
 #include "util/fnv1a.h"
 #include "util/rwlock.h"
+#include "util/named_object.h"
 #include "xwindow.h"
 #include "com.h"
 #include "gdi.h"
@@ -1835,12 +1836,12 @@ static NTSTATUS kmt_insert_named_bundle(tt_object *o, kmt_nt_bundle *b, const st
             tt::ScopedRdLock l(st->lock);
             auto it = st->named_ci_map.find(lc);
             if (it != st->named_ci_map.end()) {
-                drop_ex = tt_named_lookup(it->second.first.c_str());
+                drop_ex = tt_named_open(it->second.first.c_str());
             }
         }
         if (drop_ex) {
             status = KMT_STATUS_OBJECT_NAME_COLLISION;
-        } else if ((drop_ex = tt_named_lookup(canon.c_str())) != nullptr) {
+        } else if ((drop_ex = tt_named_open(canon.c_str())) != nullptr) {
             status = KMT_STATUS_OBJECT_NAME_COLLISION;
         } else {
             /* Publish cross-process name BEFORE tt_named_insert(o) so a live-peer collision never leaves o in tt_named. */
@@ -1852,7 +1853,7 @@ static NTSTATUS kmt_insert_named_bundle(tt_object *o, kmt_nt_bundle *b, const st
                     tt::ScopedWrLock l(st->lock);
                     auto it = st->named_ci_map.find(lc);
                     if (it != st->named_ci_map.end() && it->second.first != canon) {
-                        drop_ex = tt_named_lookup(it->second.first.c_str());
+                        drop_ex = tt_named_open(it->second.first.c_str());
                     }
                     if (!drop_ex) {
                         drop_ex = tt_named_insert(o);
@@ -1869,7 +1870,7 @@ static NTSTATUS kmt_insert_named_bundle(tt_object *o, kmt_nt_bundle *b, const st
             }
         }
     }
-    if (drop_ex) tt_object_release(drop_ex);
+    if (drop_ex) tt_object_handle_unpin(drop_ex);
     return status;
 }
 
@@ -5202,12 +5203,11 @@ static WINAPI NTSTATUS tt_D3DKMTShareObjects(UINT count, const UINT *objects, vo
         }
     }
 
-    HANDLE h = tt_handle_alloc_access(o, map_kmt_nt_access(access));
+    HANDLE h = tt_handle_alloc_counted(o, map_kmt_nt_access(access), attr && (oa.Attributes & 2 /* OBJ_INHERIT */), has_name);
     if (!h) {
         tt_object_release(o);
         return KMT_STATUS_NO_MEMORY;
     }
-    if (attr && (oa.Attributes & 2 /* OBJ_INHERIT */)) tt_handle_set_flags(h, 1, 1);
     memcpy(shared, &h, sizeof h);
     return KMT_STATUS_SUCCESS;
 }
@@ -5393,9 +5393,8 @@ static bool kmt_create_nt_bundle_handle(kmt_nt_bundle *bundle, const WCHAR *host
             return false;
         }
     }
-    HANDLE h = tt_handle_alloc_access(o, map_kmt_nt_access(eff_access));
+    HANDLE h = tt_handle_alloc_counted(o, map_kmt_nt_access(eff_access), inherit, has_name);
     if (!h) { tt_object_release(o); return false; }
-    if (inherit) tt_handle_set_flags(h, 1, 1);
     *out_handle = h;
     return true;
 }

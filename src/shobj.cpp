@@ -629,6 +629,7 @@ extern bool tt_sa_build_sd_for_type(int obj_type, int custom_kind, const void *s
 extern void tt_object_sd_set_raw(tt_object *o, const BYTE *data, size_t len);
 extern DWORD tt_sd_buf_access_check(const std::vector<BYTE> &st, int obj_type, int custom_kind, DWORD desired, DWORD *granted_out);
 
+/* the caller's handle is counted (util/named_object.h) */
 tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, bool create, bool *existed, DWORD *err, const void *sa);
 tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, bool create, bool *existed, DWORD *err)
 {

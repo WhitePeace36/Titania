@@ -2,6 +2,8 @@
 # named_objects_1440.sh RUNTIME CASE...   run in build*/tests (tests/run_tests.sh has an entry for each case)
 #   calls    PERF-13: what the host is asked for OpenEvent of a name that does not exist, and for a new event (strace)
 #   race     PERF-13-1: ... and that one name is one object while two processes with eight threads each make and close it all the time
+#   gap      HTB-6: ... and when a thread stands between the name and the handle of an object it makes or opens; no way out without a
+#            handle leaves the name behind
 #   lost     ... and that CreateMutex goes on for as long as others make and remove the name under its hands
 #   dirs     ... and that the directory of the names is still made again when it is gone, and never used when it is a link, open to
 #            others or below a directory others may change
@@ -16,7 +18,7 @@
 . "$(dirname "$0")/in_sandbox.sh"
 R=$1; shift
 H=$(cd "$(dirname "$0")" && pwd) EXE=test_named_objects_1440.exe
-CASES="calls race lost dirs errors services start sort first locales launch export"
+CASES="calls race gap lost dirs errors services start sort first locales launch export"
 T=$(mktemp -d "$PWD/named-objects.XXXXXX") || exit 1
 P=
 trap 'exec 3>&-; [ -z "$P" ] || wait $P; rm_prefixes "$R" "$T"' EXIT
@@ -64,6 +66,11 @@ c_calls() {
     [ "$m" -le 10 ] || bad "the relay met a lock $m times in 100 events, not 10 at most"
 }
 c_race() { "$R" $EXE race 2>&1 | tr -d '\r' >"$T/out"; grep -q '^= race 0' "$T/out" || bad "$(head -20 "$T/out")"; grep '^the name' "$T/out"; }
+c_gap() {
+    for m in gap ways; do
+        TT_TEST_HANDLE_BLOCKS=1 "$R" $EXE $m 2>&1 | tr -d '\r' >"$T/out"; grep -q "^= $m 0" "$T/out" || bad "$(head -60 "$T/out")"
+    done
+}
 # a dangling link in place of the name: nothing to open, but the name is taken; every round of CreateMutex is a lost one. Ten links of
 # 2000 "./" each make a round slow (some 0.1 ms): the link goes long after the first rounds and long before the last one
 c_lost() {

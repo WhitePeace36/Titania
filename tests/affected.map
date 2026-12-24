@@ -10225,7 +10225,14 @@ tests/folders.sh               ^test_folders_1440\b
 tests/one_dirent.c             ^test_folders_1440\b
 
 # test_named_objects_1440: names shared by processes, what they and the start of a program cost, sort rules, launching a COM server
-src/shobj.cpp                  ^test_named_objects_1440 (calls|race|lost|dirs|errors)\b
+src/shobj.cpp                  ^test_named_objects_1440 (calls|race|gap|lost|dirs|errors)\b
+src/sync.cpp                   ^test_named_objects_1440 (calls|race|gap)\b
+src/util/named_object.h        ^test_named_objects_1440 gap\b
+src/file_map.cpp               ^test_named_objects_1440 gap\b
+src/security_objects.cpp       ^test_named_objects_1440 gap\b
+src/spawn.cpp                  ^test_named_objects_1440 gap\b
+src/ntdll_ktm_syscalls.cpp     ^test_named_objects_1440 gap\b
+src/ntdll_obj.cpp              ^test_named_objects_1440 gap\b
 src/orpc.cpp                   ^test_named_objects_1440 (calls|dirs|start|launch|export)\b
 src/nls.cpp                    ^test_named_objects_1440 (start|sort|first|locales)\b
 src/util/cache_file.h          ^test_named_objects_1440 (sort|first)\b
