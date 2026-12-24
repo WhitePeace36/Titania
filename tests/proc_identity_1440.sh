@@ -22,8 +22,8 @@ end() { timeout -k 2 20 "$R" "$X" end "$1" 2>/dev/null | tr -d '\r'; }
 kill_prefix() { timeout -k 2 20 "$R" --kill-prefix "$TITANIA_PREFIX" >"$T/kill.out" 2>&1; }
 folders() { export TITANIA_PREFIX="$T/pfx" XDG_RUNTIME_DIR="$T/rt"; mkdir -m 700 "$XDG_RUNTIME_DIR"; old_prefix "$TITANIA_PREFIX"; }
 own_ns() { timeout -k 2 40 bwrap --dev-bind / / --unshare-pid --die-with-parent "$@"; }
-# a filter that knows no pidfd_open, for descriptor 9: load the number, 434?, EPERM, allow
-no_pidfd() { printf '\040\0\0\0\0\0\0\0\025\0\0\001\262\001\0\0\006\0\0\0\001\0\005\0\006\0\0\0\0\0\377\177' >"$T/filter"; }
+# without 262|265: a filter that refuses pidfd_open (434) or openat2 (437), for descriptor 9: load the number, is it this?, EPERM, allow
+without() { printf "\\040\\0\\0\\0\\0\\0\\0\\0\\025\\0\\0\\001\\$1\\001\\0\\0"'\006\0\0\0\001\0\005\0\006\0\0\0\0\0\377\177' >"$T/filter"; }
 
 # Inside a pid namespace of its own. What a killed session left names two ids that `sleep` has now: as the runtime wrote it, and with
 # the start time 1 of a runtime that could not tell. proven: 1: the runtime can tell the processes apart here
@@ -44,9 +44,9 @@ strangers() {
 # no /proc of its own: the one of the computer (bug: the start time was 1 for every process there)
 stale() { own_ns sh "$S" "$B" --in strangers 1 "$T" stale || fails=1; }
 # neither a /proc of its own nor pidfd_open: nothing is proven, so nobody is ended or opened
-blind() { no_pidfd; own_ns --seccomp 9 sh "$S" "$B" --in strangers 0 "$T" blind no-open 9<"$T/filter" || fails=1; }
+blind() { without 262; own_ns --seccomp 9 sh "$S" "$B" --in strangers 0 "$T" blind no-open 9<"$T/filter" || fails=1; }
 # a normal /proc, but no pidfd_open: the start time is the proof, as always
-filtered() { no_pidfd; own_ns --proc /proc --seccomp 9 sh "$S" "$B" --in strangers 1 "$T" filtered no-open 9<"$T/filter" || fails=1; }
+filtered() { without 262; own_ns --proc /proc --seccomp 9 sh "$S" "$B" --in strangers 1 "$T" filtered no-open 9<"$T/filter" || fails=1; }
 
 # another prefix with the same path in another mount namespace: by a link to it with a runtime directory of its own, and beside
 # this prefix's processes in the same runtime directory
@@ -65,18 +65,31 @@ namesake() {
     ck "a program of another prefix at the same path was ended (link)" 'lives far KILL "$(cat "$T/far.id")"'
     ck "a program of another prefix at the same path was ended (same runtime directory)" 'lives near KILL "$(cat "$T/near.id")"'
 }
-# a program of this very prefix in a pid namespace of its own is left alone; so the prefix is not taken from under it
+# a program of this very prefix in a pid namespace of its own, below ours: ended like the others
 nested() {
-    folders; program first; kill_prefix; ended first
-    echo keep >"$T/pfx/drive_c/keep.txt"; : >"$T/pfx/.titania-prefix"
+    folders
     start inner bwrap --dev-bind / / --unshare-pid --proc /proc --die-with-parent "$R" "$X" child
-    await "[ -n \"\$(ls '$T/rt'/titania-*/procs | grep -v '\.')\" ]"
+    await "[ -n \"\$(ls '$T/rt'/titania-*/procs 2>/dev/null | grep -v '\.')\" ]"
+    kill_prefix; rc=$?
+    ck "--kill-prefix left the program in a PID namespace of its own ($rc: $(cat "$T/kill.out"))" '[ $rc = 0 ] && ended inner'
+}
+# openat2 is refused: programs that only the look through /proc finds (another runtime directory). In our mount namespace the path
+# is enough; in another one nobody knows whose folder it is: left alone and said, and the prefix is not taken from under it
+refused() {
+    T=$1 _c=no_openat2; folders; mkdir -m 700 "$T/rt2"; XDG_RUNTIME_DIR=$T/rt2; program near; XDG_RUNTIME_DIR=$T/rt
+    kill_prefix; rc=$?
+    ck "--kill-prefix left the program of the prefix ($rc: $(cat "$T/kill.out"))" '[ $rc = 0 ] && ended near'
+    echo keep >"$T/pfx/drive_c/keep.txt"; : >"$T/pfx/.titania-prefix"; rm -rf "$T"/rt2/titania-*
+    XDG_RUNTIME_DIR=$T/rt2; start far unshare -Um --map-current-user "$R" "$X" child   # (bwrap cannot do without openat2)
+    await "[ -n \"\$(entry $(id far))\" ]"; XDG_RUNTIME_DIR=$T/rt
     kill_prefix; rc=$?
     ck "--kill-prefix does not say that a program is left ($rc: $(cat "$T/kill.out"))" '[ $rc = 1 ] && grep -q "still running" "$T/kill.out"'
     timeout -k 2 20 "$R" --reset-prefix "$T/pfx" >/dev/null 2>&1; rc=$?
     ck "--reset-prefix took the files of a running program ($rc)" '[ $rc = 1 ] && [ -e "$T/pfx/drive_c/keep.txt" ]'
-    ck "the program was ended" 'lives inner KILL'
+    ck "a program in another mount namespace was ended" 'lives far KILL'
+    exit $((fails > 0))
 }
+no_openat2() { without 265; own_ns --proc /proc --seccomp 9 sh "$S" "$B" --in refused "$T" 9<"$T/filter" || fails=1; }
 # the prefix's own programs, of both architectures: each opens and ends the other's, --kill-prefix ends the rest
 own() {
     folders; case $B in *build32) o=${B}/../build ;; *) o=$B/../build32 ;; esac
@@ -94,7 +107,7 @@ fails=0
 if [ "$1" = --in ]; then shift; "$@"; exit; fi
 T=$(mktemp -d /tmp/tt-procid-XXXXXX) || exit 1
 trap 'rm -rf "$T"' EXIT
-CASES="stale blind filtered namesake nested own"
+CASES="stale blind filtered namesake nested no_openat2 own"
 cases "$@"
 [ $fails = 0 ] && echo "PROC IDENTITY OK"
 exit $((fails > 0))

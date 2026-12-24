@@ -1371,12 +1371,10 @@ static bool alive_as(pid_t pid, uint64_t want, bool tag)
     if (unknown) return true;
     bool alive = same(st);
     int fd = -1;
-#ifdef SYS_pidfd_open
     if (alive) {
         fd = (int)syscall(SYS_pidfd_open, pid, 0);
         if (fd >= 0) { fcntl(fd, F_SETFD, FD_CLOEXEC); if (start_of(pid, &unknown) != st) { close(fd); if (unknown) return true; fd = -1; alive = false; } }   /* the pid was reused meanwhile */
     }
-#endif
     if (!alive) return false;   /* (a dead identity is not cached: nothing to watch) */
     pcache *slot = NULL;
     for (pcache &c : pc) if (c.pid == pid && c.start == st) { slot = &c; break; }

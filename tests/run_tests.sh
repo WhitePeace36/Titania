@@ -2526,7 +2526,7 @@ run "procscope_581 (one world of processes: every enumerated pid/tid opens or is
 run "procscope_581 prefix (the windows of another prefix's programs are not there)" "PROCSCOPE PREFIX OK" sh ../../tests/procscope_prefix.sh "$PWD/$B"
 if bwrap --dev-bind / / true 2>/dev/null; then
     run "proc_identity_1440 strangers (an id that a dead program left behind: never ended or opened; without a /proc of the PID namespace, without pidfd_open)" "PROC IDENTITY OK" sh ../../tests/proc_identity_1440.sh "$PWD/$B" stale blind filtered
-    run "proc_identity_1440 prefix (another prefix at the same path and another PID namespace are left alone, the own programs of both architectures are ended)" "PROC IDENTITY OK" sh ../../tests/proc_identity_1440.sh "$PWD/$B" namesake nested own
+    run "proc_identity_1440 prefix (another prefix at the same path and what cannot be proven without openat2 are left alone, the own programs of both architectures and in a PID namespace below are ended)" "PROC IDENTITY OK" sh ../../tests/proc_identity_1440.sh "$PWD/$B" namesake nested no_openat2 own
 else skip "proc_identity_1440" "bwrap is missing or cannot make a namespace here"; fi
 run "ntdll_file_hooks (Denuvo-style 5-byte detours on NtCreateFile/NtReadFile/NtWriteFile/Nt*InformationFile/NtFlushBuffersFile/NtClose: the Win32 file calls go through them, and stop once the original bytes are back)" "NTDLL_FILE_HOOKS OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania ntdll_file_hooks.exe
 run "privinsn_570 (Cold War: privileged instructions raise STATUS_PRIVILEGED_INSTRUCTION, other #GPs stay access violations)" "PRIVINSN_570 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania privinsn_570.exe

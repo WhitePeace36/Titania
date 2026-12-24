@@ -481,8 +481,9 @@ std::string proc_prefix_of(pid_t pid)
 }
 
 /* Whether the folder the process has as its prefix is this one, by device and inode: its path can name another folder in a sandbox's
- * mount namespace. Links in it are followed below the process's own root. SAME, OTHER (another folder under our path), UNKNOWN */
-enum class Prefix { SAME, OTHER, UNKNOWN };
+ * mount namespace. Links in it are followed below the process's own root. OTHER: another folder under our path; UNPROVEN: our path,
+ * but openat2 is refused (a filter, Linux before 5.6) and the process has another mount namespace or root; UNKNOWN: neither */
+enum class Prefix { SAME, OTHER, UNPROVEN, UNKNOWN };
 Prefix proc_prefix(pid_t pid, const std::string &canon_pfx, const struct stat &own)
 {
     const std::string pfx = proc_prefix_of(pid);
@@ -493,20 +494,19 @@ Prefix proc_prefix(pid_t pid, const std::string &canon_pfx, const struct stat &o
     how.flags = O_PATH | O_DIRECTORY | O_CLOEXEC;
     how.resolve = RESOLVE_IN_ROOT;
     int fd = root < 0 ? -1 : (int)syscall(SYS_openat2, root, pfx.c_str(), &how, sizeof how);
-    struct stat st;
-    const bool have = fd >= 0 && !fstat(fd, &st);
+    const bool refused = root >= 0 && fd < 0 && (errno == ENOSYS || errno == EPERM);
+    struct stat st, ns, our_ns, rt, our_rt;
+    bool have = fd >= 0 && !fstat(fd, &st);
+    snprintf(rp, sizeof rp, "/proc/%d/ns/mnt", (int)pid);
+    const bool as_we_see = refused && !stat(rp, &ns) && !stat("/proc/self/ns/mnt", &our_ns) && ns.st_ino == our_ns.st_ino &&
+                           !fstat(root, &rt) && !stat("/", &our_rt) && rt.st_dev == our_rt.st_dev && rt.st_ino == our_rt.st_ino;
+    if (as_we_see) have = !stat(pfx.c_str(), &st);
     if (fd >= 0) close(fd);
     if (root >= 0) close(root);
+    if (refused && !as_we_see) return canonical_or_clean(pfx.c_str()) == canon_pfx ? Prefix::UNPROVEN : Prefix::UNKNOWN;
     if (!have) return Prefix::UNKNOWN;
     if (st.st_dev == own.st_dev && st.st_ino == own.st_ino) return Prefix::SAME;
     return canonical_or_clean(pfx.c_str()) == canon_pfx ? Prefix::OTHER : Prefix::UNKNOWN;
-}
-bool proc_in_our_pidns(pid_t pid)
-{
-    char p[64];
-    snprintf(p, sizeof p, "/proc/%d/ns/pid", (int)pid);
-    struct stat st;
-    return !stat(p, &st) && (uint64_t)st.st_ino == tt_pidns_id();
 }
 
 struct KillTarget {
@@ -567,8 +567,8 @@ void cleanup_dead_procs_in(const std::string &pdir, uint64_t my_ns)
     closedir(d);
 }
 
-/* 0, or 1 (and says so) when programs of the prefix go on running: those of another pid namespace, and processes that cannot be
- * told apart from strangers with the same id (util/proc_id.h) */
+/* 0, or 1 (and says so) when programs of the prefix perhaps go on running: processes that cannot be told apart from strangers with
+ * the same id (util/proc_id.h) or from programs of another prefix with the same path */
 int kill_prefix_impl(const std::string &canon_pfx)
 {
     pid_t self_pid = getpid();
@@ -577,7 +577,7 @@ int kill_prefix_impl(const std::string &canon_pfx)
     struct stat own = {};
     (void)stat(canon_pfx.c_str(), &own);
     bool unproven = false;
-    std::vector<KillTarget> targets, nested;   /* nested: in another PID namespace below ours */
+    std::vector<KillTarget> targets, unsure;   /* unsure: Prefix::UNPROVEN */
     auto add_target = [&](pid_t pid, uint64_t start) {
         if (pid <= 1 || pid == self_pid || !start) return;
         for (const auto &t : targets) if (t.pid == pid) return;
@@ -607,9 +607,10 @@ int kill_prefix_impl(const std::string &canon_pfx)
                     if (ends_with(de->d_name, ".t") || ends_with(de->d_name, ".tmp") || ends_with(de->d_name, ".ptmp")) continue;
                     unsigned pid = 0;
                     unsigned long long ns = 0, st_t = 0;
-                    if (sscanf(de->d_name, "%u-%llx-%llx", &pid, &ns, &st_t) == 3 && ns == my_ns &&
-                        !(tt_proc_ours() && proc_prefix((pid_t)pid, canon_pfx, own) == Prefix::OTHER))   /* (its runtime directory is ours, its prefix not) */
-                        add_target((pid_t)pid, (uint64_t)st_t);
+                    if (sscanf(de->d_name, "%u-%llx-%llx", &pid, &ns, &st_t) != 3 || ns != my_ns) continue;
+                    const Prefix p = tt_proc_ours() ? proc_prefix((pid_t)pid, canon_pfx, own) : Prefix::UNKNOWN;
+                    if (p == Prefix::UNPROVEN) unsure.push_back({ (pid_t)pid, (uint64_t)st_t, -1 });
+                    else if (p != Prefix::OTHER) add_target((pid_t)pid, (uint64_t)st_t);   /* (OTHER: its runtime directory is ours, its prefix not) */
                 }
                 closedir(d);
             } else {
@@ -635,9 +636,9 @@ int kill_prefix_impl(const std::string &canon_pfx)
             struct stat pst;
             if (stat(ppath, &pst) != 0 || pst.st_uid != my_uid) continue;
             if (!proc_is_titania_runtime(pid, rts)) continue;
-            if (proc_prefix(pid, canon_pfx, own) != Prefix::SAME) continue;
-            if (!proc_in_our_pidns(pid)) { nested.push_back({ pid, start, -1 }); continue; }
-            add_target(pid, start);
+            const Prefix p = proc_prefix(pid, canon_pfx, own);
+            if (p == Prefix::UNPROVEN) unsure.push_back({ pid, start, -1 });
+            else if (p == Prefix::SAME) add_target(pid, start);
         }
         closedir(pd);
     }
@@ -701,10 +702,8 @@ int kill_prefix_impl(const std::string &canon_pfx)
         }
         if (lfd >= 0) close(lfd);
     }
-    const bool left = std::any_of(nested.begin(), nested.end(), target_alive);
-    if (!left && (!unproven || idle)) return 0;
-    fprintf(stderr, "titania: programs of %s are still running: %s\n", canon_pfx.c_str(),
-            left ? "they are in another PID namespace (a sandbox), end them there" : "without a /proc of this PID namespace they cannot be told apart from other processes here, end them outside");
+    if (std::none_of(unsure.begin(), unsure.end(), target_alive) && (!unproven || idle)) return 0;
+    fprintf(stderr, "titania: programs of %s are perhaps still running: they cannot be told apart from other processes here, end them where they were started\n", canon_pfx.c_str());
     return 1;
 }
 
