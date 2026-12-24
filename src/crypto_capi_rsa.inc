@@ -6,6 +6,7 @@
  * PRIVATEKEYBLOB (little-endian, as rsaenh writes them), wrap session keys as SIMPLEBLOB
  * (PKCS#1 v1.5), encrypt/decrypt (PKCS#1 v1.5 or OAEP) and sign hashes (PKCS#1 v1.5 with the
  * DigestInfo, or without it for CRYPT_NOHASHOID). Signatures and ciphertext are little-endian. */
+#include "util/host_move.h"
 #include <dirent.h>
 #include <sys/stat.h>
 
@@ -637,25 +638,52 @@ static BOOL acquire(ULONG_PTR *out, const std::string *cont, const std::string *
         return TRUE;
     }
     if (flags & CRYPT_NEWKEYSET_) {
-        if (mkdir(dir.c_str(), 0700)) return fail(errno == EEXIST ? NTE_EXISTS__ : NTE_PERM__);
-        if (is_long_container(container)) {
-            std::string tmp = dir + "/name.tmp";
-            int nfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-            if (nfd >= 0) {
-                size_t off = 0;
-                bool wok = true;
-                while (off < container.size()) {
-                    ssize_t w = write(nfd, container.data() + off, container.size() - off);
-                    if (w <= 0) {
-                        if (w < 0 && errno == EINTR) continue;
-                        wok = false;
-                        break;
-                    }
-                    off += (size_t)w;
-                }
-                close(nfd);
-                if (!wok || rename(tmp.c_str(), (dir + "/name").c_str()) != 0) unlink(tmp.c_str());
+        if (!is_long_container(container)) {
+            if (mkdir(dir.c_str(), 0700)) return fail(errno == EEXIST ? NTE_EXISTS__ : NTE_PERM__);
+        } else {
+            if (dir_exists(dir)) return fail(NTE_EXISTS__);
+            std::string base = cr::key_dir("capi", machine), leaf = container_dir_leaf(container);
+            int bfd = open(base.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            if (bfd < 0) return fail(NTE_PERM__);
+            static uint64_t tmp_seq = 0;
+            std::string tleaf;
+            int merr = 0;
+            for (int tries = 0; tries < 64; tries++) {
+                uint64_t seq = __atomic_add_fetch(&tmp_seq, 1u, __ATOMIC_RELAXED);
+                char tb[128];
+                snprintf(tb, sizeof tb, ".tmp.%s.%u.%llu", leaf.c_str(), (unsigned)getpid(), (unsigned long long)seq);
+                tleaf = tb;
+                if (mkdirat(bfd, tleaf.c_str(), 0700) == 0) { merr = 0; break; }
+                merr = errno;
+                if (merr != EEXIST) break;
             }
+            if (merr) { close(bfd); return fail(NTE_PERM__); }
+            int tfd = openat(bfd, tleaf.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (tfd < 0) { (void)unlinkat(bfd, tleaf.c_str(), AT_REMOVEDIR); close(bfd); return fail(NTE_PERM__); }
+            int nfd = openat(tfd, "name", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+            bool ok = nfd >= 0;
+            if (ok) {
+                bool wok = tt_write_all_fd(nfd, container.data(), container.size());
+                int cr = close(nfd);
+                if (!wok || cr != 0) ok = false;
+            }
+            if (!ok) {
+                (void)unlinkat(tfd, "name", 0);
+                close(tfd);
+                (void)unlinkat(bfd, tleaf.c_str(), AT_REMOVEDIR);
+                close(bfd);
+                return fail(NTE_PERM__);
+            }
+            close(tfd);
+            if (tt_move_noreplace(bfd, tleaf.c_str(), bfd, leaf.c_str()) != 0) {
+                int e = errno;
+                int cfd = openat(bfd, tleaf.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                if (cfd >= 0) { (void)unlinkat(cfd, "name", 0); close(cfd); }
+                (void)unlinkat(bfd, tleaf.c_str(), AT_REMOVEDIR);
+                close(bfd);
+                return fail((e == EEXIST || e == ENOTEMPTY) ? NTE_EXISTS__ : NTE_PERM__);
+            }
+            close(bfd);
         }
     } else if (!dir_exists(dir)) return fail(NTE_BAD_KEYSET__);
     capi_prov *p = new capi_prov();

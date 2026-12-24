@@ -997,13 +997,14 @@ void add_loaded(store *s, cdata *d, std::vector<prop> &props)
     ctx_release(out);
 }
 /* one persisted element, named by its SHA-1: kept when it is of type t and its own hash property agrees */
-void load_element(store *s, ctype t, const BYTE *blob, size_t size, const std::string &key_hex)
+bool load_element(store *s, ctype t, const BYTE *blob, size_t size, const std::string &key_hex)
 {
     ctype et; cdata *d = nullptr; std::vector<prop> props; DWORD err;
-    if (!parse_element(blob, size, nullptr, &et, &d, props, &err) || et != t) { if (d) data_release(d); return; }
+    if (!parse_element(blob, size, nullptr, &et, &d, props, &err) || et != t) { if (d) data_release(d); return false; }
     for (auto &pr : props)
-        if (pr.id == 3 && tt_ascii_strcasecmp(hex_upper(pr.v.data(), pr.v.size()).c_str(), key_hex.c_str()) != 0) { data_release(d); return; }
+        if (pr.id == 3 && tt_ascii_strcasecmp(hex_upper(pr.v.data(), pr.v.size()).c_str(), key_hex.c_str()) != 0) { data_release(d); return false; }
     add_loaded(s, d, props);
+    return true;
 }
 void reg_load(store *s)   /* a store that nobody else sees yet */
 {
@@ -1025,7 +1026,7 @@ void reg_load(store *s)   /* a store that nobody else sees yet */
                     if (errno && errno != ENOENT && errno != ELOOP && errno != ENXIO) failed(save_err(errno));
                     continue;
                 }
-                load_element(s, CT_CERT, blob.data(), blob.size(), e->d_name);
+                if (!load_element(s, CT_CERT, blob.data(), blob.size(), e->d_name)) failed(ERROR_INVALID_DATA);
                 std::string u = e->d_name;
                 for (char &ch : u) ch = (char)tt_ascii_toupper((unsigned char)ch);
                 from_files.push_back(u);
@@ -1055,7 +1056,7 @@ void reg_load(store *s)   /* a store that nobody else sees yet */
                 blob.resize(size);
                 e = (DWORD)api<reg_query_t>("advapi32", "RegQueryValueExW")(k, vn.data(), nullptr, &type, blob.empty() ? nullptr : blob.data(), &size);
             } while (e == 234 /* ERROR_MORE_DATA */ || (!e && size > blob.size()));
-            if (!failed(e) && size) load_element(s, t, blob.data(), size, w2u(name));
+            if (!failed(e) && (!size || !load_element(s, t, blob.data(), size, w2u(name)))) failed(ERROR_INVALID_DATA);
             api<reg_close_t>("advapi32", "RegCloseKey")(k);
         }
         api<reg_close_t>("advapi32", "RegCloseKey")(sub);

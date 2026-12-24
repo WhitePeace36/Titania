@@ -15,6 +15,7 @@
 #include "util/run_dir.h"
 #include "util/fd_io.h"
 #include "util/fnv1a.h"
+#include "util/xattr_copy.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -247,6 +248,7 @@ bool clone_regular_file(int src_dfd, int dst_dfd, const char *name, const struct
         }
     }
     if (ok) {
+        if (!tt_copy_xattrs(sfd, dfd) && errno != ENOTSUP && errno != EOPNOTSUPP) ok = false;
         (void)fchmod(dfd, orig_mode);
         struct timespec ts[2] = { st.st_atim, st.st_mtim };
         (void)futimens(dfd, ts);
@@ -308,6 +310,7 @@ bool clone_dir_fd(int src_dfd, int dst_dfd, int depth, bool is_prefix_root, bool
             bool child_in_drive_c = in_drive_c || (is_prefix_root && !strcasecmp(de->d_name, "drive_c"));
             ok = clone_dir_fd(ssub, dsub, depth + 1, false, child_in_drive_c);
             if (ok) {
+                if (!tt_copy_xattrs(ssub, dsub) && errno != ENOTSUP && errno != EOPNOTSUPP) ok = false;
                 (void)fchmod(dsub, orig_mode);
                 struct timespec ts[2] = { st.st_atim, st.st_mtim };
                 (void)futimens(dsub, ts);
@@ -383,6 +386,7 @@ int cmd_clone_prefix(const char *src_arg, const char *dst_arg)
     }
     bool ok = clone_dir_fd(src_fd, dst_fd, 0, true, false);
     if (ok) {
+        if (!tt_copy_xattrs(src_fd, dst_fd) && errno != ENOTSUP && errno != EOPNOTSUPP) ok = false;
         (void)fchmod(dst_fd, root_mode);
         struct timespec ts[2] = { src_st.st_atim, src_st.st_mtim };
         (void)futimens(dst_fd, ts);

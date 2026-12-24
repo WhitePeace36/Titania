@@ -562,12 +562,14 @@ static WINAPI LONG tt_NtPowerInformation(int level, void *in, ULONG inl, void *o
     if (outl > 0 && !tt_probe_write_range(out, outl, &pst)) return (LONG)pst;
     switch (level) {
     case 11: { /* ProcessorInformation */
-        long n = sysconf(_SC_NPROCESSORS_CONF);
+        int n = tt_ncpus();
         if (n < 1) n = 1;
         size_t need = (size_t)n * sizeof(PROC_POWER_INFO_);
         if (!out || outl < need) return (LONG)0xC0000023u; /* STATUS_BUFFER_TOO_SMALL */
-        for (long i = 0; i < n; i++) {
-            std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(i) + "/cpufreq/";
+        for (int i = 0; i < n; i++) {
+            int host_cpu = tt_topo_cpu_id(i);
+            if (host_cpu < 0) host_cpu = i;
+            std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(host_cpu) + "/cpufreq/";
             long mx = read_sysfs_long(base + "cpuinfo_max_freq");
             long cur = read_sysfs_long(base + "scaling_cur_freq");
             long lim = read_sysfs_long(base + "scaling_max_freq");

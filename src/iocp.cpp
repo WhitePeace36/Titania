@@ -2388,6 +2388,9 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
 extern "C++" void tt_async_cancel_all(HANDLE h, tt_object *o, DWORD status);
 
 extern bool tt_comm_cancel(tt_object *o, void *ov, tt_thread *only);   /* comm.cpp */
+extern uint32_t tt_winusb_dev_count;                                    /* winusb.cpp */
+extern bool tt_winusb_cancel(tt_object *o, void *ov, tt_thread *only);  /* winusb.cpp */
+extern void tt_winusb_thread_gone(tt_thread *t);                        /* winusb.cpp */
 extern bool tt_flocks_cancel(tt_object *o, void *ov, tt_thread *only);   /* file_lock.cpp: waiting LockFileEx */
 extern bool tt_pipe_cancel_conn(tt_object *o, void *ov, tt_thread *only, DWORD status);   /* pipe.cpp */
 extern bool tt_mailslot_any(void);                                       /* kernel32_p3_ext.cpp */
@@ -2474,6 +2477,7 @@ static bool cancel_all_kinds(tt_object *o, OVERLAPPED_ *ov, tt_thread *only)
     if (o->u.file.hid && tt_hid_cancel(o, ov, only, true)) any = true;   /* (as xusb) */
     if (o->u.file.xusb && tt_xusb_cancel(o, ov, only, true)) any = true;   /* CancelIoEx(h, NULL) ends synchronous waits too */
     if (o->u.file.comm && tt_comm_cancel(o, ov, only)) any = true;
+    if (__builtin_expect(__atomic_load_n(&tt_winusb_dev_count, __ATOMIC_ACQUIRE), 0) && tt_winusb_cancel(o, ov, only)) any = true;
     if (o->u.file.fd < 0 && tt_mailslot_any() && tt_mailslot_cancel(o, ov, only)) any = true;
     if (tt_flocks_cancel(o, ov, only)) any = true;
     return any;
@@ -2513,6 +2517,7 @@ void tt_io_last_close(tt_object *o)
     if (o->u.file.hid) tt_hid_cancel(o, NULL);
     if (o->u.file.xusb) tt_xusb_cancel(o, NULL);
     if (o->u.file.comm) tt_comm_cancel(o, NULL, NULL);
+    if (__builtin_expect(__atomic_load_n(&tt_winusb_dev_count, __ATOMIC_ACQUIRE), 0)) tt_winusb_cancel(o, NULL, NULL);
     if (o->u.file.fd < 0 && tt_mailslot_any()) tt_mailslot_last_close(o);
     tt_flocks_cancel(o, NULL, NULL);
     tt_test_io_pause(2);
@@ -2542,6 +2547,7 @@ void tt_io_thread_exit(tt_thread *t)
     tt_sock_cancel_thread(t);
     tt_dirwatch_thread_gone(t);
     tt_comm_thread_gone(t);
+    if (__builtin_expect(__atomic_load_n(&tt_winusb_dev_count, __ATOMIC_ACQUIRE), 0)) tt_winusb_thread_gone(t);
     tt_mailslot_thread_gone(t);
     tt_flocks_thread_gone(t);
     tt_http_thread_gone(t);

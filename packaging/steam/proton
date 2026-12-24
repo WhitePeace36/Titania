@@ -304,12 +304,25 @@ wine_unsupported() {   # NAME: a Wine program Titania does not have; never hangs
 }
 rt64=$tool/titania/x86_64/titania rt32=$tool/titania/i386/titania
 ours() { [ "$1/exe" -ef "$rt64" ] || [ "$1/exe" -ef "$rt32" ]; }   # this tool's runtime (also its wine*-preloader hard links)
+proc_ours=0; proc_self=; read -r proc_self _ </proc/self/stat 2>/dev/null && [ "$proc_self" = "$$" ] && proc_ours=1
 nl='
 '
+proc_in_prefix() {   # /proc/<pid> WANT_DIR: true when the process is ours and its prefix is the same inode in its mount namespace
+    ours "$1" || return 1
+    _env=$nl$(tr '\0' '\n' <"$1/environ" 2>/dev/null)$nl
+    case $_env in *"${nl}TITANIA_PREFIX="*) ;; *) return 1 ;; esac
+    _v=${_env#*"${nl}TITANIA_PREFIX="}; _v=${_v%%"$nl"*}
+    [ -n "$_v" ] || return 1
+    case $_v in
+        /*) [ "$1/root$_v" -ef "$2" ] ;;
+        *)  [ "$1/cwd/$_v" -ef "$2" ] ;;
+    esac
+}
 prefix_pids() {   # [noservice]: the programs of this prefix: this tool's runtimes with TITANIA_PREFIX naming the prefix.
     # The scan forks only for those runtimes (test's -ef: other users' processes fail the stat). noservice: without the
     # prefix's services (TITANIA_SERVICE, or the PID the SCM recorded in services/NAME.state), which Wine's
     # `wineserver -w` does not wait for either
+    [ "$proc_ours" = 1 ] && [ -d "$TITANIA_PREFIX" ] || return 0
     want=$(realpath -- "$TITANIA_PREFIX" 2>/dev/null) || return 0
     svc=' '
     if [ "${1:-}" = noservice ]; then
@@ -320,33 +333,24 @@ prefix_pids() {   # [noservice]: the programs of this prefix: this tool's runtim
     for d in /proc/[0-9]*; do
         p=${d#/proc/}
         [ "$p" = $$ ] && continue
-        ours "$d" || continue
-        env=$nl$(tr '\0' '\n' <"$d/environ" 2>/dev/null)$nl
-        case $env in *"${nl}TITANIA_PREFIX="*) ;; *) continue ;; esac
-        v=${env#*"${nl}TITANIA_PREFIX="}; v=${v%%"$nl"*}
-        [ -n "$v" ] || continue
-        [ "$v" = "$want" ] || [ "$(cd "$d/cwd" 2>/dev/null && realpath -- "$v" 2>/dev/null)" = "$want" ] || continue
+        proc_in_prefix "$d" "$want" || continue
         if [ "${1:-}" = noservice ]; then
             case $svc in *" $p "*) continue ;; esac
-            case $env in *"${nl}TITANIA_SERVICE="*) continue ;; esac
+            case $_env in *"${nl}TITANIA_SERVICE="*) continue ;; esac
         fi
         printf '%s\n' "$p"
     done
 }
-prefix_kill() {   # SIGNAL: every program of the prefix (wineserver -k, wineboot -k/-e/-s), each checked again right before
-    for p in $(prefix_pids); do ours "/proc/$p" && kill "-$1" "$p" 2>/dev/null; done
-    return 0
+prefix_kill_hard() {   # wineserver -k, wineboot -k: pidfd + /proc/<pid>/root identity inside the runtime
+    [ -d "$TITANIA_PREFIX" ] || return 0
+    "$titania" --kill-prefix "$TITANIA_PREFIX"
 }
-prefix_kill_hard() {   # when debugging/relaying, SIGTERM briefly first so sigterm_debug_init() flushes thread stacks before SIGKILL
-    if [ "${TITANIA_DEBUG:-0}" != 0 ] || [ -n "${TITANIA_RELAY:-}" ]; then
-        prefix_kill TERM
-        t=0
-        while [ $t -lt 5 ] && [ -n "$(prefix_pids)" ]; do
-            sleep 0.1
-            t=$((t + 1))
-        done
-    fi
-    prefix_kill KILL
+prefix_kill() {   # SIGNAL: every program of the prefix (wineserver -k<n>, wineboot -e/-s/-f), re-checking prefix identity before kill
+    case $1 in KILL|9) prefix_kill_hard; return $? ;; esac
+    [ "$proc_ours" = 1 ] && [ -d "$TITANIA_PREFIX" ] || return 0
+    want=$(realpath -- "$TITANIA_PREFIX" 2>/dev/null) || return 0
+    for p in $(prefix_pids); do proc_in_prefix "/proc/$p" "$want" && kill "-$1" "$p" 2>/dev/null; done
+    return 0
 }
 prefix_wait() {   # until the programs of the prefix exited (wineserver -w); TITANIA_STEAM_WAIT seconds at most
     w=${TITANIA_STEAM_WAIT:-120}

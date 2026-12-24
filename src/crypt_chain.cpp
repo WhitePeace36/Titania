@@ -17,6 +17,7 @@
 #include "authroot_certs.h"
 #include "http.h"
 #include "util/file_url.h"
+#include "util/host_clock.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -403,7 +404,29 @@ bool is_ms_root(const CERT_CONTEXT *c);
 pthread_mutex_t auto_lock = PTHREAD_MUTEX_INITIALIZER;
 void *auto_roots;                          /* the roots installed or fetched by this process */
 std::vector<std::string> *auto_failed;     /* thumbprints whose retrieval failed (process-wide, for the session) */
-uint64_t auto_offline_until;               /* RootDirUrl unreachable: no network attempt before this (ms) */
+struct auto_resolv_stamp {
+    bool valid = false, exists = false;
+    dev_t dev = 0; ino_t ino = 0; off_t size = 0;
+    int64_t mtime_sec = 0, ctime_sec = 0; long mtime_nsec = 0, ctime_nsec = 0;
+    bool eq(const auto_resolv_stamp &o) const {
+        return exists == o.exists && dev == o.dev && ino == o.ino && size == o.size &&
+               mtime_sec == o.mtime_sec && mtime_nsec == o.mtime_nsec &&
+               ctime_sec == o.ctime_sec && ctime_nsec == o.ctime_nsec;
+    }
+};
+auto_resolv_stamp stat_auto_resolv()
+{
+    struct stat st;
+    auto_resolv_stamp r; r.valid = true;
+    if (stat("/etc/resolv.conf", &st) == 0) {
+        r.exists = true; r.dev = st.st_dev; r.ino = st.st_ino; r.size = st.st_size;
+        r.mtime_sec = (int64_t)st.st_mtim.tv_sec; r.mtime_nsec = st.st_mtim.tv_nsec;
+        r.ctime_sec = (int64_t)st.st_ctim.tv_sec; r.ctime_nsec = st.st_ctim.tv_nsec;
+    }
+    return r;
+}
+uint64_t auto_offline_until;               /* RootDirUrl unreachable: no network attempt before this (CLOCK_BOOTTIME ms) */
+auto_resolv_stamp auto_offline_resolv;
 void *auto_store()
 {
     tt::ScopedLock l(auto_lock);
@@ -411,6 +434,7 @@ void *auto_store()
     return auto_roots;
 }
 uint64_t mono_ms() { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000; }
+uint64_t boottime_ms() { return tt_host_boottime_100ns() / 10000ull; }
 typedef LONG (WINAPI *reg_get_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
 bool auto_update_disabled()
 {
@@ -577,9 +601,27 @@ bool auto_retrieve_issuer(const CERT_CONTEXT *top, const std::vector<const CERT_
         if (!md_match || !network) continue;
         char hex[41]; for (int i = 0; i < 20; i++) snprintf(hex + 2 * i, 3, "%02X", a.sha1[i]);
         {
-            tt::ScopedLock l(auto_lock);
-            if (auto_offline_until && mono_ms() < auto_offline_until) return added;
-            if (auto_failed && std::find(auto_failed->begin(), auto_failed->end(), hex) != auto_failed->end()) continue;
+            uint64_t off_until = 0;
+            auto_resolv_stamp off_resolv;
+            {
+                tt::ScopedLock l(auto_lock);
+                off_until = auto_offline_until;
+                off_resolv = auto_offline_resolv;
+                if (off_until && boottime_ms() >= off_until) { auto_offline_until = 0; off_until = 0; }
+                if (!off_until && auto_failed && std::find(auto_failed->begin(), auto_failed->end(), hex) != auto_failed->end()) continue;
+            }
+            if (off_until) {
+                auto_resolv_stamp cur = stat_auto_resolv();
+                tt::ScopedLock l(auto_lock);
+                if (auto_offline_until) {
+                    if (boottime_ms() >= auto_offline_until || (off_resolv.valid && !off_resolv.eq(cur))) {
+                        auto_offline_until = 0;
+                    } else {
+                        return added;
+                    }
+                }
+                if (auto_failed && std::find(auto_failed->begin(), auto_failed->end(), hex) != auto_failed->end()) continue;
+            }
         }
         if (++tries > 3 || mono_ms() >= deadline) break;
         if (base.empty()) base = root_dir_url();
@@ -587,8 +629,9 @@ bool auto_retrieve_issuer(const CERT_CONTEXT *top, const std::vector<const CERT_
         fetch_result fr = fetch_root_file(url, deadline, der);
         if (fr == FETCH_OK && authroot_match(der.data(), der.size(), &a)) { auto_install(der.data(), der.size(), &a); added = true; continue; }
         TT_TRACE("crypt32: automatic root update: %s not retrieved or not the listed certificate\n", url.c_str());
+        auto_resolv_stamp cur_resolv = (fr == FETCH_UNREACHABLE) ? stat_auto_resolv() : auto_resolv_stamp{};
         tt::ScopedLock l(auto_lock);
-        if (fr == FETCH_UNREACHABLE) { auto_offline_until = mono_ms() + 5 * 60 * 1000; break; }
+        if (fr == FETCH_UNREACHABLE) { auto_offline_until = boottime_ms() + 5 * 60 * 1000; auto_offline_resolv = cur_resolv; break; }
         if (!auto_failed) auto_failed = new std::vector<std::string>();
         auto_failed->push_back(hex);
     }

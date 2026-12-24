@@ -11,16 +11,26 @@
  * associated interfaces, overlapped results), and implements full USB descriptor parsing.
  */
 #include "titania.h"
+#include "util/completing.h"
+#include "util/fd_io.h"
+#include "util/guest_copy.h"
+#include "util/io_closed.h"
+#include "util/known_wait.h"
+#include "util/poll_eintr.h"
 #include "util/steam_input_filter.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/usbdevice_fs.h>
+#include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
+#include <time.h>
 #include <unistd.h>
 #include <algorithm>
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 extern bool tt_winusb_path_lookup(const char *path, uint16_t *vid, uint16_t *pid, int *bus, int *dev,
@@ -56,13 +66,47 @@ constexpr DWORD ERR_INSUFFICIENT_BUFFER = 122;
 constexpr DWORD ERR_NO_MORE_ITEMS = 259;
 struct WINUSB_OVERLAPPED { ULONG_PTR Internal, InternalHigh; DWORD Offset, OffsetHigh; HANDLE hEvent; };
 
+struct WinUsbOp {
+    uint64_t iface_id = 0;
+    UCHAR pipe_id = 0;
+    bool is_in = false, is_ctrl = false, cancelled = false, timed_out = false, discard_sent = false;
+    uint64_t issuer = 0;
+    uint64_t deadline_ns = 0;
+    void *ov = nullptr;
+    UCHAR *guest_buf = nullptr;
+    ULONG guest_len = 0;
+    std::vector<uint8_t> data;
+    struct usbdevfs_urb urb{};
+};
+
+struct WinUsbAsync {
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+    tt_completing completing;
+    tt_object *dev_obj = nullptr;
+    int fd = -1;
+    int wake_fd = -1;
+    pthread_t reaper{};
+    bool reaper_running = false, stop = false;
+    std::vector<WinUsbOp *> ops;
+    std::vector<WinUsbOp *> done;
+    std::unordered_set<uint64_t> closed_ifaces;
+    ~WinUsbAsync() {
+        if (wake_fd >= 0) close(wake_fd);
+        pthread_cond_destroy(&cv);
+        pthread_mutex_destroy(&mu);
+    }
+};
+
 struct WinUsbDev {
     uint16_t vid = 0, pid = 0;
     int bus = 0, devnum = 0;
     std::string syspath, product;
+    std::shared_ptr<WinUsbAsync> async;
 };
 
 struct WinUsbInterface {
+    uint64_t id = 0;
     HANDLE dev_handle = nullptr;
     tt_object *dev_obj = nullptr;   /* pinned ref while WinUSB interface is open */
     int fd = -1;                    /* /dev/bus/usb/BBB/DDD (owned by dev_obj) */
@@ -84,11 +128,322 @@ pthread_mutex_t g_winusb_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<tt_object *, WinUsbDev> g_winusb_devs;
 std::unordered_map<void *, std::unique_ptr<WinUsbInterface>> g_winusb_ifaces;
 
+WinUsbInterface *find_iface_locked(void *h);
+
 int usbfs_ioctl(int fd, unsigned long req, void *arg)
 {
     int r;
     do { r = ioctl(fd, req, arg); } while (r < 0 && errno == EINTR);
     return r;
+}
+
+uint64_t winusb_mono_ns()
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+void wake_reaper(WinUsbAsync *a)
+{
+    if (a->wake_fd >= 0) {
+        uint64_t one = 1;
+        ssize_t r;
+        do { r = write(a->wake_fd, &one, sizeof one); } while (r < 0 && errno == EINTR);
+    }
+}
+
+void complete_done_locked(WinUsbAsync *a)
+{
+    if (a->done.empty()) return;
+    std::vector<WinUsbOp *> v;
+    v.swap(a->done);
+    a->completing.begin();
+    pthread_mutex_unlock(&a->mu);
+    for (WinUsbOp *op : v) {
+        DWORD st = 0;
+        ULONG bytes = 0;
+        if (op->cancelled) {
+            st = 0xC0000120u; /* STATUS_CANCELLED */
+        } else if (op->timed_out) {
+            st = 0xC00000B5u; /* STATUS_IO_TIMEOUT */
+        } else if (op->urb.status == 0) {
+            int act = op->urb.actual_length;
+            if (act < 0) act = 0;
+            bytes = (ULONG)std::min<uint64_t>((uint64_t)act, (uint64_t)op->guest_len);
+            if (op->is_in && bytes > 0) {
+                size_t off = op->is_ctrl ? 8 : 0;
+                if (off + bytes > op->data.size()) bytes = op->data.size() > off ? (ULONG)(op->data.size() - off) : 0;
+                if (bytes > 0 && !tt_poke_copy(op->guest_buf, op->data.data() + off, bytes)) {
+                    st = 0xC0000005u;
+                    bytes = 0;
+                }
+            }
+        } else {
+            int ue = op->urb.status < 0 ? -op->urb.status : op->urb.status;
+            if (ue == ENOENT || ue == ECONNRESET) st = 0xC0000120u;
+            else if (ue == ETIMEDOUT) st = 0xC00000B5u;
+            else if (ue == ENODEV || ue == ESHUTDOWN) st = 0xC000009Du;
+            else st = 0xC0000001u;
+        }
+        tt_overlapped_complete(a->dev_obj, op->ov, st, bytes, false);
+        delete op;
+    }
+    pthread_mutex_lock(&a->mu);
+    a->completing.end(&a->cv);
+    pthread_cond_broadcast(&a->cv);
+}
+
+void *winusb_reaper(void *arg)
+{
+    WinUsbAsync *a = (WinUsbAsync *)arg;
+    tt_own_thread own_;
+    pthread_mutex_lock(&a->mu);
+    while (!a->stop || !a->ops.empty()) {
+        int poll_ms = -1;
+        if (!a->ops.empty()) {
+            uint64_t now = winusb_mono_ns();
+            uint64_t soonest = 0;
+            for (WinUsbOp *op : a->ops) {
+                if (op->deadline_ns && !op->discard_sent) {
+                    if (now >= op->deadline_ns) {
+                        op->timed_out = true;
+                        op->discard_sent = true;
+                        (void)usbfs_ioctl(a->fd, USBDEVFS_DISCARDURB, &op->urb);
+                    } else if (!soonest || op->deadline_ns < soonest) {
+                        soonest = op->deadline_ns;
+                    }
+                }
+            }
+            if (soonest) {
+                uint64_t rem = (soonest - now + 999999ull) / 1000000ull;
+                poll_ms = rem > 60000ull ? 60000 : (int)rem;
+            }
+        }
+        int ufd = a->fd, wfd = a->wake_fd;
+        bool has_ops = !a->ops.empty();
+        pthread_mutex_unlock(&a->mu);
+
+        struct pollfd pfds[2] = {
+            { wfd, POLLIN, 0 },
+            { has_ops ? ufd : -1, POLLOUT, 0 }
+        };
+        (void)tt_poll_eintr(pfds, 2, poll_ms);
+        if (pfds[0].revents & POLLIN) {
+            uint64_t v = 0;
+            while (tt_read_some_fd(wfd, &v, sizeof v) > 0) {}
+        }
+
+        pthread_mutex_lock(&a->mu);
+        if (!a->ops.empty()) {
+            for (;;) {
+                struct usbdevfs_urb *reaped = nullptr;
+                int r = usbfs_ioctl(a->fd, USBDEVFS_REAPURBNDELAY, &reaped);
+                if (r == 0 && reaped) {
+                    WinUsbOp *hit = (WinUsbOp *)reaped->usercontext;
+                    for (size_t i = 0; i < a->ops.size(); i++) {
+                        if (a->ops[i] == hit) {
+                            a->ops.erase(a->ops.begin() + (ptrdiff_t)i);
+                            a->done.push_back(hit);
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                int e = errno;
+                if (e == ENODEV || e == ESHUTDOWN || e == EBADF) {
+                    for (WinUsbOp *op : a->ops) {
+                        op->urb.status = -e;
+                        a->done.push_back(op);
+                    }
+                    a->ops.clear();
+                }
+                break;
+            }
+        }
+        complete_done_locked(a);
+    }
+    complete_done_locked(a);
+    pthread_mutex_unlock(&a->mu);
+    return nullptr;
+}
+
+bool start_reaper_locked(WinUsbAsync *a)
+{
+    if (a->reaper_running) return true;
+    if (a->stop) return false;
+    if (a->wake_fd < 0) {
+        a->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (a->wake_fd < 0) return false;
+    }
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 64 << 10);
+    a->reaper_running = (pthread_create(&a->reaper, &attr, winusb_reaper, a) == 0);
+    pthread_attr_destroy(&attr);
+    return a->reaper_running;
+}
+
+bool cancel_async_ops(WinUsbAsync *a, uint64_t iface_filter, int pipe_filter, void *ov_filter, tt_thread *only, bool mark_closed = false)
+{
+    auto matches = [&](const WinUsbOp *op) {
+        if (iface_filter && op->iface_id != iface_filter) return false;
+        if (pipe_filter >= 0 && op->pipe_id != (UCHAR)pipe_filter) return false;
+        if (ov_filter && op->ov != ov_filter) return false;
+        if (only && op->issuer != only->serial) return false;
+        return true;
+    };
+    bool any = false;
+    pthread_mutex_lock(&a->mu);
+    if (mark_closed && iface_filter) a->closed_ifaces.insert(iface_filter);
+    for (WinUsbOp *op : a->ops) {
+        if (!matches(op)) continue;
+        any = true;
+        op->cancelled = true;
+        if (!op->discard_sent) {
+            op->discard_sent = true;
+            (void)usbfs_ioctl(a->fd, USBDEVFS_DISCARDURB, &op->urb);
+        }
+    }
+    if (any) wake_reaper(a);
+    for (;;) {
+        complete_done_locked(a);
+        bool still_pending = false;
+        for (const WinUsbOp *op : a->ops) {
+            if (matches(op)) { still_pending = true; break; }
+        }
+        if (!still_pending && !a->completing.under_way) break;
+        if (!a->reaper_running && !a->completing.under_way) break;
+        pthread_cond_wait(&a->cv, &a->mu);
+    }
+    pthread_mutex_unlock(&a->mu);
+    return any;
+}
+
+BOOL submit_async(void *iface, UCHAR pipe_id, bool is_in, bool is_ctrl, const WINUSB_SETUP_PACKET *pkt,
+                  UCHAR *buf, ULONG buf_len, void *ov)
+{
+    int fd = -1;
+    tt_object *pin = nullptr;
+    uint64_t iface_id = 0;
+    unsigned char urb_type = is_ctrl ? USBDEVFS_URB_TYPE_CONTROL : USBDEVFS_URB_TYPE_BULK;
+    ULONG timeout_ms = 0;
+    std::shared_ptr<WinUsbAsync> async;
+    {
+        tt::ScopedLock lk(g_winusb_lock);
+        WinUsbInterface *obj = find_iface_locked(iface);
+        if (!obj) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        iface_id = obj->id;
+        if (obj->fd >= 0 && (is_ctrl || obj->claimed) && obj->dev_obj && tt_object_try_ref(obj->dev_obj)) {
+            fd = obj->fd;
+            pin = obj->dev_obj;
+            if (!is_ctrl) {
+                for (const auto &p : obj->pipes) {
+                    if (p.PipeId == pipe_id && p.PipeType == 3 /* UsbdPipeTypeInterrupt */) {
+                        urb_type = USBDEVFS_URB_TYPE_INTERRUPT;
+                        break;
+                    }
+                }
+            }
+            uint64_t pkey = ((uint64_t)pipe_id << 32) | 3u /* PIPE_TRANSFER_TIMEOUT */;
+            auto pit = obj->pipe_policies.find(pkey);
+            if (pit != obj->pipe_policies.end() && pit->second.size() == sizeof(ULONG))
+                memcpy(&timeout_ms, pit->second.data(), sizeof(ULONG));
+            auto dit = g_winusb_devs.find(pin);
+            if (dit != g_winusb_devs.end()) {
+                if (!dit->second.async) {
+                    dit->second.async = std::make_shared<WinUsbAsync>();
+                    dit->second.async->dev_obj = pin;
+                    dit->second.async->fd = fd;
+                }
+                async = dit->second.async;
+            }
+        }
+    }
+    if (fd < 0 || !async) {
+        if (pin) tt_object_release(pin);
+        tt_set_last_error(ERR_GEN_FAILURE);
+        return FALSE;
+    }
+    ULONG xfer_len = buf_len;
+    if (is_ctrl) {
+        if (buf_len > 0xFFFFu) { tt_object_release(pin); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        xfer_len = std::min<ULONG>(pkt->Length, buf_len);
+    }
+    WinUsbOp *op = new (std::nothrow) WinUsbOp();
+    if (!op) { tt_object_release(pin); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    op->iface_id = iface_id;
+    op->pipe_id = pipe_id;
+    op->is_in = is_in;
+    op->is_ctrl = is_ctrl;
+    op->ov = ov;
+    op->guest_buf = buf;
+    op->guest_len = xfer_len;
+    op->issuer = tt_issuer();
+    if (timeout_ms > 0) op->deadline_ns = winusb_mono_ns() + (uint64_t)timeout_ms * 1000000ull;
+
+    if (is_ctrl) {
+        op->data.resize(8 + xfer_len);
+        op->data[0] = pkt->RequestType;
+        op->data[1] = pkt->Request;
+        uint16_t val = pkt->Value, idx = pkt->Index, len16 = (uint16_t)xfer_len;
+        memcpy(&op->data[2], &val, 2);
+        memcpy(&op->data[4], &idx, 2);
+        memcpy(&op->data[6], &len16, 2);
+        if (!is_in && xfer_len) memcpy(&op->data[8], buf, xfer_len);
+    } else if (is_in) {
+        op->data.resize(xfer_len);
+    } else if (xfer_len) {
+        op->data.assign(buf, buf + xfer_len);
+    }
+    op->urb.type = urb_type;
+    op->urb.endpoint = is_ctrl ? 0u : pipe_id;
+    op->urb.buffer = op->data.empty() ? nullptr : op->data.data();
+    op->urb.buffer_length = (int)op->data.size();
+    op->urb.usercontext = op;
+
+    tt_overlapped_start(ov);
+    pthread_mutex_lock(&async->mu);
+    if (tt_io_closed(pin) || async->stop || async->closed_ifaces.count(iface_id)) {
+        pthread_mutex_unlock(&async->mu);
+        delete op;
+        tt_object_release(pin);
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    if (!start_reaper_locked(async.get())) {
+        pthread_mutex_unlock(&async->mu);
+        delete op;
+        tt_object_release(pin);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    WINUSB_OVERLAPPED *ovp = (WINUSB_OVERLAPPED *)ov;
+    if (!tt_poke(&ovp->InternalHigh, (ULONG_PTR)0) || !tt_poke<true>(&ovp->Internal, (ULONG_PTR)0x103u)) {
+        pthread_mutex_unlock(&async->mu);
+        delete op;
+        tt_object_release(pin);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    async->ops.push_back(op);
+    int r = usbfs_ioctl(fd, USBDEVFS_SUBMITURB, &op->urb);
+    int e = errno;
+    if (r < 0) {
+        for (size_t i = 0; i < async->ops.size(); i++) {
+            if (async->ops[i] == op) { async->ops.erase(async->ops.begin() + (ptrdiff_t)i); break; }
+        }
+        pthread_mutex_unlock(&async->mu);
+        delete op;
+        tt_object_release(pin);
+        tt_set_last_error(tt_errno_to_win(e));
+        return FALSE;
+    }
+    wake_reaper(async.get());
+    pthread_mutex_unlock(&async->mu);
+    tt_object_release(pin);
+    tt_set_last_error(997 /* ERROR_IO_PENDING */);
+    return FALSE;
 }
 
 void parse_pipes_for_alt(const std::vector<uint8_t> &config_desc, UCHAR iface_number, UCHAR alt_setting,
@@ -250,11 +605,54 @@ HANDLE tt_winusb_open(const char *path, DWORD access, DWORD flags)
     return h;
 }
 
+bool tt_winusb_cancel(tt_object *o, void *ov, tt_thread *only)
+{
+    std::shared_ptr<WinUsbAsync> async;
+    {
+        tt::ScopedLock lk(g_winusb_lock);
+        auto it = g_winusb_devs.find(o);
+        if (it != g_winusb_devs.end()) async = it->second.async;
+    }
+    if (!async) return false;
+    return cancel_async_ops(async.get(), 0, -1, ov, only);
+}
+
+void tt_winusb_thread_gone(tt_thread *t)
+{
+    if (!t || !t->serial) return;
+    std::vector<std::shared_ptr<WinUsbAsync>> snap;
+    {
+        tt::ScopedLock lk(g_winusb_lock);
+        for (auto &kv : g_winusb_devs) {
+            if (kv.second.async) snap.push_back(kv.second.async);
+        }
+    }
+    for (auto &async : snap) cancel_async_ops(async.get(), 0, -1, nullptr, t);
+}
+
 void tt_winusb_release(tt_object *o)
 {
-    tt::ScopedLock lk(g_winusb_lock);
-    if (g_winusb_devs.erase(o))
-        __atomic_sub_fetch(&tt_winusb_dev_count, 1u, __ATOMIC_RELEASE);
+    std::shared_ptr<WinUsbAsync> async;
+    {
+        tt::ScopedLock lk(g_winusb_lock);
+        auto it = g_winusb_devs.find(o);
+        if (it != g_winusb_devs.end()) {
+            async = std::move(it->second.async);
+            g_winusb_devs.erase(it);
+            __atomic_sub_fetch(&tt_winusb_dev_count, 1u, __ATOMIC_RELEASE);
+        }
+    }
+    if (async) {
+        cancel_async_ops(async.get(), 0, -1, nullptr, nullptr);
+        bool join_reaper = false;
+        pthread_t th{};
+        pthread_mutex_lock(&async->mu);
+        async->stop = true;
+        wake_reaper(async.get());
+        if (async->reaper_running) { join_reaper = true; th = async->reaper; async->reaper_running = false; }
+        pthread_mutex_unlock(&async->mu);
+        if (join_reaper) pthread_join(th, nullptr);
+    }
 }
 
 static WINAPI BOOL tt_WinUsb_Initialize(HANDLE dev, void **iface)
@@ -287,6 +685,8 @@ static WINAPI BOOL tt_WinUsb_Initialize(HANDLE dev, void **iface)
         return FALSE;
     }
     auto ui = std::make_unique<WinUsbInterface>();
+    static uint64_t next_iface_id = 0;
+    ui->id = __atomic_add_fetch(&next_iface_id, 1u, __ATOMIC_RELAXED);
     ui->dev_handle = dev;
     ui->fd = o->u.file.fd;
     std::vector<uint8_t> raw_desc;
@@ -331,6 +731,7 @@ static WINAPI BOOL tt_WinUsb_Free(void *iface)
 {
     if (!iface) return TRUE; /* Win11 26100: WinUsb_Free(NULL) is a no-op returning TRUE */
     std::unique_ptr<WinUsbInterface> doomed;
+    std::shared_ptr<WinUsbAsync> async;
     {
         tt::ScopedLock lk(g_winusb_lock);
         auto it = g_winusb_ifaces.find(iface);
@@ -345,7 +746,12 @@ static WINAPI BOOL tt_WinUsb_Free(void *iface)
         }
         doomed = std::move(it->second);
         g_winusb_ifaces.erase(it);
+        if (doomed && doomed->dev_obj) {
+            auto dit = g_winusb_devs.find(doomed->dev_obj);
+            if (dit != g_winusb_devs.end()) async = dit->second.async;
+        }
     }
+    if (async && doomed) cancel_async_ops(async.get(), doomed->id, -1, nullptr, nullptr, true);
     if (doomed) {
         if (doomed->claimed && doomed->fd >= 0) {
             unsigned int ifnum = doomed->iface_number;
@@ -598,6 +1004,7 @@ static WINAPI BOOL tt_WinUsb_ReadPipe(void *iface, UCHAR pipe_id, UCHAR *buf, UL
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    if (ov) return submit_async(iface, (UCHAR)(pipe_id | 0x80u), true, false, nullptr, buf, buf_len, ov);
     int fd = -1;
     tt_object *pin = nullptr;
     {
@@ -610,7 +1017,6 @@ static WINAPI BOOL tt_WinUsb_ReadPipe(void *iface, UCHAR pipe_id, UCHAR *buf, UL
         }
     }
     if (fd < 0) { tt_set_last_error(ERR_GEN_FAILURE); return FALSE; }
-    if (ov) tt_overlapped_start(ov);
     struct usbdevfs_bulktransfer bt{};
     bt.ep = pipe_id | 0x80u;
     bt.len = buf_len;
@@ -618,7 +1024,6 @@ static WINAPI BOOL tt_WinUsb_ReadPipe(void *iface, UCHAR pipe_id, UCHAR *buf, UL
     bt.data = buf;
     int r = usbfs_ioctl(fd, USBDEVFS_BULK, &bt);
     int e = errno;
-    if (r >= 0 && ov) tt_overlapped_complete(pin, ov, 0, (DWORD)r, true);
     tt_object_release(pin);
     if (r < 0) { tt_set_last_error(tt_errno_to_win(e)); return FALSE; }
     if (len_out) *len_out = (ULONG)r;
@@ -643,6 +1048,7 @@ static WINAPI BOOL tt_WinUsb_WritePipe(void *iface, UCHAR pipe_id, UCHAR *buf, U
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    if (ov) return submit_async(iface, (UCHAR)(pipe_id & 0x7Fu), false, false, nullptr, buf, buf_len, ov);
     int fd = -1;
     tt_object *pin = nullptr;
     {
@@ -655,7 +1061,6 @@ static WINAPI BOOL tt_WinUsb_WritePipe(void *iface, UCHAR pipe_id, UCHAR *buf, U
         }
     }
     if (fd < 0) { tt_set_last_error(ERR_GEN_FAILURE); return FALSE; }
-    if (ov) tt_overlapped_start(ov);
     struct usbdevfs_bulktransfer bt{};
     bt.ep = (unsigned int)(pipe_id & 0x7Fu);
     bt.len = buf_len;
@@ -663,7 +1068,6 @@ static WINAPI BOOL tt_WinUsb_WritePipe(void *iface, UCHAR pipe_id, UCHAR *buf, U
     bt.data = buf;
     int r = usbfs_ioctl(fd, USBDEVFS_BULK, &bt);
     int e = errno;
-    if (r >= 0 && ov) tt_overlapped_complete(pin, ov, 0, (DWORD)r, true);
     tt_object_release(pin);
     if (r < 0) { tt_set_last_error(tt_errno_to_win(e)); return FALSE; }
     if (len_out) *len_out = (ULONG)r;
@@ -691,6 +1095,7 @@ static WINAPI BOOL tt_WinUsb_ControlTransfer(void *iface, WINUSB_SETUP_PACKET pk
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    if (ov) return submit_async(iface, 0, dir_in, true, &pkt, buf, buf_len, ov);
     int fd = -1;
     tt_object *pin = nullptr;
     {
@@ -704,7 +1109,6 @@ static WINAPI BOOL tt_WinUsb_ControlTransfer(void *iface, WINUSB_SETUP_PACKET pk
     }
     if (fd < 0) { tt_set_last_error(ERR_GEN_FAILURE); return FALSE; }
     if (buf_len > 0xFFFFu) { tt_object_release(pin); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (ov) tt_overlapped_start(ov);
     struct usbdevfs_ctrltransfer ct{};
     ct.bRequestType = pkt.RequestType;
     ct.bRequest = pkt.Request;
@@ -715,7 +1119,6 @@ static WINAPI BOOL tt_WinUsb_ControlTransfer(void *iface, WINUSB_SETUP_PACKET pk
     ct.data = buf;
     int r = usbfs_ioctl(fd, USBDEVFS_CONTROL, &ct);
     int e = errno;
-    if (r >= 0 && ov) tt_overlapped_complete(pin, ov, 0, (DWORD)r, true);
     tt_object_release(pin);
     if (r < 0) { tt_set_last_error(tt_errno_to_win(e)); return FALSE; }
     if (len_out) *len_out = (ULONG)r;
@@ -749,12 +1152,26 @@ static WINAPI BOOL tt_WinUsb_ResetPipe(void *iface, UCHAR pipe_id)
 
 static WINAPI BOOL tt_WinUsb_AbortPipe(void *iface, UCHAR pipe_id)
 {
-    tt::ScopedLock lk(g_winusb_lock);
-    WinUsbInterface *obj = find_iface_locked(iface);
-    if (!obj) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    for (const auto &p : obj->pipes) if (p.PipeId == pipe_id) return TRUE;
-    tt_set_last_error(ERROR_INVALID_PARAMETER);
-    return FALSE;
+    std::shared_ptr<WinUsbAsync> async;
+    tt_object *pin = nullptr;
+    uint64_t iface_id = 0;
+    bool found_pipe = false;
+    {
+        tt::ScopedLock lk(g_winusb_lock);
+        WinUsbInterface *obj = find_iface_locked(iface);
+        if (!obj) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        iface_id = obj->id;
+        for (const auto &p : obj->pipes) if (p.PipeId == pipe_id) { found_pipe = true; break; }
+        if (found_pipe && obj->dev_obj && tt_object_try_ref(obj->dev_obj)) {
+            pin = obj->dev_obj;
+            auto dit = g_winusb_devs.find(pin);
+            if (dit != g_winusb_devs.end()) async = dit->second.async;
+        }
+    }
+    if (!found_pipe) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (async) cancel_async_ops(async.get(), iface_id, (int)pipe_id, nullptr, nullptr);
+    if (pin) tt_object_release(pin);
+    return TRUE;
 }
 
 static WINAPI BOOL tt_WinUsb_FlushPipe(void *iface, UCHAR pipe_id)

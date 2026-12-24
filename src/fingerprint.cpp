@@ -139,6 +139,20 @@ static std::string version_of(const std::string &path)
  * one (a virtual disk): a value from the machine and the disk's model and size, never from its kernel
  * name, which follows the probe order (bug: "disk" + sda/sdb, so two disks swapped serials when they
  * were found in the other order). */
+static std::string disk_model(const std::string &n)
+{
+    std::string m = read_line("/sys/block/" + n + "/device/model");
+    if (m.empty() && !n.compare(0, 6, "mmcblk")) m = read_line("/sys/block/" + n + "/device/name");
+    return m;
+}
+static bool is_mmc_subdev(const char *n)
+{
+    if (strncmp(n, "mmcblk", 6)) return false;
+    const char *p = n + 6;
+    if (*p < '0' || *p > '9') return false;
+    while (*p >= '0' && *p <= '9') p++;
+    return !strncmp(p, "boot", 4) || !strcmp(p, "rpmb");
+}
 static std::string disk_serial(const std::string &n, udev_file *udev)
 {
     std::string base = "/sys/block/" + n;
@@ -164,7 +178,7 @@ static std::string disk_serial(const std::string &n, udev_file *udev)
         }
     }
     for (auto &c : s) if ((unsigned char)c < ' ' || (unsigned char)c > '~') c = '_';
-    if (s.empty()) s = hex(machine_hash(("disk:" + trim(read_line(base + "/device/model")) + ":" + read_line(base + "/size")).c_str()), 16);
+    if (s.empty()) s = hex(machine_hash(("disk:" + trim(disk_model(n)) + ":" + read_line(base + "/size")).c_str()), 16);
     return s;
 }
 std::string disk_serial(const std::string &n) { udev_file u; return disk_serial(n, &u); }
@@ -300,7 +314,7 @@ std::vector<disk> physical_disks()
         while (dirent *e = readdir(d)) {
             const char *n = e->d_name;   /* first: what is no disk need not be asked for its serial */
             if (n[0] == '.' || !strncmp(n, "loop", 4) || !strncmp(n, "ram", 3) || !strncmp(n, "zram", 4) || !strncmp(n, "dm", 2) ||
-                !strncmp(n, "sr", 2) || !strncmp(n, "md", 2) || !strncmp(n, "nbd", 3)) continue;
+                !strncmp(n, "sr", 2) || !strncmp(n, "md", 2) || !strncmp(n, "nbd", 3) || is_mmc_subdev(n)) continue;
             names.push_back(n);
         }
         closedir(d);
@@ -320,7 +334,7 @@ std::vector<disk> physical_disks()
         const std::string &n = k.name;
         std::string base = "/sys/block/" + n;
         disk d;
-        d.model = read_line(base + "/device/model");
+        d.model = disk_model(n);
         if (d.model.empty()) continue;   /* not a real disk */
         d.name = n;
         d.serial = k.serial;
