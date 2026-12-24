@@ -290,6 +290,48 @@ static inline __attribute__((always_inline)) ssize_t recv_user(tt_sock *s, int f
     }
     return recv_bad_buffer(s, fd, m, flags, at_once, locked);
 }
+/* A queued receive whose pages lost their rights or were freed meanwhile. Windows locked them when the call began: the data comes with
+ * success and stands there when the program gives the rights back (run20 sweep321 q1440.recv.waiting.*). What cannot be put there
+ * stays in the socket (EFAULT). */
+static __attribute__((noinline, cold)) ssize_t recv_lost_pages(int fd, msghdr *m, int flags)
+{
+    int waits = 0;
+    size_t total = iov_total(m);
+    if (ioctl(fd, FIONREAD, &waits) || waits < 0) waits = 65536;
+    total = std::min(total, std::max((size_t)waits, (size_t)1));
+    std::unique_ptr<char, void (*)(void *)> own((char *)malloc(total), free);
+    if (!own) { errno = EFAULT; return -1; }
+    iovec v = { own.get(), total };
+    msghdr peek = {};
+    peek.msg_iov = &v; peek.msg_iovlen = 1;
+    ssize_t n;
+    do n = recvmsg(fd, &peek, flags | MSG_PEEK); while (n < 0 && errno == EINTR);
+    if (n < 0) return n;
+    int mem = -1;
+    bool ok = true;
+    size_t off = 0;
+    for (size_t i = 0; i < m->msg_iovlen; i++)
+        for (size_t at = 0, k; at < m->msg_iov[i].iov_len && off < (size_t)n && ok; at += k, off += k) {
+            char *to = (char *)m->msg_iov[i].iov_base + at;
+            k = std::min({ (size_t)n - off, m->msg_iov[i].iov_len - at, (size_t)(4096 - ((uintptr_t)to & 4095)) });
+            if (tt_poke_copy(to, own.get() + off, k)) continue;
+            struct { void *base, *alloc; ULONG_PTR alloc_prot; SIZE_T size; DWORD state, protect, type; } mbi{};
+            DWORD err = 0;
+            if (!tt_virtual_query(to, &mbi, sizeof mbi, &err) || mbi.state != 0x1000u /* MEM_COMMIT */) continue;   /* freed: nobody can see it */
+            if (mem < 0) mem = open("/proc/self/mem", O_WRONLY | O_CLOEXEC);
+            ssize_t w;
+            do w = pwrite64(mem, own.get() + off, k, (off64_t)(uintptr_t)to); while (w < 0 && errno == EINTR);
+            ok = w == (ssize_t)k;
+        }
+    if (mem >= 0) close(mem);
+    if (!ok) { errno = EFAULT; return -1; }
+    msghdr take = *m;   /* the same bytes once more, now out of the socket */
+    v = { own.get(), (size_t)std::max(n, (ssize_t)1) };
+    take.msg_iov = &v; take.msg_iovlen = 1;
+    do n = recvmsg(fd, &take, flags); while (n < 0 && errno == EINTR);
+    m->msg_namelen = take.msg_namelen; m->msg_controllen = take.msg_controllen; m->msg_flags = take.msg_flags;
+    return n;
+}
 __thread int tt_ws2::wsa_error;
 int tt_ws2::wsa_started;
 
@@ -1710,7 +1752,8 @@ static int stream_eof_err_locked(tt_sock *s, ssize_t r, int e)
     }
     return 0;
 }
-static int attempt(tt_sock *s, sock_op *op, DWORD *st)
+/* at_once: the call itself, not a receive that was queued before */
+static int attempt(tt_sock *s, sock_op *op, DWORD *st, bool at_once = false)
 {
     int fd = s->o->u.file.fd;
     switch (op->kind) {
@@ -1817,7 +1860,9 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
             return 1;
         }
         for (;;) {
-            r = recv_user(s, fd, &m, (op->flags & ~MSG_WAITALL) | MSG_DONTWAIT, false, true);
+            r = recv_user(s, fd, &m, (op->flags & ~MSG_WAITALL) | MSG_DONTWAIT, at_once && !(op->flags & MSG_WAITALL), true);
+            if (__builtin_expect(r < 0 && errno == EFAULT, 0) && !at_once && !(op->flags & (MSG_PEEK | MSG_WAITALL | MSG_OOB)))
+                r = recv_lost_pages(fd, &m, op->flags | MSG_DONTWAIT);
             if (r >= 0) break;
             int u = udp_icmp_recv(s, fd, errno);
             if (u == 1) errno = ECONNRESET;
@@ -2774,7 +2819,7 @@ int tt_ws2::submit(tt_sock *s, sock_op *op, bool read_side, DWORD *bytes)
     if (q.empty()) {
         DWORD st = 0;
         bool was_conn = (s->state == ST_CONNECTING);
-        int a = attempt(s, op, &st);
+        int a = attempt(s, op, &st, true);
         if (was_conn && s->state != ST_CONNECTING) {
             if (s->afd_polls) afd_ready(s, 0, afd_done);
             update_interest(s);
