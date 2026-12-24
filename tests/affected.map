@@ -11155,3 +11155,13 @@ src/util/guid_hash.h           ^test_actctx_1440\b
 tests/test_actctx_1440.c       ^test_actctx_1440\b
 tests/slow_open.c              ^test_actctx_1440\b
 src/spawn.cpp                  ^test_actctx_1440 start
+src/hbroker.cpp            ^test_remote_wait_1440\b
+src/debugapi.cpp           ^test_remote_wait_1440\b
+src/process.cpp            ^test_remote_wait_1440\b
+src/process_thread.cpp     ^test_remote_wait_1440\b
+src/proclist.cpp           ^test_remote_wait_1440\b
+src/spawn.cpp              ^test_remote_wait_1440\b
+src/sync.cpp               ^test_remote_wait_1440\b
+src/loader_api.cpp         ^test_remote_wait_1440\b
+tests/no_thread_pidfd.py   ^test_remote_wait_1440\b
+tests/test_remote_wait_1440.c ^test_remote_wait_1440\b

@@ -23,8 +23,10 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
+#include <linux/futex.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include <algorithm>
 #include <unordered_map>
@@ -71,7 +73,8 @@ struct tt_proc_page {
     tt_open_handles open[TT_HANDLE_STRIPES];
     /* the last threads that ended, id | exit code << 32: who has a handle to one finds its code here when we have ended too */
     uint64_t ended[63];
-    uint32_t nended, pad;
+    uint32_t nended;
+    uint32_t watch;   /* who has a handle to a thread sleeps on it (bit 0: somebody does): it changes when a thread has ended */
     const uint32_t *end() const { uint32_t n = __atomic_load_n(&top, __ATOMIC_ACQUIRE); return tids + (n < 4092 ? n : 4092); }   /* (another process writes it) */
     uint32_t handles() const { uint32_t n = 0; for (const tt_open_handles &o : open) n += __atomic_load_n(&o.n, __ATOMIC_RELAXED); return n; }
 };
@@ -95,23 +98,44 @@ static bool page_has(const tt_proc_page *p, uint32_t tid)
     for (const uint32_t *t = p->tids, *end = p->end(); t < end; t++) if (__atomic_load_n(t, __ATOMIC_ACQUIRE) == tid) return true;
     return false;
 }
-/* a Windows thread of ours starts; ends. No lock, no allocation: an ending thread may be a stopped one */
+/* the watchers in other processes look again; one load while there is none */
+static void page_told(tt_proc_page *p)
+{
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* (what they look for is stored before `watch` is read; tt_proclist_watch: the other way round) */
+    if (!(__atomic_load_n(&p->watch, __ATOMIC_RELAXED) & 1u)) return;
+    __atomic_add_fetch(&p->watch, 1u, __ATOMIC_SEQ_CST);
+    syscall(SYS_futex, &p->watch, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
+}
+static tt_proc_page *page_of(const tt_exit_ref &exit) { return (tt_proc_page *)((char *)exit.get() - offsetof(tt_proc_page, exit)); }
+/* a Windows thread of ours starts; is on its way out (no list shows it any more); has ended: its handles are signalled, here and in
+ * other processes. No lock, no allocation: an ending thread may be a stopped one */
 void tt_proclist_thread_add(DWORD tid) { if (tid) page_add(__atomic_load_n(&own_page, __ATOMIC_ACQUIRE), tid); }
-void tt_proclist_thread_remove(DWORD tid, DWORD code)
+void tt_proclist_thread_remove(DWORD tid)
 {
     if (!tid) return;
     tt_proc_page *p = __atomic_load_n(&own_page, __ATOMIC_ACQUIRE);
-    __atomic_store_n(&p->ended[__atomic_fetch_add(&p->nended, 1u, __ATOMIC_RELAXED) % 63], tid | (uint64_t)code << 32, __ATOMIC_RELEASE);
     const uint32_t *end = p->end();
     for (uint32_t *slot = p->tids; slot < end; slot++) {
         uint32_t t = tid;
         if (__atomic_load_n(slot, __ATOMIC_RELAXED) == tid) __atomic_compare_exchange_n(slot, &t, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
     }
 }
+void tt_proclist_thread_ended(DWORD tid, DWORD code)
+{
+    if (!tid) return;
+    tt_proc_page *p = __atomic_load_n(&own_page, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&p->ended[__atomic_fetch_add(&p->nended, 1u, __ATOMIC_RELAXED) % 63], tid | (uint64_t)code << 32, __ATOMIC_RELEASE);
+    page_told(p);
+}
+uint32_t tt_proclist_watch(const tt_exit_ref &exit) { return __atomic_fetch_or(&page_of(exit)->watch, 1u, __ATOMIC_SEQ_CST) | 1u; }
+void tt_proclist_watch_wait(const tt_exit_ref &exit, uint32_t seen, const struct timespec *limit) { syscall(SYS_futex, &page_of(exit)->watch, FUTEX_WAIT, seen, limit, NULL, 0); }
+void tt_proclist_watch_wake(const tt_exit_ref &exit) { page_told(page_of(exit)); }
+bool tt_proclist_thread_runs(const tt_exit_ref &exit, DWORD tid) { return page_has(page_of(exit), tid); }
 bool tt_proclist_ended_thread(const tt_exit_ref &exit, DWORD tid, DWORD *code)
 {
     if (!exit || !tid) return false;
-    const tt_proc_page *p = (const tt_proc_page *)((const char *)exit.get() - offsetof(tt_proc_page, exit));
+    const tt_proc_page *p = page_of(exit);
+    if (page_has(p, tid)) return false;   /* (a new thread with that id) */
     for (uint32_t i = 0, n = __atomic_load_n(&p->nended, __ATOMIC_ACQUIRE); i < 63; i++) {   /* the newest first: ids come again */
         const uint64_t e = __atomic_load_n(&p->ended[(n - 1 - i) % 63], __ATOMIC_ACQUIRE);
         if ((uint32_t)e == tid) { *code = (DWORD)(e >> 32); return true; }

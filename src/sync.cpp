@@ -3850,7 +3850,7 @@ void tt_thread_end_self(tt_thread *t)
 /* t: the calling thread */
 void tt_thread_finished(tt_thread *t)
 {
-    tt_proclist_thread_remove((DWORD)t->tid, t->exit_code);
+    tt_proclist_thread_remove((DWORD)t->tid);
     cancel_wait(t);
     abandon_mutexes(t);
     extern void tt_token_thread_exit(tt_thread *t);   /* security.cpp: its impersonation token (after finished: no token is set on it later) */
@@ -3861,6 +3861,7 @@ void tt_thread_finished(tt_thread *t)
     tt_object *o = t->handle_obj;
     if (!o) {
         __atomic_store_n(&t->finished, 1, __ATOMIC_SEQ_CST);
+        tt_proclist_thread_ended((DWORD)t->tid, t->exit_code);
         { extern void tt_user_thread_terminated(tt_thread *); tt_user_thread_terminated(t); }
         if (__atomic_load_n(&t->susp_count, __ATOMIC_SEQ_CST) > 0) tt_futex_wake(&t->susp_ack, INT32_MAX);
         tt_token_thread_exit(t);
@@ -3870,6 +3871,7 @@ void tt_thread_finished(tt_thread *t)
     }
     olock(o);
     __atomic_store_n(&t->finished, 1, __ATOMIC_RELEASE);
+    tt_proclist_thread_ended((DWORD)t->tid, t->exit_code);
     if (o->wait_head) wake_locked(o);
     ounlock(o);
     { extern void tt_user_thread_terminated(tt_thread *); tt_user_thread_terminated(t); }   /* who sent to a window it left before it counted as ended */
@@ -3885,6 +3887,17 @@ void tt_thread_finished(tt_thread *t)
  * own reference (it never runs again). */
 /* the part that takes t's wait blocks and mutexes apart: only once t no longer runs */
 void tt_thread_teardown(tt_thread *t) { cancel_wait(t); abandon_mutexes(t); }
+/* t, stopped for good, has ended for everybody: its handles are signalled, here and in other processes */
+void tt_thread_told(tt_thread *t)
+{
+    tt_object *o = t->handle_obj;
+    if (o) olock(o);
+    __atomic_store_n(&t->finished, 1, __ATOMIC_RELEASE);
+    tt_proclist_thread_ended((DWORD)t->tid, t->exit_code);
+    if (!o) return;
+    if (o->wait_head) wake_locked(o);
+    ounlock(o);
+}
 bool tt_thread_terminated_at_exit(tt_thread *t, DWORD code)
 {
     /* A thread the suspender gave up waiting for (250 ms inside a no-suspend region, susp_in 2 or 4) still runs
@@ -3905,22 +3918,17 @@ bool tt_thread_terminated_at_exit(tt_thread *t, DWORD code)
         }
     }
     if (!own) { tt_thread_teardown(t); tt_apc_drain_free(t); }
-    tt_proclist_thread_remove((DWORD)t->tid, tt_thread_end_of(t)->cpu ? t->exit_code : code);
+    tt_proclist_thread_remove((DWORD)t->tid);
     extern void tt_reg_thread_exit(tt_thread *t);   /* registry.cpp */
     if (t->reg_watches) tt_reg_thread_exit(t);
     extern void tt_afd_thread_exit(uint64_t issuer_serial);   /* ws2_32_afd.cpp */
     tt_afd_thread_exit(t->serial);
-    tt_object *o = t->handle_obj;
     /* a thread stopped after it took its own times keeps its exit code: the creator of a primary thread has it already
      * (bug: the program itself then read `code`) */
     if (tt_thread_end_of(t)->cpu) code = t->exit_code;
     tt_thread_end_stamp(t, nullptr);
-    if (!o) { t->exit_code = code; __atomic_store_n(&t->finished, 1, __ATOMIC_RELEASE); return own; }
-    olock(o);
     t->exit_code = code;
-    __atomic_store_n(&t->finished, 1, __ATOMIC_RELEASE);
-    if (o->wait_head) wake_locked(o);
-    ounlock(o);
+    tt_thread_told(t);
     return own;
 }
 

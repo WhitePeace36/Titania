@@ -151,8 +151,9 @@ int pidfd_kill(int fd, int sig) { return (int)syscall(SYS_pidfd_send_signal, fd,
 /* ================================================================== child side */
 
 static void monitor_start(void);
-static void monitor_add(tt_object *o);
+static bool monitor_add(tt_object *o);
 static void monitor_add_thread(tt_object *t);
+static bool rthread_watch(tt_object *t);
 void tt_spawn_note_times(const tt_object *o, uint64_t create_ft, uint64_t kernel_100ns, uint64_t user_100ns);
 static void process_finish(tt_object *o, bool from_monitor);
 bool tt_rthread_ended(tt_object *t, DWORD *code);
@@ -983,19 +984,7 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
                         o->u.thread.byid = true;
                         o->u.thread.machine = machine;
                         o->u.thread.end_fd = -1;
-                        if (tid) {
-                            int tfd = (int)syscall(SYS_pidfd_open, (pid_t)tid, 0x80 /* PIDFD_THREAD */);
-                            if (tfd >= 0) {
-                                int fl = fcntl(tfd, F_GETFD);
-                                if (fl >= 0) fcntl(tfd, F_SETFD, fl | FD_CLOEXEC);
-                                o->u.thread.end_fd = tfd;
-                                monitor_start();
-                                monitor_add_thread(o);
-                            } else if (errno == ESRCH) {
-                                o->u.thread.ended = true;
-                                o->u.thread.exit_code = code;
-                            }
-                        }
+                        if (tid && !rthread_watch(o)) { tt_object_release(o); o = NULL; }
                     }
                 }
             }
@@ -1415,70 +1404,109 @@ static void rthread_signal(tt_object *t, DWORD code)
     if (!t->u.thread.ended && t->u.thread.byid) {   /* (a primary thread's end is in the page) */
         tt::ScopedLock lk(proc_times_lock);
         uint64_t &e = proc_times_map[t].exit_ft;
-        if (!e) e = tt_now_ft100();   /* (rthread_end_seen took it) */
+        if (!e) e = tt_now_ft100();
     }
     if (!t->u.thread.ended) { t->u.thread.exit_code = code; __atomic_store_n(&t->u.thread.ended, true, __ATOMIC_RELEASE); tt_obj_wake_locked(t); }
     tt_obj_unlock(t);
 }
-/* live OpenThread objects of other processes' threads, so another open of the same thread shares one (bug: every
- * OpenThread / NtGetNextThread opened a new thread pidfd and monitor entry: a polling tool ran out of fds). Listed
- * while the monitor holds them (its reference keeps them alive); unlisted before their end fd closes. */
+/* The threads of other processes that we have opened: one object for each, however often it is opened. They stay listed, with a
+ * reference, until they end. One thread of ours for each such process sleeps on the page where it writes down who has ended
+ * (util/exit_code.h). That needs no descriptor and no certain kernel. (Bug: it was the thread's pidfd, new in Linux 6.9: before that,
+ * without a free descriptor, or for a thread that had just ended or that TerminateThread had stopped for good, a wait never returned) */
 static pthread_mutex_t rthreads_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::vector<tt_object *> rthreads_live;
-static void rthread_unlist(tt_object *t)
-{
-    tt::ScopedLock l(rthreads_lock);
-    for (tt_object *&x : rthreads_live) if (x == t) { x = rthreads_live.back(); rthreads_live.pop_back(); break; }
-}
+static std::vector<tt_object *> rthreads_live, rthreads_procs;   /* procs: those that a thread of ours watches */
 /* the code of t, a thread of another process that has ended: what that process wrote down before it ended itself, else `other` */
 static DWORD rthread_code(const tt_object *t, DWORD other)
 {
     DWORD code;
     return t->u.thread.proc && tt_proclist_ended_thread(exit_code_at(t->u.thread.proc), t->u.thread.tid, &code) ? code : other;
 }
-/* asks a live process for the exit code of its thread t, which has ended, then signals t (its reference is ours). On a
- * thread of its own: the monitor serves every child and never waits for another process (bug: one process that was slow
- * to answer kept the ends of all children back) */
-static void *rthread_code_worker(void *arg)
+/* the page of p; also where /proc is another pid namespace's, and p has no start time for exit_code_at */
+static tt_exit_ref rthread_page(const tt_object *p)
 {
-    tt_object *t = (tt_object *)arg, *p = t->u.thread.proc;
-    DWORD code = t->u.thread.exit_code, out = 0;
-    tt_rthread_info info = {};
-    if (!tt_hbroker_tthread(p->u.process.pid, t->u.thread.tid, TT_MT_INFO, 1, NULL, 0, 0, &out, &info, NULL, NULL) && info.ended) code = info.exit_code;
-    else {   /* it may have ended meanwhile, its threads with it */
-        tt_spawn_sync_obj(p);
-        if (__atomic_load_n(&p->u.process.exited, __ATOMIC_ACQUIRE)) code = p->u.process.status;
-        code = rthread_code(t, code);
+    tt_exit_ref e = exit_code_at(p);
+    tt_procinfo pi{};
+    if (e || !tt_procinfo_of((DWORD)p->u.process.pid, pi, &e) || !e) return e;
+    if (!running(p)) return nullptr;   /* (another process can have its id by now) */
+    exit_code_keep(p, e);
+    return e;
+}
+/* it has ended, with *code. *again: nobody can say now */
+static bool rthread_over(const tt_object *t, const tt_exit_ref &e, bool process_ended, DWORD *code, bool *again)
+{
+    const tt_object *p = t->u.thread.proc;
+    if (tt_proclist_ended_thread(e, t->u.thread.tid, code)) return true;
+    if (process_ended) { *code = p->u.process.status; return true; }
+    if (e && tt_proclist_thread_runs(e, t->u.thread.tid)) return false;
+    /* on its way out, one of more than the page has room for, or no page: its process knows */
+    tt_rthread_info info = {}; DWORD out;
+    const DWORD err = tt_hbroker_tthread(p->u.process.pid, t->u.thread.tid, TT_MT_INFO, 1, NULL, 0, 0, &out, &info, NULL, NULL);
+    *code = info.exit_code;
+    if (err == ERROR_INVALID_PARAMETER) return true;   /* (unknown there: ended long ago) */
+    *again |= err || !e;
+    return !err && info.ended;
+}
+static void *rthread_watcher(void *arg)
+{
+    tt_object *p = (tt_object *)arg;
+    pthread_setname_np(pthread_self(), "tt-rthreads");
+    const bool told = monitor_add(p);   /* its end wakes us (process_finish) */
+    for (;;) {
+        const tt_exit_ref e = rthread_page(p);
+        const uint32_t seen = e ? tt_proclist_watch(e) : 0;
+        if (!told) tt_spawn_sync_obj(p);
+        const bool process_ended = __atomic_load_n(&p->u.process.exited, __ATOMIC_ACQUIRE);
+        std::vector<tt_object *> mine;
+        {
+            tt::ScopedLock l(rthreads_lock);
+            for (tt_object *t : rthreads_live) if (t->u.thread.proc == p) mine.push_back(t);   /* (only we take them out) */
+            if (mine.empty()) { std::erase(rthreads_procs, p); break; }
+        }
+        bool again = !told || !e, left = false;
+        for (tt_object *t : mine) {
+            DWORD code = 0;
+            if (!rthread_over(t, e, process_ended, &code, &again)) { left = true; continue; }
+            { tt::ScopedLock l(rthreads_lock); std::erase(rthreads_live, t); }
+            rthread_signal(t, code);
+            tt_object_release(t);
+        }
+        if (!left) continue;
+        /* shortcut: a look every 50 ms where nobody can tell us (no page of that process, no descriptor for its end), for as long as that lasts */
+        const struct timespec look = { 0, 50 * 1000000 };
+        if (e) tt_proclist_watch_wait(e, seen, again ? &look : NULL);
+        else nanosleep(&look, NULL);
     }
-    rthread_signal(t, code);
-    tt_object_release(t);
+    tt_object_release(p);
     return NULL;
+}
+/* t, a thread of another process, is signalled when it ends. False: no memory for that */
+static bool rthread_watch(tt_object *t)
+{
+    tt_object *p = t->u.thread.proc;
+    uint64_t cft = 0, ut = 0, kt = 0;   /* nothing of it is left once it has ended */
+    if (read_pid_stat_times(p->u.process.pid, &ut, &kt, &cft, t->u.thread.tid)) tt_spawn_note_times(t, cft, kt, ut);
+    const tt_exit_ref e = rthread_page(p);
+    tt::ScopedLock l(rthreads_lock);
+    if (std::find(rthreads_procs.begin(), rthreads_procs.end(), p) == rthreads_procs.end()) {
+        __atomic_add_fetch(&p->refs, 1, __ATOMIC_ACQ_REL);
+        pthread_t th; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+        pthread_attr_setstacksize(&a, 128 << 10);
+        const bool ok = !pthread_create(&th, &a, rthread_watcher, p);
+        pthread_attr_destroy(&a);
+        if (!ok) { __atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL); return false; }   /* (t holds one) */
+        rthreads_procs.push_back(p);
+    }
+    __atomic_add_fetch(&t->refs, 1, __ATOMIC_ACQ_REL);
+    rthreads_live.push_back(t);
+    if (e && !tt_proclist_thread_runs(e, t->u.thread.tid)) tt_proclist_watch_wake(e);   /* it ended before it was listed */
+    return true;
 }
 /* the monitor: the end pipe is readable or closed. Takes over the monitor's reference. */
 static void rthread_end_seen(tt_object *t)
 {
-    if (t->u.thread.byid) rthread_unlist(t);
     epoll_ctl(monitor_epoll, EPOLL_CTL_DEL, t->u.thread.end_fd, NULL);
     close(t->u.thread.end_fd);
     t->u.thread.end_fd = -1;
-    if (t->u.thread.byid) {   /* a thread of another process (its thread pidfd): that process knows the exit code, if it lives */
-        {   /* now: its process may take up to 30 s to say the exit code */
-            tt::ScopedLock lk(proc_times_lock);
-            proc_times_map[t].exit_ft = tt_now_ft100();
-        }
-        tt_object *p = t->u.thread.proc;
-        if (p) tt_spawn_sync_obj(p);   /* sync exited/status if [t, p] arrived in that epoll order */
-        if (p && t->u.thread.tid && !__atomic_load_n(&p->u.process.exited, __ATOMIC_ACQUIRE) && !tt_proc_stopped(p->u.process.pid)) {
-            pthread_t th; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-            pthread_attr_setstacksize(&a, 128 << 10);
-            bool ok = !pthread_create(&th, &a, rthread_code_worker, t);
-            pthread_attr_destroy(&a);
-            if (ok) return;
-        }
-        rthread_signal(t, rthread_code(t, p && __atomic_load_n(&p->u.process.exited, __ATOMIC_ACQUIRE) ? p->u.process.status : t->u.thread.exit_code));
-        tt_object_release(t);
-        return;
-    }
     tt_object *p = t->u.thread.proc;
     tt_spawn_shared *sh = p->u.process.shared;
     futex(&sh->main_tid, FUTEX_WAKE, INT32_MAX);   /* a CreateProcess still waiting for the id: the child is gone */
@@ -1591,6 +1619,13 @@ static void process_finish(tt_object *o, bool from_monitor)
     tt_obj_wake_locked(o);
     tt_obj_unlock(o);
     syscall(SYS_futex, &o->u.process.reap_seq, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+    /* then its other threads that we have opened */
+    tt_exit_ref page;
+    {
+        tt::ScopedLock lk(proc_times_lock);
+        if (auto it = proc_times_map.find(o); it != proc_times_map.end()) page = it->second.exit;
+    }
+    if (page) tt_proclist_watch_wake(page);
     /* then its primary thread, with a code of its own if it ended first. Whoever sees the process ended finds the thread
      * ended before this (tt_rthread_ended). The order is not recorded: question 130 for the next Windows run. */
     if (mt) {
@@ -1629,21 +1664,20 @@ static void monitor_start(void)
     }
     pthread_mutex_unlock(&monitor_lock);
 }
-static void monitor_add(tt_object *o)
+static bool monitor_add(tt_object *o)
 {
     monitor_start();
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     struct epoll_event ev = {}; ev.events = EPOLLIN; ev.data.ptr = o;
-    if (epoll_ctl(monitor_epoll, EPOLL_CTL_ADD, o->u.process.pidfd, &ev)) tt_object_release(o);
+    if (!epoll_ctl(monitor_epoll, EPOLL_CTL_ADD, o->u.process.pidfd, &ev)) return true;
+    const bool there = errno == EEXIST;
+    tt_object_release(o);
+    return there;
 }
 
 /* watches the end pipe of a child's primary thread; takes a reference for the monitor */
 static void monitor_add_thread(tt_object *t)
 {
-    if (t->u.thread.byid) {   /* nothing of it is left once it has ended */
-        uint64_t cft = 0, ut = 0, kt = 0;
-        if (read_pid_stat_times(t->u.thread.proc->u.process.pid, &ut, &kt, &cft, t->u.thread.tid)) tt_spawn_note_times(t, cft, kt, ut);
-    }
     __atomic_add_fetch(&t->refs, 1, __ATOMIC_ACQ_REL);
     struct epoll_event ev = {}; ev.events = EPOLLIN; ev.data.ptr = t;   /* (EPOLLHUP is always reported) */
     if (epoll_ctl(monitor_epoll, EPOLL_CTL_ADD, t->u.thread.end_fd, &ev)) {
@@ -3195,8 +3229,8 @@ LONG tt_rthread_value(tt_object *t, bool set, uint32_t what, std::string &data)
     auto process_gone = [p] { return __atomic_load_n(&p->u.process.exited, __ATOMIC_ACQUIRE) || (p->u.process.pidfd >= 0 && pidfd_readable(p->u.process.pidfd, 0)); };
     if (process_gone()) return ending;
     if (tt_proc_stopped(p->u.process.pid)) return (LONG)0xC0000022;
-    /* (end_fd is the monitor's once it was seen readable: closed and -1) */
-    if (rthread_gone(t) || (t->u.thread.byid && pidfd_readable(t->u.thread.end_fd, 0))) what |= TT_RT_ENDED;
+    DWORD code;
+    if (rthread_gone(t) || (t->u.thread.byid && tt_proclist_ended_thread(exit_code_at(p), t->u.thread.tid, &code))) what |= TT_RT_ENDED;
     LONG st = tt_hbroker_thread_value(p->u.process.pid, tt_rthread_tid(t), set, what, data);
     return st && process_gone() ? ending : st;
 }
@@ -3224,10 +3258,11 @@ HANDLE tt_rthread_open_access(DWORD pid, DWORD tid, DWORD access)
     {   /* already open and still running: the same object, another handle */
         tt_object *t = nullptr;
         {
+            DWORD code;
+            const bool over = tt_proclist_ended_thread(exit_code_at(po.get()), tid, &code);
             tt::ScopedLock l(rthreads_lock);
             for (tt_object *x : rthreads_live)
-                if (x->u.thread.proc == po.get() && x->u.thread.tid == tid && !__atomic_load_n(&x->u.thread.ended, __ATOMIC_ACQUIRE) &&
-                    !pidfd_readable(x->u.thread.end_fd, 0)) { t = x; __atomic_add_fetch(&t->refs, 1, __ATOMIC_ACQ_REL); break; }
+                if (!over && x->u.thread.proc == po.get() && x->u.thread.tid == tid && !__atomic_load_n(&x->u.thread.ended, __ATOMIC_ACQUIRE)) { t = x; __atomic_add_fetch(&t->refs, 1, __ATOMIC_ACQ_REL); break; }
         }
         if (t) {
             tt_handle_close_if(ph, po.get());
@@ -3256,14 +3291,9 @@ HANDLE tt_rthread_open_access(DWORD pid, DWORD tid, DWORD access)
     tt_handle_close_if(ph, po.get());
     t->u.thread.tid = tid; t->u.thread.byid = true;
     t->u.thread.machine = is32 > 0 ? 0x14C : is32 == 0 ? 0x8664 : (TT_64 ? 0x8664 : 0x14C);
-    t->u.thread.end_fd = (int)syscall(SYS_pidfd_open, (pid_t)tid, 0x80 /* PIDFD_THREAD */);   /* readable when it ends */
-    if (t->u.thread.end_fd >= 0) {
-        int fl = fcntl(t->u.thread.end_fd, F_GETFD); if (fl >= 0) fcntl(t->u.thread.end_fd, F_SETFD, fl | FD_CLOEXEC);
-        monitor_start();
-        tt::ScopedLock l(rthreads_lock);   /* (listed before the monitor can see it end and unlist it) */
-        monitor_add_thread(t);
-        if (t->u.thread.end_fd >= 0) rthreads_live.push_back(t);
-    }
+    t->u.thread.end_fd = -1;
+    test_look_delay();
+    if (!rthread_watch(t)) { tt_object_release(t); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     HANDLE h = tt_handle_alloc_access(t, access);
     if (!h) { tt_object_release(t); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }
     return h;
@@ -3625,7 +3655,7 @@ BOOL tt_rthread_terminate(tt_object *t, DWORD code)
     if (t->u.thread.byid) {
         DWORD out, err = byid_call(t, TT_MT_TERMINATE, code, NULL, 0, 0, &out);
         if (err && !rthread_gone(t)) { tt_set_last_error(err); return FALSE; }
-        tt_rthread_info info = {};   /* (its host thread stays in the stop handler: end_fd does not tell. Bug: a wait for it did not return) */
+        tt_rthread_info info = {};   /* (signalled when we come back) */
         if (!err && !tt_hbroker_tthread(t->u.thread.proc->u.process.pid, t->u.thread.tid, TT_MT_INFO, 0, NULL, 0, 0, &out, &info, NULL, NULL) && info.ended) rthread_signal(t, info.exit_code);
         return TRUE;
     }

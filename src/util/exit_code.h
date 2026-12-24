@@ -32,3 +32,9 @@ void tt_own_exit_by_job(void);
 tt_exit_ref tt_proclist_exit_code(DWORD pid, uint64_t start);
 /* the exit code of a thread of that process, one of the last that ended; false: it is not among them */
 bool tt_proclist_ended_thread(const tt_exit_ref &exit, DWORD tid, DWORD *code);
+bool tt_proclist_thread_runs(const tt_exit_ref &exit, DWORD tid);   /* false: also one of more than the page has room for */
+/* sleeping until a thread of that process ends: watch() first, then the look at the threads, then wait() with what watch() gave. It
+ * returns at each end of a thread, at a wake(), at the limit (NULL: none); not when the process is killed: wake() then */
+uint32_t tt_proclist_watch(const tt_exit_ref &exit);
+void tt_proclist_watch_wait(const tt_exit_ref &exit, uint32_t seen, const struct timespec *limit);
+void tt_proclist_watch_wake(const tt_exit_ref &exit);

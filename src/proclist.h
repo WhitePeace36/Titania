@@ -58,7 +58,8 @@ void tt_proclist_register(void);
 void tt_proclist_register_child(pid_t pid, DWORD tid, const char *unix_exe, const WCHAR *cmdline, bool session0, DWORD parent = 0);   /* parent 0: us */
 void tt_proclist_unregister(void);
 void tt_proclist_thread_add(DWORD tid);
-void tt_proclist_thread_remove(DWORD tid, DWORD code);
+void tt_proclist_thread_remove(DWORD tid);
+void tt_proclist_thread_ended(DWORD tid, DWORD code);
 void tt_proclist_handles_ready(void);                       /* its inherited handles have their values */
 
 /* spawn.cpp. access: tt_process_rights'; max: MAXIMUM_ALLOWED (a host process grants what it has) */
