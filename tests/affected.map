@@ -10976,6 +10976,19 @@ src/process_thread.cpp         ^test_exit_waits_1440\b
 src/sync.cpp                   ^test_exit_waits_1440\b
 src/threadpool.cpp             ^test_exit_waits_1440\b
 tests/test_exit_waits_1440.c   ^test_exit_waits_1440\b
+# test_special_apc_1440: when the routine of QueueUserAPC2's special flag runs (CRR-1)
+src/process_suspend.cpp        ^test_special_apc_1440\b
+src/sync.cpp                   ^test_special_apc_1440\b
+src/seh.cpp                    ^test_special_apc_1440\b
+src/instrcb.cpp                ^test_special_apc_1440\b
+src/kuser.cpp                  ^test_special_apc_1440\b
+src/iocp.cpp                   ^test_special_apc_1440\b
+src/ntdll_obj.cpp              ^test_special_apc_1440\b
+src/util/apc_due.h             ^test_special_apc_1440\b
+src/ntdll_thread.cpp           ^test_special_apc_1440\b
+tests/test_special_apc_1440.c  ^test_special_apc_1440\b
+src/sync.cpp                   ^wave_850\b
+src/process_suspend.cpp        ^wave_850\b
 # Wave 1440 GL-A (wglCreateContext and other threads, wglChoosePixelFormatARB)
 src/opengl.cpp                 ^test_gl_current_1440\b
 tests/test_gl_current_1440.c   ^test_gl_current_1440\b
@@ -11068,6 +11081,13 @@ src/console_input.cpp          ^test_pipe_bytes_1440 keys
 src/util/fd_pass.h             ^test_pipe_bytes_1440\b
 tests/test_pipe_bytes_1440.c   ^test_pipe_bytes_1440\b
 tests/test_pipe_whole_1440.c   ^test_pipe_bytes_1440\b
+# test_pipe_answers_1440: small writes fill the quota by their bytes, what a client is asked for, the types and limits of NtCreateNamedPipeFile
+src/pipe.cpp                   ^test_pipe_answers_1440\b
+src/file.cpp                   ^test_pipe_answers_1440 rights
+src/ntdll.cpp                  ^test_pipe_answers_1440 (rights|create)
+src/security_objects.cpp       ^test_pipe_answers_1440 rights
+tests/test_pipe_answers_1440.c ^test_pipe_answers_1440\b
+tests/test_pipe_whole_1440.c   ^test_pipe_answers_1440\b
 src/dsound.cpp                 ^test_dsound_pos_1440\b
 src/dsound_ds.cpp              ^test_dsound_pos_1440\b
 src/dsound_fx.cpp              ^test_dsound_pos_1440\b
@@ -11363,11 +11383,14 @@ src/spawn.cpp                  ^test_view_cut_1440 during\b
 tests/test_view_cut_1440.c     ^test_view_cut_1440\b
 tests/view_cut_hooks.c         ^test_view_cut_1440 (during|between)\b
 
-# test_vk_submit_1440: keyed mutex releases, device groups
-src/vulkan.cpp                ^test_vk_submit_1440\b
+# test_no_gpu_1440: no usable Vulkan driver; test_vk_submit_1440: keyed mutex releases, device groups
+src/amd_gpu.cpp               ^test_no_gpu_1440\b
+src/loader.cpp                ^test_no_gpu_1440\b
+src/vulkan.cpp                ^test_(no_gpu|vk_submit)_1440\b
+tests/test_no_gpu_1440.c      ^test_no_gpu_1440\b
 src/d3dkmt.cpp                ^test_vk_submit_1440\b
 tests/test_vk_submit_1440.c   ^test_vk_submit_1440\b
-tests/env_gpu_icd.c           ^test_vk_submit_1440\b
+tests/env_gpu_icd.c           ^test_(no_gpu|vk_submit)_1440\b
 src/kernel32_ext.cpp            ^test_memory_limit_1440 (above|notify)\b
 src/kernel32_vm.cpp             ^test_memory_limit_1440 (above|full|protect)\b
 src/host_reserve.cpp            ^test_memory_limit_1440 full\b

@@ -449,7 +449,8 @@ static void open_lock_files(void)
     for (int i = 0; i < 2000 && left; i++) {
         HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL); DWORD tid;
         HANDLE t = CreateThread(NULL, 0, waits_for, ev, 0, &tid);
-        for (int k = 0; k < (int)(sizeof names / sizeof *names); k++) {
+        /* (one name less in every second round: the numbers go up by the files opened, and with the same step in each round some of the 64 are never met) */
+        for (int k = i & 1; k < (int)(sizeof names / sizeof *names); k++) {
             char p[100]; BY_HANDLE_FILE_INFORMATION bi;
             snprintf(p, sizeof p, "Z:\\proc\\%lu\\task\\%lu\\%s", linux_id(GetCurrentProcessId()), linux_id(tid), names[k]);
             HANDLE f = CreateFileA(p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);

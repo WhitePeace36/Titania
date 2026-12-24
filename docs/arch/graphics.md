@@ -27,6 +27,12 @@
 - Function pointers come from the host loader's instance-level trampolines, which are valid
   for every device. With one driver installed, a device's functions (`vkCmd*` too) are the driver's own, without the
   loader's hop (`real_gdpa`, `special_direct_ok` in `src/vulkan.cpp`).
+- **Without a Vulkan device** DXVK ends the program in `Direct3DCreate9` and faults in the second `CreateDXGIFactory1` (an instance with no
+  devices does not help: "Failed to initialize DXVK."). When a `d3d8`, `d3d9` or `dxgi` that needs Vulkan is loaded and no process of this prefix and
+  boot has seen a device (one empty file in the prefix's runtime directory, `tt_vk_seen_device` in `src/amd_gpu.cpp`), `tt_vk_has_device` asks a child process; only if there is surely no
+  device do their entry points jump to functions that fail (`d3d_without_device`, `src/loader.cpp`). A normal game keeps DXVK's own code, a no is
+  never remembered, and a yes is forgotten when Vulkan finds nothing. A driver that answers is not enough: Mesa's drivers beside an NVIDIA card
+  answer and find nothing.
 - **Keyed mutexes** (`VK_KHR_win32_keyed_mutex`): a submission that releases one returns at once; a thread of its queue releases when the card has
   finished (`km_releaser`). A Vulkan acquire in the same process waits for a release under way, a D3DKMT one keeps its time limit.
 - **DXVK requirements** (from its import table: 237 imports across kernel32, msvcrt, user32,

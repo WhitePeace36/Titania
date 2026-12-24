@@ -744,10 +744,13 @@ static void test_errors(void)
     LARGE_INTEGER at, now, none = { { 0 } };
     DWORD n = 77;
     /* a gap of its own: the one there used to be lay behind ICU's data, which a start does not open any more (R2) */
-    BYTE *own = VirtualAlloc(NULL, 0x30000, MEM_RESERVE, PAGE_NOACCESS);
+    /* On x64 at an address between 6 and 8 TB: everywhere else what is not allocated stays reserved in the host, so nothing readable has a
+     * gap behind it (kernel32_vm.cpp vm_pool; only the first start in a prefix had one, behind a host file) */
+    BYTE *own = VirtualAlloc((void *)(sizeof(void *) == 8 ? (ULONG_PTR)0x68000000000ull : 0), 0x30000, MEM_RESERVE, PAGE_NOACCESS);
     VirtualFree(own, 0, MEM_RELEASE);
     CHECK(own && VirtualAlloc(own, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == own, "memory before a gap");
     at.QuadPart = (LONGLONG)last_page_before_a_gap();
+    CHECK(sizeof(void *) == 4 || at.QuadPart == (LONGLONG)(ULONG_PTR)own + 0xF000, "not the test's own gap: %llx", at.QuadPart);
     CHECK(f != INVALID_HANDLE_VALUE && SetFilePointerEx(f, at, NULL, FILE_BEGIN), "/proc/self/mem");
     CHECK(ReadFile(f, buf, 4096, &n, NULL) && n == 4096, "the part that is there: %lu bytes", n);
     SetFilePointerEx(f, at, NULL, FILE_BEGIN);
