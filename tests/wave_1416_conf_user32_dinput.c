@@ -529,6 +529,12 @@ static void test_win_and_msg(void)
     RECT ur = { 0 };
     GetUpdateRect(npw, &ur, TRUE);
     CHECK(g_ncpaint_seen > 0);
+    /* frame and client area due: the frame is drawn, but the WM_PAINT that was waiting is not a new one */
+    RedrawWindow(npw, NULL, NULL, RDW_INVALIDATE | RDW_FRAME);
+    GetQueueStatus(QS_PAINT);
+    g_ncpaint_seen = 0;
+    CHECK(GetUpdateRect(npw, &ur, TRUE) && g_ncpaint_seen > 0);
+    CHECK(GetQueueStatus(QS_PAINT) == MAKELONG(0, QS_PAINT));
     DestroyWindow(npw);
     UnregisterClassW(L"W1416NcPaint", wnp.hInstance);
 }

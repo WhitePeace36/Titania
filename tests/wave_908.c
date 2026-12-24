@@ -570,7 +570,8 @@ static void test_review_regressions(void)
                 typedef HRESULT (WINAPI *get_ul_t)(void *, ULONG *);
                 ULONG v = 0;
                 /* slot 3 = get_FrequencyDivider, slot 15 = get_DualMode (last slot) */
-                CHECK_HR(((get_ul_t)vt[3])(mad, &v), E_NOTIMPL);
+                CHECK_HR(((get_ul_t)vt[3])(mad, &v), S_OK);   /* (Win11 26100, sweep123 slots.573) */
+                CHECK(v == 1);
                 CHECK_HR(((get_ul_t)vt[15])(mad, &v), E_NOTIMPL);
                 IUnknown_Release(mad);
             }
@@ -585,10 +586,13 @@ static void test_review_regressions(void)
             if (qp) {
                 void **vt = *(void ***)qp;
                 typedef HRESULT (WINAPI *get_int_t)(void *, int *);
-                int n = 0;
-                /* slot 3 = get_FramesDroppedInRenderer, slot 8 = get_DevSyncOffset */
-                CHECK_HR(((get_int_t)vt[3])(qp, &n), E_NOTIMPL);
-                CHECK_HR(((get_int_t)vt[8])(qp, &n), E_NOTIMPL);
+                int n = 0x5555;
+                /* slot 3 = get_FramesDroppedInRenderer, slot 8 = get_DevSyncOffset (Win11 26100, sweep123 slots.590, 591) */
+                CHECK_HR(((get_int_t)vt[3])(qp, &n), S_OK);
+                CHECK(n == 0);
+                n = 0x5555;
+                CHECK_HR(((get_int_t)vt[8])(qp, &n), S_OK);
+                CHECK(n == 0);
                 IUnknown_Release(qp);
             }
             CHECK_HR(IBaseFilter_QueryInterface(vr, &kIID_IDirectDrawVideo, (void **)&ddv), S_OK);
@@ -598,7 +602,8 @@ static void test_review_regressions(void)
                 typedef HRESULT (WINAPI *set_def_t)(void *);
                 DWORD sw = 0;
                 /* slot 3 = GetSwitches, slot 26 = SetDefault (deep slot) */
-                CHECK_HR(((get_dw_t)vt[3])(ddv, &sw), E_NOTIMPL);
+                CHECK_HR(((get_dw_t)vt[3])(ddv, &sw), S_OK);   /* (Win11 26100, sweep123 slots.601) */
+                CHECK(sw == 0xFF);
                 CHECK_HR(((set_def_t)vt[26])(ddv), E_NOTIMPL);
                 IUnknown_Release(ddv);
             }

@@ -691,13 +691,13 @@ static void test_transforms_and_amstream(void)
             mt.majortype = MEDIATYPE_Video_;
             mt.subtype = MEDIASUBTYPE_I420_;
             mt.formattype = FORMAT_VideoInfo_;
-            CHECK(out->lpVtbl->QueryAccept(out, &mt) == S_OK);
+            CHECK(out->lpVtbl->QueryAccept(out, &mt) == S_FALSE);   /* (Win11 26100) */
             out->lpVtbl->Release(out);
         }
         avidec->lpVtbl->Release(avidec);
     }
 
-    /* Color Space Converter EnumMediaTypes yields 6 RGB types with non-NULL pbFormat */
+    /* Color Space Converter EnumMediaTypes yields fewer than 6 RGB types (Win11 26100), with non-NULL pbFormat */
     IBaseFilter_C *cc = NULL;
     CHECK(CoCreateInstance(&CLSID_Colour_, NULL, CLSCTX_INPROC_SERVER, &IID_IBaseFilter_, (void **)&cc) == S_OK && cc);
     if (cc) {
@@ -707,7 +707,7 @@ static void test_transforms_and_amstream(void)
         ULONG got = 0;
         CHECK(cc->lpVtbl->FindPin(cc, L"Out", &out) == S_OK && out);
         if (out && out->lpVtbl->EnumMediaTypes(out, &em) == S_OK && em) {
-            CHECK(em->lpVtbl->Next(em, 6, mts, &got) == S_OK && got == 6);
+            CHECK(em->lpVtbl->Next(em, 6, mts, &got) == S_FALSE && got < 6);
             for (ULONG i = 0; i < got; i++) {
                 CHECK(mts[i] && mts[i]->pbFormat != NULL && mts[i]->cbFormat >= sizeof(VIDEOINFOHEADER_C));
                 if (mts[i]) { CoTaskMemFree(mts[i]->pbFormat); CoTaskMemFree(mts[i]); }
@@ -725,7 +725,7 @@ static void test_transforms_and_amstream(void)
         IPin_C *aud = NULL;
         IEnumMediaTypes_C *em = NULL;
         AM_MEDIA_TYPE_C *pmt = NULL;
-        CHECK(mspl->lpVtbl->FindPin(mspl, L"Audio", &aud) == S_OK && aud);
+        CHECK(mspl->lpVtbl->FindPin(mspl, L"Audio", &aud) == VFW_E_NOT_FOUND_ && !aud);   /* no such pin before the input is connected (Win11 26100) */
         if (aud && aud->lpVtbl->EnumMediaTypes(aud, &em) == S_OK && em) {
             CHECK(em->lpVtbl->Next(em, 1, &pmt, NULL) == S_OK && pmt != NULL);
             if (pmt) {
@@ -770,10 +770,10 @@ static void test_transforms_and_amstream(void)
                 CHECK(out_p->lpVtbl->QueryInterface(out_p, &IID_IQualityControl_, (void **)&out_qc) == S_OK && out_qc);
                 if (in_qc && out_qc) {
                     CHECK(in_qc->lpVtbl->Notify(in_qc, NULL, q) == S_OK);
-                    CHECK(out_qc->lpVtbl->Notify(out_qc, NULL, q) == VFW_E_NOT_FOUND_);
+                    CHECK(out_qc->lpVtbl->Notify(out_qc, NULL, q) == (i == 2 ? S_OK : VFW_E_NOT_FOUND_));   /* the MPEG video codec takes it itself (Win11 26100) */
                     CHECK(in_qc->lpVtbl->SetSink(in_qc, &mqc.iface) == S_OK);
                     CHECK(out_qc->lpVtbl->Notify(out_qc, NULL, q) == S_OK);
-                    CHECK(mqc.calls == 1 && mqc.last_sender == (IUnknown *)flt);
+                    CHECK(i == 2 ? mqc.calls == 0 : mqc.calls == 1 && mqc.last_sender == (IUnknown *)flt);
                     CHECK(in_qc->lpVtbl->SetSink(in_qc, NULL) == S_OK);
                 }
                 if (in_qc) in_qc->lpVtbl->Release(in_qc);

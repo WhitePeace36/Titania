@@ -140,9 +140,8 @@ static void test_wm_paint_scaling(void)
     for (int i = N_VIS - 1; i >= 0; i--) InvalidateRect(vis[i], NULL, FALSE);
     InvalidateRect(parent, NULL, FALSE);
 
-    /* Test filtered PeekMessage for one specific child first */
-    CHECK(PeekMessageW(&msg, vis[250], WM_PAINT, WM_PAINT, PM_REMOVE) && msg.hwnd == vis[250],
-          "filtered WM_PAINT for vis[250]");
+    /* a filter on one child gives no WM_PAINT while its parent still has to paint (Win11 26100 x64 and x86) */
+    CHECK(!PeekMessageW(&msg, vis[250], WM_PAINT, WM_PAINT, PM_REMOVE), "filtered WM_PAINT for vis[250] before the parent's");
     DispatchMessageW(&msg);
 
     /* Reset order tracking and re-invalidate vis[250] + parent + all children */

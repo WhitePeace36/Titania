@@ -358,7 +358,7 @@ static void test_capture_deactivation(void)
     ShowWindow(h2, SW_SHOW);
 
     /* Win11 (user32:win:4316,4319): same-queue SetActiveWindow(h2) preserves capture;
-     * deactivating to NULL releases capture with WM_CAPTURECHANGED before WA_INACTIVE. */
+     * SetActiveWindow(NULL) changes nothing, the capture stays (this test on Win11 26100 x64 and x86). */
     SetActiveWindow(h1);
     SetCapture(h1);
     CHECK(GetCapture() == h1, "SetCapture(h1)");
@@ -370,11 +370,11 @@ static void test_capture_deactivation(void)
           "same-queue SetActiveWindow(h2) must preserve capture (got %p seq=%d)", GetCapture(), g_cap_changed_seq);
     g_cap_seq = g_cap_changed_seq = g_inact_seq = 0;
     SetActiveWindow(NULL);
-    CHECK(GetCapture() == NULL, "capture released on SetActiveWindow(NULL), got %p", GetCapture());
-    CHECK(g_cap_changed_hwnd == h1 && g_cap_changed_new == NULL, "WM_CAPTURECHANGED on h1 got hwnd=%p lp=%p", g_cap_changed_hwnd, g_cap_changed_new);
-    CHECK(g_cap_changed_seq > 0 && (g_inact_seq == 0 || g_cap_changed_seq < g_inact_seq), "WM_CAPTURECHANGED before WA_INACTIVE");
+    CHECK(GetCapture() == h1, "capture kept on SetActiveWindow(NULL), got %p", GetCapture());
+    CHECK(g_cap_changed_hwnd == NULL && g_cap_changed_new == (HWND)(uintptr_t)0xdead, "no WM_CAPTURECHANGED, got hwnd=%p lp=%p", g_cap_changed_hwnd, g_cap_changed_new);
+    CHECK(g_cap_changed_seq == 0 && g_inact_seq == 0, "neither WM_CAPTURECHANGED nor WA_INACTIVE");
 
-    /* Child window capture preserved on same-queue switch and released when deactivating to NULL */
+    /* Child window capture preserved on same-queue switch and by SetActiveWindow(NULL) */
     SetActiveWindow(h1);
     SetCapture(ch);
     CHECK(GetCapture() == ch, "SetCapture(ch)");
@@ -383,9 +383,10 @@ static void test_capture_deactivation(void)
     g_cap_changed_new = (HWND)(uintptr_t)0xdead;
     SetActiveWindow(h2);
     CHECK(GetCapture() == ch && g_cap_changed_seq == 0, "same-queue SetActiveWindow(h2) preserves child capture");
+    g_inact_seq = 0;
     SetActiveWindow(NULL);
-    CHECK(GetCapture() == NULL, "child capture released on deactivation");
-    CHECK(g_cap_changed_hwnd == ch && g_cap_changed_new == NULL, "WM_CAPTURECHANGED delivered to child");
+    CHECK(GetCapture() == ch, "child capture kept on SetActiveWindow(NULL)");
+    CHECK(g_cap_changed_hwnd == NULL && g_cap_changed_new == (HWND)(uintptr_t)0xdead && g_inact_seq == 0, "nothing delivered to the child");
 
     DestroyWindow(h2);
     DestroyWindow(h1);

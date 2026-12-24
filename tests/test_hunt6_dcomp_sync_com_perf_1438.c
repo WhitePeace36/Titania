@@ -437,7 +437,7 @@ static void test_com_probes_and_dtors(void *unmapped)
         IPersistStream_Release(dm_ps);
     }
 #ifndef _WIN64
-    /* dmime (32-bit only on Win11): DirectMusicSegment implements Save() -> exercises save_stream() probes */
+    /* dmime (32-bit only on Win11): DirectMusicSegment has no Save() and does not look at the stream (Win11 26100, sweep269 segment.*.Save_*) */
     LoadLibraryA("dmime.dll");
     IPersistStream *dm_seg_ps = NULL;
     hr = CoCreateInstance(&CLSID_DirectMusicSegment_t, NULL, CLSCTX_INPROC_SERVER, &IID_IPersistStream, (void **)&dm_seg_ps);
@@ -445,8 +445,8 @@ static void test_com_probes_and_dtors(void *unmapped)
     if (dm_seg_ps) {
         CHECK(IPersistStream_Load(dm_seg_ps, (IStream *)unmapped) == E_POINTER, "dmusic Segment Persist::Load(unmapped)");
         CHECK(IPersistStream_Load(dm_seg_ps, (IStream *)&bad_short) == E_POINTER, "dmusic Segment Persist::Load(short3)");
-        CHECK(IPersistStream_Save(dm_seg_ps, (IStream *)unmapped, FALSE) == E_POINTER, "dmusic Segment Persist::Save(unmapped)");
-        CHECK(IPersistStream_Save(dm_seg_ps, (IStream *)&bad_short, FALSE) == E_POINTER, "dmusic Segment Persist::Save(short3)");
+        CHECK(IPersistStream_Save(dm_seg_ps, (IStream *)unmapped, FALSE) == E_NOTIMPL, "dmusic Segment Persist::Save(unmapped)");
+        CHECK(IPersistStream_Save(dm_seg_ps, (IStream *)&bad_short, FALSE) == E_NOTIMPL, "dmusic Segment Persist::Save(short3)");
         IPersistStream_Release(dm_seg_ps);
     }
 #endif

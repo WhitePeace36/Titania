@@ -13,7 +13,7 @@
  *  6. Modal DialogBoxIndirectParam exited via WM_QUIT or DestroyWindow leaves owner disabled;
  *     EndDialog re-enables owner (user32:win:5749,5758,5765).
  *  7. Same-queue ShowWindow(SW_SHOW) preserves GetCapture() (user32:win:4316,4319);
- *     SetActiveWindow(NULL) releases capture.
+ *     SetActiveWindow(NULL) changes nothing.
  *  8. Cross-thread EnableWindow(FALSE) preserves focus; same-thread EnableWindow(FALSE)
  *     clears focus and emits EVENT_OBJECT_STATECHANGE after WM_KILLFOCUS and before WM_ENABLE
  *     (user32:win:8477, user32:msg:6099,16529).
@@ -484,7 +484,7 @@ static void test_desktop_fg_xmsg_and_restore(void)
     SetForegroundWindow(h1);
 
     /* Review #1: 2 unattached threads calling SetFocus under desktop_fg stay isolated;
-     * SetActiveWindow(NULL) clears thread-local active; SetForegroundWindow clears desktop_fg. */
+     * SetActiveWindow(NULL) changes nothing; SetForegroundWindow clears desktop_fg. */
     SetForegroundWindow(GetDesktopWindow());
     SetFocus(h1);
     DeskFgWorkerCtx wc = { CreateEventA(NULL, TRUE, FALSE, NULL), CreateEventA(NULL, TRUE, FALSE, NULL),
@@ -499,8 +499,8 @@ static void test_desktop_fg_xmsg_and_restore(void)
     CHECK(GetFocus() == h1 && GetActiveWindow() == h1 && GetForegroundWindow() == NULL,
           "main thread focus/active preserved under desktop_fg (f=%p a=%p fg=%p)",
           (void *)GetFocus(), (void *)GetActiveWindow(), (void *)GetForegroundWindow());
-    CHECK(SetActiveWindow(NULL) == h1 && GetActiveWindow() == NULL,
-          "SetActiveWindow(NULL) must clear thread-local active under desktop_fg (got %p)",
+    CHECK(SetActiveWindow(NULL) == NULL && GetActiveWindow() == h1,   /* (Win11 26100 x64 and x86) */
+          "SetActiveWindow(NULL) must change nothing under desktop_fg (got %p)",
           (void *)GetActiveWindow());
     WaitForSingleObject(th, 5000);
     CloseHandle(th);

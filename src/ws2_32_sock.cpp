@@ -1070,7 +1070,7 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
     if (ss.ss_family == AF_UNIX) if (int e = un_path_in(ss, n, &uh)) { set_wsa(e); return SOCKET_ERROR; }
     if (__atomic_load_n(&r.s->state, __ATOMIC_ACQUIRE) == ST_FRESH) {
         pthread_mutex_lock(&r.s->m);
-        __atomic_store_n(&r.s->errs[4], 0, __ATOMIC_RELEASE); r.s->connect_err = 0; r.s->peek_err = 0; r.s->err_told = ss.ss_family == AF_UNIX || (!r.s->nonblock && !r.s->afd_polls);   /* (Win11 26100 sweep162 connect.refused; with an AFD poll waiting not recorded) */
+        __atomic_store_n(&r.s->errs[4], 0, __ATOMIC_RELEASE); r.s->connect_err = 0; r.s->peek_err = 0; r.s->err_told = ss.ss_family == AF_UNIX || !r.s->nonblock;   /* (Win11 26100 sweep162 connect.refused, sweep279 soerror.blocking_connect.*: also with an AFD poll waiting) */
         pthread_mutex_unlock(&r.s->m);
     }
     /* an IPv4 address on a UDP socket for IPv6 only (the host says ENETUNREACH). TCP is not recorded. */

@@ -19,6 +19,7 @@
 #include "util/dos_device.h"
 #include "util/ldr_walk.h"
 #include "util/proc_numbers.h"
+#include "util/win_path.h"
 #include "proclist.h"
 #include "nt_internal.h"
 #include "nt_hook_call.h"
@@ -4863,8 +4864,15 @@ NTSTATUS tt_local_mapped_filename(const void *addr, std::u16string *out)
     std::u16string win_path;
     tt::with_module_by_addr(addr, [&](tt_module *m) {
         if (!m) return;
-        if (m->win_path && m->win_path[0]) win_path.assign((const char16_t *)m->win_path);
-        else if (m->unix_path) unix_path = m->unix_path;
+        if (m->win_path && m->win_path[0]) {
+            win_path.assign((const char16_t *)m->win_path);
+#if !TT_64
+            /* a 32-bit program's module is called System32\x.dll, its file is SysWOW64's (Win11 26100, RUN17 part X, load.*), but for
+             * a file of the real System32: spool and the other folders that are not redirected, or redirection off */
+            if (!(m->unix_path && strcasestr(m->unix_path, "/windows/system32/")) &&
+                tt_win_path_prefix_ci(win_path.data(), win_path.size(), 0, "C:\\windows\\system32\\")) win_path.replace(11, 8, u"SysWOW64");
+#endif
+        } else if (m->unix_path) unix_path = m->unix_path;
     });
     if (unix_path.empty() && win_path.empty() && !tt_image_view_win_path(addr, &win_path)) {
         extern int tt_procmap_query_path(uintptr_t addr, char *out, size_t out_sz, uint64_t *ino_out);

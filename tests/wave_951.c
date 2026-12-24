@@ -124,28 +124,34 @@ static void test_get_object_hardening(void)
     CHECK(GetObjectW(hf, -100, &lfw) == 0, "GetObjectW(hfont, -100, buf) must return 0");
     CHECK(GetObjectW(hb, -1, &lfw) == 0, "GetObjectW(hbrush, -1, buf) must return 0");
 
-    /* Read-only page output buffer must fail cleanly with ERROR_NOACCESS and not poison gdi_lock */
+    /* Read-only page output buffer must fail cleanly and not poison gdi_lock. GetObjectW of Win11 26100 x64 leaves the last error
+     * alone (sweep290 getobj.GetObjectW.*.PAGE_READONLY: "0 kept" for all five kinds; x86: pen, brush, bitmap 998) */
+#ifdef _WIN64
+    const DWORD ro_err = 0xdead;
+#else
+    const DWORD ro_err = ERROR_NOACCESS;
+#endif
     SYSTEM_INFO si; GetSystemInfo(&si);
     void *ro = VirtualAlloc(NULL, si.dwPageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READONLY);
     CHECK(ro != NULL, "VirtualAlloc PAGE_READONLY");
     if (ro) {
-        SetLastError(0);
-        CHECK(GetObjectW(hf, sizeof(LOGFONTW), ro) == 0 && GetLastError() == ERROR_NOACCESS,
+        SetLastError(0xdead);
+        CHECK(GetObjectW(hf, sizeof(LOGFONTW), ro) == 0 && GetLastError() == ro_err,
               "GetObjectW(hfont, ro) gle=%lu", (unsigned long)GetLastError());
         SetLastError(0);
         CHECK(GetObjectA(hf, sizeof(LOGFONTA), ro) == 0 && GetLastError() == ERROR_NOACCESS,
               "GetObjectA(hfont, ro) gle=%lu", (unsigned long)GetLastError());
-        SetLastError(0);
-        CHECK(GetObjectW(hp, sizeof(LOGPEN), ro) == 0 && GetLastError() == ERROR_NOACCESS,
+        SetLastError(0xdead);
+        CHECK(GetObjectW(hp, sizeof(LOGPEN), ro) == 0 && GetLastError() == ro_err,
               "GetObjectW(hpen, ro) gle=%lu", (unsigned long)GetLastError());
-        SetLastError(0);
-        CHECK(GetObjectW(hb, sizeof(LOGBRUSH), ro) == 0 && GetLastError() == ERROR_NOACCESS,
+        SetLastError(0xdead);
+        CHECK(GetObjectW(hb, sizeof(LOGBRUSH), ro) == 0 && GetLastError() == ro_err,
               "GetObjectW(hbrush, ro) gle=%lu", (unsigned long)GetLastError());
-        SetLastError(0);
-        CHECK(GetObjectW(hbm, sizeof(BITMAP), ro) == 0 && GetLastError() == ERROR_NOACCESS,
+        SetLastError(0xdead);
+        CHECK(GetObjectW(hbm, sizeof(BITMAP), ro) == 0 && GetLastError() == ro_err,
               "GetObjectW(hbm, ro) gle=%lu", (unsigned long)GetLastError());
-        SetLastError(0);
-        CHECK(GetObjectW(hpal, sizeof(WORD), ro) == 0 && GetLastError() == ERROR_NOACCESS,
+        SetLastError(0xdead);
+        CHECK(GetObjectW(hpal, sizeof(WORD), ro) == 0 && GetLastError() == ro_err,
               "GetObjectW(hpal, ro) gle=%lu", (unsigned long)GetLastError());
         VirtualFree(ro, 0, MEM_RELEASE);
     }

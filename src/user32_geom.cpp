@@ -1830,25 +1830,13 @@ static inline bool fg_owned_by_me(HWND cur_act)
 }
 static WINAPI HWND tt_SetActiveWindow(HWND h)
 {
+    /* without a window nothing happens: the active window, the focus and the capture stay (Win11 26100: user32:msg 16913, own
+     * tests wave_1364:373 to 388, wave_1352:891, test_wave_an_u32_win_msg_1439:502) */
+    if (!h) return NULL;
     HWND o = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
     bool owns_fg = fg_owned_by_me(o);
     bool fg_mine = owns_fg && fg_allowed();
     HWND prev = tt_GetActiveWindow();
-    if (!h) {
-        if (!prev) return NULL;
-        if (fg_mine && o) {
-            activate_change(nullptr);
-        } else {
-            struct tt_msgq *q = my_queue();
-            if (q) __atomic_store_n(&q->active_hwnd, (HWND)NULL, __ATOMIC_RELEASE);
-            if (tt_window *pw = tt_window_get(prev); pw && !pw->destroyed) {
-                send_notify(prev, WM_NCACTIVATE, FALSE, 0);
-                if (tt_window *pw2 = tt_window_get(prev); pw2 && !pw2->destroyed)
-                    send_notify(prev, WM_ACTIVATE, pw2->minimized ? 0x10000 : 0, 0);
-            }
-        }
-        return prev;
-    }
     if (h == tt_GetDesktopWindow()) return NULL;
     tt_window *w = tt_window_get(h);
     if (!w) { if (!tt_xwin_owner(h, NULL)) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
@@ -2310,8 +2298,11 @@ bool tt_window_update_region(HWND h, pixman_region32_t *out, bool erase)
 {
     tt_window *w = tt_window_get(h);
     if (!w) return false;
-    if (erase && (__atomic_load_n(&w->erase_pending, __ATOMIC_ACQUIRE) || __atomic_load_n(&w->needs_ncpaint, __ATOMIC_ACQUIRE)))
+    if (erase && (__atomic_load_n(&w->erase_pending, __ATOMIC_ACQUIRE) || __atomic_load_n(&w->needs_ncpaint, __ATOMIC_ACQUIRE))) {
+        /* a frame that is still to be drawn is drawn here, also when the client area is valid (Win11 26100: own test wave_1416:531) */
+        if (__atomic_load_n(&w->needs_ncpaint, __ATOMIC_ACQUIRE) && !__atomic_load_n(&w->needs_paint, __ATOMIC_ACQUIRE) && shown_on_screen(w)) set_paint_flags(w, false, true, false);
         update_now(w, RDW_ERASENOW_ | RDW_NOCHILDREN_);
+    }
     pthread_mutex_lock(&upd_lock);
     if (w->update) {
         pixman_region32_t cl;
