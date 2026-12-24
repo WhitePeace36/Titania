@@ -49,18 +49,10 @@ static void spoil(int how)
     seen = 0; seen_code = 0;
     SetLastError(77);
 }
-static LONG stop_unload;
-static char racer_path[MAX_PATH + 40];
-static DWORD WINAPI racer(void *p)
-{
-    (void)p;
-    while (!stop_unload) { HMODULE m = LoadLibraryA(racer_path); if (m) FreeLibrary(m); }
-    return 0;
-}
-static LONG race_faults;
+static LONG faults;
 static LONG CALLBACK count_faults(EXCEPTION_POINTERS *e)
 {
-    if (e->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) InterlockedIncrement(&race_faults);
+    if (e->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) InterlockedIncrement(&faults);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 static void header(void)
@@ -129,18 +121,28 @@ static void header(void)
     int (*call)(void) = i ? (void *)GetProcAddress(i, "l2_call") : NULL;
     CHECK(call && call() == 77, "names not sorted: %p, error %lu", (void *)i, GetLastError());
     memcpy(names, all, n * 4); memcpy(ords, allo, n * 2);
+}
 
-    /* UNL-5: the handle of a DLL that comes and goes */
-    strcpy(racer_path, tmp); strcat(racer_path, "\\l3_racer.dll");
-    copy("test_loader_2_dep.dll", "l3_racer.dll", racer_path);
-    HMODULE r = LoadLibraryA(racer_path);
-    FreeLibrary(r);
-    v = AddVectoredExceptionHandler(1, count_faults);
-    HANDLE t = CreateThread(NULL, 0, racer, NULL, 0, NULL);
-    for (DWORD end = GetTickCount() + 400; GetTickCount() < end && !race_faults; ) GetProcAddress(r, "l2_present");
-    stop_unload = 1;
-    WaitForSingleObject(t, 20000);
-    CHECK(!race_faults, "a fault in GetProcAddress of a DLL that goes");
+/* ---- closing: UNL-5: a DLL that is unloaded while GetProcAddress reads its exports. The test hook TITANIA_TEST_EXPORTS_CLOSE
+ * closes the page of the export directory between the look at the header and the copy, as the other thread does ---- */
+static void closing(void)
+{
+    HMODULE m = copy("test_loader_2_dep.dll", "l3_closing.dll", NULL);
+    const SIZE_T size = nt_of(m)->OptionalHeader.SizeOfImage;
+    BYTE *by_hand = VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);   /* no DLL in the lists, like one that goes */
+    memcpy(by_hand, m, size);
+    BYTE *exports = by_hand + nt_of(m)->OptionalHeader.DataDirectory[0].VirtualAddress;
+    void *v = AddVectoredExceptionHandler(1, count_faults);
+    for (int k = 0; k < 2; k++) {
+        MEMORY_BASIC_INFORMATION mbi = { 0 };
+        DWORD old;
+        VirtualProtect(exports, 1, PAGE_READWRITE, &old);
+        SetLastError(77);
+        void *r = GetProcAddress((HMODULE)by_hand, k ? (LPCSTR)5 : "l2_present");
+        CHECK(!r && GetLastError() == (k ? 182 : 127) && !faults, "%d: %p, error %lu, %ld faults", k, r, GetLastError(), faults);
+        VirtualQuery(exports, &mbi, sizeof mbi);
+        CHECK(mbi.Protect == PAGE_NOACCESS, "the test hook did not close the page: %lx", mbi.Protect);
+    }
     RemoveVectoredExceptionHandler(v);
 }
 
@@ -374,6 +376,7 @@ int main(int argc, char **argv)
     snprintf(tmp, sizeof tmp, "%sl3_%lu", base, GetCurrentProcessId());
     CreateDirectoryA(tmp, NULL);
     if (!strcmp(what, "header")) header();
+    else if (!strcmp(what, "closing")) closing();
     else if (!strcmp(what, "self")) self();
     else if (!strcmp(what, "calls")) calls_();
     else if (!strcmp(what, "delay")) delay();
@@ -381,7 +384,7 @@ int main(int argc, char **argv)
     else if (!strcmp(what, "names")) names();
     else if (!strcmp(what, "names_in")) names_in();
     else if (!strcmp(what, "speed") && argc > 3) speed(argv[2], atoi(argv[3]));
-    else { printf("header, self, calls, delay, path or names\n"); return 2; }
+    else { printf("header, closing, self, calls, delay, path or names\n"); return 2; }
     printf("LOADER 3 %s %s\n", what, fails ? "FAILED" : "OK");
     return fails != 0;
 }

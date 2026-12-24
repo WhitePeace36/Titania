@@ -1314,6 +1314,15 @@ static bool manual_pe_validate(HMODULE h, const uint8_t **nt_out, size_t *size_o
     return true;
 }
 
+/* test hook TITANIA_TEST_EXPORTS_CLOSE: the page goes now, as when another thread unloads that DLL */
+extern bool tt_test_hooks;   /* loader_builtin.cpp */
+static __attribute__((noinline, cold)) void test_exports_close(const uint8_t *p)
+{
+    typedef BOOL (WINAPI *vp_t)(void *, SIZE_T, DWORD, DWORD *);
+    DWORD old;
+    if (getenv("TITANIA_TEST_EXPORTS_CLOSE")) ((vp_t)tt_builtin_lookup("kernel32", "VirtualProtect"))((void *)p, 1, 1 /* PAGE_NOACCESS */, &old);
+}
+
 /* Fault-safe export resolution from a manually-mapped PE base (with possible section gaps).
  * Never probes the full SizeOfImage; only touches PE header + EAT directory + probed entries. */
 static __attribute__((noinline)) FARPROC manual_pe_get_proc_address(HMODULE h, LPCSTR name, bool *valid_pe)
@@ -1336,6 +1345,7 @@ static __attribute__((noinline)) FARPROC manual_pe_get_proc_address(HMODULE h, L
     uint32_t exp_rva = 0, exp_sz = 0;
     if (!tt_peek_u32(opt + min_opt, &exp_rva) || !tt_peek_u32(opt + min_opt + 4u, &exp_sz)) return NULL;
     if (!exp_rva || !exp_sz || !rva_in(img_size, exp_rva, sizeof(IMAGE_EXPORT_DIRECTORY))) return NULL;
+    if (__builtin_expect(tt_test_hooks, 0)) test_exports_close(base + exp_rva);
     IMAGE_EXPORT_DIRECTORY ed;
     if (!tt_peek_copy(&ed, base + exp_rva, sizeof ed)) return NULL;   /* (another thread may unload it at this moment) */
     if (!ed.NumberOfFunctions || ed.NumberOfFunctions > 0x100000u) return NULL;
