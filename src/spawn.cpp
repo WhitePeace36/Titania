@@ -39,6 +39,7 @@
 #include "util/sa_copy.h"
 #include "util/share_hold.h"
 #include "util/win_id.h"
+#include "util/wow64_out.h"
 #include "util/named_object.h"
 #include "util/proc_id.h"
 extern uint64_t tt_proclist_create_time_ft(DWORD pid);
@@ -4341,7 +4342,7 @@ NTSTATUS probe_job_oa(const JOA *oa, probed_job_oa *out, bool capture_sd)
         if (out->us.Length && ((uintptr_t)out->us.Buffer & 1))
             return (NTSTATUS)0x80000002u; /* STATUS_DATATYPE_MISALIGNMENT */
         if (out->us.Length && !tt_probe_read_range(out->us.Buffer, out->us.Length, &st)) return st;
-        if ((out->us.Length & 1) || out->us.Length > out->us.MaximumLength)
+        if ((out->us.Length & 1) || (!capture_sd && out->us.Length > out->us.MaximumLength))   /* (a creation does not look at it, sweep272) */
             return J_OBJECT_NAME_INVALID;
         if (out->us.Length) {
             out->buf.resize(out->us.Length / 2);
@@ -5556,6 +5557,7 @@ static WINAPI BOOL tt_TerminateJobObject(HANDLE jh, UINT code) { return job_bool
 /* ------------------------------------------------------------------ ntdll */
 
 extern NTSTATUS tt_nt_object_name(const void *oa, std::u16string &out, bool need_name);   /* ntdll_obj.cpp */
+extern NTSTATUS tt_nt_new_object_name(const void *oa, DWORD access, std::u16string &out);
 static NTSTATUS create_job_nt(HANDLE *out, DWORD access, const JOA *oa)
 {
     NTSTATUS pst = J_ACCESS_VIOLATION;
@@ -5564,17 +5566,16 @@ static NTSTATUS create_job_nt(HANDLE *out, DWORD access, const JOA *oa)
         if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
         HANDLE zero = NULL;
         memcpy(out, &zero, sizeof zero);   /* Win11 26100 x64 zeroes *out before OA validation */
+        if (oa && tt_oa_misaligned(oa)) return (NTSTATUS)0x80000002;   /* STATUS_DATATYPE_MISALIGNMENT */
         if (NTSTATUS st = probe_job_oa(oa, &poa, true)) return st;
     } else {
-        /* Win11 26100 WoW64 translates OBJECT_ATTRIBUTES32 before probing/zeroing *out. */
+        /* Win11 26100 WoW64 translates OBJECT_ATTRIBUTES32 before probing/zeroing *out (tt_wow64_out). */
         if (NTSTATUS st = probe_job_oa(oa, &poa, true)) return st;
         if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
-        HANDLE zero = NULL;
-        memcpy(out, &zero, sizeof zero);
     }
     std::u16string n;
     if (poa.present) {
-        if (NTSTATUS st = tt_nt_object_name(&poa.local_oa, n, false)) return st;
+        if (NTSTATUS st = tt_nt_new_object_name(&poa.local_oa, access, n)) return st;
     }
     tt::U8 name(n.empty() ? NULL : (const WCHAR *)n.c_str());
     bool inherit = poa.present && (poa.local_oa.Attributes & J_OBJ_INHERIT);
@@ -5589,19 +5590,11 @@ static NTSTATUS open_job_nt(HANDLE *out, DWORD access, const JOA *oa)
 {
     NTSTATUS pst = J_ACCESS_VIOLATION;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
-    if (!oa) {
-#if !TT_64
-        HANDLE zero = NULL; memcpy(out, &zero, sizeof zero);
-#endif
-        return J_INVALID_PARAMETER;
-    }
+    if (!oa) return J_INVALID_PARAMETER;
     probed_job_oa poa;
     if (NTSTATUS st = probe_job_oa(oa, &poa, false)) return st;
     std::u16string n;
     if (NTSTATUS st = tt_nt_object_name(&poa.local_oa, n, true)) return st;
-#if !TT_64
-    { HANDLE zero = NULL; memcpy(out, &zero, sizeof zero); }
-#endif
     tt::U8 name((const WCHAR *)n.c_str());
     HANDLE h = NULL;
     NTSTATUS st = job_open(&h, name, (poa.local_oa.Attributes & J_OBJ_INHERIT) != 0, access);
@@ -5610,13 +5603,13 @@ static NTSTATUS open_job_nt(HANDLE *out, DWORD access, const JOA *oa)
 }
 static WINAPI NTSTATUS tt_NtCreateJobObject(HANDLE *out, DWORD access, const JOA *oa)
 {
-    NTSTATUS st = create_job_nt(out, access, oa);
+    NTSTATUS st = tt_wow64_out(create_job_nt(out, access, oa), out, oa);
     if (__builtin_expect(tt_debug, 0)) tt_trace_obj_nt("NtCreateJobObject", oa, access, out, st, true, __builtin_return_address(0));
     return st;
 }
 static WINAPI NTSTATUS tt_NtOpenJobObject(HANDLE *out, DWORD access, const JOA *oa)
 {
-    NTSTATUS st = open_job_nt(out, access, oa);
+    NTSTATUS st = tt_wow64_out(open_job_nt(out, access, oa), out, oa);
     if (__builtin_expect(tt_debug, 0)) tt_trace_obj_nt("NtOpenJobObject", oa, access, out, st, false, __builtin_return_address(0));
     return st;
 }

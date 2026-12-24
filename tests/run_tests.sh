@@ -955,7 +955,7 @@ if [ "$B" = build32 ]; then
 fi
 run "heapexec (HeapCreate(HEAP_CREATE_ENABLE_EXECUTE): blocks run code, as Mono's JIT needs for dynamic methods; other heaps stay non-executable)" "HEAPEXEC OK" env TITANIA_STRICT=1 ../titania heapexec.exe
 run "syscall (Windows system calls the program makes itself: syscall/int 0x2e with Windows numbers, ntdll's Nt stubs, copies, indirect calls; WOW64 call fs:[0xC0])" "SYSCALL OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania syscall.exe
-run "instrcb (ProcessInstrumentationCallback: called after ntdll's system call stubs, direct system calls, exception and APC dispatch, a new thread's start; never after NtContinue; another process's; 32-bit: STATUS_NOT_SUPPORTED)" "INSTRCB OK" env TITANIA_STRICT=1 ../titania instrcb.exe
+run "instrcb (ProcessInstrumentationCallback: called after ntdll's system call stubs, direct system calls, exception and APC dispatch, a new thread's start; never after NtContinue; another process's; 32-bit: called with ecx = where to go on)" "INSTRCB OK" env TITANIA_STRICT=1 ../titania instrcb.exe
 run "perflib (performance counter providers & consumers v2 via advapi32+kernelbase: counter sets, instances, live queries, wildcards, reg info)" "PERFLIB OK" env TITANIA_STRICT=1 ../titania perflib.exe
 run "rpcrt4 (UUIDs, kernel32/kernelbase GetProcAddress split)" "RPCRT4 OK" env TITANIA_STRICT=1 ../titania rpcrt4.exe
 par_group rpcndr
@@ -2375,6 +2375,7 @@ run "msi (Windows Installer: database API and SQL, packages, conditions, formatt
 run "msi names (RemoveRegistry and Registry rows whose key formats to nothing, to the key above or to one beside it delete nothing)" "MSI NAMES OK" sh -c 'P=$(mktemp -d) || exit 1; TITANIA_STRICT=1 TITANIA_PREFIX="$P" ../titania msi.exe names; r=$?; rm -rf "$P"; exit $r'
 run "msi patches (transforms: MsiDatabaseApplyTransform, TRANSFORMS; .msp: PATCH=, MsiApplyPatch, MsiApplyMultiplePatches, MsiRemovePatches, patch queries and registration, msiexec /p /update /uninstall)" "MSI PATCH OK" env TITANIA_STRICT=1 ../titania msi_patch.exe
 run "msi: the builtin msiexec runs elevated with TITANIA_UAC=1 (its custom actions)" "MSI MSIEXEC UAC OK" env TITANIA_STRICT=1 TITANIA_UAC=1 ../titania msi.exe msiexecuac
+run "msi: msiexec started from a sandbox (app container, restricting SID, Administrators disabled) gives a package no more rights (NTS-1)" "MSI SANDBOX OK" env TITANIA_STRICT=1 ../titania msi.exe sandbox
 par_group ""
 run "storage (structured storage: compound files v3/v4, IStorage/IStream, transactions, share modes, ILockBytes, damaged files; property sets; OLE persistence; monikers)" "STORAGE OK" env TITANIA_STRICT=1 ../titania storage.exe
 run "propsys (PSCreateMemoryPropertyStore, InitPropVariantFrom*, VariantCompare, PropVariantCompareEx, PSGetPropertyKeyFromName, PSStringFromPropertyKey, PropVariantTo*)" "PROPSYS OK" env TITANIA_STRICT=1 ../titania propsys.exe
@@ -5346,6 +5347,9 @@ run_serial "test_tools_data_1440 bin (SCRO-2: SHQueryRecycleBin and SHEmptyRecyc
 run "test_tools_data_1440 cmd (W19-177: exit codes and texts of del and rd as recorded, del /p asks)" "TOOLS DATA OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_tools_data_1440.exe cmd
 run "test_tools_data_1440 hive ports (REGSP-2: [-HKEY_USERS\\hive] by regedit deletes the subkeys and keeps root and values, as recorded; CONST-121)" "TOOLS DATA OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_tools_data_1440.exe hive ports
 run "test_tools_data_1440 roots (TDR-2: [-name] by regedit of the hives the user and the system live in, under each of their names, and of links to a hive deletes nothing)" "TOOLS DATA OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_tools_data_1440.exe roots
+run "test_nt_answers_1440 (what native calls of ntdll answer: the instrumentation callback of a 32-bit program, class 148, mitigation policies, names and OBJECT_ATTRIBUTES, a packet is there before the result is seen)" "NT ANSWERS OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_nt_answers_1440.exe
+run "test_nt_answers_1440 gap (HTB-8: no opener of a transaction object gets one whose name is gone)" "NT ANSWERS OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_nt_answers_1440.exe gap
+run "test_nt_answers_1440 steam (SY-8: GetProcessHandleCount of the Linux Steam client answers at once)" "NT ANSWERS OK" sh -c 'd=$(mktemp -d) || exit 1; mkdir -p "$d/.steam" "$d/pfx"; cp "$(command -v sleep)" "$d/steam"; "$d/steam" 30 & p=$!; trap "kill \$p 2>/dev/null; rm -rf \"\$d\"" EXIT; echo $p >"$d/.steam/steam.pid"; HOME=$d TITANIA_PREFIX=$d/pfx WAYLAND_DISPLAY=titania-none PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_nt_answers_1440.exe steam $p'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

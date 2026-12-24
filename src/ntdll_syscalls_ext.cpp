@@ -64,6 +64,7 @@
 #include <unordered_map>
 #include <vector>
 #include <new>
+#include "iocp_post.h"
 
 extern void tt_wl_idle_inhibit(bool on);
 extern void tt_portal_idle_inhibit(bool display, bool system);
@@ -1799,7 +1800,6 @@ ULONG tt_ea_size_for_path(const char *path, const struct stat &st)
 }
 
 extern void tt_ov_wake_if_needed(void *ovp);
-extern void tt_iocp_post(tt_object *o, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes);
 
 namespace {
 union FILE_SEG_ELEM_ { uint64_t Buffer; uint64_t Alignment; };
@@ -1906,15 +1906,16 @@ NTSTATUS nt_scatter_gather(HANDLE file_h, HANDLE event, void *apc, void *apc_ctx
     NTSTATUS done_st = (!is_write && total == 0 && len > 0) ? ST_END_OF_FILE : ST_OK;
     tt_object *port = (!apc && apc_ctx) ? __atomic_load_n(&f->port, __ATOMIC_ACQUIRE) : nullptr;
     ULONG_PTR port_key = port ? f->port_key : 0;
-    uint8_t pf = port ? __atomic_load_n(&f->port_flags, __ATOMIC_ACQUIRE) : 0;
+    if (port && (done_st != ST_OK || (__atomic_load_n(&f->port_flags, __ATOMIC_ACQUIRE) & 1u /* FILE_SKIP_COMPLETION_PORT_ON_SUCCESS */))) port = nullptr;
+    if (port) tt_iocp_announce(port);
     tt_ov_store(iosb, (DWORD)done_st, done_st == ST_OK ? (ULONG_PTR)total : 0);
     tt_ov_wake_if_needed(iosb);
     if (done_st == ST_OK) {
         if (ev) tt_event_set(ev.get());
         if (apc) {
             tt_nt_queue_apc(tt_current(), apc, apc_ctx, iosb);
-        } else if (port && !(pf & 1u /* FILE_SKIP_COMPLETION_PORT_ON_SUCCESS */)) {
-            tt_iocp_post(port, port_key, apc_ctx, (DWORD)done_st, (ULONG_PTR)total);
+        } else if (port) {
+            tt_iocp_post_announced(port, port_key, apc_ctx, (DWORD)done_st, (ULONG_PTR)total);
         }
     }
     return done_st;

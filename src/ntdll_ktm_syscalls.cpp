@@ -31,6 +31,7 @@
 #include "util/host_move.h"
 #include "util/random.h"
 #include "util/named_object.h"
+#include "iocp_post.h"
 #include <algorithm>
 #include <cstddef>
 #include <cstdio>
@@ -440,6 +441,7 @@ NTSTATUS publish_object(tt_object *o, int want_kind, const std::u16string &canon
     return ST_OK;
 }
 
+/* its handle is counted already (named_object.h): open_existing(..., true) or tt_object_handle_unpin */
 tt_object *lookup_named_object(const std::u16string &canon_name, int want_kind, NTSTATUS *err_out)
 {
     tt::U8 u8((const WCHAR *)canon_name.c_str(), (int)canon_name.size());
@@ -449,11 +451,11 @@ tt_object *lookup_named_object(const std::u16string &canon_name, int want_kind, 
         cn = tt_pns_translate(u8, &err);
         if (err) { *err_out = ST_OBJECT_PATH_NOT_FOUND; return nullptr; }
     }
-    tt_object *o = tt_named_lookup(cn ? cn : u8.c_str());
+    tt_object *o = tt_named_open(cn ? cn : u8.c_str());
     free(cn);
     if (!o) { *err_out = ST_OBJECT_NAME_NOT_FOUND; return nullptr; }
     if (o->type != TT_OBJ_CUSTOM || o->u.custom.kind != want_kind) {
-        tt_object_release(o);
+        tt_object_handle_unpin(o);
         *err_out = ST_OBJECT_TYPE_MISMATCH;
         return nullptr;
     }
@@ -850,6 +852,7 @@ void rm_deliver_notification(tt_object *rm_obj, const KtmNotification &n)
         NTSTATUS pst = 0;
         NTSTATUS comp_st = ST_OK;
         ULONG written = 0;
+        tt_iocp_announce(iocp_post_obj.get());   /* before the buffer changes */
         if (waiter.buf_len < total) {
             if (waiter.ret_len && tt_probe_write_aligned(waiter.ret_len, sizeof(ULONG), sizeof(ULONG), &pst))
                 memcpy(waiter.ret_len, &total, sizeof total);
@@ -869,7 +872,7 @@ void rm_deliver_notification(tt_object *rm_obj, const KtmNotification &n)
         } else {
             comp_st = pst ? pst : ST_ACCESS_VIOLATION;
         }
-        tt_iocp_post(iocp_post_obj.get(), iocp_key, (void *)waiter.ctx, (DWORD)comp_st, written);
+        tt_iocp_post_announced(iocp_post_obj.get(), iocp_key, (void *)waiter.ctx, (DWORD)comp_st, written);
     }
 }
 
@@ -1131,7 +1134,7 @@ static WINAPI NTSTATUS tt_NtOpenTransactionManager(HANDLE *tm_handle, DWORD desi
         if (!found) return lst;
     }
 
-    return open_existing(found, desired_access, oa_attrs, tm_handle);
+    return open_existing(found, desired_access, oa_attrs, tm_handle, !has_id && !has_lname);
 }
 
 static WINAPI NTSTATUS tt_NtQueryInformationTransactionManager(HANDLE tm_handle, ULONG info_class,
@@ -1521,12 +1524,12 @@ static WINAPI NTSTATUS tt_NtOpenResourceManager(HANDLE *rm_handle, DWORD desired
         if (!found) return lst;
         auto *r = (tt_ktm::rm_state *)found->u.custom.data;
         if (!r || !tt_ktm::guid_eq(r->tm_id, m->id)) {
-            tt_object_release(found);
+            tt_object_handle_unpin(found);
             return ST_OBJECT_NAME_NOT_FOUND;
         }
     }
 
-    return open_existing(found, desired_access, oa_attrs, rm_handle);
+    return open_existing(found, desired_access, oa_attrs, rm_handle, !has_id);
 }
 
 static WINAPI NTSTATUS tt_NtQueryInformationResourceManager(HANDLE rm_handle, ULONG info_class,
@@ -1813,13 +1816,13 @@ static WINAPI NTSTATUS tt_NtOpenTransaction(HANDLE *tx_handle, DWORD desired_acc
         if (tm_ref) {
             auto *t = (tt_ktm::tx_state *)found->u.custom.data;
             if (!t || (t->has_tm && !tt_ktm::guid_eq(t->tm_id, tm_ref->id))) {
-                tt_object_release(found);
+                tt_object_handle_unpin(found);
                 return ST_TRANSACTION_NOT_FOUND;
             }
         }
     }
 
-    return open_existing(found, desired_access, oa_attrs, tx_handle);
+    return open_existing(found, desired_access, oa_attrs, tx_handle, !has_uow);
 }
 
 static WINAPI NTSTATUS tt_NtQueryInformationTransaction(HANDLE tx_handle, ULONG info_class,
@@ -2135,12 +2138,12 @@ static WINAPI NTSTATUS tt_NtOpenEnlistment(HANDLE *en_handle, DWORD desired_acce
         if (!found) return lst;
         auto *e = (tt_ktm::enlist_state *)found->u.custom.data;
         if (!e || !tt_ktm::guid_eq(e->rm_id, r->id)) {
-            tt_object_release(found);
+            tt_object_handle_unpin(found);
             return ST_ENLISTMENT_NOT_FOUND;
         }
     }
 
-    return open_existing(found, desired_access, oa_attrs, en_handle);
+    return open_existing(found, desired_access, oa_attrs, en_handle, !has_id);
 }
 
 static WINAPI NTSTATUS tt_NtQueryInformationEnlistment(HANDLE en_handle, ULONG info_class,
@@ -2426,7 +2429,7 @@ static WINAPI NTSTATUS tt_NtOpenRegistryTransaction(HANDLE *tx_handle, DWORD des
     tt_object *found = lookup_named_object(canon_name, tt_ktm::KIND_REGTX, &lst);
     if (!found) return lst;
 
-    return open_existing(found, desired_access, oa_attrs, tx_handle);
+    return open_existing(found, desired_access, oa_attrs, tx_handle, true);
 }
 
 static WINAPI NTSTATUS tt_NtCommitRegistryTransaction(HANDLE tx_handle, ULONG flags)

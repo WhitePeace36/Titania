@@ -306,6 +306,7 @@ NTSTATUS object_name(const OA *oa, std::u16string &out, bool need_name, OA *oa_o
         }
     } else {
         if (!n || s[0] != '\\') return ST_OBJECT_PATH_SYNTAX_BAD;
+        if (n > 1 && s[1] == '\\') return ST_OBJECT_NAME_INVALID;   /* (recorded, sweep272) */
         size_t p = bno_prefix(s, n, ci, &dir);
         if (!p) {
             bool is_dir = false, trailing_dir = false;
@@ -951,6 +952,7 @@ static bool dir_refuses_all(int id)
 static NTSTATUS new_object_name(const OA *oa, ACCESS_MASK access, std::u16string &out, OA *oa_out)
 {
     if (!oa) return ST_SUCCESS;
+    if (tt_oa_misaligned(oa)) return (NTSTATUS)0x80000002;
     int parent = -1;
     if (NTSTATUS st = object_name(oa, out, false, oa_out, &parent)) return st;
     if (oa_out->SecurityDescriptor || (oa_out->Attributes & 0x10 /* OBJ_PERMANENT */) || (access & 0x01000000u)) return ST_SUCCESS;
@@ -1181,11 +1183,13 @@ static std::vector<ns_entry> dir_entries(int dir, const std::u16string *want = n
     return out;
 }
 
-static NTSTATUS probe_oa_open(const OA *oa, OA &oa_copy, std::u16string &name_out, bool &has_name)
+/* create: Windows looks neither at MaximumLength nor away from an odd address (sweep272; not recorded for the opens) */
+static NTSTATUS probe_oa_open(const OA *oa, OA &oa_copy, std::u16string &name_out, bool &has_name, bool create = false)
 {
     has_name = false;
     name_out.clear();
     if (!oa) return ST_INVALID_PARAMETER;
+    if (create && tt_oa_misaligned(oa)) return (NTSTATUS)0x80000002;
     NTSTATUS pst = 0;
     if (!obj_probe_read_range(oa, sizeof(OA), &pst)) return pst;
     memcpy(&oa_copy, oa, sizeof(OA));
@@ -1199,11 +1203,9 @@ static NTSTATUS probe_oa_open(const OA *oa, OA &oa_copy, std::u16string &name_ou
         has_name = true;
         if (us.Length > 0) {
             if (!obj_probe_read_range(us.Buffer, us.Length, &pst)) return pst;
-            if (us.Length > us.MaximumLength) return ST_OBJECT_NAME_INVALID;
+            if (!create && us.Length > us.MaximumLength) return ST_OBJECT_NAME_INVALID;
             name_out.resize(us.Length / 2);
             memcpy(name_out.data(), us.Buffer, us.Length);
-        } else if (us.Length > us.MaximumLength) {
-            return ST_OBJECT_NAME_INVALID;
         }
     }
     return ST_SUCCESS;
@@ -1425,7 +1427,7 @@ static NTSTATUS resolve_create_parent(const OA *oa, OA &oa_copy, int *parent_dir
     if (!oa) return ST_SUCCESS;
     std::u16string raw;
     bool has_name = false;
-    if (NTSTATUS st = probe_oa_open(oa, oa_copy, raw, has_name)) return st;
+    if (NTSTATUS st = probe_oa_open(oa, oa_copy, raw, has_name, true)) return st;
     int start_dir = DIR_ROOT;
     if (oa_copy.RootDirectory) {
         if (!has_name) return ST_OBJECT_NAME_INVALID;
@@ -1470,6 +1472,18 @@ static NTSTATUS resolve_create_parent(const OA *oa, OA &oa_copy, int *parent_dir
     return ST_SUCCESS;
 }
 
+/* The name of a new I/O completion port, wait completion packet or debug object, which have lists of their own: what every
+ * creation answers to a name that leads nowhere or that another type has (sweep264, sweep272; bug: a second object was made).
+ * oa: a copy of ours */
+NTSTATUS tt_nt_own_list_name(const void *oa)
+{
+    OA c = {}; int parent; std::u16string leaf; bool named;
+    if (NTSTATUS st = resolve_create_parent((const OA *)oa, c, &parent, leaf, named)) return st;
+    if (!named) return ST_SUCCESS;
+    for (const ns_entry &e : dir_entries(parent, &leaf)) if (u16_eq(e.name, leaf, (c.Attributes & OBJ_CASE_INSENSITIVE) != 0)) return ST_OBJECT_TYPE_MISMATCH;
+    return !c.SecurityDescriptor && !c.RootDirectory && !(c.Attributes & 0x10 /* OBJ_PERMANENT */) && dir_refuses_all(parent) ? ST_ACCESS_DENIED : ST_SUCCESS;
+}
+
 static NTSTATUS nt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK access, const OA *oa)
 {
     NTSTATUS pst = 0;
@@ -1483,7 +1497,7 @@ static NTSTATUS nt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK access, cons
             std::u16string raw;
             bool has_name = false;
             OA chk = {};
-            if (!probe_oa_open(oa, chk, raw, has_name) && has_name && raw == u"\\") {
+            if (!probe_oa_open(oa, chk, raw, has_name, true) && has_name && raw == u"\\") {
                 if (!(oa_copy.Attributes & OBJ_OPENIF)) return ST_OBJECT_NAME_COLLISION;
                 if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
                     return (NTSTATUS)0xC0000061;
@@ -1590,6 +1604,8 @@ static WINAPI NTSTATUS tt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK acces
     /* This call writes 0 before it looks at the name, on x64 too (sweep264 out.NtCreateDirectoryObject.*; a wrong Length and
      * bad Attributes keep *out) */
     const HANDLE zero = NULL;
+    OA chk; std::u16string raw; bool has_name = false;   /* a bad name or root before that: kept (sweep272) */
+    if ((st == ST_OBJECT_NAME_INVALID || st == ST_INVALID_HANDLE) && !probe_oa_open(oa, chk, raw, has_name, true) && has_name && tt_probe_write_range(out, sizeof zero, &bad)) memcpy(out, &zero, sizeof zero);
     if ((st == ST_OBJECT_NAME_COLLISION || st == ST_OBJECT_TYPE_MISMATCH || st == ST_OBJECT_PATH_NOT_FOUND || st == ST_OBJECT_PATH_SYNTAX_BAD ||
          st == ST_ACCESS_DENIED) && tt_probe_write_range(out, sizeof zero, &bad)) memcpy(out, &zero, sizeof zero);
     return tt_wow64_out(st, out, oa);
@@ -1639,7 +1655,7 @@ static NTSTATUS nt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, c
             std::u16string raw;
             bool has_name = false;
             OA chk = {};
-            if (!probe_oa_open(oa, chk, raw, has_name) && has_name && raw == u"\\")
+            if (!probe_oa_open(oa, chk, raw, has_name, true) && has_name && raw == u"\\")
                 return ST_OBJECT_TYPE_MISMATCH;
         }
         return st;
@@ -1779,12 +1795,11 @@ static WINAPI NTSTATUS tt_NtMakeTemporaryObject(HANDLE h)
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_NtOpenDirectoryObject(HANDLE *out, ACCESS_MASK access, const OA *oa)
+static NTSTATUS nt_NtOpenDirectoryObject(HANDLE *out, ACCESS_MASK access, const OA *oa)
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
-    HANDLE zero = NULL;
-    memcpy(out, &zero, sizeof zero);   /* Win11 26100 zeroes *out on entry */
+    if (TT_64) { HANDLE zero = NULL; memcpy(out, &zero, sizeof zero); }   /* Win11 26100 zeroes *out on entry; WoW64: tt_wow64_out */
     OA oa_copy = {};
     int dir = DIR_ROOT;
     bool reopen_root = false;
@@ -1819,6 +1834,7 @@ static WINAPI NTSTATUS tt_NtOpenDirectoryObject(HANDLE *out, ACCESS_MASK access,
     memcpy(out, &h, sizeof h);
     return ST_SUCCESS;
 }
+static WINAPI NTSTATUS tt_NtOpenDirectoryObject(HANDLE *out, ACCESS_MASK access, const OA *oa) { return tt_wow64_out(nt_NtOpenDirectoryObject(out, access, oa), out, oa); }
 
 static WINAPI NTSTATUS tt_NtQueryDirectoryObject(HANDLE dir_handle, void *buffer, ULONG length,
                                                  BOOLEAN single_entry, BOOLEAN restart_scan,
@@ -1957,12 +1973,11 @@ static WINAPI NTSTATUS tt_NtQueryDirectoryObject(HANDLE dir_handle, void *buffer
     return more ? ST_MORE_ENTRIES : ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_NtOpenSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, const OA *oa)
+static NTSTATUS nt_NtOpenSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, const OA *oa)
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
-    HANDLE zero = NULL;
-    memcpy(out, &zero, sizeof zero);   /* Win11 26100 zeroes *out on entry */
+    if (TT_64) { HANDLE zero = NULL; memcpy(out, &zero, sizeof zero); }   /* Win11 26100 zeroes *out on entry; WoW64: tt_wow64_out */
     OA oa_copy = {};
     std::u16string target;
     int dyn_link_id = -1;
@@ -1997,6 +2012,7 @@ static WINAPI NTSTATUS tt_NtOpenSymbolicLinkObject(HANDLE *out, ACCESS_MASK acce
     memcpy(out, &h, sizeof h);
     return ST_SUCCESS;
 }
+static WINAPI NTSTATUS tt_NtOpenSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, const OA *oa) { return tt_wow64_out(nt_NtOpenSymbolicLinkObject(out, access, oa), out, oa); }
 
 static WINAPI NTSTATUS tt_NtQuerySymbolicLinkObject(HANDLE link_handle, UNICODE_STRING *link_target, ULONG *ret_length)
 {
@@ -2120,21 +2136,15 @@ TRACED_WORK NTSTATUS nt_NtOpenEvent(HANDLE *out, ACCESS_MASK access, const OA *o
     KeepLastError keep;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
-#if !TT_64
-    if (!oa) { HANDLE zero = NULL; memcpy(out, &zero, sizeof zero); return ST_INVALID_PARAMETER; }
-#endif
     std::u16string n; OA oa_copy = {};
     NTSTATUS st = object_name(oa, n, true, &oa_copy);
     if (st) return st;
-#if !TT_64
-    { HANDLE zero = NULL; memcpy(out, &zero, sizeof zero); }
-#endif
     API(oe, "kernel32", OpenEventW, HANDLE (WINAPI *OpenEventW_t)(DWORD, BOOL, const WCHAR *));
     return opened(oe(access, (oa_copy.Attributes & OBJ_INHERIT) != 0, wname(n)), out, access);
 }
 static WINAPI NTSTATUS tt_NtOpenEvent(HANDLE *out, ACCESS_MASK access, const OA *oa)
 {
-    return TT_TRACED(nt_NtOpenEvent, TRACE_OBJ("NtOpenEvent", false), out, access, oa);
+    return tt_wow64_out(TT_TRACED(nt_NtOpenEvent, TRACE_OBJ("NtOpenEvent", false), out, access, oa), out, oa);
 }
 static WINAPI TT_NOSP NTSTATUS tt_NtSetEvent(HANDLE h, LONG *prev) { return tt_nt_event_op(h, 0, prev); }
 static WINAPI TT_NOSP NTSTATUS tt_NtResetEvent(HANDLE h, LONG *prev) { return tt_nt_event_op(h, 1, prev); }
@@ -2190,21 +2200,15 @@ TRACED_WORK NTSTATUS nt_NtOpenMutant(HANDLE *out, ACCESS_MASK access, const OA *
     KeepLastError keep;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
-#if !TT_64
-    if (!oa) { HANDLE zero = NULL; memcpy(out, &zero, sizeof zero); return ST_INVALID_PARAMETER; }
-#endif
     std::u16string n; OA oa_copy = {};
     NTSTATUS st = object_name(oa, n, true, &oa_copy);
     if (st) return st;
-#if !TT_64
-    { HANDLE zero = NULL; memcpy(out, &zero, sizeof zero); }
-#endif
     API(om, "kernel32", OpenMutexW, HANDLE (WINAPI *OpenMutexW_t)(DWORD, BOOL, const WCHAR *));
     return opened(om(access, (oa_copy.Attributes & OBJ_INHERIT) != 0, wname(n)), out, access);
 }
 static WINAPI NTSTATUS tt_NtOpenMutant(HANDLE *out, ACCESS_MASK access, const OA *oa)
 {
-    return TT_TRACED(nt_NtOpenMutant, TRACE_OBJ("NtOpenMutant", false), out, access, oa);
+    return tt_wow64_out(TT_TRACED(nt_NtOpenMutant, TRACE_OBJ("NtOpenMutant", false), out, access, oa), out, oa);
 }
 /* MUTANT_BASIC_INFORMATION.CurrentCount: 1 free, 0 owned once, -(n-1) owned n times */
 static void mutant_state(tt_object *o, LONG *count, bool *mine, bool *abandoned)
@@ -2287,21 +2291,15 @@ TRACED_WORK NTSTATUS nt_NtOpenSemaphore(HANDLE *out, ACCESS_MASK access, const O
     KeepLastError keep;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
-#if !TT_64
-    if (!oa) { HANDLE zero = NULL; memcpy(out, &zero, sizeof zero); return ST_INVALID_PARAMETER; }
-#endif
     std::u16string n; OA oa_copy = {};
     NTSTATUS st = object_name(oa, n, true, &oa_copy);
     if (st) return st;
-#if !TT_64
-    { HANDLE zero = NULL; memcpy(out, &zero, sizeof zero); }
-#endif
     API(os, "kernel32", OpenSemaphoreW, HANDLE (WINAPI *OpenSemaphoreW_t)(DWORD, BOOL, const WCHAR *));
     return opened(os(access, (oa_copy.Attributes & OBJ_INHERIT) != 0, wname(n)), out, access);
 }
 static WINAPI NTSTATUS tt_NtOpenSemaphore(HANDLE *out, ACCESS_MASK access, const OA *oa)
 {
-    return TT_TRACED(nt_NtOpenSemaphore, TRACE_OBJ("NtOpenSemaphore", false), out, access, oa);
+    return tt_wow64_out(TT_TRACED(nt_NtOpenSemaphore, TRACE_OBJ("NtOpenSemaphore", false), out, access, oa), out, oa);
 }
 static WINAPI TT_NOSP NTSTATUS tt_NtReleaseSemaphore(HANDLE h, LONG n, LONG *prev) { return tt_nt_release_semaphore(h, n, prev); }
 static WINAPI NTSTATUS tt_NtQuerySemaphore(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
@@ -2358,21 +2356,15 @@ TRACED_WORK NTSTATUS nt_NtOpenTimer(HANDLE *out, ACCESS_MASK access, const OA *o
     KeepLastError keep;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
-#if !TT_64
-    if (!oa) { HANDLE zero = NULL; memcpy(out, &zero, sizeof zero); return ST_INVALID_PARAMETER; }
-#endif
     std::u16string n; OA oa_copy = {};
     NTSTATUS st = object_name(oa, n, true, &oa_copy);
     if (st) return st;
-#if !TT_64
-    { HANDLE zero = NULL; memcpy(out, &zero, sizeof zero); }
-#endif
     API(ot, "kernel32", OpenWaitableTimerW, HANDLE (WINAPI *OpenWaitableTimerW_t)(DWORD, BOOL, const WCHAR *));
     return opened(ot(access, (oa_copy.Attributes & OBJ_INHERIT) != 0, wname(n)), out, access);
 }
 static WINAPI NTSTATUS tt_NtOpenTimer(HANDLE *out, ACCESS_MASK access, const OA *oa)
 {
-    return TT_TRACED(nt_NtOpenTimer, TRACE_OBJ("NtOpenTimer", false), out, access, oa);
+    return tt_wow64_out(TT_TRACED(nt_NtOpenTimer, TRACE_OBJ("NtOpenTimer", false), out, access, oa), out, oa);
 }
 static bool timer_signaled(tt_object *o) { extern void tt_timer_look(tt_object *o); tt_timer_look(o); /* (sync.cpp) */ tt_obj_lock(o); tt_shobj_lock(o); bool s = tt_tms(o)->signaled; tt_shobj_unlock(o); tt_obj_unlock(o); return s; }
 /* the APC routine has the PTIMERAPCROUTINE signature; period in ms */
@@ -2811,12 +2803,11 @@ NTSTATUS keyed_op(HANDLE h, const void *key, BOOLEAN alertable, const LONGLONG *
 } // namespace
 
 DWORD tt_keyed_rights(DWORD access) { return keyed_rights(access); }   /* DuplicateHandle (sync.cpp) */
-static WINAPI NTSTATUS tt_NtCreateKeyedEvent(HANDLE *out, ACCESS_MASK access, const OA *oa, ULONG flags)
+static NTSTATUS nt_NtCreateKeyedEvent(HANDLE *out, ACCESS_MASK access, const OA *oa, ULONG flags)
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
-    HANDLE zero = NULL;
-    memcpy(out, &zero, sizeof zero);   /* Win11 26100 zeroes *out on entry */
+    if (TT_64) { HANDLE zero = NULL; memcpy(out, &zero, sizeof zero); }   /* Win11 26100 zeroes *out on entry; WoW64: tt_wow64_out */
     if (flags) return (NTSTATUS)0xC00000F2;   /* STATUS_INVALID_PARAMETER_4 */
     std::u16string n; OA oa_copy = {};
     NTSTATUS st = new_object_name(oa, access, n, &oa_copy);
@@ -2879,12 +2870,12 @@ static WINAPI NTSTATUS tt_NtCreateKeyedEvent(HANDLE *out, ACCESS_MASK access, co
     memcpy(out, &h, sizeof h);
     return ST_SUCCESS;
 }
-static WINAPI NTSTATUS tt_NtOpenKeyedEvent(HANDLE *out, ACCESS_MASK access, const OA *oa)
+static WINAPI NTSTATUS tt_NtCreateKeyedEvent(HANDLE *out, ACCESS_MASK access, const OA *oa, ULONG flags) { return tt_wow64_out(nt_NtCreateKeyedEvent(out, access, oa, flags), out, oa); }
+static NTSTATUS nt_NtOpenKeyedEvent(HANDLE *out, ACCESS_MASK access, const OA *oa)
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
-    HANDLE zero = NULL;
-    memcpy(out, &zero, sizeof zero);   /* Win11 26100 zeroes *out on entry */
+    if (TT_64) { HANDLE zero = NULL; memcpy(out, &zero, sizeof zero); }   /* Win11 26100 zeroes *out on entry; WoW64: tt_wow64_out */
     std::u16string n; OA oa_copy = {};
     NTSTATUS st = object_name(oa, n, true, &oa_copy);
     if (st) return st;
@@ -2913,6 +2904,7 @@ static WINAPI NTSTATUS tt_NtOpenKeyedEvent(HANDLE *out, ACCESS_MASK access, cons
     memcpy(out, &h, sizeof h);
     return ST_SUCCESS;
 }
+static WINAPI NTSTATUS tt_NtOpenKeyedEvent(HANDLE *out, ACCESS_MASK access, const OA *oa) { return tt_wow64_out(nt_NtOpenKeyedEvent(out, access, oa), out, oa); }
 static __attribute__((noinline, cold)) void trace_direct_keyed_wait(NTSTATUS st, const void *ra, HANDLE h, const void *key, BOOLEAN alertable,
                                                                     const LONGLONG *timeout, bool)
 {

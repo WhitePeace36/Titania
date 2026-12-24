@@ -4,7 +4,7 @@
  * "syscall" or "int 0x2e" of the program's own (r10 = after it), KiUserExceptionDispatcher (the CONTEXT at rsp, the
  * EXCEPTION_RECORD at rsp + 0x4f0), KiUserApcDispatcher, a new thread's LdrInitializeThunk; never after NtContinue.
  * The TEB's InstrumentationCallback* fields are the callback's own. Bug: class 40 was STATUS_NOT_SUPPORTED (and in
- * Wine's WOW64 a success that never calls it). 32-bit: no WOW64 callback, STATUS_NOT_SUPPORTED. Also:
+ * Wine's WOW64 a success that never calls it). 32-bit: main in the #else part below. Also:
  * The trap flag: one EXCEPTION_SINGLE_STEP, callback or not. LdrInitializeThunk and KiUserApcDispatcher are on the
  * path without a callback too (inline hooks on them fire). Also: "instrcb.exe bench" (10M NtQueryPerformanceCounter
  * without and with a callback, APC and thread start costs), "instrcb.exe child <pid>". */
@@ -1283,16 +1283,25 @@ int main(int argc, char **argv)
     return 0;
 }
 #else
+/* as Windows calls it (q1440.cb32.callback.instrcb_1290.pointer.length_4): ecx = the address to go on at, eax = the result of the call */
+extern char callback32[];
+__attribute__((used)) volatile ULONG cb32_n, cb32_eax, cb32_ecx;
+__asm__(".globl _callback32\n_callback32:\n incl _cb32_n\n movl %eax, _cb32_eax\n movl %ecx, _cb32_ecx\n jmp *%ecx\n");
 int main(int argc, char **argv)
 {
     (void)argc; (void)argv;
     resolve();
     /* the first DWORD is the callback, whatever the length from 4 on, 0 takes it away (Windows 11 26100: q1440.cb32.*,
-     * q1440.cb40.*, x86). Windows calls it; Titania does not: an honest failure, not a success that never calls it */
-    void *cb = (void *)main;
+     * q1440.cb40.*, x86), and it is called from then on, first by the return of the call that set it */
+    void *cb = (void *)callback32; HMODULE in = NULL;
     ICB i = { 0, 0, cb };
     BYTE big[32]; memset(big, 0, sizeof big);
-    CHECK(sip(GetCurrentProcess(), 40, &cb, sizeof cb) == ST_NOT_SUPPORTED);
+    cb32_eax = 77;
+    NTSTATUS set = sip(GetCurrentProcess(), 40, &cb, sizeof cb); ULONG n = cb32_n, eax = cb32_eax, ecx = cb32_ecx;
+    CHECK(set == 0);
+    CHECK(n > 0 && eax == 0);
+    CHECK(sip(GetCurrentProcess(), 40, big, 4) == 0);
+    CHECK(GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (char *)(ULONG_PTR)ecx, &in) && in == GetModuleHandleA("ntdll"));
     CHECK(sip(GetCurrentProcess(), 40, &i, sizeof i) == 0);
     CHECK(sip(GetCurrentProcess(), 40, big, 8) == 0);
     CHECK(sip(GetCurrentProcess(), 40, big, 16) == 0);
