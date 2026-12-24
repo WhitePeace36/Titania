@@ -557,14 +557,19 @@ HRESULT WINAPI Bitmap::CopyFromMemory(const D2D1_RECT_U *dst, const void *data, 
     if (need > (uint64_t)SIZE_MAX || !tt_mem_readable(data, (size_t)need)) return E_INVALIDARG;
     FLock l(dev->factory);
     d3d::BOX box = { r.left, r.top, 0, r.right, r.bottom, 1 };
+    tt::AppCall ac;
     dev->submit();   /* after the recorded draws that read the old pixels */
     { OwnCtxLock cl(dev); d3d::update(dev->ctx, tex, &box, data, pitch); }
     return S_OK;
 }
 HRESULT Bitmap::copy_in(UINT x, UINT y, const d3d::BOX &box, void *src_tex)
 {
-    if (box.right > box.left && box.bottom > box.top) dev->submit();
-    if (box.right > box.left && box.bottom > box.top) { OwnCtxLock cl(dev); d3d::copy_region(dev->ctx, tex, x, y, src_tex, &box); }
+    if (box.right > box.left && box.bottom > box.top) {
+        tt::AppCall ac;
+        dev->submit();
+        OwnCtxLock cl(dev);
+        d3d::copy_region(dev->ctx, tex, x, y, src_tex, &box);
+    }
     return S_OK;
 }
 HRESULT WINAPI Bitmap::CopyFromBitmap(const D2D1_POINT_2U *dst, ID2D1Bitmap *bmp, const D2D1_RECT_U *src)
@@ -599,16 +604,15 @@ HRESULT WINAPI Bitmap::Map(UINT32 opts, D2D1_MAPPED_RECT *m)
         if (!opts || (opts & ~7u)) return E_INVALIDARG;
         if (opts & 4u /* D2D1_MAP_OPTIONS_DISCARD */) return E_INVALIDARG;   /* staging textures do not support DISCARD */
         d3d::TEX2D_DESC td;
-        d3d::tex_desc(tex, &td);
+        { tt::AppCall ac; d3d::tex_desc(tex, &td); }
         if ((opts & D2D1_MAP_OPTIONS_READ) && !(td.CPUAccessFlags & d3d::CPU_READ)) return E_INVALIDARG;
         if ((opts & D2D1_MAP_OPTIONS_WRITE) && !(td.CPUAccessFlags & d3d::CPU_WRITE)) return E_INVALIDARG;
         if (mapped) return D2DERR_WRONG_STATE;
         UINT d3d_map = (opts == (D2D1_MAP_OPTIONS_READ | D2D1_MAP_OPTIONS_WRITE)) ? 3u /* MAP_READ_WRITE */
                      : (opts == D2D1_MAP_OPTIONS_WRITE) ? (UINT)d3d::MAP_WRITE : (UINT)d3d::MAP_READ;
-        dev->submit();
         d3d::MAPPED mp;
         HRESULT hr;
-        { OwnCtxLock cl(dev); hr = d3d::map(dev->ctx, tex, d3d_map, &mp); }
+        { tt::AppCall ac; dev->submit(); OwnCtxLock cl(dev); hr = d3d::map(dev->ctx, tex, d3d_map, &mp); }
         if (FAILED(hr)) return hr;
         out.pitch = mp.RowPitch; out.bits = (BYTE *)mp.pData;
         mapped = true;
@@ -620,7 +624,7 @@ HRESULT WINAPI Bitmap::Unmap()
 {
     FLock l(dev->factory);
     if (!mapped) return D2DERR_WRONG_STATE;
-    { OwnCtxLock cl(dev); d3d::unmap(dev->ctx, tex); }
+    { tt::AppCall ac; OwnCtxLock cl(dev); d3d::unmap(dev->ctx, tex); }
     mapped = false;
     return S_OK;
 }
@@ -881,7 +885,7 @@ struct SvgGlyphStyle final : Com<SvgGlyphStyle, ID2D1SvgGlyphStyle> {
         {
             FLock l(factory);
             cur = fill;
-            if (cur) cur->AddRef();
+            if (cur) { tt::AppCall ac; cur->AddRef(); }
         }
         *b = cur;
     }
@@ -930,7 +934,7 @@ struct SvgGlyphStyle final : Com<SvgGlyphStyle, ID2D1SvgGlyphStyle> {
         std::vector<float> ds;
         {
             FLock l(factory);
-            if (write_b) { cur = stroke; if (cur) cur->AddRef(); }
+            if (write_b) { cur = stroke; if (cur) { tt::AppCall ac; cur->AddRef(); } }
             if (write_w) sw = stroke_width;
             if (write_d) ds = dashes;
             if (write_off) doff = dash_offset;

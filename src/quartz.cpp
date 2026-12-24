@@ -26,11 +26,14 @@
 #include "util/guid.h"
 #include "util/locked_copy.h"
 #include "util/sent_messages.h"
+#include "util/call_refs.h"
 #include "util/unwind_lock.h"
 #include <optional>
 #include <deque>
 #include <math.h>
 #include <new>
+
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 
 namespace ds {
 
@@ -1341,6 +1344,7 @@ public:
     HRESULT WINAPI Connect(IPin_ *out, IPin_ *in) override
     {
         if (!out || !in) return E_POINTER;
+        tt::CallRefs refs;
         IBaseFilter_ *f = nullptr;
         IEnumMediaTypes_ *em = nullptr;
         HRESULT res = VFW_E_CANNOT_CONNECT;
@@ -1358,30 +1362,31 @@ public:
             if (dhr == VFW_E_NOT_CONNECTED || dhr == VFW_E_NO_AUDIO_HARDWARE) { res = dhr; break; }
             HRESULT ehr = out->EnumMediaTypes(&em);
             if (ehr < 0) { res = ehr; break; }
+            if (em) refs.hold(em);
             /* try intermediate filters already in the graph (LIFO, multi-hop, cycle-free) before creating a splitter */
             std::vector<IBaseFilter_ *> used;
             collect_upstream(fo, used);
             if (connect_via_existing(out, in, fo, fi, used, 0, &res)) break;
             /* through Titania's real splitter/decoder first, then FilterMapper2 for custom types */
             if (add_new(create_ffmpeg_splitter, DSW("Splitter"), &f) >= 0) {
+                if (f) refs.hold(f);
                 if (connect_to_filter(out, f, nullptr) >= 0) {
                     std::vector<IPin_ *> outs = filter_pins(f, PINDIR_OUTPUT);
+                    for (auto *o : outs) refs.hold(o);
                     for (auto *o : outs)
                         if (o->Connect(in, nullptr) >= 0) { res = linked_hr(f); break; }
-                    release_all(outs);
+                    for (auto *o : outs) refs.undo(o);
                 }
                 if (res < 0) {
                     disconnect_all(f);
-                    remove_new(f);
-                    f = nullptr;
+                    RemoveFilter(f);
+                    if (f) { refs.undo(f); f = nullptr; }
                 }
             }
             if (res >= 0) break;
             for (auto &t : pin_types(out))
                 if (try_mapper_connect(out, in, t.first, t.second, &res)) break;
         } while (0);
-        if (em) em->Release();
-        if (f) f->Release();
         return res;
     }
     HRESULT WINAPI Render(IPin_ *out) override
@@ -1966,7 +1971,7 @@ public:
             want_ = State_Stopped;   /* also for a Run that came since cancel_run() */
             run_pending_ = false;
             if (!changing_here_locked(true)) run_gen_++;
-            if (!changing_elsewhere_locked() || now_100ns() >= deadline) break;
+            if (!changing_elsewhere_locked() || now_100ns() >= deadline || tt_process_only_exiter()) break;
             tt::cond_wait_answering(&async_cond_, &async_lock_);
         }
         if (!entry) return;
@@ -2009,7 +2014,7 @@ public:
     {
         const REFERENCE_TIME deadline = now_100ns() + 10000000;
         tt::ScopedLock al(async_lock_);
-        while (changing_elsewhere_locked(true) && now_100ns() < deadline) tt::cond_wait_answering(&async_cond_, &async_lock_);
+        while (changing_elsewhere_locked(true) && now_100ns() < deadline && !tt_process_only_exiter()) tt::cond_wait_answering(&async_cond_, &async_lock_);
         changers_.push_back({ pthread_self(), Changer::Change });
         entry.held(this);
     }
@@ -2548,11 +2553,17 @@ HRESULT MediaEvent::GetEvent(LONG *code, LONG_PTR *p1, LONG_PTR *p2, LONG ms)
     if (!code || !p1 || !p2) return null_arg_fault(1);
     Graph::Pin pin(g);
     pthread_mutex_lock(&g->ev_lock_);
-    REFERENCE_TIME deadline = now_100ns() + (REFERENCE_TIME)(DWORD)ms * 10000;
+    struct timespec ts = {};
+    if (ms != -1) {
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        uint64_t add_ns = (uint64_t)(DWORD)ms * 1000000ULL + (uint64_t)ts.tv_nsec;
+        ts.tv_sec += (time_t)(add_ns / 1000000000ULL);
+        ts.tv_nsec = (long)(add_ns % 1000000000ULL);
+    }
     while (g->events_.empty()) {
-        REFERENCE_TIME n = now_100ns();
-        if (ms != -1 && n >= deadline) break;
-        tt::cond_wait_answering(&g->ev_cond_, &g->ev_lock_, ms == -1 ? 10 : (DWORD)std::min<REFERENCE_TIME>((deadline - n) / 10000 + 1, 10));
+        if (ms == 0) break;
+        if (ms == -1) pthread_cond_wait(&g->ev_cond_, &g->ev_lock_);
+        else if (pthread_cond_clockwait(&g->ev_cond_, &g->ev_lock_, CLOCK_MONOTONIC, &ts) == ETIMEDOUT) break;
     }
     if (g->events_.empty()) {
         w32.ResetEvent(g->ev_handle_);   /* Windows: also when signalled without a queued event (notification off) */
@@ -2574,7 +2585,7 @@ HRESULT MediaEvent::WaitForCompletion(LONG ms, LONG *code)
     Graph::Pin pin(g);
     {
         tt::CallLock l(&g->lock_);
-        if (g->state_ != State_Running) return VFW_E_WRONG_STATE;
+        if (g->state_ != State_Running || g->is_run_pending()) return VFW_E_WRONG_STATE;
     }
     pthread_mutex_lock(&g->ev_lock_);
     bool nonotify0 = (g->notify_flags_ & AM_MEDIAEVENT_NONOTIFY) != 0;
@@ -2582,12 +2593,18 @@ HRESULT MediaEvent::WaitForCompletion(LONG ms, LONG *code)
         pthread_mutex_unlock(&g->ev_lock_);
         return VFW_E_WRONG_STATE;
     }
-    REFERENCE_TIME deadline = now_100ns() + (REFERENCE_TIME)(DWORD)ms * 10000;
+    struct timespec ts = {};
+    if (ms != -1) {
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        uint64_t add_ns = (uint64_t)(DWORD)ms * 1000000ULL + (uint64_t)ts.tv_nsec;
+        ts.tv_sec += (time_t)(add_ns / 1000000000ULL);
+        ts.tv_nsec = (long)(add_ns % 1000000000ULL);
+    }
     while (!g->completion_) {
         if (__atomic_load_n(&g->state_, __ATOMIC_ACQUIRE) != State_Running) break;
-        REFERENCE_TIME n = now_100ns();
-        if (ms != -1 && n >= deadline) break;
-        tt::cond_wait_answering(&g->ev_cond_, &g->ev_lock_, ms == -1 ? 10 : (DWORD)std::min<REFERENCE_TIME>((deadline - n) / 10000 + 1, 10));
+        if (ms == 0) break;
+        if (ms == -1) pthread_cond_wait(&g->ev_cond_, &g->ev_lock_);
+        else if (pthread_cond_clockwait(&g->ev_cond_, &g->ev_lock_, CLOCK_MONOTONIC, &ts) == ETIMEDOUT) break;
     }
     LONG c = g->completion_;
     bool nonotify = g->notify_flags_ & AM_MEDIAEVENT_NONOTIFY;

@@ -11658,3 +11658,14 @@ src/user32_msg.cpp            ^test_sec8_tokens_1440 objects\b
 src/advapi32_ext.cpp          ^test_sec8_tokens_1440 tokens\b
 src/kernelbase_p3_ext.cpp     ^test_sec8_tokens_1440 tokens\b
 tests/test_sec8_tokens_1440.c ^test_sec8_tokens_1440\b
+
+# test_media_sync_1440: WAS-3, PLY-2, PLY-1, DL-7, TE-1, ME-4
+src/mfsinks.cpp                ^test_media_sync_1440\b
+src/mfsource.cpp               ^test_media_sync_1440\b
+src/mfreader.cpp               ^test_media_sync_1440\b
+src/mftransform.cpp            ^test_media_sync_1440\b
+src/quartz.cpp                 ^test_media_sync_1440\b
+src/dshow_base.cpp             ^test_media_sync_1440\b
+src/d2d1.cpp                   ^test_media_sync_1440\b
+src/wmvcore.cpp                ^test_media_sync_1440\b
+tests/test_media_sync_1440.c   ^test_media_sync_1440\b

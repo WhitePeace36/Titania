@@ -19,6 +19,8 @@
 #include <new>
 #include <unordered_map>
 
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
+
 namespace ds {
 
 namespace {
@@ -206,8 +208,9 @@ void thread_join(HANDLE h)
 {
     if (!h) return;
     /* the thread itself dropped the last reference: it ends after returning */
-    if (!w32.GetThreadId || w32.GetThreadId(h) != w32.GetCurrentThreadId())
-        while (w32.WaitForSingleObject(h, 10) == 0x102 /* WAIT_TIMEOUT */) tt::answer_sent_messages();   /* it delivers to the program */
+    if (!tt_process_only_exiter() && (!w32.GetThreadId || w32.GetThreadId(h) != w32.GetCurrentThreadId()))
+        while (w32.WaitForSingleObject(h, 10) == 0x102 /* WAIT_TIMEOUT */ && !tt_process_only_exiter())
+            tt::answer_sent_messages();   /* it delivers to the program */
     w32.CloseHandle(h);
 }
 void cond_wait_ms(pthread_cond_t *cond, pthread_mutex_t *lock, DWORD ms)
@@ -1152,7 +1155,9 @@ HRESULT InputPin::ReceiveConnection(IPin_ *connector, const AM_MEDIA_TYPE *mt)
         else if (filter_->state_ != State_Stopped) hr = VFW_E_NOT_STOPPED;
         else {
             PIN_DIRECTION d;
-            if (connector->QueryDirection(&d) >= 0 && d != PINDIR_OUTPUT) hr = VFW_E_INVALID_DIRECTION;
+            HRESULT dhr;
+            { tt::AppCall app; dhr = connector->QueryDirection(&d); }
+            if (dhr >= 0 && d != PINDIR_OUTPUT) hr = VFW_E_INVALID_DIRECTION;
             else {
                 HRESULT chk = check_type(mt);
                 if (chk != S_OK) hr = chk < 0 ? chk : VFW_E_TYPE_NOT_ACCEPTED;
@@ -1292,7 +1297,7 @@ HRESULT BaseFilter::Stop()
     if (state_ == State_Stopped) return S_OK;
     /* inactive pins: blocked GetBuffer calls fail, streaming threads end */
     for (BasePin *p : pins_) {
-        if (p->dir_ == PINDIR_OUTPUT && ((OutputPin *)p)->alloc_) ((OutputPin *)p)->alloc_->Decommit();
+        if (p->dir_ == PINDIR_OUTPUT && ((OutputPin *)p)->alloc_) { tt::AppCall app; ((OutputPin *)p)->alloc_->Decommit(); }
     }
     HRESULT hr = on_stop();
     state_ = State_Stopped;
@@ -1306,13 +1311,13 @@ HRESULT BaseFilter::Pause()
     bool from_stop = state_ == State_Stopped;
     if (from_stop)
         for (BasePin *p : pins_) {
-            if (p->dir_ == PINDIR_OUTPUT && ((OutputPin *)p)->alloc_) ((OutputPin *)p)->alloc_->Commit();
+            if (p->dir_ == PINDIR_OUTPUT && ((OutputPin *)p)->alloc_) { tt::AppCall app; ((OutputPin *)p)->alloc_->Commit(); }
         }
     HRESULT hr = on_pause();
     if (hr < 0) {   /* the state stays as it was (strmbase: only a successful transition changes it) */
         if (from_stop)
             for (BasePin *p : pins_) {
-                if (p->dir_ == PINDIR_OUTPUT && ((OutputPin *)p)->alloc_) ((OutputPin *)p)->alloc_->Decommit();
+                if (p->dir_ == PINDIR_OUTPUT && ((OutputPin *)p)->alloc_) { tt::AppCall app; ((OutputPin *)p)->alloc_->Decommit(); }
             }
         return hr;
     }
@@ -1628,7 +1633,7 @@ void Renderer::wait_render()
 {
     abort_render();
     cond_broadcast();
-    while (rendering_) cond_wait_answering();   /* (CBaseRenderer::WaitForReceiveToComplete) */
+    while (rendering_ && !tt_process_only_exiter()) cond_wait_answering();   /* (CBaseRenderer::WaitForReceiveToComplete) */
 }
 HRESULT Renderer::on_stop()
 {
@@ -1796,6 +1801,7 @@ void Renderer::deliver_eos()
     bool later;
     {
         tt_unwind_entry u(&lock_, [](void *m) { tt_mutex_unlock_unwind((pthread_mutex_t *)m); });   /* the program's clock */
+        tt::AppCall app;
         due = eos_due_time();
         later = clock_ && due > 0 && due > stream_now();
     }

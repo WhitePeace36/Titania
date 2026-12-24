@@ -3234,10 +3234,12 @@ class SyncReader final : public tt::Com<SyncReader, IWMSyncReader2_> {
     {
         tt::UnwindLock l(core_.lock);
         if (core_.is_open()) return E_UNEXPECTED_;
-        char *u = path ? tt_mf_unix_url(path) : nullptr;
-        HRESULT hr = core_.open(u, stm, true);
-        free(u);
-        return hr;
+        std::string url_s;
+        if (path) {
+            if (char *u = tt_mf_unix_url(path)) { url_s = u; free(u); }
+        }
+        tt::AppCall app;
+        return core_.open(path ? url_s.c_str() : nullptr, stm, true);
     }
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -3277,6 +3279,7 @@ public:
         tt::UnwindLock l(core_.lock);
         if (!core_.is_open()) return NS_E_INVALID_REQUEST;
         if ((LONGLONG)start < 0) return E_INVALIDARG;
+        tt::AppCall app;
         return core_.seek((LONGLONG)start, duration);
     }
     HRESULT WINAPI SetRangeByFrameEx(WORD stream, QWORD frame, LONGLONG frames, QWORD *start) override
@@ -3291,7 +3294,8 @@ public:
         if (frame - 1 > (QWORD)((INT64_MAX - s->start_ts) / s->frame_dur)) return E_INVALIDARG;
         if (frames > INT64_MAX / s->frame_dur) frames = 0;   /* to the end */
         LONGLONG t = s->start_ts + (LONGLONG)(frame - 1) * s->frame_dur;
-        HRESULT hr = core_.seek(t, frames * s->frame_dur);
+        HRESULT hr;
+        { tt::AppCall app; hr = core_.seek(t, frames * s->frame_dur); }
         if (hr >= 0 && start) *start = (QWORD)t;
         return hr;
     }
@@ -3325,6 +3329,7 @@ public:
             if (t1 < t0) return E_INVALIDARG;
             dur = t1 - t0;
         }
+        tt::AppCall app;
         return core_.seek(t0, dur);
     }
     HRESULT WINAPI GetNextSample(WORD stream, INSSBuffer_ **sample, QWORD *time, QWORD *duration, DWORD *flags, DWORD *output, WORD *stream_out) override
@@ -3348,7 +3353,8 @@ public:
                 if (want->selection == WMT_OFF) return NS_E_INVALID_REQUEST;
                 if (stream_out) *stream_out = stream;
             }
-            HRESULT hr = core_.read(want, &r);
+            HRESULT hr;
+            { tt::AppCall app; hr = core_.read(want, &r); }
             if (hr < 0) return hr;
             core_.alloc_locked = true;
             f = WmCore::out_fmt(*r.s);

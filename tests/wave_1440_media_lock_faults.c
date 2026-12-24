@@ -86,11 +86,15 @@ static HWND g_hwnd;
 static HANDLE g_sending;
 static volatile LONG g_send, g_answered;
 static void (*g_on_message)(void);   /* what the window procedure does, once */
+static DWORD g_send_timeout;
 static void send_once(void)
 {
     if (!InterlockedExchange(&g_send, 0)) return;
     SetEvent(g_sending);
-    if (SendMessageW(g_hwnd, WM_APP, 0, 0) == 77) InterlockedIncrement(&g_answered);
+    if (g_send_timeout) {
+        DWORD_PTR res = 0;
+        if (SendMessageTimeoutW(g_hwnd, WM_APP, 0, 0, SMTO_NORMAL, g_send_timeout, &res) && res == 77) InterlockedIncrement(&g_answered);
+    } else if (SendMessageW(g_hwnd, WM_APP, 0, 0) == 77) InterlockedIncrement(&g_answered);
 }
 static LRESULT CALLBACK answer_proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
@@ -135,6 +139,20 @@ static BOOL answered(HRESULT (*op)(void *), void *oparg, HRESULT (*wait)(void *)
     return ok;
 }
 #define ANSWERED(op, oarg, wait, warg) do { HRESULT hr_; answered(op, oarg, wait, warg, #wait, &hr_); } while (0)
+/* Waits that do NOT answer sent messages on Windows 11 (run16 sweep170/sweep171, RUN16-ANSWERS.md N: sent=0) */
+static BOOL not_answered(HRESULT (*op)(void *), void *oparg, HRESULT (*wait)(void *), void *warg, const char *what, HRESULT *hr)
+{
+    static Answer a;
+    a = (Answer){ op, oparg, wait, warg, E_FAIL, FALSE, FALSE };
+    g_send_timeout = 150;
+    BOOL ok = other_thread(answer_wait, &a, hr);
+    g_send_timeout = 0;
+    CHECK(a.sent, "%s: the program's object was not called", what);
+    CHECK(ok, "%s hangs while the program's object sends a message to that thread", what);
+    if (ok) CHECK(a.op_back && g_answered == 0, "%s: the other thread is %sback, %ld answers (want 0)", what, a.op_back ? "" : "not ", g_answered);
+    return ok;
+}
+#define NOT_ANSWERED(op, oarg, wait, warg) do { HRESULT hr_; not_answered(op, oarg, wait, warg, #wait, &hr_); } while (0)
 
 /* No lock stays behind after an exception. STRICTER is Titania's own promise, not a recorded answer: Windows
  * 10.0.26100 (run7 sweep122, sweep123) keeps its lock in these calls and the second thread hangs. The same holds for
@@ -687,9 +705,10 @@ static void part_event_window(void)
     CoCreateInstance(&CLSID_FilterGraph, NULL, CLSCTX_INPROC_SERVER, &IID_IMediaControl, (void **)&mc);
     IMediaControl_QueryInterface(mc, &IID_IMediaEvent, (void **)&ev);
     IMediaControl_QueryInterface(mc, &IID_IMediaEventSink, (void **)&sink);
-    if (answered(send_then_abort, sink, get_event, ev, "GetEvent(INFINITE)", &hr)) CHECK(hr == S_OK, "GetEvent %#lx", hr);
+    /* Windows 11 (sweep171 q1440.wait.IMediaEvent_{GetEvent,WaitForCompletion}.900, RUN16-ANSWERS.md N): sent=0 */
+    if (not_answered(send_then_abort, sink, get_event, ev, "GetEvent(INFINITE)", &hr)) CHECK(hr == S_OK, "GetEvent %#lx", hr);
     IMediaControl_Run(mc);
-    if (answered(send_then_abort, sink, wait_complete, ev, "WaitForCompletion(INFINITE)", &hr)) CHECK(hr == S_OK, "WaitForCompletion %#lx", hr);
+    if (not_answered(send_then_abort, sink, wait_complete, ev, "WaitForCompletion(INFINITE)", &hr)) CHECK(hr == S_OK, "WaitForCompletion %#lx", hr);
     IMediaControl_Stop(mc);
     IMediaEventSink_Release(sink);
     IMediaEvent_Release(ev);
@@ -1788,7 +1807,8 @@ static void part_source_window(void)
     MFCreateEventQueue(&src.q);
     hr = MFCreateSourceReaderFromMediaSource(&src.s, NULL, &r);
     CHECK(hr == S_OK && r, "MFCreateSourceReaderFromMediaSource %#lx", hr);
-    if (r) ANSWERED(read_one, r, read_one, r);
+    /* Windows 11 (sweep170 q1440.wait.IMFSourceReader_ReadSample.slow_stream, RUN16-ANSWERS.md N): sent=0 */
+    if (r) NOT_ANSWERED(read_one, r, read_one, r);
 }
 
 /* a byte stream handler of the program, whose work ends on another thread */
@@ -1871,8 +1891,11 @@ static void part_resolver_window(void)
     HRESULT hr;
     MFCreateMFByteStreamOnStream(&st.s, &bs);
     CHECK((hr = MFRegisterLocalByteStreamHandler(L".tt1440", L"video/tt1440", &g_activate)) == S_OK, "MFRegisterLocalByteStreamHandler %#lx", hr);
+    /* Windows 11 (sweep170 q1440.wait.IMFSourceResolver_CreateObjectFromByteStream.slow_stream, RUN16-ANSWERS.md N): sent=0 */
+    g_send_timeout = 150;
     CHECK(other_thread(resolve_on_window, bs, &hr), "the resolver hangs while the program's handler sends a message to that thread");
-    CHECK(g_answered == 1, "%ld answers", g_answered);
+    g_send_timeout = 0;
+    CHECK(g_answered == 0, "%ld answers (want 0)", g_answered);
 }
 
 /* ---- the sample grabber sink ---- */
@@ -1965,7 +1988,8 @@ static void part_grabber_sink_window(void)
     void *arg[2] = { ss, make_sample(64) };
     CHECK(IMFClockStateSink_OnClockStart(clk, 0, 0) == S_OK, "OnClockStart");
     g_grab.send = TRUE;
-    ANSWERED(process_sample, arg, sink_shutdown, sink);
+    /* Windows 11 (sweep170 q1440.wait.IMFMediaSink_Shutdown.sample_grabber_slow_OnShutdown, RUN16-ANSWERS.md N): sent=0 */
+    NOT_ANSWERED(process_sample, arg, sink_shutdown, sink);
     g_grab.send = FALSE;
 }
 /* a sink's event asks the program's callback for its work queue */
@@ -2106,9 +2130,10 @@ static void part_file_sink_window(void)
         IMFMediaSink *sink = make_mp3_sink(&st[i], &bs, &ss);
         static void *arg[2];
         arg[0] = ss; arg[1] = make_sample(64);
-        if (i == 0) ANSWERED(process_sample, arg, sink_shutdown, sink);
-        else if (i == 1) ANSWERED(process_sample, arg, process_sample, arg);
-        else ANSWERED(process_sample, arg, begin_finalize, sink);
+        /* Windows 11 (sweep171 q1440.wait.IMFMediaSink_Shutdown.*.while_the_stream_writes, IMFSinkWriter_{WriteSample,Finalize}): sent=0 */
+        if (i == 0) NOT_ANSWERED(process_sample, arg, sink_shutdown, sink);
+        else if (i == 1) NOT_ANSWERED(process_sample, arg, process_sample, arg);
+        else NOT_ANSWERED(process_sample, arg, begin_finalize, sink);
     }
 }
 
