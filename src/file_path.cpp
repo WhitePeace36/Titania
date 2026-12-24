@@ -117,9 +117,14 @@ DWORD tt_ads_resolve_unix_ex(const char *wpath, char *sbo_buf, size_t sbo_cap, c
 
     const char *last_sep = nullptr;
     const char *comp_start = p;
+    const char *colon = nullptr;   /* the first one behind the drive: hardly a path has one, and without it nothing below looks for streams */
     size_t seg_u16 = 0;
     for (const char *q = p; *q; q++) {
         unsigned char c = (unsigned char)*q;
+        if ((c | 0x20u) - 'a' < 26u || c - (unsigned)'0' < 10u) {   /* nearly all of them */
+            if (++seg_u16 > 255 && ext) return 123 /* ERROR_INVALID_NAME */;
+            continue;
+        }
         if (c < 0x20u || c == '<' || c == '>' || c == '"' || c == '|' || c == '?' || c == '*')
             return 123 /* ERROR_INVALID_NAME */;
         if (verbatim_q && !is_unix_ns && c == '/')
@@ -139,6 +144,7 @@ DWORD tt_ads_resolve_unix_ex(const char *wpath, char *sbo_buf, size_t sbo_cap, c
             comp_start = q + 1;
             seg_u16 = 0;
         } else if (c == ':') {
+            if (!colon) colon = q;
             seg_u16 = 0;   /* NTFS ADS: filename and stream name each have a 255-WCHAR limit */
         } else if (c < 0x80u || c >= 0xC0u) {
             seg_u16 += (c >= 0xF0u) ? 2 : 1;
@@ -152,7 +158,7 @@ DWORD tt_ads_resolve_unix_ex(const char *wpath, char *sbo_buf, size_t sbo_cap, c
             return 123 /* ERROR_INVALID_NAME */;
     }
     const char *tail = last_sep ? last_sep + 1 : p;
-    for (const char *q = p; q < tail; q++) {
+    for (const char *q = colon ? colon : tail; q < tail; q++) {
         if (*q == ':') {
             if (is_z_drive) {
                 /* Allow existing host Linux directory components containing ':' under Z:
@@ -170,7 +176,7 @@ DWORD tt_ads_resolve_unix_ex(const char *wpath, char *sbo_buf, size_t sbo_cap, c
         }
     }
 
-    const char *c1 = strchr(tail, ':');
+    const char *c1 = colon ? strchr(tail, ':') : nullptr;
     if (!c1 || (is_z_drive && c1 == tail + 1 && isalpha((unsigned char)tail[0]) && !c1[1])) {
         if (out_unix) {
             *out_unix = tt_win_to_unix_ex(wpath, sbo_buf, sbo_cap, out_st, out_state);
@@ -2202,12 +2208,6 @@ bool tt_dir_case_exact(int dfd)
     int fl = 0;
     return ioctl(dfd, FS_IOC_GETFLAGS, &fl) || !(fl & 0x40000000);   /* FS_CASEFOLD_FL; no flags support: no casefold */
 }
-/* the unix path inside the prefix, or NULL: "<prefix>" + rest, rest starting with '/' */
-static const char *in_prefix(const char *u)
-{
-    size_t l = tt_prefix ? strlen(tt_prefix) : 0;
-    while (l > 1 && tt_prefix[l - 1] == '/') l--;
-    return l && !strncmp(u, tt_prefix, l) && u[l] == '/' ? u + l : NULL;
 /* Folders that could be opened for a listing and compare names exactly, by what lstat says of them, so that a search for one full
  * name in them need not open them each time. A chmod, a new ACL and chattr +F give a folder another change time (so does each entry
  * that comes or goes: it is opened again, once). Hashes only: a full table forgets. */
@@ -2226,6 +2226,12 @@ static void exact_dir_keep(const struct stat &before, int dfd)
     const uint64_t key = exact_dir_key(before);
     if (time(nullptr) - before.st_ctim.tv_sec >= 2 && !fstat(dfd, &st) && exact_dir_key(st) == key) __atomic_store_n(&exact_dirs[key % 256], key, __ATOMIC_RELAXED);
 }
+/* the unix path inside the prefix, or NULL: "<prefix>" + rest, rest starting with '/' */
+static const char *in_prefix(const char *u)
+{
+    size_t l = tt_prefix ? strlen(tt_prefix) : 0;
+    while (l > 1 && tt_prefix[l - 1] == '/') l--;
+    return l && !strncmp(u, tt_prefix, l) && u[l] == '/' ? u + l : NULL;
 }
 /* a drive root as tt_win_to_unix maps it: Z:\ is "/", C:\ "<prefix>/drive_c", D:\ .. Y:\ "<prefix>/dosdevices/d:".
  * Windows never reports a root as a reparse point (Wine prefixes link dosdevices/x:, Lutris may link drive_c) and
@@ -2737,12 +2743,6 @@ static bool is_drive_root_dir(const char *dp)
     if (!strncmp(r, "dosdevices/", 11) && r[11] && r[12] == ':' && (!r[13] || (r[13] == '/' && !r[14]))) return true;
     return false;
 }
-static tt_object *find_open(const char *wpat)
-{
-    auto slash = [](char c) { return c == '\\' || c == '/'; };
-    if (slash(wpat[0]) && slash(wpat[1]) && (wpat[2] == '.' || wpat[2] == '?') && slash(wpat[3]) &&
-        !strncasecmp(wpat + 4, "pipe", 4) && slash(wpat[8])) {
-        std::string mask = win32_find_mask(wpat + 9);
 /* A literal name pat in the folder ud: the entry itself by its case-insensitively resolved path, one stat instead of reading the whole
  * directory (a game probing files in a folder of thousands). false: links (a case alias is left out of listings), a redirected
  * path, a name whose case differs beyond ASCII take the scan. found: the name on disk, empty: there is none */
@@ -2763,6 +2763,12 @@ static bool find_literal(const char *wpat, const char *ud, const std::string &pa
     free(full);
     return ok;
 }
+static tt_object *find_open(const char *wpat)
+{
+    auto slash = [](char c) { return c == '\\' || c == '/'; };
+    if (slash(wpat[0]) && slash(wpat[1]) && (wpat[2] == '.' || wpat[2] == '?') && slash(wpat[3]) &&
+        !strncasecmp(wpat + 4, "pipe", 4) && slash(wpat[8])) {
+        std::string mask = win32_find_mask(wpat + 9);
         find_pipe_state st;
         struct pctx { const char *mask; std::vector<find_pipe_item> *out; };
         pctx pc = { mask.c_str(), &st.items };
@@ -2865,13 +2871,13 @@ static bool find_literal(const char *wpat, const char *ud, const std::string &pa
         settled = find_literal(wpat, ud, pat, found);
         if (settled) { closedir(d); l->dir = nullptr; }
     }
+    if (!found.empty()) l->names.push_back(std::move(found));   /* none: ERROR_FILE_NOT_FOUND */
     if (l->dir && !is_drive_root_dir(ud)) for (const char *dot : { ".", ".." }) if (find_match_dos(ud, o->u.find.pattern, dot)) l->names.push_back(dot);
     return o;
 }
 /* nothing matched: a pattern no Windows name can match (':', '|', a control character: "cc:foo") is ERROR_INVALID_NAME */
 static DWORD find_none_error(const tt_object *o)
 {
-    if (!found.empty()) l->names.push_back(std::move(found));   /* none: ERROR_FILE_NOT_FOUND */
     for (const char *p = o->u.find.pattern; p && *p; p++)
         if (*p == ':' || *p == '|' || (unsigned char)*p < 0x20) return 123 /* ERROR_INVALID_NAME */;
     return ERROR_FILE_NOT_FOUND;

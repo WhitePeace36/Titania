@@ -4689,6 +4689,14 @@ if bwrap --dev-bind / / true 2>/dev/null; then
     run "test_nt_files_1440 full (FileAllocationInformation on a full disk: STATUS_DISK_FULL)" "NT FILES 1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh -c 'd=$(mktemp -d) || exit 1; bwrap --dev-bind / / --size 1048576 --tmpfs "$d" ../titania test_nt_files_1440.exe full "Z:$d"; r=$?; rmdir "$d"; exit $r'
 else skip "test_nt_files_1440 full" "bwrap is missing or cannot make a namespace here"; fi
 run "test_crt_answers_1440 (both C runtimes as recorded on Windows 11: fflush(NULL) on a full disk, Ctrl+C as SIGINT, strcoll in the code page of the locale, _fcvt, _gcvt, printf with fesetround, _atodbl, the digits strtod and scanf read, scanf %ls)" "TEST_CRT_ANSWERS_1440 OK" env TITANIA_STRICT=1 ../titania test_crt_answers_1440.exe
+run "utf16 (src/util/utf16.h: UTF-16 and UTF-8 eight ASCII characters at a time, the same as one at a time for every length, start, room and place of another character, nothing read behind the end)" "UTF16 OK" ./utf16
+run "test_name_calls_1440 cost (GetFileAttributesW, GetModuleHandleW and LoadLibraryW: instructions for each character of a name counted)" "NAME CALLS cost OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 python3 -I ../../tests/step_count.py ../titania test_name_calls_1440.exe cost
+run "test_name_calls_1440 names (files and modules with other letters than ASCII at each place of the name, any case)" "NAME CALLS names OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_name_calls_1440.exe names
+run "test_name_calls_1440 find (FindFirstFile of one full name does not open its folder each time; right after each change of the folder and its rights)" "NAME CALLS FIND OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh -c '
+    d=$(mktemp -d /tmp/ttnames.XXXXXX) && mkdir "$d/dir" "$d/shut" && printf abc >"$d/dir/Some File.dat" && : >"$d/shut/in it" && : >"$d/file" || exit 1
+    (i=0; while [ ! -e "$d/go" ] && [ $i -lt 1500 ]; do sleep 0.01; i=$((i + 1)); done; chmod 300 "$d/shut"; : >"$d/went") &
+    out=$(python3 -I ../../tests/dir_opens.py "$d/dir" ../titania test_name_calls_1440.exe find "Z:$d" | tr -d "\r"); : >"$d/go"; wait; chmod 700 "$d/shut"; rm -rf "$d"
+    echo "$out"; n=${out#OPENS }; n=${n%%[!0-9]*}; case $out in *"NAME CALLS find OK"*"RC 0"*) [ "$n" -lt 20 ] && echo NAME CALLS FIND OK ;; esac'   # (8; was 67)
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
