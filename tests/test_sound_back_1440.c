@@ -93,7 +93,7 @@ static void close_stream(Stream *s)
     if (s->ac) IAudioClient_Release(s->ac);
     if (s->ev) CloseHandle(s->ev);
 }
-static UINT64 position(Stream *s) { UINT64 p = 0; IAudioClock_GetPosition(s->clk, &p, NULL); return p; }
+static UINT64 position(Stream *s) { UINT64 p = 0; HRESULT hr = IAudioClock_GetPosition(s->clk, &p, NULL); CHECK(hr == S_OK, "GetPosition: %#lx", hr); return p; }
 
 /* what a game's sound thread does, for ms or until *stop reaches want; the position never goes back; the first error */
 static HRESULT play(Stream *s, DWORD ms, volatile LONG *stop, LONG want)
@@ -109,8 +109,10 @@ static HRESULT play(Stream *s, DWORD ms, volatile LONG *stop, LONG want)
             hr = IAudioRenderClient_GetBuffer(s->rc, s->size - pad, &p);
             if (!hr) hr = IAudioRenderClient_ReleaseBuffer(s->rc, s->size - pad, AUDCLNT_BUFFERFLAGS_SILENT);
         }
+        /* (the stream may be lost between any two of these calls: that is an error of the call, not a position of 0) */
+        UINT64 now = 0;
+        if (!hr) hr = IAudioClock_GetPosition(s->clk, &now, NULL);
         if (hr || w) return hr ? hr : E_FAIL;
-        UINT64 now = position(s);
         CHECK(now >= last, "the position goes back");
         last = now;
     }
