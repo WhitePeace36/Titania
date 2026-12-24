@@ -9163,6 +9163,25 @@ public:
         pthread_mutex_unlock(&mu_);
         return ok;
     }
+    /* nm(i, j)(k)... = *val, in the variable's array itself: the element takes the value and *val gets the old one, for the caller to
+     * clear without the lock. False: nothing done (no such element, or somebody reads the array: change a copy of it). */
+    bool put_element(const std::u16string &nm, const std::vector<std::vector<LONG>> &idxs, VARIANT *val, bool declared)
+    {
+        auto at = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void **)>("oleaut32", "SafeArrayPtrOfIndex");
+        pthread_mutex_lock(&mu_);
+        const int i = find_prop_locked(nm, is_vbs());
+        Prop *p = i >= 0 ? &props_[(size_t)i] : nullptr;
+        VARIANT *cell = at && p && !p->readonly && p->val && p->val.use_count() == 1 ? &p->val->v : nullptr;
+        for (const auto &idx : idxs) {
+            void *next = nullptr;
+            if (cell && cell->vt == (VT_ARRAY | VT_VARIANT) && script_sa_is_variant(cell->parray, (UINT)idx.size()) &&
+                at(cell->parray, const_cast<LONG *>(idx.data()), &next) < 0) next = nullptr;
+            cell = static_cast<VARIANT *>(next);
+        }
+        if (cell) { std::swap(*cell, *val); p->gen = ++write_seq_; if (declared) p->is_declared = true; }
+        pthread_mutex_unlock(&mu_);
+        return cell != nullptr;
+    }
     void set_member_flags(const std::u16string &nm, bool dont_delete, bool readonly)
     {
         pthread_mutex_lock(&mu_);
@@ -10602,10 +10621,7 @@ struct VbsHostRefs {
         }
         if (owner) {
             if (is_arr_elem) {
-                VARIANT av; tt_VariantInit(&av);
-                bool ok_a = owner->ptr->get_member(base, &av) && (av.vt & VT_ARRAY);
-                tt_VariantClear(&av);
-                if (!ok_a) return;
+                if (!owner->ptr->array_box(base)) return;
                 std::vector<LONG> idxs;
                 std::u16string inner = script_trim(expr.substr(lp + 1, expr.size() - lp - 2));
                 if (!inner.empty() && inner.find('(') == std::u16string::npos) {
@@ -10682,6 +10698,10 @@ struct VbsHostRefs {
         for (Ref &r : refs) {
             if (r.is_elem) {
                 if (!r.name.empty() && !r.elem_idxs.empty()) {
+                    VARIANT mine; tt_VariantInit(&mine); tt_VariantCopy(&mine, &args[r.arg]);
+                    const bool done = r.owner->ptr->put_element(r.name, { r.elem_idxs }, &mine, false);
+                    tt_VariantClear(&mine);
+                    if (done) continue;
                     VARIANT arrv; tt_VariantInit(&arrv);
                     if (r.owner->ptr->get_member(r.name, &arrv) && (arrv.vt & VT_ARRAY) &&
                         script_sa_is_variant(arrv.parray, (UINT)r.elem_idxs.size())) {
@@ -10706,9 +10726,9 @@ struct VbsHostRefs {
                     /* Fixed-size array passed ByRef and Erased inside callee: clear elements while keeping bounds */
                     VARIANT cur_v; tt_VariantInit(&cur_v);
                     if (r.owner->ptr->get_member(r.name, &cur_v) && (cur_v.vt & VT_ARRAY) &&
-                        cur_v.parray && tt_mem_readable(cur_v.parray, sizeof(SAFEARRAY)) && cur_v.parray->cDims <= 8) {
+                        cur_v.parray && tt_mem_readable(cur_v.parray, sizeof(SAFEARRAY)) && cur_v.parray->cDims <= SCRIPT_DIMS_MAX) {
                         auto sac = lookup_fn<SAFEARRAY *(WINAPI *)(VARTYPE, UINT, SAFEARRAYBOUND *)>("oleaut32", "SafeArrayCreate");
-                        SAFEARRAYBOUND bnds[8] = {};
+                        SAFEARRAYBOUND bnds[SCRIPT_DIMS_MAX] = {};
                         USHORT nd = cur_v.parray->cDims;
                         for (USHORT d = 0; d < nd; d++) bnds[d] = cur_v.parray->rgsabound[nd - 1 - d];
                         SAFEARRAY *sa = sac ? sac(VT_VARIANT, nd, bnds) : nullptr;
@@ -19765,14 +19785,17 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                             ev.parray = nullptr;
                         } else {
                             auto sac = lookup_fn<SAFEARRAY *(WINAPI *)(VARTYPE, UINT, SAFEARRAYBOUND *)>("oleaut32", "SafeArrayCreate");
-                            if (sac && m.arr_dims.size() <= 8) {
-                                SAFEARRAYBOUND bnds[8] = {};
+                            if (sac && m.arr_dims.size() <= SCRIPT_DIMS_MAX) {
+                                SAFEARRAYBOUND bnds[SCRIPT_DIMS_MAX] = {};
+                                uint64_t elems = 1;
                                 for (size_t di = 0; di < m.arr_dims.size(); di++) {
                                     bnds[di].lLbound = 0;
                                     bnds[di].cElements = (ULONG)(m.arr_dims[di] + 1);
+                                    elems = std::min<uint64_t>(elems * bnds[di].cElements, SCRIPT_ELEMS_MAX + 1);
                                 }
-                                SAFEARRAY *sa = sac(VT_VARIANT, (UINT)m.arr_dims.size(), bnds);
+                                SAFEARRAY *sa = elems > SCRIPT_ELEMS_MAX ? nullptr : sac(VT_VARIANT, (UINT)m.arr_dims.size(), bnds);
                                 if (sa) { ev.vt = VT_ARRAY | VT_VARIANT; ev.parray = sa; }
+                                else if (HRESULT ehr = script_out_of_memory(st); FAILED(ehr)) { inst->Release(); return ehr; }
                             }
                         }
                     }
@@ -20248,7 +20271,8 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             }
             if (!handled_local && scope && callee_is_ident) {
                 VARIANT fn; tt_VariantInit(&fn);
-                bool got = scope->get_member(callee, &fn);
+                const VarBox arr = vbs ? scope->array_box(callee) : VarBox();   /* (bug: a copy of the array for each element read) */
+                bool got = arr || scope->get_member(callee, &fn);
                 if (!got && !vbs && st) {
                     if (!ctx_item.empty()) {
                         std::vector<VARIANT> ha = hrefs.pass(args);
@@ -20264,13 +20288,14 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                 }
                 if (got) {
                     handled_local = true;
-                    if (vbs && (fn.vt & VT_ARRAY)) {
+                    if (vbs && ((arr ? arr->v : fn).vt & VT_ARRAY)) {
+                        const VARIANT &av = arr ? arr->v : fn;
                         std::vector<LONG> idxs(args.size());
                         for (size_t i = 0; i < args.size(); i++) {
                             double d = 0.0; script_to_number(args[i], &d, true);
                             idxs[i] = script_double_to_long(d);
                         }
-                        HRESULT shr = script_sa_get_var(fn.parray, fn.vt, idxs, want_res ? out : nullptr);
+                        HRESULT shr = script_sa_get_var(av.parray, av.vt, idxs, want_res ? out : nullptr);
                         if (FAILED(shr))
                             hr = script_raise_error(st, (HRESULT)0x800A0009u /* MAKE_VBSERROR(9) */,
                                                     u"Microsoft VBScript runtime error", true,
@@ -20310,18 +20335,25 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             }
             if (!handled_local && !host_found && scope) {
                 VARIANT fn; tt_VariantInit(&fn);
-                HRESULT fhr = script_eval_expr(scope, st, callee, &fn, depth + 1);
+                VarBox arr;   /* of the script, in a procedure */
+                if (vbs && st && callee_is_ident && ctx_item.empty()) {
+                    ComBox<ScriptDispatchObj> gs;
+                    pthread_mutex_lock(&st->mu); gs = st->global_scope.lock(); pthread_mutex_unlock(&st->mu);
+                    if (gs && gs->ptr != scope) arr = gs->ptr->array_box(callee);
+                }
+                HRESULT fhr = arr ? S_OK : script_eval_expr(scope, st, callee, &fn, depth + 1);
                 if (FAILED(fhr)) {
                     hr = (!vbs && callee_is_ident && fhr == (HRESULT)0x800A1391u) ? (HRESULT)0x800A138Fu : fhr;
                 } else {
-                    if (vbs && (fn.vt & VT_ARRAY)) {
+                    if (vbs && ((arr ? arr->v : fn).vt & VT_ARRAY)) {
+                        const VARIANT &av = arr ? arr->v : fn;
                         /* VBScript SafeArray indexing: arr(i) */
                         std::vector<LONG> idxs(args.size());
                         for (size_t i = 0; i < args.size(); i++) {
                             double d = 0.0; script_to_number(args[i], &d, true);
                             idxs[i] = script_double_to_long(d);
                         }
-                        HRESULT shr = script_sa_get_var(fn.parray, fn.vt, idxs, want_res ? out : nullptr);
+                        HRESULT shr = script_sa_get_var(av.parray, av.vt, idxs, want_res ? out : nullptr);
                         if (FAILED(shr))
                             hr = script_raise_error(st, (HRESULT)0x800A0009u /* MAKE_VBSERROR(9) */,
                                                     u"Microsoft VBScript runtime error", true,
@@ -21173,7 +21205,7 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                         VARIANT dv; tt_VariantInit(&dv);
                         if (script_parse_number(script_trim(bp), &dv, true)) {
                             double ub = 0.0; script_to_number(dv, &ub, true);
-                            if (ub >= -1.0 && ub <= 100000.0) adims.push_back((LONG)ub);
+                            if (ub >= -1.0 && ub < 2147483647.0) adims.push_back((LONG)ub);
                         }
                         tt_VariantClear(&dv);
                     }
@@ -22113,9 +22145,9 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                         if (FAILED(ehr)) return ehr;
                     } else {
                         VARIANT new_v; tt_VariantInit(&new_v);
-                        if (owner->dim_arr_kind(vn) == 2 && av.parray && tt_mem_readable(av.parray, sizeof(SAFEARRAY)) && av.parray->cDims <= 8) {
+                        if (owner->dim_arr_kind(vn) == 2 && av.parray && tt_mem_readable(av.parray, sizeof(SAFEARRAY)) && av.parray->cDims <= SCRIPT_DIMS_MAX) {
                             auto sac = lookup_fn<SAFEARRAY *(WINAPI *)(VARTYPE, UINT, SAFEARRAYBOUND *)>("oleaut32", "SafeArrayCreate");
-                            SAFEARRAYBOUND bnds[8] = {};
+                            SAFEARRAYBOUND bnds[SCRIPT_DIMS_MAX] = {};
                             USHORT nd = av.parray->cDims;
                             for (USHORT d = 0; d < nd; d++) bnds[d] = av.parray->rgsabound[nd - 1 - d];
                             SAFEARRAY *sa = sac ? sac(VT_VARIANT, nd, bnds) : nullptr;
@@ -22196,10 +22228,10 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                         std::vector<std::u16string> dims;
                         script_split_top(bstr, ',', dims, true);
                         auto sac = lookup_fn<SAFEARRAY *(WINAPI *)(VARTYPE, UINT, SAFEARRAYBOUND *)>("oleaut32", "SafeArrayCreate");
-                        if (sac && !dims.empty() && dims.size() <= 8) {
-                            SAFEARRAYBOUND bnds[8] = {};
+                        if (sac && !dims.empty() && dims.size() <= SCRIPT_DIMS_MAX) {
+                            SAFEARRAYBOUND bnds[SCRIPT_DIMS_MAX] = {};
                             bool ok = true;
-                            uint64_t total_elems = 1;
+                            uint64_t elems = 1;
                             for (size_t di = 0; di < dims.size(); di++) {
                                 VARIANT dv; tt_VariantInit(&dv);
                                 uint64_t eseq = st ? __atomic_load_n(&st->err_seq, __ATOMIC_ACQUIRE) : 0;
@@ -22216,7 +22248,7 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                                     if (FAILED(ehr)) return ehr;
                                     decl_err = true; ok = false; break;
                                 }
-                                if (ub < -1.0 || ub > 100000.0) {
+                                if (ub < -1.0 || ub >= 2147483647.0) {
                                     HRESULT ehr = script_raise_error(st, (HRESULT)0x800A0009u /* MAKE_VBSERROR(9) */,
                                                                      u"Microsoft VBScript runtime error", true,
                                                                      u"Subscript out of range", true);
@@ -22224,11 +22256,11 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                                     decl_err = true; ok = false; break;
                                 }
                                 uint64_t cnt = (uint64_t)((LONG)ub + 1);
-                                if (cnt > 0 && total_elems > 1000000ULL / cnt) { ok = false; break; }
-                                total_elems *= cnt;
                                 bnds[di].lLbound = 0;
                                 bnds[di].cElements = (ULONG)cnt;
+                                elems = std::min<uint64_t>(elems * cnt, SCRIPT_ELEMS_MAX + 1);
                             }
+                            bool no_room = elems > SCRIPT_ELEMS_MAX;
                             if (!decl_err && is_redim && is_preserve && !vn.empty() && redim_owner->dim_arr_kind(vn) == 2) {
                                 HRESULT ehr = script_raise_error(st, (HRESULT)0x800A000Au /* MAKE_VBSERROR(10) */,
                                                                  u"Microsoft VBScript runtime error", true,
@@ -22236,9 +22268,9 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                                 if (FAILED(ehr)) return ehr;
                                 decl_err = true; ok = false;
                             }
-                            if (ok && !decl_err && is_preserve && !vn.empty() &&
+                            if (ok && !decl_err && is_preserve && !vn.empty() && !no_room &&
                                 redim_owner->grow_array(vn, bnds, dims.size(), redim_owner == scope)) continue;
-                            if (ok && !decl_err && is_preserve && !vn.empty()) {
+                            if (ok && !decl_err && is_preserve && !vn.empty() && !no_room) {
                                 VARIANT oldv; tt_VariantInit(&oldv);
                                 if (redim_owner->get_member(vn, &oldv) && (oldv.vt & VT_ARRAY) && oldv.parray) {
                                     SAFEARRAY *osa = oldv.parray;
@@ -22260,14 +22292,19 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                                             vv = oldv;
                                             tt_VariantInit(&oldv);
                                             ok = false; /* vv already populated */
-                                        }
+                                        } else no_room = true;
                                     }
                                 }
                                 tt_VariantClear(&oldv);
                             }
                             if (ok && !decl_err) {
-                                SAFEARRAY *sa = sac(VT_VARIANT, (UINT)dims.size(), bnds);
+                                SAFEARRAY *sa = no_room ? nullptr : sac(VT_VARIANT, (UINT)dims.size(), bnds);
                                 if (sa) { vv.vt = VT_ARRAY | VT_VARIANT; vv.parray = sa; }
+                                else {   /* the variable stays as it is */
+                                    HRESULT ehr = script_out_of_memory(st);
+                                    if (FAILED(ehr)) return ehr;
+                                    decl_err = true;
+                                }
                             }
                         }
                     } else {
@@ -22633,6 +22670,7 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                                     if (gs && gs->ptr != scope && gs->ptr->has_own_member(cur_t)) arr_owner = gs->ptr;
                                 }
                             }
+                            if (arr_owner->put_element(cur_t, levels, &vv, true)) { tt_VariantClear(&vv); continue; }
                             VARIANT arrv; tt_VariantInit(&arrv);
                             bool ok_chain = arr_owner->get_member(cur_t, &arrv) && (arrv.vt & VT_ARRAY);
                             auto sapoi = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void **)>("oleaut32", "SafeArrayPtrOfIndex");
@@ -22737,6 +22775,15 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                                     if (gs && gs->ptr != scope && gs->ptr->has_own_member(prop_e)) arr_owner = gs->ptr;
                                 }
                             }
+                            std::vector<LONG> idxs(iargs.size());
+                            if (!idxs.empty() && arr_owner->array_box(prop_e)) {
+                                for (size_t k = 0; k < iargs.size(); k++) { double d = 0.0; script_to_number(iargs[k], &d, true); idxs[k] = script_double_to_long(d); }
+                                if (arr_owner->put_element(prop_e, { idxs }, &vv, true)) {
+                                    for (auto &x : iargs) tt_VariantClear(&x);
+                                    tt_VariantClear(&vv);
+                                    continue;
+                                }
+                            }
                             VARIANT arrv; tt_VariantInit(&arrv);
                             bool got_arrv = arr_owner->get_member(prop_e, &arrv);
                             if (got_arrv && (arrv.vt & VT_ARRAY)) {
@@ -22746,8 +22793,6 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                                                             u"Subscript out of range", true);
                                 } else {
                                     auto sape = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *)>("oleaut32", "SafeArrayPutElement");
-                                    std::vector<LONG> idxs(iargs.size());
-                                    for (size_t k = 0; k < iargs.size(); k++) { double d = 0.0; script_to_number(iargs[k], &d, true); idxs[k] = script_double_to_long(d); }
                                     if (sape) {
                                         VARIANT c; tt_VariantInit(&c); tt_VariantCopy(&c, &vv);
                                         HRESULT shr = sape(arrv.parray, idxs.data(), &c);
