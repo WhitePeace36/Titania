@@ -168,6 +168,8 @@ process and its children always see each other.
   (`map_low`: the lowest gap that fits, out of a tree of what is believed to be free there; what turns out to be taken is
   cut out when it is met, `PROCMAP_QUERY` tells how far it goes; the EXE's image range kept free) and above only when
   that is full: code that keeps pointers in 31 bits (mio's named-pipe completion keys) breaks on 0xF2xxxxxx addresses.
+- **A 32-bit program that has used up its address space** gets errors and goes on: `src/host_reserve.cpp` keeps 16 MB of address
+  space from which a failed host `operator new` is served; new reservations of the program fail with 8 until it is whole again.
 - **Address space of 64-bit programs** (`kernel32_vm.cpp`, `tt_address_space_init`): Windows places memory
   bottom-up, so data of a 64-bit program lies low (below 4 GiB, or from a random start at 1-2 TB when the
   executable is linked `/HIGHENTROPYVA`); only `MEM_TOP_DOWN` memory and relocated images lie at the top.

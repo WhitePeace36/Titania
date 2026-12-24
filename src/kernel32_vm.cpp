@@ -7424,6 +7424,7 @@ void tt_address_space_init(const char *exe, char **argv)
         if (mmap((void *)s.base, s.span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0) == (void *)s.base)
             s.reserved = true;
     }
+    { extern void tt_host_reserve_init(void); tt_host_reserve_init(); }   /* host_reserve.cpp */
     if (laa) { user_limit = 0xFFFEFFFFu; return; }
     /* mappings now start right below 0x7FFF0000: keep the 64 KiB of KUSER_SHARED_DATA (0x7FFE0000: one page of
      * data, the rest reserved, as on Windows) for tt_kuser_init. Bug while writing this: the first malloc arena
