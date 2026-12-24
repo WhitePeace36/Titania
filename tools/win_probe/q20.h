@@ -1,4 +1,5 @@
 /* q20.h - what the oracles from sweep305 on share: the text of a row, NT calls, privileges, services that work for a group, small PE files. */
+#pragma once
 #include "q1440.h"
 #include <sddl.h>
 static char o_[5600];

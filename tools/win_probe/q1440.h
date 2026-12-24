@@ -12,6 +12,7 @@
  *   <exe>                    all groups, 85 s in total (win-probe.yml stops an oracle after 90 s)
  *   <exe> run SECONDS [TXT]  the groups whose name contains TXT, with another total
  */
+#pragma once
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
 #endif
