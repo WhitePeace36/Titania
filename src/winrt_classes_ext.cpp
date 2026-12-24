@@ -22524,7 +22524,7 @@ static WINAPI HRESULT tt_appx_CreateCanonicalPriFile(const WCHAR *packageRoot, c
         'm','r','m','_','p','r','i','2', 0,0, 1,0, 32,0,0,0,
         0,0,0,0, 0,0,0,0, 'm','r','m','_','p','r','i','2'
     };
-    const DWORD err = tt_save_file((const WCHAR *)out_path.c_str(), kPriHdr, sizeof(kPriHdr), 0);
+    const DWORD err = tt_save_file((const WCHAR *)out_path.c_str(), kPriHdr, sizeof(kPriHdr), 0, true);
     return err ? tt_winrt_ext::hr_from_win32_ext(err) : S_OK;
 }
 

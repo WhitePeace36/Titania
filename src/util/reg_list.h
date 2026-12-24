@@ -25,8 +25,8 @@ LONG tt_reg_delete_listable(HANDLE key, const char16_t *sub, DWORD sam, bool *so
 /* RegDeleteTree for Titania's own callers, in the view of sam (KEY_WOW64_*KEY). RegDeleteTree on HKEY_CLASSES_ROOT empties the
  * user's and the machine's key, as on Windows; this takes the user's when there is one, else the machine's, and leaves the
  * other whole: who removes one registration calls this, and once. It never empties the key of the handle: a name
- * without a component, or with a NUL (a counted name, cut), is ERROR_INVALID_PARAMETER. The root of a hive refuses whole; below_hive
- * (not for HKEY_CLASSES_ROOT): its subkeys go, it stays with its values, as RegDeleteTree does it (q1440.root.reg_import_minus_key.*) */
+ * without a component, or with a NUL (a counted name, cut), is ERROR_INVALID_PARAMETER. The root of a hive refuses whole; below_hive:
+ * of one that was loaded from a file the subkeys go, it stays with its values, as RegDeleteTree does it (q1440.root.reg_import_minus_key.*) */
 LONG tt_reg_delete_tree(HANDLE key, std::u16string_view sub, DWORD sam = 0, bool below_hive = false);
 /* of an open key: 1 volatile, 2 a link; *user_flags, which may be null: its Wow64 flags */
 uint32_t tt_reg_key_flags(HANDLE key, uint32_t *user_flags);

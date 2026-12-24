@@ -591,6 +591,11 @@ static inline void set_file_win_err(DWORD err) { set_file_err(err, win32_to_file
  * which then sets the ones it names; ARCHIVE is set by both */
 static constexpr DWORD NEW_CONTENTS_REFUSED = ~0u;
 static bool parse_dosattrib_val(const char *v, ssize_t n, DWORD *out);
+static void store_attrs(int fd, DWORD a)
+{
+    char v[20];
+    fsetxattr(fd, "user.DOSATTRIB", v, (size_t)snprintf(v, sizeof v, "0x%x", (unsigned)a), 0);
+}
 static DWORD attrs_of_new_contents(int fd, bool create, DWORD flags)
 {
     char v[32];
@@ -599,6 +604,20 @@ static DWORD attrs_of_new_contents(int fd, bool create, DWORD flags)
     if (create && (old & 6 /* HIDDEN | SYSTEM */ & ~flags)) return NEW_CONTENTS_REFUSED;
     const DWORD now = old | FILE_ATTRIBUTE_ARCHIVE | (create ? flags & 0x106 /* HIDDEN | SYSTEM | TEMPORARY */ : 0);
     return now != old ? now : 0;
+}
+/* what CREATE_ALWAYS with FILE_ATTRIBUTE_NORMAL does to a file besides emptying it, for savers that empty nothing first (tt_save_file). h is the open
+ * file; *attrs 0: may it get new contents (0 or the Win32 error), and the attributes to store afterwards; else: they are stored */
+DWORD tt_file_anew(HANDLE h, DWORD *attrs)
+{
+    extern bool tt_vm_file_is_mapped(dev_t dev, ino_t ino);
+    tt::Ref o = tt::handle(h, TT_OBJ_FILE);
+    struct stat st;
+    if (!o || fstat(o->u.file.fd, &st) || !S_ISREG(st.st_mode)) return 0;
+    if (*attrs) { store_attrs(o->u.file.fd, *attrs); return 0; }
+    const DWORD a = attrs_of_new_contents(o->u.file.fd, true, FILE_ATTRIBUTE_NORMAL);
+    if (a == NEW_CONTENTS_REFUSED) return ERROR_ACCESS_DENIED;
+    *attrs = a;
+    return st.st_size && tt_vm_file_is_mapped(st.st_dev, st.st_ino) ? 1224 /* ERROR_USER_MAPPED_FILE */ : 0;
 }
 /* refused (ERROR_PRIVILEGE_NOT_HELD for the creator's SACL): 1: a file that exists is opened, none is made; 2: that is
  * refused too, after the errors of its name (sweep190, q1440.exists.CreateFileW.*)
@@ -1225,10 +1244,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         o->u.file.delete_on_close = false;
         tt_handle_close_if(h, o); set_file_win_err(e); return INVALID_HANDLE_VALUE;
     }
-    if (dos) {   /* (before the mode: user.* attributes need write permission) */
-        char v[20];
-        fsetxattr(fd, "user.DOSATTRIB", v, (size_t)snprintf(v, sizeof v, "0x%x", (unsigned)dos), 0);
-    }
+    if (dos) store_attrs(fd, dos);   /* (before the mode: user.* attributes need write permission) */
     if (existed && disp == CREATE_ALWAYS && (flags & FILE_ATTRIBUTE_READONLY)) fchmod(fd, 0444);
     tt_set_last_error(existed && (disp == CREATE_ALWAYS || disp == OPEN_ALWAYS) ? ERROR_ALREADY_EXISTS : 0);
     return h;

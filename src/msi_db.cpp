@@ -13,7 +13,7 @@
 #include "util/guest_probe.h"
 #include "util/random.h"
 #include "util/str_conv.h"
-#include "util/xattr_copy.h"
+#include "util/save_beside.h"
 #include <algorithm>
 #include <tuple>
 #include <fcntl.h>
@@ -734,7 +734,7 @@ int replace_file(const std::string &dest, HANDLE &h, cfb::VecBacking &img)
     struct stat st;
     bool old = !lstat(dest.c_str(), &st);
     /* a link, a file with more names or of another owner stays what it is */
-    if (old ? !S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_uid != geteuid() : errno != ENOENT) return 0;
+    if (old ? !tt_save_beside_may(st) : errno != ENOENT) return 0;
     uint64_t r;
     char name[32];
     if (!tt_getrandom_full(&r, sizeof r)) return 0;
@@ -748,7 +748,7 @@ int replace_file(const std::string &dest, HANDLE &h, cfb::VecBacking &img)
     int fd = to ? to->u.file.fd : -1, e = 0;
     fremovexattr(fd, "user.DOSATTRIB");   /* of a file whose name begins with a dot (CreateFileW) */
     /* the group, the attributes and the descriptor are there before the bytes. Not possible: in place */
-    if (made && old && (!from || !tt_copy_xattrs(from->u.file.fd, fd) || fchown(fd, (uid_t)-1, st.st_gid) || fchmod(fd, st.st_mode & 07777))) {
+    if (made && old && (!from || !tt_save_beside_like(fd, from->u.file.fd, st))) {
         unlink(tmp.c_str());
         unhold_file(n);
         return 0;

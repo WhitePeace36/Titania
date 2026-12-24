@@ -11070,3 +11070,7 @@ src/p2_web_ext.cpp                     ^test_tools_data_1440 hive\b
 tests/tools_data.sh                    ^test_tools_data_1440 bin\b
 tests/test_tools_data_1440.c           ^test_tools_data_1440
 src/shelllink.cpp                      ^test_locked_reads_2_1440 locked\b
+src/regedit.cpp                        ^test_tools_data_1440 roots\b
+src/registry.cpp                       ^test_tools_data_1440 roots\b
+src/p4_com_classes.cpp                 ^test_tools_data_1440 saves\b
+src/file.cpp                           ^test_tools_data_1440 saves\b

@@ -5459,8 +5459,8 @@ Key *named_link(Key *p, const Cr &cr, int view, const char16_t *sub)   /* the li
     return nullptr;
 }
 /* sub == nullptr without tree (NtDeleteKey): the key of the handle itself, whose rights decide; some and keep:
- * tt_reg_delete_listable; one: tt_reg_delete_tree */
-LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0, bool *some = nullptr, bool one = false, bool keep = false)
+ * tt_reg_delete_listable; one, below_hive: tt_reg_delete_tree */
+LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0, bool *some = nullptr, bool one = false, bool keep = false, bool below_hive = false)
 {
     if ((sam & (KEY_WOW64_64KEY | KEY_WOW64_32KEY)) == (KEY_WOW64_64KEY | KEY_WOW64_32KEY)) return ERROR_INVALID_PARAMETER;
     RegLock l;
@@ -5488,7 +5488,9 @@ LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0, bool *s
         if (!tree || !named || some || need_key(k, KEY_ENUM | KEY_QUERY)) return e;
         own = true;   /* (import.RegDeleteTreeW.key_denies_DELETE; reg.exe deletes nothing then) */
     }
-    if (one && root) return ERROR_ACCESS_DENIED;   /* (nothing of it: the installer's rollback has not kept a hive) */
+    /* nothing of it: the installer's rollback has not kept a hive. below_hive: one loaded from a file and named itself, not the user's
+     * under its other names (bug: HKEY_USERS\<SID>_Classes emptied HKCU\Software\Classes) */
+    if (one && root && !(below_hive && hive_root(k) && k->parent == p)) return ERROR_ACCESS_DENIED;
     if (!tree && (root || !k->children.empty())) return sub ? ERROR_ACCESS_DENIED : 145 /* ERROR_DIR_NOT_EMPTY */;   /* RegDeleteKey requires no subkeys */
     if (named && (!k->parent || is_builtin_user_hive(k))) return ERROR_ACCESS_DENIED;
     if (tm && t->hive == 0) t.reset();   /* the class is only the machine's: tm saves it (a nested Txn saves nothing) */
@@ -5534,7 +5536,7 @@ LONG tt_reg_delete_tree(HANDLE h, std::u16string_view sub, DWORD sam, bool below
 {
     if (!tt_reg_names_a_key(sub)) return ERROR_INVALID_PARAMETER;   /* RegDeleteTree would empty the key of h, which may be a root */
     TT_REG_CALL;
-    return delete_key(h, u16(sub).c_str(), true, sam, nullptr, !below_hive);
+    return delete_key(h, u16(sub).c_str(), true, sam, nullptr, true, false, below_hive);
 }
 LONG tt_reg_delete_listable(HANDLE h, const char16_t *sub, DWORD sam, bool *some, bool keep) { *some = false; TT_REG_CALL; return delete_key(h, sub, true, sam, some, false, keep); }
 namespace {

@@ -701,21 +701,21 @@ static bool fs_without_modes(const std::string &t, bool chmod_ignored)
 /* a trash folder of ours: a real folder (no link) we own, with files/ and info/ (ours too) made in it; private_only:
  * not group/world-writable (a loose one of ours is chmod'ed 0700). On a file system without modes or owners only
  * "a real folder" counts (review 227 M5: else every ALLOWUNDO on an NTFS library mounted 0777 was a permanent
- * delete); another user's or a writable folder on a file system with them is never used. */
-static bool own_trash(const std::string &t, bool private_only)
+ * delete); another user's or a writable folder on a file system with them is never used. make false: only looked at */
+static bool own_trash(const std::string &t, bool private_only, bool make = true)
 {
     struct stat st, f, i;
     if (lstat(t.c_str(), &st) || !S_ISDIR(st.st_mode)) return false;
     bool hook = test_no_modes(), mine = st.st_uid == getuid();
     if (hook) st.st_mode |= 0777;
     bool loose = private_only && (st.st_mode & 022);
-    if (loose && mine && !hook) {
+    if (loose && mine && !hook && make) {
         if (chmod(t.c_str(), 0700) || lstat(t.c_str(), &st) || !S_ISDIR(st.st_mode)) return false;
         loose = st.st_mode & 022;   /* still: the file system ignored the chmod */
     }
     bool nomodes = hook || ((loose || !mine) && fs_without_modes(t, mine && loose));
     if ((!mine || loose) && !nomodes) return false;
-    mkdir((t + "/files").c_str(), 0700); mkdir((t + "/info").c_str(), 0700);
+    if (make) { mkdir((t + "/files").c_str(), 0700); mkdir((t + "/info").c_str(), 0700); }
     return !lstat((t + "/files").c_str(), &f) && S_ISDIR(f.st_mode) && (nomodes || f.st_uid == getuid())
         && !lstat((t + "/info").c_str(), &i) && S_ISDIR(i.st_mode) && (nomodes || i.st_uid == getuid());
 }
@@ -772,11 +772,11 @@ static std::string disk_trash(const std::string &r, std::string &topdir, bool ma
     std::string shared = base + "/.Trash";
     if (!lstat(shared.c_str(), &st) && S_ISDIR(st.st_mode) && (st.st_mode & S_ISVTX)) {
         if (make) mkdir((shared + "/" + uid).c_str(), 0700);
-        if (own_trash(shared + "/" + uid, false)) { topdir = top; return shared + "/" + uid; }
+        if (own_trash(shared + "/" + uid, false, make)) { topdir = top; return shared + "/" + uid; }
     }
     std::string mine = base + "/.Trash-" + uid;
     if (make) mkdir(mine.c_str(), 0700);
-    if (own_trash(mine, true)) { topdir = top; return mine; }
+    if (own_trash(mine, true, make)) { topdir = top; return mine; }
     return "";
 }
 /* to the trash (files/<name> + info/<name>.trashinfo): 0 done, -1 no bin for it, else the error */
@@ -1265,7 +1265,8 @@ std::vector<tt_trash> tt_trash_places(const std::string &folder)
     std::vector<tt_trash> r;
     if (!trash_enabled()) return r;
     std::string top, home = trash_dir(), disk = disk_trash(folder + "/.", top, false);   /* (as for an item in it) */
-    if (!home.empty()) r.push_back({ home, "" });
+    struct stat a, b;   /* a home trash that is a link to the other one: once, as the one that knows its top */
+    if (!home.empty() && (disk.empty() || stat(home.c_str(), &a) || stat(disk.c_str(), &b) || a.st_dev != b.st_dev || a.st_ino != b.st_ino)) r.push_back({ home, "" });
     if (!disk.empty()) r.push_back({ disk, top });
     return r;
 }

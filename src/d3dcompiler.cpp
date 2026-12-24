@@ -1109,7 +1109,7 @@ static WINAPI HRESULT tt_D3DReadFileToBlob(const WCHAR *file, ID3DBlob_ **out)
 static WINAPI HRESULT tt_D3DWriteBlobToFile(ID3DBlob_ *blob, const WCHAR *file, BOOL overwrite)
 {
     if (!blob || !file) return E_INVALIDARG_;
-    if (overwrite) return hr_from_win32(tt_save_file(file, blob->GetBufferPointer(), blob->GetBufferSize(), 0));
+    if (overwrite) return hr_from_win32(tt_save_file(file, blob->GetBufferPointer(), blob->GetBufferSize(), 0, true));
     auto cf = k32<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("CreateFileW");
     auto wf = k32<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("WriteFile");
     auto ch = k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle");

@@ -9646,7 +9646,7 @@ static BOOL export_cookie_file(const WCHAR *path, BOOL append)
     if (!cf || !wf || !ch) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     if (!append) {
         const std::string all = "# Netscape HTTP Cookie File\n" + tt_http_cookies_netscape(tt_http_share_global());
-        const DWORD e = tt_save_file(path, all.data(), all.size(), 1);
+        const DWORD e = tt_save_file(path, all.data(), all.size(), 1, true);
         tt_set_last_error(e);
         return !e;
     }

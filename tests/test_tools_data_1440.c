@@ -5,15 +5,17 @@
  *   ftp     (the same) FtpGetFile over a file: refused at the close, cut off by the server, whole
  *   bin     (sh tests/tools_data.sh) SHQueryRecycleBin and SHEmptyRecycleBin when the prefix is on another disk than the home trash
  *   cmd     exit codes and texts of del and rd: Windows 11 26100, win-26100-q1440/run24/p50_sweep370 q1440.plain|used|ro.del|rd *
+ *   roots   [-name] by regedit /s, name one of the hives the user or the system lives in: nothing of it goes
  *   hive    [-HKEY_USERS\X] by regedit /s, X a loaded hive: run16/p12_sweep191 q1440.root.regedit_s_minus_key.HKU.keys_and_values
  *   ports   the default ports of iertutil's GetPortFromUrlScheme */
 #define _WIN32_WINNT 0x0A00
+#define COBJMACROS
 #include <winsock2.h>
 #include <windows.h>
 #include <wininet.h>
 #include <shellapi.h>
 #include <sddl.h>
-#include <unknwn.h>
+#include <oleauto.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -69,9 +71,25 @@ static BOOL s_blob(const char *p) { return !((HRESULT (WINAPI *)(IUnknown *, LPC
 static BOOL s_asf(const char *p) { BYTE h[64] = "header"; return !((HRESULT (WINAPI *)(LPCWSTR, const BYTE *, DWORD))proc("wmasf", "ASFWriteHeaderToFile"))(w(p), h, sizeof h); }
 static BOOL s_pri(const char *p) { return !((HRESULT (WINAPI *)(LPCWSTR, LPCWSTR))proc("AppXDeploymentClient", "CreateCanonicalPriFile"))(w(D), w(p)); }
 static BOOL s_pfm(const char *p) { return !((INT (WINAPI *)(LPCWSTR, LPCWSTR, LPCWSTR, INT))proc("atmlib", "ATMMakePFMW"))(L"a.afm", w(p), NULL, 0); }
+static BOOL s_stream(const char *p)   /* adSaveCreateOverWrite: q1440.over.ADODB_SaveToFile_2.* */
+{
+    static const WCHAR *const name[] = { L"Open", L"WriteText", L"SaveToFile" };
+    IDispatch *d = NULL; CLSID c; DISPID id; VARIANT a[2]; HRESULT hr = CoInitialize(NULL);
+    CHECK(!CLSIDFromProgID(L"ADODB.Stream", &c) && !CoCreateInstance(&c, NULL, CLSCTX_INPROC_SERVER, &IID_IDispatch, (void **)&d), "ADODB.Stream");
+    for (int i = 0; i < 3 && d; i++) {
+        DISPPARAMS dp = { a, NULL, i, 0 };
+        a[0].vt = VT_I4; a[0].lVal = 2; a[1].vt = VT_BSTR; a[1].bstrVal = SysAllocString(w(p));
+        if (i == 1) { a[0].vt = VT_BSTR; a[0].bstrVal = SysAllocString(L"stream"); }
+        hr = IDispatch_GetIDsOfNames(d, &IID_NULL, (LPOLESTR *)&name[i], 1, 0, &id);
+        if (!hr) hr = IDispatch_Invoke(d, id, &IID_NULL, 0, DISPATCH_METHOD, &dp, NULL, NULL, NULL);
+        CHECK(!hr || i == 2, "%ls: %08lx", name[i], hr);
+    }
+    if (d) IDispatch_Release(d);
+    return !hr;
+}
 static const struct { const char *name; BOOL (*save)(const char *); DWORD size; } savers[] = {
     { "regedit /e", s_regedit, 0 }, { "reg export", s_reg, 0 }, { "ExportCookieFile", s_cookies, 0 }, { "D3DWriteBlobToFile", s_blob, 16 },
-    { "ASFWriteHeaderToFile", s_asf, 64 }, { "CreateCanonicalPriFile", s_pri, 32 }, { "ATMMakePFM", s_pfm, 117 } };
+    { "ASFWriteHeaderToFile", s_asf, 64 }, { "CreateCanonicalPriFile", s_pri, 32 }, { "ATMMakePFM", s_pfm, 117 }, { "ADODB.Stream SaveToFile", s_stream, 0 } };
 static void saves(void)
 {
     HKEY k; DWORD n;
@@ -84,7 +102,20 @@ static void saves(void)
         const BOOL r = savers[i].save(p); const char *now = got(p, &n);
         if (good) CHECK(r && strncmp(now, OLD, 10) && (!savers[i].size || n == savers[i].size) && !strstr(now, "56789"), "%s: %d, %lu bytes", savers[i].name, r, n);
         else CHECK(!r && !strcmp(now, OLD), "%s on a disk that refuses it: %d, the file holds '%.40s'", savers[i].name, r, now);
+        /* they make the file anew: refused for a hidden or system file, ARCHIVE is set (sweep208 attr.CreateFileW.CREATE_ALWAYS.on_a_*.with_NORMAL) */
+        for (DWORD a = FILE_ATTRIBUTE_HIDDEN; good && a <= FILE_ATTRIBUTE_NORMAL; a = a == FILE_ATTRIBUTE_HIDDEN ? FILE_ATTRIBUTE_SYSTEM : a == FILE_ATTRIBUTE_SYSTEM ? FILE_ATTRIBUTE_NORMAL : ~0u) {
+            SetFileAttributesA(p, FILE_ATTRIBUTE_NORMAL); put(p, OLD); CHECK(SetFileAttributesA(p, a), "attributes: %lu", GLE);
+            const BOOL s = savers[i].save(p); const DWORD is = GetFileAttributesA(p), want = a == FILE_ATTRIBUTE_NORMAL ? FILE_ATTRIBUTE_ARCHIVE : a;
+            CHECK(s == (a == FILE_ATTRIBUTE_NORMAL) && s == !!strcmp(got(p, NULL), OLD) && is == want, "%s over a file with attributes %02lx: %d, then %02lx, not %02lx, it holds '%.40s'", savers[i].name, a, s, is, want, got(p, NULL));
+        }
+        SetFileAttributesA(p, FILE_ATTRIBUTE_NORMAL);
     }
+    /* and for one that is mapped, which cannot be emptied (1224) */
+    const char *m = at("mapped"); put(m, "0123456789abcdef");
+    HANDLE f = CreateFileA(m, GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL), map = CreateFileMappingA(f, NULL, PAGE_READONLY, 0, 0, NULL); CloseHandle(f); void *view = MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0);
+    const HRESULT over = ((HRESULT (WINAPI *)(IUnknown *, LPCWSTR, BOOL))proc("d3dcompiler_47", "D3DWriteBlobToFile"))(blob, w(m), TRUE);
+    CHECK(view && over == HRESULT_FROM_WIN32(ERROR_USER_MAPPED_FILE) && !memcmp(view, "0123456789abcdef", 16), "D3DWriteBlobToFile over a mapped file: %08lx", over);
+    UnmapViewOfFile(view); CloseHandle(map);
     RegDeleteTreeA(HKEY_CURRENT_USER, "ToolsData");
     /* odbcbcp has no rows to write */
     LONG rows = -1; const HANDLE db = (HANDLE)0x1441; const char *p = at("table.txt");
@@ -239,6 +270,38 @@ static void hive(void)
     }
 }
 
+/* ---- roots */
+static void roots(void)
+{
+    static const struct { HKEY root; const char *full, *sub; } t[] = {   /* %s: the user's SID */
+        { HKEY_USERS, "HKEY_USERS", "%s_Classes" }, { HKEY_USERS, "HKEY_USERS", "%s" }, { HKEY_USERS, "HKEY_USERS", ".DEFAULT" }, { HKEY_USERS, "HKEY_USERS", "S-1-5-18" },
+        { HKEY_USERS, "HKEY_USERS", "S-1-5-19" }, { HKEY_USERS, "HKEY_USERS", "S-1-5-20" }, { HKEY_CURRENT_USER, "HKEY_CURRENT_USER", "" }, { HKEY_CLASSES_ROOT, "HKEY_CLASSES_ROOT", "" },
+        { HKEY_LOCAL_MACHINE, "HKEY_LOCAL_MACHINE", "" }, { HKEY_USERS, "HKEY_USERS", "" }, { HKEY_CURRENT_CONFIG, "HKEY_CURRENT_CONFIG", "" },
+        { HKEY_CURRENT_USER, "HKEY_CURRENT_USER", "ToolsLink" } };
+    char user[200], *sid = NULL, reg[MAX_PATH], text[400], c[600]; DWORD n = sizeof user; HANDLE tok; HKEY k; BOOLEAN was;
+    BOOLEAN (WINAPI *priv)(ULONG, BOOLEAN, BOOLEAN, BOOLEAN *) = (void *)GetProcAddress(GetModuleHandleA("ntdll"), "RtlAdjustPrivilege");
+    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok) && GetTokenInformation(tok, TokenUser, user, n, &n) && ConvertSidToStringSidA(((TOKEN_USER *)user)->User.Sid, &sid), "the SID"); CloseHandle(tok);
+    priv(17, TRUE, FALSE, &was); priv(18, TRUE, FALSE, &was);
+    /* a hive from a file under another name: a link from the user's own */
+    strcpy(c, at("link.dat")); strcpy(reg, at("roots.reg"));
+    CHECK(!RegCreateKeyA(HKEY_CURRENT_USER, "ToolsHive\\keep", &k), "keys"); RegCloseKey(k);
+    CHECK(!RegOpenKeyA(HKEY_CURRENT_USER, "ToolsHive", &k) && !RegSaveKeyA(k, c, NULL), "a hive"); RegCloseKey(k);
+    CHECK(!RegDeleteTreeA(HKEY_CURRENT_USER, "ToolsHive") && !RegLoadKeyA(HKEY_USERS, "ToolsHive", c), "RegLoadKey");
+    static const WCHAR to[] = L"\\REGISTRY\\USER\\ToolsHive";
+    CHECK(!RegCreateKeyExA(HKEY_CURRENT_USER, "ToolsLink", 0, NULL, REG_OPTION_CREATE_LINK | REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL, &k, NULL)
+        && !RegSetValueExW(k, L"SymbolicLinkValue", 0, REG_LINK, (const BYTE *)to, sizeof to - 2), "a link"); RegCloseKey(k);
+    for (int i = 0; i < (int)(sizeof t / sizeof *t); i++) {
+        char sub[200], mark[260]; snprintf(sub, sizeof sub, t[i].sub, sid); snprintf(mark, sizeof mark, "%s%sToolsKeep%s", sub, *sub ? "\\" : "", t[i].root == HKEY_LOCAL_MACHINE || (t[i].root == HKEY_USERS && !*sub) ? "" : "\\below");
+        const char *keep = !*sub && t[i].root == HKEY_LOCAL_MACHINE ? "SOFTWARE" : !*sub && t[i].root == HKEY_USERS ? ".DEFAULT" : mark;
+        if (keep == mark) { const LONG e = RegCreateKeyA(t[i].root, mark, &k); CHECK(!e, "%s\\%s: %ld", t[i].full, mark, e); RegCloseKey(k); }
+        snprintf(text, sizeof text, "REGEDIT4\r\n\r\n[-%s%s%s]\r\n", t[i].full, *sub ? "\\" : "", sub); put(reg, text);
+        snprintf(c, sizeof c, "C:\\windows\\regedit.exe /s \"%s\"", reg);
+        const DWORD e = run(c, NULL); const LONG there = RegOpenKeyA(t[i].root, keep, &k);
+        CHECK(!e && !there, "[-%s%s%s]: exit code %lu, %s: %ld", t[i].full, *sub ? "\\" : "", sub, e, keep, there); if (!there) RegCloseKey(k);
+    }
+    CHECK(!RegUnLoadKeyA(HKEY_USERS, "ToolsHive"), "RegUnLoadKey"); LocalFree(sid);
+}
+
 /* ---- ports */
 static void ports(void)
 {
@@ -249,12 +312,13 @@ static void ports(void)
 
 int main(int argc, char **argv)
 {
-    static const struct { const char *name; void (*f)(void); } t[] = { { "saves", saves }, { "ftp", ftp }, { "cmd", cmd }, { "hive", hive }, { "ports", ports } };
+    static const struct { const char *name; void (*f)(void); } t[] = { { "saves", saves }, { "ftp", ftp }, { "cmd", cmd }, { "hive", hive }, { "roots", roots }, { "ports", ports } };
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc < 2) return 2;
     GetTempPathA(MAX_PATH - 20, D); sprintf(D + strlen(D), "td%lu", GetCurrentProcessId()); CreateDirectoryA(D, NULL);
     if (!strcmp(argv[1], "bin") && argc > 2) bin(argv[2]);
-    else for (int a = 1; a < argc; a++) { int ran = 0; for (int i = 0; i < 5; i++) if (!strcmp(argv[a], t[i].name)) { t[i].f(); ran = 1; } CHECK(ran, "no part %s", argv[a]); }
+    else if (!strcmp(argv[1], "look")) CHECK(!in_bin(NULL, NULL), "the bin is not empty");
+    else for (int a = 1; a < argc; a++) { int ran = 0; for (int i = 0; i < 6; i++) if (!strcmp(argv[a], t[i].name)) { t[i].f(); ran = 1; } CHECK(ran, "no part %s", argv[a]); }
     if (!fails) printf("TOOLS DATA OK\n");
     return fails != 0;
 }

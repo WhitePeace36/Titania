@@ -2819,7 +2819,7 @@ static int atm_make_pfm_impl(const std::string &afm, const std::string &pfm, con
     hdr[0] = 0x00; hdr[1] = 0x01; /* dfVersion 0x0100 */
     uint32_t sz = sizeof(hdr);
     memcpy(hdr + 2, &sz, 4);
-    const DWORD e = tt_save_file((LPCWSTR)wpfm.c_str(), hdr, sizeof hdr, 0);
+    const DWORD e = tt_save_file((LPCWSTR)wpfm.c_str(), hdr, sizeof hdr, 0, true);
     return !e ? ATM_NOERR_ : e == 112 /* ERROR_DISK_FULL */ ? ATM_BADPARM_ : ATM_INVALIDFONT_;
 }
 

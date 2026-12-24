@@ -2271,7 +2271,7 @@ static WINAPI HRESULT tt_ASFWriteHeaderToFile(const WCHAR *filename, const BYTE 
     if (!tt_safe_wcsnlen(filename, 32767, &len) || len == 0 || len >= 32767) return E_INVALIDARG;
     if (cbHeader < 30 || !tt_mem_readable(pHeader, cbHeader)) return ASF_E_INVALIDHEADER_v;
 
-    return tt_save_file(filename, pHeader, cbHeader, 0) ? E_FAIL : S_OK;
+    return tt_save_file(filename, pHeader, cbHeader, 0, true) ? E_FAIL : S_OK;
 }
 
 /* ASF Presentation / Send Timestamp Conversion Math (100ns QWORD <-> ms DWORD) */

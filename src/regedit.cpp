@@ -116,7 +116,7 @@ bool write_text_file(const ws &path, const ws &text, bool unicode)
         b.assign((size_t)len, '\0');
         if (len) WideCharToMultiByte_()(tt_acp, 0, W(text), (int)text.size(), &b[0], len, nullptr, nullptr);
     }
-    return !tt_save_file(W(path), b.data(), b.size(), 1);
+    return !tt_save_file(W(path), b.data(), b.size(), 1, true);
 }
 
 bool reg_import(const ws &text, RegImport &opt)
@@ -183,7 +183,7 @@ bool reg_import(const ws &text, RegImport &opt)
                 ws leaf;
                 HANDLE p = open_parent(root, rest, opt.sam, leaf);
                 if (!p) continue;
-                tt_reg_delete_tree(p, leaf, opt.sam, p == root && (uintptr_t)root != 0x80000000 /* HKEY_CLASSES_ROOT */);
+                tt_reg_delete_tree(p, leaf, opt.sam, true);
                 if (p != root) RegCloseKey_()(p);
             } else if (rest.empty()) key = root;
             else if (RegCreateKeyExW_()(root, W(rest), 0, nullptr, 0, K_ALL | opt.sam, nullptr, &key, nullptr)) { key = nullptr; opt.keys_failed++; }

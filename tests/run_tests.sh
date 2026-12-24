@@ -5230,6 +5230,7 @@ run "test_tools_data_1440 ftp (STL-1: FtpGetFile that fails leaves the old file,
 run_serial "test_tools_data_1440 bin (SCRO-2: SHQueryRecycleBin and SHEmptyRecycleBin also use the trash of the prefix's own disk, and leave what is not of drive C:)" "TOOLS DATA OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh ../../tests/tools_data.sh ../titania test_tools_data_1440.exe
 run "test_tools_data_1440 cmd (W19-177: exit codes and texts of del and rd as recorded, del /p asks)" "TOOLS DATA OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_tools_data_1440.exe cmd
 run "test_tools_data_1440 hive ports (REGSP-2: [-HKEY_USERS\\hive] by regedit deletes the subkeys and keeps root and values, as recorded; CONST-121)" "TOOLS DATA OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_tools_data_1440.exe hive ports
+run "test_tools_data_1440 roots (TDR-2: [-name] by regedit of the hives the user and the system live in, under each of their names, and of links to a hive deletes nothing)" "TOOLS DATA OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_tools_data_1440.exe roots
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
