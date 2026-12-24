@@ -2197,7 +2197,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
          * signal, silently. Anything else in host code is the end: never silent, then the default action. */
         exit_fault_park();
         const bool theirs = pe_thread && tt_program_fault(sig, si);
-        const char *fatal = theirs ? tt_host_fault_fatal(si, (uintptr_t)g[REG_ESP]) : NULL;
+        const char *fatal = theirs ? tt_host_fault_fatal(si, (uintptr_t)g[REG_ESP], [&] { return program_return_slot(tt_current(), (uintptr_t)g[REG_ESP]); }) : NULL;
         if (theirs && (!leaves || fatal)) log_host_fault32(sig, si, pc, fatal);   /* never silent (seh.cpp) */
         if (!theirs || fatal) {
             log_host_crash32(sig, si, uc, pe_thread, /*phase2=*/true);

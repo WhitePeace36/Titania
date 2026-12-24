@@ -27,6 +27,7 @@
  * recursive lock serialises DirectDraw (AcquireDDThreadLock takes it too).
  */
 #include "titania.h"
+#include "util/unwind_lock.h"
 #include "util/dib.h"
 #include "util/guest_probe.h"
 #include "util/take_msg.h"
@@ -560,7 +561,7 @@ struct dd_lock_hold { dd_lock_hold() { pthread_mutex_lock(&g_lock); } ~dd_lock_h
 struct Guard {
     dd_lock_hold lock;
     tt_unwind_entry on_unwind;
-    __attribute__((always_inline)) Guard() : on_unwind(nullptr, [](void *) { tt_mutex_unlock_unwind(&g_lock); }) {}
+    __attribute__((always_inline)) Guard() : on_unwind(&g_lock, tt::unlock_held) {}
 };
 
 int64_t now_ns() { return tt_vblank_now(); }

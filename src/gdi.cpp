@@ -157,7 +157,7 @@ void gdi_unlock(void)
     gdi_release();
     tt_nosuspend_leave();
 }
-void gdi_unlock_unwind(void)
+void gdi_unlock_unwind(void *)
 {
     if (gdi_lock_depth <= 0) return;
     if (--gdi_lock_depth > 0) return;

@@ -9,6 +9,7 @@
 #pragma once
 #include "titania.h"
 #include "util/pe_view.h"
+#include "util/unwind_lock.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <dlfcn.h>
@@ -712,16 +713,35 @@ static inline bool tt_program_fault(int sig, const siginfo_t *si)
  * What the program has not committed there, or this thread's own lock of the memory table held: an access violation, as before */
 extern "C" int tt_vm_program_prot(const void *addr);   /* kernel32_vm.cpp */
 static inline bool tt_in_page_error(const siginfo_t *si) { return si->si_code == BUS_ADRERR && tt_vm_program_prot(si->si_addr) > 1 /* PAGE_NOACCESS */; }
+/* How many of the no-suspend regions held at a fault an unwind of the runtime's call gives back: those with an entry of tt_unwind_locks in
+ * that call's frames, which lie from sp up to slot (where the program called it; NULL: not found, none). An entry further out belongs to a
+ * call around the program's code. A lock that is not known here counts as one that stays held. Async-signal-safe. */
+extern "C" int tt_gdi_lock_depth(void);
+void gdi_unlock_unwind(void *);   /* gdi.cpp */
+static inline int tt_regions_undone(uintptr_t sp, uintptr_t slot)
+{
+    int n = 0, gdi = 0;
+    for (unsigned i = std::min<unsigned>(tt_unwind_locks.n, sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e); i--;) {
+        const tt_unwind_lock &l = tt_unwind_locks.e[i];
+        const uintptr_t frame = l.frame & ~(uintptr_t)3;
+        if (frame < sp || frame >= slot) break;
+        if (l.drop == (void (*)(void *))tt::unlock_held) n += l.obj && tt_mutex_is_region((pthread_mutex_t *)l.obj);
+        else if (l.drop == gdi_unlock_unwind) gdi++;
+    }
+    const int depth = tt_gdi_lock_depth();   /* (one region, however deep) */
+    return n + (depth > 0 && gdi >= depth);
+}
 /* Such a fault of host code on a program thread is the program's exception (a bad pointer handed to an API)
  * unless it can only be a bug of the runtime; then it stays fatal, with this reason in the log. sp: the stack pointer
  * at the fault. Async-signal-safe and lock-free (_dl_find_object is what the unwinder relies on).
  * - a no-suspend region: the host frames hold one of the runtime's locks (object, address bucket, module list,
- *   loader), which nothing releases when a handler unwinds or needs when it calls an API: a hang instead of a crash;
+ *   loader), which nothing releases when a handler unwinds or needs when it calls an API: a hang instead of a crash.
+ *   Not when the unwind gives all of them back (bug: a drawing call on a bitmap whose memory was gone ended the process);
  * - the alternate signal stack: the fault is inside one of the runtime's own signal handlers;
  * - an address inside a host object (the runtime's or libc's data, bss, rodata): never a program's pointer. */
-static inline const char *tt_host_fault_fatal(const siginfo_t *si, uintptr_t sp)
+template <class Slot> static inline const char *tt_host_fault_fatal(const siginfo_t *si, uintptr_t sp, Slot slot)   /* slot(): the return address in the program */
 {
-    if (tt_nosuspend > 0) return "the runtime holds a lock there (no-suspend region)";
+    if (tt_nosuspend > 0 && (!tt_unwind_locks.n || tt_nosuspend > tt_regions_undone(sp, (uintptr_t)slot()))) return "the runtime holds a lock there (no-suspend region)";
     stack_t ss;
     if (sigaltstack(NULL, &ss) == 0 && !(ss.ss_flags & SS_DISABLE) && sp - (uintptr_t)ss.ss_sp < ss.ss_size)
         return "it is on the signal stack (inside a handler of the runtime)";

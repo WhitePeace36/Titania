@@ -4954,7 +4954,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
     /* never silent, also when a handler of the program takes it; a fault that can only be the runtime's bug stays fatal
      * (seh_diag.h; bug: it was dispatched with the runtime's locks held, or on the signal stack) */
     if (host_fault) {
-        const char *fatal = tt_host_fault_fatal(si, (uintptr_t)uc->uc_mcontext.gregs[REG_RSP]);
+        const char *fatal = tt_host_fault_fatal(si, (uintptr_t)uc->uc_mcontext.gregs[REG_RSP], [&] { return program_return_slot(tt_current(), (DWORD64)uc->uc_mcontext.gregs[REG_RSP]); });
         if (!leaves || fatal) log_host_fault(sig, si, pc, (DWORD64)host_ret, fatal);
         if (fatal) {
             log_host_crash(sig, si, uc, pe_thread, /*phase2=*/true);
