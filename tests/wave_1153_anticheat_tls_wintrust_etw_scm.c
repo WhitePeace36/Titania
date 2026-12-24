@@ -7,7 +7,7 @@
  *   5. WinTrust WTD_CHOICE_CERT (+ pahStores + wvt_state) & PE Authenticode sorted-section hash.
  *   6. BCrypt chained AEAD AAD (GCM & CCM) + cbAAD tracking.
  *   7. ETW real-time ProcessTrace blocking/wakeup on EventWrite/StopTrace/CloseTrace + pointer probes.
- *   8. SCM ControlServiceEx 9-DWORD SERVICE_STATUS_PROCESS & StartService ERROR_SERVICE_MARKED_FOR_DELETE.
+ *   8. SCM ControlServiceEx 9-DWORD SERVICE_STATUS_PROCESS & StartService of a deleted service (ERROR_SERVICE_DISABLED).
  *   9. BCrypt PAD_PSS negative-sentinel salt rejection & BCryptDuplicateKey asymmetric locking.
  *  10. WinTrust CryptCATAdminAcquireContext(2) PAGE_READONLY write-probe & calc_hash bounds.
  */
@@ -1358,7 +1358,9 @@ static void test_scm_fixes(void)
         }
     }
 
-    /* 8B. StartService on service marked for delete returns ERROR_SERVICE_MARKED_FOR_DELETE (1072) */
+    /* 8B. StartService on a service marked for delete returns ERROR_SERVICE_DISABLED (1058). Windows 11 26100, run 24, sweep377 (x64 and x86),
+     * q1440.del.another_handle: "DeleteService=1/0 by the other handle: state=1 QueryServiceConfig=1/0 StartService=0/1058
+     * ChangeServiceConfig=0/1072 ..." (1072, expected here before, is ChangeServiceConfig's) */
     {
         const WCHAR *sname = L"TitaniaWave1153DelSvc";
         SC_HANDLE old = OpenServiceW(scm, sname, DELETE);
@@ -1373,8 +1375,8 @@ static void test_scm_fixes(void)
             CHECK(DeleteService(s1), "8B DeleteService marks for delete");
             if (s2) {
                 SetLastError(0);
-                CHECK(!StartServiceW(s2, 0, NULL) && GetLastError() == ERROR_SERVICE_MARKED_FOR_DELETE,
-                      "8B StartService on marked-for-delete expected 1072, got %lu", GetLastError());
+                CHECK(!StartServiceW(s2, 0, NULL) && GetLastError() == ERROR_SERVICE_DISABLED,
+                      "8B StartService on marked-for-delete expected 1058, got %lu", GetLastError());
                 CloseServiceHandle(s2);
             }
             CloseServiceHandle(s1);

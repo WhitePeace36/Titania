@@ -4454,9 +4454,9 @@ run "test_fix_services_1440 quiet (no CPU time after a start, a stop and a crash
 run "test_fix_services_1440 quiet gone (no CPU time after a delete and a closed watch)" "FIX SERVICES 1440 OK" sh ../../tests/fix_services_1440.sh parts quiet-gone
 run "test_fix_services_1440 quiet session (no CPU time after a session change)" "FIX SERVICES 1440 OK" sh ../../tests/fix_services_1440.sh parts quiet-session
 run "test_fix_services_1440 old (failures of the last session)" "FIX SERVICES 1440 OK" sh ../../tests/fix_services_1440.sh parts old
-run "test_fix_services_1440 expand (%variables% of a service's command line: the system's, not the caller's)" "FIX SERVICES 1440 OK" sh ../../tests/fix_services_1440.sh parts expand
+run "test_fix_services_1440 expand (a service's command line: %variables%, folders, relative and NT paths; Windows' table)" "FIX SERVICES 1440 OK" sh ../../tests/fix_services_1440.sh parts expand
 run "test_fix_services_1440 linger (a service process that stays after SERVICE_STOPPED ends with the session)" "FIX SERVICES 1440 OK" sh ../../tests/fix_services_1440.sh parts linger
-run "test_fix_services_1440 pending (a control for a service that starts or stops: 1061, whatever it accepts)" "FIX SERVICES 1440 OK" sh ../../tests/fix_services_1440.sh parts pending
+run "test_fix_services_1440 pending (the controls of a service in each state: Windows' table)" "FIX SERVICES 1440 OK" sh ../../tests/fix_services_1440.sh parts pending controls
 run "test_fix_services_1440 deleted (DeleteService: the service stays until it has stopped and no process has a handle to it)" "FIX SERVICES 1440 OK" sh ../../tests/fix_services_1440.sh parts deleted
 run "test_fix_services_1440 deleted-again (a service created again, or changed, while a program waits for the lock of the database)" "FIX SERVICES 1440 OK" sh ../../tests/fix_services_1440.sh parts deleted-again
 run "test_fix_services_1440 early (services and explorer caught at a session's first moments; explorer.exe's parent)" "FIX SERVICES 1440 OK" sh ../../tests/fix_services_1440.sh parts early

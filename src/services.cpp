@@ -1457,7 +1457,8 @@ template <class C> static BOOL query_config(HANDLE h, BYTE *buf, DWORD size, DWO
     if (!service_of(h, s) || !view_of(s, v)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!service_has(s, 1 /* SERVICE_QUERY_CONFIG */)) return FALSE;
     std::string deps = v.deps; for (char &ch : deps) if (ch == ';') ch = '\0';
-    std::string strs[5] = { v.binary, v.group, deps, v.account, v.display };   /* dependencies: a double-NUL list */
+    /* ImagePath as services.exe expands it (Windows 26100, run 24, q1440.path.*: "path CHANGED", the registry's text stays) */
+    std::string strs[5] = { is_driver_type(v.type) ? v.binary : system_expand(v.binary), v.group, deps, v.account, v.display };   /* dependencies: a double-NUL list */
     struct qsc { DWORD type, start, error; void *binary, *group; DWORD tag; void *deps, *account, *display; };
     size_t total = sizeof(qsc);
     std::vector<std::vector<C>> enc(5);
@@ -1670,7 +1671,7 @@ static BOOL change_config(HANDLE h, DWORD type, DWORD start, DWORD error, const 
     db_lock lk;
     if (!lk.ok) return FALSE;
     config c;
-    if (!load_config(s.name, c)) { tt_set_last_error(ERROR_SERVICE_MARKED_FOR_DELETE); return FALSE; }
+    if (!load_config(s.name, c) || c.deleted) { tt_set_last_error(ERROR_SERVICE_MARKED_FOR_DELETE); return FALSE; }
     const config old = c;
     DWORD new_type = type != 0xFFFFFFFF ? type : c.type;   /* SERVICE_NO_CHANGE */
     DWORD new_start = start != 0xFFFFFFFF ? start : c.start;
@@ -1770,7 +1771,7 @@ static BOOL change_config2(HANDLE h, DWORD level, void *info, bool wide)
     if (!lk.ok) return FALSE;
     config c;
     if (s.builtin >= 0) { c = builtin_config(s.builtin); builtin_changes(c); }
-    else if (!load_config(s.name, c)) { tt_set_last_error(ERROR_SERVICE_MARKED_FOR_DELETE); return FALSE; }
+    else if (!load_config(s.name, c) || c.deleted) { tt_set_last_error(ERROR_SERVICE_MARKED_FOR_DELETE); return FALSE; }
     const config old = c;
     switch (level) {
     case 1: if (!ptr) return TRUE; c.description = in.description; break;
@@ -2182,13 +2183,27 @@ static void started(DWORD pid, uint64_t start)
     status c; c.pid = pid; c.start = start; c.has_start = true;
     tt::ScopedLock lk(g_started_lock);
     std::erase_if(g_started, [](const status &x) { return !alive(x); });
-    g_started.push_back(c);
+    if (std::none_of(g_started.begin(), g_started.end(), [&](const status &x) { return x.pid == pid && x.start == start; })) g_started.push_back(c);
 }
 /* Session-end teardown of user-installed services: after all user-session processes have exited, deliver
  * SERVICE_CONTROL_SHUTDOWN (or STOP / PRESHUTDOWN if accepted) to every running installed service verified to belong
  * to this prefix's SCM (pidfd + recorded start time + session-0 proclist entry), wait up to 2 s for clean exit, and
  * terminate stragglers via pidfd so lingering updater/anti-cheat services do not outlive the session and pin Steam's
  * reaper. Returns false if a new user-session process appeared before termination. */
+/* every process that StartService made, "<id> <start time>" a line, until the session's end: its state file can name the next one,
+ * or be gone, before services.exe looks (bug: such a process, still there after SERVICE_STOPPED, outlived the session) */
+static std::string started_path(void) { return dir() + "/started"; }
+static bool started_left(void)
+{
+    bool left = false;
+    if (FILE *f = fopen(started_path().c_str(), "re")) {
+        status c; unsigned long long start;
+        c.has_start = true;
+        while (fscanf(f, "%u %llu", &c.pid, &start) == 2) if (c.start = start; c.pid > 1 && alive(c)) { left = true; started(c.pid, c.start); }
+        fclose(f);
+    }
+    return left;
+}
 static bool shutdown_installed_services(bool (*session_alive)(void))
 {
     struct target { std::string name; DWORD pid; uint64_t start; DWORD code; int pidfd; };
@@ -2218,6 +2233,7 @@ static bool shutdown_installed_services(bool (*session_alive)(void))
         live.push_back({ std::move(stem), st.pid, st.start, code, pfd });
     }
     closedir(dp);
+    (void)started_left();
     {
         tt::ScopedLock lk(g_started_lock);
         for (const status &c : g_started) {
@@ -2269,14 +2285,15 @@ static bool shutdown_installed_services(bool (*session_alive)(void))
     }
     if (any_signaled) {
         uint64_t kill_dl = now_ms() + 500;
-        for (;;) {
+        for (bool killed = false;;) {   /* (after SIGKILL too: services.exe's end says that they are gone) */
             std::vector<pollfd> pfds;
             for (target &t : live) if (still_alive(t)) pfds.push_back({ t.pidfd, POLLIN, 0 });
             if (pfds.empty()) break;
             uint64_t now = now_ms();
             if (now >= kill_dl) {
+                if (killed) break;
                 for (target &t : live) if (still_alive(t)) syscall(SYS_pidfd_send_signal, t.pidfd, SIGKILL, NULL, 0);
-                break;
+                killed = true; kill_dl = now + 2000;
             }
             tt_poll_eintr(pfds.data(), pfds.size(), (int)std::min<uint64_t>(kill_dl - now, 50));
         }
@@ -2518,6 +2535,7 @@ int tt_services_main(void)
         /* (the services before the hosts: one that asks for a status starts an ended host again; and after them: a host that
          * was held up can still have started the boot's) */
     } while (!shutdown_installed_services(tt_services_session_alive) || !hosts_ended(look) || !shutdown_installed_services(tt_services_session_alive));
+    if (db_lock lk; lk.ok && !started_left()) unlink(started_path().c_str());   /* (one of the next session's can be in it by now) */
     for (const std::string &n : installed()) finish_marked(n);   /* the deleted ones that ran until now */
     return 0;
 }
@@ -2588,7 +2606,7 @@ static BOOL start_service(HANDLE h, const std::vector<std::string> &args)
     svc_handle s; view v;
     if (!service_of(h, s) || !view_of(s, v)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!service_has(s, 0x10 /* SERVICE_START */)) return FALSE;
-    if (v.deleted) { tt_set_last_error(ERROR_SERVICE_MARKED_FOR_DELETE); return FALSE; }
+    if (v.deleted) { tt_set_last_error(ERROR_SERVICE_DISABLED); return FALSE; }   /* (not 1072, and in every state: Windows 26100, run 24, q1440.del.*) */
     if (s.builtin >= 0 && builtins[s.builtin].host) {   /* it really starts (Low: StartService("Schedule") only marked it) */
         if (host_running(s.builtin)) { tt_set_last_error(ERROR_SERVICE_ALREADY_RUNNING); return FALSE; }
         if (tt_service_demand_start(builtins[s.builtin].name, args, sched_running, true)) return TRUE;
@@ -2622,7 +2640,7 @@ static BOOL start_service(HANDLE h, const std::vector<std::string> &args)
         db_lock lk;
         if (!lk.ok) return FALSE;
         config c;
-        if (!load_config(v.name, c) || c.deleted) { tt_set_last_error(ERROR_SERVICE_MARKED_FOR_DELETE); return FALSE; }
+        if (!load_config(v.name, c) || c.deleted) { tt_set_last_error(ERROR_SERVICE_DISABLED); return FALSE; }
         if (read_status(v.name).state != SVC_STOPPED) { tt_set_last_error(ERROR_SERVICE_ALREADY_RUNNING); return FALSE; }
         v.binary = c.binary; st.type = c.type;   /* (changed while this waited for the lock or for what it depends on) */
         remove_socket(v.name, raw_status(v.name));   /* a crashed instance's */
@@ -2643,7 +2661,10 @@ static BOOL start_service(HANDLE h, const std::vector<std::string> &args)
     tt::U16 mark(("TITANIA_SERVICE=" + v.name).c_str());
     std::vector<WCHAR> block(mark.c_str(), mark.c_str() + tt_wcslen(mark.c_str()) + 1);
     block.push_back(0);
-    tt::U16 cmd(system_expand(v.binary).c_str());
+    std::string line = system_expand(v.binary);   /* (Windows 26100, run 24, q1440.path.*) */
+    const bool nt = !line.compare(0, 4, "\\??\\");
+    if (!strncasecmp(line.c_str(), "system32\\", 9)) line = "C:\\windows\\" + line;
+    tt::U16 cmd(line.c_str());
     std::vector<WCHAR> cmdline(cmd.c_str(), cmd.c_str() + tt_wcslen(cmd.c_str()) + 1);
     struct { DWORD cb; WCHAR *r, *desk, *title; DWORD x, y, w, h, cx, cy, fill, flags; WORD show, r2; void *r3; HANDLE in, out, err; } si = {};
     si.cb = sizeof si;
@@ -2653,13 +2674,15 @@ static BOOL start_service(HANDLE h, const std::vector<std::string> &args)
     typedef BOOL (WINAPI *cp_t)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *);
     tt_spawn_no_job = true;
     tt_spawn_elevate = true;   /* a service runs with the service's token (LocalSystem's on Windows), whoever may start it */
-    BOOL ok = k32<cp_t>("CreateProcessW")(nullptr, cmdline.data(), nullptr, nullptr, FALSE, 0x400 /* CREATE_UNICODE_ENVIRONMENT */ | 0x08000000 /* CREATE_NO_WINDOW */ | 4 /* CREATE_SUSPENDED */,
+    BOOL ok = !nt && k32<cp_t>("CreateProcessW")(nullptr, cmdline.data(), nullptr, nullptr, FALSE, 0x400 /* CREATE_UNICODE_ENVIRONMENT */ | 0x08000000 /* CREATE_NO_WINDOW */ | 4 /* CREATE_SUSPENDED */,
                                           block.data(), (const WCHAR *)u"C:\\windows\\system32", &si, &pi);
     tt_spawn_elevate = false;
     tt_spawn_no_job = false;
     st.connected = 0;
     if (!ok) {
-        DWORD err = tt_get_last_error();
+        DWORD err = nt ? 123 /* ERROR_INVALID_NAME */ : tt_get_last_error();
+        const DWORD attr = err == 2 ? k32<DWORD (WINAPI *)(const WCHAR *)>("GetFileAttributesW")(cmd.c_str()) : ~0u;
+        if (attr != ~0u && (attr & 0x10 /* FILE_ATTRIBUTE_DIRECTORY */)) err = ERROR_ACCESS_DENIED;
         tt_log("StartService(%s): cannot run %s (error %u)\n", v.name.c_str(), v.binary.c_str(), err);
         st.state = SVC_STOPPED; st.wait = 0; st.exit = err; st.pid = 0; (void)write_status(v.name, st);
         tt_set_last_error(err == 2 || err == 3 ? 2 : err);
@@ -2671,6 +2694,12 @@ static BOOL start_service(HANDLE h, const std::vector<std::string> &args)
     typedef DWORD (WINAPI *gpid_t)(HANDLE);
     DWORD pid = tt_linux_id(k32<gpid_t>("GetProcessId")(pi.p));
     st.pid = pid; (void)write_status(v.name, st);
+    {
+        db_lock lk;
+        const int fd = open(started_path().c_str(), O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
+        const std::string l = std::to_string(pid) + " " + std::to_string(tt_proc_start((pid_t)pid)) + "\n";
+        if (fd >= 0) { (void)tt_write_all_fd(fd, l.data(), l.size()); close(fd); }
+    }
     k32<DWORD (WINAPI *)(HANDLE)>("ResumeThread")(pi.t);
     k32<ch_t>("CloseHandle")(pi.t);
     k32<ch_t>("CloseHandle")(pi.p);
@@ -2741,7 +2770,8 @@ static BOOL control(HANDLE h, DWORD code, DWORD *out, bool *filled = nullptr, bo
         return FALSE;
     }
     if (v.st.state == SVC_STOPPED) { emit(v.st); tt_set_last_error(ERROR_SERVICE_NOT_ACTIVE); return FALSE; }
-    if (code != 4 && (v.st.state == SVC_START_PENDING || v.st.state == SVC_STOP_PENDING)) {   /* ControlService page; whatever it accepts: a program waits and repeats on this one, and gives up on 1052 */
+    /* Windows 26100 (run 24, q1440.control.*): one that stops takes nothing; one that starts INTERROGATE, and STOP if it accepts it */
+    if (v.st.state == SVC_STOP_PENDING || (v.st.state == SVC_START_PENDING && code != 4 && code != 1)) {
         emit(v.st);
         tt_set_last_error(ERROR_SERVICE_CANNOT_ACCEPT_CTRL);
         return FALSE;
@@ -3077,6 +3107,7 @@ struct running {
     bool stopped = false;
     int stop_fd = -1;   /* eventfd, readable once stopped: ends the dispatcher's wait */
     DWORD bits = 0;   /* SetServiceBits: what the LanMan server would announce (Titania announces nothing) */
+    bool stop_sent = false;   /* a STOP went to the handler, no status since: the next one is ERROR_SERVICE_CANNOT_ACCEPT_CTRL */
     std::vector<std::vector<WCHAR>> argv_store;
     std::vector<WCHAR *> argv;
     service_main_w main = nullptr;
@@ -3166,8 +3197,10 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
             } else {
                 DWORD reply = 0;
                 handler_ex hex; handler_plain h; void *ctx;
-                { tt::ScopedLock l(r->lock); hex = r->hex; h = r->h; ctx = r->ctx; }
-                if (hex) {
+                bool again;
+                { tt::ScopedLock l(r->lock); hex = r->hex; h = r->h; ctx = r->ctx; again = code == 1 && r->stop_sent; if (code == 1 && (hex || h)) r->stop_sent = true; }
+                if (again) reply = ERROR_SERVICE_CANNOT_ACCEPT_CTRL;
+                else if (hex) {
                     reply = hex((DWORD)code, 0, nullptr, ctx);
                     if (code <= 10 || (code >= 128 && code <= 255)) reply = 0;
                 } else if (h) h((DWORD)code);
@@ -3236,6 +3269,7 @@ static WINAPI BOOL tt_SetServiceStatus(void *h, const DWORD *st)
         r->st.checkpoint = pending ? local[5] : 0;
         r->st.wait = pending ? local[6] : 0;
         r->st.pid = (DWORD)getpid(); r->st.connected = 1;
+        r->stop_sent = false;   /* (a service that goes on can be told again) */
         snap = r->st;
         gen = ++r->state_gen;
     }
