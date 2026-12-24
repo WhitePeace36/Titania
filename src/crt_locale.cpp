@@ -923,17 +923,17 @@ extern "C" void tt_crt_invalid_parameter(void);
 extern "C" void tt_crt_invalid_or_end(void);   /* msvcrt.cpp */
 namespace {
 /* a result's errno as the CRT reports it: ERANGE for an overflow (+-HUGE_VAL) and for a value that
- * underflows to zero; a denormal result is no error (the host parser says ERANGE for it). An overflow is infinity in every
- * rounding mode (Win11 26100: _atodbl and _atoflt of 1e999; the host's gives the largest value where it rounds down) */
-template <class T> [[gnu::noinline, gnu::cold]] T range_found(T r, int *e, int saved)
+ * underflows to zero; a denormal result is no error (the host parser says ERANGE for it) */
+template <class T> [[gnu::noinline, gnu::cold]] T range_found(T r, const char *num, unsigned rounding, int *e, int saved)
 {
-    if (*e == ERANGE && r != 0 && !__builtin_isinf(r)) { if (r > 1) return (T)__builtin_inf(); if (r < -1) return -(T)__builtin_inf(); *e = saved; }
+    r = crt_out_of_range(r, num, rounding);
+    *e = r == 0 || __builtin_isinf(r) ? ERANGE : saved;
     return r;
 }
-template <class T> [[gnu::always_inline]] inline void range_errno(T &r, int saved)
+template <class T> [[gnu::always_inline]] inline void range_errno(T &r, const char *num, unsigned rounding, int saved)
 {
     int *e = &errno;
-    if (__builtin_expect(!*e, 1)) *e = saved; else r = range_found(r, e, saved);
+    if (__builtin_expect(!*e, 1)) *e = saved; else r = range_found(r, num, rounding, e, saved);
 }
 /* msvcrt.dll's number syntax (strtod, atof, wcstod, _atodbl and their _l forms in msvcrt.dll and the
  * msvcr* DLLs): blanks, a sign, decimal digits around the locale's decimal point, an exponent after
@@ -981,7 +981,7 @@ template <class T, bool keep_errno = false, class C> T ms_strto(const C *s, std:
         else if constexpr (sizeof(T) == 8) r = strtod(t.c_str(), nullptr);
         else r = strtold(t.c_str(), nullptr);
     }
-    range_errno(r, saved);
+    range_errno(r, t.c_str(), rounding, saved);
     if (keep_errno) errno = saved;
     return r;
 }
@@ -1061,7 +1061,7 @@ template <class T, bool keep_errno = false, class C> T c99_strto(const C *s, std
         X87ReadRounding mode(rounding);
         r = sizeof(T) == 4 ? strtof(cut.c_str(), nullptr) : strtod(cut.c_str(), nullptr);
     }
-    range_errno(r, saved);
+    range_errno(r, text, rounding, saved);
     if (keep_errno) errno = saved;
     if (end) *end = (C *)s + (used > at ? used + dl - 1 : used);
     return r != r ? ucrt_nan<T>(s) : r;
@@ -1088,26 +1088,25 @@ static CDECL float tt__wcstof_l(const WCHAR *s, WCHAR **e, void *l) { return ms_
 static CDECL double tt__wcstold_l(const WCHAR *s, WCHAR **e, void *l) { return ms_strto<double>(s, e, l); }
 static CDECL double tt__wtof(const WCHAR *s) { return ms_strto<double, true>(s, nullptr, nullptr); }
 static CDECL double tt__wtof_l(const WCHAR *s, void *l) { return ms_strto<double, true>(s, nullptr, l); }
-/* the bug: _atodbl_l said _OVERFLOW for every ERANGE and nothing for denormals. msvcrt.dll's round to nearest whatever mode
- * _controlfp has set; ucrtbase.dll's _atodbl and _atoflt (msvcrt.dll has none) follow it, its _atoldbl does not (Win11 26100, sweep280
- * round.*._atodbl_and_others.*) */
-static int atodbl(double *v, char *s, void *l, unsigned rounding, int digits)
+/* the bug: _atodbl_l said _OVERFLOW for every ERANGE and nothing for denormals. Below least: _UNDERFLOW; a denormal for msvcrt.dll,
+ * for ucrtbase.dll only what is lost (Win11 26100, sweep315 read.*._atodbl.*). Rounding: X87ReadRounding */
+static int atodbl(double *v, char *s, void *l, unsigned rounding, int digits, double least)
 {
     if (!v || !s) { tt_crt_invalid_parameter(); errno = EINVAL; if (v) *v = 0; return EINVAL; }
     int saved = errno; errno = 0;
     *v = ms_strto<double>(s, nullptr, l, rounding, digits);
     int err = errno; errno = saved;
-    return ato_status(*v, 2.2250738585072014e-308, err);
+    return ato_status(*v, least, err);
 }
-static CDECL int tt__atodbl_l(double *v, char *s, void *l) { return atodbl(v, s, l, X87ReadRounding::unmoved(), 19); }
-static CDECL int tt__atodbl(double *v, char *s) { return atodbl(v, s, nullptr, X87ReadRounding::unmoved(), 19); }
-static CDECL int ucrt__atodbl_l(double *v, char *s, void *l) { return atodbl(v, s, l, X87ReadRounding::host(), 768); }
-static CDECL int ucrt__atodbl(double *v, char *s) { return atodbl(v, s, nullptr, X87ReadRounding::host(), 768); }
+static CDECL int tt__atodbl_l(double *v, char *s, void *l) { return atodbl(v, s, l, 0, 19, 2.2250738585072014e-308); }
+static CDECL int tt__atodbl(double *v, char *s) { return tt__atodbl_l(v, s, nullptr); }
+static CDECL int ucrt__atodbl_l(double *v, char *s, void *l) { return atodbl(v, s, l, X87ReadRounding::ucrt(), 768, 4.9406564584124654e-324); }
+static CDECL int ucrt__atodbl(double *v, char *s) { return ucrt__atodbl_l(v, s, nullptr); }
 static CDECL int tt__atoflt_l(float *v, char *s, void *l)
 {
     if (!v || !s) { tt_crt_invalid_parameter(); errno = EINVAL; if (v) *v = 0; return EINVAL; }
     int saved = errno; errno = 0;
-    *v = ms_strto<float>(s, nullptr, l, (_mm_getcsr() & _MM_ROUND_MASK) >> 13);      /* rounded once (bug: through double) */
+    *v = ms_strto<float>(s, nullptr, l, X87ReadRounding::ucrt());      /* rounded once (bug: through double) */
     int err = errno; errno = saved;
     return ato_status(*v, 1.17549435e-38f, err);
 }
@@ -1117,7 +1116,7 @@ static CDECL int tt__atoldbl_l(void *v, char *s, void *l)
 {
     if (!v || !s) { tt_crt_invalid_parameter(); errno = EINVAL; if (v) memset(v, 0, 10); return EINVAL; }
     int saved = errno; errno = 0;
-    long double x = ms_strto<long double>(s, nullptr, l, X87ReadRounding::unmoved());
+    long double x = ms_strto<long double>(s, nullptr, l);
     int err = errno; errno = saved;
     memcpy(v, &x, 10);
     return ato_status(x, 3.36210314311209350626e-4932L, err);
@@ -1136,7 +1135,7 @@ static CDECL int tt___STRINGTOLD(void *v, char **endptr, const char *s, int flag
     int saved = errno;
     errno = 0;
     char *ep = nullptr;
-    long double x = ms_strto<long double>(s, &ep, nullptr, X87ReadRounding::unmoved());
+    long double x = ms_strto<long double>(s, &ep, nullptr);
     int err = errno;
     errno = saved;
     if (endptr) *endptr = ep ? ep : (char *)s;

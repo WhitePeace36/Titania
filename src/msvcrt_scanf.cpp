@@ -292,16 +292,17 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt, voi
             void *dst = ap.ptr();
             int *err = &errno, saved = *err;
             unsigned rounding = opt & SCANF_MSVCRT ? 0 : X87ReadRounding::ucrt();
+            *err = 0;
             if (size == 3 || size == 6) {
                 double v;
                 if (__builtin_expect(len > 19, 0)) crt_cut_digits(num, opt & SCANF_MSVCRT ? 19 : 768);
                 { X87ReadRounding mode(rounding); v = strtod(num, nullptr); }
-                *(double *)dst = v;
+                *(double *)dst = __builtin_expect(*err, 0) ? crt_out_of_range(v, num, rounding) : v;
             } else {   /* rounded once (bug: through double) */
                 float v;
                 if (__builtin_expect(len > 20, 0)) crt_cut_digits(num, opt & SCANF_MSVCRT ? 20 : 768);
                 { X87ReadRounding mode(rounding); v = strtof(num, nullptr); }
-                *(float *)dst = v;
+                *(float *)dst = __builtin_expect(*err, 0) ? crt_out_of_range(v, num, rounding) : v;
             }
             *err = saved;
             assigned++;
