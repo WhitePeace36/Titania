@@ -10543,7 +10543,7 @@ src/joystick.h                 ^test_dinput_replug_1440\b
 tests/fake_dinput.py           ^test_dinput_replug_1440\b
 tests/test_dinput_replug_1440.c ^test_dinput_replug_1440\b
 # names between UTF-16 and UTF-8, and the calls that take them
-src/util/utf16.h               ^(utf16|test_name_calls_1440|codepage|codepage_utf8)\b
+src/util/utf16.h               ^(utf16|test_name_calls_1440|codepage)\b
 src/util/page_scan.h           ^utf16\b
 src/process.cpp                ^test_name_calls_1440\b
 src/loader_builtin.cpp         ^test_name_calls_1440 (cost|names)\b
