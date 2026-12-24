@@ -101,12 +101,22 @@ static std::string compat_layers(const WCHAR *win_path)
     for (char &c : layer) c = (char)tolower((unsigned char)c);
     return layer;
 }
+/* true when the token is a pure LUA_TOKEN (no extra restrictions, deny-only SIDs, or AppContainer).
+ * require_high: true for manifest/RunAsAdmin elevation (must come from High IL, NTR-1/NTS-3); false for msiexec. */
+static bool lua_only(const token *t, bool require_high)
+{
+    return t->lua && !t->nrestrict && !t->write_restricted && !t->deny_only && !t->appcontainer &&
+           (!require_high || token_il(t) >= 12288u);
+}
 /* whether the program starting in this process is elevated (process.cpp, once the main image is mapped,
  * before any of its code or DLL entry point runs): see the comment at tt_elevated */
 void tt_token_main_image(const WCHAR *win_path, const char *manifest, size_t len)
 {
-    /* An explicit primary token from CreateProcessAsUser (adopted in tt_spawn_child_init) is authoritative */
-    if (tt_spawn_info && (tt_spawn_info->flags & TT_SPAWN_HAS_TOKEN) && tt_spawn_info->token_size) return;
+    /* An explicit primary token from CreateProcessAsUser (adopted in tt_spawn_child_init) is authoritative,
+     * except a pure elevated LUA_TOKEN child launching a requireAdministrator/RunAsAdmin program (NTR-1/NTS-3) */
+    bool lua = false;
+    { token *t = process_token(); tt::ScopedLock l(t->lock); lua = lua_only(t, true); }
+    if (!lua && tt_spawn_info && (tt_spawn_info->flags & TT_SPAWN_HAS_TOKEN) && tt_spawn_info->token_size) return;
     std::string layer = compat_layers(win_path);
     bool invoker = layer.find("runasinvoker") != std::string::npos, admin = layer.find("runasadmin") != std::string::npos;
     extern void tt_token_refresh_elevation(void);
@@ -133,10 +143,17 @@ void tt_token_main_image(const WCHAR *win_path, const char *manifest, size_t len
     tt_elevated = true;
     tt_token_refresh_elevation();
 }
-/* the builtin msiexec: elevated in either mode */
+/* the builtin msiexec / svchost: elevated unless launched from a sandboxed or further-restricted token (NTS-1/2/3) */
 void tt_token_elevate_process(void)
 {
     if (tt_elevated) return;
+    if (!tt_session0) {
+        token *t = process_token();
+        tt::ScopedLock l(t->lock);
+        if (t->appcontainer || t->nrestrict || t->write_restricted || t->deny_only || token_il(t) < 8192u ||
+            (t->filtered && !lua_only(t, false)))
+            return;
+    }
     extern void tt_token_refresh_elevation(void);
     tt_elevated = true;
     tt_token_refresh_elevation();
@@ -338,6 +355,7 @@ token *token_copy(token *src, DWORD kind)
     t->deny_only = src->deny_only; t->nrestrict = src->nrestrict; t->restrict_sids = src->restrict_sids;
     t->filtered = src->filtered; t->write_restricted = src->write_restricted; t->elevated = src->elevated; t->owner_admins = src->owner_admins; t->group = src->group; t->il = src->il;
     t->other_session = src->other_session; t->acct = src->acct; t->src_advapi = src->src_advapi;
+    t->lua = src->lua; t->appcontainer = src->appcontainer; t->pkg_sid = src->pkg_sid; t->caps = src->caps;
     if (src->dacl) t->dacl = new std::vector<BYTE>(*src->dacl);
     return t;
 }
@@ -379,6 +397,10 @@ void tt_token_refresh_elevation(void)
     token *t = __atomic_load_n(&proc_tok, __ATOMIC_ACQUIRE);
     if (!t) return;
     tt::ScopedLock l(t->lock);
+    if (lua_only(t, false)) {
+        t->lua = false; t->filtered = false; t->il = -1;
+        if (!tt_impersonation_serial()) tt_sec_limited = false;
+    }
     default_rights(t);
 }
 namespace tt_sec {
@@ -572,6 +594,25 @@ void token_deny_sid(token *t, const void *sid)
     group_def g[MAX_GROUPS]; int n = token_base_groups(t, g);
     if (sid_eq(sid, token_user_sid(t).b)) t->deny_only |= 0x80000000u;
     for (int k = 0; k < n; k++) if (sid_eq(sid, g[k].sid.b) && !(g[k].attrs & 0x60 /* integrity label */)) t->deny_only |= 1u << k;
+}
+/* LUA_TOKEN for both CreateRestrictedToken and NtFilterToken (RUN28 sweep434 JQ #7-9):
+ * elevation 0, source's integrity level preserved (High stays 0x3000), Administrators deny-only (0x10), 5 standard privileges. */
+void token_apply_lua(token *n, bool pure_lua)
+{
+    if (n->il < 0) n->il = (int)token_il(n);
+    n->elevated = false;
+    n->owner_admins = false;
+    if (n->acct == TOK_ACCT_SYSTEM) token_deny_sid(n, make_sid(5, { 32, 544 }).b);
+    for (int k = n->nprivs; k-- > 0; ) {
+        bool std_priv = false;
+        for (int s = 0; s < STANDARD_PRIVS; s++)
+            if (n->p[k].luid == privs[s].luid) { std_priv = true; break; }
+        if (!std_priv) {
+            memmove(&n->p[k], &n->p[k + 1], sizeof n->p[0] * (size_t)(n->nprivs - k - 1));
+            n->nprivs--;
+        }
+    }
+    n->lua = pure_lua && !n->nrestrict && !n->write_restricted && !n->deny_only && !n->appcontainer;
 }
 /* WRITE_RESTRICTED in flags and the restricting SIDs of CreateRestrictedToken and NtFilterToken. A token that has some keeps those
  * that both lists have; false (ERROR_INVALID_PARAMETER): none is left, or it is write-restricted already and there are none (sweep306) */
@@ -1147,10 +1188,12 @@ static BOOL token_info(token *tk, int cls, out_buf &o)
         sid_hash_ *sh = (sid_hash_ *)reserve(o, sizeof(sid_hash_), P);
         sid_hash_ *rh = (sid_hash_ *)reserve(o, sizeof(sid_hash_), P);
         sid_hash_ *ch = (sid_hash_ *)reserve(o, sizeof(sid_hash_), P);
-        std::vector<group_def> g(MAX_GROUPS + 1), rg;
+        std::vector<group_def> g(MAX_GROUPS + 1), rg, cg;
         g[0] = { token_user_sid(tk), (tk->deny_only & 0x80000000u) ? 0x10u : 0u };
         int ng = 1 + token_groups(tk, g.data() + 1);
         int nrg = 0, np = 0;
+        bool is_ac = false;
+        sid_buf pkg = {};
         struct { DWORD luid, attrs; } ps[MAX_PRIVS];
         {
             tt::ScopedLock l(tk->lock);
@@ -1160,6 +1203,8 @@ static BOOL token_info(token *tk, int cls, out_buf &o)
             np = tk->nprivs;
             if (np > MAX_PRIVS) np = MAX_PRIVS;
             for (int i = 0; i < np; i++) { ps[i].luid = tk->p[i].luid; ps[i].attrs = tk->p[i].attrs; }
+            is_ac = tk->appcontainer;
+            if (is_ac) { pkg = tk->pkg_sid; cg = tk->caps; }
         }
         auto fill_sid_hash = [&](sid_hash_ *dst, const group_def *list, int count) {
             void **slots = count ? (void **)reserve(o, 2 * P * (DWORD)count, P) : nullptr;
@@ -1183,8 +1228,9 @@ static BOOL token_info(token *tk, int cls, out_buf &o)
         };
         fill_sid_hash(sh, g.data(), ng);
         fill_sid_hash(rh, rg.data(), nrg);
+        fill_sid_hash(ch, cg.data(), (int)cg.size());
+        void *pkg_out = is_ac ? put_sid(o, pkg) : nullptr;
         DWORD *pbuf = (DWORD *)reserve(o, 4 + 12u * (DWORD)np, 4);
-        if (ch) memset(ch, 0, sizeof *ch);
         if (pbuf) {
             pbuf[0] = (DWORD)np;
             for (int i = 0; i < np; i++) { pbuf[1 + 3 * i] = ps[i].luid; pbuf[2 + 3 * i] = 0; pbuf[3 + 3 * i] = ps[i].attrs; }
@@ -1197,11 +1243,18 @@ static BOOL token_info(token *tk, int cls, out_buf &o)
             hdr->TokenType = kind >> 8 & 0xFF;
             hdr->ImpersonationLevel = kind & 0xFF;
             hdr->MandatoryPolicy = 1;
+            hdr->AppContainerNumber = is_ac ? 1u : 0u;
+            hdr->PackageSid = pkg_out;
         }
         return TRUE;
     }
-    case 23: case 24: case 26: case 29: case 32: {                               /* Virtualization allowed/enabled, UIAccess, IsAppContainer, AppContainerNumber */
+    case 23: case 24: case 26: {                                                 /* Virtualization allowed/enabled, UIAccess */
         DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = 0; return TRUE;
+    }
+    case 29: case 32: {                                                          /* TokenIsAppContainer / TokenAppContainerNumber */
+        DWORD *v = (DWORD *)reserve(o, 4, 4);
+        if (v) { tt::ScopedLock l(tk->lock); *v = tk->appcontainer ? 1u : 0u; }
+        return TRUE;
     }
     case 27: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = 1; return TRUE; }       /* TokenMandatoryPolicy: NO_WRITE_UP */
     case 25: {   /* TokenIntegrityLevel: TOKEN_MANDATORY_LABEL */
@@ -1210,7 +1263,29 @@ static BOOL token_info(token *tk, int cls, out_buf &o)
         if (hdr && s) { hdr[0] = s; hdr[1] = 0; *(DWORD *)&hdr[1] = 0x60; }
         return TRUE;
     }
-    case 30: case 31: case 37: case 41: {   /* TokenCapabilities / AppContainerSid / DeviceGroups / ProcessTrustLevel */
+    case 30: {   /* TokenCapabilities: TOKEN_GROUPS { count, SID_AND_ATTRIBUTES[] } */
+        std::vector<group_def> cg;
+        { tt::ScopedLock l(tk->lock); cg = tk->caps; }
+        int n = (int)cg.size();
+        DWORD *count = (DWORD *)reserve(o, sizeof(void *) + 2 * sizeof(void *) * (DWORD)n);
+        void **slots = count ? (void **)((BYTE *)count + sizeof(void *)) : nullptr;
+        for (int i = 0; i < n; i++) {
+            void *s = put_sid(o, cg[i].sid);
+            if (slots && s) { slots[2 * i] = s; slots[2 * i + 1] = 0; *(DWORD *)&slots[2 * i + 1] = cg[i].attrs; }
+        }
+        if (count) { memset(count, 0, sizeof(void *)); *count = (DWORD)n; }
+        return TRUE;
+    }
+    case 31: {   /* TokenAppContainerSid: { PSID } */
+        bool is_ac = false;
+        sid_buf pkg = {};
+        { tt::ScopedLock l(tk->lock); is_ac = tk->appcontainer; if (is_ac) pkg = tk->pkg_sid; }
+        void **v = (void **)reserve(o, sizeof(void *), sizeof(void *));
+        void *s = is_ac ? put_sid(o, pkg) : nullptr;
+        if (v) *v = s;
+        return TRUE;
+    }
+    case 37: case 41: {   /* TokenDeviceGroups / ProcessTrustLevel */
         void **v = (void **)reserve(o, sizeof(void *), sizeof(void *)); if (v) *v = NULL; return TRUE;
     }
     case 33: case 34: case 39: case 43: {   /* TokenUserClaimAttributes / DeviceClaimAttributes / SecurityAttributes / SingletonAttributes */
@@ -1604,13 +1679,20 @@ int tt_kernel_info_caller(void)
     token_unref(t);
     return r;
 }
-/* is Administrators an enabled group of the effective token */
+/* is Administrators an enabled group of the effective token (and in restricting SIDs if restricted: NTS-5) */
 bool tt_admin_enabled(void)
 {
     TokRef t((HANDLE)(LONG_PTR)-6);
     if (!t) return false;
+    sid_buf ba = make_sid(5, { 32, 544 });
     tt::ScopedLock l(t.t->lock);
-    return token_has_sid(t.t, make_sid(5, { 32, 544 }).b, false);
+    if (!token_has_sid(t.t, ba.b, false)) return false;
+    if (t.t->nrestrict > 0) {
+        for (const sid_buf &rs : t.t->restrict_sids)
+            if (sid_eq(ba.b, rs.b)) return true;
+        return false;
+    }
+    return true;
 }
 /* the SID of the user this process runs as */
 std::string tt_process_user_sid(void)
@@ -2005,7 +2087,18 @@ static WINAPI NTSTATUS_S tt_NtCompareTokens(HANDLE h1, HANDLE h2, BOOLEAN *equal
                 (token_il(t1) == token_il(t2)) &&
                 (t1->other_session == t2->other_session) &&
                 (t1->nprivs == t2->nprivs) &&
-                ((t1->nrestrict != 0) == (t2->nrestrict != 0));
+                ((t1->nrestrict != 0) == (t2->nrestrict != 0)) &&
+                (t1->appcontainer == t2->appcontainer) &&
+                (!t1->appcontainer || sid_eq(t1->pkg_sid.b, t2->pkg_sid.b)) &&
+                (t1->caps.size() == t2->caps.size());
+    if (same && t1->appcontainer && !t1->caps.empty()) {
+        auto has_cap = [](const std::vector<group_def> &v, const BYTE *s) {
+            for (const group_def &c : v) if (sid_eq(c.sid.b, s)) return true;
+            return false;
+        };
+        for (const group_def &c : t1->caps) if (!has_cap(t2->caps, c.sid.b)) { same = false; break; }
+        for (const group_def &c : t2->caps) if (same && !has_cap(t1->caps, c.sid.b)) { same = false; break; }
+    }
     if (same) {
         group_def g1[MAX_GROUPS], g2[MAX_GROUPS];
         int n1 = token_groups(t1, g1), n2 = token_groups(t2, g2);
@@ -2174,16 +2267,9 @@ static WINAPI NTSTATUS_S tt_NtFilterToken(HANDLE existing, ULONG flags, const vo
             n->nprivs--;
         }
     };
-    if (flags & 4u /* LUA_TOKEN */) {
-        n->elevated = false;
-        if (n->il > 8192) n->il = 8192;
-        for (int k = n->nprivs; k-- > 0; ) {
-            bool std_priv = false;
-            for (int s = 0; s < STANDARD_PRIVS; s++)
-                if (n->p[k].luid == privs[s].luid) { std_priv = true; break; }
-            if (!std_priv) drop_priv(n->p[k].luid);
-        }
-    }
+    const bool other_res = (flags & (1u | 8u)) || !dis_sids.empty() || !del_luids.empty() || !res_sids.empty();
+    if (other_res) n->lua = false;
+    if (flags & 4u /* LUA_TOKEN */) token_apply_lua(n, !other_res);
     for (const sid_buf &b : dis_sids) token_deny_sid(n, b.b);
     if (flags & 1u /* DISABLE_MAX_PRIVILEGE */) {
         for (int k = n->nprivs; k-- > 0; )

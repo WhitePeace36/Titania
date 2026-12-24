@@ -1370,9 +1370,15 @@ const Iface *orpc::lookup(const GUID &iid)
         if (!f && have && ps == CLSID_PSDispatch) { f = iface_new(iid, 7); dispatch_methods(f); }   /* a dispinterface */
     }
     if (f && !f->ps && !TT_64)   /* i386: every slot's proxy must know what to pop (review 103 F2) */
-        for (uint32_t i = 3; i < f->nmethods; i++) if (!f->m[i].stack) { f->proxyable = false; TT_TRACE("orpc: {%08x-...} method %u: argument size unknown, no proxy\n", iid.d1, i); break; }
+        for (uint32_t i = 3; i < f->nmethods; i++) if (!f->m[i].stack) {
+            f->proxyable = false;
+            TT_TRACE("orpc: {%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x} method %u: argument size unknown, no proxy\n",
+                     iid.d1, iid.d2, iid.d3, iid.d4[0], iid.d4[1], iid.d4[2], iid.d4[3], iid.d4[4], iid.d4[5], iid.d4[6], iid.d4[7], i);
+            break;
+        }
     if (!f) {
-        TT_TRACE("orpc: no marshaller for {%08x-%04x-...}\n", iid.d1, iid.d2);
+        TT_TRACE("orpc: no marshaller for {%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}\n",
+                 iid.d1, iid.d2, iid.d3, iid.d4[0], iid.d4[1], iid.d4[2], iid.d4[3], iid.d4[4], iid.d4[5], iid.d4[6], iid.d4[7]);
         return nullptr;
     }
     tt::ScopedLock l(cache_lock);

@@ -825,14 +825,11 @@ struct AcRegEntry {
 };
 
 static constexpr size_t MAX_AC_REGISTRY_KB2       = 1024;
-static constexpr size_t MAX_AC_TOKENS_KB2         = 4096;
 static constexpr size_t MAX_PKG_STATUS_MACH_KB2   = 2048;
 static constexpr size_t MAX_PKG_STATUS_USER_KB2   = 4096;
 
 static pthread_mutex_t g_ac_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<std::string, AcRegEntry> g_ac_registry;
-static std::unordered_map<uint64_t, std::vector<BYTE>> g_ac_tokens;
-static std::deque<uint64_t> g_ac_token_order;
 
 /* ============================================================================
  * Package Status, Version & Alternate Roots State
@@ -1532,19 +1529,34 @@ static WINAPI BOOL tt_GetAppContainerNamedObjectPath(HANDLE Token, void *AppCont
         }
     } else {
         HANDLE htok = Token ? Token : (HANDLE)(LONG_PTR)-6 /* GetCurrentThreadEffectiveToken */;
-        uint64_t tid = 0;
-        DWORD err = 0;
-        if (!query_token_id_kb2(htok, &tid, &err)) {
-            tt_set_last_error(err);
+        /* Query TokenAppContainerSid (class 31) directly so NtCreateLowBoxToken, CreateAppContainerToken,
+         * duplicated tokens, and cross-process inherited AppContainer tokens all resolve cleanly (TKB-2/NTS-7). */
+        typedef BOOL (WINAPI *gti_t)(HANDLE, DWORD, void *, DWORD, DWORD *);
+        static void *s_gti = nullptr;
+        auto pGTI = (gti_t)tt_cached_builtin(&s_gti, "advapi32", "GetTokenInformation");
+        GuestScratch gs(128);
+        if (!pGTI || !gs) {
+            tt_set_last_error(pGTI ? ERROR_OUTOFMEMORY_KB2 : ERROR_NOT_SUPPORTED);
             return FALSE;
         }
-        tt::ScopedLock lk(g_ac_mu);
-        auto it = g_ac_tokens.find(tid);
-        if (it == g_ac_tokens.end()) {
+        DWORD *g_ret = (DWORD *)gs.ptr;
+        BYTE *g_buf = (BYTE *)gs.ptr + 16;
+        *g_ret = 0;
+        if (!pGTI(htok, 31 /* TokenAppContainerSid */, g_buf, 112, g_ret)) {
+            return FALSE;
+        }
+        void *psid = nullptr;
+        memcpy(&psid, g_buf, sizeof(psid));
+        if (!psid || !tt_sid_valid(psid)) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        sid_bytes = it->second;
+        size_t slen = tt_sid_byte_len(psid);
+        sid_bytes.assign((const BYTE *)psid, (const BYTE *)psid + slen);
+        if (!is_appcontainer_sid_bytes(sid_bytes.data(), sid_bytes.size())) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
     }
 
     std::u16string sid_str = format_sid_u16(sid_bytes.data(), sid_bytes.size());
@@ -1723,6 +1735,7 @@ static WINAPI BOOL tt_CreateAppContainerToken(HANDLE ExistingTokenHandle,
         return FALSE;
     }
 
+    std::vector<std::pair<std::vector<BYTE>, DWORD>> cap_list;
     if (sc.CapabilityCount > 0) {
         if (!sc.Capabilities || sc.CapabilityCount > 4096u) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -1733,6 +1746,7 @@ static WINAPI BOOL tt_CreateAppContainerToken(HANDLE ExistingTokenHandle,
             tt_set_last_error(ERROR_NOACCESS);
             return FALSE;
         }
+        cap_list.reserve(sc.CapabilityCount);
         const auto *caps = (const SID_AND_ATTRIBUTES_KB2 *)sc.Capabilities;
         for (DWORD i = 0; i < sc.CapabilityCount; i++) {
             SID_AND_ATTRIBUTES_KB2 entry;
@@ -1746,13 +1760,17 @@ static WINAPI BOOL tt_CreateAppContainerToken(HANDLE ExistingTokenHandle,
                 tt_set_last_error(ERROR_INVALID_PARAMETER);
                 return FALSE;
             }
+            cap_list.push_back({ std::move(csid), entry.Attributes });
         }
     }
 
     typedef BOOL (WINAPI *dte_t)(HANDLE, DWORD, void *, int, int, HANDLE *);
     static void *s_dte = nullptr;
     auto pDTE = (dte_t)tt_cached_builtin(&s_dte, "advapi32", "DuplicateTokenEx");
-    if (!pDTE) {
+    typedef BOOL (WINAPI *ch_t)(HANDLE);
+    static void *s_ch = nullptr;
+    auto pCH = (ch_t)tt_cached_builtin(&s_ch, "kernel32", "CloseHandle");
+    if (!pDTE || !pCH) {
         tt_set_last_error(ERROR_NOT_SUPPORTED);
         return FALSE;
     }
@@ -1770,27 +1788,16 @@ static WINAPI BOOL tt_CreateAppContainerToken(HANDLE ExistingTokenHandle,
         return FALSE;
     }
 
-    HANDLE new_tok = *g_out;
-    uint64_t tid = 0;
-    DWORD tid_err = 0;
-    if (!query_token_id_kb2(new_tok, &tid, &tid_err)) {
-        typedef BOOL (WINAPI *ch_t)(HANDLE);
-        static void *s_ch = nullptr;
-        auto pCH = (ch_t)tt_cached_builtin(&s_ch, "kernel32", "CloseHandle");
-        if (pCH) pCH(new_tok);
-        tt_set_last_error(tid_err ? tid_err : ERROR_OUTOFMEMORY_KB2);
+    HANDLE dup_tok = *g_out;
+    HANDLE new_tok = nullptr;
+    extern NTSTATUS tt_create_lowbox_token_internal(HANDLE base_token, const BYTE *pkg_bytes, size_t pkg_len,
+                                                    const std::vector<std::pair<std::vector<BYTE>, DWORD>> &cap_in,
+                                                    HANDLE *out);
+    NTSTATUS st = tt_create_lowbox_token_internal(dup_tok, ac_sid.data(), ac_sid.size(), cap_list, &new_tok);
+    pCH(dup_tok);
+    if (st) {
+        tt_set_last_nt_error(st);
         return FALSE;
-    }
-    {
-        tt::ScopedLock lk(g_ac_mu);
-        if (g_ac_tokens.find(tid) == g_ac_tokens.end()) {
-            while (g_ac_tokens.size() >= MAX_AC_TOKENS_KB2 && !g_ac_token_order.empty()) {
-                g_ac_tokens.erase(g_ac_token_order.front());
-                g_ac_token_order.pop_front();
-            }
-            g_ac_token_order.push_back(tid);
-        }
-        g_ac_tokens[tid] = std::move(ac_sid);
     }
     *TokenHandle = new_tok;
     return TRUE;

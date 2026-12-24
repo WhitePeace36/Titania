@@ -702,7 +702,8 @@ static WINAPI LPWSTR *tt_CommandLineToArgvW(LPCWSTR cl, int *argc)
     tt_set_last_error(argv ? 0 : ERROR_NOT_ENOUGH_MEMORY);
     return argv;
 }
-static WINAPI BOOL tt_IsUserAnAdmin(void) { return tt_elevated; }
+bool tt_admin_enabled(void);   /* security.cpp */
+static WINAPI BOOL tt_IsUserAnAdmin(void) { return tt_admin_enabled(); }   /* wrapper for CheckTokenMembership(NULL, Administrators) */
 
 TT_EXPORTS("shell32", shell32,
     TT_X(SHGetFolderPathW), TT_X(SHGetFolderPathA), TT_X(SHGetFolderPathAndSubDirW), TT_X(SHGetFolderPathAndSubDirA),
@@ -1279,7 +1280,8 @@ HRESULT tt_com_create(const GUID &clsid, const GUID &iid, void **out)
 {
     tt_com_class *c = com_find(clsid);
     if (!c) {
-        TT_TRACE("CoCreateInstance({%08x-%04x-%04x-...}) -> class not registered\n", clsid.d1, clsid.d2, clsid.d3);
+        TT_TRACE("CoCreateInstance({%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}) -> class not registered\n",
+                 clsid.d1, clsid.d2, clsid.d3, clsid.d4[0], clsid.d4[1], clsid.d4[2], clsid.d4[3], clsid.d4[4], clsid.d4[5], clsid.d4[6], clsid.d4[7]);
         if (out) *out = nullptr;
         return REGDB_E_CLASSNOTREG;
     }

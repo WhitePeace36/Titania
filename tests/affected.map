@@ -12034,3 +12034,11 @@ src/devenum.cpp                      ^test_gaming_sync_p3_1440\b
 src/user32_rawinput.cpp              ^test_gaming_sync_p3_1440\b
 src/crt_c99.cpp                      ^test_gaming_sync_p3_1440\b
 tests/test_gaming_sync_p3_1440.c     ^test_gaming_sync_p3_1440\b
+
+# test_tokens_lua_1440: NTR-1, NTR-9, NTS-1/2/3/5, NTS-7, TKB-2, DELR3-3
+src/security.cpp                     ^test_tokens_lua_1440\b
+src/security_access.cpp              ^test_tokens_lua_1440\b
+src/security_internal.h              ^test_tokens_lua_1440\b
+src/kernelbase_appmodel_ext.cpp      ^test_tokens_lua_1440\b
+src/misc.cpp                         ^test_tokens_lua_1440\b
+tests/test_tokens_lua_1440.c         ^test_tokens_lua_1440\b
