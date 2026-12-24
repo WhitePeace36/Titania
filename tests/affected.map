@@ -10437,7 +10437,7 @@ src/p2_web_script_classes.cpp                ^test_script_speed_1440\b
 src/p2_web_script_classes.cpp                ^test_script_limits_1440\b
 src/util/stack_room.h                        ^test_script_limits_1440 (json|expr)\b
 tests/test_script_limits_1440.c              ^test_script_limits_1440\b
-src/cli_wscript_exe.cpp                      ^test_script_limits_1440 timeout\b
+src/cli_wscript_exe.cpp                      ^test_script_limits_1440 (timeout|lists)\b
 src/util/lru_map.h                           ^test_script_speed_1440 text\b
 tests/count_instructions.py                  ^test_script_speed_1440 speed\b
 tests/test_script_speed_1440.c               ^test_script_speed_1440\b

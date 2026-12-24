@@ -1106,6 +1106,15 @@ static HRESULT disp_set_disp(VARIANT *res, IDispatch *d, HRESULT hr)
     return hr;
 }
 
+/* the value of a property that gives a list: list(3) asks the list for its default member with these arguments, as ITypeInfo::Invoke does */
+static HRESULT disp_set_list(VARIANT *res, IDispatch *d, HRESULT hr, WORD flags, DISPPARAMS *p)
+{
+    if (hr < 0 || !d || !p || !tt_mem_readable(p, sizeof *p) || !p->cArgs) return disp_set_disp(res, d, hr);
+    hr = d->Invoke(0 /* DISPID_VALUE */, GUID{}, 0, flags, p, res, nullptr, nullptr);
+    d->Release();
+    return hr;
+}
+
 static HRESULT disp_set_unk(VARIANT *res, IUnknown *u, HRESULT hr)
 {
     if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_UNKNOWN; res->punkVal = u; }
@@ -3660,8 +3669,8 @@ public:
         case 0x3f2: return ret_bstr(&FolderObj::get_Type);
         case 0x4b1: return Delete(VARIANT_FALSE);
         case 0x2710: { VARIANT_BOOL v = 0; HRESULT hr = get_IsRootFolder(&v); if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_BOOL; res->boolVal = v; } return hr; }
-        case 0x2711: { IFolderCollection_ *f = nullptr; HRESULT hr = get_SubFolders(&f); if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = f; } else if (f) f->Release(); return hr; }
-        case 0x2712: { IFileCollection_ *f = nullptr; HRESULT hr = get_Files(&f); if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = f; } else if (f) f->Release(); return hr; }
+        case 0x2711: { IFolderCollection_ *f = nullptr; HRESULT hr = get_SubFolders(&f); return disp_set_list(res, f, hr, flags, p); }
+        case 0x2712: { IFileCollection_ *f = nullptr; HRESULT hr = get_Files(&f); return disp_set_list(res, f, hr, flags, p); }
         default: return DISP_E_MEMBERNOTFOUND;
         }
     }
@@ -3854,7 +3863,7 @@ public:
         };
         return lookup_dispids(kNames, sizeof(kNames) / sizeof(kNames[0]), names, n, ids);
     }
-    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
+    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
         DISPPARAMS one;
         disp_snapshot(p, one);
@@ -3954,14 +3963,9 @@ public:
         case 0x2717: return ret_bstr_fn(&FileSystemObjectObj::GetBaseName);
         case 0x2718: return ret_bstr_fn(&FileSystemObjectObj::GetExtensionName);
         case 0x271a: /* Drives */ {
-            if (p->cArgs != 0) return DISP_E_BADPARAMCOUNT_;
             IDriveCollection_ *d = nullptr;
             HRESULT hr = get_Drives(&d);
-            if (hr >= 0) {
-                if (res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = d; }
-                else if (d) d->Release();
-            }
-            return hr;
+            return disp_set_list(res, d, hr, flags, p);
         }
         case 0x271b: /* GetDrive */ {
             if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
@@ -5466,9 +5470,7 @@ public:
         case 0x64: { /* SpecialFolders */
             IWshCollection_ *col = nullptr;
             HRESULT hr = get_SpecialFolders(&col);
-            if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = col; }
-            else if (col) col->Release();
-            return hr;
+            return disp_set_list(res, col, hr, flags, p);
         }
         case 0xc8: { /* Environment */
             VARIANT *arg = (p->cArgs >= 1) ? &p->rgvarg[0] : nullptr;
@@ -7377,14 +7379,7 @@ static inline bool double_fits_i4(double v)
 {
     return v >= (double)INT32_MIN && v <= (double)INT32_MAX && v == (double)(LONG)v;
 }
-static thread_local int g_script_call_depth = 0;
 static void script_count_unwound(void *p) { if (p) --*(int *)p; }
-struct ScriptDepthGuard {
-    bool ok;
-    tt::UnwindUndo on_unwind;   /* an exception out of the program's object */
-    __attribute__((always_inline)) ScriptDepthGuard() : ok(g_script_call_depth < 256), on_unwind(ok ? &g_script_call_depth : nullptr, script_count_unwound) { if (ok) g_script_call_depth++; }
-    ~ScriptDepthGuard() { if (ok) g_script_call_depth--; }
-};
 static thread_local int g_script_enter_depth = 0;
 struct ScriptEnterGuard {
     IActiveScriptSite_ *site;
@@ -8171,6 +8166,8 @@ struct ScriptRuntimeState {
     std::vector<VbsClassDef> vbs_classes;
     std::vector<ScriptDispatchObj *> vbs_live_instances; /* non-owning, guarded by mu; unregistered in ~ScriptDispatchObj */
     std::vector<ScriptDispatchObj *> js_live_objects; /* non-owning, guarded by mu; unregistered in ~ScriptDispatchObj */
+    LONG running = 0;            /* atomic: ScriptRunning, on every thread */
+    size_t js_collect_at = 1024; /* guarded by mu: so many live objects start the next collection (ScriptRunning) */
     std::vector<const std::unordered_map<std::u16string, VarBox> *> vbs_unit_consts_stack; /* guarded by mu */
     IVariantChangeType_ *vct = nullptr; /* non-owning, guarded by mu + try_addref_atomic(vct_refs) */
     LONG *vct_refs = nullptr;
@@ -8204,6 +8201,25 @@ struct ScriptRuntimeState {
         p0.reset(); p1.reset(); p2.reset(); p3.reset(); p4.reset();
         p5.reset(); p6.reset(); p7.reset(); p8.reset(); p9.reset(); p10.reset();
         pthread_mutex_destroy(&mu);
+    }
+};
+/* A call or a text of the program's is running, also a builtin. When the outermost one of the thread is over and the live objects
+ * have doubled, those that only have each other are freed (bug: they stayed until the engine was closed, and each call that makes
+ * a function is one). Never within an evaluation, which has pointers without a reference. */
+static thread_local int g_script_running = 0;
+static void script_run_unwound(void *running) { if (running) { g_script_running--; __atomic_sub_fetch((LONG *)running, 1, __ATOMIC_ACQ_REL); } }
+static void script_collect_grown(const std::shared_ptr<ScriptRuntimeState> &st);
+struct ScriptRunning {
+    std::shared_ptr<ScriptRuntimeState> st;
+    tt::UnwindUndo on_unwind;
+    __attribute__((always_inline)) ScriptRunning(bool on, const std::shared_ptr<ScriptRuntimeState> &of)
+        : st(on ? of : nullptr), on_unwind(st ? &st->running : nullptr, script_run_unwound) { if (st) { g_script_running++; __atomic_add_fetch(&st->running, 1, __ATOMIC_ACQ_REL); } }
+    ~ScriptRunning()
+    {
+        on_unwind.end();
+        if (!st) return;
+        const LONG others = __atomic_sub_fetch(&st->running, 1, __ATOMIC_ACQ_REL);
+        if (--g_script_running == 0 && !others && !st->is_vbscript) script_collect_grown(st);
     }
 };
 static void script_exec_unwound(void *p)   /* an exception out of a script call: the runtime does not run a script any more */
@@ -8559,6 +8575,7 @@ class ScriptDispatchObj final : public IDispatchEx_ {
     std::u16string custom_type_name_;
     std::u16string vbs_default_member_;
     uint8_t vbs_tracked_ = 0;
+    uint32_t live_place_ = 0; /* in the state's vbs_live_instances or js_live_objects; its lock */
     uint8_t vbs_terminated_ = 0;
     std::u16string context_item_;
     std::u16string proc_body_;
@@ -8587,6 +8604,14 @@ class ScriptDispatchObj final : public IDispatchEx_ {
     ScriptDispatchObj *next_waiting_ = nullptr; /* of Release */
     ScriptDispatchObj *running_ = nullptr; /* of a CallFrame: the VBScript Function or Property Get it runs (proc_name_ is its name) */
 
+    void enter_live_locked(std::vector<ScriptDispatchObj *> &v) { live_place_ = (uint32_t)v.size(); v.push_back(this); }
+    void leave_live_locked(std::vector<ScriptDispatchObj *> &v)   /* (bug: a search from the front, slower with each object that lives) */
+    {
+        v[live_place_] = v.back();
+        v[live_place_]->live_place_ = live_place_;
+        v.pop_back();
+    }
+
     ~ScriptDispatchObj()
     {
         pthread_mutex_lock(&g_live_sd_mu);
@@ -8594,18 +8619,12 @@ class ScriptDispatchObj final : public IDispatchEx_ {
         pthread_mutex_unlock(&g_live_sd_mu);
         if (vbs_tracked_ && state_) {
             pthread_mutex_lock(&state_->mu);
-            auto &v = state_->vbs_live_instances;
-            for (size_t i = 0; i < v.size(); i++) {
-                if (v[i] == this) { v[i] = v.back(); v.pop_back(); break; }
-            }
+            leave_live_locked(state_->vbs_live_instances);
             pthread_mutex_unlock(&state_->mu);
         }
         if (js_tracked_ && state_) {
             pthread_mutex_lock(&state_->mu);
-            auto &v = state_->js_live_objects;
-            for (size_t i = 0; i < v.size(); i++) {
-                if (v[i] == this) { v[i] = v.back(); v.pop_back(); break; }
-            }
+            leave_live_locked(state_->js_live_objects);
             pthread_mutex_unlock(&state_->mu);
         }
         std::vector<Prop> trash;
@@ -8709,7 +8728,7 @@ public:
         pthread_mutex_unlock(&g_live_sd_mu);
         if (state_ && !state_->is_vbscript) {
             pthread_mutex_lock(&state_->mu);
-            state_->js_live_objects.push_back(this);
+            enter_live_locked(state_->js_live_objects);
             js_tracked_ = 1;
             pthread_mutex_unlock(&state_->mu);
         }
@@ -8948,7 +8967,7 @@ public:
         pthread_mutex_lock(&state_->mu);
         if (!__atomic_load_n(&vbs_tracked_, __ATOMIC_ACQUIRE)) {
             __atomic_store_n(&vbs_tracked_, 1, __ATOMIC_RELEASE);
-            state_->vbs_live_instances.push_back(this);
+            enter_live_locked(state_->vbs_live_instances);
         }
         pthread_mutex_unlock(&state_->mu);
     }
@@ -9475,12 +9494,16 @@ public:
         }
         return {};
     }
-    bool get_member(const std::u16string &nm, VARIANT *out, bool ci_override = false)
+    /* *hr, untouched otherwise: error 7 for a value that is there without memory for the copy; without hr that is the same as no member */
+    bool get_member(const std::u16string &nm, VARIANT *out, bool ci_override = false, HRESULT *hr = nullptr)
     {
         VarBox vb = find_value(nm, ci_override);
         if (!vb) return false;
         tt_VariantInit(out);
-        return tt_VariantCopy(out, &vb->v) >= 0;
+        const HRESULT copied = tt_VariantCopy(out, &vb->v);
+        if (copied != E_OUTOFMEMORY || !hr) return copied >= 0;
+        *hr = script_out_of_memory(state_);
+        return true;
     }
     /* The array in variable nm, for reading without a copy of it: put_element and grow_array leave it alone while someone has the box. */
     VarBox array_box(const std::u16string &nm)
@@ -9676,8 +9699,8 @@ public:
     {
         if (pvarRes) tt_VariantInit(pvarRes);
         if (is_closed()) return E_UNEXPECTED_;
-        ScriptDepthGuard dg;
-        if (!dg.ok || tt_stack_ends(SCRIPT_STACK_KEEP)) return script_out_of_stack(state_);
+        ScriptRunning running(enter_script, state_);
+        if (tt_stack_ends(SCRIPT_STACK_KEEP)) return script_out_of_stack(state_);
         if (builtin_id_ != JSB_NONE) {
             return script_invoke_builtin(this, builtin_id_, this_val, args, pvarRes, pspCaller);
         }
@@ -9860,7 +9883,7 @@ public:
                     if (flow.kind == ScriptFlow::RETURN) {
                         if (is_vbs() && !is_sub && !pname.empty() && pvarRes) {
                             tt_VariantClear(pvarRes);
-                            frame->get_member(pname, pvarRes);
+                            frame->get_member(pname, pvarRes, false, &hr);
                         } else if (pvarRes) {
                             tt_VariantClear(pvarRes); tt_VariantCopy(pvarRes, &flow.val);
                         }
@@ -9886,7 +9909,7 @@ public:
                         }
                     } else if (is_vbs() && !is_sub && !pname.empty() && pvarRes) {
                         tt_VariantClear(pvarRes);
-                        frame->get_member(pname, pvarRes);
+                        frame->get_member(pname, pvarRes, false, &hr);
                     } else if (!is_expr && pvarRes) {
                         tt_VariantClear(pvarRes);
                     }
@@ -9988,8 +10011,6 @@ public:
         if (!is_vbs() && (wFlags & 0x4000u /* DISPATCH_CONSTRUCT */) && (wFlags & ~0x4000u)) return E_INVALIDARG;
 
         if (id == 0 /* DISPID_VALUE */) {
-            ScriptDepthGuard dg;
-            if (!dg.ok) return E_FAIL;
             std::u16string vdef = vbs_default_member();
             if (is_vbs() && !custom_type_name().empty() && vdef.empty())
                 return DISP_E_MEMBERNOTFOUND;
@@ -11032,6 +11053,22 @@ static void script_collect_garbage(const std::shared_ptr<ScriptRuntimeState> &st
     for (size_t i = 0; i < nodes.size(); i++) {
         if (!alive[i]) nodes[i]->clear_props();
     }
+}
+
+static void script_collect_grown(const std::shared_ptr<ScriptRuntimeState> &st)
+{
+    pthread_mutex_lock(&st->mu);
+    const bool due = st->js_live_objects.size() >= st->js_collect_at;
+    pthread_mutex_unlock(&st->mu);
+    if (!due) return;
+    g_script_running++;   /* what the program does in a Release starts no other one */
+    tt::UnwindUndo on_unwind(&g_script_running, script_count_unwound);
+    script_collect_garbage(st);
+    on_unwind.end();
+    g_script_running--;
+    pthread_mutex_lock(&st->mu);
+    st->js_collect_at = std::max<size_t>(1024, st->js_live_objects.size() * 2);
+    pthread_mutex_unlock(&st->mu);
 }
 
 static HRESULT script_raise_interrupt(const std::shared_ptr<ScriptRuntimeState> &st, ULONG line_num)
@@ -17720,9 +17757,10 @@ static HRESULT script_get_prop_val(const VARIANT &base, const std::u16string &pr
             void *raw_sd = nullptr;
             if ((raw_sd = try_acquire_script_dispatch(base.pdispVal)) != nullptr) {
                 auto *sd = static_cast<ScriptDispatchObj *>(raw_sd);
-                (void)sd->get_member(prop, out);
+                HRESULT copied = S_OK;
+                (void)sd->get_member(prop, out, false, &copied);
                 sd->Release();
-                return S_OK;
+                return copied;
             }
         }
         IDispatchEx_ *dex = nullptr;
@@ -17982,6 +18020,39 @@ static std::shared_ptr<ScriptSplit> script_split_of(const std::shared_ptr<Script
         pthread_mutex_unlock(&st->mu);
     }
     return split;
+}
+
+/* The object whose method runs in scope, for a call of its member nm by the name alone; nm of the script or of the procedure: none. */
+struct ScriptMe {
+    ComBox<ScriptDispatchObj> obj;
+    VARIANT self;
+    const VARIANT *val = nullptr;
+    ScriptMe(ScriptDispatchObj *scope, const std::u16string &nm, bool itself /* calls_itself */)
+    {
+        tt_VariantInit(&self);
+        if (itself || !scope->has_own_member(nm)) obj = scope->proto_ref();
+        if (!obj || obj->ptr->custom_type_name().empty() || !obj->ptr->has_own_member(nm)) return;
+        self.vt = VT_DISPATCH; self.pdispVal = static_cast<IDispatch *>(obj->ptr);
+        val = &self;
+    }
+};
+
+/* VBScript: *v is what nm stands for in owner. The name of a Function, Sub or Property Get alone is a call of it; a variable with a
+ * reference to one (GetRef) is a value. */
+static HRESULT vbs_call_name(ScriptDispatchObj *owner, const std::u16string &nm, VARIANT *v, HRESULT copied)
+{
+    if (v->vt != VT_DISPATCH || !v->pdispVal) return copied;
+    ScriptMe me(owner, nm, false);
+    if (!(me.val ? me.obj->ptr : owner)->has_func_member(nm)) return S_OK;
+    auto *fn = static_cast<ScriptDispatchObj *>(try_acquire_script_dispatch(v->pdispVal));
+    if (!fn) return S_OK;
+    HRESULT hr = S_OK;
+    if (fn->is_script_func()) {
+        tt_VariantClear(v);
+        hr = fn->call_with_this(me.val, {}, v, nullptr);
+    }
+    fn->Release();
+    return hr;
 }
 
 static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared_ptr<ScriptRuntimeState> &st,
@@ -20265,9 +20336,20 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                 }
             }
             std::u16string ctx_item = scope ? scope->context_item() : std::u16string();
+            if (vbs && callee.size() > 2 && callee.front() == '(' && callee.back() == ')') {   /* (add)(1, 2) is add(1, 2) */
+                const size_t from = callee.find_first_not_of(u"( \t"), to = callee.find_last_not_of(u") \t");
+                if (from != std::u16string::npos && to != std::u16string::npos && from <= to &&
+                    callee.find_first_of(u"()", from) > to) {
+                    const std::u16string name = callee.substr(from, to - from + 1);
+                    if (name[0] == '[' ? name.find(']') == name.size() - 1
+                                       : script_is_ident_start(name[0]) && std::all_of(name.begin(), name.end(), script_is_ident_char)) callee = name;
+                }
+            }
             bool callee_is_ident = !callee.empty() && script_is_ident_start(callee[0]);
             for (size_t ci = 1; callee_is_ident && ci < callee.size(); ci++)
                 if (!script_is_ident_char(callee[ci])) callee_is_ident = false;
+            const bool bracketed = vbs && callee.size() > 2 && callee.front() == '[' && callee.find(']') == callee.size() - 1;
+            if (bracketed) { callee = vbs_norm_ident(callee); callee_is_ident = true; }   /* [my function](1) */
             bool host_found = false;
             HRESULT hr = S_OK;
             bool handled_local = false;
@@ -20364,16 +20446,10 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                     } else if (fn.vt == VT_DISPATCH && fn.pdispVal && probe_com_vtable(fn.pdispVal, 7)) {
                         void *raw = nullptr;
                         if ((raw = try_acquire_script_dispatch(fn.pdispVal)) != nullptr) {
-                            VARIANT self_v; tt_VariantInit(&self_v);
-                            const VARIANT *tv = nullptr;
-                            ComBox<ScriptDispatchObj> pr = (again || !scope->has_own_member(callee)) ? scope->proto_ref() : ComBox<ScriptDispatchObj>();
-                            if (pr && !pr->ptr->custom_type_name().empty() && pr->ptr->has_own_member(callee)) {
-                                self_v.vt = VT_DISPATCH; self_v.pdispVal = static_cast<IDispatch *>(pr->ptr);
-                                tv = &self_v;
-                            }
+                            ScriptMe me(scope, callee, again);
                             std::vector<int> aak = vbs ? hrefs.arg_arr_kinds(args.size()) : std::vector<int>();
                             if (vbs) hrefs.prepare_local(args);
-                            hr = static_cast<ScriptDispatchObj *>(raw)->call_with_this(tv, args, want_res ? out : nullptr, nullptr, false, vbs ? &args : nullptr, vbs ? &aak : nullptr);
+                            hr = static_cast<ScriptDispatchObj *>(raw)->call_with_this(me.val, args, want_res ? out : nullptr, nullptr, false, vbs ? &args : nullptr, vbs ? &aak : nullptr);
                             if (vbs) hrefs.write_back(args);
                             static_cast<ScriptDispatchObj *>(raw)->Release();
                         } else {
@@ -20397,12 +20473,16 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             if (!handled_local && !host_found && scope) {
                 VARIANT fn; tt_VariantInit(&fn);
                 VarBox arr;   /* of the script, in a procedure */
-                if (vbs && st && callee_is_ident && ctx_item.empty()) {
+                bool got = false;   /* (a Function of the script is meant itself here, its name as an expression is a call) */
+                if (vbs && st && callee_is_ident) {
                     ComBox<ScriptDispatchObj> gs;
                     pthread_mutex_lock(&st->mu); gs = st->global_scope.lock(); pthread_mutex_unlock(&st->mu);
-                    if (gs && gs->ptr != scope) arr = gs->ptr->array_box(callee);
+                    if (gs && gs->ptr != scope) {
+                        if (ctx_item.empty()) arr = gs->ptr->array_box(callee);
+                        got = !arr && gs->ptr->has_func_member(callee) && gs->ptr->get_member(callee, &fn);
+                    }
                 }
-                HRESULT fhr = arr ? S_OK : script_eval_expr(scope, st, callee, &fn, depth + 1);
+                HRESULT fhr = arr || got ? S_OK : script_eval_expr(scope, st, bracketed ? u"[" + callee + u"]" : callee, &fn, depth + 1);
                 if (FAILED(fhr)) {
                     hr = (!vbs && callee_is_ident && fhr == (HRESULT)0x800A1391u) ? (HRESULT)0x800A138Fu : fhr;
                 } else {
@@ -20422,16 +20502,10 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                     } else if (fn.vt == VT_DISPATCH && fn.pdispVal && probe_com_vtable(fn.pdispVal, 7)) {
                         void *raw = nullptr;
                         if ((raw = try_acquire_script_dispatch(fn.pdispVal)) != nullptr) {
-                            VARIANT self_v; tt_VariantInit(&self_v);
-                            const VARIANT *tv = nullptr;
-                            ComBox<ScriptDispatchObj> pr = (!scope->has_own_member(callee)) ? scope->proto_ref() : ComBox<ScriptDispatchObj>();
-                            if (pr && !pr->ptr->custom_type_name().empty() && pr->ptr->has_own_member(callee)) {
-                                self_v.vt = VT_DISPATCH; self_v.pdispVal = static_cast<IDispatch *>(pr->ptr);
-                                tv = &self_v;
-                            }
+                            ScriptMe me(scope, callee, false);
                             std::vector<int> aak = vbs ? hrefs.arg_arr_kinds(args.size()) : std::vector<int>();
                             if (vbs) hrefs.prepare_local(args);
-                            hr = static_cast<ScriptDispatchObj *>(raw)->call_with_this(tv, args, want_res ? out : nullptr, nullptr, false, vbs ? &args : nullptr, vbs ? &aak : nullptr);
+                            hr = static_cast<ScriptDispatchObj *>(raw)->call_with_this(me.val, args, want_res ? out : nullptr, nullptr, false, vbs ? &args : nullptr, vbs ? &aak : nullptr);
                             if (vbs) hrefs.write_back(args);
                             static_cast<ScriptDispatchObj *>(raw)->Release();
                         } else {
@@ -20528,9 +20602,10 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                 void *raw_w = nullptr;
                 if ((raw_w = try_acquire_script_dispatch(wd)) != nullptr) {
                     auto *wsd = static_cast<ScriptDispatchObj *>(raw_w);
-                    bool got_w = wsd->get_member(id_t, out);
+                    HRESULT whr = S_OK;
+                    bool got_w = wsd->get_member(id_t, out, false, &whr);
                     wsd->Release();
-                    if (got_w) return S_OK;
+                    if (got_w) return whr;
                 } else {
                     IDispatchEx_ *wdex = nullptr;
                     if (SUCCEEDED(wd->QueryInterface(IID_IDispatchEx_, (void **)&wdex)) && wdex && probe_com_vtable(wdex, 9)) {
@@ -20557,7 +20632,8 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                 }
             }
         }
-        if (scope->get_member(id_t, out)) return S_OK;
+        HRESULT copied = S_OK;
+        if (scope->get_member(id_t, out, false, &copied)) return vbs ? vbs_call_name(scope, id_t, out, copied) : copied;
         if (st) {
             ComBox<ScriptDispatchObj> gs;
             pthread_mutex_lock(&st->mu);
@@ -20606,7 +20682,7 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             }
             std::u16string ctx_item = scope ? scope->context_item() : std::u16string();
             if (!ctx_item.empty() && script_get_host_ident(st, id_t, out, ctx_item, false)) return S_OK;
-            if (gs && gs->ptr != scope && gs->ptr->get_member(id_t, out)) return S_OK;
+            if (gs && gs->ptr != scope && gs->ptr->get_member(id_t, out, false, &copied)) return vbs ? vbs_call_name(gs->ptr, id_t, out, copied) : copied;
             /* Explicit SCRIPTITEM_ISVISIBLE named item (e.g. Trim) wins over VBScript builtins */
             if (vbs) {
                 std::u16string vis_nm;
@@ -22519,12 +22595,14 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                     if (host_found) { if (FAILED(hr)) return hr; handled_call = true; }
                     else {
                         VARIANT fn; tt_VariantInit(&fn);
-                        if (scope->calls_itself(ce.substr(0, sp), 0, false, &fn) || scope->get_member(ce.substr(0, sp), &fn) ||
+                        const bool again = scope->calls_itself(ce.substr(0, sp), 0, false, &fn);
+                        if (again || scope->get_member(ce.substr(0, sp), &fn) ||
                             (st && [&]() { ComBox<ScriptDispatchObj> gs; pthread_mutex_lock(&st->mu); gs = st->global_scope.lock(); pthread_mutex_unlock(&st->mu); return gs && gs->ptr->get_member(ce.substr(0, sp), &fn); }())) {
                             if (fn.vt == VT_DISPATCH && fn.pdispVal) {
                                 void *raw = nullptr;
                                 if ((raw = try_acquire_script_dispatch(fn.pdispVal)) != nullptr) {
-                                    hr = static_cast<ScriptDispatchObj *>(raw)->call_with_this(nullptr, {}, nullptr, nullptr);
+                                    ScriptMe me(scope, ce.substr(0, sp), again);
+                                    hr = static_cast<ScriptDispatchObj *>(raw)->call_with_this(me.val, {}, nullptr, nullptr);
                                     static_cast<ScriptDispatchObj *>(raw)->Release();
                                     handled_call = true;
                                 }
@@ -23140,16 +23218,10 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                 if ((again || scope->get_member(nm, &fn)) && fn.vt == VT_DISPATCH && fn.pdispVal) {
                     void *raw = nullptr;
                     if ((raw = try_acquire_script_dispatch(fn.pdispVal)) != nullptr) {
-                        VARIANT self_v; tt_VariantInit(&self_v);
-                        const VARIANT *tv = nullptr;
-                        ComBox<ScriptDispatchObj> pr = (again || !scope->has_own_member(nm)) ? scope->proto_ref() : ComBox<ScriptDispatchObj>();
-                        if (pr && !pr->ptr->custom_type_name().empty() && pr->ptr->has_own_member(nm)) {
-                            self_v.vt = VT_DISPATCH; self_v.pdispVal = static_cast<IDispatch *>(pr->ptr);
-                            tv = &self_v;
-                        }
+                        ScriptMe me(scope, nm, again);
                         std::vector<int> aak = hrefs.arg_arr_kinds(args.size());
                         hrefs.prepare_local(args);
-                        hr = static_cast<ScriptDispatchObj *>(raw)->call_with_this(tv, args, nullptr, nullptr, false, &args, &aak);
+                        hr = static_cast<ScriptDispatchObj *>(raw)->call_with_this(me.val, args, nullptr, nullptr, false, &args, &aak);
                         hrefs.write_back(args);
                         static_cast<ScriptDispatchObj *>(raw)->Release();
                         called = true;
@@ -23202,8 +23274,6 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
 static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::shared_ptr<ScriptRuntimeState> &st,
                                       const std::u16string &code, bool is_expr, VARIANT *out, ScriptFlow *flow, int depth, ULONG line_offset, LONG col_offset)
 {
-    ScriptDepthGuard dg;
-    if (!dg.ok) return (st && !st->is_vbscript) ? (HRESULT)0x800A001Cu : E_FAIL;
     if (!scope) return S_OK;
     if (tt_stack_ends(SCRIPT_STACK_KEEP)) return script_out_of_stack(st);
     bool vbs = st && st->is_vbscript;
@@ -25331,8 +25401,6 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
             if (!pvarDst || !pvarSrc || !tt_mem_writable(pvarDst, sizeof(VARIANT)) ||
                 !tt_mem_readable(pvarSrc, sizeof(VARIANT)))
                 return E_INVALIDARG;
-            ScriptDepthGuard dg;
-            if (!dg.ok) return E_FAIL;
             /* Win11 26100 (jscript9legacy): pvarDst is [out] (no pre-check on 0xdead), in-place same-type is a no-op,
              * and object coercion does not fire OnEnterScript/OnLeaveScript (jscript:caller 118/119/241/242/250) */
             VARTYPE src_base = (VARTYPE)(pvarSrc->vt & 0x0FFFu);
@@ -27143,6 +27211,7 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
                               DWORD flags, VARIANT *pvarResult,
                               DWORD src_ctx, ULONG start_line, bool detached = false)
     {
+        ScriptRunning running(true, rt_);
         ComBox<IActiveScriptSite_> site_ref;
         ComBox<ScriptDispatchObj> gd;
         if (detached) {
@@ -27174,9 +27243,9 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         tt::UnwindUndo exec_unwind(rt_.get(), script_exec_unwound);
 
         AddRef();
-        ScriptDepthGuard dg;
+        const bool room = !tt_stack_ends(SCRIPT_STACK_KEEP);
         HRESULT hr = S_OK;
-        if (gd && dg.ok) {
+        if (gd && room) {
             ScriptEnterGuard eg(site_ref ? site_ref->ptr : nullptr, !rt_->is_vbscript);
             ScriptCallerGuard caller_guard(false, nullptr);
             ScriptVbsErrorScope vbs_err_scope(rt_, true);
@@ -27211,7 +27280,7 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
                     }
                 }
             }
-        } else if (!dg.ok) {
+        } else if (!room) {
             hr = E_FAIL;
         }
         exec_unwind.end();
@@ -29107,14 +29176,14 @@ public:
         };
         return lookup_dispids(kNames, 7, names, n, ids);
     }
-    HRESULT WINAPI Invoke(DISPID id, const GUID &riid, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
+    HRESULT WINAPI Invoke(DISPID id, const GUID &riid, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
         DISPPARAMS one; HRESULT hr = disp_validate_params(riid, p, one, 0, res);
         if (hr < 0) return hr;
         switch (id) {
         case 0:     { BSTR b = nullptr; hr = get_Name(&b); return disp_set_bstr(res, b, hr); }
         case 0x3e8: { IDispatch *d = nullptr; hr = get_CodeObject(&d); return disp_set_disp(res, d, hr); }
-        case 0x3e9: { IScriptProcedureCollection_ *pc = nullptr; hr = get_Procedures(&pc); return disp_set_disp(res, pc, hr); }
+        case 0x3e9: { IScriptProcedureCollection_ *pc = nullptr; hr = get_Procedures(&pc); return disp_set_list(res, pc, hr, flags, p); }
         case 0x7d0: {
             BSTR b = nullptr; hr = disp_arg_bstr(p, 0, &b); if (hr < 0) return hr;
             hr = AddCode(b); tt_SysFreeString(b); return hr;
@@ -31079,10 +31148,10 @@ public:
             if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_BOOL; res->boolVal = v; }
             return hr;
         }
-        case 0x5e2: { IScriptModuleCollection_ *m = nullptr; HRESULT hr = get_Modules(&m); if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = m; } else if (m) m->Release(); return hr; }
+        case 0x5e2: { IScriptModuleCollection_ *m = nullptr; HRESULT hr = get_Modules(&m); return disp_set_list(res, m, hr, flags, p); }
         case 0x5e3: { IScriptError_ *e = nullptr; HRESULT hr = get_Error(&e); if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = e; } else if (e) e->Release(); return hr; }
         case 0x3e8: { IDispatch *d = nullptr; HRESULT hr = get_CodeObject(&d); if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = d; } else if (d) d->Release(); return hr; }
-        case 0x3e9: { IScriptProcedureCollection_ *pc = nullptr; HRESULT hr = get_Procedures(&pc); if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = pc; } else if (pc) pc->Release(); return hr; }
+        case 0x3e9: { IScriptProcedureCollection_ *pc = nullptr; HRESULT hr = get_Procedures(&pc); return disp_set_list(res, pc, hr, flags, p); }
         case 0x9c5: return Reset();
         case 0x7d0: { std::u16string s; HRESULT hr = get_arg0_u16(s); if (hr < 0) return hr; BSTR b = alloc_bstr(s); if (!b) return E_OUTOFMEMORY; hr = AddCode(b); tt_SysFreeString(b); return hr; }
         case 0x7d1: { std::u16string s; HRESULT hr = get_arg0_u16(s); if (hr < 0) return hr; BSTR b = alloc_bstr(s); if (!b) return E_OUTOFMEMORY; VARIANT tmp; tt_VariantInit(&tmp); hr = Eval(b, res ? res : &tmp); tt_SysFreeString(b); if (!res) tt_VariantClear(&tmp); return hr; }
