@@ -19,6 +19,7 @@ static char g_me[MAX_PATH], g_dir[MAX_PATH];   /* this program; a folder of its 
 #define AS(attrs, body) HD "<assembly xmlns=\"" V1 "\" manifestVersion=\"1.0\"" attrs ">" ID body "</assembly>"
 #define TRUST(level, attr, more) "<trustInfo xmlns=\"" V3 "\"><security><requestedPrivileges><requestedExecutionLevel level=\"" level "\" uiAccess=\"false\"" attr "/></requestedPrivileges>" more "</security></trustInfo>"
 #define NONE "<dependentAssembly><assemblyIdentity type=\"win32\" name=\"No.Such.Q1440\" version=\"1.0.0.0\"/></dependentAssembly>"
+enum { BOTH = 0x10000 };   /* as before, ~0u: only at the start */
 static const struct { const char *name; DWORD err; const char *xml; } rows[] = {
     { "plain", 0, AS("", "") },
     { "no_identity", 0, HD "<assembly xmlns=\"" V1 "\" manifestVersion=\"1.0\"></assembly>" },
@@ -77,6 +78,19 @@ static const struct { const char *name; DWORD err; const char *xml; } rows[] = {
     { "settings_and_levels", ~0u, AS("", TRUST("asinvoker", "", "") "<application xmlns=\"" V3 "\"><windowsSettings><dpiAware xmlns=\"http://schemas.microsoft.com/SMI/2005/WindowsSettings\">true</dpiAware>"
       "<longPathAware xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\">true</longPathAware></windowsSettings></application>") },
     { "dependency_with_a_token_missing", ~0u, AS("", "<dependency><dependentAssembly><assemblyIdentity type=\"win32\" name=\"Microsoft.Windows.GdiPlus\" version=\"1.1.0.0\" processorArchitecture=\"*\" publicKeyToken=\"6595b64144ccf1df\" language=\"*\"/></dependentAssembly></dependency>") },
+    /* not recorded either (review 1): names that exist, dependencies of another kind than the recorded one */
+    { "instrumentation", ~0u, AS("", "<instrumentation xmlns=\"" V3 "\"/>") },
+    { "registryKeys", ~0u, AS("", "<registryKeys xmlns=\"" V3 "\"/>") },
+    { "memberships", ~0u, AS("", "<memberships xmlns=\"" V3 "\"/>") },
+    { "assembly_v3_with_attributes", ~0u, HD "<assembly xmlns=\"" V3 "\" manifestVersion=\"1.0\" company=\"c\" displayName=\"d\">" ID "</assembly>" },
+    { "dependency_missing_version_1.0", ~0u, AS("", "<dependency><dependentAssembly><assemblyIdentity type=\"win32\" name=\"No.Such.Q1440\" version=\"1.0\"/></dependentAssembly></dependency>") },
+    { "dependency_v2_missing", ~0u, AS("", "<dependency xmlns=\"" V2 "\">" NONE "</dependency>") },
+    { "file_destinationPath", BOTH, AS("", "<file name=\"a.dll\" destinationPath=\"$(runtime.system32)\\\"/>") },
+    { "file_sourceName", BOTH, AS("", "<file name=\"a.dll\" sourceName=\"b.dll\"/>") },
+    { "file_securityDescriptor", BOTH, AS("", "<file name=\"a.dll\"><securityDescriptor name=\"s\"/></file>") },
+    /* names of files in other letters; bin as above */
+    { "assembly_in_bin.CONFIG", ~0u, AS("", "<dependency><dependentAssembly><assemblyIdentity type=\"win32\" name=\"Q1440.W\" version=\"1.0.0.0\"/></dependentAssembly></dependency>") },
+    { "unknown_attribute.MANIFEST", 14001, AS(" foo=\"1\"", "") },
 };
 enum { ROWS = sizeof rows / sizeof *rows };
 
@@ -110,7 +124,8 @@ static void make_rows(void)
         file(in_dir(leaf), rows[i].xml);
         HANDLE h = context(in_dir(leaf));
         const DWORD err = h == INVALID_HANDLE_VALUE ? GetLastError() : 0;
-        CHECK(err == rows[i].err, "CreateActCtx %s: %lu, Windows %lu", rows[i].name, err, rows[i].err);
+        const DWORD want = rows[i].err == BOTH ? 0 : rows[i].err;
+        CHECK(err == want, "CreateActCtx %s: %lu, %s %lu", rows[i].name, err, rows[i].err == BOTH ? "as before" : "Windows", want);
         if (h != INVALID_HANDLE_VALUE) ReleaseActCtx(h);
     }
 }
@@ -127,16 +142,17 @@ static void start_rows(int half)
         snprintf(leaf, sizeof leaf, "twin%d.exe", i);
         const char *exe = in_dir(leaf);
         CHECK(CopyFileA(g_me, exe, FALSE), "copy: %lu", GetLastError());
-        snprintf(leaf, sizeof leaf, "twin%d.exe.manifest", i);
+        const char *dot = strrchr(rows[i].name, '.');
+        snprintf(leaf, sizeof leaf, dot && !strcmp(dot, ".MANIFEST") ? "TWIN%d.EXE.MANIFEST" : "twin%d.exe.manifest", i);
         file(in_dir(leaf), rows[i].xml);
-        snprintf(leaf, sizeof leaf, "twin%d.exe.config", i);
-        if (!strcmp(rows[i].name, "assembly_in_bin"))
+        snprintf(leaf, sizeof leaf, dot && !strcmp(dot, ".CONFIG") ? "TWIN%d.EXE.CONFIG" : "twin%d.exe.config", i);
+        if (!strncmp(rows[i].name, "assembly_in_bin", 15))
             file(in_dir(leaf), "<configuration><windows><assemblyBinding xmlns=\"" V1 "\"><probing privatePath=\"bin\"/></assemblyBinding></windows></configuration>");
         snprintf(cmd, sizeof cmd, "\"%s\" hi", exe);
         SetLastError(0xDEAD);
         const BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
-        const DWORD err = ok ? 0 : GetLastError(), want = rows[i].err == ~0u ? 0 : rows[i].err;
-        CHECK(err == want, "CreateProcess %s: %lu, %s %lu", rows[i].name, err, rows[i].err == ~0u ? "as before" : "Windows", want);
+        const DWORD err = ok ? 0 : GetLastError(), want = rows[i].err >= BOTH ? 0 : rows[i].err;
+        CHECK(err == want, "CreateProcess %s: %lu, %s %lu", rows[i].name, err, rows[i].err >= BOTH ? "as before" : "Windows", want);
         if (!ok) continue;
         CHECK(!WaitForSingleObject(pi.hProcess, 4000) && GetExitCodeProcess(pi.hProcess, &code) && code == 77, "%s: exit code %lu", rows[i].name, code);
         CloseHandle(pi.hThread);
@@ -217,6 +233,31 @@ static void nested(void)
     }
 }
 
+/* not recorded, as before: an assembly in a folder of its own needs one that lies there too, or that has another version: made without it */
+static void nested_beside(void)
+{
+    static const struct { const char *leaf, *text; } b[] = {
+        { "v%d\\Q1440.A\\Q1440.B.manifest", TOP("Q1440.B") END },
+        { "v%d\\Q1440.A\\Q1440.B.manifest", "<assembly xmlns=\"" V1 "\" manifestVersion=\"1.0\"><assemblyIdentity type=\"win32\" name=\"Q1440.B\" version=\"2.0.0.0\"/>" END },
+        { "v%d\\Q1440.B.manifest", "<assembly xmlns=\"" V1 "\" manifestVersion=\"1.0\"><assemblyIdentity type=\"win32\" name=\"Q1440.B\" version=\"2.0.0.0\"/>" END },
+    };
+    for (int i = 0; i < 3; i++) {
+        char leaf[60];
+        snprintf(leaf, sizeof leaf, "v%d", i);
+        folder_of_case(leaf, TOP("Q1440.R") DEP("Q1440.A") END, NULL, NULL, NULL);
+        snprintf(leaf, sizeof leaf, "v%d\\Q1440.A", i);
+        CreateDirectoryA(in_dir(leaf), NULL);
+        snprintf(leaf, sizeof leaf, "v%d\\Q1440.A\\Q1440.A.manifest", i);
+        file(in_dir(leaf), TOP("Q1440.A") DEP("Q1440.B") END);
+        snprintf(leaf, sizeof leaf, b[i].leaf, i);
+        file(in_dir(leaf), b[i].text);
+        snprintf(leaf, sizeof leaf, "v%d\\root.manifest", i);
+        HANDLE h = context(in_dir(leaf));
+        CHECK(h != INVALID_HANDLE_VALUE && assemblies(h) == 2, "%s: CreateActCtx %lu, as before 0 and 2 assemblies", b[i].leaf, GetLastError());
+        if (h != INVALID_HANDLE_VALUE) ReleaseActCtx(h);
+    }
+}
+
 /* where a DLL is loaded from: the path below the test's folder, "no" with 126 */
 static const char *loaded(const char *dll)
 {
@@ -270,10 +311,34 @@ static void files(void)
         ReleaseActCtx(h);
     }
 }
+/* not recorded, as before: a file that a manifest inside a DLL names is the one the program has loaded already */
+static void files_of_a_resource(void)
+{
+    static const char text[] = TOP("Q1440.R") "<file name=\"q_res.dll\"/>" END;
+    ULONG_PTR ck = 0;
+    CreateDirectoryA(in_dir("r"), NULL);
+    CreateDirectoryA(in_dir("u"), NULL);
+    dll_to("r\\q_host.dll");
+    dll_to("r\\q_res.dll");
+    dll_to("u\\q_res.dll");
+    HANDLE u = BeginUpdateResourceA(in_dir("r\\q_host.dll"), FALSE);
+    CHECK(u && UpdateResourceA(u, (char *)24, (char *)2, 0x409, (void *)text, sizeof text - 1) && EndUpdateResourceA(u, FALSE), "resource: %lu", GetLastError());
+    HMODULE host = LoadLibraryA(in_dir("r\\q_host.dll")), m = LoadLibraryA(in_dir("u\\q_res.dll"));
+    ACTCTXA a = { .cbSize = sizeof a, .dwFlags = ACTCTX_FLAG_HMODULE_VALID | ACTCTX_FLAG_RESOURCE_NAME_VALID, .hModule = host, .lpResourceName = (char *)2 };
+    HANDLE h = CreateActCtxA(&a);
+    CHECK(host && m && h != INVALID_HANDLE_VALUE && ActivateActCtx(h, &ck), "context of a DLL: %lu", GetLastError());
+    HMODULE got = GetModuleHandleA("q_res.dll"), got2 = LoadLibraryA("q_res.dll");
+    CHECK(got == m && got2 == m, "GetModuleHandle %p, LoadLibrary %p, as before %p", (void *)got, (void *)got2, (void *)m);
+    if (got2) FreeLibrary(got2);
+    DeactivateActCtx(0, ck);
+    ReleaseActCtx(h);
+    FreeLibrary(m);
+    FreeLibrary(host);
+}
 /* where a private assembly is looked for (raw rows of sweep422, `order`) */
 static void order(void)
 {
-    enum { PLAIN = 1, OWN = 2, LANG = 4, LANG_EN = 8, DLL = 16, DLL_WITH = 32, DLL_ID_2 = 64, DLL_OF_ANOTHER_NAME = 128 };
+    enum { PLAIN = 1, OWN = 2, LANG = 4, LANG_EN = 8, DLL = 16, DLL_WITH = 32, DLL_ID_2 = 64, DLL_OF_ANOTHER_NAME = 128, DLL_EN_US = 256 };
     static const struct { const char *name, *want, *has; int put; const char *from; } c[] = {   /* from: the folder the DLL comes from; NULL: 14001 */
         { "manifest_beside", NULL, NULL, PLAIN, "" },
         { "manifest_in_folder", NULL, NULL, OWN, "Q1440.S%d\\" },
@@ -299,6 +364,7 @@ static void order(void)
         /* not recorded: as before, the file */
         { "DLL_with_manifest_2_and_manifest_beside", NULL, NULL, PLAIN | DLL_ID_2, "" },
         { "DLL_with_another_name_and_manifest_beside", NULL, NULL, PLAIN | DLL_OF_ANOTHER_NAME, "" },
+        { "DLL_with_manifest_en-us_and_manifest_beside", NULL, NULL, PLAIN | DLL_EN_US, "" },
     };
     static const char id[] = "<assemblyIdentity type=\"win32\" name=\"Q1440.S%d\" version=\"1.0.0.0\"%s%s%s/>";
     for (int i = 0; i < (int)(sizeof c / sizeof *c); i++) {
@@ -319,12 +385,13 @@ static void order(void)
             snprintf(leaf, sizeof leaf, "%s%s", sub[k], dll);
             dll_to(leaf);
         }
-        if (c[i].put & (DLL | DLL_WITH | DLL_ID_2 | DLL_OF_ANOTHER_NAME)) {
+        if (c[i].put & (DLL | DLL_WITH | DLL_ID_2 | DLL_OF_ANOTHER_NAME | DLL_EN_US)) {
             snprintf(leaf, sizeof leaf, "%sQ1440.S%d.dll", sub[0], i);
             dll_to(leaf);
         }
-        if (c[i].put & (DLL_WITH | DLL_ID_2 | DLL_OF_ANOTHER_NAME)) {
+        if (c[i].put & (DLL_WITH | DLL_ID_2 | DLL_OF_ANOTHER_NAME | DLL_EN_US)) {
             if (c[i].put & DLL_OF_ANOTHER_NAME) snprintf(me, sizeof me, id, 1000 + i, "", "", "");
+            if (c[i].put & DLL_EN_US) snprintf(me, sizeof me, id, i, " language=\"", "en-us", "\"");
             snprintf(text, sizeof text, "<assembly xmlns=\"" V1 "\" manifestVersion=\"1.0\">%s<file name=\"Q1440.S%d.dll\"/>" END, me, i);
             HANDLE u = BeginUpdateResourceA(in_dir(leaf), FALSE);
             CHECK(u && UpdateResourceA(u, (char *)24, (char *)(INT_PTR)(c[i].put & DLL_ID_2 ? 2 : 1), 0x409, text, (DWORD)strlen(text)) && EndUpdateResourceA(u, FALSE), "resource: %lu", GetLastError());
@@ -559,8 +626,8 @@ int main(int argc, char **argv)
     if (!strcmp(part, "make")) make_rows();
     else if (!strcmp(part, "start0")) start_rows(0);
     else if (!strcmp(part, "start1")) start_rows(1);
-    else if (!strcmp(part, "nested")) nested();
-    else if (!strcmp(part, "files")) files();
+    else if (!strcmp(part, "nested")) { nested(); nested_beside(); }
+    else if (!strcmp(part, "files")) { files(); files_of_a_resource(); }
     else if (!strcmp(part, "order")) order();
     else if (!strcmp(part, "over")) over();
     else if (!strcmp(part, "lock")) lock();
