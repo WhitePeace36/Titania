@@ -246,15 +246,15 @@ static void check_precise_and_kuser(int no_updater, int expect_suspend_ms)
             bad_mtp++;
         }
 
-        ULONGLONG it2 = 0, ub2 = 0;
+        /* the unbiased time lies between two readings of the other clock, however long the thread is off the processor between them
+         * (once for certain). Bug of the test: two readings taken for one moment, 5 ms apart at most */
+        ULONGLONG it2 = 0, ub2 = 0, it3 = 0;
         pQitp(&it2);
+        if (i == 1000) Sleep(10);
         pQuitp(&ub2);
-        if (ub2 > it2 + 50000ull) bad_qitp++;
-        if (!no_updater && it2 >= ub2) {
-            ULONGLONG diff = it2 - ub2;
-            /* ub2 was read right after it2, so it2 - ub2 <= bias + tiny elapsed delta */
-            if (diff > bias + 500000ull) bad_qitp++;
-        }
+        pQitp(&it3);
+        if (ub2 > it3) bad_qitp++;
+        if (!no_updater && (it2 > ub2 + bias || ub2 + bias > it3)) bad_qitp++;
     }
     CHECK(bad_itp == 0, "RtlGetInterruptTimePrecise mismatches: %d", bad_itp);
     CHECK(bad_mtp == 0, "RtlGetMultiTimePrecise mismatches: %d", bad_mtp);
