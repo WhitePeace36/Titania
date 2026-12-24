@@ -10011,6 +10011,7 @@ src/iocp.cpp                   ^test_clocks_1440\b
 src/ntdll_obj.cpp              ^test_clocks_1440\b
 src/file.cpp                   ^test_clocks_1440\b
 src/file_path.cpp              ^test_clocks_1440\b
+src/process_thread.cpp         ^test_clocks_1440 yield\b
 src/webservices_channel.cpp      ^test_ws_security_1440\b
 src/webservices_internal.h       ^test_ws_security_1440\b
 tests/tls_duplex.py              ^test_ws_security_1440\b

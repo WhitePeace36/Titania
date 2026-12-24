@@ -12,6 +12,9 @@
  *    =1: Linux still keeps time with it, a time service corrects the kernel's clock. Bug: the counter was given up for good.
  *    The thread that steers the counter is interrupted now and then while it writes. Bug: a reader took the kernel's clock then,
  *    up to 1 ms away, and the other threads read less afterwards.
+ *  - yield (TITANIA_TEST_TSC_CLOCK=1 TITANIA_TEST_HOOKS=1): SwitchToThread and NtYieldExecution say that there was no other thread
+ *    (documented) when there was none. Bug (WM7-1): on the time stamp counter a yield's system call was caught with SIGSYS, which took
+ *    so long that it always seemed as if another thread had run.
  *  - files (TIME-7, CLK-9; recorded: 0 of 300 each): no time of a new, written, renamed or opened file or folder is before the
  *    system time read before that, none after the one read afterwards.
  *  - timers (TIME-3; recorded: 0 of 60): after a timer or a wait with an absolute time the program reads that time, no earlier one.
@@ -172,6 +175,28 @@ static void test_tsc(const char *permille, BOOL stays)
     CHECK(!in_use == !stays, "at the end the clocks %s the time stamp counter", in_use ? "read" : "do not read");
     CHECK(off_most > 3000, "the counter was never wrong: at most %.3f ms", (double)off_most / 10000);
     CHECK(off_most < 30000 && off_end < 500 && off_end > -500, "QueryPerformanceCounter was up to %.3f ms from the time, %.3f ms at the end", (double)off_most / 10000, (double)off_end / 10000);
+}
+
+/* ---- yield */
+static void test_yield(void)
+{
+    HMODULE k = GetModuleHandleA("kernel32.dll");
+    BOOL (WINAPI *set)(LONG) = (void *)GetProcAddress(k, "TitaniaTestCounterRate"), tsc = FALSE;
+    LONGLONG (WINAPI *hook)(int, DWORD) = (void *)GetProcAddress(k, "TitaniaRegionTest");
+    LONG (NTAPI *nt_yield)(void) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtYieldExecution");
+    for (int i = 0; set && !(tsc = set(0)) && i < 200; i++) Sleep(1);
+    CHECK(tsc && hook && nt_yield, "no hook: TITANIA_TEST_TSC_CLOCK TITANIA_TEST_HOOKS=1");
+    if (fails) return;
+    hook(41, 1);   /* (x64: system calls that are caught, so that the place of the last one is the hook's own) */
+    LONGLONG place = hook(43, 1);
+    int most = 0;   /* (of 20 rounds: in one of them another program's thread may want this processor) */
+    for (int round = 0; round < 20 && most < 90; round++) {
+        int alone = 0;
+        for (int i = 0; i < 100; i++) alone += i & 1 ? nt_yield() == 0x40000024 /* STATUS_NO_YIELD_PERFORMED */ : !SwitchToThread();
+        if (alone > most) most = alone;
+    }
+    CHECK(most >= 90, "of 100 yields of a thread that is alone only %d found no other thread", most);
+    CHECK(hook(43, 1) == place, "a yield made a system call that was caught with SIGSYS, at ...%08lx", (DWORD)hook(43, 1));
 }
 
 /* ---- files */
@@ -548,6 +573,7 @@ int main(int argc, char **argv)
     time_get_time = (void *)GetProcAddress(LoadLibraryA("winmm.dll"), "timeGetTime");
     if (!NtQpc || !it_api || !it_precise || !uit_precise || !st_precise || !time_get_time) { printf("FAIL: a clock is missing\n"); return 1; }
     if (argc > 3 && !strcmp(argv[1], "tsc")) { test_tsc(argv[2], !strcmp(argv[3], "stays")); if (fails) return 1; printf("CLOCKS 1440 TSC OK\n"); return 0; }
+    if (argc > 1 && !strcmp(argv[1], "yield")) { test_yield(); if (fails) return 1; printf("CLOCKS 1440 YIELD OK\n"); return 0; }
     if (argc > 3 && !strcmp(argv[1], "zone")) { if (zone(argv[2], atoi(argv[3]))) return 1; printf("CLOCKS 1440 ZONE OK\n"); return 0; }
     int ran = 0;
     for (int i = 0; i < (int)(sizeof part / sizeof *part); i++)
