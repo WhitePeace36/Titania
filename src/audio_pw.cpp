@@ -1024,6 +1024,8 @@ public:
     }
     bool is_disconnected() const override { return !online() && __atomic_load_n(&had_server, __ATOMIC_ACQUIRE); }
     bool online() const override { return __atomic_load_n(&core_state, __ATOMIC_ACQUIRE) != CORE_DEAD; }
+    bool names_defaults() const override
+    { return __atomic_load_n(&metadata, __ATOMIC_ACQUIRE) || __atomic_load_n(&core_state, __ATOMIC_ACQUIRE) == CORE_CONNECTING; }
     uint32_t generation() const override { return __atomic_load_n(&core_gen, __ATOMIC_ACQUIRE); }
     bool simulate_disconnect() override
     {

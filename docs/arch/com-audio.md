@@ -122,7 +122,8 @@ ALSA audio path ([UNSUPPORTED.md](../UNSUPPORTED.md)).
   time, so games that insist on an audio device still run. The first sink that comes takes its place: streams on the default
   endpoint go on there (`AudioClient::open_late`, the position continues), one opened by the null endpoint's ID is lost.
 - The last device of a direction goes: capture streams on the default endpoint are invalidated and their event is set at once, render
-  streams after 3 s (a Bluetooth headset that changes its profile is back by then).
+  streams after 3 s (a Bluetooth headset that changes its profile is back by then). A default that the server has not named
+  yet is told after 200 ms (`tell_default_locked`), so that `OnDefaultDeviceChanged` comes once, with the right endpoint.
 - winmm's waveOut/waveIn devices are the active endpoints; PlaySound plays through waveOut.
 
 ## MIDI and MCI

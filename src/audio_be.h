@@ -65,6 +65,7 @@ struct Backend {
     virtual bool ensure_connected() { return true; }            /* lazy bounded reconnect after server restart */
     virtual bool is_disconnected() const { return false; }      /* true while a connection that worked is dead */
     virtual bool online() const { return true; }                /* the devices reported now are the server's */
+    virtual bool names_defaults() const { return true; }        /* the server says which device is the default (after a change: soon) */
     virtual uint32_t generation() const { return 0; }           /* bumped on each fatal disconnect */
     virtual bool simulate_disconnect() { return false; }        /* TITANIA_TEST_HOOKS=1 only: inject fatal core_error */
     /* wait: until the server has the stream (2 s at most), connecting first; else at once, see Stream::ready() */

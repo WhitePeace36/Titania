@@ -278,7 +278,9 @@ struct {
     pthread_t tid;
     uint64_t seq;
     unsigned drain_waiters;
+    UINT64 guess_due;   /* when a default that the server has not named is told (tell_guesses), 0: none */
 } nq;
+void tell_guesses();
 
 DWORD WINAPI notify_main(void *)
 {
@@ -287,7 +289,15 @@ DWORD WINAPI notify_main(void *)
     nq.tid = pthread_self();
     nq.tid_set = true;
     for (;;) {
-        while (!nq.head) pthread_cond_wait(&nq.cond, &nq.lock);
+        while (!nq.head) {
+            if (!nq.guess_due) { pthread_cond_wait(&nq.cond, &nq.lock); continue; }
+            struct timespec due = { (time_t)(nq.guess_due / 10000000), (long)(nq.guess_due % 10000000 * 100) };
+            if (pthread_cond_clockwait(&nq.cond, &nq.lock, CLOCK_MONOTONIC, &due) != ETIMEDOUT || now_100ns() < nq.guess_due) continue;
+            nq.guess_due = 0;
+            pthread_mutex_unlock(&nq.lock);
+            tell_guesses();
+            pthread_mutex_lock(&nq.lock);
+        }
         Job *j = nq.head;
         nq.head = j->next;
         if (!nq.head) nq.tail = nullptr;
@@ -312,6 +322,15 @@ void notify_start()
     if (!start) return;
     HANDLE h = api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(nullptr, 0, notify_main, nullptr, 0, nullptr);
     if (h) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h);
+}
+/* tell_guesses() runs 200 ms from now; false: nobody listens */
+bool notify_guess()
+{
+    tt::ScopedLock l(nq.lock);
+    if (!nq.started) return false;
+    nq.guess_due = now_100ns() + 2000000;
+    pthread_cond_signal(&nq.cond);
+    return true;
 }
 template <class F> void notify_post(F f)
 {
@@ -411,6 +430,7 @@ struct Backend {
     std::vector<Device *> devs[2];                       /* never freed: interfaces keep pointers */
     Device *def[2];
     Device *told[2];                                     /* the default the program knows of (OnDefaultDeviceChanged) */
+    bool guess[2];                                       /* def is not told yet: the server may name another one */
     alignas(8) uint64_t no_def_since[2];                 /* atomic: when the last device went (100 ns), 0: there is a default */
     /* Raw AudioComBox* entries so process exit never runs COM Release() from a global destructor. */
     std::vector<std::pair<Device *, AudioComBox<IAudioEndpointVolumeCallback> *>> vol_cbs;
@@ -517,14 +537,36 @@ void pick_defaults_locked()
         else if (!be.no_def_since[f]) __atomic_store_n(&be.no_def_since[f], now_100ns(), __ATOMIC_RELEASE);
     }
 }
-/* be.lock held, after pick_defaults_locked: is the default to be told now? */
+/* be.lock held, after pick_defaults_locked: is the default to be told now? When the default goes, its successor here is only the
+ * first of the rest until the server's session manager names one some ms later: a program that opens the endpoint by its id opened
+ * twice and played a moment on the wrong device. Such a guess waits for the name, 200 ms at most. */
 bool tell_default_locked(int f)
 {
     Device *d = be.def[f];
     if (!be.ready) return false;
+    if (d != be.told[f] && d && d->name != be.default_name[f] && be.impl && be.impl->names_defaults() && (be.guess[f] || notify_guess())) {
+        be.guess[f] = true;
+        return false;
+    }
+    be.guess[f] = false;
     if (d == be.told[f]) return false;
     be.told[f] = d;
     return true;
+}
+void tell_guesses()
+{
+    std::string ids[2];
+    bool tell[2];
+    pthread_mutex_lock(&be.lock);
+    for (int f = 0; f < 2; f++) {
+        tell[f] = be.guess[f] && be.def[f] != be.told[f];
+        be.guess[f] = false;
+        if (!tell[f]) continue;
+        be.told[f] = be.def[f];
+        if (be.def[f]) ids[f] = be.def[f]->id;
+    }
+    pthread_mutex_unlock(&be.lock);
+    for (int f = 0; f < 2; f++) if (tell[f]) post_device_event(2, ids[f], 0, f);
 }
 
 const char *app_name()
