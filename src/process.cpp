@@ -12,6 +12,7 @@
 #include "prefix_tools.h"
 #include "nt_io.h"
 #include "util/wow64_mirror.h"
+#include "util/runtime_exe.h"
 #include "util/rwlock.h"
 #include "util/sig_entry.h"
 #include "util/tls_pointer.h"
@@ -3474,8 +3475,7 @@ int main(int argc, char **argv)
             nargv.push_back((char *)"--"); nargv.push_back(stub);
             for (int i = ai + 1; i < argc - 1; i++) nargv.push_back(argv[i]);
             nargv.push_back(nullptr);
-            char self[PATH_MAX]; ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
-            if (sl > 0) { self[sl] = 0; execv(self, nargv.data()); }
+            char self[PATH_MAX]; execv(tt_runtime_exec(self), nargv.data());
             fprintf(stderr, "titania: cannot start the install window\n");
             return 2;
         }
@@ -3521,8 +3521,7 @@ int main(int argc, char **argv)
             nargv.push_back((char *)"--"); nargv.push_back(stub);
             for (int i = ai + 2; i < argc; i++) nargv.push_back(argv[i]);
             nargv.push_back(nullptr);
-            char self[PATH_MAX]; ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
-            if (sl > 0) { self[sl] = 0; execv(self, nargv.data()); }
+            char self[PATH_MAX]; execv(tt_runtime_exec(self), nargv.data());
             fprintf(stderr, "titania: cannot start %s\n", stub);
             return 2;
         }
@@ -3688,8 +3687,7 @@ int main(int argc, char **argv)
         nargv.push_back((char *)"--"); nargv.push_back(stub); nargv.push_back((char *)"/i"); nargv.push_back(pkg);
         for (int i = ai + 1; i < argc; i++) nargv.push_back(argv[i]);
         nargv.push_back(nullptr);
-        char self[PATH_MAX]; ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
-        if (sl > 0) { self[sl] = 0; execv(self, nargv.data()); }
+        char self[PATH_MAX]; execv(tt_runtime_exec(self), nargv.data());
         fprintf(stderr, "titania: cannot start msiexec for %s\n", exe_path);
         return 2;
     }
@@ -3740,8 +3738,7 @@ int main(int argc, char **argv)
                 nargv.push_back((char *)"--"); nargv.push_back(stub);
                 for (int i = ai + 1; i < argc; i++) nargv.push_back(argv[i]);
                 nargv.push_back(nullptr);
-                char self[PATH_MAX]; ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
-                if (sl > 0) { self[sl] = 0; execv(self, nargv.data()); }
+                char self[PATH_MAX]; execv(tt_runtime_exec(self), nargv.data());
                 unsetenv("PROTON_ORIG_LAUNCHER_NAME");   /* could not start it: the game's launcher runs as it is */
             }
         }

@@ -15,6 +15,7 @@
 #include "handle_table.h"
 #include "util/clock_sync.h"
 #include "util/filetime.h"
+#include "util/runtime_exe.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -452,16 +453,6 @@ rt_entry proclist_rt[8];
 int proclist_n_rt;
 pthread_once_t proclist_rt_once = PTHREAD_ONCE_INIT;
 
-bool readlink_exe_stripped(const char *link, char out[PATH_MAX])
-{
-    ssize_t n = readlink(link, out, PATH_MAX - 1);
-    if (n <= 0) return false;
-    out[n] = '\0';
-    static const char del[] = " (deleted)";
-    if ((size_t)n > sizeof del - 1 && !strcmp(out + n - (sizeof del - 1), del))
-        out[n - (sizeof del - 1)] = '\0';
-    return true;
-}
 void proclist_rt_init(void)
 {
     auto add = [](const char *p, bool is_link) {
@@ -470,7 +461,7 @@ void proclist_rt_init(void)
         if (stat(p, &st) != 0) return;
         rt_entry &r = proclist_rt[proclist_n_rt++];
         r.dev = st.st_dev; r.ino = st.st_ino; r.path[0] = '\0';
-        if (is_link) { if (!readlink_exe_stripped(p, r.path)) r.path[0] = '\0'; }
+        if (is_link) { if (!tt_exe_link_path(p, r.path)) r.path[0] = '\0'; }
         else if (!realpath(p, r.path)) r.path[0] = '\0';
     };
     add("/proc/self/exe", true);
@@ -506,7 +497,7 @@ static WCHAR *host_parent_image(DWORD pid)
     if (stat(proc_exe, &tgt_st) != 0) return nullptr;
     for (int i = 0; i < proclist_n_rt; i++)
         if (proclist_rt[i].dev == tgt_st.st_dev && proclist_rt[i].ino == tgt_st.st_ino) return nullptr;
-    if (!readlink_exe_stripped(proc_exe, target)) return nullptr;
+    if (!tt_exe_link_path(proc_exe, target)) return nullptr;
     for (int i = 0; i < proclist_n_rt; i++)
         if (proclist_rt[i].path[0] && !strcmp(proclist_rt[i].path, target)) return nullptr;
     char *win = tt_unix_to_win(target);

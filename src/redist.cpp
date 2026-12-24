@@ -48,6 +48,7 @@
 #include "proclist.h"
 #include "ms_roots.h"
 #include "util/fd_io.h"
+#include "util/runtime_exe.h"
 #include "util/flock_ns.h"
 #include "util/poll_eintr.h"
 #include "util/guid.h"
@@ -228,10 +229,7 @@ std::string default_prefix()
 std::string self_exe()
 {
     char b[PATH_MAX];
-    ssize_t n = readlink("/proc/self/exe", b, sizeof b - 1);
-    if (n <= 0) return "";
-    b[n] = 0;
-    return b;
+    return tt_runtime_exec(b);
 }
 
 std::string sha256_hex(const std::string &data)

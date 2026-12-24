@@ -13,6 +13,7 @@
  */
 #include "titania.h"
 #include "util/ascii.h"
+#include "util/runtime_exe.h"
 #include "util/fnv1a.h"
 #include "util/str_conv.h"
 #include <dirent.h>
@@ -65,10 +66,7 @@ std::string apps_dir() { return data_home() + "/applications"; }
 std::string self_exe()
 {
     char b[PATH_MAX];
-    ssize_t n = readlink("/proc/self/exe", b, sizeof b - 1);
-    if (n <= 0) return "titania";
-    b[n] = 0;
-    return b;
+    return tt_exe_link_path("/proc/self/exe", b) ? b : "titania";   /* (written down: the new file after an update) */
 }
 
 void mkdirs(const std::string &p)

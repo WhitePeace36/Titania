@@ -9,6 +9,7 @@
 #include "titania.h"
 #include "prefix_tools.h"
 #include "util/ascii.h"
+#include "util/runtime_exe.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -414,13 +415,7 @@ std::vector<RtIdentity> own_runtimes(void)
         out.push_back(std::move(id));
     };
     char self[PATH_MAX];
-    ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
-    if (n > 0) {
-        self[n] = '\0';
-        const char *del = " (deleted)";
-        if (ends_with(self, del)) self[strlen(self) - strlen(del)] = '\0';
-        add(self);
-    }
+    if (tt_exe_link_path("/proc/self/exe", self)) add(self);
     char cands[4][PATH_MAX];
     if (tt_other_runtime_candidates(cands)) {
         for (int i = 0; i < 4; i++) if (cands[i][0]) add(cands[i]);
@@ -435,15 +430,10 @@ bool proc_is_titania_runtime(pid_t pid, const std::vector<RtIdentity> &rts)
     struct stat st;
     bool have_st = (stat(lp, &st) == 0);
     char target[PATH_MAX] = "";
-    ssize_t n = readlink(lp, target, sizeof target - 1);
-    if (n > 0) {
-        target[n] = '\0';
-        const char *del = " (deleted)";
-        if (ends_with(target, del)) target[strlen(target) - strlen(del)] = '\0';
-    }
+    const bool named = tt_exe_link_path(lp, target);
     for (const auto &rt : rts) {
         if (have_st && rt.ino && st.st_dev == rt.dev && st.st_ino == rt.ino) return true;
-        if (n > 0 && !rt.path.empty() && rt.path == target) return true;
+        if (named && !rt.path.empty() && rt.path == target) return true;
     }
     return false;
 }

@@ -19,6 +19,7 @@
 #include "titania.h"
 #include "prefix_tools.h"
 #include "util/wow64_mirror.h"
+#include "util/runtime_exe.h"
 #include "util/ascii.h"
 #include "nt_io.h"
 #include "console_session.h"
@@ -2523,10 +2524,8 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     struct stat mst;
     snprintf(spawn_fd, sizeof spawn_fd, "TITANIA_SPAWN_FD=3:%llu", fstat(mfd, &mst) ? 0ull : (unsigned long long)mst.st_ino);
     envp.push_back(spawn_fd); envp.push_back(NULL);
-    char self[PATH_MAX]; ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
+    char self[PATH_MAX];
     auto close_end_pipe = [&end_pipe]() { for (int &f : end_pipe) if (f >= 0) { close(f); f = -1; } };
-    if (sl <= 0) { posix_spawn_file_actions_destroy(&fa); close_std_tmp(); close_end_pipe(); abort_inh(); munmap(sh, size); close(mfd); return ERROR_FILE_NOT_FOUND; }
-    self[sl] = 0;
     char arg0[] = "titania";
     char *argv[] = { arg0, (char *)opt.exe.c_str(), NULL };
     pid_t pid;
@@ -2537,7 +2536,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     if (!child_il) child_il = (sh->flags & TT_SPAWN_ELEVATED) ? 12288u : 8192u;
     pthread_mutex_lock(&child_il_lock);
     const uint64_t created = spawn_times(sh)->created = tt_now_ft100();
-    int r = posix_spawn(&pid, self, &fa, NULL, argv, envp.data());
+    int r = posix_spawn(&pid, tt_runtime_exec(self), &fa, NULL, argv, envp.data());
     if (!r) child_il_record_locked(pid, child_il);
     pthread_mutex_unlock(&child_il_lock);
     posix_spawn_file_actions_destroy(&fa);
