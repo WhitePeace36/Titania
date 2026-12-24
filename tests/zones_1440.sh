@@ -2,6 +2,7 @@
 # zones_1440.sh TITANIA set|follow: tests/test_zones_1440.c in a prefix of its own (a zone that a program sets is that of the whole
 # prefix). follow: in a sandbox with an /etc of its own, whose zone changes from Vienna to Tokyo while the program runs,
 # then once more from no zone at all (no /etc/localtime).
+. "$(dirname "$0")/in_sandbox.sh"
 R=$1 T=test_zones_1440.exe
 if [ "$2" = in ]; then   # the second half of follow: /etc is $3/etc now, the PC's own is /mnt
     ( i=0; while [ ! -e "$3/ready" ] && [ $i -lt 400 ]; do sleep .05; i=$((i + 1)); done
