@@ -2008,4 +2008,4 @@ TT_EXPORTS("ucrtbase", crt_nls_ucrt, { "__crtCompareStringA", nullptr }, { "__cr
 #ifdef __x86_64__
     { "_longjmpex", nullptr }, { "_set_SSE2_enable", nullptr },
 #endif
-    { "__p__timezone", nullptr }, { "__p__daylight", nullptr }, { "__p__dstbias", nullptr })
+    { "__p__timezone", nullptr }, { "__p__daylight", nullptr }, { "__p__dstbias", nullptr }, { "_fmode", nullptr })
