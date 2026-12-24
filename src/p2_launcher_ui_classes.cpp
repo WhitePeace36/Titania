@@ -51,6 +51,7 @@
 extern uint8_t *tt_current_peb(void);
 
 #include <pthread.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <cmath>
 #include <cstdint>
@@ -11605,93 +11606,102 @@ static void kf_ensure_dir(const std::u16string &p)
     cdw((const WCHAR *)p.c_str(), nullptr);
 }
 
-static std::u16string kf_norm_path(std::u16string s)
+/* one of the two folders is the other or lies in it on the disk, whatever the spelling and the links; also when that cannot be told */
+static bool kf_nested(const std::u16string &a, const std::u16string &b)
 {
-    for (char16_t &c : s) if (c == u'/') c = u'\\';
-    while (s.size() > 3 && s.back() == u'\\') s.pop_back();
-    return to_lower_u16(s);
+    auto inside = [](std::string c, const std::string &parent) {
+        struct stat p, s;
+        if (stat(parent.c_str(), &p)) return errno != ENOENT && errno != ENOTDIR;   /* not there: nothing lies in it */
+        char *r;
+        while (!(r = realpath(c.c_str(), nullptr))) {   /* what is not there yet: the nearest folder above that is */
+            const size_t sl = c.rfind('/');
+            if (errno != ENOENT || !sl || sl == c.npos) return true;
+            c.resize(sl);
+        }
+        c = r;
+        free(r);
+        for (;;) {
+            if (stat(c.c_str(), &s) || (s.st_dev == p.st_dev && s.st_ino == p.st_ino)) return true;
+            if (c == "/") return false;
+            c.resize(std::max<size_t>(c.rfind('/'), 1));
+        }
+    };
+    char *ua = tt_win_to_unix(tt_u16_to_utf8(a).c_str()), *ub = tt_win_to_unix(tt_u16_to_utf8(b).c_str());
+    const bool r = !ua || !ub || inside(ua, ub) || inside(ub, ua);
+    free(ua);
+    free(ub);
+    return r;
 }
 
-static bool kf_path_is_subpath(const std::u16string &child, const std::u16string &parent)
-{
-    std::u16string c = kf_norm_path(child), p = kf_norm_path(parent);
-    if (c.empty() || p.empty()) return false;
-    if (c == p) return true;
-    if (p.back() == u'\\') return c.size() > p.size() && c.compare(0, p.size(), p) == 0;
-    return c.size() > p.size() && c.compare(0, p.size(), p) == 0 && c[p.size()] == u'\\';
-}
+struct KfItem { std::u16string rel; DWORD attrs, time[2], size[2]; };   /* rel: "\name" below the folder; as it was before the copy */
 
-static bool kf_copy_tree(const std::u16string &src, const std::u16string &dst, int depth = 0)
+/* what is in src\rel, a folder before its content; false when something cannot be listed, is a link or would meet a file in dst */
+static bool kf_list_tree(const std::u16string &src, const std::u16string &dst, const std::u16string &rel, std::vector<KfItem> &items, int depth = 0)
 {
-    if (depth > 64 || src.empty() || dst.empty()) return false;
-    if (tt_host_protected((const WCHAR *)src.c_str()) || tt_host_protected((const WCHAR *)dst.c_str())) return false;
-    if (kf_path_is_subpath(dst, src)) return false;
-    auto gfa = lookup_api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
-    DWORD sa = gfa ? gfa((const WCHAR *)src.c_str()) : 0xFFFFFFFFu;
-    if (sa == 0xFFFFFFFFu || !(sa & 0x10u) || (sa & 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */)) return false;
     auto fff = lookup_api<HANDLE (WINAPI *)(const WCHAR *, void *)>("kernel32", "FindFirstFileW");
     auto fnf = lookup_api<BOOL (WINAPI *)(HANDLE, void *)>("kernel32", "FindNextFileW");
     auto fc  = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "FindClose");
-    auto cfw = lookup_api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("kernel32", "CopyFileW");
+    auto gfa = lookup_api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
     auto gle = lookup_api<DWORD (WINAPI *)(void)>("kernel32", "GetLastError");
-    kf_ensure_dir(dst);
-    if (!kf_dir_exists(dst)) return false;
-    if (!fff || !fnf || !fc) return false;
+    if (depth > 64 || !fff || !fnf || !fc || !gfa || !gle) return false;
     struct FindDataW_ {
         DWORD attrs; DWORD ft[6]; DWORD sz_hi, sz_lo, r0, r1; WCHAR name[260]; WCHAR alt[14];
     } fd = {};
-    std::u16string pat = src + u"\\*";
-    HANDLE h = fff((const WCHAR *)pat.c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE) return gle && gle() == 2u /* ERROR_FILE_NOT_FOUND */;
+    HANDLE h = fff((const WCHAR *)(src + rel + u"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return false;
     bool ok = true;
     do {
         std::u16string nm((const char16_t *)fd.name);
         if (nm == u"." || nm == u"..") continue;
-        if (!tt_is_safe_win_child_name(nm) || (fd.attrs & 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */)) { ok = false; continue; }
-        std::u16string sp = src + u"\\" + nm;
-        std::u16string dp = dst + u"\\" + nm;
-        if (fd.attrs & 0x10u) {
-            if (!kf_copy_tree(sp, dp, depth + 1)) ok = false;
-        } else {
-            if (!cfw || !cfw((const WCHAR *)sp.c_str(), (const WCHAR *)dp.c_str(), FALSE)) ok = false;
-        }
+        const std::u16string r = rel + u"\\" + nm;
+        const DWORD there = gfa((const WCHAR *)(dst + r).c_str());
+        ok = tt_is_safe_win_child_name(nm) && !(fd.attrs & 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */) &&
+             (there == 0xFFFFFFFFu || (fd.attrs & there & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */));
+        if (!ok) break;
+        items.push_back({ r, fd.attrs, { fd.ft[4], fd.ft[5] }, { fd.sz_hi, fd.sz_lo } });
+        if ((fd.attrs & 0x10u) && !kf_list_tree(src, dst, r, items, depth + 1)) { ok = false; break; }
     } while (fnf(h, &fd));
+    if (ok && gle() != 18u /* ERROR_NO_MORE_FILES */) ok = false;   /* the listing broke off */
     fc(h);
     return ok;
 }
 
-static void kf_delete_tree(const std::u16string &dir)
+/* true: everything in src is in dst too and items says what; nothing in dst was overwritten */
+static bool kf_copy_tree(const std::u16string &src, const std::u16string &dst, std::vector<KfItem> &items)
 {
-    if (dir.empty() || tt_host_protected((const WCHAR *)dir.c_str())) return;
-    auto gfa = lookup_api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
-    DWORD a = gfa ? gfa((const WCHAR *)dir.c_str()) : 0xFFFFFFFFu;
-    if (a == 0xFFFFFFFFu || (a & 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */)) return;
-#if defined(__i386__)
-#pragma pack(push, 1)
-#endif
-    struct ShfoW_ {
-        HWND hwnd;
-        UINT wFunc;
-        const WCHAR *pFrom;
-        const WCHAR *pTo;
-        WORD fFlags;
-        BOOL fAnyOperationsAborted;
-        void *hNameMappings;
-        const WCHAR *lpszProgressTitle;
-    };
-#if defined(__i386__)
-#pragma pack(pop)
-#endif
-    auto fn_shfo = lookup_api<int (WINAPI *)(ShfoW_ *)>("shell32", "SHFileOperationW");
-    if (!fn_shfo) return;
-    std::u16string from = dir;
-    from.push_back(0);
-    from.push_back(0);
-    ShfoW_ op = {};
-    op.wFunc = 3u /* FO_DELETE */;
-    op.pFrom = (const WCHAR *)from.c_str();
-    op.fFlags = 0x0004u | 0x0010u | 0x0400u /* FOF_SILENT|FOF_NOCONFIRMATION|FOF_NOERRORUI */;
-    fn_shfo(&op);
+    if (tt_host_protected((const WCHAR *)src.c_str()) || tt_host_protected((const WCHAR *)dst.c_str()) || kf_nested(src, dst)) return false;
+    auto cfw = lookup_api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("kernel32", "CopyFileW");
+    if (!cfw || !kf_list_tree(src, dst, {}, items)) return false;
+    kf_ensure_dir(dst);
+    if (!kf_dir_exists(dst)) return false;
+    for (const KfItem &i : items) {
+        const std::u16string to = dst + i.rel;
+        if (i.attrs & 0x10u) {
+            kf_ensure_dir(to);
+            if (!kf_dir_exists(to)) return false;
+        } else if (!cfw((const WCHAR *)(src + i.rel).c_str(), (const WCHAR *)to.c_str(), TRUE /* fail if it exists */)) return false;
+    }
+    return true;
+}
+
+/* only what was copied: a file that was added or written to since, and the folders above it, stay */
+static void kf_delete_copied(const std::u16string &src, const std::vector<KfItem> &items)
+{
+    auto gfx = lookup_api<BOOL (WINAPI *)(const WCHAR *, int, void *)>("kernel32", "GetFileAttributesExW");
+    auto sfa = lookup_api<BOOL (WINAPI *)(const WCHAR *, DWORD)>("kernel32", "SetFileAttributesW");
+    auto df = lookup_api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW");
+    auto rd = lookup_api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "RemoveDirectoryW");
+    if (!gfx || !sfa || !df || !rd) return;
+    for (size_t k = items.size(); k--;) {
+        const KfItem &i = items[k];
+        const std::u16string p = src + i.rel;
+        struct { DWORD attrs, ft[6], size[2]; } now;
+        if (i.attrs & 0x10u) { rd((const WCHAR *)p.c_str()); continue; }   /* (only an empty one goes) */
+        if (!gfx((const WCHAR *)p.c_str(), 0, &now) || memcmp(&now.ft[4], i.time, sizeof i.time) || memcmp(now.size, i.size, sizeof i.size)) continue;
+        if (now.attrs & 1u /* FILE_ATTRIBUTE_READONLY */) sfa((const WCHAR *)p.c_str(), now.attrs & ~1u);
+        df((const WCHAR *)p.c_str());
+    }
+    rd((const WCHAR *)src.c_str());
 }
 
 static HRESULT kf_resolve_path_locked(const GUID &id, DWORD flags, std::u16string &out, int depth = 0)
@@ -12220,10 +12230,16 @@ public:
         if (!tt_probe_guid_ref(rfid, &id)) return E_INVALIDARG;
         std::u16string target;
         if (!tt_read_guest_wstr(pszTargetPath, target) || target.empty()) return E_INVALIDARG;
+        auto expand = lookup_api<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("kernel32", "ExpandEnvironmentStringsW");
+        auto full = lookup_api<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "GetFullPathNameW");
+        WCHAR exp[260], dir[260];
+        const DWORD n = expand ? expand((const WCHAR *)target.c_str(), exp, 260) : 0;
+        if (!n || n > 260) return (HRESULT)0x800700CEu;   /* ERROR_FILENAME_EXCED_RANGE, as the setter says */
 
         pthread_mutex_lock(&g_kf_mu);
         auto it = g_custom_kfs.find(GuidKey{ id });
-        int32_t category = it != g_custom_kfs.end() ? it->second.category : 0;
+        const bool custom = it != g_custom_kfs.end();
+        int32_t category = custom ? it->second.category : 0;
         for (const auto &kf : kKnownFolders) if (kf.id == id) category = kf.category;
         if (!category || category == 1 || category == 2) {
             pthread_mutex_unlock(&g_kf_mu);
@@ -12233,14 +12249,19 @@ public:
         kf_resolve_path_locked(id, 0x4000u /* KF_FLAG_DONT_VERIFY */, old_path);
         pthread_mutex_unlock(&g_kf_mu);
 
+        std::vector<KfItem> items;
         bool copied = false;
-        if ((flags & 0x200u /* KF_REDIRECT_COPY_CONTENTS */) && !old_path.empty() &&
-            normalize_kf_path(old_path) != normalize_kf_path(target) && kf_dir_exists(old_path)) {
-            copied = kf_copy_tree(old_path, target);
-            if (!copied) return E_FAIL;   /* the folder stays where its files are */
+        if ((flags & 0x200u /* KF_REDIRECT_COPY_CONTENTS */) && kf_dir_exists(old_path)) {
+            const bool absolute = (n > 3 && exp[1] == ':' && (exp[2] == '\\' || exp[2] == '/')) || (n > 2 && exp[0] == '\\' && exp[1] == '\\');
+            const DWORD len = absolute && full ? full(exp, 260, dir, nullptr) : 0;
+            if (!len || len >= 260) return E_FAIL;
+            if (normalize_kf_path(old_path) != normalize_kf_path((const char16_t *)dir)) {
+                copied = kf_copy_tree(old_path, (const char16_t *)dir, items);
+                if (!copied) return E_FAIL;   /* the folder stays where its files are */
+            }
         }
-        HRESULT hr = tt_kf_set_path(&id, 0, nullptr, (const WCHAR *)target.c_str());
-        if (hr >= 0 && copied && (flags & 0x400u /* KF_REDIRECT_DEL_SOURCE_CONTENTS */)) kf_delete_tree(old_path);
+        HRESULT hr = tt_kf_set_path(&id, 0, nullptr, custom ? exp : (const WCHAR *)target.c_str());
+        if (hr >= 0 && copied && (flags & 0x400u /* KF_REDIRECT_DEL_SOURCE_CONTENTS */)) kf_delete_copied(old_path, items);
         return hr;
     }
 };

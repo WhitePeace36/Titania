@@ -308,8 +308,20 @@ static void test_fw(void)
             HR(CALL(rules, L"Remove", NULL, vs(L"so1440")), S_OK);
             INT(CALL0(rules, L"Count", &v), v, before);
         }
+        if ((r = obj(L"HNetCfg.FWRule"))) {   /* a block rule stays refused and is not in the list */
+            EXCEPINFO ei = { 0 };
+            HR(PUT(r, L"Name", vs(L"so1440 block")), S_OK);
+            HR(PUT(r, L"Action", vi(0)), S_OK);
+            VARIANT o; VariantInit(&o); V_VT(&o) = VT_DISPATCH; V_DISPATCH(&o) = r;
+            HR(inv(rules, L"Add", DISPATCH_METHOD, NULL, &ei, ARGS(o)), DISP_E_EXCEPTION);
+            HR(ei.scode, HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED));
+            INT(CALL0(rules, L"Count", &v), v, before);
+        }
         IDispatch_Release(rules);
     }
+    EXCEPINFO ei = { 0 };
+    HR(inv(p, L"BlockAllInboundTraffic", DISPATCH_PROPERTYPUT, NULL, &ei, ARGS(vi(2), vb(TRUE))), DISP_E_EXCEPTION);
+    HR(ei.scode, HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED));
     IDispatch_Release(p);
 }
 
@@ -458,6 +470,60 @@ static BOOL known_is(REFKNOWNFOLDERID id, const WCHAR *want)
     CoTaskMemFree(p);
     return ok;
 }
+static void text_at(int line, const WCHAR *name, const char *want)   /* the file below dir is there with this text */
+{
+    char b[64] = ""; DWORD n = 0; HANDLE h = CreateFileW(in_dir(name), GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE || !ReadFile(h, b, sizeof b - 1, &n, NULL) || strcmp(b, want)) {
+        printf("FAIL line %d: '%ls' has '%s', want '%s'\n", line, name, b, want); fails++;
+    }
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+}
+#define TEXT_IS(name, want) text_at(__LINE__, name, want)
+/* Pictures is in p\Pics, with a folder of the same name in it */
+static HRESULT move_pics(IKnownFolderManager *m, const WCHAR *target)
+{
+    WCHAR to[MAX_PATH];   /* in_dir uses its buffers again */
+    wcscpy(to, target);
+    CreateDirectoryW(in_dir(L"p"), NULL); CreateDirectoryW(in_dir(L"p\\Pics"), NULL); CreateDirectoryW(in_dir(L"p\\Pics\\Pics"), NULL);
+    write_file(in_dir(L"p\\Pics\\top.txt"), "top");
+    write_file(in_dir(L"p\\Pics\\Pics\\only.txt"), "only");
+    HR(SHSetFolderPathW(CSIDL_MYPICTURES, NULL, 0, in_dir(L"p\\Pics")), S_OK);
+    return IKnownFolderManager_Redirect(m, &FOLDERID_Pictures, NULL, KF_REDIRECT_COPY_CONTENTS | KF_REDIRECT_DEL_SOURCE_CONTENTS, to, 0, NULL, NULL);
+}
+#define STAYS(to) do { HR(move_pics(m, to), E_FAIL); TEXT_IS(L"p\\Pics\\top.txt", "top"); TEXT_IS(L"p\\Pics\\Pics\\only.txt", "only"); \
+                       CHECK(known_is(&FOLDERID_Pictures, in_dir(L"p\\Pics"))); } while (0)
+static void redirect_loses_nothing(IKnownFolderManager *m)
+{
+    WCHAR cwd[MAX_PATH];
+    STAYS(in_dir(L"p"));                    /* the parent */
+    CreateDirectoryW(in_dir(L"full"), NULL); CreateDirectoryW(in_dir(L"full\\Pics"), NULL);
+    write_file(in_dir(L"full\\Pics\\only.txt"), "another");
+    STAYS(in_dir(L"full"));                 /* a file of the same name */
+    TEXT_IS(L"full\\Pics\\only.txt", "another");
+    CHECK(!there(in_dir(L"full\\top.txt")));
+
+    /* a variable in the target: the files land where the folder is afterwards; a relative path: nowhere */
+    GetCurrentDirectoryW(MAX_PATH, cwd);
+    CHECK(SetCurrentDirectoryW(dir));
+    STAYS(L"rel\\pics");
+    STAYS(L"%SO1440_NONE%\\pics");
+    CreateDirectoryW(in_dir(L"var"), NULL); CreateDirectoryW(in_dir(L"var\\Pics"), NULL);
+    write_file(in_dir(L"var\\Pics\\other.txt"), "other");
+    SetEnvironmentVariableW(L"SO1440_DIR", dir);
+    HR(move_pics(m, L"%SO1440_DIR%\\var"), S_OK);
+    CHECK(known_is(&FOLDERID_Pictures, in_dir(L"var")) && !there(in_dir(L"%SO1440_DIR%")) && !there(in_dir(L"p\\Pics")));
+    TEXT_IS(L"var\\top.txt", "top"); TEXT_IS(L"var\\Pics\\only.txt", "only"); TEXT_IS(L"var\\Pics\\other.txt", "other");
+    CHECK(SetCurrentDirectoryW(cwd));
+
+    STAYS(in_dir(L"p\\Pics\\Pics"));        /* a folder in it, one that is not there yet */
+    STAYS(in_dir(L"p\\Pics\\new\\deep"));
+    CHECK(!there(in_dir(L"p\\Pics\\new")));
+    CHECK(CreateSymbolicLinkW(in_dir(L"up"), in_dir(L"p"), SYMBOLIC_LINK_FLAG_DIRECTORY));
+    CHECK(CreateSymbolicLinkW(in_dir(L"in"), in_dir(L"p\\Pics"), SYMBOLIC_LINK_FLAG_DIRECTORY));
+    STAYS(in_dir(L"up"));                   /* the same through links */
+    STAYS(in_dir(L"in"));
+    STAYS(in_dir(L"in\\new"));
+}
 static void test_folders(void)
 {
     WCHAR b[MAX_PATH], c[MAX_PATH], old[MAX_PATH], pics[MAX_PATH], prof[MAX_PATH];
@@ -497,6 +563,7 @@ static void test_folders(void)
         HR(IKnownFolderManager_Redirect(m, &FOLDERID_Pictures, NULL, KF_REDIRECT_COPY_CONTENTS | KF_REDIRECT_DEL_SOURCE_CONTENTS, in_dir(L"newpics"), 0, NULL, NULL), S_OK);
         CHECK(known_is(&FOLDERID_Pictures, in_dir(L"newpics")) && there(in_dir(L"newpics\\p.txt")) && !there(in_dir(L"oldpics\\p.txt")));
         CHECK(FAILED(IKnownFolderManager_Redirect(m, &FOLDERID_Windows, NULL, 0, dir, 0, NULL, NULL)));
+        redirect_loses_nothing(m);
         IKnownFolderManager_Release(m);
     }
     /* back, as a setup program writes them */
