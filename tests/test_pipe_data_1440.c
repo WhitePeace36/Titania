@@ -5,6 +5,8 @@
  *           ended with C000014B, the data was lost; within one process it was right: test_ports_1440 closed). It ends when the other end
  *           closes, with its thread, or with its process, and then nothing of it is left. Win11 26100: q1440.broken.write.*.overlapped.
  *           own_handle_closed, recorded in one process; a pipe does not know in which process its ends are.
+ *           Writes of the other end, which nobody will read, end with 109 or C000014B at once, also when a part of one has been read (PDX-1).
+ *           `closed one`: a single write waits in each socket, for the run without io_uring, where several have no order yet (URR-5).
  *  place    the same while a new instance is made in the place of the closed one, or a new pipe of the name.
  */
 #include <windows.h>
@@ -22,22 +24,25 @@ static int fails;
 static BYTE data[400000];
 
 /* ---- the same calls here (at[0]) or in the other process (at[1]) */
-enum { SERVER, CLIENT, PEEK, READ, WRITE, CONNECT, CLOSE, BEGIN, STATE };
+enum { SERVER, CLIENT, PEEK, READ, WRITE, CONNECT, CLOSE, BEGIN, STATE, BLOCK, BLOCKED };
 typedef struct { int op, h; DWORD a, b; char name[80]; } ask;
 typedef struct { BOOL ok; DWORD err, n; ULONGLONG x; } answer;
 static HANDLE ends[4], to, from, other;
 static struct { OVERLAPPED ov[60]; int used; } begun;
 static BYTE buf[sizeof data];
+static DWORD overlapped = FILE_FLAG_OVERLAPPED;   /* the other process: ends[3] is not */
+static struct { HANDLE h, thread; DWORD size; answer r; } block;
+static DWORD WINAPI blocks(void *p) { (void)p; block.r.ok = WriteFile(block.h, data, block.size, &block.r.n, NULL); block.r.err = GetLastError(); return 0; }
 static answer act(const ask *q)
 {
     answer r = { 0 }; DWORD m = PIPE_READMODE_MESSAGE; HANDLE *h = &ends[q->h];
     SetLastError(0);
     switch (q->op) {
     case SERVER:   /* a: message pipe, b: instances */
-        *h = CreateNamedPipeA(q->name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, q->a ? PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE : 0, q->b, QUOTA, QUOTA, 0, NULL);
+        *h = CreateNamedPipeA(q->name, PIPE_ACCESS_DUPLEX | (q->h == 3 ? overlapped : FILE_FLAG_OVERLAPPED), q->a ? PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE : 0, q->b, QUOTA, QUOTA, 0, NULL);
         r.ok = *h != INVALID_HANDLE_VALUE; break;
     case CLIENT:   /* a: message pipe */
-        *h = CreateFileA(q->name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+        *h = CreateFileA(q->name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, q->h == 3 ? overlapped : FILE_FLAG_OVERLAPPED, NULL);
         r.ok = *h != INVALID_HANDLE_VALUE && (!q->a || SetNamedPipeHandleState(*h, &m, NULL, NULL)); break;
     case PEEK: r.ok = PeekNamedPipe(*h, NULL, 0, NULL, &r.n, NULL); break;
     case READ: case WRITE: {   /* a: bytes. To the end, but not for ever */
@@ -54,11 +59,20 @@ static answer act(const ask *q)
     case CONNECT: r.ok = ConnectNamedPipe(*h, &begun.ov[59]); break;
     case CLOSE: r.ok = CloseHandle(*h); break;
     case BEGIN: {   /* a: bytes, b: from here in data */
-        OVERLAPPED *ov = &begun.ov[begun.used++];
+        OVERLAPPED *ov = &begun.ov[r.x = begun.used++];
         ov->hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
         r.ok = WriteFile(*h, data + q->b, q->a, NULL, ov); break;
     }
     case STATE: r.ok = TRUE; r.x = begun.ov[q->a].Internal; r.n = (DWORD)begun.ov[q->a].InternalHigh; break;
+    case BLOCK:   /* a: bytes, in a thread, until it waits */
+        block.h = *h; block.size = q->a; memset(&block.r, 0, sizeof block.r); block.thread = CreateThread(NULL, 0, blocks, NULL, 0, NULL);
+        r.ok = WaitForSingleObject(block.thread, 50) == WAIT_TIMEOUT; break;
+    case BLOCKED: {
+        BOOL hung = WaitForSingleObject(block.thread, SOON);
+        if (hung) { CancelSynchronousIo(block.thread); WaitForSingleObject(block.thread, SOON); }
+        CloseHandle(block.thread); block.r.x = hung;
+        return block.r;
+    }
     }
     r.err = GetLastError();
     return r;
@@ -119,10 +133,11 @@ static void pair(int msg, int writer_there, int client_writes, int h, DWORD inst
     CHECK(r.ok, "%s: the client: %lu", t, r.err);
 }
 static void new_name(void) { sprintf(name, "\\\\.\\pipe\\tt_data_%lu_%d", GetCurrentProcessId(), serial++); }
-static void begin(int there, int h, DWORD n, DWORD from_here)
+static int begin(int there, int h, DWORD n, DWORD from_here)
 {
     answer r = at(there, BEGIN, h, n, from_here, NULL);
     CHECK(!r.ok && r.err == ERROR_IO_PENDING, "%s: the write of %lu bytes waits: %d, %lu", t, n, r.ok, r.err);
+    return (int)r.x;
 }
 static BOOL is(int there, int i, DWORD state, DWORD n)   /* soon */
 {
@@ -178,7 +193,7 @@ static int entries(const char *what)   /* of this process in /proc */
     if (h != INVALID_HANDLE_VALUE) { do n++; while (FindNextFileA(h, &f)); FindClose(h); }
     return n;
 }
-static void test_closed(void)
+static void test_closed(int one)
 {
     char title[100]; answer r; int files = 0, threads = 0;
     t = title;
@@ -193,9 +208,9 @@ static void test_closed(void)
         CHECK(is(0, 0, 0x103, 0) && is(0, 1, 0x103, 0) && WaitForSingleObject(begun.ov[0].hEvent, 0) == WAIT_TIMEOUT, "%s: both wait after CloseHandle", t);
         r = at(1, PEEK, 0, 0, 0, NULL);
         CHECK(r.ok && r.n >= QUOTA * 2, "%s: PeekNamedPipe: %d, %lu, %lu bytes", t, r.ok, r.err, r.n);
-        for (int k = 0; k < 2; k++) {   /* nobody would read it */
+        for (ULONGLONG k = 0; k < 2; k++) {   /* nobody would read it. Above the quota it pends first, as before (what Windows does is not recorded) */
             r = at(1, WRITE, 0, k ? QUOTA * 2 : 5, 0, NULL);
-            CHECK(!r.ok && r.err == ERROR_NO_DATA && !r.x, "%s: the other end writes %d: %d, %lu, waited %I64u", t, k, r.ok, r.err, r.x);
+            CHECK(!r.ok && r.err == (k ? ERROR_BROKEN_PIPE : ERROR_NO_DATA) && r.x == k, "%s: the other end writes %d: %d, %lu, waited %I64u", t, (int)k, r.ok, r.err, r.x);
         }
         if (cl) { r = at(1, CONNECT, 0, 0, 0, NULL); CHECK(!r.ok && r.err == ERROR_NO_DATA, "%s: ConnectNamedPipe: %d, %lu", t, r.ok, r.err); }
         take(1, 0, QUOTA * 2, 0, "the first write"); take(1, 0, 100, QUOTA * 2, "the second one");
@@ -212,20 +227,39 @@ static void test_closed(void)
         /* both have a write that waits: the one of the end that lives on ends at once */
         sprintf(title, "%s, %s writes, both ends", type, who);
         new_name(); pair(msg, 0, cl, 0, 1);
-        begin(1, 0, QUOTA * 2, 0);
+        int theirs = begin(1, 0, QUOTA * 2, 0);
         for (int i = 0; i < 40 && !at(0, BEGIN, 0, QUOTA, i * QUOTA, NULL).err; i++) {}
         CloseHandle(ends[0]);
-        CHECK(is(1, turn * 4 + msg * 2 + cl, BROKEN, 0), "%s: the write of the other end", t);
+        CHECK(is(1, theirs, BROKEN, 0), "%s: the write of the other end", t);
         take(1, 0, begun.used * QUOTA, 0, "all that was written");
         CHECK(is(0, begun.used - 1, 0, QUOTA), "%s: the last write", t);
         finished(1, 0); at(1, CLOSE, 0, 0, 0, NULL); reset();
+        /* the same with a long message of the other end that is read in part, once a blocking write */
+        for (int blocking = 0; msg && blocking < 2; blocking++) {
+            int h = blocking ? 3 : 0;
+            sprintf(title, "%s, %s writes, %s of the other end is read in part", type, who, blocking ? "a blocking write" : "an overlapped write");
+            new_name(); pair(msg, 0, cl, h, 1);
+            r = at(1, WRITE, h, 100, 0, NULL); CHECK(r.ok, "%s: a short one before it: %lu", t, r.err);
+            if (blocking) { r = at(1, BLOCK, h, sizeof data, 0, NULL); CHECK(r.ok, "%s: it waits", t); }
+            else theirs = begin(1, h, sizeof data, 0);
+            take(0, h, 100, 0, "the short one");
+            r = at(0, READ, h, 100, 0, NULL);
+            CHECK(!r.ok && r.err == ERROR_MORE_DATA && r.n == 100, "%s: a part: %d, %lu, %lu bytes", t, r.ok, r.err, r.n);
+            CHECK(!WriteFile(ends[h], data, QUOTA * 2, NULL, &begun.ov[0]) && GetLastError() == ERROR_IO_PENDING, "%s: a write of this end waits: %lu", t, GetLastError());
+            CloseHandle(ends[h]);
+            if (blocking) { r = at(1, BLOCKED, 0, 0, 0, NULL); CHECK(!r.x && !r.ok && r.err == ERROR_BROKEN_PIPE && !r.n, "%s: it ends: hung %I64u, %d, %lu, %lu bytes", t, r.x, r.ok, r.err, r.n); }
+            else CHECK(is(1, theirs, BROKEN, 0), "%s: it ends", t);
+            take(1, h, QUOTA * 2, 0, "what this end wrote");
+            CHECK(is(0, 0, 0, QUOTA * 2), "%s: the write of this end", t);
+            finished(1, h); at(1, CLOSE, h, 0, 0, NULL); reset();
+        }
         /* writes that fill the socket: the last two wait for room in it */
         sprintf(title, "%s, %s writes, pieces", type, who);
         new_name(); pair(msg, 0, cl, 0, 1);
         for (int i = 0; i < 40 && !at(0, BEGIN, 0, QUOTA, i * QUOTA, NULL).err; i++) {}
-        begin(0, 0, QUOTA, begun.used * QUOTA);
+        if (!one) begin(0, 0, QUOTA, begun.used * QUOTA);
         CloseHandle(ends[0]);
-        CHECK(is(0, begun.used - 2, 0x103, 0) && is(0, begun.used - 1, 0x103, 0), "%s: the last two wait after CloseHandle", t);
+        CHECK((one || is(0, begun.used - 2, 0x103, 0)) && is(0, begun.used - 1, 0x103, 0), "%s: the last two wait after CloseHandle", t);
         take(1, 0, begun.used * QUOTA, 0, "all pieces");
         CHECK(is(0, begun.used - 2, 0, QUOTA) && is(0, begun.used - 1, 0, QUOTA), "%s: the last two have ended", t);
         finished(1, 0); at(1, CLOSE, 0, 0, 0, NULL); reset();
@@ -302,10 +336,10 @@ int main(int argc, char **argv)
     const char *what = argc > 1 ? argv[1] : "";
     setvbuf(stdout, NULL, _IONBF, 0);
     for (DWORD i = 0; i < sizeof data; i++) data[i] = (BYTE)(i * 7 + i / 256);
-    if (!strcmp(what, "child")) return child();
+    if (!strcmp(what, "child")) { overlapped = 0; return child(); }
     go = CreateEventA(NULL, FALSE, FALSE, NULL);
     start_other();
-    if (!strcmp(what, "closed")) test_closed();
+    if (!strcmp(what, "closed")) test_closed(argc > 2);
     else if (!strcmp(what, "place")) test_place();
     else fails = printf("which test?\n");
     end_other(FALSE);

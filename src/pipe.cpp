@@ -71,6 +71,7 @@ extern bool tt_vm_cow_materialize(void *addr, size_t len);   /* src/kernel32_vm.
 
 extern bool tt_async_accept(HANDLE h, tt_object *o, void *ov, int listen_fd);
 extern void tt_async_cancel_all(HANDLE h, tt_object *o, DWORD status);
+extern bool tt_async_write_thread(const tt_object *o);   /* iocp.cpp */
 extern int tt_async_io(HANDLE h, tt_object *o, void *ov, void *buf, DWORD n, bool write, DWORD *done, void (WINAPI *apc)(DWORD, DWORD, void *), bool already_pending = false, uint64_t issuer_override = 0, DWORD *err_out = nullptr, tt_thread *issuer_th_override = nullptr);
 extern void *tt_sec_capture_pipe_token(int level, bool effective_only);
 extern void tt_sec_ref_pipe_token(void *tok);
@@ -2931,13 +2932,14 @@ static int xpw_try_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD 
     if (!n) return 0;
     int my_d = p->server ? 0 : 1;
     uint32_t Q = p->server ? sl->out_size : sl->in_size;
-    if (!Q || n <= Q || other_closed(p, o->u.file.fd)) return 0;   /* (closed: the send says so) */
+    if (!Q || n <= Q) return 0;
     uint64_t g = p->server ? __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) : p->gen;
     if (!g) return 0;
     uint32_t *peer_rd_pend = p->server ? &sl->c_rd_pend : &sl->s_rd_pend;
     /* Never divert to sidecar if AF_UNIX already has unread bytes (FIFO) or peer already has an armed reader. */
     if (conn_sock_used(sl, my_d) != 0 || __atomic_load_n(peer_rd_pend, __ATOMIC_SEQ_CST) != 0) return 0;
-    if (__atomic_load_n(&sl->pw_flags, __ATOMIC_ACQUIRE) & 2u) return 0;
+    if (__atomic_load_n(&sl->pw_flags, __ATOMIC_ACQUIRE) & 2u)   /* that of a closed end, which waits on: this write pends and ends, as with a sidecar of its own */
+        return __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) == g && writes_on(p) ? xpw_defer_write_impl(o, p, buf, n, ov) : 0;
     std::string sp = pw_sidecar_path(p->n, p->slot, g);
     guard(p->n);
     if (__atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) != g ||
@@ -3866,10 +3868,15 @@ static void end_disconnect(tt_object *o, tt_pipe *p, bool writes_wait)
     if (ns_slot *sl = writes_wait ? slot_of(p) : nullptr) {
         guard(p->n);
         if (p->server || sl->gen == p->gen) __atomic_or_fetch(&sl->c_sqos, end_bit(WRITES_ON, p->server), __ATOMIC_SEQ_CST);
-        fchmod(p->n->fd, 0600);   /* a sidecar of the other end */
         unguard(p->n);
-        char gone[4096];   /* what nobody reads any more: whoever waits for room in the socket finds it closed */
-        while (fd >= 0 && recv(fd, gone, sizeof gone, MSG_DONTWAIT) > 0) {}
+        {   /* what nobody reads any more: whoever waits for room in the socket, or until a long message is taken, finds this end closed. In
+             * one go: a read of another thread could take such a message in between, and its rest would stay here */
+            char gone[4096];
+            tt::ScopedLock l(p->rl);
+            while (fd >= 0 && recv(fd, gone, sizeof gone, MSG_DONTWAIT) > 0) {}
+            p->left_drop();
+        }
+        fchmod(p->n->fd, 0600);   /* a sidecar of the other end, a flush */
     }
     pipe_fd_unref(p);
 }
@@ -3938,7 +3945,7 @@ void tt_pipe_last_close(tt_object *o)
         }
         if (sh) xpw_signal_cancel(p, nullptr, nullptr, (DWORD)ST_CANCELLED);
         /* overlapped writes to another process wait on, as those in this one above */
-        const bool writes_wait = !sh && (__atomic_load_n(&p->xpw_busy, __ATOMIC_ACQUIRE) || tt_async_behind(o, true));
+        const bool writes_wait = !sh && (__atomic_load_n(&p->xpw_busy, __ATOMIC_ACQUIRE) || tt_async_behind(o, true) || tt_async_write_thread(o));
         release_instance(p, writes_wait);
         end_disconnect(o, p, writes_wait);
     }

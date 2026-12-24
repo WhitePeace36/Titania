@@ -1651,6 +1651,14 @@ static bool cancel_matching(tt_object *o, OVERLAPPED_ *ov, tt_thread *only, DWOR
         }
     return any;
 }
+/* a write of the object waits in a thread of its own (no io_uring), which tt_async_behind does not know */
+bool tt_async_write_thread(const tt_object *o)
+{
+    if (__atomic_load_n(&o->async_io_inflight, __ATOMIC_SEQ_CST) == 0) return false;
+    tt::ScopedLock l(pend_lock);
+    for (const pending *p : pend) if (p->o == o && p->write) return true;
+    return false;
+}
 extern bool tt_uring_cancel_busy(tt_object *o, void *ov, tt_thread *only, bool files = false);
 extern bool tt_uring_finishing(const tt_object *o);
 extern "C" volatile int tt_process_exiting;

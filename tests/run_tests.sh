@@ -5616,6 +5616,7 @@ run "test_start_cost_1440 early (R2: what runs before main() in every process, i
 run "test_start_cost_1440 cost (R2: a warm start of a small program, instructions counted)" "START COST 1440 OK" skip="^SKIP: " env PIPEWIRE_REMOTE=titania-no-such-server sh ../../tests/start_cost_1440.sh ../titania cost
 run "test_late_library_1440 (STV-1: nine calls that load ICU answer in a program that has used up its descriptors, they do not end it)" "LATE LIBRARY OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh ../../tests/late_library_1440.sh ../titania
 run "test_pipe_data_1440 closed (PIP-1b: an overlapped write that waits when its own handle is closed is still read by another process; it ends with the other end, its thread or its process)" "PIPE DATA OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_pipe_data_1440.exe closed
+run "test_pipe_data_1440 closed without io_uring (PDX-2: writes that wait for room in a thread of their own)" "PIPE DATA OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_IO_URING=0 ../titania test_pipe_data_1440.exe closed one
 run "test_pipe_data_1440 place (PIP-1b: the same while a new instance, or a new pipe of the name, takes the place of the closed one)" "PIPE DATA OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_pipe_data_1440.exe place
 par_flush
 par_flush_serial
