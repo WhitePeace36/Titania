@@ -9,6 +9,7 @@
  *   msi.exe wixl PATH          query, install and remove a package built by wixl (msitools)
  *   msi.exe services G D B     service actions of tests/msi_svc.wxs packages (a service, a driver, a failing one)
  *   msi.exe names              registry keys that would name another key (a prefix of its own: tests/own_prefix.h)
+ *   msi.exe sandbox            msiexec started from a sandbox has no more rights than the sandbox
  *   msi.exe camarker PATH      (deferred custom action) write PATH
  *   msi.exe caserver PATH      DLL custom actions of both architectures (tests/msi_ca.c, tests/msi_ca.wxs):
  *                              the other architecture's run in a custom action server */
@@ -3027,27 +3028,111 @@ static void test_disable_rollback(const char *pkg)
     DeleteFileA(marker); DeleteFileA(pkgd);
 }
 
-/* a custom action that suspends the installation (1604): nothing is rolled back, it stays as far as it got (bug,
- * review 182 F5: it was rolled back) */
-static void test_suspend(const char *pkg)
+/* a function of msi_ca.c as a custom action of a package */
+static void add_dll_action(MSIHANDLE db, const char *fn, int type, int at)
 {
-    char marker[MAX_PATH], f[MAX_PATH], pkgs[MAX_PATH], dll[MAX_PATH];
-    GetTempPathA(MAX_PATH, marker);
-    strcat(marker, "msirollback.txt");
-    snprintf(f, sizeof f, "%s\\readme.txt", INSTDIR);
+    char dll[MAX_PATH];
+    MSIHANDLE v, rec;
     snprintf(dll, sizeof dll, "%s\\%s", dir, sizeof(void *) == 8 ? "msi_ca64.dll" : "msi_ca32.dll");
-    path(pkgs, "app_suspend.msi");
-    CHECK(CopyFileA(pkg, pkgs, FALSE));
-    MSIHANDLE db, v, rec;
-    CHECKR(MsiOpenDatabaseA(pkgs, MSIDBOPEN_TRANSACT, &db), 0);
     sql(db, "CREATE TABLE `Binary` (`Name` CHAR(72) NOT NULL, `Data` OBJECT NOT NULL PRIMARY KEY `Name`)");
-    sql(db, "INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES ('Suspend', 1025, 'CADLL', 'CaSuspend')");
-    sql(db, "INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('Suspend', '', 6450)");
+    sqlf(db, "INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES ('DllAction', %d, 'CADLL', '%s')", type, fn);
+    sqlf(db, "INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('DllAction', '', %d)", at);
     CHECKR(MsiDatabaseOpenViewA(db, "INSERT INTO `Binary` (`Name`, `Data`) VALUES ('CADLL', ?)", &v), 0);
     rec = MsiCreateRecord(1);
     CHECKR(MsiRecordSetStreamA(rec, 1, dll), 0);
     CHECKR(MsiViewExecute(v, rec), 0);
     MsiCloseHandle(rec); MsiViewClose(v); MsiCloseHandle(v);
+}
+
+/* the exit code of a program started with a token (NULL: the own one) */
+static DWORD run_as(HANDLE token, char *cmd)
+{
+    STARTUPINFOA si = { sizeof si };
+    PROCESS_INFORMATION pi;
+    DWORD code = 0;
+    if (!(token ? CreateProcessAsUserA(token, NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi) : CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi))) return GetLastError();
+    if (WaitForSingleObject(pi.hProcess, 20000)) TerminateProcess(pi.hProcess, 0);
+    else GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    return code;
+}
+/* a program with a LUA_TOKEN token sandboxes itself further and starts the builtin msiexec with a package of its own: the package's
+ * code must not write HKLM (row NTS-1: msiexec took the marks of the sandbox away). Kinds: an app container, a restricting SID,
+ * Administrators disabled together with LUA_TOKEN (NTS-2: here the caller makes that token) */
+static int sandbox_program(int kind, const char *pkg)
+{
+    char cmd[MAX_PATH * 2];
+    BYTE sid[SECURITY_MAX_SID_SIZE], sid2[SECURITY_MAX_SID_SIZE];
+    DWORD n = sizeof sid, n2 = sizeof sid2;
+    HANDLE tok, box = NULL;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &tok)) return 1;
+    snprintf(cmd, sizeof cmd, "msiexec /i \"%s\" /qn", pkg);
+    if (kind == 0) {
+        LONG (WINAPI *lowbox)(HANDLE *, HANDLE, ACCESS_MASK, void *, void *, ULONG, void *, ULONG, HANDLE *) = (void *)GetProcAddress(GetModuleHandleA("ntdll"), "NtCreateLowBoxToken");
+        PSID ac;
+        if (!ConvertStringSidToSidA("S-1-15-2-1440-2-3-4-5-6-7", &ac)) return 2;
+        LONG st = lowbox(&box, tok, TOKEN_ALL_ACCESS, NULL, ac, 0, NULL, 0, NULL);
+        LocalFree(ac);
+        if (st) return 3;
+    } else if (kind == 1) {
+        LONG (WINAPI *filter)(HANDLE, ULONG, void *, void *, void *, HANDLE *) = (void *)GetProcAddress(GetModuleHandleA("ntdll"), "NtFilterToken");
+        struct { DWORD count; SID_AND_ATTRIBUTES a[2]; } r = { 2, { { sid, 0 }, { sid2, 0 } } };
+        if (!CreateWellKnownSid(WinWorldSid, NULL, sid, &n) || !CreateWellKnownSid(WinBuiltinUsersSid, NULL, sid2, &n2)) return 2;
+        if (filter(tok, 4 /* LUA_TOKEN */, NULL, NULL, &r, &box)) return 3;
+    }
+    return (int)run_as(box, cmd);
+}
+static int test_sandbox(void)
+{
+    static const char *const name[] = { "app container", "restricting SID", "Administrators disabled" };
+    char pkg[MAX_PATH], cmd[MAX_PATH * 2];
+    BYTE sid[SECURITY_MAX_SID_SIZE];
+    SID_AND_ATTRIBUTES adm = { sid, 0 };
+    DWORD n = sizeof sid, code;
+    MSIHANDLE db;
+    HANDLE tok, lua;
+    GetTempPathA(MAX_PATH, testdir);
+    strcat(testdir, "msitest");
+    CreateDirectoryA(testdir, NULL);
+    copy_fixture("msi_store.cab");
+    path(pkg, "sandbox.msi");
+    write_package(pkg, 0);
+    CHECKR(MsiOpenDatabaseA(pkg, MSIDBOPEN_TRANSACT, &db), 0);
+    add_dll_action(db, "CaKey", 1, 10);
+    CHECKR(MsiDatabaseCommit(db), 0);
+    MsiCloseHandle(db);
+    snprintf(cmd, sizeof cmd, "msiexec /i \"%s\" /qn", pkg);
+    CHECKR(run_as(NULL, cmd), 0x144000);   /* the action runs and an administrator may */
+    CHECKR(RegDeleteKeyA(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiSandbox"), 0);
+    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &tok));
+    CHECK(CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, sid, &n));
+    for (int kind = 0; kind < 3; kind++) {
+        CHECK(CreateRestrictedToken(tok, 4 /* LUA_TOKEN */, kind == 2, &adm, 0, NULL, 0, NULL, &lua));
+        snprintf(cmd, sizeof cmd, "\"%s\" sandboxed %d \"%s\"", selfexe, kind, pkg);
+        code = run_as(lua, cmd);
+        CloseHandle(lua);
+        if (code != 0x144000 + ERROR_ACCESS_DENIED) { printf("FAIL %s: msiexec said %lx\n", name[kind], code); fails++; }
+        CHECKR(RegDeleteKeyA(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiSandbox"), ERROR_FILE_NOT_FOUND);
+    }
+    CloseHandle(tok);
+    DeleteFileA(pkg);
+    puts(fails ? "MSI SANDBOX FAILED" : "MSI SANDBOX OK");
+    return fails != 0;
+}
+
+/* a custom action that suspends the installation (1604): nothing is rolled back, it stays as far as it got (bug,
+ * review 182 F5: it was rolled back) */
+static void test_suspend(const char *pkg)
+{
+    char marker[MAX_PATH], f[MAX_PATH], pkgs[MAX_PATH];
+    GetTempPathA(MAX_PATH, marker);
+    strcat(marker, "msirollback.txt");
+    snprintf(f, sizeof f, "%s\\readme.txt", INSTDIR);
+    path(pkgs, "app_suspend.msi");
+    CHECK(CopyFileA(pkg, pkgs, FALSE));
+    MSIHANDLE db;
+    CHECKR(MsiOpenDatabaseA(pkgs, MSIDBOPEN_TRANSACT, &db), 0);
+    add_dll_action(db, "CaSuspend", 1025, 6450);
     CHECKR(MsiDatabaseCommit(db), 0);
     MsiCloseHandle(db);
     MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
@@ -5439,6 +5524,8 @@ int main(int argc, char **argv)
         if ((f = fopen(elev, "wb"))) { fputs(IsUserAnAdmin() ? "elevated" : "filtered", f); fclose(f); }
         return 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "sandbox")) return test_sandbox();
+    if (argc > 3 && !strcmp(argv[1], "sandboxed")) return sandbox_program(atoi(argv[2]), argv[3]);
     if (argc > 1 && !strcmp(argv[1], "msiexecuac")) {   /* run with TITANIA_UAC=1 (tests/run_tests.sh) */
         char pkg[MAX_PATH];
         GetTempPathA(MAX_PATH, testdir);

@@ -173,7 +173,6 @@ struct token {
     bool label_explicit;         /* SetKernelObjectSecurity(LABEL) cleared SE_SACL_AUTO_INHERITED */
     bool primary_in_use;         /* token is already assigned as a process primary token */
     uint8_t acct;                /* TOK_ACCT_USER or NT AUTHORITY\{System,LocalService,NetworkService} */
-    bool lua;                    /* CreateRestrictedToken(LUA_TOKEN) of an elevated token: tt_process_lua */
     bool src_advapi;             /* LogonUser token: TokenSource "Advapi  " instead of "User32 " */
 };
 inline DWORD token_session(const token *tk) { return tk->other_session ? !tt_session_id() : tt_session_id(); }

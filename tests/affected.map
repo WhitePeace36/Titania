@@ -10963,5 +10963,5 @@ src/security_access.cpp        ^test_nt_answers_1440\b
 src/spawn.cpp                  ^test_nt_answers_1440\b
 src/syscall.cpp                ^test_nt_answers_1440\b
 src/util/wow64_out.h           ^test_nt_answers_1440\b
-src/misc.cpp                   ^test_nt_answers_1440\b
-src/security_internal.h        ^test_nt_answers_1440\b
+src/security.cpp               ^msi:
+src/security_access.cpp        ^msi:

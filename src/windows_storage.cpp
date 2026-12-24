@@ -3911,7 +3911,7 @@ static WINAPI HRESULT tt_ws_SHKnownFolderToCSIDL(const GUID *rfid, int *csidl)
 static WINAPI BOOL tt_ws_SHTestTokenMembership(HANDLE hToken, ULONG ulRID)
 {
     (void)hToken;
-    /* DOMAIN_ALIAS_RID_ADMINS (544) -> IsUserAnAdmin; DOMAIN_ALIAS_RID_USERS (545) -> TRUE */
+    /* DOMAIN_ALIAS_RID_ADMINS (544) -> tt_elevated; DOMAIN_ALIAS_RID_USERS (545) -> TRUE */
     if (ulRID == 544) return tt_ws_IsUserAnAdmin();
     if (ulRID == 545) return TRUE;
     return FALSE;

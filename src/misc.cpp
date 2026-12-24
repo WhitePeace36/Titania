@@ -699,8 +699,7 @@ static WINAPI LPWSTR *tt_CommandLineToArgvW(LPCWSTR cl, int *argc)
     tt_set_last_error(argv ? 0 : ERROR_NOT_ENOUGH_MEMORY);
     return argv;
 }
-bool tt_admin_enabled(void);   /* security.cpp */
-static WINAPI BOOL tt_IsUserAnAdmin(void) { return tt_admin_enabled(); }   /* a wrapper for CheckTokenMembership (documented) */
+static WINAPI BOOL tt_IsUserAnAdmin(void) { return tt_elevated; }
 
 TT_EXPORTS("shell32", shell32,
     TT_X(SHGetFolderPathW), TT_X(SHGetFolderPathA), TT_X(SHGetFolderPathAndSubDirW), TT_X(SHGetFolderPathAndSubDirA),

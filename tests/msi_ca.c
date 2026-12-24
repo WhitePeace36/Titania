@@ -192,6 +192,12 @@ UINT __stdcall CaLeakDatabase(MSIHANDLE h) { return MsiGetActiveDatabase(h) ? ER
 UINT __stdcall CaFail(MSIHANDLE h) { (void)h; return ERROR_INSTALL_FAILURE; }
 /* suspend: the installation stops as far as it got, nothing is rolled back (tests/msi.c test_suspend) */
 UINT __stdcall CaSuspend(MSIHANDLE h) { (void)h; return ERROR_INSTALL_SUSPEND; }
+/* sandbox: the installer ends here and says whether code of a package may write HKLM (tests/msi.c test_sandbox) */
+UINT __stdcall CaKey(MSIHANDLE h)
+{
+    HKEY k; (void)h;
+    ExitProcess(0x144000 + RegCreateKeyExA(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiSandbox", 0, NULL, REG_OPTION_VOLATILE, KEY_WRITE, NULL, &k, NULL));
+}
 /* "skip": ERROR_NO_MORE_ITEMS passes through to MsiDoAction */
 UINT __stdcall CaSkip(MSIHANDLE h) { (void)h; return ERROR_NO_MORE_ITEMS; }
 /* a crash in the server fails the action, not the installer */

@@ -100,26 +100,16 @@ static std::string compat_layers(const WCHAR *win_path)
     for (char &c : layer) c = (char)tolower((unsigned char)c);
     return layer;
 }
-/* the process's token is an elevated one that lost its administrator only through LUA_TOKEN: what starts as an administrator
- * (manifest, msiexec) does so from it as from UAC's filtered token; Windows would ask or refuse to start it */
-static bool tt_process_lua(void)
-{
-    if (!tt_sec_limited) return false;
-    token *t = process_token();
-    tt::ScopedLock l(t->lock);
-    return t->lua && t->elevated && !t->nrestrict && !(t->deny_only & (t->deny_only - 1)) && token_il(t) >= 12288;
-}
 /* whether the program starting in this process is elevated (process.cpp, once the main image is mapped,
  * before any of its code or DLL entry point runs): see the comment at tt_elevated */
 void tt_token_main_image(const WCHAR *win_path, const char *manifest, size_t len)
 {
     /* An explicit primary token from CreateProcessAsUser (adopted in tt_spawn_child_init) is authoritative */
-    const bool lua = tt_process_lua();
-    if (!lua && tt_spawn_info && (tt_spawn_info->flags & TT_SPAWN_HAS_TOKEN) && tt_spawn_info->token_size) return;
+    if (tt_spawn_info && (tt_spawn_info->flags & TT_SPAWN_HAS_TOKEN) && tt_spawn_info->token_size) return;
     std::string layer = compat_layers(win_path);
     bool invoker = layer.find("runasinvoker") != std::string::npos, admin = layer.find("runasadmin") != std::string::npos;
     extern void tt_token_refresh_elevation(void);
-    if (tt_elevated && !lua) {                              /* the default mode, an elevated parent or runas */
+    if (tt_elevated) {                                      /* the default mode, an elevated parent or runas */
         if (invoker && !tt_spawn_info && !uac_on()) {       /* the per-program switch to the user's token */
             TT_TRACE("UAC: RunAsInvoker: the program starts with the filtered token\n");
             tt_elevated = false;
@@ -145,7 +135,7 @@ void tt_token_main_image(const WCHAR *win_path, const char *manifest, size_t len
 /* the builtin msiexec: elevated in either mode */
 void tt_token_elevate_process(void)
 {
-    if (tt_elevated && !tt_process_lua()) return;
+    if (tt_elevated) return;
     extern void tt_token_refresh_elevation(void);
     tt_elevated = true;
     tt_token_refresh_elevation();
@@ -393,7 +383,7 @@ token *token_copy(token *src, DWORD kind)
     t->nprivs = src->nprivs; memcpy(t->p, src->p, sizeof t->p);
     t->deny_only = src->deny_only; t->nrestrict = src->nrestrict; t->restrict_sids = src->restrict_sids;
     t->filtered = src->filtered; t->write_restricted = src->write_restricted; t->elevated = src->elevated; t->owner_admins = src->owner_admins; t->group = src->group; t->il = src->il;
-    t->other_session = src->other_session; t->acct = src->acct; t->src_advapi = src->src_advapi; t->lua = src->lua;
+    t->other_session = src->other_session; t->acct = src->acct; t->src_advapi = src->src_advapi;
     if (src->dacl) t->dacl = new std::vector<BYTE>(*src->dacl);
     return t;
 }
@@ -422,7 +412,6 @@ void tt_token_refresh_elevation(void)
     token *t = __atomic_load_n(&proc_tok, __ATOMIC_ACQUIRE);
     if (!t) return;
     tt::ScopedLock l(t->lock);
-    if (t->lua) { t->lua = t->filtered = false; t->deny_only = 0; tt_sec_limited = false; }   /* (tt_process_lua) */
     t->elevated = tt_elevated;
     t->owner_admins = tt_elevated;
     t->nprivs = tt_elevated ? ADMIN_PRIVS : STANDARD_PRIVS;
