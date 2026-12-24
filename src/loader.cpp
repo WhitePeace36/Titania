@@ -1634,6 +1634,31 @@ extern "C" const uint8_t tt_builtin_thunk_head[TT_BUILTIN_THUNK_HEAD_LEN] = {
 #endif
 enum : uint32_t { NT_BODY_JMP = TT_BUILTIN_THUNK_HEAD_LEN };
 static_assert(NT_BODY_JMP == sizeof tt_builtin_thunk_head && NT_BODY_JMP + 6 <= LAZY_THUNK, "lazy export thunk fits its slot");
+#ifndef __x86_64__
+/* NtQueryInformationProcess, the stub that works wherever a program copies it to, also out of the file (Windows 11 26100: q1440.stub.*):
+ * behind "mov eax, n" it finds itself, and a byte of the image base below says whether it is relocated: 4Bh, it is not, and
+ * fs:[0C0h] leads into the system call. Windows' stub is longer than a slot here, so that ours always says 4Bh. */
+static const uint8_t wow64_qip_tail[27] = {
+    0xE8, 0, 0, 0, 0, 0x5A,                         /* call +0; pop edx */
+    0x80, 0x7A, 0x14, 0x4B, 0x75, 0x0E,             /* cmp byte [edx + 14h], 4Bh; jne */
+    0x64, 0xFF, 0x15, 0xC0, 0, 0, 0,                /* call fs:[0C0h] */
+    0xC2, 0x14, 0,                                  /* ret 14h */
+    0, 0, 0, 0x4B, 0xBA,
+};
+static_assert(5 + sizeof wow64_qip_tail == LAZY_THUNK);
+/* The high half of the numbers that Windows gives these stubs, wow64cpu's short way for the call (the 20 stubs recorded and the
+ * neighbours of them; for the others it is not known). Titania's transition takes the low half. */
+static const struct { uint16_t num, high; } wow64_ssn_high[] = {
+    { 0x04, 0x0D }, { 0x06, 0x1A }, { 0x07, 0x1B }, { 0x0F, 0x03 }, { 0x2C, 0x07 }, { 0x2D, 0x03 }, { 0x31, 0x05 }, { 0x34, 0x06 },
+    { 0x44, 0x04 }, { 0x5B, 0x1D }, { 0x19B, 0x0A }, { 0x1D3, 0x02 }, { 0x1D4, 0x01 },
+};
+/* mov eax, n; mov edx, Wow64SystemServiceCall; call edx; ret */
+static inline bool is_wow64_stub(const uint8_t *b)
+{
+    return b[0] == 0xB8 && b[5] == 0xBA && b[10] == 0xFF && b[11] == 0xD2 && (b[12] == 0xC2 || b[12] == 0xC3);
+}
+static inline bool is_wow64_qip_stub(const uint8_t *b) { return b[0] == 0xB8 && !memcmp(b + 5, wow64_qip_tail, sizeof wow64_qip_tail); }
+#endif
 static inline bool is_builtin_thunk_head(const uint8_t *b)
 {
     if (!memcmp(b, tt_builtin_thunk_head, NT_BODY_JMP)) return true;
@@ -1730,7 +1755,8 @@ __attribute__((noinline, no_stack_protector)) WINAPI void *tt_ntdll_hooked_slow(
         return nullptr;
 #else
     const uint8_t *b = (const uint8_t *)fn;
-    if (b[0] == 0xB8 && b[5] == 0xBA && b[10] == 0xFF && b[11] == 0xD2 && (b[12] == 0xC2 || b[12] == 0xC3)) {
+    if (is_wow64_qip_stub(b)) return nullptr;
+    if (is_wow64_stub(b)) {
         extern void *tt_ntdll_wow64_syscall(void);
         void *sc = tt_ntdll_wow64_syscall();
         uint32_t target = 0;
@@ -2913,28 +2939,31 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             }
             pdata_add(thunk_rva, thunk_rva + NT_BODY_JMP + (direct ? 6u : 8u), thunk_uw);
 #else
-            bool wow64_stub = false;
+            bool wow64_stub = false, qip = false;
             int w64_ssn = -1, w64_nargs = 0;
             if (is_ntdll && en && !relay && L.nt_body) {
                 extern int tt_syscall_stub_info32(const char *name, int *nargs_out);
                 w64_ssn = tt_syscall_stub_info32(en, &w64_nargs);
                 wow64_stub = w64_ssn >= 0;
+                qip = wow64_stub && !strcmp(en, "NtQueryInformationProcess");
             }
             if (thunks || disk_sum) {
                 memset(jmp, 0xCC, sizeof jmp);
                 if (wow64_stub) {
                     /* Win11 WOW64 syscall stub: mov eax, ssn; mov edx, Wow64SystemServiceCall; call edx; ret nargs*4 */
                     uint32_t ssn32 = (uint32_t)w64_ssn;
+                    for (auto &s : wow64_ssn_high) if (s.num == ssn32) { ssn32 |= (uint32_t)s.high << 16; break; }
                     uint32_t sc_va = image_base + L.nt_body_rva + NT_BODY_WOW64_SYSCALL_OFF;
                     jmp[0] = 0xB8; memcpy(jmp + 1, &ssn32, 4);
                     jmp[5] = 0xBA; memcpy(jmp + 6, &sc_va, 4);
                     jmp[10] = 0xFF; jmp[11] = 0xD2;
                     if (w64_nargs == 0) {
-                        jmp[12] = 0xC3;
+                        jmp[12] = 0xC3; jmp[13] = 0x8D; jmp[14] = 0x49; jmp[15] = 0;   /* ret; Windows' padding: lea ecx, [ecx] */
                     } else {
                         uint16_t pop = (uint16_t)(w64_nargs * 4);
-                        jmp[12] = 0xC2; memcpy(jmp + 13, &pop, 2);
+                        jmp[12] = 0xC2; memcpy(jmp + 13, &pop, 2); jmp[15] = 0x90;
                     }
+                    if (qip) memcpy(jmp + 5, wow64_qip_tail, sizeof wow64_qip_tail);
                 } else {
                     memcpy(jmp, tt_builtin_thunk_head, NT_BODY_JMP);
                     if (is_ntdll && en) {
@@ -2951,7 +2980,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
                     memcpy(jmp + NT_BODY_JMP + 2, &abs_slot, 4);
                 }
             }
-            reloc_add(thunk_rva + (wow64_stub ? 6u : (NT_BODY_JMP + 2u)));
+            if (!qip) reloc_add(thunk_rva + (wow64_stub ? 6u : (NT_BODY_JMP + 2u)));
 #endif
             if (thunks) memcpy(thunks + ti * LAZY_THUNK, jmp, LAZY_THUNK);
             if (disk_sum) pe_sum_at(sum, thunk_rva, jmp, LAZY_THUNK);
@@ -4146,7 +4175,7 @@ extern "C" const void *tt_builtin_thunk_target(const void *p)
             return p;
         }
 #else
-        if (b[0] == 0xB8 && b[5] == 0xBA && b[10] == 0xFF && b[11] == 0xD2 && (b[12] == 0xC2 || b[12] == 0xC3)) {
+        if (is_wow64_stub(b) || is_wow64_qip_stub(b)) {
             slot = (uintptr_t)d.table + ((a - lo) / LAZY_THUNK) * sizeof(void *);
         } else {
             if (!is_builtin_thunk_head(b) || b[NT_BODY_JMP] != 0xFF || b[NT_BODY_JMP + 1] != 0x25) return p;
