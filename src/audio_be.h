@@ -80,6 +80,8 @@ public:
     }
     /* how many frames the server had taken or recorded, and when */
     uint64_t total(uint64_t *time) { const Set &v = read(); *time = v.time; return v.total; }
+    /* the same, 0 while the last quantum was before start() */
+    uint64_t total_since_start(uint64_t *time) { uint64_t n = total(time); return *time >= __atomic_load_n(&start_, __ATOMIC_ACQUIRE) ? n : 0; }
 private:
     static constexpr uint32_t RUNS = 32;   /* 200 ms of a Bluetooth device with a hole in each quantum of 7 ms */
     struct Run { uint64_t at, index, n; } runs_[RUNS] = {};
@@ -136,7 +138,7 @@ struct Stream {
     { (void)last_rt_seq; (void)expected_wseq; (void)abs_mono; return 0; }
     virtual void wake() {}                                      /* unblock a waiter in wait_event() */
     virtual void now(struct timespec *t) const { clock_gettime(CLOCK_MONOTONIC, t); }   /* wait_event()'s clock (the test's mock has its own) */
-    virtual uint64_t total_frames(uint64_t *time) = 0;          /* frames the server took (silence too) or recorded so far, and when it did that last */
+    virtual uint64_t total_frames(uint64_t *time) = 0;          /* frames the server took (silence too) or recorded so far, and when it did that last; 0: not since the start */
     virtual uint64_t read_time() = 0;                           /* capture: when the last frame that read() gave was recorded (QPC) */
 };
 

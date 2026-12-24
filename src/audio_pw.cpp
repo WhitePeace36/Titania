@@ -825,7 +825,7 @@ public:
         return (uint64_t)t.delay * t.rate.num * rate_ / t.rate.denom;
     }
     uint64_t heard(uint64_t now) override { return clock_.heard(now, rate_, __atomic_load_n(&quantum_, __ATOMIC_RELAXED)); }
-    uint64_t total_frames(uint64_t *time) override { return clock_.total(time); }
+    uint64_t total_frames(uint64_t *time) override { return clock_.total_since_start(time); }
     uint64_t read_time() override
     {
         uint64_t t, n = clock_.total(&t);

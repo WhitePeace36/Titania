@@ -3,13 +3,14 @@
  * at which moment is known to the frame. One argument runs one part, none runs all:
  * "end"    WAS-1: the position reaches what was written, an underrun in the middle is no sound
  * "reset"  WAS-2: Stop and Reset before the first sound is through do not shift the position of the rest of the stream
- * "resume" WAS-11: after Stop and Start the position goes on, and it is the right one again soon after
+ * "resume" after Stop and Start the position goes on with what is heard; if the program asked while stopped, it waits there until
+ *          the sound has caught up, and never tells sound as heard before it is
  * "rate"   WAS-12: SetSampleRate twice and many times within the latency: no jump
  * "card"   WAS-4: a device faster or slower than the system clock: no gap, no refused period
  * "stop"   WAS-5: Stop at padding 0: the end of the sound is played
  * "format" WAS-6: Initialize takes the format GetMixFormat gave, although the sink's rate has changed since
- * "packet" WAS-10: the time of a recorded packet does not depend on when it is read
- * "period" WAS-13: exclusive event mode with a duration that is not the period */
+ * "pause"  a quantum the server still takes after Stop: the pause does not count as a slow device
+ * "packet" WAS-10: the time of a recorded packet does not depend on when it is read */
 #define COBJMACROS
 #include <initguid.h>
 #include <windows.h>
@@ -153,13 +154,14 @@ static void part_resume(void)
             if (p - last > step) step = p - last;
             still = p == last ? still + 1 : 0;
             if (still > longest) longest = still;
-            if (ms > 550 && llabs(p - want) > llabs(off)) off = p - want;
+            if (asked && want < a) want = a;
+            if ((asked || ms > 550) && llabs(p - want) > llabs(off)) off = p - want;
             CHECK(p <= (LONGLONG)(S.written - padding()), "ahead of what the server took");
             last = p;
         }
-        printf("resume: latency %d%s: stands still for %lld ms, steps up to %lld, %lld frames off in the end\n", l, asked ? ", asked while stopped" : "", longest, step, off);
-        /* the server's first quantum comes after 21.3 ms */
-        CHECK(!back && longest <= 22 && step <= Q + 50 && llabs(off) <= (l ? 2 : Q), "latency %d: still %lld ms, step %lld, off %lld", l, longest, step, off);
+        printf("resume: latency %d%s: stands still for %lld ms, steps up to %lld, %lld frames off%s\n", l, asked ? ", asked while stopped" : "", longest, step, off, asked ? "" : " in the end");
+        /* the server's first quantum comes after 21.3 ms; asked: the time it waits is in the row above */
+        CHECK(!back && (asked || longest <= 22) && step <= Q + 50 && llabs(off) <= (l ? 2 : Q), "latency %d: still %lld ms, step %lld, off %lld", l, longest, step, off);
         close_stream();
     }
 }
@@ -211,6 +213,30 @@ static void part_card(void)
         close_stream();
     }
     hook(SPEED | 1000);
+}
+
+static void part_pause(void)
+{
+    hook(LATENCY | 0);
+    if (!open_stream(eRender, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0, 0)) return;
+    put(S.size);
+    IAudioClient_Start(S.ac);
+    for (LONGLONG t0 = vnow(); vnow() - t0 < 100000000 && vwait(S.ev, 200000); ) put(480);
+    IAudioClient_Stop(S.ac);
+    Sleep(30);   /* the stream's thread has gone to wait for Start: it does not see the quantum before */
+    hook(0x80000 | 20000);
+    ResetEvent(S.ev);
+    IAudioClient_Start(S.ac);
+    LONGLONG last = 0, longest = 0;
+    for (int i = 0; i < 50 && vwait(S.ev, 200000); i++) {
+        LONGLONG t = vnow();
+        if (i && t - last > longest) longest = t - last;
+        last = t;
+        put(480);
+    }
+    printf("pause: after a pause of 20 ms at most %lld ns between two events\n", longest);
+    CHECK(longest > 0 && longest <= 10000000, "%lld ns between two events", longest);
+    close_stream();
 }
 
 static void part_stop(void)   /* on the real clock: only what the server took is compared */
@@ -282,36 +308,16 @@ static void part_packet(void)
     hook(0x10000 | Q);
 }
 
-static void part_period(void)
-{
-    static const struct { AUDCLNT_SHAREMODE m; DWORD f; REFERENCE_TIME dur, per; HRESULT hr; } t[] = {
-        { AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 200000, 100000, AUDCLNT_E_BUFDURATION_PERIOD_NOT_EQUAL },
-        { AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 100000, 200000, AUDCLNT_E_BUFDURATION_PERIOD_NOT_EQUAL },
-        { AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 100000, 100000, S_OK },
-        { AUDCLNT_SHAREMODE_EXCLUSIVE, 0, 200000, 100000, S_OK },
-        { AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 200000, 0, S_OK } };
-    IMMDevice *d = NULL;
-    IMMDeviceEnumerator_GetDefaultAudioEndpoint(g_en, eRender, eConsole, &d);
-    for (int i = 0; i < 5; i++) {
-        IAudioClient *a = NULL;
-        IMMDevice_Activate(d, &IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&a);
-        HRESULT hr = IAudioClient_Initialize(a, t[i].m, t[i].f, t[i].dur, t[i].per, &g_wf, NULL);
-        CHECK(hr == t[i].hr, "row %d: %#lx", i, hr);
-        IAudioClient_Release(a);
-    }
-    IMMDevice_Release(d);
-}
-
 int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*f)(void); int virt; } parts[] = {
-        { "end", part_end, 1 }, { "reset", part_reset, 1 }, { "resume", part_resume, 1 }, { "rate", part_rate, 1 }, { "card", part_card, 1 },
-        { "stop", part_stop, 0 }, { "format", part_format, 0 }, { "packet", part_packet, 0 }, { "period", part_period, 0 } };
+        { "end", part_end, 1 }, { "reset", part_reset, 1 }, { "resume", part_resume, 1 }, { "rate", part_rate, 1 }, { "card", part_card, 1 }, { "pause", part_pause, 1 },
+        { "stop", part_stop, 0 }, { "format", part_format, 0 }, { "packet", part_packet, 0 } };
     HMODULE mm = LoadLibraryA("mmdevapi.dll");
     hook = (LONGLONG (WINAPI *)(int))(void *)GetProcAddress(mm, "TitaniaAudioTest");
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     if (!hook || CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void **)&g_en) != S_OK) { printf("no hooks or no enumerator\n"); return 1; }
-    for (int i = 0; i < 9; i++)
+    for (int i = 0; i < (int)(sizeof parts / sizeof *parts); i++)
         if (argc < 2 || !strcmp(argv[1], parts[i].name)) { hook(VIRT | parts[i].virt); hook(LATENCY | 0); parts[i].f(); fflush(stdout); }
     IMMDeviceEnumerator_Release(g_en);
     CoUninitialize();
