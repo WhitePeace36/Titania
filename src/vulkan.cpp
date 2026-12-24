@@ -3904,33 +3904,132 @@ static void submit_release_kms(const std::vector<submit_km_rel> &rels)
         tt_kmt_vk_keyed_mutex_release(r.km, r.key);
 }
 
-static void vk_wait_queue_for_km_release(VkQueue q, VkDevice dev, VkFence submitted_tmp_fence, bool is_submit2,
-                                         PFN_vkQueueSubmit real1, PFN_vkQueueSubmit2 real2)
+/* A submission that releases keyed mutexes: a thread of its queue waits until the card has finished it and releases them, the
+ * submit returns at once. The program may have to signal first what the submission waits for. The queue's submissions end in
+ * their order. The next acquire waits for the release (tt_kmt_vk_keyed_mutex_acquire). */
+struct km_pending {
+    VkFence fence;   /* ours */
+    std::vector<submit_km_rel> rels;
+};
+struct km_queue {
+    VkQueue q;
+    VkDevice dev;
+    PFN_vkWaitForFences wait;
+    PFN_vkGetFenceStatus status;
+    PFN_vkDestroyFence destroy;
+    pthread_t th;
+    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+    std::deque<km_pending> list;
+    bool stop = false;
+    VkResult lost = VK_SUCCESS;   /* a wait failed: the answer of the later submits */
+};
+static pthread_mutex_t km_lock = PTHREAD_MUTEX_INITIALIZER;   /* the list below and all in it; before a keyed mutex's own lock */
+static std::vector<km_queue *> *km_queues(void)
+{
+    static auto *v = new std::vector<km_queue *>();
+    return v;
+}
+static void *km_releaser(void *p)
+{
+    km_queue *k = (km_queue *)p;
+    pthread_mutex_lock(&km_lock);
+    for (;;) {
+        while (k->list.empty() && !k->stop) pthread_cond_wait(&k->cv, &km_lock);
+        if (k->list.empty()) break;
+        VkFence f = k->list.front().fence;
+        VkResult r;
+        do {   /* in pieces: a device may be destroyed with a submission that never ends */
+            pthread_mutex_unlock(&km_lock);
+            r = k->wait(k->dev, 1, &f, VK_TRUE, 100000000ull);
+            pthread_mutex_lock(&km_lock);
+        } while (r == VK_TIMEOUT && !k->stop);
+        if (r < 0) k->lost = r;
+        submit_release_kms(k->list.front().rels);   /* (none left if tt_vk_km_flush was first) */
+        k->destroy(k->dev, f, NULL);
+        k->list.pop_front();
+    }
+    pthread_mutex_unlock(&km_lock);
+    return nullptr;
+}
+/* caller holds km_lock. NULL: no thread */
+static km_queue *km_queue_of(VkQueue q, VkDevice dev, PFN_vkWaitForFences wf, PFN_vkGetFenceStatus gs, PFN_vkDestroyFence df)
+{
+    for (km_queue *k : *km_queues()) if (k->q == q && k->dev == dev) return k;
+    km_queue *k = new km_queue{ .q = q, .dev = dev, .wait = wf, .status = gs, .destroy = df, .th = {} };
+    sigset_t all, old;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &old);   /* process-directed signals go to Windows threads */
+    int e = pthread_create(&k->th, nullptr, km_releaser, k);
+    pthread_sigmask(SIG_SETMASK, &old, nullptr);
+    if (e) { delete k; return nullptr; }
+    km_queues()->push_back(k);
+    return k;
+}
+/* the releases whose submissions have ended happen now: a program that waited for its fence finds the mutex free at once */
+void tt_vk_km_flush(void)
+{
+    tt::ScopedLock l(km_lock);
+    for (km_queue *k : *km_queues())
+        for (km_pending &e : k->list) {
+            if (k->status(k->dev, e.fence) != VK_SUCCESS) break;
+            submit_release_kms(e.rels);
+            e.rels.clear();
+        }
+}
+static VkResult km_queue_lost(VkQueue q)
+{
+    tt::ScopedLock l(km_lock);
+    for (km_queue *k : *km_queues()) if (k->q == q) return k->lost;
+    return VK_SUCCESS;
+}
+static void km_device_destroyed(VkDevice dev)
+{
+    std::vector<km_queue *> gone;
+    {
+        tt::ScopedLock l(km_lock);
+        auto *v = km_queues();
+        for (size_t i = 0; i < v->size();) {
+            if ((*v)[i]->dev != dev) { i++; continue; }
+            gone.push_back((*v)[i]);
+            v->erase(v->begin() + (long)i);
+            gone.back()->stop = true;
+            pthread_cond_signal(&gone.back()->cv);
+        }
+    }
+    for (km_queue *k : gone) { pthread_join(k->th, nullptr); delete k; }
+}
+/* rels are released when the queue has finished what was submitted. f: a fence of ours that ends with it, or NULL.
+ * Without a device, fence or thread this waits here. */
+static VkResult km_release_when_done(VkQueue q, VkDevice dev, VkFence f, PFN_vkQueueSubmit real1, PFN_vkQueueSubmit2 real2, std::vector<submit_km_rel> &rels)
 {
     PFN_vkCreateFence cf = __atomic_load_n(&tt_real_vkCreateFence, __ATOMIC_ACQUIRE);
     PFN_vkWaitForFences wf = __atomic_load_n(&tt_real_vkWaitForFences, __ATOMIC_ACQUIRE);
+    PFN_vkGetFenceStatus gs = __atomic_load_n(&tt_real_vkGetFenceStatus, __ATOMIC_ACQUIRE);
     PFN_vkDestroyFence df = __atomic_load_n(&tt_real_vkDestroyFence, __ATOMIC_ACQUIRE);
-    if (submitted_tmp_fence != VK_NULL_HANDLE && dev != VK_NULL_HANDLE && wf && df) {
-        wf(dev, 1, &submitted_tmp_fence, VK_TRUE, UINT64_MAX);
-        df(dev, submitted_tmp_fence, NULL);
-        return;
-    }
-    if (dev != VK_NULL_HANDLE && cf && wf && df) {
+    if (!f && dev && cf && wf && gs && df) {   /* the program's own fence was needed for the submission: one more for us */
         VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, NULL, 0 };
-        VkFence f = VK_NULL_HANDLE;
-        if (cf(dev, &fci, NULL, &f) == VK_SUCCESS && f != VK_NULL_HANDLE) {
-            VkResult er = is_submit2 ? (real2 ? real2(q, 0, NULL, f) : VK_ERROR_EXTENSION_NOT_PRESENT)
-                                     : (real1 ? real1(q, 0, NULL, f) : VK_ERROR_EXTENSION_NOT_PRESENT);
-            if (er == VK_SUCCESS) {
-                wf(dev, 1, &f, VK_TRUE, UINT64_MAX);
-                df(dev, f, NULL);
-                return;
-            }
-            df(dev, f, NULL);
-        }
+        vk_nosuspend ns;
+        if (cf(dev, &fci, NULL, &f) != VK_SUCCESS) f = VK_NULL_HANDLE;
+        if (f && (real2 ? real2(q, 0, NULL, f) : real1(q, 0, NULL, f)) != VK_SUCCESS) { df(dev, f, NULL); f = VK_NULL_HANDLE; }
     }
-    PFN_vkQueueWaitIdle qwi = __atomic_load_n(&tt_real_vkQueueWaitIdle, __ATOMIC_ACQUIRE);
-    if (qwi) qwi(q);
+    VkResult r = VK_SUCCESS;
+    if (f && wf && gs && df) {
+        {
+            tt::ScopedLock l(km_lock);
+            if (km_queue *k = km_queue_of(q, dev, wf, gs, df)) {
+                for (const auto &m : rels) tt_kmt_vk_keyed_mutex_releasing(m.km);
+                k->list.push_back({ f, std::move(rels) });
+                pthread_cond_signal(&k->cv);
+                return VK_SUCCESS;
+            }
+        }
+        r = wf(dev, 1, &f, VK_TRUE, UINT64_MAX);
+        df(dev, f, NULL);
+    } else if (PFN_vkQueueWaitIdle qwi = __atomic_load_n(&tt_real_vkQueueWaitIdle, __ATOMIC_ACQUIRE)) {
+        r = qwi(q);
+    }
+    submit_release_kms(rels);
+    return r;
 }
 
 static __attribute__((noinline)) VkResult vk_queue_submit_win32_slow(
@@ -4015,6 +4114,7 @@ static __attribute__((noinline)) VkResult vk_queue_submit_win32_slow(
         return real_fn(q, submitCount, subs.data(), fence);
     }
 
+    if (VkResult lost = km_queue_lost(q)) return lost;
     VkDevice fence_dev = ambiguous ? VK_NULL_HANDLE : dev;
     PFN_vkCreateFence cf = __atomic_load_n(&tt_real_vkCreateFence, __ATOMIC_ACQUIRE);
     PFN_vkDestroyFence df = __atomic_load_n(&tt_real_vkDestroyFence, __ATOMIC_ACQUIRE);
@@ -4038,8 +4138,8 @@ static __attribute__((noinline)) VkResult vk_queue_submit_win32_slow(
             return sr;
         }
         if (need_rel) {
-            vk_wait_queue_for_km_release(q, fence_dev, tmp_fence, false, real_fn, NULL);
-            submit_release_kms(per_rels[i]);
+            sr = km_release_when_done(q, fence_dev, tmp_fence, real_fn, NULL, per_rels[i]);
+            if (sr != VK_SUCCESS) return sr;
         }
     }
     return VK_SUCCESS;
@@ -4114,6 +4214,7 @@ static __attribute__((noinline)) VkResult vk_queue_submit2_win32_slow(
         return real_fn(q, submitCount, subs.data(), fence);
     }
 
+    if (VkResult lost = km_queue_lost(q)) return lost;
     VkDevice fence_dev = ambiguous ? VK_NULL_HANDLE : dev;
     PFN_vkCreateFence cf = __atomic_load_n(&tt_real_vkCreateFence, __ATOMIC_ACQUIRE);
     PFN_vkDestroyFence df = __atomic_load_n(&tt_real_vkDestroyFence, __ATOMIC_ACQUIRE);
@@ -4137,8 +4238,8 @@ static __attribute__((noinline)) VkResult vk_queue_submit2_win32_slow(
             return sr;
         }
         if (need_rel) {
-            vk_wait_queue_for_km_release(q, fence_dev, tmp_fence, true, NULL, real_fn);
-            submit_release_kms(per_rels[i]);
+            sr = km_release_when_done(q, fence_dev, tmp_fence, NULL, real_fn, per_rels[i]);
+            if (sr != VK_SUCCESS) return sr;
         }
     }
     return VK_SUCCESS;
@@ -6698,6 +6799,7 @@ static VKT_WINAPI void tt_vk_special_vkDestroyDevice(VkDevice dev, const VkAlloc
 {
     (void)a;
     if (!dev) return;
+    km_device_destroyed(dev);
     multiplanar_device_destroyed(dev);
     cpu_icd_device_destroyed(dev);
     dev_dispatch_forget(dev);
