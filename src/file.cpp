@@ -3435,6 +3435,7 @@ static bool read_dosattrib(const char *path, const struct stat *st, DWORD *out, 
     }
     if (skip_dos_xattr) return false;
     tt_dos_attrib d;
+    errno = 0;
     if (!tt_dos_attrib_get(path, &d)) {
         if (no_xattr_out && (errno == ENOTSUP || errno == EOPNOTSUPP || errno == ENOSYS)) *no_xattr_out = 1;
         return false;
@@ -3446,7 +3447,8 @@ static bool read_dosattrib(const char *path, const struct stat *st, DWORD *out, 
 /* Lock-free st_dev -> fs_kind cache: eliminates per-call statfs(dir) thrashing across directories on local/no-xattr
  * filesystems and lets attrs_from_stat / attrs_from_stat_fd skip getxattr on mounts proven to lack user xattrs. */
 static constexpr uint8_t FS_KIND_UNKNOWN = 0, FS_KIND_LOCAL = 1, FS_KIND_NO_XATTR = 2, FS_KIND_NET = 3;
-static uint64_t g_dev_fs_cache[32];
+alignas(8) static uint64_t g_dev_fs_cache[32];
+static_assert(alignof(g_dev_fs_cache) >= 8, "g_dev_fs_cache must be 8-byte aligned");
 static inline unsigned dev_fs_slot(dev_t dev)
 {
     uint64_t d = (uint64_t)dev;
@@ -3524,36 +3526,43 @@ extern "C" DWORD tt_file_attrs_from_stat(const struct stat *st, const char *path
     struct dir_dos_tls { uint64_t hash; size_t len; uint64_t gen; int64_t until; uint8_t skip; };
     static __thread dir_dos_tls tls;
     if (path && st && !S_ISLNK(st->st_mode)) {
-        uint8_t kind = dev_fs_get(st->st_dev);
-        if (kind == FS_KIND_UNKNOWN) {
-            struct statfs fs;
-            if (!statfs(path, &fs)) {
-                const unsigned long t = (unsigned long)fs.f_type;
-                kind = is_no_xattr_fs_type(t) ? FS_KIND_NO_XATTR : (is_net_fs_type(t) ? FS_KIND_NET : FS_KIND_LOCAL);
-                dev_fs_put(st->st_dev, kind);
-            }
+        bool rewritten_lnk = false;
+        if ((st->st_mode & 0777) == 0777 && st->st_size == 0 && st->st_blocks == 0) {
+            struct stat ls;
+            rewritten_lnk = lstat(path, &ls) != 0 || S_ISLNK(ls.st_mode);
         }
-        if (kind == FS_KIND_NO_XATTR) {
-            skip = true;
-        } else if (kind == FS_KIND_NET) {
-            const char *sl = strrchr(path, '/');
-            if (sl) {
-                const size_t dlen = sl == path ? 1u : (size_t)(sl - path);
-                if (dlen < PATH_MAX) {
-                    const uint64_t dh = tt_fnv1a_64(path, dlen) ^ ((uint64_t)st->st_dev * 0x9e3779b97f4a7c15ULL);
-                    const uint64_t gen = __atomic_load_n(&g_dosattrs_mark_gen, __ATOMIC_ACQUIRE);
-                    const int64_t now = (int64_t)tt_host_monotonic_100ns();
-                    if (tls.hash == dh && tls.len == dlen && tls.gen == gen && now <= tls.until) {
-                        skip = tls.skip != 0;
-                    } else {
-                        char dir[PATH_MAX];
-                        memcpy(dir, path, dlen);
-                        dir[dlen] = 0;
-                        uint8_t s = getxattr(dir, TT_DIR_DOSATTRS_XATTR, nullptr, 0) >= 0 ? 0 : 1;
-                        tls = { dh, dlen, gen, now + 500000 /* 50 ms */, s };
-                        skip = s != 0;
+        if (!rewritten_lnk) {
+            uint8_t kind = dev_fs_get(st->st_dev);
+            if (kind == FS_KIND_UNKNOWN) {
+                struct statfs fs;
+                if (!statfs(path, &fs)) {
+                    const unsigned long t = (unsigned long)fs.f_type;
+                    kind = is_no_xattr_fs_type(t) ? FS_KIND_NO_XATTR : (is_net_fs_type(t) ? FS_KIND_NET : FS_KIND_LOCAL);
+                    dev_fs_put(st->st_dev, kind);
+                }
+            }
+            if (kind == FS_KIND_NO_XATTR) {
+                skip = true;
+            } else if (kind == FS_KIND_NET) {
+                const char *sl = strrchr(path, '/');
+                if (sl) {
+                    const size_t dlen = sl == path ? 1u : (size_t)(sl - path);
+                    if (dlen < PATH_MAX) {
+                        const uint64_t dh = tt_fnv1a_64(path, dlen) ^ ((uint64_t)st->st_dev * 0x9e3779b97f4a7c15ULL);
+                        const uint64_t gen = __atomic_load_n(&g_dosattrs_mark_gen, __ATOMIC_ACQUIRE);
+                        const int64_t now = (int64_t)tt_host_monotonic_100ns();
+                        if (tls.hash == dh && tls.len == dlen && tls.gen == gen && now <= tls.until) {
+                            skip = tls.skip != 0;
+                        } else {
+                            char dir[PATH_MAX];
+                            memcpy(dir, path, dlen);
+                            dir[dlen] = 0;
+                            uint8_t s = getxattr(dir, TT_DIR_DOSATTRS_XATTR, nullptr, 0) >= 0 ? 0 : 1;
+                            tls = { dh, dlen, gen, now + 500000 /* 50 ms */, s };
+                            skip = s != 0;
+                        }
+                        tls_valid = true;
                     }
-                    tls_valid = true;
                 }
             }
         }

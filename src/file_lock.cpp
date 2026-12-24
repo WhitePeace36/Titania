@@ -1112,10 +1112,29 @@ static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wai
             fl_ref(l);
             if (w->nt.ev) __atomic_add_fetch(&w->nt.ev->refs, 1, __ATOMIC_ACQ_REL);
             __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+            bool closed = false;
             {
                 tt::ScopedLock wg(flocks_wait_m);
-                flocks_waits.push_back(w);
-                fl_update_nwaits();
+                if (__atomic_load_n(&o->handles, __ATOMIC_SEQ_CST) <= 0) {
+                    closed = true;
+                } else {
+                    flocks_waits.push_back(w);
+                    fl_update_nwaits();
+                }
+            }
+            if (closed) {
+                if (w->nt.ev) tt_object_release(w->nt.ev);
+                if (me_obj) tt_object_release(me_obj);
+                if (ov_started) {
+                    __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC0000120 /* STATUS_CANCELLED */, __ATOMIC_SEQ_CST);
+                    tt_ov_wake_if_needed(ov);
+                } else if (ov) {
+                    __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC0000120, __ATOMIC_SEQ_CST);
+                }
+                fl_clear_busy(o.get(), w->busy);
+                tt_object_release(o.get()); fl_unref(w->l); delete w;
+                tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */);
+                return FALSE;
             }
             pthread_t th; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 64 << 10);
             pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);

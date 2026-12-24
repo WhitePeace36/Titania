@@ -312,7 +312,40 @@ static void test_hpp6(void)
     /* Set DOS HIDDEN attribute on f1 on local FS (C:) */
     CHECK(SetFileAttributesW(f1, FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_ARCHIVE), "SetFileAttributesW(HIDDEN)");
 
-    /* Also probe tmpfs (Z:\dev\shm) if writable — triggers no-xattr detection on tmpfs st_dev */
+    /* Review finding 2 & 3 (HPP-6):
+     * - Finding 3: cross-mount symlink (C: -> Z:\dev\shm) queried via NtQueryAttributesFile must not poison C:'s st_dev.
+     * - Finding 2: 0-byte user.DOSATTRIB xattr queried right after a tmpfs EOPNOTSUPP must not inherit stale errno and poison C:'s st_dev. */
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    NtQueryAttributesFile_fn pQaf = (NtQueryAttributesFile_fn)(void *)GetProcAddress(nt, "NtQueryAttributesFile");
+    NtQueryFullAttributesFile_fn pQfaf = (NtQueryFullAttributesFile_fn)(void *)GetProcAddress(nt, "NtQueryFullAttributesFile");
+    CHECK(pQaf != NULL && pQfaf != NULL, "NtQuery[Full]AttributesFile missing");
+
+    WCHAR lnk[MAX_PATH];
+    swprintf(lnk, MAX_PATH, L"%s\\lnk_shm", d1);
+    if (CreateSymbolicLinkW(lnk, L"Z:\\dev\\shm", 1 /* SYMBOLIC_LINK_FLAG_DIRECTORY */)) {
+        WCHAR nt_lnk[MAX_PATH + 8];
+        swprintf(nt_lnk, MAX_PATH + 8, L"\\??\\%s", lnk);
+        USTR_ ul = { (USHORT)(wcslen(nt_lnk) * 2), (USHORT)((wcslen(nt_lnk) + 1) * 2), nt_lnk };
+        OA_ oal = { sizeof(OA_), NULL, &ul, 0x40, NULL, NULL };
+        FBASIC_ fbl = {0};
+        if (pQaf) CHECK(pQaf(&oal, &fbl) == 0 && (fbl.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT),
+                        "cross-mount symlink NtQueryAttributesFile (attrs=0x%lx)", (unsigned long)fbl.FileAttributes);
+    }
+
+    /* Trigger guaranteed EOPNOTSUPP in host errno via procfs (Z:\proc\version lacks user xattrs on all Linux kernels),
+     * then immediately query a 0-byte user.DOSATTRIB file on C: — must NOT inherit stale errno and poison C:'s st_dev! */
+    DWORD ap = GetFileAttributesW(L"Z:\\proc\\version");
+    CHECK(ap != INVALID_FILE_ATTRIBUTES, "GetFileAttributesW(Z:\\proc\\version)");
+    WCHAR empty_xa[MAX_PATH] = {0};
+    if (GetEnvironmentVariableW(L"H7_EMPTY_XATTR_WIN", empty_xa, MAX_PATH) > 0) {
+        DWORD ae = GetFileAttributesW(empty_xa);
+        CHECK(ae != INVALID_FILE_ATTRIBUTES, "GetFileAttributesW on 0-byte user.DOSATTRIB file");
+        DWORD ah = GetFileAttributesW(f1);
+        CHECK(ah != INVALID_FILE_ATTRIBUTES && (ah & FILE_ATTRIBUTE_HIDDEN),
+              "HPP-6 finding 2: stale errno from 0-byte user.DOSATTRIB poisoned local C: volume (attrs=0x%lx)", (unsigned long)ah);
+    }
+
+    /* Probe tmpfs (Z:\dev\shm) if writable */
     WCHAR shmf[MAX_PATH];
     swprintf(shmf, MAX_PATH, L"Z:\\dev\\shm\\tt_hpp6_%lu.tmp", (unsigned long)GetCurrentProcessId());
     HANDLE hshm = CreateFileW(shmf, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -333,12 +366,8 @@ static void test_hpp6(void)
 
     /* Now alternate queries between d1 and d2 via NtQueryAttributesFile, NtQueryFullAttributesFile,
      * GetFileAttributesW, GetFileAttributesExW, GetFileInformationByHandle — verifies:
-     * 1) Local FS xattrs (HIDDEN on f1) were NOT disabled by probing tmpfs!
+     * 1) Local FS xattrs (HIDDEN on f1) were NOT disabled by probing tmpfs or 0-byte xattr or cross-mount symlink!
      * 2) Directory alternation returns accurate attributes and sizes! */
-    HMODULE nt = GetModuleHandleA("ntdll.dll");
-    NtQueryAttributesFile_fn pQaf = (NtQueryAttributesFile_fn)(void *)GetProcAddress(nt, "NtQueryAttributesFile");
-    NtQueryFullAttributesFile_fn pQfaf = (NtQueryFullAttributesFile_fn)(void *)GetProcAddress(nt, "NtQueryFullAttributesFile");
-    CHECK(pQaf != NULL && pQfaf != NULL, "NtQuery[Full]AttributesFile missing");
 
     WCHAR nt1[MAX_PATH + 8], nt2[MAX_PATH + 8];
     swprintf(nt1, MAX_PATH + 8, L"\\??\\%s", f1);
@@ -369,6 +398,7 @@ static void test_hpp6(void)
     CHECK(SetFileAttributesW(f1, FILE_ATTRIBUTE_READONLY), "SetFileAttributesW(READONLY)");
     CHECK(!DeleteFileW(f1) && GetLastError() == ERROR_ACCESS_DENIED, "DeleteFileW on READONLY must fail");
     CHECK(SetFileAttributesW(f1, FILE_ATTRIBUTE_NORMAL), "clear READONLY");
+    RemoveDirectoryW(lnk);
     CHECK(DeleteFileW(f1), "DeleteFileW f1");
     CHECK(DeleteFileW(f2), "DeleteFileW f2");
     RemoveDirectoryW(d1);
@@ -439,6 +469,25 @@ static DWORD WINAPI lpf6_close_relock_worker(LPVOID p)
             if (i & 1) UnlockFile(h, 0, 0, 32, 0);
         }
         CloseHandle(h);
+    }
+    return 0;
+}
+
+typedef struct {
+    volatile HANDLE h;
+    HANDLE go_ev;
+    HANDLE done_ev;
+    volatile LONG stop;
+} lpf6_ov_close_arg;
+
+static DWORD WINAPI lpf6_ov_closer_thread(LPVOID p)
+{
+    lpf6_ov_close_arg *a = (lpf6_ov_close_arg *)p;
+    while (WaitForSingleObject(a->go_ev, 5000) == WAIT_OBJECT_0) {
+        if (InterlockedCompareExchange(&a->stop, 0, 0)) break;
+        HANDLE h = a->h;
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        SetEvent(a->done_ev);
     }
     return 0;
 }
@@ -535,7 +584,50 @@ static void test_lpf6(void)
     if (hb != INVALID_HANDLE_VALUE) CloseHandle(hb);
     if (hc != INVALID_HANDLE_VALUE) CloseHandle(hc);
 
-    /* 3) Concurrent close + re-lock race on same file (exercises tt_flocks_release Step 2/Step 3) */
+    /* 3) Review finding 1 (LPF-6): Overlapped LockFileEx vs concurrent last CloseHandle drain race.
+     *    After BOTH LockFileEx and CloseHandle return, no detached lock_waiter may remain live to write freed OVERLAPPED. */
+    {
+        HANDLE hhold = CreateFileW(shared_p, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                   NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        CHECK(hhold != INVALID_HANDLE_VALUE && LockFile(hhold, 0, 0, 16, 0), "lock hhold for ov-close race");
+        lpf6_ov_close_arg oca = { INVALID_HANDLE_VALUE, CreateEventW(NULL, FALSE, FALSE, NULL), CreateEventW(NULL, FALSE, FALSE, NULL), 0 };
+        HANDLE cth = CreateThread(NULL, 0, lpf6_ov_closer_thread, &oca, 0, NULL);
+        CHECK(cth != NULL && oca.go_ev && oca.done_ev, "create ov-closer thread");
+        if (hhold != INVALID_HANDLE_VALUE && cth && oca.go_ev && oca.done_ev) {
+            for (int i = 0; i < 150; i++) {
+                HANDLE hov = CreateFileW(shared_p, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                         NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+                if (hov == INVALID_HANDLE_VALUE) { CHECK(0, "open hov iter %d", i); break; }
+                OVERLAPPED *ovp = (OVERLAPPED *)VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                if (!ovp) { CloseHandle(hov); CHECK(0, "VirtualAlloc ovp"); break; }
+                memset(ovp, 0, sizeof *ovp);
+                ovp->hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+                oca.h = hov;
+                SetEvent(oca.go_ev);
+                BOOL ok = LockFileEx(hov, LOCKFILE_EXCLUSIVE_LOCK, 0, 16, 0, ovp);
+                DWORD gle = ok ? 0 : GetLastError();
+                CHECK(WaitForSingleObject(oca.done_ev, 3000) == WAIT_OBJECT_0, "ov-closer timed out iter %d", i);
+                /* Both LockFileEx and CloseHandle have returned: ovp->Internal MUST NOT remain STATUS_PENDING (0x103),
+                 * and releasing ovp immediately must never race a detached lock_waiter. */
+                CHECK(!ok, "LockFileEx unexpectedly succeeded while hhold held lock iter %d", i);
+                if (gle == ERROR_IO_PENDING) {
+                    CHECK((DWORD)ovp->Internal != 0x103u, "LPF-6 finding 1: lock_waiter escaped CloseHandle drain (Internal=0x%lx) iter %d",
+                          (unsigned long)ovp->Internal, i);
+                }
+                CloseHandle(ovp->hEvent);
+                VirtualFree(ovp, 0, MEM_RELEASE);
+            }
+            InterlockedExchange(&oca.stop, 1);
+            SetEvent(oca.go_ev);
+            WaitForSingleObject(cth, 3000);
+        }
+        if (cth) CloseHandle(cth);
+        if (oca.go_ev) CloseHandle(oca.go_ev);
+        if (oca.done_ev) CloseHandle(oca.done_ev);
+        if (hhold != INVALID_HANDLE_VALUE) { UnlockFile(hhold, 0, 0, 16, 0); CloseHandle(hhold); }
+    }
+
+    /* 4) Concurrent close + re-lock race on same file (exercises tt_flocks_release Step 2/Step 3) */
     lpf6_close_relock_arg cra;
     wcscpy(cra.path, shared_p);
     cra.stop = 0;
