@@ -6860,7 +6860,7 @@ static void fls_run_callbacks(TEB_FLS_DATA_ *d)
             if (!cb || cb == (void *)~(ULONG_PTR)0 || cb == (void *)FLS_CB_FREEING_) continue;
             fls_run_begin((0x10u << c) - 0x10u + j);
             pthread_mutex_unlock(&tls_lock);
-            ((fls_cb_t)cb)(v);
+            { tt::AppCall app; ((fls_cb_t)cb)(v); }   /* (at the process's end the loader lock is held: a fault it handles was fatal) */
             pthread_mutex_lock(&tls_lock);
             fls_run_end(tt_current()->serial, false);
         }
