@@ -1304,6 +1304,10 @@ template <size_t N> void *swapped(const swap (&swaps)[N], const char *name, void
     for (const swap &s : swaps) if (!strcmp(s.name, name)) { __atomic_store_n(s.plain, fn, __ATOMIC_RELEASE); return s.timed; }
     return fn;
 }
+bool bucket_owner_dead(uint32_t owner)
+{
+    return owner != 0 && owner != UINT32_MAX && (gone(owner) || tt_thread_tid_stopped((pid_t)owner, false));
+}
 __attribute__((noinline, cold)) void frame_count_exception_slow(void)
 {
     const uint32_t id = tid();
@@ -1319,6 +1323,21 @@ __attribute__((noinline, cold)) void frame_count_exception_slow(void)
                 __atomic_store_n(&b.n, 1u, __ATOMIC_RELAXED);
                 return;
             }
+        }
+        /* All 64 buckets busy: reclaim one owned by a terminated or foreign-exited thread (outside mu for tid check). */
+        for (exc_bucket &b : exc_buckets) {
+            uint32_t o = __atomic_load_n(&b.owner, __ATOMIC_ACQUIRE);
+            if (!o || o == UINT32_MAX || o == id || !bucket_owner_dead(o)) continue;
+            if (!__atomic_compare_exchange_n(&b.owner, &o, UINT32_MAX, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) continue;
+            {
+                tt::ScopedLock l(mu);
+                uint32_t v = __atomic_load_n(&b.n, __ATOMIC_RELAXED);
+                if (v) __atomic_fetch_add(&call_counts[TT_CALL_EXCEPTION].n, v, __ATOMIC_RELAXED);
+                __atomic_store_n(&b.n, 1u, __ATOMIC_RELAXED);
+            }
+            __atomic_store_n(&b.owner, id, __ATOMIC_RELEASE);
+            exc_counter = &b.n;
+            return;
         }
     }
     __atomic_fetch_add(&call_counts[TT_CALL_EXCEPTION].n, 1, __ATOMIC_RELAXED);
@@ -1341,9 +1360,11 @@ void tt_frame_thread_exit(void)
 {
     uint32_t *p = exc_counter;
     exc_counter = nullptr;
-    raiser_reg = false;
+    /* Keep raiser_reg=true so any late DLL_THREAD_DETACH exception after tt_seh_thread_exit uses the global atomic counter instead of leaking a new bucket. */
     if (!p) return;
     exc_bucket *b = (exc_bucket *)((char *)p - offsetof(exc_bucket, n));
+    uint32_t id = tid();
+    if (!__atomic_compare_exchange_n(&b->owner, &id, UINT32_MAX, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
     {
         tt::ScopedLock l(mu);
         uint32_t v = b->n;

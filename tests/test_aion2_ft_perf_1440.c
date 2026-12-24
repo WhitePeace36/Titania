@@ -519,16 +519,56 @@ static DWORD WINAPI ft4_worker(void *arg)
     for (int i = 0; i < n; i++) __asm__ volatile("int3");
     return 0;
 }
+struct ft4_term_arg { HANDLE ready; HANDLE park; };
+static DWORD WINAPI ft4_term_worker(void *arg)
+{
+    struct ft4_term_arg *a = (struct ft4_term_arg *)arg;
+    for (int i = 0; i < 4; i++) __asm__ volatile("int3");
+    SetEvent(a->ready);
+    WaitForSingleObject(a->park, INFINITE);
+    return 0;
+}
 static void test_ft4_exception_storm(void)
 {
     void *vh = AddVectoredExceptionHandler(1, ft4_veh);
     g_ft4_hits = 0;
-    HANDLE t[4];
+    HANDLE t[8];
     for (int i = 0; i < 4; i++) t[i] = CreateThread(NULL, 0, ft4_worker, (void *)500, 0, NULL);
     for (int i = 0; i < 500; i++) __asm__ volatile("int3");
     CHECK(WaitForMultipleObjects(4, t, TRUE, 5000) == WAIT_OBJECT_0, "FT-4 workers timeout");
     for (int i = 0; i < 4; i++) CloseHandle(t[i]);
     CHECK(g_ft4_hits == 2500, "FT-4 exception storm hits=%ld want=2500", g_ft4_hits);
+
+    /* >64 thread lifetimes exiting cleanly (verifies exc_buckets release/reuse) */
+    g_ft4_hits = 0;
+    for (int batch = 0; batch < 9; batch++) {
+        for (int i = 0; i < 8; i++) t[i] = CreateThread(NULL, 0, ft4_worker, (void *)4, 0, NULL);
+        CHECK(WaitForMultipleObjects(8, t, TRUE, 5000) == WAIT_OBJECT_0, "FT-4 clean batch %d timeout", batch);
+        for (int i = 0; i < 8; i++) CloseHandle(t[i]);
+    }
+    CHECK(g_ft4_hits == 72 * 4, "FT-4 clean 72-thread churn hits=%ld want=%d", g_ft4_hits, 72 * 4);
+
+    /* >64 TerminateThread lifetimes after raising exceptions (verifies dead-bucket reclaim without leak) */
+    g_ft4_hits = 0;
+    HANDLE park = CreateEventA(NULL, TRUE, FALSE, NULL);
+    HANDLE ready[8];
+    struct ft4_term_arg ta[8];
+    for (int i = 0; i < 8; i++) {
+        ready[i] = CreateEventA(NULL, FALSE, FALSE, NULL);
+        ta[i].ready = ready[i];
+        ta[i].park = park;
+    }
+    for (int batch = 0; batch < 9; batch++) {
+        for (int i = 0; i < 8; i++) t[i] = CreateThread(NULL, 0, ft4_term_worker, &ta[i], 0, NULL);
+        CHECK(WaitForMultipleObjects(8, ready, TRUE, 5000) == WAIT_OBJECT_0, "FT-4 term ready batch %d timeout", batch);
+        for (int i = 0; i < 8; i++) CHECK(TerminateThread(t[i], 1), "FT-4 TerminateThread failed");
+        CHECK(WaitForMultipleObjects(8, t, TRUE, 5000) == WAIT_OBJECT_0, "FT-4 term wait batch %d timeout", batch);
+        for (int i = 0; i < 8; i++) CloseHandle(t[i]);
+    }
+    for (int i = 0; i < 8; i++) CloseHandle(ready[i]);
+    CloseHandle(park);
+    CHECK(g_ft4_hits == 72 * 4, "FT-4 terminated 72-thread reclaim hits=%ld want=%d", g_ft4_hits, 72 * 4);
+
     RemoveVectoredExceptionHandler(vh);
 }
 
