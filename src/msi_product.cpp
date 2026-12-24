@@ -687,7 +687,6 @@ void register_product(Package *p)
 {
     ustr pc = p->prop(u"ProductCode"), sq = squash_guid(pc);
     if (sq.empty()) { p->log("RegisterProduct: invalid ProductCode %s", u8(pc).c_str()); return; }
-    rb_registered();
     bool m = p->per_machine();
     HKEY_ hklm = userdata_root();
     MachineWrites mw(true);

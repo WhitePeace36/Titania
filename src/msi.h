@@ -395,7 +395,6 @@ struct Journal {
     std::string dir;                         /* the backup folder */
     int lock = -1, list = -1;                /* its lock (flock), held while the installation runs; its list of what belongs where */
     unsigned saved = 0;                      /* number of the next backup */
-    Journal *registered = nullptr;           /* the installation that registered its product: see rb_registered */
     std::vector<std::function<void()>> late; /* after the commit: folders that only a backup kept from being removed */
     std::vector<Ptr<Obj>> keep;              /* nested packages kept alive while outer journal owns their undo steps */
     Journal *parent = nullptr;               /* the installation this one runs in (RemoveExistingProducts) */
@@ -420,13 +419,11 @@ bool rb_refused();                           /* the last rb_file found no place 
 void rb_dir_created(const ustr &win);
 void rb_dir_removed(const ustr &win);
 void rb_dir_retry(const ustr &win, std::function<void()> f);   /* a folder that is not empty: f after the commit when a backup is in it */
-void rb_alive();                             /* what was changed up to now, the installation changed */
-void rb_registered();                        /* the product is registered next: should the installation die now, its new files stay */
 void rb_push(std::function<void()> undo);
 void rb_replay(Journal &j, Package *log = nullptr);   /* undo everything, newest first (failures go to log's log) */
 void rb_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));   /* from an undo step: the replaying package's log */
 void rb_commit(Journal &j, Package *owner = nullptr);  /* keep everything (or hand it to the parent installation) */
-void rb_sweep(Package *log);                 /* at an installation's start: what installations that died had saved is put back */
+void rb_sweep(Package *log);                 /* at an installation's start: what installations that died had saved is kept */
 
 struct Package : Obj {
     Ptr<Database> db;

@@ -1,9 +1,10 @@
 /*
  * The only copy of something is not deleted before its replacement is there (batch INSTALL-DATA). PART:
- *   dead DIR   an installation is killed in the middle: the next one puts back what it had moved away or changed, but not over a file that was changed since;
- *              nothing while the first one still runs. DIR "tt_far..." with list_faults.so and $TT_QUOTA_IN=Config.Msi: the backups are beside the files
+ *   dead DIR   an installation is killed in the middle: the next one changes no file of it and keeps what it had moved away or changed in C:\Config.Msi, with a
+ *              list that says where it belongs; nothing of it is touched while it still runs. DIR "tt_far..." with list_faults.so and $TT_QUOTA_IN=Config.Msi: the backups are beside the files
  *   late       killed when its product is registered: the new files stay, the old ones are only kept
- *   cab        with list_faults.so and $TT_DIE_IN: killed while it unpacks a cabinet: the file it had just replaced goes back too
+ *   cab        with list_faults.so and $TT_DIE_IN: the same, killed while it unpacks a cabinet
+ *   killed     the same before the product is registered, after it with DisableRollback, and for a removal after the product is unregistered
  *   refused    with list_faults.so and $TT_QUOTA_IN=.rbf: no copy of the .ini file can be made: the installation fails, the file is as it was
  *   regs       advpack's saved registry values stay when they cannot be put back, and the caller is told
  *   numbers    two programs that save files under one base name each keep their backups; an .ini file that cannot be written is told
@@ -82,7 +83,8 @@ static void sql(MSIHANDLE db, const char *q)
     CHECK(!r, "%s: %u", q, r);
 }
 /* installs f1.dat and f2.dat, deletes *.txt in its folder and in SUB, and SUB, changes app.ini; with DIE=1 it starts the action Fail after that */
-enum { REGISTERS = 1, FROM_CAB = 2, TWO_ROWS = 4 };   /* it registers a product; its files are in msi_mszip.cab; two rows that remove a key of app.ini */
+/* it registers a product; its files are in msi_mszip.cab; two rows that remove a key of app.ini; Fail comes before RegisterProduct; DisableRollback before it */
+enum { REGISTERS = 1, FROM_CAB = 2, TWO_ROWS = 4, EARLY = 8, NO_ROLLBACK = 16 };
 static const char *pkg = D "\\p.msi";
 static void make_package(int how)
 {
@@ -117,7 +119,10 @@ static void make_package(int how)
         "CREATE TABLE `Property` (`Property` CHAR(72) NOT NULL, `Value` LONGCHAR NOT NULL PRIMARY KEY `Property`)",
         "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductCode', '" CODE "')", "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductName', 'ttid')",
         "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductVersion', '1.0.0')", "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductLanguage', '1033')",
-        "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('RegisterProduct', 6100)", "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('PublishProduct', 6200)" };
+        "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('RegisterProduct', 6100)", "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('PublishProduct', 6200)",
+        "UPDATE `Component` SET `ComponentId` = '{7E7A1D02-1440-4A10-9B1D-0D15EA5E1440}'", "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('ProcessComponents', 1600)",
+        "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('UnpublishFeatures', 1800)", "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('RegisterUser', 6110)",
+        "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('PublishFeatures', 6150)" };
     static const char *const cab[] = {
         "DELETE FROM `File`", "DELETE FROM `Media`", "INSERT INTO `Media` (`DiskId`, `LastSequence`, `Cabinet`) VALUES (1, 3, 'msi_mszip.cab')",
         "INSERT INTO `File` (`File`, `Component_`, `FileName`, `FileSize`, `Attributes`, `Sequence`) VALUES ('f_big', 'C1', 'f1.dat', 100000, 16384, 1)",
@@ -133,6 +138,8 @@ static void make_package(int how)
     if (how & REGISTERS) for (size_t i = 0; i < ARRAYSIZE(registers); i++) sql(db, registers[i]);
     if (how & FROM_CAB) for (size_t i = 0; i < ARRAYSIZE(cab); i++) sql(db, cab[i]);
     if (how & TWO_ROWS) for (size_t i = 0; i < ARRAYSIZE(rows); i++) sql(db, rows[i]);
+    if (how & EARLY) { sql(db, "UPDATE `InstallExecuteSequence` SET `Sequence` = 6050 WHERE `Action` = 'InstallExecute'"); sql(db, "UPDATE `InstallExecuteSequence` SET `Sequence` = 6080 WHERE `Action` = 'Fail'"); }
+    if (how & NO_ROLLBACK) sql(db, "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('DisableRollback', 5500)");
     CHECK(!MsiDatabaseCommit(db)); MsiCloseHandle(db);
     put(D "\\f1.dat", "new f1"); put(D "\\f2.dat", "new f2");
 }
@@ -156,6 +163,37 @@ static void app(const char *dir)
     CHECK(CreateDirectoryA(dir, NULL) && CreateDirectoryA(in(dir, "sub"), NULL), "%lu", GLE);
     put(in(dir, "a.txt"), "old a"); put(in(dir, "user.txt"), "old user"); put(in(dir, "sub\\b.txt"), "old b");
     put(in(dir, "app.ini"), "[a]\r\nkey=old\r\n"); put(in(dir, "f1.dat"), "old f1"); put(in(dir, "f2.dat"), "old f2");
+}
+static char *look(const char *dir, char *o)   /* every name below dir with what the file holds */
+{
+    WIN32_FIND_DATAA f; HANDLE h = FindFirstFileA(in(dir, "*"), &f);
+    *o = 0;
+    if (h == INVALID_HANDLE_VALUE) return o;
+    do {
+        char p[MAX_PATH];
+        if (f.cFileName[0] == '.') continue;
+        snprintf(p, sizeof p, "%s\\%s", dir, f.cFileName);
+        if (f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) { o += sprintf(o, "%s\\\n", f.cFileName); o = look(p, o); }
+        else o += sprintf(o, "%s %lu %.300s\n", f.cFileName, f.nFileSizeLow, text_of(p));
+    } while (FindNextFileA(h, &f));
+    FindClose(h);
+    return o;
+}
+static char left[20000], now[20000];
+/* another product and the same one are installed after an installation was killed: files are as it left them, n old ones are kept with their list */
+static void afterwards(const char *dir, int n, const char *const *old)
+{
+    look(dir, left); Sleep(200);
+    pkg = D "\\q.msi"; make_package(0);
+    MsiEnableLogA(INSTALLLOGMODE_VERBOSE, D "\\log.txt", 0);
+    CHECK(!install(D "\\none", ""));
+    MsiEnableLogA(0, NULL, 0); CHECK(with(D, "log.txt", "-list says where") == 1, "the log says nothing: %s", text_of(D "\\log.txt"));
+    look(dir, now); CHECK(!strcmp(left, now), "it left:\n%safter the next installation:\n%s", left, now);
+    pkg = D "\\p.msi";
+    UINT r = install(dir, ""); CHECK(!r, "the same product: %u", r);
+    for (; *old; old++) CHECK(with(SAVED, "*.rbf", *old) == 1, "%s: %d are kept", *old, with(SAVED, "*.rbf", *old));
+    CHECK(with(SAVED, "*.rbf", NULL) == n && with(SAVED, "*-list", "f1.dat") == 1, "%d are kept", with(SAVED, "*.rbf", NULL));
+    CHECK(with(SAVED, "tt*.", NULL) == 1, "a folder is left");   /* (the list has no extension either) */
 }
 static void dead(const char *leaf)
 {
@@ -200,20 +238,26 @@ static void dead(const char *leaf)
     Sleep(200);   /* (the time of a file proves nothing within its last 0.1 s) */
 
     CHECK(!install(D "\\none", ""));
-    HOLDS(in(dir, "a.txt"), "old a"); HOLDS(in(dir, "sub\\b.txt"), "old b"); HOLDS(in(dir, "app.ini"), "[a]\r\nkey=old\r\n"); HOLDS(in(dir, "f1.dat"), "old f1");
+    CHECK(GONE(in(dir, "a.txt")) && GONE(in(dir, "sub\\b.txt")) && (beside || GONE(in(dir, "sub")))); HOLDS(in(dir, "app.ini"), "[a]\r\nkey=new\r\n"); HOLDS(in(dir, "f1.dat"), "new f1");
     HOLDS(in(dir, "user.txt"), "by the user"); HOLDS(in(dir, "f2.dat"), "edited"); HOLDS(D "\\whole", "the whole file");
-    if (!beside) HOLDS(D "\\two", "v1");
+    HOLDS(D "\\two", "v3");
     CHECK(GONE(SAVED "\\ttTWO123") && GONE(SAVED "\\ttOLD123") && GONE(SAVED "\\ttDONE12") && GONE(SAVED "\\ttPART12"));
     CHECK(!install(D "\\none", ""));   /* and the one after it leaves the kept ones alone */
-    CHECK(with(kept, "*.rbf", "old user") == 1 && with(kept, "*.rbf", "old f2") == 1, "the old state of a changed file is lost");
-    if (!beside) CHECK(with(SAVED, "*.rbf", "of an older version") == 1 && with(SAVED, "*.rbf", "the wh") == 1);   /* (else list_faults.so cuts what is written there) */
-    CHECK(with(SAVED, "*.rbf", NULL) == 4 && with(dir, "*.rbf", NULL) == 2 * beside, "%d, %d", with(SAVED, "*.rbf", NULL), with(dir, "*.rbf", NULL));
+    static const char *const old[] = { "old a", "old user", "old f1", "old f2", "[a]\r\nkey=old\r\n" };
+    for (size_t i = 0; i < ARRAYSIZE(old); i++) CHECK(with(kept, "*.rbf", old[i]) == 1, "%s is lost", old[i]);
+    CHECK(with(beside ? in(dir, "sub") : SAVED, "*.rbf", "old b") == 1, "old b is lost");
+    if (!beside) CHECK(with(SAVED, "*.rbf", "of an older version") == 1 && with(SAVED, "*.rbf", "the wh") == 1 && with(SAVED, "*.rbf", "v1") == 1 && with(SAVED, "*.rbf", "v2") == 1);   /* (else list_faults.so cuts what is written there) */
+    const int saved = 4 + 6 * !beside;
+    CHECK(with(SAVED, "*.rbf", NULL) == saved && with(dir, "*.rbf", NULL) == 5 * beside, "%d, %d", with(SAVED, "*.rbf", NULL), with(dir, "*.rbf", NULL));
     CHECK(with(SAVED, "*-list", "user.txt") == 1, "nothing tells where the kept file belongs");
 
     /* one that succeeds leaves no backup and no empty folder */
+    CHECK(!install(dir, "")); HOLDS(in(dir, "f1.dat"), "new f1");
+    CHECK(with(dir, "*.rbf", NULL) == 5 * beside && with(SAVED, "*.rbf", NULL) == saved);
+    snprintf(dir, sizeof dir, D "\\%s2", leaf); app(dir);
     CHECK(!install(dir, ""));
     CHECK(GONE(in(dir, "sub")), "the empty folder stays"); HOLDS(in(dir, "f1.dat"), "new f1");
-    CHECK(with(dir, "*.rbf", NULL) == 2 * beside && with(SAVED, "*.rbf", NULL) == 4);
+    CHECK(!with(dir, "*.rbf", NULL) && with(SAVED, "*.rbf", NULL) == saved);
 }
 
 static void late(void)
@@ -243,13 +287,39 @@ static void from_cab(void)
     const char *dir = D "\\app"; DWORD e = 0;
     make_package(FROM_CAB); app(dir);
     CHECK(CopyFileA("msi_mszip.cab", D "\\msi_mszip.cab", FALSE), "%lu", GLE);
+    put(in(dir, "tt_dies"), "");   /* (list_faults.so: once) */
     HANDLE h = self("stops " D "\\app"); CHECK(!WaitForSingleObject(h, 30000) && GetExitCodeProcess(h, &e) && e != 3, "%lu", e);
     CHECK(strcmp(text_of(in(dir, "f1.dat")), "old f1") && GONE(in(dir, "a.txt")), "it did not get there"); HOLDS(in(dir, "f2.dat"), "old f2");
-    Sleep(200);
-    pkg = D "\\q.msi"; make_package(0);
-    CHECK(!install(D "\\none", ""));
-    HOLDS(in(dir, "f1.dat"), "old f1"); HOLDS(in(dir, "f2.dat"), "old f2"); HOLDS(in(dir, "a.txt"), "old a");
-    CHECK(GONE(SAVED), "%d are kept", with(SAVED, "*.rbf", NULL));
+    static const char *const old[] = { "old a", "old user", "old b", "old f1", NULL };
+    afterwards(dir, 4, old);
+}
+static void killed(void)
+{
+    static const struct { const char *dir; int how, removal, n; const char *old[7]; } t[] = {
+        { D "\\early", REGISTERS | EARLY, 0, 6, { "old a", "old user", "old b", "old f1", "old f2", "[a]\r\nkey=old\r\n" } },
+        { D "\\norb", REGISTERS | NO_ROLLBACK, 0, 6, { "old a", "old user", "old b", "old f1", "old f2", "[a]\r\nkey=old\r\n" } },
+        { D "\\removal", REGISTERS, 1, 3, { "new f1", "new f2" } } };   /* (and the cached package) */
+    HANDLE there = CreateEventA(NULL, FALSE, FALSE, "ttid_there");
+    for (size_t i = 0; i < ARRAYSIZE(t); i++) {
+        const char *dir = t[i].dir; char c[MAX_PATH]; INSTALLSTATE s, want = t[i].how & EARLY || t[i].removal ? INSTALLSTATE_UNKNOWN : INSTALLSTATE_DEFAULT;
+        printf("%s\n", dir);
+        make_package(t[i].how); app(dir);
+        if (t[i].removal) CHECK(!install(dir, ""));
+        snprintf(c, sizeof c, "stops %s%s", dir, t[i].removal ? " REMOVE=ALL" : "");
+        HANDLE h[2] = { there, self(c) };
+        CHECK(WaitForMultipleObjects(2, h, FALSE, 30000) == WAIT_OBJECT_0, "the installation did not get there");
+        CHECK(TerminateProcess(h[1], 7) && !WaitForSingleObject(h[1], 10000)); CloseHandle(h[1]);
+        s = MsiQueryProductStateA(CODE); CHECK(s == want, "%d", s);
+        if (t[i].removal) CHECK(GONE(in(dir, "f1.dat")) && GONE(in(dir, "f2.dat")));
+        else HOLDS(in(dir, "f1.dat"), "new f1");
+        afterwards(dir, t[i].n, t[i].old);
+        s = MsiQueryProductStateA(CODE); CHECK(s == INSTALLSTATE_DEFAULT, "%d", s); HOLDS(in(dir, "f1.dat"), "new f1"); HOLDS(in(dir, "f2.dat"), "new f2");
+        /* the next one begins without the product and without kept files */
+        CHECK(!install(dir, "REMOVE=ALL"));
+        WIN32_FIND_DATAA f; HANDLE l = FindFirstFileA(SAVED "\\tt*", &f);
+        if (l != INVALID_HANDLE_VALUE) { do CHECK(DeleteFileA(in(SAVED, f.cFileName)), "%s: %lu", f.cFileName, GLE); while (FindNextFileA(l, &f)); FindClose(l); }
+        CHECK(RemoveDirectoryA(SAVED), "%lu", GLE);
+    }
 }
 static void no_backup(void)
 {
@@ -463,11 +533,12 @@ int main(int argc, char **argv)
     save_reg = (void *)GetProcAddress(a, "RegSaveRestoreA"); restore_all = (void *)GetProcAddress(a, "RegRestoreAllA");
     save_files = (void *)GetProcAddress(a, "FileSaveRestoreA"); reg_inf = (void *)GetProcAddress(a, "RegSaveRestoreOnINFA");
     if (!strcmp(part, "saves")) return files(argv[2], "bk", SAVE) != S_OK;
-    if (!strcmp(part, "stops")) { MsiSetExternalUIA(stops, INSTALLLOGMODE_ACTIONSTART, NULL); install(argv[2], "DIE=1"); return 3; }
+    if (!strcmp(part, "stops")) { MsiSetExternalUIA(stops, INSTALLLOGMODE_ACTIONSTART, NULL); char m[40]; snprintf(m, sizeof m, "%s DIE=1", argc > 3 ? argv[3] : ""); install(argv[2], m); return 3; }
     CHECK(CreateDirectoryA(D, NULL), "%lu", GLE);
     if (!strcmp(part, "dead")) dead(argv[2]);
     else if (!strcmp(part, "late")) late();
     else if (!strcmp(part, "cab")) from_cab();
+    else if (!strcmp(part, "killed")) killed();
     else if (!strcmp(part, "refused")) no_backup();
     else if (!strcmp(part, "regs")) regs();
     else if (!strcmp(part, "numbers")) numbers();

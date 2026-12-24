@@ -3,7 +3,7 @@
  * "tt_eacces" in its path: it cannot be opened for a listing. "tt_grows" in the path of a file: its list of attributes has grown each time between the
  * question for its size and the one for its names; "tt_endless": each time. "tt_eintr" (or $TT_EINTR_IN) in the path of a folder: a signal at every
  * second name. "tt_full" in the path of a file: no write finds room; "tt_unreadable": no read succeeds.
- * $TT_DIE_IN in the path of a file: the first write to it ends the process, and a rename comes a moment after what was before it (test_install_data_1440). */
+ * $TT_DIE_IN in the path of a file, beside a file "tt_dies": the write ends the process, once. */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <dlfcn.h>
@@ -59,7 +59,6 @@ void *mmap(void *at, size_t n, int prot, int flags, int fd, off_t off) { return 
 int rename(const char *from, const char *to)
 {
     NEXT(rename);
-    if (getenv("TT_DIE_IN")) usleep(20000);
     if (!strstr(from, "tt_far") != !strstr(to, "tt_far")) { errno = EXDEV; return -1; }
     return next(from, to);
 }
@@ -110,7 +109,13 @@ int setxattr(const char *path, const char *name, const void *v, size_t n, int fl
 }
 
 static int fails(int fd, const char *mark, int e) { char p[4096]; if (!strstr(path_of(fd, p, sizeof p), mark)) return 0; errno = e; return 1; }
-static void dies(int fd) { char p[4096]; const char *in = getenv("TT_DIE_IN"); if (in && strstr(path_of(fd, p, sizeof p), in)) kill(getpid(), SIGKILL); }
+static void dies(int fd)
+{
+    char p[4096 + 8]; const char *in = getenv("TT_DIE_IN");
+    if (!in || !strstr(path_of(fd, p, 4096), in) || !strrchr(p, '/')) return;
+    strcpy(strrchr(p, '/'), "/tt_dies");
+    if (!unlink(p)) kill(getpid(), SIGKILL);
+}
 ssize_t write(int fd, const void *b, size_t n) { NEXT(write); dies(fd); return fails(fd, "tt_full", ENOSPC) ? -1 : next(fd, b, n); }
 ssize_t pwrite(int fd, const void *b, size_t n, off_t at) { NEXT(pwrite); return fails(fd, "tt_full", ENOSPC) ? -1 : next(fd, b, n, at); }
 ssize_t pwrite64(int fd, const void *b, size_t n, off64_t at) { NEXT(pwrite64); return fails(fd, "tt_full", ENOSPC) ? -1 : next(fd, b, n, at); }

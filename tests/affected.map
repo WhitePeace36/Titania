@@ -10860,9 +10860,8 @@ src/seh.cpp                    ^test_exit_twice_1440 (crash|order|others)\b
 src/seh32.cpp                  ^test_exit_twice_1440 (crash|order|others)\b
 tests/test_exit_twice_1440.c   ^test_exit_twice_1440\b
 # test_install_data_1440: the only copy of something is not deleted before its replacement is there
-src/msi_rollback.cpp           ^test_install_data_1440 (dead|beside|late|cab|refused)\b
-src/msi_package.cpp            ^test_install_data_1440 (dead|beside|late|cab|refused)\b
-src/msi_product.cpp            ^test_install_data_1440 late\b
+src/msi_rollback.cpp           ^test_install_data_1440 (dead|beside|late|cab|killed|refused)\b
+src/msi_package.cpp            ^test_install_data_1440 (dead|beside|late|cab|killed|refused)\b
 src/advpack.cpp                ^test_install_data_1440 (regs|numbers)\b
 src/mmio.cpp                   ^test_install_data_1440 sound\b
 src/taskschd_engine.cpp        ^test_install_data_1440 tasks\b
