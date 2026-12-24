@@ -4,6 +4,8 @@
  *  order    TITANIA_TEST_IO_PAUSE place 11 (src/iocp.cpp): a completion pauses between the program's view of it (status,
  *           event) and its packet. Whoever has seen the result finds the packet in the port, also with a look that does not
  *           wait (bug: WAIT_TIMEOUT). Win11 26100: RUN16-ANSWERS.md R, q1440.port.*.waiting_*.
+ *  closed   an overlapped WriteFile that waits when its own handle is closed goes on: the other end reads the data (bug: it
+ *           ended with C000014B, the data was lost). Win11 26100: q1440.broken.write.*.overlapped.own_handle_closed.
  */
 #include <winsock2.h>
 #include <windows.h>
@@ -145,11 +147,72 @@ static void test_order(void)
     closesocket(s); closesocket(c); CloseHandle(port); CloseHandle(ev);
 }
 
+/* ---- closed */
+static BYTE data[QUOTA * 2 + 100], in[sizeof data];
+static struct { HANDLE h; OVERLAPPED ov; } gone;
+static DWORD WINAPI writes_closes_ends(void *p)
+{
+    (void)p;
+    BOOL ok = WriteFile(gone.h, data, QUOTA * 2, NULL, &gone.ov);
+    DWORD e = GetLastError();
+    CloseHandle(gone.h);
+    return !ok && e == ERROR_IO_PENDING && gone.ov.Internal == 0x103;
+}
+static void test_closed(void)
+{
+    DWORD n = 0, avail = 0, code = 0; ULONG_PTR key; OVERLAPPED *got;
+    for (int i = 0; i < (int)sizeof data; i++) data[i] = (BYTE)(i * 7 + i / 256);
+    for (int msg = 0; msg < 2; msg++) for (int cl = 0; cl < 2; cl++) for (int read = 0; read < 2; read++) {
+        const char *t = msg ? "message" : "byte", *who = cl ? "client" : "server";
+        OVERLAPPED ov[2] = { { 0 } };
+        serial++;
+        HANDLE s = server(msg ? PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE : 0), c = client(cl ? FILE_FLAG_OVERLAPPED : 0);
+        HANDLE mine = cl ? c : s, other = cl ? s : c;
+        DWORD mode = PIPE_READMODE_MESSAGE;
+        if (msg && !cl) CHECK(SetNamedPipeHandleState(c, &mode, NULL, NULL), "the client's read mode: %lu", GetLastError());
+        port = CreateIoCompletionPort(mine, NULL, 5, 0);
+        for (int i = 0; i < 2; i++) ov[i].hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+        CHECK(!WriteFile(mine, data, QUOTA * 2, NULL, &ov[0]) && GetLastError() == ERROR_IO_PENDING, "%s, %s: the write waits: %lu", t, who, GetLastError());
+        CHECK(!WriteFile(mine, data + QUOTA * 2, 100, NULL, &ov[1]) && GetLastError() == ERROR_IO_PENDING, "%s, %s: the second one: %lu", t, who, GetLastError());
+        CHECK(CloseHandle(mine), "%s, %s: CloseHandle: %lu", t, who, GetLastError());
+        CHECK(WaitForSingleObject(ov[0].hEvent, 0) == WAIT_TIMEOUT && ov[0].Internal == 0x103 && ov[1].Internal == 0x103, "%s, %s: both still wait: %Ix, %Ix", t, who, ov[0].Internal, ov[1].Internal);
+        CHECK(PeekNamedPipe(other, NULL, 0, NULL, &avail, NULL) && avail == sizeof data, "%s, %s: PeekNamedPipe: %lu, %lu bytes", t, who, GetLastError(), avail);
+        if (read) {
+            DWORD at = 0; OVERLAPPED ro = { 0 }; ro.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+            memset(in, 0, sizeof in);
+            while (at < sizeof in && (ReadFile(other, in + at, sizeof in - at, &n, cl ? &ro : NULL) || (cl && GetOverlappedResult(other, &ro, &n, FALSE))) && n) at += n;
+            CHECK(at == sizeof data && !memcmp(in, data, at), "%s, %s: the other end reads it: %lu bytes, %lu", t, who, at, GetLastError());
+            for (int i = 0; i < 2; i++) {
+                DWORD want = i ? 100 : QUOTA * 2;
+                CHECK(WaitForSingleObject(ov[i].hEvent, SOON) == WAIT_OBJECT_0 && !ov[i].Internal && ov[i].InternalHigh == want, "%s, %s: write %d has ended: %Ix, %Iu bytes", t, who, i, ov[i].Internal, ov[i].InternalHigh);
+                got = NULL;
+                CHECK(GetQueuedCompletionStatus(port, &n, &key, &got, SOON) && got == &ov[i] && key == 5 && n == want, "%s, %s: its packet %d: %lu", t, who, i, GetLastError());
+            }
+            CHECK(!ReadFile(other, in, 1, &n, cl ? &ro : NULL) && GetLastError() == ERROR_BROKEN_PIPE, "%s, %s: then the end: %lu", t, who, GetLastError());
+            CHECK(!PeekNamedPipe(other, NULL, 0, NULL, &avail, NULL) && GetLastError() == ERROR_BROKEN_PIPE, "%s, %s: PeekNamedPipe at the end: %lu", t, who, GetLastError());
+            CloseHandle(ro.hEvent); CloseHandle(other);
+        } else {
+            CloseHandle(other);
+            for (int i = 0; i < 2; i++) CHECK(WaitForSingleObject(ov[i].hEvent, SOON) == WAIT_OBJECT_0 && ov[i].Internal == 0xC000014B, "%s, %s: the other end closes too, write %d: %Ix", t, who, i, ov[i].Internal);
+        }
+        CloseHandle(port); CloseHandle(ov[0].hEvent); CloseHandle(ov[1].hEvent);
+    }
+    /* the thread that started it ends: so does the write, also when the name has a new instance meanwhile */
+    serial++;
+    gone.h = server(0); gone.ov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+    HANDLE c = client(0), t = CreateThread(NULL, 0, writes_closes_ends, NULL, 0, NULL);
+    CHECK(WaitForSingleObject(t, SOON) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code, "the write waits after CloseHandle");
+    CHECK(WaitForSingleObject(gone.ov.hEvent, SOON) == WAIT_OBJECT_0 && gone.ov.Internal == 0xC0000120, "it ends with its thread: %Ix", gone.ov.Internal);
+    CHECK(!ReadFile(c, in, 1, &n, NULL) && GetLastError() == ERROR_BROKEN_PIPE, "nothing is left of it: %lu", GetLastError());
+    CloseHandle(t); CloseHandle(c); CloseHandle(gone.ov.hEvent);
+}
+
 int main(int argc, char **argv)
 {
     const char *what = argc > 1 ? argv[1] : "";
     setvbuf(stdout, NULL, _IONBF, 0);
     if (!strcmp(what, "order")) test_order();
+    else if (!strcmp(what, "closed")) test_closed();
     else fails = printf("which test?\n");
     printf(fails ? "PORTS 1440 FAIL (%d)\n" : "PORTS 1440 OK\n", fails);
     return fails != 0;

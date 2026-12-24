@@ -1676,7 +1676,8 @@ extern void tt_pipe_last_close(tt_object *o);
 extern void tt_file_last_close(tt_object *o);
 /* the last handle of the object was closed (sync.cpp): every pending operation ends with
  * STATUS_CANCELLED, whichever thread issued it (Windows: IRP_MJ_CLEANUP); on a pipe end with STATUS_PIPE_BROKEN,
- * as NPFS completes the reads, writes and listens it still holds (Win11: ERROR_BROKEN_PIPE, not 995). The operations keep
+ * as NPFS completes the reads and listens it still holds (Win11: ERROR_BROKEN_PIPE, not 995; an overlapped write in
+ * this process goes on, tt_pipe_last_close). The operations keep
  * their references until they complete, so the object goes away after the last completion. One that is completing
  * right now is waited for. The share mode and delete on close do not wait for the references (tt_file_last_close).
  * A synchronous ReadDirectoryChangesW ends too (Windows' CloseHandle would wait for it: see tt_dirwatch_cancel). */
