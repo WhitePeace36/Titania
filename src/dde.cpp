@@ -13,6 +13,8 @@
  */
 #include "titania.h"
 #include "util/k32_alloc.h"
+#include "util/keep_quit.h"
+#include "util/unwind_undo.h"
 #include "nls.h"
 #include "user.h"
 #include "xwindow.h"
@@ -1364,7 +1366,6 @@ static HANDLE raw_client_transaction(DWORD cli_inst_id, HWND cli_hwnd, HWND srv_
     typedef BOOL (WINAPI *free_lp_t)(UINT, LPARAM);
     typedef BOOL (WINAPI *pm_t)(HWND, UINT, WPARAM, LPARAM);
     typedef LONG_PTR (WINAPI *swl_t)(HWND, int, LONG_PTR);
-    typedef BOOL (WINAPI *peek_t)(MSG *, HWND, UINT, UINT, UINT);
     typedef LRESULT (WINAPI *disp_t)(const MSG *);
     typedef DWORD (WINAPI *mwmo_t)(DWORD, const HANDLE *, BOOL, DWORD, DWORD);
     typedef BOOL (WINAPI *iwu_t)(HWND);
@@ -1375,11 +1376,10 @@ static HANDLE raw_client_transaction(DWORD cli_inst_id, HWND cli_hwnd, HWND srv_
     auto free_lp = (free_lp_t)tt_builtin_lookup("user32", "FreeDDElParam");
     auto pm = (pm_t)tt_builtin_lookup("user32", "PostMessageW");
     auto swl = (swl_t)tt_builtin_lookup("user32", "SetWindowLongPtrW");
-    auto peek = (peek_t)tt_builtin_lookup("user32", "PeekMessageW");
     auto disp = (disp_t)tt_builtin_lookup("user32", "DispatchMessageW");
     auto mwmo = (mwmo_t)tt_builtin_lookup("user32", "MsgWaitForMultipleObjects");
     auto iwu = (iwu_t)tt_builtin_lookup("user32", "IsWindowUnicode");
-    if (!gaa || !gda || !pack || !unpack || !free_lp || !pm || !swl || !peek || !disp || !mwmo) {
+    if (!gaa || !gda || !pack || !unpack || !free_lp || !pm || !swl || !disp || !mwmo) {
         pthread_mutex_lock(&dde_lock); set_inst_err_locked(cli_inst_id, DMLERR_SYS_ERROR_); pthread_mutex_unlock(&dde_lock);
         return nullptr;
     }
@@ -1448,10 +1448,12 @@ static HANDLE raw_client_transaction(DWORD cli_inst_id, HWND cli_hwnd, HWND srv_
 
     uint64_t t0 = tt_monotonic_100ns() / 10000;
     uint64_t limit = (dwTimeout == 0xFFFFFFFFu) ? 5000 : dwTimeout;
+    tt::KeepQuit quit;   /* (bug: a WM_QUIT was dispatched into nothing, the program did not end) */
+    tt::UnwindUndo on_unwind(&quit, [](void *q) { ((tt::KeepQuit *)q)->give_back(); });
     while (!st.got_reply) {
         MSG msg;
-        while (peek(&msg, nullptr, 0x03E0 /* WM_DDE_FIRST */, 0x03E8 /* WM_DDE_LAST */, 1 /* PM_REMOVE */) ||
-               peek(&msg, cli_hwnd, 0, 0, 1 /* PM_REMOVE */)) {
+        while (quit.peek(&msg, nullptr, 0x03E0 /* WM_DDE_FIRST */, 0x03E8 /* WM_DDE_LAST */) ||
+               quit.peek(&msg, cli_hwnd, 0, 0)) {
             disp(&msg);
             if (st.got_reply) break;
         }

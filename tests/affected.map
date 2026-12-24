@@ -10265,5 +10265,7 @@ src/util/io_threads.h          ^test_sound_callbacks_1440\b
 tests/test_sound_callbacks_1440.c ^test_sound_callbacks_1440\b
 src/user32_msg.cpp             ^test_messages_1440\b
 src/user32_hooks.cpp           ^test_messages_1440\b
+src/dde.cpp                    ^test_messages_1440\b
+src/util/keep_quit.h           ^test_messages_1440\b
 src/util/futex_two.h           ^test_messages_1440\b
 tests/test_messages_1440.c     ^test_messages_1440\b
