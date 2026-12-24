@@ -11684,3 +11684,8 @@ tests/test_gfx_d3d_gdi_1440.c ^test_gfx_d3d_gdi_1440\b
 src/loader.cpp                ^test_export_speed_1440\b
 gen/gen_base_eat.py           ^test_export_speed_1440\b
 tests/test_export_speed_1440.c ^test_export_speed_1440\b
+src/file.cpp                   ^test_file_ops_1440\b
+src/file.cpp                   ^wave_1029_audit32_33\b
+src/file_path.cpp              ^test_file_ops_1440\b
+src/share.cpp                  ^test_file_ops_1440\b
+src/util/sa_copy.h             ^test_file_ops_1440\b
