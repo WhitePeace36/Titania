@@ -277,13 +277,13 @@ static void test_amstream_core(void)
         IAMMultiMediaStream_Release(mm);
     }
 
-    /* 7. OpenFile(AMMSF_RENDERTOEXISTING) on missing file preserves ERROR_FILE_NOT_FOUND */
+    /* 7. OpenFile(AMMSF_RENDERTOEXISTING) on a missing .avi file -> VFW_E_NOT_FOUND (Win11 26100, both arches) */
     hr = CoCreateInstance(&CLSID_AMMultiMediaStream, NULL, CLSCTX_INPROC_SERVER,
                           &IID_IAMMultiMediaStream, (void **)&mm);
     CHECK(hr == S_OK && mm != NULL, "AMMultiMediaStream missing-file create hr=%#lx", (unsigned long)hr);
     if (mm) {
         hr = IAMMultiMediaStream_OpenFile(mm, L"C:\\nonexistent_wave_1328_amstream.avi", AMMSF_RENDERTOEXISTING);
-        CHECK(hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND),
+        CHECK(hr == VFW_E_NOT_FOUND,
               "OpenFile(AMMSF_RENDERTOEXISTING) missing file hr=%#lx", (unsigned long)hr);
         IAMMultiMediaStream_Release(mm);
     }
@@ -300,12 +300,12 @@ static void test_quartz_fixes(void)
     IVMRSurfaceAllocator *alloc7 = NULL;
     HWND hwnd = NULL;
 
-    /* 1. FilterGraph AddSourceFilter nonexistent -> 0x80070002; threaded window */
+    /* 1. FilterGraph AddSourceFilter of a missing .avi -> VFW_E_NOT_FOUND (Win11 26100, both arches); threaded window */
     hr = CoCreateInstance(&CLSID_FilterGraph, NULL, CLSCTX_INPROC_SERVER, &IID_IGraphBuilder, (void **)&g);
     CHECK(hr == S_OK && g != NULL, "FilterGraph create hr=%#lx", (unsigned long)hr);
     if (g) {
         hr = IGraphBuilder_AddSourceFilter(g, L"C:\\nonexistent_wave_1328_file.avi", L"src", &src);
-        CHECK(hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND), "AddSourceFilter missing hr=%#lx", (unsigned long)hr);
+        CHECK(hr == VFW_E_NOT_FOUND, "AddSourceFilter missing hr=%#lx", (unsigned long)hr);
         if (src) IBaseFilter_Release(src);
 
         hr = CoCreateInstance(&CLSID_VideoRenderer, NULL, CLSCTX_INPROC_SERVER, &IID_IBaseFilter, (void **)&vr);
