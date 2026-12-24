@@ -16,7 +16,8 @@
  * Named objects: every process holding one keeps a shared flock on its file. A file nobody holds
  * (left behind by a crash) is recognised by a successful exclusive lock and reinitialised, so
  * single-instance checks (CreateMutex + ERROR_ALREADY_EXISTS) stay right after crashes. The last
- * holder removes the file. Named sections (CreateFileMapping with a name, pagefile- or file-backed) use the
+ * holder removes the file, and every process that comes to use named objects removes once what ended processes left
+ * (names_sweep). Named sections (CreateFileMapping with a name, pagefile- or file-backed) use the
  * same directory and rules ("named sections" below).
  */
 #include "titania.h"
@@ -24,6 +25,7 @@
 #include "util/sa_copy.h"
 #include "util/flock_ns.h"
 #include "util/random.h"
+#include "util/run_dir.h"
 #include "util/sd_tail.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -34,6 +36,8 @@
 #include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <dirent.h>
 #include <limits.h>
 #include <sys/syscall.h>
 #include <linux/futex.h>
@@ -241,16 +245,11 @@ tt_object *wrap(int fd, tt_shared_page *p, const char *path)   /* the caller hol
 /* ---- the named namespace ---- */
 std::string ns_dir(void)
 {
-    const char *rt = getenv("XDG_RUNTIME_DIR");
     const char *pfx = tt_prefix ? tt_prefix : "";
     uint64_t h = tt_fnv1a_64(pfx, strlen(pfx));
     char b[64]; snprintf(b, sizeof b, "titania-%08llx-%llx", (unsigned long long)(h & 0xFFFFFFFF), (unsigned long long)tt_pidns_id());
-    if (rt && *rt && tt_safe_parent_dir(rt)) {
-        std::string d = std::string(rt) + "/" + b;
-        if (tt_private_dir(d.c_str())) return d;
-    }
     char t[PATH_MAX];
-    return tt_tmp_private_dir(b, t, sizeof t) ? t : "/nonexistent/" + std::string(b);
+    return tt_shared_run_dir(b, t, sizeof t) ? t : "/nonexistent/" + std::string(b);
 }
 /* the leaf of a name: what follows "Global\", "Local\" or "Session\<n>\" (its own subdirectories are checked on it) */
 const char *strip_namespace(const char *n)
@@ -330,6 +329,23 @@ static DWORD ns_error(int e)
     case EACCES: case EPERM: case EROFS: case ELOOP: return ERROR_ACCESS_DENIED;
     default: return ERROR_NOT_ENOUGH_MEMORY;
     }
+}
+/* The names of ended processes: files that nobody holds, given up as ns_open does when it meets one (bug: they stayed in memory until
+ * the logout, a section with all its data). The lock decides, never a process id. Whoever opens the name meanwhile waits for our
+ * exclusive lock and finds it unlinked, a creator's file is locked before it has its name. */
+static void names_sweep(const std::string &dir)
+{
+    DIR *d = opendir(dir.c_str());
+    if (!d) return;
+    while (struct dirent *e = readdir(d)) {
+        const char *n = e->d_name;
+        if (!strchr("osn", n[0]) || n[1] != '.' || strstr(n, "%tmp")) continue;   /* (ns_create locks its private name only after making it) */
+        int fd = openat(dirfd(d), n, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (fd < 0) continue;
+        if (!tt_flock_eintr_blocked(fd, LOCK_EX | LOCK_NB)) ns_discard(fd, dir + "/" + n);
+        close(fd);
+    }
+    closedir(d);
 }
 /* open a namespace file and take our shared hold. *fresh: we initialise it (under the exclusive lock, then
  * downgrade); otherwise ready(fd) says its creator did. -1 + *err on failure */
@@ -442,7 +458,7 @@ static DWORD alive_token(void)
     page_pid = (uint32_t)getpid();
     int fd = alive_open();
     if (fd < 0) { usleep(2000); fd = alive_open(); }
-    if (fd >= 0) { __atomic_store_n(&alive_fd, fd, __ATOMIC_RELEASE); return 0; }
+    if (fd >= 0) { names_sweep(ns_dir()); __atomic_store_n(&alive_fd, fd, __ATOMIC_RELEASE); return 0; }
     int e = errno;
     tt_log("shobj: no liveness token (%s): no shared object\n", strerror(e));
     return e == EMFILE || e == ENFILE ? ERROR_TOO_MANY_OPEN_FILES : ERROR_NOT_ENOUGH_MEMORY;   /* (never "access denied": it says nothing about the name) */
@@ -603,6 +619,8 @@ static bool ns_held(const std::string &path)
     while ((r = flock(fd, LOCK_EX | LOCK_NB)) < 0 && errno == EINTR) {}
     bool held = r != 0;
     if (!held) while (flock(fd, LOCK_UN) < 0 && errno == EINTR) {}
+    /* one that is just being removed is locked, too, and gone in a moment (not for ever: two creators may look at each other's) */
+    else if (!tt_flock_lock_ns_for(fd, LOCK_SH, 50)) { held = ns_linked(fd); tt_flock_unlock_ns(fd); }
     close(fd);
     return held;
 }
@@ -679,7 +697,7 @@ tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, boo
 }
 
 /* ---- named sections ----
- * A pagefile-backed section is its namespace file "s.<name>" itself: the data, its creator's protection in an xattr
+ * A small pagefile-backed section is its namespace file "s.<name>" itself: the data, its creator's protection in an xattr
  * (bug, review 240 M1: an opener took PAGE_READWRITE, a second creator its own protection, and views the section
  * allows failed). A file-backed section cannot be: the holds are flocks, and Titania never locks or changes the
  * user's file for its bookkeeping (bug: such a section kept its name process-private, OpenFileMapping failed even in
@@ -687,7 +705,8 @@ tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, boo
  * the section's size and protection, the file's device and inode, and its holders (pid + that process's descriptor
  * of the file). An opener in another process reopens the file through a holder's /proc/<pid>/fd/<n>, checked against
  * the recorded inode (a reused pid): MAP_SHARED views of one inode share its page cache, so views in all processes
- * see each other's writes, as on Windows. Every process with a handle keeps an entry while it holds the name; the
+ * see each other's writes, as on Windows. A pagefile-backed section the runtime directory cannot take has such a
+ * record as well, for a memfd (section_in_dir). Every process with a handle keeps an entry while it holds the name; the
  * name goes with the last handle (views keep the data, not the name: Windows). */
 namespace {
 constexpr uint32_t FSEC_MAGIC = 0x31534654;   /* "TFS1" */
@@ -718,10 +737,17 @@ int fsec_add(int nsfd, int data)
     if (p == MAP_FAILED) return 0;
     uint64_t v = (uint64_t)(uint32_t)getpid() << 32 | (uint32_t)data;
     int r = 0;
-    for (unsigned i = 0; i < FSEC_SLOTS && !r; i++) {
-        uint64_t z = 0;
-        if (__atomic_compare_exchange_n(&p->slot[i], &z, v, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) r = (int)i + 1;
-    }
+    /* full: the entries of processes that ended without taking theirs away (killed) */
+    for (int full = 0; full < 2 && !r; full++)
+        for (unsigned i = 0; i < FSEC_SLOTS && !r; i++) {
+            uint64_t z = full ? __atomic_load_n(&p->slot[i], __ATOMIC_RELAXED) : 0;
+            if (z) {
+                char q[64]; snprintf(q, sizeof q, "/proc/%d/fd/%d", (int)(z >> 32), (int)(uint32_t)z);
+                struct stat st;
+                if (stat(q, &st) ? errno != ENOENT : st.st_dev == (dev_t)p->dev && st.st_ino == (ino_t)p->ino) continue;
+            }
+            if (__atomic_compare_exchange_n(&p->slot[i], &z, v, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) r = (int)i + 1;
+        }
     munmap(p, PAGE_SIZE_);
     return r;
 }
@@ -755,6 +781,16 @@ int fsec_reach(const fsec_page &h, DWORD *err)
     *err = denied ? ERROR_ACCESS_DENIED : ERROR_FILE_NOT_FOUND;   /* (no holder left that we can reach) */
     return -1;
 }
+/* The section's data in its namespace file, which every container that has the directory can open. False: it goes into a memfd, for it is
+ * larger than the room in the runtime directory (bug: writing to it was an access violation), or to execute and that is mounted noexec.
+ * shortcut: a directory that others fill up later still has that access violation; taking all pages now would cost each creation */
+bool section_in_dir(int fd, uint64_t size, DWORD prot)
+{
+    struct statvfs v;
+    if (!fstatvfs(fd, &v) && ((v.f_blocks && size / v.f_frsize >= v.f_bavail) ||   /* (no blocks at all: a tmpfs without a limit) */
+                              ((prot & 0xFFu) >= 0x10u && (v.f_flag & ST_NOEXEC)))) return false;
+    return size <= (uint64_t)INT64_MAX && !ftruncate(fd, (off_t)size);
+}
 }
 bool tt_named_section_open(const char *name, int file_fd, uint64_t size, DWORD prot, bool create, tt_named_sec *out, DWORD *err, const void *sa);
 bool tt_named_section_open(const char *name, int file_fd, uint64_t size, DWORD prot, bool create, tt_named_sec *out, DWORD *err)
@@ -770,22 +806,24 @@ bool tt_named_section_open(const char *name, int file_fd, uint64_t size, DWORD p
     const std::string dir = ns_dir();   /* checked once for the call */
     std::string path = ns_path("s.", name, dir);
     bool fresh;
+    int lost = 0;
+again:
     int fd = ns_open(path, create, &fresh, err, section_ready);
     if (fd < 0 && *err == ERROR_FILE_NOT_FOUND && ns_held(ns_path("o.", name, dir))) *err = ERROR_INVALID_HANDLE;   /* another type's name */
     if (fd < 0) return false;
     if (fresh) {
         if (ns_held(ns_path("o.", name, dir))) { ns_discard(fd, path); close(fd); *err = ERROR_INVALID_HANDLE; return false; }
         struct own_data { int fd = -1; ~own_data() { if (fd >= 0) close(fd); } } own;
-        if (file_fd < 0 && size && have_sd && !tt_sd_xattr_put(fd, init_sd)) {
-            /* no xattrs in this directory, or none this long: a record, whose tail has room for the descriptor, and the
+        if (file_fd < 0 && size && (!section_in_dir(fd, size, prot) || (have_sd && !tt_sd_xattr_put(fd, init_sd)))) {
+            /* no room in this directory, no xattrs, or none this long: a record, whose tail has room for the descriptor, and the
              * data in a file of its own, which the others reach as they reach a user's file */
             own.fd = memfd_create("titania-mapping", MFD_CLOEXEC | ((prot & 0xFFu) >= 0x20u ? MFD_EXEC : MFD_NOEXEC_SEAL));
             if (own.fd < 0 && errno == EINVAL) own.fd = memfd_create("titania-mapping", MFD_CLOEXEC);
-            if (own.fd < 0 || size > (uint64_t)INT64_MAX || ftruncate(own.fd, (off_t)size)) { ns_discard(fd, path); close(fd); *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+            if (own.fd < 0 || size > (uint64_t)INT64_MAX || ftruncate(own.fd, (off_t)size) || ftruncate(fd, 0)) { ns_discard(fd, path); close(fd); *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
             file_fd = own.fd;
         }
         if (file_fd < 0) {
-            if (!size || ftruncate(fd, 0) || ftruncate(fd, (off_t)size)) { ns_discard(fd, path); close(fd); *err = size ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER; return false; }
+            if (!size) { ns_discard(fd, path); close(fd); *err = ERROR_INVALID_PARAMETER; return false; }
             DWORD p = prot;
             fsetxattr(fd, PROT_XATTR, &p, sizeof p, 0);   /* (no xattrs there: openers take PAGE_EXECUTE_READWRITE) */
             while (flock(fd, LOCK_SH) < 0 && errno == EINTR) {}
@@ -827,7 +865,13 @@ bool tt_named_section_open(const char *name, int file_fd, uint64_t size, DWORD p
     do { r = pread(fd, &h, sizeof h, 0); } while (r < 0 && errno == EINTR);
     if (r != (ssize_t)sizeof h || h.magic != FSEC_MAGIC) *err = ERROR_INVALID_HANDLE;
     else data = fsec_reach(h, err);
-    if (data < 0) { ns_release(fd, path.c_str()); close(fd); return false; }
+    if (data < 0) {
+        ns_release(fd, path.c_str()); close(fd);
+        /* its last holder closes it just now and the data went before the name: ours is a new one (bug: "file not found" for a creator).
+         * An end, for holders that are not in the list */
+        if (create && *err == ERROR_FILE_NOT_FOUND && lost++ < 100) { usleep(500); goto again; }
+        return false;
+    }
     out->slot = fsec_add(fd, data);
     out->fd = data; out->hold = fd; out->size = h.size; out->prot = h.prot;
     return true;

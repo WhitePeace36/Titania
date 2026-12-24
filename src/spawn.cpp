@@ -33,6 +33,7 @@
 #include "util/fd_io.h"
 #include "util/filetime.h"
 #include "util/poll_eintr.h"
+#include "util/run_dir.h"
 #include "util/sd_tail.h"
 #include "thread_times.h"
 #include "util/sa_copy.h"
@@ -2705,11 +2706,13 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     if (r) { discard_inh_sds(); close(mfd); close_end_pipe(); munmap(sh, size); return r == ENOENT ? ERROR_FILE_NOT_FOUND : ERROR_ACCESS_DENIED; }
     TT_TRACE("CreateProcess: pid %d %s\n", pid, opt.exe.c_str());
     int pfd = pidfd_open(pid);
-    if (pfd < 0) {   /* out of descriptors: no way to wait for it, and a pid alone may be another's later */
+    if (pfd < 0) {   /* no way to wait for it, and a pid alone may be another's later */
+        const DWORD why = tt_errno_to_win(errno);   /* out of descriptors: 4, as ever */
+        tt_log("CreateProcess: pidfd_open failed (%s)%s\n", strerror(errno), errno == EMFILE || errno == ENFILE || errno == ENOMEM ? "" : ": Titania needs that call, a container or its seccomp profile must allow it");
         kill(pid, SIGKILL);   /* (our own child, not reaped: the pid is still its) */
         while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) { }
         discard_inh_sds(); close(mfd); close_end_pipe(); munmap(sh, size);
-        return ERROR_TOO_MANY_OPEN_FILES;
+        return why;
     }
 
     tt_object *o = process_object(pid);
@@ -4369,17 +4372,9 @@ HANDLE job_handle(tt_object *o, bool inherit, DWORD access, DWORD tracked_overri
  * byte 1 serializes create/open initialization. */
 std::string job_shm_path(const char *name)
 {
-    std::string dir;
-    const char *rt = getenv("XDG_RUNTIME_DIR");
-    if (rt && *rt && tt_safe_parent_dir(rt)) {
-        std::string d = std::string(rt) + "/titania-jobs";
-        if (tt_private_dir(d.c_str())) dir = d;
-    }
-    if (dir.empty()) {
-        char b[PATH_MAX];
-        dir = tt_tmp_private_dir("titania-jobs", b, sizeof b) ? b : "";
-    }
-    if (dir.empty()) return "";
+    char b[PATH_MAX];
+    if (!tt_shared_run_dir("titania-jobs", b, sizeof b)) return "";
+    const std::string dir = b;
     uint64_t h = TT_FNV1A_64_OFFSET;
     if (tt_prefix) {
         for (const char *p = tt_prefix; *p; p++) { h ^= (unsigned char)*p; h *= TT_FNV1A_64_PRIME; }

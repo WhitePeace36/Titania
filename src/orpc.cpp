@@ -30,6 +30,7 @@
 #include "util/flock_ns.h"
 #include "util/io_threads.h"
 #include "util/random.h"
+#include "util/run_dir.h"
 #include "util/sent_messages.h"
 #include "util/unwind_undo.h"
 #include <dirent.h>
@@ -107,31 +108,6 @@ bool tt_safe_parent_dir(const char *d)
  * shared /tmp another user may have made that name first, as a symlink or a directory open to others: then the first
  * private one of <name>-<uid>.1 ... .15, the same for every process of the user, so names still work across
  * processes (bug: a plain mkdir used whatever was there; another user read and replaced our sockets and files). */
-bool tt_tmp_private_dir(const char *name, char *out, size_t n)
-{
-    const char *tmp = "/tmp", *h = getenv("TITANIA_TEST_HOOKS"), *tt = getenv("TITANIA_TEST_TMP");
-    if (h && !strcmp(h, "1") && tt && *tt == '/') tmp = tt;
-    if (n && out) out[0] = 0;
-    if (!tt_safe_parent_dir(tmp)) { tt_log("titania: %s is writable by others without the sticky bit: no %s directory\n", tmp, name); return false; }
-    for (int i = 0; i < 16; i++) {
-        int k = i ? snprintf(out, n, "%s/%s-%u.%d", tmp, name, (unsigned)getuid(), i) : snprintf(out, n, "%s/%s-%u", tmp, name, (unsigned)getuid());
-        if (k < 0 || (size_t)k >= n) break;
-        if (tt_private_dir(out)) return true;
-    }
-    tt_log("titania: no private %s directory in %s\n", name, tmp);
-    if (n) out[0] = 0;
-    return false;
-}
-static char run_buf[400];
-static int run_state;   /* 0 not looked at, 1 usable, 2 refused */
-static pthread_mutex_t run_lock = PTHREAD_MUTEX_INITIALIZER;
-uint64_t tt_prefix_hash(void)
-{
-    const char *p = tt_prefix ? tt_prefix : "";
-    return tt_fnv1a_64(p, strlen(p));
-}
-/* Compute <XDG_RUNTIME_DIR>/titania-<hash> or <TMPDIR or /tmp>/titania-<uid>/<hash> for an arbitrary prefix.
- * When create==false, verifies existing private directory without creating anything (used by --kill-prefix). */
 static bool existing_private_dir(const char *p)
 {
     int fd = open(p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
@@ -141,38 +117,54 @@ static bool existing_private_dir(const char *p)
     close(fd);
     return ok;
 }
+static bool tmp_dir(const char *name, char *out, size_t n, bool create)
+{
+    const char *tmp = "/tmp", *h = getenv("TITANIA_TEST_HOOKS"), *tt = getenv("TITANIA_TEST_TMP");
+    if (h && !strcmp(h, "1") && tt && *tt == '/') tmp = tt;
+    if (n && out) out[0] = 0;
+    if (!tt_safe_parent_dir(tmp)) { tt_log("titania: %s is writable by others without the sticky bit: no %s directory\n", tmp, name); return false; }
+    for (int i = 0; i < 16; i++) {
+        int k = i ? snprintf(out, n, "%s/%s-%u.%d", tmp, name, (unsigned)getuid(), i) : snprintf(out, n, "%s/%s-%u", tmp, name, (unsigned)getuid());
+        if (k < 0 || (size_t)k >= n) break;
+        if (create ? tt_private_dir(out) : existing_private_dir(out)) return true;
+    }
+    if (create) tt_log("titania: no private %s directory in %s\n", name, tmp);
+    if (n) out[0] = 0;
+    return false;
+}
+bool tt_tmp_private_dir(const char *name, char *out, size_t n) { return tmp_dir(name, out, n, true); }
+/* (containers may point XDG_RUNTIME_DIR at a shared directory: the same parent check as for /tmp, review 110 R6) */
+static bool xdg_dir(const char *name, char *out, size_t n, bool create)
+{
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    return rt && *rt && tt_safe_parent_dir(rt) && (size_t)snprintf(out, n, "%s/%s", rt, name) < n &&
+           (create ? tt_private_dir(out) : existing_private_dir(out));
+}
+bool tt_shared_run_dir(const char *name, char *out, size_t n) { return xdg_dir(name, out, n, true) || tmp_dir(name, out, n, true); }
+static char run_buf[400];
+static int run_state;   /* 0 not looked at, 1 usable, 2 refused */
+static pthread_mutex_t run_lock = PTHREAD_MUTEX_INITIALIZER;
+uint64_t tt_prefix_hash(void)
+{
+    const char *p = tt_prefix ? tt_prefix : "";
+    return tt_fnv1a_64(p, strlen(p));
+}
+/* <XDG_RUNTIME_DIR>/titania-<hash> or /tmp/titania-<uid>/<hash> for an arbitrary prefix, by the rule of util/run_dir.h.
+ * When create==false, verifies existing private directory without creating anything (used by --kill-prefix). */
 bool tt_prefix_run_dir_for(const char *prefix, char *out, size_t cap, bool create)
 {
     if (!out || !cap) return false;
     out[0] = 0;
-    const char *p = prefix ? prefix : "";
-    uint64_t h = tt_fnv1a_64(p, strlen(p));
-    const char *rt = getenv("XDG_RUNTIME_DIR");
-    char b[400] = "";
-    bool ok = false;
-    bool use_tmp = !(rt && *rt);
-    auto check_dir = [create](const char *d) { return create ? tt_private_dir(d) : existing_private_dir(d); };
-    if (!use_tmp) {
-        /* containers may point XDG_RUNTIME_DIR at a shared directory: the same parent check as for TMPDIR (review 110 R6) */
-        ok = tt_safe_parent_dir(rt);
-        if (!ok && create) tt_log("titania: %s is writable by others without the sticky bit: no shared runtime directory\n", rt);
-        if (ok && (size_t)snprintf(b, sizeof b, "%s/titania-%016llx", rt, (unsigned long long)h) < sizeof b - 8) {
-            errno = 0;
-            ok = check_dir(b);
-            if (!ok && (errno == EROFS || (!create && errno == ENOENT))) { b[0] = 0; use_tmp = true; }
-        } else {
-            ok = false;
-        }
-    }
-    if (use_tmp) {
-        const char *tmp = getenv("TMPDIR");
-        if (!tmp || *tmp != '/') tmp = "/tmp";
-        ok = tt_safe_parent_dir(tmp);
-        if (!ok && create) tt_log("titania: %s is writable by others without the sticky bit: no shared runtime directory\n", tmp);
-        ok = ok && (size_t)snprintf(b, sizeof b, "%s/titania-%u", tmp, (unsigned)getuid()) < sizeof b - 40 && check_dir(b);
-        size_t n = strlen(b);
-        snprintf(b + n, sizeof b - n, "/%016llx", (unsigned long long)h);
-        ok = ok && check_dir(b);
+    const char *p = prefix ? prefix : "", *rt = getenv("XDG_RUNTIME_DIR");
+    char b[400] = "", name[40], hash[20];
+    snprintf(hash, sizeof hash, "%016llx", (unsigned long long)tt_fnv1a_64(p, strlen(p)));
+    snprintf(name, sizeof name, "titania-%s", hash);
+    bool ok = xdg_dir(name, b, sizeof b, create);
+    if (!ok) {
+        if (create && rt && *rt) tt_log("titania: XDG_RUNTIME_DIR %s cannot be used (missing, not writable, or others may change it): /tmp instead\n", rt);
+        ok = tmp_dir("titania", b, sizeof b, create);
+        const size_t n = strlen(b);
+        ok = ok && (size_t)snprintf(b + n, sizeof b - n, "/%s", hash) < sizeof b - n && (create ? tt_private_dir(b) : existing_private_dir(b));
     }
     if (!ok) {
         if (create && *b) tt_log("titania: %s is not a private directory of this user: no out-of-process COM or process list\n", b);
@@ -183,7 +175,7 @@ bool tt_prefix_run_dir_for(const char *prefix, char *out, size_t cap, bool creat
     memcpy(out, b, bl + 1);
     return true;
 }
-/* <XDG_RUNTIME_DIR>/titania-<prefix hash>; without XDG_RUNTIME_DIR <TMPDIR or /tmp>/titania-<uid>/<prefix hash>.
+/* <XDG_RUNTIME_DIR>/titania-<prefix hash>; without a usable XDG_RUNTIME_DIR /tmp/titania-<uid>/<prefix hash>.
  * Every level we make must be a private directory: in a shared /tmp another user could have made the
  * predictable name first or planted symlinks in it (review 103 F6). "": none is safe. */
 const char *tt_prefix_run_dir(void)

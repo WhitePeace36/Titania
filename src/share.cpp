@@ -39,6 +39,7 @@
 #include "util/host_move.h"
 #include "util/readdir.h"
 #include "util/share_hold.h"
+#include "util/run_dir.h"
 #include "util/fnv1a.h"
 #include <dirent.h>
 #include <errno.h>
@@ -183,12 +184,7 @@ void clear_old_files(void)
 }
 void init_lock_dir(void)
 {
-    const char *rt = getenv("XDG_RUNTIME_DIR");
-    if (rt && *rt && tt_safe_parent_dir(rt)) {
-        snprintf(lock_dir, sizeof lock_dir, "%s/titania-share", rt);
-        if (!tt_private_dir(lock_dir)) lock_dir[0] = 0;
-    }
-    if (!lock_dir[0] && !tt_tmp_private_dir("titania-share", lock_dir, sizeof lock_dir))
+    if (!tt_shared_run_dir("titania-share", lock_dir, sizeof lock_dir))
         snprintf(lock_dir, sizeof lock_dir, "/nonexistent/titania-share");
     char hp[PATH_MAX + 32];
     if (lock_dir[0] && strncmp(lock_dir, "/nonexistent/", 13) != 0 &&
