@@ -695,10 +695,12 @@ static void test_small_isolated(void)
         HMODULE h = LoadLibraryA("shdocvw.dll");
         HRESULT (WINAPI *pQualA)(LPCSTR, DWORD, LPSTR *) = (void *)GetProcAddress(h, "URLQualifyA");
         DWORD (WINAPI *pUpd)(HWND, LPCWSTR, DWORD, void *) = (void *)GetProcAddress(h, "SoftwareUpdateMessageBox");
-        HRESULT (WINAPI *pOff)(BOOL) = (void *)GetProcAddress(h, MAKEINTRESOURCEA(107));
-        CHECK(GetProcAddress(h, MAKEINTRESOURCEA(106)) != NULL);
-        CHECK(GetProcAddress(h, MAKEINTRESOURCEA(108)) != NULL);
-        CHECK(GetProcAddress(h, MAKEINTRESOURCEA(163)) != NULL);
+        HRESULT (WINAPI *pOff)(BOOL) = (void *)GetProcAddress(h, MAKEINTRESOURCEA(157));
+        CHECK(GetProcAddress(h, MAKEINTRESOURCEA(106)) == GetProcAddress(h, "AddUrlToFavorites"));
+        CHECK(GetProcAddress(h, MAKEINTRESOURCEA(107)) == GetProcAddress(h, "DllCanUnloadNow"));
+        CHECK(GetProcAddress(h, MAKEINTRESOURCEA(108)) == GetProcAddress(h, "DllGetClassObject"));
+        CHECK(GetProcAddress(h, MAKEINTRESOURCEA(132)) == GetProcAddress(h, "HlinkFindFrame"));
+        CHECK(GetProcAddress(h, MAKEINTRESOURCEA(163)) == GetProcAddress(h, "SHAddSubscribeFavorite"));
         char *qout = NULL;
         CHECK(pQualA("example.com", 3, &qout) == S_OK && qout != NULL && strstr(qout, "example.com") != NULL);
         if (qout) LocalFree(qout);

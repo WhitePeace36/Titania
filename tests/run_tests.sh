@@ -6059,6 +6059,7 @@ run "test_media_dlls_wmv_1440 (MV-2 11 media/gamemode/MDM/drvstore DLLs, DOCR-1 
 run "test_net_crypto_sspi_1440 scale10 (SCALE-10: sharded overlapped socket workers, non-blocking cross-shard completion, 8-socket FIFO & cancel/close races)" "TEST_NET_CRYPTO_SSPI_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TT_TEST_WS2_DELAY_FIRST_MS=250 ../titania test_net_crypto_sspi_1440.exe scale10
 run "test_net_crypto_sspi_1440 ct10 (CT-10: Win11 26100 certificate file store held-file/DACL errors, COMMIT_CLEAR/FORCE & LastError parity)" "TEST_NET_CRYPTO_SSPI_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_net_crypto_sspi_1440.exe ct10
 run "test_net_crypto_sspi_1440 sp2 (SP-2: Win11 26100 Schannel/SSPI QueryContextAttributes, EncryptMessage exact sizes, close_notify creds, WDigest & NTLM order)" "TEST_NET_CRYPTO_SSPI_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_net_crypto_sspi_1440.exe sp2
+run "test_win11_ordinals_1440 (WIN11-ORD-1: Win11 26100 pinned ordinals across 11 DLLs + SetMaxTouchpadSensitivity BOOL parity)" "TEST_WIN11_ORDINALS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_win11_ordinals_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

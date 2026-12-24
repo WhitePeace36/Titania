@@ -12007,3 +12007,11 @@ src/ws2_32_internal.h                ^test_net_crypto_sspi_1440 scale10\b
 src/crypt32.cpp                      ^test_net_crypto_sspi_1440 ct10\b
 src/schannel.cpp                     ^test_net_crypto_sspi_1440 sp2\b
 tests/test_net_crypto_sspi_1440.c    ^test_net_crypto_sspi_1440\b
+
+# test_win11_ordinals_1440: WIN11-ORD-1
+gen/gen_ordinals.py                  ^test_win11_ordinals_1440\b
+src/ordinals.inc                     ^test_win11_ordinals_1440\b
+src/user32_ui_ext.cpp                ^test_win11_ordinals_1440\b
+src/win32u_ext.cpp                   ^test_win11_ordinals_1440\b
+src/eat_grouped_sat.cpp              ^test_win11_ordinals_1440\b
+tests/test_win11_ordinals_1440.c     ^test_win11_ordinals_1440\b

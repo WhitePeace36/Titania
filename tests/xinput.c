@@ -267,8 +267,9 @@ int main(int argc, char **argv) {
             HMODULE x9 = LoadLibraryA("xinput9_1_0.dll");
             CHECK(x9 != NULL, "LoadLibrary xinput9_1_0");
             if (x9) {
-                static const char *const names9[6] = { NULL, NULL, "XInputGetState", "XInputSetState",
-                                                       "XInputGetCapabilities", "XInputGetDSoundAudioDeviceGuids" };
+                static const char *const names9[6] = { NULL, NULL, "XInputGetCapabilities",
+                                                       "XInputGetDSoundAudioDeviceGuids",
+                                                       "XInputGetState", "XInputSetState" };
                 for (int o = 2; o <= 5; o++) {
                     FARPROC byord = GetProcAddress(x9, MAKEINTRESOURCEA(o)), byname = GetProcAddress(x9, names9[o]);
                     CHECK(byord && byord == byname, "xinput9_1_0 #%d is %s", o, names9[o]);

@@ -249,8 +249,8 @@ static void test_p1_3_input(HWND hwnd)
 
     /* Verify ordinals match Windows spec */
     CHECK(GetProcAddress(hUser, MAKEINTRESOURCEA(1503)) == (FARPROC)pArrTimes, "user32 ordinal 1503");
-    CHECK(GetProcAddress(hUser, MAKEINTRESOURCEA(2688)) == (FARPROC)pRegThr, "user32 ordinal 2688");
-    CHECK(GetProcAddress(hUser, MAKEINTRESOURCEA(2689)) == (FARPROC)pRegWnd, "user32 ordinal 2689");
+    CHECK(GetProcAddress(hUser, MAKEINTRESOURCEA(2688)) == GetProcAddress(hUser, "RegisterTouchpadCapableThread"), "user32 ordinal 2688");
+    CHECK(GetProcAddress(hUser, MAKEINTRESOURCEA(2689)) == GetProcAddress(hUser, "RegisterTouchpadCapableWindow"), "user32 ordinal 2689");
     CHECK(GetProcAddress(hUser, MAKEINTRESOURCEA(2691)) == (FARPROC)pPadInfo, "user32 ordinal 2691");
     CHECK(GetProcAddress(hUser, MAKEINTRESOURCEA(2692)) == (FARPROC)pPadHist, "user32 ordinal 2692");
     CHECK(GetProcAddress(hUser, MAKEINTRESOURCEA(2693)) == (FARPROC)pPadFrame, "user32 ordinal 2693");

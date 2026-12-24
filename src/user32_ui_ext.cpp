@@ -2087,14 +2087,10 @@ static WINAPI BOOL tt_RegisterTouchpadCapableWindow(HWND hwnd, BOOL fCapable)
     return TRUE;
 }
 
-static WINAPI BOOL tt_SetMaxTouchpadSensitivity(DWORD level)
+static WINAPI BOOL tt_SetMaxTouchpadSensitivity(BOOL forceMaxSensitivity)
 {
-    if (level > 4u) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
     tt::ScopedLock l(uext_lock);
-    g_max_touchpad_sensitivity = level;
+    g_max_touchpad_sensitivity = forceMaxSensitivity ? 1u : 0u;
     return TRUE;
 }
 

@@ -4873,10 +4873,10 @@ static WINAPI BOOL tt_NtUserSetJobUILimits(HANDLE hJob, DWORD limits)
     return TRUE;
 }
 
-static WINAPI BOOL tt_NtUserSetMaxTouchpadSensitivity(DWORD level)
+static WINAPI BOOL tt_NtUserSetMaxTouchpadSensitivity(BOOL forceMaxSensitivity)
 {
-    W32_FN(BOOL, "user32", SetMaxTouchpadSensitivity, DWORD);
-    return fn ? fn(level) : FALSE;
+    W32_FN(BOOL, "user32", SetMaxTouchpadSensitivity, BOOL);
+    return fn ? fn(forceMaxSensitivity) : FALSE;
 }
 
 static WINAPI BOOL tt_NtUserSetProcessWin32Capabilities(DWORD caps W32_X86_MORE(ULONG))
