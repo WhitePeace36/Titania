@@ -726,7 +726,12 @@ static WINAPI HGDIOBJ tt_CreatePatternBrush(HGDIOBJ hb)
             br->dib_bits.assign(nbits, 0);
             for (int yy = 0; yy < b->h; yy++) {
                 const uint8_t *sr = b->top + (long)(b->h - 1 - yy) * b->pitch;
-                memcpy(br->dib_bits.data() + (size_t)yy * stride, sr, std::min<size_t>(stride, (size_t)b->stride));
+                size_t clen = std::min<size_t>(stride, (size_t)b->stride);
+                if (__builtin_expect(b->kmt, 0)) {
+                    if (!tt_copy_short(br->dib_bits.data() + (size_t)yy * stride, sr, clen)) break;
+                } else {
+                    memcpy(br->dib_bits.data() + (size_t)yy * stride, sr, clen);
+                }
             }
             br->dib_usage = 0;
         }
@@ -1475,16 +1480,21 @@ static WINAPI HGDIOBJ tt_CreateDIBSection(HDC hdc, const BIH *bi, UINT usage, vo
         }
         b->view = view;
         mem = view + delta;
-        /* a SEC_RESERVE mapping without its pages: nothing GDI could draw in (inferred, not recorded: refused like a read-only one) */
+        /* a SEC_RESERVE mapping without committed writable DIB pages: nothing GDI could draw in */
         struct { uint8_t *base; void *alloc; DWORD alloc_prot; SIZE_T size; DWORD state, protect, type; } mbi;   /* MEMORY_BASIC_INFORMATION */
         DWORD err = 0;
-        for (uint8_t *at = view; at < mem + n; at = mbi.base + mbi.size)
-            if (!tt_virtual_query(at, &mbi, sizeof mbi, &err) || mbi.state != 0x1000 /* MEM_COMMIT */) {
+        for (uint8_t *at = mem; at < mem + n; ) {
+            if (!tt_virtual_query(at, &mbi, sizeof mbi, &err) || !mbi.size ||
+                mbi.state != 0x1000 /* MEM_COMMIT */ ||
+                (mbi.protect & 0x100 /* PAGE_GUARD */) || !(mbi.protect & 0xCC /* RW/WRITECOPY */)) {
                 TT_BUILTIN_FN("kernel32", UnmapViewOfFile, BOOL, const void *)(view);
                 delete b;
                 tt_set_last_error(ERROR_INVALID_PARAMETER);
                 return nullptr;
             }
+            if (mbi.base + mbi.size <= at) break;
+            at = mbi.base + mbi.size;
+        }
     } else {
         DWORD vm_err = 0;
         mem = (uint8_t *)tt_virtual_alloc(nullptr, n ? n : 1, 0x3000 /* MEM_COMMIT | MEM_RESERVE */, 0x04 /* PAGE_READWRITE */, &vm_err);
