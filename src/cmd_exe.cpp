@@ -1477,7 +1477,7 @@ int b_copy(const ws &rest, const IO &io, bool batch, bool move)
         else missing_src = true;
     }
     /* several files to one name are joined there (q1440.prog.copy.nothing_denied; bug: each replaced the one before) */
-    const bool one_name = files.size() > 1 && !ddir && dfull.back() != '\\' && dfull.compare(0, 4, u"\\\\.\\") != 0;
+    const bool one_name = files.size() > 1 && !ddir;
     const bool concat = !move && (srcs.size() > 1 || one_name);
     if (files.empty() || missing_src || (broke && concat)) {
         fail(io, sys_text(broke ? broke : 2));
@@ -1485,7 +1485,7 @@ int b_copy(const ws &rest, const IO &io, bool batch, bool move)
         return 1;
     }
     if (!move && ieq(dest, u"nul")) {
-        say(io, u"        " + num(concat ? 1 : files.size()) + u" file(s) copied.\n");
+        say(io, u"        " + num(srcs.size() > 1 ? 1 : files.size()) + u" file(s) copied.\n");
         return 0;
     }
     if (move && one_name) { fail(io, u"Cannot move multiple files to a single file.\n"); return 1; }   /* (bug: only the last one was left) */
@@ -1517,8 +1517,9 @@ int b_copy(const ws &rest, const IO &io, bool batch, bool move)
         }
         if (dest_mode != 2) data.push_back('\x1a'); /* ASCII destination appends Ctrl-Z */
         /* a+b to a: a is not emptied first, a full disk would leave nothing of it */
-        HANDLE h = CreateFileW_()(W(dfull), 0x40000000, 1, nullptr, ieq(files[0].path, dfull) ? 4 /* OPEN_ALWAYS */ : 2, 0x80, nullptr);
-        const DWORD e = h != BAD && write_all(h, data) && SetEndOfFile_()(h) ? 0 : why();
+        const bool onto_first = ieq(files[0].path, dfull);
+        HANDLE h = CreateFileW_()(W(dfull), 0x40000000, 1, nullptr, onto_first ? 4 /* OPEN_ALWAYS */ : 2, 0x80, nullptr);
+        const DWORD e = h != BAD && write_all(h, data) && (!onto_first || SetEndOfFile_()(h)) ? 0 : why();   /* (a device has no end to set) */
         if (h != BAD) CloseHandle_()(h);
         if (e) { fail(io, sys_text(e)); say(io, u"        0 file(s) copied.\n"); return 1; }
         say(io, u"        1 file(s) copied.\n");
