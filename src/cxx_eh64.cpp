@@ -861,9 +861,10 @@ EXCEPTION_DISPOSITION frame_handler4(EXCEPTION_RECORD *rec, ULONG64 frame, CONTE
     check_translator_mark(rec, frame);
     ULONG64 orig_frame = frame;
     int level = -2;
-    if (d.header & F4_IS_CATCH) {
-        if (!peek_val((const void *)(frame + d.frame), &orig_frame)) return ExceptionContinueSearch;
-    } else if (catch_entry *e = active_for(frame); e && e->fh4) {               /* leaving one of this frame's catch blocks */
+    if ((d.header & F4_IS_CATCH) && !peek_val((const void *)(frame + d.frame), &orig_frame)) return ExceptionContinueSearch;
+    /* leaving one of this frame's catch blocks (bug, EMR-1: not asked when the frame is a catch block itself: its address is still in
+     * the try block, which caught the exception of its own catch block again and again) */
+    if (catch_entry *e = active_for(frame); e && e->fh4) {
         level = (rec->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)) ? e->start_level : e->catch_level;
     }
     if (cdepth && (rec->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND))) catches_left(rec, frame, dc);

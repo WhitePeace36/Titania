@@ -78,8 +78,72 @@ extern "C" int eha_collided(void)
 static int eha_live, eha_order;
 struct EhaHeld { int tag; EhaHeld() : tag(0x1441) { eha_live++; } ~EhaHeld() { CHECK(tag == 0x1441); tag = 0; eha_live--; eha_order = col_a; } };
 NOINLINE void eha_leave() { CountA outer; try { throw EhaHeld(); } catch (EhaHeld &) { CountA inner; RaiseException(0xE000123B, 0, 0, nullptr); } }
+/* An exception leaves an inner catch block whose try block lies in an outer catch block of the same function (EMR-1, FH4: the inner
+ * try block caught it again, without end, and its objects were destroyed twice). Notes: a digit for each exception object destroyed, a
+ * letter for each local one, (n) for what was caught outside */
+extern "C" const char *__cdecl strstr(const char *, const char *);
+extern "C" __declspec(dllimport) const char *__stdcall GetCommandLineA(void);
+extern "C" int __cdecl _setjmp(void *);
+extern "C" __declspec(noreturn) void __cdecl longjmp(void *, int);
+alignas(16) static char told_jump[256];
+static char told[64];
+static int told_n, told_live, told_dead, told_rounds;
+static void tell(char c) { if (told_n < 63) told[told_n++] = c; told[told_n] = 0; }
+struct Thrown { int tag, id; Thrown(int i) : tag(0x1440), id(i) { told_live++; } ~Thrown() { if (tag != 0x1440) told_dead++; tag = 0; told_live--; tell('0' + id); } };
+struct Loc { char c; Loc(char c) : c(c) {} ~Loc() { tell(c); } };
+#define ROUND if (++told_rounds > 20) { tell('!'); return; }
+NOINLINE void throw_id(int i) { throw Thrown(i); }
+NOINLINE void in_new() { Loc a('a'); try { throw_id(1); } catch (Thrown &) { Loc b('b'); try { Loc c('c'); throw_id(2); } catch (Thrown &) { ROUND Loc d('d'); throw_id(3); } tell('x'); } }
+NOINLINE void in_between()
+{
+    try { throw_id(1); } catch (Thrown &o) {
+        try { Loc b('b'); try { Loc c('c'); throw_id(2); } catch (Thrown &) { ROUND Loc d('d'); throw_id(3); } tell('x'); } catch (Thrown &q) { tell(q.id == 3 ? 'k' : '?'); }
+        tell(o.id == 1 && o.tag == 0x1440 ? 'o' : '?');
+    }
+}
+NOINLINE void in_again() { try { throw_id(1); } catch (Thrown &) { Loc b('b'); try { throw_id(2); } catch (Thrown &) { ROUND Loc d('d'); throw; } } }
+NOINLINE void in_around() { try { Loc a('a'); try { throw_id(1); } catch (Thrown &) { Loc b('b'); try { throw_id(2); } catch (Thrown &) { ROUND Loc d('d'); throw_id(3); } } } catch (Thrown &q) { tell(q.id == 3 ? 'k' : '?'); } }
+NOINLINE void in_raise() { try { throw_id(1); } catch (Thrown &) { Loc b('b'); try { Loc c('c'); throw_id(2); } catch (Thrown &) { ROUND Loc d('d'); RaiseException(0xE000123C, 0, 0, nullptr); } } }
+NOINLINE void leave_by_jump() { longjmp(told_jump, 1); }
+NOINLINE void in_jump() { try { throw_id(1); } catch (Thrown &) { Loc b('b'); try { Loc c('c'); throw_id(2); } catch (Thrown &) { ROUND Loc d('d'); leave_by_jump(); } } }
+NOINLINE void told_catch(void (*f)()) { try { f(); } catch (Thrown &o) { tell('('); tell('0' + o.id); tell(o.tag == 0x1440 ? ')' : '?'); } }
+NOINLINE void told_except(void (*f)()) { __try { f(); } __except (GetExceptionCode() == 0xE000123C) {} }
+NOINLINE void told_setjmp(void (*f)()) { if (!_setjmp(told_jump)) f(); }
+/* order: the objects at their places, too (else each as often as wanted, and the rest in its order) */
+static bool told_is(const char *want, bool order)
+{
+    int n[10] = {};
+    const char *a = told, *b = want;
+    for (;; a++, b++) {
+        if (!order) { for (; *a >= '0' && *a <= '9'; a++) n[*a - '0']++; for (; *b >= '0' && *b <= '9'; b++) n[*b - '0']--; }
+        if (*a != *b) return false;
+        if (!*a) break;
+    }
+    for (int i : n) if (i) return false;
+    return true;
+}
+NOINLINE void told_scribble(int n = 30) { volatile char b[0x700]; for (int i = 0; i < (int)sizeof b; i++) b[i] = 1; if (n) told_scribble(n - 1); b[0] = 1; }
+static void inner_catches()
+{
+    const bool x64 = sizeof(void *) == 8, fh3 = x64 && strstr(GetCommandLineA(), "b-fh3");
+    /* order false: where Titania still destroys the object of a catch block later than Microsoft's runtime (EMR-4; x86: earlier) */
+    /* FH3: a longjmp out of a catch block passes over what the block made (d): Microsoft's vcruntime140, run on Titania, gives the same with
+     * these tables, its FH4 does not (not recorded on Windows yet) */
+    const struct { void (*run)(void (*)()), (*f)(); const char *want; bool order; } cases[] = {
+        { told_catch, in_new, "cd2b1a(3)3", false }, { told_catch, in_between, "cd2bk3o1", false }, { told_catch, in_again, "db1(2)2", false },
+        { told_catch, in_around, "d2b1ak3", false }, { told_except, in_raise, "cd2b1", x64 }, { told_setjmp, in_jump, fh3 ? "c2b1" : "cd2b1", x64 } };
+    for (auto &c : cases) {
+        told_n = told_live = told_dead = told_rounds = 0; told[0] = 0;
+        c.run(c.f);
+        int live = told_live;
+        told_scribble();
+        try { thrower(1); } catch (int) {}
+        if (!told_is(c.want, c.order) || live || told_live || told_dead) printf("FAIL eha inner catch %d: %s, want %s, %d live, %d destroyed on dead stack\n", (int)(&c - cases), told, c.want, live, told_dead), fails++;
+    }
+}
 extern "C" int eha_left(void)
 {
+    inner_catches();
     int live = -1;
     col_a = 0;
     __try { eha_leave(); } __except (GetExceptionCode() == 0xE000123B) { live = eha_live; }

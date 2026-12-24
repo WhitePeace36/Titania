@@ -297,11 +297,10 @@ static EXCEPTION_DISPOSITION CDECL call_guard_handler(EXCEPTION_RECORD *rec, EXC
 }
 template <class F> static inline void guarded(F call)
 {
-    EXCEPTION_REGISTRATION_RECORD **const head = chain_slot();
-    call_guard g = { { *head, call_guard_handler }, false };
-    *head = &g.r;
+    call_guard g = { { *chain_slot(), call_guard_handler }, false };
+    *chain_slot() = &g.r;
     call();
-    *head = g.r.Next;
+    *chain_slot() = g.r.Next;   /* asked anew: the call may have switched fibers and gone on on another thread */
 }
 static void copy_exception(void *object, cxx_frame *f, const catchblock_info *cb, const cxx_type_info *t)
 {
