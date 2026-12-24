@@ -1486,8 +1486,9 @@ void init()
     /* populate the initial list before spawning the dispatcher so reconcile() never runs concurrently */
     reconcile();
     if (!ev) return;
-    HANDLE t = api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(
-        nullptr, 0, [](void *p) WINAPI -> DWORD {
+    DWORD err;   /* (not CreateThread and CloseHandle: they call a program's hooks on ntdll, which must not run inside the once) */
+    HANDLE t = tt_thread_create_internal(
+        0, [](void *p) WINAPI -> DWORD {
             auto wait = api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject");
             tt_com_mta_hold mta;   /* the program's event handlers run here */
             for (;;) {
@@ -1495,8 +1496,8 @@ void init()
                 reconcile();
             }
             return 0;
-        }, ev, 0, nullptr);
-    if (t) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(t);
+        }, ev, 0, nullptr, &err);
+    if (t) tt_handle_close(t);
 }
 
 View *list_view(int k)

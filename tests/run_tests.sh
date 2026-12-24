@@ -5224,6 +5224,8 @@ run "test_processes_1440 parent (BRK-4: the handle list names handles of the pro
 run "test_once_locks_1440 class (LLK-1: GetClassInfo with the loader lock held, as in a DllMain, while another thread registers the first class)" "ONCE LOCKS class OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_once_locks_1440.exe class
 run "test_once_locks_1440 dcomp (OLK-1: DCompositionCreateDevice with the loader lock held while another thread makes the first device and its dxgi.dll takes that lock; the factory entry is replaced once)" "ONCE LOCKS dcomp OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_once_locks_1440.exe dcomp
 run "test_once_locks_1440 again (OLK-2: a dxgi.dll that makes a DirectComposition device itself while the first one is made)" "ONCE LOCKS again OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_once_locks_1440.exe again
+run "test_once_locks_1440 left (OLK-2: ExitThread, longjmp and an exception out of dxgi.dll's CreateDXGIFactory1, then a device is made)" "ONCE LOCKS left OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_once_locks_1440.exe left
+run "test_once_locks_1440 folder (OLK-4: a DDE callback that asks for the start menu's folder while PROGMAN is registered for that call)" "ONCE LOCKS folder OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_once_locks_1440.exe folder
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

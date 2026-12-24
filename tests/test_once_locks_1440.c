@@ -4,9 +4,14 @@
  *   dcomp  OLK-1: it makes a DirectComposition device while another thread makes the first one, and dxgi.dll takes the loader
  *          lock meanwhile; the entry for composition swapchains is replaced once, and dxgi.dll is not asked again
  *   again  OLK-2: dxgi.dll itself makes a DirectComposition device while the first one is made
+ *   left   OLK-2: ExitThread, longjmp and an exception leave dxgi.dll's CreateDXGIFactory1; the next device asks it again
+ *   folder OLK-4: a DDE callback asks for the folder of the start menu while the runtime registers PROGMAN for that very call
  *   cost   (under tests/step_count.py) the instructions of GetClassInfoA
  * The order is forced: each side goes on only when the other one is where it must be. A hang ends after 2 s. */
 #include <windows.h>
+#include <ddeml.h>
+#include <shlobj.h>
+#include <setjmp.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -71,12 +76,18 @@ static void class_mode(void)
     CloseHandle(t);
 }
 
-/* ---- dcomp, again: the test's dxgi.dll (test_once_locks_dll.c) calls in_factory from its CreateDXGIFactory1 */
+/* ---- dcomp, again, left: the test's dxgi.dll (test_once_locks_dll.c) calls in_factory from its CreateDXGIFactory1 */
 static const GUID device_iid = { 0xC37EA93A, 0xE7AA, 0x450D, { 0xB1, 0x6F, 0x97, 0x46, 0xCB, 0x04, 0x07, 0xF3 } };   /* IDCompositionDevice */
 static HANDLE inside, locked;
 static DWORD first_tid;
 static volatile LONG asked;
-static BOOL again;
+static BOOL again, left;
+static jmp_buf out_of;
+static LONG CALLBACK jump_out(EXCEPTION_POINTERS *e)
+{
+    if (e->ExceptionRecord->ExceptionCode == 0xE0001440) longjmp(out_of, 2);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
 static void make_device(void)
 {
     typedef HRESULT (WINAPI *create_t)(void *, const GUID *, void **);
@@ -89,7 +100,11 @@ static void make_device(void)
 static void in_factory(void)
 {
     LONG n = InterlockedIncrement(&asked);
-    if (again) {
+    if (left) {
+        if (n == 1) ExitThread(7);
+        if (n == 2) longjmp(out_of, 1);
+        if (n == 3) RaiseException(0xE0001440, 0, 0, NULL);
+    } else if (again) {
         if (n == 1) make_device();
     } else if (GetCurrentThreadId() == first_tid && n == 1) {
         SetEvent(inside);
@@ -128,6 +143,23 @@ static void dcomp_mode(void)
     if (again) {
         at = "dxgi.dll makes a DirectComposition device while the first one is made";
         CHECK(LoadLibraryA("dcomp.dll"), "dcomp.dll: error %lu", GetLastError());
+    } else if (left) {
+        DWORD code = 0;
+        at = "ExitThread in CreateDXGIFactory1";
+        HANDLE t = CreateThread(NULL, 0, device_thread, NULL, 0, NULL);
+        WaitForSingleObject(t, INFINITE);
+        CHECK(GetExitCodeThread(t, &code) && code == 7 && asked == 1, "the first thread ended with %lu, dxgi.dll was asked %ld times", code, asked);
+        CloseHandle(t);
+        AddVectoredExceptionHandler(1, jump_out);
+        for (volatile int way = 1; way <= 2; way++) {
+            at = way == 1 ? "a device after ExitThread" : "a device after longjmp";
+            int came = setjmp(out_of);
+            if (!came) { make_device(); CHECK(FALSE, "%s: dxgi.dll was not asked", at); }
+            CHECK(came == way && asked == way + 1, "%s: left by %d, dxgi.dll was asked %ld times", at, came, asked);
+        }
+        at = "a device after the exception";
+        make_device();
+        CHECK(asked == 4, "after the exception dxgi.dll was asked %ld times", asked);
     } else {
         inside = CreateEventA(NULL, TRUE, FALSE, NULL); locked = CreateEventA(NULL, TRUE, FALSE, NULL);
         HANDLE t = CreateThread(NULL, 0, device_thread, NULL, 0, NULL);
@@ -152,6 +184,27 @@ static void dcomp_mode(void)
     CHECK(hr == (HRESULT)0x8AAA1440, "CreateSwapChainForComposition: %#lx", hr);
 }
 
+/* ---- folder */
+static volatile LONG registered, answered;
+static HDDEDATA CALLBACK dde(UINT type, UINT f, HCONV c, HSZ a, HSZ b, HDDEDATA d, ULONG_PTR x, ULONG_PTR y)
+{
+    char path[MAX_PATH] = "";
+    (void)f; (void)c; (void)a; (void)b; (void)d; (void)x; (void)y;
+    if (type == XTYP_REGISTER && InterlockedIncrement(&registered) == 1 && SHGetSpecialFolderPathA(NULL, path, CSIDL_PROGRAMS, FALSE) && path[0]) answered = 1;
+    return NULL;
+}
+static void folder_mode(void)
+{
+    char path[MAX_PATH] = "";
+    DWORD inst = 0;
+    CHECK(DdeInitializeA(&inst, dde, APPCLASS_STANDARD, 0) == DMLERR_NO_ERROR, "DdeInitialize");
+    at = "SHGetSpecialFolderPath in the DDE callback of SHGetSpecialFolderPath";
+    CHECK(SHGetSpecialFolderPathA(NULL, path, CSIDL_PROGRAMS, FALSE) && path[0], "SHGetSpecialFolderPath");
+    CHECK(registered == 1 && answered == 1, "XTYP_REGISTER came %ld times, the path in it %ld", registered, answered);
+    CHECK(SHGetSpecialFolderPathA(NULL, path, CSIDL_PROGRAMS, FALSE) && registered == 1, "PROGMAN was registered again (%ld)", registered);
+    DdeUninitialize(inst);
+}
+
 static void cost_mode(void)
 {
     WNDCLASSA wc; unsigned n = 0, w = 0;
@@ -173,7 +226,8 @@ int main(int argc, char **argv)
     else {
         HANDLE over = CreateEventA(NULL, TRUE, FALSE, NULL), t = CreateThread(NULL, 0, watchdog, over, 0, NULL);
         again = !strcmp(mode, "again");
-        if (!strcmp(mode, "class")) class_mode(); else dcomp_mode();
+        left = !strcmp(mode, "left");
+        if (!strcmp(mode, "class")) class_mode(); else if (!strcmp(mode, "folder")) folder_mode(); else dcomp_mode();
         SetEvent(over);
         WaitForSingleObject(t, INFINITE);
     }
