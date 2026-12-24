@@ -4347,16 +4347,21 @@ static UINT act_move_files(Package *p)
                 struct { DWORD attr; DWORD ct[2], at[2], wt[2], szh, szl, r0, r1; WCHAR name[260]; WCHAR alt[14]; } fd = {};
                 void *hf = k32<void *(WINAPI *)(const WCHAR *, void *)>("FindFirstFileW")(wc(pat), &fd);
                 if (hf && hf != (void *)(intptr_t)-1) {
-                    bool used_dname = false;
+                    std::vector<ustr> found;
                     do {
                         if (fd.attr & 0x10 /* FILE_ATTRIBUTE_DIRECTORY */) continue;
                         ustr fn = wz(fd.name);
-                        if (!tt_is_safe_win_child_name(fn) || !safe_component(fn)) continue;
+                        if (tt_is_safe_win_child_name(fn) && safe_component(fn)) found.push_back(fn);
+                    } while (k32<BOOL (WINAPI *)(void *, void *)>("FindNextFileW")(hf, &fd));
+                    const DWORD end = tt_get_last_error();
+                    k32<BOOL (WINAPI *)(void *)>("FindClose")(hf);
+                    if (end != ERROR_NO_MORE_FILES) return E_INSTALL_FAILURE;   /* not all of them are known: none is moved */
+                    bool used_dname = false;
+                    for (const ustr &fn : found) {
                         ustr out = (!dname.empty() && !used_dname) ? dname : fn;
                         if (!dname.empty()) used_dname = true;
                         if (safe_component(out)) transfer(with_bs(sdir) + fn, ddir + out);
-                    } while (k32<BOOL (WINAPI *)(void *, void *)>("FindNextFileW")(hf, &fd));
-                    k32<BOOL (WINAPI *)(void *)>("FindClose")(hf);
+                    }
                 }
                 return (UINT)ERROR_SUCCESS;
             }

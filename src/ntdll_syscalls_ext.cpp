@@ -33,6 +33,7 @@
 #include "util/secureboot.h"
 #include "util/driver_diag.h"
 #include "util/str_conv.h"
+#include "util/xattr_copy.h"
 #include "nt_due.h"
 #include "nt_internal.h"
 #include "nt_io.h"
@@ -1488,29 +1489,24 @@ bool ea_load(int fd, std::vector<EaEntry> &out)
     out.clear();
     struct stat st{};
     if (fstat(fd, &st) != 0) return false;
-    ssize_t n = flistxattr(fd, nullptr, 0);
+    std::vector<char> list;
+    const ssize_t n = tt_xattr_names(list, [&](char *l, size_t s) { return flistxattr(fd, l, s); });
     if (n >= 0) {
-        if (n > 0) {
-            std::vector<char> list((size_t)n);
-            n = flistxattr(fd, list.data(), list.size());
-            if (n > 0) {
-                size_t pfx_len = strlen(EA_XATTR_PREFIX);
-                for (size_t off = 0; off < (size_t)n; ) {
-                    const char *k = list.data() + off;
-                    size_t klen = strnlen(k, (size_t)n - off);
-                    off += klen + 1;
-                    if (klen > pfx_len && memcmp(k, EA_XATTR_PREFIX, pfx_len) == 0) {
-                        ssize_t vn = fgetxattr(fd, k, nullptr, 0);
-                        if (vn >= 1 && (size_t)vn <= 65536u && (klen - pfx_len) <= 255u) {
-                            std::vector<BYTE> raw((size_t)vn);
-                            if (fgetxattr(fd, k, raw.data(), raw.size()) == vn) {
-                                EaEntry e{};
-                                e.flags = raw[0];
-                                e.name = std::string(k + pfx_len, klen - pfx_len);
-                                e.value.assign(raw.begin() + 1, raw.end());
-                                out.push_back(std::move(e));
-                            }
-                        }
+        size_t pfx_len = strlen(EA_XATTR_PREFIX);
+        for (size_t off = 0; off < (size_t)n; ) {
+            const char *k = list.data() + off;
+            size_t klen = strnlen(k, (size_t)n - off);
+            off += klen + 1;
+            if (klen > pfx_len && memcmp(k, EA_XATTR_PREFIX, pfx_len) == 0) {
+                ssize_t vn = fgetxattr(fd, k, nullptr, 0);
+                if (vn >= 1 && (size_t)vn <= 65536u && (klen - pfx_len) <= 255u) {
+                    std::vector<BYTE> raw((size_t)vn);
+                    if (fgetxattr(fd, k, raw.data(), raw.size()) == vn) {
+                        EaEntry e{};
+                        e.flags = raw[0];
+                        e.name = std::string(k + pfx_len, klen - pfx_len);
+                        e.value.assign(raw.begin() + 1, raw.end());
+                        out.push_back(std::move(e));
                     }
                 }
             }
@@ -1784,10 +1780,8 @@ ULONG tt_ea_size_for_path(const char *path, const struct stat &st)
         if (it != g_ea_fallback.end()) return ea_entries_size(it->second);
     }
     if (!path || !g_ea_xattr_any.load(std::memory_order_acquire)) return 0;
-    ssize_t n = llistxattr(path, nullptr, 0);
-    if (n <= 0) return 0;
-    std::vector<char> list((size_t)n);
-    n = llistxattr(path, list.data(), list.size());
+    std::vector<char> list;
+    const ssize_t n = tt_xattr_names(list, [&](char *l, size_t s) { return llistxattr(path, l, s); });
     if (n <= 0) return 0;
     size_t pfx_len = strlen(EA_XATTR_PREFIX), total = 0;
     for (size_t off = 0; off < (size_t)n; ) {

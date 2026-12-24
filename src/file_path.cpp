@@ -2290,15 +2290,15 @@ int64_t mtime_ns(const struct stat *ls) { return (int64_t)ls->st_mtim.tv_sec * 1
 /* a full xattr space (ENOSPC, E2BIG): drop the marks of links no longer in dir */
 void mark_gc(const char *dir)
 {
-    ssize_t n = listxattr(dir, nullptr, 0);
-    if (n <= 0 || n > (1 << 20)) return;
-    std::vector<char> names((size_t)n);
-    n = listxattr(dir, names.data(), names.size());
+    std::vector<char> names;
+    const ssize_t n = tt_xattr_names(names, [&](char *l, size_t s) { return listxattr(dir, l, s); });
     if (n <= 0) return;
     std::vector<ino_t> links;
     if (DIR *d = opendir(dir)) {
-        while (struct dirent *e = readdir(d)) if (e->d_type == DT_LNK || e->d_type == DT_UNKNOWN) links.push_back(e->d_ino);
+        while (struct dirent *e = (errno = 0, readdir(d))) if (e->d_type == DT_LNK || e->d_type == DT_UNKNOWN) links.push_back(e->d_ino);
+        const bool all = !errno;
         closedir(d);
+        if (!all) return;   /* (the links not seen would lose their marks) */
     } else return;
     for (const char *k = names.data(); k < names.data() + n; k += strlen(k) + 1) {
         size_t pfx = 0;
