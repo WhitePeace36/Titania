@@ -29,6 +29,7 @@
 #define GL_GLEXT_PROTOTYPES
 #include "titania.h"
 #include "display.h"
+#include "gamma.h"
 #include "frame_trace.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -1085,11 +1086,15 @@ struct glctx {
 };
 static const uint32_t CTX_MAGIC = 0x4c474c57;
 static std::unordered_map<void *, glctx *> contexts;   /* live HGLRCs (a stale handle never touches freed memory) */
+struct gl_gamma;
+void tt_gl_gamma_draw(gl_gamma **gp, void *(*get_proc)(const char *), int w, int h);
+void tt_gl_gamma_free(gl_gamma *g);
 struct glsurf {   /* never freed: a pending frame callback may still increment frame_seq */
     HWND hwnd = nullptr; int fmt = 0;
     EGLDisplay edpy = EGL_NO_DISPLAY;
     EGLSurface surf = EGL_NO_SURFACE;
     EGLContext swap_ctx = EGL_NO_CONTEXT;   /* lazily created for unbound / cross-surface SwapBuffers */
+    gl_gamma *gamma = nullptr;              /* private GL state owned by swap_ctx (gl_gamma.cpp) */
     pthread_mutex_t swap_bind_lock = PTHREAD_MUTEX_INITIALIZER;
     struct wl_egl_window *ew = nullptr;
     struct tt_wl_window *ww = nullptr;
@@ -1163,6 +1168,7 @@ static void glsurf_unref_locked(glsurf *s)
     if (!s || --s->refs > 0) return;
     EGLDisplay sdpy = s->edpy != EGL_NO_DISPLAY ? s->edpy : dpy;
     if (s->swap_ctx != EGL_NO_CONTEXT) { h_eglDestroyContext(sdpy, s->swap_ctx); s->swap_ctx = EGL_NO_CONTEXT; }
+    if (s->gamma) { tt_gl_gamma_free(s->gamma); s->gamma = nullptr; }
     if (s->surf != EGL_NO_SURFACE) { h_eglDestroySurface(sdpy, s->surf); s->surf = EGL_NO_SURFACE; }
     if (s->ew) { h_wl_egl_window_destroy(s->ew); s->ew = nullptr; }
     if (s->wl_child) {
@@ -2355,6 +2361,7 @@ static bool track_size(glsurf *s)
     return true;
 }
 static EGLSurface egl_surf(glsurf *s) { return s ? s->surf : EGL_NO_SURFACE; }
+static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw);
 static void gl_present_single_buf()
 {
     if (!cur_ctx || cur_ctx->is_peer || !cur_draw || !cur_draw->wayland) return;
@@ -2371,14 +2378,17 @@ static void gl_present_single_buf()
     }
     s->preconfig_swapped = (shown_st == 1);
     EGLSurface surf = s->surf;
+    HWND hw = s->hwnd;
     int w = s->w, h = s->h;
     bool preserved = s->swap_preserved;
     glsurf_ref_locked(s);
     s->in_swap++;
     pthread_mutex_unlock(&gl_lock);
+    const bool gamma_on = __builtin_expect(__atomic_load_n(&tt_gamma_on, __ATOMIC_ACQUIRE), 0) != 0;
     gl_rgba_buf saved;
-    bool restore = !preserved && w > 0 && h > 0 && gl_read_back_rgba(w, h, &saved);
-    if (h_eglSwapBuffers(cur_ctx->edpy, surf)) tt_milestone(TT_MS_FRAME_GL, "frame (OpenGL)");
+    bool restore = (!preserved || gamma_on) && w > 0 && h > 0 && gl_read_back_rgba(w, h, &saved);
+    BOOL swapped = gamma_on ? egl_swap_surface(s, surf, hw) : h_eglSwapBuffers(cur_ctx->edpy, surf);
+    if (swapped) tt_milestone(TT_MS_FRAME_GL, "frame (OpenGL)");
     if (restore && saved.p) gl_upload_rgba_buffer(w, h, saved.p);
     pthread_mutex_lock(&gl_lock);
     if (--s->in_swap == 0 && s->destroy_waiters > 0) pthread_cond_broadcast(&gl_cond);
@@ -2752,15 +2762,20 @@ static void arm_pacing_locked(glsurf *s, int pace)
  * Fast path: cur_ctx && cur_draw == s calls h_eglSwapBuffers directly (zero overhead).
  * Slow path: temporarily bind a lazy per-surface helper context, swap, and restore the thread's
  * previous EGL binding without touching WGL TLS state. Lock order: swap_bind_lock -> gl_lock. */
+static void *gl_gamma_proc(const char *name) { return (void *)h_eglGetProcAddress(name); }
 static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw)
 {
-    if (cur_ctx && !cur_ctx->is_peer && cur_ctx->edpy == dpy && cur_draw == s) {
+    const bool gamma_on = __builtin_expect(__atomic_load_n(&tt_gamma_on, __ATOMIC_ACQUIRE), 0) != 0;
+    if (!gamma_on && cur_ctx && !cur_ctx->is_peer && cur_ctx->edpy == dpy && cur_draw == s) {
         BOOL ok = h_eglSwapBuffers(dpy, surf);
         if (!ok && __builtin_expect(tt_debug, 0)) {
             static unsigned nerr;
             gl_log_capped(&nerr, "eglSwapBuffers(%p) failed: %#x", hw, h_eglGetError());
         }
         return ok;
+    }
+    if (gamma_on && cur_ctx && !cur_ctx->is_peer && cur_ctx->edpy == dpy && cur_draw == s) {
+        if (auto fl = __atomic_load_n(&real_glFlush, __ATOMIC_ACQUIRE)) fl();
     }
     pthread_mutex_lock(&s->swap_bind_lock);
     pthread_mutex_lock(&gl_lock);
@@ -2784,9 +2799,11 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw)
     pthread_mutex_unlock(&gl_lock);
 
     BOOL ok = FALSE;
+    bool attempted_swap = false;
     if (sctx != EGL_NO_CONTEXT) {
         EGLenum prev_api = h_eglQueryAPI ? h_eglQueryAPI() : (cur_ctx ? cur_ctx->api : EGL_OPENGL_API);
-        if (pedpy != EGL_NO_DISPLAY && pedpy != dpy)
+        const bool switch_unbind = pedpy != EGL_NO_DISPLAY && (pedpy != dpy || papi != EGL_OPENGL_API);
+        if (switch_unbind)
             h_eglMakeCurrent(pedpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         if (prev_api != EGL_OPENGL_API) h_eglBindAPI(EGL_OPENGL_API);
         if (h_eglMakeCurrent(dpy, surf, surf, sctx)) {
@@ -2796,13 +2813,19 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw)
                 s->interval_applied = true;
                 pthread_mutex_unlock(&gl_lock);
             }
+            if (__builtin_expect(__atomic_load_n(&tt_gamma_on, __ATOMIC_ACQUIRE), 0)) {
+                EGLint sw = 0, sh = 0;
+                if (h_eglQuerySurface && h_eglQuerySurface(dpy, surf, EGL_WIDTH, &sw) && h_eglQuerySurface(dpy, surf, EGL_HEIGHT, &sh))
+                    tt_gl_gamma_draw(&s->gamma, gl_gamma_proc, sw, sh);
+            }
+            attempted_swap = true;
             ok = h_eglSwapBuffers(dpy, surf);
             if (!ok && __builtin_expect(tt_debug, 0)) {
                 static unsigned nerr;
                 gl_log_capped(&nerr, "eglSwapBuffers(%p, unbound) failed: %#x", hw, h_eglGetError());
             }
             if (pedpy != EGL_NO_DISPLAY) {
-                if (pedpy != dpy) h_eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+                if (switch_unbind) h_eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
                 h_eglBindAPI(papi);
                 h_eglMakeCurrent(pedpy, pds, prs, pctx);
             } else {
@@ -2811,7 +2834,7 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw)
             }
         } else {
             EGLint err = h_eglGetError();
-            if (pedpy != EGL_NO_DISPLAY && pedpy != dpy) {
+            if (switch_unbind) {
                 h_eglBindAPI(papi);
                 h_eglMakeCurrent(pedpy, pds, prs, pctx);
             } else if (prev_api != EGL_OPENGL_API && prev_api != EGL_NONE) {
@@ -2827,6 +2850,8 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw)
         }
     }
     pthread_mutex_unlock(&s->swap_bind_lock);
+    if (!ok && !attempted_swap && cur_ctx && !cur_ctx->is_peer && cur_ctx->edpy == dpy && cur_draw == s)
+        return h_eglSwapBuffers(dpy, surf);
     return ok;
 }
 

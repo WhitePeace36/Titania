@@ -15,6 +15,7 @@
 #include "xwindow.h"
 #include "frame_trace.h"
 #include "util/drm_ioctl.h"
+#include "util/guest_copy.h"
 #include "util/io_threads.h"
 #include "util/poll_eintr.h"
 #include <algorithm>
@@ -28,6 +29,7 @@
 #define VK_NO_PROTOTYPES
 #define VK_USE_PLATFORM_WAYLAND_KHR
 #include <vulkan/vulkan.h>
+#include "vk_gamma.h"
 #include <dlfcn.h>
 #include <drm/drm.h>
 #include <errno.h>
@@ -4315,7 +4317,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkQueueSubmit2KHR(VkQueue q, uint32_t s
 }
 
 static void remote_device_extensions(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, std::vector<const char *> *exts);
-static void remote_device_created(VkDevice dev, VkPhysicalDevice pd, const std::vector<const char *> &exts);
+static void remote_device_created(VkDevice dev, VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, const std::vector<const char *> &exts);
 static PFN_vkReleaseSwapchainImagesKHR image_release_of(VkDevice dev, VkPhysicalDevice pd);
 static VKT_WINAPI VkResult tt_vk_special_vkCreateDevice(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, const VkAllocationCallbacks *a, VkDevice *out)
 {
@@ -4340,7 +4342,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateDevice(VkPhysicalDevice pd, con
         exts = base_exts;
     }
     if (r == VK_SUCCESS) {
-        remote_device_created(*out, pd, exts);
+        remote_device_created(*out, pd, ci, exts);
         ext_win32_device_created(*out, pd, want_mem, want_nv_mem, want_km, want_sem, want_fence);
         cpu_icd_device_created(*out, pd);
         dev_dispatch_register(*out);
@@ -4488,6 +4490,8 @@ static struct wsi_chain { VkSwapchainKHR sc; VkDevice dev; VkSurfaceKHR surface;
     VkPresentModeKHR mode;
     int64_t due;            /* CLOCK_MONOTONIC ns: the refresh the last such present takes */
     uint64_t unseen_id;     /* the last present id that ended here */
+    vk_gamma *gamma;        /* its ramp; NULL if created without gamma or HDR */
+    bool gamma_no;          /* created with a ramp on, or HDR: a new swapchain would not get one either */
 } wsi_chains[64];
 static unsigned wsi_chains_gen;
 static uint32_t wsi_in_present;   /* bits 0..30: threads in local_queue_present; bit 31: a minimize/destroy waits */
@@ -4681,6 +4685,8 @@ static __attribute__((noinline)) void wsi_log_recreate(const VkSwapchainCreateIn
            (unsigned)ci->compositeAlpha, (unsigned)ci->preTransform, (unsigned)ci->flags, pnext);
     tt_relay_dump(24);
 }
+static bool wsi_gamma_possible(VkDevice dev, const VkSwapchainCreateInfoKHR *ci);   /* below: they need the device's record */
+static vk_gamma *wsi_gamma_new(VkDevice dev, const VkSwapchainCreateInfoKHR *ci, VkSwapchainKHR sc);
 /* vkCreateSwapchainKHR on a window of this process (both architectures) */
 static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKHR *ci, VkSwapchainKHR *out, const void *caller, bool blend)
 {
@@ -4696,6 +4702,7 @@ static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKH
         }
     }
     wsi_chain *slot = NULL;
+    vk_gamma *evicted = NULL;
     const uint8_t d3d = image_release_of(dev, VK_NULL_HANDLE) ? surface_d3d(ci->surface) : 0;
     {
         tt::ScopedLock l(wsi_lock);
@@ -4712,10 +4719,11 @@ static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKH
         for (auto &c : wsi_chains) if (!c.sc) { slot = &c; break; }
         if (!slot)
             for (auto &c : wsi_chains)
-                if (c.sc != WSI_PENDING && !tt_window_get(c.hwnd) && !(c.wls && tt_wl_vulkan_surface_dead(c.wls))) { slot = &c; break; }
-        if (slot) *slot = { WSI_PENDING, dev, ci->surface, hwnd, wls, child, ci->imageExtent.width, ci->imageExtent.height, min_w, min_h, max_w, max_h, false, false, false, false, false, 0, d3d, false, ci->presentMode, 0, 0 };
+                if (c.sc != WSI_PENDING && !tt_window_get(c.hwnd) && !(c.wls && tt_wl_vulkan_surface_dead(c.wls))) { slot = &c; evicted = c.gamma; break; }
+        if (slot) *slot = { WSI_PENDING, dev, ci->surface, hwnd, wls, child, ci->imageExtent.width, ci->imageExtent.height, min_w, min_h, max_w, max_h, false, false, false, false, false, 0, d3d, false, ci->presentMode, 0, 0, NULL, false };
         else tt_log("vulkan: more than %zu Wayland swapchains: not tracked (no stacking on present)\n", sizeof wsi_chains / sizeof wsi_chains[0]);
     }
+    if (__builtin_expect(evicted != NULL, 0)) { vk_nosuspend ns; vk_gamma_free(evicted); }
     VkSwapchainCreateInfoKHR local_ci;
     const VkSwapchainCreateInfoKHR *pass_ci = ci;
     if (ci->imageExtent.width == 0 || ci->imageExtent.height == 0) {
@@ -4731,10 +4739,25 @@ static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKH
         local_ci.compositeAlpha = VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
         pass_ci = &local_ci;
     }
+    const bool gamma_takes = vk_gamma_takes(ci), gamma_on = __builtin_expect(__atomic_load_n(&tt_gamma_on, __ATOMIC_ACQUIRE), 0) && gamma_takes;
+    bool gamma = false;
+    if (gamma_on && slot) {
+        vk_nosuspend ns;
+        if (wsi_gamma_possible(dev, ci)) {
+            if (pass_ci == ci) local_ci = *ci;
+            local_ci.imageUsage |= VK_GAMMA_USAGE;
+            pass_ci = &local_ci;
+            gamma = true;
+        }
+    }
     VkResult r;
     { vk_nosuspend ns; r = real_cs(dev, pass_ci, NULL, out); }
+    vk_gamma *ramp = NULL;
+    if (gamma && r == VK_SUCCESS) { vk_nosuspend ns; ramp = wsi_gamma_new(dev, pass_ci, *out); }
     if (slot) {
         tt::ScopedLock l(wsi_lock);
+        slot->gamma = ramp;
+        slot->gamma_no = gamma_on || !gamma_takes;
         slot->sc = r == VK_SUCCESS ? *out : VK_NULL_HANDLE;
         __atomic_add_fetch(&wsi_chains_gen, 1, __ATOMIC_RELEASE);
     }
@@ -4757,18 +4780,34 @@ extern unsigned tt_wl_wsi_dead_gen;   /* wayland_popup.cpp: bumped for every sur
 /* vkDestroySwapchainKHR of a swapchain on a window of this process */
 static void wsi_destroy_swapchain(VkDevice dev, VkSwapchainKHR s)
 {
+    vk_gamma *ramp = NULL;
     if (s) {
         tt::ScopedLock l(wsi_lock);
-        for (auto &c : wsi_chains) if (c.sc == s && c.dev == dev) c = {};
+        for (auto &c : wsi_chains) if (c.sc == s && c.dev == dev) { ramp = c.gamma; c = {}; }
         __atomic_store_n(&wsi_top_sc, (VkSwapchainKHR)0, __ATOMIC_RELAXED);
         __atomic_add_fetch(&wsi_chains_gen, 1, __ATOMIC_RELEASE);
         __atomic_add_fetch(&tt_wl_wsi_dead_gen, 1, __ATOMIC_RELEASE);   /* (a reused handle is no longer "found alive") */
     }
     vk_nosuspend ns;
+    if (__builtin_expect(ramp != NULL, 0)) vk_gamma_free(ramp);
     __atomic_load_n(&tt_real_vkDestroySwapchainKHR, __ATOMIC_ACQUIRE)(dev, s, NULL);
+}
+/* the ramps of swapchains that are forgotten without their vkDestroySwapchainKHR */
+static void wsi_free_ramps(VkDevice dev, VkSurfaceKHR s)
+{
+    std::vector<vk_gamma *> ramps;
+    {
+        tt::ScopedLock l(wsi_lock);
+        for (auto &c : wsi_chains) if (c.gamma && ((dev && c.dev == dev) || (s && c.surface == s))) { ramps.push_back(c.gamma); c.gamma = NULL; }
+    }
+    if (!ramps.empty()) {
+        vk_nosuspend ns;
+        for (vk_gamma *g : ramps) vk_gamma_free(g);
+    }
 }
 static void wsi_device_destroyed(VkDevice dev)
 {
+    wsi_free_ramps(dev, VK_NULL_HANDLE);
     tt::ScopedLock l(wsi_lock);
     for (auto &c : wsi_chains) if (c.sc && c.dev == dev) c = {};
     __atomic_store_n(&wsi_top_sc, (VkSwapchainKHR)0, __ATOMIC_RELAXED);
@@ -4777,6 +4816,7 @@ static void wsi_device_destroyed(VkDevice dev)
 }
 static void wsi_surface_destroyed(VkSurfaceKHR s)
 {
+    wsi_free_ramps(VK_NULL_HANDLE, s);
     tt::ScopedLock l(wsi_lock);
     bool any = false;
     for (auto &c : wsi_chains) if (c.sc && c.surface == s) { c = {}; any = true; }
@@ -5375,6 +5415,7 @@ struct dev_rec {
     PFN_vkGetFenceFdKHR get_fence_fd = NULL;
     PFN_vkReleaseSwapchainImagesKHR release = NULL;   /* NULL: the program did not turn on swapchain_maintenance1 */
     PFN_vkGetImageDrmFormatModifierPropertiesEXT get_modifier = NULL;
+    std::vector<vk_queue_family> families;   /* the queues the program asked for (vk_gamma.cpp) */
     bool sync_fd = false;   /* a fence's payload can leave as a sync file */
 };
 void dev_unref(dev_rec *d)
@@ -6532,6 +6573,80 @@ HWND tt_vk_swapchain_window(VkSwapchainKHR s)
     for (const auto &c : wsi_chains) if (c.sc == s) return c.hwnd;
     return NULL;
 }
+static inline VkResult wsi_queue_present(VkQueue q, const VkPresentInfoKHR *pi, const VkPresentInfoKHR &pi_hdr)
+{
+    if (__builtin_expect(!__atomic_load_n(&nremote, __ATOMIC_ACQUIRE), 1))
+        return wsi_present_result(pi, local_queue_present(q, pi, &pi_hdr));
+    return remote_queue_present(q, pi);
+}
+static bool wsi_gamma_possible(VkDevice dev, const VkSwapchainCreateInfoKHR *ci)
+{
+    dev_ref d = dev_of(dev);
+    VkSurfaceCapabilitiesKHR caps = {};
+    VkImageFormatProperties p;
+    const VkImageUsageFlags usage = ci->imageUsage | VK_GAMMA_USAGE;
+    return d && __atomic_load_n(&tt_real_vkGetPhysicalDeviceSurfaceCapabilitiesKHR, __ATOMIC_ACQUIRE)(d->pd, ci->surface, &caps) == VK_SUCCESS &&
+           (caps.supportedUsageFlags & usage) == usage &&
+           __atomic_load_n(&tt_real_vkGetPhysicalDeviceImageFormatProperties, __ATOMIC_ACQUIRE)(d->pd, ci->imageFormat, VK_IMAGE_TYPE_2D,
+               VK_IMAGE_TILING_OPTIMAL, usage, 0, &p) == VK_SUCCESS;
+}
+static vk_gamma *wsi_gamma_new(VkDevice dev, const VkSwapchainCreateInfoKHR *ci, VkSwapchainKHR sc)
+{
+    dev_ref d = dev_of(dev);
+    if (!d) return NULL;
+    VkPhysicalDeviceMemoryProperties mem;
+    __atomic_load_n(&tt_real_vkGetPhysicalDeviceMemoryProperties, __ATOMIC_ACQUIRE)(d->pd, &mem);
+    auto props = __atomic_load_n(&tt_real_vkGetPhysicalDeviceQueueFamilyProperties, __ATOMIC_ACQUIRE);
+    uint32_t n = 0;
+    props(d->pd, &n, NULL);
+    std::vector<VkQueueFamilyProperties> qf(n);
+    props(d->pd, &n, qf.data());
+    std::vector<vk_queue_family> draw;
+    for (const vk_queue_family &f : d->families) if (f.index < n && (qf[f.index].queueFlags & VK_QUEUE_GRAPHICS_BIT)) draw.push_back(f);
+    return vk_gamma_new(dev, __atomic_load_n(&tt_real_vkGetDeviceProcAddr, __ATOMIC_ACQUIRE), mem, std::move(draw), ci, sc);
+}
+/* a present while a gamma ramp is on (gamma.h): the images go through it first. A swapchain from before the ramp is shown as it is, with
+ * VK_SUBOPTIMAL_KHR: the next one has the usage the ramp needs. shortcut: swapchains on another process's window have no ramp. */
+static __attribute__((noinline, cold)) VkResult wsi_gamma_present(VkQueue q, const VkPresentInfoKHR &pi)
+{
+    const uint32_t n = pi.swapchainCount;   /* (at most 64) */
+    VkSwapchainKHR scs[64]; uint32_t idx[64]; VkSemaphore done[64];
+    VkSemaphore waits_stack[16];
+    std::vector<VkSemaphore> waits_heap;
+    VkSemaphore *waits = waits_stack;
+    if (pi.waitSemaphoreCount > 16) { waits_heap.resize(pi.waitSemaphoreCount); waits = waits_heap.data(); }
+    if ((n && (!pi.pSwapchains || !pi.pImageIndices || !tt_peek_copy(scs, pi.pSwapchains, n * sizeof *scs) || !tt_peek_copy(idx, pi.pImageIndices, n * sizeof *idx))) ||
+        (pi.waitSemaphoreCount && (!pi.pWaitSemaphores || !tt_peek_copy(waits, pi.pWaitSemaphores, pi.waitSemaphoreCount * sizeof(VkSemaphore)))))
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    VkPresentInfoKHR p = pi;
+    if (n) { p.pSwapchains = scs; p.pImageIndices = idx; }
+    if (pi.waitSemaphoreCount) p.pWaitSemaphores = waits;
+    wsi_present_guard present_guard;
+    uint64_t renew = 0;
+    uint32_t ndone = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        vk_gamma *g = NULL;
+        {
+            tt::ScopedLock l(wsi_lock);
+            for (const auto &c : wsi_chains) if (c.sc == scs[i]) { g = c.gamma; if (g) vk_gamma_ref(g); else if (!c.gamma_no) renew |= 1ull << i; break; }
+        }
+        if (g) {
+            vk_nosuspend ns;   /* the first one takes the program's semaphores: what is submitted later comes after them too */
+            if (vk_gamma_draw(g, q, idx[i], ndone ? 0 : pi.waitSemaphoreCount, waits, &done[ndone])) ndone++;
+            vk_gamma_unref(g);
+        }
+    }
+    if (ndone) { p.waitSemaphoreCount = ndone; p.pWaitSemaphores = done; }
+    VkResult r = wsi_queue_present(q, &p, p);
+    for (uint32_t i = 0; i < n; i++)
+        if (renew >> i & 1) {
+            uint32_t cur = 0;
+            if (p.pResults && tt_peek_u32(&p.pResults[i], &cur) && (VkResult)cur == VK_SUCCESS)
+                tt_poke((uint32_t *)&p.pResults[i], (uint32_t)VK_SUBOPTIMAL_KHR);
+            if (r == VK_SUCCESS) r = VK_SUBOPTIMAL_KHR;
+        }
+    return r;
+}
 static VKT_WINAPI VkResult tt_vk_special_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR *pi)
 {
     NTSTATUS pst = 0;
@@ -6540,9 +6655,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkQueuePresentKHR(VkQueue q, const VkPr
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     if (__builtin_expect(tt_wl_vulkan_any_dead(), 0) && wsi_window_gone(pi_hdr.pSwapchains, pi_hdr.swapchainCount)) return wsi_lost_present(q, pi);
     wsi_present_check(pi, pi_hdr);
-    if (__builtin_expect(!__atomic_load_n(&nremote, __ATOMIC_ACQUIRE), 1))
-        return wsi_present_result(pi, local_queue_present(q, pi, &pi_hdr));
-    return remote_queue_present(q, pi);
+    if (__builtin_expect(__atomic_load_n(&tt_gamma_on, __ATOMIC_ACQUIRE), 0)) return wsi_gamma_present(q, pi_hdr);
+    return wsi_queue_present(q, pi, pi_hdr);
 }
 /* VK_KHR_swapchain_maintenance1: acquired images given back unpresented */
 static VkResult remote_release(VkDevice dev, const VkReleaseSwapchainImagesInfoKHR *ri, PFN_vkReleaseSwapchainImagesKHR real)
@@ -6980,10 +7094,12 @@ static void remote_device_extensions(VkPhysicalDevice pd, const VkDeviceCreateIn
         if (supported && !enabled) exts->push_back(want);
     }
 }
-static void remote_device_created(VkDevice dev, VkPhysicalDevice pd, const std::vector<const char *> &exts)
+static void remote_device_created(VkDevice dev, VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, const std::vector<const char *> &exts)
 {
     dev_rec *d = new dev_rec();
     d->dev = dev; d->pd = pd;
+    for (uint32_t i = 0; i < ci->queueCreateInfoCount; i++)
+        if (const VkDeviceQueueCreateInfo &f = ci->pQueueCreateInfos[i]; !f.flags) d->families.push_back({ f.queueFamilyIndex, f.queueCount });
     bool all = true;   /* VK_KHR_image_format_list is core in 1.2: not needed by name */
     for (const char *want : remote_exts) {
         if (!strcmp(want, "VK_KHR_image_format_list")) continue;

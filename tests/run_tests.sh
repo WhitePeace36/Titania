@@ -1822,6 +1822,31 @@ wayland_tests() {  # compositor-label
             sh -c "cat '$sd/out'; is() { python3 ../../gen/png_colors.py '$sd'/\$1.d/*.png \$2:\$3; }; grep -q 'COVERED PAINT OK' '$sd/out' && is painted 8000ff 120000 && is kept 00ff00 120000 && echo ok"
         rm -rf "$sd"
     fi
+    # GR-1: a gamma ramp changes the program's own picture
+    run "test_gamma_1440 vk on Wayland (SetDeviceGammaRamp: the images of a swapchain on a window)" "GAMMA OK" ${NO_VK:+skip="GAMMA SKIP"} env TITANIA_STRICT=1 ../titania test_gamma_1440.exe vk
+    run "test_gamma_1440 gdi on Wayland (SetDeviceGammaRamp: the frames of GDI and DirectDraw windows)" "GAMMA OK" env TITANIA_STRICT=1 TITANIA_BUNDLED=0 TITANIA_TEST_HOOKS=1 ../titania test_gamma_1440.exe gdi
+    if [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null && have_dll d3d9.dll && picked "test_gamma_1440 d3d9 on screen (SetDeviceGammaRamp: no ramp, a ramp, another one, the identity)"; then
+        sd=$(mktemp -d)
+        (cd $T && exec ../titania test_gamma_1440.exe d3d9 "Z:$sd" >"$sd/out" 2>&1) & gp=$!
+        for n in before first second after; do
+            shown "MARK $n"; mkdir "$sd/$n.d"; (cd "$sd/$n.d" && weston-screenshooter >/dev/null 2>&1); : >"$sd/$n"
+        done
+        wait $gp || cannot_run "test_gamma_1440 d3d9 on screen (SetDeviceGammaRamp: no ramp, a ramp, another one, the identity)" "its program ended with exit code $?"
+        run "test_gamma_1440 d3d9 on screen (SetDeviceGammaRamp: no ramp, a ramp, another one, the identity)" "^ok" ${NO_VK:+skip="GAMMA SKIP"} \
+            sh -c "cat '$sd/out'; is() { python3 ../../gen/png_colors.py '$sd'/\$1.d/*.png \$2:100000 || { echo \"\$1 is not \$2\"; bad=1; }; }; bad=; is before 4080c8; is first e02090; is second 10f050; is after 4080c8; grep -q 'GAMMA OK' '$sd/out' && [ -z \"\$bad\" ] && echo ok"
+        rm -rf "$sd"
+    fi
+    if [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null && picked "test_gamma_1440 gl on screen (SetDeviceGammaRamp: OpenGL no ramp, a ramp, another one, the identity)"; then
+        sd=$(mktemp -d)
+        (cd $T && exec ../titania test_gamma_1440.exe gl "Z:$sd" >"$sd/out" 2>&1) & gp=$!
+        for n in before first second after; do
+            shown "MARK $n"; mkdir "$sd/$n.d"; (cd "$sd/$n.d" && weston-screenshooter >/dev/null 2>&1); : >"$sd/$n"
+        done
+        wait $gp || cannot_run "test_gamma_1440 gl on screen (SetDeviceGammaRamp: OpenGL no ramp, a ramp, another one, the identity)" "its program ended with exit code $?"
+        run "test_gamma_1440 gl on screen (SetDeviceGammaRamp: OpenGL no ramp, a ramp, another one, the identity)" "^ok" \
+            sh -c "cat '$sd/out'; is() { python3 ../../gen/png_colors.py '$sd'/\$1.d/*.png \$2:100000 || { echo \"\$1 is not \$2\"; bad=1; }; }; bad=; is before 4080c8; is first e02090; is second 10f050; is after 4080c8; grep -q 'GAMMA OK' '$sd/out' && [ -z \"\$bad\" ] && echo ok"
+        rm -rf "$sd"
+    fi
     # Chromium's GPU process presents into the browser's window: swapchains on another process's HWND (64-bit)
     [ "$B" = build ] && remote_tests
     if have_dll d3d11.dll && have_dll dxgi.dll; then
@@ -4507,6 +4532,10 @@ run "test_no_gpu_1440 sandbox (NDV-1: programs started with --sandbox share the 
     ../titania --sandbox test_no_gpu_1440.exe one no || { echo "FAIL the card is gone: exit code $?"; ok=; }
     rm -rf "$d" "$q"; [ -n "$ok" ] && echo "NO GPU CHECKED"'
 else skip "test_no_gpu_1440" "needs Titania's own DXVK and VKD3D-Proton (make deps)"; fi
+run "test_gamma_1440 ramp (the gamma ramps Windows takes, on every kind of DC, and GetDeviceGammaRamp)" "GAMMA OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_gamma_1440.exe ramp
+run "test_gamma_1440 vk (GR-1: a ramp changes what the images of the program's swapchains show; the identity ends it)" "GAMMA OK" ${NO_VK:+skip="GAMMA SKIP"} env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_gamma_1440.exe vk
+run "test_gamma_1440 vk still (without a ramp the driver gets the swapchain and the submissions of the program, nothing more)" "GAMMA CALLS OK" ${NO_VK:+skip="GAMMA SKIP"} \
+    sh -c 'o=$(WAYLAND_DISPLAY=titania-none-'$$' PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 LD_PRELOAD="$PWD/$T/vk_watch.so" ../titania test_gamma_1440.exe vk still 2>&1) || exit 1; echo "$o"; echo "$o" | tr -d "\r" | awk "/^VKWATCH usage 0x3 mode 2 format 44 / && \$9 > 5 && \$9 == \$11 + 1 { print \"GAMMA CALLS OK\" }"'
 run "test_vk_submit_1440 (the release of a keyed mutex comes when the card has finished, vkQueueSubmit does not wait for it; a lost device is said)" "VK_SUBMIT OK" ${NO_VK:+skip="VK_SUBMIT SKIP"} env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server VK_DRIVER_FILES="$PWD/$T/env_gpu_icd.json" TITANIA_STRICT=1 ../titania test_vk_submit_1440.exe
 run "test_vk_submit_1440 groups low (device groups in the order of the GPU preference, as the devices)" "VK_SUBMIT OK" ${NO_VK:+skip="VK_SUBMIT SKIP"} env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server VK_DRIVER_FILES="$PWD/$T/env_gpu_icd.json" TITANIA_GPU_PREFERENCE=minimum-power TITANIA_STRICT=1 ../titania test_vk_submit_1440.exe groups low
 run "test_vk_submit_1440 groups high" "VK_SUBMIT OK" ${NO_VK:+skip="VK_SUBMIT SKIP"} env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server VK_DRIVER_FILES="$PWD/$T/env_gpu_icd.json" TITANIA_GPU_PREFERENCE=high-performance TITANIA_STRICT=1 ../titania test_vk_submit_1440.exe groups high

@@ -466,8 +466,20 @@ static void test_gdi_bad_ptrs_no_deadlock(void)
     CHECK(GetBoundsRect(hdc, (LPRECT)bad, 0) == 0);
     CHECK(!GetColorAdjustment(hdc, (LPCOLORADJUSTMENT)bad));
     CHECK(!SetColorAdjustment(hdc, (const COLORADJUSTMENT *)bad));
-    CHECK(!GetDeviceGammaRamp(hdc, bad));
-    CHECK(!SetDeviceGammaRamp(hdc, bad));
+    /* Win11 26100 (run16 p4_sweep167:490-491): unreadable ramp on non-NULL DC raises C0000005 */
+    {
+        void *gveh = AddVectoredExceptionHandler(1, av_veh);
+        volatile int av_get = 0, av_set = 0;
+        if (!setjmp(av_jb)) { av_armed = (LONG)GetCurrentThreadId(); GetDeviceGammaRamp(hdc, bad); }
+        else av_get = 1;
+        av_armed = 0;
+        if (!setjmp(av_jb)) { av_armed = (LONG)GetCurrentThreadId(); SetDeviceGammaRamp(hdc, bad); }
+        else av_set = 1;
+        av_armed = 0;
+        RemoveVectoredExceptionHandler(gveh);
+        CHECK(av_get);
+        CHECK(av_set);
+    }
     CHECK(!GetICMProfileW(hdc, (LPDWORD)bad, NULL));
     CHECK(!GetICMProfileA(hdc, (LPDWORD)bad, NULL));
 
