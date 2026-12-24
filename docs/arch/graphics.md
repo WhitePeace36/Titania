@@ -150,7 +150,7 @@ PE-side GL would only add work.
   `wglMakeCurrent` and `SwapBuffers`.
 - EGL lets only one thread have a surface current, so a second thread's own context (`is_peer`) draws in a pbuffer: it begins with
   the picture saved at the first thread's last `wglMakeCurrent` and hands its own over when it leaves. While the program has one
-  context nothing is saved (`peer_skipped`); a thread that comes before that is made up for hands over only the pixels it drew (`peer_mark`).
+  context a call within 100 ms of the last one saves nothing (`peer_skipped`); a thread that comes before that is made up for hands over only the pixels it drew (`peer_mark`).
 - **Pacing:** EGL's swap interval stays 0. With `wglSwapIntervalEXT(1)` (the default),
   `SwapBuffers` requests a frame callback before the commit and the next swap waits for it,
   for at most 100 ms. Mesa's own interval-1 path waits without a timeout, so an invisible or

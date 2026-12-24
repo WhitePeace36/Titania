@@ -1122,6 +1122,7 @@ struct glsurf {   /* never freed: a pending frame callback may still increment f
     uint32_t peer_mark = 0;        /* pixels of this colour in peer_px were not drawn by the peer (glctx::peer_mark) */
     bool peer_skipped = false;     /* the picture was not saved, peer_px is older: there was no second context */
     bool peer_waited = false;
+    int64_t peer_ns = 0;           /* the last wglMakeCurrent of the context that was current on it already (tt_vblank_now) */
 };
 static std::unordered_map<HWND, glsurf *> surfaces;
 
@@ -1971,14 +1972,17 @@ static void gl_flush_peer_to_surf()
     pthread_mutex_unlock(&gl_lock);
     free(old_px);
 }
-static void gl_snapshot_surf_for_peer()
+static void gl_snapshot_surf_for_peer(bool rebind = false)
 {
     if (!cur_ctx || cur_ctx->is_peer || cur_ctx->is_bitmap || !cur_draw) return;
     int w = 0, h = 0;
     pthread_mutex_lock(&gl_lock);
     w = cur_draw->w;
     h = cur_draw->h;
-    if (contexts.size() == 1) {   /* no other thread can come: the picture is saved when there is a second context (gl_save_skipped) */
+    int64_t now = tt_vblank_now(), before = cur_draw->peer_ns;
+    if (rebind) cur_draw->peer_ns = now;
+    /* a loop of frames, and no other thread can come: the picture is saved when there is a second context (gl_save_skipped) */
+    if (contexts.size() == 1 && before && now - before < 100000000) {
         __atomic_store_n(&cur_draw->peer_skipped, true, __ATOMIC_RELAXED);
         cur_ctx->seen_peer_gen = cur_draw->peer_gen;
         w = 0;
@@ -1998,6 +2002,7 @@ static void gl_snapshot_surf_for_peer()
     cur_draw->peer_h = h;
     cur_draw->peer_mark = 0;
     __atomic_store_n(&cur_draw->peer_skipped, false, __ATOMIC_RELAXED);
+    cur_draw->peer_waited = false;
     pthread_cond_broadcast(&gl_cond);
     pthread_mutex_unlock(&gl_lock);
     free(old_px);
@@ -2009,16 +2014,17 @@ static void gl_load_peer_from_surf()
     gl_rgba_buf copy;
     int pw = 0, ph = 0;
     pthread_mutex_lock(&gl_lock);
-    if (cur_draw->peer_skipped && !cur_draw->peer_waited) {   /* once: a first thread that draws frames saves it with its next wglMakeCurrent */
+    if (cur_draw->peer_skipped && !cur_draw->peer_waited) {   /* a first thread that draws frames saves it with its next wglMakeCurrent; in vain: not again */
         cur_draw->peer_waited = true;
         struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
-        ts.tv_nsec += 20000000L;
+        ts.tv_nsec += 100000000L;
         if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
         while (cur_draw->peer_skipped && pthread_cond_clockwait(&gl_cond, &gl_lock, CLOCK_MONOTONIC, &ts) != ETIMEDOUT) {}
     }
-    /* shortcut: without it the peer sees next to black, and hands over only what it draws; one buffer per window (GFX-10) when a program needs more */
+    /* shortcut: a loop of frames that stands still for over 100 ms just then: a new unshared context sees next to black, which counts if it
+     * blends or reads; it hands over only what it draws. One buffer per window (GFX-10) when a program needs more */
     bool skipped = cur_draw->peer_skipped;
-    uint32_t mark = skipped ? 0 : cur_draw->peer_mark;
+    uint32_t mark = skipped ? 0xff020001u : cur_draw->peer_mark;
     if (skipped && copy.alloc(cur_ctx->peer_w, cur_ctx->peer_h, true)) {
         pw = cur_ctx->peer_w; ph = cur_ctx->peer_h;
         for (size_t i = 0; i < copy.n; i += 4) { copy.p[i] = 1; copy.p[i + 2] = 2; }
@@ -2031,7 +2037,6 @@ static void gl_load_peer_from_surf()
     }
     pthread_mutex_unlock(&gl_lock);
     if (copy.p && pw > 0 && ph > 0) gl_upload_rgba_buffer(pw, ph, copy.p);
-    if (skipped && gl_read_back_rgba(1, 1, &copy)) { memcpy(&mark, copy.p, 4); mark |= 0xff000000u; }   /* (a 16-bit format rounds it) */
     cur_ctx->peer_mark = mark;
 }
 static void gl_sync_peer_if_needed()
@@ -2606,7 +2611,7 @@ static void drop_current(void)
         gl_flush_peer_to_surf();
     } else if (cur_ctx && cur_ctx == c && cur_draw && cur_draw == ds && !c->is_peer && !c->is_bitmap) {
         /* Same-context rebind on the window: snapshot backbuffer so a concurrent peer-thread context sees it. */
-        gl_snapshot_surf_for_peer();
+        gl_snapshot_surf_for_peer(true);
     }
     h_eglBindAPI(api);
     bool ok = h_eglMakeCurrent(edpy, dsurf, rsurf, ectx) != 0;
