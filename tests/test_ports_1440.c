@@ -1,0 +1,156 @@
+/*
+ * Completion ports and pipes (wave 1440).
+ *
+ *  order    TITANIA_TEST_IO_PAUSE place 11 (src/iocp.cpp): a completion pauses between the program's view of it (status,
+ *           event) and its packet. Whoever has seen the result finds the packet in the port, also with a look that does not
+ *           wait (bug: WAIT_TIMEOUT). Win11 26100: RUN16-ANSWERS.md R, q1440.port.*.waiting_*.
+ */
+#include <winsock2.h>
+#include <windows.h>
+#include <winternl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int fails;
+#define CHECK(c, ...) do { if (!(c)) { printf("FAIL line %d: %s: ", __LINE__, #c); printf(__VA_ARGS__); printf("\n"); fails++; } } while (0)
+#define SOON 5000
+#define QUOTA 4096
+
+static int serial;
+static void pipe_name(char *n) { sprintf(n, "\\\\.\\pipe\\tt_ports_%lu_%d", GetCurrentProcessId(), serial); }
+static HANDLE server(DWORD type)
+{
+    char n[64]; pipe_name(n);
+    HANDLE h = CreateNamedPipeA(n, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, type, 1, QUOTA, QUOTA, 0, NULL);
+    CHECK(h != INVALID_HANDLE_VALUE, "CreateNamedPipe: %lu", GetLastError());
+    return h;
+}
+static HANDLE client(DWORD flags)
+{
+    char n[64]; pipe_name(n);
+    HANDLE h = CreateFileA(n, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, flags, NULL);
+    CHECK(h != INVALID_HANDLE_VALUE, "the client: %lu", GetLastError());
+    return h;
+}
+
+/* ---- order */
+static HANDLE port;
+static LONG (WINAPI *read_file)(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOCK *, void *, ULONG, LARGE_INTEGER *, ULONG *);
+static LONG (WINAPI *lock_file)(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOCK *, LARGE_INTEGER *, LARGE_INTEGER *, ULONG, BOOLEAN, BOOLEAN);
+static LONG (WINAPI *notify)(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOCK *, void *, ULONG, ULONG, BOOLEAN);
+
+/* the result was seen: the packet is there */
+static void look(const char *what, void *ctx, DWORD ms)
+{
+    DWORD n = 0; ULONG_PTR key = 0; OVERLAPPED *got = NULL;
+    BOOL ok = GetQueuedCompletionStatus(port, &n, &key, &got, ms);
+    CHECK(ok && got == ctx, "%s: a look for %lu ms: %d %lu, packet %p", what, ms, ok, GetLastError(), (void *)got);
+    if (!got) GetQueuedCompletionStatus(port, &n, &key, &got, SOON);   /* the next case starts with an empty port */
+}
+static void to_port(HANDLE h) { CHECK(CreateIoCompletionPort(h, port, 1, 0) == port, "CreateIoCompletionPort: %lu", GetLastError()); }
+static void seen(const char *what, HANDLE ev) { CHECK(WaitForSingleObject(ev, SOON) == WAIT_OBJECT_0, "%s: the event", what); ResetEvent(ev); }
+static BOOL status_seen(volatile ULONG_PTR *st) { ULONGLONG t = GetTickCount64(); while (*st == 0x103) if (GetTickCount64() - t > SOON) return FALSE; return TRUE; }
+/* the write that ends the read comes from another thread, which then is the one that pauses */
+static DWORD WINAPI writes(void *h) { DWORD n; return WriteFile(h, "0123456789", 10, &n, NULL); }
+static void other_writes(HANDLE h) { HANDLE t = CreateThread(NULL, 0, writes, h, 0, NULL); CHECK(t != NULL, "CreateThread: %lu", GetLastError()); CloseHandle(t); }
+static DWORD WINAPI waiter(void *p)
+{
+    DWORD n; ULONG_PTR key;
+    return GetQueuedCompletionStatus(port, &n, &key, p, SOON);
+}
+static void test_order(void)
+{
+    char b[4096]; DWORD n = 0, k, fl = 0; ULONG_PTR key; OVERLAPPED ov, *got = NULL; IO_STATUS_BLOCK io;
+    HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    read_file = (void *)GetProcAddress(nt, "NtReadFile"); lock_file = (void *)GetProcAddress(nt, "NtLockFile");
+    notify = (void *)GetProcAddress(nt, "NtNotifyChangeDirectoryFile");
+    port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
+    CHECK(!GetQueuedCompletionStatus(port, &n, &key, &got, 0) && GetLastError() == WAIT_TIMEOUT, "an empty port: %lu", GetLastError());
+
+    /* sockets: with an event, and without one (the status is looked at) */
+    WSADATA wd; WSAStartup(MAKEWORD(2, 2), &wd);
+    struct sockaddr_in a = { .sin_family = AF_INET }; int al = sizeof a;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, 0), c = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(!bind(s, (struct sockaddr *)&a, sizeof a) && !getsockname(s, (struct sockaddr *)&a, &al), "bind: %d", WSAGetLastError());
+    to_port((HANDLE)s);
+    for (int e = 1; e >= 0; e--) {
+        WSABUF wb = { sizeof b, b };
+        memset(&ov, 0, sizeof ov); ov.hEvent = e ? ev : NULL;
+        CHECK(WSARecv(s, &wb, 1, &k, &fl, &ov, NULL) && WSAGetLastError() == WSA_IO_PENDING, "WSARecv: %d", WSAGetLastError());
+        sendto(c, "x", 1, 0, (struct sockaddr *)&a, sizeof a);
+        if (e) seen("WSARecv", ev); else CHECK(status_seen(&ov.Internal), "WSARecv: the status");
+        look(e ? "WSARecv, event" : "WSARecv, status", &ov, 0);
+    }
+
+    /* pipes */
+    HANDLE p = server(0), q = client(0);
+    to_port(p);
+    for (int i = 0; i < 2; i++) {
+        memset(&ov, 0, sizeof ov); ov.hEvent = ev;
+        CHECK(!ReadFile(p, b, 10, NULL, &ov) && GetLastError() == ERROR_IO_PENDING, "ReadFile: %lu", GetLastError());
+        other_writes(q);
+        seen("ReadFile on a pipe", ev);
+        look("ReadFile on a pipe", &ov, i);   /* (1 ms is over long before the packet comes) */
+    }
+    CHECK(read_file(p, ev, NULL, &io, &io, b, 10, NULL, NULL) == 0x103, "NtReadFile");
+    other_writes(q);
+    seen("NtReadFile", ev);
+    look("NtReadFile", &io, 0);
+    /* a thread that waits already gets it; a look beside it finds nothing and does not wait */
+    got = NULL;
+    HANDLE t = CreateThread(NULL, 0, waiter, &got, 0, NULL);
+    Sleep(20);
+    memset(&ov, 0, sizeof ov); ov.hEvent = ev;
+    CHECK(!ReadFile(p, b, 10, NULL, &ov) && GetLastError() == ERROR_IO_PENDING, "ReadFile: %lu", GetLastError());
+    other_writes(q);
+    seen("ReadFile beside a waiting thread", ev);
+    OVERLAPPED *none = NULL;
+    CHECK(!GetQueuedCompletionStatus(port, &n, &key, &none, 0) && GetLastError() == WAIT_TIMEOUT, "the waiting thread's packet: %lu", GetLastError());
+    CHECK(WaitForSingleObject(t, SOON) == WAIT_OBJECT_0 && got == &ov, "the waiting thread: %p", (void *)got);
+    CloseHandle(t); CloseHandle(p); CloseHandle(q);
+
+    /* a directory's changes, both calls */
+    char dir[MAX_PATH], path[MAX_PATH + 8];
+    GetTempPathA(MAX_PATH, dir); GetTempFileNameA(dir, "ttp", 0, path); DeleteFileA(path);
+    CHECK(CreateDirectoryA(path, NULL), "CreateDirectory: %lu", GetLastError());
+    strcpy(dir, path);
+    for (int i = 0; i < 2; i++) {
+        HANDLE d = CreateFileA(dir, FILE_LIST_DIRECTORY, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, NULL);
+        to_port(d);
+        memset(&ov, 0, sizeof ov); ov.hEvent = ev;
+        if (i) CHECK(notify(d, ev, NULL, &io, &io, b, sizeof b, FILE_NOTIFY_CHANGE_FILE_NAME, FALSE) == 0x103, "NtNotifyChangeDirectoryFile");
+        else CHECK(ReadDirectoryChangesW(d, b, sizeof b, FALSE, FILE_NOTIFY_CHANGE_FILE_NAME, NULL, &ov, NULL), "ReadDirectoryChangesW: %lu", GetLastError());
+        sprintf(path, "%s\\f%d", dir, i);
+        CloseHandle(CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL));
+        seen("a directory's changes", ev);
+        look(i ? "NtNotifyChangeDirectoryFile" : "ReadDirectoryChangesW", i ? (void *)&io : (void *)&ov, 0);
+        CloseHandle(d);
+    }
+    /* a lock that is waited for */
+    HANDLE f[2]; LARGE_INTEGER off = { .QuadPart = 0 }, len = { .QuadPart = 10 };
+    for (int i = 0; i < 2; i++) f[i] = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 7, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+    memset(&ov, 0, sizeof ov);
+    CHECK(LockFileEx(f[0], LOCKFILE_EXCLUSIVE_LOCK, 0, 10, 0, &ov), "LockFileEx: %lu", GetLastError());
+    to_port(f[1]);
+    CHECK(lock_file(f[1], ev, NULL, &io, &io, &off, &len, 0, FALSE, TRUE) == 0x103, "NtLockFile");
+    CHECK(UnlockFile(f[0], 0, 0, 10, 0), "UnlockFile: %lu", GetLastError());
+    seen("NtLockFile", ev);
+    look("NtLockFile", &io, 0);
+    CloseHandle(f[0]); CloseHandle(f[1]);
+    for (int i = 0; i < 2; i++) { sprintf(path, "%s\\f%d", dir, i); DeleteFileA(path); }
+    CHECK(RemoveDirectoryA(dir), "RemoveDirectory: %lu", GetLastError());
+    closesocket(s); closesocket(c); CloseHandle(port); CloseHandle(ev);
+}
+
+int main(int argc, char **argv)
+{
+    const char *what = argc > 1 ? argv[1] : "";
+    setvbuf(stdout, NULL, _IONBF, 0);
+    if (!strcmp(what, "order")) test_order();
+    else fails = printf("which test?\n");
+    printf(fails ? "PORTS 1440 FAIL (%d)\n" : "PORTS 1440 OK\n", fails);
+    return fails != 0;
+}

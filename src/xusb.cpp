@@ -42,6 +42,7 @@
  */
 #include "hid.h"
 #include "nt_io.h"
+#include "iocp_post.h"
 #include "joystick.h"
 #include "util/completing.h"
 #include "util/io_closed.h"
@@ -139,6 +140,7 @@ void complete(tt_object *o, const tt_xusbh::pend &p, DWORD status, ULONG_PTR n, 
      * OVERLAPPED whose next request binds the handle to a port) */
     tt_object *port = !(p.nt.apc && p.thread) && p.nt.apc_ctx && !(sync_success && (o->port_flags & 1)) ? o->port : nullptr;
     ULONG_PTR key = port ? o->port_key : 0;
+    tt_iocp_announce(port);
     if (tt_poke(&io[1], n)) tt_poke<true>(&io[0], (ULONG_PTR)status);
     /* GetOverlappedResult(TRUE) on io as an OVERLAPPED (kernel32's DeviceIoControl on Windows) sleeps on it */
     tt_ov_wake_if_needed(p.ov);
@@ -150,7 +152,7 @@ void complete(tt_object *o, const tt_xusbh::pend &p, DWORD status, ULONG_PTR n, 
             *a = { p.nt.apc, p.nt.apc_ctx, p.ov };
             tt_queue_apc(p.thread->u.thread.t, nt_apc_tramp, (ULONG_PTR)a, tt_apc_drop_free);
         }
-    } else if (port) tt_iocp_post(port, key, p.nt.apc_ctx, status, n);
+    } else if (port) tt_iocp_post_announced(port, key, p.nt.apc_ctx, status, n);
     if (p.thread) tt_object_release(p.thread);
 }
 void wake_all() { pthread_mutex_lock(&xs.wake); xs.gen++; pthread_cond_broadcast(&xs.cond); pthread_mutex_unlock(&xs.wake); }
