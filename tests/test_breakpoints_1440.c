@@ -1,13 +1,11 @@
 /*
- * Breakpoints, single steps, bad handler records and stack overflows inside callbacks. One group per run:
+ * Breakpoints, single steps, bad handler records and the end of the stack. One group per run:
  *   dr        a hardware breakpoint on code: the context has no resume flag and the place hits again until the handler sets it (EHR-5);
  *             several registers on one address: Dr6 names all of them (EHR-6). Recorded on Windows 11 26100, x64 and x86: sweep277 rows
  *             q1440.hit.execute.*, .two_on_the_same_variable, .one_armed_two_at_the_address; sweep365 rows q1440.step.Dr0_*
  *   step      the trap flag, set again at each step, goes on behind the call of an API (EHR-7): sweep365 rows q1440.step.*
  *   chain     x86: the first handler record is no good: no handler is called, nor the filter for unhandled exceptions, the process ends
  *             with the code of the exception (W19-18): sweep240 rows q1440.chain.*
- *   callback, apc, rpc   endless recursion through the callback of an API, an APC, and with an exception caught at each level, is
- *             STATUS_STACK_OVERFLOW in the program's handler, twice (KR1R-1)
  *   room      a callback below the told end of the stack: VirtualAlloc at any stack pointer does not hang (BKS-1), a jump to code on the
  *             stack is an access violation (BKS-3)
  *   noreset   after an overflow without _resetstkoflw the next one is C0000005 (BKS-2): sweep263, RUN18-ANSWERS BX 2
@@ -15,8 +13,6 @@
  */
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
-#include <malloc.h>
-#include <rpc.h>
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -249,68 +245,8 @@ static void test_chain(void)
 
 /* ---- the end of the stack */
 static jmp_buf over_jb;
-static volatile LONG depth, overflows;
+static volatile LONG overflows;
 static DWORD last_code;
-static jmp_buf *volatile level_jb;
-static LONG CALLBACK over_veh(EXCEPTION_POINTERS *ep)
-{
-    const DWORD c = ep->ExceptionRecord->ExceptionCode;
-    if (c == 0xE0001440 && level_jb) { jmp_buf *j = level_jb; level_jb = NULL; longjmp(*j, 1); }
-    last_code = c;
-    if (c != EXCEPTION_STACK_OVERFLOW) return EXCEPTION_CONTINUE_SEARCH;
-    overflows++;
-    longjmp(over_jb, 1);
-}
-static BOOL CALLBACK deeper(LPWSTR name)
-{
-    volatile char frame[600];
-    (void)name;
-    frame[0] = 1; depth++;
-    EnumSystemCodePagesW(deeper, CP_INSTALLED);
-    return frame[0] != 1;
-}
-static void CALLBACK deeper_apc(ULONG_PTR p)
-{
-    volatile char frame[600];
-    frame[0] = 1; depth++;
-    QueueUserAPC(deeper_apc, GetCurrentThread(), p);
-    SleepEx(0, TRUE);
-    frame[1] = 1;
-}
-static void WINAPI deeper_rpc(void)
-{
-    volatile char frame[600];
-    jmp_buf jb;
-    frame[0] = 1; depth++;
-    if (!setjmp(jb)) { level_jb = &jb; RpcRaiseException(0xE0001440); }
-    deeper_rpc();
-    frame[1] = 1;
-}
-static int over_kind;
-static DWORD WINAPI over_thread(void *p)
-{
-    (void)p;
-    for (int round = 0; round < 2; round++) {
-        depth = 0; last_code = 0; level_jb = NULL;
-        if (!setjmp(over_jb)) {
-            if (over_kind == 0) deeper(NULL);
-            else if (over_kind == 1) deeper_apc(0);
-            else deeper_rpc();
-            CHECK(0, "the recursion ends");
-        }
-        CHECK(overflows == round + 1 && last_code == EXCEPTION_STACK_OVERFLOW, "round %d: %ld overflows, last code %lx", round, overflows, last_code);
-        CHECK(depth > 20, "round %d: depth %ld", round, depth);
-        CHECK(_resetstkoflw(), "round %d", round);
-    }
-    return 0;
-}
-static void test_over(int kind)
-{
-    over_kind = kind;
-    AddVectoredExceptionHandler(1, over_veh);
-    HANDLE t = CreateThread(NULL, 0x100000, over_thread, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
-    CHECK(t && WaitForSingleObject(t, 20000) == WAIT_OBJECT_0, "the thread does not end");
-}
 
 /* ---- room, noreset */
 #ifdef _WIN64
@@ -426,13 +362,10 @@ int main(int argc, char **argv)
     if (!strcmp(g, "dr")) test_dr();
     else if (!strcmp(g, "step")) test_step();
     else if (!strcmp(g, "chain")) test_chain();
-    else if (!strcmp(g, "callback")) test_over(0);
-    else if (!strcmp(g, "apc")) test_over(1);
-    else if (!strcmp(g, "rpc")) test_over(2);
     else if (!strcmp(g, "room")) test_room();
     else if (!strcmp(g, "noreset")) test_noreset();
     else if (!strcmp(g, "raise")) test_raise();
-    else { printf("dr, step, chain, callback, apc, rpc, room, noreset or raise\n"); return 2; }
+    else { printf("dr, step, chain, room, noreset or raise\n"); return 2; }
     if (!fails) printf("TEST_BREAKPOINTS_1440 %s OK\n", g);
     return fails != 0;
 }

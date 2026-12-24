@@ -3788,7 +3788,6 @@ extern __thread uintptr_t tt_peek_fault_addr;
 extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);   /* loader.cpp: a base DLL's export directory, built on first access */
 extern "C" int tt_vm_fault(void *addr, tt_thread *t, int access, uintptr_t sp);   /* kernel32.cpp: guard pages, the end of the stack */
 extern "C" int tt_vm_stack_host(tt_thread *t, void *addr, uintptr_t sp);   /* kernel32_vm.cpp */
-extern "C" void tt_vm_stack_room_told(tt_thread *t);
 extern "C" void tt_stack_end_host(tt_thread *t, void *addr, void **slot);
 extern "C" bool tt_stack_guard_on_stack(tt_thread *t, void *addr, uintptr_t sp);
 extern "C" bool tt_vm_fiber_guard_open(tt_thread *t, void *addr, int write, uintptr_t sp);
@@ -4784,14 +4783,6 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
     if (stack_end) vm = 1;
     bool overflow_return = false;
     bool chkstk_fault = false;
-    /* The program's code in the room below its stack, called back by a call that had used the stack up: it goes on there as the
-     * runtime's code does, to the last part of the room. There it has its overflow (bug: an access violation, the process ended) */
-    if (!vm && pe_thread && sig == SIGSEGV && si->si_code == SEGV_ACCERR && !(uc->uc_mcontext.gregs[REG_ERR] & 0x10) && tt_vm_in_stack_room(tt_current(), (uintptr_t)uc->uc_mcontext.gregs[REG_RSP])
-        && ((pc >= (DWORD64)(uintptr_t)tt___chkstk && pc < (DWORD64)(uintptr_t)tt___chkstk_end) || program_code_addr(pc))) {
-        const int host = tt_vm_stack_host(tt_current(), si->si_addr, (uintptr_t)uc->uc_mcontext.gregs[REG_RSP]);
-        if (host == 3) { vm = 2; tt_vm_stack_room_told(tt_current()); }
-        else if (host) return;
-    }
     if ((sig == SIGSEGV || sig == SIGBUS) && pe_thread
         && pc >= (DWORD64)(uintptr_t)tt___chkstk && pc < (DWORD64)(uintptr_t)tt___chkstk_end) {
         if (vm == 1 && !stack_end) return;   /* PAGE_GUARD lifted by tt_vm_fault: retry the probe */
@@ -4865,28 +4856,15 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
             known = true;
         if (!known && single_step) known = tt_dr_hit_told(si->si_code);
     }
-    if (single_step && known) {
-        tt_host_trace.steps = 0;
-        if (__builtin_expect(tt_host_trace.room, 0)) {   /* (below: the runtime's code came to the last part of the room) */
-            tt_host_trace.room = false;
-            uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)0x100;
-            if (!tt_vm_in_stack_room(tt_current(), (uintptr_t)uc->uc_mcontext.gregs[REG_RSP])) return;
-            tt_vm_stack_room_told(tt_current());
-            vm = 2; overflow_return = true;
-        }
-    }
+    if (single_step && known) tt_host_steps = 0;
     if (!pe_thread || !known) {
         if (ac) { uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)0x40000; return; }   /* not the program's code: above */
         if (pe_thread && sig == SIGSEGV && si->si_code == SEGV_ACCERR) {
             /* the end of the stack: open what this code needs; the program gets the overflow when it is back there */
             tt_thread *t = tt_current();
             int host = !vm ? tt_vm_stack_host(t, si->si_addr, (uintptr_t)uc->uc_mcontext.gregs[REG_RSP]) : 0;
-            if (stack_end || host >= 2 || (!vm && !host && tt_vm_fiber_guard_open(t, si->si_addr, (uc->uc_mcontext.gregs[REG_ERR] & 2) != 0, (uintptr_t)uc->uc_mcontext.gregs[REG_RSP]))) {
-                void **slot = program_return_slot(t, (DWORD64)uc->uc_mcontext.gregs[REG_RSP]);
-                tt_stack_end_host(t, si->si_addr, slot);
-                /* the program itself is in the room (or its call is not found, below an exception's dispatcher) and may never return: its
-                 * overflow comes with its next instruction, when that is in the room. Not here: locks of the runtime or of libc may be held */
-                if (host == 3 && !walking && (!slot || tt_vm_in_stack_room(t, (uintptr_t)slot))) { tt_host_trace = { 0, true }; uc->uc_mcontext.gregs[REG_EFL] |= 0x100; }
+            if (stack_end || host == 2 || (!vm && !host && tt_vm_fiber_guard_open(t, si->si_addr, (uc->uc_mcontext.gregs[REG_ERR] & 2) != 0, (uintptr_t)uc->uc_mcontext.gregs[REG_RSP]))) {
+                tt_stack_end_host(t, si->si_addr, program_return_slot(t, (DWORD64)uc->uc_mcontext.gregs[REG_RSP]));
                 return;
             }
             if (vm == 2 && tt_stack_zone_host(t, si->si_addr, program_return_slot(t, (DWORD64)uc->uc_mcontext.gregs[REG_RSP]))) return;
@@ -4898,7 +4876,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
         if (single_step && pe_thread) {
             /* ... into a system call stub's builtin (the stub's jump just ran): the call is made as the program's own
              * "syscall" there, which reports the step when it returns (syscall.cpp) */
-            if (!tt_host_trace.room && tt_syscall_step_stub(ucv)) return;
+            if (tt_syscall_step_stub(ucv)) return;
             if (!tt_step_host((uintptr_t)pc, uc->uc_mcontext.gregs)) uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)0x100;
             return;
         }
@@ -5025,10 +5003,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
     if (vm == 0 && sig == SIGSEGV && si->si_code == SEGV_ACCERR && tt_vm_fiber_guard_open(tt_current(), fault_addr, (uc->uc_mcontext.gregs[REG_ERR] & 2) != 0, (uintptr_t)uc->uc_mcontext.gregs[REG_RSP])) {
         vm = 2; overflow_return = true;
     }
-    if (__builtin_expect(vm == 2 || stack_end, 0)) {
-        if (vm == 2 && !overflow_return) tt_stack_zone_open(tt_current());   /* the program's own touch: the zone is the handlers' room */
-        tt_stack_told = *(uintptr_t *)(tt_current()->teb + TEB_DeallocationStack);
-    }
+    if (vm == 2 && !overflow_return) tt_stack_zone_open(tt_current());   /* the program's own touch: the zone is the handlers' room */
     DWORD64 rsp = uc->uc_mcontext.gregs[REG_RSP];
     /* Windows x64 ABI has zero red zone; KiUserExceptionDispatcher requires 16-byte alignment */
     /* host code has a red zone (SysV), and its fault's frame has the caller's context above it */
@@ -5173,11 +5148,6 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
         }
         break;
     case SIGTRAP:
-        if (single_step && overflow_return) {   /* (the end of the room, above) */
-            rec->ExceptionCode = 0xC00000FD; rec->NumberParameters = 2;
-            rec->ExceptionInformation[0] = 1; rec->ExceptionInformation[1] = (ULONG_PTR)(uc->uc_mcontext.gregs[REG_RSP]);
-            break;
-        }
         if (single_step) {
             /* the trap flag (EFLAGS.TF), ICEBP or a debug register: EXCEPTION_SINGLE_STEP after the instruction, TF
              * cleared as Windows clears it; Dr6 says which */

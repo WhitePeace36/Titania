@@ -1636,7 +1636,6 @@ static bool in_host_code(uintptr_t pc)
 }
 extern "C" int tt_vm_fault(void *addr, tt_thread *t, int access, uintptr_t sp);   /* kernel32.cpp: guard pages, the end of the stack */
 extern "C" int tt_vm_stack_host(tt_thread *t, void *addr, uintptr_t sp);   /* kernel32_vm.cpp */
-extern "C" void tt_vm_stack_room_told(tt_thread *t);
 extern "C" void tt_stack_end_host(tt_thread *t, void *addr, void **slot);
 extern "C" bool tt_stack_guard_on_stack(tt_thread *t, void *addr, uintptr_t sp);
 extern "C" bool tt_vm_fiber_guard_open(tt_thread *t, void *addr, int write, uintptr_t sp);
@@ -1650,15 +1649,6 @@ extern "C" void *tt_stack_zone_return(tt_thread *t, void **addr);
 /* the runtime's code touched the zone at the end of the stack: where its return address into the program's code
  * lies (see seh.cpp) */
 static bool program_code(uintptr_t ip) { return ip && !in_host_code(ip) && (tt::with_module_by_addr_signal((void *)ip, [](tt_module *m) { return m != nullptr; }) || tt_vm_program_prot((const void *)ip) >= 0); }
-/* A fault of the program's code in the room below its stack (seh.cpp). 0: another one, 1: go on, 2: the end of the room, STATUS_STACK_OVERFLOW */
-static int __attribute__((noinline, cold)) program_in_room(const siginfo_t *si, const greg_t *g, uintptr_t pc)
-{
-    if (!((pc >= (uintptr_t)tt__chkstk && pc < (uintptr_t)tt__chkstk_u3) || program_code(pc))) return 0;
-    const int host = tt_vm_stack_host(tt_current(), si->si_addr, (uintptr_t)g[REG_ESP]);
-    if (host != 3) return host != 0;
-    tt_vm_stack_room_told(tt_current());
-    return 2;
-}
 struct ret_walk { void **slot; int frames; };
 static _Unwind_Reason_Code ret_frame(struct _Unwind_Context *uc, void *arg)
 {
@@ -2106,10 +2096,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
     if (stack_end) vm = 1;
     bool overflow_return = false;
     bool chkstk_fault = false;
-    if (!vm && sig == SIGSEGV && pe_thread) {
-        if ((g[REG_ERR] & 0x10) && pc == (uintptr_t)si->si_addr && handler_no_code(pc, g)) return;
-        if (si->si_code == SEGV_ACCERR && !(g[REG_ERR] & 0x10) && tt_vm_in_stack_room(tt_current(), (uintptr_t)g[REG_ESP]) && (vm = program_in_room(si, g, pc)) == 1) return;
-    }
+    if (!vm && sig == SIGSEGV && pe_thread && (g[REG_ERR] & 0x10) && pc == (uintptr_t)si->si_addr && handler_no_code(pc, g)) return;
     if ((sig == SIGSEGV || sig == SIGBUS) && pe_thread
         && pc >= (uintptr_t)tt__chkstk && pc < (uintptr_t)tt__chkstk_u3) {
         if (vm == 1 && !stack_end) return;   /* PAGE_GUARD lifted by tt_vm_fault: retry the probe */
@@ -2153,10 +2140,8 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
             /* the end of the stack: open what this code needs; the program gets the overflow when it is back there */
             tt_thread *t = tt_current();
             int host = !vm ? tt_vm_stack_host(t, si->si_addr, (uintptr_t)g[REG_ESP]) : 0;
-            if (stack_end || host >= 2 || (!vm && !host && tt_vm_fiber_guard_open(t, si->si_addr, (g[REG_ERR] & 2) != 0, (uintptr_t)g[REG_ESP]))) {
-                void **slot = program_return_slot(t, (uintptr_t)g[REG_ESP]);
-                tt_stack_end_host(t, si->si_addr, slot);
-                if (host == 3 && !walking && (!slot || tt_vm_in_stack_room(t, (uintptr_t)slot))) { tt_host_trace = { 0, true }; g[REG_EFL] |= 0x100; }   /* (seh.cpp) */
+            if (stack_end || host == 2 || (!vm && !host && tt_vm_fiber_guard_open(t, si->si_addr, (g[REG_ERR] & 2) != 0, (uintptr_t)g[REG_ESP]))) {
+                tt_stack_end_host(t, si->si_addr, program_return_slot(t, (uintptr_t)g[REG_ESP]));
                 return;
             }
             if (vm == 2 && tt_stack_zone_host(t, si->si_addr, program_return_slot(t, (uintptr_t)g[REG_ESP]))) return;
@@ -2182,16 +2167,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
             return;
         }
     }
-    if (single_step) {
-        tt_host_trace.steps = 0;
-        if (__builtin_expect(tt_host_trace.room, 0)) {   /* (seh.cpp) */
-            tt_host_trace.room = false;
-            g[REG_EFL] &= ~(greg_t)0x100;
-            if (!tt_vm_in_stack_room(tt_current(), (uintptr_t)g[REG_ESP])) return;
-            tt_vm_stack_room_told(tt_current());
-            vm = 2; overflow_return = true;
-        }
-    }
+    if (single_step) tt_host_steps = 0;
     exit_fault_park();
     /* __fastfail: "int 0x29" is a #GP (SI_KERNEL) whose error code names the gate (0x29 << 3 | IDT). The code is read
      * only to confirm, fault-safe (bug: a plain read of an execute fault's pc faulted inside this handler and the
@@ -2245,10 +2221,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
     if (vm == 0 && sig == SIGSEGV && si->si_code == SEGV_ACCERR && tt_vm_fiber_guard_open(tt_current(), fault_addr, (g[REG_ERR] & 2) != 0, (uintptr_t)g[REG_ESP])) {
         vm = 2; overflow_return = true;
     }
-    if (__builtin_expect(vm == 2 || stack_end, 0)) {
-        if (vm == 2 && !overflow_return) tt_stack_zone_open(tt_current());   /* the program's own touch: the zone is the handlers' room */
-        tt_stack_told = *(uintptr_t *)(tt_current()->teb + TEB_DeallocationStack);
-    }
+    if (vm == 2 && !overflow_return) tt_stack_zone_open(tt_current());   /* the program's own touch: the zone is the handlers' room */
     /* debugging: a call through a NULL (or small) pointer goes to the program here even when the runtime made it
      * (in_host_code(0) is false); the caller is at [esp] and names who did */
     size_t ret;
@@ -2382,11 +2355,6 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
         } else rec->ExceptionCode = (si->si_code == FPE_INTOVF || (si->si_code == FPE_INTDIV && de_is_overflow32(&ff->ctx))) ? 0xC0000095u /* STATUS_INTEGER_OVERFLOW */ : 0xC0000094u;
         break;
     case SIGTRAP:
-        if (single_step && overflow_return) {   /* (the end of the room, above) */
-            rec->ExceptionCode = 0xC00000FD; rec->NumberParameters = 2;
-            rec->ExceptionInformation[0] = 1; rec->ExceptionInformation[1] = (ULONG_PTR)(g[REG_ESP]);
-            break;
-        }
         if (single_step) {
             rec->ExceptionCode = 0x80000004u;   /* EXCEPTION_SINGLE_STEP (seh.cpp) */
             ff->ctx.EFlags &= ~0x100u;
