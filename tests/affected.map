@@ -11064,6 +11064,9 @@ tests/test_pipe_bytes_1440.c   ^test_pipe_bytes_1440\b
 tests/test_pipe_whole_1440.c   ^test_pipe_bytes_1440\b
 # test_pipe_answers_1440: small writes fill the quota by their bytes, what a client is asked for, the types and limits of NtCreateNamedPipeFile
 src/pipe.cpp                   ^test_pipe_answers_1440\b
+src/file.cpp                   ^test_pipe_answers_1440 rights
+src/ntdll.cpp                  ^test_pipe_answers_1440 rights
+src/security_objects.cpp       ^test_pipe_answers_1440 rights
 tests/test_pipe_answers_1440.c ^test_pipe_answers_1440\b
 tests/test_pipe_whole_1440.c   ^test_pipe_answers_1440\b
 src/dsound.cpp                 ^test_dsound_pos_1440\b

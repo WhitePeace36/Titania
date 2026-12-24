@@ -4545,7 +4545,14 @@ HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
             std::vector<BYTE> cur_sd;
             if (tt_sd_tail_get(n->fd, PIPE_SD_OFF_, &cur_sd) || (access & 0x01000000u)) {
                 DWORD granted_sd = 0;
-                DWORD check_acc = access ? access : 0x00000080u;
+                /* the right 4 of a client is not asked, and a client that wants nothing else gets nothing (26100, run 20 DM 3; bug: GENERIC_WRITE
+                 * has it, and a descriptor with 12019Bh, as Microsoft tells servers to use, kept everybody out) */
+                const DWORD check_acc = (tt_file_access(access & ~0x02000000u) & ~4u /* FILE_CREATE_PIPE_INSTANCE */) | (access & ~0xF01F01FFu);
+                if (!check_acc) {
+                    err = ERROR_ACCESS_DENIED;
+                    unguard(n);
+                    break;
+                }
                 if (DWORD se = tt_sd_buf_access_check(cur_sd, TT_OBJ_FILE, 0, check_acc, &granted_sd)) {
                     err = se;
                     unguard(n);
