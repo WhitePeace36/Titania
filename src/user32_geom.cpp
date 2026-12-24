@@ -2198,13 +2198,14 @@ static pthread_mutex_t flash_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<flashing> flashings;
 extern WINAPI UINT_PTR tt_set_timer_ex(HWND h, UINT_PTR id, UINT ms, void *proc, ULONG tol, bool sys);
 extern WINAPI BOOL tt_kill_timer_ex(HWND h, UINT_PTR id, bool sys);
-static void flash_end(HWND h)
+static bool flash_end(HWND h)   /* false: its timer did not run */
 {
     {
         tt::ScopedLock l(flash_lock);
-        if (!std::erase_if(flashings, [h](const flashing &f) { return f.h == h; })) return;
+        if (!std::erase_if(flashings, [h](const flashing &f) { return f.h == h; })) return false;
     }
     tt_kill_timer_ex(h, IDSYS_FLASHWND, true);
+    return true;
 }
 /* ms: the timer's interval; 0: none is started, one that runs goes on with these flags and this count */
 static BOOL flash(HWND h, DWORD flags, UINT count, DWORD ms, bool tick = false)
@@ -2216,29 +2217,32 @@ static BOOL flash(HWND h, DWORD flags, UINT count, DWORD ms, bool tick = false)
     if (flags && !tick && top && !active && top->visible && top->wl) tt_wl_request_attention(top->wl);
     uint8_t st = w->flash_state;
     bool prev = st ? st & FLASH_ON : active || (flags & 1 /* FLASHW_CAPTION */);
-    auto over = [&] { w->flash_state = 0; flash_end(h); send_notify(h, WM_NCACTIVATE, active, 0); };
-    if (!flags && !count) { over(); return prev ? 0x8000 : 0; }   /* FLASHW_STOP */
+    auto over = [&] { flash_end(h); w->flash_state = 0; send_notify(h, WM_NCACTIVATE, active, 0); };
+    if (!flags && (!count || (ms && flash_end(h)))) { over(); return prev ? 0x8000 : 0; }   /* FLASHW_STOP */
     if (st & FLASH_OVER) { over(); return 0; }
-    w->flash_state = (uint8_t)(prev ? FLASH_OFF : FLASH_ON);
-    if (!(st & FLASH_HALF)) w->flash_state |= FLASH_HALF;
+    uint8_t next = prev ? FLASH_OFF : FLASH_ON;
+    if (!(st & FLASH_HALF)) next |= FLASH_HALF;
     else if (flags & 8 /* FLASHW_TIMERNOFG's own bit */) { over(); return prev ? 0x8000 : 0; }
-    else if (count == 1) w->flash_state |= FLASH_OVER;
+    else if (count == 1) next |= FLASH_OVER;
     else if (count) count--;
     bool start = ms && flags && (count || (flags & 4 /* FLASHW_TIMER */));
     {
         tt::ScopedLock l(flash_lock);
         auto f = std::find_if(flashings.begin(), flashings.end(), [h](const flashing &e) { return e.h == h; });
         if (f != flashings.end()) *f = { h, flags, count };
+        else if (tick) return 0;   /* another thread stopped it meanwhile */
         else if (start) {
             std::erase_if(flashings, [](const flashing &e) { return !tt_window_get(e.h); });   /* destroyed while they flashed */
             flashings.push_back({ h, flags, count });
         }
+        w->flash_state = next;
     }
     if (ms && !start) flash_end(h);
     if (start) tt_set_timer_ex(h, IDSYS_FLASHWND, ms, (void *)flash_timer_proc, 0, true);
     if (flags & 1) send_notify(h, WM_NCACTIVATE, !prev, 0);
     return prev ? 0x8000 : 0;
 }
+void tt_test_focus_hold(int at);   /* xwindow.cpp */
 void WINAPI tt_user32::flash_timer_proc(HWND h, UINT, UINT_PTR, DWORD)
 {
     flashing f = {};
@@ -2246,6 +2250,7 @@ void WINAPI tt_user32::flash_timer_proc(HWND h, UINT, UINT_PTR, DWORD)
         tt::ScopedLock l(flash_lock);
         for (const flashing &e : flashings) if (e.h == h) f = e;
     }
+    tt_test_focus_hold(4);
     if (f.h) flash(h, f.flags, f.count, 0, true);
 }
 static WINAPI BOOL tt_FlashWindow(HWND h, BOOL invert) { return flash(h, invert ? 3 /* FLASHW_ALL */ : 0, 1, 0); }

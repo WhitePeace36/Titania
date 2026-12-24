@@ -1615,9 +1615,9 @@ int tt_hbroker_console_fd(pid_t pid, DWORD *err_out)
     return fd;
 }
 
-static bool window_info(pid_t pid, uint32_t hwnd, hb_msg *r)
+static bool window_info(pid_t pid, uint32_t hwnd, hb_msg *r, bool brief)
 {
-    hb_msg m = {}; m.op = HB_WININFO; m.handle = hwnd;
+    hb_msg m = {}; m.op = HB_WININFO; m.handle = hwnd; m.flags = brief ? 1 : 0;
     int fd, err = call(pid, m, -1, r, &fd);
     if (fd >= 0) close(fd);
     return !err;
@@ -1625,15 +1625,15 @@ static bool window_info(pid_t pid, uint32_t hwnd, hb_msg *r)
 bool tt_hbroker_window_info(pid_t pid, uint32_t hwnd, void *out, size_t n)
 {
     hb_msg r;
-    if (!window_info(pid, hwnd, &r)) return false;
+    if (!window_info(pid, hwnd, &r, false)) return false;
     memcpy(out, r.path, n < sizeof r.path ? n : sizeof r.path);
     return true;
 }
-/* the focus window of hwnd's input queue, 0: none */
+/* the focus window of hwnd's input queue, 0: none, or no answer in 200 ms (SetFocus waits for it) */
 uint32_t tt_hbroker_window_focus(pid_t pid, uint32_t hwnd)
 {
     hb_msg r;
-    return window_info(pid, hwnd, &r) ? r.handle : 0;
+    return window_info(pid, hwnd, &r, true) ? r.handle : 0;
 }
 int tt_hbroker_window_channel(pid_t pid, uint32_t hwnd, void *out, size_t n)
 {

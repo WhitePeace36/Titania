@@ -27,16 +27,21 @@ static void pump_for(DWORD ms)
 /* pumps until c, 3 s at most (more is only needed when it fails) */
 #define UNTIL(c) do { for (DWORD t_ = GetTickCount(); !(c) && GetTickCount() - t_ < 3000; ) pump_for(5); } while (0)
 
+typedef long long (WINAPI *xembed_t)(HWND, int, int, unsigned long long *);
+static xembed_t xembed;
+static int hold(int at) { return (int)xembed(NULL, -11, at, NULL); }   /* where our side stops (src/xwindow.cpp tt_xembed_test_focus); -1: asks */
+
 /* ---- flash */
 static char nc[64];
 static int stop_at;          /* FLASHW_STOP inside this message */
+static UINT stop_count;
 static DWORD stopped;
 static LRESULT CALLBACK flash_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     if (m == WM_NCACTIVATE && strlen(nc) < sizeof nc - 1) {
         nc[strlen(nc)] = wp ? '1' : '0';
         if (stop_at && (int)strlen(nc) == stop_at) {
-            FLASHWINFO f = { sizeof f, h, FLASHW_STOP, 0, 0 };
+            FLASHWINFO f = { sizeof f, h, FLASHW_STOP, stop_count, 0 };
             stop_at = 0;
             stopped = FlashWindowEx(&f);
         }
@@ -54,11 +59,28 @@ static void flashes(HWND h, DWORD flags, UINT count, DWORD ms, const char *want,
     pump_for(3 * ms);        /* nothing more comes */
     CHECK(!strcmp(nc, want), "%s: WM_NCACTIVATE %s, want %s", what, nc, want);
 }
+static HWND in;
+static DWORD CALLBACK stop_thread(void *p)
+{
+    FLASHWINFO f = { sizeof f, in, FLASHW_STOP, 0, 0 };
+    FlashWindowEx(&f);       /* (its message waits for our loop) */
+    return 0;
+}
+static DWORD CALLBACK stop_in_tick(void *p)   /* another thread stops the flashing while a flash of the timer is on its way */
+{
+    for (int i = 0; i < 3000 && hold(-1) != -4; i++) Sleep(1);
+    BOOL held = hold(-1) == -4;
+    HANDLE t = CreateThread(NULL, 0, stop_thread, NULL, 0, NULL);
+    Sleep(100);
+    hold(0);
+    WaitForSingleObject(t, 5000); CloseHandle(t);
+    return held;
+}
 static void test_flash(void)
 {
     WNDCLASSW wc = { 0, flash_proc, 0, 0, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, L"geom1440flash" };
     RegisterClassW(&wc);
-    HWND in = CreateWindowExW(0, wc.lpszClassName, L"in", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 200, 100, NULL, NULL, NULL, NULL);
+    in = CreateWindowExW(0, wc.lpszClassName, L"in", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 200, 100, NULL, NULL, NULL, NULL);
     HWND act = CreateWindowExW(0, wc.lpszClassName, L"act", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 200, 200, 100, NULL, NULL, NULL, NULL);
     SetForegroundWindow(act);
     pump();
@@ -79,6 +101,22 @@ static void test_flash(void)
     stop_at = 9; stopped = 99;
     flashes(in, FLASHW_ALL | FLASHW_TIMER, 0, 20, "0101010100", 0x8000, "ALL_TIMER 0, STOP");
     CHECK(!stopped, "FLASHW_STOP %#lx", stopped);
+    /* a count with FLASHW_STOP (as many programs give) ends it as well: the real state comes last */
+    stop_at = 8; stopped = 99; stop_count = 0xFFFFFFFF;
+    flashes(in, FLASHW_ALL, 0xFFFFFFFF, 20, "010101010", 0x8000, "ALL -1, STOP -1");
+    CHECK(stopped == 0x8000, "FLASHW_STOP -1 %#lx", stopped);
+    {
+        FLASHWINFO f = { sizeof f, in, FLASHW_ALL | FLASHW_TIMER, 0, 20 };
+        DWORD held = 0;
+        FlashWindowEx(&f);
+        hold(4);
+        HANDLE s = CreateThread(NULL, 0, stop_in_tick, NULL, 0, NULL);
+        UNTIL(WaitForSingleObject(s, 0) == WAIT_OBJECT_0);
+        CHECK(GetExitCodeThread(s, &held) && held == 1, "no flash of the timer to stop: %lu", held);
+        CloseHandle(s);
+        flashes(in, FLASHW_ALL, 0, 20, "0", 0x8000, "after a STOP of another thread");
+        FlashWindow(in, FALSE); FlashWindow(in, FALSE);
+    }
     /* FlashWindow meanwhile: count_0.FlashWindow_TRUE_after_1_s and _FALSE_: 1 0 and 0, then the end */
     for (int invert = 0; invert < 2; invert++) {
         FLASHWINFO f = { sizeof f, in, FLASHW_ALL | FLASHW_TIMER, 0, 60 };
@@ -157,6 +195,7 @@ static void test_app(void)
 
 /* ---- embed: E's side; the host asks with messages */
 enum { M_FOCUS = WM_APP + 1, M_HEARD };
+static int keys;
 static HWND got, back, hook_to;   /* WM_SETFOCUS names, SetFocus returns; the hook's wParam when E loses it */
 static LRESULT CALLBACK cbt(int code, WPARAM wp, LPARAM lp)
 {
@@ -168,6 +207,8 @@ static LRESULT CALLBACK kid_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     if (m == WM_DESTROY) PostQuitMessage(0);
     if (m == WM_SETFOCUS) got = (HWND)wp;
     if (m == M_FOCUS) { got = (HWND)-1; back = SetFocus(h); hook_to = (HWND)-1; return 1; }
+    if (m == WM_KEYDOWN) keys++;
+    if (m == M_HEARD && wp == 4) return keys;
     if (m == M_HEARD) return (LRESULT)(wp == 0 ? got : wp == 1 ? back : hook_to);
     return DefWindowProcW(h, m, wp, lp);
 }
@@ -182,8 +223,6 @@ static int kid(HWND p, HANDLE ready)
     while (GetMessageW(&m, NULL, 0, 0) > 0) DispatchMessageW(&m);
     return 0;
 }
-typedef long long (WINAPI *xembed_t)(HWND, int, int, unsigned long long *);
-static xembed_t xembed;
 static HWND top, par, e;
 static HWND at(int x, int y)   /* the embedded child that is placed at this point of P's client area */
 {
@@ -194,7 +233,6 @@ static HWND at(int x, int y)   /* the embedded child that is placed at this poin
     return (HWND)(ULONG_PTR)out[3];
 }
 static BOOL in_place(void) { return at(12, 22) == e && at(108, 98) == e && at(8, 50) != e && at(112, 50) != e && at(50, 18) != e && at(50, 102) != e; }
-static int hold(int at) { return (int)xembed(NULL, -11, at, NULL); }   /* where our side stops with the child's "took the focus"; -1: asks */
 static HWND says(int what) { return (HWND)(ULONG_PTR)(DWORD)SendMessageW(e, M_HEARD, what, 0); }
 static void test_embed(void)
 {
@@ -203,8 +241,6 @@ static void test_embed(void)
     STARTUPINFOA si = { sizeof si };
     DWORD code = 99;
     void (WINAPI *wlfocus)(HWND, BOOL) = (void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "TitaniaWlTestFocus");
-    xembed = (xembed_t)GetProcAddress(GetModuleHandleW(L"user32.dll"), "TitaniaXembedTest");
-    if (!xembed || !wlfocus || !test_hooks_on()) { CHECK(0, "no test hook (TITANIA_TEST_HOOKS=1)"); return; }
     WNDCLASSW wc = { 0, DefWindowProcW, 0, 0, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, L"geom1440host" };
     RegisterClassW(&wc);
     top = CreateWindowExW(0, wc.lpszClassName, L"t", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 40, 50, 400, 300, NULL, NULL, NULL, NULL);
@@ -255,6 +291,37 @@ static void test_embed(void)
     wlfocus(top, TRUE); hold(0);
     pump_for(300);
     CHECK(GetFocus() == e, "back, but the child has not got the focus again: %lx", N(GetFocus()));
+    /* the claim is refused as the launcher is not active; the user comes back before our side has noted that.
+     * i 1: the launcher had the focus when the user went away, 0: the child had it */
+    for (int i = 1; i >= 0; i--) {
+        if (i) { SetFocus(par); UNTIL(says(3) == par); }
+        wlfocus(b, TRUE); if (!i) UNTIL(!says(3));
+        SetWindowPos(e, NULL, i ? 10 : 30, 20, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        UNTIL((at(122, 50) == e) == !i);
+        hold(3); SendMessageW(e, M_FOCUS, 0, 0);
+        UNTIL(hold(-1) == -3);
+        CHECK(hold(-1) == -3 && GetFocus() == b, "refused %d: %d, %lx", i, hold(-1), N(GetFocus()));
+        wlfocus(top, TRUE); hold(0);
+        pump_for(300);
+        CHECK(GetFocus() == e, "claimed while the user comes back, %d: the focus is %lx", i, N(GetFocus()));
+        INPUT k[2] = { { INPUT_KEYBOARD }, { INPUT_KEYBOARD } };
+        k[0].ki.wVk = k[1].ki.wVk = 'Q'; k[1].ki.dwFlags = KEYEVENTF_KEYUP;
+        SendInput(2, k, sizeof k[0]);
+        UNTIL(says(4) == (HWND)(ULONG_PTR)(2 - i));
+        CHECK(says(4) == (HWND)(ULONG_PTR)(2 - i), "%d: the child got %lu keys", i, N(says(4)));
+    }
+    /* the program activates the launcher itself, the child claims the focus, the launcher takes it back: it stays there
+     * when the compositor's word of the activation comes */
+    wlfocus(b, TRUE); UNTIL(!says(3));
+    SetWindowPos(e, NULL, 10, 20, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    UNTIL(at(122, 50) != e);
+    SetForegroundWindow(top);
+    hold(3); SendMessageW(e, M_FOCUS, 0, 0);
+    UNTIL(hold(-1) == -3);
+    CHECK(hold(-1) == -3 && GetFocus() == e, "the child's claim: %d, %lx", hold(-1), N(GetFocus()));
+    SetFocus(par); wlfocus(top, TRUE); hold(0);
+    pump_for(300);
+    CHECK(GetFocus() == par, "the launcher took the focus back, but it is %lx, want %lx", N(GetFocus()), N(par));
     DestroyWindow(b);
     SetWindowPos(e, NULL, 10, 20, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     UNTIL(in_place());
@@ -280,9 +347,11 @@ static void test_embed(void)
 int main(int argc, char **argv)
 {
     if (argc > 3 && !strcmp(argv[1], "kid")) return kid((HWND)(ULONG_PTR)strtoul(argv[2], NULL, 10), OpenEventA(EVENT_ALL_ACCESS, FALSE, argv[3]));
-    test_flash();
-    test_app();
-    test_embed();
+    xembed = (xembed_t)GetProcAddress(GetModuleHandleW(L"user32.dll"), "TitaniaXembedTest");
+    if (!xembed || !GetProcAddress(GetModuleHandleW(L"user32.dll"), "TitaniaWlTestFocus") || !test_hooks_on()) { printf("FAIL: no test hook (TITANIA_TEST_HOOKS=1)\n"); return 1; }
+    const char *part = argc > 1 ? argv[1] : "";   /* flash, windows; none: both */
+    if (strcmp(part, "windows")) test_flash();
+    if (strcmp(part, "flash")) { test_app(); test_embed(); }
     if (fails) { printf("TEST_WINDOW_GEOM_1440: %d failed\n", fails); return 1; }
     printf("TEST_WINDOW_GEOM_1440 OK\n");
     return 0;
