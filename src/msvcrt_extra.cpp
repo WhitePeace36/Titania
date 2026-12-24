@@ -9,6 +9,7 @@
  * type_info's destructor and _adjust_fdiv.
  */
 #include "titania.h"
+#include "util/file_times.h"
 #include "util/filetime.h"
 #include "crt_locale.h"
 #include <fcntl.h>
@@ -114,10 +115,9 @@ static CDECL int tt__utime64(const char *p, const utimbuf64_ *t)
 {
     if (!p) return invalid(EINVAL_), -1;
     char *u = tt_win_to_unix(p);
-    struct timespec ts[2];
-    extern time_t tt_time_sat(int64_t s);   /* file.cpp: i386 saturates, never wraps */
-    if (t) { ts[0] = { tt_time_sat(t->actime), 0 }; ts[1] = { tt_time_sat(t->modtime), 0 }; }
-    int r = u ? utimensat(AT_FDCWD, u, t ? ts : nullptr, 0) : -1;
+    tt_ftime ts[2];
+    if (t) { ts[0] = { t->actime, 0 }; ts[1] = { t->modtime, 0 }; }
+    int r = u ? tt_set_ftimes(AT_FDCWD, u, t ? ts : nullptr) : -1;
     int e = errno;
     free(u);
     if (r) return fail(e == ENOENT ? 2 : e == EACCES || e == EPERM ? EACCES_ : EINVAL_), -1;

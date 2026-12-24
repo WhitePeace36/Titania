@@ -14,6 +14,7 @@
  * CRT's own Windows error numbers are stored.
  */
 #include "titania.h"
+#include "util/file_times.h"
 #include "util/filetime.h"
 #include "crt_locale.h"
 #include "util/unwind_lock.h"
@@ -1049,11 +1050,11 @@ static CDECL int tt__pipe(int *fds, unsigned size, int mode)
 }
 
 /* _fstat: the host file behind the handle (pipes and devices by type) */
-int tt_stat_birth(int dirfd, const char *path, int flags, struct stat *st, struct timespec *birth);   /* file.cpp */
+int tt_stat_birth(int dirfd, const char *path, int flags, struct stat *st, tt_btime *birth);   /* file.cpp */
 /* birth: the creation time, the same one GetFileTime and _stat report (not the inode change time) */
 /* both under the descriptor lock, as Windows' CRT: a racing _close (and a CreateFile reusing the handle value)
  * would otherwise make them stat or set the times of an unrelated file */
-extern "C" int tt_crt_fd_host_stat(int fd, struct stat *st, struct timespec *birth, int *kind, int64_t *avail)
+extern "C" int tt_crt_fd_host_stat(int fd, struct stat *st, tt_btime *birth, int *kind, int64_t *avail)
 {
     IoLock l(fd);
     ioinfo *i = l.i;

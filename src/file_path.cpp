@@ -413,7 +413,7 @@ static inline const char *w2u_sbo(const WCHAR *p, char (&ubuf)[512], char **heap
 #define PATH_API_A(name, body) static BOOL u8_##name(LPCSTR p) { char *u = tt_win_to_unix(p); BOOL r = body; free(u); return r; }
 #define PATH_API_W(name) static WINAPI BOOL tt_##name##W(LPCWSTR p) { char ubuf[512]; char *heap = nullptr; BOOL r = u8_##name(w2u_sbo(p, ubuf, &heap)); free(heap); return r; }
 
-static int stat_win(const char *u, struct stat *st, DWORD *rp, struct timespec *birth = nullptr);
+static int stat_win(const char *u, struct stat *st, DWORD *rp, tt_btime *birth = nullptr);
 /* share.cpp's view of attributes and directories */
 DWORD tt_file_attributes(const struct stat *st, const char *path) { return attrs_from_stat(st, path); }
 bool tt_dir_is_empty(const char *path)
@@ -818,12 +818,12 @@ static BOOL u8_GetFileAttributesEx(LPCSTR p, int lvl, WIN32_FILE_ATTRIBUTE_DATA 
     if (trailing) {
         if (DWORD terr = check_trailing_dir(p, u, true)) { free_u(); tt_set_last_error(terr); return FALSE; }
     }
-    struct stat st; DWORD rp; struct timespec birth;
+    struct stat st; DWORD rp; tt_btime birth;
     if (stat_win(u, &st, &rp, &birth) != 0) { TT_TRACE("GetFileAttributesEx(%s -> %s) failed: %s\n", p, u, strerror(errno)); tt_set_last_error(tt_path_error(u, errno)); free_u(); return FALSE; }
     if (tt_share_path_delete_pending(st.st_dev, st.st_ino)) { free_u(); tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }   /* STATUS_DELETE_PENDING */
     if (!d || !tt_mem_writable(d, sizeof(*d))) { free_u(); tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     d->dwFileAttributes = attrs_from_stat(&st, u) | rp; free_u();
-    unix_to_ft(&birth, &d->ftCreationTime); unix_to_ft(&st.st_atim, &d->ftLastAccessTime); unix_to_ft(&st.st_mtim, &d->ftLastWriteTime);
+    unix_to_ft(&birth, &d->ftCreationTime); unix_to_ft(&tt_atime(st, birth), &d->ftLastAccessTime); unix_to_ft(&tt_mtime(st, birth), &d->ftLastWriteTime);
     uint64_t sz = S_ISDIR(st.st_mode) ? 0 : (uint64_t)st.st_size;
     d->nFileSizeHigh = (DWORD)(sz >> 32); d->nFileSizeLow = (DWORD)sz;
     return TRUE;
@@ -2068,9 +2068,9 @@ bool tt_prefix_link(const char *u)
  * it names. A dangling link is a reparse point too (as a Windows symlink whose target is gone: ARCHIVE |
  * REPARSE_POINT, size 0; *st describes that). Returns TT_LINK_*; *st becomes the target's stat (a dangling link's:
  * the link's own times, a regular file of size 0). birth (optional): its creation time. */
-int tt_link_kind(const char *path, struct stat *st, struct timespec *birth)
+static int link_kind(const char *path, struct stat *st, tt_btime *birth)
 {
-    struct stat t; struct timespec bt;
+    struct stat t; tt_btime bt;
     if (tt_stat_birth(AT_FDCWD, path, 0, &t, birth ? &bt : nullptr)) {
         if (tt_stat_birth(AT_FDCWD, path, AT_SYMLINK_NOFOLLOW, &t, birth ? &bt : nullptr) || !S_ISLNK(t.st_mode)) return TT_LINK_NONE;
         t.st_mode = S_IFREG | 0644; t.st_size = 0; t.st_blocks = 0; t.st_nlink = 1;
@@ -2084,6 +2084,18 @@ int tt_link_kind(const char *path, struct stat *st, struct timespec *birth)
     const char *b = strrchr(path, '/');
     return case_alias_target(path, b ? b + 1 : path) || tt_prefix_link(path) ? TT_LINK_PLAIN : TT_LINK_DIR;
 }
+#if TT_64
+int tt_link_kind(const char *path, struct stat *st, struct timespec *birth) { return link_kind(path, st, birth); }
+#else
+int tt_link_kind(const char *path, struct stat *st, tt_btime &birth) { return link_kind(path, st, &birth); }
+int tt_link_kind(const char *path, struct stat *st, struct timespec *birth)
+{
+    tt_btime b;
+    const int k = link_kind(path, st, &b);
+    if (birth) *birth = { tt_time_sat(b.tv_sec), (long)b.tv_nsec };
+    return k;
+}
+#endif
 /* Windows-made links (CreateSymbolicLink, FSCTL_SET_REPARSE_POINT, mklink /J) keep the tag and kind (file or directory)
  * Windows gives them: a file symlink is REPARSE_POINT of size 0, a junction IO_REPARSE_TAG_MOUNT_POINT, a dangling
  * directory link a directory. Linux refuses user.* xattrs on a symlink (EPERM), so the mark is on the parent directory:
@@ -2315,7 +2327,7 @@ DWORD tt_link_reparse(const char *path, const struct stat *ls, int kind, struct 
 }
 /* stat as Windows sees the last component (GetFileAttributes, NtQueryAttributesFile): a directory, dangling or
  * Windows-made symlink keeps 0x400 in *rp. One lstat for anything but a link. */
-static int stat_win(const char *u, struct stat *st, DWORD *rp, struct timespec *birth)
+static int stat_win(const char *u, struct stat *st, DWORD *rp, tt_btime *birth)
 {
     *rp = 0;
     if (birth ? tt_stat_birth(AT_FDCWD, u, AT_SYMLINK_NOFOLLOW, st, birth) : lstat(u, st)) return -1;
@@ -2325,17 +2337,28 @@ static int stat_win(const char *u, struct stat *st, DWORD *rp, struct timespec *
         return 0;
     }
     struct stat ls = *st;
-    struct timespec lbirth = birth ? *birth : st->st_ctim;
-    int k = tt_link_kind(u, st, birth);
+    tt_btime lbirth = birth ? *birth : tt_btime(st->st_ctim);
+    int k = link_kind(u, st, birth);
     if (k == TT_LINK_NONE) { errno = ENOENT; return -1; }   /* removed meanwhile */
     *rp = tt_link_reparse(u, &ls, k, st, nullptr);
     if (*rp && birth) *birth = lbirth;
     return 0;
 }
+#if TT_64
 int tt_stat_win(const char *u, struct stat *st, DWORD *rp, struct timespec *birth) { return stat_win(u, st, rp, birth); }
+#else
+int tt_stat_win(const char *u, struct stat *st, DWORD *rp, tt_btime &birth) { return stat_win(u, st, rp, &birth); }
+int tt_stat_win(const char *u, struct stat *st, DWORD *rp, struct timespec *birth)
+{
+    tt_btime b;
+    const int r = stat_win(u, st, rp, &b);
+    if (birth) *birth = { tt_time_sat(b.tv_sec), (long)b.tv_nsec };
+    return r;
+}
+#endif
 struct find_meta {
     std::string full_path;
-    struct timespec birth{};
+    tt_btime birth{};
     ULONG tag = 0;
     bool is_pipe = false;
 };
@@ -2436,8 +2459,8 @@ static bool find_entry(tt_object *o, const std::string &d_name, char *name, size
         memset(st, 0, sizeof *st); m.birth = st->st_ctim;
     } else if (S_ISLNK(st->st_mode)) {   /* a dangling one: the link */
         struct stat ls = *st;
-        struct timespec lbirth = m.birth;
-        if (tt_link_reparse(full.c_str(), &ls, tt_link_kind(full.c_str(), st, &m.birth), st, &m.tag))
+        tt_btime lbirth = m.birth;
+        if (tt_link_reparse(full.c_str(), &ls, link_kind(full.c_str(), st, &m.birth), st, &m.tag))
             m.birth = lbirth;
     }
     if (S_ISSOCK(st->st_mode)) m.tag = 0x80000023u /* IO_REPARSE_TAG_AF_UNIX */;
@@ -2485,7 +2508,7 @@ static void fill_find_meta(WIN32_FIND_DATAA *fd, const char *name, const struct 
     }
     fd->dwFileAttributes = attrs_from_stat(st, name, m.full_path.c_str());
     if (!m.full_path.empty() && m.tag) { fd->dwFileAttributes |= 0x400 /* REPARSE_POINT */; fd->dwReserved0 = m.tag; }
-    unix_to_ft(!m.full_path.empty() ? &m.birth : &st->st_ctim, &fd->ftCreationTime); unix_to_ft(&st->st_atim, &fd->ftLastAccessTime); unix_to_ft(&st->st_mtim, &fd->ftLastWriteTime);
+    unix_to_ft(&m.birth, &fd->ftCreationTime); unix_to_ft(&tt_atime(*st, m.birth), &fd->ftLastAccessTime); unix_to_ft(&tt_mtime(*st, m.birth), &fd->ftLastWriteTime);
     uint64_t sz = S_ISDIR(st->st_mode) ? 0 : (uint64_t)st->st_size;
     fd->nFileSizeHigh = (DWORD)(sz >> 32); fd->nFileSizeLow = (DWORD)sz;
 }

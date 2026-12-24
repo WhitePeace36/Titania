@@ -1,14 +1,18 @@
 /*
- * CreateFile on a name that another program makes or deletes at that moment and on files with attributes, FlushFileBuffers of the standard input
- * (batch FILE-DATES). Started by file_dates.sh: PART FOLDER.
+ * CreateFile on a name that another program makes or deletes at that moment and on files with attributes, FlushFileBuffers of the standard input, and
+ * file times after January 2038 (batch FILE-DATES). Started by file_dates.sh: PART FOLDER.
  */
 #define WIN32_LEAN_AND_MEAN
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
+#include <winternl.h>
 #include <sddl.h>
 #include <errno.h>
+#include <io.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/utime.h>
 
 static int g_fail;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL line %d: " #c " ", __LINE__); printf("" __VA_ARGS__); printf("\n"); g_fail++; } } while (0)
@@ -125,9 +129,69 @@ static void flush(void)
     CHECK(FlushFileBuffers(GetStdHandle(STD_OUTPUT_HANDLE)), "standard output: %lu", GLE);
 }
 
+/* ---- TIME-2: Unix seconds a (last access) and w (last write), as every function gives them */
+#define FT(s) (((ULONGLONG)(s) + 11644473600ULL) * 10000000)
+#define U64(ft) ((ULONGLONG)(ft).dwHighDateTime << 32 | (ft).dwLowDateTime)
+typedef struct { LARGE_INTEGER create, access, write, change; ULONG attributes; } BASIC;
+typedef struct { LARGE_INTEGER create, access, write, change, allocated, size; ULONG attributes; } NETWORK;
+typedef struct { ULONG next, index; LARGE_INTEGER create, access, write, change, size, allocated; ULONG attributes, length; WCHAR name[260]; } DIRENTRY;
+typedef NTSTATUS (NTAPI *info_t)(HANDLE, IO_STATUS_BLOCK *, void *, ULONG, int);
+typedef NTSTATUS (NTAPI *by_name_t)(OBJECT_ATTRIBUTES *, void *);
+typedef NTSTATUS (NTAPI *list_t)(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOCK *, void *, ULONG, int, BOOLEAN, UNICODE_STRING *, BOOLEAN);
+#define NT(type, name) ((type)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), #name))
+#define SAME(what, x, y) CHECK((x) == (y), "%s, " what ": %I64u, not %I64u", leaf, (ULONGLONG)(x), (ULONGLONG)(y))
+static void dated(const char *leaf, LONGLONG a, LONGLONG w)
+{
+    HANDLE f = CreateFileA(at(leaf), GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL), d;
+    CHECK(f != INVALID_HANDLE_VALUE, "%s: %lu", leaf, GLE);
+    FILETIME c, x, y; BY_HANDLE_FILE_INFORMATION h; FILE_BASIC_INFO b; WIN32_FILE_ATTRIBUTE_DATA e; WIN32_FIND_DATAA n; IO_STATUS_BLOCK io;
+    CHECK(GetFileTime(f, &c, &x, &y), "%lu", GLE); SAME("GetFileTime access", U64(x), FT(a)); SAME("GetFileTime write", U64(y), FT(w));
+    CHECK(GetFileTime(f, NULL, &x, &y), "%lu", GLE); SAME("GetFileTime access, no creation", U64(x), FT(a)); SAME("GetFileTime write, no creation", U64(y), FT(w));
+    CHECK(GetFileInformationByHandle(f, &h), "%lu", GLE); SAME("ByHandle access", U64(h.ftLastAccessTime), FT(a)); SAME("ByHandle write", U64(h.ftLastWriteTime), FT(w));
+    CHECK(GetFileInformationByHandleEx(f, FileBasicInfo, &b, sizeof b), "%lu", GLE); SAME("ByHandleEx access", b.LastAccessTime.QuadPart, FT(a)); SAME("ByHandleEx write", b.LastWriteTime.QuadPart, FT(w));
+    CHECK(GetFileAttributesExA(at(leaf), GetFileExInfoStandard, &e), "%lu", GLE); SAME("GetFileAttributesEx access", U64(e.ftLastAccessTime), FT(a)); SAME("GetFileAttributesEx write", U64(e.ftLastWriteTime), FT(w));
+    CHECK((d = FindFirstFileA(at(leaf), &n)) != INVALID_HANDLE_VALUE, "%lu", GLE); FindClose(d); SAME("FindFirstFile access", U64(n.ftLastAccessTime), FT(a)); SAME("FindFirstFile write", U64(n.ftLastWriteTime), FT(w));
+    SAME("creation, by handle and by name", U64(c), U64(n.ftCreationTime));
+    BASIC q; CHECK(!NT(info_t, NtQueryInformationFile)(f, &io, &q, sizeof q, 4), "NtQueryInformationFile"); SAME("NtQueryInformationFile access", q.access.QuadPart, FT(a)); SAME("NtQueryInformationFile write", q.write.QuadPart, FT(w));
+    char nt[MAX_PATH]; WCHAR wide[MAX_PATH]; UNICODE_STRING us; OBJECT_ATTRIBUTES oa; NETWORK g;
+    snprintf(nt, sizeof nt, "\\??\\%s", at(leaf)); MultiByteToWideChar(CP_ACP, 0, nt, -1, wide, MAX_PATH);
+    us.Buffer = wide; us.Length = (USHORT)(2 * lstrlenW(wide)); us.MaximumLength = us.Length + 2; InitializeObjectAttributes(&oa, &us, 0x40, NULL, NULL);
+    CHECK(!NT(by_name_t, NtQueryFullAttributesFile)(&oa, &g), "NtQueryFullAttributesFile"); SAME("NtQueryFullAttributesFile access", g.access.QuadPart, FT(a)); SAME("NtQueryFullAttributesFile write", g.write.QuadPart, FT(w));
+    DIRENTRY r; MultiByteToWideChar(CP_ACP, 0, leaf, -1, wide, MAX_PATH); us.Length = (USHORT)(2 * lstrlenW(wide)); us.MaximumLength = us.Length + 2;
+    d = CreateFileA(D, FILE_LIST_DIRECTORY, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    CHECK(!NT(list_t, NtQueryDirectoryFile)(d, NULL, NULL, NULL, &io, &r, sizeof r, 1, TRUE, &us, TRUE), "NtQueryDirectoryFile"); CloseHandle(d);
+    SAME("NtQueryDirectoryFile access", r.access.QuadPart, FT(a)); SAME("NtQueryDirectoryFile write", r.write.QuadPart, FT(w));
+    struct __stat64 s; int fd = _open_osfhandle((intptr_t)f, 0);
+    CHECK(!_stat64(at(leaf), &s), "errno %d", errno); SAME("_stat64 access", s.st_atime, a); SAME("_stat64 write", s.st_mtime, w);
+    CHECK(!_fstat64(fd, &s), "errno %d", errno); SAME("_fstat64 access", s.st_atime, a); SAME("_fstat64 write", s.st_mtime, w);
+    _close(fd);
+}
+static void dates(void)
+{
+    ULONGLONG a = FT(5000000001LL), w = FT(2214000000LL); FILETIME x, y; HANDLE f; IO_STATUS_BLOCK io;
+    const char *leaf = "SetFileTime";   /* 2128-06-11, 2040-02-28 */
+    put(at(leaf), "x"); f = CreateFileA(at(leaf), FILE_WRITE_ATTRIBUTES, 7, NULL, OPEN_EXISTING, 0, NULL);
+    memcpy(&x, &a, 8); memcpy(&y, &w, 8);
+    CHECK(SetFileTime(f, NULL, &x, &y), "%lu", GLE); CloseHandle(f);
+    dated(leaf, 5000000001LL, 2214000000LL);
+    leaf = "NtSetInformationFile";   /* 2106-02-07 (2 ^ 32), 2107-01-02 */
+    put(at(leaf), "x"); f = CreateFileA(at(leaf), FILE_WRITE_ATTRIBUTES | SYNCHRONIZE, 7, NULL, OPEN_EXISTING, 0, NULL);
+    BASIC b = { .access.QuadPart = (LONGLONG)FT(4294967296LL), .write.QuadPart = (LONGLONG)FT(4323456789LL) };
+    CHECK(!NT(info_t, NtSetInformationFile)(f, &io, &b, sizeof b, 4), "NtSetInformationFile");
+    b.access.QuadPart = 0; b.write.QuadPart = 0;   /* these leave both as they are */
+    CHECK(!NT(info_t, NtSetInformationFile)(f, &io, &b, sizeof b, 4), "NtSetInformationFile");
+    CHECK(SetFileTime(f, NULL, NULL, NULL), "%lu", GLE); CloseHandle(f);
+    dated(leaf, 4294967296LL, 4323456789LL);
+    leaf = "utime64"; put(at(leaf), "x");   /* 2128-06-11 */
+    struct __utimbuf64 u = { 2147483648LL, 5000000000LL };
+    CHECK(!_utime64(at(leaf), &u), "errno %d", errno);
+    dated(leaf, 2147483648LL, 5000000000LL);
+    dated("host", 7258118400LL, 7258118400LL);   /* made by another program, 2200-01-01 */
+}
+
 int main(int argc, char **argv)
 {
-    static const struct { const char *name; void (*f)(void); } parts[] = { { "race", race }, { "attrs", attrs }, { "flush", flush } };
+    static const struct { const char *name; void (*f)(void); } parts[] = { { "race", race }, { "attrs", attrs }, { "flush", flush }, { "dates", dates } };
     if (argc != 3) return 2;
     D = argv[2];
     for (size_t i = 0; i < ARRAYSIZE(parts); i++) if (!strcmp(argv[1], parts[i].name)) { parts[i].f(); return g_fail != 0; }

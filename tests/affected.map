@@ -10264,6 +10264,13 @@ src/winmm_midi.cpp             ^test_sound_callbacks_1440\b
 src/util/io_threads.h          ^test_sound_callbacks_1440\b
 tests/test_sound_callbacks_1440.c ^test_sound_callbacks_1440\b
 src/file.cpp                   ^test_file_dates_1440\b
+src/file_path.cpp              ^test_file_dates_1440\b
+src/file_internal.h            ^test_file_dates_1440\b
+src/ntdll.cpp                  ^test_file_dates_1440\b
+src/msvcrt_extra.cpp           ^test_file_dates_1440\b
+src/msvcrt_io.cpp              ^test_file_dates_1440\b
+src/msvcrt_file.cpp            ^test_file_dates_1440\b
+src/util/file_times.h          ^test_file_dates_1440\b
 tests/test_file_dates_1440.c   ^test_file_dates_1440\b
 tests/file_dates.sh            ^test_file_dates_1440\b
 tests/name_race.c              ^test_file_dates_1440\b

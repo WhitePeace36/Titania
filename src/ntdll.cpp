@@ -15,6 +15,7 @@
 #include "titania.h"
 #include "util/rwlock.h"
 #include "console_session.h"
+#include "util/file_times.h"
 #include "util/filetime.h"
 #include "util/fd_io.h"
 #include "util/traced.h"
@@ -72,8 +73,8 @@
 uint8_t *tt_current_peb(void);
 extern void *tt_ntdll_rtl_user_thread_start(void);   /* loader.cpp */
 extern void *tt_ntdll_svc_thread_start(void);        /* loader.cpp */
-int tt_stat_birth(int dirfd, const char *path, int flags, struct stat *st, struct timespec *birth);   /* file.cpp */
-int64_t tt_unix_ft64(const struct timespec *ts);   /* file.cpp */
+int tt_stat_birth(int dirfd, const char *path, int flags, struct stat *st, tt_btime *birth);   /* file.cpp */
+int64_t tt_unix_ft64(const tt_ftime *ts);   /* file.cpp */
 time_t tt_time_sat(int64_t s);   /* file.cpp: i386 saturates, never wraps */
 ULONG tt_link_tag(const char *path);   /* file_path.cpp: a reparse link's tag (Windows-made: its own) */
 ULONG tt_file_link_tag(tt_object *o);   /* file.cpp: a TT_FILE_LINK handle's tag, by the link's name now */
@@ -149,7 +150,7 @@ std::u16string wide(const std::string &s)
     return r;
 }
 bool istarts(const std::u16string &s, const char *p) { size_t i = 0; for (; p[i]; i++) if (i >= s.size() || tt_upcase16(s[i]) != (WCHAR)toupper((unsigned char)p[i])) return false; return true; }
-int64_t to_ft(const struct timespec &t) { return tt_unix_ft64(&t); }   /* before 1601: 0, after 30828: the maximum */
+int64_t to_ft(const tt_ftime &t) { return tt_unix_ft64(&t); }   /* before 1601: 0, after 30828: the maximum */
 
 /* Expand an Object Manager directory RootDirectory (DIR_KIND) into an absolute NT path in oa.name. */
 NTSTATUS_ expand_dir_root(tt_oa &oa)
@@ -310,7 +311,7 @@ NTSTATUS_ nt_to_win32(const OBJECT_ATTRIBUTES_ *oa, std::u16string &out)
 }
 
 /* ---- file information ---- */
-struct file_info { struct stat st; struct timespec birth; std::string path; bool ok; DWORD reparse; };
+struct file_info { struct stat st; tt_btime birth; std::string path; bool ok; DWORD reparse; };
 file_info stat_handle(HANDLE h)
 {
     file_info fi{}; fi.ok = false;
@@ -1239,61 +1240,10 @@ bool tt_ndis_ioctl(tt_object *o, ULONG code, const void *in, ULONG inl, void *ou
 struct FBASIC { int64_t Creation, Access, Write, Change; ULONG Attributes; ULONG pad; };
 struct FSTANDARD { int64_t AllocationSize, EndOfFile; ULONG NumberOfLinks; BOOLEAN DeletePending, Directory; WORD pad; };
 static_assert(sizeof(FBASIC) == 40 && sizeof(FSTANDARD) == 24, "FILE_*_INFORMATION");
-#if !TT_64
-/* i386 struct stat has 32-bit time_t: setting a post-2038 timestamp directly on the host inode makes
- * subsequent 32-bit stat()/fstat() calls fail with EOVERFLOW. Clamp the host inode to INT32_MAX and
- * preserve the exact 64-bit FILETIME keyed by exact (st_dev, st_ino) whenever a clamped sentinel is read back. */
-struct FtHiKey {
-    dev_t dev;
-    ino_t ino;
-    bool operator==(const FtHiKey &o) const { return dev == o.dev && ino == o.ino; }
-};
-struct FtHiHash {
-    size_t operator()(const FtHiKey &k) const {
-        uint64_t h = (uint64_t)k.ino * 0x9E3779B97F4A7C15ULL ^ (uint64_t)k.dev * 0xBF58476D1CE4E5B9ULL;
-        return (size_t)(h ^ (h >> 32));
-    }
-};
-static constexpr size_t FT_HI_MAX = 4096;
-static pthread_mutex_t ft_hi_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_map<FtHiKey, std::pair<int64_t, int64_t>, FtHiHash> ft_hi_map;
-static void ft_hi_record(const struct stat &st, int64_t access_ft, int64_t write_ft)
-{
-    bool a_hi = access_ft > 0 && tt_ft100_to_unix_sec((uint64_t)access_ft) > 0x7FFFFFFFLL;
-    bool w_hi = write_ft > 0 && tt_ft100_to_unix_sec((uint64_t)write_ft) > 0x7FFFFFFFLL;
-    if (!a_hi && !w_hi && access_ft <= 0 && write_ft <= 0) return;
-    tt::ScopedLock l(ft_hi_lock);
-    FtHiKey k{ st.st_dev, st.st_ino };
-    auto it = ft_hi_map.find(k);
-    if (!a_hi && !w_hi) {
-        if (it == ft_hi_map.end()) return;
-        if (access_ft > 0) it->second.first = 0;
-        if (write_ft > 0) it->second.second = 0;
-        if (!it->second.first && !it->second.second) ft_hi_map.erase(it);
-        return;
-    }
-    if (it == ft_hi_map.end() && ft_hi_map.size() >= FT_HI_MAX) ft_hi_map.erase(ft_hi_map.begin());
-    auto &e = ft_hi_map[k];
-    if (access_ft > 0) e.first = a_hi ? access_ft : 0;
-    if (write_ft > 0) e.second = w_hi ? write_ft : 0;
-}
-static void ft_hi_apply(const struct stat &st, FBASIC *b)
-{
-    if (st.st_atim.tv_sec != (time_t)0x7FFFFFFF && st.st_mtim.tv_sec != (time_t)0x7FFFFFFF) return;
-    tt::ScopedLock l(ft_hi_lock);
-    auto it = ft_hi_map.find(FtHiKey{ st.st_dev, st.st_ino });
-    if (it == ft_hi_map.end()) return;
-    if (st.st_atim.tv_sec == (time_t)0x7FFFFFFF && it->second.first) b->Access = it->second.first;
-    if (st.st_mtim.tv_sec == (time_t)0x7FFFFFFF && it->second.second) b->Write = it->second.second;
-}
-#endif
-static void fill_basic(const struct stat &st, const struct timespec &birth, const std::string &path, FBASIC *b)
+static void fill_basic(const struct stat &st, const tt_btime &birth, const std::string &path, FBASIC *b)
 {
     /* the same creation time as GetFileTime (bug: the write time) */
-    b->Creation = to_ft(birth); b->Access = to_ft(st.st_atim); b->Write = to_ft(st.st_mtim); b->Change = to_ft(st.st_ctim);
-#if !TT_64
-    ft_hi_apply(st, b);
-#endif
+    b->Creation = to_ft(birth); b->Access = to_ft(tt_atime(st, birth)); b->Write = to_ft(tt_mtime(st, birth)); b->Change = to_ft(tt_ctime(st, birth));
     b->Attributes = attrs_of(st, path); b->pad = 0;
 }
 extern "C++" int64_t tt_file_allocated(int fd, const struct stat *st);   /* misc.cpp */
@@ -1346,8 +1296,8 @@ static NTSTATUS_ query_attributes_by_name(OBJECT_ATTRIBUTES_ *oa, void *info, UL
         if (DWORD aerr = tt_ads_resolve_unix(w8.c_str(), &up, nullptr, nullptr))
             return win32_to_status(aerr);
         if (!up) return ST_NO_MEMORY;
-        struct stat sb; struct timespec birth; DWORD rp;   /* the last component itself: a directory or dangling link is a reparse point, as GetFileAttributes */
-        if (tt_stat_win(up, &sb, &rp, &birth)) {
+        struct stat sb; tt_btime birth; DWORD rp;   /* the last component itself: a directory or dangling link is a reparse point, as GetFileAttributes */
+        if (tt_stat_win(up, &sb, &rp, birth)) {
             int e = errno;
             st = win32_to_status(tt_path_error(up, e));
             free(up);
@@ -1417,8 +1367,8 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationByName(OBJECT_ATTRIBUTES_ *oa, IOSB
         if (DWORD aerr = tt_ads_resolve_unix(w8.c_str(), &up, nullptr, nullptr))
             return win32_to_status(aerr);
         if (!up) return ST_NO_MEMORY;
-        struct stat sb; struct timespec birth; DWORD rp;
-        if (tt_stat_win(up, &sb, &rp, &birth)) {
+        struct stat sb; tt_btime birth; DWORD rp;
+        if (tt_stat_win(up, &sb, &rp, birth)) {
             int e = errno;
             st = win32_to_status(tt_path_error(up, e));
             free(up);
@@ -2153,8 +2103,10 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
             t = tt_ft100_to_unix_timespec((uint64_t)ft);
         };
         set(bi.Access, ts[0]); set(bi.Write, ts[1]);
+        const tt_ftime ft[2] = { bi.Access > 0 ? tt_ft100_to_ftime((uint64_t)bi.Access) : tt_ftime{ 0, UTIME_OMIT },   /* (i386: ts ends in 2038) */
+                                 bi.Write > 0 ? tt_ft100_to_ftime((uint64_t)bi.Write) : tt_ftime{ 0, UTIME_OMIT } };
         if (o->u.file.fd >= 0 && !o->u.file.pipe && !o->u.file.sock) {
-            bool times_ok = futimens(o->u.file.fd, ts) == 0;
+            bool times_ok = tt_set_ftimes(o->u.file.fd, nullptr, ft) == 0;
             if (!times_ok && errno == EBADF && (ts[0].tv_nsec != UTIME_OMIT || ts[1].tv_nsec != UTIME_OMIT)) {
                 extern bool tt_handle_name(tt_object *o, std::string *out);
                 extern void tt_link_mark_refresh_mtime(const char *path, const struct stat *old_ls);
@@ -2162,33 +2114,13 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
                 if (tt_handle_name(o.get(), &cur)) {
                     struct stat old_ls;
                     bool is_lnk = o->u.file.link == TT_FILE_LINK && !fstat(o->u.file.fd, &old_ls);
-                    if (!utimensat(AT_FDCWD, cur.c_str(), ts, o->u.file.link == TT_FILE_LINK ? AT_SYMLINK_NOFOLLOW : 0)) {
-                        times_ok = true;
-                        if (is_lnk) tt_link_mark_refresh_mtime(cur.c_str(), &old_ls);
-                    }
+                    if (!tt_set_ftimes(AT_FDCWD, cur.c_str(), ft, o->u.file.link == TT_FILE_LINK ? AT_SYMLINK_NOFOLLOW : 0) && is_lnk)
+                        tt_link_mark_refresh_mtime(cur.c_str(), &old_ls);
                 }
             }
-#if !TT_64
-            if (times_ok) {
-                struct stat cur_st;
-                if (!fstat(o->u.file.fd, &cur_st)) ft_hi_record(cur_st, bi.Access, bi.Write);
-            }
-#else
-            (void)times_ok;
-#endif
         } else {
             tt::Malloc<char> fp(tt_file_path_dup(o.get()));
-            if (fp) {
-                bool times_ok = utimensat(AT_FDCWD, fp, ts, 0) == 0;
-#if !TT_64
-                if (times_ok) {
-                    struct stat cur_st;
-                    if (!stat(fp, &cur_st)) ft_hi_record(cur_st, bi.Access, bi.Write);
-                }
-#else
-                (void)times_ok;
-#endif
-            }
+            if (fp) (void)tt_set_ftimes(AT_FDCWD, fp, ft);
         }
         if (bi.Attributes && o->u.file.fd >= 0 && !o->u.file.pipe && !o->u.file.sock) {
             if (o->u.file.link == TT_FILE_LINK) {
@@ -2610,11 +2542,11 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
                     return;
                 }
                 std::string full = std::string(dirp.get()) + "/" + name;
-                struct stat st; struct timespec birth;
+                struct stat st; tt_btime birth;
                 if (tt_stat_birth(AT_FDCWD, full.c_str(), AT_SYMLINK_NOFOLLOW, &st, &birth)) { memset(&st, 0, sizeof st); birth = st.st_ctim; }
                 ULONG rp = 0, tag = 0;   /* a directory, dangling or Windows-made symlink: REPARSE_POINT, its tag in EaSize; other links: their target (file_path.cpp) */
                 extern bool tt_reparse_custom_get(dev_t dev, ino_t ino, ULONG *tag_out);
-                if (S_ISLNK(st.st_mode)) { struct stat ls = st; struct timespec lbirth = birth; rp = tt_link_reparse(full.c_str(), &ls, tt_link_kind(full.c_str(), &st, &birth), &st, &tag); if (rp) birth = lbirth; }
+                if (S_ISLNK(st.st_mode)) { struct stat ls = st; tt_btime lbirth = birth; rp = tt_link_reparse(full.c_str(), &ls, tt_link_kind(full.c_str(), &st, birth), &st, &tag); if (rp) birth = lbirth; }
                 else if (S_ISSOCK(st.st_mode)) { rp = 0x400u; tag = 0x80000023u /* IO_REPARSE_TAG_AF_UNIX */; }
                 else if (tt_reparse_custom_get(st.st_dev, st.st_ino, &tag)) { rp = 0x400u; }
                 if (cls == 12) { tt_wr32_le(e + 4, 0); tt_wr32_le(e + 8, nbytes); memcpy(e + 12, wn.data(), nbytes); return; }
