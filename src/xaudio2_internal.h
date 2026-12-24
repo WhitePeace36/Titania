@@ -360,7 +360,9 @@ struct Settings {
     float vol = 1.0f, ratio = 1.0f, chvol[XAUDIO2_MAX_AUDIO_CHANNELS];
     XAUDIO2_FILTER_PARAMETERS filt = { LowPassFilter, 1.0f, 1.0f };
     bool started = false;
+    int tails = 0;   /* stopped with XAUDIO2_PLAY_TAILS: passes that the effects still run when nothing is heard */
 };
+constexpr int TAIL_PASSES = 1000;   /* shortcut: 10 s; an effect with a longer pause in its tail would need it to be longer */
 struct Voice : Settings {
     /* TO_COME: the pass that runs has not come to this voice yet. HELD: it goes by `was` (Engine::hold) */
     enum : uint8_t { TO_COME = 1, HELD = 2 };
@@ -649,8 +651,8 @@ public:
         case OP_FX_ENABLE:
             if (p.idx < v->fx.size()) v->fx[p.idx].enabled = p.flag;
             break;
-        case OP_START: v->started = true; break;
-        case OP_STOP: v->started = false; break;
+        case OP_START: v->started = true; v->tails = 0; break;
+        case OP_STOP: v->started = false; v->tails = p.flag ? TAIL_PASSES : 0; break;
         case OP_EXIT_LOOP:
             if (!v->q.empty()) v->q.front().exit_loop = true;
             break;
@@ -814,7 +816,8 @@ public:
     void process_mix(Voice *v, float *master_out, UINT32 master_frames);
     void snapshot_sends(Voice *v);
     void mix_to_sends_unlocked(Voice *v, float *buf, UINT32 frames, UINT32 ch);
-    void apply_fx(Voice *v, std::vector<float> *&buf, UINT32 frames, UINT32 *ch);
+    bool apply_fx(Voice *v, std::vector<float> *&buf, UINT32 frames, UINT32 *ch);
+    void mix_fx(Voice *v, UINT32 n);
     UINT32 out_rate(Voice *v) { return v->sends.empty() ? (v->kind == MASTER ? v->in_rate : v->in_rate) : v->sends[0].dst->in_rate; }
     bool decode(Voice *v, UINT32 need);
     UINT32 bytes_required(Voice *v, UINT32 need);

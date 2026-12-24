@@ -493,7 +493,7 @@ public:
     {
         if (flags) return XAUDIO2_E_INVALID_CALL;
         EngineHold l(e()->lock);
-        if (opset == XAUDIO2_COMMIT_NOW) { v_->started = true; return S_OK; }
+        if (opset == XAUDIO2_COMMIT_NOW) { v_->started = true; v_->tails = 0; return S_OK; }
         e()->push_pending(opset, v_, nullptr, OP_START);
         return S_OK;
     }
@@ -501,8 +501,8 @@ public:
     {
         if (flags & ~XAUDIO2_PLAY_TAILS) return XAUDIO2_E_INVALID_CALL;
         EngineHold l(e()->lock);
-        if (opset == XAUDIO2_COMMIT_NOW) { v_->started = false; return S_OK; }
-        e()->push_pending(opset, v_, nullptr, OP_STOP);
+        if (opset == XAUDIO2_COMMIT_NOW) { v_->started = false; v_->tails = flags ? TAIL_PASSES : 0; return S_OK; }
+        e()->push_pending(opset, v_, nullptr, OP_STOP).flag = flags;
         return S_OK;
     }
     HRESULT WINAPI SubmitSourceBuffer(const XAUDIO2_BUFFER *b, const XAUDIO2_BUFFER_WMA *wma) override

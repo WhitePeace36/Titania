@@ -370,11 +370,13 @@ void Engine::drain_doomed()
 
 /* XAPO effect chain: in place when the effect allows it and keeps the channel count. Process runs
  * without the lock (application XAPOs may wait for the application); fx_busy keeps the chain itself
- * (and the voice) until the whole chain is done. Stops after the final Release. A silent buffer may hold anything: it is cleared. The next effect gets silence as samples: whether it has a
+ * (and the voice) until the whole chain is done. Stops after the final Release. True: every effect says that nothing is
+ * left to hear. A silent buffer may hold anything: it is cleared. The next effect gets silence as samples: whether it has a
  * tail is not known. */
-void Engine::apply_fx(Voice *v, std::vector<float> *&buf, UINT32 frames, UINT32 *ch)
+bool Engine::apply_fx(Voice *v, std::vector<float> *&buf, UINT32 frames, UINT32 *ch)
 {
-    if (v->fx.empty()) return;
+    if (v->fx.empty()) return true;
+    bool all_silent = true;
     set_busy(&fx_busy, v);
     for (size_t i = 0; i < v->fx.size() && !quit && !v->dead; i++) {   /* DestroyVoice meanwhile: the rest of the chain is skipped (review 238 L2) */
         Fx &f = v->fx[i];
@@ -392,11 +394,13 @@ void Engine::apply_fx(Voice *v, std::vector<float> *&buf, UINT32 frames, UINT32 
         callout([&]() {
             { tt::AppCall app; x->Process(1, &in, 1, &out, en); }
             if (out.BufferFlags == 0 /* XAPO_BUFFER_SILENT */) memset(out_buf, 0, (size_t)frames * och * sizeof(float));
+            else all_silent = false;
         });
         if (out.pBuffer != in.pBuffer) buf = outb;
         *ch = och;
     }
     clear_busy(&fx_busy);
+    return all_silent;
 }
 
 /* the volumes of a voice, taken under the lock */
@@ -702,6 +706,29 @@ UINT32 Engine::bytes_required(Voice *v, UINT32 need)
     return (UINT32)(missing * v->fmt.block);
 }
 
+/* the voice's effects on v->a, then its volume and its sends */
+void Engine::mix_fx(Voice *v, UINT32 n)
+{
+    std::vector<float> *buf = &v->a;
+    UINT32 c = v->in_ch;
+    const bool tail = !v->now().started;
+    const bool silent = apply_fx(v, buf, n, &c);
+    if (v->dead || quit) return;   /* destroyed by another thread while its effects ran */
+    if (tail && v->tails) {
+        bool heard = false;
+        for (size_t i = 0; !silent && !heard && i < (size_t)n * c; i++) heard = fabsf((*buf)[i]) > 1e-6f;
+        v->tails = silent ? 0 : heard ? TAIL_PASSES : v->tails - 1;
+    }
+    const Gain gain(v, c);
+    snapshot_sends(v);
+    set_busy(&dsp_busy, v);
+    callout([&]() {
+        apply_gain_unlocked(buf->data(), n, c, gain);
+        mix_to_sends_unlocked(v, buf->data(), n, c);
+    });
+    clear_busy(&dsp_busy);
+}
+
 void Engine::process_source(Voice *v)
 {
     v->walk &= (uint8_t)~Voice::TO_COME;
@@ -710,7 +737,14 @@ void Engine::process_source(Voice *v)
         voice_cb(v, [&](IXAudio2VoiceCallback *cb) { tt::AppCall app; cb->OnBufferEnd(ctx); });
     }
     v->flushed.clear();
-    if (!v->now().started || v->dead || quit) return;   /* also destroyed from the callback */
+    if (v->dead || quit) return;   /* also destroyed from the callback */
+    if (!v->now().started) {
+        if (!v->now().tails || v->fx.empty()) return;
+        UINT32 n = pass_frames(out_rate(v), pass);   /* Stop(XAUDIO2_PLAY_TAILS): silence for the effects */
+        v->a.assign((size_t)n * v->in_ch, 0.0f);
+        mix_fx(v, n);
+        return;
+    }
     UINT32 orate = out_rate(v), n = pass_frames(orate, pass), ch = v->in_ch;
     double step = (double)v->in_rate * v->now().ratio / orate;
     UINT32 need = v->rs.need(n, step);
@@ -822,18 +856,7 @@ void Engine::process_source(Voice *v)
     if (!v->dead) v->played = more ? v->played + used : 0;
     clear_busy(&dsp_busy);
     if (v->dead || quit) return;
-    std::vector<float> *buf = &v->a;
-    UINT32 c = ch;
-    apply_fx(v, buf, n, &c);
-    if (v->dead || quit) return;   /* destroyed by another thread while its effects ran */
-    const Gain gain(v, c);
-    snapshot_sends(v);
-    set_busy(&dsp_busy, v);
-    callout([&]() {
-        apply_gain_unlocked(buf->data(), n, c, gain);
-        mix_to_sends_unlocked(v, buf->data(), n, c);
-    });
-    clear_busy(&dsp_busy);
+    mix_fx(v, n);
     if (!v->dead && !quit) voice_cb(v, [&](IXAudio2VoiceCallback *cb) { tt::AppCall app; cb->OnVoiceProcessingPassEnd(); });
 }
 
