@@ -657,6 +657,7 @@ tt_module *tt_loader::map_pe(const char *path, DWORD *err)
     return m;
 }
 
+void tt_memory_register_flags(void *base, size_t size, DWORD prot, DWORD type, void *alloc_base, uint8_t flags);   /* kernel32_vm.cpp */
 void tt_loader::protect_sections(tt_module *m)
 {
     if (!m->size) return;
@@ -680,6 +681,11 @@ void tt_loader::protect_sections(tt_module *m)
         if (ch & SCN_MEM_EXECUTE) mask |= 0x04u;
         for (size_t p = p0; p < p1; p++) pp[p] |= mask;
     }
+    /* bit4=read-only page the loader has bound imports in: the process's own copy, no longer the file's (probe_images, *.iat.ws) */
+    const IMAGE_DATA_DIRECTORY *iat = pe_dir(m->base, 12 /* IMAGE_DIRECTORY_ENTRY_IAT */);
+    if (!m->exe_as_library && pe_dir(m->base, DIR_IMPORT)->Size && iat->Size && rva_in(m->size, iat->VirtualAddress, iat->Size))
+        for (size_t p = iat->VirtualAddress >> 12; p <= ((size_t)iat->VirtualAddress + iat->Size - 1) >> 12; p++)
+            if ((pp[p] & 0x0Au) == 0x08u) pp[p] |= 0x10u;
     tt_memory_register(m->base, m->size, 0x02, 0x1000000 /* MEM_IMAGE */, m->base);
     for (size_t p = 0; p < npages; ) {
         uint8_t mask = pp[p];
@@ -703,7 +709,7 @@ void tt_loader::protect_sections(tt_module *m)
                 wp = 0x02;
             }
             mprotect(start, len, lp ? lp : PROT_NONE);
-            tt_memory_register(start, len, wp, 0x1000000, m->base);
+            tt_memory_register_flags(start, len, wp, 0x1000000, m->base, mask & 0x10u ? 64 /* written */ : 0);
         }
         p = q;
     }
