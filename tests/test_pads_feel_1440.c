@@ -6,9 +6,11 @@
  *  - CTL-108: the low FF_GAIN of a program stayed for the next one
  *  - CTL-113: Acquire overwrote an event that came while it read the pad
  *  - CTL-117: a keyboard's notes after the first came without their status byte; a 14 bit controller or an NRPN did not come
+ *  - HPM-1: a FOREGROUND device that nobody asked while another window was active kept what was held when the player left
+ *  - HPM-9: a thread that read the pad while another one acquired it saw all axes 0
  *
- * usage: test_pads_feel_1440.exe force|dpad|acquire DIR   (tests/fake_dinput.py DIR, TITANIA_INPUT_DIR=DIR/input;
- *                                                         acquire: TITANIA_TEST_HOOKS=1)
+ * usage: test_pads_feel_1440.exe force|dpad|acquire|lost DIR   (tests/fake_dinput.py DIR, TITANIA_INPUT_DIR=DIR/input;
+ *                                                         acquire, lost: TITANIA_TEST_HOOKS=1)
  *        test_pads_feel_1440.exe motors FILE   (LD_PRELOAD=fake_evdev.so, TT_FAKE_PAD=FILE, TITANIA_INPUT_DIR: its folder)
  *        test_pads_feel_1440.exe midi          (tests/fake_asound.c as libasound.so.2 in LD_LIBRARY_PATH) */
 #define _WIN32_WINNT 0x0A00
@@ -292,6 +294,7 @@ static void test_acquire(void)
     BOOL (WINAPI *hook)(volatile LONG *) = (void *)GetProcAddress(GetModuleHandleA("dinput8.dll"), "TitaniaDinputTest");
     IDirectInputDevice8A *j = device(), *watch = device();
     CHECK_HR(IDirectInputDevice8_Acquire(watch), DI_OK);
+    cmd("set event1 40000");
     cmd("event event1 1 %d 1", 0x120);
     for (int t = 0; t < 200 && !state(watch).rgbButtons[0]; t++) Sleep(5);
     CHECK(state(watch).rgbButtons[0] == 0x80, "pressed");
@@ -300,6 +303,9 @@ static void test_acquire(void)
     HANDLE th = CreateThread(NULL, 0, acquire, j, 0, NULL);
     for (int t = 0; t < 400 && gap != 11; t++) Sleep(5);
     CHECK(gap == 11, "Acquire between reading and using: %ld", gap);
+    /* HPM-9: another thread that reads the device meanwhile saw all axes 0, the upper left corner */
+    DIJOYSTATE2 s = state(j);
+    CHECK(s.lX == 40000 && s.rgbButtons[0] == 0x80, "while Acquire runs: X = %ld, button %#x", s.lX, s.rgbButtons[0]);
     cmd("event event1 1 %d 0", 0x120);
     for (int t = 0; t < 200 && state(watch).rgbButtons[0]; t++) Sleep(5);
     CHECK(state(watch).rgbButtons[0] == 0, "released");
@@ -400,6 +406,199 @@ static void test_midi(void)
     midiInClose(hi); midiOutClose(ho);
 }
 
+/* ---- HPM-1: a FOREGROUND device is unacquired when its window goes to the background, also when the program makes no call
+ * until it is back. What was released meanwhile stayed pressed, without DIERR_INPUTLOST. */
+static BOOL (WINAPI *input)(HWND, int, int, int);
+static HWND game, other, apart;
+static IDirectInputDevice8A *on_activate;          /* the program that calls Acquire in WM_ACTIVATE and nowhere else */
+static LRESULT CALLBACK game_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_ACTIVATE && LOWORD(wp) != WA_INACTIVE && on_activate) IDirectInputDevice8_Acquire(on_activate);
+    return DefWindowProcA(h, m, wp, lp);
+}
+static void pump(void) { MSG m; while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&m); }
+static HWND window(const char *name) { return CreateWindowA("lost1440", name, WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 200, 200, NULL, NULL, NULL, NULL); }
+static HANDLE idle_go;
+static DWORD WINAPI idle_thread(void *ready)       /* has a window and does not look at its messages */
+{
+    apart = CreateWindowA("lost1440", "apart", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 200, 200, NULL, NULL, NULL, NULL);
+    SetEvent(ready);
+    WaitForSingleObject(idle_go, 10000);
+    return !DestroyWindow(apart);
+}
+static DWORD WINAPI steal(void *h) { return SetForegroundWindow(h); }
+static HANDLE splash_up, splash_end, splash;
+static DWORD WINAPI splash_thread(void *unused)    /* a splash screen with a thread of its own, while the game's thread loads */
+{
+    (void)unused;
+    HWND h = window("splash");
+    SetForegroundWindow(h);
+    pump();
+    SetEvent(splash_up);
+    WaitForSingleObject(splash_end, 10000);
+    return !DestroyWindow(h);
+}
+static void away(int way)
+{
+    HANDLE t;
+    switch (way) {
+    case 0: SetForegroundWindow(other); break;                                    /* another window of the program */
+    case 1: input(game, 5, 0, 0); break;                                          /* another program */
+    case 2: ShowWindow(game, SW_MINIMIZE); break;
+    case 3: t = CreateThread(NULL, 0, steal, apart, 0, NULL); WaitForSingleObject(t, 5000); CloseHandle(t); break;   /* a third thread; its window never gets active */
+    case 4: case 5: case 6: splash = CreateThread(NULL, 0, splash_thread, NULL, 0, NULL); WaitForSingleObject(splash_up, 5000); if (way == 6) pump(); break;
+    }
+    CHECK(GetForegroundWindow() != game, "way %d", way);
+    if (way >= 3 && way < 6) CHECK(GetActiveWindow() == game, "way %d: this thread was not told yet: %p", way, (void *)GetActiveWindow());
+}
+static void back(int way)
+{
+    if (way == 0 || way == 5) SetForegroundWindow(game); else if (way == 2) ShowWindow(game, SW_RESTORE);
+    if (way >= 4) { SetEvent(splash_end); WaitForSingleObject(splash, 5000); CloseHandle(splash); }
+    if (way == 1 || way == 3 || way == 4 || way == 6) input(game, 5, 1, 0);
+    pump();
+    CHECK(GetForegroundWindow() == game && GetActiveWindow() == game, "way %d: %p, %p, not %p", way, (void *)GetForegroundWindow(), (void *)GetActiveWindow(), (void *)game);
+}
+/* lost once, then not acquired, then the device works */
+#define LOST(dev, buf, what) do { \
+        HRESULT a_ = IDirectInputDevice8_GetDeviceState(dev, sizeof buf, &buf), b_ = IDirectInputDevice8_GetDeviceState(dev, sizeof buf, &buf); \
+        CHECK(a_ == DIERR_INPUTLOST && b_ == DIERR_NOTACQUIRED, "%s: %#lx, then %#lx", what, a_, b_); \
+        HRESULT c_ = IDirectInputDevice8_Acquire(dev); \
+        CHECK(c_ == DI_OK, "%s: Acquire = %#lx", what, c_); \
+        CHECK_HR(IDirectInputDevice8_GetDeviceState(dev, sizeof buf, &buf), DI_OK); } while (0)
+static void stick_to(IDirectInputDevice8A *watch, int x, int down)
+{
+    cmd("set event1 %d", x);
+    cmd("event event1 1 %d %d", 0x120, down);
+    for (int t = 0; t < 400 && (state(watch).lX != x || state(watch).rgbButtons[0] != (down ? 0x80 : 0)); t++) Sleep(5);
+    CHECK(state(watch).lX == x && state(watch).rgbButtons[0] == (down ? 0x80 : 0), "a background device sees everything");
+}
+static int raw_mice(void)
+{
+    RAWINPUTDEVICE r[8];
+    UINT n = 8, k = GetRegisteredRawInputDevices(r, &n, sizeof r[0]);
+    int mice = 0;
+    for (UINT i = 0; k != (UINT)-1 && i < k; i++) mice += r[i].usUsagePage == 1 && r[i].usUsage == 2;
+    return mice;
+}
+static void test_lost(void)
+{
+    input = (void *)GetProcAddress(GetModuleHandleA("user32.dll"), "TitaniaTestHostInput");
+    WNDCLASSA c = { .lpfnWndProc = game_proc, .lpszClassName = "lost1440", .hCursor = LoadCursorA(NULL, IDC_ARROW) };
+    RegisterClassA(&c);
+    other = window("other");
+    game = window("game");
+    HANDLE ready = CreateEventA(NULL, FALSE, FALSE, NULL);
+    idle_go = CreateEventA(NULL, FALSE, FALSE, NULL);
+    splash_up = CreateEventA(NULL, FALSE, FALSE, NULL);
+    splash_end = CreateEventA(NULL, FALSE, FALSE, NULL);
+    HANDLE idle = CreateThread(NULL, 0, idle_thread, ready, 0, NULL);
+    WaitForSingleObject(ready, 5000);
+    CHECK(input && input(game, 5, 1, 0), "TitaniaTestHostInput");
+    pump();
+    plug("event1", "stick", 0x046d, 0xc215);
+    IDirectInputDevice8A *watch = device(), *j = device();
+    on_activate = device();
+    CHECK_HR(IDirectInputDevice8_SetCooperativeLevel(watch, game, DISCL_NONEXCLUSIVE | DISCL_BACKGROUND), DI_OK);
+    CHECK_HR(IDirectInputDevice8_SetCooperativeLevel(j, game, DISCL_NONEXCLUSIVE | DISCL_FOREGROUND), DI_OK);
+    CHECK_HR(IDirectInputDevice8_SetCooperativeLevel(on_activate, game, DISCL_NONEXCLUSIVE | DISCL_FOREGROUND), DI_OK);
+    CHECK_HR(IDirectInputDevice8_Acquire(watch), DI_OK);
+    CHECK_HR(IDirectInputDevice8_Acquire(j), DI_OK);
+    CHECK_HR(IDirectInputDevice8_Acquire(on_activate), DI_OK);
+    DIJOYSTATE2 s;
+    char what[64];
+    for (int i = 0; i < 14; i++) {                  /* each way: released outside, then held all the time */
+        int way = i / 2, held = i & 1;
+        snprintf(what, sizeof what, "way %d, %s", way, held ? "held" : "released outside");
+        stick_to(watch, 50000, 1);
+        CHECK(state(j).rgbButtons[0] == 0x80 && state(on_activate).lX == 50000, "%s: before", what);
+        away(way);
+        if (!held) stick_to(watch, 32000, 0);
+        back(way);
+        BYTE b = held ? 0x80 : 0;
+        LONG x = held ? 50000 : 32000;
+        CHECK_HR(IDirectInputDevice8_GetDeviceState(on_activate, sizeof s, &s), DI_OK);
+        CHECK(s.rgbButtons[0] == b && s.lX == x, "%s, Acquire in WM_ACTIVATE: %#x, X = %ld", what, s.rgbButtons[0], s.lX);
+        if (way < 3 || way == 6) LOST(j, s, what);
+        else CHECK_HR(IDirectInputDevice8_GetDeviceState(j, sizeof s, &s), DI_OK);   /* its thread was not told: not lost, but true */
+        CHECK(s.rgbButtons[0] == b && s.lX == x, "%s: %#x, X = %ld", what, s.rgbButtons[0], s.lX);
+        CHECK(state(watch).rgbButtons[0] == b, "%s, background", what);
+    }
+    /* what is no loss: the focus in a child window, the focus that leaves another window of the program */
+    HWND child = CreateWindowA("lost1440", "page", WS_CHILD | WS_VISIBLE, 0, 0, 50, 50, game, NULL, NULL, NULL);
+    SetFocus(child);
+    CHECK(GetFocus() == child, "%p", (void *)GetFocus());
+    input(other, 5, 0, 0);
+    pump();
+    stick_to(watch, 1234, 0);
+    CHECK(state(j).lX == 1234, "the window is still active: X = %ld", state(j).lX);
+
+    /* DINR-6: a force ends when another window of the program gets active */
+    IDirectInputDevice8A *pull = device();
+    CHECK_HR(IDirectInputDevice8_SetCooperativeLevel(pull, game, DISCL_EXCLUSIVE | DISCL_FOREGROUND), DI_OK);
+    CHECK_HR(IDirectInputDevice8_Acquire(pull), DI_OK);
+    LONG to[1] = { 1 };
+    DICONSTANTFORCE cf = { 5000 };
+    DIEFFECT e = { sizeof e, DIEFF_CARTESIAN | DIEFF_OBJECTOFFSETS, INFINITE, 0, DI_FFNOMINALMAX, DIEB_NOTRIGGER, 0, 1, xy, to, NULL, sizeof cf, &cf, 0 };
+    IDirectInputEffect *f = NULL;
+    CHECK_HR(IDirectInputDevice8_CreateEffect(pull, &GUID_ConstantForce, &e, &f, NULL), DI_OK);
+    CHECK_HR(f ? IDirectInputEffect_Start(f, 1, 0) : E_FAIL, DI_OK);
+    int stops = count("/input/event1.ff", "play 0 0\n");
+    away(0);
+    int ended = count("/input/event1.ff", "play 0 0\n") - stops;
+    CHECK(ended == 1, "the force goes on: %d", ended);
+    back(0);
+    if (f) IDirectInputEffect_Release(f);
+    IDirectInputDevice8_Release(pull);
+
+    /* keyboard and mouse */
+    IDirectInputDevice8A *kb = NULL, *mouse = NULL;
+    CHECK_HR(IDirectInput8_CreateDevice(di, &GUID_SysKeyboard, &kb, NULL), DI_OK);
+    CHECK_HR(IDirectInput8_CreateDevice(di, &GUID_SysMouse, &mouse, NULL), DI_OK);
+    CHECK_HR(IDirectInputDevice8_SetDataFormat(kb, &c_dfDIKeyboard), DI_OK);
+    CHECK_HR(IDirectInputDevice8_SetDataFormat(mouse, &c_dfDIMouse), DI_OK);
+    CHECK_HR(IDirectInputDevice8_SetCooperativeLevel(kb, game, DISCL_NONEXCLUSIVE | DISCL_FOREGROUND), DI_OK);
+    CHECK_HR(IDirectInputDevice8_SetCooperativeLevel(mouse, game, DISCL_EXCLUSIVE | DISCL_FOREGROUND), DI_OK);
+    CHECK_HR(IDirectInputDevice8_Acquire(kb), DI_OK);
+    CHECK_HR(IDirectInputDevice8_Acquire(mouse), DI_OK);
+    BYTE keys[256] = { 0 };
+    DIMOUSESTATE ms = { 0 };
+    input(game, 4, 1, 0);
+    input(game, 0, 30, 1);                         /* KEY_A */
+    input(game, 3, 0x110, 1);
+    CHECK_HR(IDirectInputDevice8_GetDeviceState(kb, sizeof keys, keys), DI_OK);
+    CHECK_HR(IDirectInputDevice8_GetDeviceState(mouse, sizeof ms, &ms), DI_OK);
+    CHECK(keys[DIK_A] == 0x80 && ms.rgbButtons[0] == 0x80, "pressed: %#x, %#x", keys[DIK_A], ms.rgbButtons[0]);
+    POINT p, q;
+    GetCursorPos(&p); input(game, 2, 9, 0); GetCursorPos(&q);
+    CHECK(q.x == p.x + 9, "the exclusive mouse has the pointer: %ld, %ld", p.x, q.x);
+    away(0);
+    pump();
+    input(other, 4, 1, 0);
+    GetCursorPos(&p); input(other, 2, 9, 0); GetCursorPos(&q);
+    CHECK(q.x == p.x, "the pointer is still held in the other window: %ld, %ld", p.x, q.x);
+    input(other, 0, 30, 0);
+    input(other, 3, 0x110, 0);
+    back(0);
+    LOST(kb, keys, "keyboard");
+    LOST(mouse, ms, "mouse");
+    CHECK(keys[DIK_A] == 0 && ms.rgbButtons[0] == 0, "stuck: %#x, %#x", keys[DIK_A], ms.rgbButtons[0]);
+    /* lost, then given back or released: the raw input that belongs to it ends as well */
+    CHECK(raw_mice() == 1, "acquired: %d", raw_mice());
+    away(1);
+    CHECK_HR(IDirectInputDevice8_Unacquire(mouse), DI_NOEFFECT);
+    CHECK(raw_mice() == 0, "Unacquire after the loss: %d", raw_mice());
+    back(1);
+    CHECK_HR(IDirectInputDevice8_Acquire(mouse), DI_OK);
+    away(1);
+    IDirectInputDevice8_Release(mouse);
+    CHECK(raw_mice() == 0, "Release after the loss: %d", raw_mice());
+    back(1);
+    IDirectInputDevice8_Release(kb);
+    SetEvent(idle_go);
+    WaitForSingleObject(idle, 5000);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -408,6 +607,7 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "force")) test_force();
     if (!strcmp(argv[1], "dpad")) test_dpad();
     if (!strcmp(argv[1], "acquire")) test_acquire();
+    if (!strcmp(argv[1], "lost")) test_lost();
     if (!strcmp(argv[1], "motors")) test_motors();
     if (!strcmp(argv[1], "midi")) test_midi();
     if (di) cmd("quit");

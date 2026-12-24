@@ -7,6 +7,7 @@
 
 void tt_wl_sync_gl_children(struct tt_wl_window *ww);
 bool tt_menu_valid(HMENU h);
+void tt_dinput_foreground_lost(void);   /* dinput.cpp */
 extern const void *const tt_comctl32_subclass_proc;
 namespace tt_user32 {
 void collect_owned_windows(tt_window *owner, std::vector<HWND> &out);
@@ -1141,7 +1142,9 @@ static void async_fg_run(void *arg)
     if (!act) {
         __atomic_store_n(&mq->fg_deact_pending, 0u, __ATOMIC_RELEASE);
         HWND cur_a = __atomic_load_n(&mq->active_hwnd, __ATOMIC_ACQUIRE);
-        if (cur_a == h) set_thread_active(w, NULL);
+        /* (not if the compositor has given it the foreground back: the next thread that took it found no active window here) */
+        if (cur_a == h && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != h) set_thread_active(w, NULL);
+        tt_dinput_foreground_lost();
         HWND old_f = bg_focus_swap_queue((DWORD)me->tid, NULL);
         if (w && !w->destroyed) {
             send_notify(h, WM_NCACTIVATE, FALSE, 0);

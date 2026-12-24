@@ -25,6 +25,10 @@ pads, xpad, xone/xpadneo, hid-playstation and hid-nintendo all appear the same w
   after a quiet spell is written at once. The writes run on a thread of their own (`tt-motors`, started with the first
   vibration), so a slow device holds up no input. The kernel keeps `FF_GAIN` after a program's end: a process sets it to
   full before its first effect, unless it chose a gain itself.
+- **DirectInput and the foreground:** a `DISCL_FOREGROUND` controller, keyboard or mouse is unacquired when its window stops
+  being the active one (`tt_dinput_foreground_lost`, before the activation messages), not at the program's next call:
+  `DIERR_INPUTLOST` once, then `DIERR_NOTACQUIRED`. If another thread took the foreground, that waits until the window's
+  thread looks at its messages; controller events are applied meanwhile.
 - **User indices** are assigned on connect and kept until that pad disconnects; then the first pad without one gets it.
 - **API coverage:** `XInputGetKeystroke` events, `XInputEnable`, and the ordinal-only
   `XInputGetStateEx` (#100, includes the Guide button) and `XInputGetCapabilitiesEx`
