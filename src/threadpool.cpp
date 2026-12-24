@@ -10,7 +10,6 @@
  * All callbacks are ms_abi function pointers.
  */
 #include "titania.h"
-#include "module_lookup.h"
 #include "nt_due.h"
 #include "nt_io.h"
 #include "util/io_threads.h"
@@ -34,8 +33,9 @@ int tt_module_hold(HMODULE h, int d);   /* loader_api.cpp: a reference on a DLL,
 extern __thread bool tt_actctx_used;   /* actctx.cpp */
 void *tt_actctx_hold(void *h);
 void tt_actctx_unhold(void *c);
-void tt_actctx_enter(void *c);
-void tt_actctx_leave_all(void);
+void *tt_actctx_active(void);
+int tt_actctx_enter(void *c);
+void tt_actctx_leave(int depth);
 extern __thread int tt_thread_nlangs;   /* kernel32_ext.cpp: SetThreadPreferredUILanguages */
 
 namespace {
@@ -401,13 +401,13 @@ void run_instance_actions(instance &in)
 static void group_disassoc_done(struct cleanup_group *g);
 
 /* ---- the DLL of a callback (SetThreadpoolCallbackLibrary) ----
- * As recorded (RUN23 FX 1, RUN25 HX 3): a callback that is queued (work, simple) or runs (all kinds) holds one reference on it; an object, a
- * timer or a wait does not, and is not called once the DLL is gone.
+ * As recorded (RUN23 FX 1, RUN25 HX 3, RUN26 IK 4, sweep413 group.*): queued work and a callback that runs (all kinds) hold one reference on
+ * it; an object, a timer, a wait or a queued simple callback does not, and is not called once the DLL is gone.
  * Who holds it when: submit takes it, the queued job carries it (job.arg), run_env takes it over (instance.held); for the other kinds
  * run_env takes it. It is given back in two steps (race_give, race_free): before the waiters are woken if it is not the last one,
  * so that who has waited unloads the DLL with a FreeLibrary of its own; the last one after they are woken, for then DllMain runs here
  * and may wait for this very callback. Until the waiters are woken nothing waits for the loader lock: a DllMain that has it may be the waiter. */
-inline bool race_queued(const item_owner *o) { return o->kind == 'W' || o->kind == 'P'; }
+inline bool race_queued(const item_owner *o) { return o->kind == 'W'; }
 /* a callback takes its reference -> h; NULL: goes on without one (the loader lock is needed and taken); RACE_GONE: the DLL is gone */
 const HMODULE RACE_GONE = (HMODULE)(LONG_PTR)-1;
 __attribute__((noinline, cold)) HMODULE race_take(HMODULE h)
@@ -423,15 +423,16 @@ inline HMODULE race_of_job(const item_owner *o, void *arg) { return __builtin_ex
 __attribute__((cold)) void run_env(item_owner *o, instance *in, void *arg)
 {
     if (o->race_dll) {
-        HMODULE h = race_queued(o) ? (HMODULE)arg : race_take(o->race_dll);
-        if (h == RACE_GONE && o->kind != 'I') return;
-        if (h != RACE_GONE) in->held = h;   /* (else an I/O callback: not recorded, called as without a DLL) */
+        HMODULE h = race_queued(o) && arg ? (HMODULE)arg : race_take(o->race_dll);   /* (submit may have got none) */
+        if (h == RACE_GONE) { if (o->free_arg) o->free_arg(arg); return; }
+        in->held = h;
     }
     in->finalization_cb = o->finalization_cb;
     in->finalization_ctx = o->ctx;
     in->at_end = true;
-    if (o->actctx) tt_actctx_enter(o->actctx);   /* (left_behind leaves it) */
-    o->run_bare(o, in, arg);
+    const int depth = o->actctx ? tt_actctx_enter(o->actctx) : -1;
+    o->run_bare(o, in, arg);   /* (o may be gone) */
+    if (depth >= 0) tt_actctx_leave(depth);
 }
 
 /* what a callback left on its thread (sweep199, 200 state.*). Other state (priority, affinity, MXCSR, TLS, locks) stays for the
@@ -893,18 +894,17 @@ void apply_env(item_owner *o, const callback_env *env)
 {
     static constexpr size_t ENV_V1_CORE = offsetof(callback_env, ActivationContext);
     static constexpr size_t ENV_V1_FIN  = offsetof(callback_env, FinalizationCallback) + sizeof(void *);
-    if (!env || !tt_mem_readable(env, ENV_V1_CORE)) return;
-    if (env->Pool && tp_valid(env->Pool, TP_KIND_POOL)) { o->pool = env->Pool; pool_ref(o->pool); }
-    if (env->CleanupGroup && tp_valid(env->CleanupGroup, TP_KIND_GROUP)) o->group = env->CleanupGroup;
-    o->cancel_cb = env->CancelCallback;
-    /* (one that is unloading right now too: what its DllMain submits is not called, as recorded) */
-    if (HMODULE h = env->RaceDll; h && tt::with_module_by_addr(h, [h](tt_module *m) { return m && m->base == (uint8_t *)h; })) o->race_dll = h;
-    if (tt_mem_readable(env, ENV_V1_FIN)) {
-        o->finalization_cb = env->FinalizationCallback;
-        o->actctx = tt_actctx_hold(env->ActivationContext);   /* (NULL for none and for -1, TpSetCallbackNoActivationContext) */
+    void *actctx = nullptr;
+    if (env && tt_mem_readable(env, ENV_V1_CORE)) {
+        if (env->Pool && tp_valid(env->Pool, TP_KIND_POOL)) { o->pool = env->Pool; pool_ref(o->pool); }
+        if (env->CleanupGroup && tp_valid(env->CleanupGroup, TP_KIND_GROUP)) o->group = env->CleanupGroup;
+        o->cancel_cb = env->CancelCallback;
+        o->race_dll = env->RaceDll;   /* (no module, or one that goes right now: not called, as recorded) */
+        if (tt_mem_readable(env, ENV_V1_FIN)) { o->finalization_cb = env->FinalizationCallback; actctx = env->ActivationContext; }
     }
+    o->actctx = tt_actctx_hold(actctx);   /* sweep413 where.*: NULL: the one that is active now; -1 (TpSetCallbackNoActivationContext): none */
     if (o->race_dll || o->actctx || o->finalization_cb) { o->run_bare = o->run; o->run = run_env; }
-    group_add(o);
+    group_add(o);   /* last: from here on another thread may close it */
 }
 
 /* ---- timers (host thread; queues callbacks) ---- */
@@ -1536,7 +1536,7 @@ static WINAPI void tt_CloseThreadpoolWork(item_owner *w)
 /* TrySubmitThreadpoolCallback and QueueUserWorkItem share one owner each; the callback travels with
  * the job. Set up before main (bug: a lazy init stored the "initialised" flag before the run pointer,
  * so a second thread's first call could queue a job whose worker called a null pointer) */
-struct simple_pair { void *fn; void *ctx; ULONG flags; };
+struct simple_pair { void *fn; void *ctx; ULONG flags; void *actctx; };   /* flags, actctx (held): only QueueUserWorkItem */
 #define WT_EXECUTELONGFUNCTION 0x10
 static WINAPI BOOL tt_CallbackMayRunLong(instance *in);
 typedef DWORD (WINAPI *LPTHREAD_START)(void *);
@@ -1546,7 +1546,8 @@ static void run_simple(item_owner *, instance *in, void *arg)
 }
 static void run_legacy(item_owner *, instance *in, void *arg)
 {
-    simple_pair *q = (simple_pair *)arg; LPTHREAD_START f = (LPTHREAD_START)q->fn; void *c = q->ctx; ULONG fl = q->flags; free(q);
+    simple_pair *q = (simple_pair *)arg; LPTHREAD_START f = (LPTHREAD_START)q->fn; void *c = q->ctx, *actctx = q->actctx; ULONG fl = q->flags; free(q);
+    if (__builtin_expect(actctx != nullptr, 0)) { tt_actctx_enter(actctx); tt_actctx_unhold(actctx); }   /* (left_behind leaves it) */
     if (fl & WT_EXECUTELONGFUNCTION) tt_CallbackMayRunLong(in);   /* may block: callbacks queued behind it get workers */
     tt_call_entry(f, c, TT_ENTRY_WORKITEM);
 }
@@ -1557,7 +1558,9 @@ static item_owner simple_owner = make_simple_owner(run_simple), legacy_owner = m
 namespace {
 void left_behind(item_owner *o, tt_thread *t)
 {
-    if (tt_actctx_used) tt_actctx_leave_all();   /* none for the next one, whoever activated it */
+    /* what a callback left active stays for the next one after work and simple callbacks, not after QueueUserWorkItem (sweep413
+     * where.left_active_by_a_callback.*); nor after the other kinds, which were not recorded */
+    if (tt_actctx_used && !(o && (o == &simple_owner || o->kind == 'W' || o->kind == 'P'))) tt_actctx_leave(0);
     bool ours = o && !tp_in_waiter && (o == &simple_owner || ((o->kind == 'W' || o->kind == 'T' || o->kind == 'P') && !o->free_legacy));
     if (t->imp_token) {
         tt_token_thread_exit(t);
@@ -1593,20 +1596,19 @@ static WINAPI BOOL tt_TrySubmitThreadpoolCallback(TP_SIMPLE_CALLBACK cb, void *c
         if ((env->CleanupGroup && tp_valid(env->CleanupGroup, TP_KIND_GROUP)) || env->RaceDll) need_owned = true;
         if (!need_owned && tt_mem_readable(env, ENV_V1_FIN) && (env->FinalizationCallback || env->ActivationContext)) need_owned = true;
     }
-    if (need_owned) {
+    if (need_owned || (__builtin_expect(tt_actctx_used, 0) && tt_actctx_active())) {
         item_owner *o = new (std::nothrow) item_owner();
         if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         o->kind = 'P'; o->auto_close = true; o->cb = (void *)cb; o->ctx = ctx;
         o->run = run_simple_owned; o->destroy = destroy_simple_owned; o->free_mem = free_simple_owned;
         o->state = ST_Q_ONE;
         apply_env(o, env);
-        HMODULE held = o->race_dll ? race_take(o->race_dll) : nullptr;
-        submit(o, held == RACE_GONE ? nullptr : held, nullptr, true);   /* (gone: not recorded for these, called as before) */
+        submit(o, nullptr, nullptr, true);
         return TRUE;
     }
     simple_pair *p = (simple_pair *)malloc(sizeof *p);
     if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    *p = { (void *)cb, ctx, 0 };
+    p->fn = (void *)cb; p->ctx = ctx;
     submit(&simple_owner, p, pool);
     return TRUE;
 }
@@ -1617,7 +1619,7 @@ static WINAPI BOOL tt_QueueUserWorkItem(LPTHREAD_START fn, void *ctx, ULONG flag
     if (!fn || !tt_mem_readable((const void *)fn, 1)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     simple_pair *p = (simple_pair *)malloc(sizeof *p);
     if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    *p = { (void *)fn, ctx, flags };
+    *p = { (void *)fn, ctx, flags, __builtin_expect(tt_actctx_used, 0) ? tt_actctx_hold(nullptr) : nullptr };
     submit(&legacy_owner, p);
     return TRUE;
 }

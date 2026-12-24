@@ -1,11 +1,13 @@
 /*
  * What a callback of the thread pool runs with (src/threadpool.cpp). One run per group:
  *
- *  - context (BRK-1): the activation context of the callback environment, else none (what Windows has for a callback queued while a
- *    context is active is question W3 and not checked). Bug: a thread of the pool kept the context of the thread that had
- *    caused its start, for every later callback; the context was never freed, the one of the environment ignored.
- *  - library (LOAD-4; recorded: sweep353 race.library.*): with SetThreadpoolCallbackLibrary a callback that is queued or runs holds
- *    the DLL; an object, a timer or a wait does not, and is not called any more once the DLL is gone.
+ *  - context (BRK-1, PLX-1; recorded: sweep413 where.*): the activation context of the callback environment, else the one that was active
+ *    when the object was made, or at the call of TrySubmitThreadpoolCallback and QueueUserWorkItem; not one that is active only at
+ *    Submit/Set. (Not recorded: a context in the environment while another one is active.) Bug: a thread of the pool kept the context of the thread that had caused its start, for every later callback; the
+ *    context was never freed, the one of the environment ignored.
+ *  - library (LOAD-4; recorded: sweep353 race.library.*): with SetThreadpoolCallbackLibrary queued work or a callback that runs holds
+ *    the DLL; an object, a timer, a wait or a queued simple callback (sweep413 group.*) does not, and is not called any more once the
+ *    DLL is gone; nor are I/O callbacks (PLX-2; recorded: sweep409 race.*).
  *  - detach (LD3-1, 3, 4, 9; recorded: sweep393 pool.*, sweep353 race.order.*): FreeLibrary returns at once, DLL_PROCESS_DETACH runs in
  *    the pool's thread, after the callback and after its waiters are woken, before the finalization callback. Run with
  *    TITANIA_TEST_TP_REAP=1: a thread of the pool stays 200 ms where the waiters are woken.
@@ -30,15 +32,17 @@ static FILETIME now_ft;   /* 0: at once */
 
 /* ---- context ---- */
 static HANDLE ran, seen[8], leave;
+static ULONG_PTR left;   /* the cookie of what a callback left active; the next one puts it right when put_right is set */
+static BOOL put_right;
 static LONG nseen;
 static void look(void)
 {
-    ULONG_PTR k;
     HANDLE h = (HANDLE)1;
     CHECK(GetCurrentActCtx(&h), "%lu", GetLastError());
     if (h) ReleaseActCtx(h);
     seen[nseen++ & 7] = h;
-    if (leave) { CHECK(ActivateActCtx(leave, &k), "%lu", GetLastError()); leave = NULL; }
+    if (put_right) { CHECK(DeactivateActCtx(0, left), "%lu", GetLastError()); put_right = FALSE; }
+    if (leave) { CHECK(ActivateActCtx(leave, &left), "%lu", GetLastError()); leave = NULL; }
     SetEvent(ran);
 }
 static void CALLBACK c_work(PTP_CALLBACK_INSTANCE i, void *c, PTP_WORK w) { (void)i; (void)c; (void)w; look(); }
@@ -74,21 +78,48 @@ static HANDLE one(int kind)   /* the context one callback sees */
     if (kind == 2) { PTP_TIMER t = CreateThreadpoolTimer(c_timer, NULL, &env); SetThreadpoolTimer(t, &now_ft, 0, 0); ARRIVES(ran); SetEvent(ran); CloseThreadpoolTimer(t); }
     if (kind == 3) { PTP_WAIT w = CreateThreadpoolWait(c_wait, NULL, &env); SetThreadpoolWait(w, ev, NULL); ARRIVES(ran); SetEvent(ran); CloseThreadpoolWait(w); }
     if (kind == 4) QueueUserWorkItem(c_item, NULL, 0);
+    if (kind == 7) RegisterWaitForSingleObject(&r, ev, c_registered, NULL, INFINITE, WT_EXECUTEONLYONCE);
     if (kind == 5) { RegisterWaitForSingleObject(&r, ev, c_registered, NULL, INFINITE, WT_EXECUTEINWAITTHREAD | WT_EXECUTEONLYONCE); ARRIVES(ran); SetEvent(ran); UnregisterWaitEx(r, INVALID_HANDLE_VALUE); }
+    if (kind == 6) CreateTimerQueueTimer(&r, NULL, c_registered, NULL, 0, 0, 0);
     CHECK(ARRIVES(ran), "kind %d: no callback", kind);
+    if (kind == 6) DeleteTimerQueueTimer(NULL, r, INVALID_HANDLE_VALUE);
+    if (kind == 7) UnregisterWaitEx(r, INVALID_HANDLE_VALUE);
+    CloseHandle(ev);
+    return seen[0];
+}
+static HANDLE made_and_set(int kind, HANDLE made, HANDLE set)   /* the contexts active then */
+{
+    HANDLE ev = CreateEventA(NULL, FALSE, TRUE, NULL);
+    ULONG_PTR k; PTP_WORK w = NULL; PTP_TIMER t = NULL; PTP_WAIT a = NULL;
+    nseen = 0; seen[0] = (HANDLE)2;
+    if (made) ActivateActCtx(made, &k);
+    if (kind == 0) w = CreateThreadpoolWork(c_work, NULL, &env);
+    if (kind == 2) t = CreateThreadpoolTimer(c_timer, NULL, &env);
+    if (kind == 3) a = CreateThreadpoolWait(c_wait, NULL, &env);
+    if (made) DeactivateActCtx(0, k);
+    if (set) ActivateActCtx(set, &k);
+    if (w) SubmitThreadpoolWork(w);
+    if (t) SetThreadpoolTimer(t, &now_ft, 0, 0);
+    if (a) SetThreadpoolWait(a, ev, NULL);
+    if (set) DeactivateActCtx(0, k);
+    CHECK(ARRIVES(ran), "kind %d: no callback", kind);
+    if (w) { WaitForThreadpoolWorkCallbacks(w, FALSE); CloseThreadpoolWork(w); }
+    if (t) { WaitForThreadpoolTimerCallbacks(t, FALSE); CloseThreadpoolTimer(t); }
+    if (a) { WaitForThreadpoolWaitCallbacks(a, FALSE); CloseThreadpoolWait(a); }
     CloseHandle(ev);
     return seen[0];
 }
 static void context(void)
 {
-    static const char *const kn[] = { "work", "simple", "timer", "wait", "QueueUserWorkItem", "wait thread" };
+    static const char *const kn[] = { "work", "simple", "timer", "wait", "QueueUserWorkItem", "wait thread", "CreateTimerQueueTimer", "RegisterWaitForSingleObject" };
     ULONG_PTR k;
     HANDLE a = new_context("a.manifest"), b = new_context("b.manifest");
     ran = CreateEventA(NULL, FALSE, FALSE, NULL);
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 8; i++) {
         new_pool();
         CHECK(ActivateActCtx(a, &k), "%lu", GetLastError());
         one(i);   /* starts the thread */
+        if (i != 5) CHECK(seen[0] == a, "%s: %p, not the context active at the call (%p)", kn[i], seen[0], a);
         {   /* a thread of the program's own does take it over (recorded: kernel32 thread.c test_thread_actctx) */
             nseen = 0;
             HANDLE t = CreateThread(NULL, 0, c_item, NULL, 0, NULL);
@@ -99,7 +130,17 @@ static void context(void)
         CHECK(one(i) == NULL, "%s: %p, the context of the thread that caused the start (%p)", kn[i], seen[0], a);
         CHECK(ActivateActCtx(b, &k), "%lu", GetLastError());
         CHECK(one(i) != a, "%s: that context while another one is active", kn[i]);
+        if (i != 5) CHECK(seen[0] == b, "%s: %p, not the context active at the call (%p)", kn[i], seen[0], b);
+        if (i < 4) {
+            env.ActivationContext = (void *)(LONG_PTR)-1;
+            CHECK(one(i) == NULL, "%s: %p, the environment says none", kn[i], seen[0]);
+            env.ActivationContext = NULL;
+        }
         CHECK(DeactivateActCtx(0, k), "%lu", GetLastError());
+        if (i == 0 || i == 2 || i == 3) {
+            CHECK(made_and_set(i, a, NULL) == a, "%s: %p, not the context the object was made with (%p)", kn[i], seen[0], a);
+            CHECK(made_and_set(i, NULL, a) == NULL, "%s: %p, a context active only when it was set", kn[i], seen[0]);
+        }
         if (i < 4) {
             env.ActivationContext = b;
             CHECK(one(i) == b, "%s: %p, not the context of its environment (%p)", kn[i], seen[0], b);
@@ -111,6 +152,10 @@ static void context(void)
         }
         leave = a;
         one(i);
+        if (i < 2) {   /* these leave it to the next one (recorded: where.left_active_by_a_callback.*) */
+            put_right = TRUE;
+            CHECK(one(i) == a, "%s: %p, not the context the last callback left active (%p)", kn[i], seen[0], a);
+        }
         CHECK(one(i) == NULL, "%s: %p, the context the last callback left active", kn[i], seen[0]);
         CloseThreadpool(pool);
     }
@@ -201,6 +246,82 @@ static void runs(const char *after)   /* a callback that runs: work, simple, tim
         if (t) CloseThreadpoolTimer(t);
     }
 }
+static void CALLBACK io_cb(PTP_CALLBACK_INSTANCE i, void *c, void *ov, ULONG err, ULONG_PTR n, PTP_IO io) { (void)c; (void)ov; (void)err; (void)n; (void)io; one_call(i); }
+static HMODULE at_cancel;
+static LONG cancels;
+static void CALLBACK cancel_cb(void *o, void *c) { (void)o; (void)c; at_cancel = GetModuleHandleA("pd_race.dll"); cancels++; }
+static void queued_simple(void)   /* recorded: group.FreeLibrary_before_the_close.cancel */
+{
+    race_dll();
+    PTP_CLEANUP_GROUP g = CreateThreadpoolCleanupGroup();
+    SetThreadpoolCallbackLibrary(&env, NULL);
+    PTP_WORK first = CreateThreadpoolWork(work_cb, NULL, &env);
+    SubmitThreadpoolWork(first);
+    ARRIVES(inside);
+    SetThreadpoolCallbackLibrary(&env, raced); SetThreadpoolCallbackCleanupGroup(&env, g, cancel_cb);
+    CHECK(TrySubmitThreadpoolCallback(simple_cb, NULL, &env), "%lu", GetLastError());
+    free_it("a queued simple callback", FALSE);
+    cancels = 0; at_cancel = (HMODULE)1;
+    CloseThreadpoolCleanupGroupMembers(g, TRUE, NULL); CloseThreadpoolCleanupGroup(g);
+    CHECK(cancels == 1 && !at_cancel, "%ld cancel callbacks, the DLL then %p", cancels, (void *)at_cancel);
+    SetEvent(go);
+    WaitForThreadpoolWorkCallbacks(first, FALSE); CloseThreadpoolWork(first);
+    CHECK(calls == 1, "cancelled: %ld calls", calls);
+}
+static void unloaded(int there_at_all)   /* PLX-2: simple and I/O callbacks */
+{
+    char path[MAX_PATH + 40]; BYTE buf[8]; DWORD n = 0; OVERLAPPED ov;
+    race_dll();
+    SetEvent(go);
+    snprintf(path, sizeof path, "%s\\pd_race.dll", dir);
+    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+    PTP_IO io = CreateThreadpoolIo(f, io_cb, NULL, &env);
+    CHECK(io, "CreateThreadpoolIo: %lu", GetLastError());
+    if (!there_at_all) free_it("simple and I/O", FALSE);
+    memset(&ov, 0, sizeof ov); ov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+    StartThreadpoolIo(io);
+    CHECK(ReadFile(f, buf, sizeof buf, NULL, &ov) || GetLastError() == ERROR_IO_PENDING, "ReadFile: %lu", GetLastError());
+    CHECK(GetOverlappedResult(f, &ov, &n, TRUE) && n == sizeof buf, "the read: %lu", n);
+    WaitForThreadpoolIoCallbacks(io, FALSE);
+    CHECK(calls == there_at_all, "I/O, DLL %d: %ld calls", there_at_all, calls);
+    CloseThreadpoolIo(io); CloseHandle(f); CloseHandle(ov.hEvent);
+    calls = 0;
+    PTP_CLEANUP_GROUP g = CreateThreadpoolCleanupGroup();
+    SetThreadpoolCallbackCleanupGroup(&env, g, NULL);
+    CHECK(TrySubmitThreadpoolCallback(simple_cb, NULL, &env), "%lu", GetLastError());
+    CloseThreadpoolCleanupGroupMembers(g, FALSE, NULL); CloseThreadpoolCleanupGroup(g);
+    CHECK(calls == there_at_all, "simple, DLL %d: %ld calls", there_at_all, calls);
+    if (there_at_all) free_it("simple and I/O", FALSE);
+}
+static DWORD WINAPI holds_lock(void *c)
+{
+    LONG (NTAPI *lock)(ULONG, ULONG *, ULONG_PTR *) = (LONG (NTAPI *)(ULONG, ULONG *, ULONG_PTR *))(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "LdrLockLoaderLock");
+    LONG (NTAPI *unlock)(ULONG, ULONG_PTR) = (LONG (NTAPI *)(ULONG, ULONG_PTR))(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "LdrUnlockLoaderLock");
+    ULONG_PTR k; HANDLE *e = c;
+    lock(0, NULL, &k); SetEvent(e[0]); ARRIVES(e[1]); unlock(0, k);
+    return 0;
+}
+static void submitted_behind_the_lock(void)   /* PLX-4: with an import cycle, no reference can be had at the submit */
+{
+    HANDLE e[2] = { CreateEventA(NULL, FALSE, FALSE, NULL), CreateEventA(NULL, FALSE, FALSE, NULL) };
+    race_dll();
+    PTP_WORK w = CreateThreadpoolWork(work_cb, NULL, &env);
+    SetThreadpoolCallbackLibrary(&env, NULL);
+    PTP_WORK first = CreateThreadpoolWork(work_cb, NULL, &env);
+    SubmitThreadpoolWork(first);
+    ARRIVES(inside);
+    HANDLE t = CreateThread(NULL, 0, holds_lock, e, 0, NULL);
+    CHECK(ARRIVES(e[0]), "the loader lock");
+    SubmitThreadpoolWork(w);
+    SetEvent(e[1]); ARRIVES(t); CloseHandle(t);
+    CHECK(FreeLibrary(raced), "%lu", GetLastError());
+    const BOOL went = !there();
+    SetEvent(go);
+    WaitForThreadpoolWorkCallbacks(first, FALSE); WaitForThreadpoolWorkCallbacks(w, FALSE);
+    CHECK(calls == (went ? 1 : 2), "submitted behind the loader lock: %ld calls, the DLL was %s", calls, went ? "gone" : "there");
+    CloseThreadpoolWork(w); CloseThreadpoolWork(first);
+    CloseHandle(e[0]); CloseHandle(e[1]);
+}
 static void events(void)
 {
     go = CreateEventA(NULL, TRUE, FALSE, NULL); inside = CreateEventA(NULL, FALSE, FALSE, NULL); detached = CreateEventA(NULL, TRUE, FALSE, NULL);
@@ -271,9 +392,13 @@ static void library(void)
         WaitForThreadpoolWorkCallbacks(w, FALSE); CloseThreadpoolWork(w);
         CloseThreadpool(pool); pool = old;
     }
+    queued_simple();
+    unloaded(1);
+    unloaded(0);
     HMODULE cyc = LoadLibraryA("unload_cyc_a.dll");   /* DLLs that import each other: from now on references change under the loader lock */
     CHECK(cyc, "%lu", GetLastError());
     runs(" with an import cycle");
+    submitted_behind_the_lock();
     FreeLibrary(cyc);
 }
 static PTP_TIMER timer;
@@ -282,6 +407,20 @@ static void stops_timer(void) { SetThreadpoolTimer(timer, NULL, 0, 0); SetEvent(
 static void waits_work(void) { WaitForThreadpoolWorkCallbacks(work, FALSE); }
 static PTP_WORK late;
 static void submits(void) { late = CreateThreadpoolWork(work_cb, NULL, &env); SubmitThreadpoolWork(late); }
+static void after_the_wait(void)   /* LD3-4: who has waited for the callback gives the last reference back itself; the finalization callback is over */
+{
+    for (int final = 0; final < 2; final++) {
+        race_dll();
+        if (final) env.FinalizationCallback = final_cb;
+        PTP_WORK w = CreateThreadpoolWork(work_cb, NULL, &env);
+        SetEvent(go);
+        SubmitThreadpoolWork(w); WaitForThreadpoolWorkCallbacks(w, FALSE);
+        CHECK(finals == final, "after the wait: %ld finalization callbacks", finals);
+        CloseThreadpoolWork(w);
+        free_it("after the wait", FALSE);
+        CHECK(gone(0) && detach_tid == GetCurrentThreadId(), "after the wait: DETACH in thread %lu", detach_tid);
+    }
+}
 static void detach(void)
 {
     events();
@@ -320,15 +459,7 @@ static void detach(void)
         else { PTP_WORK w = CreateThreadpoolWork(work_cb, NULL, &env); SubmitThreadpoolWork(w); CloseThreadpoolWork(w); }
         CHECK(ARRIVES(ran) && finals == 1 && final_after_detach, "FreeLibraryWhenCallbackReturns, %d: finalization %ld, after DETACH %ld", simple, finals, final_after_detach);
     }
-    {   /* LD3-4: who has waited for the callback gives the last reference back itself */
-        race_dll();
-        PTP_WORK w = CreateThreadpoolWork(work_cb, NULL, &env);
-        SetEvent(go);
-        SubmitThreadpoolWork(w); WaitForThreadpoolWorkCallbacks(w, FALSE);
-        CloseThreadpoolWork(w);
-        free_it("after the wait", FALSE);
-        CHECK(gone(0) && detach_tid == GetCurrentThreadId(), "after the wait: DETACH in thread %lu", detach_tid);
-    }
+    after_the_wait();
     {   /* work that DETACH submits for its own DLL does not run */
         race_dll();
         PTP_WORK w = CreateThreadpoolWork(work_cb, NULL, &env);
@@ -342,6 +473,10 @@ static void detach(void)
         CHECK(calls == 1, "DETACH submits work: %ld calls", calls);
         CloseThreadpoolWork(w); CloseThreadpoolWork(late);
     }
+    HMODULE cyc = LoadLibraryA("unload_cyc_a.dll");
+    CHECK(cyc, "%lu", GetLastError());
+    after_the_wait();   /* PLX-3: with an import cycle */
+    FreeLibrary(cyc);
 }
 
 /* ---- ends ---- */

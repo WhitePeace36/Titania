@@ -874,7 +874,8 @@ static bool handle_ref_unlocked(HMODULE h, int d)
     return true;
 }
 /* The thread pool's references (threadpool.cpp): one more (1) or less (-1) on the DLL h. Never waits for the loader lock: a DllMain that
- * holds it may wait for the pool. 1: done; 0: h is not loaded, or goes; -1: not done, for -1 it may be the last one (FreeLibrary then).
+ * holds it may wait for the pool. 1: done; 0: h is not loaded, or goes; -1: not done, for -1 it may be the last one (FreeLibrary then):
+ * with an import cycle, also when all others are references of modules, which may be the ones m itself keeps loaded.
  * A snapshot under way (refs_unsettled) does not matter: it gives its own reference back later, and that one can be the last. */
 int tt_module_hold(HMODULE h, int d)
 {
@@ -889,11 +890,17 @@ int tt_module_hold(HMODULE h, int d)
         if (m->builtin || m->pinned || m == tt_main_module) return -1;   /* (stays mapped) */
         if (count_unlocked(m, d)) return 1;
     }
-    if (d < 0 || pthread_mutex_trylock(&tt_loader_lock)) return -1;
+    if ((d < 0 && !__atomic_load_n(&import_cycles, __ATOMIC_SEQ_CST)) || pthread_mutex_trylock(&tt_loader_lock)) return -1;
     tt_module *m = find();
-    if (m) { module_ref(m); ldr_sync_refs(m); }
+    int r = m != nullptr;
+    if (m && d < 0) {
+        std::vector<tt_module *> refs;
+        TT_FOR_EACH_MODULE(x) module_refs(x, refs);
+        if (__atomic_load_n(&m->refcount, __ATOMIC_ACQUIRE) - 1 <= std::count(refs.begin(), refs.end(), m)) r = -1;
+    }
+    if (r > 0) { __atomic_fetch_add(&m->refcount, d, __ATOMIC_SEQ_CST); ldr_sync_refs(m); }
     pthread_mutex_unlock(&tt_loader_lock);
-    return m != nullptr;
+    return r;
 }
 /* FreeLibrary / LdrUnloadDll: false for a handle that is no loaded module */
 BOOL tt_free_library(HMODULE h)
