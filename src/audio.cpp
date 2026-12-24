@@ -411,6 +411,7 @@ struct Backend {
     std::vector<Device *> devs[2];                       /* never freed: interfaces keep pointers */
     Device *def[2];
     Device *told[2];                                     /* the default the program knows of (OnDefaultDeviceChanged) */
+    alignas(8) uint64_t no_def_since[2];                 /* atomic: when the last device went (100 ns), 0: there is a default */
     /* Raw AudioComBox* entries so process exit never runs COM Release() from a global destructor. */
     std::vector<std::pair<Device *, AudioComBox<IAudioEndpointVolumeCallback> *>> vol_cbs;
     std::vector<IMMNotificationClient *> dev_cbs;
@@ -491,6 +492,7 @@ void post_device_event(int kind, const std::string &id, DWORD state, int flow)
 void post_volume_event(Device *d, const GUID &ctx);
 void wake_pinned_clients(Device *removed);
 void rebind_default_clients(int flow, Device *new_def);
+void lose_default_clients(int flow);
 
 /* applies a report ignored during an own request's window once the window has closed (vlock held) */
 bool reconcile_locked(Device *d)
@@ -511,6 +513,8 @@ void pick_defaults_locked()
         for (Device *d : be.devs[f]) if (__atomic_load_n(&d->state, __ATOMIC_RELAXED) == DEVICE_STATE_ACTIVE && d->name == be.default_name[f]) def = d;
         if (!def) for (Device *d : be.devs[f]) if (__atomic_load_n(&d->state, __ATOMIC_RELAXED) == DEVICE_STATE_ACTIVE) { def = d; break; }
         be.def[f] = def;
+        if (def) __atomic_store_n(&be.no_def_since[f], 0, __ATOMIC_RELEASE);
+        else if (!be.no_def_since[f]) __atomic_store_n(&be.no_def_since[f], now_100ns(), __ATOMIC_RELEASE);
     }
 }
 /* be.lock held, after pick_defaults_locked: is the default to be told now? */
@@ -646,6 +650,7 @@ void be_device_removed(int flow, uint32_t index)
     if (removed_dev) {
         wake_pinned_clients(removed_dev);
         if (new_def) rebind_default_clients(flow, new_def);
+        else if (flow == eCapture) lose_default_clients(flow);   /* (render: AudioClient::gone) */
     }
     if (!id.empty()) post_device_event(1, id, DEVICE_STATE_NOTPRESENT, flow);
     if (tell) post_device_event(2, def_id, 0, flow);
@@ -1798,7 +1803,7 @@ private:
         tt::ScopedLock l(lock_);
         if (initialized_) return fail(AUDCLNT_E_ALREADY_INITIALIZED, "already initialized");
         Device *d = device();
-        if (__atomic_load_n(&d->state, __ATOMIC_ACQUIRE) != DEVICE_STATE_ACTIVE) return fail(AUDCLNT_E_DEVICE_INVALIDATED, "device inactive");
+        if (gone() || __atomic_load_n(&d->state, __ATOMIC_ACQUIRE) != DEVICE_STATE_ACTIVE) return fail(AUDCLNT_E_DEVICE_INVALIDATED, "device inactive");
         if (be.impl && !d->name.empty() && be.impl->is_disconnected()) return fail(AUDCLNT_E_DEVICE_INVALIDATED, "backend disconnected");
         loopback_ = flags & AUDCLNT_STREAMFLAGS_LOOPBACK;
         if (loopback_ && (d->flow != eRender || mode != AUDCLNT_SHAREMODE_SHARED)) return fail(AUDCLNT_E_WRONG_ENDPOINT_TYPE, "bad loopback");
@@ -2609,8 +2614,13 @@ private:
             __atomic_store_n(&invalidated_, true, __ATOMIC_RELEASE);
             return true;
         }
-        Device *d = device();
-        if (follow_default_ || __atomic_load_n(&d->state, __ATOMIC_ACQUIRE) == DEVICE_STATE_ACTIVE) return false;
+        if (follow_default_) {
+            /* no sink is left: lost, as documented (AUDCLNT_E_DEVICE_INVALIDATED, "Recovering from an Invalid-Device Error").
+             * Not at once: a Bluetooth headset that changes its profile is away for a second or two, and the server moves the
+             * stream back by itself. A microphone's streams end in be_device_removed: their event comes only with data */
+            uint64_t since = flow_ == eRender ? __atomic_load_n(&be.no_def_since[eRender], __ATOMIC_ACQUIRE) : 0;
+            if (!since || now_100ns() - since < 30000000) return false;
+        } else if (__atomic_load_n(&device()->state, __ATOMIC_ACQUIRE) == DEVICE_STATE_ACTIVE) return false;
         __atomic_store_n(&invalidated_, true, __ATOMIC_RELEASE);
         return true;
     }
@@ -3324,6 +3334,15 @@ void wake_pinned_clients(Device *removed)
     tt::ScopedLock cl(g_clients_lock);
     for (AudioClient *c : g_clients)
         if (!c->follow_default() && c->device() == removed)
+            c->wake_for_invalidation();
+}
+
+/* no device of this direction is left */
+void lose_default_clients(int flow)
+{
+    tt::ScopedLock cl(g_clients_lock);
+    for (AudioClient *c : g_clients)
+        if (c->follow_default() && c->flow() == flow)
             c->wake_for_invalidation();
 }
 
