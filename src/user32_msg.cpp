@@ -1602,9 +1602,16 @@ static WINAPI DWORD tt_MsgWaitForMultipleObjectsEx(DWORD n, const HANDLE *hs, DW
         } else
             r = tt_wait_ex(n, hs, all, wait, alertable, msgwait_ready);
         if (r == WAIT_OBJECT_0 + n) {
-            if (msgq_n(q, QS_INTERNAL_) > 0 && (queue_wake_bits(q) & QS_INTERNAL_))
+            bool ready = false;
+            if (msgq_n(q, QS_INTERNAL_) > 0 && (queue_wake_bits(q) & QS_INTERNAL_)) {
+                /* a procedure called in there may look at the queue: what came before or meanwhile is then no longer new (bug: slept on) */
+                auto queued = [q] { return msgq_used(q) - msgq_n(q, QS_INTERNAL_) + q->quit; };
+                ready = msgwait_ready_ex(false);
+                int before = queued();
                 drain_internal(q);
-            if (!msgwait_ready_ex(false)) continue;   /* only Titania's own */
+                ready = ready || (queued() > before && (queue_wake_bits(q) & mw_mask));
+            }
+            if (!ready && !msgwait_ready_ex(false)) continue;   /* only Titania's own */
         }
         if (r == WAIT_TIMEOUT && timer_cut) continue;
         break;
