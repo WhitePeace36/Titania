@@ -2564,9 +2564,16 @@ void tt_awe_on_virtual_free(void *base, size_t size, uint64_t gen)
     }
 }
 
+/* x86 has four arguments (its stub: ret 16). Which one x64 has besides is not proven: the last one is left out */
 static WINAPI NTSTATUS tt_NtCreatePartition(HANDLE parent_h, HANDLE *out_handle, DWORD desired_access,
+#if TT_64
                                             const OA *oa, ULONG preferred_node)
 {
+#else
+                                            const OA *oa)
+{
+    ULONG preferred_node = 0;
+#endif
     NTSTATUS pst = ST_ACCESS_VIOLATION;
     if (!tt_probe_write_range(out_handle, sizeof(HANDLE), &pst)) return pst;
     probed_oa poa;

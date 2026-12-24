@@ -76,7 +76,13 @@ static void test_win32u(void)
     typedef BOOL (WINAPI *b0_t)(void);
     typedef DWORD (WINAPI *d0_t)(void);
     typedef BOOL (WINAPI *inj_t)(const void *, ULONG);
+#ifdef _WIN64
     typedef BOOL (WINAPI *cvt_t)(HWND, BOOL);
+#define CVT(h) cvt(h, TRUE)
+#else   /* x86: 4 bytes (tests/conformance/windows-26100-i386-pops.tsv) */
+    typedef BOOL (WINAPI *cvt_t)(HWND);
+#define CVT(h) cvt(h)
+#endif
     typedef BOOL (WINAPI *isi_t)(HWND, BOOL *);
     b0_t can = (b0_t)GetProcAddress(w, "NtUserCanCurrentThreadChangeForeground");
     d0_t kit = (d0_t)GetProcAddress(w, "NtUserGetKeyboardInputThreadId");
@@ -111,7 +117,7 @@ static void test_win32u(void)
     if (h) {
         BOOL is = TRUE;
         CHECK(isi(h, &is) && !is);
-        CHECK(cvt(h, TRUE));
+        CHECK(CVT(h));
         CHECK(isi(h, &is) && is);
 #ifdef _WIN64
         cvt_t raw = (cvt_t)raw_stub(num[3]);   /* NtUserConvertToInterceptWindow */
@@ -121,7 +127,7 @@ static void test_win32u(void)
         CHECKX(rawk(), fg ? GetWindowThreadProcessId(fg, NULL) : 0);
 #endif
         SetLastError(0xdeadbeef);
-        CHECK(!cvt((HWND)(ULONG_PTR)0xDEAD0, TRUE) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+        CHECK(!CVT((HWND)(ULONG_PTR)0xDEAD0) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
         DestroyWindow(h);
     }
 }

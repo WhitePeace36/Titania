@@ -11251,7 +11251,7 @@ src/hbroker.cpp                 ^test_window_geom_1440\b
 tests/test_window_geom_1440.c   ^test_window_geom_1440\b
 src/user32_geom.cpp             ^test_dinput_replug_1440 force\b
 
-# how many bytes the x86 exports take off the stack (SBY-1)
+# how many bytes the x86 exports take off the stack (SBY-1, 2)
 src/util/stdcall_takes.h        ^test_stack_bytes_1440\b
 src/win32u_table.inc            ^test_stack_bytes_1440\b
 src/win32u_ext.cpp              ^test_stack_bytes_1440\b

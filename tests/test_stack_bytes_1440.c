@@ -1,4 +1,4 @@
-/* how many bytes an x86 export takes off the stack (SBY-1): as many as on Windows 11 (10.0.26100), as read from the code
+/* how many bytes an x86 export takes off the stack (SBY-1, 2): as many as on Windows 11 (10.0.26100), as read from the code
  * of Windows' DLLs (tests/conformance/windows-26100-i386-pops.tsv). A wrong number moves the caller's stack pointer.
  * x64 has no such number: there every one of these functions is called and must answer as before. */
 #include <windows.h>
@@ -12,6 +12,22 @@ static int fails, calls;
 struct row { const char *dll, *name; int bytes; };
 static const struct row not_implemented[] = {
 #include "stack_bytes_table.h"
+};
+/* these do something, or refuse zeros */
+static const struct row implemented[] = {
+    { "win32u", "NtDCompositionCreateBufferCollection", 20 }, { "win32u", "NtGdiOpenDCW", 36 },
+    { "win32u", "NtUserChangeDisplaySettings", 16 }, { "win32u", "NtUserConvertToInterceptWindow", 4 },
+    { "win32u", "NtUserCreateWindowStation", 32 }, { "win32u", "NtUserCreateWindowStationEx", 36 },
+    { "win32u", "NtUserDrawIconEx", 44 }, { "win32u", "NtUserGetCursorPos", 8 },
+    { "win32u", "NtUserGetDisplayConfigBufferSizes", 8 }, { "win32u", "NtUserGetLatestInputMessageData", 4 },
+    { "win32u", "NtUserGetPointerIdForPromotion", 0 }, { "win32u", "NtUserGrantJobUIRestrictionException", 12 },
+    { "win32u", "NtUserMapVirtualKeyEx", 16 }, { "win32u", "NtUserNotifyIMEStatus", 12 },
+    { "win32u", "NtUserPeekMessage", 24 }, { "win32u", "NtUserPromotePrimaryPointerToDrag", 0 },
+    { "win32u", "NtUserQueryDisplayConfig", 20 }, { "win32u", "NtUserReleaseDC", 4 },
+    { "win32u", "NtUserSetAdditionalPowerThrottlingProcess", 12 }, { "win32u", "NtUserSetProcessWin32Capabilities", 8 },
+    { "win32u", "NtUserSetSysColors", 16 }, { "win32u", "NtUserSwitchDesktop", 12 }, { "win32u", "NtUserVkKeyScanEx", 12 },
+    { "ntdll", "NtCreateCpuPartition", 20 }, { "ntdll", "ZwCreateCpuPartition", 20 },
+    { "ntdll", "NtCreatePartition", 16 }, { "ntdll", "ZwCreatePartition", 16 },
 };
 
 #ifdef _WIN64
@@ -63,6 +79,19 @@ int main(void)
     setvbuf(stdout, NULL, _IONBF, 0);
     run(not_implemented, sizeof not_implemented / sizeof *not_implemented, TRUE);
     CHECK(calls > 1000, "only %d functions called", calls);
+    run(implemented, sizeof implemented / sizeof *implemented, FALSE);
+#ifndef _WIN64
+    /* what is left of the arguments still does its work */
+    HMODULE w = GetModuleHandleA("win32u.dll");
+    INT (WINAPI *release)(HDC) = (void *)GetProcAddress(w, "NtUserReleaseDC");
+    HDC dc = GetDC(NULL);
+    CHECK(dc && release(dc) == 1, "NtUserReleaseDC");
+    CHECK(release(dc) == 0, "NtUserReleaseDC, released before");
+    LONG (WINAPI *sizes)(UINT32, UINT32 *) = (void *)GetProcAddress(w, "NtUserGetDisplayConfigBufferSizes");
+    UINT32 np = 77, want = 78, nm = 0;
+    LONG st = GetDisplayConfigBufferSizes(2 /* QDC_ONLY_ACTIVE_PATHS */, &want, &nm);
+    CHECK(sizes(2, &np) == st && np == want, "NtUserGetDisplayConfigBufferSizes: %u paths, not %u", np, want);
+#endif
     if (!fails) printf("TEST_STACK_BYTES_1440 OK\n");
     return fails != 0;
 }

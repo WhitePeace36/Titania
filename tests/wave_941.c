@@ -74,7 +74,12 @@ int main(void)
         (void *)GetProcAddress(nt, "NtCreateWaitCompletionPacket");
     NTSTATUS (WINAPI *pNtCreatePort)(HANDLE *, OA *, ULONG, ULONG, ULONG) =
         (void *)GetProcAddress(nt, "NtCreatePort");
-    NTSTATUS (WINAPI *pNtCreatePartition)(HANDLE, HANDLE *, ACCESS_MASK, OA *, ULONG) =
+#ifdef _WIN64
+#define PART_NODE(...) , __VA_ARGS__
+#else   /* x86 has four arguments (tests/conformance/windows-26100-i386-pops.tsv) */
+#define PART_NODE(...)
+#endif
+    NTSTATUS (WINAPI *pNtCreatePartition)(HANDLE, HANDLE *, ACCESS_MASK, OA * PART_NODE(ULONG)) =
         (void *)GetProcAddress(nt, "NtCreatePartition");
     NTSTATUS (WINAPI *pNtOpenPartition)(HANDLE *, ACCESS_MASK, OA *) =
         (void *)GetProcAddress(nt, "NtOpenPartition");
@@ -245,7 +250,7 @@ int main(void)
             HANDLE hpt1 = NULL, hpt2 = NULL;
             init_us(&us, L"Wave941Part");
             init_oa(&oa, hBno, &us, OBJ_CASE_INSENSITIVE);
-            st = pNtCreatePartition(NULL, &hpt1, MAXIMUM_ALLOWED, &oa, 0xFFFFFFFFu);
+            st = pNtCreatePartition(NULL, &hpt1, MAXIMUM_ALLOWED, &oa PART_NODE(0xFFFFFFFFu));
             CHECK(st == ST_OK && hpt1 != NULL, "NtCreatePartition(\\BaseNamedObjects, Wave941Part) = 0x%08lx", (unsigned long)st);
             init_us(&us, L"\\BaseNamedObjects\\Wave941Part");
             init_oa(&oa, NULL, &us, OBJ_CASE_INSENSITIVE);
