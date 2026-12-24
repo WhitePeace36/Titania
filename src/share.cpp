@@ -526,11 +526,14 @@ DWORD tt_share_open(tt_object *o, DWORD access, DWORD share, bool delete_on_clos
 }
 /* would an open of the file (dev/ino) with these rights and share mode succeed now? 0 or the error
  * tt_share_open would give, without opening anything: for readers that would open and close at once
- * (GetPrivateProfileString). A file no Titania process has open: one question. */
+ * (GetPrivateProfileString). A file no Titania process has open: one question, and no entry that others would wait for. */
 DWORD tt_share_check(dev_t dev, ino_t ino, DWORD access, DWORD share)
 {
     uint8_t acc = acc_bits(access), deny = acc ? (uint8_t)(~share & 7) : 0;
-    entry *e = enter(dev, ino);
+    entry *e = lookup_entry(dev, ino);
+    if (e) entry_unref(e);
+    else if (const int fd = lock_file(dev, ino); fd < 0 || !others_range(fd, lock_place(ino) + B_OPEN, 1)) return 0;
+    e = enter(dev, ino);
     if (!e) return 0;
     DWORD err = !e->cnt[B_OPEN] && !others(e, bit(B_OPEN)) ? 0
               : pending(e) ? ERROR_ACCESS_DENIED : acc && conflict(e, acc, deny) ? ERROR_SHARING_VIOLATION_ : 0;
