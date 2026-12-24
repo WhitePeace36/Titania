@@ -187,7 +187,7 @@ static_assert(offsetof(nt_heap_hdr, FrontEndHeapType) == (TT_64 ? 0x1A2 : 0xEA),
 /* A segment. In the runtime's memory but for the heap's first (seg0, in the heap's header): blocks of the program lie on every page
  * of a segment, and it may write-protect them (bug: the next segment's link was written there under the heap's lock: the process
  * ended) */
-struct xseg { xseg *next, *prev; uint8_t *base; size_t size, reserved; unsigned hdr_off, gen; };   /* gen: its heap's number (xh_keep) */
+struct xseg { xseg *next, *prev, *next_roomy; uint8_t *base; size_t size, reserved; unsigned hdr_off, gen; };   /* gen: its heap's number (xh_keep) */
 struct xvblk { xheap *heap; size_t csize, n, magic; };   /* a big block's own segment starts with one */
 #ifdef __x86_64__
 /* Compact 8-byte x64 xchunk header [meta] at 8 mod 16 (user ptr p = c + 8 is 16B-aligned),
@@ -223,7 +223,6 @@ struct xheap {
     pthread_t owner; unsigned locks;   /* HeapLock: the holder and its count */
     pthread_mutex_t inner;             /* while a thread holds the heap by HeapLock: its calls and the ones that pass it (heap_noser) */
     xheap *next_heap, *prev_heap;      /* every private heap, oldest first (GetProcessHeaps), under heaps_lock */
-    xseg *spare;
     xseg *walk_seg;                    /* cached segment for O(1) HeapWalk stepping (cleared on xseg add/unlink) */
     BYTE walk_seg_idx;
     lfh_state *lfh;                    /* non-NULL on the process heap: Windows LFH segregated small-size-class slabs */
@@ -245,6 +244,8 @@ struct xheap {
     xchunk *given;                     /* chunks thread caches gave back: a chain pushed without the lock, taken in under it */
     xseg_at *segs;                     /* the extra segments by address, in the runtime's memory */
     unsigned nsegs, segs_cap;
+    xseg *spare;
+    xseg *roomy;                       /* the segments with pages that are only reserved, by next_roomy, oldest first; no big block's */
     size_t none_size;                  /* no chunk in bin none_bin is that large (0: not known of any) */
     unsigned none_bin;
     uint64_t map[XMAPW];
@@ -671,12 +672,17 @@ static xchunk *xh_format(xheap *h, xseg *s, size_t hdr, size_t area)
     return c;
 }
 static inline DWORD xh_prot(DWORD flags) { return flags & HEAP_CREATE_ENABLE_EXECUTE_ ? 0x40 /* PAGE_EXECUTE_READWRITE */ : 0x04 /* PAGE_READWRITE */; }
+static void xh_not_roomy(xheap *h, const xseg *s)
+{
+    for (xseg **at = &h->roomy; *at; at = &(*at)->next_roomy) if (*at == s) { *at = s->next_roomy; return; }
+}
 /* Extend committed pages of an existing lazily-committed private segment (lock held via *held). */
 static xchunk *xh_grow_commit(xheap *h, size_t need, xh_held &held)
 {
     if (h->fixed || h->is_process || need > (size_t)-1 / 2) return NULL;
-    for (xseg *s = &h->seg0; s; s = s->next) {
-        if (s->size >= s->reserved || xh_seg_is_vblk(s, h)) continue;   /* (bug: blocks came to lie behind a big one, and lost their memory when that was made smaller) */
+    /* (no big block's segment: blocks came to lie behind one, and lost their memory when that was made smaller. Bug: it walked the
+     * list of all segments, big ones too) */
+    for (xseg *s = h->roomy; s; s = s->next_roomy) {
         xchunk *old_fence = xh_fence(s, h);
         xchunk *tail = NULL;
         size_t tail_sz = 0;
@@ -732,6 +738,7 @@ static xchunk *xh_grow_commit(xheap *h, size_t need, xh_held &held)
         }
         bool merged = tail && xh_unlink(h, tail);
         s->size += delta;
+        if (s->size >= s->reserved) xh_not_roomy(h, s);
         if (s == &h->seg0)
             h->hdr.NumberOfUnCommittedPages = (ULONG)((s->reserved > s->size ? s->reserved - s->size : 0) / 0x1000u);
         xchunk *c;
@@ -808,6 +815,7 @@ static xchunk *xh_link_seg(xheap *h, xseg *s)
     memmove(h->segs + at + 1, h->segs + at, (h->nsegs++ - at) * sizeof *h->segs);
     h->segs[at] = { (uintptr_t)xh_seg_base(s, h), s };
     h->walk_seg = NULL;
+    if (s->size < s->reserved && !xh_seg_is_vblk(s, h)) { xseg **at = &h->roomy; while (*at) at = &(*at)->next_roomy; *at = s; s->next_roomy = NULL; }
     return xh_format(h, s, s->hdr_off, s->size - s->hdr_off - XFENCE);
 }
 /* the heap grows for a chunk of `need` bytes; its lock is let go meanwhile */
@@ -1171,6 +1179,7 @@ static void xh_release(xheap *h, xchunk *c)
     if (s == &h->seg0) s = NULL;   /* the heap's own segment stays */
     if (s && (h->spare || s->reserved > h->keep || (s->hdr_off && s->hdr_off != XSEG))) {
         h->walk_seg = NULL;
+        xh_not_roomy(h, s);
         s->prev->next = s->next;
         (s->next ? s->next : &h->seg0)->prev = s->prev;
         unsigned at = xh_segs_upto(h, (uintptr_t)xh_seg_base(s, h));   /* (the one behind it) */
@@ -2635,6 +2644,7 @@ static xheap *xheap_create_internal(DWORD flags, SIZE_T initial, SIZE_T maximum,
     h->commit_routine = commit_fn;
     h->seg0.size = XHEAP_HDR + area + XFENCE;   /* (a fixed heap's segment may be mapped a little longer) */
     h->seg0.reserved = (h->fixed || is_process) ? h->seg0.size : sz;
+    if (h->seg0.size < h->seg0.reserved) h->roomy = &h->seg0;
     h->keep = sz < XSEG_MIN ? XSEG_MIN : sz;   /* retain up to at least 1 MiB as the spare segment */
     h->next_grow = XSEG_MIN;
     if (is_process) {
