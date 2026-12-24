@@ -2805,9 +2805,12 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
         return DXGI_ERROR_WAS_STILL_DRAWING_;
     }
     const bool empty = !cw || !ch;   /* minimized: nothing to present, but the window's swapchain stays for the restore */
+    /* Only PREMULTIPLIED D3D12 swapchains may blend on Wayland (CopyTextureRegion cannot force alpha=1 for IGNORE,
+     * so punching holes on IGNORE would corrupt alpha=0 pixels into transparent; keep IGNORE opaque). */
+    const bool want_blend = sd.alpha == 1 /* PREMULTIPLIED */;
     std::vector<RECT> holes;
-    if (h && !empty && !topmost) child_holes(h, cw, ch, holes);
-    const bool want_blend = sd.alpha == 1 /* PREMULTIPLIED */ || !holes.empty();
+    if (h && !empty && !topmost && want_blend) child_holes(h, cw, ch, holes);
+    bool keep_child = false;
     if (win && (cur_hwnd != h || wfmt != sd.format || cur_blend != want_blend)) {   /* (shown elsewhere, or nowhere, or format/alpha changed) */
         d12_wait(d, cur_fv);
         void *old_win = NULL;
@@ -2815,6 +2818,7 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
             Lock l;
             if (d->win == win) { old_win = d->win; d->win = NULL; d->hwnd = NULL; }
         }
+        if (h && cur_hwnd == h && !empty) { tt_vk_keep_child(h); keep_child = true; }
         rel(old_win);
         rel_chain(win);
         win = NULL; cur_hwnd = NULL;
@@ -2825,6 +2829,7 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
         tt_vk_blend_next(want_blend ? h : NULL);
         HRESULT hr = vf<HRESULT (WINAPI *)(void *, void *, HWND, const SwapDesc1 *, const void *, void *, void **)>(sc->factory, FAC_CreateSwapChainForHwnd)(sc->factory, d->queue, h, &wd, NULL, NULL, &nw);
         tt_vk_blend_next(NULL);
+        if (keep_child) { tt_vk_keep_child(NULL); keep_child = false; }
         if (hr < 0 || !nw) {
             if (!d->warned) { d->warned = true; TT_TRACE("dcomp: no D3D12 swapchain on window %p: %#x\n", h, (unsigned)hr); }
             h = NULL;
