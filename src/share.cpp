@@ -646,7 +646,15 @@ tt_share *tt_share_map(dev_t dev, ino_t ino)
     leave(e);
     return (tt_share *)e;
 }
-tt_share *tt_share_map(tt_share *s) { return tt_share_map(((entry *)s)->dev, ((entry *)s)->ino); }
+tt_share *tt_share_map(tt_share *s)   /* (the caller's keeps the entry and the byte) */
+{
+    entry *e = (entry *)s;
+    entry_lock(e);
+    e->maps++;
+    entry_ref(e);
+    entry_unlock(e);
+    return s;
+}
 void tt_share_unmap(tt_share *s)
 {
     entry *e = (entry *)s;

@@ -446,7 +446,7 @@ static HANDLE alloc_handle_sa_access(tt_object *o, const void *sa, DWORD access)
     if (h && tt_sa_inherit(sa)) tt_handle_set_flags(h, 1, 1);
     return h;
 }
-static void file_map_track(tt_object *o, int fd, DWORD prot, const struct stat *known = nullptr);   /* known: the stat of fd */
+static void file_map_track(tt_object *o, int fd, DWORD prot, const struct stat *known = nullptr, tt_share **early = nullptr);   /* known: the stat of fd; early: its mark, taken over */
 /* the caller's handle is counted (util/named_object.h) */
 static tt_object *section_object(const tt_named_sec &s, DWORD prot, char *name, const void *sa = nullptr, bool track_file = false)
 {
@@ -484,13 +484,13 @@ static std::unordered_map<tt_object *, fm_file> file_map_by_obj;
 static uint32_t file_map_count = 0;
 
 static bool data_file(DWORD prot) { return (prot & 0x1800000u) == 0x800000u; }   /* SEC_FILE, not SEC_IMAGE */
-static void file_map_track(tt_object *o, int fd, DWORD prot, const struct stat *known)
+static void file_map_track(tt_object *o, int fd, DWORD prot, const struct stat *known, tt_share **early)
 {
     struct stat st;
     if (known) st = *known;
     if (!o || fd < 0 || (!known && fstat(fd, &st)) || !S_ISREG(st.st_mode)) return;
     fm_dev_ino key{ st.st_dev, st.st_ino };
-    tt_map_hold mark(data_file(prot) ? tt_share_map(st.st_dev, st.st_ino) : nullptr);
+    tt_map_hold mark(!data_file(prot) ? nullptr : early ? std::exchange(*early, nullptr) : tt_share_map(st.st_dev, st.st_ino));
     tt::ScopedWrLock l(file_map_lock);
     if (file_map_by_obj.count(o)) return;
     file_map_by_ino[key].push_back({ o, st.st_dev, st.st_ino, prot });
@@ -786,7 +786,7 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
     tt_object *o = tt_object_new(TT_OBJ_MAPPING);
     if (!o) { close(fd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     o->u.mapping.fd = fd; o->u.mapping.size = size; o->u.mapping.prot = prot;
-    if (file != INVALID_HANDLE_VALUE) file_map_track(o, fd, prot, &st);
+    if (file != INVALID_HANDLE_VALUE) file_map_track(o, fd, prot, &st, &early.s);
     /* a SEC_RESERVE section's commit state lives as long as the object (kernel32_vm.cpp; no memory for it: views
      * come out committed, as before) */
     if (prot & S_RESERVE) o->u.mapping.rsec = tt_memory_section_new(size);

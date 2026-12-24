@@ -4,7 +4,7 @@
 #include <sys/stat.h>
 typedef struct tt_share tt_share;
 tt_share *tt_share_map(dev_t dev, ino_t ino);   /* one more; waits for a cut that runs, so read the size after it. NULL: no lock file, not counted */
-tt_share *tt_share_map(tt_share *s);            /* one more of the same file */
+tt_share *tt_share_map(tt_share *s);            /* one more of the same file, while the caller has s */
 void tt_share_unmap(tt_share *s);
 /* the regular file of fd (st: its stat, any size) becomes shorter: 0 or the Win32 error, 1224 when a section or view is there. size < 0: only asks */
 DWORD tt_share_cut(int fd, const struct stat &st, off_t size);
