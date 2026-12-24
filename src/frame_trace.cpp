@@ -2,7 +2,7 @@
  * Frame times: why a game stutters, from its log (TITANIA_DEBUG, or TITANIA_FRAME_TRACE=1 for these lines alone).
  *
  * One line for each hitch (a frame, from one present's return to the next one's, of at least 2.5 times the usual
- * length) with where its time went, and one summary and one usual frame's line per swapchain every 10 s. Everything a program presents passes
+ * length, or 100 ms) with where its time went, and one summary and one usual frame's line per swapchain every 10 s. Everything a program presents passes
  * here: Vulkan's thunks (DXVK, VKD3D-Proton, native games, windows of other processes) and eglSwapBuffers.
  * The timed functions replace the plain ones when they are looked up; without tracing this file does nothing.
  */
@@ -61,7 +61,8 @@ namespace {
 constexpr uint64_t MS = 1000000, PERIOD = 10000 * MS;
 constexpr uint64_t HITCH_MIN = 10 * MS;   /* a shorter frame is no hitch, however short the usual one (a menu at 1000 fps) */
 constexpr unsigned USUAL = 32, WARM_UP = 16;   /* the usual length: the median of the last USUAL frames, once there are WARM_UP */
-constexpr unsigned LINES = 10;   /* hitch lines per swapchain and period; one of 100 ms or longer than all before it is always written, the rest are counted */
+constexpr uint64_t ALWAYS = 100 * MS;   /* a frame of this length is a hitch, however long the usual one */
+constexpr unsigned LINES = 10, MOST_LINES = 100;   /* hitch lines per swapchain and period; one of ALWAYS or longer than all before it is written up to MOST_LINES, the rest are counted */
 constexpr unsigned CHAINS = 16, STEPS = 1000;
 constexpr uint64_t LATE_MIN = 5 * MS, LONG_WAIT = 5 * MS;
 constexpr unsigned THREADS = 512, SLOTS = 1024;
@@ -85,7 +86,7 @@ struct chain {
     bool line_usual;   /* it was no hitch */
     /* the current period */
     uint64_t start, longest, hitch_ns, hitch_longest;
-    uint32_t n, hitches, changes, tenths[STEPS];   /* frames by length in 0.1 ms, the last step: all longer ones */
+    uint32_t n, hitches, lines, changes, tenths[STEPS];   /* frames by length in 0.1 ms, the last step: all longer ones */
     spent hitch[TT_FRAME_CAUSES];
     uint32_t calls[TT_CALLS];   /* the counters at its start */
 };
@@ -209,7 +210,7 @@ void put_summary(char *out, size_t size, chain &c, uint64_t t)
     put_calls(out + n, size - (size_t)n, c.calls);
     c.start = t;
     c.longest = c.hitch_ns = c.hitch_longest = 0;
-    c.n = c.hitches = c.changes = 0;
+    c.n = c.hitches = c.lines = c.changes = 0;
     memset(c.tenths, 0, sizeof c.tenths);
     memset(c.hitch, 0, sizeof c.hitch);
 }
@@ -282,6 +283,17 @@ int open_samples(uint32_t id, bool off)   /* id 0: this thread */
     a.disabled = off;
     return (int)syscall(SYS_perf_event_open, &a, id, -1, -1, PERF_FLAG_FD_CLOEXEC);
 }
+__attribute__((format(printf, 4, 5))) void append(char *out, size_t size, size_t &n, const char *format, ...)
+{
+    va_list v;
+    va_start(v, format);
+    if (n < size) n += (size_t)vsnprintf(out + n, size - n, format, v);
+    va_end(v);
+}
+/* Where a thread is asleep, looked at as often as sample_busy runs: a wait shorter than LONG_WAIT, or one that Titania does not know, is
+ * not in `waits`. call_at: the innermost return address into the program or its DLLs on its stack (0: none), and where that lies there */
+struct nap { uintptr_t slot, call_at; int nr; uint32_t n; char in[40]; };
+struct napping { uint32_t tid, looks, asleep; nap at[3]; } naps[24];   /* late_mu; the watcher alone writes them. tid 0: free */
 void forget_samples(void)
 {
     for (sampled &s : samples) {
@@ -293,6 +305,95 @@ void forget_samples(void)
     }
     tt::ScopedLock l(late_mu);
     no_samples = 0;
+    memset(naps, 0, sizeof naps);
+}
+/* what the kernel says about a thread; false: it runs */
+struct kernel_place { char in[64]; int nr; uintptr_t sp, pc; };   /* in: the kernel's function, "0": it does not sleep */
+bool kernel_place_of(uint32_t id, kernel_place &k)
+{
+    char path[64], regs[256];
+    auto get = [&](const char *what, char *out, int size) {
+        snprintf(path, sizeof path, "/proc/self/task/%u/%s", id, what);
+        out[0] = 0;
+        if (FILE *f = fopen(path, "re")) { if (!fgets(out, size, f)) out[0] = 0; fclose(f); }
+        out[strcspn(out, "\n")] = 0;
+    };
+    get("wchan", k.in, sizeof k.in);
+    get("syscall", regs, sizeof regs);   /* "202 0x.. (6 arguments) sp pc", "-1 sp pc" (a page fault) or "running" */
+    char *pc = strrchr(regs, ' ');
+    if (!pc) return false;
+    *pc = 0;
+    const char *sp = strrchr(regs, ' ');
+    k.nr = atoi(regs);
+    k.sp = sp ? (uintptr_t)strtoull(sp, NULL, 16) : 0;
+    k.pc = (uintptr_t)strtoull(pc + 1, NULL, 16);
+    return true;
+}
+bool is_return_address(uintptr_t a) { uint8_t b[7]; return tt_seh_safe_read(a - 7, b, 7) && tt::call_before(b + 7); }
+/* the watcher: the threads that have used CPU time since the last look (`ran`), the busiest first, from then on until the frame is over */
+void look_at_naps(const used *ran, unsigned n)
+{
+    static uintptr_t stack[1024];
+    for (napping &s : naps) {
+        uint32_t id = s.tid;
+        if (!id) {
+            const used *top = nullptr;
+            for (const used *u = ran; u < ran + n; u++)
+                if (u->ns && (!top || u->ns > top->ns) && u->tid != tid() &&
+                    std::none_of(std::begin(naps), std::end(naps), [u](const napping &x) { return x.tid == u->tid; })) top = u;
+            if (!top) break;
+            id = top->tid;
+        }
+        kernel_place k;
+        nap found = {}, *same = nullptr;
+        const bool asleep = kernel_place_of(id, k) && strcmp(k.in, "0");
+        if (asleep) {
+            k.in[sizeof found.in - 1] = 0;
+            for (nap &x : s.at) {   /* (the walk is needed once for a place) */
+                uintptr_t now_there = 0;
+                if (x.n && x.nr == k.nr && !strcmp(x.in, k.in) && (x.call_at ? x.slot >= k.sp && tt_seh_safe_read(x.slot, &now_there, sizeof now_there) && now_there == x.call_at : x.slot == k.sp)) { same = &x; break; }
+            }
+            if (!same) {
+                found.slot = k.sp; found.nr = k.nr; strcpy(found.in, k.in);
+                size_t have = 0;   /* (a page at a time: the stack may end before) */
+                for (size_t part; have < sizeof stack; have += part) {
+                    part = std::min(sizeof stack - have, PAGE - (k.sp + have) % PAGE);
+                    if (!tt_seh_safe_read(k.sp + have, (char *)stack + have, part)) break;
+                }
+                const size_t words = have / sizeof *stack;
+                for (size_t i = 0; i < words; i++) {
+                    if (stack[i] < 0x10000 || tt_code_is_titania((void *)stack[i])) continue;
+                    if (const tt::module_loc m = tt::locate_module_by_addr((void *)stack[i]); !m.found || m.builtin || !is_return_address(stack[i])) continue;
+                    found.call_at = stack[i]; found.slot = k.sp + i * sizeof *stack;
+                    break;
+                }
+            }
+        }
+        tt::ScopedLock l(late_mu);
+        s.tid = id;
+        s.looks++;
+        s.asleep += asleep;
+        if (asleep && !same)
+            for (nap &x : s.at) if (!x.n) { x = found; same = &x; break; }
+        if (same) same->n++;
+    }
+}
+/* " (asleep at 19 of 23 looks: futex_do_wait (system call 202), perhaps game.exe+0x5a58 18 x, ...)" */
+int put_naps(char *out, size_t size, napping &s)
+{
+    std::sort(std::begin(s.at), std::end(s.at), [](const nap &x, const nap &y) { return x.n > y.n; });
+    size_t n = 0;
+    append(out, size, n, " (asleep at %u of %u looks", s.asleep, s.looks);
+    const char *sep = ": ";
+    for (const nap &x : s.at) {
+        if (!x.n) break;
+        char at[96] = "";
+        if (x.call_at) tt_code_name((void *)x.call_at, at, sizeof at);
+        append(out, size, n, "%s%s (system call %d)%s%s %u x", sep, x.in, x.nr, at[0] ? ", perhaps " : "", at, x.n);
+        sep = ", ";
+    }
+    append(out, size, n, ")");
+    return (int)std::min(n, size - 1);
 }
 /* the page faults of a thread so far: of memory, and from the disk. false: it has ended */
 bool page_faults(uint32_t id, uint64_t (&n)[2])
@@ -342,6 +443,7 @@ void sample_busy(void)
     const unsigned n = read_clocks(all);
     memcpy(busy, all, n * sizeof *all);
     since(busy, n, seen, n_seen);
+    look_at_naps(busy, n);
     for (sampled &s : samples) {
         if (s.ring) continue;
         used *top = nullptr;
@@ -411,32 +513,23 @@ const char *library_name(const dl_find_object &lib, char (&path)[1024])
 bool look(uint32_t id, uintptr_t frame, uintptr_t again, uint64_t from)   /* false: it did not sleep, look again */
 {
     static uintptr_t stack[8192];
-    char path[64], in[64] = "", regs[256] = "", text[sizeof stuck.text];
-    auto get = [&](const char *what, char *out, int size) {
-        snprintf(path, sizeof path, "/proc/self/task/%u/%s", id, what);
-        if (FILE *f = fopen(path, "re")) { if (!fgets(out, size, f)) out[0] = 0; fclose(f); }
-        out[strcspn(out, "\n")] = 0;
-    };
-    get("wchan", in, sizeof in);         /* "0": not asleep */
-    get("syscall", regs, sizeof regs);   /* "202 0x.. (6 arguments) sp pc", "-1 sp pc" (a page fault) or "running" */
+    char text[sizeof stuck.text];
+    kernel_place k;
+    const bool in_kernel = kernel_place_of(id, k);
     const double at = (double)(now() - from) / MS;
-    char *pc = strrchr(regs, ' ');
-    if (!pc) snprintf(text, sizeof text, "  %.1f ms into the present: running", at);
+    if (!in_kernel) snprintf(text, sizeof text, "  %.1f ms into the present: running", at);
     else {
-        *pc = 0;
-        const char *sp = strrchr(regs, ' ');
-        const uintptr_t top = sp ? (uintptr_t)strtoull(sp, NULL, 16) : 0;
-        uintptr_t ip = (uintptr_t)strtoull(pc + 1, NULL, 16);
+        const uintptr_t top = k.sp;
+        uintptr_t ip = k.pc;
         size_t words = frame > top ? (frame - top) / sizeof *stack : 0;
         bool whole = words && words <= std::size(stack);   /* the list reaches the present */
         words = std::min(words, std::size(stack));
         if (words && !tt_seh_safe_read(top, stack, words * sizeof *stack)) { words = 0; whole = false; }
-        int n = snprintf(text, sizeof text, "  %.1f ms into the present: %s (system call %d)", at, in, atoi(regs));
+        int n = snprintf(text, sizeof text, "  %.1f ms into the present: %s (system call %d)", at, k.in, k.nr);
         const link_map *passed[16];
         unsigned have = 0, printed = 0;   /* (at most 80 bytes each) */
         dl_find_object lib;
         char file[1024];
-        auto calls = [&](uintptr_t a) { uint8_t b[7]; return tt_seh_safe_read(a - 7, b, 7) && tt::call_before(b + 7); };
         auto put = [&](const char *before, uintptr_t a) {
             n += snprintf(text + n, sizeof text - (size_t)n, "%s%.50s+%#lx", before, library_name(lib, file), (unsigned long)(a - (uintptr_t)lib.dlfo_map_start));
             passed[have++] = lib.dlfo_link_map;
@@ -448,13 +541,13 @@ bool look(uint32_t id, uintptr_t frame, uintptr_t again, uint64_t from)   /* fal
 #else
         if (uint8_t after; library(ip, &lib) && !strncmp(library_name(lib, file), "linux-", 6) && tt_seh_safe_read(ip, &after, 1)) {
             const size_t caller = (size_t)tt::vsyscall_pushed(after);
-            if (caller < words && calls(stack[caller])) ip = stack[caller];
+            if (caller < words && is_return_address(stack[caller])) ip = stack[caller];
         }
 #endif
         if (library(ip, &lib)) put(" from ", ip);
         else n += snprintf(text + n, sizeof text - (size_t)n, " from %s", tt_code_is_titania((void *)ip) ? "titania" : "?");
         for (size_t i = 0; i < words; i++) {
-            if (!library(stack[i], &lib) || std::find(passed, passed + have, lib.dlfo_link_map) != passed + have || !calls(stack[i])) continue;
+            if (!library(stack[i], &lib) || std::find(passed, passed + have, lib.dlfo_link_map) != passed + have || !is_return_address(stack[i])) continue;
             const char *name = library_name(lib, file);
             if (have < std::size(passed) && (!strncmp(name, "libc.so", 7) || !strncmp(name, "linux-", 6))) { passed[have++] = lib.dlfo_link_map; continue; }   /* (libc waits for others; the vDSO calls nothing) */
             if (printed == 12 || have == std::size(passed)) { whole = false; break; }
@@ -467,7 +560,7 @@ bool look(uint32_t id, uintptr_t frame, uintptr_t again, uint64_t from)   /* fal
         stuck.from = from;
         memcpy(stuck.text, text, sizeof text);
     }
-    return pc && strcmp(in, "0");
+    return in_kernel && strcmp(k.in, "0");
 }
 /* what the late part of the frame [frame, end) was spent on, copied out of the rings */
 struct late_part {
@@ -511,13 +604,6 @@ void copy_samples(const sampled &s, late_part &b)
     }
     b.gaps |= end + sizeof e > RING;
     b.sampled = true;
-}
-__attribute__((format(printf, 4, 5))) void append(char *out, size_t size, size_t &n, const char *format, ...)
-{
-    va_list v;
-    va_start(v, format);
-    if (n < size) n += (size_t)vsnprintf(out + n, size - n, format, v);
-    va_end(v);
 }
 /* " (+0x3e0e600 40 %, +0x299800 12 %)": the three blocks of 512 bytes, about the size of a function, with the most of these `count` sorted
  * samples, as shares of `all`. */
@@ -691,7 +777,7 @@ void *watch(void *)
                 if (late.frame && (c.last == late.frame || c.line_from == late.frame)) over = false;
                 if (!c.key || c.frames < WARM_UP || c.watched == c.last) continue;
                 const uint64_t usual = median(c.usual, c.frames) * 1000;
-                uint64_t due = c.last + std::max(LATE_MIN, usual * 3 / 2);
+                uint64_t due = c.last + std::min(std::max(LATE_MIN, usual * 3 / 2), ALWAYS);
                 if (!late.frame && t >= c.usual_at + period) {   /* one frame of each period from its start on, late or not: what does a program do that is slow all the time? */
                     if (t < c.last + 2 * MS) { due = t; c.usual_frame = c.last; c.usual_at = t - period * 9 / 10; }   /* (if it is not a usual one: again after a tenth of that) */
                     else next = std::min(next, std::max(t + MS, c.last + usual));
@@ -799,9 +885,9 @@ int put_wait(char *out, size_t size, const waited &w)
  * those and of the three busiest */
 void put_threads(char *out, size_t size, uint32_t who, uint64_t from, uint64_t to, late_part &busiest)
 {
-    struct { uint32_t tid; bool has, measured; waited w; uint64_t cpu; } t[8] = {};
+    struct { uint32_t tid; bool has, measured; waited w; uint64_t cpu; napping naps; } t[8] = {};
     unsigned chained = 0, all;
-    uint64_t span = 0, before = to;
+    uint64_t span = 0, before = to, looked_from = 0;
     for (uint32_t id = who; id && chained < 5; chained++) {
         auto &x = t[chained];
         x.tid = id;
@@ -815,6 +901,7 @@ void put_threads(char *out, size_t size, uint32_t who, uint64_t from, uint64_t t
         if (late.frame == from) {
             unsigned n = read_clocks(at_end);
             span = now() - late.at;
+            looked_from = late.at;
             read_bytes(busiest.read);
             for (int i = 0; i < 2; i++) busiest.read[i] -= std::min(busiest.read[i], late.read[i]);
             since(at_end, n, late.t, late.n);
@@ -827,6 +914,7 @@ void put_threads(char *out, size_t size, uint32_t who, uint64_t from, uint64_t t
                 for (used &b : top) if (u.ns > b.ns) std::swap(b, u);
             }
             for (const used &b : top) if (b.tid) { t[all].tid = b.tid; t[all].cpu = b.ns; t[all].measured = true; t[all].has = wait_of(b.tid, from, to, &t[all].w); all++; }
+            for (unsigned i = 0; i < all; i++) for (const napping &x : naps) if (x.tid == t[i].tid) t[i].naps = x;
             /* the one of the chain that computed, unless that was nothing to speak of: then the busiest of all */
             unsigned most = 0;
             for (unsigned i = 0; i < all; i++) if (t[i].cpu > t[most].cpu && (i < chained || t[most].cpu * 4 < span)) most = i;
@@ -858,10 +946,14 @@ void put_threads(char *out, size_t size, uint32_t who, uint64_t from, uint64_t t
         n += (size_t)put_name(out + n, size - n, t[i].tid);
         if (t[i].measured) n += (size_t)snprintf(out + n, size - n, " %.1f ms", (double)t[i].cpu / MS);
         else n += (size_t)snprintf(out + n, size - n, gone(t[i].tid) ? " (ended)" : " not measured");   /* (behind the THREADS that are read) */
-        if (i < chained || !t[i].has) continue;
-        n += (size_t)snprintf(out + n, size - n, " (");
-        n += (size_t)put_wait(out + n, size - n, t[i].w);
-        n += (size_t)snprintf(out + n, size - n, ")");
+        if (i >= chained && t[i].has) {
+            n += (size_t)snprintf(out + n, size - n, " (");
+            n += (size_t)put_wait(out + n, size - n, t[i].w);
+            n += (size_t)snprintf(out + n, size - n, ")");
+        }
+        /* neither the CPU nor the wait that is shown (for half of it) accounts for it: where it was asleep (the last of an entry: longer than ENTRY, and cut at the end) */
+        const uint64_t shown = t[i].cpu + (t[i].has ? t[i].w.to - std::min(t[i].w.to, std::max(t[i].w.from, looked_from)) : 0);
+        if (t[i].naps.asleep && shown + std::max(LONG_WAIT, t[i].has ? span / 2 : 0) <= span) n += (size_t)put_naps(out + n, size - n, t[i].naps);
     }
 }
 
@@ -912,7 +1004,7 @@ bool presented(uint64_t key, uint64_t from, uint64_t t, const void *vk)
         const bool whole = c.usual_frame == c.last;
         const uint64_t usual = c.frames >= WARM_UP && (len >= HITCH_MIN || whole) ? median(c.usual, c.frames) * 1000 : 0;
         const double all_cpu = cpu(all, c.all);
-        const bool hitch = usual && len >= HITCH_MIN && len * 2 > usual * 5, sample = !hitch && usual && whole && len * 2 <= usual * 3 && usual * 2 <= len * 3;
+        const bool hitch = usual && len >= HITCH_MIN && (len * 2 > usual * 5 || len >= ALWAYS), sample = !hitch && usual && whole && len * 2 <= usual * 3 && usual * 2 <= len * 3;
         if (hitch) {
             c.hitches++;
             c.hitch_ns += len;
@@ -925,7 +1017,8 @@ bool presented(uint64_t key, uint64_t from, uint64_t t, const void *vk)
         }
         if (sample) c.usual_at = t;
         if (hitch || sample) {
-            if (sample || c.hitches <= LINES || len >= 100 * MS || len > c.hitch_longest) {
+            if (sample || c.hitches <= LINES || (c.lines < MOST_LINES && (len >= ALWAYS || len > c.hitch_longest))) {
+                c.lines += hitch;
                 char causes[900], thread[160], where[48];
                 put_causes(causes, sizeof causes, c.frame, len, c.d3d);
                 thread[0] = 0;
@@ -965,7 +1058,7 @@ bool presented(uint64_t key, uint64_t from, uint64_t t, const void *vk)
 void write_lines(uint64_t t, uint64_t present)
 {
     for (chain &c : chains) {
-        char line[1300], more[200], summary[1300], threads[1500], in[sizeof stuck.text] = "";
+        char line[1300], more[200], summary[1300], threads[1750], in[sizeof stuck.text] = "";
         uint32_t who = tid();
         uint64_t from;
         bool usual;

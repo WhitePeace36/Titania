@@ -48,7 +48,7 @@ the first `VirtualAlloc` that fails for want of memory is in the log however man
 the return of one present to the return of the next. `frame hitch: 290.4 ms, usually 12.1 ms (Vulkan, window 0x10004):
 pipelines 80.1 ms (128 x, longest 1.0 ms), the rest 210.3 ms; this thread: 139.4 ms on the CPU, 93 page faults + 0 from
 the disk, preempted 201 x; all threads: 151.0 ms on the CPU, 210 page faults + 0 from the disk` is written for a frame
-of at least 10 ms and more than 2.5 times the median of the 32 before it, once 16 are known. The first time of a cause
+of at least 10 ms and more than 2.5 times the median of the 32 before it, or of 100 ms and more, once 16 are known. The first time of a cause
 is the presenting thread's; `+ N ms on other threads` ran next to it (a pipeline compiled in the background does not
 have to be the reason). `present` includes `SwapBuffers` waiting for the compositor. `other waits` are the presenting
 thread's sleeps and waits for other threads, a vblank (`DwmFlush`) or I/O (`GetOverlappedResult`); `the rest` is its own
@@ -69,14 +69,20 @@ in the last 82.0 ms: ...; all threads: 2.7 ms, usually 2.1 ms per frame; calls: 
 presenting thread; each thread is shown with the wait of 5 ms or more that took the most of this frame (what for, and where the
 program made the call) and who ended it; what of a wait lies before the frame does not count. A thread of the chain with most of
 the CPU time held the frame up: it computed. If there is none, the last one decides: with a wait it waited for that (`time`:
-`Sleep`, or `GetQueuedCompletionStatus` until its time limit; `for an event until its time limit`: nobody set it in time; `a wake`: another thread ended a wait of which nothing more is known, on a
-completion port for example); `without a long wait`
+`Sleep`; `for an event until its time limit`: nobody set it in time; `a completion port`: `GetQueuedCompletionStatus`; `a wake`: another thread ended a wait of which nothing more is known, on a
+keyed event for example); `without a long wait`
 it was in a call the trace does not see as a wait (reading a file, a pipe or a socket, `select`, the driver: see `fence
 waits` and `present waits`), or was kept from running. The CPU times begin when the frame became late (1.5 times the
-usual length, 5 ms at least), for the threads of the chain and the three busiest others; a busy thread outside the chain
+usual length, 5 ms at least and 100 ms at most), for the threads of the chain and the three busiest others; a busy thread outside the chain
 is not what the frame waited for. A name is the one the program gave (`SetThreadDescription`), or Linux's; a thread that is gone can have
 none, and has `(ended)` for its CPU time; `not measured`: there are more than 512 threads. The first thread after a
 wake that Titania or the kernel made (a timer, the end of I/O) can be a helper of Titania.
+
+`82 "Logic" 12.6 ms (asleep at 20 of 23 looks: futex_do_wait (system call 202), perhaps game.exe+0x5a58 19 x, ...)`: neither its
+CPU time nor the wait that is shown accounts for the time (for half of it, if there is such a wait), so this is where it was in between: many short waits, or a wait that
+Titania does not know (a file, a socket, the driver). The kernel's function and the system call are sure; the place in the program or
+its DLLs is the innermost return address on its stack, `perhaps`, because a call that is over may have left it there. The
+trace looks every 5 ms, from the moment the frame became late; a thread that did not run at all from then on is not looked at.
 
 A line of its own, some ms after the others, says in whose code that thread computed: `82968 "Logic" from 14.1 to 60.1
 ms into the frame of 60.1 ms (44.8 ms on the CPU) was in: game.exe 71 % (+0x3e0e600 40 %, +0x299800 12 %), kernel 12 %,
@@ -120,7 +126,7 @@ that is waited for is most often the first `perhaps`, but believe it only when s
 usual frame of`), looked at from its first ms or two on: what holds a program that is slow all the time. It is within 1.5 times the usual length;
 under about 5 ms it has too few samples to say where a thread was. `calls:` has its exceptions.
 
-Ten lines per swapchain and 10 s, a frame of 100 ms or longer than all before it in those 10 s always; the summary (`frames: ...
+Ten lines per swapchain and 10 s, a frame of 100 ms or longer than all before it in those 10 s always (100 lines at most); the summary (`frames: ...
 hitches: ...`) counts all of them. It also has the length that 5 % and 95 % of the frames stay below, and `changes`:
 frames more than 1.5 times longer or shorter than the one before them, by at least 1 ms. Many of those with few hitches
 (4 ms and 9 ms in turn) make a monitor with a variable refresh rate flicker. `changes: 0` alone does not mean even
