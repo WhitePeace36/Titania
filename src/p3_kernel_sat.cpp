@@ -34,6 +34,9 @@
 #include <vector>
 #include <new>
 
+struct tt_window;
+tt_window *tt_window_get(HWND h);
+
 /* ================================================================== 1. winsta.dll */
 
 namespace {
@@ -116,7 +119,7 @@ constexpr NTSTATUS STATUS_INVALID_PARAM_WS_     = (NTSTATUS)0xC000000Du;
 constexpr NTSTATUS STATUS_NOT_SUPPORTED_WS_     = (NTSTATUS)0xC00000BBu;
 
 pthread_mutex_t g_winsta_lock = PTHREAD_MUTEX_INITIALIZER;
-std::set<HWND> g_console_notify_hwnds;
+std::map<HWND, tt_window *> g_console_notify_hwnds;
 std::set<HANDLE> g_winsta_servers;
 std::set<HANDLE> g_winsta_lic_handles;
 uintptr_t g_winsta_next_srv = 0x57530001u;
@@ -401,13 +404,23 @@ static WINAPI BOOLEAN tt_WinStationQueryInformationA(HANDLE hServer, ULONG Sessi
     return TRUE;
 }
 
+static void winsta_prune_notify_locked(void)
+{
+    for (auto it = g_console_notify_hwnds.begin(); it != g_console_notify_hwnds.end();) {
+        if (tt_window_get(it->first) != it->second) it = g_console_notify_hwnds.erase(it);
+        else ++it;
+    }
+}
+
 static WINAPI BOOLEAN tt_WinStationRegisterConsoleNotification(HANDLE hServer, HWND hWnd, DWORD dwFlags)
 {
     (void)dwFlags;
     if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!hWnd) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    tt_window *win = tt_window_get(hWnd);
     tt::ScopedLock lk(g_winsta_lock);
-    g_console_notify_hwnds.insert(hWnd);
+    winsta_prune_notify_locked();
+    if (win) g_console_notify_hwnds[hWnd] = win;
     return TRUE;
 }
 
@@ -417,6 +430,7 @@ static WINAPI BOOLEAN tt_WinStationUnRegisterConsoleNotification(HANDLE hServer,
     if (!hWnd) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     tt::ScopedLock lk(g_winsta_lock);
     g_console_notify_hwnds.erase(hWnd);
+    winsta_prune_notify_locked();
     return TRUE;
 }
 

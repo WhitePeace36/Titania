@@ -1,5 +1,6 @@
 #pragma once
 #include "titania.h"
+#include <stddef.h>
 #include <stdint.h>
 #include <termios.h>
 #include <string>
@@ -12,12 +13,27 @@ static constexpr int TT_CONDRV_IN_KIND  = 0x43444931;   /* "CDI1": \Device\ConDr
 static constexpr int TT_CONDRV_OUT_KIND = 0x43444F31;   /* "CDO1": \Device\ConDrv\Output */
 static constexpr int TT_CONDRV_SRV_KIND = 0x43445331;   /* "CDS1": \Device\ConDrv\Server */
 
-static constexpr uint32_t TT_CONSOLE_SHM_MAGIC = 0x434F4E53u; /* "CONS" */
+static constexpr uint32_t TT_CONSOLE_SHM_MAGIC = 0x434F4E54u; /* "CONT" */
 static constexpr size_t TT_CONSOLE_SHM_CELLS   = 65536u;
 static constexpr size_t TT_CONSOLE_SHM_MAXPIDS = 64u;
+static constexpr size_t TT_CONSOLE_SHM_INQ_CAP = 8192u;
 
 struct tt_console_cell { WCHAR ch; WORD attr; };
 static_assert(sizeof(tt_console_cell) == 4, "console cell");
+
+struct tt_console_in_rec { uint16_t EventType; uint16_t pad; uint8_t raw[16]; };
+static_assert(sizeof(tt_console_in_rec) == 20, "console input record");
+
+struct tt_console_inq {
+    uint32_t lock;             /* atomic: owner pid */
+    uint32_t head;             /* index of oldest slot (0..CAP-1) */
+    uint32_t count;            /* atomic: queued record count (0..CAP) */
+    uint32_t seq;              /* atomic: bumped on every queue change (cross-process futex) */
+    uint32_t waiters;          /* atomic: processes waiting on seq */
+    uint32_t _pad;
+    tt_console_in_rec recs[TT_CONSOLE_SHM_INQ_CAP];
+};
+static_assert(offsetof(tt_console_inq, recs) == 24, "console inq layout");
 
 /* the terminal on stdin, which the console's processes share (console_tty.cpp) */
 struct tt_console_tty {
@@ -56,6 +72,7 @@ struct tt_console_shm {
     uint32_t colors[16];
     uint32_t pids[TT_CONSOLE_SHM_MAXPIDS];
     tt_console_tty tty;
+    tt_console_inq inq;
     tt_console_cell cells[TT_CONSOLE_SHM_CELLS];   /* (last: console_tty.cpp maps what is before them) */
 };
 
@@ -81,6 +98,8 @@ bool tt_console_cp_io(bool output, UINT *get, const UINT *set);
 /* console_tty.cpp */
 void tt_tty_bind(int fd);
 bool tt_tty_bound(void);
+tt_console_shm *tt_tty_shm(void);
+bool tt_tty_pid_alive(uint32_t pid);
 bool tt_tty_fg(void);
 void tt_tty_signals(void);
 bool tt_tty_claim(uint32_t what);
@@ -109,6 +128,8 @@ bool tt_console_is_object(const tt_object *o);            /* an input or screen 
 
 /* Helpers in console_input.cpp / kernel32.cpp / kernel32_more.cpp / hbroker.cpp / spawn.cpp */
 void tt_console_input_clear(void);
+void tt_console_ensure_winch(void);
+void tt_console_output_winch(void);
 bool tt_console_tty_claim(bool take);                     /* the one reader of the terminal on stdin; false: another one is */
 void tt_ctrl_handlers_reset(void);
 int tt_hbroker_console_fd(pid_t pid, DWORD *err_out);

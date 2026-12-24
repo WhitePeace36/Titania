@@ -11914,3 +11914,10 @@ src/kernelbase_p3_ext.cpp       ^test_loader_actctx_nls_1440\b
 src/kernel32_ext.cpp            ^test_loader_actctx_nls_1440\b
 src/nls.cpp                     ^test_loader_actctx_nls_1440\b
 tests/test_loader_actctx_nls_1440.c ^test_loader_actctx_nls_1440\b
+# test_console_tty_1440: PCN-3, PCN-4, PCN-5, PCN-6, PCN-9, CO-3, CON-3, H7S-9
+src/console_output.cpp          ^test_console_tty_1440\b
+src/console_input.cpp           ^test_console_tty_1440\b
+src/console_tty.cpp             ^test_console_tty_1440\b
+src/console_session.h           ^test_console_tty_1440\b
+src/p3_kernel_sat.cpp           ^test_console_tty_1440 core\b
+tests/test_console_tty_1440.c   ^test_console_tty_1440\b

@@ -16,14 +16,18 @@
 #include "nt_io.h"
 #include "util/guest_probe.h"
 #include "util/mb_tail.h"
+#include "util/nosuspend.h"
 #include "util/poll_eintr.h"
 #include "util/sig_entry.h"
 #include <errno.h>
+#include <limits.h>
+#include <linux/futex.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -65,7 +69,120 @@ constexpr DWORD ENABLE_PROCESSED_INPUT = 1, ENABLE_LINE_INPUT = 2, ENABLE_ECHO_I
 struct CONSOLE_READCONSOLE_CONTROL_ { ULONG nLength, nInitialChars, dwCtrlWakeupMask, dwControlKeyState; };
 
 pthread_mutex_t qlock = PTHREAD_MUTEX_INITIALIZER;
-std::deque<INPUT_RECORD_> queue;
+std::deque<INPUT_RECORD_> priv_queue;          /* fallback only when detached / no shared console memory */
+WORD push_pad = 0;                             /* qlock: pad applied to pushed records (SHOWN in take_shown) */
+static_assert(sizeof(INPUT_RECORD_) == sizeof(tt_console_in_rec), "shared input record size");
+
+class InqLock {
+    tt_console_inq *const q;
+    const uint32_t me = (uint32_t)getpid();
+public:
+    explicit InqLock(tt_console_inq *inq) : q(inq)
+    {
+        if (!q) return;
+        tt_nosuspend_enter();
+        for (int tries = 1;; tries++) {
+            uint32_t v = 0;
+            if (__atomic_compare_exchange_n(&q->lock, &v, me, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+            if ((tries % 20 == 0 && !tt_tty_pid_alive(v)) || tries > 1000)
+                if (__atomic_compare_exchange_n(&q->lock, &v, me, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+            const struct timespec wait = { 0, 100000 };
+            nanosleep(&wait, nullptr);
+        }
+    }
+    ~InqLock()
+    {
+        if (!q) return;
+        uint32_t v = me;
+        __atomic_compare_exchange_n(&q->lock, &v, 0u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+        tt_nosuspend_leave();
+    }
+    InqLock(const InqLock &) = delete;
+    InqLock &operator=(const InqLock &) = delete;
+};
+
+static inline void inq_wake(tt_console_shm *s)
+{
+    if (s && __atomic_load_n(&s->inq.waiters, __ATOMIC_SEQ_CST))
+        syscall(SYS_futex, &s->inq.seq, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
+}
+static inline void inq_sync_locked(tt_console_shm *s)
+{
+    __atomic_store_n(&s->input_count, s->inq.count, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&s->inq.seq, 1u, __ATOMIC_RELEASE);
+}
+static inline size_t q_size()
+{
+    if (tt_console_shm *s = tt_tty_shm()) return __atomic_load_n(&s->inq.count, __ATOMIC_ACQUIRE) + priv_queue.size();
+    return priv_queue.size();
+}
+static inline void inq_drain_overflow_locked(tt_console_shm *s)
+{
+    while (!priv_queue.empty() && s->inq.count < TT_CONSOLE_SHM_INQ_CAP) {
+        uint32_t idx = (s->inq.head + s->inq.count) % (uint32_t)TT_CONSOLE_SHM_INQ_CAP;
+        INPUT_RECORD_ r = priv_queue.front();
+        priv_queue.pop_front();
+        memcpy(&s->inq.recs[idx], &r, sizeof r);
+        __atomic_store_n(&s->inq.count, s->inq.count + 1u, __ATOMIC_RELEASE);
+    }
+}
+static inline bool q_empty() { return q_size() == 0; }
+static inline void q_push_back(INPUT_RECORD_ r)
+{
+    if (push_pad) r.pad = push_pad;
+    if (tt_console_shm *s = tt_tty_shm()) {
+        bool pushed = false;
+        {
+            InqLock il(&s->inq);
+            if (priv_queue.empty() && s->inq.count < TT_CONSOLE_SHM_INQ_CAP) {
+                uint32_t idx = (s->inq.head + s->inq.count) % (uint32_t)TT_CONSOLE_SHM_INQ_CAP;
+                memcpy(&s->inq.recs[idx], &r, sizeof r);
+                __atomic_store_n(&s->inq.count, s->inq.count + 1u, __ATOMIC_RELEASE);
+                inq_sync_locked(s);
+                pushed = true;
+            } else {
+                priv_queue.push_back(r);
+            }
+        }
+        if (pushed) inq_wake(s);
+        return;
+    }
+    priv_queue.push_back(r);
+}
+static inline void q_push_front(INPUT_RECORD_ r)
+{
+    if (tt_console_shm *s = tt_tty_shm()) {
+        bool pushed = false;
+        {
+            InqLock il(&s->inq);
+            if (s->inq.count == TT_CONSOLE_SHM_INQ_CAP) {
+                uint32_t last = (s->inq.head + s->inq.count - 1u) % (uint32_t)TT_CONSOLE_SHM_INQ_CAP;
+                INPUT_RECORD_ tail;
+                memcpy(&tail, &s->inq.recs[last], sizeof tail);
+                priv_queue.push_front(tail);
+                __atomic_store_n(&s->inq.count, s->inq.count - 1u, __ATOMIC_RELEASE);
+            }
+            s->inq.head = (s->inq.head + (uint32_t)TT_CONSOLE_SHM_INQ_CAP - 1u) % (uint32_t)TT_CONSOLE_SHM_INQ_CAP;
+            memcpy(&s->inq.recs[s->inq.head], &r, sizeof r);
+            __atomic_store_n(&s->inq.count, s->inq.count + 1u, __ATOMIC_RELEASE);
+            inq_sync_locked(s);
+            pushed = true;
+        }
+        if (pushed) inq_wake(s);
+        return;
+    }
+    priv_queue.push_front(r);
+}
+static inline void q_clear()
+{
+    priv_queue.clear();
+    if (tt_console_shm *s = tt_tty_shm()) {
+        InqLock il(&s->inq);
+        s->inq.head = 0;
+        __atomic_store_n(&s->inq.count, 0u, __ATOMIC_RELEASE);
+        inq_sync_locked(s);
+    }
+}
 std::vector<WCHAR> line_rem;                   /* unread tail of a completed line in ENABLE_LINE_INPUT mode */
 std::vector<WCHAR> line_cur;                   /* the line being typed: all line reads that wait collect the same one */
 size_t line_init;                              /* its first characters are a reader's nInitialChars */
@@ -130,13 +247,33 @@ void watch_start()
     pthread_attr_destroy(&a);
 }
 void watch_kick() { int fd = __atomic_load_n(&watch_efd, __ATOMIC_ACQUIRE); if (fd >= 0) efd_signal(fd); }
+uint32_t inq_watch_arm = 0;                    /* FUTEX_WAIT_PRIVATE word when idle */
+uint32_t inq_watch_gen = 0;                    /* bumped when a local waiter or reader starts */
+uint32_t readers_waiting = 0;                  /* atomic count of threads blocked in read_wait */
+void *inq_watch_main(void *);
+void inq_watch_start()
+{
+    pthread_t t; pthread_attr_t a; pthread_attr_init(&a);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 256 << 10);
+    pthread_create(&t, &a, inq_watch_main, nullptr);
+    pthread_attr_destroy(&a);
+}
+void inq_watch_kick()
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, inq_watch_start);
+    __atomic_add_fetch(&inq_watch_gen, 1u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&inq_watch_arm, 1u, __ATOMIC_SEQ_CST);
+    syscall(SYS_futex, &inq_watch_arm, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+    if (tt_console_shm *s = tt_tty_shm()) inq_wake(s);
+}
 /* qlock; its end shows the echo of reads and wakes the waiters publish_locked found */
 void flush_echo();
 class QueueLock {
 public:
     QueueLock()
     {
-        if (!tt_tty_bound() && !headless())    /* the processes share the terminal's mode through the console's memory */
+        if (!tt_tty_bound() && tt_console_attached())    /* bind shared console memory for both terminal & headless consoles */
             if (tt_console_sess *s = tt_console_sess_current()) tt_console_sess_release(s);
         pthread_mutex_lock(&qlock);
     }
@@ -154,8 +291,8 @@ public:
 /* the queue's length for waits on the input object; qlock held */
 void publish_locked()
 {
-    const uint32_t cnt = (uint32_t)queue.size();
-    tt_console_sess_set_input_count(cnt);
+    const uint32_t cnt = (uint32_t)q_size();
+    if (!tt_tty_shm()) tt_console_sess_set_input_count(cnt);
     __atomic_store_n(&queued, cnt, __ATOMIC_SEQ_CST);
     wake_due = any_waited() && cnt;
     if (!cnt && any_waited()) watch_kick();
@@ -187,9 +324,9 @@ void push_key(WORD vk, WORD scan, WCHAR ch, DWORD state)
     INPUT_RECORD_ r = {};
     r.EventType = KEY_EVENT;
     r.Event.Key = { TRUE, 1, vk, scan, { ch }, state };
-    queue.push_back(r);
+    q_push_back(r);
     r.Event.Key.bKeyDown = FALSE;
-    queue.push_back(r);
+    q_push_back(r);
 }
 DWORD modifiers_from_param(int m)               /* xterm: 1 + (shift 1, alt 2, ctrl 4) */
 {
@@ -242,7 +379,7 @@ static void push_pcon_key(WCHAR ch, WORD vk, DWORD ctrl)
         INPUT_RECORD_ r = {};
         r.EventType = KEY_EVENT;
         r.Event.Key = { down, 1, k, sc, { c }, st };
-        queue.push_back(r);
+        q_push_back(r);
     };
     if (ctrl & SHIFT) emit(0, 0x10 /* VK_SHIFT */, TRUE, SHIFT);
     if (ctrl & LEFT_ALT) emit(0, 0x12 /* VK_MENU */, TRUE, LEFT_ALT | (ctrl & SHIFT));
@@ -439,7 +576,7 @@ INPUT_RECORD_ char_record(WCHAR c, WORD pad = 0)
     r.Event.Key = { TRUE, 1, 0, 0, { c }, 0 };
     return r;
 }
-void push_char(WCHAR c) { queue.push_back(char_record(c)); }
+void push_char(WCHAR c) { q_push_back(char_record(c)); }
 /* the pending bytes as the characters they are: a line the terminal edited (line: it ends in '\n'), or
  * ENABLE_VIRTUAL_TERMINAL_INPUT, where the program wants the sequences; a cut-off character waits for its rest */
 void take_pending_text(bool line)
@@ -448,7 +585,7 @@ void take_pending_text(bool line)
     const int wn = end ? tt_utf8_to_utf16(pending.data(), (int)end, nullptr, 0) : 0;
     std::vector<WCHAR> w((size_t)(wn > 0 ? wn : 0));
     if (wn > 0) tt_utf8_to_utf16(pending.data(), (int)end, w.data(), wn);
-    for (WCHAR c : w) queue.push_back(char_record(line && c == '\n' ? (WCHAR)'\r' : c, line ? SHOWN : 0));
+    for (WCHAR c : w) q_push_back(char_record(line && c == '\n' ? (WCHAR)'\r' : c, line ? SHOWN : 0));
     pending.erase(0, end);
 }
 bool vt_input() { return !is_pcon() && (tt_console_input_mode() & ENABLE_VIRTUAL_TERMINAL_INPUT); }
@@ -462,11 +599,12 @@ void take_pending(bool line, bool flush)
 void take_shown(const char *b, size_t n)
 {
     if (!n) return;
-    const size_t at = queue.size();
+    const WORD prev_pad = push_pad;
+    push_pad = SHOWN;
     pending.append(b, n);
     if (vt_input()) take_pending_text(true);
     else parse_pending(true);
-    for (size_t i = at; i < queue.size(); i++) queue[i].pad = SHOWN;
+    push_pad = prev_pad;
 }
 std::string answer_rest;                       /* the beginning of an answer, whose rest did not come yet */
 /* takes late answers of the terminal out of what came (tt_tty_asked). shown: the bytes at the beginning that the terminal edited
@@ -505,6 +643,7 @@ void tt_console_input_signal(void)             /* async-signal-safe */
 {
     int saved = errno;
     resized = 1;                               /* (also after SIGCONT: no SIGWINCH came in the background) */
+    tt_console_output_winch();
     int fd = __atomic_load_n(&wake_efd, __ATOMIC_ACQUIRE);
     if (fd >= 0) efd_signal(fd);
     watch_kick();
@@ -512,7 +651,7 @@ void tt_console_input_signal(void)             /* async-signal-safe */
 }
 namespace {
 void on_winch(int, siginfo_t *, void *) { tt_console_input_signal(); }
-void ensure_winch()
+void install_winch_only()
 {
     static bool done;
     if (__atomic_exchange_n(&done, true, __ATOMIC_RELAXED)) return;
@@ -520,6 +659,10 @@ void ensure_winch()
     sa.sa_sigaction = tt_sig_entry<on_winch>;
     sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
     sigaction(SIGWINCH, &sa, nullptr);
+}
+void ensure_winch()
+{
+    install_winch_only();
     tt_tty_signals();                          /* fg: a wait that left the terminal alone in the background may read it now */
 }
 void window_event_if_resized()
@@ -532,7 +675,7 @@ void window_event_if_resized()
     INPUT_RECORD_ r = {};
     r.EventType = WINDOW_BUFFER_SIZE_EVENT;
     r.Event.Size.X = (short)ws.ws_col; r.Event.Size.Y = (short)ws.ws_row;
-    queue.push_back(r);
+    q_push_back(r);
 }
 /* this process's one use of the terminal: a read, watch_main or console_output.cpp's query_cursor */
 bool fd0_busy = false;
@@ -568,7 +711,7 @@ void pass_on()
 {
     if (fd0_busy) return;
     if (!readers.empty()) efd_signal(readers.front()->efd);
-    else if (queue.empty() && any_waited()) watch_kick();
+    else if (q_empty() && any_waited()) watch_kick();
 }
 constexpr short GONE = POLLHUP | POLLERR | POLLNVAL;   /* the terminal was closed: the end of the input, which no wait may miss */
 short polled(int fd) { short rev = 0; return tt_poll_fd_eintr(fd, POLLIN, 0, &rev) > 0 ? rev : (short)0; }
@@ -585,7 +728,7 @@ bool pump_locked(Read *r, bool there = false)   /* there: tt_tty_look said so al
     const bool line = r && r->line && line_cur.empty() && !tt_tty_owes();
     window_event_if_resized();
     take_pending(line, true);
-    if (r && !queue.empty()) return true;
+    if (r && !q_empty()) return true;
     const bool pcon = is_pcon(), drive = !fd0_busy;
     const int rfd = pcon ? tt_pcon_in_fd() : 0;
     if (!r && !pcon && !headless() && !(drive && (there || tt_tty_look()))) return true;   /* (most looks find nothing) */
@@ -683,7 +826,10 @@ bool read_wait(Read &r, DWORD *err)
     if (r.efd < 0) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
     /* on purpose: CloseHandle does not wait for this read (sweep148 con2.cancelled_line_read.CloseHandle.ReadConsoleW hangs) */
     readers.push_back(&r);
+    __atomic_add_fetch(&readers_waiting, 1u, __ATOMIC_SEQ_CST);
+    inq_watch_kick();
     while (!r.done && pump_locked(&r)) serve_readers();
+    __atomic_sub_fetch(&readers_waiting, 1u, __ATOMIC_SEQ_CST);
     close(r.efd);
     if (!r.done) {
         readers.erase(std::find(readers.begin(), readers.end(), &r));
@@ -700,7 +846,7 @@ bool look_for_wait()
     take_pending(false, true);
     bool there = false;
     const bool pcon = is_pcon();
-    if (queue.empty() && (!fd0_busy || fd0_watch) && !headless()) {
+    if (q_empty() && (!fd0_busy || fd0_watch) && !headless()) {
         there = pcon ? input_there(tt_pcon_in_fd()) : tt_tty_look();
         if (there && !pcon && !fd0_busy && !(polled(0) & GONE) && tt_tty_owes() && !tt_tty_others()) {   /* perhaps only the answer: this once it is read here */
             pump_locked(nullptr, true);
@@ -708,7 +854,52 @@ bool look_for_wait()
         }
     }
     __atomic_store_n(&ready, (uint32_t)there, __ATOMIC_SEQ_CST);
-    return there || !queue.empty();
+    return there || !q_empty();
+}
+/* watches shm->inq.seq for records written by another process sharing the console */
+void *inq_watch_main(void *)
+{
+    uint32_t last_seq = 0, last_gen = 0;
+    bool have_seq = false;
+    for (;;) {
+        if (!any_waited() && !__atomic_load_n(&readers_waiting, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&inq_watch_arm, 0u, __ATOMIC_SEQ_CST);
+            if (!any_waited() && !__atomic_load_n(&readers_waiting, __ATOMIC_ACQUIRE))
+                syscall(SYS_futex, &inq_watch_arm, FUTEX_WAIT_PRIVATE, 0u, nullptr, nullptr, 0);
+            have_seq = false;
+            continue;
+        }
+        tt_console_sess *cs = tt_console_sess_current();
+        tt_console_shm *s = cs ? cs->shm : nullptr;
+        if (!s) {
+            if (cs) tt_console_sess_release(cs);
+            const struct timespec ts = { 0, 20000000 };
+            nanosleep(&ts, nullptr);
+            continue;
+        }
+        const uint32_t gen = __atomic_load_n(&inq_watch_gen, __ATOMIC_ACQUIRE);
+        const uint32_t seq = __atomic_load_n(&s->inq.seq, __ATOMIC_ACQUIRE);
+        const uint32_t cnt = __atomic_load_n(&s->inq.count, __ATOMIC_ACQUIRE);
+        if (cnt && (!have_seq || seq != last_seq || gen != last_gen)) {
+            tt_console_sess_release(cs);
+            last_seq = seq; last_gen = gen; have_seq = true;
+            QueueLock l;
+            serve_readers();
+            publish_locked();
+            continue;
+        }
+        last_seq = seq; last_gen = gen; have_seq = true;
+        __atomic_fetch_add(&s->inq.waiters, 1u, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&s->inq.seq, __ATOMIC_ACQUIRE) == seq &&
+            __atomic_load_n(&inq_watch_gen, __ATOMIC_ACQUIRE) == gen &&
+            (any_waited() || __atomic_load_n(&readers_waiting, __ATOMIC_ACQUIRE))) {
+            const struct timespec ts = { 0, 100000000 };
+            syscall(SYS_futex, &s->inq.seq, FUTEX_WAIT, seq, &ts, nullptr, 0);
+        }
+        __atomic_fetch_sub(&s->inq.waiters, 1u, __ATOMIC_SEQ_CST);
+        tt_console_sess_release(cs);
+    }
+    return nullptr;
 }
 /* looks at the terminal for threads in a wait on the console's input. It reads nothing */
 void *watch_main(void *)
@@ -722,9 +913,9 @@ void *watch_main(void *)
             QueueLock l;
             if (any_waited() && readers.empty() && !fd0_busy) {
                 if (look_for_wait()) {         /* (or it came just before the wait began) */
-                    if (!queue.empty()) publish_locked();   /* (it kicks this thread for an empty one: no pause below) */
+                    if (!q_empty()) publish_locked();   /* (it kicks this thread for an empty one: no pause below) */
                     wake_due = true;
-                    if (queue.empty()) ms = 100;   /* another process may take it while a wait for all objects goes on */
+                    if (q_empty()) ms = 100;   /* another process may take it while a wait for all objects goes on */
                 } else if (is_pcon() || (!headless() && tt_tty_fg())) {
                     look = true;
                     if (is_pcon()) pf[1].fd = tt_pcon_in_fd();
@@ -798,20 +989,49 @@ struct Records {
 void take_events(Records &out, DWORD n, bool remove, bool ansi)
 {
     size_t taken = 0;
-    if (ansi) {
-        std::deque<INPUT_RECORD_> a = remove || ansi_peek.empty() ? ansi_rem : ansi_peek;
-        for (; a.size() < n && taken < queue.size(); taken++) append_ansi(a, queue[taken]);
-        out.n = a.size() < n ? a.size() : n;
-        out.many.assign(a.begin(), a.begin() + (ptrdiff_t)out.n);
-        if (remove || taken) (remove ? ansi_rem : ansi_peek).assign(a.begin() + (ptrdiff_t)out.n, a.end());
-    } else {
-        out.n = taken = queue.size() < n ? queue.size() : n;
-        if (taken > sizeof out.few / sizeof *out.few) out.many.assign(queue.begin(), queue.begin() + (ptrdiff_t)taken);
-        else std::copy_n(queue.begin(), taken, out.few);
+    tt_console_shm *s = tt_tty_shm();
+    {
+        InqLock il(s ? &s->inq : nullptr);
+        auto sz = [&]() -> size_t { return s ? (s->inq.count + priv_queue.size()) : priv_queue.size(); };
+        auto get_at = [&](size_t idx) -> INPUT_RECORD_ {
+            if (!s) return priv_queue[idx];
+            if (idx >= s->inq.count) return priv_queue[idx - s->inq.count];
+            INPUT_RECORD_ r;
+            memcpy(&r, &s->inq.recs[(s->inq.head + idx) % TT_CONSOLE_SHM_INQ_CAP], sizeof r);
+            return r;
+        };
+        const size_t avail = sz();
+        if (ansi) {
+            std::deque<INPUT_RECORD_> a = remove || ansi_peek.empty() ? ansi_rem : ansi_peek;
+            for (; a.size() < n && taken < avail; taken++) append_ansi(a, get_at(taken));
+            out.n = a.size() < n ? a.size() : n;
+            out.many.assign(a.begin(), a.begin() + (ptrdiff_t)out.n);
+            if (remove || taken) (remove ? ansi_rem : ansi_peek).assign(a.begin() + (ptrdiff_t)out.n, a.end());
+        } else {
+            out.n = taken = avail < n ? avail : n;
+            if (taken > sizeof out.few / sizeof *out.few) {
+                out.many.resize(taken);
+                for (size_t i = 0; i < taken; i++) out.many[i] = get_at(i);
+            } else {
+                for (size_t i = 0; i < taken; i++) out.few[i] = get_at(i);
+            }
+        }
+        for (INPUT_RECORD_ *p = out.many.empty() ? out.few : out.many.data(), *e = p + out.n; p < e; p++) p->pad = 0;
+        if (remove || !ansi) ansi_peek.clear();
+        if (remove && taken) {
+            if (s) {
+                size_t from_shm = taken < s->inq.count ? taken : s->inq.count;
+                size_t from_priv = taken - from_shm;
+                s->inq.head = (s->inq.head + (uint32_t)from_shm) % (uint32_t)TT_CONSOLE_SHM_INQ_CAP;
+                __atomic_store_n(&s->inq.count, s->inq.count - (uint32_t)from_shm, __ATOMIC_RELEASE);
+                if (from_priv) priv_queue.erase(priv_queue.begin(), priv_queue.begin() + (ptrdiff_t)from_priv);
+                inq_drain_overflow_locked(s);
+                inq_sync_locked(s);
+            } else {
+                priv_queue.erase(priv_queue.begin(), priv_queue.begin() + (ptrdiff_t)taken);
+            }
+        }
     }
-    for (INPUT_RECORD_ *p = out.many.empty() ? out.few : out.many.data(), *e = p + out.n; p < e; p++) p->pad = 0;
-    if (remove || !ansi) ansi_peek.clear();
-    if (remove) queue.erase(queue.begin(), queue.begin() + (ptrdiff_t)taken);
     publish_locked();
 }
 struct EventRead : Read {                      /* ReadConsoleInput */
@@ -821,7 +1041,7 @@ struct EventRead : Read {                      /* ReadConsoleInput */
     EventRead(Records &o, DWORD count, bool a) : out(o), n(count), ansi(a) {}
     bool attempt() override
     {
-        if (queue.empty() && (!ansi || ansi_rem.empty())) return ended;   /* (the terminal is closed) */
+        if (q_empty() && (!ansi || ansi_rem.empty())) return ended;   /* (the terminal is closed) */
         take_events(out, n, true, ansi);
         return true;
     }
@@ -873,14 +1093,14 @@ static WINAPI BOOL tt_GetNumberOfConsoleInputEvents(HANDLE h, DWORD *n)
         reads_keys = true;
         pump_locked(nullptr);
         publish_locked();
-        cnt = (DWORD)queue.size();
+        cnt = (DWORD)q_size();
     }
     return tt_console_report(n, cnt, TRUE);
 }
 /* qlock held */
 static void forget_input()
 {
-    queue.clear(); line_rem.clear(); mb_rem.clear(); ansi_rem.clear(); ansi_peek.clear(); pending.clear();
+    q_clear(); line_rem.clear(); mb_rem.clear(); ansi_rem.clear(); ansi_peek.clear(); pending.clear();
     __atomic_store_n(&ready, 0u, __ATOMIC_SEQ_CST);
 }
 static WINAPI BOOL tt_FlushConsoleInputBuffer(HANDLE h)
@@ -941,9 +1161,25 @@ static BOOL write_events(HANDLE h, const INPUT_RECORD_ *b, DWORD n, DWORD *done,
             r.pad = 0;
             if (ansi && r.EventType == KEY_EVENT) { char c = r.Event.Key.uChar.AsciiChar; WCHAR w = (unsigned char)c; if ((unsigned char)c >= 0x80) tt_mb_to_utf16(tt_console_cp(false), &c, 1, &w, 1); r.Event.Key.uChar.UnicodeChar = w; }
             if (vt && r.EventType == KEY_EVENT) push_vt_key(r.Event.Key);
-            else if (n == 1 && r.EventType == MOUSE_EVENT && !queue.empty() && queue.back().EventType == MOUSE_EVENT)
-                queue.back() = r;   /* conhost coalesces a single written mouse event onto an adjacent queued mouse event */
-            else queue.push_back(r);
+            else if (n == 1 && r.EventType == MOUSE_EVENT) {
+                tt_console_shm *s = tt_tty_shm();
+                bool coalesced = false;
+                if (!priv_queue.empty()) {
+                    if (priv_queue.back().EventType == MOUSE_EVENT) { priv_queue.back() = r; coalesced = true; }
+                } else if (s) {
+                    InqLock il(&s->inq);
+                    if (s->inq.count > 0) {
+                        uint32_t last = (s->inq.head + s->inq.count - 1u) % (uint32_t)TT_CONSOLE_SHM_INQ_CAP;
+                        if (s->inq.recs[last].EventType == MOUSE_EVENT) {
+                            memcpy(&s->inq.recs[last], &r, sizeof r);
+                            inq_sync_locked(s);
+                            coalesced = true;
+                        }
+                    }
+                }
+                if (coalesced) inq_wake(s);
+                else q_push_back(r);
+            } else q_push_back(r);
         }
         serve_readers();
         publish_locked();
@@ -963,22 +1199,69 @@ namespace {
 /* is there a character in the queue? The events before it are dropped. qlock held */
 bool next_char()
 {
-    for (; !queue.empty(); queue.pop_front()) {
-        const KEY_EVENT_RECORD_ &k = queue.front().Event.Key;
+    if (tt_console_shm *s = tt_tty_shm()) {
+        InqLock il(&s->inq);
+        bool dropped = false;
+        while (s->inq.count > 0) {
+            INPUT_RECORD_ r;
+            memcpy(&r, &s->inq.recs[s->inq.head], sizeof r);
+            const KEY_EVENT_RECORD_ &k = r.Event.Key;
+            if (r.EventType == KEY_EVENT && k.uChar.UnicodeChar && (k.bKeyDown || k.wVirtualKeyCode == 0x12 /* VK_MENU */)) {
+                if (dropped) inq_sync_locked(s);
+                return true;
+            }
+            s->inq.head = (s->inq.head + 1u) % (uint32_t)TT_CONSOLE_SHM_INQ_CAP;
+            __atomic_store_n(&s->inq.count, s->inq.count - 1u, __ATOMIC_RELEASE);
+            inq_drain_overflow_locked(s);
+            dropped = true;
+        }
+        if (dropped) inq_sync_locked(s);
+        return false;
+    }
+    for (; !priv_queue.empty(); priv_queue.pop_front()) {
+        const KEY_EVENT_RECORD_ &k = priv_queue.front().Event.Key;
         /* (the character of Alt and digits comes with the release of Alt) */
-        if (queue.front().EventType == KEY_EVENT && k.uChar.UnicodeChar && (k.bKeyDown || k.wVirtualKeyCode == 0x12 /* VK_MENU */)) return true;
+        if (priv_queue.front().EventType == KEY_EVENT && k.uChar.UnicodeChar && (k.bKeyDown || k.wVirtualKeyCode == 0x12 /* VK_MENU */)) return true;
     }
     return false;
 }
 /* takes it; *shown: the terminal showed it already */
 bool pop_char(WCHAR *c, bool *shown, DWORD *state)
 {
+    if (tt_console_shm *s = tt_tty_shm()) {
+        InqLock il(&s->inq);
+        bool changed = false;
+        while (s->inq.count > 0) {
+            INPUT_RECORD_ r;
+            memcpy(&r, &s->inq.recs[s->inq.head], sizeof r);
+            KEY_EVENT_RECORD_ &k = r.Event.Key;
+            if (r.EventType == KEY_EVENT && k.uChar.UnicodeChar && (k.bKeyDown || k.wVirtualKeyCode == 0x12 /* VK_MENU */)) {
+                *c = k.uChar.UnicodeChar; *shown = r.pad == SHOWN; *state = k.dwControlKeyState;
+                if (k.bKeyDown && k.wRepeatCount > 1) {
+                    k.wRepeatCount--;
+                    memcpy(&s->inq.recs[s->inq.head], &r, sizeof r);
+                } else {
+                    s->inq.head = (s->inq.head + 1u) % (uint32_t)TT_CONSOLE_SHM_INQ_CAP;
+                    __atomic_store_n(&s->inq.count, s->inq.count - 1u, __ATOMIC_RELEASE);
+                    inq_drain_overflow_locked(s);
+                }
+                inq_sync_locked(s);
+                return true;
+            }
+            s->inq.head = (s->inq.head + 1u) % (uint32_t)TT_CONSOLE_SHM_INQ_CAP;
+            __atomic_store_n(&s->inq.count, s->inq.count - 1u, __ATOMIC_RELEASE);
+            inq_drain_overflow_locked(s);
+            changed = true;
+        }
+        if (changed) inq_sync_locked(s);
+        return false;
+    }
     if (!next_char()) return false;
-    INPUT_RECORD_ &r = queue.front();
+    INPUT_RECORD_ &r = priv_queue.front();
     KEY_EVENT_RECORD_ &k = r.Event.Key;
     *c = k.uChar.UnicodeChar; *shown = r.pad == SHOWN; *state = k.dwControlKeyState;
     if (k.bKeyDown && k.wRepeatCount > 1) k.wRepeatCount--;
-    else queue.pop_front();
+    else priv_queue.pop_front();
     return true;
 }
 /* what line reads show of characters the terminal did not echo. A read returns, and a waiting thread goes on, when it is out */
@@ -1051,7 +1334,7 @@ struct TextRead : Read {
         /* what was typed stays for the next read. On purpose: conhost goes on with the cancelled read, which swallows the next
          * line (sweep148 con2.cancelled_line_read.*) */
         if (mode & ENABLE_LINE_INPUT) {
-            for (size_t i = line_cur.size(); i > line_init; i--) queue.push_front(char_record(line_cur[i - 1], SHOWN));
+            for (size_t i = line_cur.size(); i > line_init; i--) q_push_front(char_record(line_cur[i - 1], SHOWN));
             line_cur.clear(); line_init = 0;
             serve_readers();
             publish_locked();
@@ -1198,13 +1481,26 @@ int64_t tt_console_getch(bool wide, bool look)
 {
     if (!tt_console_attached()) return -2;
     QueueLock l;
-    if (headless() && queue.empty() && ansi_rem.empty()) return -2;
+    if (headless() && q_empty() && ansi_rem.empty()) return -2;
     auto has_key = [](const INPUT_RECORD_ &r) { return r.EventType == KEY_EVENT && r.Event.Key.bKeyDown && (r.Event.Key.uChar.UnicodeChar || key_codes(r.Event.Key)); };
     if (look) {
         reads_keys = true;
         pump_locked(nullptr);
         publish_locked();
-        return std::any_of(queue.begin(), queue.end(), has_key) || std::any_of(ansi_rem.begin(), ansi_rem.end(), has_key);
+        bool found = std::any_of(ansi_rem.begin(), ansi_rem.end(), has_key);
+        if (!found) {
+            if (tt_console_shm *s = tt_tty_shm()) {
+                InqLock il(&s->inq);
+                for (uint32_t i = 0; i < s->inq.count; i++) {
+                    INPUT_RECORD_ r;
+                    memcpy(&r, &s->inq.recs[(s->inq.head + i) % (uint32_t)TT_CONSOLE_SHM_INQ_CAP], sizeof r);
+                    if (has_key(r)) { found = true; break; }
+                }
+            } else {
+                found = std::any_of(priv_queue.begin(), priv_queue.end(), has_key);
+            }
+        }
+        return found;
     }
     for (;;) {
         Records one;
@@ -1233,7 +1529,11 @@ static bool wait_is_input(const tt_object *o)
 /* a file object: signaled unless it is the terminal's input without events */
 extern "C" WINAPI bool tt_console_file_signaled(const tt_object *o)
 {
-    return !wait_is_input(o) || __atomic_load_n(&queued, __ATOMIC_SEQ_CST) != 0 || tt_console_input_ready();
+    if (!wait_is_input(o)) return true;
+    tt_console_shm *s = tt_tty_shm();
+    return __atomic_load_n(&queued, __ATOMIC_SEQ_CST) != 0 ||
+           (s && __atomic_load_n(&s->input_count, __ATOMIC_ACQUIRE) != 0) ||
+           tt_console_input_ready();
 }
 /* the same before a wait: with what was typed meanwhile (no lock held) */
 extern "C" WINAPI bool tt_console_look(const tt_object *o)
@@ -1254,11 +1554,14 @@ extern "C" WINAPI void tt_console_wait_changed(tt_object *o, bool starts)
         else for (size_t i = waited.size(); i-- > 0;) if (waited[i] == o) { waited.erase(waited.begin() + (ptrdiff_t)i); break; }
         __atomic_store_n(&waits, (uint32_t)waited.size(), __ATOMIC_SEQ_CST);
     }
-    if (!starts || (headless() && !__atomic_load_n(&queued, __ATOMIC_SEQ_CST))) return;
+    if (!starts) return;
+    inq_watch_kick();
+    if (headless() && !q_size()) return;
     static pthread_once_t once = PTHREAD_ONCE_INIT;   /* looks at the terminal, or wakes for events that came just now */
     pthread_once(&once, watch_start);
     watch_kick();
 }
+void tt_console_ensure_winch(void) { install_winch_only(); }
 void tt_console_input_clear(void)
 {
     tt_object *old = nullptr;

@@ -78,14 +78,45 @@ struct Buffer {
     bool primary = false;
     bool shm_backed = false;
     bool delayed_eol = false;
+    bool sync_cursor = false;
+    bool vt_bold = false;
+    void *shm_map = nullptr;
+    size_t shm_map_bytes = 0;
     tt_console_sess *sess = nullptr;
     int refs = 1;       /* handle references under console lock */
     unsigned rest_cp = 0;   /* the first bytes of a character that a write cut off (stream_text), in this code page */
     std::string rest;
     ~Buffer()
     {
-        if (!shm_backed) free(cells);
+        if (shm_map) munmap(shm_map, shm_map_bytes);
+        else if (!shm_backed) free(cells);
         tt_console_sess_release(sess);
+    }
+    bool shm_ensure_cells(size_t total, bool grow_fd)
+    {
+        if (!sess || !sess->shm || !total || total > MAX_CONSOLE_CELLS) return false;
+        if (total <= TT_CONSOLE_SHM_CELLS) {
+            if (shm_map) { munmap(shm_map, shm_map_bytes); shm_map = nullptr; shm_map_bytes = 0; }
+            if (!shm_backed) { free(cells); shm_backed = true; }
+            cells = sess->shm->cells;
+            return true;
+        }
+        const size_t need = offsetof(tt_console_shm, cells) + total * sizeof(Cell);
+        struct stat st;
+        if (fstat(sess->fd, &st) != 0) return false;
+        if ((size_t)st.st_size < need) {
+            if (!grow_fd || !tt_fd_fill(sess->fd, need)) return false;
+        }
+        if (shm_map_bytes < need) {
+            void *m = mmap(nullptr, need, PROT_READ | PROT_WRITE, MAP_SHARED, sess->fd, 0);
+            if (m == MAP_FAILED) return false;
+            if (shm_map) munmap(shm_map, shm_map_bytes);
+            shm_map = m;
+            shm_map_bytes = need;
+        }
+        if (!shm_backed) { free(cells); shm_backed = true; }
+        cells = ((tt_console_shm *)shm_map)->cells;
+        return true;
     }
     bool resize(int nw, int nh)
     {
@@ -95,10 +126,10 @@ struct Buffer {
         if (!n) return false;
         for (size_t i = 0; i < total; i++) n[i] = Cell{ ' ', attr };
         for (int y = 0; y < h && y < nh; y++) for (int x = 0; x < w && x < nw; x++) n[(size_t)y * nw + x] = at(x, y);
-        if (shm_backed && sess && sess->shm && total <= TT_CONSOLE_SHM_CELLS) {
-            memcpy(sess->shm->cells, n, total * sizeof(Cell));
+        if ((shm_backed || primary) && sess && sess->shm) {
+            if (!shm_ensure_cells(total, true)) { free(n); return false; }
+            memcpy(cells, n, total * sizeof(Cell));
             free(n);
-            cells = sess->shm->cells;
         } else {
             if (!shm_backed) free(cells);
             cells = n;
@@ -169,9 +200,9 @@ static tt_console_sess *sess_from_fd(int fd)
 static tt_console_sess *sess_create_new(int w, int h, bool has_window)
 {
     if (w <= 0 || h <= 0 || (uint64_t)w * (uint64_t)h > TT_CONSOLE_SHM_CELLS) { w = 80; h = 25; }
-    int fd = (int)syscall(SYS_memfd_create, "titania-con", 1u /* MFD_CLOEXEC */);
+    int fd = (int)syscall(SYS_memfd_create, "titania-con2", 1u /* MFD_CLOEXEC */);
     if (fd < 0) return nullptr;
-    if (ftruncate(fd, (off_t)sizeof(tt_console_shm)) < 0) { close(fd); return nullptr; }
+    if (!tt_fd_fill(fd, sizeof(tt_console_shm))) { close(fd); return nullptr; }
     void *m = mmap(nullptr, sizeof(tt_console_shm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (m == MAP_FAILED) { close(fd); return nullptr; }
     auto *shm = (tt_console_shm *)m;
@@ -196,11 +227,14 @@ static void shm_pull(Buffer *b)
 {
     if (!b || !b->primary || !b->sess || !b->sess->shm) return;
     tt_console_shm *shm = b->sess->shm;
-    int sw = __atomic_load_n(&shm->w, __ATOMIC_ACQUIRE);
-    int sh = __atomic_load_n(&shm->h, __ATOMIC_ACQUIRE);
-    if (sw > 0 && sh > 0 && (uint64_t)sw * (uint64_t)sh <= TT_CONSOLE_SHM_CELLS) {
-        if (!b->shm_backed) { free(b->cells); b->shm_backed = true; }
-        b->cells = shm->cells;
+    int sw = 0, sh = 0;
+    for (int tries = 0; tries < 4; tries++) {
+        sw = __atomic_load_n(&shm->w, __ATOMIC_ACQUIRE);
+        sh = __atomic_load_n(&shm->h, __ATOMIC_ACQUIRE);
+        if (sw == __atomic_load_n(&shm->w, __ATOMIC_ACQUIRE) && sh == __atomic_load_n(&shm->h, __ATOMIC_ACQUIRE)) break;
+    }
+    if (sw > 0 && sh > 0 && (uint64_t)sw * (uint64_t)sh <= MAX_CONSOLE_CELLS &&
+        b->shm_ensure_cells((size_t)sw * (size_t)sh, false)) {
         b->w = sw; b->h = sh;
         b->top = shm->top % b->h;
         if (b->top < 0) b->top = 0;
@@ -218,7 +252,6 @@ static void shm_push(Buffer *b)
     if (!b || !b->primary || !b->sess || !b->sess->shm) return;
     tt_console_shm *shm = b->sess->shm;
     if (b->shm_backed) {
-        shm->w = b->w; shm->h = b->h;
         shm->top = b->top;
         shm->cx = b->cx; shm->cy = b->cy;
         shm->win_l = b->window.Left; shm->win_t = b->window.Top;
@@ -227,6 +260,8 @@ static void shm_push(Buffer *b)
         shm->popup = b->popup;
         shm->out_mode = b->mode;
         memcpy(shm->colors, b->colors, sizeof shm->colors);
+        __atomic_store_n(&shm->w, b->w, __ATOMIC_RELEASE);
+        __atomic_store_n(&shm->h, b->h, __ATOMIC_RELEASE);
     }
 }
 static tt_console_sess *ensure_sess_locked(int def_w = 80, int def_h = 25)
@@ -254,7 +289,26 @@ struct PconVt {
     bool broken = false;
     int cx = 0, cy = 0;
     WORD attr = 0x07;
+    WCHAR pending_hi = 0;      /* trailing UTF-16 high surrogate awaiting low surrogate in next write */
 } pcon_vt;
+
+static void pcon_flush_hi(std::string &out)
+{
+    if (!pcon_vt.pending_hi) return;
+    pcon_vt.pending_hi = 0;
+    out += "\xEF\xBF\xBD";
+}
+static void pcon_append_surrogate_pair(std::string &out, WCHAR hi, WCHAR lo)
+{
+    const uint32_t cp = 0x10000u + (((uint32_t)(hi - 0xD800u) << 10) | (uint32_t)(lo - 0xDC00u));
+    const char utf8[4] = {
+        (char)(0xF0u | (cp >> 18)),
+        (char)(0x80u | ((cp >> 12) & 0x3Fu)),
+        (char)(0x80u | ((cp >> 6) & 0x3Fu)),
+        (char)(0x80u | (cp & 0x3Fu)),
+    };
+    out.append(utf8, 4);
+}
 
 static int pcon_out_fd()
 {
@@ -293,6 +347,7 @@ static void pcon_sgr(std::string &out, WORD a)
 {
     WORD old_a = pcon_vt.attr & 0xFFu, new_a = a & 0xFFu;
     if (new_a == old_a) return;
+    pcon_flush_hi(out);
     pcon_vt.attr = new_a;
     if (new_a == 0x07u) { out += "\033[m"; return; }
     auto ansi = [](int c) { return (c & 4 ? 1 : 0) | (c & 2 ? 2 : 0) | (c & 1 ? 4 : 0); };
@@ -309,6 +364,7 @@ static void pcon_sgr(std::string &out, WORD a)
 }
 static void pcon_move_abs(std::string &out, Buffer *b, int x, int y)
 {
+    pcon_flush_hi(out);
     int ry = y - b->window.Top;
     if (x == 0 && ry == 0) out += "\033[H";
     else { char s[32]; snprintf(s, sizeof s, "\033[%d;%dH", ry + 1, x + 1); out += s; }
@@ -316,6 +372,7 @@ static void pcon_move_abs(std::string &out, Buffer *b, int x, int y)
 }
 static void pcon_emit_cells(std::string &out, Buffer *b, int y, int x0, int x1)
 {
+    pcon_flush_hi(out);
     std::u16string run;
     for (int x = x0; x <= x1 && x < b->w; x++) {
         Cell &c = b->at(x, y);
@@ -323,7 +380,17 @@ static void pcon_emit_cells(std::string &out, Buffer *b, int y, int x0, int x1)
             if (!run.empty()) { out += tt_u16_to_utf8(run); run.clear(); }
             pcon_sgr(out, c.attr);
         }
-        run.push_back((char16_t)(c.ch >= 0x20 ? c.ch : ' '));
+        if (c.ch >= 0xD800 && c.ch <= 0xDBFF && x + 1 <= x1 && x + 1 < b->w) {
+            WCHAR lo = b->at(x + 1, y).ch;
+            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                run.push_back((char16_t)c.ch);
+                run.push_back((char16_t)lo);
+                x++;
+                continue;
+            }
+        }
+        if (c.ch >= 0xD800 && c.ch <= 0xDFFF) run.push_back((char16_t)0xFFFD);
+        else run.push_back((char16_t)(c.ch >= 0x20 ? c.ch : ' '));
     }
     if (!run.empty()) out += tt_u16_to_utf8(run);
     pcon_vt.cx = x1 + 1;
@@ -412,6 +479,7 @@ static void pcon_set_cursor(Buffer *b)
     if (b->cx == pcon_vt.cx && ry == pcon_vt.cy) return;
     std::string out;
     pcon_ensure_init(out);
+    pcon_flush_hi(out);
     if (ry == pcon_vt.cy && b->cx == pcon_vt.cx - 1) {
         out += '\b';
         pcon_vt.cx = b->cx;
@@ -484,6 +552,7 @@ void build_draw(std::string &out, Buffer *b, int x0, int y0, int x1, int y1)
 void draw(Buffer *b, int x0, int y0, int x1, int y1)
 {
     if (b != active || b->fd < 0) return;
+    b->sync_cursor = false;
     std::string out;
     build_draw(out, b, x0, y0, x1, y1);
     flush(b, out);
@@ -491,6 +560,7 @@ void draw(Buffer *b, int x0, int y0, int x1, int y1)
 void build_draw_all(std::string &out, Buffer *b)
 {
     if (b != active || b->fd < 0) return;
+    b->sync_cursor = false;
     out += "\033[2J";
     build_draw(out, b, 0, b->window.Top, b->w - 1, b->window.Bottom);
     out += b->cursor_visible ? "\033[?25h" : "\033[?25l";
@@ -542,6 +612,38 @@ Buffer *new_buffer(int w, int h)
     b->window = { 0, 0, (short)(w - 1), (short)(h - 1) };
     return b;
 }
+volatile sig_atomic_t out_resized = 0;
+
+static void sync_winch(Buffer *b)
+{
+    if (!b || !b->primary || b->fd < 0 || pcon_out_fd() >= 0) return;
+    if (!__atomic_load_n(&out_resized, __ATOMIC_ACQUIRE)) return;
+    __atomic_store_n(&out_resized, 0, __ATOMIC_RELEASE);
+    if (isatty(0) && !tt_tty_fg()) return;
+    struct winsize ws = {};
+    if (ioctl(b->fd, TIOCGWINSZ, &ws) || !ws.ws_col || !ws.ws_row) return;
+    int nw = ws.ws_col, nh = ws.ws_row;
+    if ((uint64_t)nw * (uint64_t)nh > MAX_CONSOLE_CELLS) return;
+    int old_ww = b->window.Right - b->window.Left + 1;
+    int old_wh = b->window.Bottom - b->window.Top + 1;
+    if (nw == old_ww && nh == old_wh) return;
+    bool track_term = (b->w == old_ww && b->h == old_wh);
+    int bw = track_term ? nw : (nw > b->w ? nw : b->w);
+    int bh = track_term ? nh : (nh > b->h ? nh : b->h);
+    SMALL_RECT_ prev_win = b->window;
+    if (bw != b->w || bh != b->h) {
+        if (!b->resize(bw, bh)) return;
+    }
+    int wl = track_term ? 0 : prev_win.Left;
+    int wt = track_term ? 0 : prev_win.Top;
+    if (wl + nw > b->w) wl = b->w - nw;
+    if (wl < 0) wl = 0;
+    if (wt + nh > b->h) wt = b->h - nh;
+    if (wt < 0) wt = 0;
+    b->window = { (short)wl, (short)wt, (short)(wl + nw - 1), (short)(wt + nh - 1) };
+    shm_push(b);
+}
+
 /* the terminal's buffer, made on first use */
 Buffer *primary(int fd)
 {
@@ -549,6 +651,7 @@ Buffer *primary(int fd)
         struct winsize ws = {};
         int w = 80, h = 25;
         uint32_t sflags = 0; int pw = 0, ph = 0;
+        if (fd >= 0 && isatty(fd) && pcon_out_fd() < 0) tt_console_ensure_winch();
         if (tt_spawn_console_info(&sflags, &pw, &ph) && (sflags & TT_SCON_PSEUDOCONSOLE) && pw > 0 && ph > 0) {
             w = pw; h = ph;
         } else if (fd >= 0 && !ioctl(fd, TIOCGWINSZ, &ws) && ws.ws_col && ws.ws_row && (uint64_t)ws.ws_col * (uint64_t)ws.ws_row <= MAX_CONSOLE_CELLS) {
@@ -557,7 +660,7 @@ Buffer *primary(int fd)
         tt_console_sess *s = ensure_sess_locked(w, h);
         int sw = (s && s->shm) ? __atomic_load_n(&s->shm->w, __ATOMIC_ACQUIRE) : 0;
         int sh = (s && s->shm) ? __atomic_load_n(&s->shm->h, __ATOMIC_ACQUIRE) : 0;
-        if (s && s->shm && sw > 0 && sh > 0 && (uint64_t)sw * (uint64_t)sh <= TT_CONSOLE_SHM_CELLS) {
+        if (s && s->shm && sw > 0 && sh > 0 && (uint64_t)sw * (uint64_t)sh <= MAX_CONSOLE_CELLS) {
             primary_buf = new (std::nothrow) Buffer;
             if (!primary_buf) return nullptr;
             primary_buf->primary = true;
@@ -582,6 +685,7 @@ Buffer *primary(int fd)
         if (!active) active = primary_buf;
     } else {
         shm_pull(primary_buf);
+        sync_winch(primary_buf);
     }
     return primary_buf;
 }
@@ -594,12 +698,12 @@ Buffer *buffer_of(HANDLE h)
     if (o) {
         if (o->u.custom.kind == CSB_KIND) {
             Buffer *b = (Buffer *)o->u.custom.data;
-            if (b && b->primary) shm_pull(b);
+            if (b && b->primary) { shm_pull(b); sync_winch(b); }
             return b;
         }
         if (o->u.custom.kind == TT_CONDRV_OUT_KIND) {
             Buffer *b = active ? active : primary(isatty(1) ? 1 : -1);
-            if (b && b->primary) shm_pull(b);
+            if (b && b->primary) { shm_pull(b); sync_winch(b); }
             return b;
         }
         return nullptr;
@@ -626,7 +730,132 @@ void scroll_up(Buffer *b)
 }
 void newline(Buffer *b) { b->cx = 0; b->delayed_eol = false; if (++b->cy >= b->h) { b->cy = b->h - 1; scroll_up(b); } }
 
-/* text into the model as processed output would place it; escape sequences are skipped */
+/* apply CSI cursor moves (CUP/HVP/CUU/CUD/CUF/CUB/CNL/CPL/CHA/VPA), erase (ED/EL), and SGR to the buffer model */
+static void apply_csi(Buffer *b, const WCHAR *params, size_t plen, WCHAR fin, int *x0, int *y0, int *x1, int *y1)
+{
+    if (plen > 0 && (params[0] == '?' || params[0] == '>' || params[0] == '<' || params[0] == '=')) return;
+    int p[16] = {};
+    size_t np = 0;
+    bool in_num = false;
+    for (size_t k = 0; k < plen; k++) {
+        WCHAR ch = params[k];
+        if (ch >= '0' && ch <= '9') {
+            if (!in_num) { if (np < 16) { p[np] = 0; in_num = true; } }
+            if (in_num && np < 16 && p[np] < 100000) p[np] = p[np] * 10 + (ch - '0');
+        } else if (ch == ';') {
+            if (!in_num && np < 16) p[np] = 0;
+            if (np < 16) np++;
+            in_num = false;
+        } else {
+            return;   /* intermediate or unknown parameter byte */
+        }
+    }
+    if (in_num && np < 16) np++;
+    auto p1 = [&](size_t idx) -> int { return (idx < np && p[idx] > 0) ? p[idx] : 1; };
+    auto p0 = [&](size_t idx) -> int { return idx < np ? p[idx] : 0; };
+    const int wt = b->window.Top < 0 ? 0 : (b->window.Top < b->h ? b->window.Top : b->h - 1);
+    const int wb = b->window.Bottom < wt ? wt : (b->window.Bottom < b->h ? b->window.Bottom : b->h - 1);
+    auto clamp_i = [](int v, int lo, int hi) -> int { return v < lo ? lo : (v > hi ? hi : v); };
+    auto mark = [&](int x, int y) {
+        if (!x0 || !y0 || !x1 || !y1) return;
+        if (*y0 > y || (*y0 == y && *x0 > x)) { *x0 = x; *y0 = y; }
+        if (*y1 < y || (*y1 == y && *x1 < x)) { *x1 = x; *y1 = y; }
+    };
+    auto clear_range = [&](int sx, int sy, int ex, int ey) {
+        for (int y = sy; y <= ey; y++) {
+            int lx = (y == sy) ? sx : 0;
+            int rx = (y == ey) ? ex : (b->w - 1);
+            for (int x = lx; x <= rx; x++) b->at(x, y) = Cell{ ' ', b->attr };
+            if (lx <= rx) { mark(lx, y); mark(rx, y); }
+        }
+    };
+    switch (fin) {
+    case 'H': case 'f':
+        b->cy = clamp_i(wt + p1(0) - 1, wt, wb);
+        b->cx = clamp_i(p1(1) - 1, 0, b->w - 1);
+        b->delayed_eol = false;
+        break;
+    case 'A':
+        b->cy = clamp_i(b->cy - p1(0), wt, wb);
+        b->delayed_eol = false;
+        break;
+    case 'B':
+        b->cy = clamp_i(b->cy + p1(0), wt, wb);
+        b->delayed_eol = false;
+        break;
+    case 'C':
+        b->cx = clamp_i(b->cx + p1(0), 0, b->w - 1);
+        b->delayed_eol = false;
+        break;
+    case 'D':
+        b->cx = clamp_i(b->cx - p1(0), 0, b->w - 1);
+        b->delayed_eol = false;
+        break;
+    case 'E':
+        b->cy = clamp_i(b->cy + p1(0), wt, wb);
+        b->cx = 0;
+        b->delayed_eol = false;
+        break;
+    case 'F':
+        b->cy = clamp_i(b->cy - p1(0), wt, wb);
+        b->cx = 0;
+        b->delayed_eol = false;
+        break;
+    case 'G': case '`':
+        b->cx = clamp_i(p1(0) - 1, 0, b->w - 1);
+        b->delayed_eol = false;
+        break;
+    case 'd':
+        b->cy = clamp_i(wt + p1(0) - 1, wt, wb);
+        b->delayed_eol = false;
+        break;
+    case 'J': {
+        int m = p0(0);
+        b->delayed_eol = false;
+        if (m == 0) clear_range(b->cx, b->cy, b->w - 1, wb);
+        else if (m == 1) clear_range(0, wt, b->cx, b->cy);
+        else if (m == 2 || m == 3) clear_range(0, wt, b->w - 1, wb);
+        break;
+    }
+    case 'K': {
+        int m = p0(0);
+        b->delayed_eol = false;
+        if (m == 0) clear_range(b->cx, b->cy, b->w - 1, b->cy);
+        else if (m == 1) clear_range(0, b->cy, b->cx, b->cy);
+        else if (m == 2) clear_range(0, b->cy, b->w - 1, b->cy);
+        break;
+    }
+    case 'm': {
+        auto win_col = [](int c) -> WORD { return (WORD)((c & 1 ? 4 : 0) | (c & 2 ? 2 : 0) | (c & 4 ? 1 : 0)); };
+        if (np == 0) { b->attr = 0x07; b->vt_bold = false; break; }
+        for (size_t k = 0; k < np; k++) {
+            int v = p[k];
+            if (v == 0) { b->attr = 0x07; b->vt_bold = false; }
+            else if (v == 1) { b->vt_bold = true; b->attr |= 0x08; }
+            else if (v == 4) b->attr |= 0x8000;
+            else if (v == 7) b->attr |= 0x4000;
+            else if (v == 22) { b->vt_bold = false; b->attr &= ~0x08; }
+            else if (v == 24) b->attr &= ~0x8000;
+            else if (v == 27) b->attr &= ~0x4000;
+            else if (v >= 30 && v <= 37) b->attr = (WORD)((b->attr & ~0x0Fu) | win_col(v - 30) | (b->vt_bold ? 0x08 : 0));
+            else if (v == 39) b->attr = (WORD)((b->attr & ~0x0Fu) | 0x07 | (b->vt_bold ? 0x08 : 0));
+            else if (v >= 40 && v <= 47) b->attr = (WORD)((b->attr & ~0xF0u) | (win_col(v - 40) << 4));
+            else if (v == 49) b->attr = (WORD)(b->attr & ~0xF0u);
+            else if (v >= 90 && v <= 97) b->attr = (WORD)((b->attr & ~0x0Fu) | win_col(v - 90) | 0x08);
+            else if (v >= 100 && v <= 107) b->attr = (WORD)((b->attr & ~0xF0u) | ((win_col(v - 100) | 0x08) << 4));
+            else if ((v == 38 || v == 48) && k + 1 < np) {
+                if (p[k + 1] == 5) k += 2;
+                else if (p[k + 1] == 2) k += 4;
+            }
+        }
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+/* text into the model as processed output would place it; VT CSI cursor/erase/SGR update the model */
 void put_text(Buffer *b, const WCHAR *s, size_t n, int *x0, int *y0, int *x1, int *y1)
 {
     bool processed = b->mode & ENABLE_PROCESSED_OUTPUT, wrap = b->mode & ENABLE_WRAP_AT_EOL_OUTPUT;
@@ -635,7 +864,13 @@ void put_text(Buffer *b, const WCHAR *s, size_t n, int *x0, int *y0, int *x1, in
     for (size_t i = 0; i < n; i++) {
         WCHAR c = s[i];
         if (processed && c == 0x1B && (b->mode & 4) && i + 1 < n) {   /* VT sequence: CSI ... final, OSC ... BEL/ST, ESC x */
-            if (s[i + 1] == '[') { i += 2; while (i < n && !(s[i] >= 0x40 && s[i] <= 0x7E)) i++; continue; }
+            if (s[i + 1] == '[') {
+                size_t p0 = i + 2;
+                i += 2;
+                while (i < n && !(s[i] >= 0x40 && s[i] <= 0x7E)) i++;
+                if (i < n) apply_csi(b, s + p0, i - p0, s[i], x0, y0, x1, y1);
+                continue;
+            }
             if (s[i + 1] == ']') { i += 2; while (i < n && s[i] != 7 && !(s[i] == 0x1B && i + 1 < n && s[i + 1] == '\\')) i++; if (i < n && s[i] == 0x1B) i++; continue; }
             i++;
             continue;
@@ -818,8 +1053,17 @@ static void pcon_write_console(Buffer *b, const WCHAR *s, size_t n)
     for (size_t i = 0; i < n; i++) {
         WCHAR c = s[i];
         if (processed && c == 0x1B && vt_mode && i + 1 < n) {
+            if (active_pcon) pcon_flush_hi(out);
             size_t st = i;
-            if (s[i + 1] == '[') { i += 2; while (i < n && !(s[i] >= 0x40 && s[i] <= 0x7E)) i++; }
+            if (s[i + 1] == '[') {
+                size_t p0 = i + 2;
+                i += 2;
+                while (i < n && !(s[i] >= 0x40 && s[i] <= 0x7E)) i++;
+                if (i < n) {
+                    apply_csi(b, s + p0, i - p0, s[i], nullptr, nullptr, nullptr, nullptr);
+                    if (active_pcon) { pcon_vt.cx = b->cx; pcon_vt.cy = b->cy - b->window.Top; pcon_vt.attr = b->attr & 0xFFu; }
+                }
+            }
             else if (s[i + 1] == ']') { i += 2; while (i < n && s[i] != 7 && !(s[i] == 0x1B && i + 1 < n && s[i + 1] == '\\')) i++; if (i < n && s[i] == 0x1B) i++; }
             else i++;
             if (active_pcon) out += tt_u16_to_utf8(s + st, (i < n ? i : n - 1) - st + 1);
@@ -828,12 +1072,14 @@ static void pcon_write_console(Buffer *b, const WCHAR *s, size_t n)
         }
         if (processed) {
             if (c == '\r') {
+                if (active_pcon) pcon_flush_hi(out);
                 b->cx = 0; b->delayed_eol = false; start_x = 0;
                 if (active_pcon) { out += '\r'; pcon_vt.cx = 0; }
                 prev_cr = true;
                 continue;
             }
             if (c == '\n') {
+                if (active_pcon) pcon_flush_hi(out);
                 newline(b); start_x = 0;
                 if (active_pcon) {
                     out += prev_cr ? "\n" : "\r\n";
@@ -844,6 +1090,7 @@ static void pcon_write_console(Buffer *b, const WCHAR *s, size_t n)
                 continue;
             }
             if (c == '\b') {
+                if (active_pcon) pcon_flush_hi(out);
                 b->delayed_eol = false;
                 if (b->cx > 0) {
                     b->cx--;
@@ -853,6 +1100,7 @@ static void pcon_write_console(Buffer *b, const WCHAR *s, size_t n)
                 continue;
             }
             if (c == '\t') {
+                if (active_pcon) pcon_flush_hi(out);
                 b->delayed_eol = false;
                 int to = (b->cx / 8 + 1) * 8; if (to >= b->w) to = b->w - 1;
                 while (b->cx < to) {
@@ -867,6 +1115,7 @@ static void pcon_write_console(Buffer *b, const WCHAR *s, size_t n)
         }
         prev_cr = false;
         if (b->delayed_eol) {
+            if (active_pcon) pcon_flush_hi(out);
             newline(b); start_x = 0;
             if (active_pcon) {
                 out += "\r\n";
@@ -876,8 +1125,23 @@ static void pcon_write_console(Buffer *b, const WCHAR *s, size_t n)
         }
         b->at(b->cx, b->cy) = Cell{ c, b->attr };
         if (active_pcon) {
-            char16_t u16 = (char16_t)(c >= 0x20 ? c : ' ');
-            out += tt_u16_to_utf8(&u16, 1);
+            if (pcon_vt.pending_hi) {
+                if (c >= 0xDC00 && c <= 0xDFFF) {
+                    pcon_append_surrogate_pair(out, pcon_vt.pending_hi, c);
+                    pcon_vt.pending_hi = 0;
+                } else {
+                    pcon_flush_hi(out);
+                    if (c >= 0xD800 && c <= 0xDBFF) pcon_vt.pending_hi = c;
+                    else { char16_t u16 = (char16_t)(c >= 0x20 ? c : ' '); out += tt_u16_to_utf8(&u16, 1); }
+                }
+            } else if (c >= 0xD800 && c <= 0xDBFF) {
+                pcon_vt.pending_hi = c;
+            } else if (c >= 0xDC00 && c <= 0xDFFF) {
+                out += "\xEF\xBF\xBD";
+            } else {
+                char16_t u16 = (char16_t)(c >= 0x20 ? c : ' ');
+                out += tt_u16_to_utf8(&u16, 1);
+            }
         }
         if (b->cx + 1 < b->w) {
             b->cx++;
@@ -1080,6 +1344,8 @@ void tt_console_written(int fd, const void *buf, size_t n)
     }
     free(raw_u);
 }
+void tt_console_output_winch(void) { __atomic_store_n(&out_resized, 1, __ATOMIC_RELEASE); }
+
 /* file.cpp: WriteFile on an off-screen buffer or ConDrv\Output handle; false when h is neither */
 bool tt_console_buffer_write(HANDLE h, const void *buf, DWORD n, DWORD *written, BOOL *ok)
 {
@@ -1096,6 +1362,16 @@ bool tt_console_buffer_write(HANDLE h, const void *buf, DWORD n, DWORD *written,
         if (!b) { tt_set_last_error(ERROR_INVALID_HANDLE); *ok = FALSE; return true; }
         if (pcon_out_fd() >= 0) {
             if (w.data && w.len) pcon_write_console(b, w.data, w.len);
+        } else if (b == active && b->primary && b->fd >= 0) {
+            if (w.data && w.len) {
+                std::string out;
+                if (b->sync_cursor) { b->sync_cursor = false; move(out, b, b->cx, b->cy); }
+                out += tt_u16_to_utf8(w.data, w.len);
+                flush_fd(b->fd, out);
+                int x0 = b->w, y0 = b->h, x1 = -1, y1 = -1;
+                put_text(b, w.data, w.len, &x0, &y0, &x1, &y1);
+                shm_push(b);
+            }
         } else {
             int x0 = b->w, y0 = b->h, x1 = -1, y1 = -1;
             if (w.data && w.len) put_text(b, w.data, w.len, &x0, &y0, &x1, &y1);
@@ -1120,6 +1396,16 @@ static BOOL write_console_w_host(HANDLE h, const WCHAR *s, DWORD n, DWORD *writt
         if (!b) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         if (pcon_out_fd() >= 0) {
             if (n) pcon_write_console(b, s, n);
+        } else if (b == active && b->primary && b->fd >= 0) {
+            if (n) {
+                std::string out;
+                if (b->sync_cursor) { b->sync_cursor = false; move(out, b, b->cx, b->cy); }
+                out += tt_u16_to_utf8(s, n);
+                flush_fd(b->fd, out);
+                int x0 = b->w, y0 = b->h, x1 = -1, y1 = -1;
+                put_text(b, s, n, &x0, &y0, &x1, &y1);
+                shm_push(b);
+            }
         } else {
             int x0 = b->w, y0 = b->h, x1 = -1, y1 = -1;
             if (n) put_text(b, s, n, &x0, &y0, &x1, &y1);
@@ -1282,7 +1568,7 @@ static WINAPI BOOL tt_SetConsoleScreenBufferInfoEx(HANDLE h, const CSBIEX_ *i)
         if (!b->resize(in.dwSize.X, in.dwSize.Y)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     }
     if (in.dwCursorPosition.X >= 0 && in.dwCursorPosition.X < b->w && in.dwCursorPosition.Y >= 0 && in.dwCursorPosition.Y < b->h) { b->cx = in.dwCursorPosition.X; b->cy = in.dwCursorPosition.Y; }
-    b->attr = in.wAttributes; b->popup = in.wPopupAttributes;
+    b->attr = in.wAttributes; b->popup = in.wPopupAttributes; b->vt_bold = false;
     memcpy(b->colors, in.ColorTable, sizeof b->colors);
     shm_push(b);
     draw_all(b);
@@ -1295,6 +1581,7 @@ static WINAPI BOOL tt_SetConsoleTextAttribute(HANDLE h, WORD a)
     if (!b) return FALSE;
     if (a & 0x2000) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* the one bit no attribute has (conhost) */
     b->attr = a;
+    b->vt_bold = false;
     shm_push(b);
     std::string out; sgr(out, a); flush(b, out);
     return TRUE;
@@ -1307,6 +1594,7 @@ static WINAPI BOOL tt_SetConsoleCursorPosition(HANDLE h, COORD_ c)
     if (c.X < 0 || c.Y < 0 || c.X >= b->w || c.Y >= b->h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     b->cx = c.X; b->cy = c.Y;
     b->delayed_eol = false;
+    b->sync_cursor = false;
     if (b->cy < b->window.Top || b->cy > b->window.Bottom) {   /* the window follows the cursor */
         int hgt = b->window.Bottom - b->window.Top;
         b->window.Top = (short)(b->cy < b->window.Top ? b->cy : b->cy - hgt);
@@ -2081,9 +2369,13 @@ bool tt_console_sess_attach_fd(int fd)
         active = nullptr;
     }
     primary(-1);
-    /* (bug: the terminal showed nothing more.) Only when the console's memory knows where the cursor is: a process that comes to a
-     * console never asks the terminal, it would read what was typed for another one */
-    if (s->shm->has_window && isatty(1) && __atomic_load_n(&s->shm->tty.asked, __ATOMIC_RELAXED) && primary_buf) primary_buf->fd = 1;
+    /* Attach to the terminal without querying ESC[6n] at startup (CON-3-R1); if the console already knows the
+     * cursor position, sync it once on the next CONOUT$ write (keeps attach row placement without redraw storms). */
+    if (s->shm->has_window && isatty(1) && primary_buf) {
+        primary_buf->fd = 1;
+        primary_buf->sync_cursor = __atomic_load_n(&s->shm->tty.asked, __ATOMIC_RELAXED) != 0;
+        tt_console_ensure_winch();
+    }
     return true;
 }
 static bool sess_has_live_pids(tt_console_shm *shm)

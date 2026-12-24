@@ -5911,6 +5911,72 @@ run "test_launcher_web_mf_1440 cp932 (PSTR-1: UrlCanonicalizeA and UrlCombineA u
 run "test_installers_wmi_1440 msi (DL-4 cabinet in-use targets, IND-1 dead MSI registry/service/shortcut undo, H7S-6 long TEMP)" "TEST_INSTALLERS_WMI_1440 msi OK" sh -c 'd=$(mktemp -d) || exit 1; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_PREFIX="$d" ../titania test_installers_wmi_1440.exe msi; rc=$?; ../titania --kill-prefix "$d" >/dev/null; rm -rf "$d"; exit $rc'
 run "test_installers_wmi_1440 setup_wmi_ver (SW-1 AddReg/DelReg errors, SWR-8 catroot verify, SWR-4 StdRegProv, SW-9 SWbem ExecMethod, IV-6 VerInstallFile, TMR-6/UNF-7 Y2038)" "TEST_INSTALLERS_WMI_1440 setup_wmi_ver OK" sh -c 'd=$(mktemp -d) || exit 1; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_PREFIX="$d" ../titania test_installers_wmi_1440.exe setup_wmi_ver "$d"; rc=$?; ../titania --kill-prefix "$d" >/dev/null; rm -rf "$d"; exit $rc'
 run "test_loader_actctx_nls_1440 (H7P-15, ACX-2, ACX-12, KL-28, KL-29, NLS2-2, NLS2-3, NLS2-4, GFX-22: ntdll_ldr bounded read, QueryActCtxW HMODULE/ADDR, .exe.local, Wine/SxS path round-trip, MUI satellites, SetLocaleInfo persistence, 140 Win11 code pages, load-time dcomp attach)" "TEST_LOADER_ACTCTX_NLS_1440 all OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_BUNDLED=1 TITANIA_STRICT=1 ../titania test_loader_actctx_nls_1440.exe
+run "test_console_tty_1440 core (PCN-4 >64K buffer + xproc, PCN-6 ConPTY surrogate UTF-8, PCN-9 VT model CSI/ED/EL/SGR, CO-3 shared input queue, H7S-9 notify HWND pruning)" "TEST_CONSOLE_TTY_1440 CORE OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_console_tty_1440.exe core </dev/null
+run "test_console_tty_1440 pty (PCN-3 SIGWINCH resize CSBI, PCN-5 CONOUT$ colors & no redraw storm, CON-3 silent parent AttachConsole CONOUT$)" "TEST_CONSOLE_TTY_1440 PTY OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 python3 -I -c '
+import fcntl, os, pty, select, struct, subprocess, sys, termios, time
+def set_ws(fd, cols, rows):
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+def run_pty(mode, cols=80, rows=25, hook=None):
+    m, s = pty.openpty()
+    set_ws(m, cols, rows)
+    def preexec():
+        os.setsid()
+        fcntl.ioctl(s, termios.TIOCSCTTY, 0)
+    p = subprocess.Popen(["../titania", "test_console_tty_1440.exe", mode], stdin=s, stdout=s, stderr=s, preexec_fn=preexec, close_fds=True)
+    os.close(s)
+    buf = bytearray()
+    step = 0
+    dead = time.monotonic() + 5.0
+    answered = 0
+    while time.monotonic() < dead:
+        r, _, _ = select.select([m], [], [], 0.05)
+        if r:
+            try:
+                d = os.read(m, 8192)
+            except OSError:
+                break
+            if not d:
+                break
+            buf.extend(d)
+            while buf.count(b"\x1b[6n") > answered:
+                answered += 1
+                os.write(m, b"\x1b[1;1R")
+            if hook:
+                step = hook(m, buf, step)
+        elif p.poll() is not None:
+            break
+    if p.poll() is None:
+        p.kill()
+    rc = p.wait(timeout=2)
+    os.close(m)
+    return rc, bytes(buf)
+def h_resize(m, buf, step):
+    if step == 0 and b"@READY1" in buf:
+        set_ws(m, 132, 43)
+        os.write(m, b"1\n")
+        return 1
+    if step == 1 and b"@READY2" in buf:
+        set_ws(m, 90, 30)
+        os.write(m, b"2\n")
+        return 2
+    return step
+errs = []
+rc, out = run_pty("pty-resize", 80, 25, h_resize)
+if rc != 0 or b"INIT=80x25:0,0,79,24" not in out or b"AFTER1=132x43:0,0,131,42" not in out or b"AFTER2=90x30:0,0,89,29" not in out:
+    errs.append("PCN-3 resize rc=%s out=%r" % (rc, out))
+rc, out = run_pty("pty-pcn5", 80, 25)
+i1, i2 = out.find(b"@LINES_BEGIN"), out.find(b"@LINES_END")
+line_bytes = (i2 - i1) if (i1 >= 0 and i2 > i1) else 99999
+if rc != 0 or b"\x1b[31mPCN5RED\x1b[0m" not in out or b"\x1b[32mPCN5GRN\x1b[0m" not in out or line_bytes > 500:
+    errs.append("PCN-5 conout rc=%s line_bytes=%d out=%r" % (rc, line_bytes, out[:400]))
+rc, out = run_pty("pty-con3", 80, 25)
+if rc != 0 or b"CON3_STD_OK" not in out or b"CON3_CONOUT_OK" not in out or b"\x1b[6n" in out:
+    errs.append("CON-3 silent attach rc=%s out=%r" % (rc, out))
+if errs:
+    sys.stderr.write("\n".join(errs) + "\n")
+    sys.exit(1)
+print("TEST_CONSOLE_TTY_1440 PTY OK")
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
