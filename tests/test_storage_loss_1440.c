@@ -1,12 +1,14 @@
 /* Compound files and saved files that lost data (Wave 1440).
  *   flush    streams the program makes inside its ILockBytes while a storage in direct mode is written (OS-3)
+ *   endless  the program changes the storage in every WriteAt: what was there before the Commit is in the file (STL-10)
  *   raise    an exception out of the program's ILockBytes during a Commit (DL2-21)
  *   readers  looking at a compound file whether it can be opened keeps no other reader away (OS-1)
  *   nested   storages far inside each other, the outermost released first (OS-2)
  *   memory   a large stream written in small pieces: a write does not copy the list of its sectors (DL2-11)
  *   flags    FILE_FLAG_NO_BUFFERING for a docfile (CONST-28)
- *   targets  ADODB.Stream::SaveToFile and IPersistFile::Save to NUL, to a pipe, over a file with a second name
- *   full DIR the same two savers on a full disk: DIR is on a small file system of its own (tests/file_saves.sh)
+ *   targets  five savers to NUL, to a pipe, over a file with a second name, over one that is not shared for writing. A guard:
+ *            it passed before the repair (S-L) too, which put another way of writing under them
+ *   full DIR the same savers on a full disk: DIR is on a small file system of its own (tests/file_saves.sh)
  *   open100, small1M: only for measuring (instructions with perf stat) */
 #define COBJMACROS
 #define _WIN32_WINNT 0x0A00
@@ -83,13 +85,14 @@ static IStorage *reopen(const disk *d, disk *c)
 }
 
 /* ================================================================== flush */
-static IStorage *g_in; static int g_left, g_made, g_deep, g_commits, g_skip; static ULONGLONG g_only;
+static IStorage *g_in; static IStream *g_log; static int g_left, g_made, g_deep, g_commits, g_skip; static ULONGLONG g_only;
 static void make_one(ULONGLONG at)
 {
     WCHAR n[150] = { 0 }; IStream *o = NULL; ULONG w;   /* (300 bytes: a chain of mini sectors) */
     if (!g_deep && g_skip > 0 && g_skip--) return;
     if (!g_left || g_deep || (g_only && at)) return;   /* (g_only: only while the header is written) */
     g_deep = 1; g_left--;
+    if (g_log) { n[0] = (WCHAR)g_made; if (!IStream_Write(g_log, n, sizeof n, &w) && w == sizeof n) g_made++; g_deep = 0; return; }
     wsprintfW(n, L"late%d", g_made);
     if (!IStorage_CreateStream(g_in, n, RW_EX, 0, 0, &o)) { if (!IStream_Write(o, n, sizeof n, &w) && w == sizeof n) g_made++; IStream_Release(o); }
     if (g_commits) HR(IStorage_Commit(g_in, STGC_DEFAULT), S_OK);
@@ -133,17 +136,34 @@ static void flush(void)
         IStorage_Release(root); free(c.p); free(d.p);
     }
     CHECK(m > 3, "only %u WriteAt", m - 1);
-    {   /* a program that never stops: an error, not S_OK. Once it stops the next Commit has everything */
-        disk d = { { &dk_vtbl }, 1, NULL, 0, NULL }, c; IStorage *root = NULL, *r;
-        HR(StgCreateDocfileOnILockBytes(&d.iface, STGM_CREATE | RW_EX, 0, &root), S_OK); put(root, L"first", "one", 3);
-        g_in = root; g_made = 0; g_left = -1; g_only = 1; g_commits = 0; d.on_write = make_one;
-        HR(IStorage_Commit(root, STGC_DEFAULT), STG_E_WRITEFAULT);
-        d.on_write = NULL; HR(IStorage_Commit(root, STGC_DEFAULT), S_OK);
-        r = reopen(&d, &c);
-        for (bad = k = 0; r && k < g_made; k++) { IStream *o = NULL; WCHAR n[16]; wsprintfW(n, L"late%d", k); if (IStorage_OpenStream(r, n, NULL, RD_EX, 0, &o)) bad++; else IStream_Release(o); }
-        CHECK(r && !bad && g_made > 20, "after a flush that was given up: %d of %d streams are lost", bad, g_made);
+}
+/* ================================================================== endless */
+static void endless(void)
+{
+    unsigned m; int k, how, bad;
+    /* a program that changes the storage in every WriteAt (0: a stream made in the header's, 1: in each, 2: with a Commit too,
+     * 3: a log that grows): Commit is S_OK, as before. All that was there before it is in the file then, the rest after the next one */
+    for (m = 0; m < 2; m++) for (how = 0; how < 4; how++) {
+        disk d = { { &dk_vtbl }, 1, NULL, 0, NULL }, c; IStorage *root = NULL, *r; ULONG len = m ? 200000 : 3000, got = 0; BYTE *two = malloc(len); STATSTG st;
+        for (k = 0; k < (int)len; k++) two[k] = (BYTE)(k * 7 + k / 251);
+        HR(StgCreateDocfileOnILockBytes(&d.iface, STGM_CREATE | RW_EX, 0, &root), S_OK); put(root, L"first", two, len);
+        g_log = NULL; if (how == 3) HR(IStorage_CreateStream(root, L"log", RW_EX, 0, 0, &g_log), S_OK);
+        g_in = root; g_made = 0; g_left = -1; g_only = !how; g_commits = how == 2; d.on_write = make_one;
+        HR(IStorage_Commit(root, STGC_DEFAULT), S_OK); d.on_write = NULL;
+        CHECK(g_made > 100, "%lu bytes, way %d: only %d changes", len, how, g_made);
+        r = reopen(&d, &c); CHECK(r && is(r, L"first", two, len), "%lu bytes, way %d: what was there before the Commit is not in the file", len, how);
         if (r) IStorage_Release(r);
-        IStorage_Release(root); free(c.p); free(d.p);
+        free(c.p);
+        if (g_log) IStream_Release(g_log);
+        if (m) HR(IStorage_Commit(root, STGC_DEFAULT), S_OK); else IStorage_Release(root);
+        r = reopen(&d, &c); CHECK(r && is(r, L"first", two, len), "%lu bytes, way %d: the stream after the next Commit", len, how);
+        for (bad = k = 0; r && how != 3 && k < g_made; k++) { WCHAR n[150]; memset(n, 0, sizeof n); wsprintfW(n, L"late%d", k); bad += !is(r, n, n, sizeof n); }
+        if (r && how == 3) { IStream *o = NULL; WCHAR n[150]; HR(IStorage_OpenStream(r, L"log", NULL, RD_EX, 0, &o), S_OK);
+            if (o) { HR(IStream_Stat(o, &st, STATFLAG_NONAME), S_OK); for (k = 0; k < g_made; k++) { IStream_Read(o, n, sizeof n, &got); bad += got != sizeof n || n[0] != k; } bad += st.cbSize.QuadPart != g_made * sizeof n; IStream_Release(o); } }
+        CHECK(!bad, "%lu bytes, way %d: %d of %d changes are lost after the next Commit", len, how, bad, g_made);
+        if (r) IStorage_Release(r);
+        if (m) IStorage_Release(root);
+        free(c.p); free(d.p); free(two); g_log = NULL;
     }
 }
 
@@ -310,6 +330,43 @@ static HRESULT link_save(const WCHAR *file, ULONG len)
     HR(IShellLinkW_QueryInterface(l, &IID_IPersistFile, (void **)&p), S_OK);
     h = IPersistFile_Save(p, file, FALSE); IPersistFile_Release(p); IShellLinkW_Release(l); return h;
 }
+/* an InternetShortcut, HlinkCreateShortcutFromString, CreateDeltaW */
+static const CLSID clsid_url = { 0xFBF23B40, 0xE3F0, 0x101B, { 0x84, 0x88, 0, 0xAA, 0, 0x3E, 0x56, 0xF8 } };
+static const IID iid_url = { 0xCABB0DA0, 0xDA57, 0x11CF, { 0x99, 0x74, 0, 0x20, 0xAF, 0xD7, 0x97, 0x62 } };
+static HRESULT url_save(const WCHAR *file, const WCHAR *url)
+{
+    IUnknown *u = NULL; IPersistFile *p = NULL; HRESULT h;
+    HR(CoCreateInstance(&clsid_url, NULL, CLSCTX_INPROC_SERVER, &iid_url, (void **)&u), S_OK); if (!u) return E_FAIL;
+    HR(((HRESULT (WINAPI *)(void *, const WCHAR *, DWORD))(*(void ***)u)[3])(u, url, 0), S_OK); HR(IUnknown_QueryInterface(u, &IID_IPersistFile, (void **)&p), S_OK);
+    h = IPersistFile_Save(p, file, FALSE); IPersistFile_Release(p); IUnknown_Release(u); return h;
+}
+static HRESULT hlink_save(const WCHAR *file, const WCHAR *url)
+{
+    HRESULT (WINAPI *f)(DWORD, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, WCHAR **, DWORD) = (void *)GetProcAddress(LoadLibraryA("hlink.dll"), "HlinkCreateShortcutFromString");
+    WCHAR dir[MAX_PATH] = L"\\\\.", *b = wcsrchr(file, L'\\'), *made = NULL; HRESULT h;
+    if (b) lstrcpynW(dir, file, (int)(b - file) + 1);
+    h = f(0, url, NULL, dir, b ? b + 1 : file, &made, 0); CoTaskMemFree(made); return h;
+}
+static HRESULT delta_save(const WCHAR *file, ULONG len)
+{
+    typedef struct { const void *p; SIZE_T n; BOOL edit; } input;
+    BOOL (WINAPI *f)(LONGLONG, LONGLONG, LONGLONG, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, input, const FILETIME *, UINT, const WCHAR *) = (void *)GetProcAddress(LoadLibraryA("msdelta.dll"), "CreateDeltaW");
+    WCHAR dir[MAX_PATH], from[MAX_PATH]; input none = { 0 }; DWORD w, x = 1; ULONG k; BYTE *b = malloc(len); HANDLE h; BOOL ok;
+    for (k = 0; k < len; k++) { x = x * 1103515245 + 12345; b[k] = (BYTE)(x >> 16); }   /* (which cannot be packed) */
+    GetTempPathW(MAX_PATH, dir); GetTempFileNameW(dir, L"df", 0, from); h = CreateFileW(from, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); WriteFile(h, b, len, &w, NULL); CloseHandle(h); free(b);
+    ok = f(1 /* DELTA_FILE_TYPE_RAW */, 0, 0, NULL, from, NULL, NULL, none, NULL, 0, file); DeleteFileW(from); return ok ? S_OK : E_FAIL;
+}
+/* saver k writes file; size 0: a few bytes, 1: more, 2: more than the full disk takes */
+#define SAVERS 5
+static HRESULT save(int k, const WCHAR *file, int size)
+{
+    static const ULONG times[] = { 2, 2000, 5000 }, chars[] = { 10, 900, 9000 }; WCHAR *url; ULONG n; HRESULT h;
+    if (k == 0) return ado_save(file, "text", times[size], 2);
+    if (k == 1) return link_save(file, chars[size]);
+    if (k == 4) return delta_save(file, chars[size]);
+    url = malloc((chars[size] + 12) * 2); lstrcpyW(url, L"http://a/"); for (n = 9; n < chars[size] + 10; n++) url[n] = L'a' + n % 26; url[n] = 0;
+    h = k == 2 ? url_save(file, url) : hlink_save(file, url); free(url); return h;
+}
 static BYTE *slurp(const WCHAR *f, DWORD *n)
 {
     HANDLE h = CreateFileW(f, GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL); BYTE *b; DWORD size;
@@ -321,19 +378,18 @@ static void targets(void)
 {
     int k; DWORD n, len; BYTE *a, *b; WCHAR two[MAX_PATH];
     temp_file(); lstrcpyW(two, g_file); lstrcatW(two, L".2");
-    for (k = 0; k < 2; k++) {
+    for (k = 0; k < SAVERS; k++) {
         HANDLE p, t, r; DWORD got = 0;
-        #define SAVE(file, big) (k ? link_save(file, (big) ? 900 : 10) : ado_save(file, "text", (big) ? 2000 : 2, 2))
-        HR(SAVE(L"NUL", 0), S_OK);
+        HR(save(k, L"NUL", 0), S_OK);
         p = CreateNamedPipeW(L"\\\\.\\pipe\\tt_storage_loss", PIPE_ACCESS_INBOUND, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 65536, 65536, 0, NULL);
-        t = CreateThread(NULL, 0, pipe_reader, p, 0, NULL); HR(SAVE(L"\\\\.\\pipe\\tt_storage_loss", 0), S_OK);
+        t = CreateThread(NULL, 0, pipe_reader, p, 0, NULL); HR(save(k, L"\\\\.\\pipe\\tt_storage_loss", 0), S_OK);
         CHECK(!WaitForSingleObject(t, 5000) && GetExitCodeThread(t, &got) && got > 0, "saver %d into a pipe: %lu bytes arrived", k, got); CloseHandle(t); CloseHandle(p);
         /* over a longer and over a shorter file, which has a second name and is open in a program that shares it for writing too */
-        DeleteFileW(g_file); DeleteFileW(two); HR(SAVE(g_file, 1), S_OK); a = slurp(g_file, &len); HR(SAVE(g_file, 0), S_OK); free(slurp(g_file, &n));
+        DeleteFileW(g_file); DeleteFileW(two); HR(save(k, g_file, 1), S_OK); a = slurp(g_file, &len); HR(save(k, g_file, 0), S_OK); free(slurp(g_file, &n));
         CHECK(n && n < len, "saver %d: %lu bytes over %lu", k, n, len);
-        CHECK(CreateHardLinkW(two, g_file, NULL), "CreateHardLink: %lu", GetLastError()); HR(SAVE(two, 1), S_OK); b = slurp(g_file, &n);
+        CHECK(CreateHardLinkW(two, g_file, NULL), "CreateHardLink: %lu", GetLastError()); HR(save(k, two, 1), S_OK); b = slurp(g_file, &n);
         CHECK(n == len && !memcmp(a, b, n), "saver %d: the file's other name has the old content", k); free(a); free(b);
-        r = CreateFileW(g_file, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL); n = SAVE(g_file, 0); CloseHandle(r);
+        r = CreateFileW(g_file, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL); n = save(k, g_file, 0); CloseHandle(r);
         CHECK(FAILED((HRESULT)n), "saver %d wrote to a file that is not shared for writing: %08lx", k, n); free(slurp(g_file, &n)); CHECK(n == len, "saver %d: the refused file has %lu bytes, not %lu", k, n, len);
         DeleteFileW(two);
     }
@@ -343,16 +399,16 @@ static void targets(void)
 static void full(const char *dir)
 {
     int k; DWORD n, len, w; BYTE *a, *b, z[65536] = { 0 }; WCHAR fill[MAX_PATH]; HANDLE f;
-    for (k = 0; k < 2; k++) {
+    for (k = 0; k < SAVERS; k++) {
         wsprintfW(g_file, L"%hs\\saved%d.%s", dir, k, k ? L"lnk" : L"txt"); wsprintfW(fill, L"%hs\\fill", dir);
-        HR(SAVE(g_file, 0), S_OK); a = slurp(g_file, &len); CHECK(len, "saver %d: nothing saved", k);
+        HR(save(k, g_file, 0), S_OK); a = slurp(g_file, &len); CHECK(len, "saver %d: nothing saved", k);
         f = CreateFileW(fill, GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
         for (n = sizeof z; n; n = n > 512 ? 512 : 0) while (WriteFile(f, z, n, &w, NULL) && w == n) {}
-        n = k ? link_save(g_file, 9000) : ado_save(g_file, "text", 5000, 2);
+        n = save(k, g_file, 2);
         CHECK(FAILED((HRESULT)n), "saver %d on a full disk: %08lx", k, n);
         b = slurp(g_file, &n); CHECK(n == len && !memcmp(a, b, len), "saver %d on a full disk: %lu of the old %lu bytes are left", k, n, len);
         CloseHandle(f); free(a); free(b);
-        HR(SAVE(g_file, 1), S_OK); free(slurp(g_file, &n)); CHECK(n > len, "saver %d with room again: %lu bytes", k, n);
+        HR(save(k, g_file, 1), S_OK); free(slurp(g_file, &n)); CHECK(n > len, "saver %d with room again: %lu bytes", k, n);
     }
 }
 
@@ -386,7 +442,7 @@ static void small1M(void)
 
 int main(int argc, char **argv)
 {
-    static const struct { const char *name; void (*run)(void); } parts[] = { { "flush", flush }, { "raise", raise_ }, { "readers", readers }, { "nested", nested },
+    static const struct { const char *name; void (*run)(void); } parts[] = { { "flush", flush }, { "endless", endless }, { "raise", raise_ }, { "readers", readers }, { "nested", nested },
         { "memory", memory }, { "flags", flags }, { "targets", targets }, { "open100", open100 }, { "small1M", small1M } };
     unsigned i; int ran = 0;
     CoInitialize(NULL);

@@ -218,10 +218,14 @@ private:
     void rebuild(uint32_t storage);
     void flush_trees();
     bool sectors_dirty() const;           /* metadata is waiting to be written */
-    HRESULT flush_once();
+    HRESULT flush_once(bool last, size_t &wrote);
+    struct Part { uint32_t sec; std::vector<bool> *flags; size_t k; };   /* a metadata sector and its dirty flag (null: DIFAT, hdr_dirty) */
+    void dirty_again(const Part &p);
+    std::vector<Part> todo;               /* what flush_once writes, from done on not begun yet */
+    size_t done = 0;
     void mark_all_dirty();                /* a flush was not finished: nothing counts as written */
     bool in_flush = false;
-    unsigned flushes = 0;                 /* done so far */
+    unsigned flushes = 0;                 /* whole ones so far */
     void free_entry(uint32_t idx);
     void mark_dir(uint32_t idx) { if (idx / (ss / 128) < dir_dirty.size()) dir_dirty[idx / (ss / 128)] = true; modified = true; }
     HRESULT write_sector_data(uint32_t s, const void *p, size_t n);
