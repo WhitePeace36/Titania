@@ -919,6 +919,7 @@ static std::string pfr_make_nt_path(const char *p)
     if (fp.empty()) return {};
     return "\\??\\" + fp;
 }
+extern int tt_sync_folder(const char *path);   /* process_env.cpp */
 static BOOL u8_MoveFileEx(LPCSTR a, LPCSTR b, DWORD flags)
 {
     if (!a) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
@@ -962,14 +963,25 @@ static BOOL u8_MoveFileEx(LPCSTR a, LPCSTR b, DWORD flags)
     struct stat sd;
     bool dir = st == (NTSTATUS)0xC00000D4 && ua && !stat(ua, &sd) && S_ISDIR(sd.st_mode);
     DWORD src_err = st && lstat(ua, &sd) ? tt_path_error(ua, errno) : 0;   /* the source opens first: else the new name failed */
-    free(ua); free(ub);
+    tt::Malloc<char> free_a(ua), free_b(ub);
+    auto on_disk = [flags](const char *p) {   /* the entry p, before the call returns; what a copy wrote always is */
+        const int e = flags & 8 /* MOVEFILE_WRITE_THROUGH */ ? tt_sync_folder(p) : 0;
+        if (e) tt_set_last_error(tt_errno_to_win(e));
+        return !e;
+    };
     if (st == (NTSTATUS)0xC00000D4 /* NOT_SAME_DEVICE */ && (flags & 2 /* MOVEFILE_COPY_ALLOWED */) && !dir) {
         if (!u8_CopyFile(a, b, !(flags & 1), true)) return FALSE;
-        if (u8_DeleteFile(a)) return TRUE;
+        if (!on_disk(ub)) {   /* as a copy that failed: the source stays */
+            const DWORD e = tt_get_last_error();
+            u8_DeleteFile(b);
+            tt_set_last_error(e);
+            return FALSE;
+        }
+        if (u8_DeleteFile(a)) return on_disk(ua);
         DWORD err = tt_get_last_error();
         const DWORD at = err == ERROR_ACCESS_DENIED ? u8_GetFileAttributes(a) : INVALID_FILE_ATTRIBUTES;
         if (at != INVALID_FILE_ATTRIBUTES && (at & FILE_ATTRIBUTE_READONLY) && u8_SetFileAttributes(a, at & ~FILE_ATTRIBUTE_READONLY)) {   /* a read-only file moves too (sweep113 volume.cross) */
-            if (u8_DeleteFile(a)) return TRUE;
+            if (u8_DeleteFile(a)) return on_disk(ua);
             err = tt_get_last_error();
             u8_SetFileAttributes(a, at);   /* it stays, as it was */
         }
@@ -981,7 +993,7 @@ static BOOL u8_MoveFileEx(LPCSTR a, LPCSTR b, DWORD flags)
         tt_set_last_error(src_err ? name_error(a, src_err) : name_error(b, base_err));
         return FALSE;
     }
-    return TRUE;
+    return on_disk(ub) && on_disk(ua);
 }
 static WINAPI BOOL tt_MoveFileExW(LPCWSTR a, LPCWSTR b, DWORD f) { char *x = tt_w2u(a, -1), *y = tt_w2u(b, -1); BOOL r = u8_MoveFileEx(x, y, f); free(x); free(y); return r; }
 static WINAPI BOOL tt_MoveFileW(LPCWSTR a, LPCWSTR b) { return tt_MoveFileExW(a, b, 2 /* MOVEFILE_COPY_ALLOWED: a file may go to another drive, as documented */); }
