@@ -1153,6 +1153,7 @@ static WINAPI NTSTATUS tt_RtlImpersonateSelf(DWORD level)
     token *imp = token_copy(src, imp_kind((int)level));
     token_unref(src);
     if (!imp) return ST_NO_MEMORY;
+    token_of_user(imp);   /* TKS-2: RtlImpersonateSelf(Ex) gives SeDebugPrivilege no more than golden */
     set_thread_token(tt_current(), imp);
     return ST_SUCCESS;
 }

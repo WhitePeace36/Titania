@@ -338,7 +338,7 @@ int base_groups(group_def *out, bool elevated)
     out[n++] = { make_sid(5, { 11 }), 7 };                /* Authenticated Users */
     out[n++] = { make_sid(5, { 15 }), 7 };                /* This Organization */
     out[n++] = { make_sid(2, { 0 }), 7 };                 /* LOCAL */
-    out[n++] = { make_sid(5, { 5, 0, 0x10000 + (DWORD)(getpid() & 0xffff) }), 0xC0000007 };   /* logon SID */
+    out[n++] = { make_sid(5, { 5, 0, 0x10000 }), 0xC0000007 };   /* logon SID: shared across logon session (TKS-1) */
     /* BUILTIN\Administrators: the user is an administrator under UAC, like the default account of
      * Wine and Proton. Elevated: enabled (mandatory, default, enabled, owner); the filtered token of
      * a non-elevated process keeps it for deny only, as Windows does. */
@@ -387,14 +387,26 @@ token *token_copy(token *src, DWORD kind)
     if (src->dacl) t->dacl = new std::vector<BYTE>(*src->dacl);
     return t;
 }
-pthread_once_t proc_once = PTHREAD_ONCE_INIT;
-void proc_init(void)
+/* a copy of our token that stands for a user/client: a service's own SeDebugPrivilege is not on in it (TKR-1, TKS-2) */
+void token_of_user(token *t)
 {
-    token *t = token_new(KIND_PRIMARY);
+    int k = priv_index(t, 20 /* SeDebugPrivilege */);
+    if (tt_session0 && k >= 0) t->p[k].attrs = 0;
+}
+pthread_once_t proc_once = PTHREAD_ONCE_INIT;
+/* what a process starts with. LocalSystem has SeDebugPrivilege on (sweep305 token.LocalSystem.privileges)
+ * shortcut: its other privileges are an administrator's here, until W19-99 */
+static void default_rights(token *t)
+{
     t->elevated = tt_elevated;
     t->owner_admins = tt_elevated;
     t->nprivs = tt_elevated ? ADMIN_PRIVS : STANDARD_PRIVS;
-    for (int i = 0; i < t->nprivs; i++) { t->p[i].luid = privs[i].luid; t->p[i].attrs = privs[i].attrs; }
+    for (int i = 0; i < t->nprivs; i++) t->p[i] = { privs[i].luid, tt_session0 && privs[i].luid == 20 ? 3 : privs[i].attrs };
+}
+void proc_init(void)
+{
+    token *t = token_new(KIND_PRIMARY);
+    default_rights(t);
     t->group = none_group_sid();
     t->primary_in_use = true;
     __atomic_store_n(&proc_tok, t, __ATOMIC_RELEASE);
@@ -406,16 +418,14 @@ token *process_token(void)
     return t;
 }
 }
-/* the process token made before the program's elevation was known follows it (tt_token_main_image) */
+void tt_token_of_user(HANDLE h) { TokRef t(h); if (t) { tt::ScopedLock l(t->lock); token_of_user(t.t); } }   /* session.cpp, schannel.cpp */
+/* the process token made before the program's elevation or session 0 was known follows it (tt_token_main_image, tt_session0_enter) */
 void tt_token_refresh_elevation(void)
 {
     token *t = __atomic_load_n(&proc_tok, __ATOMIC_ACQUIRE);
     if (!t) return;
     tt::ScopedLock l(t->lock);
-    t->elevated = tt_elevated;
-    t->owner_admins = tt_elevated;
-    t->nprivs = tt_elevated ? ADMIN_PRIVS : STANDARD_PRIVS;
-    for (int i = 0; i < t->nprivs; i++) { t->p[i].luid = privs[i].luid; t->p[i].attrs = privs[i].attrs; }
+    default_rights(t);
 }
 namespace tt_sec {
 
@@ -575,7 +585,7 @@ int token_base_groups(const token *t, group_def *out)
 int token_groups(const token *t, group_def *out)
 {
     int n = token_base_groups(t, out);
-    for (int i = 0; i < n; i++) if (t->deny_only & (1u << i)) out[i].attrs = (out[i].attrs & ~0x7u) | 0x10;   /* SE_GROUP_USE_FOR_DENY_ONLY */
+    for (int i = 0; i < n; i++) if (t->deny_only & (1u << i)) out[i].attrs = (out[i].attrs & ~0xFu) | 0x10;   /* SE_GROUP_USE_FOR_DENY_ONLY; sweep434: SE_GROUP_OWNER goes too */
     if (t->il >= 0) for (int i = 0; i < n; i++) if (out[i].attrs & 0x20 /* SE_GROUP_INTEGRITY */) out[i].sid = token_integrity(t);
     return n;
 }
@@ -601,6 +611,33 @@ bool token_has_sid(const token *t, const void *sid, bool deny)
     for (int i = 0; i < n; i++)
         if (sid_eq(sid, g[i].sid.b) && ((g[i].attrs & 0x4 /* ENABLED */) || (deny && (g[i].attrs & 0x10)))) return true;
     return false;
+}
+/* the user or a group of a token only counts for refusing from now on (SidsToDisable); a SID it does not have is ignored */
+void token_deny_sid(token *t, const void *sid)
+{
+    group_def g[MAX_GROUPS]; int n = token_base_groups(t, g);
+    if (sid_eq(sid, token_user_sid(t).b)) t->deny_only |= 0x80000000u;
+    for (int k = 0; k < n; k++) if (sid_eq(sid, g[k].sid.b) && !(g[k].attrs & 0x60 /* integrity label */)) t->deny_only |= 1u << k;
+}
+/* WRITE_RESTRICTED in flags and the restricting SIDs of CreateRestrictedToken and NtFilterToken. A token that has some keeps those
+ * that both lists have; false (ERROR_INVALID_PARAMETER): none is left, or it is write-restricted already and there are none (sweep306) */
+bool token_restrict(token *t, ULONG flags, const std::vector<sid_buf> &sids)
+{
+    if (!(flags & 8u) && sids.empty()) return true;
+    if (sids.empty() && (t->nrestrict || t->write_restricted)) return false;
+    if (t->nrestrict) {
+        auto has = [](const std::vector<sid_buf> &v, const sid_buf &s) { for (const sid_buf &x : v) if (sid_eq(x.b, s.b)) return true; return false; };
+        std::vector<sid_buf> both;
+        for (const sid_buf &s : t->restrict_sids) if (has(sids, s) && !has(both, s)) both.push_back(s);
+        if (both.empty()) return false;
+        if (!(flags & 8u)) t->write_restricted = false;   /* these SIDs count for reading too; the flag takes no such restriction away */
+        t->restrict_sids.swap(both);
+    } else {
+        t->write_restricted = (flags & 8u) != 0;
+        t->restrict_sids = sids;
+    }
+    t->nrestrict = (int)t->restrict_sids.size();
+    return true;
 }
 sid_buf token_owner_sid(const token *t) { return t->owner_admins ? make_sid(5, { 32, 544 }) : token_user_sid(t); }
 
@@ -715,7 +752,7 @@ static WINAPI BOOL tt_OpenProcessToken(HANDLE p, DWORD access, HANDLE *t)
         for (token *e : evict) token_unref(e);
         /* a service's view of a program, or a program's of a service: the other session's, as ProcessIdToSessionId says (a
          * launcher service checks the token's session before CreateProcessAsUser) */
-        if (!owned && tt_process_session(pid) != tt_session_id()) { tk = token_copy(tk, tk->kind); tk->other_session = true; owned = true; }
+        if (!owned && tt_process_session(pid) != tt_session_id()) { tk = token_copy(tk, tk->kind); tk->other_session = true; token_of_user(tk); owned = true; }
     }
     /* no access / invalid bits / ACCESS_SYSTEM_SECURITY check (Win11 26100), after process handle checks */
     if (DWORD ae = token_open_check(access)) { if (owned) token_unref(tk); tt_set_last_error(ae); return FALSE; }
@@ -822,7 +859,9 @@ static WINAPI BOOL tt_DuplicateToken(HANDLE src, int level, HANDLE *out)
 static WINAPI BOOL tt_ImpersonateSelf(int level)
 {
     if (level < 0 || level > 3) { tt_set_last_error(ERROR_BAD_IMPERSONATION_LEVEL_); return FALSE; }
-    set_thread_token(tt_current(), token_copy(process_token(), imp_kind(level)));
+    token *t = token_copy(process_token(), imp_kind(level));
+    token_of_user(t);   /* TKS-2: ImpersonateSelf/RPC/ALPC give SeDebugPrivilege no more than golden */
+    set_thread_token(tt_current(), t);
     return TRUE;
 }
 static WINAPI BOOL tt_RevertToSelf(void) { set_thread_token(tt_current(), nullptr); return TRUE; }
@@ -920,7 +959,9 @@ static WINAPI BOOL tt_ImpersonateNamedPipeClient(HANDLE pipe)
         token_unref((token *)ctok);
         set_thread_token(tt_current(), t);
     } else {
-        set_thread_token(tt_current(), token_copy(process_token(), imp_kind(level)));
+        token *t = token_copy(process_token(), imp_kind(level));
+        token_of_user(t);   /* TKS-2: cross-process client token does not inherit service's SeDebugPrivilege */
+        set_thread_token(tt_current(), t);
     }
     return TRUE;
 }
@@ -1181,7 +1222,7 @@ static BOOL token_info(token *tk, int cls, out_buf &o)
         void *v = reserve(o, sizeof hdr, sizeof(void *)); if (v) memcpy(v, &hdr, sizeof hdr); return TRUE;
     }
     case 40: {   /* TokenIsRestricted (x64; WoW64 rejected before handle check) */
-        DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) { tt::ScopedLock l(tk->lock); *v = tk->nrestrict ? 1u : 0u; } return TRUE;
+        DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) { tt::ScopedLock l(tk->lock); *v = tk->nrestrict || tk->write_restricted ? 1u : 0u; } return TRUE;   /* (sweep306: also without a SID) */
     }
     case 44: {   /* TokenBnoIsolation */
         void *v = reserve(o, 2 * sizeof(void *), sizeof(void *)); if (v) memset(v, 0, 2 * sizeof(void *)); return TRUE;
@@ -2128,9 +2169,8 @@ static WINAPI NTSTATUS_S tt_NtFilterToken(HANDLE existing, ULONG flags, const vo
     token *n = token_copy(src, src->kind);
     if (!n) return (NTSTATUS_S)0xC000009A;
     Unref u_new = { n };
-    if (flags || !dis_sids.empty() || !del_luids.empty() || !res_sids.empty()) n->filtered = true;   /* (sweep168: restricted.no_SID) */
-    if (flags & 8u /* WRITE_RESTRICTED */) n->write_restricted |= !n->nrestrict;   /* a token that is restricted for everything stays so: a sandbox must not give itself more to read */
-    else if (!res_sids.empty()) n->write_restricted = false;   /* these SIDs count for reading too */
+    if ((flags & ~2u /* SANDBOX_INERT: sweep434 */) || !dis_sids.empty() || !del_luids.empty() || !res_sids.empty()) n->filtered = true;   /* (sweep168: restricted.no_SID) */
+    if (!token_restrict(n, flags, res_sids)) return (NTSTATUS_S)0xC000000D;
     auto drop_priv = [&](DWORD luid) {
         int k = priv_index(n, luid);
         if (k >= 0) {
@@ -2148,19 +2188,7 @@ static WINAPI NTSTATUS_S tt_NtFilterToken(HANDLE existing, ULONG flags, const vo
             if (!std_priv) drop_priv(n->p[k].luid);
         }
     }
-    for (const sid_buf &b : res_sids) {
-        n->restrict_sids.push_back(b);
-        n->nrestrict++;
-    }
-    group_def g[MAX_GROUPS];
-    int ng = token_base_groups(n, g);
-    sid_buf usr = token_user_sid(n);
-    for (const sid_buf &b : dis_sids) {
-        if (sid_eq(b.b, usr.b)) n->deny_only |= 0x80000000u;
-        for (int k = 0; k < ng; k++)
-            if (sid_eq(b.b, g[k].sid.b) && !(g[k].attrs & 0x60 /* integrity label */))
-                n->deny_only |= 1u << k;
-    }
+    for (const sid_buf &b : dis_sids) token_deny_sid(n, b.b);
     if (flags & 1u /* DISABLE_MAX_PRIVILEGE */) {
         for (int k = n->nprivs; k-- > 0; )
             if (n->p[k].luid != 23 /* SeChangeNotifyPrivilege */) drop_priv(n->p[k].luid);

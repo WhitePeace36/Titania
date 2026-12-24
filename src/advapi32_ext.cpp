@@ -3339,7 +3339,10 @@ static WINAPI BOOL tt_SaferComputeTokenFromLevel(void *handle, HANDLE in_tok, HA
     if (level < 0x40000) {
         typedef BOOL (WINAPI *crt_t)(HANDLE, DWORD, DWORD, void *, DWORD, void *, DWORD, void *, HANDLE *);
         auto crt = api<crt_t>("advapi32", "CreateRestrictedToken");
-        ok = crt ? crt(src, 1u /* DISABLE_MAX_PRIVILEGE */, 0, nullptr, 0, nullptr, 0, nullptr, out_tok) : FALSE;
+        /* (sweep434, NORMALUSER: also Administrators for refusing only. Bug: it stayed on, and the "safer" child could do everything) */
+        static const BYTE admins[16] = { 1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 2 };
+        struct { const void *sid; DWORD attrs; } off = { admins, 0 };
+        ok = crt ? crt(src, 1u /* DISABLE_MAX_PRIVILEGE */, 1, &off, 0, nullptr, 0, nullptr, out_tok) : FALSE;
     } else {
         typedef BOOL (WINAPI *dte_t)(HANDLE, DWORD, void *, int, int, HANDLE *);
         auto dte = api<dte_t>("advapi32", "DuplicateTokenEx");

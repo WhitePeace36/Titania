@@ -151,6 +151,25 @@ static DWORD dacl_pass(const ACL_ *acl, const token_snap &tk, bool is_owner, boo
     *denied_out = !max && remaining;
     return granted;
 }
+/* true if acl has a non-inherit-only applicable OWNER_RIGHTS (S-1-3-4) ACE */
+bool tt_sec::dacl_has_owner_rights(const ACL_ *acl, const GUID *const *types, int ntypes)
+{
+    if (!acl) return false;
+    sid_buf ownr = make_sid(3, { 4 });
+    const BYTE *p = (const BYTE *)(acl + 1);
+    for (WORD i = 0; i < acl->AceCount; i++) {
+        WORD sz; memcpy(&sz, p + 2, 2);
+        if (!(p[1] & 0x08)) {
+            BYTE t = p[0];
+            if (t == 0 || t == 1 || t == 5 || t == 6 || t == 0xA || t == 0xC) {
+                const BYTE *sid;
+                if (ace_type_applies(p, types, ntypes, &sid) && sid_eq(sid, ownr.b)) return true;
+            }
+        }
+        p += sz;
+    }
+    return false;
+}
 /* sd: a view of Titania's own memory whose parts are checked (view_sd, sd_copy) */
 static void access_check(const sd_view &sd, const token *tk, DWORD desired, const GENERIC_MAPPING_ *map, const void *self,
                          const GUID *const *types, int ntypes, ac_out &r, bool map_ace = false, DWORD wr_only = 0)
@@ -176,21 +195,7 @@ static void access_check(const sd_view &sd, const token *tk, DWORD desired, cons
     else {
         /* implicit owner rights, unless an OWNER RIGHTS ACE (S-1-3-4) applies; for the restricted pass (a write-restricted
          * token: for both, recorded for keys and files) the owner must be one of the restricting SIDs */
-        sid_buf ownr = make_sid(3, { 4 });
-        bool has_ownr = false;
-        const BYTE *p = (const BYTE *)(acl + 1);
-        for (WORD i = 0; i < acl->AceCount; i++) {
-            WORD sz; memcpy(&sz, p + 2, 2);
-            if (!(p[1] & 0x08)) {
-                BYTE t = p[0];
-                if (t == 0 || t == 1 || t == 5 || t == 6 || t == 0xA || t == 0xC) {
-                    const BYTE *sid;
-                    if (ace_type_applies(p, types, ntypes, &sid) && sid_eq(sid, ownr.b)) has_ownr = true;
-                }
-            }
-            p += sz;
-        }
-        DWORD implicit = has_ownr ? 0 : 0x00060000 /* READ_CONTROL | WRITE_DAC */;
+        DWORD implicit = dacl_has_owner_rights(acl, types, ntypes) ? 0 : 0x00060000 /* READ_CONTROL | WRITE_DAC */;
         bool denied = false, r_owner = false;
         for (size_t i = 0; i < snap.restrict_sids.size() && owner; i++) if (sid_eq(owner, snap.restrict_sids[i].b)) r_owner = true;
         const bool implied = is_owner && (r_owner || !wr_only || !snap.write_restricted || snap.restrict_sids.empty());
@@ -612,20 +617,13 @@ static WINAPI BOOL tt_CreateRestrictedToken(HANDLE h, DWORD flags, DWORD ndis, v
     if ((ndis && !dis) || (ndel && !del) || (nres && !res)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     token *n = token_copy(src.t, src->kind);
     struct Unref { token *k; ~Unref() { token_unref(k); } } u = { n };
-    if (flags || ndis || ndel || nres) n->filtered = true;   /* (sweep168, refused.token.restricted.no_SID: nothing done, no restrictions) */
-    if (flags & 8 /* WRITE_RESTRICTED */) n->write_restricted |= !n->nrestrict;   /* a token that is restricted for everything stays so: a sandbox must not give itself more to read */
-    else if (nres) n->write_restricted = false;   /* these SIDs count for reading too */
-    for (const sid_buf &b : res_sids) {   /* bug: more than 8 failed with ERROR_INVALID_PARAMETER */
-        if (!sid_valid(b.b)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        n->restrict_sids.push_back(b); n->nrestrict++;
-    }
+    if ((flags & ~2u /* SANDBOX_INERT: sweep434 */) || ndis || ndel || nres) n->filtered = true;   /* (sweep168, refused.token.restricted.no_SID: nothing done, no restrictions) */
+    for (const sid_buf &b : res_sids) if (!sid_valid(b.b)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!token_restrict(n, flags, res_sids)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     /* SidsToDisable: those of the user and its groups become deny-only (unknown SIDs are ignored) */
-    group_def g[MAX_GROUPS]; int ng = token_base_groups(n, g);
-    sid_buf usr = token_user_sid(n);
     for (const sid_buf &b : dis_sids) {
         if (!sid_valid(b.b)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        if (sid_eq(b.b, usr.b)) n->deny_only |= 0x80000000u;
-        for (int k = 0; k < ng; k++) if (sid_eq(b.b, g[k].sid.b) && !(g[k].attrs & 0x60 /* integrity label */)) n->deny_only |= 1u << k;
+        token_deny_sid(n, b.b);
     }
     /* PrivilegesToDelete, or all but SeChangeNotifyPrivilege (DISABLE_MAX_PRIVILEGE) */
     auto drop = [&](DWORD luid) { int k = priv_index(n, luid); if (k >= 0) { memmove(&n->p[k], &n->p[k + 1], sizeof n->p[0] * (n->nprivs - k - 1)); n->nprivs--; } };
@@ -786,7 +784,7 @@ BOOL logon_user_u16(const std::u16string &user_in, bool has_dom, const std::u16s
         }
     } else {
         t = token_copy(process_token(), kind);
-        if (t) t->src_advapi = true;
+        if (t) { t->src_advapi = true; token_of_user(t); }
     }
     if (!t) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -962,8 +960,15 @@ bool token_unblob(token *t, const uint8_t *buf, uint32_t size)
     delete t->dacl; t->dacl = (b.flags & TB_DACL) ? new std::vector<BYTE>(p, p + b.dacl_len) : nullptr;
     return true;
 }
-/* a token that differs from the default one a child would get: restricted or relabelled */
-bool token_restricted(token *t) { tt::ScopedLock l(t->lock); return t->filtered || t->il >= 0; }
+/* a token that differs from the default one a child would get: restricted, relabelled, missing removed privileges,
+ * or a session-0 service that disabled SeDebugPrivilege (TKS-3) */
+bool token_restricted(token *t)
+{
+    tt::ScopedLock l(t->lock);
+    int k = tt_session0 ? priv_index(t, 20 /* SeDebugPrivilege */) : -1;
+    bool s0_dbg_off = tt_session0 && (k < 0 || !(t->p[k].attrs & 2u /* SE_PRIVILEGE_ENABLED */));
+    return t->filtered || t->il >= 0 || t->nprivs < (t->elevated ? ADMIN_PRIVS : STANDARD_PRIVS) || s0_dbg_off;
+}
 } // namespace
 
 int tt_token_export_fd(void *tok_ptr, uint32_t *size_out, tt_object *obj = nullptr);
@@ -978,7 +983,8 @@ uint32_t tt_spawn_token_blob(uint8_t *buf, uint32_t cap)
     if (spawn_token) return token_blob(spawn_token, buf, cap);
     if (tt_spawn_elevate || tt_spawn_deelevate) return 0;   /* runas, Explorer: the default token of that elevation */
     token *t = spawn_parent ? spawn_parent : process_token();
-    return token_restricted(t) ? token_blob(t, buf, cap) : 0;
+    /* a user's program as the parent of a service's child: its token, not LocalSystem's */
+    return token_restricted(t) || (spawn_parent && tt_session0) ? token_blob(t, buf, cap) : 0;
 }
 /* the elevation of a child that gets no blob */
 bool tt_spawn_elevated(void) { return tt_spawn_elevate || (!tt_spawn_deelevate && (spawn_parent ? spawn_parent->elevated : tt_elevated)); }
@@ -2069,6 +2075,7 @@ static WINAPI NTSTATUS_S tt_NtCreateToken(HANDLE *out, DWORD access, const obj_a
         return (NTSTATUS_S)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
     token *n = token_copy(process_token(), token_type == 1 ? KIND_PRIMARY : imp_kind(level));
     if (!n) return (NTSTATUS_S)0xC000009A;
+    token_of_user(n);   /* TKS-2: NtCreateToken gives SeDebugPrivilege no more than golden */
     n->group = pg_sid;
     if (default_dacl) {
         if (!tt_probe_read_range(default_dacl, sizeof(void *), &pst)) { token_unref(n); return (NTSTATUS_S)pst; }

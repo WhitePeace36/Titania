@@ -135,6 +135,7 @@ static inline uint32_t dr7_kept(uint32_t dr7) { return dr7 & 0x55u ? dr7 & ~0xFC
 #endif
 DWORD tt_main_thread_id(void);   /* process.cpp */
 HANDLE tt_spawn_open(DWORD pid);   /* spawn.cpp */
+HANDLE tt_spawn_open_access(DWORD pid, DWORD access, bool max = false);
 DWORD tt_spawn_pid(HANDLE h);
 bool tt_spawn_ended(HANDLE h);
 int tt_process_is_32bit(HANDLE h);
@@ -2696,13 +2697,15 @@ static WINAPI BOOL tt_ContinueDebugEvent(DWORD pid, DWORD tid, DWORD status)
     if (st != DBG_ST_SUCCESS) { tt_set_last_nt_error(st); return FALSE; }
     return TRUE;
 }
+/* what the descriptor of a process has to grant (RUN30 sweep474: exact 6 bits 2, 8, 10, 20, 400, 800) */
+constexpr DWORD DBG_PROCESS_RIGHTS = 0x0C3Au | TT_PROCESS_ACCESS_TRACKED;
 static WINAPI BOOL tt_DebugActiveProcess(DWORD pid)
 {
     /* the thread's debug object first, as Windows: it stays when the process cannot be opened (a later
      * WaitForDebugEvent times out with ERROR_SEM_TIMEOUT, oracle p13.dbgloop.wait_empty_object) */
     if (NTSTATUS st = tt_DbgUiConnectToDbg()) { tt_set_last_nt_error(st); return FALSE; }
     if (tt_linux_id(pid) == getpid()) { tt_set_last_nt_error(DBG_ST_ACC_DENIED); return FALSE; }
-    HANDLE hp = tt_spawn_open(tt_linux_id(pid));
+    HANDLE hp = tt_spawn_open_access(tt_linux_id(pid), DBG_PROCESS_RIGHTS);
     if (!hp) return FALSE;   /* (the last error is set: no process of that id, or one that is not a program's to change) */
     tt::Ref hp_obj = tt::handle(hp, TT_OBJ_PROCESS);
     if (!TT_64 && tt_process_is_32bit(hp) == 0) { if (hp_obj) tt_handle_close_if(hp, hp_obj.get()); tt_set_last_nt_error(DBG_ST_NOT_SUPP); return FALSE; }

@@ -3730,6 +3730,8 @@ static HANDLE dup_current_imp_token()
     if (!opt((HANDLE)(intptr_t)-1, 0x2 | 0x8 /* TOKEN_DUPLICATE | TOKEN_QUERY */, &ptok)) return nullptr;
     BOOL ok = dup(ptok, 0xF01FF /* TOKEN_ALL_ACCESS */, nullptr, 2 /* SecurityImpersonation */, 2 /* TokenImpersonation */, &itok);
     closeh(ptok);
+    extern void tt_token_of_user(HANDLE h);
+    if (ok) tt_token_of_user(itok);   /* TKS-2: SSPI client token does not inherit service's SeDebugPrivilege */
     return ok ? itok : nullptr;
 }
 static WINAPI SECURITY_STATUS tt_QuerySecurityContextToken(SecHandle *h, HANDLE *phToken)

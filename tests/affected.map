@@ -11637,3 +11637,24 @@ tests/test_dinput_hid_1440.c  ^test_dinput_hid_1440\b
 src/kernel32_heap.cpp         ^test_tlsc_heap_msi_1440\b
 src/msi_product.cpp           ^test_tlsc_heap_msi_1440\b
 tests/test_tlsc_heap_msi_1440.c ^test_tlsc_heap_msi_1440\b
+
+# test_sec8_tokens_1440: SEC-8, TKS-1..5/8, TOK-28A, TKR-1..4, NTS-7 siblings
+src/proclist.h                ^test_sec8_tokens_1440 (objects|service)\b
+src/proclist.cpp              ^test_sec8_tokens_1440 (objects|service)\b
+src/process.cpp               ^test_sec8_tokens_1440 (objects|service)\b
+src/ntdll_thread.cpp          ^test_sec8_tokens_1440 objects\b
+src/ntdll_sec_ext.cpp         ^test_sec8_tokens_1440 service\b
+src/spawn.cpp                 ^test_sec8_tokens_1440 (objects|service)\b
+src/debugapi.cpp              ^test_sec8_tokens_1440 objects\b
+src/kernel32_ext.cpp          ^test_sec8_tokens_1440 (objects|service)\b
+src/security.cpp              ^test_sec8_tokens_1440\b
+src/security_access.cpp       ^test_sec8_tokens_1440\b
+src/security_internal.h       ^test_sec8_tokens_1440\b
+src/security_objects.cpp      ^test_sec8_tokens_1440 (objects|service)\b
+src/session.cpp               ^test_sec8_tokens_1440 (objects|service)\b
+src/process_env.cpp           ^test_sec8_tokens_1440 service\b
+src/schannel.cpp              ^test_sec8_tokens_1440 service\b
+src/user32_msg.cpp            ^test_sec8_tokens_1440 objects\b
+src/advapi32_ext.cpp          ^test_sec8_tokens_1440 tokens\b
+src/kernelbase_p3_ext.cpp     ^test_sec8_tokens_1440 tokens\b
+tests/test_sec8_tokens_1440.c ^test_sec8_tokens_1440\b

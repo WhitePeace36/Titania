@@ -5,6 +5,7 @@
 #include "ktm_internal.h"
 #include "util/sa_copy.h"
 #include "util/sd_tail.h"
+#include "proclist.h"
 #include "util/token_serial.h"
 #include "util/named_object.h"
 #include <fcntl.h>
@@ -240,6 +241,29 @@ static pthread_mutex_t objsd_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<BYTE> self_proc_sd;
 struct thr_sd_entry { uint64_t serial; std::vector<BYTE> sd; };
 static std::vector<thr_sd_entry> self_thr_sds;   /* until the thread and its handles are gone (bug: the 1025th pushed out a living thread's) */
+/* ours, and behind our page for the others (proclist.h); own_sd_lock: of two changes at once the last one counts in both */
+static pthread_mutex_t own_sd_lock = PTHREAD_MUTEX_INITIALIZER;
+static DWORD own_proc_put(std::vector<BYTE> b, bool always_keep = false)
+{
+    tt::ScopedLock own(own_sd_lock);
+    const bool fail = tt_proclist_sd_put(nullptr, 0, 0, 0, b) != 0;
+    if (fail && !always_keep) return 1450 /* ERROR_NO_SYSTEM_RESOURCES */;
+    tt::ScopedLock l(objsd_lock);
+    self_proc_sd = std::move(b);
+    return fail ? 1450 : 0;
+}
+static DWORD own_thr_put(tt_thread *t, std::vector<BYTE> b, bool always_keep = false)
+{
+    extern DWORD tt_thread_id(tt_thread *t);
+    const DWORD tid = tt_thread_id(t);   /* (waits until a new thread is in the list) */
+    tt::ScopedLock own(own_sd_lock);
+    const bool fail = tt_proclist_sd_put(nullptr, 0, 0, tid, b) != 0;
+    if (fail && !always_keep) return 1450;
+    tt::ScopedLock l(objsd_lock);
+    for (auto &e : self_thr_sds) if (e.serial == t->serial) { e.sd = std::move(b); return fail ? 1450 : 0; }
+    self_thr_sds.push_back({ t->serial, std::move(b) });
+    return fail ? 1450 : 0;
+}
 void tt_thread_sd_erase(uint64_t serial)
 {
     tt::ScopedLock l(objsd_lock);
@@ -312,28 +336,29 @@ static int mapping_sd_xattr_fd(const tt_object *o)
     return !(o->u.mapping.prot & (0x800000u /* SEC_FILE */ | 0x1000000u /* SEC_IMAGE */)) ? o->u.mapping.fd : -1;
 }
 extern bool tt_process_is_self(const tt_object *o);
-static uint64_t self_thread_serial(const tt_object *o, HANDLE pseudo_h)
+bool tt_process_sd_get(tt_object *o, std::vector<BYTE> *out);   /* spawn.cpp */
+bool tt_process_sd_put(tt_object *o, const std::vector<BYTE> &sd);
+static tt_thread *self_thread(const tt_object *o, HANDLE pseudo_h)   /* the thread of ours that is meant, or NULL */
 {
-    if (pseudo_h == (HANDLE)(LONG_PTR)-2) {
-        tt_thread *cur = tt_thread_has_teb() ? tt_current() : nullptr;
-        return cur ? cur->serial : 0;
-    }
-    if (o && o->type == TT_OBJ_THREAD && o->u.thread.t) return o->u.thread.t->serial;
-    return 0;
+    if (pseudo_h == (HANDLE)(LONG_PTR)-2) return tt_thread_has_teb() ? tt_current() : nullptr;
+    return o && o->type == TT_OBJ_THREAD ? o->u.thread.t : nullptr;
 }
 static std::vector<BYTE> kobj_read_sd(tt_object *o, HANDLE pseudo_h = nullptr)
 {
     std::vector<BYTE> st;
     if (pseudo_h == (HANDLE)(LONG_PTR)-1 || (o && o->type == TT_OBJ_PROCESS && tt_process_is_self(o))) {
+        if (tt_proclist_sd_get(nullptr, 0, 0, 0, &st)) return st;   /* (another process may have changed it) */
         tt::ScopedLock l(objsd_lock);
         return self_proc_sd;
     }
-    if (uint64_t ts = self_thread_serial(o, pseudo_h)) {
+    if (tt_thread *t = self_thread(o, pseudo_h)) {
+        if (DWORD tid = (DWORD)__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE); tid && tt_proclist_sd_get(nullptr, 0, 0, tid, &st)) return st;
         tt::ScopedLock l(objsd_lock);
-        for (const auto &e : self_thr_sds) if (e.serial == ts) return e.sd;
+        for (const auto &e : self_thr_sds) if (e.serial == t->serial) return e.sd;
         return st;
     }
     if (!o) return st;
+    if ((o->type == TT_OBJ_PROCESS || o->type == TT_OBJ_THREAD) && tt_process_sd_get(o, &st)) return st;   /* (bug: only what we knew of it ourselves) */
     if (o->type == TT_OBJ_FILE && o->u.file.pipe) {
         extern bool tt_pipe_get_sd(const tt_object *o, std::vector<BYTE> *out);
         if (tt_pipe_get_sd(o, &st)) return st;
@@ -408,22 +433,14 @@ static void *length_and_sd(const BYTE *sd, size_t len)   /* NULL: no memory. Tes
  * then it is what it was (bug: one that did not fit was left out, the object without one, open to everybody) */
 static DWORD kobj_put(tt_object *o, std::vector<BYTE> b, HANDLE pseudo_h = nullptr)
 {
-    if (pseudo_h == (HANDLE)(LONG_PTR)-1 || (o && o->type == TT_OBJ_PROCESS && tt_process_is_self(o))) {
-        tt::ScopedLock l(objsd_lock);
-        self_proc_sd = std::move(b);
-        return 0;
-    }
-    if (uint64_t ts = self_thread_serial(o, pseudo_h)) {
-        tt::ScopedLock l(objsd_lock);
-        for (auto &e : self_thr_sds) if (e.serial == ts) { e.sd = std::move(b); return 0; }
-        self_thr_sds.push_back({ ts, std::move(b) });
-        return 0;
-    }
+    if (pseudo_h == (HANDLE)(LONG_PTR)-1 || (o && o->type == TT_OBJ_PROCESS && tt_process_is_self(o))) return own_proc_put(std::move(b));
+    if (tt_thread *t = self_thread(o, pseudo_h)) return own_thr_put(t, std::move(b));
     if (!o) return 0;
     void *n = length_and_sd(b.data(), b.size());
     if (!n) return ERROR_NOT_ENOUGH_MEMORY;
     bool kept = true;
-    if (o->type == TT_OBJ_FILE && o->u.file.pipe) {
+    if (o->type == TT_OBJ_PROCESS || o->type == TT_OBJ_THREAD) kept = tt_process_sd_put(o, b);
+    else if (o->type == TT_OBJ_FILE && o->u.file.pipe) {
         extern bool tt_pipe_set_sd(tt_object *o, const std::vector<BYTE> &sd);
         kept = tt_pipe_set_sd(o, b);
     } else if (o->type == TT_OBJ_FILE && o->u.file.fd < 0) {
@@ -481,17 +498,8 @@ void tt_object_sd_set_raw(tt_object *o, const BYTE *data, size_t len)
     if (!o || !data) return;
     sd_view v;
     if (len < 20 || len > TT_SD_MAX || !view_sd((const SD_ *)data, len, v)) { data = TT_SD_NOBODY.sd; len = TT_SD_NOBODY.n; }
-    if (o->type == TT_OBJ_PROCESS && tt_process_is_self(o)) {
-        tt::ScopedLock l(objsd_lock);
-        self_proc_sd.assign(data, data + len);
-        return;
-    }
-    if (uint64_t ts = self_thread_serial(o, nullptr)) {
-        tt::ScopedLock l(objsd_lock);
-        for (auto &e : self_thr_sds) if (e.serial == ts) { e.sd.assign(data, data + len); return; }
-        self_thr_sds.push_back({ ts, std::vector<BYTE>(data, data + len) });
-        return;
-    }
+    if (o->type == TT_OBJ_PROCESS && tt_process_is_self(o)) { own_proc_put(std::vector<BYTE>(data, data + len), true); return; }
+    if (tt_thread *t = self_thread(o, nullptr)) { own_thr_put(t, std::vector<BYTE>(data, data + len), true); return; }
     local_sd(o, length_and_sd(data, len));
 }
 /* Serialize/restore a kernel object's self-relative SD across CreateProcess inheritance and hbroker
@@ -756,17 +764,25 @@ void tt_self_proc_sd_adopt(const BYTE *data, size_t len)
     if (!data || len < 20 || len > TT_SD_MAX) return;
     sd_view v;
     if (!view_sd((const SD_ *)data, len, v)) return;
-    tt::ScopedLock l(objsd_lock);
-    self_proc_sd.assign(data, data + len);
+    own_proc_put(std::vector<BYTE>(data, data + len), true);
 }
-void tt_self_thr_sd_adopt(uint64_t serial, const BYTE *data, size_t len)
+void tt_self_thr_sd_adopt(const BYTE *data, size_t len)   /* of the calling thread */
 {
-    if (!serial || !data || len < 20 || len > TT_SD_MAX) return;
+    if (!data || len < 20 || len > TT_SD_MAX) return;
     sd_view v;
     if (!view_sd((const SD_ *)data, len, v)) return;
+    tt_thread *t = tt_current();
+    extern DWORD tt_thread_id(tt_thread *t);
+    const DWORD tid = tt_thread_id(t);
+    std::vector<BYTE> b(data, data + len);
+    tt::ScopedLock own(own_sd_lock);
+    std::vector<BYTE> cur;
+    /* Keep any SD already published or updated by a CREATE_SUSPENDED parent before win_main_thread ran */
+    if (tt_proclist_sd_get(nullptr, 0, 0, tid, &cur)) b = std::move(cur);
+    else tt_proclist_sd_put(nullptr, 0, 0, tid, b);
     tt::ScopedLock l(objsd_lock);
-    for (auto &e : self_thr_sds) if (e.serial == serial) { e.sd.assign(data, data + len); return; }
-    self_thr_sds.push_back({ serial, std::vector<BYTE>(data, data + len) });
+    for (auto &e : self_thr_sds) if (e.serial == t->serial) { e.sd = std::move(b); return; }
+    self_thr_sds.push_back({ t->serial, std::move(b) });
 }
 /* access check against a raw self-relative SD buffer; tok_mode: -6 effective, -5 thread imp only, -4 process primary */
 static DWORD sd_buf_access_check_tok(const std::vector<BYTE> &st, int obj_type, int custom_kind, DWORD desired, int tok_mode, DWORD *granted_out)
@@ -822,6 +838,44 @@ DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWOR
 {
     (void)thread_only;   /* SIB-SD-1: never skip o->sd on cross-process DuplicateHandle when not impersonating */
     return tt_object_access_check_tok(o, desired, -6, granted_out);
+}
+/* OpenProcess, OpenThread and their kin: SeDebugPrivilege grants access regardless of the DACL, except that an
+ * OWNER_RIGHTS (S-1-3-4) ACE strips WRITE_DAC/WRITE_OWNER not granted by the DACL (RUN30 sweep474). */
+DWORD tt_object_open_check(tt_object *o, DWORD desired, DWORD *granted_out)
+{
+    std::vector<BYTE> sd = kobj_read_sd(o);
+    if (sd.size() >= 20 && tt_privilege_enabled(20 /* SeDebugPrivilege */)) {
+        sd_view v;
+        if (!view_sd((const SD_ *)sd.data(), sd.size(), v)) return ERROR_ACCESS_DENIED;
+        DWORD g = 0;
+        if (DWORD e = sd_buf_access_check_tok({}, o->type, 0, desired, -6, &g)) return e;
+        if (dacl_has_owner_rights((const ACL_ *)v.part[3])) {
+            DWORD dacl_g = 0;
+            object_access_tok(v, 0x02000000u /* MAXIMUM_ALLOWED */, kobj_mapping(o), &dacl_g, -6);
+            g &= ~(0x000C0000u & ~dacl_g);
+        }
+        if (granted_out) *granted_out = g;
+        return 0;
+    }
+    return sd_buf_access_check_tok(sd, o->type, 0, desired, -6, granted_out);
+}
+/* a new handle to a thread of another process, whose rights are *rights so far (0: all): 0, or it does not grant the access */
+DWORD tt_rthread_open_check(HANDLE h, DWORD desired, DWORD *rights)
+{
+    tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
+    DWORD g = 0;
+    if (!o) return 0;
+    if (DWORD e = tt_object_open_check(o.get(), desired, &g)) return e;
+    if (desired & 0x02000000u /* MAXIMUM_ALLOWED */) {
+        if ((g & 0x001FFFFFu) != 0x001FFFFFu)
+            *rights = (*rights ? *rights & (g | ~0x001FFFFFu) : (g & 0x001FFFFFu)) | TT_PROCESS_ACCESS_TRACKED;
+    } else {
+        DWORD cur = *rights ? (*rights & 0x001FFFFFu) : 0x001FFFFFu;
+        DWORD stripped = cur & 0x000C0000u & ~g;
+        if (stripped)
+            *rights = ((cur & ~stripped) | (*rights & 0x01000000u)) | TT_PROCESS_ACCESS_TRACKED;
+    }
+    return 0;
 }
 /* SIB-SD-11: enforce user.wine.sd xattr DACL (with real owner defaults & TT_SD_DYNAMIC parent inheritance) on existing file/dir opens. */
 DWORD tt_file_xattr_access_check(const char *upath, bool is_dir, DWORD desired, DWORD *granted_out)

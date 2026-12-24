@@ -153,7 +153,7 @@ void apc3_drop(ULONG_PTR p)
 }
 NTSTATUS create_thread(HANDLE *out, HANDLE process, void *start, void *arg, bool suspended, bool hide_dbg,
                        ULONG nt_flags, bool inherit, bool track_access, DWORD access, SIZE_T stack, SIZE_T max_stack,
-                       CLIENT_ID_ *cid_out, void **teb_out, ULONG zero_bits = 0, const void *sa = nullptr /* checked; not for another process's thread */)
+                       CLIENT_ID_ *cid_out, void **teb_out, ULONG zero_bits = 0, const void *sa = nullptr /* checked */)
 {
     if (!out) return ST_ACCESS_VIOLATION;
     pid_t rpid = 0;
@@ -182,6 +182,7 @@ NTSTATUS create_thread(HANDLE *out, HANDLE process, void *start, void *arg, bool
             tt_hbroker_new_thread(rpid, (DWORD)rtid, false);
             return ST_NO_MEMORY;
         }
+        if (sa) if (tt::Ref r = tt::handle(h, TT_OBJ_THREAD)) tt_object_created(r.get(), sa);   /* before it runs */
         if (!suspended && tt_hbroker_new_thread(rpid, (DWORD)rtid, true)) {   /* (the process is gone, or refuses) */
             KeepLastError keep;
             tt_hbroker_new_thread(rpid, (DWORD)rtid, false);
@@ -363,10 +364,14 @@ NTSTATUS tt_nt_create_thread_ex_internal(HANDLE *out, DWORD access, const void *
 static WINAPI NTSTATUS tt_RtlCreateUserThread(HANDLE process, void *sd, BOOLEAN suspended, ULONG zero_bits, SIZE_T max_stack, SIZE_T commit,
                                               void *start, void *arg, HANDLE *out, CLIENT_ID_ *cid)
 {
-    (void)sd;
     NTSTATUS pst = 0;
     if (out && !tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
     if (cid && !tt_probe_write_range(cid, sizeof(CLIENT_ID_), &pst)) return pst;
+    if (sd && !tt_sec::probe_sd_read((const SD_ *)sd, &pst)) return pst;
+    struct { DWORD len; void *sd; BOOL inherit; } sa_ = { sizeof sa_, sd, FALSE };   /* (bug: dropped) */
+    const void *sa = sd ? &sa_ : nullptr;
+    tt_sa_copy own;
+    if (sa) if (DWORD e = own.check(sa, true)) return tt_sa_status(e, ST_INVALID_PARAMETER);
     if (zero_bits) {
         SIZE_T rsz = max_stack ? max_stack : 0x100000u;
         if (commit > rsz) rsz = commit;
@@ -381,7 +386,7 @@ static WINAPI NTSTATUS tt_RtlCreateUserThread(HANDLE process, void *sd, BOOLEAN 
     HANDLE h = NULL;
     CLIENT_ID_ cid_val = {};
     NTSTATUS st = create_thread(&h, process, start, arg, suspended != 0, false, 0, false, false, 0, commit, max_stack,
-                                cid ? &cid_val : NULL, NULL, zero_bits);
+                                cid ? &cid_val : NULL, NULL, zero_bits, sa);
     if (st) return st;
     if (cid) memcpy(cid, &cid_val, sizeof cid_val);
     if (out) memcpy(out, &h, sizeof h); else tt_handle_close(h);
@@ -569,7 +574,8 @@ static WINAPI NTSTATUS tt_NtGetNextThread(HANDLE process, HANDLE thread, DWORD a
     }
     if (!access) return ST_NO_MORE_ENTRIES;
     extern bool tt_privilege_enabled(DWORD luid);
-    extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
+    extern DWORD tt_object_open_check(tt_object *o, DWORD desired, DWORD *granted_out);
+    extern DWORD tt_rthread_open_check(HANDLE h, DWORD desired, DWORD *rights);
     extern bool tt_open_thread_mic(pid_t pid, DWORD *rights, bool max, DWORD explicit_rights);
     if (access & 0x0CE00000u) return ST_ACCESS_DENIED;
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
@@ -611,7 +617,7 @@ static WINAPI NTSTATUS tt_NtGetNextThread(HANDLE process, HANDLE thread, DWORD a
             tt_object *obj = tt_thread_object_by_id(tid);
             if (!obj) continue;   /* exited concurrently (avoid OpenThread cross-process TID reuse) */
             DWORD granted_sd = 0;
-            if (DWORD se = tt_object_access_check(obj, access, false, &granted_sd)) {
+            if (DWORD se = tt_object_open_check(obj, access, &granted_sd)) {
                 tt_object_release(obj);
                 if (se == 1314 /* ERROR_PRIVILEGE_NOT_HELD */) return (NTSTATUS)0xC0000061;
                 continue;   /* denied by thread DACL: advance to next thread */
@@ -620,6 +626,11 @@ static WINAPI NTSTATUS tt_NtGetNextThread(HANDLE process, HANDLE thread, DWORD a
                 ? ((granted_sd & 0x001FFFFFu) == 0x001FFFFFu && !(access & 0x01000000u)
                     ? 0u : ((granted_sd & 0x001FFFFFu) | (access & 0x01000000u) | TT_PROCESS_ACCESS_TRACKED))
                 : tt_thread_rights(access);
+            if (!max) {
+                DWORD cur = granted ? (granted & 0x001FFFFFu) : 0x001FFFFFu;
+                DWORD stripped = cur & 0x000C0000u & ~granted_sd;
+                if (stripped) granted = (cur & ~stripped) | TT_PROCESS_ACCESS_TRACKED;
+            }
             if (!max && (access & 0x01000000u))
                 granted = (granted ? granted : (0x001FFFFFu | TT_PROCESS_ACCESS_TRACKED)) | 0x01000000u;
             h = tt_handle_alloc_access(obj, granted);
@@ -637,6 +648,9 @@ static WINAPI NTSTATUS tt_NtGetNextThread(HANDLE process, HANDLE thread, DWORD a
                 if (tt_get_last_error() == ERROR_NOT_ENOUGH_MEMORY) return ST_NO_MEMORY;
                 continue;   /* exited concurrently */
             }
+            const DWORD before = granted;
+            if (tt_rthread_open_check(h, access, &granted)) { tt_handle_close(h); continue; }   /* denied by its descriptor (RUN30 sweep474) */
+            if (granted != before) tt_handle_set_access(h, granted);
         }
         if (attrs & 2 /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
         memcpy(out, &h, sizeof h);

@@ -281,6 +281,7 @@ DWORD map_generic(DWORD m, const GENERIC_MAPPING_ *g);
 /* wr_only: what a write-restricted token without a restricting SID is refused (recorded for files and keys; 0: not recorded) */
 DWORD object_access(const SD_ *sd, DWORD desired, const GENERIC_MAPPING_ *map, DWORD *granted, DWORD wr_only = 0);   /* a blob of Titania's own */
 DWORD object_access_tok(const sd_view &v, DWORD desired, const GENERIC_MAPPING_ *map, DWORD *granted, int tok_mode, bool map_ace = true, DWORD wr_only = 0);
+bool dacl_has_owner_rights(const ACL_ *acl, const GUID *const *types = nullptr, int ntypes = 0);
 std::vector<BYTE> mapped_acl(const ACL_ *acl, const GENERIC_MAPPING_ *map, bool drop_inherited = false, bool clear_inherited = false);
 std::vector<BYTE> merge_labels(const ACL_ *stored, const ACL_ *given);
 uint32_t next_luid(void);
@@ -323,11 +324,14 @@ bool sd_copy(sd_snap &out, const SD_ *sd, NTSTATUS *st = nullptr, bool *bad_acl 
 stored_t stored_sd(int fd, const char *upath);
 token *thread_token(tt_thread *t)   /* + a reference, or NULL */;
 token *token_copy(token *src, DWORD kind);
+void token_of_user(token *t);
 std::vector<BYTE> token_default_dacl(token *t);
 int token_groups(const token *t, group_def *out);
 int token_groups(group_def *out);
 HANDLE token_handle(token *t, DWORD access);
 bool token_has_sid(const token *t, const void *sid, bool deny);
+void token_deny_sid(token *t, const void *sid);
+bool token_restrict(token *t, ULONG flags, const std::vector<sid_buf> &sids);
 DWORD token_il(const token *t);
 sid_buf token_integrity(const token *t);
 token *token_new(DWORD kind);

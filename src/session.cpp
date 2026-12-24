@@ -1879,17 +1879,21 @@ static WINAPI BOOL tt_WTSTerminateProcess(HANDLE srv, DWORD pid, DWORD exit_code
     if (!wts_is_valid_server(srv)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (pid <= 1) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }   /* never kill PID 0 or host init PID 1 */
     if (pid > 0x7FFFFFFFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    typedef HANDLE (WINAPI *openp_t)(DWORD, BOOL, DWORD);
     typedef BOOL (WINAPI *termp_t)(HANDLE, UINT);
     typedef BOOL (WINAPI *close_t)(HANDLE);
     termp_t termp = (termp_t)tt_builtin_lookup("kernel32", "TerminateProcess");
-    if (tt_linux_id(pid) == getpid()) return termp ? termp((HANDLE)(intptr_t)-1, exit_code) : FALSE;
-    /* only a Windows process of this world ends (proclist.cpp; OpenProcess below refuses the same way): no host
-     * process is told apart from a pid nobody has (bug, topic 581: EPERM / "not ours" said ERROR_ACCESS_DENIED) */
-    openp_t openp = (openp_t)tt_builtin_lookup("kernel32", "OpenProcess");
+    const DWORD lpid = tt_linux_id(pid);
+    if (lpid == (DWORD)getpid()) return termp ? termp((HANDLE)(intptr_t)-1, exit_code) : FALSE;
     close_t closeh = (close_t)tt_builtin_lookup("kernel32", "CloseHandle");
-    if (!openp || !termp || !closeh) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
-    HANDLE hp = openp(0x0001 /* PROCESS_TERMINATE */, FALSE, pid);
+    if (!termp || !closeh) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+    /* TKS-4: keep main's answer (integrity check + tt_spawn_open without cross-process DACL refusal until recorded) */
+    extern bool tt_open_process_mic(pid_t pid, DWORD *rights, bool max, DWORD explicit_rights);
+    extern HANDLE tt_spawn_open(DWORD pid);
+    if (tt_process_scope(lpid) == TT_SCOPE_PREFIX) {
+        DWORD rights = 0x0001u /* PROCESS_TERMINATE */ | TT_PROCESS_ACCESS_TRACKED;
+        if (!tt_open_process_mic((pid_t)lpid, &rights, false, 0)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    }
+    HANDLE hp = tt_spawn_open(lpid);
     if (!hp) return FALSE;
     BOOL ok = termp(hp, exit_code);
     DWORD e = ok ? 0 : tt_get_last_error();
@@ -2364,6 +2368,8 @@ static WINAPI BOOL tt_WTSQueryUserToken(ULONG session, HANDLE *out)
     }
     BOOL ok = ((dup_t)tt_builtin_lookup("advapi32", "DuplicateTokenEx"))(tok, 0xF01FF /* TOKEN_ALL_ACCESS */, nullptr, 2 /* SecurityImpersonation */, 1 /* TokenPrimary */, out);
     close(tok);
+    extern void tt_token_of_user(HANDLE h);
+    if (ok) tt_token_of_user(*out);
     DWORD console = 1;   /* the token is the console session's: CreateProcessAsUser with it starts a session-1 program */
     if (ok && !((BOOL (WINAPI *)(HANDLE, int, void *, DWORD))tt_builtin_lookup("advapi32", "SetTokenInformation"))(*out, 12 /* TokenSessionId */, &console, sizeof console)) {
         DWORD e = tt_get_last_error(); close(*out); *out = nullptr; tt_set_last_error(e); return FALSE;

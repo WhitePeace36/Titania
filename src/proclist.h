@@ -52,6 +52,11 @@ void tt_visible_totals(DWORD *processes, DWORD *threads, DWORD *handles);
 bool tt_procinfo_of(DWORD pid, tt_procinfo &out, tt_exit_ref *exit = nullptr);   /* a Titania process of the prefix; exit: its exit code, to keep */
 WCHAR *tt_process_image_path(DWORD pid);                    /* of a process that can be seen: malloc'd, or NULL */
 std::string tt_process_image_name(DWORD pid);               /* its last component, "" */
+/* The descriptor (security_objects.cpp) of a process of the prefix (tid 0) or of a thread of it, where every process sees it:
+ * behind its page (page, start: the object's; page NULL: our own process, pid and start are not looked at). No message,
+ * no wait for the process: its file is read. get: false: it has none of its own there. put: 0, or -1: it could not be kept; there is no page or no such thread: 0 */
+bool tt_proclist_sd_get(const tt_exit_ref &page, DWORD pid, uint64_t start, DWORD tid, std::vector<uint8_t> *out);
+int tt_proclist_sd_put(const tt_exit_ref &page, DWORD pid, uint64_t start, DWORD tid, const std::vector<uint8_t> &sd);
 uint64_t tt_process_peb(DWORD pid);                         /* 0: not known */
 DWORD tt_process_session(DWORD pid);                        /* its Windows session; the console session's 1 when not known */
 
