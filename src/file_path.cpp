@@ -2153,8 +2153,14 @@ __attribute__((noinline)) bool tt_volume_root(LPCWSTR r, int *drive)   /* false:
             tt_set_last_error(ERROR_PATH_NOT_FOUND); return false;
         }
     }
-    bool letter = ((p[0] | 0x20) >= 'a' && (p[0] | 0x20) <= 'z') && p[1] == ':';
-    if (!letter) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return false; }
+    const auto sep = [](WCHAR c) { return c == '\\' || c == '/'; };
+    const auto letter = [](const WCHAR *s) { return (s[0] | 0x20) >= 'a' && (s[0] | 0x20) <= 'z' && s[1] == ':'; };
+    if (!letter(p) && p == r && !(sep(p[0]) && sep(p[1]))) {   /* a relative name: checked as the path it stands for (recorded: run21 sweep333 q1440.p2) */
+        const DWORD n = tt_GetFullPathNameW(p, MAX_PATH * 4, cur, NULL);
+        if (!n || n >= MAX_PATH * 4) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return false; }
+        p = cur;
+    }
+    if (!letter(p)) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return false; }
     *drive = (p[0] | 0x20) - 'a';
     if (!drive_present(*drive)) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return false; }
     if (!p[2]) {
@@ -2169,8 +2175,8 @@ __attribute__((noinline)) bool tt_volume_root(LPCWSTR r, int *drive)   /* false:
     if (p[2] != '\\' && p[2] != '/') { tt_set_last_error(144 /* ERROR_DIR_NOT_ROOT */); return false; }
     if (p[3]) {
         size_t plen = tt_wcslen(p);
-        if (p[plen - 1] != '\\' && p[plen - 1] != '/') {
-            tt_set_last_error(123 /* ERROR_INVALID_NAME */);
+        if (!sep(p[plen - 1])) {
+            tt_set_last_error(plen >= MAX_PATH && p != r + 4 /* no "\\\\?\\" */ ? ERROR_PATH_NOT_FOUND : 123 /* ERROR_INVALID_NAME */);
             return false;
         }
         extern std::string tt_resolve_mount_path(const WCHAR *mount);
@@ -2208,9 +2214,10 @@ __attribute__((noinline)) bool tt_volume_root(LPCWSTR r, int *drive)   /* false:
         }
         char *u = rp.empty() ? tt_w2u(p, -1) : strdup(rp.c_str());
         char *ux = tt_win_to_unix(u); free(u);
+        for (size_t n = ux ? strlen(ux) : 0; n > 1 && ux[n - 1] == '/'; ) ux[--n] = 0;   /* (stat of "file/" fails) */
         struct stat st;
         bool exists = ux && !stat(ux, &st);
-        DWORD err = exists ? 144u /* ERROR_DIR_NOT_ROOT */ : ERROR_PATH_NOT_FOUND;
+        DWORD err = !exists ? ERROR_PATH_NOT_FOUND : S_ISDIR(st.st_mode) ? 144u /* ERROR_DIR_NOT_ROOT */ : 267u /* ERROR_DIRECTORY */;
         if (!exists && ux) {
             std::string parent(ux);
             while (parent.size() > 1 && parent.back() == '/') parent.pop_back();

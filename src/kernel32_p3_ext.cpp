@@ -788,7 +788,6 @@ namespace {
 static BOOL set_volume_label_impl(const std::u16string *rp_w, const std::u16string *lbl_w)
 {
     std::u16string root = rp_w ? *rp_w : u"C:\\";
-    if (root.empty()) { tt_set_last_error(ERROR_INVALID_NAME); return FALSE; }
     if (root.size() == 2 && root[1] == u':') root += u'\\';
     std::u16string lbl = lbl_w ? *lbl_w : std::u16string();
     if (lbl.size() > 32) {
@@ -807,7 +806,8 @@ static BOOL set_volume_label_impl(const std::u16string *rp_w, const std::u16stri
 static WINAPI BOOL tt_SetVolumeLabelW(const WCHAR *root_path, const WCHAR *volume_name)
 {
     std::u16string rp_w, lbl;
-    if (root_path && !tt_probe_copy_wstr(root_path, rp_w, 4096)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    DWORD err = ERROR_NOACCESS;
+    if (root_path && !tt_probe_copy_wstr_err(root_path, rp_w, 32768, &err, ERROR_PATH_NOT_FOUND)) { tt_set_last_error(err); return FALSE; }
     if (volume_name && !tt_probe_copy_wstr(volume_name, lbl, 64)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return set_volume_label_impl(root_path ? &rp_w : nullptr, volume_name ? &lbl : nullptr);
 }
@@ -817,7 +817,8 @@ static WINAPI BOOL tt_SetVolumeLabelA(const char *root_path, const char *volume_
     std::u16string rp_w, lbl;
     if (root_path) {
         std::string rs;
-        if (!tt_probe_copy_astr(root_path, rs, 4096)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        DWORD err = ERROR_NOACCESS;
+        if (!tt_probe_copy_astr_err(root_path, rs, 32768, &err)) { tt_set_last_error(err); return FALSE; }
         tt::A16 wr(rs.c_str());
         rp_w = wptr_to_u16(wr.c_str());
     }
