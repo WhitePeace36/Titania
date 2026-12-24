@@ -3117,7 +3117,7 @@ static WINAPI BOOL tt_ReadProcessMemory(HANDLE p, const void *addr, void *buf, S
         extern bool tt_vm_cow_materialize(void *addr, size_t len);        /* kernel32_vm.cpp */
         size_t off = got > 0 ? (size_t)got : 0;
         size_t rem = n - off;
-        bool retry = got >= 0 || saved_errno == EFAULT;   /* also when nothing is left to do here: another thread was faster */
+        bool retry = self && (got >= 0 || saved_errno == EFAULT);   /* also when nothing is left to do here: another thread was faster */
         if (self) {
             if (tt_lazy_export_dir((const char *)addr + off, rem)) retry = true;
             if (tt_vm_ws_materialize((const char *)addr + off, rem)) retry = true;

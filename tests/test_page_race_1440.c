@@ -139,8 +139,62 @@ static DWORD WINAPI churn(void *arg)
     while (churning) { void *p = VirtualAlloc(NULL, 0x3000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE); VirtualFree(p, 0, MEM_RELEASE); }
     return 0;
 }
+/* a page in the middle of a fiber's stack: the host's memory, not VirtualAlloc's */
+static BYTE *fiber_page; static void *main_fiber;
+static void CALLBACK fiber(void *arg) { (void)arg; fiber_page = (BYTE *)(((ULONG_PTR)&arg & ~(ULONG_PTR)0xFFF) - 0x40000); SwitchToFiber(main_fiber); }
+static void *fiber_new(void)
+{
+    void *f = CreateFiberEx(0x10000, 0x100000, 0, fiber, NULL);
+    main_fiber = ConvertThreadToFiber(NULL); OK(f && main_fiber);
+    SwitchToFiber(f);
+    return f;
+}
+static DWORD WINAPI commit_again(void *p) { while (churning) VirtualAlloc(p, 0x1000, MEM_COMMIT, PAGE_READWRITE); return 0; }
+/* 100 accesses that stay forbidden; the time they take in microseconds. after: PAGE_GUARD goes off first each time, then this */
+static LONGLONG forbidden(const char *name, BYTE *p, DWORD after, int what)
+{
+    LARGE_INTEGER from, to, freq; ULONGLONG begin = GetTickCount64(); int r = 0;
+    QueryPerformanceFrequency(&freq); QueryPerformanceCounter(&from);
+    for (; r < ROUNDS && GetTickCount64() - begin < 2000; r++) {
+        if (after) { protect(p, 0x1000, PAGE_READWRITE | PAGE_GUARD); turn(1, what, p + 0x800, TRUE); protect(p, 0x1000, after); }
+        job.what = what; job.at = p + 0x800; job.skip = TRUE; done = 0;
+        InterlockedIncrement(&go);
+        while (!done && GetTickCount64() - begin < 2000) YieldProcessor();
+        if (!done) { churning = 0; pause_until(&done, 1); }
+    }
+    QueryPerformanceCounter(&to);
+    if (r < ROUNDS) { printf("FAIL %s: only %d of %d exceptions in 2 s\n", name, r, ROUNDS); fails++; }
+    expect(name, 1, r, after ? r : 0);
+    return (to.QuadPart - from.QuadPart) * 1000000 / freq.QuadPart;
+}
+/* The same while busy other threads change the memory's table without a pause: the one exception comes as fast as for a page of
+ * VirtualAlloc's (PRR-1: only when the others happened to rest, up to 133 ms on x64, on i386 when they stopped) */
+static void beside(const char *name, BYTE *p, DWORD after, int what)
+{
+    BYTE *q = VirtualAlloc(NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE), *plain = VirtualAlloc(NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    for (int busy = 1; busy <= 3; busy += 2) {
+        HANDLE h[3];
+        churning = 1;
+        for (int i = 0; i < busy; i++) h[i] = CreateThread(NULL, 0, commit_again, q, 0, NULL);
+        start(1);
+        LONGLONG usual = forbidden("VirtualAlloc's page", plain, after ? after : PAGE_NOACCESS, what), us = forbidden(name, p, after, what);
+        if (us > 10 * usual + 50000) { printf("FAIL %s, %d busy threads: %lld us, a page of VirtualAlloc's %lld us\n", name, busy, us, usual); fails++; }
+        stop(1);
+        churning = 0; WaitForMultipleObjects(busy, h, TRUE, INFINITE);
+        for (int i = 0; i < busy; i++) CloseHandle(h[i]);
+    }
+    VirtualFree(q, 0, MEM_RELEASE); VirtualFree(plain, 0, MEM_RELEASE);
+}
 static void closed(void)
 {
+    void *f = fiber_new();
+    beside("fiber's stack, guard used up, NOACCESS, read", fiber_page, PAGE_NOACCESS, READ);
+    beside("fiber's stack, guard used up, READONLY, write", fiber_page, PAGE_READONLY, WRITE);
+    protect(fiber_page, 0x1000, PAGE_READWRITE);
+    DeleteFiber(f); ConvertFiberToThread();
+    BYTE *awe = VirtualAlloc(NULL, 0x10000, MEM_RESERVE | MEM_PHYSICAL, PAGE_READWRITE); OK(awe != NULL);
+    beside("AWE window without a page, read", awe, 0, READ);
+    VirtualFree(awe, 0, MEM_RELEASE);
     static const struct { const char *name; DWORD prot; int what; } k[] = {
         { "closed NOACCESS, read", PAGE_NOACCESS, READ }, { "closed NOACCESS, write", PAGE_NOACCESS, WRITE }, { "closed NOACCESS, execute", PAGE_NOACCESS, EXECUTE },
         { "READONLY, write", PAGE_READONLY, WRITE }, { "READWRITE, execute", PAGE_READWRITE, EXECUTE }, { "READONLY, execute", PAGE_READONLY, EXECUTE },
@@ -185,15 +239,16 @@ static void guards(void)
     HANDLE m = CreateFileMappingW(f, NULL, PAGE_READWRITE, 0, 0, NULL); OK(m != NULL);
     for (int n = 2; n <= MOST; n += 2) {
         start(n);
-        for (int host = 0; host < 2; host++) {   /* the program's memory, and its heap's */
-            BYTE *raw = host ? HeapAlloc(GetProcessHeap(), 0, 0x3000) : VirtualAlloc(NULL, 0x3000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        for (int host = 0; host < 3; host++) {   /* the program's memory, its heap's, a fiber's stack */
+            void *f = host == 2 ? fiber_new() : NULL;
+            BYTE *raw = f ? fiber_page : host ? HeapAlloc(GetProcessHeap(), 0, 0x3000) : VirtualAlloc(NULL, 0x3000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
             BYTE *p = (BYTE *)(((ULONG_PTR)raw + 0xFFF) & ~(ULONG_PTR)0xFFF);
             for (int what = READ; what <= WRITE; what++) {
                 for (int r = 0; r < ROUNDS; r++) { protect(p, 0x1000, PAGE_READWRITE | PAGE_GUARD); turn(n, what, p + 0x800, FALSE); }
-                expect(host ? "guard page in the heap" : "guard page", n, 0, ROUNDS);
+                expect(f ? "guard page in a fiber's stack" : host ? "guard page in the heap" : "guard page", n, 0, ROUNDS);
             }
             protect(p, 0x1000, PAGE_READWRITE);
-            if (host) HeapFree(GetProcessHeap(), 0, raw); else VirtualFree(raw, 0, MEM_RELEASE);
+            if (f) { DeleteFiber(f); ConvertFiberToThread(); } else if (host) HeapFree(GetProcessHeap(), 0, raw); else VirtualFree(raw, 0, MEM_RELEASE);
         }
         BYTE *at = MapViewOfFile(m, FILE_MAP_COPY, 0, 0, 0); int lost = 0;
         for (int r = 0; r < ROUNDS; r++) {
