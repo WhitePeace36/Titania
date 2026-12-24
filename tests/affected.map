@@ -10980,3 +10980,8 @@ src/kernel32_p3_ext.cpp        ^test_pipe_ends_1440 raw
 tests/test_pipe_whole_1440.c   ^test_pipe_whole_1440\b
 tests/pipe_old_peer.py         ^test_pipe_whole_1440 old
 src/util/fd_pass.h             ^test_pipe_whole_1440\b
+src/dsound.cpp                 ^test_dsound_pos_1440\b
+src/dsound_ds.cpp              ^test_dsound_pos_1440\b
+src/dsound_fx.cpp              ^test_dsound_pos_1440\b
+src/dsound_internal.h          ^test_dsound_pos_1440\b
+tests/test_dsound_pos_1440.c   ^test_dsound_pos_1440\b

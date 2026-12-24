@@ -15,7 +15,7 @@
  *
  * Cursors follow Windows: the write cursor is the mix position (everything before it has been
  * handed to the device and must not be rewritten); the play cursor trails it by what the device
- * still holds, converted back to buffer bytes. A stopped buffer reports play == write. Stop keeps
+ * still holds (Device::lag), converted back to buffer bytes. A stopped buffer reports play == write. Stop keeps
  * the position at the play cursor; a non-looping buffer that reaches its end stops and rewinds to
  * 0. Position notifications fire when the mix position passes their offset (so the data before
  * the offset is safe to overwrite); DSBPN_OFFSETSTOP fires on Stop and at the end of the buffer.
@@ -49,6 +49,7 @@
  * IKsPropertySet is answered honestly: no property sets (no EAX), as on Windows since Vista.
  */
 #include "dsound_internal.h"
+#include "util/clock_sync.h"
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
@@ -404,6 +405,7 @@ HRESULT Device::open(IMMDevice_ *dev, int role)
             if (hr == S_OK) d->held = pad;
             if (hr == S_OK && pad < d->bufsize) {
                 UINT32 n = d->bufsize - pad;
+                for (Buffer *b : d->buffers) if (b->stale3d && b->playing) b->recalc();
                 d->run_app_fx(n);
                 BYTE *out = nullptr;
                 if (!d->dead && d->render->GetBuffer(n, &out) == S_OK) {
@@ -512,6 +514,7 @@ void Buffer::iface_down()
 /* volume, pan, frequency and the 3D model -> step and channel matrix (device lock held) */
 void Buffer::recalc()
 {
+    stale3d = false;
     double f = (double)(primary ? fmt.rate : freq);
     float m3[MAX_CH];
     if (!primary && is3d()) {
@@ -555,6 +558,7 @@ void Buffer::recalc()
             vs = vs > c * 0.5f ? c * 0.5f : vs < -c * 0.5f ? -c * 0.5f : vs;
             vl = vl > c * 0.5f ? c * 0.5f : vl < -c * 0.5f ? -c * 0.5f : vl;
             doppler = (c + vl) / (c + vs);
+            if (!__builtin_isfinite(doppler)) doppler = 1.0f;   /* a velocity may be infinite (bug: the sound ended) */
         }
         f *= doppler;
         for (unsigned o = 0; o < MAX_CH; o++) for (unsigned s = 0; s < MAX_CH; s++) mat[o][s] = s < fmt.ch ? m3[o] / fmt.ch : 0.0f;
@@ -570,15 +574,31 @@ void Buffer::recalc()
 
 void Device::recalc_3d_all()
 {
-    for (Buffer *b : buffers) if (b->flags & DSBCAPS_CTRL3D) b->recalc();
+    for (Buffer *b : buffers) if (b->flags & DSBCAPS_CTRL3D) b->stale3d = true;
+}
+
+/* The device's buffer empties in steps, a quantum of the sound server each (usually 1024 frames of 48 kHz, 21.3 ms). From each
+ * step on the play position goes forward by the clock, at most 22 ms and never beyond what is mixed: never less than what the
+ * server took, or a program that writes up to a lead before the play cursor would have less time. What the server and the card
+ * hold is not in it: many programs' buffers are too short for that. */
+uint64_t Device::lag()
+{
+    const uint64_t taken = mixed - std::min<uint64_t>(padding(), mixed), now = tt_qpc_fast_100ns();
+    if (taken != step_at) { step_at = taken; step_time = now; }
+    const uint64_t gone = now > step_time ? std::min<uint64_t>(now - step_time, 220000) * rate / 10000000 : 0;
+    played = std::max(played, std::min(taken + gone, mixed));
+    return mixed - played;
 }
 
 DWORD Buffer::play_cursor_locked()
 {
     if (!playing) return (DWORD)(pos >> 32);
-    UINT32 pad = dev->padding();
-    UINT32 lag = pad < dev_mixed ? pad : dev_mixed;
-    uint64_t back = (uint64_t)lag * step, n = (uint64_t)nframes() << 32;
+    uint64_t left = std::min<uint64_t>(dev->lag(), dev_mixed), back = 0, n = (uint64_t)nframes() << 32;
+    for (size_t i = 0; left; i++) {   /* the way of the last mixed frames, with the steps they were mixed with */
+        const uint64_t k = i + 1 < std::size(steps) ? std::min(left, steps[i].frames) : left;
+        back += k * steps[i].step;
+        left -= k;
+    }
     uint64_t p = pos;
     if (back <= p) p -= back;
     else if (looping && n) { back %= n; p = p + n - back; if (p >= n) p -= n; }
@@ -747,7 +767,20 @@ void Buffer::mix_run(float *acc, UINT32 frames)
         if (jj < 0 || jj >= nf) { jj %= nf; if (jj < 0) jj += nf; }
         return mem + (size_t)jj * block;
     };
-    if (step == ONE) {
+    bool heard = !fx.empty();   /* (an effect goes on with silence) */
+    for (unsigned o = 0; o < dev->ch; o++) for (unsigned s = 0; s < ch; s++) heard = heard || mx.mat[o][s] != 0.0f;
+    if (!heard) {   /* only the cursor moves, as in the loops below */
+        while (produced < frames) {
+            if (p >= endfp) {
+                if (!looping) { ended = true; break; }
+                p %= endfp;
+            }
+            const UINT32 k = (UINT32)std::min<uint64_t>(frames - produced, (endfp - 1 - p) / step + 1);
+            p += k * step;
+            unwrapped += k * step;
+            produced += k;
+        }
+    } else if (step == ONE) {
         while (produced < frames) {
             if (p >= endfp) {
                 if (!looping) { ended = true; break; }
@@ -782,7 +815,7 @@ void Buffer::mix_run(float *acc, UINT32 frames)
         default:    resample_catmull<K_F32>(t, mem, n, ch, block, bytes, looping, step, endfp, frames, p, unwrapped, produced, ended, frame_ptr); break;
         }
     }
-    if (produced < frames) memset(t + (size_t)produced * ch, 0, (size_t)(frames - produced) * ch * sizeof(float));
+    if (heard && produced < frames) memset(t + (size_t)produced * ch, 0, (size_t)(frames - produced) * ch * sizeof(float));
     if (!fx.empty()) {
         tt::ScopedLock l(dev->dsp_lock);
         for (FxSlot &s : fx) if (s.core()) s.core()->process(t, frames);
@@ -845,6 +878,11 @@ void Buffer::mix_end(UINT32 frames)
         over();
         return;
     }
+    if (steps[0].step != step) {
+        std::copy_backward(std::begin(steps), std::end(steps) - 1, std::end(steps));
+        steps[0] = { 0, step };
+    }
+    steps[0].frames += frames;
     dev_mixed = dev_mixed + frames < dev_mixed ? 0xFFFFFFFFu : dev_mixed + frames;
 }
 
@@ -869,14 +907,15 @@ void Device::mix_pass(float *out, UINT32 frames)
     }
     uint32_t idle = 0;   /* (1 or 2 already when run_app_fx had something to do: SetFX's mark must stay) */
     if (mix_jobs) __atomic_compare_exchange_n(&fx_inflight, &idle, 1u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
-    pthread_mutex_unlock(&lock);
+    const bool unlocked = mix_jobs;   /* (bug: the cursor of the primary buffer ran ahead by this pass until `mixed` followed) */
+    if (unlocked) pthread_mutex_unlock(&lock);
     for (Buffer *b = mix_jobs; b; b = b->mix_next) b->mix_run(m, frames);
     for (UINT32 i = 0; i < frames; i++)
         for (unsigned c = 0; c < ch; c++) {
             float s = m[(size_t)i * ch + c] * vol[c];
             out[(size_t)i * ch + c] = s > 1.0f ? 1.0f : s < -1.0f ? -1.0f : s;
         }
-    pthread_mutex_lock(&lock);
+    if (unlocked) pthread_mutex_lock(&lock);
     for (Buffer *b = mix_jobs; b; b = b->mix_next) b->mix_end(frames);
     mixed += frames;
 }
@@ -924,10 +963,9 @@ HRESULT WINAPI Buffer::GetCurrentPosition(DWORD *play, DWORD *write)
         if (primary && dev->level != DSSCL_WRITEPRIMARY) {
             /* the primary buffer as the device plays it: a ring of the primary format's size */
             DWORD len = data ? data->len : 4096, blk = fmt.block ? fmt.block : 1;
-            UINT32 pad = dev->padding();
-            uint64_t played = dev->mixed > pad ? dev->mixed - pad : 0;
-            pc = (DWORD)((played * fmt.rate / dev->rate) * blk % len);
-            wc = (DWORD)(((uint64_t)pc + (uint64_t)pad * fmt.rate / dev->rate * blk) % len) / blk * blk;
+            const uint64_t lag = dev->lag();
+            pc = (DWORD)(((dev->mixed - lag) * fmt.rate / dev->rate) * blk % len);
+            wc = (DWORD)(((uint64_t)pc + lag * fmt.rate / dev->rate * blk) % len) / blk * blk;
         } else {
             wc = write_cursor_locked() * fmt.block;
             pc = play_cursor_locked() * fmt.block;
@@ -1099,6 +1137,7 @@ HRESULT WINAPI Buffer::Play(DWORD r1, DWORD prio, DWORD pflags)
                 looping = pflags & DSBPLAY_LOOPING;
                 if (!playing) {
                     playing = true; dev_mixed = 0; fx_count = 0; fx_gen++;
+                    if (stale3d) recalc();
                     started = true;
                 }
                 acquired = true;
@@ -1158,7 +1197,7 @@ HRESULT WINAPI Buffer::SetFormat(const WAVEFORMATEX *f)
     if (mixable) {
         HRESULT hr = alloc_primary(nf);
         if (hr != DS_OK_) return hr;
-    } else fmt.rate = lf->nSamplesPerSec, fmt.block = lf->nBlockAlign;
+    }   /* else fmt stays what the memory is mixed as (bug: only rate and block changed, and the mixer read beyond the end) */
     dev->primary_fmt = std::move(wf_copy);
     recalc();
     return DS_OK_;
