@@ -2157,19 +2157,22 @@ Effect::~Effect()
     if (ff_id >= 0) { tt_joy_ff_play(ff_joy, ff_id, 0); tt_joy_ff_erase(ff_joy, ff_id); }
     dev->release();
 }
-/* DirectInput direction -> evdev (0 = from below / pushing up, 0x4000 = left, 0x8000 = up, 0xC000 = right) */
+/* DirectInput direction -> evdev. DirectInput's angle is where the force comes from (0 = north, 90 = east), linux/input.h's where
+ * it pushes to (0 = down, 0x4000 = left): the same number. (src/wgi_ff.cpp has the vector it pushes along, so half a turn more) */
 uint16_t ff_direction(const Effect &e)
 {
     double deg = 0;
-    if (!(e.set_flags & DIEP_DIRECTION) || !e.p.cAxes) return 0x4000;
+    const int o = e.p.cAxes == 1 ? e.dev->find_obj((e.p.dwFlags & DIEFF_OBJECTIDS) ? DIPH_BYID : DIPH_BYOFFSET, e.axes[0]) : -1;
+    const bool only_y = o >= 0 && e.dev->objs[(size_t)o].src == ABS_Y;
+    if (!(e.set_flags & DIEP_DIRECTION) || !e.p.cAxes) return only_y ? 0x8000 : 0x4000;
     if (e.p.dwFlags & DIEFF_POLAR) deg = e.dirs[0] / 100.0;
     else if (e.p.dwFlags & DIEFF_CARTESIAN) {
         double x = e.dirs[0], y = e.p.cAxes > 1 ? e.dirs[1] : 0;
         if (e.p.cAxes == 1) deg = x >= 0 ? 90 : 270;
         else deg = atan2(x, -y) * 180 / M_PI;
     } else deg = e.p.cAxes == 1 ? 90 : e.dirs[0] / 100.0 + 90;   /* spherical: from +x, counter-clockwise -> polar */
-    double lin = fmod(deg + 180 + 360 * 4, 360);                   /* evdev measures the force's origin from "down" */
-    return (uint16_t)(lin * 65536 / 360);
+    if (only_y) deg = 270 - deg;                                   /* +y is south (180), -y north (0) */
+    return (uint16_t)(int)floor(fmod(deg, 360) * 65536 / 360);
 }
 int16_t level(LONG v, DWORD gain)
 {
