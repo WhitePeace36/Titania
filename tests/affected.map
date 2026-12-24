@@ -10965,3 +10965,4 @@ src/msvcrt_io.cpp              ^test_file_attrs_1440\b
 tests/file_attrs.sh            ^test_file_attrs_1440\b
 tests/fs_faces.c               ^test_file_attrs_1440\b
 tests/test_file_attrs_1440.c   ^test_file_attrs_1440\b
+src/cli_text_exe.cpp           ^test_file_attrs_1440\b

@@ -486,7 +486,8 @@ static WINAPI BOOLEAN tt_CreateSymbolicLinkW(const WCHAR *link, const WCHAR *tar
         }
     }
     if (!t) { free(l); tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
-    DWORD e = !symlink(t, l) ? 0 : errno == EEXIST ? ERROR_ALREADY_EXISTS : errno == EPERM && tt_fat_name(std::string(l, (size_t)(strrchr(l, '/') + 1 - l)).c_str()) ? ERROR_INVALID_FUNCTION : tt_path_error(l, errno);
+    const char *sl = strrchr(l, '/');   /* (none: a name in the current folder) */
+    DWORD e = !symlink(t, l) ? 0 : errno == EEXIST ? ERROR_ALREADY_EXISTS : errno == EPERM && tt_fat_name(sl ? std::string(l, (size_t)(sl + 1 - l)).c_str() : ".") ? ERROR_INVALID_FUNCTION : tt_path_error(l, errno);
     if (!e) {
         tt_ci_cache_invalidate_dir(l);
         tt_link_mark_set(l, TT_REPARSE_TAG_SYMLINK, flags & 1);

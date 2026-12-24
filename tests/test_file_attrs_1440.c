@@ -15,7 +15,7 @@
 #include <sys/stat.h>
 
 static int g_fail;
-#define CHECK(c, ...) do { if (!(c)) { printf("FAIL line %d: " #c " ", __LINE__); printf("" __VA_ARGS__); printf("\n"); g_fail++; } } while (0)
+#define CHECK(c, ...) do { if (!(c)) { printf("FAIL line %d: %s ", __LINE__, #c); printf("" __VA_ARGS__); printf("\n"); g_fail++; } } while (0)
 #define GLE ((unsigned long)GetLastError())
 #define NT(type, name) ((type)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), #name))
 #define U64(ft) ((ULONGLONG)(ft).dwHighDateTime << 32 | (ft).dwLowDateTime)
@@ -189,6 +189,12 @@ static void copies(void)
         memset(d, 0, sizeof d); memset(s, 0, sizeof s); strcpy(s, from); s[strlen(s) + 1] = 0; strcpy(d, to);
         SHFILEOPSTRUCTA op = { .wFunc = FO_COPY, .pFrom = s, .pTo = d, .fFlags = FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI };
         CHECK(!SHFileOperationA(&op) && !strcmp(text(to), "new"), "target %x: \"%s\"", hidden[k], text(to));
+        put(to, "old text", hidden[k]);   /* xcopy, until Windows is asked (FAR-2, FAR-6) */
+        char line[3 * MAX_PATH]; STARTUPINFOA si = { .cb = sizeof si }; PROCESS_INFORMATION pi; DWORD code = 99;
+        snprintf(line, sizeof line, "xcopy.exe %s\"%s\" \"%s\"", k & 1 ? "" : "/H /R /Y ", from, to);
+        CHECK(CreateProcessA(NULL, line, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi), "%lu", GLE);
+        WaitForSingleObject(pi.hProcess, INFINITE); GetExitCodeProcess(pi.hProcess, &code); CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        CHECK(!code && !strcmp(text(to), "new"), "%s: %lu, target %x: \"%s\"", line, (unsigned long)code, hidden[k], text(to));
     }
 }
 
@@ -318,6 +324,8 @@ static void fat(void)
 #define NO(call, error) do { SetLastError(0xdead); CHECK(!(call) && GetLastError() == (error), "%lu", GLE); } while (0)
     NO(CreateHardLinkA(at("l"), at("f"), NULL), 1);
     NO(CreateSymbolicLinkA(at("l"), at("f"), 0), 1); NO(CreateSymbolicLinkA(at("l"), at("f"), 2), 1); NO(CreateSymbolicLinkA(at("l"), D, 1), 1);
+    CHECK(SetCurrentDirectoryA(D), "%lu", GLE);   /* names without a folder (bug: the process ended. FAR-1) */
+    NO(CreateHardLinkA("l", "f", NULL), 1); NO(CreateSymbolicLinkA("l", "f", 0), 1); NO(CreateSymbolicLinkA("l", "f", 2), 1); NO(CreateSymbolicLinkA("l", ".", 1), 1);
     static const DWORD how[4] = { CREATE_ALWAYS, CREATE_NEW, OPEN_ALWAYS, OPEN_EXISTING }; static const char *const streams[3] = { "f:s", "f::$DATA", "f:Zone.Identifier" };
     for (int i = 0; i < 4; i++) for (int k = 0; k < 3; k++) NO((f = CreateFileA(at(streams[k]), GENERIC_READ | GENERIC_WRITE, 7, NULL, how[i], 0, NULL)) != INVALID_HANDLE_VALUE, 123);
     NO(GetFileAttributesA(at("f:s")) != INVALID_FILE_ATTRIBUTES, 123); NO(DeleteFileA(at("f:s")), 123);

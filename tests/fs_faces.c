@@ -36,8 +36,8 @@ static const char *real_of(int fd, const char *path, char *b)
     if (!realpath(f, b)) {
         const char *l = strrchr(f, '/');
         b[0] = 0;
-        snprintf(dir, sizeof dir, "%.*s", l ? (int)(l - f) : 0, f);
-        if (l && l != f && realpath(dir, b)) snprintf(b + strlen(b), PATH_MAX - strlen(b), "%s", l);
+        snprintf(dir, sizeof dir, "%.*s", l ? (int)(l - f) : 1, l ? f : ".");   /* (a name alone is in the current folder) */
+        if (l != f && realpath(dir, b)) snprintf(b + strlen(b), PATH_MAX - strlen(b), "%s%s", l ? "" : "/", l ? l : f);
         else b[0] = 0;
     }
     errno = e;
