@@ -68,6 +68,39 @@ static void run(const char *name, DWORD (WINAPI *fn)(void *), BOOL terminate, DW
     fflush(stdout);
     CHECK(lost < limit_kib, "%s: %llu KiB lost", name, lost);
 }
+static HANDLE volatile resumed;
+static volatile LONG resume_stop;
+static DWORD WINAPI resumes(void *p) { while (!resume_stop) if (resumed) ResumeThread(resumed); return 0; }
+/* ResumeThread on a thread that is not suspended, while TerminateThread ends it: the thread stays ended. (Bug: ResumeThread took
+ * the stop of TerminateThread back, and the ended thread ran on, on a stack that was free: an access violation. THR32-1) */
+static void surplus_resume(void)
+{
+    static HANDLE t[60];
+    HANDLE r = CreateThread(NULL, 0, resumes, NULL, 0, NULL);
+    ULONGLONG t0 = GetTickCount64();
+    int i, ran = 0;
+    CHECK(r != NULL, "CreateThread");
+    for (i = 0; r && i < 60; i++) {
+        LONG_PTR b = beat;
+        t[i] = CreateThread(NULL, 0, computes, NULL, 0, NULL);
+        CHECK(t[i] != NULL, "CreateThread");
+        if (!t[i]) break;
+        while (beat == b) Sleep(0);
+        resumed = t[i];
+        Sleep(i & 1);
+        CHECK(TerminateThread(t[i], 7), "TerminateThread");
+        CHECK(WaitForSingleObject(t[i], 5000) == WAIT_OBJECT_0, "the thread's end");
+        b = beat;
+        Sleep(2);
+        ran += beat != b;
+    }
+    resume_stop = 1;
+    if (r) CHECK(WaitForSingleObject(r, 5000) == WAIT_OBJECT_0, "the resuming thread's end");
+    CHECK(!ran, "an ended thread ran on (seen in %d of %d rounds)", ran, i);
+    while (i--) CloseHandle(t[i]);
+    if (r) CloseHandle(r);
+    printf("surplus ResumeThread: %llu ms\n", GetTickCount64() - t0);
+}
 int main(void)
 {
     never = CreateEventA(NULL, TRUE, FALSE, NULL);
@@ -76,6 +109,7 @@ int main(void)
     run("sleeping", sleeps, TRUE, 0, N * 512);
     run("waiting", waits, TRUE, 0, N * 512);
     run("computing", computes, TRUE, 0, N * 512);
+    surplus_resume();
     if (!fails) puts("TEST_THREAD_MEMORY_1440 OK");
     return fails != 0;
 }

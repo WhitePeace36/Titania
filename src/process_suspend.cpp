@@ -1966,6 +1966,8 @@ DWORD tt_process::resume_thread(tt_thread *t)
     if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return 0;   /* ended (or terminated by ExitProcess: it stays stopped) */
     {   /* SuspendThread on a running thread */
         pthread_mutex_lock(&suspend_lock);
+        /* TerminateThread may have ended it while this waited: its stop stays (bug: the ended thread ran on, on a freed stack) */
+        if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) { pthread_mutex_unlock(&suspend_lock); return 0; }
         int c = __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) - t->dbg_frozen;   /* (a debugger's freeze is no suspension) */
         if (c > 0) {
             DWORD prev_all = (DWORD)c + (t->suspended ? 1 : 0);
