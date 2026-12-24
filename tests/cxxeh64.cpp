@@ -14,6 +14,7 @@
  *   cxxeh64.exe copythrow a copy constructor that throws while the catch variable is made: terminate
  *   cxxeh64.exe left      catch blocks left by a structured exception or a longjmp (prints CXXEH64 LEFT OK)
  *   cxxeh64.exe jumps     destructors and copy constructors left without a return, stacks switched in them (prints CXXEH64 JUMPS OK)
+ *   cxxeh64.exe ends      what ends the process, each in a process of its own (prints CXXEH64 ENDS OK)
  *   cxxeh64.exe stacks    catch blocks on several fibers and on stacks switched by hand (prints CXXEH64 STACKS OK) */
 extern "C" {
 int __cdecl printf(const char *, ...);
@@ -575,11 +576,25 @@ NOINLINE void leave_inner() { try { throw Held(); } catch (Held &h) { if (!by_ju
 NOINLINE int left_by_jump(void (*f)()) { if (_setjmp(jump)) return held_live; f(); return -1; }
 NOINLINE void jump_back() { longjmp(jump, 1); }
 NOINLINE int jump_same() { if (_setjmp(jump)) return held_live; try { throw Held(); } catch (Held &) { longjmp(jump, 1); } return -1; }
-NOINLINE int jump_inside()                                /* a jump inside the catch block leaves nothing */
+/* A jump inside the catch block, x64: setjmp names the frame it is told. cl tells the catch block's own: the jump leaves nothing, the
+ * object stays (recorded: run27 longjmp_to_a_setjmp_in_the_catch_block.by_reference, cl_*). (By a pointer: clang's _setjmp has its own idea) */
+static int (__cdecl *set_jump)(void *, void *);
+#ifdef _WIN64
+NOINLINE int jump_inside()
 {
-    try { throw Held(); } catch (Held &h) { volatile int n = 0; _setjmp(jump); if (!n++) jump_back(); CHECK(n == 2 && held_live == 1 && h.tag == 0x1440); }
+    try { throw Held(); } catch (Held &h) { volatile int n = 0; void *own; __asm__ volatile("movq %%rsp, %0" : "=r"(own)); set_jump(jump, own); if (!n++) jump_back(); CHECK(n == 2 && held_live == 1 && h.tag == 0x1440); }
     return held_live;
 }
+#endif
+/* clang tells the function's frame (x64), and x86 has one registration for both: the process ends (cxxeh64.exe ends) */
+static void inside_ends(int live, int tag, int n)
+{
+    if (sizeof(void *) == 4) { printf("FAIL ends: the jump came back\n"); ExitProcess(1); }
+    if (n != 2 || held_live != live || tag != (live ? 0x1440 : 0)) { printf("FAIL ends: %d live, tag %#x after the jump\n", held_live, tag); ExitProcess(1); }
+}
+NOINLINE void jump_inside_ref() { try { throw Held(); } catch (Held &h) { volatile int n = 0; _setjmp(jump); if (!n++) jump_back(); inside_ends(0, h.tag, n); } }
+static int fh4;                                           /* the jump destroys the copy, too (Microsoft's vcruntime140_1, run on Titania; no compiler makes such tables) */
+NOINLINE void jump_inside_value() { try { throw Held(); } catch (Held h) { volatile int n = 0; _setjmp(jump); if (!n++) jump_back(); inside_ends(!fh4, h.tag, n); } }
 NOINLINE int again_inside()                               /* thrown again and caught inside the catch block (FIR-4, FH4: the outer one lost it) */
 {
     try { throw Held(); } catch (Held &h) { Local l; try { throw; } catch (Held &a) { CHECK(&a == &h); } CHECK(held_live == 1 && h.tag == 0x1440); }
@@ -590,7 +605,11 @@ static void left()
 {
     void (*const f[])() = { leave_catch, leave_two, leave_nested, leave_inner };
     CHECK(again_inside() == 0);
-    for (int i = 0; i < 10; i++) {
+    set_jump = (int (__cdecl *)(void *, void *))GetProcAddress(GetModuleHandleA("msvcrt"), "_setjmp");
+#ifndef _WIN64
+    int (*const jump_inside)() = nullptr;                     /* ends the process */
+#endif
+    for (int i = 0; i < (sizeof(void *) == 8 ? 10 : 9); i++) {
         by_jump = i & 4; held_live = held_dead = 0;
         int live = i == 9 ? jump_inside() : i == 8 ? jump_same() : (by_jump ? left_by_jump : left_by_raise)(f[i & 3]);
         scribble();
@@ -641,6 +660,14 @@ static Stack stack_at(char *room, int size, void (__cdecl *f)(void))
     for (int i = 0; i < SAVED_REGS; i++) *--sp = nullptr;
     return { sp, room + size, room, room, (void *)~(decltype(sizeof 0))0, nullptr };
 }
+/* what a copy constructor of a catch variable handles itself, and what the system does with exceptions of its own, does not leave it */
+extern "C" __declspec(dllimport) void __stdcall OutputDebugStringA(const char *);
+extern "C" __declspec(dllimport) int __stdcall IsBadReadPtr(const void *, decltype(sizeof 0));
+extern "C" __declspec(dllimport) int __stdcall lstrlenA(const char *);
+static int handled;
+NOINLINE void handles() { __try { leave(); } __except (1) { handled++; } OutputDebugStringA("copied\n"); handled += IsBadReadPtr((void *)16, 1) != 0; handled += lstrlenA((const char *)16) == 0; }
+struct CopyHandles { CopyHandles() {} CopyHandles(const CopyHandles &) { handles(); } };
+NOINLINE void copy_handles() { int v = 0; by_jump = false; handled = 0; try { throw CopyHandles(); } catch (CopyHandles c) { v = 1; } CHECK(v && handled == 3); }
 static void jumps()
 {
     CHECK(jump_to(dtor_jumps)); as_usual(0);
@@ -648,6 +675,7 @@ static void jumps()
     CHECK(dtor_same_jump()); as_usual(2);
     CHECK(copy_same_jump()); as_usual(3);
     fails += eha_jumps(); as_usual(4);
+    copy_handles(); as_usual(6);
     char *room = (char *)VirtualAlloc(nullptr, 0x80000, 0x3000, 4);
     work = stack_at(room, 0x40000, on_work);
     upper = stack_at(room + 0x40000, 0x40000, on_upper);
@@ -658,9 +686,57 @@ static void jumps()
     }
     as_usual(5);
 }
+
+/* ---- what ends the process: with msvcrt.dll exit code 3, after the program's terminate handler if it has one (recorded on Windows 11
+ * 26100: run27, sweep416, rows q1440.eh*.*_msvcrt of copy_raises_E0001239, copy_faults, copy_throws_5 and
+ * longjmp_to_a_setjmp_in_the_catch_block; EMR-2, EMR-3, EMR-8) ---- */
+extern "C" {
+void eha_ends(int which);                                 /* 0 to 6 */
+__declspec(dllimport) unsigned long __stdcall GetModuleFileNameA(void *, char *, unsigned long);
+__declspec(dllimport) int __stdcall CreateProcessA(const char *, char *, void *, void *, int, unsigned long, void *, const char *, void *, void **);
+__declspec(dllimport) unsigned long __stdcall WaitForSingleObject(void *, unsigned long);
+__declspec(dllimport) int __stdcall GetExitCodeProcess(void *, unsigned long *);
+}
+enum { HANDLER_RAN = 0x53 };
+static void __cdecl ends_handler(void) { ExitProcess(fails ? 1 : HANDLER_RAN); }
+static void one_end(const char *p)
+{
+    int which = *p - 'a';
+    char path[1024];
+    fh4 = GetModuleFileNameA(nullptr, path, sizeof path) && strstr(path, "-fh4");
+    if (p[1] == 'h') set_terminate(ends_handler);
+    if (which < 7) eha_ends(which);
+    else if (which == 7) { try { copy_throws(2); } catch (int) { printf("FAIL ends: caught by catch (int)\n"); } }
+    else if (which == 8) jump_inside_ref();
+    else jump_inside_value();
+    printf("FAIL ends %c: the process goes on\n", *p);
+    ExitProcess(2);
+}
+static void ends()
+{
+    static const char cases[][3] = { "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "ah", "bh", "dh", "eh", "fh", "hh" };
+    static char path[1024];
+    GetModuleFileNameA(nullptr, path, sizeof path);
+    for (auto &c : cases) {
+        char line[] = "x case ..";
+        line[7] = c[0]; line[8] = c[1];
+        struct { decltype(sizeof 0) size; void *p[3]; unsigned long n[8]; void *q[5]; } si = { sizeof si, {}, {}, {} };   /* STARTUPINFOA */
+        void *pi[4] = {};
+        unsigned long code = 0;
+        CHECK(sizeof si == (sizeof(void *) == 8 ? 104 : 68) && CreateProcessA(path, line, nullptr, nullptr, 1, 0, nullptr, nullptr, &si, pi));
+        if (pi[0]) { CHECK(WaitForSingleObject(pi[0], 20000) == 0); GetExitCodeProcess(pi[0], &code); }
+        if (code != (c[1] ? HANDLER_RAN : 3)) printf("FAIL ends %s: exit code %#lx\n", c, code), fails++;
+    }
+}
 int main()
 {
     const char *cmd = GetCommandLineA();
+    if (const char *one = strstr(cmd, " case ")) one_end(one + 6);
+    if (strstr(cmd, " ends")) {
+        ends();
+        if (!fails) printf("CXXEH64 ENDS OK\n");
+        return fails != 0;
+    }
     if (strstr(cmd, " noexcept")) {
         set_terminate(on_terminate);
         try { nx_leak(); } catch (int) { printf("FAIL: caught past noexcept\n"); }

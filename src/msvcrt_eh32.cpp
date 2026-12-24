@@ -282,22 +282,23 @@ static const cxx_type_info *find_caught_type(const cxx_exception_type *exc, cons
     return NULL;
 }
 static void __attribute__((noreturn)) crt_terminate(void);
-/* a C++ exception leaving a destructor that runs while an exception unwinds, or the copy constructor of a catch variable, terminates, as
- * with vcruntime's guards around them (bugs: the next catch further out got it; EHR-9). The guard is a registration record in the
+/* a C++ exception leaving a destructor that runs while an exception unwinds, and any exception (ANY) leaving the copy constructor of a catch
+ * variable, terminates, as with vcruntime's guards around them (recorded: run27 copy_raises_E0001239 and copy_faults; bugs: the next catch
+ * further out got it; EHR-9, EMR-2). The guard is a registration record in the
  * stack frame of the call: the search for a handler meets it, and whoever leaves the call takes it off the chain (bugs, FIR-1, FIR-6,
  * FIS-1: a list of the thread kept entries of calls left by a longjmp or a structured exception) */
 struct call_guard { EXCEPTION_REGISTRATION_RECORD r; bool over; };
-static EXCEPTION_DISPOSITION CDECL call_guard_handler(EXCEPTION_RECORD *rec, EXCEPTION_REGISTRATION_RECORD *frame, CONTEXT *, void *)
+template <bool ANY> static EXCEPTION_DISPOSITION CDECL call_guard_handler(EXCEPTION_RECORD *rec, EXCEPTION_REGISTRATION_RECORD *frame, CONTEXT *, void *)
 {
     call_guard *g = (call_guard *)frame;
-    if (rec->ExceptionCode != CXX_EXCEPTION || (rec->ExceptionFlags & (EH_UNWINDING | EH_EXIT_UNWIND)) || g->over) return ExceptionContinueSearch;
+    if ((!ANY && rec->ExceptionCode != CXX_EXCEPTION) || (rec->ExceptionFlags & (EH_UNWINDING | EH_EXIT_UNWIND)) || g->over) return ExceptionContinueSearch;
     g->over = true;   /* once: what the terminate handler throws goes on */
-    tt_log("C++ exception thrown by a destructor during unwinding or by a catch variable's copy constructor: terminate\n");
+    tt_log("exception thrown by a destructor during unwinding or by a catch variable's copy constructor: terminate\n");
     crt_terminate();
 }
-template <class F> static inline void guarded(F call)
+template <bool ANY, class F> static inline void guarded(F call)
 {
-    call_guard g = { { *chain_slot(), call_guard_handler }, false };
+    call_guard g = { { *chain_slot(), call_guard_handler<ANY> }, false };
     *chain_slot() = &g.r;
     call();
     *chain_slot() = g.r.Next;   /* asked anew: the call may have switched fibers and gone on on another thread */
@@ -312,7 +313,7 @@ static void copy_exception(void *object, cxx_frame *f, const catchblock_info *cb
         if (t->size == sizeof(void *)) *dest = get_this_pointer(&t->offsets, *dest);   /* a pointer: adjust to the base */
     } else if (t->copy_ctor) {
         void *src = get_this_pointer(&t->offsets, object);
-        guarded([=] {
+        guarded<true>([=] {
             if (t->flags & CLASS_HAS_VIRTUAL_BASE_CLASS) ((copy_ctor_vb_t)t->copy_ctor)(dest, src, 1);
             else ((copy_ctor_t)t->copy_ctor)(dest, src);
         });
@@ -449,7 +450,7 @@ static void __attribute__((noreturn)) crt_terminate(void)
     if (t) t();
     tt_exit_process(3);
 }
-static void __attribute__((noinline)) unwind_guarded(cxx_frame *f, const cxx_function_descr *d, int last) { guarded([=] { cxx_local_unwind(f, d, last); }); }
+static void __attribute__((noinline)) unwind_guarded(cxx_frame *f, const cxx_function_descr *d, int last) { guarded<false>([=] { cxx_local_unwind(f, d, last); }); }
 
 extern "C" EXCEPTION_DISPOSITION cxx_frame_handler(EXCEPTION_RECORD *rec, cxx_frame *f, CONTEXT *ctx, void *dispatch,
                                                    const cxx_function_descr *d)
@@ -649,6 +650,12 @@ constexpr DWORD JMP_COOKIE = 0x56433230;   /* "VC20" */
 static WINAPI void tt___CxxLongjmpUnwind(const jump_buffer32 *buf)
 {
     if (!buf || buf->Cookie != JMP_COOKIE || !buf->Registration || !buf->UnwindData[0]) return;
+    /* a setjmp inside the catch block that runs: on Windows its buffer names the registration of the block's call, not the function's, and
+     * this unwind of it ends the process (recorded: run27 longjmp_to_a_setjmp_in_the_catch_block; bug, EMR-8: the block went on) */
+    if (cdepth) {
+        const catch_entry &e = cstack[cdepth - 1];
+        if (e.frame == buf->Registration && (int)buf->TryLevel > e.end_level && (int)buf->TryLevel <= e.catch_level) crt_terminate();
+    }
     catches_left(buf->Registration, (int)buf->TryLevel);   /* (bug, EMK-1: a jump out of a catch block into its own function left it to the next catch) */
     cxx_local_unwind((cxx_frame *)buf->Registration, (const cxx_function_descr *)buf->UnwindData[0], (int)buf->TryLevel);
 }
