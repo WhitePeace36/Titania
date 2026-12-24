@@ -1353,8 +1353,11 @@ static bool xh_resize_in_place(void *p, size_t n, bool commit)
         if (n < xh_user_size(p) && new_commit < seg->size) {   /* (bug: also when it grew: the next step had no room and copied it) */
             uint8_t *base = xh_seg_base(seg, h);
             if (!xh_span_writable(base + new_commit - XFENCE, sizeof(xchunk))) { xh_leave(h, taken); return false; }
-            const size_t old_commit = seg->size;
+            const size_t old_commit = seg->size, old_reserved = seg->reserved;
             seg->size = new_commit;
+            /* a program with less than 4 GB needs the address space (bug: 64 MB made 20 KB kept all of it) */
+            if (const size_t units = (new_commit + 0xFFFF) & ~(size_t)0xFFFF; !TT_64 && units < old_reserved / 2) seg->reserved = units;
+            const size_t reserved = seg->reserved;
             size_t new_csz = new_commit - seg_hdr - XFENCE;
             xh_set_inuse(c, new_csz, n, h, true);
             xh_set_fence(xh_fence(seg, h), XH_PINUSE);
@@ -1362,7 +1365,8 @@ static bool xh_resize_in_place(void *p, size_t n, bool commit)
              * wrongly frees or resizes the block meanwhile finds none here */
             __atomic_store_n(&xh_vblk(c)->magic, (size_t)0, __ATOMIC_RELEASE);
             xh_leave(h, taken);
-            tt_virtual_free(base + new_commit, old_commit - new_commit, MEM_DECOMMIT);
+            if (reserved < old_reserved) tt_virtual_free(base + reserved, old_reserved - reserved, MEM_RELEASE);
+            if (const size_t end = std::min(old_commit, reserved); end > new_commit) tt_virtual_free(base + new_commit, end - new_commit, MEM_DECOMMIT);
             __atomic_store_n(&xh_vblk(c)->magic, xheap_magic(p), __ATOMIC_RELEASE);
             return true;
         }
