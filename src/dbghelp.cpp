@@ -1101,17 +1101,12 @@ typedef void *(WINAPI *fta_t)(HANDLE, DWORD64);
 typedef DWORD64 (WINAPI *gmb_t)(HANDLE, DWORD64);
 #ifdef __x86_64__
 static bool remote_lookup_rf(HANDLE process, read_mem_t rd, DWORD64 base, DWORD64 pc, RUNTIME_FUNCTION *out);
-#endif
 static void *lookup_func_table_entry(DWORD64 addr)
 {
-#ifdef __x86_64__
     DWORD64 base = 0;
     return api<void *(WINAPI *)(DWORD64, DWORD64 *, void *)>("kernel32", "RtlLookupFunctionEntry")(addr, &base, nullptr);
-#else
-    (void)addr;
-    return nullptr;                                                   /* x86 images have no unwind tables (FPO data is in PDBs) */
-#endif
 }
+#endif
 static void *sym_func_table_access_impl(HANDLE process, DWORD64 addr, read_mem_t rd, gmb_t gmb)
 {
     static thread_local uint32_t func_entry_buf[3];
