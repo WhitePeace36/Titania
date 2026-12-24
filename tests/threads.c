@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <psapi.h>
 #include <tlhelp32.h>
+#include "linux_id.h"
 #ifdef _WIN64
 #define PC Rip
 #define SP Rsp
@@ -124,7 +125,7 @@ static int pfails;
 #define PCHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); pfails++; } } while (0)
 static DWORD WINAPI idle_thread(void *p) { WaitForSingleObject((HANDLE)p, INFINITE); return 0; }
 /* the CPUs Linux lets a task of this process run on ("0-13", "3"): /proc/self/task/<tid>/status */
-static int task_affinity(DWORD tid, char list[64])
+static int task_affinity(DWORD tid /* Linux' */, char list[64])
 {
     char path[64], line[256]; int ok = 0;
     snprintf(path, sizeof path, "/proc/self/task/%lu/status", (unsigned long)tid);
@@ -156,7 +157,7 @@ static int tasks_not_on(const char *list, int *differ)
 static int read_linux_nice(DWORD tid, int *out)
 {
     char path[128], buf[1024];
-    snprintf(path, sizeof path, "Z:\\proc\\self\\task\\%lu\\stat", (unsigned long)tid);
+    snprintf(path, sizeof path, "Z:\\proc\\self\\task\\%lu\\stat", linux_id(tid));
     HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     if (f == INVALID_HANDLE_VALUE) return 0;
     DWORD got = 0, total = 0;
@@ -335,21 +336,21 @@ static int test_priority_affinity(void)
      * threads stayed on every CPU. */
     if (sm != 1) {
         char before[64], list[64], now[64]; int n, differ;
-        PCHECK(task_affinity(GetCurrentProcessId(), before) && (strchr(before, '-') || strchr(before, ',')));
+        PCHECK(task_affinity(linux_id(GetCurrentProcessId()), before) && (strchr(before, '-') || strchr(before, ',')));
         PCHECK(SetProcessAffinityMask(GetCurrentProcess(), 1));
-        PCHECK(task_affinity(GetCurrentProcessId(), list) && !strchr(list, '-') && !strchr(list, ','));   /* one CPU */
+        PCHECK(task_affinity(linux_id(GetCurrentProcessId()), list) && !strchr(list, '-') && !strchr(list, ','));   /* one CPU */
         n = tasks_not_on(list, &differ);
         PCHECK(n >= 2 && differ == 0);                                            /* every task, this thread and the original one among them */
         PCHECK(GetProcessAffinityMask(GetCurrentProcess(), &pm, &sm) && pm == 1);
         PCHECK(SetProcessAffinityMask(GetCurrentProcess(), 3));                       /* two CPUs: the thread mask stays inside */
         PCHECK(SetThreadAffinityMask(me, 2) != 0);
-        PCHECK(task_affinity(GetCurrentProcessId(), now) && (strchr(now, '-') || strchr(now, ',')));   /* the original thread: the process mask */
-        PCHECK(task_affinity(GetCurrentThreadId(), list) && !strchr(list, '-') && !strchr(list, ','));   /* this thread: its own */
+        PCHECK(task_affinity(linux_id(GetCurrentProcessId()), now) && (strchr(now, '-') || strchr(now, ',')));   /* the original thread: the process mask */
+        PCHECK(task_affinity(linux_id(GetCurrentThreadId()), list) && !strchr(list, '-') && !strchr(list, ','));   /* this thread: its own */
         PCHECK(SetThreadAffinityMask(me, 3) == 2);
-        PCHECK(task_affinity(GetCurrentThreadId(), list) && !strcmp(list, now));
+        PCHECK(task_affinity(linux_id(GetCurrentThreadId()), list) && !strcmp(list, now));
         PCHECK(SetProcessAffinityMask(GetCurrentProcess(), sm));
         PCHECK(SetThreadAffinityMask(me, sm) == sm);   /* SetProcessAffinityMask gave every thread its mask (Windows; Wine's thread.c) */
-        PCHECK(task_affinity(GetCurrentProcessId(), now) && !strcmp(now, before));     /* back on what it had */
+        PCHECK(task_affinity(linux_id(GetCurrentProcessId()), now) && !strcmp(now, before));     /* back on what it had */
         PCHECK(tasks_not_on(before, &differ) >= 2 && differ == 0);
     }
     return pfails;
@@ -423,7 +424,7 @@ static int thread_description_tests(void)
         CloseHandle(s);
     }
     char path[96], comm[32] = ""; DWORD n = 0;
-    snprintf(path, sizeof path, "Z:\\proc\\self\\task\\%lu\\comm", GetThreadId(b));
+    snprintf(path, sizeof path, "Z:\\proc\\self\\task\\%lu\\comm", linux_id(GetThreadId(b)));
     HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     if (f != INVALID_HANDLE_VALUE) { ReadFile(f, comm, sizeof comm - 1, &n, NULL); CloseHandle(f); comm[n] = 0; }
     T(!strncmp(comm, "other", 5));
@@ -734,7 +735,7 @@ static int pinfo_busy_tests(void)
  * fails soon (review 248 H1). tests/run_tests.sh sends the signals our STOPME and CONTME lines ask for */
 static char linux_state(DWORD pid)
 {
-    char path[64], buf[512] = ""; snprintf(path, sizeof path, "Z:\\proc\\%lu\\stat", (unsigned long)pid);
+    char path[64], buf[512] = ""; snprintf(path, sizeof path, "Z:\\proc\\%lu\\stat", linux_id(pid));
     FILE *f = fopen(path, "r"); if (!f) return 0;
     if (!fgets(buf, sizeof buf, f)) buf[0] = 0;
     fclose(f);
@@ -758,7 +759,7 @@ static int linux_stopped_tests(void)
     DWORD *a = VirtualAllocEx(c, NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE), v = 0x12345678, r = 0; SIZE_T n = 0;
     HANDLE d = NULL; DWORD handles = 0, now = 1;
     PCHECK(a != NULL && GetProcessHandleCount(c, &handles));
-    printf("STOPME %lu\n", pi.dwProcessId); fflush(stdout);
+    printf("STOPME %lu\n", linux_id(pi.dwProcessId)); fflush(stdout);
     for (int i = 0; i < 30000 && linux_state(pi.dwProcessId) != 'T'; i++) Sleep(1);
     PCHECK(linux_state(pi.dwProcessId) == 'T');
     pinfo_fast_checks(c, sip, qip, "stopped from Linux", 1);
@@ -768,7 +769,7 @@ static int linux_stopped_tests(void)
     PSOON(!DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), c, &d, 0, FALSE, DUPLICATE_SAME_ACCESS));
     PSOON(WriteProcessMemory(c, a, &v, 4, &n) && n == 4);
     PSOON(ReadProcessMemory(c, a, &r, 4, &n) && n == 4 && r == v);
-    printf("CONTME %lu\n", pi.dwProcessId); fflush(stdout);
+    printf("CONTME %lu\n", linux_id(pi.dwProcessId)); fflush(stdout);
     for (int i = 0; i < 30000 && linux_state(pi.dwProcessId) == 'T'; i++) Sleep(1);
     PCHECK(linux_state(pi.dwProcessId) != 'T');
     /* what could not be set is not set late */
@@ -1065,9 +1066,9 @@ static int process_info_tests(void)
         PCHECK(qip(self, 0, &pbi, sizeof pbi, NULL) == 0);
         if (pbi.parent) {
             char path[64], buf[512] = ""; int nice = 99, titania = 1;
-            snprintf(path, sizeof path, "Z:\\proc\\%lu\\comm", (unsigned long)pbi.parent);
+            snprintf(path, sizeof path, "Z:\\proc\\%lu\\comm", linux_id((unsigned long)pbi.parent));
             FILE *f = fopen(path, "r"); if (f) { if (fgets(buf, sizeof buf, f)) titania = !strncmp(buf, "titania", 7); fclose(f); }
-            snprintf(path, sizeof path, "Z:\\proc\\%lu\\stat", (unsigned long)pbi.parent);
+            snprintf(path, sizeof path, "Z:\\proc\\%lu\\stat", linux_id((unsigned long)pbi.parent));
             f = fopen(path, "r");
             if (f) {
                 if (fgets(buf, sizeof buf, f)) {

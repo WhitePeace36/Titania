@@ -15,6 +15,7 @@
 #include <string.h>
 #include <windows.h>
 #include "test_hooks.h"
+#include "linux_id.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (error %lu)\n", __LINE__, #c, GetLastError()); fails++; } } while (0)
@@ -393,7 +394,7 @@ static void review_child(HWND h)
     HWND sw = wait_window(L"XwSleeper");
     DWORD spid = 0; GetWindowThreadProcessId(sw, &spid);
     CHECK(sw && spid == sp.dwProcessId);
-    CHECK(xt(12, NULL, NULL, 0, NULL, 0, spid, 19 /* SIGSTOP */));
+    CHECK(xt(12, NULL, NULL, 0, NULL, 0, linux_id(spid), 19 /* SIGSTOP */));
     t0 = GetTickCount();
     CHECK(FindWindowW(L"XwNoSuchClass", NULL) == NULL);
     DWORD t1 = GetTickCount() - t0;
@@ -401,7 +402,7 @@ static void review_child(HWND h)
     CHECK(FindWindowW(L"XwNoSuchClass", NULL) == NULL);
     DWORD t2 = GetTickCount() - t0;
     if (t1 > 2000 || t2 > 500) { printf("FAIL: FindWindow with a stopped process: %lu ms, then %lu ms\n", t1, t2); fails++; }
-    xt(12, NULL, NULL, 0, NULL, 0, spid, 18 /* SIGCONT */);
+    xt(12, NULL, NULL, 0, NULL, 0, linux_id(spid), 18 /* SIGCONT */);
     TerminateProcess(sp.hProcess, 0); WaitForSingleObject(sp.hProcess, 5000); CloseHandle(sp.hProcess); CloseHandle(sp.hThread);
 
     /* L6: our child window of another process's window goes when that process is killed */
@@ -421,7 +422,7 @@ static void review_child(HWND h)
     char zp[300]; snprintf(zp, sizeof zp, "Z:%s", path);
     for (char *c = zp; *c; c++) if (*c == '/') *c = '\\';
     CHECK(GetFileAttributesA(zp) != INVALID_FILE_ATTRIBUTES);
-    CHECK(!xt(11, NULL, NULL, 0, NULL, 0, GetCurrentProcessId(), 0));
+    CHECK(!xt(11, NULL, NULL, 0, NULL, 0, linux_id(GetCurrentProcessId()), 0));
 }
 
 /* `xwindow.exe sleeper <class>`: a window of that class, messages pumped for a minute */
@@ -481,9 +482,9 @@ static void test_review_local(void)
     const int k = 16000;
     CHECK(xt(3, NULL, NULL, 0, old, 0, k, 0) == 1);
     if ((UINT)old[0] == 0) {   /* (a free slot) */
-        UINT tag = (UINT)xt(15, NULL, NULL, 0, NULL, 0, sp.dwProcessId, 0);
+        UINT tag = (UINT)xt(15, NULL, NULL, 0, NULL, 0, linux_id(sp.dwProcessId), 0);
         HWND fake = (HWND)(ULONG_PTR)((0x123u << 16) | (k << 2));
-        set[0] = sp.dwProcessId | (0x123ull << 32); set[1] = 77 | ((ULONGLONG)tag << 32);
+        set[0] = linux_id(sp.dwProcessId) | (0x123ull << 32); set[1] = 77 | ((ULONGLONG)tag << 32);
         xt(3, NULL, set, 0, now, 0, k, 0);
         CHECK(IsWindow(fake));   /* the real owner */
         set[1] = 77 | ((ULONGLONG)(tag ^ 0x10) << 32);
@@ -499,7 +500,7 @@ static void test_review_local(void)
          * slots of processes that are not alive are freed, ours stay */
         HWND mine = CreateWindowExW(0, L"STATIC", L"mine", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
         ULONGLONG hdr[2], fh[2] = { 12345, 0 }, ms[2];
-        set[0] = sp.dwProcessId | (0x123ull << 32); set[1] = 77 | ((ULONGLONG)(tag ^ 0x10) << 32);
+        set[0] = linux_id(sp.dwProcessId) | (0x123ull << 32); set[1] = 77 | ((ULONGLONG)(tag ^ 0x10) << 32);
         xt(3, NULL, set, 0, now, 0, k, 0);
         CHECK(xt(3, NULL, NULL, 0, hdr, 0, 0, 0) == 1);
         xt(3, NULL, fh, 0, now, 0, 0, 0);
@@ -507,7 +508,7 @@ static void test_review_local(void)
         CHECK(xt(3, NULL, NULL, 0, now, 0, 0, 0) == 1 && now[0] == hdr[0] && now[0] != 12345);
         CHECK(xt(3, NULL, NULL, 0, now, 0, k, 0) == 1 && (UINT)now[0] == 0 && (now[0] >> 32) == 0x123);   /* freed, generation kept */
         int mi = (int)(((ULONG_PTR)mine & 0xFFFF) >> 2);
-        CHECK(IsWindow(mine) && xt(3, NULL, NULL, 0, ms, 0, mi, 0) == 1 && (UINT)ms[0] == GetCurrentProcessId());
+        CHECK(IsWindow(mine) && xt(3, NULL, NULL, 0, ms, 0, mi, 0) == 1 && (UINT)ms[0] == linux_id(GetCurrentProcessId()));
         CHECK(IsWindow(sw));   /* a live process's slots stay */
         DestroyWindow(mine);
         set[0] = old[0]; set[1] = old[1];
@@ -522,22 +523,22 @@ static void test_review_local(void)
         HWND b = CreateWindowExW(0, L"STATIC", L"b", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
         ULONGLONG sa[2];
         int ai = (int)(((ULONG_PTR)a & 0xFFFF) >> 2);
-        CHECK(b && b != a && xt(3, NULL, NULL, 0, sa, 0, ai, 0) == 1 && (UINT)sa[0] == GetCurrentProcessId()
-              && (UINT)(sa[0] >> 32 & 0xFFFF) == ((ULONG_PTR)a >> 16) && (UINT)sa[1] == GetCurrentThreadId());
+        CHECK(b && b != a && xt(3, NULL, NULL, 0, sa, 0, ai, 0) == 1 && (UINT)sa[0] == linux_id(GetCurrentProcessId())
+              && (UINT)(sa[0] >> 32 & 0xFFFF) == ((ULONG_PTR)a >> 16) && (UINT)sa[1] == linux_id(GetCurrentThreadId()));
         DestroyWindow(b);
     } else CHECK(!test_hooks_on());
     DestroyWindow(a);
     /* the atom table's lock word: a dead owner's (an ended process's pid, a namesake of ours) is taken over at once.
      * Only in a pid namespace of our own: the word is shared with every process of the namespace */
     if (!xt(14, NULL, NULL, 0, NULL, 0, 0, 0)) {
-        UINT st[2], v = GetCurrentProcessId();
+        UINT st[2], v = linux_id(GetCurrentProcessId());
         CHECK(xt(5, NULL, &v, 0, st, 0, 0, 0) == 1 && st[0] == v);   /* our pid, no thread of ours holding it */
         DWORD t0 = GetTickCount();
         ATOM at = GlobalAddAtomW(L"XwReviewAtom");
         CHECK(at && GetTickCount() - t0 < 1000);
         PROCESS_INFORMATION dp = spawn("gone 0x7FFE0004");   /* a pid that is gone */
         WaitForSingleObject(dp.hProcess, 30000); CloseHandle(dp.hProcess); CloseHandle(dp.hThread);
-        v = dp.dwProcessId;
+        v = linux_id(dp.dwProcessId);
         xt(5, NULL, &v, 0, st, 0, 0, 0);
         t0 = GetTickCount();
         CHECK(GlobalFindAtomW(L"XwReviewAtom") == at && GetTickCount() - t0 < 1000);
@@ -545,14 +546,14 @@ static void test_review_local(void)
          * 2 s (R2: every atom call hung while that pid lived) */
         PROCESS_INFORMATION lp = spawn("sleeper XwAtomSleeper");
         wait_window(L"XwAtomSleeper");
-        v = lp.dwProcessId;
+        v = linux_id(lp.dwProcessId);
         xt(5, NULL, &v, 0, st, 0, 0, 0);
         t0 = GetTickCount();
         CHECK(GlobalFindAtomW(L"XwReviewAtom") == at && GetTickCount() - t0 < 4000);
         TerminateProcess(lp.hProcess, 0); WaitForSingleObject(lp.hProcess, 5000); CloseHandle(lp.hProcess); CloseHandle(lp.hThread);
         /* a table of a dead namespace with the same inode: its lock word is cleared when opened (its atoms stay) */
         xt(6, NULL, NULL, 0, NULL, 0, 0xabcd, 0);
-        v = GetCurrentProcessId(); xt(5, NULL, &v, 0, st, 0, 0, 0);
+        v = linux_id(GetCurrentProcessId()); xt(5, NULL, &v, 0, st, 0, 0, 0);
         xt(6, NULL, NULL, 0, NULL, 0, 0, 0);
         CHECK(xt(5, NULL, NULL, 0, st, 0, 0, 0) == 1 && st[0] == 0 && st[1] != 0xabcd && GlobalFindAtomW(L"XwReviewAtom") == at);
         GlobalDeleteAtom(at);
@@ -1392,7 +1393,7 @@ static HWND nest_window(HWND parent, int x, int y, int w, int h, COLORREF c)
 static HANDLE nest_ev(const char *name) { HANDLE h = OpenEventA(EVENT_ALL_ACCESS, FALSE, name); CHECK(h != NULL); return h; }
 static long long craft_via(xt_t xt, HWND child, HWND parent, HWND via, DWORD pid)
 {
-    unsigned long long o[4] = { (ULONG_PTR)child, (ULONG_PTR)parent, (ULONG_PTR)via, pid };
+    unsigned long long o[4] = { (ULONG_PTR)child, (ULONG_PTR)parent, (ULONG_PTR)via, linux_id(pid) };
     return xt(NULL, -2, 11, o);
 }
 struct craft_args { xt_t xt; HWND child, parent, via; DWORD pid; long long r; DWORD ms; };

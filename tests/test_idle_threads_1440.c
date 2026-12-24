@@ -20,6 +20,7 @@
 #include <mfidl.h>
 #include <mfapi.h>
 #include <xinput.h>
+#include "linux_id.h"
 
 static int fails;
 static DWORD pipe_tid, reader_tid;
@@ -30,16 +31,16 @@ struct count { DWORD tid; char name[24]; ULONGLONG n; };
 static int counts(DWORD pid, struct count *c, int max)
 {
     WCHAR p[MAX_PATH]; WIN32_FIND_DATAW fd; char l[256]; int k = 0;
-    swprintf(p, MAX_PATH, L"Z:\\proc\\%lu\\task\\*", pid);
+    swprintf(p, MAX_PATH, L"Z:\\proc\\%lu\\task\\*", linux_id(pid));
     HANDLE f = FindFirstFileW(p, &fd);
     CHECK(f != INVALID_HANDLE_VALUE, "/proc/%lu/task", pid);
     if (f == INVALID_HANDLE_VALUE) return 0;
     do {
         if (fd.cFileName[0] == '.' || k == max) continue;
-        swprintf(p, MAX_PATH, L"Z:\\proc\\%lu\\task\\%ls\\status", pid, fd.cFileName);
+        swprintf(p, MAX_PATH, L"Z:\\proc\\%lu\\task\\%ls\\status", linux_id(pid), fd.cFileName);
         FILE *s = _wfopen(p, L"r");
         memset(&c[k], 0, sizeof c[k]);
-        c[k].tid = wcstoul(fd.cFileName, NULL, 10);
+        c[k].tid = windows_id(wcstoul(fd.cFileName, NULL, 10));
         while (s && fgets(l, sizeof l, s)) {
             if (!strncmp(l, "Name:", 5)) sscanf(l + 5, "%23s", c[k].name);
             if (!strncmp(l, "voluntary_ctxt_switches:", 24)) c[k].n = _strtoui64(l + 24, NULL, 10);
@@ -139,13 +140,13 @@ static int child(void)
 static int descriptors(DWORD pid, const char *what)
 {
     WCHAR p[MAX_PATH]; WIN32_FIND_DATAW fd; char l[256]; int n = 0;
-    swprintf(p, MAX_PATH, L"Z:\\proc\\%lu\\fdinfo\\*", pid);
+    swprintf(p, MAX_PATH, L"Z:\\proc\\%lu\\fdinfo\\*", linux_id(pid));
     HANDLE f = FindFirstFileW(p, &fd);
     CHECK(f != INVALID_HANDLE_VALUE, "/proc/%lu/fdinfo", pid);
     if (f == INVALID_HANDLE_VALUE) return -1;
     do {
         if (fd.cFileName[0] == '.') continue;
-        swprintf(p, MAX_PATH, L"Z:\\proc\\%lu\\fdinfo\\%ls", pid, fd.cFileName);
+        swprintf(p, MAX_PATH, L"Z:\\proc\\%lu\\fdinfo\\%ls", linux_id(pid), fd.cFileName);
         FILE *s = _wfopen(p, L"r");
         BOOL is = FALSE;
         while (s && fgets(l, sizeof l, s)) is |= !strncmp(l, what, strlen(what));

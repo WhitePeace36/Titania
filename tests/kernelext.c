@@ -16,6 +16,7 @@
 #include <shellapi.h>
 #include <pdh.h>
 #include <pdhmsg.h>
+#include "linux_id.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -975,7 +976,7 @@ static struct lsched linux_sched(DWORD tid)
 {
     struct lsched s = { 99, -1, -1 };
     char path[64], buf[8192];
-    snprintf(path, sizeof path, "/proc/self/task/%lu/stat", tid);
+    snprintf(path, sizeof path, "/proc/self/task/%lu/stat", linux_id(tid));
     if (file_text(path, buf, sizeof buf) <= 0) return s;
     char *p = strrchr(buf, ')');
     if (!p) return s;
@@ -985,7 +986,7 @@ static struct lsched linux_sched(DWORD tid)
         if (field == 19) s.nice = atoi(t);
         if (field == 41) { s.policy = atoi(t); break; }
     }
-    snprintf(path, sizeof path, "/proc/self/task/%lu/sched", tid);
+    snprintf(path, sizeof path, "/proc/self/task/%lu/sched", linux_id(tid));
     if (file_text(path, buf, sizeof buf) > 0 && (p = strstr(buf, "se.slice")) && (p = strchr(p, ':'))) s.slice = atoll(p + 1);
     return s;
 }
@@ -998,7 +999,7 @@ static DWORD kuser_updater_tid(void)   /* the thread named "tt-kuser" (0: none, 
         char path[64], comm[64];
         if (fd.cFileName[0] < '0' || fd.cFileName[0] > '9') continue;
         snprintf(path, sizeof path, "/proc/self/task/%s/comm", fd.cFileName);
-        if (file_text(path, comm, sizeof comm) > 0 && !strcmp(comm, "tt-kuser\n")) tid = tid ? ~0u : strtoul(fd.cFileName, NULL, 10);
+        if (file_text(path, comm, sizeof comm) > 0 && !strcmp(comm, "tt-kuser\n")) tid = tid ? ~0u : windows_id(strtoul(fd.cFileName, NULL, 10));
     } while (FindNextFileA(h, &fd));
     FindClose(h);
     return tid;

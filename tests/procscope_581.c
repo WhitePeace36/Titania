@@ -16,6 +16,7 @@
 #include <iphlpapi.h>
 #include <pdh.h>
 #include <wbemidl.h>
+#include "linux_id.h"
 
 typedef LONG NTSTATUS_;
 static int fails;
@@ -237,7 +238,7 @@ static int host_pids(DWORD *out, int max)
     int n = 0;
     HANDLE f = FindFirstFileA("Z:\\proc\\*", &fd);
     if (f == INVALID_HANDLE_VALUE) return 0;
-    do { char *e; DWORD v = strtoul(fd.cFileName, &e, 10); if (v && !*e && n < max) out[n++] = v; } while (FindNextFileA(f, &fd));
+    do { char *e; DWORD v = strtoul(fd.cFileName, &e, 10); if (v && !*e && n < max) out[n++] = windows_id(v); } while (FindNextFileA(f, &fd));
     FindClose(f);
     return n;
 }
@@ -605,7 +606,7 @@ int main(int argc, char **argv)
         printf(fails ? "WINDOW FAILED\n" : "WINDOW OK\n");
         return fails != 0;
     }
-    if (argc > 2 && !strcmp(argv[1], "host")) return check_host(strtoul(argv[2], NULL, 10));
+    if (argc > 2 && !strcmp(argv[1], "host")) return check_host(windows_id(strtoul(argv[2], NULL, 10)));
     DWORD self = GetCurrentProcessId();
     check_thread_order();
 
@@ -688,7 +689,7 @@ int main(int argc, char **argv)
     for (int i = 0; i < nE; i++) { HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, E[i]); if (h) { listed_open++; CloseHandle(h); } }
     CHECK(listed_open >= 2);   /* this process and the child */
     for (DWORD d = 1; d < 4096 && fails < 20; d++) {
-        const DWORD ids[3] = { d, self + d, self > d ? self - d : 0 };
+        const DWORD ids[3] = { 4 * d, self + 4 * d, self > 4 * d ? self - 4 * d : 0 };   /* (the others name the same processes: test_win_ids_1440) */
         for (int i = 0; i < 3; i++) if (ids[i] && !has(E, nE, ids[i])) { probed++; held += check_unlisted(ids[i]); }
     }
     CHECK(probed > 8000 && held == probed);
@@ -760,7 +761,7 @@ int main(int argc, char **argv)
     }
     int tprobed = 0;
     for (DWORD k = 2; k < 8192 && fails < 20; k++) {   /* the ids below ours and around the child's */
-        DWORD tid = k & 1 ? self - k / 2 : pi.dwProcessId + k / 2 - 2048;
+        DWORD tid = k & 1 ? self - 4 * (k / 2) : pi.dwProcessId + 4 * (k / 2 - 2048);
         if ((int)tid <= 0) continue;
         if (has(tids, ntids, tid) || has(tids2, ntids2, tid)) continue;
         SetLastError(0xdeadbeef);

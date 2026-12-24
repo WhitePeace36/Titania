@@ -8,6 +8,7 @@
 #include <string.h>
 #include <setjmp.h>
 #include <stdint.h>
+#include "linux_id.h"
 
 static int g_fails;
 #define CHECK(cond, ...) do { \
@@ -402,7 +403,7 @@ static void test_thread_description_comm(void *ro_page)
         DWORD tid = GetThreadId(th);
         char path[96], comm[32] = "";
         DWORD nr = 0;
-        snprintf(path, sizeof path, "Z:\\proc\\self\\task\\%lu\\comm", (unsigned long)tid);
+        snprintf(path, sizeof path, "Z:\\proc\\self\\task\\%lu\\comm", linux_id(tid));
         HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
         if (f != INVALID_HANDLE_VALUE) {
             ReadFile(f, comm, sizeof comm - 1, &nr, NULL);

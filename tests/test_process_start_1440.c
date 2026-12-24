@@ -2,7 +2,7 @@
  * What the start of a process and the host calls below it get wrong. One group per run line (process_start_1440.sh starts it):
  *  child             returns 42;
  *  late DIR          TIME-1: files dated after January 2038: this program itself, a DLL, an ini file, a mapping, a copy (i386: EOVERFLOW);
- *  syspid            PID-1: the program was given the process id 4, which is System's on Windows;
+ *  syspid            PID-1: the program is Linux' process 4; 4 is System's id on Windows;
  *  half              DUP-15: half a surrogate pair in names and environment values, from every function that hands them back;
  *  stack             SGW-3: host functions on a stack in the program's .bss, whose pages are read-only until the first write;
  *  calls             SGW-1 (i386), SGW-2: sigaction(SIGABRT) and the number of processors from every position of a stack
@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include "linux_id.h"
 
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL line %d: %s: ", __LINE__, #c); printf(__VA_ARGS__); printf("\n"); fflush(stdout); fails++; } } while (0)
@@ -65,7 +66,7 @@ static void late(const char *dir)
 /* ---- syspid */
 static void syspid(void)
 {
-    CHECK(GetCurrentProcessId() != 4, "the program is process 4");
+    CHECK(GetCurrentProcessId() == 20, "the program is process %lu, not Linux' 4", GetCurrentProcessId());
     SetLastError(0);
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, 4);
     CHECK(!h && GetLastError() == ERROR_ACCESS_DENIED, "OpenProcess(4): %p %lu", h, GetLastError());
@@ -201,7 +202,7 @@ int main(int argc, char **argv)
     if (!strcmp(g, "sleep")) {   /* (its id into a file, then until a signal) */
         FILE *f = fopen(argv[2], "w");
         if (!f) return 1;
-        fprintf(f, "%lu", GetCurrentProcessId()); fclose(f);
+        fprintf(f, "%lu", linux_id(GetCurrentProcessId())); fclose(f);
         Sleep(20000);
         return 0;
     }

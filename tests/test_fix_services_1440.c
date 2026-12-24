@@ -24,6 +24,7 @@
 #include <sddl.h>
 #include <tlhelp32.h>
 #include <wtsapi32.h>
+#include "linux_id.h"
 #define COBJMACROS
 #include <wbemcli.h>
 #include <stdio.h>
@@ -630,13 +631,13 @@ static void part_actions(void)
 static ULONGLONG sleeps(DWORD pid)
 {
     WCHAR p[MAX_PATH]; WIN32_FIND_DATAW fd; ULONGLONG sum = 0; char l[256];
-    swprintf(p, MAX_PATH, L"Z:\\proc\\%lu\\task\\*", pid);
+    swprintf(p, MAX_PATH, L"Z:\\proc\\%lu\\task\\*", linux_id(pid));
     HANDLE f = FindFirstFileW(p, &fd);
     CHECK(f != INVALID_HANDLE_VALUE, "/proc/%lu/task", pid);
     if (f == INVALID_HANDLE_VALUE) return 0;
     do {
-        if (fd.cFileName[0] == '.' || (DWORD)_wtoi(fd.cFileName) == GetCurrentThreadId()) continue;
-        swprintf(p, MAX_PATH, L"Z:\\proc\\%lu\\task\\%ls\\status", pid, fd.cFileName);
+        if (fd.cFileName[0] == '.' || (DWORD)_wtoi(fd.cFileName) == linux_id(GetCurrentThreadId())) continue;
+        swprintf(p, MAX_PATH, L"Z:\\proc\\%lu\\task\\%ls\\status", linux_id(pid), fd.cFileName);
         FILE *s = _wfopen(p, L"r");
         if (s && fgets(l, sizeof l, s) && !strncmp(l, "Name:\ttt-kuser", 14)) { fclose(s); continue; }
         while (s && fgets(l, sizeof l, s)) if (!strncmp(l, "voluntary_ctxt_switches:", 24)) sum += _strtoui64(l + 24, NULL, 10);
@@ -759,7 +760,7 @@ static ULONGLONG cpu(DWORD pid, cpu_times *t)
 {
     WCHAR p[MAX_PATH]; WIN32_FIND_DATAW fd; ULONGLONG sum = 0; char l[256]; cpu_times old = *t;
     t->n = 0;
-    swprintf(p, MAX_PATH, L"Z:\\proc\\%lu\\task\\*", pid);
+    swprintf(p, MAX_PATH, L"Z:\\proc\\%lu\\task\\*", linux_id(pid));
     HANDLE f = FindFirstFileW(p, &fd);
     CHECK(f != INVALID_HANDLE_VALUE, "/proc/%lu/task", pid);
     if (f == INVALID_HANDLE_VALUE) return 0;
@@ -767,7 +768,7 @@ static ULONGLONG cpu(DWORD pid, cpu_times *t)
         if (fd.cFileName[0] == '.') continue;
         BOOL kuser = FALSE;
         for (int k = 0; k < 2; k++) {
-            swprintf(p, MAX_PATH, L"Z:\\proc\\%lu\\task\\%ls\\%ls", pid, fd.cFileName, k ? L"schedstat" : L"comm");
+            swprintf(p, MAX_PATH, L"Z:\\proc\\%lu\\task\\%ls\\%ls", linux_id(pid), fd.cFileName, k ? L"schedstat" : L"comm");
             FILE *s = _wfopen(p, L"r");
             BOOL got = s && fgets(l, sizeof l, s);
             if (s) fclose(s);
@@ -783,7 +784,7 @@ static ULONGLONG cpu(DWORD pid, cpu_times *t)
         }
     } while (FindNextFileW(f, &fd));
     FindClose(f);
-    swprintf(p, MAX_PATH, L"Z:\\proc\\%lu\\stat", pid);
+    swprintf(p, MAX_PATH, L"Z:\\proc\\%lu\\stat", linux_id(pid));
     FILE *s = _wfopen(p, L"r");
     char all[1024] = "", *q;
     ULONGLONG user = 0, sys = 0;
@@ -917,11 +918,11 @@ static void looked(void)
 {
     WCHAR p[MAX_PATH]; char l[128]; WIN32_FIND_DATAW fd; DWORD pid = process(L"services.exe", NULL); int still = 0, seen = 0;
     for (int i = 0; i < 1000 && still < 30; i++, still++, Sleep(10)) {
-        swprintf(p, MAX_PATH, L"Z:\\proc\\%lu\\task\\*", pid);
+        swprintf(p, MAX_PATH, L"Z:\\proc\\%lu\\task\\*", linux_id(pid));
         HANDLE f = FindFirstFileW(p, &fd);
         CHECK(f != INVALID_HANDLE_VALUE, "services.exe");
         do {
-            swprintf(p, MAX_PATH, L"Z:\\proc\\%lu\\task\\%ls\\wchan", pid, fd.cFileName);
+            swprintf(p, MAX_PATH, L"Z:\\proc\\%lu\\task\\%ls\\wchan", linux_id(pid), fd.cFileName);
             FILE *w = fd.cFileName[0] == '.' ? NULL : _wfopen(p, L"r");
             if (w) { if (fgets(l, sizeof l, w)) { if (strstr(l, "nanosleep")) still = -1; if (strcmp(l, "0")) seen = 1; } fclose(w); }
         } while (FindNextFileW(f, &fd));
@@ -1048,7 +1049,7 @@ static void come_and_go(const WCHAR *last)
 static BOOL looks(HANDLE h, DWORD pid, DWORD tid)
 {
     WCHAR p[MAX_PATH]; char l[128]; BOOL waits = FALSE;
-    swprintf(p, MAX_PATH, L"Z:\\proc\\%lu\\task\\%lu\\wchan", pid, tid);
+    swprintf(p, MAX_PATH, L"Z:\\proc\\%lu\\task\\%lu\\wchan", linux_id(pid), linux_id(tid));
     while (!waits && WaitForSingleObject(h, 2)) {
         FILE *f = _wfopen(p, L"r");
         if (f) { if (fgets(l, sizeof l, f)) waits = strstr(l, "nanosleep") != NULL; fclose(f); }
@@ -1217,7 +1218,7 @@ static void part_parent(void)
         swprintf(log, 32, L"parent%d", i);
         CHECK(starts(log, 1), "%ls", log);
         for (int k = 0; k < 500 && (log_lines(log, NULL, 0, pid), !strchr(pid, '\n')); k++) Sleep(10);   /* (the line's end) */
-        p = OpenProcess(PROCESS_CREATE_PROCESS | PROCESS_TERMINATE, FALSE, atoi(pid));
+        p = OpenProcess(PROCESS_CREATE_PROCESS | PROCESS_TERMINATE, FALSE, windows_id(atoi(pid)));
         swprintf(log, 32, L"by-parent%d", i);
         CHECK(p && start_where(log, p, NULL), "%ls", log);
         was(log, want[i]);
@@ -1369,7 +1370,7 @@ int main(void)
     }
     if (!wcscmp(argv[1], L"failsleep")) {
         char t[32];
-        sprintf(t, "%lu", GetCurrentProcessId());
+        sprintf(t, "%lu", linux_id(GetCurrentProcessId()));
         log_line(argc > 3 ? argv[3] : L"sleep", t);   /* (a file each: two that append at the same time can lose a line, as on Windows) */
         Sleep(120000);
         return 0;

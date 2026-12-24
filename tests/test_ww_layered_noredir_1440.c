@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "test_hooks.h"
+#include "linux_id.h"
 
 #define EX_NOREDIR 0x00200000u /* WS_EX_NOREDIRECTIONBITMAP */
 #define NO_FRAME   0xDEADBEEFu /* TitaniaWlTestCompose: no GDI frame was ever presented */
@@ -875,7 +876,7 @@ static int diag(void)
         BOOL ok = start("sleep", CREATE_SUSPENDED, &pi);
         CHECK(ok, "CreateProcess sleep");
         if (!ok) continue;
-        printf("SIGNALME %lu %d end\n", pi.dwProcessId, t[i].sig);
+        printf("SIGNALME %lu %d end\n", linux_id(pi.dwProcessId), t[i].sig);
         fflush(stdout);
         code = 99;
         CHECK(WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0, "signal %d: still running", t[i].sig);

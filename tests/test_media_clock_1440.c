@@ -11,6 +11,7 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <wchar.h>
+#include "linux_id.h"
 
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL line %d: %s: ", __LINE__, #c); printf(__VA_ARGS__); printf("\n"); fflush(stdout); fails++; } } while (0)
@@ -36,7 +37,7 @@ static void amstream_first(void)
 static int threads(DWORD *t, int max)
 {
     WCHAR p[64]; WIN32_FIND_DATAW fd; int n = 0;
-    swprintf(p, 64, L"Z:\\proc\\%lu\\task\\*", GetCurrentProcessId());
+    swprintf(p, 64, L"Z:\\proc\\%lu\\task\\*", linux_id(GetCurrentProcessId()));
     HANDLE f = FindFirstFileW(p, &fd);
     CHECK(f != INVALID_HANDLE_VALUE, "%ls", p);
     if (f == INVALID_HANDLE_VALUE) return 0;
@@ -49,7 +50,7 @@ static BOOL waits_for_good(DWORD tid, char *call, DWORD size)
 {
     char p[80]; unsigned nr = 0; ULONGLONG a[4] = { 0 };
     DWORD n = 0;
-    snprintf(p, sizeof p, "Z:\\proc\\%lu\\task\\%lu\\syscall", GetCurrentProcessId(), tid);
+    snprintf(p, sizeof p, "Z:\\proc\\%lu\\task\\%lu\\syscall", linux_id(GetCurrentProcessId()), tid);
     HANDLE f = CreateFileA(p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     if (f == INVALID_HANDLE_VALUE) { snprintf(call, size, "%s: error %lu", p, GetLastError()); return FALSE; }
     ReadFile(f, call, size - 1, &n, NULL);
