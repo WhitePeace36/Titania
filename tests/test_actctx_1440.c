@@ -125,6 +125,30 @@ static void make_rows(void)
         if (h != INVALID_HANDLE_VALUE) ReleaseActCtx(h);
     }
 }
+/* a program in the current directory that is started by its name alone (bug: CreateProcess ended the calling process) */
+static void start_by_name(void)
+{
+    static const char *const names[] = { "alone.exe", "alone_e.exe" };   /* the second has an empty manifest */
+    char old[MAX_PATH], cmd[60];
+    CHECK(GetCurrentDirectoryA(sizeof old, old) && CopyFileA(g_me, in_dir(names[0]), FALSE) && CopyFileA(g_me, in_dir(names[1]), FALSE), "copy: %lu", GetLastError());
+    file(in_dir("alone_e.exe.manifest"), "");
+    CHECK(SetCurrentDirectoryA(g_dir), "SetCurrentDirectory: %lu", GetLastError());
+    for (int i = 0; i < 6; i++) {
+        STARTUPINFOA si = { .cb = sizeof si };
+        PROCESS_INFORMATION pi;
+        DWORD code = 0;
+        snprintf(cmd, sizeof cmd, "%s%s hi", i / 2 == 1 ? ".\\" : "", names[i % 2]);
+        SetLastError(0xDEAD);
+        const BOOL ok = CreateProcessA(i / 2 == 2 ? names[i % 2] : NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+        const DWORD err = ok ? 0 : GetLastError();
+        CHECK(err == (i % 2 ? 1006 : 0), "CreateProcess %d %s: %lu", i, cmd, err);
+        if (!ok) continue;
+        CHECK(!WaitForSingleObject(pi.hProcess, 4000) && GetExitCodeProcess(pi.hProcess, &code) && code == 77, "%s: exit code %lu", cmd, code);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    SetCurrentDirectoryA(old);
+}
 static void start_rows(int half)
 {
     CreateDirectoryA(in_dir("bin"), NULL);
@@ -617,7 +641,7 @@ int main(int argc, char **argv)
     snprintf(g_dir, sizeof g_dir, "%.*sactctx_1440_%s%lu", (int)(strrchr(g_me, '\\') + 1 - g_me), g_me, part, GetCurrentProcessId());
     CreateDirectoryA(g_dir, NULL);
     if (!strcmp(part, "make")) make_rows();
-    else if (!strcmp(part, "start0")) start_rows(0);
+    else if (!strcmp(part, "start0")) start_by_name(), start_rows(0);
     else if (!strcmp(part, "start1")) start_rows(1);
     else if (!strcmp(part, "nested")) { nested(); nested_beside(); }
     else if (!strcmp(part, "files")) { files(); files_of_a_resource(); }

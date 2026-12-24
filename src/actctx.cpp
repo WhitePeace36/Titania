@@ -527,10 +527,9 @@ static pthread_once_t process_manifest_once = PTHREAD_ONCE_INIT;
 static actctx *process_default_ctx;  /* atomic: set once by ACTCTX_FLAG_SET_PROCESS_DEFAULT */
 static xmlDocPtr parse_manifest(char *m, size_t *len);
 static std::string child_ci(const std::string &dir, const std::string &name);
-/* <exe>.manifest beside the program, in any case; "": none */
-static std::string external_manifest(void)
+/* <exe>.manifest beside a program (its path may be a name alone), in any case; "": none */
+static std::string external_manifest(const std::string &exe)
 {
-    const std::string exe = tt_main_module->unix_path;
     const size_t slash = exe.rfind('/');
     return child_ci(slash == std::string::npos ? "." : exe.substr(0, slash), exe.substr(slash + 1) + ".manifest");
 }
@@ -541,7 +540,7 @@ static void load_process_manifest(void)
     size_t n = 0;
     char *m = gmh ? module_manifest(gmh(nullptr), (LPCWSTR)(uintptr_t)1, &n) : nullptr;
     if (!m && tt_main_module && tt_main_module->unix_path) {
-        std::string mpath = external_manifest();
+        std::string mpath = external_manifest(tt_main_module->unix_path);
         struct stat st = {};
         int fd = open_reg_ro_nb(mpath.c_str(), &st);
         if (fd >= 0) {
@@ -1138,7 +1137,7 @@ static bool resolve_dep(sxs_identity id, const std::string &app_dir, sxs_asm &ou
  * it refuses there waits for the names of real manifests (branch w1440-parked-actctx-refusals). */
 extern "C" DWORD tt_manifest_start_error(const char *exe)
 {
-    const std::string program = exe, dir = program.substr(0, program.rfind('/')), path = child_ci(dir, program.substr(dir.size() + 1) + ".manifest");
+    const std::string program = exe, path = external_manifest(program);
     std::string xml;
     struct stat st;
     return !path.empty() && !stat(path.c_str(), &st) && S_ISREG(st.st_mode) && !st.st_size && !dll_manifest_smallest_id(program, xml) ? 1006 /* ERROR_FILE_INVALID */ : 0;
@@ -2078,7 +2077,7 @@ static void process_sxs_make()
     if (xml && tt_main_module && tt_main_module->unix_path) {
         size_t mlen = 0;
         char *emb = module_manifest((HMODULE)tt_main_module->base, (LPCWSTR)(uintptr_t)1, &mlen);
-        const std::string ext = emb ? "" : external_manifest();
+        const std::string ext = emb ? "" : external_manifest(tt_main_module->unix_path);
         free(emb);
         mwin = unix_to_win_str(ext.empty() ? tt_main_module->unix_path : ext);
     }
