@@ -281,6 +281,8 @@ struct {
     UINT64 guess_due;   /* when a default that the server has not named is told (tell_guesses), 0: none */
 } nq;
 void tell_guesses();
+bool test_no_thread;   /* hook 21: the next thread cannot be started */
+bool test_thread_fails() { return __builtin_expect(__atomic_load_n(&test_no_thread, __ATOMIC_RELAXED), 0) && __atomic_exchange_n(&test_no_thread, false, __ATOMIC_ACQ_REL); }
 
 DWORD WINAPI notify_main(void *)
 {
@@ -312,16 +314,19 @@ DWORD WINAPI notify_main(void *)
     }
     return 0;
 }
-/* called from application threads that register a callback (they have a TEB) */
-void notify_start()
+/* called from application threads that register a callback (they have a TEB); false: no thread, no callback would ever come */
+bool notify_start()
 {
     pthread_mutex_lock(&nq.lock);
     bool start = !nq.started;
     nq.started = true;
     pthread_mutex_unlock(&nq.lock);
-    if (!start) return;
-    HANDLE h = api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(nullptr, 0, notify_main, nullptr, 0, nullptr);
-    if (h) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h);
+    if (!start) return true;
+    HANDLE h = test_thread_fails() ? nullptr : api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(nullptr, 0, notify_main, nullptr, 0, nullptr);
+    if (h) { api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h); return true; }
+    tt::ScopedLock l(nq.lock);
+    nq.started = false;
+    return false;
 }
 /* tell_guesses() runs 200 ms from now; false: nobody listens */
 bool notify_guess()
@@ -1117,6 +1122,7 @@ void backend_init()
  * 4 injects a fatal PipeWire core_error(-EPIPE) to exercise daemon-restart fault recovery,
  * 5 a headset comes and is the default, 6 another sink is the default again, 7 the headset goes, 8 its rate changes,
  * 9 two sinks more, 22 the server names the second of them the default, 20 that one goes, 19 the mock's microphone goes,
+ * 21 the next thread of a stream or of the callbacks cannot be started,
  * 10..15 / 0x10000+q / 0x20000+ms: query/configure mock quantum backend stats;
  * 0x30000+on: the mock's streams opened from now on have the virtual clock; 17 its time in ns; 0x40000+us: the stream's
  *   thread finishes what it has to do, then the clock goes on to the next thing due, by us at most (0: stands), and that is done too;
@@ -1194,6 +1200,7 @@ WINAPI int64_t tt_TitaniaAudioTest(int what)
         return 0;
     }
     if (what == 20) { be_device_removed(eRender, 9003); return 0; }
+    if (what == 21) { __atomic_store_n(&test_no_thread, true, __ATOMIC_RELEASE); return 0; }
     if (what != 1 && what != 2) return -1;
     backend_init();
     static Device *unplugged;   /* the endpoint hook 1 removed (be.lock); Device objects are never freed */
@@ -1908,6 +1915,12 @@ private:
                 if (!stream_) return fail(AUDCLNT_E_DEVICE_INVALIDATED, "open_stream");
             }
         }
+        /* lock_ is held until the stream is complete; before anything that lasts, so that there is only the server's stream to undo */
+        thread_started_ = !test_thread_fails() && !pthread_create(&thread_, nullptr, [](void *p) -> void * { ((AudioClient *)p)->run(); return nullptr; }, this);
+        if (!thread_started_) {
+            delete __atomic_exchange_n(&stream_, nullptr, __ATOMIC_ACQ_REL);
+            return fail(E_OUTOFMEMORY, "stream thread");
+        }
         session_ = session_get(d, sess == GUID_NULL_ ? nullptr : &sess);
         {
             tt::ScopedLock sl(sess_lock);
@@ -1919,7 +1932,6 @@ private:
             latency_ = (REFERENCE_TIME)((frames + device_latency_frames()) * 10000000 / fmt_.rate);
         }
         initialized_ = true;
-        thread_started_ = !pthread_create(&thread_, nullptr, [](void *p) -> void * { ((AudioClient *)p)->run(); return nullptr; }, this);
         TT_TRACE("audio: Initialize %s %s %u Hz %u ch fmt %d, buffer %u frames, period %u frames%s\n", shared_ ? "shared" : "exclusive",
                  loopback_ ? "loopback" : capture_ ? "capture" : "render", fmt_.rate, fmt_.channels, fmt_.fmt, bufsize_,
                  period_frames_, event_mode_ ? ", event-driven" : "");
@@ -3166,7 +3178,7 @@ public:
     HRESULT WINAPI RegisterAudioSessionNotification(IAudioSessionEvents *cb) override
     {
         if (!cb) return E_POINTER;
-        notify_start();
+        if (!notify_start()) return E_OUTOFMEMORY;
         cb->AddRef();
         auto *box = new (std::nothrow) AudioComBox<IAudioSessionEvents>(cb);
         if (!box) { cb->Release(); return E_OUTOFMEMORY; }
@@ -3480,7 +3492,7 @@ public:
     HRESULT WINAPI RegisterControlChangeNotify(IAudioEndpointVolumeCallback *cb) override
     {
         if (!cb) return E_POINTER;
-        notify_start();
+        if (!notify_start()) return E_OUTOFMEMORY;
         cb->AddRef();
         auto *box = new (std::nothrow) AudioComBox<IAudioEndpointVolumeCallback>(cb);
         if (!box) { cb->Release(); return E_OUTOFMEMORY; }
@@ -3694,7 +3706,7 @@ public:
     HRESULT WINAPI RegisterSessionNotification(IAudioSessionNotification *cb) override
     {
         if (!cb) return E_POINTER;
-        notify_start();
+        if (!notify_start()) return E_OUTOFMEMORY;
         cb->AddRef();
         tt::ScopedLock sl(sess_lock);
         sess_cbs.emplace_back(d_, cb);
@@ -4942,7 +4954,7 @@ public:
         void *vt = nullptr;
         memcpy(&vt, cb, sizeof(vt));
         if (!vt || !tt_mem_readable(vt, sizeof(void *) * 8)) return E_POINTER;
-        notify_start();
+        if (!notify_start()) return E_OUTOFMEMORY;
         /* Windows/MSDN: IMMDeviceEnumerator does NOT AddRef/Release IMMNotificationClient. */
         tt::ScopedLock lk(be.lock);
         be.dev_cbs.push_back(cb);
