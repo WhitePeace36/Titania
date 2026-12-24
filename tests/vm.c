@@ -2900,11 +2900,13 @@ static void test_topic373_elf_mapped_and_heapsize(void)
                 if (hp_blk) HeapFree(GetProcessHeap(), 0, hp_blk);
                 for (int gi = 0; gi < grow_n; gi++) if (grow_arr[gi]) VirtualFree(grow_arr[gi], 0, MEM_RELEASE);
             }
-            /* 5. Upper-bound check (> lpMaximumApplicationAddress) -> STATUS_INVALID_PARAMETER (0xC000000D) */
+            /* 5. Upper-bound check (> lpMaximumApplicationAddress) -> STATUS_INVALID_PARAMETER (0xC000000D); x86 (Win11 26100,
+             * sweep111_win26100_x86.tsv): q1440.vm.nolaa.NtProtectVirtualMemory.7FFFF000.1000 OK 0xC0000045 old=1 */
             {
                 void *hi = (void *)((ULONG_PTR)si.lpMaximumApplicationAddress + 0x10000);
                 SIZE_T ps = 0x1000; ULONG oldp = 0;
-                CHECK_EQ(pNtProtectVirtualMemory(self, &hi, &ps, PAGE_READONLY, &oldp), (NTSTATUS)0xC000000D);
+                CHECK_EQ(pNtProtectVirtualMemory(self, &hi, &ps, PAGE_READONLY, &oldp), (NTSTATUS)(sizeof(void *) == 8 ? 0xC000000D : 0xC0000045));
+                CHECK_EQ(oldp, sizeof(void *) == 8 ? 0 : 1);
             }
         }
     }

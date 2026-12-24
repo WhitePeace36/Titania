@@ -3132,6 +3132,40 @@ static __attribute__((noinline, cold)) NTSTATUS protect_kept(uintptr_t a, size_t
     uintptr_t lo, last;
     return (NTSTATUS)(kept_range(a, &lo, &last) && a + size - 1 >= a && a + size - 1 <= last ? 0xC0000045 : 0xC0000018);
 }
+void tt_protect_put_out(void *dst, const void *src, size_t n, const void *a, size_t len, DWORD prot);
+static __attribute__((noinline, cold)) NTSTATUS protect_conflict(DWORD *old, bool probe_user, const void *a)
+{
+    DWORD na = 0x01;
+    if (old && probe_user) tt_protect_put_out(old, &na, sizeof na, a, 0, 0);
+    else if (old) *old = na;
+    return (NTSTATUS)0xC0000018;   /* STATUS_CONFLICTING_ADDRESSES */
+}
+/* the same beyond the limit of a 32-bit program: its last page may be the last one of the 4 GiB. A start in the program's own memory was not
+ * recorded: STATUS_INVALID_PARAMETER as before */
+static __attribute__((noinline, cold)) NTSTATUS protect_past_limit(uintptr_t a, size_t size, DWORD *old, bool probe_user)
+{
+    NTSTATUS st = (NTSTATUS)0xC0000005;
+    if (!old || (probe_user && !tt_probe_write_range(old, sizeof *old, &st))) return st;
+    mem_lock_enter();
+    const region_node *n = region_find((void *)a);
+    const bool own = n && !(n->r.flags & 16);
+    mem_lock_leave();
+    if (own) return (NTSTATUS)0xC000000D;
+    *old = 0x01;
+    return protect_kept(a, size);
+}
+/* VirtualFree and NtFreeVirtualMemory where nothing of the program's lies (st: what they say then) or where Windows keeps the memory for
+ * itself (sweep111 q1440.vm.*.NtFreeVirtualMemory.*, VirtualFree.*) */
+static __attribute__((noinline, cold)) NTSTATUS free_refused(uintptr_t a, size_t size, DWORD type, uint32_t st)
+{
+    if (type != MEM_RELEASE && type != MEM_DECOMMIT) return (NTSTATUS)st;
+    if (TT_64 && beyond_limit((void *)a, size)) return (NTSTATUS)0xC000000D;
+    uintptr_t lo, last;
+    if (!kept_range(a, &lo, &last)) return (NTSTATUS)st;
+    if (type == MEM_DECOMMIT) return (NTSTATUS)0xC0000045;   /* (error 87 recorded, the status inferred) */
+    if (!size) return (NTSTATUS)((a & ~(uintptr_t)0xFFF) == lo ? 0xC0000045 : 0xC000009F /* STATUS_FREE_VM_NOT_AT_BASE */);
+    return (NTSTATUS)(a + size - 1 >= a && a + size - 1 <= last ? 0xC0000045 : 0xC000001A /* STATUS_UNABLE_TO_FREE_VM */);
+}
 /* the error for memory there. Win11 26100: STATUS_INVALID_PARAMETER on x64, STATUS_CONFLICTING_ADDRESSES under WoW64,
  * large-address-aware or not */
 DWORD tt_beyond_limit_error(void) { return TT_64 ? ERROR_INVALID_PARAMETER : 487 /* ERROR_INVALID_ADDRESS */; }
@@ -4137,14 +4171,17 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
 {
     vm_change changed_;   /* (when it returns) */
     *err = 0;
-    if (!size || size > tt_max_app_address() + 1) { *err = (ERROR_INVALID_PARAMETER); return NULL; }   /* more than user space holds: STATUS_INVALID_PARAMETER_4 */
+    if (!size || size > tt_max_app_address() + 1) {   /* more than user space holds: STATUS_INVALID_PARAMETER_4; at an address under WoW64 a conflict */
+        *err = size && (uintptr_t)addr >= 0x10000 ? tt_beyond_limit_error() : ERROR_INVALID_PARAMETER;
+        return NULL;
+    }
     SIZE_T bytes = size;
     size = (size + 0xFFF) & ~0xFFFul;
     /* Bug: an address beyond user space was tried like any other (32-bit: and granted, above the 2 GiB of a
      * program that is not large-address-aware). */
     if (addr && beyond_limit(addr, size)) { *err = tt_beyond_limit_error(); return NULL; }
     /* all of user space from address 0 on, the first 64 KiB included: a conflict (Win11 26100; bug: ERROR_NOT_ENOUGH_MEMORY) */
-    if (!addr && size == tt_max_app_address() + 1) { *err = 487 /* ERROR_INVALID_ADDRESS */; return NULL; }
+    if (!addr && size == tt_max_app_address() + 1) { *err = tt_vm_place_top() < tt_max_app_address() ? ERROR_INVALID_PARAMETER : 487 /* ERROR_INVALID_ADDRESS */; return NULL; }
     /* the first 64 KiB are never user memory (bug: a reserve there rounded to a NULL hint, placed anywhere) */
     if (addr && (uintptr_t)addr < 0x10000) { *err = ERROR_INVALID_PARAMETER; return NULL; }
     /* exactly one access value and allowed modifiers (bug: any value was taken, 0x12345678 too; NtAllocateVirtualMemory
@@ -4213,7 +4250,12 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
         uint8_t *a = (uint8_t *)((uintptr_t)addr & ~0xFFFul);
         region_node *n = region_find(a);
         size = (((uintptr_t)addr + bytes + 0xFFF) & ~0xFFFul) - (uintptr_t)a;   /* the pages the range touches (bug: an address inside a page lost the last one) */
-        if (!n || !range_in_allocation(n, a, size, false)) { mem_lock_leave(); *err = (487 /* ERROR_INVALID_ADDRESS */); return NULL; }
+        if (!n || !range_in_allocation(n, a, size, false)) {
+            mem_lock_leave();
+            /* (KUSER_SHARED_DATA: STATUS_INVALID_PAGE_PROTECTION, sweep111 q1440.vm.*.NtAllocateVirtualMemory.7FFE0000.1000.c) */
+            *err = type == MEM_COMMIT && (uintptr_t)a == 0x7FFE0000u && size == 0x1000 ? ERROR_INVALID_PARAMETER : 487 /* ERROR_INVALID_ADDRESS */;
+            return NULL;
+        }
         /* Placeholders and poisoned remapfail tombstones cannot be committed directly */
         if (n->r.flags & (4 | 16)) { mem_lock_leave(); *err = 487 /* ERROR_INVALID_ADDRESS */; return NULL; }
         /* AWE MEM_PHYSICAL reservations cannot be committed with VirtualAlloc (use MapUserPhysicalPages) */
@@ -4432,9 +4474,9 @@ template <bool TR> static NTSTATUS virtual_free_as(void *addr, SIZE_T size, DWOR
     mem_lock_enter();
     uint8_t *a_pg = (uint8_t *)((uintptr_t)addr & ~0xFFFul);
     region_node *n = region_find(a_pg);
-    if (!n || (n->r.flags & 16)) { mem_lock_leave(); return (NTSTATUS)0xC00000A0; }          /* STATUS_MEMORY_NOT_ALLOCATED */
+    if (!n || (n->r.flags & 16)) { mem_lock_leave(); return free_refused((uintptr_t)addr, size, type, 0xC00000A0); }          /* STATUS_MEMORY_NOT_ALLOCATED */
     if (n->r.type == 0x1000000 /* MEM_IMAGE */ || n->r.type == 0x40000 /* MEM_MAPPED */) { mem_lock_leave(); return (NTSTATUS)0xC000000D; }
-    if ((n->r.flags & REG_F_SECURED) && !secured_too) { mem_lock_leave(); return (NTSTATUS)0xC0000045; }   /* (error 87 recorded, the status inferred) */
+    if ((n->r.flags & REG_F_SECURED) && !secured_too) { mem_lock_leave(); return free_refused((uintptr_t)addr, size, type, 0xC0000045); }   /* (error 87 recorded, the status inferred) */
     void *awe_released_base = nullptr;
     size_t awe_released_size = 0;
     uint64_t awe_released_gen = 0;
@@ -5701,7 +5743,7 @@ template <bool TR> static NTSTATUS virtual_protect_as(void *addr, SIZE_T size, D
     if (!tt_valid_protect_prot(prot) || ((prot & 0x100) && base_acc == 0x01))
         return (NTSTATUS)0xC0000045;   /* STATUS_INVALID_PAGE_PROTECTION */
     if (!size || beyond_limit(addr, size) || (uintptr_t)addr + size < (uintptr_t)addr || (uintptr_t)addr + size > ~(uintptr_t)0 - 0xFFFul)
-        return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER */
+        return TT_64 || !size ? (NTSTATUS)0xC000000D /* STATUS_INVALID_PARAMETER */ : protect_past_limit((uintptr_t)addr, size, old, probe_user);
     tt_lazy_export_dir(addr, size);   /* a builtin's export directory not built yet: its real contents first */
     /* lpflOldProtect is probed before anything changes and written after mem_lock is dropped (bug: written under
      * it, an invalid or guard-page pointer was a fatal fault in the runtime; Windows: ERROR_NOACCESS).
@@ -5717,6 +5759,7 @@ template <bool TR> static NTSTATUS virtual_protect_as(void *addr, SIZE_T size, D
         else *old = na;
     };
     auto refuse = [&](uint32_t st) { mem_lock_leave(); put_old_noaccess(); return (NTSTATUS)st; };
+    auto conflict = [=] { return protect_conflict(old, probe_user, a); };
     mem_lock_enter();
     region_node *n = region_find(a);
     if (!n) {
@@ -5729,18 +5772,15 @@ template <bool TR> static NTSTATUS virtual_protect_as(void *addr, SIZE_T size, D
         region_node *ub = region_upper_bound(lo_a);
         bool crosses_reg = ub && (uintptr_t)ub->r.base < hi_a;
         mem_lock_leave();
-        if (free_pool || crosses_reg || hidden_range_overlaps(lo_a, hi_a))
-            return (NTSTATUS)0xC0000018;   /* STATUS_CONFLICTING_ADDRESSES */
+        if (free_pool || crosses_reg || hidden_range_overlaps(lo_a, hi_a)) return conflict();
         if (!old) return (NTSTATUS)0xC0000005;        /* STATUS_ACCESS_VIOLATION */
         DWORD cur = 0x04;
         uintptr_t walk = lo_a;
         while (walk < hi_a) {
             MEMORY_BASIC_INFORMATION mbi = {};
-            if (!query_maps((const void *)walk, &mbi, hi_a))
-                return (NTSTATUS)0xC0000018;   /* STATUS_CONFLICTING_ADDRESSES */
+            if (!query_maps((const void *)walk, &mbi, hi_a)) return conflict();
             query_from_page((const void *)walk, &mbi);
-            if (mbi.State == MEM_FREE || !mbi.RegionSize)
-                return (NTSTATUS)0xC0000018;   /* STATUS_CONFLICTING_ADDRESSES: unmapped/hidden/ELF/vDSO */
+            if (mbi.State == MEM_FREE || !mbi.RegionSize) return conflict();   /* unmapped/hidden/ELF/vDSO */
             if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE)
                 host_guard_scan(&mbi);
             if (mbi.State == MEM_RESERVE) {
@@ -5771,7 +5811,7 @@ template <bool TR> static NTSTATUS virtual_protect_as(void *addr, SIZE_T size, D
         region_node *ub2 = region_upper_bound(lo_a);
         if (n2 || (ub2 && (uintptr_t)ub2->r.base < hi_a) || vm_touches_pool(lo_a, hi_a) || hidden_range_overlaps(lo_a, hi_a)) {
             mem_lock_leave();
-            return (NTSTATUS)0xC0000018;   /* STATUS_CONFLICTING_ADDRESSES */
+            return conflict();
         }
         if (int k = hguard_find(lo_a); k >= 0) cur = hguard[k].prot | 0x100;
         else if (hnoacc_find(lo_a) >= 0) cur = 0x01;
@@ -5788,7 +5828,7 @@ template <bool TR> static NTSTATUS virtual_protect_as(void *addr, SIZE_T size, D
         if (mprotect(a, len, guard ? PROT_NONE : win_to_prot(np)) != 0) {
             int e = errno;
             mem_lock_leave();
-            if (e == ENOMEM) return (NTSTATUS)0xC0000018;   /* STATUS_CONFLICTING_ADDRESSES */
+            if (e == ENOMEM) return conflict();
             if (e == EACCES) return (NTSTATUS)0xC0000022;   /* STATUS_ACCESS_DENIED */
             return (NTSTATUS)0xC000000D;
         }
@@ -5815,15 +5855,15 @@ template <bool TR> static NTSTATUS virtual_protect_as(void *addr, SIZE_T size, D
         return 0;
     }
     n = rview_sync_at(a, n);   /* pages another view of a SEC_RESERVE section committed are committed here (bug: ERROR_INVALID_ADDRESS) */
-    if (n && (n->r.flags & 16)) { mem_lock_leave(); return (NTSTATUS)0xC0000018; }   /* freed (poisoned tombstone): STATUS_CONFLICTING_ADDRESSES */
+    if (n && (n->r.flags & 16)) { mem_lock_leave(); return conflict(); }   /* freed (poisoned tombstone): STATUS_CONFLICTING_ADDRESSES */
     if (!old) { mem_lock_leave(); return (NTSTATUS)0xC0000005; }   /* STATUS_ACCESS_VIOLATION */
     bool single_reg = (n && n->r.base + n->r.size >= a + len);
     if (!n || (!single_reg && !range_in_allocation(n, a, len, false))) {
         mem_lock_leave();
-        return (NTSTATUS)0xC0000018;   /* STATUS_CONFLICTING_ADDRESSES: unallocated or cross-allocation range */
+        return conflict();   /* unallocated or cross-allocation range */
     }
     if (single_reg ? (n->r.state != MEM_COMMIT) : !range_in_allocation(n, a, len, true))
-        return refuse(0xC000002D);   /* STATUS_NOT_COMMITTED: uncommitted MEM_RESERVE pages */
+        return refuse((n->r.flags & REG_F_SECURED) ? (uint32_t)protect_kept((uintptr_t)a, len) : 0xC000002D);   /* STATUS_NOT_COMMITTED: uncommitted MEM_RESERVE pages */
     if ((n->r.flags & (1 | REG_F_SECURED)) && ((n->r.flags & 1) || secured_refuses(n->r.flags, prot)))
         return refuse(0xC0000045);   /* STATUS_INVALID_PAGE_PROTECTION: SEC_NO_CHANGE, a DIB section's bits */
     const DWORD rtype = n->r.type;
@@ -5955,7 +5995,7 @@ static inline void vm_zero_old_wow64(DWORD *o, NTSTATUS st, DWORD prot)
 #if !TT_64
     /* Win11 WoW64 whNtProtectVirtualMemory zeroes *old on failure when writable, except the PAGE_NOACCESS that
      * refusals report (virtual_protect_as) */
-    bool refused = st == (NTSTATUS)0xC000002D || st == (NTSTATUS)0xC000004E || st == (NTSTATUS)0xC00000F2 ||
+    bool refused = st == (NTSTATUS)0xC000002D || st == (NTSTATUS)0xC000004E || st == (NTSTATUS)0xC00000F2 || st == (NTSTATUS)0xC0000018 ||
                    (st == (NTSTATUS)0xC0000045 && tt_valid_protect_prot(prot) && !((prot & 0x100) && (prot & 0xFF) == 0x01));
     if (o && !refused) { NTSTATUS pst = 0; if (tt_probe_write_range(o, sizeof *o, &pst)) *o = 0; }
 #else
