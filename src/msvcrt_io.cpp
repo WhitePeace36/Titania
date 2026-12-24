@@ -2118,6 +2118,7 @@ static CDECL int tt_setvbuf(void *fp, char *buf, int mode, size_t size)
     if (!fp) return fail_pmt(EINVAL_);
     if (mode != 4 && mode != 0 && mode != 0x40) return fail_pmt(EINVAL_);   /* _IONBF, _IOFBF, _IOLBF */
     if (mode != 4 && (size < 2 || size > INT_MAX)) return fail_pmt(EINVAL_);
+    size &= ~(size_t)1;   /* a UTF-16 character must not be split */
     FView f(fp);
     FLock l(fp);
     flush_buffer(f);
