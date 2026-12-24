@@ -171,6 +171,32 @@ static void hidden_publish_locked(void)
     __atomic_store_n(&hidden_nspans, m, __ATOMIC_RELAXED);
     __atomic_store_n(&hidden_seq, q + 2, __ATOMIC_RELEASE);
 }
+/* The same for one entry that touches no other one (add: now in hidden_raw at l; else: just taken out there), as a thread's are:
+ * only its place changes. (Bug, HDR-3: the whole table was put together again for each thread that starts, 42 instructions for each
+ * one alive.) false: it touches another one */
+static bool hidden_publish_one_locked(int l, hidden_span e, bool add)
+{
+    const int next = add ? l + 1 : l;
+    if ((l > 0 && hidden_raw[l - 1].lo == e.lo) || (next < hidden_nraw && hidden_raw[next].lo <= e.hi)) return false;
+    int p = 0, r = hidden_nspans;
+    while (p < r) {
+        const int mid = (p + r) / 2;
+        if (hidden_spans[mid].lo < e.lo) p = mid + 1;
+        else r = mid;
+    }
+    if (p > 0 && hidden_spans[p - 1].hi >= e.lo) return false;
+    hidden_span *at = &hidden_spans[p];
+    const size_t left = (size_t)(hidden_nspans - p - !add) * sizeof *at;
+    unsigned q = __atomic_load_n(&hidden_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&hidden_seq, q + 1, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    memmove(at + add, at + !add, left);
+    if (add) *at = e;
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&hidden_nspans, hidden_nspans + (add ? 1 : -1), __ATOMIC_RELAXED);
+    __atomic_store_n(&hidden_seq, q + 2, __ATOMIC_RELEASE);
+    return true;
+}
 void tt_vm_hide_range(const void *base, size_t size)
 {
     if (!base || !size) return;
@@ -188,7 +214,7 @@ void tt_vm_hide_range(const void *base, size_t size)
         if (l < hidden_nraw) memmove(&hidden_raw[l + 1], &hidden_raw[l], (size_t)(hidden_nraw - l) * sizeof(hidden_span));
         hidden_raw[l] = { lo, hi };
         hidden_nraw++;
-        hidden_publish_locked();
+        if (!hidden_publish_one_locked(l, { lo, hi }, true)) hidden_publish_locked();
     }
     pthread_mutex_unlock(&hidden_lock);
 }
@@ -208,7 +234,7 @@ void tt_vm_unhide_range(const void *base, size_t size)
     if (l < hidden_nraw && hidden_raw[l].lo == lo && hidden_raw[l].hi == hi) {
         if (l + 1 < hidden_nraw) memmove(&hidden_raw[l], &hidden_raw[l + 1], (size_t)(hidden_nraw - l - 1) * sizeof(hidden_span));
         hidden_nraw--;
-        hidden_publish_locked();
+        if (!hidden_publish_one_locked(l, { lo, hi }, false)) hidden_publish_locked();
     }
     pthread_mutex_unlock(&hidden_lock);
 }

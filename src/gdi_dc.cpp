@@ -68,6 +68,7 @@ static void reset_memdc_in_place(gdi_dc *dc)
 
 /* Per-thread pool of recycled G_MEMDC objects and (optional) exclusively-owned handle slots.
  * Cached gdi_dc* memory stays alive (never deleted) until ~dc_tls_pool() under exclusive gdi_lock(). */
+static __thread bool dc_pool_used;   /* something was put into this thread's pool (its first use registers its destructor: not at the end of each thread) */
 struct dc_tls_pool {
     struct entry { gdi_dc *dc; uint32_t slot; int stripe; };
     entry items[2] = {};
@@ -104,12 +105,13 @@ struct dc_tls_pool {
         return dc;
     }
     bool can_push() const { return n < 2; }
-    void push_with_slot(gdi_dc *dc, uint32_t slot, int stripe) { items[n++] = { dc, slot, stripe }; }
+    void push_with_slot(gdi_dc *dc, uint32_t slot, int stripe) { items[n++] = { dc, slot, stripe }; dc_pool_used = true; }
     void free_dc_no_slot(gdi_dc *dc)
     {
         if (!dc) return;
         if (n < 2 && dc->saved.empty() && dc->path.x.empty() && dc->path.y.empty() && dc->path.type.empty()) {
             items[n++] = { dc, 0u, -1 };
+            dc_pool_used = true;
         } else delete dc;
     }
     void drain()
@@ -125,7 +127,7 @@ struct dc_tls_pool {
     ~dc_tls_pool() { drain(); }
 };
 static thread_local dc_tls_pool g_dc_pool;
-void tt_gdi_thread_exit(void) { g_dc_pool.drain(); }
+void tt_gdi_thread_exit(void) { if (dc_pool_used) g_dc_pool.drain(); }
 
 static void state_init(gdi_dcstate &s)
 {

@@ -211,7 +211,8 @@ process and its children always see each other.
   clear it (tests/test_main_stack_1440.c). The pthread's own stack is small and only holds the frames below the program's.
 - **Room for host code** (`src/stack_room.h`, `tt_vm_stack_alloc`): Windows' own DLLs need little stack, drivers, shader
   compilers and Vulkan layers may need megabytes. Below `DeallocationStack` lies a second allocation, 8 MiB on x64 and up to
-  2 MiB minus the stack on i386 (256 KiB at least), without access. Only a fault in host code opens it
+  2 MiB minus the stack on i386 (1.25 MiB minus the stack from a program's 33rd thread on, so that many threads take
+  little more of the 4 GiB than on Windows; 256 KiB at least), without access. Only a fault in host code opens it
   (`tt_vm_stack_host`), in growing steps, so a call costs nothing; the program's own code faults there as below any
   stack. When such a call returns, the guard pages go back in place if the program's own frames leave room for them; if not,
   the program gets its `STATUS_STACK_OVERFLOW` there, once (`tt_stack_end_quiet`). The room's memory goes back with the thread.

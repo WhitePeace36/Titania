@@ -10501,6 +10501,14 @@ src/process_suspend.cpp        ^test_thread_memory_1440\b
 src/stack_room.h               ^test_thread_memory_1440\b
 src/sync.cpp                   ^test_thread_memory_1440\b
 tests/test_thread_memory_1440.c ^test_thread_memory_1440\b
+# test_thread_cost_1440: what a thread costs in addresses and instructions
+src/process.cpp                ^test_thread_cost_1440\b
+src/kernel32_vm.cpp            ^test_thread_cost_1440\b
+src/stack_room.h               ^test_thread_cost_1440\b
+src/loader.cpp                 ^test_thread_cost_1440\b
+src/gdi_dc.cpp                 ^test_thread_cost_1440\b
+src/spawn.cpp                  ^test_thread_cost_1440\b
+tests/test_thread_cost_1440.c  ^test_thread_cost_1440\b
 src/sync.cpp                   ^test_timer_waits_1440\b
 src/process_suspend.cpp        ^test_timer_waits_1440 orders\b
 src/ntdll_obj.cpp              ^test_timer_waits_1440\b
