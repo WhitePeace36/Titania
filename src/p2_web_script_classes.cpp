@@ -8412,7 +8412,7 @@ struct ScriptVbsErrorScope {
 };
 
 struct ScriptFlow {
-    enum Kind { NONE = 0, RETURN, BREAK, CONTINUE, THROW } kind = NONE;
+    enum Kind { NONE = 0, RETURN, BREAK, CONTINUE, THROW, EXIT_FOR, EXIT_DO } kind = NONE;
     VARIANT val;
     HRESULT throw_hr = S_OK;
     std::u16string label;
@@ -21562,8 +21562,12 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
             if (flow) flow->kind = ScriptFlow::RETURN;
             return S_OK;
         }
-        if (script_ieq(ln, u"exit for") || script_ieq(ln, u"exit do")) {
-            if (flow) flow->kind = ScriptFlow::BREAK;
+        if (script_ieq(ln, u"exit for")) {
+            if (flow) flow->kind = ScriptFlow::EXIT_FOR;
+            return S_OK;
+        }
+        if (script_ieq(ln, u"exit do")) {
+            if (flow) flow->kind = ScriptFlow::EXIT_DO;
             return S_OK;
         }
         if (ln.size() > 6 && script_ieq(ln.substr(0, 6), u"class ")) {
@@ -21772,11 +21776,11 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                         ScriptFlow lf;
                         HRESULT hr = vbs_eval_lines(scope, st, lines, body_s, body_e, &lf, depth + 1, line_nums, stmt_cols);
                         if (FAILED(hr)) return hr;
-                        if (lf.kind == ScriptFlow::RETURN) {
-                            if (flow) { flow->kind = ScriptFlow::RETURN; tt_VariantCopy(&flow->val, &lf.val); }
+                        if (lf.kind == ScriptFlow::RETURN || lf.kind == ScriptFlow::EXIT_DO) {
+                            if (flow) flow->copy_from(lf);
                             return S_OK;
                         }
-                        if (lf.kind != ScriptFlow::BREAK) {
+                        if (lf.kind != ScriptFlow::EXIT_FOR) {
                             HRESULT ehr = script_raise_error(st, (HRESULT)0x800A01C3u /* MAKE_VBSERROR(451) */,
                                                              u"Microsoft VBScript runtime error", true,
                                                              u"Object not a collection", true);
@@ -21794,9 +21798,9 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                             tt_VariantClear(&iv);
                             ScriptFlow lf;
                             hr = vbs_eval_lines(scope, st, lines, body_s, body_e, &lf, depth + 1, line_nums, stmt_cols);
-                            if (FAILED(hr) || lf.kind == ScriptFlow::BREAK || lf.kind == ScriptFlow::RETURN) {
+                            if (FAILED(hr) || lf.kind != ScriptFlow::NONE) {
                                 fe_broke = true;
-                                if (SUCCEEDED(hr) && lf.kind == ScriptFlow::RETURN && flow) { flow->kind = ScriptFlow::RETURN; tt_VariantCopy(&flow->val, &lf.val); }
+                                if (SUCCEEDED(hr) && lf.kind != ScriptFlow::EXIT_FOR && flow) flow->copy_from(lf);
                                 break;
                             }
                         }
@@ -21837,11 +21841,11 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                         ScriptFlow lf;
                         HRESULT hr = vbs_eval_lines(scope, st, lines, body_s, body_e, &lf, depth + 1, line_nums, stmt_cols);
                         if (FAILED(hr)) return hr;
-                        if (lf.kind == ScriptFlow::RETURN) {
-                            if (flow) { flow->kind = ScriptFlow::RETURN; tt_VariantCopy(&flow->val, &lf.val); }
+                        if (lf.kind == ScriptFlow::RETURN || lf.kind == ScriptFlow::EXIT_DO) {
+                            if (flow) flow->copy_from(lf);
                             return S_OK;
                         }
-                        if (lf.kind != ScriptFlow::BREAK) {
+                        if (lf.kind != ScriptFlow::EXIT_FOR) {
                             HRESULT ehr = script_raise_error(st, (HRESULT)0x800A005Cu /* MAKE_VBSERROR(92) */,
                                                              u"Microsoft VBScript runtime error", true,
                                                              u"For loop not initialized", true);
@@ -21862,9 +21866,9 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                         ScriptFlow lf;
                         HRESULT hr = vbs_eval_lines(scope, st, lines, body_s, body_e, &lf, depth + 1, line_nums, stmt_cols);
                         if (FAILED(hr)) return hr;
-                        if (lf.kind == ScriptFlow::BREAK) break;
-                        if (lf.kind == ScriptFlow::RETURN) {
-                            if (flow) { flow->kind = ScriptFlow::RETURN; tt_VariantCopy(&flow->val, &lf.val); }
+                        if (lf.kind == ScriptFlow::EXIT_FOR) { for_err_break = true; break; }
+                        if (lf.kind != ScriptFlow::NONE) {
+                            if (flow) flow->copy_from(lf);
                             return S_OK;
                         }
                         VARIANT nv; tt_VariantInit(&nv);
@@ -21942,9 +21946,9 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                 ScriptFlow lf;
                 HRESULT hr = vbs_eval_lines(scope, st, lines, body_s, body_e, &lf, depth + 1, line_nums, stmt_cols);
                 if (FAILED(hr)) return hr;
-                if (lf.kind == ScriptFlow::BREAK) break;
-                if (lf.kind == ScriptFlow::RETURN) {
-                    if (flow) { flow->kind = ScriptFlow::RETURN; tt_VariantCopy(&flow->val, &lf.val); }
+                if (lf.kind == ScriptFlow::EXIT_DO) break;
+                if (lf.kind != ScriptFlow::NONE) {
+                    if (flow) flow->copy_from(lf);
                     return S_OK;
                 }
                 if (!post.empty()) {
