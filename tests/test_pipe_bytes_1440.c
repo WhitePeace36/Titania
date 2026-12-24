@@ -9,7 +9,9 @@
  *  given    what a process has not read of a long write is read by the next one that has the end: a child with the handle, or with the end
  *           as its standard input. A long write with PIPE_NOWAIT: whole or nothing.
  *  two      PIB-2: two processes read the same end of a message pipe at the same moment: no message loses its end.
- *  keys     PIB-4: _getch reads a message pipe: the bytes of the messages, not their lengths.
+ *  keys     PIB-4: _getch reads a message pipe: the bytes of the messages, not their lengths. PCR2-1: the same for _getch and the input of a
+ *           pseudo console when another process has written much before the end was given, byte and message pipe (bug: the bytes were lost).
+ *  counts   PCR2-2: PeekNamedPipe shows every byte that waits, also after _cputs into the pipe, which counts nothing (bug: 0).
  *  state    HM, IO, JB: who may set the mode, FSCTL_PIPE_PEEK, reads of 0 bytes, TransactNamedPipe with a closed end or a bad buffer.
  */
 #define main whole_main
@@ -292,6 +294,78 @@ static void test_keys(void)
     CloseHandle(h); CloseHandle(s);
 }
 
+/* the pipe is full of another process' bytes when a child gets the end */
+enum { TYPED = 60000 };
+static int child_types(const char *messages)
+{
+    HANDLE h = client("typed", 0, messages[0] == '1', FALSE); DWORD n;
+    memset(big, 'k', TYPED); memcpy(big, "helloworld", 10);
+    CHECK(WriteFile(h, big, 5, &n, NULL) && WriteFile(h, big + 5, TYPED - 5, &n, NULL) && n == TYPED - 5, "WriteFile: %lu", GetLastError());
+    tell("typed"); await("keyed");
+    return fails;
+}
+static int child_typed(void)
+{
+    int i = 0;
+    while (i < TYPED && _getch() == (i < 10 ? "helloworld"[i] : 'k')) i++;
+    HANDLE m = OpenFileMappingA(FILE_MAP_WRITE, FALSE, "tt_typed"); int *v = m ? MapViewOfFile(m, FILE_MAP_WRITE, 0, 0, 0) : NULL;
+    if (v) *v = i;
+    return i != TYPED;
+}
+static void test_typed(void)
+{
+    typedef HRESULT (WINAPI *create_t)(COORD, HANDLE, HANDLE, DWORD, void **); typedef void (WINAPI *close_t)(void *);
+    create_t create = (create_t)(void *)GetProcAddress(GetModuleHandleA("kernel32"), "CreatePseudoConsole");
+    close_t destroy = (close_t)(void *)GetProcAddress(GetModuleHandleA("kernel32"), "ClosePseudoConsole");
+    HANDLE m = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, "tt_typed"); int *v = MapViewOfFile(m, FILE_MAP_WRITE, 0, 0, 0);
+    for (int k = 0; k < 4; k++) {
+        const BOOL messages = k & 1, pcon = k >> 1; char self[MAX_PATH], cmd[MAX_PATH + 50], args[40], t[60]; HANDLE or, ow, w, s; void *pc = NULL;
+        SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE }; ULONGLONG room[32]; SIZE_T size = sizeof room; LPPROC_THREAD_ATTRIBUTE_LIST list = (void *)room;
+        STARTUPINFOEXA si = { { sizeof si } }; PROCESS_INFORMATION pi = { 0 };
+        sprintf(t, "%s, a %s pipe", pcon ? "a pseudo console" : "_getch", messages ? "message" : "byte"); *v = -1;
+        s = server("typed", 0, messages, 65536, TRUE); sprintf(args, "child_types %d", messages); w = run(args, NULL);
+        connected(s); await("typed"); CreatePipe(&or, &ow, &sa, 0);
+        GetModuleFileNameA(NULL, self, sizeof self); sprintf(cmd, "\"%s\" child_typed %lu", self, parent);
+        if (pcon) {
+            CHECK(create((COORD){ 80, 25 }, s, ow, 0, &pc) == S_OK && InitializeProcThreadAttributeList(list, 1, 0, &size) &&
+                  UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, pc, sizeof pc, NULL, NULL), "%s: %lu", t, GetLastError());
+            si.lpAttributeList = list;
+        } else { si.StartupInfo.dwFlags = STARTF_USESTDHANDLES; si.StartupInfo.hStdInput = s; si.StartupInfo.hStdOutput = si.StartupInfo.hStdError = ow; }
+        CHECK(CreateProcessA(NULL, cmd, NULL, NULL, !pcon, pcon ? EXTENDED_STARTUPINFO_PRESENT : DETACHED_PROCESS, NULL, NULL, &si.StartupInfo, &pi), "%s: CreateProcess: %lu", t, GetLastError());
+        CloseHandle(pi.hThread); if (WaitForSingleObject(pi.hProcess, 5000)) TerminateProcess(pi.hProcess, 97);
+        CHECK(*v == TYPED, "%s: %d of %d keys", t, *v, TYPED);
+        tell("keyed"); ended(w, t); if (pc) destroy(pc);
+        CloseHandle(pi.hProcess); CloseHandle(s); CloseHandle(or); CloseHandle(ow);
+    }
+}
+
+/* ---- counts */
+static int child_prints(void)
+{
+    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE); DWORD n; BOOL ok = !_cputs("helloworld");
+    memset(big, 'x', TYPED);
+    ok &= WriteFile(h, big, TYPED, &n, NULL) && n == TYPED;
+    HANDLE e = event("drained"); WaitForSingleObject(e, 10000);
+    return !(ok && WriteFile(h, "last", 4, &n, NULL) && n == 4);
+}
+static void test_counts(void)
+{
+    char self[MAX_PATH], cmd[MAX_PATH + 50]; STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi = { 0 }; DWORD got = 0, n;
+    HANDLE s = server("counts", 0, FALSE, 65536, FALSE), h = client("counts", 0, FALSE, TRUE);
+    connected(s); GetModuleFileNameA(NULL, self, sizeof self); sprintf(cmd, "\"%s\" child_prints %lu", self, parent);
+    si.dwFlags = STARTF_USESTDHANDLES; si.hStdOutput = si.hStdError = h;
+    CHECK(CreateProcessA(NULL, cmd, NULL, NULL, TRUE, DETACHED_PROCESS, NULL, NULL, &si, &pi), "CreateProcess: %lu", GetLastError());
+    CloseHandle(h); CloseHandle(pi.hThread);
+    for (DWORD t0 = GetTickCount(); got < TYPED + 14 && GetTickCount() - t0 < 3000;) {
+        if (!(n = unread(s))) { Sleep(1); continue; }
+        if (!ReadFile(s, in, min(n, 50000), &n, NULL)) break;
+        got += n;
+        if (got == TYPED + 10) tell("drained");
+    }
+    CHECK(got == TYPED + 14, "a reader that asks PeekNamedPipe got %lu of %d bytes, %lu wait", got, TYPED + 14, unread(s));
+    ended(pi.hProcess, "counts"); CloseHandle(s);
+}
+
 /* ---- state */
 #define FSCTL_PEEK 0x11400C
 typedef NTSTATUS (NTAPI *fsctl_t)(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOCK *, ULONG, void *, ULONG, void *, ULONG);
@@ -391,7 +465,8 @@ int main(int argc, char **argv)
     else if (!strcmp(what, "bytes")) test_bytes();
     else if (!strcmp(what, "given")) test_part();
     else if (!strcmp(what, "two")) test_two();
-    else if (!strcmp(what, "keys")) test_keys();
+    else if (!strcmp(what, "keys")) { test_keys(); test_typed(); }
+    else if (!strcmp(what, "counts")) test_counts();
     else if (!strcmp(what, "state")) test_state();
     else if (!strcmp(what, "child_beside")) child_beside();
     else if (!strcmp(what, "child_bytes")) child_bytes();
@@ -400,6 +475,9 @@ int main(int argc, char **argv)
     else if (!strcmp(what, "child_writes")) child_writes();
     else if (!strcmp(what, "child_part")) child_part(atoll(argv[2]) ? "the handle" : "standard input", (HANDLE)(ULONG_PTR)_strtoui64(argv[2], NULL, 10));
     else if (!strcmp(what, "child_takes")) TerminateProcess(GetCurrentProcess(), (UINT)child_takes());
+    else if (!strcmp(what, "child_types")) child_types(argv[2]);
+    else if (!strcmp(what, "child_typed")) TerminateProcess(GetCurrentProcess(), (UINT)child_typed());
+    else if (!strcmp(what, "child_prints")) TerminateProcess(GetCurrentProcess(), (UINT)child_prints());
     else if (!strcmp(what, "child_keys")) TerminateProcess(GetCurrentProcess(), (UINT)child_keys());
     else fails = printf("which test?\n");
     if (!child) printf("%s: %lu ms\n", what, GetTickCount() - t0);

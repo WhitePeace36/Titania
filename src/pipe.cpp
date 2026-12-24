@@ -1048,7 +1048,7 @@ uint64_t stream_rest(tt_pipe *p)
 bool stream_pop(tt_pipe *p, int fd)
 {
     ns_slot *sl = slot_of(p);
-    const bool others = sl && __atomic_load_n(&p->shared, __ATOMIC_ACQUIRE);
+    const bool others = __atomic_load_n(&p->shared, __ATOMIC_ACQUIRE);
     const int v = long_void(p->lmem, p->ltold);
     bool there = true;
     char c;
@@ -1056,8 +1056,8 @@ bool stream_pop(tt_pipe *p, int fd)
         struct iovec iov = { &c, 1 };
         struct stat a, b;
         int fds[2] = { -1, -1 }, m;
-        guard(p->n);
-        if (tt_recv_fds(fd, &iov, 1, fds, 2, &m, MSG_PEEK | MSG_DONTWAIT) < 0 && errno == EMFILE) { unguard(p->n); errno = EMFILE; return false; }
+        if (sl) guard(p->n);   /* (none for tt_pipe_raw_read) */
+        if (tt_recv_fds(fd, &iov, 1, fds, 2, &m, MSG_PEEK | MSG_DONTWAIT) < 0 && errno == EMFILE) { if (sl) unguard(p->n); errno = EMFILE; return false; }
         there = m && !fstat(fds[0], &b) && !fstat(p->lmem, &a) && a.st_ino == b.st_ino && a.st_dev == b.st_dev;
         for (int x : fds) if (x >= 0) close(x);
     }
@@ -1065,7 +1065,7 @@ bool stream_pop(tt_pipe *p, int fd)
         const off_t at = lseek(p->lmem, 0, SEEK_CUR);   /* the writer is dead: what it still had to write counts as read */
         if (at >= 0 && (uint64_t)at < p->mlen) __atomic_add_fetch(p->server ? &sl->s_rd : &sl->c_rd, p->mlen - (uint64_t)at, __ATOMIC_SEQ_CST);
     }
-    if (others) unguard(p->n);
+    if (others && sl) unguard(p->n);
     p->left_drop();
     if (sl) wake_flush(p, sl);
     return true;
@@ -1161,6 +1161,7 @@ DWORD msg_avail_bytes(tt_pipe *p, int q, DWORD msg_hint)
         }
     }
     if (total < msg_hint) total = msg_hint;
+    if (!p->message) return std::max(total, (DWORD)q);   /* (_cputs and a pseudo console write without counting; bug: 0 while bytes waited) */
     if (!total && q > (int)sizeof(uint32_t)) total = (DWORD)((size_t)q - sizeof(uint32_t));
     return total;
 }
@@ -3877,21 +3878,26 @@ bool tt_pipe_nb_transfer(tt_object *o, int fd, void *buf, DWORD n, bool write, D
  * already, which no poll of the socket tells. */
 ssize_t tt_pipe_raw_read(int fd, void *buf, size_t n, bool *rest)
 {
-    int type = 0; socklen_t len = sizeof type;
+    int type = 0, domain = 0; socklen_t len = sizeof type;
     if (rest) *rest = false;
-    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) || type != SOCK_SEQPACKET) {
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) || getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &len) || domain != AF_UNIX || (type != SOCK_SEQPACKET && type != SOCK_STREAM)) {
         ssize_t r;
         do r = read(fd, buf, n); while (r < 0 && errno == EINTR);
         return r;
     }
-    static tt_pipe &end = *[] { tt_pipe *p = new tt_pipe(); p->message = p->shared = true; return p; }();   /* (there is one such end in a process) */
+    static tt_pipe *const ends = [] { tt_pipe *p = new tt_pipe[2]; p[1].message = p[0].shared = p[1].shared = true; return p; }();   /* (there is one such end in a process) */
+    static bool said;   /* end.rl; that there is a rest: the caller does not want to wait for it, should it be void by now */
+    tt_pipe &end = ends[type == SOCK_SEQPACKET];
     for (;;) {
         DWORD got = 0;
         NTSTATUS st;
         {
             tt::ScopedLock l(end.rl);
             st = recv_locked(&end, fd, (char *)buf, (DWORD)n, &got);
-            if (rest) *rest = end.left_size() != 0;
+            const bool was = said;
+            said = rest && got && (end.left_size() || (end.lmem >= 0 && !end.message));
+            if (rest) *rest = said;
+            if (st == ST_PENDING && was) { errno = EAGAIN; return -1; }
         }
         if (got) return (ssize_t)got;
         if (st == ST_PENDING) { struct pollfd pf = { fd, POLLIN | POLLRDHUP, 0 }; if (poll(&pf, 1, -1) < 0) return -1; }
