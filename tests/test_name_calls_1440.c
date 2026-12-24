@@ -57,7 +57,7 @@ static void cost(void)
     c[0] = steps(load);
     printf("LoadLibraryW of a loaded DLL: %d instructions\n", c[0]);
     CHECK(mod == GetModuleHandleW(L"KERNEL32"), "%p", (void *)mod);
-    CHECK(c[0] < (sizeof(void *) == 8 ? 3150 : 4300), "%d instructions", c[0]);   /* 2741, on i386 3797; was 3525 and 4804 */
+    CHECK(c[0] < (sizeof(void *) == 8 ? 3400 : 4300), "%d instructions", c[0]);   /* 2741, on i386 3797; was 3525 and 4804. With the string functions of glibc: 3159 on a processor without AVX and BMI2 */
 }
 
 static void names(void)
