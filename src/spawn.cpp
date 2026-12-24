@@ -2368,6 +2368,11 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
             return true;
         return o->type == TT_OBJ_FILE && !o->u.file.path && !o->u.file.pipe && o->u.file.fd >= 0 && o->u.file.fd <= 2;
     };
+    std::vector<struct stat> sections;   /* the files of the inherited sections, held for the child below */
+    auto keep_section = [&](tt_object *o) {
+        struct stat s;
+        if (o && o->type == TT_OBJ_MAPPING && (o->u.mapping.prot & 0x1800000u) == 0x800000u /* SEC_FILE, not SEC_IMAGE */ && !fstat(o->u.mapping.fd, &s)) sections.push_back(s);
+    };
     auto in_inh = [&](uint32_t hv) -> bool {
         for (const tt_inherit_entry &e : inh) if (e.handle == hv) return true;
         return false;
@@ -2383,6 +2388,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
             tt_inherit_entry e; int fd = -1; std::string path;
             if (!object_export_obj((HANDLE)(uintptr_t)hv, o.get(), &e, &fd, &path)) return fd == -2 ? -1 : 1;   /* (1: a kind that cannot cross) */
             if (o->type == TT_OBJ_FILE && o->u.file.sock) tt_sock_mark_shared(o.get());
+            keep_section(o.get());
             e.handle = hv;
             e.pad = acc;
             e.type |= TT_INH_HFLAGS_PRESENT | ((hflags & 3u) << 24);
@@ -2425,6 +2431,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
                 }
                 tt::Ref exp_ref(exp_raw);
                 if (exp_ref && exp_ref->type == TT_OBJ_FILE && exp_ref->u.file.sock) tt_sock_mark_shared(exp_ref.get());
+                keep_section(exp_ref.get());
                 e.type |= TT_INH_HFLAGS_PRESENT | ((tt_handle_flags(h) & 3u) << 24);
                 if (!path.empty()) { e.path_off = (uint32_t)inh_paths.size() + 1; inh_paths += path; inh_paths += '\0'; }
                 if (fd >= 0) { e.fd_slot = (uint32_t)inh_fds.size(); inh_fds.push_back(fd); }
@@ -2483,6 +2490,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
                 }
                 tt::Ref exp_ref(exp_raw);
                 if (exp_ref && exp_ref->type == TT_OBJ_FILE && exp_ref->u.file.sock) tt_sock_mark_shared(exp_ref.get());
+                keep_section(exp_ref.get());
                 e.type |= TT_INH_HFLAGS_PRESENT | ((tt_handle_flags(usv) & 3u) << 24);
                 if (!path.empty()) { e.path_off = (uint32_t)inh_paths.size() + 1; inh_paths += path; inh_paths += '\0'; }
                 if (fd >= 0) { e.fd_slot = (uint32_t)inh_fds.size(); inh_fds.push_back(fd); }
@@ -2533,6 +2541,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     /* its open files and its program file are held for it until it has registered them (share.cpp): entries without a type, the last ones */
     std::vector<tt_share_hold> holds;
     struct stat hst;
+    for (const struct stat &s : sections) tt_share_hand_over(holds, s, 0, 0, false, true);
     for (const tt_inherit_entry &e : inh)
         if ((e.type & 0xFFFFu) == TT_OBJ_FILE && (e.flags & 0x8010u) == 0x8000u && !fstat(inh_fds[e.fd_slot], &hst))
             tt_share_hand_over(holds, hst, (e.flags >> 8) & 7, (e.flags >> 11) & 7, false);

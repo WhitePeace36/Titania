@@ -15,6 +15,8 @@
  *     byte 8     held by a process that runs the file as an image (its EXE, a DLL it loaded): no open
  *                may write it (ERROR_SHARING_VIOLATION), it cannot be deleted (ERROR_ACCESS_DENIED,
  *                STATUS_CANNOT_DELETE) or replaced, but it can be renamed, as with Windows' image sections
+ *     byte 10    held by a process with a section or a view of the file (not SEC_IMAGE): it cannot be made shorter
+ *                (ERROR_USER_MAPPED_FILE). Who cuts it has bytes 10 and 11 alone for that time (tt_share_cut)
  *     (in this order an open that reads locks one run of bytes, or two when it shares delete and not the rest)
  *   gone-<device>-<inode>   there while the file is delete-pending (FileDispositionInformation, a closed
  *                        DELETE_ON_CLOSE handle); executable: with POSIX semantics. The deletion is the file's, not the
@@ -40,6 +42,7 @@
 #include "util/host_move.h"
 #include "util/readdir.h"
 #include "util/share_hold.h"
+#include "util/share_map.h"
 #include "util/run_dir.h"
 #include "util/fnv1a.h"
 #include <dirent.h>
@@ -61,7 +64,7 @@ extern void tt_ci_cache_invalidate_dir(const char *unix_path);
 bool tt_tx_name_taken(const char *unix_path);   /* kernel32_p3_ext.cpp */
 
 namespace {
-enum { B_GUARD = 0, B_OPEN = 4, B_IMAGE = 8, NB = 9, SLOT = 16 };
+enum { B_GUARD = 0, B_OPEN = 4, B_IMAGE = 8, NB = 9, B_MAPPED = 10, B_CUT = 11, SLOT = 16 };
 constexpr int B_ACC(int right) { return 3 - right; }    /* right: 0 read, 1 write, 2 delete, as in acc_bits */
 constexpr int B_DENY(int right) { return 7 - right; }
 constexpr uint16_t bit(int byte) { return (uint16_t)(1u << byte); }
@@ -82,6 +85,7 @@ struct entry {
     int refs;
     bool removed;
     pthread_mutex_t mu;
+    int maps = 0;    /* sections and views here (B_MAPPED) */
 };
 struct dev_ino {
     dev_t dev; ino_t ino;
@@ -254,12 +258,13 @@ int lock_file(dev_t dev, ino_t ino)
     return have - 1;
 }
 bool held(entry *e, int byte) { return e->cnt[byte] > 0 || others(e, bit(byte)); }
-void guard(entry *e)
+void lock_wait(entry *e, int byte, short type)
 {
     tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    lk(e->fd, F_OFD_SETLKW, F_WRLCK, e->at + B_GUARD);
+    lk(e->fd, F_OFD_SETLKW, type, e->at + byte);
     __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
 }
+void guard(entry *e) { lock_wait(e, B_GUARD, F_WRLCK); }
 void unguard(entry *e) { lk(e->fd, F_OFD_SETLK, F_UNLCK, e->at + B_GUARD); }
 /* one more, one less holder of these bytes here: the kernel hears of the first and of the last */
 void count_in(entry *e, uint16_t mask)
@@ -348,10 +353,10 @@ entry *enter(dev_t dev, ino_t ino)
         entry_unref(e);
     }
 }
-/* gives back what enter() took; an entry without an open goes */
+/* gives back what enter() took; an entry without an open, a section or a view goes */
 void leave(entry *e)
 {
-    const bool unused = !e->cnt[B_OPEN];
+    const bool unused = !e->cnt[B_OPEN] && !e->maps;
     if (unused) {
         shard &sh = shard_for(e->dev, e->ino);
         tt::ScopedWrLock wl(sh.mu);
@@ -627,6 +632,41 @@ void tt_share_close(tt_object *o)
             tt_shortcuts_changed_unix(p);
         }
     }
+}
+/* sections and views (util/share_map.h): each has a reference to the entry. The first of this process takes the byte, the last gives it back, with
+ * an unlock: a child between fork and exec has the same open file description and would keep the lock after a close (MPR-1) */
+tt_share *tt_share_map(dev_t dev, ino_t ino)
+{
+    entry *e = enter(dev, ino);
+    if (!e) return nullptr;
+    if (!e->maps++) lock_wait(e, B_MAPPED, F_RDLCK);
+    entry_ref(e);
+    leave(e);
+    return (tt_share *)e;
+}
+tt_share *tt_share_map(tt_share *s) { return tt_share_map(((entry *)s)->dev, ((entry *)s)->ino); }
+void tt_share_unmap(tt_share *s)
+{
+    entry *e = (entry *)s;
+    entry_lock(e);
+    if (!--e->maps) lk(e->fd, F_OFD_SETLK, F_UNLCK, e->at + B_MAPPED);
+    leave(e);
+}
+DWORD tt_share_cut(int fd, const struct stat &st, off_t size)
+{
+    entry *e = S_ISREG(st.st_mode) ? enter(st.st_dev, st.st_ino) : nullptr;
+    const bool ask = e && !e->maps;
+    /* (an error that is no refusal, as a file system without locks gives it, refuses nothing) */
+    auto refused = [&](int first, int n) { return !lk(e->fd, F_OFD_SETLK, F_WRLCK, e->at + first, n) && (errno == EAGAIN || errno == EACCES); };
+    bool mapped = e && !ask;
+    if (ask && refused(B_MAPPED, 2)) {   /* mapped, or another process cuts it at this moment: that one is waited for, then only a reader can be there */
+        lock_wait(e, B_CUT, F_WRLCK);
+        mapped = refused(B_MAPPED, 1);
+    }
+    const DWORD err = mapped ? 1224 /* ERROR_USER_MAPPED_FILE */ : size >= 0 && ftruncate(fd, size) ? tt_errno_to_win(errno) : 0;
+    if (ask) lk(e->fd, F_OFD_SETLK, F_UNLCK, e->at + B_MAPPED, 2);
+    if (e) leave(e);
+    return err;
 }
 /* FileStandardInformation.DeletePending; nlink: the caller's stat of the handle (st_nlink 0: POSIX-deleted, the
  * name is gone). Looks for the mark without the guard: a query races with a setter anyway. */
@@ -1049,7 +1089,7 @@ NTSTATUS tt_share_link(tt_object *o, const char *dst, ULONG flags, std::string *
 /* A new process holds its inherited files and its program file from CreateProcess on, not from when it has registered them (bug: until
  * then they could be deleted or opened by one alone): the parent takes the locks the child will have, each lock file in an open file
  * description of its own, which goes to the child. The locks last until both have closed it, or have ended. */
-void tt_share_hand_over(std::vector<tt_share_hold> &v, const struct stat &st, uint8_t acc, uint8_t deny, bool image)
+void tt_share_hand_over(std::vector<tt_share_hold> &v, const struct stat &st, uint8_t acc, uint8_t deny, bool image, bool mapped)
 {
     if (!(S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) return;
     size_t i = 0;
@@ -1061,13 +1101,17 @@ void tt_share_hand_over(std::vector<tt_share_hold> &v, const struct stat &st, ui
     }
     v[i].what |= image ? TT_HOLD_IMAGE : TT_HOLD_FILES;
     if (image) v[i].ino = st.st_ino;
-    lock_bytes(v[i].fd, lock_place(st.st_ino), image ? IMAGE_BYTES : open_bytes(acc, deny), F_RDLCK);
+    lock_bytes(v[i].fd, lock_place(st.st_ino), image ? IMAGE_BYTES : mapped ? bit(B_MAPPED) : open_bytes(acc, deny), F_RDLCK);
 }
 /* the child, once the handles are registered: only the program file stays held, until it is mapped (tt_share_image_add) */
 static tt_share_hold program = { 0, 0, -1, 0 };
 void tt_share_hold_take(const tt_share_hold &h)
 {
-    if (!(h.what & TT_HOLD_IMAGE)) { close(h.fd); return; }
+    if (!(h.what & TT_HOLD_IMAGE)) {
+        lk(h.fd, F_OFD_SETLK, F_UNLCK, 0, 0 /* all */);   /* (a child of another thread of the parent can have the descriptor until its exec) */
+        close(h.fd);
+        return;
+    }
     if (h.what & TT_HOLD_FILES) {
         const off_t at = lock_place(h.ino);
         if (at) lk(h.fd, F_OFD_SETLK, F_UNLCK, 0, at);
