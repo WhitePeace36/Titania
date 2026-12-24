@@ -532,6 +532,7 @@ void send_notify(HWND h, UINT m, WPARAM wp, LPARAM lp);
 bool same_input_queue(DWORD a, DWORD b);
 bool is_interactive_winsta(void);
 void clip_cursor_reset(void);
+void clip_cursor_reset_owned(void);
 void xproc_focus_lost(void);
 tt_window *zlist_first_locked(HWND parent);
 bool is_unlinked_window(const tt_window *w);

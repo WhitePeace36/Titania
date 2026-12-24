@@ -1163,7 +1163,7 @@ static void focus_event(tt_window *w, bool focused)
             set_pointer_locked(false);
             pointer_mode_cache_invalidate_locked();
             pthread_mutex_unlock(&input_state_lock);
-            clip_cursor_reset();   /* clears SHM clip; clip_active already false so no pointer-warp update_pointer_mode() */
+            clip_cursor_reset_owned();   /* owner-checked SHM clear; safe from Wayland/xmsg threads */
             tt_wl_pointer_unlock_nowarp();
             tt_wnf_foreground(false);
             tt_dinput_foreground_lost();
@@ -1200,13 +1200,9 @@ void tt_user32::xproc_focus_lost(void)
         focus_event(a, false);
         return;
     }
-    /* No local active window: only release clip/capture if THIS process holds one (another process
-     * switching between two of its own windows broadcasts XM_U32_FG to all peers; don't wipe its clip). */
-    bool had_clip = false;
-    pthread_mutex_lock(&input_state_lock);
-    had_clip = clip_active;
-    pthread_mutex_unlock(&input_state_lock);
-    if (had_clip) clip_cursor_reset();
+    /* No local active window: clear local clip_active + owner-checked SHM (never clobbers a newer
+     * foreground process's clip and never calls update_pointer_mode() from TEB-less xmsg thread). */
+    clip_cursor_reset_owned();
     HWND cur_c = __atomic_load_n(&capture_hwnd, __ATOMIC_ACQUIRE);
     if (tt_window *cw = alive(tt_window_get(cur_c)); cw && cw->thread)
         tt_post_thread_call(cw->thread, capture_lost_run, cur_c);

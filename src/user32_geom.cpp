@@ -1666,6 +1666,7 @@ static WINAPI BOOL tt_SetForegroundWindow(HWND h)
                 HWND rf = bg_focus_swap_queue((DWORD)w->thread->tid, NULL);
                 if (rf && tt_window_get(rf)) __atomic_store_n(&focus_hwnd, rf, __ATOMIC_RELEASE);
                 if (w_act != h) queue_async_fg(w, true, false, my_tid, false);
+                if (!cur_fg) clip_cursor_reset();
                 tt_wnf_foreground_hwnd(true, h);
                 xproc_notify_foreground(h);
                 return TRUE;
@@ -1677,6 +1678,7 @@ static WINAPI BOOL tt_SetForegroundWindow(HWND h)
                 queue_async_fg(opfw, false, true, tgt_tid, false);
         }
         queue_async_fg(w, true, !same_tgt_fg, my_tid, false);
+        if (!cur_fg) clip_cursor_reset();
         tt_wnf_foreground_hwnd(true, h);
         xproc_notify_foreground(h);
         return TRUE;

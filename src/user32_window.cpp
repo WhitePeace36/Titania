@@ -527,6 +527,15 @@ static void sent_drop_to(tt_window *w)
     queue_ref ref(w->thread);
     if (ref.q != &dead_queue) sent_drop_waiting(ref.q, w->hwnd);
 }
+static void win_actctx_release(int idx)
+{
+    if (idx < 0) return;
+    if (void *ac = __atomic_exchange_n(&win_actctx[idx], (void *)nullptr, __ATOMIC_ACQ_REL)) {
+        __atomic_sub_fetch(&win_actctx_count, 1, __ATOMIC_RELEASE);
+        ::tt_actctx_unhold(ac);
+    }
+}
+
 static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWORD style, int x, int y, int cx, int cy,
                           HWND parent, HMENU menu, HINSTANCE inst, void *param, bool unicode, bool kind)
 {
@@ -762,6 +771,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
             tt_window_glass_destroyed(w->hwnd);
             { extern void tt_scroll_forget(HWND); tt_scroll_forget(w->hwnd); }   /* tt_scroll_created ran above */
             tt_menu_window_destroyed(w->hwnd, class_menu);
+            win_actctx_release(idx);
             pthread_mutex_lock(&win_lock);
             if (windows[idx] == w) {
                 __atomic_store_n(&windows[idx], (tt_window *)NULL, __ATOMIC_RELEASE);
@@ -1923,13 +1933,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     if (w->parent && !tt_window_get(w->parent) && tt_xwin_owner(w->parent, NULL))   /* a child of another process's window: it forgets it */
         xcall(w->parent, XC_CHILD_REMOVE, (uint64_t)(uintptr_t)h, 0, 0, 0, NULL, false);
     if (tt_xembed_host(h)) tt_xembed_update(h, NULL, RECT{}, false);   /* its subsurface there goes */
-    int ac_idx = hwnd_index(h);
-    if (ac_idx >= 0) {
-        if (void *ac = __atomic_exchange_n(&win_actctx[ac_idx], (void *)nullptr, __ATOMIC_ACQ_REL)) {
-            __atomic_sub_fetch(&win_actctx_count, 1, __ATOMIC_RELEASE);
-            ::tt_actctx_unhold(ac);
-        }
-    }
+    win_actctx_release(hwnd_index(h));
     /* the slot is reused later; the struct stays (type-stable: backend events, maps keyed by it), what it owns goes */
     pthread_mutex_lock(&win_lock);
     int i = hwnd_index(h);
@@ -2357,7 +2361,6 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
     }
 
     if (w->minimized && !was_min) {
-        if (!tt_is_child(w)) clip_cursor_reset();
         if (tt_is_child(w) && w->parent && w->parent != HWND_FROM_INDEX(DESKTOP_INDEX)) {
             if (focus_within(h) && w->parent) {
                 if (tt_window *pw = tt_window_get(w->parent); pw && !pw->destroyed) tt_SetFocus(w->parent);
@@ -2373,6 +2376,7 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
                 }
             }
             if (owned_active) {
+                clip_cursor_reset();
                 if (cmd == SW_MINIMIZE || cmd == 7 || cmd == 11) {
                     if (!(w->exstyle & 0x8u)) set_zorder(w, (HWND)1 /* HWND_BOTTOM */, false, nullptr);
                     tt_window *next_w = next_active_zorder(w, true, true);

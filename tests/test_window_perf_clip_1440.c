@@ -241,12 +241,19 @@ enum {
     M180_TAKE_FG = WM_APP + 1,
     M180_CLIP = WM_APP + 2,
     M180_GET_CLIP = WM_APP + 3,
+    M180_TAKE_FG_AND_CLIP = WM_APP + 4,
 };
 
 static LRESULT CALLBACK peer180_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     if (m == WM_DESTROY) { PostQuitMessage(0); return 0; }
     if (m == M180_TAKE_FG) return (LRESULT)SetForegroundWindow(h);
+    if (m == M180_TAKE_FG_AND_CLIP) {
+        BOOL ok1 = SetForegroundWindow(h);
+        RECT r = { (LONG)(short)LOWORD(wp), (LONG)(short)HIWORD(wp), (LONG)(short)LOWORD(lp), (LONG)(short)HIWORD(lp) };
+        BOOL ok2 = ClipCursor(&r);
+        return (LRESULT)(ok1 && ok2);
+    }
     if (m == M180_CLIP) {
         RECT r = { (LONG)(short)LOWORD(wp), (LONG)(short)HIWORD(wp), (LONG)(short)LOWORD(lp), (LONG)(short)HIWORD(lp) };
         return (LRESULT)ClipCursor(&r);
@@ -387,6 +394,39 @@ static void test_w19_180(void)
     LRESULT bclip = SendMessageW(winB, M180_GET_CLIP, 0, 0);
     CHECK(((bclip >> 16) & 0xFFFF) == (LRESULT)(screen.left & 0xFFFF) && (bclip & 0xFFFF) == (LRESULT)(screen.right & 0xFFFF),
           "B sees screen after A takes fg back");
+
+    /* 2b. B_takes_it_and_clips (RUN24 HF 3): async XM_U32_FG in A must NOT clobber B's new clip */
+    {
+        RECT rB2 = { 120, 90, 280, 210 };
+        for (int iter = 0; iter < 8; iter++) {
+            CHECK(SetForegroundWindow(g_winA), "B_takes_it_and_clips iter=%d A fg", iter);
+            pump_for(10);
+            CHECK(ClipCursor(&rA), "B_takes_it_and_clips iter=%d A clip", iter);
+            CHECK(SendMessageW(winB, M180_TAKE_FG_AND_CLIP,
+                               MAKELPARAM(rB2.left, rB2.top), MAKELPARAM(rB2.right, rB2.bottom)) != 0,
+                  "B_takes_it_and_clips iter=%d B fg+clip", iter);
+            pump_for(25);
+            GetClipCursor(&got);
+            CHECK(rect_eq(&got, &rB2), "B_takes_it_and_clips iter=%d clip clobbered (got %ld,%ld,%ld,%ld)",
+                  iter, got.left, got.top, got.right, got.bottom);
+        }
+        CHECK(SetForegroundWindow(g_winA), "A regains fg after B_takes_it_and_clips");
+        pump_for(25);
+        GetClipCursor(&got);
+        CHECK(rect_eq(&got, &screen), "clip resets when A takes fg back after B_takes_it_and_clips");
+    }
+
+    /* 2c. Minimizing an INACTIVE top-level window must NOT reset the active window's ClipCursor */
+    {
+        CHECK(ClipCursor(&rA), "ClipCursor before inactive minimize");
+        ShowWindow(winA2, SW_SHOWMINNOACTIVE);
+        pump_for(20);
+        GetClipCursor(&got);
+        CHECK(rect_eq(&got, &rA), "minimizing inactive winA2 wiped active clip (got %ld,%ld,%ld,%ld)",
+              got.left, got.top, got.right, got.bottom);
+        ShowWindow(winA2, SW_RESTORE);
+        pump_for(10);
+    }
 
     /* 3. Capture release order on foreground loss: active window + child window */
     for (int mode = 0; mode < 2; mode++) {
@@ -641,6 +681,11 @@ static LRESULT CALLBACK acx_cwp_hook(int code, WPARAM wp, LPARAM lp)
     }
     return CallNextHookEx(NULL, code, wp, lp);
 }
+static LRESULT CALLBACK acx_cbt_cancel_hook(int code, WPARAM wp, LPARAM lp)
+{
+    if (code == HCBT_CREATEWND) return 1;
+    return CallNextHookEx(NULL, code, wp, lp);
+}
 static INT_PTR CALLBACK acx_dlgproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     (void)h; (void)wp; (void)lp;
@@ -809,6 +854,29 @@ static void test_acx4(void)
         CHECK(g_acx_proc == ctxC, "refcounted ctx mismatch got=%p exp=%p", g_acx_proc, ctxC);
         DestroyWindow(h);
         DeleteFileW(pathC);
+    }
+
+    /* 3b. HCBT_CREATEWND cancel under ActCtx must release win_actctx[idx] ref (no leak) */
+    {
+        WCHAR pathD[MAX_PATH];
+        HANDLE ctxD = make_manifest_ctx(L"D", pathD);
+        CHECK(ctxD != INVALID_HANDLE_VALUE, "CreateActCtxW D");
+        ULONG_PTR ck = 0, cka = 0;
+        CHECK(ActivateActCtx(ctxD, &ck), "activate ctxD");
+        HHOOK cbt = SetWindowsHookExW(WH_CBT, acx_cbt_cancel_hook, NULL, GetCurrentThreadId());
+        CHECK(cbt != NULL, "SetWindowsHookExW WH_CBT");
+        HWND hc = CreateWindowExW(0, L"Acx4TestCls", L"cbt", WS_POPUP, 0, 0, 20, 20, NULL, NULL, wc.hInstance, NULL);
+        CHECK(hc == NULL, "HCBT_CREATEWND should cancel CreateWindowExW");
+        if (cbt) UnhookWindowsHookEx(cbt);
+        DeactivateActCtx(0, ck);
+        /* Move thread act_last cache away from ctxD before releasing */
+        if (ActivateActCtx(ctxA, &cka)) DeactivateActCtx(0, cka);
+        ReleaseActCtx(ctxD);
+        ULONG_PTR ck2 = 0;
+        BOOL resurrected = ActivateActCtx(ctxD, &ck2);
+        if (resurrected) DeactivateActCtx(0, ck2);
+        CHECK(!resurrected, "HCBT_CREATEWND cancel leaked win_actctx ref (ctxD still live)");
+        DeleteFileW(pathD);
     }
 
     /* 4. Activation mismatch when WndProc leaves ctxB active (RUN26 IS 2 / p59_diff_415.txt) */
