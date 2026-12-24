@@ -537,8 +537,8 @@ A complete x64 SEH implementation:
   (an unaligned access with EFLAGS.AC): in 64-bit code the thread's first one is dispatched once with AC in the
   context (STATUS_DATATYPE_MISALIGNMENT, the code assumed), every later one and the runtime's own code just run
   with AC cleared (Windows keeps AC in the program's flags, not done); 32-bit code: none, as on Windows. The
-  32-bit runtime does not intercept `int 0x80`. Not decoded: #DE is always a divide by zero (32-bit Windows tells an overflowing
-  idiv apart), an x87/SSE denormal operand comes as underflow, a bad LOCK prefix as illegal instruction.
+  32-bit runtime does not intercept `int 0x80`. Not decoded: a bad LOCK prefix comes as
+  illegal instruction.
 - A handler's "continue execution" goes through ntdll's `NtContinue` stub (as `KiUserExceptionDispatcher`), so
   a program that rewrote the stub sees it.
 

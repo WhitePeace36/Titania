@@ -2307,11 +2307,12 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
     case SIGILL: rec->ExceptionCode = 0xC000001Du; break;
     case SIGFPE:
         if (g[REG_TRAPNO] == 19) {   /* #XM, SSE: what WOW64 reports, with { 0, MXCSR } */
-            rec->ExceptionCode = si->si_code == FPE_FLTOVF || si->si_code == FPE_FLTUND || si->si_code == FPE_FLTRES
+            DWORD mxcsr; memcpy(&mxcsr, ff->ctx.ExtendedRegisters + 24, 4);   /* FXSAVE image: MXCSR at 24 */
+            /* FPE_FLTUND is Linux' code for a denormal operand too: found before the operation, as an invalid one or a zero divide (inferred) */
+            rec->ExceptionCode = si->si_code == FPE_FLTOVF || (si->si_code == FPE_FLTUND && !(mxcsr & ~(mxcsr >> 7) & 2)) || si->si_code == FPE_FLTRES
                                  ? 0xC00002B4u /* STATUS_FLOAT_MULTIPLE_FAULTS */ : 0xC00002B5u /* STATUS_FLOAT_MULTIPLE_TRAPS */;
             rec->NumberParameters = 2;
             rec->ExceptionInformation[0] = 0;
-            DWORD mxcsr; memcpy(&mxcsr, ff->ctx.ExtendedRegisters + 24, 4);   /* FXSAVE image: MXCSR at 24 */
             rec->ExceptionInformation[1] = mxcsr;
         } else if (g[REG_TRAPNO] == 16) {   /* #MF, x87: the cause is in the status word; the address is the
                                              * faulting x87 instruction, not the fwait that reported it */
