@@ -61,7 +61,7 @@ namespace {
 constexpr uint64_t MS = 1000000, PERIOD = 10000 * MS;
 constexpr uint64_t HITCH_MIN = 10 * MS;   /* a shorter frame is no hitch, however short the usual one (a menu at 1000 fps) */
 constexpr unsigned USUAL = 32, WARM_UP = 16;   /* the usual length: the median of the last USUAL frames, once there are WARM_UP */
-constexpr unsigned LINES = 10;   /* hitch lines per swapchain and period; a longer one than all before it is always written, the rest are counted */
+constexpr unsigned LINES = 10;   /* hitch lines per swapchain and period; one of 100 ms or longer than all before it is always written, the rest are counted */
 constexpr unsigned CHAINS = 16, STEPS = 1000;
 constexpr uint64_t LATE_MIN = 5 * MS, LONG_WAIT = 5 * MS;
 constexpr unsigned THREADS = 512, SLOTS = 1024;
@@ -850,7 +850,7 @@ bool presented(uint64_t key, uint64_t from, uint64_t t, const void *vk)
                 b.here += a.here; b.others += a.others; b.n += a.n;
                 if (a.longest > b.longest) { b.longest = a.longest; b.tid = a.tid; }
             }
-            if (c.hitches <= LINES || len > c.hitch_longest) {
+            if (c.hitches <= LINES || len >= 100 * MS || len > c.hitch_longest) {
                 char causes[900], thread[160], where[48];
                 put_causes(causes, sizeof causes, c.frame, len, c.d3d);
                 thread[0] = 0;

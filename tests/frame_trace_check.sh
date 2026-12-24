@@ -31,6 +31,9 @@ case $mode in
     two) printf '%s\n' "$hitches" | grep -q "log [1-9][0-9][0-9]\.[0-9] ms" || { echo "FAIL: no line for the slow log"; exit 1; }
         printf '%s\n' "$hitches" | grep 'present [2-9][0-9][0-9]\.' && { echo "FAIL: the time of the log lines counts as present too"; exit 1; }
         echo "FRAME TRACE CHECKED"; exit 0 ;;   # (a summary for each swapchain)
+    later) printf '%s\n' "$hitches" | sed -n '11,$p' | grep -v ' frame hitch: [1-9][0-9][0-9]\.[0-9] ms, ' && { echo "FAIL: a line for a short one behind the tenth"; exit 1; }
+        [ "$n" -ge 12 ] || { echo "FAIL: no line for a long one behind the tenth"; exit 1; }
+        echo "FRAME TRACE CHECKED"; exit 0 ;;   # (the summary counts more hitches than there are lines)
     feed) threads=$(printf '%s\n' "$out" | grep '\]   in that frame: thread [0-9]* "[^"]*" waited [0-9]*\.[0-9] ms for a semaphore at test_frame_trace_1440.exe+0x[0-9a-f]*, woken by [0-9]* "FeederThread"')
         cpu='; on the CPU in the last [0-9.]* ms: .*'
         printf '%s\n' "$threads" | grep -q "\"FeederThread\" without a long wait$cpu\"FeederThread\" \([6-9][0-9]\|[1-9][0-9][0-9]\)\.[0-9] ms.*; all threads: $ms, usually $ms per frame" || { echo "FAIL: no line for the thread that computed"; exit 1; }

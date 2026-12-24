@@ -2531,7 +2531,7 @@ static WINAPI LONGLONG tt_TitaniaRegionTest(int op, DWORD arg)
      * blocked gets a TEB (as a GL/Vulkan debug callback's thread does), then makes system calls outside libc (an
      * inline one, ld.so's in a dlopen): 1 if it lived. 41: arg ms of host system calls outside libc (each one
      * repeated by tt_sud_host_entry). 42: the low 32 bits of tt_sud_host_entry's address. 43: the calling thread's
-     * tt_sud_resume slots in use. 44: see below. */
+     * tt_sud_resume slots in use, with arg 1 the low 32 bits of the place of its last caught system call. 44: see below. */
     if (op == 40) {
         pthread_t th; sigset_t all, old; sigfillset(&all);
         pthread_sigmask(SIG_SETMASK, &all, &old);
@@ -2559,6 +2559,7 @@ static WINAPI LONGLONG tt_TitaniaRegionTest(int op, DWORD arg)
         extern char tt_sud_host_entry[];
         return (LONG)((uintptr_t)tt_sud_host_entry & 0xFFFFFFFFu);
     }
+    if (op == 43 && arg) { extern __attribute__((visibility("hidden"))) __thread uintptr_t tt_sud_resume[]; return (LONGLONG)(uint32_t)tt_sud_resume[0]; }
     if (op == 43) { extern long tt_syscall_resume_depth(void); return (LONG)tt_syscall_resume_depth(); }   /* resume slots in use */
     if (op == 44) { extern uintptr_t tt_syscall_host_syscall_pc(void); return (LONG)(uint32_t)(tt_syscall_host_syscall_pc() >> (arg ? 32 : 0)); }   /* the host entry's syscall (arg 0 low, 1 high half) */
     if (op == 45) {   /* stops in the host entry answer "busy" and fault under tt_unwind_guard (arg 1) or not (0): the faults so far */
