@@ -7,6 +7,8 @@
  *  packet   a thread is ended while it associates a wait completion packet with an object that is signalled: the packet can be
  *           cancelled and associated again (IOJ-12; bug: both calls never came back). A thread ended while its post wakes who
  *           waits for the port object: that one wakes up (bug: it slept on).
+ *  alpc     a message for an ALPC port that is associated with a completion port posts a packet with the key (IOJ-13; bug: never)
+ *           Class 1 of NtAlpcSetInformation is not the association (IOJ-15; Win11 26100: own-tests/classified.tsv 21134, 21135).
  *  stop     TITANIA_TEST_IO_PAUSE place 12 (src/iocp.cpp): a thread is ended between handing a packet to a waiting thread and
  *           waking it: that one gets its packet all the same (PORTR-6; bug: it slept on). The same for the last CloseHandle.
  */
@@ -224,6 +226,43 @@ static void test_packet(void)
     CloseHandle(a); CloseHandle(c); CloseHandle(wcp); CloseHandle(target);
 }
 
+/* ---- alpc */
+static LONG (WINAPI *alpc_create)(HANDLE *, OBJECT_ATTRIBUTES *, void *);
+static LONG (WINAPI *alpc_set)(HANDLE, ULONG, void *, ULONG);
+static LONG (WINAPI *alpc_connect)(HANDLE *, UNICODE_STRING *, OBJECT_ATTRIBUTES *, void *, ULONG, PSID, void *, SIZE_T *, void *, void *, LARGE_INTEGER *);
+static LONG (WINAPI *alpc_receive)(HANDLE, ULONG, void *, void *, void *, SIZE_T *, void *, LARGE_INTEGER *);
+static WCHAR port_path[64];
+static DWORD WINAPI connecting(void *p)
+{
+    (void)p;
+    HANDLE h = NULL; UNICODE_STRING n; LARGE_INTEGER t; t.QuadPart = -50000000;
+    n.Buffer = port_path; n.Length = (USHORT)(2 * lstrlenW(port_path)); n.MaximumLength = n.Length + 2;
+    return (DWORD)alpc_connect(&h, &n, NULL, NULL, 0x20000 /* ALPC_MSGFLG_SYNC_REQUEST */, NULL, NULL, NULL, NULL, NULL, &t);
+}
+static void test_alpc(void)
+{
+    HANDLE srv = NULL; UNICODE_STRING n; OBJECT_ATTRIBUTES oa;
+    wsprintfW(port_path, L"\\BaseNamedObjects\\tt_port_end_%lu", GetCurrentProcessId());
+    n.Buffer = port_path; n.Length = (USHORT)(2 * lstrlenW(port_path)); n.MaximumLength = n.Length + 2;
+    InitializeObjectAttributes(&oa, &n, 0, NULL, NULL);
+    LONG st = alpc_create(&srv, &oa, NULL);
+    CHECK(st == 0, "NtAlpcCreatePort: %lx", (unsigned long)st);
+    struct { void *key; HANDLE port; } as = { (void *)40, port };
+    st = alpc_set(srv, 1, &as, sizeof as);
+    CHECK(st == (LONG)0xC0000004, "class 1: %lx", (unsigned long)st);
+    st = alpc_set(srv, 2, &as, sizeof as);
+    CHECK(st == 0, "class 2: %lx", (unsigned long)st);
+    HANDLE c = CreateThread(NULL, 0, connecting, NULL, 0, NULL);
+    DWORD k = 0; ULONG_PTR key = 0; OVERLAPPED *ov;
+    CHECK(GetQueuedCompletionStatus(port, &k, &key, &ov, 2000) && key == 40, "no packet for the message: key %lu, error %lu", (unsigned long)key, GetLastError());
+    ULONG_PTR buf[256]; SIZE_T size = sizeof buf; LARGE_INTEGER none; none.QuadPart = 0;
+    st = alpc_receive(srv, 0, NULL, NULL, buf, &size, NULL, &none);
+    CHECK(st == 0, "the message behind the packet: %lx", (unsigned long)st);
+    CloseHandle(srv);
+    CHECK(WaitForSingleObject(c, SOON + 1000) == WAIT_OBJECT_0, "the client");
+    CloseHandle(c);
+}
+
 /* ---- stop */
 static LONG at_it;
 static DWORD WINAPI closing(void *p) { InterlockedExchange(p, 1); CloseHandle(port); return 0; }
@@ -269,9 +308,14 @@ int main(int argc, char **argv)
     create_wcp = (void *)GetProcAddress(n, "NtCreateWaitCompletionPacket");
     associate = (void *)GetProcAddress(n, "NtAssociateWaitCompletionPacket");
     cancel_wcp = (void *)GetProcAddress(n, "NtCancelWaitCompletionPacket");
+    alpc_create = (void *)GetProcAddress(n, "NtAlpcCreatePort");
+    alpc_set = (void *)GetProcAddress(n, "NtAlpcSetInformation");
+    alpc_connect = (void *)GetProcAddress(n, "NtAlpcConnectPort");
+    alpc_receive = (void *)GetProcAddress(n, "NtAlpcSendWaitReceivePort");
     port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
     if (!strcmp(part, "wait")) { test_terminated(); test_apc(); test_context(); }
     else if (!strcmp(part, "packet")) test_packet();
+    else if (!strcmp(part, "alpc")) test_alpc();
     else if (!strcmp(part, "stop")) test_stop();
     else { printf("which part?\n"); return 2; }
     if (port) CloseHandle(port);

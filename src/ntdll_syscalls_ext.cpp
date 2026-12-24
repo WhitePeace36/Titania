@@ -289,6 +289,16 @@ PortChannel::~PortChannel()
     pthread_mutex_destroy(&mu);
 }
 
+/* The completion port it is associated with hears of each message, or a server that waits there never receives (bug).
+ * shortcut: the key and the message's number; what else Windows puts into the packet is not recorded (question 35 j) */
+void PortChannel::queue(PortMsg &&m)
+{
+    const ULONG mid = m.hdr.MessageId;
+    inbox.push_back(std::move(m));
+    pthread_cond_signal(&cv);
+    if (iocp_obj) tt_iocp_post(iocp_obj, (ULONG_PTR)iocp_key, (void *)(ULONG_PTR)mid, 0, 0);
+}
+
 void port_disconnect_channel(const std::shared_ptr<PortChannel> &ch)
 {
     std::shared_ptr<PortChannel> peer;
@@ -615,8 +625,7 @@ NTSTATUS alpc_connect_common(HANDLE *out, const std::u16string &name, const OA_ 
     pthread_mutex_lock(&srv->mu);
     if (srv->disconnected) { pthread_mutex_unlock(&srv->mu); trace_port_fail(ST_PORT_DISCONNECTED); return ST_PORT_DISCONNECTED; }
     srv->pending_connects[mid] = client_ch;
-    srv->inbox.push_back(std::move(req));
-    pthread_cond_signal(&srv->cv);
+    srv->queue(std::move(req));
     pthread_mutex_unlock(&srv->mu);
 
     pthread_mutex_lock(&client_ch->mu);
@@ -738,8 +747,7 @@ static WINAPI NTSTATUS tt_NtSecureConnectPort(HANDLE *out, const UNICODE_STRING 
     pthread_mutex_lock(&srv->mu);
     if (srv->disconnected) { pthread_mutex_unlock(&srv->mu); trace_lpc_fail(ST_PORT_DISCONNECTED); return ST_PORT_DISCONNECTED; }
     srv->pending_connects[mid] = client_ch;
-    srv->inbox.push_back(std::move(req));
-    pthread_cond_signal(&srv->cv);
+    srv->queue(std::move(req));
     pthread_mutex_unlock(&srv->mu);
 
     /* Wait for server NtAcceptConnectPort + NtCompleteConnectPort */
@@ -926,8 +934,7 @@ static WINAPI NTSTATUS tt_NtRequestWaitReplyPort(HANDLE port_h, PORT_MESSAGE_ *r
     bool gone = target->disconnected;
     if (!gone) {
         target->pending_replies[mid] = ch;
-        target->inbox.push_back(std::move(m));
-        pthread_cond_signal(&target->cv);
+        target->queue(std::move(m));
     }
     pthread_mutex_unlock(&target->mu);
 
@@ -1130,7 +1137,7 @@ void tt_port_thread_exit(tt_thread *t)
             if (!target) target = peer;
         }
         pthread_mutex_lock(&target->mu);
-        if (!target->disconnected) { target->inbox.push_back(std::move(m)); pthread_cond_signal(&target->cv); }
+        if (!target->disconnected) target->queue(std::move(m));
         pthread_mutex_unlock(&target->mu);
     }
 }
@@ -1326,8 +1333,7 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
                 return ST_PORT_DISCONNECTED;
             }
             if (sync_req) req_target->pending_replies[sent_mid] = ch;
-            req_target->inbox.push_back(std::move(m));
-            pthread_cond_signal(&req_target->cv);
+            req_target->queue(std::move(m));
             pthread_mutex_unlock(&req_target->mu);
         }
     }
