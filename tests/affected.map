@@ -10176,6 +10176,10 @@ src/rtl_env.cpp                ^test_short_names_1440\b
 tests/test_short_names_1440.c  ^test_short_names_1440\b
 tests/short_names.sh           ^test_short_names_1440\b
 tests/dir_reads.c              ^test_short_names_1440\b
+src/process_env.cpp            ^test_big_folders_1440\b
+tests/test_big_folders_1440.c  ^test_big_folders_1440\b
+tests/big_folders.sh           ^test_big_folders_1440\b
+tests/folder_during.c          ^test_big_folders_1440\b
 # test_process_start_1440: the start of a process and the host calls below it
 src/process.cpp                ^test_process_start_1440\b
 src/util/host_stat.h           ^test_process_start_1440 late\b
