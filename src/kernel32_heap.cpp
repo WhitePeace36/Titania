@@ -549,6 +549,7 @@ static inline xh_held xh_enter(xheap *h)
     return XH_LOCK;
 }
 static __attribute__((noinline, cold)) void lfh_free_slabs(lfh_slab *dead);
+static unsigned xh_map_pause;   /* ms, TitaniaHeapTest: a mapping, and giving back the end of a big block, takes that long */
 static void *xh_map(size_t size, DWORD type, DWORD prot);
 static __attribute__((noinline, cold)) void xh_keep(xseg *dead);
 static xseg *xh_kept_take(const xheap *h, size_t size);
@@ -825,12 +826,25 @@ static xchunk *xh_link_seg(xheap *h, xseg *s)
     if (s->size < s->reserved && !xh_seg_is_vblk(s, h)) { xseg **at = &h->roomy; while (*at) at = &(*at)->next_roomy; *at = s; s->next_roomy = NULL; }
     return xh_format(h, s, s->hdr_off, s->size - s->hdr_off - XFENCE);
 }
+static xchunk *xh_fit(xheap *h, unsigned b, size_t need, size_t looks);
 /* the heap grows for a chunk of `need` bytes; its lock is let go meanwhile */
 static xchunk *xh_grow(xheap *h, size_t need, bool *fresh, xh_held &held)
 {
+    const unsigned had = h->nsegs;
     xh_leave(h, held);
     xseg *s = xh_map_seg(h, need, fresh);
     held = xh_enter(h);
+    if (h->nsegs != had) {   /* another thread was quicker: is there room now? (bug: 32 threads had a segment of up to 16 MB each) */
+        const unsigned b = xh_bin(need);
+        xchunk *c = need < XFAST_MAX ? h->bins[b] : xh_fit(h, b, need, (size_t)-1);
+        if (int nb; !c && (nb = xh_next_bin(h, b + 1)) >= 0) c = h->bins[nb];
+        if (!c) c = xh_grow_commit(h, need, held);
+        if (c) {
+            if (s) { s->next = h->dead_segs; h->dead_segs = s; }
+            *fresh = false;
+            return c;
+        }
+    }
     return s ? xh_link_seg(h, s) : NULL;
 }
 /* split a free or unsplit chunk `c` of total size `csz` into `need` + free remainder (if >= XMIN); returns final size of `c` */
@@ -977,7 +991,7 @@ static inline xh_tcache *xtc_for(xheap *h) { xh_tcache *t = xtc_p; return t && t
  * a program that frees and allocates them every frame costs up to twice as much, so once as much was allocated again as the lists held
  * they are used again, for twice as much each time, up to XFAST_BYTES_MAX. The cache of a thread that comes here goes, too: 300 chunks
  * in it, freed in any order, keep all segments of the heap (lock held) */
-static const size_t XFAST_BYTES = (size_t)4 << 20, XFAST_BYTES_MAX = (size_t)64 << 20;
+static const size_t XFAST_BYTES = (size_t)4 << 20, XFAST_BYTES_MAX = (size_t)(TT_64 ? 1024 : 256) << 20;   /* (a 32-bit program needs the address space elsewhere) */
 static void xh_take_given(xheap *h);
 static __attribute__((noinline, cold)) void xh_fast_full(xheap *h, size_t sz)
 {
@@ -1225,7 +1239,7 @@ static void xh_release(xheap *h, xchunk *c)
     if (s == &h->seg0) s = NULL;   /* the heap's own segment stays */
     if (s && (h->spare || s->reserved > h->keep || (s->hdr_off && s->hdr_off != XSEG))) {
         h->walk_seg = NULL;
-        xh_not_roomy(h, s);
+        if (s->hdr_off == XSEG) xh_not_roomy(h, s);
         s->prev->next = s->next;
         (s->next ? s->next : &h->seg0)->prev = s->prev;
         unsigned at = xh_segs_upto(h, (uintptr_t)xh_seg_base(s, h));   /* (the one behind it) */
@@ -1442,6 +1456,7 @@ static bool xh_resize_in_place(void *p, size_t n, bool commit)
              * wrongly frees or resizes the block meanwhile finds none here */
             __atomic_store_n(&xh_vblk(c)->magic, (size_t)0, __ATOMIC_RELEASE);
             xh_leave(h, taken);
+            if (__builtin_expect(xh_map_pause, 0)) usleep(xh_map_pause * 1000);
             if (reserved < old_reserved) tt_virtual_free(base + reserved, old_reserved - reserved, MEM_RELEASE);
             if (const size_t end = std::min(old_commit, reserved); end > new_commit) tt_virtual_free(base + new_commit, end - new_commit, MEM_DECOMMIT);
             __atomic_store_n(&xh_vblk(c)->magic, xheap_magic(p), __ATOMIC_RELEASE);
@@ -1997,7 +2012,6 @@ static __attribute__((noinline, cold)) bool xh_kept_drop(unsigned gen)
 /* the program's own allocation finds no room (tt_vm_away_wait): whether kept segments went back to the system */
 bool tt_heap_give_room(void) { return xh_kept_drop(0); }
 /* memory for a heap; when there is no room the reserve goes first */
-static unsigned xh_map_pause;   /* ms, TitaniaHeapTest: a mapping takes that long */
 static void *xh_map(size_t size, DWORD type, DWORD prot)
 {
     DWORD err = 0;
@@ -5022,8 +5036,8 @@ bool tt_global_owned_size(const void *p, size_t *n)
 /* test hook (TITANIA_TEST_HOOKS=1, test_heap_threads_1440.exe). 0: how often calls took a lock on the heap's small blocks
  * since it was made, 1: how often a thread gave up its cache of a private heap for another heap, 2: how often one looked
  * whether the heaps of its caches are still there (both from the first question on), 3: how many
- * larger chunks this thread keeps, 4: how often one had to wait for it (counted up to 64), 5 and 6: from now on memory for a heap takes
- * 200 ms to map, or no longer */
+ * larger chunks this thread keeps, 4: how often one had to wait for it (counted up to 64), 5 and 6: from now on it takes
+ * 200 ms to map memory for a heap or to give back the end of a big block, or no longer */
 static WINAPI LONGLONG tt_TitaniaHeapTest(HANDLE h, int op)
 {
     xheap *x = xheap_lookup(h);

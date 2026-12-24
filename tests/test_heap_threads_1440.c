@@ -851,6 +851,7 @@ static void test_stopped_realloc(void)
     memset(p, 7, 64 << 20);
     GlobalUnlock(g_handle);
     g_running = 0;
+    CHECK(!p_test(GetProcessHeap(), 5), "the hook");   /* the pages take 200 ms: this thread cannot miss it */
     HANDLE t = CreateThread(NULL, 0, realloc_handle, NULL, 0, NULL);
     while (HeapValidate(GetProcessHeap(), 0, p) && (g_running || WaitForSingleObject(t, 0) == WAIT_TIMEOUT)) SwitchToThread();   /* (no block while its pages are given back) */
     CHECK(g_running == 1, "GlobalReAlloc was over before the thread was stopped: nothing is tested");
@@ -858,6 +859,7 @@ static void test_stopped_realloc(void)
     HANDLE u = CreateThread(NULL, 0, use_handle, NULL, 0, NULL);
     CHECK(WaitForSingleObject(u, 1500) == WAIT_OBJECT_0, "GlobalLock waits for a thread that is stopped");
     CHECK(ResumeThread(t) == 1, "ResumeThread");
+    p_test(GetProcessHeap(), 6);
     WaitForSingleObject(t, INFINITE); CloseHandle(t);
     WaitForSingleObject(u, INFINITE); CloseHandle(u);
 }

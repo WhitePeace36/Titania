@@ -6,6 +6,8 @@
  *              space    a big block made much smaller keeps little address space (HEAP-VA-1)
  *              handler  GlobalLock while GlobalReAlloc of the same handle waits in the program's fault handler (T-H)
  *   map        with TITANIA_TEST_HOOKS=1 (memory for a heap takes 200 ms to map): other threads' calls go on (HEAP-GROW-1)
+ *              crowd: 32 threads that need memory at the same moment do not get a segment each (HEAP3-3)
+ *   rounds     100 MB of small blocks freed and allocated in turn stay in the heap, twice as much freed goes back (HEAP3-5)
  *   steps      under tests/step_count.py: what a private heap needs to grow does not depend on its big blocks (WM5-3)
  *   cost SIZE THREADS PAIRS p|h, pair SIZE COUNT p|h (SIZE 0: mixed; under step_count.py), wait: no checks, for measurements
  */
@@ -20,8 +22,8 @@ static int fails;
 enum { MB = 1 << 20, X64 = sizeof(void *) == 8 };
 
 /* ---- back */
-enum { BLOCKS = 200000 };
-static void *block[BLOCKS];
+enum { BLOCKS = X64 ? 200000 : 400000 };
+static void *block[2 * BLOCKS];
 static SIZE_T size_of(int i) { return 16 + (i * 37 % 61) * 16 / (X64 ? 1 : 2); }   /* no two in a row of one size; 16 to 976 bytes (i386: 496) */
 static SIZE_T committed(void)
 {
@@ -65,6 +67,25 @@ static void back(void)
     later = faults() - later;
     printf("frames: %lu page faults in the first four, %lu in the next four\n", first, later);
     CHECK(later < 400, "%lu page faults", later);
+    CHECK(HeapValidate(h, 0, NULL) && HeapDestroy(h), "the heap");
+}
+
+/* ---- rounds: the same with 100 MB every round */
+static void rounds(int n)
+{
+    HANDLE h = HeapCreate(0, 0, 0);
+    SIZE_T before = committed();
+    DWORD f = 0;
+    for (int r = 0; r < n; r++) { if (r == n - 2) f = faults(); take(h, BLOCKS); give(h, BLOCKS, 1); }
+    f = faults() - f;
+    int left = (int)((committed() - before) >> 10);
+    CHECK(f < 400, "%lu page faults in the last two of %d rounds", f, n);
+    take(h, 2 * BLOCKS);
+    int had = (int)((committed() - before) >> 10);
+    give(h, 2 * BLOCKS, 1);
+    int later = (int)((committed() - before) >> 10);
+    printf("rounds: %lu page faults in the last two of %d, %d KB kept after them; %d KB, %d KB left when twice as much is freed\n", f, n, left, had, later);
+    CHECK(later < 26 * 1024, "%d of %d KB stay", later, had);
     CHECK(HeapValidate(h, 0, NULL) && HeapDestroy(h), "the heap");
 }
 
@@ -222,6 +243,70 @@ static void map(void)
     }
 }
 
+/* ---- crowd (with map): 32 threads find no room at the same moment; the heap grows by what they need, not by a segment for each */
+static HANDLE start;
+static HANDLE crowded;
+static DWORD WINAPI one_block(void *a) { WaitForSingleObject(start, INFINITE); *(void **)a = HeapAlloc(crowded, 0, 300000); return 0; }
+enum { THREADS = 32 };
+static void *had_by[THREADS];
+static void all_at_once(void)
+{
+    HANDLE t[THREADS];
+    start = CreateEventA(NULL, TRUE, FALSE, NULL);
+    for (int i = 0; i < THREADS; i++) t[i] = CreateThread(NULL, 0x10000, one_block, &had_by[i], STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    SetEvent(start);
+    for (int i = 0; i < THREADS; i++) { WaitForSingleObject(t[i], INFINITE); CloseHandle(t[i]); }
+    CloseHandle(start);
+}
+static SIZE_T regions(HANDLE h)
+{
+    PROCESS_HEAP_ENTRY e = { 0 };
+    SIZE_T n = 0;
+    while (HeapWalk(h, &e)) if (e.wFlags & PROCESS_HEAP_REGION) n += (SIZE_T)e.Region.dwCommittedSize + e.Region.dwUnCommittedSize;
+    return n;
+}
+static SIZE_T space_used(void)
+{
+    MEMORY_BASIC_INFORMATION m;
+    SIZE_T n = 0;
+    for (BYTE *a = NULL; VirtualQuery(a, &m, sizeof m) && (BYTE *)m.BaseAddress + m.RegionSize > a; a = (BYTE *)m.BaseAddress + m.RegionSize)
+        if (m.State != MEM_FREE && m.Type == MEM_PRIVATE) n += m.RegionSize;
+    return n;
+}
+static void crowd(int own)
+{
+    HANDLE h = crowded = own ? HeapCreate(0, 0, 0) : GetProcessHeap();
+    void **p = had_by;
+    int n = 0;
+    all_at_once();   /* once without measuring: what the system keeps for 32 threads is no memory of the heap */
+    for (int i = 0; i < THREADS; i++) CHECK(HeapFree(h, 0, p[i]), "block %d", i);
+    while (n < (own ? 130 : 1)) block[n++] = HeapAlloc(h, 0, 300000);   /* (own: 39 MB, the next segments have 16) */
+    for (SIZE_T was = regions(h); ; ) {   /* until the last one needed a new segment, which goes again */
+        block[n] = HeapAlloc(h, 0, 300000);
+        if (regions(h) > was) break;
+        n++;
+    }
+    CHECK(HeapFree(h, 0, block[n]), "HeapFree");
+    HeapCompact(h, 0);
+    SIZE_T heap = regions(h), all = space_used();
+    CHECK(!hook(h, 5), "the hook");
+    all_at_once();
+    hook(h, 6);
+    heap = regions(h) - heap; all = space_used() - all;
+    printf("crowd, %s heap: %d KB more in the heap, %d KB in the process\n", own ? "private" : "process", (int)(heap >> 10), (int)((SSIZE_T)all / 1024));
+    /* private: one segment of 16 MB is enough, a second one is allowed; process: 32 blocks, three in each MB. 16 MB may be kept */
+    CHECK(heap >= (own ? 1 : 8) * MB && heap <= (own ? 32 : 13) * MB, "the heap grew by %d KB for 32 blocks of 300000 bytes", (int)(heap >> 10));
+    CHECK((SSIZE_T)all <= (own ? 48 : 29) * MB, "%d KB of address space", (int)(all >> 10));
+    for (int i = 0; i < THREADS; i++) {
+        for (int k = 0; k < i; k++) CHECK(p[k] != p[i], "one block twice");
+        CHECK(p[i] && HeapSize(h, 0, p[i]) == 300000, "block %d", i);
+    }
+    for (int i = 0; i < THREADS; i++) CHECK(HeapFree(h, 0, p[i]), "block %d", i);
+    while (n) CHECK(HeapFree(h, 0, block[--n]), "block %d", n);
+    CHECK(HeapValidate(h, 0, NULL), "the heap");
+    if (own) CHECK(HeapDestroy(h), "HeapDestroy");
+}
+
 /* ---- steps */
 static HANDLE H;
 static int nmore;
@@ -317,7 +402,8 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IONBF, 0);
     const char *part = argc > 1 ? argv[1] : "";
     if (!strcmp(part, "cost") || !strcmp(part, "pair") || !strcmp(part, "wait")) return measure(argc, argv);
-    if (!strcmp(part, "map")) map();
+    if (!strcmp(part, "map")) { map(); if (hook) { crowd(0); crowd(1); } }
+    else if (!strcmp(part, "rounds")) rounds(argc > 2 ? atoi(argv[2]) : 9);
     else if (!strcmp(part, "steps")) growth();
     else { back(); in_place(); space(); handler(); }
     if (!fails) printf("TEST_HEAP_ANSWERS_1440 %s%sOK\n", part, *part ? " " : "");
