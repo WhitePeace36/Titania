@@ -4,6 +4,7 @@
 <dir>/sys: what sysfs says about the pads. The test writes one command into <dir>/cmd; the file is removed once it is done:
   plug NODE KIND [SYSDIR [UNIQ]]   a pad of that kind; SYSDIR below <dir>/sys, UNIQ the content of its "uniq"
   set NODE X                       its X axis
+  event NODE TYPE CODE VALUE       any event of it
   unplug NODE
   read MS                          after MS ms take all reports of the HID pad; their numbers go to <dir>/got
   drop                             the HID pad's connections break
@@ -21,6 +22,9 @@ KINDS = {   # name, id, bus, keys, axes, force feedback
     "gaspad":   ("Test BT Pad", "045e 0b13", 5, range(0x130, 0x13f), "0 1 2 5 9 10", False),
     "receiver": ("Test Receiver Pad", "045e 0719", 3, range(0x130, 0x13f), "0 1 2 3 4 5", False),
     "bluetooth": ("Test Wireless Pad", "054c 09cc", 5, range(0x130, 0x13f), "0 1 2 3 4 5", False),
+    # the kernel's gamepad specification: a D-pad of buttons, HAT1 for the upper triggers
+    "dpad":     ("Test D-Pad", "1209 0d9a", 3, [*range(0x130, 0x13f), *range(0x220, 0x224)], "0 1", False),
+    "dpadhat":  ("Test D-Pad HAT1", "1209 0d9b", 3, [*range(0x130, 0x13f), *range(0x220, 0x224)], "0 1 18 19", False),
 }
 
 def write(path, data):
@@ -45,8 +49,9 @@ class Pad:
         os.rename(f"{d}/new-{node}", self.path)      # under its name only once it listens
     def accept(self):
         c, _ = self.s.accept(); c.setblocking(True); c.sendall(self.hdr); self.conns.append(c)
-    def set(self, x):
-        for c in self.conns: c.sendall(event(3, 0, x))
+    def send(self, t, c, v):
+        for s in self.conns: s.sendall(event(t, c, v))
+    def set(self, x): self.send(3, 0, x)
     def unplug(self):
         for c in self.conns: c.close()
         self.s.close(); os.unlink(self.path)
@@ -87,6 +92,7 @@ while time.time() < end:
     a = a[:-1]
     if a[0] == "plug": pads[a[1]] = Pad(*a[1:])
     elif a[0] == "set": pads[a[1]].set(int(a[2]))
+    elif a[0] == "event": pads[a[1]].send(*map(int, a[2:5]))
     elif a[0] == "unplug": pads.pop(a[1]).unplug()
     elif a[0] == "read" and int(a[1]):               # the test goes on meanwhile
         os.unlink(cmd); time.sleep(int(a[1]) / 1000); read_reports(); continue
