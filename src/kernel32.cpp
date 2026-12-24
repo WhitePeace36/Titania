@@ -27,6 +27,9 @@
 #include "util/time64.h"
 #include "util/walk_module.h"
 #include "util/win_id.h"
+#include "util/leaf.h"
+#include "util/mem_block.h"
+#include "util/page_scan.h"
 #include <sys/stat.h>
 /* ------------------------------------------------------------------ last error */
 
@@ -1194,7 +1197,7 @@ template <typename C> static inline __attribute__((always_inline)) intptr_t lstr
     return p - s;
 }
 static WINAPI __attribute__((noinline)) void rtl_memmove_large_ms(void *d, const void *s, SIZE_T n);
-static inline void rtl_move_small(BYTE *d, const BYTE *s, SIZE_T n);
+#define K32_BLOCK_FN __attribute__((no_stack_protector, no_icf, optimize("no-tree-loop-distribute-patterns")))
 /* n characters of s and a NUL to d; NULL when s (n < 0) or d cannot be used */
 template <typename C> static inline __attribute__((always_inline)) C *lstr_put(C *d, C *at, const C *s, intptr_t n)
 {
@@ -1202,7 +1205,7 @@ template <typename C> static inline __attribute__((always_inline)) C *lstr_put(C
     if (__builtin_expect(n < 0 || !tt_probe_write_range(at, ((size_t)n + 1) * sizeof(C), &st), 0)) { tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */); return NULL; }
     size_t bytes = (size_t)n * sizeof(C);
     if (bytes) {
-        if (__builtin_expect(bytes <= 64, 1)) rtl_move_small((BYTE *)at, (const BYTE *)s, bytes);
+        if (__builtin_expect(bytes <= TT_BLOCK_MAX, 1)) tt_block_move(at, s, bytes);
         else rtl_memmove_large_ms(at, s, bytes);
     }
     at[n] = 0;
@@ -1216,18 +1219,18 @@ template <typename C> static inline __attribute__((always_inline)) C *lstr_cat(C
 }
 static WINAPI TT_K32_NOSP int tt_lstrlenA(LPCSTR s) { intptr_t n = s ? lstr_len(s) : 0; return n < 0 ? 0 : (int)n; }
 static WINAPI TT_K32_NOSP int tt_lstrlenW(LPCWSTR s) { intptr_t n = s ? lstr_len(s) : 0; return n < 0 ? 0 : (int)n; }
-static WINAPI TT_K32_NOSP LPSTR tt_lstrcpyA(LPSTR d, LPCSTR s) { return lstr_put(d, d, s, lstr_len(s)); }
-static WINAPI TT_K32_NOSP LPWSTR tt_lstrcpyW(LPWSTR d, LPCWSTR s) { return lstr_put(d, d, s, lstr_len(s)); }
-static WINAPI TT_K32_NOSP LPSTR tt_lstrcpynA(LPSTR d, LPCSTR s, int n) { return n <= 0 ? d : lstr_put(d, d, s, lstr_len(s, (size_t)n - 1)); }
-static WINAPI TT_K32_NOSP LPWSTR tt_lstrcpynW(LPWSTR d, LPCWSTR s, int n) { return n <= 0 ? d : lstr_put(d, d, s, lstr_len(s, (size_t)n - 1)); }
+static WINAPI TT_K32_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns"))) LPSTR tt_lstrcpyA(LPSTR d, LPCSTR s) { return lstr_put(d, d, s, lstr_len(s)); }
+static WINAPI TT_K32_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns"))) LPWSTR tt_lstrcpyW(LPWSTR d, LPCWSTR s) { return lstr_put(d, d, s, lstr_len(s)); }
+static WINAPI TT_K32_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns"))) LPSTR tt_lstrcpynA(LPSTR d, LPCSTR s, int n) { return n <= 0 ? d : lstr_put(d, d, s, lstr_len(s, (size_t)n - 1)); }
+static WINAPI TT_K32_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns"))) LPWSTR tt_lstrcpynW(LPWSTR d, LPCWSTR s, int n) { return n <= 0 ? d : lstr_put(d, d, s, lstr_len(s, (size_t)n - 1)); }
 static WINAPI __attribute__((noinline)) TT_K32_NOSP intptr_t lstr_len_a_ms(const char *s) { return lstr_len(s); }
-static WINAPI TT_K32_NOSP LPSTR tt_lstrcatA(LPSTR d, LPCSTR s)
+static WINAPI TT_K32_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns"))) LPSTR tt_lstrcatA(LPSTR d, LPCSTR s)
 {
     intptr_t dl = lstr_len_a_ms(d);
     if (__builtin_expect(dl < 0, 0)) { tt_set_last_error(87); return NULL; }
     return lstr_put(d, d + dl, s, lstr_len(s));
 }
-static WINAPI TT_K32_NOSP LPWSTR tt_lstrcatW(LPWSTR d, LPCWSTR s) { return lstr_cat(d, s); }
+static WINAPI TT_K32_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns"))) LPWSTR tt_lstrcatW(LPWSTR d, LPCWSTR s) { return lstr_cat(d, s); }
 
 /* ------------------------------------------------------------------ debugging / console */
 
@@ -1861,97 +1864,40 @@ extern "C" WINAPI USHORT tt_backtrace_from(void *ctxp, ULONG skip, ULONG n, void
     return got;
 }
 extern "C" WINAPI USHORT tt_RtlCaptureStackBackTrace(ULONG skip, ULONG n, void **bt, ULONG *hash);   /* seh_asm.S */
-static WINAPI __attribute__((noinline, cold)) void rtl_memset_large_ms(void *d, int v, SIZE_T n) { memset(d, v, n); }
-static WINAPI __attribute__((noinline, cold)) void rtl_memmove_large_ms(void *d, const void *s, SIZE_T n) { memmove(d, s, n); }
-static inline void rtl_fill_small(BYTE *p, BYTE v, SIZE_T n)
+static WINAPI __attribute__((noinline)) void rtl_memset_large_ms(void *d, int v, SIZE_T n) { memset(d, v, n); }
+static WINAPI __attribute__((noinline)) void rtl_memmove_large_ms(void *d, const void *s, SIZE_T n) { memmove(d, s, n); }
+static WINAPI K32_BLOCK_FN void tt_RtlZeroMemory(void *d, SIZE_T n)
 {
-    if (n >= 8) {
-        uint64_t w = (uint64_t)v * 0x0101010101010101ull;
-        memcpy(p, &w, 8);
-        memcpy(p + n - 8, &w, 8);
-        if (n > 16) {
-            memcpy(p + 8, &w, 8);
-            memcpy(p + n - 16, &w, 8);
-            if (n > 32) {
-                memcpy(p + 16, &w, 8);
-                memcpy(p + 24, &w, 8);
-                memcpy(p + n - 32, &w, 8);
-                memcpy(p + n - 24, &w, 8);
-            }
-        }
-    } else if (n >= 4) {
-        uint32_t w = (uint32_t)v * 0x01010101u;
-        memcpy(p, &w, 4);
-        memcpy(p + n - 4, &w, 4);
-    } else if (n >= 2) {
-        uint16_t w = (uint16_t)((uint16_t)v | ((uint16_t)v << 8));
-        memcpy(p, &w, 2);
-        memcpy(p + n - 2, &w, 2);
-    } else {
-        *p = v;
-    }
+    if (__builtin_expect(!d || !n, 0)) return;
+    if (__builtin_expect(n > TT_BLOCK_MAX, 0)) { rtl_memset_large_ms(d, 0, n); return; }
+    tt_block_fill(d, 0, n);
 }
-static inline void rtl_move_small(BYTE *d, const BYTE *s, SIZE_T n)
+static WINAPI K32_BLOCK_FN void tt_RtlFillMemory(void *d, SIZE_T n, BYTE v)
 {
-    if (n >= 8) {
-        if (n <= 16) {
-            uint64_t a, b;
-            memcpy(&a, s, 8); memcpy(&b, s + n - 8, 8);
-            memcpy(d, &a, 8); memcpy(d + n - 8, &b, 8);
-        } else if (n <= 32) {
-            uint64_t a, b, c, e;
-            memcpy(&a, s, 8); memcpy(&b, s + 8, 8);
-            memcpy(&c, s + n - 16, 8); memcpy(&e, s + n - 8, 8);
-            memcpy(d, &a, 8); memcpy(d + 8, &b, 8);
-            memcpy(d + n - 16, &c, 8); memcpy(d + n - 8, &e, 8);
-        } else {
-            uint64_t a0, a1, a2, a3, b0, b1, b2, b3;
-            memcpy(&a0, s, 8); memcpy(&a1, s + 8, 8);
-            memcpy(&a2, s + 16, 8); memcpy(&a3, s + 24, 8);
-            memcpy(&b0, s + n - 32, 8); memcpy(&b1, s + n - 24, 8);
-            memcpy(&b2, s + n - 16, 8); memcpy(&b3, s + n - 8, 8);
-            memcpy(d, &a0, 8); memcpy(d + 8, &a1, 8);
-            memcpy(d + 16, &a2, 8); memcpy(d + 24, &a3, 8);
-            memcpy(d + n - 32, &b0, 8); memcpy(d + n - 24, &b1, 8);
-            memcpy(d + n - 16, &b2, 8); memcpy(d + n - 8, &b3, 8);
-        }
-    } else if (n >= 4) {
-        uint32_t a, b;
-        memcpy(&a, s, 4); memcpy(&b, s + n - 4, 4);
-        memcpy(d, &a, 4); memcpy(d + n - 4, &b, 4);
-    } else if (n >= 2) {
-        uint16_t a, b;
-        memcpy(&a, s, 2); memcpy(&b, s + n - 2, 2);
-        memcpy(d, &a, 2); memcpy(d + n - 2, &b, 2);
-    } else {
-        *d = *s;
-    }
+    if (__builtin_expect(!d || !n, 0)) return;
+    if (__builtin_expect(n > TT_BLOCK_MAX, 0)) { rtl_memset_large_ms(d, v, n); return; }
+    tt_block_fill(d, v, n);
 }
-static WINAPI TT_K32_NOSP void tt_RtlZeroMemory(void *d, SIZE_T n)
+static WINAPI K32_BLOCK_FN void tt_RtlMoveMemory(void *d, const void *s, SIZE_T n)
 {
-    if (!d || !n) return;
-    if (__builtin_expect(n <= 64, 1)) { rtl_fill_small((BYTE *)d, 0, n); return; }
-    rtl_memset_large_ms(d, 0, n);
+    if (__builtin_expect(!d || !s || !n, 0)) return;
+    if (__builtin_expect(n > TT_BLOCK_MAX, 0)) { rtl_memmove_large_ms(d, s, n); return; }
+    tt_block_move(d, s, n);
 }
-static WINAPI TT_K32_NOSP void tt_RtlFillMemory(void *d, SIZE_T n, BYTE v)
+static WINAPI K32_BLOCK_FN void tt_RtlCopyMemory(void *d, const void *s, SIZE_T n)
 {
-    if (!d || !n) return;
-    if (__builtin_expect(n <= 64, 1)) { rtl_fill_small((BYTE *)d, v, n); return; }
-    rtl_memset_large_ms(d, v, n);
+    if (__builtin_expect(!d || !s || !n, 0)) return;
+    if (__builtin_expect(n > TT_BLOCK_MAX, 0)) { rtl_memmove_large_ms(d, s, n); return; }
+    tt_block_move(d, s, n);
 }
-static WINAPI TT_K32_NOSP void tt_RtlMoveMemory(void *d, const void *s, SIZE_T n)
+static WINAPI TT_SCAN_FN SIZE_T tt_RtlCompareMemory(const void *a, const void *b, SIZE_T n)
 {
-    if (!d || !s || !n) return;
-    if (__builtin_expect(n <= 64, 1)) { rtl_move_small((BYTE *)d, (const BYTE *)s, n); return; }
-    rtl_memmove_large_ms(d, s, n);
+    TT_LEAF();
+    if (__builtin_expect(!n, 0)) return 0;
+    const uint8_t *x = (const uint8_t *)a, *y = (const uint8_t *)b;
+    if (x[0] != y[0]) return 0;
+    return tt_mismatch(x, y, n, [](__m128i u, __m128i v) TT_SCAN_FN { return _mm_cmpeq_epi8(u, v); });
 }
-static WINAPI TT_K32_NOSP void tt_RtlCopyMemory(void *d, const void *s, SIZE_T n)
-{
-    if (!d || !s || !n) return;
-    if (__builtin_expect(n <= 64, 1)) { rtl_move_small((BYTE *)d, (const BYTE *)s, n); return; }
-    rtl_memmove_large_ms(d, s, n);
-}
-static WINAPI SIZE_T tt_RtlCompareMemory(const void *a, const void *b, SIZE_T n) { SIZE_T i = 0; while (i < n && ((const BYTE *)a)[i] == ((const BYTE *)b)[i]) i++; return i; }
 /* a string over 0x7FFE characters is cut to Length 0xFFFC / MaximumLength 0xFFFE (Win11 26100; RtlInitUnicodeStringEx
  * fails with STATUS_NAME_TOO_LONG instead). */
 static WINAPI TT_K32_NOSP void tt_RtlInitUnicodeString(UNICODE_STRING *u, LPCWSTR s)
