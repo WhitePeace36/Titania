@@ -100,6 +100,16 @@ static ULONG count5(DWORD pid, ULONG *sum)
     return r;
 }
 
+/* the rows of a process in both lists */
+static BOOL rows(const LIST64 *l, const LIST16 *s, DWORD pid, ULONG count)
+{
+    ULONG a = 0, b = 0;
+    for (ULONG_PTR i = 0; i < l->Count; i++) a += l->e[i].Pid == pid;
+    for (ULONG i = 0; i < s->Count; i++) b += s->e[i].Pid == pid;
+    if (a != count || b != count) printf("process %lu: %lu rows in class 64, %lu in class 16, not %lu\n", pid, a, b, count);
+    return a == count && b == count;
+}
+
 /* ------------------------------------------------------------------ the other process */
 static DWORD WINAPI storm(void *arg)   /* its table grows and shrinks */
 {
@@ -214,22 +224,30 @@ static void test_rows(const PROCESS_INFORMATION *pi)
     for (int i = 0; i < KINDS; i++) for (int j = 0; j < i; j++) CHECK((sh->type[i] == sh->type[j]) == (i == EV_SYNC && j == EV));
 
     /* the lists hold the handles of every process: when another one opened or closed some meanwhile, by its own count (class 5), all of
-     * them are taken again (bug, HTR3-3: red by chance; a list that differs while nobody did stays an error) */
-    ULONG ret16, before, after, need[4]; NTSTATUS_ got[4]; LIST64 *l; LIST16 *s;
+     * them are taken again (bug, HTR3-3: red by chance; a list that differs while nobody did stays an error). Never for this process and its
+     * child: they open and close nothing here, every round has to say so (RER-1) */
+    const DWORD me = GetCurrentProcessId();
+    ULONG ret16, before, after, need[4], x; NTSTATUS_ got[4]; LIST64 *l; LIST16 *s;
+    const ULONG mine = count5(me, &x), its = count5(pid, &x);
     for (int tries = 0;; tries++) {
         count5(0, &before);
         l = list(64, &ret);
         CHECK(GetProcessHandleCount(pi->hProcess, &open));
         open5 = count5(pid, &sum);
         s = list(16, &ret16);
-        void *b = malloc(ret);
         memset(need, 0, sizeof need);
-        got[0] = pQSI(64, b, ret - 1, &need[0]);
-        got[1] = pQSI(64, b, ret, &need[1]);
-        got[2] = pQSI(16, b, ret16 - 1, &need[2]);
-        got[3] = pQSI(16, b, 0, &need[3]);
-        free(b);
-        count5(0, &after);
+        memset(got, 0xFF, sizeof got);
+        if (l && s) {
+            void *b = malloc(ret);
+            got[0] = pQSI(64, b, ret - 1, &need[0]);
+            got[1] = pQSI(64, b, ret, &need[1]);
+            got[2] = pQSI(16, b, ret16 - 1, &need[2]);
+            got[3] = pQSI(16, b, 0, &need[3]);
+            free(b);
+        }
+        CHECK(l && s && rows(l, s, me, mine) && rows(l, s, pid, its));
+        CHECK(open == its && open5 == its && count5(pid, &x) == its);
+        CHECK(count5(me, &after) == mine);
         if (before == after || tries == 100) break;
         free(l); free(s);
     }

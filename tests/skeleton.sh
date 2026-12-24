@@ -226,6 +226,16 @@ snap "$P" >"$T/s4.txt"
 TITANIA_PREFIX=$P "$R" "$EXE" kept >"$T/o5.txt" 2>&1 || { cat "$T/o5.txt"; fail "after the upgrade: kept"; }
 snap "$P" >"$T/s5.txt"
 cmp -s "$T/s4.txt" "$T/s5.txt" || { diff "$T/s4.txt" "$T/s5.txt" | head -20; fail "the start after the upgrade changed the prefix"; }
+# without service hosts, an upgrade and another locale in one start: the next one leaves even the time of registry.gen alone
+P=$T/quiet
+env TITANIA_TEST_HOOKS=1 TITANIA_TEST_SKELETON_VERSION=0123456789abcdef TITANIA_PREFIX=$P "$R" "$EXE" >"$T/o6.txt" 2>&1 || { cat "$T/o6.txt"; fail "quiet: older list"; }
+"$R" --check-prefix "$P" | grep -q 'files: not yet brought up to date.*registry: not yet brought up to date' || fail "quiet: the stamps of the older list"
+for i in 6 7; do
+    env TITANIA_LOCALE=de-DE TZ=Europe/Berlin TITANIA_PREFIX=$P "$R" "$EXE" locale de-DE 1252 850 10000 "W. Europe Standard Time" >"$T/o$i.txt" 2>&1 || { cat "$T/o$i.txt"; fail "quiet: upgrade and locale, start $i"; }
+    snapq >"$T/s$i.txt"
+done
+"$R" --check-prefix "$P" | grep -q '^files: up to date; registry: up to date' || fail "quiet: the stamps after the upgrade"
+cmp -s "$T/s6.txt" "$T/s7.txt" || { diff "$T/s6.txt" "$T/s7.txt" | head -20; fail "quiet: the start after the upgrade and the new locale changed the prefix"; }
 
 [ $fails = 0 ] && echo "SKELETON SH OK"
 exit $fails

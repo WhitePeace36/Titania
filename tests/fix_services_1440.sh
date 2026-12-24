@@ -32,10 +32,11 @@ catch() {
     was=$(cat "$P/services/$1.pid" 2>/dev/null)
     ( i=0; until n=$(cat "$P/services/$1.pid" 2>/dev/null) && [ -n "$n" ] && [ "$n" != "$was" ]; do [ $i -gt 4000 ] && exit; sleep 0.005; i=$((i+1)); done
       n=${n%% *}
-      while kill -STOP "$n"; do
+      i=0; while kill -STOP "$n"; do
           until stopped "$n"; do sleep 0.001; done
           if no_locks; then echo caught >> "$D/caught.log"; break; fi
           kill -CONT "$n"; sleep 0.02
+          i=$((i+1)); [ $i -lt 500 ] || { echo "FAIL: $1 keeps a lock of the prefix"; exit; }
       done
       i=0; until [ -e "$D/go.log" ] || [ $i -gt 400 ]; do sleep 0.05; i=$((i+1)); done
       kill -CONT "$n" ) &

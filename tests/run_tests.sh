@@ -20,7 +20,8 @@
 #                                    made for it (.github/ci/run-check.sh)
 # started with & by a non-interactive shell: SIGINT and SIGQUIT are ignored, for every test too. No shell can undo that, env can. (Windows
 # delivers Ctrl+Break to such a program all the same, Titania does not yet: row CTRL-BG-1)
-[ -n "$TT_SIGNALS" ] || [ $(( 0x$(sed -n 's/^SigIgn:[[:space:]]*//p' /proc/$$/status) & 2 )) = 0 ] || TT_SIGNALS=1 exec env --default-signal=INT,QUIT sh "$0" "$@"
+[ -n "$TT_SIGNALS" ] || [ $(( 0x$(sed -n 's/^SigIgn:[[:space:]]*//p' /proc/$$/status) & 2 )) = 0 ] ||
+    { env --default-signal=INT,QUIT true 2>/dev/null && TT_SIGNALS=1 exec env --default-signal=INT,QUIT sh "$0" "$@"; }
 unset TT_SIGNALS
 cd "$(dirname "$0")/.." || exit 1
 usage() { sed -n 's/^#  //p; /^cd /q' tests/run_tests.sh; }
