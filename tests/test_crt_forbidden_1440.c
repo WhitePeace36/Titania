@@ -4,8 +4,10 @@
  *
  * answers: every call with a handler set in ucrtbase.dll: result, errno, handler calls and the buffer. "m" is msvcrt.dll,
  *          which has no handler of its own and never calls ucrtbase.dll's.
- * bare N:  without a handler, one child for each call: ucrtbase.dll ends the program with C0000409. A quarter of the rows each.
+ * bare N:  without a handler, one child for each call: ucrtbase.dll ends the program with C0000409. An eighth of the rows each.
  * small:   the other answers, and msvcrt.dll, which goes on without a handler.
+ *
+ * Not here: the 66 recorded rows of the printf family (bugs.tsv CRT3-2). More calls: test_crt_refused_1440.
  *
  * The table: win-26100-q1440 run21/p38_sweep324_win26100_{x64,x86}.tsv (q1440.p3.*), the last column (ends) run22/p41_sweep324
  * (q1440.bare.ucrtbase.*). A '*' ends what both architectures agree on.
@@ -464,20 +466,20 @@ static const struct { const char *row, *m, *u; int ends; } table[] = {
     { "__wcserror_s short", "0 e-1 h0 \"Unknown$\"", "0 e-1 h0 \"Unknown$\"", 0 },
     { "__wcserror_s size0", "22 e22 h0 \"\"", "22 e22 h1 \"\"", 1 },
     { "__wcserror_s NULL", "22 e22 h0 \"\"", "22 e22 h1 \"\"", 1 },
-    { "getenv_s path", "0 e-1 h0 \"C:\\Windows$\" 2:*", "0 e-1 h0 \"C:\\Windows$\" 2:*", 0 },
-    { "getenv_s short", "34 e-1 h0 \"$\" 2:*", "34 e-1 h0 \"$\" 2:*", 0 },
-    { "getenv_s none", "0 e-1 h0 \"$\" 2:*", "0 e-1 h0 \"$\" 2:*", 0 },
+    { "getenv_s path", "0 e-1 h0 \"C:\\Windows$\" 2:<b>$$$*", "0 e-1 h0 \"C:\\Windows$\" 2:<b>$$$*", 0 },
+    { "getenv_s short", "34 e-1 h0 \"$\" 2:<b>$$$*", "34 e-1 h0 \"$\" 2:<b>$$$*", 0 },
+    { "getenv_s none", "0 e-1 h0 \"$\" 2:$$$$*", "0 e-1 h0 \"$\" 2:$$$$*", 0 },
     { "getenv_s NULLlen", "22 e22 h0 \"\"", "22 e22 h1 \"\"", 1 },
-    { "getenv_s NULLname", "0 e-1 h0 \"$\" 2:*", "0 e-1 h0 \"$\" 2:*", 0 },
-    { "getenv_s 0,0", "0 e-1 h0 \"\" 2:*", "0 e-1 h0 \"\" 2:*", 0 },
-    { "getenv_s NULL,5", "22 e22 h0 \"\" 2:*", "22 e22 h1 \"\" 2:*", 1 },
-    { "_wgetenv_s path", "0 e-1 h0 \"C:\\Windows$\" 2:*", "0 e-1 h0 \"C:\\Windows$\" 2:*", 0 },
-    { "_wgetenv_s short", "34 e-1 h0 \"$\" 2:*", "34 e-1 h0 \"$\" 2:*", 0 },
-    { "_wgetenv_s none", "0 e-1 h0 \"$\" 2:*", "0 e-1 h0 \"$\" 2:*", 0 },
+    { "getenv_s NULLname", "0 e-1 h0 \"$\" 2:$$$$*", "0 e-1 h0 \"$\" 2:$$$$*", 0 },
+    { "getenv_s 0,0", "0 e-1 h0 \"\" 2:<b>$$$*", "0 e-1 h0 \"\" 2:<b>$$$*", 0 },
+    { "getenv_s NULL,5", "22 e22 h0 \"\" 2:$$$$*", "22 e22 h1 \"\" 2:$$$$*", 1 },
+    { "_wgetenv_s path", "0 e-1 h0 \"C:\\Windows$\" 2:<b>$*", "0 e-1 h0 \"C:\\Windows$\" 2:<b>$*", 0 },
+    { "_wgetenv_s short", "34 e-1 h0 \"$\" 2:<b>$*", "34 e-1 h0 \"$\" 2:<b>$*", 0 },
+    { "_wgetenv_s none", "0 e-1 h0 \"$\" 2:$$*", "0 e-1 h0 \"$\" 2:$$*", 0 },
     { "_wgetenv_s NULLlen", "22 e22 h0 \"\"", "22 e22 h1 \"\"", 1 },
-    { "_wgetenv_s NULLname", "0 e-1 h0 \"$\" 2:*", "0 e-1 h0 \"$\" 2:*", 0 },
-    { "_wgetenv_s 0,0", "0 e-1 h0 \"\" 2:*", "0 e-1 h0 \"\" 2:*", 0 },
-    { "_wgetenv_s NULL,5", "22 e22 h0 \"\" 2:*", "22 e22 h1 \"\" 2:*", 1 },
+    { "_wgetenv_s NULLname", "0 e-1 h0 \"$\" 2:$$*", "0 e-1 h0 \"$\" 2:$$*", 0 },
+    { "_wgetenv_s 0,0", "0 e-1 h0 \"\" 2:<b>$*", "0 e-1 h0 \"\" 2:<b>$*", 0 },
+    { "_wgetenv_s NULL,5", "22 e22 h0 \"\" 2:$$*", "22 e22 h1 \"\" 2:$$*", 1 },
     { "_putenv_s ok", "0 e-1 h0 \"\"", "0 e-1 h0 \"\"", 0 },
     { "_putenv_s NULLv", "22 e22 h0 \"\"", "22 e22 h1 \"\"", 1 },
     { "_putenv_s NULLn", "22 e22 h0 \"\"", "22 e22 h1 \"\"", 1 },
@@ -500,21 +502,21 @@ static const struct { const char *row, *m, *u; int ends; } table[] = {
     { "_wputenv =x", "-1 e22 h0 \"\"", "-1 e22 h0 \"\"", 0 },
     { "_wputenv empty", "-1 e22 h0 \"\"", "-1 e22 h0 \"\"", 0 },
     { "_wputenv rm", "0 e-1 h0 \"\"", "0 e-1 h0 \"\"", 0 },
-    { "mbstowcs_s fit", "0 e-1 h0 \"a$b$c$$$\" 2:*", "0 e-1 h0 \"a$b$c$$$\" 2:*", 0 },
-    { "mbstowcs_s short", "34 e34 h0 \"$$b$c$\" 2:*", "34 e34 h1 \"$$b$c$\" 2:*", 1 },
-    { "mbstowcs_s trunc", "80 e-1 h0 \"a$b$$$\" 2:*", "80 e-1 h0 \"a$b$$$\" 2:*", 0 },
-    { "mbstowcs_s n1", "0 e-1 h0 \"a$$$\" 2:*", "0 e-1 h0 \"a$$$\" 2:*", 0 },
-    { "mbstowcs_s len", "0 e-1 h0 \"\" 2:*", "0 e-1 h0 \"\" 2:*", 0 },
+    { "mbstowcs_s fit", "0 e-1 h0 \"a$b$c$$$\" 2:<4>$$$*", "0 e-1 h0 \"a$b$c$$$\" 2:<4>$$$*", 0 },
+    { "mbstowcs_s short", "34 e34 h0 \"$$b$c$\" 2:$$$$*", "34 e34 h1 \"$$b$c$\" 2:$$$$*", 1 },
+    { "mbstowcs_s trunc", "80 e-1 h0 \"a$b$$$\" 2:<3>$$$*", "80 e-1 h0 \"a$b$$$\" 2:<3>$$$*", 0 },
+    { "mbstowcs_s n1", "0 e-1 h0 \"a$$$\" 2:<2>$$$*", "0 e-1 h0 \"a$$$\" 2:<2>$$$*", 0 },
+    { "mbstowcs_s len", "0 e-1 h0 \"\" 2:<4>$$$*", "0 e-1 h0 \"\" 2:<4>$$$*", 0 },
     { "mbstowcs_s NULL,3", "22 e22 h0 \"\"", "22 e22 h1 \"\"", 1 },
-    { "mbstowcs_s sNULL", "22 e22 h0 \"$$\" 2:*", "22 e22 h1 \"$$\" 2:*", 1 },
-    { "wcstombs_s fit", "0 e-1 h0 \"abc$\" 2:*", "0 e-1 h0 \"abc$\" 2:*", 0 },
-    { "wcstombs_s short", "34 e34 h0 \"$bc\" 2:*", "34 e34 h1 \"$bc\" 2:*", 1 },
-    { "wcstombs_s trunc", "80 e-1 h0 \"ab$\" 2:*", "80 e-1 h0 \"ab$\" 2:*", 0 },
-    { "wcstombs_s n1", "0 e-1 h0 \"a$\" 2:*", "0 e-1 h0 \"a$\" 2:*", 0 },
-    { "wcstombs_s len", "0 e-1 h0 \"\" 2:*", "0 e-1 h0 \"\" 2:*", 0 },
-    { "wcstombs_s bad", "42 e42 h0 \"$\" 2:*", "42 e42 h0 \"$\" 2:*", 0 },
-    { "wcstombs_s badlen", "0 e-1 h0 \"\" 2:*", "42 e42 h0 \"\" 2:*", 0 },
-    { "wcstombs_s sNULL", "22 e22 h0 \"$\" 2:*", "22 e22 h1 \"$\" 2:*", 1 },
+    { "mbstowcs_s sNULL", "22 e22 h0 \"$$\" 2:$$$$*", "22 e22 h1 \"$$\" 2:$$$$*", 1 },
+    { "wcstombs_s fit", "0 e-1 h0 \"abc$\" 2:<4>$$$*", "0 e-1 h0 \"abc$\" 2:<4>$$$*", 0 },
+    { "wcstombs_s short", "34 e34 h0 \"$bc\" 2:$$$$*", "34 e34 h1 \"$bc\" 2:$$$$*", 1 },
+    { "wcstombs_s trunc", "80 e-1 h0 \"ab$\" 2:<3>$$$*", "80 e-1 h0 \"ab$\" 2:<3>$$$*", 0 },
+    { "wcstombs_s n1", "0 e-1 h0 \"a$\" 2:<2>$$$*", "0 e-1 h0 \"a$\" 2:<2>$$$*", 0 },
+    { "wcstombs_s len", "0 e-1 h0 \"\" 2:<4>$$$*", "0 e-1 h0 \"\" 2:<4>$$$*", 0 },
+    { "wcstombs_s bad", "42 e42 h0 \"$\" 2:$$$$*", "42 e42 h0 \"$\" 2:$$$$*", 0 },
+    { "wcstombs_s badlen", "0 e-1 h0 \"\" 2:<3>$$$*", "42 e42 h0 \"\" 2:$$$$*", 0 },
+    { "wcstombs_s sNULL", "22 e22 h0 \"$\" 2:$$$$*", "22 e22 h1 \"$\" 2:$$$$*", 1 },
     { "wcstombs bad", "-1 e42 h0 \"a\"", "-1 e42 h0 \"a\"", 0 },
     { "wcstombs NULLs", "-1 e22 h0 \"\"", "-1 e22 h1 \"\"", 1 },
     { "mbstowcs NULLs", "-1 e22 h0 \"$$\"", "-1 e22 h1 \"$$\"", 1 },
@@ -526,11 +528,11 @@ static const struct { const char *row, *m, *u; int ends; } table[] = {
     { "strtok_s ok", "0 e-1 h0 \"a$b$\" 2:*", "0 e-1 h0 \"a$b$\" 2:*", 0 },
     { "strtok_s ctxNULL", "0 e22 h0 \"\"", "0 e22 h1 \"\"", 1 },
     { "strtok_s delNULL", "0 e22 h0 \"\"", "0 e22 h1 \"\"", 1 },
-    { "strtok_s sNULLctx0", "0 e22 h0 \"\" 2:*", "0 e22 h1 \"\" 2:*", 1 },
+    { "strtok_s sNULLctx0", "0 e22 h0 \"\" 2:$$$$*", "0 e22 h1 \"\" 2:$$$$*", 1 },
     { "wcstok_s ok", "0 e-1 h0 \"a$b$\" 2:*", "0 e-1 h0 \"a$b$\" 2:*", 0 },
     { "wcstok_s ctxNULL", "0 e22 h0 \"\"", "0 e22 h1 \"\"", 1 },
     { "wcstok_s delNULL", "0 e22 h0 \"\"", "0 e22 h1 \"\"", 1 },
-    { "wcstok_s sNULLctx0", "0 e22 h0 \"\" 2:*", "0 e22 h1 \"\" 2:*", 1 },
+    { "wcstok_s sNULLctx0", "0 e22 h0 \"\" 2:$$*", "0 e22 h1 \"\" 2:$$*", 1 },
     { "_mktemp_s ok", "0 e-1 h0 *", "0 e-1 h0 *", 0 },
     { "_mktemp_s short", "22 e22 h0 \"$XXXXXX$\"", "22 e22 h1 \"$XXXXXX$\"", 1 },
     { "_mktemp_s noX", "22 e22 h0 \"$bcdefg$\"", "22 e22 h1 \"$bcdefg$\"", 1 },
@@ -539,19 +541,19 @@ static const struct { const char *row, *m, *u; int ends; } table[] = {
     { "_wmktemp_s noX", "22 e22 h0 \"$bcdefg$\"", "22 e22 h1 \"$bcdefg$\"", 1 },
     { "_mktemp noX", "0 e22 h0 \"abcdefg$\"", "0 e22 h1 \"$bcdefg$\"", 1 },
     { "_mktemp shortX", "0 e22 h0 \"aXXX$\"", "0 e22 h1 \"$XXX$\"", 1 },
-    { "fopen_s none", "2 e2 h0 \"\" 2:*", "2 e2 h0 \"\" 2:*", 0 },
-    { "fopen_s badmode", "22 e22 h0 \"\" 2:*", "22 e22 h1 \"\" 2:*", 1 },
-    { "fopen_s NULLm", "22 e22 h0 \"\" 2:*", "22 e22 h1 \"\" 2:*", 1 },
-    { "fopen_s NULLf", "22 e22 h0 \"\" 2:*", "22 e22 h1 \"\" 2:*", 1 },
-    { "fopen_s empty", "22 e22 h0 \"\" 2:*", "22 e22 h0 \"\" 2:*", 0 },
-    { "fopen_s emptym", "22 e22 h0 \"\" 2:*", "22 e22 h1 \"\" 2:*", 1 },
+    { "fopen_s none", "2 e2 h0 \"\" 2:$$$$*", "2 e2 h0 \"\" 2:$$$$*", 0 },
+    { "fopen_s badmode", "22 e22 h0 \"\" 2:$$$$*", "22 e22 h1 \"\" 2:$$$$*", 1 },
+    { "fopen_s NULLm", "22 e22 h0 \"\" 2:$$$$*", "22 e22 h1 \"\" 2:$$$$*", 1 },
+    { "fopen_s NULLf", "22 e22 h0 \"\" 2:$$$$*", "22 e22 h1 \"\" 2:$$$$*", 1 },
+    { "fopen_s empty", "22 e22 h0 \"\" 2:$$$$*", "22 e22 h0 \"\" 2:$$$$*", 0 },
+    { "fopen_s emptym", "22 e22 h0 \"\" 2:$$$$*", "22 e22 h1 \"\" 2:$$$$*", 1 },
     { "fopen_s NULLp", "22 e22 h0 \"\"", "22 e22 h1 \"\"", 1 },
-    { "_wfopen_s none", "2 e2 h0 \"\" 2:*", "2 e2 h0 \"\" 2:*", 0 },
-    { "_wfopen_s badmode", "22 e22 h0 \"\" 2:*", "22 e22 h1 \"\" 2:*", 1 },
-    { "_wfopen_s NULLm", "22 e22 h0 \"\" 2:*", "22 e22 h1 \"\" 2:*", 1 },
-    { "_wfopen_s NULLf", "22 e22 h0 \"\" 2:*", "22 e22 h1 \"\" 2:*", 1 },
-    { "_wfopen_s empty", "22 e22 h0 \"\" 2:*", "22 e22 h0 \"\" 2:*", 0 },
-    { "_wfopen_s emptym", "22 e22 h0 \"\" 2:*", "22 e22 h1 \"\" 2:*", 1 },
+    { "_wfopen_s none", "2 e2 h0 \"\" 2:$$*", "2 e2 h0 \"\" 2:$$*", 0 },
+    { "_wfopen_s badmode", "22 e22 h0 \"\" 2:$$*", "22 e22 h1 \"\" 2:$$*", 1 },
+    { "_wfopen_s NULLm", "22 e22 h0 \"\" 2:$$*", "22 e22 h1 \"\" 2:$$*", 1 },
+    { "_wfopen_s NULLf", "22 e22 h0 \"\" 2:$$*", "22 e22 h1 \"\" 2:$$*", 1 },
+    { "_wfopen_s empty", "22 e22 h0 \"\" 2:$$*", "22 e22 h0 \"\" 2:$$*", 0 },
+    { "_wfopen_s emptym", "22 e22 h0 \"\" 2:$$*", "22 e22 h1 \"\" 2:$$*", 1 },
     { "_wfopen_s NULLp", "22 e22 h0 \"\"", "22 e22 h1 \"\"", 1 },
     { "fopen none", "0 e2 h0 \"\"", "0 e2 h0 \"\"", 0 },
     { "fopen badmode", "0 e22 h0 \"\"", "0 e22 h1 \"\"", 1 },
@@ -724,10 +726,11 @@ static const struct { const char *row, *m, *u; int ends; } table[] = {
     { "_searchenv_s none", "2 e2 h0 \"$\"", "2 e2 h0 \"$\"", 0 },
     { "_searchenv_s NULL", "22 e22 h0 \"$\"", "22 e22 h1 \"$\"", 1 },
     { "_searchenv_s short", "34 e34 h0 \"$\"", "34 e34 h0 \"$\"", 0 },
-    { "_get_tzname short", "-", "34 e-1 h0 \"$\" 2:*", 0 },
+    { "_get_tzname short", "-", "34 e-1 h0 \"$\" 2:<4>$$$*", 0 },
     { "_get_tzname idx", "-", "22 e22 h1 \"$\"", 1 },
     { "_set_error_mode bad", "-1 e22 h0 \"\"", "-1 e22 h1 \"\"", 1 },
 };
+static int total;                                           /* goes-on: handler calls and faults of all rows */
 static int answered[sizeof table / sizeof *table];
 static BYTE b[2][256], b2[2][256];
 /* the text units up to the untouched 5A..: '$' is 0, '~' an untouched one between */
@@ -755,6 +758,8 @@ static void judge(const char *fn, const char *cs, int m, intptr_t r, int size)
 {
     char d[200], d2[200], s[500], row[80];
     int e = *err[m]();
+    if (last == 1 && xc) calls += 1000;                      /* goes-on counts a fault as well */
+    if (last == 1) total += calls;
     if (only || last == 1) return;                          /* a child: whether it ends is all */
     dump(d, b[m], size); dump(d2, b2[m], size);
     if (xc) sprintf(s, "EXC %08lx h%d \"%s\"", xc, calls, d);
@@ -770,7 +775,7 @@ static void judge(const char *fn, const char *cs, int m, intptr_t r, int size)
         if (strcmp(table[i].row, row)) continue;
         const char *want = m ? table[i].u : table[i].m;
         answered[i] |= 1 << m;
-        if (!strcmp(want, "-")) return;                     /* Windows' DLL has no such export */
+        if (!strcmp(want, "-")) return;                     /* Windows' DLL has no such export: the program can ask Titania's */
         checks++;
         if (!same(want, s)) { failures++; printf("FAIL %s %s: %s, Windows %s\n", m ? "ucrtbase" : "msvcrt", row, s, want); }
     }
@@ -936,7 +941,7 @@ int main(int argc, char **argv)
     int bare = !strcmp(mode, "one") || !strcmp(mode, "goes-on");
     ((F)(void *)GetProcAddress(M[1], "_set_invalid_parameter_handler"))(bare ? NULL : handler);     /* mingw's start code has set one */
     if (!strcmp(mode, "one")) { first = 1; only = arg; rows(); return 1; }
-    if (!strcmp(mode, "goes-on")) { last = 1; rows(); return calls; }
+    if (!strcmp(mode, "goes-on")) { last = 1; rows(); return total; }
     if (!strncmp(mode, "vshort", 6)) {
         size_t n = (size_t)(mode[6] - '0');
         WCHAR w[8]; F f = (F)(void *)GetProcAddress(M[1], arg);
@@ -947,10 +952,10 @@ int main(int argc, char **argv)
     else if (!strcmp(mode, "bare")) {
         int k = 0, part = atoi(arg);
         for (size_t i = 0; i < sizeof table / sizeof *table; i++)
-            if (table[i].ends && k++ % 4 == part) { DWORD c = child("one", table[i].row); checks++; if (c != 0xC0000409) { failures++; printf("FAIL ucrtbase %s without a handler: %08lx\n", table[i].row, c); } }
+            if (table[i].ends && k++ % 8 == part) { DWORD c = child("one", table[i].row); checks++; if (c != 0xC0000409) { failures++; printf("FAIL ucrtbase %s without a handler: %08lx\n", table[i].row, c); } }
     } else {
         rows();
-        for (size_t i = 0; i < sizeof table / sizeof *table; i++) CHECK(answered[i], "%s was not asked", table[i].row);
+        for (size_t i = 0; i < sizeof table / sizeof *table; i++) { int both = !!strcmp(table[i].m, "-") | !!strcmp(table[i].u, "-") << 1; CHECK((answered[i] & both) == both, "%s was asked in %d of %d", table[i].row, answered[i], both); }
     }
     printf("%d checks, %d failures\n", checks, failures);
     if (failures || !checks) return 1;

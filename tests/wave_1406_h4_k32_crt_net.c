@@ -227,6 +227,12 @@ static void test_crt(void)
     CHECK(p_nt_toupper('m') == 'M' && p_nt_toupper('1') == '1');
 
     void *old_ip = p_set_ip ? p_set_ip((void *)test_ip_handler) : NULL;
+    if (p_set_ip) {                                          /* the handler is there: ucrtbase.dll calls it */
+        int (__cdecl *u_strcpy_s)(char *, size_t, const char *) = (void *)GetProcAddress(GetModuleHandleA("ucrtbase.dll"), "strcpy_s");
+        char d[4];
+        g_ip_hits = 0;
+        CHECK(u_strcpy_s && u_strcpy_s(NULL, 4, "a") == EINVAL && u_strcpy_s(d, 4, "a") == 0 && g_ip_hits == 1);
+    }
     g_ip_hits = 0;
 
     char dst[160], src[160];

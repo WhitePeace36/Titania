@@ -38,6 +38,8 @@ extern "C" void tt_crt_invalid_parameter(void);
 extern unsigned crt_abort_flags;   /* _set_abort_behavior (msvcrt_file.cpp) */
 
 namespace tt_crt {
+extern __thread int *tls_errno __attribute__((tls_model("local-exec")));   /* &errno of this thread, NULL before the first use (msvcrt.cpp) */
+CDECL int *tt__errno(void);
 int crt_einval(int e = EINVAL);   /* a parameter the CRT validates: the invalid-parameter handler, then errno; returns e */
 /* defined in one file of the msvcrt.cpp group and used by the others */
 /* errno at the CRT boundary: Windows' values (ENOTEMPTY 41, ENAMETOOLONG 38, EILSEQ 42, ...), never the host's */

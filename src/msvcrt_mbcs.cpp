@@ -365,11 +365,11 @@ MBS_CMP(_mbsnicoll, true, false, true)
 MBS_CMP(_mbsnbcoll, false, true, true)
 MBS_CMP(_mbsnbicoll, true, true, true)
 #undef MBS_CMP
-static CDECL int tt__mbscmp(const unsigned char *a, const unsigned char *b) { if (!a || !b) { fail_null(EINVAL_); return NLSCMPERROR; } return cmp_n(a, b, (size_t)-1, false, false); }
-static CDECL int tt__mbsicmp(const unsigned char *a, const unsigned char *b) { if (!a || !b) { fail_null(EINVAL_); return NLSCMPERROR; } return cmp_n(a, b, (size_t)-1, true, false); }
+template <crt_dll D = CRT_SHARED> static CDECL int tt__mbscmp(const unsigned char *a, const unsigned char *b) { if (!a || !b) { fail_null<D>(EINVAL_); return NLSCMPERROR; } return cmp_n(a, b, (size_t)-1, false, false); }
+template <crt_dll D = CRT_SHARED> static CDECL int tt__mbsicmp(const unsigned char *a, const unsigned char *b) { if (!a || !b) { fail_null<D>(EINVAL_); return NLSCMPERROR; } return cmp_n(a, b, (size_t)-1, true, false); }
 static CDECL int tt__mbscmp_l(const unsigned char *a, const unsigned char *b, void *) { return tt__mbscmp(a, b); }
 static CDECL int tt__mbsicmp_l(const unsigned char *a, const unsigned char *b, void *) { return tt__mbsicmp(a, b); }
-static CDECL int tt__mbscoll(const unsigned char *a, const unsigned char *b) { return tt__mbscmp(a, b); }
+template <crt_dll D> static CDECL int tt__mbscoll(const unsigned char *a, const unsigned char *b) { return tt__mbscmp<D>(a, b); }
 static CDECL int tt__mbsicoll(const unsigned char *a, const unsigned char *b) { return tt__mbsicmp(a, b); }
 static CDECL int tt__mbscoll_l(const unsigned char *a, const unsigned char *b, void *) { return tt__mbscmp(a, b); }
 static CDECL int tt__mbsicoll_l(const unsigned char *a, const unsigned char *b, void *) { return tt__mbsicmp(a, b); }
@@ -897,7 +897,7 @@ TT_EXPORTS("msvcrt", crt_mbcs,
     TT_X(_mbslen_l), TT_X(_mbsnlen), TT_X(_mbsnlen_l), TT_X(_mbsnbcnt), TT_X(_mbsnbcnt_l), TT_X(_mbsnccnt), TT_X(_mbsnccnt_l),
     TT_X(_mbsncmp), TT_X(_mbsncmp_l), TT_X(_mbsnicmp), TT_X(_mbsnicmp_l), TT_X(_mbsnbcmp), TT_X(_mbsnbcmp_l), TT_X(_mbsnbicmp),
     TT_X(_mbsnbicmp_l), TT_X(_mbsncoll), TT_X(_mbsncoll_l), TT_X(_mbsnicoll), TT_X(_mbsnicoll_l), TT_X(_mbsnbcoll), TT_X(_mbsnbcoll_l),
-    TT_X(_mbsnbicoll), TT_X(_mbsnbicoll_l), TT_X(_mbscmp), TT_X(_mbsicmp), TT_X(_mbscmp_l), TT_X(_mbsicmp_l), TT_X(_mbscoll),
+    TT_X(_mbsnbicoll), TT_X(_mbsnbicoll_l), TT_MSVCRT(_mbscmp), TT_MSVCRT(_mbsicmp), TT_X(_mbscmp_l), TT_X(_mbsicmp_l), TT_MSVCRT(_mbscoll),
     TT_X(_mbsicoll), TT_X(_mbscoll_l), TT_X(_mbsicoll_l), TT_X(_mbschr), TT_X(_mbschr_l), TT_X(_mbsrchr), TT_X(_mbsrchr_l), TT_X(_mbsstr),
     TT_X(_mbsstr_l), TT_X(_mbscspn), TT_X(_mbsspn), TT_X(_mbsspnp), TT_X(_mbspbrk), TT_X(_mbscspn_l), TT_X(_mbsspn_l), TT_X(_mbsspnp_l),
     TT_X(_mbspbrk_l), TT_X(_mbstok), TT_X(_mbstok_s), TT_X(_mbstok_l), TT_X(_mbstok_s_l), TT_X(_mbscpy), TT_X(_mbscat), TT_MSVCRT(_mbscpy_s),
@@ -915,7 +915,7 @@ TT_EXPORTS("msvcrt", crt_mbcs,
     TT_X(_mbctombb_l))
 
 /* ends a program without a handler where Windows was recorded doing so */
-TT_EXPORTS("ucrtbase", ucrt_mbcs_end,
+TT_EXPORTS("ucrtbase", ucrt_mbcs_end, TT_UCRT(_mbscmp), TT_UCRT(_mbsicmp), TT_UCRT(_mbscoll),
     TT_UCRT(_mbscpy_s), TT_UCRT(_mbscat_s), TT_UCRT(_mbsncpy_s), TT_UCRT(_mbsnbcpy_s), TT_UCRT(_mbsnbcat_s), TT_UCRT(_mbslwr_s), TT_UCRT(_mbsupr_s))
 TT_EXPORTS("ucrtbase", ucrt_mbcs_o,
     { "_o_mbsnbcmp_l", (void *)tt__mbsnbcmp_l })

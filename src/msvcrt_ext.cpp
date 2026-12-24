@@ -62,17 +62,14 @@ std::string cvt_digits(double mag, int count, bool places, int *e10, int *before
 template <crt_dll D = CRT_SHARED> int ecvt_impl(char *buf, size_t bufsz, double number, int ndigits, int *decpt, int *sign)
 {
     if (!buf || !decpt || !sign || bufsz == 0) {
-        crt_invalid<D>();
-        errno = EINVAL;
-        return EINVAL;
+        if (buf && bufsz) buf[0] = 0;                        /* (sweep368 *._ecvt_s(b,10,dec_NULL)) */
+        return crt_refuse<D>();
     }
     /* Windows _ecvt_s requires ndigits < (int)bufsz (leaves room for NUL; bufsz == 1 is valid when ndigits <= 0) */
     int want = ndigits < 0 ? 0 : ndigits;
     if ((size_t)want >= bufsz) {
         buf[0] = 0; if (bufsz > 1) buf[1] = 0;               /* (sweep324 p3._ecvt_s short) */
-        crt_invalid<D>();
-        errno = ERANGE;
-        return ERANGE;
+        return crt_refuse<D>(ERANGE);
     }
     *sign = signbit(number) ? 1 : 0;
     if (!isfinite(number)) return cvt_special(buf, bufsz, number, want, decpt);
@@ -111,9 +108,7 @@ template <crt_dll D = CRT_SHARED> int fcvt_impl(char *buf, size_t bufsz, double 
 {
     if (!buf || !decpt || !sign || bufsz == 0) {
         if (buf && bufsz) buf[0] = 0;
-        crt_invalid<D>();
-        errno = EINVAL;
-        return EINVAL;
+        return crt_refuse<D>(EINVAL);
     }
     if (!secure || !isfinite(number)) *sign = signbit(number) ? 1 : 0;
     if (!isfinite(number)) return cvt_special(buf, bufsz, number, ndigits > 1000 ? 1000 : ndigits + 1, decpt);
@@ -130,9 +125,7 @@ template <crt_dll D = CRT_SHARED> int fcvt_impl(char *buf, size_t bufsz, double 
     if (out.size() >= bufsz) {
         if (secure) {
             buf[0] = 0;
-            crt_invalid<D>();
-            errno = ERANGE;
-            return ERANGE;                                   /* *sign stays (sweep324 p3._fcvt_s short) */
+            return crt_refuse<D>(ERANGE);                                   /* *sign stays (sweep324 p3._fcvt_s short) */
         }
         memcpy(buf, out.data(), bufsz - 1);
         buf[bufsz - 1] = 0;
@@ -140,6 +133,7 @@ template <crt_dll D = CRT_SHARED> int fcvt_impl(char *buf, size_t bufsz, double 
         return 0;
     }
     memcpy(buf, out.data(), out.size() + 1);
+    if (out.empty() && bufsz > 1) buf[1] = 0;                /* (sweep368 *._fcvt_s(b,10,count_-1)) */
     *sign = signbit(number) ? 1 : 0;
     *decpt = dp;
     return 0;
@@ -225,7 +219,6 @@ static void gcvt_close_up(char *buf, int len)
     while (tail < end) *p++ = *tail++;
     *p = 0;
 }
-extern "C" void tt_crt_invalid_or_end(void);   /* msvcrt.cpp */
 /* no_room: what a text too long for buf does beside ERANGE; ucrtbase.dll ends a program without a handler (Win11 26100, sweep241 gcvt.*,
  * sweep280 _gcvt_in_locale) */
 static int gcvt_s(char *buf, size_t size, double number, int digits, void (*no_room)(void))

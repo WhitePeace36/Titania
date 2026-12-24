@@ -213,9 +213,9 @@ static inline void aligned_meta_put(uint8_t *r, void *base, size_t n)
 }
 static inline void *aligned_meta_base(const void *p) { void *b; memcpy(&b, (const uint8_t *)p - sizeof(void *), sizeof b); return b; }
 static inline size_t aligned_meta_size(const void *p) { size_t n; memcpy(&n, (const uint8_t *)p - 2 * sizeof(void *), sizeof n); return n; }
-template <bool ucrt> static CDECL void *tt__aligned_offset_malloc(size_t n, size_t al, size_t off)
+template <bool ucrt, crt_dll D = ucrt ? CRT_SHARED : CRT_MSVCRT> static CDECL void *tt__aligned_offset_malloc(size_t n, size_t al, size_t off)
 {
-    if (bad_align(al) || (off && off >= n)) { invalid<ucrt>(); return nullptr; }
+    if (bad_align(al) || (off && off >= n)) { crt_refuse<D>(); return nullptr; }
     if (al < sizeof(void *)) al = sizeof(void *);
     size_t hdr = 2 * sizeof(void *);
     if (n > (size_t)-1 - al - hdr - sizeof(void *) || al > (size_t)-1 - hdr - sizeof(void *)) { fail(12 /* ENOMEM */); return nullptr; }   /* size math would wrap */
@@ -249,15 +249,19 @@ template <bool ucrt> static CDECL void *tt__aligned_offset_recalloc(void *p, siz
     if (q && n > old) memset((uint8_t *)q + old, 0, n - old);
     return q;
 }
-template <bool ucrt> static CDECL void *tt__aligned_malloc(size_t n, size_t al) { if (bad_align(al)) { crt_refuse<ENDS<ucrt>>(); return nullptr; } return tt__aligned_offset_malloc<ucrt>(n, al, 0); }
-template <bool ucrt> static CDECL void *tt__aligned_realloc(void *p, size_t n, size_t al) { return tt__aligned_offset_realloc<ucrt>(p, n, al, 0); }
+template <bool ucrt> static CDECL void *tt__aligned_malloc(size_t n, size_t al) { if (bad_align(al) || (ucrt && !al)) { crt_refuse<ENDS<ucrt>>(); return nullptr; } return tt__aligned_offset_malloc<ucrt>(n, al, 0); }
+template <bool ucrt> static CDECL void *tt__aligned_realloc(void *p, size_t n, size_t al) { if (bad_align(al)) { crt_refuse<ENDS<ucrt>>(); return nullptr; } return tt__aligned_offset_realloc<ucrt>(p, n, al, 0); }
 template <bool ucrt> static CDECL void *tt__aligned_recalloc(void *p, size_t cnt, size_t sz, size_t al) { return tt__aligned_offset_recalloc<ucrt>(p, cnt, sz, al, 0); }
-/* _aligned_msize: the size asked for; NULL or a bad alignment is EINVAL, -1 */
+/* _aligned_msize: the size asked for; NULL is EINVAL, -1. An alignment that is none is counted like any other: the CRT takes the
+ * padding of the one asked about from the block's, which has that of the one it was made with (Win11 26100, sweep368: 108 of 100) */
 template <bool ucrt> static CDECL size_t tt__aligned_msize(void *p, size_t al, size_t off)
 {
     (void)off;
-    if (!p || bad_align(al)) { crt_refuse<ENDS<ucrt>>(); return (size_t)-1; }
-    return aligned_meta_size(p);
+    if (!p) { crt_refuse<ENDS<ucrt>>(); return (size_t)-1; }
+    size_t n = aligned_meta_size(p);
+    if (al && !bad_align(al)) return n;
+    size_t made = tt_heap_size(aligned_meta_base(p)) - n - 3 * sizeof(void *);   /* the alignment of tt__aligned_offset_malloc */
+    return n + made - (al > sizeof(void *) ? al : sizeof(void *));
 }
 /* _heapmin: give free memory back to the system */
 extern "C" int malloc_trim(size_t);
@@ -345,7 +349,7 @@ static CDECL int tt__getche(void) { int c = tt__getch_conio(); if (c >= 0) tt__p
 static CDECL unsigned short tt__getwche(void) { unsigned short c = tt__getwch(); if (c != 0xFFFF) tt__putwch(c); return c; }
 template <bool ucrt> static CDECL int tt__cputs(const char *s)
 {
-    if (!s) { invalid<ucrt>(); return -1; }
+    if (!s) { crt_refuse<ENDS<ucrt>>(); return -1; }
     size_t n = strlen(s), off = 0;
     int fd = con_out();
     while (off < n) {
@@ -358,13 +362,14 @@ template <bool ucrt> static CDECL int tt__cputs(const char *s)
 }
 template <bool ucrt> static CDECL int tt__cputws(const WCHAR *s)
 {
-    if (!s) { invalid<ucrt>(); return -1; }
+    if (!s) { crt_refuse<ENDS<ucrt>>(); return -1; }
     for (; *s; s++) put_utf8(*s);
     return 0;
 }
 template <bool ucrt> static CDECL char *tt__cgets(char *str)
 {
-    if (!str || (unsigned char)str[0] == 0) { invalid<ucrt>(); return nullptr; }
+    if (!str) { crt_refuse<ENDS<ucrt>>(); return nullptr; }
+    if (!str[0]) { invalid<ucrt>(); return nullptr; }
     unsigned max_len = (unsigned char)str[0];
     char *buf = str + 2;
     unsigned len = 0;
@@ -678,7 +683,7 @@ TT_EXPORTS("ucrtbase", ucrt_c99_math,
 
 #define REFUSING(ucrt)                                                                                                             \
     { "_wcserror_s", (void *)tt__wcserror_s<ucrt> }, { "__wcserror_s", (void *)tt___wcserror_s<ucrt> },                            \
-    { "_aligned_offset_malloc", (void *)tt__aligned_offset_malloc<ucrt> }, { "_aligned_offset_realloc", (void *)tt__aligned_offset_realloc<ucrt> }, \
+    { "_aligned_offset_malloc", (void *)tt__aligned_offset_malloc<ucrt, ENDS<ucrt>> }, { "_aligned_offset_realloc", (void *)tt__aligned_offset_realloc<ucrt> }, \
     { "_aligned_offset_recalloc", (void *)tt__aligned_offset_recalloc<ucrt> }, { "_aligned_malloc", (void *)tt__aligned_malloc<ucrt> },              \
     { "_aligned_realloc", (void *)tt__aligned_realloc<ucrt> }, { "_aligned_recalloc", (void *)tt__aligned_recalloc<ucrt> },        \
     { "_aligned_msize", (void *)tt__aligned_msize<ucrt> },                                                                         \
