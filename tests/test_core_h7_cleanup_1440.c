@@ -481,16 +481,62 @@ static void test_h7p19(void)
           "H7P-19: biHeight=-INT32_MAX r=%lu err=%lu", (unsigned long)r, (unsigned long)GetLastError());
 }
 
-/* ---- 8. TMR-10: GetTimeZoneInformation / GetDynamicTimeZoneInformation zcache invalidation ---- */
+/* ---- 8. TMR-10: GetTimeZoneInformation / GetDynamicTimeZoneInformation zcache invalidation on /etc/localtime ---- */
+static volatile LONG g_tmr10_stop = 0;
+static volatile LONG g_tmr10_bad = 0;
+static DWORD WINAPI tmr10_reader_thread(LPVOID unused)
+{
+    (void)unused;
+    while (!InterlockedCompareExchange(&g_tmr10_stop, 0, 0)) {
+        TIME_ZONE_INFORMATION tz = { 0 };
+        DWORD id = GetTimeZoneInformation(&tz);
+        if (id == TIME_ZONE_ID_INVALID || (tz.Bias != 0 && tz.Bias != -540)) {
+            InterlockedIncrement(&g_tmr10_bad);
+        }
+    }
+    return 0;
+}
+
+static BOOL overwrite_file_bump_mtime(const WCHAR *src, const WCHAR *dst, ULONGLONG bump_100ns)
+{
+    HANDLE hs = CreateFileW(src, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hs == INVALID_HANDLE_VALUE) return FALSE;
+    BYTE data[4096];
+    DWORD rd = 0;
+    BOOL ok = ReadFile(hs, data, sizeof data, &rd, NULL) && rd > 0;
+    CloseHandle(hs);
+    if (!ok) return FALSE;
+
+    HANDLE hd = CreateFileW(dst, GENERIC_WRITE | FILE_WRITE_ATTRIBUTES,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hd == INVALID_HANDLE_VALUE) return FALSE;
+    DWORD wr = 0;
+    LARGE_INTEGER z = { 0 };
+    FILETIME ft = { 0 };
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER u;
+    u.LowPart = ft.dwLowDateTime;
+    u.HighPart = ft.dwHighDateTime;
+    u.QuadPart += bump_100ns;
+    ft.dwLowDateTime = u.LowPart;
+    ft.dwHighDateTime = u.HighPart;
+    ok = SetFilePointerEx(hd, z, NULL, FILE_BEGIN) &&
+         WriteFile(hd, data, rd, &wr, NULL) && wr == rd &&
+         SetEndOfFile(hd) &&
+         SetFileTime(hd, NULL, &ft, &ft);
+    FlushFileBuffers(hd);
+    CloseHandle(hd);
+    return ok;
+}
+
 static void test_tmr10(const char *arg_tzfile)
 {
     if (!arg_tzfile || !arg_tzfile[0]) {
         CHECK(0, "TMR-10: missing --tzfile argument");
         return;
     }
-    WCHAR tzfile[1024], tznew[1024];
+    WCHAR tzfile[1024];
     host_to_win_path(arg_tzfile, tzfile, 1024);
-    swprintf(tznew, 1024, L"%ls.new", tzfile);
 
     TIME_ZONE_INFORMATION tz1 = { 0 };
     DYNAMIC_TIME_ZONE_INFORMATION dtz1 = { 0 };
@@ -498,11 +544,15 @@ static void test_tmr10(const char *arg_tzfile)
     CHECK(GetDynamicTimeZoneInformation(&dtz1) != TIME_ZONE_ID_INVALID, "TMR-10: initial GetDynamicTimeZoneInformation");
     CHECK(tz1.Bias == 0 && dtz1.Bias == 0, "TMR-10: initial UTC Bias=%ld / %ld (expected 0)", (long)tz1.Bias, (long)dtz1.Bias);
 
-    /* Atomically replace tzfile with Asia/Tokyo (UTC+9 -> Bias = -540) */
-    CHECK(CopyFileW(L"Z:\\usr\\share\\zoneinfo\\Asia\\Tokyo", tznew, FALSE),
-          "TMR-10: CopyFileW Tokyo err=%lu", (unsigned long)GetLastError());
-    CHECK(MoveFileExW(tznew, tzfile, MOVEFILE_REPLACE_EXISTING),
-          "TMR-10: MoveFileExW replace tzfile err=%lu", (unsigned long)GetLastError());
+    /* Concurrent reader thread verifies no transient invalid bias or environ/tzset race during /etc/localtime swap. */
+    g_tmr10_stop = 0;
+    g_tmr10_bad = 0;
+    HANDLE hThr = CreateThread(NULL, 0, tmr10_reader_thread, NULL, 0, NULL);
+    CHECK(hThr != NULL, "TMR-10: CreateThread reader");
+
+    /* Update bind-mounted /etc/localtime target to Asia/Tokyo (UTC+9 -> Bias = -540) */
+    CHECK(overwrite_file_bump_mtime(L"Z:\\usr\\share\\zoneinfo\\Asia\\Tokyo", tzfile, 100000000ULL),
+          "TMR-10: overwrite /etc/localtime with Tokyo err=%lu", (unsigned long)GetLastError());
 
     /* Immediately query while 60s zcache is warm! */
     TIME_ZONE_INFORMATION tz2 = { 0 };
@@ -510,8 +560,22 @@ static void test_tmr10(const char *arg_tzfile)
     CHECK(GetTimeZoneInformation(&tz2) != TIME_ZONE_ID_INVALID, "TMR-10: after-swap GetTimeZoneInformation");
     CHECK(GetDynamicTimeZoneInformation(&dtz2) != TIME_ZONE_ID_INVALID, "TMR-10: after-swap GetDynamicTimeZoneInformation");
     CHECK(tz2.Bias == -540 && dtz2.Bias == -540,
-          "TMR-10: stale zcache after tzfile swap! tz2.Bias=%ld dtz2.Bias=%ld (expected -540)",
+          "TMR-10: stale zcache after /etc/localtime swap! tz2.Bias=%ld dtz2.Bias=%ld (expected -540)",
           (long)tz2.Bias, (long)dtz2.Bias);
+
+    /* Swap back to UTC and verify second invalidation works too */
+    CHECK(overwrite_file_bump_mtime(L"Z:\\usr\\share\\zoneinfo\\UTC", tzfile, 200000000ULL),
+          "TMR-10: overwrite /etc/localtime back to UTC err=%lu", (unsigned long)GetLastError());
+    TIME_ZONE_INFORMATION tz3 = { 0 };
+    CHECK(GetTimeZoneInformation(&tz3) != TIME_ZONE_ID_INVALID && tz3.Bias == 0,
+          "TMR-10: after-restore Bias=%ld (expected 0)", (long)tz3.Bias);
+
+    InterlockedExchange(&g_tmr10_stop, 1);
+    if (hThr) {
+        WaitForSingleObject(hThr, 5000);
+        CloseHandle(hThr);
+    }
+    CHECK(g_tmr10_bad == 0, "TMR-10: concurrent reader saw %ld invalid/transient bias values", (long)g_tmr10_bad);
 }
 
 /* ---- 9. TMR-11: tt_listed_handle_table monotonic age (immune to CLOCK_REALTIME shift) ---- */
