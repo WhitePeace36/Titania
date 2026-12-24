@@ -9,7 +9,8 @@
 /* HB_TTHREAD calls beside include/titania.h's TT_MT_*; the numbers are part of the protocol between processes */
 enum { TTX_THREAD_GET = 110, TTX_THREAD_SET = 111 };
 /* HB_DEBUG's calls (debugapi.cpp) */
-enum { HD_ATTACH = 1, HD_CREATED, HD_QUERY, HD_BREAK, HD_ORIGIN };
+enum { HD_ATTACH = 1, HD_CREATED, HD_QUERY, HD_BREAK };
+enum : uint32_t { HD_CREATED_TELL = 2 };   /* flag of HD_CREATED: a debugger that did not create it gets the port, say there who did */
 /* which value: the THREADINFOCLASS that names it; data: the value, one layout for 32 and 64 bits */
 enum : uint32_t {
     TT_RT_NAME = 38,             /* UTF-16 without a terminator */
@@ -25,6 +26,7 @@ constexpr DWORD TT_CTX_XSTATE = 0x40;
 template <class C> tt_ymm *tt_ctx_ymm_of(C *c) { return c->ContextFlags & TT_CTX_XSTATE ? &reinterpret_cast<tt_ctx_ymm<C> *>(c)->y : nullptr; }
 template <class C> uint32_t tt_ctx_len(const C *c) { return c->ContextFlags & TT_CTX_XSTATE ? sizeof(tt_ctx_ymm<C>) : sizeof(C); }
 
+HANDLE tt_rthread_open_listed(DWORD pid, DWORD tid);   /* tt_rthread_open, but the process is not asked about a thread that it lists */
 /* asks the process of t, whose handle's rights the caller has checked (spawn.cpp); 0 or an NTSTATUS. No long wait for a
  * process that is stopped as a whole: STATUS_ACCESS_DENIED at once, as for one that does not answer */
 LONG tt_rthread_value(tt_object *t, bool set, uint32_t what, std::string &data);

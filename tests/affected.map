@@ -11493,3 +11493,9 @@ src/fiber.cpp                 ^test_stack_room_1440 (fiber|sizes|locked)\b
 src/user32_hooks.cpp           ^test_stack_room_1440 hook\b
 src/sync.cpp                  ^test_stack_room_1440 (fiber|apc)\b
 tests/test_stack_room_1440.c  ^test_stack_room_1440\b
+
+# test_debug_slow_1440: a debugger does not wait for a process that answers slowly (DB-1)
+src/debugapi.cpp               ^test_debug_slow_1440\b
+src/spawn.cpp                  ^test_debug_slow_1440\b
+src/remote_thread.h            ^test_debug_slow_1440\b
+tests/test_debug_slow_1440.c   ^test_debug_slow_1440\b

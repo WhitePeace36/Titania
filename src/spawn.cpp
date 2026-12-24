@@ -3362,7 +3362,7 @@ static DWORD byid_call(tt_object *t, int op, DWORD arg, void *ctx, uint32_t size
     return err && rthread_gone(t) ? ERROR_ACCESS_DENIED : err;
 }
 HANDLE tt_spawn_open(DWORD pid);
-HANDLE tt_rthread_open_access(DWORD pid, DWORD tid, DWORD access)
+static HANDLE rthread_open(DWORD pid, DWORD tid, DWORD access, bool ask)
 {
     tt_set_last_error(0);
     HANDLE ph = tt_spawn_open(pid);
@@ -3391,7 +3391,9 @@ HANDLE tt_rthread_open_access(DWORD pid, DWORD tid, DWORD access)
         }
     }
     tt_rthread_info info = {}; DWORD out;
-    DWORD err = tt_hbroker_tthread((pid_t)pid, tid, TT_MT_INFO, 0, NULL, 0, 0, &out, &info, NULL, NULL);
+    pid_t lists;
+    const bool listed = !ask && tt_thread_scope(tid, &lists) == TT_SCOPE_PREFIX && lists == (pid_t)pid;
+    DWORD err = listed ? 0 : tt_hbroker_tthread((pid_t)pid, tid, TT_MT_INFO, 0, NULL, 0, 0, &out, &info, NULL, NULL);
     if (err || info.ended) {   /* not a (live) thread of a Titania process */
         tt_handle_close_if(ph, po.get());
         /* or its process refuses: the runtime it was started with is another one, or replaced since. The thread is there
@@ -3417,7 +3419,9 @@ HANDLE tt_rthread_open_access(DWORD pid, DWORD tid, DWORD access)
     if (!h) { tt_object_release(t); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }
     return h;
 }
-HANDLE tt_rthread_open(DWORD pid, DWORD tid) { return tt_rthread_open_access(pid, tid, 0); }
+HANDLE tt_rthread_open_access(DWORD pid, DWORD tid, DWORD access) { return rthread_open(pid, tid, access, true); }
+HANDLE tt_rthread_open(DWORD pid, DWORD tid) { return rthread_open(pid, tid, 0, true); }
+HANDLE tt_rthread_open_listed(DWORD pid, DWORD tid) { return rthread_open(pid, tid, 0, false); }
 void tt_rthread_set_ended(tt_object *t, DWORD code) { if (t->type == TT_OBJ_THREAD && !t->u.thread.t) rthread_signal(t, code); }
 /* the parts of an x86 CONTEXT (WOW64_CONTEXT, 0x2CC bytes) that flags name, by offset (caller buffers: unaligned) */
 static void x86_context_copy(uint8_t *d, const uint8_t *s, DWORD flags)
