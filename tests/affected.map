@@ -11350,6 +11350,7 @@ src/kernel32_ext.cpp            ^test_memory_limit_1440 above\b
 src/kernel32_vm.cpp             ^test_memory_limit_1440 (above|full)\b
 src/host_reserve.cpp            ^test_memory_limit_1440 full\b
 src/frame_trace.cpp             ^test_memory_limit_1440 full\b
+src/dbghelp.cpp                 ^test_memory_limit_1440 modules\b
 src/ntdll.cpp                   ^test_memory_limit_1440 above\b
 tests/test_memory_limit_1440.c  ^test_memory_limit_1440\b
 src/kernel32_vm.cpp             ^test_vm_edges_1440 (kuser|open|valid|codes)\b

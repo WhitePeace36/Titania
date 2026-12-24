@@ -318,9 +318,9 @@ module_info *find_mod_at_sorted(sym_process *p, DWORD64 addr)
 }
 void add_module(sym_process *p, tt_module *m)
 {
-    if (find_mod_by_base(p, (DWORD64)m->base)) return;
+    if (find_mod_by_base(p, (DWORD64)(uintptr_t)m->base)) return;
     module_info mi;
-    mi.base = (DWORD64)m->base; mi.size = (DWORD)m->size; mi.builtin = m->builtin;
+    mi.base = (DWORD64)(uintptr_t)m->base; mi.size = (DWORD)m->size; mi.builtin = m->builtin;
     mi.timestamp = mi.checksum = 0;
     if (const IMAGE_NT_HEADERS *nt = nt_of(m->base)) { mi.timestamp = nt->FileHeader.TimeDateStamp; mi.checksum = nt->OptionalHeader.CheckSum; if (!mi.size) mi.size = nt->OptionalHeader.SizeOfImage; }
     char *path = m->win_path ? tt_w2u(m->win_path, -1) : nullptr;
@@ -893,7 +893,7 @@ static WINAPI DWORD64 tt_SymLoadModuleExW(HANDLE process, HANDLE file, const WCH
     module_info mi;
     bool is_live = self_proc && tt::with_module_by_addr((void *)base, [&](tt_module *t) {
         if (!t) return false;
-        mi.base = (DWORD64)t->base; mi.size = (DWORD)t->size; mi.builtin = t->builtin;
+        mi.base = (DWORD64)(uintptr_t)t->base; mi.size = (DWORD)t->size; mi.builtin = t->builtin;
         mi.timestamp = mi.checksum = 0;
         if (const IMAGE_NT_HEADERS *nt = nt_of(t->base)) {
             mi.timestamp = nt->FileHeader.TimeDateStamp;
@@ -1209,7 +1209,7 @@ static BOOL find_by_name(HANDLE process, const char *spec, std::string *name, DW
         });
         void *f = hmod ? api<void *(WINAPI *)(HMODULE, const char *)>("kernel32", "GetProcAddress")(hmod, fn.c_str()) : nullptr;
         if (f) {
-            *name = fn; *addr = (DWORD64)f; *modbase = (DWORD64)hmod;
+            *name = fn; *addr = (DWORD64)(uintptr_t)f; *modbase = (DWORD64)(uintptr_t)hmod;
             if (sym_idx) *sym_idx = 0;
             if (sym_size) *sym_size = 0;
             if (sym_flags) *sym_flags = 0x200;
@@ -5516,7 +5516,7 @@ static WINAPI BOOL tt_EnumerateLoadedModules64(HANDLE process, enum_mod64_t cb, 
         TT_FOR_EACH_MODULE(m) {
             if (!m->base || (m->builtin && m->refcount <= 0)) continue;   /* (freed) */
             char *p = m->win_path ? tt_w2u(m->win_path, -1) : nullptr;
-            list.push_back({ p ? p : m->name, { (DWORD64)m->base, (ULONG)m->size } });
+            list.push_back({ p ? p : m->name, { (DWORD64)(uintptr_t)m->base, (ULONG)m->size } });
             free(p);
         }
     } else {
@@ -5961,7 +5961,7 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
             HANDLE h = api<ot_t>("kernel32", "OpenThread")(0x1FFFFF /* THREAD_ALL_ACCESS */, FALSE, id);
             if (!h) continue;
             tt_nt_query_info_thread_internal(h, 0, &tbi, sizeof tbi, nullptr);
-            t.teb = (ULONG64)tbi.TebBaseAddress;
+            t.teb = (ULONG64)(uintptr_t)tbi.TebBaseAddress;
             {
                 typedef LONG (WINAPI *gtd_t)(HANDLE, WCHAR **);
                 WCHAR *desc = nullptr;
@@ -6000,7 +6000,7 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
         TT_FOR_EACH_MODULE(m) {
             if (!m->base || (m->builtin && m->refcount <= 0)) continue;   /* (freed) */
             module_dump r = {};
-            r.base = (ULONG64)m->base; r.size = (ULONG32)m->size;
+            r.base = (ULONG64)(uintptr_t)m->base; r.size = (ULONG32)m->size;
             const IMAGE_NT_HEADERS *nt = nt_of(m->base);
             if (nt) { r.checksum = nt->OptionalHeader.CheckSum; r.stamp = nt->FileHeader.TimeDateStamp; if (!r.size) r.size = nt->OptionalHeader.SizeOfImage; }
             char *path = m->win_path ? tt_w2u(m->win_path, -1) : nullptr;
