@@ -18,6 +18,7 @@
 #include "util/poll_eintr.h"
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <deque>
 #include <string>
 #include <unistd.h>
@@ -563,10 +564,38 @@ static VkResult tt_wrap_vkEnumeratePhysicalDevices(VkInstance instance, uint32_t
     }
     return r;
 }
+/* the groups in the order of the GPU preference, as the devices above: a group counts as its best device. false: no preference, or not two groups */
+static bool enum_pd_groups_ranked(PFN_vkEnumeratePhysicalDeviceGroups fn, VkInstance instance, uint32_t *count, VkPhysicalDeviceGroupProperties *groups, VkResult *r)
+{
+    tt_gpu_pref pref = (groups && count && *count > 0) ? tt_gpu_preference_get() : tt_gpu_pref{};
+    uint32_t total = 0;
+    if (pref.mode == TT_GPU_PREF_NONE || fn(instance, &total, NULL) != VK_SUCCESS || total < 2 || total > 64) return false;
+    std::vector<VkPhysicalDeviceGroupProperties> all(total, VkPhysicalDeviceGroupProperties{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GROUP_PROPERTIES, NULL, 0, {}, VK_FALSE });
+    VkResult rc = fn(instance, &total, all.data());
+    if (rc < 0 || !total) return false;
+    std::vector<std::pair<int, uint32_t>> ranked;
+    for (uint32_t g = 0; g < total; g++) {
+        int best = INT_MAX;
+        for (uint32_t d = 0; d < all[g].physicalDeviceCount && d < VK_MAX_DEVICE_GROUP_SIZE; d++)
+            best = std::min(best, vk_pd_pref_rank(instance, all[g].physicalDevices[d], pref));
+        ranked.emplace_back(best, g);
+    }
+    std::sort(ranked.begin(), ranked.end());   /* the same rank: the driver's order */
+    uint32_t n = std::min(*count, total);
+    for (uint32_t i = 0; i < n; i++) {
+        void *next = groups[i].pNext;
+        groups[i] = all[ranked[i].second];
+        groups[i].pNext = next;
+    }
+    *count = n;
+    *r = n < total ? VK_INCOMPLETE : rc;
+    return true;
+}
 static VkResult tt_wrap_enum_pd_groups_impl(PFN_vkEnumeratePhysicalDeviceGroups fn, VkInstance instance, uint32_t *count, VkPhysicalDeviceGroupProperties *groups)
 {
     if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
-    VkResult r = fn(instance, count, groups);
+    VkResult r;
+    if (!enum_pd_groups_ranked(fn, instance, count, groups, &r)) r = fn(instance, count, groups);
     if (r == VK_SUCCESS || r == VK_INCOMPLETE) {
         tt_nostop_refresh();
         if (groups && count && *count) {
