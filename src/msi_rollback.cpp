@@ -21,6 +21,7 @@
 #include "util/xattr_copy.h"
 #include "util/reg_list.h"
 #include <algorithm>
+#include <set>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -217,6 +218,9 @@ struct ExecuteLock {
     ExecuteLock(const ExecuteLock &) = delete;
     ExecuteLock &operator=(const ExecuteLock &) = delete;
 };
+/* the list's name once the product is registered: nothing in it is put back, the new files belong to what the registry says (until the
+ * registry is undone as well: IND-1) */
+static const char KEPT[] = "/kept-list";
 /* a run's own folder (bug, review 182 F2: tt<pid>-<n> was reused after a crash, pids repeat), locked while the
  * run lives: the lock goes with a run that dies, and the next installation sweeps the folder */
 static std::string backup_dir(Journal *j)   /* j: the outermost one */
@@ -268,7 +272,7 @@ static std::string backup_dir(Journal *j)   /* j: the outermost one */
     if (fd < 0) return std::string();
     flock(fd, LOCK_EX | LOCK_NB);
     j->lock = fd;
-    j->list = openat(fd, "list", O_WRONLY | O_CREAT | O_EXCL | O_APPEND | O_CLOEXEC, 0600);
+    j->list = openat(fd, j->registered ? KEPT + 1 : "list", O_WRONLY | O_CREAT | O_EXCL | O_APPEND | O_CLOEXEC, 0600);
     while (!c_root.empty() && c_root.back() == '/') c_root.pop_back();
     return j->dir = c_root + "/" + cfg_name + "/" + sub;
 }
@@ -315,6 +319,15 @@ void rb_alive()
     if (Journal *j = journal; j && (j = outermost(j))->list >= 0) futimens(j->list, nullptr);
 }
 
+void rb_registered()
+{
+    if (!journal) return;
+    Journal *o = outermost(journal);
+    if (o->registered) return;
+    o->registered = journal;
+    if (o->list >= 0) rename((o->dir + "/list").c_str(), (o->dir + KEPT).c_str());
+}
+
 static __thread bool refused;
 bool rb_refused() { return refused; }
 bool rb_file(const ustr &win, bool keep)
@@ -331,6 +344,7 @@ bool rb_file(const ustr &win, bool keep)
         return false;
     }
     if (!S_ISREG(st.st_mode)) return false;
+    auto not_saved = [&] { j->seen.erase("f" + u); refused = true; return false; };   /* (the next one that asks is refused, too) */
     Journal *o = outermost(j);
     std::string d = backup_dir(o), name = std::to_string(o->saved++) + ".rbf";
     std::string b = d + "/" + name;
@@ -342,11 +356,11 @@ bool rb_file(const ustr &win, bool keep)
     if (d.empty() || !save()) {   /* no room there: beside the file, where a move needs none */
         b = u + ".XXXXXX.rbf";
         const int fd = mkostemps(b.data(), 4, O_CLOEXEC);
-        if (fd < 0) { refused = true; return false; }
+        if (fd < 0) return not_saved();
         (void)!fchmod(fd, st.st_mode & 07777);
         close(fd);
         name = b;
-        if (!save()) { unlink(b.c_str()); refused = true; return false; }
+        if (!save()) { unlink(b.c_str()); return not_saved(); }
     }
     j->backups.push_back(b);
     mode_t mode = st.st_mode;
@@ -378,7 +392,8 @@ void rb_push(std::function<void()> f) { if (journal) journal->undo.push_back(std
 /* ------------------------------------------------------------------ an installation that died */
 
 /* Its process is gone (fd, its folder, was locked by it and is ours now): what it saved goes back, newest first, where nothing is or what
- * is there was changed no later than its last sign of life, the list's time (rb_alive), so by it. Everything else stays: a file changed
+ * is there was changed no later than its last sign of life, the list's time (rb_alive), so by it, and nothing once its product was
+ * registered (rb_registered). Everything else stays: a file changed
  * since is not overwritten, and its old state, like every backup that has no entry (older versions of Titania wrote none), is kept in
  * Config.Msi itself, with the list beside it. Registry values are not in the list */
 static void undo_dead(int fd, const std::string &dir)
@@ -386,7 +401,9 @@ static void undo_dead(int fd, const std::string &dir)
     std::vector<uint8_t> d;
     struct stat done, life = {};
     const bool committed = !fstatat(fd, "done", &done, AT_SYMLINK_NOFOLLOW);   /* it died while it deleted its backups */
-    const std::string list = dir + (committed ? "/done" : "/list");
+    const bool registered = !fstatat(fd, KEPT + 1, &done, AT_SYMLINK_NOFOLLOW);
+    const std::string list = dir + (committed ? "/done" : registered ? KEPT : "/list");
+    std::set<std::string> back;   /* what is back already: an older entry for the same file is the state before it */
     bool clock = false, kept = false;
     if (int l = tt_open_regular_ro(list.c_str(), &life); l >= 0) { clock = tt_ctime_proof(l, life); close(l); }
     tt_read_regular_file(list.c_str(), d, 256u << 20);
@@ -396,7 +413,7 @@ static void undo_dead(int fd, const std::string &dir)
         const std::string *r = &f[i * L_FIELDS], &u = r[L_UNIX];
         const std::string now = unix_path(u16(r[L_WIN].c_str()));
         if (strcasecmp(now.c_str(), u.c_str())) continue;   /* the prefix or the drive is elsewhere now */
-        if (r[L_BACKUP].empty()) { if (!committed) mkdir(u.c_str(), 0755); continue; }
+        if (r[L_BACKUP].empty()) { if (!committed && !registered) mkdir(u.c_str(), 0755); continue; }
         const bool by = beside(r[L_BACKUP], u);
         if (!by && r[L_BACKUP].find('/') != std::string::npos) continue;
         const std::string b = by ? r[L_BACKUP] : dir + "/" + r[L_BACKUP];
@@ -408,14 +425,18 @@ static void undo_dead(int fd, const std::string &dir)
         const int t = open(now.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC);
         if (t < 0) put = errno == ENOENT;
         else {
-            put = clock && !fstat(t, &us) && S_ISREG(us.st_mode) && tt_ctime_proof(t, us) &&
+            put = back.count(now) || (clock && !fstat(t, &us) && S_ISREG(us.st_mode) && tt_ctime_proof(t, us) &&
                   (us.st_ctim.tv_sec < life.st_mtim.tv_sec || (us.st_ctim.tv_sec == life.st_mtim.tv_sec && us.st_ctim.tv_nsec &&
-                                                               us.st_ctim.tv_nsec <= life.st_mtim.tv_nsec));
+                                                               us.st_ctim.tv_nsec <= life.st_mtim.tv_nsec)));
             close(t);
         }
-        if (put) { rb_log("%s is put back, an installation that ended in the middle had changed it", u.c_str()); move_back(b, t < 0 ? u : now, bs.st_mode); }
+        if (put && !registered) {
+            rb_log("%s is put back, an installation that ended in the middle had changed it", u.c_str());
+            move_back(b, t < 0 ? u : now, bs.st_mode);
+            back.insert(t < 0 ? u : now);
+        }
         else {
-            rb_log("%s was changed since an installation ended in the middle, its old state is %s", u.c_str(), (by ? b : keep_file(b)).c_str());
+            rb_log("%s stays as it is, its state before an installation that ended in the middle is %s", u.c_str(), (by ? b : keep_file(b)).c_str());
             kept = true;
         }
     }
@@ -424,7 +445,7 @@ static void undo_dead(int fd, const std::string &dir)
     if (!in) { if (dfd >= 0) close(dfd); return; }
     while (struct dirent *e = tt_readdir(in)) {
         const size_t n = strlen(e->d_name);
-        if (e->d_type == DT_DIR || !strcmp(e->d_name, "list") || !strcmp(e->d_name, "done")) continue;
+        if (e->d_type == DT_DIR || !strcmp(e->d_name, "list") || !strcmp(e->d_name, "done") || !strcmp(e->d_name, KEPT + 1)) continue;
         if (committed || n < 4 || strcmp(e->d_name + n - 4, ".rbf")) { unlinkat(fd, e->d_name, 0); continue; }
         rb_log("a file of an installation that ended in the middle is kept as %s", keep_file(dir + "/" + e->d_name).c_str());
         kept = true;
@@ -463,16 +484,16 @@ void rb_sweep(Package *log)
 static void clear(Journal &j, bool committed = false)
 {
     const bool own = !j.dir.empty();
-    if (own && committed) rename((j.dir + "/list").c_str(), (j.dir + "/done").c_str());
+    if (own && committed) rename((j.dir + (j.registered ? KEPT : "/list")).c_str(), (j.dir + "/done").c_str());
     for (auto &b : j.backups) unlink(b.c_str());   /* restored ones are gone already */
     if (own) {
-        for (const char *n : { "/list", "/done" }) unlink((j.dir + n).c_str());
+        for (const char *n : { "/list", "/done", KEPT }) unlink((j.dir + n).c_str());
         rmdir(j.dir.c_str());
         rmdir(j.dir.substr(0, j.dir.rfind('/')).c_str());
     }
     if (j.list >= 0) close(j.list);
     if (j.lock >= 0) close(j.lock);
-    j.undo.clear(); j.seen.clear(); j.backups.clear(); j.dir.clear(); j.late.clear(); j.lock = j.list = -1; j.keep.clear();
+    j.undo.clear(); j.seen.clear(); j.backups.clear(); j.dir.clear(); j.late.clear(); j.lock = j.list = -1; j.registered = nullptr; j.keep.clear();
 }
 void rb_replay(Journal &j, Package *log)
 {
@@ -480,6 +501,10 @@ void rb_replay(Journal &j, Package *log)
     Package *prev_log = replaying;
     journal = nullptr;   /* undoing records nothing */
     replaying = log;
+    if (Journal *o = outermost(&j); o->registered == &j) {   /* the registration is undone, too */
+        o->registered = nullptr;
+        if (o->list >= 0) rename((o->dir + KEPT).c_str(), (o->dir + "/list").c_str());
+    }
     std::vector<std::function<void()>> u;
     u.swap(j.undo);
     for (auto it = u.rbegin(); it != u.rend(); ++it) (*it)();
@@ -495,6 +520,7 @@ void rb_commit(Journal &j, Package *owner)
         j.parent = nullptr;
         /* a nested installation's changes are the outer one's to undo; its backups stay where they are until then */
         if (owner) {
+            if (Journal *o = outermost(outer); o->registered == &j) o->registered = outer;
             bool had_undo = !j.undo.empty();
             for (auto &f : j.undo) outer->undo.push_back(std::move(f));
             for (auto &b : j.backups) outer->backups.push_back(b);

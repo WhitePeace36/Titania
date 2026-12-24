@@ -1197,12 +1197,11 @@ WINAPI LONG tt_AddDelBackupEntryW(const WCHAR *file_list, const WCHAR *backup_di
     static const char16_t sec[] = u"backup";
     static const char16_t val_add[] = u"-1,0,0,0,0,0,-1";
     const WCHAR *val = (flags & AADBE_ADD_ENTRY) ? (const WCHAR *)val_add : nullptr;
-    LONG hr = HR_S_OK;
     if (flags & (AADBE_ADD_ENTRY | AADBE_DEL_ENTRY)) {
-        for (const ustr &f : files) if (!write_ini((const WCHAR *)sec, wc(f), val, wc(ini)) && val) hr = HR_E_FAIL;
+        for (const ustr &f : files) write_ini((const WCHAR *)sec, wc(f), val, wc(ini));   /* (recorded: no folder for it is no error) */
     }
     set_attr(wc(ini), 0x03 /* FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN */);
-    return hr;
+    return HR_S_OK;
 }
 
 WINAPI LONG tt_AddDelBackupEntryA(const char *file_list, const char *backup_dir, const char *base_name, DWORD flags)

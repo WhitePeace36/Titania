@@ -9,6 +9,7 @@ export TITANIA_PREFIX="$P/pfx"; mkdir "$P/pfx"
 case $1 in
 dead)   set -- dead app ;;
 beside) set -- dead tt_far_app; export TT_QUOTA_CUT=1 TT_QUOTA_IN=Config.Msi LD_PRELOAD="$F" ;;
+cab)    export TT_DIE_IN=f2.dat.tt-msi LD_PRELOAD="$F" ;;
 refused) export TT_QUOTA_CUT=1 TT_QUOTA_IN=.rbf LD_PRELOAD="$F" ;;
 sound)  export LD_PRELOAD="$F" ;;
 tasks)  set -- tasks "Z:$P/pfx" ;;

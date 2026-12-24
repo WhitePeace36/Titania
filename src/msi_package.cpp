@@ -1530,6 +1530,7 @@ static UINT install_medium(Package *p, const InstallJob &job, const std::vector<
         rb_file(f.target);
         if (rb_refused() || !k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW")(wc(src), wc(f.target), FALSE))
             return fail(p, u"Could not write the file " + f.target);
+        rb_alive();
         p->log("File: %s installed from %s", u8(f.target).c_str(), u8(src).c_str());
     }
     if (from_cab.empty()) return ERROR_SUCCESS;
@@ -1714,6 +1715,7 @@ static UINT install_medium(Package *p, const InstallJob &job, const std::vector<
             rb_file(tmp_w);
             if (tmp_u.empty() || rename(ao.tmp.c_str(), tmp_u.c_str())) { p->log("cannot write %s: %s", tmp_u.c_str(), strerror(errno)); return false; }
             ao.tmp.clear();
+            rb_alive();
             copy_src = tmp_u;
             if (!schedule_pending_rename(p, tmp_w, f0.target)) { p->log("cannot replace %s at the next start", u8(f0.target).c_str()); return false; }
             p->log("File: %s in use, scheduled pending rename from %s", u8(f0.target).c_str(), u8(tmp_w).c_str());
@@ -1723,6 +1725,7 @@ static UINT install_medium(Package *p, const InstallJob &job, const std::vector<
             if (rb_refused()) { p->log("cannot save %s: %s", ao.dst.c_str(), strerror(errno)); return false; }
             if (rename(ao.tmp.c_str(), ao.dst.c_str())) { p->log("cannot write %s: %s", ao.dst.c_str(), strerror(errno)); return false; }
             ao.tmp.clear();
+            rb_alive();
             p->log("File: %s installed (%llu bytes)", u8(f0.target).c_str(), (unsigned long long)ao.written);
         }
         for (size_t ti = 1; ti < targets[idx].size(); ti++) {
@@ -1732,6 +1735,7 @@ static UINT install_medium(Package *p, const InstallJob &job, const std::vector<
             drop_staged(f.target);
             rb_file(f.target);
             if (rb_refused() || u.empty() || !copy_file_atomic(copy_src, u)) { p->log("cannot write %s: %s", u.c_str(), strerror(errno)); return false; }
+            rb_alive();
             p->log("File: %s installed (%llu bytes)", u8(f.target).c_str(), (unsigned long long)ao.written);
         }
         active.erase(it);

@@ -2,6 +2,8 @@
  * The only copy of something is not deleted before its replacement is there (batch INSTALL-DATA). PART:
  *   dead DIR   an installation is killed in the middle: the next one puts back what it had moved away or changed, but not over a file that was changed since;
  *              nothing while the first one still runs. DIR "tt_far..." with list_faults.so and $TT_QUOTA_IN=Config.Msi: the backups are beside the files
+ *   late       killed when its product is registered: the new files stay, the old ones are only kept
+ *   cab        with list_faults.so and $TT_DIE_IN: killed while it unpacks a cabinet: the file it had just replaced goes back too
  *   refused    with list_faults.so and $TT_QUOTA_IN=.rbf: no copy of the .ini file can be made: the installation fails, the file is as it was
  *   regs       advpack's saved registry values stay when they cannot be put back, and the caller is told
  *   numbers    two programs that save files under one base name each keep their backups; an .ini file that cannot be written is told
@@ -71,7 +73,8 @@ static HANDLE self(const char *args)   /* this program again */
     return pi.hProcess;
 }
 
-/* ---- dead ---- */
+/* ---- dead, late, cab, refused ---- */
+#define CODE "{7E7A1D01-1440-4A10-9B1D-0D15EA5E1440}"
 static void sql(MSIHANDLE db, const char *q)
 {
     MSIHANDLE v = 0; UINT r = MsiDatabaseOpenViewA(db, q, &v);
@@ -79,7 +82,9 @@ static void sql(MSIHANDLE db, const char *q)
     CHECK(!r, "%s: %u", q, r);
 }
 /* installs f1.dat and f2.dat, deletes *.txt in its folder and in SUB, and SUB, changes app.ini; with DIE=1 it starts the action Fail after that */
-static void make_package(void)
+enum { REGISTERS = 1, FROM_CAB = 2, TWO_ROWS = 4 };   /* it registers a product; its files are in msi_mszip.cab; two rows that remove a key of app.ini */
+static const char *pkg = D "\\p.msi";
+static void make_package(int how)
 {
     static const char *const q[] = {
         "CREATE TABLE `Directory` (`Directory` CHAR(72) NOT NULL, `Directory_Parent` CHAR(72), `DefaultDir` CHAR(255) NOT NULL PRIMARY KEY `Directory`)",
@@ -108,9 +113,26 @@ static void make_package(void)
     static const char *const seq[] = { "'CostInitialize', 800", "'FileCost', 900", "'CostFinalize', 1000", "'InstallInitialize', 1500", "'RemoveFiles', 3500", "'InstallFiles', 4000",
         "'WriteIniValues', 5100", "'InstallExecute', 6400", "'InstallFinalize', 6600" };
     MSIHANDLE db = 0; char c[200];
-    CHECK(!MsiOpenDatabaseA(D "\\p.msi", MSIDBOPEN_CREATEDIRECT, &db));
+    static const char *const registers[] = {
+        "CREATE TABLE `Property` (`Property` CHAR(72) NOT NULL, `Value` LONGCHAR NOT NULL PRIMARY KEY `Property`)",
+        "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductCode', '" CODE "')", "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductName', 'ttid')",
+        "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductVersion', '1.0.0')", "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductLanguage', '1033')",
+        "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('RegisterProduct', 6100)", "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('PublishProduct', 6200)" };
+    static const char *const cab[] = {
+        "DELETE FROM `File`", "DELETE FROM `Media`", "INSERT INTO `Media` (`DiskId`, `LastSequence`, `Cabinet`) VALUES (1, 3, 'msi_mszip.cab')",
+        "INSERT INTO `File` (`File`, `Component_`, `FileName`, `FileSize`, `Attributes`, `Sequence`) VALUES ('f_big', 'C1', 'f1.dat', 100000, 16384, 1)",
+        "INSERT INTO `File` (`File`, `Component_`, `FileName`, `FileSize`, `Attributes`, `Sequence`) VALUES ('f_text', 'C1', 'f2.dat', 23, 16384, 3)" };
+    static const char *const rows[] = {
+        "CREATE TABLE `RemoveIniFile` (`RemoveIniFile` CHAR(72) NOT NULL, `FileName` CHAR(255) NOT NULL, `DirProperty` CHAR(72), `Section` CHAR(96) NOT NULL, `Key` CHAR(128) NOT NULL, `Value` CHAR(255), `Action` SHORT NOT NULL, `Component_` CHAR(72) NOT NULL PRIMARY KEY `RemoveIniFile`)",
+        "INSERT INTO `RemoveIniFile` (`RemoveIniFile`, `FileName`, `DirProperty`, `Section`, `Key`, `Action`, `Component_`) VALUES ('i1', 'app.ini', 'WHERE', 'a', 'key', 2, 'C1')",
+        "INSERT INTO `RemoveIniFile` (`RemoveIniFile`, `FileName`, `DirProperty`, `Section`, `Key`, `Action`, `Component_`) VALUES ('i2', 'app.ini', 'WHERE', 'a', 'key', 2, 'C1')",
+        "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('RemoveIniValues', 3400)" };
+    CHECK(!MsiOpenDatabaseA(pkg, MSIDBOPEN_CREATEDIRECT, &db));
     for (size_t i = 0; i < ARRAYSIZE(q); i++) sql(db, q[i]);
     for (size_t i = 0; i < ARRAYSIZE(seq); i++) { snprintf(c, sizeof c, "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES (%s)", seq[i]); sql(db, c); }
+    if (how & REGISTERS) for (size_t i = 0; i < ARRAYSIZE(registers); i++) sql(db, registers[i]);
+    if (how & FROM_CAB) for (size_t i = 0; i < ARRAYSIZE(cab); i++) sql(db, cab[i]);
+    if (how & TWO_ROWS) for (size_t i = 0; i < ARRAYSIZE(rows); i++) sql(db, rows[i]);
     CHECK(!MsiDatabaseCommit(db)); MsiCloseHandle(db);
     put(D "\\f1.dat", "new f1"); put(D "\\f2.dat", "new f2");
 }
@@ -119,7 +141,7 @@ static UINT install(const char *dir, const char *more)
     char c[4 * MAX_PATH];
     MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
     snprintf(c, sizeof c, "TARGETDIR=\"%s\" WHERE=\"%s\" SUB=\"%s\\sub\" REINSTALLMODE=amus %s", dir, dir, dir, more);
-    return MsiInstallProductA(D "\\p.msi", c);
+    return MsiInstallProductA(pkg, c);
 }
 static INT CALLBACK stops(LPVOID ctx, UINT type, LPCSTR msg)   /* everything is done, nothing is committed: stay there until somebody ends us */
 {
@@ -141,7 +163,7 @@ static void dead(const char *leaf)
     const BOOL beside = !strncmp(leaf, "tt_far", 6);
     snprintf(dir, sizeof dir, D "\\%s", leaf);
     const char *kept = beside ? dir : SAVED;
-    make_package(); app(dir);
+    make_package(0); app(dir);
     HANDLE there = CreateEventA(NULL, FALSE, FALSE, "ttid_there");
     snprintf(c, sizeof c, "stops %s", dir);
     HANDLE h[2] = { there, self(c) };
@@ -164,29 +186,75 @@ static void dead(const char *leaf)
     char *(CDECL *unix_name)(const WCHAR *) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "wine_get_unix_file_name");
     char *u = unix_name(L"C:\\ttid\\whole");
     snprintf(c, sizeof c, "0.rbf\n%s\nC:\\ttid\\whole\n1:1\n14 1700000000.000000000\n", u); HeapFree(GetProcessHeap(), 0, u);
-    Sleep(20); put(SAVED "\\ttPART12\\list", c);
+    /* one saved a file twice, for a product it removed and for itself: the first state is the old one */
+    char two[3 * MAX_PATH]; u = unix_name(L"C:\\ttid\\two");
+    CHECK(CreateDirectoryA(SAVED "\\ttTWO123", NULL)); put(D "\\two", "v3");
+    for (int i = 0; i < 2; i++) {
+        const char *b = i ? SAVED "\\ttTWO123\\1.rbf" : SAVED "\\ttTWO123\\0.rbf"; FILETIME t; LONGLONG v = (1700000000 + 11644473600LL) * 10000000;
+        put(b, i ? "v2" : "v1"); memcpy(&t, &v, 8);
+        HANDLE f = CreateFileA(b, FILE_WRITE_ATTRIBUTES, 7, NULL, OPEN_EXISTING, 0, NULL); CHECK(SetFileTime(f, NULL, NULL, &t)); CloseHandle(f);
+        snprintf(two + (i ? strlen(two) : 0), MAX_PATH, "%d.rbf\n%s\nC:\\ttid\\two\n1:1\n2 1700000000.000000000\n", i, u);
+    }
+    HeapFree(GetProcessHeap(), 0, u);
+    Sleep(20); put(SAVED "\\ttPART12\\list", c); put(SAVED "\\ttTWO123\\list", two);
     Sleep(200);   /* (the time of a file proves nothing within its last 0.1 s) */
 
     CHECK(!install(D "\\none", ""));
     HOLDS(in(dir, "a.txt"), "old a"); HOLDS(in(dir, "sub\\b.txt"), "old b"); HOLDS(in(dir, "app.ini"), "[a]\r\nkey=old\r\n"); HOLDS(in(dir, "f1.dat"), "old f1");
     HOLDS(in(dir, "user.txt"), "by the user"); HOLDS(in(dir, "f2.dat"), "edited"); HOLDS(D "\\whole", "the whole file");
-    CHECK(GONE(SAVED "\\ttOLD123") && GONE(SAVED "\\ttDONE12") && GONE(SAVED "\\ttPART12"));
+    if (!beside) HOLDS(D "\\two", "v1");
+    CHECK(GONE(SAVED "\\ttTWO123") && GONE(SAVED "\\ttOLD123") && GONE(SAVED "\\ttDONE12") && GONE(SAVED "\\ttPART12"));
     CHECK(!install(D "\\none", ""));   /* and the one after it leaves the kept ones alone */
     CHECK(with(kept, "*.rbf", "old user") == 1 && with(kept, "*.rbf", "old f2") == 1, "the old state of a changed file is lost");
     if (!beside) CHECK(with(SAVED, "*.rbf", "of an older version") == 1 && with(SAVED, "*.rbf", "the wh") == 1);   /* (else list_faults.so cuts what is written there) */
-    CHECK(with(SAVED, "*.rbf", NULL) == 4 - 2 * beside && with(dir, "*.rbf", NULL) == 2 * beside, "%d, %d", with(SAVED, "*.rbf", NULL), with(dir, "*.rbf", NULL));
+    CHECK(with(SAVED, "*.rbf", NULL) == 4 && with(dir, "*.rbf", NULL) == 2 * beside, "%d, %d", with(SAVED, "*.rbf", NULL), with(dir, "*.rbf", NULL));
     CHECK(with(SAVED, "*-list", "user.txt") == 1, "nothing tells where the kept file belongs");
 
     /* one that succeeds leaves no backup and no empty folder */
     CHECK(!install(dir, ""));
     CHECK(GONE(in(dir, "sub")), "the empty folder stays"); HOLDS(in(dir, "f1.dat"), "new f1");
-    CHECK(with(dir, "*.rbf", NULL) == 2 * beside && with(SAVED, "*.rbf", NULL) == 4 - 2 * beside);
+    CHECK(with(dir, "*.rbf", NULL) == 2 * beside && with(SAVED, "*.rbf", NULL) == 4);
 }
 
+static void late(void)
+{
+    const char *dir = D "\\app"; HANDLE there = CreateEventA(NULL, FALSE, FALSE, "ttid_there"); INSTALLSTATE i;
+    make_package(REGISTERS);
+    /* one that lives and fails after that puts its own files back, as ever */
+    app(D "\\app2");
+    CHECK(install(D "\\app2", "DIE=1") == ERROR_INSTALL_FAILURE);
+    HOLDS(D "\\app2\\f1.dat", "old f1"); HOLDS(D "\\app2\\sub\\b.txt", "old b"); CHECK(GONE(SAVED) && MsiQueryProductStateA(CODE) == INSTALLSTATE_UNKNOWN);
+    app(dir);
+    HANDLE h[2] = { there, self("stops " D "\\app") };
+    CHECK(WaitForMultipleObjects(2, h, FALSE, 30000) == WAIT_OBJECT_0, "the installation did not get there");
+    CHECK(TerminateProcess(h[1], 7) && !WaitForSingleObject(h[1], 10000));
+    i = MsiQueryProductStateA(CODE); CHECK(i == INSTALLSTATE_DEFAULT, "%d", i);
+    Sleep(200);
+    pkg = D "\\q.msi"; make_package(0);   /* another product */
+    CHECK(!install(D "\\none", ""));
+    i = MsiQueryProductStateA(CODE); CHECK(i == INSTALLSTATE_DEFAULT, "%d", i);
+    HOLDS(in(dir, "f1.dat"), "new f1"); HOLDS(in(dir, "f2.dat"), "new f2"); HOLDS(in(dir, "app.ini"), "[a]\r\nkey=new\r\n");
+    CHECK(GONE(in(dir, "a.txt")) && GONE(in(dir, "sub")));
+    CHECK(with(SAVED, "*.rbf", "old f1") == 1 && with(SAVED, "*.rbf", "old a") == 1 && with(SAVED, "*.rbf", NULL) == 6, "%d are kept", with(SAVED, "*.rbf", NULL));
+    CHECK(with(SAVED, "*-list", "f1.dat") == 1);
+}
+static void from_cab(void)
+{
+    const char *dir = D "\\app"; DWORD e = 0;
+    make_package(FROM_CAB); app(dir);
+    CHECK(CopyFileA("msi_mszip.cab", D "\\msi_mszip.cab", FALSE), "%lu", GLE);
+    HANDLE h = self("stops " D "\\app"); CHECK(!WaitForSingleObject(h, 30000) && GetExitCodeProcess(h, &e) && e != 3, "%lu", e);
+    CHECK(strcmp(text_of(in(dir, "f1.dat")), "old f1") && GONE(in(dir, "a.txt")), "it did not get there"); HOLDS(in(dir, "f2.dat"), "old f2");
+    Sleep(200);
+    pkg = D "\\q.msi"; make_package(0);
+    CHECK(!install(D "\\none", ""));
+    HOLDS(in(dir, "f1.dat"), "old f1"); HOLDS(in(dir, "f2.dat"), "old f2"); HOLDS(in(dir, "a.txt"), "old a");
+    CHECK(GONE(SAVED), "%d are kept", with(SAVED, "*.rbf", NULL));
+}
 static void no_backup(void)
 {
     const char *dir = D "\\app"; UINT r;
-    make_package(); app(dir);
+    make_package(TWO_ROWS); app(dir);
     r = install(dir, ""); CHECK(r == ERROR_INSTALL_FAILURE, "%u", r);
     HOLDS(in(dir, "app.ini"), "[a]\r\nkey=old\r\n"); HOLDS(in(dir, "a.txt"), "old a"); HOLDS(in(dir, "sub\\b.txt"), "old b"); HOLDS(in(dir, "f1.dat"), "old f1");
     CHECK(!with(dir, "*.rbf", NULL) && GONE(SAVED));
@@ -286,6 +354,9 @@ static void numbers(void)
     /* the backup would never be found again */
     CreateDirectoryA(D "\\bak\\noini.ini", NULL);
     hr = files(f[0], "noini", SAVE); CHECK(hr == E_FAIL && !with(D "\\bak", "noini_*.bak", NULL), "%08lx", hr);
+    /* recorded on Windows 11 (advpack:files, files.c:149): no folder for the .ini file is no error here */
+    hr = ((HRESULT (WINAPI *)(LPCSTR, LPCSTR, LPCSTR, DWORD))(void *)GetProcAddress(GetModuleHandleA("advpack.dll"), "AddDelBackupEntryA"))("one\0two\0", D "\\missing", "foobar", 1 /* AADBE_ADD_ENTRY */);
+    CHECK(hr == S_OK, "%08lx", hr);
 }
 
 /* ---- sound ---- */
@@ -392,9 +463,11 @@ int main(int argc, char **argv)
     save_reg = (void *)GetProcAddress(a, "RegSaveRestoreA"); restore_all = (void *)GetProcAddress(a, "RegRestoreAllA");
     save_files = (void *)GetProcAddress(a, "FileSaveRestoreA"); reg_inf = (void *)GetProcAddress(a, "RegSaveRestoreOnINFA");
     if (!strcmp(part, "saves")) return files(argv[2], "bk", SAVE) != S_OK;
-    if (!strcmp(part, "stops")) { MsiSetExternalUIA(stops, INSTALLLOGMODE_ACTIONSTART, NULL); install(argv[2], "DIE=1"); return 1; }
+    if (!strcmp(part, "stops")) { MsiSetExternalUIA(stops, INSTALLLOGMODE_ACTIONSTART, NULL); install(argv[2], "DIE=1"); return 3; }
     CHECK(CreateDirectoryA(D, NULL), "%lu", GLE);
     if (!strcmp(part, "dead")) dead(argv[2]);
+    else if (!strcmp(part, "late")) late();
+    else if (!strcmp(part, "cab")) from_cab();
     else if (!strcmp(part, "refused")) no_backup();
     else if (!strcmp(part, "regs")) regs();
     else if (!strcmp(part, "numbers")) numbers();
