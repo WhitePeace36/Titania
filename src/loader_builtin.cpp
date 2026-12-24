@@ -728,6 +728,25 @@ const char *tt_loader::builtin_group(const char *lname /* lowercase, no .dll */,
     return NULL;
 }
 
+/* The DLLs that are loaded with a system DLL, in the order and spelling of Windows 11 26100 (each by LoadLibrary in a program
+ * without a C runtime of its own: RUN18 CQ 11). Not here: msvcp_win.dll (with user32, shell32, ole32), Titania has none.
+ * No cycles: each DLL holds a reference to those of its line. */
+const char *const *tt_loader::builtin_deps(const char *lname)
+{
+    static const struct { const char *dll, *deps[11]; } tab[] = {
+        { "advapi32", { "msvcrt.dll", "sechost.dll", "RPCRT4.dll" } },
+        { "ws2_32", { "ucrtbase.dll", "RPCRT4.dll" } },
+        { "user32", { "win32u.dll", "GDI32.dll", "gdi32full.dll", "ucrtbase.dll", "IMM32.DLL" } },
+        { "shell32", { "ucrtbase.dll", "USER32.dll", "win32u.dll", "GDI32.dll", "gdi32full.dll", "wintypes.dll", "combase.dll", "RPCRT4.dll", "IMM32.DLL" } },
+        { "ole32", { "ucrtbase.dll", "GDI32.dll", "win32u.dll", "gdi32full.dll", "USER32.dll", "combase.dll", "RPCRT4.dll", "IMM32.DLL" } },
+        { "wintrust", { "msvcrt.dll", "RPCRT4.dll", "CRYPT32.dll", "ucrtbase.dll", "MSASN1.dll" } },
+        { "crypt32", { "ucrtbase.dll" } },
+        { "winhttp", { "ucrtbase.dll", "sechost.dll" } },
+    };
+    for (const auto &t : tab) if (!strcmp(lname, t.dll)) return t.deps;
+    return nullptr;
+}
+
 /* TITANIA_DLLOVERRIDES="d3dcompiler_47=b;d3d11=n" (WINEDLLOVERRIDES syntax; a trailing *
  * matches a prefix): b = always the builtin, even when a native copy exists (next to the program,
  * in the prefix); n = native only, no builtin fallback. System DLLs (builtins[]) stay builtin.

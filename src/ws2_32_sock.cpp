@@ -29,6 +29,12 @@ static int socket_triple(int *af, int *type, int *proto)
     }
     return 0;
 }
+/* Windows loads the provider with the first socket (RUN18 CQ 11); it stays */
+static bool provider_loaded;
+static __attribute__((noinline, cold)) void provider_load(void)
+{
+    if (tt_thread_has_teb() && !__atomic_exchange_n(&provider_loaded, true, __ATOMIC_ACQ_REL)) tt_load_library("mswsock.dll", nullptr);
+}
 static WINAPI SOCKET tt_WSASocketW(int af, int type, int proto, WSAPROTOCOL_INFOW_ *info, unsigned g, DWORD flags)
 {
     if (not_started()) return INVALID_SOCKET;
@@ -84,6 +90,7 @@ static WINAPI SOCKET tt_WSASocketW(int af, int type, int proto, WSAPROTOCOL_INFO
     SOCKET s = sock_publish(o, !(flags & WSA_FLAG_NO_HANDLE_INHERIT));
     TT_TRACE("socket(af %d, type %d, proto %d, flags %#x) -> %p fd %d\n", af, type, proto, (unsigned)flags, (void *)s, fd);
     if (s == INVALID_SOCKET) { close(fd); return s; }
+    if (__builtin_expect(!__atomic_load_n(&provider_loaded, __ATOMIC_RELAXED), 0)) provider_load();
     wsa_ok(0);
     return s;
 }

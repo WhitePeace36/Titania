@@ -50,6 +50,7 @@ static bool hooked_builtin_drop(tt_module *m)
         if (*it == m) { hooked_builtin_attached.erase(it); return true; }
     return false;
 }
+static void builtin_release_deps(tt_module *m);
 static HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nullptr, DWORD flags = 0, const void *caller = nullptr)
 {
     load_init_status = 0;
@@ -103,6 +104,7 @@ static HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nullptr, DWORD flags = 0,
                     notify_dll(m, 2 /* LDR_DLL_NOTIFICATION_REASON_UNLOADED */);
                     builtin_listed(m, false);
                     if (m->ldr) m->ldr->EntryPoint = m->entry;
+                    builtin_release_deps(m);
                 } else {
                     ldr_sync_refs(m);
                 }
@@ -718,6 +720,16 @@ void tt_loader::release_and_collect(tt_module *m)
 {
     if (release_module(m)) collect_cycle(m);
 }
+/* m, a builtin, is unloaded: so are the DLLs loaded with it that nothing else holds (builtin_load_deps) */
+static void builtin_release_deps(tt_module *m)
+{
+    if (!m->nimport_deps || m->refcount > 0) return;   /* (a callback of the unload loaded it again) */
+    std::vector<void *> held;
+    for (int i = 0; i < m->nimport_deps; i++) held.push_back(m->import_deps[i]->base);
+    free(m->import_deps);
+    m->import_deps = NULL; m->nimport_deps = 0;
+    for (void *base : held) if (tt_module *d = tt::find_module_by_addr_locked(base)) release_and_collect(d);
+}
 unsigned tt_loader::module_releases;
 /* a snapshot's temporary references: only when a callback gave a reference back meanwhile can they be all that still
  * holds a cycle (thread start and exit stay plain decrements, no graph walk) */
@@ -758,6 +770,7 @@ bool tt_loader::release_module(tt_module *m)
             record_unload(m, pe);
             tt_alt_res_unload((HMODULE)m->base);
             if (m->ldr) m->ldr->EntryPoint = m->entry;
+            builtin_release_deps(m);
             return false;
         }
         ldr_sync_refs(m);

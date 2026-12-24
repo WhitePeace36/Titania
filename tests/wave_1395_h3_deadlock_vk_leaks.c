@@ -1096,13 +1096,13 @@ static void test_win32u_lazy_addr_index(void)
 {
     HMODULE hk32 = GetModuleHandleA("kernel32.dll");
     FARPROC pCreateFileW = GetProcAddress(hk32, "CreateFileW");
-    CHECK(GetModuleHandleA("win32u.dll") == NULL, "win32u.dll unexpectedly loaded before test_win32u_lazy_addr_index");
-    /* Force BuiltinAddrIndex creation while w32_export_tab.count == 0 */
+    /* this program imports ole32, which brings win32u (recorded on Windows 11 26100 for this line); test_loaded_modules_1440 has
+     * the same steps in a program without it */
+    CHECK(GetModuleHandleA("win32u.dll") != NULL, "win32u.dll did not come with ole32.dll");
     HMODULE hm = NULL;
     BOOL ok0 = GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                                   (LPCSTR)pCreateFileW, &hm);
     CHECK(ok0 && hm == hk32, "Pre-win32u FROM_ADDRESS(CreateFileW) failed");
-    /* Now load win32u.dll (populates w32_export_tab.count from 0 -> N) */
     HMODULE hw32 = LoadLibraryA("win32u.dll");
     CHECK(hw32 != NULL, "LoadLibraryA(win32u.dll) failed: %lu", GetLastError());
     if (!hw32) return;
@@ -1162,7 +1162,6 @@ static void test_vulkan_present_probe(void)
 
 int main(void)
 {
-    /* Run before CoInitializeEx / user32 load so win32u.dll is not loaded yet */
     test_win32u_lazy_addr_index();
 
     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);

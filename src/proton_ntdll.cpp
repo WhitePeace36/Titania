@@ -16,6 +16,8 @@
 #include "titania.h"
 #include "nt_internal.h"
 #include "proclist.h"
+#include "util/guest_copy.h"
+#include "util/traced.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -618,17 +620,22 @@ static WINAPI NTSTATUS tt_NtQueryInformationToken(HANDLE token, int cls, void *i
     default: return cls == 9 /* TokenImpersonationLevel on primary token */ ? ST_INVALID_INFO_CLASS : ST_INVALID_PARAMETER;
     }
 }
-static __attribute__((noinline, cold)) void trace_open_process(DWORD pid, DWORD access, HANDLE h, NTSTATUS st, const void *ra)
+static __attribute__((noinline, cold)) void trace_open_process(NTSTATUS st, const void *ra, HANDLE *out, DWORD access, const OBJECT_ATTRIBUTES_ *, const CLIENT_ID_ *cid)
 {
     static unsigned n[64];
+    CLIENT_ID_ c = {};
+    HANDLE h = NULL;
+    if (!tt_debug || !cid || !tt_peek_copy(&c, cid, sizeof c) || (st >= 0 && !tt_peek_copy(&h, out, sizeof h))) return;
+    const DWORD pid = (DWORD)(ULONG_PTR)c.UniqueProcess, tid = (DWORD)(ULONG_PTR)c.UniqueThread;
+    if (st >= 0 && pid == (DWORD)getpid()) return;
     const void *caller = tt_sud_unwrap_caller(ra);
     bool tt_trace_budget(unsigned *n, const char *what);
     if (tt_code_is_titania(caller) || !tt_trace_budget(&n[(unsigned)st % 64], "NtOpenProcess")) return;
     void tt_code_name(const void *pc, char *out, size_t n);
-    char c[96];
-    tt_code_name(caller, c, sizeof c);
-    TT_TRACE("NtOpenProcess(pid=%u, access=%#x, h=%p) -> %#x from %s\n",
-             (unsigned)pid, (unsigned)access, h, (unsigned)st, c);
+    char from[96];
+    tt_code_name(caller, from, sizeof from);
+    TT_TRACE("NtOpenProcess(pid=%u, tid=%u, access=%#x, h=%p) -> %#x from %s\n",
+             (unsigned)pid, (unsigned)tid, (unsigned)access, h, (unsigned)st, from);
 }
 static NTSTATUS nt_open_process_impl(HANDLE *out, DWORD access, const OBJECT_ATTRIBUTES_ *attr, const CLIENT_ID_ *cid, bool probe_out, bool probe_in)
 {
@@ -700,13 +707,15 @@ static NTSTATUS nt_open_process_impl(HANDLE *out, DWORD access, const OBJECT_ATT
     tt_set_last_error(saved);
     NTSTATUS st = h ? ST_SUCCESS : (e == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED : ST_INVALID_CID);
     if (h) memcpy(out, &h, sizeof h);
-    if (__builtin_expect(tt_debug && (pid != (DWORD)getpid() || st < 0), 0))
-        trace_open_process(pid, access, h, st, __builtin_return_address(0));
     return st;
+}
+static NTSTATUS open_process_probed(HANDLE *out, DWORD access, const OBJECT_ATTRIBUTES_ *attr, const CLIENT_ID_ *cid)
+{
+    return nt_open_process_impl(out, access, attr, cid, true, true);
 }
 static WINAPI NTSTATUS tt_NtOpenProcess(HANDLE *out, DWORD access, const OBJECT_ATTRIBUTES_ *attr, const CLIENT_ID_ *cid)
 {
-    return nt_open_process_impl(out, access, attr, cid, true, true);
+    return TT_TRACED(open_process_probed, trace_open_process, out, access, attr, cid);
 }
 NTSTATUS tt_nt_open_process_internal(HANDLE *out, DWORD access, const void *oa, const void *cid, bool probe_out)
 {

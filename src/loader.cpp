@@ -1524,7 +1524,7 @@ static void scan_table_only(const char *lname, const char *table_dll, dir_scratc
         }
     }
 }
-/* by name; equal names keep their scan order (the first is the one GetProcAddress takes): shell sort on (name, position).
+/* by name; equal names keep their scan order (the first is the one GetProcAddress takes): sorted by (name, position).
  * key: the name's first 8 bytes, the first one highest: decides most comparisons as strcmp would */
 struct dir_item { uint64_t key; const tt_export *e; size_t pos; };
 static uint64_t dir_key(const char *name)
@@ -1536,18 +1536,8 @@ static uint64_t dir_key(const char *name)
 static bool dir_before(const dir_item &a, const dir_item &b)
 {
     if (a.key != b.key) return a.key < b.key;
-    int c = strcmp(a.e->name, b.e->name);
+    int c = a.key & 0xFF ? strcmp(a.e->name + 8, b.e->name + 8) : 0;   /* (a key that ends in 0 is the whole name) */
     return c < 0 || (!c && a.pos < b.pos);
-}
-static void dir_sort(dir_item *it, size_t n)
-{
-    static const size_t gaps[] = { 1750, 701, 301, 132, 57, 23, 10, 4, 1 };
-    for (size_t g : gaps)
-        for (size_t i = g; i < n; i++) {
-            const dir_item cur = it[i]; size_t j = i;
-            for (; j >= g && dir_before(cur, it[j - g]); j -= g) it[j] = it[j - g];
-            it[j] = cur;
-        }
 }
 
 /* Builtin PE layout (Windows section order, 100% disk == memory parity for all non-writable sections):
@@ -2361,7 +2351,7 @@ static bool collect_builtin_exports(const char *lname, builtin_eat_plan &plan)
             cap += t->count;
             for (size_t i = 0; (is_ntdll || is_ucrt) && i < t->count; i++) {
                 const char *nm = t->exports[i].name;
-                if (is_ntdll ? ntdll_has_zw_alias(nm) : is_ucrt && ucrt_o_name(nm)) {
+                if (is_ucrt || ntdll_has_zw_alias(nm)) {   /* (ucrt_o_name searches a list: once per name is enough) */
                     syn_cap++;
                     syn_bytes += strlen(nm) + 4;
                 }
@@ -2431,7 +2421,7 @@ static bool collect_builtin_exports(const char *lname, builtin_eat_plan &plan)
         sc.ex[sc.n++] = &syn_ex[si++];
     }
     for (size_t i = 0; i < sc.n; i++) item[i] = { dir_key(sc.ex[i]->name), sc.ex[i], i };
-    dir_sort(item, sc.n);
+    std::sort(item, item + sc.n, dir_before);   /* (in place: no allocation) */
     size_t n = 0;   /* one entry per name: the first (nullptr own-table tombstone suppresses fallback tables) */
     for (size_t i = 0; i < sc.n; i++) {
         if (i && item[i].key == item[i - 1].key && !strcmp(item[i].e->name, item[i - 1].e->name)) continue;
@@ -2543,9 +2533,19 @@ static bool collect_builtin_exports(const char *lname, builtin_eat_plan &plan)
     plan.fwd_to = (const char **)(mem + off_fwd);
     plan.strings = strlen(ord_table) + (lname_has_ext(ord_table) ? 1u : 5u);
     char fbuf[160];
+    bool own_fwds = false;   /* export_forwarder has rules of its own for these */
+    for (const char *d : { "user32", "shlwapi", "shell32", "icmp", "imagehlp" }) own_fwds |= !strcmp(lname, d);
+    size_t f = plan.fwd.lo;
     for (size_t i = 0; i < n; i++) {
         plan.strings += strlen(sc.ex[i]->name) + 1;
-        const char *fwd = export_forwarder(lname, sc.ex[i]->name, fbuf, sizeof fbuf, &plan.fwd);
+        const char *fwd = nullptr;
+        if (own_fwds) {
+            fwd = export_forwarder(lname, sc.ex[i]->name, fbuf, sizeof fbuf, &plan.fwd);
+        } else {   /* only the table's, sorted like ex: one step on for each name */
+            int c = -1;
+            while (f < plan.fwd.hi && (c = strcmp(eat_fwd_named[f].name, sc.ex[i]->name)) < 0) f++;
+            if (f < plan.fwd.hi && !c) fwd = export_forwarder(lname, sc.ex[i]->name, fbuf, sizeof fbuf, &plan.fwd);
+        }
         if (!fwd) continue;
         plan.strings += strlen(fwd) + 1;
         plan.fwd_to[i] = fwd == fbuf ? "" : fwd;
@@ -2663,9 +2663,9 @@ static bool relay_norelay(void *target, const char *name);
 static bool thunk_needs_direct_jmp(void *fn, const char *en)
 {
     if (relay_norelay(fn, en)) return true;
-    if (en && (!strcmp(en, "RtlCaptureContext2") ||
-               !strcmp(en, "KiUserCallbackDispatcher") ||
-               !strcmp(en, "KiRaiseUserExceptionDispatcher")))
+    if (en && (tt_str_is(en, "RtlCaptureContext2") ||
+               tt_str_is(en, "KiUserCallbackDispatcher") ||
+               tt_str_is(en, "KiRaiseUserExceptionDispatcher")))
         return true;
     return false;
 }
@@ -2737,7 +2737,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
     const size_t n_thunks = n + plan.n_ord_unique + n_procs;
     const uint32_t num_funcs = plan.num_funcs;
     const bool is_base = is_base_dll(lname);
-    const bool is_ntdll = !strcmp(lname, "ntdll");
+    const bool is_ntdll = !strcmp(lname, "ntdll"), is_user32 = !strcmp(lname, "user32");
     const char *dll_stem = eat_dll_stem(lname);
     char label[104];   /* the relay's "kernel32.dll!Name" */
     if (!join_str(label, sizeof label, dll_stem, lname_has_ext(dll_stem) ? "" : ".dll")) label[0] = 0;
@@ -2908,8 +2908,8 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             }
             uint32_t thunk_uw = 0;
             if (is_ntdll && en) {
-                if (!strcmp(en, "KiUserCallbackDispatcher")) thunk_uw = L.unwind_rva + 52u;
-                else if (!strcmp(en, "KiRaiseUserExceptionDispatcher")) thunk_uw = L.unwind_rva + 12u;
+                if (tt_str_is(en, "KiUserCallbackDispatcher")) thunk_uw = L.unwind_rva + 52u;
+                else if (tt_str_is(en, "KiRaiseUserExceptionDispatcher")) thunk_uw = L.unwind_rva + 12u;
             }
             pdata_add(thunk_rva, thunk_rva + NT_BODY_JMP + (direct ? 6u : 8u), thunk_uw);
 #else
@@ -2973,7 +2973,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
                 if (en[0] == 'N' && en[1] == 't' && is_code(ex[i]->fn) && !plan.fwd_to[i]) {
                     int nargs = 0;
                     int ssn = tt_syscall_stub_info32(en, &nargs);
-                    if (ssn < 0 && !strcmp(en, "NtQuerySystemTime")) ssn = 0x005a;
+                    if (ssn < 0 && tt_str_is(en, "NtQuerySystemTime")) ssn = 0x005a;
                     if (ssn >= 0 && (uint32_t)ssn < nt_nstubs && ssn_ex_idx[ssn] < 0) {
                         ssn_ex_idx[ssn] = (int)i;
                         ssn_matched++;
@@ -2985,11 +2985,11 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             for (size_t i = 0; i < n; i++) {
                 const char *en = ex[i]->name;
                 if (plan.fwd_to[i]) continue;
-                if (!strcmp(en, "LdrSystemDllInitBlock") || !strcmp(en, "__wine_unix_call_dispatcher") ||
-                    !strcmp(en, "_fltused") || !strcmp(en, "Wow64Transition")) continue;
+                if (tt_str_is(en, "LdrSystemDllInitBlock") || tt_str_is(en, "__wine_unix_call_dispatcher") ||
+                    tt_str_is(en, "_fltused") || tt_str_is(en, "Wow64Transition")) continue;
                 if (!is_code(ex[i]->fn)) { extra_slots++; continue; }
-                if (!strcmp(en, "KiUserExceptionDispatcher") || !strcmp(en, "KiFastSystemCallRet") ||
-                    !strcmp(en, "RtlUserThreadStart") || !strcmp(en, "DbgBreakPoint") || !strcmp(en, "DbgUserBreakPoint"))
+                if (tt_str_is(en, "KiUserExceptionDispatcher") || tt_str_is(en, "KiFastSystemCallRet") ||
+                    tt_str_is(en, "RtlUserThreadStart") || tt_str_is(en, "DbgBreakPoint") || tt_str_is(en, "DbgUserBreakPoint"))
                     continue;
                 if (en[0] == 'Z' && en[1] == 'w') {
                     char nt_alias[128];
@@ -3007,7 +3007,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
                     }
                 }
                 int ssn = (en[0] == 'N' && en[1] == 't') ? tt_syscall_stub_info32(en, nullptr) : -1;
-                if (ssn < 0 && !strcmp(en, "NtQuerySystemTime")) ssn = 0x005a;
+                if (ssn < 0 && tt_str_is(en, "NtQuerySystemTime")) ssn = 0x005a;
                 if (ssn >= 0 && (uint32_t)ssn < nt_nstubs && ssn_ex_idx[ssn] == (int)i) continue;
                 extra_slots++;
             }
@@ -3038,7 +3038,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             uint32_t s = plan.slot[i];
             uint16_t ord = (uint16_t)s;
             void *fn = ex[i]->fn;
-            if (!strcmp(en, "DllGetVersion")) {
+            if (tt_str_is(en, "DllGetVersion")) {
                 if (!strcmp(lname, "comctl32")) fn = (void *)tt_comctl32_v5_DllGetVersion;
                 else if (is_comctl32_v6_lname(lname)) fn = (void *)tt_comctl32_v6_DllGetVersion;
             }
@@ -3050,19 +3050,19 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
                 if (dir) memcpy(dir + so, fwd, fl);
                 if (disk_sum) pe_sum_at(sum, at + so, fwd, fl);
                 so += fl;
-            } else if (is_ntdll && !strcmp(en, "LdrSystemDllInitBlock")) {
+            } else if (is_ntdll && tt_str_is(en, "LdrSystemDllInitBlock")) {
                 if (!nt_ssn_layout) emit_pad(i);
                 f = L.data_rva + NT_DATA_INITBLK_OFF;
-            } else if (is_ntdll && !strcmp(en, "__wine_unix_call_dispatcher")) {
+            } else if (is_ntdll && tt_str_is(en, "__wine_unix_call_dispatcher")) {
                 if (!nt_ssn_layout) emit_pad(i);
                 f = L.data_rva + NT_DATA_UNIXCALL_OFF;
-            } else if (is_ntdll && !strcmp(en, "_fltused")) {
+            } else if (is_ntdll && tt_str_is(en, "_fltused")) {
                 if (!nt_ssn_layout) emit_pad(i);
                 f = L.data_rva + NT_DATA_FLTUSED_OFF;
-            } else if (!strcmp(lname, "user32") && !strcmp(en, "gSharedInfo")) {
+            } else if (is_user32 && tt_str_is(en, "gSharedInfo")) {
                 if (!nt_ssn_layout) emit_pad(i);
                 f = L.data_rva + U32_DATA_SHAREDINFO_OFF;
-            } else if (!strcmp(lname, "user32") && !strcmp(en, "gapfnScSendMessage")) {
+            } else if (is_user32 && tt_str_is(en, "gapfnScSendMessage")) {
                 if (!nt_ssn_layout) emit_pad(i);
                 f = L.data_rva + U32_DATA_SC_SENDMSG_OFF;
 #ifndef __x86_64__
@@ -3088,21 +3088,21 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
 #ifdef __x86_64__
                 int sn = use_stubs ? tt_syscall_stub_index(stub_set(lname), en) : -1;
                 if (sn >= 0) { f = L.stubs_rva + 32u * (uint32_t)sn; has_special = true; }   /* the system call stub, the address GetProcAddress gives */
-                if (body_rva && !strcmp(en, "GetProcAddress")) { f = body_rva; has_special = true; }   /* kernel32's in-image body */
-                if (body_rva && !strcmp(en, "BaseThreadInitThunk")) { f = body_rva + K32_BODY_BTIT_OFF; has_special = true; }
+                if (body_rva && tt_str_is(en, "GetProcAddress")) { f = body_rva; has_special = true; }   /* kernel32's in-image body */
+                if (body_rva && tt_str_is(en, "BaseThreadInitThunk")) { f = body_rva + K32_BODY_BTIT_OFF; has_special = true; }
 #endif
-                if (L.raise && !strcmp(en, "DebugBreak")) { f = L.raise_rva + KB_RAISE_DBGBRK_OFF; has_special = true; }
+                if (L.raise && tt_str_is(en, "DebugBreak")) { f = L.raise_rva + KB_RAISE_DBGBRK_OFF; has_special = true; }
                 if (ntb_rva) {
-                    if (!strcmp(en, "RtlUserThreadStart")) { f = ntb_rva + NT_BODY_UTS_OFF; has_special = true; }
-                    else if (!strcmp(en, "KiUserExceptionDispatcher")) { f = ntb_rva + NT_BODY_KUED_OFF; has_special = true; }
+                    if (tt_str_is(en, "RtlUserThreadStart")) { f = ntb_rva + NT_BODY_UTS_OFF; has_special = true; }
+                    else if (tt_str_is(en, "KiUserExceptionDispatcher")) { f = ntb_rva + NT_BODY_KUED_OFF; has_special = true; }
 #ifdef __x86_64__
-                    else if (!strcmp(en, "KiUserApcDispatcher")) { f = ntb_rva + NT_BODY_KUAD_OFF; has_special = true; }
-                    else if (!strcmp(en, "LdrInitializeThunk")) { f = ntb_rva + NT_BODY_LDR_OFF; has_special = true; }
+                    else if (tt_str_is(en, "KiUserApcDispatcher")) { f = ntb_rva + NT_BODY_KUAD_OFF; has_special = true; }
+                    else if (tt_str_is(en, "LdrInitializeThunk")) { f = ntb_rva + NT_BODY_LDR_OFF; has_special = true; }
 #else
-                    else if (!strcmp(en, "KiFastSystemCallRet")) { f = ntb_rva + NT_BODY_KFSCRET_OFF; has_special = true; }
+                    else if (tt_str_is(en, "KiFastSystemCallRet")) { f = ntb_rva + NT_BODY_KFSCRET_OFF; has_special = true; }
 #endif
-                    else if (!strcmp(en, "DbgUserBreakPoint")) { f = ntb_rva + NT_BODY_USERBP_OFF; has_special = true; }
-                    else if (!strcmp(en, "DbgBreakPoint")) { f = ntb_rva + NT_BODY_DBGBP_OFF; has_special = true; }
+                    else if (tt_str_is(en, "DbgUserBreakPoint")) { f = ntb_rva + NT_BODY_USERBP_OFF; has_special = true; }
+                    else if (tt_str_is(en, "DbgBreakPoint")) { f = ntb_rva + NT_BODY_DBGBP_OFF; has_special = true; }
                 }
                 /* Real Windows ntdll aliases Zw* directly to the exact same EAT RVA as Nt*. Since exports are sorted
                  * alphabetically ('N' < 'Z'), Nt* is already in ex[0..i-1] and its RVA is already in funcs_arr. */
@@ -3147,7 +3147,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
 #ifndef __x86_64__
                     if (nt_ssn_layout) {
                         int ssn = (en[0] == 'N' && en[1] == 't') ? tt_syscall_stub_info32(en, nullptr) : -1;
-                        if (ssn < 0 && !strcmp(en, "NtQuerySystemTime")) ssn = 0x005a;
+                        if (ssn < 0 && tt_str_is(en, "NtQuerySystemTime")) ssn = 0x005a;
                         if (ssn >= 0 && (uint32_t)ssn < nt_nstubs && ssn_ex_idx[ssn] == (int)i)
                             f = L.thunk_rva + (uint32_t)ssn * LAZY_THUNK;
                         else
@@ -5057,7 +5057,7 @@ extern "C" bool tt_manual_builtin_fault(void *ucv, uintptr_t pc)
 /* A builtin module gets a small fake image (valid MZ/PE headers; the base DLLs an export
  * directory) so that HMODULE-based APIs and code that peeks at headers behave. GetProcAddress and imports are
  * served from the registry. */
-static tt_module *builtin_module(const char *lname_noext, const char *stands_for = nullptr, bool dependency = true)
+static tt_module *builtin_module(const char *lname_noext, const char *stands_for = nullptr, bool dependency = true, const char *spelling = nullptr)
 {
     if (!strcmp(lname_noext, "win32u")) tt_win32u_init();
     const bool cc6 = is_comctl32_v6_lname(lname_noext);
@@ -5308,14 +5308,6 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             }
         }
 #endif
-        if (L.sh_imp_rva) {
-            /* Resolve shell32's user32.dll!WaitForInputIdle IAT target now (locks allowed; user32 loaded first)
-             * so sh_import_dir_fill snaps the .rdata IAT lock-free inside SIGSEGV to user32's in-image thunk. */
-            if (tt_module *u32 = tt::with_module_by_name("user32", [](tt_module *um) { return um && um->builtin ? um : nullptr; })) {
-                if (void *fn = tt_get_proc_address(u32, "WaitForInputIdle", 0))
-                    __atomic_store_n(&sh_wfii_resolved, fn, __ATOMIC_RELEASE);
-            }
-        }
         lazy_dir &d = lazy_dirs[lazy_dir_count];
         d.base = m->base;
         d.table = m->base + L.table_rva;
@@ -5391,10 +5383,11 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
     char wp[MAX_PATH];
     /* Win11 26100 reports C:\windows\system32\... for system DLLs even in WoW64 processes (kernel32:module/loader/toolhelp). */
     extern bool tt_builtin_in_wbem(const char *lname);   /* builtin_programs.cpp: WMI's in system32\wbem, as on Windows */
-    /* kernel32's name is upper case on Windows (KERNEL32.DLL: GetModuleBaseName, the PEB's loader list) */
+    /* upper case on Windows (GetModuleBaseName, the PEB's loader list) */
+    if (!spelling) spelling = !strcmp(m->name, "kernel32.dll") ? "KERNEL32.DLL" : !strcmp(m->name, "kernelbase.dll") ? "KERNELBASE.dll" : m->name;
     if (cc6) comctl32_v6_win_path(wp, sizeof wp);
     else snprintf(wp, sizeof wp, "C:\\windows\\system32\\%s%s",
-                  tt_builtin_in_wbem(mod_stem) ? "wbem\\" : "", strcmp(m->name, "kernel32.dll") ? m->name : "KERNEL32.DLL");
+                  tt_builtin_in_wbem(mod_stem) ? "wbem\\" : "", spelling);
     char *sf = stands_for ? tt_unix_to_win(stands_for) : nullptr;   /* the game's file it replaces: GetModuleFileName names that */
     m->win_path = tt_ldr_dup_win_path(sf ? sf : wp);
     free(sf);
@@ -5411,6 +5404,65 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
         TT_FOR_EACH_MODULE(k) if (k->builtin && k->ldr && !strcmp(k->name, "kernel32.dll")) { at = &k->ldr->InInitializationOrderLinks; break; }
     list_append(at, &m->ldr->InInitializationOrderLinks);   /* before 'at' */
     return m;
+}
+static void builtin_load_deps(tt_module *m, const char *lname);
+/* one reference more to a builtin; from 0 it is loaded anew */
+static void builtin_ref(tt_module *m, bool dependency)
+{
+    const bool again = m->refcount <= 0;   /* (from 0 only under the lock) */
+    if (again) __atomic_add_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
+    module_ref(m);
+    ldr_sync_refs(m);
+    if (!again) return;
+    /* released by its last user before: a new load, with its own reason (LoadTime: builtin_listed) */
+    if (m->ldr) m->ldr->LoadReason = (ULONG)(dependency ? LoadReasonStaticDependency : LoadReasonDynamicLoad);
+    builtin_listed(m, true);
+    notify_dll(m, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
+    char lname[64];
+    base_name_lower(m->name, lname, sizeof lname, true);
+    if (m != __atomic_load_n(&comctl32_v6_mod, __ATOMIC_ACQUIRE)) builtin_load_deps(m, lname);
+    __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
+}
+/* The DLLs that Windows loads with the builtin m (builtin_deps), in that order; m holds one reference to each until its own
+ * last one goes (builtin_release_deps). A module the program has under such a name serves, as for an import. Loader lock
+ * held, in refs_unsettled. */
+static void builtin_load_deps(tt_module *m, const char *lname)
+{
+    const char *const *names = builtin_deps(lname);
+    if (!names || m->nimport_deps) return;
+    int n = 0;
+    while (names[n]) n++;
+    tt_module **deps = (tt_module **)calloc((size_t)n, sizeof *deps);
+    if (!deps) return;
+    std::vector<tt_module *> made;
+    for (int i = 0; i < n; i++) {
+        char dl[64];
+        base_name_lower(names[i], dl, sizeof dl, true);
+        tt_module *t = find_live_module_by_name_locked(names[i]);
+        if (!t || module_dying(t)) t = builtin_by_lname(dl);
+        if (t && t->builtin) builtin_ref(t, true);
+        else if (t) { module_ref(t); ldr_sync_refs(t); }
+        else {
+            t = builtin_module(dl, nullptr, true, names[i]);
+            notify_dll(t, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
+            made.push_back(t);
+        }
+        deps[i] = t;
+    }
+    m->import_deps = deps;
+    m->nimport_deps = n;
+    for (tt_module *t : made) {
+        char dl[64];
+        base_name_lower(t->name, dl, sizeof dl, true);
+        builtin_load_deps(t, dl);
+    }
+    if (!strcmp(lname, "shell32")) {   /* its import of user32.dll!WaitForInputIdle: sh_import_dir_fill may run in a fault handler */
+        if (tt_module *u32 = builtin_by_lname("user32"))
+            if (void *fn = tt_get_proc_address(u32, "WaitForInputIdle", 0)) __atomic_store_n(&sh_wfii_resolved, fn, __ATOMIC_RELEASE);
+    }
+    if (made.empty()) return;
+    list_unlink(&m->ldr->InInitializationOrderLinks);   /* what a DLL needs is initialised before it */
+    list_append(&ldr_data->InInitializationOrderModuleList, &m->ldr->InInitializationOrderLinks);
 }
 
 /* ------------------------------------------------------------------ file search */
@@ -6194,16 +6246,9 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
     bool allow_sys_builtin = !eff_lf || (eff_lf & 0x800) || known;
     bool proxy_builtin = builtin_only_dll && is_proxy_eligible_builtin(lname);
     auto add_ref = [&](tt_module *m) {
-        const bool again = m->builtin && m->refcount <= 0;   /* (from 0 only under the lock) */
-        if (again) __atomic_add_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
+        if (m->builtin) return builtin_ref(m, dependency);
         module_ref(m);
         ldr_sync_refs(m);
-        if (!again) return;
-        /* released by its last user before: a new load, with its own reason (LoadTime: builtin_listed) */
-        if (m->ldr) m->ldr->LoadReason = (ULONG)(dependency ? LoadReasonStaticDependency : LoadReasonDynamicLoad);
-        builtin_listed(m, true);
-        notify_dll(m, 1);
-        __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
     };
     auto take = [&](tt_module *m) {
         add_ref(m);
@@ -6528,17 +6573,10 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
         if ((m = builtin_by_lname(blname))) add_ref(m);   /* by path: loaded already */
         else {
             __atomic_add_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);   /* until new_builtin's DLLs are complete, below */
-            if (!strcmp(blname, "shell32")) {
-                for (const char *dep : { "win32u", "user32" }) {
-                    if (!builtin_by_lname(dep)) {
-                        tt_module *tm = builtin_module(dep);
-                        if (tm) notify_dll(tm, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
-                    }
-                }
-            }
             m = builtin_module(blname, ags_file, dependency);
             new_builtin = true;
             if (m) notify_dll(m, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
+            if (m) builtin_load_deps(m, blname);
         }
     } else {
         *err = ERROR_MOD_NOT_FOUND;
@@ -6554,17 +6592,16 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
             if (!builtin_by_lname(target)) {
                 tt_module *tm = builtin_module(target);
                 if (tm) notify_dll(tm, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
+                if (tm) builtin_load_deps(tm, target);
             }
         };
         if (!strcmp(lname, "shlwapi")) { ensure_fwd_target("shcore"); ensure_fwd_target("user32"); }
         else if (!strcmp(lname, "shell32")) { ensure_fwd_target("shcore"); ensure_fwd_target("windows.storage"); }
         else if (!strcmp(lname, "icmp")) { ensure_fwd_target("iphlpapi"); }
         else if (!strcmp(lname, "imagehlp")) { ensure_fwd_target("dbghelp"); }
-        else if (!strcmp(lname, "wintrust")) { ensure_fwd_target("crypt32"); }
-        /* user32 and gdi32 import win32u (their system calls) on Windows 10+: it is in every process that has them.
-         * shlwapi too: it brings user32 in through ensure_fwd_target above, which does not come back through here.
-         * Fills win32u's system-call table (tt_win32u_init): ~0.8 ms (x64), ~0.65 ms (x86) at start (rev-829) */
-        if (!strcmp(lname, "user32") || !strcmp(lname, "gdi32") || !strcmp(lname, "shlwapi")) ensure_fwd_target("win32u");
+        /* gdi32 imports win32u (its system calls) on Windows 10+. Fills win32u's system-call table (tt_win32u_init):
+         * ~0.8 ms (x64), ~0.65 ms (x86) at start (rev-829) */
+        else if (!strcmp(lname, "gdi32")) ensure_fwd_target("win32u");
     }
     if (new_builtin) __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
     if (!(keep_locked && m && !m->builtin)) pthread_mutex_unlock(&tt_loader_lock);
