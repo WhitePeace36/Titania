@@ -78,9 +78,10 @@ constexpr UINT32 FWPM_PROVIDER_FLAG_PERSISTENT_         = 0x00000001u;
 constexpr UINT32 FWPM_PROVIDER_CONTEXT_FLAG_PERSISTENT_ = 0x00000001u;
 constexpr UINT32 FWPM_PROVIDER_CONTEXT_FLAG_DOWNLEVEL_  = 0x00000002u;
 constexpr UINT32 FWPM_CALLOUT_FLAG_PERSISTENT_          = 0x00010000u;
-constexpr UINT32 FWPM_FILTER_FLAG_PERSISTENT_           = 0x00000001u;
-constexpr UINT32 FWPM_FILTER_FLAG_HAS_PROVIDER_CONTEXT_ = 0x00000010u;
-constexpr UINT32 FWPM_FILTER_FLAG_DISABLED_             = 0x00000020u;
+constexpr UINT32 FWPM_FILTER_FLAG_PERSISTENT_                  = 0x00000001u;
+constexpr UINT32 FWPM_FILTER_FLAG_HAS_PROVIDER_CONTEXT_        = 0x00000004u;
+constexpr UINT32 FWPM_FILTER_FLAG_PERMIT_IF_CALLOUT_UNREGISTERED_ = 0x00000010u;
+constexpr UINT32 FWPM_FILTER_FLAG_DISABLED_                    = 0x00000020u;
 constexpr UINT32 FWPM_LAYER_FLAG_KERNEL_                = 0x00000001u;
 constexpr UINT32 FWPM_LAYER_FLAG_BUILTIN_               = 0x00000002u;
 
@@ -3694,6 +3695,42 @@ static WINAPI DWORD tt_FwpmCalloutDestroyEnumHandle0(HANDLE engineHandle, HANDLE
     return generic_enum_destroy(engineHandle, enumHandle, ENUM_CALLOUT);
 }
 
+/* Built-in IPsec and SILENT_DROP / Policy Silent Mode callouts recorded on Win11 26100 (run18 sweep246):
+ * refused with ERROR_NOT_SUPPORTED per docs/DECISIONS.md (CLR-25). */
+bool is_refused_builtin_callout(const GUID &g)
+{
+    static const GUID kRefused[] = {
+        { 0x5132900du, 0x5e84u, 0x4b5fu, { 0x80, 0xe4, 0x01, 0x74, 0x1e, 0x81, 0xff, 0x10 } }, /* IPSEC_INBOUND_TRANSPORT_V4 */
+        { 0x49d3ac92u, 0x2a6cu, 0x4dcfu, { 0x95, 0x5f, 0x1c, 0x3b, 0xe0, 0x09, 0xdd, 0x99 } }, /* IPSEC_INBOUND_TRANSPORT_V6 */
+        { 0x4b46bf0au, 0x4523u, 0x4e57u, { 0xaa, 0x38, 0xa8, 0x79, 0x87, 0xc9, 0x10, 0xd9 } }, /* IPSEC_OUTBOUND_TRANSPORT_V4 */
+        { 0x38d87722u, 0xad83u, 0x4f11u, { 0xa9, 0x1f, 0xdf, 0x0f, 0xb0, 0x77, 0x22, 0x5b } }, /* IPSEC_OUTBOUND_TRANSPORT_V6 */
+        { 0x191a8a46u, 0x0bf8u, 0x46cfu, { 0xb0, 0x45, 0x4b, 0x45, 0xdf, 0xa6, 0xa3, 0x24 } }, /* IPSEC_INBOUND_TUNNEL_V4 */
+        { 0x80c342e3u, 0x1e53u, 0x4d6fu, { 0x9b, 0x44, 0x03, 0xdf, 0x5a, 0xee, 0xe1, 0x54 } }, /* IPSEC_INBOUND_TUNNEL_V6 */
+        { 0x70a4196cu, 0x835bu, 0x4fb0u, { 0x98, 0xe8, 0x07, 0x5f, 0x4d, 0x97, 0x7d, 0x46 } }, /* IPSEC_OUTBOUND_TUNNEL_V4 */
+        { 0xf1835363u, 0xa6a5u, 0x4e62u, { 0xb1, 0x80, 0x23, 0xdb, 0x78, 0x9d, 0x8d, 0xa6 } }, /* IPSEC_OUTBOUND_TUNNEL_V6 */
+        { 0x28829633u, 0xc4f0u, 0x4e66u, { 0x87, 0x3f, 0x84, 0x4d, 0xb2, 0xa8, 0x99, 0xc7 } }, /* IPSEC_FORWARD_INBOUND_TUNNEL_V4 */
+        { 0xaf50bec2u, 0xc686u, 0x429au, { 0x88, 0x4d, 0xb7, 0x44, 0x43, 0xe7, 0xb0, 0xb4 } }, /* IPSEC_FORWARD_INBOUND_TUNNEL_V6 */
+        { 0xfb532136u, 0x15cbu, 0x440bu, { 0x93, 0x7c, 0x17, 0x17, 0xca, 0x32, 0x0c, 0x40 } }, /* IPSEC_FORWARD_OUTBOUND_TUNNEL_V4 */
+        { 0xdae640ccu, 0xe021u, 0x4beeu, { 0x9e, 0xb6, 0xa4, 0x8b, 0x27, 0x5c, 0x8c, 0x1d } }, /* IPSEC_FORWARD_OUTBOUND_TUNNEL_V6 */
+        { 0x3df6e7deu, 0xfd20u, 0x48f2u, { 0x9f, 0x26, 0xf8, 0x54, 0x44, 0x4c, 0xba, 0x79 } }, /* IPSEC_INBOUND_TUNNEL_ALE_ACCEPT_V4 */
+        { 0xa1e392d3u, 0x72acu, 0x47bbu, { 0x87, 0xa7, 0x01, 0x22, 0xc6, 0x94, 0x34, 0xab } }, /* IPSEC_INBOUND_TUNNEL_ALE_ACCEPT_V6 */
+        { 0x7dff309bu, 0xba7du, 0x4abau, { 0x91, 0xaa, 0xae, 0x5c, 0x66, 0x40, 0xc9, 0x44 } }, /* IPSEC_INBOUND_INITIATE_SECURE_V4 */
+        { 0xa9a0d6d9u, 0xc58cu, 0x474eu, { 0x8a, 0xeb, 0x3c, 0xfe, 0x99, 0xd6, 0xd5, 0x3d } }, /* IPSEC_INBOUND_INITIATE_SECURE_V6 */
+        { 0x6ac141fcu, 0xf75du, 0x4203u, { 0xb9, 0xc8, 0x48, 0xe6, 0x14, 0x9c, 0x27, 0x12 } }, /* IPSEC_ALE_CONNECT_V4 */
+        { 0x4c0dda05u, 0xe31fu, 0x4666u, { 0x90, 0xb0, 0xb3, 0xdf, 0xad, 0x34, 0x12, 0x9a } }, /* IPSEC_ALE_CONNECT_V6 */
+        { 0x2fcb56ecu, 0xcd37u, 0x4b4fu, { 0xb1, 0x08, 0x62, 0xc2, 0xb1, 0x85, 0x0a, 0x0c } }, /* IPSEC_DOSP_FORWARD_V4 */
+        { 0x6d08a342u, 0xdb9eu, 0x4fbeu, { 0x9e, 0xd2, 0x57, 0x37, 0x4c, 0xe8, 0x9f, 0x79 } }, /* IPSEC_DOSP_FORWARD_V6 */
+        { 0xeda08606u, 0x2494u, 0x4d78u, { 0x89, 0xbc, 0x67, 0x83, 0x7c, 0x03, 0xb9, 0x69 } }, /* TRANSPORT_LAYER_V4_SILENT_DROP */
+        { 0x8693cc74u, 0xa075u, 0x4156u, { 0xb4, 0x76, 0x92, 0x86, 0xee, 0xce, 0x81, 0x4e } }, /* TRANSPORT_LAYER_V6_SILENT_DROP */
+        { 0x5fbfc31du, 0xa51cu, 0x44dcu, { 0xac, 0xb6, 0x06, 0x24, 0xa0, 0x30, 0xa7, 0x00 } }, /* POLICY_SILENT_MODE_ALE_CONNECT_V4 */
+        { 0x5fbfc31du, 0xa51cu, 0x44dcu, { 0xac, 0xb6, 0x06, 0x24, 0xa0, 0x30, 0xa7, 0x01 } }, /* POLICY_SILENT_MODE_ALE_CONNECT_V6 */
+        { 0x5fbfc31du, 0xa51cu, 0x44dcu, { 0xac, 0xb6, 0x06, 0x24, 0xa0, 0x30, 0xa7, 0x02 } }, /* POLICY_SILENT_MODE_ALE_RECV_ACCEPT_V4 */
+        { 0x5fbfc31du, 0xa51cu, 0x44dcu, { 0xac, 0xb6, 0x06, 0x24, 0xa0, 0x30, 0xa7, 0x03 } }, /* POLICY_SILENT_MODE_ALE_RECV_ACCEPT_V6 */
+    };
+    for (const auto &k : kRefused) if (g == k) return true;
+    return false;
+}
+
 /* ---- Filters ---- */
 static WINAPI DWORD tt_FwpmFilterAdd0(HANDLE engineHandle, const FWPM_FILTER0_W *filter, void *sd, UINT64 *id)
 {
@@ -3792,7 +3829,8 @@ static WINAPI DWORD tt_FwpmFilterAdd0(HANDLE engineHandle, const FWPM_FILTER0_W 
             if (!pc) return FWP_E_PROVIDER_CONTEXT_NOT_FOUND_;
             if (!lifetime_ok(pc->owner_session, rec.owner_session)) return FWP_E_LIFETIME_MISMATCH_;
         }
-        if (rec.action_type & FWP_ACTION_FLAG_CALLOUT_) {
+        const bool builtin_refused = (rec.action_type & FWP_ACTION_FLAG_CALLOUT_) && is_refused_builtin_callout(rec.action_guid);
+        if ((rec.action_type & FWP_ACTION_FLAG_CALLOUT_) && !builtin_refused) {
             const CalloutRec *co = nullptr;
             for (const auto &c : db.callouts) if (c.key == rec.action_guid) { co = &c; break; }
             if (!co) return FWP_E_CALLOUT_NOT_FOUND_;   /* (q1440.action.*) */
@@ -3800,10 +3838,12 @@ static WINAPI DWORD tt_FwpmFilterAdd0(HANDLE engineHandle, const FWPM_FILTER0_W 
         }
         if (is_zero_guid(rec.key)) rec.key = gen_guid(eng.guid_seq++);
         for (const auto &f : db.filters) if (f.key == rec.key) return FWP_E_ALREADY_EXISTS_;
-        /* never a promise that is not kept (see the top). A callout that no driver has registered with the filter engine blocks too
-         * (documented), and here none ever is; not one that only inspects, or when the filter has PERMIT_IF_CALLOUT_UNREGISTERED */
-        if (rec.action_type == FWP_ACTION_BLOCK_ ||
-            ((rec.action_type == FWP_ACTION_CALLOUT_TERMINATING_ || rec.action_type == FWP_ACTION_CALLOUT_UNKNOWN_) && !(rec.flags & 0x10u)))
+        /* never a promise that is not kept (see the top). Built-in IPsec/SILENT_DROP callouts and callouts that no
+         * driver has registered with the filter engine block/encrypt on Windows (docs/DECISIONS.md CLR-25); permit
+         * inspection or PERMIT_IF_CALLOUT_UNREGISTERED only for non-built-in callouts. */
+        if (rec.action_type == FWP_ACTION_BLOCK_ || builtin_refused ||
+            ((rec.action_type == FWP_ACTION_CALLOUT_TERMINATING_ || rec.action_type == FWP_ACTION_CALLOUT_UNKNOWN_) &&
+             !(rec.flags & FWPM_FILTER_FLAG_PERMIT_IF_CALLOUT_UNREGISTERED_)))
             return ERROR_NOT_SUPPORTED;
         rec.filter_id = eng.next_filter_id++;
         assigned = rec.filter_id;

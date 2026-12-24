@@ -11859,3 +11859,13 @@ src/user32_xlate.cpp            ^test_h7_input_xmm_1440 core\b
 src/hbroker.cpp                 ^test_h7_input_xmm_1440 core\b
 src/sync.cpp                    ^test_h7_input_xmm_1440 core\b
 tests/test_h7_input_xmm_1440.c  ^test_h7_input_xmm_1440\b
+# test_h7_susp_sec_misc_1440: SUSP-FUTEX-1, SEC-TOCTOU-1, CRTR-12, CLR-42, log-cap, CLR-25, CONST-2
+src/process_suspend.cpp         ^test_h7_susp_sec_misc_1440 susp_futex\b
+src/security_objects.cpp        ^test_h7_susp_sec_misc_1440 core\b
+src/misc.cpp                    ^test_h7_susp_sec_misc_1440 core\b
+src/msvcrt.cpp                  ^test_h7_susp_sec_misc_1440 core\b
+src/hnetcfg.cpp                 ^test_h7_susp_sec_misc_1440 core\b
+src/netsh.cpp                   ^test_h7_susp_sec_misc_1440 core\b
+src/ws2_32_sock.cpp             ^test_h7_susp_sec_misc_1440 log_cap\b
+src/fwpuclnt.cpp                ^test_h7_susp_sec_misc_1440 core\b
+tests/test_h7_susp_sec_misc_1440.c ^test_h7_susp_sec_misc_1440\b

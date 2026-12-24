@@ -502,6 +502,48 @@ static CDECL void __attribute__((noreturn)) tt_quick_exit(int c)
 static void __attribute__((noreturn)) crt_abort(bool ucrt);
 static CDECL void __attribute__((noreturn)) tt_abort(void) { crt_abort(false); }
 static CDECL void __attribute__((noreturn)) ucrt_abort(void) { crt_abort(true); }
+/* _assert / _wassert (Win11 26100 RUN22 FF 4): write "Assertion failed: expr, file f, line n\n\n"
+ * to the program's stderr, flush it, then invoke CRT abort() so SIGABRT handlers run (exit 3 in
+ * msvcrt.dll, 0xC0000409 in ucrtbase.dll). */
+static void crt_assert_write(const char *m, const char *f, unsigned l, bool ucrt)
+{
+    const char *ms = m ? m : "", *fs = f ? f : "";
+    char stack_buf[512];
+    char *buf = stack_buf;
+    int n = snprintf(stack_buf, sizeof stack_buf, "Assertion failed: %s, file %s, line %u\n\n", ms, fs, l);
+    if (n >= (int)sizeof stack_buf) {
+        buf = (char *)malloc((size_t)n + 1);
+        if (buf) snprintf(buf, (size_t)n + 1, "Assertion failed: %s, file %s, line %u\n\n", ms, fs, l);
+        else { buf = stack_buf; n = (int)sizeof stack_buf - 1; }
+    }
+    if (n > 0) {
+        typedef void *(CDECL *iob_fn_t)(unsigned);
+        typedef size_t (CDECL *fwrite_fn_t)(const void *, size_t, size_t, void *);
+        typedef int (CDECL *fflush_fn_t)(void *);
+        auto iob_fn = (iob_fn_t)tt_builtin_lookup(ucrt ? "ucrtbase" : "msvcrt", "__acrt_iob_func");
+        auto fw = (fwrite_fn_t)tt_builtin_lookup("msvcrt", "fwrite");
+        auto fl = (fflush_fn_t)tt_builtin_lookup("msvcrt", "fflush");
+        void *errfp = iob_fn ? iob_fn(2) : nullptr;
+        if (errfp && fw) {
+            fw(buf, 1, (size_t)n, errfp);
+            if (fl) fl(errfp);
+        }
+    }
+    if (buf != stack_buf) free(buf);
+}
+static void __attribute__((noreturn)) crt_wassert(const WCHAR *m, const WCHAR *f, unsigned l, bool ucrt)
+{
+    char *a = m ? tt_w2u(m, -1) : nullptr;
+    char *b = f ? tt_w2u(f, -1) : nullptr;
+    crt_assert_write(a, b, l, ucrt);
+    free(a);
+    free(b);
+    crt_abort(ucrt);
+}
+static CDECL void __attribute__((noreturn)) tt__assert(const char *m, const char *f, unsigned l) { crt_assert_write(m, f, l, false); crt_abort(false); }
+static CDECL void __attribute__((noreturn)) tt__wassert(const WCHAR *m, const WCHAR *f, unsigned l) { crt_wassert(m, f, l, false); }
+static CDECL void __attribute__((noreturn)) ucrt__assert(const char *m, const char *f, unsigned l) { crt_assert_write(m, f, l, true); crt_abort(true); }
+static CDECL void __attribute__((noreturn)) ucrt__wassert(const WCHAR *m, const WCHAR *f, unsigned l) { crt_wassert(m, f, l, true); }
 typedef void (CDECL *terminate_t)(void);
 static terminate_t terminate_handler;
 static CDECL terminate_t tt__get_terminate(void) { return __atomic_load_n(&terminate_handler, __ATOMIC_ACQUIRE); }
@@ -1612,6 +1654,7 @@ TT_EXPORTS("msvcrt", crt, TT_X(_set_new_handler), TT_X(_query_new_handler),
     { "_pgmptr", (void *)&crt_pgmptr }, { "_wpgmptr", (void *)&crt_wpgmptr }, TT_X(_configure_narrow_argv), TT_X(_configure_wide_argv),
     TT_X(_initialize_narrow_environment), TT_X(_initialize_wide_environment), TT_X(_get_initial_narrow_environment),
     TT_X(_get_initial_wide_environment), TT_X(_set_new_mode), TT_MSVCRT(_set_error_mode), TT_X(_seterrormode), TT_X(_beep),
+    TT_X(_assert), TT_X(_wassert),
     TT_X(_invalid_parameter), TT_X(_invalid_parameter_noinfo),
     TT_X(_invalid_parameter_noinfo_noreturn), TT_X(_invoke_watson), TT_X(_crt_debugger_hook), TT_X(_fpclass),
 #ifdef __x86_64__
@@ -1969,7 +2012,7 @@ static CDECL int tt___fpe_flt_rounds(void)
 }
 /* the UCRT's abort fast-fails (crt_abort); msvcrt.dll's ends with 3 */
 TT_EXPORTS("ucrtbase", ucrt_abort_exp, { "abort", (void *)ucrt_abort }, { "terminate", (void *)ucrt_terminate },
-    { "__std_terminate", (void *)ucrt_terminate })
+    { "__std_terminate", (void *)ucrt_terminate }, { "_assert", (void *)ucrt__assert }, { "_wassert", (void *)ucrt__wassert })
 TT_EXPORTS("ucrtbase", ucrt_asctime_exp,
     { "asctime", (void *)ucrt_asctime<CRT_UCRT> }, { "_wasctime", (void *)ucrt__wasctime<CRT_UCRT> }, { "_o__wasctime", (void *)ucrt__wasctime<CRT_SHARED> },
     { "_o_asctime_s", (void *)ucrt_asctime_s<CRT_SHARED> }, { "_o__wasctime_s", (void *)ucrt__wasctime_s<CRT_SHARED> },

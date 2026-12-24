@@ -429,6 +429,21 @@ static unsigned susp_host_entry_stops __attribute__((unused));       /* test hoo
 extern "C" const char raise32[] __asm__("tt_RaiseException"), raise32_end[] __asm__("tt_raise32_end");   /* and RtlRaiseException, RtlUnwind */
 extern "C" const char continue32[] __asm__("tt_NtContinue"), continue32_end[] __asm__("tt_NtSetContextThread");   /* and NtContinueEx, RtlRestoreContext */
 #endif
+static bool in_waiting_syscall(void *uc)
+{
+    uintptr_t caller;
+    if (!at_syscall(uc, &caller)) return false;
+    const uint8_t *pc = (const uint8_t *)UC_PC(uc);
+    /* Post-syscall return (!syscall_insn(pc)) with rv >= 0 means the syscall already succeeded
+     * (e.g. acquired a lock or consumed a FUTEX_WAKE) — never park immediately as if still waiting in the kernel. */
+#ifdef __x86_64__
+    intptr_t rv = (intptr_t)((ucontext_t *)uc)->uc_mcontext.gregs[REG_RAX];
+#else
+    intptr_t rv = (intptr_t)((ucontext_t *)uc)->uc_mcontext.gregs[REG_EAX];
+#endif
+    if (!syscall_insn(pc) && rv >= 0) return false;
+    return true;
+}
 static bool pc_no_stop(void *uc)
 {
     const nostop_tab *ns = nostop_snapshot();
@@ -439,8 +454,13 @@ static bool pc_no_stop(void *uc)
     /* busy: the calls malloc makes under its arena lock, and every call of the dynamic linker (it reads and maps
      * files under its load lock when a host library calls dlopen: the Vulkan loader's ICDs, NSS and gconv
      * modules; stopped there, the thread kept that lock and the suspender's next dlopen waited for good).
+     * Post-syscall return with rv >= 0 inside libc (!in_waiting_syscall) is also busy (SUSP-FUTEX-1: never park
+     * right after FUTEX_WAIT returned 0 before glibc __lll_lock_wait re-executes xchg(&__lock, 2)).
      * Still open: the constructors of the library being loaded run under that lock with the PC in the library. */
-    if (at_syscall(uc, &caller)) return in_ranges(ns->r, ns->n, caller) && (in_ranges(memcalls, nmemcalls, caller) || in_ranges(ldso_text, nldso_text, caller));
+    if (at_syscall(uc, &caller)) {
+        if (!in_waiting_syscall(uc)) return in_ranges(ns->r, ns->n, caller);
+        return in_ranges(ns->r, ns->n, caller) && (in_ranges(memcalls, nmemcalls, caller) || in_ranges(ldso_text, nldso_text, caller));
+    }
     /* host code's system call repeated by tt_sud_host_entry (syscall.cpp), whose selector says ALLOW: on the
      * call itself the same rule for the code that made it (ld.so's); anywhere else in it, a few instructions */
     extern int tt_syscall_host_entry_pc(uintptr_t pc, uintptr_t *caller);
@@ -460,20 +480,38 @@ static bool pc_no_stop(void *uc)
 #endif
     return in_ranges(ns->r, ns->n, pc);
 }
-static bool in_waiting_syscall(void *uc)
+static __thread uintptr_t tt_blocked_futex;   /* (uint32_t *)&m->__data.__lock | pshared_bit while blocked in tt_mutex_lock_blocked */
+/* Returns (uaddr | pshared_bit) if the stopped thread was waiting on a pthread_mutex futex whose FUTEX_WAKE(1)
+ * could be stranded for a third waiter if this thread is parked or terminated before re-executing xchg (SUSP-FUTEX-1). */
+static uintptr_t blocked_futex_from_uc(void *ucv)
 {
+    if (tt_nosuspend == 1 && tt_ns_blocked && tt_blocked_futex) return tt_blocked_futex;
     uintptr_t caller;
-    if (!at_syscall(uc, &caller)) return false;
-    const uint8_t *pc = (const uint8_t *)UC_PC(uc);
-    /* Post-syscall return (!syscall_insn(pc)) with rv >= 0 means the syscall already succeeded
-     * (e.g. acquired a lock) — never park immediately as if still waiting in the kernel. */
+    if (!at_syscall(ucv, &caller)) return 0;
+    const nostop_tab *ns = nostop_snapshot();
+    if (!in_ranges(ns->r, ns->n, caller)) return 0;
+    const uint8_t *pc = (const uint8_t *)UC_PC(ucv);
+    const greg_t *g = ((ucontext_t *)ucv)->uc_mcontext.gregs;
 #ifdef __x86_64__
-    intptr_t rv = (intptr_t)((ucontext_t *)uc)->uc_mcontext.gregs[REG_RAX];
+    if (syscall_insn(pc) && g[REG_RAX] != SYS_futex) return 0;
+    uintptr_t uaddr = (uintptr_t)g[REG_RDI];
+    int op = (int)g[REG_RSI];
+    uint32_t val = (uint32_t)g[REG_RDX];
 #else
-    intptr_t rv = (intptr_t)((ucontext_t *)uc)->uc_mcontext.gregs[REG_EAX];
+    if (syscall_insn(pc) && g[REG_EAX] != SYS_futex && g[REG_EAX] != 422 /* SYS_futex_time64 */) return 0;
+    uintptr_t uaddr = (uintptr_t)g[REG_EBX];
+    int op = (int)g[REG_ECX];
+    uint32_t val = (uint32_t)g[REG_EDX];
 #endif
-    if (!syscall_insn(pc) && rv >= 0) return false;
-    return true;
+    if ((op & 127) != FUTEX_WAIT || val != 2) return 0;   /* glibc __lll_lock_wait / __lll_lock_wait_private */
+    if (uaddr < 0x10000u || (uaddr & 3u)) return 0;
+    return uaddr | ((op & FUTEX_PRIVATE_FLAG) ? 0u : 1u);
+}
+static void wake_blocked_futex(uintptr_t f)
+{
+    if (!f) return;
+    /* SYS_futex(FUTEX_WAKE) returns -EFAULT cleanly without faulting if uaddr was unmapped. */
+    syscall(SYS_futex, (uint32_t *)(f & ~(uintptr_t)1u), (f & 1u) ? FUTEX_WAKE : FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
 }
 /* A thread that lives inside libc (a loop of large zeroed allocations spends 99 % of its time in calloc's
  * memset) is hardly ever met outside it by asking again: SuspendThread took 11-170 ms at worst there. So the
@@ -1711,6 +1749,7 @@ static void __attribute__((noreturn)) term_deferred_entry(void)
     /* Block SIG_SUSPEND and clear stale region state so no queued SIG_SUSPEND or lock unlock
      * inside tt_thread_teardown can re-enter suspend_handler and park forever mid-teardown. */
     tt_nosuspend = tt_ns_blocked = tt_suspend_pending = 0;
+    tt_blocked_futex = 0;
     tt_unwind_guard = NULL;
     sigset_t m; sigemptyset(&m); sigaddset(&m, SIG_SUSPEND);
     pthread_sigmask(SIG_BLOCK, &m, NULL);
@@ -1837,6 +1876,7 @@ static bool term_take(tt_thread *t, void *ucv, const pe_walk *pw)
     ucontext_t *uc = (ucontext_t *)ucv;
     sigaddset(&uc->uc_sigmask, SIG_SUSPEND);
     tt_nosuspend = tt_ns_blocked = tt_suspend_pending = 0;
+    tt_blocked_futex = 0;
     { extern void tt_syscall_context_moved(uintptr_t old_pc, uintptr_t new_pc); tt_syscall_context_moved(UC_PC(ucv), (uintptr_t)term_deferred_entry); }
     uintptr_t safe_top = 0;
     /* (a stack of its own before the system-call stack: that one may hold the wait blocks of the call it was stopped in) */
@@ -1984,6 +2024,7 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
     }
 #endif
     { extern bool tt_wait_called(uintptr_t, uintptr_t); tt_win_stack_of(t)->idle = !tt_unwind_locks.n && !__atomic_load_n(&tt_ntdll_patched, __ATOMIC_RELAXED) && (pe ? !pw.routine && tt_wait_called(pw.host_fn, pw.called) : pw.host_fn == 1); }
+    if (uintptr_t pf = blocked_futex_from_uc(ucv)) wake_blocked_futex(pf);
     __atomic_store_n(&t->susp_in, tt_unwind_locks.n ? 5 : 1, __ATOMIC_SEQ_CST);
     /* acknowledge the newest request each time round: a ResumeThread followed at once by another
      * SuspendThread can find this thread still here, and that suspender waits for its own ack */
@@ -2117,7 +2158,12 @@ int tt_mutex_lock_blocked(pthread_mutex_t *m)
         tt_nosuspend_leave(); tt_nosuspend_enter();
         tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
     }
+    uintptr_t prev_futex = tt_blocked_futex;
+    tt_blocked_futex = (uintptr_t)&m->__data.__lock | ((m->__data.__kind & 128) ? 1u : 0u);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
     int r = (pthread_mutex_lock)(m);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    tt_blocked_futex = prev_futex;
     __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
     return r;
 }

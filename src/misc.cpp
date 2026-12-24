@@ -2915,8 +2915,6 @@ static CDECL uintptr_t ucrt__beginthread(void (WINAPI *fn)(void *), unsigned sta
     return h ? h : (uintptr_t)-1;
 }
 static CDECL void tt__endthread(void) { tt_crt_close_own(tt_thread_has_teb() ? tt_current() : NULL); tt__endthreadex(0); }
-static CDECL void tt__assert(const char *m, const char *f, unsigned l) { tt_log("assertion failed: %s (%s:%u)\n", m, f, l); tt_exit_process(3); }
-static CDECL void tt__wassert(const WCHAR *m, const WCHAR *f, unsigned l) { char *a = tt_w2u(m, -1), *b = tt_w2u(f, -1); tt__assert(a, b, l); }
 extern void *tt_builtin_lookup(const char *, const char *);
 
 /* x86-64: through tt_ntb_bridge while ntdll is patched (they may call a program hook on an ntdll export) */
@@ -2925,7 +2923,7 @@ TT_EXPORTS("kernel32", k32extra,
     TT_XNT(DeviceIoControl), TT_X(GetThreadContext), TT_X(SetThreadContext), TT_X(OpenProcess), TT_X(ProcessIdToSessionId),
     TT_X(AllocateLocallyUniqueId))
 TT_EXPORTS("msvcrt", crtextra,
-    TT_X(_beginthreadex), TT_X(_endthreadex), TT_X(_beginthread), TT_X(_endthread), TT_X(_assert), TT_X(_wassert))
+    TT_X(_beginthreadex), TT_X(_endthreadex), TT_X(_beginthread), TT_X(_endthread))
 TT_EXPORTS("ucrtbase", ucrt_thread, { "_beginthreadex", (void *)ucrt__beginthreadex }, { "_beginthread", (void *)ucrt__beginthread })
 
 /* ---- ProgIDs: HKCR\<ProgID>\CLSID first (native COM servers), then the builtin classes ---- */

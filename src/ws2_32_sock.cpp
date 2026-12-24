@@ -2815,7 +2815,7 @@ static bool from_ok(const tt_sock *s, void *from, int *fromlen)
     return false;
 }
 
-static unsigned wsa_send_trace_n;
+static __thread unsigned wsa_send_trace_n;
 static __attribute__((noinline, cold)) void trace_wsa_send(SOCKET h, int fd, DWORD n, size_t total, WSAOV *ov, int rc,
                                                      bool sent_known, DWORD sent_val, int wsa, const uint8_t *head, size_t head_n)
 {
@@ -2894,7 +2894,7 @@ static inline __attribute__((always_inline)) int wsa_send_to(SOCKET h, WSABUF *b
     return wsa_ok(0);
 }
 static TT_COLD_FN int traced_WSASendTo(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWORD flags, const void *to, int tolen, WSAOV *ov, void *cb)
-{ return wsa_send_to(h, bufs, n, sent, flags, to, tolen, ov, cb, __atomic_load_n(&wsa_send_trace_n, __ATOMIC_RELAXED) <= 200); }
+{ return wsa_send_to(h, bufs, n, sent, flags, to, tolen, ov, cb, wsa_send_trace_n <= 200); }
 static WINAPI int tt_WSASendTo(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWORD flags, const void *to, int tolen, WSAOV *ov, void *cb)
 { return __builtin_expect(tt_debug >= 2, 0) ? traced_WSASendTo(h, bufs, n, sent, flags, to, tolen, ov, cb) : wsa_send_to(h, bufs, n, sent, flags, to, tolen, ov, cb, false); }
 static WINAPI int tt_WSASend(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWORD flags, WSAOV *ov, void *cb)

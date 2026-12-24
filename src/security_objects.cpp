@@ -1092,12 +1092,13 @@ static HANDLE open_named_key(const char *n, DWORD access, DWORD *err)
     *err = ERROR_INVALID_PARAMETER;
     return NULL;
 }
-/* a handle security calls accept: kernel objects, the pseudo-handles, window stations and desktops */
+/* handles without a tt_object slot that security calls accept: pseudo-handles, pseudo-tokens, window stations and desktops */
 static bool known_handle(HANDLE h)
 {
-    if (h == (HANDLE)(LONG_PTR)-1 || h == (HANDLE)(LONG_PTR)-2 || is_token(h)) return true;
+    if (h == (HANDLE)(LONG_PTR)-1 || h == (HANDLE)(LONG_PTR)-2) return true;
+    if (tt_is_pseudo_token(h) && is_token(h)) return true;
     if ((uintptr_t)h - 0x4E00 < 64) return true;   /* user32.cpp's window stations and desktops: 0x4E00 + index */
-    return (bool)tt::handle(h);
+    return false;
 }
 /* GetSecurityInfo/GetNamedSecurityInfo: one LocalAlloc block, the part pointers point into it */
 static DWORD return_sd(const std::vector<BYTE> &k, DWORD what, void **owner, void **group, void **dacl, void **sacl, void **sd)

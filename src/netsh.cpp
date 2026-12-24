@@ -370,12 +370,17 @@ int rule_set(const std::vector<str> &args, size_t from)
     while (nw < args.size() && !ieq(args[nw], "new")) nw++;
     Args filter = parse(args, from, nw), changes = parse(args, nw < args.size() ? nw + 1 : nw, args.size());
     if (!filter.get("name") || nw >= args.size() || changes.kv.empty() || !filter.bare.empty() || !changes.bare.empty()) { usage_error(); return 1; }
+    bool changes_cover = false;
+    for (auto &p : changes.kv)
+        if (p.first != "name" && p.first != "description" && p.first != "enable" && p.first != "action" && p.first != "group")
+            { changes_cover = true; break; }
     std::vector<Rule> updated;
     for (auto &r : load_rules()) {
         if (!matches(r, filter)) continue;
         Rule c = r;
         if (!apply_fields(c, changes, false)) return 1;
-        if (ieq(c.action, "Block") && (!ieq(r.action, "Block") || (c.active && !r.active))) return refuse_block();
+        /* CLR-42 (docs/DECISIONS.md): refuse enabling/creating a block rule or changing what an active block rule covers. */
+        if (ieq(c.action, "Block") && (!ieq(r.action, "Block") || (c.active && (!r.active || changes_cover)))) return refuse_block();
         updated.push_back(c);
     }
     if (updated.empty()) { say(str("\n") + NO_MATCH); return 1; }

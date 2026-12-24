@@ -1475,7 +1475,7 @@ class FwRule final : public tt::Com<FwRule, INetFwRule3> {
         tt::ScopedLock g(local_lock_);
         return fn((const RuleData &)data_);
     }
-    template <class Fn> HRESULT mutate(Fn &&fn)
+    template <class Fn> HRESULT mutate(Fn &&fn, bool covers = false)
     {
         if (bound_) {
             FwState &st = fw_state();
@@ -1484,6 +1484,8 @@ class FwRule final : public tt::Com<FwRule, INetFwRule3> {
             {
                 tt::ScopedLock g(st.lock);
                 if (RuleData *r = st.find_rule_locked(is_restriction_, bound_id_)) {
+                    /* CLR-42 (docs/DECISIONS.md): refuse changing what an active stored block rule covers. */
+                    if (covers && r->action == NET_FW_ACTION_BLOCK && r->enabled) return HR_NOT_SUPPORTED;
                     const NET_FW_ACTION action = r->action;
                     const bool enabled = r->enabled;
                     HRESULT hr = fn(*r);
@@ -1516,11 +1518,11 @@ class FwRule final : public tt::Com<FwRule, INetFwRule3> {
         if (!v) return E_POINTER;
         return read([m](const RuleData &d) { return d.*m; }).to_bstr(v);
     }
-    HRESULT put_str(BSTR v, OptStr RuleData::*m)
+    HRESULT put_str(BSTR v, OptStr RuleData::*m, bool covers = false)
     {
         OptStr s;
         s.assign_bstr(v);
-        return mutate([&](RuleData &d) { d.*m = s; return S_OK; });
+        return mutate([&](RuleData &d) { d.*m = s; return S_OK; }, covers);
     }
 
 public:
@@ -1705,40 +1707,40 @@ public:
     HRESULT WINAPI get_Description(BSTR *v) override { return get_str(v, &RuleData::desc); }
     HRESULT WINAPI put_Description(BSTR v) override { return put_str(v, &RuleData::desc); }
     HRESULT WINAPI get_ApplicationName(BSTR *v) override { return get_str(v, &RuleData::app_name); }
-    HRESULT WINAPI put_ApplicationName(BSTR v) override { return put_str(v, &RuleData::app_name); }
+    HRESULT WINAPI put_ApplicationName(BSTR v) override { return put_str(v, &RuleData::app_name, true); }
     HRESULT WINAPI get_ServiceName(BSTR *v) override { return get_str(v, &RuleData::service_name); }
-    HRESULT WINAPI put_ServiceName(BSTR v) override { return put_str(v, &RuleData::service_name); }
+    HRESULT WINAPI put_ServiceName(BSTR v) override { return put_str(v, &RuleData::service_name, true); }
     HRESULT WINAPI get_Protocol(LONG *v) override { return get_val(v, &RuleData::protocol); }
     HRESULT WINAPI put_Protocol(LONG v) override
     {
         if (v < 0 || v > 256) return E_INVALIDARG;
-        return mutate([&](RuleData &d) { d.protocol = v; return S_OK; });
+        return mutate([&](RuleData &d) { d.protocol = v; return S_OK; }, true);
     }
     HRESULT WINAPI get_LocalPorts(BSTR *v) override { return get_str(v, &RuleData::local_ports); }
-    HRESULT WINAPI put_LocalPorts(BSTR v) override { return put_str(v, &RuleData::local_ports); }
+    HRESULT WINAPI put_LocalPorts(BSTR v) override { return put_str(v, &RuleData::local_ports, true); }
     HRESULT WINAPI get_RemotePorts(BSTR *v) override { return get_str(v, &RuleData::remote_ports); }
-    HRESULT WINAPI put_RemotePorts(BSTR v) override { return put_str(v, &RuleData::remote_ports); }
+    HRESULT WINAPI put_RemotePorts(BSTR v) override { return put_str(v, &RuleData::remote_ports, true); }
     HRESULT WINAPI get_LocalAddresses(BSTR *v) override { return get_str(v, &RuleData::local_addrs); }
     HRESULT WINAPI put_LocalAddresses(BSTR v) override
     {
         OptStr s(u"*");
         if (v && *v) s.assign_bstr(v);
-        return mutate([&](RuleData &d) { d.local_addrs = s; return S_OK; });
+        return mutate([&](RuleData &d) { d.local_addrs = s; return S_OK; }, true);
     }
     HRESULT WINAPI get_RemoteAddresses(BSTR *v) override { return get_str(v, &RuleData::remote_addrs); }
     HRESULT WINAPI put_RemoteAddresses(BSTR v) override
     {
         OptStr s(u"*");
         if (v && *v) s.assign_bstr(v);
-        return mutate([&](RuleData &d) { d.remote_addrs = s; return S_OK; });
+        return mutate([&](RuleData &d) { d.remote_addrs = s; return S_OK; }, true);
     }
     HRESULT WINAPI get_IcmpTypesAndCodes(BSTR *v) override { return get_str(v, &RuleData::icmp_codes); }
-    HRESULT WINAPI put_IcmpTypesAndCodes(BSTR v) override { return put_str(v, &RuleData::icmp_codes); }
+    HRESULT WINAPI put_IcmpTypesAndCodes(BSTR v) override { return put_str(v, &RuleData::icmp_codes, true); }
     HRESULT WINAPI get_Direction(NET_FW_RULE_DIRECTION *v) override { return get_val(v, &RuleData::direction); }
     HRESULT WINAPI put_Direction(NET_FW_RULE_DIRECTION v) override
     {
         if (v != NET_FW_RULE_DIR_IN && v != NET_FW_RULE_DIR_OUT) return E_INVALIDARG;
-        return mutate([&](RuleData &d) { d.direction = v; return S_OK; });
+        return mutate([&](RuleData &d) { d.direction = v; return S_OK; }, true);
     }
     HRESULT WINAPI get_Interfaces(VARIANT *v) override
     {
@@ -1751,14 +1753,14 @@ public:
         HRESULT hr = capture_value_variant(v, nv);
         if (hr < 0) return hr;
         /* swap: nv leaves holding the replaced value, released here after the lock */
-        return mutate([&](RuleData &d) { d.interfaces.swap(nv); return S_OK; });
+        return mutate([&](RuleData &d) { d.interfaces.swap(nv); return S_OK; }, true);
     }
     HRESULT WINAPI get_InterfaceTypes(BSTR *v) override { return get_str(v, &RuleData::interface_types); }
     HRESULT WINAPI put_InterfaceTypes(BSTR v) override
     {
         OptStr s(u"All");
         if (v && *v) s.assign_bstr(v);
-        return mutate([&](RuleData &d) { d.interface_types = s; return S_OK; });
+        return mutate([&](RuleData &d) { d.interface_types = s; return S_OK; }, true);
     }
     HRESULT WINAPI get_Enabled(VARIANT_BOOL *v) override
     {
@@ -1773,7 +1775,7 @@ public:
     HRESULT WINAPI put_Profiles(LONG v) override
     {
         if (!valid_profile2_mask(v)) return E_INVALIDARG;
-        return mutate([&](RuleData &d) { d.profiles = v; return S_OK; });
+        return mutate([&](RuleData &d) { d.profiles = v; return S_OK; }, true);
     }
     HRESULT WINAPI get_EdgeTraversal(VARIANT_BOOL *v) override
     {
@@ -1783,7 +1785,7 @@ public:
     }
     HRESULT WINAPI put_EdgeTraversal(VARIANT_BOOL v) override
     {
-        return mutate([&](RuleData &d) { d.edge_traversal = (v != VARIANT_FALSE); d.edge_options = d.edge_traversal ? 1 : 0; return S_OK; });
+        return mutate([&](RuleData &d) { d.edge_traversal = (v != VARIANT_FALSE); d.edge_options = d.edge_traversal ? 1 : 0; return S_OK; }, true);
     }
     HRESULT WINAPI get_Action(NET_FW_ACTION *v) override { return get_val(v, &RuleData::action); }
     HRESULT WINAPI put_Action(NET_FW_ACTION v) override
@@ -1796,21 +1798,21 @@ public:
     HRESULT WINAPI put_EdgeTraversalOptions(LONG v) override
     {
         if (v < 0 || v > 3) return E_INVALIDARG;
-        return mutate([&](RuleData &d) { d.edge_options = v; d.edge_traversal = (v == 1); return S_OK; });
+        return mutate([&](RuleData &d) { d.edge_options = v; d.edge_traversal = (v == 1); return S_OK; }, true);
     }
     /* INetFwRule3 */
     HRESULT WINAPI get_LocalAppPackageId(BSTR *v) override { return get_str(v, &RuleData::local_app_pkg_id); }
-    HRESULT WINAPI put_LocalAppPackageId(BSTR v) override { return put_str(v, &RuleData::local_app_pkg_id); }
+    HRESULT WINAPI put_LocalAppPackageId(BSTR v) override { return put_str(v, &RuleData::local_app_pkg_id, true); }
     HRESULT WINAPI get_LocalUserOwner(BSTR *v) override { return get_str(v, &RuleData::local_user_owner); }
-    HRESULT WINAPI put_LocalUserOwner(BSTR v) override { return put_str(v, &RuleData::local_user_owner); }
+    HRESULT WINAPI put_LocalUserOwner(BSTR v) override { return put_str(v, &RuleData::local_user_owner, true); }
     HRESULT WINAPI get_LocalUserAuthorizedList(BSTR *v) override { return get_str(v, &RuleData::local_user_auth); }
-    HRESULT WINAPI put_LocalUserAuthorizedList(BSTR v) override { return put_str(v, &RuleData::local_user_auth); }
+    HRESULT WINAPI put_LocalUserAuthorizedList(BSTR v) override { return put_str(v, &RuleData::local_user_auth, true); }
     HRESULT WINAPI get_RemoteUserAuthorizedList(BSTR *v) override { return get_str(v, &RuleData::remote_user_auth); }
-    HRESULT WINAPI put_RemoteUserAuthorizedList(BSTR v) override { return put_str(v, &RuleData::remote_user_auth); }
+    HRESULT WINAPI put_RemoteUserAuthorizedList(BSTR v) override { return put_str(v, &RuleData::remote_user_auth, true); }
     HRESULT WINAPI get_RemoteMachineAuthorizedList(BSTR *v) override { return get_str(v, &RuleData::remote_machine_auth); }
-    HRESULT WINAPI put_RemoteMachineAuthorizedList(BSTR v) override { return put_str(v, &RuleData::remote_machine_auth); }
+    HRESULT WINAPI put_RemoteMachineAuthorizedList(BSTR v) override { return put_str(v, &RuleData::remote_machine_auth, true); }
     HRESULT WINAPI get_SecureFlags(LONG *v) override { return get_val(v, &RuleData::secure_flags); }
-    HRESULT WINAPI put_SecureFlags(LONG v) override { return mutate([&](RuleData &d) { d.secure_flags = v; return S_OK; }); }
+    HRESULT WINAPI put_SecureFlags(LONG v) override { return mutate([&](RuleData &d) { d.secure_flags = v; return S_OK; }, true); }
 };
 
 /* Reads a rule from any INetFwRule implementation (also the program's own) and checks it like the setters do.
