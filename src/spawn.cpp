@@ -39,6 +39,7 @@
 #include "util/share_hold.h"
 #include "util/win_id.h"
 #include "util/named_object.h"
+#include "util/proc_id.h"
 extern uint64_t tt_proclist_create_time_ft(DWORD pid);
 bool tt_proc_ours(void);   /* hbroker.cpp */
 #include <errno.h>
@@ -330,7 +331,7 @@ uint64_t tt_spawn_created_ft(DWORD pid)
 bool tt_spawn_is_relative(DWORD pid)
 {
     extern bool tt_proc_alive(pid_t pid, uint64_t start);   /* hbroker.cpp */
-    if (tt_spawn_info && pid == tt_spawn_info->parent_pid && parent_start && tt_proc_alive((pid_t)pid, parent_start)) return true;
+    if (tt_spawn_info && pid == tt_spawn_info->parent_pid && (tt_proc_proven(parent_start) ? tt_proc_alive((pid_t)pid, parent_start) : parent_start && getppid() == (pid_t)pid)) return true;
     tt::ScopedLock l(process_objects_lock);
     for (tt_object *o : process_objects)
         if ((DWORD)o->u.process.pid == pid && o->u.process.shared && running(o)) return true;
@@ -1165,7 +1166,9 @@ void tt_spawn_child_init(void)
     int crt_count = 0;
     if (crt) { memcpy(&crt_count, crt, sizeof crt_count); if (crt_count < 0 || (size_t)crt_count * (1 + sizeof(HANDLE)) + sizeof(int) > tt_spawn_info->reserved2_size) crt_count = 0; }
     parent_start = tt_proc_start((pid_t)tt_spawn_info->parent_pid);
-    if (uint64_t own = tt_proc_start(getpid()); own && parent_start > own) parent_start = 0;   /* younger than us: its pid is another's by now */
+    /* its pid is another's by now: that one is younger than us; without a /proc of ours nobody knows who is younger (util/proc_id.h) */
+    if (!tt_proc_ours()) { if (getppid() != (pid_t)tt_spawn_info->parent_pid) parent_start = 0; }
+    else if (uint64_t own = tt_proc_start(getpid()); own && parent_start > own) parent_start = 0;
     if (main_shared()) {
         /* the end pipe of the primary thread: above the C runtime's descriptor numbers, within the first 64 (growing
          * the descriptor table of a process with threads waits for an RCU grace period: 5 ms on every start) */

@@ -28,6 +28,7 @@
 #include "util/exit_code.h"
 #include "util/poll_eintr.h"
 #include "util/runtime_exe.h"
+#include "util/proc_id.h"
 extern bool tt_vm_page_is_private(const void *va);
 extern int tt_console_current_shm_fd(void);
 #include <errno.h>
@@ -1295,19 +1296,17 @@ const char *tt_rt_dir(void)
 }
 
 /* ------------------------------------------------------------------ process identity
- * A process is its pid and its start time (/proc/<pid>/stat field 22, + 2; 1 when /proc is not
- * this PID namespace's, 0 when the process is gone): a pid of another namespace or a reused pid is
+ * A process is its pid and its start (util/proc_id.h: /proc/<pid>/stat field 22, + 2; its number in pidfs when /proc is
+ * not this PID namespace's; 0 when the process is gone): a pid of another namespace or a reused pid is
  * another process. Live ones are watched with a pidfd (one poll), cached. */
 namespace {
-int proc_mode;   /* 0 unknown, 1 /proc is ours, -1 it is not (kill() decides) */
-/* a failed look at /proc that says nothing about the process: we are short of descriptors or memory */
-bool shortage(int err) { return err == EMFILE || err == ENFILE || err == ENOMEM || err == EINTR; }
+int proc_mode;   /* 0 unknown, 1 /proc is ours, -1 it is not (the pidfd decides) */
 uint64_t read_start(pid_t pid, bool *unknown = nullptr)
 {
     char p[48], buf[512];
     snprintf(p, sizeof p, "/proc/%d/stat", (int)pid);
     int fd = open(p, O_RDONLY | O_CLOEXEC);
-    if (unknown) *unknown = fd < 0 && shortage(errno);
+    if (unknown) *unknown = fd < 0 && tt_proc_shortage(errno);
     if (fd < 0) return 0;
     ssize_t n;
     do { n = read(fd, buf, sizeof buf - 1); } while (n < 0 && errno == EINTR);
@@ -1332,6 +1331,7 @@ bool proc_ours()
     }
     return m > 0;
 }
+uint64_t start_of(pid_t pid, bool *unknown = nullptr) { return proc_ours() ? read_start(pid, unknown) : tt_pidfs_start(pid, unknown); }
 struct pcache { pid_t pid; uint64_t start; int pidfd; bool dead; };
 pcache pc[128];
 unsigned pc_next;
@@ -1342,20 +1342,19 @@ bool tt_proc_ours(void) { return proc_ours(); }
 uint64_t tt_proc_start(pid_t pid)
 {
     if (pid <= 0) return 0;
-    if (!proc_ours()) return tt_pid_alive(pid) ? 1 : 0;
     if (pid == (pid_t)tt_self_pid()) {
         uint64_t s = __atomic_load_n(&self_start, __ATOMIC_RELAXED);
-        if (!s) { s = read_start(pid); __atomic_store_n(&self_start, s, __ATOMIC_RELAXED); }
+        if (!s) { s = start_of(pid); __atomic_store_n(&self_start, s, __ATOMIC_RELAXED); }
         return s;
     }
-    return read_start(pid);
+    return start_of(pid);
 }
 /* tag: the low bits of a start time with the top bit set (never 0), what 32-bit table slots keep */
 uint32_t tt_proc_tag(uint64_t start) { return start ? ((uint32_t)start | 0x80000000u) : 0; }
 static bool alive_as(pid_t pid, uint64_t want, bool tag)
 {
     if (pid <= 0 || !want) return false;
-    if (!proc_ours()) return (tag ? want == tt_proc_tag(1) : want == 1) && tt_pid_alive(pid);
+    if (want == (tag ? tt_proc_tag(TT_PROC_UNPROVEN) : TT_PROC_UNPROVEN) && !proc_ours()) return tt_pid_alive(pid);   /* (perhaps it: what it published stays) */
     auto same = [&](uint64_t st) { return st && (tag ? tt_proc_tag(st) == (uint32_t)want : st == want); };
     if (pid == getpid()) return same(tt_proc_start(pid));
     tt::ScopedLock l(pc_lock);
@@ -1370,16 +1369,14 @@ static bool alive_as(pid_t pid, uint64_t want, bool tag)
     /* not known: alive, or a program short of descriptors clears away what its live neighbours published (their
      * process list entries, broker sockets, window table slots), which they never publish again */
     bool unknown;
-    uint64_t st = read_start(pid, &unknown);
+    uint64_t st = start_of(pid, &unknown);
     if (unknown) return true;
     bool alive = same(st);
     int fd = -1;
-#ifdef SYS_pidfd_open
     if (alive) {
         fd = (int)syscall(SYS_pidfd_open, pid, 0);
-        if (fd >= 0) { fcntl(fd, F_SETFD, FD_CLOEXEC); if (read_start(pid, &unknown) != st) { close(fd); if (unknown) return true; fd = -1; alive = false; } }   /* the pid was reused meanwhile */
+        if (fd >= 0) { fcntl(fd, F_SETFD, FD_CLOEXEC); if (start_of(pid, &unknown) != st) { close(fd); if (unknown) return true; fd = -1; alive = false; } }   /* the pid was reused meanwhile */
     }
-#endif
     if (!alive) return false;   /* (a dead identity is not cached: nothing to watch) */
     pcache *slot = NULL;
     for (pcache &c : pc) if (c.pid == pid && c.start == st) { slot = &c; break; }
@@ -1399,7 +1396,7 @@ bool tt_pid_alive(pid_t pid)
     char p[48], buf[512];
     snprintf(p, sizeof p, "/proc/%d/stat", (int)pid);
     int fd = open(p, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return shortage(errno);
+    if (fd < 0) return tt_proc_shortage(errno);
     ssize_t n;
     do { n = read(fd, buf, sizeof buf - 1); } while (n < 0 && errno == EINTR);
     close(fd);

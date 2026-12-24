@@ -16,6 +16,7 @@
 #include "util/clock_sync.h"
 #include "util/exit_code.h"
 #include "util/filetime.h"
+#include "util/proc_id.h"
 #include "util/runtime_exe.h"
 #include "util/win_id.h"
 #include <dirent.h>
@@ -542,13 +543,14 @@ static WCHAR *host_parent_image(DWORD pid)
  * th32ParentProcessID finds a process (70ee5fe8). Decided here only: false, and no list and no open knows it. */
 constexpr bool SHOW_HOST_PARENT = false;
 
-/* the process has an entry (no symlink followed, nothing parsed) */
+/* the process has an entry (no symlink followed, nothing parsed) and is proven to be the one that wrote it (util/proc_id.h) */
 static bool has_entry(DWORD pid)
 {
-    { tt::ScopedLock l(members_lock); if (kept(pid)) return true; }
-    std::string f = entry_file(pid);
+    { tt::ScopedLock l(members_lock); if (const member *m = kept(pid)) return tt_proc_proven(m->start); }
+    const std::string d = proc_dir();
+    const uint64_t start = d.empty() ? 0 : tt_proc_start((pid_t)pid);
     struct stat st;
-    return !f.empty() && !lstat(f.c_str(), &st) && S_ISREG(st.st_mode);
+    return tt_proc_proven(start) && !lstat((d + "/" + entry_name(pid, tt_pidns_id(), start)).c_str(), &st) && S_ISREG(st.st_mode);
 }
 /* the host parent: only of a top-level process, only while it is the process that started us (a Titania parent's pid may
  * be a host process's by now), only with a /proc of our namespace */
@@ -582,7 +584,7 @@ tt_scope tt_process_scope(DWORD pid)
     if (!pid || (int32_t)pid < 0) return TT_SCOPE_NONE;
     /* (children and the parent: also without a runtime directory, where nobody has an entry) */
     if (pid == tt_self_pid() || has_entry(pid) || tt_spawn_is_relative(pid)) return TT_SCOPE_PREFIX;
-    return host_process(pid, nullptr) ? TT_SCOPE_HOST : TT_SCOPE_NONE;
+    return host_process(pid, nullptr) && (tt_proc_ours() || tt_proc_proven(tt_proc_start((pid_t)pid))) ? TT_SCOPE_HOST : TT_SCOPE_NONE;
 }
 /* Windows' two kernel processes, which every enumeration lists first: Idle (0) and System (TT_SYSTEM_ID, a program's 4). No host process
  * is behind them: nothing reads a /proc of theirs, nothing opens them (OpenProcess: 0 ERROR_INVALID_PARAMETER, System
