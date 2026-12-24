@@ -11522,3 +11522,10 @@ src/util/memory_fault.h       ^test_faults_1440 com\b
 src/com_runtime.cpp           ^test_faults_1440 com\b
 src/marshal.cpp               ^test_faults_1440 com\b
 src/orpc.cpp                  ^test_faults_1440 com\b
+
+# test_dcomp_gfx_1440: DC-1, DC-3, GFX-18, ANSI1-1, W5
+src/dcomp.cpp                 ^test_dcomp_gfx_1440 (dc1|dc1-screen|dc3-screen)\b
+src/prefix_tools.cpp          ^test_dcomp_gfx_1440 gfx18\b
+src/d3dcompiler.cpp           ^test_dcomp_gfx_1440 ansi1\b
+src/gdi_region.cpp            ^test_dcomp_gfx_1440 w5\b
+tests/test_dcomp_gfx_1440.c   ^test_dcomp_gfx_1440\b
