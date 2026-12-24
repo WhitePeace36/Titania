@@ -741,43 +741,22 @@ extern "C" void tt_user32_purge_window_msgs(tt_thread *t, HWND h)
  * until the next PeekMessage finds no posted/quit message (user32:msg:14493). */
 static __thread bool quit_qs_sticky;
 
-/* The classes a PeekMessage with PM_QS_* flags or a range looks at, and << 16 those whose "new" bits it clears. (Out of line: every
- * other PeekMessage is a few instructions shorter) */
-static __attribute__((noinline)) uint32_t narrowed_masks(uint32_t qsmask, UINT fmin, UINT fmax)
-{
-    if (uint32_t m = qsmask & 0xFFFF) {
-        if (m & QS_POSTMESSAGE_) m |= QS_ALLPOSTMESSAGE_ | QS_TIMER_ | QS_HOTKEY_;   /* PM_QS_POSTMESSAGE covers timers and hot keys */
-        if (m & QS_RAWINPUT_) m |= QS_KEY_ | QS_MOUSEMOVE_ | QS_MOUSEBUTTON_;   /* Windows PeekMessage treats QS_RAWINPUT as covering hardware input */
-        return m | (m | QS_SENDMESSAGE_) << 16;
-    }
-    /* a timer or a paint the range leaves out stays new: a wait after it returns at once (recorded, sweep287 quit.*) */
-    uint32_t clear = 0xFFFF;
-    if (!range_matches(fmin, fmax, WM_TIMER) && !range_matches(fmin, fmax, 0x0118 /* WM_SYSTIMER */)) clear &= ~(uint32_t)QS_TIMER_;
-    if (!range_matches(fmin, fmax, WM_PAINT)) clear &= ~(uint32_t)QS_PAINT_;
-    return 0xFFFF | clear << 16;
-}
 enum : uint16_t { SRC_INTERNAL = 0xFFFF };   /* peek's in_src for Titania's own messages (no device and origin) */
+/* (quit_stays: tt_user_take_msg's, the WM_QUIT of PostQuitMessage stays in the queue) */
 static bool peek_queue(bool quit_stays, MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove, bool *hw, uint32_t qsmask, LPARAM *extra, uint16_t *in_src, bool *queued)
 {
     if (hw) *hw = false;
+    *queued = false;
     if (extra) *extra = 0;
     if (in_src) *in_src = 0;
     struct tt_msgq *q = my_queue();
-    uint32_t mask = 0xFFFF, clear_mask = ~0u;
-    const uint32_t narrowed = fmin | fmax | qsmask;
-    if (__builtin_expect(narrowed, 0)) {
-        if (qsmask) {   /* the other classes stay new and keep their marks (<< 16, tt_MsgWaitForMultipleObjectsEx) for the next peek with a range */
-            uint32_t both = narrowed_masks(qsmask, fmin, fmax);
-            mask = both & 0xFFFF; clear_mask = both >> 16 | (both & 0xFFFF0000u);
-        } else {
-            const uint32_t ch = __atomic_load_n(&q->changed, __ATOMIC_RELAXED), fresh = (QS_TIMER_ | QS_PAINT_) & ~(ch >> 16);
-            clear_mask = ~fresh;
-            if (ch & fresh) clear_mask |= narrowed_masks(0, fmin, fmax) >> 16;
-        }
-    }
+    uint32_t mask = qsmask ? qsmask : 0xFFFF;
+    if (mask & QS_POSTMESSAGE_) mask |= QS_ALLPOSTMESSAGE_ | QS_TIMER_ | QS_HOTKEY_;   /* PM_QS_POSTMESSAGE covers timers and hot keys */
+    if (mask & QS_RAWINPUT_) mask |= QS_KEY_ | QS_MOUSEMOVE_ | QS_MOUSEBUTTON_;   /* Windows PeekMessage treats QS_RAWINPUT as covering hardware input */
     /* the "new" bits go before the sent messages are handled: one sent meanwhile keeps its
      * QS_SENDMESSAGE (bug: cleared after, a message sent in between was neither handled nor new, and
      * MsgWaitForMultipleObjects slept while the sender waited) */
+    uint32_t clear_mask = (mask & 0xFFFF) | QS_SENDMESSAGE_;
     if (__atomic_load_n(&q->changed, __ATOMIC_RELAXED) & clear_mask) __atomic_and_fetch(&q->changed, ~clear_mask, __ATOMIC_ACQ_REL);
     bool had_sent = __atomic_load_n(&q->sent, __ATOMIC_ACQUIRE) != nullptr;
     process_sent(q);
@@ -786,7 +765,7 @@ static bool peek_queue(bool quit_stays, MSG *out, HWND filter, UINT fmin, UINT f
      * a timer set that is not due) */
     uint64_t due = __atomic_load_n(&q->earliest_due, __ATOMIC_RELAXED), tnow = due != ~0ull ? now_100ns() : 0;
     bool timer_due = due != ~0ull && tnow >= due;
-    if (timer_due && (!narrowed || (narrowed_masks(qsmask, fmin, fmax) >> 16 & QS_TIMER_))) { msgq_lock(q); q->timers_seen = tnow + 1; msgq_unlock(q); }   /* timers due now were looked at */
+    if ((mask & QS_TIMER_) && timer_due) { msgq_lock(q); q->timers_seen = tnow + 1; msgq_unlock(q); }   /* timers due now were looked at */
     int key_skipped;   /* ring position (from head) of the first key the filter skipped (below) */
     /* Empty-queue fast path: nothing posted, no quit -> skip the lock. A message posted
      * concurrently is seen on the next call; waiters read their wake sequence before peeking, so no
@@ -842,7 +821,6 @@ static bool peek_queue(bool quit_stays, MSG *out, HWND filter, UINT fmin, UINT f
         /* PostQuitMessage's: whatever the window and the range are, but not while a posted message waits, matched or not (recorded, sweep287 quit.*) */
         if (pass == 0 && q->quit && (mask & QS_POSTMESSAGE_) && !msgq_n(q, QS_POSTMESSAGE_) && !quit_stays) {
             *out = (MSG){ NULL, WM_QUIT, (WPARAM)q->quit_code, 0, msg_time(), cursor_pos_get() };
-            *queued = false;
             if (remove) {
                 __atomic_store_n(&q->quit, false, __ATOMIC_RELEASE);
                 quit_qs_sticky = true;
@@ -854,7 +832,6 @@ static bool peek_queue(bool quit_stays, MSG *out, HWND filter, UINT fmin, UINT f
     }
     msgq_unlock(q);
 paint:
-    *queued = false;
     /* WM_PAINT for invalid windows of this thread (per-queue dirty list: O(1) per paint, parent-before-child).
      * The hint is cleared before the scan and set again on a hit, so a window invalidated meanwhile is never missed. */
     if ((mask & QS_PAINT_) && !thread_filter(filter) && range_matches(fmin, fmax, WM_PAINT) &&
@@ -1381,8 +1358,7 @@ static void run_internal(MSG *m)
     if (m->message == TT_WM_CONFIGURE) handle_internal(m);
     else ((void (*)(void *))m->wParam)((void *)m->lParam);
 }
-#define PM_QUIT_STAYS 0x8000u   /* tt_user_take_msg's: the WM_QUIT of PostQuitMessage stays in the queue; no program can pass it */
-static WINAPI __attribute__((noinline)) BOOL peek_message_w_slow(MSG *dst, HWND h, UINT a, UINT b, UINT flags)
+static WINAPI __attribute__((noinline)) BOOL peek_message_w_slow(MSG *dst, HWND h, UINT a, UINT b, UINT flags, bool quit_stays)
 {
     if (__builtin_expect(h != NULL, 0) && !msg_hwnd_valid(h)) {
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
@@ -1396,7 +1372,7 @@ static WINAPI __attribute__((noinline)) BOOL peek_message_w_slow(MSG *dst, HWND 
         LPARAM extra = 0;
         uint16_t src = 0;
         uint32_t qs = flags >> 16;   /* PM_QS_*: which classes */
-        if (!peek(flags & PM_QUIT_STAYS, m, h, a, b, flags & PM_REMOVE, &hw, qs, &extra, &src, &queued)) return FALSE;
+        if (!peek(quit_stays, m, h, a, b, flags & PM_REMOVE, &hw, qs, &extra, &src, &queued)) return FALSE;
         if (src == SRC_INTERNAL) { run_internal(m); continue; }
         MSG seen = *m;
         if (hw && !hit_test_input(m, flags & PM_REMOVE, src, extra, &seen, &queued)) {   /* nowhere to go, or a WH_MOUSE hook: dropped */
@@ -1434,7 +1410,7 @@ static WINAPI __attribute__((noinline)) BOOL peek_message_w_slow(MSG *dst, HWND 
 }
 bool tt_user_take_msg(void *m, HWND h, UINT first, UINT last)
 {
-    return peek_message_w_slow((MSG *)m, h, first, last, PM_REMOVE | PM_QUIT_STAYS);
+    return peek_message_w_slow((MSG *)m, h, first, last, PM_REMOVE, true);
 }
 bool tt_user_quit_pending(void) { return __atomic_load_n(&my_queue()->quit, __ATOMIC_ACQUIRE); }
 WINAPI TT_NOSP BOOL tt_user32::tt_PeekMessageW(MSG *m, HWND h, UINT a, UINT b, UINT flags)
@@ -1460,7 +1436,7 @@ WINAPI TT_NOSP BOOL tt_user32::tt_PeekMessageW(MSG *m, HWND h, UINT a, UINT b, U
             }
         }
     }
-    return peek_message_w_slow(m, h, a, b, flags & ~PM_QUIT_STAYS);
+    return peek_message_w_slow(m, h, a, b, flags, false);
 }
 static void msg_wait_left(void *msg_waiting) { __atomic_sub_fetch((uint32_t *)msg_waiting, 1, __ATOMIC_RELEASE); }
 static WINAPI __attribute__((noinline)) BOOL get_message_w_wait(MSG *m, HWND h, UINT a, UINT b)
@@ -1652,9 +1628,6 @@ static WINAPI DWORD tt_MsgWaitForMultipleObjectsEx(DWORD n, const HANDLE *hs, DW
     if (mw_mask) __atomic_sub_fetch(&me->msg_waiting, 1, __ATOMIC_RELEASE);
     mw_mask = saved_mask; mw_available = saved_avail;
     __atomic_store_n(&q->last_pump_100ns, now_100ns(), __ATOMIC_RELEASE);
-    /* A timer or a paint that is new now gets a mark, << 16 in q->changed: new for the next look, but the next PeekMessage with a range
-     * makes it old even when it leaves it out (else a loop of both never slept) */
-    if (uint32_t seen = __atomic_load_n(&q->changed, __ATOMIC_ACQUIRE) & (QS_TIMER_ | QS_PAINT_)) __atomic_or_fetch(&q->changed, seen << 16, __ATOMIC_ACQ_REL);
     return r;
 }
 static WINAPI DWORD tt_MsgWaitForMultipleObjects(DWORD n, const HANDLE *hs, BOOL all, DWORD ms, DWORD mask) { return tt_MsgWaitForMultipleObjectsEx(n, hs, ms, mask, all ? 1 : 0); }
@@ -1670,7 +1643,7 @@ static WINAPI __attribute__((noinline, cold)) DWORD get_queue_status_slow(UINT f
      * PeekMessage runs them (bug: never reported, the gate stayed shut and the input method's text
      * never came) */
     uint32_t wake = queue_wake_bits(q) & f;
-    uint32_t ch = __atomic_fetch_and(&q->changed, ~(uint32_t)(f | f << 16), __ATOMIC_ACQ_REL) & f;
+    uint32_t ch = __atomic_fetch_and(&q->changed, ~(uint32_t)f, __ATOMIC_ACQ_REL) & f;
     return (wake << 16) | ch;   /* high word: in the queue; low word: new since the last look */
 }
 static WINAPI TT_NOSP DWORD tt_GetQueueStatus(UINT f)

@@ -208,7 +208,7 @@ struct tt_msgq {
     int n_of[14];              /* entries in the ring per QS_* bit (msgq_count) */
     int coalesce_mm_idx;       /* ring slot of last coalescable hardware WM_MOUSEMOVE (-1: none) */
     bool coalesce_mm_peeked;   /* true once PeekMessage(PM_NOREMOVE) exposed coalesce_mm_idx (blocks RIDEV_NOLEGACY drop while keeping coalescing) */
-    uint32_t changed;          /* QS_* bits that arrived since GetQueueStatus / PeekMessage last looked (GetQueueStatus' low word); << 16: tt_MsgWaitForMultipleObjectsEx's marks */
+    uint32_t changed;          /* QS_* bits that arrived since GetQueueStatus / PeekMessage last looked (GetQueueStatus' low word) */
     /* (times: tt_awake_fast_100ns, which stands still while the PC sleeps) */
     alignas(8) uint64_t timers_seen;      /* timers due before this time were reported in `changed` already */
     alignas(8) uint64_t earliest_due;     /* the soonest timer's due time (~0: none), kept under lock, read without it */

@@ -1,11 +1,12 @@
 /* PeekMessage, GetMessage, WM_QUIT, timers and low-level hooks (wave 1440).
- *   quit   what the WM_QUIT of PostQuitMessage and a posted one do under every window and range (CM-3; the rules of the 528 rows
- *          quit.* recorded on Windows 11 26100, sweep287)
+ *   quit   what the WM_QUIT of PostQuitMessage and a posted one do under every window and range (CM-3; the rules of 456 of the 528
+ *          rows quit.* recorded on Windows 11 26100, sweep287; the other 72, a timer or a paint beside a range that leaves it out,
+ *          which is still new for MsgWaitForMultipleObjects then, are on the branch w1440-messages-marks: MSGR4-2)
  *   own    the loops of Titania's own that ask with a window or a range leave the program its WM_QUIT (CM-3, CM-4), and a timer or a
  *          paint nobody takes does not keep them running; a message box inside such a wait sees the WM_QUIT, too (MSG14-6); the same
  *          timer and paint beside a program's PeekMessage of keys and WaitMessage (MSG14-5), which leaves it new for GetQueueStatus and
  *          MsgWaitForMultipleObjects (MSGR2-1), also after a PeekMessage of other classes (MSGR3-1); the same beside
- *          MsgWaitForMultipleObjects in place of WaitMessage (MSGR3-2); two fibers inside such loops that end in crossed order (MSGR2-3)
+ *          MsgWaitForMultipleObjects in place of WaitMessage (MSGR3-2), and a loop that paints at once (MSGR4-1); two fibers inside such loops that end in crossed order (MSGR2-3)
  *   timers GetMessage with a window waits for the soonest of its timers, however many others there are (MSGQ-3)
  *   inside a window procedure that runs inside MsgWaitForMultipleObjects and looks at the queue: the wait still ends (CM-12)
  *   hook   SendInput answers messages at once while a low-level hook runs, and stops waiting at the time limit (SM-1) */
@@ -87,8 +88,7 @@ static BOOL quit_expect(Case *c)   /* FALSE: GetMessage waits */
     if (c->call == GET && !r) return FALSE;
     sprintf(c->want, "%d%s", c->call == GET ? !strstr(m, " 12(") : r, m);
     if (c->call != GET) { r = rule(c, &state, c->call != NOREMOVE, m2); sprintf(c->want + strlen(c->want), " second: %d%s", r, m2); }
-    /* a timer or a paint that the range left out is still new */
-    sprintf(c->want + strlen(c->want), " wait: %d left:", (state & (TIMER | PAINT)) && c->range != ALL ? 0 : 258);
+    strcat(c->want, " wait: 258 left:");   /* (0 beside a timer or a paint that the range left out: test_quit) */
     while (state & ~PAINT) rule(&any, &state, TRUE, c->want);
     if (state & PAINT) rule(&any, &state, TRUE, c->want);
     return TRUE;
@@ -139,20 +139,20 @@ static void test_quit(void)
     other = CreateWindowExW(0, L"q1440quit", L"", WS_POPUP, 0, 0, 50, 50, NULL, NULL, wc.hInstance, NULL);
     quit_ready = CreateSemaphoreW(NULL, 0, 600, NULL); quit_go = CreateEventW(NULL, TRUE, FALSE, NULL);
     /* the cases with a timer first: they start together once theirs is due */
-    for (i = 1; i >= 0; i--) for (a = 0; a < 3; a++) for (b = 0; b < 4; b++) for (c = 0; c < 4; c++) for (d = 0; d < sizeof states / sizeof *states; d++) {
+    for (i = 1; i >= 0; i--) for (a = 0; a < 3; a++) for (b = 0; b < 4; b++) for (d = 0; d < sizeof states / sizeof *states; d++) for (c = 0; c < (states[d] & (TIMER | PAINT) ? 1 : 4); c++) {
         Case *x = &cases[n];
         if (((states[d] & TIMER) != 0) != i) continue;
         x->call = a; x->win = b; x->range = c; x->state = states[d];
         n++;
     }
-    CHECK(n == 528, "%d cases", n);
+    CHECK(n == 456, "%d cases", n);
     for (i = 0; i < n; i++) {
         cases[i].thread = CreateThread(NULL, 65536, quit_case, &cases[i], STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
         if (i < 48) WaitForSingleObject(quit_ready, 5000);
         if (i == 47) { Sleep(420); SetEvent(quit_go); }
-        if (i >= 47 && i % 48 == 47) {   /* 48 at a time; those that must wait are looked at in the end */
+        if (i % 48 == 47 || i == n - 1) {   /* 48 at a time; those that must wait are looked at in the end */
             int j;
-            for (j = i - 47; j <= i; j++) if (quit_expect(&cases[j])) {
+            for (j = i - i % 48; j <= i; j++) if (quit_expect(&cases[j])) {
                 CHECK(WaitForSingleObject(cases[j].thread, 5000) == WAIT_OBJECT_0 && !strcmp(cases[j].out, cases[j].want), "call %d, window %d, range %x, queue %x:\n  got  %s\n  want %s",
                       cases[j].call, cases[j].win, lo[cases[j].range], cases[j].state, cases[j].out, cases[j].want);
             }
@@ -232,13 +232,26 @@ static DWORD WINAPI end_drag(void *h)
     SendInput(1, &in, sizeof in);
     return 0;
 }
-static HANDLE drag_ended;
+static HANDLE drag_ended, drag_ready;
+/* how often this thread went to sleep so far (Linux' count, as in thread_wakes.h; now and then it is one more: the kernel's own) */
+static int sleeps(void)
+{
+    char l[256];
+    int n = -1;
+    FILE *f;
+    sprintf(l, "Z:\\proc\\self\\task\\%lu\\status", GetCurrentThreadId());
+    f = fopen(l, "r");
+    while (f && fgets(l, sizeof l, f)) sscanf(l, "voluntary_ctxt_switches: %d", &n);
+    if (f) fclose(f);
+    CHECK(n >= 0, "Linux does not count the sleeps");
+    return n;
+}
 static LONG released;   /* the button came up before DragDetect returned */
 static DWORD WINAPI end_drag_late(void *h)   /* no time to measure: a loaded PC only makes DragDetect return later than the WM_QUIT, not after the release */
 {
     INPUT in = { 0 };
     (void)h;
-    released = WaitForSingleObject(drag_ended, 2000) == WAIT_TIMEOUT;
+    released = SignalObjectAndWait(drag_ready, drag_ended, 2000, FALSE) == WAIT_TIMEOUT;
     in.type = INPUT_MOUSE; in.mi.dwFlags = MOUSEEVENTF_LEFTUP;
     SendInput(1, &in, sizeof in);
     return 0;
@@ -246,14 +259,22 @@ static DWORD WINAPI end_drag_late(void *h)   /* no time to measure: a loaded PC 
 static BOOL drag_until_quit(HWND h, POINT at)   /* FALSE: DragDetect waited, or went on until the button came up */
 {
     HANDLE t = CreateThread(NULL, 0, end_drag_late, NULL, 0, NULL);
-    BOOL drag, waited;
+    BOOL drag = FALSE;
+    int slept = 0, i;
+    MSG m;
+    WaitForSingleObject(drag_ready, INFINITE);
     InvalidateRect(h, NULL, TRUE);
-    drag = DragDetect(h, at);
-    waited = LOWORD(GetQueueStatus(QS_PAINT)) != QS_PAINT;   /* its first PeekMessage after a wait makes the paint old */
+    for (i = 0; i < 20; i++) {   /* one that waits sleeps in each round */
+        int before = sleeps();
+        drag |= DragDetect(h, at);
+        slept += sleeps() - before;
+        while (PeekMessageW(&m, NULL, WM_MOUSEFIRST, WM_MOUSELAST, PM_REMOVE)) {}   /* (the mouse move of the released capture) */
+    }
     SetEvent(drag_ended);
     WaitForSingleObject(t, INFINITE);
     CloseHandle(t);
-    return !drag && !released && !waited;
+    printf("DragDetect slept %d times in %d calls beside a WM_QUIT\n", slept, i);
+    return !drag && !released && slept < 10;
 }
 /* two fibers of one thread, each inside a DragDetect: a sent message's procedure in the first one's switches to the second, in the
  * second one's back; so the first one's PeekMessage ends before the second one's, which began later */
@@ -345,6 +366,23 @@ static int wait_turns(HWND h, int way)   /* PeekMessage of the keys and WaitMess
     }
     return n;
 }
+/* a frame loop that paints at once and looks for its input alone (MSGR4-1): nothing is pending when it waits again */
+static int paint_turns(HWND h, BOOL waitmessage)
+{
+    MSG m;
+    ULONGLONG t0 = GetTickCount64();
+    int n = 0;
+    end_after = 40;
+    if (waitmessage) CloseHandle(CreateThread(NULL, 0, post_end, h, 0, NULL));
+    for (;;) {
+        BOOL end = !waitmessage && GetTickCount64() - t0 >= 40;
+        RedrawWindow(h, NULL, NULL, RDW_INVALIDATE | RDW_UPDATENOW);
+        PeekMessageW(&m, NULL, WM_INPUT, WM_INPUT, PM_REMOVE);
+        if (waitmessage) WaitMessage(); else MsgWaitForMultipleObjects(0, NULL, FALSE, 5, QS_ALLINPUT);
+        while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) { if (m.message == WM_APP) end = TRUE; DispatchMessageW(&m); }
+        if (n++ >= 100000 || end) return n;
+    }
+}
 static void test_own(void)
 {
     HWND srv = window(dde_server, WS_POPUP, NULL), top = window(notify_proc, WS_OVERLAPPEDWINDOW | WS_VISIBLE, NULL), tv, tb;
@@ -358,6 +396,7 @@ static void test_own(void)
     POINT at = { 5, 5 };
     HANDLE never = CreateEventW(NULL, TRUE, FALSE, NULL);
     ULONGLONG c0, t0;
+    int slept;
     INPUT in = { 0 };
     MSG m;
     drain();
@@ -431,9 +470,9 @@ static void test_own(void)
     r = (DWORD)quit_code();
     CHECK(r == 11, "DragDetect: WM_QUIT is lost (%ld)", (LONG)r);
     drain();   /* (the mouse move of the released capture) */
-    drag_ended = CreateEventW(NULL, FALSE, FALSE, NULL);
+    drag_ended = CreateEventW(NULL, FALSE, FALSE, NULL); drag_ready = CreateEventW(NULL, FALSE, FALSE, NULL);
     PostThreadMessageW(GetCurrentThreadId(), WM_QUIT, 12, 0);
-    CHECK(drag_until_quit(top, at), "DragDetect with a posted WM_QUIT ended with the button's release");
+    CHECK(drag_until_quit(top, at), "DragDetect with a posted WM_QUIT waited");
     r = (DWORD)quit_code();
     CHECK(r == 12, "DragDetect: the posted WM_QUIT is lost (%ld)", (LONG)r);
     drain();
@@ -441,7 +480,7 @@ static void test_own(void)
     SetKeyboardState(keys);
     PostMessageW(top, WM_APP, 0, 0);
     PostQuitMessage(13);
-    CHECK(drag_until_quit(top, at), "DragDetect with a WM_QUIT behind a posted message ended with the button's release");
+    CHECK(drag_until_quit(top, at), "DragDetect with a WM_QUIT behind a posted message waited");
     CHECK(PeekMessageW(&m, top, WM_APP, WM_APP, PM_REMOVE) && m.message == WM_APP, "DragDetect: the posted message is lost");
     r = (DWORD)quit_code();
     CHECK(r == 13, "DragDetect: the WM_QUIT behind a posted message is lost (%ld)", (LONG)r);
@@ -458,9 +497,12 @@ static void test_own(void)
     Sleep(20);
     t0 = GetTickCount64(); c0 = cpu_ms();
     CloseHandle(CreateThread(NULL, 0, end_drag, NULL, 0, NULL));
+    slept = sleeps();
     CHECK(!DragDetect(top, at), "DragDetect");
+    slept = sleeps() - slept;
     c0 = cpu_ms() - c0; t0 = GetTickCount64() - t0;
     CHECK(t0 >= 150 && c0 < 60, "DragDetect ran for %llu of %llu ms", c0, t0);
+    CHECK(slept > 0, "DragDetect never slept in %llu ms", t0);
 
     /* a program's loop: the timer that is due, then the paint */
     ValidateRect(top, NULL);
@@ -486,6 +528,13 @@ static void test_own(void)
     drain();
     InvalidateRect(top, NULL, TRUE);
     new_after_peek(QS_PAINT, PM_QS_POSTMESSAGE, "a paint");
+    drain();
+    for (int way = 0; way < 2; way++) {   /* (at most 12 and 2 turns when every wait sleeps) */
+        r = (DWORD)paint_turns(top, way);
+        CHECK(r < 20, "a loop that paints at once and waits with %s: %lu turns in 40 ms", way ? "WaitMessage" : "MsgWaitForMultipleObjects", r);
+        printf("painting at once, %s: %lu turns\n", way ? "WaitMessage" : "MsgWaitForMultipleObjects of 5 ms", r);
+        drain();
+    }
     SetTimer(srv, 1, 10, NULL);
 
     /* COM's wait, too */
