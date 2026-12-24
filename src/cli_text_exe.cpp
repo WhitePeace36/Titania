@@ -3,6 +3,7 @@
  * Wired via src/builtin_programs.cpp; run through Windows APIs only (src/cli_internal.h).
  */
 #include "cli_internal.h"
+#include "util/find_end.h"
 #include "util/win_path.h"
 #include <algorithm>
 #include <stdio.h>
@@ -249,11 +250,35 @@ static int xcopy_one_file(const ws &src, const ws &dst, const FindData &fd, cons
 
 static constexpr int MAX_WALK_DEPTH = 256;
 
+/* after a FindFirstFile that failed or the last FindNextFile: is there more in dir than was listed (bug: files were missing, and the exit code was 0) */
+static bool list_broke_off(const ws &dir)
+{
+    const DWORD e = GetLastError_()();
+    if (!tt_find_broke_off(e)) return false;
+    out(u"File read error - " + dir + u"\n");
+    return true;
+}
+/* dir exists, but its descriptor or the host does not let us list it */
+static bool list_denied(const ws &dir)
+{
+    HANDLE h = CreateFileW_()(W(dir.empty() ? ws(u".") : dir), 1 /* FILE_LIST_DIRECTORY */, 7, nullptr, 3 /* OPEN_EXISTING */, 0x02000000u /* FILE_FLAG_BACKUP_SEMANTICS */, nullptr);
+    if (h == BAD_H) return GetLastError_()() == 5;
+    CloseHandle_()(h);
+    return false;
+}
+static void copied_line(int copied) { out(num((unsigned long long)copied) + u" File(s) copied\n"); }   /* (with /Q too: q1440.prog.xcopy_*) */
 static int xcopy_walk(const ws &src_dir, const ws &pat, const ws &dst_dir, const XcopyOpt &opt,
                       int &copied, bool &any_found, int depth = 0)
 {
     if (depth > MAX_WALK_DEPTH) {
         out(u"Insufficient memory or path too deep\n");
+        return 4;
+    }
+    if (!opt.list_only && list_denied(src_dir)) {   /* Win11 26100: q1440.prog.xcopy_*: /S leaves it out, /E ends there, /E /C goes on */
+        if (!opt.empty) return 0;
+        out(u"Access denied\nUnable to create directory - " + dst_dir.substr(0, dst_dir.size() - 1) + u"\n");
+        if (opt.cont_err) return 0;
+        copied_line(copied);
         return 4;
     }
     if (opt.empty && !opt.list_only) ensure_dir_recursive(dst_dir);
@@ -268,11 +293,12 @@ static int xcopy_walk(const ws &src_dir, const ws &pat, const ws &dst_dir, const
             int rc = xcopy_one_file(src_dir + name, dst_dir + name, fd, opt, copied);
             if (rc) { FindClose_()(h); return rc; }
         } while (FindNextFileW_()(h, &fd));
-        FindClose_()(h);
     }
+    if (!(opt.list_only && GetLastError_()() == 5 /* /L goes on */) && list_broke_off(src_dir) && !opt.cont_err) { if (h != BAD_H) FindClose_()(h); return 5; }
+    if (h != BAD_H) FindClose_()(h);
     if (!opt.sub && !opt.empty) return 0;
     h = FindFirstFileW_()(W(src_dir + u"*"), &fd);
-    if (h == BAD_H) return 0;
+    if (h == BAD_H) return 0;   /* told above */
     std::vector<ws> subs;
     do {
         ws name((const char16_t *)fd.name);
@@ -426,7 +452,8 @@ static int xcopy_main()
         }
         int rc = xcopy_walk(sdir, u"*", ddir, opt, copied, any_found);
         if (rc) return rc;
-        if (!opt.quiet) out(num((unsigned long long)copied) + u" File(s) copied\n");
+        if (!opt.list_only && list_denied(sdir)) out(u"File not found - *.*\n");
+        copied_line(copied);
         return 0;
     }
 
@@ -462,7 +489,7 @@ static int xcopy_main()
         }
         int rc = xcopy_one_file(src, target, fd, opt, copied);
         if (rc) return rc;
-        if (!opt.quiet) out(num((unsigned long long)copied) + u" File(s) copied\n");
+        copied_line(copied);
         return 0;
     }
 
@@ -472,13 +499,18 @@ static int xcopy_main()
         out(u"Cannot perform a cyclic copy\n");
         return 4;
     }
+    if (!opt.list_only && list_denied(sdir)) {
+        if (opt.empty) ensure_dir_recursive(ddir);
+        out(u"Access is denied.\r\r\n");   /* (the system's text, through a text-mode stream) */
+        return 5;
+    }
     int rc = xcopy_walk(sdir, pat, ddir, opt, copied, any_found);
     if (rc) return rc;
     if (!any_found && !opt.empty) {
         out(u"File not found - " + pat + u"\n0 File(s) copied\n");
         return 1;
     }
-    if (!opt.quiet) out(num((unsigned long long)copied) + u" File(s) copied\n");
+    copied_line(copied);
     return 0;
 }
 

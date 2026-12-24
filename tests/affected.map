@@ -10656,3 +10656,19 @@ src/audio_be.h                 ^test_sound_back_1440\b
 src/audio_pw.cpp               ^test_sound_back_1440 server\b
 tests/test_sound_back_1440.c   ^test_sound_back_1440\b
 tests/test_sound_back_1440.sh  ^test_sound_back_1440 server\b
+src/file_path.cpp                     ^test_lists_1440\b
+src/ntdll.cpp                         ^test_lists_1440\b
+src/shell_fileop.cpp                  ^test_lists_1440\b
+src/p2_launcher_ui_classes.cpp        ^test_lists_1440\b
+src/p2_web_script_classes.cpp         ^test_lists_1440\b
+src/rasapi32_pbk.cpp                  ^test_lists_1440\b
+src/msi_package.cpp                   ^test_lists_1440\b
+src/ntdll_syscalls_ext.cpp            ^test_lists_1440\b
+src/shell32_fs.cpp                    ^test_lists_1440\b
+src/util/xattr_copy.h                 ^test_lists_1440\b
+tests/test_lists_1440.c               ^test_lists_1440\b
+tests/lists.sh                        ^test_lists_1440\b
+tests/list_faults.c                   ^test_lists_1440\b
+src/cli_text_exe.cpp                  ^test_lists_1440\b
+src/util/find_end.h                   ^test_lists_1440\b
+src/util/readdir.h                    ^test_lists_1440\b

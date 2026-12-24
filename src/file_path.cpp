@@ -20,6 +20,7 @@
 #include <new>
 #include "util/dos_device.h"
 #include "util/traced.h"
+#include "util/readdir.h"
 
 /* ------------------------------------------------------------------ NTFS Alternate Data Streams (ADS) */
 
@@ -36,7 +37,7 @@ template <class F> static int each_stream(const char *base, F fn)
     DIR *d = *name ? opendir(sl ? dir.c_str() : ".") : nullptr;
     if (!d) return *name ? errno : 0;
     const size_t n = strlen(name);
-    while (struct dirent *de = (errno = 0, readdir(d))) {
+    while (struct dirent *de = tt_readdir(d)) {
         const char *c = strchr(de->d_name, ':');
         if (!c || !c[1]) continue;
         const size_t fl = (size_t)(c - de->d_name);
@@ -444,7 +445,7 @@ static bool has_streams(const char *u, bool copying)
     DIR *d = opendir(dir.c_str());
     if (!d) return errno != EACCES;
     std::vector<std::string> with;   /* the names of files with streams, folded: a stream follows its file into another case */
-    while (struct dirent *e = (errno = 0, readdir(d))) {
+    while (struct dirent *e = tt_readdir(d)) {
         const char *c = strrchr(e->d_name, ':');
         if (c && c > e->d_name && c[1] && tt_ads_sidecar_ours((dir + e->d_name).c_str())) with.push_back(tt_name_fold(e->d_name, (size_t)(c - e->d_name)));
     }
@@ -453,7 +454,7 @@ static bool has_streams(const char *u, bool copying)
     if (!with.empty()) {
         std::sort(with.begin(), with.end());
         rewinddir(d);
-        while (struct dirent *e = (errno = 0, readdir(d)))
+        while (struct dirent *e = tt_readdir(d))
             if (std::binary_search(with.begin(), with.end(), tt_name_fold(e->d_name, strlen(e->d_name))) && !tt_mark_streams((dir + e->d_name).c_str())) all = false;
         if (errno) all = false;
     }
@@ -2327,15 +2328,15 @@ int64_t mtime_ns(const struct stat *ls) { return (int64_t)ls->st_mtim.tv_sec * 1
 /* a full xattr space (ENOSPC, E2BIG): drop the marks of links no longer in dir */
 void mark_gc(const char *dir)
 {
-    ssize_t n = listxattr(dir, nullptr, 0);
-    if (n <= 0 || n > (1 << 20)) return;
-    std::vector<char> names((size_t)n);
-    n = listxattr(dir, names.data(), names.size());
+    std::vector<char> names;
+    const ssize_t n = tt_xattr_names(names, [&](char *l, size_t s) { return listxattr(dir, l, s); });
     if (n <= 0) return;
     std::vector<ino_t> links;
     if (DIR *d = opendir(dir)) {
-        while (struct dirent *e = readdir(d)) if (e->d_type == DT_LNK || e->d_type == DT_UNKNOWN) links.push_back(e->d_ino);
+        while (struct dirent *e = tt_readdir(d)) if (e->d_type == DT_LNK || e->d_type == DT_UNKNOWN) links.push_back(e->d_ino);
+        const bool all = !errno;
         closedir(d);
+        if (!all) return;   /* (the links not seen would lose their marks) */
     } else return;
     for (const char *k = names.data(); k < names.data() + n; k += strlen(k) + 1) {
         size_t pfx = 0;
@@ -2644,7 +2645,7 @@ static void find_read(const tt_object *o, find_list &l)
 {
     const char *path = o->u.find.dirpath, *mask = o->u.find.pattern, *tail = mask + strlen(mask);
     while (tail > mask && !strchr("*?<>\"", tail[-1])) tail--;
-    while (struct dirent *e = (errno = 0, readdir(l.dir))) {
+    while (struct dirent *e = tt_readdir(l.dir)) {
         const char *n = e->d_name;
         if (n[0] == '.' && (!n[1] || (n[1] == '.' && !n[2]))) continue;
         if (other_name(mask, tail, n) || !find_match_dos(path, mask, n) || tt_dir_hides(path, e)) continue;

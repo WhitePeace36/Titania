@@ -7,7 +7,9 @@
  */
 #include "titania.h"
 #include "user.h"
+#include "util/find_end.h"
 #include "util/k32_alloc.h"
+#include "util/readdir.h"
 #include "util/url_pct.h"
 #include "util/win_path.h"
 #include <dirent.h>
@@ -229,6 +231,7 @@ typedef struct { HWND hwnd; UINT wFunc; LPCWSTR pFrom, pTo; WORD fFlags; BOOL fA
 #define DE_DIFFDIR 0x73
 #define DE_ROOTDIR 0x74
 #define DE_DESTSUBTREE 0x76
+#define DE_ACCESSDENIEDSRC 0x78
 #define DE_INVALIDFILES 0x7C
 #define DE_DESTSAMETREE 0x7D
 #define DE_FLDDESTISFILE 0x7E
@@ -240,6 +243,7 @@ typedef struct { HWND hwnd; UINT wFunc; LPCWSTR pFrom, pTo; WORD fFlags; BOOL fA
 #define ERR_CANCELLED 1223
 #define ERROR_INVALID_NAME_ 123
 namespace tt_sec { extern uint64_t sd_gen; }   /* security_sd.cpp */
+extern DWORD tt_file_xattr_access_check(const char *upath, bool is_dir, DWORD desired, DWORD *granted_out);   /* security_objects.cpp */
 namespace fileop {
 typedef std::u16string ws;
 static const WCHAR *W(const ws &s) { return (const WCHAR *)s.c_str(); }
@@ -398,6 +402,8 @@ struct op_state {
     dev_t top_dev = 0; ino_t top_ino = 0;   /* the folder a top-level copy makes: never copied into itself */
     std::string src_root;   /* the host path of the top-level item a copy or move walks (relative links inside it stay relative) */
     std::vector<std::pair<dev_t, ino_t>> guard;   /* /, $HOME and every folder that contains it */
+    bool skip = false;   /* IFileOperation: folders that may not be listed are left out, the rest is done (Win11 26100: q1440.ifo.*) */
+    std::vector<std::pair<dev_t, ino_t>> denied;   /* skip: these folders, by scan_tree */
 };
 /* the folders no operation removes and no walk enters: /, $HOME and each of its ancestors, in the spelling given and
  * as the real path (stat follows links): compared by device and inode, so /home/u and /var/home/u (/home -> var/home),
@@ -424,6 +430,13 @@ static std::vector<std::pair<dev_t, ino_t>> guard_ids()
 static bool guarded(const op_state &o, const struct stat &st)
 {
     for (auto &g : o.guard) if (g.first == st.st_dev && g.second == st.st_ino) return true;
+    return false;
+}
+static bool left_out(const op_state &o, const ws &p)
+{
+    struct stat st;
+    if (o.denied.empty() || stat(ux(p).c_str(), &st)) return false;
+    for (auto &d : o.denied) if (d.first == st.st_dev && d.second == st.st_ino) return true;
     return false;
 }
 /* never moved or deleted wholesale (Z: is the host's /): /, a folder directly in it, a guarded folder; a link only
@@ -530,20 +543,69 @@ static int collide(op_state &o, const ws &src, ws &target, bool copy_of, bool di
 }
 static DWORD last_error() { DWORD e = tt_get_last_error(); return e ? e : ERROR_ACCESS_DENIED; }
 static DWORD fail(op_state &o, const ws &p, DWORD e) { if (e && e != ERR_CANCELLED && o.failed.empty()) o.failed = p; return e; }
+/* a folder that could not be listed, or not to its end (bug, DATA LOSS: it counted as empty, and a copy without its files as complete) */
+static DWORD list_error(op_state &o, const ws &dir, DWORD e) { return fail(o, dir, e == ERROR_ACCESS_DENIED ? DE_ACCESSDENIEDSRC : e); }
 template <class F> static DWORD each_child(op_state &o, const ws &dir, F fn)
 {
     find_data fd;
     HANDLE h = K().FindFirstFileW(W(join(dir, u"*")), &fd);
-    if (h == INVALID_HANDLE_VALUE) return 0;
+    DWORD end = last_error();
+    if (h == INVALID_HANDLE_VALUE) return end == ERROR_FILE_NOT_FOUND ? 0 : list_error(o, dir, end);
     std::vector<std::pair<ws, DWORD>> kids;   /* listed first: the walk changes the folder */
     do {
         ws n((const char16_t *)fd.name);
         if (n != u"." && n != u"..") kids.push_back({n, fd.attr});
     } while (K().FindNextFileW(h, &fd));
+    end = last_error();
     K().FindClose(h);
+    if (tt_find_broke_off(end)) return list_error(o, dir, end);
     for (auto &k : kids) if (no_windows_name(k.first)) return fail(o, join(dir, k.first), ERROR_INVALID_NAME_);
     for (auto &k : kids) if (DWORD e = fn(join(dir, k.first), k.second)) return e;
     return 0;
+}
+
+/* Windows lists the whole tree before a copy or a delete: one folder in it that cannot be listed, and nothing is touched (sweep337 shell.COPY.* and
+ * shell.DELETE.subfolder_not_listable, .subfolder_no_access; sweep350 op.*: an empty one too, and a move to another drive; a move on one drive goes through). u: the host path; deep: its folders too */
+static DWORD scan_tree(op_state &o, const std::string &u, bool deep)
+{
+    DWORD granted, e = tt_file_xattr_access_check(u.c_str(), true, 1 /* FILE_LIST_DIRECTORY */, &granted);
+    std::vector<std::string> sub;
+    if (!e) {
+        DIR *d = opendir(u.c_str());
+        while (dirent *x = d ? tt_readdir(d) : nullptr) {
+            struct stat st;
+            if (!deep || !strcmp(x->d_name, ".") || !strcmp(x->d_name, "..")) continue;
+            if (x->d_type == DT_DIR || (x->d_type == DT_UNKNOWN && !fstatat(dirfd(d), x->d_name, &st, AT_SYMLINK_NOFOLLOW) && S_ISDIR(st.st_mode))) sub.push_back(u + "/" + x->d_name);
+        }
+        e = errno == ENOENT ? 0 : tt_errno_to_win(errno);   /* gone meanwhile: the walk will see */
+        if (d) closedir(d);
+    }
+    struct stat us;
+    if (e == ERROR_ACCESS_DENIED && o.skip && !stat(u.c_str(), &us)) { o.denied.push_back({us.st_dev, us.st_ino}); o.aborted = true; return 0; }
+    if (e) {
+        char *w = tt_unix_to_win(u.c_str());
+        WCHAR *p = w ? tt_u2w(w, -1) : nullptr;
+        e = list_error(o, p ? ws((const char16_t *)p) : ws(), e);
+        free(w); free(p);
+        return e;
+    }
+    for (const std::string &s : sub) if ((e = scan_tree(o, s, true))) return e;
+    return 0;
+}
+/* a move of the folder src to d (perhaps not there yet) is a copy to another file system */
+static bool other_drive(const ws &src, ws d)
+{
+    struct stat a, b;
+    if (stat(ux(src).c_str(), &a)) return false;
+    while (stat(ux(d).c_str(), &b)) { ws p = parent(d); if (p.empty() || p == d) return false; d = p; }
+    return a.st_dev != b.st_dev;
+}
+/* follow: a link to a folder is walked too */
+static DWORD scan_item(op_state &o, const item &it, bool follow, bool deep)
+{
+    if (!is_dir_attr(it.attr)) return 0;
+    std::string u = ux(it.path);
+    return dir_link(u) && !follow ? 0 : scan_tree(o, u, deep);
 }
 
 /* ---- delete */
@@ -559,10 +621,14 @@ static DWORD delete_item(op_state &o, const ws &p, DWORD a)
     }
     if (is_dir_attr(a)) {
         if (walk_refused(o, u)) return fail(o, p, ERROR_ACCESS_DENIED);
-        if (DWORD e = each_child(o, p, [&](const ws &c, DWORD ca) { return delete_item(o, c, ca); })) return e;
+        const bool out = left_out(o, p);   /* goes if it is empty */
+        if (!out) if (DWORD e = each_child(o, p, [&](const ws &c, DWORD ca) { return delete_item(o, c, ca); })) return e;
         if (a & FA_RO) K().SetFileAttributesW(W(p), a & ~FA_RO);
         tt_shortcuts_changed_unix(nullptr);
-        return K().RemoveDirectoryW(W(p)) ? 0 : fail(o, p, last_error());
+        if (K().RemoveDirectoryW(W(p))) return 0;
+        const DWORD e = last_error();
+        if (out && (a & FA_RO)) K().SetFileAttributesW(W(p), a);
+        return out || (!o.denied.empty() && e == 145 /* ERROR_DIR_NOT_EMPTY: one of those is in it */) ? 0 : fail(o, p, e);
     }
     /* links unlink directly without clearing the target's read-only bit (review 590 L2, rev-601 L2-R:
      * live file symlinks do not set FA_REPARSE, so check lstat !S_ISLNK as move_item does) */
@@ -836,6 +902,7 @@ static DWORD copy_link(op_state &o, const ws &src, ws target, bool replace)
 }
 static DWORD copy_dir(op_state &o, const ws &src, DWORD a, ws target, bool top)
 {
+    if (left_out(o, src)) return 0;
     DWORD ta = attrs(target);
     if (ta != NO_ATTR && !(ta & FA_DIR)) return fail(o, target, DE_FLDDESTISFILE);
     if (ta != NO_ATTR && top && (o.f & FOF_RENAMEONCOLLISION)) { collide(o, src, target, false, true); ta = NO_ATTR; }
@@ -890,6 +957,11 @@ static DWORD move_children(op_state &o, const ws &src, DWORD a, const ws &target
 {
     if (walk_refused(o, ux(src))) return fail(o, src, ERROR_ACCESS_DENIED);
     DWORD e = each_child(o, src, [&](const ws &c, DWORD ca) { return move_item(o, c, ca, join(target, leaf(c)), false); });
+    if (e == DE_ACCESSDENIEDSRC) {
+        if (a & FA_RO) K().SetFileAttributesW(W(src), a & ~FA_RO);
+        if (K().RemoveDirectoryW(W(src))) { o.failed.clear(); return 0; }   /* it was empty: nothing stayed behind */
+        if (a & FA_RO) K().SetFileAttributesW(W(src), a);
+    }
     if (e) return e;
     if (a & FA_RO) K().SetFileAttributesW(W(src), a & ~FA_RO);
     tt_shortcuts_changed_unix(nullptr);
@@ -900,6 +972,7 @@ static DWORD move_children(op_state &o, const ws &src, DWORD a, const ws &target
 static DWORD move_item(op_state &o, const ws &src, DWORD a, ws target, bool top)
 {
     bool link = dir_link(ux(src)), dir = is_dir_attr(a) && !link;
+    if (dir && left_out(o, src)) return 0;
     DWORD ta = attrs(target);
     bool texists = ta != NO_ATTR || dir_link(ux(target));
     if (texists) {
@@ -961,8 +1034,12 @@ static DWORD expand(op_state &o, const ws &entry, UINT func, std::vector<item> &
         if (leaf(p).find_first_not_of(u"*?.") == ws::npos && tt_host_protected(W(d))) return ERROR_ACCESS_DENIED;   /* everything in it */
     }
     find_data fd;
+    DWORD granted;
+    if (func != FO_MOVE && tt_file_xattr_access_check(ux(d).c_str(), true, 1 /* FILE_LIST_DIRECTORY */, &granted)) return fail(o, d, ERROR_ACCESS_DENIED);
     HANDLE h = K().FindFirstFileW(W(p), &fd);
-    if (h == INVALID_HANDLE_VALUE) return 0;
+    DWORD end = last_error();
+    if (h == INVALID_HANDLE_VALUE && end == ERROR_ACCESS_DENIED) return fail(o, d, end);   /* (5, not 78h: q1440.op.COPY.star.top_folder_denied_*) */
+    if (h == INVALID_HANDLE_VALUE) return tt_find_broke_off(end) ? list_error(o, d, end) : 0;
     do {
         ws n((const char16_t *)fd.name);
         if (n == u"." || n == u"..") continue;
@@ -976,8 +1053,9 @@ static DWORD expand(op_state &o, const ws &entry, UINT func, std::vector<item> &
         if (refused) { K().FindClose(h); return refused; }
         out.push_back({c, fd.attr, true});
     } while (K().FindNextFileW(h, &fd));
+    end = last_error();
     K().FindClose(h);
-    return 0;
+    return tt_find_broke_off(end) ? list_error(o, d, end) : 0;
 }
 static DWORD make_dirs(op_state &o, const ws &d, bool asked)
 {
@@ -1001,6 +1079,7 @@ static DWORD run_delete(op_state &o, const std::vector<std::vector<item>> &all)
         if (n && ask(o, n == 1 ? u"Are you sure you want to permanently delete \"" + leaf(first) + u"\"?"
                                 : S(u"Are you sure you want to permanently delete these items?")) != ANS_YES) { o.aborted = true; return ERR_CANCELLED; }
     }
+    if (!undo) for (auto &v : all) for (const item &it : v) if (DWORD e = scan_item(o, it, false, true)) return e;
     for (auto &v : all) for (const item &it : v) {
         DWORD a = attrs(it.path);
         if (a == NO_ATTR && !dir_link(ux(it.path))) return fail(o, it.path, DE_INVALIDFILES);
@@ -1013,6 +1092,7 @@ static DWORD run_delete(op_state &o, const std::vector<std::vector<item>> &all)
                 if (r == 7 /* IDNO */) { o.aborted = true; continue; }
                 if (r != 6 /* IDYES */) { o.aborted = true; return ERR_CANCELLED; }
             }
+            if ((e = scan_item(o, it, false, true))) return e;
         }
         if (DWORD e = delete_item(o, it.path, a)) return e;
     }
@@ -1060,6 +1140,10 @@ static DWORD run_copy_move(op_state &o, UINT func, const std::vector<ws> &from, 
         if (has_wild(to[k]) || verbatim_changes(to[k])) return ERROR_INVALID_NAME_;
         if (pairwise && full(to[k]).size() >= MAX_PATH) return ERROR_ACCESS_DENIED;
     }
+    if (func == FO_COPY && !bad_source) for (auto &v : all) for (const item &it : v)
+        if (DWORD e = scan_item(o, it, !it.wild && !(o.f & FOF_NORECURSEREPARSE), !(o.f & FOF_NORECURSION))) return e;
+    if (func == FO_MOVE && !bad_source) for (size_t i = 0; i < n; i++) for (const item &it : all[i])
+        if (is_dir_attr(it.attr) && other_drive(it.path, dest(i))) if (DWORD e = scan_item(o, it, false, true)) return e;
     for (size_t i = 0; i < n; i++) {
         const std::vector<item> &v = all[i];
         if (v.empty() && !bad_source) continue;
@@ -1128,7 +1212,7 @@ static void *build_mappings(const std::vector<std::pair<ws, ws>> &maps, bool ans
     }
     return h;
 }
-static int file_operation(SHFILEOPSTRUCTW_ *req, bool ansi)
+static int file_operation(SHFILEOPSTRUCTW_ *req, bool ansi, bool skip = false)
 {
     if (!req || !tt_mem_writable(req, sizeof(*req)) || !req->pFrom) return ERROR_INVALID_PARAMETER;
     req->fAnyOperationsAborted = FALSE;
@@ -1137,7 +1221,7 @@ static int file_operation(SHFILEOPSTRUCTW_ *req, bool ansi)
     if (func != FO_DELETE && !req->pTo) return ERROR_ACCESS_DENIED;
     if (!list_ok(req->pFrom, 2) || (func != FO_DELETE && !list_ok(req->pTo, 2))) return ERROR_INVALID_PARAMETER;
     op_state o;
-    o.req = req; o.f = req->fFlags;
+    o.req = req; o.f = req->fFlags; o.skip = skip;
     if (func != FO_COPY) o.guard = guard_ids();
     std::vector<ws> from = parse_list(req->pFrom), to = func == FO_DELETE ? std::vector<ws>() : parse_list(req->pTo);
     DWORD r = 0;
@@ -1168,6 +1252,7 @@ static int file_operation(SHFILEOPSTRUCTW_ *req, bool ansi)
 }
 } // namespace fileop
 
+int tt_file_operation_skip(void *op) { return fileop::file_operation((SHFILEOPSTRUCTW_ *)op, false, true); }   /* IFileOperation (p2_launcher_ui_classes.cpp) */
 static WINAPI int tt_SHFileOperationW(SHFILEOPSTRUCTW_ *op) { return fileop::file_operation(op, false); }
 static WINAPI int tt_SHFileOperationA(SHFILEOPSTRUCTW_ *op)
 {

@@ -2626,7 +2626,8 @@ struct WIN32_FIND_DATAW_ {
 };
 static_assert(sizeof(WIN32_FIND_DATAW_) == 592);
 
-static std::vector<std::u16string> list_dir_entries(const std::u16string &dir, bool want_dirs)
+/* err (optional): the error that broke off the listing */
+static std::vector<std::u16string> list_dir_entries(const std::u16string &dir, bool want_dirs, DWORD *err = nullptr)
 {
     std::vector<std::u16string> res;
     if (dir.empty()) return res;
@@ -2637,7 +2638,8 @@ static std::vector<std::u16string> list_dir_entries(const std::u16string &dir, b
     std::u16string pat = fso_build_path(dir, u"*");
     WIN32_FIND_DATAW_ fd = {};
     HANDLE h = fff(reinterpret_cast<const WCHAR *>(pat.c_str()), &fd);
-    if (h == (HANDLE)(LONG_PTR)-1 || !h) return res;
+    DWORD end = fso_last_err();
+    if (h == (HANDLE)(LONG_PTR)-1 || !h) { if (err && end != 2 /* ERROR_FILE_NOT_FOUND: an empty root */) *err = end; return res; }
     do {
         std::u16string nm(reinterpret_cast<const char16_t *>(fd.cFileName));
         /* "." and "..", and host names Windows cannot have: as a Win32 path they are another file or this folder again */
@@ -2645,6 +2647,8 @@ static std::vector<std::u16string> list_dir_entries(const std::u16string &dir, b
         bool is_dir = (fd.dwFileAttributes & 0x10u) != 0;
         if (is_dir == want_dirs) res.push_back(fso_build_path(dir, nm));
     } while (fnf(h, &fd));
+    end = fso_last_err();
+    if (err && end != ERROR_NO_MORE_FILES) *err = end;
     fc(h);
     return res;
 }
@@ -3430,7 +3434,7 @@ static bool fso_has_wildcards(const std::u16string &s)
     return s.find(u'*') != std::u16string::npos || s.find(u'?') != std::u16string::npos;
 }
 
-static std::vector<std::u16string> fso_glob_dirs(const std::u16string &pat)
+static std::vector<std::u16string> fso_glob_dirs(const std::u16string &pat, DWORD *err)
 {
     std::vector<std::u16string> out;
     auto fff = lookup_fn<HANDLE (WINAPI *)(const WCHAR *, WIN32_FIND_DATAW_ *)>("kernel32", "FindFirstFileW");
@@ -3447,6 +3451,7 @@ static std::vector<std::u16string> fso_glob_dirs(const std::u16string &pat)
         if (fd.dwFileAttributes & 0x10u)
             out.push_back(parent.empty() ? nm : fso_build_path(parent, nm));
     } while (fnf(h, &fd));
+    if (DWORD end = fso_last_err(); end != ERROR_NO_MORE_FILES) *err = end;
     fc(h);
     std::sort(out.begin(), out.end());
     return out;
@@ -3488,13 +3493,16 @@ static HRESULT fso_copy_folder_tree(const std::u16string &src, const std::u16str
             return fso_map_win32_err(fso_last_err(), E_FAIL);
     }
     if (sa & 0x400u) return S_OK; /* don't descend into reparse points */
-    for (const auto &f : list_dir_entries(src, false)) {
+    DWORD broken = 0;   /* (bug: the folder was copied without what could not be listed, and nobody was told) */
+    const auto files = list_dir_entries(src, false, &broken), subs = list_dir_entries(src, true, &broken);
+    if (broken) return fso_map_win32_err(broken, E_FAIL);
+    for (const auto &f : files) {
         std::u16string df = fso_build_path(dst, fso_get_file_name(f));
         if (!cp(reinterpret_cast<const WCHAR *>(f.c_str()), reinterpret_cast<const WCHAR *>(df.c_str()),
                 overwrite ? FALSE : TRUE))
             return fso_map_win32_err(fso_last_err(), E_FAIL);
     }
-    for (const auto &sub : list_dir_entries(src, true)) {
+    for (const auto &sub : subs) {
         std::u16string dsub = fso_build_path(dst, fso_get_file_name(sub));
         HRESULT hr = fso_copy_folder_tree(sub, dsub, overwrite, depth + 1);
         if (hr < 0) return hr;
@@ -3511,7 +3519,9 @@ static HRESULT fso_copy_folder(const std::u16string &src, const std::u16string &
         std::u16string dclean = fso_strip_trailing_seps(dst);
         DWORD da = gfa(reinterpret_cast<const WCHAR *>(dclean.c_str()));
         if (da == ~0u || !(da & 0x10u)) return CTL_E_PATHNOTFOUND_;
-        auto dirs = fso_glob_dirs(src);
+        DWORD broken = 0;
+        auto dirs = fso_glob_dirs(src, &broken);
+        if (broken) return fso_map_win32_err(broken, E_FAIL);
         if (dirs.empty()) return CTL_E_PATHNOTFOUND_;
         for (const auto &d : dirs) {
             std::u16string target = fso_build_path(dclean, fso_get_file_name(d));
@@ -3544,7 +3554,9 @@ static HRESULT fso_move_folder(const std::u16string &src, const std::u16string &
         std::u16string dclean = fso_strip_trailing_seps(dst);
         DWORD da = gfa(reinterpret_cast<const WCHAR *>(dclean.c_str()));
         if (da == ~0u || !(da & 0x10u)) return CTL_E_PATHNOTFOUND_;
-        auto dirs = fso_glob_dirs(src);
+        DWORD broken = 0;
+        auto dirs = fso_glob_dirs(src, &broken);
+        if (broken) return fso_map_win32_err(broken, E_FAIL);
         if (dirs.empty()) return CTL_E_PATHNOTFOUND_;
         for (const auto &d : dirs) {
             std::u16string target = fso_build_path(dclean, fso_get_file_name(d));

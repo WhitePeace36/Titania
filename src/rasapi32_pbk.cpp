@@ -24,6 +24,7 @@
 #include "util/file_save.h"
 #include "util/flock_ns.h"
 #include "util/k32_alloc.h"
+#include "util/xattr_copy.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -349,23 +350,6 @@ DWORD lock_load(file &f, bool create, int *out)
     return ERROR_CANNOT_OPEN_PHONEBOOK;
 }
 
-/* the file's user.* attributes (DOS attributes, stored security descriptor) onto its replacement */
-void copy_xattrs(const char *from, int to)
-{
-    char names[4096];
-    ssize_t n = listxattr(from, names, sizeof names);
-    std::vector<char> v;
-    for (ssize_t i = 0; i < n; i += (ssize_t)strlen(names + i) + 1) {
-        const char *k = names + i;
-        if (strncmp(k, "user.", 5)) continue;
-        ssize_t len = getxattr(from, k, nullptr, 0);
-        if (len < 0 || len > 65536) continue;
-        v.resize((size_t)len + 1);
-        len = getxattr(from, k, v.data(), v.size());
-        if (len >= 0) fsetxattr(to, k, v.data(), (size_t)len, 0);
-    }
-}
-
 DWORD commit(file &f)
 {
     if (f.read_only || f.too_long) return ERROR_CANNOT_WRITE_PHONEBOOK;
@@ -382,8 +366,9 @@ DWORD commit(file &f)
     mode_t mode = !stat(target.c_str(), &st) ? (st.st_mode & 07777) : 0644;
     int fd = mkostemp(&tmp[0], O_CLOEXEC);
     if (fd < 0) return ERROR_CANNOT_WRITE_PHONEBOOK;
-    copy_xattrs(target.c_str(), fd);
-    bool ok = !fchmod(fd, mode);
+    int from = open(target.c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
+    bool ok = (from < 0 ? errno == ENOENT : tt_copy_xattrs(from, fd)) && !fchmod(fd, mode);   /* DOS attributes, security descriptor */
+    if (from >= 0) close(from);
     for (size_t off = 0; ok && off < data.size();) {
         ssize_t n = write(fd, data.data() + off, data.size() - off);
         if (n < 0 && errno == EINTR) continue;

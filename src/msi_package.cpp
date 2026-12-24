@@ -33,6 +33,7 @@
 #include "util/fnv1a.h"
 #include "util/win_path.h"
 #include "util/sized_read.h"
+#include "util/find_end.h"
 
 extern uint64_t tt_version_disk_fixed(LPCWSTR file);   /* version.cpp */
 extern bool tt_pfr_record_rename(const char *src_nt_u8, const char *dst_nt_u8);   /* process_env.cpp */
@@ -4347,17 +4348,22 @@ static UINT act_move_files(Package *p)
                 struct { DWORD attr; DWORD ct[2], at[2], wt[2], szh, szl, r0, r1; WCHAR name[260]; WCHAR alt[14]; } fd = {};
                 void *hf = k32<void *(WINAPI *)(const WCHAR *, void *)>("FindFirstFileW")(wc(pat), &fd);
                 if (hf && hf != (void *)(intptr_t)-1) {
-                    bool used_dname = false;
+                    std::vector<ustr> found;
                     do {
                         if (fd.attr & 0x10 /* FILE_ATTRIBUTE_DIRECTORY */) continue;
                         ustr fn = wz(fd.name);
-                        if (!tt_is_safe_win_child_name(fn) || !safe_component(fn)) continue;
+                        if (tt_is_safe_win_child_name(fn) && safe_component(fn)) found.push_back(fn);
+                    } while (k32<BOOL (WINAPI *)(void *, void *)>("FindNextFileW")(hf, &fd));
+                    const DWORD end = tt_get_last_error();
+                    k32<BOOL (WINAPI *)(void *)>("FindClose")(hf);
+                    if (end != ERROR_NO_MORE_FILES) return E_INSTALL_FAILURE;   /* not all of them are known: none is moved */
+                    bool used_dname = false;
+                    for (const ustr &fn : found) {
                         ustr out = (!dname.empty() && !used_dname) ? dname : fn;
                         if (!dname.empty()) used_dname = true;
                         if (safe_component(out)) transfer(with_bs(sdir) + fn, ddir + out);
-                    } while (k32<BOOL (WINAPI *)(void *, void *)>("FindNextFileW")(hf, &fd));
-                    k32<BOOL (WINAPI *)(void *)>("FindClose")(hf);
-                }
+                    }
+                } else if (const DWORD e = tt_get_last_error(); tt_find_broke_off(e) && e != 5 /* ERROR_ACCESS_DENIED: as before, not recorded */) return E_INSTALL_FAILURE;   /* at the first name */
                 return (UINT)ERROR_SUCCESS;
             }
             ustr from = with_bs(sdir) + sname;

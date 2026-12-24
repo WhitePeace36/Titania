@@ -9,6 +9,7 @@
 #include "util/dir_rm.h"
 #include "util/url_pct.h"
 #include "util/com_alloc.h"
+#include "util/readdir.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -991,6 +992,8 @@ static WINAPI HRESULT tt_SHPathPrepareForWriteA(HWND hwnd, tt::IUnknown *punkEna
 
 /* ------------------------------------------------------------------ Recycle Bin (strictly prefix-scoped) */
 
+/* the bin could not be listed, or not to its end */
+static HRESULT list_hr(int e) { return (HRESULT)(0x80070000u | tt_errno_to_win(e)); }
 static WINAPI HRESULT tt_SHQueryRecycleBinW(const WCHAR *pszRootPath, SHQUERYRBINFO_s32 *pSHQueryRBInfo)
 {
     if (!pSHQueryRBInfo || !tt_mem_writable(pSHQueryRBInfo, sizeof(DWORD))) return E_INVALIDARG;
@@ -1008,10 +1011,10 @@ static WINAPI HRESULT tt_SHQueryRecycleBinW(const WCHAR *pszRootPath, SHQUERYRBI
     std::string info_dir = trash + "/info";
     std::string files_dir = trash + "/files";
     DIR *d = opendir(info_dir.c_str());
-    if (!d) return S_OK;
+    if (!d) return errno == ENOENT ? S_OK : list_hr(errno);
 
     int64_t total_size = 0, total_items = 0;
-    while (struct dirent *e = readdir(d)) {
+    while (struct dirent *e = tt_readdir(d)) {
         std::string nm(e->d_name);
         if (nm.size() <= 10 || nm.compare(nm.size() - 10, 10, ".trashinfo") != 0) continue;
         std::string item_name = nm.substr(0, nm.size() - 10);
@@ -1022,7 +1025,9 @@ static WINAPI HRESULT tt_SHQueryRecycleBinW(const WCHAR *pszRootPath, SHQUERYRBI
         total_size += recursive_path_size(files_dir + "/" + item_name);
         total_items++;
     }
+    const int broken = errno;
     closedir(d);
+    if (broken) return list_hr(broken);
     pSHQueryRBInfo->i64Size = total_size;
     pSHQueryRBInfo->i64NumItems = total_items;
     return S_OK;
@@ -1049,10 +1054,10 @@ static WINAPI HRESULT tt_SHEmptyRecycleBinW(HWND hwnd, const WCHAR *pszRootPath,
     std::string info_dir = trash + "/info";
     std::string files_dir = trash + "/files";
     DIR *d = opendir(info_dir.c_str());
-    if (!d) return S_OK;
+    if (!d) return errno == ENOENT ? S_OK : list_hr(errno);
 
     std::vector<std::string> doomed;
-    while (struct dirent *e = readdir(d)) {
+    while (struct dirent *e = tt_readdir(d)) {
         std::string nm(e->d_name);
         if (nm.size() <= 10 || nm.compare(nm.size() - 10, 10, ".trashinfo") != 0) continue;
         std::string item_name = nm.substr(0, nm.size() - 10);
@@ -1062,13 +1067,14 @@ static WINAPI HRESULT tt_SHEmptyRecycleBinW(HWND hwnd, const WCHAR *pszRootPath,
         if (!path_has_prefix(orig, scope)) continue;
         doomed.push_back(std::move(item_name));
     }
+    const int broken = errno;
     closedir(d);
 
     for (const auto &item : doomed) {
         recursive_unlink(files_dir + "/" + item);
         unlink((info_dir + "/" + item + ".trashinfo").c_str());
     }
-    return S_OK;
+    return broken ? list_hr(broken) : S_OK;
 }
 
 static WINAPI HRESULT tt_SHEmptyRecycleBinA(HWND hwnd, const char *pszRootPath, DWORD dwFlags)

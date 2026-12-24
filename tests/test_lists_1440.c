@@ -1,7 +1,7 @@
 /*
  * An error in the middle of a folder listing or of a list of attributes is no end of it (batch LISTS). Started by lists.sh: PART FOLDER [MORE].
  * Recorded on Windows 11 26100, x64 = x86: sweep337 shell.* (a folder in the tree that may not be listed: 78h and nothing is copied or deleted, a move
- * goes through). The errors of a disk or a server cannot be recorded; their codes are the documented ones of the Linux error.
+ * goes through), sweep350 (RUN23-ANSWERS.md FU) and sweep349 (FT): rows_350, rows_349, with the name and the text of each row. The errors of a disk or a server cannot be recorded; their codes are the documented ones of the Linux error.
  */
 #define COBJMACROS
 #define WIN32_LEAN_AND_MEAN
@@ -16,6 +16,7 @@
 #include <ras.h>
 #include <msi.h>
 #include <msiquery.h>
+#include <ctype.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -80,6 +81,7 @@ static void find(void)
     CHECK((e = end_of(at("broken"))) == ERROR_IO_DEVICE, "%lu", e);
     CHECK((e = first(at("broken"), "none*")) == ERROR_IO_DEVICE, "%lu", e);
     CHECK((e = first(at("closed"), "*")) == ERROR_ACCESS_DENIED, "%lu", e);
+    CHECK((e = end_of(at("tt_eintr"))) == ERROR_NO_MORE_FILES, "a signal while the folder is read: %lu", e);
 }
 
 /* ---- SIB4-4 */
@@ -98,6 +100,63 @@ static HANDLE dir(const char *leaf)
     CHECK(h != INVALID_HANDLE_VALUE, "%s: %lu", leaf, GLE);
     return h;
 }
+/* a folder removed while its handle is open */
+static const struct { const char *key, *text; } rows_349[] = {
+    { "folder_removed_before_the_first_call.class_1", "removed=1: 00000000(. ..) 80000006 80000006 80000006 80000006; restart: 00000000(. ..) 80000006" },
+    { "folder_removed_before_the_first_call.class_12_one_at_a_time", "removed=1: 00000000(.) 00000000(..) 80000006 80000006 80000006 80000006 80000006; restart: 00000000(.) 00000000(..)" },
+    { "folder_removed_before_the_first_call.class_12_with_a_mask", "removed=1: 00000000(. ..) 80000006 80000006 80000006 80000006; restart: 00000000(. ..) 80000006" },
+    { "folder_removed_after_the_first_call.class_1", " 00000000(. ..) {removed=1} 80000006 80000006 80000006 80000006; restart: 00000000(. ..) 80000006" },
+    { "folder_removed_after_the_first_call.class_12_one_at_a_time", " 00000000(.) {removed=1} 00000000(..) 80000006 80000006 80000006 80000006 80000006; restart: 00000000(.) 00000000(..)" },
+    { "folder_removed_after_the_first_call.class_12_with_a_mask", " 00000000(. ..) {removed=1} 80000006 80000006 80000006 80000006; restart: 00000000(. ..) 80000006" },
+    { "folder_removed_after_the_last_name.class_1", " 00000000(. ..) 80000006 {removed=1} 80000006 80000006 80000006; restart: 00000000(. ..) 80000006" },
+    { "folder_removed_after_the_last_name.class_12_one_at_a_time", " 00000000(.) 00000000(..) 80000006 {removed=1} 80000006 80000006 80000006 80000006; restart: 00000000(.) 00000000(..)" },
+    { "folder_removed_after_the_last_name.class_12_with_a_mask", " 00000000(. ..) 80000006 {removed=1} 80000006 80000006 80000006; restart: 00000000(. ..) 80000006" },
+};
+static char g_t[2000];
+#define SAY(...) snprintf(g_t + strlen(g_t), sizeof g_t - strlen(g_t), __VA_ARGS__)
+static void say_query(HANDLE h, int cls, BOOLEAN one, const WCHAR *mask, BOOLEAN restart)
+{
+    IO_STATUS_BLOCK io; UNICODE_STRING m = { 2, 4, (WCHAR *)mask };
+    NTSTATUS s = qdf(h, NULL, NULL, NULL, &io, nb, sizeof nb, cls, one, mask ? &m : NULL, restart);
+    SAY(" %08lX", (ULONG)s);
+    if (s) return;
+    const char *sep = "(";
+    for (BYTE *e = nb;; e += *(ULONG *)e) {
+        SAY("%s%.*ls", sep, (int)(*(ULONG *)(e + (cls == 12 ? 8 : 60)) / 2), (WCHAR *)(e + (cls == 12 ? 12 : 64)));
+        if (cls == 1) CHECK(*(ULONG *)(e + 56) & FILE_ATTRIBUTE_DIRECTORY, "%lX", *(ULONG *)(e + 56));
+        sep = " ";
+        if (!*(ULONG *)e) break;
+    }
+    SAY(")");
+}
+static void removed(void)
+{
+    for (int i = 0; i < 9; i++) {
+        const int when = i / 3, how = i % 3, cls = how ? 12 : 1; const BOOLEAN one = how == 1; const WCHAR *mask = how == 2 ? L"*" : NULL;
+        char leaf[20]; snprintf(leaf, sizeof leaf, "gone%d", i);
+        CreateDirectoryA(at(leaf), NULL);
+        HANDLE h = dir(leaf);
+        g_t[0] = 0;
+        if (when == 0) SAY("removed=%d:", RemoveDirectoryA(at(leaf)));
+        for (int j = 0; j < (one ? 7 : 5); j++) {
+            say_query(h, cls, one, mask, FALSE);
+            if ((when == 1 && j == 0) || (when == 2 && j == (one ? 2 : 1))) SAY(" {removed=%d}", RemoveDirectoryA(at(leaf)));
+        }
+        SAY("; restart:"); say_query(h, cls, one, mask, TRUE); say_query(h, cls, one, NULL, FALSE);
+        CloseHandle(h);
+        CHECK(!strcmp(g_t, rows_349[i].text), "%s\n  Windows:%s\n  here:   %s", rows_349[i].key, rows_349[i].text, g_t);
+    }
+}
+static int count(HANDLE h, int cls)
+{
+    int n = 0;
+    for (;;) {
+        g_t[0] = 0; say_query(h, cls, TRUE, NULL, FALSE);
+        if (strncmp(g_t, " 00000000", 9)) { CHECK(!strcmp(g_t, " 80000006"), "%s", g_t); return n; }
+        n++;
+    }
+}
+
 static void nt(void)
 {
     static const struct { const char *leaf; ULONG st; } x[] = { { "whole", 0x80000006 }, { "broken", 0xC0000185 }, { "tt_emfile", 0xC000011F }, { "tt_eacces", 0xC0000022 } };
@@ -115,6 +174,16 @@ static void nt(void)
     CHECK((ULONG)(s = query(h, L"none*", FALSE)) == 0xC000000F, "%08lX", (ULONG)s);
     CloseHandle(h); h = dir("broken");
     CHECK((ULONG)(s = query(h, L"none*", FALSE)) == 0xC0000185, "%08lX", (ULONG)s);
+    CloseHandle(h);
+    removed();
+    /* the handle of a deleted file is no empty folder (as main; Windows not asked) */
+    h = CreateFileA(at("gone.txt"), GENERIC_READ | DELETE, 7, NULL, CREATE_ALWAYS, 0, NULL);
+    CHECK(h != INVALID_HANDLE_VALUE && DeleteFileA(at("gone.txt")), "%lu", GLE);
+    s = query(h, NULL, FALSE); CHECK((ULONG)s == 0xC0000103, "%08lX", (ULONG)s);
+    CloseHandle(h);
+    /* a signal while the folder is read: every name is there */
+    h = dir("tt_eintr");
+    int n = count(h, 12); CHECK(n == 5, "%d names", n);
     CloseHandle(h);
 }
 
@@ -154,7 +223,7 @@ static HRESULT ifo(int move, const char *from, const char *to, BOOL *aborted)
     if (SUCCEEDED(hr)) hr = IFileOperation_SetOperationFlags(fo, FOF_SILENT | FOF_NOERRORUI | FOF_NOCONFIRMATION);
     if (SUCCEEDED(hr)) hr = SHCreateItemFromParsingName(w(from), NULL, &IID_IShellItem, (void **)&a);
     if (SUCCEEDED(hr)) hr = SHCreateItemFromParsingName(w(to), NULL, &IID_IShellItem, (void **)&b);
-    if (SUCCEEDED(hr)) hr = move ? IFileOperation_MoveItem(fo, a, b, NULL, NULL) : IFileOperation_CopyItem(fo, a, b, NULL, NULL);
+    if (SUCCEEDED(hr)) hr = move == 2 ? IFileOperation_DeleteItem(fo, a, NULL) : move ? IFileOperation_MoveItem(fo, a, b, NULL, NULL) : IFileOperation_CopyItem(fo, a, b, NULL, NULL);
     CHECK(hr == S_OK, "%08lX", hr);
     hr = IFileOperation_PerformOperations(fo);
     *aborted = FALSE;
@@ -191,17 +260,193 @@ static void shell(const char *other)
     r = op(FO_COPY, at("closed_tree"), at("c1")); CHECK(r == 0x78 && !*tree(at("c1")), "%X, target:%s", r, tree(at("c1")));
     r = op(FO_DELETE, at("closed_tree"), NULL); CHECK(r == 0x78 && GetFileAttributesA(at("closed_tree\\a.txt")) != INVALID_FILE_ATTRIBUTES, "%X", r);
     r = op(FO_MOVE, at("closed_tree"), in(other, "c2")); CHECK(r && GetFileAttributesA(at("closed_tree\\m")) != INVALID_FILE_ATTRIBUTES, "%X", r);
-    r = op(FO_MOVE, at("closed_empty"), in(other, "c3")); CHECK(!r && GetFileAttributesA(at("closed_empty")) == INVALID_FILE_ATTRIBUTES, "an empty one is lost to nobody: %X", r);
+    r = op(FO_MOVE, at("closed_empty"), in(other, "c3")); CHECK(r == 0x78 && GetFileAttributesA(at("closed_empty\\m")) != INVALID_FILE_ATTRIBUTES && GetFileAttributesA(in(other, "c3")) == INVALID_FILE_ATTRIBUTES, "op.MOVE.other_drive.only_a_denied_empty_subfolder: %X", r);
+    CreateDirectoryA(at("c4"), NULL); r = op(FO_COPY, at("closed\\*"), at("c4")); CHECK(r == 5, "op.COPY.star.top_folder_denied_and_empty: %X", r);
+    /* the same folder read-only, moved into one that is there: nothing stays (main cleared the attribute as well) */
+    CreateDirectoryA(at("ro_to"), NULL); CreateDirectoryA(at("ro_to\\closed_ro"), NULL);
+    CHECK(SetFileAttributesA(at("closed_ro"), FILE_ATTRIBUTE_READONLY), "%lu", GLE);
+    r = op(FO_MOVE, at("closed_ro"), at("ro_to")); CHECK(!r && GetFileAttributesA(at("closed_ro")) == INVALID_FILE_ATTRIBUTES, "%X", r);
     /* a listing that breaks off */
     r = op(FO_COPY, at("broken_tree"), at("b1")); CHECK(r == ERROR_IO_DEVICE && GetFileAttributesA(at("b1")) == INVALID_FILE_ATTRIBUTES, "%X", r);
     CreateDirectoryA(at("b2"), NULL);
     r = op(FO_COPY, at("broken\\*"), at("b2")); CHECK(r == ERROR_IO_DEVICE, "%X", r);
     r = op(FO_COPY, at("whole\\none*"), at("b2")); CHECK(!r, "a mask without a match: %X", r);
+    r = op(FO_COPY, at("loop\\*"), at("b2")); CHECK(!r, "a link that leads to itself: %X", r);
     r = op(FO_DELETE, at("broken_tree"), NULL); CHECK(r == ERROR_IO_DEVICE && GetFileAttributesA(at("broken_tree\\first.txt")) != INVALID_FILE_ATTRIBUTES, "%X", r);
     CoInitialize(NULL);
-    hr = ifo(0, at("closed_tree"), at("b2"), &ab); CHECK(hr == E_ACCESSDENIED && GetFileAttributesA(at("b2\\closed_tree")) == INVALID_FILE_ATTRIBUTES, "%08lX", hr);
+    hr = ifo(0, at("closed_tree"), at("b2"), &ab); CHECK(hr == S_OK && ab && !strcmp(tree(at("b2\\closed_tree")), " a.txt"), "ifo.CopyItem.subfolder_denied_with_a_file: %08lX %d%s", hr, ab, tree(at("b2\\closed_tree")));
     CreateDirectoryA(at("b2\\broken"), NULL);
     hr = ifo(1, at("broken"), at("b2"), &ab); CHECK((FAILED(hr) || ab) && GetFileAttributesA(at("broken\\tt_breaks")) != INVALID_FILE_ATTRIBUTES, "%08lX %d", hr, ab);
+}
+/* the rows of sweep350 */
+static const struct { const char *key, *text; } rows_350[] = {
+    { "op.COPY.subfolder_denied_and_empty", "78 aborted=0; source: a.txt m y.txt z z\\in.txt; target: gone" },
+    { "op.COPY.subfolder_denied_with_a_file", "78 aborted=0; source: a.txt m m\\in.txt y.txt z z\\in.txt; target: gone" },
+    { "op.COPY.top_folder_denied_and_empty", "78 aborted=0; source: an empty folder; target: gone" },
+    { "op.COPY.top_folder_denied_with_files", "78 aborted=0; source: a.txt m m\\in.txt y.txt z z\\in.txt; target: gone" },
+    { "op.COPY.nothing_denied", "0 aborted=0; source: a.txt m m\\in.txt y.txt z z\\in.txt; target: a.txt m m\\in.txt y.txt z z\\in.txt" },
+    { "op.COPY.only_a_denied_empty_subfolder", "78 aborted=0; source: m; target: gone" },
+    { "op.COPY.star.subfolder_denied_and_empty", "78 aborted=0; source: a.txt m y.txt z z\\in.txt; target: an empty folder" },
+    { "op.COPY.star.subfolder_denied_with_a_file", "78 aborted=0; source: a.txt m m\\in.txt y.txt z z\\in.txt; target: an empty folder" },
+    { "op.COPY.star.top_folder_denied_and_empty", "5 aborted=0; source: an empty folder; target: an empty folder" },
+    { "op.COPY.star.top_folder_denied_with_files", "5 aborted=0; source: a.txt m m\\in.txt y.txt z z\\in.txt; target: an empty folder" },
+    { "op.COPY.star.nothing_denied", "0 aborted=0; source: a.txt m m\\in.txt y.txt z z\\in.txt; target: a.txt m m\\in.txt y.txt z z\\in.txt" },
+    { "op.COPY.star.only_a_denied_empty_subfolder", "78 aborted=0; source: m; target: an empty folder" },
+    { "op.DELETE.subfolder_denied_and_empty", "78 aborted=0; source: a.txt m y.txt z z\\in.txt" },
+    { "op.DELETE.subfolder_denied_with_a_file", "78 aborted=0; source: a.txt m m\\in.txt y.txt z z\\in.txt" },
+    { "op.DELETE.top_folder_denied_and_empty", "78 aborted=0; source: an empty folder" },
+    { "op.DELETE.top_folder_denied_with_files", "78 aborted=0; source: a.txt m m\\in.txt y.txt z z\\in.txt" },
+    { "op.DELETE.nothing_denied", "0 aborted=0; source: gone" },
+    { "op.DELETE.only_a_denied_empty_subfolder", "78 aborted=0; source: m" },
+    { "op.DELETE.star.subfolder_denied_and_empty", "78 aborted=0; source: a.txt m y.txt z z\\in.txt" },
+    { "op.DELETE.star.subfolder_denied_with_a_file", "78 aborted=0; source: a.txt m m\\in.txt y.txt z z\\in.txt" },
+    { "op.DELETE.star.top_folder_denied_and_empty", "5 aborted=0; source: an empty folder" },
+    { "op.DELETE.star.top_folder_denied_with_files", "5 aborted=0; source: a.txt m m\\in.txt y.txt z z\\in.txt" },
+    { "op.DELETE.star.nothing_denied", "0 aborted=0; source: an empty folder" },
+    { "op.DELETE.star.only_a_denied_empty_subfolder", "78 aborted=0; source: m" },
+    { "op.MOVE.subfolder_denied_and_empty", "0 aborted=0; source: gone; target: a.txt m y.txt z z\\in.txt" },
+    { "op.MOVE.subfolder_denied_with_a_file", "0 aborted=0; source: gone; target: a.txt m m\\in.txt y.txt z z\\in.txt" },
+    { "op.MOVE.top_folder_denied_and_empty", "0 aborted=0; source: gone; target: an empty folder" },
+    { "op.MOVE.top_folder_denied_with_files", "0 aborted=0; source: gone; target: a.txt m m\\in.txt y.txt z z\\in.txt" },
+    { "op.MOVE.nothing_denied", "0 aborted=0; source: gone; target: a.txt m m\\in.txt y.txt z z\\in.txt" },
+    { "op.MOVE.only_a_denied_empty_subfolder", "0 aborted=0; source: gone; target: m" },
+    { "op.MOVE.other_drive.subfolder_denied_and_empty", "78 aborted=0; source: a.txt m y.txt z z\\in.txt; target: gone" },
+    { "op.MOVE.other_drive.subfolder_denied_with_a_file", "78 aborted=0; source: a.txt m m\\in.txt y.txt z z\\in.txt; target: gone" },
+    { "op.MOVE.other_drive.top_folder_denied_and_empty", "78 aborted=0; source: an empty folder; target: gone" },
+    { "op.MOVE.other_drive.top_folder_denied_with_files", "78 aborted=0; source: a.txt m m\\in.txt y.txt z z\\in.txt; target: gone" },
+    { "op.MOVE.other_drive.nothing_denied", "0 aborted=0; source: gone; target: a.txt m m\\in.txt y.txt z z\\in.txt" },
+    { "op.MOVE.other_drive.only_a_denied_empty_subfolder", "78 aborted=0; source: m; target: gone" },
+    { "op.RENAME.subfolder_denied_and_empty", "0 aborted=0; source: gone; target: a.txt m y.txt z z\\in.txt" },
+    { "op.RENAME.subfolder_denied_with_a_file", "0 aborted=0; source: gone; target: a.txt m m\\in.txt y.txt z z\\in.txt" },
+    { "op.RENAME.top_folder_denied_and_empty", "0 aborted=0; source: gone; target: an empty folder" },
+    { "op.RENAME.top_folder_denied_with_files", "0 aborted=0; source: gone; target: a.txt m m\\in.txt y.txt z z\\in.txt" },
+    { "op.RENAME.nothing_denied", "0 aborted=0; source: gone; target: a.txt m m\\in.txt y.txt z z\\in.txt" },
+    { "op.RENAME.only_a_denied_empty_subfolder", "0 aborted=0; source: gone; target: m" },
+    { "ifo.CopyItem.subfolder_denied_and_empty", "item=00000000 perform=00000000 aborted=00000000/1; source: a.txt m y.txt z z\\in.txt; target: a.txt y.txt z z\\in.txt" },
+    { "ifo.CopyItem.subfolder_denied_with_a_file", "item=00000000 perform=00000000 aborted=00000000/1; source: a.txt m m\\in.txt y.txt z z\\in.txt; target: a.txt y.txt z z\\in.txt" },
+    { "ifo.CopyItem.top_folder_denied_and_empty", "item=00000000 perform=00000000 aborted=00000000/1; source: an empty folder; target: gone" },
+    { "ifo.CopyItem.top_folder_denied_with_files", "item=00000000 perform=00000000 aborted=00000000/1; source: a.txt m m\\in.txt y.txt z z\\in.txt; target: gone" },
+    { "ifo.CopyItem.nothing_denied", "item=00000000 perform=00000000 aborted=00000000/0; source: a.txt m m\\in.txt y.txt z z\\in.txt; target: a.txt m m\\in.txt y.txt z z\\in.txt" },
+    { "ifo.CopyItem.only_a_denied_empty_subfolder", "item=00000000 perform=00000000 aborted=00000000/1; source: m; target: an empty folder" },
+    { "ifo.DeleteItem.subfolder_denied_and_empty", "item=00000000 perform=00000000 aborted=00000000/1; source: gone" },
+    { "ifo.DeleteItem.subfolder_denied_with_a_file", "item=00000000 perform=00000000 aborted=00000000/1; source: m m\\in.txt" },
+    { "ifo.DeleteItem.top_folder_denied_and_empty", "item=00000000 perform=00000000 aborted=00000000/1; source: gone" },
+    { "ifo.DeleteItem.top_folder_denied_with_files", "item=00000000 perform=00000000 aborted=00000000/1; source: a.txt m m\\in.txt y.txt z z\\in.txt" },
+    { "ifo.DeleteItem.nothing_denied", "item=00000000 perform=00000000 aborted=00000000/0; source: gone" },
+    { "ifo.DeleteItem.only_a_denied_empty_subfolder", "item=00000000 perform=00000000 aborted=00000000/1; source: gone" },
+    { "ifo.MoveItem.subfolder_denied_and_empty", "item=00000000 perform=00000000 aborted=00000000/0; source: gone; target: a.txt m y.txt z z\\in.txt" },
+    { "ifo.MoveItem.subfolder_denied_with_a_file", "item=00000000 perform=00000000 aborted=00000000/0; source: gone; target: a.txt m m\\in.txt y.txt z z\\in.txt" },
+    { "ifo.MoveItem.top_folder_denied_and_empty", "item=00000000 perform=00000000 aborted=00000000/0; source: gone; target: an empty folder" },
+    { "ifo.MoveItem.top_folder_denied_with_files", "item=00000000 perform=00000000 aborted=00000000/0; source: gone; target: a.txt m m\\in.txt y.txt z z\\in.txt" },
+    { "ifo.MoveItem.nothing_denied", "item=00000000 perform=00000000 aborted=00000000/0; source: gone; target: a.txt m m\\in.txt y.txt z z\\in.txt" },
+    { "ifo.MoveItem.only_a_denied_empty_subfolder", "item=00000000 perform=00000000 aborted=00000000/0; source: gone; target: m" },
+    { "ifo.MoveItem.other_drive.subfolder_denied_and_empty", "item=00000000 perform=00000000 aborted=00000000/1; source: m; target: a.txt y.txt z z\\in.txt" },
+    { "ifo.MoveItem.other_drive.subfolder_denied_with_a_file", "item=00000000 perform=00000000 aborted=00000000/1; source: m m\\in.txt; target: a.txt y.txt z z\\in.txt" },
+    { "ifo.MoveItem.other_drive.top_folder_denied_and_empty", "item=00000000 perform=00000000 aborted=00000000/1; source: an empty folder; target: gone" },
+    { "ifo.MoveItem.other_drive.top_folder_denied_with_files", "item=00000000 perform=00000000 aborted=00000000/1; source: a.txt m m\\in.txt y.txt z z\\in.txt; target: gone" },
+    { "ifo.MoveItem.other_drive.nothing_denied", "item=00000000 perform=00000000 aborted=00000000/0; source: gone; target: a.txt m m\\in.txt y.txt z z\\in.txt" },
+    { "ifo.MoveItem.other_drive.only_a_denied_empty_subfolder", "item=00000000 perform=00000000 aborted=00000000/1; source: m; target: an empty folder" },
+    { "prog.xcopy_E_I.subfolder_denied_and_empty", "exit code=4 output:Access denied  Unable to create directory - p00_t\\m  2 File(s) copied  ; source: a.txt m y.txt z z\\in.txt; target: a.txt y.txt" },
+    { "prog.xcopy_E_I.subfolder_denied_with_a_file", "exit code=4 output:Access denied  Unable to create directory - p01_t\\m  2 File(s) copied  ; source: a.txt m m\\in.txt y.txt z z\\in.txt; target: a.txt y.txt" },
+    { "prog.xcopy_E_I.top_folder_denied_and_empty", "exit code=4 output:Access denied  Unable to create directory - p02_t  0 File(s) copied  ; source: an empty folder; target: gone" },
+    { "prog.xcopy_E_I.top_folder_denied_with_files", "exit code=4 output:Access denied  Unable to create directory - p03_t  0 File(s) copied  ; source: a.txt m m\\in.txt y.txt z z\\in.txt; target: gone" },
+    { "prog.xcopy_E_I.nothing_denied", "exit code=0 output:4 File(s) copied  ; source: a.txt m m\\in.txt y.txt z z\\in.txt; target: a.txt m m\\in.txt y.txt z z\\in.txt" },
+    { "prog.xcopy_E_I.only_a_denied_empty_subfolder", "exit code=4 output:Access denied  Unable to create directory - p05_t\\m  0 File(s) copied  ; source: m; target: an empty folder" },
+    { "prog.xcopy_E_I_C.subfolder_denied_and_empty", "exit code=0 output:Access denied  Unable to create directory - p10_t\\m  3 File(s) copied  ; source: a.txt m y.txt z z\\in.txt; target: a.txt y.txt z z\\in.txt" },
+    { "prog.xcopy_E_I_C.subfolder_denied_with_a_file", "exit code=0 output:Access denied  Unable to create directory - p11_t\\m  3 File(s) copied  ; source: a.txt m m\\in.txt y.txt z z\\in.txt; target: a.txt y.txt z z\\in.txt" },
+    { "prog.xcopy_E_I_C.top_folder_denied_and_empty", "exit code=0 output:Access denied  Unable to create directory - p12_t  File not found - *.*  0 File(s) copied  ; source: an empty folder; target: gone" },
+    { "prog.xcopy_E_I_C.top_folder_denied_with_files", "exit code=0 output:Access denied  Unable to create directory - p13_t  File not found - *.*  0 File(s) copied  ; source: a.txt m m\\in.txt y.txt z z\\in.txt; target: gone" },
+    { "prog.xcopy_E_I_C.nothing_denied", "exit code=0 output:4 File(s) copied  ; source: a.txt m m\\in.txt y.txt z z\\in.txt; target: a.txt m m\\in.txt y.txt z z\\in.txt" },
+    { "prog.xcopy_E_I_C.only_a_denied_empty_subfolder", "exit code=0 output:Access denied  Unable to create directory - p15_t\\m  0 File(s) copied  ; source: m; target: an empty folder" },
+    { "prog.xcopy_S_I.subfolder_denied_and_empty", "exit code=0 output:3 File(s) copied  ; source: a.txt m y.txt z z\\in.txt; target: a.txt y.txt z z\\in.txt" },
+    { "prog.xcopy_S_I.subfolder_denied_with_a_file", "exit code=0 output:3 File(s) copied  ; source: a.txt m m\\in.txt y.txt z z\\in.txt; target: a.txt y.txt z z\\in.txt" },
+    { "prog.xcopy_S_I.top_folder_denied_and_empty", "exit code=0 output:File not found - *.*  0 File(s) copied  ; source: an empty folder; target: gone" },
+    { "prog.xcopy_S_I.top_folder_denied_with_files", "exit code=0 output:File not found - *.*  0 File(s) copied  ; source: a.txt m m\\in.txt y.txt z z\\in.txt; target: gone" },
+    { "prog.xcopy_S_I.nothing_denied", "exit code=0 output:4 File(s) copied  ; source: a.txt m m\\in.txt y.txt z z\\in.txt; target: a.txt m m\\in.txt y.txt z z\\in.txt" },
+    { "prog.xcopy_S_I.only_a_denied_empty_subfolder", "exit code=0 output:0 File(s) copied  ; source: m; target: gone" },
+    { "prog.xcopy_E_I_star.subfolder_denied_and_empty", "exit code=4 output:Access denied  Unable to create directory - p30_t\\m  2 File(s) copied  ; source: a.txt m y.txt z z\\in.txt; target: a.txt y.txt" },
+    { "prog.xcopy_E_I_star.subfolder_denied_with_a_file", "exit code=4 output:Access denied  Unable to create directory - p31_t\\m  2 File(s) copied  ; source: a.txt m m\\in.txt y.txt z z\\in.txt; target: a.txt y.txt" },
+    { "prog.xcopy_E_I_star.top_folder_denied_and_empty", "exit code=5 output:Access is denied.   ; source: an empty folder; target: an empty folder" },
+    { "prog.xcopy_E_I_star.top_folder_denied_with_files", "exit code=5 output:Access is denied.   ; source: a.txt m m\\in.txt y.txt z z\\in.txt; target: an empty folder" },
+    { "prog.xcopy_E_I_star.nothing_denied", "exit code=0 output:4 File(s) copied  ; source: a.txt m m\\in.txt y.txt z z\\in.txt; target: a.txt m m\\in.txt y.txt z z\\in.txt" },
+    { "prog.xcopy_E_I_star.only_a_denied_empty_subfolder", "exit code=4 output:Access denied  Unable to create directory - p35_t\\m  0 File(s) copied  ; source: m; target: an empty folder" },
+    /* (rmdir_s_q.subfolder_denied_with_a_file and .top_folder_denied_with_files are red: LST-10, they come in with its repair) */
+    { "prog.rmdir_s_q.subfolder_denied_and_empty", "exit code=0 output:; source: gone" },
+    { "prog.rmdir_s_q.top_folder_denied_and_empty", "exit code=0 output:; source: gone" },
+    { "prog.rmdir_s_q.nothing_denied", "exit code=0 output:; source: gone" },
+    { "prog.rmdir_s_q.only_a_denied_empty_subfolder", "exit code=0 output:; source: gone" },
+};
+static const char *const what[] = { "subfolder_denied_and_empty", "subfolder_denied_with_a_file", "top_folder_denied_and_empty", "top_folder_denied_with_files", "nothing_denied", "only_a_denied_empty_subfolder" };
+static const char *const nm[] = { "a.txt", "m", "m\\in.txt", "y.txt", "z", "z\\in.txt" };
+#define NOLIST "D:P(D;;0x1;;;WD)(A;OICI;FA;;;WD)"
+static void make(const char *s, int k)
+{
+    CreateDirectoryA(s, NULL); acl(s, "D:P(A;OICI;FA;;;WD)");
+    for (int i = 0; i < 6; i++) {
+        if (k == 2 || ((k == 0 || k == 5) && i == 2) || (k == 5 && i != 1)) continue;
+        if (i == 1 || i == 4) CreateDirectoryA(in(s, nm[i]), NULL);
+        else CloseHandle(CreateFileA(in(s, nm[i]), GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL));
+    }
+    if (k < 2 || k == 5) acl(in(s, "m"), NOLIST);
+    if (k == 2 || k == 3) acl(s, NOLIST);
+}
+static void left(const char *n, const char *s)
+{
+    SAY("; %s:", n);
+    if (GetFileAttributesA(s) == INVALID_FILE_ATTRIBUTES) { SAY(" gone"); return; }
+    for (int i = 0; i < 6; i++) if (GetFileAttributesA(in(s, nm[i])) != INVALID_FILE_ATTRIBUTES) SAY(" %s", nm[i]);
+    if (g_t[strlen(g_t) - 1] == ':') SAY(" an empty folder");
+}
+static void run_prog(const char *opts, const char *s, const char *d)
+{
+    static char b[3000]; char c[3 * MAX_PATH], dir[MAX_PATH], *q, *z; DWORD e = 0, g = 0;
+    if (!strcmp(opts, "rmdir")) snprintf(c, sizeof c, "cmd.exe /c rmdir /s /q \"%s\"", s);
+    else snprintf(c, sizeof c, "xcopy.exe \"%s%s\" \"%s\" %s", s, strstr(opts, "star") ? "\\*" : "", d, strstr(opts, "S_I") ? "/S /I /Q" : strstr(opts, "I_C") ? "/E /I /Q /C" : "/E /I /Q");
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE }; PROCESS_INFORMATION pi; STARTUPINFOA si = { sizeof si };
+    HANDLE h = CreateFileA(at("out.txt"), GENERIC_READ | GENERIC_WRITE, 7, &sa, CREATE_ALWAYS, 0, NULL);
+    si.dwFlags = STARTF_USESTDHANDLES; si.hStdOutput = si.hStdError = h;
+    if (!CreateProcessA(NULL, c, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) { SAY("not started %lu", GLE); CloseHandle(h); return; }
+    WaitForSingleObject(pi.hProcess, 10000); GetExitCodeProcess(pi.hProcess, &e);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    SetFilePointer(h, 0, NULL, FILE_BEGIN); memset(b, 0, sizeof b); ReadFile(h, b, sizeof b - 1, &g, NULL); CloseHandle(h);
+    SAY("exit code=%lu output:", e);
+    snprintf(dir, sizeof dir, "%s\\", D);
+    for (q = b; *q; q++) if (*q == '\r' || *q == '\n' || *q == '\t') *q = ' ';
+    for (q = b; (z = strstr(q, dir)); q = z + strlen(dir)) { *z = 0; SAY("%s", q); }
+    SAY("%s", q);
+}
+static void rows(const char *other, int progs)
+{
+    CoInitialize(NULL);
+    for (int i = 0; i < (int)(sizeof rows_350 / sizeof *rows_350); i++) {
+        const char *key = rows_350[i].key; char s[MAX_PATH], d[MAX_PATH], n[12]; int k = 0;
+        while (!strstr(key, what[k])) k++;
+        if (progs != !strncmp(key, "prog.", 5)) continue;
+        /* (the names in the recorded output of the programs: p00 is the first command, the first shape) */
+        const char *t = progs ? strstr(rows_350[i].text, " - p") : NULL;
+        if (t && isdigit((unsigned char)t[4])) snprintf(n, sizeof n, "%.3s", t + 3); else snprintf(n, sizeof n, "r%d", i);
+        const int away = strstr(key, "other_drive") != NULL, star = strstr(key, ".star.") != NULL;
+        snprintf(s, sizeof s, "%s", at(n)); snprintf(d, sizeof d, "%s\\%s_t", away ? other : D, n);
+        make(s, k); g_t[0] = 0;
+        if (progs) run_prog(strstr(key, "rmdir") ? "rmdir" : key, s, d);
+        else if (!strncmp(key, "op.", 3)) {
+            SHFILEOPSTRUCTW o = { 0 };
+            if (star) CreateDirectoryA(d, NULL);
+            o.wFunc = strstr(key, "COPY") ? FO_COPY : strstr(key, "DELETE") ? FO_DELETE : strstr(key, "MOVE") ? FO_MOVE : FO_RENAME;
+            o.pFrom = w(star ? in(s, "*") : s); o.pTo = o.wFunc == FO_DELETE ? NULL : w(d);
+            o.fFlags = FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR | FOF_NOERRORUI;
+            int r = SHFileOperationW(&o); SAY("%X aborted=%d", r, o.fAnyOperationsAborted);
+        } else {
+            BOOL ab = 5; HRESULT hr;
+            CreateDirectoryA(d, NULL);
+            hr = ifo(strstr(key, "Copy") ? 0 : strstr(key, "Move") ? 1 : 2, s, d, &ab);
+            SAY("item=00000000 perform=%08lX aborted=00000000/%d", hr, ab);
+        }
+        const int no_target = strstr(key, "DELETE") || strstr(key, "DeleteItem") || strstr(key, "rmdir");
+        left("source", s);
+        if (!no_target) left("target", !strncmp(key, "ifo.", 4) ? in(d, n) : d);
+        CHECK(!strcmp(g_t, rows_350[i].text), "%s\n  Windows: %s\n  here:    %s", key, rows_350[i].text, g_t);
+    }
 }
 /* the FileSystemObject's CopyFolder */
 static HRESULT copy_folder(IDispatch *fso, const char *from, const char *to)
@@ -228,22 +473,31 @@ static void script(void)
     IDispatch_Release(fso);
 }
 
-static DWORD xcopy(const char *from, const char *to)
+static DWORD xcopy_with(const char *from, const char *to, const char *more)
 {
     char cmd[2 * MAX_PATH + 40]; STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi; DWORD c = 259;
-    snprintf(cmd, sizeof cmd, "xcopy.exe \"%s\" \"%s\" /E /I /Y /Q", from, to);
+    snprintf(cmd, sizeof cmd, "xcopy.exe \"%s\" \"%s\" /E /I /Y /Q%s", from, to, more);
     CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi), "%lu", GLE);
     WaitForSingleObject(pi.hProcess, 10000);
     GetExitCodeProcess(pi.hProcess, &c);
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     return c;
 }
+static DWORD xcopy(const char *from, const char *to) { return xcopy_with(from, to, ""); }
 static void copies(void)
 {
     DWORD c;
     CHECK((c = xcopy(at("whole"), at("x1"))) == 0 && GetFileAttributesA(at("x1\\x3")) != INVALID_FILE_ATTRIBUTES, "%lu", c);
     CHECK((c = xcopy(at("broken_tree"), at("x2"))) == 5, "%lu", c);
-    CHECK((c = xcopy(at("closed_tree"), at("x3"))) == 5, "%lu", c);
+    CHECK((c = xcopy(at("closed_tree"), at("x3"))) == 4, "prog.xcopy_E_I.subfolder_denied_with_a_file: %lu", c);
+    /* /L only lists: a folder that may not be listed ends nothing (as main; Windows not asked), whether the host or the descriptor denies it */
+    CHECK((c = xcopy_with(at("closed_tree"), at("x4"), " /L")) == 0, "%lu", c);
+    CHECK((c = xcopy_with(at("closed_tree\\*"), at("x4"), " /L")) == 0, "%lu", c);
+    make(at("denied"), 1);
+    CHECK((c = xcopy_with(at("denied"), at("x4"), " /L")) == 0, "%lu", c);
+    acl(at("denied"), NOLIST);
+    CHECK((c = xcopy_with(at("denied\\*"), at("x4"), " /L")) == 0, "%lu", c);
+    CHECK(GetFileAttributesA(at("x4")) == INVALID_FILE_ATTRIBUTES);
 }
 
 /* ---- SIB4-7 */
@@ -294,6 +548,9 @@ static void installer(void)
     CreateDirectoryA(at("to"), NULL);
     CHECK((r = move_files(at("broken"), at("to"))) == ERROR_INSTALL_FAILURE, "%u", r);
     for (int i = 1; i < 4; i++) { char n[8]; snprintf(n, sizeof n, "x%d", i); CHECK(GetFileAttributesA(in(at("broken"), n)) != INVALID_FILE_ATTRIBUTES, "%s was moved by an installation that failed", n); }
+    CHECK((r = move_files(at("tt_first"), at("to"))) == ERROR_INSTALL_FAILURE, "a listing that breaks off at the first name: %u", r);
+    static const char *const none[] = { "loop", "missing", "tt_empty" };   /* no folder, or nothing in it: no broken listing */
+    for (int i = 0; i < 3; i++) CHECK(!(r = move_files(at(none[i]), at("to"))), "%s: %u", none[i], r);
     CHECK(!(r = move_files(at("whole"), at("to"))), "%u", r);
     CHECK(GetFileAttributesA(at("to\\x3")) != INVALID_FILE_ATTRIBUTES && GetFileAttributesA(at("whole\\x3")) == INVALID_FILE_ATTRIBUTES);
 }
@@ -316,6 +573,9 @@ static void small(void)
     CHECK(!(s = set(h, &io, (void *)ea, 16)), "%08lX", s);
     for (int i = 0; i < 2; i++) { memset(nb, 0, 64); CHECK(!(s = get(h, &io, nb, 64, FALSE, NULL, 0, NULL, TRUE)) && !memcmp(nb + 8, "TEST\0abc", 8), "%08lX", s); }
     CloseHandle(h);
+    CHECK(MoveFileA(at("tt_grows"), at("tt_endless")), "%lu", GLE);
+    h = dir("."); s = query(h, L"tt_endless", FALSE); CHECK(!s, "a list that says each time that it has grown: %08lX", s); CloseHandle(h);
+    CHECK(MoveFileA(at("tt_endless"), at("tt_grows")), "%lu", GLE);
     for (int i = 0; i < 2; i++) { h = dir("."); s = query(h, L"tt_grows", FALSE); CHECK(!s && *(ULONG *)(nb + 64) == 16, "%08lX, EaSize %lu", s, *(ULONG *)(nb + 64)); CloseHandle(h); }
 
     /* the recycle bin */
@@ -333,6 +593,8 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "find")) find();
     else if (!strcmp(argv[1], "nt")) nt();
     else if (!strcmp(argv[1], "shell") && argc > 3) shell(argv[3]);
+    else if (!strcmp(argv[1], "rows") && argc > 3) rows(argv[3], 0);
+    else if (!strcmp(argv[1], "progs") && argc > 3) rows(argv[3], 1);
     else if (!strcmp(argv[1], "script")) script();
     else if (!strcmp(argv[1], "xcopy")) copies();
     else if (!strcmp(argv[1], "pbk") && argc > 3) phonebook(argv[3]);

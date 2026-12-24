@@ -43,6 +43,7 @@
 #include "util/sa_copy.h"
 #include "util/handle_rights.h"
 #include "util/iosb_store.h"
+#include "util/readdir.h"
 #include "fingerprint.h"
 #include "iphlpapi_shared.h"
 #include "display.h"
@@ -127,6 +128,7 @@ NTSTATUS_ win32_to_status(DWORD e)
     case 0: return ST_SUCCESS;
     case 2: return ST_OBJECT_NAME_NOT_FOUND;      /* ERROR_FILE_NOT_FOUND */
     case 3: return ST_OBJECT_PATH_NOT_FOUND;      /* ERROR_PATH_NOT_FOUND */
+    case 4: return (NTSTATUS_)0xC000011F;        /* ERROR_TOO_MANY_OPEN_FILES -> STATUS_TOO_MANY_OPENED_FILES */
     case 5: return ST_ACCESS_DENIED;
     case 6: return ST_INVALID_HANDLE;
     case 8: case 14: return ST_NO_MEMORY;
@@ -139,6 +141,7 @@ NTSTATUS_ win32_to_status(DWORD e)
     case 123: return ST_OBJECT_NAME_INVALID;
     case 145: return ST_DIRECTORY_NOT_EMPTY;
     case 267: return ST_NOT_A_DIRECTORY;
+    case 1117: return (NTSTATUS_)0xC0000185;     /* ERROR_IO_DEVICE -> STATUS_IO_DEVICE_ERROR */
     case 1920: return (NTSTATUS_)0xC0000279;   /* ERROR_CANT_ACCESS_FILE -> STATUS_IO_REPARSE_TAG_NOT_HANDLED */
     default: return (NTSTATUS_)tt_sa_status(e, (NTSTATUS)ST_UNSUCCESSFUL);
     }
@@ -382,6 +385,7 @@ struct dir_cursor {
     size_t pos = 0;
     std::u16string mask;
     bool started = false;
+    NTSTATUS_ err = 0;   /* the error that broke off the reading: told behind the names (bug: told as the end) */
     ~dir_cursor() { pthread_mutex_destroy(&mu); }
 };
 pthread_mutex_t dir_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -2509,6 +2513,7 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
             cp->names.clear();
             cp->pipe_inst.clear();
             cp->pos = 0;
+            cp->err = 0;
             cp->started = true;
             cp->mask = std::move(next_mask);
             if (is_pipe_dir) {
@@ -2544,28 +2549,38 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
                 cp->names.push_back(lit);
             } else {
                 DIR *d = opendir(dirp);
-                if (!d) {   /* (not begun: the next call gets the same, not "no more files") */
-                    cp->started = false;
-                    res_st = errno == ENOTDIR ? ST_INVALID_PARAMETER : ST_NOT_A_DIRECTORY;   /* Win11 26100 (ntdll:directory:867): updates IOSB */
+                const int no = d ? 0 : errno;
+                struct stat hs;
+                if (no == ENOENT && !fstat(o->u.file.fd, &hs) && !hs.st_nlink && S_ISDIR(hs.st_mode)) {
+                    /* removed while this handle is open: an empty folder (Win11 26100: q1440.query.folder_removed_*) */
+                    for (const char *n : { ".", ".." }) if (wild_match(cp->mask, n)) cp->names.push_back(n);
+                } else if (!d) {
+                    cp->started = false;   /* not begun: the next call tries again, it does not get "no more files" */
+                    if (no == ENOTDIR) res_st = ST_INVALID_PARAMETER;   /* Win11 26100 (ntdll:directory:867): updates IOSB */
+                    else if (no == ENOENT) res_st = ST_NOT_A_DIRECTORY;   /* renamed, or a file that was deleted */
+                    else res_st = win32_to_status(tt_errno_to_win(no));
                     return;
-                }
-                extern bool tt_dir_hides(const char *dir, const struct dirent *e);   /* file_path.cpp: streams, windows/syswow64 */
-                for (struct dirent *e; (e = readdir(d));) {
-                    if (strchr(e->d_name, '\\') || tt_dir_hides(dirp, e)) continue;
-                    bool matched = wild_match(cp->mask, e->d_name);
-                    if (!matched && !cp->mask.empty()) {
-                        std::string sn = make_short_name(e->d_name);
-                        if (!sn.empty()) matched = wild_match(cp->mask, sn);
+                } else {
+                    extern bool tt_dir_hides(const char *dir, const struct dirent *e);   /* file_path.cpp: streams, windows/syswow64 */
+                    while (struct dirent *e = tt_readdir(d)) {
+                        if (strchr(e->d_name, '\\') || tt_dir_hides(dirp, e)) continue;
+                        bool matched = wild_match(cp->mask, e->d_name);
+                        if (!matched && !cp->mask.empty()) {
+                            std::string sn = make_short_name(e->d_name);
+                            if (!sn.empty()) matched = wild_match(cp->mask, sn);
+                        }
+                        if (matched) cp->names.push_back(e->d_name);
                     }
-                    if (matched) cp->names.push_back(e->d_name);
+                    cp->err = win32_to_status(tt_errno_to_win(errno));
+                    closedir(d);
                 }
-                closedir(d);
             }
             if (!is_pipe_dir) tt_dir_sort(cp->names);
         }
         {
             dir_cursor &c = *cp;
             if (c.pos >= c.names.size()) {
+                if (c.err) { res_st = c.err; return; }
                 if (first && c.names.empty()) { res_st = ST_NO_SUCH_FILE; write_iosb = false; return; }
                 res_st = ST_NO_MORE_FILES;
                 return;
@@ -2584,7 +2599,7 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
                 }
                 std::string full = std::string(dirp.get()) + "/" + name;
                 struct stat st; tt_btime birth;
-                if (tt_stat_birth(AT_FDCWD, full.c_str(), AT_SYMLINK_NOFOLLOW, &st, &birth)) { memset(&st, 0, sizeof st); birth = st.st_ctim; }
+                if (tt_stat_birth(AT_FDCWD, full.c_str(), AT_SYMLINK_NOFOLLOW, &st, &birth)) { memset(&st, 0, sizeof st); birth = st.st_ctim; if (name == "." || name == "..") st.st_mode = S_IFDIR; }
                 ULONG rp = 0, tag = 0;   /* a directory, dangling or Windows-made symlink: REPARSE_POINT, its tag in EaSize; other links: their target (file_path.cpp) */
                 extern bool tt_reparse_custom_get(dev_t dev, ino_t ino, ULONG *tag_out);
                 if (S_ISLNK(st.st_mode)) { struct stat ls = st; tt_btime lbirth = birth; rp = tt_link_reparse(full.c_str(), &ls, tt_link_kind(full.c_str(), &st, birth), &st, &tag); if (rp) birth = lbirth; }
