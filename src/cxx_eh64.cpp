@@ -222,7 +222,7 @@ void check_unwind_mark(const EXCEPTION_RECORD *rec, ULONG64 frame)
         return;
     }
     if (rec->ExceptionCode != CXX_EXCEPTION) return;
-    tt_log("C++ exception thrown by a destructor during unwinding: terminate\n");
+    tt_log("C++ exception thrown by a destructor during unwinding or by a catch variable's copy constructor: terminate\n");
     umark_n = 0;
     terminate_now();
 }
@@ -339,7 +339,9 @@ const cxx_type_info *find_caught_type(const cxx_exception_type *exc, ULONG64 exc
     }
     return nullptr;
 }
-void copy_exception(void *obj, void **dest, UINT catch_flags, const cxx_type_info *t, ULONG64 exc_base)
+/* frame: the one that catches (0: a filter asks). A copy constructor that throws terminates, as a destructor during an unwind (C++ standard; bug,
+ * EHR-9: an outer catch got it) */
+void copy_exception(void *obj, void **dest, UINT catch_flags, const cxx_type_info *t, ULONG64 exc_base, ULONG64 frame)
 {
     if (catch_flags & TYPE_FLAG_REFERENCE) { *dest = this_pointer(&t->offsets, obj); return; }
     if (t->flags & CLASS_IS_SIMPLE_TYPE) {
@@ -349,8 +351,11 @@ void copy_exception(void *obj, void **dest, UINT catch_flags, const cxx_type_inf
     }
     void *src = this_pointer(&t->offsets, obj);
     if (!t->copy_ctor) { memmove(dest, src, t->size); return; }
+    unsigned prev = umark_n;
+    if (frame) push_unwind_mark((ULONG64)__builtin_frame_address(0), frame);
     if (t->flags & CLASS_HAS_VIRTUAL_BASE_CLASS) ((void (WINAPI *)(void *, void *, int))(exc_base + t->copy_ctor))(dest, src, 1);
     else ((void (WINAPI *)(void *, void *))(exc_base + t->copy_ctor))(dest, src);
+    umark_n = prev;
 }
 
 typedef void (WINAPI *unwind_ex_t)(void *, void *, EXCEPTION_RECORD *, void *, CONTEXT *, void *);
@@ -495,7 +500,7 @@ void find_catch3(EXCEPTION_RECORD *rec, CONTEXT *ctx, ULONG64 frame, DISPATCHER_
                 const cxx_type_info *ty = find_caught_type(info, exc_base, cti, cbv.flags);
                 if (!ty) continue;
                 uint8_t m0 = 0;
-                if (cti && tt_peek_u8(&cti->mangled[0], &m0) && m0 && cbv.offset) copy_exception(object, (void **)(orig_frame + cbv.offset), cbv.flags, ty, exc_base);
+                if (cti && tt_peek_u8(&cti->mangled[0], &m0) && m0 && cbv.offset) copy_exception(object, (void **)(orig_frame + cbv.offset), cbv.flags, ty, exc_base, frame);
             } else if (cbv.type_info) continue;                          /* not a C++ exception: catch (...) only */
             if (!cbv.handler || !rva_ok(base, mod_sz, cbv.handler, 1)) continue;
             EXCEPTION_RECORD cr = {};
@@ -579,14 +584,14 @@ EXCEPTION_DISPOSITION frame_handler3(EXCEPTION_RECORD *rec, ULONG64 frame, CONTE
         if (count) eh_tls.processing_throw--;
         return ExceptionContinueSearch;
     }
-    if (!d->tryblock_count) {
-        if (orig_frame == frame && rec->ExceptionCode == CXX_EXCEPTION && d->magic >= MAGIC_VC8 && (d->flags & FUNC_DESCR_NOEXCEPT)) terminate_now();
-        return ExceptionContinueSearch;
+    if (d->tryblock_count) {
+        resolve_rethrow(rec);
+        call_se_translator(rec, ctx, frame);
+        const cxx_exception_type *info = is_cxx(rec) ? (const cxx_exception_type *)rec->ExceptionInformation[2] : nullptr;
+        find_catch3(rec, ctx, frame, dc, d, d_guest, info, orig_frame, mod_sz);
     }
-    resolve_rethrow(rec);
-    call_se_translator(rec, ctx, frame);
-    const cxx_exception_type *info = is_cxx(rec) ? (const cxx_exception_type *)rec->ExceptionInformation[2] : nullptr;
-    find_catch3(rec, ctx, frame, dc, d, d_guest, info, orig_frame, mod_sz);
+    /* nobody here catches it (bug, EHR-10: asked only in a function without a try block) */
+    if (orig_frame == frame && rec->ExceptionCode == CXX_EXCEPTION && d->magic >= MAGIC_VC8 && (d->flags & FUNC_DESCR_NOEXCEPT)) terminate_now();
     return ExceptionContinueSearch;
 }
 
@@ -782,7 +787,7 @@ void find_catch4(EXCEPTION_RECORD *rec, CONTEXT *ctx, ULONG64 frame, DISPATCHER_
                 const cxx_type_info *ty = find_caught_type(info, exc_base, cti, c.flags);
                 if (!ty) continue;
                 uint8_t m0 = 0;
-                if (cti && tt_peek_u8(&cti->mangled[0], &m0) && m0 && c.offset) copy_exception((void *)rec->ExceptionInformation[1], (void **)(orig_frame + c.offset), c.flags, ty, exc_base);
+                if (cti && tt_peek_u8(&cti->mangled[0], &m0) && m0 && c.offset) copy_exception((void *)rec->ExceptionInformation[1], (void **)(orig_frame + c.offset), c.flags, ty, exc_base, frame);
             } else if (c.type_info) continue;
             if (!c.handler || !rva_ok(base, mod_sz, c.handler, 1)) continue;
             EXCEPTION_RECORD cr = {};
@@ -946,7 +951,7 @@ static CDECL int tt___CxxExceptionFilter(EXCEPTION_POINTERS *ptrs, const type_in
     ULONG64 base = rec->NumberParameters >= 4 ? rec->ExceptionInformation[3] : 0;
     const cxx_type_info *ty = find_caught_type(t, base, ti, (UINT)flags);
     if (!ty) return 0;
-    if (copy) copy_exception((void *)rec->ExceptionInformation[1], copy, (UINT)flags, ty, base);
+    if (copy) copy_exception((void *)rec->ExceptionInformation[1], copy, (UINT)flags, ty, base, 0);
     return 1;
 }
 static CDECL BOOL tt___CxxDetectRethrow(EXCEPTION_POINTERS *ptrs)

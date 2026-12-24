@@ -281,11 +281,9 @@ static const cxx_type_info *find_caught_type(const cxx_exception_type *exc, cons
     }
     return NULL;
 }
-static void copy_exception(void *object, cxx_frame *f, const catchblock_info *cb, const cxx_type_info *t)
+static void copy_exception(void *object, void **dest, UINT catch_flags, const cxx_type_info *t)
 {
-    if (!cb->type_info || !cb->type_info->mangled[0] || !cb->offset) return;
-    void **dest = (void **)((char *)&f->ebp + cb->offset);
-    if (cb->flags & TYPE_FLAG_REFERENCE) *dest = get_this_pointer(&t->offsets, object);
+    if (catch_flags & TYPE_FLAG_REFERENCE) *dest = get_this_pointer(&t->offsets, object);
     else if (t->flags & CLASS_IS_SIMPLE_TYPE) {
         memmove(dest, object, t->size);
         if (t->size == sizeof(void *)) *dest = get_this_pointer(&t->offsets, *dest);   /* a pointer: adjust to the base */
@@ -377,6 +375,8 @@ static void retire_dead(uintptr_t frame, int start_level, ULONG_PTR obj)
             if (mine) e.rethrown = true;
             drop_entry(i);
         } else if (mine) e.rethrown = false;
+    }
+}
 /* see src/cxx_eh64.cpp */
 static void catch_done(uintptr_t frame, int start_level)
 {
@@ -385,8 +385,6 @@ static void catch_done(uintptr_t frame, int start_level)
     if (mine < 0) return;
     for (int i = cdepth - 1; i > mine; i--) if (tt_same_stack(frame, cstack[i].frame)) drop_entry(i);
     drop_entry(mine);
-}
-    }
 }
 static void cxx_local_unwind(cxx_frame *f, const cxx_function_descr *d, int last)
 {
@@ -431,7 +429,7 @@ static void check_unwind_mark(const EXCEPTION_RECORD *rec, uintptr_t frame)
     if (!umark || frame <= umark->lo) return;
     if (rec->ExceptionFlags & (EH_UNWINDING | EH_EXIT_UNWIND)) { if (frame >= umark->hi) umark = umark->prev; return; }
     if (rec->ExceptionCode != CXX_EXCEPTION) return;
-    tt_log("C++ exception thrown by a destructor during unwinding: terminate\n");
+    tt_log("C++ exception thrown by a destructor during unwinding or by a catch variable's copy constructor: terminate\n");
     umark = NULL;
     crt_terminate();
 }
@@ -440,6 +438,16 @@ static void __attribute__((noinline)) unwind_marked(cxx_frame *f, const cxx_func
     unwind_mark m = { (uintptr_t)__builtin_frame_address(0), (uintptr_t)f, umark };
     umark = &m;
     cxx_local_unwind(f, d, last);
+    umark = m.prev;
+}
+/* the catch variable is made: a C++ exception out of its copy constructor terminates, too (C++ standard; bug, EHR-9: an outer
+ * catch got it) */
+static void __attribute__((noinline)) copy_marked(void *object, cxx_frame *f, const catchblock_info *cb, const cxx_type_info *t)
+{
+    if (!cb->type_info || !cb->type_info->mangled[0] || !cb->offset) return;
+    unwind_mark m = { (uintptr_t)__builtin_frame_address(0), (uintptr_t)f, umark };
+    umark = &m;
+    copy_exception(object, (void **)((char *)&f->ebp + cb->offset), cb->flags, t);
     umark = m.prev;
 }
 
@@ -502,7 +510,7 @@ extern "C" EXCEPTION_DISPOSITION cxx_frame_handler(EXCEPTION_RECORD *rec, cxx_fr
             if (cxx) { if (!(t = find_caught_type(exc, cb))) continue; }
             else if (cb->type_info) continue;   /* SEH exceptions: only catch(...) */
             void *object = cxx ? (void *)rec->ExceptionInformation[1] : NULL;
-            if (cxx) copy_exception(object, f, cb, t);
+            if (cxx) copy_marked(object, f, cb, t);
             if (tmark_hi && (uintptr_t)f >= tmark_hi) tmark_hi = 0;   /* caught at or above the translator's frame */
             tt_RtlUnwind(&f->reg, NULL, rec, NULL);
             unwind_marked(f, d, tb->start_level);
@@ -560,18 +568,10 @@ static CDECL int tt___CxxExceptionFilter(EXCEPTION_POINTERS *ep, const type_info
     catchblock_info cb = { (UINT)flags, ti, 0, NULL };
     const cxx_type_info *t = find_caught_type(exc, &cb);
     if (!t) return 0;
-    if (copy && ti) {
-        void *obj = (void *)ep->ExceptionRecord->ExceptionInformation[1];
-        if (flags & TYPE_FLAG_REFERENCE) *copy = get_this_pointer(&t->offsets, obj);
-        else memmove(copy, get_this_pointer(&t->offsets, obj), t->size);
-    }
+    /* (bug, EHR-16: a class was copied as bytes, and a pointer adjusted to its base before it was read) */
+    if (copy && ti) copy_exception((void *)ep->ExceptionRecord->ExceptionInformation[1], copy, (UINT)flags, t);
     return 1;   /* EXCEPTION_EXECUTE_HANDLER */
 }
-static CDECL unsigned tt___CxxQueryExceptionSize(void) { return sizeof(EXCEPTION_RECORD) + sizeof(void *); }
-/* exceptions thrown and not yet caught: true while destructors run during unwinding (bug: always FALSE) */
-static CDECL BOOL tt___uncaught_exception(void) { return eh_tls.processing_throw > 0; }
-static CDECL int tt___uncaught_exceptions(void) { return eh_tls.processing_throw; }
-static CDECL int *tt___processing_throw(void) { return &eh_tls.processing_throw; }
 /* all of this belongs to the fiber (recorded for the translator: sweep299; bug, FSB-1 and EHR-3: it was the thread's, and a catch
  * on another fiber destroyed the object of the catch block this one had been switched away in). As src/cxx_eh64.cpp */
 struct cxx_eh_fiber_state {
@@ -613,6 +613,11 @@ extern "C" void tt_cxx_eh_fiber_free(void *raw)
     }
     free(s);
 }
+static CDECL unsigned tt___CxxQueryExceptionSize(void) { return sizeof(EXCEPTION_RECORD) + sizeof(void *); }
+/* exceptions thrown and not yet caught: true while destructors run during unwinding (bug: always FALSE) */
+static CDECL BOOL tt___uncaught_exception(void) { return eh_tls.processing_throw > 0; }
+static CDECL int tt___uncaught_exceptions(void) { return eh_tls.processing_throw; }
+static CDECL int *tt___processing_throw(void) { return &eh_tls.processing_throw; }
 /* the current exception, for exception_ptr and the CRT (programs may write the slots) */
 static CDECL void **tt___current_exception(void) { eh_tls.cur_rec = current_rec(); return (void **)&eh_tls.cur_rec; }
 static CDECL void **tt___current_exception_context(void) { eh_tls.cur_ctx = cdepth ? cstack[cdepth - 1].ctx : NULL; return (void **)&eh_tls.cur_ctx; }
