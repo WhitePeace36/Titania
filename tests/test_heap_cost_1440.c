@@ -15,7 +15,8 @@
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL line %d: %s: ", __LINE__, #c); printf(__VA_ARGS__); printf("\n"); } } while (0)
 enum { X64 = sizeof(void *) == 8, CACHE_GOES_MAX = 8000,
-    GROWS_48 = X64 ? 151 : 174, GROWS_2000 = X64 ? 263 : 305, MALLOC_100 = X64 ? 146 : 189, FREE_NULL = X64 ? 36 : 61 };
+    GROWS_48 = X64 ? 151 : 174, GROWS_2000 = X64 ? 263 : 305, MALLOC_100 = X64 ? 146 : 189, FREE_NULL = X64 ? 36 : 61,
+    NOSER_FREE = X64 ? 150 : 165, NOSER_PAIR = X64 ? 278 : 305 };
 
 static __attribute__((noinline)) void step(void) { __asm__ volatile("int3; jmp 1f; .ascii \"STEP\"; 1:" ::: "memory"); }
 static __attribute__((noinline)) int done(void)
@@ -32,6 +33,25 @@ static int pair(HANDLE h, DWORD flags, SIZE_T n)
     step();
     for (int i = 0; i < 8; i++) HeapFree(h, 0, HeapAlloc(h, flags, n));
     return done() / 8;
+}
+/* HPS-1: a program that passes HEAP_NO_SERIALIZE with every call to a private heap made without it, no HeapLock held (limits: main b652f6b05) */
+static void test_no_serialize(void)
+{
+    HANDLE h = HeapCreate(0, 0, 0);
+    int both, frees;
+    for (int i = 0; i < 100; i++) HeapFree(h, HEAP_NO_SERIALIZE, HeapAlloc(h, HEAP_NO_SERIALIZE, 64));
+    step();
+    for (int i = 0; i < 8; i++) HeapFree(h, HEAP_NO_SERIALIZE, HeapAlloc(h, HEAP_NO_SERIALIZE, 64));
+    both = done() / 8;
+    void *p[8];
+    for (int i = 0; i < 8; i++) p[i] = HeapAlloc(h, HEAP_NO_SERIALIZE, 64);
+    step();
+    for (int i = 0; i < 8; i++) HeapFree(h, HEAP_NO_SERIALIZE, p[i]);
+    frees = done() / 8;
+    printf("with HEAP_NO_SERIALIZE in a private heap: HeapFree %d, with HeapAlloc %d\n", frees, both);
+    CHECK(frees <= NOSER_FREE, "%d", frees);
+    CHECK(both <= NOSER_PAIR, "%d", both);
+    HeapDestroy(h);
 }
 /* HeapAlloc alone, in a heap that only grows: the thread's magazine is always empty */
 static int grows(void *(__cdecl *crt_malloc)(size_t), SIZE_T n)
@@ -251,6 +271,7 @@ int main(int argc, char **argv)
     if (!strcmp(part, "steps")) {
         HANDLE p = HeapCreate(0, 0, 0);
         test_pairs();
+        test_no_serialize();
         test_rare();
         test_cache_goes();
         test_answers(GetProcessHeap());

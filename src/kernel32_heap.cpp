@@ -3501,9 +3501,10 @@ static TT_AI BOOL heap_free_answer(DWORD e)
     tt_set_last_error(e);
     return FALSE;
 }
-/* p is a live block in a slot, but not one for lfh_free_quick: a private heap's, the magazine is full, HeapLock, user values */
-static TT_FAR_FN uintptr_t heap_free_slot(uintptr_t, uintptr_t p)
+/* p is a live block in a slot, but not one for lfh_free_quick: a private heap's, the magazine is full, HeapLock, user values; h as in heap_free_full */
+static TT_FAR_FN uintptr_t heap_free_slot(uintptr_t h, uintptr_t p)
 {
+    if (h && __builtin_expect(heap_noser_needed((HANDLE)h), 0)) return (uintptr_t)heap_noser_call((HANDLE)h, 1, (void *)p, 0, 1);
     if (__builtin_expect(word_set(&g_heap_user_info_count), 0)) heap_user_info_erase((void *)p);
     lfh_slab *s = lfh_slab_of((void *)p);
     xheap *x = s->heap;
@@ -3523,7 +3524,6 @@ static WINAPI TT_NOSP BOOL tt_HeapFree(HANDLE h, DWORD f, void *p)
     if (!(f & 1 /* HEAP_NO_SERIALIZE */)) h = NULL;   /* (it differs only while someone has the lock) */
     if (TT_64 || !h) {   /* (i386 has no register to keep h) */
         if (__builtin_expect((s = lfh_live_slab(p)) != NULL, 1) && __builtin_expect(lfh_free_quick(p, s), 1)) return TRUE;
-        if (h) s = NULL;
     }
     return (BOOL)TT_FAR_PICK(s, heap_free_slot, heap_free_full, h, p);
 }
