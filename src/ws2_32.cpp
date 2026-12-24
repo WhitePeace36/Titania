@@ -1742,6 +1742,11 @@ static bool cap_iov_for_ghost(iovec *iov, size_t &niov, size_t ghost_cap, size_t
 static constexpr size_t SND_BUF_MAX = 64u << 20;
 static bool drain_snd_buf_locked(tt_sock *s, int fd)
 {
+    auto over = [&] {
+        if (!__atomic_load_n(&s->dup_other_proc, __ATOMIC_ACQUIRE)) setsockopt(fd, SOL_SOCKET, SO_LINGER, &s->snd_linger, sizeof s->snd_linger);
+        free(s->snd_buf); s->snd_buf = nullptr; s->snd_len = s->snd_off = 0;
+        __atomic_store_n(&s->snd_buf_len, (size_t)0, __ATOMIC_RELEASE);
+    };
     while (s->snd_off < s->snd_len) {
         size_t rem = s->snd_len - s->snd_off;
         ssize_t k = send(fd, s->snd_buf + s->snd_off, rem, MSG_NOSIGNAL | MSG_DONTWAIT);
@@ -1754,14 +1759,11 @@ static bool drain_snd_buf_locked(tt_sock *s, int fd)
         if (k < 0 && errno == EAGAIN) return false;
         /* Fatal peer error/reset: discard tail buffer and note error */
         if (k < 0) note_stream_rst(s, send_epipe_errno(s, fd, errno));
-        free(s->snd_buf); s->snd_buf = nullptr; s->snd_len = s->snd_off = 0;
-        __atomic_store_n(&s->snd_buf_len, (size_t)0, __ATOMIC_RELEASE);
+        over();
         s->snd_shut_pending = false;
         return true;
     }
-    if (!__atomic_load_n(&s->dup_other_proc, __ATOMIC_ACQUIRE)) setsockopt(fd, SOL_SOCKET, SO_LINGER, &s->snd_linger, sizeof s->snd_linger);
-    free(s->snd_buf); s->snd_buf = nullptr; s->snd_len = s->snd_off = 0;
-    __atomic_store_n(&s->snd_buf_len, (size_t)0, __ATOMIC_RELEASE);
+    over();
     if (s->snd_shut_pending && s->wq.empty()) {
         s->snd_shut_pending = false;
         shutdown(fd, SHUT_WR);

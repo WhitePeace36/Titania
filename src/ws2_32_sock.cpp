@@ -501,12 +501,17 @@ static bool snd_rest_take(int chan, std::vector<snd_rest> &v, int64_t until)
     else if (fd[0] >= 0) close(fd[0]);   /* (still {1, 0}: a reset) */
     return true;
 }
+/* milliseconds from the environment with TITANIA_TEST_HOOKS=1 (tests/test_sockets2_1440.c), else otherwise */
+static int snd_rest_hook(const char *name, int otherwise)
+{
+    const char *h = getenv("TITANIA_TEST_HOOKS"), *t = getenv(name);
+    return h && *h == '1' && t ? atoi(t) : otherwise;
+}
 /* sends the rests in v and those that come over chan (-1: none). There is no limit in all; one that got nowhere for 30 s is given up
  * with a reset, so that the peer does not take a part for the whole */
 static void snd_rest_run(int chan, std::vector<snd_rest> v)
 {
-    const char *h = getenv("TITANIA_TEST_HOOKS"), *t = getenv("TITANIA_TEST_SEND_STALL");
-    const int64_t stall = h && *h == '1' && t ? atoi(t) : 30000;
+    const int64_t stall = snd_rest_hook("TITANIA_TEST_SEND_STALL", 30000);
     std::vector<pollfd> p;
     for (snd_rest &r : v) { r.until = snd_mono_ms() + stall; r.unsent = INT_MAX; }
     while (chan >= 0 || !v.empty()) {
@@ -537,12 +542,13 @@ static void snd_rest_run(int chan, std::vector<snd_rest> v)
         if (p[0].revents && !snd_rest_take(chan, v, now + stall)) { close(chan); chan = -1; }
     }
 }
-[[noreturn]] void tt_send_rest_main() { snd_rest_run(3, {}); _exit(0); }   /* titania --send-rest (process.cpp) */
+[[noreturn]] void tt_send_rest_main() { usleep((useconds_t)snd_rest_hook("TITANIA_TEST_SEND_LATE", 0) * 1000); snd_rest_run(3, {}); _exit(0); }   /* titania --send-rest (process.cpp) */
 /* starts it; the process's end of the channel or -1. It holds nothing else of the process: no descriptor, no directory, no terminal */
 static int snd_rest_helper()
 {
     int c[2]; char self[PATH_MAX]; pid_t pid;
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, c)) return -1;
+    if (const int small = 1; snd_rest_hook("TITANIA_TEST_SEND_LATE", 0)) setsockopt(c[0], SOL_SOCKET, SO_SNDBUF, &small, sizeof small);
     const char *argv[] = { "titania", "--send-rest", nullptr };
     posix_spawn_file_actions_t fa; posix_spawn_file_actions_init(&fa);
     posix_spawn_file_actions_adddup2(&fa, c[1], 3);
@@ -570,14 +576,25 @@ static bool snd_rest_give(const snd_rest &r)
         alignas(cmsghdr) char c[CMSG_SPACE(sizeof fd)] = {};
         msghdr m = {}; m.msg_iov = &io; m.msg_iovlen = 1; m.msg_control = c; m.msg_controllen = sizeof c;
         cmsghdr *h = CMSG_FIRSTHDR(&m); h->cmsg_level = SOL_SOCKET; h->cmsg_type = SCM_RIGHTS; h->cmsg_len = CMSG_LEN(sizeof fd); memcpy(CMSG_DATA(h), fd, sizeof fd);
-        tt::ScopedLock l(lock);
         ok = false;
-        for (int i = 0; i < 2 && !ok; i++) {   /* (once more when somebody ended it) */
-            if (chan < 0 && (chan = snd_rest_helper()) < 0) break;
-            ssize_t k;
-            do k = sendmsg(chan, &m, MSG_NOSIGNAL | MSG_DONTWAIT); while (k < 0 && errno == EINTR);
-            ok = k == (ssize_t)sizeof d;
-            if (!ok) { if (errno != EPIPE && errno != ECONNRESET) break; close(chan); chan = -1; }
+        const int64_t until = snd_mono_ms() + 2000;
+        for (int ended = 0; !ok && ended < 2; ) {   /* (once more when somebody ended it) */
+            pollfd full = { -1, POLLOUT, 0 };
+            {
+                tt::ScopedLock l(lock);
+                if (chan < 0 && (chan = snd_rest_helper()) < 0) break;
+                ssize_t k;
+                do k = sendmsg(chan, &m, MSG_NOSIGNAL | MSG_DONTWAIT); while (k < 0 && errno == EINTR);
+                ok = k == (ssize_t)sizeof d;
+                if (ok) break;
+                if (errno == EPIPE || errno == ECONNRESET) { close(chan); chan = -1; ended++; continue; }
+                if (errno != EAGAIN || (full.fd = fcntl(chan, F_DUPFD_CLOEXEC, 0)) < 0) break;
+            }
+            /* full: the helper still starts (bug: the rest was lost with the process). Waits without the lock, on a descriptor of its own */
+            const int64_t left = until - snd_mono_ms();
+            if (left > 0) poll(&full, 1, (int)left);
+            close(full.fd);
+            if (left <= 0) break;
         }
     }
     if (fd[1] >= 0) close(fd[1]);
@@ -734,7 +751,7 @@ WINAPI int tt_ws2::tt_closesocket(SOCKET h)
     if (!obj) { set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
     if (__builtin_expect(tt_debug >= 2, 0)) TT_TRACE("closesocket(%p fd %d)\n", (void *)h, fd);
     tt_sock *cs = obj->u.file.sock;
-    if (cs && cs->nonblock && __atomic_load_n(&cs->snd_buf_len, __ATOMIC_ACQUIRE)) {   /* it would have to wait: the socket stays (run 24 q1440.rest.*.linger_5s) */
+    if (cs && cs->nonblock && __atomic_load_n(&cs->snd_buf_len, __ATOMIC_ACQUIRE) && __atomic_load_n(&obj->handles, __ATOMIC_ACQUIRE) <= 1) {   /* the last handle would have to wait: the socket stays (run 24 q1440.rest.*.linger_5s) */
         tt::ScopedLock l(cs->m);
         if (cs->snd_buf && cs->snd_linger.l_onoff && cs->snd_linger.l_linger) { set_wsa(WSAEWOULDBLOCK); return SOCKET_ERROR; }
     }

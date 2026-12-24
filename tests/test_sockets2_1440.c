@@ -3,6 +3,7 @@
  *   rest     what a non-blocking send has accepted arrives after closesocket, whatever then ends the process; without closesocket and
  *            with SO_LINGER the connection ends in an error, never in a clean end in the middle (q1440.rest.*)
  *   many     70 sockets with a rest, a thread that waits on the socket meanwhile, SO_LINGER as the program set it, the port is free
+ *   crowd    more rests than the channel to a late helper holds, then the end of the process (TITANIA_TEST_SEND_LATE)
  *   stall    the rest is given up after a time without progress, not after one in all (TITANIA_TEST_SEND_STALL)
  *   answers  gethostbyname of nothing (q1440.host.*), small datagrams (q1440.udp.*), a reset that wakes, select (q1440.select.*)
  *   connect  a connect to a dead address ends after the time of Windows or TCP_MAXRT's (TITANIA_TEST_CONNECT_LIMIT; q1440.dead.connect)
@@ -105,6 +106,26 @@ static void rest(void)
     }
     closesocket(l); CloseHandle(done); free(want);
 }
+/* 24 sockets with a rest, each closed, then the end of the process. The helper starts 300 ms late, its channel holds a few */
+enum { CROWD = 24 };
+static int crowd_child(USHORT port)
+{
+    char *p = pattern();
+    for (int i = 0; i < CROWD; i++) { SOCKET s = connect_to(port); if (!big_send(s, p, PART) || closesocket(s)) return 21; }
+    ExitProcess(7);
+}
+static void crowd(void)
+{
+    char *want = pattern(), self[MAX_PATH], cmd[MAX_PATH + 100]; SOCKET l = listener(), a[CROWD]; int whole = 0, err = -1;
+    STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi = { 0 }; DWORD code = 0;
+    GetModuleFileNameA(NULL, self, sizeof self); snprintf(cmd, sizeof cmd, "\"%s\" crowd-child %u", self, port_of(l));
+    CHECK(CreateProcessA(self, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi), "CreateProcess");
+    for (int i = 0; i < CROWD; i++) a[i] = accept(l, NULL, NULL);
+    CHECK(WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code) && code == 7, "exit code %lu", code);
+    for (int i = 0; i < CROWD; i++) { if (read_all(a[i], want, PART, &err) == PART && !err) whole++; closesocket(a[i]); }
+    CHECK(whole == CROWD, "%d of %d whole", whole, CROWD);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread); closesocket(l); free(want);
+}
 static DWORD WINAPI receiver(void *p) { char b[4]; return (DWORD)recv((SOCKET)p, b, sizeof b, 0); }
 static void many(void)
 {
@@ -118,10 +139,19 @@ static void many(void)
     HANDLE d; CHECK(DuplicateHandle(GetCurrentProcess(), (HANDLE)c, GetCurrentProcess(), &d, 0, FALSE, DUPLICATE_SAME_ACCESS), "DuplicateHandle");
     CHECK(!getsockopt((SOCKET)d, SOL_SOCKET, SO_LINGER, (char *)&g, &n) && g.l_onoff == 1 && g.l_linger == 5, "second handle: linger %d %d", g.l_onoff, g.l_linger);
     CloseHandle(d);
+    CHECK(DuplicateHandle(GetCurrentProcess(), (HANDLE)c, GetCurrentProcess(), &d, 0, FALSE, DUPLICATE_SAME_ACCESS) && !closesocket((SOCKET)d), "closesocket of one of two handles");   /* (nothing to wait for yet) */
+    CHECK(closesocket(c) == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK, "closesocket of the last one");
     BOOL dont = TRUE; CHECK(!setsockopt(c, SOL_SOCKET, SO_DONTLINGER, (char *)&dont, sizeof dont) && !getsockopt(c, SOL_SOCKET, SO_LINGER, (char *)&g, &n) && !g.l_onoff, "SO_DONTLINGER");
     CHECK(!setsockopt(c, SOL_SOCKET, SO_LINGER, (char *)&five, sizeof five) && !shutdown(c, SD_SEND) && read_all(s, want, PART, &err) == PART && !err, "end %d", err);
     CHECK(!getsockopt(c, SOL_SOCKET, SO_LINGER, (char *)&g, &n) && g.l_onoff == 1 && g.l_linger == 5, "afterwards: linger %d %d", g.l_onoff, g.l_linger);
     CHECK(!setsockopt(c, SOL_SOCKET, SO_LINGER, (char *)&off, sizeof off) && !closesocket(c), "closesocket"); closesocket(s);
+    /* the peer resets while a rest is kept */
+    c = connect_to(port_of(l)); s = accept(l, NULL, NULL); struct linger zero = { 1, 0 }; char b; n = sizeof g; g = five; dont = FALSE; int dn = sizeof dont;
+    CHECK(big_send(c, want, PART) && !setsockopt(s, SOL_SOCKET, SO_LINGER, (char *)&zero, sizeof zero) && !closesocket(s), "send");
+    fd_set f; FD_ZERO(&f); FD_SET(c, &f); struct timeval tv = { 3, 0 };
+    CHECK(select(0, &f, NULL, NULL, &tv) == 1 && recv(c, &b, 1, 0) == SOCKET_ERROR && WSAGetLastError() == WSAECONNRESET, "the reset"); Sleep(50);
+    CHECK(!getsockopt(c, SOL_SOCKET, SO_LINGER, (char *)&g, &n) && !g.l_onoff && !g.l_linger, "after a reset: linger %d %d", g.l_onoff, g.l_linger);
+    CHECK(!getsockopt(c, SOL_SOCKET, SO_DONTLINGER, (char *)&dont, &dn) && dont == 1, "after a reset: SO_DONTLINGER %d", dont); closesocket(c);
     /* a thread waits in recv on the socket that is closed */
     c = connect_to(port_of(l)); s = accept(l, NULL, NULL);
     HANDLE t = CreateThread(NULL, 0, receiver, (void *)c, 0, NULL); Sleep(50);
@@ -323,7 +353,7 @@ static void late_peer(void)
     CHECK(!WSAIoctl(c, SIO_GET_EXTENSION_FUNCTION_POINTER, &g, sizeof g, &ex, sizeof ex, &k, NULL, NULL), "ConnectEx"); ov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
     CHECK((ex(c, (struct sockaddr *)&a, sizeof a, NULL, 0, NULL, &ov) || WSAGetLastError() == WSA_IO_PENDING) && WSAGetOverlappedResult(c, &ov, &k, TRUE, &fl) && !setsockopt(c, SOL_SOCKET, 0x7010, NULL, 0), "ConnectEx");
     p = accept(l, NULL, NULL);
-    CHECK(big_send(c, want, PART), "send"); Sleep(2000);
+    CHECK(big_send(c, want, PART), "send"); connect_time(2, 3);   /* (2 s) */
     CHECK(!shutdown(c, SD_SEND) && read_all(p, want, PART, &err) == PART && !err, "a peer that reads late: end %d", err);
     closesocket(c); closesocket(p); closesocket(l); CloseHandle(ov.hEvent); free(want);
 }
@@ -333,12 +363,14 @@ int main(int argc, char **argv)
     WSADATA wd; WSAStartup(MAKEWORD(2, 2), &wd);
     const char *a = argc > 1 ? argv[1] : "";
     if (!strcmp(a, "child")) return child(ends + atoi(argv[2]), (USHORT)atoi(argv[3]), (HANDLE)(UINT_PTR)strtoul(argv[4], NULL, 10));
+    if (!strcmp(a, "crowd-child")) return crowd_child((USHORT)atoi(argv[2]));
     if (!strcmp(a, "rest")) rest();
+    else if (!strcmp(a, "crowd")) crowd();
     else if (!strcmp(a, "many")) many();
     else if (!strcmp(a, "stall")) stall();
     else if (!strcmp(a, "answers")) { names(); small_datagrams(); reset_wakes(); select_time(); }
     else if (!strcmp(a, "connect")) connect_time(0, 2);
-    else if (!strcmp(a, "late")) { connect_time(2, 3); late_peer(); }
+    else if (!strcmp(a, "late")) late_peer();
     else if (!strcmp(a, "df")) df(htons((USHORT)atoi(argv[2])));
     else { printf("which?\n"); return 2; }
     if (!g_fail) printf("TEST_SOCKETS2_1440 OK\n");
