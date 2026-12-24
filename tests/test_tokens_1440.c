@@ -239,8 +239,8 @@ static void kept(void)
 }
 
 /* ---- create. No token holds SeCreateTokenPrivilege: C0000061, before groups, privileges and policy are looked at. In a 32-bit
- * program WOW64 reads TOKEN_GROUPS first */
-static void create(void)
+ * program WOW64 reads TOKEN_GROUPS first. A service (session 0) is not recorded and gets its token as before (bugs.tsv TOKR-Q1) */
+static void create(BOOL service)
 {
     struct { P sid; ULONG attrs; } user = { everyone, 0 };
     P owner = everyone, dacl = NULL;
@@ -248,16 +248,33 @@ static void create(void)
     LUID auth = { 0x3e7, 0 };
     LARGE_INTEGER never = { .QuadPart = 0x7fffffffffffffffLL };
     TOKEN_SOURCE src = { "tok1440", { 0, 0 } };
-    const LONG no = (LONG)0xC0000061;
+    const LONG no = (LONG)0xC0000061, av = (LONG)0xC0000005;
+    DWORD session = 1;
+    CHECK(ProcessIdToSessionId(GetCurrentProcessId(), &session) && !session == service, "session %lu", session);
     LONG (WINAPI *nt)(HANDLE *, DWORD, P, int, P, P, P, P, P, P, P, P, P) = (void *)GetProcAddress(GetModuleHandleA("ntdll"), "NtCreateToken");
     LONG (WINAPI *ex)(HANDLE *, DWORD, P, int, P, P, P, P, P, P, P, P, P, P, P, P, P) = (void *)GetProcAddress(GetModuleHandleA("ntdll"), "NtCreateTokenEx");
     HANDLE h = NULL;
     LONG st;
-    CHECK((st = nt(&h, TOKEN_ALL_ACCESS, NULL, TokenPrimary, &auth, &never, &user, none, none, &owner, &owner, &dacl, &src)) == no && !h, "NtCreateToken: %lx", st);
-    CHECK((st = nt(&h, TOKEN_ALL_ACCESS, NULL, TokenPrimary, NULL, NULL, &user, NULL, g_na, NULL, &owner, NULL, NULL)) == no, "NtCreateToken, unreadable privileges: %lx", st);
-    CHECK((st = nt(&h, TOKEN_ALL_ACCESS, NULL, TokenPrimary, NULL, NULL, &user, (P)0x1000, NULL, NULL, &owner, NULL, NULL)) == (sizeof(P) == 8 ? no : (LONG)0xC0000005), "NtCreateToken, unreadable groups: %lx", st);
-    CHECK((st = ex(&h, TOKEN_ALL_ACCESS, NULL, TokenPrimary, &auth, &never, &user, NULL, NULL, NULL, NULL, NULL, &policy, NULL, &owner, NULL, &src)) == no, "NtCreateTokenEx, bad policy: %lx", st);
-    CHECK((st = ex(&h, TOKEN_ALL_ACCESS, NULL, TokenPrimary, &auth, &never, &user, NULL, NULL, NULL, NULL, NULL, g_na, NULL, &owner, NULL, &src)) == no, "NtCreateTokenEx, unreadable policy: %lx", st);
+    CHECK((st = nt(&h, TOKEN_ALL_ACCESS, NULL, TokenPrimary, &auth, &never, &user, none, none, &owner, &owner, &dacl, &src)) == (service ? 0 : no) && !h == !service, "NtCreateToken: %lx", st);
+    if (h) CloseHandle(h);
+    CHECK((st = nt(&h, TOKEN_ALL_ACCESS, NULL, TokenPrimary, NULL, NULL, &user, NULL, g_na, NULL, &owner, NULL, NULL)) == (service ? av : no), "NtCreateToken, unreadable privileges: %lx", st);
+    CHECK((st = nt(&h, TOKEN_ALL_ACCESS, NULL, TokenPrimary, NULL, NULL, &user, (P)0x1000, NULL, NULL, &owner, NULL, NULL)) == (sizeof(P) == 8 && !service ? no : av), "NtCreateToken, unreadable groups: %lx", st);
+    CHECK((st = ex(&h, TOKEN_ALL_ACCESS, NULL, TokenPrimary, &auth, &never, &user, NULL, NULL, NULL, NULL, NULL, &policy, NULL, &owner, NULL, &src)) == (service ? (LONG)0xC000000D : no), "NtCreateTokenEx, bad policy: %lx", st);
+    CHECK((st = ex(&h, TOKEN_ALL_ACCESS, NULL, TokenPrimary, &auth, &never, &user, NULL, NULL, NULL, NULL, NULL, g_na, NULL, &owner, NULL, &src)) == (service ? av : no), "NtCreateTokenEx, unreadable policy: %lx", st);
+}
+static void as_service(void)
+{
+    STARTUPINFOW si = { sizeof si };
+    PROCESS_INFORMATION pi;
+    WCHAR cmd[MAX_PATH + 12] = L"\"";
+    DWORD c = 99;
+    GetModuleFileNameW(NULL, cmd + 1, MAX_PATH);
+    wcscat(cmd, L"\" service");
+    SetEnvironmentVariableW(L"TITANIA_SERVICE", L"tokens1440");   /* what the service manager tells a service's process */
+    CHECK(CreateProcessW(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi), "CreateProcessW %lu", GetLastError());
+    SetEnvironmentVariableW(L"TITANIA_SERVICE", NULL);
+    CHECK(!WaitForSingleObject(pi.hProcess, 10000) && GetExitCodeProcess(pi.hProcess, &c) && !c, "the service: %lu", c);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
 }
 
 /* ---- ace, sd */
@@ -427,7 +444,8 @@ int main(int argc, char **argv)
     pages();
     if (!strcmp(w, "write")) { answers(FALSE); kept(); unrecorded(); }
     else if (!strcmp(w, "delete")) { answers(TRUE); links(); }
-    else if (!strcmp(w, "create")) create();
+    else if (!strcmp(w, "create")) { create(FALSE); as_service(); }
+    else if (!strcmp(w, "service")) create(TRUE);
     else if (!strcmp(w, "ace")) ace();
     else if (!strcmp(w, "sd")) { conditional(); relative(); }
     else if (!strcmp(w, "catalog")) catalog();

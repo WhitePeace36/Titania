@@ -2002,7 +2002,8 @@ static WINAPI NTSTATUS_S tt_NtCreateToken(HANDLE *out, DWORD access, const obj_a
     if (expire && !tt_probe_read_range(expire, sizeof *expire, &pst)) return (NTSTATUS_S)pst;
     if (owner && !tt_probe_read_range(owner, sizeof(void *), &pst)) return (NTSTATUS_S)pst;
     if (source && !tt_probe_read_range(source, 16, &pst)) return (NTSTATUS_S)pst;
-#if !TT_64   /* WOW64 converts TOKEN_GROUPS before the system call */
+    /* no program holds SeCreateTokenPrivilege; WOW64 converts TOKEN_GROUPS before the system call. Open question: a service */
+    if (TT_64 && !tt_session0) return ST_PRIVILEGE_NOT_HELD_;
     if (groups) {
         if (!tt_probe_read_range(groups, sizeof(DWORD), &pst)) return (NTSTATUS_S)pst;
         DWORD gcnt = 0;
@@ -2016,8 +2017,70 @@ static WINAPI NTSTATUS_S tt_NtCreateToken(HANDLE *out, DWORD access, const obj_a
             return (NTSTATUS_S)0xC0000005;
         if (gcnt && !tt_probe_read_range(groups, gbytes, &pst)) return (NTSTATUS_S)pst;   /* a guard page keeps its status */
     }
-#endif
-    return ST_PRIVILEGE_NOT_HELD_;   /* SeCreateTokenPrivilege: no token here holds it, nor does an administrator's on Windows */
+    if (!tt_session0) return ST_PRIVILEGE_NOT_HELD_;
+    if (privs) {
+        if (!tt_probe_read_range(privs, sizeof(DWORD), &pst)) return (NTSTATUS_S)pst;
+        DWORD pcnt = 0;
+        tt_read_once(pcnt, privs);
+        size_t pbytes = 0;
+        if (pcnt && (!tt::checked_mul((size_t)pcnt, 12u, &pbytes) ||
+                     !tt::checked_add((size_t)4u, pbytes, &pbytes)))
+            return (NTSTATUS_S)0xC0000005;
+        if (pcnt && !tt_probe_read_range(privs, pbytes, &pst)) return (NTSTATUS_S)pst;
+    }
+
+    obj_attrs_ oa_copy = {};
+    int level = 2; /* SecurityImpersonation */
+    if (oa) {
+        if (!tt_probe_read_range(oa, sizeof oa_copy, &pst)) return (NTSTATUS_S)pst;
+        tt_read_once(oa_copy, oa);
+        if (oa_copy.sd && !probe_sd_read((const SD_ *)oa_copy.sd, &pst)) return (NTSTATUS_S)pst;
+        if (oa_copy.qos) {
+            if (!tt_probe_read_range(oa_copy.qos, 12, &pst)) return (NTSTATUS_S)pst;
+            DWORD qos[3];
+            memcpy(qos, oa_copy.qos, sizeof qos);
+            level = (int)qos[1];
+            if (level < 0 || level > 3) return (NTSTATUS_S)0xC00000A5;
+        }
+    }
+    const void *user_sid_p = nullptr;
+    tt_read_once(user_sid_p, user);
+    if (!user_sid_p) return (NTSTATUS_S)0xC0000078;
+    if (!probe_sid_read(user_sid_p, &pst)) return (NTSTATUS_S)pst;
+    if (!sid_valid(user_sid_p)) return (NTSTATUS_S)0xC0000078;
+    const void *pg_sid_p = nullptr;
+    tt_read_once(pg_sid_p, primary_group);
+    if (!pg_sid_p) return (NTSTATUS_S)0xC0000078;
+    sid_buf pg_sid;
+    if (!sid_copy(pg_sid, pg_sid_p, &pst)) return pst ? (NTSTATUS_S)pst : (NTSTATUS_S)0xC0000078;
+    if (oa && !tt_oa_header_ok(oa_copy.Length, oa_copy.attrs)) return (NTSTATUS_S)0xC000000D;   /* ObCreateObject, as NtDuplicateToken */
+    tt_sa_copy own;
+    if (NTSTATUS_S st = tok_check_oa_sd(own, oa_copy.sd)) return st;
+
+    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !priv_enabled(8 /* SeSecurityPrivilege */))
+        return (NTSTATUS_S)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
+    token *n = token_copy(process_token(), token_type == 1 ? KIND_PRIMARY : imp_kind(level));
+    if (!n) return (NTSTATUS_S)0xC000009A;
+    n->group = pg_sid;
+    if (default_dacl) {
+        if (!tt_probe_read_range(default_dacl, sizeof(void *), &pst)) { token_unref(n); return (NTSTATUS_S)pst; }
+        const ACL_ *acl = nullptr;
+        tt_read_once(acl, default_dacl);
+        if (acl) {
+            auto *nd = new (std::nothrow) std::vector<BYTE>;
+            if (!nd) { token_unref(n); return (NTSTATUS_S)0xC000009A; }
+            if (!acl_copy(*nd, acl, &pst)) { delete nd; token_unref(n); return pst ? (NTSTATUS_S)pst : (NTSTATUS_S)0xC0000077; }
+            delete n->dacl;
+            n->dacl = nd;
+        }
+    }
+    HANDLE h = token_handle(n, access ? access : 0xF01FF);
+    token_unref(n);
+    if (!h) return (NTSTATUS_S)0xC000009A;
+    if (oa && oa_copy.sd) tok_apply_oa_sd(h, oa_copy.sd);
+    if (oa && (oa_copy.attrs & 2 /* OBJ_INHERIT */)) tt_handle_set_flags(h, 1, 1);
+    memcpy(out, &h, sizeof h);
+    return 0;
 }
 
 NTSTATUS_S tt_sec::nt_create_token_impl(HANDLE *out, DWORD access, const void *oa, int token_type,
