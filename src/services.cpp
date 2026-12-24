@@ -53,6 +53,7 @@
 #include "util/fnv1a.h"
 #include "util/driver_diag.h"
 #include "util/known_wait.h"
+extern __thread bool tt_spawn_no_job;   /* spawn.cpp */
 
 #define ERROR_INSUFFICIENT_BUFFER_ 122
 #define ERROR_INVALID_NAME_ 123
@@ -2254,10 +2255,12 @@ struct failure_watch {
             si.flags = 0x100;   /* STARTF_USESTDHANDLES, none */
             struct { HANDLE p, t; DWORD pid, tid; } pi = {};
             typedef BOOL (WINAPI *cp_t)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *);
+            tt_spawn_no_job = true;
             tt_spawn_elevate = true;   /* as the service itself: LocalSystem's token on Windows */
             BOOL ok = k32<cp_t>("CreateProcessW")(nullptr, line.data(), nullptr, nullptr, FALSE, 0x08000000 /* CREATE_NO_WINDOW */, nullptr,
                                                   (const WCHAR *)u"C:\\windows\\system32", &si, &pi);
             tt_spawn_elevate = false;
+            tt_spawn_no_job = false;
             if (!ok) tt_log("service %s: its failure command cannot run (error %u): %s\n", j->name.c_str(), tt_get_last_error(), j->command.c_str());
             else {
                 status c; c.pid = pi.pid; c.start = tt_proc_start((pid_t)pi.pid); c.has_start = true;
@@ -2573,10 +2576,12 @@ static BOOL start_service(HANDLE h, const std::vector<std::string> &args)
                          * pipe the caller reads `sc start` through would never see EOF while the service runs) */
     struct { HANDLE p, t; DWORD pid, tid; } pi = {};
     typedef BOOL (WINAPI *cp_t)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *);
+    tt_spawn_no_job = true;
     tt_spawn_elevate = true;   /* a service runs with the service's token (LocalSystem's on Windows), whoever may start it */
     BOOL ok = k32<cp_t>("CreateProcessW")(nullptr, cmdline.data(), nullptr, nullptr, FALSE, 0x400 /* CREATE_UNICODE_ENVIRONMENT */ | 0x08000000 /* CREATE_NO_WINDOW */ | 4 /* CREATE_SUSPENDED */,
                                           block.data(), (const WCHAR *)u"C:\\windows\\system32", &si, &pi);
     tt_spawn_elevate = false;
+    tt_spawn_no_job = false;
     st.connected = 0;
     if (!ok) {
         DWORD err = tt_get_last_error();

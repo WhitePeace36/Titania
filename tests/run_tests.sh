@@ -4631,6 +4631,8 @@ run "test_jobs_1440 update (the runtime file is replaced while a program runs: i
     case $e in *deleted*) exit 1;; *titania-upd-*) echo "JOBS update CHECKED";; esac'
 run "test_jobs_1440 ends (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: the holder of the last handle ends by ExitProcess, TerminateProcess, a crash, ended by another: its helper and the child of that end too)" "JOBS ends OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_jobs_1440.exe ends
 run "test_jobs_1440 stays (... and nobody else: no flag, the flag taken back, a child that broke away, a duplicated handle or the opened name elsewhere, whose CloseHandle then ends them)" "JOBS stays OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_jobs_1440.exe stays
+run "test_jobs_1440 late (KILL_ON_JOB_CLOSE set just before the end of the one that set it, members that hear of it late)" "JOBS late OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_HB_ACCEPT_DELAY=40 ../titania test_jobs_1440.exe late
+run "test_jobs_1440 others (... nor what a system process starts on Windows: the service, COM server and WMI program a member asked for are in no job of it and live on)" "JOBS others OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TT_TEST_COM_LAUNCH_MS=300 ../titania test_jobs_1440.exe others
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

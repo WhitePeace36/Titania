@@ -1799,14 +1799,16 @@ DWORD tt_hbroker_job(pid_t holder, uint32_t id, pid_t child, uint32_t flags, uin
     *out = r.handle;
     return 0;
 }
-/* the lifeline of a job for its member pid (spawn.cpp job_lifelines), which keeps it open. No answer is waited for: from
- * now on it lies in a queue of the member, which counts as open there, also when the member is stopped */
+/* the life pipe's end of a job for the process pid (spawn.cpp job_lifelines_locked, job_keep_members), which keeps it open. It
+ * closes the connection once it has it; waited for, as it takes nothing from a sender that has ended (bug: the one that set
+ * the flag ended at once, and the members lived on). One that is stopped has it in its queue, where it counts as open too */
 bool tt_hbroker_job_lifeline(pid_t pid, int fd)
 {
     int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     if (s < 0) return false;
     hb_msg m = {}; m.op = HB_JOB; m.flags = JOB_LIFELINE;
     const bool ok = connect_thread_op(s, pid, false, 1) && send_msg(s, m, fd);
+    if (ok) wait_readable(s, pid, tt_proc_start(pid));
     close(s);
     return ok;
 }

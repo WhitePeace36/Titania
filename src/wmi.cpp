@@ -48,6 +48,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+extern __thread bool tt_spawn_no_job;   /* spawn.cpp */
 
 using namespace ttwmi;
 
@@ -5248,8 +5249,10 @@ public:
                 std::vector<WCHAR> cmd_buf(cmd.size() + 1);
                 for (size_t i = 0; i < cmd.size(); i++) cmd_buf[i] = (WCHAR)cmd[i];
                 cmd_buf[cmd.size()] = 0;
+                tt_spawn_no_job = true;   /* WMI's provider host starts it on Windows */
                 BOOL ok = cp ? cp(nullptr, cmd_buf.data(), nullptr, nullptr, FALSE, 0, nullptr,
                                   has_dir ? (const WCHAR *)dir.c_str() : nullptr, &si, &pi) : FALSE;
+                tt_spawn_no_job = false;
                 if (ok) {
                     if (close_h) {
                         if (pi.hThread) close_h(pi.hThread);

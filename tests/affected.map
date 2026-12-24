@@ -10343,8 +10343,11 @@ src/loader_internal.h            ^test_loader_speed_1440\b
 src/ntdll_ldr.cpp                ^test_loader_speed_1440 last\b
 tests/test_loader_speed_1440.c   ^test_loader_speed_1440\b
 src/spawn.cpp                  ^test_jobs_1440\b
-src/proclist.cpp               ^test_jobs_1440 (codes|top|named)\b
-src/hbroker.cpp                ^test_jobs_1440 (ends|stays)\b
+src/proclist.cpp               ^test_jobs_1440 (codes|top)\b
+src/hbroker.cpp                ^test_jobs_1440 (ends|stays|late)\b
 src/util/exit_code.h           ^test_jobs_1440 (codes|top)\b
 src/util/runtime_exe.h         ^test_jobs_1440 update\b
 src/uri_handler.cpp            ^test_jobs_1440 update\b
+src/services.cpp               ^test_jobs_1440 others\b
+src/orpc.cpp                   ^test_jobs_1440 others\b
+src/wmi.cpp                    ^test_jobs_1440 others\b

@@ -361,6 +361,8 @@ void tt_sock_mark_shared(tt_object *o);      /* ws2_32_sock.cpp */
 DWORD tt_hbroker_job(pid_t holder, uint32_t id, pid_t child, uint32_t flags, uint32_t *out, int *life = nullptr);   /* hbroker.cpp */
 static bool job_export_state(const void *data, uint64_t *a, uint64_t *b, int *fd_out);
 static tt_object *job_import_state(uint64_t a, uint64_t b, int fd, int life);
+/* set around a CreateProcess that a system process does on Windows (a service, a COM server, WMI, BITS): in none of our jobs */
+__thread bool tt_spawn_no_job;
 static constexpr uint32_t JOB_EXPORT_FD = 0x80000000u, JOB_EXPORT_LIFE = 0x40000000u;   /* with 'J': the descriptor is the state; the state and the life pipe */
 extern bool tt_object_sd_export(tt_object *o, std::string *out);
 extern bool tt_object_sd_export(tt_object *o, std::string *out, size_t room);
@@ -3793,7 +3795,10 @@ struct job { std::vector<tt_object *> procs; std::vector<pid_t> member_pids; boo
               * it ends. lines: ours of these read ends, to switch them off when the flag goes (one per member) */
              int life = -1;
              struct line { const tt_object *o; int fd; };
-             std::vector<line> lines; };
+             std::vector<line> lines;
+             bool opened = false, kept = false;   /* by name, another process made it; see job_keep_members */
+};
+enum { JOB_IN, JOB_OUT, JOB_DENIED, JOB_QUOTA };   /* tt_job_serve's answers */
 constexpr uint32_t JOB_SERVE_IS_MEMBER = 0x80000002u, JOB_SERVE_KILL_ON_CLOSE = 0x80000004u;   /* (0x80000003: hbroker.cpp JOB_LIFELINE) */
 struct job_wire_state {
     uint32_t magic, limit_flags, active_process_limit, ui, end_of_job_action;
@@ -3905,6 +3910,15 @@ static void job_lines_send(const std::vector<job_send> &lines)   /* (no lock: a 
 static void job_line_drop_locked(job *j, const tt_object *o)
 {
     for (job::line &l : j->lines) if (l.o == o) { close(l.fd); l = j->lines.back(); j->lines.pop_back(); return; }
+}
+/* (job_lock) KILL_ON_JOB_CLOSE, which was set, is taken back: may a member have its lifeline from another holder? */
+static bool job_shared_locked(const job *j) { return j->opened || j->hold_fd >= 0 || (j->shm_fd >= 0 && job_ofd_held(j->shm_fd, 0)); }
+/* Nobody here can switch off all lifelines: every process of the prefix, so each member too, keeps the pipe open for as long as
+ * it lives. shortcut: these members are not ended when the flag is set again; until members are one shared list (MULTI-4) */
+static void job_keep_members(const job *j)
+{
+    extern bool tt_hbroker_job_lifeline(pid_t pid, int fd);
+    if (j->life >= 0) for (const tt_procinfo &p : tt_proclist()) tt_hbroker_job_lifeline((pid_t)p.pid, j->life);
 }
 /* false: other processes would not see the new holder */
 static bool job_export_state(const void *data, uint64_t *a, uint64_t *b, int *fd_out)
@@ -4401,7 +4415,7 @@ NTSTATUS job_create(HANDLE *out, const char *name, const void *sa, bool inherit,
         free(cn);
         return J_NO_MEMORY;
     }
-    j->shm_fd = sfd; j->shm = shm; j->life = life;
+    j->shm_fd = sfd; j->shm = shm; j->life = life; j->opened = cross_existed;
     o->u.custom.kind = 'J'; o->u.custom.data = j; o->u.custom.destroy = job_destroy;
     {
         tt::ScopedLock l(job_lock);
@@ -4452,7 +4466,7 @@ NTSTATUS job_open(HANDLE *out, const char *name, bool inherit, DWORD access)
             free(cn);
             return J_NO_MEMORY;
         }
-        nj->shm_fd = sfd; nj->shm = shm; nj->life = life;
+        nj->shm_fd = sfd; nj->shm = shm; nj->life = life; nj->opened = true;
         no->u.custom.kind = 'J'; no->u.custom.data = nj; no->u.custom.destroy = job_destroy;
         {
             tt::ScopedLock l(job_lock);
@@ -4799,6 +4813,7 @@ NTSTATUS job_set(HANDLE jh, ULONG cls, const void *info, ULONG len)
         /* PRESERVE_JOB_TIME itself is not kept, the job-time limit it preserves is (Win11 26100: 0x50 reads back 0x10) */
         bool preserve_jt = (f & 0x40u) != 0;
         if (preserve_jt) f = (f & ~0x40u) | (j->limit_flags & 0x4u);
+        const bool was = j->limit_flags & 0x2000u;
         /* the basic class sets the basic flags only: the extended ones stay (Win11: 0x1100 kept by a basic 0x28) */
         j->limit_flags = cls == 2 ? (j->limit_flags & ~JOB_BASIC_FLAGS) | f : f;
         j->proc_time = (f & 0x2u /* JOB_OBJECT_LIMIT_PROCESS_TIME */) ? pt : 0;
@@ -4812,10 +4827,15 @@ NTSTATUS job_set(HANDLE jh, ULONG cls, const void *info, ULONG len)
         if (f & 0x200u /* JOB_OBJECT_LIMIT_JOB_MEMORY */) j->job_mem = jm & ~(ULONG_PTR)0xFFF;
         std::vector<job_send> lines;
         job_lifelines_locked(j, lines, true);
+        const bool on = f & 0x2000u;
+        bool keep = cls == 9 && !on && (j->opened || (was && job_shared_locked(j)));
         l.unlock();
         job_lines_send(lines);
-        /* the members' lifelines are its creator's (bug: a flag taken back here, and they were ended all the same) */
-        if (uint32_t out; j->owner) tt_hbroker_job(j->owner, j->owner_id, (pid_t)(f & 0x2000u), JOB_SERVE_KILL_ON_CLOSE, &out);
+        /* most members' lifelines are its creator's (bug: a flag taken back here, and they were ended all the same) */
+        if (uint32_t out; cls == 9 && j->owner)
+            keep = (tt_hbroker_job(j->owner, j->owner_id, (pid_t)(f & 0x2000u), JOB_SERVE_KILL_ON_CLOSE, &out) || out != JOB_IN) && !on;
+        if (keep && !__atomic_exchange_n(&j->kept, true, __ATOMIC_ACQ_REL)) job_keep_members(j);
+        if (cls == 9 && on) __atomic_store_n(&j->kept, false, __ATOMIC_RELEASE);
         return J_SUCCESS;
     }
     case 4: {   /* JobObjectBasicUIRestrictions: { UIRestrictionsClass } */
@@ -5136,7 +5156,6 @@ static TT_TRACE_NI WINAPI HANDLE tt_OpenJobObjectW(DWORD access, BOOL inherit, c
 static TT_TRACE_NI WINAPI HANDLE tt_OpenJobObjectA(DWORD access, BOOL inherit, const char *name)
 { tt::A16 n(name); HANDLE h = open_job(access, inherit, n); TRACE_JOB("OpenJobObjectA", n, access, h, false); return h; }
 static DWORD spawn_job_error(NTSTATUS st) { return job_error(st); }
-enum { JOB_IN, JOB_OUT, JOB_DENIED, JOB_QUOTA };   /* tt_job_serve's answers */
 static bool job_live_member_locked(const job *j, pid_t pid)
 {
     if (pid == getpid()) return j->has_self;
@@ -5148,13 +5167,14 @@ static bool job_live_member_locked(const job *j, pid_t pid)
  * Asked before a job's rules (bug: our job's process limit and its denial to break away refused such a child) */
 static size_t own_jobs_locked(DWORD parent)   /* how many of self_jobs, from the outermost, a child gets */
 {
-    size_t n = self_jobs.size();
+    size_t n = tt_spawn_no_job ? 0 : self_jobs.size();
     while (parent && n && !job_live_member_locked(self_jobs[n - 1], (pid_t)parent)) n--;
     return n;
 }
 static bool held_job_applies(const tt_spawn_shared *sh, uint32_t i, DWORD parent)
 {
     uint32_t out = JOB_OUT;
+    if (tt_spawn_no_job) return false;
     return !parent || (!tt_hbroker_job((pid_t)sh->job_owner[i], sh->job_id[i], (pid_t)parent, JOB_SERVE_IS_MEMBER, &out) && out == JOB_IN);
 }
 static NTSTATUS spawn_validate_jobs(const std::vector<HANDLE> &job_list, bool breakaway, DWORD parent)
@@ -5173,7 +5193,7 @@ static NTSTATUS spawn_validate_jobs(const std::vector<HANDLE> &job_list, bool br
         const tt_spawn_shared *sh = tt_spawn_info;
         uint32_t n = sh ? __atomic_load_n(&sh->job_n, __ATOMIC_ACQUIRE) : 0;
         if (n > 4) n = 4;
-        while (parent && !local && n && !held_job_applies(sh, n - 1, parent)) n--;
+        while (!local && n && !held_job_applies(sh, n - 1, parent)) n--;
         uint32_t out = JOB_OUT;
         if (!local && n && !tt_hbroker_job((pid_t)sh->job_owner[n - 1], sh->job_id[n - 1], 0, 1 | 2 | 4 | 8, &out) && out == JOB_DENIED)
             return J_ACCESS_DENIED;
@@ -5273,7 +5293,7 @@ static tt_object *member_object(pid_t pid)
 /* HB_JOB (the broker's native thread): `sender`, a running member of our job `id`, created `child`. flags 1: it asks to break
  * away, 2: no job inside this one took the child, 4: this is its innermost job, 8: only the breakaway answer, before the
  * child exists (no child, no limit check); JOB_SERVE_IS_MEMBER: only whether `child` is in the job;
- * JOB_SERVE_KILL_ON_CLOSE: a holder set or cleared that limit. *out: JOB_IN (it is in the job now),
+ * JOB_SERVE_KILL_ON_CLOSE: a holder set or cleared that limit (JOB_IN: that is all). *out: JOB_IN (it is in the job now),
  * JOB_OUT (it broke away, BREAKAWAY_OK / SILENT_BREAKAWAY_OK, or no such job or member: a job that ended keeps no one),
  * JOB_DENIED (CREATE_BREAKAWAY_FROM_JOB, no breakaway allowed), JOB_QUOTA (the active process limit,
  * JOB_OBJECT_MSG_ACTIVE_PROCESS_LIMIT posted), as Windows decides at the child's creation. Always 0 (the answer is *out).
@@ -5297,6 +5317,7 @@ DWORD tt_job_serve(uint32_t id, uint32_t flags, pid_t child, pid_t sender, uint3
         tt::ScopedLock l(job_lock);
         job *j = job_find_locked(id);
         if (!j || j->owner) return 0;
+        if (child || !((j->limit_flags & 0x2000u) || j->opened)) *out = JOB_IN;   /* else: the sender keeps the members (job_keep_members) */
         j->limit_flags = (j->limit_flags & ~0x2000u) | ((DWORD)child & 0x2000u);
         job_lifelines_locked(j, lines, true);
         l.unlock();
