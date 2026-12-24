@@ -16,14 +16,17 @@ for line in subprocess.run(["nm", sys.argv[1]], capture_output=True, text=True).
     if len(part) == 3 and (part[2].startswith("tt_trap_") or part[2] in ("_Z11tt_sig_waitiP9siginfo_tPv", "_ZL17stackdump_handleriP9siginfo_tPv")):
         names[part[2]] = int(part[0], 16)
 code = subprocess.run(["objdump", "-d", "--start-address=%d" % names["tt_trap_entry"], "--stop-address=%d" % (names["tt_trap_go_end"] + 1), sys.argv[1]], capture_output=True, text=True).stdout
-places = [int(l.split(":")[0], 16) for l in code.splitlines() if l.startswith(" ") and l.count("\t") >= 2]
-xrstor = next(int(l.split(":")[0], 16) for l in code.splitlines() if "\txrstor" in l)
+clines = [l for l in code.splitlines() if l.startswith(" ") and l.count("\t") >= 2]
+places = [int(l.split(":")[0], 16) for l in clines]
+xrstor = next(int(l.split(":")[0], 16) for l in clines if "\txrstor" in l)
+clear_i = next(i for i, l in enumerate(clines) if "$0x0,0x38(%rsi)" in l)
+after_clear = int(clines[clear_i + 1].split(":")[0], 16)
 wcode = [l for l in subprocess.run(["objdump", "-d", "--disassemble=_Z11tt_sig_waitiP9siginfo_tPv", sys.argv[1]], capture_output=True, text=True).stdout.splitlines() if l.startswith(" ") and l.count("\t") >= 2]
 wait_masks = {int(wcode[i].split(":")[0], 16): int(wcode[i + 1].split(":")[0], 16) for i, l in enumerate(wcode) if "syscall@plt" in l and any("fault_mask" in wcode[k] for k in range(max(0, i - 8), i))}
 dump_fn = names["_ZL17stackdump_handleriP9siginfo_tPv"]
 assert names["tt_trap_go_sp"] in places and places[-1] == names["tt_trap_go_end"] and len(places) > 30 and wait_masks
-# Two-signal cases: S1 (SIG_SUSPEND) interrupts tt_trap_go (entry + xrstor64), then S2 (SIG_STACKDUMP) arrives in tt_sig_wait right before rt_sigprocmask
-two_places = [names["tt_trap_go"], xrstor]
+# Two-signal cases: S1 (SIG_SUSPEND) interrupts tt_trap_entry, tt_trap_go entry, xrstor64, and right after movq $0,56(%rsi); S2 (SIG_STACKDUMP) arrives in tt_sig_wait before rt_sigprocmask
+two_places = [names["tt_trap_entry"], names["tt_trap_go"], xrstor, after_clear]
 
 pid = os.fork()
 if pid == 0:

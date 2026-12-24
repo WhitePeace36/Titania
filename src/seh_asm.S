@@ -1058,11 +1058,11 @@ tt_trap_go:
     movq 136(%rdi), %rdx
     movq 144(%rdi), %rax
     movq 152(%rdi), %rcx
-    movq $0, 56(%rsi)
-    movq 112(%rdi), %rsi
     movq %rdi, %rsp
 tt_trap_go_sp:
     movq 104(%rsp), %rdi
+    movq $0, 56(%rsi)
+    movq 112(%rsp), %rsi
     movq 160(%rsp), %rsp
 tt_trap_go_end:
     jmpq *%fs:tt_trap_target@tpoff

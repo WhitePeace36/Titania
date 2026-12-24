@@ -4778,13 +4778,16 @@ static uint64_t fault_mask;   /* the signals that wait while a fault is handled 
     const uintptr_t pc = (uintptr_t)g[REG_RIP], sp = (uintptr_t)g[REG_RSP];
     tt_sig_top *const top = tt_sig_top_of(ucv);
     ucontext_t *trap = nullptr;
-    bool in_go = false;
-    if (pc >= (uintptr_t)tt_trap_entry && pc < (uintptr_t)tt_trap_noted) trap = (ucontext_t *)g[REG_RDX];
-    else if (pc >= (uintptr_t)tt_trap_go && pc < (uintptr_t)tt_trap_go_end) {   /* half out: by rt_sigreturn after all */
+    bool clear_trap = false;
+    if (pc >= (uintptr_t)tt_trap_entry && pc < (uintptr_t)tt_trap_noted) {
+        trap = (ucontext_t *)g[REG_RDX];
+        if (top && !top->trap) { top->trap = (uintptr_t)trap; clear_trap = true; }
+    } else if (pc >= (uintptr_t)tt_trap_go && pc < (uintptr_t)tt_trap_go_end) {   /* half out: by rt_sigreturn after all */
         trap = (ucontext_t *)(pc < (uintptr_t)tt_trap_go_sp ? (uintptr_t)g[REG_RDI] : sp);
         g[REG_RSP] = (greg_t)trap;
         g[REG_RIP] = ((const greg_t *)trap)[-1];   /* (the handler's return address: libc's __restore_rt) */
-        in_go = true;
+        if (top && !top->trap) top->trap = (uintptr_t)trap;
+        clear_trap = true;
     } else if (pc == (uintptr_t)tt_trap_go_end) { g[REG_RIP] = (greg_t)tt_trap_target; return false; }   /* out but for the jump */
     else if (top && sp < top->trap && sp >= (uintptr_t)uc->uc_stack.ss_sp) trap = (ucontext_t *)top->trap;
     if (!trap) return false;
@@ -4794,8 +4797,20 @@ static uint64_t fault_mask;   /* the signals that wait while a fault is handled 
     m |= fault_mask;
     memcpy(&uc->uc_sigmask, &m, sizeof m);
     syscall(SYS_rt_sigprocmask, SIG_BLOCK, &fault_mask, NULL, sizeof fault_mask);
-    if (in_go && top) top->trap = 0;
+    if (clear_trap && top) top->trap = 0;
+    /* libc's syscall() stays inside SUD's allowed range (raw inline-asm syscall would trigger SIGSYS); temporarily ensure host FS/tcb[0,2] and preserve errno */
+    const uintptr_t was_fs = top ? tt_fs_base() : 0;
+    uintptr_t *const tcb = top ? (uintptr_t *)top->base : nullptr;
+    const uintptr_t was_tcb0 = tcb ? tcb[0] : 0, was_tcb2 = tcb ? tcb[2] : 0;
+    if (top && was_fs != top->base) tt_fs_base_set(top->base);
+    if (tcb && was_tcb0 != top->base) tcb[0] = top->base;
+    if (tcb && was_tcb2 != top->base) tcb[2] = top->base;
+    const int saved_errno = errno;
     while (syscall(SYS_rt_tgsigqueueinfo, getpid(), (pid_t)syscall(SYS_gettid), sig, si) < 0 && errno == EAGAIN) {}   /* (another process of the user took the place this one just left) */
+    errno = saved_errno;
+    if (tcb && was_tcb2 != top->base) tcb[2] = was_tcb2;
+    if (tcb && was_tcb0 != top->base) tcb[0] = was_tcb0;
+    if (top && was_fs != top->base) tt_fs_base_set(was_fs);
     return true;
 }
 /* The usual end of SIGTRAP's handler: a jump to where uc leads instead of rt_sigreturn. Returns when that one has to do it */
