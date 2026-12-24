@@ -2,10 +2,12 @@
  * argv: share    a pipe read is pending; another thread gives the pipe to a child process and ends (bug ASY-1: the first data
  *                completed the read with ERROR_OPERATION_ABORTED: io_uring gives up a poll whose submitting task has gone)
  *       order F  two reads of such a pipe, and of the FIFO F, are pending: the first gets the first data; three of them, when the
- *                oldest is cancelled, its thread ends, a message is longer than a read, the other end or the pipe is closed
+ *                oldest is cancelled, its thread ends, a message is longer than a read, the other end or the pipe is closed;
+ *                ReadFileEx waits and gets a part of a message (OVR-1)
  *       rights   ReadFileEx, WriteFileEx, ReadFileScatter on a handle without the right (ASY-2); Internal after a refused call
  *                (ASY-10, OVL-1); what the file system refuses to read, a folder or a locked range, is pending and ends with an
- *                error (URR-1, URR-2); a full disk and NtWriteFile (OVL-6)
+ *                error (URR-1, URR-2); a full disk and NtWriteFile (OVL-6); mailslots and
+ *                CreatePipe (OVR-2, OVR-3)
  *       errors   a disk error after the first part of a read (ASY-6)
  *       half DIR the same on a tmpfs (DIR) with TITANIA_TEST_SHORT_READ=fail + TITANIA_TEST_HOOKS=1: the first half, then EIO
  *       watch    a folder watch is not woken for changes that its filter leaves out (ASY-8) */
@@ -331,6 +333,44 @@ static void test_pipe_refused(BYTE *page)
         CloseHandle(c); CloseHandle(p);
     }
 }
+/* a ReadFileEx that waits (in io_uring: the other end is in another process) and gets a part of a message: a warning is no error for
+ * the routine (sweep430 q1440.ovl.call.ReadFileEx partial: e:0 b=4 I=80000005); the rest is for the next read, 0 */
+static void test_routine_waits(void)
+{
+    char name[80], exe[MAX_PATH], cmd[MAX_PATH + 120], b[16] = { 0 };
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    STARTUPINFOA si = { sizeof si };
+    PROCESS_INFORMATION pi = { 0 };
+    OVERLAPPED ov = { 0 };
+    DWORD n = 0;
+    HANDLE go = CreateEventA(&sa, TRUE, FALSE, NULL);
+    snprintf(name, sizeof name, "\\\\.\\pipe\\tt_uring_routine_%lu", GetCurrentProcessId());
+    GetModuleFileNameA(NULL, exe, sizeof exe);
+    snprintf(cmd, sizeof cmd, "\"%s\" say %llu %s", exe, (unsigned long long)(uintptr_t)go, name);
+    HANDLE p = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE, 1, 4096, 4096, 0, NULL);
+    ov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+    CHECK(!ConnectNamedPipe(p, &ov) && GetLastError() == ERROR_IO_PENDING, "ConnectNamedPipe");
+    CHECK(CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi), "CreateProcess");
+    CHECK(WaitForSingleObject(ov.hEvent, 10000) == WAIT_OBJECT_0, "the other process does not connect");
+    CloseHandle(ov.hEvent);
+    memset(&ov, 0, sizeof ov); routine_ran = 0; routine_err = 77;
+    CHECK(ReadFileEx(p, b, 4, &ov, routine) && !SleepEx(0, TRUE) && status_of(&ov) == STATUS_PENDING, "ReadFileEx waits, Internal %lx", (DWORD)status_of(&ov));
+    SetEvent(go);
+    CHECK(SleepEx(10000, TRUE) == WAIT_IO_COMPLETION && routine_ran == 1 && !routine_err && ov.InternalHigh == 4 && status_of(&ov) == (DWORD)STATUS_BUFFER_OVERFLOW && !memcmp(b, "0123", 4),
+          "a part of a message: %d times, error %lu, %lu bytes, Internal %lx", routine_ran, routine_err, (DWORD)ov.InternalHigh, (DWORD)status_of(&ov));
+    memset(&ov, 0, sizeof ov); routine_ran = 0; routine_err = 77;
+    CHECK(ReadFileEx(p, b, 16, &ov, routine) && SleepEx(10000, TRUE) == WAIT_IO_COMPLETION && routine_ran == 1 && !routine_err && ov.InternalHigh == 8 && !status_of(&ov) && !memcmp(b, "456789ab", 8),
+          "the rest: %d times, error %lu, %lu bytes", routine_ran, routine_err, (DWORD)ov.InternalHigh);
+    CHECK(WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &n) && !n, "the other process: %lu", n);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(p); CloseHandle(go);
+}
+/* the other process: connects, waits for the event, writes one message of 12 bytes */
+static int say(HANDLE go, const char *name)
+{
+    DWORD n = 0;
+    HANDLE c = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    return c == INVALID_HANDLE_VALUE || WaitForSingleObject(go, 20000) || !WriteFile(c, "0123456789ab", 12, &n, NULL) || n != 12 || !FlushFileBuffers(c);
+}
 /* RUN2-ANSWERS.md, a full disk: C000007F, the IO_STATUS_BLOCK untouched */
 static void test_full(BYTE *page)
 {
@@ -342,6 +382,37 @@ static void test_full(BYTE *page)
     const NTSTATUS st = nt_write(f, NULL, NULL, NULL, &io, page, 4, NULL, NULL);
     CHECK(st == STATUS_DISK_FULL && io.Status == 0x55555555 && (DWORD)io.Information == 0x55555555, "NtWriteFile on a full disk = %lx, %lx/%lx", st, io.Status, (DWORD)io.Information);
     CloseHandle(f);
+}
+/* mailslots: 121 as recorded (sweep387 q1440.slot.timeout_0, timeout_200: the status after the limit). Kinds without a recording leave
+ * Internal alone until Windows is asked (OVA-1): 122 of a mailslot, the synchronous ends of CreatePipe */
+static void test_kept(BYTE *page)
+{
+    OVERLAPPED ov;
+    BOOL ok;
+    DWORD n = 77, high = 0;
+    char name[80];
+    HANDLE r, w;
+    snprintf(name, sizeof name, "\\\\.\\mailslot\\tt_uring_%lu", GetCurrentProcessId());
+    HANDLE slot = CreateMailslotA(name, 0, 0, NULL), c = CreateFileA(name, GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(slot != INVALID_HANDLE_VALUE && c != INVALID_HANDLE_VALUE, "a mailslot");
+    REFUSED(ReadFile(slot, page, 8, NULL, &ov), ERROR_SEM_TIMEOUT, STATUS_PENDING);
+    SetLastError(0);
+    CHECK(!GetOverlappedResult(slot, &ov, &n, FALSE) && GetLastError() == ERROR_IO_INCOMPLETE && n == 77, "no time limit: GetOverlappedResult, %lu bytes", n);
+    CHECK(SetMailslotInfo(slot, 30), "SetMailslotInfo");
+    REFUSED(ReadFile(slot, page, 8, NULL, &ov), ERROR_SEM_TIMEOUT, 0xC00000B5);
+    SetLastError(0);
+    CHECK(!GetOverlappedResultEx(slot, &ov, &n, 5000, FALSE) && GetLastError() == ERROR_SEM_TIMEOUT && !n, "after the time limit: GetOverlappedResult, %lu bytes", n);
+    CHECK(WriteFile(c, page, 16, &n, NULL) && n == 16, "WriteFile to the mailslot");
+    REFUSED(ReadFile(slot, page, 8, NULL, &ov), ERROR_INSUFFICIENT_BUFFER, 0);
+    REFUSED(WriteFile(slot, page, 8, NULL, &ov), ERROR_ACCESS_DENIED, 0);
+    CHECK(ReadFile(slot, page, 16, &n, &ov) && n == 16 && !status_of(&ov) && ov.InternalHigh == 16, "a message: Internal %lx", (DWORD)status_of(&ov));
+    CloseHandle(c); CloseHandle(slot);
+    CHECK(CreatePipe(&r, &w, NULL, 0), "CreatePipe");
+    REFUSED(ReadFile(w, page, 8, NULL, &ov), ERROR_ACCESS_DENIED, 0);
+    REFUSED(ReadFile(r, (void *)16, 8, NULL, &ov), ERROR_NOACCESS, 0);
+    CloseHandle(r);
+    REFUSED(WriteFile(w, page, 8, NULL, &ov), ERROR_NO_DATA, 0);
+    CloseHandle(w);
 }
 static void test_rights(void)
 {
@@ -389,6 +460,7 @@ static void test_rights(void)
     test_locked(path, page, event);
     test_pipe_refused(page);
     test_full(page);
+    test_kept(page);
     test_folder(dir, page, seg, event);
     CloseHandle(event);
     /* the OVERLAPPED of a read that worked is used again: the old count is no result of the new call (OVL-1) */
@@ -589,9 +661,10 @@ static void test_watch(void)
 int main(int argc, char **argv)
 {
     if (argc > 2 && !strcmp(argv[1], "child")) return WaitForSingleObject((HANDLE)(uintptr_t)_strtoui64(argv[2], NULL, 10), 20000) != WAIT_OBJECT_0;
+    if (argc > 3 && !strcmp(argv[1], "say")) return say((HANDLE)(uintptr_t)_strtoui64(argv[2], NULL, 10), argv[3]);
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "share")) test_share(0, TWO);
-        else if (!strcmp(argv[i], "order") && i + 1 < argc) { test_share(TWO, HOWS); test_fifo(argv[++i]); }
+        else if (!strcmp(argv[i], "order") && i + 1 < argc) { test_share(TWO, HOWS); test_fifo(argv[++i]); test_routine_waits(); }
         else if (!strcmp(argv[i], "rights")) test_rights();
         else if (!strcmp(argv[i], "errors")) test_errors();
         else if (!strcmp(argv[i], "half") && i + 1 < argc) test_half(argv[++i]);

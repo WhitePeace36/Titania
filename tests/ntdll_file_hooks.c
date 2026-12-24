@@ -197,6 +197,17 @@ static void uninstall(void)
     }
 }
 
+/* read-only memory for the OVERLAPPED: made writable at the fault, the call goes on */
+static void *g_ro;
+static int n_ro;
+static LONG CALLBACK on_ro(EXCEPTION_POINTERS *e)
+{
+    DWORD old;
+    if (!g_ro || e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || (void *)e->ExceptionRecord->ExceptionInformation[1] != g_ro) return EXCEPTION_CONTINUE_SEARCH;
+    n_ro++;
+    VirtualProtect(g_ro, sizeof(OVERLAPPED), PAGE_READWRITE, &old);
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
 int main(void)
 {
     static const char plain[] = "Denuvo VFS payload 0123456789";
@@ -260,6 +271,17 @@ int main(void)
     s0 = n_sif;
     memset(&fbi, 0, sizeof fbi);   /* all zero: change nothing */
     CHECK(SetFileInformationByHandle(h, FileBasicInfo, &fbi, sizeof fbi) && n_sif > s0);
+
+    /* ReadFile over the hook stores STATUS_PENDING itself: an OVERLAPPED in read-only memory raises (OVR-5: as ever, Windows is not asked) */
+    {
+        DWORD old;
+        void *veh = AddVectoredExceptionHandler(1, on_ro);
+        g_ro = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(g_ro && VirtualProtect(g_ro, 4096, PAGE_READONLY, &old));
+        CHECK(ReadFile(h, buf, 4, &n, g_ro) && n == 4 && n_ro == 1);
+        RemoveVectoredExceptionHandler(veh);
+        VirtualFree(g_ro, 0, MEM_RELEASE);
+    }
 
     CHECK(FlushFileBuffers(h) && n_flush == 1);
     CHECK(CloseHandle(h) && n_close == 1 && g_vfs == NULL);

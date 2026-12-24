@@ -1823,12 +1823,18 @@ static int64_t read_rest(int fd, void *buf, DWORD n, int64_t r, off_t at)
     }
     return r;
 }
-/* tt_ov_submit in ReadFile and WriteFile (from the Nt calls ov is a request of our own). Not for HID devices, serial ports and
- * synchronous pipe handles: Windows is not asked, they leave the OVERLAPPED as it was (OVA-1). This one for a bad buffer, before
- * the kinds part; behind it each kind does it itself, so that a good call pays one compare and one store */
-static void file_ov_submit(const tt_object *o, void *ov)
+/* tt_ov_submit in ReadFile and WriteFile (from the Nt calls ov is a request of our own). Not for HID devices, serial ports, mailslots
+ * and synchronous pipes, FIFOs and devices: Windows is not asked, they leave the OVERLAPPED as it was (OVA-1). A good call on an
+ * overlapped handle does it itself behind the kinds */
+static bool ov_kept(tt_object *o)
 {
-    if (ov && !o->u.file.hid && !o->u.file.comm && (!o->u.file.pipe || o->u.file.overlapped)) tt_ov_submit(ov);
+    if (o->u.file.sock || o->u.file.disk) return false;
+    if (o->u.file.hid || o->u.file.comm || (o->u.file.pipe && !o->u.file.overlapped)) return true;
+    return !o->u.file.pipe && (o->u.file.fd < 0 /* a mailslot */ || sync_waits(o, o->u.file.fd));
+}
+static void file_ov_submit(tt_object *o, void *ov)
+{
+    if (ov && !ov_kept(o)) tt_ov_submit(ov);
 }
 /* A read that the file system refuses (10.0.26100). pends, a folder or a locked range: on an overlapped handle it is pending and
  * completes with st, event and packet too (sweep371 q1440.ovl.folder.ReadFile, .locked.ReadFile). The others fail at once; st stands
@@ -1842,7 +1848,7 @@ static void file_ov_submit(const tt_object *o, void *ov)
             tt_set_last_error(997 /* ERROR_IO_PENDING */);
             return FALSE;
         }
-        if (err != ERROR_INVALID_PARAMETER || (LONG)ov->OffsetHigh >= 0) tt_poke(&ov->Internal, (ULONG_PTR)(DWORD)st);
+        if (!ov_kept(o) && (err != ERROR_INVALID_PARAMETER || (LONG)ov->OffsetHigh >= 0)) tt_poke(&ov->Internal, (ULONG_PTR)(DWORD)st);
     }
     set_file_err(err, st);
     return FALSE;
@@ -1872,11 +1878,11 @@ static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov
         if (o->u.file.overlapped) tt_ov_submit(ov);
         return tt_pipe_io(h, o.get(), buf, n, nread, ov, false);
     }
-    tt_ov_submit(ov);
     if (o && o->u.file.fd < 0) {
         BOOL mres = FALSE;
         if (::tt_mailslot_any() && ::tt_mailslot_read_win32(o.get(), buf, n, nread, ov, &mres)) return mres;
     }
+    if (o->u.file.overlapped) tt_ov_submit(ov); else file_ov_submit(o.get(), ov);
     if (fd < 0) { if (o) { if (nread) *nread = 0; set_file_err(ERROR_INVALID_FUNCTION, (NTSTATUS)0xC0000010); } return FALSE; }
     if (o->u.file.sock) return tt_sock_file_io(o.get(), buf, n, nread, ov, false) == 1;
     if (fd > 2 && !o->u.file.pipe) {
@@ -1968,7 +1974,7 @@ static __attribute__((noinline)) WINAPI BOOL rw_file_via_nt(void *fn, HANDLE h, 
     tt::GuestScratch<sc_t> sc;
     if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     if (ov) {
-        tt_ov_submit(ov);
+        ov->Internal = 0x103 /* STATUS_PENDING: a plain store, read-only memory raises here (OVR-5: Windows is not asked) */;
         HANDLE hEv = ov->hEvent;
         HANDLE ev = (HANDLE)((uintptr_t)hEv & ~(uintptr_t)1);
         void *apc_ctx = ((uintptr_t)hEv & 1) ? NULL : ov;
@@ -2098,11 +2104,11 @@ static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERL
         if (o->u.file.overlapped) tt_ov_submit(ov);
         return tt_pipe_io(h, o.get(), (void *)buf, n, written, ov, true);
     }
-    tt_ov_submit(ov);
     if (o->u.file.fd < 0) {
         BOOL mres = FALSE;
         if (::tt_mailslot_any() && ::tt_mailslot_write_win32(o.get(), buf, n, written, ov, &mres)) return mres;
     }
+    if (o->u.file.overlapped) tt_ov_submit(ov); else file_ov_submit(o.get(), ov);
     if (fd < 0) { if (written) *written = 0; set_file_err(ERROR_INVALID_FUNCTION, (NTSTATUS)0xC0000010); return FALSE; }
     if (o->u.file.sock) return tt_sock_file_io(o.get(), (void *)buf, n, written, ov, true) == 1;
     if (fd > 2 && !o->u.file.pipe) {   /* handle without write rights (metadata-only open or restricted duplicate) */
@@ -2368,6 +2374,7 @@ static __attribute__((noinline)) WINAPI BOOL scatter_gather_via_nt(void *fn, HAN
     tt::GuestScratch<long long> off;
     if (!off) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     *off.get() = (LONGLONG)(((uint64_t)ov->OffsetHigh << 32) | ov->Offset);
+    ov->Internal = 0x103 /* STATUS_PENDING (plain, as in rw_file_via_nt) */;
     HANDLE ev = (HANDLE)((uintptr_t)ov->hEvent & ~(uintptr_t)1);
     void *apc_ctx = ((uintptr_t)ov->hEvent & 1) ? NULL : ov;
     NTSTATUS st = tt_hooked_nt(fn, h, ev, NULL, apc_ctx, (IO_STATUS_BLOCK_ *)ov, seg, n, off.get(), NULL);

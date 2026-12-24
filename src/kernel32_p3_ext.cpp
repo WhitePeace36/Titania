@@ -2532,6 +2532,9 @@ static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_c
         }
     }
     if (c->msgs.empty()) {
+        /* ReadFile without a time limit leaves STATUS_PENDING; after a limit its status stands there (sweep387 q1440.slot.timeout_0, _200;
+         * shortcut: Windows says 997 and lets it run out later, we wait in the call: OVA-6) */
+        if (win32_ov && !apc) tt_poke((ULONG_PTR *)win32_ov, (ULONG_PTR)(c->read_timeout ? 0xC00000B5u : 0x103u));
         pthread_mutex_unlock(&c->mu);
         return (NTSTATUS)0xC00000B5; /* STATUS_IO_TIMEOUT */
     }
