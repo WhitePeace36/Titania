@@ -4621,7 +4621,7 @@ run "test_loader_speed_1440 log (a DLL that needs a missing one, five times: fiv
     done
     echo "LOADER LOG CHECKED"'
 run "test_wwm_log_1440 table (3000 open files: the kernel's table of descriptors has its size from the start; a builtin program, a child, a low hard limit)" "WWM LOG SH OK" sh ../../tests/wwm_log_1440.sh "$PWD/$B" table
-run "test_wwm_log_1440 ends (one line about the end of a game that Steam started: its exit code, or that it crashed)" "WWM LOG SH OK" sh ../../tests/wwm_log_1440.sh "$PWD/$B" ends
+run "test_wwm_log_1440 ends (one line about the end of a game that Steam started: its exit code)" "WWM LOG SH OK" sh ../../tests/wwm_log_1440.sh "$PWD/$B" ends
 run "test_wwm_log_1440 killed (the same for a game that a signal ended, and for one whose launcher ends first)" "WWM LOG SH OK" sh ../../tests/wwm_log_1440.sh "$PWD/$B" killed
 par_flush
 par_flush_serial

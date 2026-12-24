@@ -1336,10 +1336,9 @@ static DWORD exit_code_of(tt_object *o, const siginfo_t *si, bool have_si)
 bool tt_log_game_end;
 static __attribute__((noinline, cold)) void log_game_end(const tt_object *o, DWORD code, int sig)
 {
-    char how[64];
-    if (sig) snprintf(how, sizeof how, "killed by signal %d (%s)", sig, strsignal(sig));
-    else strcpy(how, code >= 0xC0000000u ? "an error status: it crashed" : "it quit by itself");
-    tt_log("steam: the game (pid %d) ended: exit code %#x, %s\n", (int)o->u.process.pid, code, how);
+    char how[64] = "";   /* (no guess from the code: a program may quit with any, and a crash has its own line, seh.cpp) */
+    if (sig) snprintf(how, sizeof how, ", killed by signal %d (%s)", sig, strsignal(sig));
+    tt_log("steam: the game (pid %d) ended: exit code %#x%s\n", (int)o->u.process.pid, code, how);
 }
 static void jobs_process_exited(tt_object *o, DWORD code);
 /* ---- the primary thread of a child (a thread object without a tt_thread). It has ended when the child says so

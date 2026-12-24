@@ -29,10 +29,13 @@ game() { out=$("$R" --builtin steam -- "$E" "$@" 2>"$T/err"); rc=$?; }
 is() { want="$2"; ck "$1" '[ "$(said | wc -l)" = 1 ] && said | grep -q "the game (pid [0-9]*) ended: $want\$"'; }
 ends() {
 old_prefix "$T/p"; export TITANIA_PREFIX="$T/p" SteamAppId=4000
-game quit 42; is "ExitProcess(42)" "exit code 0x2a, it quit by itself"; ck "its exit code goes on" '[ $rc = 42 ]'
-game quit 0; is "ExitProcess(0)" "exit code 0, it quit by itself"
-game self 7; is "TerminateProcess of itself" "exit code 0x7, it quit by itself"
-game crash; is "an access violation" "exit code 0xc0000005, an error status: it crashed"
+game quit 42; is "ExitProcess(42)" "exit code 0x2a"; ck "its exit code goes on" '[ $rc = 42 ]'
+game quit 0; is "ExitProcess(0)" "exit code 0"
+game self 7; is "TerminateProcess of itself" "exit code 0x7"
+# (bug: every code from 0xC0000000 on was called a crash)
+game self 0xDEADC0DE; is "TerminateProcess of itself with a large code" "exit code 0xdeadc0de"
+game quit 0xFFFFFFFF; is "ExitProcess(-1)" "exit code 0xffffffff"
+game crash; is "an access violation" "exit code 0xc0000005"; ck "a crash has its own line" 'grep -q "unhandled exception 0xc0000005 " "$T/err"'
 }
 
 killed() {
@@ -50,7 +53,7 @@ done
 rm -f "$T/out" "$T/err"
 "$R" --builtin steam -- "$E" stage "Z:$T/out" 2>"$T/err" & l=$!
 await 'grep -q "^WAITS" "$T/out" 2>/dev/null && [ -n "$(said)" ]'
-is "the launcher" "exit code 0x5, it quit by itself"
+is "the launcher" "exit code 0x5"
 kill -KILL "$(sed -n 's/^WAITS \([0-9]*\).*/\1/p' "$T/out")"; wait $l
 ck "then the game" '[ "$(said | wc -l)" = 2 ] && said | tail -1 | grep -q "a program it left behind (pid [0-9]*) ended: killed by signal 9 ([A-Za-z]*)\$"'
 }
