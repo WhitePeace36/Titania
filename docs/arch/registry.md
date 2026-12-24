@@ -17,7 +17,8 @@ load; a writer applies the others' records before appending its own, so all proc
 order and no update is lost. RegNotifyChangeKeyValue sees other processes' changes through a
 native thread waiting on a futex word in the same page. A log over 1 MiB, and the changes left at
 process exit, are folded into a new snapshot (temp file + rename) with the next epoch (not when all that the process
-wrote is not for the snapshot: volatile keys, values that were there already, `folds_in`; but a snapshot that another tool rewrote is written in Titania's format again); a log whose
+wrote is not for the snapshot: volatile keys, `folds_in`; the log holds up to 64 KB of that, as every start replays it. A value set
+to what it is makes no record and leaves the key's time (Windows 11 26100); but a snapshot that another tool rewrote is written in Titania's format again); a log whose
 epoch is older than its snapshot (a crash between the two renames) is ignored, and the one that belongs to the snapshot,
 still named `<log>.new`, is read instead; the next writer renames it (`finish_compaction`). Volatile keys
 (`REG_OPTION_VOLATILE`, `HKLM\HARDWARE`) never reach a snapshot: they stay in the log, which
@@ -163,7 +164,7 @@ reset; a change, the last close of the handle, or the end of the calling thread 
 `REG_NOTIFY_THREAD_AGNOSTIC`) completes one, with `NtNotifyChangeKey`'s IO_STATUS_BLOCK and APC (at the thread's end 10Bh
 and no APC; else the block and the event of a call with an APC stay untouched until it is delivered). A thread agnostic one never touches the
 IO_STATUS_BLOCK; with an APC or without an event it is refused. Setting a value to the type and data it has does not
-complete one that watches the key itself with an event (a watch of a tree above it, or one without an event: not recorded, completed).
+complete one that watches the key itself with an event (a watch of a tree above it, one without an event, or a call that waits: not recorded, completed).
 
 ## Security
 

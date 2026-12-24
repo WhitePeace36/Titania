@@ -139,7 +139,7 @@ static void tiny(void)
 {
     HKEY k = open_k(HKEY_CURRENT_USER, KEY), s = open_k(k, KEEPKEY);
     LONG r = 0; int i;
-    for (i = 0; i < 300 && !r; i++) r = RegSetValueExA(k, "x", 0, REG_BINARY, big, 1);
+    for (i = 0; i < 300 && !r; i++) r = RegSetValueExA(k, "x", 0, REG_BINARY, (const BYTE *)&i, 1);   /* (other data each time: see grow) */
     CHECK(r == 112, "tiny values: %ld", r);
     CHECK((r = RegDeleteValueA(k, KEEPVAL)) == 112, "RegDeleteValue: %ld", r);
     CHECK((r = RegDeleteKeyA(k, KEEPKEY)) == 112, "RegDeleteKey: %ld", r);
@@ -257,7 +257,8 @@ static void app_share(const char *dir)
     CHECK(get_dw(k, "A") == 3 && get_dw(k, "B") == 2 && get_dw(k, "C") == 2, "after a close: A %lx B %lx C %lx", get_dw(k, "A"), get_dw(k, "B"), get_dw(k, "C"));
     RegCloseKey(k);
 }
-static LONG grow(HKEY k) { LONG r = 0; for (int i = 0; i < 30 && !r; i++) r = RegSetValueExA(k, "Grow", 0, REG_BINARY, big, BIG); return r; }   /* over 1 MB of log: a compaction */
+/* over 1 MB of log: a compaction. Other data each time: a value set to what it is changes nothing (Win11 26100, q1440.lists.registry_write_time_of_the_parent.set_same_value) */
+static LONG grow(HKEY k) { LONG r = 0; const BYTE was = big[0]; for (int i = 0; i < 30 && !r; i++) { big[0] ^= 1; r = RegSetValueExA(k, "Grow", 0, REG_BINARY, big, BIG); } big[0] = was; return r; }
 /* carries out the commands on its standard input, one per line, answering "<command> <result>"; ends without a compaction */
 static void serve(void)
 {

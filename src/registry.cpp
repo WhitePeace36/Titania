@@ -448,8 +448,10 @@ struct Registry {
         bool log_new = false;            /* the log followed is still named "<log>.new" (finish_compaction) */
         off_t compact_at = COMPACT_AT;   /* the log size of the next compaction (later after one that failed) */
         off_t big = 0;                   /* the largest record since then whose value was not deleted: eight more fit (full) */
-        bool logged = false;             /* this process appended to the log since the last compaction */
+        off_t base = 0;                  /* the end of the log's head (volatile keys): records follow */
+        bool logged = false;             /* this process wrote since the last compaction, if only what is there already */
         bool wrote = false;              /* ... something for the snapshot (folds_in) since then */
+        void note_write() { logged = true; wrote_dev = log_dev; wrote_ino = log_ino; }
         dev_t wrote_dev = 0; ino_t wrote_ino = 0;   /* the log it last appended to (a compaction makes a new file) */
         bool compacting = false;         /* true while compact() drops reg.lock for blocking fsync */
         bool flock_busy = false;         /* true while hive_lock/hive_unlock drops reg.lock for blocking flock */
@@ -650,7 +652,7 @@ void fire_watch(const Watch &w, NTSTATUS st = NOTIFY_ENUM_DIR)
     complete_watch(w.done.io, w.event, st);
 }
 /* same: a value was set to what it is: nobody who watches the key itself with an event is told (Win11 26100, q1440.notify.*.same_data).
- * Not recorded, told as before: a watch of a tree above it, one without an event */
+ * Not recorded, told as before: a watch of a tree above it, one without an event, a call that waits */
 void notify(Key *k, DWORD what, bool same = false)
 {
     __atomic_add_fetch(&reg_local_gen, 1, __ATOMIC_RELEASE);
@@ -665,7 +667,7 @@ void notify(Key *k, DWORD what, bool same = false)
         }
         bool hit = false;
         if (w.filter & what) {
-            if (w.key == k || w.key2 == k) hit = !same || w.subtree || !w.event;
+            if (w.key == k || w.key2 == k) hit = !same || w.subtree || !w.event || w.done.sync_st;
             else if (w.subtree) for (Key *a = k->parent; a && !hit; a = a->parent) hit = a == w.key || (w.key2 && a == w.key2);
         }
         if (hit) { Watch fired = w; watches.erase(watches.begin() + (long)i); fire_watch(fired); }
@@ -1603,18 +1605,21 @@ bool same_values(const Key *a, const Key *b)
         if (oa[i]->name != ob[i]->name || oa[i]->type != ob[i]->type || oa[i]->data != ob[i]->data) return false;
     return true;
 }
-/* a new key of fresh as it is, with all below it; what a watch of a tree above it is told */
-DWORD adopt(Key *k, int hive, uint16_t depth)
+/* a new key of fresh as it is, with all below it; every key is told, as a watch may sit on another one with its other half here (HKCR) */
+void adopt(Key *k, int hive, uint16_t depth)
 {
     k->hive = hive; k->depth = depth;
     k->children.hw_name = k->children.hw_more = 0;
     if (k->link) __atomic_store_n(&have_links, true, __ATOMIC_RELEASE);
     if (!k->sd.empty()) __atomic_store_n(&tt_reg_checks, true, __ATOMIC_RELEASE);
-    DWORD what = 0;
-    if (!k->values.empty()) what |= NOTIFY_LAST_SET;
-    if (!k->sd.empty()) what |= NOTIFY_SECURITY;
-    for (auto &c : k->children) what |= adopt(c.second, hive, (uint16_t)(depth + 1));
-    return what;
+    if (__atomic_load_n(&watches_n, __ATOMIC_ACQUIRE)) {
+        DWORD what = 0;
+        if (!k->values.empty()) what |= NOTIFY_LAST_SET;
+        if (!k->sd.empty()) what |= NOTIFY_SECURITY;
+        if (!k->children.empty()) what |= NOTIFY_NAME;
+        if (what) notify(k, what);
+    }
+    for (auto &c : k->children) adopt(c.second, hive, (uint16_t)(depth + 1));
 }
 void sync(Key *live, Key *fresh, bool keep_vol = false)   /* keep_vol: live's volatile keys, which fresh cannot know, stay */
 {
@@ -1641,7 +1646,7 @@ void sync(Key *live, Key *fresh, bool keep_vol = false)   /* keep_vol: live's vo
             k->parent = live;
             live->children.m.insert(fresh->children.m.extract(c++)); live->children.gen++;
             notify(live, NOTIFY_NAME);
-            if (DWORD what = adopt(k, live->hive, (uint16_t)(live->depth + 1))) notify(k, what);
+            adopt(k, live->hive, (uint16_t)(live->depth + 1));
             continue;
         }
         it->second->name = c->second->name;
@@ -1686,7 +1691,7 @@ void read_failed(int hive, int err)
     h.seen_gen = ~UINT64_C(0);   /* (no other counter value: every call sees a change to take over) */
 }
 /* the log size of the next compaction: the snapshot's own size at least, or a large hive is written again and again */
-void set_limit(Registry::Hive &h, off_t base) { h.compact_at = base + std::max(COMPACT_AT, h.snap.size); h.big = 0; }
+void set_limit(Registry::Hive &h, off_t base) { h.base = base; h.compact_at = base + std::max(COMPACT_AT, h.snap.size); h.big = 0; }
 /* one record can be larger than the limit: eight as large as that one have room (up to 32 MB), or each write of a large value
  * wrote the whole hive too, and waited for the disk */
 bool full(const Registry::Hive &h) { return h.log_off >= std::max(h.compact_at, std::min(8 * h.big, 32 * COMPACT_AT)); }
@@ -1948,7 +1953,7 @@ LONG flush_pending(int hive)
     }
     if (at < 0) { if (saved) bump(hive); return ERROR_SUCCESS; }
     h.log_off = at + (off_t)recs.size();
-    h.logged = true; h.wrote |= folds; h.wrote_dev = h.log_dev; h.wrote_ino = h.log_ino;
+    h.note_write(); h.wrote |= folds;
     bump(hive);
     h.big = std::max(h.big, (off_t)recs.size());
     /* a compaction that fails loses nothing, the log has it all: tried again when it has grown as much again */
@@ -5102,8 +5107,13 @@ LONG set_value(HANDLE h, const char16_t *name, DWORD type, const BYTE *data, DWO
     if (k->link && (type != REG_LINK || ln != LINK_VALUE)) return ERROR_ACCESS_DENIED;   /* a link holds where it leads, nothing else */
     /* stored as given, also without a terminator (Windows); readers that need one (RegGetValue) add it */
     uint64_t was = k->write_time;
-    record(OP_SET, k, &v);
     const bool same = value_is(k, ln, type, v.data.data(), v.data.size());
+    if (same && k->values.find(ln)->second.name == v.name) {   /* nothing changes, nor the key's time (Win11 26100, q1440.lists.registry_write_time_of_the_parent.set_same_value) */
+        reg.hv[k->hive].note_write();
+        notify(k, NOTIFY_LAST_SET, true);
+        return ERROR_SUCCESS;
+    }
+    record(OP_SET, k, &v);
     std::optional<Value> old = k->values.set(ln, std::move(v));
     touch(k);
     if (LONG e = t.commit()) { k->values.put_back(ln, std::move(old)); k->write_time = was; return e; }
@@ -7066,9 +7076,6 @@ void tt_registry_flush(void)
     }
 }
 
-/* at exit: fold this process's WAL changes (or an oversized WAL) into the snapshot so hive files alone
- * describe the registry for external tools (Lutris, vcredist checks), without a read-only helper
- * forcing compaction on live writers */
 /* the snapshot is as Titania writes it, not as another tool rewrote it (Lutris: Wine's format); a process that wrote brings it back */
 static bool own_format(int hive)
 {
@@ -7076,12 +7083,16 @@ static bool own_format(int hive)
     if (FILE *f = open_read(hive_path(hive))) { if (!fgets(head, sizeof head, f)) *head = 0; fclose(f); }
     return !strcmp(head, "TITANIA REGISTRY 1");
 }
+/* at exit: fold this process's WAL changes (or an oversized WAL) into the snapshot so hive files alone
+ * describe the registry for external tools (Lutris, vcredist checks), without a read-only helper
+ * forcing compaction on live writers */
 void tt_registry_save(void)
 {
     if (!__atomic_load_n(&reg.loaded, __ATOMIC_ACQUIRE)) return;
     RegLock l;
     for (int h = 0; h < 2; h++) {
-        const bool wrote = reg.hv[h].wrote || (reg.hv[h].logged && !own_format(h));
+        /* what is not for the snapshot stays in the log, but every start replays it: not more than 64 KB */
+        const bool foreign = reg.hv[h].logged && !own_format(h), wrote = reg.hv[h].wrote || foreign || (reg.hv[h].logged && reg.hv[h].log_off - reg.hv[h].base >= 65536);
         if (!wrote && reg.hv[h].log_off < COMPACT_AT) continue;
         /* epoch skip: another process compacted after this one's last append (a new log, not yet large), so this
          * process's changes are in that snapshot already: no rewrite, no reload in the other processes */
@@ -7089,7 +7100,7 @@ void tt_registry_save(void)
         if (wrote && !stat(log_path(h).c_str(), &st) && st.st_size < COMPACT_AT &&
             (st.st_ino != reg.hv[h].wrote_ino || st.st_dev != reg.hv[h].wrote_dev)) continue;
         Txn t(h);
-        if (log_has_changes(h)) compact(h);
+        if (log_has_changes(h) || foreign) compact(h);
     }
 }
 

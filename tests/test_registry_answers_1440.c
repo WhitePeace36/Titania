@@ -49,6 +49,8 @@ static void privileges(void)
 }
 
 /* ---- RGA-3: q1440.notify.LAST_SET.<same_process|another_process>.* */
+static DWORD WINAPI wait_change(void *k) { return (DWORD)RegNotifyChangeKeyValue((HKEY)k, FALSE, REG_NOTIFY_CHANGE_LAST_SET, 0, FALSE); }
+static ULONGLONG key_time(HKEY k) { FILETIME t = { 0 }; RegQueryInfoKeyA(k, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, &t); return (ULONGLONG)t.dwHighDateTime << 32 | t.dwLowDateTime; }
 static void notified(void)
 {
     static const struct { const char *what, *name; DWORD type, v; int told; } c[] = {
@@ -68,8 +70,19 @@ static void notified(void)
         }
         CHECK(RegDeleteValueA(k, "missing") == 2 && WaitForSingleObject(ev, 0) == WAIT_TIMEOUT, "delete_a_missing_value");
         CHECK(!RegDeleteValueA(k, "new") && !WaitForSingleObject(ev, 0), "delete_a_value");
+        /* sweep145, q1440.lists.registry_write_time_of_the_parent.set_same_value, .set_value */
+        const ULONGLONG was = key_time(k); Sleep(20);
+        r = other ? (LONG)self("set", SUB "\\N", "", REG_DWORD, 5) : RegSetValueExA(k, 0, 0, REG_DWORD, (const BYTE *)&(DWORD){ 5 }, 4);
+        CHECK(!r && was && get(k, 0, 0) == 5 && key_time(k) == was, "%d: the key's time stays", other);
+        r = other ? (LONG)self("set", SUB "\\N", "", REG_DWORD, 6) : RegSetValueExA(k, 0, 0, REG_DWORD, (const BYTE *)&(DWORD){ 6 }, 4);
+        CHECK(!r && get(k, 0, 0) == 6 && key_time(k) > was, "%d: the key's time moves", other);
         RegCloseKey(k);
     }
+    /* not recorded: a call that waits returns also for the same data (RGR-3) */
+    { HKEY k; CHECK(!RegOpenKeyExA(CU, SUB "\\N", 0, KEY_ALL_ACCESS, &k), "open"); HANDLE t = CreateThread(0, 0, wait_change, k, 0, 0); int n = 0;
+      while (n < 300 && WaitForSingleObject(t, 5)) { n++; put(CU, SUB "\\N", "", REG_DWORD, 6, 0); }
+      CHECK(n < 300, "a call that waits"); if (n == 300) put(CU, SUB "\\N", "", REG_DWORD, 7, 0);
+      CHECK(!WaitForSingleObject(t, 5000), "its end"); CloseHandle(t); RegCloseKey(k); }
     CloseHandle(ev);
 }
 
@@ -220,8 +233,17 @@ static void hive_file(void)
     CHECK(get(CU, SUB "\\F", "v") == 1 && get(CU, SUB "\\Vol", "v") == 3, "both are there: %lx", get(CU, SUB "\\Vol", "v"));
     CHECK(!self("set", SUB "\\F", "v", REG_DWORD, 2) && file_id() != id && get(CU, SUB "\\F", "v") == 2 && get(CU, SUB "\\Vol", "v") == 3, "a change again");
 
+    /* what a start replays stays small: 12 runs that set 600 values again (nothing to record), 12 that change 600 volatile ones */
+    static const char *const step[] = { "same", "volatile" };
+    for (int i = 0; i < 2; i++) {
+        int bad = 0; for (int j = 0; j < 12; j++) bad += self("many", i ? SUB "\\ManyV" : SUB "\\Many", step[i], i, i ? 100 + (DWORD)j : 1) != 0;
+        WIN32_FILE_ATTRIBUTE_DATA a = { 0 }; char lg[MAX_PATH]; snprintf(lg, sizeof lg, "%s.log", user_reg);
+        CHECK(!bad && GetFileAttributesExA(lg, GetFileExInfoStandard, &a) && a.nFileSizeLow < (i ? 256u : 128u) * 1024, "%s: %d, the log has %lu bytes", step[i], bad, a.nFileSizeLow);
+        CHECK(!self("get", i ? SUB "\\ManyV" : SUB "\\Many", "v599", 0, i ? 111 : 1), "%s: the values", step[i]);
+    }
+
     /* another program (Lutris) put keys into the file; this process reads it again as a whole */
-    static char text[1 << 20]; DWORD n = 0, w; HKEY k, d; HANDLE ev = CreateEventA(0, TRUE, FALSE, 0);
+    static char text[1 << 20]; DWORD n = 0, w; HKEY k, d, c; HANDLE ev = CreateEventA(0, TRUE, FALSE, 0);
     CHECK(!RegOpenKeyExA(CU, SUB "\\F", 0, KEY_ALL_ACCESS, &k) && !RegNotifyChangeKeyValue(k, TRUE, REG_NOTIFY_CHANGE_LAST_SET, ev, TRUE), "watch");
     HANDLE f = CreateFileA(user_reg, GENERIC_READ | GENERIC_WRITE, 7, 0, OPEN_EXISTING, 0, 0); CHECK(ReadFile(f, text, sizeof text, &n, 0) && n && n < sizeof text, "%lu", n);
     static const char more[] = "\n[Software\\\\W1440Answers\\\\F\\\\Put\\\\Deep] 131000000000000000\n#class=\"cls\"\n\"n\\\\a\"=dword:00000007\n\"s\"=\"a\\\\b \\\"c\\\" \\x00e9\\x4e2d\\n\"\n"
@@ -239,6 +261,14 @@ static void hive_file(void)
           ((ULONGLONG)time.dwHighDateTime << 32 | time.dwLowDateTime) == 131000000000000000ull, "%s, %lu values, %lx%08lx", cls, n, time.dwHighDateTime, time.dwLowDateTime);
     z = sizeof s; CHECK(!RegGetValueW(k, L"Put\\Next", L"b", RRF_RT_REG_BINARY, 0, s, &z) && z == 3 && !memcmp(s, "\x01\x02\xff", 3), "the other key below it, %lu bytes", z);
     /* they are in the right hive at the right depth: a change below them reaches the other processes */
+    /* the user's half of a key of HKEY_CLASSES_ROOT comes with a new key above it: a watch of the key itself is told (RGR-2) */
+    CHECK(!put(LM, "Software\\Classes\\W1440X\\shell", "m", REG_DWORD, 1, 0) && !RegOpenKeyExA(HKEY_CLASSES_ROOT, "W1440X\\shell", 0, KEY_READ, &c), "HKCR"); ResetEvent(ev);
+    CHECK(!RegNotifyChangeKeyValue(c, FALSE, REG_NOTIFY_CHANGE_LAST_SET, ev, TRUE) && get(c, 0, "u") == 0xE0000002, "watch");
+    static const char half[] = "\n[Software\\\\Classes\\\\W1440X\\\\shell] 131000000000000000\n\"u\"=dword:00000005\n";
+    f = CreateFileA(user_reg, GENERIC_WRITE, 7, 0, OPEN_EXISTING, 0, 0); CHECK(SetFilePointer(f, 0, 0, FILE_END) != INVALID_SET_FILE_POINTER && WriteFile(f, half, sizeof half - 1, &w, 0), "write"); CloseHandle(f);
+    CHECK(!self("set", SUB "\\G", "v", REG_DWORD, GetTickCount() | 1) && get(c, 0, "u") == 5, "the user's half: %lx", get(c, 0, "u"));
+    CHECK(!WaitForSingleObject(ev, 5000), "a watch of the key itself, whose new half is deep in a new tree");
+    RegCloseKey(c); RegDeleteTreeA(CU, "Software\\Classes\\W1440X"); RegDeleteTreeA(LM, "Software\\Classes\\W1440X");
     CHECK(!put(d, "Mine", "v", REG_DWORD, 9, 0) && !self("get", SUB "\\F\\Put\\Deep\\Mine", "v", 0, 9), "written below them");
     RegCloseKey(d); CHECK(!RegDeleteTreeA(k, "Put") && !self("get", SUB "\\F\\Put\\Deep", "n\\a", 0, 0xE0000002), "deleted again");
     RegCloseKey(k); CloseHandle(ev);
@@ -248,6 +278,11 @@ int main(int argc, char **argv)
 {
     const char *step = argc > 5 ? argv[1] : ""; DWORD type = argc > 5 ? strtoul(argv[4], 0, 10) : 0, v = argc > 5 ? strtoul(argv[5], 0, 10) : 0;
     if (!strcmp(step, "set") || !strcmp(step, "vol")) return (int)put(CU, argv[2], argv[3], type, v, *step == 'v' ? REG_OPTION_VOLATILE : 0);
+    if (!strcmp(step, "many")) {
+        HKEY k; LONG r = RegCreateKeyExA(CU, argv[2], 0, 0, type, KEY_ALL_ACCESS, 0, &k, 0); char n[16];
+        for (int i = 0; i < 600 && !r; i++) { snprintf(n, sizeof n, "v%d", i); r = RegSetValueExA(k, n, 0, REG_DWORD, (const BYTE *)&v, 4); }
+        return (int)r;
+    }
     if (!strcmp(step, "get")) return get(CU, argv[2], argv[3]) != v;
     privileges();
     if (!strcmp(step, "load")) return (int)RegLoadKeyA(*argv[3] == 'm' ? LM : US, "W1440B", argv[2]);
