@@ -412,7 +412,9 @@ dev_desc desc_joy(const tt_joy_info &j)
     d.product = GUID{ (DWORD)j.vendor | ((DWORD)j.product << 16), 0, 0, { 0, 0, 'P', 'I', 'D', 'V', 'I', 'D' } };
     d.inst_name = d.prod_name = j.name[0] ? j.name : "Game Controller";
     d.ff = j.ff_effects > 0 && (tt_joy_bit(j.ff_bits, FF_CONSTANT) || tt_joy_bit(j.ff_bits, FF_PERIODIC) || tt_joy_bit(j.ff_bits, FF_SPRING));
-    bool gamepad = tt_joy_bit(j.keys, BTN_GAMEPAD), wheel = j.abs[ABS_WHEEL].present || j.abs[ABS_GAS].present || j.abs[ABS_BRAKE].present;
+    bool gamepad = tt_joy_bit(j.keys, BTN_GAMEPAD);
+    /* GAS and BRAKE are also the triggers of a gamepad (Xbox pads over Bluetooth) */
+    bool wheel = j.abs[ABS_WHEEL].present || (!gamepad && (j.abs[ABS_GAS].present || j.abs[ABS_BRAKE].present));
     bool flight = j.abs[ABS_THROTTLE].present || j.abs[ABS_RUDDER].present;
     if (wheel) { d.type8 = DI8DEVTYPE_DRIVING | (3 /* DUALPEDALS */ << 8); d.type7 = DIDEVTYPE_JOYSTICK | (6 /* WHEEL */ << 8); d.usage = 4; }
     else if (flight) { d.type8 = DI8DEVTYPE_FLIGHT | (2 /* STICK */ << 8); d.type7 = DIDEVTYPE_JOYSTICK | (3 /* FLIGHTSTICK */ << 8); d.usage = 4; }
