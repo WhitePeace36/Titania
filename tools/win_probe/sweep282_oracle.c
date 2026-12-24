@@ -144,6 +144,7 @@ static int t_main(int set)
     memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_FULL; if (set) ok = GetThreadContext(t, &c) && SetThreadContext(t, &c);
     ResumeThread(t); WaitForSingleObject(t, 3000); return ok ? 0x5A0 : 0x5A1;
 }
+#ifndef Q282_PART
 static const Group groups2[] = { { "seq", grp_seq, 0, 0, 12000 }, { "patched", grp_patched, 0, 0, 10000 }, { "change", grp_change, 0, 0, 35000 }, { "wow", grp_wow2, 0, 0, 20000 } };
 int main(int argc, char **argv)
 {
@@ -155,3 +156,4 @@ int main(int argc, char **argv)
     GetModuleFileNameW(NULL, g_exe[0], MAX_PATH);
     return frame_main(argc, argv, groups2, sizeof groups2 / sizeof *groups2, "q1440dr2");
 }
+#endif

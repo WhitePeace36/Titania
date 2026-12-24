@@ -1,0 +1,57 @@
+/*
+ * sweep313_oracle.c - suite "q1440reglink": question 357 (REGX-3 rest, REGX-5, CNT-4c). Every case has a root key of its own.
+ *   back    SHCopyKeyW, RegCopyTreeW and reg copy /s of a tree with a registry link: to the tree itself, to nothing, to a key beside it;  RegDeleteTreeW, SHDeleteKeyW, reg delete
+ *   query   reg query /s with a link to nothing, in a circle, to itself;  the enumeration and RegOpenKeyEx of such links
+ *   nul     values whose names hold a NUL: copies, reg copy, reg query, reg delete /va
+ * Frame and output: q1440.h, q20.h.
+ */
+#include "q20.h"
+#include <shlwapi.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "shlwapi.lib")
+#endif
+static WCHAR base[80]; static const WCHAR *K(const WCHAR *sub) { static WCHAR b[8][300]; static int n; WCHAR *o = b[n++ & 7]; _snwprintf(o, 300, L"%ls%ls%ls", base, *sub ? L"\\" : L"", sub); return o; }
+static void newbase(int no) { FILETIME t; GetSystemTimeAsFileTime(&t); _snwprintf(base, 80, L"Software\\q1440L%lu_%d_%lx", GetCurrentProcessId(), no, t.dwLowDateTime); }
+static void put_v(const WCHAR *sub, const WCHAR *name, const WCHAR *text) { HKEY k; if (RegCreateKeyExW(HKEY_CURRENT_USER, K(sub), 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL)) return; RegSetValueExW(k, name, 0, REG_SZ, (const BYTE *)text, (DWORD)(wcslen(text) + 1) * 2); RegCloseKey(k); }
+static LONG mklink(const WCHAR *sub, const WCHAR *target) { BYTE b[1200]; UStr *u = (UStr *)b; WCHAR p[900]; HKEY k; LONG e; ULONG n; RegOpenKeyExW(HKEY_CURRENT_USER, L"Software", 0, KEY_READ, &k); NT(LONG, "NtQueryObject", HANDLE, int, void *, ULONG, ULONG *)(k, 1, b, sizeof b, &n); RegCloseKey(k); _snwprintf(p, 900, L"%.*ls%ls", (int)(u->Length / 2), u->Buffer, K(target) + 8); e = RegCreateKeyExW(HKEY_CURRENT_USER, K(sub), 0, NULL, REG_OPTION_CREATE_LINK, KEY_ALL_ACCESS | KEY_CREATE_LINK, NULL, &k, NULL); if (e) return e; e = RegSetValueExW(k, L"SymbolicLinkValue", 0, REG_LINK, (BYTE *)p, (DWORD)wcslen(p) * 2); RegCloseKey(k); return e; }
+static void rmlink(const WCHAR *sub) { HKEY k; if (!RegOpenKeyExW(HKEY_CURRENT_USER, K(sub), REG_OPTION_OPEN_LINK, KEY_ALL_ACCESS, &k)) { NT(LONG, "NtDeleteKey", HANDLE)(k); RegCloseKey(k); } }
+static int g_keys, g_deep;
+static void tree(HKEY k, int d) { DWORD i, n, t, l; WCHAR w[260]; WCHAR v[100]; HKEY s; g_keys++; if (d > g_deep) g_deep = d; if (d > 520 || g_keys > 3000) return; if (d < 4) { for (i = 0; n = 260, l = sizeof v - 2, memset(v, 0, sizeof v), !RegEnumValueW(k, i, w, &n, NULL, &t, (BYTE *)v, &l); i++) { DWORD j; SAY(" "); for (j = 0; j < n; j++) if (w[j]) SAY("%c", (char)w[j]); else SAY("<0>"); SAY("=%lu:%.60ls", t, t == 1 ? v : t == 6 ? L"(link)" : L"?"); } } for (i = 0; n = 260, !RegEnumKeyExW(k, i, w, &n, NULL, NULL, NULL, NULL); i++) { LONG e = RegOpenKeyExW(k, w, 0, KEY_READ, &s); if (d < 4) SAY(" [%ls", w); if (!e) { tree(s, d + 1); RegCloseKey(s); } else if (d < 4) SAY(" open=%ld", (long)e); if (d < 4) SAY("]"); } }
+static void show(const char *n, const WCHAR *sub) { HKEY k; LONG e = RegOpenKeyExW(HKEY_CURRENT_USER, K(sub), 0, KEY_READ, &k); SAY(" | %s:", n); if (e) { SAY(" open=%ld", (long)e); return; } g_keys = g_deep = 0; tree(k, 0); SAY(" (%d keys, deepest %d)", g_keys, g_deep); RegCloseKey(k); }
+static int tool(const WCHAR *args, char *o, int cap)
+{
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE }; STARTUPINFOW si; PROCESS_INFORMATION pi; WCHAR f[MAX_PATH], c[900]; static char b[4000]; DWORD x = 9999, n = 0, i; int m = 0; HANDLE h = CreateFileW(path_in(f, L"tool.out"), GENERIC_READ | GENERIC_WRITE, 7, &sa, CREATE_ALWAYS, 0, NULL); char bn[80]; size_t bl;
+    memset(&si, 0, sizeof si); si.cb = sizeof si; si.dwFlags = STARTF_USESTDHANDLES; si.hStdOutput = si.hStdError = h; _snwprintf(c, 900, L"reg.exe %ls", args); if (CreateProcessW(NULL, c, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) { if (WaitForSingleObject(pi.hProcess, 6000)) { TerminateProcess(pi.hProcess, 9998); WaitForSingleObject(pi.hProcess, 3000); } GetExitCodeProcess(pi.hProcess, &x); CloseHandle(pi.hProcess); CloseHandle(pi.hThread); }
+    SetFilePointer(h, 0, NULL, FILE_BEGIN); ReadFile(h, b, sizeof b - 1, &n, NULL); b[n] = 0; CloseHandle(h); sprintf(bn, "%ls", base); bl = strlen(bn); for (i = 0; i < n && m < cap - 8; i++) { if (!_strnicmp(b + i, bn, bl)) { memcpy(o + m, "<BASE>", 6); m += 6; i += (DWORD)bl - 1; } else if (b[i] == '\r') { o[m++] = '\\'; o[m++] = 'r'; } else if (b[i] == '\n') { o[m++] = '\\'; o[m++] = 'n'; } else o[m++] = b[i] == '\t' ? '>' : b[i] ? b[i] : '0'; } o[m] = 0; return (int)x;
+}
+static HKEY t_a, t_b; static int t_f; static volatile LONG t_r; static DWORD WINAPI t_thread(void *p) { (void)p; t_r = -1; switch (t_f) { case 0: t_r = (LONG)SHCopyKeyW(t_a, NULL, t_b, 0); break; case 1: t_r = RegCopyTreeW(t_a, NULL, t_b); break; case 3: t_r = RegDeleteTreeW(t_a, NULL); break; default: t_r = (LONG)SHDeleteKeyW(HKEY_CURRENT_USER, K(L"P")); } return 0; }
+static void clean(void) { rmlink(L"P\\m"); rmlink(L"D\\m"); RegDeleteTreeW(HKEY_CURRENT_USER, base); }
+static void grp_back(int arg)
+{
+    static const char *const fn[] = { "SHCopyKeyW", "RegCopyTreeW", "reg_copy_/s", "RegDeleteTreeW", "SHDeleteKeyW", "reg_delete" }, *const tn[] = { "link_beside", "link_to_nothing", "link_to_itself", "link_to_the_tree" }; int f, t, no = 0; static char o[1500]; (void)arg;
+    for (t = 0; t < 4; t++) for (f = 0; f < 6; f++) if (++no, CASE("%s.%s", tn[t], fn[f])) {
+        LONG e; WCHAR a[900]; HANDLE h; int late = 0; o_[0] = 0; newbase(no); put_v(L"P", L"v", L"p"); put_v(L"P\\a", L"v", L"a"); put_v(L"P\\z", L"v", L"z"); put_v(L"other\\o", L"v", L"o"); put_v(L"D", L"d", L"d"); e = mklink(L"P\\m", t == 0 ? L"other" : t == 1 ? L"nothing" : t == 2 ? L"P\\m" : L"P"); SAY("link=%ld", (long)e);
+        if (f == 2 || f == 5) { if (f == 2) _snwprintf(a, 900, L"copy HKCU\\%ls HKCU\\%ls /s /f", K(L"P"), K(L"D")); else _snwprintf(a, 900, L"delete HKCU\\%ls /f", K(L"P")); SAY(" exit code=%d", tool(a, o, 700)); SAY(" [%s]", o); }
+        else { RegOpenKeyExW(HKEY_CURRENT_USER, K(L"P"), 0, KEY_ALL_ACCESS, &t_a); RegOpenKeyExW(HKEY_CURRENT_USER, K(L"D"), 0, KEY_ALL_ACCESS, &t_b); t_f = f; if (f == 4) RegCloseKey(t_a); h = CreateThread(NULL, 0, t_thread, NULL, 0, NULL); late = WaitForSingleObject(h, 6000) != 0; SAY(" result=%ld%s", (long)t_r, late ? " DOES NOT END in 6 s" : ""); CloseHandle(h); if (f != 4) RegCloseKey(t_a); RegCloseKey(t_b); }
+        if (t != 3 || f < 3) { if (t == 3) rmlink(L"P\\m"); show("P", L"P"); } show("D", L"D"); show("other", L"other"); put_row(); clean(); if (late) NEXT_PROCESS(); }
+}
+static void grp_query(int arg)
+{
+    static const char *const tn[] = { "link_beside", "link_to_nothing", "link_to_itself", "link_to_the_tree", "no_link" }, *const an[] = { "/s", "", "/s_/f_v" }; static const WCHAR *const av[] = { L"/s", L"", L"/s /f v" }; int t, a, no = 100; static char o[4500]; (void)arg;
+    for (t = 0; t < 5; t++) for (a = 0; a < 3; a++) if (++no, CASE("reg_query_%s.%s", an[a], tn[t])) { LONG e = 0; WCHAR c[900]; o_[0] = 0; newbase(no); put_v(L"P", L"v", L"p"); put_v(L"P\\a", L"v", L"a"); put_v(L"P\\z", L"v", L"z"); put_v(L"other\\o", L"v", L"o"); if (t < 4) e = mklink(L"P\\m", t == 0 ? L"other" : t == 1 ? L"nothing" : t == 2 ? L"P\\m" : L"P"); _snwprintf(c, 900, L"query HKCU\\%ls %ls", K(L"P"), av[a]); { int x = tool(c, o, 3800); SAY("link=%ld exit code=%d [%s]", (long)e, x, o); } put_row(); clean(); }
+    for (t = 0; t < 4; t++) if (++no, CASE("calls.%s", tn[t])) { HKEY k = NULL, l = NULL; DWORD n, c = 0, v = 0; WCHAR w[100]; o_[0] = 0; newbase(no); put_v(L"P", L"v", L"p"); put_v(L"other\\o", L"v", L"o"); SAY("link=%ld", (long)mklink(L"P\\m", t == 0 ? L"other" : t == 1 ? L"nothing" : t == 2 ? L"P\\m" : L"P")); SAY(" RegOpenKeyEx=%ld", (long)RegOpenKeyExW(HKEY_CURRENT_USER, K(L"P\\m"), 0, KEY_READ, &k)); SAY(" with OPEN_LINK=%ld", (long)RegOpenKeyExW(HKEY_CURRENT_USER, K(L"P\\m"), REG_OPTION_OPEN_LINK, KEY_READ, &l)); if (l) { RegQueryInfoKeyW(l, NULL, NULL, NULL, &c, NULL, NULL, &v, NULL, NULL, NULL, NULL); SAY(" subkeys=%lu values=%lu", c, v); RegCloseKey(l); } if (k) RegCloseKey(k); { HKEY x = NULL; DWORD disp = 9; SAY(" RegCreateKeyEx=%ld", (long)RegCreateKeyExW(HKEY_CURRENT_USER, K(L"P\\m"), 0, NULL, 0, KEY_READ, NULL, &x, &disp)); SAY(" disposition=%lu", disp); if (x) RegCloseKey(x); } SAY(" RegDeleteKey=%ld", (long)RegDeleteKeyW(HKEY_CURRENT_USER, K(L"P\\m"))); RegOpenKeyExW(HKEY_CURRENT_USER, K(L"P"), 0, KEY_READ, &k); SAY(" afterwards:"); for (c = 0; n = 100, !RegEnumKeyExW(k, c, w, &n, NULL, NULL, NULL, NULL); c++) SAY(" %ls", w); RegCloseKey(k); show("other", L"other"); show("nothing", L"nothing"); put_row(); clean(); }
+}
+static void grp_nul(int arg)
+{
+    static const char *const fn[] = { "SHCopyKeyW", "RegCopyTreeW", "reg_copy", "reg_query", "reg_delete_/va", "reg_export", "RegEnumValueW", "reg_delete_/ve" }; int f, no = 200; static char o[3000]; (void)arg;
+    for (f = 0; f < 8; f++) if (++no, CASE("%s", fn[f])) { HKEY s, d; UStr u; static const struct { WCHAR n[4]; USHORT l; const WCHAR *t; } v[] = { { { 0, 'v' }, 4, L"nul-v" }, { { 'a', 0, 'b' }, 6, L"a-nul-b" }, { { 'n' }, 2, L"normal" }, { { 0 }, 2, L"nul" } }; int i; WCHAR a[900]; LONG r = -1; o_[0] = 0; newbase(no); put_v(L"P", L"", L"default"); put_v(L"P", L"a", L"plain-a"); put_v(L"D", L"", L"old default"); put_v(L"D", L"a", L"old a"); RegOpenKeyExW(HKEY_CURRENT_USER, K(L"P"), 0, KEY_ALL_ACCESS, &s); RegOpenKeyExW(HKEY_CURRENT_USER, K(L"D"), 0, KEY_ALL_ACCESS, &d);
+        for (i = 0; i < 4; i++) { u.Buffer = (WCHAR *)v[i].n; u.Length = u.MaximumLength = v[i].l; r = NT(LONG, "NtSetValueKey", HANDLE, UStr *, ULONG, ULONG, const void *, ULONG)(s, &u, 0, REG_SZ, v[i].t, (ULONG)(wcslen(v[i].t) + 1) * 2); SAY("%s%08lX", i ? "," : "set=", (unsigned long)r); } o[0] = 0;
+        if (f == 0) SAY(" result=%ld", (long)SHCopyKeyW(s, NULL, d, 0)); if (f == 1) SAY(" result=%ld", (long)RegCopyTreeW(s, NULL, d)); if (f == 2) _snwprintf(a, 900, L"copy HKCU\\%ls HKCU\\%ls /f", K(L"P"), K(L"D")); if (f == 3) _snwprintf(a, 900, L"query HKCU\\%ls", K(L"P")); if (f == 4) _snwprintf(a, 900, L"delete HKCU\\%ls /va /f", K(L"P")); if (f == 7) _snwprintf(a, 900, L"delete HKCU\\%ls /ve /f", K(L"P")); if (f == 5) { WCHAR p[MAX_PATH]; _snwprintf(a, 900, L"export HKCU\\%ls \"%ls\" /y", K(L"P"), path_in(p, L"x.reg")); } if (f >= 2 && f != 6) { int x = tool(a, o, 2500); SAY(" exit code=%d [%s]", x, o); }
+        if (f == 5) { WCHAR p[MAX_PATH]; static WCHAR t[2000]; DWORD n = 0, j; HANDLE h = CreateFileW(path_in(p, L"x.reg"), GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL); memset(t, 0, sizeof t); ReadFile(h, t, sizeof t - 2, &n, NULL); CloseHandle(h); SAY(" file:"); for (j = 0; j < n / 2; j++) if (t[j] == 0) SAY("<0>"); else if (t[j] == '\n') SAY("\\n"); else if (t[j] >= 32 && t[j] < 127) SAY("%c", (char)t[j]); }
+        show("P", L"P"); show("D", L"D"); { char *q; char bn[80]; sprintf(bn, "%ls", base); while ((q = strstr(o_, bn)) != NULL) { memmove(q + 6, q + strlen(bn), strlen(q + strlen(bn)) + 1); memcpy(q, "<BASE>", 6); } } put_row(); RegCloseKey(s); RegCloseKey(d); clean(); }
+}
+static const Group groups[] = { { "query", grp_query, 0, 0, 25000 }, { "nul", grp_nul, 0, 0, 15000 }, { "back", grp_back, 0, 0, 45000 } };
+int main(int argc, char **argv) { (void)grp_env; (void)guarded; (void)sv_run; return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440reglink"); }
+static void sv_work(int mode) { (void)mode; }
