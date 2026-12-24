@@ -22,10 +22,10 @@ recorded; run it again with other programs before you plan work from it.
 
 ## Known differences
 
-- **32-bit programs: `NtSetInformationProcess(ProcessInstrumentationCallback)`** returns `STATUS_NOT_SUPPORTED` (for another
-  process without `SeDebugPrivilege`: `STATUS_PRIVILEGE_NOT_HELD`) and success for none. Windows 11 26100 takes the first
-  DWORD of the buffer as a 32-bit callback and calls it with ECX = where to go on (`q1440.cb32.*`). 64-bit
-  programs have the real callback (`src/instrcb.cpp`); it is not called for `KiUserCallbackDispatcher`, because user32 makes no win32k system calls here, nor for Win32 functions, whose ntdll calls
+- **32-bit programs: `NtSetInformationProcess(ProcessInstrumentationCallback)`** works for the caller itself (system calls only:
+  exceptions, APCs and new threads do not go through the callback, Windows' answer there is not recorded). For another process it
+  returns `STATUS_NOT_SUPPORTED` (without `SeDebugPrivilege`: `STATUS_PRIVILEGE_NOT_HELD`) and success for none. 64-bit
+  programs: `src/instrcb.cpp`; it is not called for `KiUserCallbackDispatcher`, because user32 makes no win32k system calls here, nor for Win32 functions, whose ntdll calls
   are direct calls inside the runtime.
 - **VMR-9 renderless on a Direct3D 9 device without `D3DCREATE_MULTITHREADED`**: Windows requires the flag. DXVK does not lock
   such a device, so the frames uploaded by the streaming thread race the game's drawing (logged once).

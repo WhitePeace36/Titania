@@ -4851,7 +4851,7 @@ static WINAPI BOOL tt_SetProcessInformation(HANDLE p, int cls, void *info, DWORD
 /* Mitigation policies: thin wrappers over NtQuery/NtSetInformationProcess(ProcessMitigationPolicy, 52), which keeps
  * the one state (ntdll.cpp: recorded, not enforced, never cleared). DEP is always on and permanent
  * (SetProcessDEPPolicy): reported as such, and a 64-bit process cannot set it (ERROR_NOT_SUPPORTED), a 32-bit one
- * is refused (ERROR_ACCESS_DENIED); the options mask reports none. */
+ * is refused (ERROR_ACCESS_DENIED for no flag, else ERROR_INVALID_PARAMETER). */
 static __attribute__((noinline)) BOOL mitigation_via_nt(void *fn, bool set, HANDLE p, int policy, DWORD *flags)
 {
     struct mit_t { DWORD policy, flags; };
@@ -4882,7 +4882,8 @@ static WINAPI BOOL tt_GetProcessMitigationPolicy(HANDLE p, int policy, void *buf
     if (!buf || policy < 0 || policy > 18 || (policy == 5 ? len != 8 && len != 16 : len != (policy == 0 ? 8u : 4u))) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     if (policy == 5) {
         if (!tt_mem_writable(buf, len)) return set_error_ret(ERROR_NOACCESS, FALSE);
-        memset(buf, 0, len);
+        static const uint64_t known[2] = { 0x3333333333333303ull, 0x0333333333333330ull };   /* (recorded, sweep240) */
+        memcpy(buf, known, len);
         return TRUE;
     }         /* ProcessMitigationOptionsMask: system-wide, ignores handle */
     if (p != (HANDLE)(LONG_PTR)-1) {
@@ -4896,18 +4897,19 @@ static WINAPI BOOL tt_GetProcessMitigationPolicy(HANDLE p, int policy, void *buf
     if (policy == 0) { ((DWORD *)buf)[0] = 1 | 2; ((BOOLEAN *)buf)[4] = TRUE; return TRUE; }
     DWORD f;
     if (!mitigation_nt(false, p, policy, &f)) return FALSE;
-    if (policy == 18) f |= 1;   /* ProcessSEHOPPolicy: EnableSehop, the system default Windows reports */
+    if (policy == 18) f |= 1;   /* ProcessSEHOPPolicy: EnableSehop, the system default Windows reports (another process's too) */
     *(DWORD *)buf = f;
     return TRUE;
 }
 static WINAPI BOOL tt_SetProcessMitigationPolicy(int policy, void *buf, SIZE_T len)
 {
-    if (!buf || policy < 0 || policy > 18 || policy == 5 || len != (policy == 0 ? 8u : 4u)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    if (policy == 0) return set_error_ret(TT_64 ? ERROR_NOT_SUPPORTED : ERROR_ACCESS_DENIED, FALSE);
-    if (policy == 17) return set_error_ret(ERROR_NOT_SUPPORTED, FALSE);
+    if (!buf || policy < 0 || policy == 5 || policy >= 17) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (policy == 0 && TT_64) return set_error_ret(ERROR_NOT_SUPPORTED, FALSE);   /* before the length (recorded, sweep240) */
+    if (len != (policy == 0 ? 8u : 4u)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     if (!tt_mem_readable(buf, len)) return set_error_ret(ERROR_NOACCESS, FALSE);
     DWORD f = 0;
     memcpy(&f, buf, sizeof f);
+    if (policy == 0) return set_error_ret(f ? ERROR_INVALID_PARAMETER : ERROR_ACCESS_DENIED, FALSE);
     return mitigation_nt(true, (HANDLE)(LONG_PTR)-1, policy, &f);
 }
 static __attribute__((noinline)) BOOL get_handle_count_via_nt(void *fn, HANDLE p, DWORD *count)

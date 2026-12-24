@@ -48,6 +48,7 @@
 #include <sys/syscall.h>
 #include <linux/futex.h>
 #include "util/io_closed.h"
+#include "util/wow64_out.h"
 #include <time.h>
 #include <unistd.h>
 #include <vector>
@@ -2369,6 +2370,7 @@ static WINAPI NTSTATUS tt_NtCancelIoFileEx(HANDLE h, IOSB_ *req, IOSB_ *iosb)
 }
 /* Named IoCompletion registry + NtAllocateReserveObject ('RESV', distinct from KTM 'R') */
 static LONG iocp_ref(HANDLE h, DWORD need_right, tt::Ref &o);
+extern NTSTATUS tt_nt_own_list_name(const void *oa);   /* ntdll_obj.cpp */
 namespace {
 constexpr int RESERVE_KIND = 0x52455356;
 struct reserve_obj { ULONG type; }; /* 0 = UserApc, 1 = IoCompletion */
@@ -2404,6 +2406,15 @@ std::u16string iocp_norm_name(const std::u16string &s, bool ci)
     std::u16string r = s;
     for (auto &c : r) if (c >= u'A' && c <= u'Z') c = (char16_t)(c + 32);
     return r;
+}
+/* the name of a new object against everything that is not in these lists; name: as given, not empty */
+LONG iocp_new_name(const IOCP_OA_ &oa_copy, std::u16string &name)
+{
+    UNICODE_STRING us = {};
+    us.Length = us.MaximumLength = (USHORT)(name.size() * 2);
+    us.Buffer = (WCHAR *)name.data();
+    IOCP_OA_ c = oa_copy; c.ObjectName = &us;
+    return (LONG)tt_nt_own_list_name(&c);
 }
 LONG iocp_expand_root(const IOCP_OA_ &oa_copy, std::u16string &name, bool &has_name, bool is_create = true)
 {
@@ -2443,7 +2454,7 @@ bool tt_iocp_object_name(const tt_object *o, std::u16string &out)
     return false;
 }
 
-static WINAPI LONG tt_NtCreateIoCompletion(HANDLE *out, DWORD access, void *oa, ULONG threads)
+static LONG create_iocp(HANDLE *out, DWORD access, void *oa, ULONG threads)
 {
     (void)threads;
     NTSTATUS pst = 0;
@@ -2452,6 +2463,7 @@ static WINAPI LONG tt_NtCreateIoCompletion(HANDLE *out, DWORD access, void *oa, 
     std::u16string name_u16;
     bool has_name = false;
     if (oa) {
+        if (tt_oa_misaligned(oa)) return (LONG)0x80000002; /* STATUS_DATATYPE_MISALIGNMENT */
         if (!iocp_probe_read_range(oa, sizeof oa_copy, &pst)) return (LONG)pst;
         memcpy(&oa_copy, oa, sizeof oa_copy);
         if (!tt_oa_header_ok(oa_copy.Length, oa_copy.Attributes)) return (LONG)0xC000000D;                 /* STATUS_INVALID_PARAMETER */
@@ -2461,13 +2473,14 @@ static WINAPI LONG tt_NtCreateIoCompletion(HANDLE *out, DWORD access, void *oa, 
             memcpy(&us, oa_copy.ObjectName, sizeof us);
             if (us.Length && ((uintptr_t)us.Buffer & 1)) return (LONG)0x80000002; /* STATUS_DATATYPE_MISALIGNMENT */
             if (us.Length && !iocp_probe_read_range(us.Buffer, us.Length, &pst)) return (LONG)pst;
-            if ((us.Length & 1) || us.Length >= 0xFFFE || us.Length > us.MaximumLength) return (LONG)0xC0000033; /* STATUS_OBJECT_NAME_INVALID */
+            if ((us.Length & 1) || us.Length >= 0xFFFE) return (LONG)0xC0000033; /* STATUS_OBJECT_NAME_INVALID */
             if (us.Length) {
                 name_u16.resize(us.Length / 2);
                 memcpy(name_u16.data(), us.Buffer, us.Length);
                 has_name = true;
             }
         }
+        if (LONG nst = has_name ? iocp_new_name(oa_copy, name_u16) : 0) return nst;
         if (LONG rst = iocp_expand_root(oa_copy, name_u16, has_name, true)) return rst;
     }
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
@@ -2562,13 +2575,12 @@ static WINAPI LONG tt_NtCreateIoCompletion(HANDLE *out, DWORD access, void *oa, 
     return 0;
 }
 
-static WINAPI LONG tt_NtOpenIoCompletion(HANDLE *out, DWORD access, const void *oa)
+static WINAPI LONG tt_NtCreateIoCompletion(HANDLE *out, DWORD access, void *oa, ULONG threads) { return tt_wow64_out(create_iocp(out, access, oa, threads), out, oa); }
+
+static LONG open_iocp(HANDLE *out, DWORD access, const void *oa)
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof *out, &pst)) return (LONG)pst;
-#if !TT_64
-    if (!oa) { HANDLE zero = NULL; memcpy(out, &zero, sizeof zero); return (LONG)0xC000000D; }
-#endif
     if (!oa || !iocp_probe_read_range(oa, sizeof(IOCP_OA_), &pst)) return oa ? (LONG)pst : (LONG)0xC000000D;
     IOCP_OA_ oa_copy = {};
     memcpy(&oa_copy, oa, sizeof oa_copy);
@@ -2586,11 +2598,9 @@ static WINAPI LONG tt_NtOpenIoCompletion(HANDLE *out, DWORD access, const void *
         memcpy(name_u16.data(), us.Buffer, us.Length);
     }
     bool has_name = !name_u16.empty();
+    std::u16string given = name_u16;
     if (LONG rst = iocp_expand_root(oa_copy, name_u16, has_name, false)) return rst;
     if (!has_name) return (LONG)0xC000003B;
-#if !TT_64
-    { HANDLE zero = NULL; memcpy(out, &zero, sizeof zero); }
-#endif
     bool ci = (oa_copy.Attributes & 0x40) != 0;
     std::u16string key = iocp_norm_name(name_u16, ci);
     tt::Ref found;
@@ -2605,7 +2615,10 @@ static WINAPI LONG tt_NtOpenIoCompletion(HANDLE *out, DWORD access, const void *
             }
         }
     }
-    if (!found) return (LONG)0xC0000034; /* STATUS_OBJECT_NAME_NOT_FOUND */
+    if (!found) {
+        const LONG nst = iocp_new_name(oa_copy, given);   /* another type's, or no such directory */
+        return nst && nst != (LONG)0xC0000022 ? nst : (LONG)0xC0000034; /* STATUS_OBJECT_NAME_NOT_FOUND */
+    }
     if (!access) return (LONG)0xC0000022; /* STATUS_ACCESS_DENIED */
     extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
     DWORD granted_sd = 0;
@@ -2620,6 +2633,8 @@ static WINAPI LONG tt_NtOpenIoCompletion(HANDLE *out, DWORD access, const void *
     memcpy(out, &h, sizeof h);
     return 0;
 }
+
+static WINAPI LONG tt_NtOpenIoCompletion(HANDLE *out, DWORD access, const void *oa) { return tt_wow64_out(open_iocp(out, access, oa), out, oa); }
 
 static WINAPI LONG tt_NtQueryIoCompletion(HANDLE h, ULONG info_class, void *buf, ULONG len, ULONG *ret_len)
 {
@@ -2882,7 +2897,7 @@ bool wcp_target_waitable(const tt_object *o)
 }
 } // namespace
 
-static WINAPI LONG tt_NtCreateWaitCompletionPacket(HANDLE *out, DWORD access, const void *oa)
+static LONG create_wcp(HANDLE *out, DWORD access, const void *oa)
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof *out, &pst)) return (LONG)pst;
@@ -2890,6 +2905,7 @@ static WINAPI LONG tt_NtCreateWaitCompletionPacket(HANDLE *out, DWORD access, co
     std::u16string name_u16;
     bool has_name = false;
     if (oa) {
+        if (tt_oa_misaligned(oa)) return (LONG)0x80000002; /* STATUS_DATATYPE_MISALIGNMENT */
         if (!iocp_probe_read_range(oa, sizeof oa_copy, &pst)) return (LONG)pst;
         memcpy(&oa_copy, oa, sizeof oa_copy);
         if (!tt_oa_header_ok(oa_copy.Length, oa_copy.Attributes)) return (LONG)0xC000000D;                 /* STATUS_INVALID_PARAMETER */
@@ -2897,7 +2913,8 @@ static WINAPI LONG tt_NtCreateWaitCompletionPacket(HANDLE *out, DWORD access, co
             if (!iocp_probe_read_range(oa_copy.ObjectName, sizeof(UNICODE_STRING), &pst)) return (LONG)pst;
             UNICODE_STRING us;
             memcpy(&us, oa_copy.ObjectName, sizeof us);
-            if ((us.Length & 1) || us.Length > us.MaximumLength) return (LONG)0xC0000033; /* STATUS_OBJECT_NAME_INVALID */
+            if (us.Length && ((uintptr_t)us.Buffer & 1)) return (LONG)0x80000002; /* STATUS_DATATYPE_MISALIGNMENT */
+            if (us.Length & 1) return (LONG)0xC0000033; /* STATUS_OBJECT_NAME_INVALID */
             if (us.Length) {
                 if (!iocp_probe_read_range(us.Buffer, us.Length, &pst)) return (LONG)pst;
                 name_u16.resize(us.Length / 2);
@@ -2905,6 +2922,7 @@ static WINAPI LONG tt_NtCreateWaitCompletionPacket(HANDLE *out, DWORD access, co
                 has_name = true;
             }
         }
+        if (LONG nst = has_name ? iocp_new_name(oa_copy, name_u16) : 0) return nst;
         if (LONG rst = iocp_expand_root(oa_copy, name_u16, has_name)) return rst;
     }
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
@@ -2994,6 +3012,8 @@ static WINAPI LONG tt_NtCreateWaitCompletionPacket(HANDLE *out, DWORD access, co
     if (!tt_poke_copy(out, &h, sizeof h)) { tt_handle_close_if(h, o); return (LONG)0xC0000005; }
     return 0;
 }
+
+static WINAPI LONG tt_NtCreateWaitCompletionPacket(HANDLE *out, DWORD access, const void *oa) { return tt_wow64_out(create_wcp(out, access, oa), out, oa); }
 
 static WINAPI LONG tt_NtAssociateWaitCompletionPacket(HANDLE wcp_h, HANDLE iocp_h, HANDLE target_h,
                                                      void *key_ctx, void *apc_ctx, LONG io_status,

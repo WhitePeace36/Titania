@@ -227,6 +227,7 @@ NTSTATUS probe_oa_copy(const OA *oa, probed_oa *out, bool capture_sd)
 {
     out->present = false;
     if (!oa) return ST_SUCCESS;
+    if (capture_sd && tt_oa_misaligned(oa)) return (NTSTATUS)0x80000002; /* STATUS_DATATYPE_MISALIGNMENT */
     NTSTATUS st = ST_ACCESS_VIOLATION;
     if (!probe_read_val(oa, &out->oa, &st)) return st;
     if (!tt_oa_header_ok(out->oa.Length, out->oa.Attributes)) return ST_INVALID_PARAMETER;
@@ -1172,8 +1173,7 @@ static NTSTATUS open_section(HANDLE *out, DWORD access, const OA *oa, const void
 {
     NTSTATUS pst = ST_ACCESS_VIOLATION;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
-    HANDLE zero = NULL;
-    memcpy(out, &zero, sizeof zero);   /* Win11 26100 NtOpenSection zeroes *out on entry */
+    if (TT_64) { HANDLE zero = NULL; memcpy(out, &zero, sizeof zero); }   /* Win11 26100 NtOpenSection zeroes *out on entry; WoW64: tt_wow64_out */
     probed_oa poa;
     if (NTSTATUS st = probe_oa_copy(oa, &poa, false)) return st;
     const OA *safe_oa = poa.present ? &poa.local_oa : NULL;
@@ -1198,7 +1198,7 @@ static NTSTATUS open_section(HANDLE *out, DWORD access, const OA *oa, const void
 }
 static WINAPI NTSTATUS tt_NtOpenSection(HANDLE *out, DWORD access, const OA *oa)
 {
-    return open_section(out, access, oa, __builtin_return_address(0));
+    return tt_wow64_out(open_section(out, access, oa, __builtin_return_address(0)), out, oa);
 }
 static WINAPI NTSTATUS tt_NtMapViewOfSection(HANDLE sec, HANDLE process, void **base, ULONG_PTR zero_bits, SIZE_T commit,
                                              const LARGE_INTEGER *offset, SIZE_T *size, int inherit, ULONG alloc_type, ULONG prot)

@@ -1567,6 +1567,21 @@ int tt_kernel_info_caller(void)
     token_unref(t);
     return r;
 }
+/* is Administrators an enabled group of the effective token */
+bool tt_admin_enabled(void)
+{
+    TokRef t((HANDLE)(LONG_PTR)-6);
+    if (!t) return false;
+    tt::ScopedLock l(t.t->lock);
+    return token_has_sid(t.t, make_sid(5, { 32, 544 }).b, false);
+}
+/* the SID of the user this process runs as */
+std::string tt_process_user_sid(void)
+{
+    TokRef t((HANDLE)(LONG_PTR)-4);
+    const sid_buf s = t ? token_user_sid(t.t) : user_sid();
+    return std::string((const char *)s.b, sid_len(s.b));
+}
 /* is a privilege (by LUID) held and enabled in the effective token (the thread's, else the process's) */
 bool tt_privilege_enabled(DWORD luid)
 {

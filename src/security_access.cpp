@@ -620,6 +620,7 @@ static WINAPI BOOL tt_CreateRestrictedToken(HANDLE h, DWORD flags, DWORD ndis, v
         n->restrict_sids.push_back(b); n->nrestrict++;
     }
     /* SidsToDisable: those of the user and its groups become deny-only (unknown SIDs are ignored) */
+    if (flags & 4 /* LUA_TOKEN */) dis_sids.push_back(make_sid(5, { 32, 544 }));   /* Administrators (recorded, sweep251; bug: stayed enabled) */
     group_def g[MAX_GROUPS]; int ng = token_base_groups(n, g);
     sid_buf usr = token_user_sid(n);
     for (const sid_buf &b : dis_sids) {
