@@ -2379,7 +2379,9 @@ static WINAPI LONG tt_WinVerifyTrust(HWND h, const GUID *action, void *data)
         }
         char g[40] = "NULL";
         if (action && tt_mem_readable(action, sizeof *action))
-            snprintf(g, sizeof g, "%08x-%04x-%04x-%02x%02x", (unsigned)action->a, action->b, action->c, action->d[0], action->d[1]);
+            snprintf(g, sizeof g, "%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                     (unsigned)action->a, action->b, action->c, action->d[0], action->d[1],
+                     action->d[2], action->d[3], action->d[4], action->d[5], action->d[6], action->d[7]);
         tt_log("WinVerifyTrust(%s, action %s, state action %u, prov flags %#x) from %p -> %#x\n", subj.c_str(), g,
                (d && tt_mem_readable(d, offsetof(WINTRUST_DATA_, dwProvFlags) + sizeof(DWORD))) ? (unsigned)d->dwStateAction : 0u,
                (d && tt_mem_readable(d, offsetof(WINTRUST_DATA_, dwProvFlags) + sizeof(DWORD))) ? (unsigned)d->dwProvFlags : 0u,

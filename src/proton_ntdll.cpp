@@ -585,7 +585,6 @@ static WINAPI NTSTATUS tt_NtQueryInformationToken(HANDLE token, int cls, void *i
     case 47: /* TokenIsSandboxed */
     case 48: /* TokenIsAppSilo */
         return emit_zero(4);
-    case 30: /* TokenCapabilities (empty TOKEN_GROUPS) */
     case 37: /* TokenDeviceGroups (empty TOKEN_GROUPS) */
     case 41: /* TokenProcessTrustLevel (NULL PSID) */
         return emit_zero((ULONG)sizeof(void *));

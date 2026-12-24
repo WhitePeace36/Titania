@@ -174,6 +174,10 @@ struct token {
     bool primary_in_use;         /* token is already assigned as a process primary token */
     uint8_t acct;                /* TOK_ACCT_USER or NT AUTHORITY\{System,LocalService,NetworkService} */
     bool src_advapi;             /* LogonUser token: TokenSource "Advapi  " instead of "User32 " */
+    bool lua;                    /* pure LUA_TOKEN (CreateRestrictedToken / NtFilterToken): elevatable by manifest/msiexec */
+    bool appcontainer;           /* NtCreateLowBoxToken / CreateAppContainerToken */
+    sid_buf pkg_sid;             /* TokenAppContainerSid (S-1-15-2-...) when appcontainer */
+    std::vector<group_def> caps; /* TokenCapabilities */
 };
 inline DWORD token_session(const token *tk) { return tk->other_session ? !tt_session_id() : tt_session_id(); }
 struct out_buf { uint8_t *p; DWORD cap, len; };
@@ -331,6 +335,7 @@ int token_groups(group_def *out);
 HANDLE token_handle(token *t, DWORD access);
 bool token_has_sid(const token *t, const void *sid, bool deny);
 void token_deny_sid(token *t, const void *sid);
+void token_apply_lua(token *t, bool pure_lua);
 bool token_restrict(token *t, ULONG flags, const std::vector<sid_buf> &sids);
 DWORD token_il(const token *t);
 sid_buf token_integrity(const token *t);

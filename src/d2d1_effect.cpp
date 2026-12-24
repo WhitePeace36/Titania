@@ -2163,7 +2163,11 @@ HRESULT effect_create(Device *d, const GUID &clsid, tt::IUnknown **out, std::sha
         if (auto *reg = static_cast<CustomRegistry *>(d->factory->custom_effects))
             for (const auto &it : reg->list) if (it->clsid == g) { cd = it; break; }
     }
-    if (!cd) { TT_FIXME("d2d1: effect %08x-... is not implemented\n", (unsigned)g.d1); return (HRESULT)0x80070490u; /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */ }
+    if (!cd) {
+        TT_FIXME("d2d1: effect %08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x is not implemented\n",
+                 (unsigned)g.d1, g.d2, g.d3, g.d4[0], g.d4[1], g.d4[2], g.d4[3], g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
+        return (HRESULT)0x80070490u; /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */
+    }
     tt::IUnknown *unk = nullptr;
     HRESULT hr;
     { tt::AppCall ac; hr = cd->factory(&unk); }

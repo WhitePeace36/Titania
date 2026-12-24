@@ -71,11 +71,11 @@ struct token_snap {
     DWORD kind = 0;
     uint32_t deny_only = 0;
     DWORD il = 0;
-    bool priv_sec = false, priv_take_own = false, write_restricted = false;
-    sid_buf user;
+    bool priv_sec = false, priv_take_own = false, write_restricted = false, appcontainer = false;
+    sid_buf user, pkg_sid;
     int ngroups = 0;
     group_def groups[MAX_GROUPS];
-    std::vector<sid_buf> restrict_sids;
+    std::vector<sid_buf> restrict_sids, cap_sids;
 };
 static token_snap snap_token(const token *tk)
 {
@@ -96,6 +96,12 @@ static token_snap snap_token(const token *tk)
     if (sys) { s.groups[s.ngroups++] = { make_sid(5, { 18 }), 7 }; s.il = 16384; }
     if (tk->nrestrict) s.restrict_sids = tk->restrict_sids;
     s.write_restricted = tk->write_restricted;
+    s.appcontainer = tk->appcontainer;
+    if (tk->appcontainer) {
+        s.pkg_sid = tk->pkg_sid;
+        s.cap_sids.reserve(tk->caps.size());
+        for (const group_def &c : tk->caps) s.cap_sids.push_back(c.sid);
+    }
     return s;
 }
 static bool snap_has_sid(const token_snap &s, const void *sid, bool deny)
@@ -170,6 +176,63 @@ bool tt_sec::dacl_has_owner_rights(const ACL_ *acl, const GUID *const *types, in
     }
     return false;
 }
+/* true if acl is tt_key_security's default HKLM/HKCU DACL (which on Win11 grants ALL APPLICATION PACKAGES KEY_READ: RUN30 KV #2) */
+static bool dacl_is_default_key(const ACL_ *acl, const sid_buf &user)
+{
+    if (acl->AceCount != 3 && acl->AceCount != 4) return false;
+    sid_buf sys = make_sid(5, { 18 }), admins = make_sid(5, { 32, 544 });
+    sid_buf tail = acl->AceCount == 3 ? make_sid(5, { 32, 545 }) : make_sid(5, { 12 });
+    const BYTE *p = (const BYTE *)(acl + 1);
+    for (WORD i = 0; i < acl->AceCount; i++) {
+        WORD sz; DWORD mask; memcpy(&sz, p + 2, 2); memcpy(&mask, p + 4, 4);
+        if (p[0] != 0 || p[1] != 2 /* CONTAINER_INHERIT_ACE */) return false;
+        const BYTE *sid = p + 8;
+        if (acl->AceCount == 3) {
+            if (i == 0 && (mask != 0xF003Fu || !sid_eq(sid, sys.b))) return false;
+            if (i == 1 && (mask != 0xF003Fu || !sid_eq(sid, admins.b))) return false;
+            if (i == 2 && (mask != 0x20019u || !sid_eq(sid, tail.b))) return false;
+        } else {
+            if (i == 0 && (mask != 0xF003Fu || !sid_eq(sid, user.b))) return false;
+            if (i == 1 && (mask != 0xF003Fu || !sid_eq(sid, sys.b))) return false;
+            if (i == 2 && (mask != 0xF003Fu || !sid_eq(sid, admins.b))) return false;
+            if (i == 3 && (mask != 0x20019u || !sid_eq(sid, tail.b))) return false;
+        }
+        p += sz;
+    }
+    return true;
+}
+/* AppContainer DACL pass (RUN23 FV #6 DELR3-3, RUN30 KZ #3-5): union of non-inherit-only ALLOW ACEs matching
+ * the token's package SID, ALL APPLICATION PACKAGES (S-1-15-2-1), ALL RESTRICTED APPLICATION PACKAGES (S-1-15-2-2),
+ * or any of the token's capabilities; DENY ACEs for package SIDs do not override ALLOW ALL APPLICATION PACKAGES. */
+static DWORD dacl_appcontainer_pass(const ACL_ *acl, const token_snap &tk, const GUID *const *types, int ntypes,
+                                    bool map_ace, const GENERIC_MAPPING_ *map)
+{
+    sid_buf all_pkg = make_sid(15, { 2, 1 }), all_rpkg = make_sid(15, { 2, 2 });
+    DWORD ac_granted = 0;
+    const BYTE *p = (const BYTE *)(acl + 1);
+    for (WORD i = 0; i < acl->AceCount; i++) {
+        WORD sz; memcpy(&sz, p + 2, 2);
+        if (!(p[1] & 0x08 /* INHERIT_ONLY_ACE */)) {
+            BYTE t = p[0];
+            if (t == 0 || t == 5) {
+                const BYTE *sid;
+                if (ace_type_applies(p, types, ntypes, &sid)) {
+                    bool match = sid_eq(sid, tk.pkg_sid.b) || sid_eq(sid, all_pkg.b) || sid_eq(sid, all_rpkg.b);
+                    for (size_t j = 0; !match && j < tk.cap_sids.size(); j++)
+                        if (sid_eq(sid, tk.cap_sids[j].b)) match = true;
+                    if (match) {
+                        DWORD raw_m; memcpy(&raw_m, p + 4, 4);
+                        ac_granted |= map_ace ? map_generic(raw_m, map) : raw_m;
+                    }
+                }
+            }
+        }
+        p += sz;
+    }
+    if (map->GenericAll == 0x000F003Fu /* KEY_ALL_ACCESS */ && dacl_is_default_key(acl, tk.user))
+        ac_granted |= 0x00020019u /* KEY_READ */;
+    return ac_granted;
+}
 /* sd: a view of Titania's own memory whose parts are checked (view_sd, sd_copy) */
 static void access_check(const sd_view &sd, const token *tk, DWORD desired, const GENERIC_MAPPING_ *map, const void *self,
                          const GUID *const *types, int ntypes, ac_out &r, bool map_ace = false, DWORD wr_only = 0)
@@ -191,8 +254,10 @@ static void access_check(const sd_view &sd, const token *tk, DWORD desired, cons
     if (snap.write_restricted)
         w = w ? (map->GenericWrite & ~0x00120000u /* READ_CONTROL | SYNCHRONIZE */) | 0x000D0000 /* DELETE | WRITE_DAC | WRITE_OWNER */ : wr_only;
     const ACL_ *acl = (const ACL_ *)sd.part[3];
-    if (!acl) granted |= max ? map->GenericAll | want : want;   /* no DACL: no restriction */
-    else {
+    if (!acl) {
+        if (snap.appcontainer) { r.status = ST_ACCESS_DENIED_; r.nused = 0; return; }   /* RUN30 KZ #3: NULL DACL denies AppContainer */
+        granted |= max ? map->GenericAll | want : want;   /* no DACL: no restriction */
+    } else {
         /* implicit owner rights, unless an OWNER RIGHTS ACE (S-1-3-4) applies; for the restricted pass (a write-restricted
          * token: for both, recorded for keys and files) the owner must be one of the restricting SIDs */
         DWORD implicit = dacl_has_owner_rights(acl, types, ntypes) ? 0 : 0x00060000 /* READ_CONTROL | WRITE_DAC */;
@@ -206,21 +271,36 @@ static void access_check(const sd_view &sd, const token *tk, DWORD desired, cons
             if (denied) { r.status = ST_ACCESS_DENIED_; r.nused = 0; return; }
             g1 &= g2 | ~w;
         }
+        if (snap.appcontainer) {
+            DWORD g_ac = dacl_appcontainer_pass(acl, snap, types, ntypes, map_ace, map) | (granted & 0x01080000u);
+            g1 &= g_ac;
+            if (!max && (want & ~g1)) { r.status = ST_ACCESS_DENIED_; r.nused = 0; return; }
+        }
         granted = g1;
     }
     /* mandatory integrity: a label above the token's level takes the rights its policy forbids
      * (no label: medium, no write-up) */
     DWORD label = 8192, policy = 1;
+    bool has_label = false;
     if (const ACL_ *s = (const ACL_ *)sd.part[2]) {
         const BYTE *p = (const BYTE *)(s + 1);
         for (WORD i = 0; i < s->AceCount; i++) {
             WORD sz; memcpy(&sz, p + 2, 2);
-            if (p[0] == 0x11 && !(p[1] & 0x08) && p[9] >= 1) { memcpy(&policy, p + 4, 4); memcpy(&label, p + 8 + 8 + 4 * (p[9] - 1), 4); break; }
+            if (p[0] == 0x11 && !(p[1] & 0x08) && p[9] >= 1) { memcpy(&policy, p + 4, 4); memcpy(&label, p + 8 + 8 + 4 * (p[9] - 1), 4); has_label = true; break; }
             p += sz;
         }
     }
     DWORD level = snap.il;   /* (review 162 M1: a level SetTokenInformation set counts; it was elevated or not) */
     if (snap.kind & IMP_ANONYMOUS) level = 0;
+    /* RUN23 FV #6 (DELR3-3) & RUN30 KZ #6: once the DACL authorizes an AppContainer token, Low/Medium labels
+     * do not block writing (and absent label allows writes on non-process/thread/job/token objects); High still blocks. */
+    if (snap.appcontainer && level < 8192u && label <= 8192u) {
+        const bool no_ac_med = !has_label && (map->GenericAll == 0x001FFFFFu ||
+                                              map->GenericAll == 0x001F003Fu ||
+                                              map->GenericAll == 0x001F001Fu ||
+                                              map->GenericAll == 0x000F01FFu);
+        if (!no_ac_med) level = 8192u;
+    }
     if (label > level) {
         granted &= ~tt_mic_denied(policy, map->GenericRead, map->GenericWrite, map->GenericExecute);
     }
@@ -617,9 +697,13 @@ static WINAPI BOOL tt_CreateRestrictedToken(HANDLE h, DWORD flags, DWORD ndis, v
     if ((ndis && !dis) || (ndel && !del) || (nres && !res)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     token *n = token_copy(src.t, src->kind);
     struct Unref { token *k; ~Unref() { token_unref(k); } } u = { n };
+    const bool was_plain = !n->filtered || n->lua;
     if ((flags & ~2u /* SANDBOX_INERT: sweep434 */) || ndis || ndel || nres) n->filtered = true;   /* (sweep168, refused.token.restricted.no_SID: nothing done, no restrictions) */
     for (const sid_buf &b : res_sids) if (!sid_valid(b.b)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!token_restrict(n, flags, res_sids)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    const bool other_res = (flags & (1u | 8u)) || ndis || ndel || nres;
+    if (other_res) n->lua = false;
+    if (flags & 4u /* LUA_TOKEN */) token_apply_lua(n, !other_res && was_plain);
     /* SidsToDisable: those of the user and its groups become deny-only (unknown SIDs are ignored) */
     for (const sid_buf &b : dis_sids) {
         if (!sid_valid(b.b)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -908,26 +992,38 @@ constexpr uint32_t TOK_BLOB_MAGIC = 0x424B5454;   /* "TTKB" */
 static_assert(sizeof(tok_blob) == 124 && offsetof(tok_blob, il) == 32 && offsetof(tok_blob, group) == 36 &&
               offsetof(tok_blob, id_lo) == 104 && offsetof(tok_blob, sd_len) == 112 &&
               offsetof(tok_blob, id_hi) == 116 && offsetof(tok_blob, mod_hi) == 120, "one layout for 32- and 64-bit processes (the spawn page)");
-enum { TB_ELEVATED = 1, TB_FILTERED = 2, TB_OWNER_ADMINS = 4, TB_DACL = 8, TB_OTHER_SESSION = 16, TB_LABEL_EXPLICIT = 32, TB_SRC_ADVAPI = 64, TB_WRITE_RESTRICTED = 128, TB_ACCT_SHIFT = 8, TB_ACCT_MASK = 0x300 };
+enum { TB_ELEVATED = 1, TB_FILTERED = 2, TB_OWNER_ADMINS = 4, TB_DACL = 8, TB_OTHER_SESSION = 16, TB_LABEL_EXPLICIT = 32, TB_SRC_ADVAPI = 64, TB_WRITE_RESTRICTED = 128, TB_LUA = 1024, TB_APPCONTAINER = 2048, TB_ACCT_SHIFT = 8, TB_ACCT_MASK = 0x300 };
 static uint32_t token_blob_sd(token *t, const std::vector<BYTE> *sd, uint8_t *buf, uint32_t cap)
 {
     tt::ScopedLock l(t->lock);
     uint32_t dl = t->dacl ? (uint32_t)t->dacl->size() : 0;
     uint32_t sl = sd ? (uint32_t)sd->size() : 0;
-    uint32_t size = (uint32_t)sizeof(tok_blob) + (uint32_t)t->nprivs * 8 + (uint32_t)t->nrestrict * (uint32_t)sizeof(sid_buf) + dl + sl;
+    uint32_t ncaps = t->appcontainer ? (uint32_t)t->caps.size() : 0;
+    uint32_t ac_extra = t->appcontainer ? ((uint32_t)sizeof(sid_buf) + 4u + ncaps * ((uint32_t)sizeof(sid_buf) + 4u)) : 0u;
+    uint32_t size = (uint32_t)sizeof(tok_blob) + (uint32_t)t->nprivs * 8 + (uint32_t)t->nrestrict * (uint32_t)sizeof(sid_buf) + ac_extra + dl + sl;
     if (!buf || cap < size) return size;
     tok_blob b = {};
     b.magic = TOK_BLOB_MAGIC; b.size = size; b.kind = t->kind; b.deny_only = t->deny_only;
     b.flags = (t->elevated ? TB_ELEVATED : 0) | (t->filtered ? TB_FILTERED : 0) |
               (t->owner_admins ? TB_OWNER_ADMINS : 0) | (t->dacl ? TB_DACL : 0) |
               (t->other_session ? TB_OTHER_SESSION : 0) | (t->label_explicit ? TB_LABEL_EXPLICIT : 0) |
-              (t->src_advapi ? TB_SRC_ADVAPI : 0) | (t->write_restricted ? TB_WRITE_RESTRICTED : 0) | (((uint32_t)t->acct << TB_ACCT_SHIFT) & TB_ACCT_MASK);
+              (t->src_advapi ? TB_SRC_ADVAPI : 0) | (t->write_restricted ? TB_WRITE_RESTRICTED : 0) |
+              (t->lua ? TB_LUA : 0) | (t->appcontainer ? TB_APPCONTAINER : 0) | (((uint32_t)t->acct << TB_ACCT_SHIFT) & TB_ACCT_MASK);
     b.nprivs = (uint32_t)t->nprivs; b.nrestrict = (uint32_t)t->nrestrict; b.dacl_len = dl; b.il = t->il; b.group = t->group;
     b.id_lo = t->id.lo; b.id_hi = t->id.hi; b.mod_lo = t->modified.lo; b.mod_hi = t->modified.hi; b.sd_len = sl;
     uint8_t *p = buf;
     memcpy(p, &b, sizeof b); p += sizeof b;
     for (int i = 0; i < t->nprivs; i++) { memcpy(p, &t->p[i].luid, 4); memcpy(p + 4, &t->p[i].attrs, 4); p += 8; }
     for (int i = 0; i < t->nrestrict; i++) { memcpy(p, &t->restrict_sids[i], sizeof(sid_buf)); p += sizeof(sid_buf); }
+    if (t->appcontainer) {
+        memcpy(p, &t->pkg_sid, sizeof(sid_buf)); p += sizeof(sid_buf);
+        memcpy(p, &ncaps, 4); p += 4;
+        for (uint32_t i = 0; i < ncaps; i++) {
+            memcpy(p, &t->caps[i].sid, sizeof(sid_buf)); p += sizeof(sid_buf);
+            uint32_t attrs = t->caps[i].attrs;
+            memcpy(p, &attrs, 4); p += 4;
+        }
+    }
     if (dl) { memcpy(p, t->dacl->data(), dl); p += dl; }
     if (sl) memcpy(p, sd->data(), sl);
     return size;
@@ -939,20 +1035,47 @@ bool token_unblob(token *t, const uint8_t *buf, uint32_t size)
     tok_blob b;
     if (!buf || size < sizeof b) return false;
     memcpy(&b, buf, sizeof b);
-    if (b.magic != TOK_BLOB_MAGIC || b.size != size || b.nprivs > (uint32_t)MAX_PRIVS || b.nrestrict > 4096 ||
-        sizeof b + (uint64_t)b.nprivs * 8 + (uint64_t)b.nrestrict * sizeof(sid_buf) + b.dacl_len + b.sd_len != size) return false;
+    if (b.magic != TOK_BLOB_MAGIC || b.size != size || b.nprivs > (uint32_t)MAX_PRIVS || b.nrestrict > 4096) return false;
+    uint64_t base_off = (uint64_t)sizeof b + (uint64_t)b.nprivs * 8 + (uint64_t)b.nrestrict * sizeof(sid_buf);
+    uint32_t ncaps = 0;
+    sid_buf pkg = {};
+    uint64_t ac_extra = 0;
+    if (b.flags & TB_APPCONTAINER) {
+        if (base_off + sizeof(sid_buf) + 4u > size) return false;
+        memcpy(&pkg, buf + base_off, sizeof(sid_buf));
+        memcpy(&ncaps, buf + base_off + sizeof(sid_buf), 4);
+        if (ncaps > 4096u || !sid_valid(pkg.b)) return false;
+        ac_extra = (uint64_t)sizeof(sid_buf) + 4u + (uint64_t)ncaps * (sizeof(sid_buf) + 4u);
+    }
+    if (base_off + ac_extra + b.dacl_len + b.sd_len != size) return false;
     const uint8_t *p = buf + sizeof b;
+    std::vector<group_def> caps_tmp;
+    if (b.flags & TB_APPCONTAINER) {
+        const uint8_t *cp = buf + base_off + sizeof(sid_buf) + 4u;
+        caps_tmp.resize(ncaps);
+        for (uint32_t i = 0; i < ncaps; i++) {
+            memcpy(&caps_tmp[i].sid, cp, sizeof(sid_buf)); cp += sizeof(sid_buf);
+            if (!sid_valid(caps_tmp[i].sid.b)) return false;
+            uint32_t attrs = 0; memcpy(&attrs, cp, 4); cp += 4;
+            caps_tmp[i].attrs = attrs;
+        }
+    }
     tt::ScopedLock l(t->lock);
     t->nprivs = (int)b.nprivs;
     for (int i = 0; i < t->nprivs; i++) { memcpy(&t->p[i].luid, p, 4); memcpy(&t->p[i].attrs, p + 4, 4); p += 8; }
     t->restrict_sids.resize(b.nrestrict);
     for (uint32_t i = 0; i < b.nrestrict; i++) { memcpy(&t->restrict_sids[i], p, sizeof(sid_buf)); p += sizeof(sid_buf); }
     t->nrestrict = (int)b.nrestrict;
+    p += ac_extra;
+    t->appcontainer = (b.flags & TB_APPCONTAINER) != 0;
+    t->pkg_sid = t->appcontainer ? pkg : sid_buf{};
+    t->caps = std::move(caps_tmp);
     t->deny_only = b.deny_only; t->il = b.il; t->group = b.group;
     t->elevated = (b.flags & TB_ELEVATED) != 0; t->filtered = (b.flags & TB_FILTERED) != 0;
     t->owner_admins = (b.flags & TB_OWNER_ADMINS) != 0;
     t->other_session = (b.flags & TB_OTHER_SESSION) != 0; t->label_explicit = (b.flags & TB_LABEL_EXPLICIT) != 0;
     t->src_advapi = (b.flags & TB_SRC_ADVAPI) != 0; t->write_restricted = (b.flags & TB_WRITE_RESTRICTED) != 0;
+    t->lua = (b.flags & TB_LUA) != 0;
     t->acct = (uint8_t)((b.flags & TB_ACCT_MASK) >> TB_ACCT_SHIFT);
     if (t->acct > TOK_ACCT_NETWORK_SERVICE) t->acct = TOK_ACCT_USER;
     if (b.id_lo || b.id_hi) t->id = { b.id_lo, b.id_hi };
@@ -967,7 +1090,7 @@ bool token_restricted(token *t)
     tt::ScopedLock l(t->lock);
     int k = tt_session0 ? priv_index(t, 20 /* SeDebugPrivilege */) : -1;
     bool s0_dbg_off = tt_session0 && (k < 0 || !(t->p[k].attrs & 2u /* SE_PRIVILEGE_ENABLED */));
-    return t->filtered || t->il >= 0 || t->nprivs < (t->elevated ? ADMIN_PRIVS : STANDARD_PRIVS) || s0_dbg_off;
+    return t->filtered || t->appcontainer || t->il >= 0 || t->nprivs < (t->elevated ? ADMIN_PRIVS : STANDARD_PRIVS) || s0_dbg_off;
 }
 } // namespace
 
@@ -1053,7 +1176,7 @@ void tt_token_adopt(const uint8_t *blob, uint32_t size, bool impersonation)
          * user's filtered token gave a child whose token said "not elevated" while IsUserAnAdmin, CreateService and
          * its own children went by the creator's elevation) */
         tt_elevated = t->elevated;
-        if (t->nrestrict || t->deny_only || token_il(t) < 12288) tt_sec_limited = true;
+        if (t->nrestrict || t->deny_only || t->appcontainer || token_il(t) < 12288) tt_sec_limited = true;
         return;
     }
     token *t = token_new(imp_kind(2));
@@ -1947,6 +2070,56 @@ static WINAPI NTSTATUS_S tt_NtAdjustGroupsToken(HANDLE token_h, BOOLEAN reset_to
     return 0;
 }
 
+static token *lowbox_make(token *src, const sid_buf &pkg, std::vector<group_def> caps)
+{
+    token *n = token_copy(src, src->kind);
+    if (!n) return nullptr;
+    n->elevated = false;
+    n->owner_admins = false;
+    n->filtered = true;
+    n->lua = false;
+    n->il = 4096; /* SECURITY_MANDATORY_LOW_RID (TKS-5 + RUN30 KZ) */
+    n->nprivs = 0;
+    if (n->acct == TOK_ACCT_SYSTEM) token_deny_sid(n, make_sid(5, { 32, 544 }).b);
+    n->appcontainer = true;
+    n->pkg_sid = pkg;
+    n->caps = std::move(caps);
+    return n;
+}
+
+/* Internal entry point for kernelbase!CreateAppContainerToken (avoids guest-memory scratch/TOCTOU). */
+NTSTATUS tt_create_lowbox_token_internal(HANDLE base_token, const BYTE *pkg_bytes, size_t pkg_len,
+                                         const std::vector<std::pair<std::vector<BYTE>, DWORD>> &cap_in,
+                                         HANDLE *out)
+{
+    if (!out || !pkg_bytes || pkg_len < 8 || pkg_len > sizeof(sid_buf) || !sid_valid(pkg_bytes) || sid_len(pkg_bytes) != pkg_len)
+        return (NTSTATUS)0xC000000Du;
+    sid_buf pkg = {};
+    memcpy(pkg.b, pkg_bytes, pkg_len);
+    std::vector<group_def> caps;
+    caps.reserve(cap_in.size());
+    for (const auto &ci : cap_in) {
+        if (ci.first.size() < 8 || ci.first.size() > sizeof(sid_buf) || !sid_valid(ci.first.data()) ||
+            sid_len(ci.first.data()) != ci.first.size())
+            return (NTSTATUS)0xC0000078u;
+        group_def g = {};
+        memcpy(g.sid.b, ci.first.data(), ci.first.size());
+        g.attrs = ci.second;
+        caps.push_back(g);
+    }
+    DWORD err = 0;
+    token *src = token_of(base_token, 0x2 /* TOKEN_DUPLICATE */, &err);
+    if (!src) return (NTSTATUS)token_err_to_nt(base_token, err);
+    struct Unref { token *k; ~Unref() { token_unref(k); } } u = { src };
+    token *n = lowbox_make(src, pkg, std::move(caps));
+    if (!n) return (NTSTATUS)0xC000009Au;
+    HANDLE h = token_handle(n, 0xF01FFu);
+    token_unref(n);
+    if (!h) return (NTSTATUS)0xC000009Au;
+    *out = h;
+    return 0;
+}
+
 static WINAPI NTSTATUS_S tt_NtCreateLowBoxToken(HANDLE *out, HANDLE base_token, DWORD access, const obj_attrs_ *oa,
                                                 const void *pkg_sid, ULONG cap_count, const void *caps,
                                                 ULONG handle_count, const HANDLE *handles)
@@ -1959,12 +2132,32 @@ static WINAPI NTSTATUS_S tt_NtCreateLowBoxToken(HANDLE *out, HANDLE base_token, 
         tt_read_once(oa_copy, oa);
         if (oa_copy.sd && !probe_sd_read((const SD_ *)oa_copy.sd, &pst)) return (NTSTATUS_S)pst;
     }
-    if (pkg_sid && !probe_sid_read(pkg_sid, &pst)) return (NTSTATUS_S)pst;
+    sid_buf pkg = {};
+    bool pkg_ok = false;
+    if (pkg_sid) {
+        pkg_ok = sid_copy(pkg, pkg_sid, &pst);
+        if (pst) return (NTSTATUS_S)pst;
+    }
     struct SID_ATTR_LB_ { void *Sid; DWORD Attributes; };
+    std::vector<group_def> cap_list;
+    bool cap_invalid_sid = false;
     if (cap_count) {
         size_t cap_bytes = 0;
         if (!caps || !tt::checked_mul((size_t)cap_count, sizeof(SID_ATTR_LB_), &cap_bytes)) return (NTSTATUS_S)0xC0000005;
         if (!tt_probe_read_range(caps, cap_bytes, &pst)) return (NTSTATUS_S)pst;   /* a guard page keeps its status */
+        if (cap_count > 4096u) return (NTSTATUS_S)0xC000000D;
+        cap_list.reserve(cap_count);
+        for (ULONG i = 0; i < cap_count; i++) {
+            SID_ATTR_LB_ sa = {};
+            tt_read_once(sa, (const SID_ATTR_LB_ *)caps + i);
+            sid_buf cs = {};
+            if (!sid_copy(cs, sa.Sid, &pst)) {
+                if (pst) return (NTSTATUS_S)pst;
+                cap_invalid_sid = true;
+            } else {
+                cap_list.push_back({ cs, sa.Attributes });
+            }
+        }
     }
     if (handle_count) {
         size_t h_bytes = 0;
@@ -1976,19 +2169,15 @@ static WINAPI NTSTATUS_S tt_NtCreateLowBoxToken(HANDLE *out, HANDLE base_token, 
     if (!src) return token_err_to_nt(base_token, err);
     struct Unref { token *k; ~Unref() { token_unref(k); } } u = { src };
     if (!pkg_sid) return (NTSTATUS_S)0xC000000D;
-    if (!sid_valid(pkg_sid)) return (NTSTATUS_S)0xC0000078; /* STATUS_INVALID_SID */
+    if (!pkg_ok || cap_invalid_sid) return (NTSTATUS_S)0xC0000078; /* STATUS_INVALID_SID */
     if (oa && !tt_oa_header_ok(oa_copy.Length, oa_copy.attrs)) return (NTSTATUS_S)0xC000000D;   /* ObCreateObject, as NtDuplicateToken */
     tt_sa_copy own;
     if (NTSTATUS_S st = tok_check_oa_sd(own, oa_copy.sd)) return st;
 
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !priv_enabled(8 /* SeSecurityPrivilege */))
         return (NTSTATUS_S)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
-    token *n = token_copy(src, src->kind);
+    token *n = lowbox_make(src, pkg, std::move(cap_list));
     if (!n) return (NTSTATUS_S)0xC000009A;
-    n->elevated = false;
-    n->filtered = true;
-    n->il = 4096; /* SECURITY_MANDATORY_LOW_RID */
-    n->nprivs = 0;
     DWORD have = tt_handle_access(base_token);
     DWORD eff = access ? access : (have ? (have == 0x80000000u ? 0u : (have & 0x01FFFFFFu)) : 0xF01FFu);
     HANDLE h = token_handle(n, eff);

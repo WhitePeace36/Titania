@@ -12128,3 +12128,13 @@ src/user32_ui_ext.cpp                ^test_win11_ordinals_1440\b
 src/win32u_ext.cpp                   ^test_win11_ordinals_1440\b
 src/eat_grouped_sat.cpp              ^test_win11_ordinals_1440\b
 tests/test_win11_ordinals_1440.c     ^test_win11_ordinals_1440\b
+
+# test_tokens_lua_1440: NTR-1, NTR-9, NTS-1/2/3/5, NTS-7, TKB-2, DELR3-3
+src/security.cpp                     ^test_tokens_lua_1440\b
+src/security_access.cpp              ^test_tokens_lua_1440\b
+src/security_internal.h              ^test_tokens_lua_1440\b
+src/kernelbase_appmodel_ext.cpp      ^test_tokens_lua_1440\b
+src/kernelbase_win10_sec.cpp         ^test_tokens_lua_1440\b
+src/proton_ntdll.cpp                 ^test_tokens_lua_1440\b
+src/misc.cpp                         ^test_tokens_lua_1440\b
+tests/test_tokens_lua_1440.c         ^test_tokens_lua_1440\b
