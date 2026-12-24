@@ -170,7 +170,8 @@ int main(void)
         CHECK(fp != NULL, "advapi32!%s must resolve", all_64[i]);
     }
 
-    /* Verify all 11 shared kernelbase ∩ advapi32 exports resolve on kernelbase AND do NOT leak into kernel32 */
+    /* All 11 shared kernelbase ∩ advapi32 exports resolve on kernelbase. In kernel32 Windows 11 26100 has one of them,
+     * RegDisablePredefinedCacheEx (recorded export lists: ordinal 1210 on x64, 1207 on x86), and none of the other ten */
     static const char *const shared_11[11] = {
         "AccessCheckByTypeAndAuditAlarmW",
         "AccessCheckByTypeResultListAndAuditAlarmW",
@@ -186,7 +187,8 @@ int main(void)
     };
     for (int i = 0; i < 11; i++) {
         CHECK(GetProcAddress(kb, shared_11[i]) != NULL, "kernelbase!%s must resolve", shared_11[i]);
-        CHECK(GetProcAddress(k32, shared_11[i]) == NULL, "kernel32!%s must NOT leak", shared_11[i]);
+        if (i < 10) CHECK(GetProcAddress(k32, shared_11[i]) == NULL, "kernel32!%s must NOT leak", shared_11[i]);
+        else CHECK(GetProcAddress(k32, shared_11[i]) != NULL, "kernel32!%s must resolve", shared_11[i]);
     }
 
     void *bad_page = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
@@ -748,6 +750,8 @@ int main(void)
 
         SetLastError(SENTINEL_ERR);
         CHECK(pRegDis() == ERROR_SUCCESS && GetLastError() == SENTINEL_ERR, "RegDisablePredefinedCacheEx");
+        pfn_RegDisablePredefinedCacheEx pRegDis32 = (pfn_RegDisablePredefinedCacheEx)GetProcAddress(k32, "RegDisablePredefinedCacheEx");
+        CHECK(pRegDis32 && pRegDis32() == ERROR_SUCCESS && GetLastError() == SENTINEL_ERR, "kernel32!RegDisablePredefinedCacheEx");
 
         CHECK(pObjDelA("Security", (LPVOID)1, FALSE) == TRUE, "ObjectDeleteAuditAlarmA valid");
         CHECK(!pObjDelA(NULL, NULL, FALSE) && GetLastError() == ERROR_INVALID_PARAMETER, "ObjectDeleteAuditAlarmA NULL fails");
