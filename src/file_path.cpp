@@ -3,6 +3,7 @@
 #include "file_internal.h"
 #include "prefix_tools.h"
 #include "nls.h"
+#include "util/ctime_proof.h"
 #include "util/dir_sort.h"
 #include "util/dos_wild.h"
 #include "util/fd_sync.h"
@@ -2218,13 +2219,12 @@ static uint64_t exact_dir_key(const struct stat &st)
     return tt_fnv1a_64(k, sizeof k);
 }
 static bool exact_dir_known(uint64_t key) { return __atomic_load_n(&exact_dirs[key % 256], __ATOMIC_RELAXED) == key; }
-/* before: what lstat said before the folder was opened as dfd. A change of this moment is not kept: the next one could get the same
- * time (file systems count in ticks of up to 10 ms, old ones in seconds) */
+/* before: what lstat said before the folder was opened as dfd */
 static void exact_dir_keep(const struct stat &before, int dfd)
 {
     struct stat st;
     const uint64_t key = exact_dir_key(before);
-    if (time(nullptr) - before.st_ctim.tv_sec >= 2 && !fstat(dfd, &st) && exact_dir_key(st) == key) __atomic_store_n(&exact_dirs[key % 256], key, __ATOMIC_RELAXED);
+    if (tt_ctime_proof(dfd, before) && !fstat(dfd, &st) && exact_dir_key(st) == key) __atomic_store_n(&exact_dirs[key % 256], key, __ATOMIC_RELAXED);
 }
 /* the unix path inside the prefix, or NULL: "<prefix>" + rest, rest starting with '/' */
 static const char *in_prefix(const char *u)
