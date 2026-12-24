@@ -527,15 +527,23 @@ static void through(void)
     SetCurrentDirectoryA(cwd);
 }
 
+/* a new folder: entries that run side by side have a process namespace each, so equal ids, but one /tmp */
+static void own_folder(char d[MAX_PATH], const char *in)
+{
+    DWORD n = GetCurrentProcessId();
+    BOOL made;
+    do snprintf(d, MAX_PATH, "%s\\ttfc-%lu", in, (unsigned long)n++); while (!(made = CreateDirectoryA(d, NULL)) && GLE == ERROR_ALREADY_EXISTS);
+    CHECK(made, "%s: %lu", d, GLE);
+}
+
 int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*f)(void); } t[] = { { "copy", copy }, { "save", save }, { "map", map }, { "through", through }, { "writers", writers }, { "cmd", shell },
         { "rollback", rollback }, { "backup", backup } };
     int ran = 0;
     setvbuf(stdout, NULL, _IONBF, 0);
-    snprintf(D, sizeof D, "%s\\ttfc-%lu", argc == 2 && strstr("rollback backup", argv[1]) ? "C:" : "Z:\\tmp", (unsigned long)GetCurrentProcessId());   /* (the installer deletes files of C: only) */
-    snprintf(O, sizeof O, "Z:\\dev\\shm\\ttfc-%lu", (unsigned long)GetCurrentProcessId());
-    CHECK(CreateDirectoryA(D, NULL) && CreateDirectoryA(O, NULL), "%lu", GLE);
+    own_folder(D, argc == 2 && strstr("rollback backup", argv[1]) ? "C:" : "Z:\\tmp");   /* (the installer deletes files of C: only) */
+    own_folder(O, "Z:\\dev\\shm");
     for (int i = 0; i < 8; i++) if (argc == 2 && !strcmp(argv[1], t[i].name)) { t[i].f(); ran++; }
     CHECK(ran == 1, "which part?");
     for (int i = 0; i < 2; i++) {

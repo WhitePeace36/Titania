@@ -1455,14 +1455,20 @@ static void part_queue_timer(void)
 }
 /* (mingw-w64 leaves CALLBACK out of MFPERIODICCALLBACK) */
 static HANDLE g_ticked;
-static void CALLBACK periodic(IUnknown *p) { (void)p; InterlockedIncrement(&g_cb.calls); SetEvent(g_ticked); }
+static volatile LONG g_sound, g_sound_before = -1;   /* calls of a callback added after it; how many came before its first one */
+static void CALLBACK sound(IUnknown *p) { (void)p; InterlockedIncrement(&g_sound); }
+static void CALLBACK periodic(IUnknown *p) { (void)p; InterlockedCompareExchange(&g_sound_before, g_sound, -1); InterlockedIncrement(&g_cb.calls); SetEvent(g_ticked); }
 static void part_queue_periodic(void)
 {
     g_cb.calls = 0;
     g_ticked = CreateEventW(NULL, FALSE, FALSE, NULL);
     RAISES(MFAddPeriodicCallback((MFPERIODICCALLBACK)(void *)periodic, NULL, BAD(DWORD)));
     THROUGH(timer_ok, NULL);
+    DWORD key = 0;
+    CHECK(MFAddPeriodicCallback((MFPERIODICCALLBACK)(void *)sound, NULL, &key) == S_OK, "MFAddPeriodicCallback");
     CHECK(WaitForSingleObject(g_ticked, 10000) == WAIT_OBJECT_0 && g_cb.calls, "a periodic callback whose call raised does not run");   /* L700 */
+    CHECK(g_sound_before >= 0 && g_sound_before < 3, "a periodic callback whose call raised runs late: after %ld calls of one added after it", g_sound_before);
+    CHECK(MFRemovePeriodicCallback(key) == S_OK, "MFRemovePeriodicCallback");
 }
 
 /* a call that raises keeps nothing: the item, its result, the context of a periodic callback */

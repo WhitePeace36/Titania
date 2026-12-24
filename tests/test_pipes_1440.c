@@ -438,11 +438,35 @@ static void listen_again(HANDLE s)   /* ConnectNamedPipe without a wait for the 
     DWORD nowait = PIPE_NOWAIT, wait = PIPE_WAIT;
     SetNamedPipeHandleState(s, &nowait, NULL, NULL); ConnectNamedPipe(s, NULL); SetNamedPipeHandleState(s, &wait, NULL, NULL);
 }
+/* thread_state opens a file of /proc for each thread. The first open that has to do with one of the lock files for a device's share
+ * modes opens that lock file for good (src/share.cpp: the inode number modulo 64): all of them are opened here, before descriptors
+ * are counted (bug: a descriptor more now and then, when a thread's file was the first one of its lock file) */
+static DWORD WINAPI waits_for(void *ev) { WaitForSingleObject(ev, INFINITE); return 0; }
+static void open_lock_files(void)
+{
+    static const char *const names[] = { "status", "stat", "statm", "maps", "comm", "limits", "cmdline", "io", "mountinfo", "mounts", "sched", "schedstat", "cgroup", "cpuset", "oom_score", "oom_adj", "loginuid", "sessionid", "wchan", "environ" };
+    BYTE seen[64] = { 0 }; int left = 64;
+    for (int i = 0; i < 2000 && left; i++) {
+        HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL); DWORD tid;
+        HANDLE t = CreateThread(NULL, 0, waits_for, ev, 0, &tid);
+        for (int k = 0; k < (int)(sizeof names / sizeof *names); k++) {
+            char p[100]; BY_HANDLE_FILE_INFORMATION bi;
+            snprintf(p, sizeof p, "Z:\\proc\\%lu\\task\\%lu\\%s", linux_id(GetCurrentProcessId()), linux_id(tid), names[k]);
+            HANDLE f = CreateFileA(p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+            if (f == INVALID_HANDLE_VALUE) continue;   /* (not every kernel has them all) */
+            if (GetFileInformationByHandle(f, &bi) && !seen[bi.nFileIndexLow & 63]) { seen[bi.nFileIndexLow & 63] = 1; left--; }
+            CloseHandle(f);
+        }
+        SetEvent(ev); WaitForSingleObject(t, SOON); CloseHandle(t); CloseHandle(ev);
+    }
+    CHECK(!left, "%d lock files not opened", left);
+}
 static void end_thread(call *c) { TerminateThread(c->thread, 0); CHECK(over(c, SOON), "TerminateThread"); CloseHandle(c->thread); }
 static void test_ended(void)
 {
     static const char *const names[] = { "a read", "a blocking write (bytes)", "a blocking write (message)", "a flush", "an alertable read", "a wait for an event" };
     call c; DWORD n; int other = 0; HANDLE never = CreateEventA(NULL, TRUE, FALSE, NULL);
+    open_lock_files();
     /* the server's thread is ended in its call; the instance goes on with other clients, whose descriptors are closed again */
     for (int k = 5; k >= 0; k--) {
         int type = k == 2 ? MESSAGES : BYTES, before = 0, after = 0;
@@ -466,10 +490,9 @@ static void test_ended(void)
             CHECK(DisconnectNamedPipe(s), "%s: DisconnectNamedPipe: %lu", names[k], GetLastError());
             listen_again(s);
         }
-        /* thread_state opens a file for each thread, whose share state the runtime keeps for a while: the same without a pipe
-         * call (k == 5). An ended thread keeps its reference on the handle's object: with k == 4 its own end of the pipe
+        /* the same without a pipe call (k == 5). An ended thread keeps its reference on the handle's object: with k == 4 its own end of the pipe
          * (a socket, and an eventfd of the connection for the next read) */
-        if (k == 5) other = after - before;
+        if (k == 5) { other = after - before; CHECK(other <= 0, "4 ended threads without a pipe call: %d descriptors more", other); }
         CHECK(after - before <= other + (k == 4 ? 8 : 0), "%s in which 4 threads were ended: %d descriptors more (%d without a pipe call)", names[k], after - before, other);
         CloseHandle(s);
     }

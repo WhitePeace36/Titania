@@ -13,6 +13,7 @@
 #include <psapi.h>
 #include <stdio.h>
 #include <string.h>
+#include "linux_id.h"
 
 static int g_fails;
 #define CHECK(cond, fmt, ...) do { \
@@ -259,6 +260,25 @@ static void wait_child_window_visible(DWORD pid, DWORD timeout_ms)
     }
 }
 
+/* how long the threads of a process have waited for a processor, its main thread alone (*first), and the state of that, as Linux says */
+static ULONGLONG waited_ns(DWORD pid, char *state, ULONGLONG *first)
+{
+    char p[MAX_PATH]; ULONGLONG all = 0, ran, waited; FILE *f; WIN32_FIND_DATAA d;
+    *first = 0;
+    snprintf(p, sizeof p, "Z:\\proc\\%lu\\task\\*", linux_id(pid));
+    HANDLE h = FindFirstFileA(p, &d);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (d.cFileName[0] == '.') continue;
+            snprintf(p, sizeof p, "Z:\\proc\\%lu\\task\\%.20s\\schedstat", linux_id(pid), d.cFileName);
+            if ((f = fopen(p, "r"))) { if (fscanf(f, "%llu %llu", &ran, &waited) == 2) { all += waited; if (strtoul(d.cFileName, NULL, 10) == linux_id(pid)) *first = waited; } fclose(f); }
+        } while (FindNextFileA(h, &d));
+        FindClose(h);
+    }
+    snprintf(p, sizeof p, "Z:\\proc\\%lu\\stat", linux_id(pid));
+    if ((f = fopen(p, "r"))) { if (fscanf(f, "%*d %*[^)]) %c", state) != 1) *state = '?'; fclose(f); }
+    return all;
+}
 static void test_wow64_debug_and_dbghelp(void)
 {
     WCHAR cmd[MAX_PATH + 32];
@@ -283,9 +303,20 @@ static void test_wow64_debug_and_dbghelp(void)
     unsigned order = 0, bp_order = 0, bpwx_order = 0, num_wow64 = 0, num_ntdll = 0;
     BOOL saw_create = FALSE;
 
-    for (;;) {
-        DEBUG_EVENT de;
-        if (!WaitForDebugEvent(&de, 2000)) break;
+    /* 2 s without an event are the end after STATUS_WX86_BREAKPOINT. Before that they are a fault, unless the child had no processor for
+     * at least half of them (S13-1: a loaded PC): its main thread, or while that sleeps the others that it may wait for */
+    for (int silent = 0;;) {
+        DEBUG_EVENT de; char state = '?';
+        ULONGLONG first, first_now, waited = waited_ns(pi.dwProcessId, &state, &first), now;
+        if (!WaitForDebugEvent(&de, 2000)) {
+            if (bpwx_order) break;
+            now = waited_ns(pi.dwProcessId, &state, &first_now);
+            waited = now > waited ? now - waited : 0;   /* (a thread that ended is no longer in the sum) */
+            first = first_now > first ? first_now - first : 0;
+            if ((state == 'S' ? waited : first) >= 1000000000 && ++silent < 15) continue;
+            CHECK(0, "no event for 2 s before the breakpoint, event %u; its threads waited %lu ms for a processor, the main thread %lu, state %c", order, (unsigned long)(waited / 1000000), (unsigned long)(first / 1000000), state);
+            break;
+        }
         order++;
         switch (de.dwDebugEventCode) {
         case CREATE_PROCESS_DEBUG_EVENT: {
@@ -326,6 +357,7 @@ static void test_wow64_debug_and_dbghelp(void)
         }
         }
         CHECK(ContinueDebugEvent(de.dwProcessId, de.dwThreadId, DBG_CONTINUE), "ContinueDebugEvent failed");
+        if (de.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT) break;
     }
 
     /* 1. Verify DEBUG_PROCESS startup events for 64->32 WoW64 child */
@@ -477,6 +509,13 @@ static void test_wow64_debug_and_dbghelp(void)
     CHECK(pSymCleanup(pi.hProcess), "SymCleanup failed");
     pSymSetOptions(old_opt);
     TerminateProcess(pi.hProcess, 0);
+    /* its last events, or they would be taken for the next child's */
+    for (DEBUG_EVENT de = { 0 }; de.dwDebugEventCode != EXIT_PROCESS_DEBUG_EVENT; ) {
+        if (!WaitForDebugEvent(&de, 3000)) { CHECK(0, "no EXIT_PROCESS_DEBUG_EVENT of the ended child: %lu", GetLastError()); break; }
+        if (de.dwDebugEventCode == LOAD_DLL_DEBUG_EVENT && de.u.LoadDll.hFile) CloseHandle(de.u.LoadDll.hFile);
+        if (de.dwDebugEventCode == CREATE_PROCESS_DEBUG_EVENT && de.u.CreateProcessInfo.hFile) CloseHandle(de.u.CreateProcessInfo.hFile);
+        CHECK(ContinueDebugEvent(de.dwProcessId, de.dwThreadId, DBG_CONTINUE), "ContinueDebugEvent(ended child) failed");
+    }
     WaitForSingleObject(pi.hProcess, 3000);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
@@ -496,6 +535,7 @@ static void test_wow64_debug_and_dbghelp(void)
     for (int i = 0; i < 64; i++) {
         DEBUG_EVENT de;
         if (!WaitForDebugEvent(&de, 1000)) break;
+        CHECK(de.dwProcessId == pi.dwProcessId, "event %lu of process %lu, not of %lu", de.dwDebugEventCode, de.dwProcessId, pi.dwProcessId);
         if (de.dwDebugEventCode == LOAD_DLL_DEBUG_EVENT) {
             WCHAR path[MAX_PATH];
             if (resolve_mapped_dos_path(pi.hProcess, de.u.LoadDll.lpBaseOfDll, path, ARRAYSIZE(path))) {

@@ -100,6 +100,16 @@ static ULONG count5(DWORD pid, ULONG *sum)
     return r;
 }
 
+/* the rows of a process in both lists */
+static BOOL rows(const LIST64 *l, const LIST16 *s, DWORD pid, ULONG count)
+{
+    ULONG a = 0, b = 0;
+    for (ULONG_PTR i = 0; i < l->Count; i++) a += l->e[i].Pid == pid;
+    for (ULONG i = 0; i < s->Count; i++) b += s->e[i].Pid == pid;
+    if (a != count || b != count) printf("process %lu: %lu rows in class 64, %lu in class 16, not %lu\n", pid, a, b, count);
+    return a == count && b == count;
+}
+
 /* ------------------------------------------------------------------ the other process */
 static DWORD WINAPI storm(void *arg)   /* its table grows and shrinks */
 {
@@ -213,9 +223,35 @@ static void test_rows(const PROCESS_INFORMATION *pi)
     CHECK(sh->access[PARENT] == (PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE) && sh->access[THREAD] == THREAD_ALL_ACCESS);
     for (int i = 0; i < KINDS; i++) for (int j = 0; j < i; j++) CHECK((sh->type[i] == sh->type[j]) == (i == EV_SYNC && j == EV));
 
-    LIST64 *l = list(64, &ret);
-    CHECK(GetProcessHandleCount(pi->hProcess, &open));
-    open5 = count5(pid, &sum);
+    /* the lists hold the handles of every process: when another one opened or closed some meanwhile, by its own count (class 5), all of
+     * them are taken again (bug, HTR3-3: red by chance; a list that differs while nobody did stays an error). Never for this process and its
+     * child: they open and close nothing here, every round has to say so (RER-1) */
+    const DWORD me = GetCurrentProcessId();
+    ULONG ret16, before, after, need[4], x; NTSTATUS_ got[4]; LIST64 *l; LIST16 *s;
+    const ULONG mine = count5(me, &x), its = count5(pid, &x);
+    for (int tries = 0;; tries++) {
+        count5(0, &before);
+        l = list(64, &ret);
+        CHECK(GetProcessHandleCount(pi->hProcess, &open));
+        open5 = count5(pid, &sum);
+        s = list(16, &ret16);
+        memset(need, 0, sizeof need);
+        memset(got, 0xFF, sizeof got);
+        if (l && s) {
+            void *b = malloc(ret);
+            got[0] = pQSI(64, b, ret - 1, &need[0]);
+            got[1] = pQSI(64, b, ret, &need[1]);
+            got[2] = pQSI(16, b, ret16 - 1, &need[2]);
+            got[3] = pQSI(16, b, 0, &need[3]);
+            free(b);
+        }
+        CHECK(l && s && rows(l, s, me, mine) && rows(l, s, pid, its));
+        CHECK(open == its && open5 == its && count5(pid, &x) == its);
+        CHECK(count5(me, &after) == mine);
+        if (before == after || tries == 100) break;
+        free(l); free(s);
+    }
+    CHECK(before == after);
     const ULONG all = check64(l, pid, FALSE);
     printf("class 64: %lu handles, %lu of the other process; GetProcessHandleCount %lu; class 5: %lu, of all %lu\n", l ? (ULONG)l->Count : 0, all, open, open5, sum);
     CHECK(all == open && all == open5);
@@ -224,7 +260,6 @@ static void test_rows(const PROCESS_INFORMATION *pi)
     for (ULONG_PTR i = 0; l && i < l->Count; i++) if (l->e[i].Object || l->e[i].Reserved) { CHECK(!"no object without SeDebugPrivilege"); break; }
 
     /* class 16: the same handles */
-    ULONG ret16; LIST16 *s = list(16, &ret16);
     CHECK(s && l && s->Count == l->Count && ret16 == offsetof(LIST16, e) + s->Count * sizeof(ENTRY16));
     for (int i = 0; s && i < KINDS; i++) {
         n = 0;
@@ -239,12 +274,10 @@ static void test_rows(const PROCESS_INFORMATION *pi)
 
     /* one byte too few: the length that is needed */
     if (l) {
-        ULONG r = 0; void *b = malloc(ret);
-        CHECK(pQSI(64, b, ret - 1, &r) == ST_MISMATCH && r == ret);
-        r = 0; CHECK(pQSI(64, b, ret, &r) == 0 && r == ret);
-        r = 0; CHECK(pQSI(16, b, ret16 - 1, &r) == ST_MISMATCH && r == ret16);
-        r = 0; CHECK(pQSI(16, b, 0, &r) == ST_MISMATCH && r == ret16);
-        free(b);
+        CHECK(got[0] == ST_MISMATCH && need[0] == ret);
+        CHECK(got[1] == 0 && need[1] == ret);
+        CHECK(got[2] == ST_MISMATCH && need[2] == ret16);
+        CHECK(got[3] == ST_MISMATCH && need[3] == ret16);
     }
     free(l);
 

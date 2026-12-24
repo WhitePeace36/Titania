@@ -281,8 +281,9 @@ static void test_ntlockfile_cancel_close(void)
             CloseHandle(hov);
         } else {
             CloseHandle(hov);
-            /* Last CloseHandle cancels & waits for lock_waiter before returning */
-            CHECK(iosb.Status == ST_CANCELLED);
+            /* Last CloseHandle ends the request & waits for lock_waiter before returning: STATUS_RANGE_NOT_LOCKED, as Windows 11 26100 says to
+             * this very line (own-tests/classified.tsv, x64 and x86; run6 sweep120 lastclose.LockFileEx.event), not STATUS_CANCELLED */
+            CHECK(iosb.Status == (NTSTATUS)0xC000007E);
             CHECK(iosb.Information == 0);
             CHECK(WaitForSingleObject(ev, 0) == WAIT_OBJECT_0);
         }

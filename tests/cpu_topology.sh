@@ -1,6 +1,7 @@
 #!/bin/sh
 # test_cpu_topology_1440.exe on the last two processors it may use, or the only one (real), or on a made-up /sys (tree); from the tests folder
 # of a build: sh ../../tests/cpu_topology.sh ../titania real|tree
+. "$(dirname "$0")/in_sandbox.sh"
 R=$1
 export TITANIA_STRICT=1 WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server
 if [ "$2" = real ]; then

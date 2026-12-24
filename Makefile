@@ -1562,7 +1562,7 @@ $(BUILD)/tests/d3dbench.exe: tests/d3dbench.c tests/d3dbench_d3d8.c tests/d3dben
 	$(MINGW) -O2 -static -Itests -o $@ tests/d3dbench.c tests/d3dbench_d3d8.c tests/d3dbench_d3d9.c -ldxguid -luuid
 $(BUILD)/tests/process.exe: tests/process.c $(BUILD)/tests/unload_dll.dll $(BUILD)/tests/hbroker_intruder $(BUILD)/tests/hbroker_stall.so $(BUILD)/tests/stubpage_dll.dll | $(BUILD)/tests
 	$(MINGW) -O2 -static -municode -o $@ $< $(TEST_LIBS)
-$(BUILD)/tests/dcomp.exe: tests/dcomp.cpp tests/test_hooks.h | $(BUILD)/tests
+$(BUILD)/tests/dcomp.exe: tests/dcomp.cpp tests/test_hooks.h tests/parts.h | $(BUILD)/tests
 	$(MINGWXX) -O2 -static -o $@ $< -ldcomp -ld3d11 -ldxgi -luser32 -luuid
 $(BUILD)/tests/test_dcomp_alpha_1440.exe: tests/test_dcomp_alpha_1440.cpp | $(BUILD)/tests
 	$(MINGWXX) -O2 -static -o $@ $< -ldcomp -ld3d11 -ldxgi -lopengl32 -lgdi32 -luser32 -luuid

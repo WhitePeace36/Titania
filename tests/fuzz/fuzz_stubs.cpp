@@ -7,6 +7,11 @@
  * tt_set_last_error / tt_get_last_error work on the fuzzer's thread.
  */
 #include "fuzz_common.h"
+#include "nls.h"
+#include "util/told_version.h"
+#include "util/traced.h"
+#include "util/unwind_undo.h"
+#include <ctype.h>
 #include <errno.h>
 #include <pthread.h>
 #include <setjmp.h>
@@ -14,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #ifdef __x86_64__
@@ -273,3 +279,25 @@ WEAK extern "C" void __attribute__((noreturn)) tt_real_siglongjmp(struct __jmp_b
 WEAK bool tt_thread_has_teb(void) { return false; }
 WEAK int tt_ui_languages(const WORD **list) { static const WORD l[] = { 0x409, 0x9 }; *list = l; return 2; }
 WEAK extern "C" DWORD tt_nls_user_lcid(void) { return 0x409; }
+/* what the lists of locks and undos (titania.h tt_unwind_entry, src/util/unwind_undo.h) need where nothing unwinds and no thread is ended */
+WEAK DWORD tt_self_pid_cache;
+WEAK uint8_t tt_syscall_record;
+WEAK __thread uintptr_t tt_sud_last_guest_rsp;
+WEAK __thread tt_unwind_list tt_unwind_locks;
+WEAK __thread tt_undo_list tt_undos;
+static __thread tt_undo_list::entry undo_room[256];
+WEAK extern "C" WINAPI tt_undo_list::entry *tt_undo_grow(uintptr_t, uintptr_t)
+{
+    if (!tt_undos.e) { undo_room[0].frame = ~(uintptr_t)0; tt_undos.top = tt_undos.e = undo_room + 1; tt_undos.limit = undo_room + 256; }
+    if (tt_undos.top == tt_undos.limit) abort();
+    return tt_undos.top;
+}
+WEAK extern "C" WINAPI void tt_undo_back(uintptr_t self, bool pop)
+{
+    for (auto *t = tt_undos.top; pop && t-- != tt_undos.e;) if (t->self == self) { tt_undos.top = t; break; }
+}
+/* nls.cpp's names, Latin-1; loader.cpp's and actctx.cpp's: all code is the runtime's, no other version is told */
+WEAK WCHAR tt_upcase16(WCHAR c) { return c < 0x80 ? (WCHAR)toupper(c) : (c >= 0xE0 && c <= 0xFE && c != 0xF7) ? (WCHAR)(c - 0x20) : c; }
+WEAK bool tt_name_eq(const char *a, size_t na, const char *b, size_t nb) { return na == nb && !strncasecmp(a, b, na); }
+WEAK bool tt_code_is_titania(const void *) { return true; }
+WEAK tt_version3 tt_told_version;

@@ -18,6 +18,11 @@
 #   sh tests/sandbox.sh -w "$PWD/build" [env VAR=VALUE...] sh tests/run_tests.sh
 #                                    in the sandbox it asks for; TITANIA_TEST_NO_SANDBOX=1: without one, only on a computer
 #                                    made for it (.github/ci/run-check.sh)
+# started with & by a non-interactive shell: SIGINT and SIGQUIT are ignored, for every test too. No shell can undo that, env can. (Windows
+# delivers Ctrl+Break to such a program all the same, Titania does not yet: row CTRL-BG-1)
+[ -n "$TT_SIGNALS" ] || [ $(( 0x$(sed -n 's/^SigIgn:[[:space:]]*//p' /proc/$$/status) & 2 )) = 0 ] ||
+    { env --default-signal=INT,QUIT true 2>/dev/null && TT_SIGNALS=1 exec env --default-signal=INT,QUIT sh "$0" "$@"; }
+unset TT_SIGNALS
 cd "$(dirname "$0")/.." || exit 1
 usage() { sed -n 's/^#  //p; /^cd /q' tests/run_tests.sh; }
 case $#:$1 in 0:) ;; 1:-h|1:--help) usage; exit 0 ;; *) { echo "run_tests.sh takes no arguments, only variables:"; usage; } >&2; exit 2 ;; esac
@@ -70,8 +75,8 @@ BUILT=$(built)
 # A test may end by a signal on purpose: no core dump of it (5 s each, and one of the user's older dumps goes). 1 byte: with 0
 # the kernel still starts a dump program (core_pattern "|..."). For a dump start the test's program yourself.
 prlimit --pid $$ --core=1: 2>/dev/null
-# SIGINT ignored on entry (a runner started with & by a non-interactive shell) reaches every test and cannot be
-# reset by a shell: the Ctrl+C and child exit code tests fail. Silent when all is well.
+# SIGINT still ignored (an env that cannot undo it, see the top) reaches every test: the Ctrl+C and child exit code
+# tests fail. Silent when all is well.
 case $(( 0x$(sed -n 's/^SigIgn:[[:space:]]*//p' /proc/$$/status) & 2 )) in 0) ;; *) fail=$((fail+1))
     echo "  FAIL  the test runner started with SIGINT ignored (an async job of a non-interactive shell?): the Ctrl+C tests cannot pass";; esac
 # Proton discovery (src/proton.cpp) stays off except in the tests that ask for it
@@ -1784,7 +1789,20 @@ wayland_tests() {  # compositor-label
         # program (Wayland protocol error, a second wp_fifo_v1 on one surface); both present now (bug 282)
         run "d3d11clear: two devices and swapchains on one window (bugs 266, 282)" "D3D11 TWO DONE" \
             sh -c "out=\$(../titania d3d11clear.exe 30 1 two 2>&1); rc=\$?; printf '%s\n' \"\$out\"; if printf '%s\n' \"\$out\" | grep -q -i 'connection lost'; then exit 1; fi; printf '%s\n' \"\$out\" | grep -q 'D3D11 TWO OK' && echo D3D11 TWO DONE; exit \$rc"
-        run_dxvk "dcomp (DirectComposition: devices, targets, visual trees, surfaces, a composition swapchain shown in a window, paced)" "DCOMP OK" env DXVK_LOG_PATH="$DXLOG" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dcomp.exe
+        run_dxvk "dcomp (DirectComposition: devices, targets, visual trees, surfaces, a composition swapchain shown in a window, paced)" "DCOMP OK" env DXVK_LOG_PATH="$DXLOG" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dcomp.exe part=rest
+        run_dxvk "dcomp objects (transforms, clips, effects, surfaces and what an animation takes: the composed pixels)" "DCOMP OK" env DXVK_LOG_PATH="$DXLOG" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dcomp.exe part=objects_still
+        run_dxvk "dcomp animation (the values of animations by the clock, at most one frame for each refresh)" "DCOMP OK" env DXVK_LOG_PATH="$DXLOG" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dcomp.exe part=animation_values
+        run_dxvk "dcomp animation repeats (stretches without a change, animated transforms and clips, repeats)" "DCOMP OK" env DXVK_LOG_PATH="$DXLOG" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dcomp.exe part=animation_repeats
+        run_dxvk "dcomp animation threads (an animation beside threads that use the device, also a single-threaded one)" "DCOMP OK" env DXVK_LOG_PATH="$DXLOG" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dcomp.exe part=animation_threads
+        run_dxvk "dcomp animation presents (presents beside an animation)" "DCOMP OK" env DXVK_LOG_PATH="$DXLOG" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dcomp.exe part=animation_presents
+        run_dxvk "dcomp locks (calls inside Enter/Leave of the context beside presents, an animation and a waiting Commit)" "DCOMP OK" env DXVK_LOG_PATH="$DXLOG" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dcomp.exe part=locks_enter
+        run_dxvk "dcomp targets (targets released during an animation, rounds 1 to 50)" "DCOMP OK" env DXVK_LOG_PATH="$DXLOG" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dcomp.exe part=locks_targets_a
+        run_dxvk "dcomp targets 2 (the same, rounds 51 to 100)" "DCOMP OK" env DXVK_LOG_PATH="$DXLOG" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dcomp.exe part=locks_targets_b
+        run_dxvk "dcomp protection (the device protection switched during an animation; a begin time to come costs nothing)" "DCOMP OK" env DXVK_LOG_PATH="$DXLOG" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dcomp.exe part=locks_protection
+        run_dxvk "dcomp hidden (an animation while the window is minimized or hidden)" "DCOMP OK" env DXVK_LOG_PATH="$DXLOG" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dcomp.exe part=locks_hidden
+        run_dxvk "dcomp d3d12 (a composition swapchain of a D3D12 queue)" "DCOMP OK" env DXVK_LOG_PATH="$DXLOG" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dcomp.exe part=direct3d12
+        run_dxvk "dcomp threads (commits beside a thread that presents, rounds 1 to 60; a resize)" "DCOMP OK" env DXVK_LOG_PATH="$DXLOG" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dcomp.exe part=threads_first
+        run_dxvk "dcomp threads 2 (the same, rounds 61 to 120)" "DCOMP OK" env DXVK_LOG_PATH="$DXLOG" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dcomp.exe part=threads_last
         run "dcomp: TITANIA_DCOMP=0 turns DirectComposition off (E_NOTIMPL)" "DCOMP OFF OK" env TITANIA_DCOMP=0 TITANIA_STRICT=1 ../titania dcomp.exe off
         # the composed window on screen: the swapchain's red, the clipped surface's 60x80 green at 100,50
         if [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null && picked "DirectComposition on screen (a composition swapchain and a clipped surface)"; then
@@ -3432,7 +3450,7 @@ run "wave_1277_diag_vp_sleep_chains (Wave 1277: TITANIA_DEBUG>=1 trace_vp_exec a
     [ ! -s w1277_0_$$.log ] || ok=0
     o1=$(env TITANIA_DEBUG=1 TITANIA_LOG=w1277_1_$$.log WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1277_diag_vp_sleep_chains.exe 2>/dev/null | tr -d "\015")
     echo "$o1" | grep -qE "^WAVE_1277 OK (x64|i386)$" || ok=0
-    tids=$(echo "$o1" | awk "/^TIDS /{print \$2, \$3}")
+    tids=$(echo "$o1" | awk "/^TIDS /{print \$2 / 4 - 1, \$3 / 4 - 1}")   # as Linux has them (tests/linux_id.h): so the log names them
     tm=$(echo "$tids" | awk "{print \$1}")
     tw=$(echo "$tids" | awk "{print \$2}")
     [ -n "$tm" ] && [ -n "$tw" ] || ok=0
@@ -3503,7 +3521,7 @@ run "wave_1294_display_guid_tname (Wave 1294: unified Control\\Video display GUI
     printf "0xa1\n" > "$td/card0/device/revision"
     o1=$(env TITANIA_DRM_ROOT="$td" TITANIA_DEBUG=1 TITANIA_LOG=w1294_1_$$.log WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1294_display_guid_tname.exe 2>/dev/null | tr -d "\015")
     echo "$o1" | grep -q "^WAVE_1294_DISPLAY_GUID_TNAME OK$" || ok=0
-    tids=$(echo "$o1" | awk "/^TIDS /{print \$2, \$3}")
+    tids=$(echo "$o1" | awk "/^TIDS /{print \$2 / 4 - 1, \$3 / 4 - 1}")   # as Linux has them (tests/linux_id.h): so the log names them
     tm=$(echo "$tids" | awk "{print \$1}")
     tw=$(echo "$tids" | awk "{print \$2}")
     [ -n "$tm" ] && [ -n "$tw" ] || ok=0
@@ -4542,7 +4560,7 @@ run "test_live_lists_1440 processes (dbgeng lists more than 256 processes)" "TES
 # values of the program that change while a call works on them: the result belongs to one of the states, nothing is damaged
 run "test_read_twice_1440 safearray (SAFEARRAY and VARIANT: a method of a record or object changes the array it is called for, tries to free it, or does not come back)" "TEST_READ_TWICE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_read_twice_1440.exe safearray cells variant byref raise jump threadend release full lookup owner
 run "test_read_twice_1440 arrays (SafeArrayCopyData, PutElement and Redim: what a Release sees and what it puts into the cell; DispInvoke with a result that is an argument)" "TEST_READ_TWICE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_read_twice_1440.exe order replaced invoke
-run "test_read_twice_1440 env (environment blocks, string conversion and ExpandEnvironmentStringsA while another thread changes the strings)" "TEST_READ_TWICE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_read_twice_1440.exe env rtlenv convert expand conversion
+run "test_read_twice_1440 env (environment blocks, string conversion and ExpandEnvironmentStringsA while another thread changes the strings)" "TEST_READ_TWICE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 env -u TITANIA_TEST_ONLY ../titania test_read_twice_1440.exe env rtlenv convert expand conversion
 run "test_read_twice_1440 script (DISPPARAMS, INFCONTEXT, patch ignore ranges, MAPI properties, WinTrust counts and DIB headers that change during the call, results that are the argument)" "TEST_READ_TWICE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_read_twice_1440.exe script setup patch mapi trust stretch decode key image
 #@ rtcodec
 rt_sk=; ! want rtcodec || have_av || rt_sk=skip=no.codec.for.CRAM

@@ -20,9 +20,13 @@ fails=0
 fail() { echo "FAIL: $1"; fails=$((fails+1)); }
 export TITANIA_VCREDIST=0 TITANIA_STRICT=1
 unset TITANIA_TEST_HOOKS TITANIA_TEST_SKELETON_VERSION
-# the prefix as a list of (path, type, size, mtime) and the registry files' contents: what a start may not change
+# the prefix as a list of (path, type, size, mtime) and the registry files' contents: what a start may not change. registry.gen by its
+# contents: the service hosts of the first start still load the registry beside the second one, and who has to wait for a hive's lock
+# notes its turn there (words 7 and 8), as those who watch keys are counted there (word 2, upper half): no registry write. Every such
+# write counts up words 0 and 1. That a start leaves its time alone too: "quiet" below, without other programs
 snap() { (cd "$1" && find . -path './drive_c/users/*/AppData/Local/Temp' -prune -o -path ./drive_c/windows/temp -prune -o \
-          -name '*.lock' -prune -o -printf '%p %y %s %T@\n' | sort; cat ./*.reg ./*.log 2>/dev/null | cksum); }
+          -name '*.lock' -prune -o -path ./registry.gen -printf '%p %y %s\n' -o -printf '%p %y %s %T@\n' | sort; cat ./*.reg ./*.log 2>/dev/null | cksum
+          od -An -v -tx4 -w8 registry.gen | awk 'NR == 3 { print "registry.gen 2", $1; next } NR != 8 && NR != 9 { print "registry.gen", NR - 1, $0 }'); }
 
 # ---- 1: a fresh prefix
 P=$T/fresh
@@ -40,14 +44,41 @@ grep '^absent' "$T/c1.txt" | grep -qv '(pending: topic \|(not provided by Titani
 # TITANIA_PREFIX names the prefix when no argument does
 TITANIA_PREFIX=$P "$R" --check-prefix >"$T/c1b.txt" 2>&1 && grep -q "^prefix $P," "$T/c1b.txt" || { cat "$T/c1b.txt"; fail "--check-prefix without an argument: TITANIA_PREFIX"; }
 
+# .titania-images-same (x64) gets a line for each DLL that was compared, once its file is 100 ms old: for some at the first start, for
+# the others at the second one (WW7S-12). The second start may only add lines there; the third one ("quiet") changes nothing at all
+proofs() { { tr -d '\0' <"$1/.titania-images-same" | sort; } 2>/dev/null; }
+no_proofs() { grep -v '^\./\.titania-images-same ' "$1"; }
+# same_start BEFORE AFTER NAME: the snapshots BEFORE and AFTER the second start, with the lines of the DLLs before it in BEFORE.p
+same_start() {
+    no_proofs "$1" >"$1.n"; no_proofs "$2" >"$2.n"
+    cmp -s "$1.n" "$2.n" || { diff "$1.n" "$2.n" | head -20; fail "$3 changed the prefix"; }
+    proofs "$P" | comm -23 "$1.p" - >"$1.gone"; [ ! -s "$1.gone" ] || { cat "$1.gone"; fail "$3 took back what was known of a DLL"; }
+}
+
 # ---- 2: the second start and the check change nothing
-snap "$P" >"$T/s1.txt"
+snap "$P" >"$T/s1.txt"; proofs "$P" >"$T/s1.txt.p"
 TITANIA_PREFIX=$P "$R" "$EXE" >"$T/fresh2.txt" 2>&1 || { cat "$T/fresh2.txt"; fail "second start"; }
 snap "$P" >"$T/s2.txt"
 "$R" --check-prefix "$P" >/dev/null 2>&1
 snap "$P" >"$T/s3.txt"
-cmp -s "$T/s1.txt" "$T/s2.txt" || { diff "$T/s1.txt" "$T/s2.txt" | head -20; fail "the second start changed the prefix"; }
+same_start "$T/s1.txt" "$T/s2.txt" "the second start"
 cmp -s "$T/s2.txt" "$T/s3.txt" || { diff "$T/s2.txt" "$T/s3.txt" | head -20; fail "--check-prefix changed the prefix"; }
+
+# the time of registry.gen too, in a prefix without service hosts: nobody else is there, so nothing at all is stored in it
+P=$T/quiet
+alone "$P"
+snapq() { snap "$P"; stat -c '%n %y' "$P/registry.gen"; }
+TITANIA_PREFIX=$P "$R" "$EXE" >"$T/quiet1.txt" 2>&1 || { cat "$T/quiet1.txt"; fail "quiet: first start"; }
+snapq >"$T/q1.txt"; proofs "$P" >"$T/q1.txt.p"
+sleep 0.1
+TITANIA_PREFIX=$P "$R" "$EXE" >"$T/quiet2.txt" 2>&1 || { cat "$T/quiet2.txt"; fail "quiet: second start"; }
+snapq >"$T/q2.txt"
+"$R" --check-prefix "$P" >/dev/null 2>&1
+same_start "$T/q1.txt" "$T/q2.txt" "quiet: the second start"
+TITANIA_PREFIX=$P "$R" "$EXE" >"$T/quiet3.txt" 2>&1 || { cat "$T/quiet3.txt"; fail "quiet: third start"; }
+snapq >"$T/q3.txt"
+cmp -s "$T/q2.txt" "$T/q3.txt" || { diff "$T/q2.txt" "$T/q3.txt" | head -20; fail "quiet: --check-prefix or the third start changed the prefix"; }
+P=$T/fresh
 
 # ---- the host's locale, code pages and zone change: Nls, Control Panel\International, TimeZoneInformation and the zone's
 # Time Zones key follow at the next start, once (a zone without daylight time; UTC keeps the list's entry; the UTF-8 code page)
@@ -195,6 +226,16 @@ snap "$P" >"$T/s4.txt"
 TITANIA_PREFIX=$P "$R" "$EXE" kept >"$T/o5.txt" 2>&1 || { cat "$T/o5.txt"; fail "after the upgrade: kept"; }
 snap "$P" >"$T/s5.txt"
 cmp -s "$T/s4.txt" "$T/s5.txt" || { diff "$T/s4.txt" "$T/s5.txt" | head -20; fail "the start after the upgrade changed the prefix"; }
+# without service hosts, an upgrade and another locale in one start: the next one leaves even the time of registry.gen alone
+P=$T/quiet
+env TITANIA_TEST_HOOKS=1 TITANIA_TEST_SKELETON_VERSION=0123456789abcdef TITANIA_PREFIX=$P "$R" "$EXE" >"$T/o6.txt" 2>&1 || { cat "$T/o6.txt"; fail "quiet: older list"; }
+"$R" --check-prefix "$P" | grep -q 'files: not yet brought up to date.*registry: not yet brought up to date' || fail "quiet: the stamps of the older list"
+for i in 6 7; do
+    env TITANIA_LOCALE=de-DE TZ=Europe/Berlin TITANIA_PREFIX=$P "$R" "$EXE" locale de-DE 1252 850 10000 "W. Europe Standard Time" >"$T/o$i.txt" 2>&1 || { cat "$T/o$i.txt"; fail "quiet: upgrade and locale, start $i"; }
+    snapq >"$T/s$i.txt"
+done
+"$R" --check-prefix "$P" | grep -q '^files: up to date; registry: up to date' || fail "quiet: the stamps after the upgrade"
+cmp -s "$T/s6.txt" "$T/s7.txt" || { diff "$T/s6.txt" "$T/s7.txt" | head -20; fail "quiet: the start after the upgrade and the new locale changed the prefix"; }
 
 [ $fails = 0 ] && echo "SKELETON SH OK"
 exit $fails
