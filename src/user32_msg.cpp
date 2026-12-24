@@ -1403,7 +1403,12 @@ static WINAPI __attribute__((noinline)) BOOL peek_message_w_slow(MSG *dst, HWND 
         uint16_t src = 0;
         uint32_t qs = flags >> 16;   /* PM_QS_*: which classes */
         if (!peek(quit_stays, m, h, a, b, flags & PM_REMOVE, &hw, qs, &extra, &src, &queued)) {
-            if (flags & PM_REMOVE) idle_peek_empty();
+            if (flags & PM_REMOVE) {
+                uint64_t now100 = now_100ns();
+                uint64_t last = __atomic_load_n(&idle_peek_fast_100ns, __ATOMIC_RELAXED);
+                if (__builtin_expect(!last || now100 < last || (now100 - last) >= 500000ull, 0))
+                    idle_peek_empty(now100);
+            }
             return FALSE;
         }
         if (src == SRC_INTERNAL) { run_internal(m); continue; }
@@ -1466,14 +1471,18 @@ WINAPI TT_NOSP BOOL tt_user32::tt_PeekMessageW(MSG *m, HWND h, UINT a, UINT b, U
             uint64_t now100 = now_100ns();
             if (due == ~0ull || now100 < due) {
                 __atomic_store_n(&q->last_pump_100ns, now100, __ATOMIC_RELEASE);
-                if (flags & PM_REMOVE) idle_peek_empty();
+                if (flags & PM_REMOVE) {
+                    uint64_t last = __atomic_load_n(&idle_peek_fast_100ns, __ATOMIC_RELAXED);
+                    if (__builtin_expect(!last || now100 < last || (now100 - last) >= 500000ull, 0))
+                        idle_peek_empty(now100);
+                }
                 return FALSE;
             }
         }
     }
     return peek_message_w_slow(m, h, a, b, flags, false);
 }
-static void msg_wait_left(void *msg_waiting) { __atomic_sub_fetch((uint32_t *)msg_waiting, 1, __ATOMIC_RELEASE); idle_leave(); }
+static void msg_wait_left(void *msg_waiting) { __atomic_sub_fetch((uint32_t *)msg_waiting, 1, __ATOMIC_RELEASE); }
 static WINAPI __attribute__((noinline)) BOOL get_message_w_wait(MSG *m, HWND h, UINT a, UINT b)
 {
     tt_thread *me = tt_ensure_thread();
@@ -1481,18 +1490,29 @@ static WINAPI __attribute__((noinline)) BOOL get_message_w_wait(MSG *m, HWND h, 
     if (!msg_hwnd_valid(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return -1; }
     if (tt_PeekMessageW(m, h, a, b, PM_REMOVE)) return m->message != WM_QUIT;
     __atomic_add_fetch(&me->msg_waiting, 1, __ATOMIC_SEQ_CST);
-    idle_enter();
     tt::UnwindUndo on_unwind(&me->msg_waiting, msg_wait_left);   /* a longjmp out of a sent message's procedure */
+    tt::UnwindUndo on_idle((void *)nullptr, idle_leave, true);   /* at_end=true: TerminateThread decrements s->waiters */
+    tt_nosuspend_enter();
+    void *idle_s = idle_enter();
+    on_idle.held(idle_s);
+    tt_nosuspend_leave();
+    auto leave_wait = [&] {
+        tt_nosuspend_enter();
+        on_idle.end();
+        idle_leave(idle_s);
+        tt_nosuspend_leave();
+        __atomic_sub_fetch(&me->msg_waiting, 1, __ATOMIC_RELEASE);
+    };
     static __thread unsigned getmsg_spin_misses, getmsg_spin_skips;
     for (;;) {
         uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
         if (!msg_hwnd_valid(h)) {
-            msg_wait_left(&me->msg_waiting);
+            leave_wait();
             tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
             return -1;
         }
         if (tt_PeekMessageW(m, h, a, b, PM_REMOVE)) {
-            msg_wait_left(&me->msg_waiting);
+            leave_wait();
             return m->message != WM_QUIT;
         }
         int64_t t = next_timer_ms(h, a, b);
@@ -1619,19 +1639,23 @@ static WINAPI DWORD tt_MsgWaitForMultipleObjectsEx(DWORD n, const HANDLE *hs, DW
     /* an exception out of an APC: the thread counted as waiting for messages for good */
     tt::UnwindUndo on_unwind([&] {
         saved_mask = mw_mask; saved_avail = mw_available;
-        return (void *)(uintptr_t)(saved_mask | (saved_avail ? 0x10000u : 0) | (idle_counted ? 0x20000u : 0));
+        return (void *)(uintptr_t)(saved_mask | (saved_avail ? 0x10000u : 0));
     }, [](void *p) {
-        if (mw_mask) {
-            __atomic_sub_fetch(&tt_current()->msg_waiting, 1, __ATOMIC_RELEASE);
-            if ((uintptr_t)p & 0x20000u) idle_leave();
-        }
-        mw_mask = (uint32_t)(uintptr_t)p & 0xFFFFu; mw_available = (((uintptr_t)p >> 16) & 1u) != 0;
+        if (mw_mask) msg_wait_left(&tt_current()->msg_waiting);
+        mw_mask = (uint32_t)(uintptr_t)p & 0xFFFFu; mw_available = ((uintptr_t)p >> 16) != 0;
     });
+    tt::UnwindUndo on_idle((void *)nullptr, idle_leave, true);   /* at_end=true: TerminateThread decrements s->waiters */
     mw_mask = mask & 0xFFFF & ~QS_INTERNAL_; mw_available = (flags & 4 /* MWMO_INPUTAVAILABLE */) != 0;
     bool all = flags & 1 /* MWMO_WAITALL */, alertable = flags & 2 /* MWMO_ALERTABLE */;
+    void *idle_s = nullptr;
     if (mw_mask) {
         __atomic_add_fetch(&me->msg_waiting, 1, __ATOMIC_SEQ_CST);
-        if (idle_counted) idle_enter();
+        if (idle_counted) {
+            tt_nosuspend_enter();
+            idle_s = idle_enter();
+            on_idle.held(idle_s);
+            tt_nosuspend_leave();
+        }
     }
     uint64_t deadline = (ms == INFINITE || ms == 0) ? 0 : now_100ns() + (uint64_t)ms * 10000ull;
     DWORD r;
@@ -1668,10 +1692,13 @@ static WINAPI DWORD tt_MsgWaitForMultipleObjectsEx(DWORD n, const HANDLE *hs, DW
         break;
     }
     on_unwind.back();
-    if (mw_mask) {
-        __atomic_sub_fetch(&me->msg_waiting, 1, __ATOMIC_RELEASE);
-        if (idle_counted) idle_leave();
+    if (idle_s) {
+        tt_nosuspend_enter();
+        on_idle.end();
+        idle_leave(idle_s);
+        tt_nosuspend_leave();
     }
+    if (mw_mask) __atomic_sub_fetch(&me->msg_waiting, 1, __ATOMIC_RELEASE);
     mw_mask = saved_mask; mw_available = saved_avail;
     __atomic_store_n(&q->last_pump_100ns, now_100ns(), __ATOMIC_RELEASE);
     return r;

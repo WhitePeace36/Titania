@@ -1265,8 +1265,9 @@ static pthread_mutex_t idle_init_lock = PTHREAD_MUTEX_INITIALIZER;
 static tt_idle_shm *idle_shm_ptr = nullptr;
 static int idle_shm_fd = -1;
 static char idle_shm_path[PATH_MAX];
-static uint32_t idle_waiter_count = 0;
+static uint32_t idle_tmp_seq = 0;
 uint32_t tt_user32::idle_peek_notified = 0;
+uint64_t tt_user32::idle_peek_fast_100ns = 0;
 
 static void idle_shm_cleanup(void)
 {
@@ -1279,25 +1280,26 @@ static tt_idle_shm *idle_shm_ensure(void)
     if (__builtin_expect(p != nullptr, 1)) return p;
     tt::ScopedLock lk(idle_init_lock);
     if (idle_shm_ptr) return idle_shm_ptr;
-    char dir[PATH_MAX], path[PATH_MAX];
+    char dir[PATH_MAX], path[PATH_MAX], tmp[PATH_MAX];
     if (!idle_dir_path(dir, sizeof dir)) return nullptr;
     pid_t me = (pid_t)tt_self_pid();
     if (snprintf(path, sizeof path, "%s/%d", dir, (int)me) >= (int)sizeof path) return nullptr;
-    unlink(path);
-    int fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (snprintf(tmp, sizeof tmp, "%s/.tmp.%d.%u", dir, (int)me, ++idle_tmp_seq) >= (int)sizeof tmp) return nullptr;
+    unlink(tmp);
+    int fd = open(tmp, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return nullptr;
-    uint8_t zeros[64] = {};
-    if (!tt_pwrite_all(fd, zeros, sizeof zeros, 0)) { close(fd); unlink(path); return nullptr; }
+    uint8_t init_buf[64] = {};
+    tt_idle_shm init_s = {};
+    init_s.magic = TT_IDLE_MAGIC;
+    init_s.pid = (uint32_t)me;
+    init_s.start_time = read_proc_starttime(me);
+    memcpy(init_buf, &init_s, sizeof init_s);
+    if (!tt_pwrite_all(fd, init_buf, sizeof init_buf, 0)) { close(fd); unlink(tmp); return nullptr; }
     void *m = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (m == MAP_FAILED) { close(fd); unlink(path); return nullptr; }
+    if (m == MAP_FAILED) { close(fd); unlink(tmp); return nullptr; }
+    if (rename(tmp, path) != 0) { munmap(m, 4096); close(fd); unlink(tmp); return nullptr; }
     auto *s = (tt_idle_shm *)m;
-    s->pid = (uint32_t)me;
-    s->waiters = 0;
-    s->pad = 0;
-    s->start_time = read_proc_starttime(me);
-    s->last_peek_100ns = 0;
-    __atomic_store_n(&s->magic, TT_IDLE_MAGIC, __ATOMIC_RELEASE);
-    idle_shm_fd = fd;
+    __atomic_store_n(&idle_shm_fd, fd, __ATOMIC_RELEASE);
     snprintf(idle_shm_path, sizeof idle_shm_path, "%s", path);
     atexit(idle_shm_cleanup);
     __atomic_store_n(&idle_shm_ptr, s, __ATOMIC_RELEASE);
@@ -1313,43 +1315,46 @@ static inline void idle_poke(void)
     }
 }
 
-void tt_user32::idle_enter(void)
+void *tt_user32::idle_enter(void)
 {
-    uint32_t prev = __atomic_fetch_add(&idle_waiter_count, 1, __ATOMIC_ACQ_REL);
     tt_idle_shm *s = idle_shm_ensure();
-    if (!s) return;
-    __atomic_store_n(&s->waiters, prev + 1, __ATOMIC_RELEASE);
+    if (!s) return nullptr;
+    uint32_t prev = __atomic_fetch_add(&s->waiters, 1, __ATOMIC_ACQ_REL);
     if (prev == 0) {
         __atomic_store_n(&idle_peek_notified, 0, __ATOMIC_RELAXED);
         idle_poke();
     }
+    return s;
 }
 
-void tt_user32::idle_leave(void)
+void tt_user32::idle_leave(void *shm)
 {
-    uint32_t cur = __atomic_sub_fetch(&idle_waiter_count, 1, __ATOMIC_ACQ_REL);
-    tt_idle_shm *s = __atomic_load_n(&idle_shm_ptr, __ATOMIC_ACQUIRE);
+    auto *s = (tt_idle_shm *)shm;
     if (!s) return;
-    __atomic_store_n(&s->waiters, cur, __ATOMIC_RELEASE);
-    if (cur == 0) {
+    if (__atomic_sub_fetch(&s->waiters, 1, __ATOMIC_ACQ_REL) == 0) {
         __atomic_store_n(&s->last_peek_100ns, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&idle_peek_notified, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&idle_peek_fast_100ns, 0, __ATOMIC_RELEASE);
     }
 }
 
-WINAPI __attribute__((noinline)) void tt_user32::idle_peek_empty(void)
+WINAPI __attribute__((noinline)) void tt_user32::idle_peek_empty(uint64_t awake100)
 {
-    if (__atomic_load_n(&idle_waiter_count, __ATOMIC_RELAXED) > 0) return;
     tt_idle_shm *s = idle_shm_ensure();
     if (!s) return;
+    __atomic_store_n(&idle_peek_fast_100ns, awake100 ? awake100 : 1ull, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&s->waiters, __ATOMIC_RELAXED) > 0) return;
     uint64_t now = tt_host_monotonic_100ns();
-    __atomic_store_n(&s->last_peek_100ns, now, __ATOMIC_RELEASE);
-    if (!__atomic_exchange_n(&idle_peek_notified, 1, __ATOMIC_ACQ_REL)) idle_poke();
+    uint64_t prev = __atomic_exchange_n(&s->last_peek_100ns, now, __ATOMIC_ACQ_REL);
+    if (!__atomic_exchange_n(&idle_peek_notified, 1, __ATOMIC_ACQ_REL) ||
+        !prev || (now > prev && (now - prev) >= TT_IDLE_PEEK_WINDOW_100NS / 2))
+        idle_poke();
 }
 
 WINAPI __attribute__((noinline)) void tt_user32::idle_peek_got_msg(void)
 {
     __atomic_store_n(&idle_peek_notified, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&idle_peek_fast_100ns, 0, __ATOMIC_RELAXED);
     tt_idle_shm *s = __atomic_load_n(&idle_shm_ptr, __ATOMIC_ACQUIRE);
     if (s) __atomic_store_n(&s->last_peek_100ns, 0, __ATOMIC_RELEASE);
 }

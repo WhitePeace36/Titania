@@ -178,6 +178,63 @@ static int child_idle_exit(void)
     return 0;
 }
 
+/* Review #592 F2 regression: PeekMessage(PM_REMOVE) -> >150ms busy gap with no incoming message -> resume PeekMessage(PM_REMOVE) */
+static int child_idle_peek_gap(const WCHAR *tag)
+{
+    WCHAR n_g1[64], n_gap[64], n_g2[64];
+    _snwprintf(n_g1, 64, L"tt_ipg_g1_%ls", tag);
+    _snwprintf(n_gap, 64, L"tt_ipg_gap_%ls", tag);
+    _snwprintf(n_g2, 64, L"tt_ipg_g2_%ls", tag);
+    HANDLE ev_g1 = OpenEventW(SYNCHRONIZE, FALSE, n_g1);
+    HANDLE ev_gap = OpenEventW(EVENT_MODIFY_STATE, FALSE, n_gap);
+    HANDLE ev_g2 = OpenEventW(SYNCHRONIZE, FALSE, n_g2);
+    if (!ev_g1 || !ev_gap || !ev_g2) return 2;
+    MSG m;
+    while (WaitForSingleObject(ev_g1, 0) != WAIT_OBJECT_0) {
+        PeekMessageW(&m, NULL, 0, 0, PM_REMOVE);
+        Sleep(5);
+    }
+    /* Busy gap > 150ms with no incoming message so last_peek_100ns expires while idle_peek_notified stayed 1 */
+    Sleep(220);
+    SetEvent(ev_gap);
+    Sleep(80);
+    /* Resume polling: must re-poke inotify and wake blocked WaitForInputIdle */
+    while (WaitForSingleObject(ev_g2, 0) != WAIT_OBJECT_0) {
+        PeekMessageW(&m, NULL, 0, 0, PM_REMOVE);
+        Sleep(5);
+    }
+    return 0;
+}
+
+/* Review #592 F3 regression: TerminateThread on worker blocked in GetMessageW must not leak s->waiters */
+static DWORD WINAPI blocked_getmsg_worker(void *arg)
+{
+    (void)arg;
+    MSG m;
+    GetMessageW(&m, NULL, 0, 0);
+    return 0;
+}
+static int child_idle_termthr(const WCHAR *tag)
+{
+    WCHAR n_kill[64], n_killed[64], n_done[64];
+    _snwprintf(n_kill, 64, L"tt_itt_kill_%ls", tag);
+    _snwprintf(n_killed, 64, L"tt_itt_killed_%ls", tag);
+    _snwprintf(n_done, 64, L"tt_itt_done_%ls", tag);
+    HANDLE ev_kill = OpenEventW(SYNCHRONIZE, FALSE, n_kill);
+    HANDLE ev_killed = OpenEventW(EVENT_MODIFY_STATE, FALSE, n_killed);
+    HANDLE ev_done = OpenEventW(SYNCHRONIZE, FALSE, n_done);
+    if (!ev_kill || !ev_killed || !ev_done) return 2;
+    HANDLE th = CreateThread(NULL, 0, blocked_getmsg_worker, NULL, 0, NULL);
+    if (!th) return 3;
+    WaitForSingleObject(ev_kill, 5000);
+    TerminateThread(th, 0);
+    WaitForSingleObject(th, 2000);
+    CloseHandle(th);
+    SetEvent(ev_killed);
+    WaitForSingleObject(ev_done, 5000);
+    return 0;
+}
+
 static void test_idle(void)
 {
     /* 1. Bad handles & own process & console process */
@@ -337,6 +394,55 @@ static void test_idle(void)
         WaitForSingleObject(pi.hProcess, 2000);
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
+    }
+
+    /* 5. Review #592 F2 regression: PeekMessage(PM_REMOVE) -> >150ms busy gap (no msg) -> resume PeekMessage wakes blocked WaitForInputIdle */
+    {
+        WCHAR n_g1[64], n_gap[64], n_g2[64];
+        _snwprintf(n_g1, 64, L"tt_ipg_g1_%ls", tag);
+        _snwprintf(n_gap, 64, L"tt_ipg_gap_%ls", tag);
+        _snwprintf(n_g2, 64, L"tt_ipg_g2_%ls", tag);
+        HANDLE ev_g1 = CreateEventW(NULL, TRUE, FALSE, n_g1);
+        HANDLE ev_gap = CreateEventW(NULL, TRUE, FALSE, n_gap);
+        HANDLE ev_g2 = CreateEventW(NULL, TRUE, FALSE, n_g2);
+        _snwprintf(args, 128, L"child-idle-peek-gap %ls", tag);
+        CHECK(spawn_exe(gui_exe, args, &pi), "spawn GUI child D (peek-gap)");
+        if (pi.hProcess) {
+            CHECK(WaitForInputIdle(pi.hProcess, 1500) == 0, "peek-gap initial idle");
+            SetEvent(ev_g1);
+            CHECK(WaitForSingleObject(ev_gap, 3000) == WAIT_OBJECT_0, "peek-gap entered");
+            CHECK(WaitForInputIdle(pi.hProcess, 0) == WAIT_TIMEOUT, "peek-gap ms=0 must WAIT_TIMEOUT");
+            CHECK(WaitForInputIdle(pi.hProcess, 1500) == 0, "peek-gap resume PeekMessage must wake WaitForInputIdle");
+            SetEvent(ev_g2);
+            WaitForSingleObject(pi.hProcess, 2000);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        CloseHandle(ev_g1); CloseHandle(ev_gap); CloseHandle(ev_g2);
+    }
+
+    /* 6. Review #592 F3 regression: TerminateThread while blocked in GetMessageW must not leak s->waiters */
+    {
+        WCHAR n_kill[64], n_killed[64], n_done[64];
+        _snwprintf(n_kill, 64, L"tt_itt_kill_%ls", tag);
+        _snwprintf(n_killed, 64, L"tt_itt_killed_%ls", tag);
+        _snwprintf(n_done, 64, L"tt_itt_done_%ls", tag);
+        HANDLE ev_kill = CreateEventW(NULL, TRUE, FALSE, n_kill);
+        HANDLE ev_killed = CreateEventW(NULL, TRUE, FALSE, n_killed);
+        HANDLE ev_done = CreateEventW(NULL, TRUE, FALSE, n_done);
+        _snwprintf(args, 128, L"child-idle-termthr %ls", tag);
+        CHECK(spawn_exe(gui_exe, args, &pi), "spawn GUI child E (termthr)");
+        if (pi.hProcess) {
+            CHECK(WaitForInputIdle(pi.hProcess, 1500) == 0, "termthr worker idle in GetMessage");
+            SetEvent(ev_kill);
+            CHECK(WaitForSingleObject(ev_killed, 3000) == WAIT_OBJECT_0, "termthr worker killed");
+            CHECK(WaitForInputIdle(pi.hProcess, 80) == WAIT_TIMEOUT, "after TerminateThread child must NOT stay idle");
+            SetEvent(ev_done);
+            WaitForSingleObject(pi.hProcess, 2000);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        CloseHandle(ev_kill); CloseHandle(ev_killed); CloseHandle(ev_done);
     }
 
     DeleteFileW(gui_exe);
@@ -884,6 +990,14 @@ int main(int argc, char **argv)
             return child_idle_variants(wtag);
         }
         if (!strcmp(argv[1], "child-idle-exit")) return child_idle_exit();
+        if (!strcmp(argv[1], "child-idle-peek-gap") && argc >= 3) {
+            WCHAR wtag[32]; MultiByteToWideChar(CP_ACP, 0, argv[2], -1, wtag, 32);
+            return child_idle_peek_gap(wtag);
+        }
+        if (!strcmp(argv[1], "child-idle-termthr") && argc >= 3) {
+            WCHAR wtag[32]; MultiByteToWideChar(CP_ACP, 0, argv[2], -1, wtag, 32);
+            return child_idle_termthr(wtag);
+        }
         if (!strcmp(argv[1], "child-wi-manifest")) return child_wi_manifest();
         if (!strcmp(argv[1], "child-cbk") && argc >= 3) return child_cbk_run(argv[2]);
     }
