@@ -10948,3 +10948,8 @@ src/hid.h                      ^test_pads_raw_1440\b
 src/devenum.cpp                ^test_pads_raw_1440\b
 tests/fake_dinput.py           ^test_pads_raw_1440\b
 tests/test_pads_raw_1440.c     ^test_pads_raw_1440\b
+src/actctx.cpp                 ^test_actctx_1440\b
+src/util/guid_hash.h           ^test_actctx_1440\b
+tests/test_actctx_1440.c       ^test_actctx_1440\b
+tests/slow_open.c              ^test_actctx_1440\b
+src/spawn.cpp                  ^test_actctx_1440 start

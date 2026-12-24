@@ -312,7 +312,7 @@ static void test_loader_w3a(void)
         ac.lpSource = empty_m;
         SetLastError(0);
         HANDLE h_empty = CreateActCtxA(&ac);
-        CHECK(h_empty == INVALID_HANDLE_VALUE && GetLastError() == 14001 /* ERROR_SXS_CANT_GEN_ACTCTX */,
+        CHECK(h_empty == INVALID_HANDLE_VALUE && GetLastError() == 1006 /* ERROR_FILE_INVALID: Windows 11 10.0.26100, sweep413 make.empty_file */,
               "empty manifest succeeded h=%p err=%lu", h_empty, GetLastError());
         if (h_empty != INVALID_HANDLE_VALUE) ReleaseActCtx(h_empty);
 
