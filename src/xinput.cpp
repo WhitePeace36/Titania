@@ -1098,11 +1098,12 @@ void *input_thread(void *)
             if (want_dir != filter_dir) {
                 if (filter_wd >= 0 && filter_wd != xi.dir_wd) inotify_rm_watch(xi.ino, filter_wd);
                 filter_wd = -1;
+                filter_dir.clear();
                 if (!want_dir.empty()) {
                     uint32_t m = IN_CLOSE_WRITE | IN_MOVED_TO | IN_MOVED_FROM | IN_CREATE | IN_DELETE | IN_MASK_ADD;
                     filter_wd = inotify_add_watch(xi.ino, want_dir.c_str(), m);
                 }
-                if (want_dir.empty() || filter_wd >= 0) filter_dir = want_dir;
+                if (filter_wd >= 0) filter_dir = want_dir;
             }
             filter_base = want_base;
             if (armed && filter_wd >= 0) { refresh_filter(true); wait_ms = 0; }

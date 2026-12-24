@@ -185,6 +185,20 @@ int main(int argc, char **argv)
         CHECK(pGetState(0, &st) == ERROR_DEVICE_NOT_CONNECTED, "CTRL-1440-7: vg2 hides immediately");
         put_file("vg2.vdf", vdf_none);
         CHECK(wait_caps_vid(0, 0x054C, 0x0CE6, 1000), "CTRL-1440-7: immediate post-env VDF edit unhides DualSense");
+
+        /* Review #122: dirA -> nonexistent -> dirA must still re-arm inotify watch on dirA */
+        char vdf_bad[MAX_PATH];
+        snprintf(vdf_bad, sizeof vdf_bad, "%s/no_such_dir_1440/vg.vdf", dir);
+        SetEnvironmentVariableA("SteamVirtualGamepadInfo", vdf_bad);
+        CHECK(pGetState(0, &st) == 0, "CTRL-1440-7: nonexistent VDF dir keeps pad visible");
+        Sleep(30);
+        SetEnvironmentVariableA("SteamVirtualGamepadInfo", vdf2);
+        CHECK(pGetState(0, &st) == 0, "CTRL-1440-7: returned to dirA");
+        Sleep(30);
+        put_file("vg2.vdf", vdf_ds);
+        CHECK(wait_state(0, ERROR_DEVICE_NOT_CONNECTED, 0, 1000), "CTRL-1440-7: dirA -> nonexistent -> dirA still watches VDF");
+        put_file("vg2.vdf", vdf_none);
+        CHECK(wait_caps_vid(0, 0x054C, 0x0CE6, 1000), "CTRL-1440-7: dirA unhide after re-arm");
     }
 
     /* Review #107 #4: trailing-slash VDF dir aliasing xi.dir preserves IN_ATTRIB hotplug */
