@@ -66,10 +66,10 @@ case $mode in
     port) printf '%s\n' "$out" | grep -q "in that frame: thread [0-9]* \"[^\"]*\" waited \(9[0-9]\|[1-9][0-9][0-9]\)\.[0-9] ms for a completion port at test_frame_trace_1440.exe+0x[0-9a-f]*, woken by [0-9]* \"PostThread\", which waited $ms for time at " || { echo "FAIL: no line for the thread that posted"; exit 1; } ;;
     made) at=$(printf '%s\n' "$out" | sed -n 's/^MADE //p')
         printf '%s\n' "$out" | grep -q "\]   [0-9]* \"MadeCode\" from [0-9.]* to [0-9.]* ms into the frame of .* was in: code in no module \([6-9][0-9]\|100\) %" || { echo "FAIL: not the code in no module"; exit 1; }
-        made=$(printf '%s\n' "$out" | grep "\]   code in no module: \(9[0-9]\|100\) % of it in one place (0x[0-9a-f]*)\(, in an exception at [0-9]* of [0-9]* looks\)*; private memory $at, 64 KB, protection 0x40: \(9[0-9]\|100\) % (+0x400 \(9[0-9]\|100\) %)\$")
-        [ "$(printf '%s\n' "$made" | grep -c .)" = 2 ] || { echo "FAIL: not the memory and the block"; exit 1; }
-        printf '%s\n' "$made" | sed -n '1p' | grep 'in an exception' && { echo "FAIL: no exception was handled there"; exit 1; }
-        printf '%s\n' "$made" | sed -n '2s/.*, in an exception at \([0-9]*\) of \([0-9]*\) looks;.*/\1 \2/p' | awk '{ ok = $1 >= 3 && $1 * 10 >= $2 * 7 } END { exit !ok }' || { echo "FAIL: not that a handler computed"; exit 1; } ;;
+        made=$(printf '%s\n' "$out" | sed -n "s/.*\]   code in no module: \(9[0-9]\|100\) % of it in one place (0x[0-9a-f]*, [1-9][0-9]* different addresses); in an exception, or gone from its handler by a jump, at \([0-9]*\) of \([0-9]*\) looks; another thread in the same 512 bytes at \([0-9]*\) of \3 looks; private memory $at, 64 KB, protection 0x40: \(9[0-9]\|100\) % (+0x400 \(9[0-9]\|100\) %)\$/\2 \3 \4/p")
+        # (looks in an exception, looks, looks with another thread: a plain one with a second thread, one in a handler, one that has left its handler by a jump)
+        printf '%s\n' "$made" | awk 'NR == 1 { ok += $1 == 0 && $2 >= 3 && $3 >= 1 && $3 <= $2 } NR == 2 { ok += $1 >= 3 && $1 * 10 >= $2 * 7 && $1 <= $2 && $3 == 0 }
+            NR == 3 { ok += $1 >= 3 && $1 <= $2 && $3 == 0 } END { exit !(NR == 3 && ok == 3) }' || { echo "FAIL: not the memory, the block and the looks: $made"; exit 1; } ;;
     usual) one=$(printf '%s\n' "$out" | grep -A1 '\] usual frame: [2-9][0-9]\.[0-9] ms, usually [2-9][0-9]\.[0-9] ms (Vulkan, window 0x[0-9a-f]*): .*; this thread: ')
         printf '%s\n' "$one" | grep -q '\]   in that frame: thread [0-9]* "[^"]*" without a long wait; on the CPU in the last [1-9][0-9.]* ms: .*; calls: 5 exceptions$' || { echo "FAIL: no lines for a usual frame"; exit 1; }
         printf '%s\n' "$out" | grep -q '\]   [0-9]* "[^"]*" from [0-9]\.[0-9] to [0-9.]* ms into the usual frame of [0-9.]* ms ([0-9.]* ms on the CPU) was in: test_frame_trace_1440.exe [4-9][0-9] % (+0x' || { echo "FAIL: not where the thread was in a usual frame"; exit 1; } ;;

@@ -112,8 +112,9 @@ used at_end[THREADS];   /* the same at the end of the frame */
 constexpr uint64_t SAMPLE_FOR = 1000 * MS;   /* of one frame: what the rings hold, and the end for a program that does not present any more */
 constexpr uint64_t LEAST = 3 * MS, SOME = 50000;   /* the CPU time (samples) and the bytes read that a line is written about */
 constexpr size_t PAGE = 4096, RING = 4 * PAGE;
-struct sampled { uint32_t tid, zero_sleeps; int fd; perf_event_mmap_page *ring; uint64_t from, to, faults[2]; uint32_t looks, handling; } samples[48];   /* to: 0 while it goes on; faults: as it began, then how many (all ones: it has ended); handling: at how many looks it was in an exception */
-/* threads that have raised exceptions, by thread ID: how many it handles now (its tt_exc_bt.n) */
+struct sampled { uint32_t tid, zero_sleeps; int fd; perf_event_mmap_page *ring; uint64_t from, to, faults[2]; uint32_t looks, handling, together; uint64_t head; uintptr_t block; } samples[48];   /* to: 0 while it goes on; faults: as it began, then how many (all ones: it has ended); handling: at how many looks its tt_exc_bt
+ * had an exception; together: at how many another thread had the same `block`, where its newest sample since the last look was (0: in a module) */
+/* threads that have raised exceptions, by thread ID: how many it handles now (its tt_exc_bt.n; that stays when a handler jumps out) */
 struct alignas(64) raiser { uint32_t tid; const int *depth; } raisers[SLOTS];
 int no_samples;   /* why the kernel gave none of a thread, or 0 */
 int refused = -1;   /* why the kernel does not let us (errno); -1: not known yet */
@@ -426,11 +427,24 @@ void stop_sampling(sampled &s)
 used seen[THREADS];
 unsigned n_seen;
 uint64_t seen_at;
+bool library(uintptr_t a, dl_find_object *lib);
 void sample_busy(void)
 {
     static used all[THREADS], busy[THREADS];
     for (sampled &s : samples) {
+        s.block = 0;
         if (!s.ring || s.to) continue;
+        struct { perf_event_header h; uint64_t pc; } e = {};
+        const uint64_t head = __atomic_load_n(&s.ring->data_head, __ATOMIC_ACQUIRE);
+        if (head != s.head && head >= sizeof e && head <= RING) memcpy(&e, (const char *)s.ring + PAGE + head - sizeof e, sizeof e);
+        s.head = head;
+        dl_find_object lib;
+        const uintptr_t pc = (uintptr_t)e.pc;
+        if (e.h.type == PERF_RECORD_SAMPLE && e.h.size == sizeof e && !tt_code_is_titania((void *)pc) && !tt::locate_module_by_addr((void *)pc).found && !library(pc, &lib)) s.block = pc / 0x200;
+    }
+    for (sampled &s : samples) {
+        if (!s.ring || s.to) continue;
+        const bool together = s.block && std::any_of(std::begin(samples), std::end(samples), [&s](const sampled &x) { return &x != &s && x.block == s.block; });
         const raiser &x = raisers[s.tid % SLOTS];
         const int *at = __atomic_load_n(&x.depth, __ATOMIC_RELAXED);
         int depth = 0;
@@ -438,6 +452,7 @@ void sample_busy(void)
         tt::ScopedLock l(late_mu);
         s.looks++;
         s.handling += depth > 0;
+        s.together += together;
     }
     const uint64_t t = now(), span = t - seen_at;
     const unsigned n = read_clocks(all);
@@ -451,7 +466,7 @@ void sample_busy(void)
             if (u->ns * 20 >= span && (!top || u->ns > top->ns) && u->tid != tid() &&
                 std::none_of(std::begin(samples), std::end(samples), [u](const sampled &x) { return x.tid == u->tid; })) top = u;
         if (!top) break;
-        sampled fresh = { top->tid, 0, open_samples(top->tid, false), nullptr, now(), 0, {}, 0, 0 };
+        sampled fresh = { top->tid, 0, open_samples(top->tid, false), nullptr, now(), 0, {}, 0, 0, 0, 0, 0 };
         top->ns = 0;
         void *ring = fresh.fd < 0 ? MAP_FAILED : mmap(NULL, PAGE + RING, PROT_READ | PROT_WRITE, MAP_SHARED, fresh.fd, 0);
         const int error = errno;
@@ -565,7 +580,7 @@ bool look(uint32_t id, uintptr_t frame, uintptr_t again, uint64_t from)   /* fal
 /* what the late part of the frame [frame, end) was spent on, copied out of the rings */
 struct late_part {
     uint64_t frame, end;
-    uint32_t tid, zero_sleeps, looks, handling;   /* the busiest thread; 0: nobody computed */
+    uint32_t tid, zero_sleeps, looks, handling, together;   /* the busiest thread; 0: nobody computed */
     char name[160];
     int error;   /* why there are no samples, or 0 */
     bool usual, in_chain, sampled, gaps;   /* usual: the frame was not late; gaps: the kernel left samples out (its limit per second, a full ring) */
@@ -592,6 +607,7 @@ void copy_samples(const sampled &s, late_part &b)
     b.zero_sleeps = __atomic_load_n(&s.zero_sleeps, __ATOMIC_RELAXED);
     b.looks = s.looks;
     b.handling = s.handling;
+    b.together = s.together;
     const char *data = (const char *)s.ring + PAGE;
     const uint64_t end = std::min<uint64_t>(__atomic_load_n(&s.ring->data_head, __ATOMIC_ACQUIRE), RING);
     struct { perf_event_header h; uint64_t pc; } e;
@@ -622,8 +638,8 @@ void put_blocks(char *out, size_t size, size_t &n, const uintptr_t *pc, size_t c
     for (size_t k = 0; k < 3 && percent_of(top[k].n, all) > 1; k++, open = ", ") append(out, size, n, "%s+%#lx %u %%", open, (unsigned long)top[k].at, percent_of(top[k].n, all));
     if (open[0] == ',') append(out, size, n, ")");
 }
-/* "code in no module: 97 % of it in one place (0x1faa8230404), in an exception at 14 of 19 looks; private memory 0x1faa8230000, 64 KB,
- * protection 0x40: 100 % (+0x400 97 %, +0x0 3 %)": the shares are of these samples. One place: 64 bytes, as a loop that waits for a lock has;
+/* "code in no module: 97 % of it in one place (0x1faa8230404, 5 different addresses); in an exception, or gone from its handler by a
+ * jump, at 14 of 19 looks; another thread in the same 512 bytes at 0 of 19 looks; private memory 0x1faa8230000, 64 KB, protection 0x40: 100 % (+0x400 97 %, +0x0 3 %)": the shares are of these samples. One place: 64 bytes, as a small loop has, waiting or computing;
  * the three allocations with the most of them are named */
 void put_made(char *out, size_t size, const late_part &b, const std::vector<uintptr_t> &pc)
 {
@@ -633,8 +649,11 @@ void put_made(char *out, size_t size, const late_part &b, const std::vector<uint
         while (pc[k] - pc[i] >= 64) i++;
         if (k - i + 1 > most) { most = k - i + 1; at = i; }
     }
-    append(out, size, n, "code in no module: %u %% of it in one place (%#lx)", percent_of(most, pc.size()), (unsigned long)pc[at]);
-    if (b.handling) append(out, size, n, ", in an exception at %u of %u looks", b.handling, b.looks);
+    size_t different = 1;
+    for (size_t k = at + 1; k < at + most; k++) different += pc[k] != pc[k - 1];
+    append(out, size, n, "code in no module: %u %% of it in one place (%#lx, %zu different addresses)", percent_of(most, pc.size()), (unsigned long)pc[at], different);
+    if (b.looks) append(out, size, n, "; in an exception, or gone from its handler by a jump, at %u of %u looks; another thread in the same 512 bytes at %u of %u looks",
+                        b.handling, b.looks, b.together, b.looks);
     for (size_t i = 0; i < pc.size() && have < std::size(m);) {
         struct { void *base, *allocation; DWORD allocation_protect; SIZE_T size; DWORD state, protect, type; } q;   /* MEMORY_BASIC_INFORMATION */
         constexpr DWORD FREE = 0x10000;

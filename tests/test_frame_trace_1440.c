@@ -31,7 +31,8 @@
  *   shown     vkWaitForPresentKHR for a frame that is never presented, 100 ms
  *   two       as log, with two swapchains in one vkQueuePresentKHR
  *   later     17 frames of 4 ms, then thirteen hitches: 160 ms, nine of 40 ms (that is ten), 110, 40, 110 ms: only the 40 ms one has no line
- *   made      "MadeCode" computes for 60 ms in code that it has written into memory of VirtualAlloc; in a later frame an exception handler does
+ *   made      "MadeCode" computes for 60 ms in code that it has written into memory of VirtualAlloc, and another thread does so there at the
+ *             same time; in a later frame an exception handler does, alone; in the last one the thread after it has left its handler by a jump
  *   usual     every frame computes for 20 ms and raises 5 exceptions: none is late (TITANIA_FRAME_TEST=usual: one is written every 100 ms, not 10 s)
  *   naps      "Napper" computes for 30 ms and then sleeps for 100 ms, 2 ms at a time
  *   loading   18 frames of 80 ms, then one that computes for 130 ms: less than 2.5 times the usual length, and a hitch all the same
@@ -317,12 +318,22 @@ static DWORD WINAPI toucher(void *unused)
     return 0;
 }
 static void (*made)(int);
+static void *out_of_handler[5];
 static LONG CALLBACK compute_in_handler(EXCEPTION_POINTERS *e)
 {
+    if (e->ExceptionRecord->ExceptionCode == 0xE0001442) __builtin_longjmp(out_of_handler, 1);
     if (e->ExceptionRecord->ExceptionCode != 0xE0001441) return EXCEPTION_CONTINUE_SEARCH;
     for (double t = cpu_ms(); cpu_ms() - t < 60;) made(200000);
     return EXCEPTION_CONTINUE_EXECUTION;
 }
+static DWORD WINAPI made_too(void *unused)
+{
+    (void)unused;
+    WaitForSingleObject(go[1], INFINITE);
+    for (double t = cpu_ms(); cpu_ms() - t < 60;) made(200000);
+    return 0;
+}
+static __attribute__((noinline)) void leave_by_jump(void) { if (!__builtin_setjmp(out_of_handler)) RaiseException(0xE0001442, 0, 0, NULL); }
 static DWORD WINAPI made_code(void *unused)
 {
 #ifdef _WIN64
@@ -338,11 +349,18 @@ static DWORD WINAPI made_code(void *unused)
     made = (void (*)(int))(void *)(p + 0x400);
     printf("MADE 0x%llx\n", (unsigned long long)(uintptr_t)p);
     AddVectoredExceptionHandler(1, compute_in_handler);
+    go[1] = CreateEventW(NULL, FALSE, FALSE, NULL);
+    CloseHandle(CreateThread(NULL, 0, made_too, NULL, 0, NULL));
     WaitForSingleObject(go[0], INFINITE);
+    SetEvent(go[1]);
     for (double t = cpu_ms(); cpu_ms() - t < 60;) made(200000);
     ReleaseSemaphore(fed, 1, NULL);
     WaitForSingleObject(go[0], INFINITE);
     RaiseException(0xE0001441, 0, 0, NULL);
+    ReleaseSemaphore(fed, 1, NULL);
+    WaitForSingleObject(go[0], INFINITE);
+    leave_by_jump();
+    for (double t = cpu_ms(); cpu_ms() - t < 60;) made(200000);
     ReleaseSemaphore(fed, 1, NULL);
     Sleep(INFINITE);
     return 0;
@@ -624,7 +642,7 @@ static int frames_on_a_device(const char *mode, bool other)
         else if (where && f >= WARM && f < WARM + 3) {
             if (!SetEvent(go[f - WARM]) || WaitForSingleObject(fed, 60000) != WAIT_OBJECT_0) DIE("the worker");
         }
-        else if (((touch || makes) && (f == WARM || f == WARM + 3)) || ((many || naps) && f == WARM)) {
+        else if (((touch || makes) && (f == WARM || f == WARM + 3)) || (makes && f == FRAMES - 1) || ((many || naps) && f == WARM)) {
             if (touch) touch_pages(8000);
             if (!SetEvent(go[0]) || WaitForSingleObject(fed, INFINITE) != WAIT_OBJECT_0) DIE("the thread");
         }

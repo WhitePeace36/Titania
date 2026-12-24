@@ -99,10 +99,14 @@ no line. So a frame of 30 ms has about 15 samples: believe only what several hit
   call that Titania repeats for a driver is `tt_sud_host_entry`. A stripped `titania` has addresses instead of names.
   `Titania's kernel32.dll`: the stubs in the images of its own DLLs.
 - `lib...so`: the driver or another library of the host. `code in no module`: made at run time, by the program (a protector, a
-  script engine) or by Titania. One more line then says where that is: `code in no module: 97 % of it in one place (0x1faa8230404), in an
-  exception at 14 of 19 looks; private memory 0x1faa8230000, 64 KB, protection 0x40: 100 % (+0x400 97 %, +0x0 3 %)`; all shares are of
-  these samples. `One place` is 64 bytes: nearly all of it there means a loop that waits for something. `In an exception`: a look, every
-  5 ms, found the thread between the start of an exception's handlers and their end (whatever it did there; left out when no look did). Then the
+  script engine) or by Titania. One more line then says where that is: `code in no module: 97 % of it in one place (0x1faa8230404, 5 different
+  addresses); in an exception, or gone from its handler by a jump, at 14 of 19 looks; another thread in the same 512 bytes at 0 of 19 looks;
+  private memory 0x1faa8230000, 64 KB, protection 0x40: 100 % (+0x400 97 %, +0x0 3 %)`; all shares are of these samples. `One place` is 64
+  bytes: nearly all of it there means a small loop, which waits or computes; the trace cannot tell which. The looks are every 5 ms. `In an
+  exception, or gone from its handler by a jump`: an exception of this thread had begun and no handler had continued the program: it is still handled, or
+  the handler left it by a jump of its own (each `__except` of a 32-bit program does), and the thread may be long past it. `0 of 19`: none is known. `Another
+  thread in the same 512 bytes`: in the 5 ms before a look both threads were last seen in the same block of such code; often so, together
+  with one place, is most likely a lock, but it can be the same work done by several threads. Then the
   three allocations with the most samples: base, size, the protection of those pages as `VirtualQuery` has it, and three blocks of 512 bytes.
 - `kernel`: in system calls and page faults: what is left when the samples outside the kernel are taken off (`kernel, or not
   sampled`: the kernel has left some out).
