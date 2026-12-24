@@ -30,8 +30,8 @@ static void grp_ovl(int arg)
         { "unbuffered.ReadFile.good", 2, 0, 0, 4096, 0 }, { "unbuffered.WriteFile.good", 2, 1, 0, 4096, 0 }, { "unbuffered.ReadFile.length_100", 2, 0, 0, 100, 0 }, { "unbuffered.WriteFile.length_100", 2, 1, 0, 100, 0 }, { "unbuffered.ReadFile.offset_100", 2, 0, 100, 4096, 0 }, { "unbuffered.WriteFile.offset_100", 2, 1, 100, 4096, 0 }, { "unbuffered.ReadFile.buffer+1", 2, 0, 0, 4096, 1 }, { "unbuffered.WriteFile.buffer+1", 2, 1, 0, 4096, 1 }, { "unbuffered.ReadFile.buffer+4", 2, 0, 0, 4096, 4 }, { "unbuffered.ReadFileEx.length_100", 2, 2, 0, 100, 0 }, { "unbuffered.ReadFile.across_the_end", 2, 0, 8192, 8192, 0 }, { "unbuffered.ReadFile.behind_the_end", 2, 0, 65536, 4096, 0 },
         { "folder.ReadFile", 3, 0, 0, 100, 0 }, { "folder.ReadFileEx", 3, 2, 0, 100, 0 }, { "folder.WriteFile", 3, 1, 0, 100, 0 }, { "number_1440h.ReadFile", 4, 0, 0, 100, 0 }, { "number_1440h.WriteFile", 4, 1, 0, 100, 0 }, { "number_1440h.ReadFileEx", 4, 2, 0, 100, 0 }, { "event_handle.ReadFile", 5, 0, 0, 100, 0 }, { "event_handle.WriteFile", 5, 1, 0, 100, 0 }, { "event_handle.ReadFileEx", 5, 2, 0, 100, 0 }, { "NULL.ReadFile", 6, 0, 0, 100, 0 }, { "minus_1.ReadFile", 7, 0, 0, 100, 0 },
         { "write_only.ReadFile", 8, 0, 0, 100, 0 }, { "write_only.ReadFileEx", 8, 2, 0, 100, 0 }, { "across_the_end.ReadFile", 0, 0, FSIZE - 10, 4096, 0 }, { "at_the_end.ReadFile", 0, 0, FSIZE, 100, 0 }, { "behind_the_end.ReadFile", 0, 0, FSIZE + 5000, 100, 0 }, { "across_the_end.ReadFileEx", 0, 2, FSIZE - 10, 4096, 0 }, { "behind_the_end.ReadFileEx", 0, 2, FSIZE + 5000, 100, 0 }, { "length_0.ReadFile", 0, 0, 0, 0, 0 }, { "length_0.behind_the_end.ReadFile", 0, 0, FSIZE + 5000, 0, 0 }, { "closed_pipe.ReadFile", 9, 0, 0, 100, 0 }, { "closed_pipe.WriteFile", 9, 1, 0, 100, 0 } };
-    static const char *const en[] = { "no_event", "event_reset", "event_set" }; int i, e; WCHAR f[MAX_PATH], pn[60]; BYTE *buf = VirtualAlloc(NULL, 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE); (void)arg; path_in(f, L"ovl.bin");
-    for (i = 0; i < (int)(sizeof c / sizeof *c); i++) for (e = 0; e < 3; e++) if (CASE("%s.%s", c[i].n, en[e])) {
+    static const char *const en[] = { "no_event", "event_reset", "event_set" }; int i, e; WCHAR f[MAX_PATH], pn[60]; BYTE *buf = VirtualAlloc(NULL, 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE); path_in(f, L"ovl.bin");
+    for (i = 0; i < (int)(sizeof c / sizeof *c); i++) for (e = 0; e < 3; e++) if ((!arg || i > 21 || (i == 21 && e == 2)) && CASE("%s.%s", c[i].n, en[e])) {
         HANDLE h = NULL, g = NULL, l = NULL, t; static OVERLAPPED o; DWORD fl = FILE_FLAG_OVERLAPPED | (c[i].h == 2 ? FILE_FLAG_NO_BUFFERING : 0) | (c[i].h == 3 ? FILE_FLAG_BACKUP_SEMANTICS : 0), n = 0x5555, er; BOOL b; char big[FSIZE]; o_[0] = 0; memset(big, 'z', sizeof big);
         if (c[i].h < 3 || c[i].h == 8) { drop(f, big, FSIZE); h = CreateFileW(f, c[i].h == 8 ? GENERIC_WRITE : GENERIC_READ | GENERIC_WRITE, 7, NULL, OPEN_EXISTING, fl, NULL); if (c[i].h == 1) { l = CreateFileW(f, GENERIC_READ | GENERIC_WRITE, 7, NULL, OPEN_EXISTING, 0, NULL); if (!LockFile(l, 0, 0, 2000, 0)) SAY("[no lock] "); } if (h == INVALID_HANDLE_VALUE) SAY("[open %lu] ", GetLastError()); }
         else if (c[i].h == 3) h = CreateFileW(g_dir, GENERIC_READ | GENERIC_WRITE, 7, NULL, OPEN_EXISTING, fl, NULL); else if (c[i].h == 4) h = (HANDLE)(ULONG_PTR)0x1440; else if (c[i].h == 5) h = CreateEventW(NULL, TRUE, FALSE, NULL); else if (c[i].h == 7) h = INVALID_HANDLE_VALUE;
@@ -125,10 +125,16 @@ static void grp_fls(int arg)
     path_in(e, L"fx.exe"); path_in(p, L"fd.dll"); drop(e, x_fx, n_fx); drop(p, x_fd, n_fd); for (i = 0; i < 15; i++) { snprintf(n, 80, "%s.%s", w[i][0], w[i][1]); _snwprintf(a, 80, L" %hs %hs", w[i][0], w[i][1]); run_lines(n, e, a, g_dir, 6000); }
 }
 static const Group groups[] = { { "fls", grp_fls, 0, 0, 50000 }, { "ovl", grp_ovl, 0, 0, 25000 }, { "old", grp_old, 0, 0, 30000 }, { "ini", grp_ini, 0, 0, 12000 }, { "hash", grp_hash, 0, 0, 5000 }, { "avl", grp_avl, 0, 0, 5000 }, { "rtl", grp_rtl, 0, 0, 5000 }, { "ids", grp_ids, 0, 0, 12000 } };
+#ifdef Q371_OVL2
+static const Group more[] = { { "ovl", grp_ovl, 1, 0, 80000 } };
+#else
 static const Group more[] = { { "end2", grp_end2, 0, 0, 80000 } };
+#endif
 int main(int argc, char **argv) { (void)grp_env; (void)sv_run; (void)run_lines; (void)restart_rows; (void)slurp; (void)more; if (argc == 4 && !strcmp(argv[1], "end2_")) return end2_child(atoi(argv[2]), atoi(argv[3]));
 #ifdef Q371_END2
     (void)groups; return frame_main(argc, argv, more, 1, "q1440end2");
+#elif defined Q371_OVL2
+    (void)groups; (void)grp_end2; return frame_main(argc, argv, more, 1, "q1440ovl2");
 #else
     return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440mix3");
 #endif

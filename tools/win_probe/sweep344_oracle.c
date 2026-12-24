@@ -176,9 +176,14 @@ static void grp_env2(int arg)
     }
 }
 static const Group groups344[] = { { "grow", grp_grow, 0, 0, 10000 }, { "state", grp_state, 0, 0, 8000 }, { "calls", grp_calls, 0, 0, 10000 }, { "exit", grp_exit, 0, 0, 40000 }, { "assert", grp_assert, 0, 0, 40000 }, { "env", grp_env2, 0, 0, 15000 } };
+static const Group groups344e[] = { { "env", grp_env2, 0, 0, 80000 } };
 int main(int argc, char **argv)
 {
-    (void)grp_env; (void)guarded; (void)sv_run; (void)grp_crt; (void)grp_byhandle; (void)grp_strict;
+    (void)groups344; (void)groups344e; (void)grp_env; (void)guarded; (void)sv_run; (void)grp_crt; (void)grp_byhandle; (void)grp_strict;
     if (argc > 3 && !strcmp(argv[1], "x_")) { HRESULT (WINAPI *w)(DWORD) = GET(GetModuleHandleW(L"kernel32.dll"), "WerSetFlags"); SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX); if (w) w(0x20); return x_child(argc, argv); }
+#ifdef Q344_ENV
+    return frame_main(argc, argv, groups344e, 1, "q1440env2");
+#else
     return frame_main(argc, argv, groups344, 6, "q1440crtr");
+#endif
 }
