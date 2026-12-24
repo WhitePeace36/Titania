@@ -1416,7 +1416,7 @@ extern void tt_loader_unlock_for_thread_exit(void);
 extern "C" void tt_fiber_thread_exiting(tt_thread *t, uintptr_t cur_sp);
 extern void tt_io_thread_exit(tt_thread *), tt_undo_thread_ended(tt_thread *), tt_port_thread_exit(tt_thread *);
 extern void tt_gl_thread_exit(void), tt_gdi_thread_exit(void);
-extern void tt_reg_thread_exit(tt_thread *), tt_afd_thread_exit(uint64_t);
+extern void tt_fls_thread_gone(tt_thread *), tt_reg_thread_exit(tt_thread *), tt_afd_thread_exit(uint64_t);
 /* What the subsystems still know of a thread that ends: requests that would write into its memory, waits, locks and pins that
  * others wait for. The one list for every way a thread ends (bug: five copies, and TerminateThread before the first function
  * had half of one: the thread's reads wrote into its freed stack later). Before its stack is freed: what lies on it is told by
@@ -1433,6 +1433,7 @@ void tt_process::thread_let_go(tt_thread *t, thread_end how)
         tt_gdi_thread_exit();
     }
     tt_port_thread_exit(t);   /* NtRegisterThreadTerminatePort: LPC_CLIENT_DIED */
+    tt_fls_thread_gone(t);
     if (t->reg_watches) tt_reg_thread_exit(t);
     tt_afd_thread_exit(t->serial);
 }
