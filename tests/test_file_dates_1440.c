@@ -1,5 +1,5 @@
 /*
- * CreateFile on a name that another program makes or deletes at that moment and on files with attributes
+ * CreateFile on a name that another program makes or deletes at that moment and on files with attributes, FlushFileBuffers of the standard input
  * (batch FILE-DATES). Started by file_dates.sh: PART FOLDER.
  */
 #define WIN32_LEAN_AND_MEAN
@@ -116,9 +116,18 @@ static void attrs(void)
     CHECK(!strcmp(text(p), "12345"), "\"%s\"", text(p));
 }
 
+/* ---- RK2-3 */
+static void flush(void)
+{
+    SetLastError(0xdead);
+    BOOL r = FlushFileBuffers(GetStdHandle(STD_INPUT_HANDLE));
+    CHECK(!r && GetLastError() == ERROR_ACCESS_DENIED, "standard input: %d, error %lu", r, GLE);
+    CHECK(FlushFileBuffers(GetStdHandle(STD_OUTPUT_HANDLE)), "standard output: %lu", GLE);
+}
+
 int main(int argc, char **argv)
 {
-    static const struct { const char *name; void (*f)(void); } parts[] = { { "race", race }, { "attrs", attrs } };
+    static const struct { const char *name; void (*f)(void); } parts[] = { { "race", race }, { "attrs", attrs }, { "flush", flush } };
     if (argc != 3) return 2;
     D = argv[2];
     for (size_t i = 0; i < ARRAYSIZE(parts); i++) if (!strcmp(argv[1], parts[i].name)) { parts[i].f(); return g_fail != 0; }

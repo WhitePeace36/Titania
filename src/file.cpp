@@ -3038,7 +3038,7 @@ static WINAPI BOOL tt_FlushFileBuffers(HANDLE h)
     extern BOOL tt_comm_flush(tt_object *o);
     if (o && o->u.file.comm) return tt_comm_flush(o.get());
     if (fd < 0) { if (o) tt_set_last_error(ERROR_INVALID_FUNCTION); return FALSE; }
-    if (fd > 2) {
+    if (fd > 2 || regular_fd(fd)) {   /* (bug: a file as the standard input was flushed) */
         DWORD acc = tt_handle_access(h);
         if (acc && !(acc & 6 /* FILE_WRITE_DATA | FILE_APPEND_DATA */)) {
             tt_set_last_error(ERROR_ACCESS_DENIED);
