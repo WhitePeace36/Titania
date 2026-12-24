@@ -3267,11 +3267,11 @@ static void ntp_guid(const char *mode, const WCHAR *file, const char *target)
     if (r) CloseHandle(r);
     if (t) CloseHandle(t);
 }
-static long ntp_reads(void)   /* how many read system calls this process has made */
+static long ntp_reads(void)   /* how many read system calls this thread has made (the process's count had one of another thread in it: 3 against 2) */
 {
     char b[512] = "", *p;
     DWORD n = 0;
-    HANDLE h = CreateFileW(L"\\\\?\\unix\\proc\\self\\io", GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
+    HANDLE h = CreateFileW(L"\\\\?\\unix\\proc\\thread-self\\io", GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
     ReadFile(h, b, sizeof b - 1, &n, NULL);
     CloseHandle(h);
     p = strstr(b, "syscr:");
