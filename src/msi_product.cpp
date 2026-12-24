@@ -1625,9 +1625,10 @@ static WINAPI UINT tt_MsiEnumProductsExW(const WCHAR *code, const WCHAR *sid, DW
         cache_gen = (g1 == g2) ? g1 : 0;
     }
     if (idx >= list.size()) return ERROR_NO_MORE_ITEMS;
-    if (out) memcpy(out, list[idx].code.c_str(), 39 * 2);
-    if (octx) *octx = list[idx].ctx;
-    if (sidlen) return copy_out_w(list[idx].sid, osid, sidlen);
+    ProdEx item = list[idx];
+    if (out) memcpy(out, item.code.c_str(), 39 * 2);
+    if (octx) *octx = item.ctx;
+    if (sidlen) return copy_out_w(item.sid, osid, sidlen);
     return ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiEnumProductsExA(const char *code, const char *sid, DWORD ctx, DWORD idx, char *out, int *octx, char *osid, DWORD *sidlen)
@@ -2101,7 +2102,8 @@ static WINAPI UINT tt_MsiEnumComponentsW(DWORD idx, WCHAR *buf)
     }
     if (idx >= all.size()) { last_idx = -1; return ERROR_NO_MORE_ITEMS; }
     last_idx = (int64_t)idx;
-    memcpy(buf, all[idx].c_str(), 39 * 2);
+    ustr item = all[idx];
+    memcpy(buf, item.c_str(), 39 * 2);
     return ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiEnumComponentsA(DWORD idx, char *buf)
@@ -2147,9 +2149,10 @@ static WINAPI UINT tt_MsiEnumComponentsExW(const WCHAR *sid, DWORD ctx, DWORD id
     }
     if (idx >= list.size()) { last_idx = -1; return ERROR_NO_MORE_ITEMS; }
     last_idx = (int64_t)idx;
-    if (comp_out) memcpy(comp_out, list[idx].first.c_str(), 39 * sizeof(WCHAR));
-    if (octx) *octx = list[idx].second ? 4 : 2;
-    if (sidlen) return copy_out_w(list[idx].second ? ustr() : user_sid(), osid, sidlen);
+    auto item = list[idx];
+    if (comp_out) memcpy(comp_out, item.first.c_str(), 39 * sizeof(WCHAR));
+    if (octx) *octx = item.second ? 4 : 2;
+    if (sidlen) return copy_out_w(item.second ? ustr() : user_sid(), osid, sidlen);
     return ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiEnumComponentsExA(const char *sid, DWORD ctx, DWORD idx, char *comp_out, int *octx, char *osid, DWORD *sidlen)

@@ -895,7 +895,7 @@ static const size_t XTB_MIN = 0x4000, XTB_BYTES = (size_t)1 << 20;
 static const unsigned XTB_N = 4;
 static const unsigned XTB_THREADS = TT_64 ? 64 : 16;   /* that many threads at most, each until it ends: idle ones keep it all */
 struct xtb_chunk { xchunk *c; xheap *h; size_t sz; unsigned gen; };
-struct xh_tcache { xheap *h; unsigned gen, misses, total; xchunk *bin[XTC_CLASSES]; uint8_t n[XTC_CLASSES]; unsigned nbig; size_t big_bytes; xtb_chunk big[XTB_N]; bool keeps; uint64_t serial; };
+struct xh_tcache { xheap *h; unsigned gen, misses, total; uint32_t seq; xchunk *bin[XTC_CLASSES]; uint8_t n[XTC_CLASSES]; unsigned nbig; size_t big_bytes; xtb_chunk big[XTB_N]; bool keeps; uint64_t serial; };
 static __thread xh_tcache *xtc_p;   /* (allocated on first use: static TLS is tight) */
 static pthread_key_t xtc_key;
 static pthread_once_t xtc_once = PTHREAD_ONCE_INIT;
@@ -975,6 +975,7 @@ static void xtc_empty(xh_tcache *t, xheap *h)   /* (h: it is there) */
     if (head) xh_give(h, head, tail);
     memset(t->bin, 0, sizeof t->bin); memset(t->n, 0, sizeof t->n);
     t->total = 0;
+    t->seq++;
 }
 static void xtc_flush(xh_tcache *t)
 {
@@ -1004,7 +1005,7 @@ __attribute__((noinline)) static xh_tcache *xtc_switch(xheap *h)
     if (t->total && ++t->misses < 64) return NULL;
     if (!__atomic_load_n(&h->fast_max, __ATOMIC_RELAXED)) return NULL;   /* (xh_fast_full) */
     xtc_flush(t);
-    t->h = h; t->gen = h->gen; t->misses = 0;
+    t->h = h; t->gen = h->gen; t->misses = 0; t->seq++;
     return t;
 }
 static inline xh_tcache *xtc_for(xheap *h) { xh_tcache *t = xtc_p; return t && t->h == h && t->gen == h->gen ? t : NULL; }
@@ -1192,15 +1193,22 @@ static inline void *xh_alloc_raw(xheap *h, size_t n, bool zero, size_t room = 0)
     bool fresh = false;
     if (need < XALIGN * XTC_CLASSES && (t = xtc_for(h)) && (c = t->bin[need >> XSHIFT])
         && !__atomic_load_n(&h->owner, __ATOMIC_RELAXED)) {   /* this thread's cache; not while a HeapLock holds the heap */
-        t->bin[need >> XSHIFT] = xh_fast_next(c); t->n[need >> XSHIFT]--; t->total--;
-        p = (uint8_t *)c + XHDR;
-        xh_revive(c, n);
-    } else {
-        if (need > XFIXED_MAX && !h->fixed) c = xh_take_big(h, need, n, &fresh, room);
-        else if (need < XTB_MIN || __atomic_load_n(&h->waits, __ATOMIC_RELAXED) < XTB_WAITS || !(c = xtb_take(h, need, n))) c = xh_take(h, need, n, &fresh);
-        if (!c) return NULL;
-        p = (uint8_t *)c + XHDR;
+        size_t k = need >> XSHIFT;
+        uint32_t seq = t->seq;
+        xchunk *next = xh_fast_next(c);
+        __atomic_signal_fence(__ATOMIC_ACQ_REL);
+        if (__builtin_expect(xtc_for(h) == t && t->seq == seq, 1)) {
+            t->bin[k] = next; t->n[k]--; t->total--; t->seq = seq + 1;
+            p = (uint8_t *)c + XHDR;
+            xh_revive(c, n);
+            goto got;
+        }
     }
+    if (need > XFIXED_MAX && !h->fixed) c = xh_take_big(h, need, n, &fresh, room);
+    else if (need < XTB_MIN || __atomic_load_n(&h->waits, __ATOMIC_RELAXED) < XTB_WAITS || !(c = xtb_take(h, need, n))) c = xh_take(h, need, n, &fresh);
+    if (!c) return NULL;
+    p = (uint8_t *)c + XHDR;
+got:
     if (zero || fresh) {
         if (fresh) {
             /* xh_grow's anonymous pages are kernel-zeroed; only xh_link wrote nextf/prevf and the chunk end footer (a big block
@@ -1300,6 +1308,13 @@ __attribute__((noinline)) static DWORD xh_free_locked(xheap *h, xchunk *c, void 
     xh_leave(h, taken);
     return 0;
 }
+__attribute__((noinline)) static DWORD xh_free_locked_claimed(xheap *h, xchunk *c)
+{
+    xh_held taken = xh_enter(h);
+    xh_unused(h, c, xh_used_csize(c, c->size));
+    xh_leave(h, taken);
+    return 0;
+}
 static inline xheap *xh_chunk_heap(const void *p)
 {
     const xchunk *c = xh_chunk(p);
@@ -1375,13 +1390,23 @@ static inline DWORD xh_free(void *p)
     xheap *h = xh_chunk_heap(p);
     if (__builtin_expect(!h, 0)) return ERROR_INVALID_PARAMETER;
     size_t sz = xh_csize(c);
-    xh_tcache *t;
-    if (sz < XALIGN * XTC_CLASSES && !h->fixed && !(h->flags & 1) && !__atomic_load_n(&h->owner, __ATOMIC_ACQUIRE)
-        && ((t = xtc_for(h)) || (t = xtc_switch(h))) && t->n[sz >> XSHIFT] < xtc_cap(sz)) {
+    if (sz < XALIGN * XTC_CLASSES && !h->fixed && !(h->flags & 1) && !__atomic_load_n(&h->owner, __ATOMIC_ACQUIRE)) {
         if (__builtin_expect(!xh_try_clear_live(c), 0))
             return ERROR_INVALID_PARAMETER;
-        xh_fast_next(c) = t->bin[sz >> XSHIFT]; t->bin[sz >> XSHIFT] = c; t->n[sz >> XSHIFT]++; t->total++; t->misses = 0;
-        return 0;
+        __atomic_signal_fence(__ATOMIC_ACQ_REL);
+        size_t k = sz >> XSHIFT;
+        xh_tcache *t;
+        if (__builtin_expect(!__atomic_load_n(&h->owner, __ATOMIC_ACQUIRE)
+            && ((t = xtc_for(h)) || (t = xtc_switch(h))) && t->n[k] < xtc_cap(sz), 1)) {
+            uint32_t seq = t->seq;
+            xh_fast_next(c) = t->bin[k];
+            __atomic_signal_fence(__ATOMIC_ACQ_REL);
+            if (__builtin_expect(xtc_for(h) == t && t->seq == seq, 1)) {
+                t->bin[k] = c; t->n[k]++; t->total++; t->misses = 0; t->seq = seq + 1;
+                return 0;
+            }
+        }
+        return xh_free_locked_claimed(h, c);
     }
     if (sz >= XTB_MIN && __atomic_load_n(&h->waits, __ATOMIC_RELAXED) >= XTB_WAITS)
         if (int e = xtb_put(h, c, sz); e >= 0) return (DWORD)e;
@@ -1436,7 +1461,7 @@ static bool xh_resize_in_place(void *p, size_t n, bool commit)
             size_t k = xh_csize(nx) >> XSHIFT;
             if (xh_tcache *t = xtc_for(h); t && k < XTC_CLASSES)
                 for (xchunk **pp = &t->bin[k]; *pp; pp = &xh_fast_next(*pp))
-                    if (*pp == nx) { *pp = xh_fast_next(nx); t->n[k]--; t->total--; xh_clear_inuse_for_release(nx); xh_release(h, nx); break; }
+                    if (*pp == nx) { *pp = xh_fast_next(nx); t->n[k]--; t->total--; t->seq++; xh_clear_inuse_for_release(nx); xh_release(h, nx); break; }
             if (xh_csize(nx) >= XTB_MIN) xtb_drain(h);
             if (nx == xh_next(c) && (nx->size & XH_INUSE) && (h->fast_room != h->fast_max || __atomic_load_n(&h->given, __ATOMIC_RELAXED))) xh_consolidate(h);
             nx = xh_next(c);
@@ -2448,14 +2473,40 @@ retry:
     }
     pthread_mutex_unlock(&c->lock);
     free(spent);
-    got = taken ? taken : got ? lfh_drop_live(slots, got) : 0;
+    lfh_mag *hold = NULL;
+    if (!taken && got) {
+        if (slots != &one) { hold = tc->mag[ci]; lfh_tc_use(tc, ci, &lfh_mag_none); }
+        got = lfh_drop_live(slots, got);
+        __atomic_signal_fence(__ATOMIC_ACQ_REL);
+    } else if (taken) {
+        got = taken;
+    }
     if (got) p = slots[got - 1];
     if (p) {
-        if (got) { if (slots != &one) tc->top[ci] = slots + got - 1; }
+        if (hold) {
+            bool same_tc = tc == (h->is_process ? lfh_tc_p : lfh_tc_have(h));
+            hold->n = got - 1;
+            if (__builtin_expect(same_tc && tc->mag[ci] == &lfh_mag_none, 1)) {
+                lfh_tc_use(tc, ci, hold);
+            } else {
+                lfh_slab *dead = NULL;
+                lfh_return_mag(c, hold, &dead);
+                lfh_mag_free(hold);
+                if (dead) lfh_free_slabs(lfh_retire_slabs_ctx(h, dead, heap_locked, false));
+                if (!same_tc) tc = NULL;
+            }
+        } else if (got) { if (slots != &one) tc->top[ci] = slots + got - 1; }
         else if (run > 1) { tc->fresh[ci] = (uint8_t *)p + c->stride; tc->fresh_end[ci] = (uint8_t *)p + (size_t)run * c->stride; }
         if (heap_locked) xh_leave(h, (xh_held)heap_locked);
         if (tc) lfh_trim(h, tc, ci);
         return lfh_hand_out(p, n, zero && !clean);
+    }
+    if (hold) {
+        bool same_tc = tc == (h->is_process ? lfh_tc_p : lfh_tc_have(h));
+        if (same_tc && tc->mag[ci] == &lfh_mag_none) { hold->n = 0; lfh_tc_use(tc, ci, hold); }
+        else lfh_mag_free(hold);
+        if (!same_tc) tc = NULL;
+        if (!same_tc || tc->fresh[ci] != tc->fresh_end[ci]) want = 1;
     }
 
     /* An empty slab from the reserve, else a fresh 64 KiB OS-zeroed one (outside slabs_lock and cls->lock). */
@@ -2553,10 +2604,10 @@ static TT_AI void *lfh_tc_pop(lfh_tcache *tc, unsigned ci)
     if (__builtin_expect(p != NULL, 1)) tc->top[ci] = t;
     return p;
 }
-static TT_AI bool lfh_tc_push(lfh_tcache *tc, unsigned ci, void *p)
+static TT_AI bool lfh_tc_push_claimed(lfh_tcache *tc, unsigned ci, void *p)
 {
-    void **t = tc->top[ci];   /* (loaded before the locked instruction, which nothing behind it can pass) */
-    if (__builtin_expect(t >= tc->end[ci], 0) || !lfh_claim(p)) return false;
+    void **t = tc->top[ci];
+    if (__builtin_expect(t >= tc->end[ci], 0)) return false;
     *t = p;
     tc->top[ci] = t + 1;
     return true;
@@ -2610,12 +2661,15 @@ static TT_AI void *lfh_alloc_next(xheap *ph, size_t n, bool zero)
     return lfh_alloc_slow_here(tc, ph, ci, n, zero);
 }
 static uint32_t g_heap_user_info_count = 0;
-static TT_AI bool lfh_free_quick(void *p, const lfh_slab *s)
+/* 1: freed into thread cache, 0: not handled (unclaimed), -1: claimed, magazine full (hand to lfh_free_slow) */
+static TT_AI int lfh_free_quick(void *p, const lfh_slab *s)
 {
     const xheap *h = s->heap;
-    if (__builtin_expect(!h->is_process || word_set(&h->owner) || word_set(&g_heap_user_info_count), 0)) return false;
+    if (__builtin_expect(!h->is_process || word_set(&h->owner) || word_set(&g_heap_user_info_count), 0)) return 0;
     lfh_tcache *tc = lfh_tc_p;
-    return __builtin_expect(tc != NULL, 1) && lfh_tc_push(tc, s->cls, p);
+    if (__builtin_expect(!tc || !lfh_claim(p), 0)) return 0;
+    __atomic_signal_fence(__ATOMIC_ACQ_REL);
+    return __builtin_expect(lfh_tc_push_claimed(tc, s->cls, p), 1) ? 1 : -1;
 }
 static inline void *lfh_alloc_raw(xheap *h, size_t n, bool zero) { return h->is_process ? lfh_alloc_process(h, n, zero) : lfh_alloc_private(h, n, zero); }
 
@@ -2681,21 +2735,22 @@ retry:
     return 0;
 }
 
-static TT_AI DWORD lfh_free_to(lfh_tcache *tc, xheap *h, void *p, unsigned ci)
+static TT_AI DWORD lfh_free_to(xheap *h, void *p, unsigned ci, bool is_process)
 {
-    if (__builtin_expect(tc && lfh_tc_push(tc, ci, p), 1)) return 0;
-    return lfh_claim(p) ? lfh_free_slow(tc, h, p, ci, true) : ERROR_INVALID_PARAMETER;
+    if (__builtin_expect(!lfh_claim(p), 0)) return ERROR_INVALID_PARAMETER;
+    __atomic_signal_fence(__ATOMIC_ACQ_REL);
+    lfh_tcache *tc = is_process ? (lfh_tc_p ? lfh_tc_p : lfh_tc_init()) : lfh_tc_private(h);
+    if (__builtin_expect(tc && lfh_tc_push_claimed(tc, ci, p), 1)) return 0;
+    return lfh_free_slow(tc, h, p, ci, true);
 }
-static WINAPI __attribute__((noinline)) DWORD lfh_free_private(xheap *h, void *p, unsigned ci) { return lfh_free_to(lfh_tc_private(h), h, p, ci); }
+static WINAPI __attribute__((noinline)) DWORD lfh_free_private(xheap *h, void *p, unsigned ci) { return lfh_free_to(h, p, ci, false); }
 static TT_AI DWORD lfh_free(void *p, lfh_slab *s)
 {
     xheap *h = s->heap;
     unsigned ci = s->cls;
     if (__builtin_expect(!h->is_process, 0)) return lfh_free_private(h, p, ci);
-    if (__builtin_expect(!__atomic_load_n(&h->owner, __ATOMIC_ACQUIRE), 1)) {
-        lfh_tcache *tc = lfh_tc_p;
-        return lfh_free_to(tc ? tc : lfh_tc_init(), h, p, ci);
-    }
+    if (__builtin_expect(!__atomic_load_n(&h->owner, __ATOMIC_ACQUIRE), 1))
+        return lfh_free_to(h, p, ci, true);
     return lfh_free_slow(NULL, h, p, ci, false);
 }
 
@@ -3006,7 +3061,7 @@ static bool xheap_destroy(HANDLE hh)
     for (void *p : tag_ptrs_to_free) tt_heap_free(p);
     for (lfh_tc_ref &r : lfh_tc_priv)   /* (other threads' caches of it are dropped when they are looked at) */
         if (r.tc && r.tc->heap == h) { lfh_tc_clear(r.tc); r.gen = 0; r.tc->heap = NULL; lfh_tc_turn = 0; }
-    if (xh_tcache *t = xtc_p; t && t->h == h) { memset(t->bin, 0, sizeof t->bin); memset(t->n, 0, sizeof t->n); t->total = 0; t->h = NULL; }
+    if (xh_tcache *t = xtc_p; t && t->h == h) { memset(t->bin, 0, sizeof t->bin); memset(t->n, 0, sizeof t->n); t->total = 0; t->h = NULL; t->seq++; }
     return true;
 }
 /* the whole heap, chunk by chunk: sizes, boundary tags, fences, block magics (lock held) */
@@ -3242,12 +3297,21 @@ static TT_AI lfh_slab *lfh_live_slab(void *&p)
     return s;
 }
 bool tt_heap_free_checked(void *p) { return !heap_free_status(p); }
-static TT_FAR_FN uintptr_t ms_heap_free_full(uintptr_t p, uintptr_t) { return heap_free_status<true>((void *)p); }
+static TT_FAR_FN uintptr_t ms_heap_free_full(uintptr_t p, uintptr_t claimed)
+{
+    if (__builtin_expect(claimed != 0, 0)) {
+        if (__builtin_expect(word_set(&g_heap_user_info_count), 0)) heap_user_info_erase((void *)p);
+        lfh_slab *s = lfh_slab_of((void *)p);
+        return lfh_free_slow(lfh_tc_p, s->heap, (void *)p, s->cls, true);
+    }
+    return heap_free_status<true>((void *)p);
+}
 WINAPI TT_NOSP void tt_heap_free_ms(void *p)
 {
     if (!p) return;
     lfh_slab *s = lfh_live_slab(p);
-    if (__builtin_expect(!s || !lfh_free_quick(p, s), 0)) (void)TT_COLD_CALL(ms_heap_free_full, p, 0);
+    int q = __builtin_expect(s != NULL, 1) ? lfh_free_quick(p, s) : 0;
+    if (__builtin_expect(q <= 0, 0)) (void)TT_COLD_CALL(ms_heap_free_full, p, (uintptr_t)(q < 0));
 }
 void tt_heap_free(void *p) { heap_free_status(p); }
 /* the block's size; (size_t)-1 for a pointer that is no block */
@@ -3546,11 +3610,17 @@ static TT_AI BOOL heap_free_answer(DWORD e)
 /* p is a live block in a slot, but not one for lfh_free_quick: a private heap's, the magazine is full, HeapLock, user values; h as in heap_free_full */
 static TT_FAR_FN uintptr_t heap_free_slot(uintptr_t h, uintptr_t p)
 {
+    if (__builtin_expect(p & 1u, 0)) {
+        void *blk = (void *)(p & ~(uintptr_t)1u);
+        if (__builtin_expect(word_set(&g_heap_user_info_count), 0)) heap_user_info_erase(blk);
+        lfh_slab *s = lfh_slab_of(blk);
+        return heap_free_answer(lfh_free_slow(lfh_tc_p, s->heap, blk, s->cls, true));
+    }
     if (h && __builtin_expect(heap_noser_needed((HANDLE)h), 0)) return (uintptr_t)heap_noser_call((HANDLE)h, 1, (void *)p, 0, 1);
     if (__builtin_expect(word_set(&g_heap_user_info_count), 0)) heap_user_info_erase((void *)p);
     lfh_slab *s = lfh_slab_of((void *)p);
     xheap *x = s->heap;
-    return heap_free_answer(x->is_process ? lfh_free((void *)p, s) : lfh_free_to(lfh_tc_private(x), x, (void *)p, s->cls));
+    return heap_free_answer(x->is_process ? lfh_free((void *)p, s) : lfh_free_to(x, (void *)p, s->cls, false));
 }
 /* h: with HEAP_NO_SERIALIZE only, else NULL; p is not NULL */
 static TT_FAR_FN uintptr_t heap_free_full(uintptr_t h, uintptr_t p)
@@ -3565,7 +3635,11 @@ static WINAPI TT_NOSP BOOL tt_HeapFree(HANDLE h, DWORD f, void *p)
     lfh_slab *s = NULL;
     if (!(f & 1 /* HEAP_NO_SERIALIZE */)) h = NULL;   /* (it differs only while someone has the lock) */
     if (TT_64 || !h) {   /* (i386 has no register to keep h) */
-        if (__builtin_expect((s = lfh_live_slab(p)) != NULL, 1) && __builtin_expect(lfh_free_quick(p, s), 1)) return TRUE;
+        if (__builtin_expect((s = lfh_live_slab(p)) != NULL, 1)) {
+            int q = lfh_free_quick(p, s);
+            if (__builtin_expect(q > 0, 1)) return TRUE;
+            if (q < 0) p = (void *)((uintptr_t)p | 1u);
+        }
     }
     return (BOOL)TT_FAR_PICK(s, heap_free_slot, heap_free_full, h, p);
 }
@@ -4022,6 +4096,7 @@ static BOOL heap_walk_impl(HANDLE heap, PROCESS_HEAP_ENTRY_ *e, bool *is_lfh_out
                 t->bin[i] = NULL; t->n[i] = 0;
             }
             t->total = 0;
+            t->seq++;
         }
         xtb_drain(h);
         if (lfh_tcache *tc = lfh_tc_have(h)) lfh_tc_flush(h, tc, false, true);   /* its never-used slots are no blocks */
