@@ -4057,7 +4057,7 @@ static void pipes_sweep(void)
 static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD pipe_mode, DWORD max_inst, DWORD out_size, DWORD in_size, DWORD timeout, void *sa, bool must_exist, DWORD nt_access = 0)
 {
     DWORD access = open_mode & 3;
-    if (!access || (open_mode & ~0xC10C0003u) || max_inst - 1 > 254u || (pipe_mode & ~0xFu) || ((pipe_mode & 2 /* READMODE_MESSAGE */) && !(pipe_mode & 4 /* TYPE_MESSAGE */))) {
+    if (!access || (open_mode & ~0xC10C0003u) || !max_inst || (pipe_mode & ~0xFu) || ((pipe_mode & 2 /* READMODE_MESSAGE */) && !(pipe_mode & 4 /* TYPE_MESSAGE */))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE;
     }
     if (!wname || !*wname) {
@@ -4100,7 +4100,7 @@ static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD 
         else {
             uint64_t g = pg->magic == NS_MAGIC ? pg->next_gen : 0;
             memset(pg, 0, sizeof *pg);
-            pg->magic = NS_MAGIC; pg->next_gen = g; pg->max_inst = max_inst; pg->pipe_mode = pipe_mode & 4;
+            pg->magic = NS_MAGIC; pg->next_gen = g; pg->max_inst = max_inst; pg->pipe_mode = pipe_mode & 12 /* TYPE_MESSAGE, REJECT_REMOTE_CLIENTS */;
             pg->timeout = timeout ? timeout : 50;
             snprintf(pg->name, sizeof pg->name, "%s", name);
             if (sa) tt_sa_build_sd_for_type(TT_OBJ_FILE, 0, sa, &init_sd);
@@ -4215,7 +4215,8 @@ static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD 
 }
 static WINAPI HANDLE tt_CreateNamedPipeW(const WCHAR *wname, DWORD open_mode, DWORD pipe_mode, DWORD max_inst, DWORD out_size, DWORD in_size, DWORD timeout, void *sa)
 {
-    return create_named_pipe_impl(wname, open_mode, pipe_mode, max_inst, out_size, in_size, timeout, sa, false);
+    if (max_inst > 255) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    return create_named_pipe_impl(wname, open_mode, pipe_mode, max_inst == 255 /* PIPE_UNLIMITED_INSTANCES */ ? 0xFFFFFFFFu : max_inst, out_size, in_size, timeout, sa, false);
 }
 static WINAPI HANDLE tt_CreateNamedPipeA(const char *name, DWORD om, DWORD pm, DWORD mi, DWORD os, DWORD is, DWORD to, void *sa)
 {
@@ -5098,10 +5099,10 @@ static WINAPI BOOL tt_GetNamedPipeInfo(HANDLE h, DWORD *flags, DWORD *out_size, 
     }
     ns_slot *s = p ? slot_of(p) : NULL;
     DWORD def_sz = p ? 4096u : anon_pipe_size(ref.get());
-    if (flags) *flags = ((p && p->server) || anon_read ? 1 /* PIPE_SERVER_END */ : 0) | (p && p->message ? 4 /* PIPE_TYPE_MESSAGE */ : 0);
+    if (flags) *flags = ((p && p->server) || anon_read ? 1 /* PIPE_SERVER_END */ : 0) | (p && p->message ? 4 /* PIPE_TYPE_MESSAGE */ : 0) | (p && p->n ? p->n->pg->pipe_mode & 8 /* PIPE_REJECT_REMOTE_CLIENTS */ : 0);
     if (out_size) *out_size = s ? s->out_size : def_sz;
     if (in_size) *in_size = s ? s->in_size : def_sz;
-    if (max_inst) *max_inst = p && p->n ? p->n->pg->max_inst : 1;
+    if (max_inst) *max_inst = p && p->n ? std::min<DWORD>(p->n->pg->max_inst, 255) : 1;
     return TRUE;
 }
 static BOOL handle_state(HANDLE h, DWORD *state, DWORD *cur, DWORD *max_coll, DWORD *timeout, bool want_user, std::string *user)
@@ -6043,7 +6044,8 @@ NTSTATUS tt_pipe_nt_create(HANDLE *out, DWORD access, ULONG share, const char *n
     if (!(opts & 0x30 /* FILE_SYNCHRONOUS_IO_* */)) open_mode |= 0x40000000;   /* FILE_FLAG_OVERLAPPED */
     if (disp == 2 /* FILE_CREATE */) open_mode |= 0x00080000;
     else if (disp != 1 /* FILE_OPEN */ && disp != 3 /* FILE_OPEN_IF */) return ST_INVALID_PARAMETER;
-    if (type > 1 || rmode > 1 || cmode > 1) return ST_INVALID_PARAMETER;
+    if (type > 3 || rmode > 1 || cmode > 1) return ST_INVALID_PARAMETER;
+    /* bit 1 of the type keeps remote clients out, any number of instances is taken (26100, run 25 HO 1; bug: C000000D for both) */
     DWORD mode = type << 2 | rmode << 1 | cmode;
     DWORD ms = 0;
     if (timeout && *timeout < 0) {
@@ -6054,7 +6056,7 @@ NTSTATUS tt_pipe_nt_create(HANDLE *out, DWORD access, ULONG share, const char *n
     tt::U16 w(full.c_str());
     SECURITY_ATTRIBUTES_ sa = { sizeof sa, sd, inherit };
     DWORD saved_err = tt_get_last_error();
-    HANDLE h = create_named_pipe_impl(w, open_mode, mode, max_inst == 0xFFFFFFFF ? 255 : max_inst, out_quota, in_quota, ms, &sa, disp == 1 /* FILE_OPEN */, access);
+    HANDLE h = create_named_pipe_impl(w, open_mode, mode, max_inst, out_quota, in_quota, ms, &sa, disp == 1 /* FILE_OPEN */, access);
     DWORD ce = tt_get_last_error();
     tt_set_last_error(saved_err);
     if (h == INVALID_HANDLE_VALUE) {
@@ -6242,7 +6244,7 @@ NTSTATUS tt_pipe_query_info(tt_object *o, int cls, void *buf, ULONG len, ULONG_P
         if (len < 40) return (NTSTATUS)0xC0000004;
         ns_slot *s = slot_of(p);
         memset(b, 0, 40);
-        b[0] = p->message ? 1 : 0;                                   /* NamedPipeType */
+        b[0] = (p->message ? 1 : 0) | (p->n && p->n->pg->pipe_mode & 8 ? 2 : 0);   /* NamedPipeType */
         b[1] = s ? (s->open_mode == 3 ? 2 : s->open_mode == 1 ? 0 : 1) : 2;   /* NamedPipeConfiguration: inbound 0, outbound 1, full duplex 2 */
         b[2] = p->n ? p->n->pg->max_inst : 1;                         /* MaximumInstances */
         ULONG cur_inst = 1;
