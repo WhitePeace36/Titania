@@ -11998,5 +11998,7 @@ src/proclist.cpp                     ^test_vm_hbroker_p2p3_1440\b
 src/ntdll_thread.cpp                 ^test_vm_hbroker_p2p3_1440\b
 src/process_thread.cpp               ^test_vm_hbroker_p2p3_1440\b
 src/kernel32_vm.cpp                  ^test_vm_hbroker_p2p3_1440\b
+src/ntdll_vm.cpp                     ^test_vm_hbroker_p2p3_1440\b
+src/process.cpp                      ^test_vm_hbroker_p2p3_1440\b
 src/util/runtime_exe.h               ^test_vm_hbroker_p2p3_1440\b
 tests/test_vm_hbroker_p2p3_1440.c    ^test_vm_hbroker_p2p3_1440\b

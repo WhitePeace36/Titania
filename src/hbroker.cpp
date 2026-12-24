@@ -2047,6 +2047,7 @@ DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type,
     /* ANTI-13: serve sequential cross-process VirtualQueryEx / NtQueryVirtualMemory walks from the
      * vm_gen-validated batch cache whenever target vm_gen is unchanged and target is still alive. */
     const bool can_vq_cache = (op == TT_VM_QUERY && size == 0);
+    uint64_t slot_start = 0;
     if (can_vq_cache) {
         const uint64_t page = addr & ~UINT64_C(0xFFF);
         bool hit = false;
@@ -2055,7 +2056,9 @@ DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type,
         {
             tt::ScopedLock l(vq_cache_lock);
             for (vq_cache_slot &s : vq_cache) {
-                if (s.pid != pid || s.il != il || !s.gen_ptr || !s.count) continue;
+                if (s.pid != pid) continue;
+                if (s.gen_ptr) slot_start = s.start;
+                if (s.il != il || !s.gen_ptr || !s.count) break;
                 if (__atomic_load_n(s.gen_ptr, __ATOMIC_ACQUIRE) != s.gen_val) { s.count = 0; break; }
                 for (uint32_t i = 0; i < s.count; i++) {
                     const tt_vm_mbi &e = s.entries[i];
@@ -2098,7 +2101,15 @@ DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type,
                 }
             }
             if (dead_gen) munmap(dead_gen, 4096);
+            slot_start = 0;
         }
+    }
+
+    /* Snapshot peer start time BEFORE the RPC to prevent cross-RPC PID-reuse ABA when populating vq_cache. */
+    uint64_t req_start = 0;
+    if (can_vq_cache) {
+        if (slot_start && tt_proc_alive(pid, slot_start)) req_start = slot_start;
+        else req_start = tt_proc_start(pid);
     }
 
     hb_msg m = {}; m.op = HB_VM; m.handle = (uint32_t)op; m.access = TT_64 ? 0x8664u : 0x14Cu;
@@ -2119,7 +2130,7 @@ DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type,
     if (out_size) *out_size = a.size;
     if (mbi && op == TT_VM_QUERY) *mbi = a.mbi;
 
-    if (can_vq_cache && a.hi != 0 && a.addr != 2 && a.prot <= VQ_BATCH_EXTRA_MAX) {
+    if (can_vq_cache && req_start && a.hi != 0 && a.addr != 2 && a.prot <= VQ_BATCH_EXTRA_MAX && tt_proc_alive(pid, req_start)) {
         const uint32_t cnt = 1u + a.prot;
         const uint64_t *have_gen = nullptr;
         uint64_t have_start = 0;
@@ -2129,12 +2140,15 @@ DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type,
                 if (s.pid == pid && s.gen_ptr) { have_gen = s.gen_ptr; have_start = s.start; break; }
             }
         }
-        bool stale_gen = have_gen && !tt_proc_alive(pid, have_start);
+        const bool stale_gen = have_gen && have_start != req_start;
         const uint64_t *new_gen = nullptr;
-        uint64_t new_start = 0;
         if ((!have_gen || stale_gen) && !tt_proc_stopped(pid)) {
-            new_start = tt_proc_start(pid);
-            if (new_start) new_gen = tt_hbroker_vm_gen(pid);
+            const uint64_t *gp = tt_hbroker_vm_gen(pid);
+            /* Re-verify peer identity after fetching gen fd so a recycled PID cannot bind P1's MBI batch to P2's gen page. */
+            if (gp) {
+                if (tt_proc_alive(pid, req_start) && tt_proc_start(pid) == req_start) new_gen = gp;
+                else munmap((void *)gp, 4096);
+            }
         }
         void *drop1 = nullptr, *drop2 = nullptr;
         {
@@ -2165,10 +2179,10 @@ DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type,
                 s.count = 0;
             }
             if (new_gen) {
-                if (!s.gen_ptr) { s.gen_ptr = new_gen; s.start = new_start; }
+                if (!s.gen_ptr) { s.gen_ptr = new_gen; s.start = req_start; }
                 else drop2 = (void *)new_gen;
             }
-            if (s.gen_ptr && __atomic_load_n(s.gen_ptr, __ATOMIC_ACQUIRE) == a.hi) {
+            if (s.gen_ptr && s.start == req_start && __atomic_load_n(s.gen_ptr, __ATOMIC_ACQUIRE) == a.hi) {
                 s.il = il;
                 s.gen_val = a.hi;
                 s.priv_mask = a.old;

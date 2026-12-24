@@ -407,8 +407,7 @@ static int run_nonlaa(void)
         }
     }
 
-#ifdef _WIN64
-    /* Unaligned LowestStartingAddress with 1 MiB alignment -> NULL/87 (RUN21 EE 3) */
+    /* Unaligned LowestStartingAddress with 1 MiB alignment -> NULL/87 on both x64 & i386 (RUN21 EE 3) */
     {
         MEM_ADDR_REQ_ req = { (void *)0x10000u, NULL, 0x100000u };
         MEM_EXT_PARAM_ ep;
@@ -421,9 +420,12 @@ static int run_nonlaa(void)
               "VA2 unaligned lo=0x10000 align=1M -> %p err=%lu want NULL/87", p, GetLastError());
         if (p) VirtualFree(p, 0, MEM_RELEASE);
     }
+
+#ifdef _WIN64
     /* Explicit HighestEndingAddress above 2 GiB:
      * - [0x7FFF0000, 0x8FFEFFFF] lies inside reserved [0x7FFF0000, 0xFFFFFFFF] -> NULL/8
-     * - [0x100000000, 0x10FFFFFFF] succeeds above 2 GiB (RUN21 sweep327 x64 lines 25-29) */
+     * - [0x100000000, 0x10FFFFFFF] succeeds above 2 GiB (RUN21 sweep327 x64 lines 25-29)
+     * - [0x100000000, 0x7FFFFFFEFFFF] (explicit tt_max_app_address) succeeds above 2 GiB (review #672 F4) */
     {
         MEM_ADDR_REQ_ req = { (void *)(uintptr_t)0x7FFF0000ULL, (void *)(uintptr_t)0x8FFEFFFFULL, 0 };
         MEM_EXT_PARAM_ ep;
@@ -445,6 +447,17 @@ static int run_nonlaa(void)
         void *p = pVA2(NULL, NULL, 0x10000, MEM_RESERVE, PAGE_READWRITE, &ep, 1);
         CHECK(p != NULL && (uintptr_t)p >= (uintptr_t)0x100000000ULL && (uintptr_t)p <= (uintptr_t)0x10FFFFFFFULL,
               "VA2 [100000000, 10FFFFFFF] -> %p err=%lu", p, GetLastError());
+        if (p) VirtualFree(p, 0, MEM_RELEASE);
+    }
+    {
+        MEM_ADDR_REQ_ req = { (void *)(uintptr_t)0x100000000ULL, (void *)(uintptr_t)0x7FFFFFFEFFFFULL, 0 };
+        MEM_EXT_PARAM_ ep;
+        memset(&ep, 0, sizeof ep);
+        ep.Type = 1;
+        ep.Pointer = &req;
+        void *p = pVA2(NULL, NULL, 0x10000, MEM_RESERVE, PAGE_READWRITE, &ep, 1);
+        CHECK(p != NULL && (uintptr_t)p >= (uintptr_t)0x100000000ULL && (uintptr_t)p <= (uintptr_t)0x7FFFFFFEFFFFULL,
+              "VA2 [100000000, 7FFFFFFEFFFF] -> %p err=%lu", p, GetLastError());
         if (p) VirtualFree(p, 0, MEM_RELEASE);
     }
 #else
@@ -480,7 +493,7 @@ static LONG WINAPI guard_veh(EXCEPTION_POINTERS *ep)
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-static int run_child_vq(void)
+static int run_child_vq(const char *self_exe)
 {
     PVOID veh = AddVectoredExceptionHandler(1, guard_veh);
     unsigned char *base = (unsigned char *)VirtualAlloc(NULL, (SIZE_T)VQ_NREG * VQ_STEP, MEM_RESERVE, PAGE_READWRITE);
@@ -496,13 +509,26 @@ static int run_child_vq(void)
     unsigned char *cow_blk = hmap ? (unsigned char *)MapViewOfFile(hmap, FILE_MAP_COPY, 0, 0, VQ_STEP) : NULL;
     HANDLE hmap2 = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, VQ_STEP, NULL);
     unsigned char *view2 = NULL;
-    if (!free_blk || !guard_blk || !cow_blk || !hmap2) return 4;
+    /* Review #672 F1: separate PE copy loaded AS_DATAFILE uses tt_vm_mmap_user + synchronous munmap in FreeLibrary */
+    char tmp_dir[MAX_PATH] = "", df_path[MAX_PATH] = "";
+    GetTempPathA(sizeof tmp_dir, tmp_dir);
+    snprintf(df_path, sizeof df_path, "%stt_vq_df_%lu.dll", tmp_dir, (unsigned long)GetCurrentProcessId());
+    CopyFileA(self_exe, df_path, FALSE);
+    HMODULE df_mod = LoadLibraryExA(df_path, NULL, LOAD_LIBRARY_AS_DATAFILE);
+    uintptr_t df_addr = df_mod ? ((uintptr_t)df_mod & ~(uintptr_t)0xFFF) : 0;
+    /* Review #672 F2: unnamed SEC_RESERVE section with two views (entry-0 REG_F_RVIEW must not be cached) */
+    HANDLE hrsec = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE | SEC_RESERVE, 0, VQ_STEP, NULL);
+    unsigned char *rview1 = hrsec ? (unsigned char *)MapViewOfFile(hrsec, FILE_MAP_ALL_ACCESS, 0, 0, VQ_STEP) : NULL;
+    unsigned char *rview2 = hrsec ? (unsigned char *)MapViewOfFile(hrsec, FILE_MAP_ALL_ACCESS, 0, 0, VQ_STEP) : NULL;
+    if (!free_blk || !guard_blk || !cow_blk || !hmap2 || !df_mod || !rview1 || !rview2) return 4;
 
-    printf("VQ %llx %llx %llx %llx\n",
+    printf("VQ %llx %llx %llx %llx %llx %llx\n",
            (unsigned long long)(uintptr_t)base,
            (unsigned long long)(uintptr_t)free_blk,
            (unsigned long long)(uintptr_t)guard_blk,
-           (unsigned long long)(uintptr_t)cow_blk);
+           (unsigned long long)(uintptr_t)cow_blk,
+           (unsigned long long)df_addr,
+           (unsigned long long)(uintptr_t)rview1);
     fflush(stdout);
 
     HANDLE hin = GetStdHandle(STD_INPUT_HANDLE);
@@ -534,9 +560,20 @@ static int run_child_vq(void)
         } else if (cmd == 'm') {
             view2 = (unsigned char *)MapViewOfFile(hmap2, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, VQ_STEP);
             printf("K %llx\n", (unsigned long long)(uintptr_t)view2);
+        } else if (cmd == 'u') {
+            if (df_mod) { FreeLibrary(df_mod); df_mod = NULL; }
+            printf("K 0\n");
+        } else if (cmd == 'r') {
+            VirtualAlloc(rview2, VQ_STEP, MEM_COMMIT, PAGE_READWRITE);
+            printf("K 0\n");
         }
         fflush(stdout);
     }
+    if (rview2) UnmapViewOfFile(rview2);
+    if (rview1) UnmapViewOfFile(rview1);
+    if (hrsec) CloseHandle(hrsec);
+    if (df_mod) FreeLibrary(df_mod);
+    if (df_path[0]) DeleteFileA(df_path);
     if (view2) UnmapViewOfFile(view2);
     if (cow_blk) UnmapViewOfFile(cow_blk);
     if (hmap) CloseHandle(hmap);
@@ -573,14 +610,16 @@ static int run_vqbatch(const char *self_exe)
 
     char line[256] = "";
     CHECK(read_line(cp.out_rd, line, sizeof line), "read VQ header");
-    unsigned long long base_u = 0, free_u = 0, guard_u = 0, cow_u = 0;
-    CHECK(sscanf(line, "VQ %llx %llx %llx %llx", &base_u, &free_u, &guard_u, &cow_u) == 4 && base_u != 0,
+    unsigned long long base_u = 0, free_u = 0, guard_u = 0, cow_u = 0, df_u = 0, rview_u = 0;
+    CHECK(sscanf(line, "VQ %llx %llx %llx %llx %llx %llx", &base_u, &free_u, &guard_u, &cow_u, &df_u, &rview_u) == 6 && base_u != 0,
           "bad VQ header: '%s'", line);
 
     uintptr_t base = (uintptr_t)base_u;
     uintptr_t free_blk = (uintptr_t)free_u;
     uintptr_t guard_blk = (uintptr_t)guard_u;
     uintptr_t cow_blk = (uintptr_t)cow_u;
+    uintptr_t df_blk = (uintptr_t)df_u;
+    uintptr_t rview_blk = (uintptr_t)rview_u;
     MEMORY_BASIC_INFORMATION mbi;
 
     /* Walk 200 regions once to populate batch cache and verify initial state */
@@ -687,6 +726,24 @@ static int run_vqbatch(const char *self_exe)
               mbi.State == MEM_COMMIT && mbi.Type == MEM_MAPPED,
               "coherence MapViewOfFile state=%#lx type=%#lx", (unsigned long)mbi.State, (unsigned long)mbi.Type);
     }
+
+    /* Coherence test 7b (review #672 F1): raw munmap via FreeLibrary(LOAD_LIBRARY_AS_DATAFILE) -> MEM_FREE */
+    CHECK(VirtualQueryEx(cp.pi.hProcess, (const void *)df_blk, &mbi, sizeof mbi) == sizeof mbi &&
+          mbi.State == MEM_COMMIT,
+          "prime df_blk state=%#lx", (unsigned long)mbi.State);
+    send_vq_cmd(&cp, 'u');
+    CHECK(VirtualQueryEx(cp.pi.hProcess, (const void *)df_blk, &mbi, sizeof mbi) == sizeof mbi &&
+          mbi.State == MEM_FREE,
+          "coherence munmap(datafile) state=%#lx want FREE", (unsigned long)mbi.State);
+
+    /* Coherence test 7c (review #672 F2): entry-0 SEC_RESERVE MEM_MAPPED committed via sibling view */
+    CHECK(VirtualQueryEx(cp.pi.hProcess, (const void *)rview_blk, &mbi, sizeof mbi) == sizeof mbi &&
+          mbi.State == MEM_RESERVE && mbi.Type == MEM_MAPPED,
+          "prime rview_blk state=%#lx type=%#lx", (unsigned long)mbi.State, (unsigned long)mbi.Type);
+    send_vq_cmd(&cp, 'r');
+    CHECK(VirtualQueryEx(cp.pi.hProcess, (const void *)rview_blk, &mbi, sizeof mbi) == sizeof mbi &&
+          mbi.State == MEM_COMMIT && mbi.Type == MEM_MAPPED,
+          "coherence SEC_RESERVE sibling-view commit state=%#lx want COMMIT", (unsigned long)mbi.State);
 
     /* NtQueryVirtualMemory(cls=0) matches VirtualQueryEx */
     if (pNtQVM) {
@@ -805,7 +862,7 @@ int main(int argc, char **argv)
         return 2;
     }
     if (!strcmp(argv[1], "child_xthread")) return run_child_xthread();
-    if (!strcmp(argv[1], "child_vq")) return run_child_vq();
+    if (!strcmp(argv[1], "child_vq")) return run_child_vq(argv[0]);
     if (!strcmp(argv[1], "child_turn")) return run_child_turn();
     if (!strcmp(argv[1], "xthread") && argc >= 3) return run_xthread(argv[2]);
     if (!strcmp(argv[1], "nonlaa")) return run_nonlaa();
