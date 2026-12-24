@@ -5208,6 +5208,11 @@ run "test_memory_limit_1440 modules (W32-2: dbghelp's addresses of modules above
 run "test_memory_limit_1440 notify (ANTI-2: much memory of 16 GB as recorded, and the thread that looks ends with the last handle)" "MEMORY LIMIT notify OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 sh -c '
     f=$(mktemp) || exit 1; trap "rm -f $f" EXIT; echo "MemTotal: 16777216 kB" >"$f"
     TITANIA_TEST_MEMINFO="$f" ../titania test_memory_limit_1440.exe notify "Z:$f"'
+run "test_memory_limit_1440 protect (VME-1: what VirtualProtect of one page there and back costs)" "MEMORY LIMIT PROTECT COST OK" skip="MEMORY LIMIT PROTECT COST SKIP" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh -c '
+    n() { o=$(python3 -I ../../tests/count_instructions.py ../titania test_memory_limit_1440.exe protect $1 2); r=$?; printf "%s\n" "$o" >&2; [ $r = 0 ] && printf "%s\n" "$o" | sed -n "s/^INSTRUCTIONS //p"; }
+    n 0 >/dev/null 2>&1; a=$(n 20480) && b=$(n 184320) || { echo "FAIL: the measured program ended with an error"; exit 1; }   # (what threads of the runtime do at the start is in both)
+    [ -n "$a" ] && [ -n "$b" ] || { echo "MEMORY LIMIT PROTECT COST SKIP: no instruction counter"; exit 0; }
+    c=$(((b - a) / 163840)); echo "$c instructions for two calls"; [ $c -gt 0 ] && [ $c -lt $([ $(basename "$(cd .. && pwd)") = build32 ] && echo 1650 || echo 1290) ] && echo "MEMORY LIMIT PROTECT COST OK"'
 run "test_vm_edges_1440 kuser (CSV-1: KUSER_SHARED_DATA stays read-only whatever the program asks for)" "VM EDGES kuser OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_vm_edges_1440.exe kuser
 run "test_vm_edges_1440 open (CSV-2: memory that VirtualProtect closed and opened again takes no signal for each page)" "VM EDGES open OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_vm_edges_1440.exe open
 run "test_vm_edges_1440 valid (CSV-2: QueryWorkingSetEx tells touched pages from the others after VirtualProtect)" "VM EDGES valid OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_vm_edges_1440.exe valid

@@ -5721,13 +5721,14 @@ template <bool TR> static NTSTATUS virtual_protect_as(void *addr, SIZE_T size, D
      * host memory and on the program's own; Windows: ERROR_INVALID_PARAMETER, STATUS_INVALID_PAGE_PROTECTION).
      * Valid single base access with 0x800..0xF000 graphics/enclave bits -> STATUS_NOT_SUPPORTED (ERROR_NOT_SUPPORTED). */
     DWORD base_acc = prot & 0xFF;
+    const bool plain = prot - 1 < 0x80 && !(prot & (prot - 1));   /* one access value and nothing else, as nearly always */
     bool valid_base = base_acc == 1 || base_acc == 2 || base_acc == 4 || base_acc == 8 ||
                       base_acc == 0x10 || base_acc == 0x20 || base_acc == 0x40 || base_acc == 0x80;
-    if (valid_base && (prot & 0xF800u))
+    if (!plain && valid_base && (prot & 0xF800u))
         return (NTSTATUS)0xC00000BB;   /* STATUS_NOT_SUPPORTED */
-    if (!tt_valid_protect_prot(prot) || ((prot & 0x100) && base_acc == 0x01))
+    if (!plain && (!tt_valid_protect_prot(prot) || ((prot & 0x100) && base_acc == 0x01)))
         return (NTSTATUS)0xC0000045;   /* STATUS_INVALID_PAGE_PROTECTION */
-    if (!size || beyond_limit(addr, size) || (uintptr_t)addr + size < (uintptr_t)addr || (uintptr_t)addr + size > ~(uintptr_t)0 - 0xFFFul)
+    if (!size || beyond_limit(addr, size) || (!TT_64 && ((uintptr_t)addr + size < (uintptr_t)addr || (uintptr_t)addr + size > ~(uintptr_t)0 - 0xFFFul)))
         return TT_64 || !size ? (NTSTATUS)0xC000000D /* STATUS_INVALID_PARAMETER */ : protect_past_limit((uintptr_t)addr, size, prot, old, probe_user);
     tt_lazy_export_dir(addr, size);   /* a builtin's export directory not built yet: its real contents first */
     /* lpflOldProtect is probed before anything changes and written after mem_lock is dropped (bug: written under
@@ -5738,16 +5739,16 @@ template <bool TR> static NTSTATUS virtual_protect_as(void *addr, SIZE_T size, D
     uint8_t *a = (uint8_t *)((uintptr_t)addr & ~0xFFFul);
     size_t len = (((uintptr_t)addr + size + 0xFFF) & ~0xFFFul) - (uintptr_t)a;
     /* Windows reports PAGE_NOACCESS with these refusals (Win11 26100, WoW64 too: q1440.protect.*; bug: the value was kept) */
-    auto put_old_noaccess = [&] {
+    auto put_old_noaccess = [=] {
         DWORD na = 0x01;
         if (probe_user) tt_protect_put_out(old, &na, sizeof na, a, 0, 0);
         else *old = na;
     };
-    auto refuse = [&](uint32_t st) { mem_lock_leave(); put_old_noaccess(); return (NTSTATUS)st; };
+    auto refuse = [=](uint32_t st) { mem_lock_leave(); put_old_noaccess(); return (NTSTATUS)st; };
     auto conflict = [=] { return protect_conflict(old, probe_user, a); };
     mem_lock_enter();
     region_node *n = region_find(a);
-    if (!n) {
+    if (__builtin_expect(!n, 0)) return [=]() __attribute__((noinline, cold)) -> NTSTATUS {   /* (out of the ordinary way, which has no use for its look-ups) */
         /* Host memory (guest stack/heap, not in regions[]): reject free pools, hidden runtime ranges,
          * host ELFs/vDSO, uncommitted host PROT_NONE/MADV_GUARD_INSTALL guards, and ranges crossing
          * into regions[]. */
@@ -5839,7 +5840,7 @@ template <bool TR> static NTSTATUS virtual_protect_as(void *addr, SIZE_T size, D
                 TT_TRACE("VirtualProtect(%p, %#zx) on host memory: %#x -> %#x%s\n", addr, size, cur, np, guard ? " guard" : "");
         }
         return 0;
-    }
+    }();
     n = rview_sync_at(a, n);   /* pages another view of a SEC_RESERVE section committed are committed here (bug: ERROR_INVALID_ADDRESS) */
     if (n && (n->r.flags & 16)) { mem_lock_leave(); return conflict(); }   /* freed (poisoned tombstone): STATUS_CONFLICTING_ADDRESSES */
     if (!old) { mem_lock_leave(); return (NTSTATUS)0xC0000005; }   /* STATUS_ACCESS_VIOLATION */
@@ -5891,7 +5892,6 @@ template <bool TR> static NTSTATUS virtual_protect_as(void *addr, SIZE_T size, D
     if (single_reg) {
         bool cow_ro = false;
         DWORD sp = slice_prot(n, &cow_ro);
-        int new_kprot = win_to_prot_cow(sp, cow_ro);
         int old_kprot = win_to_prot_pure(old_prot, cow_ro);
         bool want_ws_evict = (old_prot & 0xFF) == 0x01 && (sp & 0xFF) != 0x01 && !(sp & 0x100) &&
                              len <= 0x10000u && !(len == 4096u && tt_veh_fault_in_range((uintptr_t)a, (uintptr_t)(a + len)));
@@ -5900,6 +5900,7 @@ template <bool TR> static NTSTATUS virtual_protect_as(void *addr, SIZE_T size, D
             ws_evict_add_locked((uintptr_t)a, (uintptr_t)(a + len))) {
             /* Already PROT_NONE in kernel; stay PROT_NONE until first touch/materialize (0 mprotect syscalls). */
         } else {
+            const int new_kprot = win_to_prot_cow(sp, cow_ro);
             bool was_evicted = ws_evict_overlaps_locked((uintptr_t)a, (uintptr_t)(a + len));
             if (was_evicted || old_kprot != new_kprot) {
                 if (mprotect(a, len, new_kprot) != 0) {
