@@ -5,14 +5,22 @@
  *   update P the runtime runs as the file P, which goes away while it runs (an update): CreateProcess works on
  *   ends     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: the holder of the only handle ends by exit, TerminateProcess, a crash, ended by
  *            another; its helper and the helper's own child end with it
- *   stays    ... and nobody else: no flag, flag taken back, a child that broke away, another handle left in this process (then:
+ *   stays    ... and nobody else: no flag, a child that broke away, another handle left in this process (then:
  *            the last one ends them, by CloseHandle)
+ *   back     ... nor when the flag was taken back, by whom and when ever
+ *   killed F a member that is killed from outside (the script: kill -9) while its creator holds the job; its id goes to F
  *   late     the flag is set at the last moment and the members take their time to hear of it (test hook)
- *   others   ... nor what a system process starts on Windows: a service, a COM server, Win32_Process.Create of a member
+ *   others   ... nor what a system process starts on Windows, or has a part in: a service, a COM server, Win32_Process.Create,
+ *            an MSI custom action; ShellExecute "runas" and CreateProcessWithLogonW: o_in_job
+ *   runas    ... the last two for a member that is not elevated
  *   named    a named job in two processes is one job. Red until MULTI-4 (members and limits are each process's own), so it has
  *            no entry in run_tests.sh yet */
 #define COBJMACROS
 #include <windows.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <msi.h>
+#include <msiquery.h>
 #include <wbemidl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -193,7 +201,12 @@ static void job_case(const char *name, const char *exe, const char *what, const 
 
 /* ---- others ---- */
 static const char o_map[] = "Global\\tt-jobs-1440-o", o_svc[] = "ttjobs1440";
-static const char *const o_name[3] = { "the service", "the COM server", "the program of Win32_Process.Create" };
+static const char *const o_name[] = { "the service", "the COM server", "the program of Win32_Process.Create", "the program of runas",
+                                      "the program of CreateProcessWithLogonW", "the program of an MSI custom action", "the program of a deferred one" };
+enum { O_ALL = sizeof o_name / sizeof *o_name };
+/* Win11 26100, q1440.start.*: the programs of runas and CreateProcessWithLogonW are in the job of an elevated caller, those of MSI custom
+ * actions in nobody's. A caller that is not elevated is not recorded: in doubt nobody is ended */
+static BOOL o_in_job(int i) { return (i == 3 || i == 4) && IsUserAnAdmin(); }
 static SERVICE_STATUS_HANDLE o_status;
 static DWORD WINAPI o_ctl(DWORD c, DWORD t, void *d, void *x) { (void)c; (void)t; (void)d; (void)x; return 0; }
 static void WINAPI o_main(DWORD n, char **a)
@@ -207,7 +220,7 @@ static void WINAPI o_main(DWORD n, char **a)
 static int outsider(int i)
 {
     HANDLE m = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, o_map);
-    DWORD *pid = MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 0, 3 * sizeof *pid);
+    DWORD *pid = MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 0, O_ALL * sizeof *pid);
     if (!pid) return 31;
     pid[i] = GetCurrentProcessId();
     SERVICE_TABLE_ENTRYA t[2] = { { (char *)o_svc, o_main }, { NULL, NULL } };
@@ -226,11 +239,66 @@ static int o_wmi(const char *cmd)
     if (IWbemClassObject_SpawnInstance(in, 0, &args) || IWbemClassObject_Put(args, L"CommandLine", 0, &v, 0)) return 44;
     return IWbemServices_ExecMethod(svc, cn, mn, 0, NULL, args, &res, NULL) ? 45 : 0;
 }
-/* a member of a job: of its creator's, or (own) of one it made itself */
-static int starter(HANDLE ready, int own)
+static UINT o_sql(MSIHANDLE db, const char *q)
+{
+    MSIHANDLE v;
+    UINT r = MsiDatabaseOpenViewA(db, q, &v);
+    if (!r) { r = MsiViewExecute(v, 0); MsiCloseHandle(v); }
+    return r;
+}
+/* a package that only runs two programs and waits for neither: immediate (226) and deferred without impersonation (3298) */
+static UINT o_msi(void)
+{
+    static const char *const q[] = {
+        "CREATE TABLE `Property` (`Property` CHAR(72) NOT NULL, `Value` LONGCHAR NOT NULL PRIMARY KEY `Property`)",
+        "INSERT INTO `Property` (`Property`,`Value`) VALUES ('ProductCode','{14401440-0355-4000-8000-144014401440}')",
+        "INSERT INTO `Property` (`Property`,`Value`) VALUES ('ProductVersion','1.0.0')",
+        "INSERT INTO `Property` (`Property`,`Value`) VALUES ('ProductName','Q1440 Jobs')",
+        "INSERT INTO `Property` (`Property`,`Value`) VALUES ('Manufacturer','Q1440')",
+        "INSERT INTO `Property` (`Property`,`Value`) VALUES ('ProductLanguage','1033')",
+        "CREATE TABLE `Directory` (`Directory` CHAR(72) NOT NULL, `Directory_Parent` CHAR(72), `DefaultDir` CHAR(255) NOT NULL PRIMARY KEY `Directory`)",
+        "INSERT INTO `Directory` (`Directory`,`Directory_Parent`,`DefaultDir`) VALUES ('TARGETDIR','','SourceDir')",
+        "CREATE TABLE `Component` (`Component` CHAR(72) NOT NULL, `ComponentId` CHAR(38), `Directory_` CHAR(72) NOT NULL, `Attributes` SHORT NOT NULL, `Condition` CHAR(255), `KeyPath` CHAR(72) PRIMARY KEY `Component`)",
+        "CREATE TABLE `Feature` (`Feature` CHAR(38) NOT NULL, `Feature_Parent` CHAR(38), `Title` CHAR(64), `Description` CHAR(255), `Display` SHORT, `Level` SHORT NOT NULL, `Directory_` CHAR(72), `Attributes` SHORT NOT NULL PRIMARY KEY `Feature`)",
+        "CREATE TABLE `FeatureComponents` (`Feature_` CHAR(38) NOT NULL, `Component_` CHAR(72) NOT NULL PRIMARY KEY `Feature_`, `Component_`)",
+        "CREATE TABLE `File` (`File` CHAR(72) NOT NULL, `Component_` CHAR(72) NOT NULL, `FileName` CHAR(255) NOT NULL, `FileSize` LONG NOT NULL, `Version` CHAR(72), `Language` CHAR(20), `Attributes` SHORT, `Sequence` SHORT NOT NULL PRIMARY KEY `File`)",
+        "CREATE TABLE `Media` (`DiskId` SHORT NOT NULL, `LastSequence` SHORT NOT NULL, `DiskPrompt` CHAR(64), `Cabinet` CHAR(255), `VolumeLabel` CHAR(32), `Source` CHAR(72) PRIMARY KEY `DiskId`)",
+        "CREATE TABLE `CustomAction` (`Action` CHAR(72) NOT NULL, `Type` SHORT NOT NULL, `Source` CHAR(72), `Target` LONGCHAR PRIMARY KEY `Action`)",
+        "CREATE TABLE `InstallExecuteSequence` (`Action` CHAR(72) NOT NULL, `Condition` CHAR(255), `Sequence` SHORT PRIMARY KEY `Action`)" };
+    static const struct { const char *name; int at, type; } a[] = { { "CostInitialize", 800, 0 }, { "FileCost", 900, 0 }, { "CostFinalize", 1000, 0 }, { "InstallValidate", 1400, 0 },
+        { "InstallInitialize", 1500, 0 }, { "Run5", 2000, 226 }, { "Run6", 2001, 3298 }, { "InstallFinalize", 6600, 0 } };
+    char dir[MAX_PATH], f[MAX_PATH], x[MAX_PATH + 300];
+    MSIHANDLE db, si;
+    GetTempPathA(sizeof dir, dir);
+    snprintf(f, sizeof f, "%.200s\\tt-jobs-1440.msi", dir);
+    UINT r = MsiOpenDatabaseA(f, MSIDBOPEN_CREATE, &db);
+    if (r) return r;
+    for (int i = 0; !r && i < (int)(sizeof q / sizeof *q); i++) r = o_sql(db, q[i]);
+    for (int i = 0; !r && i < (int)(sizeof a / sizeof *a); i++) {
+        snprintf(x, sizeof x, "INSERT INTO `InstallExecuteSequence` (`Action`,`Sequence`) VALUES ('%s',%d)", a[i].name, a[i].at);
+        r = o_sql(db, x);
+        snprintf(x, sizeof x, "INSERT INTO `CustomAction` (`Action`,`Type`,`Source`,`Target`) VALUES ('%s',%d,'TARGETDIR','\"%s\" outsider %c')", a[i].name, a[i].type, self, a[i].name[3]);
+        if (!r && a[i].type) r = o_sql(db, x);
+    }
+    if (!r) r = MsiGetSummaryInformationA(db, NULL, 9, &si);
+    if (r) return r;
+    MsiSummaryInfoSetPropertyA(si, 2, VT_LPSTR, 0, NULL, "Installation Database");
+    MsiSummaryInfoSetPropertyA(si, 7, VT_LPSTR, 0, NULL, sizeof(void *) == 8 ? "x64;1033" : "Intel;1033");
+    MsiSummaryInfoSetPropertyA(si, 9, VT_LPSTR, 0, NULL, "{14401440-0355-4000-8000-144014401441}");
+    MsiSummaryInfoSetPropertyA(si, 14, VT_I4, 500, NULL, NULL);
+    MsiSummaryInfoSetPropertyA(si, 15, VT_I4, 2, NULL, NULL);
+    MsiSummaryInfoPersist(si); MsiCloseHandle(si);
+    r = MsiDatabaseCommit(db); MsiCloseHandle(db);
+    MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
+    if (!r) r = MsiInstallProductA(f, "REBOOT=ReallySuppress");
+    DeleteFileA(f);
+    return r;
+}
+/* a member of a job: of its creator's, or (own) of one it made itself; it starts the programs from first to before end */
+static int starter(HANDLE ready, int own, int first, int end)
 {
     HANDLE m = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, o_map);
-    volatile DWORD *pid = MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 0, 3 * sizeof *pid);
+    volatile DWORD *pid = MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 0, O_ALL * sizeof *pid);
     static const CLSID id = { 0x7a1b1440, 0x15ca, 0x4d3e, { 1, 2, 3, 4, 5, 6, 7, 8 } };
     char cmd[MAX_PATH + 32]; void *u; HKEY k; int c;
     if (own) {
@@ -238,33 +306,41 @@ static int starter(HANDLE ready, int own)
         li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         HANDLE job = CreateJobObjectA(NULL, NULL);
         if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li) || !AssignProcessToJobObject(job, GetCurrentProcess())) return 32;
-    } else {
+    } else if (!first) {
         SC_HANDLE scm = OpenSCManagerA(NULL, NULL, SC_MANAGER_ALL_ACCESS);
         snprintf(cmd, sizeof cmd, "\"%s\" outsider 0", self);
         SC_HANDLE h = CreateServiceA(scm, o_svc, o_svc, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, cmd, NULL, NULL, NULL, NULL, NULL);
         if (!StartServiceA(h, 0, NULL)) return 33;
     }
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    if (!own) {   /* it never registers its class: the client gives up soon (TT_TEST_COM_LAUNCH_MS), the server runs on */
+    if (!first) {   /* it never registers its class: the client gives up soon (TT_TEST_COM_LAUNCH_MS), the server runs on */
         snprintf(cmd, sizeof cmd, "\"%s\" outsider 1", self);
         if (RegCreateKeyA(HKEY_CURRENT_USER, "Software\\Classes\\CLSID\\{7A1B1440-15CA-4D3E-0102-030405060708}\\LocalServer32", &k) ||
             RegSetValueExA(k, NULL, 0, REG_SZ, (BYTE *)cmd, (DWORD)strlen(cmd) + 1)) return 34;
         if (CoCreateInstance(&id, NULL, CLSCTX_LOCAL_SERVER, &IID_IUnknown, &u) == S_OK) return 35;
     }
     snprintf(cmd, sizeof cmd, "\"%s\" outsider 2", self);
-    if ((c = o_wmi(cmd))) return c;
-    for (int i = 0; i < 1000 && !(pid[2] && (own || (pid[0] && pid[1]))); i++) Sleep(5);
+    if (first <= 2 && (c = o_wmi(cmd))) return c;
+    SHELLEXECUTEINFOA se = { sizeof se };
+    se.fMask = SEE_MASK_FLAG_NO_UI; se.lpVerb = "runas"; se.lpFile = self; se.lpParameters = "outsider 3"; se.nShow = SW_HIDE;
+    if (!ShellExecuteExA(&se)) return 37;
+    WCHAR user[256], line[MAX_PATH + 32]; DWORD n = 256;
+    STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi;
+    swprintf(line, MAX_PATH + 32, L"\"%hs\" outsider 4", self);
+    if (!GetUserNameW(user, &n) || !CreateProcessWithLogonW(user, L".", L"", LOGON_NETCREDENTIALS_ONLY, NULL, line, 0, NULL, NULL, &si, &pi)) return 38;
+    if (end > 5 && o_msi()) return 39;
+    for (int i = first; i < end; i++) for (int k = 0; k < 1000 && !pid[i]; k++) Sleep(5);
     SetEvent(ready);
     Sleep(8000);
     return 36;
 }
-static void others(int own)
+static void others(int own, int first, int end)
 {
     const char *tn = own ? "a job of its own" : "the job of its creator";
-    HANDLE m = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, o_map), ready = event(), th, job = NULL, p[3];
+    HANDLE m = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, o_map), ready = event(), th, job = NULL, p[O_ALL];
     DWORD *pid = MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 0, 0);
-    memset(pid, 0, 3 * sizeof *pid);   /* (the first part's programs may still have it open) */
-    HANDLE s = start_ex(self, CREATE_SUSPENDED, &th, "starter %u %d", val(ready), own);
+    memset(pid, 0, O_ALL * sizeof *pid);   /* (the first part's programs may still have it open) */
+    HANDLE s = start_ex(self, CREATE_SUSPENDED, &th, "starter %u %d %d %d", val(ready), own, first, end);
     if (!own) {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION li = { 0 };
         li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -274,15 +350,18 @@ static void others(int own)
     ResumeThread(th);
     HANDLE w[2] = { ready, s };
     if (WaitForMultipleObjects(2, w, FALSE, 8000) != 0) { CHECK(0, "%s: the starter said %lu", tn, ended(s)); return; }
-    for (int i = own ? 2 : 0; i < 3; i++) {
+    for (int i = first; i < end; i++) {
         BOOL in = 2;
         p[i] = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid[i]);
-        CHECK(p[i] && (own || (IsProcessInJob(p[i], job, &in) && !in)), "%s: %s (process %lu) is in the job", tn, o_name[i], pid[i]);
+        CHECK(p[i] && (own || (IsProcessInJob(p[i], job, &in) && in == o_in_job(i))), "%s: %s (process %lu): in the job %d, not %d", tn, o_name[i], pid[i], in, o_in_job(i));
     }
     if (own) TerminateProcess(s, 0); else CloseHandle(job);
     CHECK(WaitForSingleObject(s, 2000) == 0, "%s: the member that started them lives on", tn);
-    for (int i = own ? 2 : 0; i < 3; i++) {
-        CHECK(WaitForSingleObject(p[i], 150) == WAIT_TIMEOUT, "%s: %s was ended", tn, o_name[i]);
+    for (int i = first; i < end; i++) {
+        if (o_in_job(i)) {
+            DWORD c = STILL_ACTIVE;
+            CHECK(WaitForSingleObject(p[i], 2000) == 0 && GetExitCodeProcess(p[i], &c) && c == 0, "%s: %s was not ended with exit code 0: %lx", tn, o_name[i], c);
+        } else CHECK(WaitForSingleObject(p[i], 150) == WAIT_TIMEOUT, "%s: %s was ended", tn, o_name[i]);
         TerminateProcess(p[i], 0); CloseHandle(p[i]);
     }
     UnmapViewOfFile(pid); CloseHandle(m); CloseHandle(s); CloseHandle(ready);
@@ -342,7 +421,7 @@ int main(int argc, char **argv)
     if (!strcmp(mode, "helper")) return helper(hnd(argv[2]), hnd(argv[3]), atoi(argv[4]));
     if (!strcmp(mode, "holder")) return holder(hnd(argv[2]), hnd(argv[3]), hnd(argv[4]), argv[5], argv[6]);
     if (!strcmp(mode, "outsider")) return outsider(atoi(argv[2]));
-    if (!strcmp(mode, "starter")) return starter(hnd(argv[2]), atoi(argv[3]));
+    if (!strcmp(mode, "starter")) return starter(hnd(argv[2]), atoi(argv[3]), atoi(argv[4]), atoi(argv[5]));
     if (!strcmp(mode, "named-other")) return named_other(argv[2], hnd(argv[3]));
     if (!strcmp(mode, "watch-file")) {
         char line[32]; DWORD n;
@@ -365,6 +444,16 @@ int main(int argc, char **argv)
         CHECK(w && WaitForMultipleObjects(2, both, FALSE, 5000) == 0, "not opened");
         printf(fails ? "" : "JOBS top ends\n"); fflush(stdout);
         ExitProcess(0x2B);
+    } else if (!strcmp(mode, "killed")) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION li = { 0 };
+        li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        HANDLE job = CreateJobObjectA(NULL, NULL), go = event(), t = start(self, "target %u w", val(go));
+        CHECK(SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li) && AssignProcessToJobObject(job, t), "%lu", GetLastError());
+        FILE *f = fopen(argv[2], "w");
+        CHECK(f && fprintf(f, "%lu\n", GetProcessId(t)) > 0 && !fclose(f), "%s", argv[2]);
+        DWORD c = ended(t);
+        CHECK(c == 1, "a member killed from outside: its exit code is %lx, not 1", c);
+        CloseHandle(job);
     } else if (!strcmp(mode, "update")) {
         char path[MAX_PATH], url[] = "Software\\Classes\\ttjobs1440"; HKEY k; DWORD n;
         snprintf(path, sizeof path, "Z:%s", argv[2]);
@@ -403,24 +492,28 @@ int main(int argc, char **argv)
             if (other[0]) job_case("a holder of the other architecture", other, "w", "k", END_ALL);
         } else if (!strcmp(mode, "stays")) {
             job_case("no flag", self, "w", "-", KEEP_ALL);
-            job_case("the flag taken back", self, "w", "kr", KEEP_ALL);
             job_case("a child that broke away", self, "w", "ks", KEEP_CHILD);
             job_case("a duplicated handle", self, "w", "k", SECOND_HANDLE);
             job_case("a duplicated handle, the flag set last", self, "w", "l", SECOND_HANDLE);
-            job_case("the flag taken back by a duplicated handle", self, "w", "k", SECOND_HANDLE | TAKE_BACK);
             job_case("the flag set by a duplicated handle", self, "w", "n", SECOND_HANDLE | SET_HERE);
             job_case("a basic limit set by a duplicated handle", self, "w", "k", SECOND_HANDLE | BASIC_HERE);
+            job_case("the name opened here", self, "w", "kN", SECOND_NAMED);
+            if (other[0]) job_case("a duplicated handle of the other architecture", other, "w", "k", SECOND_HANDLE);
+        } else if (!strcmp(mode, "back")) {
+            job_case("the flag taken back", self, "w", "kr", KEEP_ALL);
+            job_case("the flag taken back by a duplicated handle", self, "w", "k", SECOND_HANDLE | TAKE_BACK);
             job_case("the flag taken back when its creator has ended", self, "w", "k", SECOND_HANDLE | TAKE_BACK_LATE);
             job_case("the flag taken back by the creator, the members another holder's", self, "w", "M", MADE_HERE | TAKE_BACK);
-            job_case("the name opened here", self, "w", "kN", SECOND_NAMED);
             job_case("the flag taken back by the opened name", self, "w", "kN", SECOND_NAMED | TAKE_BACK);
-            if (other[0]) job_case("a duplicated handle of the other architecture", other, "w", "k", SECOND_HANDLE);
         } else if (!strcmp(mode, "late")) {
             job_case("the holder ends right after it set the flag", self, "t", "l", END_ALL);
             job_case("the holder is ended right after another one set the flag", self, "w", "n", SECOND_HANDLE | SET_HERE);
         } else if (!strcmp(mode, "others")) {
-            others(0);
-            others(1);
+            others(0, 0, O_ALL);
+            others(1, 2, O_ALL);
+        } else if (!strcmp(mode, "runas")) {   /* (with TITANIA_UAC=1) */
+            CHECK(!IsUserAnAdmin(), "elevated");
+            others(0, 3, 5);
         } else if (!strcmp(mode, "named")) {
             named("this architecture", self);
             if (other[0]) named("the other architecture", other);

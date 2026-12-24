@@ -547,6 +547,7 @@ $(BUILD)/tests/wave_1027_sweep77_78.exe: TEST_LIBS += -lncrypt -lmsacm32 -loleac
 $(BUILD)/tests/wave_1040_sweep81_82.exe: TEST_LIBS += -lmsi -lstrmiids -lurlmon
 $(BUILD)/tests/wave_1082_wine_conf_setup_msi_dlg.exe: TEST_LIBS += -lmsi -lcabinet -lsetupapi -lwinspool
 $(BUILD)/tests/wave_1304_msi_conformance.exe: TEST_LIBS += -lmsi
+$(BUILD)/tests/test_jobs_1440.exe: private TEST_LIBS += -lmsi
 $(BUILD)/tests/wave_1318_mf_conformance.exe: TEST_LIBS += -lmf -lmfplat -lmfuuid -lole32 -loleaut32 -luuid -lmsdmo -lwmcodecdspuuid
 $(BUILD)/tests/wave_1341_media_patch_closure.exe: TEST_LIBS += -lole32 -loleaut32 -luuid -lvfw32 -lmf -lmfplat -lmfreadwrite -lmfuuid
 $(BUILD)/tests/wave_1324_track4_pass3_ddraw.exe: TEST_LIBS += -lole32 -loleaut32 -lgdi32 -luser32 -lddraw -luuid -lwinmm

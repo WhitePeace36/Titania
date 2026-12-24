@@ -154,6 +154,7 @@ bool tt_rthread_ended(tt_object *t, DWORD *code);
 DWORD tt_rthread_tid(tt_object *t);
 extern tt_object *tt_thread_object_by_id(DWORD tid);
 extern DWORD tt_thread_id(tt_thread *t);
+static bool jobs_all_open(const tt_object *o);
 /* test hook (TITANIA_TEST_HOOKS=1): TITANIA_TEST_LOOK_DELAY ms between the look at what a child publishes and the look whether
  * it lives, where a loaded machine preempts: the child gets on and ends in between */
 static void test_look_delay(void)
@@ -1357,8 +1358,8 @@ static bool shared_exit_code(const tt_object *o, uint32_t *code)
     const tt_spawn_shared *sh = o->u.process.shared;
     return sh && tt_exit_read((const tt_exit_code *)&sh->exit_code, code);
 }
-/* at: where it is for everybody, looked up before the process was reaped */
-static DWORD exit_code_of(tt_object *o, const siginfo_t *si, bool have_si, const tt_exit_ref &at)
+/* at: where it is for everybody, looked up before the process was reaped; in_open_jobs: jobs_all_open */
+static DWORD exit_code_of(tt_object *o, const siginfo_t *si, bool have_si, const tt_exit_ref &at, bool in_open_jobs = false)
 {
     uint32_t code;
     if (shared_exit_code(o, &code) || (at && tt_exit_read(at.get(), &code))) return code;
@@ -1370,7 +1371,7 @@ static DWORD exit_code_of(tt_object *o, const siginfo_t *si, bool have_si, const
     case SIGFPE: return 0xC0000094;                 /* STATUS_INTEGER_DIVIDE_BY_ZERO */
     case SIGABRT: return 3;                         /* abort() */
     case SIGINT: return 0xC000013A;                 /* STATUS_CONTROL_C_EXIT */
-    case SIGKILL: return at ? at->code : 1;         /* by a job or from outside (util/exit_code.h) */
+    case SIGKILL: return at && !in_open_jobs ? at->code : 1;   /* by a job or from outside (util/exit_code.h); an open job ends nobody */
     default: return 1;
     }
 }
@@ -1458,6 +1459,7 @@ static void rthread_end_seen(tt_object *t)
 static void process_finish(tt_object *o, bool from_monitor)
 {
     if (from_monitor) epoll_ctl(monitor_epoll, EPOLL_CTL_DEL, o->u.process.pidfd, NULL);
+    const bool in_open_jobs = jobs_all_open(o);   /* (it has ended already; job_lock comes before the object's) */
     tt_obj_lock(o);
     if (o->u.process.exited) {
         tt_obj_unlock(o);
@@ -1513,7 +1515,7 @@ static void process_finish(tt_object *o, bool from_monitor)
         }
     }
     bool have = wr == 0 && si.si_pid != 0;
-    DWORD code = exit_code_of(o, &si, have, code_at);
+    DWORD code = exit_code_of(o, &si, have, code_at, in_open_jobs);
     {
         uint64_t exit_ft = tt_now_ft100();   /* (after GetSystemTimeAsFileTime, as on Windows: sweep119 273) */
         uint64_t ru_ut = (uint64_t)ru.ru_utime.tv_sec * 10000000ull + (uint64_t)ru.ru_utime.tv_usec * 10ull;
@@ -3821,6 +3823,7 @@ void tt_job_iorate_destroy(const void *job_data);
 void tt_win32u_job_destroyed(const void *job_data);
 }
 bool job_ofd_held(int fd, off_t off);
+job *job_find_locked(uint32_t id);
 void job_destroy(void *p)
 {
     job *j = (job *)p;
@@ -4034,6 +4037,18 @@ static tt_object *job_import_state(uint64_t a, uint64_t b, int fd, int life)
     return o;
 }
 /* the monitor thread (native, no TEB) reports a child's end to the jobs that contain it */
+/* is it a member of jobs with KILL_ON_JOB_CLOSE, all of them ours and still open here: then none of them has ended it */
+static bool jobs_all_open(const tt_object *o)
+{
+    const tt_spawn_shared *sh = o->u.process.shared;
+    const uint32_t n = sh ? std::min(__atomic_load_n(&sh->job_n, __ATOMIC_ACQUIRE), 4u) : 0;
+    bool line = false;
+    if (!n) return false;
+    tt::ScopedLock l(job_lock);
+    for (uint32_t i = 0; i < n; i++) if (sh->job_owner[i] != (uint32_t)getpid() || !job_find_locked(sh->job_id[i])) return false;
+    for (const job *j : all_jobs) for (const job::line &x : j->lines) line = line || x.o == o;
+    return line;
+}
 static void jobs_process_exited(tt_object *o, DWORD code)
 {
     tt::ScopedLock l(job_lock);

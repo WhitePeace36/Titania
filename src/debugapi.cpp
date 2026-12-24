@@ -68,6 +68,7 @@ namespace tt_sec { bool probe_sd_read(const SD_ *sd, NTSTATUS *status); }
 #include <linux/hw_breakpoint.h>
 #include <vector>
 #include <time.h>
+extern __thread bool tt_spawn_no_job;   /* spawn.cpp */
 
 #ifndef __x86_64__
 extern void tt_capture_fp_context32(CONTEXT *ctx);   /* seh32.cpp */
@@ -3114,7 +3115,10 @@ bool tt_dbg_aedebug_launch(void)
     AE_STARTUPINFOW si = {};
     si.cb = sizeof(si);
     AE_PROC_INFO pi = {};
-    if (!cpw(NULL, cmd.data(), NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
+    tt_spawn_no_job = true;   /* Windows Error Reporting has a part in it (its job is not recorded: in doubt nobody ends it) */
+    const BOOL ok = cpw(NULL, cmd.data(), NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    tt_spawn_no_job = false;
+    if (!ok) {
         ch(ev);
         return false;
     }

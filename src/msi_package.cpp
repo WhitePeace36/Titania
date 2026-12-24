@@ -33,6 +33,7 @@
 #include "util/fnv1a.h"
 #include "util/win_path.h"
 #include "util/sized_read.h"
+extern __thread bool tt_spawn_no_job;   /* spawn.cpp */
 
 extern uint64_t tt_version_disk_fixed(LPCWSTR file);   /* version.cpp */
 extern bool tt_pfr_record_rename(const char *src_nt_u8, const char *dst_nt_u8);   /* process_env.cpp */
@@ -3599,7 +3600,10 @@ static UINT run_exe(Package *p, const ustr &cmdline, const ustr &dir, bool async
     buf.push_back(0);
     p->log("Custom action: running %s", u8(cmdline).c_str());
     typedef BOOL (WINAPI *cp_t)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *);
-    if (!k32<cp_t>("CreateProcessW")(nullptr, buf.data(), nullptr, nullptr, FALSE, 0, nullptr, dir.empty() ? nullptr : wc(dir), &si, &pi)) {
+    tt_spawn_no_job = true;   /* the Windows Installer service starts it (Win11 26100, q1440.start.MSI.*) */
+    const BOOL ok = k32<cp_t>("CreateProcessW")(nullptr, buf.data(), nullptr, nullptr, FALSE, 0, nullptr, dir.empty() ? nullptr : wc(dir), &si, &pi);
+    tt_spawn_no_job = false;
+    if (!ok) {
         p->log("Custom action: cannot start %s", u8(cmdline).c_str());
         return ignore ? ERROR_SUCCESS : E_INSTALL_FAILURE;
     }
@@ -5453,7 +5457,10 @@ static UINT run_exe_code(Package *p, const ustr &cmdline, const ustr *extra_env 
         envp = envblk.data();
     }
     typedef BOOL (WINAPI *cp_t)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *);
-    if (!k32<cp_t>("CreateProcessW")(nullptr, buf.data(), nullptr, nullptr, TRUE, flags, envp, nullptr, &si, &pi)) return E_INSTALL_FAILURE;
+    tt_spawn_no_job = true;   /* as above */
+    const BOOL ok = k32<cp_t>("CreateProcessW")(nullptr, buf.data(), nullptr, nullptr, TRUE, flags, envp, nullptr, &si, &pi);
+    tt_spawn_no_job = false;
+    if (!ok) return E_INSTALL_FAILURE;
     k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(pi.t);
     DWORD code = E_INSTALL_FAILURE;
     k32<DWORD (WINAPI *)(HANDLE, DWORD)>("WaitForSingleObject")(pi.p, 0xFFFFFFFF);

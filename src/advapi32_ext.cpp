@@ -20,6 +20,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <new>
+extern __thread bool tt_spawn_no_job;   /* spawn.cpp */
 
 namespace {
 
@@ -3783,7 +3784,10 @@ static WINAPI BOOL tt_CreateProcessWithLogonW(const WCHAR *user, const WCHAR *do
     if (!logon || !cpau) { tt_set_last_error(ERR_CALL_NOT_IMPLEMENTED_); return FALSE; }
     HANDLE tok = nullptr;
     if (!logon(user, domain, password, 2 /* LOGON32_LOGON_INTERACTIVE */, 0, &tok)) return FALSE;
+    /* an elevated caller's is in its job (Win11 26100, q1440.start.CreateProcessWithLogonW.*); another caller's: not recorded (JOBT-1), in doubt nobody ends it */
+    tt_spawn_no_job = !tt_elevated;
     BOOL ok = cpau(tok, app, cmdline, nullptr, nullptr, FALSE, creation_flags, env, curdir, si, pi);
+    tt_spawn_no_job = false;
     DWORD err = tt_get_last_error();
     if (ch) ch(tok);
     if (!ok) tt_set_last_error(err);
