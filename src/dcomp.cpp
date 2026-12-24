@@ -52,6 +52,7 @@
 
 void tt_vk_blend_next(HWND h);   /* vulkan.cpp */
 void tt_vk_keep_child(HWND h);
+bool tt_vk_window_has_wayland_surface(HWND h);
 namespace {
 constexpr HRESULT DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED = (HRESULT)0x88980800;
 constexpr HRESULT DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED = (HRESULT)0x88980801;
@@ -631,9 +632,9 @@ int clock_monitor();
  * other path once DirectComposition is there; H2 regression of topic 107). Limit: one D3D12 swapchain per target and
  * nothing else in it (a second window swapchain on the same HWND is refused or takes the surface) */
 struct D12 {
-    void *queue = NULL, *dev = NULL, *bufs[16] = {}, *alloc[3] = {}, *list = NULL, *fence = NULL;   /* referenced */
+    void *queue = NULL, *dev = NULL, *bufs[16] = {}, *alloc[3] = {}, *list = NULL, *fence = NULL, *rtv_heap = NULL;   /* referenced */
     uint64_t fv = 0, slot_fv[3] = {}; UINT index = 0, frame = 0; HANDLE ev = NULL;
-    void *win = NULL; HWND hwnd = NULL; UINT ww = 0, wh = 0, wfmt = 0; bool warned = false;   /* wfmt: win's format */
+    void *win = NULL; HWND hwnd = NULL; UINT ww = 0, wh = 0, wfmt = 0; bool wblend = false, warned = false;   /* wfmt/wblend: win's format & alpha */
     uint32_t sent_cs_gen = 0, sent_hdr_gen = 0;
 };
 void d12_free(D12 *d);
@@ -1050,17 +1051,22 @@ TT_GUID(IID_ID3D12Resource, 0x696442be, 0xa72e, 0x4059, 0xbc, 0x79, 0x5b, 0x5c, 
 TT_GUID(IID_ID3D12CommandAllocator, 0x6102dee4, 0xaf59, 0x4b09, 0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24);
 TT_GUID(IID_ID3D12GraphicsCommandList, 0x5b160d0f, 0xac1b, 0x4185, 0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55);
 TT_GUID(IID_ID3D12Fence, 0x0a753dcf, 0xc4d8, 0x4b91, 0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76);
+TT_GUID(IID_ID3D12DescriptorHeap, 0x8efb471d, 0x616c, 0x4f49, 0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51);
 /* vtable slots (d3d12.h, checked against mingw's headers) */
 enum { Q_GetDevice = 7, Q_ExecuteCommandLists = 10, Q_Signal = 14, D12_CreateCommandAllocator = 9, D12_CreateCommandList = 12,
-       D12_CreateCommittedResource = 27, D12_CreateFence = 36, CL_Close = 9, CL_Reset = 10, CL_CopyTextureRegion = 16,
-       CL_ResourceBarrier = 26, CA_Reset = 8, FN_GetCompletedValue = 8, FN_SetEventOnCompletion = 9,
+       D12_CreateDescriptorHeap = 14, D12_CreateRenderTargetView = 20, D12_CreateCommittedResource = 27, D12_CreateFence = 36,
+       DH_GetCPUDescriptorHandleForHeapStart = 9, CL_Close = 9, CL_Reset = 10, CL_CopyTextureRegion = 16,
+       CL_ResourceBarrier = 26, CL_ClearRenderTargetView = 48, CA_Reset = 8, FN_GetCompletedValue = 8, FN_SetEventOnCompletion = 9,
        SC3_GetCurrentBackBufferIndex = 36, SC3_SetColorSpace1 = 38, SC4_SetHDRMetaData = 40 };
 struct HeapProps { UINT type, cpu_page, pool, creation_mask, visible_mask; };
 struct ResDesc { UINT dim; alignas(8) uint64_t align; alignas(8) uint64_t width; UINT height; uint16_t depth, mips; UINT format, count, quality, layout, flags; };
 struct Barrier { UINT type, flags; void *res; UINT sub, before, after; };
 struct CopyLoc { void *res; UINT type; alignas(8) UINT sub; UINT pad[7]; };
-static_assert(sizeof(ResDesc) == 56 && sizeof(HeapProps) == 20 && sizeof(Barrier) == (sizeof(void *) == 8 ? 32 : 24) && sizeof(CopyLoc) == (sizeof(void *) == 8 ? 48 : 40));
-enum { RS_PRESENT = 0, RS_COPY_DEST = 0x400, RS_COPY_SOURCE = 0x800 };
+struct DescHeapDesc { UINT type, num, flags, mask; };
+struct CpuDescHandle { SIZE_T ptr; };
+static_assert(sizeof(ResDesc) == 56 && sizeof(HeapProps) == 20 && sizeof(DescHeapDesc) == 16 &&
+              sizeof(Barrier) == (sizeof(void *) == 8 ? 32 : 24) && sizeof(CopyLoc) == (sizeof(void *) == 8 ? 48 : 40));
+enum { RS_PRESENT = 0, RS_RENDER_TARGET = 0x4, RS_COPY_DEST = 0x400, RS_COPY_SOURCE = 0x800 };
 int d12_fail_at = -1;   /* test hook: the next d12_buffers fails at this buffer */
 bool d12_buffers(SwapChain *sc)
 {
@@ -1084,6 +1090,8 @@ bool d12_init(SwapChain *sc)
         if (vf<HRESULT (WINAPI *)(void *, UINT, const GUID *, void **)>(d->dev, D12_CreateCommandAllocator)(d->dev, 0 /* DIRECT */, &IID_ID3D12CommandAllocator, &a) < 0) { a = NULL; return false; }
     if (vf<HRESULT (WINAPI *)(void *, UINT, UINT, void *, void *, const GUID *, void **)>(d->dev, D12_CreateCommandList)(d->dev, 0, 0, d->alloc[0], NULL, &IID_ID3D12GraphicsCommandList, &d->list) < 0) { d->list = NULL; return false; }
     vf<HRESULT (WINAPI *)(void *)>(d->list, CL_Close)(d->list);
+    DescHeapDesc hd = { 2 /* RTV */, 1, 0, 0 };
+    if (vf<HRESULT (WINAPI *)(void *, const DescHeapDesc *, const GUID *, void **)>(d->dev, D12_CreateDescriptorHeap)(d->dev, &hd, &IID_ID3D12DescriptorHeap, &d->rtv_heap) < 0) d->rtv_heap = NULL;
     d->ev = k32<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("CreateEventW")(NULL, FALSE, FALSE, NULL);
     return d->ev && d12_buffers(sc);
 }
@@ -1099,7 +1107,7 @@ void d12_free(D12 *d)
     d12_wait(d, d->fv);
     for (void *b : d->bufs) rel(b);
     for (void *a : d->alloc) rel(a);
-    rel(d->list); rel_chain(d->win); rel(d->fence); rel(d->dev); rel(d->queue);
+    rel(d->rtv_heap); rel(d->list); rel_chain(d->win); rel(d->fence); rel(d->dev); rel(d->queue);
     if (d->ev) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(d->ev);
     delete d;
 }
@@ -2156,7 +2164,7 @@ enum { DEV_CreateBuffer = 3, DEV_CreateShaderResourceView = 7, DEV_CreateVertexS
        DEV_CreateRasterizerState = 22, DEV_CreateSamplerState = 23, DEV1_CreateDeviceContextState = 47,
        CTX_VSSetConstantBuffers = 7, CTX_PSSetShaderResources = 8, CTX_PSSetShader = 9, CTX_PSSetSamplers = 10, CTX_PSSetConstantBuffers = 16, CTX_VSSetShader = 11, CTX_Draw = 13,
        CTX_IASetPrimitiveTopology = 24, CTX_OMSetRenderTargets = 33, CTX_OMSetBlendState = 35, CTX_RSSetState = 43, CTX_RSSetViewports = 44,
-       CTX_RSSetScissorRects = 45, CTX_UpdateSubresource = 48, CTX1_SwapDeviceContextState = 131 };
+       CTX_RSSetScissorRects = 45, CTX_UpdateSubresource = 48, CTX1_SwapDeviceContextState = 131, CTX1_ClearView = 132 };
 TT_GUID(IID_ID3D11Device1, 0xa04bfb29, 0x08ef, 0x43d6, 0xa4, 0x9c, 0xa9, 0xbd, 0xbd, 0xcb, 0xe6, 0x86);
 TT_GUID(IID_ID3D11DeviceContext1, 0xbb2c6faa, 0xb5fb, 0x4082, 0x8e, 0x6b, 0x38, 0x8b, 0x8c, 0xfa, 0x90, 0xe1);
 void pipe_free(Pipe *p)
@@ -2313,13 +2321,35 @@ bool covers(const std::vector<Item> &items, UINT w, UINT h)
     }
     return false;
 }
+/* Visible GDI child rectangles in hwnd's client coordinates (off dcomp::lock): for topmost == FALSE targets,
+ * punching transparent holes lets GDI children on ww->surface show over the DComp surface; children with their
+ * own Vulkan/Wayland subsurface already sit above ww->vk_surface, and WS_EX_NOREDIRECTIONBITMAP children have no GDI bitmap. */
+void child_holes(HWND hwnd, UINT cw, UINT ch, std::vector<RECT> &out)
+{
+    out.clear();
+    if (!hwnd || !cw || !ch) return;
+    typedef HWND (WINAPI *gw_t)(HWND, UINT);
+    static void *gw_s;
+    auto gw = (gw_t)tt_cached_builtin(&gw_s, "user32", "GetWindow");
+    if (!gw) return;
+    RECT lim = { 0, 0, (LONG)cw, (LONG)ch };
+    int n = 0;
+    for (HWND c = gw(hwnd, 5 /* GW_CHILD */); c && n < 4096; c = gw(c, 2 /* GW_HWNDNEXT */), n++) {
+        tt_window *w = tt_window_get(c);
+        if (!w || w->destroyed || !w->visible) continue;
+        if (w->exstyle & 0x200000u /* WS_EX_NOREDIRECTIONBITMAP */) continue;
+        if (tt_vk_window_has_wayland_surface(c)) continue;
+        RECT r = isect(tt_rect_load(&w->rect), lim);
+        if (r.right > r.left && r.bottom > r.top) out.push_back(r);
+    }
+}
 /* Off-lock (caller holds Ctx and t->presenting == true). Mutates chain/cw/ch/latency under brief Lock. */
-bool target_chain(Target *t, void *dev, bool want, const std::vector<Item> &items)
+bool target_chain(Target *t, void *dev, bool want, const std::vector<Item> &items, bool force_alpha)
 {
     UINT cw, ch;
     if (!client_size(t, &cw, &ch)) return false;
     /* (the pipe can outlive chain_dev: a new chain that could not be made) */
-    bool alpha = !covers(items, cw, ch), other = (t->chain_dev && t->chain_dev != dev) || (t->pipe && t->pipe->dev != dev);
+    bool alpha = force_alpha || !covers(items, cw, ch), other = (t->chain_dev && t->chain_dev != dev) || (t->pipe && t->pipe->dev != dev);
     t->covered = alpha ? 0 : t->covered + 1;
     if (t->chain && !other && t->alpha != alpha) {
         if (alpha) t->cover_after = std::min(t->cover_after * 2, 1u << 20);
@@ -2531,15 +2561,38 @@ void *compose_with(Target *t, void *dev, const Ctx &c, void **other, bool is_ani
         std::vector<Cut> cuts = t->scene.cuts;
         std::vector<Layer> layers = t->scene.layers;
         uint64_t snap_gen = t->scene_gen;
-        bool want = t->may == Target::YES;
+        bool want = t->may == Target::YES, topmost = t->topmost;
+        HWND hwnd = t->hwnd;
         t->presenting = true;
         t->by_animator = is_animator;
         pthread_mutex_unlock(&lock);
-        bool chain_ok = target_chain(t, dev, want, items);
+        std::vector<RECT> holes;
+        UINT hcw = 0, hch = 0;
+        if (!topmost && client_size(t, &hcw, &hch)) child_holes(hwnd, hcw, hch, holes);
+        bool chain_ok = target_chain(t, dev, want, items, !holes.empty());
         if (chain_ok) {
             float none[4] = { 0, 0, 0, t->alpha ? 0.0f : 1.0f };
             vf<void (WINAPI *)(void *, void *, const float *)>(c.ctx, CTX_ClearRenderTargetView)(c.ctx, t->rtv, none);
             draw_items(t, dev, c.ctx, items, cuts, layers);
+            if (!holes.empty()) {
+                RECT lim = { 0, 0, (LONG)t->cw, (LONG)t->ch };
+                std::vector<RECT> choles;
+                choles.reserve(holes.size());
+                for (const RECT &hr_ : holes) {
+                    RECT cr = isect(hr_, lim);
+                    if (cr.right > cr.left && cr.bottom > cr.top) choles.push_back(cr);
+                }
+                if (!choles.empty()) {
+                    void *ctx1 = t->pipe ? t->pipe->ctx1 : NULL;
+                    if (ctx1) ref(ctx1);
+                    else qi(c.ctx, IID_ID3D11DeviceContext1, &ctx1);
+                    if (ctx1) {
+                        float zero[4] = { 0, 0, 0, 0 };
+                        vf<void (WINAPI *)(void *, void *, const float *, const RECT *, UINT)>(ctx1, CTX1_ClearView)(ctx1, t->rtv, zero, choles.data(), (UINT)choles.size());
+                        rel(ctx1);
+                    }
+                }
+            }
             out = t->chain; ref(out);
         }
         for (Item &it : items) rel(it.tex);
@@ -2721,6 +2774,7 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
     UINT slot = 0, cw = 0, ch = 0, src_w = 0, src_h = 0, ww = 0, wh = 0, wfmt = 0;
     SwapDesc1 sd = {};
     HWND h = NULL, cur_hwnd = NULL;
+    bool topmost = true, cur_blend = false;
     float fx = 0, fy = 0;
     uint64_t slot_fv = 0, cur_fv = 0;
     {
@@ -2736,7 +2790,7 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
         tt::IUnknown *me = static_cast<IDXGISwapChain4_ *>(sc);
         for (Target *t : targets) {   /* where a target shows it: its offset there (translations only, see D12); animated: as of now */
             if (t->scene.next != never && t->scene.shows(me)) advance(t->scene, next_frame());
-            for (const Node &n : t->scene.nodes) if (n.content == me && n.alpha > 0) { h = t->hwnd; fx = n.g.m[2][0] / n.g.m[2][2]; fy = n.g.m[2][1] / n.g.m[2][2]; break; }
+            for (const Node &n : t->scene.nodes) if (n.content == me && n.alpha > 0) { h = t->hwnd; topmost = t->topmost; fx = n.g.m[2][0] / n.g.m[2][2]; fy = n.g.m[2][1] / n.g.m[2][2]; break; }
             if (h) break;
         }
         tt_window *w = h ? tt_window_get(h) : NULL;
@@ -2744,14 +2798,17 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
         fx += sc->matrix.dx; fy += sc->matrix.dy;
         win = d->win;
         if (win) ref(win);
-        cur_hwnd = d->hwnd; ww = d->ww; wh = d->wh; wfmt = d->wfmt;
+        cur_hwnd = d->hwnd; ww = d->ww; wh = d->wh; wfmt = d->wfmt; cur_blend = d->wblend;
     }
     if ((flags & 8 /* DO_NOT_WAIT */) && d->fence && vf<uint64_t (WINAPI *)(void *)>(d->fence, FN_GetCompletedValue)(d->fence) < slot_fv) {
         rel_chain(win); rel(src);
         return DXGI_ERROR_WAS_STILL_DRAWING_;
     }
     const bool empty = !cw || !ch;   /* minimized: nothing to present, but the window's swapchain stays for the restore */
-    if (win && (cur_hwnd != h || wfmt != sd.format)) {   /* (shown elsewhere, or nowhere, or the format changed: a copy needs the same format) */
+    std::vector<RECT> holes;
+    if (h && !empty && !topmost) child_holes(h, cw, ch, holes);
+    const bool want_blend = sd.alpha == 1 /* PREMULTIPLIED */ || !holes.empty();
+    if (win && (cur_hwnd != h || wfmt != sd.format || cur_blend != want_blend)) {   /* (shown elsewhere, or nowhere, or format/alpha changed) */
         d12_wait(d, cur_fv);
         void *old_win = NULL;
         {
@@ -2765,7 +2822,7 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
     if (h && !win && !empty) {
         SwapDesc1 wd = { cw, ch, sd.format, FALSE, 1, 0, 0x20 /* RENDER_TARGET_OUTPUT */, std::max(2u, std::min(sd.buffers, 3u)), 0 /* STRETCH */, 4 /* FLIP_DISCARD */, 0, sd.flags & 0x800 /* ALLOW_TEARING */ };
         void *nw = NULL;
-        tt_vk_blend_next(sd.alpha == 1 /* PREMULTIPLIED */ ? h : NULL);
+        tt_vk_blend_next(want_blend ? h : NULL);
         HRESULT hr = vf<HRESULT (WINAPI *)(void *, void *, HWND, const SwapDesc1 *, const void *, void *, void **)>(sc->factory, FAC_CreateSwapChainForHwnd)(sc->factory, d->queue, h, &wd, NULL, NULL, &nw);
         tt_vk_blend_next(NULL);
         if (hr < 0 || !nw) {
@@ -2776,7 +2833,7 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
             {
                 Lock l;
                 old_win = d->win;
-                d->win = nw; d->hwnd = h; d->ww = cw; d->wh = ch; d->wfmt = sd.format;
+                d->win = nw; d->hwnd = h; d->ww = cw; d->wh = ch; d->wfmt = sd.format; d->wblend = want_blend;
                 d->sent_cs_gen = 0; d->sent_hdr_gen = 0;
                 win = nw; ref(win);
                 ww = cw; wh = ch;
@@ -2849,8 +2906,35 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
             Box box = { (UINT)sx, (UINT)sy, 0, (UINT)(sx + w), (UINT)(sy + hh), 1 };
             vf<void (WINAPI *)(void *, const CopyLoc *, UINT, UINT, UINT, const CopyLoc *, const Box *)>(list, CL_CopyTextureRegion)(list, &dl, (UINT)dx, (UINT)dy, 0, &sl, &box);
         }
-        std::swap(b[0].before, b[0].after); std::swap(b[1].before, b[1].after);
-        vf<void (WINAPI *)(void *, UINT, const Barrier *)>(list, CL_ResourceBarrier)(list, 2, b);
+        /* Clear any part of the window not covered by the swapchain (DC-3) plus topmost=FALSE child holes (DC-1). */
+        std::vector<RECT> clears;
+        if (w <= 0 || hh <= 0) {
+            clears.push_back({ 0, 0, (LONG)ww, (LONG)wh });
+        } else {
+            if (dy > 0) clears.push_back({ 0, 0, (LONG)ww, dy });
+            if (dy + hh < (LONG)wh) clears.push_back({ 0, dy + hh, (LONG)ww, (LONG)wh });
+            if (dx > 0) clears.push_back({ 0, dy, dx, dy + hh });
+            if (dx + w < (LONG)ww) clears.push_back({ dx + w, dy, (LONG)ww, dy + hh });
+            RECT wlim = { 0, 0, (LONG)ww, (LONG)wh };
+            for (const RECT &hr_ : holes) {
+                RECT cr = isect(hr_, wlim);
+                if (cr.right > cr.left && cr.bottom > cr.top) clears.push_back(cr);
+            }
+        }
+        if (!clears.empty() && d->rtv_heap) {
+            Barrier br[2] = { { 0, 0, src, 0xFFFFFFFFu, RS_COPY_SOURCE, RS_PRESENT }, { 0, 0, dst, 0xFFFFFFFFu, RS_COPY_DEST, RS_RENDER_TARGET } };
+            vf<void (WINAPI *)(void *, UINT, const Barrier *)>(list, CL_ResourceBarrier)(list, 2, br);
+            CpuDescHandle rtvh = {};
+            vf<CpuDescHandle *(WINAPI *)(void *, CpuDescHandle *)>(d->rtv_heap, DH_GetCPUDescriptorHandleForHeapStart)(d->rtv_heap, &rtvh);
+            vf<void (WINAPI *)(void *, void *, const void *, CpuDescHandle)>(d->dev, D12_CreateRenderTargetView)(d->dev, dst, NULL, rtvh);
+            float zero[4] = { 0, 0, 0, 0 };
+            vf<void (WINAPI *)(void *, CpuDescHandle, const float *, UINT, const RECT *)>(list, CL_ClearRenderTargetView)(list, rtvh, zero, (UINT)clears.size(), clears.data());
+            Barrier done_b = { 0, 0, dst, 0xFFFFFFFFu, RS_RENDER_TARGET, RS_PRESENT };
+            vf<void (WINAPI *)(void *, UINT, const Barrier *)>(list, CL_ResourceBarrier)(list, 1, &done_b);
+        } else {
+            std::swap(b[0].before, b[0].after); std::swap(b[1].before, b[1].after);
+            vf<void (WINAPI *)(void *, UINT, const Barrier *)>(list, CL_ResourceBarrier)(list, 2, b);
+        }
         vf<HRESULT (WINAPI *)(void *)>(list, CL_Close)(list);
         vf<void (WINAPI *)(void *, UINT, void *const *)>(d->queue, Q_ExecuteCommandLists)(d->queue, 1, &list);
         uint64_t next_fv;
