@@ -10859,3 +10859,11 @@ src/proclist.cpp               ^test_exit_twice_1440\b
 src/seh.cpp                    ^test_exit_twice_1440 (crash|order|others)\b
 src/seh32.cpp                  ^test_exit_twice_1440 (crash|order|others)\b
 tests/test_exit_twice_1440.c   ^test_exit_twice_1440\b
+
+# breakpoints, single steps, bad handler records and overflows in callbacks
+src/debugapi.cpp              ^test_breakpoints_1440 dr\b
+src/seh.cpp                   ^test_breakpoints_1440\b
+src/seh32.cpp                 ^test_breakpoints_1440\b
+src/seh_diag.h                ^test_breakpoints_1440\b
+src/kernel32_vm.cpp           ^test_breakpoints_1440 (callback|apc|rpc)\b
+tests/test_breakpoints_1440.c ^test_breakpoints_1440\b

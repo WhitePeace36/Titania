@@ -1310,12 +1310,19 @@ void tt_vm_stack_trim(uint8_t *lo, uint8_t *lim)
     stack_guard_locked(lo, lim);
     mem_lock_leave();
 }
-/* The end of the told part is closed again: its lowest page, or with all of it committed the page below */
+static constexpr uintptr_t STACK_ROOM_REST = 0x10000;
+extern "C" bool tt_stack_zone_open(tt_thread *t);
+/* The end of the told part is closed again: its lowest page, or with all of it committed the page below; and the last part of the
+ * room (tt_vm_stack_host), which is used from its upper end */
 static void stack_wall_close(uintptr_t lo, bool whole)
 {
-    uint8_t *page = (uint8_t *)(whole ? lo - 0x1000 : lo);
+    const uintptr_t rest = tt_vm_stack_floor(lo) + 0x1000;
+    auto close_at = [](uint8_t *p, size_t n, uint8_t *used) {
+        if (region_node *r = region_find(used); r && r->r.state == MEM_COMMIT && mprotect(p, n, PROT_NONE) == 0) region_set(p, n, 0, MEM_RESERVE);
+    };
     mem_lock_enter();
-    if (region_node *n = region_find(page); n && n->r.state == MEM_COMMIT && mprotect(page, 0x1000, PROT_NONE) == 0) region_set(page, 0x1000, 0, MEM_RESERVE);
+    close_at((uint8_t *)(whole ? lo - 0x1000 : lo), 0x1000, (uint8_t *)(whole ? lo - 0x1000 : lo));
+    close_at((uint8_t *)rest, STACK_ROOM_REST, (uint8_t *)rest + STACK_ROOM_REST - 0x1000);
     mem_lock_leave();
 }
 /* the runtime's code came below a stack that was used up before the call: the program has had its overflow and its handler
@@ -1389,7 +1396,8 @@ static void __attribute__((noinline, cold)) mem_stack_defer_reconcile_locked(voi
  * the program saw nothing wrong in its small stack). The stack is committed down to the touched page and the guard
  * set again below that. Asked by the fault handlers for host code only: the program's own code that skips its guard
  * gets the access violation, as on Windows. Below a thread's stack such code goes on in the room that tt_vm_stack_alloc
- * keeps for it, each time twice as far. 0: not that; 1: go on; 2: go on, and the stack is at its end. */
+ * keeps for it, each time twice as far. 0: not that; 1: go on; 2: go on, and the stack is at its end; 3: as 2, in the last part of
+ * the room, which is opened page by page: a program that runs there itself (endless recursion through a callback) has to be told. */
 extern "C" int tt_vm_stack_host(tt_thread *t, void *addr, uintptr_t sp)
 {
     if (!t || !t->teb || !__atomic_load_n(&vm_guards, __ATOMIC_RELAXED)) return 0;
@@ -1397,6 +1405,7 @@ extern "C" int tt_vm_stack_host(tt_thread *t, void *addr, uintptr_t sp)
     uintptr_t lo = *(uintptr_t *)(t->teb + TEB_DeallocationStack), hi = *(uintptr_t *)(t->teb + TEB_StackBase);
     if (!lo || lo >= hi || limit > hi) return 0;
     const bool mine = __atomic_load_n(&mem_owner, __ATOMIC_RELAXED) == pthread_self(), below = page < lo + 0x1000;
+    bool rest = false;
     if (page >= limit) {
         /* VirtualProtect took the page that this code runs on (a guard page the program sets where its own stack pointer is;
          * bug: a fatal host fault). Windows' kernel has a stack of its own. Open until mem_lock_leave */
@@ -1415,8 +1424,9 @@ extern "C" int tt_vm_stack_host(tt_thread *t, void *addr, uintptr_t sp)
         /* (with the lock the table may be half changed: every room has at least TT_STACK_ROOM_LEAST) */
         uintptr_t floor = !mine ? tt_vm_stack_floor(lo) : lo == (uintptr_t)tt_win_stack_of(t)->base ? lo - TT_STACK_ROOM_LEAST : lo;
         if (floor == lo || page < floor + 0x1000 || sp < floor || sp > hi) return 0;
-        const uintptr_t more = lo - page + 0xF000;
-        page = page - floor > more + 0x1000 ? page - more : floor + 0x1000;
+        const uintptr_t more = lo - page + 0xF000, low = floor + 0x1000 + (mine ? 0 : STACK_ROOM_REST);
+        rest = page < low;
+        if (!rest) page = page - low > more ? page - more : low;
     }
     if (mine) {
         /* Host stack growth while this thread holds mem_lock: open pages with async-signal-safe mprotect
@@ -1455,7 +1465,7 @@ extern "C" int tt_vm_stack_host(tt_thread *t, void *addr, uintptr_t sp)
         if (ok) region_set((uint8_t *)page, lo + 0x1000 - page, 0x04, MEM_COMMIT);
         region_in_fault = false;
         mem_lock_leave();
-        return ok ? 2 : 0;
+        return !ok ? 0 : rest ? 3 : 2;
     }
     bool maybe = true;   /* mem_lock only when there is something to commit */
     auto committed = [&] { limit = stack_committed_from(page, hi); return limit > page; };
@@ -1472,6 +1482,23 @@ extern "C" int tt_vm_stack_host(tt_thread *t, void *addr, uintptr_t sp)
     region_in_fault = false;
     mem_lock_leave();
     return done;
+}
+bool tt_vm_in_stack_room_at(uintptr_t lo, uintptr_t sp)   /* seh_diag.h: tt_vm_in_stack_room */
+{
+    const uintptr_t floor = lo ? tt_vm_stack_floor(lo) : 0;
+    return floor != lo && sp >= floor;
+}
+/* The program has its STATUS_STACK_OVERFLOW in the room: all that is left of it is for the handlers */
+extern "C" void tt_vm_stack_room_told(tt_thread *t)
+{
+    const uintptr_t lo = *(uintptr_t *)(t->teb + TEB_DeallocationStack), rest = tt_vm_stack_floor(lo) + 0x1000;
+    tt_host_trace.room = false;
+    tt_stack_zone_open(t);
+    mem_lock_enter();
+    region_in_fault = true;
+    if (mprotect((void *)rest, STACK_ROOM_REST, PROT_READ | PROT_WRITE) == 0) region_set((uint8_t *)rest, STACK_ROOM_REST, 0x04 /* PAGE_READWRITE */, MEM_COMMIT);
+    region_in_fault = false;
+    mem_lock_leave();
 }
 /* a probe that Windows makes in kernel mode or under an exception handler (IsBadReadPtr & co.) found addr
  * inaccessible: if that is a guard page, the probe has used the guard up, as on Windows, and still fails */
