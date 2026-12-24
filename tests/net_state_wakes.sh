@@ -6,6 +6,7 @@
 . "$(dirname "$0")/in_sandbox.sh"
 R=$(realpath "$1") EXE=$(realpath "$2"); T=$(mktemp -d) || exit 1
 trap 'rm -rf "$T"' EXIT
+export TITANIA_PREFIX="$T/pfx"; old_prefix "$TITANIA_PREFIX" hosts; fast_looks   # (strace waits for the end of the session's hosts)
 strace -f --seccomp-bpf -qq -e trace=futex,tgkill -e signal=none -o "$T/log" "$R" "$EXE" waiter || exit 1
 [ -s "$T/log" ] || { echo "strace wrote nothing"; exit 1; }
 n=$(grep -E 'FUTEX_WAKE_PRIVATE, 2147483647\) += 0' "$T/log" | sed 's/.*futex(\(0x[0-9a-f]*\).*/\1/' | sort | uniq -c | sort -rn | awk 'NR == 1 { print $1 }')

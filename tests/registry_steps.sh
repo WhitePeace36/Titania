@@ -8,8 +8,6 @@ step() {
         fail=1; echo "step $* (exit code $rc):"; printf '%s\n' "$out"; tail -3 "$T/err"
     fi
 }
-# the hosts of a session end 0.3 s after its last program, not 3 s: quiet waits for them
-fast_looks() { export TITANIA_TEST_HOOKS=1; mkdir -p "$TITANIA_PREFIX/tasksched"; : >"$TITANIA_PREFIX/tasksched/test-fast"; }
 # the first program of a prefix starts services, which write defaults for 2-3 s: wait until they have ended (later ones find
 # the defaults there and write nothing)
 # (one that has just been started has only the prefix's name in its environment yet, not registry.gen in its memory)
