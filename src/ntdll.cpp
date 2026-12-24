@@ -2607,12 +2607,12 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
                 DIR *d = opendir(dirp);
                 const int no = d ? 0 : errno;
                 struct stat hs;
-                if (no == ENOENT && !fstat(o->u.file.fd, &hs) && !hs.st_nlink) {
+                if (no == ENOENT && !fstat(o->u.file.fd, &hs) && !hs.st_nlink && S_ISDIR(hs.st_mode)) {
                     /* removed while this handle is open: an empty folder (Win11 26100: q1440.query.folder_removed_*) */
                     for (const char *n : { ".", ".." }) if (wild_match(cp->mask, n)) cp->names.push_back(n);
                 } else if (!d) {
                     if (no == ENOTDIR) res_st = ST_INVALID_PARAMETER;   /* Win11 26100 (ntdll:directory:867): updates IOSB */
-                    else if (no == ENOENT) res_st = ST_NOT_A_DIRECTORY;   /* renamed */
+                    else if (no == ENOENT) res_st = ST_NOT_A_DIRECTORY;   /* renamed, or a file that was deleted */
                     else { res_st = win32_to_status(tt_errno_to_win(no)); cp->started = false; }   /* the next call tries again */
                     return;
                 } else {
