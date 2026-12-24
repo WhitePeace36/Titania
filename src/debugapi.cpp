@@ -156,7 +156,7 @@ extern "C" void tt_k32_enum_wow64_host_modules(DWORD pid, void (*cb)(void *ctx, 
 extern DWORD tt_thread_op_by_id(DWORD tid, int op, DWORD arg, CONTEXT *c, DWORD *out, tt_rthread_info *info);
 namespace {
 /* the port's records, the same in both runtimes */
-enum { DBGM_EVENT = 1, DBGM_CONTINUE, DBGM_DETACH, DBGM_KILL_ON_EXIT, DBGM_BREAK, DBGM_NEWCHILD, DBGM_ATTACH_DONE, DBGM_ATTACH_RESUME };
+enum { DBGM_EVENT = 1, DBGM_CONTINUE, DBGM_DETACH, DBGM_KILL_ON_EXIT, DBGM_BREAK, DBGM_NEWCHILD, DBGM_ATTACH_DONE, DBGM_ATTACH_RESUME, DBGM_ORIGIN };
 struct dbg_msg {
     uint32_t op, tid, code, flags;      /* EVENT: code the event, flags 1: first chance, 2: no first chance of a trap of the processor (from a 32-bit program); CONTINUE: code the status */
     uint64_t a[8];                      /* per event (fill_* below) */
@@ -171,9 +171,15 @@ bool send_rec(int fd, const dbg_msg &m, int pass_fd = -1, bool nowait = false)
 {
     iovec v = { (void *)&m, sizeof m };
     msghdr h = {}; h.msg_iov = &v; h.msg_iovlen = 1;
-    alignas(cmsghdr) char ctl[CMSG_SPACE(sizeof(int))] = {};
-    if (pass_fd >= 0) {
+    alignas(cmsghdr) char ctl[CMSG_SPACE(sizeof(ucred))] = {};
+    if (m.op == DBGM_ORIGIN) {   /* who sends it: checked by the kernel */
+        const ucred me = { getpid(), geteuid(), getegid() };
         h.msg_control = ctl; h.msg_controllen = sizeof ctl;
+        cmsghdr *c = CMSG_FIRSTHDR(&h);
+        c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_CREDENTIALS; c->cmsg_len = CMSG_LEN(sizeof me);
+        memcpy(CMSG_DATA(c), &me, sizeof me);
+    } else if (pass_fd >= 0) {
+        h.msg_control = ctl; h.msg_controllen = CMSG_SPACE(sizeof(int));
         cmsghdr *c = CMSG_FIRSTHDR(&h);
         c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(sizeof(int));
         memcpy(CMSG_DATA(c), &pass_fd, sizeof pass_fd);
@@ -182,8 +188,9 @@ bool send_rec(int fd, const dbg_msg &m, int pass_fd = -1, bool nowait = false)
     do r = sendmsg(fd, &h, MSG_NOSIGNAL | (nowait ? MSG_DONTWAIT : 0)); while (r < 0 && errno == EINTR);
     return r == (ssize_t)sizeof m;
 }
-/* one record: 1, 0 at the end (the other side closed), -1 on an error; *fd: a descriptor that came with it */
-int recv_rec(int fd, dbg_msg *m, int *got_fd, int flags = 0)
+/* one record: 1, 0 at the end (the other side closed), -1 on an error; *fd: a descriptor that came with it; *from: the process
+ * that sent it, when it says so (DBGM_ORIGIN) */
+int recv_rec(int fd, dbg_msg *m, int *got_fd, int flags = 0, pid_t *from = nullptr)
 {
     *got_fd = -1;
     iovec v = { m, sizeof *m };
@@ -203,6 +210,10 @@ int recv_rec(int fd, dbg_msg *m, int *got_fd, int flags = 0)
     int saved_errno = (r < 0) ? errno : 0;
     bool ctrunc = (h.msg_flags & MSG_CTRUNC) != 0;
     for (cmsghdr *c = r >= 0 ? CMSG_FIRSTHDR(&h) : NULL; c; c = CMSG_NXTHDR(&h, c)) {
+        if (ucred u; from && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_CREDENTIALS && c->cmsg_len >= CMSG_LEN(sizeof u)) {
+            memcpy(&u, CMSG_DATA(c), sizeof u);
+            *from = u.pid;
+        }
         if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
         if (c->cmsg_len < CMSG_LEN(0)) continue;
         size_t n = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
@@ -946,6 +957,10 @@ DWORD tt_dbg_serve(int op, uint32_t arg, int fd, pid_t sender, uint32_t *out)
         bool created = op == HD_CREATED;
         /* only our creator hands us the port we wait for (it holds our debugger's other end) */
         if (created && (!tt_spawn_info || !(tt_spawn_info->flags & TT_SPAWN_DEBUG) || !tt_spawn_thread_caller_ok(sender))) { close(fd); return ERROR_ACCESS_DENIED; }
+        if (created && (arg & HD_CREATED_TELL)) {   /* first on the port, before our creator passes its other end on (child_ok_locked) */
+            dbg_msg m = {}; m.op = DBGM_ORIGIN; m.a[0] = tt_spawn_info->parent_pid;
+            if (!send_rec(fd, m)) { close(fd); return ERROR_ACCESS_DENIED; }
+        }
         return install_port(fd, created, created && (tt_spawn_info->flags & TT_SPAWN_DEBUG_ONLY_THIS), (arg & 1u) == 0);
     }
     case HD_QUERY:
@@ -960,10 +975,6 @@ DWORD tt_dbg_serve(int op, uint32_t arg, int fd, pid_t sender, uint32_t *out)
         pthread_mutex_unlock(&state_lock);
         return defer ? 0 : breakin();
     }
-    case HD_ORIGIN:   /* who created us for a debugger (DEBUG_PROCESS, inherited): its pid, 0: nobody (a NEWCHILD check) */
-        if (fd >= 0) close(fd);
-        *out = tt_spawn_info && (tt_spawn_info->flags & TT_SPAWN_DEBUG) ? tt_spawn_info->parent_pid : 0;
-        return 0;
     default:
         if (fd >= 0) close(fd);
         return ERROR_INVALID_PARAMETER;
@@ -1538,7 +1549,8 @@ target *add_target_locked(debug_object *d, DWORD pid, int fd, HANDLE hproc, bool
 }
 /* DBGM_NEWCHILD from debuggee t: process pid, its port in fd. Only a process t created to be debugged with it, and a
  * real port: never what the debuggee merely names (bug: any pid was taken, and the debugger then acted on an unrelated
- * process with its own rights; review 157 M2). */
+ * process with its own rights; review 157 M2). The process has said on its port who created it: it is not asked, that took as
+ * long as it liked, and the events of all others waited (DB-1). */
 #define MAX_TARGETS 256
 bool child_ok_locked(debug_object *d, target *t, DWORD pid, int fd)
 {
@@ -1547,14 +1559,19 @@ bool child_ok_locked(debug_object *d, target *t, DWORD pid, int fd)
     if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &v, &l) || v != AF_UNIX) return false;
     l = sizeof v;
     if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &v, &l) || v != SOCK_SEQPACKET) return false;
-    uint32_t creator = 0;
-    return !tt_hbroker_debug((pid_t)pid, HD_ORIGIN, 0, -1, &creator) && creator == t->pid;
+    const int on = 1, off = 0;
+    dbg_msg m; int no_fd; pid_t from = 0;
+    if (setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &on, sizeof on)) return false;
+    const int k = recv_rec(fd, &m, &no_fd, MSG_DONTWAIT, &from);
+    if (no_fd >= 0) close(no_fd);
+    /* (off again: later records bring descriptors, there is no room for both) */
+    return !setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &off, sizeof off) && k == 1 && m.op == DBGM_ORIGIN && (DWORD)from == pid && m.a[0] == t->pid;
 }
 HANDLE thread_handle(target *t, DWORD tid)
 {
     for (auto &p : t->threads) if (p.tid == tid) return p.h;
     DWORD saved = tt_get_last_error();
-    HANDLE h = tt_rthread_open(t->pid, tid);
+    HANDLE h = tt_rthread_open_listed(t->pid, tid);
     tt_set_last_error(saved);
     if (h) {
         tt_object *obj = nullptr;
@@ -2771,7 +2788,7 @@ static bool dbg_created_impl(DWORD pid, HANDLE hproc, DWORD flags, HANDLE explic
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv)) { if (own) tt_handle_close_if(own, proc_ref.get()); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
     uint32_t out;
-    DWORD err = tt_hbroker_debug((pid_t)pid, HD_CREATED, 0, sv[1], &out);
+    DWORD err = tt_hbroker_debug((pid_t)pid, HD_CREATED, attach ? 0u : (uint32_t)HD_CREATED_TELL, sv[1], &out);
     close(sv[1]);
     if (err) { close(sv[0]); if (own) tt_handle_close_if(own, proc_ref.get()); tt_set_last_error(err); return false; }
     if (attach) {

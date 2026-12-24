@@ -695,17 +695,18 @@ static void t_rounds(const struct rounds *r)
  * it again before the thread it woke, so that one waited for hundreds of measurements). A measurement asks the program's inline object,
  * which sleeps for 1 ms under the lock: every wait is long enough that the lock is kept for the waiting, on a PC of any speed. Then
  * whoever waits is behind the one that has the lock and the others that came before it: 4 turns, and 1 for a late wake */
-static volatile LONG g_turns;
+static volatile LONG g_turns, g_passed;   /* g_passed: the most turns of the others during one turn of any of the four */
 static HRESULT turn(int i)
 {
     DWRITE_TEXT_METRICS m; DWRITE_TEXT_RANGE r = { 0, 3 };
     HRESULT hr = IDWriteTextLayout_SetFontSize(g_lay, (FLOAT)(9 + i % 9), r);
     return hr ? hr : IDWriteTextLayout_GetMetrics(g_lay, &m);
 }
-static DWORD WINAPI turns_thread(void *p) { (void)p; for (int i = 1; !g_quit; i++) { turn(i); InterlockedIncrement(&g_turns); } return 0; }
+static void passed(LONG n) { for (LONG m = g_passed; n > m; m = g_passed) InterlockedCompareExchange(&g_passed, n, m); }
+static DWORD WINAPI turns_thread(void *p) { (void)p; for (int i = 1; !g_quit; i++) { LONG at = g_turns; turn(i); passed(InterlockedIncrement(&g_turns) - 1 - at); } return 0; }
 static void t_turns(void)
 {
-    HANDLE c[3]; enum { MINE = 20, WAITS = 2 };   /* the lock is taken twice in a turn */
+    HANDLE c[3]; enum { MINE = 20, WAITS = 2, ALL = 600 };   /* the lock is taken twice in a turn */
     LONG held = g_prog;
     dw_open();
     g_block = 0; g_quit = 0;
@@ -717,12 +718,18 @@ static void t_turns(void)
     while (g_turns < 3) Sleep(1);
     LONG at = g_turns;
     for (int i = 0; i < MINE; i++) CHECK(!turn(i), "turns: %d", i);
-    at = g_turns - at;
+    LONG all = g_turns;
+    at = all - at;
+    /* TERM-LOCKS-1c: every second unlock was free for all, and the thread woken for it went to the end of the queue: within a few
+     * hundred turns one of the four was passed over for all of them (golden: 640). 4 to 7 are usual now; the limit leaves room for late wakes */
+    g_passed = 0;
+    for (int i = MINE; g_turns - all < ALL; i++) { LONG a = g_turns; CHECK(!turn(i), "turns: %d", i); passed(g_turns - a); }
     g_quit = 1;
     CHECK(WaitForMultipleObjects(N(c), c, TRUE, 10000) == WAIT_OBJECT_0, "turns: a thread hangs");
     for (int k = 0; k < N(c); k++) CloseHandle(c[k]);
-    printf("turns: %ld of three threads during %d of a fourth, a turn alone takes %.1f ms\n", at, MINE, t0 / 4.0);
+    printf("turns: %ld of three threads during %d of a fourth, at most %ld during one, a turn alone takes %.1f ms\n", at, MINE, g_passed, t0 / 4.0);
     CHECK(at <= (N(c) + 2) * WAITS * MINE, "turns: %ld of the others for %d: the lock goes to who had it last", at, MINE);
+    CHECK(g_passed <= 40, "turns: one thread was passed over for %ld turns of the others", g_passed);
     IDWriteTextLayout_Release(g_lay);
 }
 
@@ -1008,12 +1015,12 @@ static void t_xaudio2(void)
     }
     TerminateProcess(GetCurrentProcess(), g_fail != 0);   /* (the engine is not taken down: not what is tested) */
 }
-static void all(void)
+static void all(int which)   /* 1: the users, 2: the rounds and the rest, 3: both */
 {
     HANDLE h[4]; struct job *at[4]; int n = 0, next = 0;
-    for (int i = 0; i < N(rounds); i++) job("rounds", rounds[i].name);
-    for (int i = 0; i < N(users); i++) { job("user", users[i].name); job("x", users[i].name)->exits = &users[i]; if (i < 6) job("waiter", users[i].name); }
-    job("turns", NULL); job("deep", NULL); job("inline", NULL); job("region", NULL); job("reenter", NULL); job("gdi", NULL); job("acm", NULL); job("xaudio2", NULL);
+    if (which & 2) for (int i = 0; i < N(rounds); i++) job("rounds", rounds[i].name);
+    if (which & 1) for (int i = 0; i < N(users); i++) { job("user", users[i].name); job("x", users[i].name)->exits = &users[i]; if (i < 6) job("waiter", users[i].name); }
+    if (which & 2) { job("turns", NULL); job("deep", NULL); job("inline", NULL); job("region", NULL); job("reenter", NULL); job("gdi", NULL); job("acm", NULL); job("xaudio2", NULL); }
     while (n || next < g_njobs) {
         while (n < N(h) && next < g_njobs) {
             struct job *j = &g_jobs[next++];
@@ -1035,6 +1042,7 @@ static void all(void)
 int main(int argc, char **argv)
 {
     const char *part = argc > 1 ? argv[1] : NULL, *only = argc > 2 ? argv[2] : NULL;
+    const int which = !part ? 3 : !strcmp(part, "all1") ? 1 : !strcmp(part, "all2") ? 2 : 0;   /* the whole test, or one of its two entries */
     setvbuf(stdout, NULL, _IONBF, 0);
     g_big = VirtualAlloc(NULL, BIG, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     CHECK(g_big, "memory");
@@ -1052,7 +1060,7 @@ int main(int argc, char **argv)
         return 0;
     }
     memset(g_big, 1, BIG);
-    if (!part) { all(); goto done; }
+    if (which) { all(which); goto done; }
     if (!strcmp(part, "waiter")) for (int i = 0; i < 6; i++) if (!only || !strcmp(only, users[i].name)) t_waiter(&users[i]);
     if (!strcmp(part, "rounds")) for (int i = 0; i < N(rounds); i++) if (!only || !strcmp(only, rounds[i].name)) t_rounds(&rounds[i]);
     if (!strcmp(part, "turns")) t_turns();
@@ -1082,6 +1090,6 @@ int main(int argc, char **argv)
     }
 done:
     if (g_fail) { printf("TEST_TERM_LOCKS_1440 FAILED (%d): %s: %s\n", g_fail, part ? part : "all", g_why); return 1; }
-    if (!part) printf("TEST_TERM_LOCKS_1440 OK\n");   /* (a child's word is not the whole test's) */
+    if (which) printf("TEST_TERM_LOCKS_1440 OK\n");   /* (a child's word is not the whole test's) */
     return 0;
 }

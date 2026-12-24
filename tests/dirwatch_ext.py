@@ -5,8 +5,11 @@
 import os, random, shutil, signal, subprocess, sys, tempfile, time
 if subprocess.call(['sh', '-c', '. "$1"', __file__, os.path.dirname(os.path.abspath(__file__)) + '/in_sandbox.sh']): sys.exit(2)
 
+# dirwatch_ext.py TITANIA EXE moved: the changes of DW-2 instead (what the watcher does not lose, and how long others wait)
+PART = sys.argv[3:]
+class Done(Exception): pass
 top = tempfile.mkdtemp(prefix="ttdwext")
-W, OUT, REQ = top + "/w", top + "/out", top + "/request"
+W, OUT, REQ = top + ("/p/w" if PART else "/w"), top + "/out", top + "/request"
 fails = 0
 
 def check(what, ok, got=""):
@@ -58,8 +61,10 @@ def created_in(what, files):          # each new file must be reported, under th
     check(what, got == ["1 " + f.replace("/", "\\") for f in files], got)
 
 # as many files as make a quadratic backlog obvious
-N, ROUNDS = 8000, 2
-for d in ("w/d0", "w/d1", "w/sub/deep", "w/known/deep", "w/back/deep", "out"): os.makedirs(top + "/" + d)
+N, ROUNDS = 8000, 0 if PART else 2
+for d in ("d0", "d1", "sub/deep", "known/deep", "back/deep"): os.makedirs(W + "/" + d)
+os.makedirs(OUT)
+if PART: os.makedirs(W + "/shut/in"); os.chmod(W + "/shut", 0)
 for r in range(ROUNDS):
     for i in range(N):
         touch(W + "/d0/one%d.%d" % (r, i))
@@ -71,6 +76,46 @@ signal.alarm(30)
 p = subprocess.Popen([sys.argv[1], sys.argv[2], "print", win(W), win(REQ)], stdout=subprocess.PIPE)
 try:
     until("ready")
+
+    def dw2():
+        # A folder that nobody may read gets no watch. Bug: also not when its permissions changed, all in it stayed unseen.
+        check("a folder that cannot be read", not os.access(W + "/shut", os.R_OK))
+        with Stopped(): os.makedirs(W + "/late/in"); touch(W + "/late/f"); os.chmod(W + "/late", 0)
+        got = sync() + sync()
+        check("a new folder that cannot be read", got == ["1 late"], got)
+        os.chmod(W + "/late", 0o700); os.chmod(W + "/shut", 0o700)
+        got = sync() + sync() + sync()
+        check("what is in the new one, readable now", sorted(got) == ["1 late\\f", "1 late\\in"], got)
+        created_in("in folders that can be read now", ["shut/x", "shut/in/y", "late/x", "late/in/y"])
+
+        # Many files in a few new folders: a CreateDirectoryW, and any other call that waits for the watcher, ends long before all are
+        # listed. Bug: who came first listed them all, and the others waited for that.
+        with Stopped():
+            for i in range(60):
+                os.mkdir(W + "/h%d" % i)
+                for j in range(4000): touch(W + "/h%d/%d" % (i, j))
+            touch(REQ)
+        t = time.monotonic()
+        while line() != "mkdir": pass
+        answer = time.monotonic() - t
+        sync(); sync()
+        total = time.monotonic() - t
+        print("CreateDirectoryW while 240000 new files are listed: %.4f s of %.4f s" % (answer, total))
+        check("CreateDirectoryW while new files are listed", answer < total / 3, (answer, total))
+        created_in("in one of these folders", ["h59/x"])
+
+        # The folder above the watched one gets another name. Bug: folders made after that were looked for under the old one.
+        os.rename(top + "/p", top + "/q")
+        os.makedirs(top + "/q/w/n/in"); touch(top + "/q/w/n/f")
+        globals()["W"] = top + "/q/w"
+        got = sync() + sync() + sync()
+        check("new folders below a parent with a new name", sorted(got) == ["1 n", "1 n\\f", "1 n\\in"], got)
+        created_in("in these", ["n/x", "n/in/y"])
+    if PART:
+        dw2()
+        touch(W + "/quit"); until("1 quit")
+        check("exit status", p.wait() == 0, p.returncode)
+        raise Done
 
     # What is made in a new directory at once is reported too, and once. Bug: only what came after the watch was.
     def fill(names):
@@ -409,6 +454,7 @@ try:
     else:
         r = subprocess.run(sandbox + ["--chdir", os.getcwd(), sys.argv[1], sys.argv[2], "root"], stdout=subprocess.PIPE)
         check("a file replaced below Z:\\", r.returncode == 0 and r.stdout.strip() == b"2 t\\b.txt", (r.returncode, r.stdout))
+except Done: pass
 except (TimeoutError, EOFError) as e:
     check("no answer:", False, e)
 finally:
