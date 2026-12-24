@@ -10865,5 +10865,5 @@ src/debugapi.cpp              ^test_breakpoints_1440 dr\b
 src/seh.cpp                   ^test_breakpoints_1440\b
 src/seh32.cpp                 ^test_breakpoints_1440\b
 src/seh_diag.h                ^test_breakpoints_1440\b
-src/kernel32_vm.cpp           ^test_breakpoints_1440 (callback|apc|rpc)\b
+src/kernel32_vm.cpp           ^test_breakpoints_1440 (callback|apc|rpc|room|noreset)\b
 tests/test_breakpoints_1440.c ^test_breakpoints_1440\b

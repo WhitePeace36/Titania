@@ -1169,7 +1169,9 @@ static bool __attribute__((noinline, cold)) handler_no_code(uintptr_t pc, greg_t
     size_t frame = 0;
     void *handler = nullptr;
     if (!(pc <= tt_max_app_address() && on_this_stack((uintptr_t)n) && (uintptr_t)n > esp && n->r.Handler == nested_handler && n->r.Next == n->frame &&
-           tt_peek_word((const size_t *)esp + 2, &frame) && frame == (uintptr_t)n->frame && tt_peek_ptr(&n->frame->Handler, &handler) && (uintptr_t)handler == pc)) return false;
+           tt_peek_word((const size_t *)esp + 2, &frame) && frame == (uintptr_t)n->frame && tt_peek_ptr(&n->frame->Handler, &handler) && (uintptr_t)handler == pc)
+        /* (in an image: closed for now perhaps, a vectored handler opens it) */
+        || tt::with_module_by_addr_signal((void *)pc, [](tt_module *m) { return m != nullptr; })) return false;
     g[REG_EIP] = *(const greg_t *)esp; g[REG_ESP] += 4; g[REG_EAX] = (greg_t)HANDLER_IS_NO_CODE;
     return true;
 }
@@ -1318,7 +1320,7 @@ static void __attribute__((noreturn, noinline)) raise_exception32(DWORD code, DW
     for (DWORD i = 0; i < rec.NumberParameters; i++) rec.ExceptionInformation[i] = args[i];
     dispatch_exception(&rec, ctx);
 }
-extern "C" void __attribute__((noreturn)) tt_raise_exception_impl32(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx) { tt_tls_pointer_check(); raise_exception32(code, flags, nargs, args, ctx); }
+extern "C" void __attribute__((noreturn)) tt_raise_exception_impl32(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx) { tt_step_raise(); tt_tls_pointer_check(); raise_exception32(code, flags, nargs, args, ctx); }
 extern "C" uintptr_t tt_real_return(uintptr_t ret, uintptr_t slot);   /* kernel32_vm.cpp */
 static void __attribute__((noreturn, noinline)) rtl_raise32(EXCEPTION_RECORD *rec, CONTEXT *ctx)
 {
@@ -1534,6 +1536,7 @@ extern "C" void __attribute__((noreturn)) tt_dispatch_signal(EXCEPTION_RECORD *r
  * apply STATUS_BREAKPOINT Eip fixup, and enter KiUserExceptionDispatcher with a Windows fault_frame. */
 static void __attribute__((noreturn)) raise_via_kued32(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const uint8_t *ymmh)
 {
+    tt_step_raise();
     if (tt_dbg_on) {
         struct { int count, blocked; } region = { tt_nosuspend, tt_ns_blocked };
         tt_nosuspend = tt_ns_blocked = 0;
@@ -1650,7 +1653,7 @@ static bool program_code(uintptr_t ip) { return ip && !in_host_code(ip) && (tt::
 /* A fault of the program's code in the room below its stack (seh.cpp). 0: another one, 1: go on, 2: the end of the room, STATUS_STACK_OVERFLOW */
 static int __attribute__((noinline, cold)) program_in_room(const siginfo_t *si, const greg_t *g, uintptr_t pc)
 {
-    if (si->si_code != SEGV_ACCERR || !((pc >= (uintptr_t)tt__chkstk && pc < (uintptr_t)tt__chkstk_u3) || program_code(pc))) return 0;
+    if (!((pc >= (uintptr_t)tt__chkstk && pc < (uintptr_t)tt__chkstk_u3) || program_code(pc))) return 0;
     const int host = tt_vm_stack_host(tt_current(), si->si_addr, (uintptr_t)g[REG_ESP]);
     if (host != 3) return host != 0;
     tt_vm_stack_room_told(tt_current());
@@ -2105,7 +2108,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
     bool chkstk_fault = false;
     if (!vm && sig == SIGSEGV && pe_thread) {
         if ((g[REG_ERR] & 0x10) && pc == (uintptr_t)si->si_addr && handler_no_code(pc, g)) return;
-        if (tt_vm_in_stack_room(tt_current(), (uintptr_t)g[REG_ESP]) && (vm = program_in_room(si, g, pc)) == 1) return;
+        if (si->si_code == SEGV_ACCERR && !(g[REG_ERR] & 0x10) && tt_vm_in_stack_room(tt_current(), (uintptr_t)g[REG_ESP]) && (vm = program_in_room(si, g, pc)) == 1) return;
     }
     if ((sig == SIGSEGV || sig == SIGBUS) && pe_thread
         && pc >= (uintptr_t)tt__chkstk && pc < (uintptr_t)tt__chkstk_u3) {
@@ -2242,7 +2245,10 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
     if (vm == 0 && sig == SIGSEGV && si->si_code == SEGV_ACCERR && tt_vm_fiber_guard_open(tt_current(), fault_addr, (g[REG_ERR] & 2) != 0, (uintptr_t)g[REG_ESP])) {
         vm = 2; overflow_return = true;
     }
-    if (vm == 2 && !overflow_return) tt_stack_zone_open(tt_current());   /* the program's own touch: the zone is the handlers' room */
+    if (__builtin_expect(vm == 2 || stack_end, 0)) {
+        if (vm == 2 && !overflow_return) tt_stack_zone_open(tt_current());   /* the program's own touch: the zone is the handlers' room */
+        tt_stack_told = *(uintptr_t *)(tt_current()->teb + TEB_DeallocationStack);
+    }
     /* debugging: a call through a NULL (or small) pointer goes to the program here even when the runtime made it
      * (in_host_code(0) is false); the caller is at [esp] and names who did */
     size_t ret;

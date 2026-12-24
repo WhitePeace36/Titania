@@ -3350,7 +3350,7 @@ static __attribute__((noinline)) WINAPI void raise_exception(DWORD code, DWORD f
     if (args) { rec.NumberParameters = nargs; memcpy(rec.ExceptionInformation, args, nargs * sizeof(ULONG_PTR)); }
     dispatch_exception(&rec, ctx, false, false, resume);
 }
-extern "C" WINAPI void tt_raise_exception_impl(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx) { tt_tls_pointer_check(); raise_exception(code, flags, nargs, args, ctx); }
+extern "C" WINAPI void tt_raise_exception_impl(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx) { tt_step_raise(); tt_tls_pointer_check(); raise_exception(code, flags, nargs, args, ctx); }
 
 /* Retriable variant for builtin functions that raise Win32 faults from a PE caller's context:
  * returns if a handler returns EXCEPTION_CONTINUE_EXECUTION without redirecting Rip/Rsp so the
@@ -3358,6 +3358,7 @@ extern "C" WINAPI void tt_raise_exception_impl(DWORD code, DWORD flags, DWORD na
  * fault_pc overrides the default kernelbase return stub (e.g. tt_ntdll_fault_pc for ntdll!MD5*). */
 extern "C" WINAPI void tt_raise_exception_retriable(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx, uintptr_t fault_pc)
 {
+    tt_step_raise();
     capture_debug_context(ctx);
     uintptr_t pc = fault_pc ? fault_pc : __atomic_load_n(&tt_raise_return_pc, __ATOMIC_ACQUIRE);
     if (pc) { ctx->Rip = pc; ctx->Rsp -= 8; }
@@ -3384,7 +3385,7 @@ static __attribute__((noinline)) WINAPI void rtl_raise(EXCEPTION_RECORD *rec, CO
     tt_xstate_raise(ctx, ymmh);
     dispatch_exception(rec, ctx, false, false, resume);
 }
-extern "C" WINAPI void tt_rtl_raise_impl(EXCEPTION_RECORD *rec, CONTEXT *ctx) { tt_tls_pointer_check(); rtl_raise(rec, ctx); }
+extern "C" WINAPI void tt_rtl_raise_impl(EXCEPTION_RECORD *rec, CONTEXT *ctx) { tt_step_raise(); tt_tls_pointer_check(); rtl_raise(rec, ctx); }
 
 /* ------------------------------------------------------------------ phase 2 */
 
@@ -3652,6 +3653,7 @@ extern "C" void tt_dispatch_signal(EXCEPTION_RECORD *rec, CONTEXT *ctx) { dispat
  * Windows x64 entry layout (%rsp = &ff.ctx, %r12 = ctx.R12). */
 static void __attribute__((noreturn)) raise_via_kued(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const uint8_t *ymmh)
 {
+    tt_step_raise();
     if (tt_dbg_on) {
         nosuspend_region region = { tt_nosuspend, tt_ns_blocked };
         tt_nosuspend = tt_ns_blocked = 0;
@@ -4784,7 +4786,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
     bool chkstk_fault = false;
     /* The program's code in the room below its stack, called back by a call that had used the stack up: it goes on there as the
      * runtime's code does, to the last part of the room. There it has its overflow (bug: an access violation, the process ended) */
-    if (!vm && pe_thread && sig == SIGSEGV && si->si_code == SEGV_ACCERR && tt_vm_in_stack_room(tt_current(), (uintptr_t)uc->uc_mcontext.gregs[REG_RSP])
+    if (!vm && pe_thread && sig == SIGSEGV && si->si_code == SEGV_ACCERR && !(uc->uc_mcontext.gregs[REG_ERR] & 0x10) && tt_vm_in_stack_room(tt_current(), (uintptr_t)uc->uc_mcontext.gregs[REG_RSP])
         && ((pc >= (DWORD64)(uintptr_t)tt___chkstk && pc < (DWORD64)(uintptr_t)tt___chkstk_end) || program_code_addr(pc))) {
         const int host = tt_vm_stack_host(tt_current(), si->si_addr, (uintptr_t)uc->uc_mcontext.gregs[REG_RSP]);
         if (host == 3) { vm = 2; tt_vm_stack_room_told(tt_current()); }
@@ -5023,7 +5025,10 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
     if (vm == 0 && sig == SIGSEGV && si->si_code == SEGV_ACCERR && tt_vm_fiber_guard_open(tt_current(), fault_addr, (uc->uc_mcontext.gregs[REG_ERR] & 2) != 0, (uintptr_t)uc->uc_mcontext.gregs[REG_RSP])) {
         vm = 2; overflow_return = true;
     }
-    if (vm == 2 && !overflow_return) tt_stack_zone_open(tt_current());   /* the program's own touch: the zone is the handlers' room */
+    if (__builtin_expect(vm == 2 || stack_end, 0)) {
+        if (vm == 2 && !overflow_return) tt_stack_zone_open(tt_current());   /* the program's own touch: the zone is the handlers' room */
+        tt_stack_told = *(uintptr_t *)(tt_current()->teb + TEB_DeallocationStack);
+    }
     DWORD64 rsp = uc->uc_mcontext.gregs[REG_RSP];
     /* Windows x64 ABI has zero red zone; KiUserExceptionDispatcher requires 16-byte alignment */
     /* host code has a red zone (SysV), and its fault's frame has the caller's context above it */

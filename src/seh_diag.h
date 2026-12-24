@@ -512,7 +512,10 @@ static inline bool tt_trap_single_step(int si_code, long trapno)
     return si_code == 2 /* TRAP_TRACE */ || si_code == 4 /* TRAP_HWBKPT */ || si_code == 6 /* TRAP_PERF */
         || (si_code == 1 /* TRAP_BRKPT */ && trapno == 1);
 }
-/* sp: the thread's code runs in the room below its stack (kernel32_vm.cpp: tt_vm_stack_alloc), or in the page above, the end of what the program is told */
+/* the stack (its lowest address) whose end the program was told of, until _resetstkoflw */
+inline __thread uintptr_t tt_stack_told;
+/* sp: the thread's code runs in the room below its stack (kernel32_vm.cpp: tt_vm_stack_alloc), or in the page above, the end of what the
+ * program is told; a call opened that room, and the program does not have its STATUS_STACK_OVERFLOW yet */
 bool tt_vm_in_stack_room_at(uintptr_t lo, uintptr_t sp);
 static inline bool tt_vm_in_stack_room(const tt_thread *t, uintptr_t sp)
 {
@@ -521,11 +524,22 @@ static inline bool tt_vm_in_stack_room(const tt_thread *t, uintptr_t sp)
 }
 /* The trap flag in the runtime's own code: it stays, so that the step is reported when the program's code is there again, behind the
  * call or in a callback (bug: it went off, and a program that traces itself saw nothing behind its first call of an API; Windows
- * reports the steps inside its DLLs, too). shortcut: at most 2^17 instructions, a tenth of a second; a longer call ends the trace.
+ * reports the steps inside its DLLs, too). shortcut: at most 2^17 instructions, 0.7 s (measured, x64); a longer call ends the trace.
  * Not into a system call that blocks SIGTRAP: with that blocked, the next step ends the process. room: the trace is the runtime's
  * own, the program has nearly used up the room below its stack and shall get its STATUS_STACK_OVERFLOW there */
 struct tt_host_trace_t { unsigned steps; bool room; };
 inline __thread tt_host_trace_t tt_host_trace;
+/* The handlers of a raised exception start without the trap flag, as those of a fault do; the CONTEXT keeps it */
+static inline void tt_step_raise(void)
+{
+    if (__builtin_expect(tt_host_trace.steps == 0 || tt_host_trace.room, 1)) return;
+    tt_host_trace.steps = 0;
+#ifdef __x86_64__
+    __builtin_ia32_writeeflags_u64(__builtin_ia32_readeflags_u64() & ~0x100ull);
+#else
+    __builtin_ia32_writeeflags_u32(__builtin_ia32_readeflags_u32() & ~0x100u);
+#endif
+}
 static inline bool tt_step_host(uintptr_t pc, const greg_t *g)
 {
     uint16_t insn = 0;
