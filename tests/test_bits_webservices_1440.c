@@ -248,12 +248,17 @@ static DWORD WINAPI bits_http_client(void *arg)
             g_up_reply_hits++;
             LeaveCriticalSection(&g_up_cs);
             bits_send_resp(c, "200 OK", "", g_up_reply_body, (int)strlen(g_up_reply_body), (int)strlen(g_up_reply_body));
+        } else if (!strncmp(req, "GET /reply_trunc ", 17)) {
+            bits_send_resp(c, "200 OK", "", "partial", 1000, 7);
         } else if (!strncmp(req, "BITS_POST ", 10)) {
             char ptype[64] = "", sid[64] = "", cr[128] = "";
             get_http_header(req, "BITS-Packet-Type", ptype, sizeof(ptype));
             get_http_header(req, "BITS-Session-Id", sid, sizeof(sid));
             BOOL inline_reply = strstr(req, "BITS_POST /upload_inline ") != NULL;
             BOOL url_reply = strstr(req, "BITS_POST /upload_reply ") != NULL;
+            BOOL trunc_reply = strstr(req, "BITS_POST /upload_trunc_reply ") != NULL;
+            BOOL stall_frag = strstr(req, "BITS_POST /upload_stall ") != NULL;
+            BOOL bad_sid = strstr(req, "BITS_POST /upload_badsid ") != NULL;
             EnterCriticalSection(&g_up_cs);
             if (!_stricmp(ptype, "Create-Session")) {
                 g_up_create_hits++;
@@ -261,9 +266,14 @@ static DWORD WINAPI bits_http_client(void *arg)
                 g_up_total = 0;
                 snprintf(g_up_session, sizeof(g_up_session), "sess-%d", g_up_create_hits);
                 char h[256];
-                snprintf(h, sizeof(h),
-                         "BITS-Packet-Type: Ack\r\nBITS-Protocol: {7df0354d-249b-430f-820d-3d2a9bef4931}\r\nBITS-Session-Id: %s\r\n",
-                         g_up_session);
+                if (bad_sid) {
+                    snprintf(h, sizeof(h),
+                             "BITS-Packet-Type: Ack\r\nBITS-Protocol: {7df0354d-249b-430f-820d-3d2a9bef4931}\r\nBITS-Session-Id: bad\x01id\r\n");
+                } else {
+                    snprintf(h, sizeof(h),
+                             "BITS-Packet-Type: Ack\r\nBITS-Protocol: {7df0354d-249b-430f-820d-3d2a9bef4931}\r\nBITS-Session-Id: %s\r\n",
+                             g_up_session);
+                }
                 LeaveCriticalSection(&g_up_cs);
                 bits_send_resp(c, "200 OK", h, "", 0, 0);
             } else if (!_stricmp(ptype, "Fragment")) {
@@ -277,7 +287,7 @@ static DWORD WINAPI bits_http_client(void *arg)
                     g_up_total = (int)total;
                     if (last + 1 > g_up_received) g_up_received = (int)(last + 1);
                     char h[256];
-                    snprintf(h, sizeof(h), "BITS-Packet-Type: Ack\r\nBITS-Received-Content-Range: %d\r\n", g_up_received);
+                    snprintf(h, sizeof(h), "BITS-Packet-Type: Ack\r\nBITS-Received-Content-Range: %d\r\n", stall_frag ? 0 : g_up_received);
                     LeaveCriticalSection(&g_up_cs);
                     bits_send_resp(c, "200 OK", h, "", 0, 0);
                 } else {
@@ -287,7 +297,9 @@ static DWORD WINAPI bits_http_client(void *arg)
             } else if (!_stricmp(ptype, "Close-Session")) {
                 g_up_close_hits++;
                 LeaveCriticalSection(&g_up_cs);
-                if (url_reply) {
+                if (trunc_reply) {
+                    bits_send_resp(c, "200 OK", "BITS-Packet-Type: Ack\r\nBITS-Reply-URL: /reply_trunc\r\n", "", 0, 0);
+                } else if (url_reply) {
                     bits_send_resp(c, "200 OK", "BITS-Packet-Type: Ack\r\nBITS-Reply-URL: /reply\r\n", "", 0, 0);
                 } else if (inline_reply) {
                     bits_send_resp(c, "200 OK", "BITS-Packet-Type: Ack\r\n", g_up_reply_body, (int)strlen(g_up_reply_body), (int)strlen(g_up_reply_body));
@@ -525,6 +537,58 @@ static void test_bits_2_uploads(IBackgroundCopyManager *mgr, USHORT port, const 
         IBackgroundCopyJob_Release(job);
     }
 
+    /* R6: Truncated upload reply must NOT leak hidden BIT*.tmp */
+    {
+        WCHAR r6_dir[MAX_PATH], r6_dst[MAX_PATH], r6_pat[MAX_PATH];
+        swprintf(r6_dir, MAX_PATH, L"%ls\\r6", dir);
+        CreateDirectoryW(r6_dir, NULL);
+        swprintf(r6_dst, MAX_PATH, L"%ls\\rep.bin", r6_dir);
+        swprintf(url, 128, L"http://127.0.0.1:%u/upload_trunc_reply", port);
+        job = NULL;
+        CHECK(IBackgroundCopyManager_CreateJob(mgr, L"bits-r6", BG_JOB_TYPE_UPLOAD_REPLY, &id, &job) == S_OK && job, "R6 CreateJob");
+        if (job) {
+            IBackgroundCopyJob2 *job2 = NULL;
+            if (IBackgroundCopyJob_QueryInterface(job, &IID_IBackgroundCopyJob2, (void **)&job2) == S_OK && job2) {
+                IBackgroundCopyJob2_SetReplyFileName(job2, r6_dst);
+                IBackgroundCopyJob2_Release(job2);
+            }
+            IBackgroundCopyJob_SetMinimumRetryDelay(job, 600);
+            IBackgroundCopyJob_AddFile(job, url, src);
+            IBackgroundCopyJob_Resume(job);
+            BG_JOB_STATE st = wait_job_state(job, BG_JOB_STATE_TRANSIENT_ERROR, BG_JOB_STATE_ERROR, 2500);
+            CHECK(st == BG_JOB_STATE_TRANSIENT_ERROR || st == BG_JOB_STATE_ERROR, "R6 state=%d", st);
+            IBackgroundCopyJob_Cancel(job);
+            IBackgroundCopyJob_Release(job);
+        }
+        swprintf(r6_pat, MAX_PATH, L"%ls\\BIT*.tmp", r6_dir);
+        WIN32_FIND_DATAW fd;
+        HANDLE hf = FindFirstFileW(r6_pat, &fd);
+        CHECK(hf == INVALID_HANDLE_VALUE, "R6 truncated upload reply leaked BIT*.tmp");
+        if (hf != INVALID_HANDLE_VALUE) { FindClose(hf); }
+        RemoveDirectoryW(r6_dir);
+    }
+
+    /* R7: Non-advancing BITS-Received-Content-Range & control char in BITS-Session-Id fail cleanly */
+    {
+        WCHAR small_src[MAX_PATH];
+        swprintf(small_src, MAX_PATH, L"%ls\\small_up.bin", dir);
+        write_whole_file(small_src, "hello-r7-upload", 15);
+        for (int k = 0; k < 2; k++) {
+            swprintf(url, 128, L"http://127.0.0.1:%u/%hs", port, k ? "upload_badsid" : "upload_stall");
+            job = NULL;
+            CHECK(IBackgroundCopyManager_CreateJob(mgr, L"bits-r7", BG_JOB_TYPE_UPLOAD, &id, &job) == S_OK && job, "R7 CreateJob %d", k);
+            if (job) {
+                IBackgroundCopyJob_AddFile(job, url, small_src);
+                IBackgroundCopyJob_Resume(job);
+                BG_JOB_STATE st = wait_job_state(job, BG_JOB_STATE_ERROR, BG_JOB_STATE_TRANSFERRED, 2500);
+                CHECK(st == BG_JOB_STATE_ERROR, "R7 case=%d state=%d (want ERROR)", k, st);
+                IBackgroundCopyJob_Cancel(job);
+                IBackgroundCopyJob_Release(job);
+            }
+        }
+        DeleteFileW(small_src);
+    }
+
     free(up_data);
     DeleteFileW(src);
 }
@@ -695,6 +759,108 @@ static void test_bits_1_persistence(IBackgroundCopyManager *mgr, USHORT port, co
     CHECK(hf == INVALID_HANDLE_VALUE, "BITS-1C BIT*.tmp must be deleted on Cancel after creator exit");
     if (hf != INVALID_HANDLE_VALUE) FindClose(hf);
     RemoveDirectoryW(sub_dir);
+
+    /* R8: Crafted v2 .job file with owner_pid=0xFFFFFFFFu (must NOT call kill(-1,0)) and invalid priority=99 */
+    {
+        char pfx[MAX_PATH] = "";
+        if (GetEnvironmentVariableA("TITANIA_PREFIX", pfx, sizeof(pfx)) == 0)
+            strcpy(pfx, "/tmp/pfx");
+        {
+            /* Create a real suspended job to obtain a valid v2 .job template */
+            GUID tmpl_id = {0};
+            IBackgroundCopyJob *tjob = NULL;
+            WCHAR turl[128], tdst[MAX_PATH];
+            swprintf(turl, 128, L"http://127.0.0.1:%u/persist", port);
+            swprintf(tdst, MAX_PATH, L"%ls\\r8_adopt.bin", dir);
+            DeleteFileW(tdst);
+            if (IBackgroundCopyManager_CreateJob(mgr, L"bits-r8-tmpl", BG_JOB_TYPE_DOWNLOAD, &tmpl_id, &tjob) == S_OK && tjob) {
+                IBackgroundCopyJob_AddFile(tjob, turl, tdst);
+                char tpath[512];
+                snprintf(tpath, sizeof(tpath), "Z:%s\\.titania_bits\\%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x.job",
+                         pfx, (unsigned long)tmpl_id.Data1, tmpl_id.Data2, tmpl_id.Data3,
+                         tmpl_id.Data4[0], tmpl_id.Data4[1], tmpl_id.Data4[2], tmpl_id.Data4[3],
+                         tmpl_id.Data4[4], tmpl_id.Data4[5], tmpl_id.Data4[6], tmpl_id.Data4[7]);
+                BYTE jbuf[8192];
+                int jlen = 0;
+                FILE *jf = fopen(tpath, "rb");
+                if (jf) { jlen = (int)fread(jbuf, 1, sizeof(jbuf), jf); fclose(jf); }
+                IBackgroundCopyJob_Cancel(tjob);
+                IBackgroundCopyJob_Release(tjob);
+
+                CHECK(jlen > 32 && memcmp(jbuf, "TTBJ", 4) == 0, "R8 read template .job len=%d", jlen);
+                if (jlen > 32 && memcmp(jbuf, "TTBJ", 4) == 0) {
+                    uint32_t bid_len = 0;
+                    memcpy(&bid_len, jbuf + 16, 4);
+                    int off_state = 20 + (int)bid_len + 4;
+                    int off_prio = 20 + (int)bid_len + 8;
+                    if (off_prio + 4 <= jlen) {
+                        /* IEEE CRC32 helper inline */
+                        uint32_t crc_tab[256];
+                        for (uint32_t i = 0; i < 256; i++) {
+                            uint32_t c = i;
+                            for (int b = 0; b < 8; b++) c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+                            crc_tab[i] = c;
+                        }
+                        /* 8A: owner_pid=0xFFFFFFFFu + state=QUEUED -> treated as dead and adopted! */
+                        BYTE b1[8192];
+                        memcpy(b1, jbuf, (size_t)jlen);
+                        uint32_t neg_pid = 0xFFFFFFFFu, st_q = BG_JOB_STATE_QUEUED;
+                        memcpy(b1 + 12, &neg_pid, 4);
+                        memcpy(b1 + off_state, &st_q, 4);
+                        uint32_t crc = 0xFFFFFFFFu;
+                        for (int i = 12; i < jlen; i++) crc = crc_tab[(crc ^ b1[i]) & 0xFF] ^ (crc >> 8);
+                        crc ^= 0xFFFFFFFFu;
+                        memcpy(b1 + 8, &crc, 4);
+
+                        GUID id_neg = tmpl_id;
+                        id_neg.Data1 ^= 0x5A5A1234u;
+                        char p1[512];
+                        snprintf(p1, sizeof(p1), "Z:%s\\.titania_bits\\%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x.job",
+                                 pfx, (unsigned long)id_neg.Data1, id_neg.Data2, id_neg.Data3,
+                                 id_neg.Data4[0], id_neg.Data4[1], id_neg.Data4[2], id_neg.Data4[3],
+                                 id_neg.Data4[4], id_neg.Data4[5], id_neg.Data4[6], id_neg.Data4[7]);
+                        jf = fopen(p1, "wb");
+                        if (jf) { fwrite(b1, 1, (size_t)jlen, jf); fclose(jf); }
+                        IBackgroundCopyJob *jneg = NULL;
+                        CHECK(IBackgroundCopyManager_GetJob(mgr, &id_neg, &jneg) == S_OK && jneg, "R8A GetJob neg_pid");
+                        if (jneg) {
+                            BG_JOB_STATE st = wait_job_state(jneg, BG_JOB_STATE_TRANSFERRED, BG_JOB_STATE_ERROR, 2500);
+                            CHECK(st == BG_JOB_STATE_TRANSFERRED, "R8A owner_pid=0xFFFFFFFF must be adopted (state=%d)", st);
+                            IBackgroundCopyJob_Cancel(jneg);
+                            IBackgroundCopyJob_Release(jneg);
+                        }
+                        DeleteFileA(p1);
+                        DeleteFileW(tdst);
+
+                        /* 8B: invalid priority=99 -> rejected by bits_read_job_file (BG_E_NOT_FOUND) */
+                        BYTE b2[8192];
+                        memcpy(b2, jbuf, (size_t)jlen);
+                        uint32_t bad_prio = 99u;
+                        memcpy(b2 + off_prio, &bad_prio, 4);
+                        crc = 0xFFFFFFFFu;
+                        for (int i = 12; i < jlen; i++) crc = crc_tab[(crc ^ b2[i]) & 0xFF] ^ (crc >> 8);
+                        crc ^= 0xFFFFFFFFu;
+                        memcpy(b2 + 8, &crc, 4);
+
+                        GUID id_bp = tmpl_id;
+                        id_bp.Data1 ^= 0x5A5A5678u;
+                        char p2[512];
+                        snprintf(p2, sizeof(p2), "Z:%s\\.titania_bits\\%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x.job",
+                                 pfx, (unsigned long)id_bp.Data1, id_bp.Data2, id_bp.Data3,
+                                 id_bp.Data4[0], id_bp.Data4[1], id_bp.Data4[2], id_bp.Data4[3],
+                                 id_bp.Data4[4], id_bp.Data4[5], id_bp.Data4[6], id_bp.Data4[7]);
+                        jf = fopen(p2, "wb");
+                        if (jf) { fwrite(b2, 1, (size_t)jlen, jf); fclose(jf); }
+                        IBackgroundCopyJob *jbp = NULL;
+                        HRESULT hr_bp = IBackgroundCopyManager_GetJob(mgr, &id_bp, &jbp);
+                        CHECK(hr_bp == BG_E_NOT_FOUND && !jbp, "R8B invalid priority=99 must be rejected hr=%#lx", (unsigned long)hr_bp);
+                        if (jbp) { IBackgroundCopyJob_Cancel(jbp); IBackgroundCopyJob_Release(jbp); }
+                        DeleteFileA(p2);
+                    }
+                }
+            }
+        }
+    }
 }
 
 static void run_bits_tests(void)
@@ -960,6 +1126,13 @@ static void test_ws_35_oneway_202(void)
         hr = WsCall(px, &op_add, args2, heap, NULL, 0, NULL, NULL);
         CHECK(hr == S_OK && sum == 99, "WS-35 next WsCall after %s hr=%#lx sum=%d", variant ? "204" : "202", (unsigned long)hr, sum);
 
+        if (variant == 0) {
+            /* #9a: WsCall with both inputMessageDescription and outputMessageDescription NULL must NOT drain HTTP */
+            static const WS_OPERATION_DESCRIPTION op_noop = { 1, NULL, NULL, 0, 0, 0, NULL, NULL, WS_NON_RPC_LITERAL_OPERATION };
+            hr = WsCall(px, &op_noop, NULL, heap, NULL, 0, NULL, NULL);
+            CHECK(hr == S_OK, "WS-35 #9a null in/out WsCall hr=%#lx (want S_OK)", (unsigned long)hr);
+        }
+
         WsCloseServiceProxy(px, NULL, NULL);
         WsFreeServiceProxy(px);
         WsFreeHeap(heap);
@@ -1182,6 +1355,56 @@ static void test_w19_2_service_host_dispatch(void)
         h_close(host, NULL, NULL);
         h_free(host);
     }
+
+    /* R4: OOB output field offset (off < size, off+fieldSz > size) & bogus operationCount must fault cleanly without OOB/hang */
+    {
+        static WS_FIELD_DESCRIPTION f_oob_sum = { WS_ELEMENT_FIELD_MAPPING, &loc_sum, &ns_op, WS_INT32_TYPE, NULL, sizeof(ADD_REP) - 2 };
+        static WS_FIELD_DESCRIPTION *fs_oob_rep[] = { &f_oob_sum };
+        static WS_STRUCT_DESCRIPTION sd_oob_rep = { sizeof(ADD_REP), TYPE_ALIGNMENT(ADD_REP), fs_oob_rep, 1, &loc_add_rep, &ns_op };
+        static WS_ELEMENT_DESCRIPTION ed_oob_rep = { &loc_add_rep, &ns_op, WS_STRUCT_TYPE, &sd_oob_rep };
+        static WS_MESSAGE_DESCRIPTION md_oob_out = { &act_add_out, &ed_oob_rep };
+        static WS_OPERATION_DESCRIPTION op_oob = { 1, &md_add_in, &md_oob_out, 0, 0, 3, pd_add, add_stub, WS_NON_RPC_LITERAL_OPERATION };
+        static WS_OPERATION_DESCRIPTION *oob_ops[] = { &op_oob };
+        static WS_CONTRACT_DESC_ oob_cdesc = { 1, oob_ops };
+        static WS_CONTRACT_DESC_ bogus_cdesc = { 0x7FFFFFFFu, (WS_OPERATION_DESCRIPTION **)(uintptr_t)0x1000 };
+        static WS_SVC_CONTRACT_ c_oob = { &oob_cdesc, NULL, &mtable };
+        static WS_SVC_CONTRACT_ c_bogus = { &bogus_cdesc, NULL, &mtable };
+        const WS_SVC_CONTRACT_ *cs[2] = { &c_oob, &c_bogus };
+        for (int k = 0; k < 2; k++) {
+            USHORT port = free_tcp_port();
+            WCHAR url[128];
+            int ulen = swprintf(url, 128, L"http://127.0.0.1:%u/r4_%d", port, k);
+            WS_SVC_ENDPOINT_ ep;
+            memset(&ep, 0, sizeof(ep));
+            ep.address.url.length = (ULONG)ulen;
+            ep.address.url.chars = url;
+            ep.channelBinding = WS_HTTP_CHANNEL_BINDING;
+            ep.channelType = WS_CHANNEL_TYPE_REPLY;
+            ep.contract = cs[k];
+            const void *eplist[1] = { &ep };
+            void *host = NULL;
+            g_w19_add_calls = 0;
+            CHECK(h_create(eplist, 1, NULL, 0, &host, NULL) == S_OK && host, "R4 create host k=%d", k);
+            CHECK(h_open(host, NULL, NULL) == S_OK, "R4 open host k=%d", k);
+            WS_SERVICE_PROXY *px = NULL;
+            WS_HEAP *heap = NULL;
+            ULONG rto = 1500;
+            WS_CHANNEL_PROPERTY cp = { WS_CHANNEL_PROPERTY_RECEIVE_RESPONSE_TIMEOUT, &rto, sizeof(rto) };
+            WsCreateHeap(65536, 0, NULL, 0, &heap, NULL);
+            WsCreateServiceProxy(WS_CHANNEL_TYPE_REQUEST, WS_HTTP_CHANNEL_BINDING, NULL, NULL, 0, &cp, 1, &px, NULL);
+            WsOpenServiceProxy(px, &ep.address, NULL, NULL);
+            INT32 a = 1, b = 2, sum = 0, *psum = &sum;
+            const void *args[3] = { &a, &b, &psum };
+            HRESULT hr = WsCall(px, &op_add, args, heap, NULL, 0, NULL, NULL);
+            CHECK(hr == (HRESULT)0x803D0013 && g_w19_add_calls == 0,
+                  "R4 k=%d hr=%#lx calls=%ld (want fault 0x803D0013)", k, (unsigned long)hr, g_w19_add_calls);
+            WsCloseServiceProxy(px, NULL, NULL);
+            WsFreeServiceProxy(px);
+            WsFreeHeap(heap);
+            h_close(host, NULL, NULL);
+            h_free(host);
+        }
+    }
 }
 
 /* --- CLR-10: WSDL wsp:Policy reading + WsMatchPolicyAlternative securityConstraints --- */
@@ -1282,10 +1505,65 @@ static void test_clr_10_wsdl_policy(void)
     }
     if (meta) meta_free(meta);
     if (r) WsFreeReader(r);
+
+    /* R1 (32 distinct 2-alt PolicyReferences -> bounded & deduped, no 2^32 OOM) + #9b (<port> without <address> must not overwrite prior port) */
+    {
+        char big_wsdl[16384];
+        int pos = snprintf(big_wsdl, sizeof(big_wsdl),
+            "<definitions xmlns=\"http://schemas.xmlsoap.org/wsdl/\" xmlns:soap=\"http://schemas.xmlsoap.org/wsdl/soap/\""
+            " xmlns:wsp=\"http://schemas.xmlsoap.org/ws/2004/09/policy\""
+            " xmlns:wsu=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd\""
+            " xmlns:sp=\"http://schemas.xmlsoap.org/ws/2005/07/securitypolicy\""
+            " xmlns:http=\"http://schemas.microsoft.com/ws/06/2004/policy/http\" xmlns:tns=\"urn:test\">");
+        for (int i = 0; i < 32; i++)
+            pos += snprintf(big_wsdl + pos, sizeof(big_wsdl) - (size_t)pos,
+                "<wsp:Policy wsu:Id=\"T%d\"><wsp:ExactlyOne><wsp:All><sp:HttpsToken/></wsp:All><wsp:All><sp:UsernameToken/></wsp:All></wsp:ExactlyOne></wsp:Policy>", i);
+        pos += snprintf(big_wsdl + pos, sizeof(big_wsdl) - (size_t)pos,
+            "<wsp:Policy wsu:Id=\"SslOnly\"><wsp:All><sp:HttpsToken/></wsp:All></wsp:Policy>"
+            "<binding name=\"B32\">");
+        for (int i = 0; i < 32; i++)
+            pos += snprintf(big_wsdl + pos, sizeof(big_wsdl) - (size_t)pos, "<wsp:PolicyReference URI=\"#T%d\"/>", i);
+        pos += snprintf(big_wsdl + pos, sizeof(big_wsdl) - (size_t)pos,
+            "</binding>"
+            "<binding name=\"BSsl\"><wsp:PolicyReference URI=\"#SslOnly\"/></binding>"
+            "<service name=\"S2\">"
+            "  <port name=\"P32\" binding=\"tns:B32\"><soap:address location=\"https://127.0.0.1/p32\"/></port>"
+            "  <port name=\"PGood\" binding=\"tns:BSsl\"><soap:address location=\"https://127.0.0.1/good\"/></port>"
+            "  <port name=\"PNoAddr\" binding=\"tns:BSsl\"><wsp:Policy><wsp:All><http:BasicAuthentication/></wsp:All></wsp:Policy></port>"
+            "</service></definitions>");
+
+        WS_XML_READER_BUFFER_INPUT in2 = { { WS_XML_READER_INPUT_TYPE_BUFFER }, big_wsdl, (ULONG)pos };
+        WS_XML_READER *r2 = NULL;
+        void *meta2 = NULL;
+        struct { struct { WS_ENDPOINT_ADDRESS address; void *policy; void *a[7]; } *e; ULONG n; } eps2 = { NULL, 0 };
+        CHECK(WsCreateReader(NULL, 0, &r2, NULL) == S_OK && WsSetInput(r2, &enc.encoding, &in2.input, NULL, 0, NULL) == S_OK &&
+              meta_create(NULL, 0, &meta2, NULL) == S_OK && meta_read(meta2, r2, NULL, NULL) == S_OK &&
+              meta_eps(meta2, &eps2, NULL) == S_OK && eps2.n == 2, "R1/#9b read WSDL n=%lu", eps2.n);
+        if (eps2.n == 2) {
+            ULONG ac2 = 0;
+            CHECK(pol_cnt(eps2.e[0].policy, &ac2, NULL) == S_OK && ac2 >= 1 && ac2 <= 32 && ac2 == 3,
+                  "R1 32x TwoAlt deduped count=%lu (want 3)", ac2);
+            WS_SEC_BINDING_CONSTRAINT_ c_ssl = { WS_SSL_BINDING_, NULL, 0 };
+            void *list_ssl[] = { &c_ssl };
+            WS_SEC_CONSTRAINTS_ sc_ssl = { NULL, 0, list_ssl, 1 };
+            WS_POL_CONSTRAINTS_ pc = { WS_HTTP_CHANNEL_BINDING, NULL, 0, &sc_ssl, NULL, 0 };
+            CHECK(pol_match(eps2.e[1].policy, 0, &pc, FALSE, heap, NULL) == S_OK,
+                  "#9b PGood must keep SSL-only policy (not overwritten by PNoAddr)");
+        }
+        if (meta2) meta_free(meta2);
+        if (r2) WsFreeReader(r2);
+    }
+
     WsFreeHeap(heap);
 }
 
 /* --- CLR-22: HTTP Header Auth (Basic, Digest, NTLM, Negotiate) + 401 mapping --- */
+static CRITICAL_SECTION g_clr22_cs;
+static char g_clr22_cnonce[2][64];
+static int g_clr22_cnonce_n;
+static volatile LONG g_clr22_injected_seen;
+static volatile LONG g_clr22_bad_digest_sent;
+
 static DWORD WINAPI clr22_http_client(void *arg)
 {
     SOCKET c = (SOCKET)(INT_PTR)arg;
@@ -1295,6 +1573,7 @@ static DWORD WINAPI clr22_http_client(void *arg)
     CredHandle srv_cred = {0, 0};
     CtxtHandle srv_ctx = {0, 0};
     BOOL have_cred = FALSE, have_ctx = FALSE;
+    int nego_fb_stage = 0;
     const char soap_ok[] =
         "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" xmlns:a=\"http://www.w3.org/2005/08/addressing\">"
         "<s:Header><a:Action s:mustUnderstand=\"1\">urn:titania:b34:AddResp</a:Action></s:Header>"
@@ -1303,6 +1582,7 @@ static DWORD WINAPI clr22_http_client(void *arg)
     while (recv_http_request(c, buf, sizeof(buf), &body, &blen) > 0) {
         char auth[2048] = "";
         get_http_header(buf, "Authorization", auth, sizeof(auth));
+        if (strstr(buf, "X-Injected:")) InterlockedIncrement(&g_clr22_injected_seen);
         if (!strncmp(buf, "POST /err_", 10)) {
             const char *hdr = "Basic realm=\"r\"";
             if (!strncmp(buf, "POST /err_digest ", 17)) hdr = "Digest realm=\"r\", nonce=\"abc123\", qop=\"auth\"";
@@ -1323,17 +1603,111 @@ static DWORD WINAPI clr22_http_client(void *arg)
                 const char resp[] = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"test\"\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
                 send(c, resp, (int)sizeof(resp) - 1, 0);
             }
-        } else if (!strncmp(buf, "POST /digest ", 13)) {
+        } else if (!strncmp(buf, "POST /digest ", 13) || !strncmp(buf, "POST /multi_digest ", 19)) {
+            BOOL is_multi = !strncmp(buf, "POST /multi_digest ", 19);
             if (!strncmp(auth, "Digest ", 7) && strstr(auth, "username=\"alice\"") && strstr(auth, "realm=\"test\"") &&
                 strstr(auth, "nonce=\"n1440\"") && strstr(auth, "response=\"")) {
+                const char *cn = strstr(auth, "cnonce=\"");
+                if (cn && !is_multi) {
+                    cn += 8;
+                    const char *ce = strchr(cn, '"');
+                    EnterCriticalSection(&g_clr22_cs);
+                    if (ce && g_clr22_cnonce_n < 2) {
+                        int cl = (int)(ce - cn);
+                        if (cl >= 63) cl = 63;
+                        memcpy(g_clr22_cnonce[g_clr22_cnonce_n], cn, (size_t)cl);
+                        g_clr22_cnonce[g_clr22_cnonce_n][cl] = 0;
+                        g_clr22_cnonce_n++;
+                    }
+                    LeaveCriticalSection(&g_clr22_cs);
+                }
                 char resp[1024];
                 int n = snprintf(resp, sizeof(resp),
                                  "HTTP/1.1 200 OK\r\nContent-Type: application/soap+xml; charset=utf-8\r\nContent-Length: %d\r\nConnection: keep-alive\r\n\r\n%s",
                                  (int)strlen(soap_ok), soap_ok);
                 send(c, resp, n, 0);
+            } else if (is_multi) {
+                const char resp[] = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"r, x\", Digest realm=\"test\", nonce=\"n1440\", qop=\"auth\"\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
+                send(c, resp, (int)sizeof(resp) - 1, 0);
             } else {
                 const char resp[] = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"test\", nonce=\"n1440\", qop=\"auth\"\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
                 send(c, resp, (int)sizeof(resp) - 1, 0);
+            }
+        } else if (!strncmp(buf, "POST /digest_bad ", 17)) {
+            if (auth[0]) InterlockedIncrement(&g_clr22_bad_digest_sent);
+            const char resp[] = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest realm=evil\"quote, nonce=n1440, qop=auth\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
+            send(c, resp, (int)sizeof(resp) - 1, 0);
+        } else if (!strncmp(buf, "POST /nego_fb ", 14)) {
+            /* Force Negotiate Type1->Type2->Type3, then reject with 401 WWW-Authenticate: NTLM to test clean SSPI fallback */
+            if (nego_fb_stage == 0) {
+                if (!_strnicmp(auth, "Negotiate ", 10)) {
+                    BYTE tok_in[4096], tok_out[4096];
+                    int in_len = b64_decode(auth + 10, tok_in, sizeof(tok_in));
+                    TimeStamp ts;
+                    if (in_len > 0 && AcquireCredentialsHandleA(NULL, (char *)"Negotiate", SECPKG_CRED_INBOUND, NULL, NULL, NULL, NULL, &srv_cred, &ts) == SEC_E_OK) {
+                        have_cred = TRUE;
+                        SecBuffer ib = { (DWORD)in_len, SECBUFFER_TOKEN, tok_in };
+                        SecBuffer ob = { sizeof(tok_out), SECBUFFER_TOKEN, tok_out };
+                        SecBufferDesc id = { SECBUFFER_VERSION, 1, &ib };
+                        SecBufferDesc od = { SECBUFFER_VERSION, 1, &ob };
+                        ULONG attr = 0;
+                        SECURITY_STATUS st = AcceptSecurityContext(&srv_cred, NULL, &id, 0, SECURITY_NATIVE_DREP, &srv_ctx, &od, &attr, &ts);
+                        have_ctx = TRUE;
+                        if (st == SEC_I_CONTINUE_NEEDED && ob.cbBuffer > 0) {
+                            char b64[8192], resp[8500];
+                            b64_encode(tok_out, (int)ob.cbBuffer, b64, sizeof(b64));
+                            int n = snprintf(resp, sizeof(resp), "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Negotiate %s\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n", b64);
+                            send(c, resp, n, 0);
+                            nego_fb_stage = 1;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                const char resp[] = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Negotiate, NTLM\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
+                send(c, resp, (int)sizeof(resp) - 1, 0);
+            } else if (nego_fb_stage == 1 && !_strnicmp(auth, "Negotiate ", 10)) {
+                /* Reject completed Negotiate Type 3 and challenge with NTLM */
+                if (have_ctx) { DeleteSecurityContext(&srv_ctx); have_ctx = FALSE; }
+                if (have_cred) { FreeCredentialsHandle(&srv_cred); have_cred = FALSE; }
+                nego_fb_stage = 2;
+                const char resp[] = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: NTLM\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
+                send(c, resp, (int)sizeof(resp) - 1, 0);
+            } else if (nego_fb_stage == 2 && !_strnicmp(auth, "NTLM ", 5)) {
+                BYTE tok_in[4096], tok_out[4096];
+                int in_len = b64_decode(auth + 5, tok_in, sizeof(tok_in));
+                if (in_len <= 0) break;
+                if (!have_cred) {
+                    TimeStamp ts;
+                    if (AcquireCredentialsHandleA(NULL, (char *)"NTLM", SECPKG_CRED_INBOUND, NULL, NULL, NULL, NULL, &srv_cred, &ts) != SEC_E_OK) break;
+                    have_cred = TRUE;
+                }
+                SecBuffer ib = { (DWORD)in_len, SECBUFFER_TOKEN, tok_in };
+                SecBuffer ob = { sizeof(tok_out), SECBUFFER_TOKEN, tok_out };
+                SecBufferDesc id = { SECBUFFER_VERSION, 1, &ib };
+                SecBufferDesc od = { SECBUFFER_VERSION, 1, &ob };
+                ULONG attr = 0;
+                TimeStamp ts;
+                SECURITY_STATUS st = AcceptSecurityContext(&srv_cred, have_ctx ? &srv_ctx : NULL, &id, 0, SECURITY_NATIVE_DREP, &srv_ctx, &od, &attr, &ts);
+                have_ctx = TRUE;
+                if (st == SEC_I_CONTINUE_NEEDED && ob.cbBuffer > 0) {
+                    char b64[8192], resp[8500];
+                    b64_encode(tok_out, (int)ob.cbBuffer, b64, sizeof(b64));
+                    int n = snprintf(resp, sizeof(resp), "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: NTLM %s\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n", b64);
+                    send(c, resp, n, 0);
+                } else if (st == SEC_E_OK) {
+                    char resp[1024];
+                    int n = snprintf(resp, sizeof(resp),
+                                     "HTTP/1.1 200 OK\r\nContent-Type: application/soap+xml; charset=utf-8\r\nContent-Length: %d\r\nConnection: keep-alive\r\n\r\n%s",
+                                     (int)strlen(soap_ok), soap_ok);
+                    send(c, resp, n, 0);
+                } else {
+                    break;
+                }
+            } else {
+                const char resp[] = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                send(c, resp, (int)sizeof(resp) - 1, 0);
+                break;
             }
         } else if (!strncmp(buf, "POST /ntlm ", 11) || !strncmp(buf, "POST /nego ", 11)) {
             BOOL is_nego = !strncmp(buf, "POST /nego ", 11);
@@ -1399,6 +1773,11 @@ static DWORD WINAPI clr22_http_server(void *arg)
 
 static void test_clr_22_http_auth(void)
 {
+    InitializeCriticalSection(&g_clr22_cs);
+    g_clr22_cnonce_n = 0;
+    memset(g_clr22_cnonce, 0, sizeof(g_clr22_cnonce));
+    g_clr22_injected_seen = 0;
+    g_clr22_bad_digest_sent = 0;
     SOCKET srv = socket(AF_INET, SOCK_STREAM, 0);
     USHORT port = listen_loopback(srv);
     HANDLE th = CreateThread(NULL, 0, clr22_http_server, (void *)(INT_PTR)srv, 0, NULL);
@@ -1465,10 +1844,114 @@ static void test_clr_22_http_auth(void)
         WsFreeServiceProxy(px);
     }
 
+    /* R2A: Second Digest login verifies random cnonce (not hardcoded "7f3a91c2b4e8d015" and differs across logins) */
+    {
+        ULONG sc = 4 /* DIGEST */;
+        WS_SECURITY_BINDING_PROPERTY bp = { WS_SECURITY_BINDING_PROPERTY_HTTP_HEADER_AUTH_SCHEME, &sc, sizeof(sc) };
+        WS_TRANSPORT_BINDING_ hb = { { WS_HTTP_HEADER_AUTH_BINDING_, &bp, 1 }, (void *)&str_cred };
+        WS_SECURITY_BINDING *blist[1] = { &hb.binding };
+        WS_SECURITY_DESCRIPTION sd = { blist, 1, &unprot, 1 };
+        WS_SERVICE_PROXY *px = NULL;
+        WsCreateServiceProxy(WS_CHANNEL_TYPE_REQUEST, WS_HTTP_CHANNEL_BINDING, &sd, NULL, 0, NULL, 0, &px, NULL);
+        WCHAR url[128];
+        int ulen = swprintf(url, 128, L"http://127.0.0.1:%u/digest", port);
+        WS_ENDPOINT_ADDRESS ep = { { (ULONG)ulen, url }, NULL, NULL, NULL };
+        WsOpenServiceProxy(px, &ep, NULL, NULL);
+        INT32 a = 1, b = 2, sum = 0, *psum = &sum;
+        const void *args[3] = { &a, &b, &psum };
+        CHECK(WsCall(px, &op_add, args, heap, NULL, 0, NULL, NULL) == S_OK && sum == 55, "R2A second digest login");
+        WsCloseServiceProxy(px, NULL, NULL);
+        WsFreeServiceProxy(px);
+        EnterCriticalSection(&g_clr22_cs);
+        CHECK(g_clr22_cnonce_n == 2 && strcmp(g_clr22_cnonce[0], "7f3a91c2b4e8d015") != 0 &&
+              strcmp(g_clr22_cnonce[0], g_clr22_cnonce[1]) != 0,
+              "R2A Digest cnonce must be random (got '%s' vs '%s')", g_clr22_cnonce[0], g_clr22_cnonce[1]);
+        LeaveCriticalSection(&g_clr22_cs);
+    }
+
+    /* R2B: Digest CRLF/quote injection refused both in server realm and in client username */
+    {
+        ULONG sc = 4 /* DIGEST */;
+        WS_SECURITY_BINDING_PROPERTY bp = { WS_SECURITY_BINDING_PROPERTY_HTTP_HEADER_AUTH_SCHEME, &sc, sizeof(sc) };
+        WS_TRANSPORT_BINDING_ hb = { { WS_HTTP_HEADER_AUTH_BINDING_, &bp, 1 }, (void *)&str_cred };
+        WS_SECURITY_BINDING *blist[1] = { &hb.binding };
+        WS_SECURITY_DESCRIPTION sd = { blist, 1, &unprot, 1 };
+        WS_SERVICE_PROXY *px = NULL;
+        WsCreateServiceProxy(WS_CHANNEL_TYPE_REQUEST, WS_HTTP_CHANNEL_BINDING, &sd, NULL, 0, NULL, 0, &px, NULL);
+        WCHAR url[128];
+        int ulen = swprintf(url, 128, L"http://127.0.0.1:%u/digest_bad", port);
+        WS_ENDPOINT_ADDRESS ep = { { (ULONG)ulen, url }, NULL, NULL, NULL };
+        WsOpenServiceProxy(px, &ep, NULL, NULL);
+        INT32 a = 1, b = 2, sum = 0, *psum = &sum;
+        const void *args[3] = { &a, &b, &psum };
+        HRESULT hr = WsCall(px, &op_add, args, heap, NULL, 0, NULL, NULL);
+        CHECK(hr == (HRESULT)0x803D001D && g_clr22_bad_digest_sent == 0,
+              "R2B bad server Digest realm refused hr=%#lx sent=%ld", (unsigned long)hr, g_clr22_bad_digest_sent);
+        WsCloseServiceProxy(px, NULL, NULL);
+        WsFreeServiceProxy(px);
+
+        WS_WIN_STRING_CRED_ evil_cred = { 1, WS_STRING_VALUE(L"alice\r\nX-Injected: 1"), WS_STRING_VALUE(L"s3cr3t"), WS_STRING_VALUE(L"") };
+        WS_TRANSPORT_BINDING_ hb2 = { { WS_HTTP_HEADER_AUTH_BINDING_, &bp, 1 }, (void *)&evil_cred };
+        blist[0] = &hb2.binding;
+        px = NULL;
+        WsCreateServiceProxy(WS_CHANNEL_TYPE_REQUEST, WS_HTTP_CHANNEL_BINDING, &sd, NULL, 0, NULL, 0, &px, NULL);
+        ulen = swprintf(url, 128, L"http://127.0.0.1:%u/digest", port);
+        ep.url.length = (ULONG)ulen;
+        WsOpenServiceProxy(px, &ep, NULL, NULL);
+        hr = WsCall(px, &op_add, args, heap, NULL, 0, NULL, NULL);
+        CHECK(hr == (HRESULT)0x803D001D && g_clr22_injected_seen == 0,
+              "R2B CRLF user refused hr=%#lx injected=%ld", (unsigned long)hr, g_clr22_injected_seen);
+        WsCloseServiceProxy(px, NULL, NULL);
+        WsFreeServiceProxy(px);
+    }
+
+    /* R3A: Single-line multi-scheme WWW-Authenticate: Basic realm="r, x", Digest ... */
+    {
+        ULONG sc = 4 /* DIGEST */;
+        WS_SECURITY_BINDING_PROPERTY bp = { WS_SECURITY_BINDING_PROPERTY_HTTP_HEADER_AUTH_SCHEME, &sc, sizeof(sc) };
+        WS_TRANSPORT_BINDING_ hb = { { WS_HTTP_HEADER_AUTH_BINDING_, &bp, 1 }, (void *)&str_cred };
+        WS_SECURITY_BINDING *blist[1] = { &hb.binding };
+        WS_SECURITY_DESCRIPTION sd = { blist, 1, &unprot, 1 };
+        WS_SERVICE_PROXY *px = NULL;
+        WsCreateServiceProxy(WS_CHANNEL_TYPE_REQUEST, WS_HTTP_CHANNEL_BINDING, &sd, NULL, 0, NULL, 0, &px, NULL);
+        WCHAR url[128];
+        int ulen = swprintf(url, 128, L"http://127.0.0.1:%u/multi_digest", port);
+        WS_ENDPOINT_ADDRESS ep = { { (ULONG)ulen, url }, NULL, NULL, NULL };
+        WsOpenServiceProxy(px, &ep, NULL, NULL);
+        INT32 a = 1, b = 2, sum = 0, *psum = &sum;
+        const void *args[3] = { &a, &b, &psum };
+        HRESULT hr = WsCall(px, &op_add, args, heap, NULL, 0, NULL, NULL);
+        CHECK(hr == S_OK && sum == 55, "R3A multi-scheme WWW-Authenticate Digest hr=%#lx sum=%d", (unsigned long)hr, sum);
+        WsCloseServiceProxy(px, NULL, NULL);
+        WsFreeServiceProxy(px);
+    }
+
+    /* R3B: Negotiate rejected after Type 3 -> clean SSPI reset & fallback to NTLM */
+    {
+        ULONG sc = 8 | 16 /* NTLM | NEGOTIATE */;
+        WS_SECURITY_BINDING_PROPERTY bp = { WS_SECURITY_BINDING_PROPERTY_HTTP_HEADER_AUTH_SCHEME, &sc, sizeof(sc) };
+        WS_TRANSPORT_BINDING_ hb = { { WS_HTTP_HEADER_AUTH_BINDING_, &bp, 1 }, (void *)&def_cred };
+        WS_SECURITY_BINDING *blist[1] = { &hb.binding };
+        WS_SECURITY_DESCRIPTION sd = { blist, 1, &unprot, 1 };
+        WS_SERVICE_PROXY *px = NULL;
+        WsCreateServiceProxy(WS_CHANNEL_TYPE_REQUEST, WS_HTTP_CHANNEL_BINDING, &sd, NULL, 0, NULL, 0, &px, NULL);
+        WCHAR url[128];
+        int ulen = swprintf(url, 128, L"http://127.0.0.1:%u/nego_fb", port);
+        WS_ENDPOINT_ADDRESS ep = { { (ULONG)ulen, url }, NULL, NULL, NULL };
+        WsOpenServiceProxy(px, &ep, NULL, NULL);
+        INT32 a = 1, b = 2, sum = 0, *psum = &sum;
+        const void *args[3] = { &a, &b, &psum };
+        HRESULT hr = WsCall(px, &op_add, args, heap, NULL, 0, NULL, NULL);
+        CHECK(hr == S_OK && sum == 55, "R3B Negotiate->NTLM SSPI fallback hr=%#lx sum=%d", (unsigned long)hr, sum);
+        WsCloseServiceProxy(px, NULL, NULL);
+        WsFreeServiceProxy(px);
+    }
+
     WsFreeHeap(heap);
     closesocket(srv);
     WaitForSingleObject(th, 2000);
     CloseHandle(th);
+    DeleteCriticalSection(&g_clr22_cs);
 }
 
 /* --- CLR-23: SSL localCertCredential (mTLS) + CERTIFICATE_VALIDATION_CALLBACK_CONTEXT --- */
@@ -1653,6 +2136,22 @@ static HRESULT WINAPI test_cert_val_cb(PCCERT_CONTEXT certContext, void *state)
     return g_val_cb_ret;
 }
 
+static WS_CHANNEL *g_r5_ch;
+static HRESULT WINAPI r5_get_cert_close_cb(void *state, const WS_ENDPOINT_ADDRESS *target, const WS_STRING *via, PCCERT_CONTEXT *cert, WS_ERROR *err)
+{
+    (void)state; (void)target; (void)via; (void)cert; (void)err;
+    WsCloseChannel(g_r5_ch, NULL, NULL);
+    return E_ABORT;
+}
+
+static HRESULT WINAPI r5_cert_val_close_cb(PCCERT_CONTEXT certContext, void *state)
+{
+    (void)state;
+    if (certContext) CertFreeCertificateContext(certContext);
+    WsCloseChannel(g_r5_ch, NULL, NULL);
+    return S_OK;
+}
+
 static void test_clr_23_ssl_client_cert_and_val_cb(void)
 {
     g_srv_cert = make_self_cert("CN=127.0.0.1", L"titania_b34_srv");
@@ -1801,6 +2300,71 @@ static void test_clr_23_ssl_client_cert_and_val_cb(void)
             CHECK(hr == S_OK && sum == 88, "CLR-22/HTTPS Basic login hr=%#lx sum=%d", (unsigned long)hr, sum);
             WsCloseServiceProxy(px, NULL, NULL);
             WsFreeServiceProxy(px);
+        }
+    }
+
+    /* R5A: Non-ASCII U+01xx thumbprint char (low byte matches hex) must be rejected with CRYPT_E_NOT_FOUND */
+    if (thumb_hex[0]) {
+        WCHAR bad_thumb[48];
+        wcscpy(bad_thumb, thumb_hex);
+        bad_thumb[0] = (WCHAR)(0x0100u | (bad_thumb[0] & 0xFFu));
+        WS_STORE_CERT_CRED_ tp_bad = {
+            2, CERT_SYSTEM_STORE_CURRENT_USER, WS_STRING_VALUE(L"MY"), { (ULONG)wcslen(bad_thumb), bad_thumb }
+        };
+        WS_TRANSPORT_BINDING_ ssl_bad = { { WS_SSL_BINDING_, props, 2 }, &tp_bad };
+        blist[0] = &ssl_bad.binding;
+        px = NULL;
+        WsCreateServiceProxy(WS_CHANNEL_TYPE_REQUEST, WS_HTTP_CHANNEL_BINDING, &sd, NULL, 0, NULL, 0, &px, NULL);
+        if (px) {
+            HRESULT hr = WsOpenServiceProxy(px, &ep, NULL, NULL);
+            CHECK(hr == (HRESULT)0x80092004u, "R5A non-ASCII thumbprint hr=%#lx (want CRYPT_E_NOT_FOUND)", (unsigned long)hr);
+            WsCloseServiceProxy(px, NULL, NULL);
+            WsFreeServiceProxy(px);
+        }
+    }
+
+    /* R5B: WsCloseChannel inside getCertCb must NOT self-deadlock */
+    {
+        WS_CUSTOM_CERT_CRED_ r5_cred = { 3, r5_get_cert_close_cb, NULL, NULL, NULL };
+        WS_TRANSPORT_BINDING_ ssl_r5 = { { WS_SSL_BINDING_, props, 2 }, &r5_cred };
+        blist[0] = &ssl_r5.binding;
+        WS_CHANNEL *ch = NULL;
+        CHECK(WsCreateChannel(WS_CHANNEL_TYPE_REQUEST, WS_HTTP_CHANNEL_BINDING, NULL, 0, &sd, &ch, NULL) == S_OK && ch, "R5B create channel");
+        if (ch) {
+            g_r5_ch = ch;
+            HRESULT hr = WsOpenChannel(ch, &ep, NULL, NULL);
+            CHECK(FAILED(hr), "R5B WsOpenChannel after close-in-getCertCb hr=%#lx", (unsigned long)hr);
+            WsFreeChannel(ch);
+            g_r5_ch = NULL;
+        }
+    }
+
+    /* R5C: WsCloseChannel inside certValCb must NOT self-deadlock */
+    {
+        WS_CERT_VAL_CTX_ r5_vctx = { r5_cert_val_close_cb, NULL };
+        WS_SECURITY_BINDING_PROPERTY r5_props[3] = {
+            { WS_SECURITY_BINDING_PROPERTY_CERT_FAILURES_TO_IGNORE, &ignore, sizeof(ignore) },
+            { WS_SECURITY_BINDING_PROPERTY_DISABLE_CERT_REVOCATION_CHECK, &no_rev, sizeof(no_rev) },
+            { WS_SECURITY_BINDING_PROPERTY_CERTIFICATE_VALIDATION_CALLBACK_CONTEXT, &r5_vctx, sizeof(r5_vctx) },
+        };
+        WS_TRANSPORT_BINDING_ ssl_r5c = { { WS_SSL_BINDING_, r5_props, 3 }, NULL };
+        blist[0] = &ssl_r5c.binding;
+        WS_CHANNEL *ch = NULL;
+        WS_MESSAGE *msg = NULL;
+        CHECK(WsCreateChannel(WS_CHANNEL_TYPE_REQUEST, WS_HTTP_CHANNEL_BINDING, NULL, 0, &sd, &ch, NULL) == S_OK && ch, "R5C create channel");
+        if (ch) {
+            g_r5_ch = ch;
+            CHECK(WsOpenChannel(ch, &ep, NULL, NULL) == S_OK, "R5C open channel");
+            WsCreateMessageForChannel(ch, NULL, 0, &msg, NULL);
+            if (msg) {
+                ADD_REQ req = { 1, 2 };
+                HRESULT hr = WsSendMessage(ch, msg, &md_add_in, WS_WRITE_REQUIRED_VALUE, &req, sizeof(req), NULL, NULL);
+                CHECK(hr == (HRESULT)0x803D0004u, "R5C WsSendMessage after close-in-certValCb hr=%#lx (want ABORTED)", (unsigned long)hr);
+                WsFreeMessage(msg);
+            }
+            WsCloseChannel(ch, NULL, NULL);
+            WsFreeChannel(ch);
+            g_r5_ch = NULL;
         }
     }
 
