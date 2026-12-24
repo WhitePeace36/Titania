@@ -83,6 +83,8 @@ typedef LPSTR (WINAPI *pSymGetHomeDirectory)(DWORD, LPSTR, size_t);
 typedef BOOL (WINAPI *pMakeSureDirectoryPathExists)(LPCSTR);
 typedef BOOL (WINAPI *pEnumLoadedModsCb64)(LPCSTR, DWORD64, ULONG, void *);
 typedef BOOL (WINAPI *pEnumerateLoadedModules64)(HANDLE, pEnumLoadedModsCb64, void *);
+typedef BOOL (WINAPI *pSymEnumModsCb64)(LPCSTR, DWORD64, void *);
+typedef BOOL (WINAPI *pSymEnumerateModules64)(HANDLE, pSymEnumModsCb64, void *);
 typedef BOOL (WINAPI *pMapAndLoad)(LPCSTR, LPCSTR, LOADED_IMAGE_ *, BOOL, BOOL);
 typedef BOOL (WINAPI *pUnMapAndLoad)(LOADED_IMAGE_ *);
 typedef LOADED_IMAGE_ *(WINAPI *pImageLoad)(LPCSTR, LPCSTR);
@@ -287,11 +289,53 @@ static void check_remote_walk_case(HMODULE hdbg, int mode, int use_custom_rm, in
     CloseHandle(ev_ready);
 }
 
+static __attribute__((noinline, optimize("no-omit-frame-pointer"))) int local_walk_inner(pStackWalk64 fn_walk, pReadMem64 rm, void *fta, void *gmb)
+{
+    alignas(16) CONTEXT ctx = {};
+    RtlCaptureContext(&ctx);
+    STACKFRAME64_ sf = {};
+#ifdef _WIN64
+    DWORD machine = IMAGE_FILE_MACHINE_AMD64;
+    sf.AddrPC.Offset = ctx.Rip; sf.AddrPC.Mode = AddrModeFlat;
+    sf.AddrStack.Offset = ctx.Rsp; sf.AddrStack.Mode = AddrModeFlat;
+    sf.AddrFrame.Offset = ctx.Rbp; sf.AddrFrame.Mode = AddrModeFlat;
+#else
+    DWORD machine = IMAGE_FILE_MACHINE_I386;
+    sf.AddrPC.Offset = ctx.Eip; sf.AddrPC.Mode = AddrModeFlat;
+    sf.AddrStack.Offset = ctx.Esp; sf.AddrStack.Mode = AddrModeFlat;
+    sf.AddrFrame.Offset = ctx.Ebp; sf.AddrFrame.Mode = AddrModeFlat;
+#endif
+    int n = 0;
+    for (int i = 0; i < 32; i++) {
+        if (!fn_walk(machine, GetCurrentProcess(), GetCurrentThread(), &sf, &ctx, rm, fta, gmb, NULL)) break;
+        n++;
+    }
+    return n;
+}
+
+static __attribute__((noinline, optimize("no-omit-frame-pointer"))) int local_walk_outer(pStackWalk64 fn_walk, pReadMem64 rm, void *fta, void *gmb)
+{
+    volatile int r = local_walk_inner(fn_walk, rm, fta, gmb);
+    return r;
+}
+
 static void test_walk(void)
 {
     HMODULE hdbg = LoadLibraryA("dbghelp.dll");
     CHECK(hdbg != NULL, "LoadLibraryA(dbghelp) failed");
     if (!hdbg) return;
+    pStackWalk64 fn_walk = (pStackWalk64)(void *)GetProcAddress(hdbg, "StackWalk64");
+    pSymFunctionTableAccess64 fn_fta = (pSymFunctionTableAccess64)(void *)GetProcAddress(hdbg, "SymFunctionTableAccess64");
+    pSymGetModuleBase64 fn_gmb = (pSymGetModuleBase64)(void *)GetProcAddress(hdbg, "SymGetModuleBase64");
+    /* Local walk WITHOUT SymInitialize: custom ReadMemoryRoutine + NULL fta/gmb (review #2) */
+    g_custom_rm_calls = 0;
+    int n_custom = local_walk_outer(fn_walk, custom_read_mem, NULL, NULL);
+    CHECK(n_custom >= 3 && g_custom_rm_calls > 0,
+          "local StackWalk64(custom rd, no SymInitialize) n=%d rm_calls=%d", n_custom, g_custom_rm_calls);
+    /* Local walk with guest SymFunctionTableAccess64/SymGetModuleBase64 thunks (review #1) */
+    int n_thunks = local_walk_outer(fn_walk, NULL, (void *)fn_fta, (void *)fn_gmb);
+    CHECK(n_thunks >= 3, "local StackWalk64(Sym* thunks) n=%d", n_thunks);
+
     check_remote_walk_case(hdbg, 0, 0, 0); /* spin in w3, standard Sym* callbacks */
     check_remote_walk_case(hdbg, 0, 1, 1); /* spin in w3, custom ReadMemory + NULL fta/gmb */
     check_remote_walk_case(hdbg, 1, 0, 0); /* wait in kernel inside w3 */
@@ -359,12 +403,31 @@ static BOOL WINAPI enum_dir_cb(LPCSTR path, void *ctx)
     return TRUE;
 }
 
+static int g_enum_mod_hits;
+static char g_enum_mod_name[MAX_PATH];
+static BOOL WINAPI enum_mod_cb(LPCSTR name, DWORD64 base, void *ctx)
+{
+    (void)base; (void)ctx;
+    g_enum_mod_hits++;
+    snprintf(g_enum_mod_name, sizeof g_enum_mod_name, "%s", name ? name : "");
+    return TRUE;
+}
+
 static int has_acp_e9_not_utf8(const char *s)
 {
     int found = 0;
     for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
         if (p[0] == 0xC3 && p[1] == 0xA9) return 0; /* UTF-8 'é' leaked! */
         if (p[0] == 0xE9) found = 1;
+    }
+    return found;
+}
+static int has_acp_fc_not_utf8(const char *s)
+{
+    int found = 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (p[0] == 0xC3 && p[1] == 0xBC) return 0; /* UTF-8 'ü' leaked! */
+        if (p[0] == 0xFC) found = 1;
     }
     return found;
 }
@@ -401,6 +464,7 @@ static void test_ansi(void)
     pSymSetHomeDirectory fn_shd = (pSymSetHomeDirectory)(void *)GetProcAddress(hdbg, "SymSetHomeDirectory");
     pSymGetHomeDirectory fn_ghd = (pSymGetHomeDirectory)(void *)GetProcAddress(hdbg, "SymGetHomeDirectory");
     pMakeSureDirectoryPathExists fn_msdpe = (pMakeSureDirectoryPathExists)(void *)GetProcAddress(hdbg, "MakeSureDirectoryPathExists");
+    pSymEnumerateModules64 fn_em64 = (pSymEnumerateModules64)(void *)GetProcAddress(hdbg, "SymEnumerateModules64");
     pMapAndLoad fn_mal = (pMapAndLoad)(void *)GetProcAddress(himg, "MapAndLoad");
     pUnMapAndLoad fn_umal = (pUnMapAndLoad)(void *)GetProcAddress(himg, "UnMapAndLoad");
     pImageLoad fn_il = (pImageLoad)(void *)GetProcAddress(himg, "ImageLoad");
@@ -459,7 +523,7 @@ static void test_ansi(void)
           "SymGetSearchPath after set got '%s' want '%s'", buf, storeA);
     CHECK(fn_ssp(hsym, rootA), "SymSetSearchPath back to root failed");
 
-    /* 2. SymLoadModuleEx + SymGetModuleInfo64 */
+    /* 2. SymLoadModuleEx + SymGetModuleInfo64 + SymEnumerateModules64 (review #6) */
     DWORD64 mbase = fn_lme(hsym, NULL, exeA, "mod\xE9", 0x20000000u, 0, NULL, 0);
     CHECK(mbase == 0x20000000u, "SymLoadModuleEx(accented) returned 0x%llx err=%lu", (unsigned long long)mbase, GetLastError());
     IMAGEHLP_MODULE64_ mi = {};
@@ -467,6 +531,9 @@ static void test_ansi(void)
     CHECK(fn_gmi(hsym, mbase, &mi), "SymGetModuleInfo64 failed: %lu", GetLastError());
     CHECK(has_acp_e9_not_utf8(mi.ImageName), "SymGetModuleInfo64.ImageName='%s' not ACP", mi.ImageName);
     CHECK(mi.TimeDateStamp != 0, "SymLoadModuleEx did not read PE headers from accented path");
+    g_enum_mod_hits = 0; g_enum_mod_name[0] = 0;
+    CHECK(fn_em64 && fn_em64(hsym, enum_mod_cb, NULL) && g_enum_mod_hits == 1 && has_acp_fc_not_utf8(g_enum_mod_name),
+          "SymEnumerateModules64 hits=%d name='%s' (expected ACP 't\\xFC')", g_enum_mod_hits, g_enum_mod_name);
 
     /* 3. MapFileAndCheckSumA == MapFileAndCheckSumW */
     DWORD hsA = 0, csA = 0, hsW = 0, csW = 0;
@@ -530,13 +597,22 @@ static void test_ansi(void)
     CHECK(fn_ghd(0, buf, sizeof buf) != NULL && strcmp(buf, rootA) == 0 && has_acp_e9_not_utf8(buf),
           "SymGetHomeDirectory returned '%s' want '%s'", buf, rootA);
 
-    /* 12. MakeSureDirectoryPathExists */
+    /* 12. MakeSureDirectoryPathExists (plain + \\?\ extended prefix, review #5) */
     CHECK(fn_msdpe(deepA), "MakeSureDirectoryPathExists(accented) failed err=%lu", GetLastError());
     WCHAR deepDirW[MAX_PATH];
     MultiByteToWideChar(CP_ACP, 0, deepDirA, -1, deepDirW, MAX_PATH);
     DWORD attr = GetFileAttributesW(deepDirW);
     CHECK(attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY),
           "MakeSureDirectoryPathExists did not create '%s' (attr=0x%lx)", deepDirA, attr);
+    char extDirA[MAX_PATH], extLeafA[MAX_PATH];
+    snprintf(extDirA, sizeof extDirA, "\\\\?\\%s\\ext\xE9\\sub", rootA);
+    snprintf(extLeafA, sizeof extLeafA, "%s\\leaf.txt", extDirA);
+    CHECK(fn_msdpe(extLeafA), "MakeSureDirectoryPathExists(\\\\?\\...) failed err=%lu", GetLastError());
+    WCHAR extDirW[MAX_PATH], extParW[MAX_PATH];
+    MultiByteToWideChar(CP_ACP, 0, extDirA, -1, extDirW, MAX_PATH);
+    DWORD eattr = GetFileAttributesW(extDirW);
+    CHECK(eattr != INVALID_FILE_ATTRIBUTES && (eattr & FILE_ATTRIBUTE_DIRECTORY),
+          "MakeSureDirectoryPathExists did not create '%s' (attr=0x%lx)", extDirA, eattr);
 
     /* 13. MapAndLoad + UnMapAndLoad */
     LOADED_IMAGE_ li = {};
@@ -590,6 +666,10 @@ static void test_ansi(void)
     char deepParA[MAX_PATH]; snprintf(deepParA, sizeof deepParA, "%s\\d\xE9", rootA);
     WCHAR deepParW[MAX_PATH]; MultiByteToWideChar(CP_ACP, 0, deepParA, -1, deepParW, MAX_PATH);
     RemoveDirectoryW(deepParW);
+    RemoveDirectoryW(extDirW);
+    char extParA[MAX_PATH]; snprintf(extParA, sizeof extParA, "\\\\?\\%s\\ext\xE9", rootA);
+    MultiByteToWideChar(CP_ACP, 0, extParA, -1, extParW, MAX_PATH);
+    RemoveDirectoryW(extParW);
     RemoveDirectoryW(outW); RemoveDirectoryW(storeW); RemoveDirectoryW(rootW);
 }
 

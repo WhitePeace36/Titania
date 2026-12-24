@@ -20,6 +20,7 @@
 #include "util/k32_alloc.h"
 #include "util/oleaut_decl.h"
 #include "util/win_id.h"
+#include "util/win_path.h"
 #include "nt_internal.h"
 #include "remote_thread.h"
 #include "module_lookup.h"
@@ -669,8 +670,12 @@ static WINAPI BOOL tt_SymInitializeW(HANDLE process, const WCHAR *path, BOOL inv
 static WINAPI BOOL tt_SymInitialize(HANDLE process, const char *path, BOOL invade)
 {
     if (!path) return tt_SymInitializeW(process, nullptr, invade);
-    if (!tt_mem_readable(path, 1)) { tt_set_last_error(0); return FALSE; }
-    tt::A16 w(path, -1, tt_file_cp()); return tt_SymInitializeW(process, w.c_str(), invade);
+    size_t len = 0;
+    if (!tt_safe_cstrnlen(path, 32768, &len)) { tt_set_last_error(0); return FALSE; }
+    std::string raw(path, len);
+    tt::A16 w(raw.c_str(), -1, tt_file_cp());
+    if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    return tt_SymInitializeW(process, w.c_str(), invade);
 }
 static WINAPI BOOL tt_SymCleanup(HANDLE process)
 {
@@ -3008,8 +3013,11 @@ static WINAPI BOOL tt_SymGetTypeInfo(HANDLE process, DWORD64 mod_base, ULONG typ
 
 static WINAPI BOOL tt_SymGetSourceFileToken(HANDLE process, ULONG64 base, const char *src, void **token, DWORD *size)
 {
-    if (!src || !*src || !token || !size) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    std::string src_copy(src);
+    std::string src_copy;
+    if (!src || !read_guest_cstr(src, 1024, src_copy) || src_copy.empty() || !token || !size) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return FALSE;
+    }
     *token = nullptr; *size = 0;
     void *tok_out = nullptr; DWORD sz_out = 0;
     {
@@ -4224,7 +4232,8 @@ static BOOL enum_source_files_t(HANDLE process, ULONG64 base, const char *mask, 
         SOURCEFILE_T<C> sf = {};
         sf.ModBase = h.modbase;
         if constexpr (sizeof(C) == 1) {
-            sf.FileName = (C *)h.file.c_str();
+            tt::UA a(h.file.c_str(), tt_file_cp());
+            sf.FileName = (C *)(a.c_str() ? a.c_str() : "");
             if (!cb(&sf, ctx)) break;
         } else {
             tt::U16 w(h.file.c_str());
@@ -4403,7 +4412,10 @@ static WINAPI BOOL tt_SymEnumerateModules64(HANDLE process, BOOL (WINAPI *cb)(co
         if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
         for (const auto &m : p->mods) hits.push_back({ m.name, m.base });
     }
-    for (const auto &h : hits) if (!cb(h.name.c_str(), h.base, ctx)) break;
+    for (const auto &h : hits) {
+        tt::UA a(h.name.c_str(), tt_file_cp());
+        if (!cb(a.c_str() ? a.c_str() : "", h.base, ctx)) break;
+    }
     return TRUE;
 }
 
@@ -4437,7 +4449,10 @@ static WINAPI BOOL tt_SymEnumerateModules(HANDLE process, BOOL (WINAPI *cb)(cons
         if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
         for (const auto &m : p->mods) hits.push_back({ m.name, m.base });
     }
-    for (const auto &h : hits) if (!cb(h.name.c_str(), (ULONG)h.base, ctx)) break;
+    for (const auto &h : hits) {
+        tt::UA a(h.name.c_str(), tt_file_cp());
+        if (!cb(a.c_str() ? a.c_str() : "", (ULONG)h.base, ctx)) break;
+    }
     return TRUE;
 }
 #endif
@@ -5376,25 +5391,35 @@ bool rm_in_epilog(HANDLE process, read_mem_t rd, DWORD64 pc, DWORD64 base, const
 {
     auto rd8 = [&](DWORD64 a, uint8_t &v) { return read_mem(process, rd, a, &v, 1); };
     auto rd32 = [&](DWORD64 a, uint32_t &v) { return read_mem(process, rd, a, &v, 4); };
-    uint8_t op = 0, rex = 0;
-    if (!rd8(pc, op)) return false;
-    if ((op & 0xF0) == 0x40) { rex = op & 0x0F; pc++; if (!rd8(pc, op)) return false; }
-    if (rex == 8 && op == 0x81) {
-        uint8_t m = 0; if (!rd8(pc + 1, m) || m != 0xC4) return false;
-        pc += 6;
-    } else if (rex == 8 && op == 0x83) {
-        uint8_t m = 0; if (!rd8(pc + 1, m) || m != 0xC4) return false;
-        pc += 3;
-    } else if ((rex & 0x0E) == 0x08 && op == 0x8D) {
-        uint8_t m = 0; if (!rd8(pc + 1, m) || ((m >> 3) & 7) != 4) return false;
-        uint8_t mod = m >> 6, rm = m & 7;
-        if (mod == 3) return false;
-        pc += 2 + (rm == 4 ? 1u : 0u) + (mod == 1 ? 1u : mod == 2 ? 4u : 0u);
-    } else if (rex) {
-        pc--;
+    uint8_t b0 = 0, b1 = 0, b2 = 0;
+    if (!rd8(pc, b0)) return false;
+    if ((b0 & 0xF8) == 0x48) {
+        if (!rd8(pc + 1, b1)) return false;
+        if ((b1 == 0x81 || b1 == 0x83) && b0 == 0x48) {
+            if (!rd8(pc + 2, b2)) return false;
+            if (b2 == 0xC4) pc += (b1 == 0x81) ? 7u : 4u;
+        } else if (b1 == 0x8D) {
+            if (!rd8(pc + 2, b2)) return false;
+            if ((b0 & 0x06) || ((b2 >> 3) & 7) != 4) return false;
+            uint8_t mod = b2 >> 6, rm = b2 & 7;
+            if (mod == 3) return false;
+            size_t step = 3;
+            if (rm == 4) {
+                uint8_t sib = 0;
+                if (!rd8(pc + 3, sib)) return false;
+                if (((sib >> 3) & 7) != 4) return false;
+                if (mod == 0 && (sib & 7) == 5) return false;
+                step = 4;
+            } else if (mod == 0 && rm == 5) {
+                return false;
+            }
+            if (mod == 1) step += 1;
+            else if (mod == 2) step += 4;
+            pc += step;
+        }
     }
-    for (int g = 0; g < 32; g++) {
-        rex = 0;
+    for (int g = 0; g < 64; g++) {
+        uint8_t rex = 0, op = 0;
         if (!rd8(pc, op)) return false;
         if ((op & 0xF0) == 0x40) { rex = op & 0x0F; pc++; if (!rd8(pc, op)) return false; }
         if (op >= 0x58 && op <= 0x5F) { pc++; continue; }
@@ -5437,9 +5462,16 @@ bool rm_run_epilog(HANDLE process, read_mem_t rd, DWORD64 pc, CONTEXT *ctx)
         if (op == 0x8D) {
             uint8_t modrm = 0; if (!rd8(pc + 1, modrm)) return false;
             uint8_t mod = modrm >> 6, rm = modrm & 7;
+            if (mod == 3) return false;
             int reg = rm + (rex & 1) * 8;
             size_t disp_off = 2;
-            if (rm == 4) { uint8_t sib = 0; if (!rd8(pc + 2, sib)) return false; reg = (sib & 7) + (rex & 1) * 8; disp_off = 3; }
+            if (rm == 4) {
+                uint8_t sib = 0; if (!rd8(pc + 2, sib)) return false;
+                if (((sib >> 3) & 7) != 4 || (mod == 0 && (sib & 7) == 5)) return false;
+                reg = (sib & 7) + (rex & 1) * 8; disp_off = 3;
+            } else if (mod == 0 && rm == 5) {
+                return false;
+            }
             if (mod == 0) { ctx->Rsp = *rm_int_reg(ctx, reg); pc += disp_off; }
             else if (mod == 1) { uint8_t d8 = 0; if (!rd8(pc + disp_off, d8)) return false; ctx->Rsp = *rm_int_reg(ctx, reg) + (int8_t)d8; pc += disp_off + 1; }
             else { uint32_t d32 = 0; if (!rd32(pc + disp_off, d32)) return false; ctx->Rsp = *rm_int_reg(ctx, reg) + (int32_t)d32; pc += disp_off + 4; }
@@ -5571,7 +5603,8 @@ static bool remote_lookup_rf(HANDLE process, read_mem_t rd, DWORD64 base, DWORD6
     uint8_t hdr[4096];
     tt_pe_view pe{};
     if (!read_remote_pe_view(process, rd, base, hdr, pe, false) || !pe.is_pe64 || pc < base) return false;
-    if (pe.size_of_image && pc - base >= pe.size_of_image) return false;
+    DWORD64 limit = pe.size_of_image ? (DWORD64)pe.size_of_image : 0x100000000ULL;
+    if (pc - base >= limit) return false;
     uint32_t pdata_rva = 0, pdata_sz = 0;
     if (!tt_pe_dir(&pe, 3 /* EXCEPTION */, &pdata_rva, &pdata_sz) || !pdata_rva || pdata_sz < sizeof(RUNTIME_FUNCTION)) return false;
     DWORD rva = (DWORD)(pc - base);
@@ -5605,9 +5638,16 @@ static BOOL walk(DWORD machine, HANDLE process, HANDLE thread, STACKFRAME64_ *f,
 {
     (void)thread;
     if (!f || !ctxp) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    const bool remote = !is_self(process) || rd != nullptr;
-    fta_t fta = (fta_t)fta_p;
+    const bool self = is_self(process);
+    const bool remote = !self || rd != nullptr;
     gmb_t gmb = (gmb_t)gmb_p;
+    const bool gmb_is_builtin = gmb && tt_builtin_thunk_target((const void *)gmb) == (const void *)tt_SymGetModuleBase64;
+#ifdef __x86_64__
+    fta_t fta = (fta_t)fta_p;
+    const bool fta_is_builtin = fta && tt_builtin_thunk_target((const void *)fta) == (const void *)tt_SymFunctionTableAccess64;
+#else
+    (void)fta_p;
+#endif
     std::vector<remote_mod_dbg> rmods;
     bool rmods_loaded = false;
     auto find_mod_base = [&](DWORD64 addr) -> DWORD64 {
@@ -5616,19 +5656,19 @@ static BOOL walk(DWORD machine, HANDLE process, HANDLE thread, STACKFRAME64_ *f,
             DWORD64 b = gmb(process, addr);
             if (b) return b;
         }
-        if (!remote) {
+        if (self) {
             DWORD64 b = 0;
             tt::with_module_by_addr((void *)(uintptr_t)addr, [&](tt_module *m) {
                 if (m && m->base) b = (DWORD64)(uintptr_t)m->base;
                 return false;
             });
-            return b;
+            if (b) return b;
         }
-        if (gmb != tt_SymGetModuleBase64) {
+        if (remote && !gmb_is_builtin) {
             DWORD64 b = tt_SymGetModuleBase64(process, addr);
             if (b) return b;
         }
-        if (!is_self(process)) {
+        if (!self) {
             if (!rmods_loaded) {
                 rmods_loaded = true;
                 collect_remote_modules_dbg(process, rmods, nullptr, false);
@@ -5679,10 +5719,10 @@ static BOOL walk(DWORD machine, HANDLE process, HANDLE thread, STACKFRAME64_ *f,
             DWORD64 pe_pc = 0, pe_sp = 0;
             if (!bridge_host_to_pe(c.Rsp, pe_pc, pe_sp)) return false;
             c.Rip = pe_pc; c.Rsp = pe_sp;
-        } else if (remote || (fta && fta != tt_SymFunctionTableAccess64)) {
+        } else if (remote || (fta && !fta_is_builtin)) {
             RUNTIME_FUNCTION rf = {};
             bool have_rf = false;
-            if (fta && fta != tt_SymFunctionTableAccess64) {
+            if (fta && !fta_is_builtin) {
                 void *p = fta(process, pc);
                 if (p && tt_mem_readable(p, sizeof rf)) { memcpy(&rf, p, sizeof rf); have_rf = true; }
             }
@@ -5723,7 +5763,7 @@ static BOOL walk(DWORD machine, HANDLE process, HANDLE thread, STACKFRAME64_ *f,
         f->AddrPC.Offset = ctx->Rip; f->AddrStack.Offset = ctx->Rsp; f->AddrFrame.Offset = ctx->Rbp;
     }
     f->AddrPC.Mode = f->AddrStack.Mode = f->AddrFrame.Mode = f->AddrReturn.Mode = 3 /* AddrModeFlat */;
-    if (fta && fta != tt_SymFunctionTableAccess64) {
+    if (fta && !fta_is_builtin) {
         f->FuncTableEntry = fta(process, f->AddrPC.Offset);
     } else if (remote) {
         static thread_local RUNTIME_FUNCTION walk_rf;
@@ -5993,16 +6033,23 @@ static WINAPI DWORD tt_GetTimestampForLoadedLibrary(HMODULE m)
 }
 static WINAPI BOOL tt_MakeSureDirectoryPathExists(const char *path)
 {
-    std::string p;
-    if (!path || !read_guest_cstr(path, 32768, p) || p.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    tt::U16 wp(p.c_str());
+    size_t len = 0;
+    if (!path || !tt_safe_cstrnlen(path, 32768, &len) || !len) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    std::string raw(path, len);
+    tt::A16 wp(raw.c_str(), -1, tt_file_cp());
     if (!wp.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     std::basic_string<WCHAR> w(wp.c_str());
+    ptrdiff_t rlen = tt_win_path_root_len(w.c_str(), w.size());
+    if (rlen == -2) { tt_set_last_error(ERROR_INVALID_NAME); return FALSE; }
+    size_t start = 1u;
+    if (rlen > 0) {
+        start = (size_t)rlen;
+        if (start < w.size() && (w[start] == (WCHAR)'\\' || w[start] == (WCHAR)'/')) start++;
+    }
     typedef BOOL (WINAPI *cd_t)(const WCHAR *, void *);
     typedef DWORD (WINAPI *ga_t)(const WCHAR *);
-    for (size_t i = 1; i < w.size(); i++) {
+    for (size_t i = start; i < w.size(); i++) {
         if (w[i] != (WCHAR)'\\' && w[i] != (WCHAR)'/') continue;
-        if (i == 2 && w[1] == (WCHAR)':') continue;                     /* "C:\" */
         std::basic_string<WCHAR> part = w.substr(0, i);
         DWORD a = api<ga_t>("kernel32", "GetFileAttributesW")(part.c_str());
         if (a != 0xFFFFFFFF) { if (!(a & 0x10)) { tt_set_last_error(183 /* ERROR_ALREADY_EXISTS */); return FALSE; } continue; }
