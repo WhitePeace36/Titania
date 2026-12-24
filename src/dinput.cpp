@@ -537,7 +537,8 @@ struct Device {
     HWND hwnd = nullptr;
     tt_object *notify = nullptr;
     uint32_t overlay_seen = __atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED) & ~1u;   /* last closed generation */
-    int hat[4][2] = {};                       /* joystick hats: x, y in -1..1 */
+    int hat[5][2] = {};                       /* joystick hats: x, y in -1..1; [4]: the one made of BTN_DPAD_* */
+    uint32_t joy_events = 0;                  /* events of the controller seen while acquired (Acquire) */
     /* force feedback */
     DWORD ff_gain = 10000; bool autocenter = true; bool actuators = true; bool paused = false;
     std::vector<Effect *> effects;            /* not referenced: effects remove themselves */
@@ -865,14 +866,15 @@ HRESULT Device::handle_input_lost()
 
 /* joystick events from the input thread (joystick lock held; takes di_lock) */
 /* test hook (TITANIA_TEST_HOOKS=1, dinput.exe gap): a joystick Acquire between its controller read and di_lock sets
- * *gap to 1 and waits (at most 10 s) until the test sets 2, so the test can unplug the pad in that window */
+ * *gap to 1 and waits (at most 10 s) until the test sets 2, so the test can unplug the pad in that window.
+ * The same between its read of the positions and their use, if *gap is 10: 11, 12 (test_pads_feel_1440.exe acquire) */
 volatile LONG *test_gap;
-void test_acquire_gap()
+void test_acquire_gap(LONG at)
 {
     volatile LONG *g = __atomic_load_n(&test_gap, __ATOMIC_ACQUIRE);
-    if (!g) return;
-    __atomic_store_n(g, 1, __ATOMIC_RELEASE);
-    for (int t = 0; t < 10000 && __atomic_load_n(g, __ATOMIC_ACQUIRE) != 2; t++) usleep(1000);
+    if (!g || __atomic_load_n(g, __ATOMIC_ACQUIRE) != at) return;
+    __atomic_store_n(g, at + 1, __ATOMIC_RELEASE);
+    for (int t = 0; t < 10000 && __atomic_load_n(g, __ATOMIC_ACQUIRE) != at + 2; t++) usleep(1000);
 }
 void on_joy_event(void *, uint32_t id, int type, int code, int value)
 {
@@ -886,6 +888,7 @@ void on_joy_event(void *, uint32_t id, int type, int code, int value)
             pthread_mutex_unlock(&dv->lock);
             continue;
         }
+        dv->joy_events++;
         if (dv->foreground_ok()) {
             for (size_t i = 0; i < dv->objs.size(); i++) {
                 dobj &o = dv->objs[i];
@@ -895,7 +898,7 @@ void on_joy_event(void *, uint32_t id, int type, int code, int value)
                     if (code == ABS_HAT0X + 2 * o.src) dv->hat[o.src][0] = v; else dv->hat[o.src][1] = v;
                     dv->put((int)i, dv->pov_value(o.src), false);
                 } else if (type == EV_KEY && (o.type & DIDFT_POV) && o.src == DPAD_POV && code >= BTN_DPAD_UP && code <= BTN_DPAD_RIGHT) {
-                    int pi = (int)instance_of(o.type);
+                    constexpr int pi = 4;
                     if (code == BTN_DPAD_UP) dv->hat[pi][1] = value ? -1 : (dv->hat[pi][1] == -1 ? 0 : dv->hat[pi][1]);
                     if (code == BTN_DPAD_DOWN) dv->hat[pi][1] = value ? 1 : (dv->hat[pi][1] == 1 ? 0 : dv->hat[pi][1]);
                     if (code == BTN_DPAD_LEFT) dv->hat[pi][0] = value ? -1 : (dv->hat[pi][0] == -1 ? 0 : dv->hat[pi][0]);
@@ -1472,7 +1475,7 @@ public:
         bool present = dv->d.kind != JOY || dv->find_joy(&ji), returned = false;
         uint32_t joy_id = 0;
         int gain = 0; bool autocenter = true;
-        if (dv->d.kind == JOY) test_acquire_gap();
+        if (dv->d.kind == JOY) test_acquire_gap(0);
         pthread_mutex_lock(&di_lock);
         pthread_mutex_lock(&dv->lock);
         HRESULT hr = DI_OK;
@@ -1508,8 +1511,17 @@ public:
         }
         if (joy) {                                            /* current positions and buttons */
             int abs[ABS_CNT]; uint8_t keys[KEY_CNT / 8 + 1];
-            if (tt_joy_state(joy_id, abs, keys)) {
+            pthread_mutex_lock(&dv->lock);
+            uint32_t seen;
+            bool there;
+            do {                                              /* read again if an event came meanwhile: it is newer */
+                seen = dv->joy_events;
+                pthread_mutex_unlock(&dv->lock);
+                there = tt_joy_state(joy_id, abs, keys);
+                test_acquire_gap(10);
                 pthread_mutex_lock(&dv->lock);
+            } while (there && seen != dv->joy_events);
+            if (there) {
                 DWORD bs = dv->buffer_size; __atomic_store_n(&dv->buffer_size, 0u, __ATOMIC_RELEASE);     /* the initial state is not a buffered event */
                 tt_object *n = dv->notify; dv->notify = nullptr;
                 for (size_t i = 0; i < dv->objs.size(); i++) {
@@ -1519,6 +1531,10 @@ public:
                         int x = abs[ABS_HAT0X + 2 * o.src], y = abs[ABS_HAT0Y + 2 * o.src];
                         dv->hat[o.src][0] = x < 0 ? -1 : x > 0; dv->hat[o.src][1] = y < 0 ? -1 : y > 0;
                         dv->put((int)i, dv->pov_value(o.src), false);
+                    } else if (o.type & DIDFT_POV) {
+                        dv->hat[4][0] = tt_joy_bit(keys, BTN_DPAD_LEFT) ? -1 : tt_joy_bit(keys, BTN_DPAD_RIGHT) ? 1 : 0;
+                        dv->hat[4][1] = tt_joy_bit(keys, BTN_DPAD_UP) ? -1 : tt_joy_bit(keys, BTN_DPAD_DOWN) ? 1 : 0;
+                        dv->put((int)i, dv->pov_value(4), false);
                     } else if (o.type & DIDFT_BUTTON) dv->put((int)i, tt_joy_bit(keys, o.src) ? 0x80 : 0, false);
                 }
                 __atomic_store_n(&dv->buffer_size, bs, __ATOMIC_RELEASE); dv->notify = n;
@@ -1528,7 +1544,6 @@ public:
                  * not listening. close_device notifies and removes the pad in one joystick-lock hold, so either this
                  * read fails or the notice came after the push and set lost. Reported like an unplug right after
                  * Acquire: DIERR_INPUTLOST once, then not acquired. */
-                pthread_mutex_lock(&dv->lock);
                 if (dv->is_acquired) {
                     __atomic_store_n(&dv->lost, true, __ATOMIC_RELEASE);
                     dv->publish_snap_locked();
