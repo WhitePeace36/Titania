@@ -5319,6 +5319,8 @@ run "test_actctx_1440 order (ACX-8: .dll before .manifest, languages of a privat
 run "test_actctx_1440 over (ACX-11: one ReleaseActCtx too many)" "ACTCTX over OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 GLIBC_TUNABLES=glibc.malloc.perturb=165:glibc.malloc.tcache_count=0 ../titania test_actctx_1440.exe over
 run "test_actctx_1440 rest (ACX-5: noInherit; BRK-17: long paths; ACX-18: 40000 interfaces)" "ACTCTX rest OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_actctx_1440.exe rest
 run "test_actctx_1440 lock (BRK-6: a manifest on a slow disk stops nobody else)" "ACTCTX lock OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh -c 'LD_PRELOAD=$0/slow_open.so exec ../titania test_actctx_1440.exe lock' "$PWD/$T"
+run "test_actctx_1440 inside (ACW-1, ACW-2: the context in a DLL's TLS callbacks and DllMain, raw rows of Windows 11)" "ACTCTX inside OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_actctx_1440.exe inside
+run "test_actctx_1440 ends (ACW-1: DllMain raises, ends the thread, loads other DLLs)" "ACTCTX ends OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_actctx_1440.exe ends
 run "test_actctx_1440 cost (ACX-16: instructions of ActivateActCtx, GetModuleHandle, LoadLibrary)" "ACTCTX cost OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 python3 -I ../../tests/step_count.py ../titania test_actctx_1440.exe cost
 par_flush
 par_flush_serial

@@ -2,6 +2,7 @@
  * Windows 11 10.0.26100 answered (win-26100-q1440/run27: sweep413 make and start, sweep415 nested), x64 and x86 the same. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -440,6 +441,214 @@ static void order(void)
     }
 }
 
+/* ---- a DLL's own context: that of its manifest resource 2 (tests/test_actctx_own_dll.c calls own_note) */
+static HMODULE copy_of(const char *leaf, int id, const char *text, BOOL load)
+{
+    char from[MAX_PATH + 30];
+    snprintf(from, sizeof from, "%.*stest_actctx_own_dll.dll", (int)(strrchr(g_me, '\\') + 1 - g_me), g_me);
+    CHECK(CopyFileA(from, in_dir(leaf), FALSE), "copy %s: %lu", leaf, GetLastError());
+    if (id) {
+        HANDLE u = BeginUpdateResourceA(in_dir(leaf), FALSE);
+        CHECK(u && UpdateResourceA(u, (char *)24, (char *)(INT_PTR)id, 0x409, (void *)text, (DWORD)strlen(text)) && EndUpdateResourceA(u, FALSE), "resource: %lu", GetLastError());
+    }
+    return load ? LoadLibraryA(in_dir(leaf)) : NULL;
+}
+static const char *active(void)   /* the name of the root assembly of the context that is active */
+{
+    static __thread char name[80];
+    static __thread ULONG_PTR buf[1024];
+    HANDLE h = NULL;
+    ULONG one = 1;
+    CHECK(GetCurrentActCtx(&h), "GetCurrentActCtx: %lu", GetLastError());
+    if (!h) return "none";
+    const ACTIVATION_CONTEXT_ASSEMBLY_DETAILED_INFORMATION *d = (void *)buf;
+    const BOOL ok = QueryActCtxW(0, h, &one, AssemblyDetailedInformationInActivationContext, buf, sizeof buf, NULL);
+    ReleaseActCtx(h);
+    if (!ok) return "no assembly";
+    snprintf(name, sizeof name, "%.*ls", (int)wcscspn(d->lpAssemblyEncodedAssemblyIdentity, L","), d->lpAssemblyEncodedAssemblyIdentity);
+    return name;
+}
+enum { NOTES, RAISES, ENDS_THREAD, LEAVES_ONE_ACTIVE, LOADS_AND_FREES, COMMON_CONTROLS };
+static struct {
+    int what; DWORD when; BOOL in_tls;   /* what the next call of this kind does */
+    const char *who;                     /* only in this DLL */
+    const char *private_dll;
+    BOOL side_by_side;                   /* no log: the context has the first four letters of the DLL's name */
+    HANDLE a;
+    char log[2000];
+} own;
+static const char *const phase_name[] = { "detach", "attach", "thread_attach", "thread_detach", "call" };
+static void own_log(const char *fmt, ...)   /* (one thread at a time) */
+{
+    va_list v;
+    const size_t n = strlen(own.log);
+    va_start(v, fmt);
+    vsnprintf(own.log + n, sizeof own.log - n, fmt, v);
+    va_end(v);
+}
+__declspec(dllexport) BOOL own_note(HINSTANCE dll, BOOL tls, DWORD reason)
+{
+    char path[MAX_PATH] = "";
+    if (dll) GetModuleFileNameA(dll, path, sizeof path);
+    const char *leaf = strrchr(path, '\\');
+    if (own.side_by_side) {
+        if (reason <= DLL_PROCESS_ATTACH) CHECK(leaf && !strncmp(active(), leaf + 1, 4), "%s: %s in %s", phase_name[reason], active(), path);
+        return TRUE;
+    }
+    own_log("%s%s:%s", tls ? "TLS." : "", phase_name[reason], active());
+    if (own.private_dll) {
+        HMODULE m = LoadLibraryA(own.private_dll);
+        own_log(m ? "+" : "-");
+        if (m) FreeLibrary(m);
+    }
+    own_log(" ");
+    const int what = own.what;
+    if (what == NOTES || own.when != reason || own.in_tls != tls || (own.who && (!leaf || lstrcmpiA(leaf + 1, own.who)))) return TRUE;
+    ULONG_PTR ck;
+    own.what = NOTES;
+    if (what == RAISES) RaiseException(0xE0001440, 0, 0, NULL);
+    if (what == ENDS_THREAD) ExitThread(5);
+    if (what == LEAVES_ONE_ACTIVE) CHECK(ActivateActCtx(own.a, &ck), "activate: %lu", GetLastError());
+    if (what == COMMON_CONTROLS) own_log(GetProcAddress(LoadLibraryA("comctl32.dll"), "TaskDialogIndirect") ? "version_6 " : "version_5 ");
+    if (what == LOADS_AND_FREES) {
+        HMODULE m = LoadLibraryA(in_dir("own_other.dll")), n = LoadLibraryA(in_dir("own_plain.dll"));
+        CHECK(m && n, "LoadLibrary in DllMain: %lu", GetLastError());
+        FreeLibrary(n);
+        FreeLibrary(m);
+        own_log("again:%s ", active());
+    }
+    return TRUE;
+}
+static DWORD WINAPI activates(void *a) { ULONG_PTR ck; if (a) ActivateActCtx(a, &ck); return 0; }
+static DWORD WINAPI loads(void *leaf) { return LoadLibraryA(in_dir(leaf)) != NULL; }
+static void run_thread(LPTHREAD_START_ROUTINE fn, void *arg)
+{
+    HANDLE t = CreateThread(NULL, 0, fn, arg, 0, NULL);
+    CHECK(t && !WaitForSingleObject(t, 4000), "thread");
+    CloseHandle(t);
+}
+static void context_a(void)
+{
+    file(in_dir("Q1440.A.manifest"), TOP("Q1440.A") END);
+    own.a = context(in_dir("Q1440.A.manifest"));
+    CHECK(own.a != INVALID_HANDLE_VALUE, "context A: %lu", GetLastError());
+}
+/* raw rows of sweep422, `inside`: + and -: LoadLibrary of the private DLL of the DLL's manifest */
+static void inside(void)
+{
+    static const char *const kind_name[] = { "resource 2", "resource 1", "resource 3", "no manifest", "a file beside" };
+    static const int resource[] = { 2, 1, 3, 0, 0 };
+    static const char text[] = TOP("Q1440.Own") DEP("Q1440.P") END;
+    context_a();
+    file(in_dir("Q1440.P.manifest"), TOP("Q1440.P") "<file name=\"q_p.dll\"/>" END);
+    dll_to("q_p.dll");
+    own.private_dll = "q_p.dll";
+    for (int i = 0; i < 10; i++) {
+        const int kind = i / 2, with_a = i & 1;
+        const char *caller = with_a ? "Q1440.A-" : "none-", *in = kind ? caller : "Q1440.Own+";
+        char leaf[40], want[2000];
+        ULONG_PTR ck = 0;
+        own.log[0] = 0;
+        snprintf(leaf, sizeof leaf, "own%d.dll.manifest", i);
+        if (kind == 4) file(in_dir(leaf), text);
+        if (with_a) CHECK(ActivateActCtx(own.a, &ck), "activate: %lu", GetLastError());
+        snprintf(leaf, sizeof leaf, "own%d.dll", i);
+        HMODULE m = copy_of(leaf, resource[kind], text, TRUE);
+        CHECK(m, "%s: LoadLibrary %lu", kind_name[kind], GetLastError());
+        if (!m) continue;
+        ((BOOL (*)(void))(void *)GetProcAddress(m, "own_call"))();
+        run_thread(activates, NULL);
+        run_thread(activates, own.a);
+        FreeLibrary(m);
+        snprintf(want, sizeof want, "TLS.attach:%s attach:%s call:%s TLS.thread_attach:%s thread_attach:%s TLS.thread_detach:%s thread_detach:%s "
+                 "TLS.thread_attach:%s thread_attach:%s TLS.thread_detach:%s thread_detach:%s TLS.detach:%s detach:%s ", in, in, caller, in, in, in, in, in, in, in, in, in, in);
+        CHECK(!strcmp(own.log, want), "%s, %s:\n  %s\nWindows\n  %s", kind_name[kind], with_a ? "A active" : "nothing active", own.log, want);
+        CHECK(!strcmp(active(), with_a ? "Q1440.A" : "none"), "%s: afterwards %s", kind_name[kind], active());
+        if (with_a) CHECK(DeactivateActCtx(0, ck), "deactivate");
+    }
+    ReleaseActCtx(own.a);
+}
+static DWORD WINAPI loads_often(void *path)
+{
+    for (int i = 0; i < 20; i++) {
+        HMODULE m = LoadLibraryA(path);
+        CHECK(m && !strcmp(active(), "none"), "%s: %s", (char *)path, active());
+        FreeLibrary(m);
+    }
+    return 0;
+}
+/* the context goes away again whatever DllMain does */
+static void inside_ends(void)
+{
+#define THREAD_AND_DETACH "TLS.thread_attach:Own thread_attach:Own TLS.thread_detach:Own thread_detach:Own TLS.detach:Own detach:Own "
+    static const char v6[] = TOP("Own") "<dependency><dependentAssembly><assemblyIdentity type=\"win32\" name=\"Microsoft.Windows.Common-Controls\" version=\"6.0.0.0\" processorArchitecture=\"*\" publicKeyToken=\"6595b64144ccf1df\" language=\"*\"/></dependentAssembly></dependency>" END;
+    static const struct { const char *name; int what; BOOL in_tls; DWORD when; const char *want; } c[] = {
+        { "raises in DllMain", RAISES, FALSE, DLL_PROCESS_ATTACH, "TLS.attach:Own attach:Own TLS.detach:Own detach:Own " },
+        { "raises in a TLS callback", RAISES, TRUE, DLL_PROCESS_ATTACH, "TLS.attach:Own attach:Own " THREAD_AND_DETACH },
+        { "raises for a new thread", RAISES, FALSE, DLL_THREAD_ATTACH, "TLS.attach:Own attach:Own " THREAD_AND_DETACH },
+        { "raises when it goes", RAISES, FALSE, DLL_PROCESS_DETACH, "TLS.attach:Own attach:Own " THREAD_AND_DETACH },
+        { "leaves a context active", LEAVES_ONE_ACTIVE, FALSE, DLL_PROCESS_ATTACH, "TLS.attach:Own attach:Own " THREAD_AND_DETACH },
+        { "common controls", COMMON_CONTROLS, FALSE, DLL_PROCESS_ATTACH, "TLS.attach:Own attach:Own version_6 " THREAD_AND_DETACH },
+        { "loads and frees others", LOADS_AND_FREES, FALSE, DLL_PROCESS_ATTACH, "TLS.attach:Own attach:Own TLS.attach:Other attach:Other TLS.attach:Own attach:Own "
+          "TLS.detach:Own detach:Own TLS.detach:Other detach:Other again:Own " THREAD_AND_DETACH },
+    };
+    context_a();
+    copy_of("own_other.dll", 2, TOP("Other") END, FALSE);
+    copy_of("own_plain.dll", 0, NULL, FALSE);
+    for (int i = 0; i < 2 * (int)(sizeof c / sizeof *c); i++) {
+        const int k = i / 2, with_a = i & 1;
+        const char *caller = with_a ? "Q1440.A" : "none";
+        char leaf[20];
+        ULONG_PTR ck = 0;
+        own.log[0] = 0;
+        own.what = c[k].what;
+        own.in_tls = c[k].in_tls;
+        own.when = c[k].when;
+        if (with_a) CHECK(ActivateActCtx(own.a, &ck), "activate: %lu", GetLastError());
+        snprintf(leaf, sizeof leaf, "end%d.dll", i);
+        HMODULE m = copy_of(leaf, 2, v6, TRUE);
+        CHECK(!m == (k == 0), "%s: LoadLibrary %p %lu", c[k].name, (void *)m, GetLastError());
+        CHECK(!strcmp(active(), caller), "%s: after LoadLibrary %s", c[k].name, active());
+        if (m) run_thread(activates, NULL);
+        if (m) FreeLibrary(m);
+        CHECK(!strcmp(own.log, c[k].want), "%s, %s:\n  %s\nnot\n  %s", c[k].name, caller, own.log, c[k].want);
+        CHECK(!strcmp(active(), caller), "%s: afterwards %s", c[k].name, active());
+        if (with_a) CHECK(DeactivateActCtx(0, ck), "deactivate");
+    }
+    /* a thread that ends in the DLL's DllMain or TLS callback: the DLLs without a manifest see no context at its end */
+    HMODULE plain = LoadLibraryA(in_dir("own_plain.dll"));
+    for (int k = 0; k < 4; k++) {
+        static const char *const want[] = {
+            "TLS.thread_attach:none thread_attach:none TLS.attach:Own attach:Own TLS.thread_detach:none thread_detach:none ",
+            "TLS.thread_attach:none thread_attach:none TLS.attach:Own TLS.thread_detach:none thread_detach:none ",
+            "TLS.thread_attach:none thread_attach:none TLS.thread_attach:Own thread_attach:Own TLS.thread_detach:Own thread_detach:Own TLS.thread_detach:none thread_detach:none ",
+            "TLS.thread_attach:none thread_attach:none TLS.thread_attach:Own TLS.thread_detach:Own thread_detach:Own TLS.thread_detach:none thread_detach:none " };
+        char leaf[20];
+        snprintf(leaf, sizeof leaf, "last%d.dll", k);
+        HMODULE m = copy_of(leaf, 2, v6, k >= 2);
+        own.log[0] = 0;
+        own.what = ENDS_THREAD;
+        own.who = leaf;
+        own.in_tls = k & 1;
+        own.when = k < 2 ? DLL_PROCESS_ATTACH : DLL_THREAD_ATTACH;
+        run_thread(k < 2 ? loads : activates, k < 2 ? leaf : NULL);
+        CHECK(!strcmp(own.log, want[k]), "a thread ends in %s:\n  %s\nnot\n  %s", k & 1 ? "a TLS callback" : "DllMain", own.log, want[k]);
+        if (m) FreeLibrary(m);
+    }
+    own.what = NOTES;
+    FreeLibrary(plain);
+    /* two threads load a DLL each */
+    own.side_by_side = TRUE;
+    copy_of("par0.dll", 2, TOP("par0") END, FALSE);
+    copy_of("par1.dll", 2, TOP("par1") END, FALSE);
+    char path[2][MAX_PATH + 80];   /* (in_dir is for one thread) */
+    HANDLE t[2];
+    for (int i = 0; i < 2; i++) strcpy(path[i], in_dir(i ? "par1.dll" : "par0.dll"));
+    for (int i = 0; i < 2; i++) t[i] = CreateThread(NULL, 0, loads_often, path[i], 0, NULL);
+    CHECK(WaitForMultipleObjects(2, t, TRUE, 4000) == WAIT_OBJECT_0, "two threads");
+    ReleaseActCtx(own.a);
+}
+
 /* one ReleaseActCtx too many (sweep415 over: both calls come back, the context stays the current one, DeactivateActCtx works) */
 static void over(void)
 {
@@ -647,6 +856,8 @@ int main(int argc, char **argv)
     else if (!strcmp(part, "files")) { files(); files_of_a_resource(); }
     else if (!strcmp(part, "order")) order();
     else if (!strcmp(part, "over")) over();
+    else if (!strcmp(part, "inside")) inside();
+    else if (!strcmp(part, "ends")) inside_ends();
     else if (!strcmp(part, "lock")) lock();
     else if (!strcmp(part, "rest")) { no_inherit(); long_paths(); big(); }
     else if (!strcmp(part, "cost")) cost();

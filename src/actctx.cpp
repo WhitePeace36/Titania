@@ -231,7 +231,7 @@ void tt_actctx_thread_init(void)
     auto it = m.find(t->serial);
     if (it != m.end()) { c = it->second; m.erase(it); __atomic_sub_fetch(&inherit_count, 1, __ATOMIC_RELEASE); }
     pthread_mutex_unlock(&inherit_lock);
-    if (c) act_push(c);
+    if (c && act_push(c)) act_stack[act_depth - 1].cookie = 0;   /* (tt_actctx_thread_ends) */
 }
 extern "C" {
 void tt_combase_winrt_thread_exit(uint64_t serial);
@@ -421,6 +421,13 @@ void tt_actctx_leave(int depth)   /* and what was activated since (0: all) */
     while (act_depth > depth) ctx_release(act_stack[--act_depth].ctx);
     act_publish();
     if (!act_depth) tt_actctx_used = false;
+}
+/* loader.cpp, a thread that ends: what was activated on it goes, also the context of the DLL whose DllMain it ended in; the one it was made
+ * with stays for the DLLs' detach calls (sweep422 inside, thread_that_leaves_A_active) */
+void tt_actctx_thread_ends(void)
+{
+    const int inherited = act_depth && !act_stack[0].cookie;
+    if (act_depth > inherited) tt_actctx_leave(inherited);
 }
 /* a reference of ours becomes one of the program's */
 static inline void ctx_give(actctx *c) { if (c) __atomic_add_fetch(&c->handles, 1, __ATOMIC_ACQ_REL); }
@@ -2364,6 +2371,18 @@ static HANDLE create(const WCHAR *source, bool from_module, HMODULE mod, LPCWSTR
     tt_set_last_error(0);
     return (HANDLE)c;
 }
+/* loader.cpp: a DLL's own context, from its manifest resource 2; NULL: it has none, or Windows would not make one of it */
+void *tt_actctx_of_dll(HMODULE dll)
+{
+    size_t len = 0;
+    char *xml = module_manifest(dll, (LPCWSTR)(uintptr_t)2, &len);
+    if (!xml) return nullptr;
+    free(xml);
+    const DWORD err = tt_get_last_error();
+    HANDLE h = create(nullptr, true, dll, (LPCWSTR)(uintptr_t)2, nullptr, false);
+    tt_set_last_error(err);
+    return h == INVALID_HANDLE_VALUE ? nullptr : h;
+}
 template <class T> static size_t actctx_min_size(DWORD flags)
 {
     size_t req = offsetof(T, lpSource) + sizeof(((T *)nullptr)->lpSource);
@@ -2431,6 +2450,7 @@ static WINAPI HANDLE tt_CreateActCtxA(const ACTCTXA_ *a)
 }
 static WINAPI void tt_AddRefActCtx(HANDLE h) { ctx_give(ctx_ref(h)); }
 static WINAPI void tt_ReleaseActCtx(HANDLE h) { ctx_release_handle(h); }
+void tt_actctx_release(void *h) { ctx_release_handle((HANDLE)h); }   /* loader_api.cpp: tt_actctx_of_dll's */
 static WINAPI BOOL tt_ZombifyActCtx(HANDLE h)
 {
     actctx *c = ctx_ref(h);

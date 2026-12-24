@@ -653,6 +653,7 @@ void tt_loader::module_free(tt_module *m)
 /* after the detach: the module leaves the lists, gives back its TLS slot and is unmapped, then releases what it held
  * outside its unit (the members are going too, possibly freed already) */
 extern "C" void tt_sxs_module_unloaded(const void *base);
+void tt_actctx_release(void *h);   /* src/actctx.cpp */
 static void finish_unload(tt_module *m, const std::vector<tt_module *> &unit)
 {
     notify_dll(m, 2 /* LDR_DLL_NOTIFICATION_REASON_UNLOADED */);
@@ -691,7 +692,10 @@ static void finish_unload(tt_module *m, const std::vector<tt_module *> &unit)
     tt_sxs_module_unloaded(c.base);
     tt_alt_res_unload((HMODULE)c.base);
     tt_unmap_view_local(c.base, true);
-    if (c.ldr) ddag_unlink_and_free(c.ldr->DdagNode);
+    if (c.ldr) {
+        tt_actctx_release(c.ldr->EntryPointActivationContext);   /* (NULL: it has none) */
+        ddag_unlink_and_free(c.ldr->DdagNode);
+    }
     tt_heap_free(c.ldr);
     free(c.unix_path);
     tt_heap_free(c.win_path);

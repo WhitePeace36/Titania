@@ -9360,10 +9360,35 @@ static const char *reason_name(DWORD reason)
  * as one that points into data, took the process down.) tt::AppCall is taken outside the guard: the guard then
  * notes the lock state of the program's code, sees a lock a Titania function below it holds, and the destructor
  * runs after a caught exception too. */
+void *tt_actctx_of_dll(HMODULE dll);   /* src/actctx.cpp */
+void *tt_actctx_hold(void *h);
+void tt_actctx_unhold(void *c);
+int tt_actctx_enter(void *c);
+void tt_actctx_leave(int depth);
+void tt_actctx_thread_ends(void);
+/* A DLL with a manifest resource 2 runs its TLS callbacks and its DllMain in the context of that manifest, over whatever is active (Windows:
+ * LDR_DATA_TABLE_ENTRY.EntryPointActivationContext; sweep422 inside). An exception ends in tt_seh_guard, so the context goes away then too. */
+namespace {
+struct OwnContext {
+    int depth = -1;
+    explicit OwnContext(const tt_module *m)
+    {
+        void *h = m->ldr ? m->ldr->EntryPointActivationContext : nullptr;
+        if (__builtin_expect(!h, 1)) return;
+        void *c = tt_actctx_hold(h);
+        if (!c) return;
+        depth = tt_actctx_enter(c);
+        tt_actctx_unhold(c);
+    }
+    ~OwnContext() { if (depth >= 0) tt_actctx_leave(depth); }
+    OwnContext(const OwnContext &) = delete;
+};
+}
 BOOL tt_loader::call_dllmain(tt_module *m, DWORD reason, void *reserved)
 {
     dllmain_call c = { tt_module_entry(m), m, reason, reserved, TRUE };
     if (!c.ep) return TRUE;
+    OwnContext own(m);
     tt::AppCall app;   /* the program's code under the loader lock: the thread can be stopped here, as on Windows */
     DWORD code = 0;
     if (!tt_seh_guard(dllmain_run, &c, nullptr, nullptr, &code)) {
@@ -9386,6 +9411,7 @@ void tt_loader::call_tls_callbacks(tt_module *m, DWORD reason)
 {
     void *cbs = tls_callbacks(m);
     if (!cbs) return;
+    OwnContext own(m);
     tt::AppCall app;   /* the program's code under the loader lock: the thread can be stopped here, as on Windows */
     tls_call c = { m, reason, cbs };
     DWORD code = 0;
@@ -9473,6 +9499,8 @@ static bool init_module_rec(tt_module *m, std::vector<tt_module *> &visiting, vo
         if (m->ldr->DdagNode) __atomic_store_n(&m->ldr->DdagNode->State, LdrModulesInitializing, __ATOMIC_RELEASE);
         if (m != tt_main_module && !m->exe_as_library)
             __atomic_fetch_or(&m->ldr->Flags, LDRP_PROCESS_ATTACH_CALLED, __ATOMIC_RELEASE);
+        if (m != tt_main_module && !m->ldr->EntryPointActivationContext && (tt_module_entry(m) || tls_callbacks(m)))
+            m->ldr->EntryPointActivationContext = tt_actctx_of_dll((HMODULE)m->base);
     }
     call_tls_callbacks(m, DLL_PROCESS_ATTACH);
     if (m != tt_main_module && tt_module_entry(m)) {
@@ -9542,6 +9570,7 @@ void tt_loader_unlock_for_thread_exit(void)
     bool owns_lock = ((pid_t)__atomic_load_n(&tt_loader_lock.__data.__owner, __ATOMIC_ACQUIRE) == me);
     if (!owns_lock && !tl_attaching_top && !tl_snap_top) return;
     if (!owns_lock) pthread_mutex_lock(&tt_loader_lock);
+    tt_actctx_thread_ends();
     while (tls_attaching_frame *af = tl_attaching_top) {
         tl_attaching_top = af->prev;
         if (af->m) af->m->attaching = false;
@@ -9745,6 +9774,7 @@ void tt_thread_attach_all(tt_thread *t, DWORD reason)
             return;
     }
     if (reason == DLL_THREAD_ATTACH) tt_actctx_thread_init();
+    else tt_actctx_thread_ends();
     pthread_mutex_lock(&tt_loader_lock);
     /* Snapshot & pin module refs before invoking DllMain/TLS callbacks: tt_loader_lock is recursive,
      * so a callback calling FreeLibrary could otherwise unlink and free m or m->next mid-walk.
