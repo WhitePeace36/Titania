@@ -1473,8 +1473,6 @@ bool tt_user_xproc_set_foreground(HWND h, const uint8_t *tok, size_t n)
     if (!w || w->destroyed || tt_is_child(w) || !w->enabled || (w->style & WS_DISABLED) || w->message_only || !w->thread)
         return false;
     if (desktop_window_obj(h) != get_input_desktop_obj()) return false;
-    __atomic_store_n(&desktop_fg, false, __ATOMIC_RELEASE);
-    xproc_fg_clear();
     if (tok && n > 0 && n < 512) {
         char tbuf[512];
         memcpy(tbuf, tok, n);
@@ -1482,9 +1480,13 @@ bool tt_user_xproc_set_foreground(HWND h, const uint8_t *tok, size_t n)
         tt_wl_set_activation_token(tbuf);
     }
     if (tt_wl_available()) {
-        if (w->wl) return tt_wl_activate(w->wl) != 0;
-        return tt_wl_may_activate();
+        if (!(w->wl ? (tt_wl_activate(w->wl) != 0) : tt_wl_may_activate())) return false;
+        __atomic_store_n(&desktop_fg, false, __ATOMIC_RELEASE);
+        xproc_fg_clear();
+        return true;
     }
+    __atomic_store_n(&desktop_fg, false, __ATOMIC_RELEASE);
+    xproc_fg_clear();
     HWND cur_fg = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
     if (cur_fg == h) {
         tt_wnf_foreground_hwnd(true, h);
@@ -1493,12 +1495,22 @@ bool tt_user_xproc_set_foreground(HWND h, const uint8_t *tok, size_t n)
     if (cur_fg) {
         tt_window *cur_w = tt_window_get(cur_fg);
         if (cur_w && !cur_w->destroyed && cur_w->thread && cur_w->thread != w->thread) {
+            DWORD cur_tid = (DWORD)cur_w->thread->tid;
+            HWND fh = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
+            if (fh && focus_within(cur_fg)) {
+                if (__atomic_compare_exchange_n(&focus_hwnd, &fh, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                    bg_focus_swap_queue(cur_tid, fh);
+            }
             HWND exp_fg = cur_fg;
             if (__atomic_compare_exchange_n(&active_hwnd, &exp_fg, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
                 queue_async_fg(cur_w, false, true, (DWORD)w->thread->tid, true);
         }
     }
-    __atomic_store_n(&pending_fg_hwnd, h, __ATOMIC_RELEASE);
+    HWND old_pfg = __atomic_exchange_n(&pending_fg_hwnd, h, __ATOMIC_ACQ_REL);
+    if (old_pfg && old_pfg != h && old_pfg != cur_fg) {
+        if (tt_window *opfw = tt_window_get(old_pfg); opfw && !opfw->destroyed && opfw->thread && opfw->thread != w->thread)
+            queue_async_fg(opfw, false, true, (DWORD)w->thread->tid, false);
+    }
     queue_async_fg(w, true, true, 0, false);
     tt_wnf_foreground_hwnd(true, h);
     return true;
@@ -1524,15 +1536,26 @@ static WINAPI BOOL tt_SetForegroundWindow(HWND h)
         }
         if (!tt_xwin_set_foreground(owner, h, tok)) return FALSE;
         if (!tt_wl_available()) {
+            HWND old_pfg = __atomic_exchange_n(&pending_fg_hwnd, (HWND)NULL, __ATOMIC_ACQ_REL);
             HWND cur = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
             if (cur) {
                 tt_window *cw = tt_window_get(cur);
                 if (cw && !cw->destroyed && own_input_queue(cw)) activate_change(nullptr);
                 else if (cw && !cw->destroyed && cw->thread) {
+                    DWORD cur_tid = (DWORD)cw->thread->tid;
+                    HWND fh = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
+                    if (fh && focus_within(cur)) {
+                        if (__atomic_compare_exchange_n(&focus_hwnd, &fh, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                            bg_focus_swap_queue(cur_tid, fh);
+                    }
                     HWND exp = cur;
                     if (__atomic_compare_exchange_n(&active_hwnd, &exp, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
                         queue_async_fg(cw, false, true, 0, true);
                 }
+            }
+            if (old_pfg && old_pfg != cur) {
+                if (tt_window *opfw = tt_window_get(old_pfg); opfw && !opfw->destroyed && opfw->thread)
+                    queue_async_fg(opfw, false, true, 0, false);
             }
         }
         return TRUE;
@@ -1831,7 +1854,7 @@ extern "C" void tt_user32_on_attach_input(DWORD from, DWORD to, bool attach)
         bool gf_mine = !gfw_tid || same_input_queue(from, gfw_tid) || same_input_queue(to, gfw_tid);
         if (to_act) {
             tt_window *aw = tt_window_get(to_act);
-            if (ga_mine && aw && !aw->destroyed) set_active(aw);
+            if (ga_mine && aw && !aw->destroyed) { set_active(aw); tt_wnf_foreground_update(aw->hwnd); }
             thread_active_set(from, to_act);
             thread_active_set(to, to_act);
         }
@@ -2111,7 +2134,7 @@ WINAPI HWND tt_user32::tt_SetFocus(HWND h)
                             bg_focus_swap_queue((DWORD)caw->thread->tid, fh);
                     }
                 }
-                if (can_fg) set_active(top);
+                if (can_fg) { set_active(top); tt_wnf_foreground_update(top_h); }
                 set_thread_active(top, top_h);
                 if (steal_local_fg) {
                     if (tt_window *caw = tt_window_get(cur_act); caw && !caw->destroyed && caw->thread)

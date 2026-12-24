@@ -7,8 +7,8 @@
  * reads to deliver input only to the foreground process (GameInputDefaultFocusPolicy): with no foreground
  * process it blocks every client. user32 publishes it when a window of the process is activated (the
  * compositor's keyboard focus; ShowWindow/SetForegroundWindow without a compositor) and clears it when that
- * ends. It is session-wide: a session table (tt_session_shm_name "wnf") holding one 64-bit word, change stamp
- * << 32 | pid, and a futex sequence that every change bumps. A pid that is gone reads as 0.
+ * ends. It is session-wide: a session table (tt_session_shm_name "wnf2") holding a 64-bit word (change stamp
+ * << 32 | pid), a foreground HWND word (hwnd << 32 | stamp), and a futex sequence that every change bumps. A pid that is gone reads as 0.
  *
  * Every other state is one that was never written: no data, change stamp 0, and a subscription that never
  * fires. Callbacks run on one Titania thread per process (a Windows thread, as ntdll's WNF worker), in
@@ -142,12 +142,12 @@ page *map_page()
     if (shared_state) return shared;
     char name[96]; uint64_t cookie = 0;
     void *p = MAP_FAILED;
-    int fd = tt_session_shm_name(name, sizeof name, "wnf", &cookie) ? tt_session_shm_open(name) : -1;
+    int fd = tt_session_shm_name(name, sizeof name, "wnf2", &cookie) ? tt_session_shm_open(name) : -1;
     if (fd >= 0) {
         struct stat st;
         if (!fstat(fd, &st) && st.st_uid == getuid() && !(st.st_mode & 077) && tt_fd_fill(fd, sizeof(page)))
             p = mmap(NULL, sizeof(page), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        if (p == MAP_FAILED) close(fd);   /* (else open for good: its flock says the page is in use, xwindow.cpp's sweep) */
+        if (p == MAP_FAILED) { close(fd); fd = -1; }   /* (else open for good: its flock says the page is in use, xwindow.cpp's sweep) */
     }
     if (p != MAP_FAILED) {
         /* a table of another layout (another Titania version in the session): not ours to read; a private page */
@@ -155,6 +155,7 @@ page *map_page()
         page *pg = (page *)p;
         if (!__atomic_compare_exchange_n(&pg->magic, &zero, MAGIC, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) && zero != MAGIC) {
             munmap(p, sizeof(page));
+            if (fd >= 0) { close(fd); fd = -1; }
             p = MAP_FAILED;
         }
     }

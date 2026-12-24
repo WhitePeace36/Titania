@@ -77,6 +77,7 @@ enum {
     M_MAKE_SECOND = WM_APP + 8,
     M_SETFG_OTHER = WM_APP + 9,
     M_ACTAPP_CNT = WM_APP + 10,
+    M_SETFOCUS_SELF = WM_APP + 11,
 };
 
 static LONG peer_posts;
@@ -105,6 +106,7 @@ static LRESULT CALLBACK peer_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     if (m == M_SETFG_OTHER) return (LRESULT)SetForegroundWindow((HWND)wp);
     if (m == M_ACTAPP_CNT) return (LRESULT)(wp ? peer_actapp_on : peer_actapp_off);
+    if (m == M_SETFOCUS_SELF) return (LRESULT)SetFocus(h);
     return DefWindowProcW(h, m, wp, lp);
 }
 
@@ -213,6 +215,18 @@ static void test_multi7(void)
     LRESULT nest = SendMessageW(h, M_CALLBACK, (WPARAM)local, 34);
     CHECK(nest == 42, "multi7: nested send got %ld want 42", (long)nest);
     DestroyWindow(local);
+
+    /* Owner-side idle eviction: saturate all 64 peer slots, wait > 1 s, then a new send must evict an idle slot. */
+    xmtest_t xt = (xmtest_t)GetProcAddress(GetModuleHandleW(L"user32.dll"), "TitaniaXmTest");
+    if (xt) {
+        int sat = (int)xt(1, h, NULL, 0, NULL, 0, 64, 0);
+        CHECK(sat == 64, "multi7: saturate got %d want 64", sat);
+        Sleep(1050);
+        DWORD_PTR ev_res = 0;
+        BOOL ev_ok = SendMessageTimeoutW(h, M_ADD, 20, 22, SMTO_NORMAL, 1500, &ev_res);
+        CHECK(ev_ok && ev_res == 42, "multi7: post-idle-evict send ok=%d res=%lu", ev_ok, (unsigned long)ev_res);
+        xt(1, NULL, NULL, 0, NULL, 0, 0, 0);
+    }
 
     finish_child(&pi, h);
     printf("multi7: 70 threads in %lu ms\n", dt);
@@ -343,13 +357,75 @@ static LRESULT CALLBACK loc_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     return DefWindowProcW(h, m, wp, lp);
 }
 
+static HWND xt_win;
+static HANDLE xt_ready, xt_quit;
+static volatile LONG xt_killfocus;
+static HWND volatile xt_cur_focus;
+static LRESULT CALLBACK xt_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_KILLFOCUS) {
+        InterlockedIncrement(&xt_killfocus);
+        xt_cur_focus = GetFocus();
+    }
+    if (m == WM_APP + 20) {
+        xt_cur_focus = GetFocus();
+        return (LRESULT)xt_cur_focus;
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+static DWORD WINAPI xt_thread(void *arg)
+{
+    (void)arg;
+    WNDCLASSW wc = { 0, xt_proc, 0, 0, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, L"FXP1440Xt" };
+    RegisterClassW(&wc);
+    xt_win = CreateWindowExW(0, wc.lpszClassName, L"xt", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                             60, 60, 160, 120, NULL, NULL, NULL, NULL);
+    SetForegroundWindow(xt_win);
+    SetFocus(xt_win);
+    pump();
+    SetEvent(xt_ready);
+    while (MsgWaitForMultipleObjects(1, &xt_quit, FALSE, 5000, QS_ALLINPUT) == WAIT_OBJECT_0 + 1) pump();
+    DestroyWindow(xt_win);
+    xt_win = NULL;
+    return 0;
+}
+
+static void plant_stale_wnf_shm(char *out_path, size_t cap)
+{
+    out_path[0] = 0;
+    WIN32_FIND_DATAA fd;
+    HANDLE ff = FindFirstFileA("Z:\\dev\\shm\\titania-*-hwnd", &fd);
+    if (ff == INVALID_HANDLE_VALUE) return;
+    FindClose(ff);
+    size_t n = strlen(fd.cFileName);
+    if (n <= 5 || strcmp(fd.cFileName + n - 5, "-hwnd") != 0) return;
+    if (strlen("Z:\\dev\\shm\\") + n >= cap) return;
+    strcpy(out_path, "Z:\\dev\\shm\\");
+    strcat(out_path, fd.cFileName);
+    strcpy(out_path + strlen(out_path) - 5, "-wnf");
+    HANDLE f = CreateFileA(out_path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f != INVALID_HANDLE_VALUE) {
+        unsigned char old_page[24] = { 'T', 'w', 'n', 'f' };
+        DWORD wr = 0;
+        WriteFile(f, old_page, sizeof old_page, &wr, NULL);
+        CloseHandle(f);
+    } else {
+        out_path[0] = 0;   /* pre-existing file: don't delete */
+    }
+}
+
 static void test_wnd8_11(void)
 {
     WNDCLASSW wc = { 0, loc_proc, 0, 0, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, L"FXP1440Loc" };
     RegisterClassW(&wc);
-    HWND w1 = CreateWindowExW(0, wc.lpszClassName, L"w1", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+    HWND w1 = CreateWindowExW(0, wc.lpszClassName, L"w1", WS_OVERLAPPEDWINDOW,
                               20, 20, 200, 150, NULL, NULL, NULL, NULL);
     CHECK(w1 != NULL, "wnd8_11: w1 create failed");
+    /* Review #1: stale pre-upgrade 'Twnf' /dev/shm/...-wnf must not break 'wnf2' cross-process foreground. */
+    char stale_wnf[260];
+    plant_stale_wnf_shm(stale_wnf, sizeof stale_wnf);
+    CHECK(stale_wnf[0] != 0, "wnd8_11: could not plant stale -wnf file");
+    ShowWindow(w1, SW_SHOW);
     CHECK(SetForegroundWindow(w1), "wnd8_11: local SetForegroundWindow(w1) failed");
     pump();
     CHECK(GetForegroundWindow() == w1, "wnd8_11: local GetForegroundWindow=%lx want %lx", N(GetForegroundWindow()), N(w1));
@@ -399,6 +475,10 @@ static void test_wnd8_11(void)
     CHECK(w2b != NULL, "wnd8: peer second window failed");
     CHECK(GetForegroundWindow() == w2b, "wnd8: after P2 intra-switch GetForegroundWindow=%lx want %lx", N(GetForegroundWindow()), N(w2b));
 
+    /* Review #4: SetFocus(other_top) in P2 calls set_active() directly and must update remote GetForegroundWindow(). */
+    SendMessageW(w2, M_SETFOCUS_SELF, 0, 0);
+    CHECK(GetForegroundWindow() == w2, "wnd8: after P2 SetFocus(w2) GetForegroundWindow=%lx want %lx", N(GetForegroundWindow()), N(w2));
+
     /* WND-11 reverse: P2 brings P1's window w1 back to the foreground. */
     loc_actapp_on = 0;
     BOOL back = (BOOL)SendMessageW(w2, M_SETFG_OTHER, (WPARAM)w1, 0);
@@ -407,9 +487,22 @@ static void test_wnd8_11(void)
     CHECK(GetForegroundWindow() == w1 && loc_actapp_on >= 1,
           "wnd11: P1 not reactivated (fg=%lx actapp_on=%ld)", N(GetForegroundWindow()), loc_actapp_on);
 
-    /* Bring P2 back to foreground, then kill P2: P1 must NOT see a stale HWND. */
-    CHECK(SetForegroundWindow(w2), "wnd11: re-foreground w2 failed");
-    pump();
+    /* Review #3: caller cross-thread headless deactivation hands focus_hwnd to bg_focus_map so xt_win gets WM_KILLFOCUS. */
+    xt_ready = CreateEventA(NULL, FALSE, FALSE, NULL);
+    xt_quit = CreateEventA(NULL, FALSE, FALSE, NULL);
+    xt_killfocus = 0;
+    HANDLE xtt = CreateThread(NULL, 64 * 1024, xt_thread, NULL, 0, NULL);
+    WaitForSingleObject(xt_ready, 5000);
+    CHECK(xt_win != NULL && GetForegroundWindow() == xt_win, "wnd11(xt): xt_win not foreground (%lx)", N(GetForegroundWindow()));
+    CHECK(SetForegroundWindow(w2), "wnd11(xt): cross-thread caller SetForegroundWindow(w2) failed");
+    UNTIL(xt_killfocus >= 1);
+    HWND xtf = (HWND)(ULONG_PTR)SendMessageW(xt_win, WM_APP + 20, 0, 0);
+    CHECK(xt_killfocus >= 1 && xtf == NULL, "wnd11(xt): xt_win killfocus=%ld focus=%lx want >=1, 0", xt_killfocus, N(xtf));
+    SetEvent(xt_quit);
+    WaitForSingleObject(xtt, 5000);
+    CloseHandle(xtt); CloseHandle(xt_ready); CloseHandle(xt_quit);
+
+    /* Kill P2 while P2 is foreground: P1 must NOT see a stale HWND. */
     CHECK(GetForegroundWindow() == w2, "wnd8: GetForegroundWindow before peer exit=%lx want %lx", N(GetForegroundWindow()), N(w2));
     finish_child(&pi, w2);
     CHECK(GetForegroundWindow() == NULL, "wnd8: stale GetForegroundWindow=%lx after peer exit", N(GetForegroundWindow()));
@@ -417,6 +510,7 @@ static void test_wnd8_11(void)
     gi.cbSize = sizeof gi;
     CHECK(!GetGUIThreadInfo(0, &gi), "wnd8: GetGUIThreadInfo(0) succeeded after peer exit");
 
+    if (stale_wnf[0]) DeleteFileA(stale_wnf);
     DestroyWindow(w1);
 }
 

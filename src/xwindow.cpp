@@ -695,7 +695,9 @@ bool evict_idle_locked(pid_t match_pid)
     best->idle = false;
     best->counted = false;
     peer_drop_locked(best->pid);
-    shutdown(best->sock, SHUT_RDWR);
+    /* SHUT_RD wakes poll and makes future client writes fail with EPIPE, while keeping any
+     * packet queued right before shutdown readable and the reply half open so xm_thread drains it. */
+    shutdown(best->sock, SHUT_RD);
     return true;
 }
 bool peer_take(pid_t pid)
@@ -759,10 +761,12 @@ static void *xm_thread(void *arg)
             s->idle_since = xm_now_ms();
         }
         int pr = tt_poll_fd_eintr(sock, POLLIN, -1);
+        bool closing = false;
         {
             tt::ScopedLock l(xm_peer_lock);
             s->idle = false;
-            if (s->closing || pr <= 0) break;
+            closing = s->closing;
+            if (pr <= 0 && !closing) break;
         }
         if (!tt_xm_read(sock, &h, &in)) break;
         tt_xm_hdr r = {}; r.op = h.op; r.hwnd = h.hwnd; r.msg = h.msg;
@@ -772,6 +776,7 @@ static void *xm_thread(void *arg)
         else
             tt_user_xm_serve(&h, in.data(), in.size(), &r, &out, sock, peer);
         if (r.op && !tt_xm_write(sock, &r, out.data(), out.size())) break;   /* op 0: answered already (by the window's thread) */
+        if (closing) break;
     }
     {
         tt::ScopedLock l(xm_peer_lock);
