@@ -510,14 +510,23 @@ static bool class_taken_ver(const WCHAR *ver_name, HINSTANCE inst, bool global, 
  * (a window takes its creating API's), else the class's fixed kind (0 ANSI, 1 Unicode) */
 WNDPROC tt_system_class_proc(const WCHAR *name, int *wnd_extra, UINT *style, int *kind);
 bool tt_comctl32_register(const WCHAR *name);   /* comctl32.cpp */
-/* a system class's procedure as a caller of a kind sees it: the default procedures exist in both, in user32's image */
-WNDPROC tt_user32::dual_proc(WNDPROC p, bool unicode)
+/* a system class's procedure as a caller of a kind sees it: distinct A and W in-image addresses */
+WNDPROC tt_user32::dual_defproc_only(WNDPROC p, bool unicode)
 {
-    if (is_builtin_proc((const void *)p, tt_defdlgproc_w))
+    if (is_builtin_proc((const void *)p, tt_defdlgproc_w) || is_builtin_proc((const void *)p, tt_defdlgproc_a))
         return unicode ? pe_defproc(PE_DEFDLG_W, (WNDPROC)tt_defdlgproc_w) : pe_defproc(PE_DEFDLG_A, (WNDPROC)tt_defdlgproc_a);
-    if (is_builtin_proc((const void *)p, (const void *)tt_DefWindowProcW))
+    if (is_builtin_proc((const void *)p, (const void *)tt_DefWindowProcW) || is_builtin_proc((const void *)p, (const void *)tt_DefWindowProcA))
         return unicode ? pe_defproc(PE_DEFWND_W, tt_DefWindowProcW) : pe_defproc(PE_DEFWND_A, tt_DefWindowProcA);
     return p;
+}
+WNDPROC tt_user32::dual_proc(WNDPROC p, bool unicode)
+{
+    WNDPROC d = dual_defproc_only(p, unicode);
+    if (d != p) return d;
+    if (is_builtin_proc((const void *)p, tt_defdlgproc_w) || is_builtin_proc((const void *)p, tt_defdlgproc_a) ||
+        is_builtin_proc((const void *)p, (const void *)tt_DefWindowProcW) || is_builtin_proc((const void *)p, (const void *)tt_DefWindowProcA))
+        return d;
+    return dual_ctrl_proc(p, unicode);
 }
 /* SxS versioned class names (e.g. "6.0.19041.3636!Button") resolve to the unversioned class name */
 static const WCHAR *unversion_class_name(const WCHAR *name)
@@ -638,7 +647,7 @@ tt_class *tt_user32::find_or_system_class(const class_key &k, bool any, tt_class
     for (const auto &e : plain)
         if (!proc && !wcscmp_ci(sys_name, (const WCHAR *)e.name)) { proc = (WNDPROC)tt_DefWindowProcW; style = e.style; extra = e.extra; }
     if (proc) {
-        proc = dual_proc(proc, true);
+        proc = dual_defproc_only(proc, true);
         typedef HCURSOR (WINAPI *lc_t)(HINSTANCE, LPCWSTR);
         static void *lc_slot;
         auto pLoadCursorW = (lc_t)tt_cached_builtin(&lc_slot, "user32", "LoadCursorW");
@@ -671,7 +680,7 @@ tt_class *tt_user32::find_class_of(const void *name, HINSTANCE inst, bool unicod
  * procedures on Windows), an application's procedure of the other kind is a procedure handle */
 static WNDPROC class_proc_for(const tt_class *c, bool want)
 {
-    if (!c->dual) return proc_for(c->proc, c->unicode, want, !c->system && c->global && c->unicode);
+    if (!c->dual) return proc_for(c->proc, c->unicode, want, c->global || c->system);
     WNDPROC p = dual_proc(c->proc, want);
     return p != c->proc ? p : proc_out(p);
 }
@@ -744,29 +753,33 @@ static std::unordered_map<ATOM, std::u16string> leaked_class_atoms;   /* version
 extern "C" BOOL tt_user32_class_atom_name(ATOM atom, WCHAR *buf, size_t cap, size_t *len_out)
 {
     if (!atom || !buf || !cap) return FALSE;
+    WCHAR tmp[256];
+    size_t n = 0;
+    bool found = false;
     pthread_mutex_lock(&win_lock);
     for (tt_class *c = classes; c; c = c->next) {
         if (c->atom == atom) {
-            size_t n = 0;
-            while (n + 1 < cap && n < 255 && c->name[n]) { buf[n] = c->name[n]; n++; }
-            buf[n] = 0;
-            if (len_out) *len_out = n;
-            pthread_mutex_unlock(&win_lock);
-            return TRUE;
+            while (n + 1 < cap && n < 255 && c->name[n]) { tmp[n] = c->name[n]; n++; }
+            found = true;
+            break;
         }
     }
-    auto it = leaked_class_atoms.find(atom);
-    if (it != leaked_class_atoms.end()) {
-        size_t n = it->second.size();
-        if (n >= cap) n = cap - 1;
-        if (n) memcpy(buf, it->second.data(), n * sizeof(WCHAR));
-        buf[n] = 0;
-        if (len_out) *len_out = n;
-        pthread_mutex_unlock(&win_lock);
-        return TRUE;
+    if (!found) {
+        auto it = leaked_class_atoms.find(atom);
+        if (it != leaked_class_atoms.end()) {
+            n = it->second.size();
+            if (n >= cap) n = cap - 1;
+            if (n > 255) n = 255;
+            if (n) memcpy(tmp, it->second.data(), n * sizeof(WCHAR));
+            found = true;
+        }
     }
     pthread_mutex_unlock(&win_lock);
-    return FALSE;
+    if (!found) return FALSE;
+    if (n) memcpy(buf, tmp, n * sizeof(WCHAR));
+    buf[n] = 0;
+    if (len_out) *len_out = n;
+    return TRUE;
 }
 #define MAX_CLASS_EXTRA 0x100000   /* bytes of cbClsExtra/cbWndExtra: more is a garbage value */
 /* dual: a system class, both kinds (set before the class can be found: review 99 L5, a window made by

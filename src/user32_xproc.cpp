@@ -1284,8 +1284,10 @@ void tt_user_xm_serve(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_xm_hdr 
 {
     HWND h = (HWND)(uintptr_t)q->hwnd;
     if (q->op == XM_U32_FG) {
-        if (!n && peer > 0 && h)
+        if (!n && peer > 0 && h) {
             __atomic_store_n(&xproc_fg, pack_xproc_fg(peer, h), __ATOMIC_RELEASE);
+            xproc_focus_lost();
+        }
         return;
     }
     if (q->op == XM_U32_RAWMOUSE) {

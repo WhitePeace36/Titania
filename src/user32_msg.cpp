@@ -1776,7 +1776,9 @@ static WINAPI __attribute__((noinline, cold)) LRESULT dispatch_timer_slow(const 
     DWORD code = 0;
     tt_seh_guard([](void *a) {
         TimerCall *c = (TimerCall *)a;
-        c->proc(c->hwnd, c->msg, c->id, c->time);
+        tt_window *w = c->hwnd ? tt_window_get(c->hwnd) : nullptr;
+        if (w) call_timer_in_ctx(w, c->proc, c->hwnd, c->msg, c->id, c->time);
+        else c->proc(c->hwnd, c->msg, c->id, c->time);
     }, &tc, nullptr, nullptr, &code);
     return 0;
 }

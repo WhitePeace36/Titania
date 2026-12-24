@@ -24,8 +24,13 @@ extern "C" void tt_shell_window_destroyed(HWND h);
 extern "C" { void tt_clip_window_destroyed(HWND h); void tt_window_glass_destroyed(HWND h); }
 extern "C" void tt_user32_focus_window_destroyed(HWND h);
 extern "C" void tt_user32_purge_window_msgs(tt_thread *t, HWND h);
+extern __thread bool tt_actctx_used;
+void *tt_actctx_hold(void *h);
+void tt_actctx_unhold(void *c);
 uint32_t tt_user32::win_live_count = 0;
 uint32_t tt_user32::win_peak_count = 0;
+uint32_t tt_user32::win_actctx_count = 0;
+void *tt_user32::win_actctx[MAX_WINDOWS];
 static int free_slot_hint = 1;                     /* protected by win_lock */
 static std::unordered_set<HWND> promoted_owners;   /* protected by win_lock */
 struct zlist { tt_window *first = nullptr, *last = nullptr; };
@@ -180,15 +185,27 @@ static void zlist_insert_by_zorder_locked(tt_window *w)
     zlist_unlink_locked(w);
     tt_window **first = nullptr, **last = nullptr, *zp = nullptr; uint8_t kind = 0;
     zlist_endpoints_locked(w->parent, w->message_only, &zp, &kind, &first, &last, true);
-    if (!*first || w->zorder <= (*first)->zorder) {
+    auto before = [&](const tt_window *a, const tt_window *b) {
+        return kind == 1 ? z_above(a, b) : (a->zorder <= b->zorder);
+    };
+    if (!*first || before(w, *first)) {
         zlist_place_between_locked(w, first, last, nullptr, *first, zp, kind, w->parent);
-    } else if (w->zorder >= (*last)->zorder) {
+    } else if (!before(w, *last)) {
         zlist_place_between_locked(w, first, last, *last, nullptr, zp, kind, w->parent);
     } else {
         tt_window *c = *first;
-        while (c && c->zorder <= w->zorder) c = c->next_sib;
+        while (c && !before(w, c)) c = c->next_sib;
         zlist_place_between_locked(w, first, last, c ? c->prev_sib : *last, c, zp, kind, w->parent);
     }
+}
+tt_window *tt_user32::zlist_first_locked(HWND parent)
+{
+    if (!parent) return top_zlist.first;
+    int pi = hwnd_index(parent);
+    tt_window *p = (pi >= 0) ? __atomic_load_n(&windows[pi], __ATOMIC_ACQUIRE) : nullptr;
+    if (p && (uint32_t)(uintptr_t)p->hwnd == (uint32_t)(uintptr_t)parent) return p->first_child;
+    auto it = foreign_zlists.find(parent);
+    return it != foreign_zlists.end() ? it->second.first : nullptr;
 }
 static void zlist_detach_children_locked(tt_window *w)
 {
@@ -510,6 +527,15 @@ static void sent_drop_to(tt_window *w)
     queue_ref ref(w->thread);
     if (ref.q != &dead_queue) sent_drop_waiting(ref.q, w->hwnd);
 }
+static void win_actctx_release(int idx)
+{
+    if (idx < 0) return;
+    if (void *ac = __atomic_exchange_n(&win_actctx[idx], (void *)nullptr, __ATOMIC_ACQ_REL)) {
+        __atomic_sub_fetch(&win_actctx_count, 1, __ATOMIC_RELEASE);
+        ::tt_actctx_unhold(ac);
+    }
+}
+
 static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWORD style, int x, int y, int cx, int cy,
                           HWND parent, HMENU menu, HINSTANCE inst, void *param, bool unicode, bool kind)
 {
@@ -589,7 +615,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
             if (!tt_window_get(parent)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
         }
     }
-    WNDPROC win_proc = cls_now.dual ? dual_proc(cls_now.proc, kind) : cls_now.proc;
+    WNDPROC win_proc = cls_now.dual ? dual_defproc_only(cls_now.proc, kind) : cls_now.proc;
     /* the program's title, read before win_lock is taken: a fault under the lock would leave it locked for good.
      * ANSI resource-ordinal escape {0xFF, lo, hi} (used by Static SS_BITMAP/SS_ICON) maps to {0xFFFF, id, 0}. */
     WCHAR *text = nullptr;
@@ -617,7 +643,9 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
      * WNDCLASS never appeared) */
     HMENU class_menu = !menu && !tt_is_child_style(style) ? load_class_menu(cls, inst) : NULL;
     if (class_menu) menu = class_menu;
+    void *create_actctx = __builtin_expect(::tt_actctx_used, 0) ? ::tt_actctx_hold(nullptr) : nullptr;
     auto fail = [&](DWORD err) {
+        if (create_actctx) ::tt_actctx_unhold(create_actctx);
         free(extra); free(w); free(text); tt_menu_window_destroyed(NULL, class_menu);
         tt_set_last_error(err);
         return (HWND)NULL;
@@ -702,6 +730,8 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     w->normal_rect = w->rect;
     w->has_normal_rect = true;
     w->client = (RECT){ 0, 0, 0, 0 };
+    __atomic_store_n(&win_actctx[idx], create_actctx, __ATOMIC_RELEASE);
+    if (create_actctx) __atomic_add_fetch(&win_actctx_count, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&windows[idx], w, __ATOMIC_RELEASE);
     uint32_t live = __atomic_add_fetch(&win_live_count, 1, __ATOMIC_RELEASE);
     uint32_t peak = __atomic_load_n(&win_peak_count, __ATOMIC_RELAXED);
@@ -741,6 +771,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
             tt_window_glass_destroyed(w->hwnd);
             { extern void tt_scroll_forget(HWND); tt_scroll_forget(w->hwnd); }   /* tt_scroll_created ran above */
             tt_menu_window_destroyed(w->hwnd, class_menu);
+            win_actctx_release(idx);
             pthread_mutex_lock(&win_lock);
             if (windows[idx] == w) {
                 __atomic_store_n(&windows[idx], (tt_window *)NULL, __ATOMIC_RELEASE);
@@ -1056,6 +1087,7 @@ void tt_user32::upd_changed(tt_window *w)
 /* add a region (client coordinates, NULL: the whole client area) to the update region */
 static void upd_add(tt_window *w, const pixman_region32_t *r, bool erase)
 {
+    if (w->destroying || w->destroyed) return;
     if (!w->update) { w->update = new pixman_region32_t; pixman_region32_init(w->update); }
     RECT vis = visible_client_bounds(w);
     pixman_region32_t c;
@@ -1064,16 +1096,27 @@ static void upd_add(tt_window *w, const pixman_region32_t *r, bool erase)
     else
         pixman_region32_init(&c);
     auto clip_erase_region = [&](pixman_region32_t *reg) {
-        if (!(w->style & 0x02000000u /* WS_CLIPCHILDREN */)) return;
-        for (tt_window *k : visible_children(w)) {
+        if (!(w->style & 0x02000000u /* WS_CLIPCHILDREN */) || !w->first_child) return;
+        const pixman_box32_t *ext = pixman_region32_extents(reg);
+        if (ext->x1 >= ext->x2 || ext->y1 >= ext->y2) return;
+        RECT hits[16]; int nh = 0; std::vector<RECT> extra;
+        pthread_mutex_lock(&win_lock);
+        for (tt_window *k = w->first_child; k; k = k->next_sib) {
+            if (k->destroyed || !k->visible || !tt_is_child(k) || k->parent != w->hwnd) continue;
             RECT krc = tt_rect_load(&k->rect);
-            int kw = krc.right - krc.left, kh = krc.bottom - krc.top;
-            if (kw <= 0 || kh <= 0) continue;
+            if (krc.right <= krc.left || krc.bottom <= krc.top) continue;
+            if (krc.right <= ext->x1 || krc.left >= ext->x2 || krc.bottom <= ext->y1 || krc.top >= ext->y2) continue;
+            if (nh < 16) hits[nh++] = krc; else extra.push_back(krc);
+        }
+        pthread_mutex_unlock(&win_lock);
+        auto sub_one = [&](const RECT &krc) {
             pixman_region32_t kr;
-            pixman_region32_init_rect(&kr, krc.left, krc.top, (unsigned)kw, (unsigned)kh);
+            pixman_region32_init_rect(&kr, krc.left, krc.top, (unsigned)(krc.right - krc.left), (unsigned)(krc.bottom - krc.top));
             pixman_region32_subtract(reg, reg, &kr);
             pixman_region32_fini(&kr);
-        }
+        };
+        for (int i = 0; i < nh && pixman_region32_not_empty(reg); i++) sub_one(hits[i]);
+        for (const RECT &krc : extra) { if (!pixman_region32_not_empty(reg)) break; sub_one(krc); }
     };
     if (r) {
         if (tt_is_child(w)) {
@@ -1131,7 +1174,7 @@ std::vector<tt_window *> tt_user32::visible_children(tt_window *w)
  * its children. rgn: client coordinates (it may reach into the frame), NULL: the whole window. */
 static void redraw_rgn(tt_window *w, const pixman_region32_t *rgn, UINT f, int depth = 0)
 {
-    if (!w || depth > 64) return;
+    if (!w || w->destroying || w->destroyed || depth > 64) return;
     RECT wr = tt_rect_load(&w->rect), wc = tt_rect_load(&w->client);
     int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
     /* the window rectangle in client coordinates: does rgn touch the frame? */
@@ -1164,23 +1207,39 @@ static void redraw_rgn(tt_window *w, const pixman_region32_t *rgn, UINT f, int d
         upd_changed(w);
     }
     bool children = (f & RDW_ALLCHILDREN_) || (!(f & RDW_NOCHILDREN_) && !(w->style & 0x02000000 /* WS_CLIPCHILDREN */));
-    if (children && (f & (RDW_INVALIDATE_ | RDW_VALIDATE_))) {
-        for (tt_window *c : visible_children(w)) {
-            if ((f & RDW_INVALIDATE_) && tt_window_is_unredirected_layered(c)) continue;
-            /* the part of rgn over the child, in the child's client coordinates; the parent paints over
-             * the child's frame too, so a child whose frame it touches draws its frame again */
-            bool is_pdc = c->cls && (c->cls->style & 0x80 /* CS_PARENTDC */);
-            RECT crc = tt_rect_load(&c->rect), ccl = tt_rect_load(&c->client);
-            pixman_region32_t k;
-            pixman_region32_init_rect(&k, crc.left, crc.top, (unsigned)std::max(0L, (long)(crc.right - crc.left)), (unsigned)std::max(0L, (long)(crc.bottom - crc.top)));
-            pixman_region32_intersect(&k, &k, rgn ? &win : &cl);
-            if (pixman_region32_not_empty(&k)) {
-                if (is_pdc) pixman_region32_copy(&k, rgn ? &win : &cl);
-                pixman_region32_translate(&k, -(crc.left + ccl.left), -(crc.top + ccl.top));
-                UINT cf = (f & RDW_INVALIDATE_) ? (f | RDW_FRAME_ | RDW_ERASE_) : (f & ~(UINT)(RDW_NOFRAME_ | RDW_NOERASE_));
-                redraw_rgn(c, &k, cf, depth + 1);
+    if (children && (f & (RDW_INVALIDATE_ | RDW_VALIDATE_)) && w->first_child) {
+        pixman_region32_t *src = rgn ? &win : &cl;
+        const pixman_box32_t *ext = pixman_region32_extents(src);
+        if (ext->x1 < ext->x2 && ext->y1 < ext->y2) {
+            tt_window *hits[16]; int nh = 0; std::vector<tt_window *> extra;
+            pthread_mutex_lock(&win_lock);
+            for (tt_window *c = w->first_child; c; c = c->next_sib) {
+                if (c->destroyed || !c->visible || !tt_is_child(c) || c->parent != w->hwnd) continue;
+                RECT crc = tt_rect_load(&c->rect);
+                if (crc.right <= crc.left || crc.bottom <= crc.top) continue;
+                if (crc.right <= ext->x1 || crc.left >= ext->x2 || crc.bottom <= ext->y1 || crc.top >= ext->y2) continue;
+                if (nh < 16) hits[nh++] = c; else extra.push_back(c);
             }
-            pixman_region32_fini(&k);
+            pthread_mutex_unlock(&win_lock);
+            auto do_child = [&](tt_window *c) {
+                if ((f & RDW_INVALIDATE_) && tt_window_is_unredirected_layered(c)) return;
+                /* the part of rgn over the child, in the child's client coordinates; the parent paints over
+                 * the child's frame too, so a child whose frame it touches draws its frame again */
+                bool is_pdc = c->cls && (c->cls->style & 0x80 /* CS_PARENTDC */);
+                RECT crc = tt_rect_load(&c->rect), ccl = tt_rect_load(&c->client);
+                pixman_region32_t k;
+                pixman_region32_init_rect(&k, crc.left, crc.top, (unsigned)std::max(0L, (long)(crc.right - crc.left)), (unsigned)std::max(0L, (long)(crc.bottom - crc.top)));
+                pixman_region32_intersect(&k, &k, src);
+                if (pixman_region32_not_empty(&k)) {
+                    if (is_pdc) pixman_region32_copy(&k, src);
+                    pixman_region32_translate(&k, -(crc.left + ccl.left), -(crc.top + ccl.top));
+                    UINT cf = (f & RDW_INVALIDATE_) ? (f | RDW_FRAME_ | RDW_ERASE_) : (f & ~(UINT)(RDW_NOFRAME_ | RDW_NOERASE_));
+                    redraw_rgn(c, &k, cf, depth + 1);
+                }
+                pixman_region32_fini(&k);
+            };
+            for (int i = 0; i < nh; i++) do_child(hits[i]);
+            for (tt_window *c : extra) do_child(c);
         }
     } else if (children && (f & (RDW_INTERNALPAINT_ | RDW_NOINTERNALPAINT_))) {
         for (tt_window *c : visible_children(w)) {
@@ -1210,7 +1269,9 @@ void tt_user32::redraw_tree(tt_window *root)
 void tt_user32::redraw_parent_area(tt_window *child, RECT r)
 {
     tt_window *p = (tt_is_child(child)) ? tt_window_get(child->parent) : nullptr;
-    if (!p || tt_window_is_unredirected_layered(p) || r.right <= r.left || r.bottom <= r.top) return;
+    if (!p || p->destroying || p->destroyed || !shown_on_screen(p) || tt_window_is_unredirected_layered(p) || r.right <= r.left || r.bottom <= r.top) return;
+    RECT pvis = visible_client_bounds(p);
+    if (pvis.right <= pvis.left || pvis.bottom <= pvis.top) return;
     pixman_region32_t g; pixman_region32_init_rect(&g, r.left, r.top, (unsigned)(r.right - r.left), (unsigned)(r.bottom - r.top));
     redraw_locked(p, &g, RDW_INVALIDATE_ | RDW_ERASE_ | RDW_ALLCHILDREN_);
     pixman_region32_fini(&g);
@@ -1218,7 +1279,9 @@ void tt_user32::redraw_parent_area(tt_window *child, RECT r)
 void tt_user32::redraw_parent_on_child_resize(tt_window *child, const RECT &old_r)
 {
     tt_window *p = (tt_is_child(child)) ? tt_window_get(child->parent) : nullptr;
-    if (!p || tt_window_is_unredirected_layered(p)) return;
+    if (!p || p->destroying || p->destroyed || !shown_on_screen(p) || tt_window_is_unredirected_layered(p)) return;
+    RECT pvis = visible_client_bounds(p);
+    if (pvis.right <= pvis.left || pvis.bottom <= pvis.top) return;
     pixman_region32_t old_g, new_g, unc;
     if (old_r.right > old_r.left && old_r.bottom > old_r.top)
         pixman_region32_init_rect(&old_g, old_r.left, old_r.top, (unsigned)(old_r.right - old_r.left), (unsigned)(old_r.bottom - old_r.top));
@@ -1261,7 +1324,9 @@ void tt_user32::clip_update_tree(tt_window *w)
 void tt_user32::propagate_child_move_update(tt_window *w, const RECT &old_rect, bool z_changed)
 {
     tt_window *p = (w && tt_is_child(w)) ? tt_window_get(w->parent) : nullptr;
-    if (!p) return;
+    if (!p || p->destroying || p->destroyed || !shown_on_screen(p)) return;
+    RECT pvis = visible_client_bounds(p);
+    if (pvis.right <= pvis.left || pvis.bottom <= pvis.top) return;
     bool is_composited = ((p->exstyle | w->exstyle) & 0x02000000u /* WS_EX_COMPOSITED */) != 0;
     RECT wr = tt_rect_load(&w->rect);
     bool rect_moved = memcmp(&old_rect, &wr, sizeof old_rect) != 0;
@@ -1700,6 +1765,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
             }
         } else {
             if (__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == h) {
+                clip_cursor_reset();
                 tt_window *next_w = nullptr;
                 if (messages && w->owner) {
                     tt_window *ow = tt_window_get(w->owner);
@@ -1842,6 +1908,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     }
     if (__atomic_load_n(&active_hwnd, __ATOMIC_RELAXED) == h) {
         __atomic_store_n(&active_hwnd, (HWND)NULL, __ATOMIC_RELAXED);
+        clip_cursor_reset();
         pthread_mutex_lock(&input_state_lock);
         lock_from_warp = false;
         pthread_mutex_unlock(&input_state_lock);
@@ -1866,6 +1933,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     if (w->parent && !tt_window_get(w->parent) && tt_xwin_owner(w->parent, NULL))   /* a child of another process's window: it forgets it */
         xcall(w->parent, XC_CHILD_REMOVE, (uint64_t)(uintptr_t)h, 0, 0, 0, NULL, false);
     if (tt_xembed_host(h)) tt_xembed_update(h, NULL, RECT{}, false);   /* its subsurface there goes */
+    win_actctx_release(hwnd_index(h));
     /* the slot is reused later; the struct stays (type-stable: backend events, maps keyed by it), what it owns goes */
     pthread_mutex_lock(&win_lock);
     int i = hwnd_index(h);
@@ -2308,6 +2376,7 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
                 }
             }
             if (owned_active) {
+                clip_cursor_reset();
                 if (cmd == SW_MINIMIZE || cmd == 7 || cmd == 11) {
                     if (!(w->exstyle & 0x8u)) set_zorder(w, (HWND)1 /* HWND_BOTTOM */, false, nullptr);
                     tt_window *next_w = next_active_zorder(w, true, true);
@@ -3302,6 +3371,7 @@ static HWND ensure_shell_tray_wnd()
     w->unicode = w->proc_unicode = true;
     w->enabled = true;
     w->title = (WCHAR *)calloc(1, sizeof(WCHAR));
+    __atomic_store_n(&win_actctx[idx], (void *)nullptr, __ATOMIC_RELEASE);
     __atomic_store_n(&windows[idx], w, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&win_lock);
     __atomic_store_n(&g_shell_tray_hwnd, nh, __ATOMIC_RELEASE);

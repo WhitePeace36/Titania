@@ -355,11 +355,18 @@ static WINAPI __attribute__((noinline, cold)) BOOL client_to_screen_cold(HWND h,
     p->y += xi.client.top;
     return TRUE;
 }
+static WINAPI __attribute__((noinline, cold)) BOOL client_to_screen_dpi_cold(const tt_window *w, POINT *p)
+{
+    window_dpi_client_to_screen(w, p);
+    return TRUE;
+}
 static WINAPI TT_NOSP BOOL tt_ClientToScreen(HWND h, POINT *p)
 {
     tt_window *w = tt_window_get(h);
     if (__builtin_expect(!w, 0)) return client_to_screen_cold(h, p);
     if (__builtin_expect(!geom_pt_out(p), 0)) return FALSE;
+    if (__builtin_expect((w->dpi_ctx & 0x1ff0fu) != (current_dpi_ctx_fast() & 0x1ff0fu), 0))
+        return client_to_screen_dpi_cold(w, p);
     LONG x, y; client_origin_fast(w, &x, &y);
     if (w->exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */) {
         RECT wc = geom_rect_load(&w->client);
@@ -401,11 +408,18 @@ static WINAPI __attribute__((noinline, cold)) BOOL screen_to_client_cold(HWND h,
     p->y -= xi.client.top;
     return TRUE;
 }
+static WINAPI __attribute__((noinline, cold)) BOOL screen_to_client_dpi_cold(const tt_window *w, POINT *p)
+{
+    window_dpi_screen_to_client(w, p);
+    return TRUE;
+}
 static WINAPI TT_NOSP BOOL tt_ScreenToClient(HWND h, POINT *p)
 {
     tt_window *w = tt_window_get(h);
     if (__builtin_expect(!w, 0)) return screen_to_client_cold(h, p);
     if (__builtin_expect(!geom_pt_out(p), 0)) return FALSE;
+    if (__builtin_expect((w->dpi_ctx & 0x1ff0fu) != (current_dpi_ctx_fast() & 0x1ff0fu), 0))
+        return screen_to_client_dpi_cold(w, p);
     LONG x, y; client_origin_fast(w, &x, &y);
     if (w->exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */) {
         RECT wc = geom_rect_load(&w->client);
@@ -438,6 +452,8 @@ static WINAPI int tt_MapWindowPoints(HWND from, HWND to, POINT *pts, UINT n)
         client_origin(wf, &fx, &fy);
         frtl = (wf->exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */) != 0;
         fw = wf->client.right - wf->client.left;
+        if (__builtin_expect((wf->dpi_ctx & 0x1ff0fu) != (current_dpi_ctx_fast() & 0x1ff0fu), 0))
+            window_dpi_map_origin(wf, &fx, &fy, &fw);
     } else if (from && from != desk) {
         fx = xif.client.left; fy = xif.client.top;
         frtl = (xif.exstyle & 0x00400000u) != 0;
@@ -447,6 +463,8 @@ static WINAPI int tt_MapWindowPoints(HWND from, HWND to, POINT *pts, UINT n)
         client_origin(wt, &tx, &ty);
         trtl = (wt->exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */) != 0;
         tw = wt->client.right - wt->client.left;
+        if (__builtin_expect((wt->dpi_ctx & 0x1ff0fu) != (current_dpi_ctx_fast() & 0x1ff0fu), 0))
+            window_dpi_map_origin(wt, &tx, &ty, &tw);
     } else if (to && to != desk) {
         tx = xit.client.left; ty = xit.client.top;
         trtl = (xit.exstyle & 0x00400000u) != 0;
@@ -1054,6 +1072,10 @@ WINAPI TT_NOSP BOOL tt_user32::tt_SetWindowPos(HWND h, HWND after, int x, int y,
         tt_set_last_error(1004 /* ERROR_INVALID_FLAGS */);
         return FALSE;
     }
+    if (tt_window *w = tt_window_get(h)) {
+        if (__builtin_expect((w->dpi_ctx & 0x1ff0fu) != (current_dpi_ctx_fast() & 0x1ff0fu), 0))
+            window_dpi_swp_in(w, &x, &y, &cx, &cy, flags);
+    }
     return set_window_pos_internal(h, after, x, y, cx, cy, flags, false, true);
 }
 extern "C" {
@@ -1101,7 +1123,14 @@ void tt_window_surface_rect(tt_window *top, RECT *r)
     *r = (RECT){ x + s.left, y + s.top, x + s.right, y + s.bottom };
 }
 void tt_window_client_origin(tt_window *w, LONG *x, LONG *y) { client_origin(w, x, y); }
-static WINAPI TT_NOSP BOOL tt_MoveWindow(HWND h, int x, int y, int cx, int cy, BOOL repaint) { return set_window_pos_internal(h, NULL, x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE | (repaint ? 0u : (UINT)SWP_NOREDRAW), false, false); }
+static WINAPI TT_NOSP BOOL tt_MoveWindow(HWND h, int x, int y, int cx, int cy, BOOL repaint)
+{
+    if (tt_window *w = tt_window_get(h)) {
+        if (__builtin_expect((w->dpi_ctx & 0x1ff0fu) != (current_dpi_ctx_fast() & 0x1ff0fu), 0))
+            window_dpi_swp_in(w, &x, &y, &cx, &cy, 0);
+    }
+    return set_window_pos_internal(h, NULL, x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE | (repaint ? 0u : (UINT)SWP_NOREDRAW), false, false);
+}
 /* w becomes the active window and the compositor is asked to give it the keyboard focus (tt_wl_activate: with our
  * input serial while we have the focus, or the launcher's token). False: another program is in front; the foreground
  * stays there (GetForegroundWindow does not change: games compare it with their window to know whether they have the
@@ -1284,6 +1313,11 @@ retry:
         tt_window *cw = tt_window_get(cur_c);
         bool cap_in_prev = cw && pw && (cw == pw || is_descendant(cw, prev));
         if (!nw || (!same_q && cap_in_prev)) {
+            if (!nw && cw && !cw->destroyed) {
+                sent_cap = true;
+                send_notify(cur_c, 0x001F /* WM_CANCELMODE */, 0, 0);
+                cw = tt_window_get(cur_c);
+            }
             HWND exp_c = cur_c;
             if (__atomic_compare_exchange_n(&capture_hwnd, &exp_c, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
                 if (cw && !cw->destroyed) {
@@ -1357,7 +1391,7 @@ retry:
         tt_dinput_foreground_lost();   /* again: a window that waited for its deactivation (tt_user_deactivation_waits) does not any more */
         if (nw->thread && nw->thread != me) bg_focus_swap_queue((DWORD)nw->thread->tid, NULL);
     }
-    if (!same_thread && nw) clip_cursor_reset();
+    if (!(pw && nw)) clip_cursor_reset();
     if (nw && prev != nh) {
         if (nw->thread) sync_queue_cursor_state((DWORD)nw->thread->tid);
         window_event(EVENT_SYSTEM_FOREGROUND_, nw);
@@ -1632,6 +1666,7 @@ static WINAPI BOOL tt_SetForegroundWindow(HWND h)
                 HWND rf = bg_focus_swap_queue((DWORD)w->thread->tid, NULL);
                 if (rf && tt_window_get(rf)) __atomic_store_n(&focus_hwnd, rf, __ATOMIC_RELEASE);
                 if (w_act != h) queue_async_fg(w, true, false, my_tid, false);
+                if (!cur_fg) clip_cursor_reset();
                 tt_wnf_foreground_hwnd(true, h);
                 xproc_notify_foreground(h);
                 return TRUE;
@@ -1643,6 +1678,7 @@ static WINAPI BOOL tt_SetForegroundWindow(HWND h)
                 queue_async_fg(opfw, false, true, tgt_tid, false);
         }
         queue_async_fg(w, true, !same_tgt_fg, my_tid, false);
+        if (!cur_fg) clip_cursor_reset();
         tt_wnf_foreground_hwnd(true, h);
         xproc_notify_foreground(h);
         return TRUE;
@@ -2703,6 +2739,8 @@ static WINAPI BOOL tt_GetWindowPlacement(HWND h, WINDOWPLACEMENT_ *p)
     if (w) {
         out.showCmd = w->minimized ? 2 /* SW_SHOWMINIMIZED */ : w->maximized ? 3 /* SW_SHOWMAXIMIZED */ : 1 /* SW_SHOWNORMAL */;
         out.rcNormalPosition = (w->has_normal_rect && (w->maximized || w->minimized)) ? w->normal_rect : w->rect;
+        if (__builtin_expect((w->dpi_ctx & 0x1ff0fu) != (current_dpi_ctx_fast() & 0x1ff0fu), 0))
+            window_dpi_scale_rect(w, &out.rcNormalPosition, !tt_is_child(w));
         placement_extra pe = {};
         bool have_pe = false;
         pthread_mutex_lock(&placement_lock);
@@ -2771,7 +2809,10 @@ static WINAPI BOOL tt_SetWindowPlacement(HWND h, const WINDOWPLACEMENT_ *p)
     if (!w->maximized && !w->minimized)
         tt_SetWindowPos(h, NULL, r.left, r.top, r.right - r.left, r.bottom - r.top, 0x0004 /* SWP_NOZORDER */ | 0x0010 /* SWP_NOACTIVATE */);
     else {
-        w->normal_rect = r;
+        RECT nr = r;
+        if (__builtin_expect((w->dpi_ctx & 0x1ff0fu) != (current_dpi_ctx_fast() & 0x1ff0fu), 0))
+            window_dpi_rect_in(w, &nr, !tt_is_child(w));
+        w->normal_rect = nr;
         w->has_normal_rect = true;
     }
     if (!(w = tt_window_get(h)) || w->destroyed) return TRUE;
@@ -2862,8 +2903,16 @@ static WINAPI __attribute__((noinline, cold)) LONG_PTR get_window_long_missing(H
 static WINAPI __attribute__((noinline, cold)) LONG_PTR get_window_long_proc(tt_window *w, int idx, size_t size, bool unicode)
 {
     if (idx == GWL_WNDPROC) {
-        bool edit_force = w->cls && !wcscmp_ci(w->cls->name, (const WCHAR *)u"Edit") && w->proc == w->cls->proc;
-        return (LONG_PTR)proc_for(w->proc, w->proc_unicode, unicode, edit_force);
+        if (w->cls && w->cls->dual &&
+            (w->proc == w->cls->proc ||
+             is_builtin_proc((const void *)w->proc, (const void *)tt_DefWindowProcA) ||
+             is_builtin_proc((const void *)w->proc, (const void *)tt_DefWindowProcW))) {
+            if (w->proc == w->cls->proc && !wcscmp_ci(w->cls->name, (const WCHAR *)u"Edit"))
+                return (LONG_PTR)(unicode == w->proc_unicode ? dual_proc(w->proc, unicode) : proc_for(w->proc, w->proc_unicode, unicode, true));
+            return (LONG_PTR)dual_proc(w->proc, unicode);
+        }
+        bool force_h = w->cls && !w->cls->dual && (w->cls->global || w->cls->system) && w->proc == w->cls->proc;
+        return (LONG_PTR)proc_for(w->proc, w->proc_unicode, unicode, force_h);
     }
     if (idx == GWL_STYLE)
         return (DWORD)(w->cls && !wcscmp_ci(w->cls->name, (const WCHAR *)u"ComboLBox") ? ((w->style & ~WS_POPUP) | WS_CHILD) : w->style);
@@ -2926,7 +2975,11 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
         WNDPROC p = (WNDPROC)v; bool k = unicode;
         if (proc_is_handle((const void *)p) && !proc_from_handle((const void *)p, &p, &k)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
         WNDPROC in = proc_in(p);
-        if (in != p && (const void *)in != ::tt_comctl32_subclass_proc) k = w->unicode;   /* Titania's own procedure keeps the window's kind (review 575 M2) */
+        if (WNDPROC base = dual_thunk_base(in)) {
+            if (w->cls && w->cls->dual && base == w->cls->proc) { in = base; k = w->unicode; }
+        } else if (in != p && (const void *)in != ::tt_comctl32_subclass_proc) {
+            k = w->unicode;   /* Titania's own procedure keeps the window's kind (review 575 M2) */
+        }
         if (w->proc && (w->proc != in || w->proc_unicode != k))
             tt_user32::proc_subclass_note(w->hwnd, w->proc, w->proc_unicode);
         w->proc = in; w->proc_unicode = k;

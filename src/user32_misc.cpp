@@ -1799,12 +1799,13 @@ static HWND child_from_point(HWND parent, POINT pt, UINT flags, bool real)
     }
     return groupbox ? groupbox : parent;
 }
-static HWND window_from_point_impl(POINT pt, bool send_hittest)
+static HWND window_from_point_impl(POINT pt, bool send_hittest, bool caller_dpi = false)
 {
     tt_thread *me = tt_thread_has_teb() ? tt_current() : NULL;
     LPARAM ht_lp = (LPARAM)(((WORD)(short)pt.x) | ((DWORD)(WORD)(short)pt.y << 16));
     tt_window *w = topmost_child(NULL, [&](tt_window *c) {
-        if (!c->visible || c->minimized || !on_window(c, pt)) return false;
+        POINT cpt = caller_dpi ? window_dpi_point_for(c, pt) : pt;
+        if (!c->visible || c->minimized || !on_window(c, cpt)) return false;
         if (tt_window_is_click_through(c)) return false;
         if (c->exstyle & 0x20 /* WS_EX_TRANSPARENT */) {
             if (!me || c->thread != me) return false;
@@ -1846,6 +1847,10 @@ static HWND window_from_point_impl(POINT pt, bool send_hittest)
             return fp;
         }
         if (!w) return NULL;
+    }
+    if (caller_dpi && w) {
+        pt = window_dpi_point_for(w, pt);
+        ht_lp = (LPARAM)(((WORD)(short)pt.x) | ((DWORD)(WORD)(short)pt.y << 16));
     }
     HWND cur_hwnd = w->hwnd;
     for (int depth = 0; depth < 64; depth++) {             /* the deepest visible, enabled child under the point */
@@ -1893,7 +1898,7 @@ static HWND window_from_point_impl(POINT pt, bool send_hittest)
 }
 HWND tt_user32::window_from_point(POINT pt) { return window_from_point_impl(pt, true); }
 HWND tt_user32::window_from_point_geom(POINT pt) { return window_from_point_impl(pt, false); }
-static WINAPI HWND tt_WindowFromPoint(POINT p) { return window_from_point(p); }
+static WINAPI HWND tt_WindowFromPoint(POINT p) { return window_from_point_impl(p, true, true); }
 /* the deepest visible, enabled descendant of w (or w) whose client area holds pt (screen coordinates) */
 static inline __attribute__((always_inline)) tt_window *deepest_child_or(tt_window *w, POINT pt, bool *disabled)
 {

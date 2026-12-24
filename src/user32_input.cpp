@@ -705,7 +705,7 @@ static WINAPI int tt_ToUnicode(UINT vk, UINT scan, const BYTE *st, LPWSTR buf, i
  * ClipCursor uses a 2-slot ping-pong buffer + monotonic clip_gen with dead-PID lock steal (wait-free readers,
  * SIGKILL-proof writers). Initialization is serialized by F_OFD_SETLKW (auto-released by kernel on SIGKILL). */
 struct shm_clip_slot {
-    uint32_t active;
+    uint32_t active;   /* 0 = inactive, else owner PID (always > 0) */
     int32_t  left, top, right, bottom;
 };
 static_assert(sizeof(shm_clip_slot) == 20, "fixed 32/64-bit shm_clip_slot layout");
@@ -845,7 +845,7 @@ static WINAPI inline __attribute__((always_inline)) shm_input_state *shm_inp_get
     if (__builtin_expect(!t, 0)) t = shm_inp_get_slow();
     return t == &shm_inp_fallback ? nullptr : t;
 }
-static void shm_clip_write(bool active, const RECT &r)
+static void shm_clip_write(bool active, const RECT &r, uint32_t only_if_owner = 0)
 {
     shm_input_state *t = shm_inp_get();
     if (!t) return;
@@ -868,14 +868,17 @@ static void shm_clip_write(bool active, const RECT &r)
         sched_yield();
     }
     if (locked) {
-        uint32_t next = __atomic_load_n(&t->clip_gen, __ATOMIC_RELAXED) + 1u;
-        shm_clip_slot &slot = t->clip_slots[next & 1u];
-        __atomic_store_n(&slot.active, active ? 1u : 0u, __ATOMIC_RELAXED);
-        __atomic_store_n(&slot.left, (int32_t)r.left, __ATOMIC_RELAXED);
-        __atomic_store_n(&slot.top, (int32_t)r.top, __ATOMIC_RELAXED);
-        __atomic_store_n(&slot.right, (int32_t)r.right, __ATOMIC_RELAXED);
-        __atomic_store_n(&slot.bottom, (int32_t)r.bottom, __ATOMIC_RELAXED);
-        __atomic_store_n(&t->clip_gen, next, __ATOMIC_RELEASE);
+        uint32_t cur = __atomic_load_n(&t->clip_gen, __ATOMIC_RELAXED);
+        if (!only_if_owner || __atomic_load_n(&t->clip_slots[cur & 1u].active, __ATOMIC_RELAXED) == only_if_owner) {
+            uint32_t next = cur + 1u;
+            shm_clip_slot &slot = t->clip_slots[next & 1u];
+            __atomic_store_n(&slot.active, active ? my_pid : 0u, __ATOMIC_RELAXED);
+            __atomic_store_n(&slot.left, (int32_t)r.left, __ATOMIC_RELAXED);
+            __atomic_store_n(&slot.top, (int32_t)r.top, __ATOMIC_RELAXED);
+            __atomic_store_n(&slot.right, (int32_t)r.right, __ATOMIC_RELAXED);
+            __atomic_store_n(&slot.bottom, (int32_t)r.bottom, __ATOMIC_RELAXED);
+            __atomic_store_n(&t->clip_gen, next, __ATOMIC_RELEASE);
+        }
         __atomic_store_n(&t->clip_lock_pid, 0u, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&shm_clip_write_lock);
@@ -1437,6 +1440,19 @@ void tt_user32::clip_cursor_reset(void)
     pthread_mutex_unlock(&input_state_lock);
     shm_clip_write(false, RECT{});
     if (had) update_pointer_mode();
+}
+/* Async/TEB-less foreground-loss reset (Wayland/xmsg threads): clears local clip_active and clears SHM
+ * ONLY if this process owns the current SHM clip, never clobbering a new foreground process's clip
+ * and never calling update_pointer_mode() from a TEB-less thread. */
+void tt_user32::clip_cursor_reset_owned(void)
+{
+    pthread_mutex_lock(&input_state_lock);
+    if (clip_active) {
+        clip_active = false;
+        pointer_mode_cache_invalidate_locked();
+    }
+    pthread_mutex_unlock(&input_state_lock);
+    shm_clip_write(false, RECT{}, tt_self_pid());
 }
 static WINAPI __attribute__((noinline)) BOOL get_clip_cursor_slow(RECT *r, bool have_shm)
 {

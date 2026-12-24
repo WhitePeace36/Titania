@@ -11934,3 +11934,16 @@ src/ndr_ext.cpp                   ^test_rpc_impersonate_1440\b
 src/ndr_call.cpp                  ^test_rpc_impersonate_1440\b
 src/security.cpp                  ^test_rpc_impersonate_1440\b
 tests/test_rpc_impersonate_1440.c ^test_rpc_impersonate_1440\b
+
+# test_window_perf_clip_1440: PERF-11, R7, L5b-1, W19-180, W19-188, ACX-4, W17-7
+src/user32.cpp                       ^test_window_perf_clip_1440\b
+src/user32_window.cpp                ^test_window_perf_clip_1440\b
+src/user32_geom.cpp                  ^test_window_perf_clip_1440\b
+src/user32_display.cpp               ^test_window_perf_clip_1440\b
+src/user32_msg.cpp                   ^test_window_perf_clip_1440\b
+src/user32_xlate.cpp                 ^test_window_perf_clip_1440\b
+src/user32_events.cpp                ^test_window_perf_clip_1440\b
+src/user32_misc.cpp                  ^test_window_perf_clip_1440\b
+src/user32_xproc.cpp                 ^test_window_perf_clip_1440\b
+src/user32_internal.h                ^test_window_perf_clip_1440\b
+tests/test_window_perf_clip_1440.c   ^test_window_perf_clip_1440\b

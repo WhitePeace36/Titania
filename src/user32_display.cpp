@@ -1410,18 +1410,27 @@ void tt_user_on_dpi_changed(tt_window *w, uint32_t new_dpi)
     dpi_change_call *c = new dpi_change_call{ w->hwnd, new_dpi };
     if (!tt_post_thread_call(w->thread, apply_dpi_change_call, c)) delete c;
 }
-void tt_user32::window_dpi_scale_rect(const tt_window *w, RECT *rc, bool screen_coords)
+static bool window_dpi_pair(const tt_window *w, int *mi_out, UINT *wdpi_out, UINT *cdpi_out)
 {
     uint32_t wctx = w->dpi_ctx, cctx = current_dpi_ctx();
-    if ((wctx & 0x1ff0fu) == (cctx & 0x1ff0fu)) return;
+    if ((wctx & 0x1ff0fu) == (cctx & 0x1ff0fu)) return false;
     int mi = window_monitor(w);
     if (mi < 0 || mi >= tt_wl_monitor_count()) mi = 0;
     UINT mdpi = monitor_dpi(mi);
     UINT waware = wctx & 0xfu, caware = cctx & 0xfu;
     UINT wdpi = waware == 2u ? mdpi : waware == 1u ? (ctx_dpi(wctx) ? ctx_dpi(wctx) : system_dpi()) : 96u;
     UINT cdpi = caware == 2u ? mdpi : caware == 1u ? (ctx_dpi(cctx) ? ctx_dpi(cctx) : system_dpi()) : 96u;
-    if (!wdpi || !cdpi || wdpi == cdpi) return;
+    if (!wdpi || !cdpi || wdpi == cdpi) return false;
+    *mi_out = mi; *wdpi_out = wdpi; *cdpi_out = cdpi;
+    return true;
+}
+void tt_user32::window_dpi_scale_rect(const tt_window *w, RECT *rc, bool screen_coords)
+{
+    int mi = 0; UINT wdpi = 0, cdpi = 0;
+    if (!window_dpi_pair(w, &mi, &wdpi, &cdpi)) return;
     if (!screen_coords) {
+        rc->left = MulDiv_(rc->left, (int)cdpi, (int)wdpi);
+        rc->top = MulDiv_(rc->top, (int)cdpi, (int)wdpi);
         rc->right = MulDiv_(rc->right, (int)cdpi, (int)wdpi);
         rc->bottom = MulDiv_(rc->bottom, (int)cdpi, (int)wdpi);
         return;
@@ -1432,15 +1441,184 @@ void tt_user32::window_dpi_scale_rect(const tt_window *w, RECT *rc, bool screen_
     rc->right = mpr.left + MulDiv_(rc->right - mpr.left, (int)cdpi, (int)wdpi);
     rc->bottom = mpr.top + MulDiv_(rc->bottom - mpr.top, (int)cdpi, (int)wdpi);
 }
-
-WINAPI __attribute__((no_stack_protector)) LRESULT tt_user32::call_proc_in_other_ctx(HWND h, UINT m, WPARAM wp, LPARAM lp, WNDPROC p, uint32_t ctx)
+void tt_user32::window_dpi_rect_in(const tt_window *w, RECT *rc, bool screen_coords)
 {
-    uint32_t saved;   /* read once the entry is there: it may first put back what a jump out of an earlier call left */
-    tt::UnwindUndo on_unwind([&] { return (void *)(uintptr_t)(saved = thread_dpi_ctx); }, [](void *ctx) { thread_dpi_ctx = (uint32_t)(uintptr_t)ctx; });
-    thread_dpi_ctx = ctx;
-    LRESULT r = p(h, m, wp, lp);
-    thread_dpi_ctx = saved;
+    int mi = 0; UINT wdpi = 0, cdpi = 0;
+    if (!window_dpi_pair(w, &mi, &wdpi, &cdpi)) return;
+    if (!screen_coords) {
+        rc->left = MulDiv_(rc->left, (int)wdpi, (int)cdpi);
+        rc->top = MulDiv_(rc->top, (int)wdpi, (int)cdpi);
+        rc->right = MulDiv_(rc->right, (int)wdpi, (int)cdpi);
+        rc->bottom = MulDiv_(rc->bottom, (int)wdpi, (int)cdpi);
+        return;
+    }
+    RECT mpr = monitor_phys_rect(mi);
+    rc->left = mpr.left + MulDiv_(rc->left - mpr.left, (int)wdpi, (int)cdpi);
+    rc->top = mpr.top + MulDiv_(rc->top - mpr.top, (int)wdpi, (int)cdpi);
+    rc->right = mpr.left + MulDiv_(rc->right - mpr.left, (int)wdpi, (int)cdpi);
+    rc->bottom = mpr.top + MulDiv_(rc->bottom - mpr.top, (int)wdpi, (int)cdpi);
+}
+void tt_user32::window_dpi_client_to_screen(const tt_window *w, POINT *p)
+{
+    LONG ox = 0, oy = 0;
+    client_origin((tt_window *)w, &ox, &oy);
+    int mi = 0; UINT wdpi = 0, cdpi = 0;
+    bool scale = window_dpi_pair(w, &mi, &wdpi, &cdpi);
+    LONG px = scale ? MulDiv_(p->x, (int)wdpi, (int)cdpi) : p->x;
+    LONG py = scale ? MulDiv_(p->y, (int)wdpi, (int)cdpi) : p->y;
+    if (w->exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */) {
+        RECT wc = tt_rect_load(&w->client);
+        px = ox + (wc.right - wc.left) - px;
+    } else px += ox;
+    py += oy;
+    if (scale) {
+        RECT mpr = monitor_phys_rect(mi);
+        px = mpr.left + MulDiv_(px - mpr.left, (int)cdpi, (int)wdpi);
+        py = mpr.top + MulDiv_(py - mpr.top, (int)cdpi, (int)wdpi);
+    }
+    p->x = px; p->y = py;
+}
+void tt_user32::window_dpi_screen_to_client(const tt_window *w, POINT *p)
+{
+    LONG ox = 0, oy = 0;
+    client_origin((tt_window *)w, &ox, &oy);
+    int mi = 0; UINT wdpi = 0, cdpi = 0;
+    bool scale = window_dpi_pair(w, &mi, &wdpi, &cdpi);
+    LONG px = p->x, py = p->y;
+    if (scale) {
+        RECT mpr = monitor_phys_rect(mi);
+        px = mpr.left + MulDiv_(px - mpr.left, (int)wdpi, (int)cdpi);
+        py = mpr.top + MulDiv_(py - mpr.top, (int)wdpi, (int)cdpi);
+    }
+    if (w->exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */) {
+        RECT wc = tt_rect_load(&w->client);
+        px = ox + (wc.right - wc.left) - px;
+    } else px -= ox;
+    py -= oy;
+    if (scale) {
+        px = MulDiv_(px, (int)cdpi, (int)wdpi);
+        py = MulDiv_(py, (int)cdpi, (int)wdpi);
+    }
+    p->x = px; p->y = py;
+}
+void tt_user32::window_dpi_map_origin(const tt_window *w, LONG *x, LONG *y, LONG *cw)
+{
+    int mi = 0; UINT wdpi = 0, cdpi = 0;
+    if (!window_dpi_pair(w, &mi, &wdpi, &cdpi)) return;
+    RECT mpr = monitor_phys_rect(mi);
+    *x = mpr.left + MulDiv_(*x - mpr.left, (int)cdpi, (int)wdpi);
+    *y = mpr.top + MulDiv_(*y - mpr.top, (int)cdpi, (int)wdpi);
+    *cw = MulDiv_(*cw, (int)cdpi, (int)wdpi);
+}
+void tt_user32::window_dpi_swp_in(const tt_window *w, int *x, int *y, int *cx, int *cy, UINT flags)
+{
+    int mi = 0; UINT wdpi = 0, cdpi = 0;
+    if (!window_dpi_pair(w, &mi, &wdpi, &cdpi)) return;
+    if (!(flags & SWP_NOMOVE)) {
+        if (tt_is_child(w)) {
+            *x = MulDiv_(*x, (int)wdpi, (int)cdpi);
+            *y = MulDiv_(*y, (int)wdpi, (int)cdpi);
+        } else {
+            RECT mpr = monitor_phys_rect(mi);
+            *x = mpr.left + MulDiv_(*x - mpr.left, (int)wdpi, (int)cdpi);
+            *y = mpr.top + MulDiv_(*y - mpr.top, (int)wdpi, (int)cdpi);
+        }
+    }
+    if (!(flags & SWP_NOSIZE)) {
+        *cx = MulDiv_(*cx, (int)wdpi, (int)cdpi);
+        *cy = MulDiv_(*cy, (int)wdpi, (int)cdpi);
+    }
+}
+POINT tt_user32::window_dpi_point_for(const tt_window *w, POINT p)
+{
+    int mi = 0; UINT wdpi = 0, cdpi = 0;
+    if (!window_dpi_pair(w, &mi, &wdpi, &cdpi)) return p;
+    RECT mpr = monitor_phys_rect(mi);
+    return POINT{
+        mpr.left + MulDiv_(p.x - mpr.left, (int)wdpi, (int)cdpi),
+        mpr.top + MulDiv_(p.y - mpr.top, (int)wdpi, (int)cdpi)
+    };
+}
+
+extern __thread bool tt_actctx_used;
+void *tt_actctx_active(void);
+bool tt_actctx_alone(int depth, void *c);
+void tt_actctx_leave_own(ULONG_PTR cookie);
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+
+static inline void *cur_teb_actctx_frame(void)
+{
+    if (!tt_thread_has_teb()) return nullptr;
+    void *stk = *(void *volatile *)(tt_teb() + (TT_64 ? 0x2c8 : 0x1a8));
+    return stk ? *(void *volatile *)stk : nullptr;
+}
+static bool actctx_push_for_window(tt_window *w, void **wact_out, ULONG_PTR *cookie_out, bool *caller_empty_out)
+{
+    int idx = w ? hwnd_index(w->hwnd) : -1;
+    void *wact = idx >= 0 ? __atomic_load_n(&win_actctx[idx], __ATOMIC_ACQUIRE) : nullptr;
+    void *cact = ::tt_actctx_used ? ::tt_actctx_active() : nullptr;
+    if (wact == cact) return false;
+    *wact_out = wact;
+    *caller_empty_out = !cact && !cur_teb_actctx_frame();
+    typedef BOOL (WINAPI *act_t)(HANDLE, ULONG_PTR *);
+    static void *s_act;
+    auto fn = (act_t)tt_cached_builtin(&s_act, "kernel32", "ActivateActCtx");
+    if (!fn) return false;
+    DWORD saved_err = tt_get_last_error();
+    ULONG_PTR ck = 0;
+    BOOL ok = fn((HANDLE)wact, &ck);
+    tt_set_last_error(saved_err);
+    if (!ok || !ck) return false;
+    *cookie_out = ck;
+    return true;
+}
+static void actctx_pop_for_window(void *wact, ULONG_PTR cookie, bool caller_empty)
+{
+    if (caller_empty) {
+        if (!::tt_actctx_alone(0, wact)) {
+            tt_RaiseException(0xC0150010u /* STATUS_SXS_INVALID_DEACTIVATION */, 1u /* EXCEPTION_NONCONTINUABLE */, 0, nullptr);
+            return;
+        }
+        ::tt_actctx_leave_own(cookie);
+        return;
+    }
+    DWORD saved_err = tt_get_last_error();
+    typedef BOOL (WINAPI *deact_t)(DWORD, ULONG_PTR);
+    static void *s_deact;
+    auto fn = (deact_t)tt_cached_builtin(&s_deact, "kernel32", "DeactivateActCtx");
+    if (fn) fn(0, cookie);
+    tt_set_last_error(saved_err);
+}
+
+WINAPI __attribute__((no_stack_protector)) LRESULT tt_user32::call_proc_in_other_ctx(HWND h, UINT m, WPARAM wp, LPARAM lp, WNDPROC p, uint32_t ctx, tt_window *w)
+{
+    void *wact = nullptr;
+    ULONG_PTR act_cookie = 0;
+    bool caller_empty = false;
+    bool act_pushed = w && actctx_push_for_window(w, &wact, &act_cookie, &caller_empty);
+    LRESULT r = 0;
+    {
+        uint32_t saved;   /* read once the entry is there: it may first put back what a jump out of an earlier call left */
+        tt::UnwindUndo act_undo(act_pushed ? (void *)(uintptr_t)act_cookie : nullptr, [](void *ck) { if (ck) ::tt_actctx_leave_own((ULONG_PTR)(uintptr_t)ck); });
+        tt::UnwindUndo on_unwind([&] { return (void *)(uintptr_t)(saved = thread_dpi_ctx); }, [](void *ctx_id) { thread_dpi_ctx = (uint32_t)(uintptr_t)ctx_id; });
+        thread_dpi_ctx = ctx;
+        r = p(h, m, wp, lp);
+        thread_dpi_ctx = saved;
+    }
+    if (act_pushed) actctx_pop_for_window(wact, act_cookie, caller_empty);
     return r;
+}
+void tt_user32::call_timer_in_ctx(tt_window *w, void (WINAPI *proc)(HWND, UINT, UINT_PTR, DWORD), HWND h, UINT m, UINT_PTR id, DWORD time)
+{
+    void *wact = nullptr;
+    ULONG_PTR act_cookie = 0;
+    bool caller_empty = false;
+    bool act_pushed = w && actctx_push_for_window(w, &wact, &act_cookie, &caller_empty);
+    {
+        tt::UnwindUndo act_undo(act_pushed ? (void *)(uintptr_t)act_cookie : nullptr, [](void *ck) { if (ck) ::tt_actctx_leave_own((ULONG_PTR)(uintptr_t)ck); });
+        proc(h, m, id, time);
+    }
+    if (act_pushed) actctx_pop_for_window(wact, act_cookie, caller_empty);
 }
 
 static WINAPI BOOL tt_SetProcessDpiAwarenessContext(HANDLE c) { return set_process_dpi_ctx(dpi_ctx_value_for_process(c)); }
