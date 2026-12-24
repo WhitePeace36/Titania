@@ -11496,6 +11496,7 @@ tests/test_stack_room_1440.c  ^test_stack_room_1440\b
 
 # test_int3_way_1440: a thread stopped in the exception dispatcher or on the way back (INT3-1)
 src/process_suspend.cpp        ^test_int3_way_1440\b
+src/seh.cpp                    ^test_int3_way_1440\b
 src/seh32.cpp                  ^test_int3_way_1440\b
 src/seh_asm.S                  ^test_int3_way_1440\b
 src/syscall.cpp                ^test_int3_way_1440 dispatch\b

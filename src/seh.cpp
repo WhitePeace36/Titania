@@ -1342,9 +1342,10 @@ __asm__(".pushsection .text\n"
 extern "C" bool tt_seh_leaving(uintptr_t pc)
 {
     extern const char iret0[] __asm__("tt_restore_context_iret"), iret1[] __asm__("tt_restore_context_iret_end"), jump0[] __asm__("tt_longjmp_raw"),
-        jump1[] __asm__("tt_longjmp_raw_end"), call0[] __asm__("tt_eh_call"), veh0[] __asm__("tt_veh_enter"), veh1[] __asm__("tt_veh_enter_end");
+        jump1[] __asm__("tt_longjmp_raw_end"), call0[] __asm__("tt_eh_call"), veh0[] __asm__("tt_veh_enter"), veh1[] __asm__("tt_veh_enter_end"),
+        kued0[] __asm__("tt_jump_kued"), kued1[] __asm__("tt_jump_kued_end");
     auto in = [pc](const char *a, const char *b) { return pc - (uintptr_t)a < (uintptr_t)(b - a); };
-    return in(iret0, iret1) || in(call0, tt_eh_call_ret) || in(veh0, veh1) || in(jump0, jump1);
+    return in(iret0, iret1) || in(call0, tt_eh_call_ret) || in(veh0, veh1) || in(jump0, jump1) || in(kued0, kued1);
 }
 /* for a language handler of Titania's (ret: its return address, sp: the stack pointer there): what its own calls into the
  * program store. Called by another handler of the program, that one's frame is in between: nothing, unless that frame has no
@@ -2060,7 +2061,9 @@ bool veh_call_stack::push(uintptr_t sp, veh *head, veh *v, uint64_t id, uintptr_
     if (__builtin_expect(n != 0, 0))
         unwind(sp + 1);   /* drop frames skipped by raw/compiler longjmp (e.g. __builtin_longjmp), incl. same-depth loops */
     if (n >= sizeof items / sizeof items[0]) return false;
-    items[n++] = { sp, head, v, id, fault_addr };
+    items[n] = { sp, head, v, id, fault_addr };
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);   /* the entry first (bug: a thread moved out in between dropped the old entry's reference again) */
+    n++;
     return true;
 }
 /* the call at sp returned: its frame and those above it on this stack (nested calls a jump left) come off, each dropping
@@ -2310,6 +2313,7 @@ static __attribute__((noinline)) LONG call_veh(veh *head, EXCEPTION_RECORD *rec,
     size_t k = 0;
     uint64_t snap_gen = 0;
     bool first_pinned = false;
+    tt_nosuspend_enter();   /* no stop between a reference and its entry: SetThreadContext may take the thread away for good */
     {
         unsigned stripe = veh_stripe_idx();
         __atomic_fetch_add(&veh_reader_stripes[stripe].n, 1u, __ATOMIC_SEQ_CST);
@@ -2333,7 +2337,7 @@ static __attribute__((noinline)) LONG call_veh(veh *head, EXCEPTION_RECORD *rec,
         }
         __atomic_fetch_sub(&veh_reader_stripes[stripe].n, 1u, __ATOMIC_RELEASE);
     }
-    if (!k) return 0;
+    if (!k) { tt_nosuspend_leave(); return 0; }
     EXCEPTION_POINTERS ep = { rec, ctx };
     uintptr_t kued_ret_slot = 0;
     uintptr_t kued = (uintptr_t)__atomic_load_n(&tt_instr_kued, __ATOMIC_ACQUIRE);
@@ -2362,8 +2366,9 @@ static __attribute__((noinline)) LONG call_veh(veh *head, EXCEPTION_RECORD *rec,
         veh_fn fn = snap[i].fn;
         uint64_t id = snap[i].id;
         if (i == 0) {
-            if (!first_pinned) continue;
+            if (!first_pinned) { tt_nosuspend_leave(); continue; }
         } else {
+            tt_nosuspend_enter();
             bool pinned = false;
             unsigned stripe = veh_stripe_idx();
             __atomic_fetch_add(&veh_reader_stripes[stripe].n, 1u, __ATOMIC_SEQ_CST);
@@ -2381,10 +2386,11 @@ static __attribute__((noinline)) LONG call_veh(veh *head, EXCEPTION_RECORD *rec,
                 }
             }
             __atomic_fetch_sub(&veh_reader_stripes[stripe].n, 1u, __ATOMIC_RELEASE);
-            if (!pinned) continue;
+            if (!pinned) { tt_nosuspend_leave(); continue; }
         }
         uintptr_t vsp = (uintptr_t)&cur;
         bool pushed = veh_calls.push(vsp, head, cur, id, av_fault_addr);
+        tt_nosuspend_leave();
         uintptr_t ucall_slot[3];
         tt_unix_call_pause(ucall_slot, (uintptr_t)ucall_slot);
         uintptr_t orig_pc = 0;
@@ -2400,7 +2406,9 @@ static __attribute__((noinline)) LONG call_veh(veh *head, EXCEPTION_RECORD *rec,
         tt_unix_call_unpause(ucall_slot);
         if (__builtin_expect(r == -1 && dbg_eligible && fn && veh_trace_has_budget(exc_code, &veh_cont_rare_n, &veh_cont_gen_n), 0))
             trace_veh_cont(rec, orig_pc, ctx);
+        tt_nosuspend_enter();
         veh_calls.leave(vsp, pushed, head, cur, id);
+        tt_nosuspend_leave();
     }
     if (handled_fn_out) *handled_fn_out = last_fn;
     if (snap != stack_snap) free(snap);

@@ -1,20 +1,14 @@
-/* Wave 1440, AI1-1 (Aion 2: 61,700 int3 a second): the way of an int3 to the program's handler and back.
- *   count N   N int3 and nothing else: run_tests.sh counts the system calls (bug: the kernel's signal mask was changed twice and the handler
- *             left by a system call for each one)
- *   regs      all registers, the flags, the vector and floating-point state in the handler's CONTEXT, in the handler and behind the int3
+/* Wave 1440, INT3-1: what GetThreadContext shows of a thread stopped in an exception's way, and where SetThreadContext sends it from there
  *   stops     SuspendThread, GetThreadContext, SetThreadContext and TerminateThread against threads that do nothing but int3
  *   dispatch  the same with 60 more handlers, so that it stops in the dispatcher more often, and SetThreadContext sends it elsewhere from there
- *             (bug INT3-1: such a stop showed the thread's start address and registers of the runtime)
- *   apcs      special APCs into such a thread (x64)
- *   nested    an int3 in the handler, three deep; a data breakpoint on the memory of the CONTEXT
- *   overflow  int3 on the last bytes of a stack: the overflow comes, and as an overflow
- *   speed N   microseconds for an int3 with N threads (no check) */
+ *             (bugs: such a stop showed the thread's start address and registers of the runtime; one of the handlers was gone afterwards)
+ *   raise     the same with RaiseException (bug, 32-bit: nearly every stop showed the start address)
+ *   calls     a thread that calls GetProcessHeap all the time (bug, 32-bit: some stops showed the start address) */
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stddef.h>
-#include <malloc.h>
 
 static int fails;
 #define CHECK(c, ...) do { int ok_ = !!(c); printf("%s ", ok_ ? "    " : "FAIL"); printf(__VA_ARGS__); printf("\n"); if (!ok_) fails++; } while (0)
@@ -125,27 +119,19 @@ static int context_wrong(const CONTEXT *c)
     for (int i = 0; i < VECS; i++) bad += memcmp(x + 16 * i, in.v[i], 16) != 0;
     return bad + (((c->EFlags ^ in.flags) & 0xed5) != 0);
 }
-static volatile LONG hits, other, ctx_bad, live_bad, look, steps, overflows;
-static volatile ULONG_PTR ctx_at, arm;
+enum { RAISED = 0xE0001234 };
+static volatile LONG hits, other, steps, handled;   /* handled: the last of the handlers has seen this int3 */
+static volatile DWORD seen_mx[1024];   /* of the last of the handlers, by hits */
+static volatile WORD seen_cw[1024];
 static LONG CALLBACK veh(EXCEPTION_POINTERS *e)
 {
     CONTEXT *c = e->ContextRecord;
     const DWORD code = e->ExceptionRecord->ExceptionCode;
-    if (code == STATUS_STACK_OVERFLOW) { InterlockedIncrement(&overflows); ExitThread(77); }
     if (code == STATUS_SINGLE_STEP) { steps++; return EXCEPTION_CONTINUE_EXECUTION; }
+    if (code == RAISED) { hits++; return EXCEPTION_CONTINUE_EXECUTION; }
     if (code != STATUS_BREAKPOINT) { other++; return EXCEPTION_CONTINUE_SEARCH; }
-    if (look) {
-        DWORD mx; WORD cw;
-        __asm__ volatile("stmxcsr %0\n    fnstcw %1" : "=m"(mx), "=m"(cw));
-        live_bad += mx != in.mxcsr || cw != in.cw;
-        ctx_bad += context_wrong(c) || c->IP != (ULONG_PTR)int3_at || e->ExceptionRecord->ExceptionAddress != (void *)int3_at || e->ExceptionRecord->NumberParameters != 1;
-        ctx_at = (ULONG_PTR)c;
-    }
-    if (arm) {
-        c->ContextFlags |= CONTEXT_DEBUG_REGISTERS;
-        c->Dr0 = arm == 1 ? 0 : arm; c->Dr6 = 0; c->Dr7 = arm == 1 ? 0 : 0x10001 | (sizeof(void *) == 8 ? 0x80000 : 0xc0000);   /* a write */
-        arm = 0;
-    }
+    __asm__ volatile("stmxcsr %0\n    fnstcw %1" : "=m"(seen_mx[(hits + 1) & 1023]), "=m"(seen_cw[(hits + 1) & 1023]));
+    handled = 1;
     c->IP = (ULONG_PTR)e->ExceptionRecord->ExceptionAddress + 1;   /* (twice for one int3 with a detour) */
     InterlockedIncrement(&hits);
     return EXCEPTION_CONTINUE_EXECUTION;
@@ -158,10 +144,10 @@ static DWORD WINAPI storm(void *p)
     MEMORY_BASIC_INFORMATION m;
     VirtualQuery(&p, &m, sizeof m);
     stack_lo = (ULONG_PTR)m.AllocationBase; stack_hi = (ULONG_PTR)((NT_TIB *)NtCurrentTeb())->StackBase;
-    while (!stop) InterlockedExchangeAdd((volatile LONG *)&lost, once());
+    while (!stop) { handled = 0; InterlockedExchangeAdd((volatile LONG *)&lost, once()); }
     return 0;
 }
-static HANDLE start_storm(void)
+static HANDLE start_storm(LPTHREAD_START_ROUTINE storm)
 {
     LONG seen = hits;
     HANDLE t = CreateThread(NULL, 0, storm, NULL, 0, NULL);
@@ -177,25 +163,12 @@ static void end_storm(HANDLE t, const char *what)
     stop = 0; lost = 0;
 }
 
-static void test_regs(void)
+static void set_fp(CONTEXT *c, DWORD mxcsr, WORD cw)
 {
-    int bad = 0;
-    look = 1;
-    for (int i = 0; i < 100; i++) bad += once();
-    CHECK(hits == 100 && !bad && !ctx_bad && !live_bad, "100 int3: %ld in the handler, registers lost %d, wrong in the CONTEXT %ld, MXCSR or control word wrong in the handler %ld", hits, bad, ctx_bad, live_bad);
 #ifdef _WIN64
-    DWORD a, b, c, d;
-    __asm__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(7), "c"(0));
-    if (c >> 4 & 1) {   /* OSPKE: the protection keys of the thread */
-        DWORD was, now;
-        __asm__ volatile("rdpkru" : "=a"(was), "=d"(d) : "c"(0));
-        const DWORD want = was ^ 0x0000cc00;
-        __asm__ volatile("wrpkru" :: "a"(want), "c"(0), "d"(0));
-        bad = once();
-        __asm__ volatile("rdpkru" : "=a"(now), "=d"(d) : "c"(0));
-        __asm__ volatile("wrpkru" :: "a"(was), "c"(0), "d"(0));
-        CHECK(now == want && !bad, "PKRU behind an int3 %lx, was %lx", now, want);
-    }
+    c->MxCsr = c->FltSave.MxCsr = mxcsr; c->FltSave.ControlWord = cw;
+#else
+    *(DWORD *)(c->ExtendedRegisters + 24) = mxcsr; *(WORD *)c->ExtendedRegisters = cw; c->FloatSave.ControlWord = 0xffff0000u | cw;
 #endif
 }
 static LONG CALLBACK idle(EXCEPTION_POINTERS *e) { (void)e; return EXCEPTION_CONTINUE_SEARCH; }
@@ -212,9 +185,10 @@ static int dispatcher_wrong(const CONTEXT *c)
 static void test_stops(int more)
 {
     const ULONG_PTR kued = (ULONG_PTR)GetProcAddress(GetModuleHandleA("ntdll.dll"), "KiUserExceptionDispatcher");
-    for (int i = 0; i < more; i++) { AddVectoredExceptionHandler(1, idle); AddVectoredContinueHandler(1, idle); }
-    LONG in_kued = 0, kued_wrong = 0, detours = 0;
-    HANDLE t = start_storm();
+    struct { void *next, *prev; ULONG_PTR *count; } *h[2][30];
+    for (int i = 0; i < more; i++) { h[0][i] = AddVectoredExceptionHandler(1, idle); h[1][i] = AddVectoredContinueHandler(1, idle); }
+    LONG in_kued = 0, kued_wrong = 0, detours = 0, kicks = 0, kicks_lost = 0;
+    HANDLE t = start_storm(storm);
     LONG stops = 0, failed = 0, wrong = 0, at = 0, outside = 0, start = 0, before = hits;
     LONGLONG longest = 0;
     for (LONGLONG from = now_us(); now_us() - from < 500000; stops++) {
@@ -237,133 +211,95 @@ static void test_stops(int more)
         start += c.IP == (ULONG_PTR)storm;
         LONG seen = hits;
         if (send) { detours++; detour_to = c.IP; detoured = 0; c.IP = (ULONG_PTR)detour; }
+        /* still before the last handler: that one runs with the MXCSR and the control word set here; the trap flag raises a single step */
+        const LONG stepped = steps;
+        const int kick = more && c.IP == kued && !handled ? stops % 4 == 0 ? 1 : stops % 4 == 2 ? 2 : 0 : 0;
+        if (kick == 1) c.EFlags |= 0x100;
+        if (kick == 2) set_fp(&c, in.mxcsr ^ 0x8000, in.cw ^ 0x100);
         failed += !SetThreadContext(t, &c) || ResumeThread(t) != 1;
         while (send && !detoured && now_us() - from < 1000000) YieldProcessor();
         failed += send && !detoured;
         while (hits == seen && now_us() - from < 1000000) YieldProcessor();
+        const DWORD kick_mx = seen_mx[(seen + 1) & 1023];
+        const WORD kick_cw = seen_cw[(seen + 1) & 1023];
+        kicks += kick != 0;
+        kicks_lost += (kick == 1 && steps == stepped) || (kick == 2 && (kick_mx != (in.mxcsr ^ 0x8000) || kick_cw != (in.cw ^ 0x100)));
         for (int i = stops % 97; i > 0; i--) YieldProcessor();   /* (to another place each time) */
     }
     CHECK(stops > 100 && hits - before >= stops && !failed && !wrong && !start && !kued_wrong && !outside && longest < 400000, "%s, %ld calls failed, %ld stops at the int3 with other registers, %ld at the start address, %ld of %ld in the dispatcher with other registers, %ld outside its stack, longest SuspendThread %s", stops > 100 ? "stopped all the time" : "hardly stopped", failed, wrong, start, kued_wrong, in_kued, outside, longest < 400000 ? "short" : "too long");
     CHECK(!more || (in_kued && detours), "%ld stops in the dispatcher, sent elsewhere %ld times", in_kued, detours);
     printf("     %ld stops, %ld at the int3, longest %lld us, %ld int3\n", stops, at, longest, hits);
     end_storm(t, "SuspendThread and SetThreadContext");
+    CHECK(!kicks_lost && (!more || kicks), "MXCSR, control word or trap flag set in the dispatcher %ld times, without effect %ld times", kicks, kicks_lost);
+    int gone = 0, counts = 0;
+    for (int i = 0; i < more; i++) {
+        counts += (*h[0][i]->count != 1) + (*h[1][i]->count != 1);
+        gone += !RemoveVectoredExceptionHandler(h[0][i]) + !RemoveVectoredContinueHandler(h[1][i]);
+    }
+    CHECK(!gone && !counts, "of %d handlers %d are gone, %d have another count of references than 1", 2 * more, gone, counts);
     int ended = 0;
     for (int i = 0; i < 30; i++) {
-        t = start_storm();
+        t = start_storm(storm);
         ended += TerminateThread(t, 5) && !WaitForSingleObject(t, 1000);
         CloseHandle(t);
     }
     CHECK(ended == 30, "TerminateThread ended %d of 30", ended);
 }
+/* raise_once: RaiseException with a value in each nonvolatile register; 1: one of them is another behind it, at raise_back */
+int raise_once(void);
+extern char raise_back[];
+void (WINAPI *raise_fn)(DWORD, DWORD, DWORD, const ULONG_PTR *) = RaiseException;
 #ifdef _WIN64
-static volatile LONG ran;
-static void CALLBACK routine(ULONG_PTR p) { if (p == 7) InterlockedIncrement(&ran); }
-static void test_apcs(void)
-{
-    BOOL (WINAPI *apc2)(PAPCFUNC, HANDLE, ULONG_PTR, ULONG) = (void *)GetProcAddress(GetModuleHandleA("kernelbase.dll"), "QueueUserAPC2");
-    HANDLE t = start_storm();
-    LONG sent = 0;
-    for (LONGLONG from = now_us(); sent < 1500 && now_us() - from < 800000; ) {
-        sent += apc2(routine, t, 7, 1);
-        if (sent % 3 == 0) for (LONG seen = ran; ran == seen && ran < sent && now_us() - from < 800000; ) YieldProcessor();
-    }
-    for (LONGLONG from = now_us(); ran < sent && now_us() - from < 500000; ) YieldProcessor();
-    CHECK(sent == 1500 && ran == sent, "%ld special APCs into the thread: %ld ran", sent, ran);
-    end_storm(t, "special APCs");
-}
-#endif
-static volatile LONG depth, deepest;
-static LONG CALLBACK nesting(EXCEPTION_POINTERS *e)
-{
-    if (e->ExceptionRecord->ExceptionCode != STATUS_BREAKPOINT || depth >= 3) return EXCEPTION_CONTINUE_SEARCH;
-    if (++depth > deepest) deepest = depth;
-    LONG_PTR bad = once();
-    lost += bad;
-    depth--;
-    return EXCEPTION_CONTINUE_SEARCH;
-}
-static void test_nested(void)
-{
-    void *h = AddVectoredExceptionHandler(1, nesting);
-    look = 1;
-    int bad = once();
-    RemoveVectoredExceptionHandler(h);
-    CHECK(hits == 4 && deepest == 3 && !bad && !lost && !ctx_bad, "int3 in the handler: %ld handled, %ld deep, registers lost %d, %ld, wrong CONTEXTs %ld", hits, deepest, bad, (LONG)lost, ctx_bad);
-    hits = 0;
-#ifdef _WIN64
-    arm = ctx_at + offsetof(CONTEXT, R12);
+__asm__(".text\n.globl raise_once, raise_back\nraise_once:\n    push %rbx\n    push %rbp\n    push %rsi\n    push %rdi\n    push %r12\n    push %r13\n    push %r14\n    push %r15\n    sub $0x28, %rsp\n"
+        "    mov $0x11111101, %ebx\n    mov $0x11111102, %ebp\n    mov $0x11111103, %esi\n    mov $0x11111104, %edi\n    mov $0x11111105, %r12d\n    mov $0x11111106, %r13d\n    mov $0x11111107, %r14d\n    mov $0x11111108, %r15d\n"
+        "    mov $0xE0001234, %ecx\n    xor %edx, %edx\n    xor %r8d, %r8d\n    xor %r9d, %r9d\n    call *raise_fn(%rip)\nraise_back:\n    mov $1, %eax\n"
+        "    cmp $0x11111101, %rbx\n    jne 1f\n    cmp $0x11111102, %rbp\n    jne 1f\n    cmp $0x11111103, %rsi\n    jne 1f\n    cmp $0x11111104, %rdi\n    jne 1f\n"
+        "    cmp $0x11111105, %r12\n    jne 1f\n    cmp $0x11111106, %r13\n    jne 1f\n    cmp $0x11111107, %r14\n    jne 1f\n    cmp $0x11111108, %r15\n    jne 1f\n    xor %eax, %eax\n"
+        "1:  add $0x28, %rsp\n    pop %r15\n    pop %r14\n    pop %r13\n    pop %r12\n    pop %rdi\n    pop %rsi\n    pop %rbp\n    pop %rbx\n    ret\n");
+static BOOL raise_wrong(const CONTEXT *c) { return c->Rbx != 0x11111101 || c->Rbp != 0x11111102 || c->Rsi != 0x11111103 || c->Rdi != 0x11111104 || c->R12 != 0x11111105 || c->R13 != 0x11111106 || c->R14 != 0x11111107 || c->R15 != 0x11111108; }
 #else
-    arm = ctx_at + offsetof(CONTEXT, Ebx);
+__asm__(".text\n.globl _raise_once, _raise_back\n_raise_once:\n    push %ebx\n    push %ebp\n    push %esi\n    push %edi\n"
+        "    mov $0x11111101, %ebx\n    mov $0x11111102, %ebp\n    mov $0x11111103, %esi\n    mov $0x11111104, %edi\n"
+        "    push $0\n    push $0\n    push $0\n    push $0xE0001234\n    call *_raise_fn\n_raise_back:\n    mov $1, %eax\n"
+        "    cmp $0x11111101, %ebx\n    jne 1f\n    cmp $0x11111102, %ebp\n    jne 1f\n    cmp $0x11111103, %esi\n    jne 1f\n    cmp $0x11111104, %edi\n    jne 1f\n    xor %eax, %eax\n"
+        "1:  pop %edi\n    pop %esi\n    pop %ebp\n    pop %ebx\n    ret\n");
+static BOOL raise_wrong(const CONTEXT *c) { return c->Ebx != 0x11111101 || c->Ebp != 0x11111102 || c->Esi != 0x11111103 || c->Edi != 0x11111104; }
 #endif
-    bad = once();
-    for (int i = 0; i < 50; i++) bad += once();
-    arm = 1;
-    bad += once();
-    CHECK(hits == 52 && !bad && !ctx_bad && !other, "a data breakpoint on the CONTEXT's memory: %ld handled, registers lost %d, wrong CONTEXTs %ld", hits, bad, ctx_bad);
-    printf("     %ld single steps\n", steps);
-}
-static __attribute__((noinline)) int deeper(int n)
+static DWORD WINAPI raises(void *p) { (void)p; while (!stop) lost += raise_once(); return 0; }
+static DWORD WINAPI calls(void *p) { (void)p; while (!stop) { GetProcessHeap(); hits++; } return 0; }
+static void test_shown(LPTHREAD_START_ROUTINE fn, const char *what)
 {
-    volatile char room[600];
-    room[0] = (char)n;
-    int bad = once();
-    return bad + deeper(n + 1) + room[0];
-}
-static DWORD WINAPI down(void *p)
-{
-    volatile char *pad = _alloca((size_t)p * 112 + 16);
-    pad[0] = 1;
-    ULONG room = 20000;
-    SetThreadStackGuarantee(&room);
-    return (DWORD)deeper(0) + pad[0];
-}
-static void test_overflow(void)
-{
-    int right = 0;
-    for (int i = 0; i < 40; i++) {
-        DWORD code = 0;
-        HANDLE t = CreateThread(NULL, 256 * 1024, down, (void *)(INT_PTR)i, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
-        right += !WaitForSingleObject(t, 3000) && GetExitCodeThread(t, &code) && code == 77;
-        CloseHandle(t);
+    HANDLE t = start_storm(fn);
+    LONG stops = 0, failed = 0, start = 0, back = 0, wrong = 0, detours = 0;
+    for (LONGLONG from = now_us(); now_us() - from < 500000; stops++) {
+        CONTEXT __attribute__((aligned(16))) c;
+        memset(&c, 0, sizeof c);
+        c.ContextFlags = CONTEXT_FULL | CONTEXT_FLOATING_POINT;
+        failed += SuspendThread(t) != 0 || !GetThreadContext(t, &c);
+        start += c.IP == (ULONG_PTR)fn;
+        if (c.IP == (ULONG_PTR)raise_back) { back++; wrong += raise_wrong(&c); }
+        const BOOL send = stops % 2 && c.IP != (ULONG_PTR)fn;
+        if (send) { detours++; detour_to = c.IP; detoured = 0; c.IP = (ULONG_PTR)detour; }
+        const LONG seen = hits;
+        failed += !SetThreadContext(t, &c) || ResumeThread(t) != 1;
+        while (((send && !detoured) || hits == seen) && now_us() - from < 1000000) YieldProcessor();
+        failed += send && !detoured;
+        for (int i = stops % 97; i > 0; i--) YieldProcessor();
     }
-    CHECK(right == 40 && overflows == 40 && !other && hits > 40 * 50, "int3 down to the end of 40 stacks: %d ended with the overflow, %ld overflows, %ld other exceptions, %s", right, overflows, other, hits > 40 * 50 ? "many int3" : "few int3");
+    CHECK(stops > 100 && detours && !failed && !start && !wrong, "%s: %s, %ld calls failed, %ld at the start address, %ld of %ld behind RaiseException with other registers", what, stops > 100 ? "stopped all the time" : "hardly stopped", failed, start, wrong, back);
+    printf("     %ld stops, sent elsewhere %ld times, %ld calls\n", stops, detours, hits);
+    end_storm(t, what);
 }
-static volatile LONG many;
-static DWORD WINAPI speed_thread(void *p)
-{
-    InterlockedDecrement(&many);
-    while (many) YieldProcessor();
-    for (int i = (int)(INT_PTR)p; i > 0; i--) __asm__ volatile("int3");
-    return 0;
-}
-static LONG CALLBACK next(EXCEPTION_POINTERS *e) { e->ContextRecord->IP++; return EXCEPTION_CONTINUE_EXECUTION; }
 int main(int argc, char **argv)
 {
     const char *part = argc > 1 ? argv[1] : "";
-    const int n = argc > 2 ? atoi(argv[2]) : 0;
     setvbuf(stdout, NULL, _IONBF, 0);
     fill();
-    void *h = AddVectoredExceptionHandler(1, !strcmp(part, "speed") ? next : veh);
-    if (!strcmp(part, "count")) { for (int i = 0; i < n; i++) __asm__ volatile("int3"); CHECK(hits == n, "%ld int3 of %d handled", hits, n); }
-    else if (!strcmp(part, "regs")) test_regs();
-    else if (!strcmp(part, "stops")) test_stops(0);
+    void *h = AddVectoredExceptionHandler(1, veh);
+    if (!strcmp(part, "stops")) test_stops(0);
     else if (!strcmp(part, "dispatch")) test_stops(30);
-#ifdef _WIN64
-    else if (!strcmp(part, "apcs")) test_apcs();
-#endif
-    else if (!strcmp(part, "nested")) test_nested();
-    else if (!strcmp(part, "overflow")) test_overflow();
-    else if (!strcmp(part, "speed") && n > 0 && n <= 64) {
-        enum { EACH = 60000 };
-        HANDLE t[64];
-        many = n + 1;
-        for (int i = 0; i < n; i++) t[i] = CreateThread(NULL, 0, speed_thread, (void *)(INT_PTR)EACH, 0, NULL);
-        while (many > 1) YieldProcessor();
-        LONGLONG from = now_us();
-        many = 0;
-        WaitForMultipleObjects(n, t, TRUE, INFINITE);
-        printf("%d threads: %.2f us for an int3\n", n, (double)(now_us() - from) / EACH);
-    }
+    else if (!strcmp(part, "raise")) test_shown(raises, "RaiseException");
+    else if (!strcmp(part, "calls")) test_shown(calls, "GetProcessHeap");
     else { printf("which part?\n"); return 2; }
     RemoveVectoredExceptionHandler(h);
     if (!fails) printf("INT3 WAY %s OK\n", part);

@@ -425,6 +425,10 @@ extern bool tt_sud_leaving(uintptr_t pc);   /* syscall.cpp */
 /* true: do not stop here, the suspender asks again */
 static int guard_fault_test, guard_faults __attribute__((unused));   /* test hook op 45 (x86-64) */
 static unsigned susp_host_entry_stops __attribute__((unused));       /* test hook op 42 arg 1 (x86-64) */
+#ifndef __x86_64__
+extern "C" const char raise32[] __asm__("tt_RaiseException"), raise32_end[] __asm__("tt_raise32_end");   /* and RtlRaiseException, RtlUnwind */
+extern "C" const char continue32[] __asm__("tt_NtContinue"), continue32_end[] __asm__("tt_NtSetContextThread");   /* and NtContinueEx, RtlRestoreContext */
+#endif
 static bool pc_no_stop(void *uc)
 {
     const nostop_tab *ns = nostop_snapshot();
@@ -447,7 +451,12 @@ static bool pc_no_stop(void *uc)
     if (pc - vsyscall_stub < 32) return true;
     /* the way back into a CONTEXT, a few instructions with some of its registers loaded (x64: tt_seh_leaving) */
     extern const char back0[] __asm__("tt_restore_context32_iret"), back1[] __asm__("tt_restore_context32_end");
-    if (pc - (uintptr_t)back0 < (uintptr_t)(back1 - back0)) return true;
+    /* the first instructions of a raise, whose stack the unwind information does not follow, its last ones, and what the toolchain's start
+     * files bring along without any (gcc's "ebx = pc", 4 bytes each) */
+    extern const char kued0[] __asm__("tt_jump_kued32"), kued1[] __asm__("tt_jump_kued32_end");
+    extern const char bx[] __asm__("__x86.get_pc_thunk.bx") __attribute__((weak, visibility("hidden"))), dx[] __asm__("__x86.get_pc_thunk.dx") __attribute__((weak, visibility("hidden")));
+    auto in = [pc](const char *a, const char *b) { return pc - (uintptr_t)a < (uintptr_t)(b - a); };
+    if (in(back0, back1) || in(kued0, kued1) || in(raise32, raise32_end) || pc - (uintptr_t)bx < 4 || pc - (uintptr_t)dx < 4) return true;
 #endif
     return in_ranges(ns->r, ns->n, pc);
 }
@@ -989,7 +998,9 @@ struct pe_walk {
     uintptr_t pc, ra, *slot, host_ip, host_fn, called, gr[16];   /* the start of the function of host_ip (1: stopped in the program's code), and of the one it called */
     bool started, pend, routine, sys;   /* routine: inside an APC whose routine is a function of ours; sys: the program's frame is its own system call instruction's (x64) */
     int frames, rec;
-#ifdef __x86_64__
+#ifndef __x86_64__
+    bool gone;          /* inside a raise, an unwind or a continue: none returns to its caller, so a Set applies at once (x64: tt_pe_new) */
+#else
     uintptr_t sp0;      /* the stack pointer where the thread stopped */
     bool way;           /* no such frame: between the program and the routine of a special APC (tt_apc_run) */
     uint16_t x_pend;    /* the last host frame's saves of xmm6-15 at its CFA + x_off[], read at the next frame (which has it) */
@@ -1188,6 +1199,9 @@ static _Unwind_Reason_Code pe_frame(struct _Unwind_Context *uc, void *arg)
     if (ip == (uintptr_t)tt_instr_kiuser_resume) before = 0;   /* (KiUserApcDispatcher's CONTEXT: on to who delivers the APC) */
 #endif
     if (before) return _URC_END_OF_STACK;   /* a signal handler's code: not a call that returns to the program */
+#ifndef __x86_64__
+    w->gone |= w->host_fn - (uintptr_t)raise32 < (uintptr_t)(raise32_end - raise32) || w->host_fn - (uintptr_t)continue32 < (uintptr_t)(continue32_end - continue32);
+#endif
     uintptr_t *slot = (uintptr_t *)_Unwind_GetCFA(uc) - 1;   /* the callee's CFA: right above this return address */
     ip = tt_real_return(ip, (uintptr_t)slot);   /* (bug: with an overflow pending there the program's frame was not found) */
 #ifdef __x86_64__
@@ -1399,6 +1413,9 @@ static void pe_show(tt_thread *t, const pe_walk *w, CONTEXT *c, bool self_susp =
         t->susp_pe_slot = w->slot; t->susp_pe_ra = w->ra;
     }
     t->susp_pe = true; t->susp_pe_pend = w->pend;
+#ifndef __x86_64__
+    if (w->gone && !w->pend) t->susp_pe = false;
+#endif
 }
 /* live: the registers at the return to the program (its program counter already the return address). The call's
  * result (rax; edx:eax), the nonvolatile and the floating-point registers: those the program changed. The call's
@@ -1948,7 +1965,11 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
     if (fresh) { tt_ucontext_to_context(ucv, sctx); susp_ymm_take(t, ucv); t->susp_rgn = t->susp_pe = false; }
     bool at_overflow_return = fresh && so_show_return(t, ucv);
     stop_view view = VIEW_LIVE;
-    if (fresh && pe && sshown) { pe_show(t, &pw, sctx, self_susp); memcpy(sshown, sctx, sizeof *sshown); }
+    if (fresh && pe && sshown) {
+        pe_show(t, &pw, sctx, self_susp);
+        memcpy(sshown, sctx, sizeof *sshown);
+        if (!t->susp_pe) { t->susp_rgn = true; view = VIEW_KUED; pe = false; }   /* (in a raise) */
+    }
     else if (fresh && !at_overflow_return && sshown && (view = mask_host_context(t, ucv, sctx)) != VIEW_LIVE) {
         memcpy(sshown, sctx, sizeof *sshown);
         t->susp_rgn = true;
@@ -1988,12 +2009,22 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
         CONTEXT now;
         tt_ucontext_to_context(ucv, &now);
         /* (shown an exception's CONTEXT: the runtime's own registers there take no part. It goes on with all that was shown and set; or,
-         * at the dispatcher's entry, whose other registers nobody reads, with what it was doing) */
+         * at the dispatcher's entry, whose other registers nobody reads, with what it was doing, the trap flag and the control words set) */
         if (view >= VIEW_KUED) {
             if (CTX_PC(sctx) != CTX_PC(sshown) || CTX_SP(sctx) != CTX_SP(sshown) || (view == VIEW_BACK && (pe_changed(sctx, sshown) || (t->susp_ymm & 2)))) {
                 const DWORD all = now.ContextFlags;
                 now = *sctx; now.ContextFlags = all;
                 t->susp_ymm |= t->susp_ymm << 1;
+            } else if (view == VIEW_KUED) {
+                CONTEXT s = *sshown;
+                s.EFlags ^= (s.EFlags ^ sctx->EFlags) & 0x100;
+#ifdef __x86_64__
+                s.MxCsr = sctx->MxCsr; s.FltSave.MxCsr = sctx->FltSave.MxCsr; s.FltSave.ControlWord = sctx->FltSave.ControlWord;
+#else
+                s.FloatSave.ControlWord = sctx->FloatSave.ControlWord;
+                memcpy(s.ExtendedRegisters, sctx->ExtendedRegisters, 2); memcpy(s.ExtendedRegisters + 24, sctx->ExtendedRegisters + 24, 4);
+#endif
+                context_merge(&now, &s, sshown);
             }
         } else context_merge(&now, sctx, sshown);
         tt_context_to_ucontext(&now, ucv);
