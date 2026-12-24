@@ -1,0 +1,152 @@
+/*
+ * What the most frequent calls of the heap cost, counted by tests/step_count.py, so no result depends on the load of the PC.
+ *   steps   DEAR-1: what a thread that used a few sizes does when it gives its cache
+ *           back, as at its end (golden 11217 and 13732: it went through all 64 classes of the cache in full, twice). Beside it what
+ *           the short way must still find: a double free, pointers that are no block, blocks with a forged word in front, zeros,
+ *           sizes, the calls while a thread has the heap by HeapLock
+ */
+#include <windows.h>
+#include <stdio.h>
+#include <string.h>
+
+static int fails;
+#define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL line %d: %s: ", __LINE__, #c); printf(__VA_ARGS__); printf("\n"); } } while (0)
+enum { X64 = sizeof(void *) == 8, CACHE_GOES_MAX = 8000 };
+
+static __attribute__((noinline)) void step(void) { __asm__ volatile("int3; jmp 1f; .ascii \"STEP\"; 1:" ::: "memory"); }
+static __attribute__((noinline)) int done(void)
+{
+    int n, locked;
+    __asm__ volatile("int3; jmp 1f; .ascii \"DONE\"; 1:" : "=a"(n), "=d"(locked) :: "memory");
+    return n;
+}
+
+/* A thread gives a cache back as it does when it ends, but where it can be counted (the end of a thread reads the clock, which does
+ * not come to an end step by step): it uses a fifth heap, and after 1024 calls in a row that heap gets the place of another one */
+static void test_cache_goes(void)
+{
+    HANDLE h[5];
+    int most = 0;
+    for (int i = 0; i < 5; i++) {
+        h[i] = HeapCreate(0, 0, 0);
+        for (int k = 0; k < 40; k++) HeapFree(h[i], 0, HeapAlloc(h[i], 0, 48));   /* (slabs from now on) */
+        for (int n = 16; n <= 1024; n *= 4) HeapFree(h[i], 0, HeapAlloc(h[i], 0, n));
+    }
+    for (int i = 0; i < 440; i++) HeapFree(h[4], 0, HeapAlloc(h[4], 0, 48));
+    for (int i = 0; i < 120; i++) {
+        step();
+        HeapFree(h[4], 0, HeapAlloc(h[4], 0, 48));
+        int n = done();
+        if (n > most) most = n;
+    }
+    printf("a cache goes back: %d instructions\n", most);
+    CHECK(most > 1000, "%d: no cache went back, nothing is tested", most);
+    CHECK(most <= CACHE_GOES_MAX, "%d", most);
+    for (int i = 0; i < 5; i++) CHECK(HeapValidate(h[i], 0, NULL) && HeapDestroy(h[i]), "heap %d", i);
+}
+
+static BOOL refused(HANDLE h, void *p)
+{
+    SetLastError(1234);
+    return !HeapFree(h, 0, p) && GetLastError() == ERROR_INVALID_PARAMETER;
+}
+static void test_answers(HANDLE h)
+{
+    /* the word in front of a block belongs to its address: a copy of it at another place, or the right one there, makes no block */
+    BYTE *p = HeapAlloc(h, 0, 64), *q = HeapAlloc(h, 0, 200);
+    ULONG_PTR key = ((ULONG_PTR *)q)[-1] ^ (ULONG_PTR)q;
+    CHECK(key == (((ULONG_PTR *)p)[-1] ^ (ULONG_PTR)p), "the word");
+    memset(q, 0, 200);
+    for (int at = 8; at <= 128; at += 8) {
+        ((ULONG_PTR *)(q + at))[-1] = key ^ (ULONG_PTR)(q + at);
+        CHECK(refused(h, q + at), "%d bytes into a block", at);
+        CHECK(HeapSize(h, 0, q) == 200, "the block itself");
+    }
+    CHECK(refused(h, q + 1), "q + 1");
+    CHECK(HeapFree(h, 0, q), "%lu", GetLastError());
+    CHECK(refused(h, q), "freed twice");
+    CHECK(refused(h, q), "freed three times");
+    CHECK(HeapFree(h, 0, p), "%lu", GetLastError());
+    CHECK(HeapFree(h, 0, NULL), "NULL");
+    SetLastError(1234);
+    CHECK(!HeapFree(h, 0, (void *)0x10) && GetLastError() == ERROR_NOACCESS, "nowhere: %lu", GetLastError());
+
+    for (int n = 0; n <= 600; n += n < 40 ? 1 : 13) {   /* a block somebody wrote to, zero again; all of the size is the program's */
+        p = HeapAlloc(h, 0, n);
+        memset(p, 0xA5, n);
+        HeapFree(h, 0, p);
+        p = HeapAlloc(h, HEAP_ZERO_MEMORY, n);
+        int bad = 0;
+        for (int i = 0; i < n; i++) bad += p[i] != 0;
+        CHECK(!bad, "%d of %d bytes are not zero", bad, n);
+        CHECK(HeapSize(h, 0, p) == (SIZE_T)n, "HeapSize of %d", n);
+        HeapFree(h, 0, p);
+    }
+    static BYTE *b[512];
+    for (int i = 0; i < 512; i++) memset(b[i] = HeapAlloc(h, 0, i * 32 + 1), i, i * 32 + 1);
+    for (int i = 0; i < 512; i++) CHECK(b[i][0] == (BYTE)i && b[i][i * 32] == (BYTE)i, "block %d", i);
+    CHECK(HeapValidate(h, 0, NULL), "the heap");
+    for (int i = 0; i < 512; i++) CHECK(HeapFree(h, 0, b[i]), "block %d", i);
+}
+
+/* another thread has the heap: without HEAP_NO_SERIALIZE the calls wait for it, with it they do not */
+static HANDLE g_locked, g_go, g_ready, g_free;
+static DWORD WINAPI hold(void *a)
+{
+    (void)a;
+    HeapLock(GetProcessHeap());
+    SetEvent(g_locked);
+    WaitForSingleObject(g_go, INFINITE);
+    HeapUnlock(GetProcessHeap());
+    return 0;
+}
+static volatile LONG g_state;
+static DWORD WINAPI waits(void *a)
+{
+    SetEvent(g_ready);   /* (a thread that starts needs the heap, too) */
+    WaitForSingleObject(g_free, INFINITE);
+    InterlockedIncrement(&g_state);
+    HeapFree(GetProcessHeap(), 0, a);
+    InterlockedIncrement(&g_state);
+    return 0;
+}
+static void test_locked(void)
+{
+    HANDLE h = GetProcessHeap();
+    g_locked = CreateEventW(NULL, FALSE, FALSE, NULL); g_go = CreateEventW(NULL, FALSE, FALSE, NULL);
+    g_ready = CreateEventW(NULL, FALSE, FALSE, NULL); g_free = CreateEventW(NULL, FALSE, FALSE, NULL);
+    void *p = HeapAlloc(h, 0, 64), *mine = HeapAlloc(h, 0, 64);
+    HANDLE w = CreateThread(NULL, 0, waits, p, 0, NULL);
+    WaitForSingleObject(g_ready, INFINITE);
+    HANDLE t = CreateThread(NULL, 0, hold, NULL, 0, NULL);
+    WaitForSingleObject(g_locked, INFINITE);
+    CHECK(HeapFree(h, HEAP_NO_SERIALIZE, mine), "HEAP_NO_SERIALIZE beside a HeapLock");
+    mine = HeapAlloc(h, HEAP_NO_SERIALIZE, 64);
+    CHECK(mine != NULL, "HEAP_NO_SERIALIZE beside a HeapLock");
+    SetEvent(g_free);
+    while (!g_state) Sleep(1);
+    CHECK(WaitForSingleObject(w, 50) == WAIT_TIMEOUT && g_state == 1, "HeapFree did not wait");
+    SetEvent(g_go);
+    WaitForSingleObject(w, INFINITE);
+    CHECK(g_state == 2 && refused(h, p), "it freed the block");
+    CHECK(HeapFree(h, 0, mine), "%lu", GetLastError());
+    WaitForSingleObject(t, INFINITE);
+    CloseHandle(w); CloseHandle(t); CloseHandle(g_locked); CloseHandle(g_go); CloseHandle(g_ready); CloseHandle(g_free);
+}
+
+int main(int argc, char **argv)
+{
+    setvbuf(stdout, NULL, _IONBF, 0);
+    const char *part = argc > 1 ? argv[1] : "";
+    if (!strcmp(part, "steps")) {
+        HANDLE p = HeapCreate(0, 0, 0);
+        test_cache_goes();
+        test_answers(GetProcessHeap());
+        for (int i = 0; i < 40; i++) HeapFree(p, 0, HeapAlloc(p, 0, 48));   /* (it has slabs from now on) */
+        test_answers(p);
+        HeapDestroy(p);
+        test_locked();
+    } else { printf("steps\n"); return 2; }
+    printf(fails ? "TEST_HEAP_COST_1440 %s: %d FAILED\n" : "TEST_HEAP_COST_1440 %s OK\n", part, fails);
+    return fails != 0;
+}

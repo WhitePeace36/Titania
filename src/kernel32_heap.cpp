@@ -1789,10 +1789,16 @@ static void lfh_tc_grow(lfh_tcache *tc, unsigned ci)
     uint32_t w = tc->want[ci], n = w ? 2 * w : 1;
     lfh_tc_want(tc, ci, n < lfh_mag_max(ci) ? n : lfh_mag_max(ci));
 }
+/* the thread keeps nothing of the class: most of the 64 in most threads (bug: each thread that ended went through them all in full) */
+static inline bool lfh_tc_unused(const lfh_tcache *tc, unsigned ci)
+{
+    return tc->mag[ci] == &lfh_mag_none && tc->spare[ci] == &lfh_mag_none && tc->fresh[ci] == tc->fresh_end[ci];
+}
 /* an empty cache; what it holds is the heap's again or gone with it */
 static void lfh_tc_clear(lfh_tcache *tc)
 {
     for (unsigned ci = 0; ci < LFH_NCLASSES; ci++) {
+        if (!tc->want[ci] && lfh_tc_unused(tc, ci)) continue;
         lfh_mag_free(tc->mag[ci]);
         if (tc->spare[ci] != tc->mag[ci]) lfh_mag_free(tc->spare[ci]);
         lfh_tc_use(tc, ci, tc->spare[ci] = &lfh_mag_none);
@@ -2153,6 +2159,7 @@ static lfh_slab *lfh_tc_flush(xheap *h, lfh_tcache *tc, bool slots, bool compact
 {
     lfh_slab *dead = NULL;
     for (unsigned ci = 0; ci < LFH_NCLASSES; ci++) {
+        if (lfh_tc_unused(tc, ci)) continue;
         lfh_class *c = &h->lfh->cls[ci];
         if (tc->fresh[ci] != tc->fresh_end[ci]) {
             pthread_mutex_lock(&c->lock);
