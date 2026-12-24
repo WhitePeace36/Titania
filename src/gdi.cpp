@@ -409,11 +409,12 @@ void tt_gdi::gdi_return_cached_slot_locked(uint32_t i, int stripe)
 HGDIOBJ gdi_add(gdi_obj *o)
 {
     HANDLE fh = (HANDLE)(intptr_t)-1;
+    gdi_late_bits late;
     {
         gdi_lock_hold g;
         if (HGDIOBJ h = gdi_add_locked(o)) return h;
         fh = tt_mf_detach_fh(o);
-        if (type_matches(G_DC, o->type)) dc_free(static_cast<gdi_dc *>(o)); else destroy(o);
+        if (type_matches(G_DC, o->type)) dc_free(static_cast<gdi_dc *>(o), &late); else destroy(o, &late);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
     }
     tt_mf_close_fh(fh);
@@ -545,7 +546,13 @@ void tt_gdi::destroy(gdi_obj *o, gdi_late_bits *late)
 }
 
 /* a new identity for a bitmap's colour table (0: a temporary view, never cached) */
-uint32_t tt_gdi::gdi_new_pal_id() { static uint32_t next; gdi_guard g; if (!++next) ++next; return next; }
+uint32_t tt_gdi::gdi_new_pal_id()
+{
+    static uint32_t next;
+    uint32_t v;
+    do { v = __atomic_add_fetch(&next, 1u, __ATOMIC_RELAXED); } while (!v);
+    return v;
+}
 uint32_t gdi_pixel(COLORREF c)
 {
     if ((c >> 24) == 0x01) c = 0;   /* PALETTEINDEX: no palette devices */
@@ -1215,35 +1222,48 @@ static WINAPI HGDIOBJ tt_CreateBitmapIndirect(const BITMAP_ *b)
 static WINAPI HGDIOBJ tt_CreateCompatibleBitmap(HDC hdc, int w, int h)
 {
     ensure_stock();
-    gdi_guard g;
-    gdi_dc *dc = gdi_get_dc(hdc);
-    if (!dc) return nullptr;
-    if (w < 0 || h < 0) { if (TT_64) tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }   /* (WOW64 leaves the error alone) */
-    if (w == 0 || h == 0) return stock[21];
-    /* a memory DC with a DIB section selected produces a compatible DIB section (Win32) */
-    if (dc->kind == 0 && dc->surface && dc->surface->dib) {
-        gdi_bitmap *src = dc->surface;
+    bool is_dib = false, mono = false, dib_bitfields = false;
+    int dib_bpp = 0, dib_pitch = 0, dib_ncolors = 0;
+    uint32_t dib_pal[256], dib_masks[4];
+    {
+        gdi_guard g;
+        gdi_dc *dc = gdi_get_dc(hdc);
+        if (!dc) return nullptr;
+        if (w < 0 || h < 0) { if (TT_64) tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }   /* (WOW64 leaves the error alone) */
+        if (w == 0 || h == 0) return stock[21];
+        /* a memory DC with a DIB section selected produces a compatible DIB section (Win32) */
+        if (dc->kind == 0 && dc->surface && dc->surface->dib) {
+            gdi_bitmap *src = dc->surface;
+            is_dib = true;
+            dib_bpp = src->bpp; dib_pitch = src->pitch; dib_ncolors = src->ncolors;
+            memcpy(dib_pal, src->pal, sizeof dib_pal);
+            memcpy(dib_masks, src->masks, sizeof dib_masks);
+            dib_bitfields = src->bitfields;
+        } else {
+            /* a memory DC with its default bitmap is monochrome; everything else is the 32 bpp display */
+            mono = dc->kind == 0 && dc->surface && dc->surface->bpp == 1 && !dc->surface->dib;
+        }
+    }
+    if (is_dib) {
         uint64_t st = 0, n64 = 0;
-        if (!tt_dib_size((uint64_t)w, (uint64_t)h, (uint32_t)src->bpp, &st, &n64, INT32_MAX) || !st) return nullptr;   /* the last error stays (own test wave_1394:743 on Windows) */
+        if (!tt_dib_size((uint64_t)w, (uint64_t)h, (uint32_t)dib_bpp, &st, &n64, INT32_MAX) || !st) return nullptr;   /* the last error stays (own test wave_1394:743 on Windows) */
         gdi_bitmap *b = new (std::nothrow) gdi_bitmap();
         if (!b) return nullptr;
         b->type = G_BITMAP; b->dib = true;
-        b->w = w; b->h = h; b->bpp = src->bpp; b->stride = (int)st;
+        b->w = w; b->h = h; b->bpp = dib_bpp; b->stride = (int)st;
         size_t n = (size_t)n64;
         DWORD vm_err = 0;
         uint8_t *mem = (uint8_t *)tt_virtual_alloc(nullptr, n ? n : 1, 0x3000 /* MEM_COMMIT | MEM_RESERVE */, 0x04 /* PAGE_READWRITE */, &vm_err);
         if (!mem) { delete b; return nullptr; }
         b->map = mem; b->mem = mem;
         tt_memory_mark_secured(mem);
-        if (src->pitch > 0) { b->top = mem; b->pitch = b->stride; }
+        if (dib_pitch > 0) { b->top = mem; b->pitch = b->stride; }
         else { b->top = mem + (size_t)b->stride * (size_t)(h - 1); b->pitch = -b->stride; }
-        memcpy(b->pal, src->pal, sizeof b->pal); b->ncolors = src->ncolors;
-        memcpy(b->masks, src->masks, sizeof b->masks); b->bitfields = src->bitfields;
+        memcpy(b->pal, dib_pal, sizeof b->pal); b->ncolors = dib_ncolors;
+        memcpy(b->masks, dib_masks, sizeof b->masks); b->bitfields = dib_bitfields;
         b->pal_id = gdi_new_pal_id();
         return gdi_add(b);
     }
-    /* a memory DC with its default bitmap is monochrome; everything else is the 32 bpp display */
-    bool mono = dc->kind == 0 && dc->surface && dc->surface->bpp == 1 && !dc->surface->dib;
     int stride; size_t size;
     if (!bitmap_size(w, h, mono ? 1 : 32, &stride, &size)) return nullptr;   /* the last error stays (own test gdi.c:859 on Windows) */
     gdi_bitmap *b = new_bitmap(w, h, mono ? 1 : 32);
@@ -1446,10 +1466,18 @@ static WINAPI HGDIOBJ tt_CreateDIBSection(HDC hdc, const BIH *bi, UINT usage, vo
     }
     bi = info.bih();
     if (wince(*bi)) return nullptr;
-    gdi_guard g;
-    if (usage == 1 && !gdi_get_dc(hdc)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    bool bad_param = false;
-    if (!dib_parse(bi, usage, gdi_get_dc(hdc), false, &d, &bad_param)) { if (bad_param) tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    {
+        bool bad_param = false, parsed = false;
+        if (usage == 1) {
+            gdi_guard g;
+            gdi_dc *dc = gdi_get_dc(hdc);
+            if (!dc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+            parsed = dib_parse(bi, usage, dc, false, &d, &bad_param);
+        } else {
+            parsed = dib_parse(bi, usage, nullptr, false, &d, &bad_param);
+        }
+        if (!parsed) { if (bad_param) tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    }
     if (d.compression == 3 && usage == 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     if (!d.core) {
         BIH hdr;

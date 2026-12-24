@@ -124,9 +124,15 @@ bool got_buf(client *c, const tt_xp_msg &m, int fd)
 {
     for (sbuf &b : c->bufs) {
         if (!b.req || b.id != m.id) continue;
-        size_t n = (size_t)b.w * b.h * 4;
+        uint64_t n64 = (b.w > 0 && b.h > 0) ? (uint64_t)b.w * (uint64_t)b.h * 4u : 0;
+        size_t n = (size_t)n64;
         struct stat st;
-        void *p = fd >= 0 && !fstat(fd, &st) && (uint64_t)st.st_size >= n ? mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+        int seals = fd >= 0 ? fcntl(fd, F_GET_SEALS) : -1;
+        /* require F_SEAL_SHRINK so a peer cannot truncate the shared buffer into a SIGBUS under c->lock */
+        void *p = fd >= 0 && n64 > 0 && n64 <= (uint64_t)INT32_MAX &&
+                  seals >= 0 && (seals & F_SEAL_SHRINK) != 0 &&
+                  !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= 0 && (uint64_t)st.st_size >= n64
+                  ? mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
         if (p == MAP_FAILED) {
             TT_TRACE("window %p: the parent's process gave no buffer of %dx%d\n", c->e, b.w, b.h);
             c->refused_w = b.w; c->refused_h = b.h;
@@ -533,6 +539,59 @@ int64_t tt_xembed_test_raw(HWND child, HWND parent, int what, uint64_t out[4])
         }
         return n;
     };
+    if (what == 13) {   /* H7P-10: got_buf must require F_SEAL_SHRINK and valid dimensions before mmap */
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) return -1;
+        client c = {};
+        c.sock = sv[0];
+        pthread_mutex_init(&c.lock, NULL);
+        int64_t mask = 0;
+        auto try_case = [&](int w, int h, int &fd) {
+            c.bufs[0] = {}; c.bufs[0].fd = -1; c.bufs[0].w = w; c.bufs[0].h = h; c.bufs[0].id = 1; c.bufs[0].req = true;
+            tt_xp_msg msg = {}; msg.op = XE_SHMBUF; msg.id = 1; msg.w = (uint32_t)w; msg.h = (uint32_t)h;
+            int pass = fd; fd = -1;   /* got_buf takes ownership (closes on failure, stores in bufs[0].fd on success) */
+            return got_buf(&c, msg, pass);
+        };
+        /* bit 0: unsealed memfd rejected */
+        int fd0 = memfd_create("h7p10-unsealed", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+        if (fd0 >= 0 && tt_fd_fill(fd0, 16 * 16 * 4) && !try_case(16, 16, fd0)) mask |= 1;
+        if (fd0 >= 0) close(fd0);
+        if (c.bufs[0].live) free_buf(&c, c.bufs[0]);
+        /* bit 1: regular unlinked file rejected */
+        char tmp[] = "/tmp/tt-h7p10-XXXXXX";
+        int fd1 = mkostemp(tmp, O_CLOEXEC);
+        if (fd1 >= 0) unlink(tmp);
+        if (fd1 >= 0 && tt_fd_fill(fd1, 16 * 16 * 4) && !try_case(16, 16, fd1)) mask |= 2;
+        if (fd1 >= 0) close(fd1);
+        if (c.bufs[0].live) free_buf(&c, c.bufs[0]);
+        /* bit 2: memfd with F_SEAL_GROW only (no F_SEAL_SHRINK) rejected */
+        int fd2 = memfd_create("h7p10-grow", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+        if (fd2 >= 0 && tt_fd_fill(fd2, 16 * 16 * 4) && fcntl(fd2, F_ADD_SEALS, F_SEAL_GROW) == 0 && !try_case(16, 16, fd2)) mask |= 4;
+        if (fd2 >= 0) close(fd2);
+        if (c.bufs[0].live) free_buf(&c, c.bufs[0]);
+        /* bit 3: properly sealed memfd accepted, writable, and ftruncate(0) refused */
+        int fd3 = memfd_create("h7p10-ok", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+        if (fd3 >= 0 && tt_fd_fill(fd3, 16 * 16 * 4) &&
+            fcntl(fd3, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) == 0 && try_case(16, 16, fd3)) {
+            c.bufs[0].px[0] = 0x11223344u;
+            if (c.bufs[0].live && ftruncate(c.bufs[0].fd, 0) < 0 && errno == EPERM) mask |= 8;
+        }
+        if (fd3 >= 0) close(fd3);
+        if (c.bufs[0].live) free_buf(&c, c.bufs[0]);
+        /* bit 4: F_SEAL_SHRINK memfd too small for buffer rejected */
+        int fd4 = memfd_create("h7p10-small", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+        if (fd4 >= 0 && tt_fd_fill(fd4, 64) && fcntl(fd4, F_ADD_SEALS, F_SEAL_SHRINK) == 0 && !try_case(16, 16, fd4)) mask |= 16;
+        if (fd4 >= 0) close(fd4);
+        if (c.bufs[0].live) free_buf(&c, c.bufs[0]);
+        /* bit 5: oversized dimensions (> INT32_MAX bytes) rejected */
+        int fd5 = memfd_create("h7p10-ovf", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+        if (fd5 >= 0 && tt_fd_fill(fd5, 4096) && fcntl(fd5, F_ADD_SEALS, F_SEAL_SHRINK) == 0 && !try_case(65536, 65536, fd5)) mask |= 32;
+        if (fd5 >= 0) close(fd5);
+        if (c.bufs[0].live) free_buf(&c, c.bufs[0]);
+        pthread_mutex_destroy(&c.lock);
+        close(sv[0]); close(sv[1]);
+        return mask;
+    }
     if (what == 10) { close((int)out[2]); return 0; }
     if (what == 9) {   /* the channel of 6/8: XE_MOUSE that came, then closed */
         int s = (int)out[2];

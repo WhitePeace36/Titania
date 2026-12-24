@@ -5770,12 +5770,17 @@ timespec mono_deadline(uint64_t add_ns)
  * threads (acquire + vkWaitForPresentKHR) never race tt_xp_recv on the same socket. */
 bool drain_nonblock(rswap *r, bool *got_any = NULL)
 {
-    vk_nosuspend ns;   /* a thread terminated with r->reading set would stop the others for good */
     if (got_any) *got_any = false;
+    struct ns_guard {
+        bool on = false;
+        void enter() { tt_nosuspend_enter(); on = true; }
+        ~ns_guard() { if (on) tt_nosuspend_leave(); }
+    } ns;
     {
         tt::ScopedLock l(r->mu);
         while (r->reading) pthread_cond_wait(&r->cv, &r->mu);
         if (r->lost) return false;
+        ns.enter();   /* only once we own r->reading: waiting above stays suspendable/terminatable */
         r->reading = true;
     }
     bool lost = false;
@@ -7467,6 +7472,8 @@ int tt_xp_test(HWND hwnd, int what)
         case 2: { tt_xp_msg m = {}; m.op = XP_RELEASE; return tt_xp_send(owner, &m, sizeof m, -1) ? 0 : -1; }
         case 3: tt_vk_special_vkDestroySwapchainKHR(VK_NULL_HANDLE, sc, NULL); close(owner); return 0;
         case 4: { int n; { tt::ScopedLock l(vk_lock); n = (int)s->users.tids.size(); } tt::ScopedLock l(s->mu); return n | (int)s->polling.tids.size() << 8; }
+        case 5: { tt::ScopedLock l(s->mu); s->reading = true; return 0; }
+        case 6: { tt::ScopedLock l(s->mu); s->reading = false; pthread_cond_broadcast(&s->cv); return 0; }
         }
         return -1;
     }

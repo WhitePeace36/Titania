@@ -11781,3 +11781,10 @@ tests/test_h7_sync_d3dkmt_1440.c ^test_h7_sync_d3dkmt_1440\b
 # test_h7_pipe_cancel_1440: DLS-3, DLS-10
 src/pipe.cpp                  ^test_h7_pipe_cancel_1440\b
 tests/test_h7_pipe_cancel_1440.c  ^test_h7_pipe_cancel_1440\b
+# test_h7_gfx_d2d_1440: H7P-4, DLS-7, LPF-4, H7P-7, H7P-8, H7P-10, LPF-11
+src/d2d1_target.cpp           ^test_h7_gfx_d2d_1440 d2d\b
+src/gdi.cpp                   ^test_h7_gfx_d2d_1440 gdi\b
+src/gdi_blit.cpp              ^test_h7_gfx_d2d_1440 gdi\b
+src/vulkan.cpp                ^test_h7_gfx_d2d_1440 vk\b
+src/xembed.cpp                ^test_h7_gfx_d2d_1440 xembed\b
+tests/test_h7_gfx_d2d_1440.c  ^test_h7_gfx_d2d_1440\b

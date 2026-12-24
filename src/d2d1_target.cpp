@@ -1,8 +1,10 @@
 /* d2d1_target.cpp: render targets: the drawing core, text, the ID2D1RenderTarget and ID2D1DeviceContext
  * interfaces, the target kinds (DXGI, HWND, DC, WIC, bitmap, context) and their creation (split from d2d1.cpp) */
 #include "d2d1_effect.h"
+#include "util/guest_copy.h"
 #include <float.h>
 #include <new>
+#include <type_traits>
 
 namespace d2d {
 TT_GUID(CLSID_D2D1Blend_, 0x81c5b77b, 0x13f8, 0x4cdd, 0xad, 0x20, 0xc8, 0x90, 0x54, 0x7a, 0xc6, 0x5d);
@@ -673,15 +675,10 @@ struct RT {
         if (!(em > 0) || !(em * max_scale(m) <= 200)) return false;   /* big text: outlines (sharper, rarely repeated) */
         UINT32 n = run->glyphCount;
         if (!n || n > (1u << 24) || !run->glyphIndices) return false;
-        std::vector<float> adv;
+        struct { UINT16 upem, rest[9]; } fm = {};
         if (!run->glyphAdvances) {
-            struct { UINT16 upem, rest[9]; } fm = {};
-            struct GM { int32_t lsb; UINT32 aw; int32_t rsb, tsb; UINT32 ah; int32_t bsb, voy; };
-            std::vector<GM> gm(n);
             d3d::call<void>(run->fontFace, 8 /* GetMetrics */, (void *)&fm);
-            if (!fm.upem || FAILED(d3d::call<HRESULT>(run->fontFace, 10 /* GetDesignGlyphMetrics */, run->glyphIndices, n, gm.data(), FALSE))) return false;
-            adv.resize(n);
-            for (UINT32 i = 0; i < n; i++) adv[i] = gm[i].aw * em / fm.upem;
+            if (!fm.upem) return false;
         }
         ClipInfo ci;
         if (!clip_info(ci, false)) return true;
@@ -702,43 +699,72 @@ struct RT {
             draw_quad(p, srv, samp, ci, ci.sc, dev->atlas_srv, count, inst);
             count = 0;
         };
+        /* process in fixed stack chunks so large glyphCount never allocates O(n) throwing vectors */
+        constexpr UINT32 CHUNK = 256;
+        struct GM { int32_t lsb; UINT32 aw; int32_t rsb, tsb; UINT32 ah; int32_t bsb, voy; };
+        using GOff = std::remove_cv_t<std::remove_reference_t<decltype(*run->glyphOffsets)>>;
+        UINT16 gbuf[CHUNK];
+        float abuf[CHUNK];
+        GOff obuf[CHUNK];
+        GM gm[CHUNK];
         float pen = 0;
-        for (UINT32 i = 0; i < n; i++) {
-            float a = run->glyphAdvances ? run->glyphAdvances[i] : adv[i];
-            float gx = rtl ? pen - a : pen, gy = 0;
-            if (run->glyphOffsets) { gx += rtl ? -run->glyphOffsets[i].advanceOffset : run->glyphOffsets[i].advanceOffset; gy -= run->glyphOffsets[i].ascenderOffset; }
-            pen += rtl ? -a : a;
-            Pt pos = apply(m, { gx, gy });
-            float qx = floorf(pos.x * 4 + 0.5f), qy = floorf(pos.y * 4 + 0.5f);
-            if (!(fabsf(qx) < 1e8f && fabsf(qy) < 1e8f)) continue;
-            float ix = floorf(qx / 4), iy = floorf(qy / 4);
-            /* far outside the clip: not even rasterised (a glyph stays within a few em of its origin) */
-            if (ix > ci.sc.r + reach || iy > ci.sc.b + reach || ix < ci.sc.l - reach || iy < ci.sc.t - reach) continue;
-            k.glyph = run->glyphIndices[i];
-            k.sub = (uint8_t)((int)(qx - ix * 4) | (int)(qy - iy * 4) << 2);
-            GlyphSlot sl;
-            bool reset = false, ok = glyph_slot(k, m, &sl, &reset);
-            if (reset) {
-                flush();
-                dev->atlas_reset();
-                reset = false;
-                ok = glyph_slot(k, m, &sl, &reset);
+        for (UINT32 base = 0; base < n; base += CHUNK) {
+            UINT32 cn = std::min(CHUNK, n - base);
+            if (!tt_peek_copy(gbuf, run->glyphIndices + base, (size_t)cn * sizeof(UINT16))) {
+                flush(); set_error(E_INVALIDARG); return true;
             }
-            if (!ok) {
-                /* bigger than 512 pixels (or no outline): this glyph alone as an outline */
-                DWRITE_GLYPH_RUN one = { run->fontFace, em, 1, &run->glyphIndices[i], nullptr, nullptr, FALSE, 0 };
-                Params q = p;
-                q.mode[1] = 0;
-                outline_run({ origin.x + gx, origin.y + gy }, &one, q, srv, samp);
-                continue;
+            if (run->glyphAdvances) {
+                if (!tt_peek_copy(abuf, run->glyphAdvances + base, (size_t)cn * sizeof(float))) {
+                    flush(); set_error(E_INVALIDARG); return true;
+                }
+            } else {
+                HRESULT hr = d3d::call<HRESULT>(run->fontFace, 10 /* GetDesignGlyphMetrics */, gbuf, cn, gm, FALSE);
+                if (FAILED(hr)) {
+                    if (!base) return false;
+                    flush(); set_error(hr); return true;
+                }
+                for (UINT32 j = 0; j < cn; j++) abuf[j] = gm[j].aw * em / fm.upem;
             }
-            if (!sl.w) continue;
-            float x = ix + sl.x0, y = iy + sl.y0;
-            if (x >= ci.sc.r || y >= ci.sc.b || x + sl.w <= ci.sc.l || y + sl.h <= ci.sc.t) continue;
-            float *d = &inst[count * 8];
-            d[0] = x; d[1] = y; d[2] = x + sl.w; d[3] = y + sl.h;
-            d[4] = x - sl.ax; d[5] = y - sl.ay; d[6] = d[7] = 0;
-            if (++count == GLYPH_BATCH) flush();
+            if (run->glyphOffsets && !tt_peek_copy(obuf, run->glyphOffsets + base, (size_t)cn * sizeof(obuf[0]))) {
+                flush(); set_error(E_INVALIDARG); return true;
+            }
+            for (UINT32 j = 0; j < cn; j++) {
+                float a = abuf[j];
+                float gx = rtl ? pen - a : pen, gy = 0;
+                if (run->glyphOffsets) { gx += rtl ? -obuf[j].advanceOffset : obuf[j].advanceOffset; gy -= obuf[j].ascenderOffset; }
+                pen += rtl ? -a : a;
+                Pt pos = apply(m, { gx, gy });
+                float qx = floorf(pos.x * 4 + 0.5f), qy = floorf(pos.y * 4 + 0.5f);
+                if (!(fabsf(qx) < 1e8f && fabsf(qy) < 1e8f)) continue;
+                float ix = floorf(qx / 4), iy = floorf(qy / 4);
+                /* far outside the clip: not even rasterised (a glyph stays within a few em of its origin) */
+                if (ix > ci.sc.r + reach || iy > ci.sc.b + reach || ix < ci.sc.l - reach || iy < ci.sc.t - reach) continue;
+                k.glyph = gbuf[j];
+                k.sub = (uint8_t)((int)(qx - ix * 4) | (int)(qy - iy * 4) << 2);
+                GlyphSlot sl;
+                bool reset = false, ok = glyph_slot(k, m, &sl, &reset);
+                if (reset) {
+                    flush();
+                    dev->atlas_reset();
+                    reset = false;
+                    ok = glyph_slot(k, m, &sl, &reset);
+                }
+                if (!ok) {
+                    /* bigger than 512 pixels (or no outline): this glyph alone as an outline */
+                    DWRITE_GLYPH_RUN one = { run->fontFace, em, 1, &gbuf[j], nullptr, nullptr, FALSE, 0 };
+                    Params q = p;
+                    q.mode[1] = 0;
+                    outline_run({ origin.x + gx, origin.y + gy }, &one, q, srv, samp);
+                    continue;
+                }
+                if (!sl.w) continue;
+                float x = ix + sl.x0, y = iy + sl.y0;
+                if (x >= ci.sc.r || y >= ci.sc.b || x + sl.w <= ci.sc.l || y + sl.h <= ci.sc.t) continue;
+                float *d = &inst[count * 8];
+                d[0] = x; d[1] = y; d[2] = x + sl.w; d[3] = y + sl.h;
+                d[4] = x - sl.ax; d[5] = y - sl.ay; d[6] = d[7] = 0;
+                if (++count == GLYPH_BATCH) flush();
+            }
         }
         flush();
         return true;
@@ -746,13 +772,22 @@ struct RT {
     void glyph_run(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, ID2D1Brush *b)
     {
         if (!can_draw()) return;
-        if (!run || !run->fontFace || !run->glyphCount) return;
-        if (!run->glyphIndices) { set_error(E_INVALIDARG); return; }
-        if (run->glyphCount > (1u << 24)) { set_error(E_OUTOFMEMORY); return; }
+        if (!run) return;
+        DWRITE_GLYPH_RUN gr;
+        if (!tt_peek_copy(&gr, run, sizeof gr)) { set_error(E_INVALIDARG); return; }
+        if (!gr.fontFace || !gr.glyphCount) return;
+        if (!gr.glyphIndices) { set_error(E_INVALIDARG); return; }
+        if (gr.glyphCount > (1u << 24)) { set_error(E_OUTOFMEMORY); return; }
+        if (!tt_mem_readable(gr.glyphIndices, (size_t)gr.glyphCount * sizeof(UINT16)) ||
+            (gr.glyphAdvances && !tt_mem_readable(gr.glyphAdvances, (size_t)gr.glyphCount * sizeof(float))) ||
+            (gr.glyphOffsets && !tt_mem_readable(gr.glyphOffsets, (size_t)gr.glyphCount * sizeof(*gr.glyphOffsets)))) {
+            set_error(E_INVALIDARG);
+            return;
+        }
         Params p; void *srv, *samp;
         if (!setup_brush(b, p, &srv, &samp)) return;
-        if (!run->isSideways && glyph_run_atlas(origin, run, p, srv, samp)) return;
-        outline_run(origin, run, p, srv, samp);
+        if (!gr.isSideways && glyph_run_atlas(origin, &gr, p, srv, samp)) return;
+        outline_run(origin, &gr, p, srv, samp);
     }
     void draw_glyphs(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, const DWRITE_GLYPH_RUN_DESCRIPTION *desc, ID2D1Brush *b, UINT32 measuring)
     {
