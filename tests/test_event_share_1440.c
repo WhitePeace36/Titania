@@ -122,7 +122,7 @@ static void test_events(const char *exe)
             t[0] = start(holder); t[1] = start(duplicates); t[2] = start(operates);
             until(&ready);
             begin_share = 1; until_asleep(obj, 1, t[1]);
-            begin_op = 1; until_queued(obj, 2);
+            begin_op = 1; until_asleep(obj, 2, t[2]);
             go = 1;
             if (WaitForMultipleObjects(3, t, TRUE, LONG_MS) >= 3) die("the threads do not end");
             for (int i = 1; i < 3; i++) CHECK(GetExitCodeThread(t[i], &ok) && ok, "%s: %s failed", op_name[op], i == 1 ? "DuplicateHandle" : op == IO_BEGIN ? "the event is still set, or it" : "it");
@@ -180,7 +180,7 @@ static void test_waits(void)
             SetEvent(other);
         } else {
             begin_share = 1; until_asleep(obj, 1, t[1]);
-            begin_op = 1; until_queued(obj, 2);
+            begin_op = 1; until_asleep(obj, 2, t[2]);
             go = 1; until(&held);
         }
         Sleep(50);
