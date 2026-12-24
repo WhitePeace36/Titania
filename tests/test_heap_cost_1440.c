@@ -5,6 +5,8 @@
  *           back, as at its end (golden 11217 and 13732: it went through all 64 classes of the cache in full, twice). Beside it what
  *           the short way must still find: a double free, pointers that are no block, blocks with a forged word in front, zeros,
  *           sizes, the calls while a thread has the heap by HeapLock
+ *   room    HEAP3-11 (i386): the address space is full and a private heap has only freed small blocks: they are merged and given back
+ *           before HeapAlloc or VirtualAlloc fails; not while a thread has that heap by HeapLock
  */
 #include <windows.h>
 #include <stdio.h>
@@ -155,6 +157,43 @@ static void test_locked(void)
     CloseHandle(w); CloseHandle(t); CloseHandle(g_locked); CloseHandle(g_go); CloseHandle(g_ready); CloseHandle(g_free);
 }
 
+/* ---- room */
+enum { BLOCKS = 9000, WANT = 1 << 20 };
+static void *g_block[BLOCKS], *g_hold[16384];
+static int g_nhold;
+static void fill_space(void)
+{
+    for (SIZE_T size = 512 << 20; size >= 65536; size /= 2)
+        while (g_nhold < 16384 && (g_hold[g_nhold] = VirtualAlloc(NULL, size, MEM_RESERVE, PAGE_NOACCESS))) g_nhold++;
+}
+static void test_room(int by_heap)
+{
+    /* blocks of changing sizes: no slabs, the heap keeps what is freed in lists of each size, up to 4 MB */
+    HANDLE h = HeapCreate(0, 0, 0);
+    for (int i = 0; i < BLOCKS; i++) { g_block[i] = HeapAlloc(h, 0, 300 + i % 23 * 8); if (g_block[i]) memset(g_block[i], i, 300); }
+    if (!X64) fill_space();   /* (a 64-bit program cannot) */
+    CHECK(X64 || !VirtualAlloc(NULL, WANT, MEM_RESERVE, PAGE_NOACCESS), "the address space is not full");
+    for (int i = 0; i < BLOCKS; i++) if (i != 100) CHECK(HeapFree(h, 0, g_block[i]), "block %d", i);
+    void *p;
+    if (!by_heap) {
+        HeapLock(h);   /* somebody may be walking it */
+        p = VirtualAlloc(NULL, WANT, MEM_RESERVE, PAGE_NOACCESS);
+        CHECK(X64 || !p, "the heap was merged under a HeapLock");
+        if (p) VirtualFree(p, 0, MEM_RELEASE);
+        HeapUnlock(h);
+        p = VirtualAlloc(NULL, WANT, MEM_RESERVE, PAGE_NOACCESS);
+        CHECK(p != NULL, "VirtualAlloc of 1 MB with 3 MB of freed blocks in a heap: error %lu", GetLastError());
+        if (p) VirtualFree(p, 0, MEM_RELEASE);
+    } else {
+        p = HeapAlloc(h, 0, WANT);
+        CHECK(p != NULL, "HeapAlloc of 1 MB with 3 MB of freed blocks in the same heap: error %lu", GetLastError());
+        if (p) CHECK(HeapFree(h, 0, p), "%lu", GetLastError());
+    }
+    while (g_nhold) VirtualFree(g_hold[--g_nhold], 0, MEM_RELEASE);
+    CHECK(((BYTE *)g_block[100])[0] == 100 && ((BYTE *)g_block[100])[299] == 100, "the block that is left");
+    CHECK(HeapValidate(h, 0, NULL) && HeapFree(h, 0, g_block[100]) && HeapDestroy(h), "%lu", GetLastError());
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -168,7 +207,10 @@ int main(int argc, char **argv)
         test_answers(p);
         HeapDestroy(p);
         test_locked();
-    } else { printf("steps\n"); return 2; }
+    } else if (!strcmp(part, "room")) {
+        test_room(0);
+        test_room(1);
+    } else { printf("steps or room\n"); return 2; }
     printf(fails ? "TEST_HEAP_COST_1440 %s: %d FAILED\n" : "TEST_HEAP_COST_1440 %s OK\n", part, fails);
     return fails != 0;
 }

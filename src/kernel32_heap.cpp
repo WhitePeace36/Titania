@@ -2043,15 +2043,33 @@ static __attribute__((noinline, cold)) bool xh_kept_drop(unsigned gen)
     xh_free_dead(out);
     return out != NULL;
 }
-/* the program's own allocation finds no room (tt_vm_away_wait): whether kept segments went back to the system */
-bool tt_heap_give_room(void) { return xh_kept_drop(0); }
+/* no room in the address space: the freed small chunks of the private heaps are merged (they were only once the same heap found
+ * nothing for a small block), what empties goes back to the system: whether anything did. Without waiting: a heap somebody is in
+ * or holds by HeapLock is left out, and the caller may have one of these locks */
+static __attribute__((noinline, cold)) bool xh_merge_all(void)
+{
+    xseg *out = NULL;
+    if (pthread_mutex_trylock(&heaps_lock)) return false;
+    if (xh_tcache *t = xtc_p; t && t->total) { xheap *h = xheap_lookup((HANDLE)t->h); xtc_empty(t, h && h->gen == t->gen ? h : NULL); }
+    for (xheap *h = heaps_first; h; h = h->next_heap) {
+        if (pthread_mutex_trylock(&h->lock)) continue;
+        xh_consolidate(h);
+        while (xseg *s = h->dead_segs) { h->dead_segs = s->next; s->next = out; out = s; }
+        pthread_mutex_unlock(&h->lock);
+    }
+    pthread_mutex_unlock(&heaps_lock);
+    xh_free_dead(out);
+    return out != NULL;
+}
+/* the program's own allocation finds no room (tt_vm_away_wait): whether something of the heaps went back to the system */
+bool tt_heap_give_room(void) { return xh_kept_drop(0) | xh_merge_all(); }
 /* memory for a heap; when there is no room the reserve goes first */
 static void *xh_map(size_t size, DWORD type, DWORD prot)
 {
     DWORD err = 0;
     if (__builtin_expect(xh_map_pause, 0)) usleep(xh_map_pause * 1000);
     void *p = tt_virtual_alloc(NULL, size, type, prot, &err);
-    return p || !(lfh_reserve_drop(0) | xh_kept_drop(0)) ? p : tt_virtual_alloc(NULL, size, type, prot, &err);
+    return p || !(lfh_reserve_drop(0) | xh_kept_drop(0) | xh_merge_all()) ? p : tt_virtual_alloc(NULL, size, type, prot, &err);
 }
 static inline void lfh_queue_dead_locked(xheap *h, lfh_slab *dead)
 {
