@@ -36,6 +36,7 @@
  * advapi32.dll and kernelbase.dll without leaking into kernel32.dll.
  */
 #include "security_internal.h"
+#include "util/actrl.h"
 #include "util/ascii.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
@@ -1563,80 +1564,14 @@ static DWORD convert_sd_to_access_impl(const SD_ *sd,
     if (!sd_copy(v, sd, &pst, &bad_acl))
         return pst ? ntstatus_to_win32_sec(pst) : bad_acl ? ERR_INVALID_ACL_ : ERR_INVALID_SECURITY_DESCR_;
 
-    auto sid_to_str_alloc = [](const BYTE *sid) -> C * {
-        if (!sid || !sid_valid(sid)) return nullptr;
-        char *s = sid_string(sid);
-        if (!s) return nullptr;
-        size_t len = strlen(s);
-        C *r = (C *)tt_local_alloc((len + 1) * sizeof(C), true);
-        if (r) for (size_t i = 0; i <= len; i++) r[i] = (C)(unsigned char)s[i];
-        free(s);
-        return r;
-    };
-    auto acl_to_alist = [](const BYTE *acl_raw, WORD ctrl, bool is_sacl) -> ACTRL_ALIST_S_<C, T> * {
-        std::vector<const BYTE *> aces;
-        size_t sid_bytes = 0;
-        if (acl_raw) {
-            const ACL_ *a = reinterpret_cast<const ACL_ *>(acl_raw);
-            const BYTE *p = acl_raw + sizeof(ACL_);
-            for (WORD i = 0; i < a->AceCount; i++) {
-                WORD sz = 0;
-                memcpy(&sz, p + 2, 2);
-                if (p[0] <= 3 && sz >= 16 && sid_valid(p + 8) && 8u + sid_len(p + 8) <= sz) {
-                    aces.push_back(p);
-                    sid_bytes += (sid_len(p + 8) + 7u) & ~7u;
-                }
-                p += sz;
-            }
-        }
-        using ALIST  = ACTRL_ALIST_S_<C, T>;
-        using PENTRY = ACTRL_PROPERTY_ENTRY_S_<C, T>;
-        using ELIST  = ACTRL_ACCESS_ENTRY_LIST_S_<C, T>;
-        using ENTRY  = ACTRL_ACCESS_ENTRY_S_<C, T>;
-        size_t total = sizeof(ALIST) + sizeof(PENTRY) + sizeof(ELIST) + aces.size() * sizeof(ENTRY) + sid_bytes;
-        BYTE *blk = (BYTE *)tt_local_alloc(total, true);
-        if (!blk) return nullptr;
-        auto *al = reinterpret_cast<ALIST *>(blk);
-        auto *pe = reinterpret_cast<PENTRY *>(al + 1);
-        auto *el = reinterpret_cast<ELIST *>(pe + 1);
-        auto *en = reinterpret_cast<ENTRY *>(el + 1);
-        BYTE *sb = reinterpret_cast<BYTE *>(en + aces.size());
-        al->cEntries = 1;
-        al->pPropertyAccessList = pe;
-        pe->lpProperty = nullptr;
-        pe->pAccessEntryList = el;
-        pe->fListFlags = (ctrl & (is_sacl ? SE_SACL_PROTECTED_ : SE_DACL_PROTECTED_)) ? ACTRL_ACCESS_PROTECTED_ : 0u;
-        el->cEntries = (ULONG)aces.size();
-        el->pAccessList = aces.empty() ? nullptr : en;
-        for (size_t i = 0; i < aces.size(); i++) {
-            const BYTE *a = aces[i];
-            DWORD sl = sid_len(a + 8);
-            memcpy(sb, a + 8, sl);
-            en[i].Trustee.TrusteeForm = 0 /* TRUSTEE_IS_SID */;
-            en[i].Trustee.TrusteeType = 0;
-            en[i].Trustee.ptstrName = reinterpret_cast<decltype(en[i].Trustee.ptstrName)>(sb);
-            DWORD mask = 0;
-            memcpy(&mask, a + 4, 4);
-            en[i].Access = mask;
-            en[i].Inheritance = a[1] & 0x1Fu;
-            if (!is_sacl)
-                en[i].fAccessFlags = (a[0] == 1) ? ACTRL_ACCESS_DENIED_ : ACTRL_ACCESS_ALLOWED_;
-            else
-                en[i].fAccessFlags = ((a[1] & 0x40u) ? ACTRL_AUDIT_SUCCESS_ : 0u) |
-                                     ((a[1] & 0x80u) ? ACTRL_AUDIT_FAILURE_ : 0u);
-            sb += (sl + 7u) & ~7u;
-        }
-        return al;
-    };
-
     C *ow = nullptr, *gr = nullptr;
     ACTRL_ALIST_S_<C, T> *ac = nullptr, *au = nullptr;
     bool oom = false;
 
-    if (owner_out && v.part[0]) { ow = sid_to_str_alloc(v.part[0]); if (!ow) oom = true; }
-    if (!oom && group_out && v.part[1]) { gr = sid_to_str_alloc(v.part[1]); if (!gr) oom = true; }
-    if (!oom && acc_out) { ac = acl_to_alist(v.part[3], v.ctrl, false); if (!ac) oom = true; }
-    if (!oom && aud_out) { au = acl_to_alist(v.part[2], v.ctrl, true); if (!au) oom = true; }
+    if (owner_out && v.part[0]) { ow = tt_sid_to_local_str<C>(v.part[0]); if (!ow) oom = true; }
+    if (!oom && group_out && v.part[1]) { gr = tt_sid_to_local_str<C>(v.part[1]); if (!gr) oom = true; }
+    if (!oom && acc_out) { ac = tt_acl_to_actrl_alist<ACTRL_ALIST_S_<C, T>>(v.part[3], v.ctrl, false); if (!ac) oom = true; }
+    if (!oom && aud_out) { au = tt_acl_to_actrl_alist<ACTRL_ALIST_S_<C, T>>(v.part[2], v.ctrl, true); if (!au) oom = true; }
     if (oom) {
         if (ow) tt_heap_free(ow);
         if (gr) tt_heap_free(gr);

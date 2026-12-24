@@ -11820,3 +11820,23 @@ src/mftransform.cpp               ^test_h7_media_dshow_1440 dls12\b
 src/mfformat.cpp                  ^test_h7_media_dshow_1440 unf5\b
 src/mfengine.cpp                  ^test_h7_media_dshow_1440 tmr8\b
 tests/test_h7_media_dshow_1440.c  ^test_h7_media_dshow_1440\b
+# test_h7_unify_drift_1440: UNF-1, UNF-3, UNF-4, UNF-6, DLS-11
+src/util/sd_probe.h             ^test_h7_unify_drift_1440\b
+src/util/oa_probe.h             ^test_h7_unify_drift_1440\b
+src/util/actrl.h                ^test_h7_unify_drift_1440\b
+src/util/win_dir_rm.h           ^test_h7_unify_drift_1440\b
+src/security.cpp                ^test_h7_unify_drift_1440\b
+src/ntdll.cpp                   ^test_h7_unify_drift_1440\b
+src/ntdll_vm.cpp                ^test_h7_unify_drift_1440\b
+src/spawn.cpp                   ^test_h7_unify_drift_1440\b
+src/ktm.cpp                     ^test_h7_unify_drift_1440\b
+src/advapi32_ext.cpp            ^test_h7_unify_drift_1440\b
+src/advapi32_sec_audit_ext.cpp  ^test_h7_unify_drift_1440\b
+src/windows_storage.cpp         ^test_h7_unify_drift_1440\b
+src/winrt_classes_ext.cpp       ^test_h7_unify_drift_1440\b
+src/fusion.cpp                  ^test_h7_unify_drift_1440\b
+src/kernelbase_appmodel_ext.cpp ^test_h7_unify_drift_1440\b
+src/kernelbase_win10_sec.cpp    ^test_h7_unify_drift_1440\b
+src/kernelbase_state_ext.cpp    ^test_h7_unify_drift_1440\b
+src/process_thread.cpp          ^test_h7_unify_drift_1440\b
+tests/test_h7_unify_drift_1440.c ^test_h7_unify_drift_1440\b

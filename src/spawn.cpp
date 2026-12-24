@@ -21,6 +21,7 @@
 #include "prefix_tools.h"
 #include "util/byte_lock.h"
 #include "util/handle_rights.h"
+#include "util/oa_probe.h"
 #include "util/wow64_mirror.h"
 #include "util/runtime_exe.h"
 #include "util/ascii.h"
@@ -3043,7 +3044,6 @@ static DWORD spawn_job_error(NTSTATUS st);
 static bool spawn_has_jobs(const std::vector<HANDLE> &job_list, bool breakaway, DWORD parent, bool *ours);
 static void spawn_joined(tt_object *o);
 
-namespace { bool job_probe_sd_read(const void *sd, NTSTATUS *status); }
 extern "C" DWORD tt_manifest_start_error(const char *exe);   /* src/actctx.cpp */
 static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pattr, void *tattr, BOOL inherit, DWORD flags,
                                      void *env, const WCHAR *dir, STARTUPINFOW_ *si, PROCESS_INFORMATION_ *pi)
@@ -3060,7 +3060,7 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
         NTSTATUS pst = (NTSTATUS)0xC0000005;
         if (!tt_probe_read_range(sa, sizeof(sa_probe_), &pst)) { tt_set_last_nt_error(pst); return false; }
         memcpy(&snap, sa, sizeof(sa_probe_));
-        if (snap.sd && !job_probe_sd_read(snap.sd, &pst)) { tt_set_last_nt_error(pst); return false; }
+        if (snap.sd && !tt_probe_sd_read(snap.sd, &pst)) { tt_set_last_nt_error(pst); return false; }
         if (DWORD se = own.check(checked, true)) { tt_set_last_error(se); return false; }
         return true;
     };
@@ -4495,7 +4495,7 @@ constexpr DWORD JOB_ACCESS_ASSIGN_PROCESS = 0x0001u,
     JOB_ACCESS_SET_SECURITY_ATTRIBUTES = 0x0010u,
     JOB_ACCESS_ALL = 0x001F003Fu,
     JOB_ACCESS_TRACKED = 0x00800000u;
-struct JOA { ULONG Length; HANDLE RootDirectory; void *ObjectName; ULONG Attributes; void *SecurityDescriptor, *SecurityQualityOfService; };
+using JOA = tt_oa_raw;
 /* JOBOBJECT_BASIC_LIMIT_INFORMATION / _EXTENDED_: 64 / 144 bytes on x64, 48 / 112 on x86 (LimitFlags at 16 on both) */
 constexpr DWORD JOB_BASIC_LIMIT = TT_64 ? 64 : 48, JOB_EXT_LIMIT = TT_64 ? 144 : 112, JOB_ACTIVE_LIMIT_OFF = TT_64 ? 40 : 28,
     JOB_PRIORITY_OFF = TT_64 ? 56 : 36,   /* JOBOBJECT_BASIC_LIMIT_INFORMATION.PriorityClass (SchedulingClass follows) */
@@ -4516,112 +4516,6 @@ DWORD map_job_access(DWORD a)
     if (a & 0x20000000u) r |= 0x00120000u; /* GENERIC_EXECUTE: STANDARD_RIGHTS_EXECUTE | SYNCHRONIZE */
     if (a & (0x10000000u | 0x02000000u)) r |= JOB_ACCESS_ALL; /* GENERIC_ALL / MAXIMUM_ALLOWED */
     return r | JOB_ACCESS_TRACKED;
-}
-template <class T>
-bool job_probe_read_val(const T *p, T *out, NTSTATUS *st)
-{
-    if (!tt_probe_read_range(p, sizeof(T), st)) return false;
-    memcpy(out, p, sizeof(T));
-    return true;
-}
-bool job_probe_sd_read(const void *sd, NTSTATUS *status)
-{
-    uint8_t hdr[20];
-    if (!tt_probe_read_range(sd, sizeof hdr, status)) return false;
-    memcpy(hdr, sd, sizeof hdr);
-    uint16_t ctrl = 0;
-    memcpy(&ctrl, hdr + 2, 2);
-    uint8_t abs_hdr[5 * sizeof(void *)];
-    if (!(ctrl & 0x8000 /* SE_SELF_RELATIVE */)) {
-        if (!tt_probe_read_range(sd, sizeof abs_hdr, status)) return false;
-        memcpy(abs_hdr, sd, sizeof abs_hdr);
-    }
-    if (hdr[0] != 1) return true;
-    const void *parts[4] = { NULL, NULL, NULL, NULL };
-    if (ctrl & 0x8000 /* SE_SELF_RELATIVE */) {
-        uintptr_t base = (uintptr_t)sd;
-        for (int i = 0; i < 4; i++) {
-            uint32_t off = 0;
-            memcpy(&off, hdr + 4 + 4 * i, 4);
-            if (!off) continue;
-            if ((i == 2 && !(ctrl & 0x10 /* SE_SACL_PRESENT */)) ||
-                (i == 3 && !(ctrl & 0x04 /* SE_DACL_PRESENT */)))
-                continue;
-            if (off < 20 || (off & 3)) return true;
-            if ((uintptr_t)off > tt_probe_user_max() - base) { *status = J_ACCESS_VIOLATION; return false; }
-            parts[i] = (const void *)(base + (uintptr_t)off);
-        }
-    } else {
-        for (int i = 0; i < 4; i++)
-            memcpy(&parts[i], abs_hdr + sizeof(void *) + i * sizeof(void *), sizeof(void *));
-        if (!(ctrl & 0x10 /* SE_SACL_PRESENT */)) parts[2] = NULL;
-        if (!(ctrl & 0x04 /* SE_DACL_PRESENT */)) parts[3] = NULL;
-    }
-    for (int i = 0; i < 2; i++) {
-        if (!parts[i]) continue;
-        uint8_t sh[8];
-        if (!tt_probe_read_range(parts[i], sizeof sh, status)) return false;
-        memcpy(sh, parts[i], sizeof sh);
-        if (sh[0] == 1 && sh[1] <= 15) {
-            size_t sid_sz = 8u + 4u * (size_t)sh[1];
-            if (!tt_probe_read_range(parts[i], sid_sz, status)) return false;
-        }
-    }
-    for (int i = 2; i < 4; i++) {
-        if (!parts[i]) continue;
-        uint8_t ah[8];
-        if (!tt_probe_read_range(parts[i], sizeof ah, status)) return false;
-        memcpy(ah, parts[i], sizeof ah);
-        uint16_t acl_sz = 0;
-        memcpy(&acl_sz, ah + 2, 2);
-        if (ah[0] >= 2 && ah[0] <= 4 && acl_sz >= 8) {
-            if (!tt_probe_read_range(parts[i], acl_sz, status)) return false;
-        }
-    }
-    return true;
-}
-struct probed_job_oa {
-    bool present = false;
-    JOA oa = {};
-    UNICODE_STRING us = {};
-    std::vector<WCHAR> buf;
-    JOA local_oa = {};
-};
-NTSTATUS probe_job_oa(const JOA *oa, probed_job_oa *out, bool capture_sd)
-{
-    out->present = false;
-    if (!oa) return J_SUCCESS;
-    NTSTATUS st = J_ACCESS_VIOLATION;
-    if (!job_probe_read_val(oa, &out->oa, &st)) return st;
-    if (!tt_oa_header_ok(out->oa.Length, out->oa.Attributes)) return J_INVALID_PARAMETER;
-    out->local_oa = out->oa;
-    if (!capture_sd) out->local_oa.SecurityDescriptor = NULL;
-    if (out->oa.ObjectName) {
-        if (!job_probe_read_val((const UNICODE_STRING *)out->oa.ObjectName, &out->us, &st)) return st;
-        if (out->us.Length && ((uintptr_t)out->us.Buffer & 1))
-            return (NTSTATUS)0x80000002u; /* STATUS_DATATYPE_MISALIGNMENT */
-        if (out->us.Length && !tt_probe_read_range(out->us.Buffer, out->us.Length, &st)) return st;
-        if ((out->us.Length & 1) || (!capture_sd && out->us.Length > out->us.MaximumLength))   /* (a creation does not look at it, sweep272) */
-            return J_OBJECT_NAME_INVALID;
-        if (out->us.Length) {
-            out->buf.resize(out->us.Length / 2);
-            memcpy(out->buf.data(), out->us.Buffer, out->us.Length);
-            out->us.Buffer = out->buf.data();
-        } else {
-            out->us.Buffer = NULL;
-        }
-        out->local_oa.ObjectName = &out->us;
-    }
-    if (capture_sd && out->oa.SecurityDescriptor) {
-        if (!job_probe_sd_read(out->oa.SecurityDescriptor, &st)) return st;
-    }
-    if (out->oa.SecurityQualityOfService) {
-        if (!tt_probe_read_range(out->oa.SecurityQualityOfService, 12 /* sizeof(SECURITY_QUALITY_OF_SERVICE) */, &st)) return st;
-    }
-    if (out->local_oa.RootDirectory && is_pseudo_handle(out->local_oa.RootDirectory))
-        return J_OBJECT_TYPE_MISMATCH;
-    out->present = true;
-    return J_SUCCESS;
 }
 /* the job of a handle: INVALID_HANDLE / OBJECT_TYPE_MISMATCH otherwise */
 NTSTATUS job_ref(HANDLE h, tt::Ref &ref, job **j, DWORD *rights)
@@ -5917,16 +5811,15 @@ extern NTSTATUS tt_nt_new_object_name(const void *oa, DWORD access, std::u16stri
 static NTSTATUS create_job_nt(HANDLE *out, DWORD access, const JOA *oa)
 {
     NTSTATUS pst = J_ACCESS_VIOLATION;
-    probed_job_oa poa;
+    tt_probed_oa poa;
     if (TT_64) {
         if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
         HANDLE zero = NULL;
         memcpy(out, &zero, sizeof zero);   /* Win11 26100 x64 zeroes *out before OA validation */
-        if (oa && tt_oa_misaligned(oa)) return (NTSTATUS)0x80000002;   /* STATUS_DATATYPE_MISALIGNMENT */
-        if (NTSTATUS st = probe_job_oa(oa, &poa, true)) return st;
+        if (NTSTATUS st = tt_probe_oa_copy(oa, &poa, true, true)) return st;
     } else {
         /* Win11 26100 WoW64 translates OBJECT_ATTRIBUTES32 before probing/zeroing *out (tt_wow64_out). */
-        if (NTSTATUS st = probe_job_oa(oa, &poa, true)) return st;
+        if (NTSTATUS st = tt_probe_oa_copy(oa, &poa, true, true)) return st;
         if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
     }
     std::u16string n;
@@ -5947,8 +5840,8 @@ static NTSTATUS open_job_nt(HANDLE *out, DWORD access, const JOA *oa)
     NTSTATUS pst = J_ACCESS_VIOLATION;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
     if (!oa) return J_INVALID_PARAMETER;
-    probed_job_oa poa;
-    if (NTSTATUS st = probe_job_oa(oa, &poa, false)) return st;
+    tt_probed_oa poa;
+    if (NTSTATUS st = tt_probe_oa_copy(oa, &poa, false, true)) return st;
     std::u16string n;
     if (NTSTATUS st = tt_nt_object_name(&poa.local_oa, n, true)) return st;
     tt::U8 name((const WCHAR *)n.c_str());
@@ -6490,9 +6383,9 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
     if (ProcessFlags & ~UP_PROC_LEGAL_MASK) return UP_INVALID_PARAMETER;
     if (ThreadFlags & ~UP_THR_LEGAL_MASK) return UP_INVALID_PARAMETER;
 
-    probed_job_oa proc_oa, thr_oa;
-    if (NTSTATUS st = probe_job_oa(ProcessObjectAttributes, &proc_oa, true)) return st;
-    if (NTSTATUS st = probe_job_oa(ThreadObjectAttributes, &thr_oa, true)) return st;
+    tt_probed_oa proc_oa, thr_oa;
+    if (NTSTATUS st = tt_probe_oa_copy(ProcessObjectAttributes, &proc_oa, true, true)) return st;
+    if (NTSTATUS st = tt_probe_oa_copy(ThreadObjectAttributes, &thr_oa, true, true)) return st;
     bool proc_inherit = proc_oa.present && (proc_oa.local_oa.Attributes & J_OBJ_INHERIT) != 0;
     bool thread_inherit = thr_oa.present && (thr_oa.local_oa.Attributes & J_OBJ_INHERIT) != 0;
     struct { DWORD n; void *sd; BOOL inh; } proc_sa_box = { sizeof proc_sa_box, proc_oa.present ? proc_oa.local_oa.SecurityDescriptor : nullptr, proc_inherit },

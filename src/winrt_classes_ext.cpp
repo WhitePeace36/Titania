@@ -24,6 +24,7 @@
 #include "util/live_com.h"
 #include "util/str_conv.h"
 #include "util/url_pct.h"
+#include "util/win_dir_rm.h"
 #include "util/win_path.h"
 #include "portal.h"
 #include <sys/eventfd.h>
@@ -10727,69 +10728,9 @@ static bool pm_stat_path(const std::u16string &p, PmFileAttrData_ *out, HRESULT 
     return true;
 }
 
-static std::u16string pm_join_path(const std::u16string &dir, const std::u16string &child)
+static inline std::u16string pm_join_path(const std::u16string &dir, const std::u16string &child)
 {
-    if (dir.empty()) return child;
-    if (dir.back() == u'\\' || dir.back() == u'/') return dir + child;
-    return dir + u"\\" + child;
-}
-
-static std::u16string pm_unique_child_path(const std::u16string &parent, const std::u16string &desired, bool is_folder)
-{
-    auto get_attrs = lookup_api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
-    std::u16string base = pm_join_path(parent, desired);
-    if (!get_attrs || get_attrs((const WCHAR *)base.c_str()) == 0xFFFFFFFFu) return base;
-    std::u16string stem = desired, ext;
-    if (!is_folder) {
-        size_t dot = desired.find_last_of(u'.');
-        if (dot != std::u16string::npos && dot > 0) { stem = desired.substr(0, dot); ext = desired.substr(dot); }
-    }
-    for (unsigned n = 2; n <= 1000; ++n) {
-        char num[24];
-        snprintf(num, sizeof(num), " (%u)", n);
-        std::u16string cand_name = stem;
-        for (const char *q = num; *q; ++q) cand_name.push_back((char16_t)*q);
-        cand_name += ext;
-        std::u16string cand = pm_join_path(parent, cand_name);
-        if (get_attrs((const WCHAR *)cand.c_str()) == 0xFFFFFFFFu) return cand;
-    }
-    return base;
-}
-
-static bool pm_delete_dir_recursive(const std::u16string &dir_path, int depth = 0)
-{
-    if (depth > 64) return false;
-    struct FindData_ {
-        DWORD attrs, ctLo, ctHi, atLo, atHi, wtLo, wtHi, szHi, szLo, r0, r1;
-        WCHAR fileName[260];
-        WCHAR altName[14];
-    };
-    auto ff = lookup_api<HANDLE (WINAPI *)(const WCHAR *, void *)>("kernel32", "FindFirstFileW");
-    auto fn = lookup_api<BOOL (WINAPI *)(HANDLE, void *)>("kernel32", "FindNextFileW");
-    auto fc = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "FindClose");
-    auto df = lookup_api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW");
-    auto rd = lookup_api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "RemoveDirectoryW");
-    if (!rd) return false;
-    if (ff && fn && fc && df) {
-        std::u16string pat = pm_join_path(dir_path, u"*");
-        FindData_ fd = {};
-        HANDLE h = ff((const WCHAR *)pat.c_str(), &fd);
-        if (h && h != (HANDLE)(intptr_t)-1) {
-            do {
-                std::u16string ch((const char16_t *)fd.fileName);
-                if (ch == u"." || ch == u"..") continue;
-                std::u16string full = pm_join_path(dir_path, ch);
-                if (fd.attrs & 0x10u) {
-                    if (fd.attrs & 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */) rd((const WCHAR *)full.c_str());
-                    else pm_delete_dir_recursive(full, depth + 1);
-                } else {
-                    df((const WCHAR *)full.c_str());
-                }
-            } while (fn(h, &fd));
-            fc(h);
-        }
-    }
-    return rd((const WCHAR *)dir_path.c_str()) != FALSE;
+    return tt_win_join_u16(dir, child);
 }
 
 static HRESULT pm_rename_item_impl(pthread_mutex_t &mu, std::u16string &path_ref, std::u16string &name_ref,
@@ -10805,7 +10746,7 @@ static HRESULT pm_rename_item_impl(pthread_mutex_t &mu, std::u16string &path_ref
     size_t sep = old_path.find_last_of(u"\\/");
     std::u16string parent = (sep == std::u16string::npos) ? std::u16string() : old_path.substr(0, sep);
     std::u16string new_path = (option == 0)
-        ? pm_unique_child_path(parent, desired, is_folder)
+        ? tt_win_unique_sibling_path(parent, desired, is_folder)
         : pm_join_path(parent, desired);
     auto mv = lookup_api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("kernel32", "MoveFileExW");
     HRESULT hr = E_FAIL;
@@ -10844,22 +10785,6 @@ static HRESULT pm_basic_props_async(const std::u16string &path, tt::IInspectable
         u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.FileProperties.BasicProperties>");
     bp->Release();
     return *op ? S_OK : E_OUTOFMEMORY;
-}
-
-static bool pm_is_safe_rel_path(const std::u16string &rel)
-{
-    if (rel.empty() || rel[0] == u'\\' || rel[0] == u'/') return false;
-    if (rel.find(u':') != std::u16string::npos) return false;
-    size_t pos = 0;
-    while (pos < rel.size()) {
-        size_t sep = rel.find_first_of(u"\\/", pos);
-        size_t end = (sep == std::u16string::npos) ? rel.size() : sep;
-        if (!tt_is_safe_win_child_name(rel.data() + pos, end - pos)) return false;
-        if (sep == std::u16string::npos) break;
-        pos = sep + 1;
-        if (pos == rel.size()) return false;
-    }
-    return true;
 }
 
 class StorageStreamTransactionImpl final : public IStorageStreamTransaction_pm_ {
@@ -11064,7 +10989,7 @@ class StorageFileItemImpl final : public IStorageFile_pm_ {
             if (!read_hstring_u16(newName, desired) || !tt_is_safe_win_child_name(desired)) return E_INVALIDARG;
         }
         std::u16string dst_path = (option == 0)
-            ? pm_unique_child_path(dst_dir, desired, false)
+            ? tt_win_unique_sibling_path(dst_dir, desired, false)
             : pm_join_path(dst_dir, desired);
         HRESULT hr = E_FAIL;
         if (is_move) {
@@ -11236,7 +11161,7 @@ class StorageFolderItemImpl final : public IStorageFolder_pm_ {
             if (!tt_probe_out_ptr((void **)op)) return E_POINTER;
             if (opt < 0 || opt > 1) return E_INVALIDARG;
             std::u16string p; { tt::ScopedLock l(outer->mu_); p = outer->path_; }
-            HRESULT hr = pm_delete_dir_recursive(p) ? S_OK : pm_hr_from_win32(tt_get_last_error() ? tt_get_last_error() : 2);
+            HRESULT hr = tt_win_delete_dir_tree(p) ? S_OK : pm_hr_from_win32(tt_get_last_error() ? tt_get_last_error() : 2);
             *op = new (std::nothrow) CompletedAsyncAction(hr);
             return *op ? S_OK : E_OUTOFMEMORY;
         }
@@ -11316,7 +11241,7 @@ class StorageFolderItemImpl final : public IStorageFolder_pm_ {
     {
         if (!tt_probe_out_ptr((void **)op)) return E_POINTER;
         std::u16string child;
-        if (!name || !read_hstring_u16(name, child) || !pm_is_safe_rel_path(child)) return E_INVALIDARG;
+        if (!name || !read_hstring_u16(name, child) || !tt_win_is_safe_rel_path(child)) return E_INVALIDARG;
         std::u16string dir;
         { tt::ScopedLock l(mu_); dir = path_; }
         std::u16string full = pm_join_path(dir, child);
@@ -11375,7 +11300,7 @@ public:
         if (!name || !read_hstring_u16(name, child) || !tt_is_safe_win_child_name(child)) return E_INVALIDARG;
         std::u16string dir;
         { tt::ScopedLock l(mu_); dir = path_; }
-        std::u16string full = (opt == 0 /* GenerateUniqueName */) ? pm_unique_child_path(dir, child, false) : pm_join_path(dir, child);
+        std::u16string full = (opt == 0 /* GenerateUniqueName */) ? tt_win_unique_sibling_path(dir, child, false) : pm_join_path(dir, child);
         DWORD disp = (opt == 1 /* ReplaceExisting */) ? 2u /* CREATE_ALWAYS */
                    : (opt == 3 /* OpenIfExists */)    ? 4u /* OPEN_ALWAYS */
                                                       : 1u /* CREATE_NEW */;
@@ -11406,8 +11331,8 @@ public:
         if (!name || !read_hstring_u16(name, child) || !tt_is_safe_win_child_name(child)) return E_INVALIDARG;
         std::u16string dir;
         { tt::ScopedLock l(mu_); dir = path_; }
-        std::u16string full = (opt == 0) ? pm_unique_child_path(dir, child, true) : pm_join_path(dir, child);
-        if (opt == 1 /* ReplaceExisting */) pm_delete_dir_recursive(full);
+        std::u16string full = (opt == 0) ? tt_win_unique_sibling_path(dir, child, true) : pm_join_path(dir, child);
+        if (opt == 1 /* ReplaceExisting */) tt_win_delete_dir_tree(full);
         auto cd = lookup_api<BOOL (WINAPI *)(const WCHAR *, void *)>("kernel32", "CreateDirectoryW");
         BOOL ok = cd ? cd((const WCHAR *)full.c_str(), nullptr) : FALSE;
         DWORD err = ok ? 0 : tt_get_last_error();

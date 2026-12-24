@@ -25,6 +25,7 @@
 #include "util/fnv1a.h"
 #include "util/dir_sort.h"
 #include "util/host_move.h"
+#include "util/sd_probe.h"
 #include "util/clock_sync.h"
 #include "util/time64.h"
 #include "util/proc_numbers.h"
@@ -687,7 +688,6 @@ extern void tt_pipe_enum(void (*cb)(const char *name, uint32_t cur_inst, uint32_
 extern bool tt_pipe_nt_root(HANDLE root, const char *rel, std::string *name, bool *is_dir);
 extern NTSTATUS tt_pipe_nt_create(HANDLE *out, DWORD access, ULONG share, const char *name, ULONG disp, ULONG opts, ULONG type, ULONG rmode,
                                   ULONG cmode, ULONG max_inst, ULONG in_quota, ULONG out_quota, const LONGLONG *timeout, bool inherit, bool *existed_out = nullptr, void *sd = nullptr);
-static bool nt_probe_sd(const void *sd, NTSTATUS *st);
 extern NTSTATUS tt_pipe_fsctl(HANDLE h, ULONG code, void *in, ULONG inl, void *out, ULONG outl, ULONG_PTR *info, void *ov = nullptr);
 extern NTSTATUS tt_pipe_query_info(tt_object *o, int cls, void *buf, ULONG len, ULONG_PTR *info);
 extern NTSTATUS tt_pipe_set_info(tt_object *o, int cls, void *buf, ULONG len);
@@ -730,7 +730,7 @@ static WINAPI NTSTATUS_ tt_NtCreateNamedPipeFile(HANDLE *out, ULONG access, OBJE
     if (!oa) return ST_INVALID_PARAMETER;
     tt_oa oac;
     if (!tt_probe_oa(oa, oac, &pst)) return (NTSTATUS_)pst;
-    if (oac.SecurityDescriptor && !nt_probe_sd(oac.SecurityDescriptor, &pst)) return (NTSTATUS_)pst;
+    if (oac.SecurityDescriptor && !tt_probe_sd_read(oac.SecurityDescriptor, &pst)) return (NTSTATUS_)pst;
     int64_t tval = 0;
     if (timeout && !tt_probe_read_i64(timeout, &tval, &pst)) return (NTSTATUS_)pst;
     /* Win11 26100 (ntdll:om:172,181): native x64 leaves *out untouched on failure; WoW64 thunk zeroes it. */
@@ -764,59 +764,6 @@ static WINAPI NTSTATUS_ tt_NtCreateNamedPipeFile(HANDLE *out, ULONG access, OBJE
     io->Status = st;
     io->Information = st ? 0 : (existed ? 1 /* FILE_OPENED */ : 2 /* FILE_CREATED */);
     return st;
-}
-static bool nt_probe_sid(const void *sid, NTSTATUS *st)
-{
-    if (!tt_probe_read_range(sid, 8, st)) return false;
-    BYTE rev = 0, cnt = 0;
-    memcpy(&rev, sid, 1);
-    memcpy(&cnt, (const BYTE *)sid + 1, 1);
-    if (rev != 1 || cnt > 15) return true;
-    return tt_probe_read_range(sid, 8u + (size_t)cnt * 4u, st);
-}
-static bool nt_probe_acl(const void *acl, NTSTATUS *st)
-{
-    if (!tt_probe_read_range(acl, 8, st)) return false;
-    BYTE rev = 0; WORD sz = 0;
-    memcpy(&rev, acl, 1);
-    memcpy(&sz, (const BYTE *)acl + 2, 2);
-    if (rev < 2 || rev > 4 || sz < 8) return true;
-    return tt_probe_read_range(acl, sz, st);
-}
-static bool nt_probe_sd(const void *sd, NTSTATUS *st)
-{
-    if (!tt_probe_read_range(sd, 4, st)) return false;
-    BYTE rev = 0; WORD ctrl = 0;
-    memcpy(&rev, sd, 1);
-    memcpy(&ctrl, (const BYTE *)sd + 2, 2);
-    if (ctrl & 0x8000 /* SE_SELF_RELATIVE */) {
-        if (!tt_probe_read_range(sd, 20, st)) return false;
-        if (rev != 1) return true;
-        DWORD off[4];
-        memcpy(off, (const BYTE *)sd + 4, 16);
-        for (int i = 0; i < 4; i++) if (off[i] && (off[i] < 20 || (off[i] & 3))) return true;
-        uintptr_t base = (uintptr_t)sd;
-        for (int i = 0; i < 4; i++) {
-            if (!off[i]) continue;
-            if (i == 2 && !(ctrl & 0x10)) continue;
-            if (i == 3 && !(ctrl & 0x4)) continue;
-            if (base + (uintptr_t)off[i] < base) { *st = STATUS_ACCESS_VIOLATION; return false; }
-            const void *part = (const BYTE *)sd + off[i];
-            if (i < 2) { if (!nt_probe_sid(part, st)) return false; }
-            else { if (!nt_probe_acl(part, st)) return false; }
-        }
-        return true;
-    }
-    struct SD_ABS { BYTE rev, sbz; WORD ctrl; void *owner, *group, *sacl, *dacl; };
-    if (!tt_probe_read_range(sd, sizeof(SD_ABS), st)) return false;
-    if (rev != 1) return true;
-    SD_ABS hdr;
-    memcpy(&hdr, sd, sizeof hdr);
-    if (hdr.owner && !nt_probe_sid(hdr.owner, st)) return false;
-    if (hdr.group && !nt_probe_sid(hdr.group, st)) return false;
-    if ((ctrl & 0x10) && hdr.sacl && !nt_probe_acl(hdr.sacl, st)) return false;
-    if ((ctrl & 0x4) && hdr.dacl && !nt_probe_acl(hdr.dacl, st)) return false;
-    return true;
 }
 /* OBJ_DONT_REPARSE: a reparse point (any symlink but Titania's own case/prefix aliases) on the part of the path this open parses -- the
  * name below RootDirectory, else what follows the drive -- fails it with STATUS_REPARSE_POINT_ENCOUNTERED; the last
@@ -881,7 +828,7 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
     tt_oa oac;
     if (!tt_probe_oa(oa, oac, &pst)) return (NTSTATUS_)pst;
     if (is_open) oac.SecurityDescriptor = NULL;   /* NtOpenFile ignores oa->SecurityDescriptor */
-    else if (oac.SecurityDescriptor && !nt_probe_sd(oac.SecurityDescriptor, &pst)) return (NTSTATUS_)pst;
+    else if (oac.SecurityDescriptor && !tt_probe_sd_read(oac.SecurityDescriptor, &pst)) return (NTSTATUS_)pst;
     int64_t aval = 0;
     if (alloc && !tt_probe_read_i64(alloc, &aval, &pst)) return (NTSTATUS_)pst;
     if (ealen && !tt_probe_read_range(ea, ealen, &pst)) return (NTSTATUS_)pst;

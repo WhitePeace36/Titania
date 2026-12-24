@@ -10,6 +10,7 @@
 #include "titania.h"
 #include "util/guest_probe.h"
 #include "util/pe_view.h"
+#include "util/sd_probe.h"
 #include "fingerprint.h"
 
 #include <algorithm>
@@ -118,23 +119,6 @@ static bool check_process_handle(HANDLE h, DWORD want_access, DWORD *pid_out, DW
         return false;
     }
     if (pid_out) *pid_out = o->u.process.pid ? (DWORD)o->u.process.pid : (DWORD)getpid();
-    return true;
-}
-
-static bool probe_sid_copy(const void *sid, std::vector<BYTE> &out, DWORD *err_out)
-{
-    out.clear();
-    if (!sid) { if (err_out) *err_out = ERROR_INVALID_PARAMETER; return false; }
-    BYTE hdr[8];
-    if (!tt_probe_read(sid, sizeof hdr)) { if (err_out) *err_out = ERROR_NOACCESS; return false; }
-    memcpy(hdr, sid, sizeof hdr);
-    if (hdr[0] != 1 || hdr[1] > 15) { if (err_out) *err_out = ERROR_INVALID_SID_KB1; return false; }
-    size_t len = 8u + 4u * (size_t)hdr[1];
-    if (!tt_probe_read(sid, len)) { if (err_out) *err_out = ERROR_NOACCESS; return false; }
-    out.resize(len);
-    memcpy(out.data(), sid, len);
-    /* Re-verify after full copy against concurrent guest mutation */
-    if (out[0] != 1 || out[1] != hdr[1]) { if (err_out) *err_out = ERROR_INVALID_SID_KB1; out.clear(); return false; }
     return true;
 }
 
@@ -676,7 +660,7 @@ static WINAPI BOOL tt_AddScopedPolicyIDAce(ACL_KB1_ *pAcl, DWORD dwAceRevision, 
     }
     DWORD err = 0;
     std::vector<BYTE> sid_bytes;
-    if (!probe_sid_copy(pSid, sid_bytes, &err)) {
+    if (!tt_sid_probe_copy(pSid, sid_bytes, &err)) {
         tt_set_last_error(err);
         return FALSE;
     }
@@ -860,7 +844,7 @@ static WINAPI BOOL tt_AddResourceAttributeAce(ACL_KB1_ *pAcl, DWORD dwAceRevisio
     }
     DWORD err = 0;
     std::vector<BYTE> sid_bytes;
-    if (!probe_sid_copy(pSid, sid_bytes, &err)) {
+    if (!tt_sid_probe_copy(pSid, sid_bytes, &err)) {
         tt_set_last_error(err);
         return FALSE;
     }
@@ -922,7 +906,7 @@ static WINAPI BOOL tt_CheckTokenCapability(HANDLE TokenHandle, void *CapabilityS
 
     DWORD err = 0;
     std::vector<BYTE> sid_bytes;
-    if (!probe_sid_copy(CapabilitySidToCheck, sid_bytes, &err)) {
+    if (!tt_sid_probe_copy(CapabilitySidToCheck, sid_bytes, &err)) {
         tt_set_last_error(err);
         return FALSE;
     }

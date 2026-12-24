@@ -15,6 +15,7 @@
 #include "titania.h"
 #include "fingerprint.h"
 #include "util/guest_probe.h"
+#include "util/sd_probe.h"
 #include "util/sid.h"
 #include "util/str_conv.h"
 
@@ -171,35 +172,6 @@ static bool precheck_wstr_buf(WCHAR *buf, UINT32 *cch_inout, DWORD *err_out)
         }
     }
     return true;
-}
-
-/* Format a binary Windows SID into S-1-... string after full guest probing. */
-static bool probe_sid_to_u16(const void *sid, std::u16string &out, DWORD *err_out)
-{
-    out.clear();
-    if (!sid) {
-        if (err_out) *err_out = ERR_INVALID_PARAMETER_KB3;
-        return false;
-    }
-    BYTE hdr[8] = {};
-    if (!tt_probe_read(sid, sizeof(hdr))) {
-        if (err_out) *err_out = ERR_NOACCESS_KB3;
-        return false;
-    }
-    memcpy(hdr, sid, sizeof(hdr));
-    BYTE rev = hdr[0];
-    BYTE sub_cnt = hdr[1];
-    if (rev != 1 || sub_cnt > 15) {
-        if (err_out) *err_out = ERR_INVALID_SID_KB3;
-        return false;
-    }
-    size_t total = 8u + (size_t)sub_cnt * 4u;
-    if (!tt_probe_read(sid, total)) {
-        if (err_out) *err_out = ERR_NOACCESS_KB3;
-        return false;
-    }
-    out = tt_sid_format_u16(sid, total);
-    return !out.empty();
 }
 
 /* =========================================================================
@@ -687,7 +659,7 @@ static WINAPI HANDLE tt_OpenStateExplicitForUserSid(void *user_sid, const WCHAR 
     std::u16string sid_str = default_user_sid_u16();
     DWORD err = 0;
     if (user_sid) {
-        if (!probe_sid_to_u16(user_sid, sid_str, &err)) {
+        if (!tt_sid_probe_to_u16(user_sid, sid_str, &err)) {
             tt_set_last_error(err);
             return nullptr;
         }
@@ -3229,7 +3201,7 @@ static WINAPI DWORD tt_GetAppliedGPOListInternalA(DWORD flags, const char *machi
     if (sid_user) {
         std::u16string sid_str;
         DWORD err = 0;
-        if (!probe_sid_to_u16(sid_user, sid_str, &err)) return err;
+        if (!tt_sid_probe_to_u16(sid_user, sid_str, &err)) return err;
     }
     void *zero = nullptr;
     memcpy(gpo_list, &zero, sizeof(zero));
@@ -3254,7 +3226,7 @@ static WINAPI DWORD tt_GetAppliedGPOListInternalW(DWORD flags, const WCHAR *mach
     if (sid_user) {
         std::u16string sid_str;
         DWORD err = 0;
-        if (!probe_sid_to_u16(sid_user, sid_str, &err)) return err;
+        if (!tt_sid_probe_to_u16(sid_user, sid_str, &err)) return err;
     }
     void *zero = nullptr;
     memcpy(gpo_list, &zero, sizeof(zero));

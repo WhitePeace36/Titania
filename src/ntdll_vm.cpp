@@ -17,6 +17,7 @@
 #include "util/handle_rights.h"
 #include "util/rwlock.h"
 #include "util/fd_io.h"
+#include "util/oa_probe.h"
 #include "util/sa_copy.h"
 #include "util/sd_tail.h"
 #include "util/wow64_out.h"
@@ -111,7 +112,7 @@ constexpr DWORD MEM_COMMIT_ = 0x1000, MEM_RESERVE_ = 0x2000, MEM_FREE_ = 0x10000
 
 constexpr DWORD ERROR_INVALID_ADDRESS = 487;
 union LARGE_INTEGER { struct { DWORD LowPart; LONG HighPart; }; LONGLONG QuadPart; };
-struct OA { ULONG Length; HANDLE RootDirectory; UNICODE_STRING *ObjectName; ULONG Attributes; void *SecurityDescriptor, *SecurityQualityOfService; };
+using OA = tt_oa_raw;
 struct SA { DWORD nLength; void *lpSecurityDescriptor; BOOL bInheritHandle; };
 struct MBI { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; TT_PAD64(pad0) SIZE_T RegionSize; DWORD State, Protect, Type; TT_PAD64(pad1) };
 struct EXT_PARAM { uint64_t Type; union { uint64_t ULong64; void *Pointer; SIZE_T Size; HANDLE Handle; ULONG ULong; }; };
@@ -163,101 +164,6 @@ static inline bool probe_read_val(const T *p, T *out, NTSTATUS *status)
     if (!probe_read_range(p, sizeof(T), status)) return false;
     memcpy(out, p, sizeof(T));
     return true;
-}
-bool probe_sd_read(const void *sd, NTSTATUS *status)
-{
-    uint8_t hdr[20];
-    if (!probe_read_range(sd, sizeof hdr, status)) return false;
-    memcpy(hdr, sd, sizeof hdr);
-    if (hdr[0] != 1) return true;   /* view_sd rejects non-1 Revision before touching parts */
-    uint16_t ctrl = 0;
-    memcpy(&ctrl, hdr + 2, 2);
-    const void *parts[4] = { NULL, NULL, NULL, NULL };
-    if (ctrl & 0x8000 /* SE_SELF_RELATIVE */) {
-        uintptr_t base = (uintptr_t)sd;
-        uint32_t offs[4];
-        for (int i = 0; i < 4; i++) {
-            memcpy(&offs[i], hdr + 4 + 4 * i, 4);
-            if (offs[i] && (offs[i] < 20 || (offs[i] & 3))) return true;
-        }
-        for (int i = 0; i < 4; i++) {
-            if (!offs[i]) continue;
-            if ((i == 2 && !(ctrl & 0x10 /* SE_SACL_PRESENT */)) ||
-                (i == 3 && !(ctrl & 0x04 /* SE_DACL_PRESENT */)))
-                continue;
-            if ((uintptr_t)offs[i] > tt_probe_user_max() - base) { *status = ST_ACCESS_VIOLATION; return false; }
-            parts[i] = (const void *)(base + (uintptr_t)offs[i]);
-        }
-    } else {
-        uint8_t abs_hdr[5 * sizeof(void *)];
-        if (!probe_read_range(sd, sizeof abs_hdr, status)) return false;
-        memcpy(abs_hdr, sd, sizeof abs_hdr);
-        for (int i = 0; i < 4; i++)
-            memcpy(&parts[i], abs_hdr + sizeof(void *) + i * sizeof(void *), sizeof(void *));
-        if (!(ctrl & 0x10 /* SE_SACL_PRESENT */)) parts[2] = NULL;
-        if (!(ctrl & 0x04 /* SE_DACL_PRESENT */)) parts[3] = NULL;
-    }
-    for (int i = 0; i < 2; i++) {
-        if (!parts[i]) continue;
-        uint8_t sh[8];
-        if (!probe_read_range(parts[i], sizeof sh, status)) return false;
-        memcpy(sh, parts[i], sizeof sh);
-        if (sh[0] == 1 && sh[1] <= 15) {
-            size_t sid_sz = 8u + 4u * (size_t)sh[1];
-            if (!probe_read_range(parts[i], sid_sz, status)) return false;
-        }
-    }
-    for (int i = 2; i < 4; i++) {
-        if (!parts[i]) continue;
-        uint8_t ah[8];
-        if (!probe_read_range(parts[i], sizeof ah, status)) return false;
-        memcpy(ah, parts[i], sizeof ah);
-        uint16_t acl_sz = 0;
-        memcpy(&acl_sz, ah + 2, 2);
-        if (ah[0] >= 2 && ah[0] <= 4 && acl_sz >= 8) {
-            if (!probe_read_range(parts[i], acl_sz, status)) return false;
-        }
-    }
-    return true;
-}
-struct probed_oa {
-    bool present = false;
-    OA oa = {};
-    UNICODE_STRING us = {};
-    std::vector<WCHAR> buf;
-    OA local_oa = {};
-};
-NTSTATUS probe_oa_copy(const OA *oa, probed_oa *out, bool capture_sd)
-{
-    out->present = false;
-    if (!oa) return ST_SUCCESS;
-    if (capture_sd && tt_oa_misaligned(oa)) return (NTSTATUS)0x80000002; /* STATUS_DATATYPE_MISALIGNMENT */
-    NTSTATUS st = ST_ACCESS_VIOLATION;
-    if (!probe_read_val(oa, &out->oa, &st)) return st;
-    if (!tt_oa_header_ok(out->oa.Length, out->oa.Attributes)) return ST_INVALID_PARAMETER;
-    out->local_oa = out->oa;
-    if (!capture_sd) out->local_oa.SecurityDescriptor = NULL;
-    if (out->oa.ObjectName) {
-        if (!probe_read_val(out->oa.ObjectName, &out->us, &st)) return st;
-        if (out->us.Length && ((uintptr_t)out->us.Buffer & 1))
-            return (NTSTATUS)0x80000002 /* STATUS_DATATYPE_MISALIGNMENT */;
-        if ((out->us.Length & 1) || out->us.Length >= 0xFFFE)
-            return (NTSTATUS)0xC0000033 /* STATUS_OBJECT_NAME_INVALID */;
-        if (out->us.Length) {
-            if (!probe_read_range(out->us.Buffer, out->us.Length, &st)) return st;
-            out->buf.resize(out->us.Length / 2);
-            memcpy(out->buf.data(), out->us.Buffer, out->us.Length);
-            out->us.Buffer = out->buf.data();
-        } else {
-            out->us.Buffer = NULL;
-        }
-        out->local_oa.ObjectName = &out->us;
-    }
-    if (capture_sd && out->oa.SecurityDescriptor) {
-        if (!probe_sd_read(out->oa.SecurityDescriptor, &st)) return st;
-    }
-    out->present = true;
-    return ST_SUCCESS;
 }
 
 bool is_pseudo_handle(HANDLE h, bool include_thread)
@@ -872,10 +778,10 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
     int64_t max_val = 0;
     if (max && !tt_probe_read_i64(&max->QuadPart, &max_val, &pst)) return tt_wow64_out(pst, out, oa);
-    probed_oa poa;
+    tt_probed_oa poa;
     /* Win11 26100 (ntdll:om:604): invalid page protection is rejected before ObjectName length limits,
      * while invalid OA/ObjectName pointers still fault with STATUS_ACCESS_VIOLATION. */
-    if (NTSTATUS st = probe_oa_copy(oa, &poa, true)) {
+    if (NTSTATUS st = tt_probe_oa_copy(oa, &poa, true)) {
         if ((st == (NTSTATUS)0xC0000033 || st == (NTSTATUS)0x80000002) && !valid_section_prot(prot)) st = ST_INVALID_PAGE_PROTECTION;
         return tt_wow64_out(st, out, oa);
     }
@@ -1180,8 +1086,8 @@ static NTSTATUS open_section(HANDLE *out, DWORD access, const OA *oa, const void
     NTSTATUS pst = ST_ACCESS_VIOLATION;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
     if (TT_64) { HANDLE zero = NULL; memcpy(out, &zero, sizeof zero); }   /* Win11 26100 NtOpenSection zeroes *out on entry; WoW64: tt_wow64_out */
-    probed_oa poa;
-    if (NTSTATUS st = probe_oa_copy(oa, &poa, false)) return st;
+    tt_probed_oa poa;
+    if (NTSTATUS st = tt_probe_oa_copy(oa, &poa, false)) return st;
     const OA *safe_oa = poa.present ? &poa.local_oa : NULL;
     auto finish = [&](NTSTATUS st) {
         if (__builtin_expect(tt_debug, 0)) tt_trace_obj_nt("NtOpenSection", safe_oa, access, out, st, false, ra);
@@ -2578,8 +2484,8 @@ static WINAPI NTSTATUS tt_NtCreatePartition(HANDLE parent_h, HANDLE *out_handle,
 #endif
     NTSTATUS pst = ST_ACCESS_VIOLATION;
     if (!tt_probe_write_range(out_handle, sizeof(HANDLE), &pst)) return pst;
-    probed_oa poa;
-    if (NTSTATUS st = probe_oa_copy(oa, &poa, true)) return st;
+    tt_probed_oa poa;
+    if (NTSTATUS st = tt_probe_oa_copy(oa, &poa, true)) return st;
     if (preferred_node != 0 && preferred_node != 0xFFFFFFFFu) return ST_INVALID_PARAMETER;
 
     tt::Ref parent_ref;
@@ -2686,8 +2592,8 @@ static WINAPI NTSTATUS tt_NtOpenPartition(HANDLE *out_handle, DWORD desired_acce
     NTSTATUS pst = ST_ACCESS_VIOLATION;
     if (!tt_probe_write_range(out_handle, sizeof(HANDLE), &pst)) return pst;
     if (!oa) return ST_INVALID_PARAMETER;
-    probed_oa poa;
-    if (NTSTATUS st = probe_oa_copy(oa, &poa, false)) return st;
+    tt_probed_oa poa;
+    if (NTSTATUS st = tt_probe_oa_copy(oa, &poa, false)) return st;
     if (!poa.oa.ObjectName) return (NTSTATUS)0xC0000033 /* STATUS_OBJECT_NAME_INVALID */;
     std::u16string name((const char16_t *)poa.buf.data(), poa.buf.size());
     if (poa.oa.RootDirectory) {

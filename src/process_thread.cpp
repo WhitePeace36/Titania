@@ -50,15 +50,20 @@ bool tt_thread_boost_get(const tt_thread *t)
     auto it = thread_boost_map.find(t->serial);
     return it != thread_boost_map.end() && it->second.second == w >> 1 ? it->second.first : w & 1;
 }
+static void nt_prio_erase_serial(uint64_t serial);
 static void thread_boost_set(const tt_thread *t, bool dis)
 {
     tt::ScopedLock l(boost_lock);
+    if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return;
     thread_boost_map[t->serial] = { dis, __atomic_load_n(&tt_proc_page_self()->boost, __ATOMIC_ACQUIRE) >> 1 };
 }
 void tt_thread_boost_erase(uint64_t serial)
 {
-    tt::ScopedLock l(boost_lock);
-    thread_boost_map.erase(serial);
+    {
+        tt::ScopedLock l(boost_lock);
+        thread_boost_map.erase(serial);
+    }
+    nt_prio_erase_serial(serial);
 }
 /* the CPUs Windows reports: fixed at the first query (tt_ncpus follows the current affinity, which we change) */
 static DWORD_PTR system_mask(void)
@@ -102,7 +107,7 @@ static LONG class_base(DWORD c)
 /* Process base priority (NtSetInformationProcess(ProcessBasePriority) & SetPriorityClass) and per-thread custom
  * NT dynamic priority (NtSetInformationThread(ThreadPriority)); bumped generation supersedes custom overrides. */
 static pthread_mutex_t nt_prio_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_map<DWORD, std::pair<LONG, uint32_t>> nt_thread_prio;
+static std::unordered_map<uint64_t, std::pair<LONG, uint32_t>> nt_thread_prio;
 static uint32_t nt_thread_prio_cnt = 0;
 
 static LONG page_base_priority(const tt_proc_page *p)
@@ -138,42 +143,39 @@ static void page_set_base_priority(tt_proc_page *p, LONG bp)
     __atomic_store_n(&p->base_prio, (uint32_t)bp, __ATOMIC_RELAXED);
     __atomic_fetch_add(&p->prio_gen, 1u, __ATOMIC_RELEASE);
 }
+static void nt_prio_erase_serial(uint64_t serial)
+{
+    if (!__atomic_load_n(&nt_thread_prio_cnt, __ATOMIC_ACQUIRE)) return;
+    tt::ScopedLock l(nt_prio_lock);
+    if (nt_thread_prio.erase(serial)) __atomic_store_n(&nt_thread_prio_cnt, (uint32_t)nt_thread_prio.size(), __ATOMIC_RELEASE);
+}
 void tt_thread_clear_nt_priority(tt_thread *t)
 {
-    if (!t || !__atomic_load_n(&nt_thread_prio_cnt, __ATOMIC_ACQUIRE)) return;
-    DWORD id = tt_thread_id(t);
-    pthread_mutex_lock(&nt_prio_lock);
-    if (nt_thread_prio.erase(id)) __atomic_store_n(&nt_thread_prio_cnt, (uint32_t)nt_thread_prio.size(), __ATOMIC_RELEASE);
-    pthread_mutex_unlock(&nt_prio_lock);
+    if (t) nt_prio_erase_serial(t->serial);
 }
 void tt_thread_set_nt_priority(tt_thread *t, LONG p)
 {
     if (!t) return;
-    DWORD id = tt_thread_id(t);
+    uint64_t serial = t->serial;
     uint32_t gen = __atomic_load_n(&tt_proc_page_self()->prio_gen, __ATOMIC_ACQUIRE);
-    pthread_mutex_lock(&nt_prio_lock);
-    nt_thread_prio[id] = { p, gen };
+    tt::ScopedLock l(nt_prio_lock);
+    if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return;
+    nt_thread_prio[serial] = { p, gen };
     __atomic_store_n(&nt_thread_prio_cnt, (uint32_t)nt_thread_prio.size(), __ATOMIC_RELEASE);
-    pthread_mutex_unlock(&nt_prio_lock);
 }
 LONG tt_thread_get_nt_priority(tt_thread *t)
 {
     if (!t) return 8;
     if (__builtin_expect(__atomic_load_n(&nt_thread_prio_cnt, __ATOMIC_ACQUIRE) != 0, 0)) {
-        DWORD id = tt_thread_id(t);
+        uint64_t serial = t->serial;
         uint32_t gen = __atomic_load_n(&tt_proc_page_self()->prio_gen, __ATOMIC_ACQUIRE);
-        pthread_mutex_lock(&nt_prio_lock);
-        auto it = nt_thread_prio.find(id);
+        tt::ScopedLock l(nt_prio_lock);
+        auto it = nt_thread_prio.find(serial);
         if (it != nt_thread_prio.end()) {
-            if (it->second.second == gen) {
-                LONG r = it->second.first;
-                pthread_mutex_unlock(&nt_prio_lock);
-                return r;
-            }
+            if (it->second.second == gen) return it->second.first;
             nt_thread_prio.erase(it);
             __atomic_store_n(&nt_thread_prio_cnt, (uint32_t)nt_thread_prio.size(), __ATOMIC_RELEASE);
         }
-        pthread_mutex_unlock(&nt_prio_lock);
     }
     DWORD c = page_class(tt_proc_page_self());
     LONG bp = tt_process_get_base_priority();

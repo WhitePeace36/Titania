@@ -6,6 +6,7 @@
  */
 #include "titania.h"
 #include "ktm_internal.h"
+#include "util/sd_probe.h"
 #include <atomic>
 #include <cerrno>
 #include <cstring>
@@ -56,65 +57,15 @@ constexpr DWORD KTM_ERR_TIMEOUT                       = 1460u;
 constexpr ULONG KTM_NOTIFY_END_OF_LOG                 = 0x00002000u;
 
 struct KtmSecAttr { DWORD nLength; void *lpSecurityDescriptor; BOOL bInheritHandle; };
-static bool ktm_probe_sid(const void *p)
-{
-    if (!tt_mem_readable(p, 8)) return false;
-    BYTE hdr[8];
-    memcpy(hdr, p, sizeof hdr);
-    if (hdr[0] != 1 || hdr[1] > 15) return true;
-    return tt_mem_readable(p, 8u + 4u * hdr[1]);
-}
-static bool ktm_probe_acl(const void *p)
-{
-    if (!tt_mem_readable(p, 8)) return false;
-    WORD sz = 0;
-    memcpy(&sz, (const BYTE *)p + 2, 2);
-    return sz < 8 || tt_mem_readable(p, sz);
-}
-static bool ktm_probe_sd(const void *sd)
-{
-    if (!sd) return true;
-    if (!tt_mem_readable(sd, 4)) return false;
-    BYTE rev = 0; WORD ctrl = 0;
-    memcpy(&rev, sd, 1);
-    memcpy(&ctrl, (const BYTE *)sd + 2, 2);
-    if (ctrl & 0x8000u) {   /* SE_SELF_RELATIVE */
-        if (!tt_mem_readable(sd, 20)) return false;
-        if (rev != 1) return true;
-        const BYTE *base = (const BYTE *)sd;
-        for (int i = 0; i < 4; i++) {
-            if ((i == 2 && !(ctrl & 0x10u)) || (i == 3 && !(ctrl & 0x04u))) continue;
-            DWORD off = 0;
-            memcpy(&off, base + 4 + 4 * i, 4);
-            if (!off || off < 20 || (off & 3u)) continue;
-            uintptr_t target = (uintptr_t)base + off;
-            if (target < (uintptr_t)base) return false;
-            if (!(i < 2 ? ktm_probe_sid((const void *)target) : ktm_probe_acl((const void *)target))) return false;
-        }
-        return true;
-    }
-    const size_t abs_sz = TT_64 ? 40 : 20;
-    if (!tt_mem_readable(sd, abs_sz)) return false;
-    if (rev != 1) return true;
-    const BYTE *base = (const BYTE *)sd;
-    const size_t pbase = TT_64 ? 8 : 4;
-    for (int i = 0; i < 4; i++) {
-        if ((i == 2 && !(ctrl & 0x10u)) || (i == 3 && !(ctrl & 0x04u))) continue;
-        void *ptr = nullptr;
-        memcpy(&ptr, base + pbase + i * sizeof(void *), sizeof(void *));
-        if (!ptr) continue;
-        if (!(i < 2 ? ktm_probe_sid(ptr) : ktm_probe_acl(ptr))) return false;
-    }
-    return true;
-}
 static bool valid_ktm_sa(const void *sa)
 {
     if (!sa) return true;
-    if (!tt_mem_readable(sa, sizeof(KtmSecAttr))) return false;
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_range(sa, sizeof(KtmSecAttr), &pst)) return false;
     KtmSecAttr a{};
-    memcpy(&a, sa, sizeof(a));
+    tt_read_once(a, sa);
     if (a.nLength < sizeof(KtmSecAttr)) return false;
-    if (!ktm_probe_sd(a.lpSecurityDescriptor)) return false;
+    if (a.lpSecurityDescriptor && !tt_probe_sd_read(a.lpSecurityDescriptor, &pst)) return false;
     return tt_sa_check(&a) == 0;
 }
 

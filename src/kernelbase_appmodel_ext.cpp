@@ -18,6 +18,7 @@
 #include "util/guest_probe.h"
 #include "util/reg_list.h"
 #include "util/reg_root.h"
+#include "util/sd_probe.h"
 #include "util/sid.h"
 #include "fingerprint.h"
 
@@ -495,21 +496,6 @@ static bool parse_aumid(const std::u16string &aumid, std::u16string &pfn, std::u
 /* ============================================================================
  * SID & Token Helpers (Guest-Scratch-Safe, No Host Stack Pointers to Exports)
  * ============================================================================ */
-
-static bool probe_sid_copy(const void *sid, std::vector<BYTE> &out, DWORD *err)
-{
-    out.clear();
-    if (!sid) { if (err) *err = ERROR_INVALID_PARAMETER; return false; }
-    BYTE hdr[8];
-    if (!tt_probe_read(sid, sizeof hdr)) { if (err) *err = ERROR_NOACCESS; return false; }
-    memcpy(hdr, sid, sizeof hdr);
-    size_t len = tt_sid_byte_len(hdr);
-    if (!len) { if (err) *err = ERROR_INVALID_SID_KB2; return false; }
-    if (!tt_probe_read(sid, len)) { if (err) *err = ERROR_NOACCESS; return false; }
-    out.resize(len);
-    memcpy(out.data(), sid, len);
-    return true;
-}
 
 static bool is_sid_bytes_valid(const BYTE *b, size_t max_bytes, size_t *len_out = nullptr)
 {
@@ -1536,7 +1522,7 @@ static WINAPI BOOL tt_GetAppContainerNamedObjectPath(HANDLE Token, void *AppCont
     std::vector<BYTE> sid_bytes;
     if (AppContainerSid) {
         DWORD err = 0;
-        if (!probe_sid_copy(AppContainerSid, sid_bytes, &err)) {
+        if (!tt_sid_probe_copy(AppContainerSid, sid_bytes, &err)) {
             tt_set_last_error(err);
             return FALSE;
         }
@@ -1622,7 +1608,7 @@ static WINAPI HRESULT tt_AppContainerRegisterSid(void *sid, const WCHAR *moniker
     SaveLastError save_le;
     DWORD err = 0;
     std::vector<BYTE> sid_bytes;
-    if (!probe_sid_copy(sid, sid_bytes, &err)) return hr_from_win32(err);
+    if (!tt_sid_probe_copy(sid, sid_bytes, &err)) return hr_from_win32(err);
     if (!is_appcontainer_sid_bytes(sid_bytes.data(), sid_bytes.size())) return E_INVALIDARG;
 
     std::u16string mon, disp;
@@ -1646,7 +1632,7 @@ static WINAPI HRESULT tt_AppContainerUnregisterSid(void *sid)
     SaveLastError save_le;
     DWORD err = 0;
     std::vector<BYTE> sid_bytes;
-    if (!probe_sid_copy(sid, sid_bytes, &err)) return hr_from_win32(err);
+    if (!tt_sid_probe_copy(sid, sid_bytes, &err)) return hr_from_win32(err);
     if (!is_appcontainer_sid_bytes(sid_bytes.data(), sid_bytes.size())) return E_INVALIDARG;
 
     std::string key = sid_bytes_key(sid_bytes);
@@ -1665,7 +1651,7 @@ static HRESULT ac_lookup_string(void *sid, WCHAR **out, bool want_display)
 
     DWORD err = 0;
     std::vector<BYTE> sid_bytes;
-    if (!probe_sid_copy(sid, sid_bytes, &err)) return hr_from_win32(err);
+    if (!tt_sid_probe_copy(sid, sid_bytes, &err)) return hr_from_win32(err);
     if (!is_appcontainer_sid_bytes(sid_bytes.data(), sid_bytes.size())) return E_INVALIDARG;
 
     std::u16string val;
@@ -1728,7 +1714,7 @@ static WINAPI BOOL tt_CreateAppContainerToken(HANDLE ExistingTokenHandle,
 
     DWORD err = 0;
     std::vector<BYTE> ac_sid;
-    if (!probe_sid_copy(sc.AppContainerSid, ac_sid, &err)) {
+    if (!tt_sid_probe_copy(sc.AppContainerSid, ac_sid, &err)) {
         tt_set_last_error(err);
         return FALSE;
     }
@@ -1752,7 +1738,7 @@ static WINAPI BOOL tt_CreateAppContainerToken(HANDLE ExistingTokenHandle,
             SID_AND_ATTRIBUTES_KB2 entry;
             memcpy(&entry, &caps[i], sizeof(entry));
             std::vector<BYTE> csid;
-            if (!probe_sid_copy(entry.Sid, csid, &err)) {
+            if (!tt_sid_probe_copy(entry.Sid, csid, &err)) {
                 tt_set_last_error(err);
                 return FALSE;
             }
@@ -2442,7 +2428,7 @@ static WINAPI LONG tt_GetPackageStatusForUser(void *userSid, const WCHAR *packag
     if (!tt_probe_write(packageStatus, sizeof(UINT32))) return ERROR_NOACCESS;
     DWORD err = 0;
     std::vector<BYTE> usid;
-    if (userSid && !probe_sid_copy(userSid, usid, &err)) return (LONG)err;
+    if (userSid && !tt_sid_probe_copy(userSid, usid, &err)) return (LONG)err;
 
     std::u16string full;
     if (!probe_copy_wstr(packageFullName, full, PKG_FULL_MAX_KB2, &err)) return (LONG)err;
@@ -2464,7 +2450,7 @@ static WINAPI LONG tt_GetEffectivePackageStatusForUser(void *userSid, const WCHA
     if (!tt_probe_write(packageStatus, sizeof(UINT32))) return ERROR_NOACCESS;
     DWORD err = 0;
     std::vector<BYTE> usid;
-    if (userSid && !probe_sid_copy(userSid, usid, &err)) return (LONG)err;
+    if (userSid && !tt_sid_probe_copy(userSid, usid, &err)) return (LONG)err;
 
     std::u16string full;
     if (!probe_copy_wstr(packageFullName, full, PKG_FULL_MAX_KB2, &err)) return (LONG)err;
@@ -2510,7 +2496,7 @@ static WINAPI LONG tt_UpdatePackageStatusForUser(void *userSid, const WCHAR *pac
     SaveLastError save_le;
     DWORD err = 0;
     std::vector<BYTE> usid;
-    if (userSid && !probe_sid_copy(userSid, usid, &err)) return (LONG)err;
+    if (userSid && !tt_sid_probe_copy(userSid, usid, &err)) return (LONG)err;
 
     std::u16string full;
     if (!probe_copy_wstr(packageFullName, full, PKG_FULL_MAX_KB2, &err)) return (LONG)err;
@@ -2552,7 +2538,7 @@ static WINAPI LONG tt_RemovePackageStatusForUser(void *userSid, const WCHAR *pac
     SaveLastError save_le;
     DWORD err = 0;
     std::vector<BYTE> usid;
-    if (userSid && !probe_sid_copy(userSid, usid, &err)) return (LONG)err;
+    if (userSid && !tt_sid_probe_copy(userSid, usid, &err)) return (LONG)err;
 
     std::u16string full;
     if (!probe_copy_wstr(packageFullName, full, PKG_FULL_MAX_KB2, &err)) return (LONG)err;
@@ -2600,7 +2586,7 @@ static WINAPI LONG tt_OpenPackageInfoByFullNameForUser(void *userSid, const WCHA
     if (userSid) {
         DWORD err = 0;
         std::vector<BYTE> usid;
-        if (!probe_sid_copy(userSid, usid, &err)) return (LONG)err;
+        if (!tt_sid_probe_copy(userSid, usid, &err)) return (LONG)err;
     }
     return open_package_info_impl(packageFullName, reserved, packageInfoReference);
 }

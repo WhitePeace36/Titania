@@ -16,6 +16,7 @@
 #include "proclist.h"
 #include "util/random.h"
 #include "util/sa_copy.h"
+#include "util/sd_probe.h"
 #include "util/token_serial.h"
 #include <unordered_map>
 #include <time.h>
@@ -174,57 +175,10 @@ bool sid_eq(const void *a, const void *b)
     return ha == hb && (BYTE)ha == 1 && ha <= 0x0FFF && !memcmp(a, b, 8 + 4 * (size_t)(ha >> 8));
 }
 
-/* Shared zero-syscall variable-length SID/ACL/SECURITY_DESCRIPTOR read probes (tt_probe_read_range). */
-bool probe_sid_read(const void *sid, NTSTATUS *status)
-{
-    if (!tt_probe_read_range(sid, 8, status)) return false;
-    BYTE hdr[2];
-    tt_read_once(hdr, sid);
-    if (hdr[0] != 1 || hdr[1] > 15) return true;   /* sid_valid() rejects as invalid descriptor/SID */
-    return tt_probe_read_range(sid, 8 + 4 * (size_t)hdr[1], status);
-}
-bool probe_acl_read(const void *acl, NTSTATUS *status)
-{
-    if (!tt_probe_read_range(acl, sizeof(ACL_), status)) return false;
-    WORD sz = 0;
-    tt_read_once(sz, (const BYTE *)acl + 2);
-    if (sz < sizeof(ACL_)) return true;            /* acl_ok() rejects as invalid ACL */
-    return tt_probe_read_range(acl, sz, status);
-}
-bool probe_sd_read(const SD_ *sd, NTSTATUS *status)
-{
-    if (!tt_probe_read_range(sd, 4, status)) return false;
-    BYTE rev = 0; WORD ctrl = 0;
-    memcpy(&rev, sd, 1);
-    tt_read_once(ctrl, (const BYTE *)sd + 2);
-    if (ctrl & 0x8000 /* SE_SELF_RELATIVE */) {
-        if (!tt_probe_read_range(sd, 20, status)) return false;
-        if (rev != 1) return true;
-        DWORD off[4];
-        memcpy(off, (const BYTE *)sd + 4, 16);
-        for (int i = 0; i < 4; i++) if (off[i] && (off[i] < 20 || (off[i] & 3))) return true;
-        const uintptr_t base = (uintptr_t)sd;
-        for (int i = 0; i < 4; i++) {
-            if (!off[i]) continue;
-            if (i == 2 && !(ctrl & 0x10)) continue;
-            if (i == 3 && !(ctrl & 0x4)) continue;
-            if (base + (uintptr_t)off[i] < base) { *status = STATUS_ACCESS_VIOLATION; return false; }
-            const void *part = (const BYTE *)sd + off[i];
-            if (i < 2) { if (!probe_sid_read(part, status)) return false; }
-            else { if (!probe_acl_read(part, status)) return false; }
-        }
-        return true;
-    }
-    if (!tt_probe_read_range(sd, sizeof(SD_), status)) return false;
-    if (rev != 1) return true;
-    SD_ hdr;
-    tt_read_once(hdr, sd);
-    if (hdr.Owner && !probe_sid_read(hdr.Owner, status)) return false;
-    if (hdr.Group && !probe_sid_read(hdr.Group, status)) return false;
-    if ((ctrl & 0x10) && hdr.Sacl && !probe_acl_read(hdr.Sacl, status)) return false;
-    if ((ctrl & 0x4) && hdr.Dacl && !probe_acl_read(hdr.Dacl, status)) return false;
-    return true;
-}
+/* Shared zero-syscall variable-length SID/ACL/SECURITY_DESCRIPTOR read probes (util/sd_probe.h). */
+bool probe_sid_read(const void *sid, NTSTATUS *status) { return tt_probe_sid_read(sid, status); }
+bool probe_acl_read(const void *acl, NTSTATUS *status) { return tt_probe_acl_read(acl, status); }
+bool probe_sd_read(const SD_ *sd, NTSTATUS *status)    { return tt_probe_sd_read(sd, status); }
 bool sid_copy(sid_buf &out, const void *sid, NTSTATUS *st)
 {
     auto readable = [&](size_t n) { return st ? tt_probe_read_range(sid, n, st) : tt_mem_readable(sid, n); };

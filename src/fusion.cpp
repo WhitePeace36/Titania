@@ -10,6 +10,7 @@
  * InstallCustomModule, NukeDownloadedCache).
  */
 #include "titania.h"
+#include "util/dir_rm.h"
 #include "util/guest_probe.h"
 #include "util/pe_view.h"
 #include "util/str_conv.h"
@@ -577,32 +578,6 @@ static bool mkdir_p_unix(const std::string &path)
     }
     close(dirfd);
     return true;
-}
-
-static void remove_dir_contents_fd(int dirfd, int depth = 0)
-{
-    if (dirfd < 0 || depth > 32) {
-        if (dirfd >= 0) close(dirfd);
-        return;
-    }
-    DIR *d = fdopendir(dirfd);
-    if (!d) { close(dirfd); return; }
-    struct dirent *de;
-    while ((de = readdir(d)) != nullptr) {
-        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-        struct stat st;
-        if (fstatat(dirfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
-        if (S_ISDIR(st.st_mode)) {
-            int sub = openat(dirfd, de->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-            if (sub >= 0) {
-                remove_dir_contents_fd(sub, depth + 1);
-                unlinkat(dirfd, de->d_name, AT_REMOVEDIR);
-            }
-        } else {
-            unlinkat(dirfd, de->d_name, 0);
-        }
-    }
-    closedir(d); /* also closes dirfd */
 }
 
 static int openat_dir_ci_nofollow(int parent_fd, const char *name)
@@ -3182,7 +3157,7 @@ static bool delete_gac_entry_files(const std::u16string &gac_path_u16)
                         if (ver_fd >= 0) {
                             if (unlinkat(ver_fd, leaf.c_str(), 0) == 0) {
                                 deleted = true;
-                                remove_dir_contents_fd(ver_fd);   /* takes ownership and closes ver_fd */
+                                tt_dir_remove_contents_fd(ver_fd);   /* takes ownership and closes ver_fd */
                                 unlinkat(asm_fd, ver_name.c_str(), AT_REMOVEDIR);
                                 unlinkat(gac_fd, asm_name.c_str(), AT_REMOVEDIR);
                             } else {
@@ -3799,7 +3774,7 @@ static WINAPI HRESULT tt_ClearDownloadCache(void)
     if (asm_fd < 0) return S_OK;
     int dl_fd = openat_dir_ci_nofollow(asm_fd, "dl3");
     close(asm_fd);
-    if (dl_fd >= 0) remove_dir_contents_fd(dl_fd);
+    if (dl_fd >= 0) tt_dir_remove_contents_fd(dl_fd);
     return S_OK;
 }
 

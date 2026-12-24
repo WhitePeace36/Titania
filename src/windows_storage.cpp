@@ -14,6 +14,7 @@
 #include "util/file_url.h"
 #include "util/guest_probe.h"
 #include "util/com_box.h"
+#include "util/win_dir_rm.h"
 #include "util/win_path.h"
 #include "com.h"
 #include "winrt.h"
@@ -1492,91 +1493,6 @@ struct IRunnableTask_ws : tt::IUnknown {
     virtual ULONG WINAPI IsRunning(void) = 0;
 };
 
-static bool ws_delete_dir_recursive(const std::u16string &dir_path, int depth = 0)
-{
-    if (depth > 64) return false;
-    struct FindDataW_ws {
-        DWORD attrs;
-        DWORD ctLo, ctHi, atLo, atHi, wtLo, wtHi;
-        DWORD szHi, szLo, r0, r1;
-        WCHAR fileName[260];
-        WCHAR altName[14];
-    };
-    auto find_first = (HANDLE (WINAPI *)(const WCHAR *, void *))tt_builtin_lookup("kernel32", "FindFirstFileW");
-    auto find_next = (BOOL (WINAPI *)(HANDLE, void *))tt_builtin_lookup("kernel32", "FindNextFileW");
-    auto find_close = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "FindClose");
-    auto del_file = (BOOL (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "DeleteFileW");
-    auto rm_dir = (BOOL (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "RemoveDirectoryW");
-    if (!rm_dir) return false;
-    if (find_first && find_next && find_close && del_file) {
-        std::u16string pat = dir_path;
-        if (!pat.empty() && pat.back() != u'\\' && pat.back() != u'/') pat.push_back(u'\\');
-        pat.push_back(u'*');
-        FindDataW_ws fd = {};
-        HANDLE fh = find_first((const WCHAR *)pat.c_str(), &fd);
-        if (fh && fh != (HANDLE)(intptr_t)-1) {
-            do {
-                std::u16string child((const char16_t *)fd.fileName);
-                if (child == u"." || child == u"..") continue;
-                std::u16string full = dir_path;
-                if (!full.empty() && full.back() != u'\\' && full.back() != u'/') full.push_back(u'\\');
-                full += child;
-                if (fd.attrs & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */) {
-                    if (fd.attrs & 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */)
-                        rm_dir((const WCHAR *)full.c_str());
-                    else
-                        ws_delete_dir_recursive(full, depth + 1);
-                } else {
-                    del_file((const WCHAR *)full.c_str());
-                }
-            } while (find_next(fh, &fd));
-            find_close(fh);
-        }
-    }
-    return rm_dir((const WCHAR *)dir_path.c_str()) != FALSE;
-}
-
-static std::u16string ws_unique_sibling_path(const std::u16string &parent, const std::u16string &desired, bool is_folder)
-{
-    auto get_attrs = (DWORD (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "GetFileAttributesW");
-    std::u16string base = parent.empty() ? desired : (parent + u"\\" + desired);
-    if (!get_attrs || get_attrs((const WCHAR *)base.c_str()) == 0xFFFFFFFFu) return base;
-    std::u16string stem = desired, ext;
-    if (!is_folder) {
-        size_t dot = desired.find_last_of(u'.');
-        if (dot != std::u16string::npos && dot > 0) {
-            stem = desired.substr(0, dot);
-            ext = desired.substr(dot);
-        }
-    }
-    for (unsigned n = 2; n <= 1000; ++n) {
-        char num[24];
-        snprintf(num, sizeof(num), " (%u)", n);
-        std::u16string cand_name = stem;
-        for (const char *p = num; *p; ++p) cand_name.push_back((char16_t)*p);
-        cand_name += ext;
-        std::u16string cand = parent.empty() ? cand_name : (parent + u"\\" + cand_name);
-        if (get_attrs((const WCHAR *)cand.c_str()) == 0xFFFFFFFFu) return cand;
-    }
-    return base;
-}
-
-static bool ws_is_safe_rel_path(const std::u16string &rel)
-{
-    if (rel.empty() || rel[0] == u'\\' || rel[0] == u'/') return false;
-    if (rel.find(u':') != std::u16string::npos) return false;
-    size_t pos = 0;
-    while (pos < rel.size()) {
-        size_t sep = rel.find_first_of(u"\\/", pos);
-        size_t end = (sep == std::u16string::npos) ? rel.size() : sep;
-        if (!tt_is_safe_win_child_name(rel.data() + pos, end - pos)) return false;
-        if (sep == std::u16string::npos) break;
-        pos = sep + 1;
-        if (pos == rel.size()) return false;
-    }
-    return true;
-}
-
 static bool ws_extract_storage_item_path(tt::IInspectable *obj, std::u16string &out)
 {
     if (!obj || !tt_probe_com_iface(obj, 3, true)) return false;
@@ -1980,7 +1896,7 @@ struct StorageItemObj final : IStorageItem_ws {
                 if (!tt_is_safe_win_child_name(desired)) return E_INVALIDARG;
             }
             std::u16string dst_path = (option == 0)
-                ? ws_unique_sibling_path(dst_dir, desired, false)
+                ? tt_win_unique_sibling_path(dst_dir, desired, false)
                 : (dst_dir.back() == u'\\' || dst_dir.back() == u'/' ? dst_dir + desired : dst_dir + u"\\" + desired);
             if (is_move) {
                 auto mv = (BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD))tt_builtin_lookup("kernel32", "MoveFileExW");
@@ -2086,7 +2002,7 @@ struct StorageItemObj final : IStorageItem_ws {
             if (!tt_is_safe_win_child_name(child)) return E_INVALIDARG;
             std::u16string dir;
             { tt::ScopedLock lk(p->mu); dir = p->path; }
-            std::u16string full = (opt == 0) ? ws_unique_sibling_path(dir, child, false) : join_dir(dir, child);
+            std::u16string full = (opt == 0) ? tt_win_unique_sibling_path(dir, child, false) : join_dir(dir, child);
             DWORD disp = (opt == 1) ? 2u : (opt == 3) ? 4u : 1u;
             auto cf = (HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE))tt_builtin_lookup("kernel32", "CreateFileW");
             auto ch = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
@@ -2119,8 +2035,8 @@ struct StorageItemObj final : IStorageItem_ws {
             if (!tt_is_safe_win_child_name(child)) return E_INVALIDARG;
             std::u16string dir;
             { tt::ScopedLock lk(p->mu); dir = p->path; }
-            std::u16string full = (opt == 0) ? ws_unique_sibling_path(dir, child, true) : join_dir(dir, child);
-            if (opt == 1) ws_delete_dir_recursive(full);
+            std::u16string full = (opt == 0) ? tt_win_unique_sibling_path(dir, child, true) : join_dir(dir, child);
+            if (opt == 1) tt_win_delete_dir_tree(full);
             auto cd = (BOOL (WINAPI *)(const WCHAR *, void *))tt_builtin_lookup("kernel32", "CreateDirectoryW");
             BOOL ok = cd ? cd((const WCHAR *)full.c_str(), nullptr) : FALSE;
             DWORD err = ok ? 0 : tt_get_last_error();
@@ -2150,7 +2066,7 @@ struct StorageItemObj final : IStorageItem_ws {
             const WCHAR *buf = name ? tt_hstring_buffer(name, &len) : nullptr;
             if (!buf || !len) return E_INVALIDARG;
             std::u16string child((const char16_t *)buf, len);
-            if (!ws_is_safe_rel_path(child)) return E_INVALIDARG;
+            if (!tt_win_is_safe_rel_path(child)) return E_INVALIDARG;
             std::u16string dir;
             { tt::ScopedLock lk(p->mu); dir = p->path; }
             std::u16string full = join_dir(dir, child);
@@ -2315,7 +2231,7 @@ struct StorageItemObj final : IStorageItem_ws {
         size_t sep = old_path.find_last_of(u"\\/");
         std::u16string parent = (sep == std::u16string::npos) ? std::u16string() : old_path.substr(0, sep);
         std::u16string new_path = (option == 0)
-            ? ws_unique_sibling_path(parent, desired, is_folder)
+            ? tt_win_unique_sibling_path(parent, desired, is_folder)
             : (parent.empty() ? desired : (parent + u"\\" + desired));
         auto move_ex = (BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD))tt_builtin_lookup("kernel32", "MoveFileExW");
         HRESULT res_hr = E_FAIL;
@@ -2347,7 +2263,7 @@ struct StorageItemObj final : IStorageItem_ws {
         { tt::ScopedLock lk(mu); cur_path = path; }
         HRESULT res_hr = E_FAIL;
         if (is_folder) {
-            if (ws_delete_dir_recursive(cur_path)) res_hr = S_OK;
+            if (tt_win_delete_dir_tree(cur_path)) res_hr = S_OK;
             else { DWORD err = tt_get_last_error(); res_hr = hr_from_win32(err ? err : 2); }
         } else {
             auto del_file = (BOOL (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "DeleteFileW");
