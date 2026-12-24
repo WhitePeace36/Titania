@@ -15,6 +15,14 @@ enum : uint32_t {
 };
 constexpr size_t TT_RT_MAX = 0xFFFE;   /* bytes: what a UNICODE_STRING holds */
 
+/* A thread's context between processes (TT_MT_GETCTX, TT_MT_SETCTX): behind one whose ContextFlags have CONTEXT_XSTATE are the YMM
+ * upper halves. C: CONTEXT, or the 32-bit one of spawn.cpp */
+template <class C> struct tt_ctx_ymm { alignas(16) C c; tt_ymm y; };
+static_assert(sizeof(tt_ymm) == 272 && sizeof(tt_ctx_ymm<CONTEXT>) == (TT_64 ? 1504 : 992), "one layout for 32 and 64 bits");
+constexpr DWORD TT_CTX_XSTATE = 0x40;
+template <class C> tt_ymm *tt_ctx_ymm_of(C *c) { return c->ContextFlags & TT_CTX_XSTATE ? &reinterpret_cast<tt_ctx_ymm<C> *>(c)->y : nullptr; }
+template <class C> uint32_t tt_ctx_len(const C *c) { return c->ContextFlags & TT_CTX_XSTATE ? sizeof(tt_ctx_ymm<C>) : sizeof(C); }
+
 /* asks the process of t, whose handle's rights the caller has checked (spawn.cpp); 0 or an NTSTATUS. No long wait for a
  * process that is stopped as a whole: STATUS_ACCESS_DENIED at once, as for one that does not answer */
 LONG tt_rthread_value(tt_object *t, bool set, uint32_t what, std::string &data);

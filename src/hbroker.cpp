@@ -429,12 +429,13 @@ void thread_op_work(int c, const hb_msg &m, CONTEXT *ctx, size_t ctx_got, pid_t 
     int op = (int)m.handle;
     std::vector<DWORD> resumed;   /* by TTX_RESUME_ALL */
     bool has_ctx = op == TT_MT_GETCTX || op == TT_MT_SETCTX;
+    if (has_ctx && ctx_got == sizeof *ctx) ctx->ContextFlags &= ~TT_CTX_XSTATE;   /* nothing behind it */
     hb_tt q; memcpy(&q, m.path, sizeof q);
     DWORD il = q.il, rec;
     if (m.op != HB_THREAD && tt_spawn_child_il(sender, &rec) && rec < il) il = rec;
     if (m.op == HB_THREAD ? !tt_spawn_thread_caller_ok(sender) : il < tt_process_il()) r.status = ERROR_ACCESS_DENIED;
     else if (has_ctx && m.access != (TT_64 ? 0x8664u : 0x14Cu)) r.status = ERROR_NOT_SUPPORTED;   /* the other runtime's CONTEXT */
-    else if (ctx_got != (has_ctx ? sizeof *ctx : 0)) r.status = ERROR_INVALID_PARAMETER;
+    else if (ctx_got != (has_ctx ? sizeof *ctx : 0) && !(has_ctx && ctx_got == sizeof(tt_ctx_ymm<CONTEXT>))) r.status = ERROR_INVALID_PARAMETER;
     else if (m.op == HB_THREAD) {
         DWORD out = 0;
         r.status = (int32_t)tt_main_thread_op(op, m.flags, has_ctx ? ctx : NULL, &out);
@@ -471,8 +472,8 @@ void thread_op_work(int c, const hb_msg &m, CONTEXT *ctx, size_t ctx_got, pid_t 
     }
     if (!r.status && op == TT_MT_GETCTX) {
         size_t off = 0;
-        while (off < sizeof *ctx) {
-            ssize_t w = send(c, (const char *)ctx + off, sizeof *ctx - off, MSG_NOSIGNAL);
+        while (off < ctx_got) {
+            ssize_t w = send(c, (const char *)ctx + off, ctx_got - off, MSG_NOSIGNAL);
             if (w < 0) { if (errno == EINTR) continue; break; }
             if (w == 0) break;
             off += (size_t)w;
@@ -488,18 +489,18 @@ void thread_op(int c, const hb_msg &m, CONTEXT *ctx, size_t ctx_got, pid_t sende
 /* thread operations on a worker of their own (kind 2, at most 4 per sender): SuspendThread and GetThreadContext wait
  * for the thread to stop, and the one listener never waits (bug: another process's SuspendThread of a busy thread
  * held every broker request of this process meanwhile) */
-struct thread_job { int c; hb_msg m; alignas(16) CONTEXT ctx; size_t ctx_got; pid_t peer; };
+struct thread_job { int c; hb_msg m; tt_ctx_ymm<CONTEXT> ctx; size_t ctx_got; pid_t peer; };
 void *thread_worker(void *arg)
 {
     thread_job *j = (thread_job *)arg;
     set_timeouts(j->c, 250);
-    thread_op(j->c, j->m, &j->ctx, j->ctx_got, j->peer);
+    thread_op(j->c, j->m, &j->ctx.c, j->ctx_got, j->peer);
     close(j->c);
     job_done(j->peer, 2);
     delete j;
     return NULL;
 }
-bool thread_job_start(int c, const hb_msg &m, const CONTEXT &ctx, size_t ctx_got, pid_t peer)
+bool thread_job_start(int c, const hb_msg &m, const tt_ctx_ymm<CONTEXT> &ctx, size_t ctx_got, pid_t peer)
 {
     if (!job_admit(peer, 2)) return false;
     thread_job *j = new (std::nothrow) thread_job{ c, m, ctx, ctx_got, peer };
@@ -749,7 +750,7 @@ int serve(int c, bool need_pidfd)
             if (r.status || extra_reply.size() > TT_RT_MAX) extra_reply.clear();
             break;
         }
-        if (thread_job_start(c, m, *(const CONTEXT *)extra, ctx_got, sender)) return SV_TAKEN;   /* (the worker answers and closes c) */
+        if (thread_job_start(c, m, *(const tt_ctx_ymm<CONTEXT> *)extra, ctx_got, sender)) return SV_TAKEN;   /* (the worker answers and closes c) */
         thread_op(c, m, (CONTEXT *)extra, ctx_got, sender);   /* no worker free: here, as before */
         return SV_CLOSE;
     case HB_DEBUG: {
@@ -1653,23 +1654,24 @@ DWORD tt_hbroker_thread_op(pid_t pid, int op, DWORD arg, CONTEXT *c, DWORD *out)
     if (s < 0) return ERROR_NOT_ENOUGH_MEMORY;
     /* a child that cannot be reached is ending (or gone): its thread is, as Windows says, ERROR_ACCESS_DENIED (review 106 R4) */
     if (!connect_thread_op(s, pid, false)) { close(s); return ERROR_ACCESS_DENIED; }
-    alignas(16) CONTEXT tmp;
-    if (has_ctx) memcpy(&tmp, c, sizeof tmp);
+    alignas(16) uint8_t tmp[sizeof(tt_ctx_ymm<CONTEXT>)];
+    const size_t len = has_ctx ? tt_ctx_len(c) : 0;
+    if (has_ctx) memcpy(tmp, c, len);
     hb_msg r; int fd = -1;
     /* R2: the request and its CONTEXT in one record (two records failed when we were preempted between them) */
-    iovec v[2] = { { &m, sizeof m }, { &tmp, sizeof tmp } };
+    iovec v[2] = { { &m, sizeof m }, { tmp, len } };
     msghdr h = {}; h.msg_iov = v; h.msg_iovlen = has_ctx ? 2 : 1;
     ssize_t sent;
     do sent = sendmsg(s, &h, MSG_NOSIGNAL); while (sent < 0 && errno == EINTR);
     const uint64_t start = tt_proc_start(pid);
-    bool ok = sent == (ssize_t)(sizeof m + (has_ctx ? sizeof tmp : 0)) && recv_answer(s, pid, start, &r, &fd);
+    bool ok = sent == (ssize_t)(sizeof m + len) && recv_answer(s, pid, start, &r, &fd);
     if (!ok && op == TT_MT_TERMINATE && ended_by_it(op)) { r = {}; ok = true; }   /* (TT_MT_RESUME: tt_rthread_suspend) */
     if (fd >= 0) close(fd);
     DWORD err = ok ? (DWORD)r.status : ERROR_ACCESS_DENIED;   /* (no answer: it is ending) */
     if (!err && op == TT_MT_GETCTX) {
-        ssize_t n = wait_readable(s, pid, start) ? recv(s, &tmp, sizeof tmp, MSG_DONTWAIT) : -1;
-        if (n != (ssize_t)sizeof tmp) err = ERROR_ACCESS_DENIED;
-        else { DWORD f = c->ContextFlags; memcpy(c, &tmp, sizeof tmp); c->ContextFlags = f; }
+        ssize_t n = wait_readable(s, pid, start) ? recv(s, tmp, len, MSG_DONTWAIT) : -1;
+        if (n != (ssize_t)len) err = ERROR_ACCESS_DENIED;
+        else { DWORD f = c->ContextFlags; memcpy(c, tmp, len); c->ContextFlags = f; }
     }
     close(s);
     if (!err) *out = r.handle;

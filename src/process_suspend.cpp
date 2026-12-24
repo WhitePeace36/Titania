@@ -1,5 +1,6 @@
 /* process_suspend.cpp: where a thread may be stopped, the suspend signal handler, no-suspend regions and
  * condition variables, SuspendThread/ResumeThread, thread contexts (split from process.cpp) */
+#include "remote_thread.h"
 #include "process_internal.h"
 #include "util/call_site.h"
 #include "util/count_lock.h"
@@ -2722,9 +2723,15 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set, tt_self_context *self, tt
     tt::Ref href; tt_thread *t = thread_from_handle(h, href);
     if (!t && href && tt_thread_obj_remote(href.get()) && c) {   /* a child's primary thread, another process's */
         if (!tt_process_access_ok(h, set ? 0x10 : 0x8 /* THREAD_SET/GET_CONTEXT */)) { tt_set_last_nt_error((NTSTATUS)0xC0000022u /* STATUS_ACCESS_DENIED */); return FALSE; }
-        /* shortcut: no YMM upper halves across processes (a Get reports them in their initial state, a Set's are not
-         * loaded); upgrade when a debugger of another process needs them (the broker would carry them) */
-        return tt_rthread_context(href.get(), c, set);
+        const DWORD xs = c->ContextFlags & TT_CTX_XSTATE;
+        tt_ctx_ymm<CONTEXT> a;   /* (c is the program's: only the CONTEXT itself) */
+        memcpy(&a.c, c, sizeof a.c);
+        if (!ymm) a.c.ContextFlags &= ~TT_CTX_XSTATE;
+        else if (set) a.y = *ymm;
+        else a.y.state = 0;
+        if (!tt_rthread_context(href.get(), &a.c, set)) return FALSE;
+        if (!set) { a.c.ContextFlags |= xs; memcpy(c, &a.c, sizeof a.c); if (ymm) *ymm = a.y; }
+        return TRUE;
     }
     if (!t || !c) { tt_set_last_nt_error((NTSTATUS)0xC0000008u /* STATUS_INVALID_HANDLE */); return FALSE; }
     if (!tt_process_access_ok(h, set ? 0x10 : 0x8 /* THREAD_SET/GET_CONTEXT */)) { tt_set_last_nt_error((NTSTATUS)0xC0000022u /* STATUS_ACCESS_DENIED */); return FALSE; }

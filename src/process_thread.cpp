@@ -1530,7 +1530,7 @@ DWORD tt_main_thread_op(int op, DWORD arg, CONTEXT *c, DWORD *out)
         return 0;
     }
     case TT_MT_RESUME: *out = resume_thread(t); return 0;
-    case TT_MT_GETCTX: case TT_MT_SETCTX: return c ? thread_context(t, c, op == TT_MT_SETCTX) : ERROR_INVALID_PARAMETER;
+    case TT_MT_GETCTX: case TT_MT_SETCTX: return c ? thread_context(t, c, op == TT_MT_SETCTX, tt_ctx_ymm_of(c)) : ERROR_INVALID_PARAMETER;
     case TT_MT_TERMINATE: return terminate_for_peer(t, arg);
     default: return ERROR_INVALID_PARAMETER;
     }
@@ -1584,7 +1584,7 @@ DWORD tt_thread_op_by_id(DWORD tid, int op, DWORD arg, CONTEXT *c, DWORD *out, t
         break;
     }
     case TT_MT_GETCTX: case TT_MT_SETCTX:
-        err = !c ? ERROR_INVALID_PARAMETER : ended ? ERROR_ACCESS_DENIED : thread_context(t, c, op == TT_MT_SETCTX);
+        err = !c ? ERROR_INVALID_PARAMETER : ended ? ERROR_ACCESS_DENIED : thread_context(t, c, op == TT_MT_SETCTX, tt_ctx_ymm_of(c));
         if (!err && op == TT_MT_GETCTX && arg) tt_dr_show_ran(t, c);   /* (arg: a 64-bit program asks a 32-bit one) */
         break;
     case TT_MT_TERMINATE: err = terminate_for_peer(t, arg); break;
