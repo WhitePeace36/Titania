@@ -12,10 +12,13 @@
 #include "titania.h"
 #include "nt_due.h"
 #include "nt_io.h"
+#include "util/fd_io.h"
 #include "util/io_threads.h"
 #include "util/random.h"
 #include "util/rwlock.h"
 #include "util/stack_sizes.h"
+#include <fcntl.h>
+#include <sys/prctl.h>
 #include <sys/sysinfo.h>
 #include <errno.h>
 #include <time.h>
@@ -29,7 +32,16 @@ void tt_event_set_own(tt_object *o);   /* sync.cpp: its waiter comes, also when 
 void *tt_ntdll_tpp_worker_thread(void);   /* loader.cpp: ntdll!TppWorkerThread in-image thunk */
 void *tt_ntdll_tpp_waiter_thread(void);   /* loader.cpp: ntdll!TppWaiterpThread in-image thunk */
 void tt_token_thread_exit(tt_thread *t);   /* security.cpp: takes its impersonation token off */
+int tt_module_hold(HMODULE h, int d);   /* loader_api.cpp: a reference on a DLL, without the loader lock */
+extern __thread bool tt_actctx_used;   /* actctx.cpp */
+void *tt_actctx_hold(void *h);
+void tt_actctx_unhold(void *c);
+void *tt_actctx_active(void);
+int tt_actctx_enter(void *c);
+void tt_actctx_leave(int depth);
 extern __thread int tt_thread_nlangs;   /* kernel32_ext.cpp: SetThreadPreferredUILanguages */
+bool tt_tp_starved;   /* atomic: jobs or waits need a thread, and the injector's own cannot be made: kuser.cpp's updater calls tt_tp_tick */
+void tt_tp_tick(void);
 
 namespace {
 
@@ -147,6 +159,7 @@ static int self_disassoc_count(const struct cleanup_group *g)
 struct instance {
     HANDLE set_event = nullptr, release_mutex = nullptr, release_sem = nullptr; LONG sem_count = 0;
     void *leave_cs = nullptr; HMODULE free_lib = nullptr;
+    HMODULE held = nullptr;               /* this callback's reference on SetThreadpoolCallbackLibrary's DLL */
     struct item_owner *owner = nullptr;   /* for DisassociateCurrentThreadFromCallback */
     struct tp_pool *pool = nullptr;       /* the pool running it (CallbackMayRunLong) */
     struct cleanup_group *disassoc_group = nullptr;
@@ -154,6 +167,7 @@ struct instance {
     void *finalization_cb = nullptr;
     void *finalization_ctx = nullptr;
     bool disassociated = false;
+    bool at_end = false;                  /* one of the actions, held or finalization_cb is set: a plain callback asks once, not for each */
     bool may_run_long = false;            /* CallbackMayRunLong ran: later calls succeed (Windows, Wine) */
 };
 
@@ -178,6 +192,7 @@ struct tp_pool {
     DWORD max = 512, min = 0;    /* Windows' defaults for a new pool */
     int64_t grown_ns = 0;        /* when the injector last added a worker */
     bool closed = false, is_default = false;
+    bool kept = false;   /* closed with simple callbacks queued, which hold no reference: the program's is given back by a worker once they have run */
     SIZE_T stack_reserve = 0, stack_commit = 0;   /* SetThreadpoolStackInformation; from the program image at first */
 };
 
@@ -216,12 +231,16 @@ struct item_owner {
     struct cleanup_group *owner_group = nullptr;   /* refcounted group for disassociated-callback wait */
     item_owner *grp_prev = nullptr, *grp_next = nullptr;   /* intrusive list under group->lock */
     bool in_group_list = false;
-    HMODULE race_dll = nullptr;
-    void (*run)(item_owner *, instance *, void *) = nullptr;   /* invoke the PE callback */
+    HMODULE race_dll = nullptr;                               /* see "the DLL of a callback" */
+    void *actctx = nullptr;                                   /* the activation context of the environment, held */
+    void (*run)(item_owner *, instance *, void *) = nullptr;   /* invoke the PE callback (run_env: with what the environment names) */
+    void (*run_bare)(item_owner *, instance *, void *) = nullptr;   /* what run_env calls */
     void *cb = nullptr, *ctx = nullptr, *cancel_cb = nullptr, *finalization_cb = nullptr;
     int kind = 0;                                             /* 'W'ork, 'T'imer, 'A'wait, 'S'imple, 'P'osted */
     bool auto_close = false;                                  /* 'P': reap on completion when not claimed by group */
     bool simple_ran = false;                                  /* 'P': callback actually ran (do not fire cancel_cb) */
+    bool due = false;                                         /* 'T' (atomic): it expired and its callback has not begun: who takes this runs it or has cancelled it */
+    bool actctx_made = false;                                 /* actctx is the one that was active when the object was made */
     tp_pool *pool = nullptr;                           /* CallbackEnvironment's pool; null: the default pool */
     void (*destroy)(item_owner *) = nullptr;                  /* unregisters + cleans up (Close*) */
     void (*free_mem)(item_owner *) = nullptr;                 /* deletes memory when refs hits 0 */
@@ -234,7 +253,6 @@ inline void owner_ref(item_owner *o) { __atomic_add_fetch(&o->refs, 1, __ATOMIC_
 inline void owner_unref(item_owner *o) { if (__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0 && o->free_mem) o->free_mem(o); }
 item_owner *tp_pin_owner(void *p, uint8_t kind)
 {
-    if (!tp_valid(p, kind)) return nullptr;
     tt::ScopedRdLock l(tp_reg_shard(p));
     item_owner *o = nullptr;
     if (tp_valid_locked(p, kind)) {
@@ -329,7 +347,7 @@ bool close_async(item_owner *o, int *others = nullptr, bool *closed_first = null
  * 512). The minimum (SetThreadpoolThreadMinimum) is started at once and kept; other idle workers leave after
  * 30 s, and at once when the maximum drops below the count.
  * A pool lives while its handle, a pool object bound to it or a worker holds an atomic reference.
- * Lock order: pools_lock -> p->lock -> o->lock. */
+ * Lock order: pools_lock -> p->lock -> o->lock; pools_lock -> wq_lock; t_lock -> p->lock. */
 pthread_mutex_t pools_lock = PTHREAD_MUTEX_INITIALIZER;
 constexpr int64_t INJECT_NS = 25000000;
 int64_t pool_now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec * 1000000000LL + ts.tv_nsec; }
@@ -388,13 +406,54 @@ void run_instance_actions(instance &in)
 }
 
 static void group_disassoc_done(struct cleanup_group *g);
+void raise_status(NTSTATUS st);
+
+/* ---- the DLL of a callback (SetThreadpoolCallbackLibrary) ----
+ * As recorded (RUN23 FX 1, RUN25 HX 3, RUN26 IK 4, sweep413 group.*): queued work and a callback that runs (all kinds) hold one reference on
+ * it; an object, a timer, a wait or a queued simple callback does not, and is not called once the DLL is gone.
+ * Who holds it when: submit takes it, the queued job carries it (job.arg), run_env takes it over (instance.held); for the other kinds
+ * run_env takes it. It is given back in two steps (race_give, race_free): before the waiters are woken if it is not the last one,
+ * so that who has waited unloads the DLL with a FreeLibrary of its own; the last one after they are woken, for then DllMain runs here
+ * and may wait for this very callback. Until the waiters are woken nothing waits for the loader lock: a DllMain that has it may be the waiter. */
+inline bool race_queued(const item_owner *o) { return o->kind == 'W'; }
+/* a callback takes its reference -> h; NULL: goes on without one (the loader lock is needed and taken); RACE_GONE: the DLL is gone */
+const HMODULE RACE_GONE = (HMODULE)(LONG_PTR)-1;
+__attribute__((noinline, cold)) HMODULE race_take(HMODULE h)
+{
+    const int r = tt_module_hold(h, 1);
+    return r > 0 ? h : r ? nullptr : RACE_GONE;
+}
+/* -> h when it may be the last reference: race_free it once the waiters are woken */
+__attribute__((noinline, cold)) HMODULE race_give(HMODULE h) { return tt_module_hold(h, -1) == 1 ? nullptr : h; }
+__attribute__((noinline, cold)) void race_free(HMODULE h, int n = 1) { while (n-- > 0) tt_free_library(h); }
+inline HMODULE race_of_job(const item_owner *o, void *arg) { return __builtin_expect(o->race_dll != nullptr, 0) && race_queued(o) ? (HMODULE)arg : nullptr; }
+/* the callback of an object whose environment names a DLL, an activation context or a finalization callback */
+__attribute__((cold)) void run_env(item_owner *o, instance *in, void *arg)
+{
+    if (o->race_dll) {
+        HMODULE h = race_queued(o) && arg ? (HMODULE)arg : race_take(o->race_dll);   /* (submit may have got none) */
+        if (h == RACE_GONE) { __atomic_store_n(&o->due, false, __ATOMIC_RELEASE); if (o->free_arg) o->free_arg(arg); return; }
+        in->held = h;
+    }
+    in->finalization_cb = o->finalization_cb;
+    in->finalization_ctx = o->ctx;
+    in->at_end = true;
+    void *const ctx = o->actctx;
+    const int depth = ctx ? tt_actctx_enter(ctx) : -1;
+    const bool made = o->actctx_made && tt_actctx_active() == ctx;   /* (no: the thread has no room for one more) */
+    o->run_bare(o, in, arg);   /* (o may be gone) */
+    /* the callback left another one active on top of it: the process ends (sweep423 left.*.made_while_A; ActivateActCtx(NULL): not recorded) */
+    void *const top = made ? tt_actctx_active() : nullptr;
+    if (top && top != ctx) raise_status((NTSTATUS)0xC0150010 /* STATUS_SXS_INVALID_DEACTIVATION */);
+    if (depth >= 0) tt_actctx_leave(depth);
+}
 
 /* what a callback left on its thread (sweep199, 200 state.*). Other state (priority, affinity, MXCSR, TLS, locks) stays for the
  * next callback on Windows, too */
 inline bool in_transaction(void) { return TEB_FIELD(HANDLE volatile, TT_64 ? 0x17B8 : 0x0FAC) != nullptr; }   /* RtlGetCurrentTransaction */
 inline bool leaves_state(const tt_thread *t)
 {
-    return __atomic_load_n(&t->imp_token, __ATOMIC_RELAXED) || t->background || tt_loader_lock.__data.__owner == t->tid || in_transaction() || tt_thread_nlangs;
+    return __atomic_load_n(&t->imp_token, __ATOMIC_RELAXED) || t->background || tt_loader_lock.__data.__owner == t->tid || in_transaction() || tt_thread_nlangs || tt_actctx_used;
 }
 void left_behind(item_owner *o, tt_thread *t) __attribute__((noinline, cold));
 
@@ -403,19 +462,32 @@ void left_behind(item_owner *o, tt_thread *t) __attribute__((noinline, cold));
 bool run_counted(item_owner *o, void *arg, tp_pool *p)
 {
     uint64_t prev = __atomic_fetch_add(&o->state, ST_R_ONE - ST_Q_ONE, __ATOMIC_SEQ_CST);
-    if (prev & ST_DROP) { if (o->free_arg) o->free_arg(arg); owner_done(o, DONE_RUNNING); return false; }   /* (may free o) */
+    if (prev & ST_DROP) {
+        HMODULE last = race_of_job(o, arg);
+        if (last) last = race_give(last);
+        if (o->free_arg) o->free_arg(arg);
+        owner_done(o, DONE_RUNNING);   /* (may free o) */
+        if (last) race_free(last);
+        return false;
+    }
     instance in; in.owner = o; in.pool = p;
     disassoc_frame df{ nullptr, nullptr };
     in.disassoc_node = &df;
-    in.finalization_cb = o->finalization_cb;
-    in.finalization_ctx = o->ctx;
     tp_current = o;
     o->run(o, &in, arg);
     tp_current = nullptr;
     tt_thread *t = tt_current();
     if (__builtin_expect(leaves_state(t), 0)) left_behind(in.disassociated ? nullptr : o, t);
-    run_instance_actions(in);
-    if (in.finalization_cb) ((void (WINAPI *)(instance *, void *))in.finalization_cb)(&in, in.finalization_ctx);
+    HMODULE last = nullptr;
+    if (__builtin_expect(in.at_end, 0)) {
+        run_instance_actions(in);
+        const int given = in.held ? tt_module_hold(in.held, -1) : 1;
+        if (given != 1) last = in.held;
+        if (in.finalization_cb && (!last || given == -2)) {   /* (-2: not known; the waiters rely on it: before they are woken) */
+            ((void (WINAPI *)(instance *, void *))in.finalization_cb)(&in, in.finalization_ctx);
+            in.finalization_cb = nullptr;
+        }
+    }
     if (in.disassociated) {
         if (df.g) {
             for (disassoc_frame **pp = &tp_disassoc_head; *pp; pp = &(*pp)->prev)
@@ -425,6 +497,14 @@ bool run_counted(item_owner *o, void *arg, tp_pool *p)
         if (in.disassoc_group) group_disassoc_done(in.disassoc_group);
     } else {
         owner_done(o, DONE_RUNNING);
+    }
+    if (__builtin_expect(in.at_end, 0) && in.held) {
+        tp_test_hold(200);
+        in.owner = nullptr;   /* (it may be freed) */
+        if (last) {
+            race_free(last);
+            if (in.finalization_cb) ((void (WINAPI *)(instance *, void *))in.finalization_cb)(&in, in.finalization_ctx);   /* as recorded: after DllMain */
+        }
     }
     return in.may_run_long;
 }
@@ -521,7 +601,9 @@ DWORD WINAPI worker_main(void *arg)
             if (!woken && p->jobs.empty() && (DWORD)p->workers > keep) leave = true;
         }
         if (leave) {
-            p->workers--; pthread_mutex_unlock(&p->lock); pool_unref(p);
+            const int refs = p->kept && p->jobs.empty() ? 2 : 1;
+            if (refs == 2) p->kept = false;
+            p->workers--; pthread_mutex_unlock(&p->lock); pool_unref(p, refs);
             if (self != &local) delete self;
             return 0;
         }
@@ -568,11 +650,16 @@ void start_workers(tp_pool *p, int n)
         if (h) tt_handle_close(h);
         else {
             int left = n - i;
+            tp_test_hold(50);
             pthread_mutex_lock(&p->lock);
             p->workers -= left;
             pthread_mutex_unlock(&p->lock);
             pool_unref(p, left);
-            injector_kick();   /* it tries again while jobs wait. (If its thread cannot be made either, only a periodic timer or the next submit does: POOL-5) */
+            if (!__atomic_load_n(&tt_tp_starved, __ATOMIC_ACQUIRE)) injector_kick();   /* it tries again while jobs wait */
+            else {   /* tt_tp_tick does: the first free place is the worker's. Set again: a look that still counted the worker may be about to clear it */
+                tt::ScopedLock l(pools_lock);
+                __atomic_store_n(&tt_tp_starved, true, __ATOMIC_RELEASE);
+            }
             break;
         }
     }
@@ -585,47 +672,60 @@ int reserve_workers_locked(tp_pool *p, int want)
     if (n) pool_ref(p, n);
     return n;
 }
-/* the injector: a host thread that adds workers to private pools whose queue does not move */
+/* the injector: a host thread that adds workers to pools whose queue does not move, and wait threads that could not be made at once */
 pthread_cond_t inject_cond = PTHREAD_COND_INITIALIZER;
-bool injector_started, injector_failed;   /* failed (atomic): its thread could not be made */
+bool injector_started;
 bool injector_ticking;   /* atomic: it looks at every pool again within INJECT_NS / 2, no kick needed */
+struct waiter;
+waiter *waiter_unstarted(void);
+void waiter_start(waiter *t);
+/* one look at every pool. pools_lock held, given up while it starts threads. -> something still waits, look again */
+bool inject_round(void)
+{
+    bool backlog = false;
+    tp_pool *grow[16]; int ng = 0;
+    int64_t now = pool_now_ns();
+    size_t np = live_pools ? live_pools->size() : 0;
+    for (size_t i = 0; i <= np; i++) {
+        tp_pool *p = i < np ? (*live_pools)[i] : default_pool_get();
+        pthread_mutex_lock(&p->lock);
+        if (!p->jobs.empty() && (p->idle || p->unwoken)) {   /* the jobs count on workers signalled before */
+            backlog = true;
+            tt_thread *wk[WAKES];
+            int nwk = 0;
+            if (now - p->wake_ns >= INJECT_NS) {   /* which do not come: given up, others instead */
+                p->claimed = p->unwoken;
+                while (p->idle && (size_t)p->claimed < p->jobs.size()) claim_idle_locked(p);
+                nwk = due_wakes_locked(p, wk);
+            }
+            unlock_and_wake(p, wk, nwk);
+            continue;
+        }
+        if (p->jobs.empty() || (DWORD)p->workers >= p->max) {   /* (a closed one with jobs is alive: their objects, or kept) */
+            pthread_mutex_unlock(&p->lock);
+            continue;
+        }
+        backlog = true;
+        if (!p->jobs.front().queued_ns) p->jobs.front().queued_ns = now;
+        if (ng < 16 && now - p->jobs.front().queued_ns >= INJECT_NS && now - p->grown_ns >= INJECT_NS && reserve_workers_locked(p, 1)) {
+            p->grown_ns = now; grow[ng++] = p;
+        }
+        pthread_mutex_unlock(&p->lock);
+    }
+    waiter *w = waiter_unstarted();
+    if (!ng && !w) return backlog;
+    pthread_mutex_unlock(&pools_lock);
+    for (int i = 0; i < ng; i++) start_workers(grow[i], 1);
+    if (w) waiter_start(w);
+    pthread_mutex_lock(&pools_lock);
+    return true;
+}
 void *injector_main(void *)
 {
     pthread_mutex_lock(&pools_lock);
     for (;;) {
         __atomic_store_n(&injector_ticking, false, __ATOMIC_SEQ_CST);   /* before the scan: a submit that still read true is seen by it */
-        bool backlog = false;
-        tp_pool *grow[16]; int ng = 0;
-        int64_t now = pool_now_ns();
-        size_t np = live_pools ? live_pools->size() : 0;
-        for (size_t i = 0; i <= np; i++) {
-            tp_pool *p = i < np ? (*live_pools)[i] : default_pool_get();
-            pthread_mutex_lock(&p->lock);
-            if (!p->jobs.empty() && (p->idle || p->unwoken)) {   /* the jobs count on workers signalled before */
-                backlog = true;
-                tt_thread *wk[WAKES];
-                int nwk = 0;
-                if (now - p->wake_ns >= INJECT_NS) {   /* which do not come: given up, others instead */
-                    p->claimed = p->unwoken;
-                    while (p->idle && (size_t)p->claimed < p->jobs.size()) claim_idle_locked(p);
-                    nwk = due_wakes_locked(p, wk);
-                }
-                unlock_and_wake(p, wk, nwk);
-                continue;
-            }
-            if (p->jobs.empty() || p->closed || (DWORD)p->workers >= p->max) {
-                pthread_mutex_unlock(&p->lock);
-                continue;
-            }
-            backlog = true;
-            if (!p->jobs.front().queued_ns) p->jobs.front().queued_ns = now;
-            if (ng < 16 && now - p->jobs.front().queued_ns >= INJECT_NS && now - p->grown_ns >= INJECT_NS && reserve_workers_locked(p, 1)) {
-                p->grown_ns = now; grow[ng++] = p;
-            }
-            pthread_mutex_unlock(&p->lock);
-        }
-        if (ng) { pthread_mutex_unlock(&pools_lock); for (int i = 0; i < ng; i++) start_workers(grow[i], 1); pthread_mutex_lock(&pools_lock); continue; }
-        if (!backlog) { pthread_cond_wait(&inject_cond, &pools_lock); continue; }
+        if (!inject_round()) { pthread_cond_wait(&inject_cond, &pools_lock); continue; }
         __atomic_store_n(&injector_ticking, true, __ATOMIC_SEQ_CST);
         struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);   /* (as worker_main) */
         ts.tv_nsec += INJECT_NS / 2; if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
@@ -633,7 +733,7 @@ void *injector_main(void *)
     }
     return nullptr;
 }
-/* Must be called WITHOUT p->lock held */
+/* Must be called WITHOUT p->lock or wq_lock held */
 void injector_kick(void)
 {
     if (__atomic_load_n(&injector_ticking, __ATOMIC_SEQ_CST)) return;
@@ -641,7 +741,7 @@ void injector_kick(void)
     if (!injector_started) {
         pthread_t th; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
         injector_started = !pthread_create(&th, &a, injector_main, nullptr); pthread_attr_destroy(&a);   /* (else at the next kick) */
-        __atomic_store_n(&injector_failed, !injector_started, __ATOMIC_RELAXED);
+        __atomic_store_n(&tt_tp_starved, !injector_started, __ATOMIC_RELEASE);   /* (tt_tp_tick clears it, under pools_lock too) */
     }
     pthread_cond_signal(&inject_cond);
     pthread_mutex_unlock(&pools_lock);
@@ -653,11 +753,14 @@ void submit(item_owner *o, void *arg, tp_pool *pool = nullptr, bool counted = fa
     tp_pool *p = pool ? pool : o->pool ? o->pool : default_pool_get();
     pthread_mutex_lock(&p->lock);
     /* a fire counted before a cancel (review 235 L3): dropped here, as a worker would (may free o). Under the lock: after
-     * owner_drop and cancel_queued nothing of o is queued any more */
-    if (counted && (__atomic_load_n(&o->state, __ATOMIC_ACQUIRE) & ST_DROP)) {
+     * owner_drop or timer_arm and the jobs' removal nothing of o is queued any more */
+    if (counted && ((__atomic_load_n(&o->state, __ATOMIC_ACQUIRE) & ST_DROP) || (o->kind == 'T' && !__atomic_load_n(&o->due, __ATOMIC_ACQUIRE)))) {
         pthread_mutex_unlock(&p->lock);
+        HMODULE last = race_of_job(o, arg);
+        if (last) last = race_give(last);
         if (o->free_arg) o->free_arg(arg);
         owner_done(o, DONE_QUEUED);
+        if (last) race_free(last);
         return;
     }
     bool kick = false;
@@ -676,32 +779,46 @@ void submit(item_owner *o, void *arg, tp_pool *pool = nullptr, bool counted = fa
     if (kick) injector_kick();
     if (spawn) start_workers(p, spawn);
 }
-/* drop this owner's queued (not yet running) jobs; returns true if o was closed, became idle, and was reaped */
-bool cancel_queued(item_owner *o)
+/* takes this owner's queued (not yet running) jobs out -> how many: the caller tells jobs_dropped */
+int jobs_remove(item_owner *o, HMODULE *last = nullptr, int *nlast = nullptr)
 {
     tp_pool *p = o->pool ? o->pool : default_pool_get();
     int removed = 0;
-    tp_test_hold(500);
     pthread_mutex_lock(&p->lock);
     for (auto it = p->jobs.begin(); it != p->jobs.end();) {
         if (it->owner == o) {
+            HMODULE held = race_of_job(o, it->arg);
+            if (held && race_give(held)) { *last = held; ++*nlast; }
             if (o->free_arg) o->free_arg(it->arg);
             it = p->jobs.erase(it);
             removed++;
         } else ++it;
     }
     pthread_mutex_unlock(&p->lock);
-    bool reap = false;
-    if (removed) {
-        pthread_mutex_lock(&o->lock);
-        uint64_t after = __atomic_sub_fetch(&o->state, ST_Q_ONE * (uint64_t)removed, __ATOMIC_SEQ_CST);
-        bool idle = !st_outstanding(after);
-        reap = idle && (after & ST_CLOSED) && !o->idle_waiters;
-        if ((idle || (after & ST_DROP)) && o->idle_waiters > 0)
-            pthread_cond_broadcast(&o->idle);
-        pthread_mutex_unlock(&o->lock);
-        if (reap) o->destroy(o);
-    }
+    return removed;
+}
+/* n queued jobs of o are gone; true if o was closed, became idle, and was reaped */
+bool jobs_dropped(item_owner *o, int n)
+{
+    pthread_mutex_lock(&o->lock);
+    uint64_t after = __atomic_sub_fetch(&o->state, ST_Q_ONE * (uint64_t)n, __ATOMIC_SEQ_CST);
+    bool idle = !st_outstanding(after);
+    bool reap = idle && (after & ST_CLOSED) && !o->idle_waiters;
+    if ((idle || (after & ST_DROP)) && o->idle_waiters > 0)
+        pthread_cond_broadcast(&o->idle);
+    pthread_mutex_unlock(&o->lock);
+    if (reap) o->destroy(o);
+    return reap;
+}
+bool cancel_queued(item_owner *o)
+{
+    HMODULE last = nullptr;
+    int nlast = 0;
+    tp_test_hold(500);
+    int removed = jobs_remove(o, &last, &nlast);
+    if (!removed) return false;
+    bool reap = jobs_dropped(o, removed);
+    if (nlast) race_free(last, nlast);
     return reap;
 }
 /* queued callbacks of o never run from now on (closing for good) */
@@ -824,13 +941,19 @@ void apply_env(item_owner *o, const callback_env *env)
 {
     static constexpr size_t ENV_V1_CORE = offsetof(callback_env, ActivationContext);
     static constexpr size_t ENV_V1_FIN  = offsetof(callback_env, FinalizationCallback) + sizeof(void *);
-    if (!env || !tt_mem_readable(env, ENV_V1_CORE)) return;
-    if (env->Pool && tp_valid(env->Pool, TP_KIND_POOL)) { o->pool = env->Pool; pool_ref(o->pool); }
-    if (env->CleanupGroup && tp_valid(env->CleanupGroup, TP_KIND_GROUP)) o->group = env->CleanupGroup;
-    o->cancel_cb = env->CancelCallback;
-    o->race_dll = env->RaceDll;
-    if (tt_mem_readable(env, ENV_V1_FIN)) o->finalization_cb = env->FinalizationCallback;
-    group_add(o);
+    void *actctx = nullptr;
+    if (env && tt_mem_readable(env, ENV_V1_CORE)) {
+        if (env->Pool && tp_valid(env->Pool, TP_KIND_POOL)) { o->pool = env->Pool; pool_ref(o->pool); }
+        if (env->CleanupGroup && tp_valid(env->CleanupGroup, TP_KIND_GROUP)) o->group = env->CleanupGroup;
+        o->cancel_cb = env->CancelCallback;
+        o->race_dll = env->RaceDll;   /* (no module, or one that goes right now: not called, as recorded) */
+        if (tt_mem_readable(env, ENV_V1_FIN)) { o->finalization_cb = env->FinalizationCallback; actctx = env->ActivationContext; }
+    }
+    /* sweep413 where.*, sweep423 which.*, environment.*: NULL: the one that is active now; -1 (TpSetCallbackNoActivationContext): none */
+    o->actctx = tt_actctx_hold(actctx);
+    o->actctx_made = o->actctx && !actctx && o->kind != 'P';
+    if (o->race_dll || o->actctx || o->finalization_cb) { o->run_bare = o->run; o->run = run_env; }
+    group_add(o);   /* last: from here on another thread may close it */
 }
 
 /* ---- timers (host thread; queues callbacks) ---- */
@@ -914,11 +1037,12 @@ void *timer_main(void *)
             }
             /* A periodic timer whose last callback still waits for a thread: this period is dropped, as on Windows (sweep214
              * periodic.*; bug: all missed ones were called one after another once a thread was free, also after the stop). */
-            if (!t->period_ms || !st_queued(__atomic_load_n(&t->owner->state, __ATOMIC_ACQUIRE))) {
+            if (!t->period_ms || !__atomic_load_n(&t->owner->due, __ATOMIC_ACQUIRE)) {
+                __atomic_store_n(&t->owner->due, true, __ATOMIC_RELEASE);
                 /* Pin owner before unlocking t_lock (as waiter_fire_locked) so a racing CloseThreadpoolTimer cannot free it. */
                 __atomic_fetch_add(&t->owner->state, ST_Q_ONE, __ATOMIC_ACQ_REL);
                 fire.push_back(t->owner);
-            } else if (__atomic_load_n(&injector_failed, __ATOMIC_RELAXED)) kick = true;   /* it waits for a thread that nobody makes: no submit comes */
+            } else if (__atomic_load_n(&tt_tp_starved, __ATOMIC_RELAXED)) kick = true;   /* it waits for a thread */
             if (t->period_ms) {
                 int64_t period_ns = (int64_t)t->period_ms * 1000000LL;
                 t->due_ns = (t->due_ns > INT64_MAX - period_ns) ? INT64_MAX : t->due_ns + period_ns;
@@ -933,12 +1057,11 @@ void *timer_main(void *)
         }
         if (!fire.empty() || kick) {
             pthread_mutex_unlock(&t_lock);
-            if (kick) injector_kick();
+            if (kick) tt_tp_tick();
             for (item_owner *o : fire) submit(o, nullptr, nullptr, true);
             fire.clear();
             pthread_mutex_lock(&t_lock);
-            continue;
-        }
+        }   /* (now is a little old then: a deadline since passed ends the wait below at once) */
         int64_t next = (timers && !timers->empty()) ? (*timers)[0]->due_ns : INT64_MAX;
         /* on CLOCK_MONOTONIC, as the deadlines (bug, audit2 9.12: a CLOCK_REALTIME wait, so setting the clock back
          * by an hour stopped every threadpool and timer-queue timer for that hour). INT64_MAX: none due ever (a
@@ -953,17 +1076,24 @@ void *timer_main(void *)
     }
     return nullptr;
 }
-/* -> disarmed: the period it had. was_set: whether it was set before, from the same step (SHE-2: two cancels both got TRUE) */
-DWORD timer_arm(timer_entry *t, int64_t due_ns, DWORD period, bool armed, int64_t due_ft = 0, bool *was_set = nullptr)
+/* set (SetThreadpoolTimer, a cancelling wait): cancels what was set before, an expiry too whose callback has not begun. -> whether there was
+ * something to cancel (sweep404 cancel.*, race.*, fired.*): TRUE to one of several callers, and never followed by that callback (SHE-2); a
+ * one-shot timer has nothing from the start of its callback on (SHE-3), a periodic one always. Null: the callback on its way still comes */
+void timer_arm(timer_entry *t, int64_t due_ns, DWORD period, bool armed, int64_t due_ft = 0, bool *set = nullptr)
 {
+    int queued = 0;
     pthread_mutex_lock(&t_lock);
-    if (was_set) *was_set = t->is_set;
+    if (set) {
+        const bool due = __atomic_load_n(&t->owner->due, __ATOMIC_ACQUIRE) && __atomic_exchange_n(&t->owner->due, false, __ATOMIC_ACQ_REL);
+        if (due) queued = jobs_remove(t->owner);   /* under t_lock: no later expiry's job is among them */
+        *set = t->is_set && (t->armed || due);
+    }
     if (!armed || t->dead) {
-        DWORD had = t->period_ms;
         t->armed = false; t->is_set = false; t->due_ft = 0;
         if (timers && t->heap_idx >= 0) theap_remove(*timers, t);
         pthread_mutex_unlock(&t_lock);
-        return had;
+        if (queued) jobs_dropped(t->owner, queued);
+        return;
     }
     if (!timers) timers = new std::vector<timer_entry *>();
     int64_t old_root = timers->empty() ? INT64_MAX : (*timers)[0]->due_ns;
@@ -976,7 +1106,7 @@ DWORD timer_arm(timer_entry *t, int64_t due_ns, DWORD period, bool armed, int64_
     bool wake = (*timers)[0]->due_ns < old_root;
     pthread_mutex_unlock(&t_lock);
     if (wake) pthread_cond_signal(&t_cond);
-    return 0;
+    if (queued) jobs_dropped(t->owner, queued);
 }
 /* false: no thread can be made (bug: it was taken for started, and no pool timer of the process fired from then on) */
 bool timer_thread_start(void)
@@ -1053,7 +1183,8 @@ struct wait_state { item_owner owner; HANDLE handle = nullptr; int64_t deadline 
 /* what a satisfied wait took from its object, to give back when nobody gets the callback */
 enum give_back : uint8_t { GB_NONE, GB_EVENT, GB_SEMAPHORE, GB_MUTEX, GB_TIMER };
 constexpr int WAITER_MAX = 63;   /* MAXIMUM_WAIT_OBJECTS - the wake event */
-struct waiter { HANDLE wake = nullptr; int n = 0; bool registered = false; wait_state *ents[WAITER_MAX]; std::vector<HANDLE> stale;
+struct waiter { HANDLE wake = nullptr; int n = 0; bool registered = false, started = false;   /* started (wq_lock): its thread is there or being made */
+                wait_state *ents[WAITER_MAX]; std::vector<HANDLE> stale;
                 /* its wait now (wq_lock): from the snapshot of ents (arm ids up to snap) until what it took is given out or back */
                 bool waiting = false; uint64_t round = 0, snap = 0; int fences = 0; tt_thread *thread = nullptr; };
 pthread_mutex_t wq_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1065,6 +1196,13 @@ uint64_t wait_seq;                /* wq_lock: arm ids (a fired snapshot entry is
 typedef BOOL (WINAPI *DupHandle_fn)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD);
 typedef DWORD (WINAPI *WaitOne_fn)(HANDLE, DWORD);
 
+/* a waiter with waits, or with handles of waits given up meanwhile, whose thread could not be made: marked started, for waiter_start */
+waiter *waiter_unstarted(void)
+{
+    tt::ScopedLock l(wq_lock);
+    if (waiters) for (waiter *t : *waiters) if (!t->started && (t->n || !t->stale.empty())) { t->started = true; return t; }
+    return nullptr;
+}
 /* off its waiter's list (wq_lock held). -> the waiter, when its wait may still take a signal of the object: for waiter_fence_locked */
 waiter *waiter_remove_locked(wait_state *w)
 {
@@ -1265,6 +1403,17 @@ DWORD WINAPI waiter_main(void *arg)
         pthread_mutex_lock(&wq_lock);
     }
 }
+/* makes the thread of t, marked started before (no lock held) */
+void waiter_start(waiter *t)
+{
+    typedef DWORD (WINAPI *start_fn)(void *);
+    start_fn entry = (start_fn)tt_ntdll_tpp_waiter_thread();
+    DWORD err;
+    HANDLE th = tt_thread_create_internal(0, entry ? entry : waiter_main, t, 0, nullptr, &err);   /* (as start_workers) */
+    if (th) { tt_handle_close(th); return; }
+    tt::ScopedLock l(wq_lock);
+    t->started = false;
+}
 /* arm: arms w (h: the duplicate it now owns, or null: only the deadline fires) unless it is closed; otherwise
  * disarms it. Returns whether it was armed. */
 bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = INT64_MAX, uint8_t kind = GB_NONE, int64_t due_ft = 0)
@@ -1302,25 +1451,16 @@ bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = IN
                 pthread_mutex_unlock(&wq_lock);
                 waiter *nt = new (std::nothrow) waiter();
                 HANDLE wake = nt ? ce(nullptr, FALSE, FALSE, nullptr) : nullptr;
-                HANDLE th = nullptr;
-                if (wake) {
-                    nt->wake = wake;
-                    typedef DWORD (WINAPI *start_fn)(void *);
-                    start_fn entry = (start_fn)tt_ntdll_tpp_waiter_thread();
-                    DWORD err;
-                    th = tt_thread_create_internal(0, entry ? entry : waiter_main, nt, 0, nullptr, &err);   /* (as start_workers) */
-                }
-                if (th) tt_handle_close(th);
+                if (wake) { nt->wake = wake; nt->started = true; waiter_start(nt); }   /* (no thread now: its waits stay armed, the injector tries again) */
                 pthread_mutex_lock(&wq_lock);
                 waiter_spawning = false;
                 tt_nosuspend_leave();
-                if (!th) {
+                if (!wake) {
                     pthread_cond_broadcast(&wq_spawn_cv);
                     w->arming.leave(tt_current()->tid);
                     was = w->wt != nullptr;
                     waiter_remove_locked(w);
                     pthread_mutex_unlock(&wq_lock);
-                    if (wake) ch(wake);
                     delete nt; if (h) ch(h);
                     return was;
                 }
@@ -1346,8 +1486,10 @@ bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = IN
     w->handle = h; w->deadline = deadline; w->due_ft = due_ft; w->kind = kind; w->id = ++wait_seq; w->wt = t;
     t->ents[t->n++] = w;
     se(t->wake);
+    const bool kick = !t->started;
     waiter_fence_locked(fence);
     pthread_mutex_unlock(&wq_lock);
+    if (__builtin_expect(kick, 0)) injector_kick();
     return was;
 }
 /* Close*, UnregisterWait*: disarm for good */
@@ -1362,6 +1504,26 @@ void wait_shutdown(wait_state *w)
 }
 
 } // namespace
+
+/* a look at the pools in place of the injector's, at its pace (the clocks' updater and the timer thread) */
+void tt_tp_tick(void)
+{
+    alignas(8) static int64_t last;   /* atomic */
+    int64_t now = pool_now_ns();
+    if (now - __atomic_load_n(&last, __ATOMIC_RELAXED) < INJECT_NS / 2) return;
+    __atomic_store_n(&last, now, __ATOMIC_RELAXED);
+    /* a thread takes over the name of the one that starts it: the program's meanwhile, as the others have (PLU-4: tt-kuser) */
+    char own[16], name[16] = {};
+    prctl(PR_GET_NAME, own, 0, 0, 0);
+    int fd = open("/proc/self/comm", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) { ssize_t k = tt_read_some_fd(fd, name, sizeof name - 1); close(fd); if (k > 0 && name[k - 1] == '\n') name[k - 1] = 0; }
+    if (name[0]) prctl(PR_SET_NAME, name, 0, 0, 0);
+    {
+        tt::ScopedLock l(pools_lock);
+        if (!inject_round()) { tp_test_hold(100); __atomic_store_n(&tt_tp_starved, false, __ATOMIC_RELEASE); }
+    }
+    prctl(PR_SET_NAME, own, 0, 0, 0);
+}
 
 WINAPI DWORD tt_tp_worker_main(void *arg) { return worker_main(arg); }
 WINAPI DWORD tt_tp_waiter_main(void *arg) { return waiter_main(arg); }
@@ -1399,6 +1561,7 @@ static void run_work(item_owner *o, instance *in, void *) { ((TP_WORK_CALLBACK)o
 static void destroy_common(item_owner *o)
 {
     group_remove(o);
+    if (o->actctx) { tt_actctx_unhold(o->actctx); o->actctx = nullptr; }
     if (o->free_legacy) o->free_legacy(o->legacy);
     if (o->done_event) { static Handle_fn se = k32<Handle_fn>("SetEvent"); se(o->done_event); }
 }
@@ -1406,12 +1569,14 @@ static void free_work(item_owner *o) { delete o; }
 static void destroy_work(item_owner *o) { tp_unreg(o, TP_KIND_WORK); destroy_common(o); owner_unref(o); }
 
 /* ntdll's thread pool raises for a misused argument instead of failing (no lock and no reference held: it unwinds) */
-static __attribute__((noinline)) void raise_status(NTSTATUS st)
+namespace {
+__attribute__((noinline)) void raise_status(NTSTATUS st)
 {
     typedef void (WINAPI *raise_st_t)(NTSTATUS);
     static void *slot_;
     if (auto fn = (raise_st_t)tt_cached_builtin(&slot_, "ntdll", "RtlRaiseStatus")) fn(st);
 }
+} // namespace
 static void raise_invalid_parameter() { raise_status((NTSTATUS)0xC000000D /* STATUS_INVALID_PARAMETER */); }
 static WINAPI item_owner *tt_CreateThreadpoolWork(TP_WORK_CALLBACK cb, void *ctx, const callback_env *env)
 {
@@ -1432,7 +1597,8 @@ static WINAPI __attribute__((noinline)) void submit_work_slow_ms(item_owner *w)
 {
     item_owner *o = tp_pin_owner(w, TP_KIND_WORK);
     if (!o) return;
-    submit(o, nullptr);
+    HMODULE held = __builtin_expect(o->race_dll != nullptr, 0) ? race_take(o->race_dll) : nullptr;
+    if (held != RACE_GONE) submit(o, held);   /* (its DLL is gone: never called) */
     owner_unref(o);
 }
 static WINAPI __attribute__((no_stack_protector)) void tt_SubmitThreadpoolWork(item_owner *w)
@@ -1461,27 +1627,41 @@ static WINAPI void tt_CloseThreadpoolWork(item_owner *w)
 /* TrySubmitThreadpoolCallback and QueueUserWorkItem share one owner each; the callback travels with
  * the job. Set up before main (bug: a lazy init stored the "initialised" flag before the run pointer,
  * so a second thread's first call could queue a job whose worker called a null pointer) */
-struct simple_pair { void *fn; void *ctx; ULONG flags; };
+struct simple_pair { void *fn; void *ctx; ULONG flags; void *actctx; };   /* flags, actctx (held): only QueueUserWorkItem */
 #define WT_EXECUTELONGFUNCTION 0x10
 static WINAPI BOOL tt_CallbackMayRunLong(instance *in);
 typedef DWORD (WINAPI *LPTHREAD_START)(void *);
+static __thread void *tp_shared_fn;   /* the function of the simple callback or work item that runs (tp_current is the owner all of them share) */
 static void run_simple(item_owner *, instance *in, void *arg)
 {
-    simple_pair *q = (simple_pair *)arg; TP_SIMPLE_CALLBACK f = (TP_SIMPLE_CALLBACK)q->fn; void *c = q->ctx; free(q); f(in, c);
+    simple_pair *q = (simple_pair *)arg; TP_SIMPLE_CALLBACK f = (TP_SIMPLE_CALLBACK)q->fn; void *c = q->ctx; free(q); tp_shared_fn = (void *)f; f(in, c);
 }
 static void run_legacy(item_owner *, instance *in, void *arg)
 {
-    simple_pair *q = (simple_pair *)arg; LPTHREAD_START f = (LPTHREAD_START)q->fn; void *c = q->ctx; ULONG fl = q->flags; free(q);
+    simple_pair *q = (simple_pair *)arg; LPTHREAD_START f = (LPTHREAD_START)q->fn; void *c = q->ctx, *actctx = q->actctx; ULONG fl = q->flags; free(q);
+    tp_shared_fn = (void *)f;
+    if (__builtin_expect(actctx != nullptr, 0)) { tt_actctx_enter(actctx); tt_actctx_unhold(actctx); }   /* (left_behind leaves it) */
     if (fl & WT_EXECUTELONGFUNCTION) tt_CallbackMayRunLong(in);   /* may block: callbacks queued behind it get workers */
     tt_call_entry(f, c, TT_ENTRY_WORKITEM);
 }
 static item_owner make_simple_owner(void (*run)(item_owner *, instance *, void *)) { item_owner o; o.kind = 'S'; o.run = run; return o; }
 static item_owner simple_owner = make_simple_owner(run_simple), legacy_owner = make_simple_owner(run_legacy);
+/* this thread runs a callback of one of our own DLLs (rtworkq's queues, rtutils, cfgmgr32, comsvcs ...): what it calls of the program is no
+ * callback of a pool object of the program. (A registered wait or timer queue timer has our function in cb, but is the program's) */
+bool tt_tp_runs_own_callback(void)
+{
+    item_owner *o = tp_current;
+    if (!o || o->free_legacy) return false;
+    return tt_code_is_titania(o == &simple_owner || o == &legacy_owner ? tp_shared_fn : o->cb);
+}
 /* Every kind loses the token. The rest only for the kinds that were recorded: work, timer, simple callbacks and work items;
  * nothing else happens in the wait thread. Waits, I/O and timer queues were not. o null: the callback let go of its object. */
 namespace {
 void left_behind(item_owner *o, tt_thread *t)
 {
+    /* what a callback left active stays for the next one, not after QueueUserWorkItem (sweep413 where.left_active_by_a_callback.*,
+     * sweep423 left.*.made_while_none; made with a context: run_env) */
+    if (tt_actctx_used && o == &legacy_owner) tt_actctx_leave(0);
     bool ours = o && !tp_in_waiter && (o == &simple_owner || ((o->kind == 'W' || o->kind == 'T' || o->kind == 'P') && !o->free_legacy));
     if (t->imp_token) {
         tt_token_thread_exit(t);
@@ -1507,7 +1687,8 @@ static void destroy_simple_owned(item_owner *o) { destroy_common(o); owner_unref
 
 static WINAPI BOOL tt_TrySubmitThreadpoolCallback(TP_SIMPLE_CALLBACK cb, void *ctx, const callback_env *env)
 {
-    if (!cb || !tt_mem_readable((const void *)cb, 1) || !env_valid_priority(env)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    uint8_t code;
+    if (!cb || !tt_peek_u8((const void *)cb, &code) || !env_valid_priority(env)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     static constexpr size_t ENV_V1_CORE = offsetof(callback_env, ActivationContext);
     static constexpr size_t ENV_V1_FIN  = offsetof(callback_env, FinalizationCallback) + sizeof(void *);
     bool need_owned = false;
@@ -1515,9 +1696,9 @@ static WINAPI BOOL tt_TrySubmitThreadpoolCallback(TP_SIMPLE_CALLBACK cb, void *c
     if (env && tt_mem_readable(env, ENV_V1_CORE)) {
         if (env->Pool && tp_valid(env->Pool, TP_KIND_POOL)) pool = env->Pool;
         if ((env->CleanupGroup && tp_valid(env->CleanupGroup, TP_KIND_GROUP)) || env->RaceDll) need_owned = true;
-        if (!need_owned && tt_mem_readable(env, ENV_V1_FIN) && env->FinalizationCallback) need_owned = true;
+        if (!need_owned && tt_mem_readable(env, ENV_V1_FIN) && (env->FinalizationCallback || env->ActivationContext)) need_owned = true;
     }
-    if (need_owned) {
+    if (need_owned || (__builtin_expect(tt_actctx_used, 0) && tt_actctx_active())) {
         item_owner *o = new (std::nothrow) item_owner();
         if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         o->kind = 'P'; o->auto_close = true; o->cb = (void *)cb; o->ctx = ctx;
@@ -1529,7 +1710,7 @@ static WINAPI BOOL tt_TrySubmitThreadpoolCallback(TP_SIMPLE_CALLBACK cb, void *c
     }
     simple_pair *p = (simple_pair *)malloc(sizeof *p);
     if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    *p = { (void *)cb, ctx, 0 };
+    p->fn = (void *)cb; p->ctx = ctx;
     submit(&simple_owner, p, pool);
     return TRUE;
 }
@@ -1537,21 +1718,22 @@ static WINAPI BOOL tt_TrySubmitThreadpoolCallback(TP_SIMPLE_CALLBACK cb, void *c
 /* legacy QueueUserWorkItem: DWORD WINAPI fn(void *) */
 static WINAPI BOOL tt_QueueUserWorkItem(LPTHREAD_START fn, void *ctx, ULONG flags)
 {
-    if (!fn || !tt_mem_readable((const void *)fn, 1)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    uint8_t code;
+    if (!fn || !tt_peek_u8((const void *)fn, &code)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     simple_pair *p = (simple_pair *)malloc(sizeof *p);
     if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    *p = { (void *)fn, ctx, flags };
+    *p = { (void *)fn, ctx, flags, __builtin_expect(tt_actctx_used, 0) ? tt_actctx_hold(nullptr) : nullptr };
     submit(&legacy_owner, p);
     return TRUE;
 }
 
 /* ------------------------------------------------------------------ callback instance actions */
 
-static WINAPI void tt_SetEventWhenCallbackReturns(instance *in, HANDLE e) { if (in) in->set_event = e; }
-static WINAPI void tt_ReleaseSemaphoreWhenCallbackReturns(instance *in, HANDLE s, DWORD n) { if (in) { in->release_sem = s; in->sem_count = (LONG)n; } }
-static WINAPI void tt_ReleaseMutexWhenCallbackReturns(instance *in, HANDLE m) { if (in) in->release_mutex = m; }
-static WINAPI void tt_LeaveCriticalSectionWhenCallbackReturns(instance *in, void *cs) { if (in) in->leave_cs = cs; }
-static WINAPI void tt_FreeLibraryWhenCallbackReturns(instance *in, HMODULE m) { if (in) in->free_lib = m; }
+static WINAPI void tt_SetEventWhenCallbackReturns(instance *in, HANDLE e) { if (in) { in->set_event = e; in->at_end = true; } }
+static WINAPI void tt_ReleaseSemaphoreWhenCallbackReturns(instance *in, HANDLE s, DWORD n) { if (in) { in->release_sem = s; in->sem_count = (LONG)n; in->at_end = true; } }
+static WINAPI void tt_ReleaseMutexWhenCallbackReturns(instance *in, HANDLE m) { if (in) { in->release_mutex = m; in->at_end = true; } }
+static WINAPI void tt_LeaveCriticalSectionWhenCallbackReturns(instance *in, void *cs) { if (in) { in->leave_cs = cs; in->at_end = true; } }
+static WINAPI void tt_FreeLibraryWhenCallbackReturns(instance *in, HMODULE m) { if (in) { in->free_lib = m; in->at_end = true; } }
 /* TRUE when the pool can run its other callbacks meanwhile: a worker is idle or another can start (one starts now
  * when callbacks are queued); FALSE at the maximum, as on Windows */
 static WINAPI BOOL tt_CallbackMayRunLong(instance *in)
@@ -1601,7 +1783,11 @@ static WINAPI void tt_DisassociateCurrentThreadFromCallback(instance *in)
 
 struct tp_timer { item_owner owner; timer_entry entry; };
 typedef void (WINAPI *TP_TIMER_CALLBACK)(instance *, void *, tp_timer *);
-static void run_timer(item_owner *o, instance *in, void *) { ((TP_TIMER_CALLBACK)o->cb)(in, o->ctx, (tp_timer *)o); }
+static void run_timer(item_owner *o, instance *in, void *)
+{
+    if (!__atomic_exchange_n(&o->due, false, __ATOMIC_ACQ_REL)) { in->finalization_cb = nullptr; return; }   /* cancelled on the way here */
+    ((TP_TIMER_CALLBACK)o->cb)(in, o->ctx, (tp_timer *)o);
+}
 static void free_timer(item_owner *o)
 {
     delete (tp_timer *)((uint8_t *)o - offsetof(tp_timer, owner));
@@ -1632,10 +1818,9 @@ static WINAPI BOOL tt_SetThreadpoolTimerEx(tp_timer *t, const int64_t *due, DWOR
     item_owner *o = tp_pin_owner(t, TP_KIND_TIMER);
     if (!o) return FALSE;
     bool was;
-    if (!due) {   /* NULL cancels; the callback a periodic one has queued goes, too */
-        if (timer_arm(&t->entry, 0, 0, false, 0, &was) && st_queued(__atomic_load_n(&o->state, __ATOMIC_ACQUIRE))) cancel_queued(o);
-    }
-    else if (tt_mem_readable(due, sizeof(int64_t))) { int64_t ft; int64_t ns = due_from_filetime(due, &ft); timer_arm(&t->entry, ns, period, true, ft, &was); }
+    int64_t at;
+    if (!due) timer_arm(&t->entry, 0, 0, false, 0, &was);   /* cancels */
+    else if (tt_peek_i64(due, &at)) { int64_t ft; int64_t ns = due_from_filetime(&at, &ft); timer_arm(&t->entry, ns, period, true, ft, &was); }
     else was = tt_IsThreadpoolTimerSet(t);
     owner_unref(o);
     return was;
@@ -1655,8 +1840,9 @@ static WINAPI void tt_WaitForThreadpoolTimerCallbacks(tp_timer *t, BOOL cancel)
     if (!t) return;
     item_owner *o = tp_pin_owner(t, TP_KIND_TIMER);
     if (!o) return;
-    if (cancel) timer_arm(&t->entry, 0, 0, false);
-    wait_idle(o, cancel);
+    bool was;
+    if (cancel) timer_arm(&t->entry, 0, 0, false, 0, &was);
+    wait_idle(o, false);
     owner_unref(o);
 }
 /* stops the timer; frees it now or after its outstanding callbacks (asynchronous, as on Windows) */
@@ -2103,9 +2289,11 @@ static WINAPI void tt_CloseThreadpool(tp_pool *p)
     pthread_mutex_lock(&p->lock);
     if (p->closed) { pthread_mutex_unlock(&p->lock); return; }
     p->closed = true;
+    for (const job &j : p->jobs) if (j.owner == &simple_owner) { p->kept = true; break; }
+    const bool kept = p->kept;
     wake_all_idle_locked(p);
     pthread_mutex_unlock(&p->lock);
-    pool_unref(p);
+    if (!kept) pool_unref(p);
 }
 /* as Windows: a maximum of 0 is 1; the minimum follows a lower maximum (busy workers above it leave when done) */
 static WINAPI void tt_SetThreadpoolThreadMaximum(tp_pool *p, DWORD n)

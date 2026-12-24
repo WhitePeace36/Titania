@@ -716,9 +716,10 @@ static WINAPI NTSTATUS tt_NtGetNextProcess(HANDLE process, DWORD access, ULONG a
     return ST_NO_MORE_ENTRIES;
 }
 BOOL tt_thread_terminate(HANDLE h, DWORD code);   /* process_thread.cpp: TerminateThread without its check for threads of a pool */
+extern "C" WINAPI void __attribute__((noreturn)) tt_thread_exit_thunk(DWORD code);   /* process.cpp */
 static WINAPI NTSTATUS tt_NtTerminateThread(HANDLE h, LONG code)
 {
-    if (!h || h == (HANDLE)(LONG_PTR)-2) { API(et, "kernel32", ExitThread, void (WINAPI *ExitThread_t)(DWORD)); et((DWORD)code); }
+    if (!h || h == (HANDLE)(LONG_PTR)-2) tt_thread_exit_thunk((DWORD)code);   /* (not ExitThread: that raises in a thread of a pool, not recorded for this one) */
     tt::Ref r;
     if (NTSTATUS st = thread_ref(h, r)) return st;
     KeepLastError keep;

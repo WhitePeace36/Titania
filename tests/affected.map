@@ -11095,3 +11095,12 @@ src/util/run_dir.h             ^test_env_rundir_1440 (left|nodir)\b
 src/spawn.cpp                  ^test_env_rundir_1440 nopidfd\b
 tests/test_env_rundir_1440.c   ^test_env_rundir_1440\b
 tests/env_rundir_1440.sh       ^test_env_rundir_1440\b
+# test_pool_dll_1440: activation context and DLL of a pool callback, ExitThread in a thread of the pool
+src/threadpool.cpp             ^test_pool_dll_1440\b
+src/actctx.cpp                 ^test_pool_dll_1440 context\b
+src/loader_api.cpp             ^test_pool_dll_1440 (library|detach)\b
+src/process_suspend.cpp        ^test_pool_dll_1440 ends\b
+tests/test_pool_dll_1440.c     ^test_pool_dll_1440\b
+src/threadpool.cpp             ^test_pool_timers_1440\b
+src/kuser.cpp                  ^test_pool_timers_1440 (work|wait|next)\b
+tests/test_pool_timers_1440.c  ^test_pool_timers_1440\b

@@ -131,6 +131,7 @@ static void act_publish(void)
 }
 static void ctx_release(actctx *c);
 static ULONG_PTR next_cookie = 0x1000;
+__thread bool tt_actctx_used;   /* false: no context is active on this thread (threadpool.cpp asks at a submit and after a callback) */
 /* pushes c (the frame takes its reference) on the running stack; its cookie, 0 when there is no room (c released) */
 static ULONG_PTR act_push(actctx *c)
 {
@@ -163,6 +164,7 @@ static ULONG_PTR act_push(actctx *c)
     f = { c, k, { s.depth ? s.stack[s.depth - 1].shown : nullptr, c, 8 /* heap allocated: not a caller's frame */ }, nullptr };
     f.shown = &f.rtl;
     s.depth++;
+    tt_actctx_used = true;
     act_publish();
     return k;
 }
@@ -179,10 +181,12 @@ static std::unordered_map<uint64_t, actctx *> &inherit_map()
     static auto *m = new std::unordered_map<uint64_t, actctx *>;
     return *m;
 }
-void tt_actctx_thread_prepare(uint64_t serial)
+extern bool tt_tp_owns_thread(const tt_thread *t);   /* threadpool.cpp */
+void tt_actctx_thread_prepare(const tt_thread *t)
 {
     actctx *c = act_depth ? act_stack[act_depth - 1].ctx : nullptr;
-    if (!c) return;
+    if (!c || tt_tp_owns_thread(t)) return;   /* (a thread of a pool serves everybody, not the one that caused its start) */
+    const uint64_t serial = t->serial;
     __atomic_add_fetch(&c->refs, 1, __ATOMIC_ACQ_REL);
     actctx *old = nullptr;
     pthread_mutex_lock(&inherit_lock);
@@ -299,6 +303,7 @@ void *tt_actctx_fiber_switch(void *to)   /* returns what is left */
     act_state *from = &act();
     act_cur = (act_state *)to;
     TEB_ACT_STACK = act_cur ? &act_cur->teb : &act_own.teb;   /* up to date: every push and pop publishes */
+    if (act_depth) tt_actctx_used = true;   /* (the fiber may come from another thread) */
     return from;
 }
 void tt_actctx_fiber_free(void *state)
@@ -345,6 +350,30 @@ static void ctx_release(actctx *c)
         if (last) live().erase(c);
     }
     if (last) { tt::kill_magic(c->magic); free(c->source); free(c->asm_dir); free(c->manifest); delete c->sxs; free(c); }
+}
+/* threadpool.cpp: the context of a callback environment (h NULL: the one that is active), held by its object (NULL: there is none), and
+ * active around a callback */
+void *tt_actctx_active(void) { return act_depth ? act_stack[act_depth - 1].ctx : nullptr; }
+void *tt_actctx_hold(void *h)
+{
+    if (h) return ctx_ref((HANDLE)h);
+    actctx *c = (actctx *)tt_actctx_active();
+    if (c) __atomic_add_fetch(&c->refs, 1, __ATOMIC_ACQ_REL);
+    return c;
+}
+void tt_actctx_unhold(void *c) { ctx_release((actctx *)c); }
+int tt_actctx_enter(void *c)   /* -> for tt_actctx_leave */
+{
+    const int depth = act_depth;
+    __atomic_add_fetch(&((actctx *)c)->refs, 1, __ATOMIC_ACQ_REL);
+    act_push((actctx *)c);
+    return depth;
+}
+void tt_actctx_leave(int depth)   /* and what was activated since (0: all) */
+{
+    while (act_depth > depth) ctx_release(act_stack[--act_depth].ctx);
+    act_publish();
+    if (!act_depth) tt_actctx_used = false;
 }
 /* ReleaseActCtx on a handle: the lookup and the release are one step too */
 static void ctx_release_handle(HANDLE h)
