@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#include "k32_names.h"
 
 static int g_fail = 0;
 #define CHECK(cond, ...) do { \
@@ -361,9 +362,9 @@ static void test_k32_wer_lru(void)
     typedef void (WINAPI *PFN_WerCln)(void);
     typedef HRESULT (WINAPI *PFN_WerNtf)(HMODULE, LPCWSTR, HANDLE, DWORD, void *);
     typedef HRESULT (WINAPI *PFN_WerLkp)(void *, void *);
-    PFN_WerCln pCln = (PFN_WerCln)(void *)GetProcAddress(k32, "WerpCleanupMessageMapping");
-    PFN_WerNtf pNtf = (PFN_WerNtf)(void *)GetProcAddress(k32, "WerpNotifyLoadStringResourceEx");
-    PFN_WerLkp pLkp = (PFN_WerLkp)(void *)GetProcAddress(k32, "WerpStringLookup");
+    PFN_WerCln pCln = (PFN_WerCln)(void *)k32_fn("WerpCleanupMessageMapping");
+    PFN_WerNtf pNtf = (PFN_WerNtf)(void *)k32_fn("WerpNotifyLoadStringResourceEx");
+    PFN_WerLkp pLkp = (PFN_WerLkp)(void *)k32_fn("WerpStringLookup");
     CHECK(pCln && pNtf && pLkp, "Werp* exports");
     if (!pCln || !pNtf || !pLkp) return;
 

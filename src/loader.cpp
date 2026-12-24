@@ -8455,12 +8455,21 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
  * GetProcAddress(kernel32, ...) must fail for them: programs probe kernel32 to choose a code path
  * (VLC's DllMain only initialises its fallback when kernel32!WaitOnAddress is missing). Imports keep
  * resolving: mingw's import libraries bind some of these to kernel32. */
-static const char *const kernelbase_only[] = {
+static constexpr const char *kernelbase_only[] = {
 #include "kernelbase_only.inc"
 };
+/* where the names begin that start with a letter: every start of a program asks for some 16000 names */
+static constexpr auto kernelbase_only_at = [] {
+    struct { uint16_t at[129]; } r = {};
+    for (size_t c = 0, i = 0; c <= 128; r.at[c++] = (uint16_t)i)
+        while (i < sizeof kernelbase_only / sizeof *kernelbase_only && (size_t)kernelbase_only[i][0] < c) i++;
+    return r;
+}();
 static bool is_kernelbase_only(const char *name)
 {
-    size_t lo = 0, hi = sizeof kernelbase_only / sizeof *kernelbase_only;
+    const unsigned char first = (unsigned char)*name;
+    if (first > 127) return false;
+    size_t lo = kernelbase_only_at.at[first], hi = kernelbase_only_at.at[first + 1];
     while (lo < hi) {
         size_t mid = (lo + hi) / 2;
         int c = strcmp(name, kernelbase_only[mid]);
@@ -8482,12 +8491,11 @@ static bool is_ntdll_only(const char *name)
     bool hit = false;
     for (const char *p : prefixes) { size_t n; if (*name == *p && !strncmp(name, p, n = strlen(p)) && name[n] >= 'A' && name[n] <= 'Z') { hit = true; break; } }
     if (!hit) return false;
-    static const char *const kernel32_rtl[] = { "NtVdm64CreateProcessInternalW", "RtlAddFunctionTable", "RtlCaptureContext", "RtlCaptureStackBackTrace", "RtlCompareMemory",
-        "RtlCopyMemory", "RtlDeleteFunctionTable", "RtlFillMemory", "RtlInstallFunctionTableCallback", "RtlIsEcCode", "RtlLookupFunctionEntry",
-        "RtlMoveMemory", "RtlPcToFileHeader", "RtlRaiseException", "RtlRestoreContext", "RtlUnwind", "RtlUnwindEx", "RtlVirtualUnwind",
-        "RtlZeroMemory",
+    static const char *const kernel32_rtl[] = { "NtVdm64CreateProcessInternalW", "RtlAddFunctionTable", "RtlCaptureContext", "RtlCaptureStackBackTrace",
+        "RtlDeleteFunctionTable", "RtlFillMemory", "RtlInstallFunctionTableCallback", "RtlLookupFunctionEntry",
+        "RtlMoveMemory", "RtlPcToFileHeader", "RtlUnwind", "RtlUnwindEx", "RtlVirtualUnwind", "RtlZeroMemory",
 #ifdef __x86_64__
-        "RtlVirtualUnwind2",
+        "RtlCompareMemory", "RtlCopyMemory", "RtlIsEcCode", "RtlRaiseException", "RtlRestoreContext", "RtlVirtualUnwind2",
 #endif
     };
     for (const char *k : kernel32_rtl) if (tt_str_is(name, k)) return false;

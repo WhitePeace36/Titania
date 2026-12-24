@@ -2791,7 +2791,7 @@ static void test_builtin_addr_resolution(void)
     CHECK(pc2hdr && ldr_find);
     if (!pc2hdr || !ldr_find || !nt || !k32 || !u32 || !xi || !d3dc || !icuuc) return;
 
-    struct { HMODULE mod; const char *sym; } cases[] = {
+    struct { HMODULE mod; const char *sym; HMODULE from; } cases[] = {
         { nt,    "MD5Init" },
         { nt,    "MD5Update" },
         { nt,    "MD5Final" },
@@ -2806,10 +2806,10 @@ static void test_builtin_addr_resolution(void)
         { u32,   "GetSystemMetrics" },
         { xi,    "XInputGetState" },    /* family table TT_EXPORTS("xinput") -> xinput1_4.dll */
         { d3dc,  "D3DReflect" },        /* group-name table TT_EXPORTS("d3dcompiler") -> d3dcompiler_47.dll */
-        { icuuc, "u_austrcpy" },        /* shared pri-2 across icuin/icuuc/icu -> loaded icuuc.dll */
+        { LoadLibraryA("icu.dll"), "u_austrcpy", icuuc },   /* icuuc forwards to icu.dll (recorded on Windows 26100) */
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
-        void *fn = (void *)GetProcAddress(cases[i].mod, cases[i].sym);
+        void *fn = (void *)GetProcAddress(cases[i].from ? cases[i].from : cases[i].mod, cases[i].sym);
         CHECK(fn != NULL);
         if (!fn) continue;
         void *base = (void *)(ULONG_PTR)0x1234;

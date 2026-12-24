@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "k32_names.h"
 #include "abi32.h"
 
 static int g_pass = 0, g_fail = 0;
@@ -86,7 +87,7 @@ static const char *const kAll70Exports[70] = {
 };
 
 static HMODULE g_k32;
-#define RESOLVE(name, ...) __typeof__(__VA_ARGS__) p_##name = (__typeof__(__VA_ARGS__))GetProcAddress(g_k32, #name); CHECK(p_##name != NULL, "resolve " #name)
+#define RESOLVE(name, ...) __typeof__(__VA_ARGS__) p_##name = (__typeof__(__VA_ARGS__))k32_fn(#name); CHECK(p_##name != NULL, "resolve " #name)
 
 static void *bad_ptr(void)
 {
@@ -96,7 +97,7 @@ static void *bad_ptr(void)
 static void test_resolution(void)
 {
     for (int i = 0; i < 70; i++) {
-        FARPROC fn = GetProcAddress(g_k32, kAll70Exports[i]);
+        FARPROC fn = k32_fn(kAll70Exports[i]);
         CHECK(fn != NULL, "kernel32!%s missing", kAll70Exports[i]);
     }
 }
@@ -702,77 +703,77 @@ static void test_i386_abi(void)
     /* stdcall @32: GetDurationFormat(0x0409, 0, NULL, 0ULL, NULL, NULL, 0) -> 8 DWORDs */
     {
         unsigned args[8] = { 0x0409, 0, 0, 0, 0, 0, 0, 0 };
-        FARPROC fn = GetProcAddress(g_k32, "GetDurationFormat");
+        FARPROC fn = k32_fn("GetDurationFormat");
         int d = abi32_esp_drift((const void *)fn, args, 8, 0, &eax);
         CHECK(d == 0, "i386 GetDurationFormat@32 drift=%d", d);
     }
     /* stdcall @20: NotifyUILanguageChange */
     {
         unsigned args[5] = { 0x08, 0, 0, 0, 0 };
-        FARPROC fn = GetProcAddress(g_k32, "NotifyUILanguageChange");
+        FARPROC fn = k32_fn("NotifyUILanguageChange");
         int d = abi32_esp_drift((const void *)fn, args, 5, 0, &eax);
         CHECK(d == 0, "i386 NotifyUILanguageChange@20 drift=%d", d);
     }
     /* cdecl: uaw_wcslen (caller pops 4) */
     {
         unsigned args[1] = { 0 };
-        FARPROC fn = GetProcAddress(g_k32, "uaw_wcslen");
+        FARPROC fn = k32_fn("uaw_wcslen");
         int d = abi32_esp_drift((const void *)fn, args, 1, 4, &eax);
         CHECK(d == 0, "i386 uaw_wcslen cdecl drift=%d", d);
     }
     /* cdecl: uaw_wcschr (caller pops 8) */
     {
         unsigned args[2] = { 0, 'a' };
-        FARPROC fn = GetProcAddress(g_k32, "uaw_wcschr");
+        FARPROC fn = k32_fn("uaw_wcschr");
         int d = abi32_esp_drift((const void *)fn, args, 2, 8, &eax);
         CHECK(d == 0, "i386 uaw_wcschr cdecl drift=%d", d);
     }
     /* stdcall @4: uaw_lstrlenW */
     {
         unsigned args[1] = { 0 };
-        FARPROC fn = GetProcAddress(g_k32, "uaw_lstrlenW");
+        FARPROC fn = k32_fn("uaw_lstrlenW");
         int d = abi32_esp_drift((const void *)fn, args, 1, 0, &eax);
         CHECK(d == 0, "i386 uaw_lstrlenW@4 drift=%d", d);
     }
     /* stdcall @8: uaw_lstrcmpW */
     {
         unsigned args[2] = { 0, 0 };
-        FARPROC fn = GetProcAddress(g_k32, "uaw_lstrcmpW");
+        FARPROC fn = k32_fn("uaw_lstrcmpW");
         int d = abi32_esp_drift((const void *)fn, args, 2, 0, &eax);
         CHECK(d == 0, "i386 uaw_lstrcmpW@8 drift=%d", d);
     }
     /* stdcall @20: HeapUsage */
     {
         unsigned args[5] = { 0, 0, 0, 0, 0 };
-        FARPROC fn = GetProcAddress(g_k32, "HeapUsage");
+        FARPROC fn = k32_fn("HeapUsage");
         int d = abi32_esp_drift((const void *)fn, args, 5, 0, &eax);
         CHECK(d == 0, "i386 HeapUsage@20 drift=%d", d);
     }
     /* stdcall @32: BaseDllReadWriteIniFile */
     {
         unsigned args[8] = { 1, 0, 0, 0, 0, 0, 0, 0 };
-        FARPROC fn = GetProcAddress(g_k32, "BaseDllReadWriteIniFile");
+        FARPROC fn = k32_fn("BaseDllReadWriteIniFile");
         int d = abi32_esp_drift((const void *)fn, args, 8, 0, &eax);
         CHECK(d == 0, "i386 BaseDllReadWriteIniFile@32 drift=%d", d);
     }
     /* stdcall @20: LZCreateFileW */
     {
         unsigned args[5] = { 0, 0, 0, 0, 0 };
-        FARPROC fn = GetProcAddress(g_k32, "LZCreateFileW");
+        FARPROC fn = k32_fn("LZCreateFileW");
         int d = abi32_esp_drift((const void *)fn, args, 5, 0, &eax);
         CHECK(d == 0, "i386 LZCreateFileW@20 drift=%d", d);
     }
     /* stdcall @24: GetCalendarDateFormat */
     {
         unsigned args[6] = { 0x0409, 0, 0, 0, 0, 0 };
-        FARPROC fn = GetProcAddress(g_k32, "GetCalendarDateFormat");
+        FARPROC fn = k32_fn("GetCalendarDateFormat");
         int d = abi32_esp_drift((const void *)fn, args, 6, 0, &eax);
         CHECK(d == 0, "i386 GetCalendarDateFormat@24 drift=%d", d);
     }
     /* stdcall @20: NlsConvertIntegerToString */
     {
         unsigned args[5] = { 0, 10, 0, 0, 0 };
-        FARPROC fn = GetProcAddress(g_k32, "NlsConvertIntegerToString");
+        FARPROC fn = k32_fn("NlsConvertIntegerToString");
         int d = abi32_esp_drift((const void *)fn, args, 5, 0, &eax);
         CHECK(d == 0, "i386 NlsConvertIntegerToString@20 drift=%d", d);
     }

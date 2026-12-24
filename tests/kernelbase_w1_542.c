@@ -6,6 +6,8 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
+#include "raises.h"
+#include "k32_names.h"
 
 static int fails = 0;
 #define CHECK(cond, fmt, ...) do { \
@@ -160,7 +162,7 @@ static void test_resolution_and_hygiene(void)
         void *pkb  = (void *)GetProcAddress(kb,  shared_names[i]);
         void *pk32 = (void *)GetProcAddress(k32, shared_names[i]);
         CHECK(pkb != NULL, "kernelbase!%s missing", shared_names[i]);
-        CHECK(pk32 != NULL, "kernel32!%s missing (shared export)", shared_names[i]);
+        CHECK((pk32 != NULL) == k32_recorded(shared_names[i]), "kernel32!%s is %p (shared export)", shared_names[i], pk32);
     }
 
     /* API-set verification: processthreads-l1-1-4 (all l1-1-2..4 exports), enclave-l1-1-1, memory-l1-1-7 */
@@ -802,8 +804,8 @@ static void test_remote_ptr_and_misc_policies(void)
         CHECK(pDec(hSelf, enc, &dec2) == S_OK && dec2 == orig, "DecodeRemotePointer cross-handle same PID");
         CloseHandle(hSelf);
     }
-    CHECK(pEnc(GetCurrentProcess(), orig, NULL) == E_POINTER, "EncodeRemotePointer NULL out");
-    CHECK(pDec((HANDLE)(uintptr_t)0xDEAD, enc, &dec) == HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE), "DecodeRemotePointer bad handle");
+    CHECK(RAISES_AV(pEnc(GetCurrentProcess(), orig, NULL)), "EncodeRemotePointer NULL out");
+    CHECK(pDec((HANDLE)(uintptr_t)0xDEAD, enc, &dec) == (HRESULT)0xD0000008, "DecodeRemotePointer bad handle");
     CHECK(GetLastError() == 0x13572468u, "RemotePointer preserved LastError");
 
     /* OS info */

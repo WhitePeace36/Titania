@@ -16,6 +16,7 @@
 #include <shellapi.h>
 #include <pdh.h>
 #include <pdhmsg.h>
+#include "k32_names.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -5925,8 +5926,8 @@ static void test_time_zone_host_key(void)
 static DWORD WINAPI rec_cb(PVOID p) { (void)p; return 0; }
 static void test_core_299(void)
 {
-    BOOL (WINAPI *pMap)(void *, ULONG, ULONG *) = K32("GetNumaProcessorMap");
-    BOOL (WINAPI *pMem)(void *, ULONG, ULONG *) = K32("GetNumaAvailableMemory");
+    BOOL (WINAPI *pMap)(void *, ULONG, ULONG *) = (void *)k32_fn("GetNumaProcessorMap");
+    BOOL (WINAPI *pMem)(void *, ULONG, ULONG *) = (void *)k32_fn("GetNumaAvailableMemory");
     DWORD (WINAPI *pOffer)(void *, SIZE_T, int) = K32("OfferVirtualMemory");
     DWORD (WINAPI *pReclaim)(const void *, SIZE_T) = K32("ReclaimVirtualMemory");
     DWORD (WINAPI *pDiscard)(void *, SIZE_T) = K32("DiscardVirtualMemory");

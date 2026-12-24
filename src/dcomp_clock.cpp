@@ -1,0 +1,137 @@
+/*
+ * dcomp.dll's compositor clock (Windows 11): waiting for it, and what a frame of the compositor was. The prototypes and
+ * structures are those of Microsoft's dcomp.h and dcomptypes.h. The wait follows the clock of DwmFlush (the monitor of the
+ * focus window). Frame numbers and times are the vblanks of the first monitor: one count that only grows, whatever window
+ * has the focus. As DwmGetCompositionTimingInfo says it, one frame is composed for every vblank. Times are QPC values.
+ */
+#include "titania.h"
+#include "com.h"
+#include "display.h"
+#include "module_lookup.h"
+#include "user.h"
+#include <algorithm>
+#include <string.h>
+
+namespace {
+struct alignas(8) FrameStats { UINT64 start, target, period; };
+struct TargetId { DWORD display_low; LONG display_high; DWORD render_low; LONG render_high; UINT source, target, unique; };
+struct alignas(8) Stats { UINT presents, refreshes, virtual_refreshes, pad; UINT64 time; };
+struct alignas(8) TargetStats { UINT outstanding, pad; UINT64 present_time, vblank_duration; Stats presented, completed; };
+static_assert(sizeof(FrameStats) == 24 && sizeof(TargetId) == 28 && sizeof(Stats) == 24 && sizeof(TargetStats) == 72, "dcomptypes.h");
+
+/* the frame that began at the first monitor's last vblank before now, on the monotonic clock */
+struct Frame { uint64_t id; int64_t start, period; };
+Frame frame_now(int64_t now)
+{
+    tt_vblank_info v;
+    tt_vblank_query(0, now, &v);
+    return { v.count, v.last_ns, v.period_ns };
+}
+/* frame id; false: not begun yet, or older than the clock */
+bool frame_of(uint64_t id, int64_t now, Frame &f)
+{
+    f = frame_now(now);
+    if (!id || id > f.id || f.id - id > (uint64_t)(f.start / f.period)) return false;
+    f.start -= (int64_t)(f.id - id) * f.period;
+    f.id = id;
+    return true;
+}
+TargetId target_of(int mon)
+{
+    tt_display_adapter a;
+    tt_display_adapter_info(&a);
+    DWORD low = a.luid_low ? a.luid_low : 0x54540001u;   /* (as QueryDisplayConfig) */
+    return { low, a.luid_high, low, a.luid_high, (UINT)mon, (UINT)mon, (UINT)mon + 1 };
+}
+template <class T> bool out_ok(T *p, size_t n = 1) { return p && tt_mem_writable(p, n * sizeof *p); }
+}
+
+/* the next tick (count), one of the handles (its index), WAIT_TIMEOUT, or the NTSTATUS of a wait that failed */
+static WINAPI DWORD tt_DCompositionWaitForCompositorClock(UINT count, const HANDLE *handles, DWORD ms)
+{
+    if (count > 32 /* DCOMPOSITION_MAX_WAITFORCOMPOSITORCLOCK_OBJECTS */) return 0xC000000D /* STATUS_INVALID_PARAMETER */;
+    int64_t now = tt_vblank_now();
+    const int64_t end = ms == INFINITE ? INT64_MAX : now + (int64_t)ms * 1000000;
+    int mon = tt_wl_focus_monitor();
+    if (mon < 0 || mon >= tt_wl_monitor_count()) mon = 0;
+    if (!count && ms == INFINITE) { tt_vblank_wait(mon, now); return 0; }
+    typedef LONG (WINAPI *wait_t)(ULONG, const HANDLE *, int, BOOLEAN, const LONGLONG *);
+    typedef LONG (WINAPI *delay_t)(BOOLEAN, const LONGLONG *);
+    static void *wait_slot, *delay_slot;
+    auto wait = (wait_t)tt_cached_builtin(&wait_slot, "ntdll", "NtWaitForMultipleObjects");
+    auto delay = (delay_t)tt_cached_builtin(&delay_slot, "ntdll", "NtDelayExecution");
+    tt_vblank_info v;
+    tt_vblank_query(mon, now, &v);
+    const uint64_t begun = v.count;
+    for (;;) {   /* once, or again when the monitor's grid moved meanwhile */
+        const int64_t until = std::min(end, v.last_ns + v.period_ns);
+        LONGLONG due = until > now ? -((until - now + 99) / 100) : 0;
+        LONG st = count ? wait(count, handles, 1 /* WaitAny */, FALSE, &due) : due ? delay(FALSE, &due) : 0;
+        if (count && st != 0x102 /* STATUS_TIMEOUT */) return (DWORD)st;
+        now = tt_vblank_now();
+        tt_vblank_query(mon, now, &v);
+        if (v.count > begun) return count;
+        if (now >= end) return 0x102 /* WAIT_TIMEOUT */;
+    }
+}
+
+/* A higher rate for a while, where the system has two (Dynamic Refresh Rate). Without that Windows succeeds and nothing
+ * changes ("the boost multiplier would be 1x"); a Wayland compositor has no such request. */
+static WINAPI HRESULT tt_DCompositionBoostCompositorClock(BOOL enable) { (void)enable; return S_OK; }
+
+/* type 0: the last frame that was begun; 1, 2: that the CPU, the GPU has finished */
+static WINAPI HRESULT tt_DCompositionGetFrameId(int type, uint64_t *id)
+{
+    if (type < 0 || type > 2 || !out_ok(id)) return E_INVALIDARG;
+    uint64_t begun = frame_now(tt_vblank_now()).id, r = type && begun ? begun - 1 : begun;
+    memcpy(id, &r, sizeof r);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_DCompositionGetStatistics(uint64_t id, FrameStats *stats, UINT n, TargetId *targets, UINT *total)
+{
+    const int64_t now = tt_vblank_now();
+    const UINT mons = (UINT)std::max(tt_wl_monitor_count(), 1), fill = targets ? std::min(n, mons) : 0;
+    Frame f;
+    if (!out_ok(stats) || (fill && !out_ok(targets, fill)) || (total && !out_ok(total)) || !frame_of(id, now, f)) return E_INVALIDARG;
+    const int64_t bias = tt_suspend_bias_ns_at(now);
+    const UINT64 start = (UINT64)(f.start + bias) / 100, period = (UINT64)f.period / 100;
+    FrameStats s = { start, start + period, period };
+    memcpy(stats, &s, sizeof s);
+    for (UINT i = 0; i < fill; i++) { TargetId t = target_of((int)i); memcpy(targets + i, &t, sizeof t); }
+    if (total) memcpy(total, &mons, sizeof mons);
+    return S_OK;
+}
+
+/* the frame on one monitor: shown at that monitor's first vblank behind the frame's start */
+static WINAPI HRESULT tt_DCompositionGetTargetStatistics(uint64_t id, const TargetId *target, TargetStats *stats)
+{
+    const int64_t now = tt_vblank_now();
+    Frame f;
+    TargetId t;
+    if (!target || !tt_mem_readable(target, sizeof t) || !out_ok(stats) || !frame_of(id, now, f)) return E_INVALIDARG;
+    memcpy(&t, target, sizeof t);
+    if (t.source >= (UINT)std::max(tt_wl_monitor_count(), 1)) return E_INVALIDARG;
+    const TargetId known = target_of((int)t.source);
+    if (memcmp(&t, &known, sizeof t)) return E_INVALIDARG;
+    tt_vblank_info v;
+    tt_vblank_query((int)t.source, f.start, &v);
+    const int64_t shown = v.last_ns + v.period_ns, bias = tt_suspend_bias_ns_at(now);
+    TargetStats s = {};
+    s.vblank_duration = (UINT64)v.period_ns / 100;
+    if (shown > now) s.outstanding = 1;
+    else {
+        s.present_time = (UINT64)(shown + bias) / 100;
+        s.presented = { (UINT)id, (UINT)(v.count + 1), (UINT)(v.count + 1), 0, s.present_time };
+        s.completed = s.presented;
+    }
+    memcpy(stats, &s, sizeof s);
+    return S_OK;
+}
+
+TT_EXPORTS("dcomp", dcomp_clock,
+    TT_X(DCompositionBoostCompositorClock),
+    TT_X(DCompositionGetFrameId),
+    TT_X(DCompositionGetStatistics),
+    TT_X(DCompositionGetTargetStatistics),
+    TT_X(DCompositionWaitForCompositorClock))

@@ -119,7 +119,8 @@ int main(void)
                 CHECK(st == ST_ACCESS_DENIED, "QIT(%d) sync,NULL got %#lx", cls, (unsigned long)st);
             }
             st = pQIT(NULL, cls, badp, len, NULL);
-            CHECK(st == ST_ACCESS_VIOLATION, "QIT(%d) NULL,badp got %#lx", cls, (unsigned long)st);
+            /* class 17: the handle before the buffer (recorded on Windows 26100: RUN20 DT 3) */
+            CHECK(st == (cls == 17 ? ST_INVALID_HANDLE : ST_ACCESS_VIOLATION), "QIT(%d) NULL,badp got %#lx", cls, (unsigned long)st);
         }
 #ifndef _WIN64
         /* i386 ThreadDescriptorTableEntry (cls=6, len=12) */

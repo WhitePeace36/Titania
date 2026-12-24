@@ -980,7 +980,7 @@ TT_EXPORTS("urlmon", ord26100_urlmon,
     ORD_X(605, ord_hr_0), ORD_X(606, ord_hr_0), ORD_X(607, ord_hr_0),
 )
 
-/* combase.dll: +142 x64 / +142 x86 ordinal-only exports */
+/* combase.dll: +139 x64 / +139 x86 ordinal-only exports (110 to 112: ole32_ext.cpp) */
 TT_EXPORTS("combase", ord26100_combase,
     ORD_X(1, ord_hr_0), ORD_X(63, ord_hr_0), ORD_X(64, ord_hr_0), ORD_X(65, ord_hr_0),
     ORD_X(66, ord_hr_0), ORD_X(67, ord_hr_0), ORD_X(68, ord_hr_0), ORD_X(69, ord_hr_0),
@@ -989,7 +989,7 @@ TT_EXPORTS("combase", ord26100_combase,
     ORD_X(90, ord_hr_0), ORD_X(92, ord_hr_0), ORD_X(93, ord_hr_0), ORD_X(95, ord_hr_0),
     ORD_X(96, ord_hr_0), ORD_X(97, ord_hr_0), ORD_X(98, ord_hr_0), ORD_X(99, ord_hr_0),
     ORD_X(100, ord_hr_0), ORD_X(101, ord_hr_0), ORD_X(102, ord_hr_0), ORD_X(103, ord_hr_0),
-    ORD_X(104, ord_hr_0), ORD_X(110, ord_hr_0), ORD_X(111, ord_hr_0), ORD_X(112, ord_hr_0),
+    ORD_X(104, ord_hr_0),
     ORD_X(120, ord_hr_0), ORD_X(121, ord_hr_0), ORD_X(122, ord_hr_0), ORD_X(123, ord_hr_0),
     ORD_X(124, ord_hr_0), ORD_X(125, ord_hr_0), ORD_X(126, ord_hr_0), ORD_X(127, ord_hr_0),
     ORD_X(128, ord_hr_0), ORD_X(129, ord_hr_0), ORD_X(130, ord_hr_0), ORD_X(133, ord_hr_0),

@@ -954,6 +954,7 @@
     AS_ENT("ext-ms-win-wer-reporting-l1-1-3", "wer"),
     AS_ENT("ext-ms-win-wer-ui-l1-1-1", "werui"),
     AS_ENT("ext-ms-win-wer-wct-l1-1-0", "wer"),
+    AS_NONE("ext-ms-win-wer-xbox-l1-1-3"),
     AS_NONE("ext-ms-win-wer-xbox-l1-2-1"),
     AS_ENT("ext-ms-win-wevtapi-eventlog-l1-1-3", "wevtapi"),
     AS_ENT("ext-ms-win-windowing-external-l1-1-0", "windows.ui"),

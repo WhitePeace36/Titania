@@ -245,9 +245,10 @@ extern "C" WINAPI TT_K32_NOSP uint64_t tt_qpc_fast_100ns(void) { return qpc_fast
 extern "C" WINAPI TT_K32_NOSP uint64_t tt_awake_fast_100ns(void) { return clock_fast_100ns<true>(); }   /* user32's timers and time limits */
 /* QueryPerformanceCounter: CLOCK_BOOTTIME in 100 ns ticks (10 MHz, QueryPerformanceFrequency).
  * Like Windows' it keeps counting while the machine sleeps or hibernates, so it stays in step with GetTickCount
- * and the interrupt time across a suspend. Only the unbiased interrupt time leaves the suspended time out. */
-static WINAPI TT_K32_NOSP BOOL tt_QueryPerformanceCounter(LONGLONG *c) { if (__builtin_expect(!c, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } *c = (LONGLONG)qpc_fast_100ns(); return TRUE; }
-static WINAPI TT_K32_NOSP BOOL tt_QueryPerformanceFrequency(LONGLONG *f) { if (__builtin_expect(!f, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } *f = 10000000; return TRUE; }
+ * and the interrupt time across a suspend. Only the unbiased interrupt time leaves the suspended time out.
+ * A bad pointer raises an access violation, NULL too (recorded on Windows 26100 for kernel32, kernelbase and ntdll). */
+static WINAPI TT_K32_NOSP BOOL tt_QueryPerformanceCounter(LONGLONG *c) { *c = (LONGLONG)qpc_fast_100ns(); return TRUE; }
+static WINAPI TT_K32_NOSP BOOL tt_QueryPerformanceFrequency(LONGLONG *f) { *f = 10000000; return TRUE; }
 /* GetTickCount, GetTickCount64 and timeGetTime derive milliseconds from the same CLOCK_BOOTTIME /
  * invariant-TSC clock plus tt_tick_offset_100ns: 1 ms resolution, zero XMM spills, zero vDSO calls. */
 static WINAPI TT_K32_NOSP DWORD tt_GetTickCount(void) { return (DWORD)tick_fast_ms(); }

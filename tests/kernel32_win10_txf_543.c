@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "k32_names.h"
 #include "abi32.h"
 
 static int fails;
@@ -173,9 +174,9 @@ static void test_resolution_all_48(void)
     };
     CHECK(sizeof(kAll48) / sizeof(kAll48[0]) == 48, "expected 48 exports");
     for (size_t i = 0; i < sizeof(kAll48) / sizeof(kAll48[0]); i++) {
-        FARPROC pK32 = GetProcAddress(g_k32, kAll48[i]);
+        FARPROC pK32 = k32_fn(kAll48[i]);
         CHECK(pK32 != NULL, "kernel32!%s missing", kAll48[i]);
-        CHECK(in_module_image(g_k32, pK32), "kernel32!%s not in kernel32 image", kAll48[i]);
+        CHECK(in_module_image(k32_recorded(kAll48[i]) ? g_k32 : GetModuleHandleA("kernelbase.dll"), pK32), "%s not in kernel32 or kernelbase as recorded", kAll48[i]);
     }
 }
 
@@ -200,8 +201,8 @@ static BOOLEAN WINAPI my_sec_mem_cb_false(PVOID addr, SIZE_T range)
 static void test_secure_mem_cache(void)
 {
     printf("2. AddSecureMemoryCacheCallback / RemoveSecureMemoryCacheCallback\n");
-    PFN_AddSecCb pAdd = (PFN_AddSecCb)GetProcAddress(g_k32, "AddSecureMemoryCacheCallback");
-    PFN_RemSecCb pRem = (PFN_RemSecCb)GetProcAddress(g_k32, "RemoveSecureMemoryCacheCallback");
+    PFN_AddSecCb pAdd = (PFN_AddSecCb)k32_fn("AddSecureMemoryCacheCallback");
+    PFN_RemSecCb pRem = (PFN_RemSecCb)k32_fn("RemoveSecureMemoryCacheCallback");
     PFN_RtlFlushSec pFlush = (PFN_RtlFlushSec)GetProcAddress(g_nt, "RtlFlushSecureMemoryCache");
     CHECK(pAdd && pRem && pFlush, "resolve secure mem cache APIs");
     if (!pAdd || !pRem || !pFlush) return;
@@ -238,9 +239,9 @@ static void test_secure_mem_cache(void)
 static void test_awe_scatter(void)
 {
     printf("3. MapUserPhysicalPagesScatter\n");
-    PFN_MapScatter pScatter = (PFN_MapScatter)GetProcAddress(g_k32, "MapUserPhysicalPagesScatter");
-    PFN_AllocPhys  pAlloc   = (PFN_AllocPhys)GetProcAddress(g_k32, "AllocateUserPhysicalPages");
-    PFN_FreePhys   pFree    = (PFN_FreePhys)GetProcAddress(g_k32, "FreeUserPhysicalPages");
+    PFN_MapScatter pScatter = (PFN_MapScatter)k32_fn("MapUserPhysicalPagesScatter");
+    PFN_AllocPhys  pAlloc   = (PFN_AllocPhys)k32_fn("AllocateUserPhysicalPages");
+    PFN_FreePhys   pFree    = (PFN_FreePhys)k32_fn("FreeUserPhysicalPages");
     CHECK(pScatter && pAlloc && pFree, "resolve AWE APIs");
     if (!pScatter || !pAlloc || !pFree) return;
 
@@ -287,20 +288,20 @@ static void test_txf_14(void)
     CHECK(pCreateTx && pCommitTx && pRollbackTx, "ktmw32 functions");
     if (!pCreateTx || !pCommitTx || !pRollbackTx) return;
 
-    PFN_CopyTxW              pCopyW    = (PFN_CopyTxW)GetProcAddress(g_k32, "CopyFileTransactedW");
-    PFN_CopyTxA              pCopyA    = (PFN_CopyTxA)GetProcAddress(g_k32, "CopyFileTransactedA");
-    PFN_SymlinkTxW           pSymW     = (PFN_SymlinkTxW)GetProcAddress(g_k32, "CreateSymbolicLinkTransactedW");
-    PFN_SymlinkTxA           pSymA     = (PFN_SymlinkTxA)GetProcAddress(g_k32, "CreateSymbolicLinkTransactedA");
-    PFN_FindFirstFileNameTxW pFfnW     = (PFN_FindFirstFileNameTxW)GetProcAddress(g_k32, "FindFirstFileNameTransactedW");
-    PFN_FindFirstStreamTxW   pFfsW     = (PFN_FindFirstStreamTxW)GetProcAddress(g_k32, "FindFirstStreamTransactedW");
-    PFN_GetCompSizeTxW       pCompW    = (PFN_GetCompSizeTxW)GetProcAddress(g_k32, "GetCompressedFileSizeTransactedW");
-    PFN_GetCompSizeTxA       pCompA    = (PFN_GetCompSizeTxA)GetProcAddress(g_k32, "GetCompressedFileSizeTransactedA");
-    PFN_GetFullPathTxW       pFullW    = (PFN_GetFullPathTxW)GetProcAddress(g_k32, "GetFullPathNameTransactedW");
-    PFN_GetFullPathTxA       pFullA    = (PFN_GetFullPathTxA)GetProcAddress(g_k32, "GetFullPathNameTransactedA");
-    PFN_GetLongPathTxW       pLongW    = (PFN_GetLongPathTxW)GetProcAddress(g_k32, "GetLongPathNameTransactedW");
-    PFN_GetLongPathTxA       pLongA    = (PFN_GetLongPathTxA)GetProcAddress(g_k32, "GetLongPathNameTransactedA");
-    PFN_SetAttrTxW           pAttrW    = (PFN_SetAttrTxW)GetProcAddress(g_k32, "SetFileAttributesTransactedW");
-    PFN_SetAttrTxA           pAttrA    = (PFN_SetAttrTxA)GetProcAddress(g_k32, "SetFileAttributesTransactedA");
+    PFN_CopyTxW              pCopyW    = (PFN_CopyTxW)k32_fn("CopyFileTransactedW");
+    PFN_CopyTxA              pCopyA    = (PFN_CopyTxA)k32_fn("CopyFileTransactedA");
+    PFN_SymlinkTxW           pSymW     = (PFN_SymlinkTxW)k32_fn("CreateSymbolicLinkTransactedW");
+    PFN_SymlinkTxA           pSymA     = (PFN_SymlinkTxA)k32_fn("CreateSymbolicLinkTransactedA");
+    PFN_FindFirstFileNameTxW pFfnW     = (PFN_FindFirstFileNameTxW)k32_fn("FindFirstFileNameTransactedW");
+    PFN_FindFirstStreamTxW   pFfsW     = (PFN_FindFirstStreamTxW)k32_fn("FindFirstStreamTransactedW");
+    PFN_GetCompSizeTxW       pCompW    = (PFN_GetCompSizeTxW)k32_fn("GetCompressedFileSizeTransactedW");
+    PFN_GetCompSizeTxA       pCompA    = (PFN_GetCompSizeTxA)k32_fn("GetCompressedFileSizeTransactedA");
+    PFN_GetFullPathTxW       pFullW    = (PFN_GetFullPathTxW)k32_fn("GetFullPathNameTransactedW");
+    PFN_GetFullPathTxA       pFullA    = (PFN_GetFullPathTxA)k32_fn("GetFullPathNameTransactedA");
+    PFN_GetLongPathTxW       pLongW    = (PFN_GetLongPathTxW)k32_fn("GetLongPathNameTransactedW");
+    PFN_GetLongPathTxA       pLongA    = (PFN_GetLongPathTxA)k32_fn("GetLongPathNameTransactedA");
+    PFN_SetAttrTxW           pAttrW    = (PFN_SetAttrTxW)k32_fn("SetFileAttributesTransactedW");
+    PFN_SetAttrTxA           pAttrA    = (PFN_SetAttrTxA)k32_fn("SetFileAttributesTransactedA");
 
     WCHAR tmpDirW[MAX_PATH];
     char  tmpDirA[MAX_PATH];
@@ -460,10 +461,10 @@ static DWORD WINAPI enable_bad_out(void *p)
 static void test_thread_profiling(void)
 {
     printf("5. Thread Profiling (Enable/Disable/Query/Read + LastError preservation)\n");
-    PFN_EnableProf  pEn  = (PFN_EnableProf)GetProcAddress(g_k32, "EnableThreadProfiling");
-    PFN_DisableProf pDis = (PFN_DisableProf)GetProcAddress(g_k32, "DisableThreadProfiling");
-    PFN_QueryProf   pQry = (PFN_QueryProf)GetProcAddress(g_k32, "QueryThreadProfiling");
-    PFN_ReadProf    pRd  = (PFN_ReadProf)GetProcAddress(g_k32, "ReadThreadProfilingData");
+    PFN_EnableProf  pEn  = (PFN_EnableProf)k32_fn("EnableThreadProfiling");
+    PFN_DisableProf pDis = (PFN_DisableProf)k32_fn("DisableThreadProfiling");
+    PFN_QueryProf   pQry = (PFN_QueryProf)k32_fn("QueryThreadProfiling");
+    PFN_ReadProf    pRd  = (PFN_ReadProf)k32_fn("ReadThreadProfilingData");
     CHECK(pEn && pDis && pQry && pRd, "resolve thread profiling APIs");
     if (!pEn || !pDis || !pQry || !pRd) return;
 
@@ -587,7 +588,7 @@ static void test_thread_profiling(void)
 static void test_mapping_volmount_bw_shortname_ums(void)
 {
     printf("6. CreateFileMappingNumaA, FindNextVolumeMountPointA/W, Bandwidth, ShortName, UMS\n");
-    PFN_CreateMapNumaA pMapA = (PFN_CreateMapNumaA)GetProcAddress(g_k32, "CreateFileMappingNumaA");
+    PFN_CreateMapNumaA pMapA = (PFN_CreateMapNumaA)k32_fn("CreateFileMappingNumaA");
     CHECK(pMapA != NULL, "CreateFileMappingNumaA");
     if (pMapA) {
         char mapName[64];
@@ -617,13 +618,13 @@ static void test_mapping_volmount_bw_shortname_ums(void)
     }
 
     /* FindNextVolumeMountPointW / A */
-    PFN_SetVolMountW       pSetVM  = (PFN_SetVolMountW)GetProcAddress(g_k32, "SetVolumeMountPointW");
-    PFN_DelVolMountW       pDelVM  = (PFN_DelVolMountW)GetProcAddress(g_k32, "DeleteVolumeMountPointW");
-    PFN_FindFirstVolMountW pFstVMW = (PFN_FindFirstVolMountW)GetProcAddress(g_k32, "FindFirstVolumeMountPointW");
-    PFN_FindFirstVolMountA pFstVMA = (PFN_FindFirstVolMountA)GetProcAddress(g_k32, "FindFirstVolumeMountPointA");
-    PFN_FindNextVolMountW  pNxtVMW = (PFN_FindNextVolMountW)GetProcAddress(g_k32, "FindNextVolumeMountPointW");
-    PFN_FindNextVolMountA  pNxtVMA = (PFN_FindNextVolMountA)GetProcAddress(g_k32, "FindNextVolumeMountPointA");
-    PFN_FindVolMountClose  pClsVM  = (PFN_FindVolMountClose)GetProcAddress(g_k32, "FindVolumeMountPointClose");
+    PFN_SetVolMountW       pSetVM  = (PFN_SetVolMountW)k32_fn("SetVolumeMountPointW");
+    PFN_DelVolMountW       pDelVM  = (PFN_DelVolMountW)k32_fn("DeleteVolumeMountPointW");
+    PFN_FindFirstVolMountW pFstVMW = (PFN_FindFirstVolMountW)k32_fn("FindFirstVolumeMountPointW");
+    PFN_FindFirstVolMountA pFstVMA = (PFN_FindFirstVolMountA)k32_fn("FindFirstVolumeMountPointA");
+    PFN_FindNextVolMountW  pNxtVMW = (PFN_FindNextVolMountW)k32_fn("FindNextVolumeMountPointW");
+    PFN_FindNextVolMountA  pNxtVMA = (PFN_FindNextVolMountA)k32_fn("FindNextVolumeMountPointA");
+    PFN_FindVolMountClose  pClsVM  = (PFN_FindVolMountClose)k32_fn("FindVolumeMountPointClose");
     CHECK(pSetVM && pDelVM && pFstVMW && pFstVMA && pNxtVMW && pNxtVMA && pClsVM, "volume mount APIs");
     if (pSetVM && pDelVM && pFstVMW && pFstVMA && pNxtVMW && pNxtVMA && pClsVM) {
         WCHAR volName[128] = { 0 };
@@ -686,10 +687,10 @@ static void test_mapping_volmount_bw_shortname_ums(void)
     }
 
     /* Bandwidth reservation & SetFileShortName */
-    PFN_SetBwRes  pSetBw = (PFN_SetBwRes)GetProcAddress(g_k32, "SetFileBandwidthReservation");
-    PFN_GetBwRes  pGetBw = (PFN_GetBwRes)GetProcAddress(g_k32, "GetFileBandwidthReservation");
-    PFN_SetShortW pSsnW  = (PFN_SetShortW)GetProcAddress(g_k32, "SetFileShortNameW");
-    PFN_SetShortA pSsnA  = (PFN_SetShortA)GetProcAddress(g_k32, "SetFileShortNameA");
+    PFN_SetBwRes  pSetBw = (PFN_SetBwRes)k32_fn("SetFileBandwidthReservation");
+    PFN_GetBwRes  pGetBw = (PFN_GetBwRes)k32_fn("GetFileBandwidthReservation");
+    PFN_SetShortW pSsnW  = (PFN_SetShortW)k32_fn("SetFileShortNameW");
+    PFN_SetShortA pSsnA  = (PFN_SetShortA)k32_fn("SetFileShortNameA");
     CHECK(pSetBw && pGetBw && pSsnW && pSsnA, "resolve bw & shortname APIs");
 
     WCHAR tmpDirW[MAX_PATH], fpathW[MAX_PATH];
@@ -750,7 +751,7 @@ static void test_mapping_volmount_bw_shortname_ums(void)
     DeleteFileW(fpathW);
 
     /* GetUmsSystemThreadInformation */
-    PFN_GetUmsSys pUms = (PFN_GetUmsSys)GetProcAddress(g_k32, "GetUmsSystemThreadInformation");
+    PFN_GetUmsSys pUms = (PFN_GetUmsSys)k32_fn("GetUmsSystemThreadInformation");
     CHECK(pUms != NULL, "GetUmsSystemThreadInformation");
     if (pUms) {
         UMS_SYS_INFO_T ui = { 0x0100u, 0xDEADBEEFu };
@@ -784,25 +785,25 @@ static void CALLBACK timer_q_cb(PVOID param, BOOLEAN timed_out)
 static void test_undocumented_19(void)
 {
     printf("7. All 19 Undocumented & P1-6 kernel32 exports\n");
-    PFN_CancelWake       pCancelW  = (PFN_CancelWake)GetProcAddress(g_k32, "CancelDeviceWakeupRequest");
-    PFN_CloseSysH        pCloseSys = (PFN_CloseSysH)GetProcAddress(g_k32, "CloseSystemHandle");
-    PFN_CreateJobSet     pJobSet   = (PFN_CreateJobSet)GetProcAddress(g_k32, "CreateJobSet");
-    PFN_CreateKThread    pKThread  = (PFN_CreateKThread)GetProcAddress(g_k32, "CreateKernelThread");
-    PFN_CreateProcIntSec pCpiSec   = (PFN_CreateProcIntSec)GetProcAddress(g_k32, "CreateProcessInternalWSecure");
-    PFN_GetUmPolicy      pGetPol   = (PFN_GetUmPolicy)GetProcAddress(g_k32, "GetProcessUserModeExceptionPolicy");
-    PFN_SetUmPolicy      pSetPol   = (PFN_SetUmPolicy)GetProcAddress(g_k32, "SetProcessUserModeExceptionPolicy");
-    PFN_ThkVoid          pThkPro   = (PFN_ThkVoid)GetProcAddress(g_k32, "K32Thk1632Prolog");
-    PFN_ThkVoid          pThkEpi   = (PFN_ThkVoid)GetProcAddress(g_k32, "K32Thk1632Epilog");
-    PFN_NumaQueryNode    pNumaQ    = (PFN_NumaQueryNode)GetProcAddress(g_k32, "NumaVirtualQueryNode");
-    PFN_OpenDataFile     pOpenData = (PFN_OpenDataFile)GetProcAddress(g_k32, "OpenDataFile");
-    PFN_PrivMoveIdW      pPrivMove = (PFN_PrivMoveIdW)GetProcAddress(g_k32, "PrivMoveFileIdentityW");
-    PFN_ReplacePart      pRepPart  = (PFN_ReplacePart)GetProcAddress(g_k32, "ReplacePartitionUnit");
-    PFN_SetMsgWait       pMsgWait  = (PFN_SetMsgWait)GetProcAddress(g_k32, "SetMessageWaitingIndicator");
-    PFN_SetPipeAttr      pPipeAttr = (PFN_SetPipeAttr)GetProcAddress(g_k32, "SetNamedPipeAttribute");
-    PFN_SetTimerQ        pSetTmr   = (PFN_SetTimerQ)GetProcAddress(g_k32, "SetTimerQueueTimer");
-    PFN_DebugOut         pDbgOut   = (PFN_DebugOut)GetProcAddress(g_k32, "_DebugOut");
-    PFN_DebugPrintf      pDbgPrf   = (PFN_DebugPrintf)GetProcAddress(g_k32, "_DebugPrintf");
-    PFN_dprintf          pDprf     = (PFN_dprintf)GetProcAddress(g_k32, "dprintf");
+    PFN_CancelWake       pCancelW  = (PFN_CancelWake)k32_fn("CancelDeviceWakeupRequest");
+    PFN_CloseSysH        pCloseSys = (PFN_CloseSysH)k32_fn("CloseSystemHandle");
+    PFN_CreateJobSet     pJobSet   = (PFN_CreateJobSet)k32_fn("CreateJobSet");
+    PFN_CreateKThread    pKThread  = (PFN_CreateKThread)k32_fn("CreateKernelThread");
+    PFN_CreateProcIntSec pCpiSec   = (PFN_CreateProcIntSec)k32_fn("CreateProcessInternalWSecure");
+    PFN_GetUmPolicy      pGetPol   = (PFN_GetUmPolicy)k32_fn("GetProcessUserModeExceptionPolicy");
+    PFN_SetUmPolicy      pSetPol   = (PFN_SetUmPolicy)k32_fn("SetProcessUserModeExceptionPolicy");
+    PFN_ThkVoid          pThkPro   = (PFN_ThkVoid)k32_fn("K32Thk1632Prolog");
+    PFN_ThkVoid          pThkEpi   = (PFN_ThkVoid)k32_fn("K32Thk1632Epilog");
+    PFN_NumaQueryNode    pNumaQ    = (PFN_NumaQueryNode)k32_fn("NumaVirtualQueryNode");
+    PFN_OpenDataFile     pOpenData = (PFN_OpenDataFile)k32_fn("OpenDataFile");
+    PFN_PrivMoveIdW      pPrivMove = (PFN_PrivMoveIdW)k32_fn("PrivMoveFileIdentityW");
+    PFN_ReplacePart      pRepPart  = (PFN_ReplacePart)k32_fn("ReplacePartitionUnit");
+    PFN_SetMsgWait       pMsgWait  = (PFN_SetMsgWait)k32_fn("SetMessageWaitingIndicator");
+    PFN_SetPipeAttr      pPipeAttr = (PFN_SetPipeAttr)k32_fn("SetNamedPipeAttribute");
+    PFN_SetTimerQ        pSetTmr   = (PFN_SetTimerQ)k32_fn("SetTimerQueueTimer");
+    PFN_DebugOut         pDbgOut   = (PFN_DebugOut)k32_fn("_DebugOut");
+    PFN_DebugPrintf      pDbgPrf   = (PFN_DebugPrintf)k32_fn("_DebugPrintf");
+    PFN_dprintf          pDprf     = (PFN_dprintf)k32_fn("dprintf");
 
     /* CancelDeviceWakeupRequest + CloseSystemHandle + SetMessageWaitingIndicator */
     HANDLE hEv = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -996,35 +997,35 @@ static void test_i386_abi_stack(void)
     /* EnableThreadProfiling@20: HANDLE(4) + DWORD(4) + DWORD64(8) + HANDLE*(4) = 5 words */
     HANDLE outH = NULL;
     unsigned a_en[5] = { 0, 0x2, 0, 0, (unsigned)(uintptr_t)&outH };
-    CHECK(abi32_esp_drift(GetProcAddress(g_k32, "EnableThreadProfiling"), a_en, 5, 0, &eax) == 0 &&
+    CHECK(abi32_esp_drift(k32_fn("EnableThreadProfiling"), a_en, 5, 0, &eax) == 0 &&
           eax == ERROR_INVALID_PARAMETER, "i386 EnableThreadProfiling@20 drift");
 
     /* K32Thk1632Prolog@0 / Epilog@0 */
-    CHECK(abi32_esp_drift(GetProcAddress(g_k32, "K32Thk1632Prolog"), NULL, 0, 0, NULL) == 0, "i386 K32Thk1632Prolog@0 drift");
-    CHECK(abi32_esp_drift(GetProcAddress(g_k32, "K32Thk1632Epilog"), NULL, 0, 0, NULL) == 0, "i386 K32Thk1632Epilog@0 drift");
+    CHECK(abi32_esp_drift(k32_fn("K32Thk1632Prolog"), NULL, 0, 0, NULL) == 0, "i386 K32Thk1632Prolog@0 drift");
+    CHECK(abi32_esp_drift(k32_fn("K32Thk1632Epilog"), NULL, 0, 0, NULL) == 0, "i386 K32Thk1632Epilog@0 drift");
 
     /* _DebugPrintf (cdecl: caller pops 3 words = 12 bytes) */
     const char *fmt = "i386 abi %d %s\n";
     unsigned a_dp[3] = { (unsigned)(uintptr_t)fmt, 543u, (unsigned)(uintptr_t)"ok" };
-    CHECK(abi32_esp_drift(GetProcAddress(g_k32, "_DebugPrintf"), a_dp, 3, 12, NULL) == 0, "i386 _DebugPrintf cdecl drift");
-    CHECK(abi32_esp_drift(GetProcAddress(g_k32, "dprintf"), a_dp, 3, 12, NULL) == 0, "i386 dprintf cdecl drift");
+    CHECK(abi32_esp_drift(k32_fn("_DebugPrintf"), a_dp, 3, 12, NULL) == 0, "i386 _DebugPrintf cdecl drift");
+    CHECK(abi32_esp_drift(k32_fn("dprintf"), a_dp, 3, 12, NULL) == 0, "i386 dprintf cdecl drift");
 
     /* M5: _DebugOut (cdecl varargs: caller pops 4 words = 16 bytes) */
     unsigned a_do[4] = { 0u, (unsigned)(uintptr_t)fmt, 543u, (unsigned)(uintptr_t)"ok" };
-    CHECK(abi32_esp_drift(GetProcAddress(g_k32, "_DebugOut"), a_do, 4, 16, NULL) == 0, "i386 _DebugOut cdecl drift");
+    CHECK(abi32_esp_drift(k32_fn("_DebugOut"), a_do, 4, 16, NULL) == 0, "i386 _DebugOut cdecl drift");
 
     /* SetFileBandwidthReservation@24 (6 words) */
     unsigned a_bw[6] = { 0, 0, 0, 0, 0, 0 };
-    CHECK(abi32_esp_drift(GetProcAddress(g_k32, "SetFileBandwidthReservation"), a_bw, 6, 0, &eax) == 0 && eax == 0,
+    CHECK(abi32_esp_drift(k32_fn("SetFileBandwidthReservation"), a_bw, 6, 0, &eax) == 0 && eax == 0,
           "i386 SetFileBandwidthReservation@24 drift");
 
     /* CopyFileTransactedW@28 (7 words) */
     unsigned a_cp[7] = { 0, 0, 0, 0, 0, 0, 0 };
-    CHECK(abi32_esp_drift(GetProcAddress(g_k32, "CopyFileTransactedW"), a_cp, 7, 0, &eax) == 0 && eax == 0,
+    CHECK(abi32_esp_drift(k32_fn("CopyFileTransactedW"), a_cp, 7, 0, &eax) == 0 && eax == 0,
           "i386 CopyFileTransactedW@28 drift");
 
     /* M4: CreateProcessInternalWSecure@0 (0 words) */
-    CHECK(abi32_esp_drift(GetProcAddress(g_k32, "CreateProcessInternalWSecure"), NULL, 0, 0, &eax) == 0 && eax == 0,
+    CHECK(abi32_esp_drift(k32_fn("CreateProcessInternalWSecure"), NULL, 0, 0, &eax) == 0 && eax == 0,
           "i386 CreateProcessInternalWSecure@0 drift");
 }
 #endif

@@ -461,6 +461,12 @@ SOURCE_BASELINE: Dict[Tuple[str, str, str], str] = {
         "Verified Windows/Wine parity: CreateAsyncBindCtx leaves *ppBC untouched on E_INVALIDARG (urlmon Wine conformance)",
     ("com-outparam-stale-on-fail", "src/comdlg.cpp", "DialogBase::GetResult:si"):
         "Verified Windows/Wine parity: IFileDialog::GetResult leaves *ppsi untouched on E_UNEXPECTED before Show (comdlg32 itemdlg.c:616,620)",
+    # Check 13: Windows 26100 raises an access violation for a bad result pointer, NULL too (recorded: win-26100-q1440 RUN18 CQ 6;
+    # wtest classified.tsv, RtlEncodeRemotePointer); test_fix_kernel_exports_1440 and wave_971 check it
+    ("unchecked-winapi-deref", "src/kernel32.cpp", "tt_QueryPerformanceCounter"): "recorded: raises C0000005",
+    ("unchecked-winapi-deref", "src/kernel32.cpp", "tt_QueryPerformanceFrequency"): "recorded: raises C0000005",
+    ("unchecked-winapi-deref", "src/ntdll_proc_rtl.cpp", "tt_RtlEncodeRemotePointer"): "recorded: raises C0000005",
+    ("unchecked-winapi-deref", "src/ntdll_proc_rtl.cpp", "tt_RtlDecodeRemotePointer"): "recorded: raises C0000005",
     # Check 46: the call does what the function is for, only its result is just logged
     ("log-only-work", "src/loader.cpp", "manual_builtin_resolve:r"):
         "builtin_view_fill resolves the slot (fn); only its return value is for the log",

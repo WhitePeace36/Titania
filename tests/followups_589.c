@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <wincred.h>
 #include <excpt.h>
+#include "k32_names.h"
 
 #pragma GCC diagnostic ignored "-Winfinite-recursion"
 static int fails;
@@ -428,7 +429,7 @@ static void folds(void)
     BOOL (WINAPI *dns_eq)(const WCHAR *, const WCHAR *) = (void *)GetProcAddress(LoadLibraryA("dnsapi.dll"), "DnsNameCompare_W");
     CHECK(dns_eq && dns_eq(UP L".example", LOW L".EXAMPLE.") && !dns_eq(UP L".example", L"x.example"));
     /* kernel32's own compare: by table, not by the linguistic rule (I with dot above has no simple lower case) */
-    int (__cdecl *icmp)(const WCHAR *, const WCHAR *) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "uaw_wcsicmp");
+    int (__cdecl *icmp)(const WCHAR *, const WCHAR *) = (void *)k32_fn("uaw_wcsicmp");
     if (icmp) CHECK(icmp(UP L"a", LOW L"A") == 0 && icmp(L"\x0130", L"i") != 0);
     /* window classes, window properties, the edit control's case styles */
     WNDCLASSW wc = { 0 };
