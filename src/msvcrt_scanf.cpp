@@ -15,6 +15,7 @@
 #include "titania.h"
 #include "crt_locale.h"
 #include "crt_x87.h"
+#include "crt_refuse.h"
 #include <math.h>
 #include <string>
 #include <type_traits>
@@ -188,6 +189,10 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt, voi
             else wide_store = wide_fn && legacy;
             set_t set;
             if (type == '[') {
+                if (size == 1 && !(opt & SCANF_MSVCRT)) {   /* the UCRT has no %h[ (Win11 26100, sweep341) */
+                    if (secure) crt_refuse<CRT_UCRT>();
+                    return assigned;
+                }
                 f++;
                 if (*f == '^') { set.neg = true; f++; }
                 if (*f == ']') { set.ranges += u']'; set.ranges += u']'; f++; }
