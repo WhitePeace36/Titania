@@ -11522,3 +11522,8 @@ src/util/memory_fault.h       ^test_faults_1440 com\b
 src/com_runtime.cpp           ^test_faults_1440 com\b
 src/marshal.cpp               ^test_faults_1440 com\b
 src/orpc.cpp                  ^test_faults_1440 com\b
+
+src/wayland_surface.cpp       ^test_monitors_1440\b
+src/wayland.cpp               ^test_monitors_1440\b
+src/user32_display.cpp        ^test_monitors_1440\b
+tests/test_monitors_1440.c    ^test_monitors_1440\b

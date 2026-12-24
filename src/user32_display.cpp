@@ -18,6 +18,22 @@ static bool windisc_rect_on(const RECT *r)
     if (l >= rt || t >= bt) { rt = l + 1; bt = t + 1; }
     return rt > 0 && l < 1024 && bt > 0 && t < 768;
 }
+/* Lock-free per-HWND Wayland output id for mapped floating top-level windows (WND-4):
+ * packs (hwnd_gen << 16) | ((mon_id & 0xFFF) + 1) so slot reuse cannot ABA and window_monitor never takes tt_wl_lock. */
+static uint32_t win_real_mon[MAX_WINDOWS];
+void tt_user_on_window_monitor(HWND h, int mon_id)
+{
+    int idx = tt_xwin_index(h);
+    if (idx < 0) return;
+    uint32_t gen = (uint32_t)(uintptr_t)h >> 16;
+    if (mon_id < 0) {
+        uint32_t cur = __atomic_load_n(&win_real_mon[idx], __ATOMIC_RELAXED);
+        if ((cur >> 16) == gen)
+            __atomic_compare_exchange_n(&win_real_mon[idx], &cur, 0u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+        return;
+    }
+    __atomic_store_n(&win_real_mon[idx], (gen << 16) | (((uint32_t)mon_id & 0xFFFu) + 1u), __ATOMIC_RELEASE);
+}
 int tt_user32::window_monitor(const tt_window *w, bool *on_screen)
 {
     bool non_inter = tt_thread_has_teb() && !is_interactive_winsta();
@@ -27,6 +43,23 @@ int tt_user32::window_monitor(const tt_window *w, bool *on_screen)
         int mon1 = __atomic_load_n(&w->inherited_mon1, __ATOMIC_ACQUIRE);
         if (mon1 > 0 && mon1 - 1 < tt_wl_monitor_count())
             return mon1 - 1;
+        /* Floating/mapped top-level windows (and their children) follow the real Wayland output (WND-4). */
+        const tt_window *top = w;
+        for (int d = 0; top && tt_is_child(top) && top->parent && d < 64; d++)
+            top = tt_window_get(top->parent);
+        if (top && !tt_is_child(top) && !top->message_only && !top->wl_popup && !top->overlay && !top->wl_parked && top->visible) {
+            if (top->fullscreen) return top->fs_monitor;
+            if (__atomic_load_n(&top->wl, __ATOMIC_ACQUIRE)) {
+                int idx = tt_xwin_index(top->hwnd);
+                if (idx >= 0) {
+                    uint32_t v = __atomic_load_n(&win_real_mon[idx], __ATOMIC_ACQUIRE);
+                    if (v && (v >> 16) == ((uint32_t)(uintptr_t)top->hwnd >> 16)) {
+                        int mi = tt_wl_monitor_by_id((v & 0xFFFFu) - 1u);
+                        if (mi >= 0) return mi;
+                    }
+                }
+            }
+        }
     }
     RECT r = w->rect;
     if (tt_is_child(w)) {
