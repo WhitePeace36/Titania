@@ -10675,3 +10675,15 @@ src/util/readdir.h                    ^test_lists_1440\b
 src/seh.cpp                    ^test_split_unwind_1440\b
 tests/test_split_unwind_1440.cpp ^test_split_unwind_1440\b
 src/seh32.cpp                  ^test_split_unwind_1440 denormal\b
+# NLS2-1, NLS2-5, W19-155, W19-156: the language of a resource
+src/util/res_lang.h            ^(test_ui_language_1440|rtl|dialog|formatmsg)\b
+src/loader_api.cpp             ^test_ui_language_1440\b
+src/ntdll_ldr.cpp              ^test_ui_language_1440\b
+src/kernel32_ext.cpp           ^test_ui_language_1440\b
+src/ntdll.cpp                  ^test_ui_language_1440\b
+src/nls.cpp                    ^test_ui_language_1440\b
+src/version.cpp                ^test_ui_language_1440 pc\b
+src/formatmsg.cpp              ^test_ui_language_1440 pc\b
+src/ntdll_nls_ext.cpp          ^test_ui_language_1440 user\b
+src/ntdll_syscalls_ext.cpp     ^test_ui_language_1440 user\b
+tests/test_ui_language_1440.*  ^test_ui_language_1440\b

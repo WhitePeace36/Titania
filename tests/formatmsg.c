@@ -193,7 +193,9 @@ static void test_module_table(void)
     DWORD M = FORMAT_MESSAGE_FROM_HMODULE;
     CHECK(fmt(M, NULL, 1, 0, out, sizeof out, "Ann", 3) && IS("Hello Ann, you have 3 messages.\r\n"));     /* NULL: this program */
     CHECK(fmt(M, self, 1, MAKELANGID(LANG_GERMAN, SUBLANG_GERMAN), out, sizeof out, "Ann", 3) && IS("Hallo Ann, du hast 3 Nachrichten.\r\n"));
-    CHECK(fmt(M, self, 2, MAKELANGID(LANG_GERMAN, SUBLANG_GERMAN_SWISS), out, sizeof out) && IS("Nur Text.\r\n"));   /* by primary language */
+    CHECK(fmt(M, self, 2, MAKELANGID(LANG_GERMAN, SUBLANG_GERMAN), out, sizeof out) && IS("Nur Text.\r\n"));
+    /* not by primary language: Windows 11 26100 (own-tests/classified.tsv, this line; run 23 q1440.sets.0407,0411.*: ex0807=error_1815) */
+    SetLastError(0xdeadbeef); CHECK(fmt(M, self, 2, MAKELANGID(LANG_GERMAN, SUBLANG_GERMAN_SWISS), out, sizeof out) == 0 && GetLastError() == ERROR_RESOURCE_LANG_NOT_FOUND);
     CHECK(fmt(M, self, 2, MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US), out, sizeof out) && IS("Plain text.\r\n"));
     CHECK(fmtw(M, self, 0x100, 0, wout, 256) && !wcscmp(wout, L"A message in a second block.\r\n"));
     SetLastError(0xdeadbeef); CHECK(fmt(M, self, 3, 0, out, sizeof out) == 0 && GetLastError() == ERROR_MR_MID_NOT_FOUND);
@@ -353,7 +355,8 @@ static void test_rtl_find_message(void)
     /* PE module message table (multi-block, multi-language) */
     CHECK(pFind(self, (ULONG)(uintptr_t)RT_MESSAGETABLE, 0, 1, &ent) == 0 && mre_contains(ent, "Hello %1"));
     CHECK(pFind(self, (ULONG)(uintptr_t)RT_MESSAGETABLE, MAKELANGID(LANG_GERMAN, SUBLANG_GERMAN), 1, &ent) == 0 && mre_contains(ent, "Hallo %1"));
-    CHECK(pFind(self, (ULONG)(uintptr_t)RT_MESSAGETABLE, MAKELANGID(LANG_GERMAN, SUBLANG_GERMAN_SWISS), 2, &ent) == 0 && mre_contains(ent, "Nur Text."));
+    CHECK(pFind(self, (ULONG)(uintptr_t)RT_MESSAGETABLE, MAKELANGID(LANG_GERMAN, SUBLANG_GERMAN), 2, &ent) == 0 && mre_contains(ent, "Nur Text."));
+    CHECK(pFind(self, (ULONG)(uintptr_t)RT_MESSAGETABLE, MAKELANGID(LANG_GERMAN, SUBLANG_GERMAN_SWISS), 2, &ent) == (LONG)0xC0000204);   /* recorded on Windows 11 26100 (own-tests/classified.tsv, this line) */
     CHECK(pFind(self, (ULONG)(uintptr_t)RT_MESSAGETABLE, 0, 0x100, &ent) == 0 && mre_contains(ent, "second block"));
 
     /* Not found / wrong lang / wrong type; out pointer untouched on failure */

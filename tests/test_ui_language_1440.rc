@@ -1,0 +1,53 @@
+/* test_ui_language_1440: resource N in the languages of row N of sets[] (test_ui_language_1440.inc), each saying which one it is */
+#define TEXT_(x) #x
+#define R(n, id, pri, sub) LANGUAGE pri, sub \
+    n RCDATA { 0x##id } \
+    STRINGTABLE { ((n) * 16) TEXT_(id) } \
+    n MENU { MENUITEM TEXT_(id), 0x##id } \
+    n DIALOG 0, 0, 10, 10 CAPTION TEXT_(id) { } \
+    n ACCELERATORS { "A", 0x##id }
+/* resources a module has only one of: the message table, the version and the manifest (read before anything else of the program runs) */
+#define ONE(id, wide, pri, sub) LANGUAGE pri, sub \
+    1 11 { 1L, 5L, 5L, 16L, 16, 1, wide, 0, 0 } \
+    1 VERSIONINFO FILEVERSION 1, 0, 0, 0x##id { } \
+    1 24 { "<assembly xmlns='urn:schemas-microsoft-com:asm.v1' manifestVersion='1.0'></assembly>" }
+R(1, 0000, 0, 0)
+R(1, 0407, 7, 1)
+R(1, 0409, 9, 1)
+R(1, 040C, 12, 1)
+R(1, 0411, 17, 1)
+R(2, 0407, 7, 1)
+R(2, 0411, 17, 1)
+R(3, 0000, 0, 0)
+R(3, 0409, 9, 1)
+R(4, 0411, 17, 1)
+R(4, 0C07, 7, 3)
+R(5, 0407, 7, 1)
+R(5, 0809, 9, 2)
+R(6, 0400, 0, 1)
+R(6, 0407, 7, 1)
+R(6, 0411, 17, 1)
+R(7, 0411, 17, 1)
+R(7, 0804, 4, 2)
+R(7, 0C04, 4, 3)
+R(8, 0407, 7, 1)
+R(8, 0409, 9, 1)
+R(8, 0411, 17, 1)
+R(9, 0000, 0, 0)
+R(9, 0407, 7, 1)
+R(9, 0411, 17, 1)
+R(10, 0407, 7, 1)
+R(11, 0007, 7, 0)
+R(11, 0409, 9, 1)
+R(12, 0009, 9, 0)
+R(12, 0407, 7, 1)
+R(12, 0411, 17, 1)
+R(13, 0407, 7, 1)
+R(13, 0409, 9, 1)
+R(13, 0807, 7, 2)
+R(13, 0C07, 7, 3)
+R(14, 0404, 4, 1)
+R(14, 0409, 9, 1)
+ONE(0407, L"0407", 7, 1)
+ONE(0409, L"0409", 9, 1)
+ONE(0411, L"0411", 17, 1)

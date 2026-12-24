@@ -269,3 +269,7 @@ WEAK WINAPI void *tt_builtin_lookup_slot(void **slot, const char *dll, const cha
 struct tt_com_class;
 WEAK void tt_com_register(tt_com_class *) {}
 WEAK extern "C" void __attribute__((noreturn)) tt_real_siglongjmp(struct __jmp_buf_tag *env, int val) { siglongjmp(env, val); }
+/* src/util/res_lang.h: a PC and a thread in US English */
+WEAK bool tt_thread_has_teb(void) { return false; }
+WEAK int tt_ui_languages(const WORD **list) { static const WORD l[] = { 0x409, 0x9 }; *list = l; return 2; }
+WEAK extern "C" DWORD tt_nls_user_lcid(void) { return 0x409; }

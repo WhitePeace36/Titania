@@ -10075,6 +10075,7 @@ static WINAPI NTSTATUS_ tt_RtlQueryProcessDebugInformation(ULONG pid, ULONG mask
 }
 
 /* RtlGetProcessPreferredUILanguages / RtlSetProcessPreferredUILanguages / RtlSetThreadPreferredUILanguages */
+unsigned tt_proc_ui_gen;   /* kernel32_ext.cpp: another value, another list of the process */
 namespace {
 constexpr DWORD MUI_RESET_FILTERS_ = 0x1, MUI_LANGUAGE_ID_ = 0x4, MUI_LANGUAGE_NAME_ = 0x8,
     MUI_CONSOLE_FILTER_ = 0x100, MUI_COMPLEX_SCRIPT_FILTER_ = 0x200;
@@ -10176,6 +10177,14 @@ NTSTATUS tt_nt_enumerate_value_key_internal(HANDLE k, ULONG idx, int cls, void *
 NTSTATUS tt_nt_query_key_internal(HANDLE k, int cls, void *buf, ULONG len, ULONG *ret)
 { return (NTSTATUS)nt_query_key_impl(k, cls, buf, len, ret, false); }
 
+/* the process's list for kernel32_ext.cpp, and which one it is */
+int tt_proc_ui_languages(WORD out[5], unsigned *gen)
+{
+    tt::ScopedLock l(proc_ui_lock);
+    *gen = tt_proc_ui_gen;
+    memcpy(out, proc_ui_langs, sizeof proc_ui_langs);
+    return proc_ui_nlangs;
+}
 static WINAPI NTSTATUS_ tt_RtlGetProcessPreferredUILanguages(DWORD flags, ULONG *count, WCHAR *buf, ULONG *size)
 {
     if ((flags & ~(MUI_LANGUAGE_ID_ | MUI_LANGUAGE_NAME_)) ||
@@ -10246,6 +10255,7 @@ static WINAPI NTSTATUS_ tt_RtlSetProcessPreferredUILanguages(DWORD flags, const 
         tt::ScopedLock l(proc_ui_lock);
         proc_ui_nlangs = n;
         if (n > 0) memcpy(proc_ui_langs, langs, (size_t)n * sizeof(WORD));
+        __atomic_store_n(&tt_proc_ui_gen, tt_proc_ui_gen + 1, __ATOMIC_RELEASE);
     }
     if (count) {
         ULONG c = (ULONG)n;
