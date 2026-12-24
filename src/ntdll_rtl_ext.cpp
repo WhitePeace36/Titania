@@ -1552,7 +1552,6 @@ const uint8_t *tt_xstate_raise_ymmh(uint8_t *buf)
 {
     if (!(tt_xstate_flags() & TT_XS_AVX)) return nullptr;
     tt_ymmh_save(buf);
-    if (!TT_64) for (int i = 128; i < 256; i++) buf[i] = 0;   /* YMM8-15: none in 32-bit code */
     return buf;
 }
 void tt_xstate_raise(CONTEXT *c, const uint8_t *ymmh)
@@ -1560,7 +1559,7 @@ void tt_xstate_raise(CONTEXT *c, const uint8_t *ymmh)
     tt_xstate_fault(c, (uint8_t *)(((uintptr_t)(c + 1) + sizeof(CONTEXT_EX_) + 63) & ~(uintptr_t)63), ymmh);
 }
 /* the live upper halves of YMM0-15 (YMM0-7 in 32-bit code); only with TT_XS_AVX. No host code may run between a
- * load and the return to the program: glibc's AVX string functions end with vzeroupper. */
+ * load and the return to the program: glibc's AVX string functions end with vzeroupper. p: 256 bytes, all written. */
 #ifdef __x86_64__
 #define TT_YMM_EACH(X) X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7) X(8) X(9) X(10) X(11) X(12) X(13) X(14) X(15)
 #else
@@ -1568,7 +1567,14 @@ void tt_xstate_raise(CONTEXT *c, const uint8_t *ymmh)
 #endif
 #define TT_YMM_SAVE(n) "vextractf128 $1, %%ymm" #n ", " #n "*16(%0)\n"
 #define TT_YMM_LOAD(n) "vinsertf128 $1, " #n "*16(%0), %%ymm" #n ", %%ymm" #n "\n"
-__attribute__((noinline)) void tt_ymmh_save(uint8_t *p) { __asm__ volatile(TT_YMM_EACH(TT_YMM_SAVE) : : "r"(p) : "memory"); }
+__attribute__((noinline)) void tt_ymmh_save(uint8_t *p)
+{
+    __asm__ volatile(TT_YMM_EACH(TT_YMM_SAVE) : : "r"(p) : "memory");
+    if (!TT_64) {   /* YMM8-15: none in 32-bit code (bug: left as they were). Not memset: the XMM registers are still the program's */
+        uint8_t *hi = p + 128; unsigned n = 32;
+        __asm__ volatile("rep stosl" : "+D"(hi), "+c"(n) : "a"(0) : "memory");
+    }
+}
 __attribute__((noinline)) void tt_ymmh_load(const uint8_t *p) { __asm__ volatile(TT_YMM_EACH(TT_YMM_LOAD) : : "r"(p) : "memory"); }
 
 /* the two CONTEXT layouts both architectures' Rtl*ExtendedContext and InitializeContext take (x64 and x86, as
