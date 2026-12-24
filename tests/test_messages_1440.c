@@ -4,7 +4,8 @@
  *   own    the loops of Titania's own that ask with a window or a range leave the program its WM_QUIT (CM-3, CM-4), and a timer or a
  *          paint nobody takes does not keep them running; a message box inside such a wait sees the WM_QUIT, too (MSG14-6); the same
  *          timer and paint beside a program's PeekMessage of keys and WaitMessage (MSG14-5), which leaves it new for GetQueueStatus and
- *          MsgWaitForMultipleObjects (MSGR2-1); two fibers inside such loops that end in crossed order (MSGR2-3)
+ *          MsgWaitForMultipleObjects (MSGR2-1), also after a PeekMessage of other classes (MSGR3-1); the same beside
+ *          MsgWaitForMultipleObjects in place of WaitMessage (MSGR3-2); two fibers inside such loops that end in crossed order (MSGR2-3)
  *   timers GetMessage with a window waits for the soonest of its timers, however many others there are (MSGQ-3)
  *   inside a window procedure that runs inside MsgWaitForMultipleObjects and looks at the queue: the wait still ends (CM-12)
  *   hook   SendInput answers messages at once while a low-level hook runs, and stops waiting at the time limit (SM-1) */
@@ -242,14 +243,17 @@ static DWORD WINAPI end_drag_late(void *h)   /* no time to measure: a loaded PC 
     SendInput(1, &in, sizeof in);
     return 0;
 }
-static BOOL drag_until_quit(HWND h, POINT at)   /* FALSE: DragDetect went on until the button came up */
+static BOOL drag_until_quit(HWND h, POINT at)   /* FALSE: DragDetect waited, or went on until the button came up */
 {
     HANDLE t = CreateThread(NULL, 0, end_drag_late, NULL, 0, NULL);
-    BOOL drag = DragDetect(h, at);
+    BOOL drag, waited;
+    InvalidateRect(h, NULL, TRUE);
+    drag = DragDetect(h, at);
+    waited = LOWORD(GetQueueStatus(QS_PAINT)) != QS_PAINT;   /* its first PeekMessage after a wait makes the paint old */
     SetEvent(drag_ended);
     WaitForSingleObject(t, INFINITE);
     CloseHandle(t);
-    return !drag && !released;
+    return !drag && !released && !waited;
 }
 /* two fibers of one thread, each inside a DragDetect: a sent message's procedure in the first one's switches to the second, in the
  * second one's back; so the first one's PeekMessage ends before the second one's, which began later */
@@ -313,15 +317,31 @@ static void new_after_wait(UINT qs, const char *what)
     s = GetQueueStatus(qs);
     CHECK(LOWORD(s) == 0 && HIWORD(s) == qs, "the second GetQueueStatus (%s): %08lx", what, s);
 }
-static DWORD WINAPI post_end(void *h) { Sleep(200); PostMessageW((HWND)h, WM_APP, 0, 0); return 0; }
-static int wait_turns(HWND h)   /* PeekMessage of the keys and WaitMessage, until a message comes 200 ms later */
+/* so it is after a PeekMessage that asks for other classes only: "take the posted ones, then go on; none: take everything" */
+static void new_after_peek(UINT qs, UINT pm, const char *what)
+{
+    MSG m;
+    DWORD s;
+    WaitMessage();
+    CHECK(!PeekMessageW(&m, NULL, 0, 0, PM_REMOVE | pm), "PeekMessage with %x beside %s: %x", pm, what, m.message);
+    s = MsgWaitForMultipleObjects(0, NULL, FALSE, 0, qs);
+    CHECK(s == WAIT_OBJECT_0, "WaitMessage, PeekMessage with %x, MsgWaitForMultipleObjects beside %s: %lu", pm, what, s);
+}
+static DWORD end_after;
+static DWORD WINAPI post_end(void *h) { Sleep(end_after); PostMessageW((HWND)h, WM_APP, 0, 0); return 0; }
+enum { WAITMESSAGE, MSGWAIT, PEEK_CLASS };
+static int wait_turns(HWND h, int way)   /* PeekMessage of the keys and WaitMessage, until a message comes end_after ms later */
 {
     MSG m;
     int n = 0;
+    end_after = way == WAITMESSAGE ? 200 : 50;
     CloseHandle(CreateThread(NULL, 0, post_end, h, 0, NULL));
     while (!PeekMessageW(&m, h, WM_APP, WM_APP, PM_REMOVE)) {
+        if (way == PEEK_CLASS) PeekMessageW(&m, NULL, 0, 0, PM_REMOVE | PM_QS_SENDMESSAGE);
         while (PeekMessageW(&m, NULL, WM_KEYFIRST, WM_KEYLAST, PM_REMOVE)) {}
-        if (n++ < 1000) WaitMessage(); else Sleep(10);
+        if (n++ >= 1000) Sleep(10);
+        else if (way == MSGWAIT) MsgWaitForMultipleObjects(0, NULL, FALSE, INFINITE, QS_ALLINPUT);
+        else WaitMessage();
     }
     return n;
 }
@@ -436,8 +456,8 @@ static void test_own(void)
     SetTimer(srv, 1, 10, NULL);
     InvalidateRect(top, NULL, TRUE);
     Sleep(20);
-    CloseHandle(CreateThread(NULL, 0, end_drag, NULL, 0, NULL));
     t0 = GetTickCount64(); c0 = cpu_ms();
+    CloseHandle(CreateThread(NULL, 0, end_drag, NULL, 0, NULL));
     CHECK(!DragDetect(top, at), "DragDetect");
     c0 = cpu_ms() - c0; t0 = GetTickCount64() - t0;
     CHECK(t0 >= 150 && c0 < 60, "DragDetect ran for %llu of %llu ms", c0, t0);
@@ -447,15 +467,25 @@ static void test_own(void)
     drain();
     Sleep(20);
     new_after_wait(QS_TIMER, "a timer");
-    r = (DWORD)wait_turns(srv);
-    CHECK(r < 50, "WaitMessage beside a timer that is due: %lu turns", r);
+    for (int way = WAITMESSAGE; way <= PEEK_CLASS; way++) {
+        r = (DWORD)wait_turns(srv, way);
+        CHECK(r < 50, "waiting (%d) beside a timer that is due: %lu turns", way, r);
+        drain();
+        Sleep(20);
+    }
+    new_after_peek(QS_TIMER, PM_QS_SENDMESSAGE, "a timer");
     KillTimer(srv, 1);
     drain();
     InvalidateRect(top, NULL, TRUE);
     new_after_wait(QS_PAINT, "a paint");
+    for (int way = WAITMESSAGE; way <= PEEK_CLASS; way++) {
+        InvalidateRect(top, NULL, TRUE);
+        r = (DWORD)wait_turns(srv, way);
+        CHECK(r < 50, "waiting (%d) beside a paint: %lu turns", way, r);
+    }
+    drain();
     InvalidateRect(top, NULL, TRUE);
-    r = (DWORD)wait_turns(srv);
-    CHECK(r < 50, "WaitMessage beside a paint: %lu turns", r);
+    new_after_peek(QS_PAINT, PM_QS_POSTMESSAGE, "a paint");
     SetTimer(srv, 1, 10, NULL);
 
     /* COM's wait, too */

@@ -765,7 +765,16 @@ static bool peek_queue(bool quit_stays, MSG *out, HWND filter, UINT fmin, UINT f
     struct tt_msgq *q = my_queue();
     uint32_t mask = 0xFFFF, clear_mask = ~0u;
     const uint32_t narrowed = fmin | fmax | qsmask;
-    if (__builtin_expect(narrowed, 0)) { uint32_t both = narrowed_masks(qsmask, fmin, fmax); mask = both & 0xFFFF; clear_mask = both >> 16 | (__atomic_load_n(&q->changed, __ATOMIC_RELAXED) >> 16 & (QS_TIMER_ | QS_PAINT_)) | 0xFFFF0000u; }   /* (changed >> 16: tt_WaitMessage's marks) */
+    if (__builtin_expect(narrowed, 0)) {
+        if (qsmask) {   /* the other classes stay new and keep their marks (<< 16, tt_MsgWaitForMultipleObjectsEx) for the next peek with a range */
+            uint32_t both = narrowed_masks(qsmask, fmin, fmax);
+            mask = both & 0xFFFF; clear_mask = both >> 16 | (both & 0xFFFF0000u);
+        } else {
+            const uint32_t ch = __atomic_load_n(&q->changed, __ATOMIC_RELAXED), fresh = (QS_TIMER_ | QS_PAINT_) & ~(ch >> 16);
+            clear_mask = ~fresh;
+            if (ch & fresh) clear_mask |= narrowed_masks(0, fmin, fmax) >> 16;
+        }
+    }
     /* the "new" bits go before the sent messages are handled: one sent meanwhile keeps its
      * QS_SENDMESSAGE (bug: cleared after, a message sent in between was neither handled nor new, and
      * MsgWaitForMultipleObjects slept while the sender waited) */
@@ -1643,19 +1652,14 @@ static WINAPI DWORD tt_MsgWaitForMultipleObjectsEx(DWORD n, const HANDLE *hs, DW
     if (mw_mask) __atomic_sub_fetch(&me->msg_waiting, 1, __ATOMIC_RELEASE);
     mw_mask = saved_mask; mw_available = saved_avail;
     __atomic_store_n(&q->last_pump_100ns, now_100ns(), __ATOMIC_RELEASE);
+    /* A timer or a paint that is new now gets a mark, << 16 in q->changed: new for the next look, but the next PeekMessage with a range
+     * makes it old even when it leaves it out (else a loop of both never slept) */
+    if (uint32_t seen = __atomic_load_n(&q->changed, __ATOMIC_ACQUIRE) & (QS_TIMER_ | QS_PAINT_)) __atomic_or_fetch(&q->changed, seen << 16, __ATOMIC_ACQ_REL);
     return r;
 }
 static WINAPI DWORD tt_MsgWaitForMultipleObjects(DWORD n, const HANDLE *hs, BOOL all, DWORD ms, DWORD mask) { return tt_MsgWaitForMultipleObjectsEx(n, hs, ms, mask, all ? 1 : 0); }
-/* until something new arrives (as MsgWaitForMultipleObjectsEx(0, NULL, INFINITE, QS_ALLINPUT, 0)). A timer or a paint that is new now gets a
- * mark, << 16 in q->changed: new for the next look, but the next PeekMessage makes it old even when it leaves it out (else a loop of
- * both never slept) */
-static WINAPI BOOL tt_WaitMessage(void)
-{
-    tt_MsgWaitForMultipleObjectsEx(0, NULL, INFINITE, 0x1CFF /* QS_ALLINPUT */, 0);
-    struct tt_msgq *q = my_queue();
-    if (uint32_t seen = __atomic_load_n(&q->changed, __ATOMIC_ACQUIRE) & (QS_TIMER_ | QS_PAINT_)) __atomic_or_fetch(&q->changed, seen << 16, __ATOMIC_ACQ_REL);
-    return TRUE;
-}
+/* until something new arrives (as MsgWaitForMultipleObjectsEx(0, NULL, INFINITE, QS_ALLINPUT, 0)) */
+static WINAPI BOOL tt_WaitMessage(void) { tt_MsgWaitForMultipleObjectsEx(0, NULL, INFINITE, 0x1CFF /* QS_ALLINPUT */, 0); return TRUE; }
 /* MAKELONG(new since the last look, in the queue now) for the classes asked; the new ones are reported once */
 static WINAPI __attribute__((noinline, cold)) DWORD get_queue_status_slow(UINT f)
 {
