@@ -11179,3 +11179,7 @@ src/shell_ext.cpp       ^test_processes_2_1440 (rights|busy|kinds)\b
 src/sync.cpp            ^test_p7p_packaging_prefix_1440\b
 tests/processes_2.sh    ^test_processes_2_1440 (search|quiet)\b
 tests/test_processes_2_1440.c ^test_processes_2_1440\b
+# test_registry_answers_1440: recorded answers of the registry (notifications, hive files in use, NULL SACL), when the hive file is written
+src/registry.cpp                 ^test_registry_answers_1440\b
+src/util/sa_copy.h               ^test_registry_answers_1440\b
+tests/test_registry_answers_1440.c ^test_registry_answers_1440\b

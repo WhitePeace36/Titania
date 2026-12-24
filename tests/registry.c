@@ -697,9 +697,9 @@ static void test_trees(void)
     /* RegLoadKey / RegUnLoadKey: a hive file below HKLM, changes written back */
     RegDeleteTreeA(HKEY_LOCAL_MACHINE, "TitaniaLoaded"); RegDeleteKeyA(HKEY_LOCAL_MACHINE, "TitaniaLoaded");
     CHECK(RegLoadKeyA(HKEY_LOCAL_MACHINE, "TitaniaLoaded", "") == ERROR_INVALID_PARAMETER, "RegLoadKey without file");
-    CHECK(RegLoadKeyA(root, "TitaniaLoaded", file) == ERROR_INVALID_PARAMETER, "RegLoadKey below another key");
+    CHECK(RegLoadKeyA(root, "TitaniaLoaded", file) == ERROR_ACCESS_DENIED, "RegLoadKey below another key");   /* Win11 26100, q1440.hives.load.root_is_a_subkey */
     CHECK(RegLoadKeyA(HKEY_LOCAL_MACHINE, "TitaniaLoaded", file) == 0, "RegLoadKey");
-    CHECK(RegLoadKeyA(HKEY_LOCAL_MACHINE, "TitaniaLoaded", file) == ERROR_ALREADY_EXISTS, "RegLoadKey twice");
+    CHECK(RegLoadKeyA(HKEY_LOCAL_MACHINE, "TitaniaLoaded", file) == 0, "RegLoadKey twice");   /* Win11 26100, q1440.hive.HKLM_same_name_twice */
     CHECK(get_dword(HKEY_LOCAL_MACHINE, "TitaniaLoaded\\subkey2", "value") == 4, "loaded hive contents");
     CHECK(RegCreateKeyA(HKEY_LOCAL_MACHINE, "TitaniaLoaded\\Sub", &k) == 0, "non-volatile key in a loaded hive");
     put_dword(k, NULL, "Inner", 7);
@@ -2657,7 +2657,7 @@ static void test_keys_588b(void)
         }
     }
 
-    /* notifications: an ended thread's IO_STATUS_BLOCK gets 10Bh (recorded: q1440.notify.event); a synchronous call's event is set; an agnostic one's APC comes */
+    /* notifications: an ended thread's IO_STATUS_BLOCK gets 10Bh (recorded: q1440.notify.event); a synchronous call's event is set; an agnostic one takes no APC */
     static LONG_PTR io[2]; HANDLE ev = CreateEventW(NULL, TRUE, TRUE, NULL), t;
     w588b.k = k; w588b.ev = ev; w588b.io = io; w588b.async = TRUE; w588b.flags = 0; w588b.apc = FALSE; w588b.exit_now = FALSE; w588b.stack_io = FALSE; io[0] = 0x55;
     t = CreateThread(NULL, 0, notify_thread_b, NULL, 0, NULL); WaitForSingleObject(t, INFINITE); CloseHandle(t);
@@ -2666,18 +2666,21 @@ static void test_keys_588b(void)
     t = CreateThread(NULL, 0, notify_thread_b, NULL, 0, NULL); CHECK(WaitForSingleObject(t, 200) == WAIT_TIMEOUT && WaitForSingleObject(ev, 0) == WAIT_TIMEOUT, "waits");
     RegCreateKeyW(k, L"n1", &k2); RegCloseKey(k2);
     CHECK(WaitForSingleObject(t, 5000) == 0 && WaitForSingleObject(ev, 1000) == 0 && (LONG)io[0] == 0x10C, "event of a synchronous call %lx", (LONG)io[0]); CloseHandle(t);
-    w588b.async = TRUE; w588b.flags = REG_NOTIFY_THREAD_AGNOSTIC; w588b.apc = TRUE; apc588 = 0; io[0] = 0x55;
-    t = CreateThread(NULL, 0, notify_thread_b, NULL, 0, NULL);
-    for (int i = 0; i < 1000 && (LONG)*(volatile LONG_PTR *)io != 0x103; i++) Sleep(5);
-    RegCreateKeyW(k, L"n2", &k2); RegCloseKey(k2);
-    CHECK(WaitForSingleObject(t, 5000) == 0 && apc588 == 77, "agnostic, with an APC %d", apc588); CloseHandle(t);
-    /* L11: agnostic watch whose registering thread exited still writes off-stack IO_STATUS_BLOCK, drops on-stack one */
-    w588b.async = TRUE; w588b.flags = REG_NOTIFY_THREAD_AGNOSTIC; w588b.apc = TRUE; w588b.exit_now = TRUE; w588b.stack_io = FALSE; io[0] = 0x55;
-    t = CreateThread(NULL, 0, notify_thread_b, NULL, 0, NULL); WaitForSingleObject(t, INFINITE); CloseHandle(t);
-    CHECK(w588b.r == 0x103 && (LONG)io[0] == 0x103 && WaitForSingleObject(ev, 0) == WAIT_TIMEOUT, "agnostic exited armed %lx %lx", w588b.r, (LONG)io[0]);
+    /* agnostic with an event and an APC: refused, nothing is written, in the thread itself and once it has ended (Win11 26100,
+     * q1440.notify.NtNotifyChangeKey.thread_agnostic.event_and_APC.same_thread, .the_thread_ends) */
+    w588b.async = TRUE; w588b.flags = REG_NOTIFY_THREAD_AGNOSTIC; w588b.apc = TRUE; w588b.exit_now = TRUE; apc588 = 0; io[0] = 0x55; ResetEvent(ev);
+    notify_thread_b(NULL); RegCreateKeyW(k, L"n2", &k2); RegCloseKey(k2); SleepEx(0, TRUE);
+    CHECK(w588b.r == (LONG)0xC000000D && !apc588 && io[0] == 0x55 && WaitForSingleObject(ev, 0) == WAIT_TIMEOUT, "agnostic, with an APC %lx %d %lx", w588b.r, apc588, (LONG)io[0]);
+    w588b.r = 0; t = CreateThread(NULL, 0, notify_thread_b, NULL, 0, NULL); WaitForSingleObject(t, INFINITE); CloseHandle(t);
     RegCreateKeyW(k, L"n3", &k2); RegCloseKey(k2);
-    CHECK(WaitForSingleObject(ev, 5000) == 0 && (LONG)io[0] == 0x10C, "agnostic exited off-stack iosb %lx", (LONG)io[0]);
-    w588b.apc = FALSE; w588b.stack_io = TRUE;
+    CHECK(w588b.r == (LONG)0xC000000D && !apc588 && io[0] == 0x55 && WaitForSingleObject(ev, 0) == WAIT_TIMEOUT, "agnostic, with an APC, exited %lx %d %lx", w588b.r, apc588, (LONG)io[0]);
+    /* L11: with the event alone it stays armed when its thread has ended; the block is never written (.thread_agnostic.event.the_thread_ends) */
+    w588b.apc = FALSE;
+    t = CreateThread(NULL, 0, notify_thread_b, NULL, 0, NULL); WaitForSingleObject(t, INFINITE); CloseHandle(t);
+    CHECK(w588b.r == 0x103 && io[0] == 0x55 && WaitForSingleObject(ev, 0) == WAIT_TIMEOUT, "agnostic exited armed %lx %lx", w588b.r, (LONG)io[0]);
+    RegCreateKeyW(k, L"n3b", &k2); RegCloseKey(k2);
+    CHECK(WaitForSingleObject(ev, 5000) == 0 && io[0] == 0x55, "agnostic exited off-stack iosb %lx", (LONG)io[0]);
+    w588b.stack_io = TRUE;
     t = CreateThread(NULL, 0, notify_thread_b, NULL, 0, NULL); WaitForSingleObject(t, INFINITE); CloseHandle(t);
     CHECK(w588b.r == 0x103 && WaitForSingleObject(ev, 0) == WAIT_TIMEOUT, "agnostic exited stack iosb armed %lx", w588b.r);
     RegCreateKeyW(k, L"n4", &k2); RegCloseKey(k2);
