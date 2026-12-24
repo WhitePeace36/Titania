@@ -1,0 +1,279 @@
+/*
+ * Waits for waitable timers, and what NtQueryTimer, NtSetTimer and NtCancelTimer say about them (src/sync.cpp, src/ntdll_obj.cpp).
+ *
+ *  - cost (HOT-9): a thread that waits for a timer of its own process is woken once, by itself. Bug: a helper thread was woken when the
+ *    timer was set and again when it was due, and then it woke the waiter; a timer that was set and cancelled woke it too.
+ *  - orders: what other threads and processes do to a timer meanwhile: set again (sooner, later), cancel, a second waiter, a waiter that is
+ *    suspended or ended, a routine, other objects in the same wait, a time limit, a wait completion packet, a child process.
+ *
+ * No check here needs a computer that is not busy: a time is only ever a lower limit, or 10 s for something that takes milliseconds.
+ */
+#include <windows.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdbool.h>
+
+static volatile LONG fails;
+#define CHECK(c, ...) do { if (!(c)) { printf("FAIL line %d: %s: ", __LINE__, #c); printf(__VA_ARGS__); printf("\n"); InterlockedIncrement(&fails); } } while (0)
+#define NT(ret, name, args) ret (NTAPI *name) args = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), #name)
+#define LONG_MS 10000
+#define HIGH_RES 2
+
+typedef struct { LARGE_INTEGER left; BOOLEAN on; } timer_info;
+static NTSTATUS (NTAPI *NtSetTimer_)(HANDLE, LARGE_INTEGER *, void *, void *, BOOLEAN, LONG, BOOLEAN *);
+static NTSTATUS (NTAPI *NtCancelTimer_)(HANDLE, BOOLEAN *);
+static NTSTATUS (NTAPI *NtQueryTimer_)(HANDLE, int, void *, ULONG, ULONG *);
+static int (WINAPI *queued)(HANDLE);   /* TITANIA_TEST_HOOKS: wait-list entries of a thread */
+
+static double now_ms(void) { LARGE_INTEGER q, f; QueryPerformanceCounter(&q); QueryPerformanceFrequency(&f); return (double)q.QuadPart * 1000 / (double)f.QuadPart; }
+static void set(HANDLE t, double ms, LONG period)
+{
+    LARGE_INTEGER due = { .QuadPart = -(LONGLONG)(ms * 10000) };
+    CHECK(SetWaitableTimer(t, &due, period, NULL, NULL, FALSE), "error %lu", GetLastError());
+}
+static HANDLE timer(int manual, int high) { HANDLE t = CreateWaitableTimerExW(NULL, NULL, (manual ? 1 : 0) | (high ? HIGH_RES : 0), TIMER_ALL_ACCESS); CHECK(t, "error %lu", GetLastError()); return t; }
+
+/* the times the helper thread went to sleep, from Linux's /proc; 0: there is none */
+static long helper_sleeps(void)
+{
+    WIN32_FIND_DATAA fd; char p[MAX_PATH], line[256]; long n = 0;
+    HANDLE f = FindFirstFileA("Z:\\proc\\self\\task\\*", &fd);
+    CHECK(f != INVALID_HANDLE_VALUE, "no /proc: error %lu", GetLastError());
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    do {
+        if (fd.cFileName[0] == '.') continue;
+        snprintf(p, sizeof p, "Z:\\proc\\self\\task\\%s\\status", fd.cFileName);
+        FILE *s = fopen(p, "rb"); int mine = 0;
+        while (s && fgets(line, sizeof line, s)) {
+            if (!strncmp(line, "Name:", 5)) mine = strstr(line, "tt-timers") != NULL;
+            if (mine && !strncmp(line, "voluntary_ctxt_switches:", 24)) n = atol(line + 24);
+        }
+        if (s) fclose(s);
+    } while (FindNextFileA(f, &fd));
+    FindClose(f);
+    return n;
+}
+static void test_cost(void)
+{
+    for (int high = 0; high < 2; high++) for (int c = 0; c < 4; c++) {
+        static const char *const name[] = { "set, wait", "periodic, wait", "set, cancel", "set, wait for it or an event" };
+        HANDLE h[2] = { CreateEventW(NULL, FALSE, FALSE, NULL), timer(0, high) }, t = h[1];
+        long before = helper_sleeps();
+        if (c == 1) set(t, 2, 2);
+        for (int i = 0; i < 60; i++) {
+            if (c != 1) set(t, 2, 0);
+            if (c == 2) CHECK(CancelWaitableTimer(t), "cancel");
+            else if (c == 3) CHECK(WaitForMultipleObjects(2, h, FALSE, LONG_MS) == 1, "%s", name[c]);
+            else CHECK(WaitForSingleObject(t, LONG_MS) == WAIT_OBJECT_0, "%s", name[c]);
+        }
+        long n = helper_sleeps() - before;
+        printf("%s%s: the helper thread woke %ld times in 60 waits\n", name[c], high ? " (high resolution)" : "", n);
+        CHECK(n < 10, "%s, high %d: %ld", name[c], high, n);
+        CancelWaitableTimer(t);
+        CloseHandle(h[0]); CloseHandle(t);
+    }
+}
+
+typedef struct { HANDLE h[2]; DWORD n, all, limit, got; double at; int msg, alertable; } waiter;
+static DWORD WINAPI wait_thread(void *p)
+{
+    waiter *w = p;
+    w->got = w->msg ? MsgWaitForMultipleObjects(w->n, w->h, w->all, w->limit, QS_ALLINPUT) : WaitForMultipleObjectsEx(w->n, w->h, w->all, w->limit, w->alertable);
+    w->at = now_ms();
+    return 0;
+}
+static HANDLE start(waiter *w)   /* until it is in its wait, or already out of it */
+{
+    HANDLE t = CreateThread(NULL, 0, wait_thread, w, 0, NULL);
+    CHECK(t, "thread");
+    while (queued(t) != (int)w->n && WaitForSingleObject(t, 0)) SwitchToThread();
+    return t;
+}
+static void ended(HANDLE t, const waiter *w, DWORD want, const char *what)
+{
+    CHECK(WaitForSingleObject(t, LONG_MS) == WAIT_OBJECT_0, "%s: still waiting", what);
+    CHECK(w->got == want, "%s: %#lx", what, w->got);
+    CloseHandle(t);
+}
+static volatile LONG routines;
+static void CALLBACK routine(void *arg, DWORD lo, DWORD hi) { (void)arg; (void)lo; (void)hi; routines++; }
+static void test_orders(void)
+{
+    for (int high = 0; high < 2; high++) for (int manual = 0; manual < 2; manual++) {
+        char what[64]; snprintf(what, sizeof what, "%s%s", manual ? "manual" : "auto", high ? ", high resolution" : "");
+        HANDLE t = timer(manual, high), ev = CreateEventW(NULL, TRUE, FALSE, NULL), th, th2;
+        double at;
+#define W(...) (waiter){ .h = { t }, .n = 1, .limit = 3 * LONG_MS, ##__VA_ARGS__ }
+
+        /* set again by another thread during the wait: sooner, later */
+        waiter a = W(), b = W();
+        set(t, 3600000, 0); th = start(&a); set(t, 3, 0); ended(th, &a, 0, what);
+        /* (on a busy computer the first time can be over before the second one is set: then with more time) */
+        for (double ms = 20, first;; ms *= 2) {
+            first = now_ms(); set(t, ms, 0); a = W(); th = start(&a); at = now_ms(); set(t, 3 * ms, 0);
+            if (now_ms() - first >= ms) { ended(th, &a, 0, what); WaitForSingleObject(t, (DWORD)(4 * ms)); continue; }
+            ended(th, &a, 0, what);
+            CHECK(a.at - at > 3 * ms - 0.1, "%s: after %.1f ms, set to %.0f", what, a.at - at, 3 * ms);
+            break;
+        }
+        /* cancelled during the wait: its old time ends nothing, a new one does */
+        for (double ms = 20, first;; ms *= 2) {
+            first = now_ms(); set(t, ms, 0); a = W(); th = start(&a); CancelWaitableTimer(t);
+            bool in_time = now_ms() - first < ms;
+            if (in_time) CHECK(WaitForSingleObject(th, (DWORD)(2 * ms)) == WAIT_TIMEOUT, "%s: ended by a cancelled timer", what);
+            set(t, 1, 0); ended(th, &a, 0, what);
+            if (in_time) break;
+        }
+
+        /* two threads: one expiry is for one of them, or for both */
+        set(t, 20, 0); a = W(); b = W(); th = start(&a); th2 = start(&b);
+        CHECK(WaitForSingleObject(th, LONG_MS) == WAIT_OBJECT_0, "%s: the first waiter comes first", what);
+        if (!manual) { CHECK(WaitForSingleObject(th2, 40) == WAIT_TIMEOUT, "%s: one expiry ended two waits", what); set(t, 1, 0); }
+        ended(th, &a, 0, what); ended(th2, &b, 0, what);
+        /* the first one gives up: the other one stays */
+        set(t, 3600000, 0); a = W(.limit = 10); b = W(); th = start(&a); th2 = start(&b);
+        ended(th, &a, WAIT_TIMEOUT, what); set(t, 1, 0); ended(th2, &b, 0, what);
+        set(t, 30, 0); a = W(.limit = 1); b = W(); th = start(&a); th2 = start(&b);
+        CHECK(WaitForSingleObject(th, LONG_MS) == 0 && WaitForSingleObject(th2, a.got ? LONG_MS : 0) == (a.got || manual ? 0 : WAIT_TIMEOUT), "%s: the other one", what);
+        if (!a.got && !manual) set(t, 1, 0);
+        ended(th, &a, a.got, what); ended(th2, &b, 0, what);
+
+        /* a time limit before the due time, then the rest of it; an event before it */
+        at = now_ms(); set(t, 40, 0);
+        CHECK(WaitForSingleObject(t, 5) == WAIT_TIMEOUT || now_ms() - at > 39, "%s: before it was due", what);
+        CHECK(WaitForSingleObject(t, LONG_MS) == WAIT_OBJECT_0 && now_ms() - at > 39, "%s: %.1f ms", what, now_ms() - at);
+        set(t, 3600000, 0); a = (waiter){ .h = { t, ev }, .n = 2, .limit = 3 * LONG_MS }; th = start(&a); SetEvent(ev); ended(th, &a, 1, what);
+        CHECK(WaitForSingleObject(t, 0) == WAIT_TIMEOUT, "%s: set again and not due", what);
+        /* for all: the event is set, the timer comes; the timer has come, the event is set later */
+        set(t, 5, 0); CHECK(WaitForMultipleObjects(2, (HANDLE[]){ ev, t }, TRUE, LONG_MS) == 0, "%s: all", what);
+        ResetEvent(ev); set(t, 5, 0); a = (waiter){ .h = { t, ev }, .n = 2, .all = 1, .limit = 3 * LONG_MS }; th = start(&a);
+        CHECK(WaitForSingleObject(th, 30) == WAIT_TIMEOUT, "%s: all, without the event", what); SetEvent(ev); ended(th, &a, 0, what);
+        ResetEvent(ev);
+        /* a message wait, SignalObjectAndWait */
+        set(t, 5, 0); a = W(.msg = 1); th = start(&a); ended(th, &a, 0, what);
+        set(t, 5, 0); CHECK(SignalObjectAndWait(ev, t, LONG_MS, FALSE) == WAIT_OBJECT_0 && WaitForSingleObject(ev, 0) == 0, "%s: SignalObjectAndWait", what);
+        ResetEvent(ev);
+
+        /* nobody waits: it has expired when somebody asks */
+        set(t, 1, 0); Sleep(5); CHECK(WaitForSingleObject(t, 0) == WAIT_OBJECT_0, "%s: asked after it was due", what);
+        CHECK(WaitForSingleObject(t, 0) == (manual ? WAIT_OBJECT_0 : WAIT_TIMEOUT), "%s: asked twice", what);
+        /* due and nobody saw it: a cancel leaves it signaled, a new time does not */
+        set(t, 1, 0); Sleep(5); CancelWaitableTimer(t); CHECK(WaitForSingleObject(t, 0) == WAIT_OBJECT_0, "%s: cancelled after it was due", what);
+        set(t, 1, 0); Sleep(5); set(t, 3600000, 0); CHECK(WaitForSingleObject(t, 0) == WAIT_TIMEOUT, "%s: set again after it was due", what);
+
+        /* periodic: every tick, on the beat of the first one, also after a pause */
+        at = now_ms(); set(t, 5, 5);
+        if (!manual) for (int i = 1; i <= 8; i++) {
+            CHECK(WaitForSingleObject(t, LONG_MS) == WAIT_OBJECT_0, "%s: tick %d", what, i);
+            CHECK(now_ms() - at > 5 * i - 0.1, "%s: tick %d after %.2f ms", what, i, now_ms() - at);
+        } else { CHECK(WaitForSingleObject(t, LONG_MS) == WAIT_OBJECT_0, "%s", what); Sleep(12); CHECK(WaitForSingleObject(t, 0) == WAIT_OBJECT_0, "%s: stays", what); }
+        CancelWaitableTimer(t); WaitForSingleObject(t, 0);
+
+        /* the waiter is suspended while the timer comes, which is then set again: its wait ended at that time */
+        set(t, 30, 0); a = W(); th = start(&a); SuspendThread(th); { CONTEXT c = { .ContextFlags = CONTEXT_CONTROL }; GetThreadContext(th, &c); }
+        Sleep(40); set(t, 3600000, 0); ResumeThread(th); ended(th, &a, 0, what);
+        /* suspended for several ticks: the first ends its wait, the next one is for whoever asks */
+        set(t, 20, 20); a = W(); th = start(&a); SuspendThread(th); { CONTEXT c = { .ContextFlags = CONTEXT_CONTROL }; GetThreadContext(th, &c); }
+        Sleep(70); CHECK(WaitForSingleObject(t, 0) == WAIT_OBJECT_0, "%s: a second tick", what);
+        CancelWaitableTimer(t); ResumeThread(th); ended(th, &a, 0, what); WaitForSingleObject(t, 0);
+        /* suspended: others go on */
+        set(t, 30, 0); a = W(); th = start(&a); SuspendThread(th); { CONTEXT c = { .ContextFlags = CONTEXT_CONTROL }; GetThreadContext(th, &c); }
+        b = W(); th2 = start(&b); if (!manual) { Sleep(35); set(t, 1, 0); } ended(th2, &b, 0, what); ResumeThread(th); ended(th, &a, 0, what);
+        /* ended: the timer is still there for the next one */
+        set(t, 30, 0); a = W(); th = start(&a); TerminateThread(th, 7); WaitForSingleObject(th, LONG_MS); CloseHandle(th);
+        CHECK(WaitForSingleObject(t, LONG_MS) == WAIT_OBJECT_0, "%s: after the end of the waiter", what);
+        /* its last handle is closed during the wait */
+        HANDLE t2 = timer(manual, high); set(t2, 20, 0); a = W(.h = { t2 }); th = start(&a); CloseHandle(t2); ended(th, &a, 0, what);
+
+        /* with a routine: it runs on this thread, and the wait ends too */
+        LARGE_INTEGER due = { .QuadPart = -50000 }; routines = 0;
+        CHECK(SetWaitableTimer(t, &due, 0, routine, NULL, FALSE), "routine");
+        CHECK(WaitForSingleObject(t, LONG_MS) == WAIT_OBJECT_0 && routines == 0 && SleepEx(0, TRUE) == WAIT_IO_COMPLETION && routines == 1, "%s: %ld routines", what, routines);
+        CloseHandle(t); CloseHandle(ev);
+    }
+}
+static void CALLBACK pool_wait(void *ev, BOOLEAN timeout) { if (!timeout) SetEvent(ev); }
+static void test_others(const char *exe)   /* those that wait for a timer without a thread of the program: pool, packet, child */
+{
+    HANDLE t = timer(0, 1), ev = CreateEventW(NULL, FALSE, FALSE, NULL), reg = NULL;
+    set(t, 20, 0);
+    CHECK(RegisterWaitForSingleObject(&reg, t, pool_wait, ev, INFINITE, WT_EXECUTEONLYONCE), "register");
+    CHECK(WaitForSingleObject(ev, LONG_MS) == 0, "a registered wait");
+    if (reg) UnregisterWaitEx(reg, INVALID_HANDLE_VALUE);
+
+    NT(NTSTATUS, NtCreateWaitCompletionPacket, (HANDLE *, ACCESS_MASK, void *));
+    NT(NTSTATUS, NtAssociateWaitCompletionPacket, (HANDLE, HANDLE, HANDLE, void *, void *, NTSTATUS, ULONG_PTR, BOOLEAN *));
+    HANDLE port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0), pkt = NULL;
+    CHECK(!NtCreateWaitCompletionPacket(&pkt, MAXIMUM_ALLOWED, NULL), "packet");
+    for (int late = 0; late < 2; late++) {
+        BOOLEAN already = 9; DWORD n; ULONG_PTR key = 0; OVERLAPPED *ov = NULL;
+        set(t, late ? 1 : 20, 0); if (late) Sleep(5);
+        CHECK(!NtAssociateWaitCompletionPacket(pkt, port, t, (void *)5, (void *)6, 0, 0, &already) && already == late, "late %d: already %d", late, already);
+        CHECK(GetQueuedCompletionStatus(port, &n, &key, &ov, LONG_MS) && key == 5 && ov == (void *)6, "late %d: a packet for a timer", late);
+    }
+    CloseHandle(pkt); CloseHandle(port);
+
+    for (int c = 0; c < 3; c++) {   /* set before a child gets it, then not due yet, due already, not due yet and only the child waits */
+        HANDLE m; char cmd[MAX_PATH + 64]; STARTUPINFOA si = { .cb = sizeof si }; PROCESS_INFORMATION pi; DWORD code = 99;
+        DuplicateHandle(GetCurrentProcess(), timer(1, c == 1), GetCurrentProcess(), &m, 0, TRUE, DUPLICATE_SAME_ACCESS);
+        set(m, c == 1 ? 1 : 300, 0); if (c == 1) Sleep(5);
+        waiter a = { .h = { m }, .n = 1, .limit = 3 * LONG_MS };
+        HANDLE th = c ? NULL : start(&a);
+        snprintf(cmd, sizeof cmd, "\"%s\" child %Iu", exe, (size_t)m);
+        CHECK(CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi), "child: error %lu", GetLastError());
+        if (c == 1) CHECK(WaitForSingleObject(m, LONG_MS) == 0, "due before the child got it");
+        else if (!c) ended(th, &a, 0, "a waiter here, the timer is a child's too");
+        CHECK(WaitForSingleObject(pi.hProcess, 3 * LONG_MS) == 0 && GetExitCodeProcess(pi.hProcess, &code) && code == 0, "child %d: %lu", c, code);
+        CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(m);
+    }
+    CloseHandle(t); CloseHandle(ev);
+}
+
+/* "measure": how late a wait of 5 ms ends, and the instructions of the paths that must not change ("event", "address", "srw") */
+static HANDLE ping, pong;
+static DWORD WINAPI ponger(void *p) { for (int n = (int)(INT_PTR)p; n--;) { WaitForSingleObject(ping, INFINITE); SetEvent(pong); } return 0; }
+static int by_value(const void *a, const void *b) { double d = *(const double *)a - *(const double *)b; return d < 0 ? -1 : d > 0; }
+static int measure(const char *what, int n)
+{
+    if (!strcmp(what, "late")) {
+        static double late[200]; HANDLE t = timer(0, 1);
+        for (int i = 0; i < 200; i++) { double at = now_ms(); set(t, 5, 0); WaitForSingleObject(t, INFINITE); late[i] = (now_ms() - at - 5) * 1000; }
+        qsort(late, 200, sizeof *late, by_value);
+        printf("late: median %.1f us, 95 %% %.1f us, worst %.1f us\n", late[100], late[190], late[199]);
+    } else if (!strcmp(what, "timer")) {
+        HANDLE t = timer(0, 1);
+        while (n--) { set(t, 0.1, 0); WaitForSingleObject(t, INFINITE); }
+    } else if (!strcmp(what, "event")) {   /* SetEvent and a wait that does not sleep, then n / 100 that do */
+        ping = CreateEventW(NULL, FALSE, FALSE, NULL); pong = CreateEventW(NULL, FALSE, FALSE, NULL);
+        for (int i = 0; i < n; i++) { SetEvent(ping); WaitForSingleObject(ping, INFINITE); }
+    } else if (!strcmp(what, "sleep")) {   /* waits that run into their limit: the whole of wait_core */
+        ping = CreateEventW(NULL, FALSE, FALSE, NULL);
+        while (n--) WaitForSingleObject(ping, 1);
+    } else if (!strcmp(what, "address")) {
+        static LONG v = 1; LONG other = 0;
+        while (n--) { WaitOnAddress(&v, &other, 4, INFINITE); WakeByAddressSingle(&v); }
+    } else if (!strcmp(what, "srw")) {
+        SRWLOCK l = SRWLOCK_INIT;
+        while (n--) { AcquireSRWLockExclusive(&l); ReleaseSRWLockExclusive(&l); }
+    }
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    const char *part = argc > 1 ? argv[1] : "";
+    NtSetTimer_ = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtSetTimer");
+    NtCancelTimer_ = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtCancelTimer");
+    NtQueryTimer_ = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryTimer");
+    if (!strcmp(part, "child")) return argc < 3 || WaitForSingleObject((HANDLE)(size_t)strtoull(argv[2], NULL, 10), LONG_MS) != 0;
+    if (!strcmp(part, "measure")) return measure(argc > 2 ? argv[2] : "", argc > 3 ? atoi(argv[3]) : 0);
+    queued = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaTestWaitQueued");
+    if (!queued) { printf("FAIL: TitaniaTestWaitQueued is missing\n"); return 1; }
+#define PART(n, call) do { if (!*part || !strcmp(part, n)) call; } while (0)
+    PART("cost", test_cost());
+    PART("orders", test_orders());
+    PART("others", test_others(argv[0]));
+    if (!fails) printf("TEST_TIMER_WAITS_1440 OK\n");
+    return fails != 0;
+}

@@ -2384,7 +2384,15 @@ void tt_thread_wake_msg(tt_thread *t)
 }
 
 /* ---- waiting ---- */
-static WINAPI __attribute__((noinline, cold)) void ms_sock_ev_flush(tt_object *o) { tt_sock_ev_flush(o); }
+static WINAPI __attribute__((noinline)) int64_t timer_look(tt_object *o);
+/* o->sock_ev_dirty is set: look at the object before it is waited for. When it has to be looked at again (CLOCK_MONOTONIC ns);
+ * INT64_MAX: whoever changes it wakes its waiters */
+static WINAPI __attribute__((noinline, cold)) int64_t ms_look_first(tt_object *o)
+{
+    if (o->type == TT_OBJ_TIMER) return timer_look(o);
+    tt_sock_ev_flush(o);
+    return INT64_MAX;
+}
 static WINAPI __attribute__((noinline, cold)) void ms_proc_sync(tt_object *o) { tt_spawn_sync_obj(o); }
 static WINAPI __attribute__((noinline, cold)) bool ms_call_extra(bool (*f)(void)) { return f(); }
 /* Spinning before sleeping. A thread about to sleep in a wait first watches its wait block for
@@ -2467,6 +2475,23 @@ static TT_AI void any_try(tt_wait_q *q, DWORD i)
     punlock(o); ounlock(o);
 }
 
+/* the end of one slice of a wait: 100 ms (a shared mutex) or a timer's due time, a day at most (32-bit time_t) */
+static WINAPI __attribute__((noinline)) void wait_slice(struct timespec *end, bool mutex, int64_t timer_due)
+{
+    ms_now(end);
+    int64_t now = (int64_t)end->tv_sec * 1000000000 + end->tv_nsec, at = now + (mutex ? 100000000 : TT_DUE_MAX_SLEEP_NS);
+    if (timer_due < at) at = timer_due;
+    end->tv_sec = (time_t)(at / 1000000000); end->tv_nsec = (long)(at % 1000000000);
+}
+/* the next due time of those timers among objs that nobody else watches */
+static WINAPI __attribute__((noinline)) int64_t timers_look(tt_object **objs, DWORD count)
+{
+    int64_t next = INT64_MAX;
+    for (DWORD i = 0; i < count; i++)
+        if (objs[i]->type == TT_OBJ_TIMER) { int64_t due = timer_look(objs[i]); if (due < next) next = due; }
+    return next;
+}
+
 /* The wait itself. objs hold references (released by the caller); count may be 0 (a pure sleep
  * on the current-process pseudo handle). sig: SignalObjectAndWait's object, signaled after this
  * thread is on the wait list, so a PulseEvent provoked by the signal still reaches it.
@@ -2483,8 +2508,11 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
     tt_wait_q q;
     q.thread = me; q.tid = me->tid; q.signaled = Q_PENDING; q.all = all ? (extra && count ? 2 : 1) : 0; q.count = count; q.objs = objs; q.ents = NULL; q.nlinked = 0; q.outer = NULL;
     all_locks al;
-    bool poll = false;   /* a shared mutex: its owner may die in another process without telling us */
-    for (DWORD i = 0; i < count; i++) if (objs[i]->sh && objs[i]->type == TT_OBJ_MUTEX) poll = true;
+    enum : uint32_t { POLL_MUTEX = 1, POLL_TIMER = 2 };
+    uint32_t poll = 0;   /* a shared mutex: its owner may die in another process without telling us; a timer nobody else watches */
+    int64_t timer_due;   /* POLL_TIMER */
+    __asm__("" : "=m"(timer_due));   /* (without it no value: a store would be one more instruction for every other wait) */
+    for (DWORD i = 0; i < count; i++) if (objs[i]->sh && objs[i]->type == TT_OBJ_MUTEX) poll = POLL_MUTEX;
     if (all) {
         al.n = (int)count; al.npages = 0;
         for (DWORD i = 0; i < count; i++) {   /* insertion sorts: count <= 64 */
@@ -2595,8 +2623,12 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
         if (count && __atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) == Q_PENDING) {
             __atomic_thread_fence(__ATOMIC_SEQ_CST);
             for (DWORD i = 0; i < count; i++) {
-                if (__builtin_expect(__atomic_load_n(&objs[i]->sock_ev_dirty, __ATOMIC_SEQ_CST) != 0, 0))
-                    ms_sock_ev_flush(objs[i]);
+                if (__builtin_expect(__atomic_load_n(&objs[i]->sock_ev_dirty, __ATOMIC_SEQ_CST) != 0, 0)) {
+                    int64_t due = ms_look_first(objs[i]);
+                    if (due == INT64_MAX) continue;
+                    if (!(poll & POLL_TIMER)) { poll |= POLL_TIMER; timer_due = INT64_MAX; }
+                    if (due < timer_due) timer_due = due;
+                }
             }
         }
         bool spun = false, timed_out = false;
@@ -2652,9 +2684,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
                 pabs = &dl.mono;
             }
             if (poll) {
-                ms_now(&slice_abs);
-                slice_abs.tv_nsec += 100000000L;
-                if (slice_abs.tv_nsec >= 1000000000L) { slice_abs.tv_sec++; slice_abs.tv_nsec -= 1000000000L; }
+                wait_slice(&slice_abs, poll & POLL_MUTEX, poll & POLL_TIMER ? timer_due : INT64_MAX);
                 if (!pabs || slice_abs.tv_sec < pabs->tv_sec || (slice_abs.tv_sec == pabs->tv_sec && slice_abs.tv_nsec < pabs->tv_nsec)) {
                     pabs = &slice_abs;
                     slice = true;
@@ -2666,6 +2696,10 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
                 r = pabs ? ms_futex_wait_abs(&me->wake_seq, seq, pabs) : ms_futex_wait(&me->wake_seq, seq, NULL);
             __atomic_store_n(&me->wake_sleeping, 0, __ATOMIC_RELAXED);
             if (has_timeout && !slice && r != 0 && ms_errno() == ETIMEDOUT && wait_deadline_expired(&dl, true)) timed_out = true;
+            if (slice && (poll & POLL_TIMER)) {
+                timer_due = timers_look(objs, count);   /* (hands a due one to its waiters, this wait too) */
+                if (timer_due == INT64_MAX) poll &= ~(uint32_t)POLL_TIMER;
+            }
             if (slice && !all) for (DWORD i = 0; i < count && __atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) == Q_PENDING; i++) any_try(&q, i);
         }
         /* a signaller that claimed us is still publishing: a few instructions */
@@ -2822,7 +2856,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_multi(DWORD count, co
             for (DWORD k = 0; k < i; k++)
                 if (objs[i] == objs[k]) { drop_all(objs, count); return ms_wait_fail_nt((NTSTATUS)0xC0000030); }
     for (DWORD i = 0; i < count; i++) {
-        if (__builtin_expect(__atomic_load_n(&objs[i]->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) ms_sock_ev_flush(objs[i]);
+        if (__builtin_expect(__atomic_load_n(&objs[i]->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) ms_look_first(objs[i]);
         if (__builtin_expect(objs[i]->type == TT_OBJ_PROCESS && !__atomic_load_n(&objs[i]->u.process.exited, __ATOMIC_ACQUIRE), 0))
             ms_proc_sync(objs[i]);
     }
@@ -2862,7 +2896,7 @@ static TT_AI DWORD wait_single(HANDLE h, DWORD timeout, bool alertable, bool ker
         oref_drop(o);
         return ms_wait_fail_nt(st);
     }
-    if (__builtin_expect(__atomic_load_n(&o->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) ms_sock_ev_flush(o);
+    if (__builtin_expect(__atomic_load_n(&o->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) ms_look_first(o);
     if (__builtin_expect(o->type == TT_OBJ_PROCESS && !__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE), 0))
         ms_proc_sync(o);
     bool tried = false;
@@ -2924,7 +2958,7 @@ WINAPI TT_NOSP NTSTATUS tt_wait_single_nt(HANDLE h, bool alertable, const LONGLO
         if (r == WAIT_TIMEOUT && v > 0) tt_kuser_reach(v);
         return (NTSTATUS)r;
     }
-    if (__builtin_expect(__atomic_load_n(&o->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) ms_sock_ev_flush(o);
+    if (__builtin_expect(__atomic_load_n(&o->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) ms_look_first(o);
     if (__builtin_expect(o->type == TT_OBJ_PROCESS && !__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE), 0))
         ms_proc_sync(o);
     bool tried = false;
@@ -2987,7 +3021,7 @@ WINAPI TT_NOSP NTSTATUS tt_wait_multi_nt(DWORD count, const HANDLE *hs, bool all
             for (DWORD k = 0; k < i; k++)
                 if (objs[i] == objs[k]) { drop_all(objs, count); return (NTSTATUS)0xC0000030; }   /* STATUS_INVALID_PARAMETER_MIX */
     for (DWORD i = 0; i < count; i++) {
-        if (__builtin_expect(__atomic_load_n(&objs[i]->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) ms_sock_ev_flush(objs[i]);
+        if (__builtin_expect(__atomic_load_n(&objs[i]->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) ms_look_first(objs[i]);
         if (__builtin_expect(objs[i]->type == TT_OBJ_PROCESS && !__atomic_load_n(&objs[i]->u.process.exited, __ATOMIC_ACQUIRE), 0))
             ms_proc_sync(objs[i]);
     }
@@ -3097,7 +3131,7 @@ static WINAPI TT_NOSP DWORD tt_SignalObjectAndWait(HANDLE sig, HANDLE w, DWORD m
         DWORD err = o->type == TT_OBJ_FIND ? ERROR_INVALID_HANDLE : ms_soaw_type_mismatch(__builtin_return_address(0));
         oref_drop(o); oref_drop(s); tt_set_last_error(err); return WAIT_FAILED;
     }
-    if (o && __builtin_expect(__atomic_load_n(&o->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) ms_sock_ev_flush(o);
+    if (o && __builtin_expect(__atomic_load_n(&o->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) ms_look_first(o);
     if (o && __builtin_expect(o->type == TT_OBJ_PROCESS && !__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE), 0))
         ms_proc_sync(o);
     DWORD err = 0;
@@ -4062,7 +4096,13 @@ WINAPI TT_NOSP NTSTATUS tt_nt_release_semaphore(HANDLE h, LONG n, LONG *prev)
  * the first to see it due fires it under the page lock and the others find it fired, so a timer keeps running
  * after the process that set it ended, as Windows' kernel timers do. The setter's process queues the
  * completion routine (timer_apc) for the expiries of its set (fires), whoever fired it. CLOCK_MONOTONIC is one
- * clock for all processes. Unnamed timers stay process-local: no page, no extra cost. */
+ * clock for all processes. Unnamed timers stay process-local: no page, no extra cost.
+ * Those that the timer thread is not needed for are not on the list: a process-local timer with a relative due time and no
+ * completion routine, set while nobody waits for it. Its sock_ev_dirty says "look at it first": every wait, poll, query, set
+ * and cancel calls timer_look, which makes a due one expire, and the thread that waits for it sleeps until the due time and
+ * looks again. So a frame limiter's wait costs one wake-up and its set none (bug: three, two of them the timer thread's).
+ * It goes on the list when a second waiter or a wait completion packet joins, or when another process gets it; one that is set
+ * while somebody waits is on it from the start. */
 static pthread_mutex_t timer_lock = PTHREAD_MUTEX_INITIALIZER;
 /* Intrusive O(log N) binary min-heap of armed timers (u.timer.next stores the heap index when u.timer.listed). */
 static tt_object **timer_heap;
@@ -4241,9 +4281,11 @@ static void timer_insert_locked(tt_object *o)
 static void timer_sched_locked(tt_object *o)
 {
     tt_timer_state *s = tt_tms(o);
+    const bool looked_at = s->armed && !o->sh && !s->due_ft && !o->u.timer.apc && !o->wait_head;   /* (above: not on the list) */
+    __atomic_store_n(&o->sock_ev_dirty, looked_at, __ATOMIC_RELEASE);
     pthread_mutex_lock(&timer_lock);
-    if (s->armed && !timer_started) timer_start_locked();
-    if (!s->armed) timer_unlink_locked(o);
+    if (s->armed && !looked_at && !timer_started) timer_start_locked();
+    if (!s->armed || looked_at) timer_unlink_locked(o);
     else if (!o->u.timer.listed) {
         o->u.timer.ldue = s->due;
         timer_insert_locked(o);
@@ -4410,6 +4452,64 @@ void tt_timer_rundown(tt_thread *t)
     }
 }
 
+static int64_t timer_period_ns(tt_object *o)
+{
+    int64_t t2_pns = o->sh ? o->sh->p->tm_period_ns : o->u.timer.period_ns;
+    int32_t ms = tt_tms(o)->period;
+    return t2_pns > 0 ? t2_pns : ms > 0 ? (int64_t)ms * 1000000 : 0;
+}
+/* object (and page) locked, armed and due: it expires */
+static void timer_expire_locked(tt_object *o, int64_t now)
+{
+    tt_timer_state *s = tt_tms(o);
+    __atomic_store_n(&s->signaled, true, __ATOMIC_RELAXED);
+    s->fires++;
+    int64_t pns = timer_period_ns(o);
+    if (pns > 0) {   /* drift-free: from the previous due time */
+        s->due = s->due > INT64_MAX - pns ? INT64_MAX : s->due + pns;
+        /* relative from now on: Windows re-inserts a periodic timer with a relative interval, only its
+         * first expiry follows a clock set (bug: due_ft advanced by the period, so a clock set back by
+         * an hour stalled a running 16 ms timer for that hour) */
+        s->due_ft = 0;
+        /* late by a period or more (load, a stopped process): one period after this expiry, as
+         * Windows re-queues it. Bug: due = now, which every holder (this one too) saw due at
+         * once again: a burst of back-to-back expiries */
+        if (s->due <= now) s->due = now > INT64_MAX - pns ? INT64_MAX : now + pns;
+    } else s->armed = false;
+}
+/* A timer that is not on the list (sock_ev_dirty): makes it expire when it is due. When it is due next; INT64_MAX: it does not
+ * run, or from now on the timer thread watches it */
+static WINAPI __attribute__((noinline)) int64_t timer_look(tt_object *o)
+{
+    if (!__atomic_load_n(&o->sock_ev_dirty, __ATOMIC_ACQUIRE)) return INT64_MAX;
+    int64_t next = INT64_MAX;
+    bool expired = false;
+    tt_obj_lock(o); tt_shobj_lock(o);
+    if (o->sock_ev_dirty) {   /* (so it is armed, or another process has it now) */
+        tt_timer_state *s = tt_tms(o);
+        int64_t now = mono_ns();
+        if (s->armed && s->due <= now) {
+            /* nobody looked for some periods: on Windows it expired at each of them, so the next one is on the same beat */
+            int64_t pns = timer_period_ns(o), missed = pns > 0 ? (now - s->due) / pns : 0;
+            s->due += missed * pns;
+            timer_expire_locked(o, now);
+            expired = true;
+            tt_obj_wake_locked(o);
+            if (missed && !s->signaled) {   /* the first one was for a waiter (a suspended one), the others are still to be had */
+                __atomic_store_n(&s->signaled, true, __ATOMIC_RELAXED);
+                tt_obj_wake_locked(o);
+            }
+        }
+        if (!s->armed || o->sh || o->wait_head != o->wait_tail) timer_sched_locked(o);
+        else next = s->due;
+    }
+    tt_shobj_unlock(o);
+    if (expired) tt_shobj_notify(o);
+    tt_obj_unlock(o);
+    return next;
+}
+void tt_timer_look(tt_object *o) { timer_look(o); }
+
 static void *timer_main(void *)
 {
     on_timer_thread = true;
@@ -4455,21 +4555,7 @@ static void *timer_main(void *)
                 s->due = tt_due_mono_ns(left, mono_ns());
             }
             else if (s->armed && s->due <= now) {   /* not re-armed, cancelled or fired elsewhere meanwhile */
-                __atomic_store_n(&s->signaled, true, __ATOMIC_RELAXED);
-                s->fires++;
-                int64_t t2_pns = o->sh ? o->sh->p->tm_period_ns : o->u.timer.period_ns;
-                int64_t pns = t2_pns > 0 ? t2_pns : (s->period > 0 ? (int64_t)s->period * 1000000 : 0);
-                if (pns > 0) {   /* drift-free: from the previous due time */
-                    s->due = s->due > INT64_MAX - pns ? INT64_MAX : s->due + pns;
-                    /* relative from now on: Windows re-inserts a periodic timer with a relative interval, only its
-                     * first expiry follows a clock set (bug: due_ft advanced by the period, so a clock set back by
-                     * an hour stalled a running 16 ms timer for that hour) */
-                    s->due_ft = 0;
-                    /* late by a period or more (load, a stopped process): one period after this expiry, as
-                     * Windows re-queues it. Bug: due = now, which every holder (this one too) saw due at
-                     * once again: a burst of back-to-back expiries */
-                    if (s->due <= now) s->due = now > INT64_MAX - pns ? INT64_MAX : now + pns;
-                } else s->armed = false;
+                timer_expire_locked(o, now);
                 fired = true;
                 expired = true;
             }
@@ -4573,6 +4659,7 @@ static WINAPI BOOL tt_SetWaitableTimer(HANDLE h, const LONGLONG *due, LONG perio
      * relative ones (bug: 0 counted as absolute, so a "now, then every 16 ms" timer followed clock sets) */
     int64_t due_ft = v > 0 && left ? v : 0;
     if (due_ft) timer_clock_watch();
+    timer_look(o.get());   /* due already: whoever waits for it has its expiry, though it is set again now */
     tt_obj_lock(o.get());
     if (!cb) timer_apc_drop_locked(o.get());
     else {
@@ -4626,6 +4713,7 @@ static WINAPI BOOL tt_SetWaitableTimerEx(HANDLE h, const LONGLONG *due, LONG per
  * timer.NtSetTimer.periodic5_cancel_after100; without one sweep157 timer.NtCancelTimer.*.periodic.fired) */
 bool tt_timer_cancel(tt_object *o)
 {
+    timer_look(o);
     tt_obj_lock(o); tt_shobj_lock(o);
     tt_timer_state *s = tt_tms(o);
     bool state = s->signaled && !(s->armed && s->period > 0 && o->u.timer.apc);
@@ -4675,6 +4763,7 @@ void tt_timer2_set(tt_object *o, int64_t due, int64_t period_100ns)
         if (!ms) ms = 1;
         period_ms = ms > INT32_MAX ? INT32_MAX : (int32_t)ms;
     }
+    timer_look(o);
     tt_obj_lock(o); tt_shobj_lock(o);
     tt_timer_state *s = tt_tms(o);
     __atomic_store_n(&s->signaled, false, __ATOMIC_RELAXED);
@@ -4698,6 +4787,7 @@ void tt_timer2_set(tt_object *o, int64_t due, int64_t period_100ns)
 }
 void tt_timer2_cancel(tt_object *o)
 {
+    timer_look(o);
     tt_obj_lock(o); tt_shobj_lock(o);
     if (timer_apc *k = (timer_apc *)o->u.timer.apc) timer_apc_dequeue(k);
     tt_timer_state *s = tt_tms(o);
@@ -4915,7 +5005,7 @@ NTSTATUS tt_wcp_associate(tt_object *wcp_obj, tt_object *iocp_obj, tt_object *ta
     tt_wcp *w = (tt_wcp *)wcp_obj->u.custom.data;
     if (!w) return (NTSTATUS)0xC0000008;
     if (target_obj && __builtin_expect(__atomic_load_n(&target_obj->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0))
-        tt_sock_ev_flush(target_obj);
+        ms_look_first(target_obj);
     tt_object *stale_iocp = nullptr;
     for (;;) {
         pthread_mutex_lock(&w->lock);
@@ -4971,6 +5061,7 @@ NTSTATUS tt_wcp_associate(tt_object *wcp_obj, tt_object *iocp_obj, tt_object *ta
         w->wait_ent.q = (tt_wait_q *)((uintptr_t)w | 1u);
         __atomic_store_n(&w->state, (uint32_t)WCP_WAITING, __ATOMIC_RELEASE);
         entry_link(target_obj, &w->wait_ent);
+        if (target_obj->type == TT_OBJ_TIMER) timer_sched_locked(target_obj);   /* no thread sleeps for it: the timer thread does */
     }
     bool is_shared = target_obj->sh != nullptr;
     punlock(target_obj);
@@ -5007,7 +5098,7 @@ NTSTATUS tt_wcp_associate(tt_object *wcp_obj, tt_object *iocp_obj, tt_object *ta
     pthread_mutex_unlock(&w->lock);
     if (stale_iocp) tt_object_release(stale_iocp);
     if (__builtin_expect(__atomic_load_n(&target_obj->sock_ev_dirty, __ATOMIC_SEQ_CST) != 0, 0))
-        tt_sock_ev_flush(target_obj);
+        ms_look_first(target_obj);
     *already_signaled = false;
     return 0;
 }

@@ -2322,7 +2322,7 @@ static WINAPI NTSTATUS tt_NtOpenTimer(HANDLE *out, ACCESS_MASK access, const OA 
 {
     return TT_TRACED(nt_NtOpenTimer, TRACE_OBJ("NtOpenTimer", false), out, access, oa);
 }
-static bool timer_signaled(tt_object *o) { tt_obj_lock(o); tt_shobj_lock(o); bool s = tt_tms(o)->signaled; tt_shobj_unlock(o); tt_obj_unlock(o); return s; }
+static bool timer_signaled(tt_object *o) { extern void tt_timer_look(tt_object *o); tt_timer_look(o); /* (sync.cpp) */ tt_obj_lock(o); tt_shobj_lock(o); bool s = tt_tms(o)->signaled; tt_shobj_unlock(o); tt_obj_unlock(o); return s; }
 /* the APC routine has the PTIMERAPCROUTINE signature; period in ms */
 static NTSTATUS nt_set_timer_impl(HANDLE h, int64_t due_val, void *apc, void *ctx, BOOLEAN resume, LONG period, BOOLEAN *prev)
 {
@@ -2377,6 +2377,8 @@ static WINAPI NTSTATUS tt_NtQueryTimer(HANDLE h, int cls, void *buf, ULONG len, 
     DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x1 /* TIMER_QUERY_STATE */)) return ST_ACCESS_DENIED;
     if (!buf) return ST_ACCESS_VIOLATION;
+    extern void tt_timer_look(tt_object *o);   /* sync.cpp */
+    tt_timer_look(r.get());
     tt_obj_lock(r.get()); tt_shobj_lock(r.get());
     tt_timer_state *ts = tt_tms(r.get());
     bool armed = ts->armed, sig = ts->signaled;
