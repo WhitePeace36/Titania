@@ -10,6 +10,7 @@
  *  wake     PCP-5: an overlapped request above the quota to a reader that waits (bug: 5 ms each); a read that waits does not look around.
  *  peek     PCN-21: PeekNamedPipe gives all of a long message (bug: 65536 bytes).
  *  killed   PCP-12: what a killed writer still had to write goes with the pipe (bug: it stayed in memory until logout).
+ *  transact PIB-5: a TransactNamedPipe that fails leaves the count alone (bug: 0 when the question had been written).
  *  old      PBR-1, PBR-2: the other end is a program that an older Titania runs (tests/pipe_old_peer.py plays it on the raw socket and the
  *           page of the pipe): it is woken, and long messages fail on both sides instead of giving foreign bytes.
  *  full     PBR-3, PBR-5: no descriptor is free (prlimit --nofile): a long message stays for the next read, a rest wakes the other read.
@@ -438,6 +439,53 @@ static void test_killed(const char *dir)
     }
 }
 
+/* ---- transact */
+static DWORD WINAPI question(void *s)   /* the other end reads the question and answers, or goes */
+{
+    char b[8]; DWORD n;
+    if (!ReadFile(s, b, sizeof b, &n, NULL)) return 1;
+    if (b[0] == 'c') { CloseHandle(s); return 0; }
+    return !WriteFile(s, b[0] == 'l' ? "a long one" : "reply", b[0] == 'l' ? 10 : 5, &n, NULL);
+}
+static void test_transact(void)
+{
+    /* Windows 11 26100, run 26, p58_sweep411_win26100_x64.tsv and _x86.tsv, q1440.sync.TransactNamedPipe. and q1440.over.TransactNamedPipe.:
+     * the count is written by success and by 234 only */
+    static const struct { const char *name, *send; DWORD err, n; } rows[] = {
+        { "all_is_well", "well", 0, 5 }, { "reply_longer_than_the_buffer", "long", ERROR_MORE_DATA, 5 },
+        { "other_end_closed_while_it_waits", "close", ERROR_BROKEN_PIPE, 99 },
+    };
+    char out[5]; DWORD n, mode = PIPE_READMODE_BYTE;
+    for (int i = 0; i < 3; i++) for (int over = 0; over < 2; over++) {
+        HANDLE s = server("transact", 0, TRUE, 4096, FALSE), h = client("transact", over ? FILE_FLAG_OVERLAPPED : 0, TRUE, FALSE);
+        HANDLE t; OVERLAPPED o = { 0 }; BOOL ok; DWORD e;
+        connected(s); n = 99; o.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+        if (over) {   /* it pends: the other end begins only then */
+            ok = TransactNamedPipe(h, (void *)rows[i].send, 5, out, sizeof out, &n, &o); e = GetLastError();
+            CHECK(!ok && e == ERROR_IO_PENDING && n == 99, "over.%s: %d, %lu, %lu bytes", rows[i].name, ok, e, n);
+        }
+        t = CreateThread(NULL, 0, question, s, 0, NULL);
+        if (over) {
+            DWORD count = 0;
+            ok = GetOverlappedResultEx(h, &o, &count, SOON, FALSE); e = ok ? 0 : GetLastError();
+            CHECK(e == rows[i].err && count == (rows[i].n == 99 ? 0 : 5) && n == 99, "over.%s later: %lu, %lu bytes, %lu", rows[i].name, e, count, n);
+        } else {
+            ok = TransactNamedPipe(h, (void *)rows[i].send, 5, out, sizeof out, &n, NULL); e = ok ? 0 : GetLastError();
+            CHECK(e == rows[i].err && n == rows[i].n, "sync.%s: %lu, %lu bytes", rows[i].name, e, n);
+        }
+        WaitForSingleObject(t, SOON); CloseHandle(t); CloseHandle(o.hEvent); CloseHandle(h);
+        if (i < 2) CloseHandle(s);
+    }
+    HANDLE s = server("transact", 0, TRUE, 4096, FALSE), h = client("transact", 0, FALSE, FALSE);
+    connected(s); n = 99;
+    CHECK(SetNamedPipeHandleState(h, &mode, NULL, NULL) && !TransactNamedPipe(h, (void *)"x", 1, out, sizeof out, &n, NULL) && GetLastError() == ERROR_BAD_PIPE && n == 99,
+          "sync.byte_read_mode: %lu, %lu bytes", GetLastError(), n);
+    mode = PIPE_READMODE_MESSAGE; SetNamedPipeHandleState(h, &mode, NULL, NULL);
+    CloseHandle(s); n = 99;
+    CHECK(!TransactNamedPipe(h, (void *)"x", 1, out, sizeof out, &n, NULL) && n == 99, "sync.other_end_closed_before: %lu, %lu bytes", GetLastError(), n);   /* (its error: PIPE-C) */
+    CloseHandle(h);
+}
+
 /* ---- old: tests/pipe_old_peer.py plays the other end */
 static void test_old(const char *dir)
 {
@@ -452,8 +500,8 @@ static void test_old(const char *dir)
     /* it cannot read our long messages */
     s = server("old_read", 0, TRUE, 4096, FALSE); connected(s);
     CHECK(!WriteFile(s, big, MUCH, &n, NULL) && GetLastError() == ERROR_NO_SYSTEM_RESOURCES && !n, "a long message to an old client: %lu, %lu bytes", GetLastError(), n);
-    n = 99;
-    CHECK(!TransactNamedPipe(s, big, MUCH, in, 100, &n, NULL) && GetLastError() == ERROR_NO_SYSTEM_RESOURCES && !n, "TransactNamedPipe: %lu, %lu bytes", GetLastError(), n);
+    n = 99;   /* (a call that fails leaves the count: test_transact) */
+    CHECK(!TransactNamedPipe(s, big, MUCH, in, 100, &n, NULL) && GetLastError() == ERROR_NO_SYSTEM_RESOURCES && n == 99, "TransactNamedPipe: %lu, %lu bytes", GetLastError(), n);
     CHECK(WriteFile(s, "bbbbb", 5, &n, NULL) && n == 5, "a short message to an old client: %lu", GetLastError());
     CHECK(message(s, 100, 'x', &bad) == -1 && GetLastError() == ERROR_BROKEN_PIPE, "its end: %lu", GetLastError());
     CloseHandle(s);
@@ -562,6 +610,7 @@ int main(int argc, char **argv)
     else if (!strcmp(what, "wake")) test_wake();
     else if (!strcmp(what, "peek")) test_peek();
     else if (!strcmp(what, "killed")) test_killed(argv[2]);
+    else if (!strcmp(what, "transact")) test_transact();
     else if (!strcmp(what, "old")) test_old(argv[2]);
     else if (!strcmp(what, "full")) test_full();
     else if (!strcmp(what, "child_old")) child_old();

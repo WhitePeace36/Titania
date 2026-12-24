@@ -5307,12 +5307,13 @@ static WINAPI BOOL tt_TransactNamedPipe(HANDLE h, void *in, DWORD in_len, void *
         tt_pipe_peer_sync_end(psync, !st);
         if (st) return refuse(st);
     }
-    if (read) *read = 0;
     /* the read is part of the transaction, pending from the write on (Windows' FSCTL_PIPE_TRANSCEIVE): the answer is
      * ours even when the server has already disconnected again (bug: the read checked the end anew and failed with
      * ERROR_PIPE_NOT_CONNECTED, so crashpad's registration failed) */
     if (o) { tt_overlapped_start(o); __atomic_store_n(&o->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE); }
-    BOOL r = pipe_io_on(h, ref.get(), fd, out, out_len, read, o, false);
+    DWORD got = 0;
+    BOOL r = pipe_io_on(h, ref.get(), fd, out, out_len, &got, o, false);
+    if (read && (r || tt_get_last_error() == ERROR_MORE_DATA)) *read = got;   /* else it stays as it was (26100, run 26: q1440.sync, q1440.over.TransactNamedPipe) */
     return r ? TRUE : fail_trace();
 }
 static WINAPI BOOL tt_CallNamedPipeW(const WCHAR *name, void *in, DWORD in_len, void *out, DWORD out_len, DWORD *read, DWORD timeout)
