@@ -27,6 +27,7 @@
  *     RtlWow64RequestCrossProcessHeavyFlush)
  */
 #include "titania.h"
+#include "util/handle_rights.h"
 #include "util/filetime.h"
 #include "util/guid.h"
 #include "util/sd_tail.h"
@@ -363,10 +364,11 @@ static void port_handle_destroy(void *p)
     delete d;
 }
 
-NTSTATUS get_port_chan(HANDLE h, bool allow_conn, bool allow_comm, std::shared_ptr<PortChannel> &out)
+NTSTATUS get_port_chan(HANDLE h, bool allow_conn, bool allow_comm, std::shared_ptr<PortChannel> &out, DWORD *rights)
 {
     if (is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
-    tt::Ref r = tt::handle(h, 0);
+    DWORD granted; tt::Ref r = tt_ref_rights(h, 0, &granted);
+    if (rights) *rights = granted;
     if (!r) return ST_INVALID_HANDLE;
     if (r->type != TT_OBJ_CUSTOM) return ST_OBJECT_TYPE_MISMATCH;
     int k = r->u.custom.kind;
@@ -1628,10 +1630,9 @@ static WINAPI NTSTATUS tt_NtSetEaFile(HANDLE h, IOSB_ *iosb, const void *buf, UL
     if (!tt_probe_write_iosb(iosb, &st)) return st;
     if (len && !probe_rd(buf, len, &st)) return st;
     if (is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
-    tt::Ref f = tt::handle(h, 0);
+    DWORD rights; tt::Ref f = tt_ref_rights(h, 0, &rights);
     if (!f) return ST_INVALID_HANDLE;
     if (f->type != TT_OBJ_FILE || f->u.file.fd < 0) return ST_OBJECT_TYPE_MISMATCH;
-    DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x10 /* FILE_WRITE_EA */)) return ST_ACCESS_DENIED;
     if (!len) return ST_INVALID_PARAMETER;
 
@@ -1684,10 +1685,9 @@ static WINAPI NTSTATUS tt_NtQueryEaFile(HANDLE h, IOSB_ *iosb, void *buf, ULONG 
         if (start_idx > 0) start_idx--; /* 1-based in NT */
     }
     if (is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
-    tt::Ref f = tt::handle(h, 0);
+    DWORD rights; tt::Ref f = tt_ref_rights(h, 0, &rights);
     if (!f) return ST_INVALID_HANDLE;
     if (f->type != TT_OBJ_FILE || f->u.file.fd < 0) return ST_OBJECT_TYPE_MISMATCH;
-    DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x08 /* FILE_READ_EA */)) return ST_ACCESS_DENIED;
 
     std::vector<EaEntry> all;
@@ -1818,10 +1818,9 @@ NTSTATUS nt_scatter_gather(HANDLE file_h, HANDLE event, void *apc, void *apc_ctx
 {
     (void)key;
     if (is_pseudo_handle(file_h)) return ST_OBJECT_TYPE_MISMATCH;
-    tt::Ref f = tt::handle(file_h, 0);
+    DWORD rights; tt::Ref f = tt_ref_rights(file_h, 0, &rights);
     if (!f) return ST_INVALID_HANDLE;
     if (f->type != TT_OBJ_FILE || f->u.file.fd < 0) return ST_OBJECT_TYPE_MISMATCH;
-    DWORD rights = tt_handle_access(file_h);
     DWORD need_r = is_write ? 2u /* FILE_WRITE_DATA */ : 1u /* FILE_READ_DATA */;
     if (rights && !(rights & need_r)) return ST_ACCESS_DENIED;
     NTSTATUS st = 0;
@@ -1838,10 +1837,9 @@ NTSTATUS nt_scatter_gather(HANDLE file_h, HANDLE event, void *apc, void *apc_ctx
     tt::Ref ev;
     if (event) {
         if (is_pseudo_handle(event)) return ST_OBJECT_TYPE_MISMATCH;
-        ev = tt::handle(event, 0);
+        DWORD er; ev = tt_ref_rights(event, 0, &er);
         if (!ev) return ST_INVALID_HANDLE;
         if (ev->type != TT_OBJ_EVENT) return ST_OBJECT_TYPE_MISMATCH;
-        DWORD er = tt_handle_access(event);
         if (er && !(er & 0x2u /* EVENT_MODIFY_STATE */)) return ST_ACCESS_DENIED;
     }
 
@@ -1949,11 +1947,10 @@ static WINAPI NTSTATUS tt_NtSetVolumeInformationFile(HANDLE h, IOSB_ *iosb, cons
     if (!tt_probe_write_iosb(iosb, &st)) return st;
     if (len && !probe_rd(info, len, &st)) return st;
     if (is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
-    tt::Ref f = tt::handle(h, 0);
+    DWORD fa; tt::Ref f = tt_ref_rights(h, 0, &fa);
     if (!f) return ST_INVALID_HANDLE;
     if (f->type != TT_OBJ_FILE) return ST_OBJECT_TYPE_MISMATCH;
     {
-        DWORD fa = tt_handle_access(h);
         if (!fa) fa = f->u.file.access;
         if (fa && !(fa & 0x0102u /* FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES */)) return ST_ACCESS_DENIED;
     }
@@ -2950,10 +2947,9 @@ constexpr unsigned SIGNING_LEVEL_MAX = 0x0F;   /* SE_SIGNING_LEVEL_CUSTOM_6 */
 static NTSTATUS signing_file(HANDLE h, DWORD rights)
 {
     if (is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
-    tt::Ref f = tt::handle(h, 0);
+    DWORD a; tt::Ref f = tt_ref_rights(h, 0, &a);
     if (!f) return ST_INVALID_HANDLE;
     if (f->type != TT_OBJ_FILE || f->u.file.fd < 0 || f->u.file.pipe || f->u.file.sock) return ST_OBJECT_TYPE_MISMATCH;
-    DWORD a = tt_handle_access(h);
     if (a && !(a & rights)) return ST_ACCESS_DENIED;
     return ST_OK;
 }

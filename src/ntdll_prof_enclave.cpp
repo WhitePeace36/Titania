@@ -9,6 +9,7 @@
  *   (+ paired Zw* exports).
  */
 #include "titania.h"
+#include "util/handle_rights.h"
 #include <algorithm>
 #include <cstring>
 #include <errno.h>
@@ -83,11 +84,10 @@ NTSTATUS validate_process_handle(HANDLE h, DWORD req_access)
 {
     if ((LONG_PTR)h == -1) return ST_OK;
     if (is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
-    tt::Ref r = tt::handle(h, 0);
+    DWORD granted; tt::Ref r = tt_ref_rights(h, 0, &granted);
     if (!r) return ST_INVALID_HANDLE;
     if (r->type != TT_OBJ_PROCESS) return ST_OBJECT_TYPE_MISMATCH;
     if (req_access) {
-        DWORD granted = tt_handle_access(h);
         if (granted && (granted & req_access) != req_access) return ST_ACCESS_DENIED;
     }
     return ST_OK;
@@ -122,12 +122,11 @@ void profile_destroy(void *p) { delete (ProfileObj *)p; }
 NTSTATUS ref_profile(HANDLE h, DWORD req_right, tt::Ref &ref_out, ProfileObj **prof_out)
 {
     if (is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
-    ref_out = tt::handle(h, 0);
+    DWORD granted; ref_out = tt_ref_rights(h, 0, &granted);
     if (!ref_out) return ST_INVALID_HANDLE;
     if (ref_out->type != TT_OBJ_CUSTOM || ref_out->u.custom.kind != PROFILE_KIND || !ref_out->u.custom.data)
         return ST_OBJECT_TYPE_MISMATCH;
     if (req_right) {
-        DWORD granted = tt_handle_access(h);
         if (granted && (granted & req_right) != req_right) return ST_ACCESS_DENIED;
     }
     *prof_out = (ProfileObj *)ref_out->u.custom.data;
@@ -322,29 +321,26 @@ static WINAPI NTSTATUS tt_NtCopyFileChunk(HANDLE src_h, HANDLE dst_h, HANDLE eve
     if (dst_key && !probe_rd(dst_key, sizeof *dst_key, &st)) return st;
 
     if (is_pseudo_handle(src_h) || is_pseudo_handle(dst_h)) return ST_OBJECT_TYPE_MISMATCH;
-    tt::Ref sref = tt::handle(src_h, 0);
+    DWORD srights; tt::Ref sref = tt_ref_rights(src_h, 0, &srights);
     if (!sref) return ST_INVALID_HANDLE;
     if (sref->type != TT_OBJ_FILE || sref->u.file.fd < 0 || sref->u.file.is_dir ||
         sref->u.file.pipe || sref->u.file.sock)
         return ST_OBJECT_TYPE_MISMATCH;
-    DWORD srights = tt_handle_access(src_h);
     if (srights && !(srights & FILE_READ_DATA_)) return ST_ACCESS_DENIED;
 
-    tt::Ref dref = tt::handle(dst_h, 0);
+    DWORD drights; tt::Ref dref = tt_ref_rights(dst_h, 0, &drights);
     if (!dref) return ST_INVALID_HANDLE;
     if (dref->type != TT_OBJ_FILE || dref->u.file.fd < 0 || dref->u.file.is_dir ||
         dref->u.file.pipe || dref->u.file.sock)
         return ST_OBJECT_TYPE_MISMATCH;
-    DWORD drights = tt_handle_access(dst_h);
     if (drights && !(drights & FILE_WRITE_DATA_)) return ST_ACCESS_DENIED;
 
     tt::Ref ev_ref;
     if (event_h) {
         if (is_pseudo_handle(event_h)) return ST_OBJECT_TYPE_MISMATCH;
-        ev_ref = tt::handle(event_h, 0);
+        DWORD erights; ev_ref = tt_ref_rights(event_h, 0, &erights);
         if (!ev_ref) return ST_INVALID_HANDLE;
         if (ev_ref->type != TT_OBJ_EVENT) return ST_OBJECT_TYPE_MISMATCH;
-        DWORD erights = tt_handle_access(event_h);
         if (erights && !(erights & EVENT_MODIFY_STATE_)) return ST_ACCESS_DENIED;
     }
 
@@ -422,11 +418,10 @@ static WINAPI NTSTATUS tt_NtQueryQuotaInformationFile(HANDLE file_h, IOSB_ *iosb
     }
 
     if (is_pseudo_handle(file_h)) return ST_OBJECT_TYPE_MISMATCH;
-    tt::Ref f = tt::handle(file_h, 0);
+    DWORD fa; tt::Ref f = tt_ref_rights(file_h, 0, &fa);
     if (!f) return ST_INVALID_HANDLE;
     if (f->type != TT_OBJ_FILE || f->u.file.fd < 0) return ST_OBJECT_TYPE_MISMATCH;
     {
-        DWORD fa = tt_handle_access(file_h);
         if (!fa) fa = f->u.file.access;
         if (fa && !(fa & 0x0001u /* FILE_READ_DATA */)) return ST_ACCESS_DENIED;
     }
@@ -446,10 +441,9 @@ static WINAPI NTSTATUS tt_NtSetQuotaInformationFile(HANDLE file_h, IOSB_ *iosb, 
     if (len && !probe_rd(buf, len, &st)) return st;
 
     if (is_pseudo_handle(file_h)) return ST_OBJECT_TYPE_MISMATCH;
-    tt::Ref f = tt::handle(file_h, 0);
+    DWORD rights; tt::Ref f = tt_ref_rights(file_h, 0, &rights);
     if (!f) return ST_INVALID_HANDLE;
     if (f->type != TT_OBJ_FILE || f->u.file.fd < 0) return ST_OBJECT_TYPE_MISMATCH;
-    DWORD rights = tt_handle_access(file_h);
     if (!rights) rights = f->u.file.access;
     if (rights && !(rights & FILE_WRITE_DATA_)) return ST_ACCESS_DENIED;
 

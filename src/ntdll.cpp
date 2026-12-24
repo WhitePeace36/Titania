@@ -3776,14 +3776,7 @@ static WINAPI NTSTATUS_ tt_NtQuerySystemInformation(int cls, void *buf, ULONG le
 {
     return TT_TRACED(nt_query_sysinfo, trace_query_sysinfo, cls, buf, len, ret, true);
 }
-/* a process handle's pid, parent and exit status (spawn.cpp); not a handle: STATUS_INVALID_HANDLE, a handle of
- * another type: STATUS_OBJECT_TYPE_MISMATCH */
-static NTSTATUS_ process_of(HANDLE h, DWORD *pid, DWORD *ppid, DWORD *status)
-{
-    extern int tt_spawn_query(HANDLE h, DWORD *pid, DWORD *ppid, DWORD *status);
-    int r = tt_spawn_query(h, pid, ppid, status);
-    return r == 0 ? ST_SUCCESS : r == 2 ? (NTSTATUS_)0xC0000024 /* STATUS_OBJECT_TYPE_MISMATCH */ : ST_INVALID_HANDLE;
-}
+extern void tt_spawn_query(tt_object *o, DWORD *pid, DWORD *ppid, DWORD *status);   /* spawn.cpp */
 static ULONG proc_break_on_term, proc_leap_flags, proc_ws_watch_enabled;   /* (atomics) */
 static bool self_process(HANDLE h);
 /* Process settings another process sets or reads (NtSet/NtQueryInformationProcess, SetPriorityClass & co. on its handle)
@@ -3936,11 +3929,11 @@ static bool read_proc_stat_times(DWORD pid, uint64_t *utime, uint64_t *stime, ui
 static bool self_process(HANDLE h)
 {
     if (h == (HANDLE)(LONG_PTR)-1) return true;
-    DWORD pid, ppid, st;
-    if (process_of(h, &pid, &ppid, &st)) return false;
     tt::Ref r = tt::handle(h, TT_OBJ_PROCESS);
     return r && tt_process_is_self(r.get());
 }
+/* of the handle that was checked (NULL: the pseudo handle), not of what its value stands for by now */
+static bool self_process(const tt_object *proc) { return !proc || tt_process_is_self(proc); }
 /* CPU time in cycles of the reported processor clock (as QueryIdleProcessorCycleTime counts) */
 static uint64_t ts_cycles(struct timespec ts)
 {
@@ -3977,6 +3970,7 @@ uint64_t tt_thread_cycles(tt_thread *t)
 }
 static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret, bool probe_guest = true)
 {
+    tt::Ref proc;   /* once h is checked: what the rights belong to (empty: the pseudo handle) */
     /* Win11 10.0.26100 PsProcessInfoClass query table (cls 0..120).
      * 0=INV, 1=IMPL, 2=LEN_BIG, 3=LEN_BIG_RL0, 4=LEN_BIG_WRL, 5=ZERO4, 6=ZERO4_NORL,
      * 7=ZERO4_NOHND, 8=HND_NOTIMPL, 9=HND_UNSUCC, 10=HND_TYPEMIS, 11=ACC, 12=LEN4_ACC,
@@ -4088,8 +4082,8 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
             memset(buf, 0, 4); set_rl(4u); return ST_SUCCESS;
         }
         {
-            tt::Ref r; DWORD rights;
-            if (NTSTATUS_ st = tt_nt_ref_rights(h, TT_OBJ_PROCESS, r, &rights)) {
+            DWORD rights;
+            if (NTSTATUS_ st = tt_nt_ref_rights(h, TT_OBJ_PROCESS, proc, &rights)) {
                 if (qk == 20 && cls == 51 && !TT_64) return (NTSTATUS_)0xC0000231;
                 return st;
             }
@@ -4109,7 +4103,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         case 6: if (NTSTATUS_ s = probe_out(4)) return s; memset(buf, 0, 4); return ST_SUCCESS;
         case 8: return ST_NOT_IMPLEMENTED;
         case 9: case 18:
-            if (cls == 42 && self_process(h) && __atomic_load_n(&proc_ws_watch_enabled, __ATOMIC_ACQUIRE))
+            if (cls == 42 && self_process(proc.get()) && __atomic_load_n(&proc_ws_watch_enabled, __ATOMIC_ACQUIRE))
                 return ST_NO_MORE_ENTRIES;
             return ST_UNSUCCESSFUL;
         case 10: return ST_OBJECT_TYPE_MISMATCH;
@@ -4141,11 +4135,11 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
             if (cls == 51) {
                 if (NTSTATUS_ s = probe_out(len)) return s;
                 DWORD pid = (DWORD)tt_self_pid(), ppid, st;
-                if (!self_process(h)) if (NTSTATUS_ e = process_of(h, &pid, &ppid, &st)) return e;
+                if (!self_process(proc.get())) tt_spawn_query(proc.get(), &pid, &ppid, &st);
                 return process_handle_snapshot(pid, buf, len, ret);   /* (bug: of another process none) */
             }
             if (cls == 85) {
-                if (!self_process(h)) return ST_NOT_SUPPORTED;
+                if (!self_process(proc.get())) return ST_NOT_SUPPORTED;
                 set_rl(128u);
                 if (len && probe_out(len)) return ST_ACCESS_VIOLATION;
                 if (len) memset(buf, 0, len < 16 ? len : 16);
@@ -4184,12 +4178,11 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         if (probe_guest && !tt_probe_write_range(buf, sizeof szf, &pst)) return (NTSTATUS_)pst;
         memcpy(buf, &szf, sizeof szf);
     }
-    /* one check for every class (process_of gives the same answers): a process handle with a query right (bug: any handle was taken, a thread's and a closed one too, and a handle
+    /* one check for every class: a process handle with a query right (bug: any handle was taken, a thread's and a closed one too, and a handle
      * opened with SYNCHRONIZE only could query) */
     DWORD rights;
     {
-        tt::Ref r;
-        if (NTSTATUS_ st = tt_nt_ref_rights(h, TT_OBJ_PROCESS, r, &rights)) {
+        if (NTSTATUS_ st = tt_nt_ref_rights(h, TT_OBJ_PROCESS, proc, &rights)) {
             if (!TT_64 && ret) {
                 /* what was there less WoW64's 8 bytes (sweep130 x86 q1440.qip.class_27.*_handle.*.returned_good; bug: 0 - 8) */
                 if (cls == 27 || cls == 43 || cls == 60) { ULONG w; memcpy(&w, ret, sizeof w); w -= 8u; memcpy(ret, &w, sizeof w); }
@@ -4255,7 +4248,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         o.UniqueProcessId = tt_win_id(tt_self_pid()); o.InheritedFromUniqueProcessId = tt_win_id(tt_parent_pid());
         if (h != (HANDLE)(LONG_PTR)-1) {   /* the process the handle names (bug: always ours) */
             DWORD pid, ppid, status;
-            if (NTSTATUS_ st = process_of(h, &pid, &ppid, &status)) return st;
+            tt_spawn_query(proc.get(), &pid, &ppid, &status);
             o.ExitStatus = (LONG)status;
             if (pid != (DWORD)tt_self_pid()) {   /* its PEB: a child of ours from the page it shares with us (tt_spawn_peb), any other
                                              * process of the prefix from the process list (a process of another runtime: none).
@@ -4319,7 +4312,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
     case 2: {   /* ProcessIoCounters: IO_COUNTERS (48 bytes) */
         if (!exact(48)) return ST_INFO_LENGTH_MISMATCH;
         DWORD pid = (DWORD)tt_self_pid(), ppid = 0, status = 0x103;
-        if (h != (HANDLE)(LONG_PTR)-1) if (NTSTATUS_ st = process_of(h, &pid, &ppid, &status)) return st;
+        if (h != (HANDLE)(LONG_PTR)-1) tt_spawn_query(proc.get(), &pid, &ppid, &status);
         uint64_t io[6] = {};
         char ppath[48];
         snprintf(ppath, sizeof ppath, "/proc/%u/io", (unsigned)pid);
@@ -4356,7 +4349,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
             return ST_INFO_LENGTH_MISMATCH;
         }
         DWORD pid = (DWORD)tt_self_pid(), ppid = 0, status = 0x103;
-        if (h != (HANDLE)(LONG_PTR)-1) if (NTSTATUS_ st = process_of(h, &pid, &ppid, &status)) return st;
+        if (h != (HANDLE)(LONG_PTR)-1) tt_spawn_query(proc.get(), &pid, &ppid, &status);
         unsigned long long vm_peak = 0, vm_size = 0, vm_hwm = 0, vm_rss = 0, vm_data = 0;
         char ppath[48];
         snprintf(ppath, sizeof ppath, "/proc/%u/status", (unsigned)pid);
@@ -4430,7 +4423,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
     case 31: {   /* ProcessDebugFlags: PROCESS_DEBUG_INHERIT (1) unless created with DEBUG_ONLY_THIS_PROCESS or set to 0 */
         if (!exact(4)) return ST_INFO_LENGTH_MISMATCH;
         bool dbg, only; tt_dbg_query(h, &dbg, &only);
-        LONG set = self_process(h) ? __atomic_load_n(&proc_debug_flags, __ATOMIC_RELAXED) : -1;
+        LONG set = self_process(proc.get()) ? __atomic_load_n(&proc_debug_flags, __ATOMIC_RELAXED) : -1;
         ULONG fl = set >= 0 ? (ULONG)set : only ? 0 : 1;
         memcpy(b, &fl, sizeof fl);
         return ST_SUCCESS;
@@ -4441,17 +4434,16 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         int r = tt_process_is_32bit(h);
         ULONG_PTR peb = 0;
         if (r > 0) {
-            if (self_process(h)) {
+            if (self_process(proc.get())) {
                 peb = (ULONG_PTR)tt_current_peb();
             } else {
                 DWORD pid = 0, ppid = 0, status = 0;
-                if (!process_of(h, &pid, &ppid, &status)) {
-                    extern uint64_t tt_process_peb(DWORD pid);
-                    extern uint64_t tt_spawn_peb(HANDLE h, DWORD pid);
-                    uint64_t rp = tt_spawn_peb(h, pid);
-                    if (!rp) rp = tt_process_peb(pid);
-                    peb = (ULONG_PTR)rp;
-                }
+                tt_spawn_query(proc.get(), &pid, &ppid, &status);
+                extern uint64_t tt_process_peb(DWORD pid);
+                extern uint64_t tt_spawn_peb(HANDLE h, DWORD pid);
+                uint64_t rp = tt_spawn_peb(h, pid);
+                if (!rp) rp = tt_process_peb(pid);
+                peb = (ULONG_PTR)rp;
                 if (!peb) peb = (ULONG_PTR)0x7FFDE000u;
             }
         }
@@ -4461,11 +4453,11 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
     case 24: {   /* ProcessSessionInformation */
         if (!exact(4)) return ST_INFO_LENGTH_MISMATCH;
         DWORD pid = (DWORD)tt_self_pid(), ppid, status;
-        if (h != (HANDLE)(LONG_PTR)-1) if (NTSTATUS_ st = process_of(h, &pid, &ppid, &status)) return st;
+        if (h != (HANDLE)(LONG_PTR)-1) tt_spawn_query(proc.get(), &pid, &ppid, &status);
         *(ULONG *)b = tt_process_session(pid);
         return ST_SUCCESS;
     }
-    case 29: { if (!exact(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = self_process(h) ? proc_break_on_term : 0; return ST_SUCCESS; }   /* ProcessBreakOnTermination */
+    case 29: { if (!exact(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = self_process(proc.get()) ? proc_break_on_term : 0; return ST_SUCCESS; }   /* ProcessBreakOnTermination */
     case 18: case 21: case 22: case 33: {   /* ProcessPriorityClass, ProcessAffinityMask (x64), ProcessPriorityBoost, ProcessIoPriority (process_thread.cpp) */
         extern LONG tt_process_sched_info(bool set, HANDLE h, int cls, void *buf, ULONG len, ULONG *ret);
         return tt_process_sched_info(false, h, cls, buf, len, ret);
@@ -4473,7 +4465,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
     case 12: {   /* ProcessDefaultHardErrorMode: the error mode with SEM_FAILCRITICALERRORS inverted (kernelbase flips it back) */
         if (!exact(4)) return ST_INFO_LENGTH_MISMATCH;
         extern UINT tt_error_mode_get(void);
-        *(ULONG *)b = (self_process(h) ? tt_error_mode_get() : 0) ^ 1u;
+        *(ULONG *)b = (self_process(proc.get()) ? tt_error_mode_get() : 0) ^ 1u;
         return ST_SUCCESS;
     }
     case 14: {   /* ProcessPooledUsageAndLimits: POOLED_USAGE_AND_LIMITS; no pool charged (Titania has no kernel pool), the
@@ -4490,11 +4482,11 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
                                     * process's or another's (tt_process_info_serve); one that does not answer: the defaults */
         ULONG n = cls == 39 ? 4 : cls == 77 ? 12 : 8;
         if (!exact(n)) return ST_INFO_LENGTH_MISMATCH;
-        if (cls == 97 && !self_process(h)) return ST_INVALID_PARAMETER;   /* (Windows: the calling process only) */
+        if (cls == 97 && !self_process(proc.get())) return ST_INVALID_PARAMETER;   /* (Windows: the calling process only) */
         uint8_t d[24] = {};
         if (cls == 39) d[0] = 5;
         bool reached = true;
-        if (self_process(h)) tt_process_info_serve(false, cls, d, ~0u);
+        if (self_process(proc.get())) tt_process_info_serve(false, cls, d, ~0u);
         else if (tt_process_info_remote(h, false, cls, d, &reached) || !reached) { memset(d, 0, sizeof d); if (cls == 39) d[0] = 5; }
         ULONG o[3] = { 0, 0, 0 };
         if (cls == 77) { o[0] = 1; memcpy(o + 1, d, 8); } else memcpy(o, d, 4);
@@ -4509,7 +4501,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         }
         DWORD pid = (DWORD)tt_self_pid();
         if (h != (HANDLE)(LONG_PTR)-1) {
-            DWORD ppid, st; if (NTSTATUS_ e = process_of(h, &pid, &ppid, &st)) return e;
+            DWORD ppid, st; tt_spawn_query(proc.get(), &pid, &ppid, &st);
             if (cls == 20 && pid != (DWORD)tt_self_pid()) {
                 uint64_t n = 1;   /* (review 145 L5: GetProcessHandleCount of a child failed) */
                 if (tt_process_scope(pid) == TT_SCOPE_HOST) {}   /* Steam's client: what class 5 says, nobody answers there (bug: waited 5 s) */
@@ -4545,8 +4537,8 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         DWORD pid = (DWORD)tt_self_pid(), ppid = 0, status = 0x103;
         if (!tt_rights_any(rights, 0x0400 /* PROCESS_QUERY_INFORMATION */))
             return ST_ACCESS_DENIED;
-        if (!self_process(h)) {
-            if (NTSTATUS_ st = process_of(h, &pid, &ppid, &status)) return st;
+        if (!self_process(proc.get())) {
+            tt_spawn_query(proc.get(), &pid, &ppid, &status);
         }
         if (ret) { ULONG sz = 4; memcpy(ret, &sz, sizeof sz); }
         ULONG c = (pid == (DWORD)tt_self_pid()) ? (ULONG)::tt_process_cookie()
@@ -4561,11 +4553,11 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
             return ST_INFO_LENGTH_MISMATCH;
         }
         extern bool tt_spawn_ended(HANDLE h);
-        if (!self_process(h) && tt_spawn_ended(h)) return (NTSTATUS_)0xC000010A;   /* STATUS_PROCESS_IS_TERMINATING */
+        if (!self_process(proc.get()) && tt_spawn_ended(h)) return (NTSTATUS_)0xC000010A;   /* STATUS_PROCESS_IS_TERMINATING */
         extern bool tt_spawn_process_image_info(const char *unix_path, void *out_sii, size_t out_sz);
         uint8_t sii[64] = {};
         bool ok = false;
-        if (self_process(h)) {
+        if (self_process(proc.get())) {
             if (tt_main_module && tt_main_module->unix_path)
                 ok = tt_spawn_process_image_info(tt_main_module->unix_path, sii, sii_sz);
             if (ok && tt_main_module->entry) memcpy(sii, &tt_main_module->entry, sizeof(void *));   /* where it lies */
@@ -4598,8 +4590,8 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
     case 4: {   /* ProcessTimes: KERNEL_USER_TIMES */
         if (!exact(32)) return ST_INFO_LENGTH_MISMATCH;
         DWORD pid = (DWORD)tt_self_pid(), ppid = 0, status = 0x103;
-        bool is_self = self_process(h);
-        if (!is_self) if (NTSTATUS_ st = process_of(h, &pid, &ppid, &status)) return st;
+        bool is_self = self_process(proc.get());
+        if (!is_self) tt_spawn_query(proc.get(), &pid, &ppid, &status);
         uint64_t ut = 0, kt = 0, start_boot = 0, create_ft = 0, exit_ft = 0;
         if (is_self) {
             extern uint64_t tt_proclist_create_time_ft(DWORD pid);
@@ -4634,9 +4626,9 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
          * bootstrapper reads the game's this way); another Titania process through the process list, a process
          * that is not a Windows one has no image to give */
         DWORD pid = (DWORD)tt_self_pid(), ppid, status;
-        if (h != (HANDLE)(LONG_PTR)-1) if (NTSTATUS_ st = process_of(h, &pid, &ppid, &status)) return st;
+        if (h != (HANDLE)(LONG_PTR)-1) tt_spawn_query(proc.get(), &pid, &ppid, &status);
         std::u16string p;
-        if (self_process(h)) p = tt_main_module && tt_main_module->win_path ? (const char16_t *)tt_main_module->win_path : u"";
+        if (self_process(proc.get())) p = tt_main_module && tt_main_module->win_path ? (const char16_t *)tt_main_module->win_path : u"";
         else {
             extern WCHAR *tt_image_of_handle(HANDLE process, bool native, DWORD *err);   /* loader_api.cpp */
             DWORD err = 0;
@@ -4674,7 +4666,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
     case 38: {   /* ProcessCycleTime: PROCESS_CYCLE_TIME_INFORMATION { AccumulatedCycles, CurrentCycleCount (0) } */
         if (!exact(16)) return ST_INFO_LENGTH_MISMATCH;
         DWORD pid = (DWORD)tt_self_pid(), ppid, status;
-        if (!self_process(h)) if (NTSTATUS_ st = process_of(h, &pid, &ppid, &status)) return st;
+        if (!self_process(proc.get())) tt_spawn_query(proc.get(), &pid, &ppid, &status);
         clockid_t c = CLOCK_PROCESS_CPUTIME_ID;
         /* shortcut: a process that has ended reports 0 cycles (Windows keeps its total), as Linux drops its clock */
         uint64_t v[2] = { pid == (DWORD)tt_self_pid() || !clock_getcpuclockid((pid_t)pid, &c) ? cpu_cycles(c) : 0, 0 };
@@ -4703,7 +4695,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
     case 60: {   /* ProcessCommandLineInformation: UNICODE_STRING + the text; ours from the PEB (a program may change it, as
                   * Windows reads it there), another Titania process's as it was started (the process list) */
         DWORD pid = (DWORD)tt_self_pid(), ppid, status;
-        if (!self_process(h)) if (NTSTATUS_ st = process_of(h, &pid, &ppid, &status)) return st;
+        if (!self_process(proc.get())) tt_spawn_query(proc.get(), &pid, &ppid, &status);
         std::u16string cl;
         if (pid == (DWORD)tt_self_pid()) {
             void *pp_raw = nullptr;
@@ -4753,7 +4745,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         int pol; memcpy(&pol, b, 4);
         if (pol == 0 || pol == 17) return ST_NOT_SUPPORTED;   /* DEP / UserPointerAuth (ARM64): Win11 26100 */
         if (!mitigation_policy_ok(pol)) return ST_INVALID_PARAMETER;
-        ULONG f = self_process(h) ? tt_mitigation_flags(pol) : 0;
+        ULONG f = self_process(proc.get()) ? tt_mitigation_flags(pol) : 0;
         memcpy(b + 4, &f, 4);
         if (ret) { ULONG sz = 8; memcpy(ret, &sz, sizeof sz); }
         return ST_SUCCESS;
@@ -4777,8 +4769,8 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
             return ST_INFO_LENGTH_MISMATCH;
         }
         DWORD pid = (DWORD)tt_self_pid(), ppid = 0, status = 0x103;
-        bool is_self = self_process(h);
-        if (!is_self) if (NTSTATUS_ st = process_of(h, &pid, &ppid, &status)) return st;
+        bool is_self = self_process(proc.get());
+        if (!is_self) tt_spawn_query(proc.get(), &pid, &ppid, &status);
         PTI o = {};
         o.HeaderSize = sizeof(PTI);
         o.ProcessId = tt_win_id(pid);
@@ -4828,8 +4820,8 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         if (ret) memcpy(ret, &copy_n, sizeof copy_n);
         if (!copy_n) return ST_SUCCESS;
         DWORD pid = (DWORD)tt_self_pid(), ppid = 0, status = 0x103;
-        bool is_self = self_process(h);
-        if (!is_self) if (NTSTATUS_ st = process_of(h, &pid, &ppid, &status)) return st;
+        bool is_self = self_process(proc.get());
+        if (!is_self) tt_spawn_query(proc.get(), &pid, &ppid, &status);
         tt_clock_sample s = tt_clock_sample_now();
         uint64_t now_intr = s.intr, now_unb = s.unbiased;
         PUI o = {};
@@ -4910,6 +4902,7 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationProcess(HANDLE h, int cls, void *bu
  * NtQueryInformationProcess and GetProcessInformation. */
 static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bool probe_guest = true)
 {
+    tt::Ref proc;   /* once h is checked: what the rights belong to (empty: the pseudo handle) */
     /* Win11 10.0.26100 PsProcessInfoClass set table (cls 0..120).
      * 0=INV, 1=IMPL, 2=LEN_BIG, 3=LEN4_HND, 4=LEN4_INV, 5=LEN4_PRIV, 6=LEN1, 7=NOTIMPL_HND,
      * 8=PRIV, 9=LEN0_OK, 10=ACC, 11=NOTSUP, 12=LEN4_ACC, 13=CLS32, 14=ANY_HND(70),
@@ -4947,8 +4940,8 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bo
             return ST_SUCCESS;
         };
         auto check_h = [&]() -> NTSTATUS_ {
-            tt::Ref r; DWORD rights;
-            if (NTSTATUS_ st = tt_nt_ref_rights(h, TT_OBJ_PROCESS, r, &rights)) return st;
+            DWORD rights;
+            if (NTSTATUS_ st = tt_nt_ref_rights(h, TT_OBJ_PROCESS, proc, &rights)) return st;
             if (!tt_rights_any(rights, 0x0200)) return ST_ACCESS_DENIED;
             return ST_SUCCESS;
         };
@@ -4971,7 +4964,7 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bo
         case 16:
             if (NTSTATUS_ s = check_h()) return s;
             if (len) return (NTSTATUS_)0xC0000048;
-            if (self_process(h)) __atomic_store_n(&proc_ws_watch_enabled, 1u, __ATOMIC_RELEASE);
+            if (self_process(proc.get())) __atomic_store_n(&proc_ws_watch_enabled, 1u, __ATOMIC_RELEASE);
             return ST_SUCCESS;
         case 17: return len ? ST_INFO_LENGTH_MISMATCH : ST_ACCESS_DENIED;
         case 18: return ST_SUCCESS;
@@ -5029,8 +5022,8 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bo
         if ((!m || (m & ~sysm)) && !self_process(h)) return ST_INVALID_PARAMETER;
     }
     {
-        tt::Ref r; DWORD rights;
-        if (NTSTATUS_ st = tt_nt_ref_rights(h, TT_OBJ_PROCESS, r, &rights)) return st;
+        DWORD rights;
+        if (NTSTATUS_ st = tt_nt_ref_rights(h, TT_OBJ_PROCESS, proc, &rights)) return st;
         if (!tt_rights_any(rights, 0x0200 /* PROCESS_SET_INFORMATION */)) return ST_ACCESS_DENIED;
     }
     extern LONG tt_process_sched_info(bool set, HANDLE h, int cls, void *buf, ULONG len, ULONG *ret);
@@ -5039,7 +5032,7 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bo
      * that does not answer still gets STATUS_SUCCESS: Windows takes another process's hint, and there is nothing to keep */
     auto set_hint = [&](HANDLE p, int c, const void *val, size_t n) -> NTSTATUS_ {
         uint8_t d[24] = {}; memcpy(d, val, n);
-        if (self_process(p)) return tt_process_info_serve(true, c, d, ~0u);
+        if (self_process(proc.get())) return tt_process_info_serve(true, c, d, ~0u);
         bool reached; NTSTATUS_ st = tt_process_info_remote(p, true, c, d, &reached);
         return reached ? st : ST_SUCCESS;
     };
@@ -5060,7 +5053,7 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bo
     case 12: {   /* ProcessDefaultHardErrorMode: the process's error mode (SetErrorMode), SEM_FAILCRITICALERRORS inverted as
                   * on Windows (kernelbase flips bit 0 between the Win32 mode and the NT value) */
         if (!buf || !ulong_in(v)) return ST_INFO_LENGTH_MISMATCH;
-        if (!self_process(h)) return ST_ACCESS_DENIED;
+        if (!self_process(proc.get())) return ST_ACCESS_DENIED;
         extern UINT tt_error_mode_set(UINT m);
         tt_error_mode_set(v ^ 1u);
         return ST_SUCCESS;
@@ -5070,14 +5063,14 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bo
         if (!buf) return ST_INFO_LENGTH_MISMATCH;
         if (!ulong_in(v)) return ST_INFO_LENGTH_MISMATCH;
         if (!tt_privilege_enabled(20 /* SeDebugPrivilege */)) return ST_PRIVILEGE_NOT_HELD;
-        if (!self_process(h)) return ST_ACCESS_DENIED;
+        if (!self_process(proc.get())) return ST_ACCESS_DENIED;
         proc_break_on_term = v != 0;
         return ST_SUCCESS;
     case 34:   /* ProcessExecuteFlags: a 64-bit process has none to set; a 32-bit one's DEP is permanently on
                 * (MEM_EXECUTE_OPTION_PERMANENT), as under the AlwaysOn policy */
         if (TT_64) return ST_INVALID_PARAMETER;
         if (len != 4 || !buf) return ST_INFO_LENGTH_MISMATCH;
-        if (!self_process(h)) return ST_INVALID_PARAMETER;
+        if (!self_process(proc.get())) return ST_INVALID_PARAMETER;
         return ST_ACCESS_DENIED;
     case 39:   /* ProcessPagePriority (SetProcessInformation's ProcessMemoryPriority): MEMORY_PRIORITY_VERY_LOW (1) to
                 * _NORMAL (5), kept as a hint (Linux has no page priority) */
@@ -5090,10 +5083,10 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bo
                   * first DWORD as the callback and ignores the rest (Windows 11 26100, q1440.cb32.*); one for another
                   * process is not recorded there and stays STATUS_NOT_SUPPORTED (docs/IMPORT_GAPS.md). */
         void *cb; memcpy(&cb, (uint8_t *)buf + (TT_64 && len == 2 * sizeof(ULONG) + sizeof(void *) ? 2 * sizeof(ULONG) : 0), sizeof cb);
-        if (!TT_64 && cb && !self_process(h)) return ST_NOT_SUPPORTED;
-        if (!self_process(h) && !tt_privilege_enabled(20 /* SeDebugPrivilege */)) return ST_PRIVILEGE_NOT_HELD;
+        if (!TT_64 && cb && !self_process(proc.get())) return ST_NOT_SUPPORTED;
+        if (!self_process(proc.get()) && !tt_privilege_enabled(20 /* SeDebugPrivilege */)) return ST_PRIVILEGE_NOT_HELD;
         extern LONG tt_instr_set(void *cb);
-        if (self_process(h)) return tt_instr_set(cb);
+        if (self_process(proc.get())) return tt_instr_set(cb);
         uint8_t d[24] = {}; uint64_t v = (uint64_t)(uintptr_t)cb; memcpy(d, &v, 8);
         bool reached; NTSTATUS_ st = tt_process_info_remote(h, true, cls, d, &reached);
         return reached ? st : TT_64 ? ST_NOT_SUPPORTED : ST_SUCCESS;   /* not a Titania process (or one that does not answer) */
@@ -5122,7 +5115,7 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bo
     case 31:   /* ProcessDebugFlags: PROCESS_DEBUG_INHERIT (1) or 0 (NoDebugInherit), read back by the query */
         if (!buf || !ulong_in(v)) return ST_INFO_LENGTH_MISMATCH;
         if (v > 1) return ST_INVALID_PARAMETER;
-        if (!self_process(h)) return ST_ACCESS_DENIED;
+        if (!self_process(proc.get())) return ST_ACCESS_DENIED;
         __atomic_store_n(&proc_debug_flags, (LONG)v, __ATOMIC_RELAXED);
         return ST_SUCCESS;
     case 52: {   /* ProcessMitigationPolicy: PROCESS_MITIGATION_POLICY_INFORMATION {Policy, Flags}; flags only add up */
@@ -5130,7 +5123,7 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bo
         int pol; ULONG f; memcpy(&pol, buf, 4); memcpy(&f, (uint8_t *)buf + 4, 4);
         if (pol == 17 || pol == 18) return ST_NOT_SUPPORTED;   /* ProcessUserPointerAuthPolicy: ARM64-only; SEHOP: recorded, own-tests threads.c:1232 */
         if (!mitigation_policy_ok(pol)) return ST_INVALID_PARAMETER;
-        if (!self_process(h)) return ST_ACCESS_DENIED;
+        if (!self_process(proc.get())) return ST_ACCESS_DENIED;
         if (NTSTATUS_ s = mitigation_value(pol, f)) return s;
         pthread_mutex_lock(&proc_mitigation_lock);
         if ((f == 1 || f == 3) && (pol == 9 || pol == 13 || pol == 16)) { f = 1; proc_mitigation[pol] &= ~2u; }   /* on: the audit bit goes (sweep434 order.*) */
@@ -5150,7 +5143,7 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bo
     case 97: {   /* ProcessLeapSecondInformation: PROCESS_LEAP_SECOND_INFO {Flags, Reserved}; Flags: SIXTY_SECOND (1) */
         if (!buf || len != 8) return ST_INFO_LENGTH_MISMATCH;
         ULONG ls[2]; memcpy(ls, buf, 8);
-        if ((ls[0] & ~1u) || ls[1] || !self_process(h)) return ST_INVALID_PARAMETER;   /* (Windows: the calling process only) */
+        if ((ls[0] & ~1u) || ls[1] || !self_process(proc.get())) return ST_INVALID_PARAMETER;   /* (Windows: the calling process only) */
         return set_hint(h, cls, &ls[0], 4);
     }
     default:

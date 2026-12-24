@@ -13,6 +13,7 @@
  * STATUS_ACCESS_DENIED as CreateRemoteThread gives.
  */
 #include "titania.h"
+#include "util/handle_rights.h"
 #include "util/sa_copy.h"
 #include "util/win_id.h"
 #include "proclist.h"
@@ -702,8 +703,7 @@ static WINAPI NTSTATUS tt_NtGetNextProcess(HANDLE process, DWORD access, ULONG a
             continue;   /* exited concurrently, or it does not grant the access: Windows goes on to the next */
         }
         if (max && exp_rights) {
-            tt::Ref pr = tt::handle(h, TT_OBJ_PROCESS);
-            DWORD got = tt_handle_access(h);
+            DWORD got; tt::Ref pr = tt_ref_rights(h, TT_OBJ_PROCESS, &got);
             if ((got & TT_PROCESS_ACCESS_TRACKED) && (got & exp_rights) != exp_rights) {
                 if (pr) tt_handle_close_if(h, pr.get());
                 continue;

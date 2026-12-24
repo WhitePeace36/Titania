@@ -2,6 +2,9 @@
  *   names    five threads make and open one new name at once, for each kind of object: they hold one object, exactly one of those who
  *            made it is told that it is new (bug: two objects that CompareObjectHandles calls different; nobody was told that the job
  *            is new, so nobody would set its limits)
+ *   rights   a handle that is closed while a call looks at it: the call has never more rights than the handle (bug: the object and
+ *            its rights came from two look-ups, a handle that is gone had them all), and it does not change its mind about which
+ *            process the handle is
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -145,12 +148,88 @@ static void names(void)
     stopped_maker();
 }
 
+/* ---- rights: 0 allowed, 1 refused, 2 the handle is gone, 3 anything else */
+#define DENIED ((LONG)0xC0000022)
+#define GONE ((LONG)0xC0000008)
+static int by_status(LONG st) { return !st ? 0 : st == DENIED ? 1 : st == GONE ? 2 : 3; }
+static int by_error(BOOL ok) { return ok ? 0 : GetLastError() == ERROR_ACCESS_DENIED ? 1 : GetLastError() == ERROR_INVALID_HANDLE ? 2 : 3; }
+static LONG (WINAPI *map)(HANDLE, HANDLE, void **, ULONG_PTR, SIZE_T, LARGE_INTEGER *, SIZE_T *, int, ULONG, ULONG);
+static LONG (WINAPI *extend)(HANDLE, LARGE_INTEGER *);
+static LONG (WINAPI *qtoken)(HANDLE, int, void *, ULONG, ULONG *);
+static LONG (WINAPI *qevent)(HANDLE, int, void *, ULONG, ULONG *);
+static LONG (WINAPI *ctimer)(HANDLE, BOOLEAN *);
+static LONG (WINAPI *setproc)(HANDLE, int, void *, ULONG);
+static int c_view(HANDLE h) { void *p = MapViewOfFile(h, FILE_MAP_WRITE, 0, 0, 0); int r = by_error(p != NULL); if (p) UnmapViewOfFile(p); return r; }
+static int c_ntview(HANDLE h)
+{
+    void *p = NULL; SIZE_T n = 0; LONG st = map(h, GetCurrentProcess(), &p, 0, 0, NULL, &n, 2, 0, PAGE_READWRITE);
+    if (!st) UnmapViewOfFile(p);
+    return by_status(st);
+}
+static int c_extend(HANDLE h) { LARGE_INTEGER n; n.QuadPart = 1; return by_status(extend(h, &n)); }
+static int c_section(HANDLE h) { HANDLE s = CreateFileMappingA(h, NULL, PAGE_READWRITE, 0, 0, NULL); int r = by_error(s != NULL); if (s) CloseHandle(s); return r; }
+static int c_token(HANDLE h) { ULONG v, n; return by_status(qtoken(h, 12 /* TokenSessionId */, &v, 4, &n)); }
+static int c_job(HANDLE h) { JOBOBJECT_BASIC_LIMIT_INFORMATION l; memset(&l, 0, sizeof l); return by_error(SetInformationJobObject(h, JobObjectBasicLimitInformation, &l, sizeof l)); }
+static int c_event(HANDLE h) { LONG v[2]; return by_status(qevent(h, 0, v, 8, NULL)); }
+static int c_timer(HANDLE h) { return by_status(ctimer(h, NULL)); }
+static int c_times(HANDLE h) { FILETIME a, b, c, d; return by_error(GetProcessTimes(h, &a, &b, &c, &d)); }
+static int c_query(HANDLE h) { MEMORY_BASIC_INFORMATION m; return by_error(VirtualQueryEx(h, (void *)c_query, &m, sizeof m) != 0); }
+static int c_mode(HANDLE h) { ULONG v = 1; return by_status(setproc(h, 12 /* ProcessDefaultHardErrorMode */, &v, 4)); }
+static int (*call)(HANDLE), never;
+static HANDLE volatile cur; static volatile LONG stop, hits, asked;
+static DWORD WINAPI asker(void *a)
+{
+    (void)a;
+    while (!stop) { if (call(cur) == never) InterlockedIncrement(&hits); InterlockedIncrement(&asked); }
+    return 0;
+}
+static void race(const char *what, HANDLE h, DWORD access, int (*fn)(HANDLE), int bad)
+{
+    HANDLE me = GetCurrentProcess(), d = NULL, t[3]; DWORD start = GetTickCount();
+    OK(h && DuplicateHandle(me, h, me, &d, access, FALSE, 0), "%s: no handle, %lu", what, GetLastError());
+    OK(fn(d) == 1 - bad, "%s: the call itself: %d", what, fn(d));
+    cur = d; call = fn; never = bad; stop = hits = asked = 0;
+    for (int i = 0; i < 3; i++) t[i] = CreateThread(NULL, 0, asker, NULL, 0, NULL);
+    while (GetTickCount() - start < 130 && !hits) for (int i = 0; i < 50; i++) {
+        HANDLE n = NULL;
+        DuplicateHandle(me, h, me, &n, access, FALSE, 0);
+        cur = n; CloseHandle(d); d = n;
+        for (int k = i; k; k--) YieldProcessor();
+    }
+    stop = 1; WaitForMultipleObjects(3, t, TRUE, INFINITE);
+    for (int i = 0; i < 3; i++) CloseHandle(t[i]);
+    CloseHandle(d); CloseHandle(h);
+    OK(!hits, "%s: %s", what, bad ? "refused, though the handle has all rights" : "allowed without the right");
+    OK(asked, "%s: never asked", what);
+}
+static void rights(void)
+{
+    char dir[MAX_PATH], path[MAX_PATH]; HANDLE f, s, tok = NULL, me = GetCurrentProcess(), p = NULL;
+    map = nt("NtMapViewOfSection"); extend = nt("NtExtendSection"); qtoken = nt("NtQueryInformationToken"); qevent = nt("NtQueryEvent");
+    ctimer = nt("NtCancelTimer"); setproc = nt("NtSetInformationProcess");
+    GetTempPathA(MAX_PATH, dir); GetTempFileNameA(dir, "one", 0, path);
+    f = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    SetFilePointer(f, 4096, NULL, FILE_BEGIN); SetEndOfFile(f);
+    s = CreateFileMappingA(f, NULL, PAGE_READWRITE, 0, 0, NULL);
+    race("NtExtendSection", s, SECTION_MAP_READ, c_extend, 0);
+    race("CreateFileMapping", f, GENERIC_READ, c_section, 0);
+    race("MapViewOfFile", CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, NULL), SECTION_MAP_READ, c_view, 0);
+    race("NtMapViewOfSection", CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, NULL), SECTION_MAP_READ, c_ntview, 0);
+    OpenProcessToken(me, TOKEN_ALL_ACCESS, &tok); race("NtQueryInformationToken", tok, TOKEN_DUPLICATE, c_token, 0);
+    race("SetInformationJobObject", CreateJobObjectA(NULL, NULL), JOB_OBJECT_QUERY, c_job, 0);
+    race("NtQueryEvent", CreateEventA(NULL, TRUE, FALSE, NULL), SYNCHRONIZE, c_event, 0);
+    race("NtCancelTimer", CreateWaitableTimerA(NULL, TRUE, NULL), TIMER_QUERY_STATE, c_timer, 0);
+    DuplicateHandle(me, me, me, &p, 0, FALSE, DUPLICATE_SAME_ACCESS); race("GetProcessTimes", p, SYNCHRONIZE, c_times, 0);
+    DuplicateHandle(me, me, me, &p, 0, FALSE, DUPLICATE_SAME_ACCESS); race("VirtualQueryEx", p, SYNCHRONIZE, c_query, 0);
+    DuplicateHandle(me, me, me, &p, 0, FALSE, DUPLICATE_SAME_ACCESS); race("NtSetInformationProcess", p, PROCESS_ALL_ACCESS, c_mode, 1);
+}
 int main(int argc, char **argv)
 {
     const char *part = argc > 1 ? argv[1] : "";
     const DWORD start = GetTickCount();
     if (!strcmp(part, "names")) names();
-    else { printf("names\n"); return 2; }
+    else if (!strcmp(part, "rights")) rights();
+    else { printf("names or rights\n"); return 2; }
     printf("%s: %lu ms\n", part, GetTickCount() - start);
     if (fails) printf("ONE OBJECT %s: %d failed\n", part, fails); else printf("ONE OBJECT %s OK\n", part);
     return fails != 0;

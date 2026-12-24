@@ -11406,10 +11406,17 @@ src/wayland_popup.cpp          ^test_deco_1440\b
 src/wayland_surface.cpp        ^test_deco_1440\b
 tests/test_deco_1440.c         ^test_deco_1440\b
 tests/decoproto.awk            ^test_deco_1440\b
-# test_one_object_1440: threads that make one name at once
+# test_one_object_1440: threads that make one name at once; the rights of a handle that closes meanwhile
 src/sync.cpp                   ^test_one_object_1440\b
 src/spawn.cpp                  ^test_one_object_1440\b
 src/file_map.cpp               ^test_one_object_1440\b
 src/shobj.cpp                  ^test_one_object_1440 names\b
 src/util/named_object.h        ^test_one_object_1440 names\b
+src/util/handle_rights.h       ^test_one_object_1440 rights\b
+src/ntdll.cpp                  ^test_one_object_1440 rights\b
+src/ntdll_vm.cpp               ^test_one_object_1440 rights\b
+src/ntdll_obj.cpp              ^test_one_object_1440 rights\b
+src/proton_ntdll.cpp           ^test_one_object_1440 rights\b
+src/kernel32_sysinfo.cpp       ^test_one_object_1440 rights\b
+src/kernel32_vm.cpp            ^test_one_object_1440 rights\b
 tests/test_one_object_1440.c   ^test_one_object_1440\b

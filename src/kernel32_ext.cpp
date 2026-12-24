@@ -1222,7 +1222,7 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
             }
             for (int i = 0; i < n; i++) {
                 HANDLE h = raw[i];
-                tt::Ref o = tt::handle(h, 0);
+                DWORD granted; tt::Ref o = tt_ref_rights(h, 0, &granted);
                 if (!o) continue;
                 PSS_HANDLE_ENTRY_ e = {};
                 e.Handle = h;
@@ -1230,7 +1230,7 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
                 if (flags & PSS_CAPTURE_HANDLE_BASIC_) e.Flags |= 0x04;
                 e.CaptureTime = now;
                 e.Attributes = tt_handle_flags(h);
-                e.GrantedAccess = tt_handle_access(h) & ~0x00800000u;
+                e.GrantedAccess = granted & ~0x00800000u;
                 if (o->type == TT_OBJ_KEY) e.GrantedAccess &= ~0x08000000u;
                 e.HandleCount = (DWORD)(o->handles > 0 ? o->handles : 1);
                 e.PointerCount = (DWORD)(o->refs > 0 ? o->refs : 1);
@@ -2103,9 +2103,8 @@ static WINAPI HANDLE tt_OpenThread(DWORD access, BOOL inherit, DWORD tid)
 static bool psapi_check_proc(HANDLE p, DWORD query = 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */, DWORD read = 0x10 /* PROCESS_VM_READ */)
 {
     if (p == (HANDLE)(LONG_PTR)-1) return true;
-    tt::Ref o = tt::handle(p, TT_OBJ_PROCESS);
+    DWORD granted; tt::Ref o = tt_ref_rights(p, TT_OBJ_PROCESS, &granted);
     if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000008u /* STATUS_INVALID_HANDLE */); return false; }
-    DWORD granted = tt_handle_access(p);
     if (granted && (!(granted & query) || (granted & read) != read)) {
         tt_set_last_error(ERROR_ACCESS_DENIED);
         return false;
@@ -2756,9 +2755,8 @@ static WINAPI BOOL tt_K32GetProcessMemoryInfo(HANDLE p, PROCESS_MEMORY_COUNTERS_
     if (cb < offsetof(PROCESS_MEMORY_COUNTERS_EX_, PrivateUsage)) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
     pid_t pid = 0;
     if (p != (HANDLE)(LONG_PTR)-1) {
-        tt::Ref o = tt::handle(p, TT_OBJ_PROCESS);
+        DWORD granted; tt::Ref o = tt_ref_rights(p, TT_OBJ_PROCESS, &granted);
         if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000008u /* STATUS_INVALID_HANDLE */); return FALSE; }
-        DWORD granted = tt_handle_access(p);
         if (granted && !(granted & (0x400 /* PROCESS_QUERY_INFORMATION */ | 0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */)))
             return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
         if (!tt_process_is_self(o.get())) pid = tt_spawn_ended(p) ? 0x7FFFFFFF /* no process: its memory is gone, all 0 */ : o->u.process.pid;

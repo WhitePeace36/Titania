@@ -1,5 +1,6 @@
 /* kernel32_sysinfo.cpp: system information, versions, computer and user names, processor topology (split from kernel32.cpp) */
 #include "kernel32_internal.h"
+#include "util/handle_rights.h"
 #include "util/filetime.h"
 #include "util/clock_sync.h"
 #include "util/cpu_topo.h"
@@ -737,9 +738,8 @@ static WINAPI BOOL tt_GetProcessTimes(HANDLE h, FILETIME *c, FILETIME *e, FILETI
     bool is_self = (h == (HANDLE)(LONG_PTR)-1);
     if (is_self) pid = tt_self_pid();
     else {
-        proc_ref = tt::handle(h, TT_OBJ_PROCESS);
+        DWORD acc; proc_ref = tt_ref_rights(h, TT_OBJ_PROCESS, &acc);
         if (!proc_ref) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-        DWORD acc = tt_handle_access(h);
         if (acc && !(acc & 0x1400u /* PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION */)) {
             tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE;
         }
@@ -790,9 +790,8 @@ static WINAPI BOOL tt_GetThreadTimes(HANDLE h, FILETIME *c, FILETIME *e, FILETIM
     tt_thread *thr = self ? tt_current() : nullptr;
     if (self) tid = (DWORD)thr->tid;
     else {
-        tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
+        DWORD acc; tt::Ref o = tt_ref_rights(h, TT_OBJ_THREAD, &acc);
         if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-        DWORD acc = tt_handle_access(h);
         if (acc && !(acc & 0x840u /* THREAD_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
         if (tt_thread_obj_remote(o.get())) {   /* a child's primary thread: its task in that process */
             extern void tt_rthread_times(tt_object *t, uint64_t ft[4]);   /* spawn.cpp */

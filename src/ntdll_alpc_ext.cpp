@@ -14,6 +14,7 @@
 #include "fingerprint.h"
 #include "nt_internal.h"
 #include "ntdll_alpc_internal.h"
+#include "util/handle_rights.h"
 #include <algorithm>
 #include <cstring>
 #include <fcntl.h>
@@ -68,12 +69,10 @@ inline bool probe_wr(void *p, size_t n, NTSTATUS *st) { return tt_probe_write_ra
 NTSTATUS get_port_checked(HANDLE h, bool allow_conn, bool allow_comm, DWORD req_right,
                           std::shared_ptr<PortChannel> &out)
 {
-    NTSTATUS st = get_port_chan(h, allow_conn, allow_comm, out);
+    DWORD granted;
+    NTSTATUS st = get_port_chan(h, allow_conn, allow_comm, out, &granted);
     if (st) return st;
-    if (req_right) {
-        DWORD granted = tt_handle_access(h);
-        if (granted && (granted & req_right) != req_right) return ST_ACCESS_DENIED;
-    }
+    if (!tt_rights_all(granted, req_right)) return ST_ACCESS_DENIED;
     return ST_OK;
 }
 
@@ -312,10 +311,9 @@ static WINAPI NTSTATUS tt_NtAlpcCreatePortSection(HANDLE port_h, ULONG flags, HA
     SIZE_T actual_sz = 0;
     if (section_h) {
         if (is_pseudo_handle(section_h)) return ST_OBJECT_TYPE_MISMATCH;
-        tt::Ref sr = tt::handle(section_h, 0);
+        DWORD srights; tt::Ref sr = tt_ref_rights(section_h, 0, &srights);
         if (!sr) return ST_INVALID_HANDLE;
         if (sr->type != TT_OBJ_MAPPING || sr->u.mapping.fd < 0) return ST_OBJECT_TYPE_MISMATCH;
-        DWORD srights = tt_handle_access(section_h);
         if (srights && (srights & 0x0006u /* SECTION_MAP_WRITE | SECTION_MAP_READ */) != 0x0006u)
             return ST_ACCESS_DENIED;
         uint64_t req_sz = section_size ? (uint64_t)section_size : sr->u.mapping.size;
@@ -677,10 +675,9 @@ static WINAPI NTSTATUS tt_NtAlpcSetInformation(HANDLE port_h, ULONG info_class, 
         tt_object *new_iocp = nullptr;
         if (acp.CompletionPort) {
             if (is_pseudo_handle(acp.CompletionPort)) return ST_OBJECT_TYPE_MISMATCH;
-            tt::Ref r = tt::handle(acp.CompletionPort, 0);
+            DWORD iocp_acc; tt::Ref r = tt_ref_rights(acp.CompletionPort, 0, &iocp_acc);
             if (!r) return ST_INVALID_HANDLE;
             if (r->type != TT_OBJ_IOCP) return ST_OBJECT_TYPE_MISMATCH;
-            DWORD iocp_acc = tt_handle_access(acp.CompletionPort);
             if (iocp_acc && !(iocp_acc & 0x2u /* IO_COMPLETION_MODIFY_STATE */))
                 return ST_ACCESS_DENIED;
             new_iocp = r.get();

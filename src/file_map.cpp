@@ -1,6 +1,7 @@
 /* file_map.cpp: file mappings, SEC_IMAGE sections, views (split from file.cpp) */
 #include "file_internal.h"
 #include "module_lookup.h"
+#include "util/handle_rights.h"
 #include "util/sa_copy.h"
 #include "util/pe_view.h"
 #include "util/pe_image.h"
@@ -670,9 +671,8 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
         /* an image section needs a PE file: its size is the image's, whatever the caller asked; without a file
          * there is no image (ERROR_BAD_EXE_FORMAT, bug: ERROR_INVALID_PARAMETER) */
         if (file == INVALID_HANDLE_VALUE) { tt_set_last_error(!hi && !lo ? ERROR_INVALID_PARAMETER /* no size, checked first */ : 193 /* ERROR_BAD_EXE_FORMAT */); return NULL; }
-        tt::Ref f = tt::handle(file, TT_OBJ_FILE);
+        DWORD facc; tt::Ref f = tt_ref_rights(file, TT_OBJ_FILE, &facc);
         if (!f) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
-        DWORD facc = tt_handle_access(file);
         if (!facc) facc = f->u.file.access;
         DWORD ipage = prot & 0xFFu;
         DWORD need = 0x01u; /* FILE_READ_DATA */
@@ -737,7 +737,7 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
                 : ftruncate(fd, (off_t)size) == 0);
         if (!ok) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); if (fd >= 0) close(fd); free(pn); return NULL; }
     } else {
-        tt::Ref f = tt::handle(file, TT_OBJ_FILE);
+        DWORD a; tt::Ref f = tt_ref_rights(file, TT_OBJ_FILE, &a);
         if (!f) { tt_set_last_error(ERROR_INVALID_HANDLE); free(pn); return NULL; }
         /* no host file behind the handle (a disk or volume device, diskdev.cpp: opened without data access): as a
          * section on a handle without FILE_READ_DATA (bug, review 136 L2: dup(-1), a mapping whose views failed) */
@@ -745,7 +745,6 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
         /* the protection needs the handle's rights: read for all, write for the read-write ones, execute for the
          * executable ones (bug: a read-only handle made a PAGE_READWRITE section whose views then failed) */
         {
-            DWORD a = tt_handle_access(file);
             if (!a) a = f->u.file.access;
             DWORD page = prot & 0xFF, need = 0x1 /* FILE_READ_DATA */;
             if (page == 0x04 || page == 0x40) need |= 0x2 /* FILE_WRITE_DATA */;
@@ -1012,10 +1011,9 @@ void *tt_map_view_raw(int fd, uint64_t sec_size, DWORD sec_prot, void *rsec, tt_
 extern uintptr_t tt_vm_place_top(void);   /* kernel32_vm.cpp: no view above it, not even at an address */
 static void *map_view_of_file_ex(HANDLE h, DWORD access, DWORD hi, DWORD lo, SIZE_T n, void *addr, const void *ra)
 {
-    tt::Ref o = tt::handle(h, TT_OBJ_MAPPING);
+    DWORD granted; tt::Ref o = tt_ref_rights(h, TT_OBJ_MAPPING, &granted);   /* a handle opened/duplicated with tracked rights maps only what it may */
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
     uint64_t off = ((uint64_t)hi << 32) | lo;
-    DWORD granted = tt_handle_access(h);   /* a handle opened/duplicated with tracked rights maps only what it may */
     if (granted) {
         /* Derive required section rights from the effective view protection (Win11: FILE_MAP_EXECUTE alone or
          * with SECTION_MAP_EXECUTE|FILE_MAP_COPY maps as PAGE_NOACCESS and does NOT require SECTION_MAP_EXECUTE). */
