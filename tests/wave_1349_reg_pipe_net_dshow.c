@@ -333,7 +333,7 @@ static void test_pipe_reg1_2(void)
     DWORD rmode = PIPE_READMODE_MESSAGE;
     CHECK(SetNamedPipeHandleState(cli, &rmode, NULL, NULL), "client msg mode");
 
-    /* b1: oversized WriteFileEx queued in dq.writes -> 2x ReadFileEx reads it with ERROR_MORE_DATA then 0 */
+    /* b1: oversized WriteFileEx queued in dq.writes -> 2x ReadFileEx reads it with STATUS_BUFFER_OVERFLOW then 0 */
     char ex_msg[1024];
     for (int i = 0; i < 1024; i++) ex_msg[i] = (char)(0x30 + (i % 40));
     ExCtx wex, rex1, rex2;
@@ -353,7 +353,8 @@ static void test_pipe_reg1_2(void)
     for (int i = 0; i < 10 && (wex.fired < 1 || rex1.fired < 1 || rex2.fired < 1); i++) SleepEx(100, TRUE);
     CHECK(wex.fired == 1 && wex.err == 0 && wex.bytes == 1024 && wex.ov.hEvent == (HANDLE)(uintptr_t)0x1234,
           "WriteFileEx APC fired=%d err=%lu bytes=%lu", wex.fired, (unsigned long)wex.err, (unsigned long)wex.bytes);
-    CHECK(rex1.fired == 1 && rex1.err == ERROR_MORE_DATA && rex1.bytes == 512 && rex1.ov.hEvent == (HANDLE)(uintptr_t)0x5678,
+    /* a warning is no error for the routine (10.0.26100, own-tests of this line: fired=1 err=0 bytes=512); Internal has it */
+    CHECK(rex1.fired == 1 && rex1.err == 0 && (DWORD)rex1.ov.Internal == 0x80000005 && rex1.bytes == 512 && rex1.ov.hEvent == (HANDLE)(uintptr_t)0x5678,
           "ReadFileEx1 APC fired=%d err=%lu bytes=%lu", rex1.fired, (unsigned long)rex1.err, (unsigned long)rex1.bytes);
     CHECK(rex2.fired == 1 && rex2.err == 0 && rex2.bytes == 512 && rex2.ov.hEvent == (HANDLE)(uintptr_t)0x9ABC,
           "ReadFileEx2 APC fired=%d err=%lu bytes=%lu", rex2.fired, (unsigned long)rex2.err, (unsigned long)rex2.bytes);

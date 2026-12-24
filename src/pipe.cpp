@@ -604,7 +604,7 @@ static void pipe_complete_apc(OVERLAPPED_ *ov, NTSTATUS st, DWORD bytes, pipe_ap
     if (!apc || !th || __atomic_load_n(&th->finished, __ATOMIC_ACQUIRE)) return;
     pipe_ex_apc *a = (pipe_ex_apc *)malloc(sizeof *a);
     if (!a) return;
-    DWORD err = st ? (write && st == ST_PIPE_CLOSING ? ERROR_NO_DATA_ : status_error(st)) : 0u;
+    DWORD err = st && st != ST_BUFFER_OVERFLOW /* part of a message: 0, as iocp.cpp */ ? (write && st == ST_PIPE_CLOSING ? ERROR_NO_DATA_ : status_error(st)) : 0u;
     *a = { apc, err, bytes, ov };
     tt_queue_apc(th, pipe_ex_apc_thunk, (ULONG_PTR)a, tt_apc_drop_free);
 }

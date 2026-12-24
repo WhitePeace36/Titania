@@ -10878,6 +10878,7 @@ src/uring.cpp                  ^test_uring_1440\b
 src/iocp.cpp                   ^test_uring_1440\b
 src/pipe.cpp                   ^test_uring_1440\b
 src/file.cpp                   ^test_uring_1440\b
+src/kernel32_p3_ext.cpp        ^test_uring_1440\b
 src/dirwatch.cpp               ^test_uring_1440\b
 tests/test_uring_1440.c        ^test_uring_1440\b
 # test_pipe_ends_1440: PIPE_NOWAIT on anonymous pipes, FlushFileBuffers until everything is read

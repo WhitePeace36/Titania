@@ -737,7 +737,8 @@ static void test_group3_sync_iocp_mailslot_sg(void)
         CHECK(ReadFileEx(ps, small_buf, sizeof(small_buf), &ov, pipe_read_apc),
               "ReadFileEx small buf on msg pipe MUST return TRUE gle=%lu", GetLastError());
         SleepEx(50, TRUE);
-        CHECK(g_pipe_apc_ran == 1 && g_pipe_apc_err == ERROR_MORE_DATA && g_pipe_apc_bytes == 4,
+        /* a warning is no error for the routine (10.0.26100, own-tests of this line: ran=1 err=0 bytes=4); Internal has it */
+        CHECK(g_pipe_apc_ran == 1 && g_pipe_apc_err == 0 && g_pipe_apc_bytes == 4 && (DWORD)ov.Internal == 0x80000005,
               "ReadFileEx APC ran=%d err=%lu bytes=%lu", g_pipe_apc_ran, g_pipe_apc_err, g_pipe_apc_bytes);
 
         /* 3f. ov_wait_slow: GetOverlappedResultEx(..., alertable=TRUE) runs queued APC; non-alertable MUST NOT */

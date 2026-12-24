@@ -603,7 +603,8 @@ static int test_lock_io(void)
     RCHECK(!wr(b, 495, 10, &n) && GetLastError() == ERROR_LOCK_VIOLATION);
     RCHECK(wr(b, 500, 10, &n) && wr(b, 490, 10, &n));
     RCHECK(UnlockFile(a, 500, 0, 0, 0) && wr(b, 495, 10, &n));
-    /* an overlapped handle: fails at once, no event, no completion packet, no routine */
+    /* an overlapped handle: a read is pending and completes with STATUS_FILE_LOCK_CONFLICT, event and packet; a write fails at once,
+     * no event, no completion packet, no routine (10.0.26100: own-tests of this function, sweep371 q1440.ovl.locked.*) */
     HANDLE c = CreateFileA("lockio.bin", GENERIC_READ | GENERIC_WRITE, 7, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
     HANDLE port = CreateIoCompletionPort(c, NULL, 7, 0);
     RCHECK(c != INVALID_HANDLE_VALUE && port);
@@ -611,11 +612,14 @@ static int test_lock_io(void)
     OVERLAPPED co = { 0 };
     co.Offset = 600; co.hEvent = CreateEventA(NULL, TRUE, TRUE, NULL);
     SetLastError(0);
-    RCHECK(!ReadFile(c, buf, 10, &n, &co) && GetLastError() == ERROR_LOCK_VIOLATION);
-    RCHECK(WaitForSingleObject(co.hEvent, 0) == WAIT_TIMEOUT);
+    RCHECK(!ReadFile(c, buf, 10, &n, &co) && GetLastError() == ERROR_IO_PENDING && n == 0);
+    RCHECK(WaitForSingleObject(co.hEvent, 5000) == WAIT_OBJECT_0);
+    RCHECK(!GetOverlappedResult(c, &co, &n, TRUE) && GetLastError() == ERROR_LOCK_VIOLATION && n == 0 && (DWORD)co.Internal == 0xC0000054);
     SetLastError(0);
     RCHECK(!WriteFile(c, buf, 10, &n, &co) && GetLastError() == ERROR_LOCK_VIOLATION);
+    RCHECK(WaitForSingleObject(co.hEvent, 0) == WAIT_TIMEOUT);
     DWORD pn; ULONG_PTR key; OVERLAPPED *po;
+    RCHECK(!GetQueuedCompletionStatus(port, &pn, &key, &po, 1000) && po == &co && key == 7 && pn == 0 && GetLastError() == ERROR_LOCK_VIOLATION);   /* the read's */
     RCHECK(!GetQueuedCompletionStatus(port, &pn, &key, &po, 0) && !po && GetLastError() == WAIT_TIMEOUT);
     io_apc_calls = 0;
     SetLastError(0);

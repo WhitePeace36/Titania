@@ -1,14 +1,23 @@
 /* Asynchronous requests that end with an error nobody caused, and errors that nobody was told of.
  * argv: share    a pipe read is pending; another thread gives the pipe to a child process and ends (bug ASY-1: the first data
  *                completed the read with ERROR_OPERATION_ABORTED: io_uring gives up a poll whose submitting task has gone)
- *       order F  two reads of such a pipe, and of the FIFO F, are pending: the first gets the first data
- *       rights   ReadFileEx, WriteFileEx, ReadFileScatter on a handle without the right (ASY-2); Internal after a refused call (ASY-10)
+ *       order F  two reads of such a pipe, and of the FIFO F, are pending: the first gets the first data; three of them, when the
+ *                oldest is cancelled, its thread ends, a message is longer than a read, the other end or the pipe is closed;
+ *                ReadFileEx waits and gets a part of a message (OVR-1)
+ *       rights   ReadFileEx, WriteFileEx, ReadFileScatter on a handle without the right (ASY-2); Internal after a refused call
+ *                (ASY-10, OVL-1); what the file system refuses to read, a folder or a locked range, is pending and ends with an
+ *                error (URR-1, URR-2); a full disk and NtWriteFile (OVL-6); mailslots and
+ *                CreatePipe (OVR-2, OVR-3)
  *       errors   a disk error after the first part of a read (ASY-6)
  *       half DIR the same on a tmpfs (DIR) with TITANIA_TEST_SHORT_READ=fail + TITANIA_TEST_HOOKS=1: the first half, then EIO
  *       watch    a folder watch is not woken for changes that its filter leaves out (ASY-8) */
 #define _WIN32_WINNT 0x0A00
 #define WIN32_LEAN_AND_MEAN
+#define WIN32_NO_STATUS
 #include <windows.h>
+#undef WIN32_NO_STATUS
+#include <winternl.h>
+#include <ntstatus.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -132,6 +141,64 @@ static void share_case(int by_handle, int how, HANDLE child, HANDLE go, const ch
     if (port) CloseHandle(port);
     CloseHandle(c);
 }
+/* three reads of a pipe that the child has, too: what the oldest leaves behind, however it ends, is for the next one */
+typedef struct { HANDLE pipe; OVERLAPPED *ov; char *b; HANDLE asked, end; } Oldest;
+static DWORD WINAPI ask_and_end(void *arg)
+{
+    Oldest *a = arg;
+    CHECK(!ReadFile(a->pipe, a->b, 8, NULL, a->ov) && GetLastError() == ERROR_IO_PENDING, "ReadFile of the thread");
+    SetEvent(a->asked);
+    WaitForSingleObject(a->end, 10000);
+    return 0;
+}
+enum { THREE, CANCEL_OLDEST, THREAD_ENDS, PART, OTHER_END, CLOSE_PIPE, ORDERS };
+static void order_case(int how, HANDLE child)
+{
+    static const char *const names[ORDERS] = { "three reads", "the oldest is cancelled", "the oldest one's thread ends", "part of a message", "the other end closes", "CloseHandle" };
+    const char *const what = names[how];
+    char name[80], b[3][8] = { { 0 } };
+    OVERLAPPED ov[3] = { { 0 } };
+    DWORD n = 0;
+    HANDLE there, t = NULL;
+    snprintf(name, sizeof name, "\\\\.\\pipe\\tt_uring_order_%lu_%d", GetCurrentProcessId(), how);
+    HANDLE p = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE, 1, 4096, 4096, 0, NULL);
+    HANDLE c = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(p != INVALID_HANDLE_VALUE && c != INVALID_HANDLE_VALUE, "a pipe");
+    /* (CLOSE_PIPE without it: on Windows the reads end with the last handle, URS-3) */
+    if (how != CLOSE_PIPE) CHECK(DuplicateHandle(GetCurrentProcess(), p, child, &there, 0, FALSE, DUPLICATE_SAME_ACCESS), "DuplicateHandle");
+    for (int i = 0; i < 3; i++) ov[i].hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    Oldest a = { p, &ov[0], b[0], CreateEventW(NULL, TRUE, FALSE, NULL), CreateEventW(NULL, TRUE, FALSE, NULL) };
+    if (how == THREAD_ENDS) {
+        t = CreateThread(NULL, 0, ask_and_end, &a, 0, NULL);
+        CHECK(!WaitForSingleObject(a.asked, 5000), "the thread");
+    }
+    for (int i = t ? 1 : 0; i < 3; i++) CHECK(!ReadFile(p, b[i], sizeof b[i], NULL, &ov[i]) && GetLastError() == ERROR_IO_PENDING, "%s: ReadFile", what);
+#define WAITS(i) CHECK(status_of(&ov[i]) == STATUS_PENDING, "%s: read %d ended too early, status %lx", what, i, (DWORD)status_of(&ov[i]))
+#define SEND(data) CHECK(WriteFile(c, data, sizeof data - 1, &n, NULL) && n == sizeof data - 1, "%s: WriteFile", what)
+#define ENDS(i, err, data) do { \
+        DWORD w_ = WaitForSingleObject(ov[i].hEvent, 5000); n = 0; SetLastError(0); \
+        BOOL ok_ = GetOverlappedResult(p, &ov[i], &n, FALSE); DWORD e_ = ok_ ? 0 : GetLastError(); \
+        CHECK(!w_ && e_ == (err) && n == sizeof data - 1 && !memcmp(b[i], data, sizeof data - 1), "%s: read %d: wait %lu, error %lu, %lu bytes", what, i, w_, e_, n); \
+    } while (0)
+    switch (how) {
+    case THREE:         SEND("1"); ENDS(0, 0, "1"); WAITS(1); WAITS(2); break;
+    case CANCEL_OLDEST: CHECK(CancelIoEx(p, &ov[0]), "CancelIoEx"); ENDS(0, ERROR_OPERATION_ABORTED, ""); break;
+    case THREAD_ENDS:   SetEvent(a.end); CHECK(!WaitForSingleObject(t, 5000), "the thread ends"); ENDS(0, ERROR_OPERATION_ABORTED, ""); break;
+    case PART:          SEND("abcdefgh1234"); ENDS(0, ERROR_MORE_DATA, "abcdefgh"); ENDS(1, 0, "1234"); WAITS(2); break;
+    case OTHER_END:     CloseHandle(c); c = NULL; for (int i = 0; i < 3; i++) ENDS(i, ERROR_BROKEN_PIPE, ""); break;
+    case CLOSE_PIPE:
+        CloseHandle(p); p = NULL;
+        for (int i = 0; i < 3; i++) CHECK(!WaitForSingleObject(ov[i].hEvent, 5000) && status_of(&ov[i]) != STATUS_PENDING, "%s: read %d is still pending", what, i);
+        break;
+    }
+    if (how < PART) { WAITS(1); WAITS(2); SEND("22"); ENDS(1, 0, "22"); }
+    if (how <= PART) { WAITS(2); SEND("333"); ENDS(2, 0, "333"); }
+    for (int i = 0; i < 3; i++) CloseHandle(ov[i].hEvent);
+    if (t) CloseHandle(t);
+    CloseHandle(a.asked); CloseHandle(a.end);
+    if (p) CloseHandle(p);
+    if (c) CloseHandle(c);
+}
 static void test_share(int from, int to)
 {
     char exe[MAX_PATH], cmd[MAX_PATH + 40];
@@ -144,6 +211,7 @@ static void test_share(int from, int to)
     CHECK(CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi), "CreateProcess");
     for (int how = from; how < to; how++) share_case(1, how, pi.hProcess, go, exe);
     for (int how = from; how < to; how++) share_case(0, how, NULL, go, exe);
+    if (from == TWO) for (int how = 0; how < ORDERS; how++) order_case(how, pi.hProcess);
     SetEvent(go);
     CHECK(!WaitForSingleObject(pi.hProcess, 10000), "the child");
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(go);
@@ -177,12 +245,174 @@ static void test_fifo(const char *fifo)
 
 /* ---- rights ---- */
 static int routine_ran;
-static void CALLBACK routine(DWORD e, DWORD n, OVERLAPPED *ov) { (void)e; (void)n; (void)ov; routine_ran++; }
+static DWORD routine_err;
+static void CALLBACK routine(DWORD e, DWORD n, OVERLAPPED *ov) { (void)n; (void)ov; routine_err = e; routine_ran++; }
 static HANDLE with_right(HANDLE f, DWORD access)
 {
     HANDLE h = NULL;
     CHECK(DuplicateHandle(GetCurrentProcess(), f, GetCurrentProcess(), &h, access, FALSE, 0), "DuplicateHandle %lx", access);
     return h;
+}
+#define REFUSED(call, err, internal) do { \
+        memset(&ov, 0, sizeof ov); ov.OffsetHigh = high; routine_ran = 0; SetLastError(0); ok = (call); DWORD e_ = GetLastError(); SleepEx(0, TRUE); \
+        CHECK(!ok && e_ == (err) && !routine_ran && status_of(&ov) == (internal), #call ": %d, error %lu, routine %d, Internal %lx", ok, e_, routine_ran, (DWORD)status_of(&ov)); \
+    } while (0)
+/* ReadFileEx succeeds and the routine gets the error */
+#define TOLD_LATER(handle, offset, err, status) do { \
+        memset(&ov, 0, sizeof ov); ov.Offset = (offset); routine_ran = 0; routine_err = 77; SetLastError(77); ok = ReadFileEx(handle, page, 4096, &ov, routine); \
+        CHECK(ok && GetLastError() == 77 && !routine_ran, "ReadFileEx, " #err ": %d", ok); \
+        if (ok) CHECK(SleepEx(5000, TRUE) == WAIT_IO_COMPLETION && routine_ran == 1 && routine_err == (err) && !ov.InternalHigh && status_of(&ov) == (DWORD)(status), \
+                      "the routine: %d times, error %lu, Internal %lx", routine_ran, routine_err, (DWORD)status_of(&ov)); \
+    } while (0)
+/* rows rights.*.folder of RUN23: a read is taken and fails later; a write fails for the right, scattered ones for the handle */
+static void test_folder(const char *dir, BYTE *page, FILE_SEGMENT_ELEMENT *seg, HANDLE event)
+{
+    OVERLAPPED ov, *got = NULL;
+    BOOL ok;
+    DWORD n = 77, high = 0;
+    ULONG_PTR key = 0;
+    HANDLE d = CreateFileA(dir, FILE_LIST_DIRECTORY, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, NULL), port;
+    CHECK(d != INVALID_HANDLE_VALUE, "open %s", dir);
+    REFUSED(WriteFile(d, page, 4096, NULL, &ov), ERROR_ACCESS_DENIED, STATUS_PENDING);
+    REFUSED(WriteFileEx(d, page, 4096, &ov, routine), ERROR_ACCESS_DENIED, 0);
+    REFUSED(ReadFileScatter(d, seg, 4096, NULL, &ov), ERROR_INVALID_PARAMETER, STATUS_PENDING);
+    REFUSED(WriteFileGather(d, seg, 4096, NULL, &ov), ERROR_INVALID_PARAMETER, STATUS_PENDING);
+    REFUSED(ReadFile(d, page, 4096, NULL, &ov), ERROR_IO_PENDING, (DWORD)STATUS_INVALID_DEVICE_REQUEST);
+    memset(&ov, 0, sizeof ov); ov.hEvent = event; SetLastError(0);
+    CHECK(!ReadFile(d, page, 4096, &n, &ov) && GetLastError() == ERROR_IO_PENDING && !n && !WaitForSingleObject(event, 5000), "ReadFile of a folder with an event: %lu bytes", n);
+    CHECK(status_of(&ov) == (DWORD)STATUS_INVALID_DEVICE_REQUEST, "Internal of a folder's read: %lx", (DWORD)status_of(&ov));
+    if (status_of(&ov) != STATUS_PENDING) CHECK(!GetOverlappedResult(d, &ov, &n, TRUE) && GetLastError() == ERROR_INVALID_FUNCTION && !n, "GetOverlappedResult of a folder's read");
+    TOLD_LATER(d, 0, ERROR_INVALID_FUNCTION, STATUS_INVALID_DEVICE_REQUEST);
+    port = CreateIoCompletionPort(d, NULL, 7, 1);
+    memset(&ov, 0, sizeof ov); SetLastError(0);
+    CHECK(!ReadFile(d, page, 4096, NULL, &ov) && GetLastError() == ERROR_IO_PENDING, "ReadFile of a folder on a port");
+    SetLastError(0);
+    CHECK(!GetQueuedCompletionStatus(port, &n, &key, &got, 1000) && GetLastError() == ERROR_INVALID_FUNCTION && got == &ov && key == 7, "the packet of a folder's read: %p", (void *)got);
+    CloseHandle(d); CloseHandle(port);
+}
+/* sweep371 q1440.ovl.locked.*: a read is taken and fails later, a write is refused */
+static void test_locked(const char *path, BYTE *page, HANDLE event)
+{
+    OVERLAPPED ov;
+    BOOL ok;
+    DWORD n = 77, high = 0;
+    HANDLE owner = CreateFileA(path, GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL), g = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 7, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+    CHECK(LockFile(owner, 0, 0, 4096, 0), "LockFile");
+    REFUSED(ReadFile(g, page, 64, NULL, &ov), ERROR_IO_PENDING, (DWORD)STATUS_FILE_LOCK_CONFLICT);
+    memset(&ov, 0, sizeof ov); ov.hEvent = event; ResetEvent(event); SetLastError(0);
+    CHECK(!ReadFile(g, page, 64, &n, &ov) && GetLastError() == ERROR_IO_PENDING && !n && !WaitForSingleObject(event, 5000), "ReadFile of a locked range with an event: %lu bytes", n);
+    CHECK(!GetOverlappedResult(g, &ov, &n, FALSE) && GetLastError() == ERROR_LOCK_VIOLATION && !n, "GetOverlappedResult of a locked range");
+    TOLD_LATER(g, 0, ERROR_LOCK_VIOLATION, STATUS_FILE_LOCK_CONFLICT);
+    REFUSED(WriteFile(g, page, 64, NULL, &ov), ERROR_LOCK_VIOLATION, STATUS_PENDING);
+    REFUSED(WriteFileEx(g, page, 64, &ov, routine), ERROR_LOCK_VIOLATION, 0);
+    memset(&ov, 0, sizeof ov); ov.hEvent = event; SetEvent(event);
+    CHECK(!WriteFile(g, page, 64, &n, &ov) && GetLastError() == ERROR_LOCK_VIOLATION && !n && WaitForSingleObject(event, 0) == WAIT_TIMEOUT, "WriteFile of a locked range with an event: %lu bytes", n);
+    CloseHandle(g); CloseHandle(owner);
+}
+/* sweep411 q1440.over.ReadFile.*, WriteFile.*, q1440.sync.WriteFile.output_buffer_unreadable */
+static void test_pipe_refused(BYTE *page)
+{
+    static const DWORD access[3] = { PIPE_ACCESS_DUPLEX, PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND };
+    OVERLAPPED ov;
+    BOOL ok;
+    DWORD n, high = 0;
+    char name[80];
+    for (int i = 0; i < 3; i++) {
+        snprintf(name, sizeof name, "\\\\.\\pipe\\tt_uring_refused_%lu_%d", GetCurrentProcessId(), i);
+        HANDLE p = CreateNamedPipeA(name, access[i] | FILE_FLAG_OVERLAPPED, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE, 1, 4096, 4096, 0, NULL);
+        HANDLE c = CreateFileA(name, i == 1 ? GENERIC_WRITE : i == 2 ? GENERIC_READ : GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(p != INVALID_HANDLE_VALUE && c != INVALID_HANDLE_VALUE, "pipe %d", i);
+        if (i == 1) REFUSED(WriteFile(p, page, 5, NULL, &ov), ERROR_ACCESS_DENIED, STATUS_PENDING);
+        if (i == 2) REFUSED(ReadFile(p, page, 5, NULL, &ov), ERROR_ACCESS_DENIED, STATUS_PENDING);
+        if (!i) {
+            REFUSED(ReadFile(p, (void *)16, 5, NULL, &ov), ERROR_NOACCESS, STATUS_PENDING);
+            REFUSED(WriteFile(p, (void *)16, 5, NULL, &ov), ERROR_NOACCESS, STATUS_PENDING);
+            n = 99; SetLastError(0);
+            CHECK(!WriteFile(c, (void *)16, 5, &n, NULL) && GetLastError() == ERROR_NOACCESS && !n, "a synchronous handle: %lu bytes", n);
+        }
+        CloseHandle(c); CloseHandle(p);
+    }
+}
+/* a ReadFileEx that waits (in io_uring: the other end is in another process) and gets a part of a message: a warning is no error for
+ * the routine (sweep430 q1440.ovl.call.ReadFileEx partial: e:0 b=4 I=80000005); the rest is for the next read, 0 */
+static void test_routine_waits(void)
+{
+    char name[80], exe[MAX_PATH], cmd[MAX_PATH + 120], b[16] = { 0 };
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    STARTUPINFOA si = { sizeof si };
+    PROCESS_INFORMATION pi = { 0 };
+    OVERLAPPED ov = { 0 };
+    DWORD n = 0;
+    HANDLE go = CreateEventA(&sa, TRUE, FALSE, NULL);
+    snprintf(name, sizeof name, "\\\\.\\pipe\\tt_uring_routine_%lu", GetCurrentProcessId());
+    GetModuleFileNameA(NULL, exe, sizeof exe);
+    snprintf(cmd, sizeof cmd, "\"%s\" say %llu %s", exe, (unsigned long long)(uintptr_t)go, name);
+    HANDLE p = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE, 1, 4096, 4096, 0, NULL);
+    ov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+    CHECK(!ConnectNamedPipe(p, &ov) && GetLastError() == ERROR_IO_PENDING, "ConnectNamedPipe");
+    CHECK(CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi), "CreateProcess");
+    CHECK(WaitForSingleObject(ov.hEvent, 10000) == WAIT_OBJECT_0, "the other process does not connect");
+    CloseHandle(ov.hEvent);
+    memset(&ov, 0, sizeof ov); routine_ran = 0; routine_err = 77;
+    CHECK(ReadFileEx(p, b, 4, &ov, routine) && !SleepEx(0, TRUE) && status_of(&ov) == STATUS_PENDING, "ReadFileEx waits, Internal %lx", (DWORD)status_of(&ov));
+    SetEvent(go);
+    CHECK(SleepEx(10000, TRUE) == WAIT_IO_COMPLETION && routine_ran == 1 && !routine_err && ov.InternalHigh == 4 && status_of(&ov) == (DWORD)STATUS_BUFFER_OVERFLOW && !memcmp(b, "0123", 4),
+          "a part of a message: %d times, error %lu, %lu bytes, Internal %lx", routine_ran, routine_err, (DWORD)ov.InternalHigh, (DWORD)status_of(&ov));
+    memset(&ov, 0, sizeof ov); routine_ran = 0; routine_err = 77;
+    CHECK(ReadFileEx(p, b, 16, &ov, routine) && SleepEx(10000, TRUE) == WAIT_IO_COMPLETION && routine_ran == 1 && !routine_err && ov.InternalHigh == 8 && !status_of(&ov) && !memcmp(b, "456789ab", 8),
+          "the rest: %d times, error %lu, %lu bytes", routine_ran, routine_err, (DWORD)ov.InternalHigh);
+    CHECK(WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &n) && !n, "the other process: %lu", n);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(p); CloseHandle(go);
+}
+/* the other process: connects, waits for the event, writes one message of 12 bytes */
+static int say(HANDLE go, const char *name)
+{
+    DWORD n = 0;
+    HANDLE c = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    return c == INVALID_HANDLE_VALUE || WaitForSingleObject(go, 20000) || !WriteFile(c, "0123456789ab", 12, &n, NULL) || n != 12 || !FlushFileBuffers(c);
+}
+/* RUN2-ANSWERS.md, a full disk: C000007F, the IO_STATUS_BLOCK untouched */
+static void test_full(BYTE *page)
+{
+    typedef NTSTATUS (NTAPI *Write)(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOCK *, const void *, ULONG, LARGE_INTEGER *, ULONG *);
+    const Write nt_write = (Write)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtWriteFile");
+    IO_STATUS_BLOCK io;
+    memset(&io, 0x55, sizeof io);
+    HANDLE f = CreateFileA("Z:\\dev\\full", GENERIC_WRITE, 7, NULL, OPEN_EXISTING, 0, NULL);
+    const NTSTATUS st = nt_write(f, NULL, NULL, NULL, &io, page, 4, NULL, NULL);
+    CHECK(st == STATUS_DISK_FULL && io.Status == 0x55555555 && (DWORD)io.Information == 0x55555555, "NtWriteFile on a full disk = %lx, %lx/%lx", st, io.Status, (DWORD)io.Information);
+    CloseHandle(f);
+}
+/* mailslots: 121 as recorded (sweep387 q1440.slot.timeout_0, timeout_200: the status after the limit). Kinds without a recording leave
+ * Internal alone until Windows is asked (OVA-1): 122 of a mailslot, the synchronous ends of CreatePipe */
+static void test_kept(BYTE *page)
+{
+    OVERLAPPED ov;
+    BOOL ok;
+    DWORD n = 77, high = 0;
+    char name[80];
+    HANDLE r, w;
+    snprintf(name, sizeof name, "\\\\.\\mailslot\\tt_uring_%lu", GetCurrentProcessId());
+    HANDLE slot = CreateMailslotA(name, 0, 0, NULL), c = CreateFileA(name, GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(slot != INVALID_HANDLE_VALUE && c != INVALID_HANDLE_VALUE, "a mailslot");
+    REFUSED(ReadFile(slot, page, 8, NULL, &ov), ERROR_SEM_TIMEOUT, STATUS_PENDING);
+    SetLastError(0);
+    CHECK(!GetOverlappedResult(slot, &ov, &n, FALSE) && GetLastError() == ERROR_IO_INCOMPLETE && n == 77, "no time limit: GetOverlappedResult, %lu bytes", n);
+    CHECK(SetMailslotInfo(slot, 30), "SetMailslotInfo");
+    REFUSED(ReadFile(slot, page, 8, NULL, &ov), ERROR_SEM_TIMEOUT, 0xC00000B5);
+    SetLastError(0);
+    CHECK(!GetOverlappedResultEx(slot, &ov, &n, 5000, FALSE) && GetLastError() == ERROR_SEM_TIMEOUT && !n, "after the time limit: GetOverlappedResult, %lu bytes", n);
+    CHECK(WriteFile(c, page, 16, &n, NULL) && n == 16, "WriteFile to the mailslot");
+    REFUSED(ReadFile(slot, page, 8, NULL, &ov), ERROR_INSUFFICIENT_BUFFER, 0);
+    REFUSED(WriteFile(slot, page, 8, NULL, &ov), ERROR_ACCESS_DENIED, 0);
+    CHECK(ReadFile(slot, page, 16, &n, &ov) && n == 16 && !status_of(&ov) && ov.InternalHigh == 16, "a message: Internal %lx", (DWORD)status_of(&ov));
+    CloseHandle(c); CloseHandle(slot);
+    CHECK(CreatePipe(&r, &w, NULL, 0), "CreatePipe");
+    REFUSED(ReadFile(w, page, 8, NULL, &ov), ERROR_ACCESS_DENIED, 0);
+    REFUSED(ReadFile(r, (void *)16, 8, NULL, &ov), ERROR_NOACCESS, 0);
+    CloseHandle(r);
+    REFUSED(WriteFile(w, page, 8, NULL, &ov), ERROR_NO_DATA, 0);
+    CloseHandle(w);
 }
 static void test_rights(void)
 {
@@ -199,19 +429,50 @@ static void test_rights(void)
     memset(page, 'a', 4096);
     CHECK((WriteFile(f, page, 4096, NULL, &ov) || GetLastError() == ERROR_IO_PENDING) && GetOverlappedResult(f, &ov, &n, TRUE) && n == 4096, "the file");
     const HANDLE w = with_right(f, FILE_WRITE_DATA | SYNCHRONIZE), r = with_right(f, FILE_READ_DATA | SYNCHRONIZE), a = with_right(f, FILE_APPEND_DATA | SYNCHRONIZE);
-#define REFUSED(call, err, internal) do { \
-        memset(&ov, 0, sizeof ov); routine_ran = 0; SetLastError(0); ok = (call); DWORD e_ = GetLastError(); SleepEx(0, TRUE); \
-        CHECK(!ok && e_ == (err) && !routine_ran && status_of(&ov) == (internal), #call ": %d, error %lu, routine %d, Internal %lx", ok, e_, routine_ran, (DWORD)status_of(&ov)); \
-    } while (0)
+    DWORD high = 0;   /* OffsetHigh */
     REFUSED(ReadFileEx(w, page, 4096, &ov, routine), ERROR_ACCESS_DENIED, 0);
     REFUSED(ReadFileEx(a, page, 4096, &ov, routine), ERROR_ACCESS_DENIED, 0);
-    REFUSED(ReadFileScatter(w, seg, 4096, NULL, &ov), ERROR_ACCESS_DENIED, status_of(&ov));
+    REFUSED(ReadFileScatter(w, seg, 4096, NULL, &ov), ERROR_ACCESS_DENIED, STATUS_PENDING);
     REFUSED(WriteFileEx(r, page, 4096, &ov, routine), ERROR_ACCESS_DENIED, 0);
-    REFUSED(WriteFileGather(r, seg, 4096, NULL, &ov), ERROR_ACCESS_DENIED, status_of(&ov));
-    /* RUN4-ANSWERS.md line 15 (10.0.26100.34034): a refused ReadFile leaves Internal at 103h, ReadFileEx at 0;
-     * RUN3-ANSWERS.md line 75: a WriteFile refused with 112 leaves 103h, so WriteFile stores it before it asks, too */
-    REFUSED(ReadFile(w, page, 4096, NULL, &ov), ERROR_ACCESS_DENIED, STATUS_PENDING);
+    REFUSED(WriteFileGather(r, seg, 4096, NULL, &ov), ERROR_ACCESS_DENIED, STATUS_PENDING);
+    /* RUN23-ANSWERS.md GK 3 and 4, rows rights.* and offset.* (10.0.26100): refused with 5, 6 or 87, ReadFile, WriteFile, Scatter
+     * and Gather leave Internal at 103h, ReadFileEx and WriteFileEx at 0 */
+    HANDLE event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    for (int i = 0; i < 2; i++) {
+        const HANDLE bad = i ? event : (HANDLE)(ULONG_PTR)0x1440;
+        REFUSED(ReadFile(bad, page, 4096, NULL, &ov), ERROR_INVALID_HANDLE, STATUS_PENDING);
+        REFUSED(WriteFile(bad, page, 4096, NULL, &ov), ERROR_INVALID_HANDLE, STATUS_PENDING);
+        REFUSED(ReadFileScatter(bad, seg, 4096, NULL, &ov), ERROR_INVALID_HANDLE, STATUS_PENDING);
+        REFUSED(WriteFileGather(bad, seg, 4096, NULL, &ov), ERROR_INVALID_HANDLE, STATUS_PENDING);
+        REFUSED(ReadFileEx(bad, page, 4096, &ov, routine), ERROR_INVALID_HANDLE, 0);
+        REFUSED(WriteFileEx(bad, page, 4096, &ov, routine), ERROR_INVALID_HANDLE, 0);
+    }
+    for (int i = 0; i < 2; i++) {   /* a negative offset, on an overlapped and a synchronous handle; one that is too large is found by the read itself */
+        HANDLE g = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 7, NULL, OPEN_EXISTING, i ? 0 : FILE_FLAG_OVERLAPPED, NULL);
+        high = 0x80000000u;
+        REFUSED(ReadFile(g, page, 4, NULL, &ov), ERROR_INVALID_PARAMETER, STATUS_PENDING);
+        REFUSED(WriteFile(g, page, 4, NULL, &ov), ERROR_INVALID_PARAMETER, STATUS_PENDING);
+        high = 0;
+        memset(&ov, 0, sizeof ov); ov.Offset = ~0u; ov.OffsetHigh = 0x7FFFFFFF; SetLastError(0);
+        CHECK(!ReadFile(g, page, 4, NULL, &ov) && GetLastError() == ERROR_INVALID_PARAMETER && status_of(&ov) == (DWORD)STATUS_INVALID_PARAMETER, "ReadFile at 7FFFFFFF:FFFFFFFF, handle %d: Internal %lx", i, (DWORD)status_of(&ov));
+        CloseHandle(g);
+    }
+    test_locked(path, page, event);
+    test_pipe_refused(page);
+    test_full(page);
+    test_kept(page);
+    test_folder(dir, page, seg, event);
+    CloseHandle(event);
+    /* the OVERLAPPED of a read that worked is used again: the old count is no result of the new call (OVL-1) */
+    memset(&ov, 0, sizeof ov);
+    CHECK((ReadFile(f, page, 4096, NULL, &ov) || GetLastError() == ERROR_IO_PENDING) && GetOverlappedResult(f, &ov, &n, TRUE) && n == 4096, "a read that works");
+    SetLastError(0);
+    CHECK(!ReadFile(f, page, 100, NULL, &ov) && GetLastError() == ERROR_INVALID_PARAMETER, "a read of 100 bytes");
+    n = 99; SetLastError(0);
+    CHECK(!GetOverlappedResult(f, &ov, &n, FALSE) && GetLastError() == ERROR_IO_INCOMPLETE && n == 99 && ov.InternalHigh == 4096, "used again: %lu bytes", n);
+    /* sweep371 q1440.ovl.unbuffered.* */
     REFUSED(ReadFile(f, page, 100, NULL, &ov), ERROR_INVALID_PARAMETER, STATUS_PENDING);
+    REFUSED(ReadFile(w, page, 4096, NULL, &ov), ERROR_ACCESS_DENIED, STATUS_PENDING);
     SetLastError(0);
     CHECK(!GetOverlappedResult(f, &ov, &n, FALSE) && GetLastError() == ERROR_IO_INCOMPLETE, "GetOverlappedResult after a refused read");
     REFUSED(ReadFile(f, (void *)16, 4096, NULL, &ov), ERROR_NOACCESS, STATUS_PENDING);
@@ -265,6 +526,15 @@ static void test_errors(void)
     BOOL ok = ReadFile(f, buf, 8192, &n, NULL);
     CHECK(!ok && n == 0 && GetLastError() == ERROR_IO_DEVICE, "a read that fails halfway = %d, %lu bytes", ok, n);
     CHECK(SetFilePointerEx(f, none, &now, FILE_CURRENT) && now.QuadPart == at.QuadPart, "the file pointer moved by %lld", now.QuadPart - at.QuadPart);
+    /* one that fails at once: GetOverlappedResult says neither that it worked nor that it is pending */
+    OVERLAPPED ov = { 0 };
+    at.QuadPart = 1LL << 47;   /* above the addresses a process has; by the file pointer, this file has no size and takes no offset */
+    CHECK(SetFilePointerEx(f, at, NULL, FILE_BEGIN), "SetFilePointerEx");
+    SetLastError(0);
+    ok = ReadFile(f, buf, 4096, &n, &ov);
+    CHECK(!ok && !n && GetLastError() == ERROR_IO_DEVICE, "a read that fails at once = %d, %lu bytes", ok, n);
+    SetLastError(0);
+    CHECK(!GetOverlappedResult(f, &ov, &n, FALSE) && GetLastError() == ERROR_IO_DEVICE, "its result: Internal %lx", (DWORD)status_of(&ov));
     CloseHandle(f);
 }
 static void test_half(const char *dir)
@@ -391,9 +661,10 @@ static void test_watch(void)
 int main(int argc, char **argv)
 {
     if (argc > 2 && !strcmp(argv[1], "child")) return WaitForSingleObject((HANDLE)(uintptr_t)_strtoui64(argv[2], NULL, 10), 20000) != WAIT_OBJECT_0;
+    if (argc > 3 && !strcmp(argv[1], "say")) return say((HANDLE)(uintptr_t)_strtoui64(argv[2], NULL, 10), argv[3]);
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "share")) test_share(0, TWO);
-        else if (!strcmp(argv[i], "order") && i + 1 < argc) { test_share(TWO, HOWS); test_fifo(argv[++i]); }
+        else if (!strcmp(argv[i], "order") && i + 1 < argc) { test_share(TWO, HOWS); test_fifo(argv[++i]); test_routine_waits(); }
         else if (!strcmp(argv[i], "rights")) test_rights();
         else if (!strcmp(argv[i], "errors")) test_errors();
         else if (!strcmp(argv[i], "half") && i + 1 < argc) test_half(argv[++i]);

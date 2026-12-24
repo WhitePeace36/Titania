@@ -52,6 +52,7 @@ void tt_cancel_finishing(bool begin);   /* iocp.cpp */
 void tt_cancel_wake(void);
 void tt_test_io_pause(int when);
 extern bool tt_vm_cow_materialize(void *addr, size_t len);   /* kernel32_vm.cpp */
+void tt_complete_io_apc(tt_thread *th, completion_t apc, void *ov, DWORD nt_status, DWORD bytes);   /* iocp.cpp */
 
 namespace {
 struct ring;
@@ -336,21 +337,7 @@ submit_res submit_locked(ring &R, uint8_t opcode, int fd, uint64_t addr, unsigne
     }
 }
 
-DWORD status_to_error(DWORD st)
-{
-    return tt_ntstatus_to_dos_error((NTSTATUS)st);
-}
-
 tt_thread *tt_current_or_null(void) { return tt_thread_has_teb() ? tt_current() : NULL; }
-struct apc_data { completion_t fn; DWORD err, bytes; void *ov; };
-WINAPI void apc_thunk(ULONG_PTR p)
-{
-    apc_data *a = (apc_data *)p;
-    completion_t fn = a->fn; DWORD err = a->err, bytes = a->bytes; void *ov = a->ov;
-    free(a);
-    fn(err, bytes, ov);
-}
-
 void clear_busy(op *x)
 {
     if (!x->busy) return;
@@ -363,15 +350,8 @@ void clear_busy(op *x)
 void finish(op *x, DWORD status, DWORD bytes)
 {
     if (x->apc && x->thread) {   /* ReadFileEx/WriteFileEx: the OVERLAPPED and an APC; hEvent belongs to the program */
-        tt_ov_store(x->ov, status, bytes);
-        tt_ov_wake_if_needed(x->ov);
+        tt_complete_io_apc(x->thread, x->apc, x->ov, status, bytes);
         clear_busy(x);
-        /* a thread that ended runs no APC (and a terminated one may have left its APC lock held) */
-        if (__atomic_load_n(&x->thread->finished, __ATOMIC_ACQUIRE)) return;
-        apc_data *a = (apc_data *)malloc(sizeof *a);
-        if (!a) return;   /* (the OVERLAPPED has the result) */
-        a->fn = x->apc; a->err = status == ST_END_OF_FILE ? 38 /* ERROR_HANDLE_EOF */ : status ? status_to_error(status) : 0; a->bytes = bytes; a->ov = x->ov;
-        tt_queue_apc(x->thread, apc_thunk, (ULONG_PTR)a, tt_apc_drop_free);
     } else {
         tt_overlapped_complete(x->o, x->ov, status, bytes, false);
         clear_busy(x);
