@@ -1931,6 +1931,20 @@ LONG tt_process_affinity_serve(bool set, uint8_t *d)
     set_affinity((DWORD_PTR)m[0]);
     return 0;
 }
+/* the process mask a new process inherits (documented: that of its parent, also of the one PROC_THREAD_ATTRIBUTE_PARENT_PROCESS
+ * names; never a thread's); 0: every processor. Titania processes of one start number the processors alike */
+uint64_t tt_spawn_affinity(DWORD parent)
+{
+    uint64_t d[3] = {}; bool reached;
+    if (!parent) return __atomic_load_n(&proc_affinity, __ATOMIC_RELAXED);
+    return !tt_hbroker_pinfo((pid_t)parent, false, 21, (uint8_t *)d, &reached) && reached && d[0] != d[1] ? d[0] : 0;
+}
+/* the new process, before its first program thread runs */
+void tt_spawn_affinity_adopt(uint64_t m)
+{
+    m &= system_mask();
+    if (m) set_affinity((DWORD_PTR)m);
+}
 
 /* Get/SetThreadInformation: ThreadMemoryPriority (0: MEMORY_PRIORITY_LOWEST..NORMAL, 0-5) and ThreadPowerThrottling
  * (3: THREAD_POWER_THROTTLING_STATE v1, EXECUTION_SPEED only) are hints, kept per thread and read back;
