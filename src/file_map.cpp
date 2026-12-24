@@ -979,6 +979,8 @@ void *tt_map_view_raw_from(int fd, uint64_t sec_size, DWORD sec_prot, void *rsec
             if (!space && errno != EEXIST) return fail(ERROR_NOT_ENOUGH_MEMORY);
         }
     }
+    extern void *tt_vm_map_huge(size_t size);
+    if (!addr && !hi_limit && flags == MAP_SHARED && !(sec_prot & 0x800000u /* SEC_FILE */) && !(off & 0x1FFFFF)) space = tt_vm_map_huge(n);
     if (!space) {
         space = tt_vm_map(addr, n, PROT_NONE, 0);
         if (space && !addr && hi_limit && (uintptr_t)space + n - 1 > hi_limit) {
