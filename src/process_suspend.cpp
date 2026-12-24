@@ -8,6 +8,7 @@
 #include "stack_room.h"
 #include "util/sig_entry.h"
 #include "util/known_wait.h"
+#include "util/parked_stop.h"
 #include "util/win_id.h"
 #include <spawn.h>
 #include <sys/random.h>
@@ -1810,7 +1811,11 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
     susp_ctx_unlock(t);
     if (dirty && !at_pe) {
         /* (moved out of a wait: the clock runs for it, kuser.cpp. Bug: not when its mark was cleared already and the clock did not run yet) */
-        if (UC_PC(ucv) != old_pc) { __atomic_exchange_n(tt_wait_mark(t), 0, __ATOMIC_SEQ_CST); tt_kuser_woke(); }
+        if (UC_PC(ucv) != old_pc) {
+            __atomic_store_n(&t->wake_sleeping, 0, __ATOMIC_SEQ_CST);   /* (before susp_in: it runs, SuspendThread must not take it for asleep) */
+            __atomic_exchange_n(tt_wait_mark(t), 0, __ATOMIC_SEQ_CST);
+            tt_kuser_woke();
+        }
         /* (moved out of tt_sud_host_entry's window: its resume slot is given up, the selector must not stay at ALLOW) */
         { extern void tt_syscall_context_moved(uintptr_t old_pc, uintptr_t new_pc); tt_syscall_context_moved(old_pc, UC_PC(ucv)); }
         /* (taken out of a walk of host frames: its guard is dead, the next fault must not jump there) */
@@ -1989,6 +1994,52 @@ tt_thread *tt_process::thread_from_handle(HANDLE h, tt::Ref &ref)
     return ref ? ref->u.thread.t : NULL;
 }
 bool tt_process::thread_from_handle_ok(HANDLE h) { tt::Ref r; return thread_from_handle(h, r) != NULL; }
+/* The threads that are stopped in their sleep (util/parked_stop.h), all under suspend_lock. (Bug, SCALE-4: every SuspendThread woke
+ * its thread and slept until that had answered: 48 waiting threads 1.3 ms, each time a garbage collector ran.) */
+static struct asleep_stop { tt_thread *t; bool signalled; } asleep[256];
+static unsigned nasleep;
+static asleep_stop *asleep_find(const tt_thread *t)
+{
+    for (unsigned i = 0; i < nasleep; i++) if (asleep[i].t == t) return &asleep[i];
+    return NULL;
+}
+static void asleep_drop(asleep_stop *a) { *a = asleep[nasleep - 1]; __atomic_store_n(&nasleep, nasleep - 1, __ATOMIC_RELAXED); }
+/* t's first suspension; false: it does not sleep in such a wait, or is still on its way out of its last stop. susp_in first: from
+ * the swap on no signal may be handed to it; if the swap fails, one that passed over it meanwhile is found after the real stop. */
+static bool asleep_stop_it(tt_thread *t)
+{
+    uint32_t none = 0, in = TT_SUSP_IN_SLEEP, sleeps = TT_SLEEP_STOPPABLE;
+    if (nasleep == sizeof asleep / sizeof *asleep || __atomic_load_n(&t->wake_sleeping, __ATOMIC_RELAXED) != TT_SLEEP_STOPPABLE ||
+        !__atomic_compare_exchange_n(&t->susp_in, &none, in, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return false;
+    if (!__atomic_compare_exchange_n(&t->wake_sleeping, &sleeps, (uint32_t)TT_SLEEP_STOPPED, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+        __atomic_compare_exchange_n(&t->susp_in, &in, 0u, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        return false;
+    }
+    asleep[nasleep] = { t, false };
+    __atomic_store_n(&nasleep, nasleep + 1, __ATOMIC_RELAXED);
+    return true;
+}
+/* t's registers are asked for: now it has to stop in the handler. Who stopped several threads asks for all of them (a garbage
+ * collector): all get their signal now and stop side by side, instead of one after the other. */
+static void asleep_to_handler(tt_thread *t)
+{
+    if (!__atomic_load_n(&nasleep, __ATOMIC_RELAXED)) return;
+    tt::ScopedLock l(suspend_lock);
+    asleep_stop *a = asleep_find(t);
+    if (!a) return;
+    const uint32_t gen = __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE);
+    if (!a->signalled && (int32_t)(__atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE) - gen) < 0) {   /* (else something woke it, and it stopped itself) */
+        suspend_signal(t);
+        for (unsigned i = 0; i < nasleep; i++)
+            if (!asleep[i].signalled) { if (asleep[i].t != t) suspend_signal(asleep[i].t); asleep[i].signalled = true; }
+    }
+    suspend_wait(t, gen, tt_monotonic_100ns(), 0);
+    uint32_t stopped = TT_SLEEP_STOPPED;   /* (the handler holds it from here on. Not there yet, inside a no-suspend region: the word stays) */
+    if ((int32_t)(__atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE) - gen) >= 0)
+        __atomic_compare_exchange_n(&t->wake_sleeping, &stopped, (uint32_t)TT_SLEEP_STOPPABLE, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    asleep_drop(a);
+}
+void tt_stop_self(void) { stop_signal((pid_t)syscall(SYS_gettid), true); }
 /* the stop count fell to 0 (suspend_lock): the thread goes on, from the suspend handler or the freeze gate. The one
  * place for what ends with a suspension (ResumeThread, the end of a debugger's freeze, TerminateThread). */
 void tt_process::susp_release(tt_thread *t)
@@ -1996,6 +2047,17 @@ void tt_process::susp_release(tt_thread *t)
     if (t->dr7 && !t->suspended) tt_dr_ran(t);
     t->susp_slow = false;   /* (the next suspension waits for its stop again) */
     __atomic_add_fetch(&t->susp_req, 1, __ATOMIC_ACQ_REL);
+    if (asleep_stop *a = asleep_find(t)) {
+        asleep_drop(a);
+        uint32_t in = TT_SUSP_IN_SLEEP, stopped = TT_SLEEP_STOPPED;
+        bool sleeps = __atomic_compare_exchange_n(&t->susp_in, &in, 0u, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        __atomic_compare_exchange_n(&t->wake_sleeping, &stopped, (uint32_t)TT_SLEEP_RESUMED, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        if (sleeps) {   /* not in the handler; on its way there it finds the count 0 */
+            __atomic_add_fetch(&t->wake_seq, 1, __ATOMIC_SEQ_CST);
+            futex_op(&t->wake_seq, FUTEX_WAKE_PRIVATE, 1, NULL);
+            return;
+        }
+    }
     futex_op(&t->susp_req, FUTEX_WAKE_PRIVATE, INT32_MAX, NULL);
 }
 /* the previous suspend count; no TEB needed (the handle broker resumes our main thread for the parent) */
@@ -2050,10 +2112,16 @@ WINAPI DWORD tt_SuspendThread(HANDLE h)   /* (ntdll_thread.cpp too) */
     return suspend_thread(t, false);
 }
 /* The three steps of a suspension, under suspend_lock. begin: one more on the count; true if the thread has
- * to be stopped for it (gen: the request it has to acknowledge). */
+ * to be stopped by a signal for it (gen: the request it has to acknowledge). */
 bool tt_process::suspend_begin(tt_thread *t, uint32_t *gen)
 {
-    if (__atomic_fetch_add(&t->susp_count, 1, __ATOMIC_ACQ_REL) != 0 || t->suspended) return false;
+    if (__atomic_fetch_add(&t->susp_count, 1, __ATOMIC_ACQ_REL) != 0 || t->suspended) {
+        asleep_stop *a = asleep_find(t);
+        if (!a) return false;
+        asleep_drop(a);   /* stopped in its sleep: whoever stops it once more may want it in the handler (TerminateThread, ExitProcess) */
+        *gen = __atomic_add_fetch(&t->susp_req, 1, __ATOMIC_ACQ_REL);
+        return true;
+    }
 #if !TT_64
     /* the first suspension of a thread: memset left its own value in the program's xmm0 (exception.c:10866; nothing else on this way writes one) */
     alignas(16) uint8_t fx[512];
@@ -2142,8 +2210,9 @@ DWORD tt_process::suspend_thread(tt_thread *t, bool locked, DWORD *err)
     uint32_t gen;
     if (suspend_begin(t, &gen)) {
         if (t == bound_thread) { pthread_mutex_unlock(&suspend_lock); stop_signal(t->tid, true, true); return prev; }   /* sleeps here until resumed */
-        bool signalled = suspend_signal(t);
-        if (signalled) suspend_wait(t, gen, tt_monotonic_100ns(), 0);
+        const bool sleeps = !locked && asleep_stop_it(t);   /* (locked: TerminateThread takes it apart) */
+        bool signalled = sleeps || suspend_signal(t);
+        if (signalled && !sleeps) suspend_wait(t, gen, tt_monotonic_100ns(), 0);
         if (!signalled || (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) &&
                            (int32_t)(__atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE) - gen) < 0)) {
             if (__atomic_sub_fetch(&t->susp_count, 1, __ATOMIC_ACQ_REL) == 0) susp_release(t);
@@ -2703,6 +2772,7 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm
     /* Created suspended and not started yet: it has no registers of its own so far. (Bug: with a SuspendThread
      * on top of CREATE_SUSPENDED the call waited 250 ms and then read a context that was never allocated.) */
     if (t->suspended || !__atomic_load_n(&t->susp_ctx, __ATOMIC_ACQUIRE)) return ERROR_NOT_SUPPORTED;
+    asleep_to_handler(t);
     /* A suspended thread that has not stopped yet (it saw the request inside a no-suspend region, susp_in 2 or
      * 4): wait for the stop, as Windows' GetThreadContext waits for the thread to leave the kernel. If it stays
      * in there (250 ms), Get returns what it was doing when the request arrived and Set is applied when it
@@ -2962,6 +3032,7 @@ extern void tt_loader_unlock_for_thread_exit(void);
 extern "C" void tt_wait_cancel(tt_thread *t);   /* src/sync.cpp */
 extern "C" struct tt_fiber_park *tt_fiber_thread_exiting_off_stack(tt_thread *t, uintptr_t cur_sp);
 extern "C" void __attribute__((noreturn)) tt_thread_exit_off_stack(tt_thread *t, DWORD code, struct tt_fiber_park *park, void *exit_jmp);
+extern "C" void __attribute__((noreturn)) tt_main_thread_end(tt_thread *t, void (*fn)(void *), void *arg);
 extern bool tt_process_in_exit_process(void);
 extern void __attribute__((noreturn)) tt_process_shutdown(UINT code);
 WINAPI void __attribute__((noreturn)) tt_process::tt_ExitThread(DWORD code)
@@ -2987,7 +3058,10 @@ WINAPI void __attribute__((noreturn)) tt_process::tt_ExitThread(DWORD code)
         tt_teardown_exit_jmp = nullptr;
         tt_real_siglongjmp(*td, 1);
     }
-    if (t == main_thread) main_thread_exit(t, code);
+    if (t == main_thread) {
+        main_exit_park_arg a = { t, code };
+        tt_main_thread_end(t, [](void *p) { auto *a = (main_exit_park_arg *)p; main_thread_exit(a->t, a->code); }, &a);
+    }
     tt_exit_process((int)code);   /* a host thread that was given a TEB */
 }
 /* Worker threads of a DLL end with this (VKD3D-Proton does): it must never return */

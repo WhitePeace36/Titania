@@ -3503,6 +3503,9 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             }
             sti.UserTime = (LONGLONG)((uint64_t)utime * (10000000ULL / (uint64_t)clk_tck));
             sti.KernelTime = (LONGLONG)((uint64_t)stime * (10000000ULL / (uint64_t)clk_tck));
+            unsigned long long ran = 0;   /* how often it was given a processor */
+            snprintf(pbuf, sizeof pbuf, "/proc/%u/task/%u/schedstat", (unsigned)pid, (unsigned)tid);
+            if (read_proc(pbuf, sbuf, sizeof sbuf) && sscanf(sbuf, "%*u %*u %llu", &ran) == 1 && ran) sti.ContextSwitches = (ULONG)ran;
         };
         memset(b, 0, total);
         ULONG pos = 0;

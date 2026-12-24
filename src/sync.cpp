@@ -15,6 +15,7 @@
 #include "util/filetime.h"
 #include "util/count_lock.h"
 #include "util/leaf.h"
+#include "util/parked_stop.h"
 #include "util/rwlock.h"
 #include "util/sa_copy.h"
 #include "util/unwind_undo.h"
@@ -2004,7 +2005,7 @@ static TT_AI void plock(tt_object *o) { if (o->sh) ms_page_lock(o); }
 static TT_AI void punlock(tt_object *o) { if (o->sh) ms_page_unlock(o); }
 
 struct tt_wait_q;
-struct tt_wait_entry { tt_wait_entry *next, *prev; tt_wait_q *q; int index; bool linked; };
+struct tt_wait_entry { tt_wait_entry *next, *prev; tt_wait_q *q; int index; bool linked; uint16_t pulses; /* ev_page: how many it is too late for (a shared event) */ };
 struct tt_wait_q {
     tt_thread *thread;
     pid_t tid;                /* mutex owner id */
@@ -2253,38 +2254,64 @@ static TT_AI bool stopped_takes(const tt_wait_q *q, tt_object *o)
     if (to_stopped) return true;
     return q->count == 1 && !q->all && o->type != TT_OBJ_EVENT && o->type != TT_OBJ_SEMAPHORE && o->type != TT_OBJ_MUTEX && (o->type != TT_OBJ_TIMER || tt_tms(o)->manual);
 }
+/* o (and its page) locked: offer it to this waiter (e may be unlinked then); false: passed over */
+static TT_AI bool wake_entry(tt_object *o, tt_wait_entry *e)
+{
+    if (__builtin_expect(((uintptr_t)e->q & 1u) != 0, 0)) { wcp_wake_entry_locked(o, e); return true; }
+    tt_wait_q *q = e->q;
+    if (__atomic_load_n(&q->signaled, __ATOMIC_ACQUIRE) != Q_PENDING) return false;
+    /* a stopped thread is passed over: it looks itself when it goes on (wait_core `stops`; suspend_handler and susp_release clear
+     * susp_in, count the stop, then wake it) */
+    if (__builtin_expect((__atomic_load_n(&q->thread->susp_in, __ATOMIC_ACQUIRE) & 3) == 1, 0) && !stopped_takes(q, o)) return false;
+    if (q->all == 2) wake_deferred(q->thread);
+    else if (q->all) wake_all_try(q, o);
+    else if (obj_signaled(o, q->tid) && q_claim(q, Q_CLAIMING)) {
+        int v = e->index | (obj_abandoned(o) ? Q_ABANDONED : 0);
+        tt_thread *th = q->thread;   /* q is the waiter's: not touched after the store (see wake_all_try) */
+        satisfy(o, q->tid, th);
+        entry_unlink(o, e);
+        __atomic_store_n(&q->signaled, v, __ATOMIC_RELEASE);
+        wake_deferred(th);
+    }
+    return true;
+}
 /* o (and its page) locked: hand it to its waiters, oldest first */
 static WINAPI void wake_locked(tt_object *o)
 {
     for (tt_wait_entry *e = o->wait_head, *next; e; e = next) {
         next = e->next;   /* e may be unlinked below (only entries of e's own wait block are) */
-        if (__builtin_expect(((uintptr_t)e->q & 1u) != 0, 0)) {
-            wcp_wake_entry_locked(o, e);
-            if (!obj_has_more(o)) break;
-            continue;
-        }
-        tt_wait_q *q = e->q;
-        if (__atomic_load_n(&q->signaled, __ATOMIC_ACQUIRE) != Q_PENDING) continue;
-        /* a stopped thread is passed over: it looks itself when it goes on (wait_core `stops`; suspend_handler clears susp_in, counts
-         * the stop, then wakes it) */
-        if (__builtin_expect((__atomic_load_n(&q->thread->susp_in, __ATOMIC_ACQUIRE) & 3) == 1, 0) && !stopped_takes(q, o)) continue;
-        if (q->all == 2) wake_deferred(q->thread);
-        else if (q->all) wake_all_try(q, o);
-        else if (obj_signaled(o, q->tid) && q_claim(q, Q_CLAIMING)) {
-            int v = e->index | (obj_abandoned(o) ? Q_ABANDONED : 0);
-            tt_thread *th = q->thread;   /* q is the waiter's: not touched after the store (see wake_all_try) */
-            satisfy(o, q->tid, th);
-            entry_unlink(o, e);
-            __atomic_store_n(&q->signaled, v, __ATOMIC_RELEASE);
-            wake_deferred(th);
-        }
-        if (!obj_has_more(o)) break;
+        if (wake_entry(o, e) && !obj_has_more(o)) break;
     }
 }
-void tt_obj_wake_locked(tt_object *o) { if (o->wait_head) wake_locked(o); }
-/* o locked, a mutex that has just been shared: its waiters look at it again, from now on its owner can die in another process (SHE-5) */
-void tt_mutex_shared(tt_object *o)
+/* PulseEvent of an event that other processes share: they look at the page when the event is reset already, so the page counts
+ * the pulses. A waiter notes the count when it starts to wait (its entry): what came later is for it. An automatic event's
+ * pulse releases one thread of them all: bit n of `open` is set while nobody took the pulse before the last n. */
+struct ev_page { tt_event_state ev; uint16_t pulses; uint32_t open; };
+static_assert(sizeof(ev_page) <= sizeof(tt_mutex_state) && offsetof(ev_page, pulses) == 2 && offsetof(ev_page, open) == 4, "in the page's union, one layout for both");
+static TT_AI ev_page *evp(tt_object *o) { return (ev_page *)&o->sh->p->ev; }
+/* o, a shared event, and its page locked */
+static WINAPI __attribute__((noinline, cold)) void pulses_look(tt_object *o)
 {
+    ev_page *p = evp(o);
+    const bool was = p->ev.signaled;
+    for (tt_wait_entry *e = o->wait_head, *next; e; e = next) {
+        next = e->next;
+        const uint16_t since = (uint16_t)(p->pulses - e->pulses);
+        const uint32_t mine = since < 32 ? p->open & ((1u << since) - 1) : p->open;
+        e->pulses = p->pulses;   /* (whoever stays on the list has missed them: suspended, or it waits for others too) */
+        if (!since || (!p->ev.manual && !mine)) continue;
+        __atomic_store_n(&p->ev.signaled, true, __ATOMIC_RELAXED);
+        wake_entry(o, e);
+        if (!p->ev.manual && !p->ev.signaled) p->open &= ~(1u << (31 - __builtin_clz(mine)));   /* the oldest one it was there for */
+    }
+    __atomic_store_n(&p->ev.signaled, was, __ATOMIC_RELAXED);
+}
+void tt_obj_wake_locked(tt_object *o) { if (o->wait_head) wake_locked(o); }
+/* o locked, a mutex that has just been shared: its waiters look at it again, from now on its owner can die in another process (SHE-5).
+ * An event: no pulse has been counted yet */
+void tt_waiters_shared(tt_object *o)
+{
+    if (o->type == TT_OBJ_EVENT) { for (tt_wait_entry *e = o->wait_head; e; e = e->next) e->pulses = 0; return; }
     for (tt_wait_entry *e = o->wait_head; e; e = e->next) if (!((uintptr_t)e->q & 1u)) wake_deferred(e->q->thread);
 }
 /* changes made by another process (the shobj relay thread) */
@@ -2294,7 +2321,10 @@ void tt_obj_wake(tt_object *o)
     olock(o);
     if (o->wait_head || __builtin_expect(o == __atomic_load_n(&steam_overlay_ev, __ATOMIC_RELAXED), 0)) {
         plock(o);
-        if (o->type == TT_OBJ_EVENT) overlay_sync(o, tt_evs(o)->signaled);
+        if (o->type == TT_OBJ_EVENT) {
+            overlay_sync(o, tt_evs(o)->signaled);
+            if (o->sh) pulses_look(o);
+        }
         if (o->wait_head) wake_locked(o);
         punlock(o);
     }
@@ -2367,7 +2397,13 @@ static WINAPI __attribute__((noinline)) bool event_op_shared_locked(tt_object *o
     bool prev = tt_evs(o)->signaled;
     __atomic_store_n(&tt_evs(o)->signaled, op != 1, __ATOMIC_RELAXED);
     if (op != 1 && o->wait_head) wake_locked(o);
-    if (op == 2) __atomic_store_n(&tt_evs(o)->signaled, false, __ATOMIC_RELAXED);
+    if (op == 2) {
+        ev_page *p = evp(o);
+        p->pulses++;
+        p->open = p->open << 1 | (!p->ev.manual && p->ev.signaled);
+        for (tt_wait_entry *e = o->wait_head; e; e = e->next) e->pulses = p->pulses;   /* (this process's have had it) */
+        __atomic_store_n(&p->ev.signaled, false, __ATOMIC_RELAXED);
+    }
     overlay_sync(o, tt_evs(o)->signaled);
     ms_page_unlock(o);
     ounlock(o);
@@ -2753,6 +2789,15 @@ static WINAPI __attribute__((noinline)) int64_t timers_look(tt_object **objs, DW
     return next;
 }
 
+/* the sleep of wait_core ended and its word was not as it left it: suspended meanwhile (util/parked_stop.h) */
+static WINAPI __attribute__((noinline, cold)) void sleep_stopped(uint32_t was)
+{
+    const int e = errno;
+    if (was == TT_SLEEP_STOPPED) tt_stop_self();
+    __atomic_add_fetch(&tt_stops, 1, __ATOMIC_SEQ_CST);   /* (the handler too, unless the wait is in a no-suspend region) */
+    errno = e;
+}
+
 /* The wait itself. objs hold references (released by the caller); count may be 0 (a pure sleep
  * on the current-process pseudo handle). sig: SignalObjectAndWait's object, signaled after this
  * thread is on the wait list, so a PulseEvent provoked by the signal still reaches it.
@@ -2833,6 +2878,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
                 if (!signal_apply_locked(sig, me, err, &freed)) failed = true;
                 else {
                     ents[0].q = &q; ents[0].index = 0;
+                    if (w->sh && w->type == TT_OBJ_EVENT) ents[0].pulses = evp(w)->pulses;
                     entry_link(w, &ents[0]);
                     q.nlinked = 1;
                     if (sig->wait_head) wake_locked(sig);   /* may satisfy this very wait when sig == w */
@@ -2861,7 +2907,8 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
                 if (!all && __atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) != Q_PENDING) break;
                 tt_object *o = objs[i];
                 ents[i].q = &q; ents[i].index = (int)i;
-                olock(o); plock(o);
+                olock(o);
+                if (o->sh) { ms_page_lock(o); if (o->type == TT_OBJ_EVENT) ents[i].pulses = evp(o)->pulses; }
                 entry_link(o, &ents[i]);
                 q.nlinked = i + 1;
                 if (!all && __atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) == Q_PENDING && obj_signaled(o, q.tid) && q_claim(&q, (int)i | (obj_abandoned(o) ? Q_ABANDONED : 0))) {
@@ -2891,10 +2938,11 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
         for (;;) {
             uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
             if (__atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) != Q_PENDING) break;
-            for (DWORD i = 0; i < count; i++) if (objs[i]->sh && objs[i]->type == TT_OBJ_MUTEX) poll |= POLL_MUTEX;   /* (maybe since the last round: tt_mutex_shared) */
+            for (DWORD i = 0; i < count; i++) if (objs[i]->sh && objs[i]->type == TT_OBJ_MUTEX) poll |= POLL_MUTEX;   /* (maybe since the last round: tt_waiters_shared) */
             if (uint32_t now = __atomic_load_n(&tt_stops, __ATOMIC_ACQUIRE); __builtin_expect(now != stops, 0)) {   /* it was suspended: signals passed over it (wake_locked) */
                 if (poll & POLL_TIMER) timer_due = timers_look(objs, count, stops);
                 stops = now;
+                if (alertable && apc_pending(me)) { q_claim(&q, Q_ALERTED); continue; }   /* first, as for a new wait: the signal stays (q1440.ways.*) */
                 if (!all) for (DWORD i = 0; i < count && __atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) == Q_PENDING; i++) any_try(&q, i);
                 if (__atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) != Q_PENDING) break;
             }
@@ -2953,11 +3001,11 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
                     slice = true;
                 }
             }
-            __atomic_exchange_n(&me->wake_sleeping, 1, __ATOMIC_SEQ_CST);
+            __atomic_exchange_n(&me->wake_sleeping, (uint32_t)TT_SLEEP_STOPPABLE, __ATOMIC_SEQ_CST);
             int r = 0;
             if (__atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) == Q_PENDING && __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE) == seq)
                 r = pabs ? ms_futex_wait_abs(&me->wake_seq, seq, pabs) : ms_futex_wait(&me->wake_seq, seq, NULL);
-            __atomic_store_n(&me->wake_sleeping, 0, __ATOMIC_RELAXED);
+            if (uint32_t was = __atomic_exchange_n(&me->wake_sleeping, 0, __ATOMIC_SEQ_CST); __builtin_expect(was != TT_SLEEP_STOPPABLE, 0)) sleep_stopped(was);
             if (has_timeout && !slice && r != 0 && ms_errno() == ETIMEDOUT && wait_deadline_expired(&dl, true)) timed_out = true;
             if (slice && (poll & POLL_TIMER)) {
                 timer_due = timers_look(objs, count, stops);   /* (hands a due one to its waiters, this wait too) */
@@ -5405,6 +5453,7 @@ NTSTATUS tt_wcp_associate(tt_object *wcp_obj, tt_object *iocp_obj, tt_object *ta
         w->wait_ent = {};
         w->wait_ent.q = (tt_wait_q *)((uintptr_t)w | 1u);
         __atomic_store_n(&w->state, (uint32_t)WCP_WAITING, __ATOMIC_RELEASE);
+        if (target_obj->sh && target_obj->type == TT_OBJ_EVENT) w->wait_ent.pulses = evp(target_obj)->pulses;
         entry_link(target_obj, &w->wait_ent);
         if (target_obj->type == TT_OBJ_TIMER) timer_sched_locked(target_obj);   /* no thread sleeps for it: the timer thread does */
     }

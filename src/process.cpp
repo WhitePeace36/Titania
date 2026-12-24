@@ -2223,6 +2223,23 @@ static uint8_t *end_stack_enter(tt_thread *t)
 #endif
     return (uint8_t *)lo;
 }
+/* The first address of t's own stack from which its end can run on it. 32 KiB: more than the runtime's own code needs there. Above
+ * the end of the stack: the page and the room that stack_grow_locked (kernel32_vm.cpp) keeps for an overflow (bug: it came in a callback) */
+static uintptr_t win_stack_end_low(tt_thread *t)
+{
+    const uint32_t want = *(uint32_t *)(t->teb + TEB_GuaranteedStackBytes);
+    return (uintptr_t)tt_win_stack_of(t)->base + 0x1000u + (want > 0x7000u ? want : 0x7000u) + 0x8000u;
+}
+/* The main thread ended itself; fn does what is left and does not come back. (Bug, RRH-6: always on the stack that ExitThread was called
+ * on. The callbacks wrote over what lies below a small one.) */
+extern "C" void __attribute__((noreturn)) tt_main_thread_end(tt_thread *t, void (*fn)(void *), void *arg)
+{
+    const uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
+    if (sp < win_stack_end_low(t) || sp >= (uintptr_t)tt_win_stack_of(t)->base + tt_win_stack_of(t)->size)
+        if (uint8_t *lo = end_stack_enter(t)) tt_call_at_sp(fn, arg, (stack_entry_sp((uintptr_t)lo + END_STACK_SIZE) - 0x80u) & ~(uintptr_t)15u);
+    fn(arg);
+    __builtin_unreachable();
+}
 /* The program's code that runs while a thread ends (FLS callbacks, DllMain, COM): on the stack the TEB describes, so
  * that its exception handlers count. i386: below thread_trampoline's frame, which lies above TEB.StackBase (bug: the
  * calls ran there, seh32's frame_ok refused every handler and an exception in such a callback ended the process).
@@ -2381,13 +2398,7 @@ static void *thread_trampoline(void *p)
             extern void tt_instr_ldr_clear(void);
             tt_instr_ldr_clear();
 #endif
-            /* 32 KiB: more than the runtime's own code needs there. Above the end of the stack: orig_stack_limit, or the page
-             * and the room that stack_grow_locked (kernel32_vm.cpp) keeps for an overflow (bug: it came in a callback) */
-            uintptr_t low = (uintptr_t)orig_stack_limit + 0x8000u;
-            if (tt_win_stack_of(t)->base) {
-                const uint32_t want = *(uint32_t *)(t->teb + TEB_GuaranteedStackBytes);
-                low = (uintptr_t)tt_win_stack_of(t)->base + 0x1000u + (want > 0x7000u ? want : 0x7000u) + 0x8000u;
-            }
+            const uintptr_t low = tt_win_stack_of(t)->base ? win_stack_end_low(t) : (uintptr_t)orig_stack_limit + 0x8000u;
             if (tt_exit_sp < low || tt_exit_sp >= (uintptr_t)orig_stack_base) end_sp = 0;
             else if (tt_exit_sp < end_sp) end_sp = tt_exit_sp;
             own_teb();   /* (i386: ExitThread left the frames of the handler chain) */
@@ -2488,11 +2499,17 @@ struct off_stack_park_arg {
     tt_fiber_park *park;
     thread_exit_frame *ef;
     bool killed;
+    uint8_t *end_stack;
 };
 
 static void __attribute__((noreturn)) off_stack_finish_and_park(void *p)
 {
     off_stack_park_arg a = *(off_stack_park_arg *)p;
+    if (a.end_stack && tt_win_stack_of(a.t)->base && *(void **)(a.t->teb + TEB_DeallocationStack) == a.end_stack) {   /* (as thread_trampoline) */
+        win_stack_restore_teb(a.t);
+        tt_pe_stack_gone(a.end_stack, a.end_stack + END_STACK_SIZE);
+        tt_vm_stack_free(a.end_stack);
+    }
     tt_fiber_thread_exiting(a.t, (uintptr_t)__builtin_frame_address(0));
     tt_thread_finished(a.t);
     if (!a.killed && __atomic_load_n(&a.t->susp_count, __ATOMIC_SEQ_CST) > 0)
@@ -2502,9 +2519,14 @@ static void __attribute__((noreturn)) off_stack_finish_and_park(void *p)
     for (;;) pause();
 }
 
-extern "C" void __attribute__((noreturn)) tt_thread_exit_off_stack(tt_thread *t, DWORD code, struct tt_fiber_park *park, void *exit_jmp)
+struct off_stack_exit_arg { tt_thread *t; DWORD code; tt_fiber_park *park; void *exit_jmp; uint8_t *end_stack; };
+static void __attribute__((noreturn)) off_stack_exit(void *p)
 {
-    thread_exit_frame *ef = (thread_exit_frame *)exit_jmp;
+    const off_stack_exit_arg a = *(const off_stack_exit_arg *)p;
+    tt_thread *const t = a.t;
+    const DWORD code = a.code;
+    tt_fiber_park *const park = a.park;
+    thread_exit_frame *ef = (thread_exit_frame *)a.exit_jmp;
     t->exit_jmp = nullptr;
     tt_loader_unlock_for_thread_exit();
     extern void tt_syscall_pc_set(uintptr_t pc);
@@ -2550,12 +2572,20 @@ extern "C" void __attribute__((noreturn)) tt_thread_exit_off_stack(tt_thread *t,
         arg->park = park;
         arg->ef = ef;
         arg->killed = killed;
+        arg->end_stack = a.end_stack;
         uintptr_t sp = ((uintptr_t)arg - 16) & ~(uintptr_t)15;
         tt_call_at_sp((void (*)(void *))off_stack_finish_and_park, arg, sp);
         __builtin_unreachable();
     }
-    off_stack_park_arg fallback = { t, park, ef, killed };
+    off_stack_park_arg fallback = { t, park, ef, killed, nullptr };
     off_stack_finish_and_park(&fallback);
+}
+/* t's own stack belongs to a fiber that still exists, and it ends on some other stack: how much is left there nobody knows (RRH-6) */
+extern "C" void __attribute__((noreturn)) tt_thread_exit_off_stack(tt_thread *t, DWORD code, struct tt_fiber_park *park, void *exit_jmp)
+{
+    off_stack_exit_arg a = { t, code, park, exit_jmp, end_stack_enter(t) };
+    if (a.end_stack) tt_call_at_sp(off_stack_exit, &a, (stack_entry_sp((uintptr_t)a.end_stack + END_STACK_SIZE) - 0x80u) & ~(uintptr_t)15u);
+    off_stack_exit(&a);
 }
 
 extern tt_object *tt_thread_object_new(tt_thread *t);

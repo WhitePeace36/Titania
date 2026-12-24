@@ -10948,3 +10948,16 @@ src/hid.h                      ^test_pads_raw_1440\b
 src/devenum.cpp                ^test_pads_raw_1440\b
 tests/fake_dinput.py           ^test_pads_raw_1440\b
 tests/test_pads_raw_1440.c     ^test_pads_raw_1440\b
+# test_suspend_debug_1440: threads suspended in a wait, pulses for other processes (batch SUSPEND-DEBUG)
+src/process_suspend.cpp             ^test_suspend_debug_1440\b
+src/sync.cpp                        ^test_suspend_debug_1440\b
+src/shobj.cpp                       ^test_suspend_debug_1440\b
+src/process.cpp                     ^test_suspend_debug_1440\b
+src/process_thread.cpp              ^test_suspend_debug_1440\b
+src/fiber.cpp                       ^test_suspend_debug_1440\b
+src/ntdll_thread.cpp                ^test_suspend_debug_1440\b
+src/ntdll.cpp                       ^test_suspend_debug_1440\b
+src/kuser.cpp                       ^test_suspend_debug_1440\b
+src/util/parked_stop.h              ^test_suspend_debug_1440\b
+src/util/known_wait.h               ^test_suspend_debug_1440\b
+tests/test_suspend_debug_1440.c     ^test_suspend_debug_1440\b
