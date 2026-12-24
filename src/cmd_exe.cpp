@@ -18,6 +18,7 @@
  * separate files (find, findstr, xcopy, more, choice, timeout, where, ...) are not found (9009).
  */
 #include "cli_internal.h"
+#include "util/find_end.h"
 #include <deque>
 #include <memory>
 #include <algorithm>
@@ -85,6 +86,8 @@ bool call_direct = false;   /* true only for the immediate command invoked by b_
 int inproc_depth = 0;   /* nested in-process cmd.exe recursion guard */
 CLI_API(kernel32, GetTempPathW, DWORD, (DWORD, WCHAR *))
 CLI_API(kernel32, GetTempFileNameW, UINT, (const WCHAR *, const WCHAR *, UINT, WCHAR *))
+CLI_API(kernel32, SetEndOfFile, BOOL, (HANDLE))
+CLI_API(kernel32, FormatMessageW, DWORD, (DWORD, const void *, DWORD, DWORD, WCHAR *, DWORD, void *))
 CLI_API(kernel32, CompareStringW, int, (DWORD, DWORD, const WCHAR *, int, const WCHAR *, int))
 constexpr DWORD CMD_CON_OUT_MODE = 0x7u;   /* ENABLE_PROCESSED_OUTPUT | ENABLE_WRAP_AT_EOL_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING */
 HANDLE con_out_handle = nullptr;
@@ -146,17 +149,21 @@ bool has_wild(const ws &s) { return s.find_first_of(u"*?") != ws::npos; }
 ws dir_of(const ws &p) { size_t s = p.find_last_of(u"\\/:"); return s == ws::npos ? ws() : p.substr(0, s + 1); }
 
 /* the names matching a pattern (FindFirstFile), without . and .., and without host names Windows cannot have: as a
- * Win32 path "x." is x, and one with a backslash leads out of the folder (del, rd /s) */
-std::vector<FindData> find(const ws &pat)
+ * Win32 path "x." is x, and one with a backslash leads out of the folder (del, rd /s).
+ * *broke: 0, or the error the list ended with: there is more than was seen */
+std::vector<FindData> find(const ws &pat, DWORD *broke = nullptr)
 {
     std::vector<FindData> r;
     FindData fd;
+    if (has_wild(pat) && list_denied(dir_of(pat))) { if (broke) *broke = 5; return r; }   /* q1440.prog.*denied* */
     HANDLE h = FindFirstFileW_()(W(pat), &fd);
-    if (h == BAD) return r;
+    auto ended = [&] { const DWORD e = GetLastError_()(); if (broke) *broke = tt_find_broke_off(e) ? e : 0; };
+    if (h == BAD) { ended(); return r; }
     do {
         ws n((const char16_t *)fd.name);
         if (!n.empty() && n.back() != '.' && n.back() != ' ' && n.find('\\') == ws::npos) r.push_back(fd);
     } while (FindNextFileW_()(h, &fd));
+    ended();
     FindClose_()(h);
     std::sort(r.begin(), r.end(), [](const FindData &a, const FindData &b) {
         return lower(ws((const char16_t *)a.name)) < lower(ws((const char16_t *)b.name));
@@ -164,8 +171,26 @@ std::vector<FindData> find(const ws &pat)
     return r;
 }
 
-void say(const IO &io, const ws &s) { write_to(io.out, s); }
+DWORD write_lost = 0;   /* the disk took no more of what a command said (told) */
+DWORD why() { const DWORD e = GetLastError_()(); return e ? e : 31 /* ERROR_GEN_FAILURE */; }
+void note(bool written) { if (!written && (why() == 112 /* ERROR_DISK_FULL */ || why() == 1117 /* ERROR_IO_DEVICE */)) write_lost = why(); }
+void say(const IO &io, const ws &s) { note(write_to(io.out, s)); }
 void fail(const IO &io, const ws &s) { write_to(io.err, s); }
+/* the system's text of an error, with its line end */
+ws sys_text(DWORD e)
+{
+    WCHAR b[512];
+    const DWORD n = FormatMessageW_()(0x1200 /* FROM_SYSTEM | IGNORE_INSERTS */, nullptr, e, 0x409, b, 512, nullptr);
+    return n ? ws((const char16_t *)b, n) : u"Error " + num(e) + u"\n";
+}
+/* rc of a command whose output is its result (echo, type, dir, set), or 1 when that did not get onto the disk (bug: ERRORLEVEL 0) */
+int told(const IO &io, int rc)
+{
+    if (!write_lost) return rc;
+    fail(io, sys_text(write_lost));
+    write_lost = 0;
+    return errorlevel = 1;
+}
 
 /* a line from a handle (the console's input code page), false at the end */
 bool read_line(HANDLE h, ws &line)
@@ -1210,16 +1235,23 @@ bool is_regular_unix_file(const ws &p)
     return reg;
 }
 
-/* rd /s: a directory symlink or junction (FILE_ATTRIBUTE_REPARSE_POINT) inside is removed as a link, never entered,
+const DWORD TOLD = ~0u;
+/* 0, 5, 145 (d is not empty: more in it than could be listed) or TOLD (that, about a folder in d; Windows then says nothing about d and
+ * ends with 0: q1440.prog.rmdir_s_q.subfolder_denied_with_a_file). shown: d as it was typed.
+ * rd /s: a directory symlink or junction (FILE_ATTRIBUTE_REPARSE_POINT) inside is removed as a link, never entered,
  * so the tree's links cannot lead the delete outside it */
-bool remove_tree(const ws &d)
+DWORD remove_tree(const ws &d, const ws &shown, const IO &io)
 {
-    if (tt_host_protected(W(d))) return false;
-    bool ok = true;
+    if (tt_host_protected(W(d))) return 5;
+    bool ok = true, told_one = false;
     for (const FindData &f : find(d + u"\\*")) {
         ws p = d + u"\\" + ws((const char16_t *)f.name);
         if ((f.attr & 0x10) && !(f.attr & 0x400)) {
-            ok &= remove_tree(p);
+            const ws ps = shown + p.substr(d.size());
+            const DWORD e = remove_tree(p, ps, io);
+            if (e == 145) fail(io, ps + u" - " + sys_text(e));
+            if (e == 145 || e == TOLD) told_one = true;
+            else if (e) ok = false;
         } else if (f.attr & 0x10) {
             ok &= RemoveDirectoryW_()(W(p)) != 0;
         } else if (!DeleteFileW_()(W(p))) {   /* links unlink as-is without clearing the target's read-only bit (review 590 L2, rev-601 L2-R) */
@@ -1229,10 +1261,10 @@ bool remove_tree(const ws &d)
             } else ok = false;
         }
     }
-    if (!ok) return false;
+    if (!ok || told_one) return ok ? TOLD : 5;
     DWORD a = attrs(d);
     if (a != ~0u && (a & 0x01)) SetFileAttributesW_()(W(d), a & ~0x01u);
-    return RemoveDirectoryW_()(W(d)) != 0;
+    return RemoveDirectoryW_()(W(d)) ? 0 : GetLastError_()() == 145 ? 145 : 5;
 }
 int b_rd(const ws &rest, const IO &io)
 {
@@ -1276,7 +1308,9 @@ int b_rd(const ws &rest, const IO &io)
         if (s) {
             if (!q && !confirm(io, a + u", Are you sure (Y/N)? ")) continue;
             bool link = attrs(d) & 0x400;   /* rd /s on a directory symlink: the link only, as Windows */
-            if (!(link ? RemoveDirectoryW_()(W(d)) != 0 : remove_tree(d))) { fail(io, u"Access is denied.\n"); rc = 5; }
+            const ws shown = a.size() > 1 && (a.back() == '\\' || a.back() == '/') ? a.substr(0, a.size() - 1) : a;
+            const DWORD e = !link ? remove_tree(d, shown, io) : RemoveDirectoryW_()(W(d)) ? 0 : 5;
+            if (e && e != TOLD) { fail(io, sys_text(e)); rc = (int)e; }
         } else if (!RemoveDirectoryW_()(W(d))) {
             DWORD e = GetLastError_()();
             fail(io, e == 145 ? u"The directory is not empty.\n" : u"Access is denied.\n");
@@ -1287,25 +1321,29 @@ int b_rd(const ws &rest, const IO &io)
 }
 
 /* del: files matching each name (a directory: its files), /s in subdirectories too */
-int del_in(const ws &dir, const ws &pat, bool sub, bool force, bool quiet, const IO &io, int &deleted)
+int del_in(const ws &dir, const ws &pat, bool sub, bool force, const IO &io, int &deleted)
 {
     if ((sub || pat.find_first_not_of(u"*?.") == ws::npos) && tt_host_protected(W(dir))) { fail(io, u"Access is denied - " + dir + u"\n"); return 0; }
-    for (const FindData &f : find(dir + pat)) {
+    DWORD broke;
+    for (const FindData &f : find(dir + pat, &broke)) {
         if (f.attr & 0x10) continue;
         ws p = dir + ws((const char16_t *)f.name);
         if ((f.attr & 0x01) && !force) { fail(io, u"Access is denied - " + p + u"\n"); continue; }
         BOOL gone = DeleteFileW_()(W(p));
+        const DWORD e = gone ? 0 : GetLastError_()();
         if (!gone && (f.attr & 0x01) && !(f.attr & 0x400) && is_regular_unix_file(p)) {
             SetFileAttributesW_()(W(p), f.attr & ~0x01u);
             gone = DeleteFileW_()(W(p));
             if (!gone) SetFileAttributesW_()(W(p), f.attr);
         }
-        if (gone) { deleted++; if (sub && !quiet) say(io, u"Deleted file - " + p + u"\n"); }
+        if (gone) { deleted++; if (sub) say(io, u"Deleted file - " + p + u"\n"); }   /* (with /q too: q1440.prog.del_s_q.*) */
+        else if (e == 32) fail(io, p + u"\n" + sys_text(e));
         else fail(io, u"Access is denied - " + p + u"\n");
     }
+    if (broke && broke != 5) fail(io, dir + pat + u"\n" + sys_text(broke));   /* 5: nothing is said (q1440.prog.del_s_q.subfolder_denied_with_a_file) */
     if (sub)
         for (const FindData &f : find(dir + u"*"))
-            if ((f.attr & 0x10) && !(f.attr & 0x400)) del_in(dir + ws((const char16_t *)f.name) + u"\\", pat, true, force, quiet, io, deleted);   /* links: not entered */
+            if ((f.attr & 0x10) && !(f.attr & 0x400)) del_in(dir + ws((const char16_t *)f.name) + u"\\", pat, true, force, io, deleted);   /* links: not entered */
     return 0;
 }
 int b_del(const ws &rest, const IO &io)
@@ -1325,13 +1363,13 @@ int b_del(const ws &rest, const IO &io)
     for (ws n : names) {
         if (n != u"." && n != u".." && n.find_first_not_of(u" .") == ws::npos) { fail(io, u"Could Not Find " + n + u"\n"); continue; }   /* not the current directory */
         ws full = full_path(n), dir, pat;
-        if (is_dir(full)) { dir = full + u"\\"; pat = u"*"; }
+        if (is_dir(full)) { dir = full.back() == '\\' ? full : full + u"\\"; pat = u"*"; }
         else { dir = dir_of(full); pat = full.substr(dir.size()); }
         if (!dir.empty() && !is_dir(dir)) { fail(io, u"The system cannot find the path specified.\n"); rc = 1; continue; }
         if ((pat == u"*" || pat == u"*.*") && !q && !confirm(io, dir + u"*, Are you sure (Y/N)? ")) continue;
         int deleted = 0;
-        del_in(dir, pat, s, f, q, io, deleted);
-        if (!deleted && find(dir + pat).empty()) fail(io, u"Could Not Find " + full + u"\n");
+        del_in(dir, pat, s, f, io, deleted);
+        if (!deleted && find(dir + pat).empty()) fail(io, u"Could Not Find " + dir + pat + u"\n");
     }
     return rc;
 }
@@ -1345,6 +1383,21 @@ bool write_all(HANDLE h, const std::string &data)
         off += wrote;
     }
     return true;
+}
+
+/* the whole file into data; 0, or why it is not whole (bug: a read error was taken for the end of the file) */
+DWORD read_all(const ws &path, std::string &data)
+{
+    HANDLE h = CreateFileW_()(W(path), 0x80000000, 3, nullptr, 3, 0, nullptr);
+    if (h == BAD) return GetLastError_()();
+    char buf[65536]; DWORD n = 0, e = 0;
+    for (;;) {
+        if (!ReadFile_()(h, buf, sizeof buf, &n, nullptr)) { e = GetLastError_()(); break; }
+        if (!n) break;
+        data.append(buf, n);
+    }
+    CloseHandle_()(h);
+    return e == 109 /* ERROR_BROKEN_PIPE: the end of a pipe */ || e == 38 /* ERROR_HANDLE_EOF */ ? 0 : e;
 }
 
 int b_copy(const ws &rest, const IO &io, bool batch, bool move)
@@ -1389,7 +1442,7 @@ int b_copy(const ws &rest, const IO &io, bool batch, bool move)
         groups.pop_back();
     }
     if (groups.size() != 1) return syntax_error(io);
-    struct CopySrc { ws path; int mode; };
+    struct CopySrc { ws path; int mode; ws shown = {}; };   /* shown: a name out of a list, with the folder as it was typed */
     std::vector<CopySrc> srcs;
     for (const CopyTok &t : groups[0]) {
         for (size_t b = 0; b <= t.text.size(); ) {
@@ -1405,7 +1458,7 @@ int b_copy(const ws &rest, const IO &io, bool batch, bool move)
     if (dest.empty()) dest = u".";
     ws dfull = full_path(dest);
     bool ddir = is_dir(dfull);
-    bool concat = !move && srcs.size() > 1;
+    DWORD broke = 0;   /* the error a list ended with */
     std::vector<CopySrc> files;
     bool missing_src = false;
     for (const CopySrc &s : srcs) {
@@ -1415,12 +1468,19 @@ int b_copy(const ws &rest, const IO &io, bool batch, bool move)
         if (has_wild(full) || is_dir(full)) {
             ws dir = is_dir(full) ? full + u"\\" : dir_of(full), pat = is_dir(full) ? ws(u"*") : full.substr(dir_of(full).size());
             if (move && pat.find_first_not_of(u"*?.") == ws::npos && tt_host_protected(W(dir))) { fail(io, u"Access is denied.\n"); return 1; }
-            for (const FindData &f : find(dir + pat)) if (!(f.attr & 0x10) || move) files.push_back({ dir + ws((const char16_t *)f.name), s.mode });
+            const ws typed = !is_dir(full) ? dir_of(s.path) : s.path.back() == '\\' ? s.path : s.path + u"\\";
+            DWORD e;
+            for (const FindData &f : find(dir + pat, &e)) if (!(f.attr & 0x10) || move) files.push_back({ dir + ws((const char16_t *)f.name), s.mode, typed + ws((const char16_t *)f.name) });
+            if (e) broke = e;
+            if (files.empty() && !move && srcs.size() == 1) say(io, typed + pat + u" \n");   /* q1440.prog.copy.top_folder_denied_* */
         } else if (exists(full)) files.push_back({ full, s.mode });
         else missing_src = true;
     }
-    if (files.empty() || missing_src) {
-        fail(io, u"The system cannot find the file specified.\n");
+    /* several files to one name are joined there (q1440.prog.copy.nothing_denied; bug: each replaced the one before) */
+    const bool one_name = files.size() > 1 && !ddir && dfull.back() != '\\' && dfull.compare(0, 4, u"\\\\.\\") != 0;
+    const bool concat = !move && (srcs.size() > 1 || one_name);
+    if (files.empty() || missing_src || (broke && concat)) {
+        fail(io, sys_text(broke ? broke : 2));
         say(io, move ? u"        0 file(s) moved.\n" : u"        0 file(s) copied.\n");
         return 1;
     }
@@ -1428,6 +1488,7 @@ int b_copy(const ws &rest, const IO &io, bool batch, bool move)
         say(io, u"        " + num(concat ? 1 : files.size()) + u" file(s) copied.\n");
         return 0;
     }
+    if (move && one_name) { fail(io, u"Cannot move multiple files to a single file.\n"); return 1; }   /* (bug: only the last one was left) */
     unsigned done = 0;
     if (concat) {   /* concatenation */
         if (ddir) {
@@ -1448,21 +1509,18 @@ int b_copy(const ws &rest, const IO &io, bool batch, bool move)
             if (k > 0 && ieq(files[k].path, dfull)) continue;
             if (ieq(files[k].path, u"nul")) continue;
             bool ascii = files[k].mode != 2; /* default for + is ASCII (/a) */
-            HANDLE h = CreateFileW_()(W(files[k].path), 0x80000000, 3, nullptr, 3, 0, nullptr);
-            if (h == BAD) { fail(io, u"Access is denied.\n"); say(io, u"        0 file(s) copied.\n"); return 1; }
+            if (!files[k].shown.empty()) say(io, files[k].shown + u"\n");
             std::string chunk;
-            char buf[65536]; DWORD n;
-            while (ReadFile_()(h, buf, sizeof buf, &n, nullptr) && n) chunk.append(buf, n);
-            CloseHandle_()(h);
+            if (const DWORD e = read_all(files[k].path, chunk)) { fail(io, sys_text(e)); say(io, u"        0 file(s) copied.\n"); return 1; }
             if (ascii) { size_t z = chunk.find('\x1a'); if (z != std::string::npos) chunk.resize(z); }
             data.append(chunk);
         }
         if (dest_mode != 2) data.push_back('\x1a'); /* ASCII destination appends Ctrl-Z */
-        HANDLE h = CreateFileW_()(W(dfull), 0x40000000, 1, nullptr, 2, 0x80, nullptr);
-        if (h == BAD) { fail(io, u"Access is denied.\n"); return 1; }
-        bool wok = write_all(h, data);
-        CloseHandle_()(h);
-        if (!wok) { fail(io, u"Access is denied.\n"); say(io, u"        0 file(s) copied.\n"); return 1; }
+        /* a+b to a: a is not emptied first, a full disk would leave nothing of it */
+        HANDLE h = CreateFileW_()(W(dfull), 0x40000000, 1, nullptr, ieq(files[0].path, dfull) ? 4 /* OPEN_ALWAYS */ : 2, 0x80, nullptr);
+        const DWORD e = h != BAD && write_all(h, data) && SetEndOfFile_()(h) ? 0 : why();
+        if (h != BAD) CloseHandle_()(h);
+        if (e) { fail(io, sys_text(e)); say(io, u"        0 file(s) copied.\n"); return 1; }
         say(io, u"        1 file(s) copied.\n");
         return 0;
     }
@@ -1487,29 +1545,31 @@ int b_copy(const ws &rest, const IO &io, bool batch, bool move)
             if (lc(line[0]) == 'a') all = true;
         }
         BOOL ok;
+        DWORD e = 0;
         if (!move && ieq(f, u"nul")) {
             HANDLE h = CreateFileW_()(W(target), 0x40000000, 1, nullptr, 2, 0x80, nullptr);
             ok = h != BAD;
             if (ok) CloseHandle_()(h);
         } else if (!move && (fs.mode == 1 || dest_mode == 1)) {
-            HANDLE hs = CreateFileW_()(W(f), 0x80000000, 3, nullptr, 3, 0, nullptr);
+            std::string data;
+            e = read_all(f, data);
             ok = FALSE;
-            if (hs != BAD) {
-                std::string data;
-                char buf[65536]; DWORD n;
-                while (ReadFile_()(hs, buf, sizeof buf, &n, nullptr) && n) data.append(buf, n);
-                CloseHandle_()(hs);
+            if (!e) {
                 if (fs.mode == 1) { size_t z = data.find('\x1a'); if (z != std::string::npos) data.resize(z); }
                 if (dest_mode == 1) data.push_back('\x1a');
                 HANDLE hd = CreateFileW_()(W(target), 0x40000000, 1, nullptr, 2, 0x80, nullptr);
-                if (hd != BAD) { ok = write_all(hd, data) ? TRUE : FALSE; CloseHandle_()(hd); }
+                ok = hd != BAD && write_all(hd, data);
+                if (!ok) e = why();
+                if (hd != BAD) CloseHandle_()(hd);
             }
         } else {
             ok = move ? MoveFileExW_()(W(f), W(target), 3 /* REPLACE_EXISTING | COPY_ALLOWED */) : CopyFileW_()(W(f), W(target), FALSE);
         }
-        if (ok) { done++; if (srcs.size() > 1 || has_wild(srcs[0].path) || is_dir(full_path(srcs[0].path))) { if (!move) say(io, f.substr(f.find_last_of(u'\\') + 1) + u"\n"); } }
-        else { fail(io, u"Access is denied.\n"); rc = 1; }
+        if (!ok && !e) e = why();
+        if (ok) { done++; if (!move && !fs.shown.empty()) say(io, fs.shown + u"\n"); }
+        else { fail(io, sys_text(e)); rc = 1; }
     }
+    if (broke) { fail(io, sys_text(broke)); rc = 1; }   /* what was seen went; there is more */
     say(io, u"        " + num(done) + (move ? u" file(s) moved.\n" : u" file(s) copied.\n"));
     return rc;
 }
@@ -1520,8 +1580,9 @@ int b_ren(const ws &rest, const IO &io)
     if (a.size() != 2) return syntax_error(io);
     ws from = full_path(unquote(a[0])), to = unquote(a[1]);
     if (to.find_first_of(u"\\:") != ws::npos) return syntax_error(io);
-    std::vector<FindData> m = find(from);
-    if (m.empty()) { fail(io, u"The system cannot find the file specified.\n"); return 1; }
+    DWORD broke;
+    std::vector<FindData> m = find(from, &broke);
+    if (m.empty()) { fail(io, sys_text(broke ? broke : 2)); return 1; }
     int rc = 0;
     for (const FindData &f : m) {
         ws src = dir_of(from) + ws((const char16_t *)f.name), dst = dir_of(from) + to;
@@ -1533,8 +1594,9 @@ int b_ren(const ws &rest, const IO &io)
             else { rc = 1; continue; }
         }
         if (exists(dst)) { fail(io, u"A duplicate file name exists, or the file cannot be found.\n"); rc = 1; continue; }
-        if (!MoveFileExW_()(W(src), W(dst), 0)) { fail(io, u"Access is denied.\n"); rc = 1; }
+        if (!MoveFileExW_()(W(src), W(dst), 0)) { fail(io, sys_text(GetLastError_()())); rc = 1; }
     }
+    if (broke) { fail(io, sys_text(broke)); rc = 1; }
     return rc;
 }
 
@@ -1612,27 +1674,26 @@ int b_type(const ws &rest, const IO &io)
     for (const ws &w : a) {
         ws p = unquote(w);
         std::vector<ws> files;
-        if (has_wild(p)) { for (const FindData &f : find(p)) if (!(f.attr & 0x10)) files.push_back(dir_of(p) + ws((const char16_t *)f.name)); }
+        DWORD broke = 0;
+        if (has_wild(p)) { for (const FindData &f : find(p, &broke)) if (!(f.attr & 0x10)) files.push_back(dir_of(p) + ws((const char16_t *)f.name)); }
         else files.push_back(p);
-        if (files.empty()) { fail(io, u"The system cannot find the file specified.\n"); rc = 1; continue; }
+        if (files.empty()) { fail(io, sys_text(broke ? broke : 2)); rc = 1; continue; }
         for (const ws &f : files) {
-            HANDLE h = CreateFileW_()(W(f), 0x80000000, 3, nullptr, 3, 0, nullptr);
-            if (h == BAD) {
-                DWORD e = GetLastError_()();
-                fail(io, is_dir(f) ? u"Access is denied.\n" : u"The system cannot find the file specified.\n");
+            std::string data;
+            const DWORD e = read_all(f, data);
+            if (e && data.empty()) {
+                fail(io, sys_text(e == 3 ? 2 : e));
                 rc = 1;
                 if (e == 3) return 1;   /* ERROR_PATH_NOT_FOUND stops remaining type args on Windows */
                 continue;
             }
             if (a.size() > 1 || files.size() > 1) fail(io, u"\n" + f + u"\n\n\n");
-            std::string data;
-            char buf[65536]; DWORD n;
-            while (ReadFile_()(h, buf, sizeof buf, &n, nullptr) && n) data.append(buf, n);
-            CloseHandle_()(h);
             if (data.size() >= 2 && (uint8_t)data[0] == 0xFF && (uint8_t)data[1] == 0xFE)
-                write_to(io.out, ws((const char16_t *)(data.data() + 2), (data.size() - 2) / 2), true);
-            else { DWORD w2; if (io.out && io.out != BAD) WriteFile_()(io.out, data.data(), (DWORD)data.size(), &w2, nullptr); }
+                note(write_to(io.out, ws((const char16_t *)(data.data() + 2), (data.size() - 2) / 2), true));
+            else if (io.out && io.out != BAD) note(write_all(io.out, data));
+            if (e) { fail(io, sys_text(e)); rc = 1; }
         }
+        if (broke) { fail(io, sys_text(broke)); rc = 1; }
     }
     return rc;
 }
@@ -1711,6 +1772,7 @@ int b_dir(const ws &rest, const IO &io)
     if (pats.empty()) pats.push_back(u"*");
     bool any = false, header = bare;
     unsigned long long files = 0, bytes = 0, dirs = 0;
+    DWORD broke = 0;
     ws last_dir;
     for (ws p : pats) {
         ws full = full_path(p);
@@ -1734,7 +1796,7 @@ int b_dir(const ws &rest, const IO &io)
             bool shown = false;
             std::vector<FindData> entries;
             FindData f;
-            HANDLE h = FindFirstFileW_()(W(d + pat), &f);
+            HANDLE h = has_wild(pat) && list_denied(d) ? BAD : FindFirstFileW_()(W(d + pat), &f);
             for (bool more = h != BAD; more; more = FindNextFileW_()(h, &f)) {
                 ws n((const char16_t *)f.name);
                 bool dots = n == u"." || n == u"..";
@@ -1743,6 +1805,7 @@ int b_dir(const ws &rest, const IO &io)
                 if (bare && dots) continue;
                 entries.push_back(f);
             }
+            if (const DWORD e = GetLastError_()(); tt_find_broke_off(e) && e != 5 /* left out without a word: q1440.prog.dir_s_b.* */) broke = e;
             if (h != BAD) FindClose_()(h);
             ws sort_by = has_order ? order_spec : ws(u"n");
             auto ext_of = [](const ws &nm) -> ws { size_t dot = nm.find_last_of(u'.'); return dot == ws::npos ? ws() : lower(nm.substr(dot + 1)); };
@@ -1781,6 +1844,7 @@ int b_dir(const ws &rest, const IO &io)
             for (auto g = kids.rbegin(); g != kids.rend(); ++g) if ((g->attr & 0x10) && !(g->attr & 0x400)) todo.push_back(d + ws((const char16_t *)g->name) + u"\\");
         }
     }
+    if (broke) { fail(io, sys_text(broke)); return 1; }
     if (!any) { fail(io, u"File Not Found\n"); return 1; }
     if (!bare) {
         ULONGLONG avail = 0;
@@ -1950,8 +2014,9 @@ int run_simple(ws text, IO io, int &el_policy)
                text[e] != '=' && text[e] != ',' && text[e] != ';' && text[e] != '+' && text[e] != ':' && text[e] != '[' && text[e] != ']') e++;
         ws name = lower(text.substr(0, e)), rest = text.substr(e);
         bool batch = !ctxs.empty();
-        if (name == u"echo") { el_policy = 2; return b_echo(rest, io); }
-        if (name == u"set") { el_policy = 1; return b_set(rest, io, batch); }
+        write_lost = 0;
+        if (name == u"echo") { el_policy = 2; return told(io, b_echo(rest, io)); }
+        if (name == u"set") { el_policy = 1; return told(io, b_set(rest, io, batch)); }
         if (name == u"cd" || name == u"chdir") return b_cd(rest, io);
         if (name == u"md" || name == u"mkdir") return b_md(rest, io);
         if (name == u"rd" || name == u"rmdir") { el_policy = 2; return b_rd(rest, io); }
@@ -1960,8 +2025,8 @@ int run_simple(ws text, IO io, int &el_policy)
         if (name == u"move") return b_copy(rest, io, batch, true);
         if (name == u"ren" || name == u"rename") return b_ren(rest, io);
         if (name == u"mklink") return b_mklink(rest, io);
-        if (name == u"type") return b_type(rest, io);
-        if (name == u"dir") return b_dir(rest, io);
+        if (name == u"type") return told(io, b_type(rest, io));
+        if (name == u"dir") return told(io, b_dir(rest, io));
         if (name == u"start") { el_policy = 2; return b_start(rest, io); }
         if (name == u"chcp") return b_chcp(rest, io);
         if (name == u"call") { el_policy = 2; return b_call(rest, io); }
@@ -2607,6 +2672,7 @@ int exec_for(Node *n, IO io)
 {
     if (n->sw == u"/f") return for_f(n, io);
     std::vector<ws> items;
+    DWORD broke = 0, e = 0;   /* a list that broke off, not one that is denied (as del and dir) */
     ws set = expand_delayed(n->set);
     if (n->sw == u"/l") {
         std::vector<ws> p;
@@ -2645,25 +2711,27 @@ int exec_for(Node *n, IO io)
                 ws d = std::move(todo.front()); todo.pop_front();
                 dirs.push_back(d);
                 std::vector<ws> subs;
-                for (const FindData &f : find(d + u"*")) if ((f.attr & 0x10) && !(f.attr & 0x400)) subs.push_back(d + ws((const char16_t *)f.name) + u"\\");
+                for (const FindData &f : find(d + u"*", &e)) if ((f.attr & 0x10) && !(f.attr & 0x400)) subs.push_back(d + ws((const char16_t *)f.name) + u"\\");
+                if (e && e != 5) broke = e;
                 for (auto it = subs.rbegin(); it != subs.rend(); ++it) todo.push_front(std::move(*it));
             }
         }
-        for (const ws &e : elems) {
+        for (const ws &el : elems) {
             if (n->sw == u"/r") {
                 for (const ws &d : dirs) {
-                    if (!has_wild(e)) { items.push_back(d + e); continue; }
-                    for (const FindData &f : find(d + unquote(e))) if (!(f.attr & 0x10)) items.push_back(d + ws((const char16_t *)f.name));
+                    if (!has_wild(el)) { items.push_back(d + el); continue; }
+                    for (const FindData &f : find(d + unquote(el))) if (!(f.attr & 0x10)) items.push_back(d + ws((const char16_t *)f.name));
                 }
                 continue;
             }
-            if (!has_wild(e)) { items.push_back(e); continue; }
-            ws p = unquote(e);
-            for (const FindData &f : find(p)) {
+            if (!has_wild(el)) { items.push_back(el); continue; }
+            ws p = unquote(el);
+            for (const FindData &f : find(p, &e)) {
                 bool isd = f.attr & 0x10;
                 if (isd != (n->sw == u"/d") || (f.attr & 0x06)) continue;
                 items.push_back(dir_of(p) + ws((const char16_t *)f.name));
             }
+            if (e && e != 5) broke = e;
         }
     }
     int rc = 0;
@@ -2674,6 +2742,7 @@ int exec_for(Node *n, IO io)
         for_vars.pop_back();
         if (ctrl != NONE) break;
     }
+    if (broke && ctrl == NONE) { fail(io, sys_text(broke)); errorlevel = rc = 1; }
     return rc;
 }
 
