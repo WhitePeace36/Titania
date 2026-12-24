@@ -33261,7 +33261,7 @@ public:
     {
         *has_ver = *has_enc = *has_st = false;
         ver->clear(); enc->clear(); st->clear();
-        if (!enc_attr_start && !enc_attr_end && bytes.size() >= 12) {
+        if (bytes.size() >= 12) {   /* UTF-16: no offsets, there is nothing to blank */
             unsigned char b0 = (unsigned char)bytes[0], b1 = (unsigned char)bytes[1];
             bool u16le = (b0 == 0xFF && b1 == 0xFE) || (b0 == '<' && b1 == 0);
             bool u16be = (b0 == 0xFE && b1 == 0xFF) || (b0 == 0 && b1 == '<');
@@ -33324,12 +33324,11 @@ public:
             if (has_enc && ea1 > ea0) bytes.replace(ea0, ea1 - ea0, ea1 - ea0, ' ');
             return S_OK;
         }
-        if (is_v6 || !has_enc) return S_OK;
+        if (is_v6 || !has_enc || ea1 <= ea0) return S_OK;
         bool has_utf8_bom = bytes.size() >= 3 && (unsigned char)bytes[0] == 0xEF && (unsigned char)bytes[1] == 0xBB && (unsigned char)bytes[2] == 0xBF;
         if (has_utf8_bom && (ascii_ieq_cstr(enc, "UTF-16") || ascii_ieq_cstr(enc, "UTF-16LE") || ascii_ieq_cstr(enc, "UTF-16BE") || ascii_ieq_cstr(enc, "UCS-2")))
             return (HRESULT)0xC00CE56Fu;
         if (ascii_ieq_cstr(enc, "windows-936")) return (HRESULT)0xC00CE56Eu;
-        if (ea1 <= ea0) return S_OK;
         if (ascii_ieq_cstr(enc, "us-ascii") || ascii_ieq_cstr(enc, "ascii")) {
             bytes.replace(ea0, ea1 - ea0, ea1 - ea0, ' ');
             for (char &c : bytes) c = (char)((unsigned char)c & 0x7Fu);
@@ -33450,6 +33449,10 @@ public:
         } else {
             return E_INVALIDARG;
         }
+        return parse_document(bytes, from_bstr);
+    }
+    HRESULT parse_document(std::string &bytes, bool from_bstr)
+    {
         std::u16string dv, de, ds;
         bool hv = false, he = false, hs = false;
         size_t ea0 = 0, ea1 = 0;
@@ -33461,7 +33464,13 @@ public:
         pthread_mutex_unlock(&mu_);
         HRESULT ehr = preprocess_encoding(bytes, from_bstr, is_msxml6_, de, he, ea0, ea1);
         if (FAILED(ehr)) return ehr;
-        return parse_bytes(bytes);
+        HRESULT hr = parse_bytes(bytes);
+        if (hr == S_OK && !is_msxml6_) {   /* msxml3 has them only during the parse (sweep131 sax.msxml3.*) */
+            pthread_mutex_lock(&mu_);
+            has_xmldecl_ver_ = has_xmldecl_enc_ = has_xmldecl_standalone_ = false;
+            pthread_mutex_unlock(&mu_);
+        }
+        return hr;
     }
     HRESULT WINAPI parseURL(const WCHAR *url) override
     {
@@ -33480,18 +33489,7 @@ public:
             bytes.append(buf, got);
         }
         ch(h);
-        std::u16string dv, de, ds;
-        bool hv = false, he = false, hs = false;
-        size_t ea0 = 0, ea1 = 0;
-        extract_xmldecl(bytes, &dv, &hv, &de, &he, &ds, &hs, &ea0, &ea1);
-        pthread_mutex_lock(&mu_);
-        xmldecl_ver_ = std::move(dv); has_xmldecl_ver_ = hv;
-        xmldecl_enc_ = de; has_xmldecl_enc_ = he;
-        xmldecl_standalone_ = std::move(ds); has_xmldecl_standalone_ = hs;
-        pthread_mutex_unlock(&mu_);
-        HRESULT ehr = preprocess_encoding(bytes, false, is_msxml6_, de, he, ea0, ea1);
-        if (FAILED(ehr)) return ehr;
-        return parse_bytes(bytes);
+        return parse_document(bytes, false);
     }
 };
 

@@ -170,11 +170,21 @@ static HRESULT WINAPI ch_startPrefixMapping(TestContentHandler *s, const WCHAR *
 { (void)s; (void)p; (void)np; (void)u; (void)nu; return S_OK; }
 static HRESULT WINAPI ch_endPrefixMapping(TestContentHandler *s, const WCHAR *p, int np)
 { (void)s; (void)p; (void)np; return S_OK; }
+static ISAXXMLReader_t *in_elem_reader;   /* startElement asks it for the declared encoding */
+static WCHAR in_elem_enc[64];
+
 static HRESULT WINAPI ch_startElement(TestContentHandler *s, const WCHAR *uri, int nUri,
                                       const WCHAR *ln, int nLn, const WCHAR *qn, int nQn, void *atts)
 {
     (void)uri; (void)nUri; (void)qn; (void)nQn; (void)atts;
     s->start_elem++;
+    if (in_elem_reader) {
+        VARIANT v;
+        VariantInit(&v);
+        in_elem_reader->lpVtbl->getProperty(in_elem_reader, L"xmldecl-encoding", &v);
+        lstrcpynW(in_elem_enc, v.vt == VT_BSTR && v.bstrVal ? v.bstrVal : L"", 64);
+        VariantClear(&v);
+    }
     if (ln && nLn > 0) {
         int cp = nLn < 63 ? nLn : 63;
         memcpy(s->last_elem, ln, (size_t)cp * sizeof(WCHAR));
@@ -256,7 +266,7 @@ static void check_sax_prop(ISAXXMLReader_t *r, const WCHAR *prop, const WCHAR *e
     VARIANT v;
     VariantInit(&v);
     HRESULT hr = r->lpVtbl->getProperty(r, prop, &v);
-    CHECK(hr == S_OK && v.vt == VT_BSTR && v.bstrVal && wcscmp(v.bstrVal, expect) == 0,
+    CHECK(hr == S_OK && v.vt == VT_BSTR && (expect ? v.bstrVal && wcscmp(v.bstrVal, expect) == 0 : !v.bstrVal),
           "%s: prop hr=0x%08lx vt=%d", label, (unsigned long)hr, (int)v.vt);
     VariantClear(&v);
 }
@@ -337,12 +347,15 @@ int main(void)
 
         WCHAR url[MAX_PATH + 64];
 
+        in_elem_reader = r;
+        /* MSXML 3 has the declaration only during the parse, 6 also afterwards (Win11 26100) */
         /* Exact AoE3:DE form: file:\\C:\...\DefaultProfile.xml */
         swprintf(url, MAX_PATH + 64, L"file:\\\\%s", p_basic);
         check_sax_url(r, &h, url, L"item", L"aoe3", "file:\\\\drive");
-        check_sax_prop(r, L"xmldecl-version", L"1.0", "parseURL xmldecl-version");
-        check_sax_prop(r, L"xmldecl-encoding", L"utf-8", "parseURL xmldecl-encoding");
-        check_sax_prop(r, L"xmldecl-standalone", L"yes", "parseURL xmldecl-standalone");
+        check_sax_prop(r, L"xmldecl-version", ci ? L"1.0" : NULL, "parseURL xmldecl-version");
+        check_sax_prop(r, L"xmldecl-encoding", ci ? L"utf-8" : NULL, "parseURL xmldecl-encoding");
+        check_sax_prop(r, L"xmldecl-standalone", ci ? L"yes" : NULL, "parseURL xmldecl-standalone");
+        CHECK(!wcscmp(in_elem_enc, L"utf-8"), "reader %d: utf-8 in startElement", ci);
 
         /* Case-insensitive FILE:\\ */
         swprintf(url, MAX_PATH + 64, L"FILE:\\\\%s", p_basic);
@@ -422,11 +435,14 @@ int main(void)
             static const WCHAR kExpectAe[] = { 0x00E4, 0 };
             swprintf(url, MAX_PATH + 64, L"file:\\\\%s", p_w1252);
             check_sax_url(r, &h, url, L"r", kExpectAe, "parseURL Windows-1252");
-            check_sax_prop(r, L"xmldecl-encoding", L"Windows-1252", "parseURL w1252 enc");
+            check_sax_prop(r, L"xmldecl-encoding", ci ? L"Windows-1252" : NULL, "parseURL w1252 enc");
+            CHECK(!wcscmp(in_elem_enc, L"Windows-1252"), "reader %d: Windows-1252 in startElement", ci);
 
             swprintf(url, MAX_PATH + 64, L"file:\\\\%s", p_u16le);
             check_sax_url(r, &h, url, L"r", L"u16ok", "parseURL UTF-16 LE BOM");
-            check_sax_prop(r, L"xmldecl-encoding", L"utf-16", "parseURL u16le enc");
+            check_sax_prop(r, L"xmldecl-encoding", ci ? L"utf-16" : NULL, "parseURL u16le enc");
+            CHECK(!wcscmp(in_elem_enc, L"utf-16"), "reader %d: utf-16 in startElement", ci);
+            check_sax_prop(r, L"xmldecl-version", ci ? L"1.0" : NULL, "parseURL u16le version");
         }
 
         /* Error cases: NULL, empty, missing file, non-file URI schemes */
@@ -471,6 +487,7 @@ int main(void)
         }
 
         r->lpVtbl->putContentHandler(r, NULL);
+        in_elem_reader = NULL;
         r->lpVtbl->Release(r);
     }
 
