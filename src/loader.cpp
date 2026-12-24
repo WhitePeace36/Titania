@@ -5764,6 +5764,13 @@ static bool is_known_dll(const char *lname)
     for (const char *k : known) if (!strcmp(lname, k)) return true;
     return false;
 }
+static bool is_direct3d_name(const char *lname)
+{
+    static const char *const d3d[] = { "wined3d", "d3d8", "d3d9", "d3d10", "d3d10_1", "d3d10core", "d3d11", "d3d12", "d3d12core",
+                                       "dxgi", "ddraw", NULL };
+    for (int i = 0; d3d[i]; i++) if (!strcmp(lname, d3d[i])) return true;
+    return false;
+}
 static bool wine_fallback_ok(const char *fname, const char *path)
 {
     char lname[128];
@@ -5772,9 +5779,7 @@ static bool wine_fallback_ok(const char *fname, const char *path)
     /* never over a builtin unless the user said native only (=n): bug, Wine's gdiplus.dll in a Wine-made prefix won
      * over the builtin default (review 261 M1); wine_dll_allowed names those Wine's file may serve */
     if (builtin_group(lname) && dll_override_mode(lname) != OVR_NATIVE_ONLY) return false;
-    static const char *const d3d[] = { "wined3d", "d3d8", "d3d9", "d3d10", "d3d10_1", "d3d10core", "d3d11", "d3d12", "d3d12core",
-                                       "dxgi", "ddraw", NULL };
-    for (int i = 0; d3d[i]; i++) if (!strcmp(lname, d3d[i])) return false;
+    if (is_direct3d_name(lname)) return false;
     std::vector<std::string> imports;
     std::string manifest;
     file_scan(path, imports, manifest);
@@ -8726,6 +8731,27 @@ void tt_loader_commit_deferred_iat(void)
     commit_deferred_iat_slots(slots, exe_base);
 }
 
+/* Does an import that find_export did not find fail the load of its DLL, as on Windows (STATUS_ENTRYPOINT_NOT_FOUND, by
+ * ordinal STATUS_ORDINAL_NOT_FOUND)? Only when dep is a DLL of the program's and its export directory has no such entry:
+ * a DLL that stands for one of Windows' (a builtin, DXVK, NVIDIA's, Wine's) may lack what Windows' has, and an entry that
+ * is there but leads nowhere is a forwarder to one: these get a stub. */
+static __attribute__((noinline, cold)) bool import_must_exist(tt_module *dep, const char *name, WORD ordinal)
+{
+    if (dep->builtin || dep->steam_redirected || dep->wine_names > 0) return false;
+    char lname[64];
+    base_name_lower(tt::module_full_name(dep), lname, sizeof lname, true);
+    if (builtin_group(lname, false) || is_direct3d_name(lname) || tt_str_starts(lname, "nvapi") || tt_str_starts(lname, "nvofapi") ||
+        tt_str_starts(lname, "amdxcffx") || (dep->unix_path && tt_wine_builtin_file(dep->unix_path))) return false;
+    const IMAGE_DATA_DIRECTORY *dd = pe_dir(dep->base, DIR_EXPORT);
+    if (!dd->Size || !export_dir_ok(dep->base, dep->size, dd)) return true;
+    const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)rva(dep, dd->VirtualAddress);
+    if (!name) return ordinal < ed->Base || ordinal - ed->Base >= ed->NumberOfFunctions || !((const DWORD *)rva(dep, ed->AddressOfFunctions))[ordinal - ed->Base];
+    const DWORD *names = (const DWORD *)rva(dep, ed->AddressOfNames);
+    for (DWORD i = 0; i < ed->NumberOfNames; i++)   /* each one: a table that is not sorted has it for Windows, which looks at the hint first */
+        if (rva_str(dep->base, dep->size, names[i]) && !strcmp((const char *)rva(dep, names[i]), name)) return false;
+    return true;
+}
+
 bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
 {
     DWORD *const err_out = err;   /* (the loop shadows err) */
@@ -8766,19 +8792,32 @@ bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
          * a DLL it imports that Titania lacks (imagehlp.dll) gets stubs instead of failing the load, as tier0 does
          * (bug: steamclient64.dll did not load, so steam_api64's SteamAPI_Init failed) */
         bool stub_all = !dep && m->steam_redirected;   /* only a client that was redirected (re-check N3) */
-        if (!dep && !stub_all) { LOAD_LOG("%s: cannot load dependency %s (error %u)\n", m->name, dll, err); rollback_deps(); return false; }
+        if (!dep && !stub_all) {
+            LOAD_LOG("%s: cannot load dependency %s (error %u)\n", m->name, dll, err);
+            if (err_out && (err == ERROR_PROC_NOT_FOUND || err == 182 /* ERROR_INVALID_ORDINAL */)) *err_out = err;   /* what dll's own load failed with */
+            rollback_deps();
+            return false;
+        }
         for (; *ilt; ilt++, iat++) {
             void *fn; char fname[96];
+            const char *n = NULL;
+            WORD ord = 0;
             if (*ilt >> ord_bit) {
-                WORD ord = (WORD)(*ilt & 0xFFFF);
+                ord = (WORD)(*ilt & 0xFFFF);
                 snprintf(fname, sizeof fname, "#%u", ord);
                 fn = stub_all ? NULL : find_export(dep, NULL, ord, 0);
             } else {
-                const char *n = (const char *)rva(m, (DWORD)*ilt) + 2;
+                n = (const char *)rva(m, (DWORD)*ilt) + 2;
                 snprintf(fname, sizeof fname, "%s", n);
                 fn = stub_all ? NULL : find_export(dep, n, 0, 0);
             }
             if (!fn) {
+                if (!stub_all && !m->steam_redirected && !tt_list_imports && import_must_exist(dep, n, ord)) {
+                    LOAD_LOG("%s: %s has no function %s\n", m->name, dep->name, fname);
+                    if (err_out) *err_out = n ? ERROR_PROC_NOT_FOUND : 182 /* ERROR_INVALID_ORDINAL */;
+                    rollback_deps();
+                    return false;
+                }
                 /* at the default log level (topic 231): a program that quits before it calls the stub (AION 2) still
                  * leaves the missing names in its log; the redirected Steam client's expected stubs stay at debug */
                 if (stub_all || m->steam_redirected) TT_TRACE("%s: import %s!%s unresolved, stubbing\n", m->name, orig_dll, fname);
@@ -9760,7 +9799,8 @@ tt_module *tt_load_exe(const char *unix_path)
     scan_clear();
     if (!ok) {
         /* the exit status Windows gives a program its loader refused (review 120 L2) */
-        tt_exe_load_status = ierr == 127 ? 0xC0000139 /* STATUS_ENTRYPOINT_NOT_FOUND */ : ierr == 193 ? 0xC000007B /* STATUS_INVALID_IMAGE_FORMAT */
+        tt_exe_load_status = ierr == 127 ? 0xC0000139 /* STATUS_ENTRYPOINT_NOT_FOUND */ : ierr == 182 ? 0xC0000138 /* STATUS_ORDINAL_NOT_FOUND */
+                           : ierr == 193 ? 0xC000007B /* STATUS_INVALID_IMAGE_FORMAT */
                            : 0xC0000135 /* STATUS_DLL_NOT_FOUND */;
         pthread_mutex_unlock(&tt_loader_lock);
         return NULL;

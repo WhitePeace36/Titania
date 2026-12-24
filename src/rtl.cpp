@@ -624,6 +624,8 @@ static WINAPI NTSTATUS tt_LdrLoadDll(const WCHAR *path, ULONG *flags, const UNIC
     if (e == ERROR_INVALID_PARAMETER) return ST_INVALID_PARAMETER;
     if (e == 1114 /* ERROR_DLL_INIT_FAILED */) return (NTSTATUS)0xC0000142;   /* STATUS_DLL_INIT_FAILED */
     if (e == 577 /* ERROR_INVALID_IMAGE_HASH */) return (NTSTATUS)0xC0000428;   /* STATUS_INVALID_IMAGE_HASH */
+    if (e == ERROR_PROC_NOT_FOUND) return (NTSTATUS)0xC0000139;   /* STATUS_ENTRYPOINT_NOT_FOUND: an import is missing */
+    if (e == 182 /* ERROR_INVALID_ORDINAL */) return (NTSTATUS)0xC0000138;   /* STATUS_ORDINAL_NOT_FOUND */
     return e == 193 /* ERROR_BAD_EXE_FORMAT */ ? ST_INVALID_IMAGE_FORMAT : ST_DLL_NOT_FOUND;
 }
 static NTSTATUS ldr_get_proc_impl(HMODULE m, const ANSI_STRING_ *name, ULONG ord, void **out, ULONG flags, const void *caller)
