@@ -11,6 +11,7 @@
 #include "util/rwlock.h"
 #include "util/host_move.h"
 #include "util/fd_sync.h"
+#include "util/file_times.h"
 #include "util/xattr_copy.h"
 #include <list>
 #include <memory>
@@ -3271,6 +3272,7 @@ static int pfr_sync_folder(const char *path)   /* 0 or errno */
     close(fd);
     return e;
 }
+int tt_stat_birth(int dirfd, const char *path, int flags, struct stat *st, tt_btime *birth);   /* file.cpp */
 /* usrc to another file system, on the disk with all it has but its streams. usrc stays. False: errno */
 static bool pfr_copy_replace(const char *usrc, const char *udst, bool replace)
 {
@@ -3278,7 +3280,8 @@ static bool pfr_copy_replace(const char *usrc, const char *udst, bool replace)
     do sfd = open(usrc, O_RDONLY | O_CLOEXEC | O_NOFOLLOW); while (sfd < 0 && errno == EINTR);
     if (sfd < 0) return false;
     struct stat st;
-    if (fstat(sfd, &st)) { close(sfd); return false; }
+    tt_btime birth;   /* (i386: times after January 2038) */
+    if (tt_stat_birth(sfd, "", AT_EMPTY_PATH, &st, &birth)) { close(sfd); return false; }
     const char *sl = strrchr(udst, '/');
     std::string tmp(udst, sl ? (size_t)(sl - udst) + 1 : 0);
     static unsigned pfr_seq;
@@ -3307,11 +3310,11 @@ static bool pfr_copy_replace(const char *usrc, const char *udst, bool replace)
         if (err) break;
     }
     if (!err) {   /* (what the other file system does not know, FAT, stays behind; what a full disk does not take is an error) */
-        const struct timespec times[2] = { st.st_atim, st.st_mtim };
+        const tt_ftime times[2] = { tt_atime(st, birth), tt_mtime(st, birth) };
         errno = 0;
         if (!tt_copy_xattrs(sfd, dfd) && (errno == ENOSPC || errno == EDQUOT)) err = errno;
         (void)fchmod(dfd, st.st_mode & 0777);
-        (void)futimens(dfd, times);
+        (void)tt_set_ftimes(dfd, nullptr, times);
         if (!err) err = tt_fd_sync(dfd, false);
     }
     close(sfd);

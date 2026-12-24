@@ -249,7 +249,7 @@ static void broken(void)
 
 /* dir is on another file system than C: */
 static const WCHAR SD[] = L"D:P(A;;FA;;;WD)(A;;FR;;;BG)";
-static const FILETIME old = { 0x12345680, 0x01D00000 };
+static const FILETIME old = { 0x12345680, 0x01D00000 }, year_2040 = { 0xACAF9687, 0x01EC2C81 };
 static void stage(void)
 {
     WCHAR to[MAX_PATH]; PSECURITY_DESCRIPTOR sd; HANDLE h;
@@ -262,6 +262,12 @@ static void stage(void)
     CHECK(SetFileAttributesW(name(L"src.txt"), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_READONLY));
     _snwprintf(to, MAX_PATH, L"%ls\\Moved.txt", dir);
     CHECK(put(to, "before") && MoveFileExW(name(L"src.txt"), to, MOVEFILE_DELAY_UNTIL_REBOOT | MOVEFILE_REPLACE_EXISTING));
+    /* a date after January 2038, where the 32-bit times of i386 end */
+    CHECK(put(name(L"later.txt"), "later"));
+    h = CreateFileW(name(L"later.txt"), FILE_WRITE_ATTRIBUTES, 7, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(SetFileTime(h, NULL, NULL, &year_2040) && CloseHandle(h));
+    _snwprintf(to, MAX_PATH, L"%ls\\Later.txt", dir);
+    CHECK(MoveFileExW(name(L"later.txt"), to, MOVEFILE_DELAY_UNTIL_REBOOT));
     CHECK(MoveFileExW(name(L"one.old"), name(L"one.new"), MOVEFILE_DELAY_UNTIL_REBOOT) && MoveFileExW(name(L"two.old"), name(L"two.new"), MOVEFILE_DELAY_UNTIL_REBOOT));
     /* the disk refuses the attributes (full) or the new name (broken): the source stays */
     static const WCHAR *const sub[] = { L"tt_full", L"tt_badsync" };
@@ -287,6 +293,8 @@ static void verify(void)
     CHECK(!strcmp(text_of(name(L"Moved.txt:two")), "second"), "%s", text_of(name(L"Moved.txt:two")));
     CHECK(GetFileAttributesExW(name(L"Moved.txt"), GetFileExInfoStandard, &a) && (a.dwFileAttributes & 0xF) == 7, "%lX", a.dwFileAttributes);
     CHECK(!memcmp(&a.ftLastWriteTime, &old, sizeof old), "%08lX%08lX", a.ftLastWriteTime.dwHighDateTime, a.ftLastWriteTime.dwLowDateTime);
+    CHECK(!strcmp(text_of(name(L"Later.txt")), "later") && GetFileAttributesExW(name(L"Later.txt"), GetFileExInfoStandard, &a));
+    CHECK(!memcmp(&a.ftLastWriteTime, &year_2040, sizeof year_2040), "%08lX%08lX", a.ftLastWriteTime.dwHighDateTime, a.ftLastWriteTime.dwLowDateTime);
     CHECK(GetFileSecurityW(name(L"Moved.txt"), DACL_SECURITY_INFORMATION, sd, sizeof sd, &n) && ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, 1, DACL_SECURITY_INFORMATION, &s, NULL) && !wcscmp(s, SD), "%ls", s ? s : L"");
 }
 
