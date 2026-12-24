@@ -243,6 +243,17 @@ static bool ci_current(const CiDirEntry &e, const struct stat &dst)
            e.ctim.tv_sec == dst.st_ctim.tv_sec && e.ctim.tv_nsec == dst.st_ctim.tv_nsec &&
            e.nlink == dst.st_nlink && e.size == dst.st_size;
 }
+/* A change of the folder from now on gives it another time stamp than st (its stat, made before this call): the stamp is older than the tick of the
+ * kernel's clock, 50 ms where it has whole milliseconds (exFAT, FUSE, SMB), 3 s where it has whole seconds (FAT).
+ * Not a stamp ahead of that clock, as Linux 6.13 makes them for a file whose stamp somebody has seen (bug: it counted. tmpfs gives the folder the
+ * time of a file that is deleted in it, the same one within a tick, and the next changes leave it as it is: a new file was not found). */
+static bool ci_settled(const struct stat &st)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME_COARSE, &now);
+    const int64_t age = (int64_t)(now.tv_sec - st.st_ctim.tv_sec) * 1000000000 + (now.tv_nsec - st.st_ctim.tv_nsec);
+    return age >= (!st.st_ctim.tv_nsec ? 3000000000LL : st.st_ctim.tv_nsec % 1000000 ? 1 : 50000000);
+}
 /* shorts_out: all short names of the folder instead of the name comp */
 bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_comp[NAME_MAX + 1],
                    const struct stat *pre_st, bool *settled_miss_out = nullptr, std::shared_ptr<const CiShortNames> *shorts_out = nullptr)
@@ -323,35 +334,7 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
     struct stat fdst;
     bool have_fstat = (fstat(dirfd(d), &fdst) == 0 && S_ISDIR(fdst.st_mode));
     rewinddir(d);   /* btrfs fixes the end of a folder at opendir: a file made between that and the stat was missing in a list that looked current */
-    /* Read CLOCK_REALTIME_COARSE AFTER fstat(dirfd): on whole-ms / 10ms FSes (exFAT, ms-rounded FUSE/SMB,
-     * coarse jiffy ticks) require a >= 50ms margin; on sub-ms nanosecond timestamps (including Linux 6.13+
-     * multi-grain fine clock where fstat sets I_CTIME_QUERIED), settle once earlier or within 10ms ahead.
-     * FAT32 (tv_nsec == 0): 3s. */
-    struct timespec coarse_now;
-    clock_gettime(CLOCK_REALTIME_COARSE, &coarse_now);
-    bool settled = false;
-    if (have_fstat) {
-        if (fdst.st_ctim.tv_nsec == 0) {
-            time_t dsec = coarse_now.tv_sec - fdst.st_ctim.tv_sec;
-            settled = (coarse_now.tv_sec > fdst.st_ctim.tv_sec) &&
-                      (dsec > 3 || (dsec == 3 && coarse_now.tv_nsec >= 0));
-        } else if (fdst.st_ctim.tv_nsec % 1000000L == 0) {
-            time_t dsec = coarse_now.tv_sec - fdst.st_ctim.tv_sec;
-            long dnsec = coarse_now.tv_nsec - fdst.st_ctim.tv_nsec;
-            settled = (coarse_now.tv_sec >= fdst.st_ctim.tv_sec) &&
-                      (dsec > 1 || (dsec == 1 && dnsec >= -950000000L) || (dsec == 0 && dnsec >= 50000000L));
-        } else {
-            bool earlier = (fdst.st_ctim.tv_sec < coarse_now.tv_sec) ||
-                           (fdst.st_ctim.tv_sec == coarse_now.tv_sec && fdst.st_ctim.tv_nsec < coarse_now.tv_nsec);
-            bool mg_fine = false;
-            if (!earlier) {
-                int64_t diff_ns = ((int64_t)fdst.st_ctim.tv_sec - (int64_t)coarse_now.tv_sec) * 1000000000LL +
-                                  ((int64_t)fdst.st_ctim.tv_nsec - (int64_t)coarse_now.tv_nsec);
-                mg_fine = (diff_ns > 0 && diff_ns <= 10000000LL);
-            }
-            settled = earlier || mg_fine;
-        }
-    }
+    const bool settled = have_fstat && ci_settled(fdst);
     bool cacheable = have_fstat;
 
     bool matched = false, whole = true;
@@ -394,7 +377,7 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
         c.total_entries += add;
         c.cached_dirs.store(c.map.size(), std::memory_order_release);
     }
-    if (!matched && settled && whole && settled_miss_out) *settled_miss_out = true;
+    if (!matched && whole && have_fstat && settled_miss_out) *settled_miss_out = true;
     return matched;
 }
 } // namespace
