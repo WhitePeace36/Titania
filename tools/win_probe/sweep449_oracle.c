@@ -45,5 +45,7 @@ static int mode(char **v)
     s = get(lport, &m, 1500); if (s) SAY(" receive=%lX", (unsigned long)s); attr(&a); s = AACC(&sport, lport, 0, NULL, &a, (void *)0x77, &m, NULL, TRUE); if (s) SAY(" accept=%lX", (unsigned long)s); WaitForSingleObject(t, 3500); SAY(" client=%lX", (unsigned long)c_st); flush_();
     io = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1); s = assoc(w ? sport : cport, c, size, io); SAY(" set=%lX", (unsigned long)s); flush_(); s = send_(w ? cport : sport); SAY(" the other side sends=%lX:", (unsigned long)s); flush_(); packets(io, 250); flush_(); s = get(w ? sport : cport, &m, 200); SAY(" | receive on this port=%lX type=%X", (unsigned long)s, m.h.Type); flush_(); if (w) { s = get(lport, &m, 200); SAY(" | on the connection port=%lX type=%X", (unsigned long)s, m.h.Type); } SAY(" | end"); flush_(); return 0;
 }
+#ifndef Q449_PART
 static const Group groups[] = { { "conn", grp_conn, 0, 0, 30000 }, { "comm", grp_comm, 0, 0, 45000 } };
 int main(int argc, char **argv) { (void)grp_env; (void)sv_run; (void)sv_rows; (void)drop; (void)run_lines; (void)restart_rows; (void)start; (void)evt; if (argc == 6 && !strcmp(argv[1], "m")) return mode(argv); return frame_main(argc, argv, groups, 2, "q1440alpc29"); }
+#endif

@@ -1,3 +1,4 @@
+#pragma once
 /* bytes_run.inc: write programs that travel as bytes, run them with a time limit, one row per line they print */
 static int drop(const WCHAR *f, const void *d, DWORD n) { DWORD w = 0; HANDLE h = CreateFileW(f, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); if (h == INVALID_HANDLE_VALUE) return 0; WriteFile(h, d, n, &w, NULL); CloseHandle(h); return w == n; }
 /* prog: full name; its output goes to a file. A line "name=value" gives the key name (sep: another text between the two), any other line the key "line"; a name seen before gets #2, #3.. */
