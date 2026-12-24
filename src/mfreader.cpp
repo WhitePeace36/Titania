@@ -18,8 +18,9 @@
 #include "util/file_url.h"
 #include "util/guid.h"
 #include "util/locked_copy.h"
-#include "util/sent_messages.h"
+#include "util/call_refs.h"
 #include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
 #include <pthread.h>
@@ -32,6 +33,8 @@
 #include <new>
 
 constexpr DWORD FIRST_VIDEO = 0xFFFFFFFC, FIRST_AUDIO = 0xFFFFFFFD, ALL_STREAMS = 0xFFFFFFFE, MEDIASOURCE = 0xFFFFFFFF;
+extern bool tt_process_in_exit_process(void);   /* process_thread.cpp */
+extern HRESULT tt_mf_open_media_url(const WCHAR *url, IMFByteStream_ **out);   /* mfsource.cpp */
 enum : DWORD { RF_ERROR = 1, RF_ENDOFSTREAM = 2, RF_CURRENTMEDIATYPECHANGED = 0x20 };
 namespace {
 struct ReadRequest { DWORD stream, flags; bool flush; };   /* flush: an asynchronous Flush, run in order */
@@ -327,6 +330,7 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
         HRESULT hr;
         {
             UnwindLock l(lock_);   /* reads the program's byte stream, uses its decoder */
+            tt::AppCall app;
             hr = read_locked(index, flags, actual, sflags, ts, sample, &tex);
         }
         if (hr >= 0 && tex.want && *sample) to_texture(tex, *sample);
@@ -460,6 +464,7 @@ public:
     {
         (void)reserved;
         if (!type) return E_POINTER;
+        tt::CallRefs refs;
         IMFMediaType_ *drop = nullptr;
         IMFMediaType_ *native_ref = nullptr, *cur_ref = nullptr, *expected_cur = nullptr;
         tt_mf_ifaces::ComRef<IMFTransform_> *drop_mft = nullptr;
@@ -471,22 +476,33 @@ public:
             Stream *s = stream(index);
             if (!s) return MF_E_INVALIDSTREAMNUMBER;
             GUID major, sub, nmajor, nsub;
-            if (type->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || type->GetGUID(MF_MT_SUBTYPE, &sub) < 0) return MF_E_INVALIDMEDIATYPE;
+            {
+                tt::AppCall app;
+                if (type->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || type->GetGUID(MF_MT_SUBTYPE, &sub) < 0) return MF_E_INVALIDMEDIATYPE;
+            }
             s->native->GetGUID(MF_MT_MAJOR_TYPE, &nmajor);
             s->native->GetGUID(MF_MT_SUBTYPE, &nsub);
             if (!tt_guid_eq(major, nmajor)) return MF_E_INVALIDMEDIATYPE;
             UINT bind = 0;
-            if (dxgi_ && tt_guid_eq(major, MFMediaType_Video) && type->GetUINT32(MF_SA_D3D11_BINDFLAGS, &bind) >= 0 && bind) bind_extra_ = bind;   /* on the output type too */
+            {
+                tt::AppCall app;
+                if (dxgi_ && tt_guid_eq(major, MFMediaType_Video) && type->GetUINT32(MF_SA_D3D11_BINDFLAGS, &bind) >= 0 && bind) bind_extra_ = bind;   /* on the output type too */
+            }
             IMFMediaType_ *t = nullptr;
             if (tt_guid_eq(sub, nsub)) {   /* the native type */
-                tt_mf_create_media_type(&t);
-                type->CopyAllItems(t);
+                if (tt_mf_create_media_type(&t) < 0 || !t) return E_OUTOFMEMORY;
+                refs.hold(t);
+                { tt::AppCall app; type->CopyAllItems(t); }
                 s->decode = false;
             } else {
                 TtAvOut *o = new (std::nothrow) TtAvOut;
                 if (!o) return E_OUTOFMEMORY;
-                HRESULT hr = tt_av_output_type(type, s->native, o, &t);
+                tt::UnwindUndo free_o([&] { return (void *)o; }, [](void *p) { if (!tt_unwind_ending) delete (TtAvOut *)p; });
+                HRESULT hr;
+                { tt::AppCall app; hr = tt_av_output_type(type, s->native, o, &t); }
+                free_o.back();
                 if (hr < 0) { delete o; return hr; }
+                if (t) refs.hold(t);
                 if (!s->dec && !s->raw) {   /* a decoder for this stream */
                     AVCodecParameters *cp = s->st->codecpar;
                     const AVCodec *codec = av.avcodec_find_decoder(cp->codec_id);
@@ -494,7 +510,7 @@ public:
                     if (!codec && tt_av_raw_format(cp) != AV_PIX_FMT_NONE) s->raw = true;   /* the bundled FFmpeg has no rawvideo decoder */
                     else if (!dc || av.avcodec_parameters_to_context(dc, cp) < 0 || av.avcodec_open2(dc, codec, nullptr) < 0) {
                         if (dc) av.avcodec_free_context(&dc);
-                        drop = t; delete o;
+                        delete o;
                         res = MF_E_TOPO_CODEC_NOT_FOUND;
                     } else {
                         s->dec = dc;
@@ -511,6 +527,7 @@ public:
             if (res >= 0) {
                 drop = s->current;
                 s->current = t;
+                if (t) refs.give(t);
                 expected_cur = t;
                 drop_mft = s->dec_mft;
                 s->dec_mft = nullptr;
@@ -566,7 +583,9 @@ public:
         UnwindLock l(lock_);   /* seeks in the program's byte stream */
         if (!requests_.empty() || in_flight_) return MF_E_INVALIDREQUEST;   /* reads pending (asynchronous mode) */
         int64_t t = pos_snap.hVal / 10;   /* 100 ns -> AV_TIME_BASE (us) */
-        if (av.av_seek_frame(fmt_, -1, t, AVSEEK_FLAG_BACKWARD) < 0) return E_FAIL;
+        int sr;
+        { tt::AppCall app; sr = av.av_seek_frame(fmt_, -1, t, AVSEEK_FLAG_BACKWARD); }
+        if (sr < 0) return E_FAIL;
         for (auto &s : streams_) {
             clear_packets(s);
             if (s.dec) av.avcodec_flush_buffers(s.dec);
@@ -1193,11 +1212,13 @@ static WINAPI HRESULT tt_MFCreateSourceReaderFromURL(const WCHAR *url, IMFAttrib
     char *u = tt_mf_unix_url(url);
     if (!u || !*u) { free(u); return E_INVALIDARG; }
     if (!strstr(u, "://")) {
-        struct stat st;
-        if (stat(u, &st) != 0 && (errno == ENOENT || errno == ENOTDIR)) {
-            free(u);
-            return (HRESULT)0x80070002u;   /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
-        }
+        IMFByteStream_ *bs = nullptr;
+        HRESULT hr = tt_mf_open_media_url(url, &bs);
+        if (hr < 0) { free(u); return hr; }
+        hr = create_reader(u, bs, attrs, out);
+        bs->Release();
+        free(u);
+        return hr;
     }
     HRESULT hr = create_reader(u, nullptr, attrs, out);
     free(u);
@@ -1343,7 +1364,8 @@ class GenericSourceReader final : public tt::Com<GenericSourceReader, tt_mf_ifac
     {
         {
             tt::ScopedLock sl(start_lock_);
-            while (starting_) tt::cond_wait_answering(&start_cv_, &start_lock_);   /* the other start is in the program's source */
+            while (starting_ && !tt_process_in_exit_process()) pthread_cond_wait(&start_cv_, &start_lock_);   /* Win11 sweep170: sent=0 */
+            if (starting_) return MF_E_SHUTDOWN;
             starting_ = true;
         }
         HRESULT hr;

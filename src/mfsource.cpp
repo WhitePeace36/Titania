@@ -18,8 +18,8 @@
 #include "util/file_url.h"
 #include "util/guest_probe.h"
 #include "util/locked_copy.h"
-#include "util/sent_messages.h"
 #include "util/call_refs.h"
+#include "util/unwind_undo.h"
 #include "util/stream_copy.h"
 #include <deque>
 #include <new>
@@ -35,6 +35,8 @@
 #include "util/poll_eintr.h"
 
 using namespace tt_mfattr;
+
+extern bool tt_process_in_exit_process(void);   /* process_thread.cpp */
 
 constexpr HRESULT MF_E_END_OF_STREAM = (HRESULT)0xC00D3E84, MF_E_OPERATION_CANCELLED = (HRESULT)0xC00D36ED;
 constexpr HRESULT NS_E_FILE_NOT_FOUND_ = (HRESULT)0xC00D001Au, NS_E_SERVER_NOT_FOUND_ = (HRESULT)0xC00D0035u;
@@ -627,6 +629,21 @@ static HRESULT create_file_url(DWORD access, DWORD mode, DWORD flags, const WCHA
     return tt_MFCreateFile(access, mode, flags, url, out);
 }
 HRESULT tt_mf_create_file(DWORD access, DWORD mode, const WCHAR *url, IMFByteStream_ **out) { return create_file_url(access, mode, 0, url, out); }
+/* Open a local media file with Win11 share modes (sweep176 q1440.mf.{MFCreateSourceReaderFromURL,CreateObjectFromURL.MEDIASOURCE}):
+ * share_0 -> 0x80070020; held by a writer sharing read -> 0xC00D36C4 (MF_E_UNSUPPORTED_BYTESTREAM_TYPE). */
+HRESULT tt_mf_open_media_url(const WCHAR *url, IMFByteStream_ **out)
+{
+    *out = nullptr;
+    HRESULT hr = create_file_url(1 /* READ */, 0 /* OPEN_EXISTING */, 0, url, out);
+    if (hr == (HRESULT)0x80070020u) {
+        IMFByteStream_ *probe = nullptr;
+        if (create_file_url(1, 0, 2 /* MF_FILEFLAGS_ALLOW_WRITE_SHARING */, url, &probe) >= 0 && probe) {
+            probe->Release();
+            return (HRESULT)0xC00D36C4u;   /* MF_E_UNSUPPORTED_BYTESTREAM_TYPE */
+        }
+    }
+    return hr;
+}
 
 /* ------------------------------------------------------------------ byte streams over an IStream */
 
@@ -1906,7 +1923,7 @@ public:
         AVIOContext *drop_io = nullptr;
         ComRef<IMFByteStream_> drop_bs;
         {
-            tt::ScopedLock l(lock_);
+            tt::CallLock l(&lock_);
             if (!pending_close_ || io_busy_ > 0) return;
             pending_close_ = false;
             drop_fmt = fmt_; fmt_ = nullptr;
@@ -1915,14 +1932,22 @@ public:
         }
         tt_av_close(&drop_fmt, &drop_io);
     }
+    struct IoFrame { MediaSource *self; pthread_t prev_tid; };
     void seek(LONGLONG t)
     {
         if (!fmt_ || state_ == SHUTDOWN) return;
-        pthread_t prev_tid = io_tid_;
-        io_tid_ = pthread_self();
-        io_busy_++;
-        av.av_seek_frame(fmt_, -1, t / 10, AVSEEK_FLAG_BACKWARD);
-        if (--io_busy_ > 0) io_tid_ = prev_tid;
+        IoFrame frame{ this, io_tid_ };
+        tt::UnwindUndo undo([&] {
+            io_tid_ = pthread_self();
+            io_busy_++;
+            return (void *)&frame;
+        }, [](void *p) {
+            IoFrame *f = (IoFrame *)p;
+            if (--f->self->io_busy_ > 0) f->self->io_tid_ = f->prev_tid;
+        });
+        { tt::AppCall app; av.av_seek_frame(fmt_, -1, t / 10, AVSEEK_FLAG_BACKWARD); }
+        undo.back();
+        if (--io_busy_ > 0) io_tid_ = frame.prev_tid;
         if (state_ == SHUTDOWN) return;
         for (auto *s : streams_) { s->clear_packets(); s->eos = false; }
         demux_eof_ = false; ended_ = false;
@@ -1946,7 +1971,7 @@ public:
             if (pos_snap.vt == VT_I8) { has_pos = true; start = pos_snap.hVal; }
         }
         HRESULT start_hr = S_OK;
-        std::vector<IMFStreamDescriptor_ *> sds;
+        tt::CallRefs refs;
         {
             UnwindLock l(lock_);
             if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
@@ -1961,12 +1986,16 @@ public:
             } else {
                 rewind_ = false;
                 DWORD n = 0;
-                pd->GetStreamDescriptorCount(&n);
+                { tt::AppCall app; pd->GetStreamDescriptorCount(&n); }
                 for (auto *s : streams_) s->was_active = s->active, s->active = false;
                 for (DWORD i = 0; i < n; i++) {
                     BOOL sel = FALSE; IMFStreamDescriptor_ *sd = nullptr;
-                    if (pd->GetStreamDescriptorByIndex(i, &sel, &sd) < 0) continue;
-                    DWORD id = 0; sd->GetStreamIdentifier(&id); sds.push_back(sd);
+                    HRESULT ghr;
+                    { tt::AppCall app; ghr = pd->GetStreamDescriptorByIndex(i, &sel, &sd); }
+                    if (ghr < 0 || !sd) continue;
+                    refs.hold(sd);
+                    DWORD id = 0;
+                    { tt::AppCall app; sd->GetStreamIdentifier(&id); }
                     SourceStream *s = by_id(id);
                     if (s && sel) s->active = true;
                 }
@@ -1978,17 +2007,19 @@ public:
                     }
                     if (!s->active) { s->clear(); continue; }
                     if (was == STOPPED) s->eos = false;
-                    event_unk(s->was_active ? MEUpdatedStream : MENewStream, static_cast<IMFMediaStream_ *>(s));   /* on the source's queue */
+                    { tt::AppCall app; event_unk(s->was_active ? MEUpdatedStream : MENewStream, static_cast<IMFMediaStream_ *>(s)); }   /* on the source's queue */
                 }
                 state_ = STARTED;
                 PROPVARIANT v; memset(&v, 0, sizeof v);
                 if (has_pos || was == STOPPED) { v.vt = VT_I8; v.hVal = start; }
-                event(seeked ? MESourceSeeked : MESourceStarted, S_OK, &v);
-                for (auto *s : streams_) if (s->active) s->event(seeked ? MEStreamSeeked : MEStreamStarted, S_OK, &v);
+                {
+                    tt::AppCall app;
+                    event(seeked ? MESourceSeeked : MESourceStarted, S_OK, &v);
+                    for (auto *s : streams_) if (s->active) s->event(seeked ? MEStreamSeeked : MEStreamStarted, S_OK, &v);
+                }
                 kick();
             }
         }
-        for (auto *sd : sds) sd->Release();
         drain_pending_close();
         return start_hr;
     }
@@ -2052,11 +2083,21 @@ public:
         if (!fmt_ || state_ == SHUTDOWN) { demux_eof_ = true; return; }
         AVPacket *p = av.av_packet_alloc();
         if (!p) { demux_eof_ = true; return; }
-        pthread_t prev_tid = io_tid_;
-        io_tid_ = pthread_self();
-        io_busy_++;
-        int r = av.av_read_frame(fmt_, p);
-        if (--io_busy_ > 0) io_tid_ = prev_tid;
+        struct DemuxFrame { MediaSource *self; pthread_t prev_tid; AVPacket *pkt; };
+        DemuxFrame frame{ this, io_tid_, p };
+        tt::UnwindUndo undo([&] {
+            io_tid_ = pthread_self();
+            io_busy_++;
+            return (void *)&frame;
+        }, [](void *arg) {
+            DemuxFrame *f = (DemuxFrame *)arg;
+            if (--f->self->io_busy_ > 0) f->self->io_tid_ = f->prev_tid;
+            if (f->pkt && !tt_unwind_ending) av.av_packet_free(&f->pkt);
+        });
+        int r;
+        { tt::AppCall app; r = av.av_read_frame(fmt_, p); }
+        undo.back();
+        if (--io_busy_ > 0) io_tid_ = frame.prev_tid;
         if (r < 0 || state_ == SHUTDOWN) { av.av_packet_free(&p); demux_eof_ = true; return; }   /* OOM/shutdown ends it too */
         for (auto *s : streams_)
             if (s->av_index == p->stream_index && s->active && !s->eos) { s->push_packet(p); return; }
@@ -2458,7 +2499,7 @@ public:
     IMFAsyncResult_ *wait()
     {
         tt::ScopedLock l(m_);
-        while (!done_) tt::cond_wait_answering(&c_, &m_);   /* the program's handler works on another thread */
+        while (!done_ && !tt_process_in_exit_process()) pthread_cond_wait(&c_, &m_);   /* Win11 sweep170: sent=0 */
         IMFAsyncResult_ *r = res_;
         res_ = nullptr;
         return r;
@@ -2970,18 +3011,27 @@ HRESULT resolve_url(const WCHAR *url, DWORD flags, tt::IUnknown *props, DWORD *t
         hr = create_file_url((flags & 0x20000 /* MF_RESOLUTION_WRITE */) ? 3 : 1, 0, 2 /* MF_FILEFLAGS_ALLOW_WRITE_SHARING */, url, &bs);
         if (hr >= 0) { *type = OBJ_BYTESTREAM; *out = bs; }
     } else {
-        if (!network && !(flags & RES_DISABLE_LOCAL_PLUGINS) && has_local_bsh_for_url(url)) {
+        if (!network) {
             IMFByteStream_ *bs = nullptr;
-            if (tt_mf_create_file(1, 0, url, &bs) >= 0 && bs) {
-                hr = try_local_bytestream_handlers(bs, url, flags, props, type, out);
+            hr = tt_mf_open_media_url(url, &bs);
+            if (hr >= 0 && bs) {
+                bool handled = false;
+                if (!(flags & RES_DISABLE_LOCAL_PLUGINS) && has_local_bsh_for_url(url)) {
+                    HRESULT lhr = try_local_bytestream_handlers(bs, url, flags, props, type, out);
+                    if (lhr >= 0) { hr = lhr; handled = true; }
+                }
+                if (!handled) {
+                    IMFMediaSource_ *src = nullptr;
+                    hr = create_source(nullptr, bs, &src);
+                    if (hr >= 0) { *type = OBJ_MEDIASOURCE; *out = src; }
+                }
                 bs->Release();
-                if (hr >= 0) { free(u); return hr; }
             }
+        } else {
+            IMFMediaSource_ *src = nullptr;
+            hr = create_source(u, nullptr, &src);
+            if (hr >= 0) { *type = OBJ_MEDIASOURCE; *out = src; }
         }
-        IMFMediaSource_ *src = nullptr;
-        if (!network && access(u, F_OK) < 0) hr = (HRESULT)0x80070002;
-        else hr = create_source(u, nullptr, &src);
-        if (hr >= 0) { *type = OBJ_MEDIASOURCE; *out = src; }
     }
     free(u);
     return hr;

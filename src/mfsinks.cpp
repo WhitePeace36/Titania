@@ -17,7 +17,6 @@
 #include "util/clock_sync.h"
 #include "util/endian.h"
 #include "util/guest_probe.h"
-#include "util/sent_messages.h"
 #include "mf_ffmpeg.h"
 #include "mf_dxva_ifaces.h"
 #include "wasapi_com.h"
@@ -31,6 +30,7 @@
 using namespace tt_mfattr;
 
 extern long tt_com_apartment(void); /* src/misc.cpp */
+extern bool tt_process_in_exit_process(void);   /* process_thread.cpp: a wait for another thread in DLL_PROCESS_DETACH is endless */
 
 constexpr HRESULT MF_E_NO_AUDIO_PLAYBACK_DEVICE = (HRESULT)0xC00D4E84, MF_E_STATE_TRANSITION_PENDING = (HRESULT)0xC00D36DC, E_ABORT_ = (HRESULT)0x80004004;
 enum : DWORD { MEDIASINK_FIXED_STREAMS = 1, MEDIASINK_RATELESS = 4, MEDIASINK_CAN_PREROLL = 16, MEStreamSinkScrubSampleComplete_ = 308 };
@@ -169,12 +169,14 @@ using WAVEFORMATEX_ = tt_wasapi::WAVEFORMATEX;
 using WAVEFORMATEXTENSIBLE_ = tt_wasapi::WAVEFORMATEXTENSIBLE;
 using IAudioClient_ = tt_wasapi::IAudioClient;
 using IAudioRenderClient_ = tt_wasapi::IAudioRenderClient;
+using IAudioClock_ = tt_wasapi::IAudioClock;
 using IMMDevice_ = tt_wasapi::IMMDevice;
 using IMMDeviceEnumerator_ = tt_wasapi::IMMDeviceEnumerator;
 constexpr const GUID &CLSID_MMDeviceEnumerator_mf = tt_wasapi::CLSID_MMDeviceEnumerator;
 constexpr const GUID &IID_IMMDeviceEnumerator_mf = tt_wasapi::IID_IMMDeviceEnumerator;
 constexpr const GUID &IID_IAudioClient_mf = tt_wasapi::IID_IAudioClient;
 constexpr const GUID &IID_IAudioRenderClient_mf = tt_wasapi::IID_IAudioRenderClient;
+constexpr const GUID &IID_IAudioClock_mf = tt_wasapi::IID_IAudioClock;
 
 /* ================================================================== the sink framework */
 
@@ -799,7 +801,8 @@ public:
                 if (pthread_equal(pthread_self(), tid)) { self = true; break; }
             }
             if (!self) {
-                while (!render_tids_.empty() || thread_running_) tt::cond_wait_answering(&cond_, &lock_);   /* the grabber's callback is the program's */
+                while ((!render_tids_.empty() || thread_running_) && !tt_process_in_exit_process())
+                    pthread_cond_wait(&cond_, &lock_);   /* Win11 sweep170: sent=0; do not hang in DLL_PROCESS_DETACH */
             }
         }
         if (t && k) t.get()->CancelTimer(k.get());
@@ -1764,6 +1767,12 @@ public:
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;   /* serializes WASAPI, playback state, and volume */
     IAudioClient_ *client_ = nullptr;
     IAudioRenderClient_ *render_ = nullptr;
+    IAudioClock_ *aud_clk_ = nullptr;
+    UINT64 aud_freq_ = 0;
+    UINT64 aud_written_ = 0;    /* frames written to the current WASAPI stream since Reset */
+    LONGLONG aud_origin_ = 0;   /* presentation time corresponding to WASAPI stream frame 0 */
+    LONGLONG last_clock_ = 0;   /* monotonic floor within the current run */
+    bool aud_idle_ = false;     /* played caught up to written across a timestamp gap */
     tt::AudioKeep keep_;
     bool lost_ = false;   /* the device went away: the next render() renews the stream */
     UINT32 bufsize_ = 0, rate_ = 48000, channels_ = 2;
@@ -1787,13 +1796,66 @@ public:
         tt_clock_sample s = tt_clock_sample_now();
         return (LONGLONG)(s.qpc - s.bias_100ns);
     }
-    LONGLONG compute_time_locked(LONGLONG mono) const
+    static LONGLONG ticks_to_100ns(UINT64 v, UINT64 freq)
+    {
+        return (LONGLONG)((v / freq) * 10000000ULL + (v % freq) * 10000000ULL / freq);
+    }
+    void bind_aud_clock_locked(IAudioClock_ **old_out)
+    {
+        *old_out = aud_clk_;
+        aud_clk_ = nullptr;
+        aud_freq_ = 0;
+        if (!client_) return;
+        IAudioClock_ *c = nullptr;
+        UINT64 f = 0;
+        if (client_->GetService(IID_IAudioClock_mf, (void **)&c) >= 0 && c) {
+            if (c->GetFrequency(&f) >= 0 && f) { aud_clk_ = c; aud_freq_ = f; }
+            else c->Release();
+        }
+    }
+    LONGLONG compute_time_locked(LONGLONG mono)
     {
         if (ts_state_ == MFCLOCK_STATE_STOPPED || ts_state_ == MFCLOCK_STATE_INVALID) return 0;
         if (ts_state_ == MFCLOCK_STATE_PAUSED) return ts_paused_;
         if (clock_rate_ == 0.0f) return ts_start_off_;
-        LONGLONG t = ts_start_off_ + (LONGLONG)((double)(mono - ts_start_mono_) * clock_rate_);
-        if (!eos_seen_ && clock_rate_ == 1.0f && t > rendered_end_) t = rendered_end_;
+        LONGLONG t;
+        if (clock_rate_ == 1.0f && !eos_seen_ && playing_ && aud_clk_ && aud_freq_ && !lost_ && aud_written_ > 0) {
+            UINT64 pos = 0;
+            HRESULT hr = aud_clk_->GetPosition(&pos, nullptr);
+            if (hr == tt::AUDIO_DEVICE_LOST) {
+                lost_ = true;
+                ts_start_off_ = last_clock_;
+                ts_start_mono_ = mono;
+                t = last_clock_;
+            } else if (hr >= 0) {
+                LONGLONG played = ticks_to_100ns(pos, aud_freq_);
+                LONGLONG written = ticks_to_100ns(aud_written_, rate_);
+                if (played < written || rendered_end_ <= end_) {
+                    aud_idle_ = false;
+                    t = aud_origin_ + played;
+                    if (t > rendered_end_) t = rendered_end_;
+                    ts_start_off_ = std::max(t, last_clock_);
+                    ts_start_mono_ = mono;
+                } else {
+                    /* All written audio played and a future sample lies beyond end_: bridge gap on system clock */
+                    if (!aud_idle_) {
+                        aud_idle_ = true;
+                        ts_start_off_ = std::max(aud_origin_ + written, last_clock_);
+                        ts_start_mono_ = mono;
+                    }
+                    t = ts_start_off_ + (mono - ts_start_mono_);
+                    if (t > rendered_end_) t = rendered_end_;
+                }
+            } else {
+                t = ts_start_off_ + (mono - ts_start_mono_);
+                if (t > rendered_end_) t = rendered_end_;
+            }
+        } else {
+            t = ts_start_off_ + (LONGLONG)((double)(mono - ts_start_mono_) * clock_rate_);
+            if (!eos_seen_ && clock_rate_ == 1.0f && t > rendered_end_) t = rendered_end_;
+        }
+        if (clock_rate_ > 0.0f && t < last_clock_) t = last_clock_;
+        if (clock_rate_ >= 0.0f) last_clock_ = t;
         return t;
     }
     /* a clock that stands at its limit goes on from there when the limit moves or goes */
@@ -1817,11 +1879,14 @@ public:
     {
         IAudioClient_ *cl = nullptr;
         IAudioRenderClient_ *rc = nullptr;
+        IAudioClock_ *ac = nullptr;
         {
             tt::ScopedLock l(lock_);
             cl = client_; client_ = nullptr;
             rc = render_; render_ = nullptr;
+            ac = aud_clk_; aud_clk_ = nullptr;
         }
+        if (ac) ac->Release();
         if (cl) { cl->Stop(); cl->Release(); }
         if (rc) rc->Release();
         cached_type_.reset();
@@ -1875,6 +1940,9 @@ public:
         if (hr >= 0) hr = client_->GetBufferSize(&bufsize_);
         if (hr >= 0) hr = client_->GetService(IID_IAudioRenderClient_mf, (void **)&render_);
         if (hr < 0) { tt_log("mf: the audio renderer cannot open its WASAPI stream (0x%08x)\n", (unsigned)hr); return MF_E_NO_AUDIO_PLAYBACK_DEVICE; }
+        IAudioClock_ *drop_clk = nullptr;
+        bind_aud_clock_locked(&drop_clk);
+        if (drop_clk) drop_clk->Release();
         return S_OK;
     }
     bool supports(IMFMediaType_ *t) override
@@ -1943,12 +2011,13 @@ public:
         lost_ = client_->GetCurrentPadding(&pad) == tt::AUDIO_DEVICE_LOST;
         if (lost_) pad = left_locked(now);   /* what it had would play until then: the next sample comes in time */
         LONGLONG lead = (LONGLONG)pad * 10000000 / rate_;   /* what is queued plays before this sample */
+        LONGLONG queued = playing_ && !lost_ && end_ > now ? std::max(lead, end_ - now) : lead;
         if (t + d < now - 2000000) return DROP;              /* 200 ms late (after a seek) */
         UINT frames = len / (in_bits_ / 8 * channels_);
         /* a sample bigger than the whole buffer is written in pieces (render): it waits only for an empty buffer */
-        if (t > now + lead + 200000 || (frames > bufsize_ ? pad > 0 : pad + frames > bufsize_)) { *wait = 5; return WAIT; }
+        if (t > now + queued + 200000 || (frames > bufsize_ ? pad > 0 : pad + frames > bufsize_)) { *wait = 5; return WAIT; }
         render_gen_ = gen_;
-        silence_ = t > end_ + 10000 && t > now + lead ? t - now - lead : 0;
+        silence_ = t > end_ + 10000 && t > now + queued ? t - now - queued : 0;
         return RENDER;
     }
     /* frames written and not yet due at that time */
@@ -1964,19 +2033,35 @@ public:
     {
         IAudioClient_ *c = nullptr;
         void *r = nullptr;
+        IAudioClock_ *old_clk = nullptr;
         bool lost;
         {
             tt::ScopedLock l(lock_);
             lost = lost_;
             if (shut_down_ || !client_ || !(lost || keep_.active())) return;
-            if (!keep_.renew(lost, playing_, left_locked(compute_time_locked(mono_100ns())), bufsize_, &c, &r, !keep_.spec.dev)) return;
+            LONGLONG mono = mono_100ns();
+            LONGLONG cur = compute_time_locked(mono);
+            if (!keep_.renew(lost, playing_, left_locked(cur), bufsize_, &c, &r, !keep_.spec.dev)) return;
             lost_ = false;
             std::swap(c, client_);
             void *old = render_;
             render_ = (IAudioRenderClient_ *)r;
             r = old;
             client_->GetBufferSize(&bufsize_);
+            bind_aud_clock_locked(&old_clk);
+            aud_idle_ = false;
+            if (aud_clk_) {
+                UINT32 pad = 0;
+                client_->GetCurrentPadding(&pad);
+                aud_written_ = pad;
+                aud_origin_ = cur;
+            } else {
+                aud_written_ = 0;
+                ts_start_off_ = cur;
+                ts_start_mono_ = mono;
+            }
         }
+        if (old_clk) old_clk->Release();
         keep_.drop(c, r, 0);
         if (!lost) return;
         tt_log("mf: the audio device went away%s\n", keep_.spec.dev ? "" : "; opening it again");
@@ -2010,7 +2095,7 @@ public:
                 BYTE *dst = nullptr;
                 UINT quiet = std::min((UINT)(silence_ * rate_ / 10000000), bufsize_ > pad ? bufsize_ - pad : 0u);
                 silence_ = 0;
-                if (quiet && render_->GetBuffer(quiet, &dst) >= 0) { render_->ReleaseBuffer(quiet, 2 /* AUDCLNT_BUFFERFLAGS_SILENT */); pad += quiet; }
+                if (quiet && render_->GetBuffer(quiet, &dst) >= 0) { render_->ReleaseBuffer(quiet, 2 /* AUDCLNT_BUFFERFLAGS_SILENT */); pad += quiet; aud_written_ += quiet; }
                 UINT n = std::min(frames - done, bufsize_ > pad ? bufsize_ - pad : 0u);
                 if (n && render_->GetBuffer(n, &dst) < 0) break;
                 if (n) {
@@ -2024,9 +2109,12 @@ public:
                             o[(size_t)i * channels_ + c] = v * g * chan_[c];
                         }
                     render_->ReleaseBuffer(n, 0);
+                    aud_written_ += n;
                     if (!playing_) { client_->Start(); playing_ = true; }
                     done += n;
                     end_ = t + (LONGLONG)done * 10000000 / rate_;
+                    aud_origin_ = end_ - ticks_to_100ns(aud_written_, rate_);
+                    aud_idle_ = false;
                     extend_locked(end_);
                 }
                 if (done >= frames) break;
@@ -2046,7 +2134,10 @@ public:
     void on_eos_marker() override
     {
         tt::ScopedLock l(lock_);
-        rebase_at_limit_locked();
+        LONGLONG mono = mono_100ns();
+        ts_start_off_ = compute_time_locked(mono);
+        ts_start_mono_ = mono;
+        aud_idle_ = false;
         eos_seen_ = true;
     }
     DWORD audio_clock_state() override
@@ -2069,8 +2160,9 @@ public:
     void clock_start(LONGLONG, LONGLONG offset) override
     {
         tt::ScopedLock l(lock_);
+        const bool is_resume = (offset == (LONGLONG)0x7fffffffffffffffLL);
         if (!shut_down_ && client_) {
-            if (offset != (LONGLONG)0x7fffffffffffffffLL) {
+            if (!is_resume) {
                 if (playing_) { client_->Stop(); playing_ = false; }
                 client_->Reset();
             } else if (!playing_) {
@@ -2079,10 +2171,18 @@ public:
         }
         LONGLONG mono = mono_100ns();
         ts_start_mono_ = mono;
-        ts_start_off_ = (offset == (LONGLONG)0x7fffffffffffffffLL) ? ts_paused_ : offset;
+        ts_start_off_ = is_resume ? ts_paused_ : offset;
         ts_state_ = MFCLOCK_STATE_RUNNING;
         eos_seen_ = false;
-        end_ = rendered_end_ = ts_start_off_;
+        aud_idle_ = false;
+        last_clock_ = ts_start_off_;
+        if (is_resume) {
+            rendered_end_ = std::max(rendered_end_, ts_start_off_);
+        } else {
+            aud_written_ = 0;
+            aud_origin_ = ts_start_off_;
+            end_ = rendered_end_ = ts_start_off_;
+        }
         gen_++;
         pthread_cond_broadcast(&cond_);
     }
@@ -2098,6 +2198,10 @@ public:
         ts_paused_ = 0;
         ts_start_off_ = 0;
         eos_seen_ = false;
+        aud_written_ = 0;
+        aud_origin_ = 0;
+        last_clock_ = 0;
+        aud_idle_ = false;
         end_ = 0;
         rendered_end_ = 0;
         gen_++;
@@ -2116,6 +2220,8 @@ public:
         tt::ScopedLock l(lock_);
         ts_start_mono_ = mono_100ns();
         ts_start_off_ = ts_paused_;
+        last_clock_ = ts_start_off_;
+        aud_idle_ = false;
         rendered_end_ = std::max(rendered_end_, ts_start_off_);   /* another rate runs past the audio */
         ts_state_ = MFCLOCK_STATE_RUNNING;
         pthread_cond_broadcast(&cond_);
@@ -2130,8 +2236,15 @@ public:
         if (ts_state_ == MFCLOCK_STATE_RUNNING) {
             ts_start_off_ = compute_time_locked(mono);
             ts_start_mono_ = mono;
+            last_clock_ = ts_start_off_;
             rendered_end_ = std::max(rendered_end_, ts_start_off_);   /* another rate runs past the audio */
         }
+        if (r != 1.0f && clock_rate_ == 1.0f && !shut_down_ && client_) {
+            if (playing_) { client_->Stop(); playing_ = false; }
+            client_->Reset();
+            aud_written_ = 0;
+        }
+        aud_idle_ = false;
         clock_rate_ = r;
     }
     bool time_source() override { return true; }
@@ -3297,10 +3410,11 @@ public:
     {
         {
             tt::ScopedLock l(lock_);
-            while (io_busy_) {
+            while (io_busy_ && !tt_process_in_exit_process()) {
                 if (pthread_equal(pthread_self(), io_tid_)) return MF_E_INVALIDREQUEST;
-                tt::cond_wait_answering(&io_cond_, &lock_);
+                pthread_cond_wait(&io_cond_, &lock_);
             }
+            if (io_busy_) return MF_E_SHUTDOWN;
             if (shutdown_) return MF_E_STREAMSINK_REMOVED;
             if (finalized_ || state_ == STOPPED) return MF_E_INVALIDREQUEST;
             if (!s->current_) return MF_E_INVALIDMEDIATYPE;
@@ -3577,13 +3691,15 @@ public:
                     /* Reentrant Shutdown from inside IMFByteStream callback: defer muxer/bs teardown until FFmpeg unwinds */
                     close_pending_ = true;
                 } else {
-                    while (io_busy_) tt::cond_wait_answering(&io_cond_, &lock_);
-                    detach_muxer_locked(
+                    while (io_busy_ && !tt_process_in_exit_process()) pthread_cond_wait(&io_cond_, &lock_);
+                    if (!io_busy_) {
+                        detach_muxer_locked(
 #ifdef TT_HAVE_FFMPEG
-                        &fmt, &io
+                            &fmt, &io
 #endif
-                    );
-                    bs.swap(bs_);
+                        );
+                        bs.swap(bs_);
+                    }
                 }
             } else {
                 detach_muxer_locked(
@@ -3611,10 +3727,11 @@ public:
         if (!cb) return E_POINTER;
         {
             tt::ScopedLock l(lock_);
-            while (io_busy_) {
+            while (io_busy_ && !tt_process_in_exit_process()) {
                 if (pthread_equal(pthread_self(), io_tid_)) return MF_E_INVALIDREQUEST;
-                tt::cond_wait_answering(&io_cond_, &lock_);
+                pthread_cond_wait(&io_cond_, &lock_);
             }
+            if (io_busy_) return MF_E_SHUTDOWN;
             if (shutdown_) return MF_E_SHUTDOWN;
             if (finalized_) return MF_E_INVALIDREQUEST;
             finalized_ = true;
