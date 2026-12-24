@@ -4601,10 +4601,14 @@ run "test_start_steam_1440 (the import scan resolves a manifest once and again a
     rm -rf "$P"
     [ $ok = 1 ] && echo "TEST_START_STEAM_1440 OK"
 '
+run "test_win_ids_1440 out (WT-1: process and thread ids are multiples of 4, the same from every function, Linux' id is id / 4 - 1)" "TEST_WIN_IDS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania test_win_ids_1440.exe out
+run "test_win_ids_1440 in (WW7B-5: id + 1 to id + 3 name the same process and thread, 1 to 3 none, 5 is System)" "TEST_WIN_IDS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania test_win_ids_1440.exe in
+run "test_win_ids_1440 across (the ids of a child: pipe, window, job, parent, debugger)" "TEST_WIN_IDS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania test_win_ids_1440.exe across
+run "test_win_ids_1440 list (WW7B-6: the list of processes is Idle, System, then the oldest first, in all three functions)" "TEST_WIN_IDS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania test_win_ids_1440.exe list
 # (process_start_1440.sh: each group in a prefix of its own)
 run "test_process_start_1440 steps (PERF-8: the first thread's heap does not grow 4 KB at a time: less than 200 mprotect calls in a start)" "PROCESS START 1440 OK" skip="^SKIP: " sh ../../tests/process_start_1440.sh ../titania steps
 run "test_process_start_1440 late (TIME-1: a program, a DLL, an ini file and a mapping dated after January 2038, i386)" "PROCESS START 1440 OK" sh ../../tests/process_start_1440.sh ../titania late
-run "test_process_start_1440 syspid (PID-1: a program that is given process id 4 is not System: another id, its exit code goes through)" "PROCESS START 1440 OK" skip="^SKIP: " sh ../../tests/process_start_1440.sh ../titania syspid
+run "test_process_start_1440 syspid (PID-1: a program that is Linux process 4 is not System: another id, its exit code goes through)" "PROCESS START 1440 OK" skip="^SKIP: " sh ../../tests/process_start_1440.sh ../titania syspid
 run "test_process_start_1440 half (DUP-15: half a surrogate pair in file names, environment names and values comes back from every function)" "PROCESS START 1440 OK" sh ../../tests/process_start_1440.sh ../titania half
 run "test_process_start_1440 stack (SGW-3: pthread_create and isatty on a stack in the program's .bss, 64 positions)" "PROCESS START 1440 OK" sh ../../tests/process_start_1440.sh ../titania stack
 run "test_process_start_1440 calls (SGW-1, SGW-2: sigaction(SIGABRT) and the number of processors without /sys and /proc/stat, from every position of a stack)" "PROCESS START 1440 OK" skip="^SKIP: " sh ../../tests/process_start_1440.sh ../titania calls
