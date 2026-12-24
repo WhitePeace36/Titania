@@ -1051,8 +1051,14 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
         K32(gpa, gpa_t, "GetProcessAffinityMask");
         if (gpa && gpa(hp, &pa, &sa)) s->proc.AffinityMask = pa;
     }
+    extern LONG tt_process_base_priority_by_pid(DWORD pid, DWORD *out_class);
+    extern LONG tt_proc_page_base_priority(const tt_proc_page *p, DWORD *out_class);
+    extern LONG tt_thread_get_nt_priority(tt_thread *t);
     s->proc.BasePriority = 8;
     s->proc.PriorityClass = 0x20; /* NORMAL_PRIORITY_CLASS */
+    if (is_self) {
+        s->proc.BasePriority = tt_proc_page_base_priority(tt_proc_page_self(), &s->proc.PriorityClass);
+    }
     s->proc.ProcessId = tt_win_id(pid);
     s->proc.ParentProcessId = is_self ? tt_win_id(tt_parent_pid()) : 0;
     if (!is_self) {
@@ -1061,6 +1067,8 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
             tt_spawn_sync_obj(pr.get());
             s->proc.ParentProcessId = tt_win_id(pr->u.process.ppid);
             if (__atomic_load_n(&pr->u.process.exited, __ATOMIC_ACQUIRE)) s->proc.ExitStatus = pr->u.process.status;
+            else if (tt_proc_page *pg = tt_proc_page_of(pr.get(), (int)pid))
+                s->proc.BasePriority = tt_proc_page_base_priority(pg, &s->proc.PriorityClass);
         }
     }
     {
@@ -1130,7 +1138,7 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
     if (flags & PSS_CAPTURE_THREADS_) {
         uint64_t tt0 = tt_monotonic_100ns(), tc0 = pss_tsc();
         if (is_self) {
-            struct th_snap { DWORD tid; void *teb, *start; ULONG_PTR aff; int prio; WORD susp; };
+            struct th_snap { DWORD tid; void *teb, *start; ULONG_PTR aff; int prio, base_prio; WORD susp; };
             std::vector<th_snap> list;
             {
                 tt::ScopedRdLock rlk(tt_threads_lock);
@@ -1139,7 +1147,7 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
                     int sc = __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE);
                     WORD total_susp = (WORD)((t->suspended ? 1 : 0) + (sc > 0 ? sc : 0));
                     void *sa = __atomic_load_n(&t->win32_start, __ATOMIC_ACQUIRE);
-                    list.push_back({ tt_thread_id(t), t->teb, sa ? sa : (void *)t->start, t->affinity ? t->affinity : s->proc.AffinityMask, t->priority, total_susp });
+                    list.push_back({ tt_thread_id(t), t->teb, sa ? sa : (void *)t->start, t->affinity ? t->affinity : s->proc.AffinityMask, t->priority, (int)tt_thread_get_nt_priority(t), total_susp });
                 }
             }
             std::reverse(list.begin(), list.end());   /* tt_threads is LIFO: creation order, as PssWalkSnapshot's */
@@ -1157,7 +1165,7 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
                 e.ThreadId = tt_win_id(ti.tid);
                 e.AffinityMask = ti.aff;
                 e.Priority = ti.prio;
-                e.BasePriority = 8;
+                e.BasePriority = ti.base_prio;
                 e.Win32StartAddress = ti.start;
                 e.CaptureTime = now;
                 e.SuspendCount = ti.susp;
@@ -1195,7 +1203,7 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
                     e.ProcessId = tt_win_id(pid);
                     e.ThreadId = tt_win_id(tid);
                     e.AffinityMask = s->proc.AffinityMask;
-                    e.BasePriority = 8;
+                    e.BasePriority = (int)s->proc.BasePriority;
                     e.CaptureTime = now;
                     s->threads.push_back(e);
                 }
@@ -1271,8 +1279,13 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
                         e.TypeSpecificInformation.Process.ExitStatus = o->u.process.exited ? o->u.process.status : 259;
                         e.TypeSpecificInformation.Process.ProcessId = tt_win_id(o->u.process.pid);
                         e.TypeSpecificInformation.Process.ParentProcessId = tt_win_id(o->u.process.ppid);
-                        e.TypeSpecificInformation.Process.BasePriority = 8;
-                        tt_obj_unlock(o.get());
+                        {
+                            bool ex = o->u.process.exited != 0;
+                            pid_t opid = o->u.process.pid;
+                            tt_obj_unlock(o.get());
+                            tt_proc_page *pg = !ex && opid > 0 ? tt_proc_page_of(o.get(), (int)opid) : nullptr;
+                            e.TypeSpecificInformation.Process.BasePriority = pg ? tt_proc_page_base_priority(pg, nullptr) : 8;
+                        }
                         break;
                     case TT_OBJ_THREAD:
                         e.Flags |= 0x08;
@@ -1284,7 +1297,7 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
                             e.TypeSpecificInformation.Thread.ThreadId = tt_win_id(tt_thread_id(lt));
                             e.TypeSpecificInformation.Thread.AffinityMask = lt->affinity ? lt->affinity : s->proc.AffinityMask;
                             e.TypeSpecificInformation.Thread.Priority = lt->priority;
-                            e.TypeSpecificInformation.Thread.BasePriority = 8;
+                            e.TypeSpecificInformation.Thread.BasePriority = (int)tt_thread_get_nt_priority(lt);
                             void *sa = __atomic_load_n(&lt->win32_start, __ATOMIC_ACQUIRE);
                             e.TypeSpecificInformation.Thread.Win32StartAddress = sa ? sa : (void *)lt->start;
                         } else {
@@ -1294,7 +1307,9 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
                             e.TypeSpecificInformation.Thread.TebBaseAddress = ended ? nullptr : tt_rthread_teb(o.get());
                             e.TypeSpecificInformation.Thread.ProcessId = o->u.thread.proc ? tt_win_id(o->u.thread.proc->u.process.pid) : 0;
                             e.TypeSpecificInformation.Thread.ThreadId = tt_win_id(tt_rthread_tid(o.get()));
-                            e.TypeSpecificInformation.Thread.BasePriority = 8;
+                            tt_object *rp = o->u.thread.proc;
+                            tt_proc_page *pg = !ended && rp && rp->u.process.pid > 0 ? tt_proc_page_of(rp, (int)rp->u.process.pid) : nullptr;
+                            e.TypeSpecificInformation.Thread.BasePriority = pg ? (int)tt_proc_page_base_priority(pg, nullptr) : 8;
                         }
                         break;
                     case TT_OBJ_MUTEX: {
@@ -1802,15 +1817,26 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
             }
         }
     }
+    extern LONG tt_process_base_priority_by_pid(DWORD pid, DWORD *out_class);
+    extern LONG tt_thread_get_nt_priority(tt_thread *t);
     std::vector<tt_procinfo> others;
-    if (flags & (0x2 | 0x4)) others = tt_visible_processes();   /* the one set every enumeration reports */
+    std::vector<LONG> proc_bp;
+    if (flags & (0x2 | 0x4)) {
+        others = tt_visible_processes();   /* the one set every enumeration reports */
+        proc_bp.resize(others.size(), 8);
+        for (size_t i = 0; i < others.size(); i++) {
+            const tt_procinfo &o = others[i];
+            proc_bp[i] = (o.kernel && !o.pid) ? 0 : (o.kernel || o.host) ? 8 : tt_process_base_priority_by_pid(o.pid, nullptr);
+        }
+    }
     if (flags & 0x2) {   /* TH32CS_SNAPPROCESS: in tt_visible_processes' order ([System Process], System, then the oldest first) */
         s->procs = (PROCESSENTRY32W_ *)calloc(others.size() + 1, sizeof *s->procs);
         DWORD self_pid = tt_self_pid();
-        for (const tt_procinfo &o : others) {
+        for (size_t i = 0; i < others.size(); i++) {
+            const tt_procinfo &o = others[i];
             if (!s->procs) break;
             PROCESSENTRY32W_ &q = s->procs[s->nprocs++];
-            q.dwSize = sizeof q; q.th32ProcessID = tt_win_id(o.pid); q.th32ParentProcessID = tt_win_id(o.ppid); q.pcPriClassBase = o.kernel && !o.pid ? 0 : 8;
+            q.dwSize = sizeof q; q.th32ProcessID = tt_win_id(o.pid); q.th32ParentProcessID = tt_win_id(o.ppid); q.pcPriClassBase = proc_bp[i];
             if (o.pid == self_pid) {
                 q.th32ParentProcessID = tt_win_id(tt_parent_pid());
                 if (tt_main_module && tt_main_module->win_path) copy_wstr(q.szExeFile, base_name(tt_main_module->win_path), 260);
@@ -1860,11 +1886,13 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
         }
     }
     if (flags & 0x4) {   /* TH32CS_SNAPTHREAD: the threads of every process (bug: only this one's), whatever pid says */
-        std::vector<std::pair<DWORD, DWORD>> theirs;   /* tid, pid */
-        for (const tt_procinfo &o : others) {
+        struct rth_ent { DWORD tid, pid; LONG bp; };
+        std::vector<rth_ent> theirs;
+        for (size_t i = 0; i < others.size(); i++) {
+            const tt_procinfo &o = others[i];
             if (o.pid == tt_self_pid()) continue;
             DWORD handles;
-            for (DWORD tid : tt_process_threads(o, &handles)) theirs.push_back({ tid, o.pid });
+            for (DWORD tid : tt_process_threads(o, &handles)) theirs.push_back({ tid, o.pid, proc_bp[i] });
         }
         {
             tt::ScopedRdLock rlk(tt_threads_lock);
@@ -1879,13 +1907,13 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
             for (tt_thread *t = tt_threads; t; t = t->next) {
                 if (t->finished) continue;
                 THREADENTRY32_ &e = s->threads[s->nthreads++];
-                e.dwSize = sizeof e; e.th32ThreadID = tt_win_id(tt_thread_id(t)); e.th32OwnerProcessID = tt_win_id(tt_self_pid()); e.tpBasePri = 8;
+                e.dwSize = sizeof e; e.th32ThreadID = tt_win_id(tt_thread_id(t)); e.th32OwnerProcessID = tt_win_id(tt_self_pid()); e.tpBasePri = tt_thread_get_nt_priority(t);
             }
         }
         std::reverse(s->threads, s->threads + s->nthreads);   /* tt_threads is LIFO; expose in creation order (main thread first) */
         for (auto &x : theirs) {
             THREADENTRY32_ &e = s->threads[s->nthreads++];
-            e.dwSize = sizeof e; e.th32ThreadID = tt_win_id(x.first); e.th32OwnerProcessID = tt_win_id(x.second); e.tpBasePri = x.second ? 8 : 0;   /* (Idle's: 0) */
+            e.dwSize = sizeof e; e.th32ThreadID = tt_win_id(x.tid); e.th32OwnerProcessID = tt_win_id(x.pid); e.tpBasePri = x.bp;   /* (Idle's: 0) */
         }
     }
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);

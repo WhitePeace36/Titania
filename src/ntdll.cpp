@@ -3365,8 +3365,8 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
         static_assert(offsetof(SYS_PROC_INFO_, UniqueProcessId) == (TT_64 ? 0x50 : 0x44), "UniqueProcessId offset");
         static_assert(offsetof(SYS_PROC_INFO_, HandleCount) == (TT_64 ? 0x60 : 0x4C), "HandleCount offset");
 
-        struct thr_rec { DWORD tid; void *start, *win32_start, *teb, *stack_base, *stack_limit; uint64_t create_time; };
-        struct proc_rec { DWORD pid, ppid, handles, session; uint64_t create_time; std::u16string name; std::vector<thr_rec> threads; bool kernel = false; };
+        struct thr_rec { DWORD tid; void *start, *win32_start, *teb, *stack_base, *stack_limit; uint64_t create_time; LONG base_prio = 8; };
+        struct proc_rec { DWORD pid, ppid, handles, session; uint64_t create_time; std::u16string name; std::vector<thr_rec> threads; bool kernel = false; LONG base_prio = 8; };
         auto base_u16 = [](const std::u16string &path) -> std::u16string {
             size_t s = path.find_last_of(u"\\/");
             return s == std::u16string::npos ? path : path.substr(s + 1);
@@ -3384,9 +3384,12 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
         DWORD self_tid = tt_thread_has_teb() ? (DWORD)tt_current()->tid : 0;
         std::vector<proc_rec> procs;
         std::vector<tt_procinfo> visible = tt_visible_processes();   /* Idle, System, this process, the others */
+        extern LONG tt_process_get_base_priority(void);
+        extern LONG tt_process_base_priority_by_pid(DWORD pid, DWORD *out_class);
+        extern LONG tt_thread_get_nt_priority(tt_thread *t);
         proc_rec self_p;
         {
-            self_p = { self_pid, self_ppid, (DWORD)tt_handle_enum(NULL, 0, false), tt_session_id(), now_ft, u"", {} };
+            self_p = { self_pid, self_ppid, (DWORD)tt_handle_enum(NULL, 0, false), tt_session_id(), now_ft, u"", {}, false, tt_process_get_base_priority() };
             if (tt_main_module && tt_main_module->win_path)
                 self_p.name = shown((const char16_t *)tt_main_module->win_path);
             else if (tt_argv && tt_argv[0])
@@ -3410,7 +3413,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
                         if (!sl) sl = *(void **)(t->teb + TEB_StackLimit);
                     }
                     void *teb_rep = (TT_64 || !t->teb) ? (void *)t->teb : (void *)(t->teb - 0x2000u);   /* WoW64 reports TEB64 */
-                    self_p.threads.push_back({ (DWORD)t->tid, fallback_start, w32, teb_rep, sb, sl, ct });
+                    self_p.threads.push_back({ (DWORD)t->tid, fallback_start, w32, teb_rep, sb, sl, ct, tt_thread_get_nt_priority(t) });
                 }
             }
             /* tt_threads is LIFO: creation order (main thread first), as Windows' thread list and toolhelp's */
@@ -3418,13 +3421,14 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             if (min_ct) self_p.create_time = min_ct;
             for (const tt_procinfo &pi : visible)
                 if (pi.pid == self_pid && pi.create_time) self_p.create_time = pi.create_time;   /* as others see it */
-            if (self_p.threads.empty()) self_p.threads.push_back({ self_pid, fallback_start, fallback_start, nullptr, nullptr, nullptr, self_p.create_time });
+            if (self_p.threads.empty()) self_p.threads.push_back({ self_pid, fallback_start, fallback_start, nullptr, nullptr, nullptr, self_p.create_time, self_p.base_prio });
         }
         const uint64_t until = tt_monotonic_100ns() + 20000000;   /* 2 s for those that are starting, together */
         for (const tt_procinfo &pi : visible) {   /* in their order: Idle, System, this process, the others */
             if (pi.pid == self_pid) { procs.push_back(std::move(self_p)); continue; }
             uint64_t ct = pi.create_time || pi.kernel ? pi.create_time : now_ft;   /* (Idle's is 0, as on Windows) */
-            proc_rec pr = { pi.pid, pi.ppid, 0, pi.session, ct, shown(wide(pi.image.c_str())), {}, pi.kernel };
+            LONG pbp = (pi.kernel && !pi.pid) ? 0 : (pi.kernel || pi.host) ? 8 : tt_process_base_priority_by_pid(pi.pid, nullptr);
+            proc_rec pr = { pi.pid, pi.ppid, 0, pi.session, ct, shown(wide(pi.image.c_str())), {}, pi.kernel, pbp };
             if (pr.name.empty() && !pi.kernel) {
                 char cpath[64], cbuf[64] = {};
                 snprintf(cpath, sizeof cpath, "/proc/%u/comm", (unsigned)pi.pid);
@@ -3438,7 +3442,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
                 }
             }
             void *start = pi.kernel ? nullptr : fallback_start;   /* (kernel addresses: not shown to user mode, 24H2) */
-            for (DWORD tid : tt_process_threads(pi, &pr.handles, until)) pr.threads.push_back({ tid, start, start, nullptr, nullptr, nullptr, ct });
+            for (DWORD tid : tt_process_threads(pi, &pr.handles, until)) pr.threads.push_back({ tid, start, start, nullptr, nullptr, nullptr, ct, pbp });
             procs.push_back(std::move(pr));
         }
 
@@ -3578,7 +3582,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             spi.ImageName.Length = (USHORT)(pr.name.size() * 2);
             spi.ImageName.MaximumLength = (USHORT)name_max(pr);
             spi.ImageName.Buffer = pr.name.empty() ? nullptr : nm;   /* Idle's: {0, 0, NULL} */
-            spi.BasePriority = pr.kernel && !pr.pid ? 0 : 8;
+            spi.BasePriority = pr.base_prio;
             spi.UniqueProcessId = (HANDLE)(ULONG_PTR)tt_win_id(pr.pid);
             spi.InheritedFromUniqueProcessId = (HANDLE)(ULONG_PTR)tt_win_id(pr.ppid);
             spi.HandleCount = pr.handles;
@@ -3604,7 +3608,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
                 sti.UniqueProcess = (HANDLE)(ULONG_PTR)tt_win_id(pr.pid);
                 sti.UniqueThread = (HANDLE)(ULONG_PTR)tt_win_id(pr.threads[j].tid);
                 bool idle = pr.kernel && !pr.pid;
-                sti.Priority = sti.BasePriority = idle ? 0 : 8;
+                sti.Priority = sti.BasePriority = idle ? 0 : pr.threads[j].base_prio;
                 sti.ContextSwitches = 1;
                 sti.ThreadState = idle || (pr.pid == self_pid && pr.threads[j].tid == self_tid) ? 2 /* Running */ : 5 /* Waiting */;
                 if (!pr.kernel) fill_thread_stats(pr.pid, pr.threads[j].tid, sti);
@@ -3853,6 +3857,58 @@ ULONG tt_mitigation_flags(int policy)
     ULONG f = proc_mitigation[policy];
     pthread_mutex_unlock(&proc_mitigation_lock);
     return f;
+}
+/* SNU-4: adopt CreateProcess PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY / CHILD_PROCESS_POLICY into proc_mitigation[]
+ * so GetProcessMitigationPolicy reflects the spawn attributes (preserving SNU-11: recorded/reported, never breaking Chromium). */
+void tt_mitigation_adopt(uint64_t mit0, uint64_t mit1, uint32_t child_policy)
+{
+    pthread_mutex_lock(&proc_mitigation_lock);
+    auto field = [](uint64_t w, unsigned shift) -> unsigned { return (unsigned)((w >> shift) & 3u); };
+    /* Policy 1: ASLR */
+    if (unsigned v = field(mit0, 8); v == 1) proc_mitigation[1] |= 2u;
+    else if (v == 3) proc_mitigation[1] |= 10u;
+    else if (v == 2) proc_mitigation[1] &= ~10u;
+    if (unsigned v = field(mit0, 16); v == 1) proc_mitigation[1] |= 1u;
+    else if (v == 2) proc_mitigation[1] &= ~1u;
+    if (unsigned v = field(mit0, 20); v == 1) proc_mitigation[1] |= 4u;
+    else if (v == 2) proc_mitigation[1] &= ~4u;
+    /* Policy 2: DynamicCode */
+    if (unsigned v = field(mit0, 36); v == 1) proc_mitigation[2] |= 1u;
+    else if (v == 3) proc_mitigation[2] |= 3u;
+    else if (v == 2) proc_mitigation[2] &= ~3u;
+    /* Policy 3: StrictHandleCheck */
+    if (unsigned v = field(mit0, 24); v == 1) proc_mitigation[3] |= 3u;
+    else if (v == 2) proc_mitigation[3] &= ~3u;
+    /* Policy 4: SystemCallDisable */
+    if (unsigned v = field(mit0, 28); v == 1) proc_mitigation[4] |= 1u;
+    else if (v == 2) proc_mitigation[4] &= ~1u;
+    /* Policy 6: ExtensionPointDisable */
+    if (unsigned v = field(mit0, 32); v == 1) proc_mitigation[6] |= 1u;
+    else if (v == 2) proc_mitigation[6] &= ~1u;
+    /* Policy 7: ControlFlowGuard */
+    if (unsigned v = field(mit0, 40); v == 1) proc_mitigation[7] |= 1u;
+    else if (v == 3) proc_mitigation[7] |= 3u;
+    else if (v == 2) proc_mitigation[7] &= ~3u;
+    if (unsigned v = field(mit1, 8); v == 1) proc_mitigation[7] |= 4u;
+    /* Policy 8: Signature */
+    if (unsigned v = field(mit0, 44); v == 1) proc_mitigation[8] |= 5u;
+    else if (v == 3) proc_mitigation[8] |= 7u;
+    else if (v == 2) proc_mitigation[8] &= ~7u;
+    /* Policy 9: FontDisable */
+    if (unsigned v = field(mit0, 48); v == 1) proc_mitigation[9] = (proc_mitigation[9] & ~2u) | 1u;
+    else if (v == 3) proc_mitigation[9] |= 2u;
+    else if (v == 2) proc_mitigation[9] &= ~3u;
+    /* Policy 10: ImageLoad */
+    if (unsigned v = field(mit0, 52); v == 1) proc_mitigation[10] |= 1u;
+    else if (v == 2) proc_mitigation[10] &= ~1u;
+    if (unsigned v = field(mit0, 56); v == 1) proc_mitigation[10] |= 2u;
+    else if (v == 2) proc_mitigation[10] &= ~2u;
+    if (unsigned v = field(mit0, 60); v == 1) proc_mitigation[10] |= 4u;
+    else if (v == 2) proc_mitigation[10] &= ~4u;
+    /* Policy 13: ChildProcess */
+    if (child_policy & 1u) proc_mitigation[13] = (proc_mitigation[13] & ~2u) | 1u;
+    if (child_policy & 4u) proc_mitigation[13] |= 4u;
+    pthread_mutex_unlock(&proc_mitigation_lock);
 }
 /* What a value becomes when it is set (recorded, sweep240: 0, 1, 2, 4, 8, 10h, 3 and 80000000h each in a new process). Every
  * other value is not recorded and is taken as it is. */
@@ -5485,7 +5541,9 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
     }
     uint8_t *b = (uint8_t *)buf;
     auto exact = [&](ULONG n) { if (ret) memcpy(ret, &n, sizeof n); return len == n && b; };
-    if (remote && cls != 0 && cls != 1 && cls != 9 && cls != 38 && !(TT_64 && cls == 29)) return ST_ACCESS_DENIED;   /* other classes: only threads of this process (open item) */
+    if (remote && cls != 0 && cls != 1 && cls != 9 && cls != 16 && cls != 17 && cls != 20 && cls != 24 &&
+        cls != 30 && cls != 33 && cls != 35 && cls != 38 && cls != 41 && cls != 42 && cls != 49 && !(TT_64 && cls == 29))
+        return ST_ACCESS_DENIED;
     switch (cls) {
     case 0: {   /* ThreadBasicInformation */
         struct TBI { LONG ExitStatus; void *TebBaseAddress; ULONG_PTR UniqueProcess, UniqueThread; ULONG_PTR AffinityMask; LONG Priority, BasePriority; };
@@ -5515,14 +5573,22 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
         }
         extern ULONG_PTR tt_thread_get_affinity(const tt_thread *t);
         if (remote) {
-            int n = tt_ncpus(); o->AffinityMask = n >= (int)(8 * sizeof(ULONG_PTR)) ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << n) - 1;
+            int n = tt_ncpus();
+            ULONG_PTR sm = n >= (int)(8 * sizeof(ULONG_PTR)) ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << n) - 1;
+            o->AffinityMask = sm;
+            o->Priority = 8; o->BasePriority = 0;
+            std::string rs;
+            struct { uint64_t aff; int32_t prio, bp; } info = {};
+            if (!tt_rthread_value(href.get(), false, 0, rs) && rs.size() == sizeof info) {
+                memcpy(&info, rs.data(), sizeof info);
+                if (info.aff & sm) o->AffinityMask = (ULONG_PTR)(info.aff & sm);
+                o->Priority = info.prio;
+                o->BasePriority = info.bp;
+            }
         } else {
             o->AffinityMask = tt_thread_get_affinity(t);
-        }
-        /* BasePriority: the increment over the class's base (GetThreadPriority reads it; IDLE / TIME_CRITICAL as -16 / 16),
-         * Priority: the absolute one (bug: both always 8) */
-        o->Priority = 8; o->BasePriority = 0;
-        if (!remote) {
+            /* BasePriority: the increment over the class's base (GetThreadPriority reads it; IDLE / TIME_CRITICAL as -16 / 16),
+             * Priority: the absolute one (bug: both always 8) */
             int inc = t->priority;
             o->BasePriority = inc == 15 ? 16 : inc == -15 ? -16 : inc;
             extern LONG tt_thread_get_nt_priority(tt_thread *t);
@@ -5570,8 +5636,29 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
         memcpy(b, &sa, sizeof sa);
         return ST_SUCCESS;
     }   /* ThreadQuerySetWin32StartAddress */
-    case 17: { if (!exact(1)) return ST_INFO_LENGTH_MISMATCH; b[0] = __atomic_load_n(&t->dbg_hidden, __ATOMIC_ACQUIRE); return ST_SUCCESS; }           /* ThreadHideFromDebugger */
-    case 20: { if (!exact(4)) return ST_INFO_LENGTH_MISMATCH; ULONG v = t->finished ? 1 : 0; memcpy(b, &v, 4); return ST_SUCCESS; } /* ThreadIsTerminated */
+    case 17: {
+        if (!exact(1)) return ST_INFO_LENGTH_MISMATCH;
+        if (remote) {
+            std::string s;
+            if (LONG st = tt_rthread_value(href.get(), false, 17, s)) return (NTSTATUS_)st;
+            b[0] = !s.empty() ? (uint8_t)s[0] : 0;
+            return ST_SUCCESS;
+        }
+        b[0] = __atomic_load_n(&t->dbg_hidden, __ATOMIC_ACQUIRE);
+        return ST_SUCCESS;
+    }           /* ThreadHideFromDebugger */
+    case 20: {
+        if (!exact(4)) return ST_INFO_LENGTH_MISMATCH;
+        ULONG v = 0;
+        if (remote) {
+            DWORD rc;
+            v = tt_rthread_ended(href.get(), &rc) ? 1u : 0u;
+        } else {
+            v = t->finished ? 1u : 0u;
+        }
+        memcpy(b, &v, 4);
+        return ST_SUCCESS;
+    } /* ThreadIsTerminated */
     case 23: {   /* ThreadCycleTime: THREAD_CYCLE_TIME_INFORMATION (16 bytes) */
         struct TCTI { uint64_t AccumulatedCycles, CurrentCycleCount; };
         static_assert(sizeof(TCTI) == 16, "THREAD_CYCLE_TIME_INFORMATION");
@@ -5586,6 +5673,16 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
     case 16: case 24: case 33: case 35: case 42: {
         if (!exact(4)) return ST_INFO_LENGTH_MISMATCH;
         ULONG v = 0;
+        if (remote) {
+            if (cls != 16) {
+                std::string s;
+                if (LONG st = tt_rthread_value(href.get(), false, (uint32_t)cls, s)) return (NTSTATUS_)st;
+                if (s.size() != 4) return ST_ACCESS_DENIED;
+                memcpy(&v, s.data(), 4);
+            }
+            memcpy(b, &v, 4);
+            return ST_SUCCESS;
+        }
         if (cls == 24) { uint8_t mp = __atomic_load_n(&t->mem_priority, __ATOMIC_RELAXED); v = mp ? mp - 1u : 5u; }   /* ThreadPagePriority */
         else if (cls == 33) v = (ULONG)__atomic_load_n(&t->ideal_cpu, __ATOMIC_RELAXED) << 16;   /* PROCESSOR_NUMBER { Group 0, Number } */
         else if (cls == 35) {   /* ThreadSuspendCount: SuspendThread's (a debugger's freeze is none) plus CREATE_SUSPENDED's */
@@ -5653,6 +5750,17 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
     case 30: case 41: {   /* ThreadGroupInformation / ThreadActualGroupAffinity: GROUP_AFFINITY, all CPUs in group 0 */
         struct GA { ULONG_PTR Mask; WORD Group, Reserved[3]; } ga = {};
         if (!exact(sizeof ga)) return ST_INFO_LENGTH_MISMATCH;
+        if (remote) {
+            std::string s;
+            if (LONG st = tt_rthread_value(href.get(), false, (uint32_t)cls, s)) return (NTSTATUS_)st;
+            if (s.size() != sizeof(uint64_t)) return ST_ACCESS_DENIED;
+            uint64_t m64 = 0; memcpy(&m64, s.data(), sizeof m64);
+            int n = tt_ncpus();
+            ULONG_PTR sm = n >= (int)(8 * sizeof(ULONG_PTR)) ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << n) - 1;
+            ga.Mask = (ULONG_PTR)(m64 & sm);
+            memcpy(b, &ga, sizeof ga);
+            return ST_SUCCESS;
+        }
         extern ULONG_PTR tt_thread_get_affinity(const tt_thread *t);
         ga.Mask = tt_thread_get_affinity(t);
         memcpy(b, &ga, sizeof ga);
@@ -5660,6 +5768,13 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
     }
     case 49: {   /* ThreadPowerThrottlingState: THREAD_POWER_THROTTLING_STATE v1 */
         if (!exact(12)) return ST_INFO_LENGTH_MISMATCH;
+        if (remote) {
+            std::string s;
+            if (LONG st = tt_rthread_value(href.get(), false, 49, s)) return (NTSTATUS_)st;
+            if (s.size() != 12) return ST_ACCESS_DENIED;
+            memcpy(b, s.data(), 12);
+            return ST_SUCCESS;
+        }
         ULONG v[3] = { 1, __atomic_load_n(&t->throttle[0], __ATOMIC_RELAXED), __atomic_load_n(&t->throttle[1], __ATOMIC_RELAXED) };
         memcpy(b, v, 12);
         return ST_SUCCESS;
@@ -5911,7 +6026,9 @@ static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len
                    : (cls == 3 || cls == 38) ? 0x0420u /* THREAD_SET_(LIMITED_)INFORMATION */
                    : 0x0020u /* THREAD_SET_INFORMATION */;
         if (!tt_rights_any(rights, want)) return ST_ACCESS_DENIED;
-        if (remote && cls != 38 && !(TT_64 && cls == 29)) return ST_NOT_SUPPORTED;
+        if (remote && cls != 2 && cls != 3 && cls != 4 && cls != 13 && cls != 17 && cls != 24 &&
+            cls != 25 && cls != 30 && cls != 33 && cls != 38 && cls != 49 && !(TT_64 && cls == 29))
+            return ST_NOT_SUPPORTED;
     }
     if (cls == 29) {
         if (len != 716) return ST_INFO_LENGTH_MISMATCH;
@@ -5945,6 +6062,10 @@ static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len
     }
     if (cls == 17) {   /* ThreadHideFromDebugger: no length; the thread's events no longer reach a debugger (debugapi.cpp) */
         if (len) return ST_INFO_LENGTH_MISMATCH;
+        if (remote) {
+            std::string s;
+            return (NTSTATUS_)tt_rthread_value(href.get(), true, 17, s);
+        }
         __atomic_store_n(&t->dbg_hidden, true, __ATOMIC_RELEASE);
         return ST_SUCCESS;
     }
@@ -5974,6 +6095,11 @@ static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len
         if (p <= 0 || p > 31) return ST_INVALID_PARAMETER;
         extern bool tt_privilege_enabled(DWORD luid);
         if (p >= 16 && !tt_privilege_enabled(14 /* SeIncreaseBasePriorityPrivilege */)) return (NTSTATUS_)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
+        if (remote) {
+            int32_t v = (int32_t)p;
+            std::string s((const char *)&v, sizeof v);
+            return (NTSTATUS_)tt_rthread_value(href.get(), true, 2, s);
+        }
         extern void tt_thread_set_nt_priority(tt_thread *t, LONG p);
         tt_thread_set_nt_priority(t, p);
         return ST_SUCCESS;
@@ -6023,6 +6149,11 @@ static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len
         if (!buf) return ST_ACCESS_VIOLATION;
         ULONG_PTR m = 0;
         memcpy(&m, buf, sizeof m);
+        if (remote) {
+            uint64_t m64 = (uint64_t)m;
+            std::string s((const char *)&m64, sizeof m64);
+            return (NTSTATUS_)tt_rthread_value(href.get(), true, 4, s);
+        }
         extern LONG tt_thread_set_affinity(tt_thread *t, ULONG_PTR m);
         return (NTSTATUS_)tt_thread_set_affinity(t, m);
     }

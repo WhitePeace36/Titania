@@ -13,6 +13,7 @@
 #include "nt_hook_call.h"
 #include "nt_io.h"
 #include "thread_times.h"
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include "remote_thread.h"
 #include "util/guest_probe.h"
@@ -110,6 +111,28 @@ static LONG page_base_priority(const tt_proc_page *p)
     return bp >= 1 && bp <= 31 ? (LONG)bp : class_base(page_class(p));
 }
 LONG tt_process_get_base_priority(void) { return page_base_priority(tt_proc_page_self()); }
+LONG tt_proc_page_base_priority(const tt_proc_page *p, DWORD *out_class)
+{
+    if (!p || __atomic_load_n(&p->version, __ATOMIC_ACQUIRE) != TT_PROC_PAGE_VERSION) {
+        if (out_class) *out_class = 0x20;
+        return 8;
+    }
+    if (out_class) *out_class = page_class(p);
+    return page_base_priority(p);
+}
+LONG tt_process_base_priority_by_pid(DWORD pid, DWORD *out_class)
+{
+    if (!pid) { if (out_class) *out_class = 0x20; return 0; }
+    if (pid == tt_self_pid()) return tt_proc_page_base_priority(tt_proc_page_self(), out_class);
+    if (out_class) *out_class = 0x20;
+    if (tt_proc_stopped((pid_t)pid)) return 8;
+    extern const uint64_t *tt_hbroker_vm_gen(pid_t pid);
+    const uint64_t *raw = tt_hbroker_vm_gen((pid_t)pid);
+    if (!raw) return 8;
+    LONG bp = tt_proc_page_base_priority((const tt_proc_page *)raw, out_class);
+    munmap((void *)raw, 4096);
+    return bp;
+}
 static void page_set_base_priority(tt_proc_page *p, LONG bp)
 {
     __atomic_store_n(&p->base_prio, (uint32_t)bp, __ATOMIC_RELAXED);
@@ -356,6 +379,9 @@ BOOL tt_set_thread_priority_local(HANDLE h, int p)
             if (!thread_access_ok(h, 0x420u /* THREAD_SET_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
             if (p == 0x10000 || p == 0x20000) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
             if (!(p == -15 || p == 15 || (p >= -2 && p <= 2))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            int32_t v = p;
+            std::string d((const char *)&v, sizeof v);
+            if (LONG st = tt_rthread_value(href.get(), true, 3, d)) { tt_set_last_nt_error((NTSTATUS)st); return FALSE; }
             return TRUE;
         }
         tt_set_last_error(ERROR_INVALID_HANDLE);
@@ -394,7 +420,18 @@ static WINAPI BOOL tt_SetThreadPriority(HANDLE h, int p)
 static WINAPI int tt_GetThreadPriority(HANDLE h)
 {
     tt::Ref href; tt_thread *t = thread_of(h, href);
-    if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0x7FFFFFFF; /* THREAD_PRIORITY_ERROR_RETURN */ }
+    if (!t) {
+        if (href && tt_thread_obj_remote(href.get())) {
+            if (!thread_access_ok(h, 0x840u /* THREAD_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0x7FFFFFFF; }
+            std::string d;
+            if (LONG st = tt_rthread_value(href.get(), false, 3, d)) { tt_set_last_nt_error((NTSTATUS)st); return 0x7FFFFFFF; }
+            if (d.size() != sizeof(int32_t)) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0x7FFFFFFF; }
+            int32_t v = 0; memcpy(&v, d.data(), sizeof v);
+            return v;
+        }
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return 0x7FFFFFFF; /* THREAD_PRIORITY_ERROR_RETURN */
+    }
     if (!thread_access_ok(h, 0x840u /* THREAD_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0x7FFFFFFF; }
     return t->priority;
 }
@@ -531,7 +568,19 @@ static WINAPI DWORD_PTR tt_SetThreadAffinityMask(HANDLE h, DWORD_PTR m)
     static void *s_sit;
     if (void *fn = tt_ntdll_hooked(&s_sit, "NtSetInformationThread")) return set_thread_affinity_via_nt(fn, h, m);
     tt::Ref href; tt_thread *t = thread_of(h, href);
-    if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    if (!t) {
+        if (href && tt_thread_obj_remote(href.get())) {
+            if (!thread_access_ok(h, 0x20u /* THREAD_SET_INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0; }
+            uint64_t m64 = (uint64_t)m;
+            std::string d((const char *)&m64, sizeof m64);
+            if (LONG st = tt_rthread_value(href.get(), true, 4, d)) { tt_set_last_nt_error((NTSTATUS)st); return 0; }
+            if (d.size() != sizeof(uint64_t)) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0; }
+            uint64_t prev = 0; memcpy(&prev, d.data(), sizeof prev);
+            return (DWORD_PTR)(prev & system_mask());
+        }
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
     if (!thread_access_ok(h, 0x20u /* THREAD_SET_INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0; }
     DWORD_PTR pm = process_mask();
     if ((m & ~pm) && (uint32_t)m == ~0u) m = pm;   /* Vista+: low 32 bits all-ones requests all process CPUs */
@@ -548,7 +597,8 @@ struct GROUP_AFFINITY_ { ULONG_PTR Mask; WORD Group; WORD Reserved[3]; };
 static WINAPI BOOL tt_GetThreadGroupAffinity(HANDLE h, GROUP_AFFINITY_ *ga)
 {
     tt::Ref href; tt_thread *t = thread_of(h, href);
-    if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    const bool remote = !t && href && tt_thread_obj_remote(href.get());
+    if (!t && !remote) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
 #ifdef __x86_64__
     /* Win11 26100 x64: NULL is an access fault like any bad pointer; WoW64 rejects NULL as a parameter first */
     if (!ga || !tt_mem_writable(ga, sizeof *ga)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
@@ -556,6 +606,16 @@ static WINAPI BOOL tt_GetThreadGroupAffinity(HANDLE h, GROUP_AFFINITY_ *ga)
     if (!ga) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_mem_writable(ga, sizeof *ga)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
 #endif
+    if (!t) {
+        if (!thread_access_ok(h, 0x840u /* THREAD_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+        std::string d;
+        if (LONG st = tt_rthread_value(href.get(), false, 30, d)) { tt_set_last_nt_error((NTSTATUS)st); return FALSE; }
+        if (d.size() != sizeof(uint64_t)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+        uint64_t m64 = 0; memcpy(&m64, d.data(), sizeof m64);
+        memset(ga, 0, sizeof *ga);
+        ga->Mask = (ULONG_PTR)(m64 & system_mask());
+        return TRUE;
+    }
     memset(ga, 0, sizeof *ga);
     ga->Mask = tt_thread_get_affinity(t);
     return TRUE;
@@ -563,11 +623,25 @@ static WINAPI BOOL tt_GetThreadGroupAffinity(HANDLE h, GROUP_AFFINITY_ *ga)
 static WINAPI BOOL tt_SetThreadGroupAffinity(HANDLE h, const GROUP_AFFINITY_ *ga, GROUP_AFFINITY_ *prev)
 {
     tt::Ref href; tt_thread *t = thread_of(h, href);
-    if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    const bool remote = !t && href && tt_thread_obj_remote(href.get());
+    if (!t && !remote) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!ga || !tt_mem_readable(ga, sizeof *ga) || (prev && !tt_mem_writable(prev, sizeof *prev))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (ga->Group || ga->Reserved[0] || ga->Reserved[1] || ga->Reserved[2] || (ga->Mask & ~system_mask())) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
+    }
+    if (!t) {
+        if (!thread_access_ok(h, 0x20u /* THREAD_SET_INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+        uint64_t m64 = (uint64_t)ga->Mask;
+        std::string d((const char *)&m64, sizeof m64);
+        if (LONG st = tt_rthread_value(href.get(), true, 30, d)) { tt_set_last_nt_error((NTSTATUS)st); return FALSE; }
+        if (prev) {
+            uint64_t pm64 = 0;
+            if (d.size() == sizeof pm64) memcpy(&pm64, d.data(), sizeof pm64);
+            memset(prev, 0, sizeof *prev);
+            prev->Mask = (ULONG_PTR)(pm64 & system_mask());
+        }
+        return TRUE;
     }
     DWORD_PTR mask = ga->Mask;
     if (prev) { memset(prev, 0, sizeof *prev); prev->Mask = tt_thread_get_affinity(t); }
@@ -887,9 +961,12 @@ size_t tt_thread_copy_description(tt_thread *t, WCHAR *out, size_t cap)
     if (src) memcpy(out, src, n * sizeof(WCHAR));
     return n;
 }
+static inline void mirror_teb_ideal_cpu(tt_thread *t, uint8_t cpu);
+static inline uint8_t read_teb_ideal_cpu(tt_thread *t);
 LONG tt_thread_value_serve(DWORD tid, bool set, uint32_t what, std::string &data)
 {
     const LONG over = (LONG)0xC000004B;   /* STATUS_THREAD_IS_TERMINATING */
+    const LONG bad = (LONG)0xC000000D;    /* STATUS_INVALID_PARAMETER */
     extern void tt_wait_main_thread_registered(DWORD tid);
     tt_wait_main_thread_registered(tid);   /* (our parent knows the primary thread's ID a moment earlier) */
     tt::Ref o(tt_thread_object_by_id(tid));
@@ -897,6 +974,173 @@ LONG tt_thread_value_serve(DWORD tid, bool set, uint32_t what, std::string &data
     if (t && (what & TT_RT_ENDED) && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return over;   /* a new thread with its ID */
     if (!t) return over;
     switch (what & ~TT_RT_ENDED) {
+    case 0: {   /* ThreadBasicInformation scheduling fields: { uint64_t affinity; int32_t priority; int32_t base_priority; } */
+        if (set) return bad;
+        struct { uint64_t aff; int32_t prio, bp; } out = {};
+        out.aff = (uint64_t)tt_thread_get_affinity(t);
+        out.prio = (int32_t)tt_thread_get_nt_priority(t);
+        int inc = t->priority;
+        out.bp = inc == 15 ? 16 : inc == -15 ? -16 : inc;
+        data.assign((const char *)&out, sizeof out);
+        return 0;
+    }
+    case 2: {   /* ThreadPriority (1..31; privilege checked by caller) */
+        if (!set || data.size() != sizeof(int32_t)) return bad;
+        int32_t p = 0; memcpy(&p, data.data(), sizeof p);
+        if (p <= 0 || p > 31) return bad;
+        tt_thread_set_nt_priority(t, p);
+        data.clear();
+        return 0;
+    }
+    case 3: {   /* ThreadBasePriority / Get/SetThreadPriority (Win32 increment: -15, -2..2, 15) */
+        if (!set) {
+            int32_t v = t->priority;
+            data.assign((const char *)&v, sizeof v);
+            return 0;
+        }
+        if (data.size() != sizeof(int32_t)) return bad;
+        int32_t p = 0; memcpy(&p, data.data(), sizeof p);
+        if (!(p == -15 || p == 15 || (p >= -2 && p <= 2))) return bad;
+        t->priority = p;
+        tt_thread_clear_nt_priority(t);
+        data.clear();
+        return 0;
+    }
+    case 4: {   /* ThreadAffinityMask */
+        if (!set || data.size() != sizeof(uint64_t)) return bad;
+        uint64_t m64 = 0; memcpy(&m64, data.data(), sizeof m64);
+        DWORD_PTR pm = process_mask();
+        DWORD_PTR m = (DWORD_PTR)m64;
+        if ((m & ~pm) && (uint32_t)m64 == ~0u) m = pm;
+        if (!m || (m & ~pm)) return bad;
+        uint64_t prev = t->affinity ? (uint64_t)t->affinity : (uint64_t)pm;
+        t->affinity = m;
+        apply_thread(t);
+        data.assign((const char *)&prev, sizeof prev);
+        return 0;
+    }
+    case 13: {  /* ThreadIdealProcessor: low 31 bits = cpu, bit 31 = caller is 32-bit */
+        if (!set || data.size() != sizeof(uint32_t)) return bad;
+        uint32_t raw = 0; memcpy(&raw, data.data(), sizeof raw);
+        bool caller32 = (raw & 0x80000000u) != 0;
+        uint32_t p = raw & 0x7FFFFFFFu;
+        if (p > 64u) return bad;
+        uint32_t prev = read_teb_ideal_cpu(t);
+        if (p < 64u && !(caller32 && p == 32u) && p < (uint32_t)tt_ncpus()) {
+            __atomic_store_n(&t->ideal_cpu, (uint8_t)p, __ATOMIC_RELAXED);
+            mirror_teb_ideal_cpu(t, (uint8_t)p);
+        }
+        data.assign((const char *)&prev, sizeof prev);
+        return 0;
+    }
+    case 17: {  /* ThreadHideFromDebugger */
+        if (set) { __atomic_store_n(&t->dbg_hidden, true, __ATOMIC_RELEASE); data.clear(); return 0; }
+        uint8_t v = __atomic_load_n(&t->dbg_hidden, __ATOMIC_ACQUIRE) ? 1u : 0u;
+        data.assign((const char *)&v, 1);
+        return 0;
+    }
+    case 20: {  /* ThreadIsTerminated */
+        if (set) return bad;
+        uint32_t v = __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) ? 1u : 0u;
+        data.assign((const char *)&v, sizeof v);
+        return 0;
+    }
+    case 24: {  /* ThreadPagePriority / ThreadMemoryPriority */
+        if (!set) {
+            uint8_t mp = __atomic_load_n(&t->mem_priority, __ATOMIC_RELAXED);
+            uint32_t v = mp ? mp - 1u : 5u;
+            data.assign((const char *)&v, sizeof v);
+            return 0;
+        }
+        if (data.size() != sizeof(uint32_t)) return bad;
+        uint32_t v = 0; memcpy(&v, data.data(), sizeof v);
+        if (v > 5u) return bad;
+        __atomic_store_n(&t->mem_priority, (uint8_t)(v + 1u), __ATOMIC_RELAXED);
+        data.clear();
+        return 0;
+    }
+    case 25: {  /* ThreadActualBasePriority / ThreadAbsoluteCpuPriority */
+        DWORD c = page_class(tt_proc_page_self());
+        LONG lo = c == 0x100 ? 16 : 1, hi = c == 0x100 ? 31 : 15;
+        if (!set) {
+            LONG p = class_base(c) + t->priority;
+            uint32_t v = (uint32_t)(t->priority == -15 || p < lo ? lo : t->priority == 15 || p > hi ? hi : p);
+            data.assign((const char *)&v, sizeof v);
+            return 0;
+        }
+        if (data.size() != sizeof(int32_t)) return bad;
+        int32_t p = 0; memcpy(&p, data.data(), sizeof p);
+        if (p < 1 || p > 31) return bad;
+        p = p < lo ? lo : p > hi ? hi : p;
+        t->priority = p == lo ? -15 : p == hi ? 15 : p - class_base(c);
+        tt_thread_clear_nt_priority(t);
+        data.clear();
+        return 0;
+    }
+    case 30: case 41: {   /* ThreadGroupInformation / ThreadActualGroupAffinity */
+        if (!set) {
+            uint64_t m64 = (uint64_t)tt_thread_get_affinity(t);
+            data.assign((const char *)&m64, sizeof m64);
+            return 0;
+        }
+        if (data.size() != sizeof(uint64_t)) return bad;
+        uint64_t m64 = 0; memcpy(&m64, data.data(), sizeof m64);
+        if (m64 & ~(uint64_t)system_mask()) return bad;
+        uint64_t prev = (uint64_t)tt_thread_get_affinity(t);
+        {
+            tt::ScopedWrLock wlk(tt_threads_lock);
+            if ((DWORD_PTR)m64 & ~process_mask()) set_process_mask(0);
+            t->affinity = m64 ? (DWORD_PTR)m64 : process_mask();
+            apply_thread(t);
+        }
+        data.assign((const char *)&prev, sizeof prev);
+        return 0;
+    }
+    case 33: {  /* ThreadIdealProcessorEx: 4-byte PROCESSOR_NUMBER { Group(u16), Number(u8), Reserved(u8) } */
+        if (!set) {
+            uint8_t pn[4] = { 0, 0, read_teb_ideal_cpu(t), 0 };
+            data.assign((const char *)pn, 4);
+            return 0;
+        }
+        if (data.size() != 4) return bad;
+        uint16_t grp = 0; memcpy(&grp, data.data(), 2);
+        uint8_t num = (uint8_t)data[2], rsv = (uint8_t)data[3];
+        if (grp || rsv || num >= (uint8_t)tt_ncpus()) return bad;
+        uint8_t prev[4] = { 0, 0, read_teb_ideal_cpu(t), 0 };
+        __atomic_store_n(&t->ideal_cpu, num, __ATOMIC_RELAXED);
+        mirror_teb_ideal_cpu(t, num);
+        data.assign((const char *)prev, 4);
+        return 0;
+    }
+    case 35: {  /* ThreadSuspendCount */
+        if (set) return bad;
+        extern bool tt_spawn_main_is_suspended(void);
+        int c = __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) - __atomic_load_n(&t->dbg_frozen, __ATOMIC_RELAXED);
+        bool init_susp = __atomic_load_n(&t->suspended, __ATOMIC_RELAXED) || (t == main_thread && tt_spawn_main_is_suspended());
+        uint32_t v = __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) ? 0u : (uint32_t)(c > 0 ? c : 0) + (init_susp ? 1u : 0u);
+        data.assign((const char *)&v, sizeof v);
+        return 0;
+    }
+    case 42: {  /* ThreadDynamicCodePolicyInfo (GET only) */
+        if (set) return bad;
+        uint32_t v = __atomic_load_n(&t->dyn_code_optout, __ATOMIC_RELAXED);
+        data.assign((const char *)&v, sizeof v);
+        return 0;
+    }
+    case 49: {  /* ThreadPowerThrottlingState */
+        if (!set) {
+            uint32_t v[3] = { 1, __atomic_load_n(&t->throttle[0], __ATOMIC_RELAXED), __atomic_load_n(&t->throttle[1], __ATOMIC_RELAXED) };
+            data.assign((const char *)v, sizeof v);
+            return 0;
+        }
+        if (data.size() != 12) return bad;
+        uint32_t v[3]; memcpy(v, data.data(), sizeof v);
+        if (v[0] != 1u || (v[1] & ~1u) || (v[2] & ~v[1])) return bad;
+        __atomic_store_n(&t->throttle[0], (uint8_t)v[1], __ATOMIC_RELAXED);
+        __atomic_store_n(&t->throttle[1], (uint8_t)v[2], __ATOMIC_RELAXED);
+        data.clear();
+        return 0;
+    }
     case TT_RT_NAME:
         if (set) {
             std::u16string n(data.size() / 2, 0);
@@ -1759,7 +2003,20 @@ static inline uint8_t read_teb_ideal_cpu(tt_thread *t)
 static WINAPI DWORD tt_SetThreadIdealProcessor(HANDLE h, DWORD p)
 {
     tt::Ref href; tt_thread *t = thread_of(h, href);
-    if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return (DWORD)-1; }
+    if (!t) {
+        if (href && tt_thread_obj_remote(href.get())) {
+            if (!thread_access_ok(h, 0x20u /* THREAD_SET_INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1; }
+            if (p > 64u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (DWORD)-1; }
+            uint32_t raw = p | (TT_64 ? 0u : 0x80000000u);
+            std::string d((const char *)&raw, sizeof raw);
+            if (LONG st = tt_rthread_value(href.get(), true, 13, d)) { tt_set_last_nt_error((NTSTATUS)st); return (DWORD)-1; }
+            if (d.size() != sizeof(uint32_t)) { tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1; }
+            uint32_t prev = 0; memcpy(&prev, d.data(), sizeof prev);
+            return prev;
+        }
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return (DWORD)-1;
+    }
     DWORD prev = read_teb_ideal_cpu(t);
     /* the kernel (64-bit under WOW64 too) only rejects a processor past its MAXIMUM_PROCESSORS (64); one this machine
      * does not have is accepted and changes nothing (Win11: 33 from a WOW64 program succeeds) */
@@ -1772,8 +2029,19 @@ static WINAPI DWORD tt_SetThreadIdealProcessor(HANDLE h, DWORD p)
 static WINAPI BOOL tt_SetThreadIdealProcessorEx(HANDLE h, PROCESSOR_NUMBER_ *p, PROCESSOR_NUMBER_ *prev)
 {
     tt::Ref href; tt_thread *t = thread_of(h, href);
-    if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    const bool remote = !t && href && tt_thread_obj_remote(href.get());
+    if (!t && !remote) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!p || p->Group || p->Reserved || p->Number >= tt_ncpus()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!t) {
+        if (!thread_access_ok(h, 0x20u /* THREAD_SET_INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+        std::string d((const char *)p, sizeof *p);
+        if (LONG st = tt_rthread_value(href.get(), true, 33, d)) { tt_set_last_nt_error((NTSTATUS)st); return FALSE; }
+        if (prev) {
+            if (d.size() == sizeof *prev) memcpy(prev, d.data(), sizeof *prev);
+            else { prev->Group = 0; prev->Number = 0; prev->Reserved = 0; }
+        }
+        return TRUE;
+    }
     uint8_t old = read_teb_ideal_cpu(t);
     __atomic_store_n(&t->ideal_cpu, p->Number, __ATOMIC_RELAXED);
     mirror_teb_ideal_cpu(t, p->Number);
@@ -1783,8 +2051,17 @@ static WINAPI BOOL tt_SetThreadIdealProcessorEx(HANDLE h, PROCESSOR_NUMBER_ *p, 
 static WINAPI BOOL tt_GetThreadIdealProcessorEx(HANDLE h, PROCESSOR_NUMBER_ *p)
 {
     tt::Ref href; tt_thread *t = thread_of(h, href);
-    if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    const bool remote = !t && href && tt_thread_obj_remote(href.get());
+    if (!t && !remote) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!t) {
+        if (!thread_access_ok(h, 0x840u /* THREAD_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+        std::string d;
+        if (LONG st = tt_rthread_value(href.get(), false, 33, d)) { tt_set_last_nt_error((NTSTATUS)st); return FALSE; }
+        if (d.size() != sizeof *p) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+        memcpy(p, d.data(), sizeof *p);
+        return TRUE;
+    }
     p->Group = 0; p->Number = read_teb_ideal_cpu(t); p->Reserved = 0;
     return TRUE;
 }
@@ -1795,7 +2072,9 @@ static WINAPI BOOL tt_GetThreadIdealProcessorEx(HANDLE h, PROCESSOR_NUMBER_ *p)
 static WINAPI BOOL tt_GetThreadIOPendingFlag(HANDLE h, BOOL *pending)
 {
     tt::Ref href; tt_thread *t = thread_of(h, href);
-    if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    const bool remote = !t && href && tt_thread_obj_remote(href.get());
+    if (!t && !remote) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (remote && !thread_access_ok(h, 0x40u /* THREAD_QUERY_INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     if (!pending) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     *pending = FALSE;
     return TRUE;
@@ -2002,11 +2281,25 @@ void tt_spawn_affinity_adopt(uint64_t m)
 static WINAPI BOOL tt_SetThreadInformation(HANDLE h, int cls, void *info, DWORD size)
 {
     tt::Ref href; tt_thread *t = thread_of(h, href);
-    if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    const bool remote = !t && href && tt_thread_obj_remote(href.get());
+    if (!t && !remote) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!info || cls < 0 || cls > 3) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     /* a THREAD_POWER_THROTTLING_STATE of the wrong size is an invalid parameter on Windows, not a bad length */
     if (size != (cls == 3 ? 12u : 4u)) { tt_set_last_error(cls == 3 ? ERROR_INVALID_PARAMETER : ERROR_BAD_LENGTH); return FALSE; }
     ULONG v[3]; memcpy(v, info, size);
+    if (!t) {
+        if (cls == 2) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        if (!thread_access_ok(h, 0x20u /* THREAD_SET_INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+        if (cls == 1) {
+            LONG p = (LONG)v[0];
+            if (p < 1 || p > 31) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            if (p >= 16 && !tt_privilege_enabled(14)) { tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */); return FALSE; }
+        }
+        static const uint32_t nt_cls[4] = { 24, 25, 42, 49 };
+        std::string d((const char *)v, size);
+        if (LONG st = tt_rthread_value(href.get(), true, nt_cls[cls], d)) { tt_set_last_nt_error((NTSTATUS)st); return FALSE; }
+        return TRUE;
+    }
     switch (cls) {
     case 0:
         if (v[0] > 5) break;
@@ -2051,7 +2344,18 @@ static WINAPI BOOL tt_GetThreadInformation(HANDLE h, int cls, void *info, DWORD 
     /* WOW64 does not pass the ThreadPowerThrottling query on: 32-bit programs get ERROR_INVALID_PARAMETER */
     if (!info || (!TT_64 && cls == 3)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt::Ref href; tt_thread *t = thread_of(h, href);
-    if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    const bool remote = !t && href && tt_thread_obj_remote(href.get());
+    if (!t && !remote) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!t) {
+        if (!thread_access_ok(h, 0x840u /* THREAD_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+        if (!tt_mem_writable(info, size)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        static const uint32_t nt_cls[4] = { 24, 25, 42, 49 };
+        std::string d;
+        if (LONG st = tt_rthread_value(href.get(), false, nt_cls[cls], d)) { tt_set_last_nt_error((NTSTATUS)st); return FALSE; }
+        if (d.size() != size) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+        memcpy(info, d.data(), size);
+        return TRUE;
+    }
     ULONG v[3] = { 0, 0, 0 };
     uint8_t mp = __atomic_load_n(&t->mem_priority, __ATOMIC_RELAXED);
     if (cls == 0) v[0] = mp ? mp - 1u : 5u;
