@@ -1,17 +1,34 @@
-/* LD_PRELOAD between Titania and the OpenGL driver (tests/test_gl_current_1440.c): counts the contexts destroyed and
- * holds a thread inside eglCreateContext. The test program asks through glGetIntegerv with names no driver knows. */
+/* LD_PRELOAD between Titania and the OpenGL driver (tests/test_gl_current_1440.c): counts the contexts destroyed and the
+ * pictures read, keeps two pixels of each picture that is shown and holds a thread inside eglCreateContext. The test program asks through glGetIntegerv with names no driver knows. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <string.h>
 #include <time.h>
 
-enum { DESTROYED = 0x7E01, HOLD, STANDS, GO };   /* (the counter begins at 0 again when it is read) */
-static int destroyed, hold;   /* hold: 0 no, 1 the next creation stops, 2 it stands */
-static void *next[3];
+enum { DESTROYED = 0x7E01, HOLD, STANDS, GO, READS, SWAPS, SHOWN_L, SHOWN_R };   /* (the counters begin at 0 again when they are read) */
+static int destroyed, reads, swaps, shown[2], hold;   /* hold: 0 no, 1 the next creation stops, 2 it stands */
+static void *next[5];
 
+static void read_pixels(int x, int y, int w, int h, unsigned fmt, unsigned type, void *p)
+{
+    __atomic_add_fetch(&reads, 1, __ATOMIC_RELAXED);
+    ((void (*)(int, int, int, int, unsigned, unsigned, void *))next[3])(x, y, w, h, fmt, type, p);
+}
+static unsigned swap(void *d, void *surf)   /* (the tests swap with the window's back buffer bound for reading) */
+{
+    for (int i = 0; i < 2 && next[3]; i++) {
+        unsigned char p[4] = { 1, 2, 3, 4 };
+        ((void (*)(int, int, int, int, unsigned, unsigned, void *))next[3])(i ? 150 : 5, 5, 1, 1, 0x1908 /* GL_RGBA */, 0x1401 /* GL_UNSIGNED_BYTE */, p);
+        shown[i] = p[0] << 16 | p[1] << 8 | p[2];
+    }
+    __atomic_add_fetch(&swaps, 1, __ATOMIC_RELEASE);
+    return ((unsigned (*)(void *, void *))next[4])(d, surf);
+}
 static void get_int(unsigned name, int *v)
 {
-    if (name == DESTROYED) *v = __atomic_exchange_n(&destroyed, 0, __ATOMIC_RELAXED);
+    int *n = name == DESTROYED ? &destroyed : name == READS ? &reads : name == SWAPS ? &swaps : 0;
+    if (n) *v = __atomic_exchange_n(n, 0, __ATOMIC_ACQ_REL);
+    else if (name == SHOWN_L || name == SHOWN_R) *v = shown[name - SHOWN_L];
     else if (name == HOLD) __atomic_store_n(&hold, 1, __ATOMIC_RELEASE);
     else if (name == GO) __atomic_store_n(&hold, 0, __ATOMIC_RELEASE);
     else if (name == STANDS) *v = __atomic_load_n(&hold, __ATOMIC_ACQUIRE) == 2;
@@ -33,12 +50,13 @@ static void *create(void *d, void *cfg, void *share, const int *a)
 void *dlsym(void *lib, const char *name)
 {
     static const struct { const char *name; void *own; } f[] = { { "glGetIntegerv", (void *)get_int },
-        { "eglDestroyContext", (void *)destroy }, { "eglCreateContext", (void *)create } };
+        { "eglDestroyContext", (void *)destroy }, { "eglCreateContext", (void *)create },
+        { "glReadPixels", (void *)read_pixels }, { "eglSwapBuffers", (void *)swap } };
     static void *(*real)(void *, const char *);
     if (!real) real = (void *(*)(void *, const char *))dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.34");
     if (!real) real = (void *(*)(void *, const char *))dlvsym(RTLD_NEXT, "dlsym", sizeof(void *) == 8 ? "GLIBC_2.2.5" : "GLIBC_2.0");
     void *p = real(lib, name);
-    for (int i = 0; p && i < 3; i++)
+    for (int i = 0; p && i < 5; i++)
         if (!next[i] && !strcmp(name, f[i].name)) { next[i] = p; return f[i].own; }   /* (the first who asks is Titania) */
     return p;
 }
