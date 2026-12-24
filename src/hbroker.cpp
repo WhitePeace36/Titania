@@ -83,8 +83,8 @@ extern bool tt_xembed_wants_redirect(uint32_t parent);           /* xwindow.cpp 
 DWORD tt_dbg_serve(int op, uint32_t arg, int fd, pid_t sender, uint32_t *out);   /* debugapi.cpp */
 void tt_dbg_answered(int op);                                                     /* debugapi.cpp */
 DWORD tt_job_serve(uint32_t id, uint32_t flags, pid_t child, pid_t sender, uint32_t *out, int *life);   /* spawn.cpp */
-bool tt_job_facts_serve(uint32_t id, uint32_t cls, uint32_t from, pid_t sender, void *out, size_t n);
-constexpr uint32_t JOB_FACTS = 0x80000005u;   /* HB_JOB: m.access the class | the first process << 8; the answer in path */
+bool tt_job_ask_serve(uint32_t id, uint32_t op, uint32_t arg, pid_t sender, int fd, void *io, size_t n, uint32_t *st, int *life);
+constexpr uint32_t JOB_ASK = 0x80000010u;     /* HB_JOB, from here on: spawn.cpp JOB_FACTS, ...; m.access the argument, path both ways */
 constexpr uint32_t JOB_LIFELINE = 0x80000003u;   /* HB_JOB: the sender's job has us; fd is ours to keep (tt_hbroker_job_lifeline) */
 int tt_process_token_fd(void);   /* security_access.cpp */
 void tt_suspend_process_threads(bool resume, std::vector<DWORD> *resumed = nullptr);   /* process_thread.cpp */
@@ -836,12 +836,14 @@ int serve(int c, bool need_pidfd)
             if (fd >= 0 && (fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY) tt_own_exit_by_job();   /* (else: job_keep_members') */
             return SV_CLOSE;
         }
-        if (fd >= 0) close(fd);
-        fd = -1;
-        if (m.flags == JOB_FACTS) {
-            if (!tt_job_facts_serve(m.handle, m.access & 0xFFu, m.access >> 8, sender, r.path, sizeof r.path)) r.status = ERROR_INVALID_HANDLE;
+        if (m.flags >= JOB_ASK) {
+            memcpy(r.path, m.path, sizeof r.path);
+            if (!tt_job_ask_serve(m.handle, m.flags, m.access, sender, fd, r.path, sizeof r.path, &r.handle, &out_fd)) r.status = ERROR_INVALID_HANDLE;
+            fd = -1;   /* (taken) */
             break;
         }
+        if (fd >= 0) close(fd);
+        fd = -1;
         r.status = (int32_t)tt_job_serve(m.handle, m.flags, (pid_t)m.access, sender, &r.handle, &out_fd);
         break;
     case HB_VM: {
@@ -2008,14 +2010,19 @@ DWORD tt_hbroker_job(pid_t holder, uint32_t id, pid_t child, uint32_t flags, uin
     *out = r.handle;
     return 0;
 }
-/* what the holder of our job says of it (spawn.cpp job_facts); false: nothing */
-bool tt_hbroker_job_facts(pid_t holder, uint32_t id, uint32_t cls, uint32_t from, void *out, size_t n)
+/* a question or an order for the process that holds a job (spawn.cpp job_ask, tt_job_ask_serve). io (n bytes): the request, then the
+ * answer; false: it is gone, or does not know the job or us */
+bool tt_hbroker_job_ask(pid_t holder, uint32_t id, uint32_t op, uint32_t arg, int fd, void *io, size_t n, uint32_t *st, int *life)
 {
-    hb_msg m = {}; m.op = HB_JOB; m.handle = id; m.flags = JOB_FACTS; m.access = cls | from << 8;
+    hb_msg m = {}; m.op = HB_JOB; m.handle = id; m.flags = op; m.access = arg;
+    if (n > sizeof m.path) return false;
+    if (n) memcpy(m.path, io, n);
     hb_msg r; int rfd;
-    const bool ok = !call(holder, m, -1, &r, &rfd) && n <= sizeof r.path;
+    const bool ok = !call(holder, m, fd, &r, &rfd);
+    if (ok && life) { *life = rfd; rfd = -1; }
     if (rfd >= 0) close(rfd);
-    if (ok) memcpy(out, r.path, n);
+    if (ok && n) memcpy(io, r.path, n);
+    if (ok && st) *st = r.handle;
     return ok;
 }
 /* the life pipe's end of a job for the process pid (spawn.cpp job_lifelines_locked, job_keep_members), which keeps it open. It
