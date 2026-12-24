@@ -16,6 +16,7 @@
  *   partly     a buffer is only looked at as far as data waits for it (F1)
  *   rules      every kind of bad page, for TCP, AF_UNIX and UDP, with data waiting and without (run 18 sweep216 badpage_*,
  *              x64 = x86)
+ *   locked     the pages of a pending receive lose their rights or are freed; more than 16 buffers (NETST-20, NETST-25)
  *   waitall    MSG_WAITALL when SO_RCVTIMEO runs out, and ReadFile, which SO_RCVTIMEO does not end (run 18 sweep216 waitall.*,
  *              filesock.*, x64 = x86)
  *   null       a NULL buffer with a length is such a page (sweep162 arrays.*, arrays_overlapped.* NULL_buffer_length_5)
@@ -615,8 +616,8 @@ static void part_rules(void)
     FAILS(recv(c, none, 8, 0), WSAECONNABORTED);
     closesocket(c); closesocket(s);
     /* The page of a receive that waits (a WSARecv with OVERLAPPED, a recv in another thread) goes away before the data comes: the
-     * connection lives and no byte is lost. (Whether the receive itself takes the data, because Windows locks its pages, or ends with
-     * 10014 is not recorded: NETST-20.) */
+     * connection lives and no byte is lost. A pending WSARecv on TCP takes the data all the same, as Windows locks its pages (NETST-20, run20
+     * sweep321 q1440.recv.waiting.*); for the others it is not recorded whether they do or end with 10014. */
     for (int way = 0; way < 2; way++) for (int k = 0; k < 3; k++) {
         char all[16] = "", what[32]; WSAEVENT ev = WSACreateEvent(); int n; u_long nb = 1; static struct taker tk; HANDLE t = NULL;
         sprintf(what, "%s %s", kn[k], way ? "recv" : "WSARecv");
@@ -638,12 +639,56 @@ static void part_rules(void)
         if (way) got = tk.n;
         VirtualProtect(pg, 0x1000, PAGE_READWRITE, &old);
         if (took) memcpy(all, pg, n = (int)min(got, 16)); else { ioctlsocket(c, FIONBIO, &nb); n = recv(c, all, sizeof all, 0); }
-        CHECK((took || e == WSAEFAULT) && n == 10 && !memcmp(all, "0123456789", 10), "%s, page gone: error %d, then %d bytes, error %d", what, e, n, WSAGetLastError());
+        CHECK((took || ((way || k) && e == WSAEFAULT)) && n == 10 && !memcmp(all, "0123456789", 10), "%s, page gone: error %d, then %d bytes, error %d", what, e, n, WSAGetLastError());
         CHECK(send(s, "again", 5, 0) == 5, "%s: the peer sends", what); queued(c, 5);
         n = recv(c, all, sizeof all, 0); int back = k < 2 ? send(c, "back", 4, 0) : 4;
         CHECK(n == 5 && back == 4, "%s goes on: %d, own send %d, error %d", what, n, back, WSAGetLastError());
         if (t) CloseHandle(t);
         WSACloseEvent(ev); CloseHandle(ov.hEvent); closesocket(c); closesocket(s); VirtualFree(pg, 0, MEM_RELEASE);
+    }
+}
+
+/* NETST-20, NETST-25: run20 sweep321 q1440.recv.waiting.*, .data_waits.WSARecv.overlapped.*, .no_data_yet.* */
+static void part_locked(void)
+{
+    static const char *const cn[] = { "WSARecv", "WSARecv of 17 buffers", "ReadFile" }, *const gn[] = { "NOACCESS", "READONLY", "VirtualFree" };
+    for (int f = 0; f < 3; f++) for (int g = 0; g < 3; g++) {
+        SOCKET c, s; WSABUF wb[17]; WSAOVERLAPPED ov = { 0 }; DWORD old, got = 0, fl = 0; char b[4]; u_long nb = 1;
+        char *pg = VirtualAlloc(NULL, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE), *at = pg + 0x1000 - 4;   /* (over two pages) */
+        tcp_pair(&c, &s);
+        ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        for (int i = 0; i < 17; i++) wb[i] = f ? (WSABUF){ 1, at + i } : (WSABUF){ 17, at };
+        if (f < 2) FAILS(WSARecv(c, wb, f ? 17 : 1, NULL, &fl, &ov, NULL), WSA_IO_PENDING);
+        else CHECK(!ReadFile((HANDLE)c, at, 17, NULL, (OVERLAPPED *)&ov) && GetLastError() == ERROR_IO_PENDING, "ReadFile: %lu", GetLastError());
+        CHECK(g == 2 ? VirtualFree(pg, 0, MEM_RELEASE) : VirtualProtect(pg, 0x2000, g ? PAGE_READONLY : PAGE_NOACCESS, &old), "%s", gn[g]);
+        CHECK(send(s, "0123456789", 10, 0) == 10 && !WaitForSingleObject(ov.hEvent, 3000), "%s, %s: it ends", cn[f], gn[g]);
+        BOOL ok = WSAGetOverlappedResult(c, &ov, &got, FALSE, &fl); int e = ok ? 0 : WSAGetLastError();
+        if (g < 2) VirtualProtect(pg, 0x2000, PAGE_READWRITE, &old);
+        CHECK(ok && got == 10 && (g == 2 || !memcmp(at, "0123456789\0", 11)), "%s, %s: error %d, %lu bytes, %.10s", cn[f], gn[g], e, got, g < 2 ? at : "");
+        ioctlsocket(c, FIONBIO, &nb);
+        FAILS(recv(c, b, 4, 0), WSAEWOULDBLOCK);
+        CHECK(send(s, "x", 1, 0) == 1, "send"); queued(c, 1);
+        CHECK(recv(c, b, 4, 0) == 1 && *b == 'x', "%s, %s: one more byte", cn[f], gn[g]);
+        CloseHandle(ov.hEvent); closesocket(c); closesocket(s); if (g < 2) VirtualFree(pg, 0, MEM_RELEASE);
+    }
+    /* a page that was bad before the call: 10053 with data there, 10014 without or with MSG_WAITALL or MSG_PEEK */
+    for (int n = 1; n < 18; n += 16) for (int k = 0; k < 4; k++) for (int over = 0; over < 2; over++) {
+        SOCKET c, s; WSABUF wb[17]; WSAOVERLAPPED ov = { 0 }; DWORD got = 0, fl = k == 2 ? MSG_WAITALL : k == 3 ? MSG_PEEK : 0; char b[16]; u_long nb = 1; int want = k == 1 ? WSAECONNABORTED : WSAEFAULT;
+        char *pg = VirtualAlloc(NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+        if (n == 17 && k > 1) continue;   /* (not recorded) */
+        tcp_pair(&c, &s);
+        ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        for (int i = 0; i < 17; i++) wb[i] = (WSABUF){ n == 1 ? 17 : 1, pg + i };
+        if (k) { CHECK(send(s, "0123456789", 10, 0) == 10, "send"); queued(c, 10); }
+        FAILS(WSARecv(c, wb, n, &got, &fl, over ? &ov : NULL, NULL), want);
+        ioctlsocket(c, FIONBIO, &nb);
+        if (k == 1) { FAILS(recv(c, b, 16, 0), WSAECONNABORTED); FAILS(send(s, "x", 1, 0), WSAECONNRESET); }
+        else {
+            if (!k) { CHECK(send(s, "0123456789", 10, 0) == 10, "send"); queued(c, 10); }
+            int r = recv(c, b, 16, 0);
+            CHECK(r == 10, "%d buffers, case %d, overlapped %d: then %d, error %d", n, k, over, r, WSAGetLastError());
+        }
+        CloseHandle(ov.hEvent); closesocket(c); closesocket(s); VirtualFree(pg, 0, MEM_RELEASE);
     }
 }
 
@@ -862,7 +907,7 @@ int main(int argc, char **argv)
     static const struct { const char *name; void (*fn)(void); } parts[] = {
         { "timeout", part_timeout }, { "readfile", part_readfile }, { "fionread", part_fionread }, { "idle", part_idle },
         { "connect", part_connect }, { "waiter", part_waiter }, { "watch", part_watch },
-        { "badpage", part_badpage }, { "partly", part_partly }, { "null", part_null }, { "rules", part_rules }, { "waitall", part_waitall }, { "fresh", part_fresh },
+        { "badpage", part_badpage }, { "partly", part_partly }, { "null", part_null }, { "rules", part_rules }, { "locked", part_locked }, { "waitall", part_waitall }, { "fresh", part_fresh },
         { "limit", part_limit }, { "send", part_send } };
     WSADATA wd;
     CHECK(!WSAStartup(MAKEWORD(2, 2), &wd), "WSAStartup");

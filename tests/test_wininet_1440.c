@@ -3,7 +3,8 @@
  * Wave 1440, WinINet and WinHTTP as launchers and updaters use them, against servers inside this program on 127.0.0.1:
  *   credentials  SNU-1: name and password set with InternetSetOption after a 401 or 407 are sent, never to another server
  *   verbs        HC-3: a verb with a line break is refused, a referrer with one is not
- *                (q1440.winhttp.OpenRequest.verb_CRLF, .verb_blank, .verb_trailing_CRLF, .referrer_CRLF, .referrer_LF)
+ *                (q1440.winhttp.OpenRequest.verb_CRLF, .verb_blank, .verb_trailing_CRLF, .referrer_CRLF, .referrer_LF);
+ *                W19-114, WNET-10: the verbs of q1440.verbs.*
  *   proxies      SNU-2: a proxy set after InternetOpen is used, on the session and for the process; WNET-4 to 8: its exceptions,
  *                flags that switch it off, a named connection, a handle that is no session, a list without the scheme
  *   numbers      CONST-4: INTERNET_PER_CONN_* 6 to 10 as in wininet.h
@@ -239,7 +240,6 @@ static void verbs(void)
         SetLastError(0);
         void *r = WinHttpOpenRequest(c, bad[i], L"/", NULL, NULL, NULL, 0);
         CHECK(!r && GetLastError() == 87, "WinHTTP, verb %d: %p, error %lu", i, r, GetLastError());
-        if (i == 3) break;   /* a blank in WinINet: nothing recorded */
         char a[64];
         WideCharToMultiByte(CP_ACP, 0, bad[i], -1, a, sizeof a, NULL, NULL);
         SetLastError(0);
@@ -249,7 +249,25 @@ static void verbs(void)
         r = HttpOpenRequestA(ic, a, "/", NULL, NULL, NULL, 0, 0);
         CHECK(!r && GetLastError() == 87, "WinINet A, verb %d: %p, error %lu", i, r, GetLastError());
     }
-    static const WCHAR *const edge[] = { L"GET ", L" GET" };   /* not recorded: accepted as before */
+    /* run20 sweep317 q1440.verbs.*: what goes out, NULL: 87 */
+    static const struct { const char *verb, *inet, *http; } v[] = {
+        { "GET", "GET", "GET" }, { "get", "get", "GET" }, { "", "GET", "GET" }, { NULL, "GET", "GET" }, { "GET ", "GET", "GET" }, { " GET", "GET", "GET" }, { "GET\t", "GET", "GET" },
+        { "G ET", NULL, NULL }, { "\nGET", NULL, NULL }, { "GET\r", NULL, NULL }, { "GET\nX: y", NULL, NULL }, { "GET /z HTTP/1.1", NULL, NULL }, { "G\xC4T", NULL, NULL }, { "G:T", "G:T", NULL },
+        { "AVERYLONGVERBAVERYLONGVERBAVERYLONGVERB", "AVERYLONGVERBAVERYLONGVERBAVERYLONGVERB", "AVERYLONGVERBAVERYLONGVERBAVERYLONGVERB" } };
+    for (int i = 0; i < (int)(sizeof v / sizeof *v); i++) for (int f = 0; f < 3; f++) {
+        static const char *const fn[] = { "HttpOpenRequestA", "HttpOpenRequestW", "WinHttpOpenRequest" };
+        const char *want = f == 2 ? v[i].http : v[i].inet; WCHAR w[64]; char line[64];
+        if (v[i].verb) MultiByteToWideChar(1252, 0, v[i].verb, -1, w, 64);
+        SetLastError(0);
+        void *r = f == 0 ? HttpOpenRequestA(ic, v[i].verb, "/x", NULL, NULL, NULL, 0, 0) : f == 1 ? HttpOpenRequestW(ic, v[i].verb ? w : NULL, L"/x", NULL, NULL, NULL, 0, 0) : WinHttpOpenRequest(c, v[i].verb ? w : NULL, L"/x", NULL, NULL, NULL, 0);
+        DWORD e = GetLastError();
+        *seen_head = 0; *line = 0;
+        if (want) sprintf(line, "%s /x HTTP/1.1\r\n", want);
+        if (r) CHECK(f == 2 ? WinHttpSendRequest(r, NULL, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(r, NULL) : HttpSendRequestA(r, NULL, 0, NULL, 0), "%s, verb %d is sent: %lu", fn[f], i, GetLastError());
+        CHECK(want ? r && !strncmp(seen_head, line, strlen(line)) : !r && e == 87, "%s, verb %d: %p, error %lu, sent \"%.60s\"", fn[f], i, r, e, seen_head);
+        if (r) f == 2 ? WinHttpCloseHandle(r) : InternetCloseHandle(r);
+    }
+    static const WCHAR *const edge[] = { L"GET ", L" GET" };   /* accepted */
     for (int i = 0; i < 2; i++) { void *r = WinHttpOpenRequest(c, edge[i], L"/", NULL, NULL, NULL, 0); CHECK(r != NULL, "a blank at an edge, %d: %lu", i, GetLastError()); WinHttpCloseHandle(r); }
     /* referrer_plain, referrer_CRLF, referrer_LF: accepted, the second line goes out */
     static const struct { const WCHAR *ref; const char *wire; } t[] = { { L"http://a/", "\r\nReferer: http://a/\r\n" }, { L"http://a/\r\nX-I: 1", "\r\nReferer: http://a/\r\nX-I: 1\r\n" }, { L"http://a/\nX-I: 1", "\r\nReferer: http://a/\nX-I: 1\r\n" } };

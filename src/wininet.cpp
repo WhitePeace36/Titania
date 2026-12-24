@@ -17,6 +17,8 @@
 #include "util/fd_io.h"
 #include "util/flock_ns.h"
 #include "util/fnv1a.h"
+#include "util/guest_copy.h"
+#include "util/http_verb.h"
 #include "util/io_threads.h"
 #include "util/k32_alloc.h"
 #include "util/poll_eintr.h"
@@ -296,6 +298,7 @@ struct inet {
     std::string user, pass, proxy_user, proxy_pass;                /* connect, request (its own win); mu */
     std::string verb, url; bool secure = false;                     /* request */
     std::atomic<bool> send_ex_failed{false};
+    std::atomic<int> writes{0};          /* InternetWriteFile calls whose job waits for the network: a later one goes behind them */
     std::atomic<bool> received{false};   /* request: HttpSendRequest / HttpEndRequest got the headers; cleared by the next send */
     std::vector<std::pair<std::string, std::string>> headers;
     tt_http_req *req = nullptr;
@@ -603,12 +606,12 @@ void pick_credentials(inet *h, tt_http_req *r)
 bool start(inet *h, const std::string &extra_headers, const void *body, DWORD body_len, DWORD total)
 {
     if (__atomic_load_n(&h->closed, __ATOMIC_SEQ_CST)) { tt_set_last_error(ERR(17) /* OPERATION_CANCELLED */); return false; }
-    std::string up_copy;
+    tt::TryBuf up_copy;
     if (body_len) {
         if (!body) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
         if (body_len > TT_HTTP_UPLOAD_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
         if (!tt_mem_readable(body, body_len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
-        up_copy.assign((const char *)body, body_len);
+        if (!up_copy.append(body, body_len)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
     }
     tt_http_req *r = h->req;
     pthread_mutex_lock(&r->start_mu);
@@ -1366,9 +1369,10 @@ static WINAPI HANDLE tt_InternetConnectA(HANDLE s, const char *h, WORD p, const 
 
 static href open_request_from(inet *ch, const std::string &verb, const std::string &object, const std::string &referrer, const std::string &accept, DWORD flags, DWORD_PTR ctx)
 {
-    if (has_crlf(verb)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return {}; }   /* it would add headers of its own */
+    std::string v = verb;
+    if (!tt_http_verb(v, false)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return {}; }
     href h = create(K_REQUEST, ch, ctx);
-    h->verb = verb.empty() ? "GET" : verb;
+    h->verb = std::move(v);
     h->flags = flags;
     h->secure = flags & 0x00800000;   /* INTERNET_FLAG_SECURE */
     WORD port = ch->port ? ch->port : h->secure ? 443 : 80;
@@ -1599,6 +1603,26 @@ static WINAPI BOOL tt_HttpSendRequestExA(HANDLE r, inet_buffers<char> *in, void 
     if (out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     (void)f; (void)c; return send_ex(r, in);
 }
+/* a piece of the request's body; waits for the network */
+static DWORD write_piece(inet *h, const void *buf, DWORD n, DWORD *written)
+{
+    notify(h, 30 /* SENDING_REQUEST */, nullptr, 0);
+    pthread_mutex_lock(&h->mu);
+    const bool closing = h->io_closing || __atomic_load_n(&h->closed, __ATOMIC_ACQUIRE);
+    if (!closing) h->io.enter();   /* a close waits until the program's memory is no longer used, as in InternetReadFile */
+    pthread_mutex_unlock(&h->mu);
+    if (closing) return ERR(17);
+    tt_http_err why;
+    const bool ok = tt_http_write(h->req, buf, n, h->send_ms > 0 ? h->send_ms : 0, &why);
+    if (ok) tt_poke(written, n);
+    pthread_mutex_lock(&h->mu);
+    h->io_leave();
+    pthread_mutex_unlock(&h->mu);
+    if (!ok) return why == TT_HTTP_OK ? (DWORD)ERROR_NOT_ENOUGH_MEMORY : map_err(why);
+    DWORD sent = n;
+    notify(h, 31 /* REQUEST_SENT */, &sent, sizeof sent);
+    return 0;
+}
 static WINAPI BOOL tt_InternetWriteFile(HANDLE r, const void *buf, DWORD n, DWORD *written)
 {
     href h = get(r);
@@ -1628,12 +1652,14 @@ static WINAPI BOOL tt_InternetWriteFile(HANDLE r, const void *buf, DWORD n, DWOR
     }
     if (h->kind != K_REQUEST) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return FALSE; }
     if (!h->req || !tt_http_is_started(h->req)) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_STATE); return FALSE; }
-    notify(h.get(), 30 /* SENDING_REQUEST */, nullptr, 0);
-    if (!tt_http_write(h->req, buf, n)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    DWORD sent = n;
-    notify(h.get(), 31 /* REQUEST_SENT */, &sent, sizeof sent);
-    *written = n;
-    return TRUE;
+    inet *hp = h.get();
+    if (hp->async && (hp->writes.load(std::memory_order_acquire) || tt_http_write_waits(hp->req, n))) {
+        hp->writes++;
+        return run(hp, [hp, buf, n, written] { DWORD e = write_piece(hp, buf, n, written); hp->writes--; return e; });
+    }
+    DWORD e = write_piece(hp, buf, n, written);
+    if (e) tt_set_last_error(e);
+    return !e;
 }
 static BOOL end_request(void *r)
 {
