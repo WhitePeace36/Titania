@@ -1066,7 +1066,6 @@ static void focus_event(tt_window *w, bool focused)
                 pthread_mutex_unlock(&input_state_lock);
                 tt_wl_pointer_unlock_nowarp();
                 tt_wnf_foreground(false);
-                tt_dinput_ff_focus_lost();
             }
         }
         /* an embedded child of another process under it loses the focus and the capture (it is told) */
@@ -1074,6 +1073,7 @@ static void focus_event(tt_window *w, bool focused)
             HWND exp_g = gone;
             __atomic_compare_exchange_n(&focus_hwnd, &exp_g, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
         }
+        tt_dinput_ff_focus_lost();   /* also when the program gave active_hwnd up itself before (SW_MINIMIZE, SW_HIDE) */
     }
 }
 /* for raw input, which does not wait for low-level hooks: neither does this (or input is lost after a switch to the game) */

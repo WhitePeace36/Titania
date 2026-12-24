@@ -999,7 +999,8 @@ static void release_held(bool keys)
 /* "If foreground access is granted, the device is automatically unacquired when the associated window moves to the background"
  * (learn.microsoft.com, IDirectInputDevice8::SetCooperativeLevel). A device that can play effects at once, not at the
  * program's next call, which may not come before it is in the foreground again: the wheel pulled until then.
- * focus_event calls it once the active window is gone; the focus can also leave another window of the program */
+ * Called without locks once the keyboard focus has left a window or the active one is destroyed; the device's own window can
+ * still be active then (the focus left another window of the program) */
 void tt_dinput_ff_focus_lost(void)
 {
     std::vector<ff_stops> stops;

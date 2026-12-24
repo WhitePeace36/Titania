@@ -206,9 +206,30 @@ static int told(const char *what)
     for (const char *p = file_text("input/event1.ff"); (p = strstr(p, what)); p++) n++;
     return n;
 }
+static BOOL (WINAPI *input)(HWND, int, int, int);
+static IDirectInputDevice8A *stick;
+static IDirectInputEffect *pull;
+static int stops;
+/* the pad has been told once since then that the force ends (without a DirectInput call of the program) */
+#define STOPPED(what) do { int n_ = told("play 0 0\n") - stops; CHECK(n_ == 1, "%s %d: %d stops", what, i, n_); } while (0)
+static void start_for(HWND h)                      /* h has the keyboard focus and the stick, which pulls */
+{
+    IDirectInputDevice8_Unacquire(stick);
+    CHECK_HR(IDirectInputDevice8_SetCooperativeLevel(stick, h, DISCL_EXCLUSIVE | DISCL_FOREGROUND), DI_OK);
+    input(h, 5, 1, 0);
+    CHECK_HR(IDirectInputDevice8_Acquire(stick), DI_OK);
+    CHECK_HR(IDirectInputEffect_Start(pull, 1, 0), DI_OK);
+    stops = told("play 0 0\n");
+}
+static WNDPROC static_proc;
+static LRESULT CALLBACK starts_late(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_DESTROY) start_for(h);
+    return CallWindowProcA(static_proc, h, m, wp, lp);
+}
 static void test_force(void)
 {
-    BOOL (WINAPI *input)(HWND, int, int, int) = (void *)GetProcAddress(GetModuleHandleA("user32.dll"), "TitaniaTestHostInput");
+    input = (void *)GetProcAddress(GetModuleHandleA("user32.dll"), "TitaniaTestHostInput");
     HWND w[2];
     for (int i = 0; i < 2; i++) w[i] = CreateWindowA("static", "dinput", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
     cmd("plug event1 stick");
@@ -255,7 +276,7 @@ static void test_force(void)
     CHECK(input && input(w[0], 5, 1, 0), "TitaniaTestHostInput");
     CHECK_HR(IDirectInputDevice8_Acquire(j), DI_OK);
     CHECK_HR(IDirectInputEffect_Start(f, 1, 0), DI_OK);
-    int stops = told("play 0 0\n");
+    stops = told("play 0 0\n");
     LONG x;
     /* it leaves another window of the program: this one is still active */
     HWND splash = CreateWindowA("static", "splash", WS_POPUP | WS_VISIBLE | WS_DISABLED, 0, 0, 50, 50, NULL, NULL, NULL, NULL);
@@ -278,6 +299,28 @@ static void test_force(void)
     input(w[0], 5, 0, 0); input(w[0], 5, 1, 0);
     CHECK_HR(IDirectInputDevice8_Acquire(j), DI_OK);
     CHECK_HR(state_x(j, &x), DI_OK);
+
+    /* the program gives up the active window itself, before the focus leaves it */
+    static const int away[] = { SW_MINIMIZE, SW_HIDE };
+    stick = j; pull = f;
+    for (int i = 0; i < 2; i++) {
+        start_for(w[0]);
+        ShowWindow(w[0], away[i]);
+        CHECK(GetActiveWindow() != w[0], "ShowWindow %d", away[i]);
+        input(w[0], 5, 0, 0);
+        STOPPED("ShowWindow");
+        ShowWindow(w[0], SW_RESTORE);
+    }
+    /* the window is destroyed and another one gets active; the second one was active again in its WM_DESTROY */
+    for (int i = 0; i < 2; i++) {
+        w[1] = CreateWindowA("static", "game", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
+        if (i) static_proc = (WNDPROC)SetWindowLongPtrA(w[1], GWLP_WNDPROC, (LONG_PTR)starts_late);
+        else start_for(w[1]);
+        DestroyWindow(w[1]);
+        STOPPED("destroyed");
+    }
+    start_for(w[0]);
+    CHECK_HR(IDirectInputEffect_Stop(f), DI_OK);
 
     /* PLUG-18: evdev takes 1 to 32767 ms, 0 is endless */
     static const struct { DWORD us, n; const char *upload, *play; } len[] = {
@@ -310,6 +353,11 @@ static void test_force(void)
     CHECK(st == 0, "status after the replug: %#lx", st);
     CHECK_HR(IDirectInputEffect_Start(f, 1, 0), DI_OK);
     CHECK(told("upload 0 ") == up + 1, "Start after the replug: %s", text);
+    /* the last window is destroyed */
+    stops = told("play 0 0\n");
+    DestroyWindow(w[0]);
+    int i = 2;
+    STOPPED("destroyed");
     IDirectInputEffect_Release(f);
     IDirectInputDevice8_Release(j);
 }
