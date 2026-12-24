@@ -40,6 +40,7 @@
 #include "seh_diag.h"
 #include "util/sa_copy.h"
 #include "util/handle_rights.h"
+#include "util/iosb_store.h"
 #include "fingerprint.h"
 #include "iphlpapi_shared.h"
 #include "display.h"
@@ -832,7 +833,7 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
     /* the caller's IO_STATUS_BLOCK is written by a successful open only (sweep183 open.*) */
     struct IoOnSuccess {
         IOSB *to, v = { { (NTSTATUS_)0xC0000001 }, 0 };
-        ~IoOnSuccess() { if (v.Status >= 0) { memcpy(&to->Status, &v.Status, sizeof v.Status); memcpy(&to->Information, &v.Information, sizeof v.Information); } }
+        ~IoOnSuccess() { if (v.Status >= 0) tt_iosb_store(to, v.Status, v.Information); }
     } iosb = { io_out };
     IOSB *const io = &iosb.v;
     if (NTSTATUS_ st = oa_misaligned(oa)) return st;
@@ -2944,10 +2945,7 @@ static WINAPI NTSTATUS_ tt_NtFlushBuffersFileEx(HANDLE h, ULONG flags, void *par
             if (int e = tt_fd_sync(o->u.file.fd, flags == 1 || flags == 4)) flush_st = win32_to_status(tt_errno_to_win(e));
         }
     }
-    IOSB out = {};
-    out.Status = flush_st;
-    out.Information = 0;
-    memcpy(io, &out, sizeof out);
+    tt_iosb_store(io, flush_st, 0);
     return flush_st;
 }
 static WINAPI NTSTATUS_ tt_NtFlushBuffersFile(HANDLE h, IOSB *io)
@@ -8152,7 +8150,7 @@ static WINAPI NTSTATUS_ tt_NtNotifyChangeMultipleKeys(HANDLE k, ULONG count, OBJ
     if (sub) tt_handle_close(sub);
     if (((ULONG)st & 0xFFFF0000u) == 0xC0070000u) return reg_status((LONG)((ULONG)st & 0xFFFF));
     if (async) return st;
-    if (io) { IOSB done = {}; done.Status = st; memcpy((void *)io, &done, sizeof done); }
+    if (io) tt_iosb_store(io, st, 0);
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS_ tt_NtNotifyChangeKey(HANDLE k, HANDLE event, void *apc, void *ctx, IOSB *io, ULONG filter, BOOLEAN subtree, void *buf, ULONG len, BOOLEAN async)
