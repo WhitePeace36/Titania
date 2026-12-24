@@ -29,6 +29,7 @@
  */
 #include "stack_room.h"
 #include "titania.h"
+#include "util/host_name.h"
 #include "module_lookup.h"
 #include "util/unwind_undo.h"
 #include <dirent.h>
@@ -408,7 +409,6 @@ HOST void *NtCurrentTeb(void) { tt_ensure_thread(); return tt_teb(); }
 extern NTSTATUS tt_utf8_to_utf16_n(WCHAR *, ULONG, ULONG *, const char *, ULONG);
 extern NTSTATUS tt_utf16_to_utf8_n(char *, ULONG, ULONG *, const WCHAR *, ULONG);
 extern NTSTATUS tt_nt_to_unix_path(const WCHAR *nt, UINT disposition, std::string &out);
-extern std::string tt_host_to_nt_path(const std::string &host);
 HOST DWORD ntdll_umbstowcs(const char *src, DWORD srclen, WCHAR *dst, DWORD dstlen)
 {
     ULONG r = 0;

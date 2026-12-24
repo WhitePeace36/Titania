@@ -49,4 +49,9 @@ static inline std::basic_string<WCHAR> tt_win_name_of_host(const std::string &ho
     return wstr();
 }
 
+/* Host Linux path -> UTF-8 Windows DOS or NT (\??\) path that re-opens the exact same file (implemented in
+ * src/proton_ntdll.cpp): uses Sysnative on i386 for 64-bit system32 and \\?\ for trailing dots/spaces. */
+std::string tt_host_to_dos_path(const std::string &host);
+std::string tt_host_to_nt_path(const std::string &host);
+
 #endif

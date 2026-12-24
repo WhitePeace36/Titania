@@ -6804,8 +6804,16 @@ static bool check_exe_local_redirect(const char *name, bool known, bool from_api
     char bn[tt::module_name_max];
     base_name_lower(name, bn, sizeof bn, false);
     if (!bn[0]) return false;
-    if (mode == 2 && file_exists_ci(g_exe_local_dir, bn, out, outsz)) return true;
-    return file_exists_ci(g_exe_app_dir, bn, out, outsz);
+    size_t bl = strlen(bn);
+    if (bn[bl - 1] == '.') bn[--bl] = 0;
+    else if (!strchr(bn, '.') && bl + 4 < sizeof bn) memcpy(bn + bl, ".dll", 5);
+    if (!bn[0]) return false;
+    auto is_reg = [](const char *p) {
+        struct stat st;
+        return stat(p, &st) == 0 && S_ISREG(st.st_mode) && access(p, R_OK) == 0;
+    };
+    if (mode == 2 && file_exists_ci(g_exe_local_dir, bn, out, outsz) && is_reg(out)) return true;
+    return file_exists_ci(g_exe_app_dir, bn, out, outsz) && is_reg(out);
 }
 
 static void d3d_without_device(tt_module *m);   /* below, at steam_redirect */
@@ -7263,12 +7271,12 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
      * tt_process_attach_all finishes and releases tt_loader_lock (GFX-22). */
     if (new_builtin && !strcmp(lname, "dcomp")) {
         extern void tt_dcomp_attach(void);
-        if (__atomic_load_n(&processes_attached, __ATOMIC_ACQUIRE)) {
+        if (__atomic_load_n(&processes_attached, __ATOMIC_SEQ_CST)) {
             tt_dcomp_attach();
         } else {
-            __atomic_store_n(&dcomp_attach_pending, true, __ATOMIC_RELEASE);
-            if (__atomic_load_n(&processes_attached, __ATOMIC_ACQUIRE) &&
-                __atomic_exchange_n(&dcomp_attach_pending, false, __ATOMIC_ACQ_REL))
+            __atomic_store_n(&dcomp_attach_pending, true, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&processes_attached, __ATOMIC_SEQ_CST) &&
+                __atomic_exchange_n(&dcomp_attach_pending, false, __ATOMIC_SEQ_CST))
                 tt_dcomp_attach();
         }
     }
@@ -10098,8 +10106,16 @@ static bool init_module_rec(tt_module *m, std::vector<tt_module *> &visiting, vo
         if (m->ldr->DdagNode) __atomic_store_n(&m->ldr->DdagNode->State, LdrModulesInitializing, __ATOMIC_RELEASE);
         if (m != tt_main_module && !m->exe_as_library)
             __atomic_fetch_or(&m->ldr->Flags, LDRP_PROCESS_ATTACH_CALLED, __ATOMIC_RELEASE);
-        if (m != tt_main_module && !m->builtin && !m->ldr->EntryPointActivationContext && pe_dir(m->base, 2)->Size)
-            m->ldr->EntryPointActivationContext = tt_actctx_of_dll((HMODULE)m->base);
+        if (m != tt_main_module && !m->builtin &&
+            !__atomic_load_n(&m->ldr->EntryPointActivationContext, __ATOMIC_ACQUIRE) && pe_dir(m->base, 2)->Size) {
+            if (void *fresh = tt_actctx_of_dll((HMODULE)m->base)) {
+                void *expected = nullptr;
+                if (!__atomic_compare_exchange_n(&m->ldr->EntryPointActivationContext, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    extern void tt_actctx_release(void *h);   /* src/actctx.cpp */
+                    tt_actctx_release(fresh);
+                }
+            }
+        }
     }
     call_tls_callbacks(m, DLL_PROCESS_ATTACH);
     if (m != tt_main_module && tt_module_entry(m)) {
@@ -10326,10 +10342,10 @@ void tt_process_attach_all(void)
     loader_mirror_leave();
     tl_snap_top = sf.prev;
     release_snapshot(snap, rel0);
-    __atomic_store_n(&processes_attached, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&processes_attached, true, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&tt_loader_lock);
     /* GFX-22: if dcomp.dll was imported at load time, install the DXGI composition swapchain hook now (off loader lock) */
-    if (__builtin_expect(__atomic_exchange_n(&dcomp_attach_pending, false, __ATOMIC_ACQ_REL), 0)) {
+    if (__builtin_expect(__atomic_exchange_n(&dcomp_attach_pending, false, __ATOMIC_SEQ_CST), 0)) {
         extern void tt_dcomp_attach(void);
         tt_dcomp_attach();
     }

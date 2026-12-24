@@ -17,6 +17,7 @@
 #include "console_session.h"
 #include "util/endian.h"
 #include "util/fd_io.h"
+#include "util/host_name.h"
 #include "util/pe_view.h"
 #include "util/res_lang.h"
 #include "util/unwind_lock.h"
@@ -359,7 +360,6 @@ static WINAPI NTSTATUS tt_LdrGetDllPath(const WCHAR *module, ULONG flags, WCHAR 
         if (eff & kUserDir) {
             /* AddDllDirectory's (newest first), then SetDllDirectory's: search_dll's order */
             std::vector<std::u16string> seen_user;
-            extern std::string tt_host_to_dos_path(const std::string &host);   /* proton_ntdll.cpp */
             for (const std::string &u : tt_dll_dirs_copy()) {
                 std::string wp = tt_host_to_dos_path(u);
                 if (!wp.empty()) {
@@ -1431,6 +1431,15 @@ HMODULE try_load_mui_candidates(HMODULE h, USHORT lang_id, ULONG flags, bool req
     return nullptr;
 }
 
+bool is_live_alt_res_owner(HMODULE h)
+{
+    if (!h || ((uintptr_t)h & 3u)) return false;
+    return tt::with_module_by_addr(h, [h](tt_module *m) {
+        return m && m->base == (uint8_t *)h && !m->unloading &&
+               !(m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0);
+    });
+}
+
 } // namespace
 
 void tt_cursoricon_module_gone(HMODULE m);   /* cursoricon.cpp */
@@ -1483,26 +1492,37 @@ extern "C" bool tt_alt_res_resolve(HMODULE h, WORD lang_id, HMODULE *out_alt, DW
         bool already_missed = false;
         {
             tt::ScopedLock l(g_alt_res_lock);
-            auto &st = g_alt_res_map[h];
-            already_missed = !st.missed.insert(miss_key).second;
+            if (is_live_alt_res_owner(h)) {
+                auto &st = g_alt_res_map[h];
+                already_missed = !st.missed.insert(miss_key).second;
+            }
         }
         if (out_err) *out_err = already_missed ? 15105u : 15100u /* ERROR_MUI_FILE_NOT_FOUND */;
         return false;
     }
     HMODULE dup = nullptr;
-    HMODULE res_mod = alt;
+    HMODULE res_mod = nullptr;
     {
         tt::ScopedLock l(g_alt_res_lock);
-        auto &st = g_alt_res_map[h];
-        auto lit = st.loaded.find(key);
-        if (lit != st.loaded.end()) {
+        if (!is_live_alt_res_owner(h)) {
             dup = alt;
-            res_mod = lit->second.alt_mod;
         } else {
-            st.loaded[key] = { alt, b, sz, raw, key, 0 };
+            auto &st = g_alt_res_map[h];
+            auto lit = st.loaded.find(key);
+            if (lit != st.loaded.end()) {
+                dup = alt;
+                res_mod = lit->second.alt_mod;
+            } else {
+                st.loaded[key] = { alt, b, sz, raw, key, 0 };
+                res_mod = alt;
+            }
         }
     }
     if (dup) free_alt_mod(dup);
+    if (!res_mod) {
+        if (out_err) *out_err = 15100u /* ERROR_MUI_FILE_NOT_FOUND */;
+        return false;
+    }
     if (out_alt) *out_alt = res_mod;
     return true;
 }
@@ -1575,21 +1595,26 @@ static WINAPI NTSTATUS tt_LdrLoadAlternateResourceModuleEx(HMODULE h, USHORT lan
     SIZE_T res_size = 0;
     {
         tt::ScopedLock l(g_alt_res_lock);
-        auto &st = g_alt_res_map[h];
-        auto lit = st.loaded.find(key);
-        if (lit != st.loaded.end()) {
+        if (!is_live_alt_res_owner(h)) {
             duplicate_to_free = alt;
-            res_base = (void *)lit->second.alt_mod;
-            res_size = lit->second.size;
         } else {
-            st.loaded[key] = { alt, b, sz, raw, key, flags };
-            res_base = (void *)alt;
-            res_size = sz;
+            auto &st = g_alt_res_map[h];
+            auto lit = st.loaded.find(key);
+            if (lit != st.loaded.end()) {
+                duplicate_to_free = alt;
+                res_base = (void *)lit->second.alt_mod;
+                res_size = lit->second.size;
+            } else {
+                st.loaded[key] = { alt, b, sz, raw, key, flags };
+                res_base = (void *)alt;
+                res_size = sz;
+            }
         }
     }
+    if (duplicate_to_free) free_alt_mod(duplicate_to_free);
+    if (!res_base) return ST_MUI_FILE_NOT_FOUND;
     *out_base = res_base;
     if (out_size) *out_size = res_size;
-    if (duplicate_to_free) free_alt_mod(duplicate_to_free);
     return ST_SUCCESS;
 }
 
@@ -1842,7 +1867,6 @@ static WINAPI NTSTATUS tt_RtlDosApplyFileIsolationRedirection_Ustr(
         static_assert(sizeof(KEYED_DATA_ASM_META_) == (TT_64 ? 40 : 20), "ACTCTX_SECTION_KEYED_DATA_ASSEMBLY_METADATA ABI");
         static_assert(sizeof(ACTCTX_SECTION_KEYED_DATA_) == (TT_64 ? 112 : 64), "ACTCTX_SECTION_KEYED_DATA ABI");
         {
-            extern std::string tt_host_to_dos_path(const std::string &host);   /* proton_ntdll.cpp */
             char *q8 = tt_w2u((const WCHAR *)query.c_str(), -1);
             char unix_out[4096];
             if (q8 && tt_sxs_find_dll(nullptr, q8, unix_out, sizeof unix_out, nullptr)) {

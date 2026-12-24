@@ -27,6 +27,7 @@
  * CActivationContext ENSUREs every call and throws CInvalidArgException on failure).
  */
 #include "titania.h"
+#include "util/host_name.h"
 #include "util/wow64_mirror.h"
 #include "fingerprint.h"
 #include "util/told_version.h"
@@ -1467,8 +1468,6 @@ static std::string win_dir_of(const std::string &win_path)
     return win_path.substr(0, sl + 1);
 }
 
-extern std::string tt_host_to_dos_path(const std::string &host);   /* proton_ntdll.cpp */
-
 static std::string unix_to_win_str(const std::string &u)
 {
     if (u.empty()) return "";
@@ -2766,30 +2765,29 @@ static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, 
         if (c) __atomic_add_fetch(&c->refs, 1, __ATOMIC_ACQ_REL);   /* the frame holds one: safe */
     } else if (is_hmod || is_addr) {
         /* ACX-2 (Win11 26100 RUN26 IS 3): only a non-builtin DLL with manifest resource 2 has a context */
-        void *ep = nullptr;
         bool need_lazy = false;
         tt::with_module_by_addr(mod_target, [&](tt_module *m) {
-            if (!m || m == tt_main_module || m->builtin || !m->ldr) return;
-            ep = __atomic_load_n(&m->ldr->EntryPointActivationContext, __ATOMIC_ACQUIRE);
-            if (!ep) need_lazy = true;
+            if (!m || m->base != (uint8_t *)mod_target || m == tt_main_module || m->builtin || m->unloading || !m->ldr) return;
+            void *ep = __atomic_load_n(&m->ldr->EntryPointActivationContext, __ATOMIC_ACQUIRE);
+            if (ep) c = ctx_ref((HANDLE)ep);
+            else need_lazy = true;
         });
-        if (!ep && need_lazy) {
+        if (!c && need_lazy) {
             if (void *fresh = tt_actctx_of_dll(mod_target)) {
                 bool installed = false;
                 tt::with_module_by_addr(mod_target, [&](tt_module *m) {
-                    if (!m || !m->ldr) return;
+                    if (!m || m->base != (uint8_t *)mod_target || m == tt_main_module || m->builtin || m->unloading || !m->ldr) return;
                     void *expected = nullptr;
                     if (__atomic_compare_exchange_n(&m->ldr->EntryPointActivationContext, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                        ep = fresh;
+                        c = ctx_ref((HANDLE)fresh);
                         installed = true;
-                    } else {
-                        ep = expected;
+                    } else if (expected) {
+                        c = ctx_ref((HANDLE)expected);
                     }
                 });
                 if (!installed) tt_actctx_release(fresh);
             }
         }
-        if (ep) c = ctx_ref((HANDLE)ep);
     } else {
         c = ctx_ref(h);
         if (h && h != INVALID_HANDLE_VALUE && !c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }

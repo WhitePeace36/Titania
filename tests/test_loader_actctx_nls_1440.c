@@ -448,6 +448,17 @@ static int acx12_child(const WCHAR *far_dll, const WCHAR *expect_substr, const W
             printf("FAIL acx12 child version.dll: loaded '%ls'\n", vgot);
             return 5;
         }
+        /* Finding #5: bare name without .dll ("version") must also redirect to .exe.local\version.dll */
+        HMODULE hv2 = LoadLibraryW(L"version");
+        if (!hv2) { printf("FAIL acx12 child LoadLibrary(version) err=%lu\n", GetLastError()); return 7; }
+        WCHAR vgot2[MAX_PATH] = { 0 };
+        GetModuleFileNameW(hv2, vgot2, MAX_PATH);
+        FreeLibrary(hv2);
+        CharLowerW(vgot2);
+        if (!wcsstr(vgot2, L".exe.local\\version.dll")) {
+            printf("FAIL acx12 child version (no ext): loaded '%ls'\n", vgot2);
+            return 8;
+        }
         /* KnownDLL kernel32.dll must NOT be redirected even if present in .local */
         HMODULE hk = LoadLibraryW(L"kernel32.dll");
         WCHAR kgot[MAX_PATH] = { 0 };
@@ -489,20 +500,27 @@ static void test_acx12_dot_local(void)
     wsprintfW(args, L"acx12_child \"%ls\" \"\\acx12_far\\loc_only_far.dll\" 0", far_only);
     CHECK(run_child_w(exe1, args) == 0, "ACX-12 c1 fallback to far failed");
 
-    /* Case 2: no manifest + app.exe.local folder containing loc_target.dll, version.dll, kernel32.dll */
+    /* Case 2: no manifest + app.exe.local folder containing loc_target.dll, version.dll, kernel32.dll, plus subdir dir_shadow.dll */
     WCHAR d2[MAX_PATH], exe2[MAX_PATH], loc2[MAX_PATH], ldll2[MAX_PATH], lver2[MAX_PATH], lk32[MAX_PATH];
+    WCHAR far_sh[MAX_PATH], ldir_sh[MAX_PATH];
+    wsprintfW(far_sh, L"%ls\\dir_shadow.dll", far_dir);
+    CHECK(write_min_dll_w(far_sh, NULL, 0, 0), "ACX-12 c2 far dir_shadow.dll");
     wsprintfW(d2, L"%ls\\acx12_c2", g_tmp); CreateDirectoryW(d2, NULL);
     wsprintfW(exe2, L"%ls\\app2.exe", d2);
     wsprintfW(loc2, L"%ls\\app2.exe.Local", d2); CreateDirectoryW(loc2, NULL);
     wsprintfW(ldll2, L"%ls\\loc_target.dll", loc2);
     wsprintfW(lver2, L"%ls\\version.dll", loc2);
     wsprintfW(lk32, L"%ls\\kernel32.dll", loc2);
+    wsprintfW(ldir_sh, L"%ls\\dir_shadow.dll", loc2); CreateDirectoryW(ldir_sh, NULL);
     CHECK(CopyFileW(self, exe2, FALSE), "ACX-12 c2 copy exe");
     CHECK(write_min_dll_w(ldll2, NULL, 0, 0), "ACX-12 c2 .Local dll");
     CHECK(write_min_dll_w(lver2, NULL, 0, 0), "ACX-12 c2 .Local version.dll");
     CHECK(write_min_dll_w(lk32, NULL, 0, 0), "ACX-12 c2 .Local kernel32.dll");
     wsprintfW(args, L"acx12_child \"%ls\" \"\\app2.exe.local\\loc_target.dll\" 1", far_dll);
-    CHECK(run_child_w(exe2, args) == 0, "ACX-12 c2 (.Local folder + version.dll + !kernel32) failed");
+    CHECK(run_child_w(exe2, args) == 0, "ACX-12 c2 (.Local folder + version/version.dll + !kernel32) failed");
+    /* Finding #5: subdirectory <exe>.Local\dir_shadow.dll must NOT shadow the real far_sh DLL */
+    wsprintfW(args, L"acx12_child \"%ls\" \"\\acx12_far\\dir_shadow.dll\" 0", far_sh);
+    CHECK(run_child_w(exe2, args) == 0, "ACX-12 c2 (subdir in .Local must not shadow real DLL) failed");
 
     /* Case 3: WITH app.exe.manifest + app.exe.local folder -> NO redirection */
     WCHAR d3[MAX_PATH], exe3[MAX_PATH], loc3[MAX_PATH], ldll3[MAX_PATH], man3[MAX_PATH];
@@ -867,6 +885,31 @@ static void test_nls2_2_mui(void)
     DWORD efr1 = GetLastError();
     CHECK(hr_fr1 == NULL && efr1 == 15100, "NLS2-2: non-MUI fr-FR 1st -> hr=%p err=%lu (want 15100)", hr_fr1, (unsigned long)efr1);
 
+    /* Finding #1: truncated 128-byte 0xFECDFECD MUI resource (< 0x84 MuiResHdr_) must be rejected without OOB */
+    WCHAR trunc_dll[MAX_PATH], trunc_mui[MAX_PATH];
+    wsprintfW(trunc_dll, L"%ls\\trunc_mui.dll", mdir);
+    wsprintfW(trunc_mui, L"%ls\\trunc_mui.dll.mui", en_dir);
+    uint8_t trbuf[0x800];
+    DWORD tn0 = build_mui_rsrc(trbuf, sizeof trbuf, TRUE, L"en-US", NULL, 0x0409, NULL);
+    /* Shrink the MUI resource data entry size from 192 to 128 (0x80 < 0x84) */
+    IMAGE_RESOURCE_DATA_ENTRY *tde = (IMAGE_RESOURCE_DATA_ENTRY *)(trbuf + 0x100 + 0x30);
+    tde->Size = 0x80;
+    CHECK(tn0 && write_min_dll_w(trunc_dll, trbuf, tn0, 0), "NLS2-2: write trunc_mui.dll");
+    CHECK(n1 && write_min_dll_w(trunc_mui, rbuf, n1, 0), "NLS2-2: write trunc_mui.dll.mui");
+    /* Re-build en-US satellite payload with valid MUI + RCDATA #100 */
+    n1 = build_mui_rsrc(rbuf, sizeof rbuf, TRUE, L"en-US", "MUI_EN_OK", 0x0409, L"STR_EN_OK");
+    CHECK(n1 && write_min_dll_w(trunc_mui, rbuf, n1, 0), "NLS2-2: write trunc en-US satellite");
+    HMODULE ht = LoadLibraryW(trunc_dll);
+    CHECK(ht != NULL, "NLS2-2: LoadLibrary(trunc_mui.dll)");
+    if (ht) {
+        SetLastError(0);
+        HRSRC htr = FindResourceW(ht, MAKEINTRESOURCEW(100), MAKEINTRESOURCEW(10));
+        DWORD te = GetLastError();
+        CHECK(htr == NULL && te != 15100 && te != 15105,
+              "NLS2-2: 128-byte truncated MUI config must be ignored (hr=%p err=%lu)", htr, (unsigned long)te);
+        FreeLibrary(ht);
+    }
+
     FreeLibrary(h);
     printf("  NLS2-2 ok\n");
 }
@@ -1037,6 +1080,41 @@ static void test_nls2_4_codepages(void)
     int krl = WideCharToMultiByte(1361, 0, kr_in, 2, kr_mb, sizeof kr_mb, NULL, NULL);
     int krw = krl > 0 ? MultiByteToWideChar(1361, 0, kr_mb, krl, kr_out, 8) : 0;
     CHECK(krl == 4 && krw == 2 && !memcmp(kr_out, kr_in, 4), "NLS2-4: 1361 Johab round-trip failed (%d/%d)", krl, krw);
+
+    /* Finding #2: ISO-2022 (50220) and HZ (52936) unmappable char inside CJK shift mode must exit shift cleanly */
+    const WCHAR iso_unmap[] = { 0x65E5, 0x00E9, L'A', 0 };
+    char iso_mb[32] = { 0 };
+    WCHAR iso_back[16] = { 0 };
+    int iul = WideCharToMultiByte(50220, 0, iso_unmap, 3, iso_mb, sizeof iso_mb, NULL, NULL);
+    int iuw = iul > 0 ? MultiByteToWideChar(50220, 0, iso_mb, iul, iso_back, 16) : 0;
+    CHECK(iuw == 3 && iso_back[0] == 0x65E5 && iso_back[1] == L'?' && iso_back[2] == L'A',
+          "NLS2-4: 50220 unmappable-after-CJK corrupted stream (iuw=%d: %04X %04X %04X)",
+          iuw, iso_back[0], iso_back[1], iso_back[2]);
+
+    const WCHAR hz_unmap[] = { 0x4E2D, 0x2603, L'A', 0 };
+    char hzu_mb[32] = { 0 };
+    WCHAR hzu_back[16] = { 0 };
+    int hul = WideCharToMultiByte(52936, 0, hz_unmap, 3, hzu_mb, sizeof hzu_mb, NULL, NULL);
+    int huw = hul > 0 ? MultiByteToWideChar(52936, 0, hzu_mb, hul, hzu_back, 16) : 0;
+    CHECK(huw == 3 && hzu_back[0] == 0x4E2D && hzu_back[1] == L'?' && hzu_back[2] == L'A',
+          "NLS2-4: 52936 HZ unmappable-after-CJK corrupted stream (huw=%d: %04X %04X %04X)",
+          huw, hzu_back[0], hzu_back[1], hzu_back[2]);
+
+    /* Finding #2: defchar="" ('\0') must emit NUL byte on ICU (37) and iconv (1361) code pages */
+    const WCHAR dc_in[] = { L'A', 0x2603, L'B', 0 };
+    char dc_mb[16];
+    BOOL dc_used = FALSE;
+    memset(dc_mb, 0x55, sizeof dc_mb);
+    int dcl = WideCharToMultiByte(37, 0, dc_in, 3, dc_mb, sizeof dc_mb, "", &dc_used);
+    CHECK(dcl == 3 && (unsigned char)dc_mb[0] == 0xC1 && dc_mb[1] == 0 && (unsigned char)dc_mb[2] == 0xC2 && dc_used,
+          "NLS2-4: CP 37 defchar=\"\" -> len=%d bytes=%02X %02X %02X used=%d",
+          dcl, (unsigned char)dc_mb[0], (unsigned char)dc_mb[1], (unsigned char)dc_mb[2], dc_used);
+    dc_used = FALSE;
+    memset(dc_mb, 0x55, sizeof dc_mb);
+    dcl = WideCharToMultiByte(1361, 0, dc_in, 3, dc_mb, sizeof dc_mb, "", &dc_used);
+    CHECK(dcl == 3 && dc_mb[0] == 'A' && dc_mb[1] == 0 && dc_mb[2] == 'B' && dc_used,
+          "NLS2-4: CP 1361 defchar=\"\" -> len=%d bytes=%02X %02X %02X used=%d",
+          dcl, (unsigned char)dc_mb[0], (unsigned char)dc_mb[1], (unsigned char)dc_mb[2], dc_used);
 
     printf("  NLS2-4 ok\n");
 }

@@ -2674,12 +2674,14 @@ static bool res_has_mui_config(const res_ctx &c, WCHAR *fallback_buf = nullptr, 
     static const WCHAR kMui[] = { 'M', 'U', 'I', 0 };
     void *r = NULL;
     if (res_locate(&c, kMui, (LPCWSTR)(uintptr_t)1, 0, 3, false, &r) != 0 || !r) return false;
-    const RES_DATA *d = (const RES_DATA *)r;
-    if (d->Size < 0x80u) return false;
-    size_t off = d->OffsetToData;
+    RES_DATA ent = {};
+    memcpy(&ent, r, sizeof ent);
+    /* MuiResHdr_ is 0x84 bytes (dwUltimateFallbackOffset at +0x7C, dwUltimateFallbackLength at +0x80..0x83). */
+    if (ent.Size < 0x84u) return false;
+    size_t off = ent.OffsetToData;
     if (c.raw_file) {
-        if (!res_rva_to_off(c.base, c.size, d->OffsetToData, d->Size, &off)) return false;
-    } else if (!rva_in(c.size, d->OffsetToData, d->Size)) return false;
+        if (!res_rva_to_off(c.base, c.size, ent.OffsetToData, ent.Size, &off)) return false;
+    } else if (!rva_in(c.size, ent.OffsetToData, ent.Size)) return false;
     const uint8_t *p = c.base + off;
     uint32_t sig = 0;
     if (!tt_peek_u32(p, &sig) || sig != 0xFECDFECDu) return false;
@@ -2688,8 +2690,8 @@ static bool res_has_mui_config(const res_ctx &c, WCHAR *fallback_buf = nullptr, 
         uint32_t loff = 0, llen = 0;
         /* Check dwUltimateFallbackOffset (+0x7C) then dwLanguageOffset (+0x74) */
         for (size_t fld : { (size_t)0x7Cu, (size_t)0x74u }) {
-            if (tt_peek_u32(p + fld, &loff) && tt_peek_u32(p + fld + 4, &llen) &&
-                llen >= 4 && loff < d->Size && llen <= d->Size - loff) {
+            if (fld + 8u <= ent.Size && tt_peek_u32(p + fld, &loff) && tt_peek_u32(p + fld + 4, &llen) &&
+                llen >= 4 && loff < ent.Size && llen <= ent.Size - loff) {
                 size_t chars = llen / 2;
                 if (chars >= fallback_cap) chars = fallback_cap - 1;
                 size_t out = 0;
