@@ -490,9 +490,9 @@ static WINAPI NTSTATUS tt_NtSuspendThread(HANDLE h, ULONG *prev)
         TT_TRACE("NtSuspendThread(self h=%p, prev=%p, win32_start=%p, main_entry=%p, ldr_ep=%p) from %p\n",
                  h, prev, w32, m_entry, ldr_ep, tt_sud_unwrap_caller(__builtin_return_address(0)));
     }
-    API(st_, "kernel32", SuspendThread, DWORD (WINAPI *SuspendThread_t)(HANDLE));
+    extern WINAPI DWORD tt_SuspendThread(HANDLE h);   /* (not looked up by name: strcmp changed the program's xmm0-3, exception.c:10866) */
     KeepLastError keep;
-    DWORD n = st_(h);
+    DWORD n = tt_SuspendThread(h);
     if (n == 0xFFFFFFFF) {
         NTSTATUS err = last_status();
         if (__builtin_expect(tt_debug, 0))

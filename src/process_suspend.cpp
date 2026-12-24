@@ -1992,7 +1992,7 @@ static WINAPI DWORD tt_ResumeThread(HANDLE h)
     if (tt_thread_obj_remote(o.get())) return tt_rthread_suspend(o.get(), true);
     return resume_thread(o->u.thread.t);
 }
-static WINAPI DWORD tt_SuspendThread(HANDLE h)
+WINAPI DWORD tt_SuspendThread(HANDLE h)   /* (ntdll_thread.cpp too) */
 {
     tt::Ref href; tt_thread *t = thread_from_handle(h, href);
     if (!t) {
@@ -2011,6 +2011,12 @@ static WINAPI DWORD tt_SuspendThread(HANDLE h)
 bool tt_process::suspend_begin(tt_thread *t, uint32_t *gen)
 {
     if (__atomic_fetch_add(&t->susp_count, 1, __ATOMIC_ACQ_REL) != 0 || t->suspended) return false;
+#if !TT_64
+    /* the first suspension of a thread: memset left its own value in the program's xmm0 (exception.c:10866; nothing else on this way writes one) */
+    alignas(16) uint8_t fx[512];
+    const bool first = !__atomic_load_n(&t->susp_shown, __ATOMIC_ACQUIRE);
+    if (first) __asm__ volatile("fxsave %0" : "=m"(fx));
+#endif
     if (!__atomic_load_n(&t->susp_ctx, __ATOMIC_ACQUIRE)) {
         if (CONTEXT *c = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15)) {
             memset(c, 0, sizeof(CONTEXT));
@@ -2028,6 +2034,9 @@ bool tt_process::suspend_begin(tt_thread *t, uint32_t *gen)
         if (n) memset(n, 0, PE_RECS * sizeof(pe_rec));
         if (n && !__atomic_compare_exchange_n(&pe_recs, &none, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) free(n);
     }
+#if !TT_64
+    if (first) __asm__ volatile("fxrstor %0" : : "m"(fx));
+#endif
     t->susp_slow = false;
     *gen = __atomic_add_fetch(&t->susp_req, 1, __ATOMIC_ACQ_REL);
     if (__atomic_load_n(&t->susp_in, __ATOMIC_SEQ_CST)) futex_op(&t->susp_req, FUTEX_WAKE_PRIVATE, 1, NULL);   /* a thread still in the handler acks again */
