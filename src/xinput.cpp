@@ -17,9 +17,10 @@
  *    from HAT0 or BTN_DPAD_*
  *  - rumble: FF_RUMBLE effect, left motor = strong (low frequency), right = weak. Requests are coalesced: a value the
  *    pad already has is not sent again, and one that comes within RUMBLE_MIN_MS of the last write waits for the
- *    input thread, which sends the latest such value then (games set the motors every frame, through XInput, XUSB
+ *    input thread, which has the latest such value sent then (games set the motors every frame, through XInput, XUSB
  *    and Windows.Gaming.Input; each write is an EVIOCSFF and an output report, on Bluetooth a radio packet). A
- *    change after a quiet spell goes out at once.
+ *    change after a quiet spell goes out at once. A thread of its own does the writes (motor_thread): while one waits for
+ *    a slow device, all pads are still read.
  *  - user indices 0..3 are assigned on connect and kept until that pad disconnects; then the first pad without one gets it
  *
  * The node is never grabbed, so Steam and the desktop keep seeing it. For testing,
@@ -412,6 +413,39 @@ void run_rumble_jobs(const RumbleJobs &jobs)
     for (size_t i = 0; i < jobs.scount; i++) run_one_rumble_job(jobs.sbuf[i]);
     for (const RumbleJob &j : jobs.hbuf) run_one_rumble_job(j);
 }
+/* the thread that writes the motors for the input thread, started with the first vibration. At most one job per pad is here
+ * (Pad::ff_busy); what a program asks for meanwhile replaces Pad::ff_ps/ff_pw. The pad's pin keeps its descriptor open. */
+struct { pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER; pthread_cond_t cond = PTHREAD_COND_INITIALIZER; bool started = false; std::vector<RumbleJob> jobs; } motor;
+void *motor_thread(void *)
+{
+    pthread_setname_np(pthread_self(), "tt-motors");
+    std::vector<RumbleJob> jobs;
+    for (;;) {
+        pthread_mutex_lock(&motor.lock);
+        while (motor.jobs.empty()) pthread_cond_wait(&motor.cond, &motor.lock);
+        jobs.swap(motor.jobs);
+        pthread_mutex_unlock(&motor.lock);
+        for (const RumbleJob &j : jobs) run_one_rumble_job(j);
+        jobs.clear();
+    }
+    return nullptr;
+}
+bool hand_to_motors(const RumbleJobs &jobs)   /* no lock held; false: there is no such thread */
+{
+    pthread_mutex_lock(&motor.lock);
+    if (!motor.started) {
+        pthread_t th;
+        if (!pthread_create(&th, nullptr, motor_thread, nullptr)) { pthread_detach(th); motor.started = true; }
+    }
+    bool ok = motor.started;
+    if (ok) {
+        motor.jobs.insert(motor.jobs.end(), jobs.sbuf, jobs.sbuf + jobs.scount);
+        motor.jobs.insert(motor.jobs.end(), jobs.hbuf.begin(), jobs.hbuf.end());
+        pthread_cond_signal(&motor.cond);
+    }
+    pthread_mutex_unlock(&motor.lock);
+    return ok;
+}
 /* the pad's vibration changed (xi.lock held): dropped when the motors already have it, else left to the input thread
  * (a real pad's EVIOCSFF can block: on a uinput pad, Steam's virtual ones, it waits for the owning process; bug:
  * XInputSetState stalled the game thread there). Written now (via jobs) only without an input thread to wake. */
@@ -728,7 +762,7 @@ void *input_thread(void *)
             if (p->vib.wLeftMotorSpeed || p->vib.wRightMotorSpeed) { xi.overlay_unwatched = false; due(now + 250); }
         }
         pthread_mutex_unlock(&xi.lock);
-        if (!rjobs.empty()) { run_rumble_jobs(rjobs); wait_ms = 0; }   /* what is due next has changed */
+        if (!rjobs.empty()) { if (!hand_to_motors(rjobs)) run_rumble_jobs(rjobs); wait_ms = 0; }   /* what is due next has changed */
         if (!resolve.empty()) { resolve_batteries(resolve); wait_ms = 0; }
 
         if (xi.wake >= 0) { pf.push_back({ xi.wake, POLLIN, 0 }); who.push_back(nullptr); }
