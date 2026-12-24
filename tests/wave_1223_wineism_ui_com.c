@@ -186,10 +186,10 @@ static void test_gdi32(void)
     CHECK(hemf != NULL && GetObjectType(emfdc) == 0, "GetObjectType(closed EMF dc)=%lu expected 0", (unsigned long)GetObjectType(emfdc));
     DeleteEnhMetaFile(hemf);
 
-    /* 2c. GetDeviceGammaRamp invalid DC -> ERROR_INVALID_PARAMETER; printer DC -> NO_ERROR (dc.c:571) */
+    /* 2c. Win11 26100: GetDeviceGammaRamp(NULL) keeps last error (run16 p4_sweep167:553); printer DC -> NO_ERROR */
     WORD ramp[3][256];
     SetLastError(0xdeadbeef);
-    CHECK(!GetDeviceGammaRamp(NULL, ramp) && GetLastError() == ERROR_INVALID_PARAMETER,
+    CHECK(!GetDeviceGammaRamp(NULL, ramp) && GetLastError() == 0xdeadbeef,
           "GetDeviceGammaRamp(NULL) gle=%lu", (unsigned long)GetLastError());
     HDC pdc = CreateDCW(L"WINSPOOL", L"Microsoft Print to PDF", NULL, NULL);
     CHECK(pdc != NULL, "CreateDCW(Microsoft Print to PDF) gle=%lu", (unsigned long)GetLastError());

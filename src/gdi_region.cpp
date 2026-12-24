@@ -935,6 +935,24 @@ void tt_gdi_flush(void)
     }
     dispatch_presents(jobs);
 }
+/* a new gamma ramp (gamma.h): the picture of every window goes to the compositor again */
+extern void tt_wl_recompose(struct tt_wl_window *ww);
+void tt_gdi_gamma_changed(void)
+{
+    std::vector<pending_present> jobs;
+    {
+        gdi_guard g;
+        for (auto &kv : surfaces) {
+            gdi_surface_entry &e = kv.second;
+            if (!e.drawn || !e.bmp) continue;
+            e.pending = { 0, 0, e.bmp->w, e.bmp->h };
+            e.has_pending = true;
+            collect_surface_locked(e, jobs);
+        }
+    }
+    for (const pending_present &j : jobs) tt_wl_recompose(j.wl);
+    dispatch_presents(jobs);
+}
 int tt_gdi_test_presents(HWND top) { gdi_guard g; auto it = surfaces.find(top); return it == surfaces.end() ? 0 : (int)it->second.seq; }   /* (test hook) */
 void tt_gdi_defer(bool on)
 {

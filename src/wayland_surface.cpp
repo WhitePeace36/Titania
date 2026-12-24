@@ -1,6 +1,7 @@
 /* wayland_surface.cpp: the shm background buffer, keyboard-shortcuts-inhibit, xdg-toplevel-icon, owned windows (xdg parent, xdg-dialog), attention, the xdg shell (split from wayland.cpp) */
 #include "wayland_internal.h"
 #include "user_focus.h"
+#include "gamma.h"
 
 /* ------------------------------------------------------------------ shm background buffer */
 
@@ -473,11 +474,35 @@ static void copy_rect_rows(uint32_t *dst, const uint32_t *src, int w, long src_p
     for (int y = y1; y < y2; y++)
         memcpy(dst + (size_t)y * w + x1, src + (long)y * src_pitch + x1, nbytes);
 }
+/* the program's gamma ramp on what goes to the compositor (gamma.h); alpha: the colours are premultiplied */
+static __attribute__((noinline, cold)) void gamma_rects(uint32_t *px, int w, int h, bool alpha, const tt_wl_window::gdi_rect_list &list)
+{
+    uint8_t t[3 * 256];
+    tt_gamma_table(t);
+    const RECT all = { 0, 0, w, h };
+    for (int i = 0; i < (list.full ? 1 : list.count); i++) {
+        const RECT &r = list.full ? all : list.rects[i];
+        const int y1 = std::max<int>(0, r.top), y2 = std::min<int>(h, r.bottom);
+        const int x1 = std::max<int>(0, r.left), x2 = std::min<int>(w, r.right);
+        for (int y = y1; y < y2; y++)
+            for (int x = x1; x < x2; x++) {
+                uint32_t &p = px[(size_t)y * w + x];
+                const uint32_t a = alpha ? p >> 24 : 255;
+                if (!a) continue;
+                auto level = [&](int c) {
+                    const uint32_t v = p >> (16 - 8 * c) & 255;
+                    return a == 255 ? t[c * 256 + v] : (t[c * 256 + std::min(255u, (v * 255 + a / 2) / a)] * a + 127) / 255;
+                };
+                p = (p & 0xFF000000u) | level(0) << 16 | level(1) << 8 | level(2);
+            }
+    }
+}
 static void copy_and_compose_rects(uint32_t *dst, const uint32_t *src, int w, int h, long src_pitch, const compose_snap &cs, const tt_wl_window::gdi_rect_list &list)
 {
     if (list.full) {
         copy_rect_rows(dst, src, w, src_pitch, 0, 0, w, h);
         compose_rect_snap(cs, dst, w, h, 0, 0, w, h);
+        if (__builtin_expect(__atomic_load_n(&tt_gamma_on, __ATOMIC_ACQUIRE), 0)) gamma_rects(dst, w, h, cs.alpha, list);
         return;
     }
     for (int i = 0; i < list.count; i++) {
@@ -486,6 +511,7 @@ static void copy_and_compose_rects(uint32_t *dst, const uint32_t *src, int w, in
         copy_rect_rows(dst, src, w, src_pitch, r.left, r.top, r.right, r.bottom);
         compose_rect_snap(cs, dst, w, h, r.left, r.top, r.right, r.bottom);
     }
+    if (__builtin_expect(__atomic_load_n(&tt_gamma_on, __ATOMIC_ACQUIRE), 0)) gamma_rects(dst, w, h, cs.alpha, list);
 }
 static void copy_composed_rects(uint32_t *dst, const uint32_t *src, int w, int h, const tt_wl_window::gdi_rect_list &list)
 {
@@ -819,6 +845,14 @@ void tt_wl_set_alpha(struct tt_wl_window *ww, bool on)
     if (!ww) return;
     tt_wl_lock();
     if (ww->alpha != on) { ww->alpha = ww->composes = on; ww->compose_gen++; }
+    tt_wl_unlock();
+}
+/* the next frame is copied as a whole */
+void tt_wl_recompose(struct tt_wl_window *ww)
+{
+    if (!ww) return;
+    tt_wl_lock();
+    ww->compose_gen++;
     tt_wl_unlock();
 }
 extern int tt_window_glass_info(const tt_window *w, uint32_t *frame_rgb);   /* user32_ext.cpp */

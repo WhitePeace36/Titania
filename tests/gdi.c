@@ -1076,8 +1076,9 @@ static void test_gamma_ramp(void)
     CHECK(!GetDeviceGammaRamp(NULL, ramp2));
     CHECK(!SetDeviceGammaRamp(NULL, ramp));
     CHECK(!GetDeviceGammaRamp((HDC)(ULONG_PTR)0xdead0, ramp2));
-    CHECK(!GetDeviceGammaRamp(emf, ramp2));
-    CHECK(!SetDeviceGammaRamp(emf, ramp));
+    /* Win11 26100 (own-tests/classified.tsv:4312-4313): EMF DC returns TRUE/0 for Get/SetDeviceGammaRamp */
+    CHECK(GetDeviceGammaRamp(emf, ramp2) && !memcmp(ramp, ramp2, sizeof(ramp)));
+    CHECK(SetDeviceGammaRamp(emf, ramp));
     DeleteEnhMetaFile(CloseEnhMetaFile(emf));
     DeleteDC(mem);
     ReleaseDC(NULL, screen);

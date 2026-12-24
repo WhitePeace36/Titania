@@ -1,5 +1,7 @@
 /* gdi_misc.cpp: palette and brush odds and ends, DIB colour tables, bounds, metafiles, printing, system colours, the exports (split from gdi.cpp) */
 #include "gdi_internal.h"
+#include "gamma.h"
+#include "util/guest_raise.h"
 #include <unordered_map>
 
 /* ---- palette and brush odds and ends */
@@ -704,43 +706,66 @@ static WINAPI int tt_SetICMMode(HDC h, int m)
     }
     return 0;
 }
-/* Gamma ramps. Wayland gives ordinary clients no gamma control, and Titania never changes the user's
-   display gamma globally, so the ramp in effect is always the identity: GetDeviceGammaRamp reports it,
-   SetDeviceGammaRamp accepts a ramp that maps every 8-bit level to itself (a game restoring the ramp it
-   saved, i*257 or i<<8) and fails any other one, as Windows does on a device without gamma support.
-   D3D gamma (IDirect3DDevice9::SetGammaRamp, IDXGIOutput::SetGammaControl) is DXVK's own, in its
-   swap chain. Only DCs of the display have a ramp: not metafiles or printers. */
+/* Gamma ramps. The ramp works on this program's own picture (gamma.h), never on the monitor. What is accepted: Windows 11 10.0.26100,
+   q1440.gamma.* (RUN16-ANSWERS.md J). A D3D ramp (IDirect3DDevice9::SetGammaRamp, IDXGIOutput::SetGammaControl) is DXVK's own and does
+   not come here. */
+int tt_gamma_on;
+static pthread_mutex_t gamma_lock = PTHREAD_MUTEX_INITIALIZER;
+static WORD gamma_ramp[3 * 256];
+static unsigned gamma_number;   /* 0: gamma_ramp is not filled in, the ramp from the start */
+unsigned tt_gamma_table(uint8_t table[3 * 256])
+{
+    tt::ScopedLock l(gamma_lock);
+    for (int i = 0; i < 768; i++) table[i] = (uint8_t)(gamma_number ? gamma_ramp[i] >> 8 : i);
+    return gamma_number;
+}
+/* may this DC's ramp be read and set; sets the last error */
 static bool gamma_dc_ok(HDC h)
 {
+    if (!h) return false;   /* (Windows leaves the last error) */
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(h);
-    return dc && dc->kind != 4 && dc->kind != 5 && dc->kind != 6 && !dc->print;
+    const bool no = dc && (dc->print || dc->kind == 5 /* a Windows metafile */ || dc->kind == 6);
+    tt_set_last_error(no && !dc->print ? ERROR_INVALID_PARAMETER : 0);
+    return dc && !no;
 }
 static WINAPI BOOL tt_GetDeviceGammaRamp(HDC h, WORD *r)
 {
-    if (!r || !tt_mem_writable(r, 3u * 256u * sizeof(WORD))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!r) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (h) tt_guest_touch(r, sizeof gamma_ramp);
+    if (!gamma_dc_ok(h)) return FALSE;
+    WORD now[3 * 256];
     {
-        gdi_guard g;
-        gdi_dc *dc = gdi_get_dc(h);
-        if (!dc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        /* Win10 1909+ / Win11 26100: printer DC (kind == 6, dc->print != NULL) fails with NO_ERROR */
-        if (dc->print) { tt_set_last_error(0); return FALSE; }
-        if (dc->kind == 4 || dc->kind == 5 || dc->kind == 6) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        tt::ScopedLock l(gamma_lock);
+        for (int i = 0; i < 768; i++) now[i] = gamma_number ? gamma_ramp[i] : (WORD)((i & 255) * 257);
     }
-    for (int c = 0; c < 3; c++) for (int i = 0; i < 256; i++) r[c * 256 + i] = (WORD)(i * 257);
+    tt_guest_write(r, now, sizeof now);
     return TRUE;
 }
-static WINAPI BOOL tt_SetDeviceGammaRamp(HDC dc, const WORD *r)
+static WINAPI BOOL tt_SetDeviceGammaRamp(HDC h, const WORD *r)
 {
-    if (!r || !tt_mem_readable(r, 3u * 256u * sizeof(WORD)) || !gamma_dc_ok(dc)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    /* Reject degenerate all-dark / all-bright ramps as Windows does, while allowing standard,
-     * wrapped, and stair-stepped ramps (Wine gdi32:dc test_gamma). */
-    for (int c = 0; c < 3; c++) {
-        uint64_t sum = 0;
-        for (int i = 0; i < 256; i++) sum += r[c * 256 + i];
-        uint64_t avg = sum / 256;
-        if (avg < 0x4000u || avg > 0xC000u) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+    if (!r) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    WORD now[3 * 256];
+    if (h) tt_guest_read(now, r, sizeof now);
+    if (!gamma_dc_ok(h)) return FALSE;
+    /* the three ramps Windows refuses, without an error: all 0, all FFFF, falling */
+    bool zero = true, ones = true, falling = true, same = true;
+    for (int i = 0; i < 768; i++) {
+        zero &= now[i] == 0; ones &= now[i] == 0xFFFF; falling &= now[i] == 0xFFFF - (i & 255) * 257;
+        same &= now[i] >> 8 == (i & 255);
     }
+    if (zero || ones || falling) return FALSE;
+    bool changed_visual;
+    {
+        tt::ScopedLock l(gamma_lock);
+        if (gamma_number && !memcmp(gamma_ramp, now, sizeof now)) return TRUE;
+        const bool was_on = __atomic_load_n(&tt_gamma_on, __ATOMIC_RELAXED) != 0;
+        memcpy(gamma_ramp, now, sizeof now);
+        if (!++gamma_number) gamma_number = 1;
+        __atomic_store_n(&tt_gamma_on, !same, __ATOMIC_RELEASE);
+        changed_visual = was_on || !same;
+    }
+    if (changed_visual) tt_gdi_gamma_changed();
     return TRUE;
 }
 /* a printer DC spooling as EMF: true only if the DC is a valid printing metafile DC */
