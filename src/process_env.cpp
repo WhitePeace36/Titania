@@ -1941,17 +1941,8 @@ static void prefix_init(void)
     for (auto &ini : inis) {
         char rel[64]; snprintf(rel, sizeof rel, "drive_c/windows/%s", ini[0]);
         tt_prefix_path(buf, sizeof buf, tt_prefix, rel);
-        int fd = open(buf, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
-        if (fd >= 0) {
-            size_t len = strlen(ini[1]), o = 0;
-            while (o < len) {
-                ssize_t w = write(fd, ini[1] + o, len - o);
-                if (w < 0 && errno == EINTR) continue;
-                if (w <= 0) break;
-                o += (size_t)w;
-            }
-            close(fd);
-        }
+        extern bool tt_write_missing(const char *path, const uint8_t *b, size_t n);   /* src/builtin_programs.cpp */
+        tt_write_missing(buf, (const uint8_t *)ini[1], strlen(ini[1]));
     }
     const char *ud[] = { "AppData/Roaming", "AppData/Local/Temp", "Documents", "Saved Games", NULL };
     for (int i = 0; ud[i]; i++) {

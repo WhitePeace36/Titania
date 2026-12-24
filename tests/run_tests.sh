@@ -4691,6 +4691,7 @@ else skip "test_nt_files_1440 full" "bwrap is missing or cannot make a namespace
 run "test_crt_answers_1440 (both C runtimes as recorded on Windows 11: fflush(NULL) on a full disk, Ctrl+C as SIGINT, strcoll in the code page of the locale, _fcvt, _gcvt, printf with fesetround, _atodbl, the digits strtod and scanf read, scanf %ls)" "TEST_CRT_ANSWERS_1440 OK" env TITANIA_STRICT=1 ../titania test_crt_answers_1440.exe
 run "test_env_start_1440 staged (ENV-2: a prefix that was copied, cloned or restored from an archive gets new DXVK DLLs; DLLs the user put there stay)" "ENV START 1440 OK" sh ../../tests/env_start_1440.sh ../titania staged
 run "test_env_start_1440 killed (ENV-2, ENV-13: a start killed while the DLLs were copied: they are Titania's and get newer ones, no half copy is left)" "ENV START 1440 OK" sh ../../tests/env_start_1440.sh ../titania killed
+run "test_env_start_1440 leftovers (ENV-13, ENV-14: files of killed starts are removed, others stay; win.ini and system.ini after a full disk)" "ENV START 1440 OK" sh ../../tests/env_start_1440.sh ../titania leftovers
 run "test_env_start_1440 signals (ENV-16: a starter that has signals blocked: the program starts, SuspendThread comes back)" "ENV START 1440 OK" sh ../../tests/env_start_1440.sh ../titania signals
 run "test_env_start_1440 noprefix (ENV-9: a prefix that cannot be made: a message and exit code 2; a read-only one still works)" "ENV START 1440 OK" sh ../../tests/env_start_1440.sh ../titania noprefix
 if bwrap --dev-bind / / true 2>/dev/null; then

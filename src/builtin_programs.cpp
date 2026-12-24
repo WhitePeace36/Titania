@@ -845,7 +845,7 @@ bool write_missing(const char *path, const uint8_t *b, size_t n)
         off += (size_t)w;
     }
     bool ok = off == n;
-    close(fd);
+    if (close(fd)) ok = false;
     return ok ? place_new(tmp, path) : (unlink(tmp), false);
 }
 
@@ -1030,6 +1030,8 @@ struct PrefixInstallLock {
     PrefixInstallLock &operator=(const PrefixInstallLock &) = delete;
 };
 } // namespace
+
+bool tt_write_missing(const char *path, const uint8_t *b, size_t n) { return write_missing(path, b, n); }
 
 /* the stubs of every builtin program in a prefix. Review 75 F6: a stamp in the prefix (this runtime's binary and
  * options) makes this one small read per process start; the stubs are built and compared only when the runtime
