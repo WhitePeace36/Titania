@@ -1,5 +1,5 @@
 /* Links and names of files (LINKS): the calls answer and never end the program.
- * argv: files   CreateSymbolicLink to a server and to a volume that is not there (STA-1: access violation, STA-2: refused), SetVolumeLabel of a root
+ * argv: files   CreateSymbolicLink to a server and to a volume that is not there (STA-1: access violation), SetVolumeLabel of a root
  *               that is none (PAIR-12), QueryDosDevice of a name with letters outside ASCII (CRR-6), GetMappedFileName of a named section
  *               without a file (SEC-29), a file in a transaction keeps its times and attributes (RH-22, FOL-15)
  *       process what the rights of a process handle allow (W17-11), SetDllDirectory and GetDllDirectory in two threads (SHD-2)
@@ -50,15 +50,26 @@ static void link_to(const WCHAR *target, DWORD flags, const WCHAR *sub, BOOL ans
     CHECK(h == INVALID_HANDLE_VALUE, "%ls: opened", target);
     CHECK(flags & 1 ? RemoveDirectoryW(l) : DeleteFileW(l), "%ls: link not deleted", target);
 }
+static void no_link(const WCHAR *target, DWORD flags)
+{
+    char la[MAX_PATH], ta[MAX_PATH];
+    const WCHAR *l = in(L"link");
+    WideCharToMultiByte(CP_ACP, 0, l, -1, la, MAX_PATH, NULL, NULL); WideCharToMultiByte(CP_ACP, 0, target, -1, ta, MAX_PATH, NULL, NULL);
+    for (int ansi = 0; ansi < 2; ansi++) {
+        SetLastError(0xDEAD);
+        CHECK(!(ansi ? CreateSymbolicLinkA(la, ta, flags) : CreateSymbolicLinkW(l, target, flags)) && GetLastError() == ERROR_PATH_NOT_FOUND, "CreateSymbolicLink%c to %ls", ansi ? 'A' : 'W', target);
+        CHECK(GetFileAttributesW(l) == INVALID_FILE_ATTRIBUTES, "a link to %ls is left", target);
+    }
+}
 static void links(void)
 {
     WCHAR vol[64], t[MAX_PATH];
-    link_to(L"\\\\server_1440\\share\\dir", 1, L"\\??\\UNC\\server_1440\\share\\dir", FALSE);
-    link_to(L"\\\\server_1440\\share\\dir", 1, L"\\??\\UNC\\server_1440\\share\\dir", TRUE);
-    link_to(L"\\\\server_1440\\share\\a\\file.txt", 0, L"\\??\\UNC\\server_1440\\share\\a\\file.txt", FALSE);
     link_to(L"\\\\?\\UNC\\server_1440\\share\\dir", 1, L"\\??\\UNC\\server_1440\\share\\dir", FALSE);
-    link_to(L"\\\\?\\" NO_VOLUME L"\\dir", 1, L"\\??\\" NO_VOLUME L"\\dir", FALSE);
-    link_to(L"\\\\?\\" NO_VOLUME L"\\", 1, L"\\??\\" NO_VOLUME L"\\", FALSE);
+    /* as main has always answered; what Windows says is not recorded (LKN-1) */
+    no_link(L"\\\\server_1440\\share\\dir", 1);
+    no_link(L"\\\\server_1440\\share\\a\\file.txt", 0);
+    no_link(L"\\\\?\\" NO_VOLUME L"\\dir", 1);
+    no_link(L"\\\\?\\" NO_VOLUME L"\\", 1);
     /* a volume that is there: the link leads to it, with and without the backslash */
     CHECK(GetVolumeNameForVolumeMountPointW(L"C:\\", vol, 64), "volume of C:");
     for (int i = 0; i < 2; i++, vol[wcslen(vol) - 1] = 0) {
@@ -68,21 +79,41 @@ static void links(void)
         CHECK(RemoveDirectoryW(in(L"to_c")), "to_c");
     }
     /* (STA-1: these ended the program) */
-    link_to(L"\\\\?\\" NO_VOLUME, 1, L"\\??\\" NO_VOLUME, FALSE);
-    link_to(L"\\\\?\\" NO_VOLUME, 0, L"\\??\\" NO_VOLUME, TRUE);
+    no_link(L"\\\\?\\" NO_VOLUME, 1);
+    no_link(L"\\\\?\\" NO_VOLUME, 0);
     link_to(L"\\??\\" NO_VOLUME, 1, L"\\??\\" NO_VOLUME, FALSE);   /* (as before STA-1: one backslash, kept as a relative link; not recorded on Windows) */
 }
+static DWORD volume(const WCHAR *r) { SetLastError(0xDEAD); return GetVolumeInformationW(r, NULL, 0, NULL, NULL, NULL, NULL, 0) ? 0 : GetLastError(); }
+static DWORD label(const WCHAR *r) { SetLastError(0xDEAD); return SetVolumeLabelW(r, L"X1440") ? 0 : GetLastError(); }
+static DWORD volume_a(const char *r) { SetLastError(0xDEAD); return GetVolumeInformationA(r, NULL, 0, NULL, NULL, NULL, NULL, 0) ? 0 : GetLastError(); }
+static DWORD label_a(const char *r) { SetLastError(0xDEAD); return SetVolumeLabelA(r, "X1440") ? 0 : GetLastError(); }
 static void labels(void)
 {
-    static const WCHAR *const none[] = { L"a|b", L"Q:\\", L"C:\\windows\\", L"C:\\missing_1440\\", L"\\\\?\\" NO_VOLUME L"\\" };
-    WCHAR vol[64], got[64] = L"";
-    for (int i = 0; i < 5; i++) {
-        SetLastError(0);
-        CHECK(!GetVolumeInformationW(none[i], NULL, 0, NULL, NULL, NULL, NULL, 0), "GetVolumeInformation(%ls)", none[i]);
-        const DWORD e = GetLastError();
-        SetLastError(0);
-        CHECK(!SetVolumeLabelW(none[i], L"X1440") && GetLastError() == e, "SetVolumeLabel(%ls), GetVolumeInformation said %lu", none[i], e);
+    /* what Windows 11 26100 answers, x64 and x86, W and A: run21 p38_sweep333 q1440.p2.SetVolumeLabel(*) and q1440.p2.GetVolumeInformation(*) */
+    static char q300[301], path300[400] = "C:\\", n259[260], n260[261];
+    memset(q300, 'q', 300); memset(n259, 'n', 259); memset(n260, 'n', 260);
+    for (int i = 0; i < 6; i++) { memset(path300 + strlen(path300), 'd', 50); strcat(path300, "\\"); }
+    strcat(path300, "f");
+    const struct { const char *name; DWORD error; } none[] = {
+        { "", 3 }, { q300, 3 }, { path300, 3 }, { n259, 3 }, { n260, 3 }, { "C:\\a\x81\x8d.x", 123 }, { "C:\\caf\xe9.x", 123 }, { "caf\xe9", 123 }, { "C:\\nono\\x", 123 },
+        { "C:\\tt.ini\\", 267 }, { "C:\\nono\\", 2 }, { " ", 3 }, { "a|b", 123 }, { "#1", 123 }, { "#99999", 123 }, { "C:\\*", 123 }, { "Global\\", 2 }, { "Local\\zz", 123 },
+    };
+    static WCHAR q40000[40001];
+    WCHAR vol[64], got[64] = L"", w[400];
+    CHECK(CloseHandle(CreateFileW(L"C:\\tt.ini", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL)), "tt.ini");
+    for (int i = 0; i < (int)(sizeof none / sizeof *none); i++) {
+        MultiByteToWideChar(CP_ACP, 0, none[i].name, -1, w, 400);
+        const DWORD e[] = { label(w), label_a(none[i].name), volume(w), volume_a(none[i].name) };
+        for (int k = 0; k < 4; k++) CHECK(e[k] == none[i].error, "%s(%.60s): %lu, Windows %lu", k == 0 ? "SetVolumeLabelW" : k == 1 ? "SetVolumeLabelA" : k == 2 ? "GetVolumeInformationW" : "GetVolumeInformationA", none[i].name, e[k], none[i].error);
     }
+    static char a40000[40001];
+    for (int i = 0; i < 40000; i++) q40000[i] = a40000[i] = 'q';
+    CHECK(label(q40000) == 3 && volume(q40000) == 3, "a name of 40000 characters, W");
+    CHECK(label_a(a40000) == 87, "a name of 40000 characters, SetVolumeLabelA");
+    DeleteFileW(L"C:\\tt.ini");
+    /* roots that are none in other ways: refused with one error */
+    static const WCHAR *const other[] = { L"Q:\\", L"C:\\windows\\", L"\\\\?\\" NO_VOLUME L"\\" };
+    for (int i = 0; i < 3; i++) { const DWORD e = volume(other[i]), l = label(other[i]); CHECK(e && l == e, "SetVolumeLabel(%ls): %lu, GetVolumeInformation %lu", other[i], l, e); }
     CHECK(GetVolumeNameForVolumeMountPointW(L"C:\\", vol, 64) && SetVolumeLabelW(vol, L"BYNAME"), "SetVolumeLabel(%ls)", vol);
     CHECK(GetVolumeInformationW(L"C:\\", got, 64, NULL, NULL, NULL, NULL, 0) && !wcscmp(got, L"BYNAME"), "label of C: is %ls", got);
     CHECK(SetVolumeLabelW(L"C:", L"BYLETTER") && GetVolumeInformationW(vol, got, 64, NULL, NULL, NULL, NULL, 0) && !wcscmp(got, L"BYLETTER"), "label of %ls is %ls", vol, got);
@@ -156,6 +187,22 @@ static void transactions(void)
         SetFileAttributesW(b, FILE_ATTRIBUTE_NORMAL); DeleteFileW(b);
         SetFileAttributesW(a, FILE_ATTRIBUTE_NORMAL); DeleteFileW(a);
     }
+    /* a drive that refuses fchmod (list_faults.so): the transaction goes on */
+    CreateDirectoryW(in(L"tt_nochmod"), NULL);
+    for (int i = 0; i < 3; i += 2) {
+        const WCHAR *a = in(L"tt_nochmod\\a"), *b = in(L"tt_nochmod\\b");
+        CHECK(put(a, "moved", attrs[i], &born, &made), "tt_nochmod");
+        HANDLE t = create(NULL, NULL, 0, 0, 0, 0, NULL);
+        CHECK(move(a, b, NULL, NULL, 0, t) && commit(t) && CloseHandle(t), "MoveFileTransacted without fchmod, attributes %lx", attrs[i]);
+        CHECK(GetFileAttributesExW(b, GetFileExInfoStandard, &is) && is.nFileSizeLow == 5 && is.dwFileAttributes == attrs[i], "without fchmod: attributes %lx, not %lx", is.dwFileAttributes, attrs[i]);
+        SetFileAttributesW(b, FILE_ATTRIBUTE_NORMAL); DeleteFileW(b); SetFileAttributesW(a, FILE_ATTRIBUTE_NORMAL); DeleteFileW(a);
+    }
+    CHECK(put(in(L"tt_nochmod\\c"), "opened", FILE_ATTRIBUTE_ARCHIVE, NULL, NULL), "tt_nochmod");
+    {
+        HANDLE t = create(NULL, NULL, 0, 0, 0, 0, NULL), h = open(in(L"tt_nochmod\\c"), GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL, t, NULL, NULL);
+        CHECK(h != INVALID_HANDLE_VALUE && CloseHandle(h) && commit(t) && CloseHandle(t), "CreateFileTransacted without fchmod");
+    }
+    CHECK(DeleteFileW(in(L"tt_nochmod\\c")) && RemoveDirectoryW(in(L"tt_nochmod")), "tt_nochmod is left");
     for (int write = 0; write < 2; write++) {   /* opened for writing: only what is written makes it new */
         const WCHAR *a = in(L"tx_c");
         DWORD n;
@@ -206,6 +253,10 @@ static void rights(void)
         SetLastError(0xBEEF);
         const BOOL r = GetModuleFileNameExA(p, NULL, a, MAX_PATH);
         CHECK(r ? row[i].ok[1] : !row[i].ok[1] && GetLastError() == ERROR_ACCESS_DENIED, "GetModuleFileNameExA with %s: %d", row[i].name, r);
+        if (row[i].access == (PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ)) {   /* of a module: main's answer, not recorded (LKN-4) */
+            SetLastError(0xBEEF);
+            CHECK(!GetModuleBaseNameW(p, GetModuleHandleW(NULL), w, MAX_PATH) && GetLastError() == ERROR_ACCESS_DENIED, "GetModuleBaseNameW of a module");
+        }
         CloseHandle(p);
     }
     TerminateProcess(pi.hProcess, 0); WaitForSingleObject(pi.hProcess, INFINITE);

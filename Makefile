@@ -847,6 +847,7 @@ $(BUILD)/tests/test_actctx_1440.exe: | $(BUILD)/tests/slow_open.so $(BUILD)/test
 $(BUILD)/tests/test_file_close_1440.exe: TEST_LIBS += -lsetupapi -lshell32 -lurlmon -llz32 -lmsi -lcrypt32 -lgdi32 -lole32 -loleaut32
 $(BUILD)/tests/test_file_close_1440.exe: | $(BUILD)/tests/list_faults.so $(BUILD)/tests/folder_during.so
 $(BUILD)/tests/test_install_data_1440.exe: TEST_LIBS += -lmsi
+$(BUILD)/tests/test_links_1440.exe: | $(BUILD)/tests/list_faults.so
 $(BUILD)/tests/test_install_data_1440.exe: | $(BUILD)/tests/list_faults.so $(BUILD)/tests/msi.exe
 $(BUILD)/tests/test_bits_1440.exe $(BUILD)/tests/test_wininet_1440.exe: | $(BUILD)/tests/list_faults.so
 $(BUILD)/tests/one_dirent.so $(BUILD)/tests/folder_faults.so $(BUILD)/tests/list_faults.so $(BUILD)/tests/file_calls.so $(BUILD)/tests/name_race.so $(BUILD)/tests/fs_faces.so $(BUILD)/tests/folder_during.so $(BUILD)/tests/env_start_faults.so $(BUILD)/tests/affinity_faults.so $(BUILD)/tests/fake_evdev.so $(BUILD)/tests/cwd_race.so $(BUILD)/tests/gl_watch.so $(BUILD)/tests/slow_open.so: $(BUILD)/tests/%.so: tests/%.c | $(BUILD)/tests
