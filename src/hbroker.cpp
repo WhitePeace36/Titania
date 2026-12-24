@@ -638,7 +638,7 @@ int serve(int c, bool need_pidfd)
      * xwindow drop every message, and a pidfd would be installed per message). The listening socket set both; its
      * connections inherit them (review 141 R1). */
     /* (what follows is checked by its sender as this one) */
-    const bool thread = m.op == HB_THREAD || m.op == HB_TTHREAD, keep = thread ? m.status == HB_KEEP && wake_ready() : m.op == HB_VM && (m.flags & HB_KEEP);
+    const bool thread = m.op == HB_THREAD || m.op == HB_TTHREAD, keep = thread ? m.status == HB_KEEP && wake_ready() : (m.op == HB_VM || m.op == HB_WININFO) && (m.flags & HB_KEEP);
     if (thread && !keep) m.status = 0;
     if (!keep) {
         int zero = 0;
@@ -1221,6 +1221,26 @@ bool recv_answer(int s, pid_t pid, uint64_t start, hb_msg *r, int *fd, void *ext
     if (int e = 0; !errno) { socklen_t l = sizeof e; if (!getsockopt(s, SOL_SOCKET, SO_ERROR, &e, &l)) errno = e; }
     return false;
 }
+/* RB6-3 & MULTI-9: fixed CLOCK_MONOTONIC deadline across EINTR (signals never restart the timeout)
+ * and 250 ms peer_runs checks so a SIGSTOPped owner fails promptly instead of stalling 5 s. */
+bool recv_win(int s, int timeout_ms, pid_t pid, uint64_t start, hb_msg *r, int *fd, void *extra = NULL, size_t extra_len = 0, size_t *extra_got = NULL)
+{
+    const uint64_t until = now_ms() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 0);
+    for (;;) {
+        const uint64_t now = now_ms();
+        if (now >= until) { errno = EAGAIN; return false; }
+        const uint64_t rem = until - now;
+        const int step = rem > (uint64_t)WAIT_STEP_MS ? WAIT_STEP_MS : (int)rem;
+        const int k = tt_poll_fd_eintr(s, POLLIN, step);
+        if (k < 0) return false;
+        if (k > 0) break;
+        if (now_ms() >= until || !peer_runs(pid, start)) { errno = EAGAIN; return false; }
+    }
+    errno = 0;
+    if (recv_msg(s, r, fd, NULL, NULL, NULL, MSG_DONTWAIT, extra, extra_len, extra_got)) return true;
+    if (int e = 0; !errno) { socklen_t l = sizeof e; if (!getsockopt(s, SOL_SOCKET, SO_ERROR, &e, &l)) errno = e; }
+    return false;
+}
 /* A thread call that failed (errno of recv_answer) because its process ended after it had taken the request: the call may be
  * what ended it, so it has worked. Bug: CreateRemoteThread of a thread that calls ExitProcess failed when the end was faster
  * than the answer */
@@ -1307,14 +1327,17 @@ int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *
 {
     *reply_fd = -1;   /* callers close it on every path, also when no reply came */
     if (transport_err) *transport_err = false;
-    const bool ask = m.op == HB_VM && (m.flags & HB_KEEP);
+    const bool win = m.op == HB_WININFO || m.op == HB_WINPRESENT || m.op == HB_WINMSG || m.op == HB_WINEMBED || m.op == HB_WINASK;
+    const bool ask = (m.op == HB_VM || m.op == HB_WININFO) && (m.flags & HB_KEEP);
+    const int win_to = (win && (m.flags & 1)) ? 200 : 5000;
     uint64_t start = 0;
     if (int s = ask ? idle_take(pid, &start) : -1; s >= 0) {
-        const bool ok = send_msg(s, m, fd) && recv_answer(s, pid, start, reply, reply_fd, extra, extra_len, extra_got);
+        const bool ok = send_msg(s, m, fd) && (win ? recv_win(s, win_to, pid, start, reply, reply_fd, extra, extra_len, extra_got)
+                                                   : recv_answer(s, pid, start, reply, reply_fd, extra, extra_len, extra_got));
         const int e = errno;
         if (ok) { idle_put(pid, start, s); return reply->status; }
         close(s);
-        if (e == EAGAIN) { if (transport_err) *transport_err = true; return 109; }   /* no answer; else: it had closed this one */
+        if (e == EAGAIN) { if (transport_err) *transport_err = true; return win ? 1460 : 109; }   /* no answer; else: it had closed this one */
     }
     start = tt_proc_start(pid);
     sockaddr_un a; socklen_t al = addr_of(pid, start, &a);
@@ -1337,12 +1360,11 @@ int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *
      * target's one listener may be busy, and a request it gets late is dropped (review 248 R-M1: a set was lost); a
      * stopped target is not asked at all (tt_hbroker_pinfo) */
     bool fast = m.op == HB_VM && (m.flags & 4);
-    bool win = m.op == HB_WININFO || m.op == HB_WINPRESENT || m.op == HB_WINMSG || m.op == HB_WINEMBED || m.op == HB_WINASK;
     /* HB_WINASK: a nested embed request waits for it (topic 107): 1 s in all, connecting included (review 107 R-M1) */
     bool brief = m.op == HB_WINASK;
     timespec t0; clock_gettime(CLOCK_MONOTONIC, &t0);
     auto left_ms = [&t0] { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return 1000 - ((t.tv_sec - t0.tv_sec) * 1000 + (t.tv_nsec - t0.tv_nsec) / 1000000); };
-    set_timeouts(s, (win && (m.flags & 1)) || fast ? 200 : brief ? 1000 : 5000);
+    set_timeouts(s, ask ? 5000 : ((win && (m.flags & 1)) || fast ? 200 : brief ? 1000 : 5000));
     int tries = 0;
     int titania_peer = -1;   /* fast + ENOENT: a newly started Titania sibling may not have bound its socket yet; host processes fail at once */
     /* a host program has no broker and never gets one, and would not be a peer (bug: each request about one took 5 s) */
@@ -1366,8 +1388,9 @@ int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *
     }
     static const int send_delay = test_delay("TITANIA_TEST_HB_SEND_DELAY");   /* (test hook: the listener accepts first) */
     if (send_delay) usleep((useconds_t)send_delay * 1000);
-    if (brief) { long l = left_ms(); if (l <= 0) { close(s); if (transport_err) *transport_err = true; return 1460; } set_timeouts(s, (int)l); }
-    bool ok = send_msg(s, m, fd, req, req_len) && (win ? recv_msg(s, reply, reply_fd, NULL, NULL, NULL, 0, extra, extra_len, extra_got)
+    int recv_to = win_to;
+    if (brief) { long l = left_ms(); if (l <= 0) { close(s); if (transport_err) *transport_err = true; return 1460; } recv_to = (int)l; set_timeouts(s, recv_to); }
+    bool ok = send_msg(s, m, fd, req, req_len) && (win ? recv_win(s, recv_to, pid, start, reply, reply_fd, extra, extra_len, extra_got)
                                          : recv_answer(s, pid, start, reply, reply_fd, extra, extra_len, extra_got));
     int io_err = ok ? 0 : errno;
     if (ok && (m.op == HB_PUT || m.op == HB_GET || m.op == HB_KMT || m.op == HB_DEBUG)) wait_end(s, pid, start);
@@ -1763,7 +1786,7 @@ int tt_hbroker_console_fd(pid_t pid, DWORD *err_out)
 
 static bool window_info(pid_t pid, uint32_t hwnd, hb_msg *r, bool brief)
 {
-    hb_msg m = {}; m.op = HB_WININFO; m.handle = hwnd; m.flags = brief ? 1 : 0;
+    hb_msg m = {}; m.op = HB_WININFO; m.handle = hwnd; m.flags = (brief ? 1u : 0u) | HB_KEEP;
     int fd, err = call(pid, m, -1, r, &fd);
     if (fd >= 0) close(fd);
     return !err;
