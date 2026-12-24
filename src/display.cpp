@@ -5,10 +5,16 @@
  */
 #include "display.h"
 #include "user.h"
+#include "util/boot_id.h"
+#include "util/cache_file.h"
 #include "util/display_guid.h"
 #include "util/drm_ioctl.h"
+#include "util/fnv1a.h"
+#include "util/gpu_name.h"
+#include <vulkan/vulkan.h>
 #include <ctype.h>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -120,8 +126,8 @@ static int amdgpu_is_fusion_uncached(const std::string &dev_dir)
     if (r) return -1;
     return (info.ids_flags & AMDGPU_IDS_FLAGS_FUSION) ? 1 : 0;
 }
-static bool parse_pci_bdf(const std::string &dev_dir, const char *real_path,
-                          uint32_t &dom, uint32_t &bus, uint32_t &slot, uint32_t &func)
+bool tt_parse_pci_bdf(const std::string &dev_dir, const char *real_path,
+                      uint32_t &dom, uint32_t &bus, uint32_t &slot, uint32_t &func)
 {
     char buf[1024] = { 0 };
     if (read_file(dev_dir + "/uevent", buf, sizeof buf - 1)) {
@@ -749,7 +755,231 @@ static void scan_adapters(std::vector<tt_display_adapter> &out);
 /* The list is rebuilt only when the monitor topology changes (bug: a full DRM/sysfs/EDID scan per call, and
  * D3DKMTQueryStatistics, EnumDisplayDevices & co. are polled by overlays); vram_used stays live. shortcut: a GPU
  * hotplugged without a monitor change (an eGPU without a display) shows after the next monitor change. */
-void tt_pci_names(uint16_t ven, uint16_t dev, char *vname, size_t vn, char *dname, size_t dn) { pci_names(ven, dev, vname, vn, dname, dn); }
+/* ---- Vulkan GPU product names (cached per prefix/boot so DXGI/Vulkan, EnumDisplayDevices,
+ * D3DKMT, SetupDi, WMI, and registry report the exact same adapter name without per-start Vulkan init) ---- */
+
+struct vk_gpu_name_rec {
+    uint32_t vendor, device, device_type;
+    uint32_t domain, bus, dev, func;
+    uint8_t has_pci, pad[3];
+    char name[128];
+};
+static_assert(sizeof(vk_gpu_name_rec) == 160, "fixed-width cross-arch cache record");
+
+struct vk_gpu_cache_hdr {
+    char boot[36];
+    uint32_t count;
+    uint64_t env_hash;
+};
+static_assert(sizeof(vk_gpu_cache_hdr) == 48, "fixed-width cross-arch cache header");
+
+static uint64_t vk_gpu_env_hash(void)
+{
+    uint64_t h = TT_FNV1A_64_OFFSET;
+    uint32_t ptr_sz = (uint32_t)sizeof(void *);
+    h = tt_fnv1a_64_update(h, &ptr_sz, sizeof ptr_sz);
+    static const char *const vars[] = {
+        "VK_ICD_FILENAMES", "VK_DRIVER_FILES", "VK_ADD_DRIVER_FILES",
+        "VK_LOADER_DRIVERS_SELECT", "VK_LOADER_DRIVERS_DISABLE",
+        "MESA_VK_DEVICE_SELECT", "DRI_PRIME", "TITANIA_GPU_PREFERENCE",
+    };
+    for (const char *v : vars) {
+        const char *val = getenv(v);
+        h = tt_fnv1a_64_update(h, v, strlen(v) + 1);
+        if (val) h = tt_fnv1a_64_update(h, val, strlen(val) + 1);
+    }
+    /* Include reachable DRM/NVIDIA device presence so sandboxed and host processes never share a cache */
+    uint32_t dev_mask = (!access("/dev/nvidiactl", R_OK | W_OK) ? 1u : 0u);
+    for (unsigned i = 0; i < 8; i++) {
+        char p[32];
+        snprintf(p, sizeof p, "/dev/dri/card%u", i);
+        if (!access(p, R_OK | W_OK)) dev_mask |= (1u << (1u + i));
+        snprintf(p, sizeof p, "/dev/dri/renderD%u", 128u + i);
+        if (!access(p, R_OK | W_OK)) dev_mask |= (1u << (9u + i));
+    }
+    h = tt_fnv1a_64_update(h, &dev_mask, sizeof dev_mask);
+    return h;
+}
+
+static int vk_type_rank(uint32_t t)
+{
+    if (t == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) return 0;
+    if (t == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) return 1;
+    if (t == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU) return 2;
+    if (t == VK_PHYSICAL_DEVICE_TYPE_CPU) return 3;
+    return 4;
+}
+
+extern "C" { void tt_nostop_refresh(void); }
+
+static void probe_vk_gpu_names(std::vector<vk_gpu_name_rec> &out)
+{
+    out.clear();
+    extern void tt_set_driver_exe_name(void);   /* opengl.cpp */
+    tt_set_driver_exe_name();
+    void *lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!lib) lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+    if (!lib) return;
+    tt_nostop_refresh();
+    auto gipa = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
+    auto create = gipa ? (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance") : nullptr;
+    VkInstance inst = VK_NULL_HANDLE;
+    VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "titania-disp", 1, "titania", 1, VK_API_VERSION_1_1 };
+    VkInstanceCreateInfo ci = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &app, 0, NULL, 0, NULL };
+    if (!create || create(&ci, NULL, &inst) != VK_SUCCESS || !inst) {
+        dlclose(lib);
+        return;
+    }
+    tt_nostop_refresh();
+    auto destroy = (PFN_vkDestroyInstance)gipa(inst, "vkDestroyInstance");
+    auto enum_pd = (PFN_vkEnumeratePhysicalDevices)gipa(inst, "vkEnumeratePhysicalDevices");
+    auto get_p2 = (PFN_vkGetPhysicalDeviceProperties2)gipa(inst, "vkGetPhysicalDeviceProperties2");
+    auto get_p = (PFN_vkGetPhysicalDeviceProperties)gipa(inst, "vkGetPhysicalDeviceProperties");
+    auto enum_ext = (PFN_vkEnumerateDeviceExtensionProperties)gipa(inst, "vkEnumerateDeviceExtensionProperties");
+    uint32_t n = 0;
+    if (enum_pd && enum_pd(inst, &n, NULL) == VK_SUCCESS && n > 0) {
+        if (n > 32) n = 32;
+        std::vector<VkPhysicalDevice> pds(n);
+        VkResult er = enum_pd(inst, &n, pds.data());
+        if (er == VK_SUCCESS || er == VK_INCOMPLETE) {
+            pds.resize(n);
+            for (VkPhysicalDevice pd : pds) {
+                bool have_pci = false;
+                if (enum_ext && get_p2) {
+                    uint32_t ne = 0;
+                    if (enum_ext(pd, NULL, &ne, NULL) == VK_SUCCESS && ne > 0) {
+                        std::vector<VkExtensionProperties> exts(ne);
+                        if (enum_ext(pd, NULL, &ne, exts.data()) == VK_SUCCESS) {
+                            for (uint32_t i = 0; i < ne && i < exts.size(); i++)
+                                if (!strcmp(exts[i].extensionName, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME)) { have_pci = true; break; }
+                        }
+                    }
+                }
+                VkPhysicalDevicePCIBusInfoPropertiesEXT pci = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT, NULL, 0, 0, 0, 0 };
+                VkPhysicalDeviceProperties2 p2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, have_pci ? &pci : NULL, {} };
+                if (get_p2) get_p2(pd, &p2);
+                else if (get_p) get_p(pd, &p2.properties);
+                else continue;
+                if (!p2.properties.deviceName[0]) continue;
+                vk_gpu_name_rec r = {};
+                r.vendor = p2.properties.vendorID;
+                r.device = p2.properties.deviceID;
+                r.device_type = (uint32_t)p2.properties.deviceType;
+                if (have_pci) {
+                    r.has_pci = 1;
+                    r.domain = pci.pciDomain; r.bus = pci.pciBus; r.dev = pci.pciDevice; r.func = pci.pciFunction;
+                }
+                snprintf(r.name, sizeof r.name, "%s", p2.properties.deviceName);
+                out.push_back(r);
+            }
+        }
+    }
+    if (destroy) destroy(inst, NULL);
+    dlclose(lib);
+    std::stable_sort(out.begin(), out.end(), [](const vk_gpu_name_rec &a, const vk_gpu_name_rec &b) {
+        return vk_type_rank(a.device_type) < vk_type_rank(b.device_type);
+    });
+}
+
+static const std::vector<vk_gpu_name_rec> &vk_gpu_names_cached(void)
+{
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    static std::vector<vk_gpu_name_rec> *cached;
+    if (__atomic_load_n(&cached, __ATOMIC_ACQUIRE)) return *cached;
+    tt::ScopedLock l(mu);
+    if (cached) return *cached;
+    auto *list = new std::vector<vk_gpu_name_rec>();
+    char bid[37] = {};
+    bool have_bid = tt_boot_id(bid);
+    uint64_t eh = vk_gpu_env_hash();
+    std::vector<uint8_t> raw;
+    bool hit = false;
+    if (have_bid && tt_cache_read("vk-gpu-names", 1, raw) && raw.size() >= sizeof(tt_cache_head) + sizeof(vk_gpu_cache_hdr)) {
+        const uint8_t *body = raw.data() + sizeof(tt_cache_head);
+        size_t blen = raw.size() - sizeof(tt_cache_head);
+        vk_gpu_cache_hdr hdr;
+        memcpy(&hdr, body, sizeof hdr);
+        if (!memcmp(hdr.boot, bid, 36) && hdr.env_hash == eh && hdr.count <= 32 &&
+            blen == sizeof hdr + (size_t)hdr.count * sizeof(vk_gpu_name_rec)) {
+            list->resize(hdr.count);
+            if (hdr.count) memcpy(list->data(), body + sizeof hdr, (size_t)hdr.count * sizeof(vk_gpu_name_rec));
+            for (auto &r : *list) r.name[sizeof r.name - 1] = 0;
+            hit = true;
+        }
+    }
+    if (!hit) {
+        probe_vk_gpu_names(*list);
+        if (have_bid && !list->empty() && list->size() <= 32) {
+            vk_gpu_cache_hdr hdr = {};
+            memcpy(hdr.boot, bid, 36);
+            hdr.count = (uint32_t)list->size();
+            hdr.env_hash = eh;
+            std::string buf((const char *)&hdr, sizeof hdr);
+            if (!list->empty()) buf.append((const char *)list->data(), list->size() * sizeof(vk_gpu_name_rec));
+            tt_cache_write("vk-gpu-names", 1, buf);
+        }
+    }
+    __atomic_store_n(&cached, list, __ATOMIC_RELEASE);
+    return *list;
+}
+
+static bool vk_gpu_name_lookup(bool is_pci, bool has_bdf, uint32_t domain, uint32_t bus, uint32_t dev, uint32_t func,
+                               uint16_t ven, uint16_t did, char *dname, size_t dn)
+{
+    if (!dname || !dn) return false;
+    const auto &list = vk_gpu_names_cached();
+    if (list.empty()) return false;
+    if (is_pci) {
+        if (has_bdf) {
+            for (const auto &r : list)
+                if (r.has_pci && r.vendor == ven && r.device == did &&
+                    r.domain == domain && r.bus == bus && r.dev == dev && r.func == func && r.name[0]) {
+                    snprintf(dname, dn, "%s", r.name);
+                    return true;
+                }
+        }
+        for (const auto &r : list)
+            if (r.device_type != VK_PHYSICAL_DEVICE_TYPE_CPU && r.vendor == ven && r.device == did && r.name[0]) {
+                snprintf(dname, dn, "%s", r.name);
+                return true;
+            }
+        return false;
+    }
+    if (list[0].name[0]) {
+        snprintf(dname, dn, "%s", list[0].name);
+        return true;
+    }
+    return false;
+}
+
+static bool is_gpu_vendor(uint16_t ven)
+{
+    return ven == 0x1002 || ven == 0x10DE || ven == 0x8086 || ven == 0x1AF4 ||
+           ven == 0x15AD || ven == 0x5143 || ven == 0x13B5;
+}
+
+void tt_display_gpu_name(bool is_pci, bool has_bdf, uint32_t domain, uint32_t bus, uint32_t dev, uint32_t func,
+                         uint16_t ven, uint16_t did, char *vname, size_t vn, char *dname, size_t dn)
+{
+    if (vname && vn) vname[0] = 0;
+    if (dname && dn) dname[0] = 0;
+    if (is_pci && ven) pci_names(ven, did, vname, vn, dname, dn);
+    vk_gpu_name_lookup(is_pci, has_bdf, domain, bus, dev, func, ven, did, dname, dn);
+    if (dname && dn && !dname[0]) snprintf(dname, dn, "Microsoft Basic Display Adapter");
+    if (vname && vn && !vname[0]) snprintf(vname, vn, "(Standard display types)");
+}
+
+void tt_pci_ids_names(uint16_t ven, uint16_t dev, char *vname, size_t vn, char *dname, size_t dn)
+{
+    pci_names(ven, dev, vname, vn, dname, dn);
+}
+
+void tt_pci_names(uint16_t ven, uint16_t dev, char *vname, size_t vn, char *dname, size_t dn)
+{
+    pci_names(ven, dev, vname, vn, dname, dn);
+    if (dname && dn && is_gpu_vendor(ven))
+        vk_gpu_name_lookup(true, false, 0, 0, 0, 0, ven, dev, dname, dn);
+}
 void tt_display_adapters(std::vector<tt_display_adapter> &out)
 {
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -826,7 +1056,7 @@ static void scan_adapters(std::vector<tt_display_adapter> &out)
         a.cls = (uint32_t)cls;
         a.hash = tt_display_sysfs_hash(key.c_str());
         snprintf(a.sysfs_dev, sizeof a.sysfs_dev, "%s", dev.c_str());
-        parse_pci_bdf(dev, rp, a.pci_domain, a.pci_bus, a.pci_dev, a.pci_func);
+        bool have_bdf = tt_parse_pci_bdf(dev, rp, a.pci_domain, a.pci_bus, a.pci_dev, a.pci_func);
 
         uint64_t vram_sysfs = read_u64(dev + "/mem_info_vram_total", 0);
         if (a.ven == 0x8086 && a.pci_bus == 0 && a.pci_dev == 2) {
@@ -849,9 +1079,8 @@ static void scan_adapters(std::vector<tt_display_adapter> &out)
         a.vram_used = used <= a.vram_total ? used : a.vram_total;
         a.shared_mem = shared;
 
-        pci_names(a.ven, a.dev, a.vendor, sizeof a.vendor, a.name, sizeof a.name);
-        if (!a.name[0]) snprintf(a.name, sizeof a.name, "Microsoft Basic Display Adapter");
-        if (!a.vendor[0]) snprintf(a.vendor, sizeof a.vendor, "(Standard display types)");
+        tt_display_gpu_name(true, have_bdf, a.pci_domain, a.pci_bus, a.pci_dev, a.pci_func,
+                            a.ven, a.dev, a.vendor, sizeof a.vendor, a.name, sizeof a.name);
         out.push_back(a);
     }
     if (out.size() > 1) {
@@ -882,8 +1111,7 @@ static void scan_adapters(std::vector<tt_display_adapter> &out)
         a.hash = TT_DISPLAY_FALLBACK_HASH;
         a.vram_total = 2ULL << 30;
         a.shared_mem = shared;
-        snprintf(a.name, sizeof a.name, "Microsoft Basic Display Adapter");
-        snprintf(a.vendor, sizeof a.vendor, "(Standard display types)");
+        tt_display_gpu_name(false, false, 0, 0, 0, 0, 0, 0, a.vendor, sizeof a.vendor, a.name, sizeof a.name);
         a.luid_low = TT_DISPLAY_FALLBACK_HASH;
         a.luid_high = 0;
         a.num_sources = (UINT)mons;

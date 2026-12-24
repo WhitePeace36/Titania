@@ -495,9 +495,29 @@ BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, d
                         if (!db->kmt) memset(drow + (size_t)x0 * bpp_bytes, byte_val, len);
                         else { blit_row.assign((len + 3) / 4, byte_val * 0x01010101u); tt_poke_copy(drow + (size_t)x0 * bpp_bytes, blit_row.data(), len); }
                     } else if (db->bpp == 4) {
-                        for (int xx = x0; xx < x1; xx++) { uint8_t m = xx & 1 ? 0x0F : 0xF0; drow[xx / 2] = (uint8_t)((drow[xx / 2] & ~m) | (byte_val ? m : 0)); }
+                        if (!db->kmt) {
+                            for (int xx = x0; xx < x1; xx++) { uint8_t m = xx & 1 ? 0x0F : 0xF0; drow[xx / 2] = (uint8_t)((drow[xx / 2] & ~m) | (byte_val ? m : 0)); }
+                        } else {
+                            size_t b0 = (size_t)x0 / 2, blen = (size_t)(x1 - 1) / 2 - b0 + 1;
+                            if (blit_row.size() < (blen + 3) / 4) blit_row.resize((blen + 3) / 4);
+                            uint8_t *tmp = (uint8_t *)blit_row.data();
+                            if (tt_copy_short(tmp, drow + b0, blen)) {
+                                for (int xx = x0; xx < x1; xx++) { uint8_t m = xx & 1 ? 0x0F : 0xF0; tmp[xx / 2 - b0] = (uint8_t)((tmp[xx / 2 - b0] & ~m) | (byte_val ? m : 0)); }
+                                tt_copy_short(drow + b0, tmp, blen);
+                            }
+                        }
                     } else {
-                        for (int xx = x0; xx < x1; xx++) { uint8_t m = (uint8_t)(0x80 >> (xx & 7)); if (byte_val) drow[xx / 8] |= m; else drow[xx / 8] &= (uint8_t)~m; }
+                        if (!db->kmt) {
+                            for (int xx = x0; xx < x1; xx++) { uint8_t m = (uint8_t)(0x80 >> (xx & 7)); if (byte_val) drow[xx / 8] |= m; else drow[xx / 8] &= (uint8_t)~m; }
+                        } else {
+                            size_t b0 = (size_t)x0 / 8, blen = (size_t)(x1 - 1) / 8 - b0 + 1;
+                            if (blit_row.size() < (blen + 3) / 4) blit_row.resize((blen + 3) / 4);
+                            uint8_t *tmp = (uint8_t *)blit_row.data();
+                            if (tt_copy_short(tmp, drow + b0, blen)) {
+                                for (int xx = x0; xx < x1; xx++) { uint8_t m = (uint8_t)(0x80 >> (xx & 7)); if (byte_val) tmp[xx / 8 - b0] |= m; else tmp[xx / 8 - b0] &= (uint8_t)~m; }
+                                tt_copy_short(drow + b0, tmp, blen);
+                            }
+                        }
                     }
                 }
             }
@@ -951,7 +971,13 @@ static WINAPI BOOL tt_MaskBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx
         for (int xx = 0; xx < aw; xx++) {
             long long mx2 = mx + (area.left + xx - ox);
             if (my2 < 0 || mx2 < 0 || my2 >= m->h || mx2 >= m->w) continue;   /* past the mask: the foreground result */
-            if (!((m->top[(long)my2 * m->pitch + mx2 / 8] >> (7 - mx2 % 8)) & 1)) row[xx] = bgres[(size_t)yy * aw + xx];
+            uint8_t mb = 0;
+            if (__builtin_expect(m->kmt, 0)) {
+                if (!tt_peek_u8(m->top + (long)my2 * m->pitch + mx2 / 8, &mb)) continue;
+            } else {
+                mb = m->top[(long)my2 * m->pitch + mx2 / 8];
+            }
+            if (!((mb >> (7 - mx2 % 8)) & 1)) row[xx] = bgres[(size_t)yy * aw + xx];
         }
     }
     gdi_end(dc, &area);

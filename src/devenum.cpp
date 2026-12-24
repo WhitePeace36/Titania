@@ -33,6 +33,7 @@
 #include "hid.h"
 #include "fingerprint.h"
 #include "display.h"
+#include "util/gpu_name.h"
 #include "iphlpapi_shared.h"
 #include "joystick.h"
 #include "util/guid.h"
@@ -2176,7 +2177,7 @@ bool tt_devenum_nic(const std::string &ifname, tt_devenum_nic_info &out)
         id = fmt("USB\\VID_%04X&PID_%04X", hex("/device/../idVendor"), hex("/device/../idProduct"));
     out.instance_id = id + "\\" + tt_fp::hex(tt_fp::machine_hash(ifname.c_str()), 8);
     char vn[128] = "", dn[128] = "";
-    if (ven) tt_pci_names((uint16_t)ven, (uint16_t)dev, vn, sizeof vn, dn, sizeof dn);
+    if (ven) tt_pci_ids_names((uint16_t)ven, (uint16_t)dev, vn, sizeof vn, dn, sizeof dn);
     out.mfg = vn;
     out.desc = *dn ? dn : !ifname.compare(0, 2, "wl") ? "Wireless Network Adapter" : "Ethernet Adapter";
     out.service.clear();
@@ -2308,9 +2309,9 @@ bool tt_devenum_ensure_pnp_registry()
             a.rev = (uint8_t)strtoul(read_sys(dev + "/revision").c_str(), nullptr, 16);
             a.cls = (uint32_t)cls;
             a.hash = fnv(key.c_str());
-            tt_pci_names(a.ven, a.dev, a.vendor, sizeof a.vendor, a.name, sizeof a.name);
-            if (!a.name[0]) snprintf(a.name, sizeof a.name, "Microsoft Basic Display Adapter");
-            if (!a.vendor[0]) snprintf(a.vendor, sizeof a.vendor, "(Standard display types)");
+            uint32_t dom = 0, bus = 0, slot = 0, fn = 0;
+            bool have_bdf = tt_parse_pci_bdf(dev, rp, dom, bus, slot, fn);
+            tt_display_gpu_name(true, have_bdf, dom, bus, slot, fn, a.ven, a.dev, a.vendor, sizeof a.vendor, a.name, sizeof a.name);
             const char *svc = adapter_service(a.ven);
             seed_node(tt_display_adapter_id(a), "Display", disp_guid, a.name, tt_display_driver_of(a).mfg, svc, { tt_display_adapter_hwid(a) });
             seeded_pci_gpu = true;
@@ -2318,7 +2319,8 @@ bool tt_devenum_ensure_pnp_registry()
         if (!seeded_pci_gpu) {
             tt_display_adapter a = {};
             a.ven = 0x1414; a.dev = 0x008C; a.cls = 0x030000; a.hash = 0x54540001;
-            seed_node(tt_display_adapter_id(a), "Display", disp_guid, "Microsoft Basic Display Adapter",
+            tt_display_gpu_name(false, false, 0, 0, 0, 0, 0, 0, a.vendor, sizeof a.vendor, a.name, sizeof a.name);
+            seed_node(tt_display_adapter_id(a), "Display", disp_guid, a.name,
                       "(Standard display types)", "BasicDisplay", { tt_display_adapter_hwid(a) });
         }
 

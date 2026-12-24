@@ -11669,3 +11669,13 @@ src/dshow_base.cpp             ^test_media_sync_1440\b
 src/d2d1.cpp                   ^test_media_sync_1440\b
 src/wmvcore.cpp                ^test_media_sync_1440\b
 tests/test_media_sync_1440.c   ^test_media_sync_1440\b
+
+# test_gfx_d3d_gdi_1440: D3DC-1, GFX-6, GD-2
+src/d3dcompiler.cpp           ^test_gfx_d3d_gdi_1440 d3dc\b
+src/display.cpp               ^test_gfx_d3d_gdi_1440 gfx6\b
+src/devenum.cpp               ^test_gfx_d3d_gdi_1440 gfx6\b
+src/util/gpu_name.h           ^test_gfx_d3d_gdi_1440 gfx6\b
+src/gdi.cpp                   ^test_gfx_d3d_gdi_1440 gd2\b
+src/gdi_blit.cpp              ^test_gfx_d3d_gdi_1440 gd2\b
+src/gdi_draw.cpp              ^test_gfx_d3d_gdi_1440 gd2\b
+tests/test_gfx_d3d_gdi_1440.c ^test_gfx_d3d_gdi_1440\b
