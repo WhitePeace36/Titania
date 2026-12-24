@@ -2508,36 +2508,6 @@ static NTSTATUS win_error_to_status(DWORD e)
     default: return (NTSTATUS)0xC0000001;     /* STATUS_UNSUCCESSFUL */
     }
 }
-/* zero-syscall read-probe helper via tt_peek_table (symmetric to tt_probe_write_range in titania.h) */
-static inline __attribute__((always_inline)) bool file_touch_read_byte(const void *a)
-{
-    __asm__ goto("1: cmpb $0, (%0)\n"
-                 ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
-                 : : "r"(a) : "cc", "memory" : fault);
-    return true;
-fault:
-    return false;
-}
-static inline __attribute__((always_inline)) bool file_probe_read_range(const void *p, size_t n, NTSTATUS *status)
-{
-    if (!n) return true;
-    uintptr_t a = (uintptr_t)p;
-    uintptr_t max = tt_probe_user_max();
-    uintptr_t last = a + n - 1;
-    if (!a || a > max || last < a || last > max) {
-        *status = STATUS_ACCESS_VIOLATION;
-        return false;
-    }
-    uintptr_t cur = a;
-    for (;;) {
-        if (!file_touch_read_byte((const void *)cur)) {
-            *status = tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : STATUS_ACCESS_VIOLATION;
-            return false;
-        }
-        if ((cur | 4095u) >= last) return true;
-        cur = (cur | 4095u) + 1;
-    }
-}
 static inline bool file_pseudo_handle(HANDLE h)
 {
     LONG_PTR v = (LONG_PTR)h;
@@ -2655,12 +2625,12 @@ static WINAPI NTSTATUS tt_NtWriteFile(HANDLE h, HANDLE ev, void *apc, void *apc_
     if (has_off && !tt_probe_read_i64(off, &off_val, &pst)) return pst;
     ULONG key_val = 0;
     if (key) {
-        if (!file_probe_read_range(key, sizeof *key, &pst)) return pst;
+        if (!tt_probe_read_range(key, sizeof *key, &pst)) return pst;
         memcpy(&key_val, key, sizeof key_val);
     }
     if (NTSTATUS est = nt_file_validate_event(ev, eobj)) return est;
     if (eobj) tt_event_reset(eobj.get());
-    if (len && !file_probe_read_range(buf, len, &pst)) {   /* (a file's driver finds user-range faults out; ProbeForRead rejects above user range) */
+    if (len && !tt_probe_read_range(buf, len, &pst)) {   /* (a file's driver finds user-range faults out; ProbeForRead rejects above user range) */
         uintptr_t a = (uintptr_t)buf, end;
         bool bad_range = __builtin_add_overflow(a, (uintptr_t)(len - 1), &end) || end > tt_probe_user_max();
         return !bad_range && fobj->type == TT_OBJ_FILE && !fobj->u.file.pipe && !fobj->u.file.sock
@@ -2725,7 +2695,7 @@ static WINAPI NTSTATUS tt_NtReadFile(HANDLE h, HANDLE ev, void *apc, void *apc_c
     if (has_off && !tt_probe_read_i64(off, &off_val, &pst)) return pst;
     ULONG key_val = 0;
     if (key) {
-        if (!file_probe_read_range(key, sizeof *key, &pst)) return pst;
+        if (!tt_probe_read_range(key, sizeof *key, &pst)) return pst;
         memcpy(&key_val, key, sizeof key_val);
     }
     if (len && !tt_probe_write_range(buf, len, &pst)) return pst;

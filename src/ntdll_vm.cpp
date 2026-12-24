@@ -133,39 +133,6 @@ static inline __attribute__((always_inline)) bool peek_u8(const void *a, uint8_t
 fault:
     return false;
 }
-static inline NTSTATUS peek_fault_status(void)
-{
-    return tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 /* STATUS_GUARD_PAGE_VIOLATION */ : ST_ACCESS_VIOLATION;
-}
-static inline bool probe_read_range(const void *p, size_t n, NTSTATUS *status)
-{
-    if (!n) return true;
-    uintptr_t a = (uintptr_t)p;
-    uintptr_t max = tt_probe_user_max();
-    uintptr_t last = a + n - 1;
-    if (!a || a > max || last < a || last > max) {
-        *status = ST_ACCESS_VIOLATION;
-        return false;
-    }
-    uintptr_t cur = a;
-    for (;;) {
-        uint8_t dummy;
-        if (!peek_u8((const void *)cur, &dummy)) {
-            *status = peek_fault_status();
-            return false;
-        }
-        if ((cur | 4095u) >= last) return true;
-        cur = (cur | 4095u) + 1;
-    }
-}
-template <class T>
-static inline bool probe_read_val(const T *p, T *out, NTSTATUS *status)
-{
-    if (!probe_read_range(p, sizeof(T), status)) return false;
-    memcpy(out, p, sizeof(T));
-    return true;
-}
-
 bool is_pseudo_handle(HANDLE h, bool include_thread)
 {
     LONG_PTR v = (LONG_PTR)h;
@@ -318,7 +285,7 @@ NTSTATUS ext_params(const EXT_PARAM *p, ULONG n, ADDR_REQ *req, USHORT *machine 
     if ((uintptr_t)p & 7) return ST_DATATYPE_MISALIGNMENT;
     if ((size_t)n > SIZE_MAX / sizeof(EXT_PARAM)) return ST_ACCESS_VIOLATION;
     NTSTATUS pst = ST_ACCESS_VIOLATION;
-    if (!probe_read_range(p, (size_t)n * sizeof(EXT_PARAM), &pst)) return pst;
+    if (!tt_probe_read_range(p, (size_t)n * sizeof(EXT_PARAM), &pst)) return pst;
     unsigned seen = 0;
     for (ULONG i = 0; i < n; i++) {
         EXT_PARAM ep;
@@ -331,7 +298,7 @@ NTSTATUS ext_params(const EXT_PARAM *p, ULONG n, ADDR_REQ *req, USHORT *machine 
             const ADDR_REQ *rp = (const ADDR_REQ *)ep.Pointer;
             if (!rp) return ST_INVALID_PARAMETER;
             ADDR_REQ r;
-            if (!probe_read_val(rp, &r, &pst)) return pst;
+            if (!tt_probe_read_val(rp, &r, &pst)) return pst;
             uintptr_t lo = (uintptr_t)r.LowestStartingAddress, hi = (uintptr_t)r.HighestEndingAddress, limit = tt_max_app_address();
             if (r.Alignment & (r.Alignment - 1) || (r.Alignment && r.Alignment < 0x10000)) return ST_INVALID_PARAMETER;
             if (lo & 0xFFFF || lo >= limit) return ST_INVALID_PARAMETER;
@@ -1630,8 +1597,8 @@ static WINAPI NTSTATUS tt_NtSetInformationVirtualMemory(HANDLE process, ULONG in
         if (info_len != sizeof(ULONG)) return ST_INVALID_PARAMETER_6;
         if (!count) return ST_INVALID_PARAMETER_3;
         if (count > SIZE_MAX / sizeof(VM_RANGE_ENTRY_)) return ST_ACCESS_VIOLATION;
-        if (!probe_read_range(info, sizeof(ULONG), &pst)) return pst;
-        if (!probe_read_range(addresses, count * sizeof(VM_RANGE_ENTRY_), &pst)) return pst;
+        if (!tt_probe_read_range(info, sizeof(ULONG), &pst)) return pst;
+        if (!tt_probe_read_range(addresses, count * sizeof(VM_RANGE_ENTRY_), &pst)) return pst;
         bool self = false;
         if (NTSTATUS st = vm_check_process(process, 0x18 /* PROCESS_VM_OPERATION | PROCESS_VM_READ */, &self)) return st;
         ULONG flags = 0;
@@ -1670,8 +1637,8 @@ static WINAPI NTSTATUS tt_NtSetInformationVirtualMemory(HANDLE process, ULONG in
         if (info_len != sizeof(ULONG)) return ST_INVALID_PARAMETER_6;
         if (!count) return ST_INVALID_PARAMETER_3;
         if (count > SIZE_MAX / sizeof(VM_RANGE_ENTRY_)) return ST_ACCESS_VIOLATION;
-        if (!probe_read_range(info, sizeof(ULONG), &pst)) return pst;
-        if (!probe_read_range(addresses, count * sizeof(VM_RANGE_ENTRY_), &pst)) return pst;
+        if (!tt_probe_read_range(info, sizeof(ULONG), &pst)) return pst;
+        if (!tt_probe_read_range(addresses, count * sizeof(VM_RANGE_ENTRY_), &pst)) return pst;
         bool self = false;
         if (NTSTATUS st = vm_check_process(process, 0x08 /* PROCESS_VM_OPERATION */, &self)) return st;
         ULONG prio = 0;
@@ -1691,8 +1658,8 @@ static WINAPI NTSTATUS tt_NtSetInformationVirtualMemory(HANDLE process, ULONG in
             info_len != offsetof(CFG_CALL_TARGET_LIST_INFO_, Section))
             return ST_INVALID_PARAMETER_6;
         if (count != 1) return ST_INVALID_PARAMETER_3;
-        if (!probe_read_range(info, info_len, &pst)) return pst;
-        if (!probe_read_range(addresses, sizeof(VM_RANGE_ENTRY_), &pst)) return pst;
+        if (!tt_probe_read_range(info, info_len, &pst)) return pst;
+        if (!tt_probe_read_range(addresses, sizeof(VM_RANGE_ENTRY_), &pst)) return pst;
         bool self = false;
         if (NTSTATUS st = vm_check_process(process, 0x08 /* PROCESS_VM_OPERATION */, &self)) return st;
         VM_RANGE_ENTRY_ range;
@@ -2181,7 +2148,7 @@ static WINAPI NTSTATUS tt_NtAllocateUserPhysicalPagesEx(HANDLE process, ULONG_PT
         size_t pbytes = 0;
         if (!params || !tt::checked_mul((size_t)param_count, sizeof(EXT_PARAM), &pbytes))
             return params ? ST_ACCESS_VIOLATION : ST_INVALID_PARAMETER;
-        if (!probe_read_range(params, pbytes, &pst)) return pst;
+        if (!tt_probe_read_range(params, pbytes, &pst)) return pst;
         unsigned seen = 0;
         for (ULONG i = 0; i < param_count; i++) {
             EXT_PARAM ep;
@@ -2217,7 +2184,7 @@ static WINAPI NTSTATUS tt_NtFreeUserPhysicalPages(HANDLE process, ULONG_PTR *num
         size_t bytes = 0;
         if (!pfn_array || !tt::checked_mul((size_t)count, sizeof(ULONG_PTR), &bytes))
             return ST_ACCESS_VIOLATION;
-        if (!probe_read_range(pfn_array, bytes, &pst)) return pst;
+        if (!tt_probe_read_range(pfn_array, bytes, &pst)) return pst;
     }
     if (NTSTATUS st = process_status(process)) return st;
     if (count == 0) return ST_SUCCESS;
@@ -2293,7 +2260,7 @@ static WINAPI NTSTATUS tt_NtMapUserPhysicalPages(void *addr, ULONG_PTR num_pages
     if (num_pages > 0 && pfn_array) {
         size_t bytes = 0;
         if (!tt::checked_mul((size_t)num_pages, sizeof(ULONG_PTR), &bytes)) return ST_ACCESS_VIOLATION;
-        if (!probe_read_range(pfn_array, bytes, &pst)) return pst;
+        if (!tt_probe_read_range(pfn_array, bytes, &pst)) return pst;
     }
     if (!addr || ((uintptr_t)addr & 0xFFFu) != 0) return ST_INVALID_PARAMETER;
     if (num_pages == 0) return ST_SUCCESS;
@@ -2360,10 +2327,10 @@ static WINAPI NTSTATUS tt_NtMapUserPhysicalPagesScatter(void *const *virtual_add
     size_t va_bytes = 0, pfn_bytes = 0;
     if (!virtual_addrs || !tt::checked_mul((size_t)num_pages, sizeof(void *), &va_bytes))
         return ST_ACCESS_VIOLATION;
-    if (!probe_read_range(virtual_addrs, va_bytes, &pst)) return pst;
+    if (!tt_probe_read_range(virtual_addrs, va_bytes, &pst)) return pst;
     if (pfn_array) {
         if (!tt::checked_mul((size_t)num_pages, sizeof(ULONG_PTR), &pfn_bytes)) return ST_ACCESS_VIOLATION;
-        if (!probe_read_range(pfn_array, pfn_bytes, &pst)) return pst;
+        if (!tt_probe_read_range(pfn_array, pfn_bytes, &pst)) return pst;
     }
 
     std::vector<void *> vas((size_t)num_pages);
@@ -2662,7 +2629,7 @@ static WINAPI NTSTATUS tt_NtManagePartition(HANDLE target_h, HANDLE source_h, UL
         if (is_query) {
             if (!tt_probe_write_range(info_buf, info_len, &pst)) return pst;
         } else {
-            if (!probe_read_range(info_buf, info_len, &pst)) return pst;
+            if (!tt_probe_read_range(info_buf, info_len, &pst)) return pst;
         }
     }
     tt::Ref tref, sref;

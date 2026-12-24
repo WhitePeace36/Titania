@@ -62,56 +62,7 @@ constexpr NTSTATUS ST_SUCCESS = 0, ST_UNSUCCESSFUL = (NTSTATUS)0xC0000001,
 
 #define API(var, dll, name, ...) typedef __VA_ARGS__; static void *var##_slot_; name##_t var = (name##_t)tt_cached_builtin(&var##_slot_, dll, #name)
 
-/* Exact Windows RTL_DEBUG_INFORMATION layout (matches src/ntdll.cpp) */
-struct RTL_DEBUG_INFO_ {
-    HANDLE    SectionHandleClient;
-    void     *ViewBaseClient;
-    void     *ViewBaseTarget;
-    ULONG_PTR ViewBaseDelta;
-    HANDLE    EventPairClient;
-    HANDLE    EventPairTarget;
-    HANDLE    TargetProcessId;
-    HANDLE    TargetThreadHandle;
-    ULONG     Flags;
-    SIZE_T    OffsetFree;
-    SIZE_T    CommitSize;
-    SIZE_T    ViewSize;
-    void     *Modules;
-    void     *BackTraces;
-    void     *Heaps;
-    void     *Locks;
-    void     *SpecificHeap;
-    HANDLE    TargetProcessHandle;
-    void     *VerifierOptions;
-    void     *ProcessHeap;
-    HANDLE    CriticalSectionHandle;
-    HANDLE    CriticalSectionOwnerThread;
-    void     *Reserved[4];
-};
-static_assert(offsetof(RTL_DEBUG_INFO_, Locks) == (TT_64 ? 0x78 : 0x3C), "RTL_DEBUG_INFORMATION.Locks");
-static_assert(sizeof(RTL_DEBUG_INFO_) == (TT_64 ? 0xD0 : 0x68), "RTL_DEBUG_INFORMATION size");
-
-void *dbg_buf_alloc(RTL_DEBUG_INFO_ *buf, SIZE_T bytes, NTSTATUS *err_out)
-{
-    if (buf->OffsetFree < sizeof(RTL_DEBUG_INFO_)) {
-        if (err_out) *err_out = ST_INVALID_PARAMETER;
-        return nullptr;
-    }
-    SIZE_T off = (buf->OffsetFree + 7u) & ~(SIZE_T)7u;
-    if (off < buf->OffsetFree || bytes > buf->ViewSize || off > buf->ViewSize - bytes) {
-        if (err_out) *err_out = ST_NO_MEMORY;
-        return nullptr;
-    }
-    void *p = (uint8_t *)buf + off;
-    NTSTATUS pst = 0;
-    if (bytes && !tt_probe_write_range(p, bytes, &pst)) {
-        if (err_out) *err_out = pst;
-        return nullptr;
-    }
-    memset(p, 0, bytes);
-    buf->OffsetFree = off + bytes;
-    return p;
-}
+using RTL_DEBUG_INFO_ = tt_rtl_debug_info;
 
 NTSTATUS validate_process_handle(HANDLE h, bool *is_self)
 {
@@ -696,7 +647,7 @@ static WINAPI NTSTATUS tt_RtlQueryProcessLockInformation(RTL_DEBUG_INFO_ *buf)
     if (buf->ViewBaseClient != buf || buf->ViewSize < sizeof(RTL_DEBUG_INFO_)) return ST_INVALID_PARAMETER;
 
     NTSTATUS alloc_err = ST_NO_MEMORY;
-    RTL_PROCESS_LOCKS_ *locks = (RTL_PROCESS_LOCKS_ *)dbg_buf_alloc(buf, offsetof(RTL_PROCESS_LOCKS_, Locks), &alloc_err);
+    RTL_PROCESS_LOCKS_ *locks = (RTL_PROCESS_LOCKS_ *)tt_dbg_buf_alloc(buf, offsetof(RTL_PROCESS_LOCKS_, Locks), &alloc_err);
     if (!locks) return alloc_err;
     locks->NumberOfLocks = 0;
     buf->Locks = locks;

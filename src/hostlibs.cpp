@@ -1,8 +1,9 @@
 /*
- * Host libraries the runtime uses but does not link: ICU and libxml2 load with dlopen(RTLD_LOCAL) on first use.
+ * Host libraries the runtime uses but does not link: ICU, libxml2, fontconfig, freetype, pixman, libpng and zlib load
+ * with dlopen(RTLD_LOCAL) on first use (ST2-3: avoids opening 10+ host libraries and their relocations on every start).
  *
- * Why: a library linked into the runtime, and everything it needs, is in the process's global symbol scope, and these
- * two need libstdc++.so. EOS Easy Anti-Cheat's Linux module (loaded into the game, docs/ANTICHEAT.md) carries its own
+ * Why: a library linked into the runtime, and everything it needs, is in the process's global symbol scope, and ICU
+ * and libxml2 need libstdc++.so. EOS Easy Anti-Cheat's Linux module (loaded into the game, docs/ANTICHEAT.md) carries its own
  * static libstdc++ and exports its __once_proxy; ELF symbol lookup tries the global scope first, so its std::call_once
  * ran the host libstdc++'s __once_proxy, which reads the host copy's (empty) __once_call: a call to address 0 in the
  * game's first dlopen after the module was loaded (BattleBit Remastered, at DXVK's Vulkan start). Wine's wine64 has no
@@ -38,7 +39,7 @@ void *tt_bundled_dlopen(const char *soname, int flags);   /* proton.cpp */
 
 namespace {
 pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-void *handles[8];   /* per library, once loaded (gen_hostlibs.py: a handful) */
+void *handles[16];   /* per library, once loaded (gen_hostlibs.py: ICU, libxml2, fontconfig, freetype, pixman, png, zlib) */
 
 [[noreturn]] void fail(const char *what, const char *why, const char *sym)
 {

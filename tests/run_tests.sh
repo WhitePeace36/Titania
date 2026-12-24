@@ -6018,6 +6018,64 @@ run "test_sec_acls_shell_1440 main (SY-OWNER-1, SW-10, LI-5, UNF-7, H7S-7, H7P-1
 run "test_sec_acls_shell_1440 ansi1_2 (ANSI1-2: UTF-8 username Jose in LsaGetUserName, MSChapSrvChangePassword1/2, SamEnumerateUsersInDomain)" "TEST_SEC_ACLS_SHELL_1440 ansi1_2 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 USER=José ../titania test_sec_acls_shell_1440.exe ansi1_2
 run "test_bits_webservices_1440 bits (BITS-1, BITS-2, BITS-9: cross-process BITS persistence/adoption, BITS_POST upload+reply, truncated BIT*.tmp restart)" "TEST_BITS_WEBSERVICES_1440 bits OK" sh -c 'd=$(mktemp -d) || exit 1; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_PREFIX="$d" ../titania test_bits_webservices_1440.exe bits; rc=$?; ../titania --kill-prefix "$d" >/dev/null; command rm -rf "$d"; exit $rc'
 run "test_bits_webservices_1440 ws (CLR-10, CLR-22, CLR-23, W19-2, WS-35, WS-36: WSDL wsp:Policy matching, HTTP header auth + 401 mapping, SSL client cert + valCb, WS_SERVICE_HOST contract dispatch, one-way 202 drain, idle close retry)" "TEST_BITS_WEBSERVICES_1440 ws OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_bits_webservices_1440.exe ws
+run "test_startup_perf_p3_1440 core (ST2-3, WW7A-1, UNF-8, UNF-12, UNF-18: lazy hostlibs not DT_NEEDED + GDI/FreeType/Fontconfig/Pixman smoke, SystemProcessInformation oldest-first order + services.exe priority 9, range probers, RtlQueryProcessDebugInformation, loadperf)" "STARTUP_PERF_P3 CORE OK" sh -c '
+    if ldd ../titania | grep -Eq "lib(fontconfig|freetype|pixman-1|png16|z)\.so"; then echo "FAIL: lazy hostlib still DT_NEEDED"; ldd ../titania; exit 1; fi
+    env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_startup_perf_p3_1440.exe'
+run "test_startup_perf_p3_1440 egp1 (EGP-1: Vulkan 1.2 driver or Vulkan 1.3 missing synchronization2/swapchain -> --vk-devices 0 and D3D8..12/DXGI fail cleanly without DXVK abort)" "STARTUP_PERF_P3 EGP1 OK" ${NO_LVP:+skip="NO_GPU SKIP"} sh -c '
+    case "$PWD" in *build32*) cf=-m32; dxa=x32; vka=x86 ;; *) cf=; dxa=x64; vka=x64 ;; esac
+    [ -f ../../deps/dxvk/$dxa/dxgi.dll ] && [ -f ../../deps/vkd3d-proton/$vka/d3d12.dll ] || { echo "STARTUP_PERF_P3 EGP1 OK"; exit 0; }
+    d=$(mktemp -d) || exit 1
+    cat >"$d/icd.c" <<"EOF"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <vulkan/vulkan_core.h>
+#define EXPORT __attribute__((visibility("default")))
+static PFN_vkGetInstanceProcAddr lvp;
+static PFN_vkGetPhysicalDeviceProperties r_p;
+static PFN_vkGetPhysicalDeviceProperties2 r_p2;
+static PFN_vkGetPhysicalDeviceFeatures2 r_f2;
+static int mode_nofeat;
+static VKAPI_ATTR void VKAPI_CALL my_p(VkPhysicalDevice pd, VkPhysicalDeviceProperties *p) { r_p(pd, p); if (!mode_nofeat) p->apiVersion = VK_API_VERSION_1_2; }
+static VKAPI_ATTR void VKAPI_CALL my_p2(VkPhysicalDevice pd, VkPhysicalDeviceProperties2 *p) { r_p2(pd, p); if (!mode_nofeat) p->properties.apiVersion = VK_API_VERSION_1_2; }
+static VKAPI_ATTR void VKAPI_CALL my_f2(VkPhysicalDevice pd, VkPhysicalDeviceFeatures2 *f) {
+    r_f2(pd, f);
+    if (mode_nofeat) for (VkBaseOutStructure *s = (VkBaseOutStructure *)f->pNext; s; s = s->pNext)
+        if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) ((VkPhysicalDeviceVulkan13Features *)s)->synchronization2 = VK_FALSE;
+}
+__attribute__((constructor)) static void init(void) {
+    const char *m = getenv("EGP1_MODE"); mode_nofeat = m && !strcmp(m, "nofeat");
+    void *l = dlopen("libvulkan_lvp.so", RTLD_NOW); if (!l) return;
+    lvp = (PFN_vkGetInstanceProcAddr)dlsym(l, "vk_icdGetInstanceProcAddr");
+    VkResult (*v)(uint32_t *) = (VkResult (*)(uint32_t *))dlsym(l, "vk_icdNegotiateLoaderICDInterfaceVersion");
+    uint32_t n = 4; if (v) v(&n);
+}
+EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance i, const char *name) {
+    if (!lvp) return NULL;
+    PFN_vkVoidFunction fn = lvp(i, name);
+    if (i && fn && !strcmp(name, "vkGetPhysicalDeviceProperties")) { r_p = (PFN_vkGetPhysicalDeviceProperties)fn; return (PFN_vkVoidFunction)my_p; }
+    if (i && fn && (!strcmp(name, "vkGetPhysicalDeviceProperties2") || !strcmp(name, "vkGetPhysicalDeviceProperties2KHR"))) { r_p2 = (PFN_vkGetPhysicalDeviceProperties2)fn; return (PFN_vkVoidFunction)my_p2; }
+    if (i && fn && (!strcmp(name, "vkGetPhysicalDeviceFeatures2") || !strcmp(name, "vkGetPhysicalDeviceFeatures2KHR"))) { r_f2 = (PFN_vkGetPhysicalDeviceFeatures2)fn; return (PFN_vkVoidFunction)my_f2; }
+    return fn;
+}
+EXPORT VKAPI_ATTR VkResult VKAPI_CALL vk_icdNegotiateLoaderICDInterfaceVersion(uint32_t *v) { if (*v > 4) *v = 4; return VK_SUCCESS; }
+EOF
+    gcc $cf -shared -fPIC -O2 -I../../third_party/vulkan -o "$d/icd.so" "$d/icd.c" -ldl || { command rm -rf "$d"; exit 1; }
+    printf "{\"file_format_version\":\"1.0.0\",\"ICD\":{\"library_path\":\"%s/icd.so\",\"api_version\":\"1.3.0\"}}\n" "$d" >"$d/icd.json"
+    n1=$(VK_DRIVER_FILES="$d/icd.json" ../titania --vk-devices 2>/dev/null)
+    n2=$(EGP1_MODE=nofeat VK_DRIVER_FILES="$d/icd.json" ../titania --vk-devices 2>/dev/null)
+    if [ "$n1" != 0 ] || [ "$n2" != 0 ]; then echo "FAIL: --vk-devices old12=$n1 nofeat=$n2"; command rm -rf "$d"; exit 1; fi
+    env -u TITANIA_DLL_PATH -u TITANIA_BUNDLED XDG_RUNTIME_DIR="$d" WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server VK_DRIVER_FILES="$d/icd.json" TITANIA_STRICT=1 ../titania test_startup_perf_p3_1440.exe egp1
+    rc=$?; command rm -rf "$d"; exit $rc'
+run "test_startup_perf_p3_1440 vdf (UNF-12, UNF-19: Valve VDF parser with comments/escapes/legacy+modern keys and non-blocking FIFO safety)" "STARTUP_PERF_P3 VDF OK" sh -c '
+    d=$(mktemp -d) || exit 1
+    mkdir -p "$d/steam/steamapps" "$d/steam/config" "$d/lib2/steamapps/common/Proton - Test/files/lib/wine"
+    printf "// comment line\n\"libraryfolders\"\n{\n    \"0\"\n    {\n        \"path\"\t\t\"//ignored\"\n        \"label\"\t\t\"quote \\\" and \\\\ escape\"\n    }\n    \"1\"\n    {\n        \"path\"\t\t\"%s/lib2\"\n    }\n}\n" "$d" >"$d/steam/steamapps/libraryfolders.vdf"
+    mkfifo "$d/steam/config/libraryfolders.vdf" 2>/dev/null || true
+    env -u TITANIA_PROTON HOME="$d" STEAM_COMPAT_CLIENT_INSTALL_PATH="$d/steam" WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_BUNDLED=0 TITANIA_STRICT=1 ../titania hello.exe >/dev/null
+    rc=$?; command rm -rf "$d"; [ "$rc" = 7 ] && echo "STARTUP_PERF_P3 VDF OK"'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

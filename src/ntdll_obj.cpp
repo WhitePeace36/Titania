@@ -63,36 +63,6 @@ extern WINAPI NTSTATUS tt_nt_release_mutant(HANDLE h, LONG *prev);
 extern WINAPI NTSTATUS tt_nt_release_semaphore(HANDLE h, LONG n, LONG *prev);
 #define TT_NOSP __attribute__((no_stack_protector))
 
-/* zero-syscall read-probe helper via tt_peek_table (symmetric to tt_probe_write_range in titania.h) */
-static inline __attribute__((always_inline)) bool obj_touch_read_byte(const void *a)
-{
-    __asm__ goto("1: cmpb $0, (%0)\n"
-                 ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
-                 : : "r"(a) : "cc", "memory" : fault);
-    return true;
-fault:
-    return false;
-}
-static inline __attribute__((always_inline)) bool obj_probe_read_range(const void *p, size_t n, NTSTATUS *status)
-{
-    if (!n) return true;
-    uintptr_t a = (uintptr_t)p;
-    uintptr_t max = tt_probe_user_max();
-    uintptr_t last = a + n - 1;
-    if (!a || a > max || last < a || last > max) {
-        *status = STATUS_ACCESS_VIOLATION;
-        return false;
-    }
-    uintptr_t cur = a;
-    for (;;) {
-        if (!obj_touch_read_byte((const void *)cur)) {
-            *status = tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : STATUS_ACCESS_VIOLATION;
-            return false;
-        }
-        if ((cur | 4095u) >= last) return true;
-        cur = (cur | 4095u) + 1;
-    }
-}
 static inline bool obj_pseudo_handle(HANDLE h)
 {
     LONG_PTR v = (LONG_PTR)h;
@@ -243,7 +213,7 @@ NTSTATUS object_name(const OA *oa, std::u16string &out, bool need_name, OA *oa_o
     if (oa_out) memset(oa_out, 0, sizeof *oa_out);
     if (!oa) return need_name ? ST_INVALID_PARAMETER : ST_SUCCESS;
     NTSTATUS pst = 0;
-    if (!obj_probe_read_range(oa, sizeof(OA), &pst)) return pst;
+    if (!tt_probe_read_range(oa, sizeof(OA), &pst)) return pst;
     OA oa_copy;
     memcpy(&oa_copy, oa, sizeof oa_copy);
     if (oa_out) *oa_out = oa_copy;
@@ -253,7 +223,7 @@ NTSTATUS object_name(const OA *oa, std::u16string &out, bool need_name, OA *oa_o
         if (oa_copy.RootDirectory) return ST_OBJECT_NAME_INVALID;
         return need_name ? ST_OBJECT_PATH_SYNTAX_BAD : ST_SUCCESS;
     }
-    if (!obj_probe_read_range(oa_copy.ObjectName, sizeof(UNICODE_STRING), &pst)) return pst;
+    if (!tt_probe_read_range(oa_copy.ObjectName, sizeof(UNICODE_STRING), &pst)) return pst;
     UNICODE_STRING us;
     memcpy(&us, oa_copy.ObjectName, sizeof us);
     if (us.Length && ((uintptr_t)us.Buffer & 1)) return (NTSTATUS)0x80000002; /* STATUS_DATATYPE_MISALIGNMENT */
@@ -264,7 +234,7 @@ NTSTATUS object_name(const OA *oa, std::u16string &out, bool need_name, OA *oa_o
     }
     std::u16string raw;
     if (us.Length) {
-        if (!obj_probe_read_range(us.Buffer, us.Length, &pst)) return pst;
+        if (!tt_probe_read_range(us.Buffer, us.Length, &pst)) return pst;
         raw.resize(us.Length / 2);
         if (!raw.empty()) memcpy(raw.data(), us.Buffer, raw.size() * 2);
     }
@@ -414,30 +384,30 @@ NTSTATUS opened(HANDLE h, HANDLE *out, ACCESS_MASK access = 1)
  * Malformed revision/offsets return true here so tt_sa_check returns STATUS_INVALID_SECURITY_DESCR. */
 static bool obj_probe_sid(const void *p, NTSTATUS *pst)
 {
-    if (!obj_probe_read_range(p, 8, pst)) return false;
+    if (!tt_probe_read_range(p, 8, pst)) return false;
     BYTE hdr[8];
     memcpy(hdr, p, sizeof hdr);
     if (hdr[0] != 1 || hdr[1] > 15) return true;   /* invalid SID: let tt_sa_check report it */
     size_t len = 8u + 4u * hdr[1];
-    return obj_probe_read_range(p, len, pst);
+    return tt_probe_read_range(p, len, pst);
 }
 static bool obj_probe_acl(const void *p, NTSTATUS *pst)
 {
-    if (!obj_probe_read_range(p, 8, pst)) return false;
+    if (!tt_probe_read_range(p, 8, pst)) return false;
     WORD sz = 0;
     memcpy(&sz, (const BYTE *)p + 2, 2);
     if (sz < 8) return true;
-    return obj_probe_read_range(p, sz, pst);
+    return tt_probe_read_range(p, sz, pst);
 }
 static bool obj_probe_sd(const void *sd, NTSTATUS *pst)
 {
     if (!sd) return true;
-    if (!obj_probe_read_range(sd, 4, pst)) return false;
+    if (!tt_probe_read_range(sd, 4, pst)) return false;
     BYTE rev = 0; WORD ctrl = 0;
     memcpy(&rev, sd, 1);
     memcpy(&ctrl, (const BYTE *)sd + 2, 2);
     if (ctrl & 0x8000) {   /* SE_SELF_RELATIVE */
-        if (!obj_probe_read_range(sd, 20, pst)) return false;
+        if (!tt_probe_read_range(sd, 20, pst)) return false;
         if (rev != 1) return true;
         const BYTE *base = (const BYTE *)sd;
         for (int i = 0; i < 4; i++) {
@@ -454,7 +424,7 @@ static bool obj_probe_sd(const void *sd, NTSTATUS *pst)
         return true;
     }
     const size_t abs_sz = TT_64 ? 40 : 20;
-    if (!obj_probe_read_range(sd, abs_sz, pst)) return false;
+    if (!tt_probe_read_range(sd, abs_sz, pst)) return false;
     if (rev != 1) return true;
     const BYTE *base = (const BYTE *)sd;
     const size_t pbase = TT_64 ? 8 : 4;
@@ -568,7 +538,7 @@ bool tt_nt_known_dll_resolve(const void *oa_p, std::string &dll_out, bool &wow64
     inherit_out = false;
     if (!oa_p) return false;
     NTSTATUS pst = 0;
-    if (!obj_probe_read_range(oa_p, sizeof(OA), &pst)) { *status_out = pst; return true; }
+    if (!tt_probe_read_range(oa_p, sizeof(OA), &pst)) { *status_out = pst; return true; }
     OA oa;
     memcpy(&oa, oa_p, sizeof oa);
     if (!tt_oa_header_ok(oa.Length, oa.Attributes)) { *status_out = ST_INVALID_PARAMETER; return true; }
@@ -580,13 +550,13 @@ bool tt_nt_known_dll_resolve(const void *oa_p, std::string &dll_out, bool &wow64
         raw.clear();
         if (!oa.ObjectName) return ST_SUCCESS;
         NTSTATUS npst = 0;
-        if (!obj_probe_read_range(oa.ObjectName, sizeof(UNICODE_STRING), &npst)) return npst;
+        if (!tt_probe_read_range(oa.ObjectName, sizeof(UNICODE_STRING), &npst)) return npst;
         UNICODE_STRING us;
         memcpy(&us, oa.ObjectName, sizeof us);
         if ((us.Length & 1) || us.Length > us.MaximumLength) return ST_OBJECT_NAME_INVALID;
         has_name = true;
         if (us.Length) {
-            if (!obj_probe_read_range(us.Buffer, us.Length, &npst)) return npst;
+            if (!tt_probe_read_range(us.Buffer, us.Length, &npst)) return npst;
             raw.resize(us.Length / 2);
             memcpy(raw.data(), us.Buffer, us.Length);
         }
@@ -1193,18 +1163,18 @@ static NTSTATUS probe_oa_open(const OA *oa, OA &oa_copy, std::u16string &name_ou
     if (!oa) return ST_INVALID_PARAMETER;
     if (create && tt_oa_misaligned(oa)) return (NTSTATUS)0x80000002;
     NTSTATUS pst = 0;
-    if (!obj_probe_read_range(oa, sizeof(OA), &pst)) return pst;
+    if (!tt_probe_read_range(oa, sizeof(OA), &pst)) return pst;
     memcpy(&oa_copy, oa, sizeof(OA));
     if (!tt_oa_header_ok(oa_copy.Length, oa_copy.Attributes)) return ST_INVALID_PARAMETER;
     if (oa_copy.ObjectName) {
-        if (!obj_probe_read_range(oa_copy.ObjectName, sizeof(UNICODE_STRING), &pst)) return pst;
+        if (!tt_probe_read_range(oa_copy.ObjectName, sizeof(UNICODE_STRING), &pst)) return pst;
         UNICODE_STRING us;
         memcpy(&us, oa_copy.ObjectName, sizeof us);
         if (us.Length && ((uintptr_t)us.Buffer & 1)) return (NTSTATUS)0x80000002; /* STATUS_DATATYPE_MISALIGNMENT */
         if ((us.Length & 1) || us.Length >= 0xFFFE) return ST_OBJECT_NAME_INVALID;
         has_name = true;
         if (us.Length > 0) {
-            if (!obj_probe_read_range(us.Buffer, us.Length, &pst)) return pst;
+            if (!tt_probe_read_range(us.Buffer, us.Length, &pst)) return pst;
             if (!create && us.Length > us.MaximumLength) return ST_OBJECT_NAME_INVALID;
             name_out.resize(us.Length / 2);
             memcpy(name_out.data(), us.Buffer, us.Length);
@@ -1638,12 +1608,12 @@ static NTSTATUS nt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, c
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
     if (!oa) return ST_ACCESS_VIOLATION;
-    if (!target_us || !obj_probe_read_range(target_us, sizeof(UNICODE_STRING), &pst))
+    if (!target_us || !tt_probe_read_range(target_us, sizeof(UNICODE_STRING), &pst))
         return target_us ? pst : ST_ACCESS_VIOLATION;
     UNICODE_STRING tus;
     memcpy(&tus, target_us, sizeof tus);
     if ((tus.Length & 1) || tus.Length > tus.MaximumLength || !tus.Length) return ST_INVALID_PARAMETER;
-    if (!obj_probe_read_range(tus.Buffer, tus.Length, &pst)) return pst;
+    if (!tt_probe_read_range(tus.Buffer, tus.Length, &pst)) return pst;
     std::u16string target(tus.Length / 2, 0);
     memcpy(target.data(), tus.Buffer, tus.Length);
 
@@ -2048,7 +2018,7 @@ static WINAPI NTSTATUS tt_NtSetInformationSymbolicLink(HANDLE link_handle, ULONG
                                                        const void *info, ULONG len)
 {
     NTSTATUS pst = 0;
-    if (len && !obj_probe_read_range(info, len, &pst)) return pst;
+    if (len && !tt_probe_read_range(info, len, &pst)) return pst;
     tt::Ref r;
     DWORD granted; if (NTSTATUS hst = tt_nt_ref_rights(link_handle, TT_OBJ_CUSTOM, r, &granted)) return hst;
     if (r->u.custom.kind != SYMLINK_KIND) return ST_OBJECT_TYPE_MISMATCH;
@@ -2456,7 +2426,7 @@ static NTSTATUS nt_create_timer2_impl(HANDLE *out, void *reserved1, const OA *oa
     if ((attrs & ~0x8000000Cu) || ((attrs & 0xCu) == 0xCu)) return ST_INVALID_PARAMETER;
     std::u16string n; OA oa_copy = {};
     if (oa) {
-        if (!obj_probe_read_range(oa, sizeof(OA), &pst)) return pst;
+        if (!tt_probe_read_range(oa, sizeof(OA), &pst)) return pst;
         memcpy(&oa_copy, oa, sizeof oa_copy);
         if (!tt_oa_header_ok(oa_copy.Length, oa_copy.Attributes)) return ST_INVALID_PARAMETER;
         NTSTATUS st = object_name(oa, n, false, &oa_copy);
@@ -2491,7 +2461,7 @@ static WINAPI NTSTATUS tt_NtSetTimer2(HANDLE h, const LONGLONG *due, const LONGL
     if (!tt_probe_read_i64(due, &due_val, &st)) return st;
     if (period && !tt_probe_read_i64(period, &period_val, &st)) return st;
     if (params) {
-        if (!obj_probe_read_range(params, sizeof *params, &st)) return st;
+        if (!tt_probe_read_range(params, sizeof *params, &st)) return st;
         T2_SET_PARAMETERS_ p;
         memcpy(&p, params, sizeof p);
         if (p.Version != 0 || p.Reserved != 0) return (NTSTATUS)0xC00000F1; /* STATUS_INVALID_PARAMETER_3 */
@@ -2509,7 +2479,7 @@ static WINAPI NTSTATUS tt_NtCancelTimer2(HANDLE h, const T2_CANCEL_PARAMETERS_ *
 {
     NTSTATUS st = 0;
     if (params) {
-        if (!obj_probe_read_range(params, sizeof *params, &st)) return st;
+        if (!tt_probe_read_range(params, sizeof *params, &st)) return st;
         T2_CANCEL_PARAMETERS_ p;
         memcpy(&p, params, sizeof p);
         if (p.Version != 0 || p.Reserved != 0) return ST_INVALID_PARAMETER;
@@ -3098,7 +3068,7 @@ static WINAPI NTSTATUS tt_NtOpenSession(HANDLE *out, ACCESS_MASK access, const O
     HANDLE zero = NULL;
     memcpy(out, &zero, sizeof zero);   /* Win11 26100 zeroes *out on entry */
     if (!oa) return ST_INVALID_PARAMETER;
-    if (!obj_probe_read_range(oa, sizeof(OA), &pst)) return pst;
+    if (!tt_probe_read_range(oa, sizeof(OA), &pst)) return pst;
     OA oa_copy = {};
     memcpy(&oa_copy, oa, sizeof oa_copy);
     if (!tt_oa_header_ok(oa_copy.Length, oa_copy.Attributes)) return ST_INVALID_PARAMETER;
@@ -3110,11 +3080,11 @@ static WINAPI NTSTATUS tt_NtOpenSession(HANDLE *out, ACCESS_MASK access, const O
             return ST_OBJECT_TYPE_MISMATCH;
     }
     if (!oa_copy.ObjectName) return ST_OBJECT_PATH_SYNTAX_BAD;
-    if (!obj_probe_read_range(oa_copy.ObjectName, sizeof(UNICODE_STRING), &pst)) return pst;
+    if (!tt_probe_read_range(oa_copy.ObjectName, sizeof(UNICODE_STRING), &pst)) return pst;
     UNICODE_STRING us = {};
     memcpy(&us, oa_copy.ObjectName, sizeof us);
     if ((us.Length & 1) || us.Length > us.MaximumLength || !us.Length) return ST_OBJECT_NAME_INVALID;
-    if (!obj_probe_read_range(us.Buffer, us.Length, &pst)) return pst;
+    if (!tt_probe_read_range(us.Buffer, us.Length, &pst)) return pst;
     std::u16string n(us.Length / 2, 0);
     memcpy(n.data(), us.Buffer, us.Length);
     if (oa_copy.RootDirectory) {
@@ -3149,8 +3119,8 @@ static WINAPI NTSTATUS tt_NtNotifyChangeSession(HANDLE session_h, ULONG change_s
                                                 const void *payload, ULONG payload_size)
 {
     NTSTATUS pst = 0;
-    if (!obj_probe_read_range(timestamp, sizeof(int64_t), &pst)) return pst;
-    if (payload_size && !obj_probe_read_range(payload, payload_size, &pst)) return pst;
+    if (!tt_probe_read_range(timestamp, sizeof(int64_t), &pst)) return pst;
+    if (payload_size && !tt_probe_read_range(payload, payload_size, &pst)) return pst;
     tt::Ref r;
     DWORD granted; if (NTSTATUS hst = tt_nt_ref_rights(session_h, TT_OBJ_CUSTOM, r, &granted)) return hst;
     if (r->u.custom.kind != SESSION_KIND || !r->u.custom.data) return ST_OBJECT_TYPE_MISMATCH;
@@ -3169,7 +3139,7 @@ static WINAPI NTSTATUS tt_NtCreateJobSet(ULONG num_job, const void *user_job_set
     if (flags != 0 || num_job == 0 || num_job > 4096) return ST_INVALID_PARAMETER;
     NTSTATUS pst = 0;
     size_t total_bytes = (size_t)num_job * sizeof(JOB_SET_ARRAY_);
-    if (!obj_probe_read_range(user_job_set, total_bytes, &pst)) return pst;
+    if (!tt_probe_read_range(user_job_set, total_bytes, &pst)) return pst;
 
     const BYTE *base = (const BYTE *)user_job_set;
     for (ULONG i = 0; i < num_job; i++) {
@@ -3295,7 +3265,7 @@ static WINAPI NTSTATUS tt_NtApphelpCacheControl(ULONG service_class, const void 
                                                                         : (NTSTATUS)0xC00000BB; /* STATUS_NOT_SUPPORTED */
     if (!service_data) return ST_INVALID_PARAMETER;
     NTSTATUS pst = 0;
-    if (!obj_probe_read_range(service_data, sizeof(UNICODE_STRING), &pst)) return pst;
+    if (!tt_probe_read_range(service_data, sizeof(UNICODE_STRING), &pst)) return pst;
     return (NTSTATUS)0xC0000225; /* STATUS_NOT_FOUND */
 }
 
@@ -3311,9 +3281,9 @@ static WINAPI NTSTATUS tt_NtCreateCrossVmEvent(HANDLE *out, ACCESS_MASK access, 
         if (NTSTATUS st = object_name(oa, n, false, &oa_copy)) return st;
         if (oa_copy.SecurityDescriptor && !obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
     }
-    if (vmid && !obj_probe_read_range(vmid, 16, &pst)) return pst;
+    if (vmid && !tt_probe_read_range(vmid, 16, &pst)) return pst;
     if (!event_guid) return ST_INVALID_PARAMETER;
-    if (!obj_probe_read_range(event_guid, 16, &pst)) return pst;
+    if (!tt_probe_read_range(event_guid, 16, &pst)) return pst;
     return (NTSTATUS)0xC00000BB; /* STATUS_NOT_SUPPORTED */
 }
 
@@ -3330,8 +3300,8 @@ static WINAPI NTSTATUS tt_NtCreateCrossVmMutant(HANDLE *out, ACCESS_MASK access,
         if (oa_copy.SecurityDescriptor && !obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
     }
     if (!guid1) return ST_INVALID_PARAMETER;
-    if (!obj_probe_read_range(guid1, 16, &pst)) return pst;
-    if (guid2 && !obj_probe_read_range(guid2, 16, &pst)) return pst;
+    if (!tt_probe_read_range(guid1, 16, &pst)) return pst;
+    if (guid2 && !tt_probe_read_range(guid2, 16, &pst)) return pst;
     return (NTSTATUS)0xC00000BB; /* STATUS_NOT_SUPPORTED */
 }
 
@@ -3343,7 +3313,7 @@ static WINAPI NTSTATUS tt_NtAcquireCrossVmMutant(HANDLE mutant_h, const int64_t 
     if (granted && !(granted & 0x00100000u /* SYNCHRONIZE */)) return ST_ACCESS_DENIED;
     if (timeout) {
         NTSTATUS pst = 0;
-        if (!obj_probe_read_range(timeout, sizeof(int64_t), &pst)) return pst;
+        if (!tt_probe_read_range(timeout, sizeof(int64_t), &pst)) return pst;
     }
     return (NTSTATUS)0xC00000BB; /* STATUS_NOT_SUPPORTED */
 }

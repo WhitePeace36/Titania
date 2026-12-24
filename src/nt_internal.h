@@ -57,4 +57,58 @@ NTSTATUS tt_rtl_find_actctx_section_string_internal(ULONG flags, const void *ext
 /* src/ntdll_nls_ext.cpp */
 NTSTATUS tt_rtl_upcase_ustr_to_counted_oem_internal(void *dst_oem, const void *src_us, BOOLEAN alloc_buf);
 
+/* Shared RTL_DEBUG_INFORMATION layout and bump allocator (src/ntdll.cpp, ntdll_proc_rtl.cpp, ntdll_trace_ext.cpp). */
+struct tt_rtl_debug_info {
+    HANDLE    SectionHandleClient;
+    void     *ViewBaseClient;
+    void     *ViewBaseTarget;
+    ULONG_PTR ViewBaseDelta;
+    HANDLE    EventPairClient;
+    HANDLE    EventPairTarget;
+    HANDLE    TargetProcessId;
+    HANDLE    TargetThreadHandle;
+    ULONG     Flags;
+    SIZE_T    OffsetFree;
+    SIZE_T    CommitSize;
+    SIZE_T    ViewSize;
+    void     *Modules;
+    void     *BackTraces;
+    void     *Heaps;
+    void     *Locks;
+    void     *SpecificHeap;
+    HANDLE    TargetProcessHandle;
+    void     *VerifierOptions;
+    void     *ProcessHeap;
+    HANDLE    CriticalSectionHandle;
+    HANDLE    CriticalSectionOwnerThread;
+    void     *Reserved[4];
+};
+static_assert(offsetof(tt_rtl_debug_info, Modules) == (TT_64 ? 0x60 : 0x30), "RTL_DEBUG_INFORMATION.Modules");
+static_assert(offsetof(tt_rtl_debug_info, BackTraces) == (TT_64 ? 0x68 : 0x34), "RTL_DEBUG_INFORMATION.BackTraces");
+static_assert(offsetof(tt_rtl_debug_info, Heaps) == (TT_64 ? 0x70 : 0x38), "RTL_DEBUG_INFORMATION.Heaps");
+static_assert(offsetof(tt_rtl_debug_info, Locks) == (TT_64 ? 0x78 : 0x3C), "RTL_DEBUG_INFORMATION.Locks");
+static_assert(sizeof(tt_rtl_debug_info) == (TT_64 ? 0xD0 : 0x68), "RTL_DEBUG_INFORMATION size");
+
+static inline void *tt_dbg_buf_alloc(tt_rtl_debug_info *buf, SIZE_T bytes, NTSTATUS *err_out)
+{
+    if (buf->OffsetFree < sizeof(tt_rtl_debug_info)) {
+        if (err_out) *err_out = (NTSTATUS)0xC000000D; /* STATUS_INVALID_PARAMETER */
+        return nullptr;
+    }
+    SIZE_T off = (buf->OffsetFree + 7u) & ~(SIZE_T)7u;
+    if (off < buf->OffsetFree || bytes > buf->ViewSize || off > buf->ViewSize - bytes) {
+        if (err_out) *err_out = (NTSTATUS)0xC0000017; /* STATUS_NO_MEMORY */
+        return nullptr;
+    }
+    void *p = (uint8_t *)buf + off;
+    NTSTATUS pst = 0;
+    if (bytes && !tt_probe_write_range(p, bytes, &pst)) {
+        if (err_out) *err_out = pst;
+        return nullptr;
+    }
+    memset(p, 0, bytes);
+    buf->OffsetFree = off + bytes;
+    return p;
+}
+
 #endif /* TITANIA_NT_INTERNAL_H */

@@ -11974,3 +11974,24 @@ tests/test_sec_acls_shell_1440.c   ^test_sec_acls_shell_1440\b
 src/qmgr.cpp                    ^test_bits_webservices_1440\b
 src/webservices_channel.cpp     ^test_bits_webservices_1440\b
 tests/test_bits_webservices_1440.c ^test_bits_webservices_1440\b
+# test_startup_perf_p3_1440: ST2-3, EGP-1, WW7A-1, UNF-8, UNF-12, UNF-18, UNF-19
+src/hostlibs.cpp                ^test_startup_perf_p3_1440 core\b
+gen/gen_hostlibs.py             ^test_startup_perf_p3_1440 core\b
+src/amd_gpu.cpp                 ^test_startup_perf_p3_1440 egp1\b
+src/ntdll.cpp                   ^test_startup_perf_p3_1440 core\b
+src/ntdll_proc_rtl.cpp          ^test_startup_perf_p3_1440 core\b
+src/ntdll_trace_ext.cpp         ^test_startup_perf_p3_1440 core\b
+src/nt_internal.h               ^test_startup_perf_p3_1440 core\b
+src/atom.cpp                    ^test_startup_perf_p3_1440 core\b
+src/file.cpp                    ^test_startup_perf_p3_1440 core\b
+src/ntdll_obj.cpp               ^test_startup_perf_p3_1440 core\b
+src/ntdll_vm.cpp                ^test_startup_perf_p3_1440 core\b
+src/combase_internal_ext.cpp    ^test_startup_perf_p3_1440 core\b
+src/combase_winrt_co_ext.cpp    ^test_startup_perf_p3_1440 core\b
+src/loadperf.cpp                ^test_startup_perf_p3_1440 core\b
+src/msi_ext.cpp                 ^test_startup_perf_p3_1440 core\b
+src/util/fd_io.h                ^test_startup_perf_p3_1440\b
+src/util/vdf.h                  ^test_startup_perf_p3_1440 vdf\b
+src/anticheat.cpp               ^test_startup_perf_p3_1440 vdf\b
+src/proton.cpp                  ^test_startup_perf_p3_1440 vdf\b
+tests/test_startup_perf_p3_1440.c ^test_startup_perf_p3_1440\b

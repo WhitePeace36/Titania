@@ -12,6 +12,7 @@
  *              RtlTraceDatabaseUnlock, RtlTraceDatabaseValidate
  */
 #include "titania.h"
+#include "nt_internal.h"
 #include "etw_int.h"
 #include <memory>
 #include <pthread.h>
@@ -49,56 +50,7 @@ void safe_copy_cstr(const void *src, char *dst, size_t cap, const char *fallback
     dst[n] = '\0';
 }
 
-/* Exact Windows RTL_DEBUG_INFORMATION layout (matches src/ntdll.cpp) */
-struct RTL_DEBUG_INFO_ {
-    HANDLE    SectionHandleClient;
-    void     *ViewBaseClient;
-    void     *ViewBaseTarget;
-    ULONG_PTR ViewBaseDelta;
-    HANDLE    EventPairClient;
-    HANDLE    EventPairTarget;
-    HANDLE    TargetProcessId;
-    HANDLE    TargetThreadHandle;
-    ULONG     Flags;
-    SIZE_T    OffsetFree;
-    SIZE_T    CommitSize;
-    SIZE_T    ViewSize;
-    void     *Modules;
-    void     *BackTraces;
-    void     *Heaps;
-    void     *Locks;
-    void     *SpecificHeap;
-    HANDLE    TargetProcessHandle;
-    void     *VerifierOptions;
-    void     *ProcessHeap;
-    HANDLE    CriticalSectionHandle;
-    HANDLE    CriticalSectionOwnerThread;
-    void     *Reserved[4];
-};
-static_assert(offsetof(RTL_DEBUG_INFO_, BackTraces) == (TT_64 ? 0x68 : 0x34), "RTL_DEBUG_INFORMATION.BackTraces");
-static_assert(sizeof(RTL_DEBUG_INFO_) == (TT_64 ? 0xD0 : 0x68), "RTL_DEBUG_INFORMATION size");
-
-void *dbg_buf_alloc(RTL_DEBUG_INFO_ *buf, SIZE_T bytes, NTSTATUS *err_out)
-{
-    if (buf->OffsetFree < sizeof(RTL_DEBUG_INFO_)) {
-        if (err_out) *err_out = ST_INVALID_PARAMETER;
-        return nullptr;
-    }
-    SIZE_T off = (buf->OffsetFree + 7u) & ~(SIZE_T)7u;
-    if (off < buf->OffsetFree || bytes > buf->ViewSize || off > buf->ViewSize - bytes) {
-        if (err_out) *err_out = ST_NO_MEMORY;
-        return nullptr;
-    }
-    void *p = (uint8_t *)buf + off;
-    NTSTATUS pst = 0;
-    if (bytes && !tt_probe_write_range(p, bytes, &pst)) {
-        if (err_out) *err_out = pst;
-        return nullptr;
-    }
-    memset(p, 0, bytes);
-    buf->OffsetFree = off + bytes;
-    return p;
-}
+using RTL_DEBUG_INFO_ = tt_rtl_debug_info;
 
 /* Walk PE caller stack frames from the top-level export's frame pointer ({saved_bp, ret_addr}) */
 [[gnu::noinline]] USHORT capture_pe_caller_bt(void *export_fp, ULONG max_frames, void **bt)
@@ -367,7 +319,7 @@ static WINAPI NTSTATUS tt_RtlQueryProcessBackTraceInformation(RTL_DEBUG_INFO_ *b
         return ST_NO_MEMORY;
 
     NTSTATUS alloc_err = ST_NO_MEMORY;
-    RTL_PROCESS_BACKTRACES_ *out = (RTL_PROCESS_BACKTRACES_ *)dbg_buf_alloc(buf, need, &alloc_err);
+    RTL_PROCESS_BACKTRACES_ *out = (RTL_PROCESS_BACKTRACES_ *)tt_dbg_buf_alloc(buf, need, &alloc_err);
     if (!out) return alloc_err;
     out->CommittedMemory = committed;
     out->ReservedMemory = reserved;
