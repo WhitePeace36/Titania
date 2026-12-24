@@ -121,6 +121,7 @@ static tt_module **dyn_tls_modules;
 static int dyn_tls_cap;
 static pthread_mutex_t tls_lock = PTHREAD_MUTEX_INITIALIZER;
 static int tls_module_count;
+static uint16_t dyn_tls_align[0xFFFF];   /* by index: the alignment its module had when it was loaded (untouched pages cost nothing) */
 static std::unordered_map<tt_thread *, std::vector<void **>> &tls_retired_map()
 {
     static auto *m = new std::unordered_map<tt_thread *, std::vector<void **>>();
@@ -8885,6 +8886,14 @@ void tt_loader::ddag_unlink_and_free(LDR_DDAG_NODE *dag)
 
 /* ------------------------------------------------------------------ static TLS */
 
+/* IMAGE_TLS_DIRECTORY.Characteristics bits 20 to 23, values as IMAGE_SCN_ALIGN_*: alignas(64) thread_local data wants 0x700000 */
+static size_t tls_align(DWORD characteristics)
+{
+    unsigned v = (characteristics >> 20) & 15;
+    return v > 5 && v < 15 ? (size_t)1 << (v - 1) : 16;
+}
+/* the start of the heap block stands in front of the aligned one */
+static void tls_free_block(void *b) { if (b) tt_heap_free(((void **)b)[-1]); }
 /* The main executable always gets TLS index 0, as on Windows: linkers resolve an EXE's
  * __declspec(thread) accesses with a hardcoded slot 0 (no _tls_index load), and its imports are
  * set up before it. DLLs take indexes from 1. */
@@ -8894,6 +8903,7 @@ static uint8_t *tls_alloc_block(tt_module *m)
     uintptr_t lo = (uintptr_t)m->base, hi = lo + m->size;
     uintptr_t start = m->tls_raw_start, end = m->tls_raw_end;
     DWORD zero_fill = m->tls_zero_fill;
+    size_t align = dyn_tls_align[m->tls_index];
     /* Re-validate live IMAGE_TLS_DIRECTORY bounds in case an in-place unpacker overwrote the packed
      * directory; fall back to the load-time snapshot if the live fields are unreadable or out of bounds. */
     if (tls && tt_mem_readable(tls, sizeof *tls)) {
@@ -8902,13 +8912,16 @@ static uint8_t *tls_alloc_block(tt_module *m)
             start = ls;
             end = le;
             zero_fill = tls->SizeOfZeroFill;
+            align = tls_align(tls->Characteristics);
         }
     }
     size_t data = (end >= start && start >= lo && end <= hi) ? (size_t)(end - start) : 0;
-    uint64_t want = (uint64_t)data + zero_fill + 16;
+    uint64_t want = (uint64_t)data + zero_fill + 16 + align;
     /* review 116 F4: SizeOfZeroFill comes from the image: the sum wrapped in 32 bits, and a failed calloc was copied to */
-    uint8_t *b = want <= SIZE_MAX ? (uint8_t *)tt_heap_alloc((size_t)want, true) : NULL;
-    if (!b) { tt_log("%s: no memory for its TLS block (%llu bytes)\n", m->name, (unsigned long long)want); return NULL; }
+    uint8_t *raw = want <= SIZE_MAX ? (uint8_t *)tt_heap_alloc((size_t)want, true) : NULL;
+    if (!raw) { tt_log("%s: no memory for its TLS block (%llu bytes)\n", m->name, (unsigned long long)want); return NULL; }
+    uint8_t *b = (uint8_t *)(((uintptr_t)raw + align) & ~(uintptr_t)(align - 1));   /* (a heap block is aligned to 8 at least: so much is in front) */
+    ((void **)b)[-1] = raw;
     if (data && tt_mem_readable((const void *)start, data)) memcpy(b, (const void *)start, data);
     return b;
 }
@@ -8951,6 +8964,7 @@ bool tt_loader::tls_register(tt_module *m)
     }
     if (slot >= tls_module_count) tls_module_count = slot + 1;
     m->tls_index = slot;
+    dyn_tls_align[slot] = (uint16_t)tls_align(tls->Characteristics);
     dyn_tls_modules[m->tls_index] = m;
     if (m->ldr) __atomic_store_n(&m->ldr->TlsIndex, (USHORT)0xFFFFu, __ATOMIC_RELEASE);
     if (tls->AddressOfIndex) *(DWORD *)(uintptr_t)tls->AddressOfIndex = (DWORD)m->tls_index;
@@ -9035,7 +9049,7 @@ bool tt_loader::tls_register(tt_module *m)
         }
         for (const auto &rp : retired_batch) tls_retired_map()[rp.first].push_back(rp.second);
         for (void **a : spare_arrs) tt_heap_free(a);
-        for (int i = 0; i < nmods; i++) for (void *b : spare_blks[i]) tt_heap_free(b);
+        for (int i = 0; i < nmods; i++) for (void *b : spare_blks[i]) tls_free_block(b);
         if (oom) { backfill_oom = true; break; }
         if (!more) break;
     }
@@ -9055,7 +9069,7 @@ bool tt_loader::tls_register(tt_module *m)
         m->tls_dir = NULL;
         if (m->ldr) __atomic_store_n(&m->ldr->TlsIndex, (USHORT)0, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&tls_lock);
-        for (void *b : rollback_blks) tt_heap_free(b);
+        for (void *b : rollback_blks) tls_free_block(b);
         return false;
     }
     pthread_mutex_unlock(&tls_lock);
@@ -9124,7 +9138,7 @@ void tt_tls_unregister_module(tt_module *m)
         }
     }
     pthread_mutex_unlock(&tls_lock);
-    for (void *blk : freed_tls) tt_heap_free(blk);
+    for (void *blk : freed_tls) tls_free_block(blk);
 }
 
 /* Reclaim a dead thread's static TLS blocks plus any pointer arrays retired while it ran. */
@@ -9147,7 +9161,7 @@ void tt_tls_free_thread(tt_thread *t)
     }
     pthread_mutex_unlock(&tls_lock);
     if (blocks) {
-        for (int i = 0; i < count; i++) tt_heap_free(blocks[i]);
+        for (int i = 0; i < count; i++) tls_free_block(blocks[i]);
         tt_heap_free(blocks);
     }
     for (void **old_arr : retired) tt_heap_free(old_arr);
