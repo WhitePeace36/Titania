@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [sweep339, sweep324]
+        suite: [sweep324, sweep340, sweep341]
         arch: [x64, x86]
     steps:
       - uses: actions/checkout@v4

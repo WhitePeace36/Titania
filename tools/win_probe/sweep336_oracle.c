@@ -7,7 +7,9 @@
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "user32.lib")
 #endif
+#ifndef Q336_PART
 static void sv_work(int m) { (void)m; }
+#endif
 static char *tidy(char *s) { char *p, *q; for (p = s; *p; p++) if (*p == '\r' || *p == '\n' || *p == '\t') *p = ' '; while ((p = strstr(s, "\\\\?\\")) != NULL) memmove(p, p + 4, strlen(p + 4) + 1); while ((p = strstr(s, ":\\")) != NULL && p > s && (q = strstr(p, "\\s")) != NULL) { while (strstr(q + 1, "\\s")) q = strstr(q + 1, "\\s"); memmove(p + 1, q + 1, strlen(q + 1) + 1); p[0] = '~'; } return s; }
 static void script(const char *ext, const char *text, const WCHAR *host, const WCHAR *args, DWORD ms, int in /* 0 NUL, 1 a pipe that stays open */)
 {
@@ -38,5 +40,7 @@ static void grp_time(int arg)
         { "WScript.Timeout_1", "vbs", "WScript.Timeout = 1\r\nDo\r\nLoop", L"cscript.exe", L"//nologo //T:0", 0, 7000 }, { "WScript.Timeout_read", "vbs", "WScript.Echo WScript.Timeout", L"cscript.exe", L"//nologo //T:33", 0, 7000 }, { "T_0", "vbs", "WScript.Echo WScript.Timeout\r\nWScript.Sleep 1500\r\nWScript.Echo \"done\"", L"cscript.exe", L"//nologo //T:0", 0, 7000 }, { "T_without_a_number", "vbs", "WScript.Echo 1", L"cscript.exe", L"//nologo //T", 0, 7000 }, { "T_letters", "vbs", "WScript.Echo 1", L"cscript.exe", L"//nologo //T:abc", 0, 7000 }, { "T_40000", "vbs", "WScript.Echo WScript.Timeout", L"cscript.exe", L"//nologo //T:40000", 0, 7000 }, { "wscript.endless_loop.batch_mode", "vbs", loop, L"wscript.exe", L"//nologo //B //T:1", 0, 7000 }, { "wscript.endless_loop", "vbs", loop, L"wscript.exe", L"//nologo //T:1", 0, 5000 }, { "error_exit_code", "vbs", "x = 1 / 0", L"cscript.exe", L"//nologo //T:9", 0, 7000 } }; int i; (void)arg;
     for (i = 0; i < 20; i++) if (CASE("%s", s[i].n)) script(s[i].ext, s[i].t, s[i].host, s[i].a, s[i].ms, s[i].in);
 }
+#ifndef Q336_PART
 static const Group groups[] = { { "result", grp_result, 0, 0, 30000 }, { "time", grp_time, 0, 0, 80000 } };
 int main(int argc, char **argv) { (void)grp_env; (void)guarded; (void)sv_run; return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440script"); }
+#endif
