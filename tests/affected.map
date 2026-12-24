@@ -10409,4 +10409,5 @@ src/util/decimal_digits.h      ^test_crt_answers_1440\b
 tests/test_crt_answers_1440.c  ^test_crt_answers_1440\b
 src/loader.cpp                 ^test_conf_b_1440 stub\b
 src/syscall.cpp                ^test_conf_b_1440 stub\b
+src/kernel32_vm.cpp            ^test_conf_b_1440 stack\b
 tests/test_conf_b_1440.c       ^test_conf_b_1440\b
