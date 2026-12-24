@@ -459,10 +459,19 @@ template <class C> static void env_fill(CrtEnv<C> &t, char **u8, size_t n)
 {
     C **v = (C **)tt_heap_alloc((n + 1) * sizeof(C *), true); t.n = 0;
     if (!v) return;
+    size_t len = 0;
     for (size_t i = 0; i < n; i++) {
         if (u8[i][0] == '=') continue;
-        if (C *e = env_keep(env_from_u8(u8[i], (C *)nullptr))) v[t.n++] = e;
+        if (C *e = env_from_u8(u8[i], (C *)nullptr)) { v[t.n++] = e; len += env_len(e) + 1; }
     }
+    /* one block for all strings: they are never freed (bug: one for each opened a slab of 64 KB for every size, 832 KB in all) */
+    C *all = (C *)tt_heap_alloc(len * sizeof(C), false);
+    for (size_t i = 0; i < t.n; i++) {
+        C *e = v[i]; v[i] = nullptr;
+        if (all) { len = env_len(e) + 1; v[i] = (C *)memcpy(all, e, len * sizeof(C)); all += len; }
+        free(e);
+    }
+    if (!all) t.n = 0;
     t.init = v;
     __atomic_store_n(&t.v, v, __ATOMIC_RELEASE);
 }
