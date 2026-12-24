@@ -395,7 +395,54 @@ static void turn_writes(DWORD third)
     }
     CloseHandle(p); CloseHandle(c);
 }
-static void test_turn(void)
+/* two connects wait, the client completes one: the one that is left is no older read (ASV-1) */
+static void turn_connects(int before)
+{
+    char name[80], b = 0;
+    OVERLAPPED co[2] = { { 0 } }, ov = { .hEvent = CreateEventW(NULL, TRUE, FALSE, NULL) };
+    HANDLE ev[2], there;
+    DWORD n = 0;
+    snprintf(name, sizeof name, "\\\\.\\pipe\\tt_uring_connects_%lu_%d", GetCurrentProcessId(), before);
+    HANDLE p = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, 0, 1, 4096, 4096, 0, NULL);
+    for (int i = 0; i < 2; i++) {
+        ev[i] = co[i].hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        CHECK(!ConnectNamedPipe(p, &co[i]) && GetLastError() == ERROR_IO_PENDING, "ConnectNamedPipe %d", i);
+    }
+    HANDLE c = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    DWORD left = !WaitForMultipleObjects(2, ev, FALSE, 5000);
+    CHECK(c != INVALID_HANDLE_VALUE && status_of(&co[left]) == STATUS_PENDING, "a client: connect %lu has status %lx", left, (DWORD)status_of(&co[left]));
+    CHECK(DuplicateHandle(GetCurrentProcess(), p, turn_child, &there, 0, FALSE, DUPLICATE_SAME_ACCESS), "DuplicateHandle");
+    if (before) CHECK(WriteFile(c, "1", 1, &n, NULL), "WriteFile");
+    BOOL ok = ReadFile(p, &b, 1, NULL, &ov);
+    CHECK(ok == before && (ok || GetLastError() == ERROR_IO_PENDING), "a connect waits, data %s: ReadFile %d, error %lu", before ? "is there" : "comes", ok, GetLastError());
+    if (!before) CHECK(WriteFile(c, "1", 1, &n, NULL), "WriteFile");
+    n = 0;
+    CHECK(!WaitForSingleObject(ov.hEvent, 2000) && GetOverlappedResult(p, &ov, &n, FALSE) && n == 1 && b == '1', "a connect waits, data %s: %lu bytes, status %lx", before ? "is there" : "comes", n, (DWORD)status_of(&ov));
+    CHECK(CancelIoEx(p, &co[left]) && !GetOverlappedResult(p, &co[left], &n, TRUE) && GetLastError() == ERROR_OPERATION_ABORTED, "CancelIoEx of the connect that is left");
+    CloseHandle(p); CloseHandle(c); CloseHandle(ev[0]); CloseHandle(ev[1]); CloseHandle(ov.hEvent);
+}
+/* the older reads end after a read of 0 bytes has found them (hook place 14): the rest of the message is there for it (ASV-2) */
+static void turn_rest(void)
+{
+    char b[3][4];
+    OVERLAPPED ov[3] = { { 0 } };
+    DWORD n = 0;
+    HANDLE p, c;
+    Sender s;
+    turn_pipe(PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE, &p, &c);
+    for (int i = 0; i < 3; i++) ov[i].hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    for (int i = 0; i < 2; i++) CHECK(!ReadFile(p, b[i], 4, NULL, &ov[i]) && GetLastError() == ERROR_IO_PENDING, "read %d", i);
+    send_beside(&s, c, "aaaabbbbcccc");
+    oldest_served("a rest", p, 8, &ov[0]);
+    CHECK(!ReadFile(p, b[2], 0, NULL, &ov[2]), "a read of 0 bytes gets a whole message");
+    CHECK(!WaitForSingleObject(ov[2].hEvent, 2000) && status_of(&ov[2]) == (DWORD)STATUS_BUFFER_OVERFLOW, "a read of 0 bytes with a rest there: status %lx", (DWORD)status_of(&ov[2]));
+    CHECK(!WaitForSingleObject(ov[1].hEvent, 5000) && !memcmp(b[1], "bbbb", 4), "the second read: %.4s", b[1]);
+    CHECK(PeekNamedPipe(p, NULL, 0, NULL, &n, NULL) && n == 4, "%lu bytes are left", n);
+    sent(&s);
+    CloseHandle(p); CloseHandle(c);
+    for (int i = 0; i < 3; i++) CloseHandle(ov[i].hEvent);
+}
+static void test_turn(int rest)
 {
     char exe[MAX_PATH], cmd[MAX_PATH + 40];
     SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
@@ -406,10 +453,16 @@ static void test_turn(void)
     snprintf(cmd, sizeof cmd, "\"%s\" child %llu", exe, (unsigned long long)(uintptr_t)go);
     CHECK(CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi), "CreateProcess");
     turn_child = pi.hProcess;
-    turn_reads(0); turn_reads(1);
-    turn_packets();
-    turn_late();
-    turn_writes(100); turn_writes(sizeof big);
+    if (rest) {
+        turn_rest();
+        turn_connects(1); turn_connects(0);
+        turn_writes(sizeof big);
+    } else {
+        turn_reads(0); turn_reads(1);
+        turn_packets();
+        turn_late();
+        turn_writes(100);
+    }
     SetEvent(go);
     CHECK(!WaitForSingleObject(pi.hProcess, 10000), "the child");
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(go);
@@ -837,7 +890,8 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "share")) test_share(0, TWO);
         else if (!strcmp(argv[i], "order") && i + 1 < argc) { test_share(TWO, HOWS); test_fifo(argv[++i]); test_routine_waits(); }
-        else if (!strcmp(argv[i], "turn")) test_turn();
+        else if (!strcmp(argv[i], "turn")) test_turn(0);
+        else if (!strcmp(argv[i], "rest")) test_turn(1);
         else if (!strcmp(argv[i], "rights")) test_rights();
         else if (!strcmp(argv[i], "errors")) test_errors();
         else if (!strcmp(argv[i], "half") && i + 1 < argc) test_half(argv[++i]);

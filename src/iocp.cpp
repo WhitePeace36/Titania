@@ -1039,15 +1039,16 @@ uint32_t tt_iocp_lock_sleepers(tt_object *o) { port *p = port_of(o); return p ? 
  * and who waits for it, between its look at the count and its sleep, 9: a blocking write that was taken back out of the queue;
  * 10: tt_test_until_closed; 11: a completion between the program's view of it (status, event) and its packet or APC;
  * 12: a thread that has handed a packet to one that sleeps in the port, or closed the port, before it wakes it;
- * 13: a read or write that found an older one waiting, before it is listed behind it */
+ * 13: a read or write that found an older one waiting, before it is listed behind it;
+ * 14: pipe.cpp: a read for which the rest of a message is there, once it has found an older one waiting */
 static int test_io_pause_ms(int when)
 {
-    struct pause { int ms[14]; };
+    struct pause { int ms[15]; };
     static const pause p = [] {
         pause r = {};
         const char *hooks = getenv("TITANIA_TEST_HOOKS"), *e = getenv("TITANIA_TEST_IO_PAUSE");
-        if (hooks && !strcmp(hooks, "1") && e) sscanf(e, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d", &r.ms[0], &r.ms[1], &r.ms[2], &r.ms[3], &r.ms[4],
-                                                                &r.ms[5], &r.ms[6], &r.ms[7], &r.ms[8], &r.ms[9], &r.ms[10], &r.ms[11], &r.ms[12], &r.ms[13]);
+        if (hooks && !strcmp(hooks, "1") && e) sscanf(e, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d", &r.ms[0], &r.ms[1], &r.ms[2], &r.ms[3], &r.ms[4],
+                                                                &r.ms[5], &r.ms[6], &r.ms[7], &r.ms[8], &r.ms[9], &r.ms[10], &r.ms[11], &r.ms[12], &r.ms[13], &r.ms[14]);
         return r;
     }();
     return p.ms[when];
@@ -1351,7 +1352,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
     if (apc) tt_thread_pin(tt_current());   /* the APC goes to it whenever the operation completes */
     probe.apc = apc; probe.thread = apc ? tt_current() : nullptr; probe.issuer = already_pending ? issuer_override : tt_issuer();
     probe.issuer_th = already_pending ? issuer_th_override : (tt_thread_has_teb() ? tt_current() : nullptr);
-    bool direct_nb = fd >= 0 && (write || n > 0) && (o->u.file.pipe || fd_is_socket(o, fd));
+    bool direct_nb = fd >= 0 && (is_pipe || ((write || n > 0) && fd_is_socket(o, fd)));   /* (a pipe's rest of a message is not in the socket) */
     bool try_now = direct_nb;
     const bool behind = tt_async_behind(o, write);
     if (__builtin_expect(behind, 0)) {
@@ -1558,7 +1559,8 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
         if (u) {
             u->issuer = tt_issuer();
             u->skip_pipe_done = skip_pipe_done;
-            if (tt_uring_poll(h, o, ov, listen_fd, POLLIN, nullptr, uring_ready, uring_done, u)) return true;
+            /* (its own events: a connect that waits is no older read for tt_uring_queued) */
+            if (tt_uring_poll(h, o, ov, listen_fd, (short)(POLLIN | POLLRDNORM), nullptr, uring_ready, uring_done, u)) return true;
             delete u;
         }
     }

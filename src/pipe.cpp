@@ -4788,6 +4788,7 @@ static BOOL pipe_io_on(HANDLE h, tt_object *o, int fd, void *buf, DWORD n, DWORD
         bool leftover = false;
         if (!write) { tt::ScopedLock l(p->rl); leftover = p->left_size() != 0 && (n == 0 || n <= p->left_size()); }
         if (!leftover || tt_async_behind(o, false)) {   /* (the rest of a message is for the oldest read) */
+            if (leftover) tt_test_io_pause(14);
             if (!write && buf && n) tt_vm_cow_materialize(buf, n);
             bool track_rioc = (p->remote_iocp_fd >= 0 && !((uintptr_t)ov->hEvent & 1u));
             if (track_rioc) pipe_rioc_send(p->remote_iocp_fd, 1u, (uint64_t)(uintptr_t)ov, 0, 0);
