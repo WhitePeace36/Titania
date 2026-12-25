@@ -64,22 +64,27 @@ static region_node *region_root;
 static region_node *region_free_head;
 static int region_free_count;
 static pthread_mutex_t mem_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_t mem_owner;   /* atomic: who holds mem_lock (the fault handlers must not wait for their own thread) */
+static __thread bool mem_lock_held;   /* whether this thread holds mem_lock (fault handlers must not re-enter mem_lock) */
 /* seqlock over everything mem_lock guards (the region tree, hguard, hnoacc): odd while mem_lock is held, and every
  * change is made under it. vm_read lets the fault handlers and VirtualQuery read without the lock (audit: every
  * fault on every thread waited for VirtualAlloc & co. inside the signal handler once a program used PAGE_GUARD). */
 static unsigned vm_seq;
 uint64_t vm_region_gen = 2;   /* even while unlocked, odd while mem_lock held; invalidates per-thread region cache */
-static tt_thread *mem_stack_defer_t;     /* (mem_lock) deferred stack growth while mem_owner == self */
-static uintptr_t mem_stack_defer_page;
-static uintptr_t mem_stack_defer_sp;
-static uintptr_t mem_stack_own[8];       /* committed pages of its stack that it took from itself (tt_vm_stack_host); then mem_stack_defer_page is at least 1 */
+static __thread tt_thread *mem_stack_defer_t;     /* deferred stack growth while mem_lock_held */
+static __thread uintptr_t mem_stack_defer_page;
+static __thread uintptr_t mem_stack_defer_sp;
+static __thread uintptr_t mem_stack_own[8];       /* committed pages of its stack that it took from itself (tt_vm_stack_host); then mem_stack_defer_page is at least 1 */
 static uint8_t mem_warn_kind;            /* (mem_lock) deferred vm warning emitted after unlock */
 static uintptr_t mem_warn_lo, mem_warn_hi;
 static void __attribute__((noinline, cold)) mem_stack_defer_reconcile_locked(void);
+static void __attribute__((noinline, cold)) mem_stack_defer_reconcile_post(void);
 static inline void mem_lock_enter(void)
 {
-    pthread_mutex_lock(&mem_lock); __atomic_store_n(&mem_owner, pthread_self(), __ATOMIC_RELAXED);
+    tt_nosuspend_enter();
+    if (__builtin_expect(tt_mutex_trylock_plain(&mem_lock) != 0, 0))
+        tt_mutex_lock_blocked(&mem_lock);
+    mem_lock_held = true;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
     __atomic_store_n(&vm_seq, vm_seq + 1, __ATOMIC_RELAXED);
     __atomic_store_n(&vm_region_gen, vm_region_gen + 1, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_RELEASE);
@@ -96,7 +101,14 @@ static inline void mem_lock_release(bool dirty = true)
     if (dirty) vm_changed();
     __atomic_store_n(&vm_region_gen, vm_region_gen + 1, __ATOMIC_RELEASE);
     __atomic_store_n(&vm_seq, vm_seq + 1, __ATOMIC_RELEASE);
-    __atomic_store_n(&mem_owner, (pthread_t)0, __ATOMIC_RELAXED); pthread_mutex_unlock(&mem_lock);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    int r = tt_mutex_unlock_plain(&mem_lock);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    mem_lock_held = false;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    if (__builtin_expect(mem_stack_defer_page != 0, 0))
+        mem_stack_defer_reconcile_post();
+    if (__builtin_expect(!r, 1)) tt_nosuspend_leave();
 }
 void tt_vm_gen_bump(void) { vm_changed(); }
 static void __attribute__((noinline, cold)) mem_lock_leave_warn(void)
@@ -110,7 +122,7 @@ static void __attribute__((noinline, cold)) mem_lock_leave_warn(void)
 }
 static inline void mem_lock_leave(bool dirty = true)
 {
-    if (__builtin_expect(__atomic_load_n(&mem_stack_defer_page, __ATOMIC_ACQUIRE) != 0, 0)) {
+    if (__builtin_expect(mem_stack_defer_page != 0, 0)) {
         mem_stack_defer_reconcile_locked();
         dirty = true;
     }
@@ -185,8 +197,20 @@ static bool vm_busy_wait_locked(uintptr_t lo, uintptr_t hi)
     }
     return waited;
 }
+/* 64 KiB: single/small-page mprotect/mmap is <1 us; dropping mem_lock + vm_busy + 2nd tree search doubles hot-path cost. */
+static constexpr size_t VM_OFFLOCK_MIN = 64u << 10;
+/* True if [lo, hi) overlaps the calling thread's active stack frame window: never drop mem_lock with a vm_busy pin
+ * over our own stack, or a fault on our frame self-deadlocks in tt_vm_fault -> vm_busy_wait_locked. */
+static inline bool vm_range_on_cur_stack(uintptr_t lo, uintptr_t hi)
+{
+    uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
+    uintptr_t slo = sp > 0x4000u ? (sp - 0x4000u) : 0;
+    uintptr_t shi = sp < ~(uintptr_t)0 - 0x4000u ? (sp + 0x4000u) : ~(uintptr_t)0;
+    return lo < shi && hi > slo;
+}
 static bool vm_busy_add_locked(uintptr_t lo, uintptr_t hi)
 {
+    if (__builtin_expect(vm_range_on_cur_stack(lo, hi), 0)) return false;
     int n = nvm_busy;
     if (n >= VM_BUSY_MAX) return false;
     __atomic_store_n(&vm_busy[n].lo, lo, __ATOMIC_RELAXED);
@@ -1069,7 +1093,7 @@ template <class F> static int protect_range_locked(region_node *n, uint8_t *a, s
         }
     }
     if (!overflow && nops > 0) {
-        bool pinned = vm_busy_add_locked((uintptr_t)a, (uintptr_t)end);
+        bool pinned = ((size_t)(end - a) >= VM_OFFLOCK_MIN || nops > 4) && vm_busy_add_locked((uintptr_t)a, (uintptr_t)end);
         int err = 0;
         if (pinned) {
             tt_nosuspend_enter();
@@ -1667,17 +1691,32 @@ static uintptr_t stack_committed_from(uintptr_t page, uintptr_t hi)
     }
     return page;
 }
+static void __attribute__((noinline, cold)) mem_stack_defer_reconcile_post(void)
+{
+    mem_lock_enter();
+    mem_stack_defer_reconcile_locked();
+    mem_lock_release(true);
+}
 static void __attribute__((noinline, cold)) mem_stack_defer_reconcile_locked(void)
 {
     while (uintptr_t page = __atomic_exchange_n(&mem_stack_defer_page, 0, __ATOMIC_ACQ_REL)) {
         for (uintptr_t &own : mem_stack_own) {
             const uintptr_t p = __atomic_exchange_n(&own, 0, __ATOMIC_RELAXED);
-            region_node *n = p ? region_find((void *)p) : nullptr;
-            if (!n || n->r.state != MEM_COMMIT || !(n->r.prot & 0x100)) continue;
-            const DWORD prot = n->r.prot & ~0x100u;   /* the guard is used up, as on Windows when the call returns to that page */
-            const int host = win_to_prot(prot), rw = PROT_READ | PROT_WRITE;
-            if (host != rw && (host & rw) == rw) mprotect((void *)p, 0x1000, host);   /* (never less than this code needs to go on) */
-            region_set((uint8_t *)p, 0x1000, prot, MEM_COMMIT);
+            if (!p) continue;
+            region_node *n = region_find((void *)p);
+            if (n && n->r.state == MEM_COMMIT && (n->r.prot & 0x100)) {
+                const DWORD prot = n->r.prot & ~0x100u;   /* the guard is used up, as on Windows when the call returns to that page */
+                const int host = win_to_prot(prot), rw = PROT_READ | PROT_WRITE;
+                if (host != rw && (host & rw) == rw) mprotect((void *)p, 0x1000, host);   /* (never less than this code needs to go on) */
+                region_set((uint8_t *)p, 0x1000, prot, MEM_COMMIT);
+            } else if (!n) {
+                int k = hguard_find(p);
+                if (k >= 0) {
+                    const int host = win_to_prot(hguard[k].prot), rw = PROT_READ | PROT_WRITE;
+                    if (host != rw && (host & rw) == rw) mprotect((void *)p, 0x1000, host);
+                    hguard_remove_locked(p, p + 0x1000);
+                }
+            }
         }
         if (page == 1) continue;
         tt_thread *t = __atomic_load_n(&mem_stack_defer_t, __ATOMIC_RELAXED);
@@ -1732,7 +1771,7 @@ extern "C" int tt_vm_stack_host(tt_thread *t, void *addr, uintptr_t sp)
     uintptr_t page = (uintptr_t)addr & ~(uintptr_t)0xFFF, limit = *(uintptr_t *)(t->teb + TEB_StackLimit) & ~(uintptr_t)0xFFF;
     uintptr_t lo = *(uintptr_t *)(t->teb + TEB_DeallocationStack), hi = *(uintptr_t *)(t->teb + TEB_StackBase);
     if (!lo || lo >= hi || limit > hi) return 0;
-    const bool mine = __atomic_load_n(&mem_owner, __ATOMIC_RELAXED) == pthread_self(), below = page < lo + 0x1000;
+    const bool mine = mem_lock_held, below = page < lo + 0x1000;
     uintptr_t floor = lo, last = lo, touched = page;
     if (page >= limit) {
         /* VirtualProtect took the page that this code runs on (a guard page the program sets where its own stack pointer is;
@@ -1876,7 +1915,7 @@ extern "C" void tt_stack_end_host(tt_thread *t, void *addr, void **slot)
 extern "C" bool tt_stack_room_told_at(tt_thread *t, uintptr_t at, uintptr_t sp)
 {
     /* (the slot of a call that was left lies below. The probe of a frame larger than a page touches the room with sp still above it: bug, SKV-1) */
-    if (!t || !((uintptr_t)t->so_slot > sp || stack_end_lost) || stack_end_told || __atomic_load_n(&mem_owner, __ATOMIC_RELAXED) == pthread_self()) return false;
+    if (!t || !((uintptr_t)t->so_slot > sp || stack_end_lost) || stack_end_told || mem_lock_held) return false;
     const uintptr_t lo = *(uintptr_t *)(t->teb + TEB_DeallocationStack), floor = at < lo + 0x1000 ? tt_vm_stack_floor(lo) : lo;
     return floor != lo && at >= floor && sp >= floor && sp < *(uintptr_t *)(t->teb + TEB_StackBase);
 }
@@ -2324,7 +2363,7 @@ extern "C" int tt_vm_fault(void *addr, tt_thread *t, int access, uintptr_t sp)
     const bool write = access == 1;
     bool now_ok = false;
     if (__builtin_expect(__atomic_load_n(&nvm_busy, __ATOMIC_ACQUIRE) != 0, 0) &&
-        __atomic_load_n(&mem_owner, __ATOMIC_RELAXED) != pthread_self()) {
+        !mem_lock_held) {
         uintptr_t pg = (uintptr_t)addr & ~(uintptr_t)0xFFF;
         bool hit = true;
         if (!vm_read([&] { hit = vm_busy_overlaps_locked(pg, pg + 4096); return true; }) || hit) {
@@ -2336,7 +2375,7 @@ extern "C" int tt_vm_fault(void *addr, tt_thread *t, int access, uintptr_t sp)
         }
     }
     if (__builtin_expect(__atomic_load_n(&vm_ws_evicted, __ATOMIC_ACQUIRE) != 0, 0) &&
-        __atomic_load_n(&mem_owner, __ATOMIC_RELAXED) != pthread_self()) {
+        !mem_lock_held) {
         uintptr_t pg = (uintptr_t)addr & ~(uintptr_t)0xFFF;
         bool in_ws = false;
         if (!vm_read([&] { in_ws = ws_evict_find(pg) >= 0; return true; })) in_ws = true;
@@ -2361,7 +2400,7 @@ extern "C" int tt_vm_fault(void *addr, tt_thread *t, int access, uintptr_t sp)
         }
     }
     bool guards = __atomic_load_n(&vm_guards, __ATOMIC_RELAXED), cow_on = write && __atomic_load_n(&vm_cow_armed, __ATOMIC_RELAXED);
-    if ((guards || cow_on) && __atomic_load_n(&mem_owner, __ATOMIC_RELAXED) != pthread_self()) {
+    if ((guards || cow_on) && !mem_lock_held) {
         bool g = false, cow = false;
         int grown = 0;
         /* mem_lock only for a page that changes (a guard to lift, a copy-on-write page): any other fault, the
@@ -2408,7 +2447,7 @@ struct vm_prot_cache_t { uint64_t gen; uintptr_t lo, hi; int prot; bool busy; };
 static __thread vm_prot_cache_t vm_prot_cache;
 extern "C" int tt_vm_program_prot(const void *addr)
 {
-    if (__atomic_load_n(&mem_owner, __ATOMIC_RELAXED) == pthread_self()) return -1;
+    if (mem_lock_held) return -1;
     const uintptr_t a = (uintptr_t)addr;
     const uint64_t g0 = __atomic_load_n(&vm_region_gen, __ATOMIC_ACQUIRE);
     if (__builtin_expect(!(g0 & 1) && !vm_prot_cache.busy, 1)) {
@@ -2457,7 +2496,7 @@ extern "C" int tt_vm_program_prot(const void *addr)
 /* The address lies in memory of the program's own or in its view of a section (MEM_PRIVATE, MEM_MAPPED): no image, thunk or code of the runtime */
 bool tt_vm_program_no_image(const void *addr)
 {
-    if (__atomic_load_n(&mem_owner, __ATOMIC_RELAXED) == pthread_self()) return false;
+    if (mem_lock_held) return false;
     bool mine = false;
     auto look = [&] { region_node *n = region_find(addr); mine = n && (rget(n->r.type) & 0x60000); return true; };
     if (!vm_read(look)) { mem_lock_enter(); look(); mem_lock_leave(false); }
@@ -3121,7 +3160,7 @@ void tt_memory_section_shared(void *sec)
  * takes one run and splits at most one region into three: region_insert keeps that slack, so the handler never reallocates. */
 static bool rview_fault(void *addr, int access)
 {
-    if (!__atomic_load_n(&nrviews, __ATOMIC_ACQUIRE) || __atomic_load_n(&mem_owner, __ATOMIC_RELAXED) == pthread_self()) return false;
+    if (!__atomic_load_n(&nrviews, __ATOMIC_ACQUIRE) || mem_lock_held) return false;
     uint8_t *pg = (uint8_t *)((uintptr_t)addr & ~(uintptr_t)0xFFF);
     /* mem_lock only for a reserved page (a pick-up) or one that allows the access by now: anything else is no */
     bool no = false;
@@ -3950,7 +3989,7 @@ static bool map_afresh_locked(uint8_t *a, size_t size, vm_away &away, bool rearm
 {
     vm_away::span spans[16];
     int nspans = away.collect_committed(a, a + size, spans, 16);
-    bool pinned = vm_busy_add_locked((uintptr_t)a, (uintptr_t)a + size);
+    bool pinned = (size >= VM_OFFLOCK_MIN || nspans > 0) && vm_busy_add_locked((uintptr_t)a, (uintptr_t)a + size);
     if (pinned) {
         tt_nosuspend_enter();
         mem_lock_leave();
@@ -6554,7 +6593,6 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
 /* TR: as virtual_free_as; caller and caller_fp are only for the trace */
 template <bool TR> static NTSTATUS virtual_protect_as(void *addr, SIZE_T size, DWORD prot, DWORD *old, bool probe_user, const void *caller, const void *caller_fp)
 {
-    vm_change changed_;   /* (when it returns) */
     /* exactly one access value and allowed modifiers, before the address is looked at (bug: 0x12345678 was taken, on
      * host memory and on the program's own; Windows: ERROR_INVALID_PARAMETER, STATUS_INVALID_PAGE_PROTECTION).
      * Valid single base access with 0x800..0xF000 graphics/enclave bits -> STATUS_NOT_SUPPORTED (ERROR_NOT_SUPPORTED). */
@@ -6652,7 +6690,7 @@ template <bool TR> static NTSTATUS virtual_protect_as(void *addr, SIZE_T size, D
         }
         bool guard = (prot & 0x100) && len && net_hg < (int)(sizeof hguard / sizeof hguard[0]);   /* table full: without the guard, never a page lost for good */
         /* nothing mapped there (ENOMEM): Windows' answer for an address that is not allocated */
-        bool pinned = vm_busy_add_locked(lo_a, hi_a);
+        bool pinned = len >= VM_OFFLOCK_MIN && vm_busy_add_locked(lo_a, hi_a);
         if (pinned) {
             tt_nosuspend_enter();
             mem_lock_leave();
@@ -6762,8 +6800,18 @@ template <bool TR> static NTSTATUS virtual_protect_as(void *addr, SIZE_T size, D
                    ws_evict_add_locked((uintptr_t)a, (uintptr_t)(a + len))) {
             /* Already PROT_NONE in kernel; stay PROT_NONE until first touch/materialize (0 mprotect syscalls). */
             region_set_single_locked(n, a, len, sp);
+        } else if (!want_ws_evict && !was_evicted && len < VM_OFFLOCK_MIN) {
+            /* Small single-region mprotect (<64 KiB): execute directly under mem_lock (avoids vm_busy + double lock + 2nd tree search). */
+            if (old_kprot != new_kprot && __builtin_expect(mprotect(a, len, new_kprot) != 0, 0)) {
+                int me = errno;
+                mem_lock_leave();
+                if (me == EACCES) return (NTSTATUS)0xC000004E;
+                if (me == ENOMEM) return (NTSTATUS)0xC0000017;
+                return (NTSTATUS)0xC000000D;
+            }
+            region_set_single_locked(n, a, len, sp);
         } else {
-            bool pinned = vm_busy_add_locked((uintptr_t)a, (uintptr_t)(a + len));
+            bool pinned = (len >= VM_OFFLOCK_MIN || check_res) && vm_busy_add_locked((uintptr_t)a, (uintptr_t)(a + len));
             bool ws_room = want_ws_evict && nws_evict < (int)(sizeof ws_evict / sizeof ws_evict[0]);
             if (pinned) {
                 tt_nosuspend_enter();
@@ -6816,7 +6864,7 @@ template <bool TR> static NTSTATUS virtual_protect_as(void *addr, SIZE_T size, D
                     }
                 }
             }
-            n = region_find(a);
+            if (pinned) n = region_find(a);
             if (n) region_set_single_locked(n, a, len, sp);
             if (pinned) vm_busy_remove_locked((uintptr_t)a, (uintptr_t)(a + len));
         }
@@ -6842,8 +6890,11 @@ template <bool TR> static NTSTATUS virtual_protect_as(void *addr, SIZE_T size, D
     if (__builtin_expect(rtype == MEM_IMAGE && (prot & 0xCC) != 0, 0)) tt_note_ntdll_write(a, len);
     if (TR && (tt_debug >= 1 || tt_trace_syscalls) && caller && (prot & 0xF0) && !(old_prot & 0xF0))
         trace_vp_exec(addr, size, old_prot, prot, caller, rtype == MEM_PRIVATE, caller_fp);
-    if (probe_user) tt_protect_put_out(old, &old_prot, sizeof old_prot, a, len, prot);   /* (as above) */
-    else *old = old_prot;
+    if (probe_user) {
+        uintptr_t d = (uintptr_t)old, lo = (uintptr_t)a;
+        if (!__builtin_expect((prot & 0x100u) && d < lo + len && d + sizeof(DWORD) > lo, 0))
+            tt_poke(old, old_prot);
+    } else *old = old_prot;
     return 0;
 }
 static __attribute__((noinline, cold)) NTSTATUS virtual_protect_traced(void *addr, SIZE_T size, DWORD prot, DWORD *old, bool probe_user, const void *caller, const void *caller_fp)
