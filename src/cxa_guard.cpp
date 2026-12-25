@@ -55,12 +55,14 @@ __attribute__((visibility("hidden"))) int __cxa_guard_acquire(int64_t *guard)
     uint32_t self = self_tid();
     for (;;) {
         uint32_t cur = 0;
+        /* Enter no-suspend before winning the CAS so SuspendThread cannot park the owner while holding the guard. */
+        tt_nosuspend_enter();
         if (__atomic_compare_exchange_n(word(g), &cur, self, false, __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE)) {
             /* another thread may have finished between the check above and the lock */
-            if (__atomic_load_n(done_byte(g), __ATOMIC_ACQUIRE)) { unlock(g); return 0; }
-            tt_nosuspend_enter();   /* left in release/abort */
-            return 1;
+            if (__atomic_load_n(done_byte(g), __ATOMIC_ACQUIRE)) { unlock(g); tt_nosuspend_leave(); return 0; }
+            return 1;   /* left in release/abort */
         }
+        tt_nosuspend_leave();
         if ((cur & ~WAITERS) == self) {
             static const char msg[] = "titania: recursive initialisation of a function-local static (it waits for itself)\n";
             guard_fatal_log(msg, sizeof msg - 1);

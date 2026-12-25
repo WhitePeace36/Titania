@@ -14,6 +14,7 @@
 #include "titania.h"
 #include "nt_internal.h"
 #include "com.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
 #include <algorithm>
@@ -215,8 +216,13 @@ void *pma_alloc(PMemoryAllocator_ *pma, ULONG cb)
         if (!tt_probe_read_val((void *const *)pma, &vtbl, &pst) || !vtbl ||
             !tt_probe_read_val((void *const *)vtbl, &alloc_fn, &pst) || !alloc_fn)
             return nullptr;
-        tt::AppCall app;
-        return pma->Allocate(cb);
+        void *p = nullptr;
+        {
+            tt::AppCall app;
+            p = pma->Allocate(cb);
+        }
+        if (!p || !tt_mem_writable(p, cb)) return nullptr;
+        return p;
     }
     return tt_heap_alloc(cb, true);
 }
@@ -1503,6 +1509,19 @@ static NTSTATUS rxact_add_common(RTL_RXACT_CONTEXT_ *Context, ULONG Operation,
         return (snap.HandlesValid && snap.RXactKey) ? ST_RXACT_INVALID_STATE : ST_INVALID_PARAMETER;
     if (!it->second.in_tx) return ST_RXACT_INVALID_STATE;
 
+    if (RTL_RXACT_LOG_ *log = it->second.owned_log) {
+        RTL_RXACT_LOG_ lcopy = {};
+        if (!tt_peek_copy(&lcopy, log, sizeof(lcopy))) return ST_ACCESS_VIOLATION;
+        lcopy.OperationCount++;
+        ULONG add = NewKeyValueLength + 32u;
+        if (lcopy.LogSizeInUse <= 0x7FFFFFFFu - add) {
+            lcopy.LogSizeInUse += add;
+            if (lcopy.LogSize < lcopy.LogSizeInUse)
+                lcopy.LogSize = lcopy.LogSizeInUse;
+        }
+        if (!tt_poke_copy(log, &lcopy, sizeof(lcopy))) return ST_ACCESS_VIOLATION;
+    }
+
     RxactAction act;
     act.op = Operation;
     act.subkey = std::move(subkey);
@@ -1511,16 +1530,6 @@ static NTSTATUS rxact_add_common(RTL_RXACT_CONTEXT_ *Context, ULONG Operation,
     act.value_type = NewKeyType;
     act.value_data = std::move(data);
     it->second.actions.push_back(std::move(act));
-
-    if (RTL_RXACT_LOG_ *log = it->second.owned_log) {
-        log->OperationCount++;
-        ULONG add = NewKeyValueLength + 32u;
-        if (log->LogSizeInUse <= 0x7FFFFFFFu - add) {
-            log->LogSizeInUse += add;
-            if (log->LogSize < log->LogSizeInUse)
-                log->LogSize = log->LogSizeInUse;
-        }
-    }
     return ST_SUCCESS;
 }
 

@@ -11,6 +11,7 @@
  */
 #include "titania.h"
 #include "util/ascii.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include "com.h"
@@ -23,6 +24,7 @@
 #include <strings.h>
 #include <algorithm>
 #include <memory>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -427,8 +429,22 @@ ULONG count_filter_instances_locked(const flt_state &s, const std::u16string &fn
     return c;
 }
 
-/* ---- Struct serializers ---- */
-HRESULT serialize_filter(const filter_record &f, ULONG ninst, DWORD cls, void *buf, DWORD buf_sz, DWORD *bytes_ret)
+std::unique_ptr<flt_handle> make_flt_handle()
+{
+    return std::unique_ptr<flt_handle>(new (std::nothrow) flt_handle());
+}
+
+HRESULT write_serialized(const std::vector<uint8_t> &raw, void *buf, DWORD buf_sz, DWORD *bytes_ret)
+{
+    DWORD need = (DWORD)raw.size();
+    if (!tt_poke_copy(bytes_ret, &need, sizeof need)) return HR_NOACCESS;
+    if (buf_sz < need) return HR_INSUFFICIENT_BUFFER;
+    if (need && !tt_poke_copy(buf, raw.data(), need)) return HR_NOACCESS;
+    return HR_OK;
+}
+
+/* ---- Struct serializers (host-local staging, zero guest writes under lock) ---- */
+HRESULT serialize_filter_local(const filter_record &f, ULONG ninst, DWORD cls, std::vector<uint8_t> &out)
 {
     const size_t name_bytes = f.name.size() * sizeof(WCHAR);
     const size_t alt_bytes = f.altitude.size() * sizeof(WCHAR);
@@ -437,22 +453,20 @@ HRESULT serialize_filter(const filter_record &f, ULONG ninst, DWORD cls, void *b
     switch (cls) {
     case 0 /* FilterFullInformation */: {
         size_t need = offsetof(flt_full_info, FilterNameBuffer) + name_bytes;
-        *bytes_ret = (DWORD)need;
-        if (buf_sz < need) return HR_INSUFFICIENT_BUFFER;
+        out.assign(need, 0);
         flt_full_info hdr = {};
         hdr.FrameID = f.frame_id;
         hdr.NumberOfInstances = ninst;
         hdr.FilterNameLength = (USHORT)name_bytes;
-        memcpy(buf, &hdr, offsetof(flt_full_info, FilterNameBuffer));
-        if (name_bytes) memcpy((uint8_t *)buf + offsetof(flt_full_info, FilterNameBuffer), f.name.data(), name_bytes);
+        memcpy(out.data(), &hdr, offsetof(flt_full_info, FilterNameBuffer));
+        if (name_bytes) memcpy(out.data() + offsetof(flt_full_info, FilterNameBuffer), f.name.data(), name_bytes);
         return HR_OK;
     }
     case 1 /* FilterAggregateBasicInformation */: {
         size_t off_name = sizeof(flt_agg_basic_info);
         size_t off_alt = off_name + name_bytes;
         size_t need = off_alt + alt_bytes;
-        *bytes_ret = (DWORD)need;
-        if (buf_sz < need) return HR_INSUFFICIENT_BUFFER;
+        out.assign(need, 0);
         flt_agg_basic_info hdr = {};
         hdr.Flags = FLTFL_ASI_IS_MINIFILTER;
         hdr.Type.MiniFilter.FrameID = f.frame_id;
@@ -461,17 +475,16 @@ HRESULT serialize_filter(const filter_record &f, ULONG ninst, DWORD cls, void *b
         hdr.Type.MiniFilter.FilterNameBufferOffset = (USHORT)off_name;
         hdr.Type.MiniFilter.FilterAltitudeLength = (USHORT)alt_bytes;
         hdr.Type.MiniFilter.FilterAltitudeBufferOffset = (USHORT)off_alt;
-        memcpy(buf, &hdr, sizeof hdr);
-        if (name_bytes) memcpy((uint8_t *)buf + off_name, f.name.data(), name_bytes);
-        if (alt_bytes) memcpy((uint8_t *)buf + off_alt, f.altitude.data(), alt_bytes);
+        memcpy(out.data(), &hdr, sizeof hdr);
+        if (name_bytes) memcpy(out.data() + off_name, f.name.data(), name_bytes);
+        if (alt_bytes) memcpy(out.data() + off_alt, f.altitude.data(), alt_bytes);
         return HR_OK;
     }
     case 2 /* FilterAggregateStandardInformation */: {
         size_t off_name = sizeof(flt_agg_std_info);
         size_t off_alt = off_name + name_bytes;
         size_t need = off_alt + alt_bytes;
-        *bytes_ret = (DWORD)need;
-        if (buf_sz < need) return HR_INSUFFICIENT_BUFFER;
+        out.assign(need, 0);
         flt_agg_std_info hdr = {};
         hdr.Flags = FLTFL_ASI_IS_MINIFILTER;
         hdr.Type.MiniFilter.FrameID = f.frame_id;
@@ -480,9 +493,9 @@ HRESULT serialize_filter(const filter_record &f, ULONG ninst, DWORD cls, void *b
         hdr.Type.MiniFilter.FilterNameBufferOffset = (USHORT)off_name;
         hdr.Type.MiniFilter.FilterAltitudeLength = (USHORT)alt_bytes;
         hdr.Type.MiniFilter.FilterAltitudeBufferOffset = (USHORT)off_alt;
-        memcpy(buf, &hdr, sizeof hdr);
-        if (name_bytes) memcpy((uint8_t *)buf + off_name, f.name.data(), name_bytes);
-        if (alt_bytes) memcpy((uint8_t *)buf + off_alt, f.altitude.data(), alt_bytes);
+        memcpy(out.data(), &hdr, sizeof hdr);
+        if (name_bytes) memcpy(out.data() + off_name, f.name.data(), name_bytes);
+        if (alt_bytes) memcpy(out.data() + off_alt, f.altitude.data(), alt_bytes);
         return HR_OK;
     }
     default:
@@ -490,7 +503,7 @@ HRESULT serialize_filter(const filter_record &f, ULONG ninst, DWORD cls, void *b
     }
 }
 
-HRESULT serialize_volume(const vol_entry &v, DWORD cls, void *buf, DWORD buf_sz, DWORD *bytes_ret)
+HRESULT serialize_volume_local(const vol_entry &v, DWORD cls, std::vector<uint8_t> &out)
 {
     const size_t name_bytes = v.nt_name.size() * sizeof(WCHAR);
     if (name_bytes > 0xFFFFu) return HR_INVALID_PARAMETER;
@@ -498,23 +511,21 @@ HRESULT serialize_volume(const vol_entry &v, DWORD cls, void *buf, DWORD buf_sz,
     switch (cls) {
     case 0 /* FilterVolumeBasicInformation */: {
         size_t need = offsetof(flt_vol_basic_info, FilterVolumeName) + name_bytes;
-        *bytes_ret = (DWORD)need;
-        if (buf_sz < need) return HR_INSUFFICIENT_BUFFER;
+        out.assign(need, 0);
         flt_vol_basic_info hdr = {};
         hdr.FilterVolumeNameLength = (USHORT)name_bytes;
-        memcpy(buf, &hdr, offsetof(flt_vol_basic_info, FilterVolumeName));
-        if (name_bytes) memcpy((uint8_t *)buf + offsetof(flt_vol_basic_info, FilterVolumeName), v.nt_name.data(), name_bytes);
+        memcpy(out.data(), &hdr, offsetof(flt_vol_basic_info, FilterVolumeName));
+        if (name_bytes) memcpy(out.data() + offsetof(flt_vol_basic_info, FilterVolumeName), v.nt_name.data(), name_bytes);
         return HR_OK;
     }
     case 1 /* FilterVolumeStandardInformation */: {
         size_t need = offsetof(flt_vol_std_info, FilterVolumeName) + name_bytes;
-        *bytes_ret = (DWORD)need;
-        if (buf_sz < need) return HR_INSUFFICIENT_BUFFER;
+        out.assign(need, 0);
         flt_vol_std_info hdr = {};
         hdr.FileSystemType = FLT_FSTYPE_NTFS;
         hdr.FilterVolumeNameLength = (USHORT)name_bytes;
-        memcpy(buf, &hdr, offsetof(flt_vol_std_info, FilterVolumeName));
-        if (name_bytes) memcpy((uint8_t *)buf + offsetof(flt_vol_std_info, FilterVolumeName), v.nt_name.data(), name_bytes);
+        memcpy(out.data(), &hdr, offsetof(flt_vol_std_info, FilterVolumeName));
+        if (name_bytes) memcpy(out.data() + offsetof(flt_vol_std_info, FilterVolumeName), v.nt_name.data(), name_bytes);
         return HR_OK;
     }
     default:
@@ -522,7 +533,7 @@ HRESULT serialize_volume(const vol_entry &v, DWORD cls, void *buf, DWORD buf_sz,
     }
 }
 
-HRESULT serialize_instance(const filter_instance &inst, DWORD cls, void *buf, DWORD buf_sz, DWORD *bytes_ret)
+HRESULT serialize_instance_local(const filter_instance &inst, DWORD cls, std::vector<uint8_t> &out)
 {
     const size_t iname_b = inst.instance_name.size() * sizeof(WCHAR);
     const size_t alt_b   = inst.altitude.size() * sizeof(WCHAR);
@@ -534,29 +545,27 @@ HRESULT serialize_instance(const filter_instance &inst, DWORD cls, void *buf, DW
     case 0 /* InstanceBasicInformation */: {
         size_t off_in = sizeof(flt_inst_basic_info);
         size_t need = off_in + iname_b;
-        *bytes_ret = (DWORD)need;
-        if (buf_sz < need) return HR_INSUFFICIENT_BUFFER;
+        out.assign(need, 0);
         flt_inst_basic_info hdr = {};
         hdr.InstanceNameLength = (USHORT)iname_b;
         hdr.InstanceNameBufferOffset = (USHORT)off_in;
-        memcpy(buf, &hdr, sizeof hdr);
-        if (iname_b) memcpy((uint8_t *)buf + off_in, inst.instance_name.data(), iname_b);
+        memcpy(out.data(), &hdr, sizeof hdr);
+        if (iname_b) memcpy(out.data() + off_in, inst.instance_name.data(), iname_b);
         return HR_OK;
     }
     case 1 /* InstancePartialInformation */: {
         size_t off_in = sizeof(flt_inst_partial_info);
         size_t off_alt = off_in + iname_b;
         size_t need = off_alt + alt_b;
-        *bytes_ret = (DWORD)need;
-        if (buf_sz < need) return HR_INSUFFICIENT_BUFFER;
+        out.assign(need, 0);
         flt_inst_partial_info hdr = {};
         hdr.InstanceNameLength = (USHORT)iname_b;
         hdr.InstanceNameBufferOffset = (USHORT)off_in;
         hdr.AltitudeLength = (USHORT)alt_b;
         hdr.AltitudeBufferOffset = (USHORT)off_alt;
-        memcpy(buf, &hdr, sizeof hdr);
-        if (iname_b) memcpy((uint8_t *)buf + off_in, inst.instance_name.data(), iname_b);
-        if (alt_b) memcpy((uint8_t *)buf + off_alt, inst.altitude.data(), alt_b);
+        memcpy(out.data(), &hdr, sizeof hdr);
+        if (iname_b) memcpy(out.data() + off_in, inst.instance_name.data(), iname_b);
+        if (alt_b) memcpy(out.data() + off_alt, inst.altitude.data(), alt_b);
         return HR_OK;
     }
     case 2 /* InstanceFullInformation */: {
@@ -565,8 +574,7 @@ HRESULT serialize_instance(const filter_instance &inst, DWORD cls, void *buf, DW
         size_t off_vol = off_alt + alt_b;
         size_t off_fn  = off_vol + vol_b;
         size_t need = off_fn + fname_b;
-        *bytes_ret = (DWORD)need;
-        if (buf_sz < need) return HR_INSUFFICIENT_BUFFER;
+        out.assign(need, 0);
         flt_inst_full_info hdr = {};
         hdr.InstanceNameLength = (USHORT)iname_b;
         hdr.InstanceNameBufferOffset = (USHORT)off_in;
@@ -576,11 +584,11 @@ HRESULT serialize_instance(const filter_instance &inst, DWORD cls, void *buf, DW
         hdr.VolumeNameBufferOffset = (USHORT)off_vol;
         hdr.FilterNameLength = (USHORT)fname_b;
         hdr.FilterNameBufferOffset = (USHORT)off_fn;
-        memcpy(buf, &hdr, sizeof hdr);
-        if (iname_b) memcpy((uint8_t *)buf + off_in, inst.instance_name.data(), iname_b);
-        if (alt_b) memcpy((uint8_t *)buf + off_alt, inst.altitude.data(), alt_b);
-        if (vol_b) memcpy((uint8_t *)buf + off_vol, inst.volume_name.data(), vol_b);
-        if (fname_b) memcpy((uint8_t *)buf + off_fn, inst.filter_name.data(), fname_b);
+        memcpy(out.data(), &hdr, sizeof hdr);
+        if (iname_b) memcpy(out.data() + off_in, inst.instance_name.data(), iname_b);
+        if (alt_b) memcpy(out.data() + off_alt, inst.altitude.data(), alt_b);
+        if (vol_b) memcpy(out.data() + off_vol, inst.volume_name.data(), vol_b);
+        if (fname_b) memcpy(out.data() + off_fn, inst.filter_name.data(), fname_b);
         return HR_OK;
     }
     case 3 /* InstanceAggregateStandardInformation */: {
@@ -589,8 +597,7 @@ HRESULT serialize_instance(const filter_instance &inst, DWORD cls, void *buf, DW
         size_t off_vol = off_alt + alt_b;
         size_t off_fn  = off_vol + vol_b;
         size_t need = off_fn + fname_b;
-        *bytes_ret = (DWORD)need;
-        if (buf_sz < need) return HR_INSUFFICIENT_BUFFER;
+        out.assign(need, 0);
         flt_inst_agg_std_info hdr = {};
         hdr.Flags = FLTFL_IASI_IS_MINIFILTER;
         hdr.Type.MiniFilter.FrameID = inst.frame_id;
@@ -603,11 +610,11 @@ HRESULT serialize_instance(const filter_instance &inst, DWORD cls, void *buf, DW
         hdr.Type.MiniFilter.VolumeNameBufferOffset = (USHORT)off_vol;
         hdr.Type.MiniFilter.FilterNameLength = (USHORT)fname_b;
         hdr.Type.MiniFilter.FilterNameBufferOffset = (USHORT)off_fn;
-        memcpy(buf, &hdr, sizeof hdr);
-        if (iname_b) memcpy((uint8_t *)buf + off_in, inst.instance_name.data(), iname_b);
-        if (alt_b) memcpy((uint8_t *)buf + off_alt, inst.altitude.data(), alt_b);
-        if (vol_b) memcpy((uint8_t *)buf + off_vol, inst.volume_name.data(), vol_b);
-        if (fname_b) memcpy((uint8_t *)buf + off_fn, inst.filter_name.data(), fname_b);
+        memcpy(out.data(), &hdr, sizeof hdr);
+        if (iname_b) memcpy(out.data() + off_in, inst.instance_name.data(), iname_b);
+        if (alt_b) memcpy(out.data() + off_alt, inst.altitude.data(), alt_b);
+        if (vol_b) memcpy(out.data() + off_vol, inst.volume_name.data(), vol_b);
+        if (fname_b) memcpy(out.data() + off_fn, inst.filter_name.data(), fname_b);
         return HR_OK;
     }
     default:
@@ -672,24 +679,27 @@ static WINAPI HRESULT tt_FilterAttachAtAltitude(LPCWSTR lpFilterName, LPCWSTR lp
     std::u16string canon_vol = to_u16(tt_fp::nt_volume(drive));
 
     flt_state &s = state();
-    tt::ScopedLock l(s.lock);
-    auto fit = std::find_if(s.filters.begin(), s.filters.end(), [&](const filter_record &f) { return u16_ieq(f.name, fname); });
-    if (fit == s.filters.end()) return HR_FLT_FILTER_NOT_FOUND;
+    {
+        tt::ScopedLock l(s.lock);
+        auto fit = std::find_if(s.filters.begin(), s.filters.end(), [&](const filter_record &f) { return u16_ieq(f.name, fname); });
+        if (fit == s.filters.end()) return HR_FLT_FILTER_NOT_FOUND;
 
-    if (iname.empty()) iname = fname + u" Instance";
-    if (alt.empty()) alt = fit->altitude;
-    for (const auto &ex : s.instances) {
-        if (u16_ieq(ex.filter_name, fname) && u16_ieq(ex.volume_name, canon_vol) && u16_ieq(ex.instance_name, iname))
-            return HR_FLT_INSTANCE_NAME_COLLISION;
+        if (iname.empty()) iname = fname + u" Instance";
+        if (alt.empty()) alt = fit->altitude;
+        for (const auto &ex : s.instances) {
+            if (u16_ieq(ex.filter_name, fname) && u16_ieq(ex.volume_name, canon_vol) && u16_ieq(ex.instance_name, iname))
+                return HR_FLT_INSTANCE_NAME_COLLISION;
+        }
+        if (lpCreatedInstanceName) {
+            size_t need = (iname.size() + 1) * sizeof(WCHAR);
+            if (dwCreatedInstanceNameLength < need) return HR_INSUFFICIENT_BUFFER;
+        }
+        s.instances.push_back({ fit->name, canon_vol, iname, alt, fit->frame_id });
     }
-
     if (lpCreatedInstanceName) {
-        size_t need = (iname.size() + 1) * sizeof(WCHAR);
-        if (dwCreatedInstanceNameLength < need) return HR_INSUFFICIENT_BUFFER;
-        memcpy(lpCreatedInstanceName, iname.data(), iname.size() * sizeof(WCHAR));
-        lpCreatedInstanceName[iname.size()] = 0;
+        size_t bytes = (iname.size() + 1) * sizeof(WCHAR);
+        if (!tt_poke_copy(lpCreatedInstanceName, iname.c_str(), bytes)) return HR_NOACCESS;
     }
-    s.instances.push_back({ fit->name, canon_vol, iname, alt, fit->frame_id });
     return HR_OK;
 }
 
@@ -809,14 +819,22 @@ static WINAPI HRESULT tt_FilterCreate(LPCWSTR lpFilterName, HANDLE *hFilter)
     hr = read_guest_wstr(lpFilterName, name);
     if (hr != HR_OK) return hr;
 
+    auto h = make_flt_handle();
+    if (!h) return HR_NOT_ENOUGH_MEMORY;
+    HANDLE out_h = INVALID_HANDLE_VALUE;
     flt_state &s = state();
-    tt::ScopedLock l(s.lock);
-    auto it = std::find_if(s.filters.begin(), s.filters.end(), [&](const filter_record &f) { return u16_ieq(f.name, name); });
-    if (it == s.filters.end()) return HR_FLT_FILTER_NOT_FOUND;
-    auto h = std::make_unique<flt_handle>();
-    h->kind = flt_handle_kind::filter;
-    h->name = it->name;
-    *hFilter = alloc_handle_locked(s, std::move(h));
+    {
+        tt::ScopedLock l(s.lock);
+        auto it = std::find_if(s.filters.begin(), s.filters.end(), [&](const filter_record &f) { return u16_ieq(f.name, name); });
+        if (it == s.filters.end()) return HR_FLT_FILTER_NOT_FOUND;
+        h->kind = flt_handle_kind::filter;
+        h->name = it->name;
+        out_h = alloc_handle_locked(s, std::move(h));
+    }
+    if (!tt_poke_copy(hFilter, &out_h, sizeof out_h)) {
+        close_handle(out_h, flt_handle_kind::filter);
+        return HR_NOACCESS;
+    }
     return HR_OK;
 }
 
@@ -835,13 +853,18 @@ static WINAPI HRESULT tt_FilterGetInformation(HANDLE hFilter, DWORD dwInformatio
     if (hr != HR_OK) return hr;
     if (dwInformationClass > 2) return HR_INVALID_PARAMETER;
 
+    std::vector<uint8_t> raw;
     flt_state &s = state();
-    tt::ScopedLock l(s.lock);
-    flt_handle *fh = lookup_handle_locked(s, hFilter, flt_handle_kind::filter);
-    if (!fh) return HR_INVALID_HANDLE;
-    auto it = std::find_if(s.filters.begin(), s.filters.end(), [&](const filter_record &f) { return u16_ieq(f.name, fh->name); });
-    if (it == s.filters.end()) return HR_FLT_FILTER_NOT_FOUND;
-    return serialize_filter(*it, count_filter_instances_locked(s, it->name), dwInformationClass, lpBuffer, dwBufferSize, lpBytesReturned);
+    {
+        tt::ScopedLock l(s.lock);
+        flt_handle *fh = lookup_handle_locked(s, hFilter, flt_handle_kind::filter);
+        if (!fh) return HR_INVALID_HANDLE;
+        auto it = std::find_if(s.filters.begin(), s.filters.end(), [&](const filter_record &f) { return u16_ieq(f.name, fh->name); });
+        if (it == s.filters.end()) return HR_FLT_FILTER_NOT_FOUND;
+        hr = serialize_filter_local(*it, count_filter_instances_locked(s, it->name), dwInformationClass, raw);
+        if (hr != HR_OK) return hr;
+    }
+    return write_serialized(raw, lpBuffer, dwBufferSize, lpBytesReturned);
 }
 
 static WINAPI HRESULT tt_FilterFindFirst(DWORD dwInformationClass, LPVOID lpBuffer, DWORD dwBufferSize,
@@ -857,17 +880,32 @@ static WINAPI HRESULT tt_FilterFindFirst(DWORD dwInformationClass, LPVOID lpBuff
     if (hr != HR_OK) return hr;
     if (dwInformationClass > 2) return HR_INVALID_PARAMETER;
 
+    std::vector<uint8_t> raw;
+    std::vector<filter_record> snap;
     flt_state &s = state();
-    tt::ScopedLock l(s.lock);
-    if (s.filters.empty()) return HR_NO_MORE_ITEMS;
-    hr = serialize_filter(s.filters[0], count_filter_instances_locked(s, s.filters[0].name),
-                          dwInformationClass, lpBuffer, dwBufferSize, lpBytesReturned);
+    {
+        tt::ScopedLock l(s.lock);
+        if (s.filters.empty()) return HR_NO_MORE_ITEMS;
+        hr = serialize_filter_local(s.filters[0], count_filter_instances_locked(s, s.filters[0].name), dwInformationClass, raw);
+        if (hr != HR_OK) return hr;
+        if (dwBufferSize >= raw.size()) snap = s.filters;
+    }
+    hr = write_serialized(raw, lpBuffer, dwBufferSize, lpBytesReturned);
     if (hr != HR_OK) return hr;
-    auto h = std::make_unique<flt_handle>();
+    auto h = make_flt_handle();
+    if (!h) return HR_NOT_ENOUGH_MEMORY;
     h->kind = flt_handle_kind::filter_find;
-    h->filters = s.filters;
+    h->filters = std::move(snap);
     h->index = 1;
-    *lpFilterFind = alloc_handle_locked(s, std::move(h));
+    HANDLE out_h = INVALID_HANDLE_VALUE;
+    {
+        tt::ScopedLock l(s.lock);
+        out_h = alloc_handle_locked(s, std::move(h));
+    }
+    if (!tt_poke_copy(lpFilterFind, &out_h, sizeof out_h)) {
+        close_handle(out_h, flt_handle_kind::filter_find);
+        return HR_NOACCESS;
+    }
     return HR_OK;
 }
 
@@ -881,15 +919,19 @@ static WINAPI HRESULT tt_FilterFindNext(HANDLE hFilterFind, DWORD dwInformationC
     if (hr != HR_OK) return hr;
     if (dwInformationClass > 2) return HR_INVALID_PARAMETER;
 
+    std::vector<uint8_t> raw;
     flt_state &s = state();
-    tt::ScopedLock l(s.lock);
-    flt_handle *fh = lookup_handle_locked(s, hFilterFind, flt_handle_kind::filter_find);
-    if (!fh) return HR_INVALID_HANDLE;
-    if (fh->index >= fh->filters.size()) return HR_NO_MORE_ITEMS;
-    const filter_record &f = fh->filters[fh->index];
-    hr = serialize_filter(f, count_filter_instances_locked(s, f.name), dwInformationClass, lpBuffer, dwBufferSize, lpBytesReturned);
-    if (hr == HR_OK) fh->index++;
-    return hr;
+    {
+        tt::ScopedLock l(s.lock);
+        flt_handle *fh = lookup_handle_locked(s, hFilterFind, flt_handle_kind::filter_find);
+        if (!fh) return HR_INVALID_HANDLE;
+        if (fh->index >= fh->filters.size()) return HR_NO_MORE_ITEMS;
+        const filter_record &f = fh->filters[fh->index];
+        hr = serialize_filter_local(f, count_filter_instances_locked(s, f.name), dwInformationClass, raw);
+        if (hr != HR_OK) return hr;
+        if (dwBufferSize >= raw.size()) fh->index++;
+    }
+    return write_serialized(raw, lpBuffer, dwBufferSize, lpBytesReturned);
 }
 
 static WINAPI HRESULT tt_FilterFindClose(HANDLE hFilterFind)
@@ -917,16 +959,27 @@ static WINAPI HRESULT tt_FilterVolumeFindFirst(DWORD dwInformationClass, LPVOID 
 
     std::vector<vol_entry> vols = enumerate_volumes();
     if (vols.empty()) return HR_NO_MORE_ITEMS;
-    hr = serialize_volume(vols[0], dwInformationClass, lpBuffer, dwBufferSize, lpBytesReturned);
+    std::vector<uint8_t> raw;
+    hr = serialize_volume_local(vols[0], dwInformationClass, raw);
+    if (hr != HR_OK) return hr;
+    hr = write_serialized(raw, lpBuffer, dwBufferSize, lpBytesReturned);
     if (hr != HR_OK) return hr;
 
-    flt_state &s = state();
-    tt::ScopedLock l(s.lock);
-    auto h = std::make_unique<flt_handle>();
+    auto h = make_flt_handle();
+    if (!h) return HR_NOT_ENOUGH_MEMORY;
     h->kind = flt_handle_kind::volume_find;
     h->volumes = std::move(vols);
     h->index = 1;
-    *lpVolumeFind = alloc_handle_locked(s, std::move(h));
+    HANDLE out_h = INVALID_HANDLE_VALUE;
+    flt_state &s = state();
+    {
+        tt::ScopedLock l(s.lock);
+        out_h = alloc_handle_locked(s, std::move(h));
+    }
+    if (!tt_poke_copy(lpVolumeFind, &out_h, sizeof out_h)) {
+        close_handle(out_h, flt_handle_kind::volume_find);
+        return HR_NOACCESS;
+    }
     return HR_OK;
 }
 
@@ -940,14 +993,18 @@ static WINAPI HRESULT tt_FilterVolumeFindNext(HANDLE hVolumeFind, DWORD dwInform
     if (hr != HR_OK) return hr;
     if (dwInformationClass > 1) return HR_INVALID_PARAMETER;
 
+    std::vector<uint8_t> raw;
     flt_state &s = state();
-    tt::ScopedLock l(s.lock);
-    flt_handle *fh = lookup_handle_locked(s, hVolumeFind, flt_handle_kind::volume_find);
-    if (!fh) return HR_INVALID_HANDLE;
-    if (fh->index >= fh->volumes.size()) return HR_NO_MORE_ITEMS;
-    hr = serialize_volume(fh->volumes[fh->index], dwInformationClass, lpBuffer, dwBufferSize, lpBytesReturned);
-    if (hr == HR_OK) fh->index++;
-    return hr;
+    {
+        tt::ScopedLock l(s.lock);
+        flt_handle *fh = lookup_handle_locked(s, hVolumeFind, flt_handle_kind::volume_find);
+        if (!fh) return HR_INVALID_HANDLE;
+        if (fh->index >= fh->volumes.size()) return HR_NO_MORE_ITEMS;
+        hr = serialize_volume_local(fh->volumes[fh->index], dwInformationClass, raw);
+        if (hr != HR_OK) return hr;
+        if (dwBufferSize >= raw.size()) fh->index++;
+    }
+    return write_serialized(raw, lpBuffer, dwBufferSize, lpBytesReturned);
 }
 
 static WINAPI HRESULT tt_FilterVolumeFindClose(HANDLE hVolumeFind)
@@ -977,23 +1034,31 @@ static WINAPI HRESULT tt_FilterInstanceCreate(LPCWSTR lpFilterName, LPCWSTR lpVo
     if (!resolve_volume_path(vname, drive, tail) || !tail.empty()) return HR_FLT_VOLUME_NOT_FOUND;
     std::u16string canon_vol = to_u16(tt_fp::nt_volume(drive));
 
+    auto h = make_flt_handle();
+    if (!h) return HR_NOT_ENOUGH_MEMORY;
+    HANDLE out_h = INVALID_HANDLE_VALUE;
     flt_state &s = state();
-    tt::ScopedLock l(s.lock);
-    auto fit = std::find_if(s.filters.begin(), s.filters.end(), [&](const filter_record &f) { return u16_ieq(f.name, fname); });
-    if (fit == s.filters.end()) return HR_FLT_FILTER_NOT_FOUND;
+    {
+        tt::ScopedLock l(s.lock);
+        auto fit = std::find_if(s.filters.begin(), s.filters.end(), [&](const filter_record &f) { return u16_ieq(f.name, fname); });
+        if (fit == s.filters.end()) return HR_FLT_FILTER_NOT_FOUND;
 
-    auto it = std::find_if(s.instances.begin(), s.instances.end(), [&](const filter_instance &inst) {
-        return u16_ieq(inst.filter_name, fname) && u16_ieq(inst.volume_name, canon_vol) &&
-               (iname.empty() || u16_ieq(inst.instance_name, iname));
-    });
-    if (it == s.instances.end()) return HR_FLT_INSTANCE_NOT_FOUND;
+        auto it = std::find_if(s.instances.begin(), s.instances.end(), [&](const filter_instance &inst) {
+            return u16_ieq(inst.filter_name, fname) && u16_ieq(inst.volume_name, canon_vol) &&
+                   (iname.empty() || u16_ieq(inst.instance_name, iname));
+        });
+        if (it == s.instances.end()) return HR_FLT_INSTANCE_NOT_FOUND;
 
-    auto h = std::make_unique<flt_handle>();
-    h->kind = flt_handle_kind::instance;
-    h->name = it->filter_name;
-    h->secondary = it->volume_name;
-    h->tertiary = it->instance_name;
-    *hInstance = alloc_handle_locked(s, std::move(h));
+        h->kind = flt_handle_kind::instance;
+        h->name = it->filter_name;
+        h->secondary = it->volume_name;
+        h->tertiary = it->instance_name;
+        out_h = alloc_handle_locked(s, std::move(h));
+    }
+    if (!tt_poke_copy(hInstance, &out_h, sizeof out_h)) {
+        close_handle(out_h, flt_handle_kind::instance);
+        return HR_NOACCESS;
+    }
     return HR_OK;
 }
 
@@ -1012,16 +1077,21 @@ static WINAPI HRESULT tt_FilterInstanceGetInformation(HANDLE hInstance, DWORD dw
     if (hr != HR_OK) return hr;
     if (dwInformationClass > 3) return HR_INVALID_PARAMETER;
 
+    std::vector<uint8_t> raw;
     flt_state &s = state();
-    tt::ScopedLock l(s.lock);
-    flt_handle *fh = lookup_handle_locked(s, hInstance, flt_handle_kind::instance);
-    if (!fh) return HR_INVALID_HANDLE;
-    auto it = std::find_if(s.instances.begin(), s.instances.end(), [&](const filter_instance &inst) {
-        return u16_ieq(inst.filter_name, fh->name) && u16_ieq(inst.volume_name, fh->secondary) &&
-               u16_ieq(inst.instance_name, fh->tertiary);
-    });
-    if (it == s.instances.end()) return HR_FLT_INSTANCE_NOT_FOUND;
-    return serialize_instance(*it, dwInformationClass, lpBuffer, dwBufferSize, lpBytesReturned);
+    {
+        tt::ScopedLock l(s.lock);
+        flt_handle *fh = lookup_handle_locked(s, hInstance, flt_handle_kind::instance);
+        if (!fh) return HR_INVALID_HANDLE;
+        auto it = std::find_if(s.instances.begin(), s.instances.end(), [&](const filter_instance &inst) {
+            return u16_ieq(inst.filter_name, fh->name) && u16_ieq(inst.volume_name, fh->secondary) &&
+                   u16_ieq(inst.instance_name, fh->tertiary);
+        });
+        if (it == s.instances.end()) return HR_FLT_INSTANCE_NOT_FOUND;
+        hr = serialize_instance_local(*it, dwInformationClass, raw);
+        if (hr != HR_OK) return hr;
+    }
+    return write_serialized(raw, lpBuffer, dwBufferSize, lpBytesReturned);
 }
 
 static WINAPI HRESULT tt_FilterInstanceFindFirst(LPCWSTR lpFilterName, DWORD dwInformationClass, LPVOID lpBuffer,
@@ -1041,21 +1111,35 @@ static WINAPI HRESULT tt_FilterInstanceFindFirst(LPCWSTR lpFilterName, DWORD dwI
     hr = read_guest_wstr(lpFilterName, fname);
     if (hr != HR_OK) return hr;
 
-    flt_state &s = state();
-    tt::ScopedLock l(s.lock);
-    auto fit = std::find_if(s.filters.begin(), s.filters.end(), [&](const filter_record &f) { return u16_ieq(f.name, fname); });
-    if (fit == s.filters.end()) return HR_FLT_FILTER_NOT_FOUND;
-
+    std::vector<uint8_t> raw;
     std::vector<filter_instance> matched;
-    for (const auto &inst : s.instances) if (u16_ieq(inst.filter_name, fname)) matched.push_back(inst);
-    if (matched.empty()) return HR_NO_MORE_ITEMS;
-    hr = serialize_instance(matched[0], dwInformationClass, lpBuffer, dwBufferSize, lpBytesReturned);
+    flt_state &s = state();
+    {
+        tt::ScopedLock l(s.lock);
+        auto fit = std::find_if(s.filters.begin(), s.filters.end(), [&](const filter_record &f) { return u16_ieq(f.name, fname); });
+        if (fit == s.filters.end()) return HR_FLT_FILTER_NOT_FOUND;
+
+        for (const auto &inst : s.instances) if (u16_ieq(inst.filter_name, fname)) matched.push_back(inst);
+        if (matched.empty()) return HR_NO_MORE_ITEMS;
+        hr = serialize_instance_local(matched[0], dwInformationClass, raw);
+        if (hr != HR_OK) return hr;
+    }
+    hr = write_serialized(raw, lpBuffer, dwBufferSize, lpBytesReturned);
     if (hr != HR_OK) return hr;
-    auto h = std::make_unique<flt_handle>();
+    auto h = make_flt_handle();
+    if (!h) return HR_NOT_ENOUGH_MEMORY;
     h->kind = flt_handle_kind::instance_find;
     h->instances = std::move(matched);
     h->index = 1;
-    *lpFilterInstanceFind = alloc_handle_locked(s, std::move(h));
+    HANDLE out_h = INVALID_HANDLE_VALUE;
+    {
+        tt::ScopedLock l(s.lock);
+        out_h = alloc_handle_locked(s, std::move(h));
+    }
+    if (!tt_poke_copy(lpFilterInstanceFind, &out_h, sizeof out_h)) {
+        close_handle(out_h, flt_handle_kind::instance_find);
+        return HR_NOACCESS;
+    }
     return HR_OK;
 }
 
@@ -1069,14 +1153,18 @@ static WINAPI HRESULT tt_FilterInstanceFindNext(HANDLE hFilterInstanceFind, DWOR
     if (hr != HR_OK) return hr;
     if (dwInformationClass > 3) return HR_INVALID_PARAMETER;
 
+    std::vector<uint8_t> raw;
     flt_state &s = state();
-    tt::ScopedLock l(s.lock);
-    flt_handle *fh = lookup_handle_locked(s, hFilterInstanceFind, flt_handle_kind::instance_find);
-    if (!fh) return HR_INVALID_HANDLE;
-    if (fh->index >= fh->instances.size()) return HR_NO_MORE_ITEMS;
-    hr = serialize_instance(fh->instances[fh->index], dwInformationClass, lpBuffer, dwBufferSize, lpBytesReturned);
-    if (hr == HR_OK) fh->index++;
-    return hr;
+    {
+        tt::ScopedLock l(s.lock);
+        flt_handle *fh = lookup_handle_locked(s, hFilterInstanceFind, flt_handle_kind::instance_find);
+        if (!fh) return HR_INVALID_HANDLE;
+        if (fh->index >= fh->instances.size()) return HR_NO_MORE_ITEMS;
+        hr = serialize_instance_local(fh->instances[fh->index], dwInformationClass, raw);
+        if (hr != HR_OK) return hr;
+        if (dwBufferSize >= raw.size()) fh->index++;
+    }
+    return write_serialized(raw, lpBuffer, dwBufferSize, lpBytesReturned);
 }
 
 static WINAPI HRESULT tt_FilterInstanceFindClose(HANDLE hFilterInstanceFind)
@@ -1106,18 +1194,32 @@ static WINAPI HRESULT tt_FilterVolumeInstanceFindFirst(LPCWSTR lpVolumeName, DWO
     if (!resolve_volume_path(vname, drive, tail) || !tail.empty()) return HR_FLT_VOLUME_NOT_FOUND;
     std::u16string canon_vol = to_u16(tt_fp::nt_volume(drive));
 
-    flt_state &s = state();
-    tt::ScopedLock l(s.lock);
+    std::vector<uint8_t> raw;
     std::vector<filter_instance> matched;
-    for (const auto &inst : s.instances) if (u16_ieq(inst.volume_name, canon_vol)) matched.push_back(inst);
-    if (matched.empty()) return HR_NO_MORE_ITEMS;
-    hr = serialize_instance(matched[0], dwInformationClass, lpBuffer, dwBufferSize, lpBytesReturned);
+    flt_state &s = state();
+    {
+        tt::ScopedLock l(s.lock);
+        for (const auto &inst : s.instances) if (u16_ieq(inst.volume_name, canon_vol)) matched.push_back(inst);
+        if (matched.empty()) return HR_NO_MORE_ITEMS;
+        hr = serialize_instance_local(matched[0], dwInformationClass, raw);
+        if (hr != HR_OK) return hr;
+    }
+    hr = write_serialized(raw, lpBuffer, dwBufferSize, lpBytesReturned);
     if (hr != HR_OK) return hr;
-    auto h = std::make_unique<flt_handle>();
+    auto h = make_flt_handle();
+    if (!h) return HR_NOT_ENOUGH_MEMORY;
     h->kind = flt_handle_kind::vol_instance_find;
     h->instances = std::move(matched);
     h->index = 1;
-    *lpVolumeInstanceFind = alloc_handle_locked(s, std::move(h));
+    HANDLE out_h = INVALID_HANDLE_VALUE;
+    {
+        tt::ScopedLock l(s.lock);
+        out_h = alloc_handle_locked(s, std::move(h));
+    }
+    if (!tt_poke_copy(lpVolumeInstanceFind, &out_h, sizeof out_h)) {
+        close_handle(out_h, flt_handle_kind::vol_instance_find);
+        return HR_NOACCESS;
+    }
     return HR_OK;
 }
 
@@ -1131,14 +1233,18 @@ static WINAPI HRESULT tt_FilterVolumeInstanceFindNext(HANDLE hVolumeInstanceFind
     if (hr != HR_OK) return hr;
     if (dwInformationClass > 3) return HR_INVALID_PARAMETER;
 
+    std::vector<uint8_t> raw;
     flt_state &s = state();
-    tt::ScopedLock l(s.lock);
-    flt_handle *fh = lookup_handle_locked(s, hVolumeInstanceFind, flt_handle_kind::vol_instance_find);
-    if (!fh) return HR_INVALID_HANDLE;
-    if (fh->index >= fh->instances.size()) return HR_NO_MORE_ITEMS;
-    hr = serialize_instance(fh->instances[fh->index], dwInformationClass, lpBuffer, dwBufferSize, lpBytesReturned);
-    if (hr == HR_OK) fh->index++;
-    return hr;
+    {
+        tt::ScopedLock l(s.lock);
+        flt_handle *fh = lookup_handle_locked(s, hVolumeInstanceFind, flt_handle_kind::vol_instance_find);
+        if (!fh) return HR_INVALID_HANDLE;
+        if (fh->index >= fh->instances.size()) return HR_NO_MORE_ITEMS;
+        hr = serialize_instance_local(fh->instances[fh->index], dwInformationClass, raw);
+        if (hr != HR_OK) return hr;
+        if (dwBufferSize >= raw.size()) fh->index++;
+    }
+    return write_serialized(raw, lpBuffer, dwBufferSize, lpBytesReturned);
 }
 
 static WINAPI HRESULT tt_FilterVolumeInstanceFindClose(HANDLE hVolumeInstanceFind)

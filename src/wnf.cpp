@@ -226,6 +226,12 @@ DWORD WINAPI watcher(void *)
 {
     tt::UnwindUndo replaced(nullptr, watcher_ended, true);
     page *pg = map_page();
+    if (!pg) {
+        replaced.end();
+        tt::ScopedLock l(sub_lock);
+        watcher_started = false;
+        return 0;
+    }
     on_watcher = true;
     for (;;) {
         uint32_t seq = __atomic_load_n(&pg->seq, __ATOMIC_ACQUIRE);
@@ -345,7 +351,7 @@ static WINAPI NTSTATUS_ tt_NtQueryWnfStateData(const uint64_t *state, const void
     if (!tt_probe_write_range(stamp, sizeof *stamp, &pst)) return (NTSTATUS_)pst;
     if (!tt_probe_write_range(size, sizeof *size, &pst)) return (NTSTATUS_)pst;
     ULONG have = 0;
-    if (!tt_poke_copy(&have, size, sizeof have)) return ST_ACCESS_VIOLATION;
+    if (!tt_peek_copy(&have, size, sizeof have)) return ST_ACCESS_VIOLATION;
     if (buf && have && !tt_probe_write_range(buf, have, &pst)) return (NTSTATUS_)pst;
     if (!wnf_state_name_valid((uint64_t)state_val)) return ST_INVALID_PARAMETER;
     if ((uint64_t)state_val != WNF_SHEL_FOREGROUND) {
@@ -379,11 +385,15 @@ static WINAPI NTSTATUS_ tt_NtQueryWnfStateData(const uint64_t *state, const void
     return tt_poke_copy(buf, &pid, sizeof pid) ? ST_SUCCESS : ST_ACCESS_VIOLATION;
 }
 
+static WINAPI NTSTATUS_ tt_RtlUnsubscribeWnfNotificationWaitForCompletion(void *p);
+
 static WINAPI NTSTATUS_ tt_RtlSubscribeWnfStateChangeNotification(void **out, uint64_t state, ULONG stamp, void *callback, void *context,
                                                                   const void *type, ULONG group, ULONG flags)
 {
     (void)type; (void)group; (void)flags;
     if (!out || !callback) return ST_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(out, sizeof *out, &pst)) return (NTSTATUS_)pst;
     sub *s = new (std::nothrow) sub{ state, (wnf_callback)callback, context, stamp, false };
     if (!s) return ST_NO_MEMORY;
     pthread_mutex_lock(&sub_lock);
@@ -408,7 +418,10 @@ static WINAPI NTSTATUS_ tt_RtlSubscribeWnfStateChangeNotification(void **out, ui
         page *pg = map_page();
         if (pg) bump(pg);   /* the watcher looks at the new subscription (a state changed before it is delivered now) */
     }
-    *out = s;
+    if (!tt_poke_copy(out, &s, sizeof s)) {
+        tt_RtlUnsubscribeWnfNotificationWaitForCompletion(s);
+        return ST_ACCESS_VIOLATION;
+    }
     return ST_SUCCESS;
 }
 
@@ -498,10 +511,10 @@ static WINAPI NTSTATUS_ tt_NtUpdateWnfStateData(const uint64_t *state, const voi
     if (!tt_probe_read_i64((const LONGLONG *)state, &state_val, &pst)) return (NTSTATUS_)pst;
     if (len > 4096 /* WNF_MAXIMUM_DATA_SIZE */) return ST_INVALID_PARAMETER;
     uint8_t staged_buf[4096];
-    if (len && (!tt_probe_read_range(buf, len, &pst) || !tt_poke_copy(staged_buf, buf, len)))
+    if (len && (!tt_probe_read_range(buf, len, &pst) || !tt_peek_copy(staged_buf, buf, len)))
         return pst ? (NTSTATUS_)pst : ST_ACCESS_VIOLATION;
     uint8_t staged_type[16];
-    if (type && (!tt_probe_read_range(type, 16 /* WNF_TYPE_ID: a GUID */, &pst) || !tt_poke_copy(staged_type, type, 16)))
+    if (type && (!tt_probe_read_range(type, 16 /* WNF_TYPE_ID: a GUID */, &pst) || !tt_peek_copy(staged_type, type, 16)))
         return pst ? (NTSTATUS_)pst : ST_ACCESS_VIOLATION;
     if (!wnf_state_name_valid((uint64_t)state_val)) return ST_INVALID_PARAMETER;
     if ((uint64_t)state_val == WNF_SHEL_FOREGROUND || name_lifetime((uint64_t)state_val) == 0) return ST_ACCESS_DENIED;
@@ -542,11 +555,11 @@ static WINAPI NTSTATUS_ tt_NtCreateWnfStateName(uint64_t *state_out, ULONG name_
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(state_out, sizeof(uint64_t), &pst)) return (NTSTATUS_)pst;
     uint8_t staged_type[16];
-    if (type_id && (!tt_probe_read_range(type_id, 16, &pst) || !tt_poke_copy(staged_type, type_id, 16)))
+    if (type_id && (!tt_probe_read_range(type_id, 16, &pst) || !tt_peek_copy(staged_type, type_id, 16)))
         return pst ? (NTSTATUS_)pst : ST_ACCESS_VIOLATION;
     if (!security_descriptor) return ST_INVALID_PARAMETER;
     uint8_t sd_hdr[4] = {};
-    if (!tt_probe_read_range(security_descriptor, sizeof sd_hdr, &pst) || !tt_poke_copy(sd_hdr, security_descriptor, sizeof sd_hdr))
+    if (!tt_probe_read_range(security_descriptor, sizeof sd_hdr, &pst) || !tt_peek_copy(sd_hdr, security_descriptor, sizeof sd_hdr))
         return pst ? (NTSTATUS_)pst : ST_ACCESS_VIOLATION;
     if (sd_hdr[0] != 1) return ST_INVALID_SECURITY_DESCR;
     WORD sd_ctrl = 0;

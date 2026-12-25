@@ -1059,7 +1059,35 @@ struct AVL_TREE_ {
     AVL_NODE_ *Root;
 };
 inline AVL_NODE_ *avl_parent(const AVL_NODE_ *n) { return (AVL_NODE_ *)(n->ParentValue & ~(ULONG_PTR)3u); }
-inline void avl_set_parent(AVL_NODE_ *n, AVL_NODE_ *p) { n->ParentValue = (ULONG_PTR)p | (n->ParentValue & 3u); }
+inline void avl_set_parent(AVL_NODE_ *n, AVL_NODE_ *p) { n->ParentValue = ((ULONG_PTR)p & ~(ULONG_PTR)3u) | (n->ParentValue & 3u); }
+inline int avl_bal(const AVL_NODE_ *n)
+{
+    ULONG_PTR b = n->ParentValue & 3u;
+    return b == 1u ? 1 : (b == 3u ? -1 : 0);
+}
+inline void avl_set_bal(AVL_NODE_ *n, int b)
+{
+    n->ParentValue = (n->ParentValue & ~(ULONG_PTR)3u) | ((ULONG_PTR)b & 3u);
+}
+inline void avl_set_parent_bal(AVL_NODE_ *n, AVL_NODE_ *p, int b)
+{
+    n->ParentValue = ((ULONG_PTR)p & ~(ULONG_PTR)3u) | ((ULONG_PTR)b & 3u);
+}
+/* dir == 0: rotate left (pull right child up); dir == 1: rotate right (pull left child up) */
+AVL_NODE_ *avl_rotate(AVL_TREE_ *tree, AVL_NODE_ *x, int dir)
+{
+    AVL_NODE_ *y = x->Children[1 - dir];
+    AVL_NODE_ *p = avl_parent(x);
+    AVL_NODE_ *b = y->Children[dir];
+    x->Children[1 - dir] = b;
+    if (b) avl_set_parent(b, x);
+    y->Children[dir] = x;
+    avl_set_parent(x, y);
+    avl_set_parent(y, p);
+    if (!p) tree->Root = y;
+    else p->Children[p->Children[1] == x ? 1 : 0] = y;
+    return y;
+}
 
 } // namespace
 
@@ -1068,11 +1096,40 @@ static WINAPI void tt_RtlAvlInsertNodeEx(AVL_TREE_ *tree, AVL_NODE_ *parent, BOO
     if (!tree || !node) return;
     node->Children[0] = nullptr;
     node->Children[1] = nullptr;
-    node->ParentValue = (ULONG_PTR)parent;
+    avl_set_parent_bal(node, parent, 0);
     if (!parent) {
         tree->Root = node;
-    } else {
-        parent->Children[right ? 1 : 0] = node;
+        return;
+    }
+    parent->Children[right ? 1 : 0] = node;
+    for (AVL_NODE_ *cur = node, *p = parent; p; cur = p, p = avl_parent(p)) {
+        int side = (p->Children[1] == cur) ? 1 : -1;
+        int pb = avl_bal(p) + side;
+        if (pb == 0) {
+            avl_set_bal(p, 0);
+            break;
+        }
+        if (pb == 1 || pb == -1) {
+            avl_set_bal(p, pb);
+            continue;
+        }
+        int h = (side > 0) ? 1 : 0;
+        AVL_NODE_ *c = p->Children[h];
+        int cb = avl_bal(c);
+        if (cb == side) {
+            avl_rotate(tree, p, 1 - h);
+            avl_set_bal(p, 0);
+            avl_set_bal(c, 0);
+        } else {
+            AVL_NODE_ *g = c->Children[1 - h];
+            int gb = avl_bal(g);
+            avl_rotate(tree, c, h);
+            avl_rotate(tree, p, 1 - h);
+            avl_set_bal(p, (gb == side) ? -side : 0);
+            avl_set_bal(c, (gb == -side) ? side : 0);
+            avl_set_bal(g, 0);
+        }
+        break;
     }
 }
 
@@ -1086,24 +1143,81 @@ static WINAPI void tt_RtlAvlRemoveNode(AVL_TREE_ *tree, AVL_NODE_ *node)
         else p->Children[1] = v;
         if (v) avl_set_parent(v, p);
     };
-    if (!node->Children[0]) {
-        transplant(node, node->Children[1]);
-    } else if (!node->Children[1]) {
-        transplant(node, node->Children[0]);
-    } else {
+    AVL_NODE_ *rebal_p = nullptr;
+    int shrunk = 0;
+    if (node->Children[0] && node->Children[1]) {
         AVL_NODE_ *y = node->Children[1];
         while (y->Children[0]) y = y->Children[0];
-        if (avl_parent(y) != node) {
-            transplant(y, y->Children[1]);
+        int node_bal = avl_bal(node);
+        if (avl_parent(y) == node) {
+            y->Children[0] = node->Children[0];
+            avl_set_parent(y->Children[0], y);
+            transplant(node, y);
+            avl_set_bal(y, node_bal);
+            rebal_p = y;
+            shrunk = 1;
+        } else {
+            AVL_NODE_ *yp = avl_parent(y);
+            AVL_NODE_ *yr = y->Children[1];
+            yp->Children[0] = yr;
+            if (yr) avl_set_parent(yr, yp);
+            y->Children[0] = node->Children[0];
+            avl_set_parent(y->Children[0], y);
             y->Children[1] = node->Children[1];
-            if (y->Children[1]) avl_set_parent(y->Children[1], y);
+            avl_set_parent(y->Children[1], y);
+            transplant(node, y);
+            avl_set_bal(y, node_bal);
+            rebal_p = yp;
+            shrunk = -1;
         }
-        transplant(node, y);
-        y->Children[0] = node->Children[0];
-        if (y->Children[0]) avl_set_parent(y->Children[0], y);
+    } else {
+        AVL_NODE_ *child = node->Children[0] ? node->Children[0] : node->Children[1];
+        rebal_p = avl_parent(node);
+        shrunk = rebal_p ? (rebal_p->Children[1] == node ? 1 : -1) : 0;
+        transplant(node, child);
     }
     node->Children[0] = node->Children[1] = nullptr;
     node->ParentValue = 0;
+
+    for (AVL_NODE_ *p = rebal_p; p; ) {
+        AVL_NODE_ *next_p = avl_parent(p);
+        int next_shrunk = next_p ? (next_p->Children[1] == p ? 1 : -1) : 0;
+        int side = -shrunk;
+        int pb = avl_bal(p) + side;
+        if (pb == 1 || pb == -1) {
+            avl_set_bal(p, pb);
+            break;
+        }
+        if (pb == 0) {
+            avl_set_bal(p, 0);
+            p = next_p;
+            shrunk = next_shrunk;
+            continue;
+        }
+        int h = (side > 0) ? 1 : 0;
+        AVL_NODE_ *c = p->Children[h];
+        int cb = avl_bal(c);
+        if (cb == 0) {
+            avl_rotate(tree, p, 1 - h);
+            avl_set_bal(p, side);
+            avl_set_bal(c, -side);
+            break;
+        } else if (cb == side) {
+            avl_rotate(tree, p, 1 - h);
+            avl_set_bal(p, 0);
+            avl_set_bal(c, 0);
+        } else {
+            AVL_NODE_ *g = c->Children[1 - h];
+            int gb = avl_bal(g);
+            avl_rotate(tree, c, h);
+            avl_rotate(tree, p, 1 - h);
+            avl_set_bal(p, (gb == side) ? -side : 0);
+            avl_set_bal(c, (gb == -side) ? side : 0);
+            avl_set_bal(g, 0);
+        }
+        p = next_p;
+        shrunk = next_shrunk;
+    }
 }
 
 /* ================================================================== CRC / DecompressEx / Mem / Udiv128 (6) */
@@ -1153,10 +1267,14 @@ static WINAPI NTSTATUS tt_RtlCopyMappedMemory(void *dst, const void *src, SIZE_T
 static WINAPI ULONG64 tt_RtlUdiv128(ULONG64 high, ULONG64 low, ULONG64 divisor, ULONG64 *rem_out)
 {
     if (divisor == 0) {
-        if (rem_out) *rem_out = 0;
+        tt_RaiseException(0xC0000094u /* STATUS_INTEGER_DIVIDE_BY_ZERO */, 0, 0, nullptr);
         return 0;
     }
-    ULONG64 q = 0, r = high % divisor;
+    if (high >= divisor) {
+        tt_RaiseException(0xC0000095u /* STATUS_INTEGER_OVERFLOW */, 0, 0, nullptr);
+        return 0;
+    }
+    ULONG64 q = 0, r = high;
     for (int i = 63; i >= 0; i--) {
         int carry = (int)(r >> 63);
         r = (r << 1) | ((low >> i) & 1ULL);
@@ -1385,9 +1503,9 @@ struct MemLookasideObj {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     SIZE_T block_size = 64;
     std::vector<void *> free_list;
-    std::vector<void *> all_blocks;
+    std::unordered_map<void *, bool> all_blocks; /* ptr -> currently free */
     ~MemLookasideObj() {
-        for (void *p : all_blocks) free(p);
+        for (auto &kv : all_blocks) free(kv.first);
         pthread_mutex_destroy(&mu);
     }
 };
@@ -1457,9 +1575,10 @@ static WINAPI NTSTATUS tt_RtlAllocateMemoryBlockLookaside(void *h, ULONG size, v
     if (sz <= o->block_size && !o->free_list.empty()) {
         p = o->free_list.back();
         o->free_list.pop_back();
+        o->all_blocks[p] = false;
     } else {
         p = calloc(1, sz);
-        if (p) o->all_blocks.push_back(p);
+        if (p) o->all_blocks.emplace(p, false);
     }
     pthread_mutex_unlock(&o->mu);
     if (!p) return ST_INSUFFICIENT_RESOURCES;
@@ -1477,6 +1596,12 @@ static WINAPI NTSTATUS tt_RtlFreeMemoryBlockLookaside(void *h, void *block)
     pthread_mutex_unlock(&g_mla_mu);
     if (!o) return ST_INVALID_PARAMETER;
     pthread_mutex_lock(&o->mu);
+    auto bit = o->all_blocks.find(block);
+    if (bit == o->all_blocks.end() || bit->second) {
+        pthread_mutex_unlock(&o->mu);
+        return ST_INVALID_PARAMETER;
+    }
+    bit->second = true;
     o->free_list.push_back(block);
     pthread_mutex_unlock(&o->mu);
     return ST_SUCCESS;
@@ -1492,7 +1617,12 @@ static WINAPI NTSTATUS tt_RtlResetMemoryBlockLookaside(void *h)
     pthread_mutex_unlock(&g_mla_mu);
     if (!o) return ST_INVALID_PARAMETER;
     pthread_mutex_lock(&o->mu);
-    o->free_list = o->all_blocks;
+    o->free_list.clear();
+    o->free_list.reserve(o->all_blocks.size());
+    for (auto &kv : o->all_blocks) {
+        kv.second = true;
+        o->free_list.push_back(kv.first);
+    }
     pthread_mutex_unlock(&o->mu);
     return ST_SUCCESS;
 }
@@ -1771,20 +1901,32 @@ static WINAPI NTSTATUS tt_RtlIoEncodeMemIoResource(IO_RES_DESC_ *desc, UCHAR typ
                                                    ULONG64 min_a, ULONG64 max_a)
 {
     if (!desc) return ST_INVALID_PARAMETER;
-    desc->Type = type;
-    desc->MinAddress = min_a;
-    desc->MaxAddress = max_a;
-    if (type == 7) {
-        desc->Flags &= ~(USHORT)0x0E00u;
-        ULONG shift = 8;
-        if ((len >> 8) > 0xFFFFFFFFULL || (align >> 8) > 0xFFFFFFFFULL) shift = 16;
-        if ((len >> shift) > 0xFFFFFFFFULL || (align >> shift) > 0xFFFFFFFFULL) shift = 32;
-        desc->Flags |= (shift == 8) ? 0x0200u : (shift == 16 ? 0x0400u : 0x0800u);
+    if (type == 7 /* CmResourceTypeMemoryLarge */) {
+        USHORT flag = 0;
+        ULONG shift = 0;
+        if ((len & 0xFFULL) == 0 && (align & 0xFFULL) == 0 &&
+            (len >> 8) <= 0xFFFFFFFFULL && (align >> 8) <= 0xFFFFFFFFULL) {
+            flag = 0x0200u; shift = 8;
+        } else if ((len & 0xFFFFULL) == 0 && (align & 0xFFFFULL) == 0 &&
+                   (len >> 16) <= 0xFFFFFFFFULL && (align >> 16) <= 0xFFFFFFFFULL) {
+            flag = 0x0400u; shift = 16;
+        } else if ((len & 0xFFFFFFFFULL) == 0 && (align & 0xFFFFFFFFULL) == 0) {
+            flag = 0x0800u; shift = 32;
+        } else {
+            return ST_UNSUCCESSFUL;
+        }
+        desc->Type = type;
+        desc->Flags = (USHORT)((desc->Flags & ~(USHORT)0x0E00u) | flag);
+        desc->MinAddress = min_a;
+        desc->MaxAddress = max_a;
         desc->Length = (ULONG)(len >> shift);
         desc->Alignment = (ULONG)(align >> shift);
         return ST_SUCCESS;
     }
     if (len > 0xFFFFFFFFULL || align > 0xFFFFFFFFULL) return ST_UNSUCCESSFUL;
+    desc->Type = type;
+    desc->MinAddress = min_a;
+    desc->MaxAddress = max_a;
     desc->Length = (ULONG)len;
     desc->Alignment = (ULONG)align;
     return ST_SUCCESS;

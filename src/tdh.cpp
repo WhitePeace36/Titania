@@ -4,6 +4,7 @@
 #include "titania.h"
 #include "util/filetime.h"
 #include "util/fnv1a.h"
+#include "util/guest_copy.h"
 #include "util/guid.h"
 #include "util/str_conv.h"
 #include "com.h"
@@ -315,10 +316,10 @@ static bool filter_valid_locked(const void *p)
     return false;
 }
 
-static ULONG write_u16_out(const std::u16string &s, ULONG *buf_size, WCHAR *buf)
+static ULONG write_u16_out(const std::u16string &s, ULONG cap, ULONG *buf_size, WCHAR *buf)
 {
     ULONG need = (ULONG)((s.size() + 1) * sizeof(WCHAR));
-    if (!buf || *buf_size < need) {
+    if (!buf || cap < need) {
         *buf_size = need;
         return ERROR_INSUFFICIENT_BUFFER;
     }
@@ -439,15 +440,20 @@ static WINAPI ULONG tt_TdhEnumerateProvidersForDecodingSource(ULONG filter, tdh_
 static WINAPI ULONG tt_TdhEnumerateProviderFieldInformation(GUID *guid, ULONG field_type,
                                                             tdh_provider_field_infoarray *buf, ULONG *buf_size)
 {
-    if (!guid || !buf_size || field_type >= 5) return ERROR_INVALID_PARAMETER;
-    if (*buf_size && !buf) return ERROR_INVALID_PARAMETER;
-    if (!tdh_find_provider(*guid, nullptr)) return ERROR_NOT_FOUND;
+    if (!guid || !tt_mem_readable(guid, sizeof(*guid)) || !buf_size || !tt_mem_writable(buf_size, sizeof(*buf_size)) || field_type >= 5)
+        return ERROR_INVALID_PARAMETER;
+    ULONG sz = 0;
+    memcpy(&sz, buf_size, sizeof sz);
+    if (sz && (!buf || !tt_mem_writable(buf, sz))) return ERROR_INVALID_PARAMETER;
+    GUID g{};
+    memcpy(&g, guid, sizeof g);
+    if (!tdh_find_provider(g, nullptr)) return ERROR_NOT_FOUND;
     if (field_type >= 3) return ERROR_NOT_SUPPORTED;   /* tasks and opcodes are not enumerated (Win11) */
 
     /* shortcut: the list is empty (no manifests of the built-in providers); their keywords, levels and channels
      * would come from the providers' WEVT_TEMPLATE resources */
     ULONG hdr = (ULONG)offsetof(tdh_provider_field_infoarray, FieldInfoArray);
-    if (!buf || *buf_size < hdr) {
+    if (!buf || sz < hdr) {
         *buf_size = hdr;
         return ERROR_INSUFFICIENT_BUFFER;
     }
@@ -461,23 +467,33 @@ static WINAPI ULONG tt_TdhQueryProviderFieldInformation(GUID *guid, ULONGLONG fi
                                                         tdh_provider_field_infoarray *buf, ULONG *buf_size)
 {
     (void)field_val;
-    if (!guid || !buf_size || field_type >= 5) return ERROR_INVALID_PARAMETER;
-    if (*buf_size && !buf) return ERROR_INVALID_PARAMETER;
+    if (!guid || !tt_mem_readable(guid, sizeof(*guid)) || !buf_size || !tt_mem_writable(buf_size, sizeof(*buf_size)) || field_type >= 5)
+        return ERROR_INVALID_PARAMETER;
+    ULONG sz = 0;
+    memcpy(&sz, buf_size, sizeof sz);
+    if (sz && (!buf || !tt_mem_writable(buf, sz))) return ERROR_INVALID_PARAMETER;
     return ERROR_NOT_FOUND;
 }
 
 static WINAPI ULONG tt_TdhGetEventInformation(const tdh_event_record *ev, ULONG ctx_cnt, const tdh_context *ctx,
                                               tdh_trace_event_info *buf, ULONG *buf_size)
 {
-    if (!ev || !buf_size || (ctx_cnt && !ctx)) return ERROR_INVALID_PARAMETER;
-    if (*buf_size && !buf) return ERROR_INVALID_PARAMETER;
+    if (!ev || !tt_mem_readable(ev, sizeof(*ev)) || !buf_size || !tt_mem_writable(buf_size, sizeof(*buf_size)))
+        return ERROR_INVALID_PARAMETER;
+    if (ctx_cnt && (!ctx || (size_t)ctx_cnt > SIZE_MAX / sizeof(*ctx) || !tt_mem_readable(ctx, (size_t)ctx_cnt * sizeof(*ctx))))
+        return ERROR_INVALID_PARAMETER;
+    ULONG sz = 0;
+    memcpy(&sz, buf_size, sizeof sz);
+    if (sz && (!buf || !tt_mem_writable(buf, sz))) return ERROR_INVALID_PARAMETER;
 
-    if (ev->EventHeader.Flags & EVENT_HEADER_FLAG_STRING_ONLY) {
+    tdh_event_record ev_snap{};
+    memcpy(&ev_snap, ev, sizeof ev_snap);
+    if (ev_snap.EventHeader.Flags & EVENT_HEADER_FLAG_STRING_ONLY) {
         static const char16_t prop_name[] = u"String";
         tt_etw_provider_info pinfo;
         std::u16string prov_name = tt_utf8_to_u16(
-            tdh_find_provider(ev->EventHeader.ProviderId, &pinfo) && !pinfo.name.empty()
-                ? pinfo.name : tt_guid_format_a(ev->EventHeader.ProviderId, true, true));
+            tdh_find_provider(ev_snap.EventHeader.ProviderId, &pinfo) && !pinfo.name.empty()
+                ? pinfo.name : tt_guid_format_a(ev_snap.EventHeader.ProviderId, true, true));
         size_t hdr_sz = offsetof(tdh_trace_event_info, EventPropertyInfoArray);
         size_t props_sz = sizeof(tdh_event_property_info);
         size_t p_off = hdr_sz + props_sz;
@@ -485,15 +501,15 @@ static WINAPI ULONG tt_TdhGetEventInformation(const tdh_event_record *ev, ULONG 
         size_t fn_off = p_off + pn_bytes;
         size_t fn_bytes = sizeof(prop_name);
         ULONG total = (ULONG)(fn_off + fn_bytes);
-        if (!buf || *buf_size < total) {
+        if (!buf || sz < total) {
             *buf_size = total;
             return ERROR_INSUFFICIENT_BUFFER;
         }
         BYTE *base = (BYTE *)buf;
         memset(base, 0, total);
         tdh_trace_event_info tei = {};
-        tei.ProviderGuid = ev->EventHeader.ProviderId;
-        tei.EventDescriptor = ev->EventHeader.EventDescriptor;
+        tei.ProviderGuid = ev_snap.EventHeader.ProviderId;
+        tei.EventDescriptor = ev_snap.EventHeader.EventDescriptor;
         tei.DecodingSource = 0;   /* DecodingSourceXMLFile */
         tei.ProviderNameOffset = (ULONG)p_off;
         tei.PropertyCount = 1;
@@ -519,8 +535,13 @@ static WINAPI ULONG tt_TdhGetEventInformation(const tdh_event_record *ev, ULONG 
 static WINAPI ULONG tt_TdhGetEventMapInformation(const tdh_event_record *ev, WCHAR *map_name,
                                                  tdh_event_map_info *buf, ULONG *buf_size)
 {
-    if (!ev || !map_name || !*map_name || !buf_size) return ERROR_INVALID_PARAMETER;
-    if (*buf_size && !buf) return ERROR_INVALID_PARAMETER;
+    if (!ev || !tt_mem_readable(ev, sizeof(*ev)) || !map_name || !buf_size || !tt_mem_writable(buf_size, sizeof(*buf_size)))
+        return ERROR_INVALID_PARAMETER;
+    size_t mlen = 0;
+    if (!tt_safe_cwcsnlen(map_name, 512, &mlen) || !mlen) return ERROR_INVALID_PARAMETER;
+    ULONG sz = 0;
+    memcpy(&sz, buf_size, sizeof sz);
+    if (sz && (!buf || !tt_mem_writable(buf, sz))) return ERROR_INVALID_PARAMETER;
     return ERROR_NOT_FOUND;
 }
 
@@ -577,8 +598,14 @@ static WINAPI ULONG tt_TdhFormatProperty(const tdh_trace_event_info *ev_info, co
                                          WCHAR *buf, USHORT *consumed)
 {
     (void)ev_info; (void)map_info;
-    if (!buf_size || !consumed || (user_data_len && !user_data)) return ERROR_INVALID_PARAMETER;
-    if (*buf_size && !buf) return ERROR_INVALID_PARAMETER;
+    if (!buf_size || !tt_mem_writable(buf_size, sizeof(*buf_size)) ||
+        !consumed || !tt_mem_writable(consumed, sizeof(*consumed)))
+        return ERROR_INVALID_PARAMETER;
+    if (user_data_len && (!user_data || !tt_mem_readable(user_data, user_data_len)))
+        return ERROR_INVALID_PARAMETER;
+    ULONG cap = 0;
+    memcpy(&cap, buf_size, sizeof cap);
+    if (cap && (!buf || !tt_mem_writable(buf, cap))) return ERROR_INVALID_PARAMETER;
 
     char tmp[128];
     std::u16string result;
@@ -837,7 +864,7 @@ static WINAPI ULONG tt_TdhFormatProperty(const tdh_trace_event_info *ev_info, co
         return ERROR_INVALID_PARAMETER;
     }
 
-    ULONG r = write_u16_out(result, buf_size, buf);
+    ULONG r = write_u16_out(result, cap, buf_size, buf);
     *consumed = (r == ERROR_SUCCESS) ? used : 0;
     return r;
 }
@@ -872,8 +899,9 @@ static WINAPI ULONG tt_TdhLoadManifest(WCHAR *manifest)
 
 static WINAPI ULONG tt_TdhUnloadManifest(WCHAR *manifest)
 {
-    if (!manifest || !*manifest) return ERROR_INVALID_PARAMETER;
-    char *w8 = tt_w2u(manifest, -1);
+    size_t mlen = 0;
+    if (!manifest || !tt_safe_wcsnlen(manifest, 32768, &mlen) || !mlen) return ERROR_INVALID_PARAMETER;
+    char *w8 = tt_w2u(manifest, (int)mlen);
     if (!w8) return ERROR_INVALID_PARAMETER;
     std::string key(w8);
     free(w8);
@@ -954,7 +982,11 @@ static WINAPI ULONG tt_TdhCreatePayloadFilter(const GUID *provider, const tdh_ev
                                               const tdh_payload_filter_predicate *preds, void **out_filter)
 {
     constexpr ULONG MAX_PAYLOAD_PREDICATES = 8;
-    if (!provider || !desc || !count || count > MAX_PAYLOAD_PREDICATES || !preds || !out_filter)
+    if (!provider || !tt_mem_readable(provider, sizeof(*provider)) ||
+        !desc || !tt_mem_readable(desc, sizeof(*desc)) ||
+        !count || count > MAX_PAYLOAD_PREDICATES ||
+        !preds || !tt_mem_readable(preds, (size_t)count * sizeof(*preds)) ||
+        !out_filter || !tt_mem_writable(out_filter, sizeof(*out_filter)))
         return ERROR_INVALID_PARAMETER;
     *out_filter = nullptr;
     std::vector<SavedPredicate> saved;
@@ -962,9 +994,12 @@ static WINAPI ULONG tt_TdhCreatePayloadFilter(const GUID *provider, const tdh_ev
     for (ULONG i = 0; i < count; i++) {
         tdh_payload_filter_predicate pred;
         memcpy(&pred, &preds[i], sizeof pred);
-        if (!pred.FieldName || !*pred.FieldName || !pred.Value) return ERROR_INVALID_PARAMETER;
-        char *fn = tt_w2u(pred.FieldName, -1);
-        char *vl = tt_w2u(pred.Value, -1);
+        size_t fn_len = 0, vl_len = 0;
+        if (!pred.FieldName || !tt_safe_wcsnlen(pred.FieldName, 32768, &fn_len) || !fn_len ||
+            !pred.Value || !tt_safe_wcsnlen(pred.Value, 32768, &vl_len))
+            return ERROR_INVALID_PARAMETER;
+        char *fn = tt_w2u(pred.FieldName, (int)fn_len);
+        char *vl = tt_w2u(pred.Value, (int)vl_len);
         SavedPredicate sp = { fn ? fn : "", pred.CompareOp, vl ? vl : "" };
         free(fn);
         free(vl);
@@ -1050,7 +1085,7 @@ static WINAPI ULONG tt_TdhAggregatePayloadFilters(ULONG count, void **filters, B
 
 static WINAPI ULONG tt_TdhCleanupPayloadEventFilterDescriptor(tdh_event_filter_descriptor *desc)
 {
-    if (!desc) return ERROR_INVALID_PARAMETER;
+    if (!desc || !tt_mem_writable(desc, sizeof(*desc))) return ERROR_INVALID_PARAMETER;
     void *ptr = (void *)(uintptr_t)desc->Ptr;
     if (ptr) {
         tt::ScopedLock lock(tdh_lock);
@@ -1122,15 +1157,17 @@ static WINAPI ULONG tt_TdhGetDecodingParameter(HANDLE handle, tdh_context_param 
 {
     if (!handle || !ctx_param || !tt_mem_writable(ctx_param, sizeof(*ctx_param))) return ERROR_INVALID_PARAMETER;
     tdh_context_param p{};
-    memcpy(&p, ctx_param, sizeof(p));
-    tt::ScopedLock lock(tdh_lock);
-    if (!decoding_valid_locked(handle)) return ERROR_INVALID_HANDLE;
-    auto *ctx = (TdhDecodingCtx *)handle;
-    auto it = ctx->params.find(p.ParameterType);
-    if (it == ctx->params.end()) return ERROR_NOT_FOUND;
-    p.ParameterValue = it->second.first;
-    p.ParameterSize = it->second.second;
-    memcpy(ctx_param, &p, sizeof(p));
+    if (!tt_peek_copy(&p, ctx_param, sizeof(p))) return ERROR_NOACCESS;
+    {
+        tt::ScopedLock lock(tdh_lock);
+        if (!decoding_valid_locked(handle)) return ERROR_INVALID_HANDLE;
+        auto *ctx = (TdhDecodingCtx *)handle;
+        auto it = ctx->params.find(p.ParameterType);
+        if (it == ctx->params.end()) return ERROR_NOT_FOUND;
+        p.ParameterValue = it->second.first;
+        p.ParameterSize = it->second.second;
+    }
+    if (!tt_poke_copy(ctx_param, &p, sizeof(p))) return ERROR_NOACCESS;
     return ERROR_SUCCESS;
 }
 

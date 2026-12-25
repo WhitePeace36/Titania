@@ -23,6 +23,7 @@
 #include "util/handle_rights.h"
 #include "util/fd_io.h"
 #include "util/flock_ns.h"
+#include "util/host_clock.h"
 #include "util/reg_internal.h"
 #include "util/reg_list.h"
 #include <errno.h>
@@ -207,7 +208,7 @@ struct LogFile {
                     if (auto gcn = lookup<gcn_t>("kernel32", "GetComputerNameW")) gcn(comp, &cn);
                     uint8_t zeros[24] = {};
                     std::vector<std::u16string> empty_strs;
-                    DWORD now = (DWORD)time(NULL);
+                    DWORD now = (DWORD)(uint64_t)tt_host_clock(CLOCK_REALTIME).sec;
                     int nseed = (log == "System") ? 10 : 1;
                     for (int k = 0; k < nseed; k++) {
                         EVREC r = {};
@@ -302,7 +303,7 @@ struct LogFile {
             return ERROR_EVENTLOG_FILE_CORRUPT_;
         DWORD need = (DWORD)rec.size();
         if ((uint64_t)need + sizeof(ELFHDR) + sizeof(ELFEOF) > max) return ERROR_LOG_FILE_FULL_;
-        uint32_t now = (uint32_t)time(NULL);
+        uint32_t now = (uint32_t)(uint64_t)tt_host_clock(CLOCK_REALTIME).sec;
         while ((uint64_t)(n.EndOffset - n.StartOffset) + need + sizeof(ELFHDR) + sizeof(ELFEOF) > max) {
             std::vector<uint8_t> old;
             if (n.OldestRecordNumber == n.CurrentRecordNumber) break;
@@ -425,10 +426,22 @@ struct Use {
 };
 HANDLE open_handle(const char16_t *server, const char16_t *name)
 {
-    if (!name || !name[0]) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    if (!local_server(server)) { tt_set_last_error(RPC_S_SERVER_UNAVAILABLE_); return NULL; }
-    EvHandle *e = new EvHandle();
-    e->source = name;
+    size_t nlen = 0;
+    if (!name || !tt_safe_cwcsnlen((const WCHAR *)name, 1u << 20, &nlen) || nlen == 0) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
+    if (server) {
+        size_t slen = 0;
+        if (!tt_safe_cwcsnlen((const WCHAR *)server, 260, &slen)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return NULL;
+        }
+        if (!local_server(server)) { tt_set_last_error(RPC_S_SERVER_UNAVAILABLE_); return NULL; }
+    }
+    EvHandle *e = new (std::nothrow) EvHandle();
+    if (!e) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    e->source.assign(name, nlen);
     e->log = log_of(e->source);
     log_limits(e->log, &e->max, &e->retention);
     int fd = ::open(path_of(e->log).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);   /* (the store must be writable) */
@@ -498,7 +511,7 @@ BOOL report(HANDLE h, WORD type, WORD cat, DWORD id, const void *sid, const std:
     WCHAR comp[64] = { 0 }; DWORD cn = 64;
     if (auto gcn = lookup<gcn_t>("kernel32", "GetComputerNameW")) gcn(comp, &cn);
     EVREC r = {};
-    r.TimeGenerated = r.TimeWritten = (DWORD)time(NULL);
+    r.TimeGenerated = r.TimeWritten = (DWORD)(uint64_t)tt_host_clock(CLOCK_REALTIME).sec;
     r.EventID = id; r.EventType = type; r.EventCategory = cat;
     std::vector<uint8_t> rec = build(false, r, e->source.c_str(), (const char16_t *)comp, (const uint8_t *)sid, sidlen, strs, (const uint8_t *)data, dlen);
     if (rec.size() > MAX_RECORD) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -616,18 +629,27 @@ BOOL read_log(HANDLE h, DWORD flags, DWORD offset, void *buf, DWORD size, DWORD 
 }
 }
 
+static HANDLE open_handle_a(const char *server, const char *name)
+{
+    size_t nlen = 0;
+    if (!name || !tt_safe_cstrnlen(name, 1u << 20, &nlen) || nlen == 0) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
+    if (server) {
+        size_t slen = 0;
+        if (!tt_safe_cstrnlen(server, 260, &slen)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return NULL;
+        }
+    }
+    tt::A16 s(server), n(name);
+    return open_handle(server ? (const char16_t *)s.c_str() : nullptr, (const char16_t *)n.c_str());
+}
 static WINAPI HANDLE tt_RegisterEventSourceW(const WCHAR *server, const WCHAR *source) { return open_handle((const char16_t *)server, (const char16_t *)source); }
-static WINAPI HANDLE tt_RegisterEventSourceA(const char *server, const char *source)
-{
-    tt::A16 s(server), n(source);
-    return open_handle(server ? (const char16_t *)s.c_str() : nullptr, source ? (const char16_t *)n.c_str() : nullptr);
-}
+static WINAPI HANDLE tt_RegisterEventSourceA(const char *server, const char *source) { return open_handle_a(server, source); }
 static WINAPI HANDLE tt_OpenEventLogW(const WCHAR *server, const WCHAR *log) { return open_handle((const char16_t *)server, (const char16_t *)log); }
-static WINAPI HANDLE tt_OpenEventLogA(const char *server, const char *log)
-{
-    tt::A16 s(server), n(log);
-    return open_handle(server ? (const char16_t *)s.c_str() : nullptr, log ? (const char16_t *)n.c_str() : nullptr);
-}
+static WINAPI HANDLE tt_OpenEventLogA(const char *server, const char *log) { return open_handle_a(server, log); }
 static WINAPI BOOL tt_DeregisterEventSource(HANDLE h) { return close_handle(h); }
 static WINAPI BOOL tt_CloseEventLog(HANDLE h) { return close_handle(h); }
 static WINAPI BOOL tt_ReportEventW(HANDLE h, WORD type, WORD cat, DWORD id, void *sid, WORD n, DWORD dlen, const WCHAR **strs, void *data)
@@ -725,9 +747,18 @@ static BOOL clear_log(HANDLE h, const char16_t *backup)
     Use u(h);
     EvHandle *e = u.e;
     if (!e || e->is_backup) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    std::u16string bcopy;
+    if (backup) {
+        size_t blen = 0;
+        if (!tt_safe_cwcsnlen((const WCHAR *)backup, 32768, &blen)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        bcopy.assign(backup, blen);
+    }
     LogFile f;
     if (!f.open(e->log, true, true)) { tt_set_last_error(f.err); return FALSE; }
-    if (backup && !write_backup_file(f, backup)) return FALSE;
+    if (backup && !write_backup_file(f, bcopy.c_str())) return FALSE;
     ELFHDR n = f.h;
     n.StartOffset = n.EndOffset = 48;
     n.OldestRecordNumber = n.CurrentRecordNumber;   /* numbers go on, as on Vista and later */
@@ -735,7 +766,18 @@ static BOOL clear_log(HANDLE h, const char16_t *backup)
     return TRUE;
 }
 static WINAPI BOOL tt_ClearEventLogW(HANDLE h, const WCHAR *backup) { return clear_log(h, (const char16_t *)backup); }
-static WINAPI BOOL tt_ClearEventLogA(HANDLE h, const char *backup) { tt::A16 b(backup); return clear_log(h, backup ? (const char16_t *)b.c_str() : nullptr); }
+static WINAPI BOOL tt_ClearEventLogA(HANDLE h, const char *backup)
+{
+    if (!backup) return clear_log(h, nullptr);
+    size_t slen = 0;
+    if (!tt_safe_cstrnlen(backup, 32768, &slen)) {
+        Use u(h);
+        tt_set_last_error((u.e && !u.e->is_backup) ? ERROR_INVALID_PARAMETER : ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    tt::A16 b(backup);
+    return clear_log(h, (const char16_t *)b.c_str());
+}
 
 static BOOL backup_log(HANDLE h, const char16_t *backup)
 {
@@ -788,7 +830,8 @@ static HANDLE open_backup_handle(const char16_t *server, const char16_t *file)
     free(upath);
     LogFile f;
     if (!f.open_backup(path)) { tt_set_last_error(f.err); return NULL; }
-    EvHandle *e = new EvHandle();
+    EvHandle *e = new (std::nothrow) EvHandle();
+    if (!e) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     e->is_backup = true;
     e->backup_path = std::move(path);
     e->source = file;

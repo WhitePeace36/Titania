@@ -13676,3 +13676,17 @@ src/ntdll_trace_ext.cpp              ^test_h13_w11a1_abi_sec_1440\b
 src/kernel32_win10_txf.cpp           ^test_h13_w11a1_abi_sec_1440\b
 src/formatmsg.cpp                    ^test_h13_w11a1_abi_sec_1440\b
 tests/test_h13_w11a1_abi_sec_1440.c  ^test_h13_w11a1_abi_sec_1440\b
+# test_h13_w11a3_misc_nt_1440: Hunt-13 Wave 11A-3 (H13T-12, 13, 14, 17, 18, 21, 23, 24, 25)
+src/cxa_guard.cpp                    ^test_h13_w11a3_misc_nt_1440\b
+src/wnf.cpp                          ^test_h13_w11a3_misc_nt_1440\b
+src/ntdll_memstream.cpp              ^test_h13_w11a3_misc_nt_1440\b
+src/ntdll_propset.cpp                ^test_h13_w11a3_misc_nt_1440\b
+src/ntdll_rtl_range.cpp              ^test_h13_w11a3_misc_nt_1440\b
+src/winusb.cpp                       ^test_h13_w11a3_misc_nt_1440\b
+src/fltlib.cpp                       ^test_h13_w11a3_misc_nt_1440\b
+src/tdh.cpp                          ^test_h13_w11a3_misc_nt_1440\b
+src/eventlog.cpp                     ^test_h13_w11a3_misc_nt_1440\b
+src/normaliz.cpp                     ^test_h13_w11a3_misc_nt_1440\b
+src/profile.cpp                      ^test_h13_w11a3_misc_nt_1440\b
+src/rtl.cpp                          ^test_h13_w11a3_misc_nt_1440\b
+tests/test_h13_w11a3_misc_nt_1440.c  ^test_h13_w11a3_misc_nt_1440\b

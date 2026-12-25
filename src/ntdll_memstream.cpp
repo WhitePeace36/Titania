@@ -13,6 +13,7 @@
 #include "titania.h"
 #include "nt_internal.h"
 #include "com.h"
+#include "util/unwind_undo.h"
 #include <pthread.h>
 #include <stdint.h>
 #include <string.h>
@@ -543,6 +544,7 @@ static WINAPI HRESULT tt_RtlCopyOutOfProcessMemoryStreamTo(RtlIStream_ *This, Rt
     struct copy_scratch_ { BYTE buf[4096]; ULONG written; };
     auto *sc = static_cast<copy_scratch_ *>(tt_heap_alloc(sizeof(copy_scratch_), false));
     if (!sc) return E_OUTOFMEMORY;
+    tt::UnwindUndo free_sc(sc, [](void *p) { tt_heap_free(p); });
     while (remaining > 0) {
         ULONG want = (remaining > sizeof(sc->buf)) ? (ULONG)sizeof(sc->buf) : (ULONG)remaining;
         ULONG got = 0;
@@ -568,6 +570,7 @@ static WINAPI HRESULT tt_RtlCopyOutOfProcessMemoryStreamTo(RtlIStream_ *This, Rt
         }
         if (got == 0) break;
     }
+    free_sc.end();
     tt_heap_free(sc);
 
     if (BytesRead) memcpy(BytesRead, &total_read, sizeof(total_read));

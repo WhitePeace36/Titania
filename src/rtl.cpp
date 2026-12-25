@@ -11,6 +11,7 @@
 #include "util/guid.h"
 #include "util/handle_rights.h"
 #include "util/filetime.h"
+#include "util/host_clock.h"
 #include "util/pe_view.h"
 #include "util/time64.h"
 #include "module_lookup.h"
@@ -1303,7 +1304,7 @@ static WINAPI BOOL tt_DosDateTimeToFileTime(WORD date, WORD time_, FILETIME *ft)
 static WINAPI BOOL tt_LocalFileTimeToFileTime(const FILETIME *in, FILETIME *out)
 {
     if (!in || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    set_ft(out, ft64(in) - (uint64_t)((int64_t)tt_local_offset(time(nullptr)) * (int64_t)TICKS_PER_SEC));
+    set_ft(out, ft64(in) - (uint64_t)((int64_t)tt_local_offset(tt_host_clock(CLOCK_REALTIME).sec) * (int64_t)TICKS_PER_SEC));
     return TRUE;
 }
 

@@ -11,6 +11,7 @@
 #include <unicode/uidna.h>
 #include <unicode/unorm2.h>
 #include <algorithm>
+#include <limits.h>
 #include <string>
 #include <vector>
 
@@ -42,7 +43,11 @@ static int str_len(const WCHAR *s, int n) { return n < 0 ? (int)tt_wcslen(s) : n
 static int estimate(int form, int n)
 {
     int64_t e = (int64_t)n * (form == 1 || form == 2 ? 3 : 18);
-    if (e > 64) e = n + n / 8 > 64 ? n + n / 8 : 64;
+    if (e > 64) {
+        int64_t g = (int64_t)n + (int64_t)n / 8;
+        e = g > 64 ? g : 64;
+    }
+    if (e > INT_MAX) e = INT_MAX;
     return (int)e;
 }
 static bool valid_form(int form) { return form == 1 || form == 2 || form == 5 || form == 6 || form == 13; }
@@ -78,7 +83,8 @@ static int normalize(int form, const WCHAR *src, int n, WCHAR *dst, int dstlen, 
             /* Windows estimates overflow on remaining units (excluding implicit NUL when srclen < 0). */
             int rem = n - lo;
             int rem_kc = (incl_nul && rem > 1) ? rem - 1 : rem;
-            int est = (form == 1 || form == 2) ? (lo + 1 + rem * mult) : (lo + rem_kc * mult);
+            int64_t est64 = (form == 1 || form == 2) ? ((int64_t)lo + 1 + (int64_t)rem * mult) : ((int64_t)lo + (int64_t)rem_kc * mult);
+            int est = est64 > INT_MAX ? INT_MAX : (int)est64;
             return est > pfx_out ? est : pfx_out;
         }
         *err = ERROR_NO_UNICODE_TRANSLATION_;
@@ -115,7 +121,8 @@ static int normalize(int form, const WCHAR *src, int n, WCHAR *dst, int dstlen, 
             if ((U_SUCCESS(e2) || e2 == U_BUFFER_OVERFLOW_ERROR) && m <= dstlen) lo = mid;
             else hi = mid;
         }
-        int est = dstlen + estimate(form, n - lo);
+        int64_t est64 = (int64_t)dstlen + (int64_t)estimate(form, n - lo);
+        int est = est64 > INT_MAX ? INT_MAX : (int)est64;
         return est > out ? est : out;
     }
     return out;
@@ -139,16 +146,34 @@ static WINAPI int tt_NormalizeString(int form, const WCHAR *src, int srclen, WCH
 /* ntdll's forms: NTSTATUS, *dstlen in and out */
 static WINAPI NTSTATUS tt_RtlNormalizeString(ULONG form, const WCHAR *src, int srclen, WCHAR *dst, int *dstlen)
 {
-    if (!form || !src || !dstlen || srclen < -1 || *dstlen < 0) return (NTSTATUS)0xC000000D;
+    NTSTATUS pst = 0;
+    if (!form || !src || !dstlen || srclen < -1) return (NTSTATUS)0xC000000D;
+    int cap = 0;
+    if (!tt_probe_read_val(dstlen, &cap, &pst) || !tt_probe_write_range(dstlen, sizeof(int), &pst)) return pst;
+    if (cap < 0) return (NTSTATUS)0xC000000D;
     if (!valid_form((int)form)) return (NTSTATUS)0xC0000034;   /* STATUS_OBJECT_NAME_NOT_FOUND: no such table */
-    int n = srclen < 0 ? (int)tt_wcslen(src) + 1 : srclen;
+    int n = 0;
+    if (srclen < 0) {
+        size_t slen = 0;
+        if (!tt_safe_cwcsnlen(src, (size_t)INT_MAX, &slen)) return (NTSTATUS)0xC0000005;
+        if (slen >= (size_t)INT_MAX) return (NTSTATUS)0xC000000D;
+        n = (int)slen + 1;
+    } else {
+        n = srclen;
+        if (n > 0) {
+            if ((size_t)n > SIZE_MAX / sizeof(WCHAR)) return (NTSTATUS)0xC000000D;
+            if (!tt_probe_read_range(src, (size_t)n * sizeof(WCHAR), &pst)) return pst;
+        }
+    }
     if (!n) { *dstlen = 0; return 0; }
-    if (!dst || !*dstlen) { *dstlen = estimate((int)form, n); return 0; }
+    if (!dst || !cap) { *dstlen = estimate((int)form, n); return 0; }
+    if ((size_t)cap > SIZE_MAX / sizeof(WCHAR)) return (NTSTATUS)0xC000000D;
+    if (!tt_probe_write_range(dst, (size_t)cap * sizeof(WCHAR), &pst)) return pst;
     DWORD err;
-    int out = normalize((int)form, src, n, dst, *dstlen, &err, false);
+    int out = normalize((int)form, src, n, dst, cap, &err, false);
     if (err == ERROR_NO_UNICODE_TRANSLATION_) { *dstlen = out; return (NTSTATUS)0xC0000717; }   /* STATUS_NO_UNICODE_TRANSLATION */
     if (err) return (NTSTATUS)0xC00000BB;   /* STATUS_NOT_SUPPORTED */
-    if (out > *dstlen) { *dstlen = out; return (NTSTATUS)0xC0000023; }
+    if (out > cap) { *dstlen = out; return (NTSTATUS)0xC0000023; }
     *dstlen = out;
     return 0;
 }
@@ -174,7 +199,17 @@ static WINAPI BOOL tt_IsNormalizedString(int form, const WCHAR *src, int srclen)
 
 static WINAPI NTSTATUS tt_RtlIsNormalizedString(ULONG form, const WCHAR *src, int srclen, BOOLEAN *res)
 {
+    NTSTATUS pst = 0;
     if (!res) return (NTSTATUS)0xC000000D;
+    if (!tt_probe_write_range(res, sizeof(*res), &pst)) return pst;
+    if (!src || srclen < -1 || !valid_form((int)form)) return (NTSTATUS)0xC000000D;
+    if (srclen < 0) {
+        size_t slen = 0;
+        if (!tt_safe_cwcsnlen(src, (size_t)INT_MAX, &slen)) return (NTSTATUS)0xC0000005;
+    } else if (srclen > 0) {
+        if ((size_t)srclen > SIZE_MAX / sizeof(WCHAR)) return (NTSTATUS)0xC000000D;
+        if (!tt_probe_read_range(src, (size_t)srclen * sizeof(WCHAR), &pst)) return pst;
+    }
     DWORD old = tt_get_last_error();
     tt_set_last_error(0);
     BOOL r = tt_IsNormalizedString((int)form, src, srclen);

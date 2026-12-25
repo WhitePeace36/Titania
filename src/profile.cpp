@@ -1222,7 +1222,7 @@ static DWORD put_a(const ws &out, DWORD wret, char *buf, DWORD size, bool list, 
     for (size_t i = 0; i < out.size();) {   /* segment by NULs */
         size_t e = out.find(u'\0', i); if (e == ws::npos) e = out.size();
         char *u = tt_w2acp((const WCHAR *)out.data() + i, (int)(e - i));
-        s += u; free(u);
+        if (u) { s += u; free(u); }
         if (e < out.size()) s += '\0';
         i = e + 1;
     }
