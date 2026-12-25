@@ -261,11 +261,12 @@ typedef struct {
     LONG ref;
     T_IMFAttributes *inner;
     int throw_on_get_idx;       /* >= 0: raise SEH on GetItemByIndex(idx) */
-    int bad_pv_mode;            /* 1=VT_CLSID bad, 2=VT_LPWSTR bad, 3=VT_VECTOR|VT_UI1 bad */
+    int bad_pv_mode;            /* 1..3=unmapped ptr, 4=oversized valid blob, 5=oversized valid wstr */
     int throw_on_set_u32;
     int throw_on_copy_all;
     int throw_on_get_guid_n;    /* throw on N-th GetGUID (1-based) */
     int get_guid_calls;
+    void *oversized_ptr;
 } WrapAttr;
 
 static HRESULT WINAPI wa_qi(T_IMFAttributes *s, REFIID iid, void **out)
@@ -335,6 +336,14 @@ static HRESULT WINAPI wa_GetItemByIndex(T_IMFAttributes *s, UINT32 i, GUID *k, P
         if (w->bad_pv_mode == 1) { pv->vt = VT_CLSID; pv->puuid = (CLSID *)g_bad_page; }
         else if (w->bad_pv_mode == 2) { pv->vt = VT_LPWSTR; pv->pwszVal = (LPWSTR)g_bad_page; }
         else if (w->bad_pv_mode == 3) { pv->vt = VT_VECTOR | VT_UI1; pv->caub.cElems = 16; pv->caub.pElems = (unsigned char *)g_bad_page; }
+        else if (w->bad_pv_mode == 4) {
+            pv->vt = VT_VECTOR | VT_UI1;
+            pv->caub.cElems = 65u * 1024u * 1024u;
+            pv->caub.pElems = (unsigned char *)w->oversized_ptr;
+        } else if (w->bad_pv_mode == 5) {
+            pv->vt = VT_LPWSTR;
+            pv->pwszVal = (LPWSTR)w->oversized_ptr;
+        }
         return S_OK;
     }
     if (w->throw_on_get_idx >= 0 && (int)i == w->throw_on_get_idx)
@@ -417,11 +426,42 @@ static void test_h13p2_serialize_deadlock(void)
 
     /* 2b: Serialize unprobed PROPVARIANT pointers (VT_CLSID, VT_LPWSTR, VT_VECTOR|VT_UI1) */
     for (int mode = 1; mode <= 3; mode++) {
-        WrapAttr wb = { { &g_wa_vtbl }, 1, inner, -1, mode, 0, 0, 0, 0 };
+        WrapAttr wb = { { &g_wa_vtbl }, 1, inner, -1, mode, 0, 0, 0, 0, NULL };
         HRESULT hr = S_OK;
         caught = CATCH_EXC(hr = fn_ser(&wb.iface, 0, stm));
         CHECK(!caught && FAILED(hr), "H13P-2b bad pv mode=%d caught=%d hr=0x%08lx", mode, caught, (unsigned long)hr);
         CHECK(verify_store_not_deadlocked(inner), "H13P-2b store unlocked after mode=%d", mode);
+    }
+
+    /* 2b-R1: Oversized valid CoTaskMemAlloc blob & wstr rejected with E_INVALIDARG AND freed (no leak) */
+    IMalloc *im = NULL;
+    CHECK(CoGetMalloc(1, &im) == S_OK && im, "H13P-2b-R1 CoGetMalloc");
+    if (im) {
+        void *ov_blob = CoTaskMemAlloc(64);
+        CHECK(ov_blob != NULL && IMalloc_DidAlloc(im, ov_blob) == 1, "H13P-2b-R1 alloc ov_blob");
+        if (ov_blob) {
+            memset(ov_blob, 0x5A, 64);
+            WrapAttr wb4 = { { &g_wa_vtbl }, 1, inner, -1, 4, 0, 0, 0, 0, ov_blob };
+            HRESULT hr = S_OK;
+            caught = CATCH_EXC(hr = fn_ser(&wb4.iface, 0, stm));
+            CHECK(!caught && hr == E_INVALIDARG && IMalloc_DidAlloc(im, ov_blob) == 0,
+                  "H13P-2b-R1 oversized blob freed caught=%d hr=0x%08lx did=%d", caught, (unsigned long)hr, IMalloc_DidAlloc(im, ov_blob));
+            CHECK(verify_store_not_deadlocked(inner), "H13P-2b-R1 store unlocked after ov_blob");
+        }
+        size_t big_w = (64u * 1024u * 1024u) / sizeof(WCHAR) + 4u;
+        WCHAR *ov_str = (WCHAR *)CoTaskMemAlloc(big_w * sizeof(WCHAR));
+        CHECK(ov_str != NULL && IMalloc_DidAlloc(im, ov_str) == 1, "H13P-2b-R1 alloc ov_str");
+        if (ov_str) {
+            for (size_t i = 0; i + 1 < big_w; i++) ov_str[i] = L'A';
+            ov_str[big_w - 1] = 0;
+            WrapAttr wb5 = { { &g_wa_vtbl }, 1, inner, -1, 5, 0, 0, 0, 0, ov_str };
+            HRESULT hr = S_OK;
+            caught = CATCH_EXC(hr = fn_ser(&wb5.iface, 0, stm));
+            CHECK(!caught && hr == E_INVALIDARG && IMalloc_DidAlloc(im, ov_str) == 0,
+                  "H13P-2b-R1 oversized wstr freed caught=%d hr=0x%08lx did=%d", caught, (unsigned long)hr, IMalloc_DidAlloc(im, ov_str));
+            CHECK(verify_store_not_deadlocked(inner), "H13P-2b-R1 store unlocked after ov_str");
+        }
+        IMalloc_Release(im);
     }
 
     /* 2c: Deserialize SEH unwind -> must unlock store and release unmarshaled VT_UNKNOWN */
@@ -855,6 +895,7 @@ typedef struct {
     LONG ref;
     int ran;
     int status;
+    int do_throw;
 } MockAsyncDone;
 static HRESULT WINAPI ad_qi(T_IAsyncDone *s, REFIID i, void **o) { (void)i; *o = s; InterlockedIncrement(&((MockAsyncDone *)s)->ref); return S_OK; }
 static ULONG WINAPI ad_addref(T_IAsyncDone *s) { return (ULONG)InterlockedIncrement(&((MockAsyncDone *)s)->ref); }
@@ -865,6 +906,7 @@ static HRESULT WINAPI ad_invoke(T_IAsyncDone *s, void *info, int32_t st)
     MockAsyncDone *a = (MockAsyncDone *)s;
     a->ran++;
     a->status = st;
+    if (a->do_throw) RaiseException(TEST_EXC_CODE, 0, 0, NULL);
     return S_OK;
 }
 static const T_IAsyncDoneVtbl g_ad_vtbl = { ad_qi, ad_addref, ad_release, ad_invoke };
@@ -948,7 +990,7 @@ static void test_h13p3_and_17_coremessaging(void)
 
         T_IAsyncAction *act = NULL;
         CHECK(ctrl->lpVtbl->ShutdownQueueAsync(ctrl, &act) == S_OK && act, "ShutdownQueueAsync");
-        MockAsyncDone done_h = { { &g_ad_vtbl }, 1, 0, 0 };
+        MockAsyncDone done_h = { { &g_ad_vtbl }, 1, 0, 0, 0 };
         if (act) CHECK(act->lpVtbl->put_Completed(act, &done_h.iface) == S_OK, "put_Completed");
         pump_messages_catching(16);
         CHECK(ss_h.ran == 1, "H13P-3b ShutdownStarting ran=%d", ss_h.ran);
@@ -963,6 +1005,29 @@ static void test_h13p3_and_17_coremessaging(void)
         pump_messages_catching(8);
         CHECK(ss_h.ref == 1 && sc_h.ref == 1 && done_h.ref == 1,
               "H13P-3b refs ss=%ld sc=%ld done=%ld", (long)ss_h.ref, (long)sc_h.ref, (long)done_h.ref);
+    }
+
+    /* 3d-R1: Two pending ShutdownQueueAsync actions where act1 Completed handler throws SEH ->
+     * act2 must still transition to ASYNC_COMPLETED_ (GetResults == S_OK) and all refs clean */
+    T_IDQCtrl *ctrl2 = NULL;
+    hr = fn_create(opts, &ctrl2);
+    CHECK(hr == S_OK && ctrl2, "H13P-3d-R1 create 2nd DQ controller hr=0x%08lx", (unsigned long)hr);
+    if (ctrl2) {
+        T_IAsyncAction *act1 = NULL, *act2 = NULL;
+        CHECK(ctrl2->lpVtbl->ShutdownQueueAsync(ctrl2, &act1) == S_OK && act1, "H13P-3d-R1 ShutdownQueueAsync #1");
+        CHECK(ctrl2->lpVtbl->ShutdownQueueAsync(ctrl2, &act2) == S_OK && act2, "H13P-3d-R1 ShutdownQueueAsync #2");
+        MockAsyncDone d1 = { { &g_ad_vtbl }, 1, 0, 0, 1 /* throw */ };
+        if (act1) CHECK(act1->lpVtbl->put_Completed(act1, &d1.iface) == S_OK, "H13P-3d-R1 put_Completed act1");
+        pump_messages_catching(16);
+        CHECK(d1.ran == 1, "H13P-3d-R1 act1 Completed ran=%d", d1.ran);
+        if (act2) {
+            CHECK(act2->lpVtbl->GetResults(act2) == S_OK, "H13P-3d-R1 act2 GetResults == S_OK after act1 throw");
+            act2->lpVtbl->Release(act2);
+        }
+        if (act1) act1->lpVtbl->Release(act1);
+        ctrl2->lpVtbl->Release(ctrl2);
+        pump_messages_catching(8);
+        CHECK(d1.ref == 1, "H13P-3d-R1 d1 ref=%ld", (long)d1.ref);
     }
 
     /* H13P-17: MsgBlobCreateShared & MsgStringCreateShared */
@@ -1140,17 +1205,84 @@ static HRESULT WINAPI swcb_qi(IUnknown *s, REFIID iid, void **out)
     return E_NOINTERFACE;
 }
 
+/* Minimal custom IMFMediaSink / IMFStreamSink / IMFMediaTypeHandler for H13P-11 open_sink R1 test */
+typedef struct {
+    void **vtbl;
+    LONG ref;
+    T_IMFAttributes *mt;
+} OpenSinkMth;
+static HRESULT WINAPI osmth_qi(void *s, REFIID i, void **o) { (void)i; InterlockedIncrement(&((OpenSinkMth *)s)->ref); *o = s; return S_OK; }
+static ULONG WINAPI osmth_addref(void *s) { return (ULONG)InterlockedIncrement(&((OpenSinkMth *)s)->ref); }
+static ULONG WINAPI osmth_release(void *s) { return (ULONG)InterlockedDecrement(&((OpenSinkMth *)s)->ref); }
+static HRESULT WINAPI osmth_stub(void *s) { (void)s; return E_NOTIMPL; }
+static HRESULT WINAPI osmth_get_cur(void *s, T_IMFAttributes **out)
+{
+    OpenSinkMth *m = (OpenSinkMth *)s;
+    m->mt->lpVtbl->AddRef(m->mt);
+    *out = m->mt;
+    return S_OK;
+}
+static void *g_osmth_vtbl[10];
+
+typedef struct {
+    void **vtbl;
+    LONG ref;
+    OpenSinkMth *mth;
+} OpenSinkStream;
+static HRESULT WINAPI oss_qi(void *s, REFIID i, void **o) { (void)i; InterlockedIncrement(&((OpenSinkStream *)s)->ref); *o = s; return S_OK; }
+static ULONG WINAPI oss_addref(void *s) { return (ULONG)InterlockedIncrement(&((OpenSinkStream *)s)->ref); }
+static ULONG WINAPI oss_release(void *s) { return (ULONG)InterlockedDecrement(&((OpenSinkStream *)s)->ref); }
+static HRESULT WINAPI oss_stub(void *s) { (void)s; return E_NOTIMPL; }
+static HRESULT WINAPI oss_get_id(void *s, DWORD *id) { (void)s; *id = 0; return S_OK; }
+static HRESULT WINAPI oss_get_mth(void *s, void **out)
+{
+    OpenSinkStream *st = (OpenSinkStream *)s;
+    InterlockedIncrement(&st->mth->ref);
+    *out = st->mth;
+    return S_OK;
+}
+static void *g_oss_vtbl[14];
+
+typedef struct {
+    void **vtbl;
+    LONG ref;
+    int throw_addref;
+    OpenSinkStream *stream;
+} OpenSinkMock;
+static HRESULT WINAPI os_qi(void *s, REFIID i, void **o) { (void)i; InterlockedIncrement(&((OpenSinkMock *)s)->ref); *o = s; return S_OK; }
+static ULONG WINAPI os_addref(void *s)
+{
+    OpenSinkMock *m = (OpenSinkMock *)s;
+    if (m->throw_addref) RaiseException(TEST_EXC_CODE, 0, 0, NULL);
+    return (ULONG)InterlockedIncrement(&m->ref);
+}
+static ULONG WINAPI os_release(void *s) { return (ULONG)InterlockedDecrement(&((OpenSinkMock *)s)->ref); }
+static HRESULT WINAPI os_stub(void *s) { (void)s; return E_NOTIMPL; }
+static HRESULT WINAPI os_get_cnt(void *s, DWORD *cnt) { (void)s; *cnt = 1; return S_OK; }
+static HRESULT WINAPI os_get_idx(void *s, DWORD i, void **out)
+{
+    OpenSinkMock *m = (OpenSinkMock *)s;
+    if (i != 0) return E_INVALIDARG;
+    InterlockedIncrement(&m->stream->ref);
+    *out = m->stream;
+    return S_OK;
+}
+static void *g_os_vtbl[12];
+
+typedef HRESULT (WINAPI *pfn_MFCreateSinkWriterFromMediaSink)(void *, T_IMFAttributes *, T_IMFSinkWriter **);
+
 static void test_h13p11_mfwriter(void)
 {
     HMODULE mfrw = LoadLibraryA("mfreadwrite.dll");
     CHECK(mfrw != NULL, "load mfreadwrite.dll");
     if (!mfrw) return;
     pfn_MFCreateSinkWriterFromURL fn_url = (pfn_MFCreateSinkWriterFromURL)(void *)GetProcAddress(mfrw, "MFCreateSinkWriterFromURL");
+    pfn_MFCreateSinkWriterFromMediaSink fn_from_sink = (pfn_MFCreateSinkWriterFromMediaSink)(void *)GetProcAddress(mfrw, "MFCreateSinkWriterFromMediaSink");
     pfn_MFCreateAttributes fn_attr = (pfn_MFCreateAttributes)(void *)GetProcAddress(g_mfplat, "MFCreateAttributes");
     pfn_MFCreateSample fn_samp = (pfn_MFCreateSample)(void *)GetProcAddress(g_mfplat, "MFCreateSample");
     pfn_MFCreateMemoryBuffer fn_buf = (pfn_MFCreateMemoryBuffer)(void *)GetProcAddress(g_mfplat, "MFCreateMemoryBuffer");
-    CHECK(fn_url && fn_attr && fn_samp && fn_buf, "mfwriter exports");
-    if (!fn_url || !fn_attr || !fn_samp || !fn_buf) return;
+    CHECK(fn_url && fn_from_sink && fn_attr && fn_samp && fn_buf, "mfwriter exports");
+    if (!fn_url || !fn_from_sink || !fn_attr || !fn_samp || !fn_buf) return;
 
     /* 11a: create_writer SEH unwind on 2nd GetGUID -> Writer & callback ref released */
     T_IMFAttributes *inner = NULL;
@@ -1229,6 +1361,36 @@ static void test_h13p11_mfwriter(void)
         if (out_mt) out_mt->lpVtbl->Release(out_mt);
         sw->lpVtbl->Release(sw);
     }
+
+    /* 11c-R1: Writer::open_sink throwing sink->AddRef (no ref underflow) & throwing CopyAllItems (no ss/mth/mt leak) */
+    for (int i = 0; i < 10; i++) g_osmth_vtbl[i] = (void *)osmth_stub;
+    g_osmth_vtbl[0] = (void *)osmth_qi; g_osmth_vtbl[1] = (void *)osmth_addref; g_osmth_vtbl[2] = (void *)osmth_release;
+    g_osmth_vtbl[7] = (void *)osmth_get_cur;
+    for (int i = 0; i < 14; i++) g_oss_vtbl[i] = (void *)oss_stub;
+    g_oss_vtbl[0] = (void *)oss_qi; g_oss_vtbl[1] = (void *)oss_addref; g_oss_vtbl[2] = (void *)oss_release;
+    g_oss_vtbl[8] = (void *)oss_get_id; g_oss_vtbl[9] = (void *)oss_get_mth;
+    for (int i = 0; i < 12; i++) g_os_vtbl[i] = (void *)os_stub;
+    g_os_vtbl[0] = (void *)os_qi; g_os_vtbl[1] = (void *)os_addref; g_os_vtbl[2] = (void *)os_release;
+    g_os_vtbl[6] = (void *)os_get_cnt; g_os_vtbl[7] = (void *)os_get_idx;
+
+    T_IMFAttributes *pcm_mt = make_pcm_mt();
+    WrapAttr throw_mt = { { &g_wa_vtbl }, 1, pcm_mt, -1, 0, 0, 1 /* throw_on_copy_all */, 0, 0, NULL };
+    OpenSinkMth mth = { g_osmth_vtbl, 1, &throw_mt.iface };
+    OpenSinkStream oss = { g_oss_vtbl, 1, &mth };
+    OpenSinkMock osm = { g_os_vtbl, 1, 1 /* throw_addref */, &oss };
+
+    w = NULL;
+    caught = CATCH_EXC(fn_from_sink(&osm, NULL, &w));
+    CHECK(caught == 1 && w == NULL && osm.ref == 1,
+          "H13P-11c-R1 open_sink AddRef SEH no underflow caught=%d ref=%ld", caught, (long)osm.ref);
+
+    osm.throw_addref = 0;
+    w = NULL;
+    caught = CATCH_EXC(fn_from_sink(&osm, NULL, &w));
+    CHECK(caught == 1 && w == NULL && osm.ref == 1 && oss.ref == 1 && mth.ref == 1 && throw_mt.ref == 1,
+          "H13P-11c-R1 open_sink CopyAllItems SEH refs sink=%ld ss=%ld mth=%ld mt=%ld",
+          (long)osm.ref, (long)oss.ref, (long)mth.ref, (long)throw_mt.ref);
+    if (pcm_mt) pcm_mt->lpVtbl->Release(pcm_mt);
 }
 
 /* ================================================================== H13P-12: MFSinks */

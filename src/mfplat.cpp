@@ -1635,6 +1635,7 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
         it.key = key;
         it.vt = pv.vt;
         bool keep = true;
+        bool clear_pv = true;
         switch (pv.vt) {
         case VT_UI4:
             it.data.resize(4);
@@ -1651,7 +1652,7 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
         case VT_CLSID: {
             if (!pv.puuid) { keep = false; break; }
             GUID g = {};
-            if (!tt_peek_copy(&g, pv.puuid, 16)) { hr = E_INVALIDARG; keep = false; break; }
+            if (!tt_peek_copy(&g, pv.puuid, 16)) { hr = E_INVALIDARG; keep = false; clear_pv = false; break; }
             it.data.resize(16);
             memcpy(it.data.data(), &g, 16);
             break;
@@ -1660,7 +1661,10 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
             size_t max_w = MF_ATTR_SER_MAX_BYTES / sizeof(WCHAR);
             size_t wlen = 0;
             if (pv.pwszVal) {
-                if (!tt_safe_cwcsnlen(pv.pwszVal, max_w, &wlen) || wlen >= max_w) {
+                if (!tt_safe_wcsnlen(pv.pwszVal, max_w, &wlen)) {
+                    hr = E_INVALIDARG; keep = false; clear_pv = false; break;
+                }
+                if (wlen >= max_w) {
                     hr = E_INVALIDARG; keep = false; break;
                 }
             }
@@ -1669,7 +1673,7 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
             it.data.resize(size_t(4) + cb);
             memcpy(it.data.data(), &cb32, 4);
             if (wlen && !tt_peek_copy(it.data.data() + 4, pv.pwszVal, wlen * sizeof(WCHAR))) {
-                hr = E_INVALIDARG; keep = false; break;
+                hr = E_INVALIDARG; keep = false; clear_pv = false; break;
             }
             WCHAR nul = 0;
             memcpy(it.data.data() + 4 + wlen * sizeof(WCHAR), &nul, sizeof(WCHAR));
@@ -1677,14 +1681,20 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
         }
         case VT_VECTOR | VT_UI1: {
             uint32_t cb32 = pv.blob.cbSize;
-            if (cb32 > MF_ATTR_SER_MAX_BYTES || (cb32 > 0 && !pv.blob.pBlobData)) {
-                hr = E_INVALIDARG; keep = false; break;
+            if (cb32 > MF_ATTR_SER_MAX_BYTES) {
+                hr = E_INVALIDARG; keep = false;
+                if (pv.blob.pBlobData && tt_mem_readable(pv.blob.pBlobData, 1)) pv.blob.cbSize = 0;
+                else clear_pv = false;
+                break;
+            }
+            if (cb32 > 0 && !pv.blob.pBlobData) {
+                hr = E_INVALIDARG; keep = false; clear_pv = false; break;
             }
             size_t cb = cb32;
             it.data.resize(size_t(4) + cb);
             memcpy(it.data.data(), &cb32, 4);
             if (cb && !tt_peek_copy(it.data.data() + 4, pv.blob.pBlobData, cb)) {
-                hr = E_INVALIDARG; keep = false; break;
+                hr = E_INVALIDARG; keep = false; clear_pv = false; break;
             }
             break;
         }
@@ -1704,7 +1714,7 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
             keep = false;
             break;
         }
-        if (hr >= 0) tt_PropVariantClear(&pv);
+        if (clear_pv) tt_PropVariantClear(&pv);
         if (keep) st->items.push_back(std::move(it));
     }
     refs.undo(attr);

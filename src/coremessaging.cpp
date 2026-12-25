@@ -548,6 +548,13 @@ public:
         if (drop) drop->release();
     }
 
+    void mark_completed_status_only()
+    {
+        pthread_mutex_lock(&lock_);
+        if (!closed_) status_ = ASYNC_COMPLETED_;
+        pthread_mutex_unlock(&lock_);
+    }
+
     void mark_completed()
     {
         AsyncHandlerNode *to_invoke = nullptr;
@@ -1192,6 +1199,7 @@ public:
                     tt::CallRefs arefs;
                     arefs.hold(a);
                     if (invoke_handlers) a->mark_completed();
+                    else a->mark_completed_status_only();
                 }
             }
         };
@@ -1219,9 +1227,30 @@ public:
         }
         pthread_mutex_unlock(&lock_);
         if (!fs) {
+            pthread_mutex_lock(&g_dq_table_lock);
+            for (auto it = g_hwnd_queues.begin(); it != g_hwnd_queues.end();) {
+                if (it->second == this) it = g_hwnd_queues.erase(it);
+                else ++it;
+            }
+            for (auto it = g_tid_queues.begin(); it != g_tid_queues.end();) {
+                if (it->second == this && it->first == tid_to_remove) it = g_tid_queues.erase(it);
+                else ++it;
+            }
+            pthread_mutex_unlock(&g_dq_table_lock);
+            if (hwnd_to_destroy) {
+                if (tid_to_remove && cm_current_tid() == tid_to_remove) cm_destroy_window(hwnd_to_destroy);
+                else cm_post_message(hwnd_to_destroy, WM_DQ_DESTROY_, 0, 0);
+            }
+            std::vector<ShutdownAsyncAction *> actions;
             pthread_mutex_lock(&lock_);
             state_ = QState::ShutDown;
+            actions.swap(shutdown_actions_);
             pthread_mutex_unlock(&lock_);
+            for (auto *a : actions) {
+                if (!a) continue;
+                a->mark_completed_status_only();
+                a->Release();
+            }
             if (is_dedicated) cm_post_quit(0);
             consume_shutdown_msg_ref();
             consume_defer_finish_msg_ref();

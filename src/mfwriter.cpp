@@ -741,19 +741,23 @@ public:
     HRESULT open_sink(IMFMediaSink_ *sink)
     {
         if (!tt_probe_com_iface(sink, 10, true)) return E_INVALIDARG;
-        sink_ = sink;
         { tt::AppCall app; sink->AddRef(); }
+        sink_ = sink;
         DWORD n = 0;
         { tt::AppCall app; sink->GetStreamSinkCount(&n); }   /* the streams the sink has are the writer's first ones, also if it takes more */
         for (DWORD i = 0; i < n; i++) {
+            tt::CallRefs srefs;
             IMFStreamSink_ *ss = nullptr;
             HRESULT ghr;
             { tt::AppCall app; ghr = sink->GetStreamSinkByIndex(i, &ss); }
             if (ghr < 0 || !ss) continue;
             if (!tt_probe_com_iface(ss, 13, true)) { tt::com_release_safe(ss); continue; }
+            srefs.hold(ss, [](void *p) { tt::com_release_safe(static_cast<IMFStreamSink_ *>(p)); });
             Stream *s = new (std::nothrow) Stream;
-            if (!s) { tt::com_release_safe(ss); return E_OUTOFMEMORY; }
+            if (!s) return E_OUTOFMEMORY;
             s->sink = ss;
+            srefs.give(ss);
+            streams_.push_back(s);
             DWORD id = 0;
             HRESULT ihr;
             { tt::AppCall app; ihr = ss->GetIdentifier(&id); }
@@ -763,26 +767,39 @@ public:
             { tt::AppCall app; hhr = ss->GetMediaTypeHandler(&h); }
             IMFMediaType_ *raw_target = nullptr;
             if (hhr >= 0 && h) {   /* the current type, else the first it takes */
+                srefs.hold(h, [](void *p) { tt::com_release_safe(static_cast<IMFMediaTypeHandler_ *>(p)); });
                 if (tt_probe_com_iface(h, 8, true)) {
-                    tt::AppCall app;
-                    if (h->GetCurrentMediaType(&raw_target) < 0 && h->GetMediaTypeByIndex(0, &raw_target) >= 0 && raw_target)
-                        h->SetCurrentMediaType(raw_target);
+                    HRESULT mhr;
+                    { tt::AppCall app; mhr = h->GetCurrentMediaType(&raw_target); }
+                    if (mhr < 0) {
+                        raw_target = nullptr;
+                        { tt::AppCall app; mhr = h->GetMediaTypeByIndex(0, &raw_target); }
+                        if (mhr >= 0 && raw_target) {
+                            srefs.hold(raw_target, [](void *p) { tt::com_release_safe(static_cast<IMFMediaType_ *>(p)); });
+                            { tt::AppCall app; h->SetCurrentMediaType(raw_target); }
+                        } else {
+                            raw_target = nullptr;
+                        }
+                    } else if (raw_target) {
+                        srefs.hold(raw_target, [](void *p) { tt::com_release_safe(static_cast<IMFMediaType_ *>(p)); });
+                    }
                 }
-                tt::com_release_safe(h);
+                srefs.undo(h);
             }
             if (raw_target) {
                 if (tt_probe_com_iface(raw_target, 33, true)) {
                     IMFMediaType_ *cloned = nullptr;
                     if (tt_mf_create_media_type(&cloned) >= 0 && cloned) {
+                        srefs.hold(cloned);
                         { tt::AppCall app; raw_target->CopyAllItems(cloned); }
+                        srefs.give(cloned);
                         s->target = cloned;
                     }
                 }
-                tt::com_release_safe(raw_target);
+                srefs.undo(raw_target);
             }
             GUID major;
             s->video = s->target && s->target->GetGUID(MF_MT_MAJOR_TYPE, &major) >= 0 && tt_guid_eq(major, MFMediaType_Video);
-            streams_.push_back(s);
         }
         return S_OK;
     }
