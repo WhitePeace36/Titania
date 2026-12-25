@@ -13021,3 +13021,6 @@ src/wic_codecs.cpp                   ^test_h10_w3g_wic_scr_1440\b
 src/wic.cpp                          ^test_h10_w3g_wic_scr_1440\b
 src/p2_web_script_classes.cpp        ^test_h10_w3g_wic_scr_1440\b
 tests/test_h10_w3g_wic_scr_1440.c    ^test_h10_w3g_wic_scr_1440\b
+src/ntdll_sec_ext.cpp                ^test_p4_siblings_1440\b
+src/frame_trace.cpp                  ^test_p4_siblings_1440\b
+tests/test_p4_siblings_1440.c        ^test_p4_siblings_1440\b

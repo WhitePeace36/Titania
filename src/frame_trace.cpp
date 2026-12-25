@@ -12,6 +12,7 @@
 #include "seh_diag.h"
 #include "util/call_site.h"
 #include "util/fd_io.h"
+#include "util/keep_errno.h"
 #include "util/own_symbols.h"
 #include "util/str_conv.h"
 #include "util/win_id.h"
@@ -1011,7 +1012,7 @@ bool wait_of(uint32_t id, uint64_t from, uint64_t to, waited *out)
     }
     return has;
 }
-bool gone(uint32_t id) { return syscall(SYS_tgkill, getpid(), id, 0) == -1 && errno == ESRCH; }
+bool gone(uint32_t id) { tt::KeepErrno ke; return syscall(SYS_tgkill, getpid(), id, 0) == -1 && errno == ESRCH; }
 /* `5 "Render thread"`: the name the program gave it (asked for as a program would), or Linux's */
 int put_name(char *out, size_t size, uint32_t id)
 {

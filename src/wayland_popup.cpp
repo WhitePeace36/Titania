@@ -280,7 +280,7 @@ static void popup_unmap(struct tt_wl_window *ww)
     if (ww->popup) { xdg_popup_destroy(ww->popup); ww->popup = NULL; }
     if (ww->xdg) { xdg_surface_destroy(ww->xdg); ww->xdg = NULL; }
     ww->geom_w = ww->geom_h = 0;
-    if (had_role && ww->surface) { wl_surface_attach(ww->surface, NULL, 0, 0); ww->attached_buf = NULL; wl_surface_commit(ww->surface); }
+    if (had_role && ww->surface) { wl_surface_attach(ww->surface, NULL, 0, 0); __atomic_store_n(&ww->attached_buf, (struct wl_buffer *)NULL, __ATOMIC_RELEASE); wl_surface_commit(ww->surface); }
     if (had_role || lost_ptr) update_constraint();
 }
 void tt_wl_popup_update(struct tt_wl_window *ww)
@@ -361,7 +361,7 @@ static int replace_surface(struct tt_wl_window *ww, bool with_xdg_roles = true)
     if (lost & 2) { wl.keyboard_focus = NULL; stop_repeat(); if (ngrab == 0) clear_grab_focus_loss_locked(); ksi_focus_lost(ww); }
     wl_surface_set_user_data(old, NULL);
     old_surface *o = new old_surface{ old, ww->fifo, ww->timer, ww->viewport, ww->fscale };
-    ww->surface = NULL; ww->attached_buf = NULL; ww->fifo = NULL; ww->timer = NULL; ww->viewport = NULL; ww->fscale = NULL; ww->scale = 0.0; ww->scale120 = 0;
+    ww->surface = NULL; __atomic_store_n(&ww->attached_buf, (struct wl_buffer *)NULL, __ATOMIC_RELEASE); ww->fifo = NULL; ww->timer = NULL; ww->viewport = NULL; ww->fscale = NULL; ww->scale = 0.0; ww->scale120 = 0;
     ww->surf_role = 0;
     ww->geom_w = ww->geom_h = 0;
     ww->nouts = 0; ww->out_last = NULL;     /* the new surface reports its own outputs */
@@ -859,7 +859,7 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
             if (ww->surface) lost |= replace_surface(ww, false);
             else update_constraint();
         } else {
-            if (ww->surface && !queued) { wl_surface_attach(ww->surface, NULL, 0, 0); ww->attached_buf = NULL; wl_surface_commit(ww->surface); }
+            if (ww->surface && !queued) { wl_surface_attach(ww->surface, NULL, 0, 0); __atomic_store_n(&ww->attached_buf, (struct wl_buffer *)NULL, __ATOMIC_RELEASE); wl_surface_commit(ww->surface); }
             /* xdg requires re-creating the role objects to map again (destroying the toplevel unmaps) */
             drop_dialog(ww);
             if (ww->deco) { zxdg_toplevel_decoration_v1_destroy(ww->deco); ww->deco = NULL; }
@@ -975,12 +975,14 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     if (ww->c_clip_on) pixman_region32_fini(&ww->c_clip);
     if (ww->c_solid_on) pixman_region32_fini(&ww->c_solid);
     if (ww->in_on) pixman_region32_fini(&ww->in_rgn);
-    ww->c_clip_on = ww->c_solid_on = ww->in_on = false;
+    ww->c_solid_on = false;
+    __atomic_store_n(&ww->c_clip_on, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&ww->in_on, false, __ATOMIC_RELEASE);
     pace_detach(ww);
     free(ww->pace_log); ww->pace_log = NULL; ww->pace_nlog = 0;
     free(ww->cached_title); ww->cached_title = NULL;
     if (ww->surface) wl_surface_destroy(ww->surface);
-    ww->attached_buf = NULL;
+    __atomic_store_n(&ww->attached_buf, (struct wl_buffer *)NULL, __ATOMIC_RELEASE);
     if (ww->bg) { buf_retire(ww->bg); ww->bg = NULL; }
     /* in-flight events (configure_current) see a dead window: nothing left to use */
     ww->tearing = NULL; ww->vk_viewport = NULL; ww->vk_sub = NULL; ww->vk_surface = NULL; ww->vk_opaque_state = -1; ww->deco = NULL; ww->popup = NULL; ww->top = NULL;

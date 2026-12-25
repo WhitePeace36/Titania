@@ -262,6 +262,57 @@ static void put_relative(SD_ *dst, const sd_snap &v)
     memcpy(dst, &r, sizeof r);
 }
 
+/* Measure required part byte lengths from 8-byte SID/ACL headers only so an undersized output buffer
+ * returns STATUS_BUFFER_TOO_SMALL without probing past a short caller SID/ACL payload. */
+static bool sd_measure_headers(const SD_ *sd, int expect_rel, unsigned any, DWORD need[4])
+{
+    NTSTATUS pst = 0;
+    if (!sd || !tt_probe_read_range(sd, 4, &pst)) return false;
+    DWORD h = 0;
+    tt_read_once(h, sd);
+    BYTE rev = (BYTE)h;
+    WORD ctrl = (WORD)(h >> 16);
+    bool rel = (ctrl & SE_SELF_RELATIVE_) != 0;
+    if (rev != 1 && !(any & SD_UNCHECKED)) return false;
+    if (expect_rel >= 0 && rel != (expect_rel != 0)) return false;
+    if (!tt_probe_read_range(sd, rel ? sizeof(SD_REL_) : sizeof(SD_), &pst)) return false;
+    const BYTE *src[4] = {};
+    if (rel) {
+        DWORD off[4] = {};
+        tt_read_once(off, (const BYTE *)sd + 4);
+        for (int i = 0; i < 4; i++) {
+            if (!off[i]) continue;
+            if (!(any & (SD_ANY_PART | SD_ANY_OFFSET | SD_UNCHECKED)) && ((off[i] & 3u) || off[i] < sizeof(SD_REL_))) return false;
+            src[i] = (const BYTE *)((uintptr_t)sd + off[i]);
+            if (src[i] < (const BYTE *)sd) return false;
+        }
+    } else {
+        tt_read_once(src, (const BYTE *)sd + offsetof(SD_, Owner));
+    }
+    if (!(ctrl & SE_SACL_PRESENT_) && !(any & SD_ANY_PART)) src[2] = nullptr;
+    if (!(ctrl & SE_DACL_PRESENT_) && !(any & SD_ANY_PART)) src[3] = nullptr;
+    for (int i = 0; i < 4; i++) {
+        need[i] = 0;
+        if (!src[i]) continue;
+        if (!tt_probe_read_range(src[i], 8, &pst)) return false;
+        BYTE head[8];
+        tt_read_once(head, src[i]);
+        if (i < 2) {
+            if (!(any & SD_ANY_SID) && ((head[0] != 1 && !(any & SD_UNCHECKED)) || head[1] > 15)) return false;
+            need[i] = 8u + 4u * (DWORD)head[1];
+        } else {
+            DWORD acl_sz = tt_rd16_le(head + 2);
+            if (any & SD_UNCHECKED) {
+                if (acl_sz < 4u) return false;
+            } else {
+                if (acl_sz < 8u || head[0] < 2 || head[0] > 4) return false;
+            }
+            need[i] = acl_sz;
+        }
+    }
+    return true;
+}
+
 static NTSTATUS make_self_relative_impl(const SD_ *abs, SD_ *rel, ULONG *len, unsigned any)
 {
     NTSTATUS st = ST_SUCCESS;
@@ -269,6 +320,14 @@ static NTSTATUS make_self_relative_impl(const SD_ *abs, SD_ *rel, ULONG *len, un
     ULONG cap = 0;
     if (!tt_probe_read_val(len, &cap, &st)) return st;
     if (!tt_probe_write_range(len, sizeof(*len), &st)) return st;
+    DWORD pneed[4] = {};
+    if (sd_measure_headers(abs, (any & SD_UNCHECKED) ? -1 : 0, any, pneed)) {
+        ULONG need = (ULONG)sizeof(SD_REL_) + align4(pneed[0]) + align4(pneed[1]) + align4(pneed[2]) + align4(pneed[3]);
+        if (!rel || cap < need) {
+            if (!tt_probe_write_val(len, need, &st)) return st;
+            return ST_BUFFER_TOO_SMALL;
+        }
+    }
     sd_snap v;
     if (!sd_copy(v, abs, &st, nullptr, any)) {
         if (any == SD_UNCHECKED && abs && v.bad) (void)*(const volatile BYTE *)v.bad;   /* raises C0000005 as Windows does (sweep164) */
@@ -1058,6 +1117,26 @@ static WINAPI NTSTATUS tt_RtlSelfRelativeToAbsoluteSD(const SD_ *rel, SD_ *abs, 
 {
     NTSTATUS st = ST_SUCCESS;
     if (!rel || !abs_len || !dacl_len || !sacl_len || !owner_len || !group_len) return ST_INVALID_PARAMETER;
+    DWORD pneed[4] = {};
+    if (sd_measure_headers(rel, 1, SD_ANY_PART, pneed)) {
+        DWORD al = 0, dl = 0, sl = 0, ol = 0, gl = 0;
+        if (!tt_probe_read_val(abs_len, &al, &st) || !tt_probe_read_val(dacl_len, &dl, &st) ||
+            !tt_probe_read_val(sacl_len, &sl, &st) || !tt_probe_read_val(owner_len, &ol, &st) ||
+            !tt_probe_read_val(group_len, &gl, &st)) return st;
+        if (!tt_probe_write_range(abs_len, sizeof(DWORD), &st) || !tt_probe_write_range(dacl_len, sizeof(DWORD), &st) ||
+            !tt_probe_write_range(sacl_len, sizeof(DWORD), &st) || !tt_probe_write_range(owner_len, sizeof(DWORD), &st) ||
+            !tt_probe_write_range(group_len, sizeof(DWORD), &st)) return st;
+        DWORD need_a = (DWORD)sizeof(SD_);
+        bool small = (al < need_a || !abs) || (pneed[3] && (dl < pneed[3] || !dacl)) ||
+                     (pneed[2] && (sl < pneed[2] || !sacl)) || (pneed[0] && (ol < pneed[0] || !owner)) ||
+                     (pneed[1] && (gl < pneed[1] || !group));
+        if (small) {
+            if (!tt_probe_write_val(abs_len, need_a, &st) || !tt_probe_write_val(dacl_len, pneed[3], &st) ||
+                !tt_probe_write_val(sacl_len, pneed[2], &st) || !tt_probe_write_val(owner_len, pneed[0], &st) ||
+                !tt_probe_write_val(group_len, pneed[1], &st)) return st;
+            return ST_BUFFER_TOO_SMALL;
+        }
+    }
     sd_snap v;
     if (!snap_sd(rel, v)) return ST_INVALID_SECURITY_DESCR;
     if (!(v.ctrl & SE_SELF_RELATIVE_)) return ST_BAD_DESCRIPTOR_FORMAT;
