@@ -7,6 +7,7 @@
 #include "mshtml_internal.h"
 #include "mshtml_text.h"
 #include "util/ascii.h"
+#include "util/call_refs.h"
 #include "util/str_conv.h"
 #include "util/com_box.h"
 #include "util/disp_result.h"
@@ -1958,16 +1959,15 @@ public:
     HRESULT put_ev_on(const char16_t *nm, const VARIANT &v) { return tt_mshtml_ev_put_on(ev_store_, nm, v, is_ie9_mode()); }
     HRESULT get_ev_on(const char16_t *nm, VARIANT *p) { return tt_mshtml_ev_get_on(ev_store_, nm, p); }
 
+    /* the references of an event's path: refs gives them back at the end of the scope, and when a handler's exception or
+     * longjmp unwinds it (no destructor runs then) */
     struct ChainGuard {
+        tt::CallRefs refs;
         std::vector<DomNode *> nodes;
         IMshtmlDocumentHost *host = nullptr;
         void *win = nullptr;
-        ~ChainGuard()
-        {
-            if (win) static_cast<tt::IUnknown *>(win)->Release();
-            if (host) host->host_release_inner();
-            for (DomNode *n : nodes) n->Release();
-        }
+        __attribute__((always_inline)) ChainGuard() {}
+        void hold_host(IMshtmlDocumentHost *h) { refs.hold(h, [](void *p) { static_cast<IMshtmlDocumentHost *>(p)->host_release_inner(); }); }
     };
 
     void build_event_chain(ChainGuard &g, std::vector<EventChainNode> &chain, bool include_window = true)
@@ -1980,11 +1980,12 @@ public:
             if (cur->type_ == DOM_NODE_DOCUMENT) { attached = true; break; }
             if (cur == tree_->root_) { attached = true; break; }
             cur->add_ref();
+            g.refs.hold(cur);
             g.nodes.push_back(cur);
             cur = cur->parent_;
             depth++;
         }
-        if (attached) g.host = tree_->try_lock_host_locked();
+        if (attached && (g.host = tree_->try_lock_host_locked())) g.hold_host(g.host);
         pthread_mutex_unlock(&tree_->mu_);
 
         for (DomNode *n : g.nodes) {
@@ -1993,7 +1994,9 @@ public:
         }
         if (g.host) {
             chain.push_back(EventChainNode{ g.host->host_doc_event_store(), g.host->host_raw_dispatch(), true });
-            if (include_window && g.host->host_get_parent_window(&g.win) >= 0 && g.win) {
+            const bool win_ok = include_window && g.host->host_get_parent_window(&g.win) >= 0;
+            if (g.win) g.refs.hold(static_cast<tt::IUnknown *>(g.win));
+            if (win_ok && g.win) {
                 chain.push_back(EventChainNode{ tt_mshtml_window_event_store(g.win), tt_mshtml_window_raw_dispatch(g.win), false });
             }
         }
@@ -2010,22 +2013,22 @@ public:
             pthread_mutex_lock(&tree_->mu_);
             extra_host = tree_->try_lock_host_locked();
             pthread_mutex_unlock(&tree_->mu_);
+            if (extra_host) g.hold_host(extra_host);
             ev_host = extra_host;
         }
-        auto ev = tt_mshtml_make_event_data(ev_name, kind, bubbles, cancelable, true);
-        if (!ev) {
-            if (extra_host) extra_host->host_release_inner();
-            return true;
-        }
+        /* on the heap, held by g.refs too: a local shared_ptr would keep the event (and its target) for good after an unwind */
+        auto *evp = new (std::nothrow) std::shared_ptr<EventData>(tt_mshtml_make_event_data(ev_name, kind, bubbles, cancelable, true));
+        if (!evp) return true;
+        g.refs.hold(evp, [](void *p) { delete static_cast<std::shared_ptr<EventData> *>(p); });
+        const std::shared_ptr<EventData> &ev = *evp;
+        if (!ev) return true;
         bool attached = false;
         pthread_mutex_lock(&tree_->mu_);
         attached = (parent_ != nullptr);
         pthread_mutex_unlock(&tree_->mu_);
         tt::IUnknown *src = (ev_name == u"load" && name_ == u"IMG" && !attached) ? nullptr : static_cast<IDispatch *>(&elem_);
         tt_mshtml_event_set_src_and_target(ev, src, static_cast<IDispatch *>(&elem_));
-        bool ok = tt_mshtml_dispatch_event(ev, chain, ev_host, false, is_ie9_mode());
-        if (extra_host) extra_host->host_release_inner();
-        return ok;
+        return tt_mshtml_dispatch_event(ev, chain, ev_host, false, is_ie9_mode());
     }
 
     struct EvTask { DomNode *n; std::u16string ev; bool mark_complete; std::u16string cache_url; };

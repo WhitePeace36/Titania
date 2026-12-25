@@ -144,6 +144,15 @@ extern "C" void tt_user32_ui_ext_window_destroyed(HWND h)
     if (g_logon_notify_hwnd == h) g_logon_notify_hwnd = nullptr;
     uext_sync_hwnd_live_locked();
 }
+/* UnhookWindowsHookEx took a hook off: its record goes too, or records of removed hooks could push a live one out at the cap */
+extern "C" void tt_user32_ui_ext_hook_removed(HANDLE hh)
+{
+    if (!__atomic_load_n(&g_uext_tid_live, __ATOMIC_ACQUIRE)) return;
+    tt::ScopedLock l(uext_lock);
+    g_legacy_hooks.erase(std::remove_if(g_legacy_hooks.begin(), g_legacy_hooks.end(), [hh](const legacy_hook_rec &r) { return r.hhook == hh; }),
+                         g_legacy_hooks.end());
+    uext_sync_tid_live_locked();
+}
 extern "C" void tt_user32_ui_ext_thread_exit(DWORD tid)
 {
     if (!tid || !__atomic_load_n(&g_uext_tid_live, __ATOMIC_ACQUIRE)) return;

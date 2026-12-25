@@ -2,6 +2,9 @@
 #pragma once
 #include "com.h"
 #include "oleauto.h"
+#include "util/guest_probe.h"
+#include <new>
+#include <string.h>
 #include <vector>
 
 namespace tt_snap {
@@ -28,13 +31,23 @@ template <class Item> struct SnapEnum final : tt::Com<SnapEnum<Item>, IEnumBase<
     {
         if (!out) return E_POINTER;
         if (n != 1 && !got) return E_INVALIDARG;
-        ULONG k = 0;
-        for (; k < n && at < items.size(); k++, at++) { out[k] = items[at]; if (auto *u = unk_of(out[k])) u->AddRef(); }
-        if (got) *got = k;
-        return k == n ? S_OK : S_FALSE;
+        /* only what is written is probed (a short buffer for the last items is fine), before any reference is taken */
+        const ULONG left = (ULONG)items.size() - at, todo = n < left ? n : left;
+        if (!tt_probe_write_array(out, todo, sizeof(Item)) || (got && !tt_mem_writable(got, sizeof *got))) return E_POINTER;
+        for (ULONG k = 0; k < todo; k++, at++) { if (auto *u = unk_of(items[at])) u->AddRef(); memcpy((void *)(out + k), &items[at], sizeof(Item)); }
+        if (got) memcpy(got, &todo, sizeof todo);
+        return todo == n ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG n) override { ULONG left = (ULONG)items.size() - at; at += n < left ? n : left; return n <= left ? S_OK : S_FALSE; }
     HRESULT WINAPI Reset() override { at = 0; return S_OK; }
-    HRESULT WINAPI Clone(IEnumBase<Item> **out) override { if (!out) return E_POINTER; auto *c = new SnapEnum(items, iid); c->at = at; *out = c; return S_OK; }
+    HRESULT WINAPI Clone(IEnumBase<Item> **out) override
+    {
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        auto *c = new (std::nothrow) SnapEnum(items, iid);
+        if (!c) return E_OUTOFMEMORY;
+        c->at = at;
+        *out = c;
+        return S_OK;
+    }
 };
 } // namespace tt_snap

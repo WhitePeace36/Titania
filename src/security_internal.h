@@ -325,6 +325,9 @@ bool acl_copy(std::vector<BYTE> &out, const ACL_ *acl, NTSTATUS *st = nullptr);
  * SD_UNCHECKED: parts at odd offsets, any revisions, any ACL of 4 bytes and more (RtlMakeSelfRelativeSD judges nothing) */
 enum { SD_ANY_SID = 1, SD_ANY_PART = 2, SD_ANY_OFFSET = 4, SD_UNCHECKED = 8 };
 bool sd_copy(sd_snap &out, const SD_ *sd, NTSTATUS *st = nullptr, bool *bad_acl = nullptr, unsigned any = 0);
+/* the lengths of the owner, group, SACL and DACL from their headers only (expect_rel: 1 self-relative, 0 absolute, -1 either);
+ * false: sd_copy decides */
+bool sd_measure_headers(const SD_ *sd, int expect_rel, unsigned any, DWORD need[4]);
 stored_t stored_sd(int fd, const char *upath);
 token *thread_token(tt_thread *t)   /* + a reference, or NULL */;
 token *token_copy(token *src, DWORD kind);

@@ -13266,3 +13266,13 @@ src/t2embed.cpp                      ^test_h11_p4_sibs_1440\b
 src/ui_satellites.cpp                ^test_h11_p4_sibs_1440\b
 src/gdiplus_draw.cpp                 ^test_h11_p4_sibs_1440\b
 tests/test_h11_p4_sibs_1440.c        ^test_h11_p4_sibs_1440\b
+src/snap_enum.h                      ^test_opus_p4_unify_1440\b
+src/ntdll_sec_ext.cpp                ^test_opus_p4_unify_1440\b
+src/security_aclapi.cpp              ^test_opus_p4_unify_1440\b
+src/security.cpp                     ^test_opus_p4_unify_1440\b
+src/security_internal.h              ^test_opus_p4_unify_1440\b
+src/mshtml_xhr.cpp                   ^test_opus_p4_unify_1440\b
+src/mshtml_dom.cpp                   ^test_opus_p4_unify_1440\b
+src/user32_ui_ext.cpp                ^test_opus_p4_unify_1440\b
+src/user32_hooks.cpp                 ^test_opus_p4_unify_1440\b
+tests/test_opus_p4_unify_1440.c      ^test_opus_p4_unify_1440\b

@@ -291,6 +291,57 @@ bool sd_copy(sd_snap &v, const SD_ *sd, NTSTATUS *st, bool *bad_acl, unsigned an
     return true;
 }
 
+/* Measure required part byte lengths from 8-byte SID/ACL headers only so an undersized output buffer
+ * fails with a "too small" error without probing past a short caller SID/ACL payload. */
+bool sd_measure_headers(const SD_ *sd, int expect_rel, unsigned any, DWORD need[4])
+{
+    NTSTATUS pst = 0;
+    if (!sd || !tt_probe_read_range(sd, 4, &pst)) return false;
+    DWORD h = 0;
+    tt_read_once(h, sd);
+    BYTE rev = (BYTE)h;
+    WORD ctrl = (WORD)(h >> 16);
+    bool rel = (ctrl & 0x8000 /* SE_SELF_RELATIVE */) != 0;
+    if (rev != 1 && !(any & SD_UNCHECKED)) return false;
+    if (expect_rel >= 0 && rel != (expect_rel != 0)) return false;
+    if (!tt_probe_read_range(sd, rel ? 20 : sizeof(SD_), &pst)) return false;
+    const BYTE *src[4] = {};
+    if (rel) {
+        DWORD off[4] = {};
+        tt_read_once(off, (const BYTE *)sd + 4);
+        for (int i = 0; i < 4; i++) {
+            if (!off[i]) continue;
+            if (!(any & (SD_ANY_PART | SD_ANY_OFFSET | SD_UNCHECKED)) && ((off[i] & 3u) || off[i] < 20)) return false;
+            src[i] = (const BYTE *)((uintptr_t)sd + off[i]);
+            if (src[i] < (const BYTE *)sd) return false;
+        }
+    } else {
+        tt_read_once(src, (const BYTE *)sd + offsetof(SD_, Owner));
+    }
+    if (!(ctrl & 0x10 /* SE_SACL_PRESENT */) && !(any & SD_ANY_PART)) src[2] = nullptr;
+    if (!(ctrl & 0x4 /* SE_DACL_PRESENT */) && !(any & SD_ANY_PART)) src[3] = nullptr;
+    for (int i = 0; i < 4; i++) {
+        need[i] = 0;
+        if (!src[i]) continue;
+        if (!tt_probe_read_range(src[i], 8, &pst)) return false;
+        BYTE head[8];
+        tt_read_once(head, src[i]);
+        if (i < 2) {
+            if (!(any & SD_ANY_SID) && ((head[0] != 1 && !(any & SD_UNCHECKED)) || head[1] > 15)) return false;
+            need[i] = 8u + 4u * (DWORD)head[1];
+        } else {
+            DWORD acl_sz = tt_rd16_le(head + 2);
+            if (any & SD_UNCHECKED) {
+                if (acl_sz < 4u) return false;
+            } else {
+                if (acl_sz < 8u || head[0] < 2 || head[0] > 4) return false;
+            }
+            need[i] = acl_sz;
+        }
+    }
+    return true;
+}
+
 /* ---- tokens ---- */
 const char *const priv_names[] = { NULL, NULL, "SeCreateTokenPrivilege", "SeAssignPrimaryTokenPrivilege", "SeLockMemoryPrivilege",
     "SeIncreaseQuotaPrivilege", "SeMachineAccountPrivilege", "SeTcbPrivilege", "SeSecurityPrivilege", "SeTakeOwnershipPrivilege",

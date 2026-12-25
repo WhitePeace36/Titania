@@ -235,7 +235,6 @@ static void release_xdr_obj_void(void *p) { if (p) release_xdr_obj(static_cast<H
 struct AptWorkerSlot {
     LONG refs = 1;
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    HWND hwnd = nullptr;
     void *obj = nullptr;
     unsigned gen = 0;
     void (*detach_locked)(void *obj, unsigned gen) = nullptr;
@@ -426,11 +425,16 @@ static void set_thread_mshtml_wnd(HWND h)
  * runs synchronously on the exiting apartment thread while TEB & COM are live. */
 static pthread_once_t g_mshtml_fls_once = PTHREAD_ONCE_INIT;
 static DWORD g_mshtml_fls_idx = 0xFFFFFFFFu;
+static constexpr size_t TEB_FlsData_off = TT_64 ? 0x17C8 : 0xFB4;   /* TEB->FlsData: the running fiber's FLS values */
+static __thread void *t_mshtml_fls_owner;   /* the FLS values (fiber) that hold this thread's window */
+static void set_thread_mshtml_fls(HWND h);
 
 static WINAPI void mshtml_apt_fls_cb(void *val)
 {
     HWND h = (HWND)val;
     if (!h || get_thread_mshtml_wnd() != h) return;
+    /* DeleteFiber of the fiber that held it, from another fiber of this thread: the thread goes on, its running fiber holds it now */
+    if (t_mshtml_fls_owner != TEB_FIELD(void *, TEB_FlsData_off)) { set_thread_mshtml_fls(h); return; }
     typedef BOOL (WINAPI *destroy_fn)(HWND);
     static void *destroy_slot_;
     destroy_fn const destroy_w = (destroy_fn)tt_cached_builtin(&destroy_slot_, "user32", "DestroyWindow");
@@ -452,7 +456,7 @@ static void set_thread_mshtml_fls(HWND h)
     typedef BOOL (WINAPI *fls_set_fn)(DWORD, void *);
     static void *slot_;
     fls_set_fn const fn = (fls_set_fn)tt_cached_builtin(&slot_, "kernel32", "FlsSetValue");
-    if (fn) fn(g_mshtml_fls_idx, (void *)h);
+    if (fn && fn(g_mshtml_fls_idx, (void *)h)) t_mshtml_fls_owner = TEB_FIELD(void *, TEB_FlsData_off);   /* (after: the set may make them) */
 }
 
 static void clear_thread_mshtml_fls(HWND h)
@@ -868,7 +872,8 @@ struct AsyncFetchDelivery {
 struct AsyncFetchWorkerArg {
     AptWorkerSlot *slot = nullptr;
     HWND hwnd = nullptr;
-    std::string url_utf8;
+    tt_http_req *req = nullptr;
+    bool started = false;
     void (*cb)(bool ok, tt::TryBuf body, void *ctx) = nullptr;
     void (*cancel)(void *ctx) = nullptr;
     bool picture = false;
@@ -904,50 +909,26 @@ static void *async_fetch_worker(void *arg)
     if (!warg) return nullptr;
     AptWorkerSlot *slot = warg->slot;
     HWND hwnd = warg->hwnd;
-    std::string url_utf8 = std::move(warg->url_utf8);
+    tt_http_req *req = warg->req;
+    bool started = warg->started;
     auto cb = warg->cb;
     auto cancel = warg->cancel;
     bool picture = warg->picture;
     delete warg;
 
-    bool early_done = false;
-    {
-        tt::ScopedLock sl(slot->mu);
-        early_done = slot->claimed;
-    }
-    if (early_done) {
-        slot->release();
-        return nullptr;
-    }
-
-    tt_http_req req;
-    req.url = std::move(url_utf8);
-    req.method = "GET";
-    req.share = tt_http_share_global();
-    req.connect_ms = 10000;
-    req.recv_ms = 10000;
-    req.follow = true;
     bool ok = false;
     tt::TryBuf body;
-    bool started = tt_http_start(&req);
-    if (started) {
-        bool aborted = false;
-        {
-            tt::ScopedLock sl(slot->mu);
-            if (slot->claimed) aborted = true;
-            else slot->req = &req;
-        }
-        if (!aborted && tt_http_wait_headers(&req)) {
-            std::string sniff, type;
-            const bool forbidden = picture && !tt_http_query(&req, 65535 /* HTTP_QUERY_CUSTOM */, "X-Content-Type-Options", nullptr, sniff) &&
-                tt_ascii_ieq(sniff, "nosniff") && (tt_http_query(&req, 1 /* HTTP_QUERY_CONTENT_TYPE */, nullptr, nullptr, type) || strncasecmp(type.c_str(), "image/", 6));
-            if (!forbidden) {
-                if (!picture) {
-                    ok = true;
-                } else {
-                    ok = read_http_body_all(&req, body) >= 0;
-                    if (!ok) body = tt::TryBuf();
-                }
+    /* (an apartment teardown meanwhile cancelled it: slot->req) */
+    if (started && tt_http_wait_headers(req)) {
+        std::string sniff, type;
+        const bool forbidden = picture && !tt_http_query(req, 65535 /* HTTP_QUERY_CUSTOM */, "X-Content-Type-Options", nullptr, sniff) &&
+            tt_ascii_ieq(sniff, "nosniff") && (tt_http_query(req, 1 /* HTTP_QUERY_CONTENT_TYPE */, nullptr, nullptr, type) || strncasecmp(type.c_str(), "image/", 6));
+        if (!forbidden) {
+            if (!picture) {
+                ok = true;
+            } else {
+                ok = read_http_body_all(req, body) >= 0;
+                if (!ok) body = tt::TryBuf();
             }
         }
     }
@@ -983,7 +964,8 @@ static void *async_fetch_worker(void *arg)
     }
     if (unreg) apt_worker_unregister(hwnd, slot);
     slot->release();
-    if (started) tt_http_stop(&req);
+    if (started) tt_http_stop(req);
+    delete req;
     return nullptr;
 }
 
@@ -996,18 +978,27 @@ void tt_mshtml_fetch_url_async(const std::u16string &url, bool picture,
     if (!w) { cb(false, {}, ctx); return; }
     auto *slot = new (std::nothrow) AptWorkerSlot();
     auto *warg = slot ? new (std::nothrow) AsyncFetchWorkerArg() : nullptr;
-    if (!slot || !warg) {
+    tt_http_req *req = warg ? new (std::nothrow) tt_http_req() : nullptr;
+    if (!req) {
         if (slot) slot->release();
         delete warg;
         cb(false, {}, ctx);
         return;
     }
-    slot->hwnd = w;
+    req->url = tt_u16_to_utf8(url);
+    req->method = "GET";
+    req->share = tt_http_share_global();
+    req->connect_ms = 10000;
+    req->recv_ms = 10000;
+    req->follow = true;
+    /* here, not on the worker: tt_http_start needs a Windows thread (ossl_sync_trust); a failure is delivered as before */
+    warg->started = tt_http_start(req);
     slot->obj = ctx;
     slot->release_on_apt = cancel;
+    if (warg->started) slot->req = req;
     warg->slot = slot;
     warg->hwnd = w;
-    warg->url_utf8 = tt_u16_to_utf8(url);
+    warg->req = req;
     warg->cb = cb;
     warg->cancel = cancel;
     warg->picture = picture;
@@ -1018,6 +1009,8 @@ void tt_mshtml_fetch_url_async(const std::u16string &url, bool picture,
     } else {
         apt_worker_unregister(w, slot);
         slot->release();
+        if (warg->started) tt_http_stop(req);
+        delete req;
         delete warg;
         cb(false, {}, ctx);
     }
@@ -2011,7 +2004,6 @@ public:
                 Job *j = slot ? new (std::nothrow) Job{ slot, r, my_gen, w } : nullptr;
                 pthread_t th;
                 if (slot && j) {
-                    slot->hwnd = w;
                     slot->obj = this;
                     slot->gen = my_gen;
                     slot->detach_locked = detach_xhr_req_locked;
@@ -2650,7 +2642,6 @@ public:
         Job *j = slot ? new (std::nothrow) Job{ slot, r, my_gen, w } : nullptr;
         pthread_t th;
         if (slot && j) {
-            slot->hwnd = w;
             slot->obj = this;
             slot->gen = my_gen;
             slot->detach_locked = detach_xdr_req_locked;

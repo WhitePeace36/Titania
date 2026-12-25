@@ -56,6 +56,7 @@ extern "C" {
 void tt_shm_ensure_init(void);
 void tt_shm_watch_set(int kind, bool on);
 bool tt_shm_watch_has_other(int kind);
+void tt_user32_ui_ext_hook_removed(HANDLE hh);   /* user32_ui_ext.cpp: SetWindowsHook's records */
 }
 static void mask_update_locked(void)
 {
@@ -452,6 +453,7 @@ static WINAPI BOOL tt_UnhookWindowsHookEx(HANDLE hh)
     pthread_mutex_unlock(&hook_lock);
     if (!h) { tt_set_last_error(1404 /* ERROR_INVALID_HOOK_HANDLE */); return FALSE; }
     hooks_reap();
+    tt_user32_ui_ext_hook_removed(hh);
     return TRUE;
 }
 /* this thread ends: the hooks on it go, and the global ones it installed. One it installed on another thread stays (an
