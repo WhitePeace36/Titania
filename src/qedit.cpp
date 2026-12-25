@@ -8,6 +8,7 @@
  * allocator's buffers when the output is connected (Null Renderer, a video renderer).
  */
 #include "dshow.h"
+#include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
@@ -331,23 +332,30 @@ HRESULT WINAPI GrabOut::EnumMediaTypes(IEnumMediaTypes_ **out)
 }
 HRESULT GrabOut::on_connect(IPin_ *peer)
 {
+    if (!peer || !tt_probe_com_iface(peer, 3, true)) return E_POINTER;
     Grabber *g = (Grabber *)filter_;
     IMemAllocator_ *up_alloc = g->in_->alloc_;
     BOOL up_ro = g->in_->readonly_ ? TRUE : FALSE;
     if (up_alloc) {
-        up_alloc->AddRef();
-        if (peer->QueryInterface(IID_IMemInputPin, (void **)&input_) < 0) {
-            input_ = nullptr;
-            up_alloc->Release();
-            return E_NOINTERFACE;
+        tt::CallRefs refs;
+        if (tt::com_addref_safe(up_alloc)) {
+            refs.hold(up_alloc, [](void *p) { tt::com_release_safe(static_cast<IMemAllocator_ *>(p)); });
+            IMemInputPin_ *in = nullptr;
+            HRESULT qhr;
+            { tt::AppCall app; qhr = peer->QueryInterface(IID_IMemInputPin, (void **)&in); }
+            if (qhr < 0 || !in) return E_NOINTERFACE;
+            refs.hold(in, [](void *p) { tt::com_release_safe(static_cast<IMemInputPin_ *>(p)); });
+            if (!tt_probe_com_slots(in, { 4 })) return E_NOINTERFACE;
+            HRESULT nhr;
+            { tt::AppCall app; nhr = in->NotifyAllocator(up_alloc, up_ro); }
+            if (nhr >= 0) {
+                refs.give(in);
+                refs.give(up_alloc);
+                input_ = in;
+                alloc_ = up_alloc;
+                return S_OK;
+            }
         }
-        if (input_->NotifyAllocator(up_alloc, up_ro) >= 0) {
-            alloc_ = up_alloc;
-            return S_OK;
-        }
-        up_alloc->Release();
-        input_->Release();
-        input_ = nullptr;
     }
     return OutputPin::on_connect(peer);
 }

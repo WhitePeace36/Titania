@@ -455,18 +455,19 @@ public:
     /* once nothing calls them any more: the worker is over (or this is the worker) and the program gave its last reference */
     void drop_program_objects()
     {
-        for (auto &e : video_effects_) if (e.obj) e.obj->drop();
-        video_effects_.clear();
-        for (auto &e : audio_effects_) if (e.obj) e.obj->drop();
-        audio_effects_.clear();
-        if (ext_) ext_->drop();
-        ext_ = nullptr;
-        drop_notify(notify_);   /* null after Shutdown; set when the worker could not be started */
-        notify_ = nullptr;
+        while (!video_effects_.empty()) {
+            auto e = video_effects_.back(); video_effects_.pop_back();
+            if (e.obj) e.obj->drop();
+        }
+        while (!audio_effects_.empty()) {
+            auto e = audio_effects_.back(); audio_effects_.pop_back();
+            if (e.obj) e.obj->drop();
+        }
+        if (auto *ex = ext_) { ext_ = nullptr; ex->drop(); }
+        if (auto *nt = notify_) { notify_ = nullptr; drop_notify(nt); }   /* null after Shutdown; set when the worker could not be started */
         drain_worker_notify();
-        if (dxgi_) { tt::com_release_safe(dxgi_); dxgi_ = nullptr; }
-        if (bytes_) bytes_->drop();
-        bytes_ = nullptr;
+        if (auto *dx = dxgi_) { dxgi_ = nullptr; tt::com_release_safe(dx); }
+        if (auto *bs = bytes_) { bytes_ = nullptr; bs->drop(); }
     }
     void release_audio_session()
     {
@@ -1445,6 +1446,7 @@ public:
     }
     void gone()   /* the last COM reference */
     {
+        tt::UnwindUndo unref_u((void *)this, unwind_worker_ref);
         Shutdown();
         if (wait_worker()) {
             if (!tt_process_only_exiter()) {
@@ -1453,6 +1455,7 @@ public:
             }
             drop_program_objects();   /* after a Shutdown in a callback too */
         }
+        unref_u.end();
         unref();
     }
 
@@ -2670,11 +2673,13 @@ public:
         e->muted_ = flags & CREATE_FORCEMUTE;
         ULONGLONG hwnd = 0;
         UINT fmt = 0;
+        IMFDXGIDeviceManager_ *dxgi = nullptr;
+        HRESULT dhr;
         {
             tt::AppCall app;
-            attrs->GetUnknown(MF_MEDIA_ENGINE_DXGI_MANAGER, IID_IMFDXGIDeviceManager, (void **)&e->dxgi_);
+            dhr = attrs->GetUnknown(MF_MEDIA_ENGINE_DXGI_MANAGER, IID_IMFDXGIDeviceManager, (void **)&dxgi);
         }
-        if (e->dxgi_ && !tt_probe_com_iface(e->dxgi_, 3, true)) e->dxgi_ = nullptr;
+        if (dhr >= 0 && dxgi && tt_probe_com_iface(dxgi, 3, true)) e->dxgi_ = dxgi;
         tt_mf_ifaces::IMFMediaEngineExtension_ *ext_raw = nullptr;
         HRESULT ehr;
         { tt::AppCall app; ehr = attrs->GetUnknown(tt_mf_ifaces::MF_MEDIA_ENGINE_EXTENSION_, tt_mf_ifaces::IID_IMFMediaEngineExtension, (void **)&ext_raw); }

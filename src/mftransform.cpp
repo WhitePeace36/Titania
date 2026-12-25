@@ -2948,7 +2948,7 @@ public:
                         HRESULT chr;
                         { tt::AppCall app; chr = sample->ConvertToContiguousBuffer(&b); }
                         if (chr < 0 || !b || !tt_probe_com_iface(b, 6, true)) {
-                            tt::com_release_safe(b);
+                            if (chr >= 0 && b) tt::com_release_safe(b);
                             hr = E_INVALIDARG;
                         } else {
                             refs.hold(b);
@@ -2966,7 +2966,7 @@ public:
                     HRESULT chr;
                     { tt::AppCall app; chr = sample->ConvertToContiguousBuffer(&b); }
                     if (chr < 0 || !b || !tt_probe_com_iface(b, 5, true)) {
-                        tt::com_release_safe(b);
+                        if (chr >= 0 && b) tt::com_release_safe(b);
                         hr = E_INVALIDARG;
                     } else {
                         refs.hold(b);

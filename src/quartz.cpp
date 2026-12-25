@@ -627,7 +627,7 @@ IBaseFilter_ *pin_filter(IPin_ *p)
     if (i.pFilter) i.pFilter->Release();   /* the graph holds it */
     return i.pFilter;
 }
-bool is_connected(IPin_ *p) { IPin_ *x = nullptr; p->ConnectedTo(&x); if (x) { x->Release(); return true; } return false; }
+bool is_connected(IPin_ *p) { IPin_ *x = nullptr; HRESULT hr; { tt::AppCall app; hr = p->ConnectedTo(&x); } if (hr >= 0 && x) { tt::com_release_safe(x); return true; } return false; }
 
 /* the other codes the graph handles by default: one bit each */
 static uint32_t other_bit(LONG code)
@@ -3771,7 +3771,7 @@ public:
         HRESULT hr = E_NOINTERFACE;
         if (f_) { tt::AppCall ac; hr = f_->QueryInterface(IID_IFileSourceFilter, (void **)&fs); }
         bool is_src = (hr >= 0 && fs != nullptr);
-        tt::com_release_safe(fs);
+        if (is_src) tt::com_release_safe(fs);
         *out = is_src ? -1 : 0;
         return S_OK;
     }
@@ -3783,7 +3783,7 @@ public:
         IFileSourceFilter_ *fs = nullptr;
         HRESULT hr = E_NOINTERFACE;
         { tt::AppCall ac; hr = f_->QueryInterface(IID_IFileSourceFilter, (void **)&fs); }
-        if (hr < 0 || !fs || !tt_probe_com_iface(fs, 5, true)) { tt::com_release_safe(fs); return E_NOINTERFACE; }
+        if (hr < 0 || !fs || !tt_probe_com_iface(fs, 5, true)) { if (hr >= 0 && fs) tt::com_release_safe(fs); return E_NOINTERFACE; }
         WCHAR *fn = nullptr;
         { tt::AppCall ac; hr = fs->GetCurFile(&fn, nullptr); }
         tt::com_release_safe(fs);
@@ -3799,7 +3799,7 @@ public:
         IFileSourceFilter_ *fs = nullptr;
         HRESULT hr = E_NOINTERFACE;
         { tt::AppCall ac; hr = f_->QueryInterface(IID_IFileSourceFilter, (void **)&fs); }
-        if (hr < 0 || !fs || !tt_probe_com_iface(fs, 5, true)) { tt::com_release_safe(fs); return E_NOINTERFACE; }
+        if (hr < 0 || !fs || !tt_probe_com_iface(fs, 5, true)) { if (hr >= 0 && fs) tt::com_release_safe(fs); return E_NOINTERFACE; }
         { tt::AppCall ac; hr = fs->Load(file, nullptr); }
         tt::com_release_safe(fs);
         return hr;

@@ -1038,11 +1038,13 @@ public:
     ~MediaPlayer()
     {
         { tt::ScopedLock l(lock_); }   /* the worker is out of its unlock */
-        for (auto &c : cmds_) release_cmd(c);
-        cmds_.clear();
-        for (auto &e : effects_) tt::com_release_safe(e.effect);
-        effects_.clear();
-        if (current_item_) { current_item_->Release(); current_item_ = nullptr; }
+        std::deque<Cmd> cmds;
+        cmds.swap(cmds_);
+        for (auto &c : cmds) release_cmd(c);
+        std::vector<EffectEntry> fx;
+        fx.swap(effects_);
+        for (auto &e : fx) tt::com_release_safe(e.effect);
+        if (auto *ci = current_item_) { current_item_ = nullptr; ci->Release(); }
         props_.reset();
         callback_.reset();
         drain_worker_cb();
@@ -1073,9 +1075,9 @@ public:
 
     static void release_cmd(Cmd &c)
     {
-        if (c.obj) { tt::com_release_safe(c.obj); c.obj = nullptr; }
-        if (c.item) { c.item->Release(); c.item = nullptr; }
-        if (c.ev) { c.ev->Release(); c.ev = nullptr; }
+        if (auto *o = c.obj) { c.obj = nullptr; tt::com_release_safe(o); }
+        if (auto *i = c.item) { c.item = nullptr; i->Release(); }
+        if (auto *e = c.ev) { c.ev = nullptr; e->Release(); }
     }
 
     bool start_worker()
@@ -1426,7 +1428,7 @@ public:
         IMFPresentationDescriptor_ *pd = nullptr;
         { tt::AppCall app; hr = src->CreatePresentationDescriptor(&pd); }
         if (hr < 0 || !pd || !tt_probe_com_iface(pd, 35, true)) {
-            if (pd) tt::com_release_safe(pd);
+            if (hr >= 0 && pd) tt::com_release_safe(pd);
             { tt::AppCall app; src->Shutdown(); }
             tt::com_release_safe(src);
             return hr < 0 ? hr : (pd ? E_INVALIDARG : E_FAIL);

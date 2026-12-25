@@ -294,9 +294,11 @@ __attribute__((noinline)) HRESULT null_arg_fault(ULONG_PTR write)
 void mt_free(AM_MEDIA_TYPE *mt)
 {
     if (!mt || !tt_mem_writable(mt, sizeof *mt)) return;
-    if (mt->pbFormat) tt_CoTaskMemFree(mt->pbFormat);
-    tt::com_release_safe(mt->pUnk);
+    BYTE *fmt = mt->pbFormat;
+    tt::IUnknown *unk = mt->pUnk;
     mt->pbFormat = nullptr; mt->cbFormat = 0; mt->pUnk = nullptr;
+    if (fmt) tt_CoTaskMemFree(fmt);
+    tt::com_release_safe(unk);
 }
 HRESULT mt_copy(AM_MEDIA_TYPE *dst, const AM_MEDIA_TYPE *src)
 {
@@ -336,7 +338,10 @@ AM_MEDIA_TYPE *mt_dup(const AM_MEDIA_TYPE *src)
 }
 void mt_delete(AM_MEDIA_TYPE *mt)
 {
-    if (mt && tt_mem_writable(mt, sizeof *mt)) { mt_free(mt); tt_CoTaskMemFree(mt); }
+    if (!mt || !tt_mem_writable(mt, sizeof *mt)) return;
+    tt::CallRefs refs;
+    refs.hold(mt, [](void *p) { tt_CoTaskMemFree(p); });
+    mt_free(mt);
 }
 bool mt_match(const AM_MEDIA_TYPE *p, const AM_MEDIA_TYPE *f)
 {
@@ -404,7 +409,7 @@ public:
     LONGLONG mstart_ = 0, mend_ = 0; bool mtime_ = false;
     AM_MEDIA_TYPE *mt_ = nullptr;
     Sample(Allocator *a, BYTE *b, LONG n) : alloc_(a), buf_(b), size_(n), actual_(n) {}
-    ~Sample() { mt_delete(mt_); }
+    ~Sample() { AM_MEDIA_TYPE *old = mt_; mt_ = nullptr; mt_delete(old); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
@@ -456,7 +461,8 @@ public:
         if (mt && (!tt_mem_readable(mt, sizeof *mt) ||
                    (mt->cbFormat && mt->pbFormat && !tt_mem_readable(mt->pbFormat, mt->cbFormat))))
             return E_POINTER;
-        mt_delete(mt_); mt_ = nullptr;
+        AM_MEDIA_TYPE *old = mt_; mt_ = nullptr;
+        mt_delete(old);
         flags_ &= ~AM_SAMPLE_TYPECHANGED;
         if (mt) {
             if (!(mt_ = mt_dup(mt))) return E_OUTOFMEMORY;

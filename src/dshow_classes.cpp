@@ -306,9 +306,25 @@ static void *co_zalloc(size_t n)
 static void safe_mt_free(AM_MEDIA_TYPE *mt)
 {
     if (!mt) return;
-    if (mt->pbFormat) { tt_CoTaskMemFree(mt->pbFormat); mt->pbFormat = nullptr; }
+    BYTE *fmt = mt->pbFormat;
+    tt::IUnknown *unk = mt->pUnk;
+    mt->pbFormat = nullptr;
     mt->cbFormat = 0;
-    if (mt->pUnk) { tt::com_release_safe(mt->pUnk); mt->pUnk = nullptr; }
+    mt->pUnk = nullptr;
+    if (fmt) tt_CoTaskMemFree(fmt);
+    tt::com_release_safe(unk);
+}
+
+static void release_out_pin_conn(IMemAllocator_ *&alloc, IMemInputPin_ *&input)
+{
+    IMemAllocator_ *a = alloc; alloc = nullptr;
+    IMemInputPin_ *in = input; input = nullptr;
+    tt::CallRefs refs;
+    if (in) refs.hold(in, [](void *p) { tt::com_release_safe(static_cast<IMemInputPin_ *>(p)); });
+    if (a) {
+        refs.hold(a, [](void *p) { tt::com_release_safe(static_cast<IMemAllocator_ *>(p)); });
+        if (tt_probe_com_slots(a, { 6 })) { tt::AppCall app; a->Decommit(); }
+    }
 }
 
 static HRESULT safe_mt_copy(AM_MEDIA_TYPE *dst, const AM_MEDIA_TYPE *src)
@@ -3722,12 +3738,7 @@ public:
     {
         rec_alloc_ref_.reset();
         rec_input_ref_.reset();
-        if (alloc_) {
-            if (tt_probe_com_slots(alloc_, { 6 })) { tt::AppCall app; alloc_->Decommit(); }
-            tt::com_release_safe(alloc_);
-            alloc_ = nullptr;
-        }
-        if (input_) { tt::com_release_safe(input_); input_ = nullptr; }
+        release_out_pin_conn(alloc_, input_);
     }
     HRESULT WINAPI EnumMediaTypes(IEnumMediaTypes_ **out) override
     {
@@ -3775,73 +3786,85 @@ public:
         if (fmt_kind_ == 7) {
             if (!peer || !tt_probe_com_iface(peer, 3, true)) return E_POINTER;
             /* AVI Mux output pin creates its own allocator (32 buffers, cbBuffer=0, align=1) and notifies read-only. */
+            IMemInputPin_ *in = nullptr;
             HRESULT qhr;
-            { tt::AppCall app; qhr = peer->QueryInterface(IID_IMemInputPin, (void **)&input_); }
-            if (qhr < 0 || !input_) { input_ = nullptr; return E_NOINTERFACE; }
-            if (!tt_probe_com_slots(input_, { 4, 5 })) { tt::com_release_safe(input_); input_ = nullptr; return E_NOINTERFACE; }
+            { tt::AppCall app; qhr = peer->QueryInterface(IID_IMemInputPin, (void **)&in); }
+            if (qhr < 0 || !in) return E_NOINTERFACE;
+            tt::CallRefs refs;
+            refs.hold(in, [](void *p) { tt::com_release_safe(static_cast<IMemInputPin_ *>(p)); });
+            if (!tt_probe_com_slots(in, { 4, 5 })) return E_NOINTERFACE;
             ALLOCATOR_PROPERTIES theirs{};
-            { tt::AppCall app; input_->GetAllocatorRequirements(&theirs); }
+            { tt::AppCall app; in->GetAllocatorRequirements(&theirs); }
             ALLOCATOR_PROPERTIES req{ 32, 0, 1, 0 }, act{};
             IMemAllocator_ *a = nullptr;
             if (co_create_helper(CLSID_MemoryAllocator, IID_IMemAllocator, (void **)&a) >= 0 && a) {
+                refs.hold(a, [](void *p) { tt::com_release_safe(static_cast<IMemAllocator_ *>(p)); });
                 HRESULT nhr = E_FAIL;
-                if (a->SetProperties(&req, &act) >= 0) { tt::AppCall app; nhr = input_->NotifyAllocator(a, TRUE); }
+                if (a->SetProperties(&req, &act) >= 0) { tt::AppCall app; nhr = in->NotifyAllocator(a, TRUE); }
                 if (nhr >= 0) {
+                    refs.give(a);
+                    refs.give(in);
+                    input_ = in;
                     alloc_ = a;
                     sync_conn_refs();
                     return S_OK;
                 }
-                a->Release();
             }
-            tt::com_release_safe(input_);
-            input_ = nullptr;
             return VFW_E_NO_ALLOCATOR;
         }
         if (fmt_kind_ == 13 && in_pin_) {
             if (!peer || !tt_probe_com_iface(peer, 3, true)) return E_POINTER;
             /* SmartTee shares its input pin's allocator with Capture and Preview outputs. */
+            IMemInputPin_ *in = nullptr;
             HRESULT qhr;
-            { tt::AppCall app; qhr = peer->QueryInterface(IID_IMemInputPin, (void **)&input_); }
-            if (qhr < 0 || !input_) { input_ = nullptr; return E_NOINTERFACE; }
-            if (!tt_probe_com_slots(input_, { 4 })) { tt::com_release_safe(input_); input_ = nullptr; return E_NOINTERFACE; }
+            { tt::AppCall app; qhr = peer->QueryInterface(IID_IMemInputPin, (void **)&in); }
+            if (qhr < 0 || !in) return E_NOINTERFACE;
+            tt::CallRefs refs;
+            refs.hold(in, [](void *p) { tt::com_release_safe(static_cast<IMemInputPin_ *>(p)); });
+            if (!tt_probe_com_slots(in, { 4 })) return E_NOINTERFACE;
             IMemAllocator_ *a = nullptr;
             if (static_cast<ds::InputPin *>(in_pin_)->mem_.GetAllocator(&a) >= 0 && a) {
+                refs.hold(a, [](void *p) { tt::com_release_safe(static_cast<IMemAllocator_ *>(p)); });
                 HRESULT nhr;
-                { tt::AppCall app; nhr = input_->NotifyAllocator(a, FALSE); }
+                { tt::AppCall app; nhr = in->NotifyAllocator(a, FALSE); }
                 if (nhr >= 0) {
+                    refs.give(a);
+                    refs.give(in);
+                    input_ = in;
                     alloc_ = a;
                     sync_conn_refs();
                     return S_OK;
                 }
-                tt::com_release_safe(a);
             }
-            tt::com_release_safe(input_);
-            input_ = nullptr;
             return VFW_E_NO_ALLOCATOR;
         }
         if (fmt_kind_ == 8) {
             if (!peer || !tt_probe_com_iface(peer, 3, true)) return E_POINTER;
             /* AudioRecord always uses its own MemoryAllocator (ignoring downstream GetAllocator). */
+            IMemInputPin_ *in = nullptr;
             HRESULT qhr;
-            { tt::AppCall app; qhr = peer->QueryInterface(IID_IMemInputPin, (void **)&input_); }
-            if (qhr < 0 || !input_) { input_ = nullptr; return E_NOINTERFACE; }
-            if (!tt_probe_com_slots(input_, { 4 })) { tt::com_release_safe(input_); input_ = nullptr; return E_NOINTERFACE; }
+            { tt::AppCall app; qhr = peer->QueryInterface(IID_IMemInputPin, (void **)&in); }
+            if (qhr < 0 || !in) return E_NOINTERFACE;
+            tt::CallRefs refs;
+            refs.hold(in, [](void *p) { tt::com_release_safe(static_cast<IMemInputPin_ *>(p)); });
+            if (!tt_probe_com_slots(in, { 4 })) return E_NOINTERFACE;
             ALLOCATOR_PROPERTIES req{}, act{};
             buffer_props(&req);
             if (req.cbAlign <= 0) req.cbAlign = 1;
             IMemAllocator_ *a = nullptr;
             if (co_create_helper(CLSID_MemoryAllocator, IID_IMemAllocator, (void **)&a) >= 0 && a) {
+                refs.hold(a, [](void *p) { tt::com_release_safe(static_cast<IMemAllocator_ *>(p)); });
                 HRESULT nhr = E_FAIL;
-                if (a->SetProperties(&req, &act) >= 0) { tt::AppCall app; nhr = input_->NotifyAllocator(a, FALSE); }
+                if (a->SetProperties(&req, &act) >= 0) { tt::AppCall app; nhr = in->NotifyAllocator(a, FALSE); }
                 if (nhr >= 0) {
+                    refs.give(a);
+                    refs.give(in);
+                    input_ = in;
                     alloc_ = a;
                     sync_conn_refs();
                     return S_OK;
                 }
-                a->Release();
             }
-            tt::com_release_safe(input_);
-            input_ = nullptr;
             return VFW_E_NO_ALLOCATOR;
         }
         HRESULT hr = ds::OutputPin::on_connect(peer);
@@ -6275,12 +6298,7 @@ public:
     ~PullSplitterOutPin() override
     {
         for (auto &m : types_) ds::mt_free(&m);
-        if (alloc_) {
-            if (tt_probe_com_slots(alloc_, { 6 })) { tt::AppCall app; alloc_->Decommit(); }
-            tt::com_release_safe(alloc_);
-            alloc_ = nullptr;
-        }
-        if (input_) { tt::com_release_safe(input_); input_ = nullptr; }
+        release_out_pin_conn(alloc_, input_);
     }
     void add_type(const AM_MEDIA_TYPE &mt)
     {
@@ -13476,7 +13494,7 @@ public:
         IEnumPins_ *ep = nullptr;
         HRESULT ehr;
         { tt::AppCall app; ehr = flt->EnumPins(&ep); }
-        if (ehr < 0 || !ep || !tt_probe_com_slots(ep, { 3 })) { tt::com_release_safe(ep); return E_FAIL; }
+        if (ehr < 0 || !ep || !tt_probe_com_slots(ep, { 3 })) { if (ehr >= 0 && ep) tt::com_release_safe(ep); return E_FAIL; }
         IPin_ *p = nullptr;
         for (;;) {
             HRESULT nhr;
@@ -13618,7 +13636,7 @@ public:
         IEnumMediaTypes_ *em = nullptr;
         HRESULT ehr;
         { tt::AppCall app; ehr = p->EnumMediaTypes(&em); }
-        if (ehr < 0 || !em || !tt_probe_com_slots(em, { 3 })) { tt::com_release_safe(em); return false; }
+        if (ehr < 0 || !em || !tt_probe_com_slots(em, { 3 })) { if (ehr >= 0 && em) tt::com_release_safe(em); return false; }
         AM_MEDIA_TYPE *mt = nullptr;
         bool matched = false;
         for (;;) {
@@ -13641,7 +13659,7 @@ public:
         IEnumPins_ *ep = nullptr;
         HRESULT ehr;
         { tt::AppCall app; ehr = flt->EnumPins(&ep); }
-        if (ehr < 0 || !ep || !tt_probe_com_slots(ep, { 3 })) { tt::com_release_safe(ep); return E_FAIL; }
+        if (ehr < 0 || !ep || !tt_probe_com_slots(ep, { 3 })) { if (ehr >= 0 && ep) tt::com_release_safe(ep); return E_FAIL; }
         IPin_ *p = nullptr;
         for (;;) {
             HRESULT nhr;
@@ -13975,7 +13993,7 @@ public:
         HRESULT hr;
         { tt::AppCall app; hr = flt->EnumPins(&ep); }
         tt::com_release_safe(flt);
-        if (hr < 0 || !ep || !tt_probe_com_slots(ep, { 3 })) { tt::com_release_safe(ep); return E_FAIL; }
+        if (hr < 0 || !ep || !tt_probe_com_slots(ep, { 3 })) { if (hr >= 0 && ep) tt::com_release_safe(ep); return E_FAIL; }
         IPin_ *p = nullptr;
         int idx = 0;
         for (;;) {
@@ -14792,12 +14810,7 @@ public:
         : ds::OutputPin(f, name), wrapper_(f), seeking_(this, in_pin), position_(this, &seeking_), stream_idx_(idx) {}   /* M11: the pin, not the filter */
     ~DmoOutPin() override
     {
-        if (alloc_) {
-            if (tt_probe_com_slots(alloc_, { 6 })) { tt::AppCall app; alloc_->Decommit(); }
-            tt::com_release_safe(alloc_);
-            alloc_ = nullptr;
-        }
-        if (input_) { tt::com_release_safe(input_); input_ = nullptr; }
+        release_out_pin_conn(alloc_, input_);
     }
     HRESULT check_type(const AM_MEDIA_TYPE *mt) override
     {
@@ -15240,12 +15253,7 @@ public:
     {
         alloc_ref_.reset();
         input_ref_.reset();
-        if (alloc_) {
-            if (tt_probe_com_slots(alloc_, { 6 })) { tt::AppCall app; alloc_->Decommit(); }
-            tt::com_release_safe(alloc_);
-            alloc_ = nullptr;
-        }
-        if (input_) { tt::com_release_safe(input_); input_ = nullptr; }
+        release_out_pin_conn(alloc_, input_);
     }
     HRESULT on_connect(IPin_ *peer) override
     {
@@ -19187,7 +19195,7 @@ public:
         IWMPPlaylist_ *pl = nullptr;
         HRESULT qhr;
         { tt::AppCall app; qhr = p->QueryInterface(IID_IWMPPlaylist_, (void **)&pl); }
-        if (qhr < 0 || !pl || !tt_probe_com_iface(pl, 3, true)) { tt::com_release_safe(pl); return E_INVALIDARG; }
+        if (qhr < 0 || !pl || !tt_probe_com_iface(pl, 3, true)) { if (qhr >= 0 && pl) tt::com_release_safe(pl); return E_INVALIDARG; }
         std::shared_ptr<IWMPPlaylist_> sp = make_com_shared(pl, false);   /* M6: this playlist, items and all */
         std::shared_ptr<IWMPPlaylist_> old;
         pthread_mutex_lock(&lock_);

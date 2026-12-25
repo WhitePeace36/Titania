@@ -13850,3 +13850,13 @@ src/oleaut32_ext.cpp                 ^test_sib_com_ole_1440\b
 src/urlmon.cpp                       ^test_sib_com_ole_1440\b
 src/orpc.cpp                         ^test_sib_com_ole_1440\b
 tests/test_sib_com_ole_1440.c        ^test_sib_com_ole_1440\b
+# test_sib_com_media_1440: SIB-COM-4/5/7/9/11/13 DirectShow & MF clear-before-release + dirty-*out
+src/dshow_base.cpp                   ^test_sib_com_media_1440\b
+src/dshow_classes.cpp                ^test_sib_com_media_1440\b
+src/qedit.cpp                        ^test_sib_com_media_1440\b
+src/quartz.cpp                       ^test_sib_com_media_1440\b
+src/mfplay.cpp                       ^test_sib_com_media_1440\b
+src/mfsession.cpp                    ^test_sib_com_media_1440\b
+src/mftransform.cpp                  ^test_sib_com_media_1440\b
+src/mfengine.cpp                     ^test_sib_com_media_1440\b
+tests/test_sib_com_media_1440.c      ^test_sib_com_media_1440\b
