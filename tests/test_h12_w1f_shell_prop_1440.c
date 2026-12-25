@@ -101,6 +101,9 @@ typedef struct ReentStream {
     LONG refs;
     IUnknown *target_to_release;
     int released_once;
+    int rel_in_qi;
+    int av_in_write;
+    ULONG written_total;
     const BYTE *data;
     ULONG len;
     ULONG pos;
@@ -108,9 +111,14 @@ typedef struct ReentStream {
 
 static HRESULT STDMETHODCALLTYPE rstm_qi(ISequentialStream *s, REFIID riid, void **out)
 {
+    ReentStream *r = (ReentStream *)s;
+    if (r->rel_in_qi && !r->released_once && r->target_to_release) {
+        r->released_once = 1;
+        IUnknown_Release(r->target_to_release);
+    }
     if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_ISequentialStream) || IsEqualIID(riid, &IID_IStream)) {
         *out = s;
-        InterlockedIncrement(&((ReentStream *)s)->refs);
+        InterlockedIncrement(&r->refs);
         return S_OK;
     }
     *out = NULL;
@@ -121,7 +129,7 @@ static ULONG STDMETHODCALLTYPE rstm_rel(ISequentialStream *s) { return (ULONG)In
 static HRESULT STDMETHODCALLTYPE rstm_read(ISequentialStream *s, void *pv, ULONG cb, ULONG *pcbRead)
 {
     ReentStream *r = (ReentStream *)s;
-    if (!r->released_once && r->target_to_release) {
+    if (!r->rel_in_qi && !r->released_once && r->target_to_release) {
         r->released_once = 1;
         IUnknown_Release(r->target_to_release);
     }
@@ -133,8 +141,12 @@ static HRESULT STDMETHODCALLTYPE rstm_read(ISequentialStream *s, void *pv, ULONG
 }
 static HRESULT STDMETHODCALLTYPE rstm_write(ISequentialStream *s, const void *pv, ULONG cb, ULONG *pcbWritten)
 {
-    (void)s; (void)pv; (void)cb; (void)pcbWritten;
-    return E_NOTIMPL;
+    ReentStream *r = (ReentStream *)s;
+    (void)pv;
+    if (r->av_in_write) trigger_guest_av();
+    r->written_total += cb;
+    if (pcbWritten) *pcbWritten = cb;
+    return S_OK;
 }
 static const ISequentialStreamVtbl g_rstm_vtbl = { rstm_qi, rstm_ar, rstm_rel, rstm_read, rstm_write };
 
@@ -251,7 +263,7 @@ static void test_h12s_2_self_pin(void)
     if (nmk) {
         BYTE raw[sizeof(GUID) + 8];
         memset(raw, 0, sizeof(raw));
-        ReentStream stm = { &g_rstm_vtbl, 1, (IUnknown *)nmk, 0, raw, (ULONG)sizeof(raw), 0 };
+        ReentStream stm = { &g_rstm_vtbl, 1, (IUnknown *)nmk, 0, 0, 0, 0, raw, (ULONG)sizeof(raw), 0 };
         hr = IPersistStream_Load(nmk, (IStream *)&stm);
         CHECKHR(hr, S_OK);
         CHECK(stm.released_once == 1);
@@ -263,11 +275,39 @@ static void test_h12s_2_self_pin(void)
     CHECKHR(hr, S_OK);
     if (xdoc) {
         static const char xml[] = "<root/>";
-        ReentStream stm = { &g_rstm_vtbl, 1, (IUnknown *)xdoc, 0, (const BYTE *)xml, (ULONG)(sizeof(xml) - 1), 0 };
+        ReentStream stm = { &g_rstm_vtbl, 1, (IUnknown *)xdoc, 0, 0, 0, 0, (const BYTE *)xml, (ULONG)(sizeof(xml) - 1), 0 };
         hr = IPersistStreamInit_Load(xdoc, (IStream *)&stm);
         CHECKHR(hr, S_OK);
         CHECK(stm.released_once == 1);
         CHECK(stm.refs == 1);
+    }
+
+    /* 5b. XMLDocument::save_to_stream re-entrant Release in QI + SEH unwind in Write (R1 finding #1) */
+    IPersistStreamInit *xdoc_s = NULL;
+    hr = CoCreateInstance(&MY_CLSID_XMLDocument, NULL, CLSCTX_INPROC_SERVER, &MY_IID_IPersistStreamInit, (void **)&xdoc_s);
+    CHECKHR(hr, S_OK);
+    if (xdoc_s) {
+        ReentStream sstm = { &g_rstm_vtbl, 1, (IUnknown *)xdoc_s, 0, 1, 0, 0, NULL, 0, 0 };
+        hr = IPersistStreamInit_Save(xdoc_s, (IStream *)&sstm, FALSE);
+        CHECKHR(hr, S_OK);
+        CHECK(sstm.released_once == 1);
+        CHECK(sstm.written_total > 0);
+        CHECK(sstm.refs == 1);
+    }
+    IPersistStreamInit *xdoc_av = NULL;
+    hr = CoCreateInstance(&MY_CLSID_XMLDocument, NULL, CLSCTX_INPROC_SERVER, &MY_IID_IPersistStreamInit, (void **)&xdoc_av);
+    CHECKHR(hr, S_OK);
+    if (xdoc_av) {
+        ReentStream avstm = { &g_rstm_vtbl, 1, NULL, 0, 0, 1, 0, NULL, 0, 0 };
+        if (setjmp(g_veh_jb) == 0) {
+            g_veh_armed = 1;
+            IPersistStreamInit_Save(xdoc_av, (IStream *)&avstm, FALSE);
+            g_veh_armed = 0;
+            CHECK(0 && "expected guest AV from Write");
+        } else {
+            CHECK(avstm.refs == 1);
+        }
+        IPersistStreamInit_Release(xdoc_av);
     }
 
     /* 6. HolderObj::AllocResource & FreeResource re-entrant Release */
@@ -569,6 +609,81 @@ static HRESULT STDMETHODCALLTYPE ft_allow_av(void *s, void *r)
 }
 static const void *const g_ft_vtbl[] = { (void *)ft_qi, (void *)ft_ar, (void *)ft_rel, (void *)ft_allow_av };
 
+/* R1 finding #2 mocks for AccessibleObjectFromEvent */
+typedef struct EvtChildAcc {
+    const void *const *lpVtbl;
+    LONG refs;
+} EvtChildAcc;
+static ULONG STDMETHODCALLTYPE eca_rel(void *s) { return (ULONG)InterlockedDecrement(&((EvtChildAcc *)s)->refs); }
+/* Intentionally NULL AddRef (slot 1): AccDAWrapper must adopt caller's ref without calling AddRef or double-Releasing */
+static const void *const g_eca_sparse_vtbl[3] = { NULL, NULL, (void *)eca_rel };
+
+typedef struct EvtChildDisp {
+    const void *const *lpVtbl;
+    LONG refs;
+    EvtChildAcc *ret_acc;
+    int av_on_rel;
+} EvtChildDisp;
+static HRESULT STDMETHODCALLTYPE ecd_qi(void *s, REFIID r, void **o)
+{
+    EvtChildDisp *d = (EvtChildDisp *)s;
+    if (IsEqualIID(r, &IID_IAccessible) && d->ret_acc) {
+        InterlockedIncrement(&d->ret_acc->refs);
+        *o = d->ret_acc;
+        return S_OK;
+    }
+    *o = NULL; return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE ecd_ar(void *s) { return (ULONG)InterlockedIncrement(&((EvtChildDisp *)s)->refs); }
+static ULONG STDMETHODCALLTYPE ecd_rel(void *s)
+{
+    EvtChildDisp *d = (EvtChildDisp *)s;
+    ULONG n = (ULONG)InterlockedDecrement(&d->refs);
+    if (d->av_on_rel) { d->av_on_rel = 0; trigger_guest_av(); }
+    return n;
+}
+static const void *const g_ecd_vtbl[3] = { (void *)ecd_qi, (void *)ecd_ar, (void *)ecd_rel };
+
+typedef struct EvtParentAcc {
+    const void *const *lpVtbl;
+    LONG refs;
+    EvtChildDisp *child;
+} EvtParentAcc;
+static HRESULT STDMETHODCALLTYPE epa_qi(void *s, REFIID r, void **o)
+{
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IDispatch) || IsEqualIID(r, &IID_IAccessible)) {
+        InterlockedIncrement(&((EvtParentAcc *)s)->refs);
+        *o = s;
+        return S_OK;
+    }
+    *o = NULL; return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE epa_ar(void *s) { return (ULONG)InterlockedIncrement(&((EvtParentAcc *)s)->refs); }
+static ULONG STDMETHODCALLTYPE epa_rel(void *s) { return (ULONG)InterlockedDecrement(&((EvtParentAcc *)s)->refs); }
+static HRESULT STDMETHODCALLTYPE epa_get_child(void *s, VARIANT v, IDispatch **out)
+{
+    (void)v;
+    EvtParentAcc *p = (EvtParentAcc *)s;
+    InterlockedIncrement(&p->child->refs);
+    *out = (IDispatch *)p->child;
+    return S_OK;
+}
+static const void *const g_epa_vtbl[10] = {
+    (void *)epa_qi, (void *)epa_ar, (void *)epa_rel,
+    NULL, NULL, NULL, NULL, NULL, NULL, (void *)epa_get_child
+};
+
+typedef LRESULT (WINAPI *pLresEvt)(REFIID, WPARAM, IUnknown *);
+static pLresEvt g_evt_lres;
+static EvtParentAcc *g_evt_parent;
+
+static LRESULT CALLBACK evt_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_GETOBJECT && (DWORD)lp == (DWORD)OBJID_CLIENT && g_evt_lres && g_evt_parent)
+        return g_evt_lres(&IID_IAccessible, wp, (IUnknown *)g_evt_parent);
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
 static void test_shell_ext(int do_fifo)
 {
     /* H12S-3: ReleaseStgMedium unprobed m & bogus pUnkForRelease */
@@ -640,6 +755,53 @@ static void test_shell_ext(int do_fifo)
             void *out = NULL;
             CHECKHR(fnObj(0x00012345, &IID_IUnknown, 0, &out), E_FAIL);
             CHECK(out == NULL);
+        }
+
+        /* R1 finding #2: AccessibleObjectFromEvent child_acc SEH leak & AccDAWrapper adopt-ref (no AddRef/double-Release) */
+        typedef HRESULT (WINAPI *pAccFromEvt)(HWND, DWORD, DWORD, IAccessible **, VARIANT *);
+        pAccFromEvt fnEvt = (pAccFromEvt)GetProcAddress(hAcc, "AccessibleObjectFromEvent");
+        if (fnEvt && fnLres) {
+            WNDCLASSW wc;
+            memset(&wc, 0, sizeof(wc));
+            wc.lpfnWndProc = evt_wndproc;
+            wc.hInstance = GetModuleHandleW(NULL);
+            wc.lpszClassName = L"TT_H12W1F_AccEvtCls";
+            RegisterClassW(&wc);
+            HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"", WS_POPUP, 0, 0, 10, 10, NULL, NULL, wc.hInstance, NULL);
+            CHECK(hwnd != NULL);
+            if (hwnd) {
+                EvtChildAcc cacc = { g_eca_sparse_vtbl, 1 };
+                EvtChildDisp cdisp = { g_ecd_vtbl, 1, &cacc, 0 };
+                EvtParentAcc pacc = { g_epa_vtbl, 1, &cdisp };
+                g_evt_lres = fnLres;
+                g_evt_parent = &pacc;
+
+                /* (a) Sparse child_acc (NULL slot 1 AddRef): AccDAWrapper adopts caller's ref; single Release returns refs to 1 */
+                IAccessible *out_acc = NULL;
+                VARIANT vch; VariantInit(&vch);
+                CHECKHR(fnEvt(hwnd, (DWORD)OBJID_CLIENT, 1, &out_acc, &vch), S_OK);
+                CHECK(out_acc != NULL);
+                CHECK(cacc.refs == 2);
+                if (out_acc) IAccessible_Release(out_acc);
+                CHECK(cacc.refs == 1);
+
+                /* (b) SEH unwind in child->Release() after child->QI succeeded must NOT leak child_acc */
+                cdisp.av_on_rel = 1;
+                out_acc = NULL;
+                VariantInit(&vch);
+                if (setjmp(g_veh_jb) == 0) {
+                    g_veh_armed = 1;
+                    fnEvt(hwnd, (DWORD)OBJID_CLIENT, 1, &out_acc, &vch);
+                    g_veh_armed = 0;
+                    CHECK(0 && "expected guest AV from child->Release()");
+                } else {
+                    CHECK(cacc.refs == 1);
+                    CHECK(cdisp.refs == 1);
+                }
+
+                g_evt_parent = NULL;
+                DestroyWindow(hwnd);
+            }
         }
         FreeLibrary(hAcc);
     }

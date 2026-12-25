@@ -3999,6 +3999,7 @@ public:
     HRESULT save_to_stream(IUnknown *pStm)
     {
         if (!pStm || !tt_probe_com_iface(pStm, 3, true)) return E_INVALIDARG;
+        SelfPin pin(this);
         ISequentialStream_ *ss = nullptr;
         HRESULT hr = E_NOINTERFACE;
         {
@@ -4007,14 +4008,16 @@ public:
             if (hr < 0 || !ss) hr = pStm->QueryInterface(IID_IStream_, (void **)&ss);
         }
         if (hr < 0 || !ss) return hr < 0 ? hr : E_NOINTERFACE;
-        if (!tt_probe_com_iface(ss, 5, true)) { if (tt_probe_com_iface(ss, 3, true)) { tt::AppCall app; ss->Release(); } return E_INVALIDARG; }
+        if (!tt_probe_com_iface(ss, 5, true)) { tt::com_release_safe(ss); return E_INVALIDARG; }
+        tt::UnwindUndo ss_undo(static_cast<void *>(ss), [](void *p) { tt::com_release_safe(static_cast<ISequentialStream_ *>(p)); });
         std::shared_ptr<XmlNode> r;
         { tt::ScopedLock lk(mu_); r = root_; }
         std::string out = "<?xml version=\"1.0\"?>\r\n";
         if (r) serialize_xml_node(r, &out);
         ULONG written = 0;
         { tt::AppCall app; hr = ss->Write(out.data(), (ULONG)out.size(), &written); }
-        { tt::AppCall app; ss->Release(); }
+        ss_undo.end();
+        tt::com_release_safe(ss);
         return hr;
     }
 

@@ -5613,7 +5613,7 @@ static WINAPI HRESULT tt_StgSerializePropVariant(const PROPVARIANT *ppropvar, vo
     case VT_LPWSTR: {
         constexpr size_t kMaxWchars = (kMaxStgPropBytes - 16) / sizeof(WCHAR);
         if (v.pwszVal) {
-            if (!tt_safe_cwcsnlen(v.pwszVal, kMaxWchars + 1, &wlen)) return E_INVALIDARG_;
+            if (!tt_safe_wcsnlen(v.pwszVal, kMaxWchars + 1, &wlen)) return E_INVALIDARG_;
             if (wlen > kMaxWchars) return E_OUTOFMEMORY_;
         }
         size_t payload = (wlen + 1) * sizeof(WCHAR);

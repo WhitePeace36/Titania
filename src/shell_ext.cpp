@@ -5725,7 +5725,8 @@ class AccDAWrapper final : public IAccessible_acc {
         return fn(inner_);
     }
 public:
-    explicit AccDAWrapper(IAccessible_acc *inner) : inner_(inner) { if (inner_) tt::com_addref_safe(inner_); }
+    /* Adopts caller's already-owned reference to inner (no guest AddRef inside new). */
+    explicit AccDAWrapper(IAccessible_acc *inner) : inner_(inner) {}
     ~AccDAWrapper() { if (inner_) tt::com_release_safe(inner_); }
     IAccessible_acc *inner() const { return inner_; }
 
@@ -6267,16 +6268,18 @@ static WINAPI HRESULT tt_AccessibleObjectFromEvent(HWND hwnd, DWORD dwId, DWORD 
             tt::AppCall app;
             qhr = child->QueryInterface(IID_IAccessible_acc, (void **)&child_acc);
         }
+        if (qhr >= 0 && child_acc) refs.hold(child_acc, acc_com_rel);
         refs.undo(child);
         refs.undo(acc);
         if (qhr < 0 || !child_acc) return qhr < 0 ? qhr : E_NOINTERFACE;
         if (hr == S_OK) {
             AccDAWrapper *wrap = new (std::nothrow) AccDAWrapper(child_acc);
-            tt::com_release_safe(child_acc);
             if (!wrap) return E_OUTOFMEMORY;
+            refs.give(child_acc);
             *ppacc = wrap;
         } else {
             /* Win11 returns the child directly without DA wrapper when get_accChild returned S_FALSE. */
+            refs.give(child_acc);
             *ppacc = child_acc;
         }
         AccVar_ v = {}; v.vt = VT_I4; v.lVal = CHILDID_SELF_;
@@ -6284,8 +6287,8 @@ static WINAPI HRESULT tt_AccessibleObjectFromEvent(HWND hwnd, DWORD dwId, DWORD 
         return S_OK;
     }
     AccDAWrapper *wrap = new (std::nothrow) AccDAWrapper(acc);
-    refs.undo(acc);
     if (!wrap) return E_OUTOFMEMORY;
+    refs.give(acc);
     *ppacc = wrap;
     AccVar_ v = {}; v.vt = VT_I4; v.lVal = (LONG)dwChildId;
     memcpy(pvarChild, &v, sizeof v);
