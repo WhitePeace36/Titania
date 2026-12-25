@@ -520,6 +520,25 @@ void tt_layered_compose(tt_window *w)
     if (has) pixman_region32_fini(&clip);
     tt_layered_sync_input_region(w);
 }
+static tt_window *layered_toplevel(tt_window *w)
+{
+    for (int d = 0; d < 64 && w && tt_is_child(w); d++) {
+        tt_window *p = tt_window_get(w->parent);
+        if (!p) break;
+        w = p;
+    }
+    return w;
+}
+/* Commit a compose-only change on an already-drawn layered window off-lock: use wp_alpha_modifier_v1
+ * when only constant alpha changed, otherwise re-present the existing GDI surface backing. */
+static void layered_commit_compose(tt_window *w, bool alpha_only)
+{
+    tt_window *top = layered_toplevel(w);
+    if (!top) return;
+    struct tt_wl_window *wl = __atomic_load_n(&top->wl, __ATOMIC_ACQUIRE);
+    if (alpha_only && top == w && wl && tt_wl_commit_alpha(wl)) return;
+    tt_gdi_window_glass(top->hwnd, tt_window_glass(top) == 1);
+}
 void tt_layered_exstyle(tt_window *w, DWORD old_ex)
 {
     DWORD cur_ex = w->exstyle;
@@ -529,12 +548,28 @@ void tt_layered_exstyle(tt_window *w, DWORD old_ex)
             tt_layered_sync_input_region(w);
         return;
     }
+    bool px_chg = false, ca_chg = false;
     if (!(cur_ex & WS_EX_LAYERED_)) {
+        uint8_t lws = __atomic_load_n(&w->lw_state, __ATOMIC_ACQUIRE);
+        uint8_t lwf = __atomic_load_n(&w->lw_flags, __ATOMIC_ACQUIRE);
+        uint8_t lwa = __atomic_load_n(&w->lw_alpha, __ATOMIC_RELAXED);
+        if (tt_is_child(w)) {
+            px_chg = lws != 0;
+        } else if (lws == 1) {
+            px_chg = (lwf & LWA_COLORKEY_) != 0;
+            ca_chg = (lwf & LWA_ALPHA_) && lwa < 255;
+        } else if (lws == 2) {
+            uint8_t uf = __atomic_load_n(&w->ulw_flags, __ATOMIC_ACQUIRE);
+            px_chg = ((uf & ULW_ALPHA_) && w->ulw_pixel_alpha) ||
+                     (uf & (ULW_COLORKEY_ | W_F_SHEET | W_F_BLUR)) ||
+                     (cur_ex & 0x00200000u /* WS_EX_NOREDIRECTIONBITMAP */);
+            ca_chg = (uf & ULW_ALPHA_) && w->ulw_alpha < 255;
+        } else if (!(__atomic_load_n(&w->ulw_flags, __ATOMIC_ACQUIRE) & W_F_LATE)) {
+            px_chg = true;
+        }
         /* Win11: removing WS_EX_LAYERED resets attributes (GetLayeredWindowAttributes fails),
          * while alpha==0 click-through persists until SetWindowPos/SWP_FRAMECHANGED (input.c:4579). */
-        bool zero_alpha = __atomic_load_n(&w->lw_state, __ATOMIC_ACQUIRE) == 1 &&
-                          (__atomic_load_n(&w->lw_flags, __ATOMIC_ACQUIRE) & LWA_ALPHA_) &&
-                          __atomic_load_n(&w->lw_alpha, __ATOMIC_RELAXED) == 0;
+        bool zero_alpha = lws == 1 && (lwf & LWA_ALPHA_) && lwa == 0;
         __atomic_store_n(&w->lw_flags, zero_alpha ? (uint8_t)0x80u : (uint8_t)0u, __ATOMIC_RELEASE);
         __atomic_store_n(&w->lw_state, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&w->lw_alpha, 0, __ATOMIC_RELAXED);
@@ -546,6 +581,10 @@ void tt_layered_exstyle(tt_window *w, DWORD old_ex)
     tt_gdi_lock_update_changed(w->hwnd);
     tt_xembed_relayout();   /* children of other processes: whether what they draw shows */
     tt_layered_compose(w);
+    if (tt_is_child(w)) {
+        if (tt_window *top = layered_toplevel(w); top && top != w) tt_layered_compose(top);
+    }
+    if (px_chg || ca_chg) layered_commit_compose(w, !px_chg);
 }
 static WINAPI BOOL tt_SetLayeredWindowAttributes(HWND h, DWORD key, BYTE alpha, DWORD flags)
 {
@@ -612,22 +651,50 @@ static BOOL update_layered(HWND h, POINT *pt, SIZE *sz, HDC src, POINT *spt, DWO
             tt_rect_store(&w->client, nc);
             tt_gdi_window_resized(h);
         }
+        if (struct tt_wl_window *wl = __atomic_load_n(&w->wl, __ATOMIC_ACQUIRE); wl && !tt_is_child(w) && !w->wl_parked) {
+            if (w->wl_popup) tt_wl_popup_update(wl);
+            else if (!tt_wl_layer_update(wl) && (dw || dh) && !w->minimized) {
+                RECT sr; tt_window_surface_rect(w, &sr);
+                tt_wl_set_app_size(wl, (int)(sr.right - sr.left), (int)(sr.bottom - sr.top),
+                                   (w->style & 0x00040000u /* WS_THICKFRAME */) || w->fullscreen);
+            }
+        }
     }
     bool drawn = __atomic_load_n(&w->lw_state, __ATOMIC_ACQUIRE) == 2;
-    __atomic_and_fetch(&w->ulw_flags, (uint8_t)(W_F_LATE | W_F_SHEET | W_F_BLUR | (drawn ? ULW_F_DRAWN : 0)), __ATOMIC_ACQ_REL);
-    __atomic_or_fetch(&w->ulw_flags, (uint8_t)(flags & (ULW_COLORKEY_ | ULW_ALPHA_ | ULW_OPAQUE_)), __ATOMIC_RELEASE);
-    w->ulw_key = key;
-    w->ulw_alpha = (flags & ULW_ALPHA_) && bf ? bf[2] : 255;               /* BLENDFUNCTION.SourceConstantAlpha */
-    w->ulw_pixel_alpha = (flags & ULW_ALPHA_) && bf && (bf[3] & 1);       /* AlphaFormat AC_SRC_ALPHA */
+    uint8_t old_uf = __atomic_load_n(&w->ulw_flags, __ATOMIC_ACQUIRE);
+    bool has_drawn = drawn && (old_uf & ULW_F_DRAWN) != 0;
+    int old_ca = (drawn && (old_uf & ULW_ALPHA_)) ? w->ulw_alpha : 255;
+    bool old_pa = drawn && (old_uf & ULW_ALPHA_) && w->ulw_pixel_alpha;
+    uint32_t old_key = (drawn && (old_uf & ULW_COLORKEY_)) ? (w->ulw_key & 0xFFFFFFu) : ~0u;
+    DWORD mode = flags & (ULW_COLORKEY_ | ULW_ALPHA_ | ULW_OPAQUE_);
+    if (!drawn || mode) {
+        __atomic_and_fetch(&w->ulw_flags, (uint8_t)(W_F_LATE | W_F_SHEET | W_F_BLUR | (drawn ? ULW_F_DRAWN : 0)), __ATOMIC_ACQ_REL);
+        __atomic_or_fetch(&w->ulw_flags, (uint8_t)mode, __ATOMIC_RELEASE);
+        w->ulw_key = key;
+        w->ulw_alpha = (flags & ULW_ALPHA_) && bf ? bf[2] : 255;               /* BLENDFUNCTION.SourceConstantAlpha */
+        w->ulw_pixel_alpha = (flags & ULW_ALPHA_) && bf && (bf[3] & 1);       /* AlphaFormat AC_SRC_ALPHA */
+    }
     __atomic_store_n(&w->lw_state, 2, __ATOMIC_RELEASE);
     if (!drawn) tt_xembed_relayout();
     tt_layered_compose(w);
+    uint8_t new_uf = __atomic_load_n(&w->ulw_flags, __ATOMIC_ACQUIRE);
+    int new_ca = (new_uf & ULW_ALPHA_) ? w->ulw_alpha : 255;
+    bool new_pa = (new_uf & ULW_ALPHA_) && w->ulw_pixel_alpha;
+    uint32_t new_key = (new_uf & ULW_COLORKEY_) ? (w->ulw_key & 0xFFFFFFu) : ~0u;
+    bool px_same = (new_pa == old_pa && new_key == old_key);
+    bool compose_chg = !px_same || (new_ca != old_ca);
     /* only moved, or no size before the first picture (recorded, sweep121 q1440.top.UpdateLayeredWindow.first_no_size) */
-    if (!src || (!sz && !(__atomic_load_n(&w->ulw_flags, __ATOMIC_ACQUIRE) & ULW_F_DRAWN))) return TRUE;
+    if (!src || (!sz && !has_drawn)) {
+        if (has_drawn && compose_chg) layered_commit_compose(w, px_same);
+        return TRUE;
+    }
     int cx = sz ? sz->cx : cur_w, cy = sz ? sz->cy : cur_h;
     RECT d = { 0, 0, cx, cy };
     if (dirty) { d.left = std::max(0L, (long)dirty->left); d.top = std::max(0L, (long)dirty->top); d.right = std::min((long)cx, (long)dirty->right); d.bottom = std::min((long)cy, (long)dirty->bottom); }
-    if (d.right <= d.left || d.bottom <= d.top) return TRUE;
+    if (d.right <= d.left || d.bottom <= d.top) {
+        if (has_drawn && compose_chg) layered_commit_compose(w, px_same);
+        return TRUE;
+    }
     HDC wdc = tt_gdi_ulw_dc(h, sz != nullptr);
     if (!wdc) return FALSE;
     /* the first picture: what GDI left in the window's surface has no alpha (bug: a new surface's 0x00FFFFFF, outside

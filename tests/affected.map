@@ -13824,3 +13824,10 @@ src/user32_hooks.cpp                       ^test_h13_sib_pack2_1440\b
 src/wbemdisp.cpp                           ^test_h13_sib_pack2_1440\b
 src/gdi_region.cpp                         ^test_h13_sib_pack2_1440\b
 tests/test_h13_sib_pack2_1440.c            ^test_h13_sib_pack2_1440\b
+# test_sib_layered_1440: SIB-PRES-1/2/3 layered-window Wayland presentation
+src/user32_ext.cpp                   ^test_sib_layered_1440\b
+src/user32_geom.cpp                  ^test_sib_layered_1440\b
+src/wayland_surface.cpp              ^test_sib_layered_1440\b
+src/wayland_popup.cpp                ^test_sib_layered_1440\b
+src/gdi_region.cpp                   ^test_sib_layered_1440\b
+tests/test_sib_layered_1440.c        ^test_sib_layered_1440\b
