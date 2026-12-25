@@ -100,15 +100,7 @@ fi
 mkdir -p "$out_dir"
 out_dir=$(CDPATH= cd -- "$out_dir" && pwd -P)
 
-# Dynamic build cores: 0 other makes -> all cores, 1 -> 6, 2+ -> 4
-other=$(pgrep -x make 2>/dev/null | wc -l || echo 0)
-if [ "$other" -eq 0 ]; then
-    jobs=$(nproc 2>/dev/null || echo 1)
-elif [ "$other" -eq 1 ]; then
-    jobs=6
-else
-    jobs=4
-fi
+jobs=${JOBS:-$(nproc 2>/dev/null || echo 1)}
 
 stage_local_tree() {
     dst=$1
@@ -258,10 +250,9 @@ build_arch() {
     (cd "$stage" && \
         TITANIA_LOCAL_DEPS="$deps_dir" \
         TITANIA_PKGVER="$pkgver" \
-        MAKEFLAGS="-j$jobs" \
         BUILDDIR="$stage" \
         PKGDEST="$out_dir" \
-        makepkg -ef)
+        makepkg -ef MAKEFLAGS="-j$jobs")
 
     pkgfile=$(cd "$stage" && TITANIA_PKGVER="$pkgver" BUILDDIR="$stage" PKGDEST="$out_dir" makepkg --packagelist | head -n1)
     [ -f "$pkgfile" ] || die "expected package not found at $pkgfile"
