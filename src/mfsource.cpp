@@ -23,6 +23,7 @@
 #include "util/call_refs.h"
 #include "util/unwind_undo.h"
 #include "util/stream_copy.h"
+#include <algorithm>
 #include <deque>
 #include <new>
 #include <unordered_set>
@@ -1673,7 +1674,6 @@ public:
         }
         HRESULT hr = tt_av_open(url, bs, &fmt_, &io_);
         if (hr < 0) return hr;
-        std::vector<IMFStreamDescriptor_ *> sds;
         std::vector<unsigned> ids;
         bool ids_ok = true;
         for (unsigned i = 0; i < fmt_->nb_streams; i++) {
@@ -1686,7 +1686,7 @@ public:
         }
         const char *fmt_name = (fmt_->iformat && fmt_->iformat->name) ? fmt_->iformat->name : "";
         bool is_asf = strstr(fmt_name, "asf") != nullptr;
-        bool is_mp4 = strstr(fmt_name, "mp4") != nullptr || strstr(fmt_name, "mov") != nullptr;
+        bool is_mp4 = tt_av_is_mp4_format(fmt_);
         /* Parse ASF Language List Object & Extended Stream Properties language indices. */
         std::vector<std::u16string> asf_langs;
         std::vector<std::pair<DWORD, WORD>> asf_stream_lang_idx;
@@ -1873,10 +1873,20 @@ public:
             h->Release();
             t->Release();
             streams_.push_back(s);
-            sds.push_back(s->sd);
             n++;
         }
         if (streams_.empty()) return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+        if (is_mp4) {
+            /* Match Win11 MPEG4MediaSource & SourceReader::open(): audio streams before video. */
+            std::stable_sort(streams_.begin(), streams_.end(), [](const SourceStream *a, const SourceStream *b) {
+                bool av = a->st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO;
+                bool bv = b->st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO;
+                return !av && bv;
+            });
+        }
+        std::vector<IMFStreamDescriptor_ *> sds;
+        sds.reserve(streams_.size());
+        for (auto *s : streams_) sds.push_back(s->sd);
         tt_mf_create_presentation_descriptor((DWORD)sds.size(), sds.data(), &pd_);
         bool have_video = false, have_audio = false;   /* the first stream of each type plays */
         for (size_t i = 0; i < streams_.size(); i++) {

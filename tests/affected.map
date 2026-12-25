@@ -13780,3 +13780,8 @@ tests/test_h13_w11_def1_1440.c       ^test_h13_w11_def1_1440\b
 src/kernelbase_state_ext.cpp         ^test_h13_sib_pack3_1440\b
 src/user32_rawinput.cpp              ^test_h13_sib_pack3_1440\b
 tests/test_h13_sib_pack3_1440.c      ^test_h13_sib_pack3_1440\b
+# test_battlebit_mp4_1440: BattleBit 671860 MP4 MediaSource vs SourceReader stream-order regression
+src/mfsource.cpp                     ^test_battlebit_mp4_1440\b
+src/mf_ffmpeg.h                      ^test_battlebit_mp4_1440\b
+src/mfreader.cpp                     ^test_battlebit_mp4_1440\b
+tests/test_battlebit_mp4_1440.c      ^test_battlebit_mp4_1440\b

@@ -72,6 +72,12 @@ bool tt_av_hw_upload_frame(AVCodecContext *c, AVFrame *sw_nv12, AVFrame *hw_out)
  * S_OK, 0x80070002 (file not found) or MF_E_UNSUPPORTED_BYTESTREAM_TYPE */
 HRESULT tt_av_open(const char *url, IMFByteStream_ *bs, AVFormatContext **fmt, AVIOContext **io);
 void tt_av_close(AVFormatContext **fmt, AVIOContext **io);
+/* True for ISO-BMFF (MP4/MOV) containers, whose Win11 MPEG4MediaSource orders audio before video. */
+static inline bool tt_av_is_mp4_format(const AVFormatContext *fmt)
+{
+    const char *name = (fmt && fmt->iformat) ? fmt->iformat->name : nullptr;
+    return name && (strstr(name, "mp4") != nullptr || strstr(name, "mov") != nullptr);
+}
 
 GUID tt_av_video_subtype(AVCodecID id, uint32_t tag);
 GUID tt_av_audio_subtype(AVCodecID id, int *bits);

@@ -6811,6 +6811,9 @@ run "test_h13_w11c2_p4_sat_1440 (Hunt-13 Wave 11C-2: H13Z-3..9, 33..38, 62..63 P
 run "test_h13_w11c3_p3_nb_1440 (Hunt-13 Wave 11C-3: H13Z-10..16,39..48,64 p3_nobuiltin_a/b/c + p3_kernel_sat)" "TEST_H13_W11C3_P3_NB_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h13_w11c3_p3_nb_1440.exe
 run "test_h13_w11_def1_1440 (Hunt-13 Wave 11 def1: H13O-4 richedit stream/wordbreak AppCall+callable+TOCTOU+clamp+UnwindUndo, H13S-18/OPWMI-SIB-2 crypt_asn1 custom-coder & o/heap_snap unwind, H13C-14-SIB remote-thread atomic SD/inherit/access)" "TEST_H13_W11_DEF1_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h13_w11_def1_1440.exe
 run "test_h13_sib_pack3_1440 (Hunt-13 Sibling Pack 3: H13X-12-SIB WilFailure* i386 arity 16B/12B, H13U-16-SIB1 user32_rawinput SendInput UnwindUndo & remote SendInput)" "TEST_H13_SIB_PACK3_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h13_sib_pack3_1440.exe
+if have_av; then
+    run "test_battlebit_mp4_1440 (BattleBit 671860 MP4 regression: MediaSource PD vs SourceReader audio-before-video stream order, track IDs/names, PD-index selection, av_index routing)" "TEST_BATTLEBIT_MP4_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_battlebit_mp4_1440.exe
+else skip "test_battlebit_mp4_1440" "no FFmpeg for this runtime (titania --ffmpeg)"; fi
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
