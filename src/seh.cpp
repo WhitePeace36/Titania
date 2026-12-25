@@ -2098,12 +2098,12 @@ static void unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int block
     } else if (filter == TopFilter::Ask) {
         LONG tf = call_top_filter(&ep);
         if (tf == -1) {
-            tt_nosuspend = region; tt_ns_blocked = blocked;
             if (rec->ExceptionFlags & EXCEPTION_NONCONTINUABLE) {
                 EXCEPTION_RECORD nr = { (DWORD)STATUS_NONCONTINUABLE_EXCEPTION, EXCEPTION_NONCONTINUABLE | 0x80u, NULL, rec->ExceptionAddress, 0, { 0 } };
                 tt_RtlRaiseException(&nr);
             }
             call_veh(&vch_list, rec, ctx);
+            tt_nosuspend = region; tt_ns_blocked = blocked;
             if (retriable_continue(ctx, retriable, orig_rip, orig_rsp)) return;
             continue_execution(ctx, rec);
         } else if (tf == 0 && tt_dbg_aedebug_launch() && tt_dbg_on) {
@@ -2660,7 +2660,7 @@ static __attribute__((noinline)) void dispatch_frames(EXCEPTION_RECORD *rec, CON
             df.p1_caller = NULL;
             df.nested_frame = 0;
             df.nested_in = false;
-            if (r == ExceptionContinueExecution) { tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
+            if (r == ExceptionContinueExecution) {
                 if (rec->ExceptionFlags & EXCEPTION_NONCONTINUABLE) {
                     /* Win11 x64 raises it afresh (RtlRaiseStatus): software-originated, no nested record (x86 keeps one) */
                     EXCEPTION_RECORD nr = { (DWORD)STATUS_NONCONTINUABLE_EXCEPTION, EXCEPTION_NONCONTINUABLE | 0x80u, NULL, rec->ExceptionAddress, 0, { 0 } };
@@ -2669,6 +2669,7 @@ static __attribute__((noinline)) void dispatch_frames(EXCEPTION_RECORD *rec, CON
                 }
                 ddepth = level;
                 call_veh(&vch_list, rec, orig);
+                tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
                 if (retriable_continue(orig, retriable, orig_rip, orig_rsp)) return;
                 bt_guard.pop();
                 continue_execution(orig, rec);

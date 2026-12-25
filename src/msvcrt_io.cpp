@@ -1165,13 +1165,14 @@ extern "C" void tt_crt_inherit_fds(const BYTE *blob, size_t size)
     tt_crt_ioinfo_init();
     if (!blob || size < sizeof(int)) return;
     unsigned count; memcpy(&count, blob, sizeof count);
+    size_t body = size - sizeof(int);
+    if (count > body) return;
     /* the handles follow all count flag bytes; only the entries the size covers are used */
     const BYTE *flags = blob + sizeof(int), *hs = flags + count;
-    size_t fit = (size - sizeof(int)) / (1 + sizeof(HANDLE));
-    unsigned n = count < fit ? count : (unsigned)fit;
+    size_t hfit = (body - count) / sizeof(HANDLE);
+    unsigned n = count < hfit ? count : (unsigned)hfit;
     if (n > (unsigned)MAX_FILES) n = MAX_FILES;
     for (unsigned fd = 0; fd < n; fd++) {
-        if ((size_t)(hs - blob) + (fd + 1) * sizeof(HANDLE) > size) break;
         HANDLE h; memcpy(&h, hs + (size_t)fd * sizeof(HANDLE), sizeof h);
         if (!(flags[fd] & WX_OPEN) || h == INVALID_H || !h) continue;
         tt_object *o = tt_handle_get(h, 0);   /* a handle the child has (inherited) */
@@ -1316,6 +1317,7 @@ struct FHold { void *f; explicit FHold(void *p) : f(p) { ensure_init(); tt__lock
 struct FLock : FHold {
     tt_unwind_entry unwind;
     __attribute__((always_inline)) explicit FLock(void *p) : FHold(p), unwind(f, [](void *s) { if (!tt_unwind_ending) tt__unlock_file(s); }) {}
+    __attribute__((always_inline)) explicit FLock(Locked s) : FHold(s), unwind(f, [](void *p) { if (!tt_unwind_ending) tt__unlock_file(p); }) {}
 };
 /* a stream that is about to get a file: free again if none comes, also when a longjmp or an exception leaves the open
  * (the invalid-parameter handler, a hook of the program) */
@@ -2205,62 +2207,78 @@ void tt_crt_flush_all(void) { if (__atomic_load_n(&io_ready, __ATOMIC_ACQUIRE)) 
  *   mode 2: ExitProcess has stopped every other thread, nobody will release anything: no waiting at all. */
 extern bool tt_thread_tid_stopped(pid_t tid, bool suspended_too);
 namespace {
-bool exit_suspended_gone;
-template <class Try> bool exit_lock(uint64_t deadline, Try try_lock)
+template <class Try> bool exit_lock(uint64_t deadline, bool suspended_gone, Try try_lock)
 {
     for (;;) {
         pid_t owner = 0;
         if (try_lock(&owner)) return true;
-        if (tt_monotonic_100ns() >= deadline || tt_thread_tid_stopped(owner, exit_suspended_gone)) return false;
+        if (tt_monotonic_100ns() >= deadline || tt_thread_tid_stopped(owner, suspended_gone)) return false;
         struct timespec nap = { 0, 100000 };
         nanosleep(&nap, NULL);
     }
 }
-bool exit_lock_cs(uint64_t deadline, cs_t *cs)
+bool exit_lock_cs(uint64_t deadline, bool suspended_gone, cs_t *cs)
 {
-    return exit_lock(deadline, [cs](pid_t *owner) {
+    return exit_lock(deadline, suspended_gone, [cs](pid_t *owner) {
         if (KCALL(TryEnterCriticalSection, cs)) return true;
         *owner = tt_linux_id((uint32_t)(uintptr_t)__atomic_load_n(&cs->owner, __ATOMIC_RELAXED));
         return false;
     });
+}
+bool exit_init_cs(ioinfo *i, uint64_t deadline, bool suspended_gone)
+{
+    if (__atomic_load_n(&i->exflag, __ATOMIC_ACQUIRE) & EF_CRIT_INIT) return true;
+    if (!exit_lock(deadline, suspended_gone, [](pid_t *) { return pthread_mutex_trylock(&cs_init_mutex) == 0; })) return false;
+    if (!(i->exflag & EF_CRIT_INIT)) { InitializeCriticalSection_p()(&i->crit); __atomic_or_fetch(&i->exflag, EF_CRIT_INIT, __ATOMIC_RELEASE); }
+    pthread_mutex_unlock(&cs_init_mutex);
+    return true;
 }
 }
 void tt_crt_flush_all_exit(int mode)
 {
     if (!__atomic_load_n(&io_ready, __ATOMIC_ACQUIRE)) return;
     uint64_t deadline = tt_monotonic_100ns() + (mode == 2 ? 0 : 2500000);
-    exit_suspended_gone = mode != 0;
-    /* the table lock is a no-suspend region: only a thread that blocks inside it can keep it */
-    if (!exit_lock(deadline, [](pid_t *) { return pthread_mutex_trylock(&files_mutex) == 0; })) return;
-    for (int k = 0; k < stream_idx && k < max_streams; k++) {
+    bool suspended_gone = mode != 0;
+    int end, uend;
+    FILEu *us;
+    /* snapshot stream bounds and drop files_mutex (a no-suspend region) before flushing guest setvbuf buffers or sleeping */
+    if (!exit_lock(deadline, suspended_gone, [](pid_t *) { return pthread_mutex_trylock(&files_mutex) == 0; })) return;
+    end = stream_idx < max_streams ? stream_idx : max_streams;
+    uend = ustream_idx < max_streams ? ustream_idx : max_streams;
+    us = __atomic_load_n(&ufstreams, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&files_mutex);
+    for (int k = 0; k < end; k++) {
         FILEm *f = get_file(k);
         if (!f || !(f->_flag & IOWRT)) continue;
         int ik = iob_index(f);
         file_crit *e = ik < 0 ? ext_of(f) : nullptr;
-        if (ik >= 0 ? !exit_lock(deadline, [ik](pid_t *owner) { return tt_crt_trylock(STREAM_LOCKS + ik, owner); })
-                    : e && !exit_lock_cs(deadline, &e->crit)) continue;
+        if (ik >= 0 ? !exit_lock(deadline, suspended_gone, [ik](pid_t *owner) { return tt_crt_trylock(STREAM_LOCKS + ik, owner); })
+                    : !e || !exit_lock_cs(deadline, suspended_gone, &e->crit)) continue;
+        FLock sl(Locked{f});
+        if (!(f->_flag & IOWRT)) continue;
         /* the descriptor's lock, which the write takes: kept across the flush (it is recursive) */
-        ioinfo *i = (f->_flag & IOWRT) ? get_ioinfo_nolock(f->_file) : &badioinfo;
-        bool io = false;
-        if (i != &badioinfo) { init_cs(i); io = exit_lock_cs(deadline, &i->crit); }
-        if (io || i == &badioinfo) tt__fflush_nolock(f);
-        if (io) LeaveCriticalSection_p()(&i->crit);
-        if (ik >= 0) crt_unlock_n(STREAM_LOCKS + ik); else if (e) LeaveCriticalSection_p()(&e->crit);
-    }
-    if (FILEu *us = __atomic_load_n(&ufstreams, __ATOMIC_ACQUIRE)) {
-        for (int k = 0; k < ustream_idx && k < max_streams; k++) {
-            FILEu *u = &us[k];
-            if (!(u->_flag & UIOWRT)) continue;
-            if (!exit_lock_cs(deadline, &u->crit)) continue;
-            ioinfo *i = (u->_flag & UIOWRT) ? get_ioinfo_nolock(u->_file) : &badioinfo;
-            bool io = false;
-            if (i != &badioinfo) { init_cs(i); io = exit_lock_cs(deadline, &i->crit); }
-            if (io || i == &badioinfo) tt__fflush_nolock(u);
-            if (io) LeaveCriticalSection_p()(&i->crit);
-            LeaveCriticalSection_p()(&u->crit);
+        ioinfo *i = get_ioinfo_nolock(f->_file);
+        if (i == &badioinfo) { tt__fflush_nolock(f); continue; }
+        if (exit_init_cs(i, deadline, suspended_gone) && exit_lock_cs(deadline, suspended_gone, &i->crit)) {
+            IoLock il(i);
+            tt__fflush_nolock(f);
         }
     }
-    pthread_mutex_unlock(&files_mutex);
+    if (us) {
+        for (int k = 0; k < uend; k++) {
+            FILEu *u = &us[k];
+            if (!(u->_flag & UIOWRT)) continue;
+            if (!exit_lock_cs(deadline, suspended_gone, &u->crit)) continue;
+            FLock sl(Locked{u});
+            if (!(u->_flag & UIOWRT)) continue;
+            ioinfo *i = get_ioinfo_nolock(u->_file);
+            if (i == &badioinfo) { tt__fflush_nolock(u); continue; }
+            if (exit_init_cs(i, deadline, suspended_gone) && exit_lock_cs(deadline, suspended_gone, &i->crit)) {
+                IoLock il(i);
+                tt__fflush_nolock(u);
+            }
+        }
+    }
 }
 
 /* ---- open and close */
@@ -2474,29 +2492,41 @@ static CDECL int tt_fclose(void *f)
 }
 static CDECL int tt__fcloseall(void)
 {
-    int n = 0;
-    FilesLock fl;
-    for (int k = 3; k < stream_idx && k < max_streams; k++) {
+    int n = 0, end, uend;
+    FILEu *us;
+    { FilesLock fl; end = stream_idx < max_streams ? stream_idx : max_streams; uend = ustream_idx < max_streams ? ustream_idx : max_streams; us = __atomic_load_n(&ufstreams, __ATOMIC_ACQUIRE); }
+    for (int k = 3; k < end; k++) {
         FILEm *f = get_file(k);
-        if (f && FView(f).opened() && !tt_fclose(f)) n++;   /* (not one that a fopen has just taken) */
+        if (!f || !FView(f).opened()) continue;
+        FLock l(f);
+        if (FView(f).opened() && !tt__fclose_nolock(f)) n++;   /* (not one that a fopen has just taken) */
     }
-    if (FILEu *us = __atomic_load_n(&ufstreams, __ATOMIC_ACQUIRE)) {
-        for (int k = 3; k < ustream_idx && k < max_streams; k++)
-            if (FView(&us[k]).opened() && !tt_fclose(&us[k])) n++;
+    if (us) {
+        for (int k = 3; k < uend; k++) {
+            if (!FView(&us[k]).opened()) continue;
+            FLock l(&us[k]);
+            if (FView(&us[k]).opened() && !tt__fclose_nolock(&us[k])) n++;
+        }
     }
     return n;
 }
 static CDECL int tt__rmtmp(void)
 {
-    int n = 0;
-    FilesLock fl;
-    for (int k = 3; k < stream_idx && k < max_streams; k++) {
+    int n = 0, end, uend;
+    FILEu *us;
+    { FilesLock fl; end = stream_idx < max_streams ? stream_idx : max_streams; uend = ustream_idx < max_streams ? ustream_idx : max_streams; us = __atomic_load_n(&ufstreams, __ATOMIC_ACQUIRE); }
+    for (int k = 3; k < end; k++) {
         FILEm *f = get_file(k);
-        if (f && f->_tmpfname) { tt_fclose(f); n++; }
+        if (!f || !__atomic_load_n(&f->_tmpfname, __ATOMIC_RELAXED)) continue;
+        FLock l(f);
+        if (f->_tmpfname) { tt__fclose_nolock(f); n++; }
     }
-    if (FILEu *us = __atomic_load_n(&ufstreams, __ATOMIC_ACQUIRE)) {
-        for (int k = 3; k < ustream_idx && k < max_streams; k++)
-            if (us[k]._tmpfname) { tt_fclose(&us[k]); n++; }
+    if (us) {
+        for (int k = 3; k < uend; k++) {
+            if (!__atomic_load_n(&us[k]._tmpfname, __ATOMIC_RELAXED)) continue;
+            FLock l(&us[k]);
+            if (us[k]._tmpfname) { tt__fclose_nolock(&us[k]); n++; }
+        }
     }
     return n;
 }

@@ -242,18 +242,24 @@ static WINAPI NTSTATUS tt_RtlDowncaseUnicodeString(UNICODE_STRING *dst, const UN
 {
     if (!dst || !src) return ST_INVALID_PARAMETER;
     USHORT len = src->Length;
+    const WCHAR *sbuf = src->Buffer;
+    WCHAR *dbuf = nullptr;
     if (alloc) {
         if ((ULONG)len + 2u > 0xFFFFu) return ST_BUFFER_OVERFLOW;
-        if (len >= 2 && !src->Buffer) return ST_ACCESS_VIOLATION;
-        WCHAR *b = (WCHAR *)tt_heap_alloc(len + 2u, false);
-        if (!b) return ST_NO_MEMORY;
-        dst->Buffer = b; dst->MaximumLength = (USHORT)(len + 2u);
+        if (len >= 2 && !sbuf) return ST_ACCESS_VIOLATION;
+        dbuf = (WCHAR *)tt_heap_alloc(len + 2u, false);
+        if (!dbuf) return ST_NO_MEMORY;
     } else {
         if (dst->MaximumLength < len) return ST_BUFFER_OVERFLOW;
-        if (len >= 2 && (!src->Buffer || !dst->Buffer)) return ST_ACCESS_VIOLATION;
+        if (len >= 2 && (!sbuf || !dst->Buffer)) return ST_ACCESS_VIOLATION;
+        dbuf = dst->Buffer;
     }
-    for (USHORT i = 0; i < len / 2; i++) dst->Buffer[i] = wdown(src->Buffer[i]);
-    if (alloc) dst->Buffer[len / 2] = 0;
+    for (USHORT i = 0; i < len / 2; i++) dbuf[i] = wdown(sbuf[i]);
+    if (alloc) {
+        dbuf[len / 2] = 0;
+        dst->Buffer = dbuf;
+        dst->MaximumLength = (USHORT)(len + 2u);
+    }
     dst->Length = len;
     return ST_SUCCESS;
 }

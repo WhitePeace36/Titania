@@ -513,10 +513,16 @@ template <crt_dll D> static CDECL int tt__mbscat_s(unsigned char *d, size_t n, c
     size_t i = strnlen((const char *)d, n), j;
     if (i == n) { *d = 0; fail_null<D>(EINVAL_); return EINVAL_; }   /* not terminated */
     int r = 0;
-    if (i && lead(d[i - 1])) { r = EILSEQ_; i--; }
-    for (j = 0; s[j] && i + j < n; j++) d[i + j] = s[j];
+    if (mb_dbcs && i && tt__ismbslead(d, d + i - 1)) { r = EILSEQ_; i--; }
+    bool was_lead = false;
+    for (j = 0; i + j < n; j++) {
+        unsigned char c = s[j];
+        if (!c) break;
+        was_lead = mb_dbcs && !was_lead && lead(c);
+        d[i + j] = c;
+    }
     if (i + j == n) { *d = 0; fail_null<D>(ERANGE_); return ERANGE_; }
-    if (j && lead(s[j - 1])) { r = EILSEQ_; j--; }
+    if (was_lead) { r = EILSEQ_; j--; }
     d[i + j] = 0;
     if (r) errno = r;
     return r;

@@ -676,12 +676,13 @@ template <class C> bool fmt_string(out_buf<C> &o, const spec &s, const void *ptr
     if (limit > MAX_OUT + 1) limit = MAX_OUT + 1;
     size_t probed_n = 0;
     bool have_probed_n = false;
+    USHORT zlen = 0;
+    const void *zb = nullptr;
     if ((opt & O_SAFE_PTRS) && ptr) {   /* exactly what the plain loads below read, probed first */
         if (s.conv == 'Z') {
-            USHORT len; const void *b;
             if (!tt_mem_readable(ptr, 2 * sizeof(void *))) { o.fault = true; return false; }
-            memcpy(&len, ptr, 2); memcpy(&b, (const uint8_t *)ptr + sizeof(void *), sizeof b);
-            if (b && !(wide && (len & 1)) && !tt_mem_readable(b, len)) { o.fault = true; return false; }
+            memcpy(&zlen, ptr, 2); memcpy(&zb, (const uint8_t *)ptr + sizeof(void *), sizeof zb);
+            if (zb && !(wide && (zlen & 1)) && !tt_mem_readable(zb, zlen)) { o.fault = true; return false; }
         } else if (!narrow_to_wide_prec) {
             if (!tt_safe_strnlen(ptr, wide ? 2 : 1, limit, &probed_n)) { o.fault = true; return false; }
             have_probed_n = true;
@@ -692,12 +693,14 @@ template <class C> bool fmt_string(out_buf<C> &o, const spec &s, const void *ptr
     size_t rlen = 0;
     std::basic_string<C> tmp;
     if (s.conv == 'Z' && ptr) {   /* ANSI_STRING / UNICODE_STRING: Length in bytes, then the buffer */
-        USHORT len; memcpy(&len, ptr, 2);
-        const void *b; memcpy(&b, (const uint8_t *)ptr + sizeof(void *), sizeof b);
-        if (wide && (len & 1)) return false;                            /* half a character */
-        if (!b) ptr = nullptr;
-        else if (wide == (sizeof(C) == 2)) { raw = (const C *)b; rlen = wide ? (size_t)len / 2 : (size_t)len; }
-        else { tmp = wide ? from_wide<C>((const WCHAR *)b, len / 2, loc, ucrt) : from_narrow<C>((const char *)b, len, loc, ucrt); raw = tmp.data(); rlen = tmp.size(); }
+        if (!(opt & O_SAFE_PTRS)) {
+            memcpy(&zlen, ptr, 2);
+            memcpy(&zb, (const uint8_t *)ptr + sizeof(void *), sizeof zb);
+        }
+        if (wide && (zlen & 1)) return false;                            /* half a character */
+        if (!zb) ptr = nullptr;
+        else if (wide == (sizeof(C) == 2)) { raw = (const C *)zb; rlen = wide ? (size_t)zlen / 2 : (size_t)zlen; }
+        else { tmp = wide ? from_wide<C>((const WCHAR *)zb, zlen / 2, loc, ucrt) : from_narrow<C>((const char *)zb, zlen, loc, ucrt); raw = tmp.data(); rlen = tmp.size(); }
     }
     if (!ptr) {
         static constexpr C null_str[] = { '(', 'n', 'u', 'l', 'l', ')' };

@@ -13064,3 +13064,11 @@ src/wayland_foreign.cpp              ^test_h11_w1f_gpu_aud_1440\b
 src/user32_rawinput.cpp              ^test_h11_w1f_gpu_aud_1440\b
 src/d3dcompiler.cpp                  ^test_h11_w1f_gpu_aud_1440\b
 tests/test_h11_w1f_gpu_aud_1440.c    ^test_h11_w1f_gpu_aud_1440\b
+src/seh.cpp                          ^test_h11_w1g_seh_crt_1440\b
+src/seh32.cpp                        ^test_h11_w1g_seh_crt_1440\b
+src/msvcrt_io.cpp                    ^test_h11_w1g_seh_crt_1440\b
+src/rtl.cpp                          ^test_h11_w1g_seh_crt_1440\b
+src/rtl_ext.cpp                      ^test_h11_w1g_seh_crt_1440\b
+src/msvcrt_mbcs.cpp                  ^test_h11_w1g_seh_crt_1440\b
+src/msvcrt_printf.cpp                ^test_h11_w1g_seh_crt_1440\b
+tests/test_h11_w1g_seh_crt_1440.c    ^test_h11_w1g_seh_crt_1440\b

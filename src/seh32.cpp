@@ -391,12 +391,12 @@ static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *
     else if (filter == TopFilter::Ask) {
         LONG tf = call_top_filter(&ep);
         if (tf == -1) {
-            tt_nosuspend = region; tt_ns_blocked = blocked;
             if (rec->ExceptionFlags & EXCEPTION_NONCONTINUABLE) {
                 EXCEPTION_RECORD nr = { STATUS_NONCONTINUABLE_EXCEPTION_, EXCEPTION_NONCONTINUABLE, rec, rec->ExceptionAddress, 0, { 0 } };
                 tt_RtlRaiseException(&nr);
             }
             call_veh(&vch_list, rec, ctx);
+            tt_nosuspend = region; tt_ns_blocked = blocked;
             restore_context(ctx, orig_fp);
         }   /* EXCEPTION_CONTINUE_EXECUTION */
         else if (tf == 0 && tt_dbg_aedebug_launch() && tt_dbg_on) { if (tt_dbg_exception(rec, ctx, false, false)) { tt_nosuspend = region; tt_ns_blocked = blocked; restore_context(ctx, orig_fp); } }
@@ -698,11 +698,18 @@ static bool __attribute__((noinline, cold)) handler_no_code(uintptr_t pc, greg_t
 {
     const uintptr_t esp = (uintptr_t)g[REG_ESP];
     const nest_record *n = (const nest_record *)chain_head();
-    size_t frame = 0;
-    void *handler = nullptr;
-    if (!(tt_program_nx && pc <= tt_max_app_address() && on_this_stack((uintptr_t)n) && (uintptr_t)n > esp && n->r.Handler == nested_handler && !n->listed &&
-           tt_peek_word((const size_t *)esp + 2, &frame) && frame == (uintptr_t)n->frame && tt_peek_ptr(&n->frame->Handler, &handler) && (uintptr_t)handler == pc)) return false;
-    g[REG_EIP] = *(const greg_t *)esp; g[REG_ESP] += 4; g[REG_EAX] = (greg_t)HANDLER_IS_NO_CODE;
+    size_t frame = 0, ret_eip = 0;
+    void *n_handler = nullptr, *n_frame = nullptr, *handler = nullptr;
+    uint8_t n_listed = 0;
+    if (!(tt_program_nx && pc <= tt_max_app_address() && on_this_stack((uintptr_t)n) && (uintptr_t)n > esp &&
+           esp <= UINTPTR_MAX - 2 * sizeof(size_t) &&
+           tt_peek_ptr(&n->r.Handler, &n_handler) && n_handler == (void *)nested_handler &&
+           tt_peek_u8((const uint8_t *)&n->listed, &n_listed) && !n_listed &&
+           tt_peek_ptr(&n->frame, &n_frame) &&
+           tt_peek_word((const size_t *)esp + 2, &frame) && frame == (uintptr_t)n_frame &&
+           tt_peek_ptr(&((const EXCEPTION_REGISTRATION_RECORD *)n_frame)->Handler, &handler) && (uintptr_t)handler == pc &&
+           tt_peek_word((const size_t *)esp, &ret_eip))) return false;
+    g[REG_EIP] = (greg_t)ret_eip; g[REG_ESP] += 4; g[REG_EAX] = (greg_t)HANDLER_IS_NO_CODE;
     return true;
 }
 static void __attribute__((noreturn)) raise_via_kued32(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const uint8_t *ymmh);
@@ -792,12 +799,13 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
             f = (EXCEPTION_REGISTRATION_RECORD *)next_raw;
             continue;
         }
-        if (r == ExceptionContinueExecution) { tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
+        if (r == ExceptionContinueExecution) {
             if (rec->ExceptionFlags & EXCEPTION_NONCONTINUABLE) {
                 EXCEPTION_RECORD nr = { STATUS_NONCONTINUABLE_EXCEPTION_, EXCEPTION_NONCONTINUABLE, rec, rec->ExceptionAddress, 0, { 0 } };
                 tt_RtlRaiseException(&nr);
             }
             call_veh(&vch_list, rec, ctx);
+            tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
             bt_guard.pop();
             restore_context(ctx, &orig_fp);
         }
