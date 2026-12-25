@@ -12507,3 +12507,5 @@ src/dcomp_clock.cpp                  ^test_h9_w1b_x3d_xmm_vk_1440\b
 src/display.cpp                      ^test_h9_w1b_x3d_xmm_vk_1440\b
 src/dcomp.cpp                        ^test_h9_w1b_x3d_xmm_vk_1440\b
 tests/test_h9_w1b_x3d_xmm_vk_1440.c  ^test_h9_w1b_x3d_xmm_vk_1440\b
+src/pipe.cpp                         ^test_fix_t3_pipe_reg_1440\b
+tests/test_fix_t3_pipe_reg_1440.c    ^test_fix_t3_pipe_reg_1440\b

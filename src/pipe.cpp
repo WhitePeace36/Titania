@@ -5016,6 +5016,11 @@ ssize_t tt_pipe_raw_read(int fd, void *buf, size_t n, bool *rest)
         uint64_t gen = 0;
         ~RdPendGuard() { if (gen) rd_pend_drop(p, gen, n); }
     } rpg{ p, want, 0 };
+    auto undo = [&]() {
+        if (rpg.gen) { rd_pend_drop(p, rpg.gen, rpg.n); rpg.gen = 0; }
+        if (lg.o) { tt_object_release(lg.o); lg.o = nullptr; }
+    };
+    std::optional<PipeHold<decltype(undo)>> hold;
     for (;;) {
         DWORD got = 0;
         NTSTATUS st;
@@ -5029,18 +5034,21 @@ ssize_t tt_pipe_raw_read(int fd, void *buf, size_t n, bool *rest)
             }
         }
         if (got) return (ssize_t)got;
-        if (st == ST_PENDING && p->n) {
-            if (!rest && !rpg.gen) rpg.gen = rd_pend_add(p, want);
-            NTSTATUS xst = 0;
-            if (xpw_try_read(p, buf, want, &got, &xst)) {
-                if (got) {
-                    if (rest) {
-                        ns_slot *sl = slot_of(p);
-                        *rest = sl && (__atomic_load_n(&sl->pw_flags, __ATOMIC_ACQUIRE) & 2u) != 0;
+        if (st == ST_PENDING) {
+            if (!rest && !hold) hold.emplace(undo);
+            if (p->n) {
+                if (!rest && !rpg.gen) rpg.gen = rd_pend_add(p, want);
+                NTSTATUS xst = 0;
+                if (xpw_try_read(p, buf, want, &got, &xst)) {
+                    if (got) {
+                        if (rest) {
+                            ns_slot *sl = slot_of(p);
+                            *rest = sl && (__atomic_load_n(&sl->pw_flags, __ATOMIC_ACQUIRE) & 2u) != 0;
+                        }
+                        return (ssize_t)got;
                     }
-                    return (ssize_t)got;
+                    st = xst;
                 }
-                st = xst;
             }
         }
         if (rest && (!st || st == ST_PENDING)) { errno = EAGAIN; return -1; }   /* (an empty message, or it is gone or void by now) */
@@ -5241,23 +5249,25 @@ static void live_pipe_remove(tt_object *o)
 static tt_object *live_pipe_for_fd(int fd)
 {
     if (fd < 0 || !__atomic_load_n(&g_live_pipes_n, __ATOMIC_ACQUIRE)) return nullptr;
-    struct stat st = {};
-    bool have_st = false;
     tt::ScopedLock l(g_live_pipes_lock);
     for (tt_object *o : g_live_pipes) {
-        if (__atomic_load_n(&o->u.file.fd, __ATOMIC_ACQUIRE) == fd && tt_object_try_ref(o))
+        if (__atomic_load_n(&o->u.file.fd, __ATOMIC_SEQ_CST) == fd && tt_object_try_ref(o))
             return o;
     }
+    struct stat st = {};
+    if (fstat(fd, &st) != 0) return nullptr;
     for (tt_object *o : g_live_pipes) {
-        int ofd = __atomic_load_n(&o->u.file.fd, __ATOMIC_ACQUIRE);
-        if (ofd < 0) continue;
-        if (!have_st) {
-            if (fstat(fd, &st) != 0) return nullptr;
-            have_st = true;
+        tt_pipe *p = o->u.file.pipe;
+        if (!p) continue;
+        __atomic_add_fetch(&p->fd_inflight, 1u, __ATOMIC_SEQ_CST);
+        int ofd = __atomic_load_n(&o->u.file.fd, __ATOMIC_SEQ_CST);
+        bool match = false;
+        if (ofd >= 0) {
+            struct stat ost = {};
+            match = (fstat(ofd, &ost) == 0 && ost.st_dev == st.st_dev && ost.st_ino == st.st_ino);
         }
-        struct stat ost = {};
-        if (fstat(ofd, &ost) == 0 && ost.st_dev == st.st_dev && ost.st_ino == st.st_ino && tt_object_try_ref(o))
-            return o;
+        pipe_fd_unref(p);
+        if (match && tt_object_try_ref(o)) return o;
     }
     return nullptr;
 }
