@@ -964,6 +964,10 @@ static WINAPI BOOL tt_ScrollDC(HDC dc, int dx, int dy, const RECT *scroll, const
     UI("gdi32", LPtoDP, BOOL (WINAPI *)(HDC, POINT *, int));
     UI("gdi32", SaveDC, int (WINAPI *)(HDC));
     UI("gdi32", RestoreDC, BOOL (WINAPI *)(HDC, int));
+    UI("gdi32", GetMapMode, int (WINAPI *)(HDC));
+    UI("gdi32", GetViewportOrgEx, BOOL (WINAPI *)(HDC, POINT *));
+    UI("gdi32", GetWindowOrgEx, BOOL (WINAPI *)(HDC, POINT *));
+    UI("gdi32", GetWorldTransform, BOOL (WINAPI *)(HDC, void *));
     UI("gdi32", SetGraphicsMode, int (WINAPI *)(HDC, int));
     UI("gdi32", ModifyWorldTransform, BOOL (WINAPI *)(HDC, const void *, DWORD));
     UI("gdi32", SetMapMode, int (WINAPI *)(HDC, int));
@@ -988,22 +992,30 @@ static WINAPI BOOL tt_ScrollDC(HDC dc, int dx, int dy, const RECT *scroll, const
     UI("gdi32", GetObjectType, DWORD (WINAPI *)(HANDLE));
     if (rgn && GetObjectType_(rgn) != 8 /* OBJ_REGION */) return FALSE;   /* a bad or deleted region: nothing moves (Win11) */
     if (GetClipBox_(dc, &box) == 0 /* ERROR */) return FALSE;
+    const bool rtl = GetLayout_ && (GetLayout_(dc) & 1u /* LAYOUT_RTL */);
     auto to_dev = [&](RECT r) {
         if (LPtoDP_) LPtoDP_(dc, (POINT *)&r, 2);
+        if (rtl) { r.left++; r.right++; }
         if (r.left > r.right) std::swap(r.left, r.right);
         if (r.top > r.bottom) std::swap(r.top, r.bottom);
         return r;
     };
     int ddx = dx, ddy = dy;
-    bool identity = true;
     if (LPtoDP_) {
         POINT dpt[2] = { { 0, 0 }, { dx, dy } };
         LPtoDP_(dc, dpt, 2);
         ddx = dpt[1].x - dpt[0].x;
         ddy = dpt[1].y - dpt[0].y;
-        POINT id[3] = { { 0, 0 }, { 1, 0 }, { 0, 1 } };
-        LPtoDP_(dc, id, 3);
-        identity = id[0].x == 0 && id[0].y == 0 && id[1].x == 1 && id[1].y == 0 && id[2].x == 0 && id[2].y == 1;
+    }
+    bool identity = !rtl && (!GetMapMode_ || GetMapMode_(dc) == 1 /* MM_TEXT */);
+    if (identity) {
+        POINT vo = {}, wo = {};
+        struct { float m11, m12, m21, m22, dx, dy; } xf = { 1, 0, 0, 1, 0, 0 };
+        if ((GetViewportOrgEx_ && GetViewportOrgEx_(dc, &vo) && (vo.x || vo.y)) ||
+            (GetWindowOrgEx_ && GetWindowOrgEx_(dc, &wo) && (wo.x || wo.y)) ||
+            (GetWorldTransform_ && GetWorldTransform_(dc, &xf) &&
+             (xf.m11 != 1.0f || xf.m12 != 0.0f || xf.m21 != 0.0f || xf.m22 != 1.0f || xf.dx != 0.0f || xf.dy != 0.0f)))
+            identity = false;
     }
     RECT dbox = to_dev(box);
     RECT src = scroll ? to_dev(*scroll) : dbox;
@@ -1017,7 +1029,7 @@ static WINAPI BOOL tt_ScrollDC(HDC dc, int dx, int dy, const RECT *scroll, const
         } else {
             int saved = SaveDC_ ? SaveDC_(dc) : 0;
             if (saved) {
-                if (GetLayout_ && SetLayout_ && (GetLayout_(dc) & 1u /* LAYOUT_RTL */)) SetLayout_(dc, 0);
+                if (rtl && SetLayout_) SetLayout_(dc, 0);
                 if (SetGraphicsMode_) SetGraphicsMode_(dc, 2 /* GM_ADVANCED */);
                 if (ModifyWorldTransform_) ModifyWorldTransform_(dc, nullptr, 1 /* MWT_IDENTITY */);
                 if (SetMapMode_) SetMapMode_(dc, 1 /* MM_TEXT */);

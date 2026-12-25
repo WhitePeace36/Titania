@@ -86,11 +86,12 @@ class InqLock {
     static constexpr uint32_t WAITERS = 0x80000000u;
     static constexpr uint32_t ID_MASK = 0x7FFFFFFFu;
     tt_console_inq *const q;
-    const uint32_t me = (uint32_t)syscall(SYS_gettid) & ID_MASK;
+    uint32_t me = 0;
 public:
     explicit InqLock(tt_console_inq *inq) : q(inq)
     {
         if (!q) return;
+        me = (uint32_t)syscall(SYS_gettid) & ID_MASK;
         tt_nosuspend_enter();
         uint32_t v = 0;
         if (__atomic_compare_exchange_n(&q->lock, &v, me, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;

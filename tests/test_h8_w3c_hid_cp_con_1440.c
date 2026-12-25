@@ -513,6 +513,54 @@ static void test_h8p12_scrolldc_yup(void)
           "H8P-12 ScrollDC mirrored pixel(60,50)=0x%08lx want green",
           (unsigned long)bits[50 * 100 + 60]);
 
+    /* 4. Review finding #1: fractional 125% MM_ANISOTROPIC scale (LPtoDP rounds unit vectors to 1!) */
+    fill_dib_halves(bits, 100, 100);
+    SetMapMode(dc, MM_ANISOTROPIC);
+    SetWindowExtEx(dc, 100, 100, NULL);
+    SetViewportExtEx(dc, 125, 125, NULL);
+    SetViewportOrgEx(dc, 0, 0, NULL);
+    RECT rc_125 = { 0, 0, 80, 80 }; /* maps to device {0, 0, 100, 100} */
+    memset(&upd, 0, sizeof(upd));
+    /* Logical dy = 16 -> device ddy = +20: red [0..50) moves to [20..70), blue remains at [70..100) */
+    CHECK(ScrollDC(dc, 0, 16, &rc_125, &rc_125, rgn, &upd), "ScrollDC 125%% failed");
+    CHECK(upd.left == 0 && upd.top == 0 && upd.right == 100 && upd.bottom == 20,
+          "H8P-12 ScrollDC 125%% upd={%ld,%ld,%ld,%ld} want {0,0,100,20}",
+          upd.left, upd.top, upd.right, upd.bottom);
+    CHECK((bits[60 * 100 + 50] & 0x00FFFFFFu) == 0x00FF0000u,
+          "H8P-12 ScrollDC 125%% pixel(50,60)=0x%08lx want red",
+          (unsigned long)bits[60 * 100 + 50]);
+    CHECK((bits[80 * 100 + 50] & 0x00FFFFFFu) == 0x000000FFu,
+          "H8P-12 ScrollDC 125%% pixel(50,80)=0x%08lx want blue (double-transform bug if red)",
+          (unsigned long)bits[80 * 100 + 50]);
+
+    /* 5. Review finding #2: LAYOUT_RTL must not shift rect/upd/rgn/blit left by 1 px */
+    for (int y = 0; y < 100; y++)
+        for (int x = 0; x < 100; x++)
+            bits[y * 100 + x] = (x < 50) ? 0x0000FF00u : 0x000000FFu; /* left green [0..50), right blue [50..100) */
+    SetMapMode(dc, MM_TEXT);
+    SetViewportOrgEx(dc, 0, 0, NULL);
+    SetWindowOrgEx(dc, 0, 0, NULL);
+    SetLayout(dc, LAYOUT_RTL);
+    RECT rc_rtl = { 0, 0, 100, 100 };
+    memset(&upd, 0, sizeof(upd));
+    /* Logical dx = +20 in RTL -> device ddx = -20 (leftward): blue [50..100) shifts to [30..80), upd = [80..100) */
+    CHECK(ScrollDC(dc, 20, 0, &rc_rtl, &rc_rtl, rgn, &upd), "ScrollDC LAYOUT_RTL failed");
+    CHECK(upd.left == 80 && upd.top == 0 && upd.right == 100 && upd.bottom == 100,
+          "H8P-12 ScrollDC LAYOUT_RTL upd={%ld,%ld,%ld,%ld} want {80,0,100,100}",
+          upd.left, upd.top, upd.right, upd.bottom);
+    memset(&rbox, 0, sizeof(rbox));
+    GetRgnBox(rgn, &rbox);
+    CHECK(rbox.left == 80 && rbox.top == 0 && rbox.right == 100 && rbox.bottom == 100,
+          "H8P-12 ScrollDC LAYOUT_RTL rgn={%ld,%ld,%ld,%ld} want {80,0,100,100}",
+          rbox.left, rbox.top, rbox.right, rbox.bottom);
+    CHECK((bits[50 * 100 + 40] & 0x00FFFFFFu) == 0x000000FFu,
+          "H8P-12 ScrollDC LAYOUT_RTL pixel(40,50)=0x%08lx want blue",
+          (unsigned long)bits[50 * 100 + 40]);
+    CHECK((bits[50 * 100 + 20] & 0x00FFFFFFu) == 0x0000FF00u,
+          "H8P-12 ScrollDC LAYOUT_RTL pixel(20,50)=0x%08lx want green",
+          (unsigned long)bits[50 * 100 + 20]);
+    SetLayout(dc, 0);
+
     DeleteObject(rgn);
     SelectObject(dc, old);
     DeleteObject(bmp);
