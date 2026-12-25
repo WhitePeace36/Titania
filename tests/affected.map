@@ -12923,3 +12923,9 @@ src/comctl32.cpp                     ^test_h10_w2b_controls_1440\b
 src/treeview.cpp                     ^test_h10_w2b_controls_1440\b
 src/listview.cpp                     ^test_h10_w2b_controls_1440\b
 tests/test_h10_w2b_controls_1440.c   ^test_h10_w2b_controls_1440\b
+src/ole32_propset.cpp                ^test_h10_w2d_ole32_1440\b
+src/ole32_ole1.cpp                   ^test_h10_w2d_ole32_1440\b
+src/ole32_oleobj.cpp                 ^test_h10_w2d_ole32_1440\b
+src/cfb.cpp                          ^test_h10_w2d_ole32_1440\b
+src/ole32_git.cpp                    ^test_h10_w2d_ole32_1440\b
+tests/test_h10_w2d_ole32_1440.c      ^test_h10_w2d_ole32_1440\b

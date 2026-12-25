@@ -6,6 +6,7 @@
 #include "titania.h"
 #include "com.h"
 #include "istream.h"
+#include "util/guest_probe.h"
 #include "util/rwlock.h"
 #include <pthread.h>
 #include <map>
@@ -49,8 +50,10 @@ public:
     HRESULT WINAPI RegisterInterfaceInGlobal(tt::IUnknown *unk, const GUID &iid, DWORD *cookie) override
     {
         if (!unk || !cookie) return E_INVALIDARG;
+        if (!tt_mem_writable(cookie, sizeof(*cookie))) return E_POINTER;
         *cookie = 0;
-        (void)iid;   /* as Windows: the object is kept, not the interface; GetInterfaceFromGlobal asks it for the IID it wants */
+        if (!tt_probe_guid_ref(iid)) return E_POINTER;   /* as Windows: the object is kept, not the interface; GetInterfaceFromGlobal asks it for the IID it wants */
+        if (!tt_probe_com_iface(unk, 3, true)) return E_POINTER;
         IStream_ *s = nullptr;
         HRESULT hr = ole32<create_stream_t>("CreateStreamOnHGlobal")(nullptr, TRUE, &s);
         if (hr < 0) return hr;
@@ -61,8 +64,17 @@ public:
             tt::ScopedWrLock l(lock);
             if (!entries) entries = new (std::nothrow) std::map<DWORD, IStream_ *>;
             if (entries) {
-                c = next_cookie++;
-                (*entries)[c] = s;
+                DWORD start = next_cookie ? next_cookie : 1;
+                DWORD cand = start;
+                do {
+                    if (entries->find(cand) == entries->end()) {
+                        c = cand;
+                        next_cookie = (cand + 1) ? (cand + 1) : 1;
+                        (*entries)[c] = s;
+                        break;
+                    }
+                    cand = (cand + 1) ? (cand + 1) : 1;
+                } while (cand != start);
             }
         }
         if (c) { *cookie = c; return S_OK; }
@@ -89,7 +101,10 @@ public:
     HRESULT WINAPI GetInterfaceFromGlobal(DWORD cookie, const GUID &iid, void **out) override
     {
         if (!out) return E_INVALIDARG;
+        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_POINTER;
         IStream_ *s = nullptr;   /* a clone: the position belongs to this call */
         {
             tt::ScopedRdLock l(lock);
@@ -99,7 +114,7 @@ public:
             if (hr < 0) return hr;
         }
         s->Seek(0, 0, nullptr);
-        HRESULT hr = ole32<unmarshal_t>("CoUnmarshalInterface")(s, iid, out);
+        HRESULT hr = ole32<unmarshal_t>("CoUnmarshalInterface")(s, g, out);
         s->Release();
         return hr;
     }

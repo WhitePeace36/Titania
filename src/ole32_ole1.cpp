@@ -15,6 +15,8 @@
  */
 #include "ole32_storage.h"
 #include "com_moniker.h"
+#include "util/com_box.h"
+#include "util/com_slots.h"
 #include <string.h>
 
 using namespace tt_stg;
@@ -126,6 +128,7 @@ static WINAPI HRESULT tt_CoQueryReleaseObject(tt::IUnknown *u)
 
 static bool is_generic_composite(IMoniker *mk)
 {
+    if (!tt_probe_com_slots(mk, {22}, false)) return false;
     DWORD sys = 0;
     HRESULT hr;
     { tt::AppCall app; hr = mk->IsSystemMoniker(&sys); }
@@ -133,7 +136,7 @@ static bool is_generic_composite(IMoniker *mk)
 }
 static HRESULT answer_him(IMoniker *dst, IMoniker **out)
 {
-    { tt::AppCall app; dst->AddRef(); }
+    if (!tt::com_addref_safe(dst)) return E_POINTER;
     *out = dst;
     return MK_S_HIM_;
 }
@@ -141,13 +144,15 @@ static HRESULT answer_him(IMoniker *dst, IMoniker **out)
 static HRESULT split_first(IMoniker *dst, IMoniker **first, IMoniker **rest)
 {
     *first = *rest = nullptr;
+    if (!tt_probe_com_slots(dst, {12}, false)) return E_POINTER;
     IEnumMoniker *e = nullptr;
     HRESULT hr;
     { tt::AppCall app; hr = dst->Enum(TRUE, &e); }
     if (hr < 0 || !e) return hr < 0 ? hr : E_UNEXPECTED_;
+    if (!tt_probe_com_slots(e, {3}, false)) { tt::com_release_safe(e); return E_POINTER; }
     HRESULT nhr;
     { tt::AppCall app; nhr = e->Next(1, first, nullptr); }
-    if (nhr != S_OK || !*first) { { tt::AppCall app; e->Release(); } *first = nullptr; return E_UNEXPECTED_; }
+    if (nhr != S_OK || !*first) { tt::com_release_safe(e); *first = nullptr; return E_UNEXPECTED_; }
     auto compose = api<HRESULT (WINAPI *)(IMoniker *, IMoniker *, IMoniker **)>("ole32", "CreateGenericComposite");
     IMoniker *piece = nullptr;
     hr = S_OK;
@@ -158,13 +163,14 @@ static HRESULT split_first(IMoniker *dst, IMoniker **first, IMoniker **rest)
         else {
             IMoniker *both = nullptr;
             hr = compose(*rest, piece, &both);
-            { tt::AppCall app; piece->Release(); (*rest)->Release(); }
+            tt::com_release_safe(piece);
+            tt::com_release_safe(*rest);
             *rest = both;
         }
         piece = nullptr;
     }
-    { tt::AppCall app; e->Release(); }
-    if (hr < 0) { { tt::AppCall app; (*first)->Release(); } *first = nullptr; if (*rest) { tt::AppCall app; (*rest)->Release(); } *rest = nullptr; }
+    tt::com_release_safe(e);
+    if (hr < 0) { tt::com_release_safe(*first); *first = nullptr; tt::com_release_safe(*rest); *rest = nullptr; }
     return hr;
 }
 /* reserved must be nonzero. The caller is src's own RelativePathTo, which must not be called back for two simple
@@ -172,33 +178,42 @@ static HRESULT split_first(IMoniker *dst, IMoniker **first, IMoniker **rest)
 static WINAPI HRESULT tt_MonikerRelativePathTo(IMoniker *src, IMoniker *dst, IMoniker **out, BOOL reserved)
 {
     if (!out) return E_INVALIDARG;
+    if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (!src || !dst || !reserved) return E_INVALIDARG;
-    if (is_generic_composite(src)) { tt::AppCall app; return src->RelativePathTo(dst, out); }   /* the composite does the generic walk */
+    if (!tt_probe_com_slots(src, {22}, false) || !tt_probe_com_slots(dst, {22}, false)) return E_POINTER;
+    if (is_generic_composite(src)) {
+        if (!tt_probe_com_slots(src, {19}, false)) return E_POINTER;
+        tt::AppCall app;
+        return src->RelativePathTo(dst, out);   /* the composite does the generic walk */
+    }
     if (!is_generic_composite(dst)) return answer_him(dst, out);
     /* simple source, composite destination: relate src to the first piece, keep the rest */
     IMoniker *first, *rest;
     HRESULT hr = split_first(dst, &first, &rest);
     if (hr < 0) return hr;
+    if (!tt_probe_com_slots(src, {13}, false)) { tt::com_release_safe(first); tt::com_release_safe(rest); return E_POINTER; }
     HRESULT eq;
     { tt::AppCall app; eq = src->IsEqual(first); }
     if (eq == S_OK) {
-        { tt::AppCall app; first->Release(); }
+        tt::com_release_safe(first);
         if (!rest) return answer_him(dst, out);   /* a one-piece composite equal to src: nothing left to walk */
         *out = rest;
         return S_OK;
     }
+    if (!tt_probe_com_slots(src, {19}, false)) { tt::com_release_safe(first); tt::com_release_safe(rest); return E_POINTER; }
     IMoniker *rel = nullptr;
     { tt::AppCall app; hr = src->RelativePathTo(first, &rel); }
-    { tt::AppCall app; first->Release(); }
+    tt::com_release_safe(first);
     if (hr != S_OK || !rel) {   /* no relation to the first piece: the destination itself */
-        if (rel) { tt::AppCall app; rel->Release(); }
-        if (rest) { tt::AppCall app; rest->Release(); }
+        tt::com_release_safe(rel);
+        tt::com_release_safe(rest);
         return answer_him(dst, out);
     }
     if (!rest) { *out = rel; return S_OK; }
     hr = api<HRESULT (WINAPI *)(IMoniker *, IMoniker *, IMoniker **)>("ole32", "CreateGenericComposite")(rel, rest, out);
-    { tt::AppCall app; rel->Release(); rest->Release(); }
+    tt::com_release_safe(rel);
+    tt::com_release_safe(rest);
     return hr;
 }
 
@@ -213,12 +228,16 @@ static HRESULT create_ex_check(const GUID *iid, DWORD flags, DWORD render, ULONG
                                tt::IUnknown *sink, const DWORD *conns, IStorage *stg, void **out)
 {
     if (!out) return E_INVALIDARG;
+    if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (!iid || !stg) return E_INVALIDARG;
     if (flags & ~1u /* OLECREATE_LEAVERUNNING */) return E_INVALIDARG;
     if (render > OLERENDER_ASIS_) return E_INVALIDARG;
     if (render == OLERENDER_FORMAT_ || (render == OLERENDER_NONE_ && n == 1) ? (!n || !advf || !fmts) : (n || advf || fmts)) return E_INVALIDARG;
     if (conns && !sink) return E_INVALIDARG;
+    if (!tt_probe_read_guid(iid) || !tt_probe_com_slots(stg, {0}, false)) return E_POINTER;
+    if (n && (!tt_probe_read_array(advf, n, sizeof(DWORD)) || !tt_probe_read_array(fmts, n, sizeof(FORMATETC_)))) return E_POINTER;
+    if (conns && n && !tt_probe_write_array((void *)conns, n, sizeof(DWORD))) return E_POINTER;
     return S_OK;
 }
 /* After the base creator made the object: one Cache (no sink) or DAdvise (sink) per format. A failure undoes
@@ -226,35 +245,44 @@ static HRESULT create_ex_check(const GUID *iid, DWORD flags, DWORD render, ULONG
 static HRESULT create_ex_formats(void **out, ULONG n, DWORD *advf, FORMATETC_ *fmts, tt::IUnknown *sink, DWORD *conns)
 {
     tt::IUnknown *obj = (tt::IUnknown *)*out;
+    if (!tt_probe_com_slots(obj, {0, 2}, false)) { tt::com_release_safe(obj); *out = nullptr; return E_POINTER; }
     HRESULT hr = S_OK;
     if (!sink) {
         IOleCache_ *cache = nullptr;
         { tt::AppCall app; hr = obj->QueryInterface(IID_IOleCache_1, (void **)&cache); }
         if (hr >= 0 && cache) {
-            for (ULONG i = 0; i < n && hr >= 0; i++) {
-                DWORD conn = 0;
-                { tt::AppCall app; hr = cache->Cache(&fmts[i], advf[i], &conn); }
+            if (!tt_probe_com_slots(cache, {3}, false)) {
+                hr = E_POINTER;
+            } else {
+                for (ULONG i = 0; i < n && hr >= 0; i++) {
+                    DWORD conn = 0;
+                    { tt::AppCall app; hr = cache->Cache(&fmts[i], advf[i], &conn); }
+                }
             }
-            { tt::AppCall app; cache->Release(); }
+            tt::com_release_safe(cache);
         }
     } else {
         IDataObject_ *data = nullptr;
         { tt::AppCall app; hr = obj->QueryInterface(IID_IDataObject_1, (void **)&data); }
         if (hr >= 0 && data) {
-            ULONG made = 0;
-            for (; made < n; made++) {
-                DWORD conn = 0;
-                { tt::AppCall app; hr = data->DAdvise(&fmts[made], advf[made], sink, &conn); }
-                if (hr < 0) break;
-                if (conns) conns[made] = conn;
+            if (!tt_probe_com_slots(data, {9, 10}, false)) {
+                hr = E_POINTER;
+            } else {
+                ULONG made = 0;
+                for (; made < n; made++) {
+                    DWORD conn = 0;
+                    { tt::AppCall app; hr = data->DAdvise(&fmts[made], advf[made], sink, &conn); }
+                    if (hr < 0) break;
+                    if (conns) conns[made] = conn;
+                }
+                /* without the caller's array the connections cannot be named again: the object's release drops them */
+                if (hr < 0 && conns)
+                    for (ULONG k = 0; k < made; k++) { { tt::AppCall app; data->DUnadvise(conns[k]); } conns[k] = 0; }
             }
-            /* without the caller's array the connections cannot be named again: the object's release drops them */
-            if (hr < 0 && conns)
-                for (ULONG k = 0; k < made; k++) { { tt::AppCall app; data->DUnadvise(conns[k]); } conns[k] = 0; }
-            { tt::AppCall app; data->Release(); }
+            tt::com_release_safe(data);
         }
     }
-    if (hr < 0) { { tt::AppCall app; obj->Release(); } *out = nullptr; }
+    if (hr < 0) { tt::com_release_safe(obj); *out = nullptr; }
     return hr;
 }
 /* OLERENDER_DRAW with a sink: the sink becomes the object's view advise (IViewObject::SetAdvise, content
@@ -262,11 +290,13 @@ static HRESULT create_ex_formats(void **out, ULONG n, DWORD *advf, FORMATETC_ *f
  * an object without IViewObject, or one that refuses the sink, is still the created object. */
 static void create_ex_view_advise(tt::IUnknown *obj, tt::IUnknown *sink)
 {
+    if (!tt_probe_com_slots(obj, {0}, false)) return;
     IViewObject_ *view = nullptr;
     HRESULT qhr;
     { tt::AppCall app; qhr = obj->QueryInterface(IID_IViewObject_1, (void **)&view); }
     if (qhr < 0 || !view) return;
-    { tt::AppCall app; view->SetAdvise(1 /* DVASPECT_CONTENT */, 0, sink); view->Release(); }
+    if (tt_probe_com_slots(view, {7}, false)) { tt::AppCall app; view->SetAdvise(1 /* DVASPECT_CONTENT */, 0, sink); }
+    tt::com_release_safe(view);
 }
 /* The base creators run with OLERENDER_NONE when the Ex call lists formats: each format gets its own advf here.
  * OLECREATE_LEAVERUNNING has nothing to act on: the base creators do not run the object (the handler starts
@@ -342,12 +372,14 @@ static HRESULT os_str(OLESTREAM_ *os, char *buf, DWORD cap)
 static HRESULT os_to_medium(OLESTREAM_ *os, DWORD size, STGMEDIUM_ *med)
 {
     if (med->tymed == TYMED_ISTREAM_) {
+        if (!tt_probe_com_slots(med->u.pstm, {4}, false)) return E_POINTER;
         BYTE buf[4096];
         for (DWORD left = size; left;) {
             DWORD n = left < sizeof buf ? left : (DWORD)sizeof buf;
             ULONG put = 0;
             if (!os_get(os, buf, n)) return CONVERT10_E_OLESTREAM_GET_;
-            HRESULT hr = med->u.pstm->Write(buf, n, &put);
+            HRESULT hr;
+            { tt::AppCall app; hr = med->u.pstm->Write(buf, n, &put); }
             if (hr < 0 || put != n) return hr < 0 ? hr : STG_E_WRITEFAULT_;
             left -= n;
         }
@@ -377,11 +409,16 @@ static WINAPI HRESULT tt_OleConvertOLESTREAMToIStorageEx(OLESTREAM_ *os, IStorag
                                                          DWORD *size, STGMEDIUM_ *med)
 {
     if (!os || !stg || !cf || !width || !height || !size || !med) return E_INVALIDARG;
+    if (!tt_mem_writable(cf, sizeof(*cf)) || !tt_mem_writable(width, sizeof(*width)) ||
+        !tt_mem_writable(height, sizeof(*height)) || !tt_mem_writable(size, sizeof(*size)) ||
+        !tt_mem_writable(med, sizeof(*med))) return E_POINTER;
     if (!tt_mem_readable(os, sizeof *os) || !os->lpstbl ||
         !tt_mem_readable(os->lpstbl, sizeof *os->lpstbl) || !os->lpstbl->Get ||
         !tt_mem_readable((const void *)os->lpstbl->Get, 1)) return E_INVALIDARG;
     if (med->tymed != TYMED_NULL_ && med->tymed != TYMED_ISTREAM_) return DV_E_TYMED_;
     if (med->tymed == TYMED_ISTREAM_ && !med->u.pstm) return DV_E_STGMEDIUM_;
+    if (med->tymed == TYMED_ISTREAM_ && !tt_probe_com_slots(med->u.pstm, {4}, false)) return E_POINTER;
+    if (!tt_probe_com_iface(stg, 3, false)) return E_POINTER;
     *cf = 0; *width = *height = 0; *size = 0;
     HRESULT hr = api<HRESULT (WINAPI *)(OLESTREAM_ *, IStorage *, const void *)>("ole32", "OleConvertOLESTREAMToIStorage")(os, stg, nullptr);
     if (hr < 0) return hr;
@@ -420,6 +457,7 @@ struct OleHeader { DWORD version, flags, update_opt, reserved; };   /* little-en
 
 static HRESULT read_all(IStream *s, void *p, ULONG n)
 {
+    if (!tt_probe_com_slots(s, {3}, false)) return E_POINTER;
     ULONG got = 0;
     HRESULT hr;
     { tt::AppCall app; hr = s->Read(p, n, &got); }
@@ -427,6 +465,7 @@ static HRESULT read_all(IStream *s, void *p, ULONG n)
 }
 static HRESULT write_all(IStream *s, const void *p, ULONG n)
 {
+    if (!tt_probe_com_slots(s, {4}, false)) return E_POINTER;
     ULONG put = 0;
     HRESULT hr;
     { tt::AppCall app; hr = s->Write(p, n, &put); }
@@ -437,11 +476,19 @@ static HRESULT write_all(IStream *s, const void *p, ULONG n)
 static WINAPI HRESULT tt_OpenOrCreateStream(IStorage *stg, const WCHAR *name, IStream **out)
 {
     if (!out) return E_INVALIDARG;
+    if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (!stg || !name) return E_INVALIDARG;
+    size_t nlen = 0;
+    if (!tt_safe_cwcsnlen(name, 32768, &nlen)) return E_POINTER;
+    if (!tt_probe_com_slots(stg, {3}, false)) return E_POINTER;
     HRESULT hr;
     { tt::AppCall app; hr = stg->CreateStream(name, STGM_SALL /* fails if there */, 0, 0, out); }
-    if (hr == STG_E_FILEALREADYEXISTS_) { tt::AppCall app; hr = stg->OpenStream(name, nullptr, STGM_SALL, 0, out); }
+    if (hr == STG_E_FILEALREADYEXISTS_) {
+        if (!tt_probe_com_slots(stg, {4}, false)) return E_POINTER;
+        tt::AppCall app;
+        hr = stg->OpenStream(name, nullptr, STGM_SALL, 0, out);
+    }
     return hr;
 }
 
@@ -449,13 +496,14 @@ static WINAPI HRESULT tt_OpenOrCreateStream(IStorage *stg, const WCHAR *name, IS
 static WINAPI HRESULT tt_GetDocumentBitStg(IStorage *stg)
 {
     if (!stg) return E_INVALIDARG;
+    if (!tt_probe_com_slots(stg, {4}, false)) return E_POINTER;
     IStream *s = nullptr;
     HRESULT hr;
     { tt::AppCall app; hr = stg->OpenStream(ole_name, nullptr, 0x10 /* STGM_READ | STGM_SHARE_EXCLUSIVE */, 0, &s); }
     if (hr < 0 || !s) return hr < 0 ? hr : E_UNEXPECTED_;
     DWORD head[2] = {};
     hr = read_all(s, head, sizeof head);
-    { tt::AppCall app; s->Release(); }
+    tt::com_release_safe(s);
     if (hr < 0) return hr;
     return (head[1] & OBJFLAGS_DOCUMENT) ? S_OK : S_FALSE;
 }
@@ -467,11 +515,12 @@ static WINAPI HRESULT tt_SetDocumentBitStg(IStorage *stg, BOOL document)
     IStream *s = nullptr;
     HRESULT hr = tt_OpenOrCreateStream(stg, ole_name, &s);
     if (hr < 0 || !s) return hr < 0 ? hr : E_UNEXPECTED_;
+    if (!tt_probe_com_slots(s, {3}, false)) { tt::com_release_safe(s); return E_POINTER; }
     OleHeader h = {};
     ULONG got = 0;
     { tt::AppCall app; hr = s->Read(&h, sizeof h, &got); }
     if (hr < 0 || (got && got < sizeof h)) {
-        { tt::AppCall app; s->Release(); }
+        tt::com_release_safe(s);
         return hr < 0 ? hr : STG_E_READFAULT_;
     }
     bool fresh = !got;
@@ -479,6 +528,7 @@ static WINAPI HRESULT tt_SetDocumentBitStg(IStorage *stg, BOOL document)
     DWORD nf = document ? h.flags | OBJFLAGS_DOCUMENT : h.flags & ~OBJFLAGS_DOCUMENT;
     if (fresh || nf != h.flags) {
         h.flags = nf;
+        if (!tt_probe_com_slots(s, {5}, false)) { tt::com_release_safe(s); return E_POINTER; }
         { tt::AppCall app; hr = s->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr); }
         if (hr >= 0) {
             DWORD no_moniker = 0;
@@ -486,7 +536,7 @@ static WINAPI HRESULT tt_SetDocumentBitStg(IStorage *stg, BOOL document)
             if (hr >= 0 && fresh) hr = write_all(s, &no_moniker, 4);
         }
     }
-    { tt::AppCall app; s->Release(); }
+    tt::com_release_safe(s);
     return hr;
 }
 
@@ -494,12 +544,19 @@ static WINAPI HRESULT tt_SetDocumentBitStg(IStorage *stg, BOOL document)
  * (positioned after the moniker) is handed out on request. */
 static WINAPI HRESULT tt_ReadOleStg(IStorage *stg, DWORD *flags, DWORD *update_opt, DWORD *reserved, IMoniker **mk, IStream **stm_out)
 {
+    if ((flags && !tt_mem_writable(flags, sizeof(*flags))) ||
+        (update_opt && !tt_mem_writable(update_opt, sizeof(*update_opt))) ||
+        (reserved && !tt_mem_writable(reserved, sizeof(*reserved))) ||
+        (mk && !tt_mem_writable(mk, sizeof(*mk))) ||
+        (stm_out && !tt_mem_writable(stm_out, sizeof(*stm_out))))
+        return E_POINTER;
     if (flags) *flags = 0;
     if (update_opt) *update_opt = 0;
     if (reserved) *reserved = 0;
     if (mk) *mk = nullptr;
     if (stm_out) *stm_out = nullptr;
     if (!stg) return E_INVALIDARG;
+    if (!tt_probe_com_slots(stg, {4}, false)) return E_POINTER;
     IStream *s = nullptr;
     HRESULT hr;
     { tt::AppCall app; hr = stg->OpenStream(ole_name, nullptr, 0x10 /* STGM_READ | STGM_SHARE_EXCLUSIVE */, 0, &s); }
@@ -510,24 +567,26 @@ static WINAPI HRESULT tt_ReadOleStg(IStorage *stg, DWORD *flags, DWORD *update_o
     IMoniker *m = nullptr;
     if (hr >= 0 && mk_size)   /* the size only says whether a moniker follows; its own Load knows its length */
         hr = api<HRESULT (WINAPI *)(IStream *, const GUID *, void **)>("ole32", "OleLoadFromStream")(s, &IID_IMoniker_, (void **)&m);
-    if (hr < 0) { { tt::AppCall app; s->Release(); } return hr; }
+    if (hr < 0) { tt::com_release_safe(s); return hr; }
     if (flags) *flags = h.flags;
     if (update_opt) *update_opt = h.update_opt;
     if (reserved) *reserved = h.reserved;
-    if (mk) *mk = m; else if (m) { tt::AppCall app; m->Release(); }
-    if (stm_out) *stm_out = s; else { tt::AppCall app; s->Release(); }
+    if (mk) *mk = m; else tt::com_release_safe(m);
+    if (stm_out) *stm_out = s; else tt::com_release_safe(s);
     return S_OK;
 }
 
 /* the moniker as CLSID + its Save, behind its byte count (0: none) */
 static HRESULT write_moniker(IStream *s, IMoniker *mk)
 {
+    if (!tt_probe_com_slots(s, {5}, false)) return E_POINTER;
     DWORD size = 0;
     uint64_t at = 0, end = 0;
     HRESULT hr;
     { tt::AppCall app; hr = s->Seek(0, 1 /* STREAM_SEEK_CUR */, &at); }
     if (hr >= 0) hr = write_all(s, &size, 4);
     if (hr < 0 || !mk) return hr;
+    if (!tt_probe_com_slots(mk, {0}, false)) return E_POINTER;
     hr = api<HRESULT (WINAPI *)(IMoniker *, IStream *)>("ole32", "OleSaveToStream")(mk, s);
     if (hr >= 0) { tt::AppCall app; hr = s->Seek(0, 1, &end); }
     if (hr < 0) return hr;
@@ -541,8 +600,11 @@ static HRESULT write_moniker(IStream *s, IMoniker *mk)
  * when it has one. obj may be NULL (no moniker). */
 static WINAPI HRESULT tt_WriteOleStg(IStorage *stg, IOleObject_ *obj, DWORD reserved, IStream **stm_out)
 {
+    if (stm_out && !tt_mem_writable(stm_out, sizeof(*stm_out))) return E_POINTER;
     if (stm_out) *stm_out = nullptr;
     if (!stg) return E_INVALIDARG;
+    if (!tt_probe_com_slots(stg, {3, 4}, false)) return E_POINTER;
+    if (obj && !tt_probe_com_slots(obj, {8}, false)) return E_POINTER;
     OleHeader h = { OLE_VERSION, 0, 0, reserved };
     IStream *s = nullptr;
     HRESULT ohr;
@@ -550,7 +612,7 @@ static WINAPI HRESULT tt_WriteOleStg(IStorage *stg, IOleObject_ *obj, DWORD rese
     if (ohr >= 0 && s) {
         DWORD old[2] = {};
         if (read_all(s, old, sizeof old) >= 0) h.flags = old[1] & (OBJFLAGS_DOCUMENT | OBJFLAGS_CONVERT);
-        { tt::AppCall app; s->Release(); }
+        tt::com_release_safe(s);
         s = nullptr;
     }
     HRESULT hr;
@@ -563,8 +625,8 @@ static WINAPI HRESULT tt_WriteOleStg(IStorage *stg, IOleObject_ *obj, DWORD rese
         if (mhr < 0) mk = nullptr;
     }
     if ((hr = write_all(s, &h, sizeof h)) >= 0) hr = write_moniker(s, mk);
-    if (mk) { tt::AppCall app; mk->Release(); }
-    if (hr >= 0 && stm_out) *stm_out = s; else { tt::AppCall app; s->Release(); }
+    tt::com_release_safe(mk);
+    if (hr >= 0 && stm_out) *stm_out = s; else tt::com_release_safe(s);
     return hr;
 }
 

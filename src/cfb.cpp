@@ -1490,8 +1490,10 @@ HRESULT Overlay::commit_dir(uint32_t on, uint32_t bn, Work &work)
     if ((hr = base->kids(bn, bk)) < 0) return hr;
     if (on >= nodes.size() || nodes[on].dead) return S_OK;
     std::vector<uint32_t> k = nodes[on].kids;
+    keep.reserve(k.size());
     for (uint32_t c : k) if (c < nodes.size() && nodes[c].b != NOSTREAM) keep.push_back(nodes[c].b);
-    for (uint32_t b : bk) if (std::find(keep.begin(), keep.end(), b) == keep.end() && (hr = base->destroy(b)) < 0) return hr;
+    std::sort(keep.begin(), keep.end());
+    for (uint32_t b : bk) if (!std::binary_search(keep.begin(), keep.end(), b) && (hr = base->destroy(b)) < 0) return hr;
     /* renames through unique names first: A->B and B->A must not collide */
     std::vector<uint32_t> ren;
     for (uint32_t c : k) {

@@ -13,6 +13,8 @@
  */
 #include "ole32_storage.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
+#include "util/com_slots.h"
 #include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
 #include "util/unwind_lock.h"
@@ -20,6 +22,7 @@
 #include <string.h>
 #include <map>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 using namespace tt_stg;
@@ -224,7 +227,7 @@ HRESULT pv_clear(PV *p, int depth)
     case VT_BLOB: case 70 /* VT_BLOB_OBJECT */: co_free(p->blob.p); break;
     case VT_CF_: if (p->pclipdata) { co_free(p->pclipdata->pClipData); co_free(p->pclipdata); } break;
     case VT_UNKNOWN: case VT_DISPATCH: case VT_STREAM_: case VT_STORAGE_: case 68 /* STREAMED_OBJECT */: case 69 /* STORED_OBJECT */:
-        if (p->punk) ((tt::IUnknown *)p->punk)->Release();
+        if (p->punk) tt::com_release_safe((tt::IUnknown *)p->punk);
         break;
     default: break;   /* numbers; references: not ours to free here */
     }
@@ -387,7 +390,7 @@ HRESULT pv_copy(PV *d, const PV *s, int depth)
         }
         break;
     case VT_UNKNOWN: case VT_DISPATCH: case VT_STREAM_: case VT_STORAGE_: case 68: case 69:
-        if (t.punk) ((tt::IUnknown *)t.punk)->AddRef();
+        if (t.punk && !tt::com_addref_safe((tt::IUnknown *)t.punk)) return E_POINTER;
         break;
     case VT_EMPTY: case VT_NULL: case VT_I1: case VT_UI1: case VT_I2: case VT_UI2: case VT_BOOL: case VT_I4: case VT_UI4:
     case VT_R4: case VT_ERROR: case VT_INT: case VT_UINT: case VT_I8: case VT_UI8: case VT_R8: case VT_CY: case VT_DATE:
@@ -769,22 +772,65 @@ public:
     ULONG locale = 0;
     std::map<ULONG, std::shared_ptr<OwnedPV>> props;
     std::map<ULONG, ustr> names;
+    std::unordered_map<ustr, ULONG> name_index;
     std::vector<Section> others;     /* the stream's other sections, kept */
     size_t index = 0;                /* where ours goes among them */
     pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 
+    static ustr fold_name(const ustr &n)
+    {
+        typedef WCHAR (WINAPI *upcase_t)(WCHAR);
+        static const upcase_t upf = api<upcase_t>("ntdll", "RtlUpcaseUnicodeChar");
+        ustr r;
+        r.resize(n.size());
+        for (size_t i = 0; i < n.size(); i++) {
+            char16_t c = n[i];
+            if (c >= u'a' && c <= u'z') r[i] = (char16_t)(c - 32);
+            else if (c < 128 || !upf) r[i] = c;
+            else r[i] = (char16_t)upf((WCHAR)c);
+        }
+        return r;
+    }
+    ustr name_key(const ustr &n) const { return (flags & PROPSETFLAG_CASE_SENSITIVE) ? n : fold_name(n); }
+    void rebuild_name_index()
+    {
+        name_index.clear();
+        name_index.reserve(names.size());
+        for (const auto &x : names) name_index.emplace(name_key(x.second), x.first);
+    }
+    void set_name(ULONG id, const ustr &nm)
+    {
+        auto it = names.find(id);
+        if (it != names.end()) {
+            auto idx = name_index.find(name_key(it->second));
+            if (idx != name_index.end() && idx->second == id) name_index.erase(idx);
+            it->second = nm;
+        } else {
+            names.emplace(id, nm);
+        }
+        name_index[name_key(nm)] = id;
+    }
+    void erase_name(ULONG id)
+    {
+        auto it = names.find(id);
+        if (it == names.end()) return;
+        auto idx = name_index.find(name_key(it->second));
+        if (idx != name_index.end() && idx->second == id) name_index.erase(idx);
+        names.erase(it);
+    }
+
     PropStg(IStream *s, IStorage *h, const GUID &f, DWORD fl, DWORD m) : stm(s), holder(h), fmtid(f), flags(fl), mode(m)
     {
-        stm->AddRef();
-        if (holder) holder->AddRef();
+        if (!tt::com_addref_safe(stm)) stm = nullptr;
+        if (holder && !tt::com_addref_safe(holder)) holder = nullptr;
     }
     ~PropStg()
     {
         /* a non-simple set keeps only committed changes: Release drops the rest (Win11 26100) */
         if (dirty && writable() && !holder) (void)save();   /* Release has no error to give: who wants to know calls Commit */
         clear();
-        stm->Release();
-        if (holder) holder->Release();
+        tt::com_release_safe(stm);
+        tt::com_release_safe(holder);
         pthread_mutex_destroy(&lock);
     }
     bool writable() const { return (mode & 3) != STGM_READ; }
@@ -792,7 +838,7 @@ public:
      * Windows then fails every call with STG_E_REVERTED */
     bool reverted()
     {
-        if (!stm || !tt_probe_com_iface(stm, 13, true)) return true;
+        if (!stm || !tt_probe_com_slots(stm, {12}, false)) return true;
         STATSTG st = {};
         HRESULT hr;
         { tt::CallOut app; hr = stm->Stat(&st, STATFLAG_NONAME); }
@@ -803,14 +849,14 @@ public:
         if (defer) {
             for (auto &p : props) defer->push_back(std::move(p.second));
         }
-        props.clear(); names.clear(); others.clear();
+        props.clear(); names.clear(); name_index.clear(); others.clear();
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IPropertyStorage }); }
 
     HRESULT load(std::vector<std::shared_ptr<OwnedPV>> *defer = nullptr)
     {
         clear(defer);
-        if (!stm || !tt_probe_com_iface(stm, 13, true)) return E_POINTER;
+        if (!stm || !tt_probe_com_slots(stm, {3, 5, 12}, false)) return E_POINTER;
         std::vector<uint8_t> d;
         STATSTG st = {};
         HRESULT hr;
@@ -875,6 +921,7 @@ public:
             if (it != props.end() && defer) defer->push_back(std::move(it->second));
             props[x.first] = std::make_shared<OwnedPV>(val);
         }
+        rebuild_name_index();
         return S_OK;
     }
     bool parse_dict(In &r)
@@ -948,24 +995,39 @@ public:
         size_t off = 28 + secs.size() * 20;
         for (auto &s : secs) { o.raw(&s.fmtid, 16); o.u32((uint32_t)off); off += s.raw.size(); }
         for (auto &s : secs) o.raw(s.raw.data(), s.raw.size());
-        if (!stm || !tt_probe_com_iface(stm, 13, true)) return E_POINTER;
+        if (!stm || !tt_probe_com_slots(stm, {3, 4, 5, 6, 8, 12}, false)) return E_POINTER;
         HRESULT hr;
         {
             tt::CallOut app;
             STATSTG st = {};
             std::vector<uint8_t> was;
-            ULONG got = 0;
-            bool grow = stm->Stat(&st, STATFLAG_NONAME) >= 0 && st.cbSize < o.b.size();
+            bool have_stat = stm->Stat(&st, STATFLAG_NONAME) >= 0;
+            bool grow = have_stat && st.cbSize < o.b.size();
+            bool have_was = false;
             hr = stm->Seek(0, 0, nullptr);
+            if (hr >= 0 && have_stat && st.cbSize <= MAX_SET) {
+                if (st.cbSize == 0) {
+                    have_was = true;
+                } else {
+                    was.resize((size_t)st.cbSize);
+                    ULONG got = 0;
+                    while (got < was.size()) {
+                        ULONG chunk = 0;
+                        HRESULT rhr = stm->Read(was.data() + got, (ULONG)(was.size() - got), &chunk);
+                        if (rhr < 0 || !chunk || chunk > was.size() - got) break;
+                        got += chunk;
+                    }
+                    have_was = (got == was.size());
+                    hr = stm->Seek(0, 0, nullptr);
+                }
+            }
             if (hr >= 0 && grow) {
-                was.resize((size_t)st.cbSize);
-                if (was.size() && (stm->Read(was.data(), (ULONG)was.size(), &got) < 0 || got > was.size())) got = 0;
                 hr = stm->SetSize(o.b.size());
                 if (hr >= 0) hr = stm->Seek(0, 0, nullptr);
             }
             if (hr >= 0) hr = put(o.b.data(), o.b.size());
             if (hr >= 0 && !grow) hr = stm->SetSize(o.b.size());
-            if (hr < 0 && grow && got == was.size() && stm->SetSize(was.size()) >= 0 && stm->Seek(0, 0, nullptr) >= 0)
+            if (hr < 0 && have_was && stm->SetSize(was.size()) >= 0 && stm->Seek(0, 0, nullptr) >= 0)
                 (void)put(was.data(), was.size());
             if (hr >= 0) {
                 HRESULT c = stm->Commit(0);
@@ -1015,13 +1077,12 @@ public:
         }
         return S_OK;
     }
-    bool find_name_u(const ustr &n, ULONG *id)
+    bool find_name_u(const ustr &n, ULONG *id) const
     {
-        for (auto &x : names) {
-            bool eq = (flags & PROPSETFLAG_CASE_SENSITIVE) ? x.second == n : !cfb::name_cmp(x.second, n);
-            if (eq) { *id = x.first; return true; }
-        }
-        return false;
+        auto it = (flags & PROPSETFLAG_CASE_SENSITIVE) ? name_index.find(n) : name_index.find(fold_name(n));
+        if (it == name_index.end()) return false;
+        *id = it->second;
+        return true;
     }
     bool find_name(const WCHAR *w, ULONG *id) { return find_name_u(wz(w), id); }
 
@@ -1120,6 +1181,7 @@ public:
             else {
                 /* validate every entry first: Windows writes nothing when one of them is bad (Win11 26100) */
                 bool grows = false;   /* an earlier entry of this call adds a property */
+                ULONG next_id = first;
                 for (int pass = 0; pass < 2 && res >= 0; pass++)
                     for (ULONG i = 0; i < n; i++) {
                         ULONG id;
@@ -1129,9 +1191,10 @@ public:
                                 if (first < PID_FIRST_USABLE || first >= PID_LOCALE) { res = cfb::STG_E_INVALIDPARAMETER; break; }
                                 if (!pass) id = PID_FIRST_USABLE;   /* a new name gets an ordinary ID */
                                 else {
-                                    for (id = first; id < PID_LOCALE && (props.count(id) || names.count(id)); id++) {}
+                                    for (id = next_id; id < PID_LOCALE && (props.count(id) || names.count(id)); id++) {}
                                     if (id >= PID_LOCALE) { res = cfb::STG_E_INVALIDPARAMETER; break; }
-                                    names[id] = specs[i].name;
+                                    set_name(id, specs[i].name);
+                                    next_id = id + 1;
                                 }
                             }
                         } else if (specs[i].kind == PRSPEC_PROPID) id = specs[i].propid;
@@ -1249,7 +1312,7 @@ public:
             if (klist[i] == PID_CODEPAGE || klist[i] >= PID_LOCALE || !has_nm[i]) return cfb::STG_E_INVALIDPARAMETER;
             ULONG other;
             if (find_name_u(nlist[i], &other) && other != klist[i]) return cfb::STG_E_INVALIDPARAMETER;
-            names[klist[i]] = nlist[i];
+            set_name(klist[i], nlist[i]);
         }
         return changed();
     }
@@ -1264,7 +1327,7 @@ public:
         tt::CallLock l(&lock);
         if (reverted()) return cfb::STG_E_REVERTED;
         if (!writable()) return cfb::STG_E_ACCESSDENIED;
-        for (ULONG i = 0; i < n; i++) names.erase(klist[i]);
+        for (ULONG i = 0; i < n; i++) erase_name(klist[i]);
         return changed();
     }
     HRESULT WINAPI Commit(DWORD f) override
@@ -1277,7 +1340,11 @@ public:
             if (!writable()) return cfb::STG_E_ACCESSDENIED;   /* opened for reading (Win11 26100) */
             hr = dirty ? save() : S_OK;
         }
-        if (hr >= 0 && holder) hr = holder->Commit(f);
+        if (hr >= 0 && holder) {
+            if (!tt_probe_com_slots(holder, {9}, false)) return E_POINTER;
+            tt::AppCall app;
+            hr = holder->Commit(f);
+        }
         return hr;
     }
     HRESULT WINAPI Revert() override
@@ -1345,7 +1412,8 @@ public:
 /* a new, empty property set in `stm`; nullptr and *hr when it cannot be saved there */
 PropStg *new_set(IStream *stm, IStorage *holder, const GUID &fmtid, const GUID *clsid, DWORD flags, DWORD mode, bool keep_others, HRESULT *hr)
 {
-    PropStg *p = new PropStg(stm, holder, fmtid, flags, mode);
+    PropStg *p = new (std::nothrow) PropStg(stm, holder, fmtid, flags, mode);
+    if (!p) { *hr = E_OUTOFMEMORY; return nullptr; }
     if (clsid) p->clsid = *clsid;
     p->cp = (flags & PROPSETFLAG_ANSI) ? acp() : CP_UNICODE;
     p->have_locale = true;
@@ -1567,9 +1635,12 @@ void propset_destroy(void *ps)
 static WINAPI HRESULT tt_StgCreatePropSetStg(IStorage *stg, DWORD reserved, void **out)
 {
     if (!out) return E_INVALIDARG;
+    if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (!stg) return E_INVALIDARG;
     if (reserved > 1) return cfb::STG_E_INVALIDPARAMETER;
+    if (!tt_probe_com_slots(stg, {0}, false)) return E_POINTER;
+    tt::AppCall app;
     return stg->QueryInterface(IID_IPropertySetStorage, out);
 }
 
@@ -1577,48 +1648,75 @@ static WINAPI HRESULT tt_StgCreatePropSetStg(IStorage *stg, DWORD reserved, void
 static HRESULT set_stream(tt::IUnknown *unk, DWORD flags, bool create, IStream **s, IStorage **holder)
 {
     *s = nullptr; *holder = nullptr;
+    if (!tt_probe_com_slots(unk, {0}, false)) return E_POINTER;
     if (flags & PROPSETFLAG_NONSIMPLE) {
         IStorage *st = nullptr;
-        HRESULT hr = unk->QueryInterface(IID_IStorage, (void **)&st);
-        if (hr < 0) return hr;
+        HRESULT hr;
+        { tt::AppCall app; hr = unk->QueryInterface(IID_IStorage, (void **)&st); }
+        if (hr < 0 || !st) return hr < 0 ? hr : E_NOINTERFACE;
+        if (!tt_probe_com_slots(st, { 1u, 2u, create ? 3u : 4u }, false)) { tt::com_release_safe(st); return E_POINTER; }
         static const WCHAR contents[] = { 'C', 'O', 'N', 'T', 'E', 'N', 'T', 'S', 0 };
-        hr = create ? st->CreateStream(contents, STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, 0, s)
-                    : st->OpenStream(contents, nullptr, STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, s);
-        if (hr < 0) { st->Release(); return hr; }
+        {
+            tt::AppCall app;
+            hr = create ? st->CreateStream(contents, STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, 0, s)
+                        : st->OpenStream(contents, nullptr, STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, s);
+        }
+        if (hr < 0 || !*s) { tt::com_release_safe(st); return hr < 0 ? hr : (HRESULT)0x8000FFFF; }
+        if (!tt_probe_com_slots(*s, {1, 2}, false)) {
+            tt::com_release_safe(*s);
+            *s = nullptr;
+            tt::com_release_safe(st);
+            return E_POINTER;
+        }
         *holder = st;
         return S_OK;
     }
-    return unk->QueryInterface(IID_IStream, (void **)s);
+    HRESULT hr;
+    { tt::AppCall app; hr = unk->QueryInterface(IID_IStream, (void **)s); }
+    if (hr < 0 || !*s) return hr < 0 ? hr : E_NOINTERFACE;
+    if (!tt_probe_com_slots(*s, {1, 2}, false)) {
+        tt::com_release_safe(*s);
+        *s = nullptr;
+        return E_POINTER;
+    }
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_StgCreatePropStg(tt::IUnknown *unk, const GUID *fmtid, const GUID *clsid, DWORD flags, DWORD reserved, void **out)
 {
     if (!out) return E_INVALIDARG;
+    if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (!unk || !fmtid) return E_INVALIDARG;
     if (reserved) return cfb::STG_E_INVALIDPARAMETER;
     if (flags & ~(PROPSETFLAG_NONSIMPLE | PROPSETFLAG_ANSI | PROPSETFLAG_UNBUFFERED | PROPSETFLAG_CASE_SENSITIVE)) return cfb::STG_E_INVALIDFLAG;
+    GUID fid{}, cid{};
+    if (!tt_probe_read_guid(fmtid, &fid)) return E_POINTER;
+    if (clsid && !tt_probe_read_guid(clsid, &cid)) return E_POINTER;
     IStream *s; IStorage *h;
     HRESULT hr = set_stream(unk, flags, true, &s, &h);
     if (hr < 0) return hr;
-    *out = static_cast<IPropertyStorage_ *>(new_set(s, h, *fmtid, clsid, flags, STGM_READWRITE | STGM_SHARE_EXCLUSIVE, false, &hr));
-    s->Release();
-    if (h) h->Release();
+    *out = static_cast<IPropertyStorage_ *>(new_set(s, h, fid, clsid ? &cid : nullptr, flags, STGM_READWRITE | STGM_SHARE_EXCLUSIVE, false, &hr));
+    tt::com_release_safe(s);
+    tt::com_release_safe(h);
     return *out ? S_OK : hr;
 }
 
 static WINAPI HRESULT tt_StgOpenPropStg(tt::IUnknown *unk, const GUID *fmtid, DWORD flags, DWORD reserved, void **out)
 {
     if (!out) return E_INVALIDARG;
+    if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (!unk || !fmtid) return E_INVALIDARG;
     if (reserved) return cfb::STG_E_INVALIDPARAMETER;
+    GUID fid{};
+    if (!tt_probe_read_guid(fmtid, &fid)) return E_POINTER;
     IStream *s; IStorage *h;
     HRESULT hr = set_stream(unk, flags, false, &s, &h);
     if (hr < 0) return hr;
-    PropStg *p = new (std::nothrow) PropStg(s, h, *fmtid, flags & (PROPSETFLAG_NONSIMPLE | PROPSETFLAG_UNBUFFERED), STGM_READWRITE | STGM_SHARE_EXCLUSIVE);
-    s->Release();
-    if (h) h->Release();
+    PropStg *p = new (std::nothrow) PropStg(s, h, fid, flags & (PROPSETFLAG_NONSIMPLE | PROPSETFLAG_UNBUFFERED), STGM_READWRITE | STGM_SHARE_EXCLUSIVE);
+    tt::com_release_safe(s);
+    tt::com_release_safe(h);
     if (!p) return E_OUTOFMEMORY;
     if ((hr = p->load()) < 0) { p->Release(); return hr; }
     *out = static_cast<IPropertyStorage_ *>(p);
