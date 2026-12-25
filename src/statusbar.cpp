@@ -166,8 +166,18 @@ LRESULT get_text(statusbar *s, int i, void *buf, bool ansi)
     if (!p) return 0;
     if (p->type & SBT_OWNERDRAW) return p->owner_data;
     int len = (int)p->text.size();
-    if (ansi) { tt::A8 u((const WCHAR *)p->text.c_str()); len = (int)strlen(u.c_str()); if (buf) memcpy(buf, u.c_str(), (size_t)len + 1); }
-    else if (buf) memcpy(buf, p->text.c_str(), (p->text.size() + 1) * 2);
+    if (ansi) {
+        tt::A8 u((const WCHAR *)p->text.c_str());
+        len = (int)strlen(u.c_str());
+        if (buf) {
+            if (!tt_mem_writable(buf, (size_t)len + 1)) return 0;
+            memcpy(buf, u.c_str(), (size_t)len + 1);
+        }
+    } else if (buf) {
+        size_t bytes = (p->text.size() + 1) * sizeof(WCHAR);
+        if (!tt_mem_writable(buf, bytes)) return 0;
+        memcpy(buf, p->text.c_str(), bytes);
+    }
     return (LRESULT)(DWORD)UI_MAKELONG(len, p->type);
 }
 
@@ -295,7 +305,11 @@ LRESULT WINAPI status_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x000D: {   /* WM_GETTEXT (status_proc is RegisterClassW: user32_xlate translates A callers) */
         const std::u16string &t = s->parts[0].text;
-        return text_out(t, (void *)lp, (int)wp, false);
+        int n = (int)wp;
+        if (!lp || n <= 0) return 0;
+        size_t need = (std::min<size_t>(t.size(), (size_t)(n - 1)) + 1) * sizeof(WCHAR);
+        if (!tt_mem_writable((void *)lp, need)) return 0;
+        return text_out(t, (void *)lp, n, false);
     }
     case 0x000E: {   /* WM_GETTEXTLENGTH */
         return (LRESULT)s->parts[0].text.size();
@@ -337,10 +351,14 @@ LRESULT WINAPI status_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0400 + 4: {   /* SB_SETPARTS */
         int n = (int)wp;
         if (n <= 0 || n > 256 || !lp) return FALSE;
+        size_t bytes = 0;
+        if (__builtin_mul_overflow((size_t)n, sizeof(int), &bytes) || !tt_mem_readable((const void *)lp, bytes)) return FALSE;
+        int xs[256];
+        memcpy(xs, (const void *)lp, bytes);
         size_t old = s->parts.size();
         s->parts.resize((size_t)n);
         for (int i = 0; i < n; i++) {
-            int x = ((const int *)lp)[i];
+            int x = xs[i];
             if (x == -1 && i && i + 1 < n) x = s->parts[(size_t)i - 1].x;   /* "to the end" only for the last part (Win11 26100) */
             s->parts[(size_t)i].x = x;
         }
@@ -352,11 +370,18 @@ LRESULT WINAPI status_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return TRUE;
     }
     case 0x0400 + 6: {   /* SB_GETPARTS */
-        if (lp) { int n = (int)wp < (int)s->parts.size() ? (int)wp : (int)s->parts.size(); for (int i = 0; i < n; i++) ((int *)lp)[i] = s->parts[(size_t)i].x; }
+        if (lp) {
+            int n = (int)wp < (int)s->parts.size() ? (int)wp : (int)s->parts.size();
+            if (n > 0) {
+                size_t bytes = 0;
+                if (__builtin_mul_overflow((size_t)n, sizeof(int), &bytes) || !tt_mem_writable((void *)lp, bytes)) return 0;
+                for (int i = 0; i < n; i++) ((int *)lp)[i] = s->parts[(size_t)i].x;
+            }
+        }
         return (LRESULT)s->parts.size();
     }
-    case 0x0400 + 7: if (!lp) return FALSE; ((int *)lp)[0] = s->hborder; ((int *)lp)[1] = s->vborder; ((int *)lp)[2] = s->gap; return TRUE;   /* SB_GETBORDERS */
-    case 0x0400 + 5: if (!lp) return FALSE; s->hborder = ((int *)lp)[0]; s->vborder = ((int *)lp)[1]; s->gap = ((int *)lp)[2]; layout(s); if (ref.alive()) invalidate(h); return TRUE;   /* SB_SETBORDERS */
+    case 0x0400 + 7: if (!lp || !tt_mem_writable((void *)lp, 3 * sizeof(int))) return FALSE; ((int *)lp)[0] = s->hborder; ((int *)lp)[1] = s->vborder; ((int *)lp)[2] = s->gap; return TRUE;   /* SB_GETBORDERS */
+    case 0x0400 + 5: if (!lp || !tt_mem_readable((const void *)lp, 3 * sizeof(int))) return FALSE; s->hborder = ((int *)lp)[0]; s->vborder = ((int *)lp)[1]; s->gap = ((int *)lp)[2]; layout(s); if (ref.alive()) invalidate(h); return TRUE;   /* SB_SETBORDERS */
     case 0x0400 + 8: {   /* SB_SETMINHEIGHT: takes effect at the next WM_SIZE */
         int ys = metric(31) & ~1;
         s->min_height = (int)wp > ys ? (int)wp : ys;
@@ -373,7 +398,7 @@ LRESULT WINAPI status_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return 0;
     }
     case 0x0400 + 10: {   /* SB_GETRECT */
-        if (idx < 0 || idx >= (int)s->parts.size() || !lp) return FALSE;
+        if (idx < 0 || idx >= (int)s->parts.size() || !lp || !tt_mem_writable((void *)lp, sizeof(RECT))) return FALSE;
         *(RECT *)lp = s->simple ? s->simple_part.bound : s->parts[(size_t)idx].bound;
         return TRUE;
     }
@@ -394,14 +419,19 @@ LRESULT WINAPI status_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return 0;
     }
     case 0x0400 + 18: case 0x0400 + 19: {   /* SB_GETTIPTEXTA/W: LOWORD part, HIWORD buffer size */
-        if (!lp) return 0;
         int n = UI_HIWORD(wp);
+        if (!lp || n <= 0) return 0;
         WCHAR buf[1025]; buf[0] = buf[1024] = 0;   /* one more than asked for: the tooltip can be subclassed */
         if (s->tips) {
             TTTOOLINFOW_ ti = {}; ti.cbSize = sizeof ti; ti.hwnd = h; ti.uId = UI_LOWORD(wp); ti.lpszText = buf;
             send(s->tips, 0x0400 + 56 /* TTM_GETTEXTW */, 1024, (LPARAM)&ti);
         }
-        text_out(std::u16string((const char16_t *)buf), (void *)lp, n, m == 0x0412);
+        std::u16string out((const char16_t *)buf);
+        bool ansi = (m == 0x0412);
+        size_t need = ansi ? (std::min<size_t>(strlen(tt::A8((const WCHAR *)out.c_str()).c_str()), (size_t)(n - 1)) + 1)
+                           : (std::min<size_t>(out.size(), (size_t)(n - 1)) + 1) * sizeof(WCHAR);
+        if (!tt_mem_writable((void *)lp, need)) return 0;
+        text_out(out, (void *)lp, n, ansi);
         return 0;
     }
     case 0x2001: { COLORREF o = s->bk; s->bk = (COLORREF)lp; invalidate(h); return o; }   /* SB_SETBKCOLOR */
@@ -431,7 +461,9 @@ static WINAPI HWND tt_CreateStatusWindowA(LONG style, const char *text, HWND par
 /* DrawStatusText: one part's frame and text as the status bar draws it */
 static WINAPI void tt_DrawStatusTextW(HDC dc, const RECT *rc, const WCHAR *text, UINT flags)
 {
-    if (!dc || !rc) return;
+    if (!dc || !rc || !tt_mem_readable(rc, sizeof(*rc))) return;
+    size_t tlen = 0;
+    if (text && !tt_safe_wcsnlen(text, 65536, &tlen)) return;
     gdi g(dc);
     RECT r = *rc;
     if (!(flags & SBT_NOBORDERS)) g.edge(r, (flags & SBT_POPOUT) ? 4 : 2, 0xF | 0x800 /* BF_RECT | BF_ADJUST */);
@@ -439,7 +471,7 @@ static WINAPI void tt_DrawStatusTextW(HDC dc, const RECT *rc, const WCHAR *text,
     if (!text) return;
     r.left += 3;
     std::u16string piece[3]; int k = 0;
-    for (const WCHAR *p = text; *p; p++) { if (*p == '\t' && k < 2) k++; else piece[k] += (char16_t)*p; }
+    for (size_t i = 0; i < tlen; i++) { if (text[i] == '\t' && k < 2) k++; else piece[k] += (char16_t)text[i]; }
     int om = g.mode(1);
     UINT base = 0x20 | 0x4 | 0x800;
     if (!piece[0].empty()) g.text(piece[0], r, base);
@@ -449,6 +481,9 @@ static WINAPI void tt_DrawStatusTextW(HDC dc, const RECT *rc, const WCHAR *text,
 }
 static WINAPI void tt_DrawStatusTextA(HDC dc, const RECT *rc, const char *text, UINT flags)
 {
+    if (!dc || !rc || !tt_mem_readable(rc, sizeof(*rc))) return;
+    size_t tlen = 0;
+    if (text && !tt_safe_cstrnlen(text, 65536, &tlen)) return;
     tt::A16 w(text ? text : "");
     tt_DrawStatusTextW(dc, rc, text ? w.c_str() : nullptr, flags);
 }

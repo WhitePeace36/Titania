@@ -8,7 +8,9 @@
  */
 #include "titania.h"
 #include "winrt.h"
+#include "util/code_ptr.h"
 #include <deque>
+#include <new>
 #include <stdint.h>
 #include <string.h>
 
@@ -55,11 +57,33 @@ bool valid_hstring_array(const HSTRING *arr, size_t count)
     return true;
 }
 
-void enqueue_ui(const pending_ui &item)
+constexpr size_t MAX_PENDING_UI = 4096;
+
+HRESULT enqueue_ui(const pending_ui &item)
 {
     tt::ScopedLock l(g_ui_lock);
-    if (!g_pending) g_pending = new std::deque<pending_ui>();
+    if (!g_pending) {
+        g_pending = new (std::nothrow) std::deque<pending_ui>();
+        if (!g_pending) return E_OUTOFMEMORY;
+    }
+    if (g_pending->size() >= MAX_PENDING_UI) return E_OUTOFMEMORY;
     g_pending->push_back(item);
+    return S_OK;
+}
+
+void invoke_ui(const pending_ui &item, HRESULT hr)
+{
+    if (item.is_picker) {
+        if (item.picker_cb && tt_code_callable((const void *)item.picker_cb)) {
+            tt::AppCall app;
+            item.picker_cb(hr, item.context, nullptr, 0);
+        }
+    } else {
+        if (item.game_cb && tt_code_callable((const void *)item.game_cb)) {
+            tt::AppCall app;
+            item.game_cb(hr, item.context);
+        }
+    }
 }
 
 } // namespace
@@ -80,11 +104,7 @@ static WINAPI HRESULT tt_ProcessPendingGameUI(BOOL waitForCompletion)
             item = g_pending->front();
             g_pending->pop_front();
         }
-        if (item.is_picker) {
-            if (item.picker_cb) item.picker_cb(item.result, item.context, nullptr, 0);
-        } else {
-            if (item.game_cb) item.game_cb(item.result, item.context);
-        }
+        invoke_ui(item, item.result);
     }
     return S_OK;
 }
@@ -96,13 +116,8 @@ static WINAPI HRESULT tt_TryCancelPendingGameUI(void)
         tt::ScopedLock l(g_ui_lock);
         if (g_pending && !g_pending->empty()) cancelled.swap(*g_pending);
     }
-    for (const auto &item : cancelled) {
-        if (item.is_picker) {
-            if (item.picker_cb) item.picker_cb((HRESULT)0x80004004u /* E_ABORT */, item.context, nullptr, 0);
-        } else {
-            if (item.game_cb) item.game_cb((HRESULT)0x80004004u /* E_ABORT */, item.context);
-        }
-    }
+    for (const auto &item : cancelled)
+        invoke_ui(item, (HRESULT)0x80004004u /* E_ABORT */);
     return S_OK;
 }
 
@@ -118,8 +133,10 @@ static WINAPI HRESULT tt_ShowPlayerPickerUI(HSTRING promptDisplayText,
     if (minSelectionCount > maxSelectionCount) return E_INVALIDARG;
     if (minSelectionCount > xuidCount) return E_INVALIDARG;
 
-    if (completionRoutine)
-        enqueue_ui({ true, completionRoutine, nullptr, context, S_OK });
+    if (completionRoutine) {
+        if (!tt_code_callable((const void *)completionRoutine)) return E_INVALIDARG;
+        return enqueue_ui({ true, completionRoutine, nullptr, context, S_OK });
+    }
     return S_OK;
 }
 
@@ -139,8 +156,10 @@ static WINAPI HRESULT tt_ShowProfileCardUI(HSTRING targetUserXuid,
 {
     if (!valid_hstring(targetUserXuid)) return E_INVALIDARG;
 
-    if (completionRoutine)
-        enqueue_ui({ false, nullptr, completionRoutine, context, S_OK });
+    if (completionRoutine) {
+        if (!tt_code_callable((const void *)completionRoutine)) return E_INVALIDARG;
+        return enqueue_ui({ false, nullptr, completionRoutine, context, S_OK });
+    }
     return S_OK;
 }
 
@@ -172,8 +191,10 @@ static WINAPI HRESULT tt_CheckGamingPrivilegeWithUI(UINT32 privilegeId, HSTRING 
 {
     (void)privilegeId;
     if (!valid_hstring(scope) || !valid_hstring(policy) || !valid_hstring(friendlyMessage)) return E_INVALIDARG;
-    if (completionRoutine)
-        enqueue_ui({ false, nullptr, completionRoutine, context, (HRESULT)0x80070005u /* E_ACCESSDENIED */ });
+    if (completionRoutine) {
+        if (!tt_code_callable((const void *)completionRoutine)) return E_INVALIDARG;
+        return enqueue_ui({ false, nullptr, completionRoutine, context, (HRESULT)0x80070005u /* E_ACCESSDENIED */ });
+    }
     return S_OK;
 }
 
@@ -187,7 +208,10 @@ static WINAPI HRESULT tt_CheckGamingPrivilegeWithUIForUser(void *user, UINT32 pr
 static WINAPI HRESULT tt_ShowChangeFriendRelationshipUI(HSTRING targetUserXuid, GameUICompletionRoutine completionRoutine, void *context)
 {
     if (!valid_hstring(targetUserXuid)) return E_INVALIDARG;
-    if (completionRoutine) enqueue_ui({ false, nullptr, completionRoutine, context, S_OK });
+    if (completionRoutine) {
+        if (!tt_code_callable((const void *)completionRoutine)) return E_INVALIDARG;
+        return enqueue_ui({ false, nullptr, completionRoutine, context, S_OK });
+    }
     return S_OK;
 }
 static WINAPI HRESULT tt_ShowChangeFriendRelationshipUIForUser(void *user, HSTRING targetUserXuid, GameUICompletionRoutine completionRoutine, void *context)
@@ -198,7 +222,10 @@ static WINAPI HRESULT tt_ShowChangeFriendRelationshipUIForUser(void *user, HSTRI
 
 static WINAPI HRESULT tt_ShowCustomizeUserProfileUI(GameUICompletionRoutine completionRoutine, void *context)
 {
-    if (completionRoutine) enqueue_ui({ false, nullptr, completionRoutine, context, S_OK });
+    if (completionRoutine) {
+        if (!tt_code_callable((const void *)completionRoutine)) return E_INVALIDARG;
+        return enqueue_ui({ false, nullptr, completionRoutine, context, S_OK });
+    }
     return S_OK;
 }
 static WINAPI HRESULT tt_ShowCustomizeUserProfileUIForUser(void *user, GameUICompletionRoutine completionRoutine, void *context)
@@ -209,7 +236,10 @@ static WINAPI HRESULT tt_ShowCustomizeUserProfileUIForUser(void *user, GameUICom
 
 static WINAPI HRESULT tt_ShowFindFriendsUI(GameUICompletionRoutine completionRoutine, void *context)
 {
-    if (completionRoutine) enqueue_ui({ false, nullptr, completionRoutine, context, S_OK });
+    if (completionRoutine) {
+        if (!tt_code_callable((const void *)completionRoutine)) return E_INVALIDARG;
+        return enqueue_ui({ false, nullptr, completionRoutine, context, S_OK });
+    }
     return S_OK;
 }
 static WINAPI HRESULT tt_ShowFindFriendsUIForUser(void *user, GameUICompletionRoutine completionRoutine, void *context)
@@ -221,7 +251,10 @@ static WINAPI HRESULT tt_ShowFindFriendsUIForUser(void *user, GameUICompletionRo
 static WINAPI HRESULT tt_ShowGameInfoUI(UINT32 titleId, GameUICompletionRoutine completionRoutine, void *context)
 {
     (void)titleId;
-    if (completionRoutine) enqueue_ui({ false, nullptr, completionRoutine, context, S_OK });
+    if (completionRoutine) {
+        if (!tt_code_callable((const void *)completionRoutine)) return E_INVALIDARG;
+        return enqueue_ui({ false, nullptr, completionRoutine, context, S_OK });
+    }
     return S_OK;
 }
 static WINAPI HRESULT tt_ShowGameInfoUIForUser(void *user, UINT32 titleId, GameUICompletionRoutine completionRoutine, void *context)
@@ -235,7 +268,10 @@ static WINAPI HRESULT tt_ShowGameInviteUI(HSTRING scid, HSTRING sessionTemplate,
 {
     if (!valid_hstring(scid) || !valid_hstring(sessionTemplate) || !valid_hstring(sessionId) || !valid_hstring(invitationText))
         return E_INVALIDARG;
-    if (completionRoutine) enqueue_ui({ false, nullptr, completionRoutine, context, S_OK });
+    if (completionRoutine) {
+        if (!tt_code_callable((const void *)completionRoutine)) return E_INVALIDARG;
+        return enqueue_ui({ false, nullptr, completionRoutine, context, S_OK });
+    }
     return S_OK;
 }
 static WINAPI HRESULT tt_ShowGameInviteUIForUser(void *user, HSTRING scid, HSTRING sessionTemplate, HSTRING sessionId, HSTRING invitationText,
@@ -262,7 +298,10 @@ static WINAPI HRESULT tt_ShowGameInviteUIWithContextForUser(void *user, HSTRING 
 static WINAPI HRESULT tt_ShowTitleAchievementsUI(UINT32 titleId, GameUICompletionRoutine completionRoutine, void *context)
 {
     (void)titleId;
-    if (completionRoutine) enqueue_ui({ false, nullptr, completionRoutine, context, S_OK });
+    if (completionRoutine) {
+        if (!tt_code_callable((const void *)completionRoutine)) return E_INVALIDARG;
+        return enqueue_ui({ false, nullptr, completionRoutine, context, S_OK });
+    }
     return S_OK;
 }
 static WINAPI HRESULT tt_ShowTitleAchievementsUIForUser(void *user, UINT32 titleId, GameUICompletionRoutine completionRoutine, void *context)
@@ -273,7 +312,10 @@ static WINAPI HRESULT tt_ShowTitleAchievementsUIForUser(void *user, UINT32 title
 
 static WINAPI HRESULT tt_ShowUserSettingsUI(GameUICompletionRoutine completionRoutine, void *context)
 {
-    if (completionRoutine) enqueue_ui({ false, nullptr, completionRoutine, context, S_OK });
+    if (completionRoutine) {
+        if (!tt_code_callable((const void *)completionRoutine)) return E_INVALIDARG;
+        return enqueue_ui({ false, nullptr, completionRoutine, context, S_OK });
+    }
     return S_OK;
 }
 static WINAPI HRESULT tt_ShowUserSettingsUIForUser(void *user, GameUICompletionRoutine completionRoutine, void *context)

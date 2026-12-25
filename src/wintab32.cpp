@@ -564,7 +564,9 @@ static WINAPI HCTX tt_WTOpenA(HWND hWnd, LOGCONTEXTA *lpLogCtx, BOOL fEnable)
 static WINAPI HCTX tt_WTOpenW(HWND hWnd, LOGCONTEXTW *lpLogCtx, BOOL fEnable)
 {
     if (!lpLogCtx || !tt_mem_readable(lpLogCtx, sizeof(LOGCONTEXTW))) return nullptr;
-    return wt_open_impl(hWnd, lpLogCtx, fEnable);
+    LOGCONTEXTW w{};
+    memcpy(&w, lpLogCtx, sizeof(w));
+    return wt_open_impl(hWnd, &w, fEnable);
 }
 
 static WINAPI BOOL tt_WTClose(HCTX hCtx)
@@ -585,32 +587,44 @@ static WINAPI BOOL tt_WTClose(HCTX hCtx)
 static WINAPI BOOL tt_WTGetA(HCTX hCtx, LOGCONTEXTA *lpLogCtx)
 {
     if (!lpLogCtx || !tt_mem_writable(lpLogCtx, sizeof(LOGCONTEXTA))) return FALSE;
+    LOGCONTEXTW w{};
     pthread_mutex_lock(&g_wt_mu);
     ContextState *st = find_ctx_locked(hCtx);
     if (!st) { pthread_mutex_unlock(&g_wt_mu); return FALSE; }
-    ctx_w_to_a(st->ctx, *lpLogCtx);
+    w = st->ctx;
     pthread_mutex_unlock(&g_wt_mu);
+    LOGCONTEXTA a{};
+    ctx_w_to_a(w, a);
+    if (!tt_mem_writable(lpLogCtx, sizeof(a))) return FALSE;
+    memcpy(lpLogCtx, &a, sizeof(a));
     return TRUE;
 }
 
 static WINAPI BOOL tt_WTGetW(HCTX hCtx, LOGCONTEXTW *lpLogCtx)
 {
     if (!lpLogCtx || !tt_mem_writable(lpLogCtx, sizeof(LOGCONTEXTW))) return FALSE;
+    LOGCONTEXTW w{};
     pthread_mutex_lock(&g_wt_mu);
     ContextState *st = find_ctx_locked(hCtx);
     if (!st) { pthread_mutex_unlock(&g_wt_mu); return FALSE; }
-    *lpLogCtx = st->ctx;
+    w = st->ctx;
     pthread_mutex_unlock(&g_wt_mu);
+    if (!tt_mem_writable(lpLogCtx, sizeof(w))) return FALSE;
+    memcpy(lpLogCtx, &w, sizeof(w));
     return TRUE;
 }
 
 static WINAPI BOOL tt_WTSetA(HCTX hCtx, LOGCONTEXTA *lpLogCtx)
 {
     if (!lpLogCtx || !tt_mem_readable(lpLogCtx, sizeof(LOGCONTEXTA))) return FALSE;
+    LOGCONTEXTA a{};
+    memcpy(&a, lpLogCtx, sizeof(a));
+    LOGCONTEXTW w{};
+    ctx_a_to_w(a, w);
     pthread_mutex_lock(&g_wt_mu);
     ContextState *st = find_ctx_locked(hCtx);
     if (!st) { pthread_mutex_unlock(&g_wt_mu); return FALSE; }
-    ctx_a_to_w(*lpLogCtx, st->ctx);
+    st->ctx = w;
     pthread_mutex_unlock(&g_wt_mu);
     return TRUE;
 }
@@ -618,10 +632,12 @@ static WINAPI BOOL tt_WTSetA(HCTX hCtx, LOGCONTEXTA *lpLogCtx)
 static WINAPI BOOL tt_WTSetW(HCTX hCtx, LOGCONTEXTW *lpLogCtx)
 {
     if (!lpLogCtx || !tt_mem_readable(lpLogCtx, sizeof(LOGCONTEXTW))) return FALSE;
+    LOGCONTEXTW w{};
+    memcpy(&w, lpLogCtx, sizeof(w));
     pthread_mutex_lock(&g_wt_mu);
     ContextState *st = find_ctx_locked(hCtx);
     if (!st) { pthread_mutex_unlock(&g_wt_mu); return FALSE; }
-    st->ctx = *lpLogCtx;
+    st->ctx = w;
     pthread_mutex_unlock(&g_wt_mu);
     return TRUE;
 }
@@ -686,12 +702,14 @@ static WINAPI BOOL tt_WTExtSet(HCTX hCtx, UINT wExt, LPVOID lpData)
 static WINAPI BOOL tt_WTSave(HCTX hCtx, LPVOID lpData)
 {
     if (!lpData || !tt_mem_writable(lpData, sizeof(SavedCtxBlob))) return FALSE;
+    SavedCtxBlob blob{};
     pthread_mutex_lock(&g_wt_mu);
     ContextState *st = find_ctx_locked(hCtx);
     if (!st) { pthread_mutex_unlock(&g_wt_mu); return FALSE; }
-    SavedCtxBlob blob = { WTSAVE_MAGIC, st->ctx };
-    memcpy(lpData, &blob, sizeof(blob));
+    blob = { WTSAVE_MAGIC, st->ctx };
     pthread_mutex_unlock(&g_wt_mu);
+    if (!tt_mem_writable(lpData, sizeof(blob))) return FALSE;
+    memcpy(lpData, &blob, sizeof(blob));
     return TRUE;
 }
 
@@ -947,10 +965,19 @@ static WINAPI BOOL tt_WTMgrCsrEnable(HMGR hMgr, UINT wCursor, BOOL fEnable)
 static WINAPI BOOL tt_WTMgrCsrButtonMap(HMGR hMgr, UINT wCursor, BYTE *lpLogBtns, BYTE *lpSysBtns)
 {
     if (wCursor >= 3) return FALSE;
+    BYTE log_map[32] = {}, sys_map[32] = {};
+    if (lpLogBtns) {
+        if (!tt_mem_readable(lpLogBtns, sizeof(log_map))) return FALSE;
+        memcpy(log_map, lpLogBtns, sizeof(log_map));
+    }
+    if (lpSysBtns) {
+        if (!tt_mem_readable(lpSysBtns, sizeof(sys_map))) return FALSE;
+        memcpy(sys_map, lpSysBtns, sizeof(sys_map));
+    }
     pthread_mutex_lock(&g_wt_mu);
     if (!g_managers.count((uintptr_t)hMgr)) { pthread_mutex_unlock(&g_wt_mu); return FALSE; }
-    if (lpLogBtns && tt_mem_readable(lpLogBtns, 32)) memcpy(g_cursors[wCursor].log_btn_map, lpLogBtns, 32);
-    if (lpSysBtns && tt_mem_readable(lpSysBtns, 32)) memcpy(g_cursors[wCursor].sys_btn_map, lpSysBtns, 32);
+    if (lpLogBtns) memcpy(g_cursors[wCursor].log_btn_map, log_map, sizeof(log_map));
+    if (lpSysBtns) memcpy(g_cursors[wCursor].sys_btn_map, sys_map, sizeof(sys_map));
     pthread_mutex_unlock(&g_wt_mu);
     return TRUE;
 }
@@ -971,10 +998,19 @@ static WINAPI BOOL tt_WTMgrCsrPressureBtnMarks(HMGR hMgr, UINT wCursor, DWORD dw
 static WINAPI BOOL tt_WTMgrCsrPressureBtnMarksEx(HMGR hMgr, UINT wCursor, UINT *lpNMarks, UINT *lpTMarks)
 {
     if (wCursor >= 3) return FALSE;
+    UINT nmarks[2] = {}, tmarks[2] = {};
+    if (lpNMarks) {
+        if (!tt_mem_readable(lpNMarks, sizeof(nmarks))) return FALSE;
+        memcpy(nmarks, lpNMarks, sizeof(nmarks));
+    }
+    if (lpTMarks) {
+        if (!tt_mem_readable(lpTMarks, sizeof(tmarks))) return FALSE;
+        memcpy(tmarks, lpTMarks, sizeof(tmarks));
+    }
     pthread_mutex_lock(&g_wt_mu);
     if (!g_managers.count((uintptr_t)hMgr)) { pthread_mutex_unlock(&g_wt_mu); return FALSE; }
-    if (lpNMarks && tt_mem_readable(lpNMarks, 2 * sizeof(UINT))) memcpy(g_cursors[wCursor].np_marks, lpNMarks, 2 * sizeof(UINT));
-    if (lpTMarks && tt_mem_readable(lpTMarks, 2 * sizeof(UINT))) memcpy(g_cursors[wCursor].tp_marks, lpTMarks, 2 * sizeof(UINT));
+    if (lpNMarks) memcpy(g_cursors[wCursor].np_marks, nmarks, sizeof(nmarks));
+    if (lpTMarks) memcpy(g_cursors[wCursor].tp_marks, tmarks, sizeof(tmarks));
     pthread_mutex_unlock(&g_wt_mu);
     return TRUE;
 }
@@ -982,10 +1018,19 @@ static WINAPI BOOL tt_WTMgrCsrPressureBtnMarksEx(HMGR hMgr, UINT wCursor, UINT *
 static WINAPI BOOL tt_WTMgrCsrPressureResponse(HMGR hMgr, UINT wCursor, UINT *lpNResp, UINT *lpTResp)
 {
     if (wCursor >= 3) return FALSE;
+    UINT nresp[32] = {}, tresp[32] = {};
+    if (lpNResp) {
+        if (!tt_mem_readable(lpNResp, sizeof(nresp))) return FALSE;
+        memcpy(nresp, lpNResp, sizeof(nresp));
+    }
+    if (lpTResp) {
+        if (!tt_mem_readable(lpTResp, sizeof(tresp))) return FALSE;
+        memcpy(tresp, lpTResp, sizeof(tresp));
+    }
     pthread_mutex_lock(&g_wt_mu);
     if (!g_managers.count((uintptr_t)hMgr)) { pthread_mutex_unlock(&g_wt_mu); return FALSE; }
-    if (lpNResp && tt_mem_readable(lpNResp, 32 * sizeof(UINT))) memcpy(g_cursors[wCursor].np_resp, lpNResp, 32 * sizeof(UINT));
-    if (lpTResp && tt_mem_readable(lpTResp, 32 * sizeof(UINT))) memcpy(g_cursors[wCursor].tp_resp, lpTResp, 32 * sizeof(UINT));
+    if (lpNResp) memcpy(g_cursors[wCursor].np_resp, nresp, sizeof(nresp));
+    if (lpTResp) memcpy(g_cursors[wCursor].tp_resp, tresp, sizeof(tresp));
     pthread_mutex_unlock(&g_wt_mu);
     return TRUE;
 }

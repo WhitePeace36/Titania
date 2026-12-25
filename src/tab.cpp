@@ -646,7 +646,7 @@ LRESULT WINAPI tab_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         }
         return o;
     }
-    case 0x130D: { TCHITTESTINFO_ *hi = (TCHITTESTINFO_ *)lp; if (!hi) return -1; return hit(t, hi->pt, &hi->flags); }   /* TCM_HITTEST */
+    case 0x130D: { TCHITTESTINFO_ *hi = (TCHITTESTINFO_ *)lp; if (!hi || !tt_mem_writable(hi, sizeof(*hi))) return -1; return hit(t, hi->pt, &hi->flags); }   /* TCM_HITTEST */
     case 0x130E: {   /* TCM_SETITEMEXTRA: only while there are no items */
         if (!t->items.empty() || (int)wp < 0 || wp > 0x100000) return FALSE;
         t->extra = (UINT)wp;
@@ -654,7 +654,7 @@ LRESULT WINAPI tab_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x1328: {   /* TCM_ADJUSTRECT */
         RECT *r = (RECT *)lp;
-        if (!r) return -1;
+        if (!r || !tt_mem_writable(r, sizeof(*r))) return -1;
         DWORD st = tc_style(t);
         int band = t->tab_h * t->rows + ((st & TCS_BUTTONS) ? 3 * (t->rows - 1) : 0);
         if (wp) {

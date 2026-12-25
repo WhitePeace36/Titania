@@ -22,7 +22,10 @@
  * shows the dialog even without a compositor (tests drive it). Every box is logged either way.
  */
 #include "ui.h"
+#include "util/code_ptr.h"
 #include "util/k32_alloc.h"
+#include "util/unwind_undo.h"
+#include <unordered_set>
 
 using namespace tt_ui;
 void tt_relay_dump(int n);   /* TITANIA_RELAY: the calls that led to a message box */
@@ -90,6 +93,10 @@ struct box {
     std::vector<HWND> disabled;   /* MB_TASKMODAL: the thread's windows disabled while the box is up */
     bool has_cancel() const { for (int i = 0; i < nb; i++) if (b[i].id == IDCANCEL_) return true; return false; }
 };
+pthread_mutex_t g_pending_boxes_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_set<box *> g_pending_boxes;
+void unpending_box(void *p) { tt::ScopedLock l(g_pending_boxes_lock); g_pending_boxes.erase((box *)p); }
+bool claim_pending_box(box *m) { tt::ScopedLock l(g_pending_boxes_lock); return g_pending_boxes.erase(m) != 0; }
 
 std::u16string res_string(HINSTANCE inst, LPCWSTR s)
 {
@@ -220,7 +227,9 @@ INT_PTR WINAPI box_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     UI("user32", GetDlgItem, HWND (WINAPI *)(HWND, int));
     switch (msg) {
     case WM_INITDIALOG_: {
+        if (box_of(h)) return FALSE;
         box *m = (box *)lp;
+        if (!m || !claim_pending_box(m)) return FALSE;
         UI("user32", SetPropW, BOOL (WINAPI *)(HWND, LPCWSTR, HANDLE));
         UI("user32", SetWindowLongPtrW, LONG_PTR (WINAPI *)(HWND, int, LONG_PTR));
         UI("user32", SetWindowPos, BOOL (WINAPI *)(HWND, HWND, int, int, int, int, UINT));
@@ -261,8 +270,12 @@ INT_PTR WINAPI box_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             HELPINFO_ hi = { sizeof hi, 1 /* HELPINFO_WINDOW */, IDHELP_, (HANDLE)GetDlgItem_(h, IDHELP_), m->p->dwContextHelpId, {} };
             UI("user32", GetCursorPos, BOOL (WINAPI *)(POINT *));
             GetCursorPos_(&hi.MousePos);
-            if (m->p->lpfnMsgBoxCallback) ((void (WINAPI *)(HELPINFO_ *))m->p->lpfnMsgBoxCallback)(&hi);
-            else if (m->p->hwndOwner) send(m->p->hwndOwner, WM_HELP_, 0, (LPARAM)&hi);
+            if (m->p->lpfnMsgBoxCallback) {
+                if (tt_code_callable(m->p->lpfnMsgBoxCallback)) {
+                    tt::AppCall app;
+                    ((void (WINAPI *)(HELPINFO_ *))m->p->lpfnMsgBoxCallback)(&hi);
+                }
+            } else if (m->p->hwndOwner) send(m->p->hwndOwner, WM_HELP_, 0, (LPARAM)&hi);
             return TRUE;
         }
         if (id == IDCANCEL_ && !m->has_cancel()) {   /* Escape or the close box */
@@ -314,7 +327,9 @@ BOOL WINAPI collect_enabled(HWND h, LPARAM l)
 }
 int show_box(const MSGBOXPARAMSW_ *p, DWORD timeout)
 {
-    if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (!p || !tt_mem_readable(p, sizeof(*p))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    MSGBOXPARAMSW_ snap = *p;
+    p = &snap;
     box m;
     m.p = p; m.timeout = timeout;
     m.nb = buttons_of(p->dwStyle, m.b);
@@ -385,7 +400,11 @@ int show_box(const MSGBOXPARAMSW_ *p, DWORD timeout)
         for (HWND h : m.disabled) EnableWindow_(h, FALSE);
     }
     UI("user32", DialogBoxIndirectParamW, INT_PTR (WINAPI *)(HINSTANCE, const void *, HWND, void *, LPARAM));
+    tt::UnwindUndo u_box(&m, unpending_box);
+    { tt::ScopedLock l(g_pending_boxes_lock); g_pending_boxes.insert(&m); }
     INT_PTR r = DialogBoxIndirectParamW_(nullptr, t.data(), p->hwndOwner, (void *)box_proc, (LPARAM)&m);
+    u_box.end();
+    unpending_box(&m);
     reenable(&m);   /* the box never came up (a CBT hook refused it) */
     return r < 0 ? 0 : (int)r;   /* not created (a CBT hook refused it): 0 */
 }
@@ -412,7 +431,7 @@ LPCWSTR wide_or_id(const char *s, std::u16string &buf)
 static WINAPI int tt_MessageBoxIndirectW(const MSGBOXPARAMSW_ *p) { return show_box(p, 0); }
 static WINAPI int tt_MessageBoxIndirectA(const MSGBOXPARAMSW_ *p)
 {
-    if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (!p || !tt_mem_readable(p, sizeof(*p))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     MSGBOXPARAMSW_ w = *p;
     std::u16string t, c, i;
     w.lpszText = wide_or_id((const char *)p->lpszText, t);

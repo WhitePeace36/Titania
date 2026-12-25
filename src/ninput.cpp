@@ -20,6 +20,7 @@
 #include "titania.h"
 #include "com.h"
 #include "user.h"
+#include "util/code_ptr.h"
 #include <float.h>
 #include <math.h>
 #include <pthread.h>
@@ -820,7 +821,7 @@ void process_single_packet_locked(InteractionContext *ctx, const POINTER_INFO_ &
 void dispatch_outputs(INTERACTION_CONTEXT_OUTPUT_CALLBACK_ cb, void *client_data,
                       const std::vector<INTERACTION_CONTEXT_OUTPUT_> &outputs)
 {
-    if (!cb) return;
+    if (!cb || !tt_code_callable((const void *)cb)) return;
     for (const auto &ev : outputs) {
         tt::AppCall app;
         cb(client_data, &ev);
@@ -885,6 +886,10 @@ static WINAPI HRESULT tt_RegisterOutputCallbackInteractionContext(
     if (!outputCallback) {
         ctx->release();
         return E_POINTER_;
+    }
+    if (!tt_code_callable((const void *)outputCallback)) {
+        ctx->release();
+        return E_INVALIDARG_;
     }
 
     pthread_mutex_lock(&ctx->lock);

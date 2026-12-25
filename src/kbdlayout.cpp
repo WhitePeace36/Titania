@@ -18,6 +18,7 @@
 #include "kbdlayout.h"
 #include <xkbcommon/xkbcommon.h>
 #include <unicode/unorm2.h>
+#include <new>
 #include <pthread.h>
 #include <string.h>
 #include <stdlib.h>
@@ -154,8 +155,11 @@ static xkb_mod_mask_t mod_bit(struct xkb_keymap *km, const char *name)
 static Layout *make_layout(struct xkb_keymap *km, xkb_layout_index_t group, uint16_t lang, uint16_t klid, bool compositor)
 {
     init_base();
-    Layout *l = new Layout();
-    l->km = xkb_keymap_ref(km); l->st = xkb_state_new(km); l->group = group;
+    Layout *l = new (std::nothrow) Layout();
+    if (!l) return nullptr;
+    l->km = xkb_keymap_ref(km); l->st = xkb_state_new(km);
+    if (!l->st) { xkb_keymap_unref(l->km); delete l; return nullptr; }
+    l->group = group;
     l->lang = lang ? lang : 0x0409;
     l->klid = klid ? klid : l->lang;
     l->compositor = compositor;
@@ -180,6 +184,7 @@ static Layout *make_layout(struct xkb_keymap *km, xkb_layout_index_t group, uint
 }
 static void free_layout(Layout *l)
 {
+    if (!l) return;
     xkb_state_unref(l->st); xkb_keymap_unref(l->km);
     delete l;
 }
@@ -199,6 +204,7 @@ static void assign_hkl(Layout *l)
 }
 static bool add(Layout *l)
 {
+    if (!l) return false;
     if (nlayouts == MAX_LAYOUTS) { free_layout(l); return false; }
     assign_hkl(l);
     layouts[nlayouts++] = l;

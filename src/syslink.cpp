@@ -485,13 +485,13 @@ public:
         const GUID *piid = tt_refiid_ptr(riid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return (HRESULT)0x80004003u /* E_POINTER */;
         if (*piid == IID_IUnknown || *piid == IID_IDispatch_sl || *piid == IID_IAccessible_sl) {
-            *out = static_cast<IAccessible_sl *>(this);
             AddRef();
+            *out = static_cast<IAccessible_sl *>(this);
             return 0;
         }
         if (*piid == IID_IOleWindow_sl) {
-            *out = static_cast<IOleWindow_sl *>(this);
             AddRef();
+            *out = static_cast<IOleWindow_sl *>(this);
             return 0;
         }
         return (HRESULT)0x80004002u /* E_NOINTERFACE */;
