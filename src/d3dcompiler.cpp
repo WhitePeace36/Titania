@@ -22,6 +22,7 @@
 #include "util/close_error.h"
 #include "util/file_save.h"
 #include "util/endian.h"
+#include "util/guest_array.h"
 #include "util/str_conv.h"
 #include "com.h"
 #include <algorithm>
@@ -1112,22 +1113,26 @@ StdIncludeHolder::~StdIncludeHolder()
     delete static_cast<std_include *>(impl);
 }
 HRESULT new_blob(const void *src, size_t n, ID3DBlob_ **out) { return new_blob_impl(src, n, out); }
+constexpr uint32_t MAX_DXBC_CHUNKS = 65536u;
+constexpr uint32_t MAX_DXBC_BYTES = 128u * 1024u * 1024u;
+
 bool parse_dxbc(const void *src, SIZE_T n, std::vector<dxbc_chunk> &out)
 {
     out.clear();
     const unsigned char *d = (const unsigned char *)src;
     if (!d || n < 32 || rd32(d) != TAG_DXBC) return false;
     uint32_t total = rd32(d + 24), count = rd32(d + 28);
-    if (total < 32 || total > n || count > (total - 32) / 12) return false;
+    if (total < 32 || total > n || count > MAX_DXBC_CHUNKS || count > (total - 32) / 12) return false;
     uint32_t hdr_end = 32u + 4u * count;
     std::vector<std::pair<uint32_t, uint32_t>> spans;
-    spans.reserve(count);
-    out.reserve(count);
+    size_t pre = count < 256u ? count : 256u;
+    spans.reserve(pre);
+    out.reserve(pre);
     for (uint32_t i = 0; i < count; i++) {
         uint32_t off = rd32(d + 32 + 4 * i);
-        if (off < hdr_end || off > total - 8) return false;
+        if (off < hdr_end || off > total - 8) { out.clear(); return false; }
         uint32_t sz = rd32(d + off + 4);
-        if (sz > total - 8 - off) return false;
+        if (sz > total - 8 - off) { out.clear(); return false; }
         spans.push_back({ off, off + 8u + sz });
         out.push_back({ rd32(d + off), d + off + 8, sz });
     }
@@ -1411,22 +1416,34 @@ BLOB1(D3DGetOutputSignatureBlob, output_sig)
 BLOB1(D3DGetInputAndOutputSignatureBlob, io_sig)
 static WINAPI HRESULT tt_D3DStripShader(const void *d, SIZE_T n, UINT flags, ID3DBlob_ **out)
 {
-    if (!out) return E_FAIL_;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_FAIL_;
     *out = nullptr;
     if (!d || n < 32) return D3DERR_INVALIDCALL_;
+    unsigned char hdr[32];
+    if (!tt_peek_copy(hdr, d, sizeof(hdr)) || rd32(hdr) != TAG_DXBC) return D3DERR_INVALIDCALL_;
+    uint32_t hdr_total = rd32(hdr + 24), hdr_count = rd32(hdr + 28);
+    if (hdr_total < 32 || hdr_total > n || hdr_count > MAX_DXBC_CHUNKS || hdr_count > (hdr_total - 32) / 12)
+        return D3DERR_INVALIDCALL_;
+    if (!tt_mem_readable(d, hdr_total)) return D3DERR_INVALIDCALL_;
+    if (hdr_total > MAX_DXBC_BYTES) return E_OUTOFMEMORY_;
+    tt::guest_array<unsigned char, 1024> snap(hdr_total);
+    if (!snap.p) return E_OUTOFMEMORY_;
+    if (!snap.read(d, hdr_total)) return D3DERR_INVALIDCALL_;
     std::vector<chunk> cs;
-    if (!parse_dxbc(d, n, cs)) return D3DERR_INVALIDCALL_;
+    if (!parse_dxbc(snap.p, hdr_total, cs)) return D3DERR_INVALIDCALL_;
     if (cs.empty()) return E_FAIL_;   /* a container without chunks (Win11 26100) */
+    const void *src = snap.p;
+    SIZE_T src_len = rd32(snap.p + 24); /* <= hdr_total, immutable host snapshot */
     ID3DBlob_ *nopriv = nullptr;              /* D3DCOMPILER_STRIP_PRIVATE_DATA: drop the PRIV chunk ourselves */
     if (flags & STRIP_PRIVATE_DATA) {
         bool had = std::erase_if(cs, [](const chunk &c) { return c.tag == TAG_PRIV; });
-        HRESULT hr = had ? build_dxbc(cs, &nopriv) : new_blob(d, rd32((const unsigned char *)d + 24), &nopriv);
+        HRESULT hr = had ? build_dxbc(cs, &nopriv) : new_blob(src, src_len, &nopriv);
         if (hr != S_OK) return hr;
         if (!(flags & ~STRIP_PRIVATE_DATA)) { *out = nopriv; return S_OK; }
-        d = nopriv->GetBufferPointer();
-        n = nopriv->GetBufferSize();
+        src = nopriv->GetBufferPointer();
+        src_len = nopriv->GetBufferSize();
     }
-    HRESULT hr = !load() || !vk.strip ? MOD_NOT_FOUND : vk.strip(d, n, flags & ~STRIP_PRIVATE_DATA, out);
+    HRESULT hr = !load() || !vk.strip ? MOD_NOT_FOUND : vk.strip(src, src_len, flags & ~STRIP_PRIVATE_DATA, out);
     if (nopriv) nopriv->Release();
     return hr;
 }
@@ -1480,29 +1497,34 @@ struct malloc_buf {
 
 static WINAPI HRESULT tt_D3DCompressShaders(UINT num_shaders, const D3D_SHADER_DATA_ *shader_data, UINT flags, ID3DBlob_ **compressed_data)
 {
-    if (!compressed_data) return E_INVALIDARG_;
+    if (!compressed_data || !tt_mem_writable(compressed_data, sizeof(*compressed_data))) return E_INVALIDARG_;
     *compressed_data = nullptr;
     if (!num_shaders || num_shaders > MAX_COMPRESS_SHADERS || !shader_data || (flags & ~D3D_COMPRESS_KEEP_ALL))
         return E_INVALIDARG_;
 
+    tt::guest_array<D3D_SHADER_DATA_, 16> entries(num_shaders);
+    if (!entries.p) return E_OUTOFMEMORY_;
+    if (!entries.read(shader_data, num_shaders)) return E_INVALIDARG_;
+
     size_t payload_size = (size_t)num_shaders * 4;
     for (UINT i = 0; i < num_shaders; i++) {
-        D3D_SHADER_DATA_ item{};
-        memcpy(&item, (const unsigned char *)shader_data + (size_t)i * sizeof(D3D_SHADER_DATA_), sizeof(D3D_SHADER_DATA_));
+        const D3D_SHADER_DATA_ &item = entries.p[i];
         if (!item.pBytecode || !item.BytecodeLength || item.BytecodeLength > MAX_COMPRESS_PAYLOAD)
             return E_INVALIDARG_;
         if (item.BytecodeLength > MAX_COMPRESS_PAYLOAD - payload_size) return E_OUTOFMEMORY_;
         payload_size += item.BytecodeLength;
+    }
+    for (UINT i = 0; i < num_shaders; i++) {
+        if (!tt_mem_readable(entries.p[i].pBytecode, entries.p[i].BytecodeLength)) return E_INVALIDARG_;
     }
 
     malloc_buf payload{ (unsigned char *)malloc(payload_size) };
     if (!payload.p) return E_OUTOFMEMORY_;
     size_t pos = (size_t)num_shaders * 4;
     for (UINT i = 0; i < num_shaders; i++) {
-        D3D_SHADER_DATA_ item{};
-        memcpy(&item, (const unsigned char *)shader_data + (size_t)i * sizeof(D3D_SHADER_DATA_), sizeof(D3D_SHADER_DATA_));
+        const D3D_SHADER_DATA_ &item = entries.p[i];
         wr32(payload.p + (size_t)i * 4, (uint32_t)item.BytecodeLength);
-        memcpy(payload.p + pos, item.pBytecode, item.BytecodeLength);
+        if (!tt_peek_copy(payload.p + pos, item.pBytecode, item.BytecodeLength)) return E_INVALIDARG_;
         pos += item.BytecodeLength;
     }
 
