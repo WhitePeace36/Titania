@@ -19,6 +19,7 @@
 #include "util/file_save.h"
 #include "util/flock_ns.h"
 #include "util/fnv1a.h"
+#include "util/guest_array.h"
 #include "util/guest_copy.h"
 #include "util/http_url.h"
 #include "util/http_verb.h"
@@ -498,9 +499,13 @@ static long *tmo_slot(inet *h, int i)
 }
 inet *create_internal(int kind, inet *parent, DWORD_PTR ctx)
 {
-    inet *h = new inet;   /* refs = 1 */
+    inet *h = new (std::nothrow) inet;   /* refs = 1 */
+    if (!h) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     h->kind = kind; h->parent = ref(parent); h->ctx = ctx;
-    if (kind == K_REQUEST) h->req = new tt_http_req;
+    if (kind == K_REQUEST) {
+        h->req = new (std::nothrow) tt_http_req;
+        if (!h->req) { unref(h); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    }
     if (parent) {
         pthread_mutex_lock(&parent->mu);
         h->cb = parent->cb;
@@ -517,15 +522,16 @@ inet *create_internal(int kind, inet *parent, DWORD_PTR ctx)
 }
 href create(int kind, inet *parent, DWORD_PTR ctx)
 {
-    return href(ref(create_internal(kind, parent, ctx)));
+    return href(create_internal(kind, parent, ctx));
 }
 void *publish(inet *h)
 {
     tt::ScopedWrLock l(hmap_mu);
-    if (!hmap) hmap = new std::unordered_map<uintptr_t, inet *>();
+    if (!hmap) hmap = new (std::nothrow) std::unordered_map<uintptr_t, inet *>();
+    if (!hmap) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     uintptr_t id = ++hnext;
     h->self = (void *)id;
-    (*hmap)[id] = h;
+    (*hmap)[id] = ref(h);
     return h->self;
 }
 void created(inet *h)
@@ -703,9 +709,11 @@ void sec_cache_record(tt_http_req *r)
     tt_http_tls t;
     if (key.empty() || !tt_http_tls_peer(r, t)) return;
     pthread_mutex_lock(&g_sec_mu);
-    if (!g_sec_cache) g_sec_cache = new std::map<std::string, SecEntry>;
-    if (g_sec_cache->size() >= 64 && !g_sec_cache->count(key)) g_sec_cache->erase(g_sec_cache->begin());
-    (*g_sec_cache)[key] = SecEntry{ std::move(t.certs) };
+    if (!g_sec_cache) g_sec_cache = new (std::nothrow) std::map<std::string, SecEntry>;
+    if (g_sec_cache) {
+        if (g_sec_cache->size() >= 64 && !g_sec_cache->count(key)) g_sec_cache->erase(g_sec_cache->begin());
+        (*g_sec_cache)[key] = SecEntry{ std::move(t.certs) };
+    }
     pthread_mutex_unlock(&g_sec_mu);
 }
 bool sec_cache_find(const std::string &url, SecEntry &out)
@@ -757,8 +765,8 @@ DWORD finish_send(inet *h)
             std::string ip = tt_http_conn_peer(h->req, ci) && !ci.remote_ip.empty() ? ci.remote_ip : host;
             if (first_resolve) {
                 pthread_mutex_lock(&g_resolved_mu);
-                if (!g_resolved_hosts) g_resolved_hosts = new std::unordered_set<std::string>();
-                if (g_resolved_hosts->size() < 256) g_resolved_hosts->insert(host);
+                if (!g_resolved_hosts) g_resolved_hosts = new (std::nothrow) std::unordered_set<std::string>();
+                if (g_resolved_hosts && g_resolved_hosts->size() < 256) g_resolved_hosts->insert(host);
                 pthread_mutex_unlock(&g_resolved_mu);
                 std::string ibuf = ip;
                 notify(h, 11 /* NAME_RESOLVED */, ibuf.data(), (DWORD)(ibuf.size() + 1));
@@ -810,7 +818,8 @@ bool post_job(inet *h, std::function<void()> f)
 {
     pthread_mutex_lock(&h->mu);
     if (h->closing_worker) { pthread_mutex_unlock(&h->mu); return false; }
-    if (!h->worker) h->worker = new tt_http_worker;
+    if (!h->worker) h->worker = new (std::nothrow) tt_http_worker;
+    if (!h->worker) { pthread_mutex_unlock(&h->mu); return false; }
     ref(h);
     bool ok = h->worker->post([h, fn = std::move(f)]() mutable { fn(); unref(h); });
     pthread_mutex_unlock(&h->mu);
@@ -1264,6 +1273,7 @@ static void *open_session(const std::string &agent, DWORD access, const std::str
         return nullptr;
     }
     href h = create(K_SESSION, nullptr, 0);
+    if (!h) return nullptr;
     h->agent = agent; h->access = access; h->proxy = proxy; h->bypass = bypass; h->flags = flags;
     h->open_access = access; h->open_proxy = proxy; h->open_bypass = bypass;
     h->per_conn_flags = (access == 3 /* INTERNET_OPEN_TYPE_PROXY */ && !proxy.empty()) ? 2u /* PROXY_TYPE_PROXY */ : 1u /* PROXY_TYPE_DIRECT */;
@@ -1300,6 +1310,7 @@ static void *inet_connect(void *s, const std::string &host, WORD port, const std
     }
     if (host.empty()) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return nullptr; }
     href h = create(K_CONNECT, sh.get(), ctx);
+    if (!h) return nullptr;
     h->host = host; h->port = port; h->user = user; h->pass = pass; h->service = service; h->flags = flags;
     if (service == 1 /* INTERNET_SERVICE_FTP */) {
         if (has_crlf(host) || has_crlf(user) || has_crlf(pass)) {
@@ -1347,6 +1358,7 @@ static void *inet_connect(void *s, const std::string &host, WORD port, const std
         if (!h->port) h->port = 70;
     }
     void *ret = publish(h.get());
+    if (!ret) return nullptr;
     created(h.get());
     tt_set_last_error(0);
     return ret;
@@ -1374,6 +1386,7 @@ static href open_request_from(inet *ch, const std::string &verb, const std::stri
     std::string v = verb;
     if (!tt_http_verb(v, false)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return {}; }
     href h = create(K_REQUEST, ch, ctx);
+    if (!h) return {};
     h->verb = std::move(v);
     h->flags = flags;
     h->secure = flags & 0x00800000;   /* INTERNET_FLAG_SECURE */
@@ -1385,7 +1398,7 @@ static href open_request_from(inet *ch, const std::string &verb, const std::stri
     if (!referrer.empty()) h->headers.emplace_back("Referer", referrer);
     if (!accept.empty()) h->headers.emplace_back("Accept", accept);
     if (flags & 0x80000000 /* RELOAD */) { h->headers.emplace_back("Cache-Control", "no-cache"); h->headers.emplace_back("Pragma", "no-cache"); }
-    publish(h.get());
+    if (!publish(h.get())) return {};
     created(h.get());
     TT_TRACE("WinINet: %s %s\n", h->verb.c_str(), h->url.c_str());
     return h;
@@ -2181,6 +2194,9 @@ template <class C> static std::string per_conn_name(const PerConnOptionList_ &li
     return n;
 }
 
+constexpr DWORD MAX_PER_CONN_OPTS = 4096;
+static bool is_per_conn_str_opt(DWORD opt) { return opt == 2 || opt == 3 || opt == 4 || opt == 6 || opt == 9; }
+
 template <class C> static BOOL query_per_conn_option(inet *s, void *buf, DWORD *len)
 {
     if (!buf) {
@@ -2193,9 +2209,9 @@ template <class C> static BOOL query_per_conn_option(inet *s, void *buf, DWORD *
     }
     if (!tt_mem_writable(buf, sizeof(PerConnOptionList_))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     PerConnOptionList_ list = {};
-    memcpy(&list, buf, sizeof list);
+    if (!tt_peek_copy(&list, buf, sizeof list)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!list.dwOptionCount && (!list.dwSize || list.dwSize == sizeof(PerConnOptionList_))) {
-        if (list.dwOptionError) { list.dwOptionError = 0; memcpy(buf, &list, sizeof list); }
+        if (list.dwOptionError) { list.dwOptionError = 0; (void)tt_poke_copy(buf, &list, sizeof list); }
         *len = (DWORD)sizeof(PerConnOptionList_);
         tt_set_last_error(0);
         return TRUE;
@@ -2210,13 +2226,24 @@ template <class C> static BOOL query_per_conn_option(inet *s, void *buf, DWORD *
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    if (list.dwOptionCount > MAX_PER_CONN_OPTS) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     /* Validate all option codes before allocating any output strings (no leak on partial failure). */
-    std::vector<PerConnOption_> opts(list.dwOptionCount);
-    if (arr_bytes) memcpy(opts.data(), list.pOptions, arr_bytes);
+    tt::guest_array<PerConnOption_, 16> opts(list.dwOptionCount);
+    if (!opts.p) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    if (list.dwOptionCount && !opts.read(list.pOptions, list.dwOptionCount)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     for (DWORD i = 0; i < list.dwOptionCount; i++) {
-        if (!valid_per_conn_option(opts[i].dwOption)) {
+        if (!valid_per_conn_option(opts.p[i].dwOption)) {
             list.dwOptionError = i;
-            memcpy(buf, &list, sizeof list);
+            (void)tt_poke_copy(buf, &list, sizeof list);
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
@@ -2244,16 +2271,19 @@ template <class C> static BOOL query_per_conn_option(inet *s, void *buf, DWORD *
         sec_url = g.secondary_url; detect_url = g.last_detect_url;
         detect_ft = g.last_detect_time;
     }
-    std::vector<void *> allocs;
+    auto free_allocs = [&](DWORD count) {
+        for (DWORD j = 0; j < count; j++)
+            if (is_per_conn_str_opt(opts.p[j].dwOption) && opts.p[j].Value.pszValue)
+                tt_heap_free(opts.p[j].Value.pszValue);
+    };
     auto put_str = [&](PerConnOption_ &o, const std::string &src) -> bool {
         void *p = alloc_per_conn_str<C>(src);
         if (!src.empty() && !p) return false;
-        if (p) allocs.push_back(p);
         o.Value.pszValue = p;
         return true;
     };
     for (DWORD i = 0; i < list.dwOptionCount; i++) {
-        PerConnOption_ &o = opts[i];
+        PerConnOption_ &o = opts.p[i];
         bool ok = true;
         switch (o.dwOption) {
         case 1: /* INTERNET_PER_CONN_FLAGS */
@@ -2279,16 +2309,23 @@ template <class C> static BOOL query_per_conn_option(inet *s, void *buf, DWORD *
             ok = false; break;
         }
         if (!ok) {
-            for (void *p : allocs) tt_heap_free(p);
+            free_allocs(i);
             list.dwOptionError = i;
-            memcpy(buf, &list, sizeof list);
+            (void)tt_poke_copy(buf, &list, sizeof list);
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return FALSE;
         }
     }
-    if (arr_bytes) memcpy(list.pOptions, opts.data(), arr_bytes);
+    if (list.dwOptionCount && !opts.write(list.pOptions, list.dwOptionCount)) {
+        free_allocs(list.dwOptionCount);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     list.dwOptionError = 0;
-    memcpy(buf, &list, sizeof list);
+    if (!tt_poke_copy(buf, &list, sizeof list)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     *len = (DWORD)sizeof(PerConnOptionList_);
     tt_set_last_error(0);
     return TRUE;
@@ -2301,7 +2338,10 @@ template <class C> static BOOL set_per_conn_option(inet *s, void *buf, DWORD len
         return FALSE;
     }
     PerConnOptionList_ list = {};
-    memcpy(&list, buf, sizeof list);
+    if (!tt_peek_copy(&list, buf, sizeof list)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     if (list.dwSize != sizeof(PerConnOptionList_) || (list.dwOptionCount && !list.pOptions)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -2312,26 +2352,37 @@ template <class C> static BOOL set_per_conn_option(inet *s, void *buf, DWORD len
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    if (list.dwOptionCount > MAX_PER_CONN_OPTS) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     /* Probe/decode all strings and validate all options BEFORE acquiring any mutex or mutating state. */
-    struct ParsedOpt { PerConnOption_ o; std::string str; };
-    std::vector<ParsedOpt> parsed(list.dwOptionCount);
+    tt::guest_array<PerConnOption_, 16> raw_opts(list.dwOptionCount);
+    std::unique_ptr<std::string[]> strs(list.dwOptionCount ? new (std::nothrow) std::string[list.dwOptionCount] : nullptr);
+    if (!raw_opts.p || (list.dwOptionCount && !strs)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    if (list.dwOptionCount && !raw_opts.read(list.pOptions, list.dwOptionCount)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     for (DWORD i = 0; i < list.dwOptionCount; i++) {
-        memcpy(&parsed[i].o, (const uint8_t *)list.pOptions + (size_t)i * sizeof(PerConnOption_), sizeof(PerConnOption_));
-        DWORD opt = parsed[i].o.dwOption;
+        DWORD opt = raw_opts.p[i].dwOption;
         if (!valid_per_conn_option(opt)) {
             list.dwOptionError = i;
-            memcpy(buf, &list, sizeof list);
+            (void)tt_poke_copy(buf, &list, sizeof list);
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        if (opt == 2 || opt == 3 || opt == 4 || opt == 6 || opt == 9) {
-            const void *p = parsed[i].o.Value.pszValue;
+        if (is_per_conn_str_opt(opt)) {
+            const void *p = raw_opts.p[i].Value.pszValue;
             bool ok = (sizeof(C) == 1)
-                ? safe_a8((const char *)p, parsed[i].str)
-                : safe_u8((const WCHAR *)p, parsed[i].str);
+                ? safe_a8((const char *)p, strs[i])
+                : safe_u8((const WCHAR *)p, strs[i]);
             if (!ok) {
                 list.dwOptionError = i;
-                memcpy(buf, &list, sizeof list);
+                (void)tt_poke_copy(buf, &list, sizeof list);
                 tt_set_last_error(ERROR_INVALID_PARAMETER);
                 return FALSE;
             }
@@ -2341,18 +2392,25 @@ template <class C> static BOOL set_per_conn_option(inet *s, void *buf, DWORD len
     if (name.empty() && s && s->kind != K_SESSION) {   /* documented for a handle of InternetOpen */
         TT_TRACE("InternetSetOption(%p, PER_CONNECTION_OPTION): not a session, no effect\n", s->self);
         list.dwOptionError = 0;
-        memcpy(buf, &list, sizeof list);
+        (void)tt_poke_copy(buf, &list, sizeof list);
         return TRUE;
     }
     if (!name.empty()) s = nullptr;
     pthread_mutex_t *mu = s ? &s->mu : &g_per_conn.mu;
     pthread_mutex_lock(mu);
-    if (!name.empty() && !g_per_conn.named) g_per_conn.named = new std::map<std::string, PerConn_>;
+    if (!name.empty() && !g_per_conn.named) {
+        g_per_conn.named = new (std::nothrow) std::map<std::string, PerConn_>;
+        if (!g_per_conn.named) {
+            pthread_mutex_unlock(mu);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+    }
     PerConn_ &g = name.empty() ? g_per_conn : (*g_per_conn.named)[name];
     bool has_flags = false;
     DWORD req_flags = 0;
     for (DWORD i = 0; i < list.dwOptionCount; i++) {
-        const PerConnOption_ &o = parsed[i].o;
+        const PerConnOption_ &o = raw_opts.p[i];
         switch (o.dwOption) {
         case 1: case 10:
             if (s) {
@@ -2364,19 +2422,19 @@ template <class C> static BOOL set_per_conn_option(inet *s, void *buf, DWORD len
             }
             break;
         case 2:
-            if (s) s->proxy = std::move(parsed[i].str); else g.proxy = std::move(parsed[i].str);
+            if (s) s->proxy = std::move(strs[i]); else g.proxy = std::move(strs[i]);
             break;
         case 3:
-            if (s) s->bypass = std::move(parsed[i].str); else g.bypass = std::move(parsed[i].str);
+            if (s) s->bypass = std::move(strs[i]); else g.bypass = std::move(strs[i]);
             break;
         case 4:
-            if (s) s->autoconfig_url = std::move(parsed[i].str); else g.autoconfig_url = std::move(parsed[i].str);
+            if (s) s->autoconfig_url = std::move(strs[i]); else g.autoconfig_url = std::move(strs[i]);
             break;
         case 5:
             if (s) s->autodiscovery_flags = o.Value.dwValue; else g.autodiscovery_flags = o.Value.dwValue;
             break;
         case 6:
-            if (s) s->autoconfig_secondary_url = std::move(parsed[i].str); else g.secondary_url = std::move(parsed[i].str);
+            if (s) s->autoconfig_secondary_url = std::move(strs[i]); else g.secondary_url = std::move(strs[i]);
             break;
         case 7:
             if (s) s->autoconfig_reload_mins = o.Value.dwValue; else g.reload_mins = o.Value.dwValue;
@@ -2386,7 +2444,7 @@ template <class C> static BOOL set_per_conn_option(inet *s, void *buf, DWORD len
             else g.last_detect_time = o.Value.ftValue;
             break;
         case 9:
-            if (s) s->autoconfig_last_detect_url = std::move(parsed[i].str); else g.last_detect_url = std::move(parsed[i].str);
+            if (s) s->autoconfig_last_detect_url = std::move(strs[i]); else g.last_detect_url = std::move(strs[i]);
             break;
         default:
             break;
@@ -2406,7 +2464,10 @@ template <class C> static BOOL set_per_conn_option(inet *s, void *buf, DWORD len
     else if (has_flags) s->access = s->per_conn_flags == 1u ? 1 /* DIRECT */ : ACCESS_AS_OPENED;
     pthread_mutex_unlock(mu);
     list.dwOptionError = 0;
-    memcpy(buf, &list, sizeof list);
+    if (!tt_poke_copy(buf, &list, sizeof list)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -3010,6 +3071,7 @@ static void *open_url(void *s, const std::string &url, const std::string &hdrs, 
     for (char &c : scheme) c = (char)tt_ascii_tolower((unsigned char)c);
     if (scheme != "http" && scheme != "https") { TT_FIXME("InternetOpenUrl: %s not implemented\n", scheme.c_str()); tt_set_last_error(ERROR_INTERNET_UNRECOGNIZED_SCHEME); return nullptr; }
     inet *c = create_internal(K_CONNECT, sh.get(), ctx);
+    if (!c) return nullptr;
     c->host = url.substr(p.host[0], p.host[1] - p.host[0]);
     if (c->host.size() > 1 && c->host[0] == '[') c->host = c->host.substr(1, c->host.size() - 2);
     c->port = p.port[1] > p.port[0] ? (WORD)atoi(url.c_str() + p.port[0]) : 0;
@@ -3889,7 +3951,11 @@ static BOOL set_persite_decision(const std::string &host, DWORD decision)
         return FALSE;
     }
     pthread_mutex_lock(&g_persite_mu);
-    if (!g_persite_cookies) g_persite_cookies = new std::map<std::string, DWORD>();
+    if (!g_persite_cookies) {
+        if (decision == 0 /* COOKIE_STATE_UNKNOWN */) { pthread_mutex_unlock(&g_persite_mu); return TRUE; }
+        g_persite_cookies = new (std::nothrow) std::map<std::string, DWORD>();
+        if (!g_persite_cookies) { pthread_mutex_unlock(&g_persite_mu); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    }
     if (decision == 0 /* COOKIE_STATE_UNKNOWN */) {
         g_persite_cookies->erase(k);
     } else {
@@ -4027,7 +4093,12 @@ static DWORD internet_dial_impl(HANDLE hwnd, const std::string &conn, DWORD flag
     if (reserved != 0 || !out_conn || !tt_mem_writable(out_conn, sizeof *out_conn)) return ERROR_INVALID_PARAMETER;
     if (!host_online()) { *out_conn = 0; return ERROR_INTERNET_CANNOT_CONNECT; }
     pthread_mutex_lock(&g_dial_mu);
-    if (!g_dial_conns) g_dial_conns = new std::set<DWORD_PTR>();
+    if (!g_dial_conns) g_dial_conns = new (std::nothrow) std::set<DWORD_PTR>();
+    if (!g_dial_conns) {
+        pthread_mutex_unlock(&g_dial_mu);
+        *out_conn = 0;
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
     if (g_dial_conns->size() >= MAX_TABLE_ENTRIES) {
         pthread_mutex_unlock(&g_dial_mu);
         *out_conn = 0;
@@ -4067,7 +4138,12 @@ static BOOL set_dial_state_impl(const std::string &name, DWORD state, DWORD rese
 {
     if (name.empty() || reserved != 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     pthread_mutex_lock(&g_dial_mu);
-    if (!g_dial_states) g_dial_states = new std::map<std::string, DWORD>();
+    if (!g_dial_states) g_dial_states = new (std::nothrow) std::map<std::string, DWORD>();
+    if (!g_dial_states) {
+        pthread_mutex_unlock(&g_dial_mu);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     if (g_dial_states->find(name) == g_dial_states->end() && g_dial_states->size() >= MAX_TABLE_ENTRIES) {
         pthread_mutex_unlock(&g_dial_mu);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -4509,22 +4585,26 @@ BOOL ftp_command_impl(HANDLE c, BOOL expect_resp, DWORD flags, const std::string
     std::string rep;
     int code = ftp_send_cmd(ch.get(), cmd, rep);
     bool active = expect_resp && code >= 100 && code < 300;
-    lease.release(active, false);
     if (expect_resp) {
         if (active) {
             href fh = create(K_FTP_FILE, ch.get(), ctx);
+            if (!fh) { close(data_fd); lease.release(false, false); return FALSE; }
             fh->data_fd = data_fd;
             fh->data_write = false;
             void *ret = publish(fh.get());
+            if (!ret) { lease.release(false, false); return FALSE; }
+            lease.release(true, false);
             created(fh.get());
             if (out_h) *out_h = ret;
             else tt_InternetCloseHandle(ret);
             return TRUE;
         }
+        lease.release(false, false);
         close(data_fd);
         if (code >= 0) { set_last_resp(ERROR_INTERNET_EXTENDED_ERROR, rep); tt_set_last_error(ERROR_INTERNET_EXTENDED_ERROR); }
         return FALSE;
     }
+    lease.release(false, false);
     if (code >= 200 && code < 300) return TRUE;
     if (code >= 0) { set_last_resp(ERROR_INTERNET_EXTENDED_ERROR, rep); tt_set_last_error(ERROR_INTERNET_EXTENDED_ERROR); }
     return FALSE;
@@ -4602,18 +4682,21 @@ HANDLE ftp_open_file_impl(HANDLE c, const std::string &remote, DWORD access, DWO
     if (dfd < 0) return nullptr;
     int code = ftp_send_cmd(ch.get(), (is_read ? "RETR " : "STOR ") + remote, rep);
     bool ok = code >= 100 && code < 300;
-    lease.release(ok, false);
     if (!ok) {
+        lease.release(false, false);
         close(dfd);
         if (code >= 0) { set_last_resp(ERROR_INTERNET_EXTENDED_ERROR, rep); tt_set_last_error(ERROR_INTERNET_EXTENDED_ERROR); }
         return nullptr;
     }
     href fh = create(K_FTP_FILE, ch.get(), ctx);
+    if (!fh) { lease.release(false, false); close(dfd); return nullptr; }
     fh->data_fd = dfd;
     fh->data_write = is_write;
     fh->ftp_file_size = fsz;
     fh->ftp_size_known = has_sz;
     void *ret = publish(fh.get());
+    if (!ret) { lease.release(false, false); return nullptr; }
+    lease.release(true, false);
     created(fh.get());
     return ret;
 }
@@ -4683,9 +4766,11 @@ template <class C> HANDLE ftp_find_first_impl(HANDLE c, const std::string &searc
     }
     fill_ftp_find<C>(items[0], find_data);
     href fh = create(K_FTP_FIND, ch.get(), ctx);
+    if (!fh) return nullptr;
     fh->ftp_items = std::move(items);
     fh->find_pos = 1;
     void *ret = publish(fh.get());
+    if (!ret) return nullptr;
     created(fh.get());
     return ret;
 }
@@ -5243,9 +5328,11 @@ template <class C> HANDLE gopher_find_first_impl(HANDLE c, const std::string &lo
     if (items.empty()) { tt_set_last_error(ERROR_NO_MORE_ITEMS); return nullptr; }
     fill_gopher_find<C>(items[0], find_data);
     href fh = create(K_GOPHER_FIND, ch.get(), ctx);
+    if (!fh) return nullptr;
     fh->gopher_items = std::move(items);
     fh->find_pos = 1;
     void *ret = publish(fh.get());
+    if (!ret) return nullptr;
     created(fh.get());
     return ret;
 }
@@ -5269,9 +5356,11 @@ HANDLE gopher_open_file_impl(HANDLE c, const std::string &locator, const std::st
     req += "\r\n";
     if (!tcp_send_all(fd, req.data(), req.size(), inet_send_timeout_ms(ch.get()))) { close(fd); tt_set_last_error(ERROR_GOPHER_PROTOCOL_ERROR); return nullptr; }
     href fh = create(K_GOPHER_FILE, ch.get(), ctx);
+    if (!fh) { close(fd); return nullptr; }
     fh->data_fd = fd;
     fh->data_write = false;
     void *ret = publish(fh.get());
+    if (!ret) return nullptr;
     created(fh.get());
     return ret;
 }
@@ -6225,15 +6314,31 @@ void sync_cache_index_locked(bool initial)
 
 void ensure_cache_init_locked()
 {
-    if (!g_cache_entries) g_cache_entries = new std::map<std::string, CacheEntry>();
-    if (!g_cache_saved) g_cache_saved = new std::unordered_map<std::string, uint64_t>();
-    if (!g_cache_retired) g_cache_retired = new std::vector<CacheEntry>();
-    if (!g_cache_streams) g_cache_streams = new std::unordered_map<uintptr_t, CacheStream *>();
-    if (!g_cache_enums) g_cache_enums = new std::unordered_map<uintptr_t, CacheEnum *>();
-    if (!g_cache_groups) g_cache_groups = new std::map<CacheGroupId, CacheGroup>();
-    if (!g_cache_group_enums) g_cache_group_enums = new std::unordered_map<uintptr_t, CacheGroupEnum *>();
-    if (!g_cache_containers) g_cache_containers = new std::map<std::string, CacheContainer>();
-    if (!g_cache_container_enums) g_cache_container_enums = new std::unordered_map<uintptr_t, CacheContainerEnum *>();
+    if (!g_cache_entries) {
+        struct CacheTables {
+            std::map<std::string, CacheEntry> entries;
+            std::unordered_map<std::string, uint64_t> saved;
+            std::vector<CacheEntry> retired;
+            std::unordered_map<uintptr_t, CacheStream *> streams;
+            std::unordered_map<uintptr_t, CacheEnum *> enums;
+            std::map<CacheGroupId, CacheGroup> groups;
+            std::unordered_map<uintptr_t, CacheGroupEnum *> group_enums;
+            std::map<std::string, CacheContainer> containers;
+            std::unordered_map<uintptr_t, CacheContainerEnum *> container_enums;
+        };
+        /* Immortal BSS-backed placement storage: zero throwing heap allocs and no exit-order dtor races. */
+        alignas(CacheTables) static unsigned char storage[sizeof(CacheTables)];
+        CacheTables *t = new (storage) CacheTables();
+        g_cache_entries = &t->entries;
+        g_cache_saved = &t->saved;
+        g_cache_retired = &t->retired;
+        g_cache_streams = &t->streams;
+        g_cache_enums = &t->enums;
+        g_cache_groups = &t->groups;
+        g_cache_group_enums = &t->group_enums;
+        g_cache_containers = &t->containers;
+        g_cache_container_enums = &t->container_enums;
+    }
 
     if (g_cache_loaded) {
         sync_cache_index_locked(false);
@@ -8613,11 +8718,77 @@ struct UrlCacheEntryHandleObj {
     int fd = -1;
     int refs = 1;
 };
+constexpr DWORD MAX_UC2_BLOB_LEN = 64u << 20;
+struct Uc2Blob {
+    uint32_t refs;
+    size_t size;
+    BYTE *bytes() { return (BYTE *)(this + 1); }
+};
+static void uc2_blob_release(Uc2Blob *b)
+{
+    if (b && __atomic_fetch_sub(&b->refs, 1, __ATOMIC_ACQ_REL) == 1) free(b);
+}
+static Uc2Blob *uc2_blob_copy_guest(const BYTE *src, DWORD len, DWORD &err)
+{
+    err = 0;
+    if (!len) return nullptr;
+    if (!src) { err = ERROR_INVALID_PARAMETER; return nullptr; }
+    if (len > MAX_UC2_BLOB_LEN) { err = ERROR_NOT_ENOUGH_MEMORY; return nullptr; }
+    if (!tt_mem_readable(src, len)) { err = ERROR_INVALID_PARAMETER; return nullptr; }
+    Uc2Blob *b = (Uc2Blob *)malloc(sizeof(Uc2Blob) + (size_t)len);
+    if (!b) { err = ERROR_NOT_ENOUGH_MEMORY; return nullptr; }
+    b->refs = 1;
+    b->size = len;
+    if (!tt_peek_copy(b->bytes(), src, len)) {
+        free(b);
+        err = ERROR_INVALID_PARAMETER;
+        return nullptr;
+    }
+    return b;
+}
 pthread_mutex_t g_uc2_mu = PTHREAD_MUTEX_INITIALIZER;
-std::map<std::string, std::vector<BYTE>> *g_uc2_blobs;
+std::map<std::string, Uc2Blob *> *g_uc2_blobs;
 std::map<uintptr_t, UrlCacheEntryHandleObj *> *g_uc2_handles;
 uintptr_t g_uc2_next = 0x60000;
 ULONGLONG g_uc2_limits[4] = { 256ull << 20, 64ull << 20, 64ull << 20, 64ull << 20 };
+
+static bool uc2_blob_store(const std::string &u, Uc2Blob *nb)
+{
+    Uc2Blob *old = nullptr;
+    bool ok = true;
+    pthread_mutex_lock(&g_uc2_mu);
+    if (nb) {
+        if (!g_uc2_blobs) g_uc2_blobs = new (std::nothrow) std::map<std::string, Uc2Blob *>;
+        if (g_uc2_blobs) {
+            auto it = g_uc2_blobs->find(u);
+            if (it != g_uc2_blobs->end()) { old = it->second; it->second = nb; }
+            else (*g_uc2_blobs)[u] = nb;
+        } else {
+            ok = false;
+        }
+    } else if (g_uc2_blobs) {
+        auto it = g_uc2_blobs->find(u);
+        if (it != g_uc2_blobs->end()) { old = it->second; g_uc2_blobs->erase(it); }
+    }
+    pthread_mutex_unlock(&g_uc2_mu);
+    if (!ok) uc2_blob_release(nb);
+    uc2_blob_release(old);
+    return ok;
+}
+static Uc2Blob *uc2_blob_get(const std::string &u)
+{
+    Uc2Blob *b = nullptr;
+    pthread_mutex_lock(&g_uc2_mu);
+    if (g_uc2_blobs) {
+        auto bit = g_uc2_blobs->find(u);
+        if (bit != g_uc2_blobs->end() && bit->second) {
+            b = bit->second;
+            __atomic_fetch_add(&b->refs, 1, __ATOMIC_RELAXED);
+        }
+    }
+    pthread_mutex_unlock(&g_uc2_mu);
+    return b;
+}
 
 void uc2_handle_release(UrlCacheEntryHandleObj *obj)
 {
@@ -8659,22 +8830,16 @@ DWORD uc2_build_entry_info(const CacheEntry &e, UrlCacheEntryInfo_ *out)
             out->hdr_size = (DWORD)cb;
         }
     }
-    std::vector<BYTE> extra;
-    pthread_mutex_lock(&g_uc2_mu);
-    if (g_uc2_blobs) {
-        auto bit = g_uc2_blobs->find(e.url);
-        if (bit != g_uc2_blobs->end() && !bit->second.empty())
-            extra = bit->second;
-    }
-    pthread_mutex_unlock(&g_uc2_mu);
-    if (!extra.empty()) {
-        BYTE *p = (BYTE *)tt_local_alloc(extra.size(), false);
+    Uc2Blob *extra = uc2_blob_get(e.url);
+    if (extra && extra->size) {
+        BYTE *p = (BYTE *)tt_local_alloc(extra->size, false);
         if (p) {
-            memcpy(p, extra.data(), extra.size());
+            memcpy(p, extra->bytes(), extra->size);
             out->extra_data = p;
-            out->extra_size = (DWORD)extra.size();
+            out->extra_size = (DWORD)extra->size;
         }
     }
+    uc2_blob_release(extra);
     return 0;
 }
 void uc2_local_free(void *p)
@@ -8998,17 +9163,20 @@ static WINAPI BOOL tt_CreateUrlCacheEntryExW(const WCHAR *url, DWORD expected_si
 static WINAPI BOOL tt_CommitUrlCacheEntryBinaryBlob(const WCHAR *url, DWORD type, CacheFT expire, CacheFT mod, const BYTE *blob, DWORD blob_len)
 {
     std::string u;
-    if (!url || !inet_safe_wstr(url, u, 8192) || u.empty() || (blob_len && (!blob || !tt_mem_readable(blob, blob_len)))) {
+    if (!url || !inet_safe_wstr(url, u, 8192) || u.empty()) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
-    if (!cache_commit_entry(u, "", expire, mod, type ? type : UC_NORMAL_ENTRY, "", "", "")) return FALSE;
-    pthread_mutex_lock(&g_uc2_mu);
-    if (!g_uc2_blobs) g_uc2_blobs = new (std::nothrow) std::map<std::string, std::vector<BYTE>>;
-    if (g_uc2_blobs) {
-        if (blob_len) (*g_uc2_blobs)[u].assign(blob, blob + blob_len);
-        else g_uc2_blobs->erase(u);
+    DWORD err = 0;
+    Uc2Blob *nb = uc2_blob_copy_guest(blob, blob_len, err);
+    if (err) { tt_set_last_error(err); return FALSE; }
+    if (!cache_commit_entry(u, "", expire, mod, type ? type : UC_NORMAL_ENTRY, "", "", "")) {
+        uc2_blob_release(nb);
+        return FALSE;
     }
-    pthread_mutex_unlock(&g_uc2_mu);
+    if (!uc2_blob_store(u, nb)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_GetUrlCacheEntryBinaryBlob(const WCHAR *url, DWORD *type, CacheFT *expire, CacheFT *mod, CacheFT *access, BYTE *blob, DWORD *blob_len)
@@ -9030,20 +9198,23 @@ static WINAPI BOOL tt_GetUrlCacheEntryBinaryBlob(const WCHAR *url, DWORD *type, 
     if (expire && tt_mem_writable(expire, sizeof *expire)) *expire = eexp;
     if (mod && tt_mem_writable(mod, sizeof *mod)) *mod = emod;
     if (access && tt_mem_writable(access, sizeof *access)) *access = eacc;
-    std::vector<BYTE> data;
-    pthread_mutex_lock(&g_uc2_mu);
-    if (g_uc2_blobs) { auto bit = g_uc2_blobs->find(u); if (bit != g_uc2_blobs->end()) data = bit->second; }
-    pthread_mutex_unlock(&g_uc2_mu);
-    if (!blob || *blob_len < data.size()) {
-        *blob_len = (DWORD)data.size();
+    Uc2Blob *data = uc2_blob_get(u);
+    size_t dsz = data ? data->size : 0;
+    if (!blob || *blob_len < dsz) {
+        *blob_len = (DWORD)dsz;
+        uc2_blob_release(data);
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
-    if (!data.empty()) {
-        if (!tt_mem_writable(blob, data.size())) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        memcpy(blob, data.data(), data.size());
+    if (dsz) {
+        if (!tt_mem_writable(blob, dsz) || !tt_poke_copy(blob, data->bytes(), dsz)) {
+            uc2_blob_release(data);
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
     }
-    *blob_len = (DWORD)data.size();
+    uc2_blob_release(data);
+    *blob_len = (DWORD)dsz;
     return TRUE;
 }
 static WINAPI BOOL tt_ReadUrlCacheEntryStreamEx(HANDLE h, ULONGLONG loc, void *buf, DWORD *len)
@@ -9280,21 +9451,19 @@ static WINAPI DWORD tt_UrlCacheUpdateEntryExtraData(void *h_appcache, const WCHA
 {
     (void)h_appcache;
     std::string u;
-    if (!url || !inet_safe_wstr(url, u, 8192) || u.empty() || (len && (!data || !tt_mem_readable(data, len))))
+    if (!url || !inet_safe_wstr(url, u, 8192) || u.empty() || (len && !data))
         return ERROR_INVALID_PARAMETER;
+    if (len > MAX_UC2_BLOB_LEN) return ERROR_NOT_ENOUGH_MEMORY;
+    if (len && !tt_mem_readable(data, len)) return ERROR_INVALID_PARAMETER;
     pthread_mutex_lock(&g_cache_mu);
     ensure_cache_init_locked();
     bool exists = g_cache_entries->count(u) > 0;
     pthread_mutex_unlock(&g_cache_mu);
     if (!exists) return ERROR_FILE_NOT_FOUND;
-    pthread_mutex_lock(&g_uc2_mu);
-    if (!g_uc2_blobs) g_uc2_blobs = new (std::nothrow) std::map<std::string, std::vector<BYTE>>;
-    if (g_uc2_blobs) {
-        if (len) (*g_uc2_blobs)[u].assign(data, data + len);
-        else g_uc2_blobs->erase(u);
-    }
-    pthread_mutex_unlock(&g_uc2_mu);
-    return 0;
+    DWORD err = 0;
+    Uc2Blob *nb = uc2_blob_copy_guest(data, len, err);
+    if (err) return err;
+    return uc2_blob_store(u, nb) ? 0u : (DWORD)ERROR_NOT_ENOUGH_MEMORY;
 }
 static WINAPI DWORD tt_UrlCacheGetGlobalCacheSize(DWORD filter, ULONGLONG *size_out, ULONGLONG *limit_out)
 {
@@ -9306,11 +9475,12 @@ static WINAPI DWORD tt_UrlCacheGetGlobalCacheSize(DWORD filter, ULONGLONG *size_
     ensure_cache_init_locked();
     for (const auto &kv : *g_cache_entries) total += kv.second.file_size;
     pthread_mutex_unlock(&g_cache_mu);
-    if (size_out) *size_out = total;
+    if (size_out && !tt_poke_copy(size_out, &total, sizeof total)) return ERROR_INVALID_PARAMETER;
     if (limit_out) {
         pthread_mutex_lock(&g_uc2_mu);
-        *limit_out = g_uc2_limits[0];
+        ULONGLONG lim = g_uc2_limits[0];
         pthread_mutex_unlock(&g_uc2_mu);
+        if (!tt_poke_copy(limit_out, &lim, sizeof lim)) return ERROR_INVALID_PARAMETER;
     }
     return 0;
 }
@@ -9318,8 +9488,9 @@ static WINAPI DWORD tt_UrlCacheGetGlobalLimit(DWORD type, ULONGLONG *limit_out)
 {
     if (!limit_out || !tt_mem_writable(limit_out, sizeof *limit_out) || type >= 4) return ERROR_INVALID_PARAMETER;
     pthread_mutex_lock(&g_uc2_mu);
-    *limit_out = g_uc2_limits[type];
+    ULONGLONG lim = g_uc2_limits[type];
     pthread_mutex_unlock(&g_uc2_mu);
+    if (!tt_poke_copy(limit_out, &lim, sizeof lim)) return ERROR_INVALID_PARAMETER;
     return 0;
 }
 static WINAPI DWORD tt_UrlCacheSetGlobalLimit(DWORD type, ULONGLONG limit)
