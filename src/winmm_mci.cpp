@@ -26,6 +26,7 @@
 #include "util/dib.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
 #include "util/guest_raise.h"
 #include "winmm_int.h"
 
@@ -1193,9 +1194,22 @@ void destroy(Device *d, pthread_mutex_t *lk = nullptr)
     delete d;
     destroy_video_hwnds(vh, ch, lk);
 }
-/* auto-opened devices whose playback ended */
+pthread_mutex_t orphan_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<Device *> closed_orphans;
+/* auto-opened devices whose playback ended, plus closed devices whose last waiter was terminated */
 void reap(pthread_mutex_t *lk = nullptr)
 {
+    std::vector<Device *> orphans;
+    {
+        tt::ScopedLock ol(orphan_lock);
+        orphans.swap(closed_orphans);
+    }
+    for (auto *d : orphans) {
+        HWND vh = d->video_hwnd, ch = d->child_hwnd;
+        d->video_hwnd = d->ext_hwnd = d->child_hwnd = nullptr;
+        delete d;
+        destroy_video_hwnds(vh, ch, lk);
+    }
     std::vector<Device *> z;
     for (auto *d : devices) { tt::ScopedLock l(d->lock); if (d->zombie && !d->waiters) z.push_back(d); }
     for (auto *d : z) {
@@ -1488,10 +1502,25 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
         if (flags & MCI_WAIT) {
             /* the wait holds no lock: other threads' MCI calls (stop/close of this device too) go on
              * (bug: cmd_lock was held for the whole play, blocking every other MCI call) */
+            tt::UnwindUndo wait_undo(nullptr, [](void *p) {
+                Device *dev = (Device *)p;
+                if (!dev) return;
+                bool orphan = false;
+                {
+                    tt::ScopedLock l(dev->lock);
+                    dev->waiters--;
+                    orphan = dev->closed && dev->waiters == 0;
+                }
+                if (orphan) {
+                    tt::ScopedLock ol(orphan_lock);
+                    closed_orphans.push_back(dev);
+                }
+            }, /*at_end=*/true);
             {
                 tt::ScopedLock l(d->lock);
                 if (d->play_gen != gen) return 0;   /* superseded while showing video window */
                 d->waiters++;
+                wait_undo.held(d);
             }
             if (cx.lk) pthread_mutex_unlock(cx.lk);
             {
@@ -1503,6 +1532,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
             bool is_closed, last_waiter, superseded;
             {
                 tt::ScopedLock l(d->lock);
+                wait_undo.end();
                 d->waiters--;
                 is_closed = d->closed;
                 last_waiter = (d->waiters == 0);

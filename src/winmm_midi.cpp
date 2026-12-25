@@ -47,6 +47,8 @@ HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
 #include <atomic>
 #include <deque>
 #include <dlfcn.h>
+#include <memory>
+#include <new>
 #include <poll.h>
 #include <string>
 #include <vector>
@@ -1040,18 +1042,19 @@ DWORD WINAPI player(void *arg)
             /* a tempo of 0 is ignored (bug: it made the clock inf/NaN for the rest of the stream) */
             if (ev & 0xFFFFFF) { s->rebase(when > now ? now : when); s->tempo = ev & 0xFFFFFF; }
         } else if (type == MEVT_LONGMSG && whole) {
-            std::vector<uint8_t> tmp(ev & 0xFFFFFF);
-            if (!tt_poke_copy(tmp.data(), sb.data + at + 12, tmp.size())) {
+            DWORD len = ev & 0xFFFFFF;
+            std::unique_ptr<uint8_t[]> tmp(len ? new (std::nothrow) uint8_t[len] : nullptr);
+            if ((len && !tmp) || !tt_poke_copy(tmp.get(), sb.data + at + 12, len)) {
                 s->off = sb.len;
             } else if (s->out->kind == PORT_SYNTH) {
                 tt::ScopedLock gl(g.lock);
-                send_long(s->out, tmp.data(), (DWORD)tmp.size(), when);
+                send_long(s->out, tmp.get(), len, when);
             } else if (s->out->kind == PORT_VIRTUAL) {
                 pthread_mutex_unlock(&s->lock);
-                deliver_virtual_long(tmp.data(), (DWORD)tmp.size());
+                deliver_virtual_long(tmp.get(), len);
                 pthread_mutex_lock(&s->lock);
             } else {
-                alsa_send_bytes(s->out, tmp.data(), tmp.size());
+                alsa_send_bytes(s->out, tmp.get(), len);
             }
         }
         if (ev & MEVT_F_CALLBACK) {
@@ -1548,35 +1551,40 @@ bool resolve_in(HANDLE h, UINT *dev)
 
 MMRESULT midi_out_short_impl(HANDLE h, DWORD msg, int depth)
 {
-    MidiOutUse u(h);
-    MidiOut *o = u.get();
-    if (!o) return MMSYSERR_INVALHANDLE;
-    if (o->kind == PORT_SYNTH) {
-        tt::ScopedLock l(g.lock);
-        return send_short(o, &o->running, msg);
-    }
     DWORD resolved = msg;
+    bool is_virtual = false;
     {
-        tt::ScopedLock l(g.lock);
-        BYTE st = (BYTE)(msg & 0xFF);
-        if (st < 0x80) {
-            if (!o->running) return MMSYSERR_NOERROR;
-            resolved = (msg << 8) | o->running;
-        } else if (st < 0xF0) {
-            o->running = st;
-        } else if (st < 0xF8) {
-            o->running = 0;
+        MidiOutUse u(h);
+        MidiOut *o = u.get();
+        if (!o) return MMSYSERR_INVALHANDLE;
+        if (o->kind == PORT_SYNTH) {
+            tt::ScopedLock l(g.lock);
+            return send_short(o, &o->running, msg);
+        }
+        {
+            tt::ScopedLock l(g.lock);
+            BYTE st = (BYTE)(msg & 0xFF);
+            if (st < 0x80) {
+                if (!o->running) return MMSYSERR_NOERROR;
+                resolved = (msg << 8) | o->running;
+            } else if (st < 0xF0) {
+                o->running = st;
+            } else if (st < 0xF8) {
+                o->running = 0;
+            }
+        }
+        if (o->kind == PORT_VIRTUAL) {
+            is_virtual = true;
+        } else {
+            /* PORT_ALSA_SEQ */
+            uint8_t b[3] = { (uint8_t)(resolved & 0xFF), (uint8_t)((resolved >> 8) & 0x7F), (uint8_t)((resolved >> 16) & 0x7F) };
+            BYTE hi = b[0] & 0xF0;
+            size_t n = (hi == 0xC0 || hi == 0xD0) ? 2 : (b[0] >= 0xF8 ? 1 : 3);
+            alsa_send_bytes(o, b, n);
+            return MMSYSERR_NOERROR;
         }
     }
-    if (o->kind == PORT_VIRTUAL) {
-        deliver_virtual_short(resolved & 0xFFFFFFu, depth);
-        return MMSYSERR_NOERROR;
-    }
-    /* PORT_ALSA_SEQ */
-    uint8_t b[3] = { (uint8_t)(resolved & 0xFF), (uint8_t)((resolved >> 8) & 0x7F), (uint8_t)((resolved >> 16) & 0x7F) };
-    BYTE hi = b[0] & 0xF0;
-    size_t n = (hi == 0xC0 || hi == 0xD0) ? 2 : (b[0] >= 0xF8 ? 1 : 3);
-    alsa_send_bytes(o, b, n);
+    if (is_virtual) deliver_virtual_short(resolved & 0xFFFFFFu, depth);
     return MMSYSERR_NOERROR;
 }
 
@@ -1661,26 +1669,32 @@ static WINAPI MMRESULT tt_midiOutLongMsg(HANDLE h, MIDIHDR_ *hdr, UINT size)
     if (!(flags & MHDR_PREPARED)) return MIDIERR_UNPREPARED;
     if (flags & MHDR_INQUEUE) return MIDIERR_STILLPLAYING;
     if (buflen > MAX_LONG_MSG) return MMSYSERR_INVALPARAM;
-    std::vector<uint8_t> copy;
+    std::unique_ptr<uint8_t[]> copy;
     if (buflen) {
         if (!lp || !tt_mem_readable(lp, buflen)) return MMSYSERR_INVALPARAM;
-        copy.resize(buflen);
-        memcpy(copy.data(), lp, buflen);
+        copy.reset(new (std::nothrow) uint8_t[buflen]);
+        if (!copy) return MMSYSERR_NOMEM;
+        memcpy(copy.get(), lp, buflen);
     }
-    MidiOutUse u(h);
-    MidiOut *o = u.get();
-    if (!o) return MMSYSERR_INVALHANDLE;
-    CbInfo cb = { (HANDLE)o, o->cb_type, o->cb, o->inst };
-    hdr->dwFlags = (hdr->dwFlags & ~MHDR_DONE) | MHDR_INQUEUE;
+    CbInfo cb = {};
+    bool is_virtual = false;
     MMRESULT r = MMSYSERR_NOERROR;
-    if (o->kind == PORT_SYNTH) {
-        tt::ScopedLock l(g.lock);
-        r = send_long(o, copy.data(), (DWORD)copy.size());
-    } else if (o->kind == PORT_VIRTUAL) {
-        deliver_virtual_long(copy.data(), (DWORD)copy.size());
-    } else {
-        alsa_send_bytes(o, copy.data(), copy.size());
+    {
+        MidiOutUse u(h);
+        MidiOut *o = u.get();
+        if (!o) return MMSYSERR_INVALHANDLE;
+        cb = { (HANDLE)o, o->cb_type, o->cb, o->inst };
+        hdr->dwFlags = (hdr->dwFlags & ~MHDR_DONE) | MHDR_INQUEUE;
+        if (o->kind == PORT_SYNTH) {
+            tt::ScopedLock l(g.lock);
+            r = send_long(o, copy.get(), buflen);
+        } else if (o->kind == PORT_VIRTUAL) {
+            is_virtual = true;
+        } else {
+            alsa_send_bytes(o, copy.get(), buflen);
+        }
     }
+    if (is_virtual) deliver_virtual_long(copy.get(), buflen);
     hdr->dwFlags = (hdr->dwFlags & ~MHDR_INQUEUE) | (r ? 0 : MHDR_DONE);
     if (r) return r;
     fire_cb(cb, MOM_DONE, (DWORD_PTR)hdr);
@@ -1907,7 +1921,11 @@ static WINAPI MMRESULT tt_midiInClose(HANDLE h)
         }
         m->quit.store(true, std::memory_order_release);
         char b = 1;
-        if (m->wake_pipe[1] >= 0) { ssize_t r = write(m->wake_pipe[1], &b, 1); (void)r; }
+        if (m->wake_pipe[1] >= 0) {
+            ssize_t r;
+            do { r = write(m->wake_pipe[1], &b, 1); } while (r < 0 && errno == EINTR);
+            (void)r;
+        }
         if (self) return MMSYSERR_NOERROR;
         api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(m->thread, 0xFFFFFFFF);
         api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(m->thread);

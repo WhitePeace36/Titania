@@ -13053,3 +13053,7 @@ src/rpcrt4_ext.cpp                   ^test_h11_w1d_rpc_dlg_1440\b
 src/comdlg_print.cpp                 ^test_h11_w1d_rpc_dlg_1440\b
 src/comdlg_extra.cpp                 ^test_h11_w1d_rpc_dlg_1440\b
 tests/test_h11_w1d_rpc_dlg_1440.c    ^test_h11_w1d_rpc_dlg_1440\b
+src/winmm_midi.cpp                   ^test_h11_w1e_winmm_imm_1440\b
+src/winmm_mci.cpp                    ^test_h11_w1e_winmm_imm_1440\b
+src/imm.cpp                          ^test_h11_w1e_winmm_imm_1440\b
+tests/test_h11_w1e_winmm_imm_1440.c  ^test_h11_w1e_winmm_imm_1440\b
