@@ -13,6 +13,9 @@
 #include "netlist.h"
 #include "iphlpapi_shared.h"
 #include "util/poll_eintr.h"
+#include "util/unwind_undo.h"
+#include <new>
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1066,6 +1069,8 @@ bool find_wlan_if(const GUID *guid, wlan_if_snap *out)
 /* ------------------------------------------------------------------ handle table, notifications & per-process state */
 
 struct active_cb_rec {
+    size_t idx;
+    uint32_t gen;
     pthread_t tid;
     uint32_t epoch;
 };
@@ -1084,7 +1089,7 @@ struct wlan_handle {
     DWORD last_src = 0;
     DWORD last_code = 0;
     GUID last_guid = {};
-    std::vector<active_cb_rec> active_cbs;
+    std::vector<active_cb_rec *> active_cbs;
 };
 
 struct wlan_profile {
@@ -1170,12 +1175,24 @@ wlan_handle *lookup_handle_locked(wlan_state &st, HANDLE h, size_t *idx_out = nu
 bool has_other_cb_locked(const wlan_handle &h, bool filter_epoch = false, uint32_t max_epoch = 0)
 {
     pthread_t self = pthread_self();
-    for (const active_cb_rec &r : h.active_cbs) {
-        if (pthread_equal(r.tid, self)) continue;
-        if (filter_epoch && (int32_t)(r.epoch - max_epoch) > 0) continue;
+    for (const active_cb_rec *r : h.active_cbs) {
+        if (pthread_equal(r->tid, self)) continue;
+        if (filter_epoch && (int32_t)(r->epoch - max_epoch) > 0) continue;
         return true;
     }
     return false;
+}
+
+void cb_done_locked(wlan_state &st, active_cb_rec *rec)
+{
+    if (rec->idx < st.handles.size() && st.handles[rec->idx].gen == rec->gen) {
+        auto &v = st.handles[rec->idx].active_cbs;
+        for (size_t k = 0; k < v.size(); k++) {
+            if (v[k] == rec) { v.erase(v.begin() + (long)k); break; }
+        }
+        /* Unconditionally broadcast so a waiter inside another concurrent callback is never missed */
+        pthread_cond_broadcast(&st.cb_cond);
+    }
 }
 
 DWORD check_handle(HANDLE h)
@@ -1209,7 +1226,13 @@ void dispatch_wlan_event(DWORD src, DWORD code, const GUID &guid, const void *da
     for (const target &t : targets) {
         WLAN_NOTIFICATION_CALLBACK_ cb = nullptr;
         void *ctx = nullptr;
-        uint32_t epoch = 0;
+        active_cb_rec *rec = nullptr;
+        tt::UnwindUndo cb_unwind(nullptr, [](void *p) {
+            if (!p) return;
+            auto *r = static_cast<active_cb_rec *>(p);
+            { tt::ScopedLock l(state().lock); cb_done_locked(state(), r); }
+            delete r;
+        }, true);
         {
             tt::ScopedLock l(st.lock);
             if (t.idx < st.handles.size()) {
@@ -1217,28 +1240,27 @@ void dispatch_wlan_event(DWORD src, DWORD code, const GUID &guid, const void *da
                 if (h.active && h.gen == t.gen && h.callback && (h.notif_src & src)) {
                     if (h.ignore_dup && h.has_last && h.last_src == src && h.last_code == code && h.last_guid == guid)
                         continue;
+                    rec = new (std::nothrow) active_cb_rec{ t.idx, t.gen, self, h.cb_epoch };
+                    if (!rec) continue;
                     h.has_last = true;
                     h.last_src = src;
                     h.last_code = code;
                     h.last_guid = guid;
                     cb = h.callback;
                     ctx = h.callback_ctx;
-                    epoch = h.cb_epoch;
-                    h.active_cbs.push_back({ self, epoch });
+                    h.active_cbs.push_back(rec);
+                    cb_unwind.held(rec);
                 }
             }
         }
         if (!cb) continue;
         { tt::AppCall app; cb(&nd, ctx); }
-        tt::ScopedLock l(st.lock);
-        if (t.idx < st.handles.size() && st.handles[t.idx].gen == t.gen) {
-            auto &v = st.handles[t.idx].active_cbs;
-            for (size_t k = 0; k < v.size(); k++) {
-                if (pthread_equal(v[k].tid, self) && v[k].epoch == epoch) { v.erase(v.begin() + (long)k); break; }
-            }
-            /* Unconditionally broadcast so a waiter inside another concurrent callback is never missed */
-            pthread_cond_broadcast(&st.cb_cond);
+        {
+            tt::ScopedLock l(st.lock);
+            cb_done_locked(st, rec);
+            cb_unwind.end();
         }
+        delete rec;
     }
 }
 
@@ -1552,6 +1574,7 @@ static WINAPI DWORD tt_WlanOpenHandle(DWORD dwClientVersion, void *pReserved, DW
 static WINAPI DWORD tt_WlanCloseHandle(HANDLE hClientHandle, void *pReserved)
 {
     if (!hClientHandle || pReserved) return ERR_INVALID_PARAMETER_;
+    tt_undo_left();
     wlan_state &st = state();
     tt::ScopedLock l(st.lock);
     size_t idx = 0;
@@ -1564,7 +1587,7 @@ static WINAPI DWORD tt_WlanCloseHandle(HANDLE hClientHandle, void *pReserved)
     e->callback_ctx = nullptr;
     e->cb_epoch++;
     e->waiters++;
-    while (st.handles[idx].gen == my_gen && has_other_cb_locked(st.handles[idx]))
+    while (st.handles[idx].gen == my_gen && has_other_cb_locked(st.handles[idx]) && !tt_process_only_exiter())
         pthread_cond_wait(&st.cb_cond, &st.lock);
     st.handles[idx].waiters--;
     return ERR_SUCCESS_;
@@ -1602,6 +1625,7 @@ static WINAPI DWORD tt_WlanRegisterNotification(HANDLE hClientHandle, DWORD dwNo
 
     wlan_state &st = state();
     DWORD prev = 0;
+    tt_undo_left();
     {
         tt::ScopedLock l(st.lock);
         size_t idx = 0;
@@ -1623,7 +1647,8 @@ static WINAPI DWORD tt_WlanRegisterNotification(HANDLE hClientHandle, DWORD dwNo
         if (need_drain) {
             e->waiters++;
             while (st.handles[idx].gen == my_gen &&
-                   has_other_cb_locked(st.handles[idx], true, drain_epoch))
+                   has_other_cb_locked(st.handles[idx], true, drain_epoch) &&
+                   !tt_process_only_exiter())
                 pthread_cond_wait(&st.cb_cond, &st.lock);
             st.handles[idx].waiters--;
         }

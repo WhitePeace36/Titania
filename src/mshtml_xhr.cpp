@@ -9,10 +9,13 @@
 #include "http.h"
 #include "util/ascii.h"
 #include "util/str_conv.h"
-#include "util/com_box.h"
+#include "util/try_alloc.h"
 
+#include <climits>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <new>
 #include <pthread.h>
 #include <strings.h>
@@ -736,7 +739,7 @@ static void async_fetch_cancel(void *p)
     if (cancel) cancel(ctx);
 }
 
-static HRESULT read_http_body_all(tt_http_req *r, std::string &out);
+static HRESULT read_http_body_all(tt_http_req *r, tt::TryBuf &out);
 
 static void *async_fetch_worker(void *arg)
 {
@@ -753,7 +756,9 @@ static void *async_fetch_worker(void *arg)
         std::string sniff, type;
         const bool forbidden = j->picture && !tt_http_query(&req, 65535 /* HTTP_QUERY_CUSTOM */, "X-Content-Type-Options", nullptr, sniff) &&
             tt_ascii_ieq(sniff, "nosniff") && (tt_http_query(&req, 1 /* HTTP_QUERY_CONTENT_TYPE */, nullptr, nullptr, type) || strncasecmp(type.c_str(), "image/", 6));
-        j->ok = !forbidden && read_http_body_all(&req, j->body) >= 0;
+        tt::TryBuf body;
+        j->ok = !forbidden && read_http_body_all(&req, body) >= 0;
+        if (j->ok && body.size()) j->body.assign(body.data(), body.size());
     }
     auto *t = new (std::nothrow) MshtmlPostedTask{ async_fetch_deliver, j, async_fetch_cancel };
     if (!t || !tt_post_native(j->hwnd, WM_MSHTML_TASK, 0, (LPARAM)t)) {
@@ -802,12 +807,22 @@ static BSTR utf8_to_bstr(const std::string &s)
     return tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(u16.c_str()), (UINT)u16.size());
 }
 
-static std::string decode_response_text_u8(const std::string &body)
+static BSTR utf8_response_to_bstr(const char *s, size_t len)
 {
-    /* Strip UTF-8 BOM if present */
-    if (body.size() >= 3 && (uint8_t)body[0] == 0xEF && (uint8_t)body[1] == 0xBB && (uint8_t)body[2] == 0xBF)
-        return body.substr(3);
-    return body;
+    /* Strip UTF-8 BOM if present, then convert straight into the BSTR without throwing STL copies */
+    if (len >= 3 && (uint8_t)s[0] == 0xEF && (uint8_t)s[1] == 0xBB && (uint8_t)s[2] == 0xBF) {
+        s += 3;
+        len -= 3;
+    }
+    if (!len) return tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(u""), 0);
+    if (len > (size_t)INT_MAX) return nullptr;
+    int need = tt_utf8_to_utf16(s, (int)len, nullptr, 0);
+    if (need < 0) return nullptr;
+    BSTR b = tt_SysAllocStringLen(nullptr, (UINT)need);
+    if (!b) return nullptr;
+    tt_utf8_to_utf16(s, (int)len, reinterpret_cast<WCHAR *>(b), need);
+    b[need] = 0;
+    return b;
 }
 
 static std::string resolve_xhr_url(const std::u16string &base_u16, const std::u16string &req_u16)
@@ -965,15 +980,31 @@ static HRESULT get_handler_var(pthread_mutex_t &mu, const tt::ComBox<IDispatch> 
     return S_OK;
 }
 
-static HRESULT read_http_body_all(tt_http_req *r, std::string &out)
+static size_t mshtml_xhr_max_body()
 {
-    std::vector<char> buf(65536);
+    static const size_t cap = []() -> size_t {
+        if (getenv("TITANIA_TEST_HOOKS")) {
+            if (const char *s = getenv("TITANIA_TEST_XHR_MAX_BODY")) {
+                unsigned long long v = strtoull(s, nullptr, 10);
+                if (v > 0 && v < (128ull << 20)) return (size_t)v;
+            }
+        }
+        return 128u * 1024u * 1024u;
+    }();
+    return cap;
+}
+
+static HRESULT read_http_body_all(tt_http_req *r, tt::TryBuf &out)
+{
+    std::unique_ptr<char[]> buf(new (std::nothrow) char[65536]);
+    if (!buf) return E_OUTOFMEMORY;
+    const size_t cap = mshtml_xhr_max_body();
     for (;;) {
-        long n = tt_http_read(r, buf.data(), buf.size(), true);
+        long n = tt_http_read(r, buf.get(), 65536, true);
         if (n < 0) return (HRESULT)0x800C0005u /* INET_E_RESOURCE_NOT_FOUND */;
         if (n == 0) return S_OK;
-        if (out.size() + (size_t)n > 128u * 1024u * 1024u) return E_OUTOFMEMORY;
-        out.append(buf.data(), (size_t)n);
+        if ((size_t)n > cap || out.size() > cap - (size_t)n) return E_OUTOFMEMORY;
+        if (!out.append(buf.get(), (size_t)n)) return E_OUTOFMEMORY;
     }
 }
 
@@ -1052,7 +1083,7 @@ class HtmlXhrObj final : public IHTMLXMLHttpRequest_x {
     std::string status_text_;
     std::vector<std::pair<std::string, std::string>> resp_headers_;
     std::string raw_headers_;
-    std::string resp_body_;
+    tt::TryBuf resp_body_;
 
     /* Handlers */
     tt::ComBox<IDispatch> onreadystatechange_;
@@ -1171,7 +1202,7 @@ class HtmlXhrObj final : public IHTMLXMLHttpRequest_x {
                     live = x->post_states_locked(j, { 2, 3 });
                 }
             }
-            std::string body;
+            tt::TryBuf body;
             if (live && read_http_body_all(r, body) >= 0) {
                 tt::ScopedLock l(x->mu_);
                 if (j->gen == x->gen_) {
@@ -1192,7 +1223,7 @@ class HtmlXhrObj final : public IHTMLXMLHttpRequest_x {
                     x->status_text_.clear();
                     x->resp_headers_.clear();
                     x->raw_headers_.clear();
-                    x->resp_body_.clear();
+                    x->resp_body_ = tt::TryBuf();
                 }
                 x->cur_req_ = nullptr;
                 x->in_flight_ = false;
@@ -1388,18 +1419,18 @@ public:
     {
         if (!p || !tt_mem_writable(p, sizeof(VARIANT))) return E_POINTER;
         tt_VariantInit(p);
-        std::string snap;
+        tt::TryBuf snap;
         {
             tt::ScopedLock l(mu_);
             if (ready_state_ < 3) return E_FAIL;
-            snap = resp_body_;
+            if (!snap.append(resp_body_.data(), resp_body_.size())) return E_OUTOFMEMORY;
         }
         typedef SAFEARRAY *(WINAPI *sacv_fn)(VARTYPE, LONG, ULONG);
         static void *sacv_slot_;
         sacv_fn const sacv = (sacv_fn)tt_cached_builtin(&sacv_slot_, "oleaut32", "SafeArrayCreateVector");
         SAFEARRAY *sa = sacv ? sacv(VT_UI1, 0, (ULONG)snap.size()) : nullptr;
         if (!sa) return E_OUTOFMEMORY;
-        if (!snap.empty() && sa->pvData) memcpy(sa->pvData, snap.data(), snap.size());
+        if (snap.size() && sa->pvData) memcpy(sa->pvData, snap.data(), snap.size());
         p->vt = VT_ARRAY | VT_UI1;
         p->parray = sa;
         return S_OK;
@@ -1409,14 +1440,13 @@ public:
     {
         if (!p || !tt_mem_writable(p, sizeof(BSTR))) return E_POINTER;
         *p = nullptr;
-        std::string snap;
+        tt::TryBuf snap;
         {
             tt::ScopedLock l(mu_);
             if (ready_state_ < 3) return S_OK;
-            snap = resp_body_;
+            if (!snap.append(resp_body_.data(), resp_body_.size())) return E_OUTOFMEMORY;
         }
-        std::string decoded = decode_response_text_u8(snap);
-        BSTR b = utf8_to_bstr(decoded);
+        BSTR b = utf8_response_to_bstr(snap.data() ? snap.data() : "", snap.size());
         if (!b) return E_OUTOFMEMORY;
         *p = b;
         return S_OK;
@@ -1426,11 +1456,11 @@ public:
     {
         if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
         *p = nullptr;
-        std::string snap;
+        tt::TryBuf snap;
         {
             tt::ScopedLock l(mu_);
             if (ready_state_ < 4) return S_OK;
-            snap = resp_body_;
+            if (!snap.append(resp_body_.data(), resp_body_.size())) return E_OUTOFMEMORY;
         }
         typedef HRESULT (WINAPI *cci_fn)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
         static void *cci_slot_;
@@ -1459,8 +1489,11 @@ public:
         }
 
         /* Load response body via IXMLDOMDocument::loadXML */
-        std::string decoded = decode_response_text_u8(snap);
-        BSTR xml_bstr = utf8_to_bstr(decoded);
+        BSTR xml_bstr = utf8_response_to_bstr(snap.data() ? snap.data() : "", snap.size());
+        if (!xml_bstr && snap.size()) {
+            tt::com_release_safe(xml_disp);
+            return E_OUTOFMEMORY;
+        }
         if (xml_bstr) {
             static const WCHAR kLoadXml[] = { 'l','o','a','d','X','M','L', 0 };
             WCHAR *nm = const_cast<WCHAR *>(kLoadXml);
@@ -1540,7 +1573,7 @@ public:
             status_text_.clear();
             resp_headers_.clear();
             raw_headers_.clear();
-            resp_body_.clear();
+            resp_body_ = tt::TryBuf();
         }
         if (fire_done) {
             fire_readystatechange_now();
@@ -1610,7 +1643,7 @@ public:
             req_headers_.clear();
             resp_headers_.clear();
             raw_headers_.clear();
-            resp_body_.clear();
+            resp_body_ = tt::TryBuf();
             status_ = 0;
             status_text_.clear();
             ready_state_ = 1;
@@ -1746,7 +1779,7 @@ public:
                 if (live) ready_state_ = 3;
             }
             if (live) fire_readystatechange_now();
-            std::string body;
+            tt::TryBuf body;
             { tt::ScopedLock l(mu_); live = (gen_ == my_gen); }
             if (live) hr = read_http_body_all(r, body);
             tt::ScopedLock l(mu_);
@@ -1919,7 +1952,7 @@ class HtmlXdrObj final : public IHTMLXDomainRequest_x {
 
     std::string method_;
     std::string url_;
-    std::string resp_body_;
+    tt::TryBuf resp_body_;
     std::string content_type_;
     bool has_content_type_ = false;
     bool nosniff_ = false;
@@ -1968,7 +2001,8 @@ class HtmlXdrObj final : public IHTMLXDomainRequest_x {
         tt_http_req *r = j->req;
         HWND wnd = j->wnd;
         WPARAM outcome = XDR_MSG_ERROR;
-        std::string body, ct;
+        tt::TryBuf body;
+        std::string ct;
         bool nosniff = false;
         if (tt_http_wait_headers(r)) {
             HttpHeaderSnap hsnap;
@@ -2056,7 +2090,7 @@ public:
                         ct_snap = content_type_;
                         nosniff = nosniff_;
                         size_t n = resp_body_.size() < 256u ? resp_body_.size() : 256u;
-                        sample.assign(resp_body_.data(), n);
+                        sample.assign(resp_body_.data() ? resp_body_.data() : "", n);
                     }
                     break;
                 }
@@ -2158,9 +2192,12 @@ public:
     {
         if (!p || !tt_mem_writable(p, sizeof(BSTR))) return E_POINTER;
         *p = nullptr;
-        std::string snap;
-        { tt::ScopedLock l(mu_); snap = resp_body_; }
-        BSTR b = utf8_to_bstr(decode_response_text_u8(snap));
+        tt::TryBuf snap;
+        {
+            tt::ScopedLock l(mu_);
+            if (!snap.append(resp_body_.data(), resp_body_.size())) return E_OUTOFMEMORY;
+        }
+        BSTR b = utf8_response_to_bstr(snap.data() ? snap.data() : "", snap.size());
         if (!b) return E_OUTOFMEMORY;
         *p = b;
         return S_OK;
@@ -2230,7 +2267,7 @@ public:
         opened_ = true;
         method_ = std::move(method);
         url_ = std::move(resolved);
-        resp_body_.clear();
+        resp_body_ = tt::TryBuf();
         content_type_.clear();
         has_content_type_ = false;
         nosniff_ = false;

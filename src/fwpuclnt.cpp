@@ -13,7 +13,10 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/read_once.h"
+#include "util/unwind_undo.h"
 #include "com.h"
+#include <new>
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -1833,6 +1836,12 @@ struct SubTemplateRec {
     UINT32 pc_type = FWPM_PROVIDER_CONTEXT_TYPE_MAX_;
 };
 
+struct SubscriptionRec;
+struct ActiveSubCb {
+    std::shared_ptr<SubscriptionRec> sub;
+    std::thread::id tid;
+};
+
 struct SubscriptionRec {
     HANDLE handle = nullptr;
     HANDLE engine = nullptr;
@@ -1843,7 +1852,7 @@ struct SubscriptionRec {
     void *callback = nullptr;
     void *context = nullptr;
     bool unsubscribed = false;
-    std::vector<std::thread::id> active_tids;
+    std::vector<ActiveSubCb *> active_cbs;
 };
 
 struct PendingChange {
@@ -2865,56 +2874,79 @@ DWORD check_sa_bundle(const IPSEC_SA_BUNDLE0_W *src_ptr)
 }
 
 /* ---- Subscription callback dispatch, drain, and marshalling ---- */
+void sub_cb_done_locked(FwpEngine &eng, ActiveSubCb *rec)
+{
+    auto &recs = rec->sub->active_cbs;
+    for (auto it = recs.begin(); it != recs.end(); ++it) {
+        if (*it == rec) { recs.erase(it); break; }
+    }
+    if (recs.empty() || rec->sub->unsubscribed) pthread_cond_broadcast(&eng.sub_cv);
+}
+
 void dispatch_notifs(std::vector<DispatchedNotif> &notifs)
 {
     if (notifs.empty()) return;
     FwpEngine &eng = engine();
     auto self = std::this_thread::get_id();
     for (auto &n : notifs) {
-        bool run = false;
+        ActiveSubCb *rec = nullptr;
+        void *cb = nullptr;
+        void *ctx = nullptr;
+        tt::UnwindUndo cb_unwind(nullptr, [](void *p) {
+            if (!p) return;
+            auto *r = static_cast<ActiveSubCb *>(p);
+            { tt::ScopedLock g(engine().lock); sub_cb_done_locked(engine(), r); }
+            delete r;
+        }, true);
         {
             tt::ScopedLock g(eng.lock);
             if (!n.sub->unsubscribed && n.sub->callback) {
-                n.sub->active_tids.push_back(self);
-                run = true;
+                rec = new (std::nothrow) ActiveSubCb{ n.sub, self };
+                if (rec) {
+                    n.sub->active_cbs.push_back(rec);
+                    cb = n.sub->callback;
+                    ctx = n.sub->context;
+                    cb_unwind.held(rec);
+                }
             }
         }
-        if (!run) continue;
-        switch (n.ch.kind) {
-        case SUB_CALLOUT: {
-            FWPM_CALLOUT_CHANGE0_W c = { n.ch.change_type, n.ch.key, n.ch.id32 };
-            ((FWPM_CALLOUT_CHANGE_CALLBACK0_W)n.sub->callback)(n.sub->context, &c);
-            break;
-        }
-        case SUB_FILTER: {
-            FWPM_FILTER_CHANGE0_W c = { n.ch.change_type, n.ch.key, n.ch.id64 };
-            ((FWPM_FILTER_CHANGE_CALLBACK0_W)n.sub->callback)(n.sub->context, &c);
-            break;
-        }
-        case SUB_PROVIDER: {
-            FWPM_PROVIDER_CHANGE0_W c = { n.ch.change_type, n.ch.key };
-            ((FWPM_PROVIDER_CHANGE_CALLBACK0_W)n.sub->callback)(n.sub->context, &c);
-            break;
-        }
-        case SUB_PROVIDER_CONTEXT: {
-            FWPM_PROVIDER_CONTEXT_CHANGE0_W c = { n.ch.change_type, n.ch.key, n.ch.id64 };
-            ((FWPM_PROVIDER_CONTEXT_CHANGE_CALLBACK0_W)n.sub->callback)(n.sub->context, &c);
-            break;
-        }
-        case SUB_SUBLAYER: {
-            FWPM_SUBLAYER_CHANGE0_W c = { n.ch.change_type, n.ch.key };
-            ((FWPM_SUBLAYER_CHANGE_CALLBACK0_W)n.sub->callback)(n.sub->context, &c);
-            break;
-        }
+        if (!rec) continue;
+        {
+            tt::AppCall app;
+            switch (n.ch.kind) {
+            case SUB_CALLOUT: {
+                FWPM_CALLOUT_CHANGE0_W c = { n.ch.change_type, n.ch.key, n.ch.id32 };
+                ((FWPM_CALLOUT_CHANGE_CALLBACK0_W)cb)(ctx, &c);
+                break;
+            }
+            case SUB_FILTER: {
+                FWPM_FILTER_CHANGE0_W c = { n.ch.change_type, n.ch.key, n.ch.id64 };
+                ((FWPM_FILTER_CHANGE_CALLBACK0_W)cb)(ctx, &c);
+                break;
+            }
+            case SUB_PROVIDER: {
+                FWPM_PROVIDER_CHANGE0_W c = { n.ch.change_type, n.ch.key };
+                ((FWPM_PROVIDER_CHANGE_CALLBACK0_W)cb)(ctx, &c);
+                break;
+            }
+            case SUB_PROVIDER_CONTEXT: {
+                FWPM_PROVIDER_CONTEXT_CHANGE0_W c = { n.ch.change_type, n.ch.key, n.ch.id64 };
+                ((FWPM_PROVIDER_CONTEXT_CHANGE_CALLBACK0_W)cb)(ctx, &c);
+                break;
+            }
+            case SUB_SUBLAYER: {
+                FWPM_SUBLAYER_CHANGE0_W c = { n.ch.change_type, n.ch.key };
+                ((FWPM_SUBLAYER_CHANGE_CALLBACK0_W)cb)(ctx, &c);
+                break;
+            }
+            }
         }
         {
             tt::ScopedLock g(eng.lock);
-            auto &tids = n.sub->active_tids;
-            for (auto it = tids.begin(); it != tids.end(); ++it) {
-                if (*it == self) { tids.erase(it); break; }
-            }
-            if (tids.empty() || n.sub->unsubscribed) pthread_cond_broadcast(&eng.sub_cv);
+            sub_cb_done_locked(eng, rec);
+            cb_unwind.end();
         }
+        delete rec;
     }
 }
 
@@ -2922,9 +2954,10 @@ void drain_sub_locked(FwpEngine &eng, const std::shared_ptr<SubscriptionRec> &su
 {
     auto self = std::this_thread::get_id();
     for (;;) {
+        if (tt_process_only_exiter()) break;
         bool busy = false;
-        for (const auto &tid : sub->active_tids)
-            if (tid != self) { busy = true; break; }
+        for (const ActiveSubCb *r : sub->active_cbs)
+            if (r->tid != self) { busy = true; break; }
         if (!busy) break;
         pthread_cond_wait(&eng.sub_cv, &eng.lock);
     }
@@ -3045,6 +3078,7 @@ DWORD generic_subscribe(HANDLE engineHandle, SubKind kind, UINT32 flags, SubTemp
 DWORD generic_unsubscribe(HANDLE engineHandle, HANDLE changeHandle, SubKind expected_kind)
 {
     if (!changeHandle) return FWP_E_NULL_POINTER_;
+    tt_undo_left();
     FwpEngine &eng = engine();
     tt::ScopedLock lk(eng.lock);
     if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
@@ -3153,6 +3187,7 @@ static WINAPI DWORD tt_FwpmEngineClose0(HANDLE engineHandle)
     if (!engineHandle) return 0;
     DbSnapshot dropped;   /* an uncommitted transaction's objects, freed after the lock is released */
     std::vector<DispatchedNotif> notifs;
+    tt_undo_left();
     {
         FwpEngine &eng = engine();
         tt::ScopedLock lk(eng.lock);

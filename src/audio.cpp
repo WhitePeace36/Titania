@@ -38,6 +38,8 @@
  */
 #include "wasapi_com.h"
 #include "audio_be.h"
+#include "util/unwind_undo.h"
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "mmcss.h"
 #include "com_server.h"
 #include "util/com_alloc.h"
@@ -289,6 +291,15 @@ bool test_thread_fails() { return __builtin_expect(__atomic_load_n(&test_no_thre
 DWORD WINAPI notify_main(void *)
 {
     tt_com_mta_hold mta;   /* callbacks make a new device enumerator */
+    tt::UnwindUndo job_unwind(nullptr, [](void *p) {
+        if (!p) return;
+        {
+            tt::ScopedLock l(nq.lock);
+            nq.busy = false;
+            if (nq.drain_waiters) pthread_cond_broadcast(&nq.done_cond);
+        }
+        delete static_cast<Job *>(p);
+    }, true);
     pthread_mutex_lock(&nq.lock);
     nq.tid = pthread_self();
     nq.tid_set = true;
@@ -307,12 +318,16 @@ DWORD WINAPI notify_main(void *)
         if (!nq.head) nq.tail = nullptr;
         nq.busy = true;
         nq.seq++;
+        job_unwind.held(j);
         pthread_mutex_unlock(&nq.lock);
         j->run();
-        delete j;
         pthread_mutex_lock(&nq.lock);
         nq.busy = false;
+        job_unwind.held(nullptr);
         if (nq.drain_waiters) pthread_cond_broadcast(&nq.done_cond);
+        pthread_mutex_unlock(&nq.lock);
+        delete j;
+        pthread_mutex_lock(&nq.lock);
     }
     return 0;
 }
@@ -5209,11 +5224,12 @@ public:
         /* Wait for any in-flight notify_main job to finish before returning so callers can
          * destroy stack-allocated or non-refcounted IMMNotificationClient objects right away.
          * Never wait when called re-entrantly from notify_main itself. */
+        tt_undo_left();
         pthread_mutex_lock(&nq.lock);
         if (nq.busy && (!nq.tid_set || !pthread_equal(pthread_self(), nq.tid))) {
             uint64_t cur = nq.seq;
             nq.drain_waiters++;
-            while (nq.busy && nq.seq == cur)
+            while (nq.busy && nq.seq == cur && !tt_process_only_exiter())
                 pthread_cond_wait(&nq.done_cond, &nq.lock);
             nq.drain_waiters--;
         }

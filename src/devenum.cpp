@@ -38,6 +38,8 @@
 #include "joystick.h"
 #include "util/fnv1a.h"
 #include "util/guid.h"
+#include "util/unwind_undo.h"
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "util/poll_eintr.h"
 #include "util/steam_input_filter.h"
 #include "util/uevent.h"
@@ -7730,14 +7732,44 @@ void deliver(const Node &n, bool arrival)
 {
     const GUID *ic = iface_class(n);
     std::string path = ic ? iface_path(n) : "";
-    std::vector<Notif *> list;
-    { tt::ScopedLock l(notif_lock); for (Notif *r : notifs) if (!r->dead) { r->refs++; list.push_back(r); } }
-    for (Notif *r : list) {
+    auto *list = new (std::nothrow) std::vector<Notif *>();
+    if (!list) return;
+    auto drop_refs = [](void *p) {
+        if (!p) return;
+        auto *v = static_cast<std::vector<Notif *> *>(p);
+        {
+            tt::ScopedLock l(notif_lock);
+            for (Notif *r : *v) {
+                r->refs--;
+                if (r->dead && !r->refs && !r->busy) {
+                    auto it = std::find(notifs.begin(), notifs.end(), r);
+                    if (it != notifs.end()) notifs.erase(it);
+                    tt::kill_magic(r->magic);
+                    delete r;
+                }
+            }
+        }
+        delete v;
+    };
+    tt::UnwindUndo refs_unwind(nullptr, drop_refs, true);
+    {
+        tt::ScopedLock l(notif_lock);
+        for (Notif *r : notifs) if (!r->dead) { r->refs++; list->push_back(r); }
+        refs_unwind.held(list);
+    }
+    for (Notif *r : *list) {
         std::vector<uint8_t> data;
         auto with_string = [&](size_t off, const std::string &s) {
             data.assign(off + put_w(s, NULL, 0) * 2, 0);
             put_w(s, (WCHAR *)(data.data() + off), (DWORD)(data.size() - off) / 2);
         };
+        tt::UnwindUndo busy_unwind(nullptr, [](void *p) {
+            if (!p) return;
+            Notif *nr = static_cast<Notif *>(p);
+            tt::ScopedLock l(notif_lock);
+            nr->busy--;
+            pthread_cond_broadcast(&notif_cond);
+        }, true);
         /* Check r->dead under notif_lock before each delivery so an unregistered callback is never called. */
         pthread_mutex_lock(&notif_lock);
         if (r->dead) { pthread_mutex_unlock(&notif_lock); continue; }
@@ -7770,41 +7802,47 @@ void deliver(const Node &n, bool arrival)
         }
         if (r->type == 4 || r->type == 5) { pthread_mutex_unlock(&notif_lock); continue; }
         r->busy++;
+        busy_unwind.held(r);
         pthread_mutex_unlock(&notif_lock);
         if (r->type == 0 && ic && (r->all || tt_guid_eq(r->guid, *ic))) {
             with_string(24, path);
             *(DWORD *)data.data() = 0;
             memcpy(data.data() + 8, ic, 16);
-            r->cb((HANDLE)r, r->ctx, arrival ? 0 /* DEVICEINTERFACEARRIVAL */ : 1 /* REMOVAL */, data.data(), (DWORD)data.size());
+            { tt::AppCall app; r->cb((HANDLE)r, r->ctx, arrival ? 0 /* DEVICEINTERFACEARRIVAL */ : 1 /* REMOVAL */, data.data(), (DWORD)data.size()); }
         } else if (r->type == 2 && (r->all || !strcasecmp(r->inst.c_str(), n.id.c_str()))) {
             with_string(8, n.id);
             *(DWORD *)data.data() = 2;
             if (arrival) {
-                r->cb((HANDLE)r, r->ctx, 7 /* DEVICEINSTANCEENUMERATED */, data.data(), (DWORD)data.size());
+                { tt::AppCall app; r->cb((HANDLE)r, r->ctx, 7 /* DEVICEINSTANCEENUMERATED */, data.data(), (DWORD)data.size()); }
                 bool alive;
                 { tt::ScopedLock l(notif_lock); alive = !r->dead; }
-                if (alive) r->cb((HANDLE)r, r->ctx, 8 /* DEVICEINSTANCESTARTED */, data.data(), (DWORD)data.size());
-            } else r->cb((HANDLE)r, r->ctx, 9 /* DEVICEINSTANCEREMOVED */, data.data(), (DWORD)data.size());
+                if (alive) { tt::AppCall app; r->cb((HANDLE)r, r->ctx, 8 /* DEVICEINSTANCESTARTED */, data.data(), (DWORD)data.size()); }
+            } else { tt::AppCall app; r->cb((HANDLE)r, r->ctx, 9 /* DEVICEINSTANCEREMOVED */, data.data(), (DWORD)data.size()); }
         } else if (r->type == 1 && !arrival && ((n.kind == K_HID && n.dev == r->dev) || (n.kind == K_XUSB && r->xjoy >= 0 && n.dev == r->xjoy))) {
             data.assign(32, 0);
             *(DWORD *)data.data() = 1;
-            r->cb((HANDLE)r, r->ctx, 6 /* DEVICEREMOVECOMPLETE */, data.data(), (DWORD)data.size());
+            { tt::AppCall app; r->cb((HANDLE)r, r->ctx, 6 /* DEVICEREMOVECOMPLETE */, data.data(), (DWORD)data.size()); }
         }
         pthread_mutex_lock(&notif_lock);
         r->busy--;
         pthread_cond_broadcast(&notif_cond);
+        busy_unwind.end();
         pthread_mutex_unlock(&notif_lock);
     }
-    tt::ScopedLock l(notif_lock);
-    for (Notif *r : list) {
-        r->refs--;
-        if (r->dead && !r->refs && !r->busy) {
-            auto it = std::find(notifs.begin(), notifs.end(), r);
-            if (it != notifs.end()) notifs.erase(it);
-            tt::kill_magic(r->magic);
-            delete r;
+    {
+        tt::ScopedLock l(notif_lock);
+        for (Notif *r : *list) {
+            r->refs--;
+            if (r->dead && !r->refs && !r->busy) {
+                auto it = std::find(notifs.begin(), notifs.end(), r);
+                if (it != notifs.end()) notifs.erase(it);
+                tt::kill_magic(r->magic);
+                delete r;
+            }
         }
+        refs_unwind.end();
     }
+    delete list;
 }
 
 /* rescan and report what changed since the last report (other threads rescan too, so the
@@ -7960,6 +7998,7 @@ Notif *add_notif(Notif *n)
 }
 bool remove_notif(Notif *n)
 {
+    tt_undo_left();
     tt::ScopedLock l(notif_lock);
     auto it = std::find(notifs.begin(), notifs.end(), n);
     if (it == notifs.end() || n->magic != NOTIFY_MAGIC || n->dead) return false;
@@ -7968,13 +8007,14 @@ bool remove_notif(Notif *n)
     n->refs++;
     /* wait for running callbacks, unless this is one of them */
     if ((DWORD)syscall(SYS_gettid) != __atomic_load_n(&watcher_tid, __ATOMIC_ACQUIRE))
-        while (n->busy) pthread_cond_wait(&notif_cond, &notif_lock);
+        while (n->busy && !tt_process_only_exiter()) pthread_cond_wait(&notif_cond, &notif_lock);
     n->refs--;
     if (!n->busy && !n->refs) { tt::kill_magic(n->magic); delete n; }
     return true;
 }
 bool remove_notif_by_id(uintptr_t handle_id)
 {
+    tt_undo_left();
     tt::ScopedLock l(notif_lock);
     auto it = std::find_if(notifs.begin(), notifs.end(), [handle_id](const Notif *r) { return r->handle_id == handle_id; });
     if (it == notifs.end()) return false;
@@ -7984,7 +8024,7 @@ bool remove_notif_by_id(uintptr_t handle_id)
     notifs.erase(it);
     n->refs++;
     if ((DWORD)syscall(SYS_gettid) != __atomic_load_n(&watcher_tid, __ATOMIC_ACQUIRE))
-        while (n->busy) pthread_cond_wait(&notif_cond, &notif_lock);
+        while (n->busy && !tt_process_only_exiter()) pthread_cond_wait(&notif_cond, &notif_lock);
     n->refs--;
     if (!n->busy && !n->refs) { tt::kill_magic(n->magic); delete n; }
     return true;

@@ -15,6 +15,7 @@
 #include "util/guest_probe.h"
 #include "util/take_msg.h"
 #include "util/try_alloc.h"
+#include "util/unwind_undo.h"
 #include <limits.h>
 #include <memory>
 #include <string>
@@ -29,6 +30,7 @@
 using tt::IUnknown;
 
 bool tt_post_native(HWND h, UINT msg, WPARAM wp, LPARAM lp);   /* user32.cpp: safe on native threads */
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 
 /* msxml.cpp: a DOMDocument (IDispatch) of msxml version 3, 4 or 6 loaded from response bytes; S_FALSE when they do not parse */
 HRESULT tt_msxml_doc_from_bytes(const std::string &bytes, int version, IDispatch **out);
@@ -233,7 +235,8 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t done_cv = PTHREAD_COND_INITIALIZER;
     pthread_cond_t sink_cv = PTHREAD_COND_INITIALIZER;
-    std::vector<std::pair<IDispatch *, pthread_t>> sink_pinners;
+    struct SinkPinRec { HttpRequest *req; IDispatch *disp; pthread_t tid; };
+    std::vector<SinkPinRec *> sink_pinners;
     LONG state = UNINITIALIZED;        /* what the caller sees; async changes arrive through `pending` */
     bool async_mode = false;
     unsigned gen = 0;                  /* bumped by open() and abort(): a worker of an older request changes nothing */
@@ -542,32 +545,53 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         tt::AppCall app;
         d->Invoke(0, GUID_NULL_, 0x0800 /* LOCALE_SYSTEM_DEFAULT */, 1 /* DISPATCH_METHOD */, &p, NULL, NULL, NULL);
     }
-    void unpin_sink(IDispatch *d, pthread_t self)
+    void unpin_sink_rec_locked(SinkPinRec *rec)
     {
-        tt::ScopedLock l(mu);
         for (size_t i = 0; i < sink_pinners.size(); i++) {
-            if (sink_pinners[i].first == d && pthread_equal(sink_pinners[i].second, self)) {
+            if (sink_pinners[i] == rec) {
                 sink_pinners.erase(sink_pinners.begin() + (long)i);
                 break;
             }
         }
         pthread_cond_broadcast(&sink_cv);
     }
+    static void sink_pin_undo(void *p)
+    {
+        if (!p) return;
+        auto *rec = static_cast<SinkPinRec *>(p);
+        { tt::ScopedLock l(rec->req->mu); rec->req->unpin_sink_rec_locked(rec); }
+        delete rec;
+    }
     /* a new readyState; the sink is AddRef'd and called without the lock (it may call back into us) */
     void set_state(LONG s)
     {
         SelfPin pin(this);
         IDispatch *d = NULL;
+        SinkPinRec *rec = NULL;
         pthread_t self = pthread_self();
+        tt::UnwindUndo pin_unwind(nullptr, sink_pin_undo, true);
         {
             tt::ScopedLock l(mu);
             state = s;
             d = sink;
-            if (d) sink_pinners.push_back({ d, self });
+            if (d) {
+                rec = new (std::nothrow) SinkPinRec{ this, d, self };
+                if (rec) {
+                    sink_pinners.push_back(rec);
+                    pin_unwind.held(rec);
+                } else {
+                    d = NULL;
+                }
+            }
         }
         if (!d) return;
         { tt::AppCall app; d->AddRef(); }
-        unpin_sink(d, self);
+        {
+            tt::ScopedLock l(mu);
+            unpin_sink_rec_locked(rec);
+            pin_unwind.end();
+        }
+        delete rec;
         fire(d);
         { tt::AppCall app; d->Release(); }
     }
@@ -970,23 +994,46 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         SelfPin pin(this);
         for (;;) {
             IDispatch *d = NULL;
+            SinkPinRec *rec = NULL;
             pthread_t self = pthread_self();
+            tt::UnwindUndo deliv_unwind(nullptr, [](void *p) {
+                if (!p) return;
+                auto *x = static_cast<HttpRequest *>(p);
+                tt::ScopedLock l(x->mu);
+                x->delivering--;
+            }, true);
+            tt::UnwindUndo pin_unwind(nullptr, sink_pin_undo, true);
             {
                 tt::ScopedLock l(mu);
                 if (pending.empty()) return;
                 state = pending.front(); pending.pop_front();
                 d = sink;
-                if (d) sink_pinners.push_back({ d, self });
+                if (d) {
+                    rec = new (std::nothrow) SinkPinRec{ this, d, self };
+                    if (rec) {
+                        sink_pinners.push_back(rec);
+                        pin_unwind.held(rec);
+                    } else {
+                        d = NULL;
+                    }
+                }
                 delivering++;
+                deliv_unwind.held(this);
             }
             if (d) {
                 { tt::AppCall app; d->AddRef(); }
-                unpin_sink(d, self);
+                {
+                    tt::ScopedLock l(mu);
+                    unpin_sink_rec_locked(rec);
+                    pin_unwind.end();
+                }
+                delete rec;
                 fire(d);
                 { tt::AppCall app; d->Release(); }
             }
             tt::ScopedLock l(mu);
             delivering--;
+            deliv_unwind.end();
         }
     }
     /* a poller without a message loop: deliver what is pending now (on the sending thread, not from
@@ -1178,15 +1225,17 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         }
         IDispatch *old = NULL;
         pthread_t self = pthread_self();
+        tt_undo_left();
         {
             tt::ScopedLock l(mu);
             old = sink;
             sink = d;
             if (old) {
                 for (;;) {
+                    if (tt_process_only_exiter()) break;
                     bool busy = false;
-                    for (const auto &p : sink_pinners) {
-                        if (p.first == old && !pthread_equal(p.second, self)) { busy = true; break; }
+                    for (const SinkPinRec *p : sink_pinners) {
+                        if (p->disp == old && !pthread_equal(p->tid, self)) { busy = true; break; }
                     }
                     if (!busy) break;
                     pthread_cond_wait(&sink_cv, &mu);
@@ -1228,7 +1277,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         bool unbounded = (secs < 0) ||
             ((int64_t)secs > (int64_t)std::numeric_limits<time_t>::max() - (int64_t)until.tv_sec);
         if (!unbounded) until.tv_sec += (time_t)secs;
-        while (!xfer_done) {
+        while (!xfer_done && !tt_process_only_exiter()) {
             if (unbounded) pthread_cond_wait(&done_cv, &mu);
             else if (pthread_cond_clockwait(&done_cv, &mu, CLOCK_MONOTONIC, &until) == ETIMEDOUT) break;
         }

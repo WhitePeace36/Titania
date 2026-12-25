@@ -26,6 +26,8 @@
 #include "util/oleaut_decl.h"
 #include "util/rwlock.h"
 #include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <algorithm>
 #include <cmath>
 #include <fcntl.h>
@@ -2533,7 +2535,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
         LOCK;
         Document *nd = new (std::nothrow) Document();
-        if (!nd) return E_OUTOFMEMORY;
+        if (!nd || !nd->xdoc) { if (nd) nd->Release(); return E_OUTOFMEMORY; }
         nd->set_version(ver, free_threaded);
         nd->preserve_ws = preserve_ws;
         nd->validate_on_parse = validate_on_parse;
@@ -2568,7 +2570,9 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         pthread_mutex_init(&mu, &ma);
         pthread_mutexattr_destroy(&ma);
         xdoc = xmlNewDoc((const xmlChar *)"1.0");
-        node = (xmlNodePtr)xdoc; xdoc->_private = this; doc_self_ = this;
+        node = (xmlNodePtr)xdoc;
+        if (xdoc) xdoc->_private = this;
+        doc_self_ = this;
         wrapper_add(this, nullptr, this);
         wrapper_add(&doc_unk, nullptr, this);
     }
@@ -2605,7 +2609,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
             if (ours) xmlFreeNode(n);
         }
         for (xmlDocPtr d : retired) xmlFreeDoc(d);
-        xmlFreeDoc(xdoc);
+        if (xdoc) xmlFreeDoc(xdoc);
         for (xmlNsPtr ns : detached_ns) xmlFreeNs(ns);
         detached_ns.clear();
         *drop_schemas = schemas; schemas = NULL;
@@ -8523,7 +8527,7 @@ HRESULT WINAPI Document::getElementsByTagName(BSTR name, IXMLDOMNodeList **out)
 template <int V, bool FT, bool LeadWs = false> HRESULT create_document(const GUID &iid, void **out)
 {
     Document *d = new (std::nothrow) Document();   /* the constructor registers the wrapper under wrappers_lock */
-    if (!d) return E_OUTOFMEMORY;
+    if (!d || !d->xdoc) { if (d) d->Release(); return E_OUTOFMEMORY; }
     d->set_version(V, FT, LeadWs);
     IXMLDOMDocument *to = wrap_doc(d);
     d->Release();
@@ -8668,7 +8672,8 @@ struct XslProcessor final : IXSLProcessor {
     /* dedicated leaf mutex for guest-facing input/output COM pointers (never nested with msx_lock) */
     pthread_mutex_t io_lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t io_cv = PTHREAD_COND_INITIALIZER;
-    std::vector<std::pair<IUnknown *, pthread_t>> io_pinners;
+    struct IoPinRec { XslProcessor *proc; IUnknown *obj; pthread_t tid; };
+    std::vector<IoPinRec *> io_pinners;
     IXMLDOMNode *input = NULL;
     IUnknown *output = NULL;          /* stream, IResponse, or DOM document given to put_output */
     IUnknown *output_extra = NULL;    /* secondary stream ref (Windows MSXML holds 2 refs on stream output) */
@@ -8679,24 +8684,61 @@ struct XslProcessor final : IXSLProcessor {
     LONG state = 0;                   /* READYSTATE_UNINITIALIZED until a transform completes */
     XslProcessor(XslTemplate *t) : tpl(t) { t->AddRef(); }
     ~XslProcessor() { pthread_cond_destroy(&io_cv); pthread_mutex_destroy(&io_lock); }
-    void unpin_io(IUnknown *u, pthread_t self)
+    void unpin_io_rec_locked(IoPinRec *rec)
     {
-        tt::ScopedLock l(io_lock);
         for (size_t i = 0; i < io_pinners.size(); i++) {
-            if (io_pinners[i].first == u && pthread_equal(io_pinners[i].second, self)) {
+            if (io_pinners[i] == rec) {
                 io_pinners.erase(io_pinners.begin() + (long)i);
                 break;
             }
         }
         pthread_cond_broadcast(&io_cv);
     }
+    static void io_pin_undo(void *p)
+    {
+        if (!p) return;
+        auto *rec = static_cast<IoPinRec *>(p);
+        { tt::ScopedLock l(rec->proc->io_lock); rec->proc->unpin_io_rec_locked(rec); }
+        delete rec;
+    }
+    HRESULT pin_and_addref_io(bool want_output, IUnknown **out_obj, bool *out_is_resp = nullptr)
+    {
+        *out_obj = NULL;
+        struct SelfPin { XslProcessor *p; explicit SelfPin(XslProcessor *x) : p(x) { p->AddRef(); } ~SelfPin() { p->Release(); } } spin(this);
+        IoPinRec *rec = nullptr;
+        IUnknown *obj = nullptr;
+        pthread_t self = pthread_self();
+        tt::UnwindUndo pin_unwind(nullptr, io_pin_undo, true);
+        {
+            tt::ScopedLock l(io_lock);
+            obj = want_output ? output : (IUnknown *)input;
+            if (out_is_resp) *out_is_resp = output_is_response;
+            if (obj) {
+                rec = new (std::nothrow) IoPinRec{ this, obj, self };
+                if (!rec) return E_OUTOFMEMORY;
+                io_pinners.push_back(rec);
+                pin_unwind.held(rec);
+            }
+        }
+        if (!obj) return S_OK;
+        { tt::AppCall app; obj->AddRef(); }
+        {
+            tt::ScopedLock l(io_lock);
+            unpin_io_rec_locked(rec);
+            pin_unwind.end();
+        }
+        delete rec;
+        *out_obj = obj;
+        return S_OK;
+    }
     void wait_io_unpinned_locked(IUnknown *old, pthread_t self)
     {
         if (!old) return;
         for (;;) {
+            if (tt_process_only_exiter()) break;
             bool busy = false;
-            for (const auto &p : io_pinners) {
-                if (p.first == old && !pthread_equal(p.second, self)) { busy = true; break; }
+            for (const IoPinRec *p : io_pinners) {
+                if (p->obj == old && !pthread_equal(p->tid, self)) { busy = true; break; }
             }
             if (!busy) break;
             pthread_cond_wait(&io_cv, &io_lock);
@@ -8752,7 +8794,7 @@ struct XslProcessor final : IXSLProcessor {
         else {   /* anything else is a source for a new document's load() (a path, bytes, a stream) */
             Document *d;
             { LOCK; d = new (std::nothrow) Document(); }
-            if (!d) { hr = E_OUTOFMEMORY; }
+            if (!d || !d->xdoc) { if (d) d->Release(); hr = E_OUTOFMEMORY; }
             else {
                 VARIANT_BOOL ok = VARIANT_FALSE;
                 hr = d->load(s, &ok);
@@ -8765,6 +8807,7 @@ struct XslProcessor final : IXSLProcessor {
         if (hr < 0) return hr;
         IXMLDOMNode *old = NULL;
         pthread_t self = pthread_self();
+        tt_undo_left();
         {
             tt::ScopedLock l(io_lock);
             old = input;
@@ -8778,17 +8821,11 @@ struct XslProcessor final : IXSLProcessor {
     {
         if (!v) return E_INVALIDARG;
         tt_VariantInit(v);
-        IXMLDOMNode *in = NULL;
-        pthread_t self = pthread_self();
-        {
-            tt::ScopedLock l(io_lock);
-            in = input;
-            if (in) io_pinners.push_back({ in, self });
-        }
+        IUnknown *in = NULL;
+        HRESULT hr = pin_and_addref_io(false, &in);
+        if (hr < 0) return hr;
         if (in) {
-            { tt::AppCall app; in->AddRef(); }
-            unpin_io(in, self);
-            v->vt = VT_DISPATCH; v->pdispVal = in;
+            v->vt = VT_DISPATCH; v->pdispVal = (IXMLDOMNode *)in;
         }
         return S_OK;
     }
@@ -8862,6 +8899,7 @@ struct XslProcessor final : IXSLProcessor {
         IUnknown *old = NULL;
         IUnknown *old_extra = NULL;
         pthread_t self = pthread_self();
+        tt_undo_left();
         {
             tt::ScopedLock l(io_lock);
             old = output;
@@ -8880,15 +8918,9 @@ struct XslProcessor final : IXSLProcessor {
         if (!v || !tt_mem_writable(v, sizeof(VARIANT))) return E_INVALIDARG;
         tt_VariantInit(v);
         IUnknown *out = NULL;
-        pthread_t self = pthread_self();
-        {
-            tt::ScopedLock l(io_lock);
-            out = output;
-            if (out) io_pinners.push_back({ out, self });
-        }
+        HRESULT hr = pin_and_addref_io(true, &out);
+        if (hr < 0) return hr;
         if (out) {
-            { tt::AppCall app; out->AddRef(); }
-            unpin_io(out, self);
             v->vt = VT_UNKNOWN; v->punkVal = out;
             return S_OK;
         }
@@ -8904,27 +8936,17 @@ struct XslProcessor final : IXSLProcessor {
     {
         if (!ok || !tt_mem_writable(ok, sizeof(VARIANT_BOOL))) return E_INVALIDARG;
         *ok = VARIANT_FALSE;
-        IXMLDOMNode *in_ref = NULL;
-        IUnknown *out_ref = NULL;
-        pthread_t self = pthread_self();
-        {
-            tt::ScopedLock l(io_lock);
-            in_ref = input;
-            if (in_ref) io_pinners.push_back({ in_ref, self });
-        }
+        IUnknown *in_raw = NULL;
+        HRESULT phr = pin_and_addref_io(false, &in_raw);
+        if (phr < 0) return phr;
+        IXMLDOMNode *in_ref = (IXMLDOMNode *)in_raw;
         if (!in_ref) return E_FAIL;
-        { tt::AppCall app; in_ref->AddRef(); }
-        unpin_io(in_ref, self);
         /* snapshot/pin output only after in_ref->AddRef() completes so a same-thread
          * reentrant put_output() inside in_ref->AddRef() cannot destroy out_ref first */
+        IUnknown *out_ref = NULL;
         bool out_is_resp = false;
-        {
-            tt::ScopedLock l(io_lock);
-            out_ref = output;
-            out_is_resp = output_is_response;
-            if (out_ref) io_pinners.push_back({ out_ref, self });
-        }
-        if (out_ref) { { tt::AppCall app; out_ref->AddRef(); } unpin_io(out_ref, self); }
+        phr = pin_and_addref_io(true, &out_ref, &out_is_resp);
+        if (phr < 0) { { tt::AppCall app; in_ref->Release(); } return phr; }
         struct Rel {
             IXMLDOMNode *in_r; IUnknown *out_r; ISequentialStream_ *st;
             ~Rel() {
@@ -9167,7 +9189,7 @@ struct SchemaCache final : IXMLDOMSchemaCollection2 {
             xmlDocPtr copy = xmlCopyDoc(e->doc, 1);
             if (!copy) return E_OUTOFMEMORY;
             Document *nd = new (std::nothrow) Document();
-            if (!nd) { xmlFreeDoc(copy); return E_OUTOFMEMORY; }
+            if (!nd || !nd->xdoc) { if (nd) nd->Release(); xmlFreeDoc(copy); return E_OUTOFMEMORY; }
             nd->set_version(ver, false);
             nd->replace(copy);
             xmlNodePtr root = xmlDocGetRootElement(copy);
@@ -9800,7 +9822,7 @@ HRESULT tt_msxml_doc_from_bytes(const std::string &bytes, int version, IDispatch
 {
     msx::PolicyScope policy_(&msx::no_loads);
     msx::Document *d = new (std::nothrow) msx::Document();
-    if (!d) { *out = NULL; return E_OUTOFMEMORY; }
+    if (!d || !d->xdoc) { if (d) d->Release(); *out = NULL; return E_OUTOFMEMORY; }
     d->set_version(version, false);
     d->resolve = false; d->validate_on_parse = false;
     VARIANT_BOOL ok;
