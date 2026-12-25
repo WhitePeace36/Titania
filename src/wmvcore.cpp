@@ -785,13 +785,20 @@ class StreamBytes final : public tt::Com<StreamBytes, IMFByteStream_> {
     QWORD pos_ = 0;
 public:
     std::vector<BYTE> head;
-    explicit StreamBytes(IStream_ *s) : s_(s) { tt::AppCall app; s->AddRef(); }
-    ~StreamBytes() { tt::com_release_safe(s_); }
+    explicit StreamBytes(IStream_ *s) : s_(s) {}
+    void detach()
+    {
+        IStream_ *s = s_;
+        s_ = nullptr;
+        if (s) tt::com_release_safe(s);
+    }
+    ~StreamBytes() { detach(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, {}); }
     HRESULT WINAPI GetCapabilities(DWORD *caps) override { if (!caps || !tt_mem_writable(caps, sizeof(*caps))) return E_POINTER; *caps = 1 | 2 | 4; return S_OK; }
     HRESULT WINAPI GetLength(QWORD *len) override
     {
         if (!len || !tt_mem_writable(len, sizeof(*len))) return E_POINTER;
+        if (!s_) return E_UNEXPECTED_;
         STATSTG_ st{};
         HRESULT shr;
         { tt::AppCall app; shr = s_->Stat(&st, 1 /* STATFLAG_NONAME */); }
@@ -806,10 +813,11 @@ public:
         *len = end;
         return S_OK;
     }
-    HRESULT WINAPI SetLength(QWORD len) override { tt::AppCall app; return s_->SetSize(len); }
+    HRESULT WINAPI SetLength(QWORD len) override { if (!s_) return E_UNEXPECTED_; tt::AppCall app; return s_->SetSize(len); }
     HRESULT WINAPI GetCurrentPosition(QWORD *pos) override
     {
         if (!pos || !tt_mem_writable(pos, sizeof(*pos))) return E_POINTER;
+        if (!s_) return E_UNEXPECTED_;
         uint64_t p = 0;
         HRESULT hr;
         { tt::AppCall app; hr = s_->Seek(0, 1, &p); }
@@ -818,6 +826,7 @@ public:
     }
     HRESULT WINAPI SetCurrentPosition(QWORD pos) override
     {
+        if (!s_) return E_UNEXPECTED_;
         HRESULT hr;
         { tt::AppCall app; hr = s_->Seek((int64_t)pos, 0, nullptr); }
         if (hr >= 0) pos_ = pos;
@@ -835,6 +844,7 @@ public:
     {
         if (got && !tt_mem_writable(got, sizeof(*got))) return E_POINTER;
         if (n && (!buf || !tt_mem_writable(buf, n))) return E_POINTER;
+        if (!s_) return E_UNEXPECTED_;
         ULONG g = 0;
         HRESULT hr;
         { tt::AppCall app; hr = s_->Read(buf, n, &g); }
@@ -890,6 +900,7 @@ public:
     {
         if (written && !tt_mem_writable(written, sizeof(*written))) return E_POINTER;
         if (n && (!buf || !tt_mem_readable(buf, n))) return E_POINTER;
+        if (!s_) return E_UNEXPECTED_;
         ULONG w = 0;
         HRESULT hr;
         { tt::AppCall app; hr = s_->Write(buf, n, &w); }
@@ -922,6 +933,7 @@ public:
     HRESULT WINAPI Seek(int origin, LONGLONG off, DWORD, QWORD *pos) override
     {
         if (pos && !tt_mem_writable(pos, sizeof(*pos))) return E_POINTER;
+        if (!s_) return E_UNEXPECTED_;
         uint64_t p = 0;
         HRESULT hr;
         { tt::AppCall app; hr = s_->Seek(off, origin ? 1 : 0, &p); }
@@ -996,11 +1008,21 @@ public:
                 if (r > 0) tt_asf_parse_header_rates(buf.data(), (size_t)r, &asf_rates);
             }
         }
-        StreamBytes *sb = stm ? new StreamBytes(stm) : nullptr;
+        tt::CallRefs open_refs;
+        StreamBytes *sb = nullptr;
+        if (stm) {
+            { tt::AppCall app; stm->AddRef(); }
+            open_refs.hold(stm, [](void *p) { tt::com_release_safe(static_cast<IStream_ *>(p)); });
+            sb = new (std::nothrow) StreamBytes(stm);
+            if (!sb) return E_OUTOFMEMORY;
+            open_refs.give(stm);
+            open_refs.hold(sb, [](void *p) { auto *b = static_cast<StreamBytes *>(p); b->detach(); b->Release(); });
+        }
         HRESULT hr = tt_mf_create_reader(path, sb, &mf);
         if (sb) {
             if (hr >= 0 && !asf_rates.valid && !sb->head.empty())
                 tt_asf_parse_header_rates(sb->head.data(), sb->head.size(), &asf_rates);
+            open_refs.give(sb);
             sb->Release();
         }
         if (hr < 0) { mf = nullptr; return hr == (HRESULT)0x80070002 ? hr : NS_E_UNRECOGNIZED_STREAM_TYPE; }
@@ -3663,10 +3685,13 @@ struct AsyncState {
     ~AsyncState()
     {
         stop_out_workers();
-        if (cba) { IWMReaderCallbackAdvanced_ *c2 = cba; cba = nullptr; tt::com_release_safe(c2); }
-        if (cb) { IWMReaderCallback_ *c1 = cb; cb = nullptr; tt::com_release_safe(c1); }
         io_worker.stop();
         drop_pending();
+        {
+            tt::CallRefs cbrels;
+            if (cb) { cbrels.hold(cb, [](void *p) { tt::com_release_safe(static_cast<IWMReaderCallback_ *>(p)); }); cb = nullptr; }
+            if (cba) { cbrels.hold(cba, [](void *p) { tt::com_release_safe(static_cast<IWMReaderCallbackAdvanced_ *>(p)); }); cba = nullptr; }
+        }
         pthread_cond_destroy(&cond);
         pthread_mutex_destroy(&lock);
     }
@@ -3696,6 +3721,7 @@ struct AsyncState {
     static HRESULT alloc(void *p, const OutFmt &f, const RawSample &, DWORD size, INSSBuffer_ **out)
     {
         AsyncState *st = (AsyncState *)p;
+        if (!st->cba) return E_UNEXPECTED_;
         tt::AppCall app;
         if (f.compressed) return st->cba->AllocateForStream(f.number, size, out, nullptr);
         return st->cba->AllocateForOutput(f.out_num, size, out, nullptr);
@@ -3860,22 +3886,26 @@ struct AsyncState {
             if (running && eof && user_clock && send_ontime()) continue;
             pthread_cond_wait(&cond, &lock);
         }
-        /* closed: stop helper threads and release callbacks before Close returns */
-        IWMReaderCallback_ *c1 = cb;
-        IWMReaderCallbackAdvanced_ *c2 = cba;
-        cba = nullptr; cb = nullptr;
+        /* closed: stop helper threads and close core before releasing callbacks */
         pthread_mutex_unlock(&lock);
+        stop_out_workers();
+        auto do_close = [&]() { tt::UnwindLock c(core.lock); if (core.is_open()) core.close(); };
+        if (!io_worker.call(do_close)) do_close();
+        io_worker.stop();
+        IWMReaderCallback_ *c1 = nullptr;
+        IWMReaderCallbackAdvanced_ *c2 = nullptr;
+        {
+            tt::ScopedLock l(lock);
+            c1 = cb; c2 = cba;
+            cba = nullptr; cb = nullptr;
+        }
         {
             tt::CallRefs cbrels;
             if (c1) cbrels.hold(c1, [](void *p) { tt::com_release_safe(static_cast<IWMReaderCallback_ *>(p)); });
             if (c2) cbrels.hold(c2, [](void *p) { tt::com_release_safe(static_cast<IWMReaderCallbackAdvanced_ *>(p)); });
-            stop_out_workers();
             if (c2) cbrels.undo(c2);
             if (c1) cbrels.undo(c1);
         }
-        auto do_close = [&]() { tt::UnwindLock c(core.lock); core.close(); };
-        if (!io_worker.call(do_close)) do_close();
-        io_worker.stop();
         pthread_mutex_lock(&lock);
         guest_guard.end();
         host_guard.end();
@@ -3910,6 +3940,14 @@ struct AsyncState {
     {
         AsyncState *s = (AsyncState *)p;
         if (!s) return;
+        tl_state = nullptr;
+        s->stop_out_workers();
+        {
+            auto do_close = [&]() { tt::UnwindLock c(s->core.lock); if (s->core.is_open()) s->core.close(); };
+            if (!s->io_worker.call(do_close)) do_close();
+        }
+        s->io_worker.stop();
+        s->drop_pending();
         IWMReaderCallback_ *c1 = nullptr;
         IWMReaderCallbackAdvanced_ *c2 = nullptr;
         {
@@ -3917,14 +3955,9 @@ struct AsyncState {
             c1 = s->cb; c2 = s->cba;
             s->cb = nullptr; s->cba = nullptr;
         }
-        s->drop_pending();
-        s->stop_out_workers();
-        if (c2) tt::com_release_safe(c2);
-        if (c1) tt::com_release_safe(c1);
-        auto do_close = [&]() { tt::UnwindLock c(s->core.lock); s->core.close(); };
-        if (!s->io_worker.call(do_close)) do_close();
-        s->io_worker.stop();
-        tl_state = nullptr;
+        tt::CallRefs cbrels;
+        if (c1) cbrels.hold(c1, [](void *x) { tt::com_release_safe(static_cast<IWMReaderCallback_ *>(x)); });
+        if (c2) cbrels.hold(c2, [](void *x) { tt::com_release_safe(static_cast<IWMReaderCallbackAdvanced_ *>(x)); });
     }
     static void thread_main(void *p)
     {
@@ -4234,7 +4267,8 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
     {
         AsyncState *s = (AsyncState *)p;
         if (!s) return;
-        auto do_close = [&]() { tt::UnwindLock c(s->core.lock); s->core.close(); };
+        s->stop_out_workers();
+        auto do_close = [&]() { tt::UnwindLock c(s->core.lock); if (s->core.is_open()) s->core.close(); };
         if (!s->io_worker.call(do_close)) do_close();
         s->io_worker.stop();
     }
@@ -4252,8 +4286,6 @@ public:
         tt::UnwindUndo host_guard((void *)nullptr, open_end_host, /*at_end=*/true);
         tt::UnwindUndo guest_guard((void *)nullptr, open_unwind_guest, /*at_end=*/false);
         tt::CallRefs refs;
-        IWMReaderCallback_ *stale_cb = nullptr;
-        IWMReaderCallbackAdvanced_ *stale_cba = nullptr;
         {
             /* after a Close from a callback the thread is still ending: wait for it (not on that thread) */
             tt::ScopedLock l(st_->lock);
@@ -4262,6 +4294,20 @@ public:
             if (st_->opening || st_->thread) return E_UNEXPECTED_;
             st_->opening = true;
             host_guard.held(st_);
+        }
+        guest_guard.held(st_);
+        /* stop any leftover workers and close core BEFORE extracting/releasing stale callbacks */
+        st_->stop_out_workers();
+        {
+            auto do_close = [&]() { tt::UnwindLock c(st_->core.lock); if (st_->core.is_open()) st_->core.close(); };
+            if (!st_->io_worker.call(do_close)) do_close();
+        }
+        st_->io_worker.stop();
+        st_->drop_pending();
+        IWMReaderCallback_ *stale_cb = nullptr;
+        IWMReaderCallbackAdvanced_ *stale_cba = nullptr;
+        {
+            tt::ScopedLock l(st_->lock);
             stale_cb = st_->cb; st_->cb = nullptr;
             stale_cba = st_->cba; st_->cba = nullptr;
         }
@@ -4269,15 +4315,7 @@ public:
         if (stale_cba) refs.hold(stale_cba, [](void *p) { tt::com_release_safe(static_cast<IWMReaderCallbackAdvanced_ *>(p)); });
         if (stale_cba) refs.undo(stale_cba);
         if (stale_cb) refs.undo(stale_cb);
-        st_->drop_pending();
-        st_->stop_out_workers();
-        if (st_->core.is_open()) {
-            auto do_close = [&]() { tt::UnwindLock c(st_->core.lock); st_->core.close(); };
-            if (!st_->io_worker.call(do_close)) do_close();
-        }
-        st_->io_worker.stop();
 
-        guest_guard.held(st_);
         std::string saved_url = url ? tt::U8(url).c_str() : "";
         std::string saved_path;
         if (url) {
@@ -4295,6 +4333,10 @@ public:
             if (!st_->io_worker.call(do_open)) do_open();
         }
         if (hr < 0) {
+            {
+                auto do_close = [&]() { tt::UnwindLock c(st_->core.lock); if (st_->core.is_open()) st_->core.close(); };
+                if (!st_->io_worker.call(do_close)) do_close();
+            }
             guest_guard.end();
             st_->io_worker.stop();
             tt::ScopedLock l(st_->lock);

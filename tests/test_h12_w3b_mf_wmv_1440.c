@@ -786,8 +786,21 @@ typedef struct L_IWMReaderAdvanced2Vtbl {
 } L_IWMReaderAdvanced2Vtbl;
 struct L_IWMReaderAdvanced2 { const L_IWMReaderAdvanced2Vtbl *lpVtbl; };
 
+typedef struct L_IWMSyncReader L_IWMSyncReader;
+typedef struct L_IWMSyncReaderVtbl {
+    HRESULT (WINAPI *QueryInterface)(L_IWMSyncReader *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(L_IWMSyncReader *);
+    ULONG   (WINAPI *Release)(L_IWMSyncReader *);
+    HRESULT (WINAPI *Open)(L_IWMSyncReader *, const WCHAR *);
+    HRESULT (WINAPI *Close)(L_IWMSyncReader *);
+    void *sync_pad[18];
+    HRESULT (WINAPI *OpenStream)(L_IWMSyncReader *, IStream *);
+} L_IWMSyncReaderVtbl;
+struct L_IWMSyncReader { const L_IWMSyncReaderVtbl *lpVtbl; };
+
 typedef HRESULT (WINAPI *PFN_WMCreateWriter)(IUnknown *, L_IWMWriter **);
 typedef HRESULT (WINAPI *PFN_WMCreateReader)(IUnknown *, DWORD, L_IWMReader **);
+typedef HRESULT (WINAPI *PFN_WMCreateSyncReader)(IUnknown *, DWORD, L_IWMSyncReader **);
 
 /* =========================================================================
  * H12M-8: Writer::BeginWriting UnwindUndo on starting_, prof pin, and sc
@@ -972,6 +985,9 @@ typedef struct {
     ULONG size;
     ULONG pos;
     volatile LONG exit_in_read;
+    volatile LONG exit_on_read_n;
+    volatile LONG read_count;
+    volatile LONG throw_in_read;
 } MemWavStream;
 
 static HRESULT WINAPI mws_qi(IStream *T, REFIID r, void **o)
@@ -990,7 +1006,12 @@ static ULONG WINAPI mws_release(IStream *T) { return (ULONG)InterlockedDecrement
 static HRESULT WINAPI mws_read(IStream *T, void *pv, ULONG cb, ULONG *rd)
 {
     MemWavStream *s = (MemWavStream *)T;
+    LONG ncall = InterlockedIncrement(&s->read_count);
+    if (InterlockedCompareExchange(&s->throw_in_read, 0, 1) == 1)
+        RaiseException(TEST_SEH_CODE, 0, 0, NULL);
     if (InterlockedCompareExchange(&s->exit_in_read, 0, 1) == 1)
+        ExitThread(0);
+    if (s->exit_on_read_n > 0 && ncall == s->exit_on_read_n)
         ExitThread(0);
     ULONG avail = s->pos < s->size ? s->size - s->pos : 0;
     ULONG n = cb < avail ? cb : avail;
@@ -1064,6 +1085,8 @@ typedef struct {
     volatile LONG throw_in_addref;
     volatile LONG exit_in_opened;
     HANDLE opened_ev;
+    HANDLE block_ev;
+    volatile DWORD thread_tid;
 } FakeReaderCb;
 
 static FakeReaderCb *rcb_from_adv(L_IWMReaderCallbackAdvanced *a)
@@ -1104,9 +1127,11 @@ static HRESULT WINAPI rcb_on_status(L_IWMReaderCallback *T, int st, HRESULT hr, 
     FakeReaderCb *c = (FakeReaderCb *)T;
     (void)hr; (void)dt; (void)val; (void)ctx;
     if (st == WMT_OPENED_LOCAL) {
+        c->thread_tid = GetCurrentThreadId();
         if (c->opened_ev) SetEvent(c->opened_ev);
         if (InterlockedCompareExchange(&c->exit_in_opened, 0, 1) == 1)
             ExitThread(0);
+        if (c->block_ev) WaitForSingleObject(c->block_ev, 5000);
     }
     return S_OK;
 }
@@ -1155,8 +1180,8 @@ static void test_h12m2_wmv_async_reader_unwind(void)
             CHECK(r->lpVtbl->QueryInterface(r, &LOCAL_IID_IWMReaderAdvanced2, (void **)&adv2) == S_OK && adv2,
                   "H12M-2a QI IWMReaderAdvanced2");
             if (adv2) {
-                MemWavStream ms = { { &g_mws_vtbl }, 1, wav, sizeof(wav), 0, 1 };
-                FakeReaderCb cb = { { &g_rcb_vtbl }, { &g_radv_vtbl }, 1, 1, 0, 0, 0, CreateEventA(NULL, TRUE, FALSE, NULL) };
+                MemWavStream ms = { { &g_mws_vtbl }, 1, wav, sizeof(wav), 0, 1, 0, 0, 0 };
+                FakeReaderCb cb = { { &g_rcb_vtbl }, { &g_radv_vtbl }, 1, 1, 0, 0, 0, CreateEventA(NULL, TRUE, FALSE, NULL), NULL, 0 };
 
                 HANDLE cancel = NULL, wd = wd_start("H12M-2a RpcWorker ExitThread", &cancel);
                 HRESULT hr = adv2->lpVtbl->OpenStream(adv2, &ms.iface, &cb.iface, NULL);
@@ -1186,8 +1211,8 @@ static void test_h12m2_wmv_async_reader_unwind(void)
         L_IWMReaderAdvanced2 *adv2 = NULL;
         CHECK(pWMCreateReader(NULL, 0, &r) == S_OK && r, "H12M-2b WMCreateReader");
         if (r && r->lpVtbl->QueryInterface(r, &LOCAL_IID_IWMReaderAdvanced2, (void **)&adv2) == S_OK && adv2) {
-            MemWavStream ms = { { &g_mws_vtbl }, 1, wav, sizeof(wav), 0, 0 };
-            FakeReaderCb cb = { { &g_rcb_vtbl }, { &g_radv_vtbl }, 1, 1, 1, 0, 0, CreateEventA(NULL, TRUE, FALSE, NULL) };
+            MemWavStream ms = { { &g_mws_vtbl }, 1, wav, sizeof(wav), 0, 0, 0, 0, 0 };
+            FakeReaderCb cb = { { &g_rcb_vtbl }, { &g_radv_vtbl }, 1, 1, 1, 0, 0, CreateEventA(NULL, TRUE, FALSE, NULL), NULL, 0 };
 
             /* Throw in cb->QueryInterface */
             g_seh_tid = GetCurrentThreadId();
@@ -1235,8 +1260,8 @@ static void test_h12m2_wmv_async_reader_unwind(void)
         L_IWMReaderAdvanced2 *adv2 = NULL;
         CHECK(pWMCreateReader(NULL, 0, &r) == S_OK && r, "H12M-2c WMCreateReader");
         if (r && r->lpVtbl->QueryInterface(r, &LOCAL_IID_IWMReaderAdvanced2, (void **)&adv2) == S_OK && adv2) {
-            MemWavStream ms = { { &g_mws_vtbl }, 1, wav, sizeof(wav), 0, 0 };
-            FakeReaderCb cb = { { &g_rcb_vtbl }, { &g_radv_vtbl }, 1, 1, 0, 0, 1, CreateEventA(NULL, TRUE, FALSE, NULL) };
+            MemWavStream ms = { { &g_mws_vtbl }, 1, wav, sizeof(wav), 0, 0, 0, 0, 0 };
+            FakeReaderCb cb = { { &g_rcb_vtbl }, { &g_radv_vtbl }, 1, 1, 0, 0, 1, CreateEventA(NULL, TRUE, FALSE, NULL), NULL, 0 };
 
             HRESULT hr = adv2->lpVtbl->OpenStream(adv2, &ms.iface, &cb.iface, NULL);
             CHECK(hr == S_OK, "H12M-2c OpenStream hr=0x%08lx", (unsigned long)hr);
@@ -1267,6 +1292,113 @@ static void test_h12m2_wmv_async_reader_unwind(void)
             CHECK(cb.refs == 1 && cb.adv_refs == 1,
                   "H12M-2c callback refs after Release: refs=%ld adv_refs=%ld (want 1, 1)",
                   (long)cb.refs, (long)cb.adv_refs);
+            CHECK(ms.refs == 1, "H12M-2c stream refs=%ld (want 1)", (long)ms.refs);
+        }
+    }
+
+    /* 2d (R1 #3b): WmCore::open StreamBytes CallRefs — SEH unwind in guest IStream::Read must not leak IStream ref */
+    {
+        PFN_WMCreateSyncReader pWMCreateSyncReader =
+            (PFN_WMCreateSyncReader)(void *)GetProcAddress(wmv, "WMCreateSyncReader");
+        CHECK(pWMCreateSyncReader != NULL, "H12M-2d WMCreateSyncReader missing");
+        if (pWMCreateSyncReader) {
+            L_IWMSyncReader *sr = NULL;
+            CHECK(pWMCreateSyncReader(NULL, 0, &sr) == S_OK && sr, "H12M-2d WMCreateSyncReader");
+            if (sr) {
+                MemWavStream ms = { { &g_mws_vtbl }, 1, wav, sizeof(wav), 0, 0, 0, 0, 1 };
+                g_seh_tid = GetCurrentThreadId();
+                g_seh_caught = 0;
+                if (setjmp(g_seh_jmp) == 0) {
+                    sr->lpVtbl->OpenStream(sr, &ms.iface);
+                    CHECK(0, "H12M-2d SyncReader::OpenStream did not throw");
+                }
+                g_seh_tid = 0;
+                CHECK(g_seh_caught == 1, "H12M-2d expected 1 SEH catch, got %ld", (long)g_seh_caught);
+                CHECK(ms.refs == 1, "H12M-2d StreamBytes leaked guest IStream ref: ms.refs=%ld (want 1)",
+                      (long)ms.refs);
+                sr->lpVtbl->Release(sr);
+            }
+        }
+    }
+
+    /* 2e (R1 #2): Mid-open io_worker ExitThread on later Read -> failed OpenStream must close half-opened WmCore & release IStream */
+    {
+        L_IWMReader *r = NULL;
+        L_IWMReaderAdvanced2 *adv2 = NULL;
+        CHECK(pWMCreateReader(NULL, 0, &r) == S_OK && r, "H12M-2e WMCreateReader");
+        if (r && r->lpVtbl->QueryInterface(r, &LOCAL_IID_IWMReaderAdvanced2, (void **)&adv2) == S_OK && adv2) {
+            /* Large enough WAV so FFmpeg/scan performs multiple reads; exit on read #2 */
+            BYTE big_wav[44 + 4096];
+            make_pcm_wav(big_wav, sizeof(big_wav));
+            MemWavStream ms = { { &g_mws_vtbl }, 1, big_wav, sizeof(big_wav), 0, 0, 2, 0, 0 };
+            FakeReaderCb cb = { { &g_rcb_vtbl }, { &g_radv_vtbl }, 1, 1, 0, 0, 0, CreateEventA(NULL, TRUE, FALSE, NULL), NULL, 0 };
+
+            HANDLE cancel = NULL, wd = wd_start("H12M-2e mid-open io_worker ExitThread", &cancel);
+            HRESULT hr = adv2->lpVtbl->OpenStream(adv2, &ms.iface, &cb.iface, NULL);
+            wd_stop(wd, cancel);
+            if (FAILED(hr)) {
+                CHECK(ms.refs == 1, "H12M-2e failed OpenStream leaked IStream ref (core not closed): ms.refs=%ld",
+                      (long)ms.refs);
+            } else {
+                /* If FFmpeg buffered the whole clip in read #1, still close cleanly */
+                WaitForSingleObject(cb.opened_ev, 2000);
+                r->lpVtbl->Close(r);
+            }
+            /* Subsequent normal open must succeed cleanly */
+            ms.pos = 0; ms.exit_on_read_n = 0; ms.read_count = 0;
+            ResetEvent(cb.opened_ev);
+            hr = adv2->lpVtbl->OpenStream(adv2, &ms.iface, &cb.iface, NULL);
+            CHECK(hr == S_OK, "H12M-2e subsequent OpenStream hr=0x%08lx", (unsigned long)hr);
+            if (hr == S_OK) {
+                CHECK(WaitForSingleObject(cb.opened_ev, 2000) == WAIT_OBJECT_0, "H12M-2e WMT_OPENED");
+                CHECK(r->lpVtbl->Close(r) == S_OK, "H12M-2e Close");
+            }
+            CloseHandle(cb.opened_ev);
+            adv2->lpVtbl->Release(adv2);
+            r->lpVtbl->Release(r);
+            CHECK(ms.refs == 1 && cb.refs == 1 && cb.adv_refs == 1,
+                  "H12M-2e final refs ms=%ld cb=%ld adv=%ld (want 1,1,1)",
+                  (long)ms.refs, (long)cb.refs, (long)cb.adv_refs);
+        }
+    }
+
+    /* 2f (R1 #1): External TerminateThread on delivery thread -> workers stopped before cb/cba release on Release & re-Open */
+    {
+        L_IWMReader *r = NULL;
+        L_IWMReaderAdvanced2 *adv2 = NULL;
+        CHECK(pWMCreateReader(NULL, 0, &r) == S_OK && r, "H12M-2f WMCreateReader");
+        if (r && r->lpVtbl->QueryInterface(r, &LOCAL_IID_IWMReaderAdvanced2, (void **)&adv2) == S_OK && adv2) {
+            MemWavStream ms = { { &g_mws_vtbl }, 1, wav, sizeof(wav), 0, 0, 0, 0, 0 };
+            HANDLE blk = CreateEventA(NULL, TRUE, FALSE, NULL);
+            FakeReaderCb cb = { { &g_rcb_vtbl }, { &g_radv_vtbl }, 1, 1, 0, 0, 0, CreateEventA(NULL, TRUE, FALSE, NULL), blk, 0 };
+
+            HRESULT hr = adv2->lpVtbl->OpenStream(adv2, &ms.iface, &cb.iface, NULL);
+            CHECK(hr == S_OK, "H12M-2f OpenStream hr=0x%08lx", (unsigned long)hr);
+            if (hr == S_OK) {
+                CHECK(WaitForSingleObject(cb.opened_ev, 2000) == WAIT_OBJECT_0 && cb.thread_tid != 0,
+                      "H12M-2f WMT_OPENED tid=%lu", (unsigned long)cb.thread_tid);
+                HANDLE th = OpenThread(THREAD_TERMINATE | SYNCHRONIZE, FALSE, cb.thread_tid);
+                CHECK(th != NULL, "H12M-2f OpenThread failed");
+                if (th) {
+                    CHECK(TerminateThread(th, 0), "H12M-2f TerminateThread failed");
+                    WaitForSingleObject(th, 2000);
+                    CloseHandle(th);
+                }
+                /* Directly Release without Close -> ~AsyncReader -> ~AsyncState stops workers before releasing cb/cba */
+                HANDLE cancel = NULL, wd = wd_start("H12M-2f Release after TerminateThread", &cancel);
+                adv2->lpVtbl->Release(adv2);
+                r->lpVtbl->Release(r);
+                wd_stop(wd, cancel);
+                CHECK(cb.refs == 1 && cb.adv_refs == 1 && ms.refs == 1,
+                      "H12M-2f refs after Release: cb=%ld adv=%ld ms=%ld (want 1,1,1)",
+                      (long)cb.refs, (long)cb.adv_refs, (long)ms.refs);
+            } else {
+                adv2->lpVtbl->Release(adv2);
+                r->lpVtbl->Release(r);
+            }
+            SetEvent(blk);
+            CloseHandle(blk);
+            CloseHandle(cb.opened_ev);
         }
     }
 }
