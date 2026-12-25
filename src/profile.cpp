@@ -113,6 +113,7 @@ static bool ieq(const ws &a, const ws &b)
 }
 /* a longer text, or one without an end, is refused (ERROR_NOACCESS): never written cut */
 static constexpr size_t INI_TEXT_MAX = 1u << 24;
+static constexpr uint64_t INI_FILE_MAX = 64u << 20;
 static ws from_w(const WCHAR *s) { return s ? ws((const char16_t *)s) : ws(); }
 static bool safe_from_w(const WCHAR *s, ws &out)
 {
@@ -472,7 +473,7 @@ static std::shared_ptr<const ini_file> load_read(const ws &file)
     if (full.size() == 11 && ieq(full, u"C:\\windows\\")) return empty_ini_snap();
     std::string key = cache_key(full);
     struct stat st;
-    if (key.empty() || stat(key.c_str(), &st) || !S_ISREG(st.st_mode)) return empty_ini_snap();
+    if (key.empty() || stat(key.c_str(), &st) || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > INI_FILE_MAX) return empty_ini_snap();
     if (tt_share_check(st.st_dev, st.st_ino, 1 /* FILE_READ_DATA */, 7 /* FILE_SHARE_READ | WRITE | DELETE */)) return empty_ini_snap();
     std::shared_ptr<IniEntry> entry;
     std::shared_ptr<const ini_file> snap;
@@ -505,8 +506,12 @@ static std::shared_ptr<const ini_file> load_read(const ws &file)
     /* not while a writer is at it (half a file); but some other program's lock does not stop a read */
     bool locked;
     (void)tt_save_flock(fileno(fp), LOCK_SH, 200, &locked);
-    if (fstat(fileno(fp), &st2)) st2.st_size = 0;
-    std::string data(st2.st_size > 0 ? (size_t)st2.st_size : 0, '\0');
+    if (fstat(fileno(fp), &st2) || st2.st_size < 0 || (uint64_t)st2.st_size > INI_FILE_MAX) {
+        if (locked) tt_flock_unlock_ns(fileno(fp));
+        fclose(fp);
+        return empty_ini_snap();
+    }
+    std::string data((size_t)st2.st_size, '\0');
     size_t got = data.empty() ? 0 : fread(&data[0], 1, data.size(), fp);
     if (locked) tt_flock_unlock_ns(fileno(fp));
     fclose(fp);
@@ -528,10 +533,22 @@ static bool lock_and_read(ini_handle &fh, std::string &old)
     struct stat st;
     if (DWORD e = fh.lk.lock(fh.h)) { tt_set_last_error(e); return false; }
     if (fstat(fh.lk.fd(), &st)) { tt_set_last_error(tt_errno_to_win(errno)); return false; }
-    old.assign(st.st_size > 0 ? (size_t)st.st_size : 0, '\0');
-    DWORD n = 0;
-    if (!old.empty() && !k32<rf_t>("ReadFile")(fh.h, &old[0], (DWORD)old.size(), &n, nullptr)) return false;
-    old.resize(n);
+    if (st.st_size < 0 || (uint64_t)st.st_size > INI_FILE_MAX) {
+        tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+        return false;
+    }
+    size_t want = (size_t)st.st_size;
+    old.assign(want, '\0');
+    size_t got = 0;
+    auto rf = k32<rf_t>("ReadFile");
+    while (got < want) {
+        DWORD chunk = (DWORD)std::min<size_t>(want - got, 1u << 20);
+        DWORD n = 0;
+        if (!rf(fh.h, &old[got], chunk, &n, nullptr)) return false;
+        if (n == 0) break;
+        got += n;
+    }
+    old.resize(got);
     return true;
 }
 /* edit(text, utf8) on the text of a file that holds old, new content in out; false: nothing to write */

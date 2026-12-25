@@ -12873,3 +12873,8 @@ src/msxml_http.cpp                   ^test_h10_w1c_web_1440\b
 src/ws2_32_ext.cpp                   ^test_h10_w1c_web_1440\b
 src/urlmon.cpp                       ^test_h10_w1c_web_1440\b
 tests/test_h10_w1c_web_1440.c        ^test_h10_w1c_web_1440\b
+src/profile.cpp                      ^test_h10_w1d_storage_1440\b
+src/esent.cpp                        ^test_h10_w1d_storage_1440\b
+src/setupapi_inf.cpp                 ^test_h10_w1d_storage_1440\b
+src/ole32_storage.cpp                ^test_h10_w1d_storage_1440\b
+tests/test_h10_w1d_storage_1440.c    ^test_h10_w1d_storage_1440\b

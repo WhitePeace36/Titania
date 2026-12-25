@@ -1300,7 +1300,8 @@ public:
             std::vector<uint32_t> g(1, f.gens()[0]);
             if ((hr = f.reload(g)) < 0) { doc->broken = true; return hr; }
         }
-        auto *old = new KeepOld(f, ov, &doc->broken);
+        auto *old = new (std::nothrow) KeepOld(f, ov, &doc->broken);
+        if (!old) return cfb::STG_E_INSUFFICIENTMEMORY;
         {
             tt::CallEntry u(KeepOld::left);   /* (the program's ILockBytes may leave with an exception) */
             u.held(old);
@@ -1345,7 +1346,7 @@ public:
         if (!valid()) return cfb::STG_E_REVERTED;
         if (!can_read(mode)) return cfb::STG_E_ACCESSDENIED;
         *out = make_stat_enum(this);
-        return S_OK;
+        return *out ? S_OK : cfb::STG_E_INSUFFICIENTMEMORY;
     }
     HRESULT WINAPI DestroyElement(const WCHAR *name) override
     {
@@ -1554,7 +1555,7 @@ public:
         return *out ? S_OK : cfb::STG_E_INSUFFICIENTMEMORY;
     }
 };
-IEnumSTATSTG *make_stat_enum(Storage *s) { return new StatEnum(s); }
+IEnumSTATSTG *make_stat_enum(Storage *s) { return new (std::nothrow) StatEnum(s); }
 
 tt::ComPtr<Storage> as_ours(IStorage *s)
 {
@@ -1633,7 +1634,18 @@ IStorage *make_root(Doc *doc, DWORD mode)
     ElemRef r;
     r.tree = &doc->file; r.node = 0; r.gen = doc->file.gen(0);
     doc->simple = (mode & STGM_SIMPLE) != 0;
-    Storage *s = new (std::nothrow) Storage(doc, r, mode & ~(STGM_CREATE | STGM_CONVERT), true);
+    static const bool hooks_on = [] {
+        const char *h = getenv("TITANIA_TEST_HOOKS");
+        return h && h[0] == '1';
+    }();
+    bool test_oom = false;
+    if (__builtin_expect(hooks_on, 0)) {
+        K32(GetEnvironmentVariableA, DWORD (WINAPI *)(const char *, char *, DWORD));
+        char v[4] = {};
+        test_oom = GetEnvironmentVariableA_("TT_TEST_STG_MAKE_ROOT_OOM", v, sizeof(v)) == 1 && v[0] == '1';
+    }
+    Storage *s = __builtin_expect(test_oom, 0) ? nullptr
+        : new (std::nothrow) Storage(doc, r, mode & ~(STGM_CREATE | STGM_CONVERT), true);
     doc->unref();   /* the root holds it now */
     if (s) s->publish();
     return s;
@@ -1678,12 +1690,14 @@ HRESULT create_docfile(const WCHAR *name, DWORD mode, int version, IStorage **ou
     HANDLE h = open_file(name, true, file_share(mode), disp, &hr);
     if (!h) return hr;
     bool existed = last_error() == 183;
-    FileBacking *fb = new FileBacking(h);
+    FileBacking *fb = new (std::nothrow) FileBacking(h);
+    if (!fb) { K32(CloseHandle, BOOL (WINAPI *)(HANDLE)); CloseHandle_(h); return cfb::STG_E_INSUFFICIENTMEMORY; }
     if ((hr = fb->acquire_ole_locks(mode)) < 0) { delete fb; return hr; }
     if ((mode & STGM_CREATE) && existed) {
         if ((hr = fb->set_size(0)) < 0) { delete fb; return hr; }
     }
-    Doc *doc = new Doc();
+    Doc *doc = new (std::nothrow) Doc();
+    if (!doc) { delete fb; return cfb::STG_E_INSUFFICIENTMEMORY; }
     doc->bk.reset(fb);
     doc->path = full_path(name);
     doc->del_on_release = (mode & STGM_DELETEONRELEASE) != 0;
@@ -1706,7 +1720,9 @@ HRESULT create_docfile(const WCHAR *name, DWORD mode, int version, IStorage **ou
         if (hr >= 0) hr = doc->file.flush();
         if (hr < 0) { doc->bk.reset(); delete doc; return hr; }
     }
-    *out = make_root(doc, mode);
+    IStorage *s = make_root(doc, mode);
+    if (!s) return cfb::STG_E_INSUFFICIENTMEMORY;
+    *out = s;
     return converted ? cfb::STG_S_CONVERTED : S_OK;
 }
 
@@ -1716,6 +1732,7 @@ HRESULT open_doc(Doc *doc, DWORD mode, SNB exclude, IStorage **out)
     HRESULT hr = doc->file.open(doc->bk.get(), write);
     if (hr < 0) { doc->bk.reset(); delete doc; return hr; }
     IStorage *s = make_root(doc, mode);
+    if (!s) return cfb::STG_E_INSUFFICIENTMEMORY;
     if (exclude) static_cast<Storage *>(s)->apply_exclude(exclude);
     *out = s;
     return S_OK;
@@ -1738,9 +1755,11 @@ HRESULT open_docfile(const WCHAR *name, DWORD mode, SNB exclude, IStorage **out)
     }
     h = open_file(name, write, file_share(mode), 3 /* OPEN_EXISTING */, &hr);
     if (!h) return hr;
-    FileBacking *fb = new FileBacking(h);
+    FileBacking *fb = new (std::nothrow) FileBacking(h);
+    if (!fb) { K32(CloseHandle, BOOL (WINAPI *)(HANDLE)); CloseHandle_(h); return cfb::STG_E_INSUFFICIENTMEMORY; }
     if ((hr = fb->acquire_ole_locks(mode)) < 0) { delete fb; return hr; }
-    Doc *doc = new Doc();
+    Doc *doc = new (std::nothrow) Doc();
+    if (!doc) { delete fb; return cfb::STG_E_INSUFFICIENTMEMORY; }
     doc->bk.reset(fb);
     doc->path = full_path(name);
     return open_doc(doc, mode, exclude, out);
@@ -1754,6 +1773,7 @@ bool attrs_ok(DWORD attrs, DWORD fmt) { return !(attrs & ~(0x04000000u | (fmt ==
 /* the requested interface from a new root (StgCreateStorageEx / StgOpenStorageEx) */
 HRESULT root_as(IStorage *s, HRESULT ok, const GUID *iid, void **out)
 {
+    if (!s) return cfb::STG_E_INSUFFICIENTMEMORY;
     HRESULT hr = s->QueryInterface(*iid, out);
     s->Release();
     return hr < 0 ? hr : ok;
@@ -1783,10 +1803,18 @@ static WINAPI HRESULT tt_StgOpenStorage(const WCHAR *name, IStorage *priority, D
     HRESULT hr;
     { tt::AppCall app; hr = priority->Stat(&st, 0 /* STATFLAG_DEFAULT */); }
     if (hr < 0) return hr;
-    ustr path = wstr(st.pwcsName ? st.pwcsName : name);
+    if (st.pwcsName) {
+        size_t plen = 0;
+        if (!tt_safe_cwcsnlen(st.pwcsName, 32768, &plen)) {
+            { tt::AppCall app; priority->Release(); }
+            return cfb::STG_E_INVALIDPOINTER;
+        }
+    }
+    const WCHAR *p = st.pwcsName ? st.pwcsName : name;
+    ustr path = wstr(p);
     tt_CoTaskMemFree(st.pwcsName);
     { tt::AppCall app; priority->Release(); }
-    return open_docfile((const WCHAR *)path.c_str(), mode, exclude, out);
+    return open_docfile(p ? (const WCHAR *)path.c_str() : nullptr, mode, exclude, out);
 }
 
 static WINAPI HRESULT tt_StgCreateStorageEx(const WCHAR *name, DWORD mode, DWORD fmt, DWORD attrs, STGOPTIONS_ *opt, void *sd, const GUID *iid, void **out)
@@ -1886,7 +1914,9 @@ static WINAPI HRESULT tt_StgCreateDocfileOnILockBytes(ILockBytes *lb, DWORD mode
     if (!doc) return cfb::STG_E_INSUFFICIENTMEMORY;
     doc->bk = std::move(b);
     if ((hr = doc->file.create(doc->bk.get(), 3, (mode & STGM_TRANSACTED) != 0)) < 0) { doc->bk.reset(); delete doc; return hr; }
-    *out = make_root(doc, mode);
+    IStorage *s = make_root(doc, mode);
+    if (!s) return cfb::STG_E_INSUFFICIENTMEMORY;
+    *out = s;
     return S_OK;
 }
 

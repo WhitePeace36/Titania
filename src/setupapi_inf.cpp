@@ -1827,11 +1827,12 @@ bool in_drive_c(const ustr &win)
         p = std::string(cwd) + "/" + p;
     }
     struct stat st;
-    bool link = !lstat(p.c_str(), &st) && S_ISLNK(st.st_mode);
     std::string rest;
     char *r;
     while (!(r = realpath(p.c_str(), nullptr))) {
-        if (link || (errno != ENOENT && errno != ENOTDIR)) return false;   /* a dangling link: its target is unknown */
+        int err = errno;
+        if ((!lstat(p.c_str(), &st) && S_ISLNK(st.st_mode)) || (err != ENOENT && err != ENOTDIR))
+            return false;   /* a dangling link: its target is unknown */
         size_t sl = p.find_last_of('/');
         if (sl == std::string::npos || sl == 0) return false;
         std::string comp = p.substr(sl + 1);
@@ -3020,6 +3021,11 @@ static bool find_inf_catalog_name(void *h, ustr &out)
             is_inf = true;
             ustr cat_name;
             if (find_inf_catalog_name(h, cat_name)) {
+                if (!stays_below(cat_name)) {
+                    tt_SetupCloseInfFile(h);
+                    set_error(0xE000022Fu /* ERROR_NO_CATALOG_FOR_OEM_INF */);
+                    return FALSE;
+                }
                 cat_src_path = join(dir_of(src), cat_name);
                 if (!exists(cat_src_path)) {
                     tt_SetupCloseInfFile(h);
@@ -7256,9 +7262,12 @@ static LONG driver_store_add_locked(const ustr &path, WORD arch, bool publish_oe
         ustr key = u"CatalogFile";
         WCHAR b[MAX_PATH_] = {};
         if (find_first(h, u"Version", &key, &c) && tt_SetupGetStringFieldW(&c, 1, b, MAX_PATH_, nullptr) && *b) {
-            ustr cat_base = base_of(wz(b));
-            if (!cat_base.empty() && cat_base != u"." && cat_base != u".." && cat_base.find(u':') == ustr::npos) {
-                ustr cat_src = join(dir_of(src), wz(b));
+            ustr cat_val = wz(b);
+            ustr cat_base = base_of(cat_val);
+            if (!stays_below(cat_val)) {
+                e = 123 /* ERROR_INVALID_NAME */;
+            } else if (!cat_base.empty() && cat_base != u"." && cat_base != u".." && cat_base.find(u':') == ustr::npos) {
+                ustr cat_src = join(dir_of(src), cat_val);
                 if (exists(cat_src) && !tt_copy_file_over(wc(cat_src), wc(pdir + u"\\" + cat_base), FALSE))
                     e = last_error() ? last_error() : ERR_ACCESS_DENIED;
             }
