@@ -490,11 +490,16 @@ NTSTATUS process_handle_nt(HANDLE h)
     if (!tt_rights_any(rights, 0x1400)) return ST_ACCESS_DENIED;
     return ST_SUCCESS;
 }
-/* a process handle of any granted rights (the CPU-set calls check their own rights) */
-bool process_handle_ok(HANDLE h)
+/* a process handle checked against required access rights; *is_self: true for self pseudo-handle or real handle to current process */
+NTSTATUS process_handle_rights(HANDLE h, DWORD want, bool *is_self)
 {
-    tt::Ref r;
-    return tt_nt_ref(h, TT_OBJ_PROCESS, r) == ST_SUCCESS;
+    if (is_self) *is_self = false;
+    if (h == (HANDLE)(LONG_PTR)-1) { if (is_self) *is_self = true; return ST_SUCCESS; }
+    tt::Ref r; DWORD rights = 0;
+    if (NTSTATUS st = tt_nt_ref_rights(h, TT_OBJ_PROCESS, r, &rights)) return st;
+    if (!tt_rights_any(rights, want)) return ST_ACCESS_DENIED;
+    if (is_self) *is_self = tt_process_is_self(r.get());
+    return ST_SUCCESS;
 }
 
 /* the logical-processor view of the CPU sets: one record per logical processor */
@@ -1034,10 +1039,11 @@ bool sets_mask(const ULONG *ids, ULONG n, uint64_t *mask)
     }
     return true;
 }
-tt_thread *thread_of_handle(HANDLE h, tt::Ref &ref)
+tt_thread *thread_of_handle(HANDLE h, tt::Ref &ref, DWORD *rights)
 {
+    *rights = 0;
     if (h == (HANDLE)(LONG_PTR)-2) return tt_current();
-    ref = tt::handle(h, TT_OBJ_THREAD);
+    ref = tt_ref_rights(h, TT_OBJ_THREAD, rights);
     return ref ? ref->u.thread.t : NULL;
 }
 bool copy_ids(const ULONG *ids, ULONG count, std::vector<ULONG> &local, uint64_t *mask)
@@ -1083,11 +1089,11 @@ static WINAPI BOOL tt_GetSystemCpuSetInformation(void *info, ULONG len, ULONG *r
 }
 static WINAPI BOOL tt_SetProcessDefaultCpuSets(HANDLE process, const ULONG *ids, ULONG count)
 {
-    if (process != (HANDLE)(LONG_PTR)-1) {
-        if (!process_handle_ok(process)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-        tt_set_last_error(ERROR_ACCESS_DENIED);   /* other processes keep their own scheduling */
-        return FALSE;
-    }
+    bool is_self = false;
+    NTSTATUS st = process_handle_rights(process, 0x2200u /* PROCESS_SET_(LIMITED_)INFORMATION */, &is_self);
+    if (st == ST_ACCESS_DENIED) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    if (st) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!is_self) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }   /* other processes keep their own scheduling */
     std::vector<ULONG> local;
     uint64_t mask;
     if (!copy_ids(ids, count, local, &mask)) return FALSE;
@@ -1104,9 +1110,12 @@ static WINAPI BOOL tt_SetProcessDefaultCpuSets(HANDLE process, const ULONG *ids,
 static WINAPI BOOL tt_GetProcessDefaultCpuSets(HANDLE process, ULONG *ids, ULONG count, ULONG *required)
 {
     if (!required || (count && !ids) || count > 0x3FFFFFFFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!process_handle_ok(process)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    bool is_self = false;
+    NTSTATUS st = process_handle_rights(process, 0x1400u /* PROCESS_QUERY_(LIMITED_)INFORMATION */, &is_self);
+    if (st == ST_ACCESS_DENIED) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    if (st) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     std::vector<ULONG> snap;
-    if (process == (HANDLE)(LONG_PTR)-1) {
+    if (is_self) {
         tt::ScopedLock l(cpuset_lock);
         snap = process_sets;
     }
@@ -1114,9 +1123,10 @@ static WINAPI BOOL tt_GetProcessDefaultCpuSets(HANDLE process, ULONG *ids, ULONG
 }
 static WINAPI BOOL tt_SetThreadSelectedCpuSets(HANDLE thread, const ULONG *ids, ULONG count)
 {
-    tt::Ref ref;
-    tt_thread *t = thread_of_handle(thread, ref);
+    tt::Ref ref; DWORD rights = 0;
+    tt_thread *t = thread_of_handle(thread, ref, &rights);
     if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!tt_rights_any(rights, 0x0420u /* THREAD_SET_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     std::vector<ULONG> local;
     uint64_t mask;
     if (!copy_ids(ids, count, local, &mask)) return FALSE;
@@ -1143,9 +1153,10 @@ static WINAPI BOOL tt_SetThreadSelectedCpuSets(HANDLE thread, const ULONG *ids, 
 static WINAPI BOOL tt_GetThreadSelectedCpuSets(HANDLE thread, ULONG *ids, ULONG count, ULONG *required)
 {
     if (!required || (count && !ids) || count > 0x3FFFFFFFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    tt::Ref ref;
-    tt_thread *t = thread_of_handle(thread, ref);
+    tt::Ref ref; DWORD rights = 0;
+    tt_thread *t = thread_of_handle(thread, ref, &rights);
     if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!tt_rights_any(rights, 0x0840u /* THREAD_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     std::vector<ULONG> snap;
     {
         tt::ScopedLock l(cpuset_lock);

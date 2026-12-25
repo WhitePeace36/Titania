@@ -702,8 +702,8 @@ static WINAPI BOOL tt_GetThreadGroupAffinity(HANDLE h, GROUP_AFFINITY_ *ga)
     if (!ga) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_mem_writable(ga, sizeof *ga)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
 #endif
+    if (!tt_rights_any(rights, 0x840u /* THREAD_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     if (!t) {
-        if (!tt_rights_any(rights, 0x840u /* THREAD_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
         std::string d;
         if (LONG st = tt_rthread_value(href.get(), false, 30, d)) { tt_set_last_nt_error((NTSTATUS)st); return FALSE; }
         if (d.size() != sizeof(uint64_t)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
@@ -726,8 +726,8 @@ static WINAPI BOOL tt_SetThreadGroupAffinity(HANDLE h, const GROUP_AFFINITY_ *ga
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    if (!tt_rights_any(rights, 0x20u /* THREAD_SET_INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     if (!t) {
-        if (!tt_rights_any(rights, 0x20u /* THREAD_SET_INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
         uint64_t m64 = (uint64_t)ga->Mask;
         std::string d((const char *)&m64, sizeof m64);
         if (LONG st = tt_rthread_value(href.get(), true, 30, d)) { tt_set_last_nt_error((NTSTATUS)st); return FALSE; }
@@ -2122,19 +2122,17 @@ static inline uint8_t read_teb_ideal_cpu(tt_thread *t)
 static WINAPI DWORD tt_SetThreadIdealProcessor(HANDLE h, DWORD p)
 {
     tt::Ref href; DWORD rights = 0; tt_thread *t = thread_of_rights(h, href, &rights);
+    const bool remote = !t && href && tt_thread_obj_remote(href.get());
+    if (!t && !remote) { tt_set_last_error(ERROR_INVALID_HANDLE); return (DWORD)-1; }
+    if (!tt_rights_any(rights, 0x20u /* THREAD_SET_INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1; }
     if (!t) {
-        if (href && tt_thread_obj_remote(href.get())) {
-            if (!tt_rights_any(rights, 0x20u /* THREAD_SET_INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1; }
-            if (p > 64u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (DWORD)-1; }
-            uint32_t raw = p | (TT_64 ? 0u : 0x80000000u);
-            std::string d((const char *)&raw, sizeof raw);
-            if (LONG st = tt_rthread_value(href.get(), true, 13, d)) { tt_set_last_nt_error((NTSTATUS)st); return (DWORD)-1; }
-            if (d.size() != sizeof(uint32_t)) { tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1; }
-            uint32_t prev = 0; memcpy(&prev, d.data(), sizeof prev);
-            return prev;
-        }
-        tt_set_last_error(ERROR_INVALID_HANDLE);
-        return (DWORD)-1;
+        if (p > 64u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (DWORD)-1; }
+        uint32_t raw = p | (TT_64 ? 0u : 0x80000000u);
+        std::string d((const char *)&raw, sizeof raw);
+        if (LONG st = tt_rthread_value(href.get(), true, 13, d)) { tt_set_last_nt_error((NTSTATUS)st); return (DWORD)-1; }
+        if (d.size() != sizeof(uint32_t)) { tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1; }
+        uint32_t prev = 0; memcpy(&prev, d.data(), sizeof prev);
+        return prev;
     }
     DWORD prev = read_teb_ideal_cpu(t);
     /* the kernel (64-bit under WOW64 too) only rejects a processor past its MAXIMUM_PROCESSORS (64); one this machine
@@ -2151,8 +2149,8 @@ static WINAPI BOOL tt_SetThreadIdealProcessorEx(HANDLE h, PROCESSOR_NUMBER_ *p, 
     const bool remote = !t && href && tt_thread_obj_remote(href.get());
     if (!t && !remote) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!p || p->Group || p->Reserved || p->Number >= tt_ncpus()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_rights_any(rights, 0x20u /* THREAD_SET_INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     if (!t) {
-        if (!tt_rights_any(rights, 0x20u /* THREAD_SET_INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
         std::string d((const char *)p, sizeof *p);
         if (LONG st = tt_rthread_value(href.get(), true, 33, d)) { tt_set_last_nt_error((NTSTATUS)st); return FALSE; }
         if (prev) {
@@ -2173,8 +2171,8 @@ static WINAPI BOOL tt_GetThreadIdealProcessorEx(HANDLE h, PROCESSOR_NUMBER_ *p)
     const bool remote = !t && href && tt_thread_obj_remote(href.get());
     if (!t && !remote) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_rights_any(rights, 0x840u /* THREAD_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     if (!t) {
-        if (!tt_rights_any(rights, 0x840u /* THREAD_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
         std::string d;
         if (LONG st = tt_rthread_value(href.get(), false, 33, d)) { tt_set_last_nt_error((NTSTATUS)st); return FALSE; }
         if (d.size() != sizeof *p) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
@@ -2193,7 +2191,7 @@ static WINAPI BOOL tt_GetThreadIOPendingFlag(HANDLE h, BOOL *pending)
     tt::Ref href; DWORD rights = 0; tt_thread *t = thread_of_rights(h, href, &rights);
     const bool remote = !t && href && tt_thread_obj_remote(href.get());
     if (!t && !remote) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (remote && !tt_rights_any(rights, 0x40u /* THREAD_QUERY_INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    if (!tt_rights_any(rights, 0x40u /* THREAD_QUERY_INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     if (!pending) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     *pending = FALSE;
     return TRUE;
@@ -2434,9 +2432,9 @@ static WINAPI BOOL tt_SetThreadInformation(HANDLE h, int cls, void *info, DWORD 
     tt::Ref href; DWORD rights = 0; tt_thread *t = thread_of_rights(h, href, &rights);
     const bool remote = !t && href && tt_thread_obj_remote(href.get());
     if (!t && !remote) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!t && cls == 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_rights_any(rights, 0x20u /* THREAD_SET_INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     if (!t) {
-        if (cls == 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        if (!tt_rights_any(rights, 0x20u /* THREAD_SET_INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
         if (cls == 1) {
             LONG p = (LONG)v[0];
             if (p < 1 || p > 31) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -2484,8 +2482,8 @@ static WINAPI BOOL tt_GetThreadInformation(HANDLE h, int cls, void *info, DWORD 
     tt::Ref href; DWORD rights = 0; tt_thread *t = thread_of_rights(h, href, &rights);
     const bool remote = !t && href && tt_thread_obj_remote(href.get());
     if (!t && !remote) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!tt_rights_any(rights, 0x840u /* THREAD_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     if (!t) {
-        if (!tt_rights_any(rights, 0x840u /* THREAD_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
         if (!tt_mem_writable(info, size)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         static const uint32_t nt_cls[3] = { 24, 25, 42 };
         std::string d;

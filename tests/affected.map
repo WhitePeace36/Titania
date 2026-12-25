@@ -13599,3 +13599,12 @@ src/kernelbase_internal_ext.cpp      ^test_h13_sib_pack1_1440\b
 src/mfreader.cpp                     ^test_h13_sib_pack1_1440\b
 src/d2d1_internal.h                  ^test_h13_sib_pack1_1440\b
 tests/test_h13_sib_pack1_1440.c      ^test_h13_sib_pack1_1440\b
+# test_h13_w6a2_nt_proc_1440: Hunt-13 Wave 6A-2 (H13K-4/5/6/7/8/10/11/16)
+src/ntdll_obj.cpp                    ^test_h13_w6a2_nt_proc_1440\b
+src/ntdll_proc_rtl.cpp               ^test_h13_w6a2_nt_proc_1440\b
+src/process_thread.cpp               ^test_h13_w6a2_nt_proc_1440\b
+src/ntdll_sysinfo.cpp                ^test_h13_w6a2_nt_proc_1440\b
+src/kernel32_sysinfo.cpp             ^test_h13_w6a2_nt_proc_1440\b
+src/ntdll_sysadmin_syscalls.cpp      ^test_h13_w6a2_nt_proc_1440\b
+src/process_suspend.cpp              ^test_h13_w6a2_nt_proc_1440\b
+tests/test_h13_w6a2_nt_proc_1440.c   ^test_h13_w6a2_nt_proc_1440\b

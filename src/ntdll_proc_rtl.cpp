@@ -1234,6 +1234,8 @@ static WINAPI NTSTATUS tt_RtlPublishWnfStateData(ULONG64 state_name, const void 
     NTSTATUS pst = 0;
     if (len && (!buf || !tt_probe_read_range(buf, len, &pst))) return pst ? pst : ST_INVALID_PARAMETER;
     if (len > 4096u) return ST_BUFFER_TOO_SMALL_P;
+    uint8_t tmp[4096];
+    if (len && !tt_peek_copy(tmp, buf, len)) return (NTSTATUS)0xC0000005u;
     tt::ScopedLock l(g_wnf_mu);
     auto it = g_wnf_store.find(state_name);
     if (it == g_wnf_store.end()) {
@@ -1241,7 +1243,7 @@ static WINAPI NTSTATUS tt_RtlPublishWnfStateData(ULONG64 state_name, const void 
         it = g_wnf_store.emplace(state_name, WnfStateEntry{}).first;
     }
     it->second.change_stamp++;
-    it->second.data.assign((const uint8_t *)buf, (const uint8_t *)buf + len);
+    it->second.data.assign(tmp, tmp + len);
     return ST_SUCCESS;
 }
 
@@ -1252,6 +1254,8 @@ static WINAPI NTSTATUS tt_RtlTestAndPublishWnfStateData(ULONG64 state_name, cons
     NTSTATUS pst = 0;
     if (len && (!buf || !tt_probe_read_range(buf, len, &pst))) return pst ? pst : ST_INVALID_PARAMETER;
     if (len > 4096u) return ST_BUFFER_TOO_SMALL_P;
+    uint8_t tmp[4096];
+    if (len && !tt_peek_copy(tmp, buf, len)) return (NTSTATUS)0xC0000005u;
     tt::ScopedLock l(g_wnf_mu);
     auto it = g_wnf_store.find(state_name);
     ULONG cur_stamp = (it != g_wnf_store.end()) ? it->second.change_stamp : 0u;
@@ -1261,7 +1265,7 @@ static WINAPI NTSTATUS tt_RtlTestAndPublishWnfStateData(ULONG64 state_name, cons
         it = g_wnf_store.emplace(state_name, WnfStateEntry{}).first;
     }
     it->second.change_stamp++;
-    it->second.data.assign((const uint8_t *)buf, (const uint8_t *)buf + len);
+    it->second.data.assign(tmp, tmp + len);
     return ST_SUCCESS;
 }
 
@@ -1718,24 +1722,47 @@ static WINAPI NTSTATUS tt_RtlQueryModuleInformation(ULONG *info_len, ULONG size_
     struct entry { void *base; ULONG size; USHORT name; char path[256]; };
     struct module { void *section, *mapped, *base; ULONG size, flags; USHORT load, init, count, name; char path[256]; };
     constexpr ULONG head = sizeof(void *);
+    constexpr ULONG MAX_MOD_BUF = 64u << 20;
     static_assert(sizeof(entry) == (TT_64 ? 272 : 268) && sizeof(module) == (TT_64 ? 0x128 : 0x11C), "RTL_MODULE_EXTENDED_INFO, RTL_PROCESS_MODULE_INFORMATION");
     if (!info_len) return ST_INVALID_PARAMETER;
     if (size_per_mod != sizeof(void *) && size_per_mod != sizeof(entry)) return (NTSTATUS)0xC00000F0;   /* STATUS_INVALID_PARAMETER_2 */
     API(qsi, "ntdll", NtQuerySystemInformation, NTSTATUS (WINAPI *NtQuerySystemInformation_t)(int, void *, ULONG, ULONG *));
-    NTSTATUS st = 0; ULONG have, need = 0, n = 0;
+    static void *s_qsi_hk;
+    if (void *hk = tt_ntdll_hooked(&s_qsi_hk, "NtQuerySystemInformation")) qsi = (NtQuerySystemInformation_t)hk;
+    NTSTATUS st = 0; ULONG have, cap = 0, got = 0, n = 0;
     if (!tt_probe_read_val(info_len, &have, &st) || !tt_probe_write_range(info_len, sizeof *info_len, &st)) return st;
-    qsi(11, nullptr, 0, &need);
-    std::vector<uint8_t> all(need);
-    if ((st = qsi(11, all.data(), need, &need)) < 0) return st;
-    memcpy(&n, all.data(), sizeof n);
-    *info_len = need = n * size_per_mod;
+    st = qsi(11, nullptr, 0, &cap);
+    if (st != (NTSTATUS)0xC0000004 && st != ST_SUCCESS) return st;
+    std::unique_ptr<uint8_t, decltype(&free)> all(nullptr, free);
+    for (int tries = 0; tries < 8; tries++) {
+        if (cap < head) return (NTSTATUS)0xC0000004;
+        if (cap > MAX_MOD_BUF) return (NTSTATUS)0xC0000017;
+        uint8_t *raw = (uint8_t *)malloc(cap);
+        if (!raw) return (NTSTATUS)0xC0000017;
+        all.reset(raw);
+        got = 0;
+        st = qsi(11, all.get(), cap, &got);
+        if (st == ST_SUCCESS) break;
+        if (st != (NTSTATUS)0xC0000004) return st;
+        cap = (got > cap) ? got : (cap <= MAX_MOD_BUF - 4096u ? cap + 4096u : 0u);
+        if (!cap) return (NTSTATUS)0xC0000017;
+    }
+    if (st < 0) return st;
+    ULONG avail = (got < cap) ? got : cap;
+    if (avail < head) return (NTSTATUS)0xC0000004;
+    memcpy(&n, all.get(), sizeof n);
+    if (n > (avail - head) / (ULONG)sizeof(module)) return (NTSTATUS)0xC0000004;
+    if (n > UINT32_MAX / size_per_mod) return (NTSTATUS)0xC0000095;   /* STATUS_INTEGER_OVERFLOW */
+    ULONG req = n * size_per_mod;
+    if (!tt_poke(info_len, req)) return (NTSTATUS)0xC0000005;
     if (!buf) return ST_SUCCESS;
-    if (have < need) return ST_BUFFER_TOO_SMALL_P;
-    if (!tt_probe_write_range(buf, need, &st)) return st;
+    if (have < req) return ST_BUFFER_TOO_SMALL_P;
+    if (req && !tt_probe_write_range(buf, req, &st)) return st;
     for (ULONG i = 0; i < n; i++) {
-        module m; memcpy(&m, all.data() + head + i * sizeof m, sizeof m);
+        module m; memcpy(&m, all.get() + head + (size_t)i * sizeof m, sizeof m);
         entry e = { m.base, m.size, m.name, {} }; memcpy(e.path, m.path, sizeof e.path);
-        memcpy((uint8_t *)buf + (size_t)i * size_per_mod, &e, size_per_mod);
+        if (!tt_poke_copy((uint8_t *)buf + (size_t)i * size_per_mod, &e, size_per_mod))
+            return (NTSTATUS)0xC0000005;
     }
     return ST_SUCCESS;
 }

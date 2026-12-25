@@ -22,6 +22,7 @@
  * validate everything and then refuse with STATUS_ACCESS_DENIED (as SetFirmwareEnvironmentVariable does).
  */
 #include "titania.h"
+#include "nls.h"
 #include "nt_internal.h"
 #include "util/handle_rights.h"
 #include "util/sd_tail.h"
@@ -1236,10 +1237,20 @@ struct OA_MIN_ {
 };
 static_assert(sizeof(OA_MIN_) == (IS64 ? 48 : 24), "OBJECT_ATTRIBUTES ABI size");
 
+bool u16_eq(const std::u16string &a, const std::u16string &b, bool ci)
+{
+    if (a.size() != b.size()) return false;
+    if (!ci) return memcmp(a.data(), b.data(), a.size() * 2) == 0;
+    for (size_t i = 0; i < a.size(); i++)
+        if (tt_upcase16_hot(a[i]) != tt_upcase16_hot(b[i])) return false;
+    return true;
+}
+
 /* kind, new_sd: the descriptor for the object of that kind that is to be made */
-bool probe_opt_oa_name(const void *oa, std::u16string *name_out, NTSTATUS *st, int kind = 0, std::vector<BYTE> *new_sd = nullptr)
+bool probe_opt_oa_name(const void *oa, std::u16string *name_out, NTSTATUS *st, int kind = 0, std::vector<BYTE> *new_sd = nullptr, ULONG *attrs_out = nullptr)
 {
     if (name_out) name_out->clear();
+    if (attrs_out) *attrs_out = 0;
     if (!oa) return true;
     if (!rd(oa, sizeof(OA_MIN_), sizeof(void *), st)) return false;
     OA_MIN_ a;
@@ -1248,26 +1259,26 @@ bool probe_opt_oa_name(const void *oa, std::u16string *name_out, NTSTATUS *st, i
         if (st) *st = ST_INVALID_PARAMETER;
         return false;
     }
+    if (attrs_out) *attrs_out = a.Attributes;
     std::u16string tmp;
     if (a.ObjectName) {
         if (!read_us(a.ObjectName, tmp, st)) return false;
     }
     if (a.RootDirectory) {
+        if (!a.ObjectName) { if (st) *st = (NTSTATUS)0xC0000033; return false; } /* STATUS_OBJECT_NAME_INVALID */
+        if (tt_is_pseudo_handle(a.RootDirectory)) { if (st) *st = ST_OBJECT_TYPE_MISMATCH; return false; }
+        tt::Ref dr = tt::handle(a.RootDirectory, 0);
+        if (!dr) { if (st) *st = ST_INVALID_HANDLE; return false; }
         std::u16string dpath;
-        if (tt_nt_dir_path(a.RootDirectory, dpath)) {
-            if (!a.ObjectName) { if (st) *st = (NTSTATUS)0xC0000033; return false; } /* STATUS_OBJECT_NAME_INVALID */
-            if (tmp.empty()) { if (st) *st = ST_OBJECT_TYPE_MISMATCH; return false; }
-            if (tmp[0] == u'\\') { if (st) *st = (NTSTATUS)0xC000003B; return false; } /* STATUS_OBJECT_PATH_SYNTAX_BAD */
-            tmp = (dpath == u"\\" ? dpath : dpath + u'\\') + tmp;
-        }
+        if (!tt_nt_dir_path(a.RootDirectory, dpath)) { if (st) *st = ST_OBJECT_TYPE_MISMATCH; return false; }
+        if (tmp.empty()) { if (st) *st = ST_OBJECT_TYPE_MISMATCH; return false; }
+        if (tmp[0] == u'\\') { if (st) *st = (NTSTATUS)0xC000003B; return false; } /* STATUS_OBJECT_PATH_SYNTAX_BAD */
+        tmp = (dpath == u"\\" ? dpath : dpath + u'\\') + tmp;
     }
     if (new_sd && (*st = tt_sd_for_new(a.SecurityDescriptor, TT_OBJ_CUSTOM, kind, new_sd))) return false;
     if (name_out && !tmp.empty()) *name_out = std::move(tmp);
     return true;
 }
-
-bool is_curr_proc_pseudo(HANDLE h) { return h == (HANDLE)(intptr_t)-1; }
-bool is_curr_thr_pseudo(HANDLE h)  { return h == (HANDLE)(intptr_t)-2; }
 
 DWORD map_rw_access(DWORD a)
 {
@@ -1281,20 +1292,18 @@ DWORD map_rw_access(DWORD a)
 
 NTSTATUS check_proc_handle(HANDLE h)
 {
-    if (is_curr_proc_pseudo(h)) return ST_OK;
-    if (tt_is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
-    tt::Ref r = tt::handle(h, 0);
-    if (!r) return ST_INVALID_HANDLE;
-    return r->type == TT_OBJ_PROCESS ? ST_OK : ST_OBJECT_TYPE_MISMATCH;
+    tt::Ref r; DWORD rights = 0;
+    if (NTSTATUS st = tt_nt_ref_rights(h, TT_OBJ_PROCESS, r, &rights)) return st;
+    if (!tt_rights_any(rights, 0x0800u /* PROCESS_SUSPEND_RESUME */)) return ST_ACCESS_DENIED;
+    return ST_OK;
 }
 
 NTSTATUS check_thr_handle(HANDLE h)
 {
-    if (is_curr_thr_pseudo(h)) return ST_OK;
-    if (tt_is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
-    tt::Ref r = tt::handle(h, 0);
-    if (!r) return ST_INVALID_HANDLE;
-    return r->type == TT_OBJ_THREAD ? ST_OK : ST_OBJECT_TYPE_MISMATCH;
+    tt::Ref r; DWORD rights = 0;
+    if (NTSTATUS st = tt_nt_ref_rights(h, TT_OBJ_THREAD, r, &rights)) return st;
+    if (!tt_rights_any(rights, 0x0002u /* THREAD_SUSPEND_RESUME */)) return ST_ACCESS_DENIED;
+    return ST_OK;
 }
 
 struct StateChangeObj {
@@ -1393,7 +1402,8 @@ static WINAPI NTSTATUS tt_NtCreateProcessStateChange(HANDLE *out, DWORD access, 
     NTSTATUS st = 0;
     if (!wr(out, sizeof *out, sizeof(void *), &st)) return st;
     std::vector<BYTE> sd;
-    if (!probe_opt_oa_name(oa, nullptr, &st, KIND_PROC_STATE_CHANGE, &sd)) return st;
+    ULONG attrs = 0;
+    if (!probe_opt_oa_name(oa, nullptr, &st, KIND_PROC_STATE_CHANGE, &sd, &attrs)) return st;
     if (flags != 0) return ST_INVALID_PARAMETER;
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
         return (NTSTATUS)0xC0000061;
@@ -1410,6 +1420,7 @@ static WINAPI NTSTATUS tt_NtCreateProcessStateChange(HANDLE *out, DWORD access, 
     if (!sd.empty()) tt_object_sd_set_raw(o, sd.data(), sd.size());
     HANDLE h = tt_handle_alloc_access(o, map_rw_access(access) | (access & 0x01000000u));
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
+    if (attrs & 0x02u /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
     memcpy(out, &h, sizeof h);
     return ST_OK;
 }
@@ -1441,7 +1452,8 @@ static WINAPI NTSTATUS tt_NtCreateThreadStateChange(HANDLE *out, DWORD access, c
     NTSTATUS st = 0;
     if (!wr(out, sizeof *out, sizeof(void *), &st)) return st;
     std::vector<BYTE> sd;
-    if (!probe_opt_oa_name(oa, nullptr, &st, KIND_THR_STATE_CHANGE, &sd)) return st;
+    ULONG attrs = 0;
+    if (!probe_opt_oa_name(oa, nullptr, &st, KIND_THR_STATE_CHANGE, &sd, &attrs)) return st;
     if (flags != 0) return ST_INVALID_PARAMETER;
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
         return (NTSTATUS)0xC0000061;
@@ -1458,6 +1470,7 @@ static WINAPI NTSTATUS tt_NtCreateThreadStateChange(HANDLE *out, DWORD access, c
     if (!sd.empty()) tt_object_sd_set_raw(o, sd.data(), sd.size());
     HANDLE h = tt_handle_alloc_access(o, map_rw_access(access) | (access & 0x01000000u));
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
+    if (attrs & 0x02u /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
     memcpy(out, &h, sizeof h);
     return ST_OK;
 }
@@ -1493,17 +1506,19 @@ static WINAPI NTSTATUS tt_NtCreateCpuPartition(HANDLE *out, DWORD access, const 
     if (!wr(out, sizeof *out, sizeof(void *), &st)) return st;
     std::u16string name;
     std::vector<BYTE> sd;
-    if (!probe_opt_oa_name(oa, &name, &st, KIND_CPU_PARTITION, &sd)) return st;
+    ULONG attrs = 0;
+    if (!probe_opt_oa_name(oa, &name, &st, KIND_CPU_PARTITION, &sd, &attrs)) return st;
     if (flags != 0) return ST_INVALID_PARAMETER;
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
         return (NTSTATUS)0xC0000061;
+    const bool ci = (attrs & 0x40u /* OBJ_CASE_INSENSITIVE */) != 0;
 
     pthread_mutex_lock(&g_cpu_part_mu);
     g_cpu_parts.erase(std::remove_if(g_cpu_parts.begin(), g_cpu_parts.end(),
         [](const CpuPartEntry &e) { return e.obj.expired(); }), g_cpu_parts.end());
     if (!name.empty()) {
         for (const auto &e : g_cpu_parts) {
-            if (e.name == name && !e.obj.expired()) {
+            if (u16_eq(e.name, name, ci) && !e.obj.expired()) {
                 pthread_mutex_unlock(&g_cpu_part_mu);
                 return ST_OBJECT_NAME_COLLISION;
             }
@@ -1529,6 +1544,7 @@ static WINAPI NTSTATUS tt_NtCreateCpuPartition(HANDLE *out, DWORD access, const 
     if (!h) { tt_object_release(o); pthread_mutex_unlock(&g_cpu_part_mu); return ST_NO_MEMORY; }
     if (!name.empty()) g_cpu_parts.push_back({ name, cp });
     pthread_mutex_unlock(&g_cpu_part_mu);
+    if (attrs & 0x02u /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
     memcpy(out, &h, sizeof h);
     return ST_OK;
 }
@@ -1538,15 +1554,17 @@ static WINAPI NTSTATUS tt_NtOpenCpuPartition(HANDLE *out, DWORD access, const vo
     NTSTATUS st = 0;
     if (!wr(out, sizeof *out, sizeof(void *), &st)) return st;
     std::u16string name;
-    if (!probe_opt_oa_name(oa, &name, &st)) return st;
+    ULONG attrs = 0;
+    if (!probe_opt_oa_name(oa, &name, &st, 0, nullptr, &attrs)) return st;
     if (name.empty()) return ST_INVALID_PARAMETER;
+    const bool ci = (attrs & 0x40u /* OBJ_CASE_INSENSITIVE */) != 0;
 
     pthread_mutex_lock(&g_cpu_part_mu);
     g_cpu_parts.erase(std::remove_if(g_cpu_parts.begin(), g_cpu_parts.end(),
         [](const CpuPartEntry &e) { return e.obj.expired(); }), g_cpu_parts.end());
     std::shared_ptr<CpuPartitionObj> found;
     for (const auto &e : g_cpu_parts) {
-        if (e.name == name) { found = e.obj.lock(); if (found) break; }
+        if (u16_eq(e.name, name, ci)) { found = e.obj.lock(); if (found) break; }
     }
     pthread_mutex_unlock(&g_cpu_part_mu);
     if (!found) return ST_OBJECT_PATH_NOT_FOUND;
@@ -1567,6 +1585,7 @@ static WINAPI NTSTATUS tt_NtOpenCpuPartition(HANDLE *out, DWORD access, const vo
     if (!found->sd.empty()) tt_object_sd_set_raw(o, found->sd.data(), found->sd.size());
     HANDLE h = tt_handle_alloc_access(o, mapped);
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
+    if (attrs & 0x02u /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
     memcpy(out, &h, sizeof h);
     return ST_OK;
 }

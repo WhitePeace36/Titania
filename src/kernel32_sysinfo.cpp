@@ -1,5 +1,6 @@
 /* kernel32_sysinfo.cpp: system information, versions, computer and user names, processor topology (split from kernel32.cpp) */
 #include "kernel32_internal.h"
+#include "util/guest_copy.h"
 #include "util/handle_rights.h"
 #include "util/filetime.h"
 #include "util/clock_sync.h"
@@ -831,23 +832,47 @@ static WINAPI BOOL tt_GetProcessIoCounters(HANDLE h, IO_COUNTERS *io)
 {
     static void *s_qip;
     if (void *fn = tt_ntdll_hooked(&s_qip, "NtQueryInformationProcess")) return get_proc_io_via_nt(fn, h, io);
-    typedef DWORD (WINAPI *gpi_t)(HANDLE);
-    static gpi_t gpi = (gpi_t)tt_builtin_lookup("kernel32", "GetProcessId");
-    DWORD pid = h == (HANDLE)(LONG_PTR)-1 ? tt_self_pid() : (DWORD)tt_linux_id(gpi(h));
-    if (!pid) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!io) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    DWORD pid;
+    tt::Ref proc_ref;
+    bool is_self = (h == (HANDLE)(LONG_PTR)-1);
+    if (is_self) pid = tt_self_pid();
+    else {
+        DWORD acc = 0;
+        proc_ref = tt_ref_rights(h, TT_OBJ_PROCESS, &acc);
+        if (!proc_ref) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        if (!tt_rights_any(acc, 0x1400u /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) {
+            tt_set_last_error(ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
+        is_self = tt_process_is_self(proc_ref.get());
+        pid = is_self ? tt_self_pid() : (DWORD)proc_ref->u.process.pid;
+    }
+    if (!io || !tt_mem_writable(io, sizeof *io)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    extern bool tt_spawn_obj_ended(tt_object *o);
+    IO_COUNTERS tmp = {};
+    if (!is_self && tt_spawn_obj_ended(proc_ref.get())) {
+        if (!tt_poke_copy(io, &tmp, sizeof tmp)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        return TRUE;
+    }
     char p[48]; snprintf(p, sizeof p, "/proc/%u/io", (unsigned)pid);
     FILE *f = fopen(p, "re");
-    if (!f) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
-    memset(io, 0, sizeof *io);
+    if (!f) {
+        if (!is_self && tt_spawn_obj_ended(proc_ref.get())) {
+            if (!tt_poke_copy(io, &tmp, sizeof tmp)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+            return TRUE;
+        }
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
     char line[128]; unsigned long long v;
     while (fgets(line, sizeof line, f)) {
-        if (sscanf(line, "rchar: %llu", &v) == 1) io->ReadTransferCount = v;
-        else if (sscanf(line, "wchar: %llu", &v) == 1) io->WriteTransferCount = v;
-        else if (sscanf(line, "syscr: %llu", &v) == 1) io->ReadOperationCount = v;
-        else if (sscanf(line, "syscw: %llu", &v) == 1) io->WriteOperationCount = v;
+        if (sscanf(line, "rchar: %llu", &v) == 1) tmp.ReadTransferCount = v;
+        else if (sscanf(line, "wchar: %llu", &v) == 1) tmp.WriteTransferCount = v;
+        else if (sscanf(line, "syscr: %llu", &v) == 1) tmp.ReadOperationCount = v;
+        else if (sscanf(line, "syscw: %llu", &v) == 1) tmp.WriteOperationCount = v;
     }
     fclose(f);
+    if (!tt_poke_copy(io, &tmp, sizeof tmp)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 /* FIRMWARE_TYPE: FirmwareTypeBios 1, FirmwareTypeUefi 2 */

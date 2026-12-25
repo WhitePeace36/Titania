@@ -1477,6 +1477,9 @@ static NTSTATUS nt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK access, cons
             bool has_name = false;
             OA chk = {};
             if (!probe_oa_open(oa, chk, raw, has_name, true) && has_name && raw == u"\\") {
+                if (oa_copy.SecurityDescriptor && !obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
+                if ((oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
+                    return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
                 if (!(oa_copy.Attributes & OBJ_OPENIF)) return ST_OBJECT_NAME_COLLISION;
                 if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
                     return (NTSTATUS)0xC0000061;
@@ -1495,6 +1498,9 @@ static NTSTATUS nt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK access, cons
     bool ci = (oa_copy.Attributes & OBJ_CASE_INSENSITIVE) != 0;
     bool open_if = (oa_copy.Attributes & OBJ_OPENIF) != 0;
     bool perm = (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) != 0;
+    if (oa_copy.SecurityDescriptor && !obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
+    if (perm && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
+        return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
     std::vector<BYTE> init_sd;
     DWORD refused = 0;
     if (oa_copy.SecurityDescriptor) {
@@ -1633,14 +1639,21 @@ static NTSTATUS nt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, c
             std::u16string raw;
             bool has_name = false;
             OA chk = {};
-            if (!probe_oa_open(oa, chk, raw, has_name, true) && has_name && raw == u"\\")
+            if (!probe_oa_open(oa, chk, raw, has_name, true) && has_name && raw == u"\\") {
+                if (oa_copy.SecurityDescriptor && !obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
+                if ((oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
+                    return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
                 return ST_OBJECT_TYPE_MISMATCH;
+            }
         }
         return st;
     }
     bool ci = (oa_copy.Attributes & OBJ_CASE_INSENSITIVE) != 0;
     bool open_if = (oa_copy.Attributes & OBJ_OPENIF) != 0;
     bool perm = (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) != 0;
+    if (oa_copy.SecurityDescriptor && !obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
+    if (perm && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
+        return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
     std::vector<BYTE> init_sd;
     DWORD refused = 0;
     if (oa_copy.SecurityDescriptor) {
