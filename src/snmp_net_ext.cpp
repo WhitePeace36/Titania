@@ -2356,22 +2356,25 @@ static WINAPI INT tt_SnmpUtilOidNCmp(const AsnObjectIdentifier_ *pOid1, const As
 {
     if (!pOid1 || !pOid2 || !tt_mem_readable(pOid1, sizeof(*pOid1)) || !tt_mem_readable(pOid2, sizeof(*pOid2)))
         return 0;
-    UINT len1 = pOid1->idLength, len2 = pOid2->idLength;
-    UINT cmp_len = std::min(nSubIds, std::min(len1, len2));
+    AsnObjectIdentifier_ o1{}, o2{};
+    memcpy(&o1, pOid1, sizeof(o1));
+    memcpy(&o2, pOid2, sizeof(o2));
+    UINT cmp_len = std::min(nSubIds, std::min(o1.idLength, o2.idLength));
     if (cmp_len > 0) {
         size_t b = 0;
         if (!tt::checked_mul((size_t)cmp_len, sizeof(UINT), &b) ||
-            !pOid1->ids || !pOid2->ids ||
-            !tt_mem_readable(pOid1->ids, b) || !tt_mem_readable(pOid2->ids, b))
+            !o1.ids || !o2.ids ||
+            !tt_mem_readable(o1.ids, b) || !tt_mem_readable(o2.ids, b))
             return 0;
         for (UINT i = 0; i < cmp_len; i++) {
-            if (pOid1->ids[i] < pOid2->ids[i]) return -1;
-            if (pOid1->ids[i] > pOid2->ids[i]) return 1;
+            UINT a = o1.ids[i], v = o2.ids[i];
+            if (a < v) return -1;
+            if (a > v) return 1;
         }
     }
     if (cmp_len == nSubIds) return 0;
-    if (len1 < len2) return -1;
-    if (len1 > len2) return 1;
+    if (o1.idLength < o2.idLength) return -1;
+    if (o1.idLength > o2.idLength) return 1;
     return 0;
 }
 
@@ -2379,8 +2382,10 @@ static WINAPI INT tt_SnmpUtilOidCmp(const AsnObjectIdentifier_ *pOid1, const Asn
 {
     if (!pOid1 || !pOid2 || !tt_mem_readable(pOid1, sizeof(*pOid1)) || !tt_mem_readable(pOid2, sizeof(*pOid2)))
         return 0;
-    UINT max_len = std::max(pOid1->idLength, pOid2->idLength);
-    return tt_SnmpUtilOidNCmp(pOid1, pOid2, max_len);
+    AsnObjectIdentifier_ o1{}, o2{};
+    memcpy(&o1, pOid1, sizeof(o1));
+    memcpy(&o2, pOid2, sizeof(o2));
+    return tt_SnmpUtilOidNCmp(&o1, &o2, std::max(o1.idLength, o2.idLength));
 }
 
 static WINAPI INT tt_SnmpUtilOidCpy(AsnObjectIdentifier_ *pOidDst, const AsnObjectIdentifier_ *pOidSrc)
@@ -2490,25 +2495,31 @@ static WINAPI char *tt_SnmpUtilOidToA(const AsnObjectIdentifier_ *pOid)
 static WINAPI INT tt_SnmpUtilOctetsNCmp(const AsnOctetString_ *p1, const AsnOctetString_ *p2, UINT nChars)
 {
     if (!p1 || !p2 || !tt_mem_readable(p1, sizeof(*p1)) || !tt_mem_readable(p2, sizeof(*p2))) return 0;
-    UINT c = std::min(nChars, std::min(p1->length, p2->length));
+    AsnOctetString_ s1{}, s2{};
+    memcpy(&s1, p1, sizeof(s1));
+    memcpy(&s2, p2, sizeof(s2));
+    UINT c = std::min(nChars, std::min(s1.length, s2.length));
     if (c > 0) {
-        if (!p1->stream || !p2->stream || !tt_mem_readable(p1->stream, c) || !tt_mem_readable(p2->stream, c))
+        if (!s1.stream || !s2.stream || !tt_mem_readable(s1.stream, c) || !tt_mem_readable(s2.stream, c))
             return 0;
         for (UINT i = 0; i < c; i++) {
-            if (p1->stream[i] != p2->stream[i])
-                return (INT)p1->stream[i] - (INT)p2->stream[i];
+            BYTE a = s1.stream[i], b = s2.stream[i];
+            if (a != b) return (INT)a - (INT)b;
         }
     }
     if (c == nChars) return 0;
-    if (p1->length < p2->length) return -1;
-    if (p1->length > p2->length) return 1;
+    if (s1.length < s2.length) return -1;
+    if (s1.length > s2.length) return 1;
     return 0;
 }
 
 static WINAPI INT tt_SnmpUtilOctetsCmp(const AsnOctetString_ *p1, const AsnOctetString_ *p2)
 {
     if (!p1 || !p2 || !tt_mem_readable(p1, sizeof(*p1)) || !tt_mem_readable(p2, sizeof(*p2))) return 0;
-    return tt_SnmpUtilOctetsNCmp(p1, p2, std::max(p1->length, p2->length));
+    AsnOctetString_ s1{}, s2{};
+    memcpy(&s1, p1, sizeof(s1));
+    memcpy(&s2, p2, sizeof(s2));
+    return tt_SnmpUtilOctetsNCmp(&s1, &s2, std::max(s1.length, s2.length));
 }
 
 static WINAPI INT tt_SnmpUtilOctetsCpy(AsnOctetString_ *pDst, const AsnOctetString_ *pSrc)

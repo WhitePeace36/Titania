@@ -587,7 +587,8 @@ struct PcapHandle {
     bool is_dead = false;
     bool is_offline = false;
     bool activated = false;
-    bool break_loop = false;
+    std::atomic<bool> break_loop{false};
+    std::atomic<bool> host_break_pending{false};
     bool swapped = false;
     bool nano = false;
     bool live_dump_active = false;
@@ -1273,9 +1274,12 @@ static CDECL void tt_pcap_close(PcapHandle *p)
 static CDECL void tt_pcap_breakloop(PcapHandle *p)
 {
     if (!p) return;
-    p->break_loop = true;
+    p->break_loop.store(true, std::memory_order_release);
     HostPcapApi &h = host_pcap();
-    if (p->host && h.breakloop) h.breakloop(p->host);
+    if (p->host && h.breakloop) {
+        p->host_break_pending.store(true, std::memory_order_release);
+        h.breakloop(p->host);
+    }
 }
 
 static CDECL int tt_pcap_bufsize(PcapHandle *p) { return p ? p->bufsize : PCAP_ERROR; }
@@ -1652,7 +1656,14 @@ static CDECL int tt_pcap_next_ex(PcapHandle *p, win_pcap_pkthdr **pkt_header, co
     if (p->host && h.next_ex) {
         host_pcap_pkthdr *hh = nullptr;
         const uint8_t *hd = nullptr;
-        int r = h.next_ex(p->host, &hh, &hd);
+        int r;
+        for (;;) {
+            r = h.next_ex(p->host, &hh, &hd);
+            if (r == -2 && !p->break_loop.load(std::memory_order_acquire) &&
+                p->host_break_pending.exchange(false, std::memory_order_acq_rel))
+                continue;
+            break;
+        }
         if (r == 1 && hh) {
             p->last_hdr.ts.tv_sec = (int32_t)hh->ts.tv_sec;
             p->last_hdr.ts.tv_usec = (int32_t)hh->ts.tv_usec;
@@ -1682,17 +1693,27 @@ static CDECL const uint8_t *tt_pcap_next(PcapHandle *p, win_pcap_pkthdr *h)
 static CDECL int tt_pcap_dispatch(PcapHandle *p, int cnt, win_pcap_handler callback, uint8_t *user)
 {
     if (!p || !tt_code_callable((const void *)callback)) return PCAP_ERROR;
-    p->break_loop = false;
+    p->break_loop.store(false, std::memory_order_release);
     HostPcapApi &h = host_pcap();
     if (p->host && h.next_ex) {
         int n = 0;
-        while (cnt <= 0 || n < cnt) {
-            if (p->break_loop) return PCAP_ERROR_BREAK;
+        int limit = cnt > 0 ? cnt : 64;
+        while (n < limit) {
+            if (p->break_loop.load(std::memory_order_acquire))
+                return n > 0 ? n : PCAP_ERROR_BREAK;
             host_pcap_pkthdr *hh = nullptr;
             const uint8_t *hd = nullptr;
             int r = h.next_ex(p->host, &hh, &hd);
             if (r == 0) break;
-            if (r == -2) return p->break_loop ? PCAP_ERROR_BREAK : n;
+            if (r == -2) {
+                if (p->break_loop.load(std::memory_order_acquire)) {
+                    p->host_break_pending.store(false, std::memory_order_release);
+                    return n > 0 ? n : PCAP_ERROR_BREAK;
+                }
+                if (p->host_break_pending.exchange(false, std::memory_order_acq_rel))
+                    continue;
+                return n;
+            }
             if (r < 0) return r;
             if (hh) {
                 win_pcap_pkthdr wh;
@@ -1713,7 +1734,8 @@ static CDECL int tt_pcap_dispatch(PcapHandle *p, int cnt, win_pcap_handler callb
     if (p->is_offline) {
         int n = 0;
         while (cnt <= 0 || n < cnt) {
-            if (p->break_loop) return PCAP_ERROR_BREAK;
+            if (p->break_loop.load(std::memory_order_acquire))
+                return n > 0 ? n : PCAP_ERROR_BREAK;
             win_pcap_pkthdr *hp = nullptr;
             const uint8_t *data = nullptr;
             int r = read_offline_packet(p, &hp, &data);
@@ -1730,17 +1752,25 @@ static CDECL int tt_pcap_dispatch(PcapHandle *p, int cnt, win_pcap_handler callb
 static CDECL int tt_pcap_loop(PcapHandle *p, int cnt, win_pcap_handler callback, uint8_t *user)
 {
     if (!p || !tt_code_callable((const void *)callback)) return PCAP_ERROR;
-    p->break_loop = false;
+    p->break_loop.store(false, std::memory_order_release);
     HostPcapApi &h = host_pcap();
     if (p->host && h.next_ex) {
         int n = 0;
         while (cnt <= 0 || n < cnt) {
-            if (p->break_loop) return PCAP_ERROR_BREAK;
+            if (p->break_loop.load(std::memory_order_acquire)) return PCAP_ERROR_BREAK;
             host_pcap_pkthdr *hh = nullptr;
             const uint8_t *hd = nullptr;
             int r = h.next_ex(p->host, &hh, &hd);
             if (r == 0) continue;
-            if (r == -2) return p->break_loop ? PCAP_ERROR_BREAK : 0;
+            if (r == -2) {
+                if (p->break_loop.load(std::memory_order_acquire)) {
+                    p->host_break_pending.store(false, std::memory_order_release);
+                    return PCAP_ERROR_BREAK;
+                }
+                if (p->host_break_pending.exchange(false, std::memory_order_acq_rel))
+                    continue;
+                return 0;
+            }
             if (r < 0) return r;
             if (hh) {
                 win_pcap_pkthdr wh;
@@ -1761,7 +1791,7 @@ static CDECL int tt_pcap_loop(PcapHandle *p, int cnt, win_pcap_handler callback,
     if (p->is_offline) {
         int n = 0;
         while (cnt <= 0 || n < cnt) {
-            if (p->break_loop) return PCAP_ERROR_BREAK;
+            if (p->break_loop.load(std::memory_order_acquire)) return PCAP_ERROR_BREAK;
             win_pcap_pkthdr *hp = nullptr;
             const uint8_t *data = nullptr;
             int r = read_offline_packet(p, &hp, &data);

@@ -666,6 +666,43 @@ static void test_h13r10_snmp_toctou(void)
     WaitForSingleObject(th, 2000);
     CloseHandle(th);
 
+    /* TOCTOU race on SnmpUtilOidNCmp / SnmpUtilOctetsNCmp (R1-3) */
+    HMODULE hsapi = LoadLibraryW(L"snmpapi.dll");
+    CHECK(hsapi != NULL, "LoadLibrary snmpapi");
+    if (hsapi) {
+        typedef struct { BYTE *stream; UINT length; BOOL dynamic; } AsnOctet_T;
+        INT (WINAPI *pUtilOidNCmp)(const AsnOid_T *, const AsnOid_T *, UINT) = (void *)GetProcAddress(hsapi, "SnmpUtilOidNCmp");
+        INT (WINAPI *pUtilOctNCmp)(const AsnOctet_T *, const AsnOctet_T *, UINT) = (void *)GetProcAddress(hsapi, "SnmpUtilOctetsNCmp");
+        CHECK(pUtilOidNCmp && pUtilOctNCmp, "snmpapi exports");
+        if (pUtilOidNCmp && pUtilOctNCmp) {
+            UINT u1[4] = { 1, 3, 6, 1 };
+            volatile AsnOid_T ao1 = { 4, u1 };
+            AsnOid_T ao2 = { 4, u1 };
+            struct cb_flip_ctx fco = { (volatile DWORD *)&ao1.idLength, 4, 0x7FFFFFFFu, 0 };
+            th = CreateThread(NULL, 0, cb_flipper, &fco, 0, NULL);
+            for (int i = 0; i < 3000; i++) {
+                ao1.idLength = 4;
+                pUtilOidNCmp((const AsnOid_T *)&ao1, &ao2, 4);
+            }
+            InterlockedExchange(&fco.stop, 1);
+            WaitForSingleObject(th, 2000);
+            CloseHandle(th);
+
+            BYTE b1[4] = { 'a', 'b', 'c', 'd' };
+            volatile AsnOctet_T oc1 = { b1, 4, FALSE };
+            AsnOctet_T oc2 = { b1, 4, FALSE };
+            struct cb_flip_ctx fcs = { (volatile DWORD *)&oc1.length, 4, 0x7FFFFFFFu, 0 };
+            th = CreateThread(NULL, 0, cb_flipper, &fcs, 0, NULL);
+            for (int i = 0; i < 3000; i++) {
+                oc1.length = 4;
+                pUtilOctNCmp((const AsnOctet_T *)&oc1, &oc2, 4);
+            }
+            InterlockedExchange(&fcs.stop, 1);
+            WaitForSingleObject(th, 2000);
+            CloseHandle(th);
+        }
+    }
+
     pCleanup();
 }
 
@@ -744,6 +781,20 @@ typedef struct {
 } pcap_pkthdr_T;
 typedef void (__cdecl *pcap_handler_T)(uint8_t *, const pcap_pkthdr_T *, const uint8_t *);
 
+static void (__cdecl *g_pcap_breakloop_fn)(void *) = NULL;
+static volatile LONG g_pcap_seen = 0;
+static void __cdecl pcap_cb_break(uint8_t *user, const pcap_pkthdr_T *h, const uint8_t *pkt)
+{
+    (void)h; (void)pkt;
+    InterlockedIncrement(&g_pcap_seen);
+    if (g_pcap_breakloop_fn) g_pcap_breakloop_fn(user);
+}
+static void __cdecl pcap_cb_count(uint8_t *user, const pcap_pkthdr_T *h, const uint8_t *pkt)
+{
+    (void)user; (void)h; (void)pkt;
+    InterlockedIncrement(&g_pcap_seen);
+}
+
 static void __cdecl pcap_cb_raise(uint8_t *user, const pcap_pkthdr_T *h, const uint8_t *pkt)
 {
     (void)user; (void)h; (void)pkt;
@@ -774,9 +825,11 @@ static void test_h13r11_16_wpcap(void)
     void *(__cdecl *pOpenOff)(const char *, char *) = (void *)GetProcAddress(h, "pcap_open_offline");
     int   (__cdecl *pLoop)(void *, int, pcap_handler_T, uint8_t *) = (void *)GetProcAddress(h, "pcap_loop");
     int   (__cdecl *pDisp)(void *, int, pcap_handler_T, uint8_t *) = (void *)GetProcAddress(h, "pcap_dispatch");
+    void  (__cdecl *pBreak)(void *) = (void *)GetProcAddress(h, "pcap_breakloop");
     void  (__cdecl *pClose)(void *) = (void *)GetProcAddress(h, "pcap_close");
-    CHECK(pOpenDead && pDumpOpen && pDump && pDumpClose && pOpenOff && pLoop && pDisp && pClose, "wpcap exports");
-    if (!pOpenDead || !pDumpOpen || !pDump || !pDumpClose || !pOpenOff || !pLoop || !pDisp || !pClose) return;
+    CHECK(pOpenDead && pDumpOpen && pDump && pDumpClose && pOpenOff && pLoop && pDisp && pBreak && pClose, "wpcap exports");
+    if (!pOpenDead || !pDumpOpen || !pDump || !pDumpClose || !pOpenOff || !pLoop || !pDisp || !pBreak || !pClose) return;
+    g_pcap_breakloop_fn = pBreak;
 
     char pcap_path[600];
     snprintf(pcap_path, sizeof(pcap_path), "%s\\test.pcap", g_tmp_dir_a);
@@ -788,6 +841,9 @@ static void test_h13r11_16_wpcap(void)
     if (dmp) {
         pcap_pkthdr_T hdr = { { 100, 200 }, 16, 16 };
         uint8_t pkt[16] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+        pDump((uint8_t *)dmp, &hdr, pkt);
+        pDump((uint8_t *)dmp, &hdr, pkt);
+        pDump((uint8_t *)dmp, &hdr, pkt);
         pDump((uint8_t *)dmp, &hdr, pkt);
         pDump((uint8_t *)dmp, &hdr, pkt);
         pDumpClose(dmp);
@@ -815,6 +871,17 @@ static void test_h13r11_16_wpcap(void)
         ctx.code = 0;
         caught = seh_call(call_pcap_fn, &pa, &ctx);
         CHECK(caught == 1 && ctx.code == 0xE0001011u, "pcap_dispatch SEH caught=%d code=0x%lx", caught, (unsigned long)ctx.code);
+
+        /* H13R-11c (R1-2): pcap_breakloop inside callback returns n (>0) for dispatch, PCAP_ERROR_BREAK for loop, and does not poison next call */
+        g_pcap_seen = 0;
+        int dr = pDisp(off, 0, pcap_cb_break, (uint8_t *)off);
+        CHECK(dr == 1 && g_pcap_seen == 1, "pcap_dispatch breakloop dr=%d seen=%ld", dr, (long)g_pcap_seen);
+        g_pcap_seen = 0;
+        int lr = pLoop(off, 0, pcap_cb_break, (uint8_t *)off);
+        CHECK(lr == -2 && g_pcap_seen == 1, "pcap_loop breakloop lr=%d seen=%ld", lr, (long)g_pcap_seen);
+        g_pcap_seen = 0;
+        int nr = pDisp(off, 0, pcap_cb_count, NULL);
+        CHECK(nr == 1 && g_pcap_seen == 1, "pcap_dispatch after breakloop nr=%d seen=%ld", nr, (long)g_pcap_seen);
         pClose(off);
     }
 
@@ -983,10 +1050,10 @@ static void test_h13r17_tapi32_toctou(void)
 
 /* ================================================================== H13R-19: advpack RegisterOCX SEH unwind */
 
-static BOOL write_tiny_fault_ocx_dll(const WCHAR *path)
+static BOOL write_tiny_ocx_dll(const WCHAR *path, uint32_t sec_chars, const char *export_name)
 {
     /* Minimal valid PE32/PE32+ DLL (1024 bytes: 0x200 headers + 0x200 .text section at RVA 0x1000)
-     * exporting "DllRegisterServer" at RVA 0x1000: xor eax, eax; mov eax, [eax] (AV -> SEH!). */
+     * exporting `export_name` at RVA 0x1000: xor eax, eax; mov eax, [eax] (AV -> SEH!). */
     uint8_t img[0x400];
     memset(img, 0, sizeof(img));
 
@@ -1056,12 +1123,11 @@ static BOOL write_tiny_fault_ocx_dll(const WCHAR *path)
     uint8_t *sh = opt + opt_sz;
     memcpy(sh, ".text\0\0\0", 8);
     uint32_t v_sz = 0x200, v_addr = 0x1000, r_sz = 0x200, r_ptr = 0x200;
-    uint32_t s_chars = 0x60000020u; /* CODE | EXECUTE | READ */
     memcpy(sh + 8, &v_sz, 4);
     memcpy(sh + 12, &v_addr, 4);
     memcpy(sh + 16, &r_sz, 4);
     memcpy(sh + 20, &r_ptr, 4);
-    memcpy(sh + 36, &s_chars, 4);
+    memcpy(sh + 36, &sec_chars, 4);
 
     /* .text body at file offset 0x200 (RVA 0x1000) */
     uint8_t *sec = img + 0x200;
@@ -1090,7 +1156,9 @@ static BOOL write_tiny_fault_ocx_dll(const WCHAR *path)
     memcpy(sec + 0x4C, &sym_rva, 4);
     memcpy(sec + 0x50, &ord0, 2);
     memcpy(sec + 0x60, "ocx_seh.dll", 12);
-    memcpy(sec + 0x70, "DllRegisterServer", 18);
+    size_t elen = strlen(export_name);
+    if (elen > 30) elen = 30;
+    memcpy(sec + 0x70, export_name, elen + 1);
 
     HANDLE hf = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (hf == INVALID_HANDLE_VALUE) return FALSE;
@@ -1135,11 +1203,23 @@ static void test_h13r19_advpack_ocx_unwind(void)
     CHECK(pRegOcx != NULL, "advpack RegisterOCX export");
     if (!pRegOcx) return;
 
-    WCHAR dll_w[600];
-    char dll_a[600];
+    WCHAR dll_w[600], nx_dll_w[600], miss_dll_w[600];
+    char dll_a[600], nx_dll_a[600], miss_dll_a[600];
     swprintf(dll_w, 600, L"%ls\\ocx_seh.dll", g_tmp_dir_w);
     snprintf(dll_a, sizeof(dll_a), "%s\\ocx_seh.dll", g_tmp_dir_a);
-    CHECK(write_tiny_fault_ocx_dll(dll_w), "write tiny OCX DLL");
+    swprintf(nx_dll_w, 600, L"%ls\\ocx_nx.dll", g_tmp_dir_w);
+    snprintf(nx_dll_a, sizeof(nx_dll_a), "%s\\ocx_nx.dll", g_tmp_dir_a);
+    swprintf(miss_dll_w, 600, L"%ls\\ocx_miss.dll", g_tmp_dir_w);
+    snprintf(miss_dll_a, sizeof(miss_dll_a), "%s\\ocx_miss.dll", g_tmp_dir_a);
+    CHECK(write_tiny_ocx_dll(dll_w, 0x60000020u /* CODE|EXEC|READ */, "DllRegisterServer"), "write tiny OCX DLL");
+    CHECK(write_tiny_ocx_dll(nx_dll_w, 0x40000040u /* DATA|READ (non-exec) */, "DllRegisterServer"), "write NX OCX DLL");
+    CHECK(write_tiny_ocx_dll(miss_dll_w, 0x60000020u, "NotDllRegister"), "write missing-export OCX DLL");
+
+    /* R1-1: non-executable DllRegisterServer export & missing export return E_FAIL cleanly without crashing or leaking DLL/OLE */
+    CHECK(pRegOcx(NULL, NULL, nx_dll_a, 0) == E_FAIL, "RegisterOCX NX export returns E_FAIL");
+    CHECK(GetModuleHandleW(nx_dll_w) == NULL, "RegisterOCX unloaded NX DLL");
+    CHECK(pRegOcx(NULL, NULL, miss_dll_a, 0) == E_FAIL, "RegisterOCX missing export returns E_FAIL");
+    CHECK(GetModuleHandleW(miss_dll_w) == NULL, "RegisterOCX unloaded missing-export DLL");
 
     struct ocx_arg oa = { pRegOcx, dll_a, dll_w };
     HANDLE th = CreateThread(NULL, 0, ocx_thread_fn, &oa, 0, NULL);

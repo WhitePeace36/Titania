@@ -19,6 +19,7 @@
 #include "titania.h"
 #include "msi.h"
 #include "com_server.h"
+#include "util/code_ptr.h"
 #include "util/copy_over.h"
 #include "util/fnv1a.h"
 #include "util/reg_list.h"
@@ -1468,14 +1469,13 @@ LONG do_ocx_reg(HANDLE hmod, bool do_reg, const ustr &flags, const ustr &param)
     if (ole.in) ole_undo.held((void *)1);
     if (call_reg) {
         reg_fn_t fn = (reg_fn_t)get_proc(hmod, do_reg ? "DllRegisterServer" : "DllUnregisterServer");
-        if (!fn) return HR_E_FAIL;
-        { tt::AppCall app; hr = fn(); }
-        if (hr < 0) return hr;
+        if (!fn || !tt_code_callable((const void *)fn)) hr = HR_E_FAIL;
+        else { tt::AppCall app; hr = fn(); }
     }
-    if (call_inst) {
+    if (hr >= 0 && call_inst) {
         inst_fn_t fn = (inst_fn_t)get_proc(hmod, "DllInstall");
-        if (!fn) return HR_E_FAIL;
-        { tt::AppCall app; hr = fn(do_reg ? TRUE : FALSE, param.empty() ? nullptr : wc(param)); }
+        if (!fn || !tt_code_callable((const void *)fn)) hr = HR_E_FAIL;
+        else { tt::AppCall app; hr = fn(do_reg ? TRUE : FALSE, param.empty() ? nullptr : wc(param)); }
     }
     ole_undo.end();
     return hr;

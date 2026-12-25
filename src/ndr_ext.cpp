@@ -2468,8 +2468,13 @@ static WINAPI HRESULT tt_CreateProxyFromTypeInfo(ITypeInfo_ *ti, tt::IUnknown *o
     { tt::AppCall app; hr = ti->GetTypeAttr(&attr); }
     if (hr < 0 || !attr) return hr < 0 ? hr : E_FAIL;
     GUID iid{};
-    bool ok_attr = tt_mem_readable(attr, sizeof(GUID));
-    if (ok_attr) memcpy(&iid, &attr->guid, sizeof(GUID));
+    int64_t g0 = 0, g1 = 0;
+    bool ok_attr = tt_peek_i64((const char *)&attr->guid, &g0) &&
+                   tt_peek_i64((const char *)&attr->guid + 8, &g1);
+    if (ok_attr) {
+        memcpy((char *)&iid, &g0, 8);
+        memcpy((char *)&iid + 8, &g1, 8);
+    }
     { tt::AppCall app; ti->ReleaseTypeAttr(attr); }
     if (!ok_attr) return E_FAIL;
     if (!(iid == *riid)) return E_NOINTERFACE;
@@ -2505,8 +2510,13 @@ static WINAPI HRESULT tt_rpc_CreateServerFromTypeInfo(ITypeInfo_ *ti, const GUID
     { tt::AppCall app; hr = ti->GetTypeAttr(&attr); }
     if (hr < 0 || !attr) return hr < 0 ? hr : E_FAIL;
     GUID iid{};
-    bool ok_attr = tt_mem_readable(attr, sizeof(GUID));
-    if (ok_attr) memcpy(&iid, &attr->guid, sizeof(GUID));
+    int64_t g0 = 0, g1 = 0;
+    bool ok_attr = tt_peek_i64((const char *)&attr->guid, &g0) &&
+                   tt_peek_i64((const char *)&attr->guid + 8, &g1);
+    if (ok_attr) {
+        memcpy((char *)&iid, &g0, 8);
+        memcpy((char *)&iid + 8, &g1, 8);
+    }
     { tt::AppCall app; ti->ReleaseTypeAttr(attr); }
     if (!ok_attr) return E_FAIL;
     if (!(iid == *riid)) return E_NOINTERFACE;
