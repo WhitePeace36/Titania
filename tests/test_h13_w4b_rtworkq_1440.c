@@ -216,6 +216,25 @@ static void test_h13m19_com_probes(void)
     }
     CHECK(st.ref == 1 && ob.ref == 1, "H13M-19: state/object refcounts balanced");
 
+    /* 1D. R1-3: Sparse IRtwqAsyncCallback mock (QueryInterface == NULL, GetParameters == NULL) */
+    IRtwqAsyncCallbackVtbl sparse_vtbl = { NULL, mc_addref, mc_release, NULL, mc_invoke };
+    MockCb sparse_cb = { { &sparse_vtbl }, 1, 0, CreateEventW(NULL, TRUE, FALSE, NULL), NULL };
+    IRtwqAsyncResult *sparse_ar = NULL;
+    CHECK(pRtwqCreateAsyncResult(NULL, &sparse_cb.iface, NULL, &sparse_ar) == S_OK && sparse_ar != NULL, "H13M-19(R1-3): CreateAsyncResult sparse cb");
+    if (sparse_ar) {
+        CHECK(pRtwqPutWorkItem(1, 0, sparse_ar) == S_OK, "H13M-19(R1-3): PutWorkItem accepts sparse cb (QI=NULL, GetParameters=NULL)");
+        CHECK(WaitForSingleObject(sparse_cb.ev, 3000) == WAIT_OBJECT_0 && sparse_cb.invoked == 1, "H13M-19(R1-3): PutWorkItem invoked sparse cb");
+        ResetEvent(sparse_cb.ev);
+        GUARD_CALL(hr, exc, pRtwqInvokeCallback(sparse_ar));
+        CHECK(exc == 0 && hr == S_OK, "H13M-19(R1-3): InvokeCallback accepts sparse cb (falls back to queue 1 on NULL GetParameters)");
+        CHECK(WaitForSingleObject(sparse_cb.ev, 3000) == WAIT_OBJECT_0 && sparse_cb.invoked == 2, "H13M-19(R1-3): InvokeCallback invoked sparse cb");
+        if (sparse_cb.last) { IRtwqAsyncResult_Release(sparse_cb.last); sparse_cb.last = NULL; }
+        IRtwqAsyncResult_Release(sparse_ar);
+    }
+    for (int i = 0; i < 200 && sparse_cb.ref != 1; i++) Sleep(2);
+    CHECK(sparse_cb.ref == 1, "H13M-19(R1-3): sparse cb refcount balanced");
+    CloseHandle(sparse_cb.ev);
+
     GUARD_CALL(hr, exc, pRtwqShutdown());
     CHECK(exc == 0 && hr == S_OK, "H13M-19: Shutdown with mutated NULL ShutdownStart/Complete does not fault");
     CHECK(pRtwqUnregisterPlatformEvents(&mut_ev.iface) == S_OK && mut_ev.ref == 1, "H13M-19: UnregisterPlatformEvents balanced");
@@ -272,6 +291,23 @@ static DWORD WINAPI h14_worker(void *arg)
             if (hr == S_OK) InterlockedIncrement(&g_stress_submitted);
             IRtwqAsyncResult_Release(r);
         }
+    }
+    return 0;
+}
+
+/* 2E. R1-1: Concurrent Release() vs InvokeCallback/PutWorkItem race stress (sharded rwlock UAF fence) */
+#define H14_RACE_ITERS 400
+static IRtwqAsyncResult *volatile g_race_slot;
+static volatile LONG g_race_done;
+static volatile LONG g_race_accepted;
+static DWORD WINAPI h14_race_caller(void *arg)
+{
+    int use_put = (int)(uintptr_t)arg;
+    while (!InterlockedCompareExchange(&g_race_done, 0, 0)) {
+        IRtwqAsyncResult *r = (IRtwqAsyncResult *)InterlockedCompareExchangePointer((PVOID volatile *)&g_race_slot, NULL, NULL);
+        if (!r) continue;
+        HRESULT hr = use_put ? pRtwqPutWorkItem(5, 0, r) : pRtwqInvokeCallback(r);
+        if (hr == S_OK) InterlockedIncrement(&g_race_accepted);
     }
     return 0;
 }
@@ -355,6 +391,30 @@ static void test_h13m14_spoofed_ar_and_hotpath(void)
     if (g_stress_cb.last) { IRtwqAsyncResult_Release(g_stress_cb.last); g_stress_cb.last = NULL; }
     for (int i = 0; i < 200 && g_stress_cb.ref != 1; i++) Sleep(2);
     CHECK(g_stress_cb.ref == 1, "H13M-14: stress callback refcount balanced");
+
+    /* 2E. R1-1: Concurrent Release() vs InvokeCallback/PutWorkItem race stress */
+    g_stress_cb.invoked = 0;
+    g_race_slot = NULL;
+    g_race_done = 0;
+    g_race_accepted = 0;
+    HANDLE rth[2];
+    rth[0] = CreateThread(NULL, 0, h14_race_caller, (void *)0, 0, NULL);
+    rth[1] = CreateThread(NULL, 0, h14_race_caller, (void *)1, 0, NULL);
+    for (int i = 0; i < H14_RACE_ITERS; i++) {
+        IRtwqAsyncResult *r = NULL;
+        if (pRtwqCreateAsyncResult(NULL, &g_stress_cb.iface, NULL, &r) == S_OK && r) {
+            InterlockedExchangePointer((PVOID volatile *)&g_race_slot, r);
+            if ((i & 7) == 0) Sleep(0);
+            InterlockedExchangePointer((PVOID volatile *)&g_race_slot, NULL);
+            IRtwqAsyncResult_Release(r);   /* races concurrent InvokeCallback/PutWorkItem */
+        }
+    }
+    InterlockedExchange(&g_race_done, 1);
+    CHECK(WaitForMultipleObjects(2, rth, TRUE, 10000) == WAIT_OBJECT_0, "H13M-14(R1-1): concurrent Release race threads joined");
+    CloseHandle(rth[0]);
+    CloseHandle(rth[1]);
+    for (int i = 0; i < 1000 && (g_stress_cb.invoked < g_race_accepted || g_stress_cb.ref != 1); i++) Sleep(2);
+    CHECK(g_stress_cb.invoked == g_race_accepted && g_stress_cb.ref == 1, "H13M-14(R1-1): concurrent Release race balanced with 0 crashes");
 
     if (real_ar) IRtwqAsyncResult_Release(real_ar);
     CloseHandle(cb.ev);

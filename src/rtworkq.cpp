@@ -20,6 +20,7 @@
 #include "util/far_call.h"
 #include "util/guest_probe.h"
 #include "util/random.h"
+#include "util/rwlock.h"
 #include "util/sent_messages.h"
 #include "util/unwind_undo.h"
 #include <pthread.h>
@@ -130,8 +131,9 @@ static_assert(offsetof(AsyncResult, dwBytesTransferred) == offsetof(RTWQASYNCRES
 static_assert(offsetof(AsyncResult, hEvent) == offsetof(RTWQASYNCRESULT_, hEvent), "AsyncResult hEvent offset");
 #pragma GCC diagnostic pop
 
-/* Lock-free, spoof-resistant AsyncResult identification: checks both the class vtable pointer
- * and an address-bound keyed 64-bit tag (initialized from OS randomness, cleared before delete). */
+/* Sharded, spoof-resistant AsyncResult identification: checks both the class vtable pointer and
+ * an address-bound keyed 64-bit tag (OS-random secret, both 32-bit halves non-zero for i386
+ * torn-read safety, cleared under the shard write lock before delete to fence concurrent readers). */
 struct ArSecret { uint64_t k0, k1; };
 const ArSecret &ar_secret()
 {
@@ -150,39 +152,76 @@ inline uint64_t ar_tag(const void *p)
     uint64_t x = (uint64_t)(uintptr_t)p ^ s.k1;
     x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
     x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
-    uint64_t t = (x ^ (x >> 31)) ^ s.k0;
-    return t ? t : 1ull;
+    return ((x ^ (x >> 31)) ^ s.k0) | 0x0000000100000001ull;
 }
 void *async_result_vtbl = nullptr;
+struct alignas(64) ArRegShard { pthread_rwlock_t lock = PTHREAD_RWLOCK_INITIALIZER; };
+ArRegShard ar_reg_shards[64];
+static inline pthread_rwlock_t &ar_reg_shard(const void *p)
+{
+    uintptr_t h = (uintptr_t)p >> 4;
+    h ^= h >> 6;
+    return ar_reg_shards[h & 63].lock;
+}
 
 enum OwnArKind { AR_FOREIGN = 0, AR_OWN = 1, AR_INVALID = 2 };
-OwnArKind classify_async_result(IMFAsyncResult_ *r)
+AsyncResult *acquire_own_async_result(IMFAsyncResult_ *r, OwnArKind *kind_out)
 {
-    if (!r) return AR_INVALID;
-    void *vtbl = nullptr;
-    if (!tt_peek_ptr(r, &vtbl)) return AR_INVALID;
+    if (!r) { *kind_out = AR_INVALID; return nullptr; }
     void *own_vtbl = __atomic_load_n(&async_result_vtbl, __ATOMIC_ACQUIRE);
+    tt::ScopedRdLock l(ar_reg_shard(r));
+    void *vtbl = nullptr;
+    if (!tt_peek_ptr(r, &vtbl)) { *kind_out = AR_INVALID; return nullptr; }
     if (own_vtbl && vtbl == own_vtbl) {
         int64_t tag = 0;
-        if (!tt_peek_i64(&static_cast<const AsyncResult *>(r)->own_tag_, &tag)) return AR_INVALID;
-        return (uint64_t)tag == ar_tag(r) ? AR_OWN : AR_INVALID;
+        if (!tt_peek_i64(&static_cast<const AsyncResult *>(r)->own_tag_, &tag) || (uint64_t)tag != ar_tag(r)) {
+            *kind_out = AR_INVALID;
+            return nullptr;
+        }
+        AsyncResult *own = static_cast<AsyncResult *>(r);
+        if (!own->try_addref()) { *kind_out = AR_INVALID; return nullptr; }
+        *kind_out = AR_OWN;
+        return own;
     }
-    return AR_FOREIGN;
+    *kind_out = AR_FOREIGN;
+    return nullptr;
+}
+
+/* Validates `r`, resolves its callback (probing Invoke slot 4), and acquires a reference on `r`
+ * atomically with validation on the own-AsyncResult path so a racing Release cannot UAF. */
+bool acquire_result_for_dispatch(IMFAsyncResult_ *r, IMFAsyncCallback_ **cb_out)
+{
+    OwnArKind kind = AR_INVALID;
+    if (AsyncResult *own = acquire_own_async_result(r, &kind)) {
+        IMFAsyncCallback_ *cb = own->pCallback;
+        if (!cb || !tt_probe_com_slots(cb, { 4 }, false)) { own->Release(); return false; }
+        *cb_out = cb;
+        return true;
+    }
+    if (kind == AR_INVALID) return false;
+    if (!tt_probe_read(r, sizeof(RTWQASYNCRESULT_)) || !tt_probe_com_iface(r, 8, true)) return false;
+    IMFAsyncCallback_ *cb = nullptr;
+    memcpy(&cb, &((const RTWQASYNCRESULT_ *)r)->pCallback, sizeof(cb));
+    if (!cb || !tt_probe_com_slots(cb, { 4 }, false)) return false;
+    { tt::AppCall app; r->AddRef(); }
+    *cb_out = cb;
+    return true;
 }
 
 IMFAsyncCallback_ *result_callback(IMFAsyncResult_ *r)
 {
-    OwnArKind kind = classify_async_result(r);
-    if (kind == AR_INVALID) return nullptr;
-    if (kind == AR_OWN) {
-        IMFAsyncCallback_ *cb = static_cast<AsyncResult *>(r)->pCallback;
-        if (!cb || !tt_probe_com_iface(cb, 5, true)) return nullptr;
+    OwnArKind kind = AR_INVALID;
+    if (AsyncResult *own = acquire_own_async_result(r, &kind)) {
+        IMFAsyncCallback_ *cb = own->pCallback;
+        own->Release();
+        if (!cb || !tt_probe_com_slots(cb, { 4 }, false)) return nullptr;
         return cb;
     }
+    if (kind == AR_INVALID) return nullptr;
     if (!tt_probe_read(r, sizeof(RTWQASYNCRESULT_)) || !tt_probe_com_iface(r, 8, true)) return nullptr;
     IMFAsyncCallback_ *cb = nullptr;
     memcpy(&cb, &((const RTWQASYNCRESULT_ *)r)->pCallback, sizeof(cb));
-    if (!cb || !tt_probe_com_iface(cb, 5, true)) return nullptr;
+    if (!cb || !tt_probe_com_slots(cb, { 4 }, false)) return nullptr;
     return cb;
 }
 
@@ -255,6 +294,8 @@ void AsyncResult::publish()
 
 void AsyncResult::unreg()
 {
+    if (!__atomic_load_n(&own_tag_, __ATOMIC_ACQUIRE)) return;
+    tt::ScopedWrLock l(ar_reg_shard(this));
     __atomic_store_n(&own_tag_, 0, __ATOMIC_RELEASE);
 }
 
@@ -846,7 +887,7 @@ void invoke_async_take(IMFAsyncResult_ *r, LONG priority = 0, IMFAsyncCallback_ 
     DWORD flags = 0, queue = 1 /* RTWQ_CALLBACK_QUEUE_STANDARD */;
     IMFAsyncCallback_ *cb = cb_hint ? cb_hint : result_callback(r);
     HRESULT hr = E_FAIL;
-    if (cb) { tt::AppCall app; hr = cb->GetParameters(&flags, &queue); }   /* callers can hold their own locks */
+    if (cb && tt_probe_com_slots(cb, { 3 }, false)) { tt::AppCall app; hr = cb->GetParameters(&flags, &queue); }   /* callers can hold their own locks */
     if (hr < 0) queue = 1;
     if (put_result(queue, r, priority) < 0 && put_result(1, r, priority) < 0) {
         if (tt_probe_com_slots(r, { 2 }, false)) { tt::AppCall app; r->Release(); }
@@ -1168,6 +1209,12 @@ HRESULT tt_rtwq_startup(void)
     tt_undo_left();
     std::vector<PlatformEvBox *> listeners;
     bool set_starting = false;
+    tt::UnwindUndo start_undo(nullptr, [](void *p) {
+        if (!p) return;
+        tt::ScopedLock l(platform_lock_m);
+        platform_starting_up = false;
+        pthread_cond_broadcast(&platform_cv);
+    }, true);
     {
         tt::ScopedLock l(platform_lock_m);
         if (!in_platform_transition) {
@@ -1180,6 +1227,7 @@ HRESULT tt_rtwq_startup(void)
             if (!platform_starting_up) {
                 platform_starting_up = true;
                 set_starting = true;
+                start_undo.held((void *)1);
             }
             listeners = platform_events;
             for (auto *ev : listeners) ev->pin();
@@ -1187,12 +1235,6 @@ HRESULT tt_rtwq_startup(void)
         sync_platform_active_locked();
     }
     if (!listeners.empty() || set_starting) {
-        tt::UnwindUndo start_undo(set_starting ? (void *)1 : nullptr, [](void *p) {
-            if (!p) return;
-            tt::ScopedLock l(platform_lock_m);
-            platform_starting_up = false;
-            pthread_cond_broadcast(&platform_cv);
-        }, true);
         tt::UnwindUndo tr_undo([]() -> void * { return (void *)(intptr_t)in_platform_transition; },
                                [](void *p) { in_platform_transition = (int)(intptr_t)p; });
         in_platform_transition++;
@@ -1217,6 +1259,12 @@ HRESULT tt_rtwq_shutdown(void)
     tt_undo_left();
     std::vector<PlatformEvBox *> listeners;
     bool set_shutting = false;
+    tt::UnwindUndo shut_undo(nullptr, [](void *p) {
+        if (!p) return;
+        tt::ScopedLock l(platform_lock_m);
+        platform_shutting_down = false;
+        pthread_cond_broadcast(&platform_cv);
+    }, true);
     {
         tt::ScopedLock l(platform_lock_m);
         if (!in_platform_transition) {
@@ -1235,17 +1283,12 @@ HRESULT tt_rtwq_shutdown(void)
         if (!platform_shutting_down) {
             platform_shutting_down = true;
             set_shutting = true;
+            shut_undo.held((void *)1);
         }
         listeners = platform_events;
         for (auto *ev : listeners) ev->pin();
     }
     {
-        tt::UnwindUndo shut_undo(set_shutting ? (void *)1 : nullptr, [](void *p) {
-            if (!p) return;
-            tt::ScopedLock l(platform_lock_m);
-            platform_shutting_down = false;
-            pthread_cond_broadcast(&platform_cv);
-        }, true);
         tt::UnwindUndo tr_undo([]() -> void * { return (void *)(intptr_t)in_platform_transition; },
                                [](void *p) { in_platform_transition = (int)(intptr_t)p; });
         in_platform_transition++;
@@ -1335,15 +1378,13 @@ HRESULT tt_rtwq_create_async_result(tt::IUnknown *obj, IMFAsyncCallback_ *cb, tt
 
 void tt_rtwq_set_async_object_take(IMFAsyncResult_ *r, tt::IUnknown *obj)
 {
-    if (classify_async_result(r) == AR_OWN) {
-        AsyncResult *own = static_cast<AsyncResult *>(r);
-        if (own->try_addref()) {
-            tt::IUnknown *old = own->object;
-            own->object = obj;   /* takes ownership of caller's reference */
-            own->Release();
-            if (old && tt_probe_com_slots(old, { 2 }, false)) { tt::AppCall app; old->Release(); }
-            return;
-        }
+    OwnArKind kind = AR_INVALID;
+    if (AsyncResult *own = acquire_own_async_result(r, &kind)) {
+        tt::IUnknown *old = own->object;
+        own->object = obj;   /* takes ownership of caller's reference */
+        own->Release();
+        if (old && tt_probe_com_slots(old, { 2 }, false)) { tt::AppCall app; old->Release(); }
+        return;
     }
     if (obj && tt_probe_com_slots(obj, { 2 }, false)) { tt::AppCall app; obj->Release(); }
 }
@@ -1358,9 +1399,8 @@ HRESULT tt_rtwq_invoke_callback(IMFAsyncResult_ *result)
 {
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
     if (!result) return E_INVALIDARG;
-    IMFAsyncCallback_ *cb = result_callback(result);
-    if (!cb) return E_INVALIDARG;
-    { tt::AppCall app; result->AddRef(); }
+    IMFAsyncCallback_ *cb = nullptr;
+    if (!acquire_result_for_dispatch(result, &cb)) return E_INVALIDARG;
     invoke_async_take(result, 0, cb);
     return S_OK;
 }
@@ -1369,8 +1409,8 @@ HRESULT tt_rtwq_put_work_item(DWORD queue, LONG priority, IMFAsyncResult_ *resul
 {
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
     if (!result) return E_INVALIDARG;
-    if (!result_callback(result)) return E_INVALIDARG;
-    { tt::AppCall app; result->AddRef(); }
+    IMFAsyncCallback_ *cb = nullptr;
+    if (!acquire_result_for_dispatch(result, &cb)) return E_INVALIDARG;
     HRESULT hr = put_result(queue, result, priority);
     if (hr < 0 && tt_probe_com_slots(result, { 2 }, false)) { tt::AppCall app; result->Release(); }
     return hr;
@@ -1945,19 +1985,6 @@ static TT_FAR_FN HRESULT rtwq_put_work_item_slow(DWORD q, LONG p, IMFAsyncResult
 {
     return tt_rtwq_put_work_item(q, p, r);
 }
-#else
-struct CreateArArgs { tt::IUnknown *o; IMFAsyncCallback_ *c; tt::IUnknown *s; };
-struct PutWiArgs { DWORD q; LONG p; };
-static TT_FAR_FN uintptr_t rtwq_create_async_result_slow(uintptr_t a, uintptr_t out)
-{
-    const auto *x = (const CreateArArgs *)a;
-    return (uintptr_t)(uint32_t)tt_rtwq_create_async_result(x->o, x->c, x->s, (IMFAsyncResult_ **)out);
-}
-static TT_FAR_FN uintptr_t rtwq_put_work_item_slow(uintptr_t a, uintptr_t r)
-{
-    const auto *x = (const PutWiArgs *)a;
-    return (uintptr_t)(uint32_t)tt_rtwq_put_work_item(x->q, x->p, (IMFAsyncResult_ *)r);
-}
 #endif
 
 static WINAPI HRESULT tt_RtwqStartup(void) { return tt_rtwq_startup(); }
@@ -1970,8 +1997,7 @@ static WINAPI HRESULT tt_RtwqCreateAsyncResult(tt::IUnknown *obj, IMFAsyncCallba
 #ifdef __x86_64__
     return rtwq_create_async_result_slow(obj, cb, state, out);
 #else
-    CreateArArgs a = { obj, cb, state };
-    return (HRESULT)TT_COLD_CALL(rtwq_create_async_result_slow, &a, out);
+    return tt_rtwq_create_async_result(obj, cb, state, out);
 #endif
 }
 static WINAPI HRESULT tt_RtwqInvokeCallback(IMFAsyncResult_ *result)
@@ -1987,8 +2013,7 @@ static WINAPI HRESULT tt_RtwqPutWorkItem(DWORD queue, LONG priority, IMFAsyncRes
 #ifdef __x86_64__
     return rtwq_put_work_item_slow(queue, priority, result);
 #else
-    PutWiArgs a = { queue, priority };
-    return (HRESULT)TT_COLD_CALL(rtwq_put_work_item_slow, &a, result);
+    return tt_rtwq_put_work_item(queue, priority, result);
 #endif
 }
 static WINAPI HRESULT tt_RtwqAllocateWorkQueue(int queue_type, DWORD *queue) { return tt_rtwq_allocate_work_queue(queue_type, queue); }
