@@ -434,7 +434,9 @@ static WINAPI BOOL tt_combase_ndr_find_iface(const ProxyFileInfo_ **list, const 
         if (info.pIIDLookupRtn) {
             if (!tt_probe_read_range((const void *)info.pIIDLookupRtn, 1, &st)) return FALSE;
             int idx = 0;
-            if (info.pIIDLookupRtn(riid, &idx)) {
+            int hit = 0;
+            { tt::AppCall app; hit = info.pIIDLookupRtn(riid, &idx); }
+            if (hit) {
                 if (ppInfo) *ppInfo = f;
                 if (pIndex) *pIndex = (LONG)idx;
                 return TRUE;

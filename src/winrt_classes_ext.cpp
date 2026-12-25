@@ -26,6 +26,7 @@
 #include "util/guid.h"
 #include "util/live_com.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include "util/url_pct.h"
 #include "util/win_dir_rm.h"
 #include "util/win_path.h"
@@ -547,15 +548,15 @@ struct IVector_ : tt::IInspectable {
 };
 
 /* Helper to read raw bytes from any WinRT IBuffer (ours or guest-implemented) with full vtable probing (H2) */
-static HRESULT read_ibuffer_bytes(IBuffer_ *buf, std::vector<uint8_t> &out)
+template <class Fn>
+static HRESULT read_ibuffer_bytes_into(IBuffer_ *buf, Fn &&fn)
 {
     if (!tt_probe_com_iface(buf, 8, true)) return E_INVALIDARG;
     uint32_t len = 0;
     HRESULT hr = E_FAIL;
     { tt::AppCall app; hr = buf->get_Length(&len); }
     if (hr < 0) return hr;
-    out.clear();
-    if (len == 0) return S_OK;
+    if (len == 0) return fn(nullptr, 0);
     if (len > kMaxWinRtBytes) return E_OUTOFMEMORY;
     void *ba_raw = nullptr;
     { tt::AppCall app; hr = buf->QueryInterface(IID_IBufferByteAccess_, &ba_raw); }
@@ -570,8 +571,22 @@ static HRESULT read_ibuffer_bytes(IBuffer_ *buf, std::vector<uint8_t> &out)
     { tt::AppCall app; ba->Release(); }
     if (hr < 0) return hr;
     if (!ptr || !tt_mem_readable(ptr, len)) return E_INVALIDARG;
-    out.assign(ptr, ptr + len);
-    return S_OK;
+    return fn(ptr, len);
+}
+static HRESULT read_ibuffer_bytes(IBuffer_ *buf, tt::TryBuf &out)
+{
+    return read_ibuffer_bytes_into(buf, [&](const uint8_t *ptr, uint32_t len) -> HRESULT {
+        out = tt::TryBuf{};
+        return (!len || out.append(ptr, len)) ? S_OK : E_OUTOFMEMORY;
+    });
+}
+static HRESULT read_ibuffer_bytes(IBuffer_ *buf, std::vector<uint8_t> &out)
+{
+    return read_ibuffer_bytes_into(buf, [&](const uint8_t *ptr, uint32_t len) -> HRESULT {
+        out.clear();
+        if (len) out.assign(ptr, ptr + len);
+        return S_OK;
+    });
 }
 
 /* Concrete WinRT IBuffer + IBufferByteAccess implementation */
@@ -1950,7 +1965,7 @@ static void close_and_release_stream(tt::IInspectable *s)
 class DataWriterImpl final : public IDataWriter_ {
     LONG refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
-    std::vector<uint8_t> buf_;
+    tt::TryBuf buf_;
     int32_t unicode_encoding_ = 0; /* Utf8=0, Utf16LE=1, Utf16BE=2 */
     int32_t byte_order_ = 1;       /* LittleEndian=0, BigEndian=1 (WinRT default is BigEndian) */
     AgileComPtr<tt::IInspectable> stream_;
@@ -1968,7 +1983,7 @@ class DataWriterImpl final : public IDataWriter_ {
             {
                 tt::ScopedLock l(outer->mu_);
                 outer->closed_ = true;
-                outer->buf_.clear();
+                outer->buf_ = tt::TryBuf{};
             }
             tt::IInspectable *to_rel = outer->stream_.detach();
             close_and_release_stream(to_rel);
@@ -1982,37 +1997,38 @@ class DataWriterImpl final : public IDataWriter_ {
         size_t nsz = 0;
         return tt::checked_add(buf_.size(), add, &nsz) && nsz <= kMaxWinRtBytes;
     }
-    void append_u16_locked(uint16_t v)
+    bool append_bytes_locked(const void *p, size_t n)
     {
-        if (byte_order_ == 1) {
-            buf_.push_back((uint8_t)(v >> 8));
-            buf_.push_back((uint8_t)(v & 0xFF));
-        } else {
-            buf_.push_back((uint8_t)(v & 0xFF));
-            buf_.push_back((uint8_t)(v >> 8));
-        }
+        return can_append_locked(n) && buf_.append(p, n);
     }
-    void append_u32_locked(uint32_t v)
+    bool append_u16_locked(uint16_t v)
     {
-        if (byte_order_ == 1) {
-            buf_.push_back((uint8_t)(v >> 24));
-            buf_.push_back((uint8_t)((v >> 16) & 0xFF));
-            buf_.push_back((uint8_t)((v >> 8) & 0xFF));
-            buf_.push_back((uint8_t)(v & 0xFF));
-        } else {
-            buf_.push_back((uint8_t)(v & 0xFF));
-            buf_.push_back((uint8_t)((v >> 8) & 0xFF));
-            buf_.push_back((uint8_t)((v >> 16) & 0xFF));
-            buf_.push_back((uint8_t)(v >> 24));
-        }
+        uint8_t b[2];
+        if (byte_order_ == 1) { b[0] = (uint8_t)(v >> 8); b[1] = (uint8_t)(v & 0xFF); }
+        else { b[0] = (uint8_t)(v & 0xFF); b[1] = (uint8_t)(v >> 8); }
+        return append_bytes_locked(b, 2);
     }
-    void append_u64_locked(uint64_t v)
+    bool append_u32_locked(uint32_t v)
     {
+        uint8_t b[4];
         if (byte_order_ == 1) {
-            for (int i = 7; i >= 0; --i) buf_.push_back((uint8_t)((v >> (i * 8)) & 0xFF));
+            b[0] = (uint8_t)(v >> 24); b[1] = (uint8_t)((v >> 16) & 0xFF);
+            b[2] = (uint8_t)((v >> 8) & 0xFF); b[3] = (uint8_t)(v & 0xFF);
         } else {
-            for (int i = 0; i < 8; ++i) buf_.push_back((uint8_t)((v >> (i * 8)) & 0xFF));
+            b[0] = (uint8_t)(v & 0xFF); b[1] = (uint8_t)((v >> 8) & 0xFF);
+            b[2] = (uint8_t)((v >> 16) & 0xFF); b[3] = (uint8_t)(v >> 24);
         }
+        return append_bytes_locked(b, 4);
+    }
+    bool append_u64_locked(uint64_t v)
+    {
+        uint8_t b[8];
+        if (byte_order_ == 1) {
+            for (int i = 0; i < 8; ++i) b[i] = (uint8_t)((v >> ((7 - i) * 8)) & 0xFF);
+        } else {
+            for (int i = 0; i < 8; ++i) b[i] = (uint8_t)((v >> (i * 8)) & 0xFF);
+        }
+        return append_bytes_locked(b, 8);
     }
     ~DataWriterImpl()
     {
@@ -2099,72 +2115,79 @@ public:
     {
         tt::ScopedLock l(mu_);
         if (closed_) return RO_E_CLOSED_;
-        if (!can_append_locked(1)) return E_OUTOFMEMORY;
-        buf_.push_back(value);
-        return S_OK;
+        return append_bytes_locked(&value, 1) ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI WriteBytes(uint32_t valueSize, const uint8_t *value) override
     {
         if (valueSize > 0 && (!value || !tt_mem_readable(value, valueSize))) return E_POINTER;
         if (valueSize > kMaxWinRtBytes) return E_OUTOFMEMORY;
-        std::vector<uint8_t> tmp;
-        if (valueSize > 0) tmp.assign(value, value + valueSize);
+        tt::TryBuf tmp;
+        if (valueSize > 0 && !tmp.append(value, valueSize)) return E_OUTOFMEMORY;
         tt::ScopedLock l(mu_);
         if (closed_) return RO_E_CLOSED_;
-        if (tmp.empty()) return S_OK;
+        if (!tmp.size()) return S_OK;
         if (!can_append_locked(tmp.size())) return E_OUTOFMEMORY;
-        buf_.insert(buf_.end(), tmp.begin(), tmp.end());
+        if (!buf_.size()) buf_.swap(tmp);
+        else if (!buf_.append(tmp.data(), tmp.size())) return E_OUTOFMEMORY;
         return S_OK;
     }
     HRESULT WINAPI WriteBuffer(IBuffer_ *buffer) override
     {
-        std::vector<uint8_t> tmp;
+        tt::TryBuf tmp;
         HRESULT hr = read_ibuffer_bytes(buffer, tmp);
         if (hr < 0) return hr;
         tt::ScopedLock l(mu_);
         if (closed_) return RO_E_CLOSED_;
+        if (!tmp.size()) return S_OK;
         if (!can_append_locked(tmp.size())) return E_OUTOFMEMORY;
-        buf_.insert(buf_.end(), tmp.begin(), tmp.end());
+        if (!buf_.size()) buf_.swap(tmp);
+        else if (!buf_.append(tmp.data(), tmp.size())) return E_OUTOFMEMORY;
         return S_OK;
     }
     HRESULT WINAPI WriteBufferRange(IBuffer_ *buffer, uint32_t start, uint32_t count) override
     {
-        std::vector<uint8_t> tmp;
+        tt::TryBuf tmp;
         HRESULT hr = read_ibuffer_bytes(buffer, tmp);
         if (hr < 0) return hr;
         uint64_t end = 0;
         if (!tt::checked_add((uint64_t)start, (uint64_t)count, &end) || end > tmp.size()) return E_BOUNDS;
         tt::ScopedLock l(mu_);
         if (closed_) return RO_E_CLOSED_;
-        if (!can_append_locked(count)) return E_OUTOFMEMORY;
-        buf_.insert(buf_.end(), tmp.begin() + start, tmp.begin() + (size_t)end);
-        return S_OK;
+        if (!count) return S_OK;
+        return append_bytes_locked(tmp.data() + start, count) ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI WriteBoolean(uint8_t value) override
     {
         tt::ScopedLock l(mu_);
         if (closed_) return RO_E_CLOSED_;
-        if (!can_append_locked(1)) return E_OUTOFMEMORY;
-        buf_.push_back(value ? 1 : 0);
-        return S_OK;
+        uint8_t b = value ? 1 : 0;
+        return append_bytes_locked(&b, 1) ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI WriteGuid(GUID value) override
     {
         tt::ScopedLock l(mu_);
         if (closed_) return RO_E_CLOSED_;
-        if (!can_append_locked(16)) return E_OUTOFMEMORY;
-        append_u32_locked(value.d1);
-        append_u16_locked(value.d2);
-        append_u16_locked(value.d3);
-        buf_.insert(buf_.end(), value.d4, value.d4 + 8);
-        return S_OK;
+        uint8_t g[16];
+        if (byte_order_ == 1) {
+            g[0] = (uint8_t)(value.d1 >> 24); g[1] = (uint8_t)((value.d1 >> 16) & 0xFF);
+            g[2] = (uint8_t)((value.d1 >> 8) & 0xFF); g[3] = (uint8_t)(value.d1 & 0xFF);
+            g[4] = (uint8_t)(value.d2 >> 8); g[5] = (uint8_t)(value.d2 & 0xFF);
+            g[6] = (uint8_t)(value.d3 >> 8); g[7] = (uint8_t)(value.d3 & 0xFF);
+        } else {
+            g[0] = (uint8_t)(value.d1 & 0xFF); g[1] = (uint8_t)((value.d1 >> 8) & 0xFF);
+            g[2] = (uint8_t)((value.d1 >> 16) & 0xFF); g[3] = (uint8_t)(value.d1 >> 24);
+            g[4] = (uint8_t)(value.d2 & 0xFF); g[5] = (uint8_t)(value.d2 >> 8);
+            g[6] = (uint8_t)(value.d3 & 0xFF); g[7] = (uint8_t)(value.d3 >> 8);
+        }
+        memcpy(g + 8, value.d4, 8);
+        return append_bytes_locked(g, 16) ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT WINAPI WriteInt16(int16_t value) override { tt::ScopedLock l(mu_); if (closed_) return RO_E_CLOSED_; if (!can_append_locked(2)) return E_OUTOFMEMORY; append_u16_locked((uint16_t)value); return S_OK; }
-    HRESULT WINAPI WriteInt32(int32_t value) override { tt::ScopedLock l(mu_); if (closed_) return RO_E_CLOSED_; if (!can_append_locked(4)) return E_OUTOFMEMORY; append_u32_locked((uint32_t)value); return S_OK; }
-    HRESULT WINAPI WriteInt64(int64_t value) override { tt::ScopedLock l(mu_); if (closed_) return RO_E_CLOSED_; if (!can_append_locked(8)) return E_OUTOFMEMORY; append_u64_locked((uint64_t)value); return S_OK; }
-    HRESULT WINAPI WriteUInt16(uint16_t value) override { tt::ScopedLock l(mu_); if (closed_) return RO_E_CLOSED_; if (!can_append_locked(2)) return E_OUTOFMEMORY; append_u16_locked(value); return S_OK; }
-    HRESULT WINAPI WriteUInt32(uint32_t value) override { tt::ScopedLock l(mu_); if (closed_) return RO_E_CLOSED_; if (!can_append_locked(4)) return E_OUTOFMEMORY; append_u32_locked(value); return S_OK; }
-    HRESULT WINAPI WriteUInt64(uint64_t value) override { tt::ScopedLock l(mu_); if (closed_) return RO_E_CLOSED_; if (!can_append_locked(8)) return E_OUTOFMEMORY; append_u64_locked(value); return S_OK; }
+    HRESULT WINAPI WriteInt16(int16_t value) override { tt::ScopedLock l(mu_); if (closed_) return RO_E_CLOSED_; return append_u16_locked((uint16_t)value) ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI WriteInt32(int32_t value) override { tt::ScopedLock l(mu_); if (closed_) return RO_E_CLOSED_; return append_u32_locked((uint32_t)value) ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI WriteInt64(int64_t value) override { tt::ScopedLock l(mu_); if (closed_) return RO_E_CLOSED_; return append_u64_locked((uint64_t)value) ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI WriteUInt16(uint16_t value) override { tt::ScopedLock l(mu_); if (closed_) return RO_E_CLOSED_; return append_u16_locked(value) ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI WriteUInt32(uint32_t value) override { tt::ScopedLock l(mu_); if (closed_) return RO_E_CLOSED_; return append_u32_locked(value) ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI WriteUInt64(uint64_t value) override { tt::ScopedLock l(mu_); if (closed_) return RO_E_CLOSED_; return append_u64_locked(value) ? S_OK : E_OUTOFMEMORY; }
     HRESULT WINAPI WriteSingle(float value) override
     {
         uint32_t bits = 0;
@@ -2188,31 +2211,33 @@ public:
         {
             tt::ScopedLock l(mu_);
             if (closed_) return RO_E_CLOSED_;
-            if (unicode_encoding_ == 0) {
-                std::string utf8 = tt_u16_to_utf8(u);
-                if (!can_append_locked(utf8.size())) return E_OUTOFMEMORY;
-                buf_.insert(buf_.end(), (const uint8_t *)utf8.data(), (const uint8_t *)utf8.data() + utf8.size());
-                cu = (uint32_t)utf8.size();
-            } else if (unicode_encoding_ == 1) {
+            if (unicode_encoding_ == 1) {
                 size_t nb = 0;
-                if (!tt::checked_mul(u.size(), (size_t)2, &nb) || !can_append_locked(nb)) return E_OUTOFMEMORY;
-                for (char16_t ch : u) {
-                    buf_.push_back((uint8_t)(ch & 0xFF));
-                    buf_.push_back((uint8_t)(ch >> 8));
-                }
+                if (!tt::checked_mul(u.size(), (size_t)2, &nb) || !append_bytes_locked(u.data(), nb)) return E_OUTOFMEMORY;
                 cu = (uint32_t)u.size();
             } else if (unicode_encoding_ == 2) {
                 size_t nb = 0;
                 if (!tt::checked_mul(u.size(), (size_t)2, &nb) || !can_append_locked(nb)) return E_OUTOFMEMORY;
+                tt::TryBuf enc;
+                uint8_t chunk[512];
+                size_t ci = 0;
                 for (char16_t ch : u) {
-                    buf_.push_back((uint8_t)(ch >> 8));
-                    buf_.push_back((uint8_t)(ch & 0xFF));
+                    chunk[ci++] = (uint8_t)(ch >> 8);
+                    chunk[ci++] = (uint8_t)(ch & 0xFF);
+                    if (ci == sizeof(chunk)) {
+                        if (!enc.append(chunk, ci)) return E_OUTOFMEMORY;
+                        ci = 0;
+                    }
+                }
+                if (ci && !enc.append(chunk, ci)) return E_OUTOFMEMORY;
+                if (enc.size()) {
+                    if (!buf_.size()) buf_.swap(enc);
+                    else if (!buf_.append(enc.data(), enc.size())) return E_OUTOFMEMORY;
                 }
                 cu = (uint32_t)u.size();
             } else {
                 std::string utf8 = tt_u16_to_utf8(u);
-                if (!can_append_locked(utf8.size())) return E_OUTOFMEMORY;
-                buf_.insert(buf_.end(), (const uint8_t *)utf8.data(), (const uint8_t *)utf8.data() + utf8.size());
+                if (!append_bytes_locked(utf8.data(), utf8.size())) return E_OUTOFMEMORY;
                 cu = (uint32_t)utf8.size();
             }
         }
@@ -2241,7 +2266,7 @@ public:
             tt::ScopedLock l(mu_);
             return closed_ ? RO_E_CLOSED_ : (HRESULT)0x800710DD /* HRESULT_FROM_WIN32(ERROR_INVALID_OPERATION) */;
         }
-        std::vector<uint8_t> pending;
+        tt::TryBuf pending;
         bool was_closed = false;
         {
             tt::ScopedLock l(mu_);
@@ -2251,7 +2276,7 @@ public:
         if (was_closed) { { tt::AppCall app; stm->Release(); } return RO_E_CLOSED_; }
         HRESULT whr = S_OK;
         uint32_t written = (uint32_t)pending.size();
-        if (!pending.empty()) {
+        if (pending.size()) {
             IOutputStream_wr_ *os = nullptr;
             HRESULT qhr = E_FAIL;
             { tt::AppCall app; qhr = stm->QueryInterface(IID_IOutputStream_wr_, (void **)&os); }
@@ -2261,7 +2286,7 @@ public:
                     whr = E_UNEXPECTED_;
                     written = 0;
                 } else {
-                    auto *b = BufferImpl::make(pending);
+                    auto *b = BufferImpl::make((uint32_t)pending.size(), pending.data(), (uint32_t)pending.size());
                     if (!b) {
                         whr = E_OUTOFMEMORY;
                         written = 0;
@@ -2386,7 +2411,7 @@ public:
         {
             tt::ScopedLock l(mu_);
             if (closed_) return RO_E_CLOSED_;
-            std::vector<uint8_t> tmp;
+            tt::TryBuf tmp;
             tmp.swap(buf_);
             /* Windows DataWriter starts with a non-zero default buffer capacity (wintypes.c:1826, 1866) */
             uint32_t cap = tmp.size() < 4096u ? 4096u : (uint32_t)tmp.size();
@@ -2587,7 +2612,7 @@ class PropertyValueImpl final : public IPropertyValue_ {
         WinRtRect rc;
     } scalar_ = {};
     HSTRING hstr_ = nullptr;
-    std::vector<uint8_t> raw_arr_;
+    tt::TryBuf raw_arr_;
     uint32_t arr_count_ = 0;
     std::vector<HSTRING> hstr_arr_;
     std::vector<tt::IInspectable *> obj_arr_;
@@ -2706,11 +2731,13 @@ public:
     template <class T>
     HRESULT set_pod_array(uint32_t count, const T *src)
     {
-        if (count == 0) { arr_count_ = 0; return S_OK; }
+        if (count == 0) { raw_arr_ = tt::TryBuf{}; arr_count_ = 0; return S_OK; }
         size_t bytes = 0;
-        if (!tt::checked_mul((size_t)count, sizeof(T), &bytes) || bytes > 64u * 1024u * 1024u) return E_OUTOFMEMORY;
+        if (!tt::checked_mul((size_t)count, sizeof(T), &bytes) || bytes > kMaxWinRtBytes) return E_OUTOFMEMORY;
         if (!src || !tt_mem_readable(src, bytes)) return E_POINTER;
-        raw_arr_.assign((const uint8_t *)src, (const uint8_t *)src + bytes);
+        tt::TryBuf next;
+        if (!next.append(src, bytes)) return E_OUTOFMEMORY;
+        raw_arr_.swap(next);
         arr_count_ = count;
         return S_OK;
     }
@@ -19662,14 +19689,15 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
         out.reserve(s.size());
         for (size_t i = 0; i < s.size(); i++) {
             if (s[i] == u'&') {
-                size_t semi = s.find(u';', i + 1);
-                if (semi != std::u16string::npos && semi - i <= 10) {
-                    std::u16string ent = s.substr(i + 1, semi - i - 1);
-                    if (ent == u"amp") { out.push_back(u'&'); i = semi; continue; }
-                    if (ent == u"lt") { out.push_back(u'<'); i = semi; continue; }
-                    if (ent == u"gt") { out.push_back(u'>'); i = semi; continue; }
-                    if (ent == u"quot") { out.push_back(u'"'); i = semi; continue; }
-                    if (ent == u"apos") { out.push_back(u'\''); i = semi; continue; }
+                size_t semi = i + 1;
+                while (semi < s.size() && semi - i <= 10 && s[semi] != u';') semi++;
+                if (semi < s.size() && semi - i <= 10 && s[semi] == u';') {
+                    size_t elen = semi - i - 1;
+                    if (elen == 3 && s.compare(i + 1, 3, u"amp") == 0) { out.push_back(u'&'); i = semi; continue; }
+                    if (elen == 2 && s.compare(i + 1, 2, u"lt") == 0) { out.push_back(u'<'); i = semi; continue; }
+                    if (elen == 2 && s.compare(i + 1, 2, u"gt") == 0) { out.push_back(u'>'); i = semi; continue; }
+                    if (elen == 4 && s.compare(i + 1, 4, u"quot") == 0) { out.push_back(u'"'); i = semi; continue; }
+                    if (elen == 4 && s.compare(i + 1, 4, u"apos") == 0) { out.push_back(u'\''); i = semi; continue; }
                 }
             }
             out.push_back(s[i]);

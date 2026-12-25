@@ -14,6 +14,7 @@
  */
 #include "titania.h"
 #include "util/com_alloc.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/win_id.h"
 #include "winrt.h"
@@ -633,15 +634,26 @@ static WINAPI HRESULT tt_InternalIrotRegister(const MonikerComparisonData_ *mk_d
     else api<void (WINAPI *)(FILETIME_ *)>("kernel32", "GetSystemTimeAsFileTime")(&e.time);
     e.flags = flags;
     bool dup = false;
+    DWORD ck = 0;
     {
         tt::ScopedLock l(g_irot_lock);
         for (const auto &ex : g_irot_entries) if (ex.key == e.key) { dup = true; break; }
-        e.cookie = g_irot_next_cookie++;
-        if (!e.cookie) e.cookie = g_irot_next_cookie++;
-        *cookie = e.cookie;
+        ck = g_irot_next_cookie++;
+        if (!ck) ck = g_irot_next_cookie++;
+        e.cookie = ck;
         g_irot_entries.push_back(std::move(e));
     }
-    if (ctxt_handle) *ctxt_handle = (void *)(uintptr_t)*cookie;
+    if (!tt_poke(cookie, ck) || (ctxt_handle && !tt_poke(ctxt_handle, (void *)(uintptr_t)ck))) {
+        tt::ScopedLock l(g_irot_lock);
+        for (size_t i = 0; i < g_irot_entries.size(); i++) {
+            if (g_irot_entries[i].cookie == ck) {
+                if (i + 1 < g_irot_entries.size()) g_irot_entries[i] = std::move(g_irot_entries.back());
+                g_irot_entries.pop_back();
+                break;
+            }
+        }
+        return E_INVALIDARG;
+    }
     return dup ? (HRESULT)0x000401E7 /* MK_S_MONIKERALREADYREGISTERED */ : S_OK;
 }
 

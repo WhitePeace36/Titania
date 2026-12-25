@@ -12,6 +12,7 @@
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
 #include "util/call_refs.h"
+#include "util/try_alloc.h"
 #include <vector>
 
 using namespace shl;
@@ -467,9 +468,13 @@ static WINAPI HRESULT tt_SHReadDataBlockList(IStream_ *s, DBH **list)
     if (!tt_probe_com_iface(s, 4, true) || !list || !tt_mem_writable(list, sizeof(*list))) return E_INVALIDARG;
     if (*list) { tt_LocalFree(*list); *list = nullptr; }
     /* the items are laid out as SHAddDataBlock would (containers for odd sizes, ~0 signatures
-     * dropped) in one buffer and allocated once at the end: linear in the item count (review M3;
-     * bug: one SHAddDataBlock per item walked and reallocated the whole list, 80k items took seconds) */
-    std::vector<BYTE> out, buf;
+     * dropped) in one fallible buffer and allocated once at the end: linear in the item count */
+    constexpr size_t kMaxDataBlockListBytes = 0x10000000u; /* 256 MiB cap (matches WrapperStream) */
+    tt::CallRefs refs;
+    auto *out = new (std::nothrow) tt::TryBuf();
+    if (!out) return E_OUTOFMEMORY;
+    refs.hold(out, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
+    BYTE *scratch = nullptr;
     HRESULT hr = S_OK;
     for (;;) {
         DWORD size = 0;
@@ -489,26 +494,37 @@ static WINAPI HRESULT tt_SHReadDataBlockList(IStream_ *s, DBH **list)
             break;
         }
         if (size < sizeof(DBH)) continue;
-        buf.resize(size);
-        ((DBH *)buf.data())->size = size;
-        { tt::AppCall app; hr = s->Read(buf.data() + 4, size - 4, &got); }
+        if (!scratch) {
+            scratch = (BYTE *)malloc(sizeof(DBH) + 0x10000u);
+            if (!scratch) { hr = E_OUTOFMEMORY; break; }
+            refs.hold(scratch, free);
+        }
+        BYTE *item = scratch + sizeof(DBH);
+        memcpy(item, &size, sizeof size);
+        { tt::AppCall app; hr = s->Read(item + 4, size - 4, &got); }
         if (FAILED(hr) || got != size - 4) break;
-        if (((DBH *)buf.data())->sig == DB_CONTAINER) continue;   /* SHAddDataBlock refuses these */
+        DWORD sig = 0;
+        memcpy(&sig, item + 4, sizeof sig);
+        if (sig == DB_CONTAINER) continue;   /* SHAddDataBlock refuses these */
         DWORD slot = size & 3 ? ((size + 3) & ~3u) + (DWORD)sizeof(DBH) : size;
         size_t next_sz = 0, with_term = 0;
-        if (!tt::checked_add(out.size(), (size_t)slot, &next_sz) ||
-            !tt::checked_add(next_sz, (size_t)4, &with_term) || with_term > 0xffffffffu) {
+        if (!tt::checked_add(out->size(), (size_t)slot, &next_sz) ||
+            !tt::checked_add(next_sz, (size_t)4, &with_term) || with_term > kMaxDataBlockListBytes) {
             hr = E_OUTOFMEMORY; break;
         }
-        size_t at = out.size();
-        out.resize(next_sz, 0);
-        BYTE *dst = out.data() + at;
-        if (slot != size) { DBH c = { slot, DB_CONTAINER }; memcpy(dst, &c, sizeof c); dst += sizeof c; }
-        memcpy(dst, buf.data(), size);
+        if (slot != size) {
+            DBH c = { slot, DB_CONTAINER };
+            memcpy(scratch, &c, sizeof c);
+            size_t pad = (size_t)slot - sizeof(DBH) - size;
+            if (pad) memset(item + size, 0, pad);
+            if (!out->append(scratch, slot)) { hr = E_OUTOFMEMORY; break; }
+        } else {
+            if (!out->append(item, size)) { hr = E_OUTOFMEMORY; break; }
+        }
     }
-    if (!out.empty() && out.size() <= 0xffffffffu - 4) {
-        if (DBH *l = (DBH *)tt_LocalAlloc(0x40 /* LMEM_ZEROINIT */, out.size() + 4)) {
-            memcpy(l, out.data(), out.size());
+    if (hr != E_OUTOFMEMORY && out->size() && out->size() <= kMaxDataBlockListBytes - 4) {
+        if (DBH *l = (DBH *)tt_LocalAlloc(0x40 /* LMEM_ZEROINIT */, out->size() + 4)) {
+            memcpy(l, out->data(), out->size());
             *list = l;
         } else if (SUCCEEDED(hr)) hr = E_OUTOFMEMORY;
     }

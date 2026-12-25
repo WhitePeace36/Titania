@@ -575,7 +575,8 @@ bool tt_object_sd_export(tt_object *o, std::string *out, size_t room)
     snprintf(bn, sizeof bn, "sd-%u-%u", (unsigned)getpid(), __atomic_add_fetch(&sd_seq, 1u, __ATOMIC_RELAXED));
     int n = snprintf(p, sizeof p, "%s/%s", dir, bn);
     if (n <= 0 || (size_t)n >= sizeof p) return true;
-    int fd = open(p, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+    int fd;
+    do { fd = open(p, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return true;
     size_t off = 0;
     while (off < st.size()) {
@@ -609,7 +610,10 @@ void tt_object_sd_import(tt_object *o, const char *b64)
     std::vector<uint8_t> raw;
     if (!strncmp(b64, "@sd:", 4)) {
         char p[PATH_MAX];
-        int fd = sd_spill_path(b64, p) ? open(p, O_RDONLY | O_NOFOLLOW | O_CLOEXEC) : -1;
+        int fd = -1;
+        if (sd_spill_path(b64, p)) {
+            do { fd = open(p, O_RDONLY | O_NOFOLLOW | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+        }
         struct stat st;
         if (fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid()) {
             unlink(p);

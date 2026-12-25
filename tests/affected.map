@@ -13162,3 +13162,9 @@ src/rtl_env.cpp                      ^test_h11_w3c_crt_p2_1440\b
 src/rtl.cpp                          ^test_h11_w3c_crt_p2_1440\b
 src/rtl_ext.cpp                      ^test_h11_w3c_crt_p2_1440\b
 tests/test_h11_w3c_crt_p2_1440.c     ^test_h11_w3c_crt_p2_1440\b
+src/shlwapi_stream.cpp               ^test_h11_w3d_shl_com_1440\b
+src/winrt_classes_ext.cpp            ^test_h11_w3d_shl_com_1440\b
+src/combase_ext.cpp                  ^test_h11_w3d_shl_com_1440\b
+src/combase_proxy_ext.cpp            ^test_h11_w3d_shl_com_1440\b
+src/security_objects.cpp             ^test_h11_w3d_shl_com_1440\b
+tests/test_h11_w3d_shl_com_1440.c    ^test_h11_w3d_shl_com_1440\b
