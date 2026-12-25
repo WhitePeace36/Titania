@@ -926,9 +926,16 @@ int tt_module_hold(HMODULE h, int d)
         tt_module *m = find();
         if (!m) return 0;
         if (m->builtin || m->pinned || m == tt_main_module) return -1;
+        if (d > 0) {
+            if (__atomic_load_n(&collecting, __ATOMIC_SEQ_CST)) continue;
+            if (!module_ref_above_0(m, d)) return 0;
+            ldr_sync_refs(m);
+            return 1;
+        }
         const bool cycles = __atomic_load_n(&import_cycles, __ATOMIC_SEQ_CST);
-        if ((d > 0 ? !__atomic_load_n(&collecting, __ATOMIC_SEQ_CST) : !cycles) && module_ref_above_0(m, d)) { ldr_sync_refs(m); return 1; }
-        if (d < 0) { if (cycles) break; return -1; }
+        if (!cycles && module_ref_above_0(m, d)) { ldr_sync_refs(m); return 1; }
+        if (cycles) break;
+        return -1;
     }
     if (pthread_mutex_trylock(&tt_loader_lock)) return -2;
     tt_module *m = find();

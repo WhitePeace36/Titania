@@ -10,11 +10,13 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/magic.h>
 #include <stdio.h>
 #include <string.h>
 #include <string>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/vfs.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -69,7 +71,7 @@ bool tt_write_file_atomic(const char *path, const void *data, size_t n, unsigned
         snprintf(sfx, sizeof sfx, ".tt-tmp.%016llx", static_cast<unsigned long long>(random_u64()));
         if (base_len <= 220) tmp = std::string(path) + sfx;
         else tmp = std::string(path, dir_len) + sfx;
-        fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, create_mode);
+        fd = open(tmp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, create_mode);
         if (fd >= 0) break;
         if (errno != EEXIST) return false;
     }
@@ -82,7 +84,20 @@ bool tt_write_file_atomic(const char *path, const void *data, size_t n, unsigned
     size_t done = 0;
     bool ok = true;
     int saved_err = 0;
-    while (done < n) {
+    /* CRS-1: pre-back small tmpfs files with 4 KB pages via tt_fd_fill before writing so tmpfs huge=always
+     * does not fault a 2 MiB huge page for tiny atomic caches (vk-gpu-names, pipe sidecars, long SDs). */
+    if (n > 0) {
+        struct stat tst;
+        struct statfs sf;
+        if (fstat(fd, &tst) == 0 && tst.st_blksize > 4096 && n < static_cast<size_t>(tst.st_blksize) &&
+            fstatfs(fd, &sf) == 0 && sf.f_type == TMPFS_MAGIC) {
+            if (!tt_fd_fill(fd, n)) {
+                saved_err = errno;
+                ok = false;
+            }
+        }
+    }
+    while (ok && done < n) {
         ssize_t w = write(fd, p + done, n - done);
         if (w < 0) {
             if (errno == EINTR) continue;

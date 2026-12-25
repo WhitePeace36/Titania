@@ -4851,6 +4851,15 @@ extern "C" const void *tt_builtin_thunk_target(const void *p)
     }
     return p;
 }
+extern "C" bool tt_image_proc_is_versioned(const void *fn)
+{
+    if (!is_code(fn)) return false;
+    for (tt_image_proc_table *t = image_proc_tables; t; t = t->next) {
+        if (strcmp(t->dll, "comctl32")) continue;
+        for (size_t i = 0; i < t->count; i++) if (t->fn[i] == fn) return true;
+    }
+    return false;
+}
 extern "C" const void *tt_image_proc(const void *fn)
 {
     if (!is_code(fn)) return fn;
@@ -4861,11 +4870,17 @@ extern "C" const void *tt_image_proc(const void *fn)
         size_t k = 0;   /* its number among the DLL's, as image_procs_visit counts */
         image_procs_visit(t->dll, [&](size_t n, void *f) { if (f == fn && !k) k = n + 1; });
         int nd = __atomic_load_n(&lazy_dir_count, __ATOMIC_ACQUIRE);
+        const char *want = !strcmp(t->dll, "comctl32") && comctl32_v6_active() ? "comctl32_v6" : t->dll;
+        const lazy_dir *fallback = nullptr;
         for (int j = 0; j < nd; j++) {
             const lazy_dir &d = lazy_dirs[j];
-            if (k && k <= d.layout.n_procs && !strcmp(eat_dll_stem(d.lname), t->dll))
+            if (!k || k > d.layout.n_procs || strcmp(eat_dll_stem(d.lname), t->dll)) continue;
+            if (!strcmp(d.lname, want))
                 return d.base + d.layout.thunk_end - (TT_64 ? 2u * LAZY_THUNK : LAZY_THUNK) - (d.layout.n_procs - (k - 1)) * LAZY_THUNK;
+            if (!fallback) fallback = &d;
         }
+        if (fallback)
+            return fallback->base + fallback->layout.thunk_end - (TT_64 ? 2u * LAZY_THUNK : LAZY_THUNK) - (fallback->layout.n_procs - (k - 1)) * LAZY_THUNK;
         /* that DLL is not loaded: a later table may name a loaded one (the apartment window: ole32 and combase) */
     }
     return fn;
@@ -6375,10 +6390,14 @@ enum DllOverride : uint8_t {
     OVR_BUILTIN_NATIVE,  /* b,n / builtin,native */
     OVR_DISABLED,        /* d / disabled / empty */
 };
-static void parse_dll_override_env(const char *env, const char *lname, DllOverride &mode, uint8_t &best_spec)
+struct DllOvrRule {
+    std::string pattern;   /* lowercase pattern (without trailing '*' for spec==2; empty for spec==1) */
+    DllOverride mode;
+    uint8_t spec;          /* 1 = "*", 2 = "prefix*", 3 = exact */
+};
+static void collect_dll_override_rules(const char *env, std::vector<DllOvrRule> &out)
 {
     if (!env || !*env) return;
-    size_t llen = strlen(lname);
     for (const char *g = env; *g;) {
         const char *ge = strchr(g, ';'); if (!ge) ge = g + strlen(g);
         const char *eq = (const char *)memchr(g, '=', (size_t)(ge - g));
@@ -6426,14 +6445,22 @@ static void parse_dll_override_env(const char *env, const char *lname, DllOverri
                     if (l > 1 && ns[0] == '*') { ns++; l--; }
                     if (l > 4 && !strncasecmp(ns + l - 4, ".dll", 4)) l -= 4;
                     bool star = l && ns[l - 1] == '*';
-                    uint8_t spec = 0;
+                    DllOvrRule rule{};
+                    rule.mode = parsed;
                     if (star) {
-                        if (l == 1) spec = 1;
-                        else if (!strncasecmp(lname, ns, l - 1)) spec = 2;
-                    } else if (llen == l && !strncasecmp(lname, ns, l)) {
-                        spec = 3;
+                        if (l == 1) {
+                            rule.spec = 1;
+                        } else {
+                            rule.spec = 2;
+                            rule.pattern.assign(ns, l - 1);
+                            for (char &ch : rule.pattern) ch = (char)tt_ascii_tolower((unsigned char)ch);
+                        }
+                    } else if (l) {
+                        rule.spec = 3;
+                        rule.pattern.assign(ns, l);
+                        for (char &ch : rule.pattern) ch = (char)tt_ascii_tolower((unsigned char)ch);
                     }
-                    if (spec && spec >= best_spec) { mode = parsed; best_spec = spec; }
+                    if (rule.spec) out.push_back(std::move(rule));
                     n = ne + 1;
                 }
             }
@@ -6441,25 +6468,83 @@ static void parse_dll_override_env(const char *env, const char *lname, DllOverri
         g = *ge ? ge + 1 : ge;
     }
 }
-static DllOverride dll_override_mode(const char *lname)
+static DllOverride eval_dll_override_rules(const std::vector<DllOvrRule> &rules, const char *lname)
 {
+    if (rules.empty()) return OVR_NONE;
     DllOverride mode = OVR_NONE;
     uint8_t best_spec = 0;
-    parse_dll_override_env(getenv("WINEDLLOVERRIDES"), lname, mode, best_spec);
-    if (tt_peb) {
+    size_t llen = strlen(lname);
+    for (const DllOvrRule &r : rules) {
+        if (r.spec < best_spec) continue;
+        bool hit = (r.spec == 1) ||
+                   (r.spec == 2 && llen >= r.pattern.size() && !strncasecmp(lname, r.pattern.data(), r.pattern.size())) ||
+                   (r.spec == 3 && llen == r.pattern.size() && !strncasecmp(lname, r.pattern.data(), llen));
+        if (hit) { mode = r.mode; best_spec = r.spec; }
+    }
+    return mode;
+}
+extern uint64_t tt_env_generation(void);   /* process_env.cpp */
+struct DllOvrKey {
+    uint64_t gen;
+    void *peb, *pp, *env;
+    uintptr_t env_sz, env_ver;
+    bool operator==(const DllOvrKey &o) const
+    {
+        return gen == o.gen && peb == o.peb && pp == o.pp && env == o.env && env_sz == o.env_sz && env_ver == o.env_ver;
+    }
+};
+static DllOvrKey dll_ovr_env_key(void)
+{
+    uint8_t *peb = tt_thread_has_teb() ? *(uint8_t *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
+    DllOvrKey k{ tt_env_generation(), peb, nullptr, nullptr, 0, 0 };
+    if (peb && tt_peek_ptr(peb + PEB_ProcessParameters, &k.pp) && k.pp) {
+        auto *pp = (RTL_USER_PROCESS_PARAMETERS *)k.pp;
+        void *sz = nullptr, *ver = nullptr;
+        tt_peek_ptr(&pp->Environment, &k.env);
+        if (tt_peek_ptr(&pp->EnvironmentSize, &sz)) k.env_sz = (uintptr_t)sz;
+        if (tt_peek_ptr(&pp->EnvironmentVersion, &ver)) k.env_ver = (uintptr_t)ver;
+    }
+    return k;
+}
+static DllOverride dll_override_mode(const char *lname)
+{
+    /* H8HP-7: cache parsed override rules keyed by guest env generation + live PEB environment state. */
+    static pthread_mutex_t ovr_lock = PTHREAD_MUTEX_INITIALIZER;
+    static bool ovr_valid = false;
+    static DllOvrKey ovr_key{};
+    static std::vector<DllOvrRule> ovr_rules;
+    static const std::string host_wine = [] { const char *e = getenv("WINEDLLOVERRIDES"); return e ? std::string(e) : std::string(); }();
+    static const std::string host_tt = [] { const char *e = getenv("TITANIA_DLLOVERRIDES"); return e ? std::string(e) : std::string(); }();
+
+    DllOvrKey k = dll_ovr_env_key();
+    {
+        tt::ScopedLock l(ovr_lock);
+        if (ovr_valid && ovr_key == k) return eval_dll_override_rules(ovr_rules, lname);
+    }
+
+    std::vector<DllOvrRule> rules;
+    collect_dll_override_rules(host_wine.c_str(), rules);
+    if (k.peb) {
         if (char *peb_w = tt_env_get("WINEDLLOVERRIDES")) {
-            parse_dll_override_env(peb_w, lname, mode, best_spec);
+            collect_dll_override_rules(peb_w, rules);
             free(peb_w);
         }
     }
-    parse_dll_override_env(getenv("TITANIA_DLLOVERRIDES"), lname, mode, best_spec);
-    if (tt_peb) {
+    collect_dll_override_rules(host_tt.c_str(), rules);
+    if (k.peb) {
         if (char *peb_t = tt_env_get("TITANIA_DLLOVERRIDES")) {
-            parse_dll_override_env(peb_t, lname, mode, best_spec);
+            collect_dll_override_rules(peb_t, rules);
             free(peb_t);
         }
     }
-    return mode;
+    DllOverride res = eval_dll_override_rules(rules, lname);
+    if (dll_ovr_env_key() == k) {
+        tt::ScopedLock l(ovr_lock);
+        ovr_key = k;
+        ovr_rules = std::move(rules);
+        ovr_valid = true;
+    }
+    return res;
 }
 /* Mod-loader proxy-eligible builtins: native copy placed next to the game (outside system32) wins by default;
  * an explicit system32 path resolves to Titania's builtin so proxies can forward without infinite recursion. */

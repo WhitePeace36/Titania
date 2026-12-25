@@ -79,14 +79,16 @@ static __attribute__((noinline)) void trace_host_proc(const void *p)
 }
 /* not remembered yet: a default procedure a runtime class was registered with (comctl32's unimplemented classes, the
  * IME window) is user32's export, a class procedure its TT_IMAGE_PROCS thunk */
+extern "C" bool tt_image_proc_is_versioned(const void *fn);   /* loader.cpp */
 static __attribute__((noinline)) WNDPROC host_proc_lookup(WNDPROC p)
 {
     const void *const def[4] = { (const void *)tt_DefWindowProcA, (const void *)tt_DefWindowProcW, tt_defdlgproc_a, tt_defdlgproc_w };
     const void *t = nullptr;
     for (int i = 0; i < 4 && !t; i++) if ((const void *)p == def[i]) t = (const void *)tt_user32::pe_defproc(i, p);
     if (!t) t = tt_image_proc((const void *)p);
-    if (t != (const void *)p) out_remember((const void *)p, t);
-    else if (tt_debug) trace_host_proc((const void *)p);
+    /* Versioned comctl32 procs depend on live ActCtx (v5 vs v6); do not freeze one version in out_cache. */
+    if (t != (const void *)p && !tt_image_proc_is_versioned((const void *)p)) out_remember((const void *)p, t);
+    else if (t == (const void *)p && tt_debug) trace_host_proc((const void *)p);
     return (WNDPROC)t;
 }
 /* Titania's procedure p (host code) as a program reads it: an address in the owning DLL's image */

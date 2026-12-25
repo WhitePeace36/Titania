@@ -170,6 +170,11 @@ socklen_t addr_of(pid_t pid, uint64_t start, sockaddr_un *a)
     if (n <= 0 || n >= (int)sizeof a->sun_path) return 0;
     return (socklen_t)(offsetof(sockaddr_un, sun_path) + n + 1);
 }
+void set_sndtimeo(int s, int ms)
+{
+    struct timeval tv = { ms / 1000, (ms % 1000) * 1000 };
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+}
 void set_timeouts(int s, int ms)
 {
     struct timeval tv = { ms / 1000, (ms % 1000) * 1000 };
@@ -177,7 +182,7 @@ void set_timeouts(int s, int ms)
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
 }
 uint64_t now_ms() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000; }
-bool send_msg(int s, const hb_msg &m, int fd, const void *extra = NULL, size_t extra_len = 0)
+bool send_msg(int s, const hb_msg &m, int fd, const void *extra = NULL, size_t extra_len = 0, int timeout_ms = 5000)
 {
     iovec v[2] = { { (void *)&m, sizeof m }, { (void *)extra, extra_len } };
     msghdr h = {}; h.msg_iov = v; h.msg_iovlen = (extra && extra_len) ? 2 : 1;
@@ -188,9 +193,41 @@ bool send_msg(int s, const hb_msg &m, int fd, const void *extra = NULL, size_t e
         c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(sizeof(int));
         memcpy(CMSG_DATA(c), &fd, sizeof fd);
     }
-    ssize_t r;
-    do r = sendmsg(s, &h, MSG_NOSIGNAL); while (r < 0 && errno == EINTR);
-    return r == (ssize_t)(sizeof m + ((extra && extra_len) ? extra_len : 0));
+    const ssize_t want = (ssize_t)(sizeof m + ((extra && extra_len) ? extra_len : 0));
+    bool have_until = false;
+    uint64_t until = 0;
+    for (;;) {
+        ssize_t r;
+        do r = sendmsg(s, &h, MSG_NOSIGNAL | MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+        if (r >= 0) return r == want;
+        if (errno != EAGAIN && errno != EWOULDBLOCK) return false;
+        const uint64_t now = now_ms();
+        if (!have_until) { until = now + (uint64_t)(timeout_ms > 0 ? timeout_ms : 0); have_until = true; }
+        if (now >= until) { errno = EAGAIN; return false; }
+        const uint64_t rem = until - now;
+        const int pr = tt_poll_fd_eintr(s, POLLOUT, rem > (uint64_t)INT_MAX ? INT_MAX : (int)rem);
+        if (pr <= 0) { if (pr == 0) errno = EAGAIN; return false; }
+    }
+}
+bool send_buf_timed(int s, const void *buf, size_t len, int timeout_ms)
+{
+    size_t off = 0;
+    bool have_until = false;
+    uint64_t until = 0;
+    while (off < len) {
+        ssize_t w;
+        do w = send(s, (const char *)buf + off, len - off, MSG_NOSIGNAL | MSG_DONTWAIT); while (w < 0 && errno == EINTR);
+        if (w > 0) { off += (size_t)w; continue; }
+        if (w == 0) return false;
+        if (errno != EAGAIN && errno != EWOULDBLOCK) return false;
+        const uint64_t now = now_ms();
+        if (!have_until) { until = now + (uint64_t)(timeout_ms > 0 ? timeout_ms : 0); have_until = true; }
+        if (now >= until) { errno = EAGAIN; return false; }
+        const uint64_t rem = until - now;
+        const int pr = tt_poll_fd_eintr(s, POLLOUT, rem > (uint64_t)INT_MAX ? INT_MAX : (int)rem);
+        if (pr <= 0) { if (pr == 0) errno = EAGAIN; return false; }
+    }
+    return true;
 }
 #ifndef SO_PEERPIDFD
 #define SO_PEERPIDFD 77
@@ -377,9 +414,8 @@ void *embed_worker(void *arg)
         uint64_t asked = 0;
         bool ok = tt_xembed_serve(-1, j->child, j->parent, j->peer, j->via, NULL, &asked);
         if (!ok) r.status = 1400;
-        set_timeouts(j->c, 250);
         bool kept = false;
-        if (send_msg(j->c, r, -1) && ok) {
+        if (send_msg(j->c, r, -1, NULL, 0, 250) && ok) {
             set_timeouts(j->c, 0);   /* the channel polls (review 104b L10) */
             kept = tt_xembed_serve(j->c, j->child, j->parent, j->peer, j->via, NULL, &asked);
         }
@@ -388,8 +424,7 @@ void *embed_worker(void *arg)
         int fd = -1;
         if (!tt_xembed_serve(-1, j->child, j->parent, j->peer, 0, &fd, NULL) || fd < 0) r.status = 1400;
         else r.flags = 2;
-        set_timeouts(j->c, 250);
-        send_msg(j->c, r, fd);
+        send_msg(j->c, r, fd, NULL, 0, 250);
         if (fd >= 0) close(fd);
         close(j->c);
     }
@@ -481,7 +516,7 @@ bool thread_op_work(int c, const hb_msg &m, CONTEXT *ctx, size_t ctx_got, pid_t 
     }
     if (op == TT_MT_SUSPEND || op == TT_MT_RESUME || op == TTX_SUSPEND_ALL || op == TTX_RESUME_ALL || op == TTX_RUN ||
         op == TTX_APC || op == TT_MT_TERMINATE) work_delay();
-    if (!send_msg(c, r, -1)) {   /* the caller gave up while we worked on it (recv_answer): it was told it failed, so it is undone */
+    if (!send_msg(c, r, -1, NULL, 0, 250)) {   /* the caller gave up while we worked on it (recv_answer): it was told it failed, so it is undone */
         DWORD out;
         if (r.status) return false;
         work_delay();   /* (the caller's next request overtakes) */
@@ -493,13 +528,7 @@ bool thread_op_work(int c, const hb_msg &m, CONTEXT *ctx, size_t ctx_got, pid_t 
         return false;
     }
     if (!r.status && op == TT_MT_GETCTX) {
-        size_t off = 0;
-        while (off < ctx_got) {
-            ssize_t w = send(c, (const char *)ctx + off, ctx_got - off, MSG_NOSIGNAL);
-            if (w < 0) { if (errno == EINTR) continue; return false; }
-            if (w == 0) return false;
-            off += (size_t)w;
-        }
+        if (!send_buf_timed(c, ctx, ctx_got, 250)) return false;
     }
     return true;
 }
@@ -581,7 +610,7 @@ void refuse_thread_op(int c, const hb_msg &m)
 {
     if (m.op != HB_THREAD && m.op != HB_TTHREAD) return;
     hb_msg r = {}; r.op = m.op; r.status = ERROR_ACCESS_DENIED;
-    send_msg(c, r, -1);
+    send_msg(c, r, -1, NULL, 0, 50);
 }
 int serve(int c, bool need_pidfd)
 {
@@ -732,8 +761,8 @@ int serve(int c, bool need_pidfd)
         break;
     case HB_WINPRESENT:   /* another process presents into one of our windows: the connection becomes its channel */
         if (fd >= 0) close(fd);
-        if (!tt_xwin_serve_info(m.handle, r.path, sizeof r.path) && !tt_xembed_serve_info(m.handle, r.path, sizeof r.path)) { r.status = 1400; send_msg(c, r, -1); return SV_CLOSE; }
-        if (!send_msg(c, r, -1)) return SV_CLOSE;
+        if (!tt_xwin_serve_info(m.handle, r.path, sizeof r.path) && !tt_xembed_serve_info(m.handle, r.path, sizeof r.path)) { r.status = 1400; send_msg(c, r, -1, NULL, 0, 50); return SV_CLOSE; }
+        if (!send_msg(c, r, -1, NULL, 0, 50)) return SV_CLOSE;
         set_timeouts(c, 0);
         return tt_xwin_serve_present(c, m.handle) ? SV_TAKEN : SV_CLOSE;
     case HB_WINEMBED: {   /* the peer's window m.handle is a child of our window m.access: the connection becomes its embed channel */
@@ -741,16 +770,16 @@ int serve(int c, bool need_pidfd)
         /* flags 2: nested (topic 107), the peer's window `via` (embedded here) vouches for another process's
          * m.handle under the peer's window m.access */
         uint32_t via = 0;
-        if (m.flags & 2) { memcpy(&via, m.path, sizeof via); if (!via) { r.status = 1400; send_msg(c, r, -1); return SV_CLOSE; } }
+        if (m.flags & 2) { memcpy(&via, m.path, sizeof via); if (!via) { r.status = 1400; send_msg(c, r, -1, NULL, 0, 50); return SV_CLOSE; } }
         /* our window is embedded elsewhere: the peer gets a channel to that process instead; a nested request asks
          * the child's process. Both on a thread of their own (review 107 L4, R-M1: the composing process asks us
          * and the child's process back; the one listener never waits for another process) */
         if (via || tt_xembed_wants_redirect(m.access)) {
-            if (!embed_job_start(c, m, sender, via)) { r.status = 1816; send_msg(c, r, -1); return SV_CLOSE; }
+            if (!embed_job_start(c, m, sender, via)) { r.status = 1816; send_msg(c, r, -1, NULL, 0, 50); return SV_CLOSE; }
             return SV_TAKEN;
         }
-        if (!tt_xembed_serve(-1, m.handle, m.access, sender, 0, NULL, NULL)) { r.status = 1400; send_msg(c, r, -1); return SV_CLOSE; }
-        if (!send_msg(c, r, -1)) return SV_CLOSE;
+        if (!tt_xembed_serve(-1, m.handle, m.access, sender, 0, NULL, NULL)) { r.status = 1400; send_msg(c, r, -1, NULL, 0, 50); return SV_CLOSE; }
+        if (!send_msg(c, r, -1, NULL, 0, 50)) return SV_CLOSE;
         set_timeouts(c, 0);   /* the channel polls (review 104b L10) */
         return tt_xembed_serve(c, m.handle, m.access, sender, 0, NULL, NULL) ? SV_TAKEN : SV_CLOSE;
     }
@@ -761,7 +790,7 @@ int serve(int c, bool need_pidfd)
     case HB_WINMSG:   /* another process talks to our windows (messages, queries): the connection gets a thread of its own */
         if (fd >= 0) close(fd); fd = -1;
         if (!tt_xwin_msg_admit(c)) { r.status = 1816 /* ERROR_NOT_ENOUGH_QUOTA: too many connections of that peer */; break; }
-        if (!send_msg(c, r, -1)) { tt_xwin_msg_unadmit(c); return SV_CLOSE; }
+        if (!send_msg(c, r, -1, NULL, 0, 50)) { tt_xwin_msg_unadmit(c); return SV_CLOSE; }
         set_timeouts(c, 0);
         return tt_xwin_serve_messages(c) ? SV_TAKEN : SV_CLOSE;
     case HB_THREAD:
@@ -1073,7 +1102,7 @@ int serve(int c, bool need_pidfd)
     if (fd >= 0) close(fd);
     if (m.op == HB_PUT || m.op == HB_GET || m.op == HB_DEBUG ||
         (m.op == HB_VM && (m.handle == TT_VM_ALLOC || m.handle == TT_VM_CREATE_THREAD || m.handle == TT_VM_MAP_VIEW))) work_delay();
-    bool sent = send_msg(c, r, out_fd, extra_reply.empty() ? NULL : extra_reply.data(), extra_reply.size());
+    bool sent = send_msg(c, r, out_fd, extra_reply.empty() ? NULL : extra_reply.data(), extra_reply.size(), 50);
     if (!sent && (m.op == HB_GET || m.op == HB_KMT) && r.path[0]) tt_object_sd_discard(r.path);
     if (sent && (m.op == HB_PUT || m.op == HB_GET)) sent_delay();
     if (sent && m.op == HB_DEBUG && !r.status) tt_dbg_answered((int)m.handle);
@@ -1267,14 +1296,25 @@ bool connect_thread_op(int s, pid_t pid, uint64_t start, bool once, int step = 1
 {
     sockaddr_un a; const socklen_t al = addr_of(pid, start, &a);
     if (!al) return false;
-    set_timeouts(s, once ? WAIT_STEP_MS : 5000);
-    for (int ms = 0; connect(s, (sockaddr *)&a, al); ) {
-        if (errno == EINTR) continue;
-        if (once || (errno != ECONNREFUSED && errno != ENOENT && errno != EAGAIN) || (ms += step) > WAIT_MAX_MS || !peer_runs(pid, start)) return false;
-        if (ms == 10) { if (exe_matches_runtime(pid) != 1) return false; }
-        usleep((useconds_t)step * 1000);
+    const uint64_t step_to = once ? (uint64_t)WAIT_STEP_MS : 5000u;
+    const uint64_t until = now_ms() + (once ? (uint64_t)WAIT_STEP_MS : (uint64_t)WAIT_MAX_MS);
+    uint64_t attempt_until = now_ms() + step_to;
+    int tries = 0;
+    for (;;) {
+        const uint64_t now = now_ms();
+        const uint64_t lim = std::min(until, attempt_until);
+        int e = EAGAIN;
+        if (now < lim) {
+            set_sndtimeo(s, (int)(lim - now));
+            if (!connect(s, (sockaddr *)&a, al)) return true;
+            e = errno;
+            if (e == EINTR) continue;
+        }
+        if (once || (e != ECONNREFUSED && e != ENOENT && e != EAGAIN) || now_ms() >= until || !peer_runs(pid, start)) { errno = e; return false; }
+        if (++tries == 1) { if (exe_matches_runtime(pid) != 1) { errno = e; return false; } }
+        tt_poll_eintr(nullptr, 0, step);
+        attempt_until = now_ms() + step_to;
     }
-    return true;
 }
 /* a call on a thread of process pid (HB_THREAD, HB_TTHREAD), its CONTEXT in ctx, for TT_MT_GETCTX the answer's too. 0 or, without an
  * answer, a Win32 error (errno: recv_answer; a process that cannot be reached is ending or gone: ERROR_ACCESS_DENIED) */
@@ -1293,7 +1333,7 @@ DWORD thread_call(pid_t pid, hb_msg &m, void *ctx, size_t len, bool once, hb_msg
         }
         int fd = -1;
         /* R2: the request and its CONTEXT in one record (two records failed when we were preempted between them) */
-        bool ok = send_msg(s, m, -1, ctx, len) && recv_answer(s, pid, start, r, &fd);
+        bool ok = send_msg(s, m, -1, ctx, len, once ? WAIT_STEP_MS : 5000) && recv_answer(s, pid, start, r, &fd);
         const int e = errno;
         if (fd >= 0) close(fd);
         const bool cut = ok && !r->status && m.handle == TT_MT_GETCTX && (!wait_readable(s, pid, start) || recv(s, ctx, len, MSG_DONTWAIT) != (ssize_t)len);
@@ -1314,7 +1354,7 @@ int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *
     const int win_to = (win && (m.flags & 1)) ? 200 : 5000;
     uint64_t start = 0;
     if (int s = ask ? idle_take(pid, &start) : -1; s >= 0) {
-        const bool ok = send_msg(s, m, fd) && (win ? recv_win(s, win_to, pid, start, reply, reply_fd, extra, extra_len, extra_got)
+        const bool ok = send_msg(s, m, fd, NULL, 0, win ? win_to : 5000) && (win ? recv_win(s, win_to, pid, start, reply, reply_fd, extra, extra_len, extra_got)
                                                    : recv_answer(s, pid, start, reply, reply_fd, extra, extra_len, extra_got));
         const int e = errno;
         if (ok) { idle_put(pid, start, s); return reply->status; }
@@ -1344,16 +1384,25 @@ int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *
     bool fast = m.op == HB_VM && (m.flags & 4);
     /* HB_WINASK: a nested embed request waits for it (topic 107): 1 s in all, connecting included (review 107 R-M1) */
     bool brief = m.op == HB_WINASK;
-    timespec t0; clock_gettime(CLOCK_MONOTONIC, &t0);
-    auto left_ms = [&t0] { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return 1000 - ((t.tv_sec - t0.tv_sec) * 1000 + (t.tv_nsec - t0.tv_nsec) / 1000000); };
-    set_timeouts(s, ask ? 5000 : ((win && (m.flags & 1)) || fast ? 200 : brief ? 1000 : 5000));
+    const uint64_t t0_ms = now_ms();
+    const uint64_t brief_until = t0_ms + 1000u;
+    const int conn_to = ask ? 5000 : ((win && (m.flags & 1)) || fast ? 200 : brief ? 1000 : 5000);
+    auto left_ms = [brief_until] { const uint64_t now = now_ms(); return now < brief_until ? (long)(brief_until - now) : 0L; };
+    uint64_t conn_until = t0_ms + (uint64_t)conn_to;
     int tries = 0;
     int titania_peer = -1;   /* fast + ENOENT: a newly started Titania sibling may not have bound its socket yet; host processes fail at once */
     /* a host program has no broker and never gets one, and would not be a peer (bug: each request about one took 5 s) */
     auto host = [pid] { return exe_matches_runtime(pid) == 0; };
-    while (connect(s, (sockaddr *)&a, al)) {
-        int e = errno;
-        if (e == EINTR) continue;
+    for (;;) {
+        const uint64_t now = now_ms();
+        const uint64_t lim = brief ? std::min(conn_until, brief_until) : conn_until;
+        int e = EAGAIN;
+        if (now < lim) {
+            set_sndtimeo(s, (int)(lim - now));
+            if (!connect(s, (sockaddr *)&a, al)) break;
+            e = errno;
+            if (e == EINTR) continue;
+        }
         if (!win && titania_peer < 0) {
             titania_peer = exe_matches_runtime(pid) == 1 ? 1 : 0;
         }
@@ -1365,14 +1414,19 @@ int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *
             if (transport_err) *transport_err = true;
             return win && e != ENOENT && tt_proc_alive(pid, start) ? 1460 /* ERROR_TIMEOUT */ : ERROR_INVALID_HANDLE;
         }
-        usleep(10000);
+        tt_poll_eintr(nullptr, 0, 10);
+        conn_until = now_ms() + (uint64_t)conn_to;
     }
     static const int send_delay = test_delay("TITANIA_TEST_HB_SEND_DELAY");   /* (test hook: the listener accepts first) */
     if (send_delay) usleep((useconds_t)send_delay * 1000);
-    int recv_to = win_to;
-    if (brief) { long l = left_ms(); if (l <= 0) { close(s); if (transport_err) *transport_err = true; return 1460; } recv_to = (int)l; set_timeouts(s, recv_to); }
-    bool ok = send_msg(s, m, fd, req, req_len) && (win ? recv_win(s, recv_to, pid, start, reply, reply_fd, extra, extra_len, extra_got)
-                                         : recv_answer(s, pid, start, reply, reply_fd, extra, extra_len, extra_got));
+    int send_to = conn_to, recv_to = win_to;
+    if (brief) { long l = left_ms(); if (l <= 0) { close(s); if (transport_err) *transport_err = true; return 1460; } send_to = recv_to = (int)l; }
+    bool ok = send_msg(s, m, fd, req, req_len, send_to);
+    if (ok) {
+        if (brief) { long l = left_ms(); recv_to = l > 0 ? (int)l : 0; }
+        ok = win ? recv_win(s, recv_to, pid, start, reply, reply_fd, extra, extra_len, extra_got)
+                 : recv_answer(s, pid, start, reply, reply_fd, extra, extra_len, extra_got);
+    }
     int io_err = ok ? 0 : errno;
     if (ok && (m.op == HB_PUT || m.op == HB_GET || m.op == HB_KMT || m.op == HB_DEBUG)) wait_end(s, pid, start);
     if (keep && ok && !reply->status) { set_timeouts(s, 0); *keep = s; }

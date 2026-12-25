@@ -766,14 +766,23 @@ bool ctl_read_line(int fd, std::string *out, size_t max, int timeout_ms)
         *out += c;
     }
 }
-bool ctl_write(int fd, const std::string &s)
+bool ctl_write(int fd, const std::string &s, int timeout_ms = 2000)
 {
     size_t at = 0;
+    bool have_end = false;
+    uint64_t end = 0;
     while (at < s.size()) {
         ssize_t n;
-        do { n = send(fd, s.data() + at, s.size() - at, MSG_NOSIGNAL); } while (n < 0 && errno == EINTR);
-        if (n <= 0) return false;
-        at += (size_t)n;
+        do { n = send(fd, s.data() + at, s.size() - at, MSG_NOSIGNAL | MSG_DONTWAIT); } while (n < 0 && errno == EINTR);
+        if (n > 0) { at += (size_t)n; continue; }
+        if (n == 0) return false;
+        if (errno != EAGAIN && errno != EWOULDBLOCK) return false;
+        uint64_t now = now_ms();
+        if (!have_end) { end = now + (uint64_t)(timeout_ms > 0 ? timeout_ms : 0); have_end = true; }
+        if (now >= end) { errno = EAGAIN; return false; }
+        uint64_t rem = end - now;
+        int pr = tt_poll_fd_eintr(fd, POLLOUT, rem > (uint64_t)INT_MAX ? INT_MAX : (int)rem);
+        if (pr <= 0) { if (pr == 0) errno = EAGAIN; return false; }
     }
     return true;
 }
@@ -798,7 +807,7 @@ DWORD ctl_request(const std::string &name, DWORD pid, uint64_t start, const char
     std::string req = verb ? (std::string(tag) + "\t" + verb + "\t" + name + "\n")
                            : (std::string(tag) + "\t" + std::to_string((unsigned)code) + "\t" + name + "\n");
     const bool reached = ok && tt_hb_peer_ok(fd);   /* the dispatcher: a Titania process of ours */
-    ok = reached && ctl_write(fd, req) && ctl_read_line(fd, answer, 64, left());
+    ok = reached && ctl_write(fd, req, left()) && ctl_read_line(fd, answer, 64, left());
     close(fd);
     if (reached && !ok && left()) {   /* the socket closed: the process that ends has a moment left to be gone */
         status s; s.pid = pid; s.start = start; s.has_start = true;

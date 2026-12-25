@@ -4551,23 +4551,25 @@ static bool job_export_state(const void *data, uint64_t *a, uint64_t *b, int *fd
         if (j->hold_fd < 0) {
             int m = memfd_create("titania-job", MFD_CLOEXEC);
             if (m >= 0) {
-                if (flock(m, LOCK_SH) == 0) j->hold_fd = m;
+                int fr;
+                do { fr = flock(m, LOCK_SH); } while (fr < 0 && errno == EINTR);
+                if (fr == 0) j->hold_fd = m;
                 else close(m);
             }
         }
-        hfd = j->hold_fd;
+        /* H8-S-1: serialize pwrite under job_lock so concurrent exports cannot overwrite newer limits with a stale snapshot. */
+        if (j->hold_fd >= 0 && tt_pwrite_all(j->hold_fd, &ws, sizeof ws, 0)) hfd = j->hold_fd;
     }
     if (hfd >= 0) {
-        ssize_t pw;
-        do { pw = pwrite(hfd, &ws, sizeof ws, 0); } while (pw < 0 && errno == EINTR);
-        if (pw == (ssize_t)sizeof ws) {
-            char p[40];
-            snprintf(p, sizeof p, "/proc/self/fd/%d", hfd);
-            int nh = open(p, O_RDWR | O_CLOEXEC);
-            if (nh >= 0) {
-                if (flock(nh, LOCK_SH | LOCK_NB) == 0) *fd_out = fd2_bundle(nh, life);
-                close(nh);
-            }
+        char p[40];
+        snprintf(p, sizeof p, "/proc/self/fd/%d", hfd);
+        int nh;
+        do { nh = open(p, O_RDWR | O_CLOEXEC); } while (nh < 0 && errno == EINTR);
+        if (nh >= 0) {
+            int fr;
+            do { fr = flock(nh, LOCK_SH | LOCK_NB); } while (fr < 0 && errno == EINTR);
+            if (fr == 0) *fd_out = fd2_bundle(nh, life);
+            close(nh);
         }
     }
     close(life);
@@ -4758,19 +4760,35 @@ bool job_ofd_lk(int fd, int cmd, short type, off_t off)
     }
     return r == 0;
 }
+NTSTATUS job_shm_errno_to_nt(int e, bool create)
+{
+    switch (e) {
+    case ENOENT: return create ? J_OBJECT_PATH_NOT_FOUND : J_OBJECT_NAME_NOT_FOUND;
+    case EACCES: case EPERM: case EROFS: case ELOOP: return J_ACCESS_DENIED;
+    case ENOSPC: case EDQUOT: return (NTSTATUS)0xC000007Fu;   /* STATUS_DISK_FULL */
+    case ENOMEM: return J_NO_MEMORY;
+    case EMFILE: case ENFILE: case ENOLCK: case EAGAIN: return (NTSTATUS)0xC000009Au;   /* STATUS_INSUFFICIENT_RESOURCES */
+    default: return create ? (NTSTATUS)0xC000009Au : J_OBJECT_NAME_NOT_FOUND;
+    }
+}
 /* sd: what the new job's file keeps of its creator's descriptor (create only); id: the new job's */
 NTSTATUS job_shm_open(const char *name, bool create, bool openif, const std::vector<BYTE> &sd, uint32_t id, int *fd_out, job_shm **shm_out, bool *existed_out, int *life)
 {
     *life = -1; *fd_out = -1; *shm_out = nullptr; *existed_out = false;
+    errno = 0;
     std::string path = job_shm_path(name);
-    if (path.empty()) return create ? J_SUCCESS : J_OBJECT_NAME_NOT_FOUND;
-    int fd = open(path.c_str(), create ? (O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW) : (O_RDWR | O_CLOEXEC | O_NOFOLLOW), 0600);
-    if (fd < 0) return create ? J_SUCCESS : J_OBJECT_NAME_NOT_FOUND;
+    if (path.empty()) return job_shm_errno_to_nt(errno ? errno : EACCES, create);
+    int fd;
+    do {
+        fd = open(path.c_str(), create ? (O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW) : (O_RDWR | O_CLOEXEC | O_NOFOLLOW), 0600);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return job_shm_errno_to_nt(errno, create);
     tt_nosuspend_enter();
     if (!job_ofd_lk(fd, F_OFD_SETLKW, F_WRLCK, 1)) {
+        int e = errno;
         tt_nosuspend_leave();
         close(fd);
-        return create ? J_SUCCESS : J_OBJECT_NAME_NOT_FOUND;
+        return job_shm_errno_to_nt(e, create);
     }
     struct JobOfdUnlock {
         int fd;
@@ -4823,7 +4841,7 @@ NTSTATUS job_shm_open(const char *name, bool create, bool openif, const std::vec
     /* the life pipe (job::life): a new one for a new job, members of an earlier one of this name have that one's */
     const std::string pipe = path + ".life";
     if (!alive) { unlink(pipe.c_str()); (void)!mkfifo(pipe.c_str(), 0600); }
-    *life = open(pipe.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);   /* (write only waits for a reader) */
+    do { *life = open(pipe.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW); } while (*life < 0 && errno == EINTR);   /* (write only waits for a reader) */
     if ((*life < 0 && errno != ENOENT) || !job_ofd_lk(fd, F_OFD_SETLK, F_RDLCK, 0)) {
         if (*life >= 0) { close(*life); *life = -1; }
         munmap(m, sizeof(job_shm));
@@ -5767,6 +5785,7 @@ DWORD job_error(NTSTATUS st)
     case J_OBJECT_PATH_NOT_FOUND: return ERROR_PATH_NOT_FOUND;
     case J_OBJECT_NAME_INVALID: return ERROR_INVALID_NAME;
     case J_NO_MEMORY: return ERROR_NOT_ENOUGH_MEMORY;
+    case (NTSTATUS)0xC000007Fu /* STATUS_DISK_FULL */: return 112;   /* ERROR_DISK_FULL */
     case (NTSTATUS)0xC000009Au /* STATUS_INSUFFICIENT_RESOURCES */: return 1450;   /* ERROR_NO_SYSTEM_RESOURCES */
     case (NTSTATUS)0xC0000044u /* STATUS_QUOTA_EXCEEDED */: return 1816;   /* ERROR_NOT_ENOUGH_QUOTA */
     case (NTSTATUS)0xC0000002: return ERROR_INVALID_FUNCTION;
@@ -6664,24 +6683,25 @@ NTSTATUS read_pe_image_info(const std::string &unix_path, SECTION_IMAGE_INFORMAT
     }
     uint32_t lfanew = 0;
     memcpy(&lfanew, dos + 0x3C, 4);
-    if (lfanew < 64 || lfanew > 0x10000000u || (uint64_t)lfanew + 24 > (uint64_t)st.st_size) {
+    if (lfanew < 64 || lfanew > 0x10000000u || (uint64_t)lfanew + 26 > (uint64_t)st.st_size) {
         close(fd);
         fail_state = PsCreateFailExeFormat;
         return UP_INVALID_IMAGE_FORMAT;
     }
-    uint8_t nt[24];
+    uint8_t nt[26];
     if (!tt_pread_all(fd, nt, sizeof nt, lfanew)) {
         close(fd);
         fail_state = PsCreateFailExeFormat;
         return UP_INVALID_IMAGE_FORMAT;
     }
     uint32_t sig = 0;
-    uint16_t machine = 0, opt_size = 0, chars = 0;
+    uint16_t machine = 0, opt_size = 0, chars = 0, magic = 0;
     memcpy(&sig, nt, 4);
     memcpy(&machine, nt + 4, 2);
     memcpy(&opt_size, nt + 20, 2);
     memcpy(&chars, nt + 22, 2);
-    if (sig != 0x00004550u || opt_size < 96 || (chars & 0x2000u /* IMAGE_FILE_DLL */)) {
+    memcpy(&magic, nt + 24, 2);
+    if (sig != 0x00004550u || opt_size < 96 || (chars & 0x2002u) != 0x0002u /* !IMAGE_FILE_DLL && IMAGE_FILE_EXECUTABLE_IMAGE */) {
         close(fd);
         fail_state = PsCreateFailExeFormat;
         return UP_INVALID_IMAGE_FORMAT;
@@ -6691,20 +6711,10 @@ NTSTATUS read_pe_image_info(const std::string &unix_path, SECTION_IMAGE_INFORMAT
         fail_state = PsCreateFailMachineMismatch;
         return UP_INVALID_IMAGE_FORMAT;
     }
-    uint8_t opt[112];
-    size_t want_opt = opt_size < sizeof opt ? opt_size : sizeof opt;
-    if (!tt_pread_all(fd, opt, want_opt, (uint64_t)lfanew + 24)) {
-        close(fd);
-        fail_state = PsCreateFailExeFormat;
-        return UP_INVALID_IMAGE_FORMAT;
-    }
     uint64_t base = 0;
     const NTSTATUS info = tt_section_image_info(fd, &sii, &base);
     close(fd);
 
-    uint16_t magic = 0, dll_chars = 0;
-    memcpy(&magic, opt, 2);
-    memcpy(&dll_chars, opt + 70, 2);
     if (info || machine != (magic == 0x010Bu ? 0x014Cu : 0x8664u)) {
         fail_state = PsCreateFailExeFormat;
         return UP_INVALID_IMAGE_FORMAT;
@@ -6712,7 +6722,7 @@ NTSTATUS read_pe_image_info(const std::string &unix_path, SECTION_IMAGE_INFORMAT
 
     if (prohibited_chars && (chars & prohibited_chars)) {
         fail_state = PsCreateFailExeFormat;
-        fail_dll_chars = dll_chars;
+        fail_dll_chars = sii.DllCharacteristics;
         return UP_INVALID_IMAGE_FORMAT;
     }
     if (has_req_machine && (req_machine == 0 || req_machine > 0xFFFFu || (USHORT)req_machine != machine)) {
