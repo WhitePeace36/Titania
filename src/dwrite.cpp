@@ -108,7 +108,7 @@ FaceLruList *face_lru;
 void face_lru_touch_locked(std::unordered_map<FaceKey, FaceLiveEntry, FaceKeyHash>::iterator it,
                            const std::shared_ptr<FaceData> &d, std::shared_ptr<FaceData> &evicted)
 {
-    if (!face_lru) face_lru = new FaceLruList();
+    if (!face_lru) { face_lru = new (std::nothrow) FaceLruList(); if (!face_lru) return; }
     if (it->second.in_lru) {
         it->second.lru_it->face = d;
         face_lru->splice(face_lru->begin(), *face_lru, it->second.lru_it);
@@ -134,7 +134,8 @@ std::shared_ptr<FaceData> open_face_file(const std::string &path, int index)
     std::shared_ptr<FaceData> evicted;
     {
         tt::ScopedLock cl(face_cache_lock);
-        if (!face_live) face_live = new std::unordered_map<FaceKey, FaceLiveEntry, FaceKeyHash>();
+        if (!face_live) face_live = new (std::nothrow) std::unordered_map<FaceKey, FaceLiveEntry, FaceKeyHash>();
+        if (!face_live) return nullptr;
         auto it = face_live->find(k);
         if (it != face_live->end()) {
             if (auto s = it->second.weak.lock()) {
@@ -380,7 +381,8 @@ CollectionData *system_data;
 pthread_once_t system_once = PTHREAD_ONCE_INIT;
 void build_system(void)
 {
-    CollectionData *c = new CollectionData();
+    CollectionData *c = new (std::nothrow) CollectionData();
+    if (!c) return;
     gdi_text_init();   /* FcInit with Titania's own fonts added (gdi_text.cpp) */
     FcPattern *pat = FcPatternCreate();
     FcPatternAddBool(pat, FC_SCALABLE, FcTrue);
@@ -570,7 +572,13 @@ struct LocalizedStrings final : tt::Com<LocalizedStrings, IDWriteLocalizedString
         return copy_out(items[i].second, buf, size);
     }
 };
-IDWriteLocalizedStrings *strings_of(const ws &s) { auto *l = new LocalizedStrings(); l->items.push_back({ u"en-us", s }); return l; }
+IDWriteLocalizedStrings *strings_of(const ws &s)
+{
+    auto *l = new (std::nothrow) LocalizedStrings();
+    if (!l) return nullptr;
+    l->items.push_back({ u"en-us", s });
+    return l;
+}
 
 struct MappedStream;
 pthread_rwlock_t local_stream_cache_lock = PTHREAD_RWLOCK_INITIALIZER;
@@ -1490,9 +1498,9 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
     HRESULT WINAPI GetFamilyNames(IDWriteLocalizedStrings **names) override
     {
         if (!names) return E_INVALIDARG;
-        if (!win32_family.empty()) { *names = strings_of(win32_family); return S_OK; }
+        if (!win32_family.empty()) { *names = strings_of(win32_family); return *names ? S_OK : E_OUTOFMEMORY; }
         *names = dwrite_make_localized_strings(dwrite_face_family_names(data.get()));
-        return S_OK;
+        return *names ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetFaceNames(IDWriteLocalizedStrings **names) override
     {
@@ -1500,10 +1508,10 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
         if (sims) {
             const ws n = sims == 1 ? u"Bold" : (sims == 3 || GetWeight() >= 600) ? u"Bold Oblique" : u"Oblique";
             *names = strings_of(n);
-            return S_OK;
+            return *names ? S_OK : E_OUTOFMEMORY;
         }
         *names = dwrite_make_localized_strings(dwrite_face_face_names(data.get()));
-        return S_OK;
+        return *names ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetInformationalStrings(int id, IDWriteLocalizedStrings **strings, BOOL *exists) override
     {
@@ -1512,6 +1520,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
         auto items = dwrite_face_info_strings(data.get(), id);
         if (items.empty()) return S_OK;
         *strings = dwrite_make_localized_strings(std::move(items));
+        if (!*strings) return E_OUTOFMEMORY;
         *exists = TRUE;
         return S_OK;
     }
@@ -1605,7 +1614,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
         *names = NULL;
         if (model != DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC_ && model != DWRITE_FONT_FAMILY_MODEL_WEIGHT_STRETCH_STYLE_) return E_INVALIDARG;
         *names = dwrite_make_localized_strings(dwrite_face_family_names_model(data.get(), model));
-        return S_OK;
+        return *names ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetFaceNames(DWRITE_FONT_FAMILY_MODEL_ model, IDWriteLocalizedStrings **names) override
     {
@@ -1613,7 +1622,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
         *names = NULL;
         if (model != DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC_ && model != DWRITE_FONT_FAMILY_MODEL_WEIGHT_STRETCH_STYLE_) return E_INVALIDARG;
         *names = dwrite_make_localized_strings(dwrite_face_face_names_model(data.get(), model));
-        return S_OK;
+        return *names ? S_OK : E_OUTOFMEMORY;
     }
 
     /* ---- IDWriteFontFace7 */
@@ -1922,10 +1931,10 @@ struct Font final : tt::LiveCom<Font, IDWriteFont3> {
         if (sims) {
             const ws n = sims == 1 ? u"Bold" : (sims == 3 || GetWeight() >= 600) ? u"Bold Oblique" : u"Oblique";
             *names = strings_of(n);
-            return S_OK;
+            return *names ? S_OK : E_OUTOFMEMORY;
         }
         *names = strings_of(e().face_name);
-        return S_OK;
+        return *names ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetInformationalStrings(int id, IDWriteLocalizedStrings **s, BOOL *exists) override
     {
@@ -1940,12 +1949,18 @@ struct Font final : tt::LiveCom<Font, IDWriteFont3> {
         default:
             if (auto d = face_data()) {
                 auto items = dwrite_face_info_strings(d.get(), id);
-                if (!items.empty()) { *s = dwrite_make_localized_strings(std::move(items)); *exists = TRUE; }
+                if (!items.empty()) {
+                    *s = dwrite_make_localized_strings(std::move(items));
+                    if (!*s) return E_OUTOFMEMORY;
+                    *exists = TRUE;
+                }
             }
             return S_OK;
         }
         if (v.empty()) return S_OK;
-        *s = strings_of(v); *exists = TRUE;
+        *s = strings_of(v);
+        if (!*s) return E_OUTOFMEMORY;
+        *exists = TRUE;
         return S_OK;
     }
     int WINAPI GetSimulations() override { return sims; }
@@ -2056,7 +2071,8 @@ BOOL WINAPI Font::Equals(IDWriteFont *other)
 }
 Font *new_font_obj(IDWriteFontCollection *c, const CollectionData *d, int fi, int sims, IDWriteFontFamily *fam = nullptr)
 {
-    auto *f = new Font();
+    auto *f = new (std::nothrow) Font();
+    if (!f) return nullptr;
     if (fam) { fam->AddRef(); f->fam = tt::ComPtr<IDWriteFontFamily>(fam); }
     else { c->AddRef(); f->coll = tt::ComPtr<IDWriteFontCollection>(c); }
     f->data = d; f->fi = fi; f->sims = sims;
@@ -2112,7 +2128,7 @@ struct FontListObj final : tt::Com<FontListObj, IDWriteFontList2> {
         *font = NULL;
         if (i >= fonts.size()) return E_FAIL;
         *font = new_font(coll.get(), data, fonts[i], data->fonts[fonts[i]].sims, fam.get());
-        return S_OK;
+        return *font ? S_OK : E_OUTOFMEMORY;
     }
     int WINAPI GetFontLocality(UINT32 i) override { return i < fonts.size() ? DWRITE_LOCALITY_LOCAL_ : DWRITE_LOCALITY_REMOTE_; }
     HRESULT WINAPI GetFont(UINT32 i, IDWriteFont3 **font) override
@@ -2121,7 +2137,7 @@ struct FontListObj final : tt::Com<FontListObj, IDWriteFontList2> {
         *font = NULL;
         if (i >= fonts.size()) return E_FAIL;
         *font = new_font_obj(coll.get(), data, fonts[i], data->fonts[fonts[i]].sims, fam.get());
-        return S_OK;
+        return *font ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetFontFaceReference(UINT32 i, IDWriteFontFaceReference **reference) override
     {
@@ -2184,9 +2200,9 @@ struct FontFamilyObj final : tt::Com<FontFamilyObj, IDWriteFontFamily2> {
         *font = NULL;
         if (i >= fonts.size()) return E_FAIL;
         *font = new_font(coll.get(), data, fonts[i], data->fonts[fonts[i]].sims, this);
-        return S_OK;
+        return *font ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT WINAPI GetFamilyNames(IDWriteLocalizedStrings **names) override { if (!names) return E_INVALIDARG; *names = strings_of(data->families[family].name); return S_OK; }
+    HRESULT WINAPI GetFamilyNames(IDWriteLocalizedStrings **names) override { if (!names) return E_INVALIDARG; *names = strings_of(data->families[family].name); return *names ? S_OK : E_OUTOFMEMORY; }
     HRESULT WINAPI GetFirstMatchingFont(int weight, int stretch, int style, IDWriteFont **font) override
     {
         if (!font) return E_INVALIDARG;
@@ -2202,7 +2218,7 @@ struct FontFamilyObj final : tt::Com<FontFamilyObj, IDWriteFontFamily2> {
         if (weight >= 600 && ew <= 500) sims |= 1;                             /* bold simulation */
         if (style != 0 && e.style == 0) sims |= 2;                             /* oblique simulation */
         *font = new_font(coll.get(), data, fi, sims, this);
-        return S_OK;
+        return *font ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetMatchingFonts(int weight, int stretch, int style, IDWriteFontList **out) override
     {
@@ -2230,7 +2246,7 @@ struct FontFamilyObj final : tt::Com<FontFamilyObj, IDWriteFontFamily2> {
         *font = NULL;
         if (i >= fonts.size()) return E_FAIL;
         *font = new_font_obj(coll.get(), data, fonts[i], data->fonts[fonts[i]].sims, this);
-        return S_OK;
+        return *font ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetFontFaceReference(UINT32 i, IDWriteFontFaceReference **reference) override
     {
@@ -2357,14 +2373,14 @@ struct Collection final : tt::Com<Collection, IDWriteFontCollection3> {
         if (!ff) return DWRITE_E_NOFONT;
         if (!ff->unix_path.empty()) {
             auto it = data->file_map.find(FaceKey{ ff->unix_path, (int)ff->index });
-            if (it != data->file_map.end()) { *font = new_font(this, data, it->second, ff->sims); return S_OK; }
+            if (it != data->file_map.end()) { *font = new_font(this, data, it->second, ff->sims); return *font ? S_OK : E_OUTOFMEMORY; }
             return DWRITE_E_NOFONT;
         }
         for (size_t i = 0; i < data->fonts.size(); i++) {
             const FontEntry &e = data->fonts[i];
             if (e.file && !ff->files.empty() && dwrite_font_files_equal(e.file.get(), ff->files[0].get()) && (UINT32)e.index == ff->index) {
                 *font = new_font(this, data, (int)i, ff->sims);
-                return S_OK;
+                return *font ? S_OK : E_OUTOFMEMORY;
             }
         }
         return DWRITE_E_NOFONT;
@@ -2469,7 +2485,7 @@ struct Collection final : tt::Com<Collection, IDWriteFontCollection3> {
 };
 pthread_once_t system_coll_once = PTHREAD_ONCE_INIT;
 Collection *system_coll;
-void build_system_coll(void) { auto *c = new Collection(); c->data = system_collection(); system_coll = c; }
+void build_system_coll(void) { auto *c = new (std::nothrow) Collection(); if (!c) return; c->data = system_collection(); system_coll = c; }
 Collection *get_system_coll(void) { pthread_once(&system_coll_once, build_system_coll); return system_coll; }
 HRESULT WINAPI Font::GetFontFamily(IDWriteFontFamily **family)
 {
@@ -3080,9 +3096,12 @@ struct GdiInterop final : tt::Com<GdiInterop, IDWriteGdiInterop1> {
                         if (!ff) return E_OUTOFMEMORY;
                         uint32_t pref_id = 0;
                         if (g.GetFontRealizationInfo) {
-                            struct { DWORD size, flags, cache_num, instance_id, file_count; WORD face_index, simulations; } fri = {};
-                            fri.size = sizeof fri;
-                            if (g.GetFontRealizationInfo(dc, &fri)) pref_id = fri.instance_id;
+                            struct fri_t { DWORD size, flags, cache_num, instance_id, file_count; WORD face_index, simulations; };
+                            tt::GuestScratch<fri_t> fri;
+                            if (fri) {
+                                fri->size = sizeof(fri_t);
+                                if (g.GetFontRealizationInfo(dc, fri.get())) pref_id = fri->instance_id;
+                            }
                         }
                         uint32_t id = gdi_mem_loader.add(data, pref_id);
                         ff->key.resize(sizeof id);
@@ -3430,7 +3449,8 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
         if (!(gamma > 0) || gamma > 256 || !(contrast >= 0) || !(gray_contrast >= 0) || !(cleartype >= 0) || geometry < 0 || geometry > 2 ||
             mode < 0 || mode > max_mode || grid_fit < 0 || grid_fit > 2)
             return E_INVALIDARG;
-        auto *r = new RenderingParams();
+        auto *r = new (std::nothrow) RenderingParams();
+        if (!r) return E_OUTOFMEMORY;
         r->gamma = gamma; r->contrast = contrast; r->gray_contrast = gray_contrast; r->cleartype = cleartype;
         r->geometry = geometry; r->mode = mode; r->grid_fit = grid_fit;
         *p = r;
@@ -3898,7 +3918,8 @@ void factory_release(Factory *f) { f->Release(); }
 /* ---- shared DirectWrite 3 helpers for src/dwrite_fontset.cpp ---- */
 IDWriteLocalizedStrings *dwrite_make_localized_strings(std::vector<std::pair<std::u16string, std::u16string>> items)
 {
-    auto *l = new LocalizedStrings();
+    auto *l = new (std::nothrow) LocalizedStrings();
+    if (!l) return nullptr;
     l->items = std::move(items);
     return l;
 }
@@ -4293,7 +4314,7 @@ struct FontResource final : tt::Com<FontResource, IDWriteFontResource> {
             items.push_back({ u"en-us", nm });
         }
         *names = dwrite_make_localized_strings(std::move(items));
-        return S_OK;
+        return *names ? S_OK : E_OUTOFMEMORY;
     }
     UINT32 WINAPI GetAxisValueNameCount(UINT32 axis) override { return axis < axes.size() ? 1u : 0u; }
     HRESULT WINAPI GetAxisValueNames(UINT32 axis, UINT32 axis_value, DWRITE_FONT_AXIS_RANGE_ *axis_range, IDWriteLocalizedStrings **names) override
@@ -4302,7 +4323,7 @@ struct FontResource final : tt::Com<FontResource, IDWriteFontResource> {
         if (!axis_range || !names || axis >= axes.size() || axis_value >= 1u) return E_INVALIDARG;
         *axis_range = { axes[axis].tag, axes[axis].def_val, axes[axis].def_val };
         *names = dwrite_make_localized_strings({ { u"en-us", u"Regular" } });
-        return S_OK;
+        return *names ? S_OK : E_OUTOFMEMORY;
     }
     BOOL WINAPI HasVariations() override { return has_variations ? TRUE : FALSE; }
     HRESULT WINAPI CreateFontFace(int sims, const DWRITE_FONT_AXIS_VALUE_ *axis_values, UINT32 num_values, IDWriteFontFace5 **fontface) override
@@ -4476,7 +4497,8 @@ FallbackList *make_fallback_list(CollectionData *d, const std::string &fam, cons
         for (size_t k = 0; k < d->fonts.size(); k++) m.emplace(d->fonts[k].path + '\n' + std::to_string(d->fonts[k].index), (int)k);
         return m;
     }();
-    auto *l = new FallbackList();
+    auto *l = new (std::nothrow) FallbackList();
+    if (!l) return nullptr;
     FcPattern *pat = FcPatternCreate();
     if (!fam.empty()) FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)fam.c_str());
     if (!lang.empty()) FcPatternAddString(pat, FC_LANG, (const FcChar8 *)lang.c_str());
@@ -4536,6 +4558,7 @@ int dwrite_fallback_index(const WCHAR *family, const WCHAR *locale, UINT32 cp, i
     }
     if (!l) {
         std::shared_ptr<FallbackList> made(make_fallback_list(d, fam, lang, weight, style));
+        if (!made) return -1;
         std::vector<std::shared_ptr<FallbackList>> evicted;   /* FcCharSetDestroy runs outside fallback_lock */
         {
             tt::ScopedWrLock g(fallback_lock);

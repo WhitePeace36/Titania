@@ -120,16 +120,11 @@ static WINAPI HMONITOR tt_MonitorFromPoint(POINT p, DWORD f) { RECT r = { p.x, p
 /* MONITORINFO (40 bytes) or MONITORINFOEX: Windows validates the monitor handle first
  * (ERROR_INVALID_MONITOR_HANDLE), then accepts exactly sizeof(MONITORINFO) or the EX size of the
  * call's character set (GetMonitorInfoA passes anything but MONITORINFOEXA on to the W call). */
-static WINAPI BOOL tt_GetMonitorInfoW(HMONITOR h, MONITORINFOEXW *mi)
+static BOOL get_monitor_info_w_inner(HMONITOR h, MONITORINFOEXW *mi, DWORD sz)
 {
     int i = monitor_index(h);
     bool vis = is_interactive_winsta();
     if (i < 0 || i >= (vis ? tt_wl_monitor_count() : 1)) { tt_set_last_error(1461 /* ERROR_INVALID_MONITOR_HANDLE */); return FALSE; }
-    NTSTATUS pst = 0;
-    if (!mi || !tt_probe_read_range(mi, sizeof(DWORD), &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-    DWORD sz = mi->cbSize;
-    if (sz != offsetof(MONITORINFOEXW, szDevice) && sz != sizeof(MONITORINFOEXW)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!tt_probe_write_range(mi, sz, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     if (!vis) {   /* a non-interactive window station (a service's): one virtual 1024x768 primary, "WinDisc" (services:service:170) */
         static const WCHAR windisc[32] = { 'W', 'i', 'n', 'D', 'i', 's', 'c' };
         mi->rcMonitor = mi->rcWork = RECT{ 0, 0, 1024, 768 };
@@ -147,16 +142,32 @@ static WINAPI BOOL tt_GetMonitorInfoW(HMONITOR h, MONITORINFOEXW *mi)
     if (sz == sizeof(MONITORINFOEXW)) memcpy(mi->szDevice, a.m->device, 64);
     return TRUE;
 }
+static WINAPI BOOL tt_GetMonitorInfoW(HMONITOR h, MONITORINFOEXW *mi)
+{
+    int i = monitor_index(h);
+    if (i < 0 || i >= (is_interactive_winsta() ? tt_wl_monitor_count() : 1)) { tt_set_last_error(1461 /* ERROR_INVALID_MONITOR_HANDLE */); return FALSE; }
+    NTSTATUS pst = 0;
+    if (!mi || !tt_probe_read_range(mi, sizeof(DWORD), &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    DWORD sz = mi->cbSize;
+    if (sz != offsetof(MONITORINFOEXW, szDevice) && sz != sizeof(MONITORINFOEXW)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_probe_write_range(mi, sz, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    return get_monitor_info_w_inner(h, mi, sz);
+}
 static WINAPI BOOL tt_GetMonitorInfoA(HMONITOR h, MONITORINFOEXA *mi)
 {
     int i = monitor_index(h);
     if (i < 0 || i >= (is_interactive_winsta() ? tt_wl_monitor_count() : 1)) { tt_set_last_error(1461 /* ERROR_INVALID_MONITOR_HANDLE */); return FALSE; }
     NTSTATUS pst = 0;
     if (!mi || !tt_probe_read_range(mi, sizeof(DWORD), &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-    if (mi->cbSize != sizeof(MONITORINFOEXA)) return tt_GetMonitorInfoW(h, (MONITORINFOEXW *)mi);
+    DWORD sz = mi->cbSize;
+    if (sz != sizeof(MONITORINFOEXA)) {
+        if (sz != offsetof(MONITORINFOEXW, szDevice) && sz != sizeof(MONITORINFOEXW)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!tt_probe_write_range(mi, sz, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+        return get_monitor_info_w_inner(h, (MONITORINFOEXW *)mi, sz);
+    }
     if (!tt_probe_write_range(mi, sizeof(MONITORINFOEXA), &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     MONITORINFOEXW w = { sizeof w };
-    if (!tt_GetMonitorInfoW(h, &w)) return FALSE;
+    if (!get_monitor_info_w_inner(h, &w, sizeof w)) return FALSE;
     mi->rcMonitor = w.rcMonitor; mi->rcWork = w.rcWork; mi->dwFlags = w.dwFlags;
     memset(mi->szDevice, 0, sizeof mi->szDevice);
     tt_utf16_to_acp(w.szDevice, -1, mi->szDevice, 32);

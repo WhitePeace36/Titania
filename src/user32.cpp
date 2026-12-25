@@ -818,30 +818,34 @@ static void init_ntuser_pfn_body(void)
     auto pRst = (rst_t)tt_builtin_lookup("ntdll", "RtlResetNtUserPfn");
     auto pIni = (ini_t)tt_builtin_lookup("ntdll", "RtlInitializeNtUserPfn");
     if (!pRet || !pRst || !pIni) return;
-    const void *curA = nullptr, *curW = nullptr, *curWkr = nullptr;
-    if (pRet(&curA, &curW, &curWkr) != 0 || !curA || *(const uint64_t *)curA != 0) return;
+    struct pfn_scratch {
+        const void *curA, *curW, *curWkr;
+        uint64_t a[24], w[24], wkr[24];
+    };
+    tt::GuestScratch<pfn_scratch> sc;
+    if (!sc) return;
+    if (pRet(&sc->curA, &sc->curW, &sc->curWkr) != 0 || !sc->curA || *(const uint64_t *)sc->curA != 0) return;
     static const char16_t *const names[16] = {
         u"ScrollBar", u"Message", u"#32768", u"#32769", nullptr /* DefWindowProc */,
         u"#32772", nullptr, u"Button", u"ComboBox", u"ComboLBox", u"#32770",
         u"Edit", u"ListBox", u"MDIClient", u"Static", u"IME",
     };
-    uint64_t a[24] = {}, w[24] = {}, wkr[24] = {};
     for (int i = 0; i < 16; i++) {
         if (i == 6) continue;
         int ex = 0, kind = -1; UINT st = 0;
         WNDPROC p = names[i] ? tt_system_class_proc((const WCHAR *)names[i], &ex, &st, &kind) : nullptr;
         if (p) {
             bool dual = (kind < 0);
-            a[i] = (uint64_t)(uintptr_t)proc_out(dual ? dual_proc(p, false) : p);
-            w[i] = (uint64_t)(uintptr_t)proc_out(dual ? dual_proc(p, true) : p);
+            sc->a[i] = (uint64_t)(uintptr_t)proc_out(dual ? dual_proc(p, false) : p);
+            sc->w[i] = (uint64_t)(uintptr_t)proc_out(dual ? dual_proc(p, true) : p);
         } else {
-            a[i] = (uint64_t)(uintptr_t)pe_defproc(PE_DEFWND_A, tt_DefWindowProcA);
-            w[i] = (uint64_t)(uintptr_t)pe_defproc(PE_DEFWND_W, tt_DefWindowProcW);
+            sc->a[i] = (uint64_t)(uintptr_t)pe_defproc(PE_DEFWND_A, tt_DefWindowProcA);
+            sc->w[i] = (uint64_t)(uintptr_t)pe_defproc(PE_DEFWND_W, tt_DefWindowProcW);
         }
     }
     DWORD saved_err = tt_get_last_error();
     pRst();
-    pIni(a, (ULONG)sizeof a, w, (ULONG)sizeof w, wkr, (ULONG)sizeof wkr);
+    pIni(sc->a, (ULONG)sizeof sc->a, sc->w, (ULONG)sizeof sc->w, sc->wkr, (ULONG)sizeof sc->wkr);
     tt_set_last_error(saved_err);
 }
 static void init_ntuser_pfn_once(void)

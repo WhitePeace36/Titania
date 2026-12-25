@@ -1024,10 +1024,15 @@ uintptr_t next_phys = 0x10;
 
 bool valid_monitor(HMONITOR m)
 {
+    if (!m) return false;
     static void *slot;
-    struct { DWORD cb; RECT r, w; DWORD flags; } mi = { sizeof(mi), {}, {}, 0 };   /* MONITORINFO */
     auto gmi = (BOOL (WINAPI *)(HMONITOR, void *))tt_cached_builtin(&slot, "user32", "GetMonitorInfoW");
-    return m && gmi && gmi(m, &mi);
+    if (!gmi) return false;
+    struct mon_info_t { DWORD cb; RECT r, w; DWORD flags; };
+    tt::GuestScratch<mon_info_t> mi;
+    if (!mi) return false;
+    mi->cb = sizeof(mon_info_t);
+    return gmi(m, mi.get()) != FALSE;
 }
 bool valid_physical(HANDLE h)
 {

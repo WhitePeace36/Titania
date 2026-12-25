@@ -19,6 +19,7 @@
 #include "util/com_alloc.h"
 #include "util/service_profile.h"
 #include "util/acp_cut.h"
+#include "util/code_ptr.h"
 #include "util/dos_device.h"
 #include "util/ldr_walk.h"
 #include "util/locked_copy.h"
@@ -802,8 +803,8 @@ static WINAPI DWORD tt_PssWalkMarkerCreate(const pss_allocator *a, pss_marker **
         if (!tt_mem_readable(a, sizeof(*a))) return ERROR_INVALID_PARAMETER;
         memcpy(&a_copy, a, sizeof(a_copy));
         if (!a_copy.alloc || !a_copy.free ||
-            !tt_mem_readable((const void *)a_copy.alloc, 1) ||
-            !tt_mem_readable((const void *)a_copy.free, 1))
+            !tt_code_callable((const void *)a_copy.alloc) ||
+            !tt_code_callable((const void *)a_copy.free))
             return ERROR_INVALID_PARAMETER;
     }
     *out = nullptr;
@@ -843,7 +844,7 @@ static WINAPI DWORD tt_PssWalkMarkerFree(pss_marker *m)
     }
     if (own) {
         free(m);
-    } else if (a.free && tt_mem_readable((const void *)a.free, 1)) {
+    } else if (tt_code_callable((const void *)a.free)) {
         tt::AppCall app;
         a.free(a.ctx, m);
     }
@@ -1162,9 +1163,7 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
 
             DWORD my_tid = tt_thread_has_teb() ? tt_thread_id(tt_current()) : 0;
             typedef HANDLE (WINAPI *ot_t)(DWORD, BOOL, DWORD);
-            typedef BOOL (WINAPI *gtc_t)(HANDLE, CONTEXT *);
             K32(ot, ot_t, "OpenThread");
-            K32(gtc, gtc_t, "GetThreadContext");
             for (const auto &ti : list) {
                 PSS_THREAD_ENTRY_ e = {};
                 e.ExitStatus = 259;
@@ -1184,10 +1183,10 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
                     if (ti.tid == my_tid) {
                         tt_capture_context_self(&c);
                         ctx_ok = true;
-                    } else if (ot && gtc) {
+                    } else if (ot) {
                         HANDLE ht = ot(0x0008 /* THREAD_GET_CONTEXT */, FALSE, tt_win_id(ti.tid));
                         if (ht) {
-                            ctx_ok = gtc(ht, &c) != 0;
+                            ctx_ok = tt_nt_get_context_thread_internal(ht, &c) == 0;
                             tt_handle_close(ht);
                         }
                     }
@@ -1364,41 +1363,39 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
     /* VA space */
     if (flags & PSS_CAPTURE_VA_SPACE_) {
         uint64_t vt0 = tt_monotonic_100ns(), vc0 = pss_tsc();
-        typedef SIZE_T (WINAPI *vqe_t)(HANDLE, const void *, void *, SIZE_T);
-        K32(vqe, vqe_t, "VirtualQueryEx");
-        if (vqe) {
-            uintptr_t addr = 0;
-            const uintptr_t limit = TT_64 ? (uintptr_t)0x00007FFFFFFF0000ull : (uintptr_t)0xFFFF0000u;
-            for (int iter = 0; iter < 65536 && addr < limit; iter++) {
-                PSS_MBI_ m = {};
-                if (vqe(hp, (const void *)addr, &m, sizeof m) != sizeof m || !m.RegionSize) break;
-                if (m.State != 0x10000 /* MEM_FREE */) {
-                    PSS_VA_SPACE_ENTRY_ e = {};
-                    e.BaseAddress = m.BaseAddress;
-                    e.AllocationBase = m.AllocationBase;
-                    e.AllocationProtect = m.AllocationProtect;
-                    e.RegionSize = m.RegionSize;
-                    e.State = m.State;
-                    e.Protect = m.Protect;
-                    e.Type = m.Type;
-                    if ((flags & PSS_CAPTURE_VA_SPACE_SEC_) && is_self && m.Type == 0x1000000 /* MEM_IMAGE */) {
-                        tt::with_module_by_addr(m.BaseAddress, [&](tt_module *mod) {
-                            if (!mod) return;
-                            e.ImageBase = mod->base;
-                            e.SizeOfImage = (DWORD)mod->size;
-                            if (mod->win_path) {
-                                s->strings.emplace_back((const char16_t *)mod->win_path);
-                                e.MappedFileName = (const WCHAR *)s->strings.back().c_str();
-                                e.MappedFileNameLength = (WORD)(s->strings.back().size() * 2);
-                            }
-                        });
-                    }
-                    s->va_regions.push_back(e);
+        uintptr_t addr = 0;
+        const uintptr_t limit = TT_64 ? (uintptr_t)0x00007FFFFFFF0000ull : (uintptr_t)0xFFFF0000u;
+        for (int iter = 0; iter < 65536 && addr < limit; iter++) {
+            PSS_MBI_ m = {};
+            SIZE_T mret = 0;
+            if (tt_nt_query_virtual_memory_internal(hp, (void *)addr, 0 /* MemoryBasicInformation */, &m, sizeof m, &mret) != 0 ||
+                mret != sizeof m || !m.RegionSize) break;
+            if (m.State != 0x10000 /* MEM_FREE */) {
+                PSS_VA_SPACE_ENTRY_ e = {};
+                e.BaseAddress = m.BaseAddress;
+                e.AllocationBase = m.AllocationBase;
+                e.AllocationProtect = m.AllocationProtect;
+                e.RegionSize = m.RegionSize;
+                e.State = m.State;
+                e.Protect = m.Protect;
+                e.Type = m.Type;
+                if ((flags & PSS_CAPTURE_VA_SPACE_SEC_) && is_self && m.Type == 0x1000000 /* MEM_IMAGE */) {
+                    tt::with_module_by_addr(m.BaseAddress, [&](tt_module *mod) {
+                        if (!mod) return;
+                        e.ImageBase = mod->base;
+                        e.SizeOfImage = (DWORD)mod->size;
+                        if (mod->win_path) {
+                            s->strings.emplace_back((const char16_t *)mod->win_path);
+                            e.MappedFileName = (const WCHAR *)s->strings.back().c_str();
+                            e.MappedFileNameLength = (WORD)(s->strings.back().size() * 2);
+                        }
+                    });
                 }
-                uintptr_t next = (uintptr_t)m.BaseAddress + m.RegionSize;
-                if (next <= addr) break;
-                addr = next;
+                s->va_regions.push_back(e);
             }
+            uintptr_t next = (uintptr_t)m.BaseAddress + m.RegionSize;
+            if (next <= addr) break;
+            addr = next;
         }
         s->perf.VaSpaceCycleCount = pss_tsc() - vc0;
         s->perf.VaSpaceWallClockPeriod = (tt_monotonic_100ns() - vt0) / 10;
@@ -2015,19 +2012,20 @@ static BOOL heap32_step(HEAPENTRY32_ *he, DWORD pid, ULONG_PTR heap_id, bool fir
     typedef BOOL (WINAPI *hw_t)(HANDLE, TH32_PHE_ *);
     K32(hw, hw_t, "HeapWalk");
     if (!hw) return set_error_ret(ERROR_NO_MORE_FILES, FALSE);
-    TH32_PHE_ pe = {};
+    tt::GuestScratch<TH32_PHE_> pe;
+    if (!pe) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, FALSE);
     if (!first) {
         if (!he->dwAddress) return set_error_ret(ERROR_NO_MORE_FILES, FALSE);
-        pe.lpData = (void *)he->dwAddress;
-        pe.wFlags = he->dwFlags == 1 /* LF32_FIXED */ ? 4 /* PROCESS_HEAP_ENTRY_BUSY */ : 0;
+        pe->lpData = (void *)he->dwAddress;
+        pe->wFlags = he->dwFlags == 1 /* LF32_FIXED */ ? 4 /* PROCESS_HEAP_ENTRY_BUSY */ : 0;
     }
-    while (hw((HANDLE)heap_id, &pe)) {
-        if (pe.wFlags & (1 /* PROCESS_HEAP_REGION */ | 2 /* PROCESS_HEAP_UNCOMMITTED_RANGE */)) continue;
+    while (hw((HANDLE)heap_id, pe.get())) {
+        if (pe->wFlags & (1 /* PROCESS_HEAP_REGION */ | 2 /* PROCESS_HEAP_UNCOMMITTED_RANGE */)) continue;
         he->dwSize = sizeof *he;
-        he->hHandle = (HANDLE)pe.lpData;
-        he->dwAddress = (ULONG_PTR)pe.lpData;
-        he->dwBlockSize = pe.cbData;
-        he->dwFlags = (pe.wFlags & 4 /* PROCESS_HEAP_ENTRY_BUSY */) ? 1u /* LF32_FIXED */ : 2u /* LF32_FREE */;
+        he->hHandle = (HANDLE)pe->lpData;
+        he->dwAddress = (ULONG_PTR)pe->lpData;
+        he->dwBlockSize = pe->cbData;
+        he->dwFlags = (pe->wFlags & 4 /* PROCESS_HEAP_ENTRY_BUSY */) ? 1u /* LF32_FIXED */ : 2u /* LF32_FREE */;
         he->dwLockCount = 0;
         he->dwResvd = 0;
         he->th32ProcessID = tt_win_id(getpid());
@@ -2754,7 +2752,8 @@ template <int n> static void status_kb_pid(pid_t pid, const std::string_view (&n
     else {
         char p[48];
         snprintf(p, sizeof p, "/proc/%d/status", (int)pid);
-        int fd = open(p, O_RDONLY | O_CLOEXEC);
+        int fd;
+        do { fd = open(p, O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
         tt_proc_numbers(fd, names, n, kb);
         if (fd >= 0) close(fd);
     }
@@ -2931,17 +2930,13 @@ static_assert(sizeof(RTL_PROCESS_MODULE_INFO_PSAPI_) == (TT_64 ? 296 : 284), "RT
 static bool query_sys_drivers(std::vector<RTL_PROCESS_MODULE_INFO_PSAPI_> &out)
 {
     out.clear();
-    typedef NTSTATUS (WINAPI *qsi_t)(int, void *, ULONG, ULONG *);
-    static void *qsi_slot;
-    qsi_t qsi = (qsi_t)tt_cached_builtin(&qsi_slot, "ntdll", "NtQuerySystemInformation");
-    if (!qsi) return false;
     ULONG need = 0;
-    NTSTATUS st = qsi(11 /* SystemModuleInformation */, nullptr, 0, &need);
+    NTSTATUS st = tt_nt_query_system_info_internal(11 /* SystemModuleInformation */, nullptr, 0, &need);
     if (st != (NTSTATUS)0xC0000004u && st != 0) return false;
     if (need < offsetof(RTL_PROCESS_MODULES_PSAPI_, Modules) || need > 16u * 1024u * 1024u) return false;
     std::vector<uint8_t> buf(need);
     ULONG got = 0;
-    st = qsi(11, buf.data(), need, &got);
+    st = tt_nt_query_system_info_internal(11, buf.data(), need, &got);
     if (st != 0) return false;
     ULONG count = 0;
     memcpy(&count, buf.data(), sizeof count);
@@ -3619,7 +3614,8 @@ static DWORD mem_write(int memfd, uintptr_t a, const void *buf, size_t ok, size_
 bool tt_proc_stopped(pid_t pid)
 {
     char p[48]; snprintf(p, sizeof p, "/proc/%d/stat", (int)pid);
-    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    int fd;
+    do { fd = open(p, O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return false;
     char b[512]; ssize_t k;
     do { k = read(fd, b, sizeof b - 1); } while (k < 0 && errno == EINTR);
@@ -3683,7 +3679,8 @@ static DWORD remote_write(tt_object *o, tt_wpm_cache *c, pid_t pid, int pidfd, u
     pthread_mutex_lock(&c->lock);
     if (c->memfd < 0) {
         char mp[48]; snprintf(mp, sizeof mp, "/proc/%d/mem", (int)pid);
-        int fd = open(mp, O_RDWR | O_CLOEXEC);
+        int fd;
+        do { fd = open(mp, O_RDWR | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
         if (fd < 0) { int e = errno; pthread_mutex_unlock(&c->lock); return e == EACCES || e == EPERM ? ERROR_ACCESS_DENIED : ERROR_PARTIAL_COPY; }
         if (!still_there(pidfd)) { close(fd); pthread_mutex_unlock(&c->lock); return ERROR_ACCESS_DENIED; }
         c->memfd = fd;
@@ -5425,8 +5422,6 @@ static WINAPI BOOL tt_K32QueryWorkingSetEx(HANDLE p, void *buf, DWORD size)
     }
     DWORD keep_err = tt_get_last_error();
     entry *e = (entry *)buf;
-    typedef SIZE_T (WINAPI *vq_t)(const void *, void *, SIZE_T);
-    static void *vq_slot_; vq_t const vq = (vq_t)tt_cached_builtin(&vq_slot_, "kernel32", "VirtualQuery");
     const DWORD n = (DWORD)(size / sizeof *e);
     struct { void *b, *ab; DWORD ap; TT_PAD64(p0) SIZE_T size; DWORD state, prot, type; TT_PAD64(p1) } mbi;
     /* one question for each region and for each run of neighbouring pages in the list (bug: two for each page) */
@@ -5441,7 +5436,8 @@ static WINAPI BOOL tt_K32QueryWorkingSetEx(HANDLE p, void *buf, DWORD size)
         void *page = (void *)at;
         if (at - rlo >= rsize) {
             vsize = 0; rlo = at;
-            rsize = vq(page, &mbi, sizeof mbi) ? mbi.size : 0;
+            DWORD vq_err = 0;
+            rsize = tt_virtual_query(page, &mbi, sizeof mbi, &vq_err) ? mbi.size : 0;
         }
         if (!rsize || mbi.state != 0x1000 /* MEM_COMMIT */) { e[i].attrs = 0; continue; }
         if (at - vlo >= vsize) {

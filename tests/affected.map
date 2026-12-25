@@ -13890,3 +13890,13 @@ src/rtl_ext.cpp                      ^test_h13_w11a2_sys_rt_1440\b
 src/perflib.cpp                      ^test_h13_w11a2_sys_rt_1440\b
 src/icu.cpp                          ^test_h13_w11a2_sys_rt_1440\b
 tests/test_h13_w11a2_sys_rt_1440.c   ^test_h13_w11a2_sys_rt_1440\b
+# test_sib_nonlaa_core_1440: Non-LAA i386 host-stack clamping & bonus core fixes (SIB-BA-09/10/13/14/15/21/22/23, LT-C2-02/04, SIB-OOM-7/8, SIB-IO-12)
+src/user32_display.cpp               ^test_sib_nonlaa_core_1440\b
+src/user32.cpp                       ^test_sib_nonlaa_core_1440\b
+src/dcomp.cpp                        ^test_sib_nonlaa_core_1440\b
+src/rpcproxy.cpp                     ^test_sib_nonlaa_core_1440\b
+src/kernel32_ext.cpp                 ^test_sib_nonlaa_core_1440\b
+src/ntdll_crt.cpp                    ^test_sib_nonlaa_core_1440\b
+src/dxva2.cpp                        ^test_sib_nonlaa_core_1440\b
+src/dwrite.cpp                       ^test_sib_nonlaa_core_1440\b
+tests/test_sib_nonlaa_core_1440.c    ^test_sib_nonlaa_core_1440\b

@@ -25,7 +25,7 @@ static inline bool rpc_probe_slot(const void *obj, size_t slot)
     if (!tt_probe_com_iface(obj, slot + 1, false)) return false;
     void *vtbl = *(void *const *)obj;
     void *fn = ((void *const *)vtbl)[slot];
-    return fn && tt_mem_readable(fn, 1);
+    return tt_code_callable(fn);
 }
 #include <unordered_map>
 #include <vector>
@@ -93,10 +93,11 @@ bool find_interface(const ProxyFileInfo_ **list, const GUID &iid, const ProxyFil
 {
     for (; *list; list++) {
         const ProxyFileInfo_ *f = *list;
-        if (f->pIIDLookupRtn) {
-            if (tt_mem_readable((const void *)f->pIIDLookupRtn, 1)) {
+        iid_lookup_fn lookup = f->pIIDLookupRtn;
+        if (lookup) {
+            if (tt_code_callable((const void *)lookup)) {
                 int hit;
-                { tt::AppCall app; hit = f->pIIDLookupRtn(&iid, index); }
+                { tt::AppCall app; hit = lookup(&iid, index); }
                 if (hit) { *info = f; return true; }
             }
             continue;
@@ -414,47 +415,40 @@ struct MBI_ {
 
 struct VtblWriteGuard {
     struct Region { void *base; SIZE_T size; DWORD old_prot; };
-    typedef BOOL (WINAPI *vp_t)(void *, SIZE_T, DWORD, DWORD *);
-    typedef SIZE_T (WINAPI *vq_t)(const void *, MBI_ *, SIZE_T);
-    vp_t vp = nullptr;
     std::vector<Region> regs;
 
     VtblWriteGuard(void *addr, SIZE_T len)
     {
         if (!addr || !len) return;
-        vp = (vp_t)tt_builtin_lookup("kernel32", "VirtualProtect");
-        vq_t vq = (vq_t)tt_builtin_lookup("kernel32", "VirtualQuery");
-        if (!vp) return;
         BYTE *cur = (BYTE *)addr, *end = cur + len;
-        if (vq) {
-            while (cur < end) {
-                MBI_ mbi = {};
-                if (!vq(cur, &mbi, sizeof mbi) || !mbi.RegionSize) break;
-                uintptr_t r_end_u = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
-                if (r_end_u <= (uintptr_t)cur) break;
-                BYTE *r_end = (BYTE *)r_end_u;
-                SIZE_T chunk = (r_end < end ? r_end : end) - cur;
-                DWORD prot = mbi.Protect;
-                bool already_rw = (prot & 0xCC) != 0 && (prot & 0x100 /* PAGE_GUARD */) == 0;
-                if (!already_rw) {
-                    DWORD want = (prot & 0xF0) ? 0x40 /* PAGE_EXECUTE_READWRITE */ : 0x04 /* PAGE_READWRITE */;
-                    DWORD old_prot = 0;
-                    if (vp(cur, chunk, want, &old_prot) && old_prot != want)
-                        regs.push_back({ cur, chunk, old_prot });
-                }
-                cur = r_end;
+        while (cur < end) {
+            MBI_ mbi = {};
+            DWORD vq_err = 0;
+            if (!tt_virtual_query(cur, &mbi, sizeof mbi, &vq_err) || !mbi.RegionSize) break;
+            uintptr_t r_end_u = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+            if (r_end_u <= (uintptr_t)cur) break;
+            BYTE *r_end = (BYTE *)r_end_u;
+            SIZE_T chunk = (r_end < end ? r_end : end) - cur;
+            DWORD prot = mbi.Protect;
+            bool already_rw = (prot & 0xCC) != 0 && (prot & 0x100 /* PAGE_GUARD */) == 0;
+            if (!already_rw) {
+                DWORD want = (prot & 0xF0) ? 0x40 /* PAGE_EXECUTE_READWRITE */ : 0x04 /* PAGE_READWRITE */;
+                DWORD old_prot = 0;
+                if (tt_virtual_protect(cur, chunk, want, &old_prot) == 0 && old_prot != want)
+                    regs.push_back({ cur, chunk, old_prot });
             }
-            if (cur >= end) return;
+            cur = r_end;
         }
+        if (cur >= end) return;
         DWORD old_prot = 0;
-        if (vp(cur, (SIZE_T)(end - cur), 0x40 /* PAGE_EXECUTE_READWRITE */, &old_prot) && old_prot != 0x40)
+        if (tt_virtual_protect(cur, (SIZE_T)(end - cur), 0x40 /* PAGE_EXECUTE_READWRITE */, &old_prot) == 0 && old_prot != 0x40)
             regs.push_back({ cur, (SIZE_T)(end - cur), old_prot });
     }
     ~VtblWriteGuard()
     {
         for (size_t i = regs.size(); i > 0; i--) {
             DWORD dummy = 0;
-            vp(regs[i - 1].base, regs[i - 1].size, regs[i - 1].old_prot, &dummy);
+            tt_virtual_protect(regs[i - 1].base, regs[i - 1].size, regs[i - 1].old_prot, &dummy);
         }
     }
 };

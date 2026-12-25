@@ -673,7 +673,7 @@ BOOL k32_close(HANDLE h) { static void *p; return ((BOOL (WINAPI *)(HANDLE))tt_c
 BOOL k32_dup(HANDLE sp, HANDLE sh, HANDLE tp, HANDLE *th, DWORD acc, BOOL inh, DWORD opt) { static void *p; return ((BOOL (WINAPI *)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD))tt_cached_builtin(&p, "kernel32", "DuplicateHandle"))(sp, sh, tp, th, acc, inh, opt); }
 BOOL k32_gmhex(DWORD fl, const WCHAR *n, HMODULE *out) { static void *p; return ((BOOL (WINAPI *)(DWORD, const WCHAR *, HMODULE *))tt_cached_builtin(&p, "kernel32", "GetModuleHandleExW"))(fl, n, out); }
 void *k32_gpa(HMODULE m, const char *n) { static void *p; return ((void *(WINAPI *)(HMODULE, const char *))tt_cached_builtin(&p, "kernel32", "GetProcAddress"))(m, n); }
-BOOL k32_vprot(void *a, size_t n, DWORD np, DWORD *op) { static void *p; return ((BOOL (WINAPI *)(void *, size_t, DWORD, DWORD *))tt_cached_builtin(&p, "kernel32", "VirtualProtect"))(a, n, np, op); }
+BOOL k32_vprot(void *a, size_t n, DWORD np, DWORD *op) { return tt_virtual_protect(a, n, np, op) == 0; }
 BOOL k32_freelibrary(HMODULE m) { static void *p; return ((BOOL (WINAPI *)(HMODULE))tt_cached_builtin(&p, "kernel32", "FreeLibrary"))(m); }
 bool fmt_composable(UINT f) { return f == 87 /* B8G8R8A8 */ || f == 28 /* R8G8B8A8 */ || f == 10 /* R16G16B16A16_FLOAT */ || f == 24 /* R10G10B10A2 */; }
 /* a texture for a swapchain buffer: render target and shader resource (+ unordered access if asked) */
@@ -1888,7 +1888,8 @@ HRESULT core_surface_factory(Core *c, tt::IUnknown *dev, void **out)
     *out = NULL;
     void *d3d = NULL;
     if (!dev || qi(dev, IID_ID3D11Device, &d3d) < 0 || !d3d) return E_INVALIDARG;   /* as DCompositionCreateDevice2: only D3D11 rendering devices */
-    auto *sf = new SurfaceFactory(c, d3d);
+    auto *sf = new (std::nothrow) SurfaceFactory(c, d3d);
+    if (!sf) { rel(d3d); return E_OUTOFMEMORY; }
     sf->publish();
     *out = static_cast<IDCompSurfaceFactory *>(sf);
     return S_OK;
@@ -2566,7 +2567,8 @@ void pipe_free(Pipe *p)
 }
 Pipe *pipe_make(void *dev)
 {
-    Pipe *p = new Pipe();
+    Pipe *p = new (std::nothrow) Pipe();
+    if (!p) return NULL;
     p->dev = dev; ref(dev);
     void *d1 = NULL, *ctx = NULL;
     qi(dev, IID_ID3D11Device1, &d1);
@@ -2923,7 +2925,7 @@ void draw_items(Target *t, void *dev, void *ctx, std::vector<Item> &items, const
             continue;
         }
         if (!t->pipe) t->pipe = pipe_make(dev);
-        if (!t->pipe->ok) continue;
+        if (!t->pipe || !t->pipe->ok) continue;
         if (!prev) {
             vf<void (WINAPI *)(void *, void *, void **)>(t->pipe->ctx1, CTX1_SwapDeviceContextState)(t->pipe->ctx1, t->pipe->state, &prev);
             if (!prev) continue;
@@ -3442,8 +3444,10 @@ HRESULT core_stats(FrameStats *s)
 HRESULT core_visual(Core *c, IDCompVisual **out)
 {
     if (!out) return E_INVALIDARG;
+    *out = NULL;
     Lock l;
-    auto *v = new Visual(c);
+    auto *v = new (std::nothrow) Visual(c);
+    if (!v) return E_OUTOFMEMORY;
     v->publish();
     *out = v;
     return S_OK;
@@ -3451,8 +3455,10 @@ HRESULT core_visual(Core *c, IDCompVisual **out)
 HRESULT core_clip(Core *c, IDCompRectClip **out)
 {
     if (!out) return E_INVALIDARG;
+    *out = NULL;
     Lock l;
-    auto *rc = new RectClip(c);
+    auto *rc = new (std::nothrow) RectClip(c);
+    if (!rc) return E_OUTOFMEMORY;
     rc->publish();
     *out = rc;
     return S_OK;
@@ -3469,7 +3475,8 @@ HRESULT core_surface(Core *c, void *d3d, UINT w, UINT h, UINT fmt, UINT alpha, b
     Ctx x(d3d);
     void *t = w && h ? make_texture(d3d, x.ctx, w, h, fmt, NULL) : NULL;
     if (w && h && !t) return E_OUTOFMEMORY;
-    Surface *s = new Surface(c);
+    Surface *s = new (std::nothrow) Surface(c);
+    if (!s) { rel(t); return E_OUTOFMEMORY; }
     s->d3d = d3d; ref(d3d);
     s->tex = t; s->w = w; s->h = h; s->fmt = fmt; s->virt = virt; s->alpha = alpha;
     s->publish();
@@ -3484,7 +3491,8 @@ HRESULT core_target(Core *c, HWND h, BOOL topmost, IDCompTarget **out)
     if (!w || w->destroyed) return h && tt_xwin_owner(h, NULL) ? E_ACCESSDENIED_ : E_INVALIDARG;   /* another process's window, or none */
     Lock l;
     for (Target *t : targets) if (t->hwnd == h && t->topmost == (topmost != FALSE)) return DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED;
-    Target *t = new Target(c);
+    Target *t = new (std::nothrow) Target(c);
+    if (!t) return E_OUTOFMEMORY;
     t->hwnd = h; t->topmost = topmost != FALSE;
     t->publish();
     targets.push_back(t);
@@ -3526,11 +3534,16 @@ HRESULT create(tt::IUnknown *dev, const GUID *iid, void **out, bool is_v2_or_3 =
     if (dev) {
         if (!dcomp_vtable_ok(dev) || qi(dev, IID_ID3D11Device, &d3d) < 0 || !d3d) return E_INVALIDARG;   /* only D3D11 rendering devices (no D2D device here) */
     }
-    Core *c = new Core();
+    Core *c = new (std::nothrow) Core();
+    if (!c) { rel(d3d); return E_OUTOFMEMORY; }
     c->d3d = d3d;
-    c->desktop = new DeviceDesktop(); c->desktop->core = c;
-    c->v1 = new DeviceV1(); c->v1->core = c;
-    c->v3 = new DeviceV3(); c->v3->core = c;
+    c->desktop = new (std::nothrow) DeviceDesktop();
+    c->v1 = new (std::nothrow) DeviceV1();
+    c->v3 = new (std::nothrow) DeviceV3();
+    if (!c->desktop || !c->v1 || !c->v3) { core_release(c); return E_OUTOFMEMORY; }
+    c->desktop->core = c;
+    c->v1->core = c;
+    c->v3->core = c;
     HRESULT hr = core_qi(c, req, out);
     if (!__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL)) core_release(c);
     return hr;

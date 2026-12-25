@@ -88,12 +88,14 @@ static CDECL __attribute__((noinline, cold)) int toupper_slow_ms(int c)
     ansi_char_fn to_wide = (ansi_char_fn)tt_cached_builtin(&s_wide, "ntdll", "RtlAnsiCharToUnicodeChar");
     upcase_mb_fn up_mb = (upcase_mb_fn)tt_cached_builtin(&s_up, "ntdll", "RtlUpcaseUnicodeToMultiByteN");
     if (!to_wide || !up_mb) return c;
-    char in[sizeof c + 1] = {}, out[2] = {}, *p = in;
-    memcpy(in, &c, sizeof c);
-    WCHAR wc = to_wide(&p);
-    DWORD len = 0;
-    if (up_mb(out, sizeof out, &len, &wc, sizeof wc) < 0 || !len) return c;
-    return len == 2 ? ((unsigned char)out[0] << 8) | (unsigned char)out[1] : (unsigned char)out[0];
+    struct sc_t { char in[sizeof(int) + 1]; char out[2]; char *p; WCHAR wc; DWORD len; };
+    tt::GuestScratch<sc_t> sc;
+    if (!sc) return c;
+    memcpy(sc->in, &c, sizeof c);
+    sc->p = sc->in;
+    sc->wc = to_wide(&sc->p);
+    if (up_mb(sc->out, sizeof sc->out, &sc->len, &sc->wc, sizeof sc->wc) < 0 || !sc->len) return c;
+    return sc->len == 2 ? ((unsigned char)sc->out[0] << 8) | (unsigned char)sc->out[1] : (unsigned char)sc->out[0];
 }
 
 /* The int holds one character of the ANSI code page (lead byte in the low byte, as it lies in memory);
