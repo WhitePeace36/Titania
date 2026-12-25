@@ -40,15 +40,16 @@ license=('GPL-2.0-only' 'Zlib' 'LGPL-2.1-or-later' 'GPL-2.0-or-later' 'MIT' 'SGI
 # curl: WinINet / WinHTTP (src/http.cpp loads libcurl.so.4); xkeyboard-config: the keymap data (/usr/share/X11/xkb) of the
 # libxkbcommon linked into both runtimes
 depends=(
-  glibc gcc-libs wayland xkeyboard-config libpipewire freetype2 harfbuzz fontconfig pixman libpng zlib vulkan-icd-loader curl
+  glibc gcc-libs wayland xkeyboard-config libpipewire freetype2 harfbuzz fontconfig pixman libpng zlib vulkan-icd-loader curl libglvnd hicolor-icon-theme
   lib32-glibc lib32-gcc-libs lib32-wayland lib32-libpipewire lib32-freetype2 lib32-harfbuzz lib32-fontconfig
-  lib32-pixman lib32-libpng lib32-zlib lib32-vulkan-icd-loader lib32-curl
+  lib32-pixman lib32-libpng lib32-zlib lib32-vulkan-icd-loader lib32-curl lib32-libglvnd
 )
 # nasm: FFmpeg's and libjpeg-turbo's SIMD code; flex, bison, perl: vkd3d; cmake: libjpeg-turbo
-makedepends=(git meson ninja glslang mingw-w64-gcc 'wayland-protocols>=1.45' python harfbuzz nasm cmake flex bison perl)
+makedepends=(git meson ninja glslang mingw-w64-gcc 'wayland-protocols>=1.34' python harfbuzz nasm cmake flex bison perl)
 optdepends=(
   'xdg-desktop-portal: file dialogs'
   'xdg-utils: open documents and URLs with the desktop handler'
+  'lib32-dbus: portals and avrt for 32-bit programs'
   'ttf-ms-fonts: the real Arial, Times New Roman and Courier New (else the bundled metric-compatible Liberation fonts)'
 )
 provides=('titania')
@@ -98,11 +99,16 @@ sha256sums=('SKIP'
             'a5cb1a6ded7d2d7e92d550ba28edd21be2d1d4044662b399887351023e30ce64')
 
 pkgver() {
+  if [ -n "${TITANIA_PKGVER:-}" ]; then
+    printf '%s' "$TITANIA_PKGVER"
+    return
+  fi
   cd titania
   printf 'r%s.%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
 }
 
 prepare() {
+  [ -n "${TITANIA_LOCAL_DEPS:-}" ] && return 0
   cd dxvk
   # the submodules from the checksummed sources above, not from the network
   git submodule init
@@ -135,14 +141,31 @@ prepare() {
 build() {
   # FFmpeg and prepare()'s libraries first: both runtimes are built against their headers and link its OpenSSL
   rm -rf "$srcdir/deps"
-  sh "$srcdir/titania/packaging/ffmpeg.sh" "$srcdir/ffmpeg-$_ffmpeg_version" "$srcdir/deps/ffmpeg" "$srcdir/x264" all
-  for c in lsteamclient vkd3d openssl xkbcommon lib include fonts; do cp -r "$srcdir/script-deps/$c" "$srcdir/deps/$c"; done
+  if [ -n "${TITANIA_LOCAL_DEPS:-}" ]; then
+    [ -d "$TITANIA_LOCAL_DEPS" ] || { echo "PKGBUILD: TITANIA_LOCAL_DEPS '$TITANIA_LOCAL_DEPS' is not a directory" >&2; return 1; }
+    ln -sfn "$TITANIA_LOCAL_DEPS" "$srcdir/deps"
+  else
+    sh "$srcdir/titania/packaging/ffmpeg.sh" "$srcdir/ffmpeg-$_ffmpeg_version" "$srcdir/deps/ffmpeg" "$srcdir/x264" all
+    for c in lsteamclient vkd3d openssl xkbcommon lib include fonts; do cp -r "$srcdir/script-deps/$c" "$srcdir/deps/$c"; done
+  fi
 
   # Titania (64- and 32-bit runtimes) with its own flags: they are what it is tested with (ms_abi
   # code, signal handlers on Windows stacks), makepkg's hardening flags are not
   cd "$srcdir/titania"
   env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS make runtime DEPS="$srcdir/deps"
   env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS make all32 DEPS="$srcdir/deps"
+
+  # verify both runtimes linked the bundled static libxkbcommon/OpenSSL rather than the host's
+  local f host
+  for f in build/titania build32/titania; do
+    host=$(readelf -d "$f" | sed -n 's/.*(NEEDED).*\[\(lib\(xkbcommon\|ssl\|crypto\)\.so[^]]*\)\].*/\1/p' | tr '\n' ' ')
+    if [ -n "$host" ]; then
+      echo "PKGBUILD: $f unexpectedly links host ${host% }" >&2
+      return 1
+    fi
+  done
+
+  [ -n "${TITANIA_LOCAL_DEPS:-}" ] && return 0
 
   # DXVK: the release build script (strips, x64 + x32); makepkg's CFLAGS are for the host, not mingw
   cd "$srcdir/dxvk"
@@ -181,14 +204,28 @@ package() {
   env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS make DESTDIR="$pkgdir" PREFIX=/usr DEPS="$srcdir/deps" install
   # pacman tracks the files itself: the manifest is for make uninstall only
   rm "$pkgdir/usr/lib/titania/install-manifest"
-  # Zlib is not a common license on Arch: ship DXVK's own text (GPL/LGPL texts are in licenses/spdx)
-  install -Dm644 "$srcdir/dxvk/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/dxvk-LICENSE"
-  # MIT needs its copyright notice: dxvk-nvapi's own (also in /usr/lib/titania/dxvk-nvapi/LICENSE)
-  install -Dm644 "$srcdir/dxvk-nvapi/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/dxvk-nvapi-LICENSE"
-  # d7vk is Zlib like DXVK, with its own copyright lines
-  install -Dm644 "$srcdir/d7vk-LICENSE-$_d7vk_commit" "$pkgdir/usr/share/licenses/$pkgname/d7vk-LICENSE"
-  # lsteamclient: the Steamworks SDK licence (LicenseRef-Steamworks-SDK), also in /usr/lib/titania/lsteamclient/LICENSE
-  install -Dm644 "$srcdir/deps/lsteamclient/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/lsteamclient-LICENSE"
-  # glu32 is SGI's GLU (third_party/glu): its notice travels with the binary
-  install -Dm644 third_party/glu/LICENSE "$pkgdir/usr/share/licenses/$pkgname/glu-LICENSE"
+  # system-wide Steam compatibility tool (symlinks to /usr/lib/titania: zero duplication)
+  sh packaging/steam/build.sh link "$pkgdir/usr/share/steam/compatibilitytools.d/Titania" /usr/lib/titania "$pkgver"
+  # ship all bundled custom/MIT/BSD/Zlib/OFL/Unicode/IJG/SGI license texts (GPL/LGPL texts are in licenses/spdx)
+  local ldir="$pkgdir/usr/share/licenses/$pkgname"
+  if [ -f "$srcdir/dxvk/LICENSE" ]; then
+    install -Dm644 "$srcdir/dxvk/LICENSE" "$ldir/dxvk-LICENSE"
+  elif [ -f "$srcdir/deps/dxvk/LICENSE" ]; then
+    install -Dm644 "$srcdir/deps/dxvk/LICENSE" "$ldir/dxvk-LICENSE"
+  elif [ -z "${TITANIA_LOCAL_DEPS:-}" ]; then
+    echo "PKGBUILD: missing dxvk LICENSE" >&2; return 1
+  fi
+  install -Dm644 "$srcdir/deps/dxvk-nvapi/LICENSE" "$ldir/dxvk-nvapi-LICENSE"
+  install -Dm644 "$srcdir/deps/d7vk/LICENSE" "$ldir/d7vk-LICENSE"
+  install -Dm644 "$srcdir/deps/lsteamclient/LICENSE" "$ldir/lsteamclient-LICENSE"
+  install -Dm644 third_party/glu/LICENSE "$ldir/glu-LICENSE"
+  install -Dm644 "$srcdir/deps/openssl/LICENSE.txt" "$ldir/openssl-LICENSE"
+  install -Dm644 "$srcdir/deps/xkbcommon/LICENSE" "$ldir/xkbcommon-LICENSE"
+  install -Dm644 "$srcdir/deps/lib/LICENSE.icu" "$ldir/icu-LICENSE"
+  install -Dm644 "$srcdir/deps/lib/LICENSE.libxml2" "$ldir/libxml2-LICENSE"
+  install -Dm644 "$srcdir/deps/lib/LICENSE.libxslt" "$ldir/libxslt-LICENSE"
+  install -Dm644 "$srcdir/deps/lib/LICENSE.libjpeg-turbo" "$ldir/libjpeg-turbo-LICENSE"
+  install -Dm644 "$srcdir/deps/lib/LICENSE.libjpeg-turbo.ijg" "$ldir/libjpeg-turbo-ijg-LICENSE"
+  install -Dm644 "$srcdir/deps/fonts/LICENSE" "$ldir/fonts-LICENSE"
+  install -Dm644 "$srcdir/deps/vkd3d/x64/LICENSE.SPIRV-Headers" "$ldir/vkd3d-SPIRV-Headers-LICENSE"
 }

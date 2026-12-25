@@ -24,7 +24,8 @@ ARCH    ?= x86_64
 ifeq ($(ARCH),i386)
 BUILD   := build32
 ARCHFLAGS := -m32 -march=i686 -msse2 -mfpmath=sse -mincoming-stack-boundary=2 -D_FILE_OFFSET_BITS=64
-PKGLIBS := PKG_CONFIG_PATH= PKG_CONFIG_LIBDIR=/usr/lib32/pkgconfig:/usr/share/pkgconfig pkg-config
+PKGLIBS32_DIR := $(firstword $(wildcard /usr/lib32/pkgconfig /usr/lib/i386-linux-gnu/pkgconfig $(if $(wildcard /usr/lib64/pkgconfig),$(filter-out $(realpath /usr/lib64/pkgconfig),$(realpath /usr/lib/pkgconfig)))))
+PKGLIBS := PKG_CONFIG_PATH= PKG_CONFIG_LIBDIR=$(if $(PKGLIBS32_DIR),$(PKGLIBS32_DIR):)/usr/share/pkgconfig pkg-config
 else
 BUILD   := build
 # -mincoming-stack-boundary=3: Windows inline hooks / packers (AION 2) can call Win32 APIs with RSP 0 mod 16
@@ -107,7 +108,7 @@ LAZY_HOSTLIBS = $(shell $(PKGLIBS) --variable=libdir fontconfig)/libfontconfig.s
 HOSTLIB_FILES = $(if $(XMLICU_PC),$(addprefix $(shell $(PKGLIBS) --variable=libdir icu-uc)/,libicuuc.so libicui18n.so) $(shell $(PKGLIBS) --variable=libdir libxml-2.0)/libxml2.so,$(DEPS_LIBS)) $(LAZY_HOSTLIBS)
 # PipeWire, the only audio backend (src/audio_pw.cpp): headers required, libpipewire is loaded with
 # dlopen (without it at run time audio uses the null endpoint)
-ifneq ($(filter-out clean uninstall steam-tool-uninstall,$(or $(MAKECMDGOALS),all)),)
+ifneq ($(filter-out clean uninstall steam-tool-uninstall pkg-arch pkg-fedora pkg-debian,$(or $(MAKECMDGOALS),all)),)
 ifneq ($(shell $(PKGLIBS) --exists libpipewire-0.3 && echo y),y)
 $(error libpipewire-0.3 headers not found for $(ARCH): install PipeWire's development files (Arch: $(if $(filter i386,$(ARCH)),lib32-libpipewire,libpipewire); Debian/Ubuntu: libpipewire-0.3-dev$(if $(filter i386,$(ARCH)),:i386); Fedora: pipewire-devel$(if $(filter i386,$(ARCH)),.i686)))
 endif
@@ -123,7 +124,7 @@ HB_INC := $(filter %/harfbuzz,$(shell pkg-config --cflags-only-I harfbuzz 2>/dev
 ifneq ($(HB_INC),)
 CXXFLAGS += -DTT_HAVE_HARFBUZZ $(HB_INC)
 else ifeq ($(ARCH),x86_64)
-ifneq ($(filter-out clean uninstall steam-tool-uninstall,$(or $(MAKECMDGOALS),all)),)
+ifneq ($(filter-out clean uninstall steam-tool-uninstall pkg-arch pkg-fedora pkg-debian,$(or $(MAKECMDGOALS),all)),)
 $(error harfbuzz headers not found: install HarfBuzz's development files (Arch: harfbuzz; Debian/Ubuntu: libharfbuzz-dev; Fedora: harfbuzz-devel))
 endif
 endif
@@ -1791,6 +1792,10 @@ steam-tool-install: steam-tool
 steam-tool-uninstall:
 	$(STEAM_ENV) sh packaging/steam/build.sh uninstall $(if $(STEAM_TOOLS_DIR),"$(STEAM_TOOLS_DIR)")
 
+# Distro packages (packaging/build-pkg.sh): pass PKG_FLAGS="--local --reuse-deps" for a fast local build
+pkg-arch pkg-fedora pkg-debian:
+	sh packaging/build-pkg.sh $(patsubst pkg-%,%,$@) $(PKG_FLAGS)
+
 # Direct2D's shaders: SM4 DXBC checked in as src/d2d1_shaders.h and src/d2d1_effect_shaders.h (vkd3d-compiler; run after
 # editing an .hlsl)
 # d2d1_header: the header, the .hlsl, the shaders' names
@@ -1820,5 +1825,5 @@ compile-commands: $(PROTO_H) $(BUILD)/codepage_tables.inc $(BUILD)/skeleton.inc 
 
 clean:
 	rm -rf $(BUILD)
-.PHONY: FORCE all runtime ubsan asan tsan all32 clean compile-commands d2d1-shaders check check32 check-affected check32-affected test-bins install uninstall deps steam-tool steam-tool-install steam-tool-uninstall
+.PHONY: FORCE all runtime ubsan asan tsan all32 clean compile-commands d2d1-shaders check check32 check-affected check32-affected test-bins install uninstall deps steam-tool steam-tool-install steam-tool-uninstall pkg-arch pkg-fedora pkg-debian
 include tests/fuzz/fuzz.mk

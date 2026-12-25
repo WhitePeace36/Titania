@@ -1,0 +1,146 @@
+#!/bin/sh
+# Build a Titania package for a single Linux distribution.
+#
+#   sh packaging/build-pkg.sh <arch|fedora|debian> [--local] [--reuse-deps[=DIR]] [--out DIR]
+#
+# Options:
+#   --local            Build from the local working tree instead of fetching Titania from git.
+#   --reuse-deps[=DIR] Reuse prebuilt deps (default: deps/ for arch, build/pkg/<distro>-deps for others).
+#   --out DIR          Write the resulting package into DIR (default: build/pkg).
+set -eu
+
+orig_pwd=$(pwd)
+top=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+die() { echo "build-pkg.sh: $*" >&2; exit 1; }
+usage() {
+    echo "usage: sh packaging/build-pkg.sh <arch|fedora|debian> [--local] [--reuse-deps[=DIR]] [--out DIR]" >&2
+}
+
+distro=
+local_mode=0
+reuse_deps=0
+deps_dir=
+out_dir=
+
+while [ $# -gt 0 ]; do
+    case $1 in
+        arch|fedora|debian)
+            [ -z "$distro" ] || die "multiple distros specified: $distro and $1"
+            distro=$1 ;;
+        --local)
+            local_mode=1 ;;
+        --reuse-deps)
+            reuse_deps=1 ;;
+        --reuse-deps=*)
+            reuse_deps=1
+            deps_dir=${1#*=} ;;
+        --out)
+            [ $# -ge 2 ] || die "--out requires a directory"
+            shift
+            out_dir=$1 ;;
+        --out=*)
+            out_dir=${1#*=} ;;
+        -h|--help)
+            usage; exit 0 ;;
+        *)
+            usage; die "unknown argument: $1" ;;
+    esac
+    shift
+done
+
+[ -n "$distro" ] || { usage; exit 1; }
+
+resolve_path() {
+    case $1 in
+        /*) printf '%s' "$1" ;;
+        *) printf '%s/%s' "$orig_pwd" "$1" ;;
+    esac
+}
+
+if [ -n "$out_dir" ]; then
+    out_dir=$(resolve_path "$out_dir")
+else
+    out_dir=$top/build/pkg
+fi
+mkdir -p "$out_dir"
+out_dir=$(CDPATH= cd -- "$out_dir" && pwd)
+
+# Dynamic build cores: 0 other makes -> all cores, 1 -> 6, 2+ -> 4
+other=$(pgrep -x make 2>/dev/null | wc -l || echo 0)
+if [ "$other" -eq 0 ]; then
+    jobs=$(nproc 2>/dev/null || echo 1)
+elif [ "$other" -eq 1 ]; then
+    jobs=6
+else
+    jobs=4
+fi
+
+stage_local_tree() {
+    dst=$1
+    git -C "$top" rev-parse --git-dir >/dev/null 2>&1 || die "not a git checkout: $top"
+    rm -rf "$dst"
+    mkdir -p "$dst"
+    # copy tracked non-sparse files from working tree (fast, skips deps/ and build*/)
+    git -C "$top" ls-files -t | sed -n 's/^H //p' | tar -C "$top" -cf - --no-recursion -T - | tar -C "$dst" -xf -
+    [ -f "$dst/Makefile" ] || die "failed to stage local source tree into $dst"
+}
+
+build_arch() {
+    command -v makepkg >/dev/null 2>&1 || die "makepkg not found: run on Arch Linux (or inside an archlinux container)"
+    stage=$top/build/pkg/arch
+    rm -rf "$stage"
+    mkdir -p "$stage"
+    command cp -f "$top/packaging/arch/PKGBUILD" "$top/packaging/arch/titania.install" "$stage/"
+
+    if [ "$reuse_deps" = 1 ]; then
+        if [ -n "$deps_dir" ]; then
+            deps_dir=$(resolve_path "$deps_dir")
+        else
+            deps_dir=$top/deps
+        fi
+        [ -d "$deps_dir" ] || die "deps directory not found: $deps_dir"
+        deps_dir=$(CDPATH= cd -- "$deps_dir" && pwd -P)
+    elif [ "$local_mode" = 1 ]; then
+        die "arch --local requires --reuse-deps[=DIR] (omit --local for a full clean build)"
+    fi
+
+    if [ "$local_mode" = 1 ]; then
+        stage_local_tree "$stage/src/titania"
+        pkgver=$(printf 'r%s.%s' "$(git -C "$top" rev-list --count HEAD)" "$(git -C "$top" rev-parse --short=7 HEAD)")
+        (cd "$stage" && \
+            TITANIA_LOCAL_DEPS="$deps_dir" \
+            TITANIA_PKGVER="$pkgver" \
+            MAKEFLAGS="-j$jobs" \
+            BUILDDIR="$stage" \
+            PKGDEST="$out_dir" \
+            makepkg -ef)
+    else
+        (cd "$stage" && \
+            TITANIA_LOCAL_DEPS="${deps_dir:-}" \
+            MAKEFLAGS="-j$jobs" \
+            BUILDDIR="$stage" \
+            PKGDEST="$out_dir" \
+            makepkg -f)
+    fi
+
+    pkgfile=$(cd "$stage" && BUILDDIR="$stage" PKGDEST="$out_dir" makepkg --packagelist | head -n1)
+    [ -f "$pkgfile" ] || die "expected package not found at $pkgfile"
+    size=$(du -h "$pkgfile" | cut -f1)
+    echo "built $pkgfile ($size)"
+}
+
+build_fedora() {
+    [ -f "$top/packaging/fedora/titania.spec" ] || die "fedora packaging recipe (packaging/fedora/titania.spec) not yet present"
+    die "fedora builder not yet wired"
+}
+
+build_debian() {
+    [ -f "$top/packaging/debian/rules" ] || die "debian packaging recipe (packaging/debian/rules) not yet present"
+    die "debian builder not yet wired"
+}
+
+case $distro in
+    arch) build_arch ;;
+    fedora) build_fedora ;;
+    debian) build_debian ;;
+esac

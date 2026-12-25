@@ -133,8 +133,8 @@ do_install() {
     desktop=$(mktemp)
     printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Titania' 'GenericName=Windows program runner' \
         'Comment=Run Windows programs and shortcuts on Wayland' "Exec=$BINDIR/titania --open %f" \
-        'Icon=titania' 'Terminal=false' 'NoDisplay=true' \
-        'MimeType=application/x-ms-dos-executable;application/x-msdownload;application/vnd.microsoft.portable-executable;application/x-msdos-program;application/x-ms-ne-executable;application/x-msi;application/x-ms-shortcut;application/x-bat;' \
+        'Icon=titania' 'Terminal=false' 'StartupNotify=false' 'NoDisplay=true' \
+        'MimeType=application/x-ms-dos-executable;application/vnd.microsoft.portable-executable;application/x-dosexec;application/x-msdownload;application/x-msdos-program;application/x-ms-ne-executable;application/x-msi;application/x-ms-shortcut;application/x-bat;' \
         >"$desktop"
     file 644 "$desktop" "$DATADIR/applications/titania.desktop"
     rm -f "$desktop"
@@ -167,8 +167,13 @@ do_install() {
     mkdir -p "$DESTDIR$TTLIB"
     cp "$tmpman" "$DESTDIR$MANIFEST"
     chmod 644 "$DESTDIR$MANIFEST"
-    if [ -z "$DESTDIR" ] && command -v update-desktop-database >/dev/null 2>&1; then
-        update-desktop-database -q "$DATADIR/applications" 2>/dev/null || true
+    if [ -z "$DESTDIR" ]; then
+        if command -v update-desktop-database >/dev/null 2>&1; then
+            update-desktop-database -q "$DATADIR/applications" 2>/dev/null || true
+        fi
+        if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+            gtk-update-icon-cache -q -t -f "$DATADIR/icons/hicolor" 2>/dev/null || true
+        fi
     fi
     echo "installed Titania into ${DESTDIR}$PREFIX ($(wc -l <"$DESTDIR$MANIFEST") entries, manifest $MANIFEST)"
 }
@@ -214,8 +219,13 @@ do_uninstall() {
         echo "  (or run 'titania --clean-cache' before uninstalling; other users have their own cache)"
     fi
     echo "kept prefixes and settings under ${XDG_DATA_HOME:-~/.local/share}/titania"
-    if [ -z "$DESTDIR" ] && command -v update-desktop-database >/dev/null 2>&1; then
-        update-desktop-database -q "$DATADIR/applications" 2>/dev/null || true
+    if [ -z "$DESTDIR" ]; then
+        if command -v update-desktop-database >/dev/null 2>&1; then
+            update-desktop-database -q "$DATADIR/applications" 2>/dev/null || true
+        fi
+        if [ -d "$DATADIR/icons/hicolor" ] && command -v gtk-update-icon-cache >/dev/null 2>&1; then
+            gtk-update-icon-cache -q -t -f "$DATADIR/icons/hicolor" 2>/dev/null || true
+        fi
     fi
     # menu entries made for Windows shortcuts (titania --sync-shortcuts) point at the runtime just
     # removed: the per-user sweep removes them (now for this user, at the next login for others)

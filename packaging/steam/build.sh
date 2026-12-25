@@ -5,6 +5,8 @@
 #   packaging/steam/build.sh install [TOOLSDIR] copy it into TOOLSDIR (default
 #                                               ~/.local/share/Steam/compatibilitytools.d)
 #   packaging/steam/build.sh uninstall [TOOLSDIR] remove the Titania-<version> directory install made
+#   packaging/steam/build.sh link DESTDIR_TOOLDIR LIBDIR_TITANIA [VERSION]
+#                                               install a zero-duplication system tool symlinking LIBDIR_TITANIA
 #
 # The tool directory is self-contained, so removing it removes everything (Steam then falls back to
 # its default tool for games that used it; their compatdata stays):
@@ -71,6 +73,25 @@ case $DISPLAY_NAME in *[\"\\]*|*"$nl"*|*[[:cntrl:]]*|"") die "DISPLAY_NAME must 
 abs() { case $1 in /*) printf '%s' "$1" ;; *) printf '%s/%s' "$top" "$1" ;; esac; }
 cpf() { command cp -f -- "$1" "$2"; chmod "$3" "$2"; }
 
+write_tool_meta() {
+    # $1=dst $2=name $3=display $4=version
+    cpf "$here/proton" "$1/proton" 755
+    # Wine's command line where Lutris looks for a Proton build's Wine (docs/STEAM.md)
+    mkdir -p "$1/files/bin"
+    cpf "$here/wine" "$1/files/bin/wine" 755
+    for w in wine64 wineserver wineboot winepath msiexec regedit winecfg; do ln -sf wine "$1/files/bin/$w"; done
+    cpf "$here/toolmanifest.vdf" "$1/toolmanifest.vdf" 644
+    # literal substitution (no sed: & | and the like in DISPLAY_NAME stay as they are)
+    TT_NAME=$2 TT_DISPLAY=$3 awk '
+        function sub_lit(s, pat, val,   r, i) { r = ""; while ((i = index(s, pat)) > 0) { r = r substr(s, 1, i - 1) val; s = substr(s, i + length(pat)) } return r s }
+        { print sub_lit(sub_lit($0, "@NAME@", ENVIRON["TT_NAME"]), "@DISPLAY@", ENVIRON["TT_DISPLAY"]) }' \
+        "$here/compatibilitytool.vdf.in" >"$1/compatibilitytool.vdf"
+    chmod 644 "$1/compatibilitytool.vdf"
+    cpf "$top/LICENSE" "$1/LICENSE" 644
+    printf '%s\n' "$4" >"$1/version"
+    chmod 644 "$1/version"
+}
+
 do_build() {
     out=$(abs "${1:-$BUILD/steam}")
     b=$(abs "$BUILD"); b32=$(abs "$BUILD32"); d=$(abs "$DEPS")
@@ -128,19 +149,7 @@ do_build() {
         ln -f "$tmp/titania/i386/titania" "$tmp/titania/i386/wine-preloader"
         ln -f "$tmp/titania/x86_64/titania" "$tmp/titania/i386/wine64-preloader"
     fi
-    cpf "$here/proton" "$tmp/proton" 755
-    # Wine's command line where Lutris looks for a Proton build's Wine (docs/STEAM.md)
-    mkdir -p "$tmp/files/bin"
-    cpf "$here/wine" "$tmp/files/bin/wine" 755
-    for w in wine64 wineserver wineboot winepath msiexec regedit winecfg; do ln -sf wine "$tmp/files/bin/$w"; done
-    cpf "$here/toolmanifest.vdf" "$tmp/toolmanifest.vdf" 644
-    # literal substitution (no sed: & | and the like in DISPLAY_NAME stay as they are)
-    TT_NAME=$NAME TT_DISPLAY=$DISPLAY_NAME awk '
-        function sub_lit(s, pat, val,   r, i) { r = ""; while ((i = index(s, pat)) > 0) { r = r substr(s, 1, i - 1) val; s = substr(s, i + length(pat)) } return r s }
-        { print sub_lit(sub_lit($0, "@NAME@", ENVIRON["TT_NAME"]), "@DISPLAY@", ENVIRON["TT_DISPLAY"]) }' \
-        "$here/compatibilitytool.vdf.in" >"$tmp/compatibilitytool.vdf"
-    cpf "$top/LICENSE" "$tmp/LICENSE" 644
-    printf '%s\n' "$VERSION" >"$tmp/version"
+    write_tool_meta "$tmp" "$NAME" "$DISPLAY_NAME" "$VERSION"
     # marks the directory as made by this script: install/uninstall replace or remove only such ones
     printf 'titania-steam-tool %s\n' "$VERSION" >"$tmp/.titania-steam-tool"
     rm -rf "$dst"
@@ -187,11 +196,26 @@ do_uninstall() {
     echo "removed $dst (games that used it fall back to Steam's default; their compatdata stays)"
 }
 
+do_link() {
+    [ $# -ge 2 ] || die "usage: build.sh link DESTDIR_TOOLDIR LIBDIR_TITANIA [VERSION]"
+    dst=$1; libdir=$2; ver=${3:-$VERSION}
+    [ -n "$dst" ] && [ "$dst" != / ] || die "invalid DESTDIR_TOOLDIR '$dst'"
+    case $libdir in /*) ;; *) die "$libdir: LIBDIR_TITANIA must be absolute" ;; esac
+    case $ver in *[!A-Za-z0-9._+-]*|"") die "VERSION '$ver': only letters, digits and . _ + -" ;; esac
+    rm -rf "$dst"
+    mkdir -p "$dst"
+    # stable name/display ("Titania") so per-game Steam settings survive package upgrades
+    write_tool_meta "$dst" Titania Titania "$ver"
+    ln -s "$libdir" "$dst/titania"
+    ln -s "$libdir/VERSIONS" "$dst/VERSIONS"
+}
+
 cmd=${1:-}
 [ $# -gt 0 ] && shift
 case $cmd in
     build) do_build "$@" ;;
     install) do_install "$@" ;;
     uninstall) do_uninstall "$@" ;;
-    *) die "usage: build.sh build [OUTDIR] | install [TOOLSDIR] | uninstall [TOOLSDIR]" ;;
+    link) do_link "$@" ;;
+    *) die "usage: build.sh build [OUTDIR] | install [TOOLSDIR] | uninstall [TOOLSDIR] | link DESTDIR_TOOLDIR LIBDIR_TITANIA [VERSION]" ;;
 esac

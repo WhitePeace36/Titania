@@ -1,6 +1,10 @@
 post_install() {
   echo ':: Titania runs Windows programs: titania program.exe'
-  echo '   It uses its own DXVK, VKD3D-Proton, d7vk, FFmpeg, OpenSSL, ICU, libxml2, ... (/usr/lib/titania/VERSIONS).'
+  echo '   Desktop: right-click .exe/.msi/.lnk/.bat files -> Open With -> Titania.'
+  echo '   Steam: registered automatically at /usr/share/steam/compatibilitytools.d/Titania'
+  echo '   (restart Steam, then select "Titania" under Properties > Compatibility).'
+  echo '   Flatpak Steam: ln -s /usr/share/steam/compatibilitytools.d/Titania ~/.var/app/com.valvesoftware.Steam/data/Steam/compatibilitytools.d/'
+  echo '   Bundled components: /usr/lib/titania/VERSIONS.'
 }
 
 post_upgrade() {
