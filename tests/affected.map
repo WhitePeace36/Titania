@@ -12177,3 +12177,9 @@ src/kernel32_vm.cpp                  ^test_vm_start_1440\b
 src/kernel32_heap.cpp                ^test_vm_start_1440\b
 tests/test_vm_start_1440.c           ^test_vm_start_1440\b
 src/syscall.cpp                      ^anticheat\b
+# test_ordinals_iso_1440: WW10-2-SIB, TEST-ISO-WS-DUPLEX-1
+gen/gen_ordinals.py                  ^test_ordinals_iso_1440\b
+src/ordinals.inc                     ^test_ordinals_iso_1440\b
+src/ordinals_win26100.cpp            ^test_ordinals_iso_1440\b
+src/comsvcs.cpp                      ^test_ordinals_iso_1440\b
+tests/test_ordinals_iso_1440.c       ^test_ordinals_iso_1440\b

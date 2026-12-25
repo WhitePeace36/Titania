@@ -981,7 +981,7 @@ TT_EXPORTS("urlmon", ord26100_urlmon,
     ORD_X(605, ord_hr_0), ORD_X(606, ord_hr_0), ORD_X(607, ord_hr_0),
 )
 
-/* combase.dll: +139 x64 / +139 x86 ordinal-only exports (110 to 112: ole32_ext.cpp) */
+/* combase.dll: +139 x64 / +119 x86 ordinal-only exports (#110-#112: ole32_ext.cpp; #205-#224: x64-only below) */
 TT_EXPORTS("combase", ord26100_combase,
     ORD_X(1, ord_hr_0), ORD_X(63, TT_TAKES(ord_hr_0, 2)), ORD_X(64, TT_TAKES(ord_hr_0, 1)), ORD_X(65, TT_TAKES(ord_hr_0, 4)),
     ORD_X(66, TT_TAKES(ord_hr_0, 1)), ORD_X(67, TT_TAKES(ord_hr_0, 1)), ORD_X(68, TT_TAKES(ord_hr_0, 1)), ORD_X(69, TT_TAKES(ord_hr_0, 2)),
@@ -1012,15 +1012,21 @@ TT_EXPORTS("combase", ord26100_combase,
     ORD_X(195, TT_TAKES(ord_hr_0, 3)), ORD_X(196, TT_TAKES(ord_hr_0, 2)), ORD_X(197, TT_TAKES(ord_hr_0, 3)), ORD_X(198, TT_TAKES(ord_hr_0, 3)),
     ORD_X(199, TT_TAKES(ord_hr_0, 3)), ORD_X(200, TT_TAKES(ord_hr_0, 2)), ORD_X(201, TT_TAKES(ord_hr_0, 3)), ORD_X(202, TT_TAKES(ord_hr_0, 3)),
     ORD_X(203, TT_TAKES(ord_hr_0, 3)), ORD_X(204, TT_TAKES(ord_hr_0, 2)),
+    ORD_X(225, TT_TAKES(ord_hr_0, 1)), ORD_X(226, TT_TAKES(ord_hr_0, 3)),
+    ORD_X(227, TT_TAKES(ord_hr_0, 6)), ORD_X(228, TT_TAKES(ord_hr_0, 1)), ORD_X(229, ord_hr_0), ORD_X(230, TT_TAKES(ord_hr_0, 1)),
+    ORD_X(231, TT_TAKES(ord_hr_0, 2)), ORD_X(232, TT_TAKES(ord_hr_0, 4)),
+)
+
+#if TT_64
+/* combase.dll x64-only ordinal-only exports (#205-#224 are named exports on Win11 26100 i386) */
+TT_EXPORTS("combase", ord26100_combase_x64,
     ORD_X(205, ord_hr_0), ORD_X(206, ord_hr_0), ORD_X(207, ord_hr_0), ORD_X(208, ord_hr_0),
     ORD_X(209, ord_hr_0), ORD_X(210, ord_hr_0), ORD_X(211, ord_hr_0), ORD_X(212, ord_hr_0),
     ORD_X(213, ord_hr_0), ORD_X(214, ord_hr_0), ORD_X(215, ord_hr_0), ORD_X(216, ord_hr_0),
     ORD_X(217, ord_hr_0), ORD_X(218, ord_hr_0), ORD_X(219, ord_hr_0), ORD_X(220, ord_hr_0),
     ORD_X(221, ord_hr_0), ORD_X(222, ord_hr_0), ORD_X(223, ord_hr_0), ORD_X(224, ord_hr_0),
-    ORD_X(225, TT_TAKES(ord_hr_0, 1)), ORD_X(226, TT_TAKES(ord_hr_0, 3)),
-    ORD_X(227, TT_TAKES(ord_hr_0, 6)), ORD_X(228, TT_TAKES(ord_hr_0, 1)), ORD_X(229, ord_hr_0), ORD_X(230, TT_TAKES(ord_hr_0, 1)),
-    ORD_X(231, TT_TAKES(ord_hr_0, 2)), ORD_X(232, TT_TAKES(ord_hr_0, 4)),
 )
+#endif
 
 /* user32.dll: +162 x64 / +162 x86 ordinal-only exports */
 TT_EXPORTS("user32", ord26100_user32,

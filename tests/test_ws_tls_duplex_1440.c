@@ -344,8 +344,9 @@ int main(int argc, char **argv)
     CHECK(ReadFile(f, pem, sizeof pem - 1, &got, NULL) && got, "%s: error %lu", argv[3], GetLastError());
     CloseHandle(f);
     HCERTSTORE root = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_CURRENT_USER, L"ROOT");
+    PCCERT_CONTEXT added = NULL;
     CHECK(CryptStringToBinaryA(pem, got, CRYPT_STRING_BASE64HEADER, der, &len, NULL, NULL) &&
-          CertAddEncodedCertificateToStore(root, X509_ASN_ENCODING, der, len, CERT_STORE_ADD_REPLACE_EXISTING, NULL), "trust the server");
+          CertAddEncodedCertificateToStore(root, X509_ASN_ENCODING, der, len, CERT_STORE_ADD_REPLACE_EXISTING, &added), "trust the server");
     if (argc > 4) {
         printf("one direction %.1f MB/s\n", 500 * .04 / duplex(p13, "nosend", 500, 0, 40000));
         fflush(stdout);
@@ -363,7 +364,8 @@ int main(int argc, char **argv)
         coalesced();
         key_update(p13);
     }
-    CertCloseStore(root, 0);
+    if (added) CHECK(CertDeleteCertificateFromStore(added), "remove the test root");
+    if (root) CertCloseStore(root, 0);
     if (!g_fail) printf("test_ws_tls_duplex_1440: all OK\n");
     fflush(stdout);
     return g_fail != 0;
