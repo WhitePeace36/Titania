@@ -4621,7 +4621,7 @@ public:
     {
         if (!c || !tt_mem_writable(c, sizeof(LONG))) return E_POINTER;
         lazy_load_columns();
-        { auto _v = ([&]{ tt::ScopedLock _l(mu_); return (LONG)items_.size(); })(); *c = _v; }
+        LONG n = 0; { tt::ScopedLock l(mu_); n = (LONG)items_.size(); } *c = n;
         return S_OK;
     }
     HRESULT WINAPI _NewEnum(IUnknown **o) override
@@ -4746,7 +4746,7 @@ public:
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
     TT_DISPATCH_BY_NAME(Parameters_, kADOParametersTable)
-    HRESULT WINAPI get_Count(LONG *c) override { if (!c || !tt_mem_writable(c, sizeof(LONG))) return E_POINTER; { auto _v = ([&]{ tt::ScopedLock _l(mu_); return (LONG)items_.size(); })(); *c = _v; } return S_OK; }
+    HRESULT WINAPI get_Count(LONG *c) override { if (!c || !tt_mem_writable(c, sizeof(LONG))) return E_POINTER; LONG n = 0; { tt::ScopedLock l(mu_); n = (LONG)items_.size(); } *c = n; return S_OK; }
     HRESULT WINAPI _NewEnum(IUnknown **o) override
     {
         if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER;
@@ -8319,10 +8319,14 @@ public:
             return AD_ERR_INVALIDARG_;
         }
         if (!psa || !tt_mem_readable(psa, sizeof(SAFEARRAY))) return E_INVALIDARG;
-        if (psa->cDims != 1 || psa->cbElements != 1) return E_INVALIDARG;
-        size_t len = psa->rgsabound[0].cElements;
+        SAFEARRAY sa{};
+        memcpy(&sa, psa, sizeof(sa));
+        if (sa.cDims != 1 || sa.cbElements != 1) return E_INVALIDARG;
+        size_t len = sa.rgsabound[0].cElements;
         if (len > kMaxStreamBytes) return E_OUTOFMEMORY;
-        if (len > 0 && (!psa->pvData || !tt_mem_readable(psa->pvData, len))) return E_INVALIDARG;
+        if (len > 0 && (!sa.pvData || !tt_mem_readable(sa.pvData, len))) return E_INVALIDARG;
+        std::vector<uint8_t> tmp(len);
+        if (len > 0) memcpy(tmp.data(), sa.pvData, len);
 
         pthread_mutex_lock(&mu_);
         if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
@@ -8333,7 +8337,7 @@ public:
             return E_OUTOFMEMORY;
         }
         if (end_pos > buf_.size()) buf_.resize(end_pos, 0);
-        if (len > 0) memcpy(buf_.data() + pos_, psa->pvData, len);
+        if (len > 0) memcpy(buf_.data() + pos_, tmp.data(), len);
         pos_ = end_pos;
         pthread_mutex_unlock(&mu_);
         return S_OK;
@@ -10823,7 +10827,7 @@ public:
     HRESULT WINAPI GetRecordCount(ULONG *records) override
     {
         if (!records || !tt_mem_writable(records, sizeof(ULONG))) return E_INVALIDARG;
-        { auto _v = ([&]{ tt::ScopedLock _l(mu_); return (ULONG)recs_.size(); })(); *records = _v; }
+        ULONG n = 0; { tt::ScopedLock l(mu_); n = (ULONG)recs_.size(); } *records = n;
         return S_OK;
     }
 };
@@ -12135,7 +12139,7 @@ class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
         HRESULT WINAPI GetCount(DWORD *cProps) override
         {
             if (!cProps || !tt_mem_writable(cProps, sizeof(DWORD))) return E_POINTER;
-            { auto _v = ([&]{ tt::ScopedLock _l(p_->mu_); return (DWORD)p_->props_.size(); })(); *cProps = _v; }
+            DWORD n = 0; { tt::ScopedLock l(p_->mu_); n = (DWORD)p_->props_.size(); } *cProps = n;
             return S_OK;
         }
         HRESULT WINAPI GetAt(DWORD iProp, PROPERTYKEY *pkey) override
@@ -12785,7 +12789,7 @@ public:
     HRESULT WINAPI GetStylusSyncPluginCount(ULONG *c) override
     {
         if (!c || !tt_mem_writable(c, sizeof(ULONG))) return E_POINTER;
-        { auto _v = ([&]{ tt::ScopedLock _l(mu_); return (ULONG)sync_plugins_.size(); })(); *c = _v; }
+        ULONG n = 0; { tt::ScopedLock l(mu_); n = (ULONG)sync_plugins_.size(); } *c = n;
         return S_OK;
     }
     HRESULT WINAPI AddStylusAsyncPlugin(ULONG idx, IUnknown *p) override
@@ -12836,7 +12840,7 @@ public:
     HRESULT WINAPI GetStylusAsyncPluginCount(ULONG *c) override
     {
         if (!c || !tt_mem_writable(c, sizeof(ULONG))) return E_POINTER;
-        { auto _v = ([&]{ tt::ScopedLock _l(mu_); return (ULONG)async_plugins_.size(); })(); *c = _v; }
+        ULONG n = 0; { tt::ScopedLock l(mu_); n = (ULONG)async_plugins_.size(); } *c = n;
         return S_OK;
     }
     HRESULT WINAPI get_ChildRealTimeStylusPlugin(IRealTimeStylus_ **pp) override

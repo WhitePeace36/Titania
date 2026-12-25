@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <setjmp.h>
 
 static int g_fails = 0;
 
@@ -445,6 +446,19 @@ typedef struct {
     HRESULT (WINAPI *get_Position)(void *, LONG_PTR *);
     HRESULT (WINAPI *put_Position)(void *, LONG_PTR);
     HRESULT (WINAPI *get_Type)(void *, LONG *);
+    HRESULT (WINAPI *put_Type)(void *, LONG);
+    HRESULT (WINAPI *get_LineSeparator)(void *, LONG *);
+    HRESULT (WINAPI *put_LineSeparator)(void *, LONG);
+    HRESULT (WINAPI *get_State)(void *, LONG *);
+    HRESULT (WINAPI *get_Mode)(void *, LONG *);
+    HRESULT (WINAPI *put_Mode)(void *, LONG);
+    HRESULT (WINAPI *get_Charset)(void *, BSTR *);
+    HRESULT (WINAPI *put_Charset)(void *, BSTR);
+    HRESULT (WINAPI *Read)(void *, LONG, VARIANT *);
+    HRESULT (WINAPI *Open)(void *, VARIANT, LONG, LONG, BSTR, BSTR);
+    HRESULT (WINAPI *Close)(void *);
+    HRESULT (WINAPI *SkipLine)(void *);
+    HRESULT (WINAPI *Write)(void *, VARIANT);
 } ADOStreamVtbl;
 
 typedef struct {
@@ -652,6 +666,313 @@ static void test_h9c9_representative_and_stress(void *ro_page)
     if (ado) IUnknown_Release((IUnknown *)ado);
 }
 
+/* ---- 6. Review follow-up regression tests (Findings #1-#4):
+ *      - OleFontImpl::IsEqual with bad/NOACCESS BSTR from guest IFont::get_Name
+ *      - ICreateTypeInfo2::SetCustData with NOACCESS GUID*
+ *      - ITypeInfo2::GetCustData & ITypeLib2::GetCustData with re-entrant VT_UNKNOWN AddRef
+ *        and read-only VARIANT* (no deadlock, no ref leak)
+ *      - ADOStream::Write with binary SAFEARRAY ---- */
+typedef struct BadNameFont {
+    IFontVtbl *lpVtbl;
+    LONG refs;
+    BSTR bad_bstr;
+} BadNameFont;
+
+static HRESULT WINAPI BNF_QI(IFont *iface, REFIID riid, void **ppv)
+{
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IFont)) {
+        InterlockedIncrement(&((BadNameFont *)iface)->refs);
+        *ppv = iface;
+        return S_OK;
+    }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI BNF_AddRef(IFont *iface) { return (ULONG)InterlockedIncrement(&((BadNameFont *)iface)->refs); }
+static ULONG WINAPI BNF_Release(IFont *iface) { return (ULONG)InterlockedDecrement(&((BadNameFont *)iface)->refs); }
+static HRESULT WINAPI BNF_get_Name(IFont *iface, BSTR *p) { *p = ((BadNameFont *)iface)->bad_bstr; return S_OK; }
+static HRESULT WINAPI BNF_get_Size(IFont *iface, CY *p) { (void)iface; p->int64 = 100000; return S_OK; }
+static HRESULT WINAPI BNF_get_BOOL(IFont *iface, BOOL *p) { (void)iface; *p = FALSE; return S_OK; }
+static HRESULT WINAPI BNF_get_SHORT(IFont *iface, SHORT *p) { (void)iface; *p = 400; return S_OK; }
+static HRESULT WINAPI BNF_Stub(IFont *iface) { (void)iface; return E_NOTIMPL; }
+
+static IFontVtbl g_bnf_vtbl = {
+    BNF_QI, BNF_AddRef, BNF_Release,
+    BNF_get_Name, (void *)BNF_Stub,
+    BNF_get_Size, (void *)BNF_Stub,
+    BNF_get_BOOL, (void *)BNF_Stub,
+    BNF_get_BOOL, (void *)BNF_Stub,
+    BNF_get_BOOL, (void *)BNF_Stub,
+    BNF_get_BOOL, (void *)BNF_Stub,
+    BNF_get_SHORT, (void *)BNF_Stub,
+    BNF_get_SHORT, (void *)BNF_Stub,
+    (void *)BNF_Stub, (void *)BNF_Stub, (void *)BNF_Stub,
+    (void *)BNF_Stub, (void *)BNF_Stub, (void *)BNF_Stub,
+    (void *)BNF_Stub, (void *)BNF_Stub
+};
+
+typedef struct ReentCustUnk {
+    IUnknownVtbl *lpVtbl;
+    LONG refs;
+    ITypeInfo2 *reenter_ti;
+    ITypeLib2 *reenter_tl;
+    const GUID *reenter_guid;
+    int reentered;
+    HRESULT reenter_hr;
+    void *flip_ro_page;
+} ReentCustUnk;
+
+static jmp_buf g_rev_jmp;
+static volatile LONG g_rev_armed = 0;
+static volatile DWORD g_rev_code = 0;
+static LONG CALLBACK rev_av_veh(EXCEPTION_POINTERS *ep)
+{
+    if (g_rev_armed && ep && ep->ExceptionRecord &&
+        ep->ExceptionRecord->ExceptionCode == STATUS_ACCESS_VIOLATION) {
+        g_rev_code = ep->ExceptionRecord->ExceptionCode;
+        g_rev_armed = 0;
+        longjmp(g_rev_jmp, 1);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static HRESULT WINAPI RCU_QI(IUnknown *iface, REFIID riid, void **ppv)
+{
+    if (IsEqualIID(riid, &IID_IUnknown)) {
+        InterlockedIncrement(&((ReentCustUnk *)iface)->refs);
+        *ppv = iface;
+        return S_OK;
+    }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI RCU_AddRef(IUnknown *iface)
+{
+    ReentCustUnk *u = (ReentCustUnk *)iface;
+    ULONG r = (ULONG)InterlockedIncrement(&u->refs);
+    if (!u->reentered) {
+        if (u->reenter_ti && u->reenter_guid) {
+            u->reentered = 1;
+            VARIANT v2;
+            VariantInit(&v2);
+            u->reenter_hr = ITypeInfo2_GetCustData(u->reenter_ti, u->reenter_guid, &v2);
+            VariantClear(&v2);
+        } else if (u->reenter_tl && u->reenter_guid) {
+            u->reentered = 1;
+            VARIANT v2;
+            VariantInit(&v2);
+            u->reenter_hr = ITypeLib2_GetCustData(u->reenter_tl, u->reenter_guid, &v2);
+            VariantClear(&v2);
+        }
+    }
+    if (u->flip_ro_page) {
+        DWORD old = 0;
+        VirtualProtect(u->flip_ro_page, 4096, PAGE_READONLY, &old);
+    }
+    return r;
+}
+static ULONG WINAPI RCU_Release(IUnknown *iface)
+{
+    return (ULONG)InterlockedDecrement(&((ReentCustUnk *)iface)->refs);
+}
+static IUnknownVtbl g_rcu_vtbl = { RCU_QI, RCU_AddRef, RCU_Release };
+
+static void test_review_findings(void *ro_page, void *noacc_page)
+{
+    (void)ro_page;
+    /* Finding #2: OleFontImpl::IsEqual with NOACCESS BSTR returned by guest IFont::get_Name */
+    IFont *f1 = NULL, *f2 = NULL;
+    CHECK(OleCreateFontIndirect(NULL, &IID_IFont, (void **)&f1) == S_OK && f1, "Rev#2: OleCreateFontIndirect f1");
+    CHECK(OleCreateFontIndirect(NULL, &IID_IFont, (void **)&f2) == S_OK && f2, "Rev#2: OleCreateFontIndirect f2");
+    if (f1 && f2) {
+        BadNameFont bnf = { &g_bnf_vtbl, 1, (BSTR)noacc_page };
+        HRESULT hr = IFont_IsEqual(f1, (IFont *)&bnf);
+        CHECK(hr == S_FALSE, "Rev#2: OleFontImpl::IsEqual NOACCESS guest BSTR returns S_FALSE (no fatal)");
+        CHECK(IFont_IsEqual(f1, f2) == S_OK, "Rev#2: OleFontImpl::IsEqual valid succeeds after bad BSTR");
+    }
+    if (f2) IFont_Release(f2);
+    if (f1) IFont_Release(f1);
+
+    /* Findings #3 & #4: CreateTypeInfo2::SetCustData NOACCESS GUID* +
+     *                   CreateTypeInfoView/CreateTypeLibView::GetCustData re-entrant AddRef + RO VARIANT* */
+    HMODULE oa = GetModuleHandleA("oleaut32.dll");
+    PFN_OACreateTypeLib2 pCreate = oa ? (PFN_OACreateTypeLib2)(void *)GetProcAddress(oa, "OACreateTypeLib2") : NULL;
+    if (pCreate) {
+        ICreateTypeLib2 *lib = NULL;
+        if (pCreate(SYS_WIN32, L"h9_w4a1_cust.tlb", &lib) == S_OK && lib) {
+            ICreateTypeInfo *ti1 = NULL;
+            ICreateTypeInfo2 *ti2 = NULL;
+            ITypeInfo2 *tiv2 = NULL;
+            ITypeLib2 *tlv2 = NULL;
+            ICreateTypeLib2_QueryInterface(lib, &IID_ITypeLib2, (void **)&tlv2);
+            if (ICreateTypeLib2_CreateTypeInfo(lib, (LPOLESTR)L"CustIface", TKIND_INTERFACE, &ti1) == S_OK && ti1) {
+                ICreateTypeInfo_QueryInterface(ti1, &IID_ICreateTypeInfo2, (void **)&ti2);
+                ICreateTypeInfo_QueryInterface(ti1, &IID_ITypeInfo2, (void **)&tiv2);
+            }
+
+            static const GUID kCustGuid1 = { 0x11223344, 0x5566, 0x7788, { 0x99,0xAA,0xBB,0xCC,0xDD,0xEE,0xFF,0x01 } };
+            static const GUID kCustGuid2 = { 0x11223344, 0x5566, 0x7788, { 0x99,0xAA,0xBB,0xCC,0xDD,0xEE,0xFF,0x02 } };
+
+            if (ti2 && tiv2) {
+                VARIANT vi;
+                VariantInit(&vi);
+                vi.vt = VT_I4;
+                vi.lVal = 42;
+                /* Finding #3: NOACCESS GUID* to ICreateTypeInfo2::SetCustData */
+                HRESULT hr = ICreateTypeInfo2_SetCustData(ti2, (const GUID *)noacc_page, &vi);
+                CHECK(hr == E_INVALIDARG, "Rev#3: CreateTypeInfo2::SetCustData NOACCESS GUID -> E_INVALIDARG");
+
+                /* Finding #4 (TypeInfo): re-entrant VT_UNKNOWN AddRef + mid-call RO flip rollback */
+                ReentCustUnk rcu = { &g_rcu_vtbl, 1, NULL, NULL, NULL, 0, E_FAIL, NULL };
+                VARIANT vu;
+                VariantInit(&vu);
+                vu.vt = VT_UNKNOWN;
+                vu.punkVal = (IUnknown *)&rcu;
+                CHECK(ICreateTypeInfo2_SetCustData(ti2, &kCustGuid1, &vu) == S_OK, "Rev#4: TI SetCustData VT_UNKNOWN");
+                CHECK(rcu.refs == 2, "Rev#4: TI SetCustData holds ref");
+
+                rcu.reenter_ti = tiv2;
+                rcu.reenter_guid = &kCustGuid1;
+                VARIANT out_v;
+                VariantInit(&out_v);
+                hr = ITypeInfo2_GetCustData(tiv2, &kCustGuid1, &out_v);
+                CHECK(hr == S_OK && out_v.vt == VT_UNKNOWN && out_v.punkVal == (IUnknown *)&rcu,
+                      "Rev#4: TI GetCustData re-entrant AddRef succeeds without deadlock");
+                CHECK(rcu.reentered == 1 && rcu.reenter_hr == S_OK, "Rev#4: TI GetCustData nested call succeeded");
+                VariantClear(&out_v);
+
+                /* Mid-call flip of out VARIANT* to RO inside AddRef must roll back tmp ref & raise clean AV */
+                void *flip_pg = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                if (flip_pg) {
+                    PVOID veh = AddVectoredExceptionHandler(1, rev_av_veh);
+                    rcu.reenter_ti = NULL;
+                    rcu.flip_ro_page = flip_pg;
+                    int faulted = 0;
+                    g_rev_code = 0;
+                    if (setjmp(g_rev_jmp) == 0) {
+                        g_rev_armed = 1;
+                        ITypeInfo2_GetCustData(tiv2, &kCustGuid1, (VARIANT *)flip_pg);
+                        g_rev_armed = 0;
+                    } else {
+                        faulted = 1;
+                    }
+                    if (veh) RemoveVectoredExceptionHandler(veh);
+                    rcu.flip_ro_page = NULL;
+                    VirtualFree(flip_pg, 0, MEM_RELEASE);
+                    CHECK(faulted == 1 && g_rev_code == STATUS_ACCESS_VIOLATION,
+                          "Rev#4: TI GetCustData mid-call RO flip raises clean AV");
+                    CHECK(rcu.refs == 2, "Rev#4: TI GetCustData mid-call RO flip leaked no ref");
+                }
+
+                /* Replace custom datum to release rcu before stack unwind */
+                CHECK(ICreateTypeInfo2_SetCustData(ti2, &kCustGuid1, &vi) == S_OK, "Rev#4: TI SetCustData replace");
+                CHECK(rcu.refs == 1, "Rev#4: TI SetCustData replace released old VT_UNKNOWN");
+            }
+
+            if (tlv2) {
+                VARIANT vi;
+                VariantInit(&vi);
+                vi.vt = VT_I4;
+                vi.lVal = 99;
+                HRESULT hr = ICreateTypeLib2_SetCustData(lib, (const GUID *)noacc_page, &vi);
+                CHECK(hr == E_INVALIDARG, "Rev#3: CreateTypeLib2::SetCustData NOACCESS GUID -> E_INVALIDARG");
+
+                /* Finding #4 (TypeLib): re-entrant VT_UNKNOWN AddRef + mid-call RO flip rollback */
+                ReentCustUnk rcu = { &g_rcu_vtbl, 1, NULL, NULL, NULL, 0, E_FAIL, NULL };
+                VARIANT vu;
+                VariantInit(&vu);
+                vu.vt = VT_UNKNOWN;
+                vu.punkVal = (IUnknown *)&rcu;
+                CHECK(ICreateTypeLib2_SetCustData(lib, &kCustGuid2, &vu) == S_OK, "Rev#4: TL SetCustData VT_UNKNOWN");
+                CHECK(rcu.refs == 2, "Rev#4: TL SetCustData holds ref");
+
+                rcu.reenter_tl = tlv2;
+                rcu.reenter_guid = &kCustGuid2;
+                VARIANT out_v;
+                VariantInit(&out_v);
+                hr = ITypeLib2_GetCustData(tlv2, &kCustGuid2, &out_v);
+                CHECK(hr == S_OK && out_v.vt == VT_UNKNOWN && out_v.punkVal == (IUnknown *)&rcu,
+                      "Rev#4: TL GetCustData re-entrant AddRef succeeds without deadlock");
+                CHECK(rcu.reentered == 1 && rcu.reenter_hr == S_OK, "Rev#4: TL GetCustData nested call succeeded");
+                VariantClear(&out_v);
+
+                void *flip_pg = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                if (flip_pg) {
+                    PVOID veh = AddVectoredExceptionHandler(1, rev_av_veh);
+                    rcu.reenter_tl = NULL;
+                    rcu.flip_ro_page = flip_pg;
+                    int faulted = 0;
+                    g_rev_code = 0;
+                    if (setjmp(g_rev_jmp) == 0) {
+                        g_rev_armed = 1;
+                        ITypeLib2_GetCustData(tlv2, &kCustGuid2, (VARIANT *)flip_pg);
+                        g_rev_armed = 0;
+                    } else {
+                        faulted = 1;
+                    }
+                    if (veh) RemoveVectoredExceptionHandler(veh);
+                    rcu.flip_ro_page = NULL;
+                    VirtualFree(flip_pg, 0, MEM_RELEASE);
+                    CHECK(faulted == 1 && g_rev_code == STATUS_ACCESS_VIOLATION,
+                          "Rev#4: TL GetCustData mid-call RO flip raises clean AV");
+                    CHECK(rcu.refs == 2, "Rev#4: TL GetCustData mid-call RO flip leaked no ref");
+                }
+
+                CHECK(ICreateTypeLib2_SetCustData(lib, &kCustGuid2, &vi) == S_OK, "Rev#4: TL SetCustData replace");
+                CHECK(rcu.refs == 1, "Rev#4: TL SetCustData replace released old VT_UNKNOWN");
+            }
+
+            if (tiv2) ITypeInfo2_Release(tiv2);
+            if (ti2) ICreateTypeInfo2_Release(ti2);
+            if (ti1) ICreateTypeInfo_Release(ti1);
+            if (tlv2) ITypeLib2_Release(tlv2);
+            ICreateTypeLib2_Release(lib);
+        }
+    }
+
+    /* Finding #1: ADOStreamObj::Write with binary SAFEARRAY (off-lock snapshot) */
+    void *ado = NULL;
+    if (CoCreateInstance(&CLSID_ADOStream_, NULL, CLSCTX_INPROC_SERVER, &IID__Stream_, &ado) == S_OK && ado) {
+        ADOStreamVtbl *vt = *(ADOStreamVtbl **)ado;
+        VARIANT vempty;
+        VariantInit(&vempty);
+        CHECK(vt->put_Type(ado, 1 /* adTypeBinary */) == S_OK, "Rev#1: ADOStream put_Type binary");
+        CHECK(vt->Open(ado, vempty, 0, -1, NULL, NULL) == S_OK, "Rev#1: ADOStream Open");
+        SAFEARRAYBOUND b = { 16, 0 };
+        SAFEARRAY *sa = SafeArrayCreate(VT_UI1, 1, &b);
+        CHECK(sa != NULL, "Rev#1: SafeArrayCreate VT_UI1");
+        if (sa) {
+            uint8_t *raw = NULL;
+            if (SafeArrayAccessData(sa, (void **)&raw) == S_OK && raw) {
+                for (int i = 0; i < 16; i++) raw[i] = (uint8_t)(0x40 + i);
+                SafeArrayUnaccessData(sa);
+            }
+            VARIANT vbuf;
+            VariantInit(&vbuf);
+            vbuf.vt = VT_ARRAY | VT_UI1;
+            vbuf.parray = sa;
+            CHECK(vt->Write(ado, vbuf) == S_OK, "Rev#1: ADOStream Write binary SAFEARRAY");
+            CHECK(vt->put_Position(ado, 0) == S_OK, "Rev#1: ADOStream rewind");
+            VARIANT vrd;
+            VariantInit(&vrd);
+            CHECK(vt->Read(ado, 16, &vrd) == S_OK && vrd.vt == (VT_ARRAY | VT_UI1) && vrd.parray,
+                  "Rev#1: ADOStream Read back");
+            if (vrd.vt == (VT_ARRAY | VT_UI1) && vrd.parray) {
+                uint8_t *got = NULL;
+                if (SafeArrayAccessData(vrd.parray, (void **)&got) == S_OK && got) {
+                    int mismatch = 0;
+                    for (int i = 0; i < 16; i++) if (got[i] != (uint8_t)(0x40 + i)) mismatch++;
+                    CHECK(mismatch == 0, "Rev#1: ADOStream Write->Read data matches");
+                    SafeArrayUnaccessData(vrd.parray);
+                }
+            }
+            VariantClear(&vrd);
+            SafeArrayDestroy(sa);
+        }
+        IUnknown_Release((IUnknown *)ado);
+    }
+}
+
 int main(int argc, char **argv)
 {
     int only_h9c13 = (argc > 1 && strcmp(argv[1], "h9c13") == 0);
@@ -678,6 +999,7 @@ int main(int argc, char **argv)
         test_h9c9_fontpoint_advise(ro_page, noacc_page, 1);
         test_h9c9_addreftypeinfo(ro_page, noacc_page, 1);
         test_h9c9_representative_and_stress(ro_page);
+        test_review_findings(ro_page, noacc_page);
     }
 
     if (ro_page) VirtualFree(ro_page, 0, MEM_RELEASE);
