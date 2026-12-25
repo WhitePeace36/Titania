@@ -12,7 +12,7 @@
  *   neighbour as driver, and another thread presents three times on a device of its own while that takes long
  *   killed    as driver, after another thread was terminated in such a present on a device of its own
  *   io        GetOverlappedResult without an event for 60 ms, and alertable for 60 ms, on a pipe that is written to later
- *   log       as sleep, with a reader of the log that is behind: the next frame is long too
+ *   log       as sleep, with a reader of the log that is behind: async offload keeps the next frame from stalling
  *   feed      the presenting thread waits for a semaphore that a thread named "FeederThread" releases; in one frame that thread computes
  *             for 100 ms, in a later one it sleeps for 100 ms. "Cruncher" computes all the time and is not the reason
  *   idle      "IdleThread", which has waited since the start, is woken in one frame, sleeps for 60 ms and releases the presenting thread;
@@ -799,8 +799,9 @@ int main(int argc, char **argv)
         if (!dwm_flush || FAILED(dwm_flush())) DIE("DwmFlush");
     }
     if (!(d3d11 ? d3d(mode) : !strncmp(mode, "gl", 2) ? gl(!strcmp(mode, "glwait")) : vulkan(mode))) return 0;
-    /* the frame after the long one ends for this clock when its lines are written, and Direct3D presents on another thread */
-    if (d3d11 || !strcmp(mode, "log") || !strcmp(mode, "two")) { printf("FRAME_TRACE OK hitches=%d-%d changes=0-%d\n", d3d11 ? 1 : 2, FRAMES, FRAMES); return 0; }
+    /* Direct3D presents on another thread; "two" presents two swapchains per frame (two hitch lines per hitch) */
+    if (d3d11) { printf("FRAME_TRACE OK hitches=1-%d changes=0-%d\n", FRAMES, FRAMES); return 0; }
+    if (!strcmp(mode, "two")) { printf("FRAME_TRACE OK hitches=%d-%d changes=%d-%d\n", 2 * hitches(false), 2 * hitches(true), changes(false), changes(true)); return 0; }
     if (!strcmp(mode, "later")) { printf("FRAME_TRACE OK hitches=%d-%d changes=0-%d\n", hitch_lines(false), hitch_lines(true), FRAMES); return 0; }
     printf("FRAME_TRACE OK hitches=%d-%d changes=%d-%d\n", hitches(false), hitches(true), changes(false), changes(true));
     return 0;

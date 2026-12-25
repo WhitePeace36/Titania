@@ -12753,3 +12753,6 @@ src/file_path.cpp                    ^test_p2_se2_rem_1440\b
 src/gdiplus_metafile.cpp             ^test_p2_se2_rem_1440\b
 src/treeview.cpp                     ^test_p2_se2_rem_1440\b
 tests/test_p2_se2_rem_1440.c         ^test_p2_se2_rem_1440\b
+src/frame_trace.cpp                  ^test_frame_trace_perf_1440\b
+src/frame_trace.h                    ^test_frame_trace_perf_1440\b
+tests/test_frame_trace_perf_1440.c   ^test_frame_trace_perf_1440\b

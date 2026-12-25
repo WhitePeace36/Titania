@@ -27,9 +27,12 @@ case $mode in
     d3d*) printf '%s\n' "$hitches" | sed -n "s/.*hitch: \([0-9]*\)\.[0-9] ms, .*(Direct3D, window 0x[0-9a-f]*): .*waited for the game's next frame [1-9][0-9]*\.[0-9] ms.*, the rest $ms; .*all threads: \([0-9]*\)\.[0-9] ms on the CPU, \([0-9]*\) page faults + [0-9]* from the disk\$/\1 \2 \3/p" |
         awk -v mode="$mode" '$1 >= 80 { ok += mode == "d3dbusy" ? $2 >= 95 && $3 < 8000 : mode == "d3dsleep" ? $2 < 60 && $3 < 8000 : $3 >= 16000 } END { exit !ok }' ||
         { echo "FAIL: no line for what the game's thread did"; exit 1; } ;;
-    log) printf '%s\n' "$hitches" | grep -q ": .*log [1-9][0-9][0-9]\.[0-9] ms, " || { echo "FAIL: no line for the slow log"; exit 1; } ;;
-    two) printf '%s\n' "$hitches" | grep -q "log [1-9][0-9][0-9]\.[0-9] ms" || { echo "FAIL: no line for the slow log"; exit 1; }
-        printf '%s\n' "$hitches" | grep 'present [2-9][0-9][0-9]\.' && { echo "FAIL: the time of the log lines counts as present too"; exit 1; }
+    log) printf '%s\n' "$hitches" | grep -q 'log \([5-9][0-9]\|[1-9][0-9][0-9][0-9]*\)\.[0-9] ms' && { echo "FAIL: blocked log stalled the present thread"; exit 1; }
+        printf '%s\n' "$hitches" | grep -q 'present \([2-9][0-9][0-9]\|[1-9][0-9][0-9][0-9][0-9]*\)\.' && { echo "FAIL: the time of the log lines counts as present too"; exit 1; }
+        printf '%s\n' "$hitches" | grep -q "other waits [1-9][0-9][0-9]\.[0-9] ms" || { echo "FAIL: missing hitch line after blocked log drained"; exit 1; } ;;
+    two) printf '%s\n' "$hitches" | grep -q 'log \([5-9][0-9]\|[1-9][0-9][0-9][0-9]*\)\.[0-9] ms' && { echo "FAIL: blocked log stalled the present thread"; exit 1; }
+        printf '%s\n' "$hitches" | grep -q 'present \([2-9][0-9][0-9]\|[1-9][0-9][0-9][0-9][0-9]*\)\.' && { echo "FAIL: the time of the log lines counts as present too"; exit 1; }
+        [ "$(printf '%s\n' "$out" | grep -c '\] frames: 29 ')" = 2 ] || { echo "FAIL: missing drained summary for both swapchains"; exit 1; }
         echo "FRAME TRACE CHECKED"; exit 0 ;;   # (a summary for each swapchain)
     later) printf '%s\n' "$hitches" | sed -n '11,$p' | grep -v ' frame hitch: [1-9][0-9][0-9]\.[0-9] ms, ' && { echo "FAIL: a line for a short one behind the tenth"; exit 1; }
         [ "$n" -ge 12 ] || { echo "FAIL: no line for a long one behind the tenth"; exit 1; }
