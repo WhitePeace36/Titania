@@ -130,12 +130,34 @@ int tt_user32::text_back(const WCHAR *src, int n, void *buf, int cap, bool ansi,
 }
 /* sender's wait for one reply on fd: incoming sent messages are handled meanwhile (unless SMTO_BLOCK),
  * as Windows does for any synchronous send. false: timeout (ERROR_TIMEOUT) or a broken connection. */
-static bool xm_wait_reply(int fd, UINT flags, UINT timeout, tt_xm_hdr *rep, std::vector<uint8_t> *out)
+static bool xm_wait_reply_poll(int fd, struct tt_msgq *mq, UINT timeout, tt_xm_hdr *rep, std::vector<uint8_t> *out)
 {
-    tt_thread *me = tt_ensure_thread();
+    uint64_t start = timeout != XM_NO_TIMEOUT ? awake_ms() : 0;
+    for (;;) {
+        if (mq && __atomic_load_n(&mq->sent, __ATOMIC_ACQUIRE)) { process_sent(mq); continue; }
+        int to = -1;
+        if (timeout != XM_NO_TIMEOUT) {
+            uint64_t el = awake_ms() - start;
+            if (el >= timeout) { tt_set_last_error(1460 /* ERROR_TIMEOUT */); return false; }
+            uint64_t rem = (uint64_t)timeout - el;
+            to = rem > (uint64_t)INT_MAX ? INT_MAX : (int)rem;
+        }
+        pollfd p[2] = { { fd, POLLIN, 0 }, { mq ? mq->xwait_fd1 - 1 : -1, POLLIN, 0 } };
+        int k = poll(p, mq ? 2 : 1, to);
+        if (k < 0 && errno != EINTR) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return false; }
+        if (k > 0 && (p[1].revents & POLLIN)) { uint64_t v; ssize_t r = read(mq->xwait_fd1 - 1, &v, sizeof v); (void)r; }
+        if (k > 0 && p[0].revents) {
+            bool ok = tt_xm_read(fd, rep, out);
+            if (!ok) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);   /* the owner ended meanwhile */
+            return ok;
+        }
+    }
+}
+static __attribute__((noinline)) bool xm_wait_reply(int fd, UINT flags, UINT timeout, tt_xm_hdr *rep, std::vector<uint8_t> *out)
+{
     struct tt_msgq *mq = NULL;
-    if (!(flags & SMTO_BLOCK_)) {
-        mq = queue_of(me);
+    if (!(flags & SMTO_BLOCK_) && tt_thread_has_teb()) {
+        mq = queue_of(tt_ensure_thread());
         if (mq == &dead_queue) mq = NULL;
         else if (!__atomic_load_n(&mq->xwait_fd1, __ATOMIC_ACQUIRE)) {
             int e = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
@@ -144,29 +166,11 @@ static bool xm_wait_reply(int fd, UINT flags, UINT timeout, tt_xm_hdr *rep, std:
             if (e < 0) mq = NULL;
         }
     }
-    uint64_t start = timeout != XM_NO_TIMEOUT ? awake_ms() : 0;
-    int prev = mq ? __atomic_exchange_n(&mq->xwaiting, 1, __ATOMIC_SEQ_CST) : 0;
-    bool ok = false;
-    for (;;) {
-        if (mq && __atomic_load_n(&mq->sent, __ATOMIC_ACQUIRE)) { process_sent(mq); __atomic_store_n(&mq->xwaiting, 1, __ATOMIC_SEQ_CST); continue; }
-        int to = -1;
-        if (timeout != XM_NO_TIMEOUT) {
-            uint64_t el = awake_ms() - start;
-            if (el >= timeout) { tt_set_last_error(1460 /* ERROR_TIMEOUT */); break; }
-            uint64_t rem = (uint64_t)timeout - el;
-            to = rem > (uint64_t)INT_MAX ? INT_MAX : (int)rem;
-        }
-        pollfd p[2] = { { fd, POLLIN, 0 }, { mq ? mq->xwait_fd1 - 1 : -1, POLLIN, 0 } };
-        int k = poll(p, mq ? 2 : 1, to);
-        if (k < 0 && errno != EINTR) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); break; }
-        if (k > 0 && (p[1].revents & POLLIN)) { uint64_t v; ssize_t r = read(mq->xwait_fd1 - 1, &v, sizeof v); (void)r; }
-        if (k > 0 && p[0].revents) {
-            ok = tt_xm_read(fd, rep, out);
-            if (!ok) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);   /* the owner ended meanwhile */
-            break;
-        }
-    }
-    if (mq) __atomic_store_n(&mq->xwaiting, prev, __ATOMIC_SEQ_CST);
+    if (!mq) return xm_wait_reply_poll(fd, NULL, timeout, rep, out);
+    tt::UnwindUndo on_xwait(&mq->xwaiting, [](void *p) { __atomic_sub_fetch((int *)p, 1, __ATOMIC_SEQ_CST); });
+    __atomic_add_fetch(&mq->xwaiting, 1, __ATOMIC_SEQ_CST);
+    bool ok = xm_wait_reply_poll(fd, mq, timeout, rep, out);
+    __atomic_sub_fetch(&mq->xwaiting, 1, __ATOMIC_SEQ_CST);
     return ok;
 }
 /* Cross-process WM_DDE_EXECUTE allocates a receiver-local HGLOBAL copy (g); map g -> sender's
@@ -241,6 +245,7 @@ bool tt_user32::xm_call(HWND h, tt_xm_hdr *req, const void *data, size_t n, tt_x
      * within the caller's timeout; only an owner that cannot be reached at all (no broker) fails at once */
     int fd = -1, broken = 0;
     uint64_t t0 = awake_ms();
+    uint32_t delay_us = 250;
     for (;;) {
         int err;
         fd = tt_xm_acquire(pid, false, &err);
@@ -251,11 +256,29 @@ bool tt_user32::xm_call(HWND h, tt_xm_hdr *req, const void *data, size_t n, tt_x
             continue;
         }
         if ((err != 1460 && err != 1816) || tt_xwin_owner(h, NULL) != pid) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return false; }
-        if (timeout != XM_NO_TIMEOUT && awake_ms() - t0 >= timeout) { tt_set_last_error(1460 /* ERROR_TIMEOUT */); return false; }
-        usleep(5000);
+        uint64_t el = timeout != XM_NO_TIMEOUT ? awake_ms() - t0 : 0;
+        if (timeout != XM_NO_TIMEOUT && el >= timeout) { tt_set_last_error(1460 /* ERROR_TIMEOUT */); return false; }
+        uint32_t sleep_us = delay_us;
+        if (timeout != XM_NO_TIMEOUT) {
+            uint64_t rem_us = ((uint64_t)timeout - el) * 1000ull;
+            if (rem_us < sleep_us) sleep_us = (uint32_t)rem_us;
+        }
+        struct timespec ts = { (time_t)(sleep_us / 1000000u), (long)((sleep_us % 1000000u) * 1000u) };
+        nanosleep(&ts, NULL);
+        if (delay_us < 16000) delay_us = delay_us * 2 > 16000 ? 16000 : delay_us * 2;
     }
-    bool ok = xm_wait_reply(fd, flags, timeout, rep, out);
-    tt_xm_release(fd, ok);   /* after a timeout the reply would come late: the connection goes */
+    bool ok;
+    if (tt_thread_has_teb()) {
+        tt::UnwindUndo on_fd((void *)(intptr_t)(fd + 1), [](void *p) { tt_xm_release((int)(intptr_t)p - 1, false); }, true);
+        ok = xm_wait_reply(fd, flags, timeout, rep, out);
+        tt_nosuspend_enter();
+        on_fd.end();
+        tt_xm_release(fd, ok);   /* after a timeout the reply would come late: the connection goes */
+        tt_nosuspend_leave();
+    } else {
+        ok = xm_wait_reply(fd, flags, timeout, rep, out);
+        tt_xm_release(fd, ok);
+    }
     if (ok && rep->status) { tt_set_last_error(rep->status); return false; }
     if (ok && dde_exec_local && dde_exec_erase(dde_exec_local))
         tt_GlobalFree(dde_exec_local);
@@ -1020,12 +1043,18 @@ static bool xm_send_one_peer(pid_t pid, const tt_xm_hdr &req, const void *payloa
                 in_send_input = false;
                 injected_extra = 0;
                 tt_set_last_error(0);
+                tt::UnwindUndo on_fd((void *)(intptr_t)(fd + 1), [](void *p) { tt_xm_release((int)(intptr_t)p - 1, false); }, true);
                 bool rd = xm_wait_reply(fd, 0, (UINT)timeout_ms, &rep, &dummy);
                 DWORD werr = tt_get_last_error();
                 in_send_input = prev_in;
                 injected_extra = prev_ex;
                 ok = rd && rep.op == req.op;
                 if (!ok && werr != 1460 /* ERROR_TIMEOUT */) stale_eof = true;
+                tt_nosuspend_enter();
+                on_fd.end();
+                tt_xm_release(fd, ok);
+                tt_nosuspend_leave();
+                fd = -1;
             } else {
                 pollfd p = { fd, POLLIN, 0 };
                 int pr = tt_poll_eintr(&p, 1, timeout_ms);
@@ -1037,7 +1066,7 @@ static bool xm_send_one_peer(pid_t pid, const tt_xm_hdr &req, const void *payloa
         } else {
             stale_eof = true;
         }
-        tt_xm_release(fd, ok);
+        if (fd >= 0) tt_xm_release(fd, ok);
         if (ok) {
             if (keep_conn) xpeer_set_warm(pid, true);
             if (rep_wp) *rep_wp = rep.wp;
@@ -1615,7 +1644,8 @@ static bool xwatch_add(int fd, tt_sent *reply, pid_t pid)
     if (!dup) xwatches->push_back({ fd, reply, pid });
     pthread_mutex_unlock(&xwatch_lock);
     if (dup) close(fd);
-    uint64_t one = 1; ssize_t r = write(xwatch_efd, &one, sizeof one); (void)r;
+    uint64_t one = 1; ssize_t r;
+    do r = write(xwatch_efd, &one, sizeof one); while (r < 0 && errno == EINTR);
     return true;
 }
 /* a window of ours got a parent in process pid: its end destroys ours */

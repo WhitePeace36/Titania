@@ -293,7 +293,7 @@ static tt_wehook *wehooks;
 static int wehooks_live;   /* live hooks of this process (the fast path of an event without any) */
 static pthread_mutex_t wehook_lock = PTHREAD_MUTEX_INITIALIZER;
 static __thread int wev_depth;
-static void wev_call(tt_wehook *k, DWORD ev, HWND h, LONG obj, LONG child, DWORD tid, DWORD time)
+static __attribute__((noinline)) void wev_call(tt_wehook *k, DWORD ev, HWND h, LONG obj, LONG child, DWORD tid, DWORD time)
 {
     tt_undo_left();
     if (wev_depth >= 32) return;   /* a callback that makes the event again, without end */
@@ -323,24 +323,58 @@ static bool wev_queue(tt_wehook *k, DWORD ev, HWND h, LONG obj, LONG child, DWOR
     s->arg[0] = tid; s->arg[1] = time; s->cb_data = (ULONG_PTR)k;   /* (the caller's reference goes with it) */
     return queue_sent(k->owner, s);   /* (frees it when the thread is gone) */
 }
+struct wev_sync_batch { size_t i, n; tt_wehook *k[]; };
+static void wev_sync_drop(void *p)
+{
+    if (!p) return;
+    auto *b = (wev_sync_batch *)p;
+    for (size_t j = b->i; j < b->n; j++) wev_unref(b->k[j]);
+    free(b);
+}
 /* the event for this process's hooks. remote: it comes from process `pid` (out of context only, no own-process
  * or own-thread skipping); me: the generating thread when it is ours and has a TEB (synchronous calls), else NULL */
 void tt_user32::wev_local(DWORD ev, HWND h, LONG obj, LONG child, DWORD tid, DWORD time, bool remote, uint32_t pid, tt_thread *me)
 {
     if (!__atomic_load_n(&wehooks_live, __ATOMIC_ACQUIRE)) return;
-    std::vector<tt_wehook *> sync, async;
-    pthread_mutex_lock(&wehook_lock);
-    for (tt_wehook *k = wehooks; k; k = k->next) {
-        if (ev < k->min || ev > k->max) continue;
-        if ((k->idproc && k->idproc != pid) || (k->idthread && k->idthread != tid)) continue;
-        if (!remote && ((k->flags & WINEVENT_SKIPOWNPROCESS_) || ((k->flags & WINEVENT_SKIPOWNTHREAD_) && k->owner_tid == tid))) continue;
-        __atomic_add_fetch(&k->refs, 1, __ATOMIC_RELAXED);
-        /* out of context is queued even for the hook's own thread (Win11: msg.c test_winevents 12608/12611) */
-        if (!remote && me && (k->flags & WINEVENT_INCONTEXT_)) sync.push_back(k); else async.push_back(k);
+    wev_sync_batch *batch = nullptr;
+    {
+        std::vector<tt_wehook *> sync, async;
+        pthread_mutex_lock(&wehook_lock);
+        for (tt_wehook *k = wehooks; k; k = k->next) {
+            if (ev < k->min || ev > k->max) continue;
+            if ((k->idproc && k->idproc != pid) || (k->idthread && k->idthread != tid)) continue;
+            if (!remote && ((k->flags & WINEVENT_SKIPOWNPROCESS_) || ((k->flags & WINEVENT_SKIPOWNTHREAD_) && k->owner_tid == tid))) continue;
+            __atomic_add_fetch(&k->refs, 1, __ATOMIC_RELAXED);
+            /* out of context is queued even for the hook's own thread (Win11: msg.c test_winevents 12608/12611) */
+            if (!remote && me && (k->flags & WINEVENT_INCONTEXT_)) sync.push_back(k); else async.push_back(k);
+        }
+        pthread_mutex_unlock(&wehook_lock);
+        for (tt_wehook *k : async) wev_queue(k, ev, h, obj, child, tid, time);
+        if (!sync.empty()) {
+            batch = (wev_sync_batch *)malloc(sizeof *batch + sync.size() * sizeof(tt_wehook *));
+            if (batch) {
+                batch->i = 0;
+                batch->n = sync.size();
+                memcpy(batch->k, sync.data(), sync.size() * sizeof(tt_wehook *));
+            } else {
+                for (tt_wehook *k : sync) wev_unref(k);
+            }
+        }
     }
-    pthread_mutex_unlock(&wehook_lock);
-    for (tt_wehook *k : async) wev_queue(k, ev, h, obj, child, tid, time);
-    for (tt_wehook *k : sync) { if (!__atomic_load_n(&k->dead, __ATOMIC_ACQUIRE)) wev_call(k, ev, h, obj, child, tid, time); wev_unref(k); }
+    if (!batch) return;
+    tt::UnwindUndo on_unwind(batch, wev_sync_drop, true);
+    while (batch->i < batch->n) {
+        tt_wehook *k = batch->k[batch->i];
+        if (!__atomic_load_n(&k->dead, __ATOMIC_ACQUIRE)) wev_call(k, ev, h, obj, child, tid, time);
+        tt_nosuspend_enter();
+        batch->i++;
+        wev_unref(k);
+        tt_nosuspend_leave();
+    }
+    tt_nosuspend_enter();
+    on_unwind.end();
+    free(batch);
+    tt_nosuspend_leave();
 }
 /* An event of ours. src: the thread it belongs to (a window's, for events the Wayland thread or another
  * thread generates for it), NULL: the calling thread */

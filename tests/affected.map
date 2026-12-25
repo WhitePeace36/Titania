@@ -13123,3 +13123,11 @@ src/p4_tail_w2.cpp              ^test_h11_w2c_p3p4_sat_1440\b
 src/p3_nobuiltin_c.cpp          ^test_h11_w2c_p3p4_sat_1440\b
 src/p3_com_sat.cpp              ^test_h11_w2c_p3p4_sat_1440\b
 tests/test_h11_w2c_p3p4_sat_1440.c ^test_h11_w2c_p3p4_sat_1440\b
+# test_h11_w2a_u32_xproc_1440: Hunt-11 Wave 2A (H11U-2, H11U-8, H11U-9, H11U-10, H11U-13)
+src/user32_xproc.cpp                 ^test_h11_w2a_u32_xproc_1440\b
+src/user32_msg.cpp                   ^test_h11_w2a_u32_xproc_1440\b
+src/user32_rawpads.cpp               ^test_h11_w2a_u32_xproc_1440\b
+src/user32_events.cpp                ^test_h11_w2a_u32_xproc_1440\b
+src/user32_window.cpp                ^test_h11_w2a_u32_xproc_1440\b
+src/user32_xlate.cpp                 ^test_h11_w2a_u32_xproc_1440\b
+tests/test_h11_w2a_u32_xproc_1440.c  ^test_h11_w2a_u32_xproc_1440\b

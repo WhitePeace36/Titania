@@ -238,13 +238,31 @@ static WINAPI LRESULT tt_SendMessageTimeoutW(HWND h, UINT m, WPARAM w, LPARAM l,
 /* waits until h (of process pid, 0: ours) is gone, at most until `deadline`; meanwhile others' SendMessage to this thread runs */
 static bool wait_window_gone(HWND h, pid_t pid, uint64_t deadline)
 {
+    if (pid ? tt_xwin_owner(h, NULL) != pid : !tt_window_get(h)) return true;
+    if (tt_monotonic_100ns() >= deadline) return false;
+    tt_thread *me = tt_ensure_thread();
+    uint64_t wait_100ns = 10000;   /* 1 ms -> 10 ms backoff for window destruction; sent messages wake immediately */
+    tt::UnwindUndo on_unwind(&me->msg_waiting, [](void *n) { __atomic_sub_fetch((uint32_t *)n, 1, __ATOMIC_RELEASE); });
+    __atomic_add_fetch(&me->msg_waiting, 1, __ATOMIC_SEQ_CST);
+    bool gone = false;
     for (;;) {
-        if (pid ? tt_xwin_owner(h, NULL) != pid : !tt_window_get(h)) return true;
-        if (tt_monotonic_100ns() >= deadline) return false;
+        if (pid ? tt_xwin_owner(h, NULL) != pid : !tt_window_get(h)) { gone = true; break; }
+        uint64_t now = tt_monotonic_100ns();
+        if (now >= deadline) break;
+        uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
         struct tt_msgq *q = my_queue();
-        if (q && q != &dead_queue && __atomic_load_n(&q->sent, __ATOMIC_ACQUIRE)) process_sent(q);
-        else usleep(10000);
+        if (q && q != &dead_queue && __atomic_load_n(&q->sent, __ATOMIC_ACQUIRE)) { process_sent(q); continue; }
+        uint64_t step = deadline - now;
+        if (step > wait_100ns) step = wait_100ns;
+        struct timespec ts = { (time_t)(step / 10000000ull), (long)((step % 10000000ull) * 100ull) };
+        __atomic_exchange_n(&me->wake_sleeping, 1, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE) == seq)
+            tt_futex_wait(&me->wake_seq, seq, &ts);
+        __atomic_store_n(&me->wake_sleeping, 0, __ATOMIC_RELAXED);
+        if (wait_100ns < 100000) wait_100ns = wait_100ns * 2 > 100000 ? 100000 : wait_100ns * 2;
     }
+    __atomic_sub_fetch(&me->msg_waiting, 1, __ATOMIC_RELEASE);
+    return gone;
 }
 /* EndTask: WM_CLOSE, and with `force` a window that is still there afterwards goes anyway: the caller's own is destroyed,
  * another process is terminated. A window of another thread of this process cannot be forced (ERROR_ACCESS_DENIED). */

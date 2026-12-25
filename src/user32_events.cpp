@@ -958,7 +958,7 @@ bool tt_window_popups_free(HWND owner)   /* menus may leave the owner's surface 
         __atomic_store_n(&xdg_popup_cached, xp, __ATOMIC_RELEASE);
     }
     tt_window *o = tt_window_get(tt_GetAncestor(owner, 2 /* GA_ROOT */));
-    return o && o->visible && o->wl && xp == 2;
+    return o && o->visible && __atomic_load_n(&o->wl, __ATOMIC_ACQUIRE) && xp == 2;
 }
 /* a combo box's drop-down list: an xdg_popup (with a grab) of the owner's toplevel while it is open,
  * else a child of the owner. The window keeps its contents; the caller hides it first and places it
@@ -971,6 +971,8 @@ bool tt_window_set_popup(HWND h, HWND owner, bool on)
         if (w->wl_popup) return true;
         if (!tt_window_popups_free(owner)) return false;
         tt_window *o = tt_window_get(tt_GetAncestor(owner, 2 /* GA_ROOT */));
+        struct tt_wl_window *owl = (o && o != w) ? __atomic_load_n(&o->wl, __ATOMIC_ACQUIRE) : NULL;
+        if (!owl) return false;
         if (struct tt_wl_window *old_wl = __atomic_exchange_n(&w->wl, (struct tt_wl_window *)NULL, __ATOMIC_ACQ_REL)) {
             tt_gl_window_destroyed(w->hwnd, true);
             tt_wlhints_destroyed(w);
@@ -985,7 +987,7 @@ bool tt_window_set_popup(HWND h, HWND owner, bool on)
         zlist_sync_locked(w);
         pthread_mutex_unlock(&win_lock);
         w->wl_popup = true;
-        __atomic_store_n(&w->wl, tt_wl_create_popup(w, o->wl, true), __ATOMIC_RELEASE);
+        __atomic_store_n(&w->wl, tt_wl_create_popup(w, owl, true), __ATOMIC_RELEASE);
     } else {
         if (!w->wl_popup) return true;
         if (struct tt_wl_window *old_wl = __atomic_exchange_n(&w->wl, (struct tt_wl_window *)NULL, __ATOMIC_ACQ_REL)) {

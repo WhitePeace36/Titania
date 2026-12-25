@@ -967,8 +967,23 @@ void tt_user32::process_sent(struct tt_msgq *q)
         }
         msgq_unlock(q);
         if (!s) return;
-        if (s->kind == SENT_REPLY) { taken.leave(); if (s->cb) s->cb(s->hwnd, s->msg, s->cb_data, s->result); free(s); continue; }
-        if (s->kind == SENT_WINEVENT) { taken.leave(); wev_run(s); sent_free_unwaited(s); continue; }   /* (its window may be gone: EVENT_OBJECT_DESTROY) */
+        if (s->kind == SENT_REPLY) {
+            SENDASYNCPROC_ cb = s->cb; HWND sh = s->hwnd; UINT sm = s->msg; ULONG_PTR cd = s->cb_data; LRESULT sr = s->result;
+            free(s);
+            taken.leave();
+            if (cb) cb(sh, sm, cd, sr);
+            continue;
+        }
+        if (s->kind == SENT_WINEVENT) {
+            tt::UnwindUndo on_unref(s, [](void *p) { sent_free_unwaited((tt_sent *)p); }, true);
+            taken.leave();
+            wev_run(s);
+            tt_nosuspend_enter();
+            on_unref.end();
+            sent_free_unwaited(s);
+            tt_nosuspend_leave();
+            continue;
+        }   /* (its window may be gone: EVENT_OBJECT_DESTROY) */
         /* Win11: if a SendMessageTimeout sender already timed out before the receiver starts the message,
          * drop it without calling WndProc (pointer messages also claim done=5 so buffers stay alive once started). */
         if (s->kind == SENT_WAIT && s->sender) {
