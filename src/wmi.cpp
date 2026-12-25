@@ -17,7 +17,6 @@
 #include "util/filetime.h"
 #include "util/time64.h"
 #include "util/guest_probe.h"
-#include "util/com_box.h"
 #include "util/reg_list.h"
 #include "util/str_conv.h"
 #include "util/tpm.h"
@@ -4973,18 +4972,16 @@ public:
     }
     HRESULT WINAPI ExecNotificationQueryAsync(BSTR lang, BSTR text, LONG, IWbemContext *, IWbemObjectSink *sink) override
     {
-        {   /* the strings end before the sink's AddRef: an exception out of it runs no destructor */
-            std::u16string lang_u16;
-            if (!sink || !tt_probe_com_iface(sink, 5, true) ||
-                !lang || !tt_read_guest_wstr(lang, lang_u16, 4096) || lang_u16.empty())
-                return WBEM_E_INVALID_PARAMETER;
-            std::string t;
-            WqlProbe tp = probe_wql_text(text, t);
-            if (tp == WqlProbe::BadPtr || tp == WqlProbe::Empty) return WBEM_E_INVALID_PARAMETER;
-            if (!ieq(tt_u16_to_utf8(lang_u16), "WQL")) return WBEM_E_INVALID_QUERY_TYPE;
-            if (tp != WqlProbe::Ok || !parse_wql(t).ok) return WBEM_E_INVALID_QUERY;
-        }
-        if (!tt::com_addref_safe(sink)) return WBEM_E_INVALID_PARAMETER;
+        std::u16string lang_u16;
+        if (!sink || !tt_probe_com_iface(sink, 5, true) ||
+            !lang || !tt_read_guest_wstr(lang, lang_u16, 4096) || lang_u16.empty())
+            return WBEM_E_INVALID_PARAMETER;
+        std::string t;
+        WqlProbe tp = probe_wql_text(text, t);
+        if (tp == WqlProbe::BadPtr || tp == WqlProbe::Empty) return WBEM_E_INVALID_PARAMETER;
+        if (!ieq(tt_u16_to_utf8(lang_u16), "WQL")) return WBEM_E_INVALID_QUERY_TYPE;
+        if (tp != WqlProbe::Ok || !parse_wql(t).ok) return WBEM_E_INVALID_QUERY;
+        if (!sink_addref_guarded(sink)) return S_OK;
         pthread_mutex_lock(&async_lock_);
         notif_sinks_.push_back(sink);
         pthread_mutex_unlock(&async_lock_);

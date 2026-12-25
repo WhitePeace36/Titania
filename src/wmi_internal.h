@@ -498,7 +498,7 @@ inline HRESULT variant_copy_ind(VARIANT *dst, const VARIANT *src)
             UINT n;
             if ((uintptr_t)b < 4 || !tt_mem_readable((const BYTE *)b - 4, 4)) return E_INVALIDARG;
             memcpy(&n, (const BYTE *)b - 4, 4);
-            if (!tt_mem_readable(b, (size_t)n + sizeof(WCHAR))) return E_INVALIDARG;
+            if (n > SIZE_MAX - sizeof(WCHAR) || !tt_mem_readable(b, (size_t)n + sizeof(WCHAR))) return E_INVALIDARG;
         }
     }
     return (s.vt & VT_BYREF) ? tt_VariantCopyInd(dst, &s) : tt_VariantCopy(dst, &s);

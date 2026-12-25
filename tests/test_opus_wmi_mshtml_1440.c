@@ -1,9 +1,10 @@
 /*
  * Regression test for wave 1440 (opus-wmi-mshtml):
- *   H12S-11-SIB1    ttwmi::variant_copy_ind (IWbemContext::SetValue, IWbemClassObject::Put) and wbemdisp's disp_arg
- *                   probe every VT_VARIANT|VT_BYREF level, the VT_BYREF target and the BSTR before reading.
- *   H11S-2E-P4      ExecNotificationQueryAsync / SWbemSinkBridge: an exception out of the program's AddRef leaves no
- *                   reference (GetAsync's sink) behind; CryptEncodeObjectEx refuses an unwritable pfnAlloc block.
+ *   H12S-11-SIB1    ttwmi::variant_copy_ind (IWbemContext::SetValue, IWbemClassObject::Put) and wbemdisp's disp_arg /
+ *                   disp_arg_bstr / disp_arg_disp probe every VT_VARIANT|VT_BYREF level, the VT_BYREF target and the BSTR.
+ *   H11S-2E-P4      ExecNotificationQueryAsync / SWbemSinkBridge / ctx_from_disp swallow an exception out of the program's
+ *                   AddRef / QueryInterface (as the other WMI sink calls): nothing leaks; CryptEncodeObjectEx refuses an
+ *                   unwritable pfnAlloc block.
  *   H11W-1I-P4b-SIB document fireEvent / window dispatchEvent whose handler raises keep no EventData (with its guest
  *                   recordset / its target) alive.
  *   WIN11-ORD-2     msftedit #8 is _DisableOleinitCheck@0 on i386 (Win11 x86), DisableOleinitCheck on x64.
@@ -129,6 +130,10 @@ static void test_variant(void)
     V_BSTR(&leaf) = (BSTR)(g_noacc - 4);
     hr = ctx_set(ctx, &leaf, &code);
     CHECK(hr == E_INVALIDARG && !code, "SetValue(BSTR past its page) hr=0x%lx code=0x%lx", (unsigned long)hr, (unsigned long)code);
+    *(DWORD *)(g_noacc - 4) = 0xFFFFFFFEu;   /* a length whose + 2 wraps a 32-bit size_t */
+    V_BSTR(&leaf) = (BSTR)g_noacc;
+    hr = ctx_set(ctx, &leaf, &code);
+    CHECK(hr == E_INVALIDARG && !code, "SetValue(BSTR length 0xFFFFFFFE) hr=0x%lx code=0x%lx", (unsigned long)hr, (unsigned long)code);
 
     /* what is valid still copies: 8 levels deep, and a BSTR by reference */
     VariantInit(&chain[8]); V_VT(&chain[8]) = VT_I4; V_I4(&chain[8]) = 42;
@@ -237,23 +242,50 @@ static void test_disp(void)
     seh_run(call_invoke, &c, &sn);
     CHECK(c.hr == S_OK && !sn.code, "Add(n, byref -> byref -> unreadable): taken as no value (hr=0x%lx code=0x%lx)",
           (unsigned long)c.hr, (unsigned long)sn.code);
-    SysFreeString(V_BSTR(&args[1]));
+    BSTR name = V_BSTR(&args[1]);
+    V_VT(&args[1]) = VT_BSTR | VT_BYREF; V_BYREF(&args[1]) = g_noacc;   /* disp_arg_bstr: the BSTR* is unreadable */
+    VariantInit(&args[0]); V_VT(&args[0]) = VT_I4; V_I4(&args[0]) = 1;
+    c.hr = 0x7fffffff; sn.code = 0;
+    seh_run(call_invoke, &c, &sn);
+    CHECK(c.hr == DISP_E_TYPEMISMATCH && !sn.code, "Add(byref -> unreadable BSTR*, 1) hr=0x%lx code=0x%lx", (unsigned long)c.hr, (unsigned long)sn.code);
+    SysFreeString(name);
     IDispatch_Release(nvs);
 }
 
-/* ------------------------------------------------------------------ H11S-2E-P4: AddRef of the program raises */
+/* ------------------------------------------------------------------ H11S-2E-P4: AddRef/QueryInterface of the program raises */
 typedef struct { void *vtbl; LONG refs; } Obj;
 static HRESULT WINAPI o_qi(IUnknown *p, REFIID r, void **v) { (void)p; (void)r; *v = NULL; return E_NOINTERFACE; }
+static HRESULT WINAPI o_qi_raise(IUnknown *p, REFIID r, void **v) { (void)p; (void)r; (void)v; RaiseException(0xE0001442u, 0, 0, NULL); return E_NOINTERFACE; }
 static ULONG WINAPI o_ar(IUnknown *p) { return (ULONG)InterlockedIncrement(&((Obj *)p)->refs); }
 static ULONG WINAPI o_ar_raise(IUnknown *p) { (void)p; RaiseException(0xE0001441u, 0, 0, NULL); return 0; }
 static ULONG WINAPI o_rl(IUnknown *p) { return (ULONG)InterlockedDecrement(&((Obj *)p)->refs); }
-static HRESULT WINAPI o_nop(void) { return E_NOTIMPL; }
-static void *g_ok_vtbl[7] = { (void *)o_qi, (void *)o_ar, (void *)o_rl, (void *)o_nop, (void *)o_nop, (void *)o_nop, (void *)o_nop };
-static void *g_raise_vtbl[7] = { (void *)o_qi, (void *)o_ar_raise, (void *)o_rl, (void *)o_nop, (void *)o_nop, (void *)o_nop, (void *)o_nop };
+static HRESULT WINAPI d_tic(IDispatch *p, UINT *n) { (void)p; *n = 0; return S_OK; }
+static HRESULT WINAPI d_ti(IDispatch *p, UINT i, LCID l, ITypeInfo **t) { (void)p; (void)i; (void)l; *t = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI d_ids(IDispatch *p, REFIID r, LPOLESTR *n, UINT c, LCID l, DISPID *d) { (void)p; (void)r; (void)n; (void)c; (void)l; (void)d; return DISP_E_UNKNOWNNAME; }
+static HRESULT WINAPI d_inv(IDispatch *p, DISPID id, REFIID r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *vr, EXCEPINFO *ei, UINT *ae)
+{
+    (void)p; (void)id; (void)r; (void)l; (void)f; (void)dp; (void)vr; (void)ei; (void)ae;
+    return S_OK;
+}
+static HRESULT WINAPI s_ind(IWbemObjectSink *p, LONG n, IWbemClassObject **o) { (void)p; (void)n; (void)o; return S_OK; }
+static HRESULT WINAPI s_st(IWbemObjectSink *p, LONG f, HRESULT h, BSTR b, IWbemClassObject *o) { (void)p; (void)f; (void)h; (void)b; (void)o; return S_OK; }
+static IDispatchVtbl g_disp_vtbl = { (void *)o_qi, (void *)o_ar, (void *)o_rl, d_tic, d_ti, d_ids, d_inv };
+static IDispatchVtbl g_disp_ar_raise_vtbl = { (void *)o_qi, (void *)o_ar_raise, (void *)o_rl, d_tic, d_ti, d_ids, d_inv };
+static IDispatchVtbl g_disp_qi_raise_vtbl = { (void *)o_qi_raise, (void *)o_ar, (void *)o_rl, d_tic, d_ti, d_ids, d_inv };
+static IWbemObjectSinkVtbl g_sink_vtbl = { (void *)o_qi, (void *)o_ar, (void *)o_rl, s_ind, s_st };
+static IWbemObjectSinkVtbl g_sink_ar_raise_vtbl = { (void *)o_qi, (void *)o_ar_raise, (void *)o_rl, s_ind, s_st };
 
-struct async_call { IWbemServices *svc; ISWbemServices *sw; BSTR a, b; Obj *sink, *ctx; HRESULT hr; };
+struct async_call { IWbemServices *svc; ISWbemServices *sw; BSTR a, b; Obj *sink, *ctx, *nvs; HRESULT hr; };
 static void call_notif(void *p) { struct async_call *c = p; c->hr = IWbemServices_ExecNotificationQueryAsync(c->svc, c->a, c->b, 0, NULL, (IWbemObjectSink *)c->sink); }
-static void call_getasync(void *p) { struct async_call *c = p; c->hr = ISWbemServices_GetAsync(c->sw, (IDispatch *)c->sink, c->a, 0, NULL, (IDispatch *)c->ctx); }
+static void call_getasync(void *p) { struct async_call *c = p; c->hr = ISWbemServices_GetAsync(c->sw, (IDispatch *)c->sink, c->a, 0, (IDispatch *)c->nvs, (IDispatch *)c->ctx); }
+struct get_call { IDispatch *sw; DISPPARAMS *dp; HRESULT hr; };
+static void call_get_invoke(void *p)
+{
+    struct get_call *c = p;
+    VARIANT res; VariantInit(&res);
+    c->hr = IDispatch_Invoke(c->sw, 1 /* Get */, &IID_NULL, 0, DISPATCH_METHOD, c->dp, &res, NULL, NULL);
+    VariantClear(&res);
+}
 
 static void test_async(void)
 {
@@ -261,12 +293,12 @@ static void test_async(void)
     CHECK(svc != NULL, "ConnectServer");
     if (svc) {
         BSTR wql = SysAllocString(L"WQL"), nq = SysAllocString(L"SELECT * FROM Win32_ProcessStartTrace");
-        Obj raise_sink = { g_raise_vtbl, 1 }, sink = { g_ok_vtbl, 1 };
-        struct async_call c = { svc, NULL, wql, nq, &raise_sink, NULL, 0x7fffffff };
+        Obj raise_sink = { &g_sink_ar_raise_vtbl, 1 }, sink = { &g_sink_vtbl, 1 };
+        struct async_call c = { svc, NULL, wql, nq, &raise_sink, NULL, NULL, 0x7fffffff };
         struct seh_node sn = { 0 };
         seh_run(call_notif, &c, &sn);
-        CHECK(sn.code == 0xE0001441u && raise_sink.refs == 1, "ExecNotificationQueryAsync: the sink's AddRef exception came out (0x%lx refs=%ld)",
-              (unsigned long)sn.code, raise_sink.refs);
+        CHECK(!sn.code && c.hr == S_OK && raise_sink.refs == 1, "ExecNotificationQueryAsync: the sink's AddRef exception is swallowed as for the "
+              "other async calls (hr=0x%lx code=0x%lx refs=%ld)", (unsigned long)c.hr, (unsigned long)sn.code, raise_sink.refs);
         c.sink = &sink; c.hr = 0x7fffffff; sn.code = 0;
         seh_run(call_notif, &c, &sn);
         CHECK(c.hr == S_OK && !sn.code && sink.refs == 2, "ExecNotificationQueryAsync hr=0x%lx refs=%ld", (unsigned long)c.hr, sink.refs);
@@ -282,12 +314,28 @@ static void test_async(void)
         ISWbemLocator_ConnectServer(loc, NULL, ns, NULL, NULL, NULL, NULL, 0, NULL, &sw);
     CHECK(sw != NULL, "SWbemLocator ConnectServer");
     if (sw) {
-        Obj sink = { g_ok_vtbl, 1 }, raise_ctx = { g_raise_vtbl, 1 };
-        struct async_call c = { NULL, sw, path, NULL, &sink, &raise_ctx, 0x7fffffff };
+        Obj sink = { &g_disp_vtbl, 1 }, raise_ctx = { &g_disp_ar_raise_vtbl, 1 }, raise_nvs = { &g_disp_qi_raise_vtbl, 1 };
+        struct async_call c = { NULL, sw, path, NULL, &sink, &raise_ctx, NULL, 0x7fffffff };
         struct seh_node sn = { 0 };
         seh_run(call_getasync, &c, &sn);
-        CHECK(sn.code == 0xE0001441u, "GetAsync: the context's AddRef exception came out (0x%lx)", (unsigned long)sn.code);
-        CHECK(sink.refs == 1, "GetAsync unwind left no reference on the sink (%ld)", sink.refs);
+        CHECK(!sn.code && c.hr == S_OK && sink.refs == 1 && raise_ctx.refs == 1,
+              "GetAsync(context whose AddRef raises): swallowed, nothing kept (hr=0x%lx code=0x%lx sink=%ld)",
+              (unsigned long)c.hr, (unsigned long)sn.code, sink.refs);
+        c.ctx = NULL; c.nvs = &raise_nvs; c.hr = 0x7fffffff;
+        seh_run(call_getasync, &c, &sn);
+        CHECK(!sn.code && c.hr == S_OK && sink.refs == 1,
+              "GetAsync(named values whose QueryInterface raises): swallowed, nothing kept (hr=0x%lx code=0x%lx sink=%ld)",
+              (unsigned long)c.hr, (unsigned long)sn.code, sink.refs);
+        /* H12S-11-SIB1 (disp_arg_disp): a VT_DISPATCH|VT_BYREF argument whose target is unreadable is no object */
+        VARIANT args[3];
+        VariantInit(&args[2]); V_VT(&args[2]) = VT_BSTR; V_BSTR(&args[2]) = path;
+        VariantInit(&args[1]); V_VT(&args[1]) = VT_I4; V_I4(&args[1]) = 0;
+        VariantInit(&args[0]); V_VT(&args[0]) = VT_DISPATCH | VT_BYREF; V_BYREF(&args[0]) = g_noacc;
+        DISPPARAMS dp = { args, NULL, 3, 0 };
+        struct get_call g = { (IDispatch *)sw, &dp, 0x7fffffff };
+        sn.code = 0;
+        seh_run(call_get_invoke, &g, &sn);
+        CHECK(!sn.code && g.hr == S_OK, "Get(path, 0, byref -> unreadable IDispatch*) hr=0x%lx code=0x%lx", (unsigned long)g.hr, (unsigned long)sn.code);
         ISWbemServices_Release(sw);
     }
     if (loc) ISWbemLocator_Release(loc);
@@ -406,7 +454,7 @@ static void test_mshtml(void)
     CHECK(d3 && d4 && wet && ev && eo2, "document/window interfaces and events");
     if (d3 && d4 && wet && ev && eo2) {
         Thrower th = { { &g_th_vtbl }, 1 };
-        Obj rs = { g_ok_vtbl, 1 };
+        Obj rs = { &g_disp_vtbl, 1 };
         VARIANT obj; VariantInit(&obj); V_VT(&obj) = VT_DISPATCH; V_DISPATCH(&obj) = (IDispatch *)eo;
         struct ev_call c = { d4, wet, ev, onclick, &obj };
         struct seh_node sn = { 0 };
