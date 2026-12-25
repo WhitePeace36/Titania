@@ -1624,6 +1624,60 @@ bool tt_user_name_valid(const char *n)
     for (size_t i = 0; i < l; i++) if (!isalnum((unsigned char)n[i]) && !strchr("._-", n[i])) return false;
     return true;
 }
+/* Direct /etc/passwd UID lookup: avoids glibc NSS dlopen on the pre-TEB EOS EAC original thread and getpwuid() races */
+static bool passwd_name_for_uid(uid_t uid, char *out, size_t out_sz)
+{
+    int fd;
+    do { fd = open("/etc/passwd", O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return false;
+    char buf[4096];
+    size_t carry = 0;
+    bool skip_long = false, found = false;
+    auto check_line = [&](const char *line, size_t len) -> bool {
+        const char *end = line + len;
+        const char *c1 = (const char *)memchr(line, ':', len);
+        if (!c1 || c1 == line || c1 + 1 >= end) return false;
+        const char *c2 = (const char *)memchr(c1 + 1, ':', (size_t)(end - (c1 + 1)));
+        if (!c2 || c2 + 1 >= end) return false;
+        const char *c3 = (const char *)memchr(c2 + 1, ':', (size_t)(end - (c2 + 1)));
+        if (!c3 || c3 == c2 + 1) return false;
+        uint64_t val = 0;
+        for (const char *p = c2 + 1; p < c3; p++) {
+            if (*p < '0' || *p > '9') return false;
+            val = val * 10u + (uint64_t)(*p - '0');
+            if (val > UINT32_MAX) return false;
+        }
+        if (val != (uint64_t)uid) return false;
+        size_t nlen = (size_t)(c1 - line);
+        if (nlen >= out_sz) return false;
+        memcpy(out, line, nlen);
+        out[nlen] = 0;
+        return true;
+    };
+    for (;;) {
+        ssize_t r;
+        do { r = read(fd, buf + carry, sizeof buf - carry); } while (r < 0 && errno == EINTR);
+        if (r <= 0) {
+            if (r == 0 && carry > 0 && !skip_long && check_line(buf, carry)) found = true;
+            break;
+        }
+        size_t avail = carry + (size_t)r, pos = 0;
+        while (pos < avail) {
+            const char *nl = (const char *)memchr(buf + pos, '\n', avail - pos);
+            if (!nl) break;
+            size_t llen = (size_t)(nl - (buf + pos));
+            if (!skip_long && check_line(buf + pos, llen)) { found = true; break; }
+            skip_long = false;
+            pos = (size_t)(nl - buf) + 1;
+        }
+        if (found) break;
+        carry = avail - pos;
+        if (carry == sizeof buf) { carry = 0; skip_long = true; }
+        else if (carry && pos) memmove(buf, buf + pos, carry);
+    }
+    close(fd);
+    return found;
+}
 const char *tt_user_name(void)
 {
     static std::atomic<const char *> cached;   /* constant-initialised: no guard needed */
@@ -1637,7 +1691,14 @@ const char *tt_user_name(void)
     /* the host's name: anything a folder name can hold (a '/' or "..": C:\users\<name> would lie elsewhere) */
     auto usable = [](const char *n) { return n && n[strspn(n, ". ")] && !strpbrk(n, "/\\:") && strlen(n) < 128; };
     if (!usable(u)) u = getenv("USER");
-    if (!usable(u)) { struct passwd *pw = getpwuid(getuid()); u = pw ? pw->pw_name : nullptr; }
+    if (!usable(u)) u = getenv("LOGNAME");
+    char pw_name[128] = "";
+    if (!usable(u) && passwd_name_for_uid(getuid(), pw_name, sizeof pw_name)) u = pw_name;
+    char gr_buf[1024];
+    struct passwd gr_pwd, *gr_res = nullptr;
+    if (!usable(u) && !getenv("EAC_LAUNCHERDIR") &&
+        getpwuid_r(getuid(), &gr_pwd, gr_buf, sizeof gr_buf, &gr_res) == 0 && gr_res)
+        u = gr_res->pw_name;
     if (!usable(u)) u = "user";
     char *d = strdup(u);
     if (!d) return "user";   /* out of memory: not cached, the next call tries again */

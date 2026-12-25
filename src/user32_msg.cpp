@@ -1941,6 +1941,16 @@ static inline __attribute__((always_inline)) void dispatch_paint_done(HWND hwnd)
     if (!w || !w->dispatching_paint || --w->dispatching_paint || !__atomic_load_n(&w->needs_paint, __ATOMIC_ACQUIRE) || !w->thread) return;
     if (struct tt_msgq *q = __atomic_load_n(&w->thread->msgq, __ATOMIC_ACQUIRE); q && q != &dead_queue) __atomic_store_n(&q->paint_hint, 1, __ATOMIC_RELEASE);
 }
+static void dispatch_paint_unwind(void *h)
+{
+    dispatch_paint_done((HWND)h);
+    if (paint_batch) {
+        paint_batch = false;
+        tt_gdi_defer(false);
+        if (__builtin_expect(__atomic_load_n(&tt_gdi_held_dirty, __ATOMIC_RELAXED) != 0, 0))
+            tt_gdi_flush_held_ms();
+    }
+}
 static WINAPI __attribute__((noinline)) void paint_dispatched(void) { tt_user_painted(); }
 static WINAPI TT_NOSP __attribute__((noinline)) LRESULT dispatch_paint(tt_window *w, HWND hwnd, WPARAM wp, LPARAM lp)
 {
@@ -1948,7 +1958,7 @@ static WINAPI TT_NOSP __attribute__((noinline)) LRESULT dispatch_paint(tt_window
     LRESULT r = 0;
     if (w->proc) {
         w->dispatching_paint++;
-        tt::UnwindUndo on_unwind((void *)hwnd, [](void *h) { dispatch_paint_done((HWND)h); });
+        tt::UnwindUndo on_unwind((void *)hwnd, dispatch_paint_unwind);
         { tt::KernelCallback kernel; r = dispatch_call(w, WM_PAINT, wp, lp, true); }
         dispatch_paint_done(hwnd);
     }

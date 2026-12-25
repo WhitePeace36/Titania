@@ -385,26 +385,33 @@ public:
         if (attrs) {
             { tt::AppCall app; attrs->AddRef(); }
             attrs_ = attrs;
-            { tt::AppCall app; attrs->GetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK, IID_IMFSourceReaderCallback, (void **)&callback_); }
-            if (callback_ && !tt_probe_com_iface(callback_, 6, true)) {
-                IMFSourceReaderCallback_ *bad = callback_;
-                callback_ = nullptr;
-                tt::com_release_safe(bad);
+            IMFSourceReaderCallback_ *cb = nullptr;
+            HRESULT ghr;
+            { tt::AppCall app; ghr = attrs->GetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK, IID_IMFSourceReaderCallback, (void **)&cb); }
+            if (ghr >= 0 && cb) {
+                if (tt_probe_com_iface(cb, 6, true)) callback_ = cb;
+                else tt::com_release_safe(cb);
             }
             if (callback_) {
+                tt_mf_ifaces::IMFSourceReaderCallback2_ *cb2 = nullptr;
                 HRESULT qhr;
-                { tt::AppCall app; qhr = callback_->QueryInterface(tt_mf_ifaces::IID_IMFSourceReaderCallback2, (void **)&callback2_); }
-                if (qhr < 0)
-                    callback2_ = nullptr;
-                else if (callback2_ && !tt_probe_com_iface(callback2_, 8, true)) {
-                    tt_mf_ifaces::IMFSourceReaderCallback2_ *bad = callback2_;
-                    callback2_ = nullptr;
-                    tt::com_release_safe(bad);
+                { tt::AppCall app; qhr = callback_->QueryInterface(tt_mf_ifaces::IID_IMFSourceReaderCallback2, (void **)&cb2); }
+                if (qhr >= 0 && cb2) {
+                    if (tt_probe_com_iface(cb2, 8, true)) callback2_ = cb2;
+                    else tt::com_release_safe(cb2);
                 }
             }
         }
         /* an IDirect3DDeviceManager9 (D3D9 surfaces) is not taken: those readers get memory samples */
-        if (attrs) { tt::AppCall app; attrs->GetUnknown(MF_SOURCE_READER_D3D_MANAGER, IID_IMFDXGIDeviceManager, (void **)&dxgi_); }
+        if (attrs) {
+            IMFDXGIDeviceManager_ *dm = nullptr;
+            HRESULT dhr;
+            { tt::AppCall app; dhr = attrs->GetUnknown(MF_SOURCE_READER_D3D_MANAGER, IID_IMFDXGIDeviceManager, (void **)&dm); }
+            if (dhr >= 0 && dm) {
+                if (tt_probe_com_iface(dm, 10, true)) dxgi_ = dm;
+                else tt::com_release_safe(dm);
+            }
+        }
         if (attrs) { tt::AppCall app; attrs->GetUINT32(MF_SA_D3D11_BINDFLAGS, &bind_extra_); }   /* the textures' bind flags (default: shader resource, + render target for RGB) */
         if (bs) { { tt::AppCall app; bs->AddRef(); } bytes_ = bs; }
         HRESULT hr;
@@ -1586,14 +1593,19 @@ public:
             { tt::AppCall app; if (attrs->GetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, &vp) >= 0 && vp) enable_vp_ = true; }
             { tt::AppCall app; if (attrs->GetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, &adv) >= 0 && adv) enable_adv_vp_ = true; }
             tt::IUnknown *dm = nullptr;
-            { tt::AppCall app; if (attrs->GetUnknown(MF_SOURCE_READER_D3D_MANAGER, IID_IUnknown, (void **)&dm) >= 0) d3d_mgr_ = dm; }
+            HRESULT dhr;
+            { tt::AppCall app; dhr = attrs->GetUnknown(MF_SOURCE_READER_D3D_MANAGER, IID_IUnknown, (void **)&dm); }
+            if (dhr >= 0 && dm) {
+                if (tt_probe_com_iface(dm, 3, true)) d3d_mgr_ = dm;
+                else tt::com_release_safe(dm);
+            }
             IMFSourceReaderCallback_ *cb = nullptr;
-            { tt::AppCall app; if (attrs->GetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK, IID_IMFSourceReaderCallback, (void **)&cb) >= 0) callback_ = cb; }
-        }
-        if (callback_ && !tt_probe_com_iface(callback_, 6, true)) {   /* not a callback: never called */
-            IMFSourceReaderCallback_ *bad = callback_;
-            callback_ = nullptr;
-            tt::com_release_safe(bad);
+            HRESULT cbhr;
+            { tt::AppCall app; cbhr = attrs->GetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK, IID_IMFSourceReaderCallback, (void **)&cb); }
+            if (cbhr >= 0 && cb) {
+                if (tt_probe_com_iface(cb, 6, true)) callback_ = cb;
+                else tt::com_release_safe(cb);   /* not a callback: never called */
+            }
         }
         { tt::AppCall app; src->AddRef(); }
         source_ = src;
@@ -2217,8 +2229,10 @@ public:
                 if (ev->GetValue(&v) >= 0) {
                     if (v.vt == VT_UNKNOWN && v.punkVal) {
                         tt::IUnknown *u = (tt::IUnknown *)v.punkVal;
-                        u->QueryInterface(IID_IMFSample, (void **)&smp);
-                        u->Release();
+                        HRESULT qhr = E_FAIL;
+                        if (tt_probe_com_slots(u, { 0 })) { tt::AppCall app; qhr = u->QueryInterface(IID_IMFSample, (void **)&smp); }
+                        if (qhr < 0) smp = nullptr;
+                        tt::com_release_safe(u);
                     }
                 }
                 ev->Release();

@@ -4620,9 +4620,6 @@ static lfh_slab *lfh_walk_lookup(xheap *h, const void *lpData)
 static BOOL heap_walk_impl(HANDLE heap, PROCESS_HEAP_ENTRY_ *e, bool *is_lfh_out)
 {
     if (is_lfh_out) *is_lfh_out = false;
-    if (!e) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_range(e, sizeof(*e), &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     xheap *h = xheap_lookup(heap);
     if (!h) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     PROCESS_HEAP_ENTRY_ local;
@@ -4790,6 +4787,9 @@ static BOOL heap_walk_impl(HANDLE heap, PROCESS_HEAP_ENTRY_ *e, bool *is_lfh_out
 }
 static WINAPI BOOL tt_HeapWalk(HANDLE heap, PROCESS_HEAP_ENTRY_ *e)
 {
+    if (!e) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(e, sizeof(*e), &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return heap_walk_impl(heap, e, NULL);
 }
 

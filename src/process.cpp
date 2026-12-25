@@ -3854,8 +3854,9 @@ static void run_in_other_runtime(char **argv, const char *exe)
 
 int main(int argc, char **argv)
 {
-    /* signals the starter had blocked stay blocked over exec (bug: SuspendThread hung, a blocked SIGSYS or SIGSEGV killed the start) */
-    { sigset_t none; sigemptyset(&none); sigprocmask(SIG_SETMASK, &none, nullptr); }
+    /* signals the starter had blocked stay blocked over exec (bug: SuspendThread hung, a blocked SIGSYS or SIGSEGV killed the start),
+     * keeping SIG_IOWAKE (SIG_SOCKWAKE) blocked so every child thread inherits it blocked without per-thread rt_sigprocmask */
+    { sigset_t mask; sigemptyset(&mask); sigaddset(&mask, SIG_IOWAKE); sigprocmask(SIG_SETMASK, &mask, nullptr); }
     if (argc == 2 && !strcmp(argv[1], "--send-rest")) { [[noreturn]] extern void tt_send_rest_main(); tt_send_rest_main(); }   /* (ws2_32_sock.cpp) */
     argc = wine_cli_drop_loader(argc, argv);
     if (const char *m = getenv("TITANIA_MILESTONES")) tt_milestones_on = (*m && strcmp(m, "0")) ? 1 : 0;
@@ -4213,10 +4214,16 @@ int main(int argc, char **argv)
     }
     /* Set Mesa/driver process name & MESA_PROCESS_NAME before any host library preload or worker thread */
     { extern void tt_set_driver_exe_name_path(const char *path); tt_set_driver_exe_name_path(exe_path); }
+#if !TT_64
+    { extern void tt_address_space_prepare(const char *exe, char **argv); tt_address_space_prepare(exe_path, argv); }
+    { extern void tt_proton_host_env_init(void); tt_proton_host_env_init(); }   /* host setenv: before GPU preload & first thread */
+    { extern void tt_address_space_init(const char *exe, char **argv); tt_address_space_init(exe_path, argv); }   /* before anything is mapped for the program */
+#else
     { extern void tt_address_space_init(const char *exe, char **argv); tt_address_space_init(exe_path, argv); }   /* before anything is mapped for the program */
     /* The program's main thread starts now and waits until the process is set up: its id is what a parent's
      * CreateProcess reports, and the parent waits for it (the setup below takes 3-6 ms, the start before it 7) */
     { extern void tt_proton_host_env_init(void); tt_proton_host_env_init(); }   /* host setenv: before the first thread */
+#endif
     /* Finalize tt_prefix + --no-z-drive exe-dir mapping (which calls setenv) BEFORE pthread_create for MT safety. */
     {
         char pbuf[PATH_MAX];

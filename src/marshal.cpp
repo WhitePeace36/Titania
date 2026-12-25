@@ -19,6 +19,7 @@
 #include "ndr.h"
 #include "com_server.h"
 #include "util/code_ptr.h"
+#include "util/call_refs.h"
 #include "util/com_slots.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
@@ -1215,7 +1216,7 @@ public:
                             tt::AppCall app;
                             shr = ps->CreateStub(iid, id ? id : itf, (void **)&stub);
                         }
-                        if (stub) safe_release(stub);
+                        if (shr >= 0 && stub) safe_release(stub);
                         ps_undo.end();
                         safe_release(ps);
                         if (shr < 0) { itf_undo.end(); safe_release(itf); return shr; }
@@ -1951,34 +1952,52 @@ struct InprocProxyManager {
             }
             GUID ps_clsid{};
             if (::tt_marshal_lookup_registered_ps(local_iid, &ps_clsid) && stub) {
+                auto rel_unk = [](void *p) { safe_release(static_cast<tt::IUnknown *>(p)); };
                 tt::IUnknown *raw = nullptr;
                 HRESULT hr = stub_ensure_iface(stub, local_iid, &raw);
                 if (hr < 0 || !raw) return hr < 0 ? hr : E_NOINTERFACE;
+                tt::CallRefs refs;
+                refs.hold(raw, rel_unk);
                 tt::IUnknown *id_ref = stub_identity_ref();
+                if (id_ref) refs.hold(id_ref, rel_unk);
                 typedef HRESULT (WINAPI *cgco_t)(const GUID *, DWORD, void *, const GUID *, void **);
                 static const GUID IID_IPSFactoryBuffer_loc = { 0xD5F569D0, 0x593B, 0x101A, { 0xB5, 0x69, 0x08, 0x00, 0x2B, 0x2D, 0xBF, 0x7A } };
                 cgco_t cgco = (cgco_t)tt_builtin_lookup("ole32", "CoGetClassObject");
                 tt_marshal_ps::IPSFactoryBuffer_m *ps = nullptr;
                 if (id_ref && cgco && cgco(&ps_clsid, 1 /* CLSCTX_INPROC_SERVER */, nullptr, &IID_IPSFactoryBuffer_loc, (void **)&ps) >= 0 && ps) {
+                    tt::UnwindUndo ps_undo(ps, rel_unk);
                     tt_marshal_ps::IRpcStubBuffer_m *sb = nullptr;
                     tt_marshal_ps::IRpcProxyBuffer_m *pb = nullptr;
                     void *iface_ptr = nullptr;
-                    HRESULT shr = ps->CreateStub(local_iid, id_ref, (void **)&sb);
-                    HRESULT phr = (shr >= 0 && sb) ? ps->CreateProxy(&unk, local_iid, (void **)&pb, &iface_ptr) : shr;
-                    ps->Release();
-                    if (phr >= 0 && pb && iface_ptr) {
+                    HRESULT shr = E_INVALIDARG, phr = E_INVALIDARG;
+                    if (tt_probe_com_slots(ps, { 3, 4 })) {
+                        { tt::AppCall app; shr = ps->CreateStub(local_iid, id_ref, (void **)&sb); }
+                        if (shr >= 0 && sb) {
+                            refs.hold(sb, rel_unk);
+                            if (!tt_probe_com_slots(sb, { 3, 4, 5 })) {
+                                refs.undo(sb);
+                                sb = nullptr;
+                                shr = E_INVALIDARG;
+                            } else {
+                                { tt::AppCall app; phr = ps->CreateProxy(&unk, local_iid, (void **)&pb, &iface_ptr); }
+                                if (phr >= 0) {
+                                    if (iface_ptr) refs.hold(this, [](void *p) { static_cast<InprocProxyManager *>(p)->release(); });
+                                    if (pb) refs.hold(pb, rel_unk);
+                                }
+                            }
+                        } else {
+                            phr = shr;
+                        }
+                    }
+                    ps_undo.end();
+                    safe_release(ps);
+                    if (phr >= 0 && pb && iface_ptr && tt_probe_com_slots(pb, { 3, 4 })) {
                         auto *ch = new (std::nothrow) InprocChannelBuffer(sb, src_apt);
-                        if (!ch) {
-                            pb->Release(); sb->Release(); release();
-                            safe_release(id_ref); safe_release(raw);
-                            return E_OUTOFMEMORY;
-                        }
-                        HRESULT chr = pb->Connect(ch);
-                        if (chr < 0) {
-                            ch->Release(); pb->Release(); sb->Release(); release();
-                            safe_release(id_ref); safe_release(raw);
-                            return chr;
-                        }
+                        if (!ch) return E_OUTOFMEMORY;
+                        refs.hold(ch);
+                        HRESULT chr;
+                        { tt::AppCall app; chr = pb->Connect(ch); }
+                        if (chr < 0) return chr;
                         bool raced_disc = false;
                         void *existing_iface = nullptr;
                         pthread_mutex_lock(&lock);
@@ -1994,25 +2013,19 @@ struct InprocProxyManager {
                         pthread_mutex_unlock(&lock);
                         if (raced_disc || existing_iface) {
                             ch->mark_disconnected();
-                            pb->Disconnect(); pb->Release();
-                            sb->Disconnect(); sb->Release();
-                            ch->Release();
-                            release();
-                            safe_release(id_ref);
-                            safe_release(raw);
+                            { tt::AppCall app; pb->Disconnect(); }
+                            { tt::AppCall app; sb->Disconnect(); }
                             if (existing_iface) { addref(); *out = existing_iface; return S_OK; }
                             return CO_E_OBJNOTCONNECTED;
                         }
-                        safe_release(id_ref);
-                        safe_release(raw);
+                        refs.give(ch);
+                        refs.give(pb);
+                        refs.give(this);
+                        refs.give(sb);
                         *out = iface_ptr; /* CreateProxy already called outer->AddRef() */
                         return S_OK;
                     }
-                    if (pb) pb->Release();
-                    if (sb) sb->Release();
                 }
-                if (id_ref) safe_release(id_ref);
-                safe_release(raw);
             }
         }
         tt::IUnknown *owned = nullptr;

@@ -695,13 +695,23 @@ public:
     void read_attributes(IMFAttributes_ *attrs)
     {
         if (!attrs) return;
-        tt::AppCall app;
-        attrs->GetUnknown(MF_SINK_WRITER_ASYNC_CALLBACK, IID_IMFSinkWriterCallback, (void **)&callback_);
-        if (callback_ && !tt_probe_com_iface(callback_, 5, true)) { tt::com_release_safe(callback_); callback_ = nullptr; }
-        if (callback_) {
-            callback_->QueryInterface(IID_IMFSinkWriterCallback2, (void **)&callback2_);
-            if (callback2_ && !tt_probe_com_iface(callback2_, 7, true)) { tt::com_release_safe(callback2_); callback2_ = nullptr; }
+        IMFSinkWriterCallback_ *cb = nullptr;
+        HRESULT ghr;
+        { tt::AppCall app; ghr = attrs->GetUnknown(MF_SINK_WRITER_ASYNC_CALLBACK, IID_IMFSinkWriterCallback, (void **)&cb); }
+        if (ghr >= 0 && cb) {
+            if (tt_probe_com_iface(cb, 5, true)) callback_ = cb;
+            else tt::com_release_safe(cb);
         }
+        if (callback_) {
+            IMFSinkWriterCallback2_ *cb2 = nullptr;
+            HRESULT qhr;
+            { tt::AppCall app; qhr = callback_->QueryInterface(IID_IMFSinkWriterCallback2, (void **)&cb2); }
+            if (qhr >= 0 && cb2) {
+                if (tt_probe_com_iface(cb2, 7, true)) callback2_ = cb2;
+                else tt::com_release_safe(cb2);
+            }
+        }
+        tt::AppCall app;
         throttle_ = !get_u32(attrs, MF_SINK_WRITER_DISABLE_THROTTLING, 0);
         low_latency_ = get_u32(attrs, MF_LOW_LATENCY, 0) != 0;
         no_converters_ = get_u32(attrs, MF_READWRITE_DISABLE_CONVERTERS, 0) != 0;
@@ -1179,7 +1189,9 @@ public:
     {
         IMF2DBuffer_ *b2 = nullptr;
         BYTE *scan0 = nullptr; LONG pitch = 0;
-        bool locked2d = b->QueryInterface(IID_IMF2DBuffer, (void **)&b2) >= 0 && b2->Lock2D(&scan0, &pitch) >= 0;
+        HRESULT qhr = b->QueryInterface(IID_IMF2DBuffer, (void **)&b2);
+        if (qhr < 0) b2 = nullptr;
+        bool locked2d = b2 && b2->Lock2D(&scan0, &pitch) >= 0;
         HRESULT hr;
         if (locked2d) {   /* a buffer of another frame size (an allocator for another type) */
             int lines[4];
@@ -1751,7 +1763,8 @@ public:
             if (!create_clock || (hr = create_clock(&clock_)) < 0) return hr < 0 ? hr : E_FAIL;
             HRESULT qhr;
             { tt::AppCall app; qhr = sink_->QueryInterface(IID_IMFPresentationTimeSource, (void **)&ts); }
-            if ((qhr < 0 || !ts) && create_source) create_source(&ts);
+            if (qhr < 0) ts = nullptr;
+            if (!ts && create_source && create_source(&ts) < 0) ts = nullptr;
             if (ts) { clock_->SetTimeSource(ts); tt::com_release_safe(ts); }
             { tt::AppCall app; hr = sink_->SetPresentationClock(clock_); }
             if (hr < 0) return hr;

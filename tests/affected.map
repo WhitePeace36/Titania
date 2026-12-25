@@ -13938,3 +13938,14 @@ src/util/com_box.h                   ^test_sib_com_nx_1440\b
 src/util/guest_probe.h               ^test_sib_com_nx_1440\b
 src/util/com_slots.h                 ^test_sib_com_nx_1440\b
 tests/test_sib_com_nx_1440.c         ^test_sib_com_nx_1440\b
+# test_sib_post107_1440: Post-Push-107 Sibling Pack (SIB-EAC-1/2/3, SIB-PRES-5, SIB-COM-13-MARSHAL, SIB-COM-7/11, SIB-OOM-DWFS-1, SIB-NONLAA-HEAP-1)
+src/process.cpp                      ^test_sib_post107_1440\b
+src/kernel32_vm.cpp                  ^test_sib_post107_1440\b
+src/process_env.cpp                  ^test_sib_post107_1440\b
+src/user32_msg.cpp                   ^test_sib_post107_1440\b
+src/marshal.cpp                      ^test_sib_post107_1440\b
+src/mfreader.cpp                     ^test_sib_post107_1440\b
+src/mfwriter.cpp                     ^test_sib_post107_1440\b
+src/dwrite_fontset.cpp               ^test_sib_post107_1440\b
+src/kernel32_heap.cpp                ^test_sib_post107_1440\b
+tests/test_sib_post107_1440.c        ^test_sib_post107_1440\b

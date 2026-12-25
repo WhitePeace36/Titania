@@ -924,7 +924,9 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         if (index >= entries.size() || !valid_prop_id(id)) return E_INVALIDARG;
         const auto &v = entries[index]->props[(size_t)id];
         if (v.empty()) return S_OK;
-        *values = dwrite_make_localized_strings(v);
+        IDWriteLocalizedStrings *ls = dwrite_make_localized_strings(v);
+        if (!ls) return E_OUTOFMEMORY;
+        *values = ls;
         *exists = TRUE;
         return S_OK;
     }
@@ -1670,7 +1672,8 @@ FontSet *system_fontset = NULL;
 void build_system_fontset(void)
 {
     auto descs = dwrite_system_font_descs();
-    auto *fs = new FontSet();
+    auto *fs = new (std::nothrow) FontSet();
+    if (!fs) return;
     fs->is_system = true;
     fs->entries.reserve(descs.size());
     for (const DWriteFontDesc &d : descs) fs->entries.push_back(entry_from_desc(d));
@@ -1753,6 +1756,7 @@ HRESULT dwrite_create_system_font_set_instance(IDWriteFontSet2 **out, tt::IUnkno
     if (!out) return E_INVALIDARG;
     *out = NULL;
     pthread_once(&tt_dwrite_fontset::system_fontset_once, tt_dwrite_fontset::build_system_fontset);
+    if (!tt_dwrite_fontset::system_fontset) return E_OUTOFMEMORY;
     auto *fs = new (std::nothrow) tt_dwrite_fontset::FontSet();
     if (!fs) return E_OUTOFMEMORY;
     fs->is_system = true;
@@ -1773,7 +1777,9 @@ bool dwrite_font_set_try_addref(IDWriteFontSet2 *fs)
 HRESULT dwrite_get_system_font_set(IDWriteFontSet **out)
 {
     if (!out) return E_INVALIDARG;
+    *out = NULL;
     pthread_once(&tt_dwrite_fontset::system_fontset_once, tt_dwrite_fontset::build_system_fontset);
+    if (!tt_dwrite_fontset::system_fontset) return E_OUTOFMEMORY;
     *out = tt_dwrite_fontset::system_fontset;
     (*out)->AddRef();
     return S_OK;
@@ -1782,7 +1788,9 @@ HRESULT dwrite_get_system_font_set(IDWriteFontSet **out)
 HRESULT dwrite_get_system_font_set1(IDWriteFontSet1 **out)
 {
     if (!out) return E_INVALIDARG;
+    *out = NULL;
     pthread_once(&tt_dwrite_fontset::system_fontset_once, tt_dwrite_fontset::build_system_fontset);
+    if (!tt_dwrite_fontset::system_fontset) return E_OUTOFMEMORY;
     *out = tt_dwrite_fontset::system_fontset;
     (*out)->AddRef();
     return S_OK;
@@ -1791,7 +1799,9 @@ HRESULT dwrite_get_system_font_set1(IDWriteFontSet1 **out)
 HRESULT dwrite_get_system_font_set2(IDWriteFontSet2 **out)
 {
     if (!out) return E_INVALIDARG;
+    *out = NULL;
     pthread_once(&tt_dwrite_fontset::system_fontset_once, tt_dwrite_fontset::build_system_fontset);
+    if (!tt_dwrite_fontset::system_fontset) return E_OUTOFMEMORY;
     *out = tt_dwrite_fontset::system_fontset;
     (*out)->AddRef();
     return S_OK;

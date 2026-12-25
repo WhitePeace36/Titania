@@ -8931,11 +8931,13 @@ static bool imports_graphics(int fd)
     }
     return false;
 }
-void tt_address_space_init(const char *exe, char **argv)
+static bool vm_init_laa, vm_want_gpu_preload;
+void tt_address_space_prepare(const char *exe, char **argv)
 {
     leave_legacy_layout(argv);
     const char *force = getenv("PROTON_FORCE_LARGE_ADDRESS_AWARE");
     bool laa = force && *force && strcmp(force, "0");
+    bool want_preload = false;
     int fd = open(exe, O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
         uint8_t h[0x40]; uint32_t pe = 0; uint8_t fh[24];
@@ -8950,17 +8952,21 @@ void tt_address_space_init(const char *exe, char **argv)
             }
         }
         /* a GUI program: most engines load their renderer through a DLL of their own or by name, which the
-         * program's import table does not show */
+         * program's import table does not show; skip GPU preload under EOS EAC (pre-TEB dlopen/prctl invariant) */
         uint16_t subsystem = 0;
         bool gui = pe && tt_pread_all(fd, &subsystem, 2, (uint64_t)pe + 24 + 68) && subsystem == 2;   /* IMAGE_SUBSYSTEM_WINDOWS_GUI */
         const char *pre = getenv("TITANIA_PRELOAD_GPU");
-        if (!laa && (pre ? !strcmp(pre, "1") : gui || imports_graphics(fd))) {
-            extern void tt_set_driver_exe_name_path(const char *path);   /* opengl.cpp */
-            tt_set_driver_exe_name_path(exe);
-            preload_host_libraries();
-        }
+        want_preload = !laa && !getenv("EAC_LAUNCHERDIR") && (pre ? !strcmp(pre, "1") : gui || imports_graphics(fd));
         close(fd);
     }
+    vm_init_laa = laa;
+    vm_want_gpu_preload = want_preload;
+    user_limit = laa ? 0xFFFEFFFFu : 0x7FFEFFFFu;
+}
+void tt_address_space_init(const char *exe, char **argv)
+{
+    (void)exe; (void)argv;
+    if (vm_want_gpu_preload) preload_host_libraries();
     for (auto &s : core_slots_32) {
         if (vm_exe_hi && s.base < vm_exe_hi && s.base + s.span > vm_exe_lo) continue;
         if (mmap((void *)s.base, s.span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0) == (void *)s.base) {
@@ -8977,7 +8983,7 @@ void tt_address_space_init(const char *exe, char **argv)
         if (room >= 0x10000) grow_initial_stack(room);
     }
     hide_initial_host_stack();
-    if (laa) { user_limit = 0xFFFEFFFFu; return; }
+    if (vm_init_laa) return;
     /* mappings now start right below 0x7FFF0000: keep the 64 KiB of KUSER_SHARED_DATA (0x7FFE0000: one page of
      * data, the rest reserved, as on Windows) for tt_kuser_init. Bug while writing this: the first malloc arena
      * landed there, the page was not mapped, and programs reading the tick count from it spun forever. */
