@@ -12,6 +12,8 @@
 #include "com.h"
 #include "security_internal.h"
 #include "util/guest_probe.h"
+#include "util/code_ptr.h"
+#include "util/call_refs.h"
 #include "util/sid.h"
 #include "util/k32_alloc.h"
 #include "util/oleaut_decl.h"
@@ -82,18 +84,29 @@ static std::u16string ads_sid_to_u16(const BYTE *sid)
     return tt_sid_format_u16(sid, sz);
 }
 
+static void *ads_probe_com_slot(void *o, size_t slot)
+{
+    if (!o || !tt_mem_readable(o, sizeof(void *))) return nullptr;
+    void *vt = nullptr;
+    memcpy(&vt, o, sizeof(vt));
+    if (!vt || !tt_mem_readable(vt, (slot + 1) * sizeof(void *))) return nullptr;
+    void *fn = nullptr;
+    memcpy(&fn, (const uint8_t *)vt + slot * sizeof(void *), sizeof(fn));
+    return tt_code_callable(fn) ? fn : nullptr;
+}
+
 static bool probe_com_vtable(void *p)
 {
-    return tt_probe_com_iface(p, 3, true);
+    return ads_probe_com_slot(p, 0) && ads_probe_com_slot(p, 1) && ads_probe_com_slot(p, 2);
 }
 
 struct AclRef {
     IDispatch_ads *p = nullptr;
     explicit AclRef(IDispatch_ads *x) : p(x) {}
     ~AclRef() {
-        if (p) {
+        if (void *fn = ads_probe_com_slot(p, 2)) {
             tt::AppCall app;
-            p->Release();
+            ((ULONG (WINAPI *)(void *))fn)(p);
         }
     }
 };
@@ -468,9 +481,20 @@ TT_GUID(IID_IADsOpenDSObject, 0xddf2891e, 0x0f9c, 0x11d0, 0x8a, 0xd4, 0x00, 0xc0
 /* the interfaces' slots this file calls (IUnknown 0-2, IDispatch 3-6) */
 typedef HRESULT (WINAPI *qi_t)(void *, const GUID *, void **);
 typedef ULONG (WINAPI *rel_t)(void *);
-void **vtbl(void *o) { return *(void ***)o; }
-HRESULT com_qi(void *o, const GUID &iid, void **out) { tt::AppCall app; return ((qi_t)vtbl(o)[0])(o, &iid, out); }
-ULONG com_release(void *o) { tt::AppCall app; return ((rel_t)vtbl(o)[2])(o); }
+HRESULT com_qi(void *o, const GUID &iid, void **out)
+{
+    void *fn = tt_activeds::ads_probe_com_slot(o, 0);
+    if (!fn) return E_INVALIDARG;
+    tt::AppCall app;
+    return ((qi_t)fn)(o, &iid, out);
+}
+ULONG com_release(void *o)
+{
+    void *fn = tt_activeds::ads_probe_com_slot(o, 2);
+    if (!fn) return 0;
+    tt::AppCall app;
+    return ((rel_t)fn)(o);
+}
 
 /* the last ADSI error of this thread (ADsSetLastError / ADsGetLastError): allocated on demand and freed at thread exit */
 struct LastError { DWORD err; WCHAR text[256], provider[64]; };
@@ -529,20 +553,25 @@ static WINAPI void *tt_ReallocADsMem(void *old, DWORD cb_old, DWORD cb_new)
 static WINAPI WCHAR *tt_AllocADsStr(const WCHAR *s)
 {
     if (!s) return nullptr;
-    size_t n = (tt_wcslen(s) + 1) * sizeof(WCHAR);
+    std::u16string snap;
+    if (!tt_read_guest_wstr(s, snap, 0x10000000u)) return nullptr;
+    size_t n = (snap.size() + 1) * sizeof(WCHAR);
+    if (n > UINT32_MAX) return nullptr;
     WCHAR *r = (WCHAR *)tt_AllocADsMem((DWORD)n);
-    if (r) memcpy(r, s, n);
+    if (r) memcpy(r, snap.c_str(), n);
     return r;
 }
 static WINAPI BOOL tt_FreeADsStr(WCHAR *s) { return s ? tt_FreeADsMem(s) : FALSE; }
 /* *pp becomes a copy of s (NULL: none), the old string is freed; FALSE (nothing changed) when the copy fails */
 static WINAPI BOOL tt_ReallocADsStr(WCHAR **pp, const WCHAR *s)
 {
-    if (!pp) return FALSE;
+    if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return FALSE;
+    WCHAR *old = nullptr;
+    memcpy(&old, pp, sizeof(old));
     WCHAR *n = tt_AllocADsStr(s);
     if (s && !n) return FALSE;
-    if (*pp) tt_FreeADsStr(*pp);
-    *pp = n;
+    if (old) tt_FreeADsStr(old);
+    memcpy(pp, &n, sizeof(n));
     return TRUE;
 }
 
@@ -551,18 +580,25 @@ static WINAPI void tt_ADsSetLastError(DWORD err, const WCHAR *text, const WCHAR 
     LastError *le = last_error_get(true);
     if (!le) return;
     le->err = err;
-    copy_trunc(le->text, 256, text);
-    copy_trunc(le->provider, 64, provider);
+    std::u16string t, pr;
+    if (text && tt_read_guest_wstr(text, t, 256)) copy_trunc(le->text, 256, (const WCHAR *)t.c_str());
+    else le->text[0] = 0;
+    if (provider && tt_read_guest_wstr(provider, pr, 64)) copy_trunc(le->provider, 64, (const WCHAR *)pr.c_str());
+    else le->provider[0] = 0;
 }
 static WINAPI HRESULT tt_ADsGetLastError(DWORD *err, WCHAR *text, DWORD text_len, WCHAR *provider, DWORD provider_len)
 {
     if (!err && !text && !provider) return E_POINTER;
     if (!err || (text_len && !text) || (provider_len && !provider)) return E_ADS_BAD_PARAMETER;
+    if (!tt_mem_writable(err, sizeof(*err))) return E_POINTER;
+    if (text && text_len && !tt_probe_write_array(text, text_len, sizeof(WCHAR))) return E_POINTER;
+    if (provider && provider_len && !tt_probe_write_array(provider, provider_len, sizeof(WCHAR))) return E_POINTER;
     static const WCHAR none[1] = { 0 };
     LastError *le = last_error_get(false);
-    *err = le ? le->err : 0;
-    if (text) copy_trunc(text, text_len, le ? le->text : none);
-    if (provider) copy_trunc(provider, provider_len, le ? le->provider : none);
+    DWORD e = le ? le->err : 0;
+    memcpy(err, &e, sizeof(e));
+    if (text && text_len) copy_trunc(text, text_len, le ? le->text : none);
+    if (provider && provider_len) copy_trunc(provider, provider_len, le ? le->provider : none);
     return S_OK;
 }
 
@@ -966,49 +1002,61 @@ static WINAPI HRESULT tt_ADsBuildVarArrayInt(DWORD *vals, DWORD count, VARIANT_ 
 /* IADsContainer::get__NewEnum (slot 8) and its IEnumVARIANT */
 static WINAPI HRESULT tt_ADsBuildEnumerator(void *container, void **out)
 {
-    if (!container || !out) return E_ADS_BAD_PARAMETER;
+    if (!container || !out || !tt_mem_writable(out, sizeof(*out))) return E_ADS_BAD_PARAMETER;
     *out = nullptr;
+    void *fn8 = tt_activeds::ads_probe_com_slot(container, 8);
+    if (!fn8) return E_ADS_BAD_PARAMETER;
     void *unk = nullptr;
     HRESULT hr;
     {
         tt::AppCall app;
-        hr = ((HRESULT (WINAPI *)(void *, void **))vtbl(container)[8])(container, &unk);
+        hr = ((HRESULT (WINAPI *)(void *, void **))fn8)(container, &unk);
     }
     if (hr != S_OK) return hr;
     if (!unk) return E_FAIL;
-    hr = com_qi(unk, IID_IEnumVARIANT, out);
-    com_release(unk);
-    return hr;
+    tt::CallRefs refs;
+    refs.hold(unk, [](void *p) { com_release(p); });
+    return com_qi(unk, IID_IEnumVARIANT, out);
 }
 static WINAPI HRESULT tt_ADsFreeEnumerator(void *e)
 {
-    if (!e) return E_ADS_BAD_PARAMETER;
+    if (!e || !tt_activeds::ads_probe_com_slot(e, 2)) return E_ADS_BAD_PARAMETER;
     com_release(e);
     return S_OK;
 }
 /* IEnumVARIANT::Next (slot 3) */
 static WINAPI HRESULT tt_ADsEnumerateNext(void *e, ULONG n, VARIANT_ *vars, ULONG *fetched)
 {
-    if (!e || (n && !vars)) return E_ADS_BAD_PARAMETER;
+    if (!e || (n && (!vars || !tt_probe_write_array(vars, n, sizeof(VARIANT_)))) ||
+        (fetched && !tt_mem_writable(fetched, sizeof(*fetched))))
+        return E_ADS_BAD_PARAMETER;
+    void *fn3 = tt_activeds::ads_probe_com_slot(e, 3);
+    if (!fn3) return E_ADS_BAD_PARAMETER;
     tt::AppCall app;
-    return ((HRESULT (WINAPI *)(void *, ULONG, VARIANT_ *, ULONG *))vtbl(e)[3])(e, n, vars, fetched);
+    return ((HRESULT (WINAPI *)(void *, ULONG, VARIANT_ *, ULONG *))fn3)(e, n, vars, fetched);
 }
 
 /* the provider of `path` ("LDAP://..." -> HKLM\Software\Microsoft\ADs\Providers\LDAP) opens it */
 static WINAPI HRESULT tt_ADsOpenObject(const WCHAR *path, const WCHAR *user, const WCHAR *password, DWORD flags, const GUID *iid, void **obj)
 {
     if (!path && !iid && !obj) return E_FAIL;
-    if (!path || !iid || !obj) return E_INVALIDARG;
+    if (!path || !iid || !obj || !tt_mem_writable(obj, sizeof(*obj)) || !tt_mem_readable(iid, sizeof(GUID)))
+        return E_INVALIDARG;
     *obj = nullptr;
-    if (!path[0]) return E_FAIL;
-    size_t colon = 0;
-    while (path[colon] && path[colon] != ':') colon++;
-    if (!path[colon]) return (HRESULT)0x800401E4 /* MK_E_SYNTAX */;
+    GUID req_iid;
+    memcpy(&req_iid, iid, sizeof(req_iid));
+    std::u16string wpath, wuser, wpass;
+    if (!tt_read_guest_wstr(path, wpath, 32768)) return E_INVALIDARG;
+    if (user && !tt_read_guest_wstr(user, wuser, 4096)) return E_INVALIDARG;
+    if (password && !tt_read_guest_wstr(password, wpass, 4096)) return E_INVALIDARG;
+    if (wpath.empty()) return E_FAIL;
+    size_t colon = wpath.find(u':');
+    if (colon == std::u16string::npos) return (HRESULT)0x800401E4 /* MK_E_SYNTAX */;
     if (!colon || colon > 64) return E_ADS_BAD_PATHNAME;
     WCHAR key[128];
     copy_trunc(key, 128, (const WCHAR *)u"Software\\Microsoft\\ADs\\Providers\\");
     size_t kl = tt_wcslen(key);
-    for (size_t i = 0; i < colon; i++) key[kl + i] = path[i];
+    for (size_t i = 0; i < colon; i++) key[kl + i] = (WCHAR)wpath[i];
     key[kl + colon] = 0;
     auto open = api<LONG (WINAPI *)(void *, const WCHAR *, DWORD, DWORD, void **)>("advapi32", "RegOpenKeyExW");
     auto query = api<LONG (WINAPI *)(void *, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)>("advapi32", "RegQueryValueExW");
@@ -1022,8 +1070,8 @@ static WINAPI HRESULT tt_ADsOpenObject(const WCHAR *path, const WCHAR *user, con
         if (r || type != 1 /* REG_SZ */) return E_ADS_BAD_PATHNAME;
         progid[sz / sizeof(WCHAR)] = 0;
     } else if (colon == 4 &&
-               (path[0] == 'L' || path[0] == 'l') && (path[1] == 'D' || path[1] == 'd') &&
-               (path[2] == 'A' || path[2] == 'a') && (path[3] == 'P' || path[3] == 'p')) {
+               (wpath[0] == 'L' || wpath[0] == 'l') && (wpath[1] == 'D' || wpath[1] == 'd') &&
+               (wpath[2] == 'A' || wpath[2] == 'a') && (wpath[3] == 'P' || wpath[3] == 'p')) {
         copy_trunc(progid, 128, (const WCHAR *)u"LDAPNamespace");
     } else {
         return E_ADS_BAD_PATHNAME;
@@ -1035,35 +1083,44 @@ static WINAPI HRESULT tt_ADsOpenObject(const WCHAR *path, const WCHAR *user, con
     HRESULT hr = api<HRESULT (WINAPI *)(const GUID *, void *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance")(
         &clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &IID_IADsOpenDSObject, &opener);
     if (hr != S_OK) return hr;
-    BSTR_ bp = tt_SysAllocString(path), bu = user ? tt_SysAllocString(user) : nullptr, bw = password ? tt_SysAllocString(password) : nullptr;
     void *disp = nullptr;
-    /* IADsOpenDSObject::OpenDSObject (slot 7, after IDispatch) */
     {
+        tt::CallRefs open_refs;
+        open_refs.hold(opener, [](void *p) { com_release(p); });
+        void *fn7 = tt_activeds::ads_probe_com_slot(opener, 7);
+        if (!fn7) return E_FAIL;
+        BSTR_ bp = tt_SysAllocStringLen((const WCHAR *)wpath.c_str(), (UINT)wpath.size());
+        if (bp) open_refs.hold(bp, [](void *p) { tt_SysFreeString((BSTR_)p); });
+        BSTR_ bu = user ? tt_SysAllocStringLen((const WCHAR *)wuser.c_str(), (UINT)wuser.size()) : nullptr;
+        if (bu) open_refs.hold(bu, [](void *p) { tt_SysFreeString((BSTR_)p); });
+        BSTR_ bw = password ? tt_SysAllocStringLen((const WCHAR *)wpass.c_str(), (UINT)wpass.size()) : nullptr;
+        if (bw) open_refs.hold(bw, [](void *p) { tt_SysFreeString((BSTR_)p); });
+        /* IADsOpenDSObject::OpenDSObject (slot 7, after IDispatch) */
         tt::AppCall app;
-        hr = ((HRESULT (WINAPI *)(void *, BSTR_, BSTR_, BSTR_, LONG, void **))vtbl(opener)[7])(opener, bp, bu, bw, (LONG)flags, &disp);
+        hr = ((HRESULT (WINAPI *)(void *, BSTR_, BSTR_, BSTR_, LONG, void **))fn7)(opener, bp, bu, bw, (LONG)flags, &disp);
     }
-    tt_SysFreeString(bp); tt_SysFreeString(bu); tt_SysFreeString(bw);
-    com_release(opener);
     if (hr != S_OK) return hr;
     if (!disp) return E_FAIL;
-    hr = com_qi(disp, *iid, obj);
-    com_release(disp);
-    return hr;
+    tt::CallRefs disp_refs;
+    disp_refs.hold(disp, [](void *p) { com_release(p); });
+    return com_qi(disp, req_iid, obj);
 }
 /* the default credentials, with secure authentication first */
 static WINAPI HRESULT tt_ADsGetObject(const WCHAR *path, const GUID *iid, void **obj)
 {
     if (!path && !iid && !obj) return E_FAIL;
-    if (!path || !iid || !obj) return E_INVALIDARG;
-    if (!path[0]) { *obj = nullptr; return E_FAIL; }
-    size_t colon = 0;
-    while (path[colon] && path[colon] != ':') colon++;
-    if (path[colon] == ':' && path[colon + 1] == '\\') {
-        *obj = nullptr;
+    if (!path || !iid || !obj || !tt_mem_writable(obj, sizeof(*obj)) || !tt_mem_readable(iid, sizeof(GUID)))
+        return E_INVALIDARG;
+    *obj = nullptr;
+    std::u16string wpath;
+    if (!tt_read_guest_wstr(path, wpath, 32768)) return E_INVALIDARG;
+    if (wpath.empty()) return E_FAIL;
+    size_t colon = wpath.find(u':');
+    if (colon != std::u16string::npos && colon + 1 < wpath.size() && wpath[colon + 1] == u'\\')
         return E_FAIL;
-    }
-    HRESULT hr = tt_ADsOpenObject(path, nullptr, nullptr, ADS_SECURE_AUTHENTICATION, iid, obj);
-    if (hr != S_OK && hr != E_ADS_BAD_PATHNAME && hr != E_INVALIDARG) hr = tt_ADsOpenObject(path, nullptr, nullptr, 0, iid, obj);
+    HRESULT hr = tt_ADsOpenObject((const WCHAR *)wpath.c_str(), nullptr, nullptr, ADS_SECURE_AUTHENTICATION, iid, obj);
+    if (hr != S_OK && hr != E_ADS_BAD_PATHNAME && hr != E_INVALIDARG)
+        hr = tt_ADsOpenObject((const WCHAR *)wpath.c_str(), nullptr, nullptr, 0, iid, obj);
     return hr;
 }
 

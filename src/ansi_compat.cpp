@@ -12,6 +12,8 @@
 #include "titania.h"
 #include "util/k32_alloc.h"
 #include "util/guest_probe.h"
+#include "util/code_ptr.h"
+#include "util/unwind_undo.h"
 #include "user.h"
 #include "lnk.h"
 #include <dirent.h>
@@ -194,8 +196,11 @@ static WINAPI LONG tt_TabbedTextOutA(HDC dc, int x, int y, LPCSTR s, int n, int 
         size_t l = 0;
         if (!tt_safe_cstrnlen(s, 0x100000u, &l)) return 0;
         slen = (int)l;
+    } else if (slen > 0 && !tt_mem_readable(s, (size_t)slen)) {
+        return 0;
     }
-    tt::A16 w(s, slen);
+    std::string snap(slen > 0 ? s : "", (size_t)slen);
+    tt::A16 w(snap.c_str(), slen);
     return api<LONG (WINAPI *)(HDC, int, int, LPCWSTR, int, int, const INT *, int)>("user32", "TabbedTextOutW")(dc, x, y, w.c_str(), (int)tt_wcslen(w.c_str()), ntabs, tabs, origin);
 }
 static WINAPI DWORD tt_GetTabbedTextExtentA(HDC dc, LPCSTR s, int n, int ntabs, const INT *tabs)
@@ -206,8 +211,11 @@ static WINAPI DWORD tt_GetTabbedTextExtentA(HDC dc, LPCSTR s, int n, int ntabs, 
         size_t l = 0;
         if (!tt_safe_cstrnlen(s, 0x100000u, &l)) return 0;
         slen = (int)l;
+    } else if (slen > 0 && !tt_mem_readable(s, (size_t)slen)) {
+        return 0;
     }
-    tt::A16 w(s, slen);
+    std::string snap(slen > 0 ? s : "", (size_t)slen);
+    tt::A16 w(snap.c_str(), slen);
     return api<DWORD (WINAPI *)(HDC, LPCWSTR, int, int, const INT *)>("user32", "GetTabbedTextExtentW")(dc, w.c_str(), (int)tt_wcslen(w.c_str()), ntabs, tabs);
 }
 
@@ -235,7 +243,11 @@ static BOOL gray_string(HDC dc, HBRUSH br, graystr_cb fn, LPARAM data, int n, in
 {
     (void)br;
     if (!dc || !api<DWORD (WINAPI *)(HANDLE)>("gdi32", "GetObjectType")((HANDLE)dc)) return FALSE;
-    if (fn) return fn(dc, data, n);
+    if (fn) {
+        if (!tt_code_callable((const void *)fn)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        tt::AppCall app;
+        return fn(dc, data, n);
+    }
     if (!data) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     /* a string it cannot read is the program's access violation (sweep112, GrayStringW) */
     auto unreadable = [data] { tt_raise_av(false, (const void *)data); return FALSE; };
@@ -291,6 +303,33 @@ template <class Jam> static BOOL draw_state_masked(HDC dc, HBRUSH br, int x, int
     BOOL ok = FALSE;
     if (mdc) {
         HANDLE om = sel(mdc, mask);
+        struct MaskGuard {
+            HDC mdc;
+            HANDLE om;
+            HANDLE mask;
+            HANDLE (WINAPI *sel)(HDC, HANDLE);
+            BOOL (WINAPI *del_dc)(HDC);
+            BOOL (WINAPI *del)(HANDLE);
+        };
+        auto del_dc = api<BOOL (WINAPI *)(HDC)>("gdi32", "DeleteDC");
+        auto *mg = (MaskGuard *)malloc(sizeof(MaskGuard));
+        if (!mg) {
+            if (om) sel(mdc, om);
+            del_dc(mdc);
+            del(mask);
+            return FALSE;
+        }
+        *mg = { mdc, om, mask, sel, del_dc, del };
+        auto cleanup_mask = [](void *p) {
+            auto *g = (MaskGuard *)p;
+            HDC m = g->mdc; HANDLE oldm = g->om; HANDLE mk = g->mask;
+            auto sfn = g->sel; auto ddc = g->del_dc; auto dob = g->del;
+            free(g);
+            if (oldm) sfn(m, oldm);
+            ddc(m);
+            dob(mk);
+        };
+        tt::UnwindUndo undo(mg, cleanup_mask);
         ok = om && patblt(mdc, 0, 0, cx, cy, 0x00FF0062 /* WHITENESS */) && jam(mdc);
         if (ok && (flags & DSS_UNION)) {
             static const WORD k55aa[8] = { 0x5555, 0xAAAA, 0x5555, 0xAAAA, 0x5555, 0xAAAA, 0x5555, 0xAAAA };
@@ -318,8 +357,9 @@ template <class Jam> static BOOL draw_state_masked(HDC dc, HBRUSH br, int x, int
             if (ok) ok = paint(fill, x, y);
             settc(dc, otc); setbk(dc, obk);
         }
-        if (om) sel(mdc, om);
-        api<BOOL (WINAPI *)(HDC)>("gdi32", "DeleteDC")(mdc);
+        undo.end();
+        cleanup_mask(mg);
+        return ok;
     }
     if (mask) del(mask);
     return ok;
@@ -415,17 +455,34 @@ static BOOL draw_state(HDC dc, HBRUSH br, drawstate_cb fn, LPARAM l, WPARAM wp, 
     if (type == DST_COMPLEX) {
         if (!cx && !cy) return TRUE;
         if (!fn) return FALSE;
+        if (!tt_code_callable((const void *)fn)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
         if (!dc || !api<DWORD (WINAPI *)(HANDLE)>("gdi32", "GetObjectType")((HANDLE)dc)) {
             tt_set_last_error(6 /* ERROR_INVALID_HANDLE */);
             return FALSE;
         }
-        if (!normal) return draw_state_masked(dc, br, x, y, cx, cy, flags, [&](HDC m) { return fn(m, l, wp, cx, cy); });
+        if (!normal) return draw_state_masked(dc, br, x, y, cx, cy, flags, [&](HDC m) { tt::AppCall app; return fn(m, l, wp, cx, cy); });
         auto save = api<int (WINAPI *)(HDC)>("gdi32", "SaveDC"); auto restore = api<BOOL (WINAPI *)(HDC, int)>("gdi32", "RestoreDC");
         auto org = api<BOOL (WINAPI *)(HDC, int, int, POINT *)>("gdi32", "OffsetViewportOrgEx");
+        struct DcGuard { HDC dc; int s; BOOL (WINAPI *restore)(HDC, int); };
+        auto *dg = (DcGuard *)malloc(sizeof(DcGuard));
+        if (!dg) return FALSE;
         int s = save(dc);
+        *dg = { dc, s, restore };
+        auto cleanup_dc = [](void *p) {
+            auto *g = (DcGuard *)p;
+            HDC d = g->dc; int sv = g->s; auto rfn = g->restore;
+            free(g);
+            if (sv) rfn(d, sv);
+        };
+        tt::UnwindUndo undo(dg, cleanup_dc);
         org(dc, x, y, nullptr);   /* the callback draws at 0,0 */
-        BOOL r = fn(dc, l, wp, cx, cy);
-        restore(dc, s);
+        BOOL r;
+        { tt::AppCall app; r = fn(dc, l, wp, cx, cy); }
+        undo.end();
+        cleanup_dc(dg);
         return r;
     }
     return FALSE;
@@ -437,16 +494,19 @@ static WINAPI BOOL tt_DrawStateA(HDC dc, HBRUSH br, drawstate_cb fn, LPARAM l, W
 
 static WINAPI DWORD tt_GetShortPathNameA(LPCSTR s, LPSTR d, DWORD n)
 {
-    if (!s) { tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */); return 0; }
-    tt::A16 w(s);
+    std::string src;
+    if (!s || !tt_read_guest_astr(s, src, 32768)) { tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */); return 0; }
+    tt::A16 w(src.c_str());
     DWORD need = api<DWORD (WINAPI *)(LPCWSTR, LPWSTR, DWORD)>("kernel32", "GetShortPathNameW")(w.c_str(), nullptr, 0);
     if (!need) return 0;
     std::vector<WCHAR> b(need + 1);
     DWORD k = api<DWORD (WINAPI *)(LPCWSTR, LPWSTR, DWORD)>("kernel32", "GetShortPathNameW")(w.c_str(), b.data(), need + 1);
     if (!k) return 0;
     int al = tt_utf16_to_acp(b.data(), (int)k, nullptr, 0);
+    if (al < 0) return 0;
     if (!d || (DWORD)al >= n) return (DWORD)al + 1;
-    to_ansi(b.data(), (int)k, d, (int)n);
+    if (!tt_mem_writable(d, (size_t)al + 1)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
+    to_ansi(b.data(), (int)k, d, al + 1);
     return (DWORD)al;
 }
 
@@ -459,17 +519,26 @@ static WINAPI DWORD_PTR tt_SHGetFileInfoA(LPCSTR path, DWORD attrs, SHFILEINFOA_
 {
     SHFILEINFOW_ w = {};
     if (info && n >= sizeof *info) {
-        w.hIcon = info->hIcon;
-        w.iIcon = info->iIcon;
-        w.dwAttributes = info->dwAttributes;
+        if (!tt_mem_readable(info, sizeof *info) || !tt_mem_writable(info, sizeof *info)) return 0;
+        SHFILEINFOA_ in = {};
+        memcpy(&in, info, sizeof in);
+        w.hIcon = in.hIcon;
+        w.iIcon = in.iIcon;
+        w.dwAttributes = in.dwAttributes;
     }
-    tt::A16 p((flags & SHGFI_PIDL_) || !path ? "" : path);
+    std::string pstr;
+    if (!(flags & SHGFI_PIDL_) && path) {
+        if (!tt_read_guest_astr(path, pstr, 32768)) return 0;
+    }
+    tt::A16 p((flags & SHGFI_PIDL_) || !path ? "" : pstr.c_str());
     LPCWSTR wp = (flags & SHGFI_PIDL_) ? (LPCWSTR)path : path ? p.c_str() : nullptr;
     DWORD_PTR r = api<DWORD_PTR (WINAPI *)(LPCWSTR, DWORD, SHFILEINFOW_ *, UINT, UINT)>("shell32", "SHGetFileInfoW")(wp, attrs, info ? &w : nullptr, info ? sizeof w : 0, flags);
     if (r && info && n >= sizeof *info) {
-        info->hIcon = w.hIcon; info->iIcon = w.iIcon; info->dwAttributes = w.dwAttributes;
-        to_ansi(w.szDisplayName, -1, info->szDisplayName, sizeof info->szDisplayName);
-        to_ansi(w.szTypeName, -1, info->szTypeName, sizeof info->szTypeName);
+        SHFILEINFOA_ out = {};
+        out.hIcon = w.hIcon; out.iIcon = w.iIcon; out.dwAttributes = w.dwAttributes;
+        to_ansi(w.szDisplayName, -1, out.szDisplayName, sizeof out.szDisplayName);
+        to_ansi(w.szTypeName, -1, out.szTypeName, sizeof out.szTypeName);
+        memcpy(info, &out, sizeof out);
     }
     return r;
 }
@@ -625,8 +694,10 @@ static WINAPI LPSTR tt_StrFormatKBSizeA(LONGLONG v, LPSTR buf, UINT cap)
     WCHAR w[64];
     if (!api<WCHAR *(WINAPI *)(LONGLONG, WCHAR *, UINT)>("shlwapi", "StrFormatKBSizeW")(v, w, 64)) return nullptr;
     int need = tt_utf16_to_acp(w, -1, nullptr, 0);
-    if (need > (int)cap) return nullptr;
-    to_ansi(w, -1, buf, (int)cap);
+    if (need <= 0 || (size_t)need > (size_t)cap || !tt_mem_writable(buf, (size_t)need)) return nullptr;
+    int k = tt_utf16_to_acp(w, -1, buf, need);
+    if (k <= 0) return nullptr;
+    buf[k - 1] = 0;
     return buf;
 }
 /* no visual styles: the theme colour is the system colour */

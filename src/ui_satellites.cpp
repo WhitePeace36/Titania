@@ -7,6 +7,8 @@
  */
 #include "titania.h"
 #include "util/code_ptr.h"
+#include "util/guest_copy.h"
+#include "util/unwind_undo.h"
 #include "ui.h"
 #include <map>
 #include <mutex>
@@ -189,7 +191,7 @@ static WINAPI int tt_DCIBeginAccess(void *pdci, int x, int y, int dx, int dy)
         return DCI_ERR_INVALIDRECT_;
     RECT rc = { x, y, rx, ry };
     if (info.BeginAccess) {
-        if (!tt_mem_readable((const void *)info.BeginAccess, 1)) return DCI_FAIL_INVALIDSURFACE_;
+        if (!tt_code_callable((const void *)info.BeginAccess)) return DCI_FAIL_INVALIDSURFACE_;
         tt::AppCall app;
         return info.BeginAccess(pdci, &rc);
     }
@@ -200,7 +202,7 @@ static WINAPI void tt_DCIEndAccess(void *pdci)
 {
     DCISURFACEINFO_ info = {};
     if (!read_dci_surface(pdci, info)) return;
-    if (info.EndAccess && tt_mem_readable((const void *)info.EndAccess, 1)) {
+    if (info.EndAccess && tt_code_callable((const void *)info.EndAccess)) {
         tt::AppCall app;
         info.EndAccess(pdci);
     }
@@ -210,7 +212,7 @@ static WINAPI void tt_DCIDestroy(void *pdci)
 {
     DCISURFACEINFO_ info = {};
     if (!read_dci_surface(pdci, info)) return;
-    if (info.DestroySurface && tt_mem_readable((const void *)info.DestroySurface, 1)) {
+    if (info.DestroySurface && tt_code_callable((const void *)info.DestroySurface)) {
         tt::AppCall app;
         info.DestroySurface(pdci);
     }
@@ -222,7 +224,7 @@ static WINAPI int tt_DCIDraw(void *pdci)
     DCIOFFSCREEN_ off = {};
     if (!read_dci_offscreen(pdci, off)) return DCI_FAIL_INVALIDSURFACE_;
     if (off.Draw) {
-        if (!tt_mem_readable((const void *)off.Draw, 1)) return DCI_FAIL_INVALIDSURFACE_;
+        if (!tt_code_callable((const void *)off.Draw)) return DCI_FAIL_INVALIDSURFACE_;
         tt::AppCall app;
         return off.Draw(pdci);
     }
@@ -241,7 +243,7 @@ static WINAPI int tt_DCISetClipList(void *pdci, void *prd)
     DCIOFFSCREEN_ off = {};
     if (!read_dci_offscreen(pdci, off)) return DCI_FAIL_INVALIDSURFACE_;
     if (off.SetClipList) {
-        if (!tt_mem_readable((const void *)off.SetClipList, 1)) return DCI_FAIL_INVALIDSURFACE_;
+        if (!tt_code_callable((const void *)off.SetClipList)) return DCI_FAIL_INVALIDSURFACE_;
         tt::AppCall app;
         return off.SetClipList(pdci, prd);
     }
@@ -254,7 +256,7 @@ static WINAPI int tt_DCISetDestination(void *pdci, RECT *dst, RECT *src)
     DCIOFFSCREEN_ off = {};
     if (!read_dci_offscreen(pdci, off)) return DCI_FAIL_INVALIDSURFACE_;
     if (off.SetDestination) {
-        if (!tt_mem_readable((const void *)off.SetDestination, 1)) return DCI_FAIL_INVALIDSURFACE_;
+        if (!tt_code_callable((const void *)off.SetDestination)) return DCI_FAIL_INVALIDSURFACE_;
         tt::AppCall app;
         return off.SetDestination(pdci, dst, src);
     }
@@ -267,7 +269,7 @@ static WINAPI int tt_DCISetSrcDestClip(void *pdci, RECT *srcrc, RECT *destrc, vo
     DCIOFFSCREEN_ off = {};
     if (!read_dci_offscreen(pdci, off)) return DCI_FAIL_INVALIDSURFACE_;
     if (off.SetClipList) {
-        if (!tt_mem_readable((const void *)off.SetClipList, 1)) return DCI_FAIL_INVALIDSURFACE_;
+        if (!tt_code_callable((const void *)off.SetClipList)) return DCI_FAIL_INVALIDSURFACE_;
         int r;
         {
             tt::AppCall app;
@@ -276,7 +278,7 @@ static WINAPI int tt_DCISetSrcDestClip(void *pdci, RECT *srcrc, RECT *destrc, vo
         if (r < 0) return r;
     }
     if (off.SetDestination) {
-        if (!tt_mem_readable((const void *)off.SetDestination, 1)) return DCI_FAIL_INVALIDSURFACE_;
+        if (!tt_code_callable((const void *)off.SetDestination)) return DCI_FAIL_INVALIDSURFACE_;
         tt::AppCall app;
         return off.SetDestination(pdci, destrc, srcrc);
     }
@@ -503,19 +505,28 @@ WINAPI INT_PTR cpsui_page_dlgproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         CpsuiPageTrailer tr = {};
         memcpy(&tr, (const BYTE *)lp + total_sz - sizeof(tr), sizeof(tr));
         if (tr.orig_sz != total_sz - extra) return FALSE;
+        if (!tt_code_callable(tr.orig_dlgproc)) return FALSE;
         if (SetPropW_) SetPropW_(hwnd, CPSUI_ORIG_DLGPROC_PROP, (HANDLE)tr.orig_dlgproc);
-        if (!tr.orig_dlgproc) return FALSE;
-        std::vector<BYTE> view(tr.orig_sz + sizeof(PSPINFO_));
-        memcpy(view.data(), (const void *)lp, view.size());
-        auto *psp = (PROPSHEETPAGE_cpsui *)view.data();
+        size_t view_sz = (size_t)tr.orig_sz + sizeof(PSPINFO_);
+        BYTE *view = (BYTE *)malloc(view_sz);
+        if (!view) return FALSE;
+        memcpy(view, (const void *)lp, view_sz);
+        auto *psp = (PROPSHEETPAGE_cpsui *)view;
         psp->dwSize = tr.orig_sz;
         psp->pfnDlgProc = tr.orig_dlgproc;
-        tt::AppCall app;
-        return ((cpsui_dlgproc_t)tr.orig_dlgproc)(hwnd, msg, wp, (LPARAM)view.data());
+        tt::UnwindUndo undo(view, free);
+        INT_PTR ret;
+        {
+            tt::AppCall app;
+            ret = ((cpsui_dlgproc_t)tr.orig_dlgproc)(hwnd, msg, wp, (LPARAM)view);
+        }
+        undo.end();
+        free(view);
+        return ret;
     }
     void *orig = GetPropW_ ? (void *)GetPropW_(hwnd, CPSUI_ORIG_DLGPROC_PROP) : nullptr;
     if (msg == 0x0082 /* WM_NCDESTROY */ && RemovePropW_) RemovePropW_(hwnd, CPSUI_ORIG_DLGPROC_PROP);
-    if (!orig) return FALSE;
+    if (!tt_code_callable(orig)) return FALSE;
     tt::AppCall app;
     return ((cpsui_dlgproc_t)orig)(hwnd, msg, wp, lp);
 }
@@ -617,26 +628,44 @@ WINAPI LONG_PTR cpsui_com_proc(HANDLE hComPropSheet, UINT func, LPARAM lp1, LPAR
     }
     case CPSFUNC_ADD_PFNPROPSHEETUIW_:
     case CPSFUNC_ADD_PFNPROPSHEETUIA_: {
-        if (!lp1 || ctx->init_depth >= CPSUI_MAX_INIT_DEPTH_) return 0;
-        size_t pages_before = ctx->hpages.size();
-        size_t ids_before = ctx->page_ids.size();
-        size_t children_before = ctx->children.size();
-        auto child = std::make_unique<cpsui_node>();
+        if (!lp1 || !tt_code_callable((const void *)lp1) || ctx->init_depth >= CPSUI_MAX_INIT_DEPTH_) return 0;
+        struct AddGuard {
+            cpsui_ctx *ctx;
+            cpsui_node *child;
+            size_t pages_before, ids_before, children_before;
+            bool depth_inc;
+        };
+        auto *ag = new (std::nothrow) AddGuard{ ctx, nullptr, ctx->hpages.size(), ctx->page_ids.size(), ctx->children.size(), false };
+        if (!ag) return 0;
+        auto *child = new (std::nothrow) cpsui_node();
+        if (!child) { delete ag; return 0; }
+        ag->child = child;
         child->ctx = ctx;
         child->cb = (pfn_propsheetui_t)lp1;
         child->info.cbSize = sizeof(PROPSHEETUI_INFO_);
         child->info.Version = PROPSHEETUI_INFO_VERSION_;
         child->info.Flags = (func == CPSFUNC_ADD_PFNPROPSHEETUIW_) ? PSUIINFO_UNICODE_ : 0;
         child->info.Reason = PROPSHEETUI_REASON_INIT_;
-        child->info.hComPropSheet = (HANDLE)child.get();
+        child->info.hComPropSheet = (HANDLE)child;
         child->info.pfnComPropSheet = (void *)cpsui_com_proc;
         child->info.lParamInit = lp2;
+        tt::UnwindUndo undo(ag, [](void *p) {
+            auto *g = static_cast<AddGuard *>(p);
+            if (g->depth_inc && g->ctx->init_depth > 0) g->ctx->init_depth--;
+            while (g->ctx->children.size() > g->children_before) g->ctx->children.pop_back();
+            cpsui_destroy_pages_from(g->ctx, g->pages_before);
+            if (g->ctx->page_ids.size() > g->ids_before) g->ctx->page_ids.resize(g->ids_before);
+            delete g->child;
+            delete g;
+        });
         ctx->init_depth++;
+        ag->depth_inc = true;
         LONG r;
         { tt::AppCall app; r = child->cb(&child->info, lp2); }
         ctx->init_depth--;
+        ag->depth_inc = false;
         if (r <= 0) {
-            while (ctx->children.size() > children_before) {
+            while (ctx->children.size() > ag->children_before) {
                 auto sub = std::move(ctx->children.back());
                 ctx->children.pop_back();
                 if (sub && sub->cb) {
@@ -647,13 +676,18 @@ WINAPI LONG_PTR cpsui_com_proc(HANDLE hComPropSheet, UINT func, LPARAM lp1, LPAR
             }
             child->info.Reason = PROPSHEETUI_REASON_DESTROY_;
             { tt::AppCall app; child->cb(&child->info, FALSE); }
-            cpsui_destroy_pages_from(ctx, pages_before);
-            if (ctx->page_ids.size() > ids_before) ctx->page_ids.resize(ids_before);
+            cpsui_destroy_pages_from(ctx, ag->pages_before);
+            if (ctx->page_ids.size() > ag->ids_before) ctx->page_ids.resize(ag->ids_before);
+            undo.end();
+            delete child;
+            delete ag;
             return 0;
         }
-        cpsui_node *raw = child.get();
-        ctx->children.push_back(std::move(child));
-        return (LONG_PTR)raw;
+        ag->child = nullptr;
+        undo.end();
+        delete ag;
+        ctx->children.emplace_back(child);
+        return (LONG_PTR)child;
     }
     case CPSFUNC_ADD_PCOMPROPSHEETUIW_:
     case CPSFUNC_ADD_PCOMPROPSHEETUIA_:
@@ -704,17 +738,42 @@ LONG common_propsheet_ui_impl(HWND hwnd, void *cb_ptr, LPARAM lparam, DWORD *pRe
         tt_set_last_error(ERROR_SUCCESS);
         return ERR_CPSUI_GETLASTERROR_;
     }
+    if (!tt_code_callable(cb_ptr)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return ERR_CPSUI_GETLASTERROR_;
+    }
     NTSTATUS st = 0;
     if (pResult && !tt_probe_write_range(pResult, sizeof(DWORD), &st)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return ERR_CPSUI_GETLASTERROR_;
     }
 
-    cpsui_ctx ctx;
-    cpsui_node root;
+    struct CpsuiRunState {
+        cpsui_ctx ctx;
+        cpsui_node root;
+        bool sheet_invoked = false;
+    };
+    auto *rs = new (std::nothrow) CpsuiRunState();
+    if (!rs) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return ERR_CPSUI_GETLASTERROR_;
+    }
+    cpsui_ctx &ctx = rs->ctx;
+    cpsui_node &root = rs->root;
     root.ctx = &ctx;
     root.cb = (pfn_propsheetui_t)cb_ptr;
     ctx.root = &root;
+
+    tt::UnwindUndo undo(rs, [](void *p) {
+        auto *s = static_cast<CpsuiRunState *>(p);
+        if (!s->sheet_invoked) cpsui_destroy_pages_from(&s->ctx, 0);
+        delete s;
+    });
+    auto finish = [&](LONG ret) -> LONG {
+        undo.end();
+        delete rs;
+        return ret;
+    };
 
     auto destroy_all = [&](BOOL ok_flag) {
         while (!ctx.children.empty()) {
@@ -739,7 +798,7 @@ LONG common_propsheet_ui_impl(HWND hwnd, void *cb_ptr, LPARAM lparam, DWORD *pRe
     { tt::AppCall app; r = root.cb(&root.info, lparam); }
     if (r <= 0) {
         cpsui_write_result(pResult, 0);
-        return r < 0 ? r : CPSUI_CANCEL_;
+        return finish(r < 0 ? r : CPSUI_CANCEL_);
     }
 
     root.info.Version = PROPSHEETUI_INFO_VERSION_;
@@ -752,7 +811,7 @@ LONG common_propsheet_ui_impl(HWND hwnd, void *cb_ptr, LPARAM lparam, DWORD *pRe
         destroy_all(FALSE);
         cpsui_destroy_pages_from(&ctx, 0);
         cpsui_write_result(pResult, 0);
-        return r < 0 ? r : CPSUI_CANCEL_;
+        return finish(r < 0 ? r : CPSUI_CANCEL_);
     }
 
     PROPSHEETUI_INFO_HEADER_ hdr = {};
@@ -764,13 +823,13 @@ LONG common_propsheet_ui_impl(HWND hwnd, void *cb_ptr, LPARAM lparam, DWORD *pRe
         destroy_all(FALSE);
         cpsui_destroy_pages_from(&ctx, 0);
         cpsui_write_result(pResult, 0);
-        return r < 0 ? r : CPSUI_CANCEL_;
+        return finish(r < 0 ? r : CPSUI_CANCEL_);
     }
 
     if (ctx.hpages.empty()) {
         destroy_all(FALSE);
         cpsui_write_result(pResult, 0);
-        return ERR_CPSUI_NO_PROPSHEETPAGE_;
+        return finish(ERR_CPSUI_NO_PROPSHEETPAGE_);
     }
 
     PROPSHEETHEADER_cpsui psh = {};
@@ -783,21 +842,19 @@ LONG common_propsheet_ui_impl(HWND hwnd, void *cb_ptr, LPARAM lparam, DWORD *pRe
     psh.ppsp = ctx.hpages.data();
 
     INT_PTR ps_ret = -1;
-    bool sheet_invoked = false;
     if (wide) {
         UI("comctl32", PropertySheetW, INT_PTR (WINAPI *)(const void *));
-        if (PropertySheetW_) { sheet_invoked = true; ps_ret = PropertySheetW_(&psh); }
+        if (PropertySheetW_) { rs->sheet_invoked = true; ps_ret = PropertySheetW_(&psh); }
     } else {
         UI("comctl32", PropertySheetA, INT_PTR (WINAPI *)(const void *));
-        if (PropertySheetA_) { sheet_invoked = true; ps_ret = PropertySheetA_(&psh); }
+        if (PropertySheetA_) { rs->sheet_invoked = true; ps_ret = PropertySheetA_(&psh); }
     }
-    if (!sheet_invoked) cpsui_destroy_pages_from(&ctx, 0);
+    if (!rs->sheet_invoked) cpsui_destroy_pages_from(&ctx, 0);
 
     destroy_all(ps_ret >= 0 ? TRUE : FALSE);
     DWORD final_res = ctx.result_set ? ctx.result : (DWORD)root.info.Result;
     cpsui_write_result(pResult, final_res);
-    if (ps_ret < 0) return ERR_CPSUI_GETLASTERROR_;
-    return (LONG)ps_ret;
+    return finish(ps_ret < 0 ? ERR_CPSUI_GETLASTERROR_ : (LONG)ps_ret);
 }
 
 const WCHAR CPSUI_PROP_NAME[] = { 'C','P','S','U','I','_','U','s','e','r','D','a','t','a', 0 };
@@ -872,6 +929,7 @@ struct MagWindowState {
 };
 
 const WCHAR MAG_CLASS[] = { 'M','a','g','n','i','f','i','e','r', 0 };
+pthread_mutex_t mag_reg_mu = PTHREAD_MUTEX_INITIALIZER; /* ordered outside user32 and mag_mu */
 pthread_mutex_t mag_mu = PTHREAD_MUTEX_INITIALIZER;
 int mag_refcount = 0;
 std::map<HWND, MagWindowState> mag_windows;
@@ -919,8 +977,11 @@ TT_IMAGE_PROCS("magnification", wndproc_mag, (void *)mag_wndproc)
 
 static WINAPI BOOL tt_MagInitialize(void)
 {
-    tt::ScopedLock g(mag_mu);
-    if (mag_refcount > 0) { mag_refcount++; return TRUE; }
+    tt::ScopedLock rg(mag_reg_mu);
+    {
+        tt::ScopedLock g(mag_mu);
+        if (mag_refcount > 0) { mag_refcount++; return TRUE; }
+    }
     UI("user32", RegisterClassExW, WORD (WINAPI *)(const WNDCLASSEXW_mag *));
     if (!RegisterClassExW_) return FALSE;
     WNDCLASSEXW_mag wc = {};
@@ -930,18 +991,26 @@ static WINAPI BOOL tt_MagInitialize(void)
     wc.lpszClassName = MAG_CLASS;
     WORD atom = RegisterClassExW_(&wc);
     if (!atom && tt_get_last_error() != ERROR_CLASS_ALREADY_EXISTS) return FALSE;
-    mag_refcount = 1;
+    tt::ScopedLock g(mag_mu);
+    mag_refcount++;
     return TRUE;
 }
 
 static WINAPI BOOL tt_MagUninitialize(void)
 {
-    tt::ScopedLock g(mag_mu);
-    if (mag_refcount <= 0) return FALSE;
-    mag_refcount--;
-    if (mag_refcount == 0) {
-        mag_windows.clear();
-        __atomic_store_n(&mag_windows_live, 0u, __ATOMIC_RELEASE);
+    tt::ScopedLock rg(mag_reg_mu);
+    bool need_unreg = false;
+    {
+        tt::ScopedLock g(mag_mu);
+        if (mag_refcount <= 0) return FALSE;
+        mag_refcount--;
+        if (mag_refcount == 0) {
+            mag_windows.clear();
+            __atomic_store_n(&mag_windows_live, 0u, __ATOMIC_RELEASE);
+            need_unreg = true;
+        }
+    }
+    if (need_unreg) {
         UI("user32", UnregisterClassW, BOOL (WINAPI *)(const WCHAR *, HINSTANCE));
         if (UnregisterClassW_) UnregisterClassW_(MAG_CLASS, nullptr);
     }
@@ -965,9 +1034,16 @@ static WINAPI BOOL tt_MagGetWindowSource(HWND hwnd, RECT *pRect)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    tt::ScopedLock g(mag_mu);
-    auto it = mag_windows.find(hwnd);
-    *pRect = (it != mag_windows.end()) ? it->second.source : RECT{ 0, 0, 0, 0 };
+    RECT out = { 0, 0, 0, 0 };
+    {
+        tt::ScopedLock g(mag_mu);
+        auto it = mag_windows.find(hwnd);
+        if (it != mag_windows.end()) out = it->second.source;
+    }
+    if (!tt_poke_copy(pRect, &out, sizeof(out))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -979,8 +1055,13 @@ static WINAPI BOOL tt_MagSetWindowTransform(HWND hwnd, MAGTRANSFORM_ *pTransform
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    MAGTRANSFORM_ xf = {};
+    if (!tt_peek_copy(&xf, pTransform, sizeof(xf))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     tt::ScopedLock g(mag_mu);
-    mag_windows[hwnd].xform = *pTransform;
+    mag_windows[hwnd].xform = xf;
     __atomic_store_n(&mag_windows_live, 1u, __ATOMIC_RELEASE);
     return TRUE;
 }
@@ -993,9 +1074,16 @@ static WINAPI BOOL tt_MagGetWindowTransform(HWND hwnd, MAGTRANSFORM_ *pTransform
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    tt::ScopedLock g(mag_mu);
-    auto it = mag_windows.find(hwnd);
-    *pTransform = (it != mag_windows.end()) ? it->second.xform : mag_identity_xform();
+    MAGTRANSFORM_ out = mag_identity_xform();
+    {
+        tt::ScopedLock g(mag_mu);
+        auto it = mag_windows.find(hwnd);
+        if (it != mag_windows.end()) out = it->second.xform;
+    }
+    if (!tt_poke_copy(pTransform, &out, sizeof(out))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -1007,15 +1095,23 @@ static WINAPI BOOL tt_MagSetWindowFilterList(HWND hwnd, DWORD dwFilterMode, int 
         return FALSE;
     }
     NTSTATUS st = 0;
-    if (count > 0 && (!pHWND || !tt_probe_read_range(pHWND, (size_t)count * sizeof(HWND), &st))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
+    std::vector<HWND> list;
+    if (count > 0) {
+        size_t bytes = (size_t)count * sizeof(HWND);
+        if (!pHWND || !tt_probe_read_range(pHWND, bytes, &st)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        list.resize((size_t)count);
+        if (!tt_peek_copy(list.data(), pHWND, bytes)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
     }
     tt::ScopedLock g(mag_mu);
     auto &ws = mag_windows[hwnd];
     ws.filter_mode = dwFilterMode;
-    if (count > 0) ws.filter_hwnds.assign(pHWND, pHWND + count);
-    else ws.filter_hwnds.clear();
+    ws.filter_hwnds = std::move(list);
     __atomic_store_n(&mag_windows_live, 1u, __ATOMIC_RELEASE);
     return TRUE;
 }
@@ -1059,11 +1155,11 @@ static WINAPI BOOL tt_MagSetColorEffect(HWND hwnd, MAGCOLOREFFECT_ *pEffect)
     NTSTATUS st = 0;
     MAGCOLOREFFECT_ eff = mag_identity_color();
     if (pEffect) {
-        if (!tt_probe_read_range(pEffect, sizeof(MAGCOLOREFFECT_), &st)) {
+        if (!tt_probe_read_range(pEffect, sizeof(MAGCOLOREFFECT_), &st) ||
+            !tt_peek_copy(&eff, pEffect, sizeof(eff))) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        eff = *pEffect;
     }
     tt::ScopedLock g(mag_mu);
     mag_windows[hwnd].color = eff;
@@ -1079,9 +1175,16 @@ static WINAPI BOOL tt_MagGetColorEffect(HWND hwnd, MAGCOLOREFFECT_ *pEffect)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    tt::ScopedLock g(mag_mu);
-    auto it = mag_windows.find(hwnd);
-    *pEffect = (it != mag_windows.end()) ? it->second.color : mag_identity_color();
+    MAGCOLOREFFECT_ out = mag_identity_color();
+    {
+        tt::ScopedLock g(mag_mu);
+        auto it = mag_windows.find(hwnd);
+        if (it != mag_windows.end()) out = it->second.color;
+    }
+    if (!tt_poke_copy(pEffect, &out, sizeof(out))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -1125,10 +1228,20 @@ static WINAPI BOOL tt_MagGetFullscreenTransform(float *pMagLevel, int *pxOffset,
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    tt::ScopedLock g(mag_mu);
-    *pMagLevel = mag_fs_level;
-    *pxOffset = mag_fs_xoff;
-    *pyOffset = mag_fs_yoff;
+    float lvl;
+    int xo, yo;
+    {
+        tt::ScopedLock g(mag_mu);
+        lvl = mag_fs_level;
+        xo = mag_fs_xoff;
+        yo = mag_fs_yoff;
+    }
+    if (!tt_poke_copy(pMagLevel, &lvl, sizeof(lvl)) ||
+        !tt_poke_copy(pxOffset, &xo, sizeof(xo)) ||
+        !tt_poke_copy(pyOffset, &yo, sizeof(yo))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -1137,11 +1250,11 @@ static WINAPI BOOL tt_MagSetFullscreenColorEffect(MAGCOLOREFFECT_ *pEffect)
     NTSTATUS st = 0;
     MAGCOLOREFFECT_ eff = mag_identity_color();
     if (pEffect) {
-        if (!tt_probe_read_range(pEffect, sizeof(MAGCOLOREFFECT_), &st)) {
+        if (!tt_probe_read_range(pEffect, sizeof(MAGCOLOREFFECT_), &st) ||
+            !tt_peek_copy(&eff, pEffect, sizeof(eff))) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        eff = *pEffect;
     }
     tt::ScopedLock g(mag_mu);
     mag_fs_color = eff;
@@ -1155,8 +1268,15 @@ static WINAPI BOOL tt_MagGetFullscreenColorEffect(MAGCOLOREFFECT_ *pEffect)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    tt::ScopedLock g(mag_mu);
-    *pEffect = mag_fs_color;
+    MAGCOLOREFFECT_ out;
+    {
+        tt::ScopedLock g(mag_mu);
+        out = mag_fs_color;
+    }
+    if (!tt_poke_copy(pEffect, &out, sizeof(out))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -1167,12 +1287,12 @@ static WINAPI BOOL tt_MagSetInputTransform(BOOL fEnabled, const RECT *pRectSourc
     if (fEnabled) {
         if (!pRectSource || !pRectDest ||
             !tt_probe_read_range(pRectSource, sizeof(RECT), &st) ||
-            !tt_probe_read_range(pRectDest, sizeof(RECT), &st)) {
+            !tt_probe_read_range(pRectDest, sizeof(RECT), &st) ||
+            !tt_peek_copy(&src, pRectSource, sizeof(src)) ||
+            !tt_peek_copy(&dst, pRectDest, sizeof(dst))) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        src = *pRectSource;
-        dst = *pRectDest;
     }
     tt::ScopedLock g(mag_mu);
     mag_input_enabled = fEnabled ? TRUE : FALSE;
@@ -1191,10 +1311,20 @@ static WINAPI BOOL tt_MagGetInputTransform(BOOL *pfEnabled, RECT *pRectSource, R
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    tt::ScopedLock g(mag_mu);
-    *pfEnabled = mag_input_enabled;
-    *pRectSource = mag_input_src;
-    *pRectDest = mag_input_dst;
+    BOOL en;
+    RECT src, dst;
+    {
+        tt::ScopedLock g(mag_mu);
+        en = mag_input_enabled;
+        src = mag_input_src;
+        dst = mag_input_dst;
+    }
+    if (!tt_poke_copy(pfEnabled, &en, sizeof(en)) ||
+        !tt_poke_copy(pRectSource, &src, sizeof(src)) ||
+        !tt_poke_copy(pRectDest, &dst, sizeof(dst))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -1258,37 +1388,45 @@ static WINAPI BOOL tt_SetupColorMatchingW(void *pcms_p)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    COLORMATCHSETUPW_ *cms = (COLORMATCHSETUPW_ *)pcms_p;
-    if (cms->dwSize != sizeof(COLORMATCHSETUPW_) || cms->dwVersion != COLOR_MATCH_VERSION_) {
+    COLORMATCHSETUPW_ cms = {};
+    memcpy(&cms, pcms_p, sizeof(cms));
+    if (cms.dwSize != sizeof(COLORMATCHSETUPW_) || cms.dwVersion != COLOR_MATCH_VERSION_) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    void *apply_cb = ((cms->dwFlags & CMS_USEAPPLYCALLBACK_) && cms->lpfnApplyCallback)
-                     ? cms->lpfnApplyCallback : nullptr;
-    LPARAM apply_lparam = cms->lParamApplyCallback;
-    if (apply_cb && !(tt_code_is_titania(apply_cb) || tt_code_executable(apply_cb))) {
+    void *apply_cb = ((cms.dwFlags & CMS_USEAPPLYCALLBACK_) && cms.lpfnApplyCallback)
+                     ? cms.lpfnApplyCallback : nullptr;
+    LPARAM apply_lparam = cms.lParamApplyCallback;
+    if (apply_cb && !tt_code_callable(apply_cb)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     static const char16_t srgb[] = u"sRGB Color Space Profile.icm";
     constexpr size_t srgb_len = sizeof(srgb) / sizeof(srgb[0]);
-    auto fill_profile = [&](WCHAR *buf, DWORD cch) -> bool {
+    auto probe_profile = [&](WCHAR *buf, DWORD cch) -> bool {
         if (!buf || !cch) return true;
         size_t bytes = 0;
-        if (!tt::checked_mul((size_t)cch, sizeof(WCHAR), &bytes) || !tt_probe_write_range(buf, bytes, &st)) return false;
-        if (buf[0] == 0 && cch >= srgb_len) memcpy(buf, srgb, sizeof(srgb));
-        return true;
+        return tt::checked_mul((size_t)cch, sizeof(WCHAR), &bytes) && tt_probe_write_range(buf, bytes, &st);
     };
-    if (!fill_profile(cms->pMonitorProfile, cms->ccMonitorProfile) ||
-        !fill_profile(cms->pPrinterProfile, cms->ccPrinterProfile) ||
-        !fill_profile(cms->pTargetProfile, cms->ccTargetProfile)) {
+    if (!probe_profile(cms.pMonitorProfile, cms.ccMonitorProfile) ||
+        !probe_profile(cms.pPrinterProfile, cms.ccPrinterProfile) ||
+        !probe_profile(cms.pTargetProfile, cms.ccTargetProfile)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    auto fill_profile = [&](WCHAR *buf, DWORD cch) {
+        if (!buf || !cch || cch < srgb_len) return;
+        WCHAR first = 0;
+        memcpy(&first, buf, sizeof(first));
+        if (first == 0) memcpy(buf, srgb, sizeof(srgb));
+    };
+    fill_profile(cms.pMonitorProfile, cms.ccMonitorProfile);
+    fill_profile(cms.pPrinterProfile, cms.ccPrinterProfile);
+    fill_profile(cms.pTargetProfile, cms.ccTargetProfile);
     if (apply_cb) {
         typedef BOOL (WINAPI *apply_cb_t)(COLORMATCHSETUPW_ *, LPARAM);
         tt::AppCall ac;
-        ((apply_cb_t)apply_cb)(cms, apply_lparam);
+        ((apply_cb_t)apply_cb)((COLORMATCHSETUPW_ *)pcms_p, apply_lparam);
     }
     return TRUE;
 }

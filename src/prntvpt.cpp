@@ -7,8 +7,12 @@
 #include "print.h"
 #include "com.h"
 #include "util/oleaut_decl.h"
+#include "util/code_ptr.h"
+#include "util/guest_probe.h"
+#include "util/unwind_undo.h"
 #include "ui.h"
 #include <mutex>
+#include <new>
 #include <set>
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,14 +45,19 @@ constexpr HRESULT HR_E_PRINTTICKET_FORMAT = (HRESULT)0x80040003;
 constexpr HRESULT HR_E_DELTA_PRINTTICKET_FORMAT = (HRESULT)0x80040005;
 constexpr HRESULT HR_E_INVALID_PRINTER = (HRESULT)0x80070709; /* HRESULT_FROM_WIN32(ERROR_INVALID_PRINTER_NAME) */
 
-bool probe_istream_writable(IStream_pt *s)
+bool probe_istream_slot(IStream_pt *s, size_t slot)
 {
     if (!s || !tt_mem_readable(s, sizeof(void *))) return false;
     void *vtbl = nullptr;
     memcpy(&vtbl, s, sizeof(vtbl));
-    /* IUnknown (0..2) + Read (3) + Write (4) = 5 vtable slots */
-    return vtbl && tt_mem_readable(vtbl, 5 * sizeof(void *));
+    if (!vtbl || !tt_mem_readable(vtbl, (slot + 1) * sizeof(void *))) return false;
+    void *fn = nullptr;
+    memcpy(&fn, (const uint8_t *)vtbl + slot * sizeof(void *), sizeof(fn));
+    return tt_code_callable(fn);
 }
+
+bool probe_istream_readable(IStream_pt *s) { return probe_istream_slot(s, 3); }
+bool probe_istream_writable(IStream_pt *s) { return probe_istream_slot(s, 4); }
 
 enum : DWORD {
     DM_ORIENTATION_ = 0x1, DM_PAPERSIZE_ = 0x2, DM_PAPERLENGTH_ = 0x4, DM_PAPERWIDTH_ = 0x8,
@@ -106,9 +115,12 @@ void normalize_xml_bytes(const uint8_t *raw, size_t n, std::string &out)
 
 bool read_stream_all(IStream_pt *stm, std::string &out)
 {
-    if (!stm) return false;
-    std::vector<uint8_t> raw;
+    if (!probe_istream_readable(stm)) return false;
+    auto *raw = new (std::nothrow) std::vector<uint8_t>();
+    if (!raw) return false;
+    tt::UnwindUndo undo(raw, [](void *p) { delete static_cast<std::vector<uint8_t> *>(p); });
     uint8_t buf[4096];
+    bool ok = true;
     for (;;) {
         ULONG got = 0;
         HRESULT hr;
@@ -116,19 +128,21 @@ bool read_stream_all(IStream_pt *stm, std::string &out)
             tt::AppCall app;
             hr = stm->Read(buf, sizeof buf, &got);
         }
-        if (hr < 0) return false;
+        if (hr < 0) { ok = false; break; }
         if (got == 0) break;
-        if (got > sizeof buf || got > MAX_PT_BYTES - raw.size()) return false;
-        raw.insert(raw.end(), buf, buf + got);
+        if (got > sizeof buf || got > MAX_PT_BYTES - raw->size()) { ok = false; break; }
+        raw->insert(raw->end(), buf, buf + got);
         if (hr == S_FALSE) break;
     }
-    normalize_xml_bytes(raw.data(), raw.size(), out);
-    return true;
+    if (ok) normalize_xml_bytes(raw->data(), raw->size(), out);
+    undo.end();
+    delete raw;
+    return ok;
 }
 
 bool write_stream_all(IStream_pt *stm, const std::string &data)
 {
-    if (!stm) return false;
+    if (!probe_istream_writable(stm)) return false;
     size_t off = 0;
     while (off < data.size()) {
         size_t rem = data.size() - off;
@@ -509,10 +523,11 @@ bool apply_print_ticket_xml(const std::string &xml, tt_devmodew &dm, DWORD scope
 
 static WINAPI HRESULT tt_PTQuerySchemaVersionSupport(const WCHAR *printer, DWORD *max_version)
 {
-    if (!printer || !tt_mem_readable(printer, sizeof(WCHAR)) ||
+    std::u16string wprinter;
+    if (!printer || !tt_read_guest_wstr(printer, wprinter, 4096) ||
         !max_version || !tt_mem_writable(max_version, sizeof(DWORD))) return E_INVALIDARG;
     tt_printer_desc d;
-    if (!*printer || !tt_printer_find(printer, &d)) {
+    if (wprinter.empty() || !tt_printer_find((const WCHAR *)wprinter.c_str(), &d)) {
         tt_set_last_error(1801u /* ERROR_INVALID_PRINTER_NAME */);
         return HR_E_INVALID_PRINTER;
     }
@@ -522,7 +537,8 @@ static WINAPI HRESULT tt_PTQuerySchemaVersionSupport(const WCHAR *printer, DWORD
 
 static HRESULT pt_open_provider_impl(const WCHAR *printer, DWORD max_version, DWORD pref_version, void **provider, DWORD *used_version, bool probe_used, bool exact_version)
 {
-    if (!printer || !tt_mem_readable(printer, sizeof(WCHAR)) ||
+    std::u16string wprinter;
+    if (!printer || !tt_read_guest_wstr(printer, wprinter, 4096) ||
         !provider || !tt_mem_writable(provider, sizeof(void *)) ||
         !used_version || (probe_used && !tt_mem_writable(used_version, sizeof(DWORD)))) return E_INVALIDARG;
     *provider = nullptr;
@@ -532,7 +548,7 @@ static HRESULT pt_open_provider_impl(const WCHAR *printer, DWORD max_version, DW
         return E_INVALIDARG;
     }
     tt_printer_desc d;
-    if (!*printer || !tt_printer_find(printer, &d)) {
+    if (wprinter.empty() || !tt_printer_find((const WCHAR *)wprinter.c_str(), &d)) {
         tt_set_last_error(ERROR_SUCCESS);
         return HR_E_INVALID_PRINTER;
     }
@@ -540,7 +556,8 @@ static HRESULT pt_open_provider_impl(const WCHAR *printer, DWORD max_version, DW
         tt_set_last_error(ERROR_SUCCESS);
         return (HRESULT)0x80040001u; /* E_VERSION_NOT_SUPPORTED */
     }
-    pt_provider *p = new pt_provider();
+    pt_provider *p = new (std::nothrow) pt_provider();
+    if (!p) return E_OUTOFMEMORY;
     p->printer_name = d.name;
     p->version = 1;
 #if !TT_64
@@ -606,7 +623,7 @@ static WINAPI HRESULT tt_PTConvertPrintTicketToDevMode(void *provider, IStream_p
     tt_wstr pname;
     if (!get_provider(provider, &pname)) return HR_E_HANDLE;
     NTSTATUS st = 0;
-    if (!ticket || !cb_dm || !pp_dm || base_type > 1 || scope > 2 ||
+    if (!probe_istream_readable(ticket) || !cb_dm || !pp_dm || base_type > 1 || scope > 2 ||
         !tt_probe_write_range(cb_dm, sizeof(ULONG), &st) ||
         !tt_probe_write_range(pp_dm, sizeof(tt_devmodew *), &st)) return E_INVALIDARG;
     *cb_dm = 0; *pp_dm = nullptr;
@@ -631,7 +648,8 @@ static WINAPI HRESULT tt_PTGetPrintCapabilities(void *provider, IStream_pt *tick
     set_bstr_err(err, nullptr);
     tt_wstr pname;
     if (!get_provider(provider, &pname)) return HR_E_HANDLE;
-    if (!caps) return E_INVALIDARG;
+    if (!probe_istream_writable(caps)) return E_INVALIDARG;
+    if (ticket && !probe_istream_readable(ticket)) return E_INVALIDARG;
     tt_printer_desc p;
     tt_devmodew dm = {};
     if (!tt_printer_find(pname.c_str(), &p) || !tt_printer_devmode(pname.c_str(), nullptr, true, &dm)) return E_FAIL;
@@ -652,7 +670,8 @@ static WINAPI HRESULT tt_PTMergeAndValidatePrintTicket(void *provider, IStream_p
     set_bstr_err(err, nullptr);
     tt_wstr pname;
     if (!get_provider(provider, &pname)) return HR_E_HANDLE;
-    if (!base_ticket || !result_ticket || scope > 2) return E_INVALIDARG;
+    if (!probe_istream_readable(base_ticket) || !probe_istream_writable(result_ticket) ||
+        (delta_ticket && !probe_istream_readable(delta_ticket)) || scope > 2) return E_INVALIDARG;
     tt_devmodew dm = {};
     if (!tt_printer_devmode(pname.c_str(), nullptr, true, &dm)) return E_FAIL;
     std::string bxml;

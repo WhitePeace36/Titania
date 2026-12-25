@@ -16,6 +16,8 @@
 #include "util/ascii.h"
 #include "util/crc32.h"
 #include "util/guest_probe.h"
+#include "util/code_ptr.h"
+#include "util/unwind_undo.h"
 #include "util/str_conv.h"
 #include "com.h"
 #include "com_server.h"
@@ -365,6 +367,7 @@ struct DdThkSurface {
     HANDLE dd = nullptr;
     DWORD width = 640, height = 480, pitch = 640 * 4;
     DWORD surface_handle = 0;
+    DWORD vram_bytes = 0;
     bool locked = false;
     bool is_d3d_buf = false;
     DWORD ck_flags = 0, ck_low = 0, ck_high = 0;
@@ -417,17 +420,35 @@ static WINAPI HANDLE tt_OsThunkDdCreateDirectDrawObject(HDC hdc)
 static WINAPI BOOL tt_OsThunkDdDeleteDirectDrawObject(HANDLE hDirectDrawLocal)
 {
     if (!hDirectDrawLocal) return FALSE;
+    std::vector<std::pair<HDC, HBITMAP_>> gdi_cleanup;
     pthread_mutex_lock(&g_ddthk_mu);
     size_t erased = g_dd_objs.erase(hDirectDrawLocal);
     for (auto it = g_dd_surfs.begin(); it != g_dd_surfs.end(); ) {
-        if (it->second->dd == hDirectDrawLocal) it = g_dd_surfs.erase(it);
-        else ++it;
+        if (it->second->dd == hDirectDrawLocal) {
+            if (it->second->active_dc || it->second->active_bmp)
+                gdi_cleanup.push_back({ it->second->active_dc, it->second->active_bmp });
+            it = g_dd_surfs.erase(it);
+        } else {
+            ++it;
+        }
     }
     for (auto it = g_dd_ctxs.begin(); it != g_dd_ctxs.end(); ) {
         if (it->second->dd == hDirectDrawLocal) it = g_dd_ctxs.erase(it);
         else ++it;
     }
+    for (auto it = g_dd_mocomps.begin(); it != g_dd_mocomps.end(); ) {
+        if (it->second->dd == hDirectDrawLocal) it = g_dd_mocomps.erase(it);
+        else ++it;
+    }
     pthread_mutex_unlock(&g_ddthk_mu);
+    if (!gdi_cleanup.empty()) {
+        auto del_dc = (BOOL (WINAPI *)(HDC))tt_builtin_lookup("gdi32", "DeleteDC");
+        auto del_obj = (BOOL (WINAPI *)(HGDIOBJ_))tt_builtin_lookup("gdi32", "DeleteObject");
+        for (const auto &g : gdi_cleanup) {
+            if (g.first && del_dc) del_dc(g.first);
+            if (g.second && del_obj) del_obj(g.second);
+        }
+    }
     return erased ? TRUE : FALSE;
 }
 
@@ -509,6 +530,11 @@ static WINAPI BOOL tt_OsThunkDdDeleteSurfaceObject(HANDLE hSurface)
     }
     dc_to_del = it->second->active_dc;
     bmp_to_del = it->second->active_bmp;
+    auto oit = g_dd_objs.find(it->second->dd);
+    if (oit != g_dd_objs.end()) {
+        DWORD sub = it->second->vram_bytes;
+        oit->second->vram_used = (oit->second->vram_used > sub) ? (oit->second->vram_used - sub) : 0u;
+    }
     g_dd_surfs.erase(it);
     pthread_mutex_unlock(&g_ddthk_mu);
     if (dc_to_del) {
@@ -552,7 +578,10 @@ static WINAPI DWORD tt_OsThunkDdCreateSurface(HANDLE hDirectDraw, HANDLE *hSurfa
     size_t bytes = (size_t)w * (size_t)h * 4;
     if (bytes > 64u * 1024u * 1024u) bytes = 64u * 1024u * 1024u;
     surf->pixels.assign(bytes, 0);
-    oit->second->vram_used += (DWORD)bytes;
+    DWORD add = (DWORD)bytes;
+    surf->vram_bytes = add;
+    oit->second->vram_used = (add > UINT32_MAX - oit->second->vram_used)
+        ? UINT32_MAX : (oit->second->vram_used + add);
     HANDLE sh = alloc_dd_handle();
     g_dd_surfs[sh] = std::move(surf);
     pthread_mutex_unlock(&g_ddthk_mu);
@@ -1609,7 +1638,8 @@ static bool apply_pa30_bytes(const uint8_t *src, size_t slen,
     }
     PA30_HDR_ hdr{};
     memcpy(&hdr, delta, sizeof(hdr));
-    if (hdr.version != 1u || hdr.target_size > 256u * 1024u * 1024u) {
+    if (hdr.version != 1u || hdr.target_size > 256u * 1024u * 1024u ||
+        (hdr.op_count == 0u && hdr.target_size > 0u)) {
         tt_set_last_error(ERR_INVALID_DATA_);
         return false;
     }
@@ -1620,7 +1650,7 @@ static bool apply_pa30_bytes(const uint8_t *src, size_t slen,
         return false;
     }
     size_t target_sz = (size_t)hdr.target_size;
-    out.reserve(target_sz);
+    out.reserve(std::min<size_t>(target_sz, 64u * 1024u));
     size_t pos = 0;
     for (uint32_t i = 0; i < hdr.op_count; i++) {
         if (pos >= pay_len) { tt_set_last_error(ERR_INVALID_DATA_); out.clear(); return false; }
@@ -1918,15 +1948,17 @@ static WINAPI BOOL tt_GetDeltaInfoB(DELTA_INPUT_ Delta, DELTA_HEADER_INFO_ *lpHe
         tt_set_last_error(ERR_INVALID_DATA_);
         return FALSE;
     }
-    memset(lpHeaderInfo, 0, sizeof(*lpHeaderInfo));
-    lpHeaderInfo->FileTypeSet = hdr.file_type_set;
-    lpHeaderInfo->FileType = hdr.file_type;
-    lpHeaderInfo->Flags = hdr.flags;
-    lpHeaderInfo->TargetSize = (SIZE_T)hdr.target_size;
-    lpHeaderInfo->TargetFileTime = hdr.target_time;
-    lpHeaderInfo->TargetHashAlgId = hdr.hash_alg_id;
-    lpHeaderInfo->TargetHash.HashSize = std::min<DWORD>(hdr.hash_size, DELTA_MAX_HASH_SZ_);
-    memcpy(lpHeaderInfo->TargetHash.HashValue, hdr.target_hash, lpHeaderInfo->TargetHash.HashSize);
+    DELTA_HEADER_INFO_ out{};
+    out.FileTypeSet = hdr.file_type_set;
+    out.FileType = hdr.file_type;
+    out.Flags = hdr.flags;
+    out.TargetSize = (SIZE_T)hdr.target_size;
+    out.TargetFileTime = hdr.target_time;
+    out.TargetHashAlgId = hdr.hash_alg_id;
+    DWORD hsz = std::min<DWORD>(hdr.hash_size, DELTA_MAX_HASH_SZ_);
+    out.TargetHash.HashSize = hsz;
+    if (hsz) memcpy(out.TargetHash.HashValue, hdr.target_hash, hsz);
+    memcpy(lpHeaderInfo, &out, sizeof(out));
     return TRUE;
 }
 
@@ -2863,15 +2895,15 @@ static WINAPI HRESULT tt_IUnknownObj32(void *pUnk, DWORD dwMethod, void *pArgs)
         p3_raise_av(0, pUnk);
         return E_POINTER_;
     }
-    void **vt = *(void ***)pUnk;
+    void *vt = nullptr;
+    memcpy(&vt, pUnk, sizeof(vt));
     if (!vt || !tt_mem_readable(vt, 3 * sizeof(void *))) return E_POINTER_;
-    if (dwMethod == 1 && vt[1] && tt_mem_readable(vt[1], 1)) {
+    if (dwMethod == 1 || dwMethod == 2) {
+        void *fn = nullptr;
+        memcpy(&fn, (const uint8_t *)vt + dwMethod * sizeof(void *), sizeof(fn));
+        if (!tt_code_callable(fn)) return E_POINTER_;
         tt::AppCall app;
-        return (HRESULT)((ULONG (WINAPI *)(void *))vt[1])(pUnk);
-    }
-    if (dwMethod == 2 && vt[2] && tt_mem_readable(vt[2], 1)) {
-        tt::AppCall app;
-        return (HRESULT)((ULONG (WINAPI *)(void *))vt[2])(pUnk);
+        return (HRESULT)((ULONG (WINAPI *)(void *))fn)(pUnk);
     }
     return S_OK_;
 }
@@ -2883,11 +2915,14 @@ static WINAPI HRESULT tt_CSm16ReleaseHandler_Release32(void *pUnk, DWORD dwReser
         p3_raise_av(0, pUnk);
         return E_POINTER_;
     }
-    void **vt = *(void ***)pUnk;
-    if (!vt || !tt_mem_readable(vt, 3 * sizeof(void *)) || !vt[2] || !tt_mem_readable(vt[2], 1))
-        return E_POINTER_;
+    void *vt = nullptr;
+    memcpy(&vt, pUnk, sizeof(vt));
+    if (!vt || !tt_mem_readable(vt, 3 * sizeof(void *))) return E_POINTER_;
+    void *fn = nullptr;
+    memcpy(&fn, (const uint8_t *)vt + 2 * sizeof(void *), sizeof(fn));
+    if (!tt_code_callable(fn)) return E_POINTER_;
     tt::AppCall app;
-    ((ULONG (WINAPI *)(void *))vt[2])(pUnk);
+    ((ULONG (WINAPI *)(void *))fn)(pUnk);
     return S_OK_;
 }
 
@@ -3104,7 +3139,7 @@ public:
 class EnumCifComponentsObj final : public IEnumCifComponents_ {
     std::atomic<ULONG> ref_{1};
     std::vector<std::shared_ptr<CifCompData>> items_;
-    size_t idx_ = 0;
+    std::atomic<size_t> idx_{0};
 public:
     explicit EnumCifComponentsObj(std::vector<std::shared_ptr<CifCompData>> items) : items_(std::move(items)) {}
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
@@ -3127,11 +3162,17 @@ public:
     }
     HRESULT WINAPI Next(ICifComponent_ **pp) override {
         if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER_;
-        if (idx_ >= items_.size()) { *pp = nullptr; return E_FAIL_; }
-        *pp = new (std::nothrow) CifComponentObj(items_[idx_++]);
+        *pp = nullptr;
+        size_t cur = idx_.load(std::memory_order_acquire);
+        for (;;) {
+            if (cur >= items_.size()) return E_FAIL_;
+            if (idx_.compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel, std::memory_order_acquire))
+                break;
+        }
+        *pp = new (std::nothrow) CifComponentObj(items_[cur]);
         return *pp ? S_OK_ : E_OUTOFMEMORY_;
     }
-    HRESULT WINAPI Reset() override { idx_ = 0; return S_OK_; }
+    HRESULT WINAPI Reset() override { idx_.store(0, std::memory_order_release); return S_OK_; }
 };
 
 class CifFileObj final : public ICifRWFile_ {
@@ -3278,12 +3319,14 @@ public:
         return *p ? S_OK_ : E_OUTOFMEMORY_;
     }
     HRESULT WINAPI CreateGroup(const char *, void **p) override {
-        if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr;
-        return S_OK_;
+        if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER_;
+        *p = nullptr;
+        return E_NOTIMPL_;
     }
     HRESULT WINAPI CreateMode(const char *, void **p) override {
-        if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr;
-        return S_OK_;
+        if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER_;
+        *p = nullptr;
+        return E_NOTIMPL_;
     }
     HRESULT WINAPI DeleteComponent(const char *id) override {
         std::string s;
@@ -3317,10 +3360,15 @@ struct InstallCbRef {
     explicit InstallCbRef(void *p) : cb(p) {}
     ~InstallCbRef() {
         if (cb && tt_mem_readable(cb, sizeof(void *))) {
-            void **vt = *(void ***)cb;
-            if (vt && tt_mem_readable(vt, 3 * sizeof(void *)) && vt[2] && tt_mem_readable(vt[2], 1)) {
-                tt::AppCall app;
-                ((ULONG (WINAPI *)(void *))vt[2])(cb);
+            void *vt = nullptr;
+            memcpy(&vt, cb, sizeof(vt));
+            if (vt && tt_mem_readable(vt, 3 * sizeof(void *))) {
+                void *fn = nullptr;
+                memcpy(&fn, (const uint8_t *)vt + 2 * sizeof(void *), sizeof(fn));
+                if (tt_code_callable(fn)) {
+                    tt::AppCall app;
+                    ((ULONG (WINAPI *)(void *))fn)(cb);
+                }
             }
         }
     }
@@ -3375,30 +3423,50 @@ public:
     }
     HRESULT WINAPI DownloadComponents(DWORD) override { return S_OK_; }
     HRESULT WINAPI InstallComponents(DWORD) override {
-        std::shared_ptr<InstallCbRef> holder;
+        struct InstallGuard {
+            InstallEngineObj *self;
+            std::shared_ptr<InstallCbRef> holder;
+        };
+        auto finish_install = [](void *p) {
+            auto *g = static_cast<InstallGuard *>(p);
+            InstallEngineObj *self = g->self;
+            std::shared_ptr<InstallCbRef> holder = std::move(g->holder);
+            delete g;
+            pthread_mutex_lock(&self->mu_);
+            self->status_ = 1 /* ENGINESTATUS_READY */;
+            pthread_mutex_unlock(&self->mu_);
+            holder.reset();
+            self->Release();
+        };
+        auto *ig = new (std::nothrow) InstallGuard{ this, nullptr };
+        if (!ig) return E_OUTOFMEMORY_;
+        AddRef();
         pthread_mutex_lock(&mu_);
         status_ = 2 /* ENGINESTATUS_INSTALLING */;
-        holder = cb_ref_;
+        ig->holder = cb_ref_;
         pthread_mutex_unlock(&mu_);
-        void *cb = holder ? holder->cb : nullptr;
+        tt::UnwindUndo undo(ig, finish_install);
+        void *cb = ig->holder ? ig->holder->cb : nullptr;
         if (cb && tt_mem_readable(cb, sizeof(void *))) {
-            void **vt = *(void ***)cb;
+            void *vt = nullptr;
+            memcpy(&vt, cb, sizeof(vt));
             if (vt && tt_mem_readable(vt, 9 * sizeof(void *))) {
                 /* slot 3: OnEngineStatusChange, slot 4: OnStartInstall, slot 8: OnStopInstall */
-                if (vt[4] && tt_mem_readable(vt[4], 1)) {
+                void *fn4 = nullptr, *fn8 = nullptr;
+                memcpy(&fn4, (const uint8_t *)vt + 4 * sizeof(void *), sizeof(fn4));
+                memcpy(&fn8, (const uint8_t *)vt + 8 * sizeof(void *), sizeof(fn8));
+                if (tt_code_callable(fn4)) {
                     tt::AppCall app;
-                    ((HRESULT (WINAPI *)(void *, DWORD, DWORD))vt[4])(cb, 0, 0);
+                    ((HRESULT (WINAPI *)(void *, DWORD, DWORD))fn4)(cb, 0, 0);
                 }
-                if (vt[8] && tt_mem_readable(vt[8], 1)) {
+                if (tt_code_callable(fn8)) {
                     tt::AppCall app;
-                    ((HRESULT (WINAPI *)(void *, HRESULT, const char *, DWORD))vt[8])(cb, S_OK_, nullptr, 0);
+                    ((HRESULT (WINAPI *)(void *, HRESULT, const char *, DWORD))fn8)(cb, S_OK_, nullptr, 0);
                 }
             }
         }
-        holder.reset();
-        pthread_mutex_lock(&mu_);
-        status_ = 1 /* ENGINESTATUS_READY */;
-        pthread_mutex_unlock(&mu_);
+        undo.end();
+        finish_install(ig);
         return S_OK_;
     }
     HRESULT WINAPI EnumInstallIDs(UINT idx, char **id) override {
@@ -3427,12 +3495,20 @@ public:
     }
     HRESULT WINAPI RegisterInstallEngineCallback(void *cb) override {
         if (!cb || !tt_mem_readable(cb, sizeof(void *))) return E_INVALIDARG_;
-        void **vt = *(void ***)cb;
-        if (vt && tt_mem_readable(vt, 3 * sizeof(void *)) && vt[1] && tt_mem_readable(vt[1], 1)) {
+        void *vt = nullptr;
+        memcpy(&vt, cb, sizeof(vt));
+        if (!vt || !tt_mem_readable(vt, 3 * sizeof(void *))) return E_INVALIDARG_;
+        void *fn_ar = nullptr, *fn_rel = nullptr;
+        memcpy(&fn_ar, (const uint8_t *)vt + sizeof(void *), sizeof(fn_ar));
+        memcpy(&fn_rel, (const uint8_t *)vt + 2 * sizeof(void *), sizeof(fn_rel));
+        if (!tt_code_callable(fn_ar) || !tt_code_callable(fn_rel)) return E_INVALIDARG_;
+        auto *raw = new (std::nothrow) InstallCbRef(cb);
+        if (!raw) return E_OUTOFMEMORY_;
+        {
             tt::AppCall app;
-            ((ULONG (WINAPI *)(void *))vt[1])(cb);
+            ((ULONG (WINAPI *)(void *))fn_ar)(cb);
         }
-        auto nref = std::make_shared<InstallCbRef>(cb);
+        std::shared_ptr<InstallCbRef> nref(raw);
         std::shared_ptr<InstallCbRef> old;
         pthread_mutex_lock(&mu_);
         old = std::move(cb_ref_);
@@ -3838,12 +3914,14 @@ static WINAPI DWORD schedsvc_ctrl_handler(DWORD ctrl, DWORD, void *, void *)
 static WINAPI void tt_schedsvc_ServiceMain(DWORD argc, WCHAR **argv)
 {
     static const char16_t def_name[] = u"Schedule";
+    std::u16string tmp;
     const WCHAR *svc_name = (const WCHAR *)def_name;
     if (argc > 0) {
         if (!argv || !tt_mem_readable(argv, sizeof(WCHAR *))) return;
-        std::u16string tmp;
-        if (!argv[0] || !read_wstr(argv[0], tmp, 256) || tmp.empty()) return;
-        svc_name = argv[0];
+        const WCHAR *a0 = nullptr;
+        memcpy(&a0, argv, sizeof(a0));
+        if (!a0 || !read_wstr(a0, tmp, 256) || tmp.empty()) return;
+        svc_name = (const WCHAR *)tmp.c_str();
     }
     using reg_ctrl_t = void *(WINAPI *)(const WCHAR *, DWORD (WINAPI *)(DWORD, DWORD, void *, void *), void *);
     auto reg_ctrl = (reg_ctrl_t)tt_builtin_lookup("advapi32", "RegisterServiceCtrlHandlerExW");
@@ -3868,12 +3946,14 @@ static WINAPI DWORD wevtsvc_ctrl_handler(DWORD ctrl, DWORD, void *, void *)
 static WINAPI void tt_wevtsvc_ServiceMain(DWORD argc, WCHAR **argv)
 {
     static const char16_t def_name[] = u"EventLog";
+    std::u16string tmp;
     const WCHAR *svc_name = (const WCHAR *)def_name;
     if (argc > 0) {
         if (!argv || !tt_mem_readable(argv, sizeof(WCHAR *))) return;
-        std::u16string tmp;
-        if (!argv[0] || !read_wstr(argv[0], tmp, 256) || tmp.empty()) return;
-        svc_name = argv[0];
+        const WCHAR *a0 = nullptr;
+        memcpy(&a0, argv, sizeof(a0));
+        if (!a0 || !read_wstr(a0, tmp, 256) || tmp.empty()) return;
+        svc_name = (const WCHAR *)tmp.c_str();
     }
     using reg_ctrl_t = void *(WINAPI *)(const WCHAR *, DWORD (WINAPI *)(DWORD, DWORD, void *, void *), void *);
     auto reg_ctrl = (reg_ctrl_t)tt_builtin_lookup("advapi32", "RegisterServiceCtrlHandlerExW");

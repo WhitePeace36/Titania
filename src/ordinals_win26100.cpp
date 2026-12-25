@@ -22,6 +22,9 @@
 #include "shell32_ns.h"
 #include "util/stdcall_takes.h"
 #include "util/k32_alloc.h"
+#include "util/code_ptr.h"
+#include "util/guest_probe.h"
+#include "util/unwind_undo.h"
 #include <limits.h>
 #include <vector>
 
@@ -350,6 +353,8 @@ public:
         if (outer) return CLASS_E_NOAGGREGATION;
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
         if (has_iid_ && !(*piid == iid_) && !(*piid == IID_IUnknown)) return E_NOINTERFACE;
+        if (!tt_code_callable((const void *)create_)) return E_INVALIDARG;
+        tt::AppCall app;
         return create_(nullptr, piid, ppv);
     }
     HRESULT WINAPI LockServer(BOOL lock) override { count(lock ? 1 : -1); return S_OK; }
@@ -366,7 +371,7 @@ static WINAPI HRESULT ord_s32_SHCreateDefClassObject(const GUID *riid, void **pp
 {
     if (!ppv || !tt_mem_writable(ppv, sizeof *ppv)) return E_POINTER;
     *ppv = nullptr;
-    if (!riid || !tt_mem_readable(riid, sizeof(GUID)) || !fn) return E_INVALIDARG;
+    if (!riid || !tt_mem_readable(riid, sizeof(GUID)) || !fn || !tt_code_callable((const void *)fn)) return E_INVALIDARG;
     if (!(*riid == IID_IClassFactory)) return E_NOINTERFACE;
     if ((pcRefDll && !tt_mem_writable(pcRefDll, sizeof *pcRefDll)) || (riidInst && !tt_mem_readable(riidInst, sizeof(GUID))))
         return E_INVALIDARG;
@@ -408,31 +413,32 @@ static bool ppc_find(const WCHAR *cand, DWORD flags, WCHAR out[260])
  * with its NUL (written when buf holds them), -1 when no program is found or buf is too small */
 static WINAPI LONG ord_s32_PathProcessCommand(const WCHAR *src, WCHAR *buf, int cch, DWORD flags)
 {
-    size_t len = 0;
-    if (!src || !tt_safe_cwcsnlen(src, 0x8000, &len)) return -1;
-    while (*src == ' ') src++;
+    std::u16string snap;
+    if (!src || !tt_read_guest_wstr(src, snap, 0x8000)) return -1;
+    const WCHAR *s = (const WCHAR *)snap.c_str();
+    while (*s == ' ') s++;
     WCHAR prog[260], cand[260];
     const WCHAR *args = nullptr;
     bool found = false;
-    if (*src == '"') {
-        const WCHAR *end = src + 1;
+    if (*s == '"') {
+        const WCHAR *end = s + 1;
         while (*end && *end != '"') end++;
-        size_t n = (size_t)(end - src - 1);
+        size_t n = (size_t)(end - s - 1);
         if (n && n < 260) {
-            memcpy(cand, src + 1, n * sizeof(WCHAR));
+            memcpy(cand, s + 1, n * sizeof(WCHAR));
             cand[n] = 0;
             found = ppc_find(cand, flags, prog);
             args = *end ? end + 1 : end;
         }
     } else {
-        for (const WCHAR *p = src;; p++) {
+        for (const WCHAR *p = s;; p++) {
             if (*p && *p != ' ') continue;
-            size_t n = (size_t)(p - src);
-            while (n && src[n - 1] == ' ') n--;
+            size_t n = (size_t)(p - s);
+            while (n && s[n - 1] == ' ') n--;
             if (n >= 260) break;
             if (n) {
                 WCHAR hit[260];
-                memcpy(cand, src, n * sizeof(WCHAR));
+                memcpy(cand, s, n * sizeof(WCHAR));
                 cand[n] = 0;
                 if (ppc_find(cand, flags, hit)) {
                     memcpy(prog, hit, sizeof hit);
@@ -723,10 +729,26 @@ static WINAPI LONG ord_s32_Printers_AddPrinterPropPages(const void *pPrinter, vo
     if (!create_psxa || !add_psxa || !destroy_psxa) return 0;
     HANDLE h = create_psxa((HANDLE)(uintptr_t)0x80000000u /* HKEY_CLASSES_ROOT */, (const WCHAR *)u"Printers", 8);
     if (!h) return 0;
+    struct PsxaGuard {
+        void (WINAPI *destroy)(HANDLE);
+        HANDLE h;
+    };
+    auto *pg = (PsxaGuard *)malloc(sizeof(PsxaGuard));
+    if (!pg) { destroy_psxa(h); return 0; }
+    *pg = { destroy_psxa, h };
+    auto cleanup_psxa = [](void *p) {
+        auto *g = (PsxaGuard *)p;
+        auto fn = g->destroy;
+        HANDLE hh = g->h;
+        free(g);
+        fn(hh);
+    };
+    tt::UnwindUndo undo(pg, cleanup_psxa);
     printer_psh_ctx ctx = { lpsh, {}, 0 };
     memcpy(&ctx.hdr, lpsh, sizeof ctx.hdr);
     add_psxa(h, (void *)printer_add_page_cb, (LPARAM)&ctx);
-    destroy_psxa(h);
+    undo.end();
+    cleanup_psxa(pg);
     return (LONG)ctx.added;
 }
 

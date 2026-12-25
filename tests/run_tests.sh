@@ -6815,6 +6815,7 @@ if have_av; then
     run "test_battlebit_mp4_1440 (BattleBit 671860 MP4 regression: MediaSource PD vs SourceReader audio-before-video stream order, track IDs/names, PD-index selection, av_index routing)" "TEST_BATTLEBIT_MP4_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_battlebit_mp4_1440.exe
 else skip "test_battlebit_mp4_1440" "no FFmpeg for this runtime (titania --ffmpeg)"; fi
 run "test_h13_w11b2_gdip_dw_1440 (Hunt-13 Wave 11B-2: H13V-5 gdiplus_text, H13V-6 gdiplus encode SEH, H13V-12 dwrite fontset/tables/fallback, H13V-15 gdi misc/ext, H13V-21 d2d1_geom, H13V-24 gdiplus ddraw SEH, H13V-27 gdiplus_brush)" "TEST_H13_W11B2_GDIP_DW_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h13_w11b2_gdip_dw_1440.exe
+run "test_h13_w11c4_ze_ui_1440 (Hunt-13 Wave 11C-4: H13Z-23..32, H13Z-49..52, H13Z-56..57, H13Z-68 p3_zero_empty/ui_satellites/mscoree/upnp/activeds/prntvpt/ansi_compat/ordinals)" "TEST_H13_W11C4_ZE_UI_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h13_w11c4_ze_ui_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

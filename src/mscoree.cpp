@@ -87,7 +87,13 @@ static WINAPI LONG shim_unavailable(void) { return (LONG)0x80131700; /* CLR_E_SH
 /* the target of export i (called by the thunks with the export's arguments still in place) */
 extern "C" WINAPI void *tt_mscoree_resolve(unsigned i)
 {
-    if (i >= (unsigned)N_FWD) return (void *)shim_unavailable;
+    if (i >= (unsigned)N_FWD) {
+#ifndef __x86_64__
+        tt_log("mscoree: invalid export index %u; the program cannot go on\n", i);
+        tt_exit_process(0xC0000139 /* STATUS_ENTRYPOINT_NOT_FOUND */);
+#endif
+        return (void *)shim_unavailable;
+    }
     HMODULE m = impl.load(std::memory_order_acquire);
     if (!m) {
         std::string p = std::string(framework_dir()) + "mscoreei.dll";
@@ -96,6 +102,10 @@ extern "C" WINAPI void *tt_mscoree_resolve(unsigned i)
         m = ll ? ll(p.c_str(), NULL, 8 /* LOAD_WITH_ALTERED_SEARCH_PATH: its DLLs from the framework directory */) : NULL;
         if (!m) {
             tt_log("mscoree: %s cannot be loaded: the .NET Framework 4 is not installed in this prefix (titania --install-redist dotnet48)\n", p.c_str());
+#ifndef __x86_64__
+            /* stdcall: a 0-arg stand-in corrupts %esp on i386 */
+            tt_exit_process(0xC0000139 /* STATUS_ENTRYPOINT_NOT_FOUND */);
+#endif
             return (void *)shim_unavailable;
         }
         HMODULE prev = nullptr;

@@ -114,7 +114,7 @@ struct IUPnPDeviceFinder_ : IDispatch_ {
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!tt_probe_write_obj(n)) return E_POINTER; *n = 0; return S_OK; } \
     HRESULT WINAPI GetTypeInfo(UINT, LCID, void **p) override { if (tt_probe_out_ptr(p)) *p = nullptr; return E_NOTIMPL; } \
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT c, LCID, DISPID *ids) override { \
-        if (ids && tt_probe_write(ids, (size_t)c * sizeof(DISPID))) for (UINT i = 0; i < c; i++) ids[i] = -1; \
+        if (ids && tt_probe_write_array(ids, c, sizeof(DISPID))) for (UINT i = 0; i < c; i++) ids[i] = -1; \
         return (HRESULT)0x80020006 /* DISP_E_UNKNOWNNAME */; \
     } \
     HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, void *, VARIANT *, void *, UINT *) override { return (HRESULT)0x80020003 /* DISP_E_MEMBERNOTFOUND */; }
@@ -152,7 +152,7 @@ public:
             if (!tt_probe_write_obj(fetched)) return E_POINTER;
             *fetched = 0;
         }
-        if (celt > 0 && (!rgVar || !tt_probe_write(rgVar, (size_t)celt * sizeof(VARIANT)))) return E_POINTER;
+        if (celt > 0 && (!rgVar || !tt_probe_write_array(rgVar, celt, sizeof(VARIANT)))) return E_POINTER;
         ULONG n = 0;
         while (n < celt && pos_ < items_.size()) {
             tt_VariantInit(&rgVar[n]);

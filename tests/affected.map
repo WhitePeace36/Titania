@@ -13797,3 +13797,13 @@ src/gdi_misc.cpp                     ^test_h13_w11b2_gdip_dw_1440\b
 src/gdi_ext.cpp                      ^test_h13_w11b2_gdip_dw_1440\b
 src/d2d1_geom.cpp                    ^test_h13_w11b2_gdip_dw_1440\b
 tests/test_h13_w11b2_gdip_dw_1440.c  ^test_h13_w11b2_gdip_dw_1440\b
+# test_h13_w11c4_ze_ui_1440: Hunt-13 Wave 11C-4 (H13Z-23..32, H13Z-49..52, H13Z-56..57, H13Z-68)
+src/p3_zero_empty.cpp                ^test_h13_w11c4_ze_ui_1440\b
+src/ui_satellites.cpp                ^test_h13_w11c4_ze_ui_1440\b
+src/mscoree.cpp                      ^test_h13_w11c4_ze_ui_1440\b
+src/upnp.cpp                         ^test_h13_w11c4_ze_ui_1440\b
+src/activeds.cpp                     ^test_h13_w11c4_ze_ui_1440\b
+src/prntvpt.cpp                      ^test_h13_w11c4_ze_ui_1440\b
+src/ansi_compat.cpp                  ^test_h13_w11c4_ze_ui_1440\b
+src/ordinals_win26100.cpp            ^test_h13_w11c4_ze_ui_1440\b
+tests/test_h13_w11c4_ze_ui_1440.c    ^test_h13_w11c4_ze_ui_1440\b
