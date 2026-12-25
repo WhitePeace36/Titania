@@ -1091,6 +1091,7 @@ void RT::begin_draw()
             IWICBitmapLock_ *old = wic_lock;
             wic_lock = nullptr;
             FUnlock u(factory);
+            tt::AppCall ac;
             old->Release();
         }
         if (drawing && wic && target && target->wic_target) {
@@ -1103,10 +1104,17 @@ void RT::begin_draw()
             HRESULT hr;
             {
                 FUnlock u(factory);
+                tt::AppCall ac;
                 hr = wb->Lock(&r, 3 /* WICBitmapLockRead | WICBitmapLockWrite */, &lk);
                 if (SUCCEEDED(hr) && lk) {
-                    hr = lk->GetStride(&stride);
-                    if (SUCCEEDED(hr)) hr = lk->GetDataPointer(&size, &data);
+                    if (!tt_probe_com_iface(lk, 7, true)) {
+                        if (tt_probe_com_iface(lk, 3, true)) lk->Release();
+                        lk = nullptr;
+                        hr = E_INVALIDARG;
+                    } else {
+                        hr = lk->GetStride(&stride);
+                        if (SUCCEEDED(hr)) hr = lk->GetDataPointer(&size, &data);
+                    }
                 }
                 wb->Release();
             }
@@ -1115,10 +1123,12 @@ void RT::begin_draw()
                     IWICBitmapLock_ *old = wic_lock;
                     wic_lock = nullptr;
                     FUnlock u(factory);
+                    tt::AppCall ac;
                     old->Release();
                 }
                 if (!drawing || !target || !target->wic_target || (INT)width() != r.Width || (INT)height() != r.Height) {
                     FUnlock u(factory);
+                    tt::AppCall ac;
                     lk->Release();
                     return;
                 }
@@ -1130,7 +1140,7 @@ void RT::begin_draw()
                 }
                 else if (FAILED(hr)) set_error(hr);
             } else {
-                if (lk) { FUnlock u(factory); lk->Release(); }
+                if (lk) { FUnlock u(factory); tt::AppCall ac; lk->Release(); }
                 set_error(FAILED(hr) ? hr : E_FAIL);
             }
         }
@@ -1200,6 +1210,7 @@ HRESULT RT::end_draw(D2D1_TAG *t1, D2D1_TAG *t2)
             if (want_readback) {
                 {
                     FUnlock u(factory);
+                    tt::AppCall ac;
                     hr = old->GetStride(&stride);
                     if (SUCCEEDED(hr)) hr = old->GetDataPointer(&size, &data);
                 }
@@ -1210,6 +1221,7 @@ HRESULT RT::end_draw(D2D1_TAG *t1, D2D1_TAG *t2)
             }
             {
                 FUnlock u(factory);
+                tt::AppCall ac;
                 old->Release();
             }
             if (FAILED(hr)) note_err(hr);
@@ -1557,6 +1569,10 @@ template <class I> struct RTFront : I {
             HRESULT hr;
             { tt::AppCall ac; hr = ((tt::IUnknown *)data)->QueryInterface(IID_IWICBitmapLock, (void **)&lock); }
             if (FAILED(hr) || !lock) return E_INVALIDARG;
+            if (!tt_probe_com_iface(lock, 7, true)) {
+                if (tt_probe_com_iface(lock, 3, true)) { tt::AppCall ac; lock->Release(); }
+                return E_INVALIDARG;
+            }
             UINT w = 0, h = 0, stride = 0, bsz = 0;
             BYTE *bytes = nullptr;
             GUID sfmt = {};
@@ -3682,7 +3698,7 @@ HRESULT WINAPI Factory::CreateWicBitmapRenderTarget(IWICBitmap_ *bmp, const D2D1
         tt_RaiseException(0xC0000005u, 0, 2, info);
         return E_INVALIDARG;
     }
-    if (!tt_probe_com_iface(bmp, 8, true)) return E_INVALIDARG;
+    if (!tt_probe_com_iface(bmp, 11, true)) return E_INVALIDARG;
     if (!p || !tt_mem_readable(p, sizeof(*p))) return E_INVALIDARG;
     ComPin pin(static_cast<ID2D1Factory1 *>(this));
     D2D1_RENDER_TARGET_PROPERTIES rp;

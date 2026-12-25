@@ -28,6 +28,7 @@
  */
 #include "dwrite.h"
 #include "util/guest_array.h"
+#include "util/guest_probe.h"
 #include "util/read_once.h"
 #include FT_TRUETYPE_TABLES_H
 #include <dlfcn.h>
@@ -109,6 +110,7 @@ hb_font_t *hb_font_of(FaceData *d)
 } // namespace
 HRESULT dwrite_fetch_text(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len, tt::TryBuf &out)
 {
+    if (!src || !tt_probe_com_iface(src, 8, true)) return E_INVALIDARG;
     out.drop_front(out.size());
     size_t fetched = 0;
     while (fetched < len) {
@@ -132,8 +134,12 @@ namespace {
 std::string locale_at(IDWriteTextAnalysisSource *src, UINT32 pos)
 {
     const WCHAR *l = NULL; UINT32 n = 0;
-    if (src->GetLocaleName(pos, &n, &l) || !l) return std::string();
-    return utf8(l);
+    HRESULT hr;
+    { tt::CallOut app; hr = src->GetLocaleName(pos, &n, &l); }
+    if (hr || !l) return std::string();
+    std::u16string u;
+    if (!tt_read_guest_wstr(l, u, 256)) return std::string();
+    return utf8((const WCHAR *)u.c_str());
 }
 /* ICU's form of a locale name ("en-US" -> "en_US") */
 std::string icu_locale(const std::string &tag)
@@ -421,10 +427,11 @@ HRESULT simple_shape(IDWriteFontFace *face, const ShapeArgs &a, Shaped &out)
         void *p = NULL; HRESULT qhr;
         { tt::CallOut app; qhr = face->QueryInterface(IID_IDWriteFontFace1, &p); }
         if (qhr == S_OK && p) {
-            auto *f1 = static_cast<IDWriteFontFace1 *>(p);
-            { tt::CallOut app; f1->GetVerticalGlyphVariants((UINT32)out.glyphs.size(), out.glyphs.data(), out.glyphs.data()); }
-            tt::CallOut app;
-            f1->Release();
+            if (tt_probe_com_iface(p, 30, true)) {
+                auto *f1 = static_cast<IDWriteFontFace1 *>(p);
+                { tt::CallOut app; f1->GetVerticalGlyphVariants((UINT32)out.glyphs.size(), out.glyphs.data(), out.glyphs.data()); }
+            }
+            if (tt_probe_com_iface(p, 3, true)) { tt::CallOut app; static_cast<tt::IUnknown *>(p)->Release(); }
         }
     }
     /* grapheme clusters */
@@ -441,7 +448,7 @@ HRESULT simple_shape(IDWriteFontFace *face, const ShapeArgs &a, Shaped &out)
     const uint8_t *gdef = nullptr; UINT32 gdef_sz = 0; void *gdef_ctx = nullptr; BOOL gdef_ok = FALSE;
     UINT32 cd_off = 0; HRESULT thr;
     { tt::CallOut app; thr = face->TryGetFontTable(0x46454447u /* 'GDEF' */, (const void **)&gdef, &gdef_sz, &gdef_ctx, &gdef_ok); }
-    if (!FAILED(thr) && gdef_ok && gdef && gdef_sz >= 12) {
+    if (!FAILED(thr) && gdef_ok && gdef && gdef_sz >= 12 && tt_mem_readable(gdef, gdef_sz)) {
         cd_off = ((UINT32)gdef[4] << 8) | gdef[5];
         if (cd_off == 0 || cd_off + 4 > gdef_sz) cd_off = 0;
     }
@@ -657,7 +664,7 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
 
     HRESULT WINAPI AnalyzeScript(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len, IDWriteTextAnalysisSink *sink) override
     {
-        if (!src || !sink) return E_INVALIDARG;
+        if (!src || !sink || !tt_probe_com_iface(src, 8, true) || !tt_probe_com_iface(sink, 7, true)) return E_INVALIDARG;
         if (!len) return S_OK;
         tt::TryBuf tb;
         HRESULT hr = dwrite_fetch_text(src, pos, len, tb);
@@ -666,7 +673,7 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
         UINT32 n = (UINT32)(tb.size() / sizeof(char16_t));
         for (const ScriptRun &r : script_runs(t, n)) {
             DWRITE_SCRIPT_ANALYSIS_ sa = { (UINT16)r.script, r.novisual ? 1 : 0 };
-            hr = sink->SetScriptAnalysis(pos + r.start, r.len, &sa);
+            { tt::CallOut app; hr = sink->SetScriptAnalysis(pos + r.start, r.len, &sa); }
             if (FAILED(hr)) return hr;
         }
         return S_OK;
@@ -674,7 +681,7 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
 
     HRESULT WINAPI AnalyzeBidi(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len, IDWriteTextAnalysisSink *sink) override
     {
-        if (!src || !sink) return E_INVALIDARG;
+        if (!src || !sink || !tt_probe_com_iface(src, 8, true) || !tt_probe_com_iface(sink, 7, true)) return E_INVALIDARG;
         if (!len) return S_OK;
         tt::TryBuf tb;
         HRESULT hr = dwrite_fetch_text(src, pos, len, tb);
@@ -683,7 +690,8 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
         UINT32 n = (UINT32)(tb.size() / sizeof(char16_t));
         if (!n) return S_OK;
         /* RIGHT_TO_LEFT and BOTTOM_TO_TOP (1, 3) give an RTL paragraph (Win11 26100: explicit 1, Latin resolved 2) */
-        UBiDiLevel para = src->GetParagraphReadingDirection() & 1;
+        UBiDiLevel para;
+        { tt::CallOut app; para = src->GetParagraphReadingDirection() & 1; }
         tt::guest_array<UINT8, 256> expl(n), res(n);
         tt::guest_array<char16_t, 256> bt(n);
         if (!expl.p || !res.p || !bt.p) return E_OUTOFMEMORY;
@@ -724,7 +732,7 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
         for (UINT32 i = 0; i < n;) {
             UINT32 j = i + 1;
             while (j < n && expl.p[j] == expl.p[i] && res.p[j] == res.p[i]) j++;
-            hr = sink->SetBidiLevel(pos + i, j - i, expl.p[i], res.p[i]);
+            { tt::CallOut app; hr = sink->SetBidiLevel(pos + i, j - i, expl.p[i], res.p[i]); }
             if (FAILED(hr)) return hr;
             i = j;
         }
@@ -733,7 +741,7 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
 
     HRESULT WINAPI AnalyzeNumberSubstitution(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len, IDWriteTextAnalysisSink *sink) override
     {
-        if (!src || !sink) return E_INVALIDARG;
+        if (!src || !sink || !tt_probe_com_iface(src, 8, true) || !tt_probe_com_iface(sink, 7, true)) return E_INVALIDARG;
         if (!len) return S_OK;
         /* Windows reports only the ASCII digit runs whose digits the substitution replaces (as GetGlyphs would) */
         tt::TryBuf tb;
@@ -745,12 +753,13 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
             for (UINT32 i = r.start, end = r.start + r.len; i < end;) {
                 if (t[i] < u'0' || t[i] > u'9') { i++; continue; }
                 UINT32 n = 0; IDWriteNumberSubstitution *s = NULL;
-                hr = src->GetNumberSubstitution(pos + i, &n, &s);
+                { tt::CallOut app; hr = src->GetNumberSubstitution(pos + i, &n, &s); }
                 if (FAILED(hr)) return hr;
+                if (s && !tt_probe_com_iface(s, 3, true)) return E_INVALIDARG;
                 UINT32 j = i + 1;
                 while (j < end && j - i < n && t[j] >= u'0' && t[j] <= u'9') j++;
-                if (s && subst_zero(s, r.script)) hr = sink->SetNumberSubstitution(pos + i, j - i, s);
-                if (s) s->Release();
+                if (s && subst_zero(s, r.script)) { tt::CallOut app; hr = sink->SetNumberSubstitution(pos + i, j - i, s); }
+                if (s) { tt::CallOut app; s->Release(); }
                 if (FAILED(hr)) return hr;
                 i = j;
             }
@@ -760,7 +769,7 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
 
     HRESULT WINAPI AnalyzeLineBreakpoints(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len, IDWriteTextAnalysisSink *sink) override
     {
-        if (!src || !sink) return E_INVALIDARG;
+        if (!src || !sink || !tt_probe_com_iface(src, 8, true) || !tt_probe_com_iface(sink, 7, true)) return E_INVALIDARG;
         if (!len) return S_OK;
         tt::TryBuf tb;
         HRESULT hr = dwrite_fetch_text(src, pos, len, tb);
@@ -803,9 +812,13 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
         /* Windows: an edge of the range with more text beyond it has no condition of its own */
         if (pos) bp.p[0].breakConditionBefore = DWRITE_BREAK_NEUTRAL;
         const WCHAR *more = NULL; UINT32 more_n = 0;
-        if (n == len && pos + n > pos && !FAILED(src->GetTextAtPosition(pos + n, &more, &more_n)) && more && more_n)
-            bp.p[n - 1].breakConditionAfter = DWRITE_BREAK_NEUTRAL;
-        return sink->SetLineBreakpoints(pos, n, bp.p);
+        if (n == len && pos + n > pos) {
+            HRESULT mhr;
+            { tt::CallOut app; mhr = src->GetTextAtPosition(pos + n, &more, &more_n); }
+            if (!FAILED(mhr) && more && more_n) bp.p[n - 1].breakConditionAfter = DWRITE_BREAK_NEUTRAL;
+        }
+        { tt::CallOut app; hr = sink->SetLineBreakpoints(pos, n, bp.p); }
+        return hr;
     }
 
     HRESULT WINAPI GetGlyphs(const WCHAR *text, UINT32 len, IDWriteFontFace *face, BOOL sideways, BOOL rtl, const DWRITE_SCRIPT_ANALYSIS_ *sa,
@@ -813,7 +826,7 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
         UINT32 feature_ranges, UINT32 max_glyphs, UINT16 *clusters, DWRITE_SHAPING_TEXT_PROPERTIES_ *text_props, UINT16 *glyphs,
         DWRITE_SHAPING_GLYPH_PROPERTIES_ *glyph_props, UINT32 *glyph_count) override
     {
-        if (!text || !len || !face || !sa || !clusters || !text_props || !glyphs || !glyph_props || !glyph_count)
+        if (!text || !len || !face || !tt_probe_com_iface(face, 18, true) || !sa || !clusters || !text_props || !glyphs || !glyph_props || !glyph_count)
             return E_INVALIDARG;
         if (len > DWRITE_MAX_TEXT) return E_OUTOFMEMORY;
         tt::TryBuf feat_buf;
@@ -979,7 +992,7 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
         const UINT32 *feature_lens, UINT32 feature_ranges, FLOAT *advances, DWRITE_GLYPH_OFFSET_ *offsets) override
     {
         (void)clusters; (void)text_props;
-        if (!text || !glyphs || !glyph_props || !face || !sa || !advances || !offsets)
+        if (!text || !glyphs || !glyph_props || !face || !tt_probe_com_iface(face, 18, true) || !sa || !advances || !offsets)
             return E_INVALIDARG;
         if (glyph_count > DWRITE_MAX_GLYPHS || len > DWRITE_MAX_TEXT) return E_OUTOFMEMORY;
         tt::TryBuf feat_buf;
@@ -1014,7 +1027,7 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
         FLOAT *advances, DWRITE_GLYPH_OFFSET_ *offsets) override
     {
         (void)clusters; (void)text_props;
-        if (!text || !glyphs || !glyph_props || !face || !sa || !advances || !offsets)
+        if (!text || !glyphs || !glyph_props || !face || !tt_probe_com_iface(face, 18, true) || !sa || !advances || !offsets)
             return E_INVALIDARG;
         if (glyph_count > DWRITE_MAX_GLYPHS || len > DWRITE_MAX_TEXT) return E_OUTOFMEMORY;
         tt::TryBuf feat_buf;

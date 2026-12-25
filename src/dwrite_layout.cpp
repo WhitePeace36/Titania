@@ -29,6 +29,7 @@
  * Not yet: trimming delimiters, IDWriteTextFormat3/IDWriteTextLayout4 (font axes).
  */
 #include "dwrite.h"
+#include "util/guest_probe.h"
 #include "util/unwind_lock.h"
 #include "util/read_once.h"
 #include <math.h>
@@ -351,6 +352,7 @@ template <class F> HRESULT read_name(UINT32 n, ws &out, F get)
 /* the format of any IDWriteTextFormat (ours, or a layout used as a format) */
 HRESULT read_format(IDWriteTextFormat *f, FormatData &d)
 {
+    if (!f || !tt_probe_com_iface(f, 28, true)) return E_INVALIDARG;
     const void *vt = *(const void *const *)f;
     if (vt && vt == __atomic_load_n(&format_vtable, __ATOMIC_RELAXED)) {   /* one lock, not one for each of twenty getters */
         auto *own = static_cast<TextFormat *>(static_cast<IDWriteTextFormat3 *>(f));
@@ -362,40 +364,89 @@ HRESULT read_format(IDWriteTextFormat *f, FormatData &d)
         return d.coll ? S_OK : E_INVALIDARG;
     }
     IDWriteFontCollection *c = NULL;
-    if (f->GetFontCollection(&c) || !c) return E_INVALIDARG;
+    HRESULT hr;
+    { tt::CallOut app; hr = f->GetFontCollection(&c); }
+    if (hr || !c) return E_INVALIDARG;
+    if (!tt_probe_com_iface(c, 7, true)) {
+        if (tt_probe_com_iface(c, 3, true)) release(c);
+        return E_INVALIDARG;
+    }
     d.coll = AppPtr<IDWriteFontCollection>(c);
-    HRESULT hr = read_name(f->GetFontFamilyNameLength(), d.family, [f](WCHAR *name, UINT32 size) { return f->GetFontFamilyName(name, size); });
-    if (!hr) hr = read_name(f->GetLocaleNameLength(), d.locale, [f](WCHAR *name, UINT32 size) { return f->GetLocaleName(name, size); });
+    UINT32 fn_len = 0, loc_len = 0;
+    { tt::CallOut app; fn_len = f->GetFontFamilyNameLength(); }
+    hr = read_name(fn_len, d.family, [f](WCHAR *name, UINT32 size) { tt::CallOut app; return f->GetFontFamilyName(name, size); });
+    if (!hr) {
+        { tt::CallOut app; loc_len = f->GetLocaleNameLength(); }
+        hr = read_name(loc_len, d.locale, [f](WCHAR *name, UINT32 size) { tt::CallOut app; return f->GetLocaleName(name, size); });
+    }
     if (hr) return hr;
-    d.weight = f->GetFontWeight(); d.style = f->GetFontStyle(); d.stretch = f->GetFontStretch(); d.size = f->GetFontSize();
-    d.align = f->GetTextAlignment(); d.palign = f->GetParagraphAlignment(); d.wrap = f->GetWordWrapping();
-    d.reading = f->GetReadingDirection(); d.flow = f->GetFlowDirection(); d.tab = f->GetIncrementalTabStop();
+    {
+        tt::CallOut app;
+        d.weight = f->GetFontWeight(); d.style = f->GetFontStyle(); d.stretch = f->GetFontStretch(); d.size = f->GetFontSize();
+        d.align = f->GetTextAlignment(); d.palign = f->GetParagraphAlignment(); d.wrap = f->GetWordWrapping();
+        d.reading = f->GetReadingDirection(); d.flow = f->GetFlowDirection(); d.tab = f->GetIncrementalTabStop();
+    }
     IDWriteInlineObject *sign = NULL;
-    f->GetTrimming(&d.trim, &sign);
+    { tt::CallOut app; f->GetTrimming(&d.trim, &sign); }
+    if (sign && !tt_probe_com_iface(sign, 7, true)) {
+        if (tt_probe_com_iface(sign, 3, true)) release(sign);
+        return E_INVALIDARG;
+    }
     d.sign = AppPtr<IDWriteInlineObject>(sign);
-    f->GetLineSpacing(&d.spacing_method, &d.spacing, &d.baseline);
+    { tt::CallOut app; f->GetLineSpacing(&d.spacing_method, &d.spacing, &d.baseline); }
     void *p = NULL;
-    if (f->QueryInterface(IID_IDWriteTextFormat1, &p) == S_OK && p) {
-        tt::ComPtr<IDWriteTextFormat1> f1(static_cast<IDWriteTextFormat1 *>(p));
-        d.vorient = f1->GetVerticalGlyphOrientation(); d.last_wrap = f1->GetLastLineWrapping(); d.optical = f1->GetOpticalAlignment();
+    { tt::CallOut app; hr = f->QueryInterface(IID_IDWriteTextFormat1, &p); }
+    if (hr == S_OK && p) {
+        if (!tt_probe_com_iface(p, 36, true)) {
+            if (tt_probe_com_iface(p, 3, true)) release(static_cast<tt::IUnknown *>(p));
+            return E_INVALIDARG;
+        }
+        AppPtr<IDWriteTextFormat1> f1(static_cast<IDWriteTextFormat1 *>(p));
         IDWriteFontFallback *fb = NULL;
-        if (f1->GetFontFallback(&fb) == S_OK) d.fallback = AppPtr<IDWriteFontFallback>(fb);
+        HRESULT fbhr;
+        {
+            tt::CallOut app;
+            d.vorient = f1->GetVerticalGlyphOrientation(); d.last_wrap = f1->GetLastLineWrapping(); d.optical = f1->GetOpticalAlignment();
+            fbhr = f1->GetFontFallback(&fb);
+        }
+        if (fbhr == S_OK && fb) {
+            if (!tt_probe_com_iface(fb, 4, true)) {
+                if (tt_probe_com_iface(fb, 3, true)) release(fb);
+                return E_INVALIDARG;
+            }
+            d.fallback = AppPtr<IDWriteFontFallback>(fb);
+        }
     }
     p = NULL;
-    if (f->QueryInterface(IID_IDWriteTextFormat2, &p) == S_OK && p) {
-        tt::ComPtr<IDWriteTextFormat2> f2(static_cast<IDWriteTextFormat2 *>(p));
+    { tt::CallOut app; hr = f->QueryInterface(IID_IDWriteTextFormat2, &p); }
+    if (hr == S_OK && p) {
+        if (!tt_probe_com_iface(p, 38, true)) {
+            if (tt_probe_com_iface(p, 3, true)) release(static_cast<tt::IUnknown *>(p));
+            return E_INVALIDARG;
+        }
+        AppPtr<IDWriteTextFormat2> f2(static_cast<IDWriteTextFormat2 *>(p));
         DWRITE_LINE_SPACING_ ls;
-        if (f2->GetLineSpacing(&ls) == S_OK) { d.leading_before = ls.leadingBefore; d.gap_usage = ls.fontLineGapUsage; }
+        HRESULT lshr;
+        { tt::CallOut app; lshr = f2->GetLineSpacing(&ls); }
+        if (lshr == S_OK) { d.leading_before = ls.leadingBefore; d.gap_usage = ls.fontLineGapUsage; }
     }
     p = NULL;
-    if (f->QueryInterface(IID_IDWriteTextFormat3, &p) == S_OK && p) {
-        tt::ComPtr<IDWriteTextFormat3> f3(static_cast<IDWriteTextFormat3 *>(p));
-        UINT32 na = f3->GetFontAxisValueCount();
+    { tt::CallOut app; hr = f->QueryInterface(IID_IDWriteTextFormat3, &p); }
+    if (hr == S_OK && p) {
+        if (!tt_probe_com_iface(p, 43, true)) {
+            if (tt_probe_com_iface(p, 3, true)) release(static_cast<tt::IUnknown *>(p));
+            return E_INVALIDARG;
+        }
+        AppPtr<IDWriteTextFormat3> f3(static_cast<IDWriteTextFormat3 *>(p));
+        UINT32 na = 0;
+        { tt::CallOut app; na = f3->GetFontAxisValueCount(); }
         if (na && na <= 4096) {
             d.axes.resize(na);
-            if (FAILED(f3->GetFontAxisValues(d.axes.data(), na))) d.axes.clear();
+            HRESULT axhr;
+            { tt::CallOut app; axhr = f3->GetFontAxisValues(d.axes.data(), na); }
+            if (FAILED(axhr)) d.axes.clear();
         }
-        d.auto_axes = f3->GetAutomaticFontAxes();
+        { tt::CallOut app; d.auto_axes = f3->GetAutomaticFontAxes(); }
     }
     return S_OK;
 }
@@ -439,7 +490,7 @@ struct EllipsisSign final : tt::Com<EllipsisSign, IDWriteInlineObject> {
     HRESULT WINAPI Draw(void *ctx, IDWriteTextRenderer *r, FLOAT x, FLOAT y, BOOL sideways, BOOL rtl, tt::IUnknown *effect) override
     {
         (void)effect;
-        if (!r) return E_INVALIDARG;
+        if (!r || !tt_probe_com_iface(r, 10, true)) return E_INVALIDARG;
         if (!face) return S_OK;
         DWRITE_GLYPH_OFFSET_ off = { 0, 0 };
         DWRITE_GLYPH_RUN_ run = { face.get(), size, 1, &glyph, &advance, &off, sideways, rtl ? 1u : 0u };
@@ -1604,7 +1655,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     /* draws a reference to the analysis, without the lock: the renderer may use the layout */
     HRESULT WINAPI Draw(void *ctx, IDWriteTextRenderer *r, FLOAT ox, FLOAT oy) override
     {
-        if (!r) return E_INVALIDARG;
+        if (!r || !tt_probe_com_iface(r, 10, true)) return E_INVALIDARG;
         AddRef();   /* the renderer may release the program's last reference */
         tt::ComPtr<TextLayout> self(this);
         HRESULT hr;
@@ -1651,8 +1702,18 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
          * (shortcut: baselines are not snapped to pixels) */
         bool vertical = reading >= 2;
         int base_angle = reading == 3 ? 3 /* 270 */ : 1 /* 90: the lines' direction on the page */;
-        tt::ComPtr<IDWriteTextRenderer1> r1;
-        if (vertical) { void *p1 = NULL; HRESULT qhr; { tt::CallOut app; qhr = r->QueryInterface(IID_IDWriteTextRenderer1, &p1); } if (qhr == S_OK && p1) r1 = tt::ComPtr<IDWriteTextRenderer1>(static_cast<IDWriteTextRenderer1 *>(p1)); }
+        AppPtr<IDWriteTextRenderer1> r1;
+        if (vertical) {
+            void *p1 = NULL; HRESULT qhr;
+            { tt::CallOut app; qhr = r->QueryInterface(IID_IDWriteTextRenderer1, &p1); }
+            if (qhr == S_OK && p1) {
+                if (!tt_probe_com_iface(p1, 14, true)) {
+                    if (tt_probe_com_iface(p1, 3, true)) release(static_cast<tt::IUnknown *>(p1));
+                    return E_INVALIDARG;
+                }
+                r1 = AppPtr<IDWriteTextRenderer1>(static_cast<IDWriteTextRenderer1 *>(p1));
+            }
+        }
         const Line *cur = nullptr;
         auto page = [&](FLOAT u, FLOAT v, FLOAT *x, FLOAT *y) { to_page(*L.get(), cur, u, v, x, y); *x += ox; *y += oy; };
         /* a box's top left corner on the page */

@@ -1049,6 +1049,14 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID2D1RenderInfo }); }
 };
 
+template <class T>
+static bool probe_qi_iface(T *p, size_t min_slots)
+{
+    if (tt_probe_com_iface(p, min_slots, true)) return true;
+    if (tt_probe_com_iface(p, 3, true)) { tt::AppCall ac; p->Release(); }
+    return false;
+}
+
 class DrawInfoImpl final : public RenderInfoBase<DrawInfoImpl, ID2D1DrawInfo> {
 public:
     std::vector<BYTE> ps_cb_, vs_cb_;
@@ -1083,7 +1091,7 @@ public:
             if (!safe_com_vtable(tex)) return E_INVALIDARG;
             HRESULT hr;
             { tt::AppCall ac; hr = tex->QueryInterface(IID_ID2D1ResourceTexture, (void **)&nt); }
-            if (FAILED(hr) || !nt) return E_INVALIDARG;
+            if (FAILED(hr) || !nt || !probe_qi_iface(nt, 4)) return E_INVALIDARG;
         }
         ID2D1ResourceTexture *old = nullptr;
         {
@@ -1136,7 +1144,7 @@ public:
             if (!safe_com_vtable(buf)) return E_INVALIDARG;
             HRESULT hr;
             { tt::AppCall ac; hr = buf->QueryInterface(IID_ID2D1VertexBuffer_, (void **)&nb); }
-            if (FAILED(hr) || !nb) return E_INVALIDARG;
+            if (FAILED(hr) || !nb || !probe_qi_iface(nb, 5)) return E_INVALIDARG;
         }
         ID2D1VertexBuffer_ *old = nullptr;
         bool missing_shader = false;
@@ -1197,7 +1205,7 @@ public:
             if (!safe_com_vtable(tex)) return E_INVALIDARG;
             HRESULT hr;
             { tt::AppCall ac; hr = tex->QueryInterface(IID_ID2D1ResourceTexture, (void **)&nt); }
-            if (FAILED(hr) || !nt) return E_INVALIDARG;
+            if (FAILED(hr) || !nt || !probe_qi_iface(nt, 4)) return E_INVALIDARG;
         }
         ID2D1ResourceTexture *old = nullptr;
         {
@@ -1286,6 +1294,7 @@ public:
         HRESULT qi_hr;
         { tt::AppCall ac; qi_hr = tn->QueryInterface(IID_ID2D1DrawTransform, (void **)&dt); }
         if (SUCCEEDED(qi_hr) && dt) {
+            if (!probe_qi_iface(dt, 8)) { dev->Release(); return E_INVALIDARG; }
             auto *di = new (std::nothrow) DrawInfoImpl(dev, n_in);
             dev->Release();
             if (!di) { { tt::AppCall ac; dt->Release(); } return E_OUTOFMEMORY; }
@@ -1299,6 +1308,7 @@ public:
         ID2D1ComputeTransform *ct = nullptr;
         { tt::AppCall ac; qi_hr = tn->QueryInterface(IID_ID2D1ComputeTransform, (void **)&ct); }
         if (SUCCEEDED(qi_hr) && ct) {
+            if (!probe_qi_iface(ct, 9)) { dev->Release(); return E_INVALIDARG; }
             auto *ci = new (std::nothrow) ComputeInfoImpl(dev, n_in);
             dev->Release();
             if (!ci) { { tt::AppCall ac; ct->Release(); } return E_OUTOFMEMORY; }
@@ -1311,6 +1321,7 @@ public:
         ID2D1SourceTransform *st = nullptr;
         { tt::AppCall ac; qi_hr = tn->QueryInterface(IID_ID2D1SourceTransform, (void **)&st); }
         if (SUCCEEDED(qi_hr) && st) {
+            if (!probe_qi_iface(st, 9)) { dev->Release(); return E_INVALIDARG; }
             auto *ri = new (std::nothrow) RenderInfoImpl(dev, n_in);
             dev->Release();
             if (!ri) { { tt::AppCall ac; st->Release(); } return E_OUTOFMEMORY; }
@@ -1329,7 +1340,7 @@ public:
         ID2D1TransformNode_ *tn = nullptr;
         HRESULT hr;
         { tt::AppCall ac; hr = u->QueryInterface(IID_ID2D1TransformNode_, (void **)&tn); }
-        if (FAILED(hr) || !tn) return false;
+        if (FAILED(hr) || !tn || !probe_qi_iface(tn, 4)) return false;
         bool found = false;
         {
             tt::ScopedLock l(mu_);
@@ -1347,12 +1358,9 @@ public:
         ID2D1TransformNode_ *tn = nullptr;
         UINT32 n_in = 0;
         HRESULT hr;
-        {
-            tt::AppCall ac;
-            hr = u->QueryInterface(IID_ID2D1TransformNode_, (void **)&tn);
-            if (SUCCEEDED(hr) && tn) n_in = tn->GetInputCount();
-        }
-        if (FAILED(hr) || !tn) return E_INVALIDARG;
+        { tt::AppCall ac; hr = u->QueryInterface(IID_ID2D1TransformNode_, (void **)&tn); }
+        if (FAILED(hr) || !tn || !probe_qi_iface(tn, 4)) return E_INVALIDARG;
+        { tt::AppCall ac; n_in = tn->GetInputCount(); }
         if (n_in != input_count_) { { tt::AppCall ac; tn->Release(); } return E_INVALIDARG; }
         tt::IUnknown *info = nullptr;
         DrawInfoImpl *di = nullptr;
@@ -1383,7 +1391,7 @@ public:
         ID2D1TransformNode_ *tn = nullptr;
         HRESULT hr;
         { tt::AppCall ac; hr = u->QueryInterface(IID_ID2D1TransformNode_, (void **)&tn); }
-        if (FAILED(hr) || !tn) return E_INVALIDARG;
+        if (FAILED(hr) || !tn || !probe_qi_iface(tn, 4)) return E_INVALIDARG;
         bool dup = false;
         {
             tt::ScopedLock l(mu_);
@@ -1414,7 +1422,7 @@ public:
         ID2D1TransformNode_ *tn = nullptr;
         HRESULT hr;
         { tt::AppCall ac; hr = u->QueryInterface(IID_ID2D1TransformNode_, (void **)&tn); }
-        if (FAILED(hr) || !tn) return (HRESULT)0x80070490u; /* ERROR_NOT_FOUND */
+        if (FAILED(hr) || !tn || !probe_qi_iface(tn, 4)) return (HRESULT)0x80070490u; /* ERROR_NOT_FOUND */
         std::shared_ptr<NodeRef> dead_node, dead_out;
         bool found = false;
         {
@@ -1439,7 +1447,7 @@ public:
         ID2D1TransformNode_ *tn = nullptr;
         HRESULT hr;
         { tt::AppCall ac; hr = u->QueryInterface(IID_ID2D1TransformNode_, (void **)&tn); }
-        if (FAILED(hr) || !tn) return (HRESULT)0x80070490u;
+        if (FAILED(hr) || !tn || !probe_qi_iface(tn, 4)) return (HRESULT)0x80070490u;
         std::shared_ptr<NodeRef> old_out;
         bool found = false;
         {
@@ -1963,7 +1971,7 @@ public:
             }
         }
         if (need_unk && nu_pre) {
-            if (!safe_com_vtable(nu_pre)) return E_INVALIDARG;
+            if (!tt_probe_com_iface(nu_pre, 3, true)) return E_INVALIDARG;
             { tt::AppCall ac; nu_pre->AddRef(); }
         }
         tt::IUnknown *old_unk = nullptr;
@@ -2049,7 +2057,7 @@ public:
     {
         std::shared_ptr<ImgRef> nr;
         if (img) {
-            if (!safe_com_vtable(img)) return;
+            if (!tt_probe_com_iface(img, 3, true)) return;
             { tt::AppCall ac; img->AddRef(); }
             nr = std::make_shared<ImgRef>(img);
         }
@@ -2193,7 +2201,7 @@ HRESULT effect_create(Device *d, const GUID &clsid, tt::IUnknown **out, std::sha
     HRESULT hr;
     { tt::AppCall ac; hr = cd->factory(&unk); }
     if (FAILED(hr) || !unk) return FAILED(hr) ? hr : E_FAIL;
-    if (!safe_com_vtable(unk)) return E_NOINTERFACE;
+    if (!tt_probe_com_iface(unk, 3, true)) return E_NOINTERFACE;
     ID2D1EffectImpl_ *impl = nullptr;
     {
         tt::AppCall ac;
@@ -2201,6 +2209,7 @@ HRESULT effect_create(Device *d, const GUID &clsid, tt::IUnknown **out, std::sha
         unk->Release();
     }
     if (FAILED(hr) || !impl) return FAILED(hr) ? hr : E_NOINTERFACE;
+    if (!probe_qi_iface(impl, 6)) return E_INVALIDARG;
     auto *ectx = new (std::nothrow) EffectContextImpl(d, std::move(vb_cache));
     auto *graph = new (std::nothrow) TransformGraphImpl(d, (UINT32)cd->input_names_vec.size());
     if (!ectx || !graph) {
@@ -2420,6 +2429,7 @@ HRESULT custom_effect_bounds(const EffectHost &h, tt::IUnknown *o, D2D1_RECT_F *
         qi_hr = node_ref->node->QueryInterface(IID_ID2D1Transform, (void **)&tr);
     }
     if (SUCCEEDED(qi_hr) && tr) {
+        if (!probe_qi_iface(tr, 7)) return E_INVALIDARG;
         UINT32 n = 0;
         { tt::AppCall ac; n = tr->GetInputCount(); }
         if (n > 65536u) { { tt::AppCall ac; tr->Release(); } return E_INVALIDARG; }
@@ -2496,6 +2506,7 @@ HRESULT custom_effect_draw(ID2D1DeviceContext *dc, const EffectHost &h, tt::IUnk
     HRESULT qi_hr;
     { tt::AppCall ac; qi_hr = node_ref->node->QueryInterface(IID_ID2D1Transform, (void **)&tr); }
     if (SUCCEEDED(qi_hr) && tr) {
+        if (!probe_qi_iface(tr, 7)) return E_INVALIDARG;
         UINT32 n = 0;
         { tt::AppCall ac; n = tr->GetInputCount(); }
         if (n > 65536u) { { tt::AppCall ac; tr->Release(); } return E_INVALIDARG; }
@@ -2510,6 +2521,7 @@ HRESULT custom_effect_draw(ID2D1DeviceContext *dc, const EffectHost &h, tt::IUnk
     ID2D1SourceTransform *st = nullptr;
     { tt::AppCall ac; qi_hr = node_ref->node->QueryInterface(IID_ID2D1SourceTransform, (void **)&st); }
     if (SUCCEEDED(qi_hr) && st) {
+        if (!probe_qi_iface(st, 9)) return E_INVALIDARG;
         int64_t w = (int64_t)out_r.right - (int64_t)out_r.left;
         int64_t ht = (int64_t)out_r.bottom - (int64_t)out_r.top;
         if (w > 0 && ht > 0) {
@@ -2587,6 +2599,7 @@ HRESULT custom_effect_draw(ID2D1DeviceContext *dc, const EffectHost &h, tt::IUnk
     ID2D1ComputeTransform *ct = nullptr;
     { tt::AppCall ac; qi_hr = node_ref->node->QueryInterface(IID_ID2D1ComputeTransform, (void **)&ct); }
     if (SUCCEEDED(qi_hr) && ct) {
+        if (!probe_qi_iface(ct, 9)) return E_INVALIDARG;
         UINT32 dx = 0, dy = 0, dz = 0;
         {
             tt::AppCall ac;
@@ -2598,6 +2611,7 @@ HRESULT custom_effect_draw(ID2D1DeviceContext *dc, const EffectHost &h, tt::IUnk
     ID2D1AnalysisTransform *at = nullptr;
     { tt::AppCall ac; qi_hr = node_ref->node->QueryInterface(IID_ID2D1AnalysisTransform, (void **)&at); }
     if (SUCCEEDED(qi_hr) && at) {
+        if (!probe_qi_iface(at, 4)) return E_INVALIDARG;
         BYTE sample[16] = {};
         {
             tt::AppCall ac;
@@ -2628,6 +2642,7 @@ HRESULT custom_effect_invalidate(const EffectHost &h, tt::IUnknown *o, UINT32 in
         qi_hr = node_ref->node->QueryInterface(IID_ID2D1Transform, (void **)&tr);
     }
     if (SUCCEEDED(qi_hr) && tr) {
+        if (!probe_qi_iface(tr, 7)) return E_INVALIDARG;
         D2D1_RECT_L_ out_r{};
         HRESULT hr;
         {
@@ -2680,6 +2695,7 @@ HRESULT custom_effect_required(const EffectHost &h, tt::IUnknown *o, const D2D1_
         qi_hr = node_ref->node->QueryInterface(IID_ID2D1Transform, (void **)&tr);
     }
     if (SUCCEEDED(qi_hr) && tr) {
+        if (!probe_qi_iface(tr, 7)) return E_INVALIDARG;
         UINT32 cnt = 0;
         { tt::AppCall ac; cnt = tr->GetInputCount(); }
         if (cnt > 65536u) { { tt::AppCall ac; tr->Release(); } return E_INVALIDARG; }

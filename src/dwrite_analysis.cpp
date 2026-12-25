@@ -30,7 +30,9 @@
  */
 #include "dwrite.h"
 #include "util/guest_array.h"
+#include "util/guest_probe.h"
 #include "util/read_once.h"
+#include "util/unwind_lock.h"
 #include <math.h>
 #include <algorithm>
 #define U_SHOW_CPLUSPLUS_API 0
@@ -263,10 +265,12 @@ struct FaceTable : Bytes {
     {
         const void *data = nullptr; UINT32 size = 0;
         UINT32 le = __builtin_bswap32(ot_tag(tag));   /* DWRITE_MAKE_OPENTYPE_TAG is little-endian */
-        if (FAILED(f->TryGetFontTable(le, &data, &size, &ctx, &exists))) exists = FALSE;
-        if (exists && data) { p = (const uint8_t *)data; n = size; }
+        HRESULT hr;
+        { tt::CallOut app; hr = f->TryGetFontTable(le, &data, &size, &ctx, &exists); }
+        if (FAILED(hr)) exists = FALSE;
+        if (exists && data && tt_mem_readable(data, size)) { p = (const uint8_t *)data; n = size; }
     }
-    ~FaceTable() { if (exists) face->ReleaseFontTable(ctx); }
+    ~FaceTable() { if (exists) { tt::CallOut app; face->ReleaseFontTable(ctx); } }
     FaceTable(const FaceTable &) = delete;
     FaceTable &operator=(const FaceTable &) = delete;
 };
@@ -550,15 +554,16 @@ HRESULT WINAPI DWriteTextAnalyzer2::ApplyCharacterSpacing(FLOAT leading, FLOAT t
 HRESULT WINAPI DWriteTextAnalyzer2::GetBaseline(IDWriteFontFace *face, int baseline, BOOL vertical, BOOL simulation_allowed,
     DWRITE_SCRIPT_ANALYSIS_ sa, const WCHAR *locale, INT32 *coordinate, BOOL *exists)
 {
-    if (!coordinate || !exists) return E_INVALIDARG;
+    if (!coordinate || !exists || !tt_mem_writable(coordinate, sizeof *coordinate) || !tt_mem_writable(exists, sizeof *exists))
+        return E_INVALIDARG;
     *coordinate = 0; *exists = FALSE;
     if (!baseline) baseline = vertical ? 2 /* CENTRAL */ : 1 /* ROMAN */;
     const ScriptInfo *si = script_info(sa.script);
-    if (!face || baseline < 0 || baseline > 8 /* MAXIMUM */ || !si) return E_INVALIDARG;
+    if (!face || !tt_probe_com_iface(face, 18, true) || baseline < 0 || baseline > 8 /* MAXIMUM */ || !si) return E_INVALIDARG;
     if (base_value(face, baseline, vertical, si, locale, coordinate)) { *exists = TRUE; return S_OK; }
     if (!simulation_allowed) return S_OK;
     DWRITE_FONT_METRICS_ m;
-    face->GetMetrics(&m);
+    { tt::CallOut app; face->GetMetrics(&m); }
     INT32 a = m.ascent, d = m.descent, hang = m.capHeight * 6 / 7;
     switch (baseline) {
     case 1: *coordinate = vertical ? d : 0; break;                                  /* ROMAN */
@@ -573,7 +578,7 @@ HRESULT WINAPI DWriteTextAnalyzer2::GetBaseline(IDWriteFontFace *face, int basel
 
 HRESULT WINAPI DWriteTextAnalyzer2::AnalyzeVerticalGlyphOrientation(IDWriteTextAnalysisSource1 *src, UINT32 pos, UINT32 len, IDWriteTextAnalysisSink1 *sink)
 {
-    if (!src || !sink) return E_INVALIDARG;
+    if (!src || !sink || !tt_probe_com_iface(src, 9, true) || !tt_probe_com_iface(sink, 8, true)) return E_INVALIDARG;
     if (!len) return S_OK;
     tt::TryBuf tb;
     HRESULT fhr = dwrite_fetch_text(src, pos, len, tb);
@@ -584,7 +589,8 @@ HRESULT WINAPI DWriteTextAnalyzer2::AnalyzeVerticalGlyphOrientation(IDWriteTextA
     Orient last = {};   /* the previous character's: a combining mark keeps it, so it is shaped with its base */
     for (UINT32 i = 0; i < n;) {
         UINT32 range = 0; int orientation = 0; UINT8 level = 0;
-        HRESULT hr = src->GetVerticalGlyphOrientation(pos + i, &range, &orientation, &level);
+        HRESULT hr;
+        { tt::CallOut app; hr = src->GetVerticalGlyphOrientation(pos + i, &range, &orientation, &level); }
         if (FAILED(hr)) return hr;
         UINT32 end = range && range < n - i ? i + range : n;
         bool stacked = orientation == 1 /* STACKED */, odd = level & 1;
@@ -607,7 +613,7 @@ HRESULT WINAPI DWriteTextAnalyzer2::AnalyzeVerticalGlyphOrientation(IDWriteTextA
             UINT32 start = i;
             Orient o = orient(i);
             for (UINT32 k = i; k < end && orient(k) == o; ) i = k;
-            hr = sink->SetGlyphOrientation(pos + start, i - start, o.angle, o.level, o.side, o.rtl);
+            { tt::CallOut app; hr = sink->SetGlyphOrientation(pos + start, i - start, o.angle, o.level, o.side, o.rtl); }
             if (FAILED(hr)) return hr;
         }
     }
@@ -640,11 +646,13 @@ HRESULT WINAPI DWriteTextAnalyzer2::GetScriptProperties(DWRITE_SCRIPT_ANALYSIS_ 
 
 HRESULT WINAPI DWriteTextAnalyzer2::GetTextComplexity(const WCHAR *text, UINT32 len, IDWriteFontFace *face, BOOL *simple, UINT32 *len_read, UINT16 *glyphs)
 {
-    if (!simple || !len_read) return E_INVALIDARG;
+    if (!simple || !len_read || !tt_mem_writable(simple, sizeof *simple) || !tt_mem_writable(len_read, sizeof *len_read))
+        return E_INVALIDARG;
     *simple = FALSE; *len_read = 0;
-    if (!face) return E_INVALIDARG;
+    if (!face || !tt_probe_com_iface(face, 18, true)) return E_INVALIDARG;
     if (!len) { *simple = TRUE; return S_OK; }
-    if (!text) return E_INVALIDARG;
+    size_t tcb = 0;
+    if (!text || !tt::checked_mul((size_t)len, sizeof(WCHAR), &tcb) || !tt_mem_readable(text, tcb)) return E_INVALIDARG;
     auto is_simple = [](WCHAR c) {
         if (U16_IS_SURROGATE(c) || c == 0x200E || c == 0x200F || (c >= 0x202A && c <= 0x202E)) return false;   /* bidi controls */
         UErrorCode err = U_ZERO_ERROR;
@@ -659,13 +667,19 @@ HRESULT WINAPI DWriteTextAnalyzer2::GetTextComplexity(const WCHAR *text, UINT32 
         if (is_simple(text[i])) { if (!s) break; }
         else s = false;
     }
+    if (s && glyphs) {
+        size_t gcb = 0;
+        if (!tt::checked_mul((size_t)i, sizeof(UINT16), &gcb) || !tt_mem_writable(glyphs, gcb))
+            return E_INVALIDARG;
+    }
     *simple = s; *len_read = i;
     if (!s || !glyphs) return S_OK;
     UINT32 cps[256];
     for (UINT32 off = 0; off < i; off += 256) {
         UINT32 k = std::min(256u, i - off);
         for (UINT32 j = 0; j < k; j++) cps[j] = text[off + j];
-        HRESULT hr = face->GetGlyphIndices(cps, k, glyphs + off);
+        HRESULT hr;
+        { tt::CallOut app; hr = face->GetGlyphIndices(cps, k, glyphs + off); }
         if (FAILED(hr)) return hr;
     }
     return S_OK;
@@ -759,11 +773,17 @@ HRESULT WINAPI DWriteTextAnalyzer2::GetJustifiedGlyphs(IDWriteFontFace *face, FL
     UINT16 kashida = 0;
     double width = 0;
     if (si->just == 0x0640 && face && em > 0 && glyph_count > 1) {
+        if (!tt_probe_com_iface(face, 18, true)) return E_INVALIDARG;
         UINT32 cp = 0x0640;
         DWRITE_GLYPH_METRICS_ gm; DWRITE_FONT_METRICS_ fm;
-        if (!FAILED(face->GetGlyphIndices(&cp, 1, &kashida)) && kashida && !FAILED(face->GetDesignGlyphMetrics(&kashida, 1, &gm, FALSE))) {
-            face->GetMetrics(&fm);
-            width = fm.designUnitsPerEm ? (double)gm.advanceWidth * em / fm.designUnitsPerEm : 0;
+        HRESULT hr1, hr2;
+        { tt::CallOut app; hr1 = face->GetGlyphIndices(&cp, 1, &kashida); }
+        if (!FAILED(hr1) && kashida) {
+            { tt::CallOut app; hr2 = face->GetDesignGlyphMetrics(&kashida, 1, &gm, FALSE); }
+            if (!FAILED(hr2)) {
+                { tt::CallOut app; face->GetMetrics(&fm); }
+                width = fm.designUnitsPerEm ? (double)gm.advanceWidth * em / fm.designUnitsPerEm : 0;
+            }
         }
     }
     std::vector<UINT16> insert(glyph_count, 0);   /* kashidas after each glyph */
@@ -812,10 +832,15 @@ HRESULT WINAPI DWriteTextAnalyzer2::GetGlyphOrientationTransform(int angle, BOOL
 HRESULT WINAPI DWriteTextAnalyzer2::GetTypographicFeatures(IDWriteFontFace *face, DWRITE_SCRIPT_ANALYSIS_ sa, const WCHAR *locale, UINT32 max_tags,
     UINT32 *actual_tags, UINT32 *tags)
 {
-    if (!actual_tags) return E_INVALIDARG;
+    if (!actual_tags || !tt_mem_writable(actual_tags, sizeof *actual_tags)) return E_INVALIDARG;
     *actual_tags = 0;
     const ScriptInfo *si = script_info(sa.script);
-    if (!face || !si || (max_tags && !tags)) return E_INVALIDARG;
+    if (!face || !tt_probe_com_iface(face, 18, true) || !si) return E_INVALIDARG;
+    if (max_tags) {
+        size_t tcb = 0;
+        if (!tags || !tt::checked_mul((size_t)max_tags, sizeof(UINT32), &tcb) || !tt_mem_writable(tags, tcb))
+            return E_INVALIDARG;
+    }
     UINT32 st[5], lt[4];
     unsigned ns = script_tags(si, st), nl = language_tags(locale, lt);
     std::vector<UINT32> found;
@@ -835,7 +860,7 @@ HRESULT WINAPI DWriteTextAnalyzer2::CheckTypographicFeature(IDWriteFontFace *fac
     UINT32 glyph_count, const UINT16 *glyphs, UINT8 *applies)
 {
     const ScriptInfo *si = script_info(sa.script);
-    if (!face || !si || (glyph_count && (!glyphs || !applies))) return E_INVALIDARG;
+    if (!face || !tt_probe_com_iface(face, 18, true) || !si || (glyph_count && (!glyphs || !applies))) return E_INVALIDARG;
     if (!glyph_count) return S_OK;
     if (glyph_count > DWRITE_MAX_GLYPHS) return E_OUTOFMEMORY;
     size_t gcb = 0;
