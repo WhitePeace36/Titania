@@ -18,6 +18,7 @@
 #include "crypt_int.h"
 #include "nt_io.h"
 #include "util/base64.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/http_url.h"
 #include "util/http_verb.h"
@@ -3391,46 +3392,70 @@ static bool winhttp_escape_u16(const std::u16string &in, std::u16string &out)
 }
 static WINAPI BOOL tt_WinHttpCreateUrl(tt_url_components<WCHAR> *uc, DWORD flags, WCHAR *out, DWORD *len)
 {
-    if (!uc || !len || uc->dwStructSize != sizeof *uc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!out && *len > 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!uc->lpszUserName && uc->lpszPassword) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    auto comp_u16 = [](const WCHAR *s, DWORD n) {
-        if (!s) return std::u16string();
-        size_t k = n ? (size_t)n : tt_wcslen(s);
-        std::u16string r(k, u'\0');
-        for (size_t i = 0; i < k; i++) r[i] = (char16_t)s[i];
-        return r;
+    if (!uc || !len || !tt_mem_readable(uc, sizeof *uc) || !tt_mem_writable(len, sizeof *len)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    tt_url_components<WCHAR> ucv{};
+    DWORD cap = 0;
+    if (!tt_peek_copy(&ucv, uc, sizeof ucv) || !tt_peek_copy(&cap, len, sizeof cap) || ucv.dwStructSize != sizeof ucv) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    if (!out && cap > 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!ucv.lpszUserName && ucv.lpszPassword) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    constexpr DWORD MAX_COMP_LEN = 16u << 20;
+    auto comp_u16 = [](const WCHAR *s, DWORD n, std::u16string &r) -> bool {
+        r.clear();
+        if (!s) return true;
+        if (n > MAX_COMP_LEN) return false;
+        size_t k = 0;
+        if (n) {
+            if (!tt_safe_wcsnlen(s, n, &k)) return false;
+        } else {
+            if (!tt_safe_cwcsnlen(s, MAX_COMP_LEN + 1, &k)) return false;
+        }
+        if (k) {
+            r.resize(k);
+            if (!tt_peek_copy(r.data(), s, k * sizeof(WCHAR))) { r.clear(); return false; }
+        }
+        return true;
     };
-    std::u16string scheme = comp_u16(uc->lpszScheme, uc->dwSchemeLength);
+    std::u16string scheme, user, pass, host, path, extra;
+    if (!comp_u16(ucv.lpszScheme, ucv.dwSchemeLength, scheme) ||
+        !comp_u16(ucv.lpszHostName, ucv.dwHostNameLength, host) ||
+        !comp_u16(ucv.lpszUrlPath, ucv.dwUrlPathLength, path) ||
+        !comp_u16(ucv.lpszExtraInfo, ucv.dwExtraInfoLength, extra)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
     bool explicit_scheme = !scheme.empty();
-    if (scheme.empty()) scheme = uc->nScheme == 2 ? u"https" : uc->nScheme == 3 ? u"ftp" : u"http";
+    if (scheme.empty()) scheme = ucv.nScheme == 2 ? u"https" : ucv.nScheme == 3 ? u"ftp" : u"http";
     std::string scheme_lo;
     for (char16_t c : scheme) scheme_lo.push_back(c < 128u ? (char)tolower((unsigned char)c) : '\xFF');
     std::u16string u = scheme + u"://";
     /* Win11 26100: ICU_REJECT_USERPWD drops the user and password of an http(s) URL instead of failing */
     bool drop_userpwd = (flags & 0x4000u /* ICU_REJECT_USERPWD */) && (scheme_lo == "http" || scheme_lo == "https");
-    if (uc->lpszUserName && !drop_userpwd) {
-        u += comp_u16(uc->lpszUserName, uc->dwUserNameLength);
-        if (uc->lpszPassword) {
+    if (ucv.lpszUserName && !drop_userpwd) {
+        if (!comp_u16(ucv.lpszUserName, ucv.dwUserNameLength, user) ||
+            (ucv.lpszPassword && !comp_u16(ucv.lpszPassword, ucv.dwPasswordLength, pass))) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+        }
+        u += user;
+        if (ucv.lpszPassword) {
             u.push_back(u':');
-            u += comp_u16(uc->lpszPassword, uc->dwPasswordLength);
+            u += pass;
         }
         u.push_back(u'@');
     }
-    std::u16string host = comp_u16(uc->lpszHostName, uc->dwHostNameLength);
     bool v6 = host.find(u':') != std::u16string::npos && host[0] != u'[';
     u += v6 ? u"[" + host + u"]" : host;   /* Win11 26100: an IPv6 literal gets its brackets back */
     int def = scheme_lo == "https" ? 443 : scheme_lo == "http" ? 80 : 0;   /* ftp's 21 is written out (Win11 26100) */
     /* Win11 26100: "h:0" without a scheme string (except nScheme FTP) or with nScheme HTTP/HTTPS; no host, no port */
-    bool emit_port = !host.empty() && ((uc->nPort && uc->nPort != def) ||
-                                       (uc->nPort == 0 && ((!explicit_scheme && uc->nScheme != 3) || uc->nScheme == 1 || uc->nScheme == 2)));
+    bool emit_port = !host.empty() && ((ucv.nPort && ucv.nPort != def) ||
+                                       (ucv.nPort == 0 && ((!explicit_scheme && ucv.nScheme != 3) || ucv.nScheme == 1 || ucv.nScheme == 2)));
     if (emit_port) {
-        std::string ps = std::to_string(uc->nPort);
+        std::string ps = std::to_string(ucv.nPort);
         u.push_back(u':');
         for (char c : ps) u.push_back((char16_t)c);
     }
-    std::u16string path = comp_u16(uc->lpszUrlPath, uc->dwUrlPathLength);
-    std::u16string extra = comp_u16(uc->lpszExtraInfo, uc->dwExtraInfoLength);
     if (flags & 0x80000000u /* ICU_ESCAPE */) {
         std::u16string ep, ee;
         if (!winhttp_escape_u16(path, ep) || !winhttp_escape_u16(extra, ee)) {
@@ -3441,10 +3466,14 @@ static WINAPI BOOL tt_WinHttpCreateUrl(tt_url_components<WCHAR> *uc, DWORD flags
         extra = std::move(ee);
     }
     /* Win11 26100: after a user or host, a given path ("" too) starts with '/'; no path, no slash */
-    if (u.size() > scheme.size() + 3 && uc->lpszUrlPath && (path.empty() || path[0] != u'/')) u.push_back(u'/');
+    if (u.size() > scheme.size() + 3 && ucv.lpszUrlPath && (path.empty() || path[0] != u'/')) u.push_back(u'/');
     u += path + extra;
     size_t wl = u.size();
-    if (!out || *len < wl + 1) { *len = (DWORD)(wl + 1); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!out || cap < wl + 1) { *len = (DWORD)(wl + 1); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    size_t out_bytes = 0;
+    if (!tt::checked_mul(wl + 1, sizeof(WCHAR), &out_bytes) || !tt_mem_writable(out, out_bytes)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
     for (size_t i = 0; i < wl; i++) out[i] = (WCHAR)u[i];
     out[wl] = 0;
     *len = (DWORD)wl;
@@ -3585,29 +3614,38 @@ static WINAPI DWORD tt_WinHttpAddRequestHeadersEx(void *req, DWORD modifiers, ui
     href h = get(req, K_REQUEST);
     if (!h) return tt_get_last_error();
     if (!count) return 0;
+    if (!headers) return ERROR_INVALID_PARAMETER;
+    constexpr DWORD MAX_EXT_HEADERS = 65536u;
+    constexpr size_t MAX_COMBINED_CHARS = 16u << 20;
+    if (count > MAX_EXT_HEADERS) return ERROR_NOT_ENOUGH_MEMORY;
     size_t bytes = 0;
-    if (!headers || __builtin_mul_overflow((size_t)count, sizeof(WinHttpExtHeader_), &bytes) || !tt_mem_readable(headers, bytes))
+    if (__builtin_mul_overflow((size_t)count, sizeof(WinHttpExtHeader_), &bytes) || !tt_mem_readable(headers, bytes))
         return ERROR_INVALID_PARAMETER;
     bool ansi = (flags & 1u /* WINHTTP_EXTENDED_HEADER_FLAG_UNICODE == 0 */) == 0;
     std::u16string combined;
     for (DWORD i = 0; i < count; i++) {
-        if (!headers[i].name) return ERROR_INVALID_PARAMETER;
+        WinHttpExtHeader_ hdr{};
+        if (!tt_peek_copy(&hdr, &headers[i], sizeof hdr) || !hdr.name) return ERROR_INVALID_PARAMETER;
         std::string n8, v8;
         if (ansi) {
             size_t nl = 0, vl = 0;
-            if (!tt_safe_cstrnlen((const char *)headers[i].name, 8192, &nl)) return ERROR_INVALID_PARAMETER;
-            n8.assign((const char *)headers[i].name, nl);
-            if (headers[i].value) {
-                if (!tt_safe_cstrnlen((const char *)headers[i].value, 32768, &vl)) return ERROR_INVALID_PARAMETER;
-                v8.assign((const char *)headers[i].value, vl);
+            if (!tt_safe_cstrnlen((const char *)hdr.name, 8192, &nl)) return ERROR_INVALID_PARAMETER;
+            n8.assign((const char *)hdr.name, nl);
+            if (hdr.value) {
+                if (!tt_safe_cstrnlen((const char *)hdr.value, 32768, &vl)) return ERROR_INVALID_PARAMETER;
+                v8.assign((const char *)hdr.value, vl);
             }
         } else {
-            if (!safe_wstr_u8((const WCHAR *)headers[i].name, n8, 8192)) return ERROR_INVALID_PARAMETER;
-            if (headers[i].value && !safe_wstr_u8((const WCHAR *)headers[i].value, v8, 32768)) return ERROR_INVALID_PARAMETER;
+            if (!safe_wstr_u8((const WCHAR *)hdr.name, n8, 8192)) return ERROR_INVALID_PARAMETER;
+            if (hdr.value && !safe_wstr_u8((const WCHAR *)hdr.value, v8, 32768)) return ERROR_INVALID_PARAMETER;
         }
         std::string line = n8 + ": " + v8 + "\r\n";
         tt::U16 w(line.c_str());
-        combined.append((const char16_t *)w.c_str());
+        if (!w.c_str()) return ERROR_NOT_ENOUGH_MEMORY;
+        size_t wlen = tt_wcslen(w.c_str());
+        if (wlen > MAX_COMBINED_CHARS || combined.size() > MAX_COMBINED_CHARS - wlen)
+            return ERROR_NOT_ENOUGH_MEMORY;
+        combined.append((const char16_t *)w.c_str(), wlen);
     }
     if (combined.empty()) return 0;
     return tt_WinHttpAddRequestHeaders(req, (const WCHAR *)combined.c_str(), (DWORD)combined.size(), modifiers) ? 0 : tt_get_last_error();

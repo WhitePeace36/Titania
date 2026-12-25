@@ -1614,6 +1614,17 @@ static WINAPI WahHandleContext_ *tt_WahInsertHandleContext(void *table, WahHandl
     wah_table_release(wt);
     return prev;
 }
+/* Fault-safe atomic increment on guest memory under wt->mu (tt_peek_table prevents fatal lock fault). */
+static inline __attribute__((always_inline)) bool wah_atomic_inc_guest(LONG *p)
+{
+    static_assert(sizeof(LONG) == 4);
+    __asm__ goto("1: lock incl (%0)\n"
+                 ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
+                 : : "r"(p) : "memory", "cc" : fault);
+    return true;
+fault:
+    return false;
+}
 static WINAPI WahHandleContext_ *tt_WahReferenceContextByHandle(void *table, HANDLE h)
 {
     WahContextTable *wt = wah_table_get(table);
@@ -1621,8 +1632,8 @@ static WINAPI WahHandleContext_ *tt_WahReferenceContextByHandle(void *table, HAN
     pthread_mutex_lock(&wt->mu);
     auto it = wt->entries.find(h);
     WahHandleContext_ *ctx = (it != wt->entries.end()) ? it->second : nullptr;
-    if (ctx && user_writable(&ctx->RefCount, sizeof(LONG)))
-        __atomic_add_fetch(&ctx->RefCount, 1, __ATOMIC_ACQ_REL);
+    if (ctx && !wah_atomic_inc_guest(&ctx->RefCount))
+        ctx = nullptr;
     pthread_mutex_unlock(&wt->mu);
     wah_table_release(wt);
     return ctx;

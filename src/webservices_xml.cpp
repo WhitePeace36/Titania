@@ -1423,14 +1423,32 @@ static bool resolve_dict_id(uint32_t rawId, const WS_XML_DICTIONARY *staticDict,
     if (isBuiltin) table = *d;
     else if (!ws_take(d, &table)) return false;
     if (idx >= table.stringCount || !table.strings) return false;
-    const WS_XML_STRING *sp = &table.strings[idx];
-    if (!isBuiltin && !take_xml_string(sp, entry)) return false;
-    if (sp->bytes && sp->length > 0)
-        out.assign((const char *)sp->bytes, sp->length);
-    else
+    size_t elemOff = 0;
+    if (!tt::checked_mul((size_t)idx, sizeof(WS_XML_STRING), &elemOff) ||
+        (uintptr_t)table.strings + elemOff < (uintptr_t)table.strings)
+        return false;
+    const WS_XML_STRING *sp = (const WS_XML_STRING *)((const BYTE *)table.strings + elemOff);
+    const WS_XML_STRING *src = sp;
+    if (!isBuiltin) {
+        if (!ws_take(sp, &entry) || entry.length > kMaxXmlInputBytes) return false;
+        src = &entry;
+    }
+    if (src->length > 0) {
+        if (!src->bytes) return false;
+        if (isBuiltin) {
+            out.assign((const char *)src->bytes, src->length);
+        } else {
+            out.resize(src->length);
+            if (!tt_peek_copy(out.data(), src->bytes, src->length)) {
+                out.clear();
+                return false;
+            }
+        }
+    } else {
         out.clear();
+    }
     if (dictOut) *dictOut = d;
-    if (idOut) *idOut = sp->id;
+    if (idOut) *idOut = src->id;
     return true;
 }
 
@@ -5953,6 +5971,9 @@ static HRESULT read_struct_content(WS_XML_READER *reader, const WS_STRUCT_DESCRI
                 return E_INVALIDARG;
             bool itemPtr = (f->options & (WS_FIELD_NILLABLE_ITEM | WS_FIELD_POINTER)) != 0;
             ULONG slotSz = itemPtr ? (ULONG)sizeof(void *) : itemSz;
+            if (!slotSz) return E_INVALIDARG;
+            WS_ITEM_RANGE range{};
+            bool hasRange = ws_take(f->itemRange, &range);
             std::vector<uint8_t> itemsBuf;
             ULONG count = 0;
             while (true) {
@@ -5960,8 +5981,13 @@ static HRESULT read_struct_content(WS_XML_READER *reader, const WS_STRUCT_DESCRI
                 HRESULT hr = WsReadToStartElement(reader, itemLoc, itemNs, &found, error);
                 if (FAILED(hr)) return hr;
                 if (!found) break;
+                if (hasRange && range.maxItemCount && count >= range.maxItemCount)
+                    return WS_E_INVALID_FORMAT;
                 size_t curOff = itemsBuf.size();
-                itemsBuf.resize(curOff + slotSz, 0);
+                size_t nextSz = 0;
+                if (!tt::checked_add(curOff, (size_t)slotSz, &nextSz) || nextSz > kMaxXmlInputBytes)
+                    return WS_E_QUOTA_EXCEEDED;
+                itemsBuf.resize(nextSz, 0);
                 WS_ELEMENT_DESCRIPTION ed{ (WS_XML_STRING *)itemLoc, (WS_XML_STRING *)itemNs, f->type, f->typeDescription };
                 WS_READ_OPTION ropt = (f->options & WS_FIELD_NILLABLE_ITEM) ? WS_READ_NILLABLE_POINTER
                     : ((f->options & WS_FIELD_POINTER) ? WS_READ_REQUIRED_POINTER : WS_READ_REQUIRED_VALUE);
@@ -5973,10 +5999,8 @@ static HRESULT read_struct_content(WS_XML_READER *reader, const WS_STRUCT_DESCRI
                 HRESULT hr = WsReadEndElement(reader, error);
                 if (FAILED(hr)) return hr;
             }
-            if (WS_ITEM_RANGE range; ws_take(f->itemRange, &range)) {
-                if (count < range.minItemCount || (range.maxItemCount && count > range.maxItemCount))
-                    return WS_E_INVALID_FORMAT;
-            }
+            if (hasRange && (count < range.minItemCount || (range.maxItemCount && count > range.maxItemCount)))
+                return WS_E_INVALID_FORMAT;
             memcpy((BYTE *)dst + f->countOffset, &count, sizeof(ULONG));
             void *arrPtr = nullptr;
             if (count > 0) {

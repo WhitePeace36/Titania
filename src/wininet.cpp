@@ -3270,19 +3270,24 @@ static WINAPI BOOL tt_InternetCrackUrlW(const WCHAR *url, DWORD n, DWORD flags, 
 static WINAPI BOOL tt_InternetCrackUrlA(const char *url, DWORD n, DWORD flags, url_components<char> *uc)
 { return internet_crack_url(url, n, flags, uc); }
 /* InternetCreateUrl: components back into a URL */
-template <class C> static std::string comp(const C *s, DWORD n) { if (!s) return ""; if (!n) n = (DWORD)clen(s); return sizeof(C) == 1 ? a8((const char *)s, (int)n) : u8((const WCHAR *)s, (int)n); }
-template <class C> static std::vector<C> comp_raw(const C *s, DWORD n)
+constexpr DWORD MAX_INET_URL_COMP_LEN = 16u << 20;
+template <class C> static bool comp_raw(const C *s, DWORD n, std::vector<C> &r)
 {
-    std::vector<C> r;
-    if (!s) return r;
-    if (!n) {
-        size_t l = clen(s);
-        r.assign(s, s + l);
-        return r;
+    r.clear();
+    if (!s) return true;
+    if (n > MAX_INET_URL_COMP_LEN) return false;
+    size_t l = 0;
+    if (n) {
+        if (!tt_safe_strnlen(s, sizeof(C), n, &l)) return false;
+    } else {
+        if (!tt_safe_strnlen(s, sizeof(C), MAX_INET_URL_COMP_LEN + 1, &l) || l > MAX_INET_URL_COMP_LEN)
+            return false;
     }
-    r.resize(n, 0);
-    for (DWORD i = 0; i < n && s[i]; i++) r[i] = s[i];
-    return r;
+    if (l) {
+        r.resize(l);
+        if (!tt_peek_copy(r.data(), s, l * sizeof(C))) { r.clear(); return false; }
+    }
+    return true;
 }
 template <class C> static void append_ascii(std::vector<C> &dst, const std::string &s)
 {
@@ -3290,48 +3295,65 @@ template <class C> static void append_ascii(std::vector<C> &dst, const std::stri
 }
 template <class C> static BOOL create_url(url_components<C> *uc, DWORD flags, C *out, DWORD *len)
 {
-    if (!uc || !len || uc->dwStructSize != sizeof *uc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (uc->lpszPassword && !uc->lpszUserName) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    constexpr DWORD MAX_COMP_LEN = 16u << 20;
-    if (uc->dwSchemeLength > MAX_COMP_LEN || uc->dwHostNameLength > MAX_COMP_LEN ||
-        uc->dwUserNameLength > MAX_COMP_LEN || uc->dwPasswordLength > MAX_COMP_LEN ||
-        uc->dwUrlPathLength > MAX_COMP_LEN || uc->dwExtraInfoLength > MAX_COMP_LEN) {
+    if (!uc || !len || !tt_mem_readable(uc, sizeof *uc) || !tt_mem_writable(len, sizeof *len)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    url_components<C> ucv{};
+    DWORD cap = 0;
+    if (!tt_peek_copy(&ucv, uc, sizeof ucv) || !tt_peek_copy(&cap, len, sizeof cap) || ucv.dwStructSize != sizeof ucv) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    if (ucv.lpszPassword && !ucv.lpszUserName) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (ucv.dwSchemeLength > MAX_INET_URL_COMP_LEN || ucv.dwHostNameLength > MAX_INET_URL_COMP_LEN ||
+        ucv.dwUserNameLength > MAX_INET_URL_COMP_LEN || ucv.dwPasswordLength > MAX_INET_URL_COMP_LEN ||
+        ucv.dwUrlPathLength > MAX_INET_URL_COMP_LEN || ucv.dwExtraInfoLength > MAX_INET_URL_COMP_LEN) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
     static const char *const s_names[] = { "", "ftp", "gopher", "http", "https", "file", "news", "mailto", "socks", "javascript", "vbscript", "res" };
-    std::string scheme = comp(uc->lpszScheme, uc->dwSchemeLength);
+    std::vector<C> v_scheme, v_host, v_path, v_extra;
+    if (!comp_raw(ucv.lpszScheme, ucv.dwSchemeLength, v_scheme) ||
+        !comp_raw(ucv.lpszHostName, ucv.dwHostNameLength, v_host) ||
+        !comp_raw(ucv.lpszUrlPath, ucv.dwUrlPathLength, v_path) ||
+        !comp_raw(ucv.lpszExtraInfo, ucv.dwExtraInfoLength, v_extra)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    std::string scheme = v_scheme.empty() ? std::string()
+        : (sizeof(C) == 1 ? a8((const char *)v_scheme.data(), (int)v_scheme.size())
+                          : u8((const WCHAR *)v_scheme.data(), (int)v_scheme.size()));
     if (scheme.empty()) {
-        if (uc->nScheme < 1 || uc->nScheme >= 12) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        scheme = s_names[uc->nScheme];
+        if (ucv.nScheme < 1 || ucv.nScheme >= 12) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        scheme = s_names[ucv.nScheme];
     }
     std::string lscheme = scheme;
     for (char &ch : lscheme) ch = (char)tt_ascii_tolower((unsigned char)ch);
-    std::vector<C> v_scheme = uc->lpszScheme ? comp_raw(uc->lpszScheme, uc->dwSchemeLength) : std::vector<C>{};
     if (v_scheme.empty()) append_ascii(v_scheme, scheme);
-    std::vector<C> v_host = comp_raw(uc->lpszHostName, uc->dwHostNameLength);
-    std::vector<C> v_path = comp_raw(uc->lpszUrlPath, uc->dwUrlPathLength);
-    std::vector<C> v_extra = comp_raw(uc->lpszExtraInfo, uc->dwExtraInfoLength);
     bool hier = !v_host.empty() || lscheme == "http" || lscheme == "https" || lscheme == "ftp" || lscheme == "gopher" || lscheme == "file";
     std::vector<C> w;
     w.insert(w.end(), v_scheme.begin(), v_scheme.end());
     w.push_back((C)':');
     if (hier) {
         w.push_back((C)'/'); w.push_back((C)'/');
-        if (uc->lpszUserName) {
-            std::vector<C> v_user = comp_raw(uc->lpszUserName, uc->dwUserNameLength);
+        if (ucv.lpszUserName) {
+            std::vector<C> v_user;
+            if (!comp_raw(ucv.lpszUserName, ucv.dwUserNameLength, v_user)) {
+                tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+            }
             w.insert(w.end(), v_user.begin(), v_user.end());
-            if (uc->lpszPassword) {
+            if (ucv.lpszPassword) {
+                std::vector<C> v_pass;
+                if (!comp_raw(ucv.lpszPassword, ucv.dwPasswordLength, v_pass)) {
+                    tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+                }
                 w.push_back((C)':');
-                std::vector<C> v_pass = comp_raw(uc->lpszPassword, uc->dwPasswordLength);
                 w.insert(w.end(), v_pass.begin(), v_pass.end());
             }
             w.push_back((C)'@');
         }
         w.insert(w.end(), v_host.begin(), v_host.end());
         int def = lscheme == "https" ? 443 : lscheme == "http" ? 80 : lscheme == "ftp" ? 21 : 0;
-        if (uc->nPort != def) {   /* port 0 of http/https/ftp too: "ftp://h:0/" (Win11 26100) */
+        if (ucv.nPort != def) {   /* port 0 of http/https/ftp too: "ftp://h:0/" (Win11 26100) */
             w.push_back((C)':');
-            append_ascii(w, std::to_string(uc->nPort));
+            append_ascii(w, std::to_string(ucv.nPort));
         }
         if (!v_path.empty() && v_path[0] != (C)'/') w.push_back((C)'/');
     }
@@ -3350,7 +3372,11 @@ template <class C> static BOOL create_url(url_components<C> *uc, DWORD flags, C 
     /* *len counts characters on input and on success (without the NUL), but the size it asks for is in
      * bytes, NUL included: InternetCreateUrlW wants twice the characters (MSDN; Windows' own A version
      * halves it) */
-    if (!out || *len < w.size() + 1) { *len = (DWORD)((w.size() + 1) * sizeof(C)); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!out || cap < w.size() + 1) { *len = (DWORD)((w.size() + 1) * sizeof(C)); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    size_t out_bytes = 0;
+    if (!tt::checked_mul(w.size() + 1, sizeof(C), &out_bytes) || !tt_mem_writable(out, out_bytes)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
     for (size_t i = 0; i < w.size(); i++) out[i] = w[i];
     out[w.size()] = 0; *len = (DWORD)w.size();
     tt_set_last_error(0);
@@ -9382,6 +9408,13 @@ static WINAPI DWORD tt_HttpWebSocketSend(void *h, DWORD type, void *buf, DWORD l
 {
     (void)type;
     if (len && (!buf || !tt_mem_readable(buf, len))) return ERROR_INVALID_PARAMETER;
+    size_t csz = len < 65536u ? (size_t)len : 65536u;
+    std::unique_ptr<char[]> bounce;
+    if (csz) {
+        bounce.reset(new (std::nothrow) char[csz]);
+        if (!bounce) return ERROR_NOT_ENOUGH_MEMORY;
+        if (!tt_peek_copy(bounce.get(), buf, csz)) return ERROR_INVALID_PARAMETER;
+    }
     InetWsObj *ws = nullptr;
     pthread_mutex_lock(&g_inet_ext_mu);
     if (g_ws_handles) {
@@ -9393,17 +9426,35 @@ static WINAPI DWORD tt_HttpWebSocketSend(void *h, DWORD type, void *buf, DWORD l
     }
     pthread_mutex_unlock(&g_inet_ext_mu);
     if (!ws) return ERROR_INVALID_HANDLE;
+    bool ok = true;
+    bool bad_buf = false;
     pthread_mutex_lock(&ws->send_mu);
-    bool ok = tt_ws_send_all(ws->conn, buf, len);
+    if (!len) {
+        ok = tt_ws_send_all(ws->conn, nullptr, 0);
+    } else {
+        ok = tt_ws_send_all(ws->conn, bounce.get(), csz);
+        for (size_t off = csz; ok && off < len; ) {
+            size_t n = (size_t)len - off;
+            if (n > csz) n = csz;
+            if (!tt_peek_copy(bounce.get(), (const char *)buf + off, n)) {
+                bad_buf = true;
+                ok = false;
+                break;
+            }
+            ok = tt_ws_send_all(ws->conn, bounce.get(), n);
+            off += n;
+        }
+    }
     pthread_mutex_unlock(&ws->send_mu);
     ws_release(ws);
+    if (bad_buf) return ERROR_INVALID_PARAMETER;
     return ok ? 0 : 12030u /* ERROR_INTERNET_CONNECTION_ABORTED */;
 }
 static WINAPI DWORD tt_HttpWebSocketReceive(void *h, void *buf, DWORD len, DWORD *got, DWORD *type)
 {
     if (!buf || !len || !tt_mem_writable(buf, len) || !got || !tt_mem_writable(got, sizeof *got) || !type || !tt_mem_writable(type, sizeof *type))
         return ERROR_INVALID_PARAMETER;
-    *got = 0; *type = 0;
+    if (!tt_poke(got, (DWORD)0) || !tt_poke(type, (DWORD)0)) return ERROR_INVALID_PARAMETER;
     InetWsObj *ws = nullptr;
     pthread_mutex_lock(&g_inet_ext_mu);
     if (g_ws_handles) {
@@ -9415,24 +9466,32 @@ static WINAPI DWORD tt_HttpWebSocketReceive(void *h, void *buf, DWORD len, DWORD
     }
     pthread_mutex_unlock(&g_inet_ext_mu);
     if (!ws) return ERROR_INVALID_HANDLE;
-    long r = tt_ws_recv_some(ws->conn, buf, len);
+    size_t csz = len < 65536u ? (size_t)len : 65536u;
+    std::unique_ptr<char[]> bounce(new (std::nothrow) char[csz]);
+    if (!bounce) { ws_release(ws); return ERROR_NOT_ENOUGH_MEMORY; }
+    long r = tt_ws_recv_some(ws->conn, bounce.get(), csz);
     ws_release(ws);
     if (r < 0) return 12030u /* ERROR_INTERNET_CONNECTION_ABORTED */;
-    *got = (DWORD)r;
+    if (r > 0 && !tt_poke_copy(buf, bounce.get(), (size_t)r)) return ERROR_INVALID_PARAMETER;
+    if (!tt_poke(got, (DWORD)r)) return ERROR_INVALID_PARAMETER;
     return 0;
 }
 static WINAPI DWORD tt_HttpWebSocketShutdown(void *h, USHORT status, void *reason, DWORD len)
 {
     if (len > 123 || (len && (!reason || !tt_mem_readable(reason, len)))) return ERROR_INVALID_PARAMETER;
+    char reason_buf[123];
+    if (len && !tt_peek_copy(reason_buf, reason, len)) return ERROR_INVALID_PARAMETER;
     pthread_mutex_lock(&g_inet_ext_mu);
     InetWsObj *ws = (g_ws_handles && g_ws_handles->count((uintptr_t)h)) ? (*g_ws_handles)[(uintptr_t)h] : nullptr;
-    if (ws) { ws->close_status = status; if (len) ws->close_reason.assign((const char *)reason, len); if (ws->conn) tt_ws_cancel(ws->conn); }
+    if (ws) { ws->close_status = status; if (len) ws->close_reason.assign(reason_buf, len); if (ws->conn) tt_ws_cancel(ws->conn); }
     pthread_mutex_unlock(&g_inet_ext_mu);
     return ws ? 0 : ERROR_INVALID_HANDLE;
 }
 static WINAPI DWORD tt_HttpWebSocketClose(void *h, USHORT status, void *reason, DWORD len)
 {
     if (len > 123 || (len && (!reason || !tt_mem_readable(reason, len)))) return ERROR_INVALID_PARAMETER;
+    char reason_buf[123];
+    if (len && !tt_peek_copy(reason_buf, reason, len)) return ERROR_INVALID_PARAMETER;
     bool found = false;
     pthread_mutex_lock(&g_inet_ext_mu);
     if (g_ws_handles) {
@@ -9440,7 +9499,7 @@ static WINAPI DWORD tt_HttpWebSocketClose(void *h, USHORT status, void *reason, 
         if (it != g_ws_handles->end()) {
             InetWsObj *ws = it->second;
             ws->close_status = status;
-            if (len) ws->close_reason.assign((const char *)reason, len);
+            if (len) ws->close_reason.assign(reason_buf, len);
             ws->closed = true;
             if (ws->conn) tt_ws_cancel(ws->conn);
             found = true;
@@ -9486,20 +9545,26 @@ static WINAPI DWORD tt_HttpOpenDependencyHandle(void *req, BOOL background, void
     *out_h = (void *)id;
     return 0;
 }
+static WINAPI void tt_HttpCloseDependencyHandle(void *h);
 static WINAPI DWORD tt_HttpDuplicateDependencyHandle(void *in_h, void **out_h)
 {
-    if (!out_h || !tt_mem_writable(out_h, sizeof *out_h)) return ERROR_INVALID_PARAMETER;
-    *out_h = nullptr;
+    if (!out_h || !tt_mem_writable(out_h, sizeof *out_h) || !tt_poke(out_h, (void *)nullptr))
+        return ERROR_INVALID_PARAMETER;
+    uintptr_t id = 0;
     pthread_mutex_lock(&g_inet_ext_mu);
     HttpDepObj *obj = (g_dep_handles && g_dep_handles->count((uintptr_t)in_h)) ? (*g_dep_handles)[(uintptr_t)in_h] : nullptr;
     if (obj) {
         obj->refs.fetch_add(1, std::memory_order_relaxed);
-        uintptr_t id = g_inet_ext_next++;
+        id = g_inet_ext_next++;
         (*g_dep_handles)[id] = obj;
-        *out_h = (void *)id;
     }
     pthread_mutex_unlock(&g_inet_ext_mu);
-    return obj ? 0 : ERROR_INVALID_HANDLE;
+    if (!obj) return ERROR_INVALID_HANDLE;
+    if (!tt_poke(out_h, (void *)id)) {
+        tt_HttpCloseDependencyHandle((void *)id);
+        return ERROR_INVALID_PARAMETER;
+    }
+    return 0;
 }
 static WINAPI void tt_HttpCloseDependencyHandle(void *h)
 {

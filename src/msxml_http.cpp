@@ -739,6 +739,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                 memcpy(&sa, v.parray, sizeof(sa));
                 if (sa.cDims < 1) return E_INVALIDARG;
                 ULONG n = sa.rgsabound[0].cElements;
+                if (n > TT_HTTP_UPLOAD_MAX) return E_OUTOFMEMORY;
                 const void *pv = sa.pvData;
                 if (n && (!pv || !tt_mem_readable(pv, n))) return E_INVALIDARG;
                 if (n) out.assign((const char *)pv, n);
@@ -774,7 +775,9 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     {
         *out = NULL;
         if (state != LOADING || !xfer_done) return E_FAIL;
-        tt_http_req *r = new tt_http_req();
+        if (data.size() > TT_HTTP_UPLOAD_MAX) return E_OUTOFMEMORY;
+        tt_http_req *r = new (std::nothrow) tt_http_req();
+        if (!r) return E_OUTOFMEMORY;
         r->method = method; r->url = url; r->user = user; r->pass = pass;
         r->headers = headers;
         auto has_hdr = [&](const char *nm) {
@@ -795,8 +798,8 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             r->upload_total = data.size();
             if (!r->upload_total) r->headers.push_back({ "Content-Length", "0" });
         }
+        if (!data.empty() && !tt_http_write(r, data.data(), data.size())) { delete r; return E_OUTOFMEMORY; }
         if (!tt_http_start(r)) { HRESULT hr = send_error(tt_http_get_err(r)); delete r; return hr; }
-        if (!data.empty()) tt_http_write(r, data.data(), data.size());
         *out = r;
         return S_OK;
     }

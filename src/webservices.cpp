@@ -721,30 +721,35 @@ HRESULT WINAPI WsCopyError(WS_ERROR *source, WS_ERROR *target) {
 
 HRESULT WINAPI WsGetErrorProperty(WS_ERROR *error, WS_ERROR_PROPERTY_ID id, void *value, ULONG valueSize) {
     if (!valid_error(error) || !value || !probe_write(value, valueSize)) return E_INVALIDARG;
-    pthread_mutex_lock(&error->lock);
+    ULONG strCount = 0;
+    HRESULT origCode = S_OK;
+    WORD langId = 0;
     HRESULT hr = S_OK;
+    pthread_mutex_lock(&error->lock);
     switch (id) {
         case WS_ERROR_PROPERTY_STRING_COUNT:
             if (valueSize != sizeof(ULONG)) hr = E_INVALIDARG;
-            else {
-                ULONG c = (ULONG)error->strings.size();
-                memcpy(value, &c, sizeof(ULONG));
-            }
+            else strCount = (ULONG)error->strings.size();
             break;
         case WS_ERROR_PROPERTY_ORIGINAL_ERROR_CODE:
             if (valueSize != sizeof(HRESULT)) hr = E_INVALIDARG;
-            else memcpy(value, &error->originalErrorCode, sizeof(HRESULT));
+            else origCode = error->originalErrorCode;
             break;
         case WS_ERROR_PROPERTY_LANGID:
             if (valueSize != sizeof(WORD)) hr = E_INVALIDARG;
-            else memcpy(value, &error->langId, sizeof(WORD));
+            else langId = error->langId;
             break;
         default:
             hr = E_INVALIDARG;
             break;
     }
     pthread_mutex_unlock(&error->lock);
-    return hr;
+    if (FAILED(hr)) return hr;
+    bool ok = true;
+    if (id == WS_ERROR_PROPERTY_STRING_COUNT) ok = tt_poke_copy(value, &strCount, sizeof(ULONG));
+    else if (id == WS_ERROR_PROPERTY_ORIGINAL_ERROR_CODE) ok = tt_poke_copy(value, &origCode, sizeof(HRESULT));
+    else if (id == WS_ERROR_PROPERTY_LANGID) ok = tt_poke_copy(value, &langId, sizeof(WORD));
+    return ok ? S_OK : E_INVALIDARG;
 }
 
 HRESULT WINAPI WsSetErrorProperty(WS_ERROR *error, WS_ERROR_PROPERTY_ID id, const void *value, ULONG valueSize) {
@@ -752,33 +757,28 @@ HRESULT WINAPI WsSetErrorProperty(WS_ERROR *error, WS_ERROR_PROPERTY_ID id, cons
     if (id == WS_ERROR_PROPERTY_LANGID) return WS_E_INVALID_OPERATION;
     if (id == WS_ERROR_PROPERTY_STRING_COUNT) return E_INVALIDARG;
     if (!value || !probe_read(value, valueSize)) return E_INVALIDARG;
+    if (id != WS_ERROR_PROPERTY_ORIGINAL_ERROR_CODE || valueSize != sizeof(HRESULT)) return E_INVALIDARG;
+    HRESULT origCode = S_OK;
+    if (!tt_peek_copy(&origCode, value, sizeof(HRESULT))) return E_INVALIDARG;
     pthread_mutex_lock(&error->lock);
-    HRESULT hr = S_OK;
-    switch (id) {
-        case WS_ERROR_PROPERTY_ORIGINAL_ERROR_CODE:
-            if (valueSize != sizeof(HRESULT)) hr = E_INVALIDARG;
-            else memcpy(&error->originalErrorCode, value, sizeof(HRESULT));
-            break;
-        default:
-            hr = E_INVALIDARG;
-            break;
-    }
+    error->originalErrorCode = origCode;
     pthread_mutex_unlock(&error->lock);
-    return hr;
+    return S_OK;
 }
 
 HRESULT WINAPI WsGetErrorString(WS_ERROR *error, ULONG index, WS_STRING *string) {
     if (!valid_error(error) || !probe_write_t(string)) return E_INVALIDARG;
+    WS_STRING out{};
     pthread_mutex_lock(&error->lock);
     if (index >= error->strings.size()) {
         pthread_mutex_unlock(&error->lock);
         return E_INVALIDARG;
     }
     auto &s = error->strings[error->strings.size() - 1 - index];
-    string->length = (ULONG)s.size();
-    string->chars = (WCHAR *)s.c_str();
+    out.length = (ULONG)s.size();
+    out.chars = (WCHAR *)s.c_str();
     pthread_mutex_unlock(&error->lock);
-    return S_OK;
+    return tt_poke_copy(string, &out, sizeof(out)) ? S_OK : E_INVALIDARG;
 }
 
 HRESULT WINAPI WsAddErrorString(WS_ERROR *error, const WS_STRING *string) {
@@ -796,30 +796,35 @@ HRESULT WINAPI WsAddErrorString(WS_ERROR *error, const WS_STRING *string) {
 HRESULT WINAPI WsGetFaultErrorProperty(WS_ERROR *error, WS_FAULT_ERROR_PROPERTY_ID id,
                                        void *value, ULONG valueSize) {
     if (!valid_error(error) || !value || !probe_write(value, valueSize)) return E_INVALIDARG;
-    pthread_mutex_lock(&error->lock);
+    WS_FAULT *fp = nullptr;
+    WS_XML_STRING action{};
+    WS_XML_BUFFER *hdr = nullptr;
     HRESULT hr = S_OK;
+    pthread_mutex_lock(&error->lock);
     switch (id) {
         case WS_FAULT_ERROR_PROPERTY_FAULT:
             if (valueSize != sizeof(WS_FAULT *)) hr = E_INVALIDARG;
-            else {
-                WS_FAULT *fp = error->hasFault ? &error->fault : nullptr;
-                memcpy(value, &fp, sizeof(WS_FAULT *));
-            }
+            else fp = error->hasFault ? &error->fault : nullptr;
             break;
         case WS_FAULT_ERROR_PROPERTY_ACTION:
             if (valueSize != sizeof(WS_XML_STRING)) hr = E_INVALIDARG;
-            else memcpy(value, &error->faultAction, sizeof(WS_XML_STRING));
+            else action = error->faultAction;
             break;
         case WS_FAULT_ERROR_PROPERTY_HEADER:
             if (valueSize != sizeof(WS_XML_BUFFER *)) hr = E_INVALIDARG;
-            else memcpy(value, &error->faultHeader, sizeof(WS_XML_BUFFER *));
+            else hdr = error->faultHeader;
             break;
         default:
             hr = E_INVALIDARG;
             break;
     }
     pthread_mutex_unlock(&error->lock);
-    return hr;
+    if (FAILED(hr)) return hr;
+    bool ok = true;
+    if (id == WS_FAULT_ERROR_PROPERTY_FAULT) ok = tt_poke_copy(value, &fp, sizeof(WS_FAULT *));
+    else if (id == WS_FAULT_ERROR_PROPERTY_ACTION) ok = tt_poke_copy(value, &action, sizeof(WS_XML_STRING));
+    else if (id == WS_FAULT_ERROR_PROPERTY_HEADER) ok = tt_poke_copy(value, &hdr, sizeof(WS_XML_BUFFER *));
+    return ok ? S_OK : E_INVALIDARG;
 }
 
 HRESULT WINAPI WsSetFaultErrorProperty(WS_ERROR *error, WS_FAULT_ERROR_PROPERTY_ID id,

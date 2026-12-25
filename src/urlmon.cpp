@@ -29,6 +29,7 @@
 #include "util/fd_io.h"
 #include "util/file_save.h"
 #include "util/fnv1a.h"
+#include "util/guest_copy.h"
 #include "util/guid.h"
 #include "util/save_beside.h"
 #include "util/str_conv.h"
@@ -12168,16 +12169,22 @@ static WINAPI HRESULT tt_GetSoftwareUpdateInfo(const WCHAR *szDistUnit, SOFTDIST
     if (sz < sizeof(SOFTDISTINFO_) || !tt_mem_writable(psdi, sizeof(SOFTDISTINFO_))) return E_INVALIDARG_;
     std::u16string unit;
     if (!read_guest_wstr(szDistUnit, unit)) return E_INVALIDARG_;
+    SoftDistAdState found_state{};
+    bool found = false;
     pthread_mutex_lock(&g_urlmon_ext_lock);
     auto it = g_softdist_ads.find(unit);
     if (it != g_softdist_ads.end()) {
-        psdi->dwAdState = it->second.ad_state;
-        psdi->dwAdvertisedVersionMS = it->second.ver_ms;
-        psdi->dwAdvertisedVersionLS = it->second.ver_ls;
-        pthread_mutex_unlock(&g_urlmon_ext_lock);
-        return S_OK;
+        found_state = it->second;
+        found = true;
     }
     pthread_mutex_unlock(&g_urlmon_ext_lock);
+    if (found) {
+        if (!tt_poke(&psdi->dwAdState, found_state.ad_state) ||
+            !tt_poke(&psdi->dwAdvertisedVersionMS, found_state.ver_ms) ||
+            !tt_poke(&psdi->dwAdvertisedVersionLS, found_state.ver_ls))
+            return E_POINTER;
+        return S_OK;
+    }
     return S_FALSE;
 }
 
