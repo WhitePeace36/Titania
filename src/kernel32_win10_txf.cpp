@@ -1295,13 +1295,30 @@ struct PkgVirtCtx {
 };
 static pthread_mutex_t g_pvc_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<uintptr_t, PkgVirtCtx *> g_pvc_map;
+static bool g_pvc_alive = true;
+struct PvcAliveGuard {
+    ~PvcAliveGuard() { __atomic_store_n(&g_pvc_alive, false, __ATOMIC_RELEASE); }
+};
+static PvcAliveGuard g_pvc_alive_guard;
 static uintptr_t g_pvc_next_id = 0x50560001u;
 
 struct PvcActiveFrame {
     ULONG_PTR cookie;
     uintptr_t handle_key;
 };
-static thread_local std::vector<PvcActiveFrame> g_pvc_stack;
+static WINAPI void tt_ReleasePackageVirtualizationContext(HANDLE context);
+struct PvcStack {
+    std::vector<PvcActiveFrame> frames;
+    ~PvcStack() {
+        if (!__atomic_load_n(&g_pvc_alive, __ATOMIC_ACQUIRE)) return;
+        while (!frames.empty()) {
+            uintptr_t key = frames.back().handle_key;
+            frames.pop_back();
+            tt_ReleasePackageVirtualizationContext((HANDLE)key);
+        }
+    }
+};
+static thread_local PvcStack g_pvc_stack;
 static thread_local ULONG_PTR g_pvc_next_cookie = 1;
 
 static bool pvc_read_wstr(const WCHAR *s, std::u16string &out, size_t max_cch = 512)
@@ -1383,18 +1400,18 @@ static WINAPI HRESULT tt_ActivatePackageVirtualizationContext(HANDLE context, UL
     pthread_mutex_unlock(&g_pvc_lock);
     ULONG_PTR c = g_pvc_next_cookie++;
     if (!c) c = g_pvc_next_cookie++;
-    g_pvc_stack.push_back({ c, key });
+    g_pvc_stack.frames.push_back({ c, key });
     *cookie = c;
     return 0;
 }
 
 static WINAPI void tt_DeactivatePackageVirtualizationContext(ULONG_PTR cookie)
 {
-    if (!cookie || g_pvc_stack.empty()) return;
-    for (auto it = g_pvc_stack.rbegin(); it != g_pvc_stack.rend(); ++it) {
+    if (!cookie || g_pvc_stack.frames.empty()) return;
+    for (auto it = g_pvc_stack.frames.rbegin(); it != g_pvc_stack.frames.rend(); ++it) {
         if (it->cookie == cookie) {
             uintptr_t key = it->handle_key;
-            g_pvc_stack.erase(std::next(it).base());
+            g_pvc_stack.frames.erase(std::next(it).base());
             tt_ReleasePackageVirtualizationContext((HANDLE)key);
             return;
         }
@@ -1403,8 +1420,8 @@ static WINAPI void tt_DeactivatePackageVirtualizationContext(ULONG_PTR cookie)
 
 static WINAPI HANDLE tt_GetCurrentPackageVirtualizationContext(void)
 {
-    if (g_pvc_stack.empty()) return nullptr;
-    return (HANDLE)g_pvc_stack.back().handle_key;
+    if (g_pvc_stack.frames.empty()) return nullptr;
+    return (HANDLE)g_pvc_stack.frames.back().handle_key;
 }
 
 static WINAPI HRESULT tt_GetProcessesInVirtualizationContext(const WCHAR *packageFamilyName, UINT32 *count, HANDLE **processes)
@@ -1512,23 +1529,23 @@ static WINAPI void tt_FreeMemoryJobObject(void *buffer)
 
 /* ---- BackupReadEx/WriteEx, Encryption Ext, SetVolumeMountPointWStub ---- */
 static WINAPI BOOL tt_BackupReadEx(HANDLE hFile, BYTE *lpBuffer, DWORD nToRead, DWORD *lpRead,
-                                   BOOL bAbort, BOOL bProcessSec, void **lpContext, DWORD dwFlags)
+                                   DWORD dwFlags, void **lpContext)
 {
-    if (dwFlags) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (dwFlags & ~3u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     static void *slot_;
     auto fn = (BOOL (WINAPI *)(HANDLE, BYTE *, DWORD, DWORD *, BOOL, BOOL, void **))tt_cached_builtin(&slot_, "kernel32", "BackupRead");
     if (!fn) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
-    return fn(hFile, lpBuffer, nToRead, lpRead, bAbort, bProcessSec, lpContext);
+    return fn(hFile, lpBuffer, nToRead, lpRead, (dwFlags & 1u) ? TRUE : FALSE, (dwFlags & 2u) ? TRUE : FALSE, lpContext);
 }
 
 static WINAPI BOOL tt_BackupWriteEx(HANDLE hFile, BYTE *lpBuffer, DWORD nToWrite, DWORD *lpWritten,
-                                    BOOL bAbort, BOOL bProcessSec, void **lpContext, DWORD dwFlags)
+                                    DWORD dwFlags, void **lpContext)
 {
-    if (dwFlags) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (dwFlags & ~3u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     static void *slot_;
     auto fn = (BOOL (WINAPI *)(HANDLE, BYTE *, DWORD, DWORD *, BOOL, BOOL, void **))tt_cached_builtin(&slot_, "kernel32", "BackupWrite");
     if (!fn) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
-    return fn(hFile, lpBuffer, nToWrite, lpWritten, bAbort, bProcessSec, lpContext);
+    return fn(hFile, lpBuffer, nToWrite, lpWritten, (dwFlags & 1u) ? TRUE : FALSE, (dwFlags & 2u) ? TRUE : FALSE, lpContext);
 }
 
 static WINAPI DWORD tt_DuplicateEncryptionInfoFileExt(const WCHAR *src, const WCHAR *dst, DWORD disp,

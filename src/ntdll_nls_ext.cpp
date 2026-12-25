@@ -12,6 +12,7 @@
 #include "nt_internal.h"
 #include "codepage.h"
 #include "nls.h"
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/mman.h>
@@ -82,24 +83,50 @@ static DWORD cp_wcstombs_whole(const cp_table *t, const WCHAR *src, DWORD src_wc
     return at;
 }
 
+template <typename T, size_t InlineN = 256>
+struct NlsScratch {
+    T inline_buf[InlineN];
+    T *ptr = inline_buf;
+    bool heap = false;
+    bool alloc(size_t n)
+    {
+        if (n <= InlineN) { ptr = inline_buf; heap = false; return true; }
+        size_t bytes = 0;
+        if (__builtin_mul_overflow(n, sizeof(T), &bytes)) { ptr = nullptr; heap = false; return false; }
+        ptr = (T *)malloc(bytes);
+        heap = (ptr != nullptr);
+        return heap;
+    }
+    ~NlsScratch() { if (heap) free(ptr); }
+    NlsScratch() = default;
+    NlsScratch(const NlsScratch &) = delete;
+    NlsScratch &operator=(const NlsScratch &) = delete;
+};
+
 /* Custom CPTABLEINFO conversions (Windows .nls format) */
-static DWORD custom_mb_to_wc(const CPTABLEINFO_ *info, WCHAR *dst, DWORD dst_wchars,
-                             const char *src, DWORD srclen)
+static NTSTATUS custom_mb_to_wc(const CPTABLEINFO_ *info, WCHAR *dst, DWORD dst_wchars,
+                                const char *src, DWORD srclen, DWORD *out_n)
 {
-    if (!info || !src || !srclen) return 0;
+    *out_n = 0;
+    if (!info || !src || !srclen) return ST_SUCCESS;
+    if (srclen > (DWORD)INT_MAX) return ST_INVALID_PARAMETER;
+    int dlim = dst_wchars > (DWORD)INT_MAX ? INT_MAX : (int)dst_wchars;
     if (info->CodePage == 65001) {
-        int n = tt_utf8_to_utf16(src, (int)srclen, dst, (int)dst_wchars);
+        int n = tt_utf8_to_utf16(src, (int)srclen, dst, dst ? dlim : 0);
         if (n < 0) {
             /* Partial conversion if dst is smaller */
             int full = tt_utf8_to_utf16(src, (int)srclen, nullptr, 0);
-            if (full <= 0) return 0;
-            std::vector<WCHAR> tmp((size_t)full);
-            tt_utf8_to_utf16(src, (int)srclen, tmp.data(), full);
+            if (full <= 0) return ST_SUCCESS;
+            NlsScratch<WCHAR> tmp;
+            if (!tmp.alloc((size_t)full)) return ST_NO_MEMORY;
+            tt_utf8_to_utf16(src, (int)srclen, tmp.ptr, full);
             DWORD copy = dst_wchars < (DWORD)full ? dst_wchars : (DWORD)full;
-            if (dst && copy) memcpy(dst, tmp.data(), copy * sizeof(WCHAR));
-            return copy;
+            if (dst && copy) memcpy(dst, tmp.ptr, (size_t)copy * sizeof(WCHAR));
+            *out_n = copy;
+            return ST_SUCCESS;
         }
-        return (DWORD)n;
+        *out_n = (DWORD)n;
+        return ST_SUCCESS;
     }
     if (!info->MultiByteTable) {
         /* Fallback to Titania's built-in codepage table if known */
@@ -107,25 +134,38 @@ static DWORD custom_mb_to_wc(const CPTABLEINFO_ *info, WCHAR *dst, DWORD dst_wch
         if (!t) {
             DWORD n = dst ? (srclen < dst_wchars ? srclen : dst_wchars) : srclen;
             if (dst) for (DWORD i = 0; i < n; i++) dst[i] = (WCHAR)(unsigned char)src[i];
-            return n;
+            *out_n = n;
+            return ST_SUCCESS;
         }
         int full = tt_cp_mbstowcs(t, 0, src, (int)srclen, nullptr, 0);
-        if (full <= 0) return 0;
-        if (!dst) return (DWORD)full;
-        if ((DWORD)full <= dst_wchars) return (DWORD)tt_cp_mbstowcs(t, 0, src, (int)srclen, dst, (int)dst_wchars);
-        std::vector<WCHAR> tmp((size_t)full);
-        tt_cp_mbstowcs(t, 0, src, (int)srclen, tmp.data(), full);
-        if (dst_wchars) memcpy(dst, tmp.data(), dst_wchars * sizeof(WCHAR));
-        return dst_wchars;
+        if (full <= 0) return ST_SUCCESS;
+        if (!dst) { *out_n = (DWORD)full; return ST_SUCCESS; }
+        if ((DWORD)full <= dst_wchars) {
+            *out_n = (DWORD)tt_cp_mbstowcs(t, 0, src, (int)srclen, dst, dlim);
+            return ST_SUCCESS;
+        }
+        NlsScratch<WCHAR> tmp;
+        if (!tmp.alloc((size_t)full)) return ST_NO_MEMORY;
+        tt_cp_mbstowcs(t, 0, src, (int)srclen, tmp.ptr, full);
+        if (dst_wchars) memcpy(dst, tmp.ptr, (size_t)dst_wchars * sizeof(WCHAR));
+        *out_n = dst_wchars;
+        return ST_SUCCESS;
     }
+    NTSTATUS pst = ST_SUCCESS;
+    if (!tt_probe_read_range(info->MultiByteTable, 256u * sizeof(USHORT), &pst)) return pst;
     DWORD out = 0;
     if (info->DBCSCodePage && info->DBCSOffsets) {
+        if (!tt_probe_read_range(info->DBCSOffsets, 256u * sizeof(USHORT), &pst)) return pst;
         for (DWORD i = 0; i < srclen && (!dst || out < dst_wchars); i++) {
             unsigned char ch = (unsigned char)src[i];
             USHORT off = info->DBCSOffsets[ch];
-            WCHAR wc;
+            WCHAR wc = 0;
             if (off && i + 1 < srclen) {
-                wc = info->DBCSOffsets[off + (unsigned char)src[++i]];
+                size_t idx = (size_t)off + (unsigned char)src[++i];
+                uintptr_t elem_addr = 0;
+                if (__builtin_add_overflow((uintptr_t)info->DBCSOffsets, idx * sizeof(USHORT), &elem_addr))
+                    return ST_ACCESS_VIOLATION;
+                if (!tt_probe_read_val((const USHORT *)elem_addr, &wc, &pst)) return pst;
             } else {
                 wc = info->MultiByteTable[ch];
             }
@@ -139,43 +179,60 @@ static DWORD custom_mb_to_wc(const CPTABLEINFO_ *info, WCHAR *dst, DWORD dst_wch
         }
         out = n;
     }
-    return out;
+    *out_n = out;
+    return ST_SUCCESS;
 }
 
-static DWORD custom_wc_to_mb(const CPTABLEINFO_ *info, char *dst, DWORD dstlen,
-                             const WCHAR *src, DWORD src_wchars, bool upcase)
+static NTSTATUS custom_wc_to_mb(const CPTABLEINFO_ *info, char *dst, DWORD dstlen,
+                                const WCHAR *src, DWORD src_wchars, bool upcase, DWORD *out_n)
 {
-    if (!info || !src || !src_wchars) return 0;
-    std::vector<WCHAR> upbuf;
+    *out_n = 0;
+    if (!info || !src || !src_wchars) return ST_SUCCESS;
+    if (src_wchars > (DWORD)INT_MAX) return ST_INVALID_PARAMETER;
+    int dlim = dstlen > (DWORD)INT_MAX ? INT_MAX : (int)dstlen;
+    NlsScratch<WCHAR> upbuf;
     if (upcase) {
-        upbuf.resize(src_wchars);
-        for (DWORD i = 0; i < src_wchars; i++) upbuf[i] = upcase_w(src[i]);
-        src = upbuf.data();
+        if (!upbuf.alloc(src_wchars)) return ST_NO_MEMORY;
+        for (DWORD i = 0; i < src_wchars; i++) upbuf.ptr[i] = upcase_w(src[i]);
+        src = upbuf.ptr;
     }
     if (info->CodePage == 65001) {
         int full = tt_utf16_to_utf8(src, (int)src_wchars, nullptr, 0);
-        if (full <= 0) return 0;
-        if (!dst) return (DWORD)full;
-        if ((DWORD)full <= dstlen) return (DWORD)tt_utf16_to_utf8(src, (int)src_wchars, dst, (int)dstlen);
-        std::vector<char> tmp((size_t)full);
-        tt_utf16_to_utf8(src, (int)src_wchars, tmp.data(), full);
-        while (dstlen && ((unsigned char)tmp[dstlen] & 0xC0) == 0x80) dstlen--;   /* whole characters only */
-        if (dstlen) memcpy(dst, tmp.data(), dstlen);
-        return dstlen;
+        if (full <= 0) return ST_SUCCESS;
+        if (!dst) { *out_n = (DWORD)full; return ST_SUCCESS; }
+        if ((DWORD)full <= dstlen) {
+            *out_n = (DWORD)tt_utf16_to_utf8(src, (int)src_wchars, dst, dlim);
+            return ST_SUCCESS;
+        }
+        NlsScratch<char> tmp;
+        if (!tmp.alloc((size_t)full)) return ST_NO_MEMORY;
+        tt_utf16_to_utf8(src, (int)src_wchars, tmp.ptr, full);
+        while (dstlen && ((unsigned char)tmp.ptr[dstlen] & 0xC0) == 0x80) dstlen--;   /* whole characters only */
+        if (dstlen) memcpy(dst, tmp.ptr, dstlen);
+        *out_n = dstlen;
+        return ST_SUCCESS;
     }
     if (!info->WideCharTable) {
         const cp_table *t = tt_cp_find(info->CodePage);
         if (!t) {
             DWORD n = dst ? (src_wchars < dstlen ? src_wchars : dstlen) : src_wchars;
             if (dst) for (DWORD i = 0; i < n; i++) dst[i] = src[i] < 0x100 ? (char)src[i] : '?';
-            return n;
+            *out_n = n;
+            return ST_SUCCESS;
         }
         int full = tt_cp_wcstombs(t, 0, src, (int)src_wchars, nullptr, 0, nullptr, nullptr);
-        if (full <= 0) return 0;
-        if (!dst) return (DWORD)full;
-        if ((DWORD)full <= dstlen) return (DWORD)tt_cp_wcstombs(t, 0, src, (int)src_wchars, dst, (int)dstlen, nullptr, nullptr);
-        return cp_wcstombs_whole(t, src, src_wchars, dst, dstlen);
+        if (full <= 0) return ST_SUCCESS;
+        if (!dst) { *out_n = (DWORD)full; return ST_SUCCESS; }
+        if ((DWORD)full <= dstlen) {
+            *out_n = (DWORD)tt_cp_wcstombs(t, 0, src, (int)src_wchars, dst, dlim, nullptr, nullptr);
+            return ST_SUCCESS;
+        }
+        *out_n = cp_wcstombs_whole(t, src, src_wchars, dst, dstlen);
+        return ST_SUCCESS;
     }
+    NTSTATUS pst = ST_SUCCESS;
+    size_t wc_bytes = info->DBCSCodePage ? 65536u * sizeof(USHORT) : 65536u;
+    if (!tt_probe_read_range(info->WideCharTable, wc_bytes, &pst)) return pst;
     DWORD out = 0;
     if (info->DBCSCodePage) {
         const USHORT *wc_tab = (const USHORT *)info->WideCharTable;
@@ -204,71 +261,99 @@ static DWORD custom_wc_to_mb(const CPTABLEINFO_ *info, char *dst, DWORD dstlen,
         }
         out = n;
     }
-    return out;
+    *out_n = out;
+    return ST_SUCCESS;
 }
 
-static DWORD cp_mb_to_wc(UINT cp, WCHAR *dst, DWORD dst_wchars, const char *src, DWORD srclen)
+static NTSTATUS cp_mb_to_wc(UINT cp, WCHAR *dst, DWORD dst_wchars, const char *src, DWORD srclen, DWORD *out_n)
 {
-    if (!src || !srclen) return 0;
+    *out_n = 0;
+    if (!src || !srclen) return ST_SUCCESS;
+    if (srclen > (DWORD)INT_MAX) return ST_INVALID_PARAMETER;
+    int dlim = dst_wchars > (DWORD)INT_MAX ? INT_MAX : (int)dst_wchars;
     if (cp == 65001) {
         int full = tt_utf8_to_utf16(src, (int)srclen, nullptr, 0);
-        if (full <= 0) return 0;
-        if (!dst) return (DWORD)full;
-        if ((DWORD)full <= dst_wchars) return (DWORD)tt_utf8_to_utf16(src, (int)srclen, dst, (int)dst_wchars);
-        std::vector<WCHAR> tmp((size_t)full);
-        tt_utf8_to_utf16(src, (int)srclen, tmp.data(), full);
-        if (dst_wchars) memcpy(dst, tmp.data(), dst_wchars * sizeof(WCHAR));
-        return dst_wchars;
+        if (full <= 0) return ST_SUCCESS;
+        if (!dst) { *out_n = (DWORD)full; return ST_SUCCESS; }
+        if ((DWORD)full <= dst_wchars) {
+            *out_n = (DWORD)tt_utf8_to_utf16(src, (int)srclen, dst, dlim);
+            return ST_SUCCESS;
+        }
+        NlsScratch<WCHAR> tmp;
+        if (!tmp.alloc((size_t)full)) return ST_NO_MEMORY;
+        tt_utf8_to_utf16(src, (int)srclen, tmp.ptr, full);
+        if (dst_wchars) memcpy(dst, tmp.ptr, (size_t)dst_wchars * sizeof(WCHAR));
+        *out_n = dst_wchars;
+        return ST_SUCCESS;
     }
     const cp_table *t = tt_cp_find(cp);
     if (!t) t = tt_cp_find(1252);
     if (!t) {
         DWORD n = dst ? (srclen < dst_wchars ? srclen : dst_wchars) : srclen;
         if (dst) for (DWORD i = 0; i < n; i++) dst[i] = (WCHAR)(unsigned char)src[i];
-        return n;
+        *out_n = n;
+        return ST_SUCCESS;
     }
     int full = tt_cp_mbstowcs(t, 0, src, (int)srclen, nullptr, 0);
-    if (full <= 0) return 0;
-    if (!dst) return (DWORD)full;
-    if ((DWORD)full <= dst_wchars) return (DWORD)tt_cp_mbstowcs(t, 0, src, (int)srclen, dst, (int)dst_wchars);
-    std::vector<WCHAR> tmp((size_t)full);
-    tt_cp_mbstowcs(t, 0, src, (int)srclen, tmp.data(), full);
-    if (dst_wchars) memcpy(dst, tmp.data(), dst_wchars * sizeof(WCHAR));
-    return dst_wchars;
+    if (full <= 0) return ST_SUCCESS;
+    if (!dst) { *out_n = (DWORD)full; return ST_SUCCESS; }
+    if ((DWORD)full <= dst_wchars) {
+        *out_n = (DWORD)tt_cp_mbstowcs(t, 0, src, (int)srclen, dst, dlim);
+        return ST_SUCCESS;
+    }
+    NlsScratch<WCHAR> tmp;
+    if (!tmp.alloc((size_t)full)) return ST_NO_MEMORY;
+    tt_cp_mbstowcs(t, 0, src, (int)srclen, tmp.ptr, full);
+    if (dst_wchars) memcpy(dst, tmp.ptr, (size_t)dst_wchars * sizeof(WCHAR));
+    *out_n = dst_wchars;
+    return ST_SUCCESS;
 }
 
-static DWORD cp_wc_to_mb(UINT cp, char *dst, DWORD dstlen, const WCHAR *src, DWORD src_wchars, bool upcase)
+static NTSTATUS cp_wc_to_mb(UINT cp, char *dst, DWORD dstlen, const WCHAR *src, DWORD src_wchars, bool upcase, DWORD *out_n)
 {
-    if (!src || !src_wchars) return 0;
-    std::vector<WCHAR> upbuf;
+    *out_n = 0;
+    if (!src || !src_wchars) return ST_SUCCESS;
+    if (src_wchars > (DWORD)INT_MAX) return ST_INVALID_PARAMETER;
+    int dlim = dstlen > (DWORD)INT_MAX ? INT_MAX : (int)dstlen;
+    NlsScratch<WCHAR> upbuf;
     if (upcase) {
-        upbuf.resize(src_wchars);
-        for (DWORD i = 0; i < src_wchars; i++) upbuf[i] = upcase_w(src[i]);
-        src = upbuf.data();
+        if (!upbuf.alloc(src_wchars)) return ST_NO_MEMORY;
+        for (DWORD i = 0; i < src_wchars; i++) upbuf.ptr[i] = upcase_w(src[i]);
+        src = upbuf.ptr;
     }
     if (cp == 65001) {
         int full = tt_utf16_to_utf8(src, (int)src_wchars, nullptr, 0);
-        if (full <= 0) return 0;
-        if (!dst) return (DWORD)full;
-        if ((DWORD)full <= dstlen) return (DWORD)tt_utf16_to_utf8(src, (int)src_wchars, dst, (int)dstlen);
-        std::vector<char> tmp((size_t)full);
-        tt_utf16_to_utf8(src, (int)src_wchars, tmp.data(), full);
-        while (dstlen && ((unsigned char)tmp[dstlen] & 0xC0) == 0x80) dstlen--;   /* whole characters only */
-        if (dstlen) memcpy(dst, tmp.data(), dstlen);
-        return dstlen;
+        if (full <= 0) return ST_SUCCESS;
+        if (!dst) { *out_n = (DWORD)full; return ST_SUCCESS; }
+        if ((DWORD)full <= dstlen) {
+            *out_n = (DWORD)tt_utf16_to_utf8(src, (int)src_wchars, dst, dlim);
+            return ST_SUCCESS;
+        }
+        NlsScratch<char> tmp;
+        if (!tmp.alloc((size_t)full)) return ST_NO_MEMORY;
+        tt_utf16_to_utf8(src, (int)src_wchars, tmp.ptr, full);
+        while (dstlen && ((unsigned char)tmp.ptr[dstlen] & 0xC0) == 0x80) dstlen--;   /* whole characters only */
+        if (dstlen) memcpy(dst, tmp.ptr, dstlen);
+        *out_n = dstlen;
+        return ST_SUCCESS;
     }
     const cp_table *t = tt_cp_find(cp);
     if (!t) t = tt_cp_find(1252);
     if (!t) {
         DWORD n = dst ? (src_wchars < dstlen ? src_wchars : dstlen) : src_wchars;
         if (dst) for (DWORD i = 0; i < n; i++) dst[i] = src[i] < 0x100 ? (char)src[i] : '?';
-        return n;
+        *out_n = n;
+        return ST_SUCCESS;
     }
     int full = tt_cp_wcstombs(t, 0, src, (int)src_wchars, nullptr, 0, nullptr, nullptr);
-    if (full <= 0) return 0;
-    if (!dst) return (DWORD)full;
-    if ((DWORD)full <= dstlen) return (DWORD)tt_cp_wcstombs(t, 0, src, (int)src_wchars, dst, (int)dstlen, nullptr, nullptr);
-    return cp_wcstombs_whole(t, src, src_wchars, dst, dstlen);
+    if (full <= 0) return ST_SUCCESS;
+    if (!dst) { *out_n = (DWORD)full; return ST_SUCCESS; }
+    if ((DWORD)full <= dstlen) {
+        *out_n = (DWORD)tt_cp_wcstombs(t, 0, src, (int)src_wchars, dst, dlim, nullptr, nullptr);
+        return ST_SUCCESS;
+    }
+    *out_n = cp_wcstombs_whole(t, src, src_wchars, dst, dstlen);
+    return ST_SUCCESS;
 }
 
 static NTSTATUS convert_ustr_to_mb_string(STRING_ *dst, const UNICODE_STRING *src, BOOLEAN alloc,
@@ -286,14 +371,21 @@ static NTSTATUS convert_ustr_to_mb_string(STRING_ *dst, const UNICODE_STRING *sr
         memcpy(&d, dst, sizeof(d));
     }
     if (u.Length && (!u.Buffer || !tt_probe_read_range(u.Buffer, u.Length, &st))) return st ? st : ST_ACCESS_VIOLATION;
-    DWORD raw = cp_wc_to_mb(cp, nullptr, 0, u.Buffer, u.Length / 2, upcase);
+    DWORD raw = 0;
+    if (NTSTATUS cst = cp_wc_to_mb(cp, nullptr, 0, u.Buffer, u.Length / 2, upcase, &raw)) return cst;
     DWORD need = raw + (nul_terminate ? 1u : 0u);
     if (need > 0xFFFFu) return ST_BUFFER_OVERFLOW;
     NTSTATUS ret = ST_SUCCESS;
     if (alloc) {
         char *buf = (char *)tt_heap_alloc(need ? need : 1u, false);
         if (!buf) return ST_NO_MEMORY;
-        if (raw) cp_wc_to_mb(cp, buf, raw, u.Buffer, u.Length / 2, upcase);
+        DWORD written = 0;
+        if (raw) {
+            if (NTSTATUS cst = cp_wc_to_mb(cp, buf, raw, u.Buffer, u.Length / 2, upcase, &written)) {
+                tt_heap_free(buf);
+                return cst;
+            }
+        }
         if (nul_terminate) buf[raw] = 0;
         d.Length = (USHORT)raw;
         d.MaximumLength = (USHORT)need;
@@ -312,7 +404,10 @@ static NTSTATUS convert_ustr_to_mb_string(STRING_ *dst, const UNICODE_STRING *sr
         if (probe_dst && !tt_probe_write_range(d.Buffer, d.MaximumLength, &st)) return st;
         /* Length is what the buffer holds (MaximumLength, less the terminator); a double-byte character that did not
          * fit whole leaves zeros, never a lone lead byte */
-        DWORD got = fit ? cp_wc_to_mb(cp, d.Buffer, fit, u.Buffer, u.Length / 2, upcase) : 0;
+        DWORD got = 0;
+        if (fit) {
+            if (NTSTATUS cst = cp_wc_to_mb(cp, d.Buffer, fit, u.Buffer, u.Length / 2, upcase, &got)) return cst;
+        }
         memset(d.Buffer + got, 0, fit - got);
         if (nul_terminate) d.Buffer[fit] = 0;
         dst->Length = (USHORT)fit;
@@ -321,7 +416,10 @@ static NTSTATUS convert_ustr_to_mb_string(STRING_ *dst, const UNICODE_STRING *sr
     if (need) {
         if (!d.Buffer) return ST_ACCESS_VIOLATION;
         if (probe_dst && !tt_probe_write_range(d.Buffer, need, &st)) return st;
-        if (raw) cp_wc_to_mb(cp, d.Buffer, raw, u.Buffer, u.Length / 2, upcase);
+        DWORD written = 0;
+        if (raw) {
+            if (NTSTATUS cst = cp_wc_to_mb(cp, d.Buffer, raw, u.Buffer, u.Length / 2, upcase, &written)) return cst;
+        }
         if (nul_terminate) d.Buffer[raw] = 0;
     }
     dst->Length = (USHORT)raw;
@@ -535,11 +633,14 @@ static WINAPI NTSTATUS tt_RtlGetLocaleFileMappingAddress(void **ptr, DWORD *lcid
         typedef NTSTATUS (WINAPI *init_nls_t)(void **, DWORD *, int64_t *);
         static void *s_inls;
         auto pInit = (init_nls_t)tt_cached_builtin(&s_inls, "ntdll", "NtInitializeNlsFiles");
-        void *nb = nullptr;
-        DWORD nlc = 0;
-        int64_t nsz = 0;
-        NTSTATUS ist = pInit ? pInit(&nb, &nlc, &nsz) : ST_NO_MEMORY;
-        if (ist != ST_SUCCESS || !nb) return ist ? ist : ST_NO_MEMORY;
+        struct nls_init_sc_t { void *nb; DWORD nlc; int64_t nsz; };
+        tt::GuestScratch<nls_init_sc_t> sc;
+        if (!sc) return ST_NO_MEMORY;
+        NTSTATUS ist = pInit ? pInit(&sc->nb, &sc->nlc, &sc->nsz) : ST_NO_MEMORY;
+        if (ist != ST_SUCCESS || !sc->nb) return ist ? ist : ST_NO_MEMORY;
+        void *nb = sc->nb;
+        DWORD nlc = sc->nlc;
+        int64_t nsz = sc->nsz;
         pthread_mutex_lock(&map_lock);
         if (!cached_map) {
             cached_map = nb;
@@ -609,8 +710,13 @@ static NTSTATUS rtl_mb_to_unicode_size_impl(DWORD *size, LPCSTR str, ULONG len, 
 {
     NTSTATUS st = ST_SUCCESS;
     if (!size) return ST_ACCESS_VIOLATION;
+    if (len > (ULONG)INT_MAX) return ST_INVALID_PARAMETER;
     if (len && (!str || !tt_probe_read_range(str, len, &st))) return st ? st : ST_ACCESS_VIOLATION;
-    DWORD wchars = len ? cp_mb_to_wc(tt_acp, nullptr, 0, str, len) : 0;
+    DWORD wchars = 0;
+    if (len) {
+        if (NTSTATUS cst = cp_mb_to_wc(tt_acp, nullptr, 0, str, len, &wchars)) return cst;
+    }
+    if (wchars > 0x7FFFFFFFu) return ST_BUFFER_OVERFLOW;
     DWORD bytes = wchars * sizeof(WCHAR);
     if (probe_size) {
         if (!tt_probe_write_val(size, bytes, &st)) return st;
@@ -643,7 +749,9 @@ static WINAPI DWORD tt_RtlUnicodeStringToAnsiSize(const UNICODE_STRING *str)
     UNICODE_STRING u = {};
     if (!tt_probe_read_val(str, &u, &st)) return 1;
     if (!u.Length || !u.Buffer || !tt_probe_read_range(u.Buffer, u.Length, &st)) return 1;
-    return cp_wc_to_mb(tt_acp, nullptr, 0, u.Buffer, u.Length / 2, false) + 1u;
+    DWORD n = 0;
+    if (cp_wc_to_mb(tt_acp, nullptr, 0, u.Buffer, u.Length / 2, false, &n) != ST_SUCCESS) return 1;
+    return n + 1u;
 }
 
 static WINAPI DWORD tt_RtlOemStringToUnicodeSize(const STRING_ *str)
@@ -653,7 +761,8 @@ static WINAPI DWORD tt_RtlOemStringToUnicodeSize(const STRING_ *str)
     STRING_ s = {};
     if (!tt_probe_read_val(str, &s, &st)) return sizeof(WCHAR);
     if (!s.Length || !s.Buffer || !tt_probe_read_range(s.Buffer, s.Length, &st)) return sizeof(WCHAR);
-    DWORD wchars = cp_mb_to_wc(tt_oemcp, nullptr, 0, s.Buffer, s.Length);
+    DWORD wchars = 0;
+    if (cp_mb_to_wc(tt_oemcp, nullptr, 0, s.Buffer, s.Length, &wchars) != ST_SUCCESS) return sizeof(WCHAR);
     return (wchars + 1u) * sizeof(WCHAR);
 }
 
@@ -664,15 +773,22 @@ static WINAPI DWORD tt_RtlUnicodeStringToOemSize(const UNICODE_STRING *str)
     UNICODE_STRING u = {};
     if (!tt_probe_read_val(str, &u, &st)) return 1;
     if (!u.Length || !u.Buffer || !tt_probe_read_range(u.Buffer, u.Length, &st)) return 1;
-    return cp_wc_to_mb(tt_oemcp, nullptr, 0, u.Buffer, u.Length / 2, false) + 1u;
+    DWORD n = 0;
+    if (cp_wc_to_mb(tt_oemcp, nullptr, 0, u.Buffer, u.Length / 2, false, &n) != ST_SUCCESS) return 1;
+    return n + 1u;
 }
 
 static WINAPI NTSTATUS tt_RtlOemToUnicodeN(WCHAR *dst, DWORD dstlen, DWORD *reslen, const char *src, DWORD srclen)
 {
     NTSTATUS st = ST_SUCCESS;
+    if (srclen > (DWORD)INT_MAX) return ST_INVALID_PARAMETER;
     if (srclen && (!src || !tt_probe_read_range(src, srclen, &st))) return st ? st : ST_ACCESS_VIOLATION;
     if (dst && dstlen && !tt_probe_write_range(dst, dstlen, &st)) return st;
-    DWORD n = srclen ? cp_mb_to_wc(tt_oemcp, dst, dst ? dstlen / sizeof(WCHAR) : 0, src, srclen) : 0;
+    DWORD n = 0;
+    if (srclen) {
+        if (NTSTATUS cst = cp_mb_to_wc(tt_oemcp, dst, dst ? dstlen / sizeof(WCHAR) : 0, src, srclen, &n)) return cst;
+    }
+    if (n > 0x7FFFFFFFu) return ST_BUFFER_OVERFLOW;
     if (reslen && !tt_probe_write_val(reslen, (DWORD)(n * sizeof(WCHAR)), &st)) return st;
     return ST_SUCCESS;
 }
@@ -682,7 +798,10 @@ static WINAPI NTSTATUS tt_RtlUnicodeToOemN(char *dst, DWORD dstlen, DWORD *resle
     NTSTATUS st = ST_SUCCESS;
     if (srclen && (!src || !tt_probe_read_range(src, srclen, &st))) return st ? st : ST_ACCESS_VIOLATION;
     if (dst && dstlen && !tt_probe_write_range(dst, dstlen, &st)) return st;
-    DWORD n = srclen ? cp_wc_to_mb(tt_oemcp, dst, dst ? dstlen : 0, src, srclen / sizeof(WCHAR), false) : 0;
+    DWORD n = 0;
+    if (srclen) {
+        if (NTSTATUS cst = cp_wc_to_mb(tt_oemcp, dst, dst ? dstlen : 0, src, srclen / sizeof(WCHAR), false, &n)) return cst;
+    }
     if (reslen && !tt_probe_write_val(reslen, n, &st)) return st;
     return ST_SUCCESS;
 }
@@ -692,7 +811,10 @@ static WINAPI NTSTATUS tt_RtlUpcaseUnicodeToOemN(char *dst, DWORD dstlen, DWORD 
     NTSTATUS st = ST_SUCCESS;
     if (srclen && (!src || !tt_probe_read_range(src, srclen, &st))) return st ? st : ST_ACCESS_VIOLATION;
     if (dst && dstlen && !tt_probe_write_range(dst, dstlen, &st)) return st;
-    DWORD n = srclen ? cp_wc_to_mb(tt_oemcp, dst, dst ? dstlen : 0, src, srclen / sizeof(WCHAR), true) : 0;
+    DWORD n = 0;
+    if (srclen) {
+        if (NTSTATUS cst = cp_wc_to_mb(tt_oemcp, dst, dst ? dstlen : 0, src, srclen / sizeof(WCHAR), true, &n)) return cst;
+    }
     if (reslen && !tt_probe_write_val(reslen, n, &st)) return st;
     return ST_SUCCESS;
 }
@@ -702,7 +824,10 @@ static WINAPI NTSTATUS tt_RtlUpcaseUnicodeToMultiByteN(char *dst, DWORD dstlen, 
     NTSTATUS st = ST_SUCCESS;
     if (srclen && (!src || !tt_probe_read_range(src, srclen, &st))) return st ? st : ST_ACCESS_VIOLATION;
     if (dst && dstlen && !tt_probe_write_range(dst, dstlen, &st)) return st;
-    DWORD n = srclen ? cp_wc_to_mb(tt_acp, dst, dst ? dstlen : 0, src, srclen / sizeof(WCHAR), true) : 0;
+    DWORD n = 0;
+    if (srclen) {
+        if (NTSTATUS cst = cp_wc_to_mb(tt_acp, dst, dst ? dstlen : 0, src, srclen / sizeof(WCHAR), true, &n)) return cst;
+    }
     if (reslen && !tt_probe_write_val(reslen, n, &st)) return st;
     return ST_SUCCESS;
 }
@@ -710,10 +835,16 @@ static WINAPI NTSTATUS tt_RtlUpcaseUnicodeToMultiByteN(char *dst, DWORD dstlen, 
 static WINAPI NTSTATUS tt_RtlCustomCPToUnicodeN(CPTABLEINFO_ *info, WCHAR *dst, DWORD dstlen, DWORD *reslen, const char *src, DWORD srclen)
 {
     NTSTATUS st = ST_SUCCESS;
-    if (!info || !tt_probe_read_range(info, sizeof(CPTABLEINFO_), &st)) return st ? st : ST_INVALID_PARAMETER;
+    CPTABLEINFO_ ci = {};
+    if (!info || !tt_probe_read_val(info, &ci, &st)) return st ? st : ST_INVALID_PARAMETER;
+    if (srclen > (DWORD)INT_MAX) return ST_INVALID_PARAMETER;
     if (srclen && (!src || !tt_probe_read_range(src, srclen, &st))) return st ? st : ST_ACCESS_VIOLATION;
     if (dst && dstlen && !tt_probe_write_range(dst, dstlen, &st)) return st;
-    DWORD n = srclen ? custom_mb_to_wc(info, dst, dst ? dstlen / sizeof(WCHAR) : 0, src, srclen) : 0;
+    DWORD n = 0;
+    if (srclen) {
+        if (NTSTATUS cst = custom_mb_to_wc(&ci, dst, dst ? dstlen / sizeof(WCHAR) : 0, src, srclen, &n)) return cst;
+    }
+    if (n > 0x7FFFFFFFu) return ST_BUFFER_OVERFLOW;
     if (reslen && !tt_probe_write_val(reslen, (DWORD)(n * sizeof(WCHAR)), &st)) return st;
     return ST_SUCCESS;
 }
@@ -721,10 +852,14 @@ static WINAPI NTSTATUS tt_RtlCustomCPToUnicodeN(CPTABLEINFO_ *info, WCHAR *dst, 
 static WINAPI NTSTATUS tt_RtlUnicodeToCustomCPN(CPTABLEINFO_ *info, char *dst, DWORD dstlen, DWORD *reslen, const WCHAR *src, DWORD srclen)
 {
     NTSTATUS st = ST_SUCCESS;
-    if (!info || !tt_probe_read_range(info, sizeof(CPTABLEINFO_), &st)) return st ? st : ST_INVALID_PARAMETER;
+    CPTABLEINFO_ ci = {};
+    if (!info || !tt_probe_read_val(info, &ci, &st)) return st ? st : ST_INVALID_PARAMETER;
     if (srclen && (!src || !tt_probe_read_range(src, srclen, &st))) return st ? st : ST_ACCESS_VIOLATION;
     if (dst && dstlen && !tt_probe_write_range(dst, dstlen, &st)) return st;
-    DWORD n = srclen ? custom_wc_to_mb(info, dst, dst ? dstlen : 0, src, srclen / sizeof(WCHAR), false) : 0;
+    DWORD n = 0;
+    if (srclen) {
+        if (NTSTATUS cst = custom_wc_to_mb(&ci, dst, dst ? dstlen : 0, src, srclen / sizeof(WCHAR), false, &n)) return cst;
+    }
     if (reslen && !tt_probe_write_val(reslen, n, &st)) return st;
     return ST_SUCCESS;
 }
@@ -732,10 +867,14 @@ static WINAPI NTSTATUS tt_RtlUnicodeToCustomCPN(CPTABLEINFO_ *info, char *dst, D
 static WINAPI NTSTATUS tt_RtlUpcaseUnicodeToCustomCPN(CPTABLEINFO_ *info, char *dst, DWORD dstlen, DWORD *reslen, const WCHAR *src, DWORD srclen)
 {
     NTSTATUS st = ST_SUCCESS;
-    if (!info || !tt_probe_read_range(info, sizeof(CPTABLEINFO_), &st)) return st ? st : ST_INVALID_PARAMETER;
+    CPTABLEINFO_ ci = {};
+    if (!info || !tt_probe_read_val(info, &ci, &st)) return st ? st : ST_INVALID_PARAMETER;
     if (srclen && (!src || !tt_probe_read_range(src, srclen, &st))) return st ? st : ST_ACCESS_VIOLATION;
     if (dst && dstlen && !tt_probe_write_range(dst, dstlen, &st)) return st;
-    DWORD n = srclen ? custom_wc_to_mb(info, dst, dst ? dstlen : 0, src, srclen / sizeof(WCHAR), true) : 0;
+    DWORD n = 0;
+    if (srclen) {
+        if (NTSTATUS cst = custom_wc_to_mb(&ci, dst, dst ? dstlen : 0, src, srclen / sizeof(WCHAR), true, &n)) return cst;
+    }
     if (reslen && !tt_probe_write_val(reslen, n, &st)) return st;
     return ST_SUCCESS;
 }
@@ -759,14 +898,23 @@ static WINAPI NTSTATUS tt_RtlOemStringToUnicodeString(UNICODE_STRING *dst, const
     if (!tt_probe_read_val(src, &s, &st) || !tt_probe_read_val(dst, &d, &st)) return st;
     if (!tt_probe_write_range(dst, sizeof(*dst), &st)) return st;
     if (s.Length && (!s.Buffer || !tt_probe_read_range(s.Buffer, s.Length, &st))) return st ? st : ST_ACCESS_VIOLATION;
-    DWORD wchars = s.Length ? cp_mb_to_wc(tt_oemcp, nullptr, 0, s.Buffer, s.Length) : 0;
+    DWORD wchars = 0;
+    if (s.Length) {
+        if (NTSTATUS cst = cp_mb_to_wc(tt_oemcp, nullptr, 0, s.Buffer, s.Length, &wchars)) return cst;
+    }
     DWORD bytes = wchars * sizeof(WCHAR);
     DWORD need = bytes + sizeof(WCHAR);
     if (need > 0xFFFEu) return ST_BUFFER_OVERFLOW;
     if (alloc) {
         WCHAR *buf = (WCHAR *)tt_heap_alloc(need, false);
         if (!buf) return ST_NO_MEMORY;
-        if (wchars) cp_mb_to_wc(tt_oemcp, buf, wchars, s.Buffer, s.Length);
+        DWORD got = 0;
+        if (wchars) {
+            if (NTSTATUS cst = cp_mb_to_wc(tt_oemcp, buf, wchars, s.Buffer, s.Length, &got)) {
+                tt_heap_free(buf);
+                return cst;
+            }
+        }
         buf[wchars] = 0;
         d.Length = (USHORT)bytes;
         d.MaximumLength = (USHORT)need;
@@ -777,7 +925,10 @@ static WINAPI NTSTATUS tt_RtlOemStringToUnicodeString(UNICODE_STRING *dst, const
     if (d.MaximumLength < need) return ST_BUFFER_OVERFLOW;
     if (!d.Buffer) return ST_ACCESS_VIOLATION;
     if (!tt_probe_write_range(d.Buffer, need, &st)) return st;
-    if (wchars) cp_mb_to_wc(tt_oemcp, d.Buffer, wchars, s.Buffer, s.Length);
+    DWORD got = 0;
+    if (wchars) {
+        if (NTSTATUS cst = cp_mb_to_wc(tt_oemcp, d.Buffer, wchars, s.Buffer, s.Length, &got)) return cst;
+    }
     d.Buffer[wchars] = 0;
     dst->Length = (USHORT)bytes;
     return ST_SUCCESS;
@@ -1008,71 +1159,106 @@ static WINAPI void tt_RtlFreeUTF8String(STRING_ *s)
 static WINAPI NTSTATUS tt_RtlUTF8StringToUnicodeString(UNICODE_STRING *dst, const STRING_ *src, BOOLEAN alloc_dst)
 {
     if (!dst || !src) return ST_INVALID_PARAMETER;
+    NTSTATUS pst = ST_SUCCESS;
+    STRING_ s = {};
+    UNICODE_STRING d = {};
+    if (!tt_probe_read_val(src, &s, &pst)) return pst;
+    if (!tt_probe_write_range(dst, sizeof(*dst), &pst)) return pst;
+    if (!alloc_dst && !tt_probe_read_val(dst, &d, &pst)) return pst;
+    if (s.Length && !s.Buffer) return ST_INVALID_PARAMETER;
+    if (s.Length && !tt_probe_read_range(s.Buffer, s.Length, &pst)) return pst;
+
     static void *s_fn;
     auto fn = (NTSTATUS (WINAPI *)(WCHAR *, ULONG, ULONG *, const char *, ULONG))tt_cached_builtin(&s_fn, "ntdll", "RtlUTF8ToUnicodeN");
     if (!fn) return (NTSTATUS)0xC00000BB;
-    ULONG need = 0;
-    NTSTATUS st = fn(nullptr, 0, &need, src->Buffer ? src->Buffer : "", src->Length);
+    struct u8_sc_t { ULONG len; char empty[2]; };
+    tt::GuestScratch<u8_sc_t> sc;
+    if (!sc) return ST_NO_MEMORY;
+    const char *sbuf = s.Length ? s.Buffer : sc->empty;
+    NTSTATUS st = fn(nullptr, 0, &sc->len, sbuf, s.Length);
     if (st < 0 && st != ST_BUFFER_TOO_SMALL) return st;
-    if (need + 2u > 0xFFFFu) return ST_BUFFER_OVERFLOW;
+    ULONG need = sc->len;
+    if (need > 0xFFFDu) return ST_BUFFER_OVERFLOW;
     if (alloc_dst) {
         WCHAR *buf = (WCHAR *)nls_heap_alloc(need + 2u);
         if (!buf) return ST_NO_MEMORY;
-        ULONG out = 0;
-        st = fn(buf, need, &out, src->Buffer ? src->Buffer : "", src->Length);
+        sc->len = 0;
+        st = fn(buf, need, &sc->len, sbuf, s.Length);
         if (st < 0) { nls_heap_free(buf); return st; }
+        ULONG out = sc->len;
         buf[out / 2] = 0;
         dst->Length = (USHORT)out;
         dst->MaximumLength = (USHORT)(need + 2u);
         dst->Buffer = buf;
         return ST_SUCCESS;
     }
-    if (!dst->Buffer || dst->MaximumLength < need + 2u) return ST_BUFFER_OVERFLOW;
-    ULONG out = 0;
-    st = fn(dst->Buffer, dst->MaximumLength, &out, src->Buffer ? src->Buffer : "", src->Length);
+    if (!d.Buffer || d.MaximumLength < need + 2u) return ST_BUFFER_OVERFLOW;
+    if (!tt_probe_write_range(d.Buffer, need + 2u, &pst)) return pst;
+    sc->len = 0;
+    st = fn(d.Buffer, d.MaximumLength, &sc->len, sbuf, s.Length);
     if (st < 0) return st;
+    ULONG out = sc->len;
     dst->Length = (USHORT)out;
-    if (out + 2u <= dst->MaximumLength) dst->Buffer[out / 2] = 0;
+    if (out + 2u <= d.MaximumLength) d.Buffer[out / 2] = 0;
     return ST_SUCCESS;
 }
 
 static WINAPI NTSTATUS tt_RtlUnicodeStringToUTF8String(STRING_ *dst, const UNICODE_STRING *src, BOOLEAN alloc_dst)
 {
     if (!dst || !src) return ST_INVALID_PARAMETER;
+    NTSTATUS pst = ST_SUCCESS;
+    UNICODE_STRING s = {};
+    STRING_ d = {};
+    if (!tt_probe_read_val(src, &s, &pst)) return pst;
+    if (!tt_probe_write_range(dst, sizeof(*dst), &pst)) return pst;
+    if (!alloc_dst && !tt_probe_read_val(dst, &d, &pst)) return pst;
+    if (s.Length && !s.Buffer) return ST_INVALID_PARAMETER;
+    if (s.Length && !tt_probe_read_range(s.Buffer, s.Length, &pst)) return pst;
+
     static void *s_fn;
     auto fn = (NTSTATUS (WINAPI *)(char *, ULONG, ULONG *, const WCHAR *, ULONG))tt_cached_builtin(&s_fn, "ntdll", "RtlUnicodeToUTF8N");
     if (!fn) return (NTSTATUS)0xC00000BB;
-    ULONG need = 0;
-    NTSTATUS st = fn(nullptr, 0, &need, src->Buffer ? src->Buffer : (const WCHAR *)u"", src->Length);
+    struct u16_sc_t { ULONG len; WCHAR empty[2]; };
+    tt::GuestScratch<u16_sc_t> sc;
+    if (!sc) return ST_NO_MEMORY;
+    const WCHAR *sbuf = s.Length ? s.Buffer : sc->empty;
+    NTSTATUS st = fn(nullptr, 0, &sc->len, sbuf, s.Length);
     if (st < 0 && st != ST_BUFFER_TOO_SMALL) return st;
-    if (need + 1u > 0xFFFFu) return ST_BUFFER_OVERFLOW;
+    ULONG need = sc->len;
+    if (need > 0xFFFEu) return ST_BUFFER_OVERFLOW;
     if (alloc_dst) {
         char *buf = (char *)nls_heap_alloc(need + 1u);
         if (!buf) return ST_NO_MEMORY;
-        ULONG out = 0;
-        st = fn(buf, need, &out, src->Buffer ? src->Buffer : (const WCHAR *)u"", src->Length);
+        sc->len = 0;
+        st = fn(buf, need, &sc->len, sbuf, s.Length);
         if (st < 0) { nls_heap_free(buf); return st; }
+        ULONG out = sc->len;
         buf[out] = 0;
         dst->Length = (USHORT)out;
         dst->MaximumLength = (USHORT)(need + 1u);
         dst->Buffer = buf;
         return ST_SUCCESS;
     }
-    if (!dst->Buffer || dst->MaximumLength < need + 1u) return ST_BUFFER_OVERFLOW;
-    ULONG out = 0;
-    st = fn(dst->Buffer, dst->MaximumLength, &out, src->Buffer ? src->Buffer : (const WCHAR *)u"", src->Length);
+    if (!d.Buffer || d.MaximumLength < need + 1u) return ST_BUFFER_OVERFLOW;
+    if (!tt_probe_write_range(d.Buffer, need + 1u, &pst)) return pst;
+    sc->len = 0;
+    st = fn(d.Buffer, d.MaximumLength, &sc->len, sbuf, s.Length);
     if (st < 0) return st;
+    ULONG out = sc->len;
     dst->Length = (USHORT)out;
-    if (out + 1u <= dst->MaximumLength) dst->Buffer[out] = 0;
+    if (out + 1u <= d.MaximumLength) d.Buffer[out] = 0;
     return ST_SUCCESS;
 }
 
 static WINAPI BOOLEAN tt_RtlDoesNameContainWildCards(const UNICODE_STRING *expr)
 {
-    if (!expr || !expr->Buffer || !expr->Length) return FALSE;
-    size_t n = expr->Length / 2;
+    NTSTATUS pst = ST_SUCCESS;
+    UNICODE_STRING e = {};
+    if (!expr || !tt_probe_read_val(expr, &e, &pst) || !e.Buffer || !e.Length) return FALSE;
+    if (!tt_probe_read_range(e.Buffer, e.Length & ~1u, &pst)) return FALSE;
+    size_t n = e.Length / 2;
     for (size_t i = 0; i < n; i++) {
-        WCHAR c = expr->Buffer[i];
+        WCHAR c = e.Buffer[i];
         if (c == u'*' || c == u'?' || c == u'<' || c == u'>' || c == u'"') return TRUE;
     }
     return FALSE;
@@ -1082,8 +1268,13 @@ static WINAPI BOOLEAN tt_RtlIsNameInExpression(const UNICODE_STRING *expr, const
                                                BOOLEAN ignore_case, const WCHAR *upcase_table)
 {
     (void)upcase_table;
+    NTSTATUS pst = ST_SUCCESS;
+    UNICODE_STRING e = {}, nm = {};
     if (!expr || !name) return FALSE;
-    return wildcard_match(expr->Buffer, expr->Length / 2, name->Buffer, name->Length / 2, ignore_case) ? TRUE : FALSE;
+    if (!tt_probe_read_val(expr, &e, &pst) || !tt_probe_read_val(name, &nm, &pst)) return FALSE;
+    if (e.Length && (!e.Buffer || !tt_probe_read_range(e.Buffer, e.Length & ~1u, &pst))) return FALSE;
+    if (nm.Length && (!nm.Buffer || !tt_probe_read_range(nm.Buffer, nm.Length & ~1u, &pst))) return FALSE;
+    return wildcard_match(e.Buffer, e.Length / 2, nm.Buffer, nm.Length / 2, ignore_case) ? TRUE : FALSE;
 }
 
 static WINAPI BOOLEAN tt_RtlIsNameInUnUpcasedExpression(const UNICODE_STRING *expr, const UNICODE_STRING *name,
@@ -1139,13 +1330,19 @@ static WINAPI NTSTATUS tt_RtlCanonicalizeDomainName(UNICODE_STRING *dst, const U
 {
     (void)flags;
     if (!dst || !src) return ST_INVALID_PARAMETER;
-    std::u16string s = read_u16_copy(src);
+    NTSTATUS pst = ST_SUCCESS;
+    UNICODE_STRING s_in = {};
+    if (!tt_probe_read_val(src, &s_in, &pst) || !tt_probe_write_range(dst, sizeof(*dst), &pst)) return pst;
+    if (s_in.Length && (!s_in.Buffer || !tt_probe_read_range(s_in.Buffer, s_in.Length, &pst)))
+        return s_in.Buffer ? pst : ST_INVALID_PARAMETER;
+    std::u16string s = s_in.Length ? std::u16string((const char16_t *)s_in.Buffer, s_in.Length / 2) : std::u16string();
     while (!s.empty() && s.back() == u'.') s.pop_back();
     for (auto &c : s) if (c >= u'A' && c <= u'Z') c += 32;
     size_t bytes = (s.size() + 1) * 2;
+    if (bytes > 0xFFFEu) return ST_NAME_TOO_LONG_;
     WCHAR *buf = (WCHAR *)nls_heap_alloc(bytes);
     if (!buf) return ST_NO_MEMORY;
-    memcpy(buf, s.data(), s.size() * 2);
+    if (!s.empty()) memcpy(buf, s.data(), s.size() * 2);
     buf[s.size()] = 0;
     dst->Length = (USHORT)(s.size() * 2);
     dst->MaximumLength = (USHORT)bytes;
@@ -1256,8 +1453,23 @@ static WINAPI NTSTATUS tt_RtlGetFullPathName_UstrEx(const UNICODE_STRING *file_n
                                                     SIZE_T *file_part_prefix_chars, BOOLEAN *name_invalid,
                                                     ULONG *path_type, SIZE_T *bytes_required)
 {
-    if (!file_name || !file_name->Buffer) return ST_INVALID_PARAMETER;
-    std::u16string in = read_u16_copy(file_name);
+    constexpr NTSTATUS ST_OBJECT_NAME_INVALID_ = (NTSTATUS)0xC0000033;
+    NTSTATUS pst = ST_SUCCESS;
+    UNICODE_STRING fn_in = {};
+    if (!file_name || !tt_probe_read_val(file_name, &fn_in, &pst)) return file_name ? pst : ST_INVALID_PARAMETER;
+    if (!fn_in.Buffer) return ST_INVALID_PARAMETER;
+    if (fn_in.Length && !tt_probe_read_range(fn_in.Buffer, fn_in.Length, &pst)) return pst;
+    if (name_invalid && !tt_probe_write_range(name_invalid, sizeof(*name_invalid), &pst)) return pst;
+    if (path_type && !tt_probe_write_range(path_type, sizeof(*path_type), &pst)) return pst;
+    if (bytes_required && !tt_probe_write_range(bytes_required, sizeof(*bytes_required), &pst)) return pst;
+    if (file_part_prefix_chars && !tt_probe_write_range(file_part_prefix_chars, sizeof(*file_part_prefix_chars), &pst)) return pst;
+    if (used_str && !tt_probe_write_range(used_str, sizeof(*used_str), &pst)) return pst;
+
+    if (fn_in.Length < 2u) {
+        if (name_invalid) *name_invalid = TRUE;
+        return ST_OBJECT_NAME_INVALID_;
+    }
+    std::u16string in((const char16_t *)fn_in.Buffer, fn_in.Length / 2);
     in.push_back(0);
     std::vector<WCHAR> tmp(1024);
     WCHAR *fp = nullptr;
@@ -1271,18 +1483,29 @@ static WINAPI NTSTATUS tt_RtlGetFullPathName_UstrEx(const UNICODE_STRING *file_n
         fp = nullptr;
         bytes = fn((const WCHAR *)in.c_str(), (ULONG)(tmp.size() * sizeof(WCHAR)), tmp.data(), &fp);
     }
+    if (bytes == 0) {
+        if (name_invalid) *name_invalid = TRUE;
+        return ST_OBJECT_NAME_INVALID_;
+    }
+    if (bytes > 0xFFFCu) return ST_NAME_TOO_LONG_;
     if (bytes + 2u > tmp.size() * sizeof(WCHAR)) return ST_BUFFER_TOO_SMALL;
     if (name_invalid) *name_invalid = FALSE;
     if (path_type) *path_type = 0;
     if (bytes_required) *bytes_required = bytes + 2;
     if (file_part_prefix_chars) *file_part_prefix_chars = (fp && fp >= tmp.data()) ? (SIZE_T)(fp - tmp.data()) : 0;
-    if (static_str && static_str->Buffer && static_str->MaximumLength >= bytes + 2) {
-        memcpy(static_str->Buffer, tmp.data(), bytes + 2);
-        static_str->Length = (USHORT)bytes;
-        if (used_str) *used_str = static_str;
-        return ST_SUCCESS;
+    if (static_str) {
+        UNICODE_STRING ss = {};
+        if (!tt_probe_read_val(static_str, &ss, &pst) || !tt_probe_write_range(static_str, sizeof(*static_str), &pst)) return pst;
+        if (ss.Buffer && ss.MaximumLength >= bytes + 2) {
+            if (!tt_probe_write_range(ss.Buffer, bytes + 2, &pst)) return pst;
+            memcpy(ss.Buffer, tmp.data(), bytes + 2);
+            static_str->Length = (USHORT)bytes;
+            if (used_str) *used_str = static_str;
+            return ST_SUCCESS;
+        }
     }
     if (dyn_str) {
+        if (!tt_probe_write_range(dyn_str, sizeof(*dyn_str), &pst)) return pst;
         WCHAR *buf = (WCHAR *)nls_heap_alloc(bytes + 2);
         if (!buf) return ST_NO_MEMORY;
         memcpy(buf, tmp.data(), bytes + 2);
@@ -1306,16 +1529,18 @@ static WINAPI NTSTATUS tt_RtlLoadString(HMODULE mod, ULONG id, const WCHAR *lang
     auto pFind = (NTSTATUS (WINAPI *)(HMODULE, const ULONG_PTR *, ULONG, void **))tt_cached_builtin(&find_s_, "ntdll", "LdrFindResource_U");
     auto pAcc = (NTSTATUS (WINAPI *)(HMODULE, const void *, void **, ULONG *))tt_cached_builtin(&acc_s_, "ntdll", "LdrAccessResource");
     if (!pFind || !pAcc) return ST_NOT_FOUND_N;
-    ULONG_PTR path[3] = { 6 /* RT_STRING */, (id >> 4) + 1u, 0 };
-    void *entry = nullptr;
-    NTSTATUS st = pFind(mod, path, 3, &entry);
+    struct load_str_sc_t { ULONG_PTR path[3]; void *entry; void *data; ULONG size; };
+    tt::GuestScratch<load_str_sc_t> sc;
+    if (!sc) return ST_NO_MEMORY;
+    sc->path[0] = 6 /* RT_STRING */;
+    sc->path[1] = (id >> 4) + 1u;
+    sc->path[2] = 0;
+    NTSTATUS st = pFind(mod, sc->path, 3, &sc->entry);
     if (st) return st;
-    void *data = nullptr;
-    ULONG size = 0;
-    st = pAcc(mod, entry, &data, &size);
-    if (st || !data) return st ? st : ST_NOT_FOUND_N;
-    const WCHAR *p = (const WCHAR *)data;
-    const WCHAR *end = p + (size / 2);
+    st = pAcc(mod, sc->entry, &sc->data, &sc->size);
+    if (st || !sc->data) return st ? st : ST_NOT_FOUND_N;
+    const WCHAR *p = (const WCHAR *)sc->data;
+    const WCHAR *end = p + (sc->size / 2);
     ULONG idx = id & 15u;
     for (ULONG i = 0; i <= idx; i++) {
         if (p >= end) return ST_NOT_FOUND_N;
@@ -1388,10 +1613,12 @@ static WINAPI NTSTATUS tt_RtlGetSystemTimeAndBias(ULONG64 *sys_time, ULONG64 *bi
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlConvertHostPerfCounterToPerfCounter(ULONG64 host_pc, ULONG64 *guest_pc)
+static WINAPI NTSTATUS tt_RtlConvertHostPerfCounterToPerfCounter(ULONG64 host_pc, ULONG64 *guest_pc, void *r3, void *r4)
 {
+    (void)r3; (void)r4;
     if (!guest_pc) return ST_INVALID_PARAMETER;
-    *guest_pc = host_pc;
+    NTSTATUS pst = ST_SUCCESS;
+    if (!tt_probe_write_val(guest_pc, host_pc, &pst)) return pst;
     return ST_SUCCESS;
 }
 
@@ -1547,8 +1774,9 @@ static WINAPI NTSTATUS tt_RtlpGetNameFromLangInfoNode(const void *node, const WC
     (void)node; (void)tbl;
     return tt_RtlLcidToLocaleName(tt_nls_lcid(tt_nls_ui()), name, 0, FALSE);
 }
-static WINAPI NTSTATUS tt_RtlpGetSystemDefaultUILanguage(USHORT *lang)
+static WINAPI NTSTATUS tt_RtlpGetSystemDefaultUILanguage(USHORT *lang, BOOLEAN machine)
 {
+    (void)machine;
     return tt_RtlpQueryDefaultUILanguage(lang, TRUE);
 }
 static WINAPI NTSTATUS tt_RtlpGetUserOrMachineUILanguage4NLS(BOOLEAN machine, ULONG flags, ULONG *lang)

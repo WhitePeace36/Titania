@@ -798,16 +798,18 @@ static WINAPI NTSTATUS tt_RtlFindMessage(HMODULE hmod, ULONG type, ULONG lang, U
             auto ldr_find = (NTSTATUS (WINAPI *)(HMODULE, const LDR_RESOURCE_INFO_FM *, ULONG, void **))tt_builtin_lookup("ntdll", "LdrFindResource_U");
             auto ldr_acc  = (NTSTATUS (WINAPI *)(HMODULE, const void *, void **, ULONG *))tt_builtin_lookup("ntdll", "LdrAccessResource");
             if (ldr_find && ldr_acc) {
-                LDR_RESOURCE_INFO_FM info = { 11, 1, 0x0409 };
-                void *rsrc = nullptr, *ptr = nullptr;
-                ULONG res_size = 0;
-                if (ldr_find(hmod, &info, 3, &rsrc) == 0 && ldr_acc(hmod, rsrc, &ptr, &res_size) == 0) {
-                    const MESSAGE_RESOURCE_ENTRY_ *ent = find_message_entry((const uint8_t *)ptr, res_size, msg_id);
-                    if (!ent && sys && (msg_id & 0xFFFF0000u) == 0x80070000u)
-                        ent = find_message_entry((const uint8_t *)ptr, res_size, msg_id & 0xFFFFu);
-                    if (!ent) return ST_MSG_NOT_FOUND;
-                    *ret = ent;
-                    return 0;
+                struct ldr_msg_sc_t { LDR_RESOURCE_INFO_FM info; void *rsrc; void *ptr; ULONG res_size; };
+                tt::GuestScratch<ldr_msg_sc_t> sc;
+                if (sc) {
+                    sc->info = { 11, 1, 0x0409 };
+                    if (ldr_find(hmod, &sc->info, 3, &sc->rsrc) == 0 && ldr_acc(hmod, sc->rsrc, &sc->ptr, &sc->res_size) == 0) {
+                        const MESSAGE_RESOURCE_ENTRY_ *ent = find_message_entry((const uint8_t *)sc->ptr, sc->res_size, msg_id);
+                        if (!ent && sys && (msg_id & 0xFFFF0000u) == 0x80070000u)
+                            ent = find_message_entry((const uint8_t *)sc->ptr, sc->res_size, msg_id & 0xFFFFu);
+                        if (!ent) return ST_MSG_NOT_FOUND;
+                        *ret = ent;
+                        return 0;
+                    }
                 }
             }
             const char *txt = nt ? table_find(ntdll_messages, sizeof ntdll_messages / sizeof *ntdll_messages, msg_id)
@@ -824,15 +826,15 @@ static WINAPI NTSTATUS tt_RtlFindMessage(HMODULE hmod, ULONG type, ULONG lang, U
     auto ldr_find = (NTSTATUS (WINAPI *)(HMODULE, const LDR_RESOURCE_INFO_FM *, ULONG, void **))tt_builtin_lookup("ntdll", "LdrFindResource_U");
     auto ldr_acc  = (NTSTATUS (WINAPI *)(HMODULE, const void *, void **, ULONG *))tt_builtin_lookup("ntdll", "LdrAccessResource");
     if (!ldr_find || !ldr_acc) return ST_RES_DATA;
-    LDR_RESOURCE_INFO_FM info = { (ULONG_PTR)type, 1, lang };
-    void *rsrc = nullptr;
-    NTSTATUS st = ldr_find(hmod, &info, 3, &rsrc);
+    struct ldr_msg_sc_t { LDR_RESOURCE_INFO_FM info; void *rsrc; void *ptr; ULONG res_size; };
+    tt::GuestScratch<ldr_msg_sc_t> sc;
+    if (!sc) return (NTSTATUS)0xC0000017; /* STATUS_NO_MEMORY */
+    sc->info = { (ULONG_PTR)type, 1, lang };
+    NTSTATUS st = ldr_find(hmod, &sc->info, 3, &sc->rsrc);
     if (st != 0) return st;
-    void *ptr = nullptr;
-    ULONG res_size = 0;
-    st = ldr_acc(hmod, rsrc, &ptr, &res_size);
+    st = ldr_acc(hmod, sc->rsrc, &sc->ptr, &sc->res_size);
     if (st != 0) return st;
-    const MESSAGE_RESOURCE_ENTRY_ *ent = find_message_entry((const uint8_t *)ptr, res_size, msg_id);
+    const MESSAGE_RESOURCE_ENTRY_ *ent = find_message_entry((const uint8_t *)sc->ptr, sc->res_size, msg_id);
     if (!ent) return ST_MSG_NOT_FOUND;
     *ret = ent;
     return 0;

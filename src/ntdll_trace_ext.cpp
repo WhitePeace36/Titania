@@ -15,6 +15,7 @@
 #include "nt_internal.h"
 #include "etw_int.h"
 #include "util/unwind_undo.h"
+#include "util/guest_copy.h"
 #include <memory>
 #include <pthread.h>
 #include <stdio.h>
@@ -431,7 +432,25 @@ void release_trace_db(RTL_TRACE_DATABASE_ *db)
     }
 }
 
-void release_trace_db_undo(void *p) { release_trace_db((RTL_TRACE_DATABASE_ *)p); }
+struct TraceHashUndo {
+    RTL_TRACE_DATABASE_ *db;
+    void *heap;
+};
+
+void trace_hash_undo(void *p)
+{
+    auto *u = (TraceHashUndo *)p;
+    free(u->heap);
+    release_trace_db(u->db);
+}
+
+struct TraceHeapGuard {
+    void *p = nullptr;
+    ~TraceHeapGuard() { free(p); }
+    TraceHeapGuard() = default;
+    TraceHeapGuard(const TraceHeapGuard &) = delete;
+    TraceHeapGuard &operator=(const TraceHeapGuard &) = delete;
+};
 
 struct TraceDbRef {
     RTL_TRACE_DATABASE_ *db = nullptr;
@@ -538,12 +557,20 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseAdd(RTL_TRACE_DATABASE_ *db, ULONG coun
     if (out_block && !tt_probe_write_range(out_block, sizeof(*out_block), &pst)) return FALSE;
 
     /* Copy trace before computing hash / acquiring lock to avoid TOCTOU or lock-held AppCall */
-    std::vector<void *> local_trace(count);
-    memcpy(local_trace.data(), trace, trace_bytes);
+    void *stack_trace[64];
+    void **local_trace = stack_trace;
+    TraceHeapGuard heap_trace;
+    if (count > 64) {
+        heap_trace.p = malloc(trace_bytes);
+        if (!heap_trace.p) return FALSE;
+        local_trace = (void **)heap_trace.p;
+    }
+    memcpy(local_trace, trace, trace_bytes);
     ULONG h;
     {
-        tt::UnwindUndo hash_guard(db, release_trace_db_undo, true);
-        h = compute_trace_hash(db, count, local_trace.data());
+        TraceHashUndo undo_ctx = { db, heap_trace.p };
+        tt::UnwindUndo hash_guard(&undo_ctx, trace_hash_undo, true);
+        h = compute_trace_hash(db, count, local_trace);
         hash_guard.end();
     }
 
@@ -554,7 +581,7 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseAdd(RTL_TRACE_DATABASE_ *db, ULONG coun
     }
     ULONG bidx = h % db->NoOfBuckets;
     for (RTL_TRACE_BLOCK_ *b = db->Buckets[bidx]; b; b = b->Next) {
-        if (b->Size == count && memcmp(b->Trace, local_trace.data(), trace_bytes) == 0) {
+        if (b->Size == count && memcmp(b->Trace, local_trace, trace_bytes) == 0) {
             b->Count++;
             pthread_mutex_unlock(&db->Lock);
             if (out_block) *out_block = b;
@@ -581,7 +608,7 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseAdd(RTL_TRACE_DATABASE_ *db, ULONG coun
     blk->Count = 1;
     blk->Size = count;
     blk->Trace = (void **)(blk + 1);
-    memcpy(blk->Trace, local_trace.data(), trace_bytes);
+    memcpy(blk->Trace, local_trace, trace_bytes);
     blk->Next = db->Buckets[bidx];
     db->Buckets[bidx] = blk;
     db->NoOfTraces++;
@@ -603,12 +630,20 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseFind(RTL_TRACE_DATABASE_ *db, ULONG cou
     if (!trace || !tt_probe_read_range(trace, trace_bytes, &pst)) return FALSE;
     if (out_block && !tt_probe_write_range(out_block, sizeof(*out_block), &pst)) return FALSE;
 
-    std::vector<void *> local_trace(count);
-    memcpy(local_trace.data(), trace, trace_bytes);
+    void *stack_trace[64];
+    void **local_trace = stack_trace;
+    TraceHeapGuard heap_trace;
+    if (count > 64) {
+        heap_trace.p = malloc(trace_bytes);
+        if (!heap_trace.p) return FALSE;
+        local_trace = (void **)heap_trace.p;
+    }
+    memcpy(local_trace, trace, trace_bytes);
     ULONG h;
     {
-        tt::UnwindUndo hash_guard(db, release_trace_db_undo, true);
-        h = compute_trace_hash(db, count, local_trace.data());
+        TraceHashUndo undo_ctx = { db, heap_trace.p };
+        tt::UnwindUndo hash_guard(&undo_ctx, trace_hash_undo, true);
+        h = compute_trace_hash(db, count, local_trace);
         hash_guard.end();
     }
 
@@ -620,7 +655,7 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseFind(RTL_TRACE_DATABASE_ *db, ULONG cou
     ULONG bidx = h % db->NoOfBuckets;
     RTL_TRACE_BLOCK_ *found = nullptr;
     for (RTL_TRACE_BLOCK_ *b = db->Buckets[bidx]; b; b = b->Next) {
-        if (b->Size == count && memcmp(b->Trace, local_trace.data(), trace_bytes) == 0) {
+        if (b->Size == count && memcmp(b->Trace, local_trace, trace_bytes) == 0) {
             found = b;
             break;
         }
@@ -657,11 +692,12 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseEnumerate(RTL_TRACE_DATABASE_ *db, RTL_
 
     RTL_TRACE_BLOCK_ *cur = en.Block;
     if (cur) {
-        if (!tt_probe_read_range(cur, sizeof(*cur), &pst) || cur->Magic != kTraceBlockMagic) {
+        RTL_TRACE_BLOCK_ blk{};
+        if (!tt_peek_copy(&blk, cur, sizeof(blk)) || blk.Magic != kTraceBlockMagic) {
             pthread_mutex_unlock(&db->Lock);
             return FALSE;
         }
-        cur = cur->Next;
+        cur = blk.Next;
         if (!cur) en.Index++;
     }
     while (!cur && en.Index < db->NoOfBuckets) {
@@ -720,10 +756,10 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseValidate(RTL_TRACE_DATABASE_ *db)
     SIZE_T counted = 0;
     bool ok = true;
     for (ULONG i = 0; i < db->NoOfBuckets && ok; i++) {
-        for (RTL_TRACE_BLOCK_ *b = db->Buckets[i]; b; b = b->Next) {
-            NTSTATUS pst = 0;
-            if (!tt_probe_read_range(b, sizeof(*b), &pst) || b->Magic != kTraceBlockMagic ||
-                !b->Trace || b->Size == 0 || b->Size > kMaxTraceCount) {
+        for (RTL_TRACE_BLOCK_ *b = db->Buckets[i]; b; ) {
+            RTL_TRACE_BLOCK_ blk{};
+            if (!tt_peek_copy(&blk, b, sizeof(blk)) || blk.Magic != kTraceBlockMagic ||
+                !blk.Trace || blk.Size == 0 || blk.Size > kMaxTraceCount) {
                 ok = false;
                 break;
             }
@@ -732,6 +768,7 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseValidate(RTL_TRACE_DATABASE_ *db)
                 ok = false;
                 break;
             }
+            b = blk.Next;
         }
     }
     if (counted != db->NoOfTraces) ok = false;
@@ -947,9 +984,8 @@ static WINAPI HANDLE tt_EtwpCreateEtwThread(void *start_routine, void *param)
     return ct ? ct(nullptr, 0, start_routine, param, 0, &tid) : nullptr;
 }
 
-static WINAPI NTSTATUS tt_EtwpGetCpuSpeed(ULONG *drive_num, ULONG *speed_mhz)
+static WINAPI NTSTATUS tt_EtwpGetCpuSpeed(ULONG *speed_mhz)
 {
-    (void)drive_num;
     NTSTATUS pst = 0;
     if (!speed_mhz) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(speed_mhz, sizeof *speed_mhz, &pst)) return pst;
@@ -1013,7 +1049,22 @@ static WINAPI NTSTATUS tt_AlpcRegisterCompletionList(HANDLE port, void *buf, ULO
     cl->size = size;
     cl->concurrency = concurrency;
     cl->attr_flags = attr_flags;
+    std::shared_ptr<AlpcCompletionListObj> old_port_cl, old_buf_cl;
     pthread_mutex_lock(&g_alpc_cl_mu);
+    auto pit = g_alpc_cl_by_port.find((uintptr_t)port);
+    if (pit != g_alpc_cl_by_port.end()) {
+        old_port_cl = pit->second;
+        auto bit = g_alpc_cl_by_buf.find((uintptr_t)old_port_cl->buffer);
+        if (bit != g_alpc_cl_by_buf.end() && bit->second == old_port_cl)
+            g_alpc_cl_by_buf.erase(bit);
+    }
+    auto bit2 = g_alpc_cl_by_buf.find((uintptr_t)buf);
+    if (bit2 != g_alpc_cl_by_buf.end() && bit2->second->port != port) {
+        old_buf_cl = bit2->second;
+        auto pit2 = g_alpc_cl_by_port.find((uintptr_t)old_buf_cl->port);
+        if (pit2 != g_alpc_cl_by_port.end() && pit2->second == old_buf_cl)
+            g_alpc_cl_by_port.erase(pit2);
+    }
     g_alpc_cl_by_port[(uintptr_t)port] = cl;
     g_alpc_cl_by_buf[(uintptr_t)buf] = cl;
     pthread_mutex_unlock(&g_alpc_cl_mu);
@@ -1028,7 +1079,9 @@ static WINAPI NTSTATUS tt_AlpcUnregisterCompletionList(HANDLE port)
     auto it = g_alpc_cl_by_port.find((uintptr_t)port);
     if (it != g_alpc_cl_by_port.end()) {
         cl = it->second;
-        g_alpc_cl_by_buf.erase((uintptr_t)cl->buffer);
+        auto bit = g_alpc_cl_by_buf.find((uintptr_t)cl->buffer);
+        if (bit != g_alpc_cl_by_buf.end() && bit->second == cl)
+            g_alpc_cl_by_buf.erase(bit);
         g_alpc_cl_by_port.erase(it);
     }
     pthread_mutex_unlock(&g_alpc_cl_mu);
@@ -1313,8 +1366,9 @@ static WINAPI NTSTATUS tt_TpSetPoolThreadCpuSets(void *pool, const ULONG *cpu_se
 static WINAPI void tt_TpSetPoolWorkerThreadIdleTimeout(void *pool, ULONG64 timeout) { (void)pool; (void)timeout; }
 static WINAPI ULONG tt_TpTimerOutstandingCallbackCount(void *timer) { (void)timer; return 0; }
 static WINAPI void tt_TpTrimPools(void) {}
-static WINAPI NTSTATUS tt_TpWorkOnBehalfSetTicket(const ULONG64 *ticket)
+static WINAPI NTSTATUS tt_TpWorkOnBehalfSetTicket(void *inst, const ULONG64 *ticket)
 {
+    (void)inst;
     NTSTATUS pst = 0;
     if (!ticket) return ST_INVALID_PARAMETER;
     ULONG64 v = 0;

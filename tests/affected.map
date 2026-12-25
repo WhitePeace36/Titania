@@ -13668,3 +13668,11 @@ src/wevtapi.cpp                      ^test_h13_w10c2_ndr_snmp_1440\b
 src/taskschd_engine.cpp              ^test_h13_w10c2_ndr_snmp_1440\b
 src/wldap32.cpp                      ^test_h13_w10c2_ndr_snmp_1440\b
 tests/test_h13_w10c2_ndr_snmp_1440.c ^test_h13_w10c2_ndr_snmp_1440\b
+# test_h13_w11a1_abi_sec_1440: Hunt-13 Wave 11A-1 (H13T-1/2/3/7/8/15/16/19/26/27)
+src/ntmarta.cpp                      ^test_h13_w11a1_abi_sec_1440\b
+src/kernelbase_win10_sec.cpp         ^test_h13_w11a1_abi_sec_1440\b
+src/ntdll_nls_ext.cpp                ^test_h13_w11a1_abi_sec_1440\b
+src/ntdll_trace_ext.cpp              ^test_h13_w11a1_abi_sec_1440\b
+src/kernel32_win10_txf.cpp           ^test_h13_w11a1_abi_sec_1440\b
+src/formatmsg.cpp                    ^test_h13_w11a1_abi_sec_1440\b
+tests/test_h13_w11a1_abi_sec_1440.c  ^test_h13_w11a1_abi_sec_1440\b

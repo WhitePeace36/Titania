@@ -516,7 +516,7 @@ static void test_delayload_and_loader(void)
     typedef FARPROC (WINAPI *gpafc_t)(HMODULE, LPCSTR, void *);
     typedef BOOL    (WINAPI *qodl_t)(HMODULE, LPCSTR, LPCSTR, DWORD);
     typedef LONG    (WINAPI *rdlfd_t)(void *, LPCSTR, ULONG);
-    typedef void   *(WINAPI *dlfhl_t)(LPCSTR, LPCSTR);
+    typedef void   *(WINAPI *dlfhl_t)(LPCSTR, LPCSTR, void *);
 
     gpafc_t pGPAFC = (gpafc_t)get_kb("GetProcAddressForCaller");
     qodl_t  pQOpt  = (qodl_t)get_kb("QueryOptionalDelayLoadedAPI");
@@ -625,8 +625,8 @@ static void test_delayload_and_loader(void)
     if (pe) VirtualFree(pe, 0, MEM_RELEASE);
     CHECK(GetLastError() == 0x12345678u, "ResolveDelayLoadsFromDll preserved LastError on all paths");
 
-    CHECK(pFailL(NULL, "Foo") == NULL, "DelayLoadFailureHookLookup NULL dll");
-    void *fstub = pFailL("fake542.dll", "FakeProc");
+    CHECK(pFailL(NULL, "Foo", NULL) == NULL, "DelayLoadFailureHookLookup NULL dll");
+    void *fstub = pFailL("fake542.dll", "FakeProc", NULL);
     CHECK(fstub != NULL, "DelayLoadFailureHookLookup returns callable stub");
     if (fstub) {
         typedef LONG_PTR (WINAPI *stub_fn_t)(void);
@@ -797,7 +797,8 @@ static void test_remote_ptr_and_misc_policies(void)
     vbool_t  pIsEdp   = (vbool_t)get_kb("GetIsEdpEnabled");
     sedp_t   pSubEdp  = (sedp_t)get_kb("SubscribeEdpEnabledStateChange");
     uedp_t   pUnsEdp  = (uedp_t)get_kb("UnsubscribeEdpEnabledStateChange");
-    vbool_t  pChkGP   = (vbool_t)get_kb("CheckGroupPolicyEnabled");
+    typedef BOOL (WINAPI *chkgp_t)(const WCHAR *, void *);
+    chkgp_t  pChkGP   = (chkgp_t)get_kb("CheckGroupPolicyEnabled");
     vbool_t  pRsop    = (vbool_t)get_kb("RsopLoggingEnabledInternal");
     vbool_t  pDecrRD  = (vbool_t)get_kb("CheckAllowDecryptedRemoteDestinationPolicy");
 
@@ -859,7 +860,7 @@ static void test_remote_ptr_and_misc_policies(void)
     CHECK(pUnsEdp(sub) == ERROR_INVALID_HANDLE, "UnsubscribeEdpEnabledStateChange double-unsub");
     CHECK(pSubEdp(NULL, NULL, &sub) == ERROR_INVALID_PARAMETER, "SubscribeEdp NULL cb");
     CHECK(pSubEdp((void *)&dummy_edp_cb, NULL, (void **)(uintptr_t)0x1234) == ERROR_NOACCESS, "SubscribeEdp bad out");
-    CHECK(pChkGP() == FALSE, "CheckGroupPolicyEnabled FALSE");
+    CHECK(pChkGP(NULL, NULL) == FALSE, "CheckGroupPolicyEnabled FALSE");
     CHECK(pRsop() == FALSE, "RsopLoggingEnabledInternal FALSE");
     CHECK(pDecrRD() == FALSE, "CheckAllowDecryptedRemoteDestinationPolicy FALSE");
     CHECK(GetLastError() == 0x24681357u, "EDP/GP/RSoP preserved LastError");

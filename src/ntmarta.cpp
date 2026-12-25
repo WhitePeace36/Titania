@@ -65,8 +65,8 @@ static WINAPI DWORD tt_AccRewriteSetHandleRights(HANDLE h, int type, DWORD si, v
 { (void)h; (void)type; (void)si; (void)sd; return ERR_CALL_NOT_IMPL_; }
 static WINAPI DWORD tt_AccRewriteGetNamedRights(const WCHAR *name, int type, DWORD si, void **o, void **g, void **d, void **s, void **sd)
 { return tt_ntmarta_GetNamedSecurityInfoW(name, type, si, o, g, d, s, sd); }
-static WINAPI DWORD tt_AccRewriteSetNamedRights(WCHAR *name, int type, DWORD si, void *sd)
-{ (void)name; (void)type; (void)si; (void)sd; return ERR_CALL_NOT_IMPL_; }
+static WINAPI DWORD tt_AccRewriteSetNamedRights(WCHAR *name, int type, DWORD si, void *sd, BOOL skip_inherit)
+{ (void)name; (void)type; (void)si; (void)sd; (void)skip_inherit; return ERR_CALL_NOT_IMPL_; }
 
 /* ---- MARTA conversion / lookup / provider entry points ---- */
 
@@ -76,17 +76,15 @@ static WINAPI DWORD tt_GetMartaExtensionInterface(void **out)
     *out = nullptr;
     return ERR_CALL_NOT_IMPL_;
 }
-static WINAPI DWORD tt_AccConvertAccessMaskToActrlAccess(DWORD mask, int type, ULONG *out)
+static WINAPI DWORD tt_AccConvertAccessMaskToActrlAccess(DWORD mask, int type, BOOL is_audit, void **out)
 {
-    (void)type;
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return ERR_INVALID_PARAM_;
-    *out = mask;
-    return 0;
+    (void)mask; (void)type; (void)is_audit; (void)out;
+    return ERR_CALL_NOT_IMPL_;
 }
-static WINAPI DWORD tt_AccConvertAccessToSD(int type, void *access, void *audit, void *o, void *g, void **sd)
+static WINAPI DWORD tt_AccConvertAccessToSD(int type, void *access, void *audit, void *o, void *g,
+                                            void *p6, void *p7, void *p8, void **sd)
 {
-    (void)type; (void)access; (void)audit; (void)o; (void)g;
-    if (sd && tt_mem_writable(sd, sizeof(*sd))) *sd = nullptr;
+    (void)type; (void)access; (void)audit; (void)o; (void)g; (void)p6; (void)p7; (void)p8; (void)sd;
     return ERR_CALL_NOT_IMPL_;
 }
 static WINAPI DWORD tt_AccConvertAccessToSecurityDescriptor(void *access, void *audit, const WCHAR *o, const WCHAR *g, void **sd)
@@ -95,10 +93,9 @@ static WINAPI DWORD tt_AccConvertAccessToSecurityDescriptor(void *access, void *
     if (sd && tt_mem_writable(sd, sizeof(*sd))) *sd = nullptr;
     return ERR_CALL_NOT_IMPL_;
 }
-static WINAPI DWORD tt_AccConvertAclToAccess(void *acl, void **access)
+static WINAPI DWORD tt_AccConvertAclToAccess(void *acl, void *p2, void **access)
 {
-    (void)acl;
-    if (access && tt_mem_writable(access, sizeof(*access))) *access = nullptr;
+    (void)acl; (void)p2; (void)access;
     return ERR_CALL_NOT_IMPL_;
 }
 static WINAPI DWORD tt_AccConvertSDToAccess(int type, void *sd, void **access, void **audit, void **o, void **g)
@@ -116,18 +113,14 @@ static WINAPI DWORD tt_AccFreeIndexArray(void *arr, ULONG cnt, void *unused)
     if (arr) tt_LocalFree(arr);
     return 0;
 }
-static WINAPI DWORD tt_AccGetAccessForTrustee(void *al, void *trustee, DWORD *allowed, DWORD *denied)
+static WINAPI DWORD tt_AccGetAccessForTrustee(void *al, void *trustee, void *p3, void *p4, DWORD *allowed, DWORD *denied)
 {
-    (void)al; (void)trustee;
-    if (allowed && tt_mem_writable(allowed, sizeof(*allowed))) *allowed = 0;
-    if (denied && tt_mem_writable(denied, sizeof(*denied))) *denied = 0;
+    (void)al; (void)trustee; (void)p3; (void)p4; (void)allowed; (void)denied;
     return ERR_CALL_NOT_IMPL_;
 }
-static WINAPI DWORD tt_AccGetExplicitEntries(void *al, ULONG *cnt, void **entries)
+static WINAPI DWORD tt_AccGetExplicitEntries(void *al, void *p2, void *p3, void *p4, ULONG *cnt, void **entries)
 {
-    (void)al;
-    if (cnt && tt_mem_writable(cnt, sizeof(*cnt))) *cnt = 0;
-    if (entries && tt_mem_writable(entries, sizeof(*entries))) *entries = nullptr;
+    (void)al; (void)p2; (void)p3; (void)p4; (void)cnt; (void)entries;
     return ERR_CALL_NOT_IMPL_;
 }
 static WINAPI DWORD tt_AccGetInheritanceSource(
@@ -136,17 +129,15 @@ static WINAPI DWORD tt_AccGetInheritanceSource(
     (void)name; (void)type; (void)si; (void)container; (void)guids; (void)guid_cnt; (void)acl; (void)pfn; (void)gm; (void)out;
     return ERR_CALL_NOT_IMPL_;
 }
-static WINAPI DWORD tt_AccLookupAccountName(const WCHAR *sys, const WCHAR *name, void *sid, DWORD *slen, WCHAR *dom, DWORD *dlen, int *use)
+static WINAPI DWORD tt_AccLookupAccountName(const WCHAR *sys, const WCHAR *name, void *sid, DWORD *slen, int *use)
 {
-    auto fn = adv_fn<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, void *, DWORD *, WCHAR *, DWORD *, int *)>("LookupAccountNameW");
-    if (!fn) return ERR_CALL_NOT_IMPL_;
-    return fn(sys, name, sid, slen, dom, dlen, use) ? 0 : tt_get_last_error();
+    (void)sys; (void)name; (void)sid; (void)slen; (void)use;
+    return ERR_CALL_NOT_IMPL_;
 }
-static WINAPI DWORD tt_AccLookupAccountSid(const WCHAR *sys, void *sid, WCHAR *name, DWORD *nlen, WCHAR *dom, DWORD *dlen, int *use)
+static WINAPI DWORD tt_AccLookupAccountSid(const WCHAR *sys, void *sid, void *p3, void *p4)
 {
-    auto fn = adv_fn<BOOL (WINAPI *)(const WCHAR *, void *, WCHAR *, DWORD *, WCHAR *, DWORD *, int *)>("LookupAccountSidW");
-    if (!fn) return ERR_CALL_NOT_IMPL_;
-    return fn(sys, sid, name, nlen, dom, dlen, use) ? 0 : tt_get_last_error();
+    (void)sys; (void)sid; (void)p3; (void)p4;
+    return ERR_CALL_NOT_IMPL_;
 }
 static WINAPI DWORD tt_AccLookupAccountTrustee(const WCHAR *sys, void *trustee, void **out)
 {
@@ -154,10 +145,10 @@ static WINAPI DWORD tt_AccLookupAccountTrustee(const WCHAR *sys, void *trustee, 
     if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
     return ERR_CALL_NOT_IMPL_;
 }
-static WINAPI DWORD tt_AccSetEntriesInAList(ULONG cnt, void *entries, ULONG merge, const WCHAR *prop, void *al, void **out)
+static WINAPI DWORD tt_AccSetEntriesInAList(ULONG cnt, void *entries, ULONG merge, const WCHAR *prop, void *al,
+                                            void *p6, void *p7, void **out)
 {
-    (void)cnt; (void)entries; (void)merge; (void)prop; (void)al;
-    if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+    (void)cnt; (void)entries; (void)merge; (void)prop; (void)al; (void)p6; (void)p7; (void)out;
     return ERR_CALL_NOT_IMPL_;
 }
 static WINAPI DWORD tt_AccTreeResetNamedSecurityInfo(
@@ -172,14 +163,14 @@ static WINAPI void  tt_AccProvGetCapabilities(ULONG cls, ULONG *caps)
     (void)cls;
     if (caps && tt_mem_writable(caps, sizeof(*caps))) *caps = 0;
 }
-static WINAPI DWORD tt_AccProvGetOperationResults(void *ov, DWORD *res)
+static WINAPI DWORD tt_AccProvGetOperationResults(void *ov, void *p2, DWORD *res)
 {
-    (void)ov;
-    if (res && tt_mem_writable(res, sizeof(*res))) *res = ERR_CALL_NOT_IMPL_;
+    (void)ov; (void)p2; (void)res;
     return ERR_CALL_NOT_IMPL_;
 }
-static WINAPI DWORD tt_AccProvGetAccessInfoPerObjectType(const WCHAR *o, int t, const WCHAR *p, ULONG *m, void **a, ULONG *c)
-{ (void)o; (void)t; (void)p; (void)m; (void)a; (void)c; return ERR_CALL_NOT_IMPL_; }
+static WINAPI DWORD tt_AccProvGetAccessInfoPerObjectType(const WCHAR *o, int t, const WCHAR *p, ULONG *m, void **a, ULONG *c,
+                                                         void *p7, void *p8)
+{ (void)o; (void)t; (void)p; (void)m; (void)a; (void)c; (void)p7; (void)p8; return ERR_CALL_NOT_IMPL_; }
 static WINAPI DWORD tt_AccProvGetAllRights(const WCHAR *o, int t, const WCHAR *p, void **a, void **au, void **ow, void **gr)
 { (void)o; (void)t; (void)p; (void)a; (void)au; (void)ow; (void)gr; return ERR_CALL_NOT_IMPL_; }
 static WINAPI DWORD tt_AccProvGetTrusteesAccess(const WCHAR *o, int t, void *tr, DWORD *m)
@@ -196,8 +187,9 @@ static WINAPI DWORD tt_AccProvRevokeAuditRights(const WCHAR *o, int t, const WCH
 { (void)o; (void)t; (void)p; (void)c; (void)tr; (void)ov; return ERR_CALL_NOT_IMPL_; }
 static WINAPI DWORD tt_AccProvSetAccessRights(const WCHAR *o, int t, DWORD si, void *ow, void *gr, void *a, void *au, void *ov)
 { (void)o; (void)t; (void)si; (void)ow; (void)gr; (void)a; (void)au; (void)ov; return ERR_CALL_NOT_IMPL_; }
-static WINAPI DWORD tt_AccProvHandleGetAccessInfoPerObjectType(HANDLE h, int t, const WCHAR *p, ULONG *m, void **a, ULONG *c)
-{ (void)h; (void)t; (void)p; (void)m; (void)a; (void)c; return ERR_CALL_NOT_IMPL_; }
+static WINAPI DWORD tt_AccProvHandleGetAccessInfoPerObjectType(HANDLE h, int t, const WCHAR *p, ULONG *m, void **a, ULONG *c,
+                                                               void *p7, void *p8)
+{ (void)h; (void)t; (void)p; (void)m; (void)a; (void)c; (void)p7; (void)p8; return ERR_CALL_NOT_IMPL_; }
 static WINAPI DWORD tt_AccProvHandleGetAllRights(HANDLE h, int t, const WCHAR *p, void **a, void **au, void **ow, void **gr)
 { (void)h; (void)t; (void)p; (void)a; (void)au; (void)ow; (void)gr; return ERR_CALL_NOT_IMPL_; }
 static WINAPI DWORD tt_AccProvHandleGetTrusteesAccess(HANDLE h, int t, void *tr, DWORD *m)
@@ -214,10 +206,9 @@ static WINAPI DWORD tt_AccProvHandleRevokeAuditRights(HANDLE h, int t, const WCH
 { (void)h; (void)t; (void)p; (void)c; (void)tr; (void)ov; return ERR_CALL_NOT_IMPL_; }
 static WINAPI DWORD tt_AccProvHandleSetAccessRights(HANDLE h, int t, DWORD si, void *ow, void *gr, void *a, void *au, void *ov)
 { (void)h; (void)t; (void)si; (void)ow; (void)gr; (void)a; (void)au; (void)ov; return ERR_CALL_NOT_IMPL_; }
-static WINAPI DWORD tt_EventGuidToName(const GUID *g, WCHAR **name)
+static WINAPI DWORD tt_EventGuidToName(const GUID *g, void *p2, WCHAR **name)
 {
-    (void)g;
-    if (name && tt_mem_writable(name, sizeof(*name))) *name = nullptr;
+    (void)g; (void)p2; (void)name;
     return ERR_CALL_NOT_IMPL_;
 }
 static WINAPI void tt_EventNameFree(WCHAR *name)

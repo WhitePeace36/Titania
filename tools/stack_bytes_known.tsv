@@ -86,8 +86,6 @@ gdi32	GditPushCallerInfo	4	8	prototype not known, Windows by a walk
 gdi32	InternalDeleteDC	4	8	import library: 8
 gdi32	cGetTTFFromFOT	28	32	prototype not known, Windows by a walk
 gdi32	ftsWordBreak	20	16	prototype not known, Windows by a walk
-kernel32	BackupReadEx	24	32	prototype not known, Windows by a walk
-kernel32	BackupWriteEx	24	32	prototype not known, Windows by a walk
 kernel32	BasepCheckWinSaferRestrictions	16	28	import library: 28
 kernel32	BasepFinishPackageActivation	28	12	prototype not known, Windows by a walk
 kernel32	BasepFinishPackageActivationForSxS	24	12	prototype not known, Windows by a walk
@@ -107,12 +105,10 @@ kernelbase	BaseCheckAppcompatCacheEx	36	24	import library: 24
 kernelbase	BasepCopyFileCallback	8	52	prototype not known, Windows by a walk
 kernelbase	BasepCopyFileExW	64	36	prototype not known, Windows by a walk
 kernelbase	CLOSE_LOCAL_HANDLE_INTERNAL	8	4	prototype not known, Windows by a walk
-kernelbase	CheckGroupPolicyEnabled	8	0	prototype not known, Windows by a walk
 kernelbase	CheckIfStateChangeNotificationExists	8	12	prototype not known, Windows by a walk
 kernelbase	CommitStateAtom	12	4	prototype not known, Windows by a walk
 kernelbase	CreateStateChangeNotification	4	8	prototype not known, Windows by a walk
 kernelbase	CreateStateLock	4	8	prototype not known, Windows by a walk
-kernelbase	DelayLoadFailureHookLookup	12	8	prototype not known, Windows by a walk
 kernelbase	DeletePersistedRegistryValue	12	16	prototype not known, Windows by a walk
 kernelbase	DeleteStateContainer	8	12	prototype not known, Windows by a walk
 kernelbase	EnumerateExtensionNames	24	12	prototype not known, Windows by a walk
@@ -128,7 +124,6 @@ kernelbase	GetExtensionProperty2	32	24	prototype not known, Windows by a walk
 kernelbase	GetFallbackDisplayName	4	16	prototype not known, Windows by a walk
 kernelbase	GetFeatureToggleConfiguration	16	12	prototype not known, Windows by a walk
 kernelbase	GetHivePath	16	12	prototype not known, Windows by a walk
-kernelbase	GetMemoryNumaPerformanceInformation	12	16	prototype not known, Windows by a walk
 kernelbase	GetPackageNameAliasesByPackageFullName	12	16	prototype not known, Windows by a walk
 kernelbase	GetPackageResourcesProperty	20	16	prototype not known, Windows by a walk
 kernelbase	GetPackageSecurityContext	12	16	prototype not known, Windows by a walk
@@ -197,12 +192,10 @@ kernelbase	__FC_Report	24	16	prototype not known, Windows by a walk
 kernelbase	__FC_Subscribe	16	12	prototype not known, Windows by a walk
 ntdll	ApiSetGetImplementationHost	12	20	prototype not known, Windows by a walk
 ntdll	ApiSetQuerySchema	8	16	prototype not known, Windows by a walk
-ntdll	EtwpGetCpuSpeed	4	8	import library: 8
 ntdll	LdrAddLoadAsDataTable	20	16	import library: 16
 ntdll	LdrHotPatchNotify	4	8	prototype not known, Windows by a walk
 ntdll	LdrInitShimEngineDynamic	8	4	import library: 4
 ntdll	LdrInitializeThunk	8	16	import library: 16
-ntdll	RtlConvertHostPerfCounterToPerfCounter	20	12	prototype not known, Windows by a walk
 ntdll	RtlFirstGroupAffinityEx	8	4	prototype not known, Windows by a walk
 ntdll	RtlGetFeatureToggleConfiguration	16	8	prototype not known, Windows by a walk
 ntdll	RtlInitializeAffinityEx	4	12	prototype not known, Windows by a walk
@@ -215,21 +208,6 @@ ntdll	RtlQueryProcessAvailableCpus	16	20	prototype not known, Windows by a walk
 ntdll	RtlTlsAlloc	4	0	prototype not known, Windows by a walk
 ntdll	RtlValidateUserCallTarget	8	4	prototype not known, Windows by a walk
 ntdll	RtlWerpReportException	24	16	import library: 16
-ntdll	RtlpGetSystemDefaultUILanguage	8	4	import library: 4
-ntdll	TpWorkOnBehalfSetTicket	8	4	prototype not known, Windows by a walk
-ntmarta	AccConvertAccessMaskToActrlAccess	16	12	prototype not known, Windows by a walk
-ntmarta	AccConvertAccessToSD	36	24	prototype not known, Windows by a walk
-ntmarta	AccConvertAclToAccess	12	8	prototype not known, Windows by a walk
-ntmarta	AccGetAccessForTrustee	24	16	prototype not known, Windows by a walk
-ntmarta	AccGetExplicitEntries	24	12	prototype not known, Windows by a walk
-ntmarta	AccLookupAccountName	20	28	prototype not known, Windows by a walk
-ntmarta	AccLookupAccountSid	16	28	prototype not known, Windows by a walk
-ntmarta	AccProvGetAccessInfoPerObjectType	32	24	prototype not known, Windows by a walk
-ntmarta	AccProvGetOperationResults	12	8	prototype not known, Windows by a walk
-ntmarta	AccProvHandleGetAccessInfoPerObjectType	32	24	prototype not known, Windows by a walk
-ntmarta	AccRewriteSetNamedRights	20	16	prototype not known, Windows by a walk
-ntmarta	AccSetEntriesInAList	32	24	prototype not known, Windows by a walk
-ntmarta	EventGuidToName	12	8	prototype not known, Windows by a walk
 ole32	WriteStorageProperties	16	24	prototype not known, Windows by a walk
 powrprof	PowerRestoreACDefaultIndex	16	20	import library: 20
 powrprof	PowerRestoreACProfileIndex	12	16	prototype not known, Windows by a walk

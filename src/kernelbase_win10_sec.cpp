@@ -14,6 +14,7 @@
 #include "util/sd_probe.h"
 #include "fingerprint.h"
 #include "nt_hook_call.h"
+#include "nt_internal.h"
 
 #include <algorithm>
 #include <atomic>
@@ -162,14 +163,16 @@ static WINAPI void *tt_CreateEnclave(HANDLE hProcess, void *lpAddress, SIZE_T dw
     static void *slot = nullptr;
     auto fn = (fn_t)tt_cached_builtin(&slot, "ntdll", "NtCreateEnclave");
     if (!fn) { tt_set_last_error(ERROR_NOT_SUPPORTED); return nullptr; }
-    void *base = lpAddress;
-    NTSTATUS st = fn(hProcess, &base, 0, dwSize, dwInitialCommitment, flEnclaveType,
+    tt::GuestScratch<void *> base;
+    if (!base) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    *base.get() = lpAddress;
+    NTSTATUS st = fn(hProcess, base.get(), 0, dwSize, dwInitialCommitment, flEnclaveType,
                      (void *)lpEnclaveInformation, dwInfoLength, lpEnclaveError);
     if (st != 0) {
         tt_set_last_nt_error(st);
         return nullptr;
     }
-    return base;
+    return *base.get();
 }
 
 static WINAPI BOOL tt_LoadEnclaveData(HANDLE hProcess, void *lpAddress, const void *lpBuffer, SIZE_T nSize,
@@ -550,7 +553,7 @@ static WINAPI BOOL tt_GetCachedSigningLevel(HANDLE File, ULONG *Flags, ULONG *Si
             tt_set_last_error(ERROR_NOACCESS);
             return FALSE;
         }
-        if (tsz && !tt_probe_write(Thumbprint, tsz)) {
+        if (Thumbprint && tsz && !tt_probe_write(Thumbprint, tsz)) {
             tt_set_last_error(ERROR_NOACCESS);
             return FALSE;
         }
@@ -563,15 +566,23 @@ static WINAPI BOOL tt_GetCachedSigningLevel(HANDLE File, ULONG *Flags, ULONG *Si
     static void *slot = nullptr;
     auto fn = (fn_t)tt_cached_builtin(&slot, "ntdll", "NtGetCachedSigningLevel");
     if (!fn) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
-    ULONG out_flags = 0;
-    BYTE out_level = 0;
-    NTSTATUS st = fn(File, &out_flags, &out_level, Thumbprint, ThumbprintSize, ThumbprintAlgorithm);
+    struct gcs_scratch_t { ULONG flags; BYTE level; ULONG tsz; };
+    tt::GuestScratch<gcs_scratch_t> sc;
+    if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    ULONG *nt_tsz = ThumbprintSize;
+    if (!Thumbprint && ThumbprintSize) {
+        sc->tsz = 0;
+        nt_tsz = &sc->tsz;
+    }
+    NTSTATUS st = fn(File, &sc->flags, &sc->level, Thumbprint, nt_tsz, ThumbprintAlgorithm);
+    if (!Thumbprint && ThumbprintSize && (st == 0 || st == (NTSTATUS)0xC0000023u))
+        memcpy(ThumbprintSize, &sc->tsz, sizeof sc->tsz);
     if (st != 0) {
         tt_set_last_nt_error(st);
         return FALSE;
     }
-    memcpy(Flags, &out_flags, sizeof out_flags);
-    ULONG sl = out_level;
+    memcpy(Flags, &sc->flags, sizeof sc->flags);
+    ULONG sl = sc->level;
     memcpy(SigningLevel, &sl, sizeof sl);
     return TRUE;
 }
@@ -1459,8 +1470,9 @@ static WINAPI NTSTATUS tt_ResolveDelayLoadsFromDll(void *ParentBase, const char 
     return any_failed ? ST_DLL_NOT_FOUND_KB1 : ST_OK_KB1;
 }
 
-static WINAPI void *tt_DelayLoadFailureHookLookup(const char *pszDllName, const char *pszProcName)
+static WINAPI void *tt_DelayLoadFailureHookLookup(const char *pszDllName, const char *pszProcName, void *pReserved)
 {
+    (void)pReserved;
     if (!pszDllName || !pszProcName) return nullptr;
     std::string dll;
     if (!tt_probe_copy_astr_err(pszDllName, dll, 512u, nullptr) || dll.empty()) return nullptr;
@@ -1495,19 +1507,16 @@ static WINAPI BOOL tt_IsProcessCritical(HANDLE hProcess, BOOL *Critical)
         tt_set_last_error(perr);
         return FALSE;
     }
-    typedef NTSTATUS (WINAPI *qip_t)(HANDLE, ULONG, void *, ULONG, ULONG *);
-    static void *slot = nullptr;
-    auto fn = (qip_t)tt_cached_builtin(&slot, "ntdll", "NtQueryInformationProcess");
-    if (!fn) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
-    ULONG break_on_term = 0;
+    tt::GuestScratch<ULONG> break_on_term;
+    if (!break_on_term) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     NTSTATUS st = 0;
-    if (!tt_ntdll_hooked_qip(hProcess, 29 /* ProcessBreakOnTermination */, &break_on_term, sizeof break_on_term, nullptr, &st))
-        st = fn(hProcess, 29u, &break_on_term, sizeof break_on_term, nullptr);
+    if (!tt_ntdll_hooked_qip(hProcess, 29 /* ProcessBreakOnTermination */, break_on_term.get(), sizeof(ULONG), nullptr, &st))
+        st = tt_nt_query_info_process_internal(hProcess, 29u, break_on_term.get(), sizeof(ULONG), nullptr);
     if (st != 0) {
         tt_set_last_nt_error(st);
         return FALSE;
     }
-    BOOL res = break_on_term ? TRUE : FALSE;
+    BOOL res = *break_on_term.get() ? TRUE : FALSE;
     memcpy(Critical, &res, sizeof res);
     return TRUE;
 }
@@ -1612,15 +1621,16 @@ static WINAPI DWORD tt_Wow64SuspendThread(HANDLE hThread)
     static void *slot = nullptr;
     auto fn = (fn_t)tt_cached_builtin(&slot, "ntdll", "RtlWow64SuspendThread");
     if (!fn) { tt_set_last_error(ERROR_NOT_SUPPORTED); return (DWORD)-1; }
-    ULONG prev = 0;
+    tt::GuestScratch<ULONG> prev;
+    if (!prev) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return (DWORD)-1; }
     static void *s_hk;
     void *hk = tt_ntdll_hooked(&s_hk, "RtlWow64SuspendThread");   /* a program's hook on it */
-    NTSTATUS st = hk ? tt_hooked_nt(hk, hThread, &prev) : fn(hThread, &prev);
+    NTSTATUS st = hk ? tt_hooked_nt(hk, hThread, prev.get()) : fn(hThread, prev.get());
     if (st != 0) {
         tt_set_last_nt_error(st);
         return (DWORD)-1;
     }
-    return prev;
+    return *prev.get();
 }
 
 static thread_local USHORT tl_wow64_default_guest_machine = TT_64 ? 0x8664u : 0x014Cu;
@@ -1879,8 +1889,9 @@ static WINAPI LONG tt_UnsubscribeEdpEnabledStateChange(void *subscription)
     return ERROR_SUCCESS;
 }
 
-static WINAPI BOOL tt_CheckGroupPolicyEnabled(void)
+static WINAPI BOOL tt_CheckGroupPolicyEnabled(const WCHAR *pszPolicyName, void *pReserved)
 {
+    (void)pszPolicyName; (void)pReserved;
     return FALSE;
 }
 
@@ -2057,14 +2068,13 @@ static WINAPI BOOL tt_GetMemoryNumaClosestInitiatorNode(USHORT targetNode, USHOR
     return TRUE;
 }
 
-static WINAPI BOOL tt_GetMemoryNumaPerformanceInformation(USHORT initiatorNode, USHORT targetNode,
-                                                         void *perfInfo, ULONG *perfInfoSize)
+static WINAPI BOOL tt_GetMemoryNumaPerformanceInformation(ULONG node, void *perfInfo, ULONG *perfInfoSize)
 {
     if (!perfInfoSize || !tt_mem_writable(perfInfoSize, sizeof(ULONG))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (initiatorNode != 0 || targetNode != 0) {
+    if (node != 0) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
