@@ -1669,6 +1669,8 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
         bool is_contents = false;
         WORD slot_cf = 0;
         DWORD slot_conn = 0;
+        SIZE_ got_ext = { 0, 0 };
+        MedBox *cached = nullptr;
         {
             tt::ScopedLock l(lock_);
             for (const auto &s : slots_) {
@@ -1676,8 +1678,9 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
                 if (cf_filter && s.fmt.cfFormat != cf_filter && !(is_dib_or_bm(s.fmt.cfFormat) && is_dib_or_bm(cf_filter))) continue;
                 if (s.box) {
                     s.box->add_ref();
-                    if (ext_out) *ext_out = s.extent;
-                    return s.box;
+                    got_ext = s.extent;
+                    cached = s.box;
+                    break;
                 }
                 if (stg_ && !s.stream_name.empty()) {
                     stg_box = stg_;
@@ -1690,6 +1693,7 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
                 }
             }
         }
+        if (cached) { if (ext_out) *ext_out = got_ext; return cached; }
         if (!stg_box) return nullptr;
         IStorage *stg_ref = static_cast<IStorage *>(stg_box->ptr);
         IStream *stm = nullptr;
@@ -1711,6 +1715,7 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
         stg_box->release();
         if (!nb) return nullptr;
         MedBox *ret = nullptr;
+        SIZE_ ret_ext = { 0, 0 };
         {
             tt::ScopedLock l(lock_);
             for (auto &s : slots_) {
@@ -1722,12 +1727,13 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
                     }
                     ret = s.box;
                     ret->add_ref();
-                    if (ext_out) *ext_out = s.extent;
+                    ret_ext = s.extent;
                     break;
                 }
             }
         }
         if (nb) nb->release();
+        if (ret && ext_out) *ext_out = ret_ext;
         return ret;
     }
 
@@ -2163,23 +2169,25 @@ public:
     /* IDataObject */
     HRESULT WINAPI GetData(FORMATETC_ *fmt, STGMEDIUM_ *med) override
     {
-        if (!fmt || !med) return E_INVALIDARG;
+        if (!fmt || !med || !tt_mem_readable(fmt, sizeof *fmt) || !tt_mem_writable(med, sizeof *med)) return E_INVALIDARG;
+        FORMATETC_ f{};
+        memcpy(&f, fmt, sizeof f);
         memset(med, 0, sizeof *med);
-        if (fmt->cfFormat == 0) {
+        if (f.cfFormat == 0) {
             tt::ScopedLock l(lock_);
             for (const auto &s : slots_) {
-                if ((s.fmt.dwAspect & fmt->dwAspect) && s.box && s.fmt.cfFormat != 0)
+                if ((s.fmt.dwAspect & f.dwAspect) && s.box && s.fmt.cfFormat != 0)
                     return DV_E_CLIPFORMAT_;
             }
             return OLE_E_BLANK_;
         }
-        MedBox *found = ensure_slot_box(fmt->dwAspect, fmt->cfFormat, nullptr);
+        MedBox *found = ensure_slot_box(f.dwAspect, f.cfFormat, nullptr);
         if (!found) return OLE_E_BLANK_;
         bool ok = false;
-        if (fmt->cfFormat == 2 /* CF_BITMAP */ && found->med.tymed == 1 /* TYMED_HGLOBAL */) {
+        if (f.cfFormat == 2 /* CF_BITMAP */ && found->med.tymed == 1 /* TYMED_HGLOBAL */) {
             HANDLE hbm = bitmap_from_dib(found->med.u.hGlobal);
             if (hbm) { med->tymed = 16 /* TYMED_GDI */; med->u.hBitmap = hbm; ok = true; }
-        } else if (fmt->cfFormat == 8 /* CF_DIB */ && found->med.tymed == 16 /* TYMED_GDI */) {
+        } else if (f.cfFormat == 8 /* CF_DIB */ && found->med.tymed == 16 /* TYMED_GDI */) {
             HANDLE hg = dib_from_bitmap(found->med.u.hBitmap);
             if (hg) { med->tymed = 1 /* TYMED_HGLOBAL */; med->u.hGlobal = hg; ok = true; }
         } else {
@@ -6632,7 +6640,24 @@ public:
     virtual HRESULT WINAPI OnLowResource(DWORD) { return S_OK; }
     virtual HRESULT WINAPI OnProgress(ULONG, ULONG, ULONG, const WCHAR *) { return S_OK; }
     virtual HRESULT WINAPI OnStopBinding(HRESULT, const WCHAR *) { return S_OK; }
-    virtual HRESULT WINAPI GetBindInfo(DWORD *f, void *) { if (f && tt_mem_writable(f, sizeof *f)) *f = 0; return S_OK; }
+    virtual HRESULT WINAPI GetBindInfo(DWORD *f, void *pbindinfo)
+    {
+        if (f) {
+            if (!tt_mem_writable(f, sizeof *f)) return E_POINTER;
+            *f = 0;
+        }
+        if (pbindinfo) {
+            if (!tt_mem_readable(pbindinfo, sizeof(ULONG))) return E_POINTER;
+            ULONG cb = 0;
+            memcpy(&cb, pbindinfo, sizeof(ULONG));
+            if (cb < sizeof(ULONG)) return E_INVALIDARG;
+            constexpr size_t kBindInfoSz = TT_64 ? 128u : 84u;
+            size_t z = cb < kBindInfoSz ? (size_t)cb : kBindInfoSz;
+            if (!tt_mem_writable(pbindinfo, z)) return E_POINTER;
+            if (z > sizeof(ULONG)) memset(reinterpret_cast<uint8_t *>(pbindinfo) + sizeof(ULONG), 0, z - sizeof(ULONG));
+        }
+        return S_OK;
+    }
     virtual HRESULT WINAPI OnDataAvailable(DWORD, DWORD, void *, void *) { return S_OK; }
     virtual HRESULT WINAPI OnObjectAvailable(const GUID &, tt::IUnknown *) { return S_OK; }
 };

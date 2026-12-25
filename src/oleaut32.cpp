@@ -14,6 +14,7 @@
 #include "util/filetime.h"
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
+#include "util/guest_copy.h"
 #include "util/oleaut_decl.h"
 #include <atomic>
 #include <math.h>
@@ -1290,13 +1291,37 @@ static WINAPI HRESULT tt_SafeArrayAddRef(SAFEARRAY *psa, void **ppDataToRelease)
     if (!psa || !tt_mem_readable(psa, sizeof(SAFEARRAY))) return E_INVALIDARG;
     void *data = (psa->pvData && !(psa->fFeatures & (FADF_STATIC | FADF_EMBEDDED | FADF_AUTO))) ? psa->pvData : NULL;
     auto &st = sa_ref_state();
-    tt::ScopedLock l(st.lock);
-    st.descs[psa].extra_refs++;
-    if (data) {
-        st.datas[data].extra_refs++;
-        *ppDataToRelease = data;
+    {
+        tt::ScopedLock l(st.lock);
+        st.descs[psa].extra_refs++;
+        if (data) st.datas[data].extra_refs++;
+        g_sa_pin_count.fetch_add(data ? 2u : 1u, std::memory_order_release);
     }
-    g_sa_pin_count.fetch_add(data ? 2u : 1u, std::memory_order_release);
+    if (data && !tt_poke(ppDataToRelease, data)) {
+        bool free_desc = false, free_data = false;
+        {
+            tt::ScopedLock l(st.lock);
+            auto di = st.descs.find(psa);
+            if (di != st.descs.end() && di->second.extra_refs > 0) {
+                g_sa_pin_count.fetch_sub(1u, std::memory_order_release);
+                if (--di->second.extra_refs == 0) {
+                    free_desc = di->second.owner_freed;
+                    st.descs.erase(di);
+                }
+            }
+            auto ai = st.datas.find(data);
+            if (ai != st.datas.end() && ai->second.extra_refs > 0) {
+                g_sa_pin_count.fetch_sub(1u, std::memory_order_release);
+                if (--ai->second.extra_refs == 0) {
+                    free_data = ai->second.owner_freed;
+                    st.datas.erase(ai);
+                }
+            }
+        }
+        if (free_data) tt_heap_free(data);
+        if (free_desc) sa_free_descriptor(psa);
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 static WINAPI void tt_SafeArrayReleaseDescriptor(SAFEARRAY *psa)

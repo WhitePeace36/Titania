@@ -10,6 +10,7 @@
 #include "util/ascii.h"
 #include "util/str_conv.h"
 #include "util/com_box.h"
+#include "util/locked_copy.h"
 
 #include <cstring>
 #include <new>
@@ -642,7 +643,7 @@ public:
         HRESULT WINAPI hasFocus(VARIANT_BOOL *p) override
         {
             if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER;
-            pthread_mutex_lock(&e_->mu_); *p = e_->has_focus_ ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&e_->mu_);
+            *p = tt::locked_copy(e_->mu_, e_->has_focus_) ? VARIANT_TRUE : VARIANT_FALSE;
             return S_OK;
         }
         HRESULT WINAPI put_onselectionchange(VARIANT) override { return S_OK; }
@@ -782,7 +783,7 @@ public:
         HRESULT WINAPI get_inputEncoding(BSTR *p) override { return mshtml_alloc_bstr(e_->host_->host_get_charset(), p); }
         HRESULT WINAPI get_xmlEncoding(BSTR *p) override { return mshtml_alloc_bstr_opt(u"", false, p); }
         HRESULT WINAPI put_xmlStandalone(VARIANT_BOOL v) override { pthread_mutex_lock(&e_->mu_); e_->xml_standalone_ = (v != VARIANT_FALSE); pthread_mutex_unlock(&e_->mu_); return S_OK; }
-        HRESULT WINAPI get_xmlStandalone(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; pthread_mutex_lock(&e_->mu_); *p = e_->xml_standalone_ ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&e_->mu_); return S_OK; }
+        HRESULT WINAPI get_xmlStandalone(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(e_->mu_, e_->xml_standalone_) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
         HRESULT WINAPI put_xmlVersion(BSTR v) override { std::u16string s; if (!read_bstr_dc(v, s)) return E_INVALIDARG; pthread_mutex_lock(&e_->mu_); e_->xml_version_ = std::move(s); pthread_mutex_unlock(&e_->mu_); return S_OK; }
         HRESULT WINAPI get_xmlVersion(BSTR *p) override { pthread_mutex_lock(&e_->mu_); std::u16string s = e_->xml_version_; pthread_mutex_unlock(&e_->mu_); return mshtml_alloc_bstr(s, p); }
         HRESULT WINAPI hasAttributes(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = VARIANT_FALSE; return S_OK; }
@@ -849,7 +850,7 @@ public:
         HRESULT WINAPI put_onmsmanipulationstatechanged(VARIANT) override { return S_OK; }
         HRESULT WINAPI get_onmsmanipulationstatechanged(VARIANT *p) override { return var_null_dc(p); }
         HRESULT WINAPI put_msCapsLockWarningOff(VARIANT_BOOL v) override { pthread_mutex_lock(&e_->mu_); e_->caps_warn_off_ = (v != VARIANT_FALSE); pthread_mutex_unlock(&e_->mu_); return S_OK; }
-        HRESULT WINAPI get_msCapsLockWarningOff(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; pthread_mutex_lock(&e_->mu_); *p = e_->caps_warn_off_ ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&e_->mu_); return S_OK; }
+        HRESULT WINAPI get_msCapsLockWarningOff(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(e_->mu_, e_->caps_warn_off_) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
     };
 
     struct DocRangeSub final : IDocumentRange_dc {
@@ -1026,17 +1027,18 @@ public:
             bool ci = (grfdex & 0x8u /* fdexNameCaseInsensitive */) != 0;
             bool ensure = (grfdex & 0x2u /* fdexNameEnsure */) != 0;
             /* Check existing document expandos */
+            DISPID hit_did = -1;
             pthread_mutex_lock(&e_->mu_);
             for (size_t i = 0; i < e_->doc_expandos_.size(); i++) {
                 if (e_->doc_expandos_[i].deleted) continue;
                 bool match = ci ? tt_u16_ieq(e_->doc_expandos_[i].name, s) : (e_->doc_expandos_[i].name == s);
                 if (match) {
-                    *pid = kDocExpandoBase + (DISPID)i;
-                    pthread_mutex_unlock(&e_->mu_);
-                    return S_OK;
+                    hit_did = kDocExpandoBase + (DISPID)i;
+                    break;
                 }
             }
             pthread_mutex_unlock(&e_->mu_);
+            if (hit_did != -1) { *pid = hit_did; return S_OK; }
             bool found = false;
             void *el = nullptr;
             if (tt_mshtml_dom_get_element_by_id(e_->tree_, s, IID_IDispatch_dc, &el) >= 0 && el) {
@@ -1054,17 +1056,19 @@ public:
             }
             if (!found) {
                 if (ensure) {
+                    DISPID did = -1;
                     pthread_mutex_lock(&e_->mu_);
                     for (size_t i = 0; i < e_->doc_expandos_.size(); i++) {
                         if (e_->doc_expandos_[i].name == s) {
                             e_->doc_expandos_[i].deleted = false;
-                            *pid = kDocExpandoBase + (DISPID)i;
-                            pthread_mutex_unlock(&e_->mu_);
-                            return S_OK;
+                            did = kDocExpandoBase + (DISPID)i;
+                            break;
                         }
                     }
-                    DISPID did = kDocExpandoBase + (DISPID)e_->doc_expandos_.size();
-                    e_->doc_expandos_.push_back(DocExpando{ s, nullptr, false });
+                    if (did == -1) {
+                        did = kDocExpandoBase + (DISPID)e_->doc_expandos_.size();
+                        e_->doc_expandos_.push_back(DocExpando{ s, nullptr, false });
+                    }
                     pthread_mutex_unlock(&e_->mu_);
                     *pid = did;
                     return S_OK;
@@ -1445,7 +1449,7 @@ public:
         {
             if (!sup || !ena || !tt_mem_writable(sup, sizeof(DWORD)) || !tt_mem_writable(ena, sizeof(DWORD))) return E_POINTER;
             *sup = 0x0F; /* INTERFACESAFE_FOR_UNTRUSTED_CALLER | DATA | USES_DISPEX | USES_SECURITY_ID */
-            pthread_mutex_lock(&e_->mu_); *ena = e_->safety_opts_; pthread_mutex_unlock(&e_->mu_);
+            *ena = tt::locked_copy(e_->mu_, e_->safety_opts_);
             return S_OK;
         }
         HRESULT WINAPI SetInterfaceSafetyOptions(const GUID &, DWORD mask, DWORD ena) override

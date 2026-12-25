@@ -2262,8 +2262,9 @@ class HtmlStyleObj final : public IHTMLStyle_s {
         {
             if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER;
             pthread_mutex_lock(&o_->store_->mu_);
-            *p = (LONG)o_->store_->decls_.size();
+            LONG n = (LONG)o_->store_->decls_.size();
             pthread_mutex_unlock(&o_->store_->mu_);
+            *p = n;
             return S_OK;
         }
         HRESULT WINAPI get_parentRule(VARIANT *p) override

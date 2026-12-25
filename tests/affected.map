@@ -12635,3 +12635,19 @@ src/http.cpp                         ^test_h9_w4b_spool_dbus_1440\b
 src/msi_package.cpp                  ^test_h9_w4b_spool_dbus_1440\b
 src/msi_product.cpp                  ^test_h9_w4b_spool_dbus_1440\b
 tests/test_h9_w4b_spool_dbus_1440.c  ^test_h9_w4b_spool_dbus_1440\b
+# test_h9_w4a1_com_lock_1440: H9C-9 Part 1 + H9C-13
+src/p4_com_classes.cpp               ^test_h9_w4a1_com_lock_1440\b
+src/mshtml_events.cpp                ^test_h9_w4a1_com_lock_1440\b
+src/mshtml_dom.cpp                   ^test_h9_w4a1_com_lock_1440\b
+src/p123_com_classes.cpp             ^test_h9_w4a1_com_lock_1440\b
+src/comdlg.cpp                       ^test_h9_w4a1_com_lock_1440\b
+src/mshtml_doc.cpp                   ^test_h9_w4a1_com_lock_1440\b
+src/mshtml_location.cpp              ^test_h9_w4a1_com_lock_1440\b
+src/mshtml_xhr.cpp                   ^test_h9_w4a1_com_lock_1440\b
+src/mshtml_style.cpp                 ^test_h9_w4a1_com_lock_1440\b
+src/oleaut32_ext.cpp                 ^test_h9_w4a1_com_lock_1440\b
+src/oleaut32.cpp                     ^test_h9_w4a1_com_lock_1440\b
+src/ole32_ext.cpp                    ^test_h9_w4a1_com_lock_1440\b
+src/combase_winrt_co_ext.cpp         ^test_h9_w4a1_com_lock_1440\b
+src/winrt_classes_ext.cpp            ^test_h9_w4a1_com_lock_1440\b
+tests/test_h9_w4a1_com_lock_1440.c   ^test_h9_w4a1_com_lock_1440\b

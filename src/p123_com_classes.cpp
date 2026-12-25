@@ -20,6 +20,8 @@
 #include "util/ascii.h"
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
+#include "util/guest_copy.h"
+#include "util/locked_copy.h"
 #include "util/guid.h"
 #include "util/str_conv.h"
 #include "util/k32_alloc.h"
@@ -988,18 +990,34 @@ public:
             if (!tt::checked_mul((size_t)celt, sizeof(VARIANT), &bytes) || !rgVar || !tt_mem_writable(rgVar, bytes))
                 return E_POINTER;
         }
-        tt::ScopedLock lk(mu_);
-        ULONG fetched = 0;
-        while (fetched < celt && pos_ < items_.size()) {
-            tt_VariantInit(&rgVar[fetched]);
-            HRESULT hr = tt_VariantCopy(&rgVar[fetched], &items_[pos_]);
+        size_t start = 0, take = 0;
+        {
+            tt::ScopedLock lk(mu_);
+            start = pos_;
+            size_t avail = pos_ < items_.size() ? items_.size() - pos_ : 0;
+            take = (size_t)celt < avail ? (size_t)celt : avail;
+            pos_ += take;
+        }
+        std::vector<VARIANT> tmp;
+        tmp.reserve(take);
+        for (size_t i = 0; i < take; i++) {
+            VARIANT v;
+            tt_VariantInit(&v);
+            HRESULT hr = tt_VariantCopy(&v, &items_[start + i]);
             if (hr < 0) {
-                for (ULONG j = 0; j < fetched; j++) tt_VariantClear(&rgVar[j]);
+                for (VARIANT &tv : tmp) tt_VariantClear(&tv);
+                { tt::ScopedLock lk(mu_); if (pos_ == start + take) pos_ = start; }
                 return hr;
             }
-            pos_++;
-            fetched++;
+            tmp.push_back(v);
         }
+        for (size_t i = 0; i < take; i++) {
+            if (!tt_poke_copy(&rgVar[i], &tmp[i], sizeof(VARIANT))) {
+                for (VARIANT &tv : tmp) tt_VariantClear(&tv);
+                return E_POINTER;
+            }
+        }
+        ULONG fetched = (ULONG)take;
         if (pCeltFetched) *pCeltFetched = fetched;
         return fetched == celt ? S_OK : S_FALSE;
     }
@@ -2151,53 +2169,48 @@ public:
     {
         if (!value || !tt_mem_writable(value, sizeof(VARIANT))) return E_POINTER;
         tt_VariantInit(value);
-        tt::ScopedLock lk(mu_);
-        switch (option) {
-        case WH_REQOPT_UserAgentString:
-            value->vt = VT_BSTR; value->bstrVal = alloc_bstr_u16(user_agent_);
-            return value->bstrVal ? S_OK : E_OUTOFMEMORY;
-        case WH_REQOPT_URL:
-            value->vt = VT_BSTR; value->bstrVal = alloc_bstr_u16(url_);
-            return value->bstrVal ? S_OK : E_OUTOFMEMORY;
-        case WH_REQOPT_URLCodePage:
-            value->vt = VT_I4; value->lVal = url_codepage_; return S_OK;
-        case WH_REQOPT_EscapePercentInURL:
-            value->vt = VT_BOOL; value->boolVal = escape_percent_ ? VARIANT_TRUE : VARIANT_FALSE; return S_OK;
-        case WH_REQOPT_SslErrorIgnoreFlags:
-            value->vt = VT_I4; value->lVal = ssl_ignore_flags_; return S_OK;
-        case WH_REQOPT_SelectCertificate:
-            value->vt = VT_BSTR; value->bstrVal = alloc_bstr_u16(client_cert_);
-            return value->bstrVal ? S_OK : E_OUTOFMEMORY;
-        case WH_REQOPT_EnableRedirects:
-            value->vt = VT_BOOL; value->boolVal = enable_redirects_ ? VARIANT_TRUE : VARIANT_FALSE; return S_OK;
-        case WH_REQOPT_UrlEscapeDisable:
-            value->vt = VT_BOOL; value->boolVal = escape_disable_ ? VARIANT_TRUE : VARIANT_FALSE; return S_OK;
-        case WH_REQOPT_UrlEscapeDisableQuery:
-            value->vt = VT_BOOL; value->boolVal = escape_disable_query_ ? VARIANT_TRUE : VARIANT_FALSE; return S_OK;
-        case WH_REQOPT_SecureProtocols: return E_INVALIDARG;   /* write-only: also after a put (q1440.whr.protocols.*) */
-        case WH_REQOPT_EnableTracing:
-            value->vt = VT_BOOL; value->boolVal = enable_tracing_ ? VARIANT_TRUE : VARIANT_FALSE; return S_OK;
-        case WH_REQOPT_RevertImpersonationOverSsl:
-            value->vt = VT_BOOL; value->boolVal = revert_impersonation_ ? VARIANT_TRUE : VARIANT_FALSE; return S_OK;
-        case WH_REQOPT_EnableHttpsToHttpRedirects:
-            value->vt = VT_BOOL; value->boolVal = https_to_http_redirects_ ? VARIANT_TRUE : VARIANT_FALSE; return S_OK;
-        case WH_REQOPT_EnablePassportAuthentication:
-            value->vt = VT_BOOL; value->boolVal = enable_passport_ ? VARIANT_TRUE : VARIANT_FALSE; return S_OK;
-        case WH_REQOPT_MaxAutomaticRedirects:
-            value->vt = VT_I4; value->lVal = max_redirects_; return S_OK;
-        case WH_REQOPT_MaxResponseHeaderSize:
-            value->vt = VT_I4; value->lVal = max_resp_header_sz_; return S_OK;
-        case WH_REQOPT_MaxResponseDrainSize:
-            value->vt = VT_I4; value->lVal = max_resp_drain_sz_; return S_OK;
-        case WH_REQOPT_EnableHttp1_1:
-            value->vt = VT_BOOL; value->boolVal = enable_http11_ ? VARIANT_TRUE : VARIANT_FALSE; return S_OK;
-        case WH_REQOPT_EnableCertificateRevocationCheck:
-            value->vt = VT_BOOL; value->boolVal = enable_crl_check_ ? VARIANT_TRUE : VARIANT_FALSE; return S_OK;
-        case WH_REQOPT_RejectUserpwd:
-            value->vt = VT_BOOL; value->boolVal = reject_userpwd_ ? VARIANT_TRUE : VARIANT_FALSE; return S_OK;
-        default:
-            return E_INVALIDARG;
+        VARIANT out;
+        tt_VariantInit(&out);
+        std::u16string str_out;
+        bool is_bstr = false;
+        HRESULT hr = S_OK;
+        {
+            tt::ScopedLock lk(mu_);
+            switch (option) {
+            case WH_REQOPT_UserAgentString: str_out = user_agent_; is_bstr = true; break;
+            case WH_REQOPT_URL: str_out = url_; is_bstr = true; break;
+            case WH_REQOPT_URLCodePage: out.vt = VT_I4; out.lVal = url_codepage_; break;
+            case WH_REQOPT_EscapePercentInURL: out.vt = VT_BOOL; out.boolVal = escape_percent_ ? VARIANT_TRUE : VARIANT_FALSE; break;
+            case WH_REQOPT_SslErrorIgnoreFlags: out.vt = VT_I4; out.lVal = ssl_ignore_flags_; break;
+            case WH_REQOPT_SelectCertificate: str_out = client_cert_; is_bstr = true; break;
+            case WH_REQOPT_EnableRedirects: out.vt = VT_BOOL; out.boolVal = enable_redirects_ ? VARIANT_TRUE : VARIANT_FALSE; break;
+            case WH_REQOPT_UrlEscapeDisable: out.vt = VT_BOOL; out.boolVal = escape_disable_ ? VARIANT_TRUE : VARIANT_FALSE; break;
+            case WH_REQOPT_UrlEscapeDisableQuery: out.vt = VT_BOOL; out.boolVal = escape_disable_query_ ? VARIANT_TRUE : VARIANT_FALSE; break;
+            case WH_REQOPT_SecureProtocols: hr = E_INVALIDARG; break; /* write-only: also after a put (q1440.whr.protocols.*) */
+            case WH_REQOPT_EnableTracing: out.vt = VT_BOOL; out.boolVal = enable_tracing_ ? VARIANT_TRUE : VARIANT_FALSE; break;
+            case WH_REQOPT_RevertImpersonationOverSsl: out.vt = VT_BOOL; out.boolVal = revert_impersonation_ ? VARIANT_TRUE : VARIANT_FALSE; break;
+            case WH_REQOPT_EnableHttpsToHttpRedirects: out.vt = VT_BOOL; out.boolVal = https_to_http_redirects_ ? VARIANT_TRUE : VARIANT_FALSE; break;
+            case WH_REQOPT_EnablePassportAuthentication: out.vt = VT_BOOL; out.boolVal = enable_passport_ ? VARIANT_TRUE : VARIANT_FALSE; break;
+            case WH_REQOPT_MaxAutomaticRedirects: out.vt = VT_I4; out.lVal = max_redirects_; break;
+            case WH_REQOPT_MaxResponseHeaderSize: out.vt = VT_I4; out.lVal = max_resp_header_sz_; break;
+            case WH_REQOPT_MaxResponseDrainSize: out.vt = VT_I4; out.lVal = max_resp_drain_sz_; break;
+            case WH_REQOPT_EnableHttp1_1: out.vt = VT_BOOL; out.boolVal = enable_http11_ ? VARIANT_TRUE : VARIANT_FALSE; break;
+            case WH_REQOPT_EnableCertificateRevocationCheck: out.vt = VT_BOOL; out.boolVal = enable_crl_check_ ? VARIANT_TRUE : VARIANT_FALSE; break;
+            case WH_REQOPT_RejectUserpwd: out.vt = VT_BOOL; out.boolVal = reject_userpwd_ ? VARIANT_TRUE : VARIANT_FALSE; break;
+            default: hr = E_INVALIDARG; break;
+            }
         }
+        if (hr < 0) return hr;
+        if (is_bstr) {
+            out.vt = VT_BSTR;
+            out.bstrVal = alloc_bstr_u16(str_out);
+            if (!out.bstrVal) return E_OUTOFMEMORY;
+        }
+        if (!tt_poke_copy(value, &out, sizeof(VARIANT))) {
+            tt_VariantClear(&out);
+            return E_POINTER;
+        }
+        return S_OK;
     }
 
     HRESULT WINAPI put_Option(LONG option, VARIANT value) override
@@ -4311,14 +4324,32 @@ public:
             if (!tt::checked_mul((size_t)celt, sizeof(VARIANT), &bytes) || !tt_mem_writable(rgVar, bytes))
                 return E_POINTER;
         }
-        tt::ScopedLock lk(mu_);
-        ULONG fetched = 0;
-        while (fetched < celt && pos_ < items_.size()) {
-            tt_VariantInit(&rgVar[fetched]);
-            rgVar[fetched].vt = VT_BSTR;
-            rgVar[fetched].bstrVal = alloc_bstr_u16(items_[pos_++]);
-            fetched++;
+        std::vector<std::u16string> snap;
+        {
+            tt::ScopedLock lk(mu_);
+            while (snap.size() < celt && pos_ < items_.size())
+                snap.push_back(items_[pos_++]);
         }
+        std::vector<VARIANT> tmp;
+        tmp.reserve(snap.size());
+        for (const auto &s : snap) {
+            VARIANT v;
+            tt_VariantInit(&v);
+            v.vt = VT_BSTR;
+            v.bstrVal = alloc_bstr_u16(s);
+            if (!v.bstrVal) {
+                for (VARIANT &tv : tmp) tt_VariantClear(&tv);
+                return E_OUTOFMEMORY;
+            }
+            tmp.push_back(v);
+        }
+        for (size_t i = 0; i < tmp.size(); i++) {
+            if (!tt_poke_copy(&rgVar[i], &tmp[i], sizeof(VARIANT))) {
+                for (VARIANT &tv : tmp) tt_VariantClear(&tv);
+                return E_POINTER;
+            }
+        }
+        ULONG fetched = (ULONG)tmp.size();
         if (pFetched) *pFetched = fetched;
         return (fetched == celt) ? S_OK : S_FALSE;
     }
@@ -5413,7 +5444,7 @@ public:
                 return S_OK;
             }
             if (!(flags & DISPATCH_PROPERTYGET_)) return DISP_E_MEMBERNOTFOUND;
-            if (res) { tt::ScopedLock lk(mu_); res->vt = VT_I4; res->lVal = ui_level_; }
+            if (res) { LONG lv = tt::locked_copy(mu_, ui_level_); res->vt = VT_I4; res->lVal = lv; }
             return S_OK;
         case 7: /* EnableLog */
             if (!(flags & DISPATCH_METHOD_)) return DISP_E_MEMBERNOTFOUND;
@@ -5676,8 +5707,19 @@ public:
     {
         if (!value || !tt_mem_writable(value, sizeof(VARIANT))) return E_POINTER;
         tt_VariantInit(value);
-        tt::ScopedLock lk(mu_);
-        return tt_VariantCopy(value, &bin_);
+        VARIANT tmp;
+        tt_VariantInit(&tmp);
+        HRESULT hr;
+        {
+            tt::ScopedLock lk(mu_);
+            hr = tt_VariantCopy(&tmp, &bin_);
+        }
+        if (hr < 0) return hr;
+        if (!tt_poke_copy(value, &tmp, sizeof(VARIANT))) {
+            tt_VariantClear(&tmp);
+            return E_POINTER;
+        }
+        return S_OK;
     }
     HRESULT WINAPI put_BinaryValue(VARIANT value) override
     {
@@ -8443,30 +8485,40 @@ public:
             if (!tt_mem_writable(exists, sizeof(VARIANT_BOOL))) return E_POINTER;
             *exists = VARIANT_FALSE;
         }
-        tt::ScopedLock lk(mu_);
-        auto it = by_pos_.find(index);
-        if (it != by_pos_.end()) {
-            if (exists) *exists = VARIANT_TRUE;
-            it->second->addref_internal();
-            *property = it->second;
-            return S_OK;
+        SharedPropertyObj *out = nullptr;
+        bool existed = false;
+        {
+            tt::ScopedLock lk(mu_);
+            auto it = by_pos_.find(index);
+            if (it != by_pos_.end()) {
+                existed = true;
+                it->second->addref_internal();
+                out = it->second;
+            } else {
+                auto *sp = new (std::nothrow) SharedPropertyObj();
+                if (!sp) return E_OUTOFMEMORY;
+                sp->addref_internal();
+                by_pos_[index] = sp;
+                out = sp;
+            }
         }
-        auto *sp = new (std::nothrow) SharedPropertyObj();
-        if (!sp) return E_OUTOFMEMORY;
-        sp->addref_internal();
-        by_pos_[index] = sp;
-        *property = sp;
+        if (exists && existed) *exists = VARIANT_TRUE;
+        if (!tt_poke(property, static_cast<ISharedProperty_ *>(out))) { out->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI get_PropertyByPosition(INT index, ISharedProperty_ **property) override
     {
         if (!property || !tt_mem_writable(property, sizeof(void *))) return E_POINTER;
         *property = nullptr;
-        tt::ScopedLock lk(mu_);
-        auto it = by_pos_.find(index);
-        if (it == by_pos_.end()) return E_FAIL;
-        it->second->addref_internal();
-        *property = it->second;
+        SharedPropertyObj *out = nullptr;
+        {
+            tt::ScopedLock lk(mu_);
+            auto it = by_pos_.find(index);
+            if (it == by_pos_.end()) return E_FAIL;
+            it->second->addref_internal();
+            out = it->second;
+        }
+        if (!tt_poke(property, static_cast<ISharedProperty_ *>(out))) { out->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI CreateProperty(BSTR name, VARIANT_BOOL *exists, ISharedProperty_ **property) override
@@ -8480,19 +8532,25 @@ public:
         if (!name) return E_INVALIDARG;
         std::u16string s;
         if (!safe_read_wstr(name, &s) || s.empty()) return E_INVALIDARG;
-        tt::ScopedLock lk(mu_);
-        auto it = by_name_.find(s);
-        if (it != by_name_.end()) {
-            if (exists) *exists = VARIANT_TRUE;
-            it->second->addref_internal();
-            *property = it->second;
-            return S_OK;
+        SharedPropertyObj *out = nullptr;
+        bool existed = false;
+        {
+            tt::ScopedLock lk(mu_);
+            auto it = by_name_.find(s);
+            if (it != by_name_.end()) {
+                existed = true;
+                it->second->addref_internal();
+                out = it->second;
+            } else {
+                auto *sp = new (std::nothrow) SharedPropertyObj();
+                if (!sp) return E_OUTOFMEMORY;
+                sp->addref_internal();
+                by_name_[s] = sp;
+                out = sp;
+            }
         }
-        auto *sp = new (std::nothrow) SharedPropertyObj();
-        if (!sp) return E_OUTOFMEMORY;
-        sp->addref_internal();
-        by_name_[s] = sp;
-        *property = sp;
+        if (exists && existed) *exists = VARIANT_TRUE;
+        if (!tt_poke(property, static_cast<ISharedProperty_ *>(out))) { out->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI get_Property(BSTR name, ISharedProperty_ **property) override
@@ -8502,11 +8560,15 @@ public:
         if (!name) return E_INVALIDARG;
         std::u16string s;
         if (!safe_read_wstr(name, &s)) return E_INVALIDARG;
-        tt::ScopedLock lk(mu_);
-        auto it = by_name_.find(s);
-        if (it == by_name_.end()) return E_FAIL;
-        it->second->addref_internal();
-        *property = it->second;
+        SharedPropertyObj *out = nullptr;
+        {
+            tt::ScopedLock lk(mu_);
+            auto it = by_name_.find(s);
+            if (it == by_name_.end()) return E_FAIL;
+            it->second->addref_internal();
+            out = it->second;
+        }
+        if (!tt_poke(property, static_cast<ISharedProperty_ *>(out))) { out->Release(); return E_POINTER; }
         return S_OK;
     }
 };
@@ -8625,20 +8687,26 @@ public:
         std::u16string s;
         if (!safe_read_wstr(name, &s) || s.empty()) return E_INVALIDARG;
 
-        tt::ScopedLock lk(g_spm_mu);
-        auto &m = spm_map();
-        auto it = m.find(s);
-        if (it != m.end()) {
-            if (exists) *exists = VARIANT_TRUE;
-            it->second->addref_internal();
-            *group = it->second;
-            return S_OK;
+        SharedPropertyGroupObj *out = nullptr;
+        bool existed = false;
+        {
+            tt::ScopedLock lk(g_spm_mu);
+            auto &m = spm_map();
+            auto it = m.find(s);
+            if (it != m.end()) {
+                existed = true;
+                it->second->addref_internal();
+                out = it->second;
+            } else {
+                auto *g = new (std::nothrow) SharedPropertyGroupObj();
+                if (!g) return E_OUTOFMEMORY;
+                g->addref_internal();
+                m[s] = g;
+                out = g;
+            }
         }
-        auto *g = new (std::nothrow) SharedPropertyGroupObj();
-        if (!g) return E_OUTOFMEMORY;
-        g->addref_internal();
-        m[s] = g;
-        *group = g;
+        if (exists && existed) *exists = VARIANT_TRUE;
+        if (!tt_poke(group, static_cast<ISharedPropertyGroup_ *>(out))) { out->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI get_Group(BSTR name, ISharedPropertyGroup_ **group) override
@@ -8648,12 +8716,16 @@ public:
         if (!name) return E_INVALIDARG;
         std::u16string s;
         if (!safe_read_wstr(name, &s)) return E_INVALIDARG;
-        tt::ScopedLock lk(g_spm_mu);
-        auto &m = spm_map();
-        auto it = m.find(s);
-        if (it == m.end()) return E_FAIL;
-        it->second->addref_internal();
-        *group = it->second;
+        SharedPropertyGroupObj *out = nullptr;
+        {
+            tt::ScopedLock lk(g_spm_mu);
+            auto &m = spm_map();
+            auto it = m.find(s);
+            if (it == m.end()) return E_FAIL;
+            it->second->addref_internal();
+            out = it->second;
+        }
+        if (!tt_poke(group, static_cast<ISharedPropertyGroup_ *>(out))) { out->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI get__NewEnum(IUnknown **retval) override
@@ -8662,9 +8734,15 @@ public:
         *retval = nullptr;
         auto *en = new (std::nothrow) VariantEnumObj();
         if (!en) return E_OUTOFMEMORY;
-        tt::ScopedLock lk(g_spm_mu);
-        for (const auto &kv : spm_map()) en->push_bstr(kv.first);
-        *retval = en;
+        std::vector<std::u16string> names;
+        {
+            tt::ScopedLock lk(g_spm_mu);
+            const auto &m = spm_map();
+            names.reserve(m.size());
+            for (const auto &kv : m) names.push_back(kv.first);
+        }
+        for (const auto &nm : names) en->push_bstr(nm);
+        if (!tt_poke(retval, static_cast<IUnknown *>(en))) { en->Release(); return E_POINTER; }
         return S_OK;
     }
 };

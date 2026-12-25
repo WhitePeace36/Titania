@@ -17,6 +17,7 @@
 #include "util/str_conv.h"
 #include "util/filetime.h"
 #include "util/guest_probe.h"
+#include "util/guest_copy.h"
 #include "util/k32_alloc.h"
 #include <math.h>
 #include <pthread.h>
@@ -1747,16 +1748,32 @@ HRESULT WINAPI FontPoint::GetConnectionPointContainer(tt::IUnknown **cpc)
 }
 HRESULT WINAPI FontPoint::Advise(tt::IUnknown *sink, DWORD *cookie)
 {
-    if (!sink || !cookie) return E_POINTER;
+    if (!sink || !cookie || !tt_mem_writable(cookie, sizeof(DWORD))) return E_POINTER;
+    if (!tt_probe_com_iface(sink, 3, true)) return E_POINTER;
     *cookie = 0;
     tt::IUnknown *s = nullptr;
-    if (sink->QueryInterface(*iid, (void **)&s) < 0 || !s) return (HRESULT)0x80040202;   /* CONNECT_E_CANNOTCONNECT */
+    HRESULT qhr;
+    { tt::AppCall app; qhr = sink->QueryInterface(*iid, (void **)&s); }
+    if (qhr < 0 || !s) return (HRESULT)0x80040202;   /* CONNECT_E_CANNOTCONNECT */
     SinkBox *raw = new (std::nothrow) SinkBox(s);
-    if (!raw) { s->Release(); return E_OUTOFMEMORY; }
+    if (!raw) { tt::AppCall app; s->Release(); return E_OUTOFMEMORY; }
     SinkRef box(raw);
-    tt::ScopedLock l(o->lock);
-    sinks[++next] = std::move(box);
-    *cookie = next;
+    DWORD ck = 0;
+    {
+        tt::ScopedLock l(o->lock);
+        ck = ++next;
+        sinks[ck] = std::move(box);
+    }
+    if (!tt_poke(cookie, ck)) {
+        SinkRef drop;
+        {
+            tt::ScopedLock l(o->lock);
+            auto it = sinks.find(ck);
+            if (it != sinks.end()) { drop = std::move(it->second); sinks.erase(it); }
+        }
+        drop.reset();
+        return E_POINTER;
+    }
     return S_OK;
 }
 HRESULT WINAPI FontPoint::Unadvise(DWORD cookie)
@@ -5660,6 +5677,8 @@ HRESULT WINAPI CreateTypeLibView::GetCustData(const GUID &g, VARIANT *v)
 HRESULT WINAPI CreateTypeInfo2Impl::AddRefTypeInfo(ITypeInfo *pTInfo, HREFTYPE *phRefType)
 {
     if (!pTInfo || !phRefType) return E_INVALIDARG;
+    if (!tt_mem_writable(phRefType, sizeof(HREFTYPE))) return E_POINTER;
+    if (!tt_probe_com_iface(pTInfo, 3, true)) return E_INVALIDARG;
     *phRefType = 0;
     CreateTypeLib2Impl *lib = nullptr;
     {
@@ -5670,44 +5689,57 @@ HRESULT WINAPI CreateTypeInfo2Impl::AddRefTypeInfo(ITypeInfo *pTInfo, HREFTYPE *
     if (!lib) return S_OK;
     /* Check if pTInfo belongs to the same CreateTypeLib2 (via IID_ICreateTypeInfo_) */
     bool same_lib = false;
+    HREFTYPE out_href = 0;
     ICreateTypeInfo_ *cti = nullptr;
-    if (pTInfo->QueryInterface(IID_ICreateTypeInfo_, (void **)&cti) >= 0 && cti) {
+    HRESULT qhr;
+    { tt::AppCall app; qhr = pTInfo->QueryInterface(IID_ICreateTypeInfo_, (void **)&cti); }
+    if (qhr >= 0 && cti) {
         {
             tt::ScopedLock ll(lib->lock);
             for (size_t i = 0; i < lib->types.size(); i++) {
                 if (static_cast<ICreateTypeInfo_ *>(lib->types[i]) == cti) {
-                    *phRefType = (HREFTYPE)(i * 0x64u);
+                    out_href = (HREFTYPE)(i * 0x64u);
                     same_lib = true;
                     break;
                 }
             }
         }
-        cti->Release();
+        { tt::AppCall app; cti->Release(); }
     }
     if (!same_lib) {
         GUID libid = {}, type_guid = {};
         LCID lcid = 0; WORD maj = 0, min = 0;
         ITypeLib *other_tl = nullptr; UINT idx = 0;
-        if (pTInfo->GetContainingTypeLib(&other_tl, &idx) >= 0 && other_tl) {
-            TLIBATTR *la = nullptr;
-            if (other_tl->GetLibAttr(&la) >= 0 && la) {
-                libid = la->guid; lcid = la->lcid; maj = la->wMajorVerNum; min = la->wMinorVerNum;
-                other_tl->ReleaseTLibAttr(la);
+        HRESULT gtl_hr;
+        { tt::AppCall app; gtl_hr = pTInfo->GetContainingTypeLib(&other_tl, &idx); }
+        if (gtl_hr >= 0 && other_tl) {
+            if (tt_probe_com_iface(other_tl, 13, true)) {
+                TLIBATTR *la = nullptr;
+                HRESULT la_hr;
+                { tt::AppCall app; la_hr = other_tl->GetLibAttr(&la); }
+                if (la_hr >= 0 && la) {
+                    if (tt_mem_readable(la, sizeof(TLIBATTR))) {
+                        libid = la->guid; lcid = la->lcid; maj = la->wMajorVerNum; min = la->wMinorVerNum;
+                    }
+                    { tt::AppCall app; other_tl->ReleaseTLibAttr(la); }
+                }
             }
-            other_tl->Release();
+            if (tt_probe_com_iface(other_tl, 3, true)) { tt::AppCall app; other_tl->Release(); }
         }
         TYPEATTR *ta = nullptr;
-        if (pTInfo->GetTypeAttr(&ta) >= 0 && ta) {
-            type_guid = ta->guid;
-            pTInfo->ReleaseTypeAttr(ta);
+        HRESULT ta_hr;
+        { tt::AppCall app; ta_hr = pTInfo->GetTypeAttr(&ta); }
+        if (ta_hr >= 0 && ta) {
+            if (tt_mem_readable(ta, sizeof(TYPEATTR))) type_guid = ta->guid;
+            { tt::AppCall app; pTInfo->ReleaseTypeAttr(ta); }
         }
-        pTInfo->AddRef();
+        { tt::AppCall app; pTInfo->AddRef(); }
         bool added = false;
         {
             tt::ScopedLock ll(lib->lock);
             for (size_t i = 0; i < lib->imp_entries.size(); i++) {
                 if (lib->imp_entries[i].ti == pTInfo) {
-                    *phRefType = (HREFTYPE)((i * 12u) | 1u);
+                    out_href = (HREFTYPE)((i * 12u) | 1u);
                     added = false;
                     goto done_imp;
                 }
@@ -5724,14 +5756,15 @@ HRESULT WINAPI CreateTypeInfo2Impl::AddRefTypeInfo(ITypeInfo *pTInfo, HREFTYPE *
                 if (fidx == lib->imp_files.size()) lib->imp_files.push_back({ libid, lcid, maj, min });
                 size_t eidx = lib->imp_entries.size();
                 lib->imp_entries.push_back({ fidx, type_guid, pTInfo });
-                *phRefType = (HREFTYPE)((eidx * 12u) | 1u);
+                out_href = (HREFTYPE)((eidx * 12u) | 1u);
                 added = true;
             }
         done_imp:;
         }
-        if (!added) pTInfo->Release();
+        if (!added) { tt::AppCall app; pTInfo->Release(); }
     }
     lib->Release();
+    if (!tt_poke(phRefType, out_href)) return E_POINTER;
     return S_OK;
 }
 

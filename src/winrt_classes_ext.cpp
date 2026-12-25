@@ -21,6 +21,8 @@
 #include "util/winrt_storage.h"
 #include "util/bluez_dbus.h"
 #include "util/guest_probe.h"
+#include "util/guest_copy.h"
+#include "util/locked_copy.h"
 #include "util/guid.h"
 #include "util/live_com.h"
 #include "util/str_conv.h"
@@ -9185,9 +9187,13 @@ public:
     HRESULT WINAPI get_Description(WgcDirect3DSurfaceDesc_ *v) override
     {
         if (!tt_probe_write_obj(v)) return E_POINTER;
-        tt::ScopedLock l(mu_);
-        if (closed_) return RO_E_CLOSED_;
-        *v = desc_;
+        WgcDirect3DSurfaceDesc_ d{};
+        {
+            tt::ScopedLock l(mu_);
+            if (closed_) return RO_E_CLOSED_;
+            d = desc_;
+        }
+        *v = d;
         return S_OK;
     }
 };
@@ -9255,25 +9261,37 @@ public:
     HRESULT WINAPI get_Surface(IDirect3DSurface_wgc_ **v) override
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
-        tt::ScopedLock l(mu_);
-        if (closed_) return RO_E_CLOSED_;
-        if (surf_) { surf_->grab(); *v = surf_; }
+        WgcSurfaceImpl *s = nullptr;
+        {
+            tt::ScopedLock l(mu_);
+            if (closed_) return RO_E_CLOSED_;
+            if (surf_) { surf_->grab(); s = surf_; }
+        }
+        if (s && !tt_poke(v, static_cast<IDirect3DSurface_wgc_ *>(s))) { s->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI get_SystemRelativeTime(WinRtTimeSpan *v) override
     {
         if (!tt_probe_write_obj(v)) return E_POINTER;
-        tt::ScopedLock l(mu_);
-        if (closed_) return RO_E_CLOSED_;
-        *v = rel_time_;
+        WinRtTimeSpan ts{};
+        {
+            tt::ScopedLock l(mu_);
+            if (closed_) return RO_E_CLOSED_;
+            ts = rel_time_;
+        }
+        *v = ts;
         return S_OK;
     }
     HRESULT WINAPI get_ContentSize(WgcSizeInt32_ *v) override
     {
         if (!tt_probe_write_obj(v)) return E_POINTER;
-        tt::ScopedLock l(mu_);
-        if (closed_) return RO_E_CLOSED_;
-        *v = size_;
+        WgcSizeInt32_ sz{};
+        {
+            tt::ScopedLock l(mu_);
+            if (closed_) return RO_E_CLOSED_;
+            sz = size_;
+        }
+        *v = sz;
         return S_OK;
     }
 };
@@ -9373,9 +9391,13 @@ class GraphicsCaptureSessionImpl final : public IGraphicsCaptureSession_ {
         HRESULT WINAPI get_IsCursorCaptureEnabled(uint8_t *v) override
         {
             if (!tt_probe_write_obj(v)) return E_POINTER;
-            tt::ScopedLock l(o->mu_);
-            if (o->closed_) return RO_E_CLOSED_;
-            *v = o->cursor_enabled_ ? 1 : 0;
+            uint8_t en = 0;
+            {
+                tt::ScopedLock l(o->mu_);
+                if (o->closed_) return RO_E_CLOSED_;
+                en = o->cursor_enabled_ ? 1 : 0;
+            }
+            *v = en;
             return S_OK;
         }
         HRESULT WINAPI put_IsCursorCaptureEnabled(uint8_t v) override
@@ -9398,9 +9420,13 @@ class GraphicsCaptureSessionImpl final : public IGraphicsCaptureSession_ {
         HRESULT WINAPI get_IsBorderRequired(uint8_t *v) override
         {
             if (!tt_probe_write_obj(v)) return E_POINTER;
-            tt::ScopedLock l(o->mu_);
-            if (o->closed_) return RO_E_CLOSED_;
-            *v = o->border_required_ ? 1 : 0;
+            uint8_t req = 0;
+            {
+                tt::ScopedLock l(o->mu_);
+                if (o->closed_) return RO_E_CLOSED_;
+                req = o->border_required_ ? 1 : 0;
+            }
+            *v = req;
             return S_OK;
         }
         HRESULT WINAPI put_IsBorderRequired(uint8_t v) override
@@ -9747,11 +9773,15 @@ public:
     HRESULT WINAPI TryGetNextFrame(IDirect3D11CaptureFrame_ **result) override
     {
         if (!tt_probe_out_ptr((void **)result)) return E_POINTER;
-        tt::ScopedLock l(mu_);
-        if (closed_) return RO_E_CLOSED_;
-        if (queue_.empty()) return S_OK;
-        *result = queue_.front();
-        queue_.erase(queue_.begin());
+        IDirect3D11CaptureFrame_ *f = nullptr;
+        {
+            tt::ScopedLock l(mu_);
+            if (closed_) return RO_E_CLOSED_;
+            if (queue_.empty()) return S_OK;
+            f = queue_.front();
+            queue_.erase(queue_.begin());
+        }
+        if (f && !tt_poke(result, f)) { f->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI add_FrameArrived(tt::IUnknown *h, EventRegistrationToken *t) override
@@ -10647,16 +10677,21 @@ public:
     HRESULT WINAPI get_HasCurrent(uint8_t *v) override
     {
         if (!tt_probe_write_obj(v)) return E_POINTER;
-        tt::ScopedLock l(mu_);
-        *v = (idx_ < items_.size()) ? 1 : 0;
+        uint8_t has = 0;
+        { tt::ScopedLock l(mu_); has = (idx_ < items_.size()) ? 1 : 0; }
+        *v = has;
         return S_OK;
     }
     HRESULT WINAPI MoveNext(uint8_t *v) override
     {
         if (!tt_probe_write_obj(v)) return E_POINTER;
-        tt::ScopedLock l(mu_);
-        if (idx_ < items_.size()) idx_++;
-        *v = (idx_ < items_.size()) ? 1 : 0;
+        uint8_t has = 0;
+        {
+            tt::ScopedLock l(mu_);
+            if (idx_ < items_.size()) idx_++;
+            has = (idx_ < items_.size()) ? 1 : 0;
+        }
+        *v = has;
         return S_OK;
     }
     HRESULT WINAPI GetMany(uint32_t cap, tt::IInspectable **out, uint32_t *actual) override
@@ -13771,11 +13806,11 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_ISpeechRecognizerTimeouts_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Media.SpeechRecognition.SpeechRecognizerTimeouts", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
-    HRESULT WINAPI get_InitialSilenceTimeout(WinRtTimeSpan *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; tt::ScopedLock l(mu_); *v = initial_; return S_OK; }
+    HRESULT WINAPI get_InitialSilenceTimeout(WinRtTimeSpan *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = tt::locked_copy(mu_, initial_); return S_OK; }
     HRESULT WINAPI put_InitialSilenceTimeout(WinRtTimeSpan v) override { if (v.Duration < 0) return E_INVALIDARG; tt::ScopedLock l(mu_); initial_ = v; return S_OK; }
-    HRESULT WINAPI get_EndSilenceTimeout(WinRtTimeSpan *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; tt::ScopedLock l(mu_); *v = end_; return S_OK; }
+    HRESULT WINAPI get_EndSilenceTimeout(WinRtTimeSpan *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = tt::locked_copy(mu_, end_); return S_OK; }
     HRESULT WINAPI put_EndSilenceTimeout(WinRtTimeSpan v) override { if (v.Duration < 0) return E_INVALIDARG; tt::ScopedLock l(mu_); end_ = v; return S_OK; }
-    HRESULT WINAPI get_BabbleTimeout(WinRtTimeSpan *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; tt::ScopedLock l(mu_); *v = babble_; return S_OK; }
+    HRESULT WINAPI get_BabbleTimeout(WinRtTimeSpan *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = tt::locked_copy(mu_, babble_); return S_OK; }
     HRESULT WINAPI put_BabbleTimeout(WinRtTimeSpan v) override { if (v.Duration < 0) return E_INVALIDARG; tt::ScopedLock l(mu_); babble_ = v; return S_OK; }
 };
 
@@ -18472,8 +18507,9 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         HRESULT WINAPI get_ParentNode(IXmlNode_dom_ **v) override
         {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
-            tt::ScopedLock l(g_xml_dom_mu);
-            if (outer->parent_) { outer->parent_->retain(); *v = &outer->parent_->node_; }
+            XmlDomNodeImpl *got = nullptr;
+            { tt::ScopedLock l(g_xml_dom_mu); if (outer->parent_) { outer->parent_->retain(); got = outer->parent_; } }
+            if (got && !tt_poke(v, static_cast<IXmlNode_dom_ *>(&got->node_))) { got->Release(); return E_POINTER; }
             return S_OK;
         }
         HRESULT WINAPI get_ChildNodes(tt::IInspectable **v) override
@@ -18493,47 +18529,58 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         HRESULT WINAPI get_FirstChild(IXmlNode_dom_ **v) override
         {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
-            tt::ScopedLock l(g_xml_dom_mu);
-            if (!outer->children_.empty()) { outer->children_.front()->retain(); *v = &outer->children_.front()->node_; }
+            XmlDomNodeImpl *got = nullptr;
+            { tt::ScopedLock l(g_xml_dom_mu); if (!outer->children_.empty()) { outer->children_.front()->retain(); got = outer->children_.front(); } }
+            if (got && !tt_poke(v, static_cast<IXmlNode_dom_ *>(&got->node_))) { got->Release(); return E_POINTER; }
             return S_OK;
         }
         HRESULT WINAPI get_LastChild(IXmlNode_dom_ **v) override
         {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
-            tt::ScopedLock l(g_xml_dom_mu);
-            if (!outer->children_.empty()) { outer->children_.back()->retain(); *v = &outer->children_.back()->node_; }
+            XmlDomNodeImpl *got = nullptr;
+            { tt::ScopedLock l(g_xml_dom_mu); if (!outer->children_.empty()) { outer->children_.back()->retain(); got = outer->children_.back(); } }
+            if (got && !tt_poke(v, static_cast<IXmlNode_dom_ *>(&got->node_))) { got->Release(); return E_POINTER; }
             return S_OK;
         }
         HRESULT WINAPI get_PreviousSibling(IXmlNode_dom_ **v) override
         {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
-            tt::ScopedLock l(g_xml_dom_mu);
-            if (outer->parent_) {
-                const auto &sibs = outer->parent_->children_;
-                for (size_t i = 1; i < sibs.size(); ++i) {
-                    if (sibs[i] == outer) { sibs[i - 1]->retain(); *v = &sibs[i - 1]->node_; break; }
+            XmlDomNodeImpl *got = nullptr;
+            {
+                tt::ScopedLock l(g_xml_dom_mu);
+                if (outer->parent_) {
+                    const auto &sibs = outer->parent_->children_;
+                    for (size_t i = 1; i < sibs.size(); ++i) {
+                        if (sibs[i] == outer) { sibs[i - 1]->retain(); got = sibs[i - 1]; break; }
+                    }
                 }
             }
+            if (got && !tt_poke(v, static_cast<IXmlNode_dom_ *>(&got->node_))) { got->Release(); return E_POINTER; }
             return S_OK;
         }
         HRESULT WINAPI get_NextSibling(IXmlNode_dom_ **v) override
         {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
-            tt::ScopedLock l(g_xml_dom_mu);
-            if (outer->parent_) {
-                const auto &sibs = outer->parent_->children_;
-                for (size_t i = 0; i + 1 < sibs.size(); ++i) {
-                    if (sibs[i] == outer) { sibs[i + 1]->retain(); *v = &sibs[i + 1]->node_; break; }
+            XmlDomNodeImpl *got = nullptr;
+            {
+                tt::ScopedLock l(g_xml_dom_mu);
+                if (outer->parent_) {
+                    const auto &sibs = outer->parent_->children_;
+                    for (size_t i = 0; i + 1 < sibs.size(); ++i) {
+                        if (sibs[i] == outer) { sibs[i + 1]->retain(); got = sibs[i + 1]; break; }
+                    }
                 }
             }
+            if (got && !tt_poke(v, static_cast<IXmlNode_dom_ *>(&got->node_))) { got->Release(); return E_POINTER; }
             return S_OK;
         }
         HRESULT WINAPI get_Attributes(tt::IInspectable **v) override;
         HRESULT WINAPI HasChildNodes(uint8_t *v) override
         {
             if (!tt_probe_write_obj(v)) return E_POINTER;
-            tt::ScopedLock l(g_xml_dom_mu);
-            *v = (!outer->children_.empty()) ? 1 : 0;
+            uint8_t has = 0;
+            { tt::ScopedLock l(g_xml_dom_mu); has = (!outer->children_.empty()) ? 1 : 0; }
+            *v = has;
             return S_OK;
         }
         HRESULT WINAPI get_OwnerDocument(tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; return S_OK; }
@@ -18746,8 +18793,9 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         HRESULT WINAPI get_Length(uint32_t *v) override
         {
             if (!tt_probe_write_obj(v)) return E_POINTER;
-            tt::ScopedLock l(g_xml_dom_mu);
-            *v = (uint32_t)outer->value_.size();
+            uint32_t n = 0;
+            { tt::ScopedLock l(g_xml_dom_mu); n = (uint32_t)outer->value_.size(); }
+            *v = n;
             return S_OK;
         }
         HRESULT WINAPI SubstringData(uint32_t off, uint32_t cnt, HSTRING *v) override
@@ -19321,10 +19369,14 @@ public:
         if (!tt_probe_out_ptr((void **)o)) return E_POINTER;
         std::u16string k;
         if (!read_hstring_u16(name, k)) return E_INVALIDARG;
-        tt::ScopedLock l(g_xml_dom_mu);
-        for (auto *a : attrs_) {
-            if (a->name_ == k) { a->retain(); *o = a->as_attr(); return S_OK; }
+        XmlDomNodeImpl *got = nullptr;
+        {
+            tt::ScopedLock l(g_xml_dom_mu);
+            for (auto *a : attrs_) {
+                if (a->name_ == k) { a->retain(); got = a; break; }
+            }
         }
+        if (got && !tt_poke(o, static_cast<tt::IInspectable *>(got->as_attr()))) { got->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI SetAttributeNode(tt::IInspectable *node, tt::IInspectable **o) override
@@ -19418,10 +19470,14 @@ public:
         if (!tt_probe_out_ptr((void **)o)) return E_POINTER;
         std::u16string ns_s, k;
         if (!xml_unbox_opt_string(ns, ns_s) || !read_hstring_u16(loc, k)) return E_INVALIDARG;
-        tt::ScopedLock l(g_xml_dom_mu);
-        for (auto *a : attrs_) {
-            if (a->ns_uri_ == ns_s && a->local_name() == k) { a->retain(); *o = a->as_attr(); return S_OK; }
+        XmlDomNodeImpl *got = nullptr;
+        {
+            tt::ScopedLock l(g_xml_dom_mu);
+            for (auto *a : attrs_) {
+                if (a->ns_uri_ == ns_s && a->local_name() == k) { a->retain(); got = a; break; }
+            }
         }
+        if (got && !tt_poke(o, static_cast<tt::IInspectable *>(got->as_attr()))) { got->Release(); return E_POINTER; }
         return S_OK;
     }
 };
@@ -19449,18 +19505,21 @@ public:
     HRESULT WINAPI get_Length(uint32_t *v) override
     {
         if (!tt_probe_write_obj(v)) return E_POINTER;
-        tt::ScopedLock l(g_xml_dom_mu);
-        *v = (uint32_t)owner_->attr_vec().size();
+        uint32_t n = 0;
+        { tt::ScopedLock l(g_xml_dom_mu); n = (uint32_t)owner_->attr_vec().size(); }
+        *v = n;
         return S_OK;
     }
     HRESULT WINAPI Item(uint32_t idx, IXmlNode_dom_ **v) override
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
-        tt::ScopedLock l(g_xml_dom_mu);
-        const auto &av = owner_->attr_vec();
-        if (idx >= av.size()) return S_OK;
-        av[idx]->retain();
-        *v = av[idx]->as_node();
+        XmlDomNodeImpl *got = nullptr;
+        {
+            tt::ScopedLock l(g_xml_dom_mu);
+            const auto &av = owner_->attr_vec();
+            if (idx < av.size()) { av[idx]->retain(); got = av[idx]; }
+        }
+        if (got && !tt_poke(v, got->as_node())) { got->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetNamedItem(HSTRING name, IXmlNode_dom_ **v) override
@@ -19468,10 +19527,14 @@ public:
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
         std::u16string k;
         if (!read_hstring_u16(name, k)) return E_INVALIDARG;
-        tt::ScopedLock l(g_xml_dom_mu);
-        for (auto *a : owner_->attr_vec()) {
-            if (a->node_name() == k) { a->retain(); *v = a->as_node(); return S_OK; }
+        XmlDomNodeImpl *got = nullptr;
+        {
+            tt::ScopedLock l(g_xml_dom_mu);
+            for (auto *a : owner_->attr_vec()) {
+                if (a->node_name() == k) { a->retain(); got = a; break; }
+            }
         }
+        if (got && !tt_poke(v, got->as_node())) { got->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI SetNamedItem(IXmlNode_dom_ *node, IXmlNode_dom_ **prev) override
@@ -19502,10 +19565,14 @@ public:
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
         std::u16string ns_s, k;
         if (!xml_unbox_opt_string(ns, ns_s) || !read_hstring_u16(name, k)) return E_INVALIDARG;
-        tt::ScopedLock l(g_xml_dom_mu);
-        for (auto *a : owner_->attr_vec()) {
-            if (a->node_ns() == ns_s && a->local_name() == k) { a->retain(); *v = a->as_node(); return S_OK; }
+        XmlDomNodeImpl *got = nullptr;
+        {
+            tt::ScopedLock l(g_xml_dom_mu);
+            for (auto *a : owner_->attr_vec()) {
+                if (a->node_ns() == ns_s && a->local_name() == k) { a->retain(); got = a; break; }
+            }
         }
+        if (got && !tt_poke(v, got->as_node())) { got->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI RemoveNamedItemNS(tt::IInspectable *ns, HSTRING name, IXmlNode_dom_ **prev) override
@@ -19732,15 +19799,23 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
         HRESULT WINAPI get_FirstChild(IXmlNode_dom_ **v) override
         {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
-            tt::ScopedLock l(g_xml_dom_mu);
-            if (outer->root_) { outer->root_->retain(); *v = outer->root_->as_node(); }
+            XmlDomNodeImpl *got = nullptr;
+            { tt::ScopedLock l(g_xml_dom_mu); if (outer->root_) { outer->root_->retain(); got = outer->root_; } }
+            if (got && !tt_poke(v, got->as_node())) { got->Release(); return E_POINTER; }
             return S_OK;
         }
         HRESULT WINAPI get_LastChild(IXmlNode_dom_ **v) override { return get_FirstChild(v); }
         HRESULT WINAPI get_PreviousSibling(IXmlNode_dom_ **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; return S_OK; }
         HRESULT WINAPI get_NextSibling(IXmlNode_dom_ **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; return S_OK; }
         HRESULT WINAPI get_Attributes(tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; return S_OK; }
-        HRESULT WINAPI HasChildNodes(uint8_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; tt::ScopedLock l(g_xml_dom_mu); *v = outer->root_ ? 1 : 0; return S_OK; }
+        HRESULT WINAPI HasChildNodes(uint8_t *v) override
+        {
+            if (!tt_probe_write_obj(v)) return E_POINTER;
+            uint8_t has = 0;
+            { tt::ScopedLock l(g_xml_dom_mu); has = outer->root_ ? 1 : 0; }
+            *v = has;
+            return S_OK;
+        }
         HRESULT WINAPI get_OwnerDocument(tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; return S_OK; }
         HRESULT WINAPI InsertBefore(IXmlNode_dom_ *nc, IXmlNode_dom_ *rc_in, IXmlNode_dom_ **o) override
         {

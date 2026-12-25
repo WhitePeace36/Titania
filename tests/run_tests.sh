@@ -6441,6 +6441,7 @@ try:
 finally:
  sni.kill(); sni.wait(); sni_f.close(); shutil.rmtree(d,ignore_errors=True)'
 else skip "test_h9_w4b_spool_dbus_1440 tray_reconnect" "dbus-run-session or python3-dbus/gi missing"; fi
+run "test_h9_w4a1_com_lock_1440 (H9C-9 Part 1 + H9C-13: off-lock guest stores across 14 COM/MSHTML/OLE/WinRT files, FontPoint::Advise & AddRefTypeInfo RO/mid-call flip, HtmlTxtRange::QueryStatus & StdProgressIndicator::GetBindInfo zero-init)" "TEST_H9_W4A1_COM_LOCK_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_h9_w4a1_com_lock_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

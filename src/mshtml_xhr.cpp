@@ -10,6 +10,7 @@
 #include "util/ascii.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
+#include "util/locked_copy.h"
 
 #include <climits>
 #include <cstdlib>
@@ -1114,8 +1115,7 @@ class HtmlXhrObj final : public IHTMLXMLHttpRequest_x {
         HRESULT WINAPI get_timeout(LONG *p) override
         {
             if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER;
-            tt::ScopedLock l(o_->mu_);
-            *p = o_->timeout_ms_;
+            *p = tt::locked_copy(o_->mu_, o_->timeout_ms_);
             return S_OK;
         }
         HRESULT WINAPI put_ontimeout(VARIANT v) override { return set_handler_var(o_->mu_, o_->ontimeout_, v); }
@@ -1415,8 +1415,7 @@ public:
     HRESULT WINAPI get_readyState(LONG *p) override
     {
         if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER;
-        tt::ScopedLock l(mu_);
-        *p = ready_state_;
+        *p = tt::locked_copy(mu_, ready_state_);
         return S_OK;
     }
 
@@ -1529,9 +1528,13 @@ public:
     {
         if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER;
         *p = 0;
-        tt::ScopedLock l(mu_);
-        if (ready_state_ < 2) return E_FAIL;
-        *p = status_;
+        LONG st = 0;
+        {
+            tt::ScopedLock l(mu_);
+            if (ready_state_ < 2) return E_FAIL;
+            st = status_;
+        }
+        *p = st;
         return S_OK;
     }
 
@@ -2218,8 +2221,7 @@ public:
     {
         /* Win11 IHTMLXDomainRequest::get_timeout(NULL) returns E_INVALIDARG */
         if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_INVALIDARG;
-        tt::ScopedLock l(mu_);
-        *p = timeout_ms_;
+        *p = tt::locked_copy(mu_, timeout_ms_);
         return S_OK;
     }
     HRESULT WINAPI get_contentType(BSTR *p) override

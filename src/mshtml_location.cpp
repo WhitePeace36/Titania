@@ -7,6 +7,7 @@
 #include "util/str_conv.h"
 #include "util/com_box.h"
 #include "util/disp_result.h"
+#include "util/guest_copy.h"
 
 #include <cstring>
 #include <ctime>
@@ -824,26 +825,32 @@ public:
     HRESULT WINAPI get_length(LONG *p) override
     {
         if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER;
-        *p = 0;
-        tt::ScopedLock l(g_storage_mu);
-        auto &m = store_map();
-        auto it = m.find(origin_);
-        if (it != m.end()) *p = (LONG)it->second.entries.size();
+        LONG n = 0;
+        {
+            tt::ScopedLock l(g_storage_mu);
+            auto &m = store_map();
+            auto it = m.find(origin_);
+            if (it != m.end()) n = (LONG)it->second.entries.size();
+        }
+        *p = n;
         return S_OK;
     }
 
     HRESULT WINAPI get_remainingSpace(LONG *p) override
     {
         if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER;
-        *p = kMaxStorageSpace;
-        tt::ScopedLock l(g_storage_mu);
-        auto &m = store_map();
-        auto it = m.find(origin_);
-        if (it != m.end()) {
-            size_t used = 0;
-            for (const auto &kv : it->second.entries) used += kv.first.size() + kv.second.size();
-            *p = (used >= (size_t)kMaxStorageSpace) ? 0 : (LONG)(kMaxStorageSpace - used);
+        LONG rem = kMaxStorageSpace;
+        {
+            tt::ScopedLock l(g_storage_mu);
+            auto &m = store_map();
+            auto it = m.find(origin_);
+            if (it != m.end()) {
+                size_t used = 0;
+                for (const auto &kv : it->second.entries) used += kv.first.size() + kv.second.size();
+                rem = (used >= (size_t)kMaxStorageSpace) ? 0 : (LONG)(kMaxStorageSpace - used);
+            }
         }
+        *p = rem;
         return S_OK;
     }
 
@@ -1233,22 +1240,30 @@ public:
     {
         if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
         *p = nullptr;
-        tt::ScopedLock l(mu_);
-        if (!mimetypes_) mimetypes_ = new (std::nothrow) HtmlMimeTypesColObj();
-        if (!mimetypes_) return E_OUTOFMEMORY;
-        mimetypes_->add_ref();
-        *p = mimetypes_;
+        HtmlMimeTypesColObj *mt = nullptr;
+        {
+            tt::ScopedLock l(mu_);
+            if (!mimetypes_) mimetypes_ = new (std::nothrow) HtmlMimeTypesColObj();
+            if (!mimetypes_) return E_OUTOFMEMORY;
+            mimetypes_->add_ref();
+            mt = mimetypes_;
+        }
+        if (!tt_poke(p, (void *)mt)) { mt->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI get_plugins(void **p) override
     {
         if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
         *p = nullptr;
-        tt::ScopedLock l(mu_);
-        if (!plugins_) plugins_ = new (std::nothrow) HtmlPluginsColObj();
-        if (!plugins_) return E_OUTOFMEMORY;
-        plugins_->add_ref();
-        *p = plugins_;
+        HtmlPluginsColObj *pl = nullptr;
+        {
+            tt::ScopedLock l(mu_);
+            if (!plugins_) plugins_ = new (std::nothrow) HtmlPluginsColObj();
+            if (!plugins_) return E_OUTOFMEMORY;
+            plugins_->add_ref();
+            pl = plugins_;
+        }
+        if (!tt_poke(p, (void *)pl)) { pl->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI get_cookieEnabled(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = VARIANT_TRUE; return S_OK; }
@@ -2223,14 +2238,18 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
         if (lookup_builtin_dispid(nm, ci, pid) == S_OK) return S_OK;
         /* 2. Window expandos */
         {
-            tt::ScopedLock l(mu_);
-            for (size_t i = 0; i < expandos_.size(); i++) {
-                if (expandos_[i].deleted) continue;
-                if (ci ? u16_eq_ci_win(expandos_[i].name, nm) : (expandos_[i].name == nm)) {
-                    *pid = kWinExpandoBase + (DISPID)i;
-                    return S_OK;
+            DISPID found_id = -1;
+            {
+                tt::ScopedLock l(mu_);
+                for (size_t i = 0; i < expandos_.size(); i++) {
+                    if (expandos_[i].deleted) continue;
+                    if (ci ? u16_eq_ci_win(expandos_[i].name, nm) : (expandos_[i].name == nm)) {
+                        found_id = kWinExpandoBase + (DISPID)i;
+                        break;
+                    }
                 }
             }
+            if (found_id != -1) { *pid = found_id; return S_OK; }
         }
         /* 3. Script engine global namespace (e.g. functions/vars declared in <script>) */
         if (auto *h = lock_host()) {
@@ -2248,19 +2267,24 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
                 h->host_release_inner();
                 if (ehr >= 0 && el) {
                     el->Release();
-                    tt::ScopedLock l(mu_);
-                    for (size_t i = 0; i < named_elems_.size(); i++) {
-                        if (u16_eq_ci_win(named_elems_[i], nm)) {
-                            *pid = kWinNamedBase + (DISPID)i;
-                            return S_OK;
+                    DISPID nid = -1;
+                    {
+                        tt::ScopedLock l(mu_);
+                        for (size_t i = 0; i < named_elems_.size(); i++) {
+                            if (u16_eq_ci_win(named_elems_[i], nm)) {
+                                nid = kWinNamedBase + (DISPID)i;
+                                break;
+                            }
+                        }
+                        if (nid == -1) {
+                            DISPID cand = kWinNamedBase + (DISPID)named_elems_.size();
+                            if (cand <= kWinNamedMax) {
+                                named_elems_.push_back(nm);
+                                nid = cand;
+                            }
                         }
                     }
-                    DISPID nid = kWinNamedBase + (DISPID)named_elems_.size();
-                    if (nid <= kWinNamedMax) {
-                        named_elems_.push_back(nm);
-                        *pid = nid;
-                        return S_OK;
-                    }
+                    if (nid != -1) { *pid = nid; return S_OK; }
                 }
             } else {
                 h->host_release_inner();
@@ -2268,17 +2292,23 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
         }
         /* 5. Ensure new expando on window */
         if (ensure) {
-            tt::ScopedLock l(mu_);
-            for (size_t i = 0; i < expandos_.size(); i++) {
-                if (expandos_[i].name == nm) {
-                    expandos_[i].deleted = false;
-                    *pid = kWinExpandoBase + (DISPID)i;
-                    return S_OK;
+            DISPID eid = -1;
+            {
+                tt::ScopedLock l(mu_);
+                for (size_t i = 0; i < expandos_.size(); i++) {
+                    if (expandos_[i].name == nm) {
+                        expandos_[i].deleted = false;
+                        eid = kWinExpandoBase + (DISPID)i;
+                        break;
+                    }
+                }
+                if (eid == -1) {
+                    size_t idx = expandos_.size();
+                    expandos_.push_back(WinExpando{ nm, nullptr, false });
+                    eid = kWinExpandoBase + (DISPID)idx;
                 }
             }
-            size_t idx = expandos_.size();
-            expandos_.push_back(WinExpando{ nm, nullptr, false });
-            *pid = kWinExpandoBase + (DISPID)idx;
+            *pid = eid;
             return S_OK;
         }
         /* Retry builtins case-insensitively for legacy IDispatch compatibility when grfdex==0 */
@@ -2679,14 +2709,18 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
         {
             if (!p || !tt_mem_writable(p, sizeof(DISPID))) return E_POINTER;
             *p = -1;
-            tt::ScopedLock l(o_->mu_);
-            size_t start = (id == -1) ? 0 : ((id >= kWinExpandoBase && id < kWinScriptBase) ? (size_t)(id - kWinExpandoBase) + 1 : o_->expandos_.size());
-            for (size_t i = start; i < o_->expandos_.size(); i++) {
-                if (!o_->expandos_[i].deleted) {
-                    *p = kWinExpandoBase + (DISPID)i;
-                    return S_OK;
+            DISPID next_id = -1;
+            {
+                tt::ScopedLock l(o_->mu_);
+                size_t start = (id == -1) ? 0 : ((id >= kWinExpandoBase && id < kWinScriptBase) ? (size_t)(id - kWinExpandoBase) + 1 : o_->expandos_.size());
+                for (size_t i = start; i < o_->expandos_.size(); i++) {
+                    if (!o_->expandos_[i].deleted) {
+                        next_id = kWinExpandoBase + (DISPID)i;
+                        break;
+                    }
                 }
             }
+            if (next_id != -1) { *p = next_id; return S_OK; }
             return S_FALSE;
         }
         HRESULT WINAPI GetNameSpaceParent(tt::IUnknown **p) override

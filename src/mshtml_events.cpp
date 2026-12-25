@@ -8,6 +8,7 @@
 #include "util/unwind_undo.h"
 #include "util/ascii.h"
 #include "util/com_box.h"
+#include "util/locked_copy.h"
 
 #include <pthread.h>
 #include <time.h>
@@ -516,7 +517,7 @@ class HtmlEventObj final : public IHTMLEventObj_ev {
         HRESULT WINAPI putref_boundElements(void *v) override { auto nb = box_from_guest(v); tt::ComBox<tt::IUnknown> ob; pthread_mutex_lock(&o_->d_->mu_); ob = std::move(o_->d_->bound_elements); o_->d_->bound_elements = std::move(nb); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
         HRESULT WINAPI get_boundElements(void **p) override { pthread_mutex_lock(&o_->d_->mu_); auto b = o_->d_->bound_elements; pthread_mutex_unlock(&o_->d_->mu_); return qi_com_box(b, IID_IUnknown, p); }
         HRESULT WINAPI put_repeat(VARIANT_BOOL v) override { pthread_mutex_lock(&o_->d_->mu_); o_->d_->repeat = (v != VARIANT_FALSE); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
-        HRESULT WINAPI get_repeat(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; pthread_mutex_lock(&o_->d_->mu_); *p = o_->d_->repeat ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
+        HRESULT WINAPI get_repeat(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->repeat) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
         HRESULT WINAPI put_srcUrn(BSTR v) override { std::u16string s; if (!read_bstr_ev(v, s)) return E_INVALIDARG; pthread_mutex_lock(&o_->d_->mu_); o_->d_->src_urn = std::move(s); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
         HRESULT WINAPI get_srcUrn(BSTR *p) override { pthread_mutex_lock(&o_->d_->mu_); std::u16string s = o_->d_->src_urn; pthread_mutex_unlock(&o_->d_->mu_); return mshtml_alloc_bstr_opt(s, !s.empty(), p); }
         HRESULT WINAPI putref_srcElement(void *v) override { auto nb = box_from_guest(v); tt::ComBox<tt::IUnknown> ob; pthread_mutex_lock(&o_->d_->mu_); ob = std::move(o_->d_->src_elem); o_->d_->src_elem = std::move(nb); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
@@ -572,11 +573,11 @@ class HtmlEventObj final : public IHTMLEventObj_ev {
         HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *ae) override { return o_->Invoke(id, r, l, f, dp, res, ei, ae); }
         HRESULT WINAPI get_contentOverflow(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = VARIANT_FALSE; return S_OK; }
         HRESULT WINAPI put_shiftLeft(VARIANT_BOOL v) override { pthread_mutex_lock(&o_->d_->mu_); o_->d_->shift_left = (v != VARIANT_FALSE); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
-        HRESULT WINAPI get_shiftLeft(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; pthread_mutex_lock(&o_->d_->mu_); *p = o_->d_->shift_left ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
+        HRESULT WINAPI get_shiftLeft(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->shift_left) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
         HRESULT WINAPI put_altLeft(VARIANT_BOOL v) override { pthread_mutex_lock(&o_->d_->mu_); o_->d_->alt_left = (v != VARIANT_FALSE); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
-        HRESULT WINAPI get_altLeft(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; pthread_mutex_lock(&o_->d_->mu_); *p = o_->d_->alt_left ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
+        HRESULT WINAPI get_altLeft(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->alt_left) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
         HRESULT WINAPI put_ctrlLeft(VARIANT_BOOL v) override { pthread_mutex_lock(&o_->d_->mu_); o_->d_->ctrl_left = (v != VARIANT_FALSE); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
-        HRESULT WINAPI get_ctrlLeft(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; pthread_mutex_lock(&o_->d_->mu_); *p = o_->d_->ctrl_left ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
+        HRESULT WINAPI get_ctrlLeft(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->ctrl_left) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
         HRESULT WINAPI get_imeCompositionChange(LONG_PTR *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG_PTR))) return E_POINTER; *p = 0; return S_OK; }
         HRESULT WINAPI get_imeNotifyCommand(LONG_PTR *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG_PTR))) return E_POINTER; *p = 0; return S_OK; }
         HRESULT WINAPI get_imeNotifyData(LONG_PTR *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG_PTR))) return E_POINTER; *p = 0; return S_OK; }
@@ -598,7 +599,7 @@ class HtmlEventObj final : public IHTMLEventObj_ev {
         HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **t) override { return o_->GetTypeInfo(i, l, t); }
         HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **n, UINT c, LCID l, DISPID *ids) override { return o_->GetIDsOfNames(r, n, c, l, ids); }
         HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *ae) override { return o_->Invoke(id, r, l, f, dp, res, ei, ae); }
-        HRESULT WINAPI get_wheelDelta(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&o_->d_->mu_); *p = o_->d_->wheel_delta; pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
+        HRESULT WINAPI get_wheelDelta(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->wheel_delta); return S_OK; }
     } ev4_{ this };
 
     struct Ev5Sub final : public IHTMLEventObj5_ev {
@@ -630,7 +631,7 @@ class HtmlEventObj final : public IHTMLEventObj_ev {
         HRESULT WINAPI put_origin(BSTR) override { return kDispEMember_ev; }
         HRESULT WINAPI get_origin(BSTR *p) override { pthread_mutex_lock(&o_->d_->mu_); std::u16string s = o_->d_->msg_origin; pthread_mutex_unlock(&o_->d_->mu_); return mshtml_alloc_bstr_opt(s, !s.empty(), p); }
         HRESULT WINAPI put_issession(VARIANT_BOOL v) override { pthread_mutex_lock(&o_->d_->mu_); o_->d_->is_session = (v != VARIANT_FALSE); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
-        HRESULT WINAPI get_issession(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; pthread_mutex_lock(&o_->d_->mu_); *p = o_->d_->is_session ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
+        HRESULT WINAPI get_issession(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->is_session) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
     } ev5_{ this };
 
     struct Ev6Sub final : public IHTMLEventObj6_ev {
@@ -705,9 +706,9 @@ public:
         pthread_mutex_unlock(&d_->mu_);
         return qi_com_box(snap, IID_IHTMLElement_ev, p);
     }
-    HRESULT WINAPI get_altKey(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; pthread_mutex_lock(&d_->mu_); *p = d_->alt_key ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&d_->mu_); return S_OK; }
-    HRESULT WINAPI get_ctrlKey(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; pthread_mutex_lock(&d_->mu_); *p = d_->ctrl_key ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&d_->mu_); return S_OK; }
-    HRESULT WINAPI get_shiftKey(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; pthread_mutex_lock(&d_->mu_); *p = d_->shift_key ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&d_->mu_); return S_OK; }
+    HRESULT WINAPI get_altKey(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->alt_key) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
+    HRESULT WINAPI get_ctrlKey(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->ctrl_key) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
+    HRESULT WINAPI get_shiftKey(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->shift_key) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
     HRESULT WINAPI put_returnValue(VARIANT v) override
     {
         auto box = VariantBox::copy_from(v);
@@ -745,26 +746,27 @@ public:
     {
         if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER;
         pthread_mutex_lock(&d_->mu_);
-        *p = (d_->cancel_bubble || d_->propagation_stopped) ? VARIANT_TRUE : VARIANT_FALSE;
+        bool cb = d_->cancel_bubble || d_->propagation_stopped;
         pthread_mutex_unlock(&d_->mu_);
+        *p = cb ? VARIANT_TRUE : VARIANT_FALSE;
         return S_OK;
     }
     HRESULT WINAPI get_fromElement(void **p) override { tt::ComBox<tt::IUnknown> s; pthread_mutex_lock(&d_->mu_); s = d_->from_elem; pthread_mutex_unlock(&d_->mu_); return qi_com_box(s, IID_IHTMLElement_ev, p); }
     HRESULT WINAPI get_toElement(void **p) override { tt::ComBox<tt::IUnknown> s; pthread_mutex_lock(&d_->mu_); s = d_->to_elem; pthread_mutex_unlock(&d_->mu_); return qi_com_box(s, IID_IHTMLElement_ev, p); }
     HRESULT WINAPI put_keyCode(LONG v) override { pthread_mutex_lock(&d_->mu_); d_->key_code = v; pthread_mutex_unlock(&d_->mu_); return S_OK; }
-    HRESULT WINAPI get_keyCode(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&d_->mu_); *p = d_->key_code; pthread_mutex_unlock(&d_->mu_); return S_OK; }
-    HRESULT WINAPI get_button(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&d_->mu_); *p = d_->button; pthread_mutex_unlock(&d_->mu_); return S_OK; }
+    HRESULT WINAPI get_keyCode(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->key_code); return S_OK; }
+    HRESULT WINAPI get_button(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->button); return S_OK; }
     HRESULT WINAPI get_type(BSTR *p) override { pthread_mutex_lock(&d_->mu_); std::u16string s = d_->type; bool h = d_->has_type; pthread_mutex_unlock(&d_->mu_); return mshtml_alloc_bstr_opt(s, h, p); }
     HRESULT WINAPI get_qualifier(BSTR *p) override { pthread_mutex_lock(&d_->mu_); std::u16string s = d_->qualifier; pthread_mutex_unlock(&d_->mu_); return mshtml_alloc_bstr_opt(s, !s.empty(), p); }
-    HRESULT WINAPI get_reason(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&d_->mu_); *p = d_->reason; pthread_mutex_unlock(&d_->mu_); return S_OK; }
-    HRESULT WINAPI get_x(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&d_->mu_); *p = d_->x; pthread_mutex_unlock(&d_->mu_); return S_OK; }
-    HRESULT WINAPI get_y(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&d_->mu_); *p = d_->y; pthread_mutex_unlock(&d_->mu_); return S_OK; }
-    HRESULT WINAPI get_clientX(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&d_->mu_); *p = d_->client_x; pthread_mutex_unlock(&d_->mu_); return S_OK; }
-    HRESULT WINAPI get_clientY(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&d_->mu_); *p = d_->client_y; pthread_mutex_unlock(&d_->mu_); return S_OK; }
-    HRESULT WINAPI get_offsetX(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&d_->mu_); *p = d_->offset_x; pthread_mutex_unlock(&d_->mu_); return S_OK; }
-    HRESULT WINAPI get_offsetY(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&d_->mu_); *p = d_->offset_y; pthread_mutex_unlock(&d_->mu_); return S_OK; }
-    HRESULT WINAPI get_screenX(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&d_->mu_); *p = d_->screen_x; pthread_mutex_unlock(&d_->mu_); return S_OK; }
-    HRESULT WINAPI get_screenY(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&d_->mu_); *p = d_->screen_y; pthread_mutex_unlock(&d_->mu_); return S_OK; }
+    HRESULT WINAPI get_reason(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->reason); return S_OK; }
+    HRESULT WINAPI get_x(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->x); return S_OK; }
+    HRESULT WINAPI get_y(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->y); return S_OK; }
+    HRESULT WINAPI get_clientX(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->client_x); return S_OK; }
+    HRESULT WINAPI get_clientY(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->client_y); return S_OK; }
+    HRESULT WINAPI get_offsetX(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->offset_x); return S_OK; }
+    HRESULT WINAPI get_offsetY(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->offset_y); return S_OK; }
+    HRESULT WINAPI get_screenX(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->screen_x); return S_OK; }
+    HRESULT WINAPI get_screenY(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->screen_y); return S_OK; }
     HRESULT WINAPI get_srcFilter(IDispatch **p) override { tt::ComBox<tt::IUnknown> s; pthread_mutex_lock(&d_->mu_); s = d_->src_filter; pthread_mutex_unlock(&d_->mu_); return qi_com_box(s, IID_IDispatch_ev, reinterpret_cast<void **>(p)); }
 };
 
@@ -821,7 +823,7 @@ class DomEventObj final : public IDOMEvent_ev {
         HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **n, UINT c, LCID l, DISPID *ids) override { return o_->GetIDsOfNames(r, n, c, l, ids); }
         HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *ae) override { return o_->Invoke(id, r, l, f, dp, res, ei, ae); }
         HRESULT WINAPI get_view(void **p) override { tt::ComBox<tt::IUnknown> s; pthread_mutex_lock(&o_->d_->mu_); s = o_->d_->view; pthread_mutex_unlock(&o_->d_->mu_); return qi_com_box(s, IID_IHTMLWindow2_ev, p); }
-        HRESULT WINAPI get_detail(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&o_->d_->mu_); *p = o_->d_->detail; pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
+        HRESULT WINAPI get_detail(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->detail); return S_OK; }
         HRESULT WINAPI initUIEvent(BSTR evType, VARIANT_BOOL canBubble, VARIANT_BOOL cancelable, void *view, LONG detail) override
         {
             HRESULT hr = o_->initEvent(evType, canBubble, cancelable);
@@ -846,15 +848,15 @@ class DomEventObj final : public IDOMEvent_ev {
         HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **t) override { return o_->GetTypeInfo(i, l, t); }
         HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **n, UINT c, LCID l, DISPID *ids) override { return o_->GetIDsOfNames(r, n, c, l, ids); }
         HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *ae) override { return o_->Invoke(id, r, l, f, dp, res, ei, ae); }
-        HRESULT WINAPI get_screenX(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&o_->d_->mu_); *p = o_->d_->screen_x; pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
-        HRESULT WINAPI get_screenY(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&o_->d_->mu_); *p = o_->d_->screen_y; pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
-        HRESULT WINAPI get_clientX(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&o_->d_->mu_); *p = o_->d_->client_x; pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
-        HRESULT WINAPI get_clientY(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&o_->d_->mu_); *p = o_->d_->client_y; pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
-        HRESULT WINAPI get_ctrlKey(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; pthread_mutex_lock(&o_->d_->mu_); *p = o_->d_->ctrl_key ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
-        HRESULT WINAPI get_shiftKey(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; pthread_mutex_lock(&o_->d_->mu_); *p = o_->d_->shift_key ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
-        HRESULT WINAPI get_altKey(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; pthread_mutex_lock(&o_->d_->mu_); *p = o_->d_->alt_key ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
-        HRESULT WINAPI get_metaKey(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; pthread_mutex_lock(&o_->d_->mu_); *p = o_->d_->meta_key ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
-        HRESULT WINAPI get_button(USHORT *p) override { if (!p || !tt_mem_writable(p, sizeof(USHORT))) return E_POINTER; pthread_mutex_lock(&o_->d_->mu_); *p = (USHORT)o_->d_->button; pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
+        HRESULT WINAPI get_screenX(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->screen_x); return S_OK; }
+        HRESULT WINAPI get_screenY(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->screen_y); return S_OK; }
+        HRESULT WINAPI get_clientX(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->client_x); return S_OK; }
+        HRESULT WINAPI get_clientY(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->client_y); return S_OK; }
+        HRESULT WINAPI get_ctrlKey(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->ctrl_key) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
+        HRESULT WINAPI get_shiftKey(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->shift_key) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
+        HRESULT WINAPI get_altKey(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->alt_key) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
+        HRESULT WINAPI get_metaKey(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->meta_key) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
+        HRESULT WINAPI get_button(USHORT *p) override { if (!p || !tt_mem_writable(p, sizeof(USHORT))) return E_POINTER; *p = (USHORT)tt::locked_copy(o_->d_->mu_, o_->d_->button); return S_OK; }
         HRESULT WINAPI get_relatedTarget(void **p) override { tt::ComBox<tt::IUnknown> s; pthread_mutex_lock(&o_->d_->mu_); s = o_->d_->related_target; pthread_mutex_unlock(&o_->d_->mu_); return qi_com_box(s, IID_IEventTarget_ev, p); }
         HRESULT WINAPI initMouseEvent(BSTR evType, VARIANT_BOOL canBubble, VARIANT_BOOL cancelable,
                                       void *viewArg, LONG detailArg, LONG sx, LONG sy, LONG cx, LONG cy,
@@ -881,26 +883,28 @@ class DomEventObj final : public IDOMEvent_ev {
             *p = VARIANT_FALSE;
             std::u16string k;
             if (!read_bstr_ev(keyArg, k)) return E_INVALIDARG;
+            VARIANT_BOOL st = VARIANT_FALSE;
             pthread_mutex_lock(&o_->d_->mu_);
-            if (tt_u16_ieq(k, u"Control")) *p = o_->d_->ctrl_key ? VARIANT_TRUE : VARIANT_FALSE;
-            else if (tt_u16_ieq(k, u"Shift")) *p = o_->d_->shift_key ? VARIANT_TRUE : VARIANT_FALSE;
-            else if (tt_u16_ieq(k, u"Alt")) *p = o_->d_->alt_key ? VARIANT_TRUE : VARIANT_FALSE;
-            else if (tt_u16_ieq(k, u"Meta")) *p = o_->d_->meta_key ? VARIANT_TRUE : VARIANT_FALSE;
+            if (tt_u16_ieq(k, u"Control")) st = o_->d_->ctrl_key ? VARIANT_TRUE : VARIANT_FALSE;
+            else if (tt_u16_ieq(k, u"Shift")) st = o_->d_->shift_key ? VARIANT_TRUE : VARIANT_FALSE;
+            else if (tt_u16_ieq(k, u"Alt")) st = o_->d_->alt_key ? VARIANT_TRUE : VARIANT_FALSE;
+            else if (tt_u16_ieq(k, u"Meta")) st = o_->d_->meta_key ? VARIANT_TRUE : VARIANT_FALSE;
             pthread_mutex_unlock(&o_->d_->mu_);
+            *p = st;
             return S_OK;
         }
-        HRESULT WINAPI get_buttons(USHORT *p) override { if (!p || !tt_mem_writable(p, sizeof(USHORT))) return E_POINTER; pthread_mutex_lock(&o_->d_->mu_); *p = o_->d_->buttons; pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
+        HRESULT WINAPI get_buttons(USHORT *p) override { if (!p || !tt_mem_writable(p, sizeof(USHORT))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->buttons); return S_OK; }
         HRESULT WINAPI get_fromElement(void **p) override { tt::ComBox<tt::IUnknown> s; pthread_mutex_lock(&o_->d_->mu_); s = o_->d_->from_elem; pthread_mutex_unlock(&o_->d_->mu_); return qi_com_box(s, IID_IHTMLElement_ev, p); }
         HRESULT WINAPI get_toElement(void **p) override { tt::ComBox<tt::IUnknown> s; pthread_mutex_lock(&o_->d_->mu_); s = o_->d_->to_elem; pthread_mutex_unlock(&o_->d_->mu_); return qi_com_box(s, IID_IHTMLElement_ev, p); }
-        HRESULT WINAPI get_x(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&o_->d_->mu_); *p = o_->d_->x; pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
-        HRESULT WINAPI get_y(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&o_->d_->mu_); *p = o_->d_->y; pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
-        HRESULT WINAPI get_offsetX(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&o_->d_->mu_); *p = o_->d_->offset_x; pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
-        HRESULT WINAPI get_offsetY(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&o_->d_->mu_); *p = o_->d_->offset_y; pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
-        HRESULT WINAPI get_pageX(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&o_->d_->mu_); *p = o_->d_->page_x; pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
-        HRESULT WINAPI get_pageY(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&o_->d_->mu_); *p = o_->d_->page_y; pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
-        HRESULT WINAPI get_layerX(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&o_->d_->mu_); *p = o_->d_->layer_x; pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
-        HRESULT WINAPI get_layerY(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&o_->d_->mu_); *p = o_->d_->layer_y; pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
-        HRESULT WINAPI get_which(USHORT *p) override { if (!p || !tt_mem_writable(p, sizeof(USHORT))) return E_POINTER; pthread_mutex_lock(&o_->d_->mu_); *p = o_->d_->which; pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
+        HRESULT WINAPI get_x(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->x); return S_OK; }
+        HRESULT WINAPI get_y(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->y); return S_OK; }
+        HRESULT WINAPI get_offsetX(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->offset_x); return S_OK; }
+        HRESULT WINAPI get_offsetY(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->offset_y); return S_OK; }
+        HRESULT WINAPI get_pageX(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->page_x); return S_OK; }
+        HRESULT WINAPI get_pageY(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->page_y); return S_OK; }
+        HRESULT WINAPI get_layerX(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->layer_x); return S_OK; }
+        HRESULT WINAPI get_layerY(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->layer_y); return S_OK; }
+        HRESULT WINAPI get_which(USHORT *p) override { if (!p || !tt_mem_writable(p, sizeof(USHORT))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->which); return S_OK; }
     } mouse_{ this };
 
     struct KeyEvSub final : public IDOMKeyboardEvent_ev {
@@ -914,12 +918,12 @@ class DomEventObj final : public IDOMEvent_ev {
         HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **n, UINT c, LCID l, DISPID *ids) override { return o_->GetIDsOfNames(r, n, c, l, ids); }
         HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *ae) override { return o_->Invoke(id, r, l, f, dp, res, ei, ae); }
         HRESULT WINAPI get_key(BSTR *p) override { pthread_mutex_lock(&o_->d_->mu_); std::u16string s = o_->d_->key; pthread_mutex_unlock(&o_->d_->mu_); return mshtml_alloc_bstr(s, p); }
-        HRESULT WINAPI get_location(ULONG *p) override { if (!p || !tt_mem_writable(p, sizeof(ULONG))) return E_POINTER; pthread_mutex_lock(&o_->d_->mu_); *p = o_->d_->location; pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
+        HRESULT WINAPI get_location(ULONG *p) override { if (!p || !tt_mem_writable(p, sizeof(ULONG))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->location); return S_OK; }
         HRESULT WINAPI get_ctrlKey(VARIANT_BOOL *p) override { return o_->mouse_.get_ctrlKey(p); }
         HRESULT WINAPI get_shiftKey(VARIANT_BOOL *p) override { return o_->mouse_.get_shiftKey(p); }
         HRESULT WINAPI get_altKey(VARIANT_BOOL *p) override { return o_->mouse_.get_altKey(p); }
         HRESULT WINAPI get_metaKey(VARIANT_BOOL *p) override { return o_->mouse_.get_metaKey(p); }
-        HRESULT WINAPI get_repeat(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; pthread_mutex_lock(&o_->d_->mu_); *p = o_->d_->repeat ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
+        HRESULT WINAPI get_repeat(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->repeat) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
         HRESULT WINAPI getModifierState(BSTR k, VARIANT_BOOL *p) override { return o_->mouse_.getModifierState(k, p); }
         HRESULT WINAPI initKeyboardEvent(BSTR evType, VARIANT_BOOL canBubble, VARIANT_BOOL cancelable,
                                          void *viewArg, BSTR keyArg, ULONG locArg, BSTR mods,
@@ -942,9 +946,9 @@ class DomEventObj final : public IDOMEvent_ev {
             pthread_mutex_unlock(&o_->d_->mu_);
             return S_OK;
         }
-        HRESULT WINAPI get_keyCode(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&o_->d_->mu_); *p = o_->d_->key_code; pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
-        HRESULT WINAPI get_charCode(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&o_->d_->mu_); *p = o_->d_->char_code; pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
-        HRESULT WINAPI get_which(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&o_->d_->mu_); *p = (LONG)o_->d_->which; pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
+        HRESULT WINAPI get_keyCode(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->key_code); return S_OK; }
+        HRESULT WINAPI get_charCode(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->char_code); return S_OK; }
+        HRESULT WINAPI get_which(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = (LONG)tt::locked_copy(o_->d_->mu_, o_->d_->which); return S_OK; }
         HRESULT WINAPI get_ie9_char(VARIANT *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(p); p->vt = VT_NULL; return S_OK; }
         HRESULT WINAPI get_locale(BSTR *p) override { pthread_mutex_lock(&o_->d_->mu_); std::u16string s = o_->d_->locale; pthread_mutex_unlock(&o_->d_->mu_); return mshtml_alloc_bstr(s, p); }
     } key_{ this };
@@ -1168,13 +1172,13 @@ public:
         return kDispEMember_ev;
     }
 
-    HRESULT WINAPI get_bubbles(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; pthread_mutex_lock(&d_->mu_); *p = d_->bubbles ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&d_->mu_); return S_OK; }
-    HRESULT WINAPI get_cancelable(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; pthread_mutex_lock(&d_->mu_); *p = d_->cancelable ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&d_->mu_); return S_OK; }
+    HRESULT WINAPI get_bubbles(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->bubbles) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
+    HRESULT WINAPI get_cancelable(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->cancelable) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
     HRESULT WINAPI get_currentTarget(void **p) override { tt::ComBox<tt::IUnknown> s; pthread_mutex_lock(&d_->mu_); s = d_->current_target; pthread_mutex_unlock(&d_->mu_); return qi_com_box(s, IID_IEventTarget_ev, p); }
-    HRESULT WINAPI get_defaultPrevented(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; pthread_mutex_lock(&d_->mu_); *p = d_->default_prevented ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&d_->mu_); return S_OK; }
-    HRESULT WINAPI get_eventPhase(USHORT *p) override { if (!p || !tt_mem_writable(p, sizeof(USHORT))) return E_POINTER; pthread_mutex_lock(&d_->mu_); *p = d_->event_phase; pthread_mutex_unlock(&d_->mu_); return S_OK; }
+    HRESULT WINAPI get_defaultPrevented(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->default_prevented) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
+    HRESULT WINAPI get_eventPhase(USHORT *p) override { if (!p || !tt_mem_writable(p, sizeof(USHORT))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->event_phase); return S_OK; }
     HRESULT WINAPI get_target(void **p) override { tt::ComBox<tt::IUnknown> s; pthread_mutex_lock(&d_->mu_); s = d_->target; pthread_mutex_unlock(&d_->mu_); return qi_com_box(s, IID_IEventTarget_ev, p); }
-    HRESULT WINAPI get_timeStamp(ULONGLONG *p) override { if (!p || !tt_mem_writable(p, sizeof(ULONGLONG))) return E_POINTER; pthread_mutex_lock(&d_->mu_); *p = d_->time_stamp; pthread_mutex_unlock(&d_->mu_); return S_OK; }
+    HRESULT WINAPI get_timeStamp(ULONGLONG *p) override { if (!p || !tt_mem_writable(p, sizeof(ULONGLONG))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->time_stamp); return S_OK; }
     HRESULT WINAPI get_type(BSTR *p) override { pthread_mutex_lock(&d_->mu_); std::u16string s = d_->type; bool h = d_->has_type; pthread_mutex_unlock(&d_->mu_); return mshtml_alloc_bstr_opt(s, h, p); }
     HRESULT WINAPI initEvent(BSTR evType, VARIANT_BOOL canBubble, VARIANT_BOOL cancelable) override
     {
@@ -1217,7 +1221,7 @@ public:
         pthread_mutex_unlock(&d_->mu_);
         return S_OK;
     }
-    HRESULT WINAPI get_isTrusted(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; pthread_mutex_lock(&d_->mu_); *p = d_->is_trusted ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&d_->mu_); return S_OK; }
+    HRESULT WINAPI get_isTrusted(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->is_trusted) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
     HRESULT WINAPI put_cancelBubble(VARIANT_BOOL v) override
     {
         pthread_mutex_lock(&d_->mu_);
@@ -1230,8 +1234,9 @@ public:
     {
         if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER;
         pthread_mutex_lock(&d_->mu_);
-        *p = (d_->cancel_bubble || d_->propagation_stopped) ? VARIANT_TRUE : VARIANT_FALSE;
+        bool cb = d_->cancel_bubble || d_->propagation_stopped;
         pthread_mutex_unlock(&d_->mu_);
+        *p = cb ? VARIANT_TRUE : VARIANT_FALSE;
         return S_OK;
     }
     HRESULT WINAPI get_srcElement(void **p) override { tt::ComBox<tt::IUnknown> s; pthread_mutex_lock(&d_->mu_); s = d_->src_elem; pthread_mutex_unlock(&d_->mu_); return qi_com_box(s, IID_IHTMLElement_ev, p); }

@@ -1057,6 +1057,7 @@ tt::IUnknown *acquire_top_cancel_obj(uint64_t serial, uint64_t *out_id, bool *ou
 {
     tt::IUnknown *obj = nullptr;
     uint64_t id = 0;
+    bool canceled = false;
     if (out_id) *out_id = 0;
     if (out_entry_canceled) *out_entry_canceled = false;
     if (!serial) return nullptr;
@@ -1070,7 +1071,7 @@ tt::IUnknown *acquire_top_cancel_obj(uint64_t serial, uint64_t *out_id, bool *ou
                     st[i - 1].in_use++;
                     obj = st[i - 1].obj;
                     id = st[i - 1].id;
-                    if (out_entry_canceled) *out_entry_canceled = st[i - 1].canceled;
+                    canceled = st[i - 1].canceled;
                     break;
                 }
             }
@@ -1078,6 +1079,7 @@ tt::IUnknown *acquire_top_cancel_obj(uint64_t serial, uint64_t *out_id, bool *ou
     }
     if (!obj) return nullptr;
     if (out_id) *out_id = id;
+    if (out_entry_canceled) *out_entry_canceled = canceled;
     { tt::AppCall app; obj->AddRef(); }
     unpin_cancel_entry(serial, id);
     return obj;
@@ -1135,13 +1137,16 @@ bool guid_is_zero(const GUID &g)
 
 void ensure_process_id(GUID *out)
 {
+    GUID res{};
+    bool have = false;
     {
         tt::ScopedLock l(g_state_lock);
         if (g_process_id_init) {
-            *out = g_process_id;
-            return;
+            res = g_process_id;
+            have = true;
         }
     }
+    if (have) { *out = res; return; }
     GUID gen{};
     auto fn = cb_api<HRESULT (WINAPI *)(GUID *)>("ole32", "CoCreateGuid");
     if (fn) fn(&gen);
@@ -1152,12 +1157,15 @@ void ensure_process_id(GUID *out)
         gen.d4[0] = 0x80u;
         gen.d4[7] = 0x01u;
     }
-    tt::ScopedLock l(g_state_lock);
-    if (!g_process_id_init) {
-        g_process_id = gen;
-        g_process_id_init = true;
+    {
+        tt::ScopedLock l(g_state_lock);
+        if (!g_process_id_init) {
+            g_process_id = gen;
+            g_process_id_init = true;
+        }
+        res = g_process_id;
     }
-    *out = g_process_id;
+    *out = res;
 }
 
 bool same_com_identity(tt::IUnknown *a, tt::IUnknown *b)
@@ -2487,10 +2495,18 @@ static WINAPI HRESULT tt_CLSIDFromOle1Class(const WCHAR *lpsz, GUID *lpclsid, BO
 
     std::u16string key = ascii_lower_u16(lpsz, len);
     {
-        tt::ScopedLock l(g_state_lock);
-        auto it = g_ole1_clsids.find(key);
-        if (it != g_ole1_clsids.end()) {
-            *lpclsid = it->second;
+        GUID found_clsid{};
+        bool found = false;
+        {
+            tt::ScopedLock l(g_state_lock);
+            auto it = g_ole1_clsids.find(key);
+            if (it != g_ole1_clsids.end()) {
+                found_clsid = it->second;
+                found = true;
+            }
+        }
+        if (found) {
+            *lpclsid = found_clsid;
             return S_OK;
         }
     }
