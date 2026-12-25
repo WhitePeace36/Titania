@@ -19,8 +19,10 @@
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
+#include "util/str_conv.h"
 #include "util/time64.h"
 #include "util/win_id.h"
+#include "util/wipe.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -2055,22 +2057,20 @@ struct TaskFolder final : Disp<TaskFolder, ITaskFolder_> {
         (void)flags;
         return delete_task(path(), name ? u8(name) : "");
     }
-    HRESULT register_tree(BSTR name, Node *task, LONG flags, const VARIANT &user, LONG logon, const VARIANT &sddl, IRegisteredTask_ **out);
+    HRESULT register_tree(BSTR name, Node *task, LONG flags, const VARIANT &user, const VARIANT &password, LONG logon, const VARIANT &sddl, IRegisteredTask_ **out);
     HRESULT WINAPI RegisterTask(BSTR name, BSTR xml, LONG flags, VARIANT user, VARIANT password, int logon, VARIANT sddl, IRegisteredTask_ **out) override
     {
-        (void)password;
         if (out) *out = nullptr;
         if (!xml) return TS_HR_WIN32(1780);   /* RPC_X_NULL_REF_POINTER */
         Node *t;
         if (HRESULT hr = parse_task(u8(xml), &t)) return hr;
-        HRESULT hr = register_tree(name, t, flags, user, logon, sddl, out);
+        HRESULT hr = register_tree(name, t, flags, user, password, logon, sddl, out);
         node_unref(t);
         return hr;
     }
     HRESULT WINAPI RegisterTaskDefinition(BSTR name, ITaskDefinition_ *def, LONG flags, VARIANT user, VARIANT password, int logon, VARIANT sddl,
                                           IRegisteredTask_ **out) override
     {
-        (void)password;
         if (out) *out = nullptr;
         if (!def) return E_INVALIDARG;
         PartGuard sp = acquire_part(def);
@@ -2081,7 +2081,7 @@ struct TaskFolder final : Disp<TaskFolder, ITaskFolder_> {
             t = node_clone(sp->root);
         }
         HRESULT hr = check_task(t);
-        if (!hr) hr = register_tree(name, t, flags, user, logon, sddl, out);
+        if (!hr) hr = register_tree(name, t, flags, user, password, logon, sddl, out);
         node_unref(t);
         return hr;
     }
@@ -2186,14 +2186,46 @@ HRESULT WINAPI TaskFolder::GetFolders(LONG flags, ITaskFolderCollection_ **out)
  * NetworkService) or as another user, and to any change of a task an administrator registered; a restricted or
  * low-integrity caller cannot write the task store at all. */
 extern int tt_caller_rights(void);       /* security.cpp */
-bool ts::service_account(const std::string &user)
+std::string ts::canonical_service_account(const std::string &user, const WCHAR **logon_name)
 {
-    static const char *const names[] = { "S-1-5-18", "S-1-5-19", "S-1-5-20", "SYSTEM", "LOCAL SERVICE", "LOCALSERVICE", "NETWORK SERVICE",
-                                         "NETWORKSERVICE", "LOCAL SYSTEM", "LOCALSYSTEM" };
     size_t bs = user.rfind('\\');
+    if (bs != std::string::npos) {
+        std::string dom = user.substr(0, bs);
+        if (!dom.empty() && strcasecmp(dom.c_str(), "NT AUTHORITY") != 0) return "";
+    }
     std::string n = bs == std::string::npos ? user : user.substr(bs + 1);
-    for (const char *x : names) if (!strcasecmp(n.c_str(), x)) return true;
-    return false;
+    if (!strcasecmp(n.c_str(), "S-1-5-18") || !strcasecmp(n.c_str(), "SYSTEM") ||
+        !strcasecmp(n.c_str(), "LOCAL SYSTEM") || !strcasecmp(n.c_str(), "LOCALSYSTEM")) {
+        if (logon_name) *logon_name = (const WCHAR *)u"System";
+        return "S-1-5-18";
+    }
+    if (!strcasecmp(n.c_str(), "S-1-5-19") || !strcasecmp(n.c_str(), "LOCAL SERVICE") || !strcasecmp(n.c_str(), "LOCALSERVICE")) {
+        if (logon_name) *logon_name = (const WCHAR *)u"LocalService";
+        return "S-1-5-19";
+    }
+    if (!strcasecmp(n.c_str(), "S-1-5-20") || !strcasecmp(n.c_str(), "NETWORK SERVICE") || !strcasecmp(n.c_str(), "NETWORKSERVICE")) {
+        if (logon_name) *logon_name = (const WCHAR *)u"NetworkService";
+        return "S-1-5-20";
+    }
+    return "";
+}
+bool ts::service_account(const std::string &user) { return !canonical_service_account(user).empty(); }
+HRESULT ts::check_logon_creds(const std::string &user, bool has_pw, const std::string &pw)
+{
+    if (!has_pw || pw.empty() || user.empty()) return TS_HR_WIN32(1326 /* ERROR_LOGON_FAILURE */);
+    std::string u = !strcasecmp(user.c_str(), tt_fp::user_sid_string().c_str()) ? std::string(tt_user_name()) : user;
+    size_t bs = u.find('\\');
+    std::string dom = bs == std::string::npos ? "" : u.substr(0, bs);
+    std::string uname = bs == std::string::npos ? u : u.substr(bs + 1);
+    std::u16string wp = tt_utf8_to_u16(pw);
+    tt_wipe_on_exit<std::u16string> wipe_wp{ wp };
+    tt::U16 wu(uname.c_str()), wd(dom.c_str());
+    auto lu = fn<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, DWORD, HANDLE *)>("advapi32", "LogonUserW");
+    HANDLE tok = nullptr;
+    if (!lu || !lu(wu.c_str(), dom.empty() ? nullptr : wd.c_str(), (const WCHAR *)wp.c_str(), 4 /* LOGON32_LOGON_BATCH */, 0, &tok))
+        return TS_HR_WIN32(1326 /* ERROR_LOGON_FAILURE */);
+    fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(tok);
+    return S_OK;
 }
 static bool other_user(const std::string &user)
 {
@@ -2213,7 +2245,7 @@ HRESULT ts::may_change(const std::string &task_path)
 
 /* RegisterTask(Definition) and schtasks /create: base is the folder the name is relative to */
 HRESULT ts::register_task(const std::string &base, const std::string &name, Node *task, LONG flags, const std::string &usr, int logon, const std::string &sd,
-                          std::string *path_out)
+                          std::string *path_out, bool check_creds, bool has_pw, const std::string &pw)
 {
     enum { VALIDATE_ONLY = 1, CREATE = 2, UPDATE = 4, DISABLE = 8, IGNORE_REGISTRATION_TRIGGERS = 0x20 };
     if (flags & ~0x3F) return E_INVALIDARG;
@@ -2234,6 +2266,10 @@ HRESULT ts::register_task(const std::string &base, const std::string &name, Node
         bool elevating = (pr && text(pr, "RunLevel") == "HighestAvailable") || service_account(u) || other_user(u) || lt == "ServiceAccount" ||
                          lt == "Password";
         if (!rights || (rights < 2 && elevating)) return E_ACCESSDENIED_;
+        /* Win11 26100 Q157: Password / InteractiveTokenOrPassword without valid credentials -> 0x8007052E */
+        if (check_creds && (lt == "Password" || lt == "InteractiveTokenOrPassword")) {
+            if (HRESULT hr = check_logon_creds(u, has_pw, pw)) return hr;
+        }
     }
     if (flags & VALIDATE_ONLY) return S_OK;
     bool dir; std::string h = host_path(p, &dir);
@@ -2265,9 +2301,13 @@ HRESULT ts::register_task(const std::string &base, const std::string &name, Node
     if (!attr(task, "version")) set_attr(task, "version", "1.2");
     set_text(task, "RegistrationInfo/URI", tp);
     Node *pr = find(task, "Principals/Principal");
-    if (!pr) { pr = find(task, "Principals/Principal", true); set_attr(pr, "id", "Author"); set_attr(find(task, "Actions"), "Context", "Author"); }
+    if (!pr) { pr = find(task, "Principals/Principal", true); set_attr(pr, "id", "Author"); if (Node *ac = find(task, "Actions")) set_attr(ac, "Context", "Author"); }
     if (!usr.empty()) set_text(pr, "UserId", usr);
     if (logon) set_text(pr, "LogonType", LOGON_NAMES[logon]);
+    else if (text(pr, "LogonType").empty() && text(pr, "GroupId").empty() && !service_account(text(pr, "UserId"))) {
+        set_text(pr, "LogonType", "InteractiveToken");
+        if (text(pr, "UserId").empty()) set_text(pr, "UserId", tt_user_name());
+    }
     if (flags & DISABLE) set_text(task, "Settings/Enabled", "false");
     if (!save_task(h, task)) { walk.rollback(); return TS_HR_WIN32(5); }
     {
@@ -2303,11 +2343,20 @@ HRESULT ts::register_task(const std::string &base, const std::string &name, Node
 }
 
 namespace {
-HRESULT TaskFolder::register_tree(BSTR name, Node *task, LONG flags, const VARIANT &user, LONG logon, const VARIANT &sddl, IRegisteredTask_ **out)
+HRESULT TaskFolder::register_tree(BSTR name, Node *task, LONG flags, const VARIANT &user, const VARIANT &password, LONG logon, const VARIANT &sddl, IRegisteredTask_ **out)
 {
-    std::string usr, sd, tp;
+    std::string usr, sd, tp, pw;
+    tt_wipe_on_exit<std::string> wipe_pw{ pw };
     if (!var_str(user, &usr) || !var_str(sddl, &sd)) return E_INVALIDARG;
-    HRESULT hr = register_task(path(), name ? u8(name) : "", task, flags, usr, (int)logon, sd, &tp);
+    bool has_pw = false;
+    if (password.vt == VT_BSTR) {
+        if (password.bstrVal) { has_pw = true; pw = tt_u16_to_utf8((const char16_t *)password.bstrVal); }
+    } else if (password.vt == (VT_BSTR | VT_BYREF) && password.pbstrVal) {
+        if (*password.pbstrVal) { has_pw = true; pw = tt_u16_to_utf8((const char16_t *)*password.pbstrVal); }
+    } else if (!(password.vt == VT_EMPTY || password.vt == VT_NULL || (password.vt == VT_ERROR && password.scode == (SCODE)0x80020004))) {
+        return E_INVALIDARG;
+    }
+    HRESULT hr = register_task(path(), name ? u8(name) : "", task, flags, usr, (int)logon, sd, &tp, true, has_pw, pw);
     if (hr || !out || (flags & 1)) return hr;
     std::vector<std::string> p;
     split_path("\\", tp, &p);

@@ -18,13 +18,16 @@
  * only while the prefix has a session, never through host cron or systemd.
  */
 #include "taskschd.h"
+#include "fingerprint.h"
 #include "ndr.h"
 #include "proclist.h"
 #include "util/fd_io.h"
 #include "util/poll_eintr.h"
 #include "util/random.h"
+#include "util/sid.h"
 #include "util/time64.h"
 #include "util/win_id.h"
+#include "util/wipe.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -297,6 +300,44 @@ std::string substitute(const std::string &s, const std::vector<std::string> &arg
     return out;
 }
 void close_handle(HANDLE h) { if (h) fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h); }
+bool is_local_domain(const std::string &dom)
+{
+    return dom.empty() || dom == "." || !strcasecmp(dom.c_str(), "localhost") ||
+           !strcasecmp(dom.c_str(), tt_fp::computer_name().c_str()) ||
+           !strcasecmp(dom.c_str(), tt_fp::host_computer_name().c_str());
+}
+bool is_current_user(const std::string &u)
+{
+    if (u.empty()) return false;
+    if (!strcasecmp(u.c_str(), tt_fp::user_sid_string().c_str())) return true;
+    size_t bs = u.rfind('\\');
+    if (bs != std::string::npos)
+        return !strcasecmp(u.substr(bs + 1).c_str(), tt_user_name()) && is_local_domain(u.substr(0, bs));
+    size_t at = u.find('@');
+    if (at != std::string::npos)
+        return !strcasecmp(u.substr(0, at).c_str(), tt_user_name()) && is_local_domain(u.substr(at + 1));
+    return !strcasecmp(u.c_str(), tt_user_name());
+}
+bool resolve_group_sid(const std::string &ru, std::string *sid_out)
+{
+    if (ru.empty() || service_account(ru)) return false;
+    uint8_t sid[68]; DWORD slen = sizeof sid; WCHAR dom[256]; DWORD dlen = 256; int use = 0;
+    if ((ru[0] == 'S' || ru[0] == 's') && ru[1] == '-') {
+        if (!tt_sid_parse_a(ru.c_str(), sid)) return false;
+        WCHAR nm[256]; DWORD nlen = 256;
+        auto lk = fn<BOOL (WINAPI *)(const WCHAR *, const void *, WCHAR *, DWORD *, WCHAR *, DWORD *, int *)>("advapi32", "LookupAccountSidW");
+        if (!lk || !lk(nullptr, sid, nm, &nlen, dom, &dlen, &use)) return false;
+    } else {
+        tt::U16 wru(ru.c_str());
+        auto lk = fn<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, void *, DWORD *, WCHAR *, DWORD *, int *)>("advapi32", "LookupAccountNameW");
+        if (!lk || !lk(nullptr, wru.c_str(), sid, &slen, dom, &dlen, &use)) return false;
+    }
+    if (use != 2 && use != 4 && use != 5) return false;
+    char buf[128];
+    if (tt_sid_format_a(sid, buf, sizeof buf) <= 0) return false;
+    *sid_out = buf;
+    return true;
+}
 /* a job for a task's program (Win11 26100, question 133): its children are in it too in the user's session, not those of a task in
  * session 0. It ends nobody, /end neither. In the user's session no child may break away (question 150a: limit flags 0, error 5). Our
  * handle keeps the job for the children (their CreateProcess asks us), so it stays open while one of its processes runs */
@@ -350,19 +391,44 @@ bool start_action(Inst *in)
          * administrator registered, and then for HighestAvailable and for a service account (SYSTEM: an updater that
          * writes Program Files); everything else, also a file dropped into the store by hand, gets the filtered token */
         Node *pr = find(in->task, "Principals/Principal");
-        bool svc = pr && (service_account(text(pr, "UserId")) || text(pr, "LogonType") == "ServiceAccount");
+        std::string uid = pr ? text(pr, "UserId") : "", lt = pr ? text(pr, "LogonType") : "";
+        const WCHAR *svc_wname = nullptr;
+        bool svc_uid = !canonical_service_account(uid, &svc_wname).empty();
+        bool svc = pr && (svc_uid || lt == "ServiceAccount");
+        if (svc && !svc_wname) svc_wname = (const WCHAR *)u"System";
         bool elevate = in->admin && (svc || (pr && text(pr, "RunLevel") == "HighestAvailable"));
         tt_spawn_elevate = elevate; tt_spawn_deelevate = !elevate;
         /* InteractiveToken, a group, and no LogonType or principal: the user's session, S4U and SYSTEM: 0 (Win11 26100, questions
-         * 133, 150a); InteractiveTokenOrPassword is Password now (TASK_LOGON_TYPE page), not interactive. Bug: all in session 0, without the user's named objects, window
-         * station and session: "start the game elevated" gave a game that did not see its launcher's mutex and lost its services
-         * when the launcher ended */
-        std::string lt = pr ? text(pr, "LogonType") : "";
-        tt_spawn_session1 = !svc && lt != "S4U" && lt != "Password" && lt != "InteractiveTokenOrPassword";
-        HANDLE job = task_job(tt_spawn_session1);
+         * 133, 150a); InteractiveTokenOrPassword runs interactively when the named user is logged on, else session 0. */
+        bool itop_user = lt == "InteractiveTokenOrPassword" && !uid.empty() && is_current_user(uid);
+        bool sess1 = !svc && lt != "S4U" && lt != "Password" && (lt != "InteractiveTokenOrPassword" || itop_user);
+        tt_spawn_session1 = sess1;
+        HANDLE svc_tok = nullptr;
+        if (in->admin && svc && svc_wname) {
+            auto lu = fn<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, DWORD, HANDLE *)>("advapi32", "LogonUserW");
+            if (!lu || !lu(svc_wname, (const WCHAR *)u"NT AUTHORITY", nullptr, 5 /* LOGON32_LOGON_SERVICE */, 0, &svc_tok) || !svc_tok) {
+                DWORD e = tt_get_last_error();
+                if (!e) e = 1326;
+                tt_spawn_elevate = tt_spawn_deelevate = false;
+                tt_spawn_session1 = false;
+                tt_log("task %s: service account logon failed (error %u)\n", in->path.c_str(), e);
+                in->result = TS_HR_WIN32(e);
+                return false;
+            }
+        }
+        /* Settings/Priority (TaskSettings.Priority page), 7 without one: BELOW_NORMAL_PRIORITY_CLASS (question 150a).
+         * Pass directly in dwCreationFlags so SYSTEM/LocalService/NetworkService (il=0x4000) get it atomically too. */
+        static const DWORD classes[11] = { 0x100, 0x80, 0x8000, 0x8000, 0x20, 0x20, 0x20, 0x4000, 0x4000, 0x40, 0x40 };
+        unsigned prio = (unsigned)atoi(text(in->task, "Settings/Priority", "7").c_str());
+        DWORD cflags = 0x404u /* CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED */ | classes[prio > 10 ? 7 : prio];
         typedef BOOL (WINAPI *cp_t)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *);
-        BOOL ok = fn<cp_t>("kernel32", "CreateProcessW")(nullptr, cl.data(), nullptr, nullptr, FALSE, 0x404 /* CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED */, nullptr,
-                                                         dir.empty() ? nullptr : wd.c_str(), &si, &pi);
+        typedef BOOL (WINAPI *cpau_t)(HANDLE, const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *);
+        BOOL ok = svc_tok
+            ? fn<cpau_t>("advapi32", "CreateProcessAsUserW")(svc_tok, nullptr, cl.data(), nullptr, nullptr, FALSE, cflags, nullptr,
+                                                             dir.empty() ? nullptr : wd.c_str(), &si, &pi)
+            : fn<cp_t>("kernel32", "CreateProcessW")(nullptr, cl.data(), nullptr, nullptr, FALSE, cflags, nullptr,
+                                                     dir.empty() ? nullptr : wd.c_str(), &si, &pi);
+        close_handle(svc_tok);
         tt_spawn_elevate = tt_spawn_deelevate = false;
         tt_spawn_session1 = false;
         if (!ok) {
@@ -371,12 +437,9 @@ bool start_action(Inst *in)
             in->result = TS_HR_WIN32(e);
             return false;   /* Windows stops at the first action that cannot start */
         }
+        HANDLE job = task_job(sess1);
         if (!job || !fn<BOOL (WINAPI *)(HANDLE, HANDLE)>("kernel32", "AssignProcessToJobObject")(job, pi.process))
             tt_log("task %s: its program runs in no job (error %u)\n", in->path.c_str(), tt_get_last_error());
-        /* Settings/Priority (TaskSettings.Priority page), 7 without one: BELOW_NORMAL_PRIORITY_CLASS (question 150a) */
-        static const DWORD classes[11] = { 0x100, 0x80, 0x8000, 0x8000, 0x20, 0x20, 0x20, 0x4000, 0x4000, 0x40, 0x40 };
-        unsigned prio = (unsigned)atoi(text(in->task, "Settings/Priority", "7").c_str());
-        fn<BOOL (WINAPI *)(HANDLE, DWORD)>("kernel32", "SetPriorityClass")(pi.process, classes[prio > 10 ? 7 : prio]);
         in->proc = pi.process; in->pid = tt_linux_id(pi.pid);
         if (in->pidfd >= 0) close(in->pidfd);
         in->pidfd = in->pid ? (int)syscall(SYS_pidfd_open, (pid_t)in->pid, 0) : -1;
@@ -416,6 +479,13 @@ HRESULT start_task(const std::string &path, const std::vector<std::string> &args
     /* H1: the scheduler checks a Run itself (the client's checks are only the early answer) */
     if (how == ON_DEMAND && !setting(t, "AllowStartOnDemand", true)) { node_unref(t); return SCHED_E_START_ON_DEMAND; }
     if (!enabled && (how == BY_TRIGGER || (how == ON_DEMAND && !(flags & 2 /* TASK_RUN_IGNORE_CONSTRAINTS */)))) { node_unref(t); return SCHED_E_TASK_DISABLED; }
+    if (Node *pr = find(t, "Principals/Principal")) {
+        std::string lt = text(pr, "LogonType"), uid = text(pr, "UserId");
+        if (lt == "InteractiveTokenOrPassword" && !uid.empty() && !is_current_user(uid)) {
+            node_unref(t);
+            return (HRESULT)0x80041320u;   /* SCHED_E_USER_NOT_LOGGED_ON (Win11 26100 Q150b) */
+        }
+    }
     std::string policy = text(t, "Settings/MultipleInstancesPolicy", "IgnoreNew");
     std::vector<Inst *> mine;
     for (Inst *i : running) if (!strcasecmp(i->path.c_str(), path.c_str()) && !i->stopping) mine.push_back(i);
@@ -1044,43 +1114,64 @@ WINAPI void rpc_SchRpcHighestVersion(RPC_MESSAGE_ *msg)
     rpc_send_reply(msg, w);
 }
 
-WINAPI void rpc_SchRpcRegisterTask(RPC_MESSAGE_ *msg)
+struct RegReq {
+    bool has_path = false, has_sddl = false, has_pw = false;
+    uint32_t flags = 0, logon_type = 0;
+    std::string path, xml, sddl, usr, cred_pw;
+};
+bool parse_register_req(NdrReader &r, RegReq *q)
 {
-    NdrReader r(msg->Buffer, msg->BufferLength);
-    bool has_path = false, has_sddl = false;
-    std::string path, xml, sddl, usr;
-    if (!r.unique_wstring(&has_path, &path) || !r.wstring(&xml)) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
-    uint32_t flags = r.u32();
-    if (!r.unique_wstring(&has_sddl, &sddl)) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
-    uint32_t logon_type = r.u32(), n_creds = r.u32(), creds_ref = r.u32();
-    if (!r.ok) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+    if (!r.unique_wstring(&q->has_path, &q->path) || !r.wstring(&q->xml)) return false;
+    q->flags = r.u32();
+    if (!r.unique_wstring(&q->has_sddl, &q->sddl)) return false;
+    q->logon_type = r.u32();
+    uint32_t n_creds = r.u32(), creds_ref = r.u32();
+    if (!r.ok) return false;
     if (creds_ref) {
         uint32_t mx = r.u32();
-        if (!r.ok || mx != n_creds || mx > 256u) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+        if (!r.ok || mx != n_creds || mx > 256u) return false;
         std::vector<std::pair<uint32_t, uint32_t>> crefs(mx);
         for (uint32_t i = 0; i < mx; i++) {
             crefs[i].first = r.u32();
             crefs[i].second = r.u32();
             r.u32(); /* flags */
-            if (!r.ok) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+            if (!r.ok) return false;
         }
         for (uint32_t i = 0; i < mx; i++) {
             std::string u, pw;
-            if (crefs[i].first && !r.wstring(&u)) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
-            if (crefs[i].second && !r.wstring(&pw)) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
-            if (i == 0 && !u.empty()) usr = u;
+            tt_wipe_on_exit<std::string> wipe_pw{ pw };
+            if (crefs[i].first && !r.wstring(&u)) return false;
+            if (crefs[i].second && !r.wstring(&pw)) return false;
+            if (i == 0) {
+                if (!u.empty()) q->usr = u;
+                if (crefs[i].second) { q->has_pw = true; q->cred_pw = pw; }
+            }
         }
     }
+    return true;
+}
+
+WINAPI void rpc_SchRpcRegisterTask(RPC_MESSAGE_ *msg)
+{
+    NdrReader r(msg->Buffer, msg->BufferLength);
+    RegReq q;
+    if (!parse_register_req(r, &q)) {
+        tt_wipe(q.cred_pw);
+        rpc_raise(ndr::RPC_X_BAD_STUB_DATA);
+        return;
+    }
+    tt_wipe_on_exit<std::string> wipe_cred_pw{ q.cred_pw };
 
     std::string actual;
     Node *task = nullptr;
-    HRESULT hr = parse_task(xml, &task);
+    HRESULT hr = parse_task(q.xml, &task);
     if (hr == S_OK) {
-        hr = register_task("\\", has_path ? path : "", task, (LONG)flags, usr, (int)logon_type, has_sddl ? sddl : "", &actual);
+        hr = register_task("\\", q.has_path ? q.path : "", task, (LONG)q.flags, q.usr, (int)q.logon_type,
+                           q.has_sddl ? q.sddl : "", &actual, true, q.has_pw, q.cred_pw);
         node_unref(task);
     }
     NdrWriter w;
-    if (hr == S_OK && !(flags & 1u /* TASK_VALIDATE_ONLY */) && !actual.empty())
+    if (hr == S_OK && !(q.flags & 1u /* TASK_VALIDATE_ONLY */) && !actual.empty())
         w.unique_wstring(&actual);
     else
         w.unique_wstring(nullptr);
@@ -1865,19 +1956,22 @@ WINAPI void service_main(DWORD argc, WCHAR **argv)
 {
     status_handle = fn<void *(WINAPI *)(const WCHAR *, void *, void *)>("advapi32", "RegisterServiceCtrlHandlerExW")((const WCHAR *)u"Schedule", (void *)control, nullptr);
     sched_rpc_start();
-    /* the engine socket answers (engine_running), status turns RUNNING, and start_lock drops only now: a
-     * tt_sched_ensure_rpc or concurrent demand-start caller always finds the RPC endpoints registered */
+    /* Publish RUNNING before listen() so StartServiceW("Schedule") (which returns as soon as engine_running() connects)
+     * never beats SetServiceStatus(SERVICE_RUNNING) in QueryServiceStatusEx; re-write after listen() so dir_watch wakes
+     * even if it polled between the first write and listen(). */
+    int sfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    __atomic_store_n(&stop_ev_fd, sfd, __ATOMIC_RELEASE);
+    set_status(4 /* RUNNING */, 0);
     if (listen(listen_fd, 16)) {
         close(listen_fd);
         listen_fd = -1;
         { sockaddr_un a; socklen_t l; if (engine_addr(&a, &l)) unlink(a.sun_path); }
         sched_rpc_stop();
+        if (sfd >= 0) { __atomic_store_n(&stop_ev_fd, -1, __ATOMIC_RELEASE); close(sfd); }
         if (start_lock_fd >= 0) { close(start_lock_fd); start_lock_fd = -1; }
         set_status(1 /* STOPPED */, 0);
         return;
     }
-    int sfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    __atomic_store_n(&stop_ev_fd, sfd, __ATOMIC_RELEASE);
     set_status(4 /* RUNNING */, 0);
     if (start_lock_fd >= 0) { close(start_lock_fd); start_lock_fd = -1; }
     bool logon = false;
@@ -2168,7 +2262,9 @@ std::string hr_text(HRESULT hr)
     case 0x80070003: return "The system cannot find the path specified.";
     case 0x80070005: return "Access is denied.";
     case 0x800700B7: return "Cannot create a file when that file already exists.";
+    case 0x8007052E: return "The user name or password is incorrect.";
     case 0x8004131F: return "An instance of this task is already running.";
+    case 0x80041320: return "The task will not run because the user is not logged on.";
     case 0x80041326: return "The task is disabled.";
     case 0x80041328: return "The task cannot be started on demand.";
     case 0x8004131A: return "The task XML is malformed.";
@@ -2336,8 +2432,15 @@ bool confirm(const std::string &q)
 
 int sch_create(std::map<std::string, std::string> &o)
 {
+    struct WipeRp { std::map<std::string, std::string> &m; ~WipeRp() { if (auto it = m.find("/rp"); it != m.end()) tt_wipe(it->second); } } wipe_rp{ o };
     std::string tn = task_name(o["/tn"]);
     if (tn.empty()) return fail("Invalid syntax. Mandatory option '/tn' is missing.");
+    std::string ru = o.count("/ru") ? o["/ru"] : "";
+    std::string svc_sid = canonical_service_account(ru);
+    std::string grp_sid;
+    bool is_svc = !svc_sid.empty() || service_account(ru);
+    bool is_grp = !is_svc && resolve_group_sid(ru, &grp_sid);
+    std::string user = is_grp ? "" : !svc_sid.empty() ? svc_sid : ru;
     Node *t = nullptr;
     if (o.count("/xml")) {
         char *u = tt_win_to_unix(o["/xml"].c_str());
@@ -2351,6 +2454,13 @@ int sch_create(std::map<std::string, std::string> &o)
         close(fd);
         if (n < 0) return fail_hr(SCHED_E_MALFORMEDXML);
         if (HRESULT hr = parse_task(utf16_file_to_utf8(b), &t)) return fail_hr(hr);
+        if (is_grp) {
+            Node *pr = find(t, "Principals/Principal", true);
+            if (!attr(pr, "id")) set_attr(pr, "id", "Author");
+            remove(pr, "UserId");
+            remove(pr, "LogonType");
+            set_text(pr, "GroupId", grp_sid);
+        }
     } else {
         if (!o.count("/tr")) { fail("Invalid syntax. Mandatory option '/tr' is missing."); return (int)0x80004005u /* E_FAIL */; }
         if (!o.count("/sc")) { fail("Invalid syntax. Mandatory option '/sc' is missing."); return (int)0x80004005u /* E_FAIL */; }
@@ -2368,26 +2478,35 @@ int sch_create(std::map<std::string, std::string> &o)
         if (!args.empty()) set_text(ex, "Arguments", args);
         Node *pr = find(t, "Principals/Principal", true);
         set_attr(pr, "id", "Author");
-        /* /NP: "the task does not run interactively"; a password without /IT: whether the user is logged on or not (a standard
-         * user may not register that here: as before) */
-        if (!service_account(o["/ru"]))   /* (none for these, and RunLevel only for HIGHEST: Win11 26100, question 150b) */
-            set_text(pr, "LogonType", o.count("/np") ? "S4U" : o.count("/rp") && !o.count("/it") && tt_caller_rights() == 2 ? "Password" : "InteractiveToken");
+        /* Win11 26100 Q150b: groups store GroupId without LogonType; service accounts store no LogonType;
+         * /rp + /it stores InteractiveTokenOrPassword; /rp alone stores Password; omitted /ru stores caller UserId */
+        if (is_grp) {
+            set_text(pr, "GroupId", grp_sid);
+        } else if (!is_svc) {
+            if (user.empty()) user = tt_user_name();
+            set_text(pr, "LogonType", o.count("/np") ? "S4U"
+                                    : o.count("/rp") && o.count("/it") ? "InteractiveTokenOrPassword"
+                                    : o.count("/rp") ? "Password"
+                                    : "InteractiveToken");
+        }
         std::string rl = upper(o["/rl"]);
         if (!rl.empty() && rl != "LIMITED" && rl != "HIGHEST") { node_unref(t); return fail("Invalid value for /RL option."); }
         if (rl == "HIGHEST") set_text(pr, "RunLevel", "HighestAvailable");
         if (o.count("/z")) set_text(t, "Settings/DeleteExpiredTaskAfter", "PT0S");
         if (HRESULT hr = check_task(t)) { node_unref(t); return fail_hr(hr); }
     }
-    std::string user = o["/ru"];
-    if (!strcasecmp(user.c_str(), "SYSTEM") || !strcasecmp(user.c_str(), "NT AUTHORITY\\SYSTEM")) user = "S-1-5-18";
+    bool check_rp = o.count("/rp") != 0 && !is_svc && !is_grp;
+    std::string rp = check_rp ? o["/rp"] : "";
+    tt_wipe_on_exit<std::string> wipe_rp_local{ rp };
+    int logon = check_rp ? (o.count("/it") ? 6 : 1) : 0;
     LONG flags = 2 | (o.count("/f") ? 4 : 0);
-    HRESULT hr = register_task("\\", tn, t, flags, user, 0, "", nullptr);
+    HRESULT hr = register_task("\\", tn, t, flags, user, logon, "", nullptr, check_rp, check_rp, rp);
     if (hr == TS_HR_WIN32(183) && !o.count("/f")) {   /* Windows asks */
         if (!confirm("WARNING: The task name \"" + tn.substr(1) + "\" already exists. Do you want to replace it (Y/N)? ")) {
             node_unref(t);
             return fail("Cannot create a file when that file already exists.", hr);
         }
-        hr = register_task("\\", tn, t, 6, user, 0, "", nullptr);
+        hr = register_task("\\", tn, t, 6, user, logon, "", nullptr, check_rp, check_rp, rp);
     }
     node_unref(t);
     if (hr) return fail_hr(hr);

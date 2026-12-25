@@ -12881,3 +12881,9 @@ tests/test_h10_w1d_storage_1440.c    ^test_h10_w1d_storage_1440\b
 src/mfsinks.cpp                      ^test_p2_tl_mfsinks_1440\b
 src/dshow_classes.cpp                ^test_p2_tl_mfsinks_1440\b
 tests/test_p2_tl_mfsinks_1440.c      ^test_p2_tl_mfsinks_1440\b
+src/taskschd.h                      ^test_p2_sv11_sch_1440\b
+src/taskschd.cpp                    ^test_p2_sv11_sch_1440\b
+src/taskschd_engine.cpp             ^test_p2_sv11_sch_1440\b
+src/spawn.cpp                       ^test_p2_sv11_sch_1440\b
+src/hbroker.cpp                     ^test_p2_sv11_sch_1440\b
+tests/test_p2_sv11_sch_1440.c       ^test_p2_sv11_sch_1440\b

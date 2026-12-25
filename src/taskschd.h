@@ -122,11 +122,14 @@ bool watched_trigger(Node *task);
 
 /* what the API and schtasks.exe share (src/taskschd.cpp) */
 HRESULT register_task(const std::string &base, const std::string &name, Node *task, LONG flags, const std::string &user, int logon,
-                      const std::string &sddl, std::string *path_out);
+                      const std::string &sddl, std::string *path_out,
+                      bool check_creds = false, bool has_pw = false, const std::string &pw = "");
 HRESULT delete_task(const std::string &base, const std::string &name);
 HRESULT run_task(const std::string &path, LONG flags, const std::vector<std::string> &args, std::string *guid);
 HRESULT stop_task(const std::string &path);
+std::string canonical_service_account(const std::string &user, const WCHAR **logon_name = nullptr);
 bool service_account(const std::string &user);          /* SYSTEM, LocalService, NetworkService (name or SID) */
+HRESULT check_logon_creds(const std::string &user, bool has_pw, const std::string &pw);
 HRESULT may_change(const std::string &task_path);       /* H2: E_ACCESSDENIED for a caller that may not change it */
 
 /* ---- the scheduler service (src/taskschd_engine.cpp) ---- */
