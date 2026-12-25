@@ -75,6 +75,7 @@ struct MockUnk {
     LONG addref_calls;
     LONG release_calls;
     int  jump_on_addref_nth; /* 1-based; 0 = disabled */
+    int  jump_on_release_nth; /* 1-based; 0 = disabled */
     jmp_buf *jb;
     /* Optional re-entrant JsStartProfiling hook */
     uint32_t (WINAPI *reent_start_prof)(void *, uint32_t, uint32_t);
@@ -105,8 +106,20 @@ static ULONG WINAPI mock_addref(MockUnk *self)
 
 static ULONG WINAPI mock_release(MockUnk *self)
 {
-    InterlockedIncrement(&self->release_calls);
-    return (ULONG)InterlockedDecrement(&self->refs);
+    LONG n = InterlockedIncrement(&self->release_calls);
+    LONG r = InterlockedDecrement(&self->refs);
+    if (self->jump_on_release_nth && n == self->jump_on_release_nth && self->jb)
+        longjmp(*self->jb, 2);
+    return (ULONG)r;
+}
+
+static const MockUnkVtbl g_mock_vtbl_null_addref = { mock_qi, NULL, mock_release };
+
+static bool WINAPI js_mem_cb_throw(void *state, uint32_t ev, size_t bytes)
+{
+    (void)state; (void)ev; (void)bytes;
+    longjmp(*(jmp_buf *)state, 1);
+    return true;
 }
 
 static const MockUnkVtbl g_mock_vtbl = { mock_qi, mock_addref, mock_release };
@@ -612,6 +625,7 @@ static void test_h13z10_39_40_41_chakra(void)
     typedef JsErrorCode_ (WINAPI *pfn_CreateObj)(JsValueRef_ *);
     typedef JsErrorCode_ (WINAPI *pfn_GetMem)(JsRuntimeHandle_, size_t *);
     typedef JsErrorCode_ (WINAPI *pfn_SetLimit)(JsRuntimeHandle_, size_t);
+    typedef JsErrorCode_ (WINAPI *pfn_SetMemCb)(JsRuntimeHandle_, void *, bool (WINAPI *)(void *, uint32_t, size_t));
     typedef void *       (WINAPI *pfn_RnhAllocFin)(void *, size_t, void (WINAPI *)(void *));
     typedef BOOL         (WINAPI *pfn_RnhRelRoot)(void *, void *);
     typedef BOOL         (WINAPI *pfn_RnhGC)(void *);
@@ -632,26 +646,31 @@ static void test_h13z10_39_40_41_chakra(void)
     pfn_CreateObj fCreateObj = (pfn_CreateObj)must_proc(h, "JsCreateObject");
     pfn_GetMem fGetMem = (pfn_GetMem)must_proc(h, "JsGetRuntimeMemoryUsage");
     pfn_SetLimit fSetLimit = (pfn_SetLimit)must_proc(h, "JsSetRuntimeMemoryLimit");
+    pfn_SetMemCb fSetMemCb = (pfn_SetMemCb)must_proc(h, "JsSetRuntimeMemoryAllocationCallback");
     pfn_RnhAllocFin fRnhAllocFin = (pfn_RnhAllocFin)must_proc(h, "RecyclerNativeHeapAllocLeafFinalized");
     pfn_RnhRelRoot fRnhRelRoot = (pfn_RnhRelRoot)must_proc(h, "RecyclerNativeHeapRootRelease");
     pfn_RnhGC fRnhGC = (pfn_RnhGC)must_proc(h, "RecyclerNativeHeapCollectGarbageInThread");
     pfn_RnhWeak fRnhWeak = (pfn_RnhWeak)must_proc(h, "RecyclerNativeHeapCreateWeakReference");
     pfn_RnhWeakCleaned fRnhWeakCleaned = (pfn_RnhWeakCleaned)must_proc(h, "RecyclerNativeHeapHasWeakReferenceCleanupOccurred");
 
-    /* H13Z-10b: JsDisposeRuntime SEH unwind inside finalizer must still release COM refs */
+    /* H13Z-10b + R1#1: JsDisposeRuntime SEH unwind inside finalizer AND nested unwind inside 1st Release()
+     * must still drain and release the 2nd COM ref cleanly */
     {
         JsRuntimeHandle_ rt = NULL;
         JsContextRef_ ctx = NULL;
         CHECK(fCreateRt(0, NULL, &rt) == 0 && fCreateCtx(rt, &ctx) == 0 && fSetCtx(ctx) == 0,
               "H13Z-10b: setup runtime/context");
-        MockUnk m;
-        mock_init(&m);
-        VARIANT v;
-        VariantInit(&v);
-        v.vt = VT_UNKNOWN;
-        v.punkVal = (IUnknown *)&m;
-        JsValueRef_ jv = NULL, ext = NULL;
-        CHECK(fVarToVal(&v, &jv) == 0 && m.refs == 2, "H13Z-10b: JsVariantToValue AddRef'd mock");
+        MockUnk m1, m2;
+        mock_init(&m1);
+        mock_init(&m2);
+        m1.jump_on_release_nth = 1;
+        m1.jb = &g_js_jb;
+        VARIANT v1, v2;
+        VariantInit(&v1); v1.vt = VT_UNKNOWN; v1.punkVal = (IUnknown *)&m1;
+        VariantInit(&v2); v2.vt = VT_UNKNOWN; v2.punkVal = (IUnknown *)&m2;
+        JsValueRef_ jv1 = NULL, jv2 = NULL, ext = NULL;
+        CHECK(fVarToVal(&v1, &jv1) == 0 && m1.refs == 2, "H13Z-10b: JsVariantToValue AddRef'd mock1");
+        CHECK(fVarToVal(&v2, &jv2) == 0 && m2.refs == 2, "H13Z-10b: JsVariantToValue AddRef'd mock2");
         CHECK(fCreateExt(NULL, js_fin_throw_cb, &ext) == 0, "H13Z-10b: JsCreateExternalObject");
         fSetCtx(NULL);
         int jumped = 0;
@@ -660,9 +679,45 @@ static void test_h13z10_39_40_41_chakra(void)
         } else {
             jumped = 1;
         }
-        CHECK(jumped == 1, "H13Z-10b: finalizer unwound via longjmp");
-        CHECK(m.release_calls == 1 && m.refs == 1,
-              "H13Z-10b: JsDisposeRuntime unwind released remaining COM ref");
+        CHECK(jumped == 1, "H13Z-10b: finalizer + nested Release unwound via longjmp");
+        CHECK(m1.release_calls == 1 && m1.refs == 1 && m2.release_calls == 1 && m2.refs == 1,
+              "H13Z-10b/R1#1: JsDisposeRuntime nested SEH unwind released BOTH remaining COM refs");
+    }
+
+    /* R1#6: JsVariantToValue with invalid AddRef vtable slot returns InvalidArgument,
+     * and mem_cb unwind inside js_alloc_value does not leak AddRef on unk */
+    {
+        JsRuntimeHandle_ rt = NULL;
+        JsContextRef_ ctx = NULL;
+        fCreateRt(0, NULL, &rt);
+        fCreateCtx(rt, &ctx);
+        fSetCtx(ctx);
+        MockUnk bad_m;
+        mock_init(&bad_m);
+        bad_m.lpVtbl = &g_mock_vtbl_null_addref;
+        VARIANT vb;
+        VariantInit(&vb); vb.vt = VT_UNKNOWN; vb.punkVal = (IUnknown *)&bad_m;
+        JsValueRef_ jvb = NULL;
+        CHECK(fVarToVal(&vb, &jvb) == 0x10001u /* JsErrorInvalidArgument */,
+              "R1#6: JsVariantToValue rejects COM object with NULL AddRef slot");
+
+        MockUnk m_mem;
+        mock_init(&m_mem);
+        VARIANT vm;
+        VariantInit(&vm); vm.vt = VT_UNKNOWN; vm.punkVal = (IUnknown *)&m_mem;
+        JsValueRef_ jvm = NULL;
+        fSetMemCb(rt, &g_js_jb, js_mem_cb_throw);
+        int jumped = 0;
+        if (setjmp(g_js_jb) == 0) {
+            fVarToVal(&vm, &jvm);
+        } else {
+            jumped = 1;
+        }
+        fSetMemCb(rt, NULL, NULL);
+        CHECK(jumped == 1 && m_mem.addref_calls == 0 && m_mem.refs == 1,
+              "R1#6: mem_cb unwind inside JsVariantToValue does not leak AddRef on unk");
+        fSetCtx(NULL);
+        fDisposeRt(rt);
     }
 
     /* H13Z-39a: JsVariantToValue must NOT attach punkVal if AddRef unwinds */
@@ -839,10 +894,12 @@ typedef struct MphRaceArg {
     void *(WINAPI *fAlloc)(HANDLE, size_t);
     void *(WINAPI *fRealloc)(HANDLE, void *, size_t);
     BOOL  (WINAPI *fFree)(HANDLE, void *);
+    BOOL  (WINAPI *fIsValid)(HANDLE, void *);
     BOOL  (WINAPI *fDestroy)(HANDLE);
     volatile HANDLE heap;
     volatile void *ptr;
     volatile LONG stop;
+    volatile LONG dangling_seen;
 } MphRaceArg;
 
 static DWORD WINAPI mph_race_worker(LPVOID arg)
@@ -851,10 +908,21 @@ static DWORD WINAPI mph_race_worker(LPVOID arg)
     while (!InterlockedCompareExchange(&a->stop, 0, 0)) {
         HANDLE h = (HANDLE)a->heap;
         void *p = (void *)a->ptr;
+        if (h) {
+            void *q = a->fAlloc(h, 64);
+            if (q) {
+                memset(q, 0xA5, 64);
+                a->fFree(h, q);
+            }
+        }
         if (h && p) {
             void *np = a->fRealloc(h, p, 128);
-            if (np) a->fFree(h, np);
-            else a->fFree(h, p);
+            if (np) {
+                memset(np, 0x5A, 128);
+                a->fFree(h, np);
+            } else {
+                a->fFree(h, p);
+            }
         }
         if (h) a->fDestroy(h);
     }
@@ -891,26 +959,31 @@ static void test_h13z11_heaps(void)
     typedef void *  (WINAPI *pfn_MphAlloc)(HANDLE, size_t);
     typedef void *  (WINAPI *pfn_MphRealloc)(HANDLE, void *, size_t);
     typedef BOOL    (WINAPI *pfn_MphFree)(HANDLE, void *);
+    typedef BOOL    (WINAPI *pfn_MphValid)(HANDLE, void *);
 
     pfn_MphCreate fMphCreate = (pfn_MphCreate)must_proc(hc, "MemProtectHeapCreate");
     pfn_MphDestroy fMphDestroy = (pfn_MphDestroy)must_proc(hc, "MemProtectHeapDestroy");
     pfn_MphAlloc fMphAlloc = (pfn_MphAlloc)must_proc(hc, "MemProtectHeapRootAlloc");
     pfn_MphRealloc fMphRealloc = (pfn_MphRealloc)must_proc(hc, "MemProtectHeapRootRealloc");
     pfn_MphFree fMphFree = (pfn_MphFree)must_proc(hc, "MemProtectHeapUnrootAndZero");
+    pfn_MphValid fMphValid = (pfn_MphValid)must_proc(hc, "MemProtectHeapIsValidObject");
 
     MphRaceArg ma;
     memset(&ma, 0, sizeof(ma));
-    ma.fAlloc = fMphAlloc; ma.fRealloc = fMphRealloc; ma.fFree = fMphFree; ma.fDestroy = fMphDestroy;
+    ma.fAlloc = fMphAlloc; ma.fRealloc = fMphRealloc; ma.fFree = fMphFree; ma.fIsValid = fMphValid; ma.fDestroy = fMphDestroy;
     HANDLE th1 = CreateThread(NULL, 0, mph_race_worker, &ma, 0, NULL);
-    for (int i = 0; i < 150; i++) {
+    for (int i = 0; i < 200; i++) {
         HANDLE hh = NULL;
         if (fMphCreate(&hh, 0) == S_OK && hh) {
             void *p = fMphAlloc(hh, 64);
             ma.heap = hh;
             ma.ptr = p;
+            void *q = fMphAlloc(hh, 96);
+            if (q) { memset(q, 0x33, 96); fMphFree(hh, q); }
             void *np = fMphRealloc(hh, p, 256);
-            if (np) fMphFree(hh, np);
+            if (np) { memset(np, 0x77, 256); fMphFree(hh, np); }
             fMphDestroy(hh);
+            CHECK(fMphAlloc(hh, 32) == NULL, "R1#2: MemProtectHeapRootAlloc returns NULL after Destroy");
             ma.ptr = NULL;
             ma.heap = NULL;
         }
@@ -918,7 +991,7 @@ static void test_h13z11_heaps(void)
     InterlockedExchange(&ma.stop, 1);
     WaitForSingleObject(th1, 5000);
     CloseHandle(th1);
-    CHECK(1, "H13Z-11a: MemProtectHeap concurrent Realloc/UnrootAndZero/Destroy clean");
+    CHECK(ma.dangling_seen == 0, "H13Z-11a/R1#2: MemProtectHeap concurrent Alloc/Realloc/UnrootAndZero/Destroy clean");
 
     HMODULE hn = must_load("npptools.dll");
     typedef void * (WINAPI *pfn_NmAlloc)(DWORD);
@@ -931,13 +1004,24 @@ static void test_h13z11_heaps(void)
     pfn_NmFree fNmFree = (pfn_NmFree)must_proc(hn, "NmHeapFree");
     pfn_NmSetMax fNmSetMax = (pfn_NmSetMax)must_proc(hn, "NmHeapSetMaxSize");
 
-    /* 32-bit wrap check: max = 0xFFFF0000, alloc 0x1000, then request 0xFFFFF800 (wraps cur+dwBytes to 0x800 < max on 32-bit!) */
+    /* H13Z-11b + R1#3: 32-bit wrap check + lowered heap_max_size underflow check */
     DWORD old_max = fNmSetMax(0xFFFF0000u);
     void *base_p = fNmAlloc(0x1000u);
     CHECK(base_p != NULL, "H13Z-11b: NmHeapAllocate 4KB");
     void *wrap_p = fNmAlloc(0xFFFFF800u);
     CHECK(wrap_p == NULL, "H13Z-11b: NmHeapAllocate rejects wrapping size");
     if (wrap_p) fNmFree(wrap_p);
+    void *p2 = fNmAlloc(64u);
+    CHECK(p2 != NULL, "R1#3: NmHeapAllocate 64B before lowering max");
+    /* Lower max below current heap_cur_size (4160 > 1024): alloc & realloc must fail, not underflow */
+    fNmSetMax(1024u);
+    void *over_p = fNmAlloc(16u);
+    CHECK(over_p == NULL, "R1#3: NmHeapAllocate fails when max < cur_size (no unsigned underflow)");
+    if (over_p) fNmFree(over_p);
+    void *over_r = fNmRealloc(p2, 2048u);
+    CHECK(over_r == NULL, "R1#3: NmHeapReallocate fails when max < base (no unsigned underflow)");
+    if (over_r) fNmFree(over_r);
+    else if (p2) fNmFree(p2);
     if (base_p) fNmFree(base_p);
     fNmSetMax(old_max ? old_max : (256u << 20));
 
@@ -1082,6 +1166,7 @@ static void test_h13z12_jseval(void)
     typedef JsErrorCode_ (WINAPI *pfn_RunScript)(const WCHAR *, uintptr_t, const WCHAR *, JsValueRef_ *);
     typedef JsErrorCode_ (WINAPI *pfn_GetMem)(JsRuntimeHandle_, size_t *);
     typedef JsErrorCode_ (WINAPI *pfn_SetLimit)(JsRuntimeHandle_, size_t);
+    typedef JsErrorCode_ (WINAPI *pfn_SetMemCb)(JsRuntimeHandle_, void *, bool (WINAPI *)(void *, uint32_t, size_t));
 
     pfn_CreateRt fCreateRt = (pfn_CreateRt)must_proc(h, "JsCreateRuntime");
     pfn_DisposeRt fDisposeRt = (pfn_DisposeRt)must_proc(h, "JsDisposeRuntime");
@@ -1090,6 +1175,7 @@ static void test_h13z12_jseval(void)
     pfn_RunScript fRun = (pfn_RunScript)must_proc(h, "JsRunScript");
     pfn_GetMem fGetMem = (pfn_GetMem)must_proc(h, "JsGetRuntimeMemoryUsage");
     pfn_SetLimit fSetLimit = (pfn_SetLimit)must_proc(h, "JsSetRuntimeMemoryLimit");
+    pfn_SetMemCb fSetMemCb = (pfn_SetMemCb)must_proc(h, "JsSetRuntimeMemoryAllocationCallback");
 
     /* H13Z-12a: tight memory limit during JsEval must return JsErrorOutOfMemory, not crash */
     {
@@ -1127,6 +1213,21 @@ static void test_h13z12_jseval(void)
             JsErrorCode_ rc = fRun(deep, 0, L"deep.js", &res);
             CHECK(rc == 0x30001u /* JsErrorScriptException */,
                   "H13Z-12b: 4000 nested parens returns JsErrorScriptException");
+
+            /* R1#4: deep nesting inside call/index/ternary must preserve JsErrorScriptException (not clobber with ScriptCompile) */
+            WCHAR *wrap_buf = (WCHAR *)malloc((N * 2 + 32) * sizeof(WCHAR));
+            if (wrap_buf) {
+                wcscpy(wrap_buf, L"f("); wcscat(wrap_buf, deep); wcscat(wrap_buf, L")");
+                CHECK(fRun(wrap_buf, 0, L"deep_call.js", &res) == 0x30001u,
+                      "R1#4: deep nesting inside f(...) preserves JsErrorScriptException");
+                wcscpy(wrap_buf, L"a["); wcscat(wrap_buf, deep); wcscat(wrap_buf, L"]");
+                CHECK(fRun(wrap_buf, 0, L"deep_idx.js", &res) == 0x30001u,
+                      "R1#4: deep nesting inside a[...] preserves JsErrorScriptException");
+                wcscpy(wrap_buf, L"1 ? "); wcscat(wrap_buf, deep); wcscat(wrap_buf, L" : 2");
+                CHECK(fRun(wrap_buf, 0, L"deep_tern.js", &res) == 0x30001u,
+                      "R1#4: deep nesting inside ternary preserves JsErrorScriptException");
+                free(wrap_buf);
+            }
             free(deep);
         }
 

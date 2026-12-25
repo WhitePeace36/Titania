@@ -1847,7 +1847,7 @@ static DWORD wds_dispatch_event(DWORD dwGroup, const std::u16string &ev_lower, W
         return a.priority < b.priority;
     });
     DWORD last_rc = 0;
-    tt::UnwindUndo undo(st, wds_dispatch_cleanup, true);
+    tt::UnwindUndo undo(st, wds_dispatch_cleanup);
     for (const auto &s : st->subs) {
         st->gd = WdsDataGuest{};
         if (wds_write_guest_data(st->data, &st->gd)) {
@@ -1987,7 +1987,7 @@ static BOOL wds_iterate_queue_common(bool offline, DWORD dwGroup, const WCHAR *p
         }
     }
     auto fn = reinterpret_cast<wds_iter_cb_t>(pfnIter);
-    tt::UnwindUndo undo(st, wds_iter_cleanup, true);
+    tt::UnwindUndo undo(st, wds_iter_cleanup);
     for (const auto &q : st->snap) {
         st->gd = WdsDataGuest{};
         if (wds_write_guest_data(q.data, &st->gd)) {
