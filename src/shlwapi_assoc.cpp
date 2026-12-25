@@ -12,6 +12,7 @@
 #include "shlwapi_int.h"
 #include "util/com_alloc.h"
 #include "util/sized_read.h"
+#include <new>
 #include <vector>
 
 extern "C" WINAPI void tt_RaiseException(DWORD code, DWORD flags, DWORD n, const ULONG_PTR *args);
@@ -521,7 +522,11 @@ struct QueryAssociations final : tt::Com<QueryAssociations, IQueryAssociations_>
 
 HRESULT create_qa(const GUID &iid, void **out)
 {
-    QueryAssociations *q = new QueryAssociations;
+    QueryAssociations *q = new (std::nothrow) QueryAssociations;
+    if (!q) {
+        if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+        return E_OUTOFMEMORY;
+    }
     HRESULT hr = q->QueryInterface(iid, out);
     q->Release();
     return hr;
@@ -587,7 +592,8 @@ static WINAPI HRESULT tt_AssocCreate(GUID clsid, const GUID *iid, void **out)
 /* one association query: create, Init (with the ASSOCF_INIT_* bits), then the call */
 template <class F> static HRESULT with_assoc(DWORD flags, const WCHAR *assoc, HANDLE key, F &&f)
 {
-    QueryAssociations *q = new QueryAssociations;
+    QueryAssociations *q = new (std::nothrow) QueryAssociations;
+    if (!q) return E_OUTOFMEMORY;
     q->from_api = true;
     HRESULT hr = q->Init(flags, assoc, key, nullptr);
     if (SUCCEEDED(hr)) hr = f(q);
@@ -598,7 +604,11 @@ template <class F> static HRESULT with_assoc(DWORD flags, const WCHAR *assoc, HA
  * (Windows); with nothing usable to set it up from, GetString answers "no association" instead of faulting */
 HRESULT tt_assoc_create_inited(DWORD flags, const WCHAR *assoc, HANDLE key, const GUID &iid, void **out)
 {
-    QueryAssociations *q = new QueryAssociations;
+    QueryAssociations *q = new (std::nothrow) QueryAssociations;
+    if (!q) {
+        if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+        return E_OUTOFMEMORY;
+    }
     if (FAILED(q->Init(flags, assoc, key, nullptr))) q->inited = true;
     HRESULT hr = q->QueryInterface(iid, out);
     q->Release();

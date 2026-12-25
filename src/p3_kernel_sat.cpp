@@ -17,6 +17,7 @@
 #include "util/com_alloc.h"
 #include "util/oleaut_decl.h"
 #include "util/guest_probe.h"
+#include "util/fd_io.h"
 #include "util/guid.h"
 #include "util/filetime.h"
 #include "util/random.h"
@@ -3519,15 +3520,20 @@ static WINAPI DWORD tt_OpenVirtualDisk(VIRTUAL_STORAGE_TYPE_ *vtype, const WCHAR
                                        DWORD flags, void *params, HANDLE *handle)
 {
     (void)flags; (void)params;
-    if (!vtype || !tt_mem_readable(vtype, sizeof(*vtype)) || !path || !tt_mem_readable(path, sizeof(WCHAR)) || !path[0] || !handle || !tt_mem_writable(handle, sizeof(*handle)))
+    std::u16string wpath;
+    if (!vtype || !tt_mem_readable(vtype, sizeof(*vtype)) || !handle || !tt_mem_writable(handle, sizeof(*handle)) ||
+        !tt_read_guest_wstr(path, wpath) || wpath.empty())
         return ERROR_INVALID_PARAMETER;
     if (access_mask & ~0x003F0000u) return ERROR_INVALID_PARAMETER;
+    VIRTUAL_STORAGE_TYPE_ vt{};
+    memcpy(&vt, vtype, sizeof(vt));
     *handle = INVALID_HANDLE_VALUE;
-    tt::U8 u(path);
+    tt::U8 u(reinterpret_cast<const WCHAR *>(wpath.c_str()));
     char *up = tt_win_to_unix(u.c_str());
     if (!up) return ERROR_FILE_NOT_FOUND;
     /* Inspect VHD ("conectix" at EOF-512) or VHDX ("vhdxfile" at offset 0) */
-    int fd = open(up, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    int fd;
+    do { fd = open(up, O_RDONLY | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
     int saved_errno = errno;
     free(up);
     if (fd < 0) return (saved_errno == ENOENT || saved_errno == ENOTDIR) ? ERROR_FILE_NOT_FOUND : ERROR_ACCESS_DENIED;
@@ -3536,23 +3542,20 @@ static WINAPI DWORD tt_OpenVirtualDisk(VIRTUAL_STORAGE_TYPE_ *vtype, const WCHAR
         close(fd);
         return ERROR_FILE_NOT_FOUND;
     }
-    FILE *f = fdopen(fd, "rb");
-    if (!f) { close(fd); return ERROR_ACCESS_DENIED; }
     BYTE hdr[8] = {}, ftr[8] = {};
     bool valid = false;
-    if (fread(hdr, 1, 8, f) == 8 && memcmp(hdr, "vhdxfile", 8) == 0) valid = true;
-    if (!valid && st.st_size >= 512) {
-        fseek(f, -512, SEEK_END);
-        if (fread(ftr, 1, 8, f) == 8 && memcmp(ftr, "conectix", 8) == 0) valid = true;
-    }
-    if (!valid && vtype->DeviceId == 1 /* ISO */ && st.st_size >= 2048) valid = true;
-    fclose(f);
+    if (tt_pread_all(fd, hdr, 8, 0) && memcmp(hdr, "vhdxfile", 8) == 0) valid = true;
+    if (!valid && st.st_size >= 512 &&
+        tt_pread_all(fd, ftr, 8, (uint64_t)(st.st_size - 512)) && memcmp(ftr, "conectix", 8) == 0)
+        valid = true;
+    if (!valid && vt.DeviceId == 1 /* ISO */ && st.st_size >= 2048) valid = true;
+    close(fd);
     if (!valid) return 1392 /* ERROR_FILE_CORRUPT */;
 
     auto *obj = new (std::nothrow) VirtDiskObj();
     if (!obj) return ERROR_NOT_ENOUGH_MEMORY;
-    obj->type = *vtype;
-    obj->win_path = (const char16_t *)path;
+    obj->type = vt;
+    obj->win_path = std::move(wpath);
     obj->attached = false;
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) { delete obj; return ERROR_NOT_ENOUGH_MEMORY; }

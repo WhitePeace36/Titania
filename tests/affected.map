@@ -13089,3 +13089,12 @@ src/mshtml_xhr.cpp                 ^test_h11_w1i_mshtml_1440\b
 src/mshtml_dom.cpp                 ^test_h11_w1i_mshtml_1440\b
 src/mshtml_events.cpp              ^test_h11_w1i_mshtml_1440\b
 tests/test_h11_w1i_mshtml_1440.c   ^test_h11_w1i_mshtml_1440\b
+# test_h11_w3b_vhd_net_1440: Hunt-11 Wave 3B (H11O-10, H11O-11, H11S-13, H11W-18)
+src/p3_kernel_sat.cpp                ^test_h11_w3b_vhd_net_1440\b
+src/p3_nobuiltin_a.cpp               ^test_h11_w3b_vhd_net_1440\b
+src/rpc_rt.cpp                       ^test_h11_w3b_vhd_net_1440\b
+src/kernelbase_p3_ext.cpp            ^test_h11_w3b_vhd_net_1440\b
+src/winrt_net.cpp                    ^test_h11_w3b_vhd_net_1440\b
+src/winrt.cpp                        ^test_h11_w3b_vhd_net_1440\b
+src/shlwapi_assoc.cpp                ^test_h11_w3b_vhd_net_1440\b
+tests/test_h11_w3b_vhd_net_1440.c    ^test_h11_w3b_vhd_net_1440\b

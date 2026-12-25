@@ -3012,9 +3012,12 @@ static WINAPI DWORD tt_EfsClientOpenFileRaw(const WCHAR *pwszFile, ULONG ulFlags
     char *upath = tt_win_to_unix(utf8.c_str());
     if (!upath) return kErrPathNotFound;
     bool is_import = (ulFlags & 0x01u /* CREATE_FOR_IMPORT */) != 0;
-    int fd = is_import
-        ? open(upath, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600)
-        : open(upath, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    int fd;
+    do {
+        fd = is_import
+            ? open(upath, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600)
+            : open(upath, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    } while (fd < 0 && errno == EINTR);
     int saved_errno = errno;
     free(upath);
     if (fd < 0) {
@@ -3022,9 +3025,17 @@ static WINAPI DWORD tt_EfsClientOpenFileRaw(const WCHAR *pwszFile, ULONG ulFlags
              : (saved_errno == ENOTDIR) ? kErrPathNotFound : kErrAccessDenied;
     }
     struct stat st{};
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (is_import && ftruncate(fd, 0) != 0)) {
+    int trunc_rc = 0;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
         close(fd);
         return kErrAccessDenied;
+    }
+    if (is_import) {
+        do { trunc_rc = ftruncate(fd, 0); } while (trunc_rc < 0 && errno == EINTR);
+        if (trunc_rc != 0) {
+            close(fd);
+            return kErrAccessDenied;
+        }
     }
     auto *ctx = new (std::nothrow) FeRawCtx();
     if (!ctx) { close(fd); return kErrNotEnoughMemory; }
@@ -4649,7 +4660,8 @@ static WINAPI INT tt_bcp_exec(HANDLE hdbc, LONG *pnRowsProcessed)
     if (!upath) return BCP_FAIL;
     LONG rows = 0;
     if (dir == BCP_DB_IN) {
-        int fd = open(upath, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        int fd;
+        do { fd = open(upath, O_RDONLY | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
         free(upath);
         if (fd < 0) return BCP_FAIL;
         struct stat st{};
@@ -4668,7 +4680,8 @@ static WINAPI INT tt_bcp_exec(HANDLE hdbc, LONG *pnRowsProcessed)
         fclose(f);
     } else {
         /* there is no server behind it, so no rows: a file that holds something is not emptied for them (bug) */
-        int fd = open(upath, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0644);
+        int fd;
+        do { fd = open(upath, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0644); } while (fd < 0 && errno == EINTR);
         free(upath);
         if (fd < 0) return BCP_FAIL;
         struct stat st{};
@@ -4727,7 +4740,8 @@ static WINAPI INT tt_bcp_readfmtW(HANDLE hdbc, const WCHAR *szFormatFile)
     std::string utf8 = tt_u16_to_utf8(path);
     char *upath = tt_win_to_unix(utf8.c_str());
     if (!upath) return BCP_FAIL;
-    int fd = open(upath, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    int fd;
+    do { fd = open(upath, O_RDONLY | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
     free(upath);
     if (fd < 0) return BCP_FAIL;
     struct stat st{};

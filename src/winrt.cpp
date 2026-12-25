@@ -393,7 +393,8 @@ BOOL originate(HRESULT hr, const WCHAR *msg, uint32_t len, tt::IUnknown *languag
         get_flags(&flags);
     if ((flags & 0x8u /* SUPPRESSSETERRORINFO */) || !(flags & 0x4u /* USESETERRORINFO */))
         return TRUE;   /* reported, but not kept */
-    RestrictedError *e = new RestrictedError();
+    RestrictedError *e = new (std::nothrow) RestrictedError();
+    if (!e) return FALSE;
     e->hr = hr;
     e->desc = system_text(hr);
     if (msg && len) e->restricted.assign((const char16_t *)msg, len > 512 ? 512 : len);

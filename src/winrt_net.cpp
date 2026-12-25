@@ -1859,9 +1859,10 @@ void start_status_listener()
     tt_iphlp_listen(on_network_status_change, nullptr);
 }
 
-void append_if_hostnames(ObjView *view, const tt_net::ifc &i, unsigned conn)
+bool append_if_hostnames(ObjView *view, const tt_net::ifc &i, unsigned conn)
 {
-    NetworkAdapterObj *ad = new NetworkAdapterObj(make_snap(i, conn));
+    NetworkAdapterObj *ad = new (std::nothrow) NetworkAdapterObj(make_snap(i, conn));
+    if (!ad) return false;
     for (const tt_net::uaddr &u : i.v4) {
         char buf[INET_ADDRSTRLEN] = {};
         const sockaddr_in *s4 = (const sockaddr_in *)&u.a;
@@ -1869,9 +1870,12 @@ void append_if_hostnames(ObjView *view, const tt_net::ifc &i, unsigned conn)
         parsed_host h;
         h.type = HOST_IPV4;
         h.raw = h.display = h.canonical = utf8_to_u16(buf);
-        IPInformationObj *ip = new IPInformationObj(ad, (BYTE)u.prefix);
-        view->items.push_back(new HostNameObj(std::move(h), ip));
+        IPInformationObj *ip = new (std::nothrow) IPInformationObj(ad, (BYTE)u.prefix);
+        if (!ip) { ad->Release(); return false; }
+        HostNameObj *ho = new (std::nothrow) HostNameObj(std::move(h), ip);
         ip->Release();
+        if (!ho) { ad->Release(); return false; }
+        view->items.push_back(ho);
     }
     for (const tt_net::uaddr &u : i.v6) {
         char buf[INET6_ADDRSTRLEN] = {};
@@ -1887,11 +1891,15 @@ void append_if_hostnames(ObjView *view, const tt_net::ifc &i, unsigned conn)
         parsed_host h;
         h.type = HOST_IPV6;
         h.raw = h.display = h.canonical = utf8_to_u16(s);
-        IPInformationObj *ip = new IPInformationObj(ad, (BYTE)u.prefix);
-        view->items.push_back(new HostNameObj(std::move(h), ip));
+        IPInformationObj *ip = new (std::nothrow) IPInformationObj(ad, (BYTE)u.prefix);
+        if (!ip) { ad->Release(); return false; }
+        HostNameObj *ho = new (std::nothrow) HostNameObj(std::move(h), ip);
         ip->Release();
+        if (!ho) { ad->Release(); return false; }
+        view->items.push_back(ho);
     }
     ad->Release();
+    return true;
 }
 
 class NetworkInformationFactory final : public tt::IActivationFactory {
@@ -1968,11 +1976,13 @@ class NetworkInformationFactory final : public tt::IActivationFactory {
                 if (i.iftype == 24 || !tt_net::up(i)) continue;
                 unsigned conn = 0;
                 for (const tt_netlist_if &n : live) if (n.index == i.index) { conn = n.connectivity; break; }
-                append_if_hostnames(view, i, conn);
+                if (!append_if_hostnames(view, i, conn)) { view->Release(); return E_OUTOFMEMORY; }
             }
             if (view->items.size() == before) {
                 /* Offline / isolated namespace with only loopback up: expose loopback addresses */
-                for (const tt_net::ifc &i : all) if (i.iftype == 24) append_if_hostnames(view, i, 0);
+                for (const tt_net::ifc &i : all) {
+                    if (i.iftype == 24 && !append_if_hostnames(view, i, 0)) { view->Release(); return E_OUTOFMEMORY; }
+                }
             }
             *value = view;
             return S_OK;
@@ -2179,13 +2189,8 @@ static WINAPI HRESULT tt_CreateHostNameFromString(const WCHAR *name, IHostName *
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
-    if (!name || !tt_mem_readable(name, sizeof(WCHAR))) return E_INVALIDARG;
     std::u16string raw;
-    for (size_t i = 0; i < 512; i++) {
-        if (!tt_mem_readable(name + i, sizeof(WCHAR))) return E_INVALIDARG;
-        if (!name[i]) break;
-        raw.push_back((char16_t)name[i]);
-    }
+    if (!tt_read_guest_wstr(name, raw, 512)) return E_INVALIDARG;
     parsed_host ph;
     if (!parse_raw_u16_hostname(raw, ph)) return E_INVALIDARG;
     *out = new (std::nothrow) HostNameObj(std::move(ph));

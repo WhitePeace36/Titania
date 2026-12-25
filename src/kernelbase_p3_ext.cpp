@@ -1672,7 +1672,8 @@ static HANDLE begin_update_resource_impl(const std::u16string &wpath, BOOL delet
     std::string path(unix_path);
     free(unix_path);
 
-    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    int fd;
+    do { fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
     if (fd < 0) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return nullptr; }
     struct stat st{};
     if (fstat(fd, &st) != 0) { DWORD e = tt_errno_to_win(errno); close(fd); tt_set_last_error(e); return nullptr; }
@@ -2053,7 +2054,8 @@ static WINAPI BOOL tt_EndUpdateResourceW(HANDLE hupd, BOOL discard)
     /* Atomic write via temp sibling file + EINTR-retrying write + rename (C2). */
     std::string tmp_path = ctx->unix_path + ".rsrc_tmp." + std::to_string((unsigned long)getpid()) + "." +
                            std::to_string((uintptr_t)ctx);
-    int fd = open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    int fd;
+    do { fd = open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644); } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
         delete ctx;
         tt_set_last_error(ERROR_ACCESS_DENIED);
@@ -2429,7 +2431,10 @@ static WINAPI BOOL tt_GetFileMUIInfo(DWORD flags, const WCHAR *path, FILEMUIINFO
 
     tt::U8 u(reinterpret_cast<const WCHAR *>(wpath.c_str()));
     char *upath = u.c_str() ? tt_win_to_unix(u.c_str()) : nullptr;
-    int fd = upath ? open(upath, O_RDONLY | O_CLOEXEC | O_NONBLOCK) : -1;
+    int fd = -1;
+    if (upath) {
+        do { fd = open(upath, O_RDONLY | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
+    }
     free(upath);
     struct stat st{};
     if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {

@@ -357,9 +357,18 @@ bool endpoint_addr(const std::string &dir, const std::string &file, sockaddr_un 
     std::string p = dir + "/" + file;
     if (p.size() >= sizeof sa->sun_path) {
         static int dfd = -1;
-        if (dfd < 0) { int f = open(dir.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC); int e = -1; if (!__atomic_compare_exchange_n(&dfd, &e, f, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) close(f); }
-        snprintf(sa->sun_path, sizeof sa->sun_path, "/proc/self/fd/%d/%s", dfd, file.c_str());
-        return dfd >= 0 && strlen(sa->sun_path) < sizeof sa->sun_path - 1;
+        int cur = __atomic_load_n(&dfd, __ATOMIC_ACQUIRE);
+        if (cur < 0) {
+            int f;
+            do { f = open(dir.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC); } while (f < 0 && errno == EINTR);
+            if (f >= 0) {
+                int e = -1;
+                if (__atomic_compare_exchange_n(&dfd, &e, f, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) cur = f;
+                else { close(f); cur = e; }
+            }
+        }
+        snprintf(sa->sun_path, sizeof sa->sun_path, "/proc/self/fd/%d/%s", cur, file.c_str());
+        return cur >= 0 && strlen(sa->sun_path) < sizeof sa->sun_path - 1;
     }
     memcpy(sa->sun_path, p.c_str(), p.size() + 1);
     return true;
@@ -370,7 +379,8 @@ bool endpoint_sd_put(const std::string &path, const std::vector<BYTE> &sd)
 {
     unlink(path.c_str());
     if (sd.empty()) return true;
-    int fd = open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    int fd;
+    do { fd = open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600); } while (fd < 0 && errno == EINTR);
     bool ok = fd >= 0 && tt_sd_tail_put(fd, 0, sd);
     if (fd >= 0) close(fd);
     return ok;
@@ -379,7 +389,8 @@ bool endpoint_sd_put(const std::string &path, const std::vector<BYTE> &sd)
  * to read and write, not FILE_CREATE_PIPE_INSTANCE, which GENERIC_WRITE holds and servers keep from clients (inferred, RPCS-5) */
 DWORD endpoint_sd_check(const std::string &path, Protseq ps)
 {
-    int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int fd;
+    do { fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return errno == ENOENT ? 0 : RPC_S_SERVER_UNAVAILABLE;
     std::vector<BYTE> sd;
     bool there = tt_sd_tail_get(fd, 0, &sd);
@@ -840,7 +851,9 @@ DWORD use_protseq(const std::string &protseq, const std::string *ep_in, const vo
     if (dir.empty()) return RPC_S_CANT_CREATE_ENDPOINT;
     std::string file = endpoint_file(ps, ep);
     /* one server at a time: two that make the same endpoint must not mix one's socket with the other's descriptor */
-    tt::ScopedFlockFd making(open((dir + "/.lock").c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600));
+    int lfd;
+    do { lfd = open((dir + "/.lock").c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600); } while (lfd < 0 && errno == EINTR);
+    tt::ScopedFlockFd making(lfd);
     if (making.lock_for(LOCK_EX, 5000)) return RPC_S_CANT_CREATE_ENDPOINT;
     tt::ScopedLock l(srv_lock);
     if (!srv_init_locked()) return RPC_S_OUT_OF_MEMORY;
@@ -908,7 +921,8 @@ bool ep_lookup_once(const GUID &itf, uint16_t vmaj, Protseq ps, std::string *ep)
         DWORD pid = (DWORD)strtoul(e->d_name + pre.size(), nullptr, 10);
         std::string path = dir + "/" + e->d_name;
         if (!pid_alive(pid)) { unlink(path.c_str()); continue; }
-        int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        int fd;
+        do { fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
         if (fd < 0) continue;
         char b[512];
         size_t n = 0;
@@ -1930,7 +1944,8 @@ static LONG ep_register(const RPC_INTERFACE_ *spec, BindingVector *v, bool repla
         if (ps == PS_NONE) return (LONG)st;
         std::string path = dir + "/" + ep_prefix(sp.InterfaceId.guid, sp.InterfaceId.ver.major, ps) + std::to_string(getpid());
         unlink(path.c_str());
-        int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        int fd;
+        do { fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600); } while (fd < 0 && errno == EINTR);
         if (fd < 0) return RPC_S_CANT_CREATE_ENDPOINT;
         size_t off = 0;
         bool ok = true;
