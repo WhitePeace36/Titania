@@ -545,9 +545,9 @@ static void test_h13g1_and_h13g7_hooks(void *bad_page)
     }
 
     /* H13G-7: probe/snapshot guest inputs & outputs outside rswap_ref across all remote swapchain
-     * entrypoints + slice_present_chain, plus zero leaked rswap_ref and zero leaked FDs */
+     * entrypoints + slice_present_chain + mixed remote/local drop_rs before local_queue_present */
     int r11 = xp((HWND)(uintptr_t)bad_page, 11);
-    CHECK(r11 == 0x3FF, "H13G-7 rswap_ref bad-pointer/FD/retire check failed: 0x%x (want 0x3FF)", r11);
+    CHECK(r11 == 0x7FF, "H13G-7 rswap_ref bad-pointer/FD/mixed-drop/retire check failed: 0x%x (want 0x7FF)", r11);
 }
 
 int main(void)

@@ -6807,6 +6807,14 @@ static __attribute__((noinline, cold)) VkResult remote_queue_present(VkQueue q, 
         if ((one < 0 && worst >= 0) || (one > 0 && worst == VK_SUCCESS)) worst = one;
     }
     sync_file.reset();
+    if (stats) {
+        uint64_t wall = clock_ns(CLOCK_MONOTONIC) - wall0, cpu = clock_ns(CLOCK_THREAD_CPUTIME_ID) - cpu0;
+        first->st_n++; first->st_wall += wall; first->st_cpu += cpu;
+        if (cpu_wait || waited) first->st_waits++;
+        if (wall > first->st_wall_max) first->st_wall_max = wall;
+        if (cpu > first->st_cpu_max) first->st_cpu_max = cpu;
+    }
+    drop_rs();   /* release all rswap_ref before slice_present_chain/local_queue_present (H13G-7) */
     if (!local_sc.empty()) {   /* the semaphores were waited for above */
         std::vector<VkResult> lr(local_sc.size());
         present_chain chain;   /* their entries of the per-swapchain structures (ids, fences, modes, timings, regions) */
@@ -6820,14 +6828,6 @@ static __attribute__((noinline, cold)) VkResult remote_queue_present(VkQueue q, 
             if (r2 < 0 || (worst == VK_SUCCESS && r2 != VK_SUCCESS)) worst = r2;
         }
     }
-    if (stats) {
-        uint64_t wall = clock_ns(CLOCK_MONOTONIC) - wall0, cpu = clock_ns(CLOCK_THREAD_CPUTIME_ID) - cpu0;
-        first->st_n++; first->st_wall += wall; first->st_cpu += cpu;
-        if (cpu_wait || waited) first->st_waits++;
-        if (wall > first->st_wall_max) first->st_wall_max = wall;
-        if (cpu > first->st_cpu_max) first->st_cpu_max = cpu;
-    }
-    drop_rs();
     if (pi_copy.pResults && nsc) tt_poke_copy(pi_copy.pResults, results_local, (size_t)nsc * sizeof(VkResult));
     return wsi_present_result(&pi_safe, worst);
 }
@@ -7980,6 +7980,41 @@ int tt_xp_test(HWND hwnd, int what)
         present_chain ch1, ch2;
         std::vector<uint32_t> pos = { 0 };
         if (!slice_present_chain(bad, pos, &ch1) && !slice_present_chain(&pid1, pos, &ch2)) res |= 0x080;
+
+        /* R1 pin: mixed remote + local present must drop rswap_ref BEFORE local_queue_present runs */
+        {
+            static rswap *chk_s;
+            static bool local_called, idle_in_local;
+            chk_s = s; local_called = false; idle_in_local = false;
+            auto stub_submit = [](VkQueue, uint32_t, const VkSubmitInfo *, VkFence) -> VkResult { return VK_SUCCESS; };
+            auto stub_wait = [](VkDevice, uint32_t, const VkFence *, VkBool32, uint64_t) -> VkResult { return VK_SUCCESS; };
+            auto stub_reset = [](VkDevice, uint32_t, const VkFence *) -> VkResult { return VK_SUCCESS; };
+            auto stub_present = [](VkQueue, const VkPresentInfoKHR *p) -> VkResult {
+                local_called = true;
+                { tt::ScopedLock l(vk_lock); idle_in_local = chk_s->users.idle(); }
+                if (p && p->pResults && p->swapchainCount) p->pResults[0] = VK_SUCCESS;
+                return VK_SUCCESS;
+            };
+            PFN_vkQueueSubmit orig_sub = __atomic_exchange_n(&tt_real_vkQueueSubmit, (PFN_vkQueueSubmit)stub_submit, __ATOMIC_ACQ_REL);
+            PFN_vkWaitForFences orig_wait = __atomic_exchange_n(&tt_real_vkWaitForFences, (PFN_vkWaitForFences)stub_wait, __ATOMIC_ACQ_REL);
+            PFN_vkResetFences orig_rst = __atomic_exchange_n(&tt_real_vkResetFences, (PFN_vkResetFences)stub_reset, __ATOMIC_ACQ_REL);
+            PFN_vkQueuePresentKHR orig_pres = __atomic_exchange_n(&tt_real_vkQueuePresentKHR, (PFN_vkQueuePresentKHR)stub_present, __ATOMIC_ACQ_REL);
+            VkSwapchainKHR mixed_scs[2] = { sc, (VkSwapchainKHR)(uintptr_t)0x5555 };
+            uint32_t mixed_idx[2] = { 0, 0 };
+            VkResult mixed_res[2] = { VK_ERROR_UNKNOWN, VK_ERROR_UNKNOWN };
+            VkPresentInfoKHR pi_mix = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, NULL, 0, NULL, 2, mixed_scs, mixed_idx, mixed_res };
+            VkResult mr = remote_queue_present(VK_NULL_HANDLE, &pi_mix);
+            __atomic_store_n(&tt_real_vkQueuePresentKHR, orig_pres, __ATOMIC_RELEASE);
+            __atomic_store_n(&tt_real_vkResetFences, orig_rst, __ATOMIC_RELEASE);
+            __atomic_store_n(&tt_real_vkWaitForFences, orig_wait, __ATOMIC_RELEASE);
+            __atomic_store_n(&tt_real_vkQueueSubmit, orig_sub, __ATOMIC_RELEASE);
+            tt_xp_msg got = {}; int rfd = -1;
+            ssize_t rn = tt_xp_recv(sv[1], &got, sizeof got, &rfd, 200);
+            if (rfd >= 0) close(rfd);
+            if (mr == VK_SUCCESS && mixed_res[0] == VK_SUCCESS && mixed_res[1] == VK_SUCCESS &&
+                local_called && idle_in_local && rn == (ssize_t)sizeof got && got.op == XP_PRESENT)
+                res |= 0x400;
+        }
 
         bool idle = false;
         { tt::ScopedLock l(vk_lock); idle = s->users.idle(); }
