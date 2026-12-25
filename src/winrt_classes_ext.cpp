@@ -16432,7 +16432,7 @@ public:
     {
         if (!tt_probe_write_obj(cookie)) return E_POINTER;
         cookie->value = 0;
-        if (!handler || !tt_probe_com_iface(handler, 3, true)) return E_INVALIDARG;
+        if (!handler || !tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
         { tt::AppCall app; handler->AddRef(); }
         bool already_closed = false;
         int64_t tok = 0;

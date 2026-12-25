@@ -12255,3 +12255,8 @@ src/dcomp.cpp                        ^test_h8_w1a_gfx_1440\b
 src/dcomp_animator.inc               ^test_h8_w1a_gfx_1440\b
 src/display.cpp                      ^test_h8_w1a_gfx_1440\b
 tests/test_h8_w1a_gfx_1440.c         ^test_h8_w1a_gfx_1440\b
+# test_t3_w1f_netsec_1440: CN8 IMemoryBufferReference::add_Closed 4-slot probe + CN12 sync HTTP drain inside ReportData
+src/winrt_classes_ext.cpp            ^test_t3_w1f_netsec_1440\b
+src/p2_web_mshtml_classes.cpp        ^test_t3_w1f_netsec_1440\b
+src/urlmon.cpp                       ^test_t3_w1f_netsec_1440\b
+tests/test_t3_w1f_netsec_1440.c      ^test_t3_w1f_netsec_1440\b

@@ -7158,7 +7158,7 @@ public:
                     http_need_more_ = true;
                     pthread_cond_broadcast(&cv_);
                 }
-            } else if (!http_result_reported_) {
+            } else if (!http_result_reported_ && !http_sync_) {
                 http_result_reported_ = true;
                 emit_eof = true;
                 sink = http_sink_;
