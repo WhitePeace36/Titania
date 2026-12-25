@@ -19,6 +19,7 @@
 #include "util/endian.h"
 #include "util/file_save.h"
 #include "util/guest_probe.h"
+#include "util/guest_copy.h"
 #include "util/handle_rights.h"
 #include "util/k32_alloc.h"
 #include "util/win_id.h"
@@ -1340,10 +1341,53 @@ struct PeLayoutInfo {
     uint32_t num_dd;
 };
 
+struct ResBytes {
+    uint8_t *p = nullptr;
+    size_t n = 0;
+    ResBytes() = default;
+    ~ResBytes() { free(p); }
+    ResBytes(ResBytes &&o) noexcept : p(o.p), n(o.n) { o.p = nullptr; o.n = 0; }
+    ResBytes &operator=(ResBytes &&o) noexcept {
+        if (this != &o) { free(p); p = o.p; n = o.n; o.p = nullptr; o.n = 0; }
+        return *this;
+    }
+    ResBytes(const ResBytes &) = delete;
+    ResBytes &operator=(const ResBytes &) = delete;
+    void clear() { free(p); p = nullptr; n = 0; }
+    bool alloc(size_t sz) {
+        uint8_t *q = sz ? (uint8_t *)malloc(sz) : nullptr;
+        if (sz && !q) return false;
+        free(p); p = q; n = sz; return true;
+    }
+    bool alloc_zero(size_t sz) {
+        uint8_t *q = sz ? (uint8_t *)calloc(1, sz) : nullptr;
+        if (sz && !q) return false;
+        free(p); p = q; n = sz; return true;
+    }
+    bool resize_zero(size_t sz) {
+        if (!sz) { clear(); return true; }
+        uint8_t *q = (uint8_t *)realloc(p, sz);
+        if (!q) return false;
+        if (sz > n) memset(q + n, 0, sz - n);
+        p = q; n = sz; return true;
+    }
+    bool assign_copy(const void *src, size_t sz) {
+        if (!alloc(sz)) return false;
+        if (sz) memcpy(p, src, sz);
+        return true;
+    }
+    uint8_t *data() { return p; }
+    const uint8_t *data() const { return p; }
+    size_t size() const { return n; }
+    bool empty() const { return n == 0; }
+    uint8_t &operator[](size_t i) { return p[i]; }
+    const uint8_t &operator[](size_t i) const { return p[i]; }
+};
+
 struct ResUpdateCtx {
     std::string unix_path;
-    std::vector<uint8_t> pe_bytes;
-    std::map<ResIdKey, std::map<ResIdKey, std::map<WORD, std::vector<uint8_t>>>> tree;
+    ResBytes pe_bytes;
+    std::map<ResIdKey, std::map<ResIdKey, std::map<WORD, ResBytes>>> tree;
     /* The update handle is, as on Windows, a moveable global block the program may lock: seven pointers, the
      * last a global block with the file name (bug: a host pointer, GlobalLock failed on it). */
     void *hglobal = nullptr, *hname = nullptr;
@@ -1379,7 +1423,7 @@ static bool align_up64(uint64_t v, uint64_t a, uint64_t *out)
     return true;
 }
 
-static bool validate_pe_layout(const std::vector<uint8_t> &pe, PeLayoutInfo &L)
+static bool validate_pe_layout(const ResBytes &pe, PeLayoutInfo &L)
 {
     uint64_t sz = (uint64_t)pe.size();
     if (sz < 0x40 || pe[0] != 'M' || pe[1] != 'Z') return false;
@@ -1417,7 +1461,7 @@ static bool validate_pe_layout(const std::vector<uint8_t> &pe, PeLayoutInfo &L)
     return true;
 }
 
-static bool pe_rva_to_file64(const std::vector<uint8_t> &pe, const PeLayoutInfo &L, uint32_t rva, uint64_t *out_off)
+static bool pe_rva_to_file64(const ResBytes &pe, const PeLayoutInfo &L, uint32_t rva, uint64_t *out_off)
 {
     uint64_t sz = (uint64_t)pe.size();
     for (uint16_t i = 0; i < L.nsec; i++) {
@@ -1462,15 +1506,15 @@ static bool parse_rsrc_id(const uint8_t *rsrc, uint64_t rsrc_sz, uint32_t name_f
     return true;
 }
 
-static void parse_existing_rsrc(ResUpdateCtx &ctx, const PeLayoutInfo &L)
+static bool parse_existing_rsrc(ResUpdateCtx &ctx, const PeLayoutInfo &L)
 {
     const auto &pe = ctx.pe_bytes;
     uint64_t sz = (uint64_t)pe.size();
     uint32_t rsrc_rva = rd32(&pe[(size_t)L.dd_off + 2u * 8u]);
     uint64_t rsrc_sz = rd32(&pe[(size_t)L.dd_off + 2u * 8u + 4u]);
-    if (!rsrc_rva || !rsrc_sz) return;
+    if (!rsrc_rva || !rsrc_sz) return true;
     uint64_t rsrc_foff = 0;
-    if (!pe_rva_to_file64(pe, L, rsrc_rva, &rsrc_foff)) return;
+    if (!pe_rva_to_file64(pe, L, rsrc_rva, &rsrc_foff)) return true;
     if (rsrc_sz > sz - rsrc_foff) rsrc_sz = sz - rsrc_foff;
     const uint8_t *rsrc = &pe[(size_t)rsrc_foff];
 
@@ -1485,7 +1529,7 @@ static void parse_existing_rsrc(ResUpdateCtx &ctx, const PeLayoutInfo &L)
 
     uint32_t nt = 0;
     const uint8_t *te = walk_dir(0, nt);
-    if (!te) return;
+    if (!te) return true;
     for (uint32_t i = 0; i < nt; i++) {
         uint32_t tname = rd32(te + (size_t)i * 8u), toff = rd32(te + (size_t)i * 8u + 4u);
         if (!(toff & 0x80000000u)) continue;
@@ -1511,14 +1555,15 @@ static void parse_existing_rsrc(ResUpdateCtx &ctx, const PeLayoutInfo &L)
                 uint64_t data_foff = 0;
                 if (!pe_rva_to_file64(pe, L, data_rva, &data_foff)) continue;
                 if (data_sz > sz - data_foff) continue;
-                ctx.tree[tk][nk][(WORD)(lname & 0xFFFFu)].assign(
-                    pe.begin() + (size_t)data_foff, pe.begin() + (size_t)(data_foff + data_sz));
+                if (!ctx.tree[tk][nk][(WORD)(lname & 0xFFFFu)].assign_copy(pe.data() + (size_t)data_foff, (size_t)data_sz))
+                    return false;
             }
         }
     }
+    return true;
 }
 
-static bool build_rsrc_section(const ResUpdateCtx &ctx, uint64_t base_rva, std::vector<uint8_t> &out)
+static bool build_rsrc_section(const ResUpdateCtx &ctx, uint64_t base_rva, ResBytes &out)
 {
     out.clear();
     if (ctx.tree.size() >= 65536u) return false;
@@ -1562,7 +1607,7 @@ static bool build_rsrc_section(const ResUpdateCtx &ctx, uint64_t base_rva, std::
     }
     if (total_sz > 256ull * 1024 * 1024 || base_rva > 0xFFFFFFFFull - total_sz) return false;
 
-    out.assign((size_t)total_sz, 0);
+    if (!out.alloc_zero((size_t)total_sz)) return false;
 
     for (const auto &[s, off] : str_offs) {
         wr16(&out[off], (uint16_t)s.size());
@@ -1688,7 +1733,12 @@ static HANDLE begin_update_resource_impl(const std::u16string &wpath, BOOL delet
     auto *ctx = new (std::nothrow) ResUpdateCtx();
     if (!ctx) { close(fd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     ctx->unix_path = path;
-    ctx->pe_bytes.resize((size_t)st.st_size);
+    if (!ctx->pe_bytes.alloc((size_t)st.st_size)) {
+        close(fd);
+        delete ctx;
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
     size_t got = 0;
     while (got < ctx->pe_bytes.size()) {
         ssize_t r = read(fd, ctx->pe_bytes.data() + got, ctx->pe_bytes.size() - got);
@@ -1703,7 +1753,11 @@ static HANDLE begin_update_resource_impl(const std::u16string &wpath, BOOL delet
         tt_set_last_error(ERROR_BAD_EXE_FORMAT);
         return nullptr;
     }
-    if (!delete_existing) parse_existing_rsrc(*ctx, L);
+    if (!delete_existing && !parse_existing_rsrc(*ctx, L)) {
+        delete ctx;
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
 
     size_t name_bytes = (wpath.size() + 1) * sizeof(char16_t);
     ctx->hglobal = tt_global_alloc(0x42 /* GHND */, 7 * sizeof(void *));
@@ -1757,6 +1811,17 @@ static BOOL update_resource_impl(HANDLE hupd, const ResIdKey &tk, const ResIdKey
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
+    ResBytes payload;
+    if (data || cb != 0) {
+        if (cb > 256u * 1024u * 1024u || !payload.alloc(cb)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        if (cb && !tt_peek_copy(payload.data(), data, cb)) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
+    }
 
     tt::ScopedLock lk(g_resupd_lock);
     auto found = g_resupd_active.find(hupd);
@@ -1776,7 +1841,6 @@ static BOOL update_resource_impl(HANDLE hupd, const ResIdKey &tk, const ResIdKey
             if (tit->second.empty()) ctx->tree.erase(tit);
         }
     } else {
-        std::vector<uint8_t> payload((const uint8_t *)data, (const uint8_t *)data + cb);
         ctx->tree[tk][nk][lang] = std::move(payload);
     }
     return TRUE;
@@ -1924,7 +1988,7 @@ static WINAPI BOOL tt_EndUpdateResourceW(HANDLE hupd, BOOL discard)
             }
         }
 
-        std::vector<uint8_t> rsrc_data;
+        ResBytes rsrc_data;
         if (target_va > 0xFFFFFFFFull || !build_rsrc_section(*ctx, target_va, rsrc_data)) {
             delete ctx;
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -1985,8 +2049,13 @@ static WINAPI BOOL tt_EndUpdateResourceW(HANDLE hupd, BOOL discard)
             uint64_t tail_len = (uint64_t)pe.size() - tail_off;
             uint64_t new_file_sz = target_raw + padded_raw + tail_len;
             if (new_file_sz > 512ull * 1024 * 1024) { delete ctx; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-            std::vector<uint8_t> tail(pe.begin() + (ptrdiff_t)tail_off, pe.end());
-            pe.resize((size_t)new_file_sz, 0);
+            ResBytes tail;
+            if (!tail.assign_copy(pe.data() + (size_t)tail_off, (size_t)tail_len) ||
+                !pe.resize_zero((size_t)new_file_sz)) {
+                delete ctx;
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
             memset(&pe[(size_t)target_raw], 0, (size_t)padded_raw);
             memcpy(&pe[(size_t)target_raw], rsrc_data.data(), rsrc_data.size());
             if (!tail.empty()) memcpy(&pe[(size_t)(target_raw + padded_raw)], tail.data(), tail.size());
@@ -2011,10 +2080,10 @@ static WINAPI BOOL tt_EndUpdateResourceW(HANDLE hupd, BOOL discard)
             }
             if (found_rsrc < 0) wr16(&pe[(size_t)L.pe_off + 6], (uint16_t)(L.nsec + 1));
             if (reuse_last_in_place) {
-                pe.resize((size_t)new_file_sz, 0);
+                if (!pe.resize_zero((size_t)new_file_sz)) { delete ctx; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
                 memset(&pe[(size_t)target_raw], 0, (size_t)padded_raw);
             } else if (new_file_sz > pe.size()) {
-                pe.resize((size_t)new_file_sz, 0);
+                if (!pe.resize_zero((size_t)new_file_sz)) { delete ctx; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
             }
             memcpy(&pe[(size_t)target_raw], rsrc_data.data(), rsrc_data.size());
         }
@@ -2445,10 +2514,14 @@ static WINAPI BOOL tt_GetFileMUIInfo(DWORD flags, const WCHAR *path, FILEMUIINFO
 
     /* Read PE and check for an embedded "MUI" resource (type="MUI", id=1). */
     bool has_mui = false;
-    std::vector<uint8_t> mui_bytes;
+    ResBytes mui_bytes;
     if (st.st_size >= 0x40 && st.st_size <= 64 * 1024 * 1024) {
         ResUpdateCtx rctx;
-        rctx.pe_bytes.resize((size_t)st.st_size);
+        if (!rctx.pe_bytes.alloc((size_t)st.st_size)) {
+            close(fd);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         size_t got = 0;
         while (got < rctx.pe_bytes.size()) {
             ssize_t r = read(fd, rctx.pe_bytes.data() + got, rctx.pe_bytes.size() - got);
@@ -2458,7 +2531,11 @@ static WINAPI BOOL tt_GetFileMUIInfo(DWORD flags, const WCHAR *path, FILEMUIINFO
         }
         PeLayoutInfo L{};
         if (got == rctx.pe_bytes.size() && validate_pe_layout(rctx.pe_bytes, L)) {
-            parse_existing_rsrc(rctx, L);
+            if (!parse_existing_rsrc(rctx, L)) {
+                close(fd);
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
             ResIdKey tk; tk.is_str = true; tk.str = u"MUI";
             ResIdKey nk; nk.is_str = false; nk.id = 1;
             auto it = rctx.tree.find(tk);
@@ -2466,7 +2543,7 @@ static WINAPI BOOL tt_GetFileMUIInfo(DWORD flags, const WCHAR *path, FILEMUIINFO
                 auto jt = it->second.find(nk);
                 if (jt != it->second.end() && !jt->second.empty()) {
                     has_mui = true;
-                    mui_bytes = jt->second.begin()->second;
+                    mui_bytes = std::move(jt->second.begin()->second);
                 }
             }
         }
@@ -2519,7 +2596,7 @@ static WINAPI BOOL tt_GetFileMUIInfo(DWORD flags, const WCHAR *path, FILEMUIINFO
     auto append_slice = [&](DWORD off, DWORD sz) -> DWORD {
         if (!slice_ok(off, sz)) return 0;
         DWORD at = HDR_BASE + (DWORD)tail.size();
-        tail.insert(tail.end(), mui_bytes.begin() + off, mui_bytes.begin() + off + sz);
+        tail.insert(tail.end(), mui_bytes.data() + off, mui_bytes.data() + off + sz);
         return at;
     };
     DWORD lang_off = 0, id_main_cnt = 0, id_main_off = 0, name_main_off = 0;

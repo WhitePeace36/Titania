@@ -2400,7 +2400,7 @@ static WINAPI BOOL tt_RegisterWaitUntilOOBECompleted(void (WINAPI *cb)(void *), 
         return FALSE;
     }
     *waitHandle = (void *)(uintptr_t)0x00BE0001u;
-    cb(ctx); /* OOBE is already complete: invoke callback immediately */
+    { tt::AppCall app; cb(ctx); } /* OOBE is already complete: invoke callback immediately */
     return TRUE;
 }
 static WINAPI BOOL tt_UnregisterWaitUntilOOBECompleted(void *waitHandle)

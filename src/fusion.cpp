@@ -14,6 +14,7 @@
 #include "util/guest_probe.h"
 #include "util/pe_view.h"
 #include "util/str_conv.h"
+#include "util/unwind_undo.h"
 #include "com.h"
 #include <openssl/evp.h>
 #include <dirent.h>
@@ -1143,6 +1144,7 @@ class ApplicationContextImpl final : public tt::Com<ApplicationContextImpl, IApp
         NameRef &operator=(NameRef &&o) noexcept { if (this != &o) { reset(); b_ = o.b_; o.b_ = nullptr; } return *this; }
         ~NameRef() { reset(); }
         void reset() { NameBox *old = b_; b_ = nullptr; if (old) old->unpin(); }
+        NameBox *detach() { NameBox *r = b_; b_ = nullptr; return r; }
         explicit operator bool() const { return b_ != nullptr; }
         NameBox *operator->() const { return b_; }
     };
@@ -1189,13 +1191,23 @@ public:
     HRESULT WINAPI GetContextNameObject(IAssemblyName_ **ppName) override
     {
         if (!ppName || !tt_mem_writable(ppName, sizeof(void *))) return E_INVALIDARG;
-        NameRef cur;
-        pthread_mutex_lock(&lock_);
-        cur = name_;
-        pthread_mutex_unlock(&lock_);
-        IAssemblyName_ *n = cur ? cur->p : nullptr;
-        if (n && com_slot_readable(n, 1)) { tt::AppCall app; n->AddRef(); }
-        wr_ptr(ppName, n);
+        NameBox *b = nullptr;
+        {
+            pthread_mutex_lock(&lock_);
+            NameRef snap = name_;
+            pthread_mutex_unlock(&lock_);
+            b = snap.detach();
+        }
+        IAssemblyName_ *n = b ? b->p : nullptr;
+        if (b) {
+            NameRef cur(b);
+            tt::UnwindUndo cur_undo(b, [](void *p) { ((NameBox *)p)->unpin(); });
+            if (n && com_slot_readable(n, 1)) { tt::AppCall app; n->AddRef(); }
+            wr_ptr(ppName, n);
+            cur_undo.end();
+        } else {
+            wr_ptr(ppName, nullptr);
+        }
         return S_OK;
     }
 

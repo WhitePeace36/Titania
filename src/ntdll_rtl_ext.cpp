@@ -23,6 +23,7 @@
 #include "util/rwlock.h"
 #include "util/pe_view.h"
 #include "util/win_id.h"
+#include "util/unwind_undo.h"
 #include "nt_internal.h"
 #include "stack_room.h"
 #include "nls.h"
@@ -1090,6 +1091,13 @@ static WINAPI NTSTATUS tt_RtlWriteRegistryValue(ULONG rel, const WCHAR *path, co
     return st;
 }
 
+static void rtl_reg_close_handle(void *p)
+{
+    if (!p) return;
+    LOOKUP_API(cl, "ntdll", NtClose, NTSTATUS (WINAPI *)(HANDLE));
+    if (cl) cl((HANDLE)p);
+}
+
 static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
     RTL_QUERY_REGISTRY_TABLE_ *table, void *ctx, void *env)
 {
@@ -1110,10 +1118,34 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
     }
     HANDLE h = topkey;
 
+    size_t buf_cap = 256;
+    BYTE *buf = (BYTE *)malloc(buf_cap);
+    if (!buf) {
+        if (owned_top && topkey && cl) cl(topkey);
+        return ST_NO_MEMORY;
+    }
+    tt::UnwindUndo top_undo(owned_top ? (void *)topkey : nullptr, rtl_reg_close_handle);
+    tt::UnwindUndo sub_undo(nullptr, rtl_reg_close_handle);
+    tt::UnwindUndo buf_undo(buf, free);
+
+    auto ensure_buf = [&](ULONG need_bytes) -> bool {
+        if (need_bytes > 0x7FFFFFF0u) return false;
+        size_t want = (size_t)need_bytes + 8u;
+        if (want <= buf_cap) return true;
+        BYTE *nb = (BYTE *)realloc(buf, want);
+        if (!nb) return false;
+        buf = nb;
+        buf_cap = want;
+        buf_undo.held(buf);
+        return true;
+    };
+
     auto report_val = [&](const BYTE *full_info, const RTL_QUERY_REGISTRY_TABLE_ &q) -> NTSTATUS {
         ULONG type = 0, dlen = 0;
         const BYTE *data = nullptr;
-        std::vector<BYTE> msz_buf;
+        BYTE *msz_raw = nullptr;
+        struct MszGuard { BYTE **p; ~MszGuard() { free(*p); } } msz_guard{ &msz_raw };
+        tt::UnwindUndo msz_undo(nullptr, free);
         if (full_info) {
             /* KEY_VALUE_FULL_INFORMATION: TitleIndex(4), Type(4), DataOffset(4), DataLength(4), NameLength(4), Name[] */
             ULONG doff = 0;
@@ -1122,13 +1154,19 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
             memcpy(&dlen, full_info + 12, 4);
             data = full_info + doff;
             if (type == 7 /* REG_MULTI_SZ */) {
-                msz_buf.assign(data, data + dlen);
-                while (msz_buf.size() < 4 || *(const WCHAR *)(msz_buf.data() + msz_buf.size() - 4) != 0 ||
-                       *(const WCHAR *)(msz_buf.data() + msz_buf.size() - 2) != 0) {
-                    msz_buf.push_back(0); msz_buf.push_back(0);
+                if (dlen > 0x7FFFFFF0u) return ST_NO_MEMORY;
+                BYTE *raw = (BYTE *)malloc((size_t)dlen + 6u);
+                if (!raw) return ST_NO_MEMORY;
+                if (dlen) memcpy(raw, data, dlen);
+                size_t msz_len = dlen;
+                while (msz_len < 4 || *(const WCHAR *)(raw + msz_len - 4) != 0 ||
+                       *(const WCHAR *)(raw + msz_len - 2) != 0) {
+                    raw[msz_len++] = 0; raw[msz_len++] = 0;
                 }
-                data = msz_buf.data();
-                dlen = (ULONG)msz_buf.size();
+                msz_raw = raw;
+                msz_undo.held(raw);
+                data = raw;
+                dlen = (ULONG)msz_len;
             }
         } else {
             type = q.DefaultType & 0xFFFFFFu;
@@ -1168,10 +1206,12 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
                 if (!tt_probe_write_range(dst_us, sizeof(UNICODE_STRING), &st)) return st;
                 if (type == 7 && !(q.Flags & RTL_QREG_NOEXPAND)) return ST_INVALID_PARAMETER;
                 if (type == 2 && !(q.Flags & RTL_QREG_NOEXPAND) && exp) {
+                    if (dlen > 65534u) return ST_BUFFER_OVERFLOW;
                     UNICODE_STRING src_us = make_ustr((USHORT)(dlen >= 2 ? dlen - 2 : dlen), (USHORT)dlen, (WCHAR *)data);
                     UNICODE_STRING probe = {};
                     ULONG need = 0;
                     exp(env, &src_us, &probe, &need);
+                    if (need > 65534u) return ST_BUFFER_OVERFLOW;
                     if (!dst_us->Buffer) {
                         dst_us->Buffer = (WCHAR *)tt_heap_alloc(need ? need : 2, true);
                         if (!dst_us->Buffer) return ST_NO_MEMORY;
@@ -1183,6 +1223,7 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
                     dst_us->Length = (USHORT)(need >= 2 ? need - 2 : need);
                     return ST_SUCCESS;
                 }
+                if (dlen > 65534u) return ST_BUFFER_OVERFLOW;
                 if (!dst_us->Buffer) {
                     dst_us->Buffer = (WCHAR *)tt_heap_alloc(dlen ? dlen : 2, true);
                     if (!dst_us->Buffer) return ST_NO_MEMORY;
@@ -1220,17 +1261,25 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
         }
         if (q.QueryRoutine) {
             if ((q.Flags & RTL_QREG_NOEXPAND) || (type != 2 && type != 7)) {
+                tt::AppCall app;
                 return q.QueryRoutine(q.Name, type, (void *)data, dlen, ctx, q.EntryContext);
             }
             if (type == 2 && exp) {
+                if (dlen > 65534u) return ST_BUFFER_OVERFLOW;
                 UNICODE_STRING src_us = make_ustr((USHORT)(dlen >= 2 ? dlen - 2 : dlen), (USHORT)dlen, (WCHAR *)data);
                 UNICODE_STRING probe = {};
                 ULONG need = 0;
                 exp(env, &src_us, &probe, &need);
-                std::vector<WCHAR> tmp((need / 2) + 2, 0);
-                UNICODE_STRING dst_us = make_ustr(0, (USHORT)(tmp.size() * 2), tmp.data());
+                if (need > 65532u) return ST_BUFFER_OVERFLOW;
+                size_t wcount = (need + 1u) / 2u + 1u;
+                WCHAR *raw = (WCHAR *)calloc(wcount, sizeof(WCHAR));
+                if (!raw) return ST_NO_MEMORY;
+                tt::Malloc<WCHAR> tmp(raw);
+                tt::UnwindUndo tmp_undo(raw, free);
+                UNICODE_STRING dst_us = make_ustr(0, (USHORT)(wcount * sizeof(WCHAR)), raw);
                 exp(env, &src_us, &dst_us, &need);
-                return q.QueryRoutine(q.Name, 1 /* REG_SZ */, tmp.data(), need, ctx, q.EntryContext);
+                tt::AppCall app;
+                return q.QueryRoutine(q.Name, 1 /* REG_SZ */, raw, need, ctx, q.EntryContext);
             }
             /* REG_MULTI_SZ expanded into individual REG_SZ callbacks (require trailing NUL word) */
             ULONG off = 0;
@@ -1240,7 +1289,8 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
                 while ((off + n * 2 + 2) <= dlen && w[n]) n++;
                 ULONG bytes = (ULONG)((n + 1) * 2);
                 if (off + bytes + 2 > dlen) break;
-                NTSTATUS r = q.QueryRoutine(q.Name, 1, (void *)w, bytes, ctx, q.EntryContext);
+                NTSTATUS r;
+                { tt::AppCall app; r = q.QueryRoutine(q.Name, 1, (void *)w, bytes, ctx, q.EntryContext); }
                 if (r != ST_SUCCESS && r != ST_BUFFER_TOO_SMALL) return r;
                 off += bytes;
                 if (off + 2 <= dlen && *(const WCHAR *)(data + off) == 0) break;
@@ -1256,7 +1306,7 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
         if (!q.QueryRoutine && !q.Name) break;
 
         if (q.Flags & (RTL_QREG_SUBKEY | RTL_QREG_TOPKEY)) {
-            if (h && h != topkey && cl) cl(h);
+            if (h && h != topkey) { sub_undo.held(nullptr); if (cl) cl(h); h = nullptr; }
             if (q.Flags & RTL_QREG_SUBKEY) {
                 h = nullptr;
                 if (!q.Name) { ret = ST_INVALID_PARAMETER; break; }
@@ -1271,13 +1321,15 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
                 oa.Attributes = 0x40; /* OBJ_CASE_INSENSITIVE */
                 NTSTATUS os = tt_nt_open_key_ex_internal(&h, 0x20019u /* KEY_READ */, &oa, 0, false);
                 if (os) { ret = os; break; }
+                sub_undo.held(h);
             } else {
                 h = topkey;
             }
         }
         if ((q.Flags & RTL_QREG_NOVALUE) && !q.Name) {
             if (q.QueryRoutine) {
-                NTSTATUS r = q.QueryRoutine(q.Name, 0, nullptr, 0, ctx, q.EntryContext);
+                NTSTATUS r;
+                { tt::AppCall app; r = q.QueryRoutine(q.Name, 0, nullptr, 0, ctx, q.EntryContext); }
                 if (r != ST_SUCCESS && r != ST_BUFFER_TOO_SMALL) { ret = r; break; }
             }
             continue;
@@ -1294,22 +1346,21 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
             ULONG count = 0;
             for (ULONG i = 0;;) {
                 ULONG need = 0;
-                std::vector<BYTE> buf(256);
-                NTSTATUS es = tt_nt_enumerate_value_key_internal(h, i, 1 /* KeyValueFullInformation */, buf.data(), (ULONG)buf.size(), &need);
+                NTSTATUS es = tt_nt_enumerate_value_key_internal(h, i, 1 /* KeyValueFullInformation */, buf, (ULONG)buf_cap, &need);
                 if (es == ST_NO_MORE_ENTRIES) break;
                 if (es == ST_BUFFER_OVERFLOW || es == ST_BUFFER_TOO_SMALL) {
-                    buf.resize(need + 8);
-                    es = tt_nt_enumerate_value_key_internal(h, i, 1, buf.data(), (ULONG)buf.size(), &need);
+                    if (!ensure_buf(need)) { ret = ST_NO_MEMORY; goto done; }
+                    es = tt_nt_enumerate_value_key_internal(h, i, 1, buf, (ULONG)buf_cap, &need);
                 }
                 if (es) break;
                 count++;
-                NTSTATUS rs = report_val(buf.data(), q);
+                NTSTATUS rs = report_val(buf, q);
                 if (rs != ST_SUCCESS && rs != ST_BUFFER_TOO_SMALL) { ret = rs; goto done; }
                 bool deleted = false;
                 if (q.Flags & RTL_QREG_DELETE) {
                     ULONG nlen = 0;
-                    memcpy(&nlen, buf.data() + 16, 4);
-                    UNICODE_STRING vn = make_ustr((USHORT)nlen, (USHORT)nlen, (WCHAR *)(buf.data() + 20));
+                    memcpy(&nlen, buf + 16, 4);
+                    UNICODE_STRING vn = make_ustr((USHORT)nlen, (USHORT)nlen, (WCHAR *)(buf + 20));
                     if (tt_nt_delete_value_key_internal(h, &vn) == ST_SUCCESS) deleted = true;
                 }
                 if (!deleted) i++;
@@ -1321,11 +1372,10 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
             if (!probe_guest_wstr(q.Name, &nlen, &pst)) { ret = pst; break; }
             UNICODE_STRING vn = make_ustr((USHORT)(nlen * 2), (USHORT)(nlen * 2), (WCHAR *)q.Name);
             ULONG need = 0;
-            std::vector<BYTE> buf(256);
-            NTSTATUS qs = tt_nt_query_value_key_internal(h, &vn, 1 /* KeyValueFullInformation */, buf.data(), (ULONG)buf.size(), &need);
+            NTSTATUS qs = tt_nt_query_value_key_internal(h, &vn, 1 /* KeyValueFullInformation */, buf, (ULONG)buf_cap, &need);
             if (qs == ST_BUFFER_OVERFLOW || qs == ST_BUFFER_TOO_SMALL) {
-                buf.resize(need + 8);
-                qs = tt_nt_query_value_key_internal(h, &vn, 1, buf.data(), (ULONG)buf.size(), &need);
+                if (!ensure_buf(need)) { ret = ST_NO_MEMORY; break; }
+                qs = tt_nt_query_value_key_internal(h, &vn, 1, buf, (ULONG)buf_cap, &need);
             }
             if (qs != ST_SUCCESS) {
                 ULONG def_type = q.DefaultType & 0xFFFFFFu;
@@ -1337,7 +1387,7 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
                     break;
                 }
             } else {
-                NTSTATUS rs = report_val(buf.data(), q);
+                NTSTATUS rs = report_val(buf, q);
                 if (rs != ST_SUCCESS && rs != ST_BUFFER_TOO_SMALL) { ret = rs; break; }
                 if (q.Flags & RTL_QREG_DELETE) tt_nt_delete_value_key_internal(h, &vn);
             }
@@ -1345,6 +1395,10 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
     }
 
 done:
+    buf_undo.end();
+    sub_undo.end();
+    top_undo.end();
+    free(buf);
     if (h && h != topkey && cl) cl(h);
     if (owned_top && topkey && cl) cl(topkey);
     return ret;

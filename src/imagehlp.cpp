@@ -12,9 +12,11 @@
 #include "util/fd_io.h"
 #include "util/file_save.h"
 #include "util/pe_view.h"
+#include "util/unwind_undo.h"
 extern DWORD tt_set_last_nt_error(NTSTATUS s);
 
 #include <algorithm>
+#include <new>
 #include <cctype>
 #include <cerrno>
 #include <cstdint>
@@ -1169,26 +1171,41 @@ static void collect_debug_exclusions(int fd, const PeInfo &pe, std::vector<FileR
     }
 }
 
+struct DigestState {
+    tt::Ref ref;
+    PeInfo pe;
+    std::vector<CertEntry> certs;
+    std::vector<uint8_t> scratch;
+    std::vector<FileRange> hdr_excl;
+    std::vector<uint8_t> nt_buf;
+    std::vector<FileRange> excl;
+    std::vector<size_t> order;
+};
+
 static WINAPI BOOL tt_ImageGetDigestStream(HANDLE FileHandle, DWORD DigestLevel,
                                            DIGEST_FUNCTION_ DigestFunction, DIGEST_HANDLE_ DigestHandle)
 {
-    tt::Ref ref;
+    auto *st = new (std::nothrow) DigestState();
+    if (!st) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    struct StateGuard { DigestState *p; ~StateGuard() { delete p; } } st_guard{ st };
+    tt::UnwindUndo st_undo(st, [](void *p) { delete (DigestState *)p; });
+
     int fd = -1;
     uint64_t fsize = 0;
-    if (!acquire_file_fd(FileHandle, false, ref, fd, fsize)) return FALSE;
+    if (!acquire_file_fd(FileHandle, false, st->ref, fd, fsize)) return FALSE;
 
     if (!DigestFunction) return fail(ERROR_INVALID_PARAMETER);
 
-    PeInfo pe;
+    PeInfo &pe = st->pe;
     if (!parse_pe_fd(fd, fsize, pe, true))
         return fail(ERROR_INVALID_PARAMETER);
 
     /* Validate security directory bounds if present */
-    std::vector<CertEntry> certs;
-    if (!walk_certs_fd(fd, pe, certs))
+    if (!walk_certs_fd(fd, pe, st->certs))
         return fail(ERROR_INVALID_DATA);
 
-    std::vector<uint8_t> scratch(STREAM_CHUNK_BYTES);
+    std::vector<uint8_t> &scratch = st->scratch;
+    scratch.resize(STREAM_CHUNK_BYTES);
 
     /* 1. Headers:
      *    - When CERT_PE_IMAGE_DIGEST_NON_PE_INFO is set (full Authenticode PE digest), stream
@@ -1202,7 +1219,7 @@ static WINAPI BOOL tt_ImageGetDigestStream(HANDLE FileHandle, DWORD DigestLevel,
     uint64_t header_end = std::min<uint64_t>(fsize, std::max<uint64_t>(pe.size_of_headers, sections_end));
 
     if (DigestLevel & CERT_PE_IMAGE_DIGEST_NON_PE_INFO_) {
-        std::vector<FileRange> hdr_excl;
+        std::vector<FileRange> &hdr_excl = st->hdr_excl;
         hdr_excl.push_back(FileRange{ pe.checksum_off, (uint64_t)pe.checksum_off + 4u });
         auto omit_dir = [&](unsigned idx) {
             if (idx < pe.num_rva) {
@@ -1227,7 +1244,8 @@ static WINAPI BOOL tt_ImageGetDigestStream(HANDLE FileHandle, DWORD DigestLevel,
         if (pe.sections_off < pe.e_lfanew || pe.sections_off > fsize)
             return fail(ERROR_INVALID_DATA);
         uint32_t nt_len = pe.sections_off - pe.e_lfanew;
-        std::vector<uint8_t> nt_buf(nt_len);
+        std::vector<uint8_t> &nt_buf = st->nt_buf;
+        nt_buf.resize(nt_len);
         if (!pread_exact(fd, pe.e_lfanew, nt_buf.data(), nt_len))
             return fail(ERROR_INVALID_DATA);
 
@@ -1264,7 +1282,7 @@ static WINAPI BOOL tt_ImageGetDigestStream(HANDLE FileHandle, DWORD DigestLevel,
     }
 
     /* Build sorted exclusion ranges for sections and trailing data */
-    std::vector<FileRange> excl;
+    std::vector<FileRange> &excl = st->excl;
     if (pe.has_sec_dir && pe.sec_table_size > 0) {
         excl.push_back(FileRange{ pe.sec_table_off, (uint64_t)pe.sec_table_off + pe.sec_table_size });
     }
@@ -1285,7 +1303,7 @@ static WINAPI BOOL tt_ImageGetDigestStream(HANDLE FileHandle, DWORD DigestLevel,
     merge_ranges(excl);
 
     /* 2. Sections sorted by PointerToRawData ascending */
-    std::vector<size_t> order;
+    std::vector<size_t> &order = st->order;
     order.reserve(pe.sections.size());
     for (size_t i = 0; i < pe.sections.size(); i++) {
         const auto &s = pe.sections[i];
@@ -1849,30 +1867,53 @@ static WINAPI BOOL tt_BindImageEx(DWORD Flags, const char *ImageName, const char
         return FALSE;
     }
     if (!tt_mem_readable(ImageName, 1)) return FALSE;
-    std::string img_name;
-    if (!copy_guest_cstr(ImageName, img_name) || img_name.empty()) {
+    struct BindState {
+        std::string img_name, dll_path, dll_name, resolved_dll, func_name;
+        LOADED_IMAGE_ li = {};
+        bool mapped = false;
+        HMODULE dep_mod = nullptr;
+        bool dep_loaded = false;
+        PeInfo pe;
+        ~BindState() {
+            if (dep_loaded && dep_mod) {
+                if (auto fl = (BOOL (WINAPI *)(HMODULE))tt_builtin_lookup("kernel32", "FreeLibrary"))
+                    fl(dep_mod);
+                dep_mod = nullptr;
+                dep_loaded = false;
+            }
+            if (mapped) {
+                tt_UnMapAndLoad(&li);
+                mapped = false;
+            }
+        }
+    };
+    auto *bs = new (std::nothrow) BindState();
+    if (!bs) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    struct BindGuard { BindState *p; ~BindGuard() { delete p; } } bs_guard{ bs };
+    tt::UnwindUndo bs_undo(bs, [](void *p) { delete (BindState *)p; });
+
+    if (!copy_guest_cstr(ImageName, bs->img_name) || bs->img_name.empty()) {
         tt_set_last_nt_error((NTSTATUS)0xC000000Du /* STATUS_INVALID_PARAMETER */);
         return FALSE;
     }
-    std::string dll_path;
     const char *dll_path_c = nullptr;
     if (DllPath) {
-        if (!copy_guest_cstr(DllPath, dll_path)) {
+        if (!copy_guest_cstr(DllPath, bs->dll_path)) {
             tt_set_last_nt_error((NTSTATUS)0xC000000Du /* STATUS_INVALID_PARAMETER */);
             return FALSE;
         }
-        dll_path_c = dll_path.c_str();
+        dll_path_c = bs->dll_path.c_str();
     }
 
-    LOADED_IMAGE_ li = {};
     bool read_only = (Flags & BIND_NO_UPDATE_) != 0;
-    if (!tt_MapAndLoad(img_name.c_str(), dll_path_c, &li, TRUE, read_only ? TRUE : FALSE))
+    if (!tt_MapAndLoad(bs->img_name.c_str(), dll_path_c, &bs->li, TRUE, read_only ? TRUE : FALSE))
         return FALSE;
+    bs->mapped = true;
 
-    PeInfo pe;
+    LOADED_IMAGE_ &li = bs->li;
+    PeInfo &pe = bs->pe;
     bool ok = parse_pe_mem(li.MappedAddress, li.SizeOfImage, pe, true);
     if (!ok) {
-        tt_UnMapAndLoad(&li);
         return fail(ERROR_BAD_FORMAT_);
     }
 
@@ -1890,31 +1931,33 @@ static WINAPI BOOL tt_BindImageEx(DWORD Flags, const char *ImageName, const char
                 if (!d.OriginalFirstThunk && !d.TimeDateStamp && !d.ForwarderChain && !d.Name && !d.FirstThunk)
                     break;
                 uint64_t name_off = 0, name_end = 0;
-                std::string dll_name;
+                bs->dll_name.clear();
                 if (!d.Name ||
                     !rva_to_file_offset(pe.sections, li.SizeOfImage, d.Name, name_off, &name_end) ||
-                    !read_bounded_cstr(li.MappedAddress, name_end, name_off, dll_name))
+                    !read_bounded_cstr(li.MappedAddress, name_end, name_off, bs->dll_name))
                     continue;
 
                 /* BindImportModule = 5 */
-                { tt::AppCall app; StatusRoutine(5, li.ModuleName, dll_name.c_str(), 0, 0); }
+                { tt::AppCall app; StatusRoutine(5, li.ModuleName, bs->dll_name.c_str(), 0, 0); }
 
-                std::string resolved_dll;
-                if (!resolve_image_path(dll_name.c_str(), dll_path_c, true, resolved_dll))
-                    resolved_dll = dll_name;
+                bs->resolved_dll.clear();
+                if (!resolve_image_path(bs->dll_name.c_str(), dll_path_c, true, bs->resolved_dll))
+                    bs->resolved_dll = bs->dll_name;
 
                 auto k32_gmh  = (HMODULE (WINAPI *)(const char *))tt_builtin_lookup("kernel32", "GetModuleHandleA");
                 auto k32_llex = (HMODULE (WINAPI *)(const char *, HANDLE, DWORD))tt_builtin_lookup("kernel32", "LoadLibraryExA");
                 auto k32_fl   = (BOOL (WINAPI *)(HMODULE))tt_builtin_lookup("kernel32", "FreeLibrary");
                 auto k32_gpa  = (void *(WINAPI *)(HMODULE, const char *))tt_builtin_lookup("kernel32", "GetProcAddress");
-                HMODULE dep_mod = k32_gmh ? k32_gmh(resolved_dll.c_str()) : nullptr;
-                if (!dep_mod && k32_gmh && resolved_dll != dll_name) dep_mod = k32_gmh(dll_name.c_str());
-                bool dep_loaded = false;
+                HMODULE dep_mod = k32_gmh ? k32_gmh(bs->resolved_dll.c_str()) : nullptr;
+                if (!dep_mod && k32_gmh && bs->resolved_dll != bs->dll_name) dep_mod = k32_gmh(bs->dll_name.c_str());
+                bs->dep_mod = dep_mod;
+                bs->dep_loaded = false;
                 if (!dep_mod && k32_llex) {
-                    dep_mod = k32_llex(resolved_dll.c_str(), nullptr, 0x1u /* DONT_RESOLVE_DLL_REFERENCES */);
-                    if (!dep_mod && resolved_dll != dll_name)
-                        dep_mod = k32_llex(dll_name.c_str(), nullptr, 0x1u /* DONT_RESOLVE_DLL_REFERENCES */);
-                    dep_loaded = (dep_mod != nullptr);
+                    dep_mod = k32_llex(bs->resolved_dll.c_str(), nullptr, 0x1u /* DONT_RESOLVE_DLL_REFERENCES */);
+                    if (!dep_mod && bs->resolved_dll != bs->dll_name)
+                        dep_mod = k32_llex(bs->dll_name.c_str(), nullptr, 0x1u /* DONT_RESOLVE_DLL_REFERENCES */);
+                    bs->dep_mod = dep_mod;
+                    bs->dep_loaded = (dep_mod != nullptr);
                 }
                 DWORD exp_base = 1;
                 if (dep_mod) {
@@ -1944,7 +1987,7 @@ static WINAPI BOOL tt_BindImageEx(DWORD Flags, const char *ImageName, const char
                         cur += thunk_size;
                         if (tv == 0) break;
                         char ord_buf[32];
-                        std::string func_name;
+                        bs->func_name.clear();
                         const char *sym_name = nullptr;
                         ULONG_PTR bound_va = 0;
                         if (tv & ord_flag) {
@@ -1958,25 +2001,29 @@ static WINAPI BOOL tt_BindImageEx(DWORD Flags, const char *ImageName, const char
                             if (tv <= UINT32_MAX &&
                                 rva_to_file_offset(pe.sections, li.SizeOfImage, (uint32_t)tv, ibn_off, &ibn_end) &&
                                 ibn_off + 2u < ibn_end &&
-                                read_bounded_cstr(li.MappedAddress, ibn_end, ibn_off + 2u, func_name)) {
-                                sym_name = func_name.c_str();
+                                read_bounded_cstr(li.MappedAddress, ibn_end, ibn_off + 2u, bs->func_name)) {
+                                sym_name = bs->func_name.c_str();
                                 if (dep_mod && k32_gpa) bound_va = (ULONG_PTR)k32_gpa(dep_mod, sym_name);
                             }
                         }
                         if (sym_name) {
                             if (!bound_va) bound_va = (ULONG_PTR)(pe.image_base + (d.FirstThunk ? d.FirstThunk : thunk_rva) + idx * thunk_size);
                             /* BindImportProcedure = 6 */
-                            { tt::AppCall app; StatusRoutine(6, li.ModuleName, resolved_dll.c_str(), bound_va, (ULONG_PTR)sym_name); }
+                            { tt::AppCall app; StatusRoutine(6, li.ModuleName, bs->resolved_dll.c_str(), bound_va, (ULONG_PTR)sym_name); }
                         }
                         idx++;
                     }
                 }
-                if (dep_loaded && dep_mod && k32_fl) k32_fl(dep_mod);
+                if (bs->dep_loaded && bs->dep_mod) {
+                    HMODULE to_free = bs->dep_mod;
+                    bs->dep_mod = nullptr;
+                    bs->dep_loaded = false;
+                    if (k32_fl) k32_fl(to_free);
+                }
             }
         }
     }
 
-    tt_UnMapAndLoad(&li);
     return TRUE;
 }
 

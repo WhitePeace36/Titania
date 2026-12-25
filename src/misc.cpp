@@ -24,6 +24,8 @@
 #include "util/com_identity.h"
 #include "util/random.h"
 #include "util/guest_copy.h"
+#include "util/com_slots.h"
+#include "util/call_refs.h"
 #include "util/guid.h"
 #include "util/handle_rights.h"
 #include "util/sa_copy.h"
@@ -1072,7 +1074,7 @@ struct ComContext final : IComThreadingInfo_, IContextCallback_, IObjContext_ {
 ComContext mta_context(0);
 struct StaContextSlot {
     ComContext *ctx = nullptr;
-    ComContext *get() { if (!ctx) ctx = new ComContext(tt_com_apartment()); return ctx; }
+    ComContext *get() { if (!ctx) ctx = new (std::nothrow) ComContext(tt_com_apartment()); return ctx; }
     void reset() { if (ctx) { ctx->leave_slot(); ctx = nullptr; } }
     /* GCC drops the store of nullptr, dead at the end of the object, but the pthread key's destructor (ensure_thread_dtor) looks again */
     ~StaContextSlot() { reset(); __asm__ volatile("" : : "m"(ctx)); }
@@ -1127,7 +1129,9 @@ static WINAPI LONG tt_CoGetContextToken(ULONG_PTR *token)
     if (!token) return E_POINTER;
     bool implicit;
     if (current_apartment(&implicit) < 0) return (LONG)0x800401F0;   /* CO_E_NOTINITIALIZED */
-    *token = (ULONG_PTR)static_cast<IObjContext_ *>(current_context());
+    ComContext *c = current_context();
+    if (!c) return E_OUTOFMEMORY;
+    *token = (ULONG_PTR)static_cast<IObjContext_ *>(c);
     return S_OK;
 }
 static WINAPI LONG tt_CoGetObjectContext(const GUID *iid, void **out)
@@ -1136,7 +1140,9 @@ static WINAPI LONG tt_CoGetObjectContext(const GUID *iid, void **out)
     if (!iid) { *out = NULL; return E_INVALIDARG; }
     bool implicit;
     if (current_apartment(&implicit) < 0) { *out = NULL; return (LONG)0x800401F0; }
-    return current_context()->QueryInterface(*iid, out);
+    ComContext *c = current_context();
+    if (!c) { *out = NULL; return E_OUTOFMEMORY; }
+    return c->QueryInterface(*iid, out);
 }
 /* COM's wait: in an STA it runs incoming calls, sent messages and DDE messages meanwhile, in the MTA it is a plain wait.
  * COWAIT_WAITALL 1, COWAIT_ALERTABLE 2, COWAIT_INPUTAVAILABLE 4; a timeout is RPC_S_CALLPENDING. */
@@ -1346,7 +1352,8 @@ static custom_class_obj_entry *custom_class_objs = nullptr;
 void tt_com_register_class_object(const GUID *clsid, tt_com_factory get_obj)
 {
     if (!clsid || !get_obj) return;
-    auto *e = new custom_class_obj_entry{ clsid, get_obj, custom_class_objs };
+    auto *e = new (std::nothrow) custom_class_obj_entry{ clsid, get_obj, custom_class_objs };
+    if (!e) return;
     custom_class_objs = e;
 }
 
@@ -1366,7 +1373,8 @@ HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **o
     if ((is_ole_std_guid(clsid) && clsid.d1 == 0x00000320 /* CLSID_PSFactoryBuffer */) ||
         (iid == IID_IPSFactoryBuffer_misc && is_oleaut_psfactory_clsid(clsid)))
         return cls->create(iid, out);
-    ClassFactory *f = new ClassFactory(cls);
+    ClassFactory *f = new (std::nothrow) ClassFactory(cls);
+    if (!f) { *out = nullptr; return E_OUTOFMEMORY; }
     HRESULT hr = f->QueryInterface(iid, out);
     f->Release();
     return hr;
@@ -1759,15 +1767,19 @@ TT_GUID(IID_IPersistStream_, 0x00000109, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00,
 static WINAPI LONG tt_WriteClassStm(IStream_ *s, const GUID *clsid)
 {
     if (!s || !clsid) return E_INVALIDARG;
+    if (!tt_mem_readable(clsid, sizeof(GUID)) || !tt_probe_com_slots(s, { 4 })) return E_POINTER;
+    tt::AppCall app;
     return s->Write(clsid, 16, NULL);
 }
 static WINAPI LONG tt_ReadClassStm(IStream_ *s, GUID *clsid)
 {
     if (!s || !clsid) return E_INVALIDARG;
+    if (!tt_mem_writable(clsid, sizeof(GUID)) || !tt_probe_com_slots(s, { 3 })) return E_POINTER;
     ULONG got = 0;
-    LONG hr = s->Read(clsid, 16, &got);
+    LONG hr;
+    { tt::AppCall app; hr = s->Read(clsid, 16, &got); }
     if (hr < 0 || got != 16) {
-        memset(clsid, 0, sizeof *clsid);
+        tt_poke_zero(clsid, sizeof *clsid);
         return hr < 0 ? hr : (LONG)0x8003001E /* STG_E_READFAULT */;
     }
     return S_OK;
@@ -1775,10 +1787,12 @@ static WINAPI LONG tt_ReadClassStm(IStream_ *s, GUID *clsid)
 static WINAPI LONG tt_OleSaveToStream(IPersistStream_ *obj, IStream_ *s)
 {
     if (!s || !obj) return E_INVALIDARG;
-    GUID clsid;
-    LONG hr = obj->GetClassID(&clsid);
+    if (!tt_probe_com_slots(obj, { 3, 6 }) || !tt_probe_com_slots(s, { 4 })) return E_POINTER;
+    GUID clsid{};
+    LONG hr;
+    { tt::AppCall app; hr = obj->GetClassID(&clsid); }
     if (hr >= 0) hr = tt_WriteClassStm(s, &clsid);
-    if (hr >= 0) hr = obj->Save(s, TRUE);
+    if (hr >= 0) { tt::AppCall app; hr = obj->Save(s, TRUE); }
     return hr;
 }
 /* OleLockRunning: through IRunnableObject when the object has it */
@@ -1793,11 +1807,19 @@ TT_GUID(IID_IRunnableObject_, 0x00000126, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00
 static WINAPI LONG tt_OleLockRunning(tt::IUnknown *obj, BOOL lock, BOOL last)
 {
     if (!obj) return E_INVALIDARG;
+    if (!tt_probe_com_slots(obj, {})) return E_POINTER;
     IRunnableObject_ *r = NULL;
-    if (obj->QueryInterface(IID_IRunnableObject_, (void **)&r) < 0 || !r) return S_OK;
-    LONG hr = r->LockRunning(lock, last);
-    r->Release();
-    return hr;
+    LONG qi_hr;
+    { tt::AppCall app; qi_hr = obj->QueryInterface(IID_IRunnableObject_, (void **)&r); }
+    if (qi_hr < 0 || !r) return S_OK;
+    if (!tt_probe_com_slots(r, { 6 })) {
+        if (tt_probe_com_slots(r, { 2 }, false)) { tt::AppCall app; r->Release(); }
+        return E_POINTER;
+    }
+    tt::CallRefs refs;
+    refs.hold(r, [](void *p) { tt::AppCall app; ((IRunnableObject_ *)p)->Release(); });
+    tt::AppCall app;
+    return r->LockRunning(lock, last);
 }
 static WINAPI HRESULT tt_CLSIDFromStringOrProgID(LPCWSTR s, GUID *g);
 /* CoGetObject: the class monikers "new:{clsid}" and "Elevation:Administrator!new:{clsid}" (the process

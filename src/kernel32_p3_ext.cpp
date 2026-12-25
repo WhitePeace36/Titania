@@ -39,6 +39,7 @@ extern ssize_t tt_pipe_raw_read(int fd, void *buf, size_t n, bool *rest);
 #include "util/fd_io.h"
 #include "util/fnv1a.h"
 #include "util/guest_probe.h"
+#include "util/guest_copy.h"
 #include "util/host_move.h"
 #include "util/known_wait.h"
 #include "util/poll_eintr.h"
@@ -3654,15 +3655,18 @@ static WINAPI DWORD tt_GetConsoleAliasW(const WCHAR *source, WCHAR *target_buf, 
     }
     std::u16string ek = to_lower_u16(ew);
     std::u16string sk = to_lower_u16(sw);
-    tt::ScopedLock lk(g_con_ext_lock);
-    auto eit = g_con_aliases.find(ek);
-    if (eit == g_con_aliases.end()) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return 0; }
-    auto sit = eit->second.find(sk);
-    if (sit == eit->second.end()) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return 0; }
-    const std::u16string &val = sit->second.second;
+    std::u16string val;
+    {
+        tt::ScopedLock lk(g_con_ext_lock);
+        auto eit = g_con_aliases.find(ek);
+        if (eit == g_con_aliases.end()) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return 0; }
+        auto sit = eit->second.find(sk);
+        if (sit == eit->second.end()) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return 0; }
+        val = sit->second.second;
+    }
     DWORD need = (DWORD)((val.size() + 1) * sizeof(WCHAR));
     if (target_bytes < need) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    memcpy(target_buf, val.c_str(), need);
+    if (!tt_poke_copy(target_buf, val.c_str(), need)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     return need;
 }
 
@@ -3827,14 +3831,18 @@ static WINAPI DWORD tt_GetConsoleCommandHistoryW(WCHAR *buf, DWORD buf_bytes, co
     std::u16string ew;
     if (!tt_probe_copy_wstr(exe_name, ew, 4096)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     std::u16string ek = to_lower_u16(ew);
-    tt::ScopedLock lk(g_con_ext_lock);
-    auto it = g_con_history.find(ek);
-    if (it == g_con_history.end()) return 0;
+    std::vector<std::u16string> lines;
+    {
+        tt::ScopedLock lk(g_con_ext_lock);
+        auto it = g_con_history.find(ek);
+        if (it == g_con_history.end()) return 0;
+        lines = it->second;
+    }
     DWORD written = 0;
-    for (const auto &line : it->second) {
+    for (const auto &line : lines) {
         DWORD need = (DWORD)((line.size() + 1) * sizeof(WCHAR));
         if (need > buf_bytes - written) { tt_set_last_error(ERROR_BUFFER_OVERFLOW); return 0; }
-        memcpy((uint8_t *)buf + written, line.c_str(), need);
+        if (!tt_poke_copy((uint8_t *)buf + written, line.c_str(), need)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
         written += need;
     }
     return written;

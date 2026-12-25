@@ -23,6 +23,7 @@
 #include "titania.h"
 #include "util/endian.h"
 #include "util/fnv1a.h"
+#include "util/guest_copy.h"
 #include "nls.h"
 #include "gdi_internal.h"
 #include "print.h"
@@ -2944,8 +2945,13 @@ static WINAPI BOOL tt_LpkpInitializeEditControl(void *pTable, DWORD cbSize)
         return FALSE;
     }
     size_t n = cbSize < sizeof(g_lpk_edit_control_table) ? cbSize : sizeof(g_lpk_edit_control_table);
+    uint8_t tmp[sizeof(g_lpk_edit_control_table)];
+    if (!tt_peek_copy(tmp, pTable, n)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     tt::ScopedLock l(g_lpk_ec_lock);
-    memcpy(g_lpk_edit_control_table, pTable, n);
+    memcpy(g_lpk_edit_control_table, tmp, n);
     g_lpk_edit_control_size = (DWORD)n;
     return TRUE;
 }

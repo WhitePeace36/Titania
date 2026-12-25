@@ -13608,3 +13608,15 @@ src/kernel32_sysinfo.cpp             ^test_h13_w6a2_nt_proc_1440\b
 src/ntdll_sysadmin_syscalls.cpp      ^test_h13_w6a2_nt_proc_1440\b
 src/process_suspend.cpp              ^test_h13_w6a2_nt_proc_1440\b
 tests/test_h13_w6a2_nt_proc_1440.c   ^test_h13_w6a2_nt_proc_1440\b
+# test_h13_w10a2_rtl_pwr_1440: Hunt-13 Wave 10A-2 (H13P-6..10, 14, 15, 17, 18, 19)
+src/misc.cpp                         ^test_h13_w10a2_rtl_pwr_1440\b
+src/ntdll_rtl_ext.cpp                ^test_h13_w10a2_rtl_pwr_1440\b
+src/powrprof.cpp                     ^test_h13_w10a2_rtl_pwr_1440\b
+src/kernelbase_p3_ext.cpp            ^test_h13_w10a2_rtl_pwr_1440\b
+src/imagehlp.cpp                     ^test_h13_w10a2_rtl_pwr_1440\b
+src/kernel32_p3_ext.cpp              ^test_h13_w10a2_rtl_pwr_1440\b
+src/gdi_font_emf_ext.cpp             ^test_h13_w10a2_rtl_pwr_1440\b
+src/kernelbase_nls_ext.cpp           ^test_h13_w10a2_rtl_pwr_1440\b
+src/fusion.cpp                       ^test_h13_w10a2_rtl_pwr_1440\b
+src/kernel32_console_vdm_ext.cpp     ^test_h13_w10a2_rtl_pwr_1440\b
+tests/test_h13_w10a2_rtl_pwr_1440.c  ^test_h13_w10a2_rtl_pwr_1440\b

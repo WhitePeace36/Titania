@@ -23,7 +23,10 @@
 #include "titania.h"
 #include "util/ascii.h"
 #include "util/guest_probe.h"
+#include "util/guest_copy.h"
 #include "util/str_conv.h"
+#include "util/unwind_undo.h"
+#include <new>
 #include "codepage.h"
 #include "nls.h"
 #include "timezones.h"
@@ -150,9 +153,10 @@ struct SaveLastError {
 };
 
 struct GuestScratch {
-    BYTE *ptr;
-    size_t cap;
-    explicit GuestScratch(size_t n) : ptr((BYTE *)tt_heap_alloc(n, true)), cap(ptr ? n : 0) {}
+    BYTE *ptr = nullptr;
+    size_t cap = 0;
+    GuestScratch() = default;
+    explicit GuestScratch(size_t n) : ptr(n ? (BYTE *)tt_heap_alloc(n, true) : nullptr), cap(ptr ? n : 0) {}
     ~GuestScratch() { if (ptr) tt_heap_free(ptr); }
     GuestScratch(const GuestScratch &) = delete;
     GuestScratch &operator=(const GuestScratch &) = delete;
@@ -2387,49 +2391,54 @@ static WINAPI BOOL tt_NlsDispatchAnsiEnumProc(DWORD lcid, void *lpEnumProc, DWOR
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    std::u16string s1, s2;
-    DWORD perr = 0;
-    if (!probe_copy_wstr(lpString1, s1, 1024, &perr)) {
-        tt_set_last_error(perr);
-        return FALSE;
+    /* Put ANSI strings in guest-heap scratch before invoking guest callback; drop host strings before AppCall */
+    GuestScratch sc;
+    char *g1 = nullptr, *g2 = nullptr;
+    {
+        std::u16string s1, s2;
+        DWORD perr = 0;
+        if (!probe_copy_wstr(lpString1, s1, 1024, &perr)) {
+            tt_set_last_error(perr);
+            return FALSE;
+        }
+        if (lpString2 && !probe_copy_wstr(lpString2, s2, 1024, &perr)) {
+            tt_set_last_error(perr);
+            return FALSE;
+        }
+        std::string a1, a2;
+        if (!tt_u16_to_acp(s1, a1)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        if (lpString2 && !tt_u16_to_acp(s2, a2)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        size_t n1 = a1.size() + 1;
+        size_t n2 = lpString2 ? (a2.size() + 1) : 1;
+        sc.ptr = (BYTE *)tt_heap_alloc(n1 + n2 + 8, true);
+        if (!sc.ptr) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        sc.cap = n1 + n2 + 8;
+        g1 = (char *)sc.ptr;
+        g2 = (char *)(sc.ptr + n1);
+        memcpy(g1, a1.c_str(), n1);
+        if (lpString2) memcpy(g2, a2.c_str(), n2);
+        else g2[0] = 0;
     }
-    if (lpString2 && !probe_copy_wstr(lpString2, s2, 1024, &perr)) {
-        tt_set_last_error(perr);
-        return FALSE;
-    }
-    std::string a1, a2;
-    if (!tt_u16_to_acp(s1, a1)) {
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return FALSE;
-    }
-    if (lpString2 && !tt_u16_to_acp(s2, a2)) {
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return FALSE;
-    }
-
-    /* Put ANSI strings in guest-heap scratch before invoking guest callback */
-    size_t n1 = a1.size() + 1;
-    size_t n2 = lpString2 ? (a2.size() + 1) : 1;
-    GuestScratch sc(n1 + n2 + 8);
-    if (!sc) {
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return FALSE;
-    }
-    char *g1 = (char *)sc.ptr;
-    char *g2 = (char *)(sc.ptr + n1);
-    memcpy(g1, a1.c_str(), n1);
-    if (lpString2) memcpy(g2, a2.c_str(), n2);
-    else g2[0] = 0;
+    tt::UnwindUndo sc_undo(sc.ptr, [](void *p) { tt_heap_free(p); });
 
     switch (dwCallbackType) {
     case 0: /* BOOL (WINAPI *)(LPSTR) */
-        return ((BOOL (WINAPI *)(char *))lpEnumProc)(g1);
+        { tt::AppCall app; return ((BOOL (WINAPI *)(char *))lpEnumProc)(g1); }
     case 1: /* BOOL (WINAPI *)(LPSTR, DWORD) */
-        return ((BOOL (WINAPI *)(char *, DWORD))lpEnumProc)(g1, dwValue1);
+        { tt::AppCall app; return ((BOOL (WINAPI *)(char *, DWORD))lpEnumProc)(g1, dwValue1); }
     case 2: /* BOOL (WINAPI *)(LPSTR, LPARAM) */
-        return ((BOOL (WINAPI *)(char *, LPARAM))lpEnumProc)(g1, lParam);
+        { tt::AppCall app; return ((BOOL (WINAPI *)(char *, LPARAM))lpEnumProc)(g1, lParam); }
     case 3: /* BOOL (WINAPI *)(DWORD, LPSTR, LPSTR, DWORD, LONG_PTR) */
-        return ((BOOL (WINAPI *)(DWORD, char *, char *, DWORD, LONG_PTR))lpEnumProc)(dwValue1, g1, g2, dwValue2, (LONG_PTR)lParam);
+        { tt::AppCall app; return ((BOOL (WINAPI *)(DWORD, char *, char *, DWORD, LONG_PTR))lpEnumProc)(dwValue1, g1, g2, dwValue2, (LONG_PTR)lParam); }
     default:
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -2845,6 +2854,7 @@ struct IoRingSqe {
 };
 
 struct IoRingObj {
+    std::atomic<uint32_t> refs{ 1 };
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     DWORD version = 300;
     IORING_CREATE_FLAGS_W flags{};
@@ -2855,19 +2865,36 @@ struct IoRingObj {
     std::vector<IORING_BUFFER_INFO_W> reg_bufs;
     std::deque<IoRingSqe> sq;
     std::deque<IORING_CQE_W> cq;
+    void add_ref() { refs.fetch_add(1, std::memory_order_relaxed); }
+    void release() { if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete this; }
     ~IoRingObj() { pthread_mutex_destroy(&mu); }
 };
 
+class IoRingRef {
+    IoRingObj *p_ = nullptr;
+public:
+    IoRingRef() = default;
+    explicit IoRingRef(IoRingObj *p) : p_(p) {}
+    IoRingRef(const IoRingRef &o) : p_(o.p_) { if (p_) p_->add_ref(); }
+    IoRingRef(IoRingRef &&o) noexcept : p_(o.p_) { o.p_ = nullptr; }
+    IoRingRef &operator=(const IoRingRef &o) { if (this != &o) { if (o.p_) o.p_->add_ref(); if (p_) p_->release(); p_ = o.p_; } return *this; }
+    IoRingRef &operator=(IoRingRef &&o) noexcept { if (this != &o) { if (p_) p_->release(); p_ = o.p_; o.p_ = nullptr; } return *this; }
+    ~IoRingRef() { if (p_) p_->release(); }
+    IoRingObj *get() const { return p_; }
+    IoRingObj *operator->() const { return p_; }
+    explicit operator bool() const { return p_ != nullptr; }
+};
+
 static pthread_mutex_t g_ioring_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_map<uintptr_t, std::shared_ptr<IoRingObj>> g_ioring_map;
+static std::unordered_map<uintptr_t, IoRingRef> g_ioring_map;
 static uintptr_t g_ioring_next_id = 0x1002u; /* monotonic opaque IDs with bit 1 set */
 
-static std::shared_ptr<IoRingObj> ioring_get(HANDLE h)
+static IoRingRef ioring_get(HANDLE h)
 {
-    if (!h) return nullptr;
+    if (!h) return {};
     pthread_mutex_lock(&g_ioring_lock);
     auto it = g_ioring_map.find((uintptr_t)h);
-    std::shared_ptr<IoRingObj> o = (it != g_ioring_map.end()) ? it->second : nullptr;
+    IoRingRef o = (it != g_ioring_map.end()) ? it->second : IoRingRef{};
     pthread_mutex_unlock(&g_ioring_lock);
     return o;
 }
@@ -2905,7 +2932,9 @@ static WINAPI HRESULT_W705 tt_CreateIoRing(DWORD version, IORING_CREATE_FLAGS_W 
     if (version != 1 && version != 2 && version != 3 && version != 4 && version != 300 && version != 400)
         return (HRESULT_W705)0x80460003; /* IORING_E_VERSION_NOT_SUPPORTED */
     if (flags.Required != 0) return (HRESULT_W705)0x80460001; /* IORING_E_REQUIRED_FLAG_NOT_SUPPORTED */
-    auto o = std::make_shared<IoRingObj>();
+    IoRingObj *raw = new (std::nothrow) IoRingObj();
+    if (!raw) return (HRESULT_W705)0x8007000E; /* E_OUTOFMEMORY */
+    IoRingRef o(raw);
     o->version = version;
     o->flags = flags;
     o->sq_cap = sqSize ? std::min<UINT32>(sqSize, 65536u) : 64u;
@@ -2921,7 +2950,7 @@ static WINAPI HRESULT_W705 tt_CreateIoRing(DWORD version, IORING_CREATE_FLAGS_W 
 static WINAPI HRESULT_W705 tt_CloseIoRing(HANDLE h)
 {
     if (!h) return (HRESULT_W705)0x80070057;
-    std::shared_ptr<IoRingObj> o;
+    IoRingRef o;
     pthread_mutex_lock(&g_ioring_lock);
     auto it = g_ioring_map.find((uintptr_t)h);
     if (it != g_ioring_map.end()) { o = std::move(it->second); g_ioring_map.erase(it); }
@@ -2935,13 +2964,14 @@ static WINAPI HRESULT_W705 tt_GetIoRingInfo(HANDLE h, IORING_INFO_W *info)
     if (!info || !tt_mem_writable(info, sizeof(*info))) return (HRESULT_W705)0x80070057;
     auto o = ioring_get(h);
     if (!o) return (HRESULT_W705)0x80070006;
+    IORING_INFO_W snap{};
     pthread_mutex_lock(&o->mu);
-    info->IoRingVersion = o->version;
-    info->Flags = o->flags;
-    info->SubmissionQueueSize = o->sq_cap;
-    info->CompletionQueueSize = o->cq_cap;
+    snap.IoRingVersion = o->version;
+    snap.Flags = o->flags;
+    snap.SubmissionQueueSize = o->sq_cap;
+    snap.CompletionQueueSize = o->cq_cap;
     pthread_mutex_unlock(&o->mu);
-    return 0;
+    return tt_poke_copy(info, &snap, sizeof snap) ? 0 : (HRESULT_W705)0x80070057;
 }
 
 static WINAPI HRESULT_W705 tt_SetIoRingCompletionEvent(HANDLE h, HANDLE hEvent)
@@ -3169,15 +3199,16 @@ static WINAPI HRESULT_W705 tt_PopIoRingCompletion(HANDLE h, IORING_CQE_W *cqe)
     if (!cqe || !tt_mem_writable(cqe, sizeof(*cqe))) return (HRESULT_W705)0x80070057;
     auto o = ioring_get(h);
     if (!o) return (HRESULT_W705)0x80070006;
+    IORING_CQE_W snap{};
     pthread_mutex_lock(&o->mu);
     if (o->cq.empty()) {
         pthread_mutex_unlock(&o->mu);
         return 1; /* S_FALSE: no completion ready */
     }
-    *cqe = o->cq.front();
+    snap = o->cq.front();
     o->cq.pop_front();
     pthread_mutex_unlock(&o->mu);
-    return 0;
+    return tt_poke_copy(cqe, &snap, sizeof snap) ? 0 : (HRESULT_W705)0x80070057;
 }
 
 /* ---- 2. File2 / File3 / ShortNames / GetFileInformationByName (9 shared APIs) ---- */
