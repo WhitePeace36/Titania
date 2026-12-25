@@ -20,13 +20,16 @@
 #include "ui.h"
 #include "user.h"
 #include "util/ascii.h"
+#include "util/call_refs.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
 #include "util/file_url.h"
 #include "util/guest_probe.h"
 #include "util/locked_copy.h"
 #include "util/disp_table.h"
 #include "util/oleaut_decl.h"
 #include "util/str_conv.h"
+#include "util/unwind_undo.h"
 #include <algorithm>
 #include <cstring>
 #include <memory>
@@ -997,18 +1000,80 @@ template <class T> static void safe_release(T *p)
     }
 }
 
-/* Host-refcounted handle around a single guest COM ref: copying under a mutex
- * bumps only std::shared_ptr's atomic counter (ZERO guest COM calls under locks).
- * Always drop the last SharedGuest<T> outside any host mutex so safe_release runs off-lock. */
-template <class T> using SharedGuest = std::shared_ptr<T>;
+/* Host-refcounted handle around a single guest COM ref backed by tt::ComBoxNode<T>:
+ * copying under a mutex bumps only the atomic counter (ZERO guest COM calls under locks).
+ * detach() lets callers transfer ownership into tt::CallRefs so SEH unwinds never leak. */
+template <class T>
+class SharedGuest {
+    tt::ComBoxNode<T> *n_ = nullptr;
+public:
+    SharedGuest() = default;
+    SharedGuest(std::nullptr_t) noexcept {}
+    explicit SharedGuest(tt::ComBoxNode<T> *n) noexcept : n_(n) {}
+    SharedGuest(const SharedGuest &o) : n_(o.n_) { if (n_) n_->pin(); }
+    SharedGuest(SharedGuest &&o) noexcept : n_(o.n_) { o.n_ = nullptr; }
+    SharedGuest &operator=(const SharedGuest &o)
+    {
+        if (n_ != o.n_) {
+            tt::ComBoxNode<T> *old = n_;
+            n_ = o.n_;
+            if (n_) n_->pin();
+            if (old) old->release();
+        }
+        return *this;
+    }
+    SharedGuest &operator=(SharedGuest &&o) noexcept
+    {
+        if (this != &o) {
+            tt::ComBoxNode<T> *old = n_;
+            n_ = o.n_;
+            o.n_ = nullptr;
+            if (old) old->release();
+        }
+        return *this;
+    }
+    ~SharedGuest() { reset(); }
+    void reset()
+    {
+        tt::ComBoxNode<T> *old = n_;
+        n_ = nullptr;
+        if (old) old->release();
+    }
+    tt::ComBoxNode<T> *detach() noexcept
+    {
+        tt::ComBoxNode<T> *r = n_;
+        n_ = nullptr;
+        return r;
+    }
+    explicit operator bool() const { return n_ != nullptr; }
+    T *get() const { return n_ ? n_->ptr : nullptr; }
+    T *operator->() const { return n_ ? n_->ptr : nullptr; }
+};
 
 template <class T>
 static SharedGuest<T> make_shared_guest(T *raw, bool addref)
 {
     if (!raw) return {};
-    if (addref) safe_addref(raw);
-    return SharedGuest<T>(raw, [](T *p) { safe_release(p); });
+    return SharedGuest<T>(addref ? tt::ComBoxNode<T>::retain(raw) : tt::ComBoxNode<T>::adopt(raw));
 }
+
+template <class T>
+static T *take_guest(tt::CallRefs &refs, SharedGuest<T> &g)
+{
+    tt::ComBoxNode<T> *n = g.detach();
+    if (!n) return nullptr;
+    refs.hold(n, [](void *p) { static_cast<tt::ComBoxNode<T> *>(p)->release(); });
+    return n->ptr;
+}
+
+template <class T>
+static void drop_guest_box(void *p)
+{
+    static_cast<tt::ComBoxNode<T> *>(p)->release();
+}
+
+static void release_unk_safe(void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
+static void free_bstr_ie(void *p) { tt_SysFreeString(static_cast<WCHAR *>(p)); }
 
 static WCHAR *alloc_bstr(const std::u16string &s)
 {
@@ -1482,19 +1547,16 @@ public:
     HRESULT WINAPI Invoke(void *inst, LONG id, WORD flags, DISPPARAMS_ie *dp, VAR_ie *res, void *ei, UINT *ae) override
     {
         if (!inst || !tt_probe_com_iface(inst, 3, true)) return E_INVALIDARG;
+        tt::CallRefs refs;
         IWebBrowser2_ie *wb = nullptr;
         HRESULT hr;
         { tt::AppCall app; hr = static_cast<tt::IUnknown *>(inst)->QueryInterface(IID_IWebBrowser2_ie, (void **)&wb); }
         if (FAILED(hr) || !wb) return FAILED(hr) ? hr : E_NOINTERFACE;
-        if (!tt_probe_com_iface(wb, 71, true)) {
-            if (tt_probe_com_iface(wb, 3, true)) { tt::AppCall app; wb->Release(); }
-            return E_INVALIDARG;
-        }
-        hr = tt::disp_invoke(kWebBrowserTable, wb, id, 0, flags,
-                             reinterpret_cast<DISPPARAMS *>(dp), reinterpret_cast<VARIANT *>(res),
-                             static_cast<EXCEPINFO *>(ei), ae);
-        { tt::AppCall app; wb->Release(); }
-        return hr;
+        refs.hold(wb, release_unk_safe);
+        if (!tt_probe_com_iface(wb, 71, true)) return E_INVALIDARG;
+        return tt::disp_invoke(kWebBrowserTable, wb, id, 0, flags,
+                               reinterpret_cast<DISPPARAMS *>(dp), reinterpret_cast<VARIANT *>(res),
+                               static_cast<EXCEPINFO *>(ei), ae);
     }
     HRESULT WINAPI GetDocumentation(LONG, WCHAR **, WCHAR **, DWORD *, WCHAR **) override { return E_NOTIMPL; }
     HRESULT WINAPI GetDllEntry(LONG, int, WCHAR **, WCHAR **, WORD *) override { return E_NOTIMPL; }
@@ -1836,8 +1898,19 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
 
     struct SelfPin {
         WebBrowserImpl *w;
-        explicit SelfPin(WebBrowserImpl *p) : w(p) { w->inner_addref(); }
-        ~SelfPin() { w->inner_release(); }
+        tt::UnwindUndo undo_;
+        __attribute__((always_inline)) explicit SelfPin(WebBrowserImpl *p)
+            : w(p), undo_(static_cast<void *>(p), [](void *x) { static_cast<WebBrowserImpl *>(x)->inner_release(); })
+        {
+            w->inner_addref();
+        }
+        __attribute__((always_inline)) ~SelfPin()
+        {
+            undo_.end();
+            w->inner_release();
+        }
+        SelfPin(const SelfPin &) = delete;
+        SelfPin &operator=(const SelfPin &) = delete;
     };
 
     HWND ensure_hwnd_off_lock(HWND parent)
@@ -2009,9 +2082,9 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                 kContents, 0x1011u /* STGM_CREATE|STGM_WRITE|STGM_SHARE_EXCLUSIVE */, 0, 0, &stm);
         }
         if (FAILED(hr) || !stm) return FAILED(hr) ? hr : E_FAIL;
-        hr = save_control_stream(stm, TRUE);
-        { tt::AppCall app; static_cast<tt::IUnknown *>(stm)->Release(); }
-        return hr;
+        tt::CallRefs refs;
+        refs.hold(stm, release_unk_safe);
+        return save_control_stream(stm, TRUE);
     }
     HRESULT save_page(void *stream)
     {
@@ -3714,11 +3787,22 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         SelfPin pin(this);
         auto sinks = snapshot_sinks();
         if (sinks.empty()) return;
+        tt::CallRefs refs;
+        IDispatch_ie *stack_arr[8];
+        IDispatch_ie **arr = stack_arr;
+        size_t n = sinks.size();
+        if (n > 8) {
+            arr = static_cast<IDispatch_ie **>(malloc(n * sizeof(IDispatch_ie *)));
+            if (!arr) return;
+            refs.hold(arr, free);
+        }
+        for (size_t i = 0; i < n; i++) arr[i] = take_guest(refs, sinks[i]);
         DISPPARAMS_ie dp{};
         dp.rgvarg = cArgs ? args : nullptr;
         dp.cArgs = cArgs;
-        for (auto &s : sinks) {
-            if (s && tt_probe_com_iface(s.get(), 7, true)) {
+        for (size_t i = 0; i < n; i++) {
+            IDispatch_ie *s = arr[i];
+            if (s && tt_probe_com_iface(s, 7, true)) {
                 tt::AppCall app;
                 s->Invoke(dispid, GUID_NULL_ie, 0, 1 /* DISPATCH_METHOD */, &dp, nullptr, nullptr, nullptr);
             }
@@ -3735,12 +3819,13 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
 
     void fire_bstr_event(LONG dispid, const std::u16string &s)
     {
+        tt::CallRefs refs;
         WCHAR *b = alloc_bstr(s);
+        if (b) refs.hold(b, free_bstr_ie);
         VAR_ie a{};
         a.vt = VT_BSTR;
         a.bstr = b;
         fire_event(dispid, &a, 1);
-        tt_SysFreeString(b);
     }
 
     void fire_command_state(DWORD cmd, bool enabled)
@@ -3762,8 +3847,11 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
     void fire_before_navigate2(const std::u16string &url, LONG flags, const std::u16string &headers, bool &cancelled)
     {
         cancelled = false;
+        tt::CallRefs refs;
         WCHAR *burl = alloc_bstr(url);
+        if (burl) refs.hold(burl, free_bstr_ie);
         WCHAR *bhdr = headers.empty() ? nullptr : alloc_bstr(headers);
+        if (bhdr) refs.hold(bhdr, free_bstr_ie);
         VAR_ie vUrl{}, vFlags{}, vFrame{}, vPostEmpty{}, vPostRef{}, vHeaders{};
         vUrl.vt = VT_BSTR; vUrl.bstr = burl;
         vFlags.vt = VT_I4; vFlags.i4 = flags;
@@ -3783,25 +3871,26 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         a[6].vt = VT_DISPATCH;           a[6].p = static_cast<IDispatch_ie *>(this);
         fire_event(DISPID_BEFORENAVIGATE2_ie, a, 7);
         cancelled = (cancel != VARIANT_FALSE_ie);
-        tt_SysFreeString(burl);
-        if (bhdr) tt_SysFreeString(bhdr);
     }
 
     void fire_nav_url_event(LONG dispid, const std::u16string &url)
     {
+        tt::CallRefs refs;
         WCHAR *burl = alloc_bstr(url);
+        if (burl) refs.hold(burl, free_bstr_ie);
         VAR_ie vUrl{};
         vUrl.vt = VT_BSTR; vUrl.bstr = burl;
         VAR_ie a[2]{};
         a[0].vt = VT_VARIANT | VT_BYREF; a[0].pvar = &vUrl;
         a[1].vt = VT_DISPATCH;           a[1].p = static_cast<IDispatch_ie *>(this);
         fire_event(dispid, a, 2);
-        tt_SysFreeString(burl);
     }
 
     void fire_navigate_error(const std::u16string &url, LONG status_code)
     {
+        tt::CallRefs refs;
         WCHAR *burl = alloc_bstr(url);
+        if (burl) refs.hold(burl, free_bstr_ie);
         VAR_ie vUrl{}, vFrame{}, vStatus{};
         vUrl.vt = VT_BSTR; vUrl.bstr = burl;
         vFrame.vt = VT_BSTR; vFrame.bstr = nullptr;
@@ -3814,7 +3903,6 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         a[3].vt = VT_VARIANT | VT_BYREF; a[3].pvar = &vUrl;
         a[4].vt = VT_DISPATCH;           a[4].p = static_cast<IDispatch_ie *>(this);
         fire_event(DISPID_NAVIGATEERROR_ie, a, 5);
-        tt_SysFreeString(burl);
     }
 
     void fire_window_closing()
@@ -3826,9 +3914,9 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         fire_event(DISPID_WINDOWCLOSING_ie, a, 2);
     }
 
-    bool query_ambient(const SharedGuest<IDispatch_ie> &disp, LONG dispid, bool pass_arg_err, VAR_ie *res_out)
+    bool query_ambient(IDispatch_ie *disp, LONG dispid, bool pass_arg_err, VAR_ie *res_out)
     {
-        if (!disp || !tt_probe_com_iface(disp.get(), 7, true)) return false;
+        if (!disp || !tt_probe_com_iface(disp, 7, true)) return false;
         DISPPARAMS_ie dp{};
         VAR_ie res{};
         UINT arg_err = 0;
@@ -3845,22 +3933,24 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
     HRESULT on_ambient_property_change(LONG dispID)
     {
         SelfPin pin(this);
+        tt::CallRefs refs;
         SharedGuest<IDispatch_ie> amb;
         { tt::ScopedLock lk(mu_); amb = host_ambient_; }
-        if (!amb) {
+        IDispatch_ie *amb_p = take_guest(refs, amb);
+        if (!amb_p) {
             if (dispID == DISPID_AMBIENT_SILENT_ie) { tt::ScopedLock lk(mu_); silent_ = false; }
             else if (dispID == DISPID_AMBIENT_OFFLINEIFNOTCONN_ie) { tt::ScopedLock lk(mu_); offline_ = false; }
             return S_OK;
         }
         if (dispID == DISPID_AMBIENT_SILENT_ie) {
             VAR_ie r{};
-            if (query_ambient(amb, DISPID_AMBIENT_SILENT_ie, false, &r) && r.vt == VT_BOOL) {
+            if (query_ambient(amb_p, DISPID_AMBIENT_SILENT_ie, false, &r) && r.vt == VT_BOOL) {
                 tt::ScopedLock lk(mu_);
                 silent_ = (r.i2 != 0);
             }
         } else if (dispID == DISPID_AMBIENT_OFFLINEIFNOTCONN_ie) {
             VAR_ie r{};
-            if (query_ambient(amb, DISPID_AMBIENT_OFFLINEIFNOTCONN_ie, false, &r) && r.vt == VT_BOOL) {
+            if (query_ambient(amb_p, DISPID_AMBIENT_OFFLINEIFNOTCONN_ie, false, &r) && r.vt == VT_BOOL) {
                 tt::ScopedLock lk(mu_);
                 offline_ = (r.i2 != 0);
             }
@@ -3868,9 +3958,9 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         return S_OK;
     }
 
-    void exec_container_i4(const SharedGuest<IOleCommandTarget_ie> &ct, DWORD cmd, DWORD opt, int32_t val)
+    void exec_container_i4(IOleCommandTarget_ie *ct, DWORD cmd, DWORD opt, int32_t val)
     {
-        if (!ct || !tt_probe_com_iface(ct.get(), 5, true)) return;
+        if (!ct || !tt_probe_com_iface(ct, 5, true)) return;
         VAR_ie v{};
         v.vt = VT_I4;
         v.i4 = val;
@@ -3878,9 +3968,9 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         ct->Exec(nullptr, cmd, opt, &v, nullptr);
     }
 
-    void call_get_host_info(const SharedGuest<IDocHostUIHandler_ie> &hui)
+    void call_get_host_info(IDocHostUIHandler_ie *hui)
     {
-        if (!hui || !tt_probe_com_iface(hui.get(), 5, true)) return;
+        if (!hui || !tt_probe_com_iface(hui, 5, true)) return;
         DOCHOSTUIINFO_ie info{};
         info.cbSize = sizeof(info);
         HRESULT hr;
@@ -3899,6 +3989,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         if (pClientSite && !tt_probe_com_iface(pClientSite, 3, true)) return E_INVALIDARG;
 
         if (!pClientSite) {
+            tt::CallRefs refs;
             bool stop_initial = false;
             SharedGuest<IOleCommandTarget_ie> ct;
             std::shared_ptr<NavFetchJob> old_fetch;
@@ -3916,10 +4007,11 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                 ui_active_ = false;
                 doc_ui_active_ = false;
             }
+            auto *ct_p = take_guest(refs, ct);
             cancel_fetch_job(old_fetch);
             if (stop_initial) {
-                if (ct) {
-                    exec_container_i4(ct, OLECMDID_SETDOWNLOADSTATE_ie, 0, 0);
+                if (ct_p) {
+                    exec_container_i4(ct_p, OLECMDID_SETDOWNLOADSTATE_ie, 0, 0);
                     fire_event(DISPID_DOWNLOADCOMPLETE_ie, nullptr, 0);
                 }
                 fire_command_state(CSC_NAVIGATEBACK_ie, false);
@@ -3963,26 +4055,35 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             return S_OK;
         }
 
-        /* Attaching or replacing a non-null client site (all guest COM calls off-lock). */
+        /* Attaching or replacing a non-null client site (all guest COM calls off-lock, unwind-safe). */
         bool had_site = false;
         { tt::ScopedLock lk(mu_); had_site = (bool)site_; }
 
-        SharedGuest<IOleClientSite_ie> new_site = make_shared_guest(pClientSite, true);
-        SharedGuest<IOleContainer_ie> new_cont;
-        SharedGuest<IOleCommandTarget_ie> new_ct;
+        tt::CallRefs refs;
+        auto hold_raw = [&](auto *raw, bool addref) {
+            using T = std::remove_pointer_t<decltype(raw)>;
+            if (!raw) return static_cast<tt::ComBoxNode<T> *>(nullptr);
+            auto *n = addref ? tt::ComBoxNode<T>::retain(raw) : tt::ComBoxNode<T>::adopt(raw);
+            if (n) refs.hold(n, drop_guest_box<T>);
+            return n;
+        };
+
+        auto *n_site = hold_raw(pClientSite, true);
+        tt::ComBoxNode<IOleContainer_ie> *n_cont = nullptr;
+        tt::ComBoxNode<IOleCommandTarget_ie> *n_ct = nullptr;
         if (!had_site || is_restore) {
             if (tt_probe_com_iface(pClientSite, 6, true)) {
                 IOleContainer_ie *raw_c = nullptr;
                 HRESULT chr;
                 { tt::AppCall app; chr = pClientSite->GetContainer(&raw_c); }
                 if (SUCCEEDED(chr) && raw_c) {
-                    new_cont = make_shared_guest(raw_c, false);
+                    n_cont = hold_raw(raw_c, false);
                     if (tt_probe_com_iface(raw_c, 3, true)) {
                         void *ct_raw = nullptr;
                         HRESULT qhr;
                         { tt::AppCall app; qhr = raw_c->QueryInterface(IID_IOleCommandTarget_ie, &ct_raw); }
                         if (SUCCEEDED(qhr) && ct_raw)
-                            new_ct = make_shared_guest(static_cast<IOleCommandTarget_ie *>(ct_raw), false);
+                            n_ct = hold_raw(static_cast<IOleCommandTarget_ie *>(ct_raw), false);
                     }
                 }
             }
@@ -3995,31 +4096,37 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             return SUCCEEDED(qhr) ? p : nullptr;
         };
 
-        SharedGuest<IOleInPlaceSite_ie> new_ips = make_shared_guest(static_cast<IOleInPlaceSite_ie *>(qi_site(IID_IOleInPlaceSite_ie)), false);
-        SharedGuest<IOleInPlaceSiteEx_ie> new_ipex = make_shared_guest(static_cast<IOleInPlaceSiteEx_ie *>(qi_site(IID_IOleInPlaceSiteEx_ie)), false);
-        SharedGuest<IDispatch_ie> new_amb = make_shared_guest(static_cast<IDispatch_ie *>(qi_site(IID_IDispatch_ie)), false);
-        SharedGuest<IOleControlSite_ie> new_cs = make_shared_guest(static_cast<IOleControlSite_ie *>(qi_site(IID_IOleControlSite_ie)), false);
-        SharedGuest<IDocHostUIHandler_ie> new_hui = make_shared_guest(static_cast<IDocHostUIHandler_ie *>(qi_site(IID_IDocHostUIHandler_ie)), false);
-        SharedGuest<IDocHostUIHandler2_ie> new_hui2 = make_shared_guest(static_cast<IDocHostUIHandler2_ie *>(qi_site(IID_IDocHostUIHandler2_ie)), false);
-        SharedGuest<IServiceProvider_ie> new_sp = make_shared_guest(static_cast<IServiceProvider_ie *>(qi_site(IID_IServiceProvider_ie)), false);
+        auto *n_ips  = hold_raw(static_cast<IOleInPlaceSite_ie *>(qi_site(IID_IOleInPlaceSite_ie)), false);
+        auto *n_ipex = hold_raw(static_cast<IOleInPlaceSiteEx_ie *>(qi_site(IID_IOleInPlaceSiteEx_ie)), false);
+        auto *n_amb  = hold_raw(static_cast<IDispatch_ie *>(qi_site(IID_IDispatch_ie)), false);
+        auto *n_cs   = hold_raw(static_cast<IOleControlSite_ie *>(qi_site(IID_IOleControlSite_ie)), false);
+        auto *n_hui  = hold_raw(static_cast<IDocHostUIHandler_ie *>(qi_site(IID_IDocHostUIHandler_ie)), false);
+        auto *n_hui2 = hold_raw(static_cast<IDocHostUIHandler2_ie *>(qi_site(IID_IDocHostUIHandler2_ie)), false);
+        auto *n_sp   = hold_raw(static_cast<IServiceProvider_ie *>(qi_site(IID_IServiceProvider_ie)), false);
 
         HWND parent_hwnd = nullptr;
-        if (new_ips && tt_probe_com_iface(new_ips.get(), 4, true)) {
+        if (n_ips && tt_probe_com_iface(n_ips->ptr, 4, true)) {
             tt::AppCall app;
-            new_ips->GetWindow(&parent_hwnd);
+            n_ips->ptr->GetWindow(&parent_hwnd);
         }
 
         bool off = false, sil = false;
         VAR_ie vr{};
-        if (query_ambient(new_amb, DISPID_AMBIENT_OFFLINEIFNOTCONN_ie, false, &vr) && vr.vt == VT_BOOL)
+        if (n_amb && query_ambient(n_amb->ptr, DISPID_AMBIENT_OFFLINEIFNOTCONN_ie, false, &vr) && vr.vt == VT_BOOL)
             off = (vr.i2 != 0);
         vr = VAR_ie{};
-        if (query_ambient(new_amb, DISPID_AMBIENT_SILENT_ie, false, &vr) && vr.vt == VT_BOOL)
+        if (n_amb && query_ambient(n_amb->ptr, DISPID_AMBIENT_SILENT_ie, false, &vr) && vr.vt == VT_BOOL)
             sil = (vr.i2 != 0);
 
         ensure_hwnd_off_lock(parent_hwnd);
 
-        /* Swap state under lock; old SharedGuest locals drop off-lock. */
+        /* Swap state under lock; transfer ownership out of refs and move old refs into refs so off-lock drops are unwind-safe. */
+        auto adopt_node = [&](auto *node) {
+            using NodeT = std::remove_pointer_t<decltype(node)>;
+            using ElemT = std::remove_pointer_t<decltype(node->ptr)>;
+            if (node) refs.give(node);
+            return SharedGuest<ElemT>(static_cast<NodeT *>(node));
+        };
         SharedGuest<IOleClientSite_ie> o1, o1s;
         SharedGuest<IOleContainer_ie> o2;
         SharedGuest<IOleCommandTarget_ie> o3;
@@ -4033,25 +4140,29 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         bool inc_net = false;
         {
             tt::ScopedLock lk(mu_);
-            o1 = std::move(site_); site_ = std::move(new_site);
+            o1 = std::move(site_); site_ = adopt_node(n_site);
             o1s = std::move(saved_site_); /* Never hold an extra strong ref in saved_site_ while attached */
             if (!had_site || is_restore) {
-                o2 = std::move(container_); container_ = std::move(new_cont);
-                o3 = std::move(container_olecmd_); container_olecmd_ = std::move(new_ct);
+                o2 = std::move(container_); container_ = adopt_node(n_cont);
+                o3 = std::move(container_olecmd_); container_olecmd_ = adopt_node(n_ct);
             }
-            o4 = std::move(inplace_site_); inplace_site_ = std::move(new_ips);
-            o5 = std::move(inplace_site_ex_); inplace_site_ex_ = std::move(new_ipex);
-            o8 = std::move(control_site_); control_site_ = std::move(new_cs);
-            o9 = std::move(host_ui_); host_ui_ = std::move(new_hui);
-            o10 = std::move(host_ui2_); host_ui2_ = std::move(new_hui2);
-            o11 = std::move(host_sp_); host_sp_ = std::move(new_sp);
-            o12 = std::move(host_ambient_); host_ambient_ = std::move(new_amb);
+            o4 = std::move(inplace_site_); inplace_site_ = adopt_node(n_ips);
+            o5 = std::move(inplace_site_ex_); inplace_site_ex_ = adopt_node(n_ipex);
+            o8 = std::move(control_site_); control_site_ = adopt_node(n_cs);
+            o9 = std::move(host_ui_); host_ui_ = adopt_node(n_hui);
+            o10 = std::move(host_ui2_); host_ui2_ = adopt_node(n_hui2);
+            o11 = std::move(host_sp_); host_sp_ = adopt_node(n_sp);
+            o12 = std::move(host_ambient_); host_ambient_ = adopt_node(n_amb);
             offline_ = off;
             silent_ = sil;
             ever_sited_ = true;
             persist_dirty_ = true;
             if (!has_net_session_) { has_net_session_ = true; inc_net = true; }
         }
+        (void)take_guest(refs, o1); (void)take_guest(refs, o1s); (void)take_guest(refs, o2);
+        (void)take_guest(refs, o3); (void)take_guest(refs, o4); (void)take_guest(refs, o5);
+        (void)take_guest(refs, o8); (void)take_guest(refs, o9); (void)take_guest(refs, o10);
+        (void)take_guest(refs, o11); (void)take_guest(refs, o12);
         if (inc_net) tt_ieframe_net_session_count(1);
         return S_OK;
     }
@@ -4059,6 +4170,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
     HRESULT deactivate_ui()
     {
         SelfPin pin(this);
+        tt::CallRefs refs;
         SharedGuest<IOleInPlaceFrame_ie> fr;
         SharedGuest<IOleInPlaceUIWindow_ie> uiw;
         SharedGuest<IOleInPlaceSite_ie> ips;
@@ -4073,10 +4185,14 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             ips = inplace_site_;
             cs = control_site_;
         }
-        if (fr && tt_probe_com_iface(fr.get(), 9, true)) { tt::AppCall app; fr->SetActiveObject(nullptr, nullptr); }
-        if (uiw && tt_probe_com_iface(uiw.get(), 9, true)) { tt::AppCall app; uiw->SetActiveObject(nullptr, nullptr); }
-        if (ips && tt_probe_com_iface(ips.get(), 11, true)) { tt::AppCall app; ips->OnUIDeactivate(FALSE); }
-        if (cs && tt_probe_com_iface(cs.get(), 9, true)) { tt::AppCall app; cs->OnFocus(FALSE); }
+        auto *fr_p = take_guest(refs, fr);
+        auto *uiw_p = take_guest(refs, uiw);
+        auto *ips_p = take_guest(refs, ips);
+        auto *cs_p = take_guest(refs, cs);
+        if (fr_p && tt_probe_com_iface(fr_p, 9, true)) { tt::AppCall app; fr_p->SetActiveObject(nullptr, nullptr); }
+        if (uiw_p && tt_probe_com_iface(uiw_p, 9, true)) { tt::AppCall app; uiw_p->SetActiveObject(nullptr, nullptr); }
+        if (ips_p && tt_probe_com_iface(ips_p, 11, true)) { tt::AppCall app; ips_p->OnUIDeactivate(FALSE); }
+        if (cs_p && tt_probe_com_iface(cs_p, 9, true)) { tt::AppCall app; cs_p->OnFocus(FALSE); }
         return S_OK;
     }
 
@@ -4084,6 +4200,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
     {
         SelfPin pin(this);
         deactivate_ui();
+        tt::CallRefs refs;
         SharedGuest<IOleInPlaceSite_ie> ips;
         SharedGuest<IOleInPlaceFrame_ie> drop_fr;
         SharedGuest<IOleInPlaceUIWindow_ie> drop_uiw;
@@ -4095,13 +4212,17 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             drop_fr = std::move(frame_);
             drop_uiw = std::move(ui_window_);
         }
-        if (ips && tt_probe_com_iface(ips.get(), 12, true)) { tt::AppCall app; ips->OnInPlaceDeactivate(); }
+        auto *ips_p = take_guest(refs, ips);
+        (void)take_guest(refs, drop_fr);
+        (void)take_guest(refs, drop_uiw);
+        if (ips_p && tt_probe_com_iface(ips_p, 12, true)) { tt::AppCall app; ips_p->OnInPlaceDeactivate(); }
         return S_OK;
     }
 
     HRESULT activate_inplace()
     {
         SelfPin pin(this);
+        tt::CallRefs refs;
         SharedGuest<IOleClientSite_ie> cs;
         SharedGuest<IOleInPlaceSite_ie> ips;
         HWND h = nullptr;
@@ -4112,39 +4233,43 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             ips = inplace_site_;
             h = hwnd_;
         }
-        if (!cs || !ips) return S_OK;
+        auto *cs_p = take_guest(refs, cs);
+        auto *ips_p = take_guest(refs, ips);
+        if (!cs_p || !ips_p) return S_OK;
 
         HRESULT hr = S_OK;
-        if (tt_probe_com_iface(ips.get(), 6, true)) { tt::AppCall app; hr = ips->CanInPlaceActivate(); }
+        if (tt_probe_com_iface(ips_p, 6, true)) { tt::AppCall app; hr = ips_p->CanInPlaceActivate(); }
         if (hr != S_OK) return E_FAIL;
 
         HWND parent = nullptr;
-        if (tt_probe_com_iface(ips.get(), 4, true)) { tt::AppCall app; ips->GetWindow(&parent); }
-        if (tt_probe_com_iface(ips.get(), 7, true)) { tt::AppCall app; ips->OnInPlaceActivate(); }
+        if (tt_probe_com_iface(ips_p, 4, true)) { tt::AppCall app; ips_p->GetWindow(&parent); }
+        if (tt_probe_com_iface(ips_p, 7, true)) { tt::AppCall app; ips_p->OnInPlaceActivate(); }
 
         IOleInPlaceFrame_ie *raw_fr = nullptr;
         IOleInPlaceUIWindow_ie *raw_uiw = nullptr;
         RECT_ie pos{}, clip{};
         OIFI_ie fi{};
         fi.cb = sizeof(fi);
-        if (tt_probe_com_iface(ips.get(), 9, true)) {
+        if (tt_probe_com_iface(ips_p, 9, true)) {
             tt::AppCall app;
-            ips->GetWindowContext(&raw_fr, &raw_uiw, &pos, &clip, &fi);
+            ips_p->GetWindowContext(&raw_fr, &raw_uiw, &pos, &clip, &fi);
         }
-        SharedGuest<IOleInPlaceFrame_ie> fr = make_shared_guest(raw_fr, false);
-        SharedGuest<IOleInPlaceUIWindow_ie> uiw = make_shared_guest(raw_uiw, false);
+        auto *n_fr = raw_fr ? tt::ComBoxNode<IOleInPlaceFrame_ie>::adopt(raw_fr) : nullptr;
+        if (n_fr) refs.hold(n_fr, drop_guest_box<IOleInPlaceFrame_ie>);
+        auto *n_uiw = raw_uiw ? tt::ComBoxNode<IOleInPlaceUIWindow_ie>::adopt(raw_uiw) : nullptr;
+        if (n_uiw) refs.hold(n_uiw, drop_guest_box<IOleInPlaceUIWindow_ie>);
 
-        if (tt_probe_com_iface(cs.get(), 7, true)) { tt::AppCall app; cs->ShowObject(); }
-        if (tt_probe_com_iface(cs.get(), 6, true)) {
+        if (tt_probe_com_iface(cs_p, 7, true)) { tt::AppCall app; cs_p->ShowObject(); }
+        if (tt_probe_com_iface(cs_p, 6, true)) {
             IOleContainer_ie *tmpc = nullptr;
             HRESULT chr;
-            { tt::AppCall app; chr = cs->GetContainer(&tmpc); }
+            { tt::AppCall app; chr = cs_p->GetContainer(&tmpc); }
             if (SUCCEEDED(chr) && tmpc) safe_release(tmpc);
         }
-        if (fr && tt_probe_com_iface(fr.get(), 4, true)) {
+        if (n_fr && tt_probe_com_iface(n_fr->ptr, 4, true)) {
             HWND fhw = nullptr;
             tt::AppCall app;
-            fr->GetWindow(&fhw);
+            n_fr->ptr->GetWindow(&fhw);
         }
         if (h) {
             typedef BOOL (WINAPI *swp_fn)(HWND, HWND, int, int, int, int, UINT);
@@ -4156,11 +4281,15 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         SharedGuest<IOleInPlaceUIWindow_ie> old_uiw;
         {
             tt::ScopedLock lk(mu_);
-            old_fr = std::move(frame_); frame_ = std::move(fr);
-            old_uiw = std::move(ui_window_); ui_window_ = std::move(uiw);
+            if (n_fr) refs.give(n_fr);
+            if (n_uiw) refs.give(n_uiw);
+            old_fr = std::move(frame_); frame_ = SharedGuest<IOleInPlaceFrame_ie>(n_fr);
+            old_uiw = std::move(ui_window_); ui_window_ = SharedGuest<IOleInPlaceUIWindow_ie>(n_uiw);
             pos_rect_ = pos;
             inplace_active_ = true;
         }
+        (void)take_guest(refs, old_fr);
+        (void)take_guest(refs, old_uiw);
         return S_OK;
     }
 
@@ -4169,6 +4298,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         SelfPin pin(this);
         HRESULT hr = activate_inplace();
         if (FAILED(hr)) return hr;
+        tt::CallRefs refs;
         SharedGuest<IOleInPlaceSite_ie> ips;
         SharedGuest<IOleInPlaceFrame_ie> fr;
         SharedGuest<IOleInPlaceUIWindow_ie> uiw;
@@ -4184,12 +4314,16 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             ctrl = control_site_;
             h = hwnd_;
         }
+        auto *ips_p = take_guest(refs, ips);
+        auto *fr_p = take_guest(refs, fr);
+        auto *uiw_p = take_guest(refs, uiw);
+        auto *ctrl_p = take_guest(refs, ctrl);
         static const WCHAR kItem[] = { 'i','t','e','m',0 };
-        if (ips && tt_probe_com_iface(ips.get(), 8, true)) { tt::AppCall app; ips->OnUIActivate(); }
-        if (fr && tt_probe_com_iface(fr.get(), 9, true)) { tt::AppCall app; fr->SetActiveObject(&inplace_active_obj_, kItem); }
-        if (uiw && tt_probe_com_iface(uiw.get(), 9, true)) { tt::AppCall app; uiw->SetActiveObject(&inplace_active_obj_, kItem); }
-        if (fr && tt_probe_com_iface(fr.get(), 11, true)) { tt::AppCall app; fr->SetMenu(nullptr, nullptr, h); }
-        if (ctrl && tt_probe_com_iface(ctrl.get(), 9, true)) { tt::AppCall app; ctrl->OnFocus(TRUE); }
+        if (ips_p && tt_probe_com_iface(ips_p, 8, true)) { tt::AppCall app; ips_p->OnUIActivate(); }
+        if (fr_p && tt_probe_com_iface(fr_p, 9, true)) { tt::AppCall app; fr_p->SetActiveObject(&inplace_active_obj_, kItem); }
+        if (uiw_p && tt_probe_com_iface(uiw_p, 9, true)) { tt::AppCall app; uiw_p->SetActiveObject(&inplace_active_obj_, kItem); }
+        if (fr_p && tt_probe_com_iface(fr_p, 11, true)) { tt::AppCall app; fr_p->SetMenu(nullptr, nullptr, h); }
+        if (ctrl_p && tt_probe_com_iface(ctrl_p, 9, true)) { tt::AppCall app; ctrl_p->OnFocus(TRUE); }
         return S_OK;
     }
 
@@ -4224,6 +4358,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
     {
         SelfPin pin(this);
         deactivate_inplace();
+        tt::CallRefs refs;
         bool stop_initial = false;
         SharedGuest<IOleCommandTarget_ie> ct;
         std::shared_ptr<NavFetchJob> old_fetch;
@@ -4235,12 +4370,13 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             old_fetch = std::move(active_fetch_);
             ct = container_olecmd_;
         }
+        auto *ct_p = take_guest(refs, ct);
         cancel_fetch_job(old_fetch);
         if (stop_initial) {
             fire_command_state(CSC_NAVIGATEBACK_ie, false);
             fire_command_state(CSC_NAVIGATEFORWARD_ie, false);
             fire_command_state(CSC_UPDATECOMMANDS_ie, false);
-            if (ct) fire_event(DISPID_DOWNLOADCOMPLETE_ie, nullptr, 0);
+            if (ct_p) fire_event(DISPID_DOWNLOADCOMPLETE_ie, nullptr, 0);
         }
 
         /* Now clear has_doc_ and move site_ -> saved_site_ (zero extra refs) for DoVerb(HIDE). */
@@ -4253,7 +4389,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                 saved_site_ = std::move(site_);
             }
         }
-        old_saved.reset();
+        (void)take_guest(refs, old_saved);
 
         /* Detach remaining site interfaces while keeping saved_site_ for DoVerb(HIDE). */
         set_client_site(nullptr, false, true);
@@ -4263,10 +4399,22 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             tt::ScopedLock lk(mu_);
             for (const auto &kv : ole_advises_) advs.push_back(kv.second);
         }
-        for (auto &a : advs) {
-            if (a && tt_probe_com_iface(a.get(), 8, true)) {
-                tt::AppCall app;
-                a->OnClose();
+        if (!advs.empty()) {
+            IAdviseSink_ie *stack_a[8];
+            IAdviseSink_ie **arr = stack_a;
+            size_t n = advs.size();
+            if (n > 8) {
+                arr = static_cast<IAdviseSink_ie **>(malloc(n * sizeof(IAdviseSink_ie *)));
+                if (arr) refs.hold(arr, free);
+                else n = 0;
+            }
+            for (size_t i = 0; i < n; i++) arr[i] = take_guest(refs, advs[i]);
+            for (size_t i = 0; i < n; i++) {
+                IAdviseSink_ie *a = arr[i];
+                if (a && tt_probe_com_iface(a, 8, true)) {
+                    tt::AppCall app;
+                    a->OnClose();
+                }
             }
         }
         return S_OK;
@@ -4291,6 +4439,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         /* Ensure a hidden message window exists off-lock (even for headless WebBrowser). */
         HWND h = ensure_hwnd_off_lock(nullptr);
 
+        tt::CallRefs refs;
         bool first = false;
         uint32_t seq = 0;
         SharedGuest<IDispatch_ie> amb;
@@ -4315,59 +4464,80 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             hui = host_ui_;
             hui2 = host_ui2_;
         }
+        auto *amb_p = take_guest(refs, amb);
+        auto *ct_p = take_guest(refs, ct);
+        auto *fr_p = take_guest(refs, fr);
+        auto *hui_p = take_guest(refs, hui);
+        auto *hui2_p = take_guest(refs, hui2);
+
+        tt::UnwindUndo nav_undo(static_cast<void *>(this), [](void *p) {
+            auto *self = static_cast<WebBrowserImpl *>(p);
+            tt::ScopedLock lk(self->mu_);
+            self->busy_ = false;
+            self->nav_pending_ = false;
+        });
 
         if (is_ie_) {
             bool cancel = false;
             fire_before_navigate2(url, 0, {}, cancel);
-            if (cancel) { tt::ScopedLock lk(mu_); nav_pending_ = false; return S_OK; }
+            if (cancel) { nav_undo.end(); tt::ScopedLock lk(mu_); nav_pending_ = false; return S_OK; }
+            nav_undo.end();
             post_wb_msg(h, WM_WB_NAVIGATE_COMPLETE, (WPARAM)seq, 0);
             return S_OK;
         }
 
         if (first) {
-            query_ambient(amb, DISPID_AMBIENT_USERMODE_ie, true, nullptr);
+            query_ambient(amb_p, DISPID_AMBIENT_USERMODE_ie, true, nullptr);
             fire_bstr_event(DISPID_PROPERTYCHANGE_ie, u"");
             bool cancel = false;
             fire_before_navigate2(url, 0, {}, cancel);
             if (cancel) {
+                nav_undo.end();
                 tt::ScopedLock lk(mu_);
                 nav_pending_ = false;
                 return S_OK;
             }
             { tt::ScopedLock lk(mu_); busy_ = true; }
             fire_event(DISPID_DOWNLOADBEGIN_ie, nullptr, 0);
-            if (ct) exec_container_i4(ct, OLECMDID_SETDOWNLOADSTATE_ie, 0, 1);
-            if (fr && tt_probe_com_iface(fr.get(), 14, true)) { tt::AppCall app; fr->EnableModeless(FALSE); }
+            if (ct_p) exec_container_i4(ct_p, OLECMDID_SETDOWNLOADSTATE_ie, 0, 1);
+            tt::UnwindUndo modeless_undo(nullptr, [](void *p) {
+                auto *f = static_cast<IOleInPlaceFrame_ie *>(p);
+                if (f && tt_probe_com_iface(f, 14, true)) { tt::AppCall app; f->EnableModeless(TRUE); }
+            });
+            if (fr_p && tt_probe_com_iface(fr_p, 14, true)) {
+                { tt::AppCall app; fr_p->EnableModeless(FALSE); }
+                modeless_undo.held(fr_p);
+            }
             fire_bstr_event(DISPID_STATUSTEXTCHANGE_ie, u"");
-            if (fr && tt_probe_com_iface(fr.get(), 13, true)) {
+            if (fr_p && tt_probe_com_iface(fr_p, 13, true)) {
                 static const WCHAR kEmpty[] = { 0 };
                 tt::AppCall app;
-                fr->SetStatusText(kEmpty);
+                fr_p->SetStatusText(kEmpty);
             }
-            call_get_host_info(hui);
-            query_ambient(amb, DISPID_AMBIENT_DLCONTROL_ie, true, nullptr);
-            query_ambient(amb, DISPID_AMBIENT_USERAGENT_ie, true, nullptr);
-            query_ambient(amb, DISPID_AMBIENT_PALETTE_ie, true, nullptr);
-            if (hui && tt_probe_com_iface(hui.get(), 14, true)) {
+            call_get_host_info(hui_p);
+            query_ambient(amb_p, DISPID_AMBIENT_DLCONTROL_ie, true, nullptr);
+            query_ambient(amb_p, DISPID_AMBIENT_USERAGENT_ie, true, nullptr);
+            query_ambient(amb_p, DISPID_AMBIENT_PALETTE_ie, true, nullptr);
+            if (hui_p && tt_probe_com_iface(hui_p, 14, true)) {
                 WCHAR *key = nullptr;
                 HRESULT khr;
-                { tt::AppCall app; khr = hui->GetOptionKeyPath(&key, 0); }
+                { tt::AppCall app; khr = hui_p->GetOptionKeyPath(&key, 0); }
                 if (SUCCEEDED(khr) && key) tt_CoTaskMemFree(key);
             }
-            if (hui2 && tt_probe_com_iface(hui2.get(), 19, true)) {
+            if (hui2_p && tt_probe_com_iface(hui2_p, 19, true)) {
                 WCHAR *key = nullptr;
                 HRESULT khr;
-                { tt::AppCall app; khr = hui2->GetOverrideKeyPath(&key, 0); }
+                { tt::AppCall app; khr = hui2_p->GetOverrideKeyPath(&key, 0); }
                 if (SUCCEEDED(khr) && key) tt_CoTaskMemFree(key);
             }
-            if (ct) {
-                if (tt_probe_com_iface(ct.get(), 4, true)) {
+            if (ct_p) {
+                if (tt_probe_com_iface(ct_p, 4, true)) {
                     OLECMD_ie cmd{ OLECMDID_SETPROGRESSTEXT_ie, 0 };
                     tt::AppCall app;
-                    ct->QueryStatus(nullptr, 1, &cmd, nullptr);
+                    ct_p->QueryStatus(nullptr, 1, &cmd, nullptr);
                 }
-                exec_container_i4(ct, OLECMDID_SETPROGRESSMAX_ie, OLECMDEXECOPT_DONTPROMPT_ie, 100);
-                exec_container_i4(ct, OLECMDID_SETPROGRESSPOS_ie, OLECMDEXECOPT_DONTPROMPT_ie, 0);
+                exec_container_i4(ct_p, OLECMDID_SETPROGRESSMAX_ie, OLECMDEXECOPT_DONTPROMPT_ie, 100);
+                exec_container_i4(ct_p, OLECMDID_SETPROGRESSPOS_ie, OLECMDEXECOPT_DONTPROMPT_ie, 0);
             }
             {
                 VAR_ie lock_v{};
@@ -4385,12 +4555,14 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             fire_command_state(CSC_NAVIGATEBACK_ie, false);
             fire_command_state(CSC_NAVIGATEFORWARD_ie, false);
             { tt::ScopedLock lk(mu_); busy_ = false; }
-            if (ct) exec_container_i4(ct, OLECMDID_SETDOWNLOADSTATE_ie, 0, 0);
-            if (fr && tt_probe_com_iface(fr.get(), 14, true)) { tt::AppCall app; fr->EnableModeless(TRUE); }
-            if (!ct) fire_event(DISPID_DOWNLOADCOMPLETE_ie, nullptr, 0);
+            if (ct_p) exec_container_i4(ct_p, OLECMDID_SETDOWNLOADSTATE_ie, 0, 0);
+            modeless_undo.end();
+            if (fr_p && tt_probe_com_iface(fr_p, 14, true)) { tt::AppCall app; fr_p->EnableModeless(TRUE); }
+            if (!ct_p) fire_event(DISPID_DOWNLOADCOMPLETE_ie, nullptr, 0);
             if (is_file) fire_progress(0, 100);
         }
 
+        nav_undo.end();
         post_wb_msg(h, WM_WB_NAVIGATE_COMPLETE, (WPARAM)seq, 0);
         return S_OK;
     }
@@ -4401,6 +4573,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         bool is_file = false, is_http = false;
         std::u16string url = normalize_nav_url(raw_url, is_file, is_http);
         HWND h = ensure_hwnd_off_lock(nullptr);
+        tt::CallRefs refs;
         std::u16string prev_url;
         SharedGuest<IDocHostUIHandler_ie> hui;
         uint32_t seq = 0;
@@ -4414,10 +4587,16 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             pending_url_ = url;
             pending_flags_ = NAV_FL_FROM_PUT_HREF | (is_http ? NAV_FL_HTTP : 0);
         }
-        if (hui && tt_probe_com_iface(hui.get(), 17, true)) {
+        auto *hui_p = take_guest(refs, hui);
+        tt::UnwindUndo nav_undo(static_cast<void *>(this), [](void *p) {
+            auto *self = static_cast<WebBrowserImpl *>(p);
+            tt::ScopedLock lk(self->mu_);
+            self->nav_pending_ = false;
+        });
+        if (hui_p && tt_probe_com_iface(hui_p, 17, true)) {
             WCHAR *out_u = nullptr;
             HRESULT thr;
-            { tt::AppCall app; thr = hui->TranslateUrl(0, (WCHAR *)url.c_str(), &out_u); }
+            { tt::AppCall app; thr = hui_p->TranslateUrl(0, (WCHAR *)url.c_str(), &out_u); }
             if (thr == S_OK && out_u) {
                 std::u16string t;
                 if (read_guest_wstr(out_u, t) && !t.empty()) {
@@ -4435,10 +4614,12 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         fire_before_navigate2(url, 0x40, hdr, cancel);
         fire_bstr_event(DISPID_PROPERTYCHANGE_ie, u"");
         if (cancel) {
+            nav_undo.end();
             tt::ScopedLock lk(mu_);
             nav_pending_ = false;
             return S_OK;
         }
+        nav_undo.end();
         post_wb_msg(h, WM_WB_NAVIGATE_COMPLETE, (WPARAM)seq, 0);
         return S_OK;
     }
@@ -4484,6 +4665,8 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                                  const std::u16string &url, bool fetch_ok,
                                  std::u16string title, std::u16string page, bool fetched)
     {
+        SelfPin pin(this);
+        tt::CallRefs refs;
         SharedGuest<IOleCommandTarget_ie> ct;
         SharedGuest<IOleInPlaceFrame_ie> fr;
         SharedGuest<IDocHostUIHandler_ie> hui;
@@ -4497,6 +4680,16 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             hui = host_ui_;
             h = hwnd_;
         }
+        auto *ct_p = take_guest(refs, ct);
+        auto *fr_p = take_guest(refs, fr);
+        auto *hui_p = take_guest(refs, hui);
+
+        tt::UnwindUndo busy_undo(static_cast<void *>(this), [](void *p) {
+            auto *self = static_cast<WebBrowserImpl *>(p);
+            tt::ScopedLock lk(self->mu_);
+            self->busy_ = false;
+            self->ready_state_ = READYSTATE_COMPLETE_ie;
+        });
 
         if (ie_mode) {
             std::u16string eff_href = url;
@@ -4505,7 +4698,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             show_navigated(seq, flags, url, std::move(page), fetched);
             {
                 tt::ScopedLock lk(mu_);
-                if (seq != nav_seq_) return;
+                if (seq != nav_seq_) { busy_undo.end(); return; }
                 current_url_ = url;
                 effective_href_ = eff_href;
                 location_name_ = title.empty() ? url : title;
@@ -4516,6 +4709,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             { tt::ScopedLock lk(mu_); ready_state_ = READYSTATE_LOADING_ie; busy_ = true; }
             fire_nav_url_event(DISPID_NAVIGATECOMPLETE2_ie, url);
             { tt::ScopedLock lk(mu_); ready_state_ = READYSTATE_COMPLETE_ie; busy_ = false; }
+            busy_undo.end();
             fire_nav_url_event(DISPID_DOCUMENTCOMPLETE_ie, url);
             return;
         }
@@ -4524,7 +4718,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
 
         {
             tt::ScopedLock lk(mu_);
-            if (seq != nav_seq_) return;
+            if (seq != nav_seq_) { busy_undo.end(); return; }
             if (!(flags & (NAV_FL_REFRESH | NAV_FL_FROM_GOBACK | NAV_FL_FROM_GOFORWARD))) {
                 if (history_.empty() || history_[history_pos_] != url) {
                     if (history_pos_ + 1 < (int)history_.size())
@@ -4547,10 +4741,10 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                            ? READYSTATE_COMPLETE_ie : READYSTATE_LOADING_ie;
         }
 
-        if (ct) {
-            exec_container_i4(ct, OLECMDID_SETPROGRESSMAX_ie, OLECMDEXECOPT_DONTPROMPT_ie, 100);
-            exec_container_i4(ct, OLECMDID_SETPROGRESSPOS_ie, OLECMDEXECOPT_DONTPROMPT_ie, 0);
-            exec_container_i4(ct, OLECMDID_SETDOWNLOADSTATE_ie, OLECMDEXECOPT_DONTPROMPT_ie, 1);
+        if (ct_p) {
+            exec_container_i4(ct_p, OLECMDID_SETPROGRESSMAX_ie, OLECMDEXECOPT_DONTPROMPT_ie, 100);
+            exec_container_i4(ct_p, OLECMDID_SETPROGRESSPOS_ie, OLECMDEXECOPT_DONTPROMPT_ie, 0);
+            exec_container_i4(ct_p, OLECMDID_SETDOWNLOADSTATE_ie, OLECMDEXECOPT_DONTPROMPT_ie, 1);
         } else {
             fire_event(DISPID_DOWNLOADBEGIN_ie, nullptr, 0);
         }
@@ -4560,44 +4754,54 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             lv.i4 = 0;
             fire_event(DISPID_SETSECURELOCKICON_ie, &lv, 1);
         }
-        if (first && fr && tt_probe_com_iface(fr.get(), 14, true)) { tt::AppCall app; fr->EnableModeless(FALSE); }
+        tt::UnwindUndo modeless_undo(nullptr, [](void *p) {
+            auto *f = static_cast<IOleInPlaceFrame_ie *>(p);
+            if (f && tt_probe_com_iface(f, 14, true)) { tt::AppCall app; f->EnableModeless(TRUE); }
+        });
+        if (first && fr_p && tt_probe_com_iface(fr_p, 14, true)) {
+            { tt::AppCall app; fr_p->EnableModeless(FALSE); }
+            modeless_undo.held(fr_p);
+        }
 
         if (!(flags & NAV_FL_REFRESH)) {
             fire_command_state(CSC_NAVIGATEBACK_ie, back_en);
             fire_command_state(CSC_NAVIGATEFORWARD_ie, fwd_en);
         }
         fire_bstr_event(DISPID_STATUSTEXTCHANGE_ie, u"");
-        if (fr && tt_probe_com_iface(fr.get(), 13, true)) {
+        if (fr_p && tt_probe_com_iface(fr_p, 13, true)) {
             static const WCHAR kEmpty[] = { 0 };
             tt::AppCall app;
-            fr->SetStatusText(kEmpty);
+            fr_p->SetStatusText(kEmpty);
         }
-        if (first && fr && tt_probe_com_iface(fr.get(), 14, true)) { tt::AppCall app; fr->EnableModeless(TRUE); }
-        if (!first) call_get_host_info(hui);
+        modeless_undo.end();
+        if (first && fr_p && tt_probe_com_iface(fr_p, 14, true)) { tt::AppCall app; fr_p->EnableModeless(TRUE); }
+        if (!first) call_get_host_info(hui_p);
         fire_bstr_event(DISPID_TITLECHANGE_ie, title.empty() ? url : title);
         if (!(flags & NAV_FL_REFRESH)) fire_nav_url_event(DISPID_NAVIGATECOMPLETE2_ie, url);
-        if (first && hui && tt_probe_com_iface(hui.get(), 15, true)) {
+        if (first && hui_p && tt_probe_com_iface(hui_p, 15, true)) {
             void *dt = nullptr;
             HRESULT dhr;
-            { tt::AppCall app; dhr = hui->GetDropTarget(nullptr, &dt); }
+            { tt::AppCall app; dhr = hui_p->GetDropTarget(nullptr, &dt); }
             if (SUCCEEDED(dhr) && dt) safe_release(static_cast<tt::IUnknown *>(dt));
         }
         fire_progress(100, 100);
-        if (ct) {
-            exec_container_i4(ct, OLECMDID_SETDOWNLOADSTATE_ie, OLECMDEXECOPT_DONTPROMPT_ie, 0);
+        if (ct_p) {
+            exec_container_i4(ct_p, OLECMDID_SETDOWNLOADSTATE_ie, OLECMDEXECOPT_DONTPROMPT_ie, 0);
         } else {
             { tt::ScopedLock lk(mu_); busy_ = false; }
             fire_event(DISPID_DOWNLOADCOMPLETE_ie, nullptr, 0);
         }
         { tt::ScopedLock lk(mu_); ready_state_ = READYSTATE_COMPLETE_ie; busy_ = false; }
+        busy_undo.end();
         if (!(flags & NAV_FL_REFRESH)) fire_nav_url_event(DISPID_DOCUMENTCOMPLETE_ie, url);
-        if (hui && tt_probe_com_iface(hui.get(), 8, true)) { tt::AppCall app; hui->UpdateUI(); }
-        if (ct) post_wb_msg(h, WM_WB_UPDATE_COMMANDS, (WPARAM)seq, 0);
+        if (hui_p && tt_probe_com_iface(hui_p, 8, true)) { tt::AppCall app; hui_p->UpdateUI(); }
+        if (ct_p) post_wb_msg(h, WM_WB_UPDATE_COMMANDS, (WPARAM)seq, 0);
     }
 
     void complete_navigation_async(uint32_t seq)
     {
         SelfPin pin(this);
+        tt::CallRefs refs;
         std::u16string url;
         DWORD flags = 0;
         bool first = false;
@@ -4615,13 +4819,14 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             hui = host_ui_;
             h = hwnd_;
         }
+        auto *hui_p = take_guest(refs, hui);
 
         if (!ie_mode && (flags & NAV_FL_EXPECT_BEFORE_NAV)) {
             fire_bstr_event(DISPID_PROPERTYCHANGE_ie, u"");
-            if (hui && tt_probe_com_iface(hui.get(), 17, true)) {
+            if (hui_p && tt_probe_com_iface(hui_p, 17, true)) {
                 WCHAR *out_u = nullptr;
                 HRESULT thr;
-                { tt::AppCall app; thr = hui->TranslateUrl(0, (WCHAR *)url.c_str(), &out_u); }
+                { tt::AppCall app; thr = hui_p->TranslateUrl(0, (WCHAR *)url.c_str(), &out_u); }
                 if (SUCCEEDED(thr) && out_u) tt_CoTaskMemFree(out_u);
             }
             bool cancel = false;
@@ -5011,6 +5216,7 @@ public:
     HRESULT WINAPI Refresh() override
     {
         SelfPin pin(this);
+        tt::CallRefs refs;
         SharedGuest<IOleCommandTarget_ie> ct;
         HWND h = ensure_hwnd_off_lock(nullptr);
         uint32_t seq = 0;
@@ -5023,10 +5229,17 @@ public:
             pending_flags_ = NAV_FL_REFRESH |
                              ((starts_with_ci(current_url_, "http://") || starts_with_ci(current_url_, "https://")) ? NAV_FL_HTTP : 0);
         }
-        if (ct && tt_probe_com_iface(ct.get(), 5, true)) {
+        auto *ct_p = take_guest(refs, ct);
+        tt::UnwindUndo nav_undo(static_cast<void *>(this), [](void *p) {
+            auto *self = static_cast<WebBrowserImpl *>(p);
+            tt::ScopedLock lk(self->mu_);
+            self->nav_pending_ = false;
+        });
+        if (ct_p && tt_probe_com_iface(ct_p, 5, true)) {
             tt::AppCall app;
-            ct->Exec(&CGID_DocHostCmdHandler_ie, 2300, 0, nullptr, nullptr);
+            ct_p->Exec(&CGID_DocHostCmdHandler_ie, 2300, 0, nullptr, nullptr);
         }
+        nav_undo.end();
         post_wb_msg(h, WM_WB_NAVIGATE_COMPLETE, (WPARAM)seq, 0);
         return S_OK;
     }
