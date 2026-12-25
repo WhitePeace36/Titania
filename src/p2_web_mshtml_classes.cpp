@@ -33,6 +33,9 @@
 #include "util/url_pct.h"
 #include "util/com_alloc.h"
 
+extern HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
+extern bool tt_process_only_exiter(void);
+
 #include <cstring>
 #include <memory>
 #include <netdb.h>
@@ -5579,6 +5582,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
     HttpHandles *http_handles_ = nullptr;
     HANDLE worker_thread_ = nullptr;
     DWORD worker_tid_ = 0;
+    bool worker_ready_ = false;
     std::shared_ptr<IInternetProtocolSink_m> http_sink_;
     std::shared_ptr<IHttpNegotiate_m> http_neg_;
     std::shared_ptr<IStream_m> post_stream_;
@@ -5889,7 +5893,12 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
     static DWORD WINAPI http_worker_entry(void *param)
     {
         auto *self = static_cast<ProtocolObj *>(param);
-        self->http_worker_main(false);
+        pthread_mutex_lock(&self->mu_);
+        while (!self->worker_ready_ && !self->aborted_ && !tt_process_only_exiter())
+            pthread_cond_wait(&self->cv_, &self->mu_);
+        bool aborted = self->aborted_ || tt_process_only_exiter();
+        pthread_mutex_unlock(&self->mu_);
+        if (!aborted) self->http_worker_main(false);
         self->Release();
         return 0;
     }
@@ -5933,7 +5942,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
             auto gctid = lookup_api<DWORD (WINAPI *)(void)>("kernel32", "GetCurrentThreadId");
             auto wfso  = lookup_api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject");
             auto ch    = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
-            if (wfso && (!gctid || gctid() != wtid)) wfso(hTh, 0xFFFFFFFFu /* INFINITE */);
+            if (!tt_process_only_exiter() && wfso && (!gctid || gctid() != wtid)) wfso(hTh, 0xFFFFFFFFu /* INFINITE */);
             if (ch) ch(hTh);
         }
         old_sink.reset();
@@ -6605,9 +6614,6 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         }
 
         bool sync_mode = !(bindf & BINDF_ASYNCHRONOUS_m) && !(grfPI & PI_FORCE_ASYNC_m);
-        auto cth = sync_mode ? nullptr : lookup_api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread");
-        auto rth = sync_mode ? nullptr : lookup_api<DWORD (WINAPI *)(HANDLE)>("kernel32", "ResumeThread");
-        if (!sync_mode && (!cth || !rth)) return E_UNEXPECTED_m;
 
         auto sink_ref = make_com_ref(pOIProtSink, true);
         std::shared_ptr<IInternetProtocolSink_m> old_sink;
@@ -6617,6 +6623,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         data_.clear();
         pos_ = 0;
         aborted_ = false;
+        worker_ready_ = false;
         terminated_ = false;
         http_active_ = true;
         http_eof_ = false;
@@ -6664,20 +6671,35 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
             return ret;
         }
 
-        /* Hold a COM reference for the worker thread and start suspended so worker_thread_ is published before run */
+        /* Hold a COM reference for the worker thread; worker waits on worker_ready_ until worker_thread_ is published */
         AddRef();
-        DWORD tid = 0;
-        HANDLE hTh = cth(nullptr, 0, http_worker_entry, this, 4 /* CREATE_SUSPENDED */, &tid);
+        DWORD err = 0;
+        HANDLE hTh = tt_thread_create_native((void *)http_worker_entry, this, &err);
         if (!hTh) {
             Release();
             http_stop_worker();
             return E_OUTOFMEMORY;
         }
+        auto gtid = lookup_api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetThreadId");
+        DWORD tid = gtid ? gtid(hTh) : 0;
+        HANDLE stale_h = nullptr;
         pthread_mutex_lock(&mu_);
-        worker_thread_ = hTh;
-        worker_tid_ = tid;
+        worker_ready_ = true;
+        if (aborted_) {
+            stale_h = hTh;
+        } else {
+            worker_thread_ = hTh;
+            worker_tid_ = tid;
+        }
+        pthread_cond_broadcast(&cv_);
         pthread_mutex_unlock(&mu_);
-        rth(hTh);
+        if (stale_h) {
+            auto gctid = lookup_api<DWORD (WINAPI *)(void)>("kernel32", "GetCurrentThreadId");
+            auto wfso  = lookup_api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject");
+            auto ch    = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+            if (!tt_process_only_exiter() && wfso && (!gctid || gctid() != tid)) wfso(stale_h, 0xFFFFFFFFu /* INFINITE */);
+            if (ch) ch(stale_h);
+        }
         return S_OK;
     }
 

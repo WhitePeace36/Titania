@@ -17,6 +17,9 @@
 #include <utility>
 #include <vector>
 
+extern HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
+extern bool tt_process_only_exiter(void);
+
 /* COM/WinRT interfaces invoked on caller-supplied objects must have external linkage (CLAUDE.md) */
 namespace tt_cm {
 
@@ -1658,7 +1661,7 @@ class DispatcherQueueControllerImpl final : public IDispatcherQueueController_CM
         if (queue_) {
             queue_->request_shutdown(nullptr);
             if (worker_thread_) {
-                if (cm_current_tid() != queue_->owner_tid()) {
+                if (!tt_process_only_exiter() && cm_current_tid() != queue_->owner_tid()) {
                     cm_api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(worker_thread_, 5000);
                 }
                 cm_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(worker_thread_);
@@ -1765,8 +1768,8 @@ HRESULT create_dq_controller_impl(DispatcherQueueOptions_ options, IDispatcherQu
     /* DQTYPE_THREAD_DEDICATED: load coremessaging.dll on caller thread before spawning worker */
     ensure_coremessaging_dll();
     typedef HANDLE (WINAPI *ce_t)(void *, BOOL, BOOL, const WCHAR *);
-    typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
     typedef DWORD (WINAPI *wfso_t)(HANDLE, DWORD);
+    typedef DWORD (WINAPI *wfmo_t)(DWORD, const HANDLE *, BOOL, DWORD);
     typedef BOOL (WINAPI *ch_t)(HANDLE);
     HANDLE ev = cm_api<ce_t>("kernel32", "CreateEventW")(nullptr, TRUE, FALSE, nullptr);
     if (!ev) return E_OUTOFMEMORY;
@@ -1775,7 +1778,8 @@ HRESULT create_dq_controller_impl(DispatcherQueueOptions_ options, IDispatcherQu
     q->AddRef();   /* worker thread owns a reference */
     DedicatedStartCtx ctx = { q, options.apartmentType, ev, E_FAIL };
 
-    HANDLE th = cm_api<ct_t>("kernel32", "CreateThread")(nullptr, 0, dq_worker_main, &ctx, 0, nullptr);
+    DWORD err = 0;
+    HANDLE th = tt_thread_create_native((void *)dq_worker_main, &ctx, &err);
     if (!th) {
         cm_api<ch_t>("kernel32", "CloseHandle")(ev);
         q->Release();   /* release worker's ref */
@@ -1783,10 +1787,13 @@ HRESULT create_dq_controller_impl(DispatcherQueueOptions_ options, IDispatcherQu
         return E_OUTOFMEMORY;
     }
 
-    cm_api<wfso_t>("kernel32", "WaitForSingleObject")(ev, 0xFFFFFFFFu /* INFINITE */);
+    HANDLE waits[2] = { ev, th };
+    if (!tt_process_only_exiter())
+        cm_api<wfmo_t>("kernel32", "WaitForMultipleObjects")(2, waits, FALSE, 0xFFFFFFFFu /* INFINITE */);
     cm_api<ch_t>("kernel32", "CloseHandle")(ev);
     if (ctx.hr < 0) {
-        cm_api<wfso_t>("kernel32", "WaitForSingleObject")(th, 5000);
+        if (!tt_process_only_exiter())
+            cm_api<wfso_t>("kernel32", "WaitForSingleObject")(th, 5000);
         cm_api<ch_t>("kernel32", "CloseHandle")(th);
         q->Release();
         return ctx.hr;

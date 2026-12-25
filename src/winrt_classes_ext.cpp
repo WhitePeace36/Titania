@@ -32,6 +32,8 @@
 
 extern bool tt_portal_screencast_available();
 extern int tt_portal_screencast_start_cancelable(int *pw_fd, uint32_t *node_id, int *width, int *height, std::string *session_path, int cancel_fd);
+extern HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
+extern bool tt_process_only_exiter(void);
 #include "util/screencast_pw.h"
 #include "com_server.h"
 #include "util/k32_alloc.h"
@@ -7695,6 +7697,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
         pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
         HANDLE worker_thread = nullptr;
         DWORD worker_tid = 0;
+        bool worker_ready = false;
         int32_t status = 0; /* Created */
         bool stop_req = false;
         bool destroyed = false;
@@ -7739,7 +7742,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
         auto pGTID = (gtid_fn)tt_builtin_lookup("kernel32", "GetCurrentThreadId");
         auto pWFSO = (wfso_fn)tt_builtin_lookup("kernel32", "WaitForSingleObject");
         auto pCH   = (ch_fn)tt_builtin_lookup("kernel32", "CloseHandle");
-        if (pWFSO && (!pGTID || pGTID() != tid)) pWFSO(h, 0xFFFFFFFFu /* INFINITE */);
+        if (!tt_process_only_exiter() && pWFSO && (!pGTID || pGTID() != tid)) pWFSO(h, 0xFFFFFFFFu /* INFINITE */);
         if (pCH) pCH(h);
     }
 
@@ -7782,6 +7785,13 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
     {
         std::shared_ptr<Core> core(*static_cast<std::shared_ptr<Core> *>(ctx));
         delete static_cast<std::shared_ptr<Core> *>(ctx);
+
+        /* Wait for Start() to publish worker_thread/worker_tid before running callbacks */
+        {
+            tt::ScopedLock l(core->mu);
+            while (!core->worker_ready && !core->destroyed && !tt_process_only_exiter())
+                pthread_cond_wait(&core->cv, &core->mu);
+        }
 
         /* Brief window so an immediate Stop() sees Started -> Stopped directly without racing EnumerationCompleted */
         bool stopped_early = false;
@@ -7837,7 +7847,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
             }
             {
                 tt::ScopedLock l(core->mu);
-                while (!core->stop_req && !core->destroyed)
+                while (!core->stop_req && !core->destroyed && !tt_process_only_exiter())
                     pthread_cond_wait(&core->cv, &core->mu);
             }
         }
@@ -7966,35 +7976,47 @@ public:
             prev_tid = core_->worker_tid;
             core_->worker_thread = nullptr;
             core_->worker_tid = 0;
+            core_->worker_ready = false;
             core_->status = 1; /* Started */
             core_->stop_req = false;
         }
         join_worker_handle(prev_h, prev_tid);
-        typedef HANDLE (WINAPI *ct_fn)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
-        typedef DWORD  (WINAPI *rt_fn)(HANDLE);
-        auto pCT = (ct_fn)tt_builtin_lookup("kernel32", "CreateThread");
-        auto pRT = (rt_fn)tt_builtin_lookup("kernel32", "ResumeThread");
+        typedef DWORD (WINAPI *gtid_fn)(HANDLE);
+        auto pGTID = (gtid_fn)tt_builtin_lookup("kernel32", "GetThreadId");
         auto *arg = new (std::nothrow) std::shared_ptr<Core>(core_);
-        if (!arg || !pCT || !pRT) {
-            delete arg;
+        if (!arg) {
             tt::ScopedLock l(core_->mu);
+            core_->worker_ready = true;
             core_->status = 4;
+            pthread_cond_broadcast(&core_->cv);
             return E_OUTOFMEMORY;
         }
-        DWORD tid = 0;
-        HANDLE th = pCT(nullptr, 0, &worker_proc, arg, 0x4u /* CREATE_SUSPENDED */, &tid);
+        DWORD err = 0;
+        HANDLE th = tt_thread_create_native((void *)&worker_proc, arg, &err);
         if (!th) {
             delete arg;
             tt::ScopedLock l(core_->mu);
+            core_->worker_ready = true;
             core_->status = 4;
+            pthread_cond_broadcast(&core_->cv);
             return E_FAIL;
         }
+        DWORD tid = pGTID ? pGTID(th) : 0;
+        HANDLE stale_h = nullptr;
+        DWORD stale_tid = 0;
         {
             tt::ScopedLock l(core_->mu);
-            core_->worker_thread = th;
-            core_->worker_tid = tid;
+            core_->worker_ready = true;
+            if (core_->destroyed) {
+                stale_h = th;
+                stale_tid = tid;
+            } else {
+                core_->worker_thread = th;
+                core_->worker_tid = tid;
+            }
+            pthread_cond_broadcast(&core_->cv);
         }
-        pRT(th);
+        if (stale_h) join_worker_handle(stale_h, stale_tid);
         return S_OK;
     }
     HRESULT WINAPI Stop() override
@@ -9428,6 +9450,7 @@ public:
 
 class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_ {
     LONG refs_ = 1;
+    std::atomic<uint32_t> life_refs_{ 1 };
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t dispatch_cv_ = PTHREAD_COND_INITIALIZER;
     tt::IInspectable *dev_ = nullptr;
@@ -9443,20 +9466,27 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
     std::vector<Direct3D11CaptureFrameImpl *> queue_;
     std::vector<std::pair<int64_t, tt::ComBoxNode<tt::IUnknown> *>> arrived_handlers_;
 
+    void add_life_ref() { life_refs_.fetch_add(1, std::memory_order_acq_rel); }
+    void drop_life_ref()
+    {
+        if (life_refs_.fetch_sub(1, std::memory_order_acq_rel) == 1)
+            delete this;
+    }
+
     static DWORD WINAPI dispatch_worker_proc(void *arg)
     {
         auto *self = static_cast<Direct3D11CaptureFramePoolImpl *>(arg);
         for (;;) {
             {
                 tt::ScopedLock l(self->mu_);
-                while (!self->dispatch_pending_ && !self->dispatch_stop_) {
+                while ((!self->dispatch_pending_ || self->dispatch_starting_) && !self->dispatch_stop_ && !tt_process_only_exiter()) {
                     tt_nosuspend_enter();
                     tt_ns_blocked++;
                     pthread_cond_wait(&self->dispatch_cv_, &self->mu_);
                     tt_ns_blocked--;
                     tt_nosuspend_leave();
                 }
-                if (self->dispatch_stop_) break;
+                if (self->dispatch_stop_ || tt_process_only_exiter()) break;
                 if (!self->try_grab()) break;
                 self->dispatch_pending_ = false;
             }
@@ -9469,18 +9499,47 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
             ULONG rem = self->Release();
             if (stop || rem == 0) break;
         }
+        self->drop_life_ref();
         return 0;
     }
 
-    void stop_dispatcher_off_lock(HANDLE th, DWORD tid)
+    static void stop_dispatcher_off_lock(HANDLE th, DWORD tid)
     {
         if (!th) return;
         auto gctid = lookup_api<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId");
         auto wfso = lookup_api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject");
         auto ch = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
         DWORD cur_tid = gctid ? gctid() : 0;
-        if (wfso && cur_tid != tid) wfso(th, INFINITE);
+        if (!tt_process_only_exiter() && wfso && (!cur_tid || cur_tid != tid)) wfso(th, INFINITE);
         if (ch) ch(th);
+    }
+
+    void shutdown_resources()
+    {
+        tt::IInspectable *drop_dev = nullptr;
+        std::vector<Direct3D11CaptureFrameImpl *> drop_q;
+        std::vector<std::pair<int64_t, tt::ComBoxNode<tt::IUnknown> *>> drop_h;
+        HANDLE th = nullptr;
+        DWORD tid = 0;
+        {
+            tt::ScopedLock l(mu_);
+            closed_ = true;
+            dispatch_stop_ = true;
+            pthread_cond_broadcast(&dispatch_cv_);
+            while (dispatch_starting_ && !tt_process_only_exiter())
+                pthread_cond_wait(&dispatch_cv_, &mu_);
+            th = dispatch_thread_;
+            tid = dispatch_tid_;
+            dispatch_thread_ = nullptr;
+            dispatch_tid_ = 0;
+            drop_dev = dev_; dev_ = nullptr;
+            drop_q.swap(queue_);
+            drop_h.swap(arrived_handlers_);
+        }
+        stop_dispatcher_off_lock(th, tid);
+        for (auto *f : drop_q) if (f) f->Release();
+        for (auto &kv : drop_h) if (kv.second) kv.second->release();
+        if (drop_dev) { tt::AppCall app; drop_dev->Release(); }
     }
 
     struct CloseIface final : IClosable_ {
@@ -9494,45 +9553,17 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
         HRESULT WINAPI GetTrustLevel(int *l) override { return o->GetTrustLevel(l); }
         HRESULT WINAPI Close() override
         {
-            tt::IInspectable *drop_dev = nullptr;
-            std::vector<Direct3D11CaptureFrameImpl *> drop_q;
-            std::vector<std::pair<int64_t, tt::ComBoxNode<tt::IUnknown> *>> drop_h;
-            HANDLE th = nullptr;
-            DWORD tid = 0;
-            {
-                tt::ScopedLock l(o->mu_);
-                o->closed_ = true;
-                o->dispatch_stop_ = true;
-                th = o->dispatch_thread_;
-                tid = o->dispatch_tid_;
-                o->dispatch_thread_ = nullptr;
-                o->dispatch_tid_ = 0;
-                pthread_cond_broadcast(&o->dispatch_cv_);
-                drop_dev = o->dev_; o->dev_ = nullptr;
-                drop_q.swap(o->queue_);
-                drop_h.swap(o->arrived_handlers_);
-            }
-            o->stop_dispatcher_off_lock(th, tid);
-            for (auto *f : drop_q) if (f) f->Release();
-            for (auto &kv : drop_h) if (kv.second) kv.second->release();
-            if (drop_dev) { tt::AppCall app; drop_dev->Release(); }
+            o->shutdown_resources();
             return S_OK;
         }
     } close_{ this };
     ~Direct3D11CaptureFramePoolImpl()
     {
-        HANDLE th = nullptr;
-        DWORD tid = 0;
-        {
-            tt::ScopedLock l(mu_);
-            dispatch_stop_ = true;
-            th = dispatch_thread_;
-            tid = dispatch_tid_;
+        if (dispatch_thread_) {
+            stop_dispatcher_off_lock(dispatch_thread_, dispatch_tid_);
             dispatch_thread_ = nullptr;
             dispatch_tid_ = 0;
-            pthread_cond_broadcast(&dispatch_cv_);
         }
-        stop_dispatcher_off_lock(th, tid);
         for (auto *f : queue_) if (f) f->Release();
         for (auto &kv : arrived_handlers_) if (kv.second) kv.second->release();
         if (dev_) { tt::AppCall app; dev_->Release(); }
@@ -9561,28 +9592,46 @@ public:
             tt::ScopedLock l(mu_);
             if (closed_ || dispatch_stop_ || dispatch_thread_ || dispatch_starting_) return;
             dispatch_starting_ = true;
+            add_life_ref(); /* owned by dispatch_worker_proc */
+            add_life_ref(); /* owned by this ensure_win_dispatcher() call */
         }
-        auto ct = lookup_api<HANDLE (WINAPI *)(void *, size_t, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread");
-        DWORD tid = 0;
-        HANDLE th = ct ? ct(nullptr, 0, dispatch_worker_proc, this, 0, &tid) : nullptr;
+        DWORD err = 0;
+        HANDLE th = tt_thread_create_native((void *)dispatch_worker_proc, this, &err);
+        if (!th) drop_life_ref(); /* drop worker's ref; spawner's ref keeps this alive */
+        auto gtid = lookup_api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetThreadId");
+        DWORD tid = (th && gtid) ? gtid(th) : 0;
         HANDLE stop_th = nullptr;
         DWORD stop_tid = 0;
+        bool defer_clear = false;
         {
             tt::ScopedLock l(mu_);
-            dispatch_starting_ = false;
             if (th) {
                 if (dispatch_stop_ || closed_) {
                     stop_th = th;
                     stop_tid = tid;
+                    defer_clear = !tt_process_only_exiter();
+                    if (!defer_clear) dispatch_starting_ = false;
                     pthread_cond_broadcast(&dispatch_cv_);
                 } else {
                     dispatch_thread_ = th;
                     dispatch_tid_ = tid;
-                    if (dispatch_pending_) pthread_cond_signal(&dispatch_cv_);
+                    dispatch_starting_ = false;
+                    pthread_cond_broadcast(&dispatch_cv_);
                 }
+            } else {
+                dispatch_starting_ = false;
+                pthread_cond_broadcast(&dispatch_cv_);
             }
         }
-        if (stop_th) stop_dispatcher_off_lock(stop_th, stop_tid);
+        if (stop_th) {
+            stop_dispatcher_off_lock(stop_th, stop_tid);
+            if (defer_clear) {
+                tt::ScopedLock l(mu_);
+                dispatch_starting_ = false;
+                pthread_cond_broadcast(&dispatch_cv_);
+            }
+        }
+        drop_life_ref(); /* drop spawner's ref */
     }
     bool enqueue_frame_only(int32_t w, int32_t h, int64_t ts_100ns, std::vector<uint8_t> bgra, bool signal_async)
     {
@@ -9654,7 +9703,15 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) {
+            shutdown_resources();
+            drop_life_ref();
+        }
+        return (ULONG)r;
+    }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IDirect3D11CaptureFramePool_, &IID_IClosable_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Graphics.Capture.Direct3D11CaptureFramePool", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }

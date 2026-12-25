@@ -13,6 +13,9 @@
 #include <unordered_map>
 #include <vector>
 
+extern HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
+extern bool tt_process_only_exiter(void);
+
 /* src/xaudio2_codec.cpp: xWMA/XMA2 packets -> interleaved float (nullptr/-1 without FFmpeg) */
 struct tt_xa_codec;
 tt_xa_codec *tt_xa_codec_open(WORD tag, unsigned ch, unsigned rate, unsigned block, unsigned avg_bytes, unsigned bits, DWORD mask,
@@ -613,15 +616,20 @@ public:
         pthread_mutexattr_destroy(&a);
         wake = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, FALSE, FALSE, nullptr);
         dev_event = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, FALSE, FALSE, nullptr);
-        thread = api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(
-            nullptr, 0, [](void *p) WINAPI -> DWORD {
-                Engine *e = (Engine *)p;
-                e->run();
-                bool own;
-                { EngineHold l(e->lock); own = e->self_delete; }
-                if (own) delete e;   /* else the owner waits for this thread, then frees the engine */
-                return 0;
-            }, this, 0, &thread_id);
+        DWORD err = 0;
+        thread = tt_thread_create_native((void *)+[](void *p) WINAPI -> DWORD {
+            Engine *e = (Engine *)p;
+            __atomic_store_n(&e->thread_id, api<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId")(), __ATOMIC_RELEASE);
+            e->run();
+            bool own;
+            { EngineHold l(e->lock); own = e->self_delete; }
+            if (own) delete e;   /* else the owner waits for this thread, then frees the engine */
+            return 0;
+        }, this, &err);
+        if (thread) {
+            if (auto gtid = api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetThreadId"))
+                __atomic_store_n(&thread_id, gtid(thread), __ATOMIC_RELEASE);
+        }
     }
     /* the owner's final Release. From a callback (the engine thread, inside a pass) the engine cannot be
      * freed under its own stack, nor wait for itself: the thread stops after the callback and frees it.
@@ -629,7 +637,7 @@ public:
      * as on Windows; freeing under it after a timeout was a use-after-free). */
     void close()
     {
-        if (api<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId")() == thread_id) {
+        if (api<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId")() == __atomic_load_n(&thread_id, __ATOMIC_ACQUIRE)) {
             EngineHold l(lock);
             quit = self_delete = true;
             return;
@@ -639,12 +647,13 @@ public:
     ~Engine()
     {
         { EngineHold l(lock); quit = true; }
-        if (!self_delete) {
+        if (!self_delete && thread) {
             api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(wake);
-            api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(thread, 0xFFFFFFFF /* INFINITE */);
+            if (!tt_process_only_exiter())
+                api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(thread, 0xFFFFFFFF /* INFINITE */);
         }
         auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
-        close_h(thread);
+        if (thread) close_h(thread);
         while (!voices.empty()) destroy(voices.back(), true);
         if (dev_event) close_h(dev_event);
         close_h(wake);
@@ -792,7 +801,7 @@ public:
             for (Voice *o : doomed) if (o == dv && o != v) return true;
         return false;
     }
-    bool on_engine_thread() { return api<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId")() == thread_id; }
+    bool on_engine_thread() { return api<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId")() == __atomic_load_n(&thread_id, __ATOMIC_ACQUIRE); }
     /* engine thread, lock held exactly once (run()): drops the lock around application code f */
     template <class F> void callout(F f)
     {

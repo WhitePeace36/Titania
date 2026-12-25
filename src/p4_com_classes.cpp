@@ -37,7 +37,12 @@
 #include "util/str_conv.h"
 #include "util/disp_table.h"
 #include "util/com_alloc.h"
+#include "util/unwind_undo.h"
 #include "display.h"
+#include <atomic>
+
+extern HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
+extern bool tt_process_only_exiter(void);
 #include "user.h"
 #include "fingerprint.h"
 #include "com.h"
@@ -17069,7 +17074,9 @@ public:
     HRESULT WINAPI get_VisemeId(SHORT *id) override { if (!id || !tt_mem_writable(id, 2)) return E_POINTER; *id = (SHORT)st_.VisemeId; return S_OK; }
 };
 
-class SpVoiceObj final : public tt::Com<SpVoiceObj, ISpVoice_> {
+class SpVoiceObj final : public ISpVoice_ {
+    LONG refs_ = 1;
+    std::atomic<uint32_t> life_refs_{ 1 };
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv_ = PTHREAD_COND_INITIALIZER;
     LONG rate_ = 0;
@@ -17083,7 +17090,11 @@ class SpVoiceObj final : public tt::Com<SpVoiceObj, ISpVoice_> {
     HRESULT last_hr_ = S_OK;
     bool speaking_ = false;
     bool joining_ = false;
+    bool spawning_ = false;
+    bool dead_ = false;
     HANDLE worker_ = nullptr;
+    DWORD worker_tid_ = 0;
+    DWORD speaking_tid_ = 0;
     std::shared_ptr<int> cur_cancel_;
     void *mta_cookie_ = nullptr;
     bool mta_inited_ = false;
@@ -17094,6 +17105,41 @@ class SpVoiceObj final : public tt::Com<SpVoiceObj, ISpVoice_> {
     ComBox<ISpObjectToken_> voice_tok_;
     ComBox<ISpObjectToken_> out_tok_;
     ComBox<ISpStreamFormat_> out_stream_;
+
+    void add_life_ref() { life_refs_.fetch_add(1, std::memory_order_acq_rel); }
+    void drop_life_ref()
+    {
+        if (life_refs_.fetch_sub(1, std::memory_order_acq_rel) == 1)
+            delete this;
+    }
+    static DWORD cur_tid()
+    {
+        auto fn = lookup_fn<DWORD (WINAPI *)(void)>("kernel32", "GetCurrentThreadId");
+        return fn ? fn() : 0;
+    }
+    static void undo_joining(void *p)
+    {
+        if (!p) return;
+        auto *self = static_cast<SpVoiceObj *>(p);
+        pthread_mutex_lock(&self->mu_);
+        self->joining_ = false;
+        pthread_cond_broadcast(&self->cv_);
+        pthread_mutex_unlock(&self->mu_);
+        self->drop_life_ref();
+    }
+    static void undo_speaking(void *p)
+    {
+        if (!p) return;
+        auto *self = static_cast<SpVoiceObj *>(p);
+        pthread_mutex_lock(&self->mu_);
+        self->running_state_ = 1; /* SPRS_DONE */
+        self->speaking_ = false;
+        self->speaking_tid_ = 0;
+        self->cur_cancel_.reset();
+        pthread_cond_broadcast(&self->cv_);
+        pthread_mutex_unlock(&self->mu_);
+        self->drop_life_ref();
+    }
 
     struct SpeakJob {
         SpVoiceObj *self = nullptr;
@@ -17129,37 +17175,53 @@ class SpVoiceObj final : public tt::Com<SpVoiceObj, ISpVoice_> {
         }
     }
 
-    void lock_until_idle(bool abort_first)
+    /* Returns with mu_ held. Returns true if idle, false if caller is the active speaker/worker or ExitProcess is active. */
+    bool lock_until_idle(bool abort_first)
     {
+        tt::UnwindUndo join_undo(nullptr, undo_joining, /*at_end=*/true);
+        DWORD me = cur_tid();
         pthread_mutex_lock(&mu_);
         for (;;) {
             if (abort_first && cur_cancel_)
                 __atomic_store_n(cur_cancel_.get(), 1, __ATOMIC_RELEASE);
-            if (joining_) {
+            if (me && (me == speaking_tid_ || me == worker_tid_))
+                return false;
+            if (tt_process_only_exiter())
+                return false;
+            if (spawning_ || joining_) {
                 pthread_cond_wait(&cv_, &mu_);
                 continue;
             }
             if (worker_) {
                 HANDLE h = worker_;
+                DWORD wtid = worker_tid_;
                 worker_ = nullptr;
+                worker_tid_ = 0;
                 joining_ = true;
+                add_life_ref();
+                join_undo.held(this);
                 pthread_mutex_unlock(&mu_);
                 using fn_wfso = DWORD (WINAPI *)(HANDLE, DWORD);
                 using fn_ch = BOOL (WINAPI *)(HANDLE);
                 auto wfso = lookup_fn<fn_wfso>("kernel32", "WaitForSingleObject");
                 auto ch = lookup_fn<fn_ch>("kernel32", "CloseHandle");
-                if (wfso) wfso(h, 0xFFFFFFFFu);
+                if (wfso && (!me || me != wtid) && !tt_process_only_exiter())
+                    wfso(h, 0xFFFFFFFFu);
                 if (ch) ch(h);
                 pthread_mutex_lock(&mu_);
                 joining_ = false;
+                join_undo.held(nullptr);
                 pthread_cond_broadcast(&cv_);
+                pthread_mutex_unlock(&mu_);
+                drop_life_ref();
+                pthread_mutex_lock(&mu_);
                 continue;
             }
             if (speaking_) {
                 pthread_cond_wait(&cv_, &mu_);
                 continue;
             }
-            return;
+            return true;
         }
     }
 
@@ -17242,6 +17304,15 @@ class SpVoiceObj final : public tt::Com<SpVoiceObj, ISpVoice_> {
     {
         auto *job = static_cast<SpeakJob *>(arg);
         SpVoiceObj *self = job->self;
+        tt::UnwindUndo speak_undo(self, undo_speaking, /*at_end=*/true);
+        {
+            pthread_mutex_lock(&self->mu_);
+            self->speaking_tid_ = cur_tid();
+            while (self->spawning_ && !tt_process_only_exiter())
+                pthread_cond_wait(&self->cv_, &self->mu_);
+            pthread_mutex_unlock(&self->mu_);
+        }
+        tt::UnwindUndo job_undo(job, [](void *p) { delete static_cast<SpeakJob *>(p); });
         using fn_coinit = HRESULT (WINAPI *)(void *, DWORD);
         using fn_couninit = void (WINAPI *)(void);
         auto co_init = lookup_fn<fn_coinit>("ole32", "CoInitializeEx");
@@ -17250,6 +17321,7 @@ class SpVoiceObj final : public tt::Com<SpVoiceObj, ISpVoice_> {
 
         HRESULT hr = execute_speak_job(job);
         ULONG sn = job->stream_num;
+        job_undo.held(nullptr);
         delete job; /* release ComBox refs off-lock */
 
         pthread_mutex_lock(&self->mu_);
@@ -17257,11 +17329,14 @@ class SpVoiceObj final : public tt::Com<SpVoiceObj, ISpVoice_> {
         self->last_hr_ = hr;
         self->running_state_ = 1; /* SPRS_DONE */
         self->speaking_ = false;
+        self->speaking_tid_ = 0;
         self->cur_cancel_.reset();
+        speak_undo.end();
         pthread_cond_broadcast(&self->cv_);
         pthread_mutex_unlock(&self->mu_);
 
         if (did_co && co_uninit) co_uninit();
+        self->drop_life_ref();
         return 0;
     }
 
@@ -17632,11 +17707,30 @@ class SpVoiceObj final : public tt::Com<SpVoiceObj, ISpVoice_> {
 
     SpeechVoiceTearOff disp_{ this };
     ConnPtContainerTearOff cpc_{ this };
+    void teardown()
+    {
+        ComBox<ISpObjectToken_> drop_v, drop_o;
+        ComBox<ISpStreamFormat_> drop_s;
+        pthread_mutex_lock(&mu_);
+        dead_ = true;
+        pthread_mutex_unlock(&mu_);
+        lock_until_idle(true);
+        drop_v = std::move(voice_tok_);
+        drop_o = std::move(out_tok_);
+        drop_s = std::move(out_stream_);
+        pthread_mutex_unlock(&mu_);
+        drop_v.reset();
+        drop_o.reset();
+        drop_s.reset();
+    }
 public:
     ~SpVoiceObj()
     {
-        lock_until_idle(true);
-        pthread_mutex_unlock(&mu_);
+        if (worker_) {
+            auto ch = lookup_fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+            if (ch) ch(worker_);
+            worker_ = nullptr;
+        }
         voice_tok_.reset();
         out_tok_.reset();
         out_stream_.reset();
@@ -17648,6 +17742,17 @@ public:
         }
         pthread_cond_destroy(&cv_);
         pthread_mutex_destroy(&mu_);
+    }
+
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) {
+            teardown();
+            drop_life_ref();
+        }
+        return (ULONG)r;
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -17834,7 +17939,14 @@ public:
         }
         job->cancel = std::make_shared<int>(0);
 
-        lock_until_idle((dwFlags & SPF_PURGEBEFORESPEAK_) != 0);
+        tt::UnwindUndo speak_undo(nullptr, undo_speaking, /*at_end=*/true);
+        tt::UnwindUndo job_undo(nullptr, [](void *p) { delete static_cast<SpeakJob *>(p); });
+
+        if (!lock_until_idle((dwFlags & SPF_PURGEBEFORESPEAK_) != 0) || dead_) {
+            pthread_mutex_unlock(&mu_);
+            delete job;
+            return (HRESULT)0x80045064u /* SPERR_REENTER_SYNCHRONIZE */;
+        }
         job->rate = rate_;
         job->vol = volume_;
         job->stm = out_stream_;
@@ -17845,26 +17957,59 @@ public:
         running_state_ = 2; /* SPRS_IS_SPEAKING */
         cur_cancel_ = job->cancel;
         if (dwFlags & SPF_ASYNC_) {
-            using fn_ct = HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
-            auto ct = lookup_fn<fn_ct>("kernel32", "CreateThread");
-            HANDLE h = ct ? ct(nullptr, 0, async_worker_proc, job, 0, nullptr) : nullptr;
-            if (h) {
-                worker_ = h;
+            speaking_tid_ = 0;
+            spawning_ = true;
+            add_life_ref(); /* worker's ref */
+            add_life_ref(); /* spawner's ref until worker_ is published */
+            pthread_mutex_unlock(&mu_);
+
+            DWORD err = 0;
+            HANDLE h = tt_thread_create_native((void *)async_worker_proc, job, &err);
+            if (!h) {
+                pthread_mutex_lock(&mu_);
+                spawning_ = false;
+                speaking_ = false;
+                running_state_ = 1;
+                cur_cancel_.reset();
+                pthread_cond_broadcast(&cv_);
                 pthread_mutex_unlock(&mu_);
-                if (num) *num = n;
-                return S_OK;
+                delete job;
+                drop_life_ref();
+                drop_life_ref();
+                return E_OUTOFMEMORY;
             }
-            speaking_ = false;
-            running_state_ = 1;
-            cur_cancel_.reset();
+            auto gtid = lookup_fn<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetThreadId");
+            DWORD wtid = gtid ? gtid(h) : 0;
+            HANDLE stale_h = nullptr;
+            pthread_mutex_lock(&mu_);
+            if (dead_) {
+                stale_h = h;
+                if (cur_cancel_) __atomic_store_n(cur_cancel_.get(), 1, __ATOMIC_RELEASE);
+            } else {
+                worker_ = h;
+                worker_tid_ = wtid;
+            }
+            spawning_ = false;
             pthread_cond_broadcast(&cv_);
             pthread_mutex_unlock(&mu_);
-            delete job;
-            return E_OUTOFMEMORY;
+            if (stale_h) {
+                auto wfso = lookup_fn<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject");
+                auto ch = lookup_fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+                if (wfso && !tt_process_only_exiter()) wfso(stale_h, 0xFFFFFFFFu);
+                if (ch) ch(stale_h);
+            }
+            drop_life_ref();
+            if (num) *num = n;
+            return S_OK;
         }
+        speaking_tid_ = cur_tid();
+        add_life_ref();
+        speak_undo.held(this);
+        job_undo.held(job);
         pthread_mutex_unlock(&mu_);
 
         hr = execute_speak_job(job);
+        job_undo.held(nullptr);
         delete job;
 
         pthread_mutex_lock(&mu_);
@@ -17872,9 +18017,12 @@ public:
         last_hr_ = hr;
         running_state_ = 1; /* SPRS_DONE */
         speaking_ = false;
+        speaking_tid_ = 0;
         cur_cancel_.reset();
+        speak_undo.end();
         pthread_cond_broadcast(&cv_);
         pthread_mutex_unlock(&mu_);
+        drop_life_ref();
 
         if (hr < 0) return hr;
         if (num) *num = n;
@@ -17926,9 +18074,14 @@ public:
     HRESULT WINAPI GetVolume(USHORT *v) override { if (!v || !tt_mem_writable(v, sizeof(USHORT))) return E_POINTER; pthread_mutex_lock(&mu_); USHORT val = volume_; pthread_mutex_unlock(&mu_); *v = val; return S_OK; }
     HRESULT WINAPI WaitUntilDone(ULONG msTimeout) override
     {
+        DWORD me = cur_tid();
         pthread_mutex_lock(&mu_);
+        if (me && (me == speaking_tid_ || me == worker_tid_)) {
+            pthread_mutex_unlock(&mu_);
+            return S_FALSE;
+        }
         if (msTimeout == 0xFFFFFFFFu) {
-            while (speaking_) pthread_cond_wait(&cv_, &mu_);
+            while (speaking_ && !tt_process_only_exiter()) pthread_cond_wait(&cv_, &mu_);
         } else if (speaking_) {
             struct timespec ts{};
             clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -17936,7 +18089,7 @@ public:
             uint64_t tot_ns = (uint64_t)ts.tv_nsec + add_ns;
             ts.tv_sec += (time_t)(tot_ns / 1000000000ull);
             ts.tv_nsec = (long)(tot_ns % 1000000000ull);
-            while (speaking_) {
+            while (speaking_ && !tt_process_only_exiter()) {
                 int rc = pthread_cond_clockwait(&cv_, &mu_, CLOCK_MONOTONIC, &ts);
                 if (rc != 0 && rc != EINTR) break;
             }

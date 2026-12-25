@@ -53,6 +53,9 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include <unordered_map>
+
+extern HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
+extern bool tt_process_only_exiter(void);
 #include <unordered_set>
 #include <deque>
 #include <vector>
@@ -2417,10 +2420,10 @@ HRESULT orpc::call_sta(long apt, void (*f)(void *), void *arg)
     if (apt == 0 && here > 0) {
         /* COMW-2: STA calling an MTA object in the same process runs on an MTA thread while the STA pumps via
          * CoWaitForMultipleHandles directly on the thread handle (survives ExitThread/TerminateThread/uncaught SEH). */
-        if (!tt_com_mta_alive()) return RPC_E_DISCONNECTED_;
+        if (!tt_com_mta_alive() || tt_process_only_exiter()) return RPC_E_DISCONNECTED_;
         MtaCall c = { f, arg, false };
         DWORD err = 0;
-        HANDLE t = tt_thread_create_internal(0, mta_call_thread, &c, 0, nullptr, &err);
+        HANDLE t = tt_thread_create_native((void *)mta_call_thread, &c, &err);
         if (!t) return E_OUTOFMEMORY;
         DWORD index;
         if (fn<HRESULT (WINAPI *)(DWORD, DWORD, ULONG, const HANDLE *, DWORD *)>("ole32", "CoWaitForMultipleHandles")(0, INFINITE, 1, &t, &index) < 0)

@@ -20,6 +20,7 @@
 #include <unordered_map>
 
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
+extern HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);   /* process.cpp: skips DLL_THREAD_ATTACH/DETACH */
 
 namespace ds {
 
@@ -195,12 +196,12 @@ static DWORD WINAPI thread_thunk(void *p)
     t.fn(t.ctx);
     return 0;
 }
-/* often called under a lock: not through kernel32, where a hook of the program on ntdll would run (util/completing.h) */
+/* often called under a lock: internal native thread skips DLL_THREAD_ATTACH/DETACH and avoids guest hooks */
 HANDLE thread_start(void (*fn)(void *), void *ctx)
 {
     ThreadStart *t = new ThreadStart{ fn, ctx };
     DWORD err;
-    HANDLE h = tt_thread_create_internal(0, thread_thunk, t, 0, nullptr, &err);
+    HANDLE h = tt_thread_create_native((void *)thread_thunk, t, &err);
     if (!h) delete t;
     return h;
 }

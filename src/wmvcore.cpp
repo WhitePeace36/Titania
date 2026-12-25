@@ -4137,8 +4137,8 @@ public:
             /* after a Close from a callback the thread is still ending: wait for it (not on that thread) */
             tt::ScopedLock l(st_->lock);
             if (st_->opening || (st_->thread && (!st_->closing || AsyncState::tl_state == st_))) return E_UNEXPECTED_;
-            while (st_->thread) pthread_cond_wait(&st_->cond, &st_->lock);
-            if (st_->opening) return E_UNEXPECTED_;
+            while (st_->thread && !tt_process_only_exiter()) pthread_cond_wait(&st_->cond, &st_->lock);
+            if (st_->opening || st_->thread) return E_UNEXPECTED_;
             st_->opening = true;
         }
         std::string saved_url = url ? tt::U8(url).c_str() : "";

@@ -12484,3 +12484,14 @@ src/d3dcompiler.cpp                  ^test_h9_w1a_d3dcompiler_1440\b
 src/d3dcompiler_int.h                ^test_h9_w1a_d3dcompiler_1440\b
 src/d3dcompiler_link.cpp             ^test_h9_w1a_d3dcompiler_1440\b
 tests/test_h9_w1a_d3dcompiler_1440.c ^test_h9_w1a_d3dcompiler_1440\b
+# test_h9_w1e_worker_deadlocks_1440: H9C-1, H9C-2, H9C-3
+src/xaudio2_internal.h               ^test_h9_w1e_worker_deadlocks_1440\b
+src/dshow_base.cpp                   ^test_h9_w1e_worker_deadlocks_1440\b
+src/mfplat.cpp                       ^test_h9_w1e_worker_deadlocks_1440\b
+src/wmvcore.cpp                      ^test_h9_w1e_worker_deadlocks_1440\b
+src/p4_com_classes.cpp               ^test_h9_w1e_worker_deadlocks_1440\b
+src/winrt_classes_ext.cpp            ^test_h9_w1e_worker_deadlocks_1440\b
+src/p2_web_mshtml_classes.cpp        ^test_h9_w1e_worker_deadlocks_1440\b
+src/coremessaging.cpp                ^test_h9_w1e_worker_deadlocks_1440\b
+src/orpc.cpp                         ^test_h9_w1e_worker_deadlocks_1440\b
+tests/test_h9_w1e_worker_deadlocks_1440.c ^test_h9_w1e_worker_deadlocks_1440\b

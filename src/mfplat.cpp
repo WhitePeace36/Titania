@@ -21,6 +21,8 @@
 #include <string>
 #include <vector>
 
+extern HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);   /* process.cpp: skips DLL_THREAD_ATTACH/DETACH */
+
 
 /* ================================================================== startup */
 
@@ -984,14 +986,12 @@ WINAPI DWORD thread_thunk(void *p)
 }
 bool tt_mf_thread(void (*fn)(void *), void *ctx)
 {
-    typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
-    typedef BOOL (WINAPI *ch_t)(HANDLE);
-    static const ct_t ct = (ct_t)tt_builtin_lookup("kernel32", "CreateThread");
-    static const ch_t ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
-    ThreadWork *w = new ThreadWork{ fn, ctx };
-    HANDLE h = ct ? ct(nullptr, 0, thread_thunk, w, 0, nullptr) : nullptr;
+    ThreadWork *w = new (std::nothrow) ThreadWork{ fn, ctx };
+    if (!w) return false;
+    DWORD err = 0;
+    HANDLE h = tt_thread_create_native((void *)thread_thunk, w, &err);
     if (!h) { delete w; return false; }
-    ch(h);
+    tt_handle_close(h);
     return true;
 }
 
