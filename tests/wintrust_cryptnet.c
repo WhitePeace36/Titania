@@ -2371,6 +2371,7 @@ static void test_cryptxml(void)
     pGetSt_t  pGetSt  = (pGetSt_t)GetProcAddress(cxml, "CryptXmlGetStatus");
     pVerify_t pVerify = (pVerify_t)GetProcAddress(cxml, "CryptXmlVerifySignature");
     pClose_t  pClose  = (pClose_t)GetProcAddress(cxml, "CryptXmlClose");
+    CHECK(pOpen && pGetDoc && pGetSig && pGetSt && pVerify && pClose, "cryptxml.dll exports");
     if (!pOpen || !pGetDoc || !pGetSig || !pGetSt || !pVerify || !pClose) { FreeLibrary(cxml); return; }
 
     /* 2. Generate a real RSA-2048 key pair via BCrypt and sign a real enveloped XMLDSig document */

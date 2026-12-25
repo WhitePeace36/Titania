@@ -77,6 +77,7 @@ typedef struct {
 static void test_vulkan_present_bounds(void)
 {
     HMODULE vk = LoadLibraryA("vulkan-1.dll");
+    CHECK(vk != NULL);
     if (!vk) { printf("note: vulkan-1.dll not loaded\n"); return; }
     typedef int (WINAPI *vk_present_fn)(void *, const vk_present_info_t *);
     vk_present_fn present = (vk_present_fn)GetProcAddress(vk, "vkQueuePresentKHR");

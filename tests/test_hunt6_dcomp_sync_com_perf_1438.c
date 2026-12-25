@@ -679,6 +679,7 @@ typedef struct { IDCompTargetVtbl *lpVtbl; } IDCompTarget;
 static void test_dcomp_destroy(void)
 {
     HMODULE dc = LoadLibraryA("dcomp.dll");
+    CHECK(dc != NULL, "LoadLibraryA(dcomp.dll)");
     if (!dc) return;
     typedef HRESULT (WINAPI *pCreateDev2)(IUnknown *, REFIID, void **);
     pCreateDev2 fCreate = (pCreateDev2)GetProcAddress(dc, "DCompositionCreateDevice2");

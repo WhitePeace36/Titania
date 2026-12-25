@@ -884,6 +884,7 @@ static IUnknownVtbl g_reent_pv_vtbl = { reent_pv_qi, reent_pv_addref, reent_pv_r
 static void test_shell32_ui(void)
 {
     HMODULE hsh = LoadLibraryA("shell32.dll");
+    CHECK(hsh != NULL, "LoadLibraryA(shell32.dll) gle=%lu", (unsigned long)GetLastError());
     if (!hsh) return;
 
     /* IImageList2 via SHGetImageList */
@@ -1084,7 +1085,9 @@ typedef struct { ITaskVtbl *v; } ITask;
 static void test_shell_ext(void)
 {
     HMODULE hsh = LoadLibraryA("shell32.dll");
+    CHECK(hsh != NULL, "LoadLibraryA(shell32.dll) gle=%lu", (unsigned long)GetLastError());
     HMODULE hoa = LoadLibraryA("oleacc.dll");
+    CHECK(hoa != NULL, "LoadLibraryA(oleacc.dll) gle=%lu", (unsigned long)GetLastError());
     if (!hsh) return;
 
     /* SHCreateAssociationRegistration */

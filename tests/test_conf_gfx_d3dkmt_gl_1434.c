@@ -681,12 +681,14 @@ static int child_import_timeline_sem(HANDLE sh)
 static void test_vulkan_d3dkmt_fixes(const char *exe_path)
 {
     HMODULE vk = LoadLibraryA("vulkan-1.dll");
+    CHECK(vk != NULL, "LoadLibraryA(vulkan-1.dll) gle=%lu", (unsigned long)GetLastError());
     if (!vk) {
         printf("INFO: vulkan-1.dll unavailable, skipping Vulkan subtests\n");
         return;
     }
     PFN_vkGetInstanceProcAddr fn_gipa = (PFN_vkGetInstanceProcAddr)(void *)GetProcAddress(vk, "vkGetInstanceProcAddr");
     PFN_vkCreateInstance fn_ci = fn_gipa ? (PFN_vkCreateInstance)fn_gipa(NULL, "vkCreateInstance") : NULL;
+    CHECK(fn_gipa != NULL && fn_ci != NULL, "vulkan-1.dll vkGetInstanceProcAddr/vkCreateInstance");
     if (!fn_gipa || !fn_ci) return;
 
     const char *inst_exts[] = { "VK_KHR_get_physical_device_properties2", "VK_KHR_external_memory_capabilities",

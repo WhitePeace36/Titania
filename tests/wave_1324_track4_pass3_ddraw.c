@@ -44,6 +44,7 @@ typedef struct VkInstanceCreateInfo_ {
 static void test_p3_s1_vulkan(void)
 {
     HMODULE vk = LoadLibraryA("vulkan-1.dll");
+    CHECK(vk != NULL, "LoadLibraryA(vulkan-1.dll) gle=%lu", (unsigned long)GetLastError());
     if (!vk) return;
     typedef int32_t (WINAPI *PFN_vkCreateInstance)(const VkInstanceCreateInfo_ *, const void *, void **);
     PFN_vkCreateInstance pCreate = (PFN_vkCreateInstance)GetProcAddress(vk, "vkCreateInstance");

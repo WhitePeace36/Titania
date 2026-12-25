@@ -465,6 +465,7 @@ static void __cdecl my_onexit_cb(void) { g_onexit_ran++; }
 static void test_ucrt_onexit_table(void)
 {
     HMODULE ucrt = LoadLibraryA("ucrtbase.dll");
+    CHECK(ucrt != NULL, "LoadLibraryA(ucrtbase.dll) gle=%lu", (unsigned long)GetLastError());
     if (!ucrt) return;
     typedef int (__cdecl *pInit)(void *);
     typedef int (__cdecl *pReg)(void *, void (__cdecl *)(void));
@@ -472,6 +473,7 @@ static void test_ucrt_onexit_table(void)
     pInit fnInit = (pInit)(void *)GetProcAddress(ucrt, "_initialize_onexit_table");
     pReg fnReg = (pReg)(void *)GetProcAddress(ucrt, "_register_onexit_function");
     pExec fnExec = (pExec)(void *)GetProcAddress(ucrt, "_execute_onexit_table");
+    CHECK(fnInit && fnReg && fnExec, "ucrtbase.dll onexit_table exports");
     if (!fnInit || !fnReg || !fnExec) return;
 
     /* Forged stack buffer in onexit_table */

@@ -132,6 +132,7 @@ typedef struct { uint32_t sType; const void *pNext; VkDeviceSize allocationSize;
 static void test_vulkan_i386_mem_props_and_devices(void)
 {
     HMODULE vk = LoadLibraryA("vulkan-1.dll");
+    CHECK(vk != NULL, "LoadLibraryA(vulkan-1.dll) gle=%lu", (unsigned long)GetLastError());
     if (!vk) return;
     typedef PFN_vkVoidFunction (WINAPI *pGipa)(VkInstance, const char *);
     typedef PFN_vkVoidFunction (WINAPI *pGdpa)(VkDevice, const char *);

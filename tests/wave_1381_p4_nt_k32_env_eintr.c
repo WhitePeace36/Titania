@@ -342,6 +342,7 @@ static DWORD WINAPI afd_exit_worker(LPVOID arg)
 {
     AfdWorkerCtx *c = (AfdWorkerCtx *)arg;
     fn_NtDeviceIoControlFile pDevIo = (fn_NtDeviceIoControlFile)GetProcAddress(g_ntdll, "NtDeviceIoControlFile");
+    CHECK(pDevIo != NULL, "GetProcAddress(NtDeviceIoControlFile)");
     if (!pDevIo) return 0;
     /* Heap/page-backed IOSB & output buffer unmapped immediately after WaitForSingleObject(th):
      * if tt_afd_thread_exit does not drain reactor completions before thread exit, VirtualFree faults! */
@@ -361,6 +362,7 @@ static void test_item4_afd_thread_exit(void)
     WSADATA wd;
     if (WSAStartup(MAKEWORD(2, 2), &wd) != 0) return;
     fn_NtCreateFile pCreateFile = (fn_NtCreateFile)GetProcAddress(g_ntdll, "NtCreateFile");
+    CHECK(pCreateFile != NULL, "GetProcAddress(NtCreateFile)");
     if (!pCreateFile) { WSACleanup(); return; }
 
     USTR us; init_ustr(&us, L"\\Device\\Afd\\W1381");

@@ -146,9 +146,11 @@ static int has_vk_ext(const VkExtensionProperties *exts, uint32_t n, const char 
 static void test_vulkan_w3c(void)
 {
     HMODULE vk = LoadLibraryA("vulkan-1.dll");
+    CHECK(vk != NULL, "LoadLibraryA(vulkan-1.dll) gle=%lu", (unsigned long)GetLastError());
     if (!vk) return;
     PFN_vkGetInstanceProcAddr gipa = (PFN_vkGetInstanceProcAddr)(void *)GetProcAddress(vk, "vkGetInstanceProcAddr");
     PFN_vkCreateInstance create_inst = gipa ? (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance") : NULL;
+    CHECK(gipa != NULL && create_inst != NULL, "vulkan-1.dll vkGetInstanceProcAddr/vkCreateInstance");
     if (!create_inst) { FreeLibrary(vk); return; }
 
     VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "w1364", 1, "tt", 1, (1u << 22) | (1u << 12) };

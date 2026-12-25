@@ -785,6 +785,7 @@ static void test_extend_section(void)
     NtCreateSection_t pCreateSec = (NtCreateSection_t)(void *)GetProcAddress(ntdll, "NtCreateSection");
     NtExtendSection_t pExtendSec = (NtExtendSection_t)(void *)GetProcAddress(ntdll, "NtExtendSection");
     NtClose_t pClose = (NtClose_t)(void *)GetProcAddress(ntdll, "NtClose");
+    CHECK(pCreateSec && pExtendSec && pClose, "ntdll section exports");
     if (!pCreateSec || !pExtendSec || !pClose) return;
 
     char tmpdir[MAX_PATH], tmpfile[MAX_PATH];

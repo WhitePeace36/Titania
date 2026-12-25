@@ -626,7 +626,9 @@ static void propset_probe(void *p)
 static void test_ro_propertyset(void)
 {
     HMODULE wt = LoadLibraryA("wintypes.dll");
+    CHECK(wt != NULL, "LoadLibraryA(wintypes.dll) gle=%lu", (unsigned long)GetLastError());
     HMODULE cb = LoadLibraryA("combase.dll");
+    CHECK(cb != NULL, "LoadLibraryA(combase.dll) gle=%lu", (unsigned long)GetLastError());
     if (!wt || !cb) return;
     typedef HRESULT (WINAPI *pfn_create_ps_t)(void **);
     typedef HRESULT (WINAPI *pfn_wcreate_str_t)(LPCWSTR, UINT32, HSTRING_ *);
@@ -904,6 +906,7 @@ static void test_msi_locks(void)
     pfn_MsiCreateRecord pNewRec = (pfn_MsiCreateRecord)GetProcAddress(hm, "MsiCreateRecord");
     pfn_MsiRecordSetStringW pRecSet = (pfn_MsiRecordSetStringW)GetProcAddress(hm, "MsiRecordSetStringW");
     pfn_MsiRecordGetStringW pRecGet = (pfn_MsiRecordGetStringW)GetProcAddress(hm, "MsiRecordGetStringW");
+    CHECK(pOpenDb && pOpenV && pExec && pCommit && pOpenPkg && pDoAct && pClose, "msi.dll exports");
     if (!pOpenDb || !pOpenV || !pExec || !pCommit || !pOpenPkg || !pDoAct || !pClose) return;
 
     WCHAR tmpdir[MAX_PATH], dbpath[MAX_PATH];

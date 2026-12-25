@@ -896,13 +896,17 @@ static DWORD WINAPI stress_lookup_thread(LPVOID arg)
 static void test_concurrent_lifecycle(void)
 {
     HMODULE hdcomp = LoadLibraryA("dcomp.dll");
+    CHECK(hdcomp != NULL, "LoadLibraryA(dcomp.dll) gle=%lu", (unsigned long)GetLastError());
     HMODULE hdw = LoadLibraryA("dwrite.dll");
+    CHECK(hdw != NULL, "LoadLibraryA(dwrite.dll) gle=%lu", (unsigned long)GetLastError());
     HMODULE hd3dc = LoadLibraryA("d3dcompiler_47.dll");
+    CHECK(hd3dc != NULL, "LoadLibraryA(d3dcompiler_47.dll) gle=%lu", (unsigned long)GetLastError());
     if (!hdcomp || !hdw || !hd3dc) return;
 
     FnDCompCreate2 pDComp2 = (FnDCompCreate2)(void *)GetProcAddress(hdcomp, "DCompositionCreateDevice2");
     FnDWriteCreateFactory pDW = (FnDWriteCreateFactory)(void *)GetProcAddress(hdw, "DWriteCreateFactory");
     FnD3DCreateFLG pFLG = (FnD3DCreateFLG)(void *)GetProcAddress(hd3dc, "D3DCreateFunctionLinkingGraph");
+    CHECK(pDComp2 != NULL && pDW != NULL && pFLG != NULL, "dcomp/dwrite/d3dcompiler_47 exports");
     if (!pDComp2 || !pDW || !pFLG) return;
 
     StressCtx ctx;

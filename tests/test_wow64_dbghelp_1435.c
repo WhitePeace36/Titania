@@ -339,6 +339,7 @@ static void test_wow64_symopt_32bit(void)
     if (GetFileAttributesW(cmd) == INVALID_FILE_ATTRIBUTES) return;
 
     HMODULE hdbg = LoadLibraryA("dbghelp.dll");
+    CHECK(hdbg != NULL, "LoadLibraryA(dbghelp.dll) gle=%lu", (unsigned long)GetLastError());
     if (!hdbg) return;
     typedef DWORD (WINAPI *pSymGetOptions_t)(void);
     typedef DWORD (WINAPI *pSymSetOptions_t)(DWORD);
@@ -354,6 +355,7 @@ static void test_wow64_symopt_32bit(void)
     pEnumLoadedW64_t pEnumL  = (pEnumLoadedW64_t)GetProcAddress(hdbg, "EnumerateLoadedModulesW64");
     pSymEnumW64_t pSymEnum   = (pSymEnumW64_t)GetProcAddress(hdbg, "SymEnumerateModulesW64");
     pSymRefresh_t pRefresh   = (pSymRefresh_t)GetProcAddress(hdbg, "SymRefreshModuleList");
+    CHECK(pGetOpt && pSetOpt && pInit && pClean && pEnumL && pSymEnum && pRefresh, "dbghelp.dll exports");
     if (!pGetOpt || !pSetOpt || !pInit || !pClean || !pEnumL || !pSymEnum || !pRefresh) return;
 
     STARTUPINFOW si;

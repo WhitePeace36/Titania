@@ -157,6 +157,7 @@ static void test_rpc_handles(void)
 static void test_rpc_pipe_buffers(void)
 {
     HMODULE rpc = LoadLibraryW(L"rpcrt4.dll");
+    CHECK(rpc != NULL, "LoadLibraryW(rpcrt4.dll) gle=%lu", (unsigned long)GetLastError());
     if (!rpc) return;
     typedef RPC_STATUS (WINAPI *pfn_GetBuf)(PRPC_MESSAGE);
     typedef RPC_STATUS (WINAPI *pfn_FreeBuf)(PRPC_MESSAGE);

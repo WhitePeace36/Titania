@@ -157,6 +157,7 @@ static void test_sddl_int64_min(void)
 static void test_vblank_hook_overflow(void)
 {
     HMODULE dwm = LoadLibraryA("dwmapi.dll");
+    CHECK(dwm != NULL);
     if (!dwm) return;
     typedef BOOL (WINAPI *hook_t)(int, const LONGLONG *, LONGLONG *);
     hook_t hook = (hook_t)(void *)GetProcAddress(dwm, "TitaniaVblankTest");

@@ -178,6 +178,7 @@ static void test_input_message_source(void)
 {
     pGetCIMS = (PFN_GetCurrentInputMessageSource)GetProcAddress(
         GetModuleHandleA("user32.dll"), "GetCurrentInputMessageSource");
+    CHECK(pGetCIMS != NULL, "GetProcAddress(GetCurrentInputMessageSource)");
     if (!pGetCIMS) return;
 
     WNDCLASSA wc = { 0 };

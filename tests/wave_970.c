@@ -56,13 +56,16 @@ static DWORD WINAPI vk_destroy_worker(LPVOID arg)
 static void test_vk_surface_teardown_race(void)
 {
     HMODULE vk = LoadLibraryA("vulkan-1.dll");
+    EXPECT(vk != NULL, "LoadLibraryA(vulkan-1.dll) gle=%lu", (unsigned long)GetLastError());
     if (!vk) {
         printf("wave_970: vulkan-1.dll unavailable, skipping Vulkan race subtest\n");
         return;
     }
     PFN_vkGetInstanceProcAddr p_gipa = (PFN_vkGetInstanceProcAddr)GetProcAddress(vk, "vkGetInstanceProcAddr");
+    EXPECT(p_gipa != NULL, "GetProcAddress(vkGetInstanceProcAddr)");
     if (!p_gipa) { FreeLibrary(vk); return; }
     PFN_vkCreateInstance p_ci = (PFN_vkCreateInstance)p_gipa(NULL, "vkCreateInstance");
+    EXPECT(p_ci != NULL, "vkGetInstanceProcAddr(vkCreateInstance)");
     if (!p_ci) { FreeLibrary(vk); return; }
 
     const char *exts[] = { "VK_KHR_surface", "VK_KHR_win32_surface" };

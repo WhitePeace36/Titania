@@ -202,6 +202,7 @@ static LRESULT WINAPI atl_target_wndproc(void *p1, UINT msg, WPARAM wp, LPARAM l
 static void test_atlthunk_exec(void)
 {
     HMODULE mod = LoadLibraryA("atlthunk.dll");
+    CHECK(mod != NULL);
     if (!mod) return;
     void *(WINAPI *pAlloc)(void) = (void *(WINAPI *)(void))(void *)GetProcAddress(mod, "AtlThunk_AllocateData");
     void (WINAPI *pInit)(void *, void *, SIZE_T) = (void (WINAPI *)(void *, void *, SIZE_T))(void *)GetProcAddress(mod, "AtlThunk_InitData");

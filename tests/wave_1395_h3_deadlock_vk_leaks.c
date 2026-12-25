@@ -1153,6 +1153,7 @@ static void test_resource_hygiene(void)
 static void test_vulkan_present_probe(void)
 {
     HMODULE hvk = LoadLibraryA("vulkan-1.dll");
+    CHECK(hvk != NULL, "LoadLibraryA(vulkan-1.dll) gle=%lu", (unsigned long)GetLastError());
     if (!hvk) return;
     typedef void *(WINAPI *pfn_gipa)(void *, const char *);
     pfn_gipa gipa = (pfn_gipa)GetProcAddress(hvk, "vkGetInstanceProcAddr");

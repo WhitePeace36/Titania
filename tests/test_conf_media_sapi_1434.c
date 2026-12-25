@@ -833,6 +833,7 @@ typedef struct { MFOffset_t OffsetX, OffsetY; SIZE Area; } MFVideoArea_t;
 static void test_videoproc_mft(void)
 {
     HMODULE hplat = LoadLibraryA("mfplat.dll");
+    CHECK(hplat != NULL, "LoadLibraryA(mfplat.dll) gle=%lu", (unsigned long)GetLastError());
     if (!hplat) return;
     typedef HRESULT (WINAPI *fn_startup_t)(ULONG, DWORD);
     typedef HRESULT (WINAPI *fn_shutdown_t)(void);
@@ -844,6 +845,7 @@ static void test_videoproc_mft(void)
     fn_mt_t pCreateMT = (fn_mt_t)GetProcAddress(hplat, "MFCreateMediaType");
     fn_smp_t pCreateSample = (fn_smp_t)GetProcAddress(hplat, "MFCreateSample");
     fn_buf_mt_t pBufFromMT = (fn_buf_mt_t)GetProcAddress(hplat, "MFCreateMediaBufferFromMediaType");
+    CHECK(pStartup && pCreateMT && pCreateSample && pBufFromMT, "mfplat.dll exports");
     if (!pStartup || !pCreateMT || !pCreateSample || !pBufFromMT) { FreeLibrary(hplat); return; }
     pStartup(0x20070, 0);
 
@@ -1075,7 +1077,9 @@ typedef struct { const IMFMediaSource_v *vt; } IMFMediaSource_t;
 static void test_short_read_and_shutdown(void)
 {
     HMODULE hplat = LoadLibraryA("mfplat.dll");
+    CHECK(hplat != NULL, "LoadLibraryA(mfplat.dll) gle=%lu", (unsigned long)GetLastError());
     HMODULE hrw = LoadLibraryA("mfreadwrite.dll");
+    CHECK(hrw != NULL, "LoadLibraryA(mfreadwrite.dll) gle=%lu", (unsigned long)GetLastError());
     if (!hplat || !hrw) { if (hrw) FreeLibrary(hrw); if (hplat) FreeLibrary(hplat); return; }
     typedef HRESULT (WINAPI *fn_startup_t)(ULONG, DWORD);
     typedef HRESULT (WINAPI *fn_shutdown_t)(void);
@@ -1087,6 +1091,7 @@ static void test_short_read_and_shutdown(void)
     fn_res_t pCreateRes = (fn_res_t)GetProcAddress(hplat, "MFCreateSourceResolver");
     fn_sr_bs_t pFromBS = (fn_sr_bs_t)GetProcAddress(hrw, "MFCreateSourceReaderFromByteStream");
     fn_sr_ms_t pFromMS = (fn_sr_ms_t)GetProcAddress(hrw, "MFCreateSourceReaderFromMediaSource");
+    CHECK(pStartup && pFromBS && pFromMS, "mfplat/mfreadwrite exports");
     if (!pStartup || !pFromBS || !pFromMS) { FreeLibrary(hrw); FreeLibrary(hplat); return; }
     pStartup(0x20070, 0);
 
@@ -1238,9 +1243,11 @@ static const IStreamVtbl kBogusStreamVT = {
 static void test_wmvcore_clamp(void)
 {
     HMODULE h = LoadLibraryA("wmvcore.dll");
+    CHECK(h != NULL, "LoadLibraryA(wmvcore.dll) gle=%lu", (unsigned long)GetLastError());
     if (!h) return;
     typedef HRESULT (WINAPI *fn_sync_t)(IUnknown *, DWORD, void **);
     fn_sync_t pCreate = (fn_sync_t)GetProcAddress(h, "WMCreateSyncReader");
+    CHECK(pCreate != NULL, "GetProcAddress(WMCreateSyncReader)");
     if (!pCreate) { FreeLibrary(h); return; }
     IWMSyncReader_t *r = NULL;
     if (pCreate(NULL, 0, (void **)&r) == S_OK && r) {

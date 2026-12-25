@@ -77,6 +77,7 @@ static void test_qwave(void)
     diag_t pDiag = (diag_t)GetProcAddress(hm, "QDLHPathDiagnostics");
     start_t pStart = (start_t)GetProcAddress(hm, "QDLHStartDiagnosingPath");
     smain_t pMain = (smain_t)GetProcAddress(hm, "ServiceMain");
+    CHECK(pCreate && pClose && pDiag && pStart && pMain, "qwave.dll exports");
     if (!pCreate || !pClose || !pDiag || !pStart || !pMain) return;
 
     CHECK(pDiag(NULL, NULL, 0, NULL, NULL) == ERROR_INVALID_HANDLE, "QDLHPathDiagnostics(NULL)");
@@ -108,6 +109,7 @@ static void test_msdmo(void)
     g2sw_t pG2SW = (g2sw_t)GetProcAddress(hm, "DMOGuidToStrW");
     s2ga_t pS2GA = (s2ga_t)GetProcAddress(hm, "DMOStrToGuidA");
     s2gw_t pS2GW = (s2gw_t)GetProcAddress(hm, "DMOStrToGuidW");
+    CHECK(pG2SA && pG2SW && pS2GA && pS2GW, "msdmo.dll exports");
     if (!pG2SA || !pG2SW || !pS2GA || !pS2GW) return;
 
     GUID g = { 0x12345678, 0x9ABC, 0xDEF0, { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 } };
@@ -135,6 +137,7 @@ static void test_comdlg32(void)
     typedef HBITMAP (WINAPI *lab_t)(int, DWORD, DWORD);
     wp_t pWant = (wp_t)GetProcAddress(hm, "WantArrows");
     lab_t pLab = (lab_t)GetProcAddress(hm, "LoadAlterBitmap");
+    CHECK(pWant && pLab, "comdlg32.dll exports");
     if (!pWant || !pLab) return;
     CHECK(pWant(NULL, 0x0087 /* WM_GETDLGCODE */, 0, 0) == 0x0001 /* DLGC_WANTARROWS */, "WantArrows WM_GETDLGCODE");
     CHECK(pLab(9999, 0, 0) == NULL, "LoadAlterBitmap");
@@ -567,6 +570,7 @@ static void test_msasn1(void)
     ei_t pEncI = (ei_t)GetProcAddress(hm, "ASN1PEREncInteger");
     di_t pDecI = (di_t)GetProcAddress(hm, "ASN1PERDecInteger");
     fl_t pEncFl = (fl_t)GetProcAddress(hm, "ASN1PEREncFlush");
+    CHECK(pCMod && pCEnc && pCDec && pEncB && pDecB && pEncI && pDecI && pEncFl, "msasn1.dll exports");
     if (!pCMod || !pCEnc || !pCDec || !pEncB || !pDecB || !pEncI || !pDecI || !pEncFl) return;
 
     void *dummy_enc[1] = { NULL }, *dummy_dec[1] = { NULL }, *dummy_free[1] = { NULL };

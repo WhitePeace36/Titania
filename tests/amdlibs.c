@@ -30,9 +30,14 @@ static struct { int found; unsigned vendor, device; char name[256]; } vk_amd;
 static void vulkan_gpus(void)
 {
     HMODULE vk = LoadLibraryA("vulkan-1.dll");
+    CHECK(vk != NULL, "LoadLibraryA(vulkan-1.dll) gle=%lu", (unsigned long)GetLastError());
     if (!vk) { printf("no vulkan-1.dll\n"); return; }
     PFN_vkGetInstanceProcAddr gipa = (PFN_vkGetInstanceProcAddr)GetProcAddress(vk, "vkGetInstanceProcAddr");
+    CHECK(gipa != NULL, "GetProcAddress(vkGetInstanceProcAddr)");
+    if (!gipa) return;
     PFN_vkCreateInstance create = (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance");
+    CHECK(create != NULL, "vkGetInstanceProcAddr(vkCreateInstance)");
+    if (!create) return;
     VkInstanceCreateInfo ci = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
     VkInstance inst;
     if (create(&ci, NULL, &inst) != VK_SUCCESS) { printf("no Vulkan instance\n"); return; }

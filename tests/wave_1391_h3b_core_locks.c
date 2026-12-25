@@ -556,6 +556,7 @@ static DWORD WINAPI kmt_fence_waiter(LPVOID arg)
 static void test_d3dkmt(void)
 {
     HMODULE gdi = LoadLibraryA("gdi32.dll");
+    CHECK(gdi != NULL, "LoadLibraryA(gdi32.dll) gle=%lu", (unsigned long)GetLastError());
     if (!gdi) return;
     PFN_KMT pEnum = (PFN_KMT)GetProcAddress(gdi, "D3DKMTEnumAdapters");
     PFN_KMT pCloseAd = (PFN_KMT)GetProcAddress(gdi, "D3DKMTCloseAdapter");
@@ -565,7 +566,8 @@ static void test_d3dkmt(void)
     PFN_KMT pDestroySync = (PFN_KMT)GetProcAddress(gdi, "D3DKMTDestroySynchronizationObject");
     PFN_KMT pSignal = (PFN_KMT)GetProcAddress(gdi, "D3DKMTSignalSynchronizationObjectFromCpu");
     PFN_KMT pWait = (PFN_KMT)GetProcAddress(gdi, "D3DKMTWaitForSynchronizationObjectFromCpu");
-    if (!pEnum || !pCreateDev || !pCreateSync2 || !pSignal || !pWait) return;
+    CHECK(pEnum && pCloseAd && pCreateDev && pDestroyDev && pCreateSync2 && pDestroySync && pSignal && pWait, "gdi32 D3DKMT exports");
+    if (!pEnum || !pCloseAd || !pCreateDev || !pDestroyDev || !pCreateSync2 || !pDestroySync || !pSignal || !pWait) return;
 
     MY_KMT_ENUMADAPTERS ea;
     memset(&ea, 0, sizeof ea);

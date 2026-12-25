@@ -855,6 +855,7 @@ typedef BOOL (WINAPI *pfn_FDSA_DeleteItem)(FDSA_info_t *, DWORD);
 static void test_fdsa(void)
 {
     HMODULE sh = LoadLibraryW(L"shlwapi.dll");
+    CHECK(sh != NULL, "LoadLibraryW(shlwapi.dll) gle=%lu", (unsigned long)GetLastError());
     if (!sh) return;
     pfn_FDSA_Initialize pInit = (pfn_FDSA_Initialize)GetProcAddress(sh, "FDSA_Initialize");
     pfn_FDSA_Destroy pDest = (pfn_FDSA_Destroy)GetProcAddress(sh, "FDSA_Destroy");

@@ -229,9 +229,11 @@ static BOOL try_mszip_roundtrip(const char *msg, BOOL expect_ok)
 static void try_cryptxml_decode(void)
 {
     HMODULE cx = LoadLibraryA("cryptxml.dll");
+    CHECK(cx != NULL, "LoadLibraryA(cryptxml.dll) gle=%lu", (unsigned long)GetLastError());
     if (!cx) return;
     typedef HRESULT (WINAPI *pOpen)(const void *, DWORD, const void *, ULONG, const void *, void **);
     pOpen fn = (pOpen)(void *)GetProcAddress(cx, "CryptXmlOpenToDecode");
+    CHECK(fn != NULL, "GetProcAddress(CryptXmlOpenToDecode)");
     if (!fn) return;
     struct { DWORD enc; DWORD cb; BYTE *pb; } blob;
     static BYTE xml[] = "<Signature xmlns=\"http://www.w3.org/2000/09/xmldsig#\"/>";

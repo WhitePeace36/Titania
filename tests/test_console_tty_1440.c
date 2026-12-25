@@ -720,8 +720,10 @@ static int conpty_free_child(void)
 static void test_conpty_freecon(void)
 {
     HMODULE k32 = GetModuleHandleA("kernel32.dll");
-    fn_CreatePseudoConsole pCPC = (fn_CreatePseudoConsole)GetProcAddress(k32, "CreatePseudoConsole");
-    fn_ClosePseudoConsole pClPC = (fn_ClosePseudoConsole)GetProcAddress(k32, "ClosePseudoConsole");
+    CHECK(k32 != NULL, "GetModuleHandleA(kernel32.dll)");
+    fn_CreatePseudoConsole pCPC = k32 ? (fn_CreatePseudoConsole)GetProcAddress(k32, "CreatePseudoConsole") : NULL;
+    fn_ClosePseudoConsole pClPC = k32 ? (fn_ClosePseudoConsole)GetProcAddress(k32, "ClosePseudoConsole") : NULL;
+    CHECK(pCPC != NULL && pClPC != NULL, "CreatePseudoConsole/ClosePseudoConsole exports");
     if (!pCPC || !pClPC) return;
 
     char pname[128];

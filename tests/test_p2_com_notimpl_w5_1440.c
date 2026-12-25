@@ -1193,6 +1193,7 @@ static void *g_rs_vtbl[3] = { (void *)rs_qi, (void *)rs_ar, (void *)rs_rl };
 static void test_review_hardening(void)
 {
     HMODULE hmfplat = LoadLibraryW(L"mfplat.dll");
+    CHECK(hmfplat != NULL, "LoadLibraryW(mfplat.dll) gle=%lu", (unsigned long)GetLastError());
     if (!hmfplat) return;
 
     /* Short-vtable mock object placed at end of a page followed by PAGE_NOACCESS */

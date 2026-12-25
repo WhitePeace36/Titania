@@ -276,6 +276,7 @@ static void *make_video_mt(HMODULE mfplat, const GUID *sub, UINT32 w, UINT32 h)
 {
     typedef HRESULT (WINAPI *cmt_t)(void **);
     cmt_t pCMT = (cmt_t)GetProcAddress(mfplat, "MFCreateMediaType");
+    CHECK(pCMT != NULL, "GetProcAddress(MFCreateMediaType)");
     if (!pCMT) return NULL;
     void *mt = NULL;
     if (FAILED(pCMT(&mt)) || !mt) return NULL;
@@ -530,7 +531,9 @@ static void *g_rs_vtbl[12] = {
 static void test_mfwriter(void)
 {
     HMODULE mfrw = LoadLibraryA("mfreadwrite.dll");
+    CHECK(mfrw != NULL, "LoadLibraryA(mfreadwrite.dll) gle=%lu", (unsigned long)GetLastError());
     HMODULE mfplat = LoadLibraryA("mfplat.dll");
+    CHECK(mfplat != NULL, "LoadLibraryA(mfplat.dll) gle=%lu", (unsigned long)GetLastError());
     if (!mfrw || !mfplat) return;
     typedef HRESULT (WINAPI *from_sink_t)(void *, void *, void **);
     from_sink_t pFromSink = (from_sink_t)GetProcAddress(mfrw, "MFCreateSinkWriterFromMediaSink");
@@ -668,6 +671,7 @@ static DWORD WINAPI dmo_mutator(void *arg)
 static void test_mftransform(void)
 {
     HMODULE mfplat = LoadLibraryA("mfplat.dll");
+    CHECK(mfplat != NULL, "LoadLibraryA(mfplat.dll) gle=%lu", (unsigned long)GetLastError());
     if (!mfplat) return;
 
     void *mft = NULL;
