@@ -134,6 +134,11 @@ static inline __attribute__((always_inline)) int stripe_pop_slot(uint32_t s)
 {
     HandleStripe &st = g_hstripes[s];
     if (__builtin_expect(!st.next_fresh, 0)) st.next_fresh = s ? s : HSTRIPE_CNT;
+    /* Reuse FIFO-quarantined closed slots once >64 have queued in this stripe so
+     * short-lived handle churn stays in a few pages instead of faulting all 832 KiB
+     * while preserving a 64-handle no-immediate-reuse quarantine window. */
+    if (__builtin_expect(st.free_tail - st.free_head > 64u, 0))
+        return (int)handle_free_ring[s][st.free_head++ & (HSTRIPE_SLOTS - 1)];
     while (st.next_fresh < MAX_HANDLES) {
         uint32_t cand = st.next_fresh;
         st.next_fresh += HSTRIPE_CNT;

@@ -449,7 +449,9 @@ static bool pc_no_stop(void *uc)
     const nostop_tab *ns = nostop_snapshot();
     uintptr_t pc = UC_PC(uc), caller;
 #ifdef __x86_64__
-    if (tt_seh_leaving(pc) || tt_sud_leaving(pc)) return true;   /* a few instructions: a context set there would come too late (tt_pe_new) */
+    /* non-CFI register capture/restore helpers (tt_RtlCaptureContext..tt_restore_context_iret_end) cannot be unwound by pe_find (SAV-1) */
+    extern const char cap0[] __asm__("tt_RtlCaptureContext"), cap1[] __asm__("tt_restore_context_iret_end");
+    if (tt_seh_leaving(pc) || tt_sud_leaving(pc) || (pc - (uintptr_t)cap0 < (uintptr_t)(cap1 - cap0))) return true;   /* a few instructions: a context set there would come too late (tt_pe_new) */
 #endif
     /* busy: the calls malloc makes under its arena lock, and every call of the dynamic linker (it reads and maps
      * files under its load lock when a host library calls dlopen: the Vulkan loader's ICDs, NSS and gconv
@@ -1995,8 +1997,10 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
     bool pe = pe_find(t, ucv, &pw);
 #ifdef __x86_64__
     /* between the program and the routine of a special APC no registers are the program's: busy for these microseconds, also for a last resort (SAV-1) */
-    if ((!pe && pw.way) || (UC_PC(ucv) > (uintptr_t)tt_apc_code && UC_PC(ucv) < (uintptr_t)tt_apc_end)) {
-        if (t->special_apcs && !pw.way && UC_PC(ucv) > (uintptr_t)tt_apc_look) ((ucontext_t *)ucv)->uc_mcontext.gregs[REG_RIP] = (greg_t)(uintptr_t)tt_apc_again;
+    extern const char cap0[] __asm__("tt_RtlCaptureContext"), cap1[] __asm__("tt_restore_context_iret_end");
+    if ((!pe && (pw.way || (UC_PC(ucv) - (uintptr_t)cap0 < (uintptr_t)(cap1 - cap0)))) ||
+        (UC_PC(ucv) >= (uintptr_t)tt_apc_code && UC_PC(ucv) < (uintptr_t)tt_apc_end)) {
+        if (t->special_apcs && !pw.way && UC_PC(ucv) > (uintptr_t)tt_apc_look && UC_PC(ucv) < (uintptr_t)tt_apc_end) ((ucontext_t *)ucv)->uc_mcontext.gregs[REG_RIP] = (greg_t)(uintptr_t)tt_apc_again;
         if (t->special_apcs) __atomic_store_n(&tt_apc_late, true, __ATOMIC_RELEASE);   /* (this signal is used up, and the first routine may never return) */
         __atomic_store_n(&t->susp_in, 3, __ATOMIC_RELEASE);
         futex_op(&t->susp_ack, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);

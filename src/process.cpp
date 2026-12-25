@@ -1236,19 +1236,35 @@ static void thread_free_memory(tt_thread *t)
  * stack while libc winds it down. Every thread start and end frees the listed threads that are gone by
  * then (never waiting for one), so only the last few ended threads are held. Threads ended by
  * TerminateThread or ExitProcess stay parked and keep their memory (but the program's stack: tt_stopped_stack_free). */
-static void reap_threads(tt_thread *ended)
+static void dead_threads_push(tt_thread *t)
+{
+    dead_lock_enter();
+    t->reap_next = dead_threads;
+    dead_threads = t;
+    dead_lock_leave();
+}
+static void reap_threads(tt_thread *ended, bool push = true)
 {
     tt_thread *gone = NULL;
     tt_nosuspend_enter();   /* also across the frees: the heap's lock is one a thread start needs, too */
-    dead_lock_enter();
-    if (ended) { ended->reap_next = dead_threads; dead_threads = ended; }
-    for (tt_thread **pp = &dead_threads; *pp; ) {
-        tt_thread *l = *pp;
-        if (l == ended || pthread_tryjoin_np(l->pthread, NULL) != 0) { pp = &l->reap_next; continue; }
-        *pp = l->reap_next;
-        l->reap_next = gone; gone = l;
+    for (int tries = 0; ; tries++) {
+        bool wait_dead = false;
+        dead_lock_enter();
+        if (ended && push && !tries) { ended->reap_next = dead_threads; dead_threads = ended; }
+        for (tt_thread **pp = &dead_threads; *pp; ) {
+            tt_thread *l = *pp;
+            if (l == ended || pthread_tryjoin_np(l->pthread, NULL) != 0) { pp = &l->reap_next; continue; }
+            *pp = l->reap_next;
+            l->reap_next = gone; gone = l;
+        }
+        /* Give a just-finished thread a brief chance to exit glibc start_thread before CreateThread allocates
+         * an extra THREAD_BLOCK + NPTL pthread stack cache entry when block_pool is empty. */
+        wait_dead = !ended && !gone && dead_threads && !block_pool_n && tries < 16;
+        dead_lock_leave();
+        if (!wait_dead) break;
+        if (tries < 8) sched_yield();
+        else { struct timespec ts = { 0, 100000 }; nanosleep(&ts, NULL); }
     }
-    dead_lock_leave();
     while (gone) { tt_thread *l = gone; gone = l->reap_next; thread_free_memory(l); tt_thread_unref(l); }
     tt_nosuspend_leave();
 }
@@ -2487,8 +2503,9 @@ static void *thread_trampoline(void *p)
             }
             tt_stack_guard_disarm(t);
         }
+        dead_threads_push(t);
         tt_thread_finished(t);
-        reap_threads(t);
+        reap_threads(t, false);
         return NULL;
     }
     t->exit_code = code;
@@ -2542,10 +2559,11 @@ static void *thread_trampoline(void *p)
         tt_stack_guard_disarm(t);   /* glibc gives this stack to the next thread: without the zone at its end (kernel32.cpp) */
     }
     tt_loader_unlock_for_thread_exit();
+    dead_threads_push(t);
     tt_thread_finished(t);
     /* a SuspendThread that signalled after the mask waits for an answer that will not come */
     if (__atomic_load_n(&t->susp_count, __ATOMIC_SEQ_CST) > 0) tt_futex_wake(&t->susp_ack, INT32_MAX);
-    reap_threads(t);
+    reap_threads(t, false);
     return NULL;
 }
 

@@ -54,6 +54,9 @@ extern char __executable_start[], etext[];
 /* syscall.cpp makes a host library's own system call again in here; the thread's pointer is right above the address it goes on at */
 extern char tt_sud_host_entry[], tt_sud_host_entry_end[];
 extern __attribute__((visibility("hidden"))) __thread uintptr_t *tt_sud_sp __attribute__((tls_model("local-exec")));
+#else
+/* syscall.cpp replays host inline int 0x80 here with the caller's post-int80 PC pushed at [esp] */
+extern char tt_sud32_host_entry[], tt_sud32_host_after[];
 #endif
 }
 
@@ -566,7 +569,9 @@ bool look(uint32_t id, uintptr_t frame, uintptr_t again, uint64_t from)   /* fal
         if (uintptr_t sud; ip >= (uintptr_t)tt_sud_host_entry && ip < (uintptr_t)tt_sud_host_entry_end && tt_seh_safe_read(again, &sud, sizeof sud))
             tt_seh_safe_read(sud - sizeof ip, &ip, sizeof ip);
 #else
-        if (uint8_t after; library(ip, &lib) && !strncmp(library_name(lib, file), "linux-", 6) && tt_seh_safe_read(ip, &after, 1)) {
+        if (ip >= (uintptr_t)tt_sud32_host_entry && ip <= (uintptr_t)tt_sud32_host_after) {
+            tt_seh_safe_read(top, &ip, sizeof ip);
+        } else if (uint8_t after; library(ip, &lib) && !strncmp(library_name(lib, file), "linux-", 6) && tt_seh_safe_read(ip, &after, 1)) {
             const size_t caller = (size_t)tt::vsyscall_pushed(after);
             if (caller < words && is_return_address(stack[caller])) ip = stack[caller];
         }

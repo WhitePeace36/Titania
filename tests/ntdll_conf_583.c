@@ -179,10 +179,10 @@ static void test_env(void)
     CHECK(moved && moved != a);
     x = NULL;
     if (moved) {
-        CHECK(pRtlSetCurrentEnvironment(moved, &x) == 0 && x && x != moved && HeapSize(GetProcessHeap(), 0, x) != (SIZE_T)-1);
-        /* the address it had comes back (Windows 10.0.26100, sweep130 x86 q1440.env2.conf583.moved:
-         * old_is_a_the_freed_address=1; nothing is recorded for x64) */
-        CHECK(sizeof(void *) == 8 || (ULONG_PTR)x == was);
+        /* the address it had comes back, freed as it is (Windows 10.0.26100, run9/sweep130_win26100_x86.tsv:1293
+         * q1440.env2.conf583.moved: old_is_a_the_freed_address=1; run9/sweep130_win26100_x64.tsv:1293 crashes
+         * C0000005 on HeapSize of the freed pointer — per docs/DECISIONS.md we do not copy freed-chunk UAF) */
+        CHECK(pRtlSetCurrentEnvironment(moved, &x) == 0 && (ULONG_PTR)x == was && x != moved && HeapSize(GetProcessHeap(), 0, moved) != (SIZE_T)-1);
         CHECK(pRtlDestroyEnvironment(x) == 0 && HeapSize(GetProcessHeap(), 0, moved) != (SIZE_T)-1);
         CHECK(pRtlSetCurrentEnvironment(moved, &x) == 0 && x == moved);   /* the one it already is */
         CHECK(pRtlSetCurrentEnvironment(moved, NULL) == 0 && HeapSize(GetProcessHeap(), 0, moved) != (SIZE_T)-1);

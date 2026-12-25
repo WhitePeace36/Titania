@@ -37,54 +37,60 @@ struct PERF_DATA {   /* PERFORMANCE_DATA */
 static_assert(sizeof(PERF_DATA) == 288 && offsetof(PERF_DATA, WaitReasonBitMap) == 8 && offsetof(PERF_DATA, CycleTime) == 16 &&
               offsetof(PERF_DATA, RetryCount) == 24 && offsetof(PERF_DATA, HwCounters) == 32, "PERFORMANCE_DATA");
 
-constexpr int KIND_THREAD_PROF = 0x54505246;   /* 'TPRF' */
+/* Dedicated profiling handles outside tt_handle_alloc: each thread reuses its own handle value across
+ * disable/enable regardless of kernel handle table churn, and CloseHandle/SetHandleInformation refuse them. */
+constexpr uintptr_t PROF_HANDLE_BASE = 0x70000000u;
 
 struct ThreadProf {
     tt_thread *t;          /* referenced: names no other thread while this lives */
     uint64_t cycles;       /* at the start */
     uint32_t switches;     /* at the start */
     uint32_t seen;         /* at the last read (atomic): the answer once the thread is gone */
+    uint32_t refs;         /* 1 while active in g_profs + 1 per concurrent reader */
     bool count;            /* enabled with THREAD_PROFILING_FLAG_DISPATCH */
-    bool on;               /* in g_profs (written under g_prof_lock) */
     HANDLE h;
-    tt_object *o;
 };
 pthread_mutex_t g_prof_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<const tt_thread *, ThreadProf *> g_profs;   /* the threads that are profiled */
+std::unordered_map<HANDLE, ThreadProf *> g_prof_handles;       /* active profiling handles */
+uint32_t g_prof_next_id = 1;
+__thread HANDLE prof_own;                                      /* this thread's dedicated profiling handle */
 __thread HANDLE prof_last;                                     /* the handle this thread disabled last */
 
-void prof_stop(void *p)
+void prof_unref(ThreadProf *s)
 {
-    auto *s = (ThreadProf *)p;
-    tt::ScopedLock l(g_prof_lock);
-    if (!s->on) return;
-    g_profs.erase(s->t);
-    __atomic_store_n(&s->on, false, __ATOMIC_RELEASE);
-}
-void prof_free(void *p)
-{
-    auto *s = (ThreadProf *)p;
-    prof_stop(s);
+    if (!s || __atomic_sub_fetch(&s->refs, 1u, __ATOMIC_ACQ_REL) != 0) return;
     tt_thread_unref(s->t);
     delete s;
 }
-tt::Ref prof_ref(HANDLE h)
+ThreadProf *prof_ref(HANDLE h)
 {
-    tt::Ref o = tt::handle(h, TT_OBJ_CUSTOM);
-    return o && o->u.custom.kind == KIND_THREAD_PROF ? static_cast<tt::Ref &&>(o) : tt::Ref();
+    tt::ScopedLock l(g_prof_lock);
+    auto it = g_prof_handles.find(h);
+    if (it == g_prof_handles.end()) return nullptr;
+    __atomic_add_fetch(&it->second->refs, 1u, __ATOMIC_RELAXED);
+    return it->second;
 }
 /* A thread that ends while it is profiled leaves the handle to the program, which may still read or disable it. A program that
- * never does would fill the handle table: from 256 profiled threads on, those of ended threads are closed. */
+ * never does would accumulate entries: from 256 profiled threads on, those of ended threads are dropped. */
 void prof_sweep()
 {
-    std::vector<std::pair<HANDLE, tt::Ref>> dead;
+    std::vector<ThreadProf *> dead;
     {
         tt::ScopedLock l(g_prof_lock);
         if (g_profs.size() < 256) return;
-        for (auto &[t, s] : g_profs)
-            if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) && tt_object_try_ref(s->o)) dead.emplace_back(s->h, tt::Ref(s->o));
+        for (auto it = g_profs.begin(); it != g_profs.end(); ) {
+            if (__atomic_load_n(&it->first->finished, __ATOMIC_ACQUIRE)) {
+                ThreadProf *s = it->second;
+                g_prof_handles.erase(s->h);
+                it = g_profs.erase(it);
+                dead.push_back(s);
+            } else {
+                ++it;
+            }
+        }
     }
-    for (auto &d : dead) tt_handle_close_if(d.first, d.second.get());
+    for (ThreadProf *s : dead) prof_unref(s);
 }
 
 /* 0 and the thread's object (none for the pseudo handle: the caller) */
@@ -130,23 +136,27 @@ WINAPI NTSTATUS tt_RtlEnableThreadProfiling(HANDLE thread, ULONG flags, ULONG64 
     }
     prof_sweep();
     auto *s = new (std::nothrow) ThreadProf{};
-    tt_object *o = s ? tt_object_new(TT_OBJ_CUSTOM) : nullptr;
-    if (!o) { delete s; return ST_NO_MEMORY; }
+    if (!s) return ST_NO_MEMORY;
     tt_thread_ref(me);
-    s->t = me; s->o = o; s->count = flags & 1;
-    o->u.custom.data = s; o->u.custom.kind = KIND_THREAD_PROF;
-    o->u.custom.last_close = prof_stop; o->u.custom.destroy = prof_free;
-    tt_object_try_ref(o);   /* until it is in the map: another thread may close an old handle of the same value */
-    HANDLE h = s->h = tt_handle_alloc(o);
-    if (!h) { tt_object_release(o); tt_object_release(o); return ST_NO_MEMORY; }
+    s->t = me; s->refs = 1; s->count = flags & 1;
     if (s->count) s->switches = s->seen = prof_switches(me, 0);
     s->cycles = tt_thread_cycles(me);
+    HANDLE h;
     {
         tt::ScopedLock l(g_prof_lock);
+        if (!prof_own || g_prof_handles.count(prof_own)) {
+            HANDLE cand;
+            do {
+                uint32_t id = g_prof_next_id++ & 0x03FFFFFFu;
+                if (!id) id = g_prof_next_id++ & 0x03FFFFFFu;
+                cand = (HANDLE)(PROF_HANDLE_BASE + ((uintptr_t)id << 2));
+            } while (g_prof_handles.count(cand));
+            prof_own = cand;
+        }
+        h = s->h = prof_own;
         g_profs[me] = s;
-        __atomic_store_n(&s->on, true, __ATOMIC_RELEASE);   /* (from here on a read counts, also one with an old handle of the same value) */
+        g_prof_handles[h] = s;
     }
-    tt_object_release(o);
     /* Windows writes the handle last: with NULL or another bad pointer the call raises (recorded), and the thread stays profiled (recorded for NULL) */
     if (tt_poke(out, h)) return 0;
     tt_raise_av(true, out);
@@ -156,13 +166,20 @@ WINAPI NTSTATUS tt_RtlEnableThreadProfiling(HANDLE thread, ULONG flags, ULONG64 
 WINAPI NTSTATUS tt_RtlDisableThreadProfiling(HANDLE h)
 {
     if (!h) return ST_ACCESS_VIOLATION;
-    tt::Ref o = prof_ref(h);
-    /* the second time, also when the value names something else meanwhile */
-    if (h == prof_last && (!o || ((ThreadProf *)o->u.custom.data)->t != tt_current())) return ST_ALREADY_DISABLED;
-    if (!o || !tt_handle_close_if(h, o.get())) return ST_INVALID_HANDLE;   /* (also when it is protected from closing) */
-    auto *s = (ThreadProf *)o->u.custom.data;
-    prof_stop(s);
-    if (s->t == tt_current()) prof_last = h;   /* the value may be that of another thread's next handle */
+    ThreadProf *s = nullptr;
+    {
+        tt::ScopedLock l(g_prof_lock);
+        auto it = g_prof_handles.find(h);
+        if (it == g_prof_handles.end())
+            return h == prof_last ? ST_ALREADY_DISABLED : ST_INVALID_HANDLE;
+        s = it->second;
+        /* the second time, also when the value names something else meanwhile */
+        if (h == prof_last && s->t != tt_current()) return ST_ALREADY_DISABLED;
+        g_prof_handles.erase(it);
+        g_profs.erase(s->t);
+    }
+    if (s->t == tt_current()) prof_last = h;
+    prof_unref(s);
     return 0;
 }
 
@@ -195,9 +212,8 @@ WINAPI NTSTATUS tt_RtlReadThreadProfilingData(HANDLE h, ULONG flags, PERF_DATA *
         tt_raise_av();
         return ST_ACCESS_VIOLATION;
     }
-    tt::Ref o = prof_ref(h);
-    auto *s = o ? (ThreadProf *)o->u.custom.data : nullptr;
-    if (!s || !__atomic_load_n(&s->on, __ATOMIC_ACQUIRE)) return ST_INVALID_HANDLE;
+    ThreadProf *s = prof_ref(h);
+    if (!s) return ST_INVALID_HANDLE;
     const uint64_t now = tt_thread_cycles(s->t), cycles = now > s->cycles ? now - s->cycles : 0;
     /* shortcut: WaitReasonBitMap is always 0, Windows sets the bit of each wait since the last read; needs a note in every wait */
     const uint32_t some[5] = { 0, 0, (uint32_t)cycles, (uint32_t)(cycles >> 32), 0 };   /* WaitReasonBitMap, CycleTime, RetryCount */
@@ -215,6 +231,7 @@ WINAPI NTSTATUS tt_RtlReadThreadProfilingData(HANDLE h, ULONG flags, PERF_DATA *
         const uint8_t none = 0;
         ok = ok && tt_poke_copy(&d->HwCountersCount, &none, 1);
     }
+    prof_unref(s);
     return ok ? 0 : ST_ACCESS_VIOLATION;
 }
 
