@@ -24,6 +24,8 @@
 #include <activscp.h>
 #include <exdisp.h>
 #include <exdispid.h>
+#include <docobj.h>
+#include <servprov.h>
 #include <mshtml.h>
 #include <mshtmhst.h>
 #include <urlmon.h>
@@ -417,15 +419,21 @@ typedef struct MockWbHost {
     IOleClientSite site;
     IOleInPlaceSite ips;
     IOleInPlaceFrame frame;
+    IOleContainer cont;
+    IOleCommandTarget cmd;
     LONG refs;
     HWND hwnd;
     int modeless_false_cnt;
     int modeless_true_cnt;
+    int throw_on_cmd_exec;
+    int throw_on_ips_release;
 } MockWbHost;
 
 static MockWbHost *host_from_site(IOleClientSite *p)   { return (MockWbHost *)p; }
 static MockWbHost *host_from_ips(IOleInPlaceSite *p)   { return (MockWbHost *)((BYTE *)p - offsetof(MockWbHost, ips)); }
 static MockWbHost *host_from_frame(IOleInPlaceFrame *p){ return (MockWbHost *)((BYTE *)p - offsetof(MockWbHost, frame)); }
+static MockWbHost *host_from_cont(IOleContainer *p)    { return (MockWbHost *)((BYTE *)p - offsetof(MockWbHost, cont)); }
+static MockWbHost *host_from_cmd(IOleCommandTarget *p) { return (MockWbHost *)((BYTE *)p - offsetof(MockWbHost, cmd)); }
 
 static HRESULT host_qi_impl(MockWbHost *h, REFIID riid, void **out)
 {
@@ -440,6 +448,12 @@ static HRESULT host_qi_impl(MockWbHost *h, REFIID riid, void **out)
     if (IsEqualIID(riid, &IID_IOleInPlaceUIWindow) || IsEqualIID(riid, &IID_IOleInPlaceFrame)) {
         InterlockedIncrement(&h->refs); *out = &h->frame; return S_OK;
     }
+    if (IsEqualIID(riid, &IID_IOleContainer)) {
+        InterlockedIncrement(&h->refs); *out = &h->cont; return S_OK;
+    }
+    if (IsEqualIID(riid, &IID_IOleCommandTarget)) {
+        InterlockedIncrement(&h->refs); *out = &h->cmd; return S_OK;
+    }
     return E_NOINTERFACE;
 }
 
@@ -448,15 +462,53 @@ static ULONG   STDMETHODCALLTYPE hcs_ar(IOleClientSite *p) { return (ULONG)Inter
 static ULONG   STDMETHODCALLTYPE hcs_rl(IOleClientSite *p) { return (ULONG)InterlockedDecrement(&host_from_site(p)->refs); }
 static HRESULT STDMETHODCALLTYPE hcs_save(IOleClientSite *p) { (void)p; return S_OK; }
 static HRESULT STDMETHODCALLTYPE hcs_mon(IOleClientSite *p, DWORD a, DWORD b, IMoniker **m) { (void)p;(void)a;(void)b; if (m) *m = NULL; return E_NOTIMPL; }
-static HRESULT STDMETHODCALLTYPE hcs_cont(IOleClientSite *p, IOleContainer **c) { (void)p; if (c) *c = NULL; return E_NOINTERFACE; }
+static HRESULT STDMETHODCALLTYPE hcs_cont(IOleClientSite *p, IOleContainer **c)
+{
+    MockWbHost *h = host_from_site(p);
+    if (!c) return E_POINTER;
+    InterlockedIncrement(&h->refs);
+    *c = &h->cont;
+    return S_OK;
+}
 static HRESULT STDMETHODCALLTYPE hcs_show(IOleClientSite *p) { (void)p; return S_OK; }
 static HRESULT STDMETHODCALLTYPE hcs_onshow(IOleClientSite *p, BOOL f) { (void)p;(void)f; return S_OK; }
 static HRESULT STDMETHODCALLTYPE hcs_req(IOleClientSite *p) { (void)p; return E_NOTIMPL; }
 static IOleClientSiteVtbl g_hcs_vtbl = { hcs_qi, hcs_ar, hcs_rl, hcs_save, hcs_mon, hcs_cont, hcs_show, hcs_onshow, hcs_req };
 
+static HRESULT STDMETHODCALLTYPE hcnt_qi(IOleContainer *p, REFIID r, void **o) { return host_qi_impl(host_from_cont(p), r, o); }
+static ULONG   STDMETHODCALLTYPE hcnt_ar(IOleContainer *p) { return (ULONG)InterlockedIncrement(&host_from_cont(p)->refs); }
+static ULONG   STDMETHODCALLTYPE hcnt_rl(IOleContainer *p) { return (ULONG)InterlockedDecrement(&host_from_cont(p)->refs); }
+static HRESULT STDMETHODCALLTYPE hcnt_pdn(IOleContainer *p, IBindCtx *b, LPOLESTR d, ULONG *e, IMoniker **m) { (void)p;(void)b;(void)d;(void)e; if (m) *m = NULL; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE hcnt_eo(IOleContainer *p, DWORD f, IEnumUnknown **e) { (void)p;(void)f; if (e) *e = NULL; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE hcnt_lc(IOleContainer *p, BOOL f) { (void)p;(void)f; return S_OK; }
+static IOleContainerVtbl g_hcnt_vtbl = { hcnt_qi, hcnt_ar, hcnt_rl, hcnt_pdn, hcnt_eo, hcnt_lc };
+
+static HRESULT STDMETHODCALLTYPE hcmd_qi(IOleCommandTarget *p, REFIID r, void **o) { return host_qi_impl(host_from_cmd(p), r, o); }
+static ULONG   STDMETHODCALLTYPE hcmd_ar(IOleCommandTarget *p) { return (ULONG)InterlockedIncrement(&host_from_cmd(p)->refs); }
+static ULONG   STDMETHODCALLTYPE hcmd_rl(IOleCommandTarget *p) { return (ULONG)InterlockedDecrement(&host_from_cmd(p)->refs); }
+static HRESULT STDMETHODCALLTYPE hcmd_qs(IOleCommandTarget *p, const GUID *g, ULONG c, OLECMD *cm, OLECMDTEXT *t)
+{ (void)p;(void)g;(void)c;(void)cm;(void)t; return S_OK; }
+static HRESULT STDMETHODCALLTYPE hcmd_ex(IOleCommandTarget *p, const GUID *g, DWORD id, DWORD opt, VARIANT *in, VARIANT *out)
+{
+    MockWbHost *h = host_from_cmd(p);
+    (void)g;(void)id;(void)opt;(void)in;(void)out;
+    if (h->throw_on_cmd_exec) RaiseException(TEST_EXC_CODE, 0, 0, NULL);
+    return S_OK;
+}
+static IOleCommandTargetVtbl g_hcmd_vtbl = { hcmd_qi, hcmd_ar, hcmd_rl, hcmd_qs, hcmd_ex };
+
 static HRESULT STDMETHODCALLTYPE hips_qi(IOleInPlaceSite *p, REFIID r, void **o) { return host_qi_impl(host_from_ips(p), r, o); }
 static ULONG   STDMETHODCALLTYPE hips_ar(IOleInPlaceSite *p) { return (ULONG)InterlockedIncrement(&host_from_ips(p)->refs); }
-static ULONG   STDMETHODCALLTYPE hips_rl(IOleInPlaceSite *p) { return (ULONG)InterlockedDecrement(&host_from_ips(p)->refs); }
+static ULONG   STDMETHODCALLTYPE hips_rl(IOleInPlaceSite *p)
+{
+    MockWbHost *h = host_from_ips(p);
+    ULONG r = (ULONG)InterlockedDecrement(&h->refs);
+    if (h->throw_on_ips_release) {
+        h->throw_on_ips_release = 0;
+        RaiseException(TEST_EXC_CODE, 0, 0, NULL);
+    }
+    return r;
+}
 static HRESULT STDMETHODCALLTYPE hips_win(IOleInPlaceSite *p, HWND *hw) { if (hw) *hw = host_from_ips(p)->hwnd; return S_OK; }
 static HRESULT STDMETHODCALLTYPE hips_csh(IOleInPlaceSite *p, BOOL f) { (void)p;(void)f; return E_NOTIMPL; }
 static HRESULT STDMETHODCALLTYPE hips_can(IOleInPlaceSite *p) { (void)p; return S_OK; }
@@ -598,6 +650,16 @@ static void do_wb_pstg_save(void *p)
     struct wb_pstg_arg *a = (struct wb_pstg_arg *)p;
     (void)IPersistStorage_Save(a->ps, a->stg, TRUE);
 }
+static void do_wb_execwb(void *p)
+{
+    IWebBrowser2 *wb = (IWebBrowser2 *)p;
+    (void)IWebBrowser2_ExecWB(wb, OLECMDID_COPY, OLECMDEXECOPT_DONTPROMPTUSER, NULL, NULL);
+}
+static void do_wb_detach_site(void *p)
+{
+    IOleObject *oo = (IOleObject *)p;
+    (void)IOleObject_SetClientSite(oo, NULL);
+}
 
 static void test_h13w9_ieframe(void)
 {
@@ -612,6 +674,8 @@ static void test_h13w9_ieframe(void)
     host.site.lpVtbl = &g_hcs_vtbl;
     host.ips.lpVtbl = &g_hips_vtbl;
     host.frame.lpVtbl = &g_hfr_vtbl;
+    host.cont.lpVtbl = &g_hcnt_vtbl;
+    host.cmd.lpVtbl = &g_hcmd_vtbl;
     host.refs = 1;
     host.hwnd = parent;
 
@@ -659,14 +723,30 @@ static void test_h13w9_ieframe(void)
         IPersistStorage_Release(ps);
     }
 
-    /* Teardown and check zero guest ref leaks (including SharedGuest and SelfPin) */
+    /* ExecWB unwinding in guest IOleCommandTarget::Exec must not leak container_olecmd_ or SelfPin */
+    {
+        LONG before_exec = host.refs;
+        host.throw_on_cmd_exec = 1;
+        ctx.code = 0;
+        caught = seh_call(do_wb_execwb, wb, &ctx);
+        host.throw_on_cmd_exec = 0;
+        CHECK(caught == 1 && ctx.code == TEST_EXC_CODE, "WB ExecWB caught=%d code=0x%lx", caught, (unsigned long)ctx.code);
+        CHECK(host.refs == before_exec, "WB ExecWB unwind host refs=%ld (want %ld)", (long)host.refs, (long)before_exec);
+    }
+
+    /* Teardown: SetClientSite(NULL) where a sub-interface Release() unwinds must still drop all remaining refs */
     if (cp) {
         if (cookie) IConnectionPoint_Unadvise(cp, cookie);
         IConnectionPoint_Release(cp);
     }
     if (oo) {
+        host.throw_on_ips_release = 1;
+        ctx.code = 0;
+        caught = seh_call(do_wb_detach_site, oo, &ctx);
+        host.throw_on_ips_release = 0;
+        CHECK(caught == 1 && ctx.code == TEST_EXC_CODE, "WB SetClientSite(NULL) release unwind caught=%d", caught);
+        CHECK(host.refs == 1, "WB host refs after SetClientSite(NULL) unwind=%ld (want 1)", (long)host.refs);
         IOleObject_Close(oo, OLECLOSE_NOSAVE);
-        IOleObject_SetClientSite(oo, NULL);
         IOleObject_Release(oo);
     }
     ULONG rem = IWebBrowser2_Release(wb);
@@ -678,9 +758,77 @@ static void test_h13w9_ieframe(void)
 
 /* ================================================================== 4. H13W-5: ActiveScript guest COM AppCall/probe/unwind */
 
+/* Minimal IServiceProvider to verify ScriptCallerGuard releases pspCaller on SEH unwind */
+typedef struct MockCallerSP {
+    IServiceProvider sp;
+    LONG refs;
+} MockCallerSP;
+static HRESULT STDMETHODCALLTYPE mcsp_qi(IServiceProvider *p, REFIID r, void **o)
+{
+    if (!o) return E_POINTER;
+    *o = NULL;
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IServiceProvider)) {
+        InterlockedIncrement(&((MockCallerSP *)p)->refs); *o = p; return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE mcsp_ar(IServiceProvider *p) { return (ULONG)InterlockedIncrement(&((MockCallerSP *)p)->refs); }
+static ULONG STDMETHODCALLTYPE mcsp_rl(IServiceProvider *p) { return (ULONG)InterlockedDecrement(&((MockCallerSP *)p)->refs); }
+static HRESULT STDMETHODCALLTYPE mcsp_qs(IServiceProvider *p, REFGUID s, REFIID r, void **o)
+{ (void)p;(void)s;(void)r; if (o) *o = NULL; return E_NOINTERFACE; }
+static IServiceProviderVtbl g_mcsp_vtbl = { mcsp_qi, mcsp_ar, mcsp_rl, mcsp_qs };
+
+/* Minimal IEnumVARIANT that unwinds in Next() to pin VBScript For Each unwind cleanup */
+typedef struct MockUnwindEnum {
+    IEnumVARIANT ev;
+    LONG refs;
+} MockUnwindEnum;
+static HRESULT STDMETHODCALLTYPE mue_qi(IEnumVARIANT *p, REFIID r, void **o)
+{
+    if (!o) return E_POINTER;
+    *o = NULL;
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IEnumVARIANT)) {
+        InterlockedIncrement(&((MockUnwindEnum *)p)->refs); *o = p; return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE mue_ar(IEnumVARIANT *p) { return (ULONG)InterlockedIncrement(&((MockUnwindEnum *)p)->refs); }
+static ULONG STDMETHODCALLTYPE mue_rl(IEnumVARIANT *p) { return (ULONG)InterlockedDecrement(&((MockUnwindEnum *)p)->refs); }
+static HRESULT STDMETHODCALLTYPE mue_next(IEnumVARIANT *p, ULONG c, VARIANT *rg, ULONG *f)
+{ (void)p;(void)c;(void)rg;(void)f; RaiseException(TEST_EXC_CODE, 0, 0, NULL); return S_FALSE; }
+static HRESULT STDMETHODCALLTYPE mue_skip(IEnumVARIANT *p, ULONG c) { (void)p;(void)c; return S_OK; }
+static HRESULT STDMETHODCALLTYPE mue_reset(IEnumVARIANT *p) { (void)p; return S_OK; }
+static HRESULT STDMETHODCALLTYPE mue_clone(IEnumVARIANT *p, IEnumVARIANT **o) { (void)p; if (o) *o = NULL; return E_NOTIMPL; }
+static IEnumVARIANTVtbl g_mue_vtbl = { mue_qi, mue_ar, mue_rl, mue_next, mue_skip, mue_reset, mue_clone };
+
+/* Minimal IDispatch value object returned by host.mkobj() to pin property-put vcopy unwind cleanup */
+typedef struct MockValDisp {
+    IDispatch disp;
+    LONG refs;
+} MockValDisp;
+static HRESULT STDMETHODCALLTYPE mvd_qi(IDispatch *d, REFIID r, void **o)
+{
+    if (!o) return E_POINTER;
+    *o = NULL;
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IDispatch)) {
+        InterlockedIncrement(&((MockValDisp *)d)->refs); *o = d; return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE mvd_ar(IDispatch *d) { return (ULONG)InterlockedIncrement(&((MockValDisp *)d)->refs); }
+static ULONG STDMETHODCALLTYPE mvd_rl(IDispatch *d) { return (ULONG)InterlockedDecrement(&((MockValDisp *)d)->refs); }
+static HRESULT STDMETHODCALLTYPE mvd_gtic(IDispatch *d, UINT *n) { (void)d; if (n) *n = 0; return S_OK; }
+static HRESULT STDMETHODCALLTYPE mvd_gti(IDispatch *d, UINT i, LCID l, ITypeInfo **t) { (void)d;(void)i;(void)l; if (t) *t = NULL; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE mvd_gid(IDispatch *d, REFIID r, LPOLESTR *n, UINT c, LCID l, DISPID *ids) { (void)d;(void)r;(void)n;(void)c;(void)l;(void)ids; return DISP_E_UNKNOWNNAME; }
+static HRESULT STDMETHODCALLTYPE mvd_inv(IDispatch *d, DISPID id, REFIID r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *ae)
+{ (void)d;(void)id;(void)r;(void)l;(void)f;(void)dp;(void)res;(void)ei;(void)ae; return DISP_E_MEMBERNOTFOUND; }
+static IDispatchVtbl g_mvd_vtbl = { mvd_qi, mvd_ar, mvd_rl, mvd_gtic, mvd_gti, mvd_gid, mvd_inv };
+
 typedef struct MockHostDispEx {
     IDispatchEx dex;
     LONG refs;
+    MockValDisp *val_obj;
+    MockUnwindEnum *enum_obj;
 } MockHostDispEx;
 
 static HRESULT STDMETHODCALLTYPE mhd_qi(IDispatchEx *p, REFIID r, void **o)
@@ -704,9 +852,11 @@ static HRESULT STDMETHODCALLTYPE mhd_gid(IDispatchEx *p, REFIID r, LPOLESTR *n, 
     if (_wcsicmp(n[0], L"baddefer") == 0) { ids[0] = 102; return S_OK; }
     if (_wcsicmp(n[0], L"unwind") == 0) { ids[0] = 103; return S_OK; }
     if (_wcsicmp(n[0], L"okfn") == 0) { ids[0] = 104; return S_OK; }
+    if (_wcsicmp(n[0], L"p") == 0) { ids[0] = 105; return S_OK; }
+    if (_wcsicmp(n[0], L"mkobj") == 0) { ids[0] = 106; return S_OK; }
     return DISP_E_UNKNOWNNAME;
 }
-static HRESULT mhd_invoke_common(DISPID id, VARIANT *res, EXCEPINFO *ei)
+static HRESULT mhd_invoke_common(MockHostDispEx *h, DISPID id, WORD f, VARIANT *res, EXCEPINFO *ei)
 {
     if (id == 101) trigger_guest_av();
     if (id == 102) {
@@ -722,12 +872,33 @@ static HRESULT mhd_invoke_common(DISPID id, VARIANT *res, EXCEPINFO *ei)
         if (res) { VariantInit(res); res->vt = VT_I4; res->lVal = 42; }
         return S_OK;
     }
+    if (id == 105 && (f & (DISPATCH_PROPERTYPUT | DISPATCH_PROPERTYPUTREF))) {
+        RaiseException(TEST_EXC_CODE, 0, 0, NULL);
+    }
+    if (id == 106 && h->val_obj) {
+        if (res) {
+            VariantInit(res);
+            InterlockedIncrement(&h->val_obj->refs);
+            res->vt = VT_DISPATCH;
+            res->pdispVal = &h->val_obj->disp;
+        }
+        return S_OK;
+    }
+    if (id == DISPID_NEWENUM && h->enum_obj) {
+        if (res) {
+            VariantInit(res);
+            InterlockedIncrement(&h->enum_obj->refs);
+            res->vt = VT_UNKNOWN;
+            res->punkVal = (IUnknown *)&h->enum_obj->ev;
+        }
+        return S_OK;
+    }
     return DISP_E_MEMBERNOTFOUND;
 }
 static HRESULT STDMETHODCALLTYPE mhd_inv(IDispatchEx *p, DISPID id, REFIID r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *ae)
 {
-    (void)p;(void)r;(void)l;(void)f;(void)dp;(void)ae;
-    return mhd_invoke_common(id, res, ei);
+    (void)r;(void)l;(void)dp;(void)ae;
+    return mhd_invoke_common((MockHostDispEx *)p, id, f, res, ei);
 }
 static HRESULT STDMETHODCALLTYPE mhd_gdex(IDispatchEx *p, BSTR name, DWORD grf, DISPID *pid)
 {
@@ -737,12 +908,14 @@ static HRESULT STDMETHODCALLTYPE mhd_gdex(IDispatchEx *p, BSTR name, DWORD grf, 
     if (_wcsicmp(name, L"baddefer") == 0) { *pid = 102; return S_OK; }
     if (_wcsicmp(name, L"unwind") == 0) { *pid = 103; return S_OK; }
     if (_wcsicmp(name, L"okfn") == 0) { *pid = 104; return S_OK; }
+    if (_wcsicmp(name, L"p") == 0) { *pid = 105; return S_OK; }
+    if (_wcsicmp(name, L"mkobj") == 0) { *pid = 106; return S_OK; }
     return DISP_E_UNKNOWNNAME;
 }
 static HRESULT STDMETHODCALLTYPE mhd_invex(IDispatchEx *p, DISPID id, LCID l, WORD f, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, IServiceProvider *sp)
 {
-    (void)p;(void)l;(void)f;(void)dp;(void)sp;
-    return mhd_invoke_common(id, res, ei);
+    (void)l;(void)dp;(void)sp;
+    return mhd_invoke_common((MockHostDispEx *)p, id, f, res, ei);
 }
 static HRESULT STDMETHODCALLTYPE mhd_deln(IDispatchEx *p, BSTR n, DWORD g) { (void)p;(void)n;(void)g; return E_NOTIMPL; }
 static HRESULT STDMETHODCALLTYPE mhd_deli(IDispatchEx *p, DISPID i) { (void)p;(void)i; return E_NOTIMPL; }
@@ -832,6 +1005,20 @@ static void do_script_parse(void *p)
                                               (a->flags & SCRIPTTEXT_ISEXPRESSION) ? &a->res : NULL, NULL);
 }
 
+struct script_invex_arg {
+    IDispatchEx *dex;
+    DISPID id;
+    IServiceProvider *sp;
+};
+static void do_script_invex(void *p)
+{
+    struct script_invex_arg *a = (struct script_invex_arg *)p;
+    DISPPARAMS dp = {0};
+    VARIANT res; VariantInit(&res);
+    (void)IDispatchEx_InvokeEx(a->dex, a->id, 0, DISPATCH_METHOD, &dp, &res, NULL, a->sp);
+    VariantClear(&res);
+}
+
 static void run_script_engine_tests(const CLSID *clsid, const char *label, int is_vbs)
 {
     /* Allocate a 2-page region: page 0 RW (truncated 3-slot vtable right at page boundary), page 1 NOACCESS */
@@ -845,7 +1032,9 @@ static void run_script_engine_tests(const CLSID *clsid, const char *label, int i
     trunc_vtbl[2] = (void *)mbh_rl;
     struct { void **vtbl; LONG refs; } bad_disp_obj = { trunc_vtbl, 1 };
 
-    MockHostDispEx host = { { &g_mhd_vtbl }, 1 };
+    MockValDisp val_obj = { { &g_mvd_vtbl }, 1 };
+    MockUnwindEnum enum_obj = { { &g_mue_vtbl }, 1 };
+    MockHostDispEx host = { { &g_mhd_vtbl }, 1, &val_obj, &enum_obj };
     MockBadHost badhost = { { &g_mbh_vtbl }, 1, &bad_disp_obj };
     MockScriptSite site = { { &g_mss_vtbl }, 1, (IUnknown *)&host.dex, &badhost.unk };
 
@@ -910,6 +1099,53 @@ static void run_script_engine_tests(const CLSID *clsid, const char *label, int i
     pa.flags = 0;
     do_script_parse(&pa);
     CHECK(1, "%s badhost sparse IDispatch survived", label);
+
+    /* 6. ScriptCallerGuard pspCaller unwind via IDispatchEx::InvokeEx */
+    pa.code = is_vbs ? L"Sub boom()\r\nCall unwind()\r\nEnd Sub" : L"function boom() { unwind(); }";
+    pa.flags = 0;
+    do_script_parse(&pa);
+    CHECK(SUCCEEDED(pa.hr), "%s define boom() hr=0x%08lx", label, (unsigned long)pa.hr);
+    {
+        IDispatch *sdisp = NULL;
+        IDispatchEx *sdex = NULL;
+        if (SUCCEEDED(IActiveScript_GetScriptDispatch(eng, NULL, &sdisp)) && sdisp) {
+            if (SUCCEEDED(IDispatch_QueryInterface(sdisp, &kIID_IDispatchEx, (void **)&sdex)) && sdex) {
+                BSTR bnm = SysAllocString(L"boom");
+                DISPID bid = -1;
+                if (SUCCEEDED(IDispatchEx_GetDispID(sdex, bnm, 0, &bid))) {
+                    MockCallerSP csp = { { &g_mcsp_vtbl }, 1 };
+                    struct script_invex_arg ia = { sdex, bid, &csp.sp };
+                    ctx.code = 0;
+                    caught = seh_call(do_script_invex, &ia, &ctx);
+                    CHECK(caught == 1 && ctx.code == TEST_EXC_CODE, "%s InvokeEx(boom, pspCaller) caught=%d", label, caught);
+                    CHECK(csp.refs == 1, "%s InvokeEx unwind pspCaller refs=%ld (want 1)", label, (long)csp.refs);
+                }
+                SysFreeString(bnm);
+                IDispatchEx_Release(sdex);
+            }
+            IDispatch_Release(sdisp);
+        }
+    }
+
+    /* 7. Property assignment host.p = mkobj() unwind -> vcopy must not leak val_obj */
+    ctx.code = 0;
+    pa.code = is_vbs ? L"Set host.p = host.mkobj()" : L"host.p = host.mkobj();";
+    pa.flags = 0;
+    caught = seh_call(do_script_parse, &pa, &ctx);
+    CHECK(caught == 1 && ctx.code == TEST_EXC_CODE, "%s host.p = mkobj() caught=%d code=0x%lx", label, caught, (unsigned long)ctx.code);
+    CHECK(val_obj.refs == 1, "%s host.p unwind val_obj refs=%ld (want 1)", label, (long)val_obj.refs);
+    CHECK(host.refs == base_host_refs, "%s host.p unwind host refs=%ld (want %ld)", label, (long)host.refs, (long)base_host_refs);
+
+    /* 8. VBScript For Each unwind in IEnumVARIANT::Next -> collection and enum must not leak */
+    if (is_vbs) {
+        ctx.code = 0;
+        pa.code = L"Dim x\r\nFor Each x In host\r\nNext";
+        pa.flags = 0;
+        caught = seh_call(do_script_parse, &pa, &ctx);
+        CHECK(caught == 1 && ctx.code == TEST_EXC_CODE, "%s For Each unwind caught=%d code=0x%lx", label, caught, (unsigned long)ctx.code);
+        CHECK(enum_obj.refs == 1, "%s For Each unwind enum refs=%ld (want 1)", label, (long)enum_obj.refs);
+        CHECK(host.refs == base_host_refs, "%s For Each unwind host refs=%ld (want %ld)", label, (long)host.refs, (long)base_host_refs);
+    }
 
     IActiveScript_Close(eng);
     parse->lpVtbl->Release(parse);

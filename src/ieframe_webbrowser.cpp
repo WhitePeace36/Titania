@@ -1067,6 +1067,14 @@ static T *take_guest(tt::CallRefs &refs, SharedGuest<T> &g)
 }
 
 template <class T>
+static T *snap_guest(tt::CallRefs &refs, pthread_mutex_t &mu, SharedGuest<T> &member)
+{
+    SharedGuest<T> g;
+    { tt::ScopedLock lk(mu); g = member; }
+    return take_guest(refs, g);
+}
+
+template <class T>
 static void drop_guest_box(void *p)
 {
     static_cast<tt::ComBoxNode<T> *>(p)->release();
@@ -2204,9 +2212,9 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             HRESULT WINAPI QueryStatus(const GUID *pg, ULONG c, OLECMD_ie *cmds, void *txt) override
             {
                 SelfPin pin(o);
-                SharedGuest<IOleCommandTarget_ie> ct;
-                { tt::ScopedLock lk(o->mu_); ct = o->container_olecmd_; }
-                if (ct && tt_probe_com_iface(ct.get(), 4, true)) {
+                tt::CallRefs refs;
+                auto *ct = snap_guest(refs, o->mu_, o->container_olecmd_);
+                if (ct && tt_probe_com_iface(ct, 4, true)) {
                     tt::AppCall app;
                     return ct->QueryStatus(pg, c, cmds, txt);
                 }
@@ -2215,9 +2223,9 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             HRESULT WINAPI Exec(const GUID *pg, DWORD id, DWORD opt, VAR_ie *in, VAR_ie *out) override
             {
                 SelfPin pin(o);
-                SharedGuest<IOleCommandTarget_ie> ct;
-                { tt::ScopedLock lk(o->mu_); ct = o->container_olecmd_; }
-                if (ct && tt_probe_com_iface(ct.get(), 5, true)) {
+                tt::CallRefs refs;
+                auto *ct = snap_guest(refs, o->mu_, o->container_olecmd_);
+                if (ct && tt_probe_com_iface(ct, 5, true)) {
                     tt::AppCall app;
                     return ct->Exec(pg, id, opt, in, out);
                 }
@@ -2234,81 +2242,81 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             HRESULT WINAPI ShowContextMenu(DWORD a, POINT_ie *b, tt::IUnknown *c, IDispatch_ie *d) override
             {
                 SelfPin pin(o);
-                SharedGuest<IDocHostUIHandler_ie> h;
-                { tt::ScopedLock lk(o->mu_); h = o->host_ui_; }
-                if (h && tt_probe_com_iface(h.get(), 4, true)) { tt::AppCall app; return h->ShowContextMenu(a, b, c, d); }
+                tt::CallRefs refs;
+                auto *h = snap_guest(refs, o->mu_, o->host_ui_);
+                if (h && tt_probe_com_iface(h, 4, true)) { tt::AppCall app; return h->ShowContextMenu(a, b, c, d); }
                 return S_FALSE;
             }
             HRESULT WINAPI GetHostInfo(DOCHOSTUIINFO_ie *pInfo) override
             {
                 SelfPin pin(o);
-                SharedGuest<IDocHostUIHandler_ie> h;
-                { tt::ScopedLock lk(o->mu_); h = o->host_ui_; }
-                if (h && tt_probe_com_iface(h.get(), 5, true)) { tt::AppCall app; return h->GetHostInfo(pInfo); }
+                tt::CallRefs refs;
+                auto *h = snap_guest(refs, o->mu_, o->host_ui_);
+                if (h && tt_probe_com_iface(h, 5, true)) { tt::AppCall app; return h->GetHostInfo(pInfo); }
                 return S_OK;
             }
             HRESULT WINAPI ShowUI(DWORD a, IOleInPlaceActiveObject_ie *b, IOleCommandTarget_ie *c, IOleInPlaceFrame_ie *d, IOleInPlaceUIWindow_ie *e) override
             {
                 SelfPin pin(o);
-                SharedGuest<IDocHostUIHandler_ie> h;
-                { tt::ScopedLock lk(o->mu_); h = o->host_ui_; }
-                if (h && tt_probe_com_iface(h.get(), 6, true)) { tt::AppCall app; return h->ShowUI(a, b, c, d, e); }
+                tt::CallRefs refs;
+                auto *h = snap_guest(refs, o->mu_, o->host_ui_);
+                if (h && tt_probe_com_iface(h, 6, true)) { tt::AppCall app; return h->ShowUI(a, b, c, d, e); }
                 return S_FALSE;
             }
             HRESULT WINAPI HideUI() override
             {
                 SelfPin pin(o);
-                SharedGuest<IDocHostUIHandler_ie> h;
-                { tt::ScopedLock lk(o->mu_); h = o->host_ui_; }
-                if (h && tt_probe_com_iface(h.get(), 7, true)) { tt::AppCall app; return h->HideUI(); }
+                tt::CallRefs refs;
+                auto *h = snap_guest(refs, o->mu_, o->host_ui_);
+                if (h && tt_probe_com_iface(h, 7, true)) { tt::AppCall app; return h->HideUI(); }
                 return S_OK;
             }
             HRESULT WINAPI UpdateUI() override
             {
                 SelfPin pin(o);
-                SharedGuest<IDocHostUIHandler_ie> h;
-                { tt::ScopedLock lk(o->mu_); h = o->host_ui_; }
-                if (h && tt_probe_com_iface(h.get(), 8, true)) { tt::AppCall app; return h->UpdateUI(); }
+                tt::CallRefs refs;
+                auto *h = snap_guest(refs, o->mu_, o->host_ui_);
+                if (h && tt_probe_com_iface(h, 8, true)) { tt::AppCall app; return h->UpdateUI(); }
                 return S_OK;
             }
             HRESULT WINAPI EnableModeless(BOOL f) override
             {
                 SelfPin pin(o);
-                SharedGuest<IDocHostUIHandler_ie> h;
-                { tt::ScopedLock lk(o->mu_); h = o->host_ui_; }
-                if (h && tt_probe_com_iface(h.get(), 9, true)) { tt::AppCall app; return h->EnableModeless(f); }
+                tt::CallRefs refs;
+                auto *h = snap_guest(refs, o->mu_, o->host_ui_);
+                if (h && tt_probe_com_iface(h, 9, true)) { tt::AppCall app; return h->EnableModeless(f); }
                 return S_OK;
             }
             HRESULT WINAPI OnDocWindowActivate(BOOL f) override
             {
                 SelfPin pin(o);
-                SharedGuest<IDocHostUIHandler_ie> h;
-                { tt::ScopedLock lk(o->mu_); h = o->host_ui_; }
-                if (h && tt_probe_com_iface(h.get(), 10, true)) { tt::AppCall app; return h->OnDocWindowActivate(f); }
+                tt::CallRefs refs;
+                auto *h = snap_guest(refs, o->mu_, o->host_ui_);
+                if (h && tt_probe_com_iface(h, 10, true)) { tt::AppCall app; return h->OnDocWindowActivate(f); }
                 return S_OK;
             }
             HRESULT WINAPI OnFrameWindowActivate(BOOL f) override
             {
                 SelfPin pin(o);
-                SharedGuest<IDocHostUIHandler_ie> h;
-                { tt::ScopedLock lk(o->mu_); h = o->host_ui_; }
-                if (h && tt_probe_com_iface(h.get(), 11, true)) { tt::AppCall app; return h->OnFrameWindowActivate(f); }
+                tt::CallRefs refs;
+                auto *h = snap_guest(refs, o->mu_, o->host_ui_);
+                if (h && tt_probe_com_iface(h, 11, true)) { tt::AppCall app; return h->OnFrameWindowActivate(f); }
                 return S_OK;
             }
             HRESULT WINAPI ResizeBorder(const RECT_ie *a, IOleInPlaceUIWindow_ie *b, BOOL c) override
             {
                 SelfPin pin(o);
-                SharedGuest<IDocHostUIHandler_ie> h;
-                { tt::ScopedLock lk(o->mu_); h = o->host_ui_; }
-                if (h && tt_probe_com_iface(h.get(), 12, true)) { tt::AppCall app; return h->ResizeBorder(a, b, c); }
+                tt::CallRefs refs;
+                auto *h = snap_guest(refs, o->mu_, o->host_ui_);
+                if (h && tt_probe_com_iface(h, 12, true)) { tt::AppCall app; return h->ResizeBorder(a, b, c); }
                 return S_OK;
             }
             HRESULT WINAPI TranslateAccelerator(MSG_ie *lpMsg, const GUID *pguidCmdGroup, DWORD nCmdID) override
             {
                 SelfPin pin(o);
-                SharedGuest<IDocHostUIHandler_ie> h;
-                { tt::ScopedLock lk(o->mu_); h = o->host_ui_; }
-                if (h && tt_probe_com_iface(h.get(), 13, true)) {
+                tt::CallRefs refs;
+                auto *h = snap_guest(refs, o->mu_, o->host_ui_);
+                if (h && tt_probe_com_iface(h, 13, true)) {
                     tt::AppCall app;
                     return h->TranslateAccelerator(lpMsg, pguidCmdGroup, nCmdID);
                 }
@@ -2317,18 +2325,18 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             HRESULT WINAPI GetOptionKeyPath(WCHAR **pchKey, DWORD dw) override
             {
                 SelfPin pin(o);
-                SharedGuest<IDocHostUIHandler_ie> h;
-                { tt::ScopedLock lk(o->mu_); h = o->host_ui_; }
-                if (h && tt_probe_com_iface(h.get(), 14, true)) { tt::AppCall app; return h->GetOptionKeyPath(pchKey, dw); }
+                tt::CallRefs refs;
+                auto *h = snap_guest(refs, o->mu_, o->host_ui_);
+                if (h && tt_probe_com_iface(h, 14, true)) { tt::AppCall app; return h->GetOptionKeyPath(pchKey, dw); }
                 if (pchKey && tt_mem_writable(pchKey, sizeof(*pchKey))) *pchKey = nullptr;
                 return S_FALSE;
             }
             HRESULT WINAPI GetDropTarget(void *a, void **b) override
             {
                 SelfPin pin(o);
-                SharedGuest<IDocHostUIHandler_ie> h;
-                { tt::ScopedLock lk(o->mu_); h = o->host_ui_; }
-                if (h && tt_probe_com_iface(h.get(), 15, true)) { tt::AppCall app; return h->GetDropTarget(a, b); }
+                tt::CallRefs refs;
+                auto *h = snap_guest(refs, o->mu_, o->host_ui_);
+                if (h && tt_probe_com_iface(h, 15, true)) { tt::AppCall app; return h->GetDropTarget(a, b); }
                 if (b && tt_mem_writable(b, sizeof(*b))) *b = nullptr;
                 return E_NOTIMPL;
             }
@@ -2336,9 +2344,9 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             {
                 if (!tt_probe_out_ptr((void **)ppDispatch)) return E_POINTER;
                 SelfPin pin(o);
-                SharedGuest<IDocHostUIHandler_ie> h;
-                { tt::ScopedLock lk(o->mu_); h = o->host_ui_; }
-                if (h && tt_probe_com_iface(h.get(), 16, true)) {
+                tt::CallRefs refs;
+                auto *h = snap_guest(refs, o->mu_, o->host_ui_);
+                if (h && tt_probe_com_iface(h, 16, true)) {
                     tt::AppCall app;
                     return h->GetExternal(ppDispatch);
                 }
@@ -2350,27 +2358,27 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             HRESULT WINAPI TranslateUrl(DWORD a, WCHAR *b, WCHAR **c) override
             {
                 SelfPin pin(o);
-                SharedGuest<IDocHostUIHandler_ie> h;
-                { tt::ScopedLock lk(o->mu_); h = o->host_ui_; }
-                if (h && tt_probe_com_iface(h.get(), 17, true)) { tt::AppCall app; return h->TranslateUrl(a, b, c); }
+                tt::CallRefs refs;
+                auto *h = snap_guest(refs, o->mu_, o->host_ui_);
+                if (h && tt_probe_com_iface(h, 17, true)) { tt::AppCall app; return h->TranslateUrl(a, b, c); }
                 if (c && tt_mem_writable(c, sizeof(*c))) *c = nullptr;
                 return S_FALSE;
             }
             HRESULT WINAPI FilterDataObject(IDataObject_ie *a, IDataObject_ie **b) override
             {
                 SelfPin pin(o);
-                SharedGuest<IDocHostUIHandler_ie> h;
-                { tt::ScopedLock lk(o->mu_); h = o->host_ui_; }
-                if (h && tt_probe_com_iface(h.get(), 18, true)) { tt::AppCall app; return h->FilterDataObject(a, b); }
+                tt::CallRefs refs;
+                auto *h = snap_guest(refs, o->mu_, o->host_ui_);
+                if (h && tt_probe_com_iface(h, 18, true)) { tt::AppCall app; return h->FilterDataObject(a, b); }
                 if (b && tt_mem_writable(b, sizeof(*b))) *b = nullptr;
                 return S_FALSE;
             }
             HRESULT WINAPI GetOverrideKeyPath(WCHAR **pchKey, DWORD dw) override
             {
                 SelfPin pin(o);
-                SharedGuest<IDocHostUIHandler2_ie> h2;
-                { tt::ScopedLock lk(o->mu_); h2 = o->host_ui2_; }
-                if (h2 && tt_probe_com_iface(h2.get(), 19, true)) { tt::AppCall app; return h2->GetOverrideKeyPath(pchKey, dw); }
+                tt::CallRefs refs;
+                auto *h2 = snap_guest(refs, o->mu_, o->host_ui2_);
+                if (h2 && tt_probe_com_iface(h2, 19, true)) { tt::AppCall app; return h2->GetOverrideKeyPath(pchKey, dw); }
                 if (pchKey && tt_mem_writable(pchKey, sizeof(*pchKey))) *pchKey = nullptr;
                 return S_FALSE;
             }
@@ -2406,10 +2414,10 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                 SelfPin pin(o);
                 MSG_ie msg{};
                 memcpy(&msg, pMsg, sizeof(msg));
-                SharedGuest<IOleControlSite_ie> cs;
-                { tt::ScopedLock lk(o->mu_); cs = o->control_site_; }
+                tt::CallRefs refs;
+                auto *cs = snap_guest(refs, o->mu_, o->control_site_);
                 HRESULT hr = S_FALSE;
-                if (cs && tt_probe_com_iface(cs.get(), 8, true)) {
+                if (cs && tt_probe_com_iface(cs, 8, true)) {
                     tt::AppCall app;
                     hr = cs->TranslateAccelerator(pMsg, grfModifiers);
                 }
@@ -2421,9 +2429,9 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             HRESULT WINAPI OnFocus(BOOL fGotFocus) override
             {
                 SelfPin pin(o);
-                SharedGuest<IOleControlSite_ie> cs;
-                { tt::ScopedLock lk(o->mu_); cs = o->control_site_; }
-                if (cs && tt_probe_com_iface(cs.get(), 9, true)) { tt::AppCall app; return cs->OnFocus(fGotFocus); }
+                tt::CallRefs refs;
+                auto *cs = snap_guest(refs, o->mu_, o->control_site_);
+                if (cs && tt_probe_com_iface(cs, 9, true)) { tt::AppCall app; return cs->OnFocus(fGotFocus); }
                 return S_OK;
             }
             HRESULT WINAPI ShowPropertyFrame() override { return E_NOTIMPL; }
@@ -2851,11 +2859,11 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             HRESULT WINAPI GetInPlaceSite(IOleInPlaceSite_ie **pp) override
             {
                 if (!tt_probe_out_ptr((void **)pp)) return E_POINTER;
-                SharedGuest<IOleInPlaceSite_ie> ips;
-                { tt::ScopedLock lk(o->mu_); ips = o->inplace_site_; }
+                tt::CallRefs refs;
+                auto *ips = snap_guest(refs, o->mu_, o->inplace_site_);
                 if (!ips) return S_FALSE;
-                safe_addref(ips.get());
-                *pp = ips.get();
+                safe_addref(ips);
+                *pp = ips;
                 return S_OK;
             }
             HRESULT WINAPI GetDocument(tt::IUnknown **pp) override
@@ -2877,6 +2885,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             HRESULT WINAPI UIActivate(BOOL fUIActivate) override
             {
                 SelfPin pin(o);
+                tt::CallRefs refs;
                 SharedGuest<IOleInPlaceSiteEx_ie> ipex;
                 SharedGuest<IDocHostUIHandler_ie> hui;
                 SharedGuest<IOleControlSite_ie> cs;
@@ -2891,14 +2900,19 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                     fr = o->frame_;
                     uiw = o->ui_window_;
                 }
+                auto *ipex_p = take_guest(refs, ipex);
+                auto *hui_p = take_guest(refs, hui);
+                auto *cs_p = take_guest(refs, cs);
+                auto *fr_p = take_guest(refs, fr);
+                auto *uiw_p = take_guest(refs, uiw);
                 if (fUIActivate) {
-                    if (ipex && tt_probe_com_iface(ipex.get(), 18, true)) { tt::AppCall app; ipex->RequestUIActivate(); }
-                    if (hui && tt_probe_com_iface(hui.get(), 6, true)) {
+                    if (ipex_p && tt_probe_com_iface(ipex_p, 18, true)) { tt::AppCall app; ipex_p->RequestUIActivate(); }
+                    if (hui_p && tt_probe_com_iface(hui_p, 6, true)) {
                         tt::AppCall app;
-                        hui->ShowUI(0, &o->inplace_active_obj_, &o->dochost_.cmd_, fr.get(), uiw.get());
+                        hui_p->ShowUI(0, &o->inplace_active_obj_, &o->dochost_.cmd_, fr_p, uiw_p);
                     }
-                    if (hui && tt_probe_com_iface(hui.get(), 7, true)) { tt::AppCall app; hui->HideUI(); }
-                    if (cs && tt_probe_com_iface(cs.get(), 9, true)) { tt::AppCall app; cs->OnFocus(FALSE); }
+                    if (hui_p && tt_probe_com_iface(hui_p, 7, true)) { tt::AppCall app; hui_p->HideUI(); }
+                    if (cs_p && tt_probe_com_iface(cs_p, 9, true)) { tt::AppCall app; cs_p->OnFocus(FALSE); }
                 }
                 return S_OK;
             }
@@ -3222,11 +3236,11 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         HRESULT WINAPI GetClientSite(IOleClientSite_ie **ppClientSite) override
         {
             if (!tt_probe_out_ptr((void **)ppClientSite)) return E_POINTER;
-            SharedGuest<IOleClientSite_ie> s;
-            { tt::ScopedLock lk(o->mu_); s = o->site_; }
+            tt::CallRefs refs;
+            auto *s = snap_guest(refs, o->mu_, o->site_);
             if (s) {
-                safe_addref(s.get());
-                *ppClientSite = s.get();
+                safe_addref(s);
+                *ppClientSite = s;
             }
             return S_OK;
         }
@@ -3371,6 +3385,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             SelfPin pin(o);
             MSG_ie msg{};
             memcpy(&msg, lpmsg, sizeof(msg));
+            tt::CallRefs refs;
             bool active = false;
             SharedGuest<IDocHostUIHandler_ie> hui;
             SharedGuest<IOleControlSite_ie> cs;
@@ -3380,17 +3395,19 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                 hui = o->host_ui_;
                 cs = o->control_site_;
             }
+            auto *hui_p = take_guest(refs, hui);
+            auto *cs_p = take_guest(refs, cs);
             if (!active) return S_FALSE;
-            if (hui && tt_probe_com_iface(hui.get(), 13, true)) {
+            if (hui_p && tt_probe_com_iface(hui_p, 13, true)) {
                 HRESULT hr;
-                { tt::AppCall app; hr = hui->TranslateAccelerator(lpmsg, &CGID_MSHTML_ie, 0); }
+                { tt::AppCall app; hr = hui_p->TranslateAccelerator(lpmsg, &CGID_MSHTML_ie, 0); }
                 if (hr == S_OK) return S_OK;
             }
             if (msg.message == 0x0100 /* WM_KEYDOWN */ && msg.wParam == 0x74 /* VK_F5 */)
                 return S_OK;
-            if (cs && tt_probe_com_iface(cs.get(), 8, true)) {
+            if (cs_p && tt_probe_com_iface(cs_p, 8, true)) {
                 HRESULT hr;
-                { tt::AppCall app; hr = cs->TranslateAccelerator(lpmsg, 0); }
+                { tt::AppCall app; hr = cs_p->TranslateAccelerator(lpmsg, 0); }
                 if (hr == S_OK) return S_OK;
             }
             return S_FALSE;
@@ -3480,6 +3497,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             if (pAspects && !tt_mem_writable(pAspects, sizeof(*pAspects))) return E_POINTER;
             if (pAdvf && !tt_mem_writable(pAdvf, sizeof(*pAdvf))) return E_POINTER;
             if (ppAdvSink && !tt_mem_writable(ppAdvSink, sizeof(*ppAdvSink))) return E_POINTER;
+            tt::CallRefs refs;
             DWORD a = 0, f = 0;
             SharedGuest<IAdviseSink_ie> s;
             {
@@ -3488,11 +3506,12 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                 f = o->view_advf_;
                 s = o->view_sink_;
             }
+            auto *sp = take_guest(refs, s);
             if (pAspects) *pAspects = a;
             if (pAdvf) *pAdvf = f;
             if (ppAdvSink) {
-                if (s) safe_addref(s.get());
-                *ppAdvSink = s.get();
+                if (sp) safe_addref(sp);
+                *ppAdvSink = sp;
             }
             return S_OK;
         }
@@ -4052,6 +4071,11 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                 if (has_net_session_) { has_net_session_ = false; dec_net = true; }
             }
             if (dec_net) tt_ieframe_net_session_count(2);
+            (void)take_guest(refs, d1); (void)take_guest(refs, d1s); (void)take_guest(refs, d2);
+            (void)take_guest(refs, d3); (void)take_guest(refs, d4); (void)take_guest(refs, d5);
+            (void)take_guest(refs, d6); (void)take_guest(refs, d7); (void)take_guest(refs, d8);
+            (void)take_guest(refs, d9); (void)take_guest(refs, d10); (void)take_guest(refs, d11);
+            (void)take_guest(refs, d12);
             return S_OK;
         }
 
@@ -4331,12 +4355,14 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
     {
         SelfPin pin(this);
         if (iVerb == OLEIVERB_HIDE_ie) {
+            tt::CallRefs refs;
             SharedGuest<IOleClientSite_ie> restore;
             {
                 tt::ScopedLock lk(mu_);
                 if (!site_ && saved_site_) restore = std::move(saved_site_);
             }
-            if (restore) set_client_site(restore.get(), true, false);
+            auto *rp = take_guest(refs, restore);
+            if (rp) set_client_site(rp, true, false);
             deactivate_inplace();
             HWND h = nullptr;
             { tt::ScopedLock lk(mu_); h = hwnd_; }
@@ -4917,9 +4943,9 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
     void handle_update_commands_async()
     {
         SelfPin pin(this);
-        SharedGuest<IOleCommandTarget_ie> ct;
-        { tt::ScopedLock lk(mu_); ct = container_olecmd_; }
-        if (ct && tt_probe_com_iface(ct.get(), 5, true)) {
+        tt::CallRefs refs;
+        auto *ct = snap_guest(refs, mu_, container_olecmd_);
+        if (ct && tt_probe_com_iface(ct, 5, true)) {
             tt::AppCall app;
             ct->Exec(nullptr, OLECMDID_UPDATECOMMANDS_ie, OLECMDEXECOPT_DONTPROMPT_ie, nullptr, nullptr);
         }
@@ -5451,14 +5477,16 @@ public:
     {
         if (!pcmdf || !tt_mem_writable(pcmdf, sizeof(*pcmdf))) return E_POINTER;
         SelfPin pin(this);
+        tt::CallRefs refs;
         bool has_d = false;
         SharedGuest<IOleCommandTarget_ie> ct;
         { tt::ScopedLock lk(mu_); has_d = has_doc_; ct = container_olecmd_; }
+        auto *ct_p = take_guest(refs, ct);
         if (!has_d) return E_UNEXPECTED_ie;
-        if (ct && tt_probe_com_iface(ct.get(), 4, true)) {
+        if (ct_p && tt_probe_com_iface(ct_p, 4, true)) {
             OLECMD_ie cmd{ (ULONG)cmdID, 0 };
             HRESULT hr;
-            { tt::AppCall app; hr = ct->QueryStatus(nullptr, 1, &cmd, nullptr); }
+            { tt::AppCall app; hr = ct_p->QueryStatus(nullptr, 1, &cmd, nullptr); }
             if (SUCCEEDED(hr)) *pcmdf = (int)cmd.cmdf;
             return hr;
         }
@@ -5468,13 +5496,15 @@ public:
     HRESULT WINAPI ExecWB(int cmdID, int cmdexecopt, VAR_ie *pvaIn, VAR_ie *pvaOut) override
     {
         SelfPin pin(this);
+        tt::CallRefs refs;
         bool has_d = false;
         SharedGuest<IOleCommandTarget_ie> ct;
         { tt::ScopedLock lk(mu_); has_d = has_doc_; ct = container_olecmd_; }
+        auto *ct_p = take_guest(refs, ct);
         if (!has_d) return E_UNEXPECTED_ie;
-        if (ct && tt_probe_com_iface(ct.get(), 5, true)) {
+        if (ct_p && tt_probe_com_iface(ct_p, 5, true)) {
             tt::AppCall app;
-            return ct->Exec(nullptr, (DWORD)cmdID, (DWORD)cmdexecopt, pvaIn, pvaOut);
+            return ct_p->Exec(nullptr, (DWORD)cmdID, (DWORD)cmdexecopt, pvaIn, pvaOut);
         }
         if ((DWORD)cmdID == OLECMDID_STOP_ie) return Stop();
         if ((DWORD)cmdID == OLECMDID_REFRESH_ie) return Refresh();

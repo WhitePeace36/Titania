@@ -936,6 +936,13 @@ HRESULT tt_VariantCopyInd_(VARIANT *d, const VARIANT *s)
 }
 static void release_com_safe(void *p) { tt::com_release_safe(static_cast<IUnknown *>(p)); }
 static void free_bstr_safe(void *p) { tt_SysFreeString(static_cast<BSTR>(p)); }
+static void free_var_box_safe(void *p)
+{
+    auto *vp = static_cast<VARIANT *>(p);
+    if (!vp) return;
+    { tt::AppCall app; tt_VariantClear(vp); }
+    delete vp;
+}
 static void destroy_sa_safe(void *p)
 {
     typedef HRESULT (WINAPI *destroy_fn)(SAFEARRAY *);
@@ -8416,8 +8423,7 @@ HRESULT WINAPI Document::load(VARIANT src, VARIANT_BOOL *ok)
                 return E_INVALIDARG;
             }
         } else {
-            refs.hold(st, release_com_safe);
-            refs.undo(st);
+            release_com_safe(st);
             HRESULT hr = tt_msxml_read_stream(src_unk, &bytes);
             if (hr < 0) return hr;   /* *ok stays VARIANT_FALSE */
             clear_url = true;
@@ -8823,15 +8829,22 @@ struct XslProcessor final : IXSLProcessor {
     XSL_DISPATCH(IXSLProcessor)
     HRESULT WINAPI put_input(VARIANT v) override
     {
-        VARIANT s; tt_VariantInit(&s);
-        if (tt_VariantCopyInd_(&s, &v) < 0) return E_INVALIDARG;
+        tt::CallRefs refs;
+        auto *sv = new (std::nothrow) VARIANT;
+        if (!sv) return E_OUTOFMEMORY;
+        tt_VariantInit(sv);
+        refs.hold(sv, free_var_box_safe);
+        HRESULT chr;
+        { tt::AppCall app; chr = tt_VariantCopyInd_(sv, &v); }
+        if (chr < 0) return E_INVALIDARG;
         IXMLDOMNode *n = NULL;
         HRESULT hr;
-        if ((s.vt == VT_UNKNOWN || s.vt == VT_DISPATCH) && s.punkVal) {
-            if (!probe_com_slots3(s.punkVal)) hr = E_INVALIDARG;
+        if ((sv->vt == VT_UNKNOWN || sv->vt == VT_DISPATCH) && sv->punkVal) {
+            if (!probe_com_slots3(sv->punkVal)) hr = E_INVALIDARG;
             else {
-                { tt::AppCall app; hr = s.punkVal->QueryInterface(IID_Node, (void **)&n); }
+                { tt::AppCall app; hr = sv->punkVal->QueryInterface(IID_Node, (void **)&n); }
                 if (hr >= 0 && !probe_com_slots3(n)) { n = NULL; hr = E_INVALIDARG; }
+                else if (hr >= 0 && n) refs.hold(n, release_com_safe);
             }
         }
         else {   /* anything else is a source for a new document's load() (a path, bytes, a stream) */
@@ -8839,14 +8852,15 @@ struct XslProcessor final : IXSLProcessor {
             { LOCK; d = new (std::nothrow) Document(); }
             if (!d || !d->xdoc) { if (d) d->Release(); hr = E_OUTOFMEMORY; }
             else {
+                refs.hold(d, release_com_safe);
                 VARIANT_BOOL ok = VARIANT_FALSE;
-                hr = d->load(s, &ok);
-                if (hr == S_OK) { n = d; d->AddRef(); }
+                hr = d->load(*sv, &ok);
+                if (hr == S_OK) { n = d; d->AddRef(); refs.hold(n, release_com_safe); }
                 else if (hr == S_FALSE) hr = E_FAIL;
-                d->Release();
+                refs.undo(d);
             }
         }
-        tt_VariantClear(&s);
+        refs.undo(sv);
         if (hr < 0) return hr;
         IXMLDOMNode *old = NULL;
         pthread_t self = pthread_self();
@@ -8855,9 +8869,10 @@ struct XslProcessor final : IXSLProcessor {
             tt::ScopedLock l(io_lock);
             old = input;
             input = n;
+            if (n) refs.give(n);
             wait_io_unpinned_locked(old, self);
         }
-        if (old) { tt::AppCall app; old->Release(); }
+        if (old) refs.hold(old, release_com_safe);
         return S_OK;
     }
     HRESULT WINAPI get_input(VARIANT *v) override
@@ -8901,6 +8916,7 @@ struct XslProcessor final : IXSLProcessor {
     }
     HRESULT WINAPI put_output(VARIANT v) override
     {
+        tt::CallRefs refs;
         IUnknown *o = NULL;
         IUnknown *o_extra = NULL;
         bool is_resp = false;
@@ -8909,8 +8925,10 @@ struct XslProcessor final : IXSLProcessor {
                 if (!probe_com_slots3(v.punkVal)) return E_INVALIDARG;
                 bool is_doc = false;
                 if (Document *od = our_document_pinned(v.punkVal)) {
+                    refs.hold(od, release_com_safe);
                     o = v.punkVal; { tt::AppCall app; o->AddRef(); } is_doc = true;
-                    od->Release();
+                    refs.hold(o, release_com_safe);
+                    refs.undo(od);
                 }
                 if (!is_doc) {
                     void *p = NULL;
@@ -8923,13 +8941,16 @@ struct XslProcessor final : IXSLProcessor {
                             return E_FAIL;
                         }
                         o = (IUnknown *)p;
+                        refs.hold(o, release_com_safe);
                         o_extra = o;
                         { tt::AppCall app; o_extra->AddRef(); } /* Windows MSXML holds 2 refs on stream output (domdoc.c:9941) */
+                        refs.hold(o_extra, release_com_safe);
                     } else {
                         p = NULL;
                         { tt::AppCall app; qhr = v.punkVal->QueryInterface(IID_IResponse_, &p); }
                         if (qhr >= 0 && p && tt_probe_com_iface(p, 22, true)) {
                             o = (IUnknown *)p;
+                            refs.hold(o, release_com_safe);
                             is_resp = true;
                         } else {
                             if (qhr >= 0 && p && probe_com_slots3(p)) { tt::AppCall app; ((IUnknown *)p)->Release(); }
@@ -8950,10 +8971,12 @@ struct XslProcessor final : IXSLProcessor {
             output = o;
             output_extra = o_extra;
             output_is_response = is_resp;
+            if (o) refs.give(o);
+            if (o_extra) refs.give(o_extra);
             wait_io_unpinned_locked(old, self);
         }
-        if (old_extra) { tt::AppCall app; old_extra->Release(); }
-        if (old) { tt::AppCall app; old->Release(); }
+        if (old) refs.hold(old, release_com_safe);
+        if (old_extra) refs.hold(old_extra, release_com_safe);
         return S_OK;
     }
     HRESULT WINAPI get_output(VARIANT *v) override

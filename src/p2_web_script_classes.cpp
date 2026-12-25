@@ -357,6 +357,13 @@ static inline HRESULT guest_qi(T *p, const GUID &iid, void **out)
 static void release_com_safe(void *p) { guest_release(static_cast<IUnknown *>(p)); }
 static void free_bstr_safe(void *p) { tt_SysFreeString(static_cast<BSTR>(p)); }
 static void free_cotask_safe(void *p) { tt_CoTaskMemFree(p); }
+static void free_var_box_safe(void *p)
+{
+    auto *vp = static_cast<VARIANT *>(p);
+    if (!vp) return;
+    { tt::AppCall app; tt_VariantClear(vp); }
+    delete vp;
+}
 
 template <typename T>
 static inline HRESULT guest_qi_checked(T *p, const GUID &iid, void **out, size_t min_slots)
@@ -8310,9 +8317,11 @@ struct ScriptCallerGuard {
     bool prev_has;
     IServiceProvider_ *prev_sp;
     IServiceProvider_ *held_sp = nullptr;
+    tt::UnwindUndo sp_unwind;   /* armed first -> runs after TLS restore on unwind */
     tt::UnwindUndo on_unwind;   /* both in one entry, has in bit 0 */
     __attribute__((always_inline)) ScriptCallerGuard(bool has, IServiceProvider_ *sp)
-        : on_unwind([this] {
+        : sp_unwind(nullptr, release_com_safe),
+          on_unwind([this] {
               prev_has = g_script_has_caller; prev_sp = g_script_ext_caller;
               return (void *)((uintptr_t)prev_sp | prev_has);
           }, [](void *p) {
@@ -8321,8 +8330,9 @@ struct ScriptCallerGuard {
           })
     {
         if (sp && !((uintptr_t)sp & 1) && probe_com_ptr(sp)) {
-            sp->AddRef();
+            guest_addref(sp);
             held_sp = sp;
+            sp_unwind.held(held_sp);
         }
         g_script_has_caller = has;
         g_script_ext_caller = held_sp;
@@ -8331,7 +8341,9 @@ struct ScriptCallerGuard {
     {
         g_script_has_caller = prev_has;
         g_script_ext_caller = prev_sp;
-        if (held_sp) held_sp->Release();
+        on_unwind.end();
+        sp_unwind.end();
+        if (held_sp) guest_release(held_sp);
     }
     ScriptCallerGuard(const ScriptCallerGuard &) = delete;
     ScriptCallerGuard &operator=(const ScriptCallerGuard &) = delete;
@@ -8977,6 +8989,7 @@ public:
         if (ev) enum_var_ = adopt_com(ev);
         enum_at_end_ = !ev;
         pthread_mutex_unlock(&mu_);
+        old.reset();
         if (ev) enum_step_next(false);
     }
     bool enum_at_end()
@@ -11688,10 +11701,10 @@ static HRESULT script_create_activex_object(const std::shared_ptr<ScriptRuntimeS
 
     IDispatch *disp = nullptr;
     HRESULT dhr = guest_qi_checked(unk, IID_IDispatch_, (void **)&disp, 7);
+    if (SUCCEEDED(dhr) && disp) refs.hold(disp, release_com_safe);
     refs.undo(unk);
     if (SUCCEEDED(dhr) && disp) {
-        if (out) { out->vt = VT_DISPATCH; out->pdispVal = disp; }
-        else guest_release(disp);
+        if (out) { out->vt = VT_DISPATCH; out->pdispVal = disp; refs.give(disp); }
         return S_OK;
     }
     return (HRESULT)0x800A01ADu;
@@ -17676,10 +17689,10 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
 
         IDispatch *disp = nullptr;
         hr = guest_qi_checked(unk, IID_IDispatch_, (void **)&disp, 7);
+        if (SUCCEEDED(hr) && disp) refs.hold(disp, release_com_safe);
         refs.undo(unk);
         if (SUCCEEDED(hr) && disp) {
-            if (out) { out->vt = VT_DISPATCH; out->pdispVal = disp; }
-            else guest_release(disp);
+            if (out) { out->vt = VT_DISPATCH; out->pdispVal = disp; refs.give(disp); }
             return true;
         }
         return fail_hr(FAILED(hr) ? hr : E_NOINTERFACE);
@@ -18000,9 +18013,13 @@ static HRESULT script_set_prop_val(const VARIANT &base, const std::u16string &pr
     tt::CallRefs refs;
     IDispatchEx_ *dex = nullptr;
     DISPID putid = -3 /* DISPID_PROPERTYPUT */;
-    VARIANT vcopy; tt_VariantInit(&vcopy); tt_VariantCopy(&vcopy, &val);
+    auto *vcopy = new (std::nothrow) VARIANT;
+    if (!vcopy) return E_OUTOFMEMORY;
+    tt_VariantInit(vcopy);
+    refs.hold(vcopy, free_var_box_safe);
+    { tt::AppCall app; tt_VariantCopy(vcopy, &val); }
     DISPPARAMS dp = {};
-    dp.rgvarg = &vcopy; dp.cArgs = 1; dp.rgdispidNamedArgs = &putid; dp.cNamedArgs = 1;
+    dp.rgvarg = vcopy; dp.cArgs = 1; dp.rgdispidNamedArgs = &putid; dp.cNamedArgs = 1;
     HRESULT hr = S_OK;
     if (guest_qi_ex(base.pdispVal, refs, &dex)) {
         BSTR pn = alloc_bstr(prop);
@@ -18024,7 +18041,6 @@ static HRESULT script_set_prop_val(const VARIANT &base, const std::u16string &pr
         if (SUCCEEDED(guest_disp_get_id(base.pdispVal, reinterpret_cast<const WCHAR *>(prop.c_str()), 0, &pid)))
             hr = guest_disp_invoke(base.pdispVal, pid, 0, DISPATCH_PROPERTYPUT_, &dp, nullptr, nullptr, nullptr);
     }
-    tt_VariantClear(&vcopy);
     return hr;
 }
 
@@ -18247,14 +18263,19 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                 else if (c == '[') { if (--brk == 0) { lb = i - 1; break; } }
             }
             if (lb != std::u16string::npos && lb > 0) {
-                VARIANT base, kv; tt_VariantInit(&base); tt_VariantInit(&kv);
-                HRESULT bhr = script_eval_expr(scope, st, lhs.substr(0, lb), &base, depth + 1);
-                if (FAILED(bhr)) { tt_VariantClear(&base); return bhr; }
+                tt::CallRefs arefs;
+                auto *bp = new (std::nothrow) VARIANT;
+                if (!bp) return E_OUTOFMEMORY;
+                tt_VariantInit(bp);
+                arefs.hold(bp, free_var_box_safe);
+                VARIANT kv; tt_VariantInit(&kv);
+                HRESULT bhr = script_eval_expr(scope, st, lhs.substr(0, lb), bp, depth + 1);
+                if (FAILED(bhr)) return bhr;
                 HRESULT khr = script_eval_expr(scope, st, lhs.substr(lb + 1, lhs.size() - lb - 2), &kv, depth + 1);
-                if (FAILED(khr)) { tt_VariantClear(&base); tt_VariantClear(&kv); return khr; }
-                HRESULT hr = script_set_prop_val(base, script_to_string(kv, false), val, st, false);
-                tt_VariantClear(&base); tt_VariantClear(&kv);
-                return hr;
+                if (FAILED(khr)) { tt_VariantClear(&kv); return khr; }
+                std::u16string ks = script_to_string(kv, false);
+                tt_VariantClear(&kv);
+                return script_set_prop_val(*bp, ks, val, st, false);
             }
         }
         /* Check top-level rightmost '.' */
@@ -18267,12 +18288,14 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             }
         }
         if (dot != std::u16string::npos && dot > 0 && dot + 1 < lhs.size()) {
-            VARIANT base; tt_VariantInit(&base);
-            HRESULT bhr = script_eval_expr(scope, st, lhs.substr(0, dot), &base, depth + 1);
-            if (FAILED(bhr)) { tt_VariantClear(&base); return bhr; }
-            HRESULT hr = script_set_prop_val(base, script_trim(lhs.substr(dot + 1)), val, st, vbs);
-            tt_VariantClear(&base);
-            return hr;
+            tt::CallRefs arefs;
+            auto *bp = new (std::nothrow) VARIANT;
+            if (!bp) return E_OUTOFMEMORY;
+            tt_VariantInit(bp);
+            arefs.hold(bp, free_var_box_safe);
+            HRESULT bhr = script_eval_expr(scope, st, lhs.substr(0, dot), bp, depth + 1);
+            if (FAILED(bhr)) return bhr;
+            return script_set_prop_val(*bp, script_trim(lhs.substr(dot + 1)), val, st, vbs);
         }
         if (scope && !lhs.empty()) {
             if (!vbs) {
@@ -18316,16 +18339,18 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                             DISPID pid = -1;
                             HRESULT ghr = bn ? guest_dex_get_id(wdex, bn, script_host_grfdex(st, 0x5u), &pid) : E_OUTOFMEMORY;
                             if (SUCCEEDED(ghr)) {
-                                VARIANT vcopy; tt_VariantInit(&vcopy); tt_VariantCopy(&vcopy, &val);
+                                auto *vcopy = new (std::nothrow) VARIANT;
+                                if (!vcopy) return E_OUTOFMEMORY;
+                                tt_VariantInit(vcopy);
+                                refs.hold(vcopy, free_var_box_safe);
+                                { tt::AppCall app; tt_VariantCopy(vcopy, &val); }
                                 DISPID putid = -3;
-                                DISPPARAMS dp = {}; dp.rgvarg = &vcopy; dp.cArgs = 1; dp.rgdispidNamedArgs = &putid; dp.cNamedArgs = 1;
+                                DISPPARAMS dp = {}; dp.rgvarg = vcopy; dp.cArgs = 1; dp.rgdispidNamedArgs = &putid; dp.cNamedArgs = 1;
                                 auto *sp = new (std::nothrow) ScriptCallerSP(st, g_script_has_caller, g_script_ext_caller);
                                 if (sp) refs.hold(sp, release_com_safe);
                                 WORD pf = (val.vt == VT_DISPATCH || val.vt == VT_UNKNOWN)
                                     ? (DISPATCH_PROPERTYPUT_ | DISPATCH_PROPERTYPUTREF_) : DISPATCH_PROPERTYPUT_;
-                                HRESULT ihr = guest_dex_invoke(wdex, pid, 0, pf, &dp, nullptr, nullptr, sp);
-                                tt_VariantClear(&vcopy);
-                                return ihr;
+                                return guest_dex_invoke(wdex, pid, 0, pf, &dp, nullptr, nullptr, sp);
                             }
                         }
                     }
@@ -18596,23 +18621,37 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                             script_scan_step(ulhs, k, pp, pb, pc, qq, false);
                         }
                         if (lb != std::u16string::npos && lb > 0) {
-                            VARIANT base_v, key_v; tt_VariantInit(&base_v); tt_VariantInit(&key_v);
-                            HRESULT bhr = script_eval_expr(scope, st, ulhs.substr(0, lb), &base_v, depth + 1);
-                            if (FAILED(bhr)) { tt_VariantClear(&base_v); return bhr; }
+                            tt::CallRefs arefs;
+                            auto *bp = new (std::nothrow) VARIANT;
+                            auto *rp = new (std::nothrow) VARIANT;
+                            if (!bp || !rp) { delete bp; delete rp; return E_OUTOFMEMORY; }
+                            tt_VariantInit(bp); tt_VariantInit(rp);
+                            arefs.hold(bp, free_var_box_safe);
+                            arefs.hold(rp, free_var_box_safe);
+                            VARIANT key_v; tt_VariantInit(&key_v);
+                            HRESULT bhr = script_eval_expr(scope, st, ulhs.substr(0, lb), bp, depth + 1);
+                            if (FAILED(bhr)) return bhr;
                             HRESULT khr = script_eval_expr(scope, st, ulhs.substr(lb + 1, ulhs.size() - lb - 2), &key_v, depth + 1);
-                            if (FAILED(khr)) { tt_VariantClear(&base_v); tt_VariantClear(&key_v); return khr; }
+                            if (FAILED(khr)) { tt_VariantClear(&key_v); return khr; }
                             std::u16string key_s = script_to_string(key_v, false);
                             tt_VariantClear(&key_v);
-                            HRESULT rhr = script_eval_expr(scope, st, rhs, out, depth + 1);
-                            if (FAILED(rhr)) { tt_VariantClear(&base_v); return rhr; }
-                            HRESULT shr = script_set_prop_val(base_v, key_s, *out, st, false);
-                            tt_VariantClear(&base_v);
+                            HRESULT rhr = script_eval_expr(scope, st, rhs, rp, depth + 1);
+                            if (FAILED(rhr)) return rhr;
+                            HRESULT shr = script_set_prop_val(*bp, key_s, *rp, st, false);
+                            *out = *rp; rp->vt = VT_EMPTY;
                             return shr;
                         }
                     }
-                    HRESULT hr = script_eval_expr(scope, st, rhs, out, depth + 1);
+                    tt::CallRefs arefs;
+                    auto *rp = new (std::nothrow) VARIANT;
+                    if (!rp) return E_OUTOFMEMORY;
+                    tt_VariantInit(rp);
+                    arefs.hold(rp, free_var_box_safe);
+                    HRESULT hr = script_eval_expr(scope, st, rhs, rp, depth + 1);
                     if (FAILED(hr)) return hr;
-                    return assign_lval(lhs, *out);
+                    HRESULT ahr = assign_lval(lhs, *rp);
+                    *out = *rp; rp->vt = VT_EMPTY;
+                    return ahr;
                 }
                 VARIANT lv, rv; tt_VariantInit(&lv); tt_VariantInit(&rv);
                 HRESULT hr = script_eval_expr(scope, st, lhs, &lv, depth + 1);
@@ -19920,15 +19959,19 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             return S_OK;
         }
         if (!vbs && cexpr == u"Enumerator") {
+            tt::CallRefs refs;
             auto *inst = script_make_js_obj(st, u"Enumerator");
             if (!inst) { for (auto &a : nargs) tt_VariantClear(&a); return E_OUTOFMEMORY; }
-            if (!nargs.empty() && nargs[0].vt == VT_DISPATCH && nargs[0].pdispVal &&
-                probe_com_vtable(nargs[0].pdispVal, 7)) {
-                tt::CallRefs refs;
+            refs.hold(inst, release_com_safe);
+            for (size_t ai = 1; ai < nargs.size(); ai++) tt_VariantClear(&nargs[ai]);
+            IDispatch *src_disp = (!nargs.empty() && nargs[0].vt == VT_DISPATCH && nargs[0].pdispVal)
+                ? static_cast<IDispatch *>(pin_var_com(refs, nargs[0])) : nullptr;
+            if (!nargs.empty()) tt_VariantClear(&nargs[0]);
+            if (src_disp && probe_com_vtable(src_disp, 7)) {
                 VARIANT ev_res;
                 tt_VariantInit(&ev_res);
                 DISPPARAMS dp0 = {};
-                HRESULT ehr = guest_disp_invoke(nargs[0].pdispVal, -4 /* DISPID_NEWENUM */, 0,
+                HRESULT ehr = guest_disp_invoke(src_disp, -4 /* DISPID_NEWENUM */, 0,
                                                 DISPATCH_METHOD_ | DISPATCH_PROPERTYGET_,
                                                 &dp0, &ev_res, nullptr, nullptr);
                 if (SUCCEEDED(ehr)) {
@@ -19942,8 +19985,8 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                 }
                 tt_VariantClear(&ev_res);
             }
-            for (auto &a : nargs) tt_VariantClear(&a);
             out->vt = VT_DISPATCH; out->pdispVal = static_cast<IDispatch *>(inst);
+            refs.give(inst);
             return S_OK;
         }
         if (vbs && script_ieq(cexpr, u"regexp")) {
@@ -21835,32 +21878,42 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                     const VARIANT *cells = nullptr;   /* of the array */
                     uint64_t total = 0;
                     IEnumVARIANT_ *en = nullptr;      /* or of the object: asked for each turn, so that Exit For ends an endless one */
+                    tt::CallRefs fe_refs;
                     if (!col_err && (col.vt & VT_ARRAY)) {
+                        auto *col_box = new (std::nothrow) VARIANT(col);
+                        if (col_box) { col.vt = VT_EMPTY; fe_refs.hold(col_box, free_var_box_safe); }
+                        const VARIANT &col_arr = col_box ? *col_box : col;
                         valid_col = true;
-                        if (col.parray && tt_mem_readable(col.parray, sizeof(SAFEARRAY)) && (col.parray->fFeatures & 0x0800u /* FADF_VARIANT */) && col.parray->cDims >= 1 && col.parray->pvData) {
+                        if (col_arr.parray && tt_mem_readable(col_arr.parray, sizeof(SAFEARRAY)) && (col_arr.parray->fFeatures & 0x0800u /* FADF_VARIANT */) && col_arr.parray->cDims >= 1 && col_arr.parray->pvData) {
                             size_t bytes = sizeof(VARIANT);
                             bool fits = true;
-                            for (USHORT d = 0; d < col.parray->cDims; d++) fits = fits && tt::checked_mul(bytes, (size_t)col.parray->rgsabound[d].cElements, &bytes);
-                            if (fits && bytes && tt_mem_readable(col.parray->pvData, bytes)) {
-                                cells = static_cast<const VARIANT *>(col.parray->pvData);
+                            for (USHORT d = 0; d < col_arr.parray->cDims; d++) fits = fits && tt::checked_mul(bytes, (size_t)col_arr.parray->rgsabound[d].cElements, &bytes);
+                            if (fits && bytes && tt_mem_readable(col_arr.parray->pvData, bytes)) {
+                                cells = static_cast<const VARIANT *>(col_arr.parray->pvData);
                                 total = bytes / sizeof(VARIANT);
                             }
                         }
-                    } else if (!col_err && col.vt == VT_DISPATCH && col.pdispVal && probe_com_vtable(col.pdispVal, 7)) {
-                        tt::CallRefs refs;
-                        DISPPARAMS dp0 = {}; VARIANT ev; tt_VariantInit(&ev);
-                        EXCEPINFO ei0 = {};
-                        HRESULT ehr = guest_invoke_ex_or_disp(col.pdispVal, st, -4 /* DISPID_NEWENUM */, 0,
-                                                              DISPATCH_METHOD_ | DISPATCH_PROPERTYGET_,
-                                                              &dp0, &ev, &ei0, nullptr, true);
-                        if (ei0.bstrSource) tt_SysFreeString(ei0.bstrSource);
-                        if (ei0.bstrDescription) tt_SysFreeString(ei0.bstrDescription);
-                        if (ei0.bstrHelpFile) tt_SysFreeString(ei0.bstrHelpFile);
-                        if (SUCCEEDED(ehr)) {
-                            IUnknown *ev_u = pin_var_com(refs, ev);
-                            if (ev_u && SUCCEEDED(guest_qi_checked(ev_u, IID_IEnumVARIANT_, (void **)&en, 7)) && en) valid_col = true;
+                    } else if (!col_err && col.vt == VT_DISPATCH && col.pdispVal) {
+                        IDispatch *col_d = static_cast<IDispatch *>(pin_var_com(fe_refs, col));
+                        if (col_d && probe_com_vtable(col_d, 7)) {
+                            DISPPARAMS dp0 = {}; VARIANT ev; tt_VariantInit(&ev);
+                            EXCEPINFO ei0 = {};
+                            HRESULT ehr = guest_invoke_ex_or_disp(col_d, st, -4 /* DISPID_NEWENUM */, 0,
+                                                                  DISPATCH_METHOD_ | DISPATCH_PROPERTYGET_,
+                                                                  &dp0, &ev, &ei0, nullptr, true);
+                            if (ei0.bstrSource) tt_SysFreeString(ei0.bstrSource);
+                            if (ei0.bstrDescription) tt_SysFreeString(ei0.bstrDescription);
+                            if (ei0.bstrHelpFile) tt_SysFreeString(ei0.bstrHelpFile);
+                            if (SUCCEEDED(ehr)) {
+                                IUnknown *ev_u = pin_var_com(fe_refs, ev);
+                                if (ev_u && SUCCEEDED(guest_qi_checked(ev_u, IID_IEnumVARIANT_, (void **)&en, 7)) && en) {
+                                    fe_refs.hold(en, release_com_safe);
+                                    valid_col = true;
+                                }
+                                if (ev_u) fe_refs.undo(ev_u);
+                            }
+                            tt_VariantClear(&ev);
                         }
-                        tt_VariantClear(&ev);
                     }
                     if (!valid_col) {
                         tt_VariantClear(&col);
@@ -21885,8 +21938,7 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                             if (FAILED(ehr)) return ehr;
                         }
                     } else {
-                        tt::CallRefs fe_refs;
-                        if (en) fe_refs.hold(en, release_com_safe);
+                        tt_VariantClear(&col);
                         bool fe_broke = false, stopped = false;
                         HRESULT hr = S_OK;
                         for (uint64_t k = 0;; k++) {
@@ -21913,7 +21965,6 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                             }
                         }
                         if (en) fe_refs.undo(en);
-                        tt_VariantClear(&col);
                         if (FAILED(hr) || stopped) return hr;
                         if (!fe_broke) {
                             VARIANT ev; tt_VariantInit(&ev);
@@ -22796,24 +22847,29 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                 is_member_lhs = valid_pnm && is_valid_member_base(base_expr);
             }
             if (is_member_lhs) {
-                VARIANT base, vv; tt_VariantInit(&base); tt_VariantInit(&vv);
+                tt::CallRefs vrefs;
+                auto *vvb = new (std::nothrow) VARIANT;
+                if (!vvb) return E_OUTOFMEMORY;
+                tt_VariantInit(vvb);
+                vrefs.hold(vvb, free_var_box_safe);
+                VARIANT base; tt_VariantInit(&base);
                 uint64_t eseq = st ? __atomic_load_n(&st->err_seq, __ATOMIC_ACQUIRE) : 0;
-                HRESULT hr = script_eval_expr(scope, st, rhs, &vv, depth + 1);
-                if (FAILED(hr) || (st && __atomic_load_n(&st->err_seq, __ATOMIC_ACQUIRE) != eseq)) { tt_VariantClear(&vv); if (FAILED(hr)) return hr; continue; }
+                HRESULT hr = script_eval_expr(scope, st, rhs, vvb, depth + 1);
+                if (FAILED(hr) || (st && __atomic_load_n(&st->err_seq, __ATOMIC_ACQUIRE) != eseq)) { if (FAILED(hr)) return hr; continue; }
                 hr = script_eval_expr(scope, st, base_expr, &base, depth + 1);
                 if (SUCCEEDED(hr) && !(st && __atomic_load_n(&st->err_seq, __ATOMIC_ACQUIRE) != eseq) &&
                     base.vt == VT_DISPATCH && base.pdispVal && probe_com_vtable(base.pdispVal, 7)) {
                     void *raw = nullptr;
                     if ((raw = try_acquire_script_dispatch(base.pdispVal)) != nullptr) {
                         static_cast<ScriptDispatchObj *>(raw)->Release();
-                        hr = script_set_prop_val(base, pnm, vv, st, true, is_set_stmt);
+                        hr = script_set_prop_val(base, pnm, *vvb, st, true, is_set_stmt);
                     } else {
                         tt::CallRefs refs;
                         IDispatch *base_d = static_cast<IDispatch *>(pin_var_com(refs, base));
                         IDispatchEx_ *dex = nullptr;
                         WORD pf = is_set_stmt ? DISPATCH_PROPERTYPUTREF_ : DISPATCH_PROPERTYPUT_;
                         DISPID putid = -3; DISPPARAMS dp = {};
-                        dp.rgvarg = &vv; dp.cArgs = 1; dp.rgdispidNamedArgs = &putid; dp.cNamedArgs = 1;
+                        dp.rgvarg = vvb; dp.cArgs = 1; dp.rgdispidNamedArgs = &putid; dp.cNamedArgs = 1;
                         EXCEPINFO ei = {};
                         if (guest_qi_ex(base_d, refs, &dex)) {
                             BSTR pn = alloc_bstr(pnm); DISPID pid = -1;
@@ -22857,7 +22913,7 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                     hr = script_raise_error(st, (HRESULT)0x800A01A8u /* MAKE_VBSERROR(424) */,
                                             u"Microsoft VBScript runtime error", true, u"Object required", true);
                 }
-                tt_VariantClear(&base); tt_VariantClear(&vv);
+                tt_VariantClear(&base);
                 if (FAILED(hr)) return hr;
                 continue;
             }
@@ -29383,11 +29439,14 @@ public:
         if (!safe_read_wstr(Code, &c, true)) return E_INVALIDARG;
         if (host_) {
             host_->clear_error();
+            tt::CallRefs refs;
             IActiveScriptParse_ *prs = host_->get_parse();
             if (prs) {
+                refs.hold(prs, release_com_safe);
                 if (IActiveScript_ *eng = host_->get_engine()) {
+                    refs.hold(eng, release_com_safe);
                     host_->ensure_started(eng);
-                    guest_release(eng);
+                    refs.undo(eng);
                 }
                 const WCHAR *item_nm = ascii_ieq_cstr(name_, "Global") ? nullptr
                     : reinterpret_cast<const WCHAR *>(name_.c_str());
@@ -29402,7 +29461,7 @@ public:
                 if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
                 if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
                 if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
-                guest_release(prs);
+                refs.undo(prs);
                 if (SUCCEEDED(hr)) {
                     __atomic_add_fetch(&host_->code_gen, 1, __ATOMIC_ACQ_REL);
                     if (procs_) procs_->add_from_code(c);
@@ -29423,11 +29482,14 @@ public:
         if (!safe_read_wstr(Expression, &e, false)) return E_INVALIDARG;
         if (host_) {
             host_->clear_error();
+            tt::CallRefs refs;
             IActiveScriptParse_ *prs = host_->get_parse();
             if (prs) {
+                refs.hold(prs, release_com_safe);
                 if (IActiveScript_ *eng = host_->get_engine()) {
+                    refs.hold(eng, release_com_safe);
                     host_->ensure_started(eng);
-                    guest_release(eng);
+                    refs.undo(eng);
                 }
                 const WCHAR *item_nm = ascii_ieq_cstr(name_, "Global") ? nullptr
                     : reinterpret_cast<const WCHAR *>(name_.c_str());
@@ -29442,7 +29504,7 @@ public:
                 if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
                 if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
                 if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
-                guest_release(prs);
+                refs.undo(prs);
                 return hr;
             }
         }
@@ -29456,11 +29518,14 @@ public:
         if (!safe_read_wstr(Statement, &s, true)) return E_INVALIDARG;
         if (host_) {
             host_->clear_error();
+            tt::CallRefs refs;
             IActiveScriptParse_ *prs = host_->get_parse();
             if (prs) {
+                refs.hold(prs, release_com_safe);
                 if (IActiveScript_ *eng = host_->get_engine()) {
+                    refs.hold(eng, release_com_safe);
                     host_->ensure_started(eng);
-                    guest_release(eng);
+                    refs.undo(eng);
                 }
                 const WCHAR *item_nm = ascii_ieq_cstr(name_, "Global") ? nullptr
                     : reinterpret_cast<const WCHAR *>(name_.c_str());
@@ -29474,7 +29539,7 @@ public:
                 if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
                 if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
                 if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
-                guest_release(prs);
+                refs.undo(prs);
                 return hr;
             }
         }
@@ -29494,16 +29559,26 @@ public:
         if (!is_valid()) return E_FAIL;
         std::u16string pn;
         if (!safe_read_wstr(ProcedureName, &pn, false) || pn.empty()) return E_INVALIDARG;
-        std::vector<VARIANT> rev_args;
-        HRESULT hr = script_extract_run_args(sa, rev_args);
+        tt::CallRefs refs;
+        auto *rev_args = new (std::nothrow) std::vector<VARIANT>();
+        if (!rev_args) return E_OUTOFMEMORY;
+        refs.hold(rev_args, [](void *p) {
+            auto *v = static_cast<std::vector<VARIANT> *>(p);
+            for (auto &x : *v) { tt::AppCall app; tt_VariantClear(&x); }
+            delete v;
+        });
+        HRESULT hr = script_extract_run_args(sa, *rev_args);
         if (FAILED(hr)) return hr;
         if (host_) {
             host_->clear_error();
             IDispatch *disp = nullptr;
             hr = get_cached_dispatch(&disp);
             if (SUCCEEDED(hr) && disp) {
+                refs.hold(disp, release_com_safe);
                 IDispatchEx_ *dex = nullptr;
-                if (FAILED(guest_qi(disp, IID_IDispatchEx_, reinterpret_cast<void **>(&dex))))
+                if (SUCCEEDED(guest_qi(disp, IID_IDispatchEx_, reinterpret_cast<void **>(&dex))) && dex)
+                    refs.hold(dex, release_com_safe);
+                else
                     dex = nullptr;
                 WCHAR *wn = const_cast<WCHAR *>(reinterpret_cast<const WCHAR *>(pn.c_str()));
                 DISPID id = -1;
@@ -29514,13 +29589,14 @@ public:
                 }
                 if (SUCCEEDED(hr)) {
                     DISPPARAMS dp = {};
-                    dp.rgvarg = rev_args.empty() ? nullptr : rev_args.data();
-                    dp.cArgs = (UINT)rev_args.size();
+                    dp.rgvarg = rev_args->empty() ? nullptr : rev_args->data();
+                    dp.cArgs = (UINT)rev_args->size();
                     EXCEPINFO ei = {};
                     if (dex && probe_com_vtable(dex, 9)) {
                         auto *sp = new (std::nothrow) ScriptCallerServiceProvider();
+                        if (sp) refs.hold(sp, release_com_safe);
                         { tt::AppCall app; hr = dex->InvokeEx(id, 0x0400 /* LOCALE_USER_DEFAULT */, DISPATCH_METHOD_, &dp, pvarResult, &ei, sp); }
-                        if (sp) sp->Release();
+                        if (sp) refs.undo(sp);
                     } else if (probe_com_vtable(disp, 7)) {
                         tt::AppCall app;
                         hr = disp->Invoke(id, IID_NULL_, 0x0400 /* LOCALE_USER_DEFAULT */, DISPATCH_METHOD_, &dp, pvarResult, &ei, nullptr);
@@ -29531,11 +29607,8 @@ public:
                     if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
                     if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
                 }
-                guest_release(dex);
-                guest_release(disp);
             }
         }
-        for (auto &v : rev_args) { tt::AppCall app; tt_VariantClear(&v); }
         return hr;
     }
 };
@@ -31320,11 +31393,14 @@ public:
         if (FAILED(hr) || !eng) return (HRESULT)0x800A017Cu;
         if (!probe_com_vtable(eng, 11)) { guest_release(eng); return E_FAIL; }
 
-        auto close_and_release_eng = [](IActiveScript_ *e) {
+        auto close_and_release_eng_v = [](void *p) {
+            auto *e = static_cast<IActiveScript_ *>(p);
             if (!e) return;
             if (probe_com_vtable(e, 8)) { tt::AppCall app; (void)e->Close(); }
             guest_release(e);
         };
+        tt::CallRefs refs;
+        refs.hold(eng, close_and_release_eng_v);
 
         bool safe_sub = false;
         bool allow_ui = true;
@@ -31336,30 +31412,32 @@ public:
         pthread_mutex_unlock(&mu_);
         IObjectSafety_ *os = nullptr;
         if (SUCCEEDED(guest_qi(eng, IID_IObjectSafety_, reinterpret_cast<void **>(&os))) && os) {
+            refs.hold(os, release_com_safe);
             if (probe_com_vtable(os, 5)) {
                 tt::AppCall app;
                 (void)os->SetInterfaceSafetyOptions(IID_IActiveScriptParse_, 2u /* INTERFACESAFE_FOR_UNTRUSTED_DATA */, safe_sub ? 2u : 0u);
             }
-            guest_release(os);
+            refs.undo(os);
         }
         auto *site = new (std::nothrow) ScriptControlSiteObj(site_hwnd, allow_ui, host_, err_);
-        if (!site) { close_and_release_eng(eng); return E_OUTOFMEMORY; }
+        if (!site) return E_OUTOFMEMORY;
+        refs.hold(site, release_com_safe);
         { tt::AppCall app; hr = eng->SetScriptSite(site); }
-        if (FAILED(hr)) { site->Release(); close_and_release_eng(eng); return hr; }
+        if (FAILED(hr)) return hr;
 
         IActiveScriptParse_ *prs = nullptr;
         hr = guest_qi(eng, IID_IActiveScriptParse_, reinterpret_cast<void **>(&prs));
-        if (FAILED(hr) || !prs) { site->Release(); close_and_release_eng(eng); return hr < 0 ? hr : E_NOINTERFACE; }
-        if (!probe_com_vtable(prs, 6)) { guest_release(prs); site->Release(); close_and_release_eng(eng); return E_FAIL; }
+        if (FAILED(hr) || !prs) return hr < 0 ? hr : E_NOINTERFACE;
+        refs.hold(prs, release_com_safe);
+        if (!probe_com_vtable(prs, 6)) return E_FAIL;
         { tt::AppCall app; hr = prs->InitNew(); }
-        if (FAILED(hr)) { guest_release(prs); site->Release(); close_and_release_eng(eng); return hr; }
+        if (FAILED(hr)) return hr;
 
         GuestRef<IActiveScript_> *new_he = new (std::nothrow) GuestRef<IActiveScript_>(eng);
         GuestRef<IActiveScriptParse_> *new_hp = new (std::nothrow) GuestRef<IActiveScriptParse_>(prs);
         if (!new_he || !new_hp) {
             if (new_he) delete new_he;
             if (new_hp) delete new_hp;
-            guest_release(prs); site->Release(); close_and_release_eng(eng);
             return E_OUTOFMEMORY;
         }
         GuestRef<IActiveScript_> *old_he = nullptr;
@@ -31374,18 +31452,22 @@ public:
         old_site = site_; site_ = site;
         language_ = std::move(canon);
         pthread_mutex_unlock(&mu_);
+        refs.give(prs);
+        refs.give(site);
+        refs.give(eng);
         if (mods_) mods_->reset_for_language(true);
         if (host_->global_procs) host_->global_procs->clear();
-        for (auto &kv : old_items) if (kv.second) kv.second->drop();
-        if (old_hp) old_hp->drop();
+        for (auto &kv : old_items)
+            if (kv.second) refs.hold(kv.second, [](void *p) { static_cast<GuestRef<IUnknown> *>(p)->drop(); });
+        if (old_hp) refs.hold(old_hp, [](void *p) { static_cast<GuestRef<IActiveScriptParse_> *>(p)->drop(); });
         if (old_he) {
-            if (old_he->ptr_ && probe_com_vtable(old_he->ptr_, 8)) {
-                tt::AppCall app;
-                (void)old_he->ptr_->Close();
-            }
-            old_he->drop();
+            refs.hold(old_he, [](void *p) {
+                auto *g = static_cast<GuestRef<IActiveScript_> *>(p);
+                if (g->ptr_ && probe_com_vtable(g->ptr_, 8)) { tt::AppCall app; (void)g->ptr_->Close(); }
+                g->drop();
+            });
         }
-        if (old_site) old_site->Release();
+        if (old_site) refs.hold(old_site, release_com_safe);
         return S_OK;
     }
     HRESULT WINAPI get_State(LONG *v) override
@@ -31393,13 +31475,15 @@ public:
         if (!v || !tt_mem_writable(v, sizeof(LONG))) return E_POINTER;
         IActiveScript_ *eng = host_ ? host_->get_engine() : nullptr;
         if (!eng) return E_FAIL;
+        tt::CallRefs refs;
+        refs.hold(eng, release_com_safe);
         LONG ss = 0;
         HRESULT hr = E_FAIL;
         if (probe_com_vtable(eng, 7)) {
             tt::AppCall app;
             hr = eng->GetScriptState(&ss);
         }
-        guest_release(eng);
+        refs.undo(eng);
         if (FAILED(hr)) return hr;
         if (ss == 5 /* SCRIPTSTATE_INITIALIZED */ || ss == 1 /* SCRIPTSTATE_STARTED */) {
             *v = 0; /* Initialized */
@@ -31415,16 +31499,15 @@ public:
     {
         IActiveScript_ *eng = host_ ? host_->get_engine() : nullptr;
         if (!eng) return E_FAIL;
-        if (v != 0 && v != 1) {
-            guest_release(eng);
-            return (HRESULT)0x800A017Cu; /* CTL_E_INVALIDPROPERTYVALUE */
-        }
+        tt::CallRefs refs;
+        refs.hold(eng, release_com_safe);
+        if (v != 0 && v != 1) return (HRESULT)0x800A017Cu; /* CTL_E_INVALIDPROPERTYVALUE */
         HRESULT hr = E_FAIL;
         if (probe_com_vtable(eng, 6)) {
             tt::AppCall app;
             hr = eng->SetScriptState(v == 1 ? 2 /* SCRIPTSTATE_CONNECTED */ : 1 /* SCRIPTSTATE_STARTED */);
         }
-        guest_release(eng);
+        refs.undo(eng);
         if (SUCCEEDED(hr)) {
             /* Win11 msscript.c:2309-2317, 2396-2415: put_State does not set started; only first execution sets it. */
             pthread_mutex_lock(&mu_); state_ = v; pthread_mutex_unlock(&mu_);
@@ -31495,16 +31578,18 @@ public:
         pthread_mutex_unlock(&mu_);
         if (changed && host_) {
             if (IActiveScript_ *eng = host_->get_engine()) {
+                tt::CallRefs refs;
+                refs.hold(eng, release_com_safe);
                 IObjectSafety_ *os = nullptr;
                 if (SUCCEEDED(guest_qi(eng, IID_IObjectSafety_, reinterpret_cast<void **>(&os))) && os) {
+                    refs.hold(os, release_com_safe);
                     if (probe_com_vtable(os, 5)) {
                         tt::AppCall app;
                         (void)os->SetInterfaceSafetyOptions(IID_IActiveScriptParse_, 2u /* INTERFACESAFE_FOR_UNTRUSTED_DATA */,
                                                             nv ? 2u : 0u);
                     }
-                    guest_release(os);
+                    refs.undo(os);
                 }
-                guest_release(eng);
             }
         }
         return S_OK;
@@ -31534,9 +31619,9 @@ public:
         *pp = nullptr;
         ScriptModuleObj *gm = mods_ ? mods_->get_global_module() : nullptr;
         if (!gm) return E_FAIL;
-        HRESULT hr = gm->get_CodeObject(pp);
-        gm->Release();
-        return hr;
+        tt::CallRefs refs;
+        refs.hold(gm, release_com_safe);
+        return gm->get_CodeObject(pp);
     }
     HRESULT WINAPI get_Procedures(IScriptProcedureCollection_ **pp) override
     {
@@ -31544,9 +31629,9 @@ public:
         *pp = nullptr;
         ScriptModuleObj *gm = mods_ ? mods_->get_global_module() : nullptr;
         if (!gm) return E_FAIL;
-        HRESULT hr = gm->get_Procedures(pp);
-        gm->Release();
-        return hr;
+        tt::CallRefs refs;
+        refs.hold(gm, release_com_safe);
+        return gm->get_Procedures(pp);
     }
     HRESULT WINAPI _AboutBox() override { return S_OK; }
     HRESULT WINAPI AddObject(BSTR Name, IDispatch *Object, VARIANT_BOOL AddMembers) override
@@ -31558,6 +31643,8 @@ public:
         host_->set_item(nm, Object);
         IActiveScript_ *eng = host_->get_engine();
         if (eng) {
+            tt::CallRefs refs;
+            refs.hold(eng, release_com_safe);
             DWORD fl = 0x2u /* SCRIPTITEM_ISVISIBLE */ | 0x4u /* SCRIPTITEM_ISSOURCE */ |
                        (AddMembers ? 0x8u /* SCRIPTITEM_GLOBALMEMBERS */ : 0u);
             HRESULT hr = E_FAIL;
@@ -31565,7 +31652,6 @@ public:
                 tt::AppCall app;
                 hr = eng->AddNamedItem(reinterpret_cast<const WCHAR *>(nm.c_str()), fl);
             }
-            guest_release(eng);
             return hr;
         }
         return S_OK;
@@ -31579,12 +31665,13 @@ public:
         __atomic_add_fetch(&host_->reset_gen, 1, __ATOMIC_ACQ_REL);
         __atomic_store_n(&host_->started, 0, __ATOMIC_RELEASE);
         if (IActiveScript_ *eng = host_->get_engine()) {
+            tt::CallRefs refs;
+            refs.hold(eng, release_com_safe);
             HRESULT hr = E_FAIL;
             if (probe_com_vtable(eng, 6)) {
                 tt::AppCall app;
                 hr = eng->SetScriptState(5 /* SCRIPTSTATE_INITIALIZED */);
             }
-            guest_release(eng);
             return hr;
         }
         return S_OK;
@@ -31593,9 +31680,9 @@ public:
     {
         ScriptModuleObj *gm = mods_ ? mods_->get_global_module() : nullptr;
         if (!gm) return E_FAIL;
-        HRESULT hr = gm->AddCode(Code);
-        gm->Release();
-        return hr;
+        tt::CallRefs refs;
+        refs.hold(gm, release_com_safe);
+        return gm->AddCode(Code);
     }
     HRESULT WINAPI Eval(BSTR Expression, VARIANT *pvarResult) override
     {
@@ -31603,17 +31690,17 @@ public:
         pvarResult->vt = VT_EMPTY;
         ScriptModuleObj *gm = mods_ ? mods_->get_global_module() : nullptr;
         if (!gm) return E_FAIL;
-        HRESULT hr = gm->Eval(Expression, pvarResult);
-        gm->Release();
-        return hr;
+        tt::CallRefs refs;
+        refs.hold(gm, release_com_safe);
+        return gm->Eval(Expression, pvarResult);
     }
     HRESULT WINAPI ExecuteStatement(BSTR Statement) override
     {
         ScriptModuleObj *gm = mods_ ? mods_->get_global_module() : nullptr;
         if (!gm) return E_FAIL;
-        HRESULT hr = gm->ExecuteStatement(Statement);
-        gm->Release();
-        return hr;
+        tt::CallRefs refs;
+        refs.hold(gm, release_com_safe);
+        return gm->ExecuteStatement(Statement);
     }
     HRESULT WINAPI Run(BSTR ProcedureName, SAFEARRAY **Parameters, VARIANT *pvarResult) override
     {
@@ -31628,9 +31715,9 @@ public:
         pvarResult->vt = VT_EMPTY;
         ScriptModuleObj *gm = mods_ ? mods_->get_global_module() : nullptr;
         if (!gm) return E_FAIL;
-        HRESULT hr = gm->Run(ProcedureName, &sa, pvarResult);
-        gm->Release();
-        return hr;
+        tt::CallRefs refs;
+        refs.hold(gm, release_com_safe);
+        return gm->Run(ProcedureName, &sa, pvarResult);
     }
 };
 
@@ -37742,7 +37829,7 @@ public:
             IActiveScript_ *eng = nullptr;
             IActiveScriptParse_ *parse = nullptr;
             bool cloned = false;
-            if (i < templates.size() && templates[i] && probe_com_vtable(templates[i], 11)) {
+            if (i < templates.size() && templates[i] && probe_com_vtable(templates[i], 16)) {
                 HRESULT chr;
                 { tt::AppCall app; chr = templates[i]->Clone(&eng); }
                 if (chr >= 0 && eng) {
@@ -38069,11 +38156,11 @@ public:
         pthread_mutex_unlock(&mu_);
         auto *obj = new (std::nothrow) ScriptletObj(members_);
         if (!obj) return E_OUTOFMEMORY;
+        tt::CallRefs refs;
+        refs.hold(obj, release_com_safe);
         hr = obj->init_scripts(scripts_, tmpls);
-        if (hr < 0) { obj->Release(); return hr; }
-        hr = obj->QueryInterface(*riid, out);
-        obj->Release();
-        return hr;
+        if (hr < 0) return hr;
+        return obj->QueryInterface(*riid, out);
     }
     HRESULT WINAPI LockServer(BOOL) override { return S_OK; }
 };
