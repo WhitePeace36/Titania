@@ -2324,7 +2324,8 @@ static WINAPI BOOL tt_EncryptionDisable(const WCHAR *dir_path, BOOL disable)
     ini_path += "desktop.ini";
 
     std::string existing;
-    int rfd = open(ini_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    int rfd;
+    do { rfd = open(ini_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK); } while (rfd < 0 && errno == EINTR);
     if (rfd >= 0) {
         struct stat rst{};
         if (fstat(rfd, &rst) != 0 || !S_ISREG(rst.st_mode)) {

@@ -40,6 +40,7 @@
 #include "util/ascii.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
+#include "util/unwind_undo.h"
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -1254,6 +1255,50 @@ static DWORD probe_tree_inputs(const char *obj_name, DWORD sec_info, void *owner
     return ERR_SUCCESS_;
 }
 
+typedef void (WINAPI *fn_progress_a_t)(char *obj_name, DWORD status, int *invoke_setting, void *args, BOOL sec_set);
+struct TreeAnsiProgressCtx {
+    fn_progress_a_t cb;
+    void *args;
+};
+
+static WINAPI void tree_ansi_progress_thunk(WCHAR *obj_name, DWORD status, int *invoke_setting, void *args, BOOL sec_set)
+{
+    auto *ctx = static_cast<TreeAnsiProgressCtx *>(args);
+    char stack_buf[512];
+    char *p = nullptr;
+    char *heap_buf = nullptr;
+    if (obj_name) {
+        size_t wlen = 0;
+        while (obj_name[wlen]) wlen++;
+        int need = (wlen > 0 && wlen <= (size_t)INT_MAX) ? tt_utf16_to_acp(obj_name, (int)wlen, nullptr, 0) : 0;
+        if (need < 0) need = 0;
+        if ((size_t)need < sizeof(stack_buf)) {
+            if (need > 0) tt_utf16_to_acp(obj_name, (int)wlen, stack_buf, need);
+            stack_buf[need] = '\0';
+            p = stack_buf;
+        } else {
+            tt_nosuspend_enter();
+            heap_buf = (char *)malloc((size_t)need + 1);
+            if (heap_buf) {
+                int got = tt_utf16_to_acp(obj_name, (int)wlen, heap_buf, need);
+                heap_buf[got > 0 ? got : 0] = '\0';
+                p = heap_buf;
+            }
+            tt_nosuspend_leave();
+        }
+    }
+    if (heap_buf) {
+        tt::UnwindUndo buf_undo(heap_buf, free, true);
+        { tt::AppCall app; ctx->cb(p, status, invoke_setting, ctx->args, sec_set); }
+        buf_undo.end();
+        tt_nosuspend_enter();
+        free(heap_buf);
+        tt_nosuspend_leave();
+    } else {
+        ctx->cb(p, status, invoke_setting, ctx->args, sec_set);
+    }
+}
+
 static WINAPI DWORD tt_TreeResetNamedSecurityInfoA(char *obj_name, int obj_type, DWORD sec_info,
                                                    void *owner, void *group, ACL_ *dacl, ACL_ *sacl,
                                                    BOOL keep_explicit, void *progress, int pis, void *args)
@@ -1265,8 +1310,11 @@ static WINAPI DWORD tt_TreeResetNamedSecurityInfoA(char *obj_name, int obj_type,
     typedef DWORD (WINAPI *wfn_t)(WCHAR *, int, DWORD, void *, void *, ACL_ *, ACL_ *, BOOL, void *, int, void *);
     auto wfn = lookup_api<wfn_t>("advapi32", "TreeResetNamedSecurityInfoW");
     if (!wfn) return ERR_CALL_NOT_IMPL_;
+    TreeAnsiProgressCtx ctx{ reinterpret_cast<fn_progress_a_t>(progress), args };
     return wfn(reinterpret_cast<WCHAR *>(const_cast<char16_t *>(wname.c_str())), obj_type, sec_info,
-               owner, group, dacl, sacl, keep_explicit, progress, pis, args);
+               owner, group, dacl, sacl, keep_explicit,
+               progress ? reinterpret_cast<void *>(tree_ansi_progress_thunk) : nullptr, pis,
+               progress ? &ctx : args);
 }
 
 static WINAPI DWORD tt_TreeSetNamedSecurityInfoA(char *obj_name, int obj_type, DWORD sec_info,
@@ -1280,8 +1328,11 @@ static WINAPI DWORD tt_TreeSetNamedSecurityInfoA(char *obj_name, int obj_type, D
     typedef DWORD (WINAPI *wfn_t)(WCHAR *, int, DWORD, void *, void *, ACL_ *, ACL_ *, DWORD, void *, int, void *);
     auto wfn = lookup_api<wfn_t>("advapi32", "TreeSetNamedSecurityInfoW");
     if (!wfn) return ERR_CALL_NOT_IMPL_;
+    TreeAnsiProgressCtx ctx{ reinterpret_cast<fn_progress_a_t>(progress), args };
     return wfn(reinterpret_cast<WCHAR *>(const_cast<char16_t *>(wname.c_str())), obj_type, sec_info,
-               owner, group, dacl, sacl, action, progress, pis, args);
+               owner, group, dacl, sacl, action,
+               progress ? reinterpret_cast<void *>(tree_ansi_progress_thunk) : nullptr, pis,
+               progress ? &ctx : args);
 }
 
 /* ---- 4d. BuildImpersonate* & GetMultipleTrustee* (8) ---- */

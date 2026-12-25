@@ -2206,6 +2206,7 @@ static WINAPI BOOL tt_PublishStateChangeNotification(HANDLE notify)
     }
     /* Invoke guest callbacks outside the mutex to prevent re-entrancy deadlocks */
     for (const auto &cb : callbacks) {
+        tt::AppCall app;
         cb.first(cb.second);
     }
     return TRUE;
@@ -2319,7 +2320,7 @@ static WINAPI void tt_BemFreeReference(void *reference)
             }
         }
     }
-    if (cb) cb(iface);
+    if (cb) { tt::AppCall app; cb(iface); }
 }
 
 static WINAPI HRESULT tt_BemCreateContractFrom(const WCHAR *dll_path, const GUID *extension_id,

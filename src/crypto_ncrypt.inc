@@ -20,6 +20,7 @@
 #include <dirent.h>
 #include <openssl/pkcs12.h>
 #include "util/filetime.h"
+#include "util/unwind_undo.h"
 
 namespace {
 constexpr DWORD NC_PROV_MAGIC = 0x56504E43, NC_KEY_MAGIC = 0x594B4E43, NC_SECRET_MAGIC = 0x43534E43;
@@ -279,7 +280,8 @@ bool write_atomic(const std::string &path, const std::vector<BYTE> &f)
     char suffix[48];
     snprintf(suffix, sizeof suffix, ".%d.%02x%02x%02x%02x%02x%02x%02x%02x.tmp", (int)getpid(), rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5], rnd[6], rnd[7]);
     std::string tmp = path + suffix;
-    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    int fd;
+    do { fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return false;
     bool ok = true;
     for (size_t o = 0; ok && o < f.size();) {
@@ -288,12 +290,17 @@ bool write_atomic(const std::string &path, const std::vector<BYTE> &f)
         else if (w < 0 && errno == EINTR) continue;
         else ok = false;
     }
-    ok = ok && !fsync(fd);
+    if (ok) {
+        int sr;
+        do { sr = fsync(fd); } while (sr < 0 && errno == EINTR);
+        if (sr < 0) ok = false;
+    }
     if (close(fd)) ok = false;
     if (!ok || rename(tmp.c_str(), path.c_str())) { unlink(tmp.c_str()); return false; }
     std::string dir = path.substr(0, path.rfind('/'));
-    int dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dfd >= 0) { fsync(dfd); close(dfd); }   /* the rename itself */
+    int dfd;
+    do { dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); } while (dfd < 0 && errno == EINTR);
+    if (dfd >= 0) { while (fsync(dfd) < 0 && errno == EINTR) {} close(dfd); }   /* the rename itself */
     return true;
 }
 bool nc_write(const std::string &path, nc_key *k)
@@ -320,7 +327,8 @@ bool nc_write(const std::string &path, nc_key *k)
 }
 bool read_file(const std::string &path, std::vector<BYTE> &f)
 {
-    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    int fd;
+    do { fd = open(path.c_str(), O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return false;
     BYTE buf[4096]; ssize_t r = 0;
     while (f.size() < (1u << 24) && (r = tt_read_some_fd(fd, buf, sizeof buf)) > 0)
@@ -1611,7 +1619,7 @@ struct CngCfgState {
     std::unordered_map<std::string, CngCtxInfo> contexts;        /* key: "<table>:<CTX_UPPER>" */
     std::unordered_map<std::string, ULONG> func_configs;         /* key: cng_fp_key */
     std::unordered_map<std::string, std::vector<BYTE>> func_props; /* key: cng_fp_key + "|" + PROP_UPPER */
-    std::set<HANDLE> notify_events;
+    std::unordered_map<HANDLE, tt::Ref> notify_events;
 };
 CngCfgState &cng_cfg() { static CngCfgState s; return s; }
 
@@ -1648,15 +1656,16 @@ std::string cng_fp_key(ULONG table, const std::string &ctx_u, ULONG iface, const
     return std::string(hdr) + ctx_u + "|" + fn_u;
 }
 
-void cng_notify_locked(CngCfgState &st)
+void cng_notify_unlock(CngCfgState &st, tt::ScopedLock &lk)
 {
-    if (st.notify_events.empty()) return;
-    static std::atomic<void *> set_ev_fn { nullptr };
-    void *f = set_ev_fn.load(std::memory_order_acquire);
-    if (!f) { f = tt_builtin_lookup("kernel32", "SetEvent"); set_ev_fn.store(f, std::memory_order_release); }
-    auto fn = (BOOL (WINAPI *)(HANDLE))f;
-    if (!fn) return;
-    for (HANDLE h : st.notify_events) fn(h);
+    if (st.notify_events.empty()) { lk.unlock(); return; }
+    std::vector<tt::Ref> evs;
+    evs.reserve(st.notify_events.size());
+    for (const auto &kv : st.notify_events) {
+        if (tt_object_try_ref(kv.second.get())) evs.emplace_back(kv.second.get());
+    }
+    lk.unlock();
+    for (auto &ev : evs) tt_event_set(ev.get());
 }
 
 void cng_cfg_init_locked(CngCfgState &st)
@@ -1747,7 +1756,7 @@ static WINAPI NTSTATUS_ tt_BCryptAddContextFunction(ULONG table, const WCHAR *ct
     }
     if (pos == CRYPT_PRIORITY_BOTTOM_) vec.push_back(func_s);
     else vec.insert(vec.begin() + (ptrdiff_t)std::min<size_t>(pos, vec.size()), func_s);
-    cng_notify_locked(st);
+    cng_notify_unlock(st, lk);
     return ST_OK;
 }
 
@@ -1767,7 +1776,7 @@ static WINAPI NTSTATUS_ tt_BCryptRemoveContextFunction(ULONG table, const WCHAR 
     for (auto vit = it->second.begin(); vit != it->second.end(); ++vit) {
         if (cng_upper(*vit) == fu) {
             it->second.erase(vit);
-            cng_notify_locked(st);
+            cng_notify_unlock(st, lk);
             return ST_OK;
         }
     }
@@ -1796,7 +1805,7 @@ static WINAPI NTSTATUS_ tt_BCryptAddContextFunctionProvider(ULONG table, const W
     }
     if (pos == CRYPT_PRIORITY_BOTTOM_) vec.push_back(prov_s);
     else vec.insert(vec.begin() + (ptrdiff_t)std::min<size_t>(pos, vec.size()), prov_s);
-    cng_notify_locked(st);
+    cng_notify_unlock(st, lk);
     return ST_OK;
 }
 
@@ -1818,7 +1827,7 @@ static WINAPI NTSTATUS_ tt_BCryptRemoveContextFunctionProvider(ULONG table, cons
     for (auto vit = it->second.begin(); vit != it->second.end(); ++vit) {
         if (cng_upper(*vit) == pu) {
             it->second.erase(vit);
-            cng_notify_locked(st);
+            cng_notify_unlock(st, lk);
             return ST_OK;
         }
     }
@@ -1880,7 +1889,7 @@ static WINAPI NTSTATUS_ tt_BCryptRegisterProvider(const WCHAR *provider, ULONG f
     if (!(flags & CRYPT_OVERWRITE_) && st.providers.find(key) != st.providers.end())
         return ST_OBJECT_NAME_COLLISION_;
     st.providers[key] = { prov_s, img_um, std::move(aliases) };
-    cng_notify_locked(st);
+    cng_notify_unlock(st, lk);
     return ST_OK;
 }
 
@@ -1895,7 +1904,7 @@ static WINAPI NTSTATUS_ tt_BCryptUnregisterProvider(const WCHAR *provider)
     auto it = st.providers.find(cng_upper(prov_s));
     if (it == st.providers.end()) return ST_NOT_FOUND_;
     st.providers.erase(it);
-    cng_notify_locked(st);
+    cng_notify_unlock(st, lk);
     return ST_OK;
 }
 
@@ -2091,7 +2100,7 @@ static WINAPI NTSTATUS_ tt_BCryptCreateContext(ULONG table, const WCHAR *ctx, CR
     std::string k = cng_ctx_key(table, cng_upper(ctx_s));
     if (st.contexts.find(k) != st.contexts.end()) return ST_OBJECT_NAME_COLLISION_;
     st.contexts[k] = { ctx_s, flags };
-    cng_notify_locked(st);
+    cng_notify_unlock(st, lk);
     return ST_OK;
 }
 
@@ -2112,7 +2121,7 @@ static WINAPI NTSTATUS_ tt_BCryptDeleteContext(ULONG table, const WCHAR *ctx)
         if (fit->first.table == table && fit->first.ctx == cu) fit = st.ctx_funcs.erase(fit);
         else ++fit;
     }
-    cng_notify_locked(st);
+    cng_notify_unlock(st, lk);
     return ST_OK;
 }
 
@@ -2150,7 +2159,7 @@ static WINAPI NTSTATUS_ tt_BCryptConfigureContext(ULONG table, const WCHAR *ctx,
     auto it = st.contexts.find(cng_ctx_key(table, cng_upper(ctx_s)));
     if (it == st.contexts.end()) return ST_NOT_FOUND;
     it->second.flags = cfg_flags;
-    cng_notify_locked(st);
+    cng_notify_unlock(st, lk);
     return ST_OK;
 }
 
@@ -2202,7 +2211,7 @@ static WINAPI NTSTATUS_ tt_BCryptConfigureContextFunction(ULONG table, const WCH
     std::string cu = cng_upper(ctx_s);
     if (st.contexts.find(cng_ctx_key(table, cu)) == st.contexts.end()) return ST_NOT_FOUND;
     st.func_configs[cng_fp_key(table, cu, iface, cng_upper(func_s))] = cfg_flags;
-    cng_notify_locked(st);
+    cng_notify_unlock(st, lk);
     return ST_OK;
 }
 
@@ -2303,7 +2312,7 @@ static WINAPI NTSTATUS_ tt_BCryptSetContextFunctionProperty(ULONG table, const W
     } else {
         st.func_props[pk] = std::move(staged);
     }
-    cng_notify_locked(st);
+    cng_notify_unlock(st, lk);
     return ST_OK;
 }
 
@@ -2468,9 +2477,20 @@ static WINAPI NTSTATUS_ tt_BCryptRegisterConfigChangeNotify(HANDLE *phEvent)
     if (!fn) return ST_NOT_SUPPORTED;
     HANDLE h = fn(nullptr, TRUE, FALSE, nullptr);
     if (!h) return ST_NO_MEMORY;
-    auto &st = cng_cfg();
-    tt::ScopedLock lk(st.lock);
-    st.notify_events.insert(h);
+    tt::Ref ev = tt::handle(h, TT_OBJ_EVENT);
+    if (!ev) { tt_handle_close(h); return ST_NO_MEMORY; }
+    tt::Ref stale;
+    {
+        auto &st = cng_cfg();
+        tt::ScopedLock lk(st.lock);
+        auto it = st.notify_events.find(h);
+        if (it != st.notify_events.end()) {
+            stale = std::move(it->second);
+            it->second = std::move(ev);
+        } else {
+            st.notify_events.emplace(h, std::move(ev));
+        }
+    }
     *phEvent = h;
     return ST_OK;
 }
@@ -2478,16 +2498,16 @@ static WINAPI NTSTATUS_ tt_BCryptRegisterConfigChangeNotify(HANDLE *phEvent)
 static WINAPI NTSTATUS_ tt_BCryptUnregisterConfigChangeNotify(HANDLE hEvent)
 {
     if (!hEvent) return ST_INVALID_HANDLE;
+    tt::Ref removed;
     {
         auto &st = cng_cfg();
         tt::ScopedLock lk(st.lock);
-        if (!st.notify_events.erase(hEvent)) return ST_INVALID_HANDLE;
+        auto it = st.notify_events.find(hEvent);
+        if (it == st.notify_events.end()) return ST_INVALID_HANDLE;
+        removed = std::move(it->second);
+        st.notify_events.erase(it);
     }
-    static std::atomic<void *> close_fn { nullptr };
-    void *f = close_fn.load(std::memory_order_acquire);
-    if (!f) { f = tt_builtin_lookup("kernel32", "CloseHandle"); close_fn.store(f, std::memory_order_release); }
-    auto fn = (BOOL (WINAPI *)(HANDLE))f;
-    if (fn) fn(hEvent);
+    tt_handle_close_if(hEvent, removed.get());
     return ST_OK;
 }
 
@@ -2613,16 +2633,31 @@ template <class T> bool dng_close(void *h, DWORD magic)
 
 constexpr size_t kDngMaxPayload = 64u * 1024u * 1024u;
 
-bool dng_validate_alloc_para(const NCRYPT_ALLOC_PARA_ *mp)
+bool dng_validate_alloc_para(const NCRYPT_ALLOC_PARA_ *mp, NCRYPT_ALLOC_PARA_ &snap)
 {
+    snap = {};
     if (!mp) return true;
-    return tt_mem_readable(mp, sizeof(*mp)) && mp->cbSize >= sizeof(*mp);
+    if (!tt_mem_readable(mp, sizeof(*mp))) return false;
+    memcpy(&snap, mp, sizeof(snap));
+    return snap.cbSize >= sizeof(snap);
 }
 
-void *dng_alloc(const NCRYPT_ALLOC_PARA_ *mp, size_t n)
+void *dng_alloc(const NCRYPT_ALLOC_PARA_ &mp, size_t n)
 {
-    if (mp && mp->pfnAlloc) return mp->pfnAlloc(n);
+    if (mp.pfnAlloc) {
+        void *p = nullptr;
+        { tt::AppCall app; p = mp.pfnAlloc(n); }
+        if (!p || (n > 0 && !tt_mem_writable(p, n))) return nullptr;
+        return p;
+    }
     return tt_local_alloc(n, true);
+}
+
+void dng_drop_secret_vec(void *p)
+{
+    auto *v = static_cast<std::vector<BYTE> *>(p);
+    if (!v->empty()) OPENSSL_cleanse(v->data(), v->size());
+    delete v;
 }
 
 bool dng_parse_header(const BYTE *blob, size_t nblob, std::string &rule_out, size_t *hdr_len_out)
@@ -2753,16 +2788,24 @@ static WINAPI LONG tt_NCryptGetProtectionDescriptorInfo(void *h_desc, const NCRY
     constexpr DWORD NCRYPT_PROTECTION_INFO_TYPE_DESCRIPTOR_STRING_ = 1u;
     if (!ppv_info || !tt_mem_writable(ppv_info, sizeof(*ppv_info))) return NTE_INVALID_PARAMETER__;
     *ppv_info = nullptr;
-    if (!dng_validate_alloc_para(mem_para)) return NTE_INVALID_PARAMETER__;
+    NCRYPT_ALLOC_PARA_ mp{};
+    if (!dng_validate_alloc_para(mem_para, mp)) return NTE_INVALID_PARAMETER__;
     if (info_type != NCRYPT_PROTECTION_INFO_TYPE_DESCRIPTOR_STRING_) return NTE_NOT_SUPPORTED__;
     nc_prot_desc *d = dng_get<nc_prot_desc>(h_desc, NC_DESC_MAGIC);
     if (!d) return NTE_INVALID_HANDLE__;
-    std::vector<WCHAR> w = cr::u2w(d->rule);
+    auto *w = new (std::nothrow) std::vector<WCHAR>(cr::u2w(d->rule));
     dng_put(d);
-    size_t nbytes = w.size() * sizeof(WCHAR);
-    void *buf = dng_alloc(mem_para, nbytes);
-    if (!buf) return NTE_NO_MEMORY__;
-    memcpy(buf, w.data(), nbytes);
+    if (!w) return NTE_NO_MEMORY__;
+    size_t nbytes = w->size() * sizeof(WCHAR);
+    void *buf = nullptr;
+    {
+        tt::UnwindUndo w_undo(w, [](void *p) { delete static_cast<std::vector<WCHAR> *>(p); }, true);
+        buf = dng_alloc(mp, nbytes);
+        w_undo.end();
+    }
+    if (!buf) { delete w; return NTE_NO_MEMORY__; }
+    memcpy(buf, w->data(), nbytes);
+    delete w;
     *ppv_info = buf;
     return 0;
 }
@@ -2778,21 +2821,36 @@ static WINAPI LONG tt_NCryptProtectSecret(void *h_desc, DWORD flags, const BYTE 
         return NTE_INVALID_PARAMETER__;
     *ppb_blob = nullptr;
     *pcb_blob = 0;
-    if (!dng_validate_alloc_para(mem_para)) return NTE_INVALID_PARAMETER__;
+    NCRYPT_ALLOC_PARA_ mp{};
+    if (!dng_validate_alloc_para(mem_para, mp)) return NTE_INVALID_PARAMETER__;
     if (cb_data > kDngMaxPayload || (cb_data > 0 && (!data || !tt_mem_readable(data, cb_data))))
         return NTE_INVALID_PARAMETER__;
     nc_prot_desc *d = dng_get<nc_prot_desc>(h_desc, NC_DESC_MAGIC);
     if (!d) return NTE_INVALID_HANDLE__;
     std::string rule = d->rule;
     dng_put(d);
-    std::vector<BYTE> blob;
+    auto *blob = new (std::nothrow) std::vector<BYTE>();
+    if (!blob) return NTE_NO_MEMORY__;
     static const BYTE empty = 0;
-    if (!dng_seal(rule, cb_data ? data : &empty, cb_data, blob)) return NTE_FAIL__;
-    BYTE *out = (BYTE *)dng_alloc(mem_para, blob.size());
-    if (!out) return NTE_NO_MEMORY__;
-    memcpy(out, blob.data(), blob.size());
+    if (!dng_seal(rule, cb_data ? data : &empty, cb_data, *blob)) {
+        dng_drop_secret_vec(blob);
+        return NTE_FAIL__;
+    }
+    BYTE *out = nullptr;
+    {
+        tt::UnwindUndo blob_undo(blob, dng_drop_secret_vec, true);
+        out = (BYTE *)dng_alloc(mp, blob->size());
+        blob_undo.end();
+    }
+    if (!out) {
+        dng_drop_secret_vec(blob);
+        return NTE_NO_MEMORY__;
+    }
+    ULONG out_sz = (ULONG)blob->size();
+    memcpy(out, blob->data(), out_sz);
+    dng_drop_secret_vec(blob);
     *ppb_blob = out;
-    *pcb_blob = (ULONG)blob.size();
+    *pcb_blob = out_sz;
     return 0;
 }
 
@@ -2816,7 +2874,8 @@ static WINAPI LONG tt_NCryptUnprotectSecret(void **ph_desc, DWORD flags, const B
     if (ppb_data) *ppb_data = nullptr;
     if (pcb_data) *pcb_data = 0;
     if (ph_desc) *ph_desc = nullptr;
-    if (!dng_validate_alloc_para(mem_para)) return NTE_INVALID_PARAMETER__;
+    NCRYPT_ALLOC_PARA_ mp{};
+    if (!dng_validate_alloc_para(mem_para, mp)) return NTE_INVALID_PARAMETER__;
     if (!blob || cb_blob == 0 || cb_blob > kDngMaxPayload || !tt_mem_readable(blob, cb_blob))
         return NTE_INVALID_PARAMETER__;
     std::string rule;
@@ -2825,33 +2884,45 @@ static WINAPI LONG tt_NCryptUnprotectSecret(void **ph_desc, DWORD flags, const B
         if (ph_desc) {
             auto *d = new nc_prot_desc();
             d->rule = std::move(rule);
-            auto &st = dpapi_ng();
-            tt::ScopedLock lk(st.lock);
-            st.handles.insert(d);
+            {
+                auto &st = dpapi_ng();
+                tt::ScopedLock lk(st.lock);
+                st.handles.insert(d);
+            }
             *ph_desc = d;
         }
         return 0;
     }
-    std::vector<BYTE> plain;
-    if (!dng_unseal(blob, cb_blob, rule, plain)) return NTE_BAD_DATA___;
-    size_t alloc_sz = plain.empty() ? 1 : plain.size();
-    BYTE *out = (BYTE *)dng_alloc(mem_para, alloc_sz);
+    auto *plain = new (std::nothrow) std::vector<BYTE>();
+    if (!plain) return NTE_NO_MEMORY__;
+    if (!dng_unseal(blob, cb_blob, rule, *plain)) {
+        dng_drop_secret_vec(plain);
+        return NTE_BAD_DATA___;
+    }
+    size_t plain_sz = plain->size();
+    size_t alloc_sz = plain_sz ? plain_sz : 1;
+    BYTE *out = nullptr;
+    {
+        tt::UnwindUndo plain_undo(plain, dng_drop_secret_vec, true);
+        out = (BYTE *)dng_alloc(mp, alloc_sz);
+        plain_undo.end();
+    }
     if (!out) {
-        if (!plain.empty()) OPENSSL_cleanse(plain.data(), plain.size());
+        dng_drop_secret_vec(plain);
         return NTE_NO_MEMORY__;
     }
-    if (!plain.empty()) {
-        memcpy(out, plain.data(), plain.size());
-        OPENSSL_cleanse(plain.data(), plain.size());
-    }
+    if (plain_sz) memcpy(out, plain->data(), plain_sz);
+    dng_drop_secret_vec(plain);
     *ppb_data = out;
-    *pcb_data = (ULONG)plain.size();
+    *pcb_data = (ULONG)plain_sz;
     if (ph_desc) {
         auto *d = new nc_prot_desc();
         d->rule = std::move(rule);
-        auto &st = dpapi_ng();
-        tt::ScopedLock lk(st.lock);
-        st.handles.insert(d);
+        {
+            auto &st = dpapi_ng();
+            tt::ScopedLock lk(st.lock);
+            st.handles.insert(d);
+        }
         *ph_desc = d;
     }
     return 0;
@@ -2862,7 +2933,10 @@ static WINAPI LONG tt_NCryptStreamOpenToProtect(void *h_desc, DWORD flags, void 
 {
     (void)hwnd;
     if (flags & ~(NCRYPT_SILENT | NCRYPT_MACHINE_KEY)) return NTE_BAD_FLAGS__;
-    if (!info || !tt_mem_readable(info, sizeof(*info)) || !info->pfnStreamOutput) return NTE_INVALID_PARAMETER__;
+    if (!info || !tt_mem_readable(info, sizeof(*info))) return NTE_INVALID_PARAMETER__;
+    NCRYPT_PROTECT_STREAM_INFO_ si{};
+    memcpy(&si, info, sizeof(si));
+    if (!si.pfnStreamOutput) return NTE_INVALID_PARAMETER__;
     if (!ph_stream || !tt_mem_writable(ph_stream, sizeof(*ph_stream))) return NTE_INVALID_PARAMETER__;
     *ph_stream = nullptr;
     nc_prot_desc *d = dng_get<nc_prot_desc>(h_desc, NC_DESC_MAGIC);
@@ -2870,8 +2944,8 @@ static WINAPI LONG tt_NCryptStreamOpenToProtect(void *h_desc, DWORD flags, void 
     auto *s = new nc_stream();
     s->protect = true;
     s->rule = d->rule;
-    s->cb = info->pfnStreamOutput;
-    s->cb_ctx = info->pvCallbackCtxt;
+    s->cb = si.pfnStreamOutput;
+    s->cb_ctx = si.pvCallbackCtxt;
     dng_put(d);
     {
         auto &st = dpapi_ng();
@@ -2886,13 +2960,16 @@ static WINAPI LONG tt_NCryptStreamOpenToUnprotect(NCRYPT_PROTECT_STREAM_INFO_ *i
 {
     (void)hwnd;
     if (flags & ~(NCRYPT_SILENT | NCRYPT_MACHINE_KEY | 0x1u)) return NTE_BAD_FLAGS__;
-    if (!info || !tt_mem_readable(info, sizeof(*info)) || !info->pfnStreamOutput) return NTE_INVALID_PARAMETER__;
+    if (!info || !tt_mem_readable(info, sizeof(*info))) return NTE_INVALID_PARAMETER__;
+    NCRYPT_PROTECT_STREAM_INFO_ si{};
+    memcpy(&si, info, sizeof(si));
+    if (!si.pfnStreamOutput) return NTE_INVALID_PARAMETER__;
     if (!ph_stream || !tt_mem_writable(ph_stream, sizeof(*ph_stream))) return NTE_INVALID_PARAMETER__;
     *ph_stream = nullptr;
     auto *s = new nc_stream();
     s->protect = false;
-    s->cb = info->pfnStreamOutput;
-    s->cb_ctx = info->pvCallbackCtxt;
+    s->cb = si.pfnStreamOutput;
+    s->cb_ctx = si.pvCallbackCtxt;
     {
         auto &st = dpapi_ng();
         tt::ScopedLock lk(st.lock);
@@ -2913,7 +2990,7 @@ static WINAPI LONG tt_NCryptStreamUpdate(void *h_stream, const BYTE *data, SIZE_
     nc_stream *s = dng_get<nc_stream>(h_stream, NC_STREAM_MAGIC);
     if (!s) return NTE_INVALID_HANDLE__;
     LONG rc = 0;
-    std::vector<BYTE> out_buf;
+    std::vector<BYTE> *out_buf = nullptr;
     PFN_NCRYPT_STREAM_OUT_ cb = nullptr;
     void *cb_ctx = nullptr;
     bool invoke = false;
@@ -2928,32 +3005,39 @@ static WINAPI LONG tt_NCryptStreamUpdate(void *h_stream, const BYTE *data, SIZE_
                 else s->accum.insert(s->accum.end(), data, data + cb_data);
             }
             if (rc == 0 && is_final) {
-                s->finalized = true;
-                static const BYTE empty = 0;
-                if (s->protect) {
-                    if (!dng_seal(s->rule, s->accum.empty() ? &empty : s->accum.data(), s->accum.size(), out_buf))
-                        rc = NTE_FAIL__;
+                out_buf = new (std::nothrow) std::vector<BYTE>();
+                if (!out_buf) {
+                    rc = NTE_NO_MEMORY__;
                 } else {
-                    std::string rule;
-                    if (!dng_unseal(s->accum.data(), s->accum.size(), rule, out_buf))
-                        rc = NTE_BAD_DATA___;
-                }
-                if (!s->accum.empty()) OPENSSL_cleanse(s->accum.data(), s->accum.size());
-                s->accum.clear();
-                if (rc == 0) {
-                    cb = s->cb;
-                    cb_ctx = s->cb_ctx;
-                    invoke = true;
+                    s->finalized = true;
+                    static const BYTE empty = 0;
+                    if (s->protect) {
+                        if (!dng_seal(s->rule, s->accum.empty() ? &empty : s->accum.data(), s->accum.size(), *out_buf))
+                            rc = NTE_FAIL__;
+                    } else {
+                        std::string rule;
+                        if (!dng_unseal(s->accum.data(), s->accum.size(), rule, *out_buf))
+                            rc = NTE_BAD_DATA___;
+                    }
+                    if (!s->accum.empty()) OPENSSL_cleanse(s->accum.data(), s->accum.size());
+                    s->accum.clear();
+                    if (rc == 0) {
+                        cb = s->cb;
+                        cb_ctx = s->cb_ctx;
+                        invoke = true;
+                    }
                 }
             }
         }
     }
+    dng_put(s);
     if (invoke && cb) {
         static const BYTE empty = 0;
-        rc = cb(cb_ctx, out_buf.empty() ? &empty : out_buf.data(), (SIZE_T)out_buf.size(), TRUE);
+        tt::UnwindUndo out_undo(out_buf, dng_drop_secret_vec, true);
+        { tt::AppCall app; rc = cb(cb_ctx, out_buf->empty() ? &empty : out_buf->data(), (SIZE_T)out_buf->size(), TRUE); }
+        out_undo.end();
     }
-    if (!out_buf.empty()) OPENSSL_cleanse(out_buf.data(), out_buf.size());
-    dng_put(s);
+    if (out_buf) dng_drop_secret_vec(out_buf);
     return rc;
 }
 

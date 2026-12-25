@@ -11,6 +11,7 @@
 #include "util/guid.h"
 #include "util/reg_list.h"
 #include "util/str_conv.h"
+#include "util/unwind_undo.h"
 #include "fingerprint.h"
 #include <algorithm>
 #include <dirent.h>
@@ -1582,7 +1583,7 @@ static DWORD tree_apply_security(WCHAR *root_name, int obj_type, DWORD info,
     auto call = [&](const std::u16string &cur, DWORD status, BOOL set) {
         if (!progress || !(setting == 2 /* ProgressInvokeEveryObject */ || (setting == 3 /* ProgressInvokeOnError */ && status))) return 0;
         int next = setting;
-        progress((WCHAR *)cur.c_str(), status, &next, args, set);
+        { tt::AppCall app; progress((WCHAR *)cur.c_str(), status, &next, args, set); }
         if (next != 4 /* ProgressCancelOperation */ && next != 5 /* ProgressRetryOperation */) setting = next;
         return next;
     };
@@ -3484,9 +3485,12 @@ static DWORD open_efs_raw_utf8(const char *path, ULONG flags, void **ctx_out)
     char *upath = tt_win_to_unix(path);
     if (!upath) { tt_set_last_error(ERR_PATH_NOT_FOUND_); return ERR_PATH_NOT_FOUND_; }
     bool is_import = (flags & 1u /* CREATE_FOR_IMPORT */) != 0;
-    int fd = is_import
-        ? open(upath, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600)
-        : open(upath, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    int fd;
+    do {
+        fd = is_import
+            ? open(upath, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600)
+            : open(upath, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    } while (fd < 0 && errno == EINTR);
     int saved_errno = errno;
     free(upath);
     if (fd < 0) {
@@ -3496,7 +3500,13 @@ static DWORD open_efs_raw_utf8(const char *path, ULONG flags, void **ctx_out)
         return e;
     }
     struct stat st{};
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (is_import && ftruncate(fd, 0) != 0)) {
+    bool ok_reg = (fstat(fd, &st) == 0 && S_ISREG(st.st_mode));
+    if (ok_reg && is_import) {
+        int tr;
+        do { tr = ftruncate(fd, 0); } while (tr < 0 && errno == EINTR);
+        if (tr != 0) ok_reg = false;
+    }
+    if (!ok_reg) {
         close(fd);
         tt_set_last_error(ERR_ACCESS_DENIED_);
         return ERR_ACCESS_DENIED_;
@@ -3550,17 +3560,25 @@ static WINAPI DWORD tt_ReadEncryptedFileRaw(fe_export_cb cb, void *cb_ctx, void 
     }
     if (wrong_mode) return ERR_INVALID_PARAMETER_;
     if (fd < 0) return ERR_INVALID_HANDLE_;
-    std::vector<BYTE> buf(65536);
+    constexpr size_t kEfsBufSz = 65536;
+    BYTE *buf = (BYTE *)calloc(1, kEfsBufSz);
+    if (!buf) { close(fd); return ERR_NOT_ENOUGH_MEMORY_; }
+    tt::UnwindUndo fd_undo((void *)(intptr_t)fd, [](void *p) { close((int)(intptr_t)p); }, true);
+    tt::UnwindUndo buf_undo(buf, [](void *p) { explicit_bzero(p, kEfsBufSz); free(p); }, true);
     DWORD res = ERR_SUCCESS_;
     for (;;) {
-        ssize_t n = read(fd, buf.data(), buf.size());
+        ssize_t n = read(fd, buf, kEfsBufSz);
         if (n < 0 && errno == EINTR) continue;
         if (n < 0) { res = 30 /* ERROR_READ_FAULT */; break; }
-        DWORD rc = cb(buf.data(), cb_ctx, (ULONG)n);
+        DWORD rc = ERR_SUCCESS_;
+        { tt::AppCall app; rc = cb(buf, cb_ctx, (ULONG)n); }
         if (rc != ERR_SUCCESS_) { res = rc; break; }
         if (n == 0) break;
     }
-    explicit_bzero(buf.data(), buf.size());
+    buf_undo.end();
+    explicit_bzero(buf, kEfsBufSz);
+    free(buf);
+    fd_undo.end();
     close(fd);
     return res;
 }
@@ -3582,24 +3600,32 @@ static WINAPI DWORD tt_WriteEncryptedFileRaw(fe_import_cb cb, void *cb_ctx, void
     }
     if (wrong_mode) return ERR_INVALID_PARAMETER_;
     if (fd < 0) return ERR_INVALID_HANDLE_;
-    std::vector<BYTE> buf(65536);
+    constexpr size_t kEfsBufSz = 65536;
+    BYTE *buf = (BYTE *)calloc(1, kEfsBufSz);
+    if (!buf) { close(fd); return ERR_NOT_ENOUGH_MEMORY_; }
+    tt::UnwindUndo fd_undo((void *)(intptr_t)fd, [](void *p) { close((int)(intptr_t)p); }, true);
+    tt::UnwindUndo buf_undo(buf, [](void *p) { explicit_bzero(p, kEfsBufSz); free(p); }, true);
     DWORD res = ERR_SUCCESS_;
     for (;;) {
-        ULONG len = (ULONG)buf.size();
-        DWORD rc = cb(buf.data(), cb_ctx, &len);
+        ULONG len = (ULONG)kEfsBufSz;
+        DWORD rc = ERR_SUCCESS_;
+        { tt::AppCall app; rc = cb(buf, cb_ctx, &len); }
         if (rc != ERR_SUCCESS_) { res = rc; break; }
         if (len == 0) break;
-        if (len > buf.size()) len = (ULONG)buf.size();
+        if (len > kEfsBufSz) len = (ULONG)kEfsBufSz;
         size_t off = 0;
         while (off < len) {
-            ssize_t w = write(fd, buf.data() + off, len - off);
+            ssize_t w = write(fd, buf + off, len - off);
             if (w < 0 && errno == EINTR) continue;
             if (w <= 0) { res = 29 /* ERROR_WRITE_FAULT */; break; }
             off += (size_t)w;
         }
         if (res != ERR_SUCCESS_) break;
     }
-    explicit_bzero(buf.data(), buf.size());
+    buf_undo.end();
+    explicit_bzero(buf, kEfsBufSz);
+    free(buf);
+    fd_undo.end();
     close(fd);
     return res;
 }
@@ -3634,7 +3660,8 @@ static WINAPI void tt_RegisterWaitChainCOMCallback(void *call_state_cb, void *ac
 
 static WINAPI void *tt_OpenThreadWaitChainSession(DWORD flags, void *callback)
 {
-    if ((flags & ~1u /* WCT_ASYNC_OPEN_FLAG */) || ((flags & 1u) && !callback)) {
+    if ((flags & ~1u /* WCT_ASYNC_OPEN_FLAG */) ||
+        ((flags & 1u) && (!callback || !tt_mem_readable(callback, 1)))) {
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return nullptr;
     }
@@ -3715,8 +3742,12 @@ static WINAPI BOOL tt_GetThreadWaitChain(void *handle, ULONG_PTR ctx, DWORD flag
     *node_count = 1;
     *is_cycle = FALSE;
     if ((sflags & 1u /* WCT_ASYNC_OPEN_FLAG */) && scb) {
+        if (!tt_mem_readable(scb, 1)) {
+            tt_set_last_error(ERR_INVALID_PARAMETER_);
+            return FALSE;
+        }
         typedef void (WINAPI *wct_cb_t)(void *, ULONG_PTR, DWORD, DWORD *, WAITCHAIN_NODE_INFO_ *, BOOL *);
-        ((wct_cb_t)scb)(handle, ctx, ERR_SUCCESS_, node_count, nodes, is_cycle);
+        { tt::AppCall app; ((wct_cb_t)scb)(handle, ctx, ERR_SUCCESS_, node_count, nodes, is_cycle); }
         tt_set_last_error(997 /* ERROR_IO_PENDING */);
         return FALSE;
     }

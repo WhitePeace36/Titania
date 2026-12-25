@@ -1087,16 +1087,18 @@ static WINAPI ULONG tt_WmiGetTraceHeader(ULONGLONG TraceHandle, ULONG BufferOffs
 {
     if (!EventHeader || !tt_mem_writable(EventHeader, sizeof(ETW_EVENT_TRACE_HEADER_)))
         return ERR_INVALID_PARAMETER_;
-    tt::ScopedLock l(cursor_lock);
-    TraceCursorSlot *slot = find_cursor_locked(TraceHandle);
-    if (!slot) return ERR_INVALID_HANDLE_;
-    if (!slot->etl_data || BufferOffset >= slot->etl_size ||
-        slot->etl_size - BufferOffset < sizeof(ETW_EVENT_TRACE_HEADER_))
-        return ERR_NO_MORE_ITEMS_;
     ETW_EVENT_TRACE_HEADER_ hdr{};
-    memcpy(&hdr, slot->etl_data + BufferOffset, sizeof(hdr));
-    if (hdr.Size < sizeof(ETW_EVENT_TRACE_HEADER_) || hdr.Size > slot->etl_size - BufferOffset)
-        return ERR_INVALID_DATA_;
+    {
+        tt::ScopedLock l(cursor_lock);
+        TraceCursorSlot *slot = find_cursor_locked(TraceHandle);
+        if (!slot) return ERR_INVALID_HANDLE_;
+        if (!slot->etl_data || BufferOffset >= slot->etl_size ||
+            slot->etl_size - BufferOffset < sizeof(ETW_EVENT_TRACE_HEADER_))
+            return ERR_NO_MORE_ITEMS_;
+        memcpy(&hdr, slot->etl_data + BufferOffset, sizeof(hdr));
+        if (hdr.Size < sizeof(ETW_EVENT_TRACE_HEADER_) || hdr.Size > slot->etl_size - BufferOffset)
+            return ERR_INVALID_DATA_;
+    }
     memcpy(EventHeader, &hdr, sizeof(hdr));
     return ERR_SUCCESS_;
 }
@@ -1160,23 +1162,26 @@ static WINAPI ULONG tt_WmiGetNextEvent(ULONGLONG TraceHandle, void *EventTrace)
 {
     if (!EventTrace || !tt_mem_writable(EventTrace, sizeof(ETW_EVENT_TRACE_)))
         return ERR_INVALID_PARAMETER_;
-    tt::ScopedLock l(cursor_lock);
-    TraceCursorSlot *slot = find_cursor_locked(TraceHandle);
-    if (!slot) return ERR_INVALID_HANDLE_;
-    if (!slot->etl_data || slot->cursor_pos >= slot->etl_size ||
-        slot->etl_size - slot->cursor_pos < sizeof(ETW_EVENT_TRACE_HEADER_))
-        return ERR_NO_MORE_ITEMS_;
+    ETW_EVENT_TRACE_ ev{};
+    {
+        tt::ScopedLock l(cursor_lock);
+        TraceCursorSlot *slot = find_cursor_locked(TraceHandle);
+        if (!slot) return ERR_INVALID_HANDLE_;
+        if (!slot->etl_data || slot->cursor_pos >= slot->etl_size ||
+            slot->etl_size - slot->cursor_pos < sizeof(ETW_EVENT_TRACE_HEADER_))
+            return ERR_NO_MORE_ITEMS_;
 
-    ULONG ev_size = 0;
-    ULONG st = parse_event_from_buffer(slot->etl_data, (ULONG)slot->etl_size,
-                                       slot->cursor_pos, reinterpret_cast<ETW_EVENT_TRACE_ *>(EventTrace),
-                                       &ev_size);
-    if (st != ERR_SUCCESS_) return st;
-    ULONG step = (ev_size + 7u) & ~7u;
-    if (step == 0 || step > slot->etl_size - slot->cursor_pos)
-        slot->cursor_pos = (ULONG)slot->etl_size;
-    else
-        slot->cursor_pos += step;
+        ULONG ev_size = 0;
+        ULONG st = parse_event_from_buffer(slot->etl_data, (ULONG)slot->etl_size,
+                                           slot->cursor_pos, &ev, &ev_size);
+        if (st != ERR_SUCCESS_) return st;
+        ULONG step = (ev_size + 7u) & ~7u;
+        if (step == 0 || step > slot->etl_size - slot->cursor_pos)
+            slot->cursor_pos = (ULONG)slot->etl_size;
+        else
+            slot->cursor_pos += step;
+    }
+    memcpy(EventTrace, &ev, sizeof(ev));
     return ERR_SUCCESS_;
 }
 

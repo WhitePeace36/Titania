@@ -3436,7 +3436,9 @@ static WINAPI BOOL tt_EnumSystemGeoNames(DWORD geoClass, BOOL (WINAPI *cb)(WCHAR
     };
     for (const char *g : geos) {
         WCHAR w[4] = { (WCHAR)g[0], (WCHAR)g[1], 0, 0 };
-        if (!cb(w, data)) break;
+        BOOL cont = FALSE;
+        { tt::AppCall app; cont = cb(w, data); }
+        if (!cont) break;
     }
     return TRUE;
 }
