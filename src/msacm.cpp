@@ -314,12 +314,14 @@ struct Mp3Dec {
     AVCodecContext *ctx = nullptr;
     AVPacket *pkt = nullptr;
     AVFrame *frm = nullptr;
-    std::vector<uint8_t> held, padded;   /* held: input that is not a whole frame yet */
+    uint8_t *held = nullptr;   /* input that is not a whole frame yet (capped at 16 MiB) */
+    size_t held_len = 0, held_cap = 0;
     std::vector<int16_t> pcm;
     size_t pcm_off = 0;
     bool synced = false;   /* a frame begins at the start of `held` */
     ~Mp3Dec()
     {
+        free(held);
         if (ctx) acm_av.avcodec_free_context(&ctx);
         if (pkt) acm_av.av_packet_free(&pkt);
         if (frm) acm_av.av_frame_free(&frm);
@@ -347,7 +349,7 @@ void mp3_dec_reset(Mp3Dec *m)
     if (m->ctx) acm_av.avcodec_flush_buffers(m->ctx);
     m->pcm.clear();
     m->pcm_off = 0;
-    m->held.clear();
+    m->held_len = 0;
     m->synced = false;
 }
 size_t mp3_frame_bytes(const BYTE *h, size_t avail)
@@ -541,7 +543,7 @@ MMRESULT stream_size(const Stream *st, DWORD in, DWORD *out, bool from_source)
 }
 
 /* the conversion itself: sets the used lengths */
-void convert(Stream *st, ACMSTREAMHEADER_ *h, DWORD flags)
+MMRESULT convert(Stream *st, ACMSTREAMHEADER_ *h, DWORD flags)
 {
     const Format &s = st->src, &d = st->dst;
     DWORD src_len = h->cbSrcLength, dst_len = h->cbDstLength, used = 0, made = 0;
@@ -623,41 +625,57 @@ void convert(Stream *st, ACMSTREAMHEADER_ *h, DWORD flags)
         /* Recorded on Windows 11 (run14 p3_sweep151, q1440.mp3.*): the whole input counts as used, also the part of a frame at its end,
          * which the codec keeps; the first frame, also after a gap, is taken when the next one's header follows it; END flushes nothing. */
         flush_pcm();
+        constexpr size_t MP3_HELD_MAX = 16u << 20;
         for (bool full = dst_len - made < d.align || !m->pcm.empty(); !full && used < src_len; ) {
             const DWORD n = std::min<DWORD>(src_len - used, 65536);
-            m->held.reserve(m->held.size() + n);   /* (first: the next line can fault on the program's memory) */
-            m->held.insert(m->held.end(), h->pbSrc + used, h->pbSrc + used + n);
+            if (m->held_len + n > MP3_HELD_MAX) {
+                size_t keep = MP3_HELD_MAX > n ? MP3_HELD_MAX - n : 0;
+                if (keep && keep < m->held_len) memmove(m->held, m->held + (m->held_len - keep), keep);
+                if (keep < m->held_len) m->held_len = keep;
+                m->synced = false;
+            }
+            if (m->held_len + n > m->held_cap) {   /* (first: the copy below can fault on the program's memory) */
+                size_t cap = std::min<size_t>(MP3_HELD_MAX, std::max<size_t>(m->held_len + n, m->held_cap ? m->held_cap * 2 : 65536));
+                uint8_t *q = (uint8_t *)realloc(m->held, cap);
+                if (!q && cap > m->held_len + n) q = (uint8_t *)realloc(m->held, cap = m->held_len + n);
+                if (!q) { h->cbSrcLengthUsed = used; h->cbDstLengthUsed = made; return MMSYSERR_NOMEM; }
+                m->held = q; m->held_cap = cap;
+            }
+            memcpy(m->held + m->held_len, h->pbSrc + used, n);
+            m->held_len += n;
             used += n;
-            const BYTE *in = m->held.data();
-            const size_t len = m->held.size();
+            const BYTE *in = m->held;
+            const size_t len = m->held_len;
             size_t pos = 0;
+            uint8_t padded[2048 + AV_INPUT_BUFFER_PADDING_SIZE];
             while (pos + 4 <= len && dst_len - made >= d.align && m->pcm.empty()) {
                 if (!m->synced && pos + 10 <= len && !memcmp(in + pos, "ID3", 3)) {
                     size_t id3 = 10 + (((size_t)(in[pos + 6] & 0x7F) << 21) | ((size_t)(in[pos + 7] & 0x7F) << 14) | ((size_t)(in[pos + 8] & 0x7F) << 7) | (size_t)(in[pos + 9] & 0x7F));
                     if (pos + id3 <= len) { pos += id3; continue; }
                 }
                 const size_t flen = mp3_frame_bytes(in + pos, len - pos);
-                if (!flen) { if (!m->synced) pos++; m->synced = false; continue; }
+                if (!flen || flen > 2048) { if (!m->synced) pos++; m->synced = false; continue; }
                 if (pos + flen + (m->synced ? 0 : 4) > len) break;
                 if (!m->synced && !mp3_frame_bytes(in + pos + flen, len - pos - flen)) { pos++; continue; }
                 m->synced = true;
-                m->padded.assign(in + pos, in + pos + flen);
-                m->padded.resize(flen + AV_INPUT_BUFFER_PADDING_SIZE, 0);
-                m->pkt->data = m->padded.data();
+                memcpy(padded, in + pos, flen);
+                memset(padded + flen, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+                m->pkt->data = padded;
                 m->pkt->size = (int)flen;
                 acm_av.avcodec_send_packet(m->ctx, m->pkt);
                 mp3_receive_pcm(m, d.channels);
                 pos += flen;
                 flush_pcm();
             }
-            m->held.erase(m->held.begin(), m->held.begin() + (ptrdiff_t)pos);
+            if (pos >= m->held_len) m->held_len = 0;
+            else if (pos) { memmove(m->held, m->held + pos, m->held_len - pos); m->held_len -= pos; }
             /* the output is full: the program gets the frames that are left back (what Windows does then is not recorded) */
-            const size_t rest = m->held.size();
+            const size_t rest = m->held_len;
             full = dst_len - made < d.align || !m->pcm.empty();
-            if (full && rest >= 4 && mp3_frame_bytes(m->held.data(), rest) <= rest) {
+            if (full && rest >= 4 && mp3_frame_bytes(m->held, rest) <= rest) {
                 const DWORD back = (DWORD)std::min<size_t>(rest, used);
                 used -= back;
-                m->held.resize(rest - back);
+                m->held_len = rest - back;
             }
         }
 #endif
@@ -666,6 +684,7 @@ void convert(Stream *st, ACMSTREAMHEADER_ *h, DWORD flags)
     }
     h->cbSrcLengthUsed = used;
     h->cbDstLengthUsed = made;
+    return MMSYSERR_NOERROR;
 }
 
 /* the format tags the built-in drivers know, in the order Windows lists them */
@@ -1005,12 +1024,14 @@ static WINAPI MMRESULT tt_acmStreamConvert(HANDLE has, ACMSTREAMHEADER_ *h, DWOR
     if (hdr.cbDstLength > probe_dst) hdr.cbDstLength = probe_dst;
 #endif
     h->fdwStatus &= ~STATUS_DONE;
+    MMRESULT cr;
     {
         tt::UnwindLock cl(st->convert_lock);
-        convert(st, &hdr, flags);
+        cr = convert(st, &hdr, flags);
     }
     h->cbSrcLengthUsed = hdr.cbSrcLengthUsed;
     h->cbDstLengthUsed = hdr.cbDstLengthUsed;
+    if (cr) return cr;
     h->fdwStatus |= STATUS_DONE;
     return MMSYSERR_NOERROR;
 }

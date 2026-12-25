@@ -239,27 +239,41 @@ struct AvSource : Source {
     AVFormatContext *fc = nullptr; AVIOContext *io = nullptr; AVCodecContext *cc = nullptr; SwrContext *swr = nullptr;
     AVPacket *pkt = nullptr; AVFrame *fr = nullptr;
     int si = -1, ch = 2, rate = 44100;
-    std::vector<uint8_t> pend;    /* decoded, not yet read: one frame's worth */
-    size_t pend_off = 0;
+    int swr_in_rate = 0, swr_in_fmt = -1, swr_in_ch = 0, swr_in_order = 0;
+    uint64_t swr_in_mask = 0;
+    tt::TryBuf pend;    /* decoded, not yet read: one frame's worth */
+    uint8_t *swr_buf = nullptr;
+    size_t swr_cap = 0, pend_off = 0;
     uint64_t pos = 0, skip_to = 0;   /* the PCM byte at pend[pend_off]; bytes before skip_to are dropped */
     bool eof = false;
     ~AvSource() override
     {
+        free(swr_buf);
         if (swr) av.swr_free(&swr);
         if (cc) av.avcodec_free_context(&cc);
         if (fr) av.av_frame_free(&fr);
         if (pkt) av.av_packet_free(&pkt);
         tt_av_close(&fc, &io);
     }
-    bool make_swr()
+    bool make_swr(const AVChannelLayout *in_lay, AVSampleFormat in_fmt, int in_rate)
     {
         if (swr) av.swr_free(&swr);
+        swr_in_rate = 0; swr_in_fmt = -1; swr_in_ch = 0; swr_in_order = 0; swr_in_mask = 0;
+        if (!in_lay || in_lay->nb_channels <= 0 || in_fmt < 0 || in_rate <= 0) return false;
         AVChannelLayout out = {};
         av.av_channel_layout_default(&out, ch);
-        bool ok = av.swr_alloc_set_opts2(&swr, &out, AV_SAMPLE_FMT_S16, rate, &cc->ch_layout, cc->sample_fmt, rate, 0, nullptr) >= 0 && av.swr_init(swr) >= 0;
+        bool ok = av.swr_alloc_set_opts2(&swr, &out, AV_SAMPLE_FMT_S16, rate, in_lay, in_fmt, in_rate, 0, nullptr) >= 0 &&
+                  av.swr_init(swr) >= 0;
         av.av_channel_layout_uninit(&out);
-        return ok;
+        if (!ok) { if (swr) av.swr_free(&swr); return false; }
+        swr_in_rate = in_rate;
+        swr_in_fmt = (int)in_fmt;
+        swr_in_ch = in_lay->nb_channels;
+        swr_in_order = (int)in_lay->order;
+        swr_in_mask = in_lay->order == AV_CHANNEL_ORDER_NATIVE ? in_lay->u.mask : 0;
+        return true;
     }
+    bool make_swr() { return make_swr(&cc->ch_layout, cc->sample_fmt, cc->sample_rate > 0 ? cc->sample_rate : rate); }
     bool seek(uint64_t byte) override
     {
         AVStream *st = fc->streams[si];
@@ -267,11 +281,10 @@ struct AvSource : Source {
         int64_t ts = (int64_t)(secs * st->time_base.den / (st->time_base.num ? st->time_base.num : 1));
         if (av.av_seek_frame(fc, si, ts, AVSEEK_FLAG_BACKWARD) < 0) av.av_seek_frame(fc, si, 0, AVSEEK_FLAG_BACKWARD);
         av.avcodec_flush_buffers(cc);
-        make_swr();
-        pend.clear(); pend_off = 0; eof = false;
+        pend.drop_front(pend.size()); pend_off = 0; eof = false;
         pos = (uint64_t)-1;   /* known again with the next frame's timestamp */
         skip_to = byte;
-        return true;
+        return make_swr();
     }
     bool decode_more()
     {
@@ -281,17 +294,40 @@ struct AvSource : Source {
                 if (pos == (uint64_t)-1) {
                     int64_t pts = fr->best_effort_timestamp;
                     AVStream *st = fc->streams[si];
-                    double t = pts == AV_NOPTS_VALUE ? 0 : (double)pts * st->time_base.num / st->time_base.den;
+                    double t = (pts == AV_NOPTS_VALUE || !st->time_base.den) ? 0 : (double)pts * st->time_base.num / st->time_base.den;
                     pos = (uint64_t)(t > 0 ? t * rate : 0) * 2 * ch;
                 }
+                int in_rate = fr->sample_rate > 0 ? fr->sample_rate : rate;
+                const AVChannelLayout *in_lay = fr->ch_layout.nb_channels > 0 ? &fr->ch_layout : &cc->ch_layout;
+                int in_ch = in_lay->nb_channels;
+                int in_order = (int)in_lay->order;
+                uint64_t in_mask = in_lay->order == AV_CHANNEL_ORDER_NATIVE ? in_lay->u.mask : 0;
+                if (!swr || swr_in_rate != in_rate || swr_in_fmt != fr->format || swr_in_ch != in_ch ||
+                    swr_in_order != in_order || swr_in_mask != in_mask) {
+                    if (!make_swr(in_lay, (AVSampleFormat)fr->format, in_rate)) {
+                        av.av_frame_unref(fr);
+                        continue;
+                    }
+                }
                 int max = av.swr_get_out_samples(swr, fr->nb_samples);
-                pend.resize(max > 0 ? (size_t)max * 2 * ch : 0);
-                uint8_t *o = pend.data();
-                int got = max > 0 ? av.swr_convert(swr, &o, max, (const uint8_t **)fr->extended_data, fr->nb_samples) : 0;
-                pend.resize((size_t)(got > 0 ? got : 0) * 2 * ch);
+                pend.drop_front(pend.size());
                 pend_off = 0;
+                size_t need = 0;
+                if (max > 0 && !__builtin_mul_overflow((size_t)max, (size_t)(2 * ch), &need) && need <= (64u << 20)) {
+                    if (need > swr_cap) {
+                        uint8_t *q = (uint8_t *)realloc(swr_buf, need);
+                        if (!q) { av.av_frame_unref(fr); return false; }
+                        swr_buf = q; swr_cap = need;
+                    }
+                    uint8_t *o = swr_buf;
+                    int got = av.swr_convert(swr, &o, max, (const uint8_t **)fr->extended_data, fr->nb_samples);
+                    if (got > 0 && !pend.append(swr_buf, (size_t)got * 2 * ch)) {
+                        av.av_frame_unref(fr);
+                        return false;
+                    }
+                }
                 av.av_frame_unref(fr);
-                if (!pend.empty()) return true;
+                if (pend.size()) return true;
                 continue;
             }
             if (eof) return false;
@@ -509,7 +545,7 @@ struct VideoDec {
         pkt = av.av_packet_alloc();
         fr = av.av_frame_alloc();
         if (!pkt || !fr) return false;
-        scratch = (uint8_t *)calloc(1, (size_t)frame_bytes);
+        scratch = (uint8_t *)calloc(1, (size_t)frame_bytes + TT_OVERREAD);
         if (!scratch) return false;
         scratch_sz = (size_t)frame_bytes;
         {
@@ -538,7 +574,7 @@ struct VideoDec {
         }
         if (!sws) return;
         if ((size_t)frame_bytes > scratch_sz) {
-            uint8_t *q = (uint8_t *)realloc(scratch, (size_t)frame_bytes);
+            uint8_t *q = (uint8_t *)realloc(scratch, (size_t)frame_bytes + TT_OVERREAD);
             if (!q) return;
             scratch = q;
             scratch_sz = (size_t)frame_bytes;
@@ -565,6 +601,7 @@ struct VideoDec {
                 if (ok) {
                     out_ms = pts_to_ms(fr->best_effort_timestamp);
                     store_frame(fr);
+                    av.av_frame_unref(fr);
                     av.av_packet_unref(pkt);
                     return true;
                 }
@@ -782,7 +819,8 @@ MCIERROR load_media(Device *d)
     char *upath = tt_win_to_unix(from_w(full.data()).c_str());
     if (!upath) return MCIERR_FILE_NOT_FOUND;
     str upath_keep = upath;
-    AvSource *a = new AvSource;
+    AvSource *a = new (std::nothrow) AvSource;
+    if (!a) { free(upath); return MCIERR_OUT_OF_MEMORY; }
     HRESULT hr = tt_av_open(upath, nullptr, &a->fc, &a->io);
     free(upath);
     if (hr != S_OK) { delete a; return MCIERR_INVALID_FILE; }
@@ -823,7 +861,7 @@ MCIERROR load_media(Device *d)
         av.avcodec_open2(a->cc, codec, nullptr) < 0 || secs <= 0) { delete a; return MCIERR_INVALID_FILE; }
     a->ch = a->cc->ch_layout.nb_channels >= 2 ? 2 : 1;
     a->rate = a->cc->sample_rate;
-    if (a->rate <= 0 || !a->make_swr() || !(a->pkt = av.av_packet_alloc()) || !(a->fr = av.av_frame_alloc())) { delete a; return MCIERR_INVALID_FILE; }
+    if (a->rate < 1000 || a->rate > 384000 || !a->make_swr() || !(a->pkt = av.av_packet_alloc()) || !(a->fr = av.av_frame_alloc())) { delete a; return MCIERR_INVALID_FILE; }
     WAVEFORMATEX_ f = { 1, (WORD)a->ch, (DWORD)a->rate, (DWORD)(a->rate * a->ch * 2), (WORD)(a->ch * 2), 16, 0 };
     d->fmt.assign((BYTE *)&f, (BYTE *)&f + sizeof f);
     d->data_len = (uint64_t)(secs * a->rate) * f.nBlockAlign;

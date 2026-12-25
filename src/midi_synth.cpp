@@ -14,6 +14,7 @@
  */
 #include "titania.h"
 #include "midi_synth.h"
+#include <limits.h>
 #include <math.h>
 #include <dlfcn.h>
 #include <unistd.h>
@@ -412,7 +413,7 @@ public:
     {
         /* MIDI Tuning Standard messages make FluidSynth allocate tunings: not on the render thread */
         if (n > 4 && (d[1] == 0x7E || d[1] == 0x7F) && d[3] == 0x08) return;
-        if (n > 2) f_.sysex(synth_, (const char *)d + 1, (int)n - 2, nullptr, nullptr, nullptr, 0);
+        if (n > 2 && n <= (uint32_t)INT_MAX) f_.sysex(synth_, (const char *)d + 1, (int)(n - 2), nullptr, nullptr, nullptr, 0);
     }
     void reset(int mode) override
     {

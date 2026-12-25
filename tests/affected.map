@@ -13396,3 +13396,10 @@ src/mfsession.cpp                    ^test_h13_w4c_mf_dxva_1440\b
 src/mfsource.cpp                     ^test_h13_w4c_mf_dxva_1440\b
 src/devenum.cpp                      ^test_h13_w4c_mf_dxva_1440\b
 tests/test_h13_w4c_mf_dxva_1440.c    ^test_h13_w4c_mf_dxva_1440\b
+src/winmm_wave.cpp                   ^test_h13_w4d_winmm_1440\b
+src/winmm_mci.cpp                    ^test_h13_w4d_winmm_1440\b
+src/winmm_timer.cpp                  ^test_h13_w4d_winmm_1440\b
+src/msacm.cpp                        ^test_h13_w4d_winmm_1440\b
+src/winmm_joy.cpp                    ^test_h13_w4d_winmm_1440\b
+src/midi_synth.cpp                   ^test_h13_w4d_winmm_1440\b
+tests/test_h13_w4d_winmm_1440.c      ^test_h13_w4d_winmm_1440\b

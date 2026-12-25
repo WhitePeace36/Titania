@@ -105,8 +105,10 @@ UINT caps_w(UINT_PTR id, JOYCAPSW *c, UINT size)
     axis_codes(j, play, ax);
     c->wMid = j.vendor; c->wPid = j.product;
     WCHAR *w = tt_u2w(j.name, -1);
-    for (int i = 0; i < 31 && w[i]; i++) c->szPname[i] = w[i];
-    free(w);
+    if (w) {
+        for (int i = 0; i < 31 && w[i]; i++) c->szPname[i] = w[i];
+        free(w);
+    }
     c->wXmax = c->wYmax = c->wZmax = c->wRmax = c->wUmax = c->wVmax = 0xFFFF;
     int nbtn = play.xbox ? play.nbuttons : lay.nbuttons;
     c->wNumButtons = nbtn < 32 ? nbtn : 32;
@@ -153,7 +155,7 @@ UINT pos_ex(UINT id, JOYINFOEX *info)
             v = (DWORD)tt_pad_combined_z(j, play.lt_code, play.rt_code, abs[play.lt_code], abs[play.rt_code]);
         } else if (ax[a] >= 0) {
             const tt_joy_axis &r = j.abs[ax[a]];
-            long long raw = abs[ax[a]] - r.min, span = r.max - r.min;
+            long long raw = (long long)abs[ax[a]] - (long long)r.min, span = (long long)r.max - (long long)r.min;
             if (fl & JOY_RETURNRAWDATA) v = (DWORD)(raw < 0 ? 0 : raw);
             else if (span > 0) {
                 long long s = raw * 65535 / span;

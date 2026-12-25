@@ -66,12 +66,17 @@ void init_wake()
 }
 
 template <class F> F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
-bool shutting_down() { return ((BOOLEAN (WINAPI *)(void))tt_builtin_lookup("ntdll", "RtlDllShutdownInProgress"))() != 0; }
+bool shutting_down()
+{
+    static void *s = nullptr;
+    return ((BOOLEAN (WINAPI *)(void))tt_cached_builtin(&s, "ntdll", "RtlDllShutdownInProgress"))() != 0;
+}
 void period_ref(UINT p, bool begin)
 {
     if (!p) return;
     typedef UINT (WINAPI *period_t)(UINT);
-    ((period_t)tt_builtin_lookup("winmm", begin ? "timeBeginPeriod" : "timeEndPeriod"))(p);
+    static void *s_begin = nullptr, *s_end = nullptr;
+    ((period_t)tt_cached_builtin(begin ? &s_begin : &s_end, "winmm", begin ? "timeBeginPeriod" : "timeEndPeriod"))(p);
 }
 
 /* Cache callback executability per slot keyed on the process VM generation page so steady-state
