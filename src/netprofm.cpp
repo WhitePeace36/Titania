@@ -13,7 +13,10 @@
  */
 #include "titania.h"
 #include "util/com_box.h"
+#include "util/com_slots.h"
 #include "util/filetime.h"
+#include "util/guest_copy.h"
+#include "util/unwind_undo.h"
 #include "com.h"
 #include "oleauto.h"
 #include "netlist.h"
@@ -344,9 +347,17 @@ void unadvise_ended(DWORD cookie)   /* a sink whose apartment ended without Unad
     }
     if (gone) gone->unpin();
 }
+void deliver_undo(void *arg)
+{
+    delivery *d = static_cast<delivery *>(arg);
+    SinkBox *box = d->box;
+    delete d;
+    box->unpin();
+}
 void deliver(void *arg)
 {
     delivery *d = (delivery *)arg;
+    tt::UnwindUndo d_undo(d, deliver_undo, false);
     /* queued events of an STA run inside its CoUninitialize too (orpc apartment_ended): Windows drops those
      * calls (RPC_E_DISCONNECTED), and the sink goes (its thread id may come back as another STA's) */
     bool live = d->apt <= 0 || tt_com_apartment() == d->apt;
@@ -354,16 +365,44 @@ void deliver(void *arg)
     for (const event &e : d->ev) {
         if (!live) break;
         if (!registered(d->cookie)) break;
+        IUnknown *sink_p = d->box->p;
         switch (e.what) {
-        case 0: ((INetworkListManagerEvents *)d->box->p)->ConnectivityChanged(e.c); break;
-        case 1: ((INetworkEvents *)d->box->p)->NetworkAdded(e.id); break;
-        case 2: ((INetworkEvents *)d->box->p)->NetworkDeleted(e.id); break;
-        case 3: ((INetworkEvents *)d->box->p)->NetworkConnectivityChanged(e.id, e.c); break;
-        case 4: ((INetworkConnectionEvents *)d->box->p)->NetworkConnectionConnectivityChanged(e.id, e.c); break;
+        case 0:
+            if (tt_probe_com_slots(sink_p, { 3 })) {
+                tt::AppCall app;
+                ((INetworkListManagerEvents *)sink_p)->ConnectivityChanged(e.c);
+            }
+            break;
+        case 1:
+            if (tt_probe_com_slots(sink_p, { 3 })) {
+                tt::AppCall app;
+                ((INetworkEvents *)sink_p)->NetworkAdded(e.id);
+            }
+            break;
+        case 2:
+            if (tt_probe_com_slots(sink_p, { 4 })) {
+                tt::AppCall app;
+                ((INetworkEvents *)sink_p)->NetworkDeleted(e.id);
+            }
+            break;
+        case 3:
+            if (tt_probe_com_slots(sink_p, { 5 })) {
+                tt::AppCall app;
+                ((INetworkEvents *)sink_p)->NetworkConnectivityChanged(e.id, e.c);
+            }
+            break;
+        case 4:
+            if (tt_probe_com_slots(sink_p, { 3 })) {
+                tt::AppCall app;
+                ((INetworkConnectionEvents *)sink_p)->NetworkConnectionConnectivityChanged(e.id, e.c);
+            }
+            break;
         }
     }
-    d->box->unpin();
+    d_undo.end();
+    SinkBox *box = d->box;
     delete d;
+    box->unpin();
 }
 /* IP Helper's monitor thread: tell the sinks what changed since they last heard */
 void on_change(void *)
@@ -460,23 +499,41 @@ public:
     }
     HRESULT WINAPI Advise(tt::IUnknown *s, DWORD *cookie) override
     {
-        if (cookie) *cookie = 0;
+        if (cookie) {
+            DWORD zero = 0;
+            if (!tt_poke_copy(cookie, &zero, sizeof zero)) return E_POINTER;
+        }
         if (!s || !cookie) return E_POINTER;
+        if (!tt_probe_com_slots(s, {})) return CONNECT_E_CANNOTCONNECT;
         tt::IUnknown *p = nullptr;
-        if (s->QueryInterface(*event_iids[kind_], (void **)&p) < 0 || !p) return CONNECT_E_CANNOTCONNECT;
+        HRESULT qhr;
+        {
+            tt::AppCall app;
+            qhr = s->QueryInterface(*event_iids[kind_], (void **)&p);
+        }
+        if (qhr < 0 || !p) return CONNECT_E_CANNOTCONNECT;
+        if (!tt_probe_com_slots(p, {})) {
+            tt::com_release_safe(p);
+            return CONNECT_E_CANNOTCONNECT;
+        }
         int32_t apt = (int32_t)tt_com_apartment();
         if (apt > 0) orpc::prepare_apartment();   /* its thread receives the events through its message loop */
         SinkBox *box = new (std::nothrow) SinkBox(p);
-        if (!box) { p->Release(); return E_OUTOFMEMORY; }
+        if (!box) { tt::com_release_safe(p); return E_OUTOFMEMORY; }
+        DWORD assigned = 0;
         bool start;
         {
             tt::ScopedLock l(ev_lock);
             start = !listening; listening = true;
             if (start) last = tt_netlist_connected();   /* the state the sink knows: changes from here on */
-            *cookie = next_cookie++;
-            sinks.push_back({ kind_, box, *cookie, apt });
+            assigned = next_cookie++;
+            sinks.push_back({ kind_, box, assigned, apt });
         }
         if (start) tt_iphlp_listen(on_change, nullptr);
+        if (!tt_poke_copy(cookie, &assigned, sizeof assigned)) {
+            unadvise_ended(assigned);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI Unadvise(DWORD cookie) override

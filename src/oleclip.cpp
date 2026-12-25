@@ -19,7 +19,9 @@
 #include "istream.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_slots.h"
 #include "util/k32_alloc.h"
+#include "util/unwind_undo.h"
 #include <new>
 #include <vector>
 #include <string.h>
@@ -100,14 +102,21 @@ struct ClipBox {
         }
     }
 };
+void clip_undo_close(void *)
+{
+    U32(CloseClipboard, BOOL (WINAPI *)(void));
+    CloseClipboard_();
+}
+void clip_undo_release_enum(void *p) { tt::com_release_safe(static_cast<IEnumFORMATETC_ *>(p)); }
 class ClipRef {
     ClipBox *b_ = nullptr;
+    tt::UnwindUndo undo_;
+    static void undo_unpin(void *p) { if (p) static_cast<ClipBox *>(p)->unpin(); }
 public:
-    ClipRef() = default;
-    explicit ClipRef(ClipBox *b) : b_(b) {}
+    __attribute__((always_inline)) explicit ClipRef(ClipBox *b) : b_(b), undo_(b, undo_unpin, false) {}
     ClipRef(const ClipRef &) = delete;
     ClipRef &operator=(const ClipRef &) = delete;
-    ~ClipRef() { if (b_) b_->unpin(); }
+    __attribute__((always_inline)) ~ClipRef() { undo_.end(); if (b_) b_->unpin(); }
 };
 /* Raw ClipBox* so process exit never runs COM Release() from a global destructor. */
 ClipBox *clip_src;                 /* the object OleSetClipboard put on the clipboard (boxed reference) */
@@ -194,21 +203,33 @@ HANDLE medium_to_clip(UINT cf, STGMEDIUM_ &m)
          * class: bug, 4 KiB reads until one returned nothing); without a size, until a Read returns nothing. As Wine,
          * the program's position is put back; a stream that cannot seek is read from where it is to its size */
         IStream_ *s = (IStream_ *)m.h;
+        if (!tt_probe_com_slots(s, { 3 })) break;
         std::vector<uint8_t> buf; uint8_t tmp[4096]; ULONG got = 0;
         STATSTG_ st = {};
-        uint64_t left = s->Stat(&st, 1 /* STATFLAG_NONAME */) >= 0 ? st.cbSize : ~0ull;
+        uint64_t left = ~0ull;
+        if (tt_probe_com_slots(s, { 12 })) {
+            tt::AppCall app;
+            if (s->Stat(&st, 1 /* STATFLAG_NONAME */) >= 0) left = st.cbSize;
+        }
         uint64_t old = 0;
-        bool have_old = s->Seek(0, 1 /* STREAM_SEEK_CUR */, &old) >= 0;
-        if (s->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr) < 0 && left != ~0ull) left = have_old && old < left ? left - old : 0;
+        bool can_seek = tt_probe_com_slots(s, { 5 });
+        bool have_old = false;
+        if (can_seek) {
+            tt::AppCall app;
+            have_old = s->Seek(0, 1 /* STREAM_SEEK_CUR */, &old) >= 0;
+            if (s->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr) < 0 && left != ~0ull) left = have_old && old < left ? left - old : 0;
+        }
         while (left) {
             ULONG want = left < sizeof tmp ? (ULONG)left : (ULONG)sizeof tmp;
             got = 0;
-            if (s->Read(tmp, want, &got) < 0 || !got) break;
+            HRESULT rhr;
+            { tt::AppCall app; rhr = s->Read(tmp, want, &got); }
+            if (rhr < 0 || !got) break;
             if (got > want) got = want;
             buf.insert(buf.end(), tmp, tmp + got);
             if (left != ~0ull) left -= got;
         }
-        if (have_old) s->Seek((int64_t)old, 0 /* STREAM_SEEK_SET */, nullptr);
+        if (have_old) { tt::AppCall app; s->Seek((int64_t)old, 0 /* STREAM_SEEK_SET */, nullptr); }
         h = tt_GlobalAlloc(0x0042, buf.size() ? buf.size() : 1);
         if (h) {
             void *d = tt_GlobalLock(h);
@@ -221,13 +242,13 @@ HANDLE medium_to_clip(UINT cf, STGMEDIUM_ &m)
         break;
     }
     case TYMED_ISTORAGE_: {
-        if (!m.h) break;
+        if (!m.h || !tt_probe_com_slots(m.h, { 7 })) break;
         void *lb = nullptr;
         IStorage_ *dst = nullptr;
         if (api<HRESULT (WINAPI *)(HANDLE, BOOL, void **)>("ole32", "CreateILockBytesOnHGlobal")(nullptr, FALSE, &lb) >= 0 && lb) {
             HRESULT chr = E_FAIL;
             if (api<HRESULT (WINAPI *)(void *, DWORD, DWORD, IStorage_ **)>("ole32", "StgCreateDocfileOnILockBytes")(lb, 0x1012 /* STGM_CREATE|STGM_READWRITE|STGM_SHARE_EXCLUSIVE */, 0, &dst) >= 0 && dst) {
-                chr = ((IStorage_ *)m.h)->CopyTo(0, nullptr, nullptr, dst);
+                { tt::AppCall app; chr = ((IStorage_ *)m.h)->CopyTo(0, nullptr, nullptr, dst); }
                 if (chr >= 0) dst->Commit(0);
                 dst->Release();
             }
@@ -270,7 +291,7 @@ bool render_one(IDataObject_ *src, const FORMATETC_ &f0)
                 mh.h = (HANDLE)stg;
                 FORMATETC_ fh = f;
                 fh.tymed = TYMED_ISTORAGE_;
-                ghr = src->GetDataHere(&fh, &mh);
+                if (tt_probe_com_slots(src, { 4 })) { tt::AppCall app; ghr = src->GetDataHere(&fh, &mh); }
                 if (ghr >= 0) stg->Commit(0);
                 stg->Release();
             }
@@ -294,7 +315,8 @@ bool render_one(IDataObject_ *src, const FORMATETC_ &f0)
             mh.h = (HANDLE)stm;
             FORMATETC_ fh = f;
             fh.tymed = TYMED_ISTREAM_;
-            HRESULT ghr = src->GetDataHere(&fh, &mh);
+            HRESULT ghr = E_FAIL;
+            if (tt_probe_com_slots(src, { 4 })) { tt::AppCall app; ghr = src->GetDataHere(&fh, &mh); }
             HANDLE hg = nullptr;
             api<HRESULT (WINAPI *)(void *, HANDLE *)>("ole32", "GetHGlobalFromStream")(stm, &hg);
             ((IStream_ *)stm)->Release();
@@ -307,8 +329,10 @@ bool render_one(IDataObject_ *src, const FORMATETC_ &f0)
         }
     }
     STGMEDIUM_ m = {};
-    HRESULT hr = src->GetData(&f, &m);
-    if (hr < 0 && (f.tymed & TYMED_HGLOBAL_)) { f.tymed = TYMED_HGLOBAL_; hr = src->GetData(&f, &m); }
+    if (!tt_probe_com_slots(src, { 3 })) return false;
+    HRESULT hr;
+    { tt::AppCall app; hr = src->GetData(&f, &m); }
+    if (hr < 0 && (f.tymed & TYMED_HGLOBAL_)) { f.tymed = TYMED_HGLOBAL_; tt::AppCall app; hr = src->GetData(&f, &m); }
     if (hr < 0) return false;
     DWORD tymed = m.tymed;
     HANDLE h = medium_to_clip(f.cfFormat, m);
@@ -341,7 +365,12 @@ LRESULT WINAPI clip_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         ClipRef ref(box);
         U32(OpenClipboard, BOOL (WINAPI *)(HWND));
         U32(CloseClipboard, BOOL (WINAPI *)(void));
-        if (OpenClipboard_(h)) { for (const auto &f : fmts) render_one(box->p, f); CloseClipboard_(); }
+        if (OpenClipboard_(h)) {
+            tt::UnwindUndo close_undo(nullptr, clip_undo_close, false);
+            for (const auto &f : fmts) render_one(box->p, f);
+            close_undo.end();
+            CloseClipboard_();
+        }
         return 0;
     }
     case 0x0307: {                                   /* WM_DESTROYCLIPBOARD: someone else owns it now */
@@ -495,7 +524,11 @@ public:
         if (!f) return E_INVALIDARG;
         if (ClipBox *b = get_live_src()) {
             ClipRef ref(b);
-            HRESULT lhr = b->p->GetData(f, m);
+            HRESULT lhr = E_FAIL;
+            if (tt_probe_com_slots(b->p, { 3 })) {
+                tt::AppCall app;
+                lhr = b->p->GetData(f, m);
+            }
             if (lhr >= 0) return lhr;
             *m = {};
             U32(IsClipboardFormatAvailable, BOOL (WINAPI *)(UINT));
@@ -545,7 +578,11 @@ public:
             ClipRef ref(b);
             FORMATETC_ lf = *f;
             if (!lf.tymed) lf.tymed = m->tymed;
-            HRESULT hr = b->p->GetDataHere(&lf, m);
+            HRESULT hr = E_FAIL;
+            if (tt_probe_com_slots(b->p, { 4 })) {
+                tt::AppCall app;
+                hr = b->p->GetDataHere(&lf, m);
+            }
             if (hr >= 0) return hr;
             /* If source doesn't support GetDataHere directly for this tymed, fall through to clipboard/GetData conversion. */
         }
@@ -586,7 +623,9 @@ public:
                 else { memcpy(d, s, n); tt_GlobalUnlock(m->h); }
             }
         } else {
-            ULONG w = 0; hr = ((IStream_ *)m->h)->Write(s, (ULONG)n, &w);
+            ULONG w = 0;
+            if (!tt_probe_com_slots(m->h, { 4 })) hr = E_INVALIDARG;
+            else { tt::AppCall app; hr = ((IStream_ *)m->h)->Write(s, (ULONG)n, &w); }
         }
         tt_GlobalUnlock(tmp.h);
         api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&tmp);
@@ -638,7 +677,9 @@ public:
         if (box && w && GetClipboardOwner_() == w) {
             ClipRef ref(box);
             if (rel || orig_tymed == TYMED_HGLOBAL_ || orig_tymed == TYMED_MFPICT_) {
-                if (box->p->SetData(f, m, rel) < 0 && rel)
+                HRESULT shr = E_FAIL;
+                if (tt_probe_com_slots(box->p, { 7 })) { tt::AppCall app; shr = box->p->SetData(f, m, rel); }
+                if (shr < 0 && rel)
                     api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(m);
             }
             if (OpenClipboard_(w)) {
@@ -696,6 +737,7 @@ static WINAPI HRESULT tt_OleSetClipboard(IDataObject_ *data)
 {
     extern bool tt_ole_initialized(void);
     if (!tt_ole_initialized()) return (HRESULT)0x800401F0; /* CO_E_NOTINITIALIZED */
+    if (data && !tt_probe_com_slots(data, { 8 })) return E_INVALIDARG;
     U32(OpenClipboard, BOOL (WINAPI *)(HWND));
     U32(EmptyClipboard, BOOL (WINAPI *)(void));
     U32(CloseClipboard, BOOL (WINAPI *)(void));
@@ -703,17 +745,28 @@ static WINAPI HRESULT tt_OleSetClipboard(IDataObject_ *data)
     /* Also for NULL: Windows empties the clipboard whoever owns it, leaving OLE's clipboard window the owner. */
     HWND w = owner_window();
     if (!w || !OpenClipboard_(w)) return CLIPBRD_E_CANT_OPEN;
-    if (!EmptyClipboard_()) { CloseClipboard_(); return CLIPBRD_E_CANT_EMPTY; }   /* our old object goes in WM_DESTROYCLIPBOARD */
+    tt::UnwindUndo close_undo(nullptr, clip_undo_close, false);
+    if (!EmptyClipboard_()) { close_undo.end(); CloseClipboard_(); return CLIPBRD_E_CANT_EMPTY; }   /* our old object goes in WM_DESTROYCLIPBOARD */
     if (!data) {
         ClipBox *old;
         pthread_mutex_lock(&clip_lock); release_src_locked(&old); pthread_mutex_unlock(&clip_lock);
+        close_undo.end();
+        BOOL closed = CloseClipboard_();
         if (old) old->unpin();
-        return CloseClipboard_() ? S_OK : CLIPBRD_E_CANT_CLOSE;
+        return closed ? S_OK : CLIPBRD_E_CANT_CLOSE;
     }
     std::vector<FORMATETC_> fmts;
     IEnumFORMATETC_ *e = nullptr;
-    HRESULT hr = data->EnumFormatEtc(1 /* DATADIR_GET */, &e);
-    if (hr < 0 || !e) { CloseClipboard_(); return hr < 0 ? hr : E_FAIL; }
+    HRESULT hr;
+    { tt::AppCall app; hr = data->EnumFormatEtc(1 /* DATADIR_GET */, &e); }
+    if (hr < 0 || !e) { close_undo.end(); CloseClipboard_(); return hr < 0 ? hr : E_FAIL; }
+    if (!tt_probe_com_slots(e, { 3 })) {
+        tt::com_release_safe(e);
+        close_undo.end();
+        CloseClipboard_();
+        return E_FAIL;
+    }
+    tt::UnwindUndo enum_undo(e, clip_undo_release_enum, false);
     /* Windows' order: "DataObject" (the owner window handle), the offered formats, then "Ole Private Data" */
     HANDLE dobj_h = tt_GlobalAlloc(0x0042, sizeof(HWND));
     if (dobj_h) {
@@ -723,7 +776,11 @@ static WINAPI HRESULT tt_OleSetClipboard(IDataObject_ *data)
     }
     FORMATETC_ f;
     std::vector<UINT> placed_cfs;
-    for (ULONG got = 0; fmts.size() < 4096 && (got = 0, e->Next(1, &f, &got) == S_OK && got == 1); ) {
+    for (ULONG got = 0; fmts.size() < 4096; ) {
+        got = 0;
+        HRESULT nhr;
+        { tt::AppCall app; nhr = e->Next(1, &f, &got); }
+        if (nhr != S_OK || got != 1) break;
         if (f.ptd) { tt_CoTaskMemFree(f.ptd); f.ptd = nullptr; }
         fmts.push_back(f);
         if (!(f.tymed & (TYMED_HGLOBAL_ | TYMED_ISTREAM_ | TYMED_ISTORAGE_ | TYMED_GDI_ | TYMED_MFPICT_ | TYMED_ENHMF_))) continue;
@@ -734,7 +791,8 @@ static WINAPI HRESULT tt_OleSetClipboard(IDataObject_ *data)
             SetClipboardData_(f.cfFormat, nullptr);          /* delayed: WM_RENDERFORMAT */
         }
     }
-    e->Release();
+    enum_undo.end();
+    tt::com_release_safe(e);
     /* "Ole Private Data": the FORMATETCs, so OLE knows how the formats were offered */
     HANDLE priv = tt_GlobalAlloc(0x0042, 8 + fmts.size() * 16);
     if (priv) {
@@ -748,15 +806,17 @@ static WINAPI HRESULT tt_OleSetClipboard(IDataObject_ *data)
             tt_GlobalFree(priv);
         }
     }
-    data->AddRef();
+    if (!tt::com_addref_safe(data)) { close_undo.end(); CloseClipboard_(); return E_FAIL; }
     ClipBox *box = new (std::nothrow) ClipBox(data);
-    if (!box) { data->Release(); CloseClipboard_(); return E_OUTOFMEMORY; }
+    if (!box) { tt::com_release_safe(data); close_undo.end(); CloseClipboard_(); return E_OUTOFMEMORY; }
     pthread_mutex_lock(&clip_lock);
     ClipBox *old = clip_src;
     clip_src = box; clip_fmts = fmts; clip_wnd = w;
     pthread_mutex_unlock(&clip_lock);
+    close_undo.end();
+    BOOL closed = CloseClipboard_();
     if (old) old->unpin();
-    return CloseClipboard_() ? S_OK : CLIPBRD_E_CANT_CLOSE;
+    return closed ? S_OK : CLIPBRD_E_CANT_CLOSE;
 }
 static WINAPI HRESULT tt_OleFlushClipboard(void)
 {
@@ -775,14 +835,17 @@ static WINAPI HRESULT tt_OleFlushClipboard(void)
     U32(OpenClipboard, BOOL (WINAPI *)(HWND));
     U32(CloseClipboard, BOOL (WINAPI *)(void));
     if (!OpenClipboard_(w)) return CLIPBRD_E_CANT_OPEN;
+    tt::UnwindUndo close_undo(nullptr, clip_undo_close, false);
     for (const auto &f : fmts) render_one(box->p, f);
     ClipBox *old;
     pthread_mutex_lock(&clip_lock);
     if (clip_src == box) release_src_locked(&old); else old = nullptr;
     cached_clip_data = nullptr; /* flush creates a new clipboard snapshot for subsequent OleGetClipboard */
     pthread_mutex_unlock(&clip_lock);
+    close_undo.end();
+    BOOL closed = CloseClipboard_();
     if (old) old->unpin();
-    return CloseClipboard_() ? S_OK : CLIPBRD_E_CANT_CLOSE;
+    return closed ? S_OK : CLIPBRD_E_CANT_CLOSE;
 }
 static WINAPI HRESULT tt_OleIsCurrentClipboard(IDataObject_ *data)
 {

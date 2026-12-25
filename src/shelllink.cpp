@@ -14,9 +14,13 @@
 #include "lnk.h"
 #include "nls.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
+#include "util/com_slots.h"
+#include "util/guest_copy.h"
 #include "util/k32_alloc.h"
 #include "util/locked_copy.h"
 #include "util/file_save.h"
+#include "util/unwind_undo.h"
 
 extern void tt_shortcuts_changed(const WCHAR *path);   /* shortcuts.cpp */
 extern void *tt_pidl_from_path(const WCHAR *path);      /* shell32_pidl.cpp: an item ID list for any path */
@@ -666,11 +670,25 @@ HRESULT WINAPI LinkA::SetPath(const char *s) { if (!s) return E_INVALIDARG; tt_w
 HRESULT WINAPI ResolveLink::ResolveShellLink(tt::IUnknown *punk, HWND hwnd, DWORD fFlags)
 {
     if (!punk) return o->Resolve(hwnd, fFlags);
+    if (!tt_probe_com_slots(punk, {})) return E_INVALIDARG;
     IShellLinkW_ *sl = nullptr;
-    HRESULT hr = punk->QueryInterface(IID_IShellLinkW_, (void **)&sl);
+    HRESULT hr;
+    {
+        tt::AppCall app;
+        hr = punk->QueryInterface(IID_IShellLinkW_, (void **)&sl);
+    }
     if (hr < 0 || !sl) return hr < 0 ? hr : E_NOINTERFACE;
-    hr = sl->Resolve(hwnd, fFlags);
-    sl->Release();
+    if (!tt_probe_com_slots(sl, { 19 })) {
+        tt::com_release_safe(sl);
+        return E_NOINTERFACE;
+    }
+    tt::UnwindUndo sl_undo(sl, [](void *p) { tt::com_release_safe(static_cast<IShellLinkW_ *>(p)); }, false);
+    {
+        tt::AppCall app;
+        hr = sl->Resolve(hwnd, fFlags);
+    }
+    sl_undo.end();
+    tt::com_release_safe(sl);
     return hr;
 }
 
@@ -680,10 +698,16 @@ HRESULT WINAPI PersistFile::IsDirty() { return o->dirty ? S_OK : S_FALSE; }
 HRESULT WINAPI PersistFile::Load(const WCHAR *name, DWORD mode)
 {
     if (!name) return E_INVALIDARG;
+    size_t nlen = 0;
+    if (!tt_safe_wcsnlen(name, 32768, &nlen)) return HR_WIN32(998 /* ERROR_NOACCESS */);
+    tt_wstr given(nlen, 0);
+    if (nlen && !tt_peek_copy(&given[0], name, nlen * sizeof(WCHAR))) return HR_WIN32(998 /* ERROR_NOACCESS */);
+    size_t nul = given.find(WCHAR(0));
+    if (nul != tt_wstr::npos) given.resize(nul);
     auto create = k32<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("CreateFileW");
     auto read = k32<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("ReadFile");
     auto close = k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle");
-    HANDLE h = create(name, 0x80000000 /* GENERIC_READ */, 3 /* FILE_SHARE_READ | WRITE */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
+    HANDLE h = create(given.c_str(), 0x80000000 /* GENERIC_READ */, 3 /* FILE_SHARE_READ | WRITE */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
     if (h == (HANDLE)(LONG_PTR)-1) return HR_WIN32(last_error());
     std::vector<uint8_t> buf;
     uint8_t chunk[16384];
@@ -694,9 +718,10 @@ HRESULT WINAPI PersistFile::Load(const WCHAR *name, DWORD mode)
     }
     close(h);
     if (!o->parse(buf.data(), buf.size())) return E_FAIL;
+    tt_wstr full = full_path(given);
     tt::ScopedLock g(o->lock);
-    o->cur_file = name;   /* as given: GetCurFile answers just this */
-    o->cur_full = full_path(name);
+    o->cur_file = std::move(given);   /* as given: GetCurFile answers just this */
+    o->cur_full = std::move(full);
     (void)mode;
     return S_OK;
 }

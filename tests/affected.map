@@ -13276,3 +13276,10 @@ src/mshtml_dom.cpp                   ^test_opus_p4_unify_1440\b
 src/user32_ui_ext.cpp                ^test_opus_p4_unify_1440\b
 src/user32_hooks.cpp                 ^test_opus_p4_unify_1440\b
 tests/test_opus_p4_unify_1440.c      ^test_opus_p4_unify_1440\b
+# test_h12_w5b_tail_p1_1440: Hunt-12 Wave 5B Part 1 (H12T-1, H12T-2, H12T-6, H12T-7, H12T-9)
+src/oleclip.cpp                      ^test_h12_w5b_tail_p1_1440\b
+src/qedit.cpp                        ^test_h12_w5b_tail_p1_1440\b
+src/ktm.cpp                          ^test_h12_w5b_tail_p1_1440\b
+src/netprofm.cpp                     ^test_h12_w5b_tail_p1_1440\b
+src/shelllink.cpp                    ^test_h12_w5b_tail_p1_1440\b
+tests/test_h12_w5b_tail_p1_1440.c    ^test_h12_w5b_tail_p1_1440\b

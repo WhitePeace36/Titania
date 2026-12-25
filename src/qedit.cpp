@@ -8,9 +8,14 @@
  * allocator's buffers when the output is connected (Null Renderer, a video renderer).
  */
 #include "dshow.h"
+#include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_slots.h"
+#include "util/guest_copy.h"
 #include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
 #include <new>
+#include <stdlib.h>
 
 struct ISampleGrabberCB_ : tt::IUnknown {
     virtual HRESULT WINAPI SampleCB(double time, IMediaSample_ *s) = 0;
@@ -119,6 +124,8 @@ public:
     HRESULT WINAPI SetCallback(ISampleGrabberCB_ *cb, LONG which) override;
 };
 
+constexpr size_t MAX_GRAB_BYTES = 256u * 1024u * 1024u;
+
 class Grabber final : public BaseFilter {
 public:
     GrabIn *in_;
@@ -126,7 +133,8 @@ public:
     GrabberImpl sg_{ this };
     AM_MEDIA_TYPE want_ = {};
     bool one_shot_ = false, buffer_ = false, done_ = false, have_ = false;
-    std::vector<BYTE> buf_;
+    BYTE *buf_ = nullptr;
+    size_t buf_len_ = 0;
     pthread_mutex_t cb_lock_ = PTHREAD_MUTEX_INITIALIZER;
     GrabCbBox *cb_ = nullptr;
     Grabber() : BaseFilter(CLSID_SampleGrabber), in_(new (std::nothrow) GrabIn(this)), out_(in_ ? new (std::nothrow) GrabOut(this, in_) : nullptr)
@@ -137,6 +145,7 @@ public:
     ~Grabber()
     {
         mt_free(&want_);
+        free(buf_);
         if (cb_) cb_->unpin();
     }
     HRESULT query_extra(const GUID &iid, void **out) override
@@ -160,21 +169,42 @@ public:
     }
     HRESULT receive(InputPin *, IMediaSample_ *s) override
     {
+        if (!tt_probe_com_slots(s, { 3, 5, 11 })) return E_POINTER;
+        bool do_buf = false;
         {
             tt::ScopedLock l(lock_);
             if (state_ == State_Stopped && out_->connected()) return VFW_E_WRONG_STATE;
             if (done_) return S_FALSE;
+            do_buf = buffer_;
         }
         BYTE *p = nullptr;
-        s->GetPointer(&p);
-        LONG n = s->GetActualDataLength();
-        if (buffer_ && p && n >= 0) {
-            tt::UnwindLock l(lock_);
-            buf_.assign(p, p + n);
-            have_ = true;
-        }
+        LONG n = 0;
         REFERENCE_TIME st = 0, en = 0;
-        s->GetTime(&st, &en);
+        {
+            tt::AppCall app;
+            s->GetPointer(&p);
+            n = s->GetActualDataLength();
+            s->GetTime(&st, &en);
+        }
+        if (do_buf && p && n >= 0) {
+            size_t sz = (size_t)n;
+            if (sz > MAX_GRAB_BYTES) return E_OUTOFMEMORY;
+            BYTE *staged = nullptr;
+            if (sz) {
+                staged = (BYTE *)malloc(sz);
+                if (!staged) return E_OUTOFMEMORY;
+                if (!tt_peek_copy(staged, p, sz)) { free(staged); return E_POINTER; }
+            }
+            BYTE *old = nullptr;
+            {
+                tt::ScopedLock l(lock_);
+                old = buf_;
+                buf_ = staged;
+                buf_len_ = sz;
+                have_ = true;
+            }
+            free(old);
+        }
         GrabCbBox *cbb = nullptr;
         {
             tt::ScopedLock l(cb_lock_);
@@ -182,8 +212,14 @@ public:
             if (cbb) cbb->pin();
         }
         if (cbb) {
-            if (cbb->which == 0) cbb->cb->SampleCB(st / 1e7, s);
-            else cbb->cb->BufferCB(st / 1e7, p, n);
+            tt::UnwindUndo cb_undo(cbb, [](void *x) { static_cast<GrabCbBox *>(x)->unpin(); }, false);
+            size_t slot = cbb->which == 0 ? 3u : 4u;
+            if (tt_probe_com_slots(cbb->cb, { slot })) {
+                tt::AppCall app;
+                if (cbb->which == 0) cbb->cb->SampleCB(st / 1e7, s);
+                else cbb->cb->BufferCB(st / 1e7, p, n);
+            }
+            cb_undo.end();
             cbb->unpin();
         }
         HRESULT hr = S_OK;
@@ -191,11 +227,13 @@ public:
             /* CTransInPlaceFilter: pass the upstream sample directly downstream without re-allocating. */
             hr = out_->deliver(s);
         }
-        if (one_shot_) {
-            {
-                tt::ScopedLock l(lock_);
-                done_ = true;
-            }
+        bool do_one_shot = false;
+        {
+            tt::ScopedLock l(lock_);
+            do_one_shot = one_shot_;
+            if (do_one_shot) done_ = true;
+        }
+        if (do_one_shot) {
             if (out_->connected()) out_->deliver_eos();
             else notify(EC_COMPLETE, S_OK, (LONG_PTR)static_cast<IBaseFilter_ *>(this));
             return S_FALSE;
@@ -408,32 +446,83 @@ HRESULT GrabberImpl::SetMediaType(const AM_MEDIA_TYPE *mt)
 }
 HRESULT GrabberImpl::GetConnectedMediaType(AM_MEDIA_TYPE *mt)
 {
-    tt::UnwindLock l(g->lock_);
-    if (!g->in_->connected()) return VFW_E_NOT_CONNECTED;   /* before the pointer (Win11 26100) */
-    if (!mt) return E_POINTER;
-    return mt_copy(mt, &g->in_->mt_);
+    AM_MEDIA_TYPE tmp = {};
+    BYTE *raw_fmt = nullptr;
+    {
+        tt::ScopedLock l(g->lock_);
+        if (!g->in_->connected()) return VFW_E_NOT_CONNECTED;   /* before the pointer (Win11 26100) */
+        if (!mt) return E_POINTER;
+        tmp = g->in_->mt_;
+        if (tmp.cbFormat && tmp.pbFormat) {
+            raw_fmt = (BYTE *)malloc(tmp.cbFormat);
+            if (!raw_fmt) return E_OUTOFMEMORY;
+            memcpy(raw_fmt, tmp.pbFormat, tmp.cbFormat);
+        } else {
+            tmp.cbFormat = 0;
+        }
+        tmp.pbFormat = nullptr;
+    }
+    if (raw_fmt) {
+        tt::UnwindUndo raw_undo(raw_fmt, free, false);
+        BYTE *fmt = (BYTE *)tt_CoTaskMemAlloc(tmp.cbFormat);
+        raw_undo.end();
+        if (!fmt) { free(raw_fmt); return E_OUTOFMEMORY; }
+        memcpy(fmt, raw_fmt, tmp.cbFormat);
+        free(raw_fmt);
+        tmp.pbFormat = fmt;
+    }
+    if (!tt_poke_copy(mt, &tmp, sizeof tmp)) {
+        if (tmp.pbFormat) tt_CoTaskMemFree(tmp.pbFormat);
+        return E_POINTER;
+    }
+    if (tmp.pUnk) tt::com_addref_safe(tmp.pUnk);
+    return S_OK;
 }
 HRESULT GrabberImpl::SetBufferSamples(BOOL buffer) { tt::ScopedLock l(g->lock_); g->buffer_ = buffer != 0; return S_OK; }
 HRESULT GrabberImpl::GetCurrentBuffer(LONG *size, LONG *buf)
 {
     if (!size) return E_POINTER;
-    tt::UnwindLock l(g->lock_);
-    if (!g->buffer_) return E_INVALIDARG;
-    if (!g->have_) return VFW_E_WRONG_STATE;
-    if (!buf) { *size = (LONG)g->buf_.size(); return S_OK; }
-    if (*size < (LONG)g->buf_.size()) return E_OUTOFMEMORY;
-    memcpy(buf, g->buf_.data(), g->buf_.size());
-    *size = (LONG)g->buf_.size();
-    return S_OK;
+    LONG cap = 0;
+    bool cap_ok = buf ? tt_peek_copy(&cap, size, sizeof cap) : true;
+    BYTE *copy = nullptr;
+    size_t len = 0;
+    {
+        tt::ScopedLock l(g->lock_);
+        if (!g->buffer_) return E_INVALIDARG;
+        if (!g->have_) return VFW_E_WRONG_STATE;
+        if (!cap_ok) return E_POINTER;
+        len = g->buf_len_;
+        if (buf) {
+            if (cap < (LONG)len) return E_OUTOFMEMORY;
+            if (len) {
+                copy = (BYTE *)malloc(len);
+                if (!copy) return E_OUTOFMEMORY;
+                memcpy(copy, g->buf_, len);
+            }
+        }
+    }
+    LONG out_sz = (LONG)len;
+    if (!buf) return tt_poke_copy(size, &out_sz, sizeof out_sz) ? S_OK : E_POINTER;
+    bool ok = !len || tt_poke_copy(buf, copy, len);
+    free(copy);
+    if (!ok) return E_POINTER;
+    return tt_poke_copy(size, &out_sz, sizeof out_sz) ? S_OK : E_POINTER;
 }
 HRESULT GrabberImpl::SetCallback(ISampleGrabberCB_ *cb, LONG which)
 {
     if (which != 0 && which != 1) return E_INVALIDARG;
     GrabCbBox *nb = nullptr;
     if (cb) {
+        size_t slot = which == 0 ? 3u : 4u;
+        if (!tt_probe_com_slots(cb, { slot })) return E_INVALIDARG;
         nb = new (std::nothrow) GrabCbBox(cb, which);
         if (!nb) return E_OUTOFMEMORY;
-        cb->AddRef();
+        tt::UnwindUndo nb_undo(nb, [](void *x) { delete static_cast<GrabCbBox *>(x); }, false);
+        {
+            tt::AppCall app;
+            cb->AddRef();
+        }
+        nb_undo.end();
     }
     GrabCbBox *old = nullptr;
     {

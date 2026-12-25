@@ -6,9 +6,11 @@
  */
 #include "titania.h"
 #include "ktm_internal.h"
+#include "util/guest_copy.h"
 #include "util/sd_probe.h"
 #include <atomic>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <mutex>
@@ -970,16 +972,33 @@ static WINAPI BOOL tt_GetEnlistmentId(HANDLE h, void *out_id)
 
 static WINAPI BOOL tt_SetEnlistmentRecoveryInformation(HANDLE h, ULONG buf_size, void *buf)
 {
+    constexpr ULONG KTM_MAX_RECOVERY_INFO = 16u * 1024u * 1024u;
     auto e = enlist_get(h);
     if (!e) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (buf_size && (!buf || !tt_mem_readable(buf, buf_size))) {
+    if (buf_size > KTM_MAX_RECOVERY_INFO || (buf_size && !buf)) {
         tt_set_last_error(KTM_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    auto &reg = ktm_reg();
-    tt::ScopedLock lk(reg.mu);
-    e->recovery_info.resize(buf_size);
-    if (buf_size) memcpy(e->recovery_info.data(), buf, buf_size);
+    std::vector<BYTE> staged;
+    if (buf_size) {
+        BYTE *raw = (BYTE *)malloc(buf_size);
+        if (!raw) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        if (!tt_peek_copy(raw, buf, buf_size)) {
+            free(raw);
+            tt_set_last_error(KTM_ERR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        staged.assign(raw, raw + buf_size);
+        free(raw);
+    }
+    {
+        auto &reg = ktm_reg();
+        tt::ScopedLock lk(reg.mu);
+        e->recovery_info.swap(staged);
+    }
     return TRUE;
 }
 
@@ -987,10 +1006,6 @@ static WINAPI BOOL tt_GetEnlistmentRecoveryInformation(HANDLE h, ULONG buf_size,
 {
     auto e = enlist_get(h);
     if (!e) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (buf_used && !tt_mem_writable(buf_used, sizeof(ULONG))) {
-        tt_set_last_error(KTM_ERR_NOACCESS);
-        return FALSE;
-    }
     std::vector<BYTE> copy;
     {
         auto &reg = ktm_reg();
@@ -998,17 +1013,17 @@ static WINAPI BOOL tt_GetEnlistmentRecoveryInformation(HANDLE h, ULONG buf_size,
         copy = e->recovery_info;
     }
     ULONG need = (ULONG)copy.size();
-    if (buf_used) *buf_used = need;
+    if (buf_used && !tt_poke_copy(buf_used, &need, sizeof need)) {
+        tt_set_last_error(KTM_ERR_NOACCESS);
+        return FALSE;
+    }
     if (buf_size < need) {
         tt_set_last_error(KTM_ERR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
-    if (need > 0) {
-        if (!buf || !tt_mem_writable(buf, need)) {
-            tt_set_last_error(KTM_ERR_NOACCESS);
-            return FALSE;
-        }
-        memcpy(buf, copy.data(), need);
+    if (need > 0 && (!buf || !tt_poke_copy(buf, copy.data(), need))) {
+        tt_set_last_error(KTM_ERR_NOACCESS);
+        return FALSE;
     }
     return TRUE;
 }
