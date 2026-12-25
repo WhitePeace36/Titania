@@ -500,9 +500,9 @@ void open_mon()
 }
 
 /* ------------------------------------------------------------------ the thread */
-void drain(DBusConnection *c, Icon *ic)
+bool drain(DBusConnection *c, Icon *ic)
 {
-    dbus.read_write(c, 0);
+    bool ok = dbus.read_write(c, 0) != 0;
     while (DBusMessage *m = dbus.pop_message(c)) {
         int t = dbus.get_type(m);
         if (ic && t == MSG_METHOD_CALL) handle_call(ic, m);
@@ -510,6 +510,16 @@ void drain(DBusConnection *c, Icon *ic)
         else if (!ic && (t == MSG_METHOD_RETURN || t == MSG_ERROR)) balloon_reply(m);
         dbus.message_unref(m);   /* (an icon's registration answer: nothing to do, a new watcher is seen by its name) */
     }
+    return ok && dbus.connection_get_is_connected(c) != 0;
+}
+void drop_mon()
+{
+    close_conn(mon);
+    has_kde = false;
+    has_fd = false;
+    pending_balloons.clear();
+    for (Icon *ic : icons) { ic->balloon = 0; ic->balloon_clicked = false; ic->balloon_cancel = false; }
+    set_state(0);
 }
 bool same_key(const Key &k, bool g, const GUID &guid, HWND h, UINT id) { return g ? (k.by_guid && !memcmp(&k.guid, &guid, sizeof guid)) : (!k.by_guid && k.hwnd == h && k.id == id); }
 void forget(const Icon *ic)   /* the callers' list loses it (its window went) */
@@ -579,20 +589,56 @@ void *sni_thread(void *)
     pthread_setname_np(pthread_self(), "tt-sni");
     open_mon();
     uint64_t last_sweep = now_ms();
+    uint64_t mon_retry_ms = mon ? 0 : last_sweep + 5000;
+    uint64_t icon_retry_ms = 0;
     for (;;) {
+        bool had_jobs = false;
         for (;;) {   /* the callers' jobs, in their order */
             pthread_mutex_lock(&q_lock);
             Job *j = jobs.empty() ? nullptr : jobs.front();
             if (j) jobs.pop_front();
             pthread_mutex_unlock(&q_lock);
             if (!j) break;
+            if (!had_jobs && !mon && now_ms() >= mon_retry_ms) {
+                open_mon();
+                mon_retry_ms = mon ? 0 : now_ms() + 5000;
+                if (mon && state_now() > 0)
+                    for (Icon *ic : icons) { if (ic->c) register_icon(ic); else open_icon(ic); }
+            }
+            had_jobs = true;
             run(*j);
             delete j;
         }
-        if (mon) drain(mon, nullptr);
-        for (Icon *ic : icons) if (ic->c) drain(ic->c, ic);
-        if (now_ms() - last_sweep >= 2000) {   /* icons of windows that are gone go, as Explorer drops them (GUID icons without one stay) */
-            last_sweep = now_ms();
+        if (mon && !drain(mon, nullptr)) {
+            drop_mon();
+            mon_retry_ms = now_ms() + 5000;
+        }
+        for (Icon *ic : icons) {
+            if (ic->c && !drain(ic->c, ic)) {
+                close_conn(ic->c);
+                ic->name.clear();
+                if (!icon_retry_ms) icon_retry_ms = now_ms() + 5000;
+            }
+        }
+        uint64_t now = now_ms();
+        if (!mon && !icons.empty() && now >= mon_retry_ms) {
+            open_mon();
+            mon_retry_ms = mon ? 0 : now + 5000;
+            if (mon && state_now() > 0)
+                for (Icon *ic : icons) { if (ic->c) register_icon(ic); else open_icon(ic); }
+        }
+        if (mon && state_now() > 0 && icon_retry_ms && now >= icon_retry_ms) {
+            bool any_dead = false;
+            for (Icon *ic : icons) {
+                if (!ic->c) {
+                    open_icon(ic);
+                    if (!ic->c) any_dead = true;
+                }
+            }
+            icon_retry_ms = any_dead ? now + 5000 : 0;
+        }
+        if (now - last_sweep >= 2000) {   /* icons of windows that are gone go, as Explorer drops them (GUID icons without one stay) */
+            last_sweep = now;
             for (size_t i = icons.size(); i-- > 0;)
                 if (icons[i]->hwnd && !tt_window_get(icons[i]->hwnd) && !tt_xwin_owner(icons[i]->hwnd, NULL)) { forget(icons[i]); remove_icon(i); }
         }

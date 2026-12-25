@@ -36,6 +36,8 @@
 #include "util/sized_read.h"
 #include "util/find_end.h"
 #include "util/copy_over.h"
+#include "util/host_clock.h"
+#include "util/time64.h"
 extern __thread bool tt_spawn_no_job;   /* spawn.cpp */
 
 extern uint64_t tt_version_disk_fixed(LPCWSTR file);   /* version.cpp */
@@ -303,6 +305,13 @@ bool Package::per_machine()
     return a == u"1" || a == u"2";
 }
 
+static struct tm msi_now_local()
+{
+    struct tm tm{};
+    tt_localtime64(tt_host_clock(CLOCK_REALTIME).sec, &tm);
+    return tm;
+}
+
 /* the log MsiEnableLog/msiexec /l names: a line as is (raw) or as "MSI (s) [hh:mm:ss]: text" */
 static void log_write(bool raw, const char *text)
 {
@@ -316,9 +325,7 @@ static void log_write(bool raw, const char *text)
     if (fd < 0) return;
     FILE *f = fdopen(fd, "a");
     if (!f) { close(fd); return; }
-    time_t t = time(nullptr);
-    struct tm tm;
-    localtime_r(&t, &tm);
+    struct tm tm = msi_now_local();
     if (raw) fprintf(f, "%s\n", text);
     else fprintf(f, "MSI (s) [%02d:%02d:%02d]: %s\n", tm.tm_hour, tm.tm_min, tm.tm_sec, text);
     fclose(f);
@@ -346,9 +353,7 @@ void Package::log(const char *fmt, ...)
         if (dgen < 0) {
             /* Stale ui.log_gen snapshot: keep newer log_file state intact */
             if (log_file.fp) {
-                time_t t = time(nullptr);
-                struct tm tm;
-                localtime_r(&t, &tm);
+                struct tm tm = msi_now_local();
                 fprintf(log_file.fp, "MSI (s) [%02d:%02d:%02d]: %s\n", tm.tm_hour, tm.tm_min, tm.tm_sec, b);
                 fflush(log_file.fp);
             }
@@ -401,9 +406,7 @@ void Package::log(const char *fmt, ...)
             }
         }
         if (log_file.fp) {
-            time_t t = time(nullptr);
-            struct tm tm;
-            localtime_r(&t, &tm);
+            struct tm tm = msi_now_local();
             fprintf(log_file.fp, "MSI (s) [%02d:%02d:%02d]: %s\n", tm.tm_hour, tm.tm_min, tm.tm_sec, b);
             /* every line out now: the frame lines (log_write), nested runs and custom actions write the file
              * through their own streams, and programs read the log while the package is open */
@@ -420,9 +423,7 @@ static __thread int log_depth;
 static __thread bool log_handed_over;   /* the run went to the other architecture's msiexec: its frame is the log */
 static void log_stamp(char *out, size_t n)
 {
-    time_t t = time(nullptr);
-    struct tm tm;
-    localtime_r(&t, &tm);
+    struct tm tm = msi_now_local();
     snprintf(out, n, "%d/%d/%d  %02d:%02d:%02d", tm.tm_mon + 1, tm.tm_mday, tm.tm_year + 1900, tm.tm_hour, tm.tm_min, tm.tm_sec);
 }
 static void log_begin()
@@ -5364,7 +5365,7 @@ static void system_properties(Package *p)
     set("ScreenX", itos(sx > 0 ? sx : 1920)); set("ScreenY", itos(sy > 0 ? sy : 1080)); set("ColorBits", u"32");
     set("PhysicalMemory", u"16384"); set("VirtualMemory", u"16384");
     set("OLEAdvtSupport", u"1"); set("ShellAdvtSupport", u"1"); set("RedirectedDllSupport", u"2");
-    time_t t = time(nullptr); struct tm tm; localtime_r(&t, &tm);
+    struct tm tm = msi_now_local();
     char d[64];
     snprintf(d, sizeof d, "%d/%d/%d", tm.tm_mon + 1, tm.tm_mday, tm.tm_year + 1900); set("Date", S(d));
     snprintf(d, sizeof d, "%02d:%02d:%02d", tm.tm_hour, tm.tm_min, tm.tm_sec); set("Time", S(d));

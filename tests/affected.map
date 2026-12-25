@@ -12626,3 +12626,12 @@ src/wayland.cpp                      ^test_h9_w3a_xmm_gdi_wl_1440\b
 src/wayland_input.cpp                ^test_h9_w3a_xmm_gdi_wl_1440\b
 src/xinput.cpp                       ^test_h9_w3a_xmm_gdi_wl_1440\b
 tests/test_h9_w3a_xmm_gdi_wl_1440.c  ^test_h9_w3a_xmm_gdi_wl_1440\b
+src/winspool_ext.cpp                 ^test_h9_w4b_spool_dbus_1440\b
+src/winspool.cpp                     ^test_h9_w4b_spool_dbus_1440\b
+src/portal.cpp                       ^test_h9_w4b_spool_dbus_1440\b
+src/trayicon.cpp                     ^test_h9_w4b_spool_dbus_1440\b
+src/hostlibs.cpp                     ^test_h9_w4b_spool_dbus_1440\b
+src/http.cpp                         ^test_h9_w4b_spool_dbus_1440\b
+src/msi_package.cpp                  ^test_h9_w4b_spool_dbus_1440\b
+src/msi_product.cpp                  ^test_h9_w4b_spool_dbus_1440\b
+tests/test_h9_w4b_spool_dbus_1440.c  ^test_h9_w4b_spool_dbus_1440\b

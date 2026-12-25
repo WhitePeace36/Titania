@@ -20,6 +20,8 @@
 #include "util/sized_read.h"
 #include "util/reg_list.h"
 #include "util/copy_over.h"
+#include "util/host_clock.h"
+#include "util/time64.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <openssl/evp.h>
@@ -732,7 +734,7 @@ void register_product(Package *p)
         est_kb = (DWORD)((msi_pages + (file_pages ? file_pages : (msi_pages ? 1 : 0))) * 4);
     }
     /* InstallProperties and the Uninstall key (both live in HKLM even for per-user installs) */
-    time_t t = time(nullptr); struct tm tm; localtime_r(&t, &tm);
+    struct tm tm{}; tt_localtime64(tt_host_clock(CLOCK_REALTIME).sec, &tm);
     char date[16]; snprintf(date, sizeof date, "%04d%02d%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
     for (const ustr &key : { props_key(m, sq), UNINSTALL + pc }) {
         DWORD view = key.compare(0, UNINSTALL.size(), UNINSTALL) == 0 && !package_64bit(p) ? REG_VIEW32 : REG_VIEW64;
@@ -997,7 +999,8 @@ void register_patches(Package *p, bool m)
     MachineWrites mw(true);
     ustr pk = products_key(m) + sq + u"\\Patches", ud = userdata(m) + u"Products\\" + sq + u"\\Patches";
     std::vector<ustr> list = registered_patch_list(m, sq);
-    time_t t = time(nullptr); struct tm tm; localtime_r(&t, &tm);
+    int64_t now_sec = tt_host_clock(CLOCK_REALTIME).sec;
+    struct tm tm{}; tt_localtime64(now_sec, &tm);
     char date[16]; snprintf(date, sizeof date, "%04d%02d%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
     for (auto &pi : p->patches) {
         ustr sp = squash_guid(pi.code);
@@ -1010,7 +1013,7 @@ void register_patches(Package *p, bool m)
         if (local.empty()) {
             api<BOOL (WINAPI *)(const WCHAR *, void *)>("kernel32", "CreateDirectoryW")((const WCHAR *)u"C:\\windows\\Installer", nullptr);
             /* a new name: never over another cached package (Bug: CopyFile overwrote a name already taken) */
-            uint32_t seed = (uint32_t)(time(nullptr) ^ (getpid() << 16) ^ (uintptr_t)&pi ^ std::hash<std::u16string>()(sp));
+            uint32_t seed = (uint32_t)((uint64_t)now_sec ^ ((uint64_t)getpid() << 16) ^ (uintptr_t)&pi ^ std::hash<std::u16string>()(sp));
             bool ok = false;
             for (int tries = 0; tries < 64 && !ok; tries++) {
                 char n[32];
@@ -1874,13 +1877,12 @@ static WINAPI int tt_MsiQueryFeatureStateA(const char *product, const char *feat
 }
 static WORD current_dos_date()
 {
-    time_t now = time(nullptr);
-    struct tm tm_buf;
-    if (!gmtime_r(&now, &tm_buf)) return 0x21;
-    int y = tm_buf.tm_year + 1900;
-    if (y < 1980) y = 1980;
-    if (y > 2107) y = 2107;
-    return (WORD)(((y - 1980) << 9) | ((tm_buf.tm_mon + 1) << 5) | tm_buf.tm_mday);
+    int64_t sec = tt_host_clock(CLOCK_REALTIME).sec;
+    int64_t days = sec >= 0 ? sec / 86400 : (sec - 86399) / 86400;
+    int64_t y64 = 0; int mo = 0, md = 0;
+    tt_civil_from_days(days, &y64, &mo, &md);
+    int y = y64 < 1980 ? 1980 : y64 > 2107 ? 2107 : (int)y64;
+    return (WORD)(((y - 1980) << 9) | (mo << 5) | md);
 }
 static DWORD parse_u32_ustr(const ustr &s)
 {

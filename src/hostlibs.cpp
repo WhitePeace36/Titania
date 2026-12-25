@@ -338,6 +338,11 @@ void *library(long li, const char *sym)
                 memcpy(t.data, p, (size_t)t.size);
             }
         }
+        /* libxml2 < 2.12 has lazy unlocked global init: run xmlInitParser once under lock before publishing handles[li] */
+        if (strstr(so, "libxml2")) {
+            void (*init_fn)(void) = (void (*)(void))dlsym(h, "xmlInitParser");
+            if (init_fn) init_fn();
+        }
         __atomic_store_n(&handles[li], h, __ATOMIC_RELEASE);
     }
     return h;

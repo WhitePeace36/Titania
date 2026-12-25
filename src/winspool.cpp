@@ -18,6 +18,11 @@
  */
 #include "print_internal.h"
 #include "util/acp_cut.h"
+#include "util/fd_io.h"
+#include "util/fd_sync.h"
+#include "util/filetime.h"
+#include "util/host_clock.h"
+#include "util/random.h"
 #include "util/str_conv.h"
 #include "util/poll_eintr.h"
 #include "util/unwind_lock.h"
@@ -542,8 +547,13 @@ struct pdf_writer {
         begin(3);
         fputs("<< /Producer (Microsoft: Print To PDF) /Title <FEFF", f);
         for (WCHAR c : title) fprintf(f, "%04X", (unsigned)c);
-        time_t t = time(nullptr); struct tm tm; gmtime_r(&t, &tm);
-        fprintf(f, "> /CreationDate (D:%04d%02d%02d%02d%02d%02dZ) >>\nendobj\n", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
+        int64_t sec = tt_host_clock(CLOCK_REALTIME).sec;
+        int64_t days = sec >= 0 ? sec / 86400 : (sec - 86399) / 86400;
+        int64_t rem = sec - days * 86400;
+        int64_t yr = 0; int mo = 0, md = 0;
+        tt_civil_from_days(days, &yr, &mo, &md);
+        fprintf(f, "> /CreationDate (D:%04lld%02d%02d%02d%02d%02dZ) >>\nendobj\n",
+                (long long)yr, mo, md, (int)(rem / 3600), (int)((rem % 3600) / 60), (int)(rem % 60));
     }
     static void pt(char *b, size_t n, long long px, int dpi)   /* pixels -> points, 2 decimals, locale-free */
     {
@@ -614,8 +624,8 @@ struct pdf_writer {
 
 struct tt_print_job {
     int id = 0;
-    bool raw = false, pdf_started = false, to_cups = false;
-    std::string path, queue, instance;   /* the output or spool file; the CUPS queue[/instance] */
+    bool raw = false, pdf_started = false, to_cups = false, created_target = false;
+    std::string path, stage_path, queue, instance;   /* the output or spool file; sibling staging path; CUPS queue[/instance] */
     tt_wstr title;
     tt_devmodew dm;
     FILE *f = nullptr;
@@ -691,15 +701,59 @@ tt_print_job *tt_print_job_start(const WCHAR *printer, const tt_devmodew *dm, co
         char *up = !u.empty() ? tt_win_to_unix(u.c_str()) : nullptr;
         if (!up) { delete j; tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return nullptr; }
         j->path = up; free(up);
-        /* never block on a FIFO or truncate a device: a regular file (or the NUL: sink) only */
-        int fd = open(j->path.c_str(), O_RDWR | O_CREAT | O_NONBLOCK | O_CLOEXEC, 0666);
-        struct stat st;
-        if (fd < 0) { DWORD e = errno_error(errno); delete j; tt_set_last_error(e); return nullptr; }
-        if (fstat(fd, &st) || (!S_ISREG(st.st_mode) && j->path != "/dev/null") || (S_ISREG(st.st_mode) && ftruncate(fd, 0))) {
-            close(fd); delete j; tt_set_last_error(ERROR_ACCESS_DENIED_); return nullptr;
+        int fd = -1;
+        if (j->path == "/dev/null") {
+            do { fd = open(j->path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+            if (fd < 0) { DWORD e = errno_error(errno); delete j; tt_set_last_error(e); return nullptr; }
+            int fl = fcntl(fd, F_GETFL);
+            if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+        } else {
+            /* New file: create atomically with O_EXCL so exists() is true during the job and AbortPrinter removes only what we created.
+             * Pre-existing file (EEXIST): never block on a FIFO or truncate/unlink a user file on abort — stage to a sibling temp file. */
+            do {
+                fd = open(j->path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0666);
+            } while (fd < 0 && errno == EINTR);
+            if (fd >= 0) {
+                j->created_target = true;
+            } else if (errno == EEXIST) {
+                struct stat st;
+                if (stat(j->path.c_str(), &st) != 0) {
+                    DWORD e = errno_error(errno); delete j; tt_set_last_error(e); return nullptr;
+                }
+                if (!S_ISREG(st.st_mode) || (access(j->path.c_str(), W_OK) != 0 && errno == EACCES)) {
+                    delete j; tt_set_last_error(ERROR_ACCESS_DENIED_); return nullptr;
+                }
+                size_t slash = j->path.rfind('/');
+                std::string dir = slash == std::string::npos ? std::string() : j->path.substr(0, slash + 1);
+                std::string cand;
+                int open_err = EEXIST;
+                for (int tries = 0; tries < 64; tries++) {
+                    uint64_t rnd = 0;
+                    if (!tt_getrandom_full(&rnd, sizeof rnd))
+                        rnd = (uint64_t)tt_host_clock(CLOCK_MONOTONIC).nsec ^ ((uint64_t)getpid() << 32) ^ (uint64_t)tries;
+                    char tag[48];
+                    snprintf(tag, sizeof tag, ".tt-print-%016llx.tmp", (unsigned long long)rnd);
+                    cand = dir + tag;
+                    do {
+                        fd = open(cand.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0666);
+                    } while (fd < 0 && errno == EINTR);
+                    if (fd >= 0) break;
+                    open_err = errno;
+                    if (open_err != EEXIST) break;
+                }
+                if (fd < 0) { DWORD e = errno_error(open_err); delete j; tt_set_last_error(e); return nullptr; }
+                j->stage_path = std::move(cand);
+            } else {
+                DWORD e = errno_error(errno); delete j; tt_set_last_error(e); return nullptr;
+            }
         }
         j->f = fdopen(fd, "w+b");
-        if (!j->f) { close(fd); delete j; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+        if (!j->f) {
+            close(fd);
+            if (!j->stage_path.empty()) unlink(j->stage_path.c_str());
+            else if (j->created_target) unlink(j->path.c_str());
+            delete j; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr;
+        }
     }
     j->pdf.f = j->f;
     j->id = next_job_id();
@@ -721,7 +775,8 @@ static void job_free(tt_print_job *j, bool remove)
 {
     if (j->f) fclose(j->f);
     if (j->spool_fd >= 0) close(j->spool_fd);   /* already unlinked */
-    else if (remove && !j->path.empty() && j->path != "/dev/null") unlink(j->path.c_str());
+    else if (remove && !j->stage_path.empty()) unlink(j->stage_path.c_str());
+    else if (remove && j->created_target && !j->path.empty()) unlink(j->path.c_str());
     delete j;
 }
 void tt_print_job_abort(tt_print_job *j) { job_free(j, true); }
@@ -736,7 +791,7 @@ static bool cups_submit(tt_print_job *j)
     bool is_pdf = !j->raw;
     if (j->raw && j->spool_fd >= 0) {
         char magic[5] = {};
-        if (pread(j->spool_fd, magic, 5, 0) == 5 && !memcmp(magic, "%PDF-", 5)) is_pdf = true;
+        if (tt_pread_all(j->spool_fd, magic, 5, 0) && !memcmp(magic, "%PDF-", 5)) is_pdf = true;
     }
     if (!is_pdf) kv.push_back({ "raw", "true" });
     else {
@@ -805,8 +860,19 @@ bool tt_print_job_end(tt_print_job *j)
     }
     if (fflush(j->f) || ferror(j->f)) ok = false;
     DWORD e = ok ? 0 : errno_error(errno);
+    if (ok && (!j->stage_path.empty() || j->created_target)) {
+        int se = tt_fd_sync(fileno(j->f), false);
+        if (se) { ok = false; e = errno_error(se); }
+    }
     int r = fclose(j->f); j->f = nullptr;
     if (r) { ok = false; e = errno_error(errno); }
+    if (ok && !j->stage_path.empty()) {
+        if (rename(j->stage_path.c_str(), j->path.c_str()) != 0) {
+            ok = false; e = errno_error(errno);
+        } else {
+            j->stage_path.clear();
+        }
+    }
     if (ok && j->to_cups) ok = cups_submit(j), e = ok ? 0 : tt_get_last_error();
     job_free(j, !ok || j->to_cups);
     if (!ok) tt_set_last_error(e);
@@ -1823,7 +1889,7 @@ bool tt_ws_get_spool_path(HANDLE hp, std::string *path_out, DWORD *job_id_out)
     handle_use h(hp);
     if (!h) return false;
     if (h->job) {
-        if (path_out) *path_out = h->job->path;
+        if (path_out) *path_out = !h->job->stage_path.empty() ? h->job->stage_path : h->job->path;
         if (job_id_out) *job_id_out = (DWORD)tt_print_job_id(h->job);
         return true;
     }

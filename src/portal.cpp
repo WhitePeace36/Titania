@@ -488,6 +488,20 @@ void gs_close_session(DBusConnection *c, std::string &session_path)
 
 void *gs_worker(void *)
 {
+    struct GsExit {
+        ~GsExit()
+        {
+            pthread_mutex_lock(&gs_lock);
+            if (gs_wake_fd >= 0) {
+                uint64_t v;
+                while (read(gs_wake_fd, &v, sizeof v) > 0) {}
+            }
+            gs_dirty = !gs_desired.empty();
+            gs_started = false;
+            pthread_mutex_unlock(&gs_lock);
+        }
+    } gs_exit;
+
     if (!tt_dbus_load() || !dbus.get_unix_fd) { __atomic_store_n(&gs_unavailable, 1, __ATOMIC_RELEASE); return nullptr; }
     DBusError_ err;
     dbus.error_init(&err);
@@ -674,7 +688,7 @@ void *gs_worker(void *)
         if (tt_poll_eintr(pfds, 2, -1) < 0) break;
         if (pfds[1].revents & POLLIN) { uint64_t v; (void)read(gs_wake_fd, &v, sizeof v); }
     }
-    gs_close_session(c, session_path);
+    if (dbus.connection_get_is_connected(c)) gs_close_session(c, session_path);
     dbus.connection_close(c);
     dbus.connection_unref(c);
     return nullptr;
@@ -862,12 +876,11 @@ void tt_portal_shortcuts_sync(uint64_t gen, const std::vector<tt_portal_shortcut
     gs_dirty = true;
     if (!gs_started) {
         if (list.empty()) { pthread_mutex_unlock(&gs_lock); return; }
-        gs_wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        if (gs_wake_fd < 0) gs_wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
         if (gs_wake_fd >= 0) {
             pthread_t t; pthread_attr_t a;
             pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
             if (pthread_create(&t, &a, gs_worker, nullptr) == 0) gs_started = true;
-            else { close(gs_wake_fd); gs_wake_fd = -1; }
             pthread_attr_destroy(&a);
         }
     }

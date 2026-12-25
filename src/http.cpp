@@ -10,6 +10,7 @@
  */
 #include "http.h"
 #include "util/filetime.h"
+#include "util/host_clock.h"
 #include "util/guest_copy.h"
 #include "util/url_pct.h"
 unsigned tt_tls_trust_generation(void);                                                                  /* src/crypt32.cpp */
@@ -513,13 +514,13 @@ static bool domain_covers(const std::string &dom, const std::string &host)
     return host == dom || (host.size() > dom.size() && !host.compare(host.size() - dom.size(), dom.size(), dom) && host[host.size() - dom.size() - 1] == '.');
 }
 static std::string_view path_key(const std::string &p) { return std::string_view(p).substr(0, p.size() - (p.size() > 1 && p.back() == '/')); }   /* "/a/" is "/a" */
-static bool expired(const jar_cookie &c, time_t now) { return c.expires && c.expires < now; }
+static bool expired(const jar_cookie &c, int64_t now) { return c.expires && c.expires < now; }
 /* (jar_mu) c takes the place of the cookie of its name, domain and path; an expired one only removes it. A domain has at most
  * 180 (WinHTTP: 50), then the one that was set the longest ago goes (run8 sweep126 q1440.perhost.*, q1440.lines.*) */
 static void jar_set(tt_http_share *s, jar_cookie c)
 {
     auto &v = s->cookies;
-    time_t now = time(nullptr);
+    int64_t now = tt_host_clock(CLOCK_REALTIME).sec;
     const std::string name = c.name, dom = c.domain, path(path_key(c.path));
     auto o_same = [&](const jar_cookie &o) { return o.name == name && o.domain == dom && path_key(o.path) == path; };
     bool gone = expired(c, now), put = gone;
@@ -690,9 +691,9 @@ DWORD tt_http_set_cookie(tt_http_share *s, const char *url, const char *cookie, 
     if (cpath.empty()) cpath = path_dir(path);
     else if (cpath[0] == '"') { cpath.erase(0, 1); if (!cpath.empty() && cpath.back() == '"') cpath.pop_back(); }
     if (cpath[0] != '/') cpath = "/";
-    time_t now = time(nullptr);
+    long long now = tt_host_clock(CLOCK_REALTIME).sec;
     if (gone) until = 1;
-    else if (aged && (from_server || !until || until >= now)) until = age <= 0 ? 1 : now + std::min(age, LLONG_MAX - now);
+    else if (aged && (from_server || !until || until >= now)) until = age <= 0 ? 1 : now + std::min<long long>(age, LLONG_MAX - now);
     jar_cookie jc{ domain.empty() ? host : domain, cpath, std::string(name), std::string(val), !alone, secure, httponly, until };
     tt::ScopedLock l(s->jar_mu);
     if (!httponly_ok)
@@ -714,7 +715,7 @@ std::string tt_http_cookies_netscape(tt_http_share *s)
 {
     std::string r;
     if (!s || !cu_ready()) return r;
-    time_t now = time(nullptr);
+    int64_t now = tt_host_clock(CLOCK_REALTIME).sec;
     tt::ScopedLock l(s->jar_mu);
     for (const jar_cookie &c : s->cookies) if (c.expires && !expired(c, now)) r += jar_line(c) + '\n';
     return r;
@@ -736,14 +737,14 @@ bool tt_http_cookie_import_line(tt_http_share *s, const char *line)
     if (c.name.empty() || std::any_of(c.name.begin(), c.name.end(), ctl) || std::any_of(c.value.begin(), c.value.end(), ctl)) return true;
     if (c.domain[0] == '.') return false;
     if (c.name.size() + c.value.size() > 5117 || c.path.size() > 5117 || c.domain.size() > 255) return true;
-    if (c.expires <= 0 || c.expires < time(nullptr)) return true;
+    if (c.expires <= 0 || c.expires < tt_host_clock(CLOCK_REALTIME).sec) return true;
     for (char &ch : c.domain) ch = (char)tolower((unsigned char)ch);
     c.subdomains = !tt_http_public_suffix(c.domain, true) && !numeric_end(c.domain);
     tt::ScopedLock l(s->jar_mu);
     jar_set(s, std::move(c));
     return true;
 }
-static bool cookie_matches(const jar_cookie &c, const std::string &host, bool secure, bool httponly_ok, time_t now)   /* all but the path */
+static bool cookie_matches(const jar_cookie &c, const std::string &host, bool secure, bool httponly_ok, int64_t now)   /* all but the path */
 {
     bool match = host == c.domain || (c.subdomains && domain_covers(c.domain, host));
     return match && (!c.secure || secure) && (!c.httponly || httponly_ok) && !expired(c, now);
@@ -761,7 +762,7 @@ static std::string get_cookies_impl(tt_http_share *s, const char *url, bool http
     std::string r;
     if (!s || !cu_ready()) return r;
     bool secure; std::string path, host = url_host(url, &path, &secure), dir = path_dir(path);
-    time_t now = time(nullptr);
+    int64_t now = tt_host_clock(CLOCK_REALTIME).sec;
     tt::ScopedLock l(s->jar_mu);
     for (const jar_cookie &c : s->cookies) {
         if ((!all && !long_cookie(c)) || (name && c.name != name) || !cookie_matches(c, host, secure, httponly_ok, now)) continue;
@@ -778,7 +779,7 @@ static std::string long_cookies_for(tt_http_share *s, const char *url) { return 
 static std::string request_cookies(tt_http_share *s, const char *url)
 {
     bool https; std::string r, path, host = url_host(url, &path, &https);
-    time_t now = time(nullptr);
+    int64_t now = tt_host_clock(CLOCK_REALTIME).sec;
     tt::ScopedLock l(s->jar_mu);
     std::vector<const jar_cookie *> v;
     for (const jar_cookie &c : s->cookies)
@@ -990,7 +991,7 @@ std::string cookie_url(xfer *x)
 void jar_load(xfer *x)
 {
     cu.easy_setopt(x->h, CURLOPT_COOKIELIST, "ALL");
-    time_t now = time(nullptr);
+    int64_t now = tt_host_clock(CLOCK_REALTIME).sec;
     tt::ScopedLock l(x->sh->jar_mu);
     for (const jar_cookie &c : x->sh->cookies)
         if (!long_cookie(c) && !expired(c, now)) cu.easy_setopt(x->h, CURLOPT_COOKIELIST, jar_line(c).c_str());
@@ -1499,10 +1500,14 @@ unsigned ossl_sync_trust()
     if (!ossl_ready()) {
         /* another TLS library: it cannot be told what Windows disallows, so the transfer needs to know whether there is anything */
         static std::atomic<unsigned> seen{ ~0u };
-        if (seen.exchange(raw) != raw) {
-            std::vector<std::string> roots, disallowed;
-            tt_tls_get_trust_ders(roots, disallowed);
-            ossl_trust_has_disallowed.store(!disallowed.empty(), std::memory_order_release);
+        if (seen.load(std::memory_order_acquire) != raw) {
+            tt::ScopedLock lk(ossl_trust_mu);
+            if (seen.load(std::memory_order_relaxed) != raw) {
+                std::vector<std::string> roots, disallowed;
+                tt_tls_get_trust_ders(roots, disallowed);
+                ossl_trust_has_disallowed.store(!disallowed.empty(), std::memory_order_release);
+                seen.store(raw, std::memory_order_release);
+            }
         }
         return raw;
     }
@@ -1786,7 +1791,16 @@ void transfer_one(tt_http_req *r)
     cu.easy_setopt(h, CURLOPT_NOPROGRESS, 0L);
     cu.easy_setopt(h, CURLOPT_XFERINFOFUNCTION, on_progress); cu.easy_setopt(h, CURLOPT_XFERINFODATA, &x);
     cu.easy_setopt(h, CURLOPT_OPENSOCKETFUNCTION, on_opensocket); cu.easy_setopt(h, CURLOPT_OPENSOCKETDATA, &x);
-    if (cu_version >= 0x075000) { cu.easy_setopt(h, CURLOPT_PREREQFUNCTION, on_prereq); cu.easy_setopt(h, CURLOPT_PREREQDATA, &x); }
+    bool prereq_ok = cu_version >= 0x075000 &&
+                     cu.easy_setopt(h, CURLOPT_PREREQFUNCTION, on_prereq) == CURLE_OK &&
+                     cu.easy_setopt(h, CURLOPT_PREREQDATA, &x) == CURLE_OK;
+    tt_http_err early_err = TT_HTTP_OK;
+    const char *early_text = nullptr;
+    if (!prereq_ok && r->check_revocation &&
+        (!strncasecmp(url.c_str(), "https:", 6) || !strncasecmp(url.c_str(), "wss:", 4) || r->follow)) {
+        early_err = TT_HTTP_CERT_REV_UNKNOWN;
+        early_text = "revocation check unavailable (libcurl PREREQFUNCTION missing)";
+    }
     if (!has_ua && !r->agent.empty()) cu.easy_setopt(h, CURLOPT_USERAGENT, r->agent.c_str());
     cu.easy_setopt(h, CURLOPT_FOLLOWLOCATION, r->follow ? 1L : 0L);
     cu.easy_setopt(h, CURLOPT_MAXREDIRS, r->max_redirects >= 0 ? r->max_redirects : 30L);   /* WinINet/WinHTTP's limits are 10-30 */
@@ -1798,9 +1812,15 @@ void transfer_one(tt_http_req *r)
     cu.easy_setopt(h, CURLOPT_POSTREDIR, 0L);    /* 301/302 turn POST into GET, like browsers and WinINet */
     /* redirects stay on http(s); https -> http downgrade on any hop is blocked in on_header / on_prereq */
     cu.easy_setopt(h, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
-    if (r->verify && !ossl_ready() && ossl_trust_has_disallowed.load(std::memory_order_acquire)) {   /* no https rather than one that takes what is disallowed */
-        cu.easy_setopt(h, CURLOPT_PROTOCOLS_STR, "http");
-        cu.easy_setopt(h, CURLOPT_REDIR_PROTOCOLS_STR, "http");
+    if (early_err == TT_HTTP_OK && r->verify && !ossl_ready() &&
+        ossl_trust_has_disallowed.load(std::memory_order_acquire)) {   /* no https/wss rather than one that takes what is disallowed */
+        /* allow plain ws:// for websocket requests; keep "http" for non-ws so libcurl builds without ws do not reject plain http */
+        const char *allow = r->websocket ? "http,ws" : "http";
+        if (cu.easy_setopt(h, CURLOPT_PROTOCOLS_STR, allow) != CURLE_OK ||
+            cu.easy_setopt(h, CURLOPT_REDIR_PROTOCOLS_STR, "http") != CURLE_OK) {
+            early_err = TT_HTTP_CERT;
+            early_text = "disallowed certificate enforcement unavailable";
+        }
     }
     if (!r->verify) { cu.easy_setopt(h, CURLOPT_SSL_VERIFYPEER, 0L); cu.easy_setopt(h, CURLOPT_SSL_VERIFYHOST, 0L); }
     else {
@@ -1863,17 +1883,24 @@ void transfer_one(tt_http_req *r)
         if (m != "POST") cu.easy_setopt(h, CURLOPT_CUSTOMREQUEST, m.c_str());
     } else if (m != "GET") cu.easy_setopt(h, CURLOPT_CUSTOMREQUEST, m.c_str());
 
-    CURLcode c = perform(r, h, strict_shared ? box : nullptr, &x);
+    CURLcode c = early_err != TT_HTTP_OK ? CURLE_ABORTED_BY_CALLBACK : perform(r, h, strict_shared ? box : nullptr, &x);
     if (x.hop_hl) cu.easy_setopt(h, CURLOPT_HTTPHEADER, hl);
     cu.slist_free_all(x.hop_hl);
-    char *eff = nullptr; cu.easy_getinfo(h, CURLINFO_EFFECTIVE_URL, &eff);
+    char *eff = nullptr;
+    if (early_err == TT_HTTP_OK) cu.easy_getinfo(h, CURLINFO_EFFECTIVE_URL, &eff);
     pthread_mutex_lock(&r->mu);
     if (eff) r->effective_url = eff;
     if (r->auth_wait) { r->auth_wait = false; r->headers_done = true; }   /* a final 401/407 without a body */
-    r->err = map_error(c, r);
-    if (r->websocket && r->err != TT_HTTP_OK && r->status && r->status != 101 && r->headers_done) r->err = TT_HTTP_OK;   /* upgrade refused: an ordinary response */
-    if (r->err != TT_HTTP_OK) r->errtext = errbuf[0] ? errbuf : cu.easy_strerror(c);
-    if (r->err == TT_HTTP_OK && !r->headers_done) { r->headers_done = true; }   /* e.g. a redirect without a body we stopped following */
+    if (early_err != TT_HTTP_OK) {
+        r->err = early_err;
+        r->errtext = early_text;
+        r->headers_done = true;
+    } else {
+        r->err = map_error(c, r);
+        if (r->websocket && r->err != TT_HTTP_OK && r->status && r->status != 101 && r->headers_done) r->err = TT_HTTP_OK;   /* upgrade refused: an ordinary response */
+        if (r->err != TT_HTTP_OK) r->errtext = errbuf[0] ? errbuf : cu.easy_strerror(c);
+        if (r->err == TT_HTTP_OK && !r->headers_done) { r->headers_done = true; }   /* e.g. a redirect without a body we stopped following */
+    }
     r->done = true; r->sent = true;
     pthread_cond_broadcast(&r->cv);
     pthread_mutex_unlock(&r->mu);
@@ -2494,8 +2521,12 @@ bool tt_http_parse_date(const char *s, tt_systemtime *st)
     if (wd < 0 || mo < 0 || d < 0 || y < 0 || h < 0 || mi < 0 || sec < 0) return false;   /* a word where a number goes */
     if (y < 100) y += y < 80 ? 2000 : 1900;
     if (n < 4) {
-        time_t now = time(nullptr); struct tm tm; gmtime_r(&now, &tm);
-        h = tm.tm_hour; mi = tm.tm_min; sec = tm.tm_sec;
+        int64_t now = tt_host_clock(CLOCK_REALTIME).sec;
+        int64_t rem = now % 86400;
+        if (rem < 0) rem += 86400;
+        h = (long)(rem / 3600);
+        mi = (long)((rem % 3600) / 60);
+        sec = (long)(rem % 60);
     }
     *st = { (WORD)y, (WORD)mo, (WORD)wd, (WORD)d, (WORD)h, (WORD)mi, (WORD)sec, 0 };
     return wd <= 6 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31 && y <= 0xFFFF && h <= 23 && mi <= 59 && sec <= 59;
@@ -2504,10 +2535,14 @@ bool tt_http_parse_date(const char *s, tt_systemtime *st)
  * still succeeds with what it has (WinHttpTimeToSystemTime fails instead: Windows 26100, tests/wave_820.c) */
 void tt_http_parse_time_api(const char *s, tt_systemtime *st)
 {
-    struct timespec ts; struct tm tm;
-    clock_gettime(CLOCK_REALTIME, &ts); gmtime_r(&ts.tv_sec, &tm);
-    *st = { (WORD)(tm.tm_year + 1900), (WORD)(tm.tm_mon + 1), (WORD)tm.tm_wday, (WORD)tm.tm_mday, (WORD)tm.tm_hour,
-            (WORD)tm.tm_min, (WORD)tm.tm_sec, (WORD)(ts.tv_nsec / 1000000) };
+    tt_host_time ht = tt_host_clock(CLOCK_REALTIME);
+    int64_t days = ht.sec >= 0 ? ht.sec / 86400 : (ht.sec - 86399) / 86400;
+    int64_t rem = ht.sec - days * 86400;
+    int64_t y = 0; int mo = 0, md = 0;
+    tt_civil_from_days(days, &y, &mo, &md);
+    int wd = (int)((days % 7 + 11) % 7);
+    *st = { (WORD)y, (WORD)mo, (WORD)wd, (WORD)md, (WORD)(rem / 3600), (WORD)((rem % 3600) / 60),
+            (WORD)(rem % 60), (WORD)(ht.nsec / 1000000u) };
     tt_http_parse_date(s, st);
 }
 /* a lone word ("garbage", "Fr"): Windows' time parsers take it as the current time (Win11 26100) */
