@@ -9,6 +9,7 @@
 #include "util/code_ptr.h"
 #include "util/endian.h"
 #include "util/file_save.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/unwind_undo.h"
 #include "util/win_path.h"
@@ -442,6 +443,7 @@ struct FciOpenHandle {
     fci_close_t close_fn = nullptr;
     INT_PTR hf = -1;
     void *pv = nullptr;
+    std::vector<uint8_t> rbuf;
 };
 static void fci_unwind_close(void *p)
 {
@@ -1118,13 +1120,14 @@ static CDECL BOOL tt_FCIAddFile(void *hfci, char *pszSourceFile, char *pszFileNa
         return FALSE;
     }
 
-    auto *oh = new (std::nothrow) FciOpenHandle{ st->close, hf_src, st->pv };
+    auto *oh = new (std::nothrow) FciOpenHandle{ st->close, hf_src, st->pv, {} };
     if (!oh) {
         int cerr = 0;
         { tt::AppCall ac; st->close(hf_src, &cerr, st->pv); }
         fci_set_erf(st, FCIERR_ALLOC_FAIL, 0);
         return FALSE;
     }
+    oh->rbuf.resize(FCI_MAX_CHUNK);
     tt::UnwindUndo src_undo(oh, fci_unwind_close);
 
     fattribs = (USHORT)((fattribs & 0x00A7u) | (fExecute ? 0x0040u : 0u));
@@ -1137,12 +1140,11 @@ static CDECL BOOL tt_FCIAddFile(void *hfci, char *pszSourceFile, char *pszFileNa
 
     uint32_t file_uoff = st->cur_folder.uncomp_bytes;
     uint32_t file_size = 0;
-    std::vector<uint8_t> rbuf(FCI_MAX_CHUNK);
 
     for (;;) {
         UINT r;
-        { tt::AppCall ac; r = st->read(hf_src, rbuf.data(), (UINT)rbuf.size(), &io_err, st->pv); }
-        if (r == (UINT)-1 || r > rbuf.size()) {
+        { tt::AppCall ac; r = st->read(hf_src, oh->rbuf.data(), (UINT)oh->rbuf.size(), &io_err, st->pv); }
+        if (r == (UINT)-1 || r > oh->rbuf.size()) {
             src_undo.end();
             fci_unwind_close(oh);
             fci_set_erf(st, FCIERR_READ_SRC, io_err);
@@ -1161,7 +1163,7 @@ static CDECL BOOL tt_FCIAddFile(void *hfci, char *pszSourceFile, char *pszFileNa
         }
         file_size = next_fsize;
         st->cur_folder.uncomp_bytes = next_folder_bytes;
-        st->cur_folder.pending.insert(st->cur_folder.pending.end(), rbuf.data(), rbuf.data() + r);
+        st->cur_folder.pending.insert(st->cur_folder.pending.end(), oh->rbuf.data(), oh->rbuf.data() + r);
 
         while (st->cur_folder.pending.size() >= FCI_MAX_CHUNK) {
             if (!fci_emit_block(st, st->cur_folder.pending.data(), (uint16_t)FCI_MAX_CHUNK, pfnfcis)) {
@@ -2638,18 +2640,19 @@ BOOL create_comp_obj(DWORD algorithm, COMPRESS_ALLOCATION_ROUTINES_ *routines, v
     PFN_COMPRESS_FREE_ ffn = nullptr;
     void *actx = nullptr;
     if (routines) {
-        if (!tt_mem_readable(routines, sizeof(COMPRESS_ALLOCATION_ROUTINES_))) {
+        COMPRESS_ALLOCATION_ROUTINES_ r{};
+        if (!tt_mem_readable(routines, sizeof(r)) || !tt_peek_copy(&r, routines, sizeof(r))) {
             tt_set_last_error(COMP_ERR_NOACCESS);
             return FALSE;
         }
-        if (!tt_code_callable((const void *)routines->Allocate) ||
-            !tt_code_callable((const void *)routines->Free)) {
+        if (!tt_code_callable((const void *)r.Allocate) ||
+            !tt_code_callable((const void *)r.Free)) {
             tt_set_last_error(COMP_ERR_INVALID_PARAMETER);
             return FALSE;
         }
-        afn = routines->Allocate;
-        ffn = routines->Free;
-        actx = routines->UserContext;
+        afn = r.Allocate;
+        ffn = r.Free;
+        actx = r.UserContext;
     }
 
     /* Invoke custom guest allocator strictly UNLOCKED */
@@ -2802,39 +2805,9 @@ static WINAPI BOOL tt_QueryCompressorInformation(void *CompressorHandle, int Com
     }
 }
 
-static WINAPI BOOL tt_Compress(void *CompressorHandle, const void *UncompressedData, SIZE_T UncompressedDataSize,
-                               void *CompressedBuffer, SIZE_T CompressedBufferSize, SIZE_T *CompressedDataSize)
+static BOOL compress_body(CompObj *co, const void *UncompressedData, SIZE_T UncompressedDataSize,
+                          void *CompressedBuffer, SIZE_T CompressedBufferSize, SIZE_T *CompressedDataSize)
 {
-    auto obj = lookup_comp_obj(CompressorHandle, true);
-    if (!obj) { tt_set_last_error(COMP_ERR_INVALID_HANDLE); return FALSE; }
-    if (!CompressedDataSize) { tt_set_last_error(COMP_ERR_INVALID_PARAMETER); return FALSE; }
-    if (!tt_mem_writable(CompressedDataSize, sizeof(SIZE_T))) { tt_set_last_error(COMP_ERR_NOACCESS); return FALSE; }
-    if (UncompressedDataSize > 0 && !UncompressedData) { tt_set_last_error(COMP_ERR_INVALID_PARAMETER); return FALSE; }
-    if (CompressedBufferSize > 0 && !CompressedBuffer) { tt_set_last_error(COMP_ERR_INVALID_PARAMETER); return FALSE; }
-    if (UncompressedDataSize > COMP_MAX_IO_SIZE) { tt_set_last_error(COMP_ERR_NOT_ENOUGH_MEMORY); return FALSE; }
-    if (UncompressedDataSize > 0 && !tt_mem_readable(UncompressedData, (size_t)UncompressedDataSize)) {
-        tt_set_last_error(COMP_ERR_NOACCESS);
-        return FALSE;
-    }
-
-    /* Optional guest working-buffer allocation strictly UNLOCKED, SEH-unwind safe */
-    CompObj *co = obj.get();
-    CompWorkUnwind *cw = nullptr;
-    if (co->alloc_fn) {
-        cw = new (std::nothrow) CompWorkUnwind{ std::move(obj), nullptr };
-        if (!cw) { tt_set_last_error(COMP_ERR_NOT_ENOUGH_MEMORY); return FALSE; }
-    }
-    tt::UnwindUndo work_undo(cw, comp_unwind_work);
-    CompWorkDone work_done{cw, work_undo};
-    if (cw) {
-        if (!tt_code_callable((const void *)co->alloc_fn)) {
-            tt_set_last_error(COMP_ERR_INVALID_PARAMETER);
-            return FALSE;
-        }
-        { tt::AppCall ac; cw->ptr = co->alloc_fn(co->alloc_ctx, 1024); }
-        if (!cw->ptr) { tt_set_last_error(COMP_ERR_NOT_ENOUGH_MEMORY); return FALSE; }
-    }
-
     pthread_mutex_lock(&co->cfg_lock);
     uint32_t block_size = co->block_size;
     uint32_t level = co->level;
@@ -2874,6 +2847,39 @@ static WINAPI BOOL tt_Compress(void *CompressorHandle, const void *UncompressedD
         memcpy(CompressedBuffer, out_ptr, out_len);
     }
     return TRUE;
+}
+
+static WINAPI BOOL tt_Compress(void *CompressorHandle, const void *UncompressedData, SIZE_T UncompressedDataSize,
+                               void *CompressedBuffer, SIZE_T CompressedBufferSize, SIZE_T *CompressedDataSize)
+{
+    auto obj = lookup_comp_obj(CompressorHandle, true);
+    if (!obj) { tt_set_last_error(COMP_ERR_INVALID_HANDLE); return FALSE; }
+    if (!CompressedDataSize) { tt_set_last_error(COMP_ERR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_writable(CompressedDataSize, sizeof(SIZE_T))) { tt_set_last_error(COMP_ERR_NOACCESS); return FALSE; }
+    if (UncompressedDataSize > 0 && !UncompressedData) { tt_set_last_error(COMP_ERR_INVALID_PARAMETER); return FALSE; }
+    if (CompressedBufferSize > 0 && !CompressedBuffer) { tt_set_last_error(COMP_ERR_INVALID_PARAMETER); return FALSE; }
+    if (UncompressedDataSize > COMP_MAX_IO_SIZE) { tt_set_last_error(COMP_ERR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (UncompressedDataSize > 0 && !tt_mem_readable(UncompressedData, (size_t)UncompressedDataSize)) {
+        tt_set_last_error(COMP_ERR_NOACCESS);
+        return FALSE;
+    }
+
+    if (!obj->alloc_fn)
+        return compress_body(obj.get(), UncompressedData, UncompressedDataSize, CompressedBuffer, CompressedBufferSize, CompressedDataSize);
+
+    /* Optional guest working-buffer allocation strictly UNLOCKED, SEH-unwind safe */
+    auto *cw = new (std::nothrow) CompWorkUnwind{ std::move(obj), nullptr };
+    if (!cw) { tt_set_last_error(COMP_ERR_NOT_ENOUGH_MEMORY); return FALSE; }
+    tt::UnwindUndo work_undo(cw, comp_unwind_work);
+    CompWorkDone work_done{cw, work_undo};
+    CompObj *co = cw->obj.get();
+    if (!tt_code_callable((const void *)co->alloc_fn)) {
+        tt_set_last_error(COMP_ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    { tt::AppCall ac; cw->ptr = co->alloc_fn(co->alloc_ctx, 1024); }
+    if (!cw->ptr) { tt_set_last_error(COMP_ERR_NOT_ENOUGH_MEMORY); return FALSE; }
+    return compress_body(co, UncompressedData, UncompressedDataSize, CompressedBuffer, CompressedBufferSize, CompressedDataSize);
 }
 
 static WINAPI BOOL tt_ResetCompressor(void *CompressorHandle)
@@ -2957,40 +2963,9 @@ static WINAPI BOOL tt_QueryDecompressorInformation(void *DecompressorHandle, int
     }
 }
 
-static WINAPI BOOL tt_Decompress(void *DecompressorHandle, const void *CompressedData, SIZE_T CompressedDataSize,
-                                 void *UncompressedBuffer, SIZE_T UncompressedBufferSize, SIZE_T *UncompressedDataSize)
+static BOOL decompress_body(CompObj *co, const void *CompressedData, SIZE_T CompressedDataSize,
+                            void *UncompressedBuffer, SIZE_T UncompressedBufferSize, SIZE_T *UncompressedDataSize)
 {
-    auto obj = lookup_comp_obj(DecompressorHandle, false);
-    if (!obj) { tt_set_last_error(COMP_ERR_INVALID_HANDLE); return FALSE; }
-    if (!UncompressedDataSize) { tt_set_last_error(COMP_ERR_INVALID_PARAMETER); return FALSE; }
-    if (!tt_mem_writable(UncompressedDataSize, sizeof(SIZE_T))) { tt_set_last_error(COMP_ERR_NOACCESS); return FALSE; }
-    if (CompressedDataSize > 0 && !CompressedData) { tt_set_last_error(COMP_ERR_INVALID_PARAMETER); return FALSE; }
-    if (UncompressedBufferSize > 0 && !UncompressedBuffer) { tt_set_last_error(COMP_ERR_INVALID_PARAMETER); return FALSE; }
-    if (CompressedDataSize == 0) { tt_set_last_error(COMP_ERR_BAD_BUFFER); return FALSE; }
-    if (CompressedDataSize > COMP_MAX_IO_SIZE) { tt_set_last_error(COMP_ERR_NOT_ENOUGH_MEMORY); return FALSE; }
-    if (!tt_mem_readable(CompressedData, (size_t)CompressedDataSize)) {
-        tt_set_last_error(COMP_ERR_NOACCESS);
-        return FALSE;
-    }
-
-    /* Optional guest working-buffer allocation strictly UNLOCKED, SEH-unwind safe */
-    CompObj *co = obj.get();
-    CompWorkUnwind *cw = nullptr;
-    if (co->alloc_fn) {
-        cw = new (std::nothrow) CompWorkUnwind{ std::move(obj), nullptr };
-        if (!cw) { tt_set_last_error(COMP_ERR_NOT_ENOUGH_MEMORY); return FALSE; }
-    }
-    tt::UnwindUndo work_undo(cw, comp_unwind_work);
-    CompWorkDone work_done{cw, work_undo};
-    if (cw) {
-        if (!tt_code_callable((const void *)co->alloc_fn)) {
-            tt_set_last_error(COMP_ERR_INVALID_PARAMETER);
-            return FALSE;
-        }
-        { tt::AppCall ac; cw->ptr = co->alloc_fn(co->alloc_ctx, 1024); }
-        if (!cw->ptr) { tt_set_last_error(COMP_ERR_NOT_ENOUGH_MEMORY); return FALSE; }
-    }
-
     /* raw LZMS decodes exactly UncompressedBufferSize bytes (the caller keeps the original size), in place */
     if (co->raw && co->algo == COMP_ALG_LZMS) {
         DWORD lerr = 0;
@@ -3045,6 +3020,40 @@ static WINAPI BOOL tt_Decompress(void *DecompressorHandle, const void *Compresse
     }
     tt_set_last_error(err);
     return FALSE;
+}
+
+static WINAPI BOOL tt_Decompress(void *DecompressorHandle, const void *CompressedData, SIZE_T CompressedDataSize,
+                                 void *UncompressedBuffer, SIZE_T UncompressedBufferSize, SIZE_T *UncompressedDataSize)
+{
+    auto obj = lookup_comp_obj(DecompressorHandle, false);
+    if (!obj) { tt_set_last_error(COMP_ERR_INVALID_HANDLE); return FALSE; }
+    if (!UncompressedDataSize) { tt_set_last_error(COMP_ERR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_writable(UncompressedDataSize, sizeof(SIZE_T))) { tt_set_last_error(COMP_ERR_NOACCESS); return FALSE; }
+    if (CompressedDataSize > 0 && !CompressedData) { tt_set_last_error(COMP_ERR_INVALID_PARAMETER); return FALSE; }
+    if (UncompressedBufferSize > 0 && !UncompressedBuffer) { tt_set_last_error(COMP_ERR_INVALID_PARAMETER); return FALSE; }
+    if (CompressedDataSize == 0) { tt_set_last_error(COMP_ERR_BAD_BUFFER); return FALSE; }
+    if (CompressedDataSize > COMP_MAX_IO_SIZE) { tt_set_last_error(COMP_ERR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (!tt_mem_readable(CompressedData, (size_t)CompressedDataSize)) {
+        tt_set_last_error(COMP_ERR_NOACCESS);
+        return FALSE;
+    }
+
+    if (!obj->alloc_fn)
+        return decompress_body(obj.get(), CompressedData, CompressedDataSize, UncompressedBuffer, UncompressedBufferSize, UncompressedDataSize);
+
+    /* Optional guest working-buffer allocation strictly UNLOCKED, SEH-unwind safe */
+    auto *cw = new (std::nothrow) CompWorkUnwind{ std::move(obj), nullptr };
+    if (!cw) { tt_set_last_error(COMP_ERR_NOT_ENOUGH_MEMORY); return FALSE; }
+    tt::UnwindUndo work_undo(cw, comp_unwind_work);
+    CompWorkDone work_done{cw, work_undo};
+    CompObj *co = cw->obj.get();
+    if (!tt_code_callable((const void *)co->alloc_fn)) {
+        tt_set_last_error(COMP_ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    { tt::AppCall ac; cw->ptr = co->alloc_fn(co->alloc_ctx, 1024); }
+    if (!cw->ptr) { tt_set_last_error(COMP_ERR_NOT_ENOUGH_MEMORY); return FALSE; }
+    return decompress_body(co, CompressedData, CompressedDataSize, UncompressedBuffer, UncompressedBufferSize, UncompressedDataSize);
 }
 
 static WINAPI BOOL tt_ResetDecompressor(void *DecompressorHandle)

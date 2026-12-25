@@ -213,6 +213,7 @@ static void test_mapi32(void)
             CHECK(pSave(sess, 0, &msg, 0, 0, page) == 0, "MAPISaveMail baseline");
             CHECK(strncmp(page, "TTMAIL-", 7) == 0, "MAPISaveMail id format");
 
+            int saved_ok = 1;
             struct FlipCtx fc = { page, 0, CreateEventW(NULL, TRUE, FALSE, NULL) };
             HANDLE th = CreateThread(NULL, 0, flip_page_thread, &fc, 0, NULL);
             WaitForSingleObject(fc.ready, 2000);
@@ -221,7 +222,9 @@ static void test_mapi32(void)
             for (int i = 0; i < 400; i++) {
                 if (setjmp(g_seh_jmp) == 0) {
                     pFind(sess, 0, NULL, NULL, 0, 0, page);
-                    if ((i & 7) == 0) pSave(sess, 0, &msg, 0, 0, page);
+                    if ((i & 3) == 0) {
+                        if (pSave(sess, 0, &msg, 0, 0, page) == 0) saved_ok++;
+                    }
                 }
             }
             g_catch_av = 0;
@@ -231,6 +234,16 @@ static void test_mapi32(void)
             CloseHandle(th);
             CloseHandle(fc.ready);
             VirtualFree(page, 0, MEM_RELEASE);
+
+            /* Review #1 regression check: failed MAPISaveMail must not orphan phantom messages */
+            int found_cnt = 0;
+            char seed[64] = {0}, next_id[64] = {0};
+            while (pFind(sess, 0, NULL, seed[0] ? seed : NULL, 0, 0, next_id) == 0) {
+                found_cnt++;
+                strcpy(seed, next_id);
+                if (found_cnt > saved_ok + 10) break;
+            }
+            CHECK(found_cnt == saved_ok, "H13R-12 rollback: found %d mails != %d successful saves", found_cnt, saved_ok);
         }
         /* Must not deadlock g_mapi_mu */
         CHECK(pLogoff(sess, 0, 0, 0) == 0, "MAPILogoff after race");
@@ -256,6 +269,11 @@ typedef LONG (WINAPI *pSCardIntroduceReaderW_t)(SCARDCONTEXT_, LPCWSTR, LPCWSTR)
 typedef LONG (WINAPI *pSCardForgetReaderW_t)(SCARDCONTEXT_, LPCWSTR);
 typedef LONG (WINAPI *pSCardLocateCardsW_t)(SCARDCONTEXT_, LPCWSTR, SCARD_READERSTATEW_ *, DWORD);
 typedef LONG (WINAPI *pSCardCancel_t)(SCARDCONTEXT_);
+typedef LONG (WINAPI *pSCardConnectW_t)(SCARDCONTEXT_, LPCWSTR, DWORD, DWORD, ULONG_PTR *, LPDWORD);
+typedef LONG (WINAPI *pSCardDisconnect_t)(ULONG_PTR, DWORD);
+typedef LONG (WINAPI *pSCardSetAttrib_t)(ULONG_PTR, DWORD, const BYTE *, DWORD);
+typedef LONG (WINAPI *pSCardGetTransmitCount_t)(ULONG_PTR, LPDWORD);
+typedef LONG (WINAPI *pSCardListCardsW_t)(SCARDCONTEXT_, const BYTE *, const GUID *, DWORD, LPWSTR, LPDWORD);
 
 struct ScardWaitArg {
     pSCardGetStatusChangeW_t fn;
@@ -286,7 +304,13 @@ static void test_winscard(void)
     pSCardForgetReaderW_t pForget = (pSCardForgetReaderW_t)GetProcAddress(hSc, "SCardForgetReaderW");
     pSCardLocateCardsW_t pLoc = (pSCardLocateCardsW_t)GetProcAddress(hSc, "SCardLocateCardsW");
     pSCardCancel_t pCancel = (pSCardCancel_t)GetProcAddress(hSc, "SCardCancel");
-    if (!pEst || !pRel || !pGsc || !pIntro || !pForget || !pLoc || !pCancel) {
+    pSCardConnectW_t pConn = (pSCardConnectW_t)GetProcAddress(hSc, "SCardConnectW");
+    pSCardDisconnect_t pDisc = (pSCardDisconnect_t)GetProcAddress(hSc, "SCardDisconnect");
+    pSCardSetAttrib_t pSetAttr = (pSCardSetAttrib_t)GetProcAddress(hSc, "SCardSetAttrib");
+    pSCardGetTransmitCount_t pGetTx = (pSCardGetTransmitCount_t)GetProcAddress(hSc, "SCardGetTransmitCount");
+    pSCardListCardsW_t pListCards = (pSCardListCardsW_t)GetProcAddress(hSc, "SCardListCardsW");
+    if (!pEst || !pRel || !pGsc || !pIntro || !pForget || !pLoc || !pCancel ||
+        !pConn || !pDisc || !pSetAttr || !pGetTx || !pListCards) {
         CHECK(0, "winscard exports missing");
         return;
     }
@@ -336,7 +360,12 @@ static void test_winscard(void)
         CHECK(pLoc(ctx, NULL, rg, 1) == 0, "SCardLocateCardsW after H13R-2");
         CHECK((rg->dwEventState & 0x0004u /* SCARD_STATE_UNKNOWN */) != 0, "SCardLocateCardsW unknown state");
 
-        /* Race SCardLocateCardsW and SCardEstablishContext against VirtualProtect */
+        /* Review #4 regression check: race SCardEstablishContext, SCardSetAttrib, SCardGetTransmitCount & SCardListCardsW */
+        pIntro(ctx, L"H13R2AttrReader", L"H13R2AttrDev");
+        ULONG_PTR hCard = 0;
+        DWORD proto = 0;
+        CHECK(pConn(ctx, L"H13R2AttrReader", 3 /* SCARD_SHARE_DIRECT */, 0, &hCard, &proto) == 0 && hCard != 0,
+              "SCardConnectW direct for H13R-2 attr/tx race");
         struct FlipCtx fc = { rg, 0, CreateEventW(NULL, TRUE, FALSE, NULL) };
         HANDLE fth = CreateThread(NULL, 0, flip_page_thread, &fc, 0, NULL);
         WaitForSingleObject(fc.ready, 2000);
@@ -346,12 +375,17 @@ static void test_winscard(void)
             if (setjmp(g_seh_jmp) == 0) {
                 SCARDCONTEXT_ c2 = 0;
                 if (pEst(0, NULL, NULL, (SCARDCONTEXT_ *)rg) == 0) {
-                    /* read back safely */
                     DWORD o2 = 0;
                     VirtualProtect(rg, 4096, PAGE_READWRITE, &o2);
                     c2 = *(SCARDCONTEXT_ *)rg;
                     if (c2) pRel(c2);
                 }
+                if (hCard) {
+                    pSetAttr(hCard, 0x00010100u, (const BYTE *)rg, 16);
+                    pGetTx(hCard, (LPDWORD)rg);
+                }
+                DWORD cch = 0;
+                pListCards(ctx, (const BYTE *)rg, (const GUID *)rg, 1, NULL, &cch);
             }
         }
         g_catch_av = 0;
@@ -360,6 +394,8 @@ static void test_winscard(void)
         WaitForSingleObject(fth, 2000);
         CloseHandle(fth);
         CloseHandle(fc.ready);
+        if (hCard) CHECK(pDisc(hCard, 0) == 0, "SCardDisconnect after attr/tx race");
+        pForget(ctx, L"H13R2AttrReader");
         VirtualFree(rg, 0, MEM_RELEASE);
     }
 
@@ -385,9 +421,12 @@ typedef HANDLE (WINAPI *pDdeAddData_t)(HANDLE, LPBYTE, DWORD, DWORD);
 typedef BOOL (WINAPI *pDdeFreeDataHandle_t)(HANDLE);
 typedef HANDLE (WINAPI *pDdeClientTransaction_t)(LPBYTE, DWORD, HANDLE, HANDLE, UINT, UINT, DWORD, DWORD *);
 typedef BOOL (WINAPI *pDdePostAdvise_t)(DWORD, HANDLE, HANDLE);
+typedef UINT (WINAPI *pDdeGetLastError_t)(DWORD);
 
 static volatile int g_dde_throw_poke = 0;
 static volatile int g_dde_throw_advreq = 0;
+static volatile int g_dde_throw_reg = 0;
+static volatile int g_dde_throw_unreg = 0;
 static volatile LONG g_dde_poke_ok_count = 0;
 
 static HANDLE CALLBACK dde_srv_cb(UINT uType, UINT uFmt, HANDLE hConv, HANDLE hsz1, HANDLE hsz2,
@@ -411,7 +450,11 @@ static HANDLE CALLBACK dde_srv_cb(UINT uType, UINT uFmt, HANDLE hConv, HANDLE hs
 static HANDLE CALLBACK dde_cli_cb(UINT uType, UINT uFmt, HANDLE hConv, HANDLE hsz1, HANDLE hsz2,
                                   HANDLE hData, ULONG_PTR d1, ULONG_PTR d2)
 {
-    (void)uType; (void)uFmt; (void)hConv; (void)hsz1; (void)hsz2; (void)hData; (void)d1; (void)d2;
+    (void)uFmt; (void)hConv; (void)hsz1; (void)hsz2; (void)hData; (void)d1; (void)d2;
+    if (uType == 0x80A2u /* XTYP_REGISTER */ && g_dde_throw_reg)
+        RaiseException(0xE0001308u, 0, 0, NULL);
+    if (uType == 0x80D2u /* XTYP_UNREGISTER */ && g_dde_throw_unreg)
+        RaiseException(0xE0001309u, 0, 0, NULL);
     return (HANDLE)(uintptr_t)0x8000u;
 }
 
@@ -433,8 +476,9 @@ static void test_dde(void)
     pDdeFreeDataHandle_t pFreeData = (pDdeFreeDataHandle_t)GetProcAddress(hU32, "DdeFreeDataHandle");
     pDdeClientTransaction_t pXact = (pDdeClientTransaction_t)GetProcAddress(hU32, "DdeClientTransaction");
     pDdePostAdvise_t pPostAdv = (pDdePostAdvise_t)GetProcAddress(hU32, "DdePostAdvise");
+    pDdeGetLastError_t pGetErr = (pDdeGetLastError_t)GetProcAddress(hU32, "DdeGetLastError");
     if (!pInit || !pUninit || !pMkHsz || !pFreeHsz || !pNameSvc || !pConn || !pDisc ||
-        !pMkData || !pAddData || !pFreeData || !pXact || !pPostAdv) {
+        !pMkData || !pAddData || !pFreeData || !pXact || !pPostAdv || !pGetErr) {
         CHECK(0, "DDEML exports missing");
         return;
     }
@@ -549,6 +593,40 @@ static void test_dde(void)
     pFreeHsz(cli, hItem);
     CHECK(pUninit(cli) != 0, "DdeUninitialize cli2");
     CHECK(pUninit(srv) != 0, "DdeUninitialize srv");
+
+    /* Review #3 regression check: SEH in XTYP_REGISTER (DdeNameService) and XTYP_UNREGISTER (DdeUninitialize)
+     * must not leak held_hszs or wedge DdeInstance as uninitializing=true. */
+    DWORD srv3 = 0, peer3 = 0;
+    CHECK(pInit(&srv3, dde_srv_cb, 0, 0) == 0, "DdeInitializeW srv3");
+    CHECK(pInit(&peer3, dde_cli_cb, 0, 0) == 0, "DdeInitializeW peer3");
+    HANDLE hSvc3 = pMkHsz(srv3, L"H13R4UnregSvc", 1200);
+    g_dde_throw_reg = 1;
+    g_seh_caught = 0;
+    g_seh_tid = GetCurrentThreadId();
+    g_seh_want = 0xE0001308u;
+    if (setjmp(g_seh_jmp) == 0) {
+        pNameSvc(srv3, hSvc3, NULL, 1 /* DNS_REGISTER */);
+    }
+    g_seh_want = 0;
+    g_seh_tid = 0;
+    g_dde_throw_reg = 0;
+    CHECK(g_seh_caught == 1, "H13R-4: DdeNameService XTYP_REGISTER SEH caught");
+
+    g_dde_throw_unreg = 1;
+    g_seh_caught = 0;
+    g_seh_tid = GetCurrentThreadId();
+    g_seh_want = 0xE0001309u;
+    if (setjmp(g_seh_jmp) == 0) {
+        pUninit(srv3);
+    }
+    g_seh_want = 0;
+    g_seh_tid = 0;
+    g_dde_throw_unreg = 0;
+    CHECK(g_seh_caught == 1, "H13R-4: DdeUninitialize XTYP_UNREGISTER SEH caught");
+    /* Instance must be fully erased (not wedged as uninitializing=true) */
+    CHECK(pUninit(srv3) == FALSE, "H13R-4: srv3 already torn down on unwind");
+    CHECK(pGetErr(srv3) == 0x4006u /* DMLERR_INVALIDPARAMETER */, "H13R-4: srv3 absent from instances table");
+    CHECK(pUninit(peer3) != 0, "DdeUninitialize peer3");
 }
 
 /* ================================================================== H13R-5 (cabinet FDI/FCI/Compression) */
@@ -931,9 +1009,18 @@ static void test_mpr(void)
             if (pOpen(2 /* RESOURCE_GLOBALNET */, 0 /* RESOURCETYPE_ANY */, 0, NULL, &he) == 0 && he) {
                 DWORD cnt = 0xFFFFFFFFu;
                 DWORD sz = 2048;
+                DWORD rc = 0xFFFFFFFFu;
                 if (setjmp(g_seh_jmp) == 0) {
-                    if (i & 1) pEnumW(he, &cnt, page, &sz);
-                    else pEnumA(he, &cnt, page, &sz);
+                    if (i & 1) rc = pEnumW(he, &cnt, page, &sz);
+                    else rc = pEnumA(he, &cnt, page, &sz);
+                }
+                /* Review #2 regression check: failed WNetEnumResource must not skip entries (cursor rollback) */
+                if (rc != 0) {
+                    BYTE good[2048];
+                    DWORD gcnt = 0xFFFFFFFFu, gsz = sizeof(good);
+                    DWORD grc = (i & 1) ? pEnumW(he, &gcnt, good, &gsz) : pEnumA(he, &gcnt, good, &gsz);
+                    CHECK(grc == 0 && gcnt >= 1, "H13R-6 rollback: after failed enum (rc=%lu), retry got grc=%lu gcnt=%lu",
+                          (unsigned long)rc, (unsigned long)grc, (unsigned long)gcnt);
                 }
                 CHECK(pClose(he) == 0, "WNetCloseEnum after race");
             }

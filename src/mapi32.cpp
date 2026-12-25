@@ -2942,8 +2942,17 @@ static WINAPI ULONG tt_MAPISaveMail(ULONG_PTR lhSession, ULONG_PTR ulUIParam, Ma
     m.id = idbuf;
     g_mail_store.push_back(std::move(m));
     pthread_mutex_unlock(&g_mapi_mu);
-    if (!tt_poke_copy(lpszMessageID, idbuf, strlen(idbuf) + 1))
+    if (!tt_poke_copy(lpszMessageID, idbuf, strlen(idbuf) + 1)) {
+        pthread_mutex_lock(&g_mapi_mu);
+        for (size_t i = g_mail_store.size(); i-- > 0; ) {
+            if (g_mail_store[i].id == idbuf) {
+                g_mail_store.erase(g_mail_store.begin() + (ptrdiff_t)i);
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_mapi_mu);
         return MAPI_E_FAILURE_SIMPLE;
+    }
     return MAPI_SUCCESS_SUCCESS;
 }
 

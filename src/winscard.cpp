@@ -522,13 +522,25 @@ static LONG list_cards_impl(SCARDCONTEXT_ hContext, LPCBYTE_ pbAtr, const GUID *
     }
     pthread_mutex_unlock(&g_scard_lock);
 
-    if (pbAtr && !tt_mem_readable(pbAtr, 1)) return SCARD_E_INVALID_PARAMETER_;
+    BYTE atr_buf[MAX_ATR_LEN_] = {};
+    size_t atr_avail = 0;
+    if (pbAtr) {
+        if (!tt_mem_readable(pbAtr, 1)) return SCARD_E_INVALID_PARAMETER_;
+        while (atr_avail < MAX_ATR_LEN_ && tt_peek_copy(&atr_buf[atr_avail], pbAtr + atr_avail, 1))
+            atr_avail++;
+        if (atr_avail == 0) return SCARD_E_INVALID_PARAMETER_;
+    }
     /* Per MSDN SCardListCards, cguidInterfaceCount is ignored when rgguidInterfaces is NULL. */
     if (!rgguidInterfaces) cguidInterfaceCount = 0;
+    std::vector<GUID> ifaces;
     if (cguidInterfaceCount > 0) {
         size_t bytes = 0;
-        if (__builtin_mul_overflow((size_t)cguidInterfaceCount, sizeof(GUID), &bytes) ||
+        if (cguidInterfaceCount > 4096u ||
+            __builtin_mul_overflow((size_t)cguidInterfaceCount, sizeof(GUID), &bytes) ||
             !tt_mem_readable(rgguidInterfaces, bytes))
+            return SCARD_E_INVALID_PARAMETER_;
+        ifaces.resize(cguidInterfaceCount);
+        if (!tt_peek_copy(ifaces.data(), rgguidInterfaces, bytes))
             return SCARD_E_INVALID_PARAMETER_;
     }
 
@@ -542,10 +554,10 @@ static LONG list_cards_impl(SCARDCONTEXT_ hContext, LPCBYTE_ pbAtr, const GUID *
     for (const auto &kv : g_card_types) {
         const CardTypeEntry &ct = kv.second;
         if (pbAtr) {
-            if (ct.atr.empty() || !tt_mem_readable(pbAtr, ct.atr.size())) continue;
-            if (!atr_matches(ct, pbAtr)) continue;
+            if (ct.atr.empty() || ct.atr.size() > atr_avail) continue;
+            if (!atr_matches(ct, atr_buf)) continue;
         }
-        if (!interfaces_match(ct, rgguidInterfaces, cguidInterfaceCount)) continue;
+        if (!interfaces_match(ct, ifaces.empty() ? nullptr : ifaces.data(), (DWORD)ifaces.size())) continue;
         out.push_back(kv.first);
     }
     pthread_mutex_unlock(&g_scard_lock);
@@ -937,16 +949,23 @@ static LONG WINAPI tt_SCardEstablishContext(DWORD dwScope, const void *pvReserve
     g_contexts[h] = ctx;
     pthread_mutex_unlock(&g_scard_lock);
     if (!tt_poke(phContext, h)) {
+        ContextObj *to_delete = nullptr;
         pthread_mutex_lock(&g_scard_lock);
         auto it = g_contexts.find(h);
         if (it != g_contexts.end()) {
             ContextObj *d = it->second;
+            d->alive = false;
+            d->cancelled = true;
             g_contexts.erase(it);
-            pthread_mutex_unlock(&g_scard_lock);
-            pthread_cond_destroy(&d->cv);
-            delete d;
-        } else {
-            pthread_mutex_unlock(&g_scard_lock);
+            if (d->waiting > 0)
+                pthread_cond_broadcast(&d->cv);
+            else
+                to_delete = d;
+        }
+        pthread_mutex_unlock(&g_scard_lock);
+        if (to_delete) {
+            pthread_cond_destroy(&to_delete->cv);
+            delete to_delete;
         }
         return SCARD_E_INVALID_PARAMETER_;
     }
@@ -2295,18 +2314,26 @@ static LONG WINAPI tt_SCardGetAttrib(SCARDHANDLE_ hCard, DWORD dwAttrId, BYTE *p
 
 static LONG WINAPI tt_SCardSetAttrib(SCARDHANDLE_ hCard, DWORD dwAttrId, LPCBYTE_ pbAttr, DWORD cbAttrLen)
 {
+    std::vector<BYTE> v;
+    bool attr_ok = (cbAttrLen <= 65536);
+    if (attr_ok && cbAttrLen > 0) {
+        if (!pbAttr || !tt_mem_readable(pbAttr, cbAttrLen)) {
+            attr_ok = false;
+        } else {
+            v.resize(cbAttrLen);
+            if (!tt_peek_copy(v.data(), pbAttr, cbAttrLen)) attr_ok = false;
+        }
+    }
     pthread_mutex_lock(&g_scard_lock);
     auto it = g_cards.find(hCard);
     if (it == g_cards.end()) {
         pthread_mutex_unlock(&g_scard_lock);
         return ERROR_INVALID_HANDLE;
     }
-    if (cbAttrLen > 65536 || (cbAttrLen > 0 && (!pbAttr || !tt_mem_readable(pbAttr, cbAttrLen)))) {
+    if (!attr_ok) {
         pthread_mutex_unlock(&g_scard_lock);
         return SCARD_E_INVALID_PARAMETER_;
     }
-    std::vector<BYTE> v;
-    if (cbAttrLen > 0) v.assign(pbAttr, pbAttr + cbAttrLen);
     it->second->attribs[dwAttrId] = std::move(v);
     pthread_mutex_unlock(&g_scard_lock);
     return SCARD_S_SUCCESS_;
@@ -2320,12 +2347,11 @@ static LONG WINAPI tt_SCardGetTransmitCount(SCARDHANDLE_ hCard, LPDWORD pcTransm
         pthread_mutex_unlock(&g_scard_lock);
         return ERROR_INVALID_HANDLE;
     }
-    if (!pcTransmitCount || !tt_mem_writable(pcTransmitCount, sizeof(DWORD))) {
-        pthread_mutex_unlock(&g_scard_lock);
-        return SCARD_E_INVALID_PARAMETER_;
-    }
-    *pcTransmitCount = it->second->transmit_count;
+    DWORD count = it->second->transmit_count;
     pthread_mutex_unlock(&g_scard_lock);
+    if (!pcTransmitCount || !tt_mem_writable(pcTransmitCount, sizeof(DWORD)) ||
+        !tt_poke(pcTransmitCount, count))
+        return SCARD_E_INVALID_PARAMETER_;
     return SCARD_S_SUCCESS_;
 }
 

@@ -1075,6 +1075,7 @@ static WINAPI DWORD tt_WNetEnumResourceW(HANDLE hEnum, LPDWORD lpcCount, LPVOID 
 
     std::vector<WNetEnumItem> batch;
     size_t used_bytes = 0;
+    size_t old_cursor = 0;
     DWORD need_bytes = 0;
     DWORD early_err = WN_NO_ERROR_;
     {
@@ -1110,6 +1111,7 @@ static WINAPI DWORD tt_WNetEnumResourceW(HANDLE hEnum, LPDWORD lpcCount, LPVOID 
                 count++;
             }
             if (early_err == WN_NO_ERROR_) {
+                old_cursor = es.cursor;
                 batch.assign(es.items.begin() + (ptrdiff_t)es.cursor,
                              es.items.begin() + (ptrdiff_t)(es.cursor + count));
                 es.cursor += count;
@@ -1153,8 +1155,13 @@ static WINAPI DWORD tt_WNetEnumResourceW(HANDLE hEnum, LPDWORD lpcCount, LPVOID 
         arr[i].lpProvider    = put_w(src.provider);
     }
     if ((used_bytes > 0 && !tt_poke_copy(lpBuffer, out.data(), used_bytes)) ||
-        !tt_poke(lpcCount, (DWORD)batch.size()))
+        !tt_poke(lpcCount, (DWORD)batch.size())) {
+        tt::ScopedLock lk(st.mu);
+        auto it = st.enums.find(hEnum);
+        if (it != st.enums.end() && it->second.cursor == old_cursor + batch.size())
+            it->second.cursor = old_cursor;
         return wnet_ret(WN_BAD_POINTER_);
+    }
     return WN_NO_ERROR_;
 }
 
@@ -1182,6 +1189,7 @@ static WINAPI DWORD tt_WNetEnumResourceA(HANDLE hEnum, LPDWORD lpcCount, LPVOID 
     };
     std::vector<AnsiItem> packed;
     size_t used_bytes = 0;
+    size_t old_cursor = 0;
     DWORD need_bytes = 0;
     DWORD early_err = WN_NO_ERROR_;
     {
@@ -1216,8 +1224,10 @@ static WINAPI DWORD tt_WNetEnumResourceA(HANDLE hEnum, LPDWORD lpcCount, LPVOID 
                 used_bytes = next_bytes;
                 packed.push_back(std::move(ai));
             }
-            if (early_err == WN_NO_ERROR_)
+            if (early_err == WN_NO_ERROR_) {
+                old_cursor = es.cursor;
                 es.cursor += packed.size();
+            }
         }
     }
     if (early_err == WN_NO_MORE_ENTRIES_) {
@@ -1254,8 +1264,13 @@ static WINAPI DWORD tt_WNetEnumResourceA(HANDLE hEnum, LPDWORD lpcCount, LPVOID 
         arr[i].lpProvider    = put_a(packed[i].provider);
     }
     if ((used_bytes > 0 && !tt_poke_copy(lpBuffer, out.data(), used_bytes)) ||
-        !tt_poke(lpcCount, (DWORD)packed.size()))
+        !tt_poke(lpcCount, (DWORD)packed.size())) {
+        tt::ScopedLock lk(st.mu);
+        auto it = st.enums.find(hEnum);
+        if (it != st.enums.end() && it->second.cursor == old_cursor + packed.size())
+            it->second.cursor = old_cursor;
         return wnet_ret(WN_BAD_POINTER_);
+    }
     return WN_NO_ERROR_;
 }
 

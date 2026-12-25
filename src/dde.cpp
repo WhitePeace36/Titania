@@ -584,6 +584,44 @@ static void dde_unwind_hsz_pairs(void *p)
     delete pairs;
 }
 
+static void dde_unwind_hsz_vec(void *p)
+{
+    auto *v = (std::vector<HANDLE> *)p;
+    if (!v) return;
+    if (!v->empty()) {
+        pthread_mutex_lock(&dde_lock);
+        for (HANDLE h : *v) hsz_release_internal_ref_locked(h);
+        pthread_mutex_unlock(&dde_lock);
+    }
+    delete v;
+}
+
+struct DdeUninitCleanup {
+    DWORD idInst = 0;
+    std::vector<HANDLE> held_hszs;
+};
+
+static void dde_unwind_uninit(void *p)
+{
+    auto *uc = (DdeUninitCleanup *)p;
+    if (!uc) return;
+    pthread_mutex_lock(&dde_lock);
+    for (HANDLE h : uc->held_hszs) hsz_release_internal_ref_locked(h);
+    for (auto it = strings_by_handle.begin(); it != strings_by_handle.end(); ) {
+        DdeString *s = it->second.get();
+        s->inst_refs.erase(uc->idInst);
+        if (s->total_refs() == 0) {
+            strings_by_lower.erase(s->lower);
+            it = strings_by_handle.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    instances.erase(uc->idInst);
+    pthread_mutex_unlock(&dde_lock);
+    delete uc;
+}
+
 static void dispatch_notifications_unlocked(const std::vector<PendingNotify> &list)
 {
     for (const auto &n : list) {
@@ -1661,12 +1699,15 @@ static WINAPI BOOL tt_DdeUninitialize(DWORD idInst)
 {
     std::vector<HANDLE> to_disconnect;
     std::vector<PendingNotify> unreg_notes;
-    std::vector<HANDLE> held_hszs;
+    auto *uc = new (std::nothrow) DdeUninitCleanup();
+    if (!uc) return FALSE;
+    uc->idInst = idInst;
 
     pthread_mutex_lock(&dde_lock);
     DdeInstance *in = find_inst_or_err_locked(idInst);
     if (!in) {
         pthread_mutex_unlock(&dde_lock);
+        delete uc;
         return FALSE;
     }
     in->uninitializing = true;
@@ -1683,7 +1724,7 @@ static WINAPI BOOL tt_DdeUninitialize(DWORD idInst)
             if (!other || other->uninitializing || other->id == idInst || !other->cb) continue;
             if (other->af_cmd & CBF_SKIP_UNREGISTRATIONS_) continue;
             hsz_add_internal_ref_locked(svc);
-            held_hszs.push_back(svc);
+            uc->held_hszs.push_back(svc);
             PendingNotify n;
             n.target_inst = other->id;
             n.type = XTYP_UNREGISTER_;
@@ -1714,32 +1755,19 @@ static WINAPI BOOL tt_DdeUninitialize(DWORD idInst)
 
     pthread_mutex_unlock(&dde_lock);
 
-    for (HANDLE h : to_disconnect) disconnect_conv_impl(h);
-    if (old_srv_hwnd) {
-        auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW");
-        auto dw  = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "DestroyWindow");
-        if (swl) swl(old_srv_hwnd, -21, 0);
-        if (dw) dw(old_srv_hwnd);
-    }
-    dispatch_notifications_unlocked(unreg_notes);
-
-    pthread_mutex_lock(&dde_lock);
-    for (HANDLE h : held_hszs) hsz_release_internal_ref_locked(h);
-
-    /* Release all HSZ references held by this instance */
-    for (auto it = strings_by_handle.begin(); it != strings_by_handle.end(); ) {
-        DdeString *s = it->second.get();
-        s->inst_refs.erase(idInst);
-        if (s->total_refs() == 0) {
-            strings_by_lower.erase(s->lower);
-            it = strings_by_handle.erase(it);
-        } else {
-            ++it;
+    {
+        tt::UnwindUndo u_uninit(uc, dde_unwind_uninit);
+        for (HANDLE h : to_disconnect) disconnect_conv_impl(h);
+        if (old_srv_hwnd) {
+            auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW");
+            auto dw  = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "DestroyWindow");
+            if (swl) swl(old_srv_hwnd, -21, 0);
+            if (dw) dw(old_srv_hwnd);
         }
+        dispatch_notifications_unlocked(unreg_notes);
+        u_uninit.end();
     }
-
-    instances.erase(idInst);
-    pthread_mutex_unlock(&dde_lock);
+    dde_unwind_uninit(uc);
     return TRUE;
 }
 
@@ -2371,12 +2399,19 @@ static WINAPI HANDLE tt_DdeNameService(DWORD idInst, HANDLE hsz1, HANDLE hsz2, U
     });
     pthread_mutex_unlock(&dde_lock);
 
-    dispatch_notifications_unlocked(notes);
-
-    if (!held_hszs.empty()) {
-        pthread_mutex_lock(&dde_lock);
-        for (HANDLE h : held_hszs) hsz_release_internal_ref_locked(h);
-        pthread_mutex_unlock(&dde_lock);
+    auto *held_heap = held_hszs.empty() ? nullptr : new (std::nothrow) std::vector<HANDLE>(std::move(held_hszs));
+    if (held_heap) {
+        tt::UnwindUndo u_held(held_heap, dde_unwind_hsz_vec);
+        dispatch_notifications_unlocked(notes);
+        u_held.end();
+        dde_unwind_hsz_vec(held_heap);
+    } else {
+        dispatch_notifications_unlocked(notes);
+        if (!held_hszs.empty()) {
+            pthread_mutex_lock(&dde_lock);
+            for (HANDLE h : held_hszs) hsz_release_internal_ref_locked(h);
+            pthread_mutex_unlock(&dde_lock);
+        }
     }
     return dde_true_handle();
 }
