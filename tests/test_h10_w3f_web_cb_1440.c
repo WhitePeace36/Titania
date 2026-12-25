@@ -243,6 +243,64 @@ static HRESULT WINAPI mock_bc_get_bad_obj(void *self, LPOLESTR key, IUnknown **p
     return S_OK;
 }
 
+/* ---- Sparse IUri / IUriPriv mocks for IUriPriv::GetCreateFlags slot 34 check ---- */
+static const GUID kIID_IUriPriv_test = { 0x50295b0c, 0x6b79, 0x4935, { 0xae,0xd8,0x05,0xd8,0x0e,0xc8,0x6a,0x60 } };
+
+typedef struct {
+    const void *lpVtbl;
+    LONG refs;
+    LONG get_create_flags_calls;
+} MockUriPriv;
+
+typedef struct {
+    const void *lpVtbl;
+    LONG refs;
+    MockUriPriv *priv;
+} MockUri;
+
+static HRESULT WINAPI mock_up_qi(void *self, REFIID riid, void **out)
+{ (void)self; (void)riid; if (out) *out = NULL; return E_NOINTERFACE; }
+static ULONG WINAPI mock_up_addref(void *self) { return (ULONG)InterlockedIncrement(&((MockUriPriv *)self)->refs); }
+static ULONG WINAPI mock_up_release(void *self) { return (ULONG)InterlockedDecrement(&((MockUriPriv *)self)->refs); }
+static HRESULT WINAPI mock_up_stub(void *self) { (void)self; return E_NOTIMPL; }
+static HRESULT WINAPI mock_up_get_create_flags(void *self, DWORD *pdwFlags)
+{
+    MockUriPriv *p = (MockUriPriv *)self;
+    InterlockedIncrement(&p->get_create_flags_calls);
+    if (pdwFlags) *pdwFlags = Uri_CREATE_NO_CANONICALIZE;
+    return S_OK;
+}
+
+static HRESULT WINAPI mock_uri_qi(void *self, REFIID riid, void **out)
+{
+    MockUri *u = (MockUri *)self;
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (IsEqualGUID(riid, &kIID_IUriPriv_test) && u->priv) {
+        InterlockedIncrement(&u->priv->refs);
+        *out = u->priv;
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI mock_uri_addref(void *self) { return (ULONG)InterlockedIncrement(&((MockUri *)self)->refs); }
+static ULONG WINAPI mock_uri_release(void *self) { return (ULONG)InterlockedDecrement(&((MockUri *)self)->refs); }
+static HRESULT WINAPI mock_uri_get_prop_bstr(void *self, Uri_PROPERTY prop, BSTR *pbstr, DWORD flags)
+{
+    (void)self; (void)flags;
+    if (!pbstr) return E_POINTER;
+    *pbstr = NULL;
+    if (prop == Uri_PROPERTY_SCHEME_NAME) { *pbstr = SysAllocString(L"http"); return S_OK; }
+    if (prop == Uri_PROPERTY_HOST) { *pbstr = SysAllocString(L"sparse.test"); return S_OK; }
+    if (prop == Uri_PROPERTY_PATH) { *pbstr = SysAllocString(L"/a/b/../c"); return S_OK; }
+    return S_FALSE;
+}
+static HRESULT WINAPI mock_uri_has_prop(void *self, Uri_PROPERTY prop, BOOL *pfHas)
+{ (void)self; (void)prop; if (pfHas) *pfHas = FALSE; return S_OK; }
+static HRESULT WINAPI mock_uri_get_props(void *self, DWORD *pdw)
+{ (void)self; if (pdw) *pdw = 0; return S_OK; }
+static HRESULT WINAPI mock_uri_stub(void *self) { (void)self; return E_NOTIMPL; }
+
 static void test_urlmon_com_probes_and_appcall(void)
 {
     /* ---- CopyStgMedium negative vtable probes ---- */
@@ -446,7 +504,85 @@ static void test_urlmon_com_probes_and_appcall(void)
     CHECK(FindMediaTypeClass((IBindCtx *)&good_bc, mtypes[0], &clsid_out, 0) == S_OK &&
           memcmp(&clsid_out, &clsid_in, sizeof(CLSID)) == 0 && good_bc.get_calls >= 2,
           "FindMediaTypeClass valid guest IBindCtx failed");
+
+    /* Review #2: sparse IBindCtx with NULL slot 12 (RevokeObjectParam) -> RevokeBindStatusCallback returns S_OK on miss */
+    const void *no_revoke_bc_vtbl[13] = {
+        (const void *)mock_unk_qi, (const void *)mock_stm_addref, (const void *)mock_stm_release,
+        (const void *)mock_bc_stub, (const void *)mock_bc_stub, (const void *)mock_bc_stub,
+        (const void *)mock_bc_stub, (const void *)mock_bc_stub, (const void *)mock_bc_stub,
+        (const void *)mock_bc_reg, (const void *)mock_bc_get, (const void *)mock_bc_stub, NULL
+    };
+    MockBindCtx miss_bc = { no_revoke_bc_vtbl, NULL, 0, 0 };
+    CHECK(RevokeBindStatusCallback((IBindCtx *)&miss_bc, (IBindStatusCallback *)&u) == S_OK && miss_bc.get_calls == 1,
+          "RevokeBindStatusCallback sparse IBindCtx (NULL slot 12 on miss) failed");
+
+    /* Review #2: sparse IBindCtx with existing bag & NULL slot 9 (RegisterObjectParam) -> RegisterMediaTypeClass S_OK */
+    const void *no_reg_bc_vtbl[13] = {
+        (const void *)mock_unk_qi, (const void *)mock_stm_addref, (const void *)mock_stm_release,
+        (const void *)mock_bc_stub, (const void *)mock_bc_stub, (const void *)mock_bc_stub,
+        (const void *)mock_bc_stub, (const void *)mock_bc_stub, (const void *)mock_bc_stub,
+        NULL, (const void *)mock_bc_get, (const void *)mock_bc_stub, (const void *)mock_bc_stub
+    };
+    MockBindCtx existing_bag_bc = { no_reg_bc_vtbl, good_bc.param_obj, 0, 0 };
+    const char *mtypes2[1] = { "application/x-titania-h10w10-b" };
+    CHECK(RegisterMediaTypeClass((IBindCtx *)&existing_bag_bc, 1, mtypes2, &clsid_in, 0) == S_OK,
+          "RegisterMediaTypeClass sparse IBindCtx (existing bag, NULL slot 9) failed");
     if (good_bc.param_obj) { IUnknown_Release(good_bc.param_obj); good_bc.param_obj = NULL; }
+
+    /* Review #1: IUriPriv::GetCreateFlags slot 34 exact probe (both NULL slot 34/valid 31 and valid 34/NULL 31) */
+    const void *mock_uri_vtbl[28];
+    for (int i = 0; i < 28; i++) mock_uri_vtbl[i] = (const void *)mock_uri_stub;
+    mock_uri_vtbl[0] = (const void *)mock_uri_qi;
+    mock_uri_vtbl[1] = (const void *)mock_uri_addref;
+    mock_uri_vtbl[2] = (const void *)mock_uri_release;
+    mock_uri_vtbl[3] = (const void *)mock_uri_get_prop_bstr;
+    mock_uri_vtbl[6] = (const void *)mock_uri_has_prop;
+    mock_uri_vtbl[26] = (const void *)mock_uri_get_props;
+
+    /* Case A: valid slot 31, NULL slot 34 -> CreateIUriBuilder must NOT AV */
+    const void *priv_null34_vtbl[35];
+    for (int i = 0; i < 35; i++) priv_null34_vtbl[i] = (const void *)mock_up_stub;
+    priv_null34_vtbl[0] = (const void *)mock_up_qi;
+    priv_null34_vtbl[1] = (const void *)mock_up_addref;
+    priv_null34_vtbl[2] = (const void *)mock_up_release;
+    priv_null34_vtbl[34] = NULL;
+    MockUriPriv priv_null34 = { priv_null34_vtbl, 1, 0 };
+    MockUri uri_null34 = { mock_uri_vtbl, 1, &priv_null34 };
+    IUriBuilder *ub_a = NULL;
+    EXPECT_NO_AV_HR("CreateIUriBuilder IUriPriv NULL slot 34 (valid slot 31)",
+                    CreateIUriBuilder((IUri *)&uri_null34, 0, 0, &ub_a), S_OK);
+    if (ub_a) IUriBuilder_Release(ub_a);
+    CHECK(priv_null34.refs == 1, "priv_null34 refcount leak: %ld", priv_null34.refs);
+
+    /* Case B: NULL slot 31, valid slot 34 -> orig_flags (Uri_CREATE_NO_CANONICALIZE) preserved */
+    const void *priv_valid34_vtbl[35];
+    for (int i = 0; i < 35; i++) priv_valid34_vtbl[i] = (const void *)mock_up_stub;
+    priv_valid34_vtbl[0] = (const void *)mock_up_qi;
+    priv_valid34_vtbl[1] = (const void *)mock_up_addref;
+    priv_valid34_vtbl[2] = (const void *)mock_up_release;
+    priv_valid34_vtbl[31] = NULL;
+    priv_valid34_vtbl[34] = (const void *)mock_up_get_create_flags;
+    MockUriPriv priv_valid34 = { priv_valid34_vtbl, 1, 0 };
+    MockUri uri_valid34 = { mock_uri_vtbl, 1, &priv_valid34 };
+    IUriBuilder *ub_b = NULL;
+    CHECK(CreateIUriBuilder((IUri *)&uri_valid34, 0, 0, &ub_b) == S_OK && ub_b != NULL &&
+          priv_valid34.get_create_flags_calls == 1,
+          "CreateIUriBuilder IUriPriv valid slot 34 (NULL slot 31) calls=%ld", priv_valid34.get_create_flags_calls);
+    if (ub_b) {
+        IUri *built = NULL;
+        CHECK(IUriBuilder_SetFragment(ub_b, L"f") == S_OK, "IUriBuilder SetFragment failed");
+        CHECK(IUriBuilder_CreateUriWithFlags(ub_b, Uri_CREATE_CANONICALIZE, 0x1 /* UriBuilder_USE_ORIGINAL_FLAGS */, 0, 0, &built) == S_OK && built != NULL,
+              "CreateUriWithFlags USE_ORIGINAL_FLAGS failed");
+        if (built) {
+            BSTR path = NULL;
+            CHECK(IUri_GetPath(built, &path) == S_OK && path && wcscmp(path, L"/a/b/../c") == 0,
+                  "CreateUriWithFlags did not preserve Uri_CREATE_NO_CANONICALIZE orig_flags");
+            if (path) SysFreeString(path);
+            IUri_Release(built);
+        }
+        IUriBuilder_Release(ub_b);
+    }
+    CHECK(priv_valid34.refs == 1, "priv_valid34 refcount leak: %ld", priv_valid34.refs);
 }
 
 /* =========================================================================

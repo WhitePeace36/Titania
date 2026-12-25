@@ -3063,7 +3063,7 @@ class UriBuilderObj final : public tt::Com<UriBuilderObj, IUriBuilder_> {
             { tt::AppCall app; qhr = uri->QueryInterface(IID_IUriPriv_, (void **)&priv); }
             if (SUCCEEDED(qhr) && priv) {
                 DWORD cf = 0;
-                if (tt_probe_com_slots(priv, { 31 }, false)) {
+                if (tt_probe_com_slots(priv, { 34 }, false)) {
                     HRESULT cfhr;
                     { tt::AppCall app; cfhr = priv->GetCreateFlags(&cf); }
                     if (SUCCEEDED(cfhr)) { f.has_orig_flags = true; f.orig_flags = cf; }
@@ -11269,7 +11269,7 @@ static WINAPI HRESULT tt_RegisterBindStatusCallback(ttcom::IBindCtx *pBC, IBindS
         *ppBSCBPrev = nullptr;
     }
     if (!pBC || !pBSCb || dwReserved != 0) return E_INVALIDARG_;
-    if (!tt_probe_com_slots(pBC, { 9, 10 }, false)) return E_INVALIDARG_;
+    if (!tt_probe_com_slots(pBC, { 10 }, false)) return E_INVALIDARG_;
 
     char16_t key[] = u"_BSCB_Holder_";
     tt::IUnknown *prev = nullptr;
@@ -11300,6 +11300,10 @@ static WINAPI HRESULT tt_RegisterBindStatusCallback(ttcom::IBindCtx *pBC, IBindS
         }
     }
 
+    if (!tt_probe_com_slots(pBC, { 9 }, false)) {
+        if (prev_bsc && com_vtbl_ok(prev_bsc, 3)) { tt::AppCall app; prev_bsc->Release(); }
+        return E_INVALIDARG_;
+    }
     auto *holder = new (std::nothrow) BindStatusCallbackHolder(pBSCb);
     if (!holder) {
         if (prev_bsc && com_vtbl_ok(prev_bsc, 3)) { tt::AppCall app; prev_bsc->Release(); }
@@ -11319,7 +11323,7 @@ static WINAPI HRESULT tt_RegisterBindStatusCallback(ttcom::IBindCtx *pBC, IBindS
 static WINAPI HRESULT tt_RevokeBindStatusCallback(ttcom::IBindCtx *pBC, IBindStatusCallback_ *pBSCb)
 {
     if (!pBC || !pBSCb) return E_INVALIDARG_;
-    if (!tt_probe_com_slots(pBC, { 10, 12 }, false)) return E_INVALIDARG_;
+    if (!tt_probe_com_slots(pBC, { 10 }, false)) return E_INVALIDARG_;
     char16_t key[] = u"_BSCB_Holder_";
     tt::IUnknown *cur = nullptr;
     HRESULT ghr;
@@ -11335,6 +11339,7 @@ static WINAPI HRESULT tt_RevokeBindStatusCallback(ttcom::IBindCtx *pBC, IBindSta
     }
     if (com_vtbl_ok(cur, 3)) { tt::AppCall app; cur->Release(); }
     if (!match) return E_FAIL_;
+    if (!tt_probe_com_slots(pBC, { 12 }, false)) return E_INVALIDARG_;
     tt::AppCall app;
     return pBC->RevokeObjectParam((WCHAR *)key);
 }
@@ -11860,7 +11865,7 @@ static WINAPI HRESULT tt_RegisterMediaTypeClass(ttcom::IBindCtx *pBC, UINT ctype
         items.emplace_back(to_lower_ascii_str(s), g);
     }
     if (pBC) {
-        if (!tt_probe_com_slots(pBC, { 9, 10 }, false)) return E_POINTER;
+        if (!tt_probe_com_slots(pBC, { 10 }, false)) return E_POINTER;
         static const char16_t kBagKey[] = u"_TT_MEDIA_TYPE_CLASSES_";
         tt::IUnknown *unk = nullptr;
         IMediaTypeClassBag_ *bag = nullptr;
@@ -11871,6 +11876,7 @@ static WINAPI HRESULT tt_RegisterMediaTypeClass(ttcom::IBindCtx *pBC, UINT ctype
             if (tt_probe_com_slots(unk, { 2 }, false)) { tt::AppCall app; unk->Release(); }
         }
         if (!bag) {
+            if (!tt_probe_com_slots(pBC, { 9 }, false)) return E_POINTER;
             MediaTypeClassBagImpl *nb = new (std::nothrow) MediaTypeClassBagImpl();
             if (!nb) return E_OUTOFMEMORY_;
             tt::UnwindUndo drop_nb(nb, [](void *p) { ((MediaTypeClassBagImpl *)p)->Release(); }, true);
