@@ -13,6 +13,7 @@
 #include "frame_trace.h"
 #include "nt_io.h"
 #include "console_session.h"
+#include "util/muldiv64.h"
 #include "util/apc_hold.h"
 #include "util/filetime.h"
 #include "util/count_lock.h"
@@ -1883,10 +1884,12 @@ static TT_AI const struct timespec *nt_timeout_val_to_rel(LONGLONG v, struct tim
     if (v < 0) rel = 0 - (uint64_t)v;   /* unsigned: INT64_MIN has no positive counterpart */
     else if (v == 0) { ts->tv_sec = 0; ts->tv_nsec = 0; return ts; }
     else rel = tt_kuser_until_100ns((uint64_t)v);   /* (its end: tt_kuser_reach) */
+    uint32_t rem;
+    uint64_t sec = tt_div64_32(rel, 10000000u, &rem);   /* no libgcc division on i386 (H9A-5) */
     /* "forever" (INT64_MIN or far-future): cap before 32-bit time_t or 64-bit ktime_t can wrap. */
-    if (rel / 10000000 >= (sizeof(time_t) == 4 ? 0x3FFFFFFFull : 0x100000000ull)) return NULL;
-    ts->tv_sec = (time_t)(rel / 10000000);
-    ts->tv_nsec = (long)(rel % 10000000) * 100;
+    if (sec >= (sizeof(time_t) == 4 ? 0x3FFFFFFFull : 0x100000000ull)) return NULL;
+    ts->tv_sec = (time_t)sec;
+    ts->tv_nsec = (long)rem * 100;
     return ts;
 }
 /* *v: the timeout, read once, for nt_timed_out */
@@ -1923,9 +1926,11 @@ struct tt_wait_deadline {
 };
 static WINAPI __attribute__((noinline, cold)) void deadline_rearm_qpc(struct timespec *mono, uint64_t rem_100ns)
 {
+    uint32_t rem;
+    uint64_t sec = tt_div64_32(rem_100ns, 10000000u, &rem);   /* no libgcc division on i386 (H9A-5) */
     ms_now(mono);
-    mono->tv_sec += (time_t)(rem_100ns / 10000000ull);
-    mono->tv_nsec += (long)((rem_100ns % 10000000ull) * 100ull);
+    mono->tv_sec += (time_t)sec;
+    mono->tv_nsec += (long)rem * 100;
     if (mono->tv_nsec >= 1000000000L) { mono->tv_sec++; mono->tv_nsec -= 1000000000L; }
 }
 /* Anchor a relative wait deadline on BOTH CLOCK_MONOTONIC (for FUTEX_WAIT_BITSET) and QPC/GetTickCount64
@@ -2902,7 +2907,9 @@ static WINAPI __attribute__((noinline)) void wait_slice(struct timespec *end, bo
     ms_now(end);
     int64_t now = (int64_t)end->tv_sec * 1000000000 + end->tv_nsec, at = now + (mutex ? 100000000 : TT_DUE_MAX_SLEEP_NS);
     if (timer_due < at) at = timer_due;
-    end->tv_sec = (time_t)(at / 1000000000); end->tv_nsec = (long)(at % 1000000000);
+    if (at < 0) at = 0;   /* long past: as good as now */
+    uint32_t ns;
+    end->tv_sec = (time_t)tt_div64_32((uint64_t)at, 1000000000u, &ns); end->tv_nsec = (long)ns;   /* no libgcc division on i386 (H9A-5) */
 }
 /* the next due time of those timers among objs that nobody else watches */
 static WINAPI __attribute__((noinline)) int64_t timers_look(tt_object **objs, DWORD count, uint32_t stops)
@@ -5680,15 +5687,19 @@ static WINAPI BOOL tt_InitializeCriticalSectionAndSpinCount(CRITICAL_SECTION *cs
 /* RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO: a real RTL_CRITICAL_SECTION_DEBUG block (Wine's DLLs name
  * their locks through DebugInfo->Spare[0]). Ours carry a tag so DeleteCriticalSection frees only them. */
 #define CS_DEBUG_TAG 0x5454435344424755ull   /* "UGBDSCTT" */
-static WINAPI BOOL tt_InitializeCriticalSectionEx(CRITICAL_SECTION *cs, DWORD spin, DWORD flags)
+TT_COLD_FN static uintptr_t cs_debug_info_slow(uintptr_t csp, uintptr_t)
+{
+    CRITICAL_SECTION *cs = (CRITICAL_SECTION *)csp;
+    uint64_t *d = (uint64_t *)calloc(1, 64 + 8);
+    if (d) { ((void **)d)[1] = cs; d[8] = CS_DEBUG_TAG; cs->DebugInfo = d; }   /* CriticalSection at offset sizeof(void *) */
+    return 0;
+}
+static WINAPI TT_NOSP BOOL tt_InitializeCriticalSectionEx(CRITICAL_SECTION *cs, DWORD spin, DWORD flags)
 {
     /* the spin count's high byte holds the RTL_CRITICAL_SECTION_FLAG_* bits: Ex takes them only in flags (Win11 26100) */
     if (!cs || (spin & 0xFF000000u) || (flags & 0xE0000000u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt_InitializeCriticalSectionAndSpinCount(cs, spin ? spin : 4000);
-    if (flags & 0x10000000) {
-        uint64_t *d = (uint64_t *)calloc(1, 64 + 8);
-        if (d) { ((void **)d)[1] = cs; d[8] = CS_DEBUG_TAG; cs->DebugInfo = d; }   /* CriticalSection at offset sizeof(void *) */
-    }
+    if (flags & 0x10000000) TT_COLD_CALL(cs_debug_info_slow, cs, 0);   /* calloc: a SysV call would save xmm6-15 on every call (H9A-12) */
     return TRUE;
 }
 TT_COLD_FN static uintptr_t cs_delete_debug_slow(uintptr_t csp, uintptr_t dp)

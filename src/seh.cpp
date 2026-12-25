@@ -3165,7 +3165,8 @@ static __attribute__((noinline, cold)) bool eh_wrapped(const void *ret, uintptr_
     return fe && !virtual_unwind(UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER, base, c.Rip, fe, &c, &data, &frame, NULL, NULL, &ok) && ok && c.Rip == (DWORD64)tt_eh_call_ret;
 }
 /* crt: the C runtime's export, which destroys a C++ exception object before it unwinds to an __except; ntdll's does not */
-static EXCEPTION_DISPOSITION c_specific_handler(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc, bool crt, const void *ret, uintptr_t sp)
+/* WINAPI: the two exports jump here without saving xmm6-15 (H9A-12) */
+static WINAPI EXCEPTION_DISPOSITION c_specific_handler(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc, bool crt, const void *ret, uintptr_t sp)
 {
     uintptr_t *low = ret == tt_eh_call_ret || eh_wrapped(ret, sp) ? tt_eh_low() : &dstack_low_none;   /* else: the program's own handler called this one */
     SCOPE_TABLE *t = ((SCOPE_TABLE*)dc->HandlerData);

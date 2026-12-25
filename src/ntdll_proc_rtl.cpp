@@ -1636,12 +1636,19 @@ static WINAPI NTSTATUS tt_RtlRegisterAvailableCpusChangeNotification(HANDLE proc
 static WINAPI void tt_RtlUnregisterAvailableCpusChangeNotification(void *reg) { (void)reg; }
 
 extern bool tt_kuser_page(void);
-static WINAPI ULONG tt_RtlGetActiveConsoleId(void)
+TT_COLD_FN static uintptr_t kuser_u32_slow(uintptr_t a, uintptr_t dflt)
 {
-    uint32_t v = 1u;
-    if (tt_kuser_page() && tt_peek_u32((const void *)(uintptr_t)0x7FFE02D8u, &v)) return v;
-    return 1u;
+    uint32_t v;
+    return tt_kuser_page() && tt_peek_u32((const void *)a, &v) ? v : dflt;
 }
+/* a word of KUSER_SHARED_DATA, without a SysV call on the way (H9A-12) */
+static inline __attribute__((always_inline)) ULONG kuser_u32(uintptr_t a, ULONG dflt)
+{
+    uint32_t v;
+    if (__builtin_expect(__atomic_load_n(&tt_kuser_mapped, __ATOMIC_ACQUIRE), 1) && tt_peek_u32((const void *)a, &v)) return v;
+    return (ULONG)TT_COLD_CALL(kuser_u32_slow, a, dflt);
+}
+static WINAPI TT_NOSP ULONG tt_RtlGetActiveConsoleId(void) { return kuser_u32(0x7FFE02D8u, 1u); }
 static WINAPI ULONG tt_RtlGetConsoleSessionForegroundProcessId(void) { return tt_win_id(tt_self_pid()); }
 extern "C" WINAPI DWORD tt_current_cpu_rdtscp_ms(void);
 static WINAPI TT_NOSP ULONG tt_RtlGetCurrentProcessorNumber(void) { return tt_current_cpu_rdtscp_ms(); }
@@ -1654,12 +1661,7 @@ static WINAPI TT_NOSP USHORT tt_RtlGetCurrentThreadPrimaryGroup(void)
 }
 static WINAPI NTSTATUS tt_RtlGetSessionProperties(ULONG flags, ULONG *props)
 { (void)flags; if (!props) return ST_INVALID_PARAMETER; *props = 0; return ST_SUCCESS; }
-static WINAPI ULONG tt_RtlGetSuiteMask(void)
-{
-    uint32_t v = 0x00000100u; /* VER_SUITE_SINGLEUSERTS */
-    if (tt_kuser_page() && tt_peek_u32((const void *)(uintptr_t)0x7FFE02D0u, &v)) return v;
-    return 0x00000100u;
-}
+static WINAPI TT_NOSP ULONG tt_RtlGetSuiteMask(void) { return kuser_u32(0x7FFE02D0u, 0x100u /* VER_SUITE_SINGLEUSERTS */); }
 static WINAPI NTSTATUS tt_RtlGetSystemGlobalData(ULONG id, void *buf, ULONG size)
 { (void)id; if (!buf || !size) return ST_INVALID_PARAMETER; memset(buf, 0, size); return ST_SUCCESS; }
 
@@ -1945,9 +1947,9 @@ static WINAPI NTSTATUS tt_RtlSetProxiedProcessId(ULONG pid)
     else { tt::ScopedLock l(g_proc_rtl_ext_mu); g_proxied_pid = pid; }
     return ST_SUCCESS;
 }
-static WINAPI void tt_RtlSetThreadSubProcessTag(void *tag)
+static WINAPI TT_NOSP void tt_RtlSetThreadSubProcessTag(void *tag)
 {
-    if (tt_thread_has_teb()) *(void *volatile *)(tt_teb() + TEB_SUBPROC_TAG_OFF) = tag;
+    if (tt_thread_has_teb_ms()) *(void *volatile *)(tt_teb() + TEB_SUBPROC_TAG_OFF) = tag;
     else g_thr_subproc_tag = tag;
 }
 static WINAPI NTSTATUS tt_RtlGetThreadWorkOnBehalfTicket(ULONG64 *ticket, ULONG *flags)

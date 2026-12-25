@@ -18,6 +18,7 @@
  */
 #include "titania.h"
 #include "frame_trace.h"
+#include "util/muldiv64.h"
 #include "util/handle_rights.h"
 #include "util/sa_copy.h"
 #include "util/filetime.h"
@@ -462,7 +463,8 @@ DWORD timeout_val_ms(int64_t v)
 {
     uint64_t d = nt_timeout_rel_100ns(v);
     if (!d) return 0;
-    uint64_t ms = (d + 9999) / 10000;
+    uint32_t rem;
+    uint64_t ms = tt_div64_32(d + 9999, 10000u, &rem);   /* no libgcc division on i386 (H9A-5) */
     return ms >= INFINITE ? INFINITE : (DWORD)ms;   /* more than 49 days: no timeout */
 }
 /* ... -> dual-anchored deadline (CLOCK_MONOTONIC + QPC/GetTickCount64) so negative-ppm TSC slew
@@ -488,10 +490,12 @@ obj_deadline obj_deadline_make(int64_t v)
     if (!d) return { mono_ns(), 0, false, 0 };
     /* beyond what the clock holds (the deadline's seconds must fit a 32-bit time_t on i386, and d * 100
      * overflowed before that): no deadline */
-    if (d / 10000000 >= 0x40000000) return { -1, 0, false, 0 };
+    uint32_t rem;
+    uint64_t sec = tt_div64_32(d, 10000000u, &rem);   /* no libgcc division on i386 (H9A-5) */
+    if (sec >= 0x40000000) return { -1, 0, false, 0 };
     uint64_t q0 = tt_qpc_fast_100ns();
     uint64_t qt = q0 + d;
-    int64_t add_ns = (int64_t)(d / 10000000ull) * 1000000000LL + (int64_t)(d % 10000000ull) * 100LL;
+    int64_t add_ns = (int64_t)sec * 1000000000LL + (int64_t)rem * 100LL;
     return { mono_ns() + add_ns, qt, qt >= q0, v > 0 ? v : 0 };
 }
 bool obj_deadline_expired(obj_deadline &dl, bool mono_expired)
@@ -501,10 +505,9 @@ bool obj_deadline_expired(obj_deadline &dl, bool mono_expired)
     if (!dl.has_qpc) return obj_deadline_reached(dl);
     uint64_t qnow = tt_qpc_fast_100ns();
     if (qnow >= dl.qpc_target) return obj_deadline_reached(dl);
-    uint64_t rem = dl.qpc_target - qnow;
-    int64_t add_ns = rem / 10000000ull >= 0x40000000ull
-        ? (int64_t)0x3FFFFFFFull * 1000000000LL
-        : (int64_t)(rem / 10000000ull) * 1000000000LL + (int64_t)(rem % 10000000ull) * 100LL;
+    uint32_t rem;
+    uint64_t sec = tt_div64_32(dl.qpc_target - qnow, 10000000u, &rem);   /* no libgcc division on i386 (H9A-5) */
+    int64_t add_ns = sec >= 0x40000000ull ? (int64_t)0x3FFFFFFFull * 1000000000LL : (int64_t)sec * 1000000000LL + (int64_t)rem * 100LL;
     dl.mono_ns = mono_ns() + add_ns;
     return false;
 }
@@ -513,7 +516,8 @@ bool futex_wait_until(uint32_t *word, uint32_t val, obj_deadline &dl)
 {
     if (dl.mono_ns < 0) { tt_wait_syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, val, NULL, NULL, 0); return true; }
     if (obj_deadline_expired(dl, false)) return false;
-    struct timespec abs = { (time_t)(dl.mono_ns / 1000000000), (long)(dl.mono_ns % 1000000000) };
+    uint32_t ns;
+    struct timespec abs = { (time_t)tt_div64_32((uint64_t)dl.mono_ns, 1000000000u, &ns), (long)ns };   /* mono_ns >= 0 here */
     long r = tt_wait_syscall(SYS_futex, word, FUTEX_WAIT_BITSET_PRIVATE, val, &abs, NULL, FUTEX_BITSET_MATCH_ANY);
     if (r < 0 && errno == ETIMEDOUT) return !obj_deadline_expired(dl, true);
     return true;
@@ -2628,8 +2632,8 @@ ACCESS_MASK keyed_rights(ACCESS_MASK a)
     a &= 0x1F0003;
     return a ? a : 0x00800000 /* TT_ACCESS_NONE */;
 }
-/* meet a thread of the other kind waiting on key, or wait for one */
-NTSTATUS keyed_op(HANDLE h, const void *key, BOOLEAN alertable, const LONGLONG *timeout, bool release)
+/* meet a thread of the other kind waiting on key, or wait for one; WINAPI: the two exports jump here without saving xmm6-15 (H9A-12) */
+static WINAPI NTSTATUS keyed_op(HANDLE h, const void *key, BOOLEAN alertable, const LONGLONG *timeout, bool release)
 {
     /* Windows 10/11 ntoskrnl!NtWaitForKeyedEvent/NtReleaseKeyedEvent precedence:
      * 1. Odd key -> STATUS_INVALID_PARAMETER_1

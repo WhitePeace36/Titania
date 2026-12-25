@@ -616,7 +616,7 @@ static WINAPI void *tt_CreateFiberEx(SIZE_T commit, SIZE_T reserve, DWORD flags,
 }
 static WINAPI void *tt_CreateFiber(SIZE_T stack, void (WINAPI *proc)(void *), void *param) { return tt_CreateFiberEx(stack, 0, 0, proc, param); }
 
-static WINAPI void tt_SwitchToFiber(void *target)
+static WINAPI __attribute__((no_stack_protector)) void tt_SwitchToFiber(void *target)
 {
     tt_fiber *to = (tt_fiber *)target, *from = current();
     if (!to || to->magic != FIBER_MAGIC || !from || from == to) return;

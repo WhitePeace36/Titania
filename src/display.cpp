@@ -1203,6 +1203,24 @@ void tt_display_adapter_info(tt_display_adapter *a)
     tt_display_adapters(list);
     *a = list[0];
 }
+/* the first adapter's LUID for calls that come every frame (dcomp's statistics): no lock, no copy of the adapters, no sysfs
+ * (H9P-8); looked up again when the monitors change */
+void tt_display_primary_luid(DWORD *low, LONG *high)
+{
+    static uint64_t luid, luid_topo;   /* low | high << 32; the topology + 1 it is for (0: none yet) */
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    uint64_t topo = (uint64_t)tt_user_monitor_topology() + 1;
+    if (__builtin_expect(__atomic_load_n(&luid_topo, __ATOMIC_ACQUIRE) != topo, 0)) {
+        tt_display_adapter a;
+        tt_display_adapter_info(&a);
+        tt::ScopedLock l(mu);
+        __atomic_store_n(&luid, (uint64_t)a.luid_low | (uint64_t)(uint32_t)a.luid_high << 32, __ATOMIC_RELAXED);
+        __atomic_store_n(&luid_topo, topo, __ATOMIC_RELEASE);
+    }
+    uint64_t v = __atomic_load_n(&luid, __ATOMIC_RELAXED);
+    *low = (DWORD)v;
+    *high = (LONG)(uint32_t)(v >> 32);
+}
 
 std::string tt_display_monitor_id(const tt_display_mon &m)
 {

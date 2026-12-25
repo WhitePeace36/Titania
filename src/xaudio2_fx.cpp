@@ -777,10 +777,47 @@ enum : UINT32 { X3D_MATRIX = 1, X3D_DELAY = 2, X3D_LPF_DIRECT = 4, X3D_LPF_REVER
                 X3D_EMITTER_ANGLE = 0x40, X3D_ZEROCENTER = 0x10000, X3D_REDIRECT_TO_LFE = 0x20000 };
 constexpr float X3D_PI = 3.14159265358979f;
 
+/* libm's sqrtf, sinf, cosf, atan2f and acosf are SysV calls per emitter, channel and frame (H9A-11). Inline: SSE square roots,
+ * double polynomials (error < 1e-11 before the rounding to float) */
+float sqrt_(float v) { return _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(v))); }
+double sqrtd(double v) { return _mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(v))); }
+void sincos_(float x, float *s, float *c)
+{
+    double q = x * 0.63661977236758134, aq = q < 0 ? -q : q;   /* quadrants: x / (pi / 2) */
+    int k = aq < 1e9 ? (int)(q + (q < 0 ? -0.5 : 0.5)) : 0;    /* NaN and infinities stay NaN below */
+    double r = (x - k * 1.5707963267948966) - k * 6.123233995736766e-17, r2 = r * r;
+    double sn = r * (1 + r2 * (-1.0 / 6 + r2 * (1.0 / 120 + r2 * (-1.0 / 5040 + r2 * (1.0 / 362880 + r2 * (-1.0 / 39916800))))));
+    double cs = 1 + r2 * (-0.5 + r2 * (1.0 / 24 + r2 * (-1.0 / 720 + r2 * (1.0 / 40320 + r2 * (-1.0 / 3628800 + r2 * (1.0 / 479001600))))));
+    double sv[4] = { sn, cs, -sn, -cs };
+    *s = (float)sv[k & 3];
+    *c = (float)sv[(k + 1) & 3];
+}
+/* atan of t >= 0: two halvings (atan t = 2 atan(t / (1 + sqrt(1 + t^2)))) leave t <= tan(pi/16) for the series */
+double atan_pos(double t)
+{
+    bool inv = t > 1;
+    if (inv) t = 1 / t;
+    t = t / (1 + sqrtd(1 + t * t));
+    t = t / (1 + sqrtd(1 + t * t));
+    double t2 = t * t;
+    double a = 4 * t * (1 + t2 * (-1.0 / 3 + t2 * (1.0 / 5 + t2 * (-1.0 / 7 + t2 * (1.0 / 9 + t2 * (-1.0 / 11 + t2 * (1.0 / 13 + t2 * (-1.0 / 15))))))));
+    return inv ? 1.5707963267948966 - a : a;
+}
+/* atan2 with C's signs (atan2(+-0, -0) = +-pi) */
+float atan2_(double y, double x)
+{
+    double ay = y < 0 ? -y : y, ax = x < 0 ? -x : x;
+    double a = ax == 0 && ay == 0 ? 0 : atan_pos(ay / ax);
+    if (__builtin_signbit(x)) a = 3.141592653589793 - a;
+    return (float)(__builtin_signbit(y) ? -a : a);
+}
+float acos_(float x) { return atan2_(sqrtd((1.0 - x) * (1.0 + x)), x); }   /* x in [-1, 1] */
+float clamp(float v, float lo, float hi) { return !(v < hi) ? hi : v < lo ? lo : v; }   /* NaN: hi, as fmaxf(lo, fminf(hi, v)) */
+
 X3DVEC sub(X3DVEC a, X3DVEC b) { return { a.x - b.x, a.y - b.y, a.z - b.z }; }
 float dot(X3DVEC a, X3DVEC b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 X3DVEC cross(X3DVEC a, X3DVEC b) { return { a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x }; }
-float len(X3DVEC a) { return sqrtf(dot(a, a)); }
+float len(X3DVEC a) { return sqrt_(dot(a, a)); }
 X3DVEC scale(X3DVEC a, float s) { return { a.x * s, a.y * s, a.z * s }; }
 X3DVEC norm(X3DVEC a) { float l = len(a); return l > 1e-7f ? scale(a, 1.0f / l) : X3DVEC{ 0, 0, 0 }; }
 
@@ -831,9 +868,10 @@ void pan(float a, const float *az, const bool *skip, UINT32 n, float gain, float
     }
     if (best_l < 0 && best_r < 0) return;
     if (best_l < 0 || best_r < 0 || best_l == best_r) { out[best_l >= 0 ? best_l : best_r] += gain; return; }
-    float span = dl + dr, t = span > 0 ? dl / span : 0.5f;
-    out[best_l] += gain * cosf(t * X3D_PI / 2);
-    out[best_r] += gain * sinf(t * X3D_PI / 2);
+    float span = dl + dr, t = span > 0 ? dl / span : 0.5f, s, c;
+    sincos_(t * X3D_PI / 2, &s, &c);
+    out[best_l] += gain * c;
+    out[best_r] += gain * s;
 }
 } // namespace
 
@@ -857,7 +895,7 @@ static bool x3d_curve_ok(const X3DAUDIO_DISTANCE_CURVE *c)
            tt_mem_readable(c->pPoints, bytes);
 }
 
-static CDECL void tt_X3DAudioCalculate(const BYTE *handle, const X3DAUDIO_LISTENER *l, const X3DAUDIO_EMITTER *e, UINT32 flags, X3DAUDIO_DSP_SETTINGS *dsp)
+static CDECL __attribute__((no_stack_protector)) void tt_X3DAudioCalculate(const BYTE *handle, const X3DAUDIO_LISTENER *l, const X3DAUDIO_EMITTER *e, UINT32 flags, X3DAUDIO_DSP_SETTINGS *dsp)
 {
     if (!handle || !l || !e || !dsp) return;
     if (!tt_mem_readable(handle, sizeof(X3DHandle)) || !tt_mem_readable(l, sizeof(*l)) ||
@@ -877,13 +915,13 @@ static CDECL void tt_X3DAudioCalculate(const BYTE *handle, const X3DAUDIO_LISTEN
     X3DVEC to_listener = norm(scale(d, -1.0f)), to_emitter = norm(d);
     float cone_vol = 1, cone_lpf = 1, cone_rev = 1;
     if (e->pCone && tt_mem_readable(e->pCone, sizeof(*e->pCone)) && dist > 0) {
-        float a = acosf(fmaxf(-1, fminf(1, dot(norm(e->OrientFront), to_listener))));
+        float a = acos_(clamp(dot(norm(e->OrientFront), to_listener), -1, 1));
         cone_vol *= cone_value(e->pCone, a, e->pCone->InnerVolume, e->pCone->OuterVolume);
         cone_lpf *= cone_value(e->pCone, a, e->pCone->InnerLPF, e->pCone->OuterLPF);
         cone_rev *= cone_value(e->pCone, a, e->pCone->InnerReverb, e->pCone->OuterReverb);
     }
     if (l->pCone && tt_mem_readable(l->pCone, sizeof(*l->pCone)) && dist > 0) {
-        float a = acosf(fmaxf(-1, fminf(1, dot(front, to_emitter))));
+        float a = acos_(clamp(dot(front, to_emitter), -1, 1));
         cone_vol *= cone_value(l->pCone, a, l->pCone->InnerVolume, l->pCone->OuterVolume);
         cone_lpf *= cone_value(l->pCone, a, l->pCone->InnerLPF, l->pCone->OuterLPF);
         cone_rev *= cone_value(l->pCone, a, l->pCone->InnerReverb, l->pCone->OuterReverb);
@@ -896,7 +934,7 @@ static CDECL void tt_X3DAudioCalculate(const BYTE *handle, const X3DAUDIO_LISTEN
             tt::checked_mul((size_t)src, (size_t)dsp->DstChannelCount, &mat_elems) &&
             tt::checked_mul(mat_elems, sizeof(float), &mat_bytes) &&
             tt_mem_writable(dsp->pMatrixCoefficients, mat_bytes)) {
-            for (UINT32 i = 0; i < n; i++) skip[i] = lfe[i] || ((flags & X3D_ZEROCENTER) && az[i] == 0 && (h.mask & 4) && i == (UINT32)__builtin_popcount(h.mask & 3));
+            for (UINT32 i = 0; i < n; i++) skip[i] = lfe[i] || ((flags & X3D_ZEROCENTER) && az[i] == 0 && (h.mask & 4) && i == (h.mask & 1) + (h.mask >> 1 & 1));
             float *m = dsp->pMatrixCoefficients;
             memset(m, 0, mat_bytes);
             float lfe_gain = x3d_curve_ok(e->pLFECurve) ? curve(e->pLFECurve, nd, nullptr, 0) : att;
@@ -905,23 +943,24 @@ static CDECL void tt_X3DAudioCalculate(const BYTE *handle, const X3DAUDIO_LISTEN
             for (UINT32 s = 0; s < src; s++) {
                 X3DVEC p = d;
                 if (src > 1) {   /* multichannel emitters: channels on a circle around the emitter */
-                    float ca = az_ok ? e->pChannelAzimuths[s] : 0;
-                    p = { d.x + (eright.x * sinf(ca) + efront.x * cosf(ca)) * e->ChannelRadius, d.y + (eright.y * sinf(ca) + efront.y * cosf(ca)) * e->ChannelRadius,
-                          d.z + (eright.z * sinf(ca) + efront.z * cosf(ca)) * e->ChannelRadius };
+                    float ca = az_ok ? e->pChannelAzimuths[s] : 0, sn, cs;
+                    sincos_(ca, &sn, &cs);
+                    p = { d.x + (eright.x * sn + efront.x * cs) * e->ChannelRadius, d.y + (eright.y * sn + efront.y * cs) * e->ChannelRadius,
+                          d.z + (eright.z * sn + efront.z * cs) * e->ChannelRadius };
                     if (az_ok && e->pChannelAzimuths[s] == 2 * X3D_PI) {   /* X3DAUDIO_2PI: an LFE channel */
                         for (UINT32 k = 0; k < n && k < dsp->DstChannelCount; k++) if (lfe[k]) m[(size_t)k * src + s] = lfe_gain;
                         continue;
                     }
                 }
                 float tmp[18] = {}, x = dot(p, right), z = dot(p, front), pl = len(p);
-                float a = atan2f(x, z), gain = att * cone_vol;
+                float a = atan2_(x, z), gain = att * cone_vol;
                 float inner = e->InnerRadius > 0 && pl < e->InnerRadius ? 1.0f - pl / e->InnerRadius : 0.0f;   /* inside: spread over all speakers */
                 if (pl > 1e-6f) pan(a, az, skip, n, gain * (1.0f - inner), tmp);
                 else inner = 1.0f;
                 if (inner > 0) {
                     UINT32 cnt = 0;
                     for (UINT32 k = 0; k < n; k++) cnt += !skip[k];
-                    for (UINT32 k = 0; k < n; k++) if (!skip[k]) tmp[k] += gain * inner / sqrtf((float)(cnt ? cnt : 1));
+                    for (UINT32 k = 0; k < n; k++) if (!skip[k]) tmp[k] += gain * inner / sqrt_((float)(cnt ? cnt : 1));
                 }
                 for (UINT32 k = 0; k < n && k < dsp->DstChannelCount; k++) {
                     if (lfe[k] && (flags & X3D_REDIRECT_TO_LFE)) tmp[k] = lfe_gain;
@@ -954,14 +993,18 @@ static CDECL void tt_X3DAudioCalculate(const BYTE *handle, const X3DAUDIO_LISTEN
         if (ds == 0.0f || !isfinite(ds) || !(c > 0.0f)) {
             dsp->DopplerFactor = 1.0f;
         } else {
-            float c_lo = nextafterf(c, 0.0f);
+            uint32_t cb;
+            float c_lo;   /* nextafterf(c, 0) of a c > 0 */
+            memcpy(&cb, &c, sizeof cb);
+            cb--;
+            memcpy(&c_lo, &cb, sizeof cb);
             float sve = ve * ds, svl = vl * ds;
-            sve = !isfinite(sve) ? (sve > 0.0f ? c_lo : sve < 0.0f ? -c : 0.0f) : fmaxf(-c, fminf(c_lo, sve));
-            svl = !isfinite(svl) ? (svl > 0.0f ? c : svl < 0.0f ? -c : 0.0f) : fmaxf(-c, fminf(c, svl));
+            sve = !isfinite(sve) ? (sve > 0.0f ? c_lo : sve < 0.0f ? -c : 0.0f) : clamp(sve, -c, c_lo);
+            svl = !isfinite(svl) ? (svl > 0.0f ? c : svl < 0.0f ? -c : 0.0f) : clamp(svl, -c, c);
             dsp->DopplerFactor = (c - svl) / (c - sve);
         }
     }
-    if (flags & X3D_EMITTER_ANGLE) dsp->EmitterToListenerAngle = dist > 0 ? acosf(fmaxf(-1, fminf(1, dot(norm(e->OrientFront), to_listener)))) : 0;
+    if (flags & X3D_EMITTER_ANGLE) dsp->EmitterToListenerAngle = dist > 0 ? acos_(clamp(dot(norm(e->OrientFront), to_listener), -1, 1)) : 0;
 }
 
 /* ------------------------------------------------------------------ exports */

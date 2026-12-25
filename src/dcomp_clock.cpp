@@ -9,7 +9,10 @@
 #include "display.h"
 #include "module_lookup.h"
 #include "user.h"
+#include "util/guest_probe.h"
 #include <algorithm>
+
+void tt_display_primary_luid(DWORD *low, LONG *high);   /* display.cpp */
 #include <string.h>
 
 namespace {
@@ -38,12 +41,14 @@ bool frame_of(uint64_t id, int64_t now, Frame &f)
 }
 TargetId target_of(int mon)
 {
-    tt_display_adapter a;
-    tt_display_adapter_info(&a);
-    DWORD low = a.luid_low ? a.luid_low : 0x54540001u;   /* (as QueryDisplayConfig) */
-    return { low, a.luid_high, low, a.luid_high, (UINT)mon, (UINT)mon, (UINT)mon + 1 };
+    DWORD low;
+    LONG high;
+    tt_display_primary_luid(&low, &high);
+    if (!low) low = 0x54540001u;   /* (as QueryDisplayConfig) */
+    return { low, high, low, high, (UINT)mon, (UINT)mon, (UINT)mon + 1 };
 }
-template <class T> bool out_ok(T *p, size_t n = 1) { return p && tt_mem_writable(p, n * sizeof *p); }
+/* every frame: no system call (H9P-8) */
+template <class T> bool out_ok(T *p, size_t n = 1) { return p && tt_probe_write(p, n * sizeof *p); }
 }
 
 /* the next tick (count), one of the handles (its index), WAIT_TIMEOUT, or the NTSTATUS of a wait that failed */
@@ -98,7 +103,8 @@ static WINAPI HRESULT tt_DCompositionGetStatistics(uint64_t id, FrameStats *stat
     const UINT64 start = (UINT64)(f.start + bias) / 100, period = (UINT64)f.period / 100;
     FrameStats s = { start, start + period, period };
     memcpy(stats, &s, sizeof s);
-    for (UINT i = 0; i < fill; i++) { TargetId t = target_of((int)i); memcpy(targets + i, &t, sizeof t); }
+    TargetId t = target_of(0);
+    for (UINT i = 0; i < fill; i++) { t.source = t.target = i; t.unique = i + 1; memcpy(targets + i, &t, sizeof t); }
     if (total) memcpy(total, &mons, sizeof mons);
     return S_OK;
 }
@@ -109,7 +115,7 @@ static WINAPI HRESULT tt_DCompositionGetTargetStatistics(uint64_t id, const Targ
     const int64_t now = tt_vblank_now();
     Frame f;
     TargetId t;
-    if (!target || !tt_mem_readable(target, sizeof t) || !out_ok(stats) || !frame_of(id, now, f)) return E_INVALIDARG;
+    if (!tt_probe_read(target, sizeof t) || !out_ok(stats) || !frame_of(id, now, f)) return E_INVALIDARG;
     memcpy(&t, target, sizeof t);
     if (t.source >= (UINT)std::max(tt_wl_monitor_count(), 1)) return E_INVALIDARG;
     const TargetId known = target_of((int)t.source);

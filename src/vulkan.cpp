@@ -56,7 +56,7 @@ struct vk_nosuspend {
 };
 
 static size_t ext_pnext_node_size(VkStructureType t);
-static bool ext_append_cloned_pnext(const VkBaseInStructure *s, std::deque<std::vector<char>> &bufs, const void ***tail);
+template <typename B> static bool ext_append_cloned_pnext(const VkBaseInStructure *s, B &bufs, const void ***tail);
 
 static void *libvk;
 static PFN_vkGetInstanceProcAddr host_gipa;
@@ -2593,7 +2593,17 @@ static size_t ext_pnext_node_size(VkStructureType t)
 #endif
 }
 
-static bool ext_append_cloned_pnext(const VkBaseInStructure *s, std::deque<std::vector<char>> &bufs, const void ***tail)
+static char *pnext_buf(std::deque<std::vector<char>> &bufs, size_t sz) { bufs.emplace_back(sz); return bufs.back().data(); }
+/* the clones of one frame's present (local_queue_present): on the stack, the heap only beyond it (H9P-3) */
+struct pnext_room { alignas(8) char buf[512]; size_t used = 0; std::vector<std::vector<char>> more; };
+static char *pnext_buf(pnext_room &r, size_t sz)
+{
+    size_t at = (r.used + 7) & ~(size_t)7;
+    if (sz <= sizeof r.buf - at) { r.used = at + sz; return r.buf + at; }
+    r.more.emplace_back(sz);   /* the vectors' data stay where they are when more grows */
+    return r.more.back().data();
+}
+template <typename B> static bool ext_append_cloned_pnext(const VkBaseInStructure *s, B &bufs, const void ***tail)
 {
     NTSTATUS pst = 0;
     VkBaseInStructure hdr;
@@ -2604,8 +2614,7 @@ static bool ext_append_cloned_pnext(const VkBaseInStructure *s, std::deque<std::
         return true;
     }
     if (!tt_probe_read_range(s, sz, &pst)) return false;
-    bufs.emplace_back(sz);
-    char *dst = bufs.back().data();
+    char *dst = pnext_buf(bufs, sz);
     memcpy(dst, s, sz);
     const void *zero = NULL;
     memcpy(dst + offsetof(VkBaseInStructure, pNext), &zero, sizeof zero);
@@ -4879,13 +4888,14 @@ static void wsi_surface_destroyed(VkSurfaceKHR s)
 /* Wayland wl_surface / headless surfaces carry no intrinsic size, so Mesa WSI keeps returning
  * VK_SUCCESS after SetWindowPos / ChangeDisplaySettings resizes the HWND. Compare the swapchain's
  * imageExtent against the HWND's live client size on a zero-lock TLS hot path. */
-static __thread struct { VkSwapchainKHR sc; VkDevice dev; HWND hwnd; uint32_t w, h, min_w, min_h, max_w, max_h; unsigned gen; bool presented /* and seen */; uint8_t d3d; bool glass_dirty; int8_t slot; bool has_gamma; bool gamma_no; } wsi_ext_cache;
+static __thread struct { VkSwapchainKHR sc; VkDevice dev; HWND hwnd; uint32_t w, h, min_w, min_h, max_w, max_h; unsigned gen; bool presented /* and seen */; uint8_t d3d; bool glass_dirty; int8_t slot; bool has_gamma; bool gamma_no; bool has_qpc_dom; bool saw_rel; uint64_t qpc_dom_id; } wsi_ext_cache;
 static __attribute__((noinline, cold)) void wsi_extent_cache_fill(VkSwapchainKHR sc, VkDevice dev)
 {
     HWND hwnd = NULL;
     VkDevice matched_dev = dev;
     uint32_t w = 0, h = 0, min_w = 0, min_h = 0, max_w = 0, max_h = 0;
-    bool presented = false, glass_dirty = false, has_gamma = false, gamma_no = false;
+    bool presented = false, glass_dirty = false, has_gamma = false, gamma_no = false, has_qpc_dom = false, saw_rel = false;
+    uint64_t qpc_dom_id = 0;
     uint8_t d3d = 0;
     int8_t slot = -1;
     unsigned gen;
@@ -4900,11 +4910,20 @@ static __attribute__((noinline, cold)) void wsi_extent_cache_fill(VkSwapchainKHR
                 min_w = c.min_w; min_h = c.min_h; max_w = c.max_w; max_h = c.max_h;
                 presented = c.presented && !c.destroyed && !wsi_unseen(c); d3d = c.d3d; glass_dirty = c.glass_dirty;
                 slot = (int8_t)k; has_gamma = c.gamma != NULL; gamma_no = c.gamma_no;
+                has_qpc_dom = c.has_qpc_dom; saw_rel = c.saw_rel_target; qpc_dom_id = c.qpc_dom_id;
                 break;
             }
         }
     }
-    wsi_ext_cache = { sc, matched_dev, hwnd, w, h, min_w, min_h, max_w, max_h, gen, presented, d3d, glass_dirty, slot, has_gamma, gamma_no };
+    wsi_ext_cache = { sc, matched_dev, hwnd, w, h, min_w, min_h, max_w, max_h, gen, presented, d3d, glass_dirty, slot, has_gamma, gamma_no,
+                      has_qpc_dom, saw_rel, qpc_dom_id };
+}
+/* wsi_ext_cache for sc, filled again when it holds another chain or the chains changed; false: no chain of ours */
+static inline bool wsi_cache_of(VkSwapchainKHR sc)
+{
+    if (__builtin_expect(wsi_ext_cache.sc != sc || wsi_ext_cache.gen != __atomic_load_n(&wsi_chains_gen, __ATOMIC_ACQUIRE), 0))
+        wsi_extent_cache_fill(sc, VK_NULL_HANDLE);
+    return wsi_ext_cache.slot >= 0;
 }
 static void wsi_refresh_glass_blend(HWND h, bool blt_update, bool blt_val)
 {
@@ -5279,7 +5298,12 @@ static VkResult wsi_swapchain_time_domains(VkDevice dev, VkSwapchainKHR s, VkSwa
         if (d == VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR) {
             d = VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR;
             tt::ScopedLock l(wsi_lock);
-            for (auto &c : wsi_chains) if (c.sc == s && c.dev == dev) { c.has_qpc_dom = true; c.qpc_dom_id = ids[i]; break; }
+            for (auto &c : wsi_chains)
+                if (c.sc == s && c.dev == dev) {
+                    if (!c.has_qpc_dom || c.qpc_dom_id != ids[i]) __atomic_add_fetch(&wsi_chains_gen, 1, __ATOMIC_RELEASE);   /* wsi_ext_cache holds them */
+                    c.has_qpc_dom = true; c.qpc_dom_id = ids[i];
+                    break;
+                }
         }
         if (d == VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR) {
             if (have_qpc) continue;
@@ -5394,23 +5418,17 @@ static VkResult local_queue_present(VkQueue q, const VkPresentInfoKHR *pi, const
         memcpy(tinfos, pti_copy.pTimingInfos, (size_t)pti_copy.swapchainCount * sizeof(VkPresentTimingInfoEXT));
         bool need_xlate = false;
         for (uint32_t i = 0; i < n; i++) {
-            if (!tinfos[i].targetTime) continue;
+            /* per frame: the thread's cached chain, no lock (H9P-3) */
+            if (!tinfos[i].targetTime || !wsi_cache_of(scs[i])) continue;
             if (tinfos[i].flags & VK_PRESENT_TIMING_INFO_PRESENT_AT_RELATIVE_TIME_BIT_EXT) {
-                tt::ScopedLock l(wsi_lock);
-                for (auto &c : wsi_chains) if (c.sc == scs[i]) { c.saw_rel_target = true; break; }
+                if (!wsi_ext_cache.saw_rel) {   /* the first one only */
+                    tt::ScopedLock l(wsi_lock);
+                    for (auto &c : wsi_chains) if (c.sc == scs[i]) { c.saw_rel_target = true; break; }
+                    wsi_ext_cache.saw_rel = true;
+                }
                 continue;
             }
-            bool is_qpc_dom = false;
-            {
-                tt::ScopedLock l(wsi_lock);
-                for (auto &c : wsi_chains) {
-                    if (c.sc == scs[i]) {
-                        is_qpc_dom = c.has_qpc_dom && c.qpc_dom_id == tinfos[i].timeDomainId;
-                        break;
-                    }
-                }
-            }
-            if (is_qpc_dom) {
+            if (wsi_ext_cache.has_qpc_dom && wsi_ext_cache.qpc_dom_id == tinfos[i].timeDomainId) {
                 tinfos[i].targetTime = vk_qpc_to_mono_ns(tinfos[i].targetTime);
                 need_xlate = true;
             }
@@ -5419,7 +5437,7 @@ static VkResult local_queue_present(VkQueue q, const VkPresentInfoKHR *pi, const
             const void *orig_next = pi_copy.pNext;
             pi_copy.pNext = NULL;
             const void **tail = &pi_copy.pNext;
-            std::deque<std::vector<char>> bufs;
+            pnext_room bufs;
             pti_copy.pTimingInfos = tinfos;
             int k = 0;
             for (const VkBaseInStructure *x = (const VkBaseInStructure *)orig_next; x && k < pti_idx; k++) {

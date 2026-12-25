@@ -3142,7 +3142,9 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
     /* Only PREMULTIPLIED D3D12 swapchains may blend on Wayland (CopyTextureRegion cannot force alpha=1 for IGNORE,
      * so punching holes on IGNORE would corrupt alpha=0 pixels into transparent; keep IGNORE opaque). */
     const bool want_blend = sd.alpha == 1 /* PREMULTIPLIED */;
-    std::vector<RECT> holes;
+    static thread_local std::vector<RECT> holes_, clears_;   /* kept: no heap per frame (H9P-12); unused once the window's Present runs */
+    std::vector<RECT> &holes = holes_;
+    holes.clear();
     if (h && !empty && !topmost && want_blend) child_holes(h, cw, ch, holes);
     bool keep_child = false;
     if (win && (cur_hwnd != h || wfmt != sd.format || cur_blend != want_blend)) {   /* (shown elsewhere, or nowhere, or format/alpha changed) */
@@ -3246,7 +3248,8 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
             vf<void (WINAPI *)(void *, const CopyLoc *, UINT, UINT, UINT, const CopyLoc *, const Box *)>(list, CL_CopyTextureRegion)(list, &dl, (UINT)dx, (UINT)dy, 0, &sl, &box);
         }
         /* Clear any part of the window not covered by the swapchain (DC-3) plus topmost=FALSE child holes (DC-1). */
-        std::vector<RECT> clears;
+        std::vector<RECT> &clears = clears_;
+        clears.clear();
         if (w <= 0 || hh <= 0) {
             clears.push_back({ 0, 0, (LONG)ww, (LONG)wh });
         } else {
@@ -3304,7 +3307,10 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
 HRESULT core_commit(Core *c)
 {
     static uint64_t snapshots;
-    std::vector<Scene> old;   /* released after the lock: it may hold the last reference to a swapchain */
+    /* released after the lock: they may hold the last reference to a swapchain. The usual one target without the heap (H9P-12) */
+    Scene old0;
+    std::vector<Scene> old;
+    bool any = false;
     {
         Lock l;
         Begin begin;
@@ -3315,7 +3321,9 @@ HRESULT core_commit(Core *c)
             if (t->root) snapshot(s, t->root, -1, ++snapshots, begin, 0);
             if (s.next == never) place(s);
             else advance(s, s.next);
-            old.push_back(std::move(t->scene));
+            if (!any) old0 = std::move(t->scene);
+            else old.push_back(std::move(t->scene));
+            any = true;
             t->scene = std::move(s);
             t->scene_gen = c->gen;
         }

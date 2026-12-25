@@ -302,6 +302,7 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
         "cs_enter_slow",
         "srw_acquire_excl_slow",
         "srw_acquire_shared_slow",
+        "tt_InitializeCriticalSectionEx",   # H9A-12
     ),
     "rtl_sync.o": (
         "tt_RtlInitBarrier",
@@ -335,12 +336,20 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
     ),
     "ntdll_obj.o": (
         "tt_NtWaitForAlertByThreadId",
+        "tt_NtWaitForKeyedEvent",   # H9A-12
+        "tt_NtReleaseKeyedEvent",
+    ),
+    "ntdll_proc_rtl.o": (   # H9A-12
+        "tt_RtlGetSuiteMask",
+        "tt_RtlGetActiveConsoleId",
+        "tt_RtlSetThreadSubProcessTag",
     ),
     "ws2_32_sock.o": (
         "tt_WSAGetOverlappedResult",
     ),
     "seh.o": (
         "tt_RtlVirtualUnwind2",
+        "tt___C_specific_handler",   # H9A-12
     ),
     "kernel32.o": (
         "tt_qpc_fast_100ns",

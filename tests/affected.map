@@ -12496,3 +12496,14 @@ src/coremessaging.cpp                ^test_h9_w1e_worker_deadlocks_1440\b
 src/orpc.cpp                         ^test_h9_w1e_worker_deadlocks_1440\b
 src/process.cpp                      ^test_h9_w1e_worker_deadlocks_1440\b
 tests/test_h9_w1e_worker_deadlocks_1440.c ^test_h9_w1e_worker_deadlocks_1440\b
+src/xaudio2_fx.cpp                   ^test_h9_w1b_x3d_xmm_vk_1440\b
+src/sync.cpp                         ^test_h9_w1b_x3d_xmm_vk_1440\b
+src/fiber.cpp                        ^test_h9_w1b_x3d_xmm_vk_1440\b
+src/ntdll_obj.cpp                    ^test_h9_w1b_x3d_xmm_vk_1440\b
+src/seh.cpp                          ^test_h9_w1b_x3d_xmm_vk_1440\b
+src/ntdll_proc_rtl.cpp               ^test_h9_w1b_x3d_xmm_vk_1440\b
+src/vulkan.cpp                       ^test_h9_w1b_x3d_xmm_vk_1440\b
+src/dcomp_clock.cpp                  ^test_h9_w1b_x3d_xmm_vk_1440\b
+src/display.cpp                      ^test_h9_w1b_x3d_xmm_vk_1440\b
+src/dcomp.cpp                        ^test_h9_w1b_x3d_xmm_vk_1440\b
+tests/test_h9_w1b_x3d_xmm_vk_1440.c  ^test_h9_w1b_x3d_xmm_vk_1440\b
