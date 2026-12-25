@@ -542,8 +542,10 @@ void *tt_cmsg::open_encode(DWORD enc, DWORD flags, DWORD type, const void *info,
         eis.cbSize = ei_cb;
         bool cms = eis.cbSize == sizeof eis;
         DWORD err = 0;
-        if (eis.ContentEncryptionAlgorithm.pszObjId && !tt_safe_cstrnlen(eis.ContentEncryptionAlgorithm.pszObjId, 256, nullptr)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
-        algid_t ca; ca.oid = eis.ContentEncryptionAlgorithm.pszObjId ? eis.ContentEncryptionAlgorithm.pszObjId : "";
+        size_t ca_len = 0;
+        if (eis.ContentEncryptionAlgorithm.pszObjId &&
+            (!tt_safe_cstrnlen(eis.ContentEncryptionAlgorithm.pszObjId, 256, &ca_len) || ca_len >= 256)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+        algid_t ca; ca.oid = eis.ContentEncryptionAlgorithm.pszObjId ? std::string(eis.ContentEncryptionAlgorithm.pszObjId, ca_len) : "";
         if (!cipher_of(ca, m->cc, nullptr, &err)) { tt_set_last_error(err); return nullptr; }
         bool cms_rec = cms && eis.rgCmsRecipients;
         if (eis.cRecipients && !eis.rgpRecipients && !cms_rec) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
@@ -809,9 +811,12 @@ bool decode_update(msg_t *m, const BYTE *d, DWORD n, BOOL final)
         if (m->type == M_SIGNED) for (auto &h : m->digests) h.second->update(d, n);
         else if (m->type == M_HASHED) m->hash.update(d, n);
         else if (m->type == M_ENVELOPED) {
-            if (!m->streamed) {
-                size_t need = 0;
-                if (!tt::checked_add(m->content.size(), (size_t)n + 32u, &need) || need > MAX_CMSG_BYTES)
+            size_t need = 0;
+            if (!m->cx) {
+                if (!tt::checked_add(m->encrypted.size(), (size_t)n, &need) || !bytes_reserve_checked(m->encrypted, need, true))
+                    return fail(ERROR_NOT_ENOUGH_MEMORY);
+            } else if (!m->streamed) {
+                if (!tt::checked_add(m->content.size(), (size_t)n + 32u, &need) || !bytes_reserve_checked(m->content, need, true))
                     return fail(ERROR_NOT_ENOUGH_MEMORY);
             }
             if (!content_in(m, d, n)) return FALSE;
@@ -866,11 +871,15 @@ WINAPI void *tt_cmsg::tt_CryptMsgOpenToDecode(DWORD enc, DWORD flags, DWORD type
 {
     (void)recipient;
     if ((enc & 0xFFFF0000) != 0x10000) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
-    if (stream && !tt_mem_readable(stream, sizeof(STREAM_INFO_))) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+    STREAM_INFO_ si = {};
+    if (stream && (!tt_mem_readable(stream, sizeof(STREAM_INFO_)) || !tt_peek_copy(&si, stream, sizeof(STREAM_INFO_)))) {
+        tt_set_last_error(E_INVALIDARG_);
+        return nullptr;
+    }
     msg_t *m = new (std::nothrow) msg_t;
     if (!m) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     m->flags = flags; m->type = m->open_type = type;
-    if (stream) { m->streamed = true; m->si = *(const STREAM_INFO_ *)stream; }
+    if (stream) { m->streamed = true; m->si = si; }
     if (flags & F_RELEASE) m->release_prov = prov;
     msg_register(m);
     return m;

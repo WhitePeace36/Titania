@@ -1346,7 +1346,7 @@ bool FileView::map_fd(int fd, size_t max)
     /* Read into an anonymous mapping via tt_pread_all so concurrent truncation returns EOF instead of SIGBUS.
      * For large sparse files (e.g. 2 GiB PE images), copy only allocated SEEK_DATA extents so holes remain
      * demand-zero anonymous pages costing zero RSS. */
-    void *p = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void *p = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) return false;
     bool ok = false;
     if (n <= (4u << 20)) {

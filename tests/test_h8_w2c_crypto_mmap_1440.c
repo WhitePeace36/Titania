@@ -91,10 +91,12 @@ static void test_h8p4_cmsg(void *noacc)
         (void *)GetProcAddress(c32, "CryptMsgOpenToDecode");
     BOOL (WINAPI *pUpdate)(HCRYPTMSG, const BYTE *, DWORD, BOOL) =
         (void *)GetProcAddress(c32, "CryptMsgUpdate");
+    BOOL (WINAPI *pGetParam)(HCRYPTMSG, DWORD, DWORD, void *, DWORD *) =
+        (void *)GetProcAddress(c32, "CryptMsgGetParam");
     BOOL (WINAPI *pClose)(HCRYPTMSG) =
         (void *)GetProcAddress(c32, "CryptMsgClose");
-    CHECK(pOpenEnc && pOpenDec && pUpdate && pClose, "crypt32 CryptMsg* exports");
-    if (!pOpenEnc || !pOpenDec || !pUpdate || !pClose) return;
+    CHECK(pOpenEnc && pOpenDec && pUpdate && pGetParam && pClose, "crypt32 CryptMsg* exports");
+    if (!pOpenEnc || !pOpenDec || !pUpdate || !pGetParam || !pClose) return;
 
     /* Invalid guest pointer to CryptMsgUpdate must fail cleanly */
     CMSG_HASHED_ENCODE_INFO hi;
@@ -172,6 +174,43 @@ static void test_h8p4_cmsg(void *noacc)
                     memset(chunk, 0x01, 8);
                 }
                 CHECK(hit_oom, "CryptMsgUpdate cumulative >64MiB cap returns ERROR_NOT_ENOUGH_MEMORY");
+
+                /* Detached CMSG_ENVELOPED decode (m->st == S_DATA_FINAL, !m->cx) cumulative >64MiB cap
+                 * in both non-streamed and streamed modes -> m->encrypted bounded (ERROR_NOT_ENOUGH_MEMORY) */
+                CMSG_ENVELOPED_ENCODE_INFO ei;
+                memset(&ei, 0, sizeof(ei));
+                ei.cbSize = sizeof(ei);
+                ei.ContentEncryptionAlgorithm.pszObjId = (LPSTR)"2.16.840.1.101.3.4.1.2"; /* AES-128-CBC */
+                HCRYPTMSG em = pOpenEnc(PKCS_7_ASN_ENCODING, CMSG_DETACHED_FLAG, CMSG_ENVELOPED, &ei, NULL, NULL);
+                CHECK(em != NULL, "CryptMsgOpenToEncode(detached ENVELOPED)");
+                if (em) {
+                    BYTE env_der[512];
+                    DWORD env_len = sizeof(env_der);
+                    BOOL enc_ok = pUpdate(em, NULL, 0, TRUE) &&
+                                  pGetParam(em, CMSG_CONTENT_PARAM, 0, env_der, &env_len) && env_len > 0;
+                    CHECK(enc_ok, "encode detached ENVELOPED header len=%lu", (unsigned long)env_len);
+                    pClose(em);
+                    if (enc_ok) {
+                        for (int streamed = 0; streamed <= 1; streamed++) {
+                            HCRYPTMSG edm = pOpenDec(PKCS_7_ASN_ENCODING, CMSG_DETACHED_FLAG, 0, 0, NULL,
+                                                     streamed ? &si : NULL);
+                            CHECK(edm != NULL, "OpenToDecode detached ENVELOPED streamed=%d", streamed);
+                            if (edm) {
+                                CHECK(pUpdate(edm, env_der, env_len, TRUE), "feed detached ENVELOPED header streamed=%d", streamed);
+                                BOOL env_oom = FALSE;
+                                for (int i = 0; i < 5; i++) {
+                                    SetLastError(0);
+                                    if (!pUpdate(edm, chunk, chunk_sz, FALSE)) {
+                                        if (GetLastError() == ERROR_NOT_ENOUGH_MEMORY) env_oom = TRUE;
+                                        break;
+                                    }
+                                }
+                                CHECK(env_oom, "detached ENVELOPED >64MiB cap streamed=%d returns ERROR_NOT_ENOUGH_MEMORY", streamed);
+                                pClose(edm);
+                            }
+                        }
+                    }
+                }
                 VirtualFree(chunk, 0, MEM_RELEASE);
             }
             pClose(dm);
