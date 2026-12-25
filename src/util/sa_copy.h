@@ -16,8 +16,9 @@ struct tt_sa_copy {
     bool sacl = false;   /* check() found a SACL with more than mandatory labels, or a NULL one, privilege or not */
     /* 0 (NULL stays NULL) or the error, as tt_sa_check (security_objects.cpp). empty_sacl: for a thread, process, job,
      * token or console buffer, which Windows makes with an empty SACL without SeSecurityPrivilege (sweep182,
-     * q1440.sacl.*); the copy then has none. null_sacl: the same for a NULL one */
-    DWORD check(const void *&sa, bool empty_sacl = false, bool null_sacl = false);
+     * q1440.sacl.*); the copy then has none. null_sacl: the same for a NULL one. skip_relabel: strip a mandatory
+     * label requiring SeRelabelPrivilege (CreateConsoleScreenBuffer, tt_sa_refuses_new) */
+    DWORD check(const void *&sa, bool empty_sacl = false, bool null_sacl = false, bool skip_relabel = false);
 };
 /* e, from check() or tt_sa_check, is about an empty SACL or a foreign owner: it refuses a new object, but one that
  * exists is opened (sweep190, q1440.exists.*; a NULL or audit SACL refuses both without SeSecurityPrivilege). */
@@ -30,7 +31,7 @@ static inline bool tt_sa_refuses_new(DWORD e, const void *sa)
         c.check(p);
         return !c.sacl || tt_privilege_enabled(8 /* SeSecurityPrivilege */);
     }
-    return e == 1314 /* ERROR_PRIVILEGE_NOT_HELD */ && !tt_sa_copy().check(sa, true);
+    return e == 1314 /* ERROR_PRIVILEGE_NOT_HELD */ && !tt_sa_copy().check(sa, true, false, true);
 }
 /* the status of the error check() or tt_sa_check gave; `other` for any other error */
 static inline NTSTATUS tt_sa_status(DWORD err, NTSTATUS other)

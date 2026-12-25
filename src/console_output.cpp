@@ -1950,7 +1950,7 @@ static WINAPI HANDLE tt_CreateConsoleScreenBuffer(DWORD access, DWORD share, con
     struct sec_attr_probe { DWORD n; void *sd; BOOL inh; };
     if (sa && !tt_mem_readable(sa, sizeof(sec_attr_probe))) { tt_set_last_error(ERROR_NOACCESS); return INVALID_HANDLE_VALUE; }
     tt_sa_copy own;
-    DWORD se = own.check(sa, true);
+    DWORD se = own.check(sa, true, false, true);
     if (own.sacl && (!se || se == 1314 /* ERROR_PRIVILEGE_NOT_HELD */)) se = ERROR_ACCESS_DENIED;   /* with the privilege too */
     if (se) { tt_set_last_error(se); return INVALID_HANDLE_VALUE; }
     bool inh = sa && tt_sa_inherit(sa);

@@ -1145,12 +1145,14 @@ int tt_sd_file_copy(int from, int to)
 std::vector<BYTE> tt_sec::finish_sd(sd_view v, DWORD what, const sid_buf *label, bool sacl_autoinh)
 {
     std::vector<BYTE> lab;
-    if ((what & 0x10) && (!(what & 8) || label)) {
-        bool had = !label && (v.ctrl & 0x10) && v.part[2];   /* a SACL without labels reads as present and empty */
+    const bool use_default = label && !(v.ctrl & 0x10);
+    if ((what & 0x10) && (!(what & 8) || use_default)) {
+        bool had = !use_default && (v.ctrl & 0x10) && v.part[2];   /* a SACL without labels reads as present and empty */
+        const WORD sacl_flags = v.ctrl & (0x0800u | 0x2000u);   /* preserve SE_SACL_AUTO_INHERITED / SE_SACL_PROTECTED */
         lab.assign(8, 0);
         WORD n = 0;
         auto add = [&](const BYTE *ace, size_t l) { lab.insert(lab.end(), ace, ace + l); n++; };
-        if (label) {
+        if (use_default) {
             BYTE ace[8 + 68] = { 0x11 /* SYSTEM_MANDATORY_LABEL_ACE_TYPE */, 0 };
             DWORD sl = sid_len(label->b), mask = 1 /* SYSTEM_MANDATORY_LABEL_NO_WRITE_UP */;
             tt_wr16_le(ace + 2, (WORD)(8 + sl)); tt_wr32_le(ace + 4, mask); memcpy(ace + 8, label->b, sl);
@@ -1159,9 +1161,9 @@ std::vector<BYTE> tt_sec::finish_sd(sd_view v, DWORD what, const sid_buf *label,
             const BYTE *p = (const BYTE *)(sacl + 1);
             for (WORD i = 0; i < sacl->AceCount; i++, p += tt_rd16_le(p + 2)) if (p[0] == 0x11) add(p, tt_rd16_le(p + 2));
         }
-        lab[0] = had || (v.part[2] && !label) ? acl_rev((const ACL_ *)v.part[2]) : 2; tt_wr16_le(&lab[2], (WORD)lab.size()); tt_wr16_le(&lab[4], n);
+        lab[0] = had || (v.part[2] && !use_default) ? acl_rev((const ACL_ *)v.part[2]) : 2; tt_wr16_le(&lab[2], (WORD)lab.size()); tt_wr16_le(&lab[4], n);
         v.ctrl &= (WORD)~part_ctrl[2];
-        if (n || had) { v.part[2] = lab.data(); v.ctrl |= (label && sacl_autoinh) ? 0x810 /* + SE_SACL_AUTO_INHERITED, as Windows labels tokens */ : 0x10; } else v.part[2] = NULL;
+        if (n || had) { v.part[2] = lab.data(); v.ctrl |= use_default ? (sacl_autoinh ? 0x810u : 0x10u) : (WORD)(0x10u | sacl_flags); } else v.part[2] = NULL;
         what |= 8;
     }
     return build_sd(v, what);

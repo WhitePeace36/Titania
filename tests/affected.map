@@ -12768,3 +12768,7 @@ src/ntdll_syscalls_ext.cpp           ^test_p2_ef_eg_errors_1440\b
 src/spawn.cpp                        ^test_p2_ef_eg_errors_1440\b
 tests/test_p2_ef_eg_errors_1440.c    ^test_p2_ef_eg_errors_1440\b
 tests/ef_eg_faults.c                 ^test_p2_ef_eg_errors_1440\b
+src/security.cpp                     ^test_p2_sd207_sec_1440\b
+src/security_objects.cpp             ^test_p2_sd207_sec_1440\b
+src/security_sd.cpp                  ^test_p2_sd207_sec_1440\b
+tests/test_p2_sd207_sec_1440.c       ^test_p2_sd207_sec_1440\b

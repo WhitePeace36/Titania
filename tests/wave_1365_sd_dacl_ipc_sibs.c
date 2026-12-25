@@ -282,7 +282,18 @@ static int run_child(int argc, char **argv)
         memset(&csbi, 0, sizeof csbi);
         CHECK(GetConsoleScreenBufferInfo(h_csb, &csbi), "child: GetConsoleScreenBufferInfo(inherited secondary)");
         CHECK(csbi.dwSize.X == 92 && csbi.dwSize.Y == 31, "child: inherited secondary CSB kept size 92x31");
-        CHECK(sd_has_empty_dacl(h_csb), "child: inherited secondary CSB kept empty DACL");
+        /* Win11 26100 (RUN16 sweep190 q1440.console.*.a_new_screen_buffer.*): GetKernelObjectSecurity on console
+         * handles returns ERROR_NOT_SUPPORTED (50); verify both that and that the inherited empty DACL still
+         * blocks DuplicateHandle privilege escalation. */
+        BYTE cbuf[256]; DWORD cneed = 0;
+        SetLastError(0);
+        CHECK(!GetKernelObjectSecurity(h_csb, DACL_SECURITY_INFORMATION, cbuf, sizeof cbuf, &cneed) &&
+              GetLastError() == ERROR_NOT_SUPPORTED,
+              "child: GetKernelObjectSecurity(inherited secondary CSB) returns ERROR_NOT_SUPPORTED");
+        SetLastError(0);
+        CHECK(!DuplicateHandle(cur, h_csb, cur, &dup, FILE_ALL_ACCESS, FALSE, 0) && GetLastError() == ERROR_ACCESS_DENIED,
+              "child: inherited secondary CSB empty DACL blocks DuplicateHandle(FILE_ALL_ACCESS) escalation");
+        if (dup) { CloseHandle(dup); dup = NULL; }
     }
 
     /* 9. SIB-SD-15: cross-process OpenPrivateNamespace denied by empty DACL */

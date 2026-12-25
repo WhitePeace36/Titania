@@ -172,6 +172,34 @@ static bool sacl_needs_privilege(const ACL_ *sacl)
     for (WORD i = 0; i < sacl->AceCount; i++, p += tt_rd16_le(p + 2)) if (p[0] != 0x11) return true;
     return false;
 }
+static bool sacl_has_label(const ACL_ *sacl)
+{
+    if (!sacl) return false;
+    const BYTE *p = (const BYTE *)(sacl + 1);
+    for (WORD i = 0; i < sacl->AceCount; i++, p += tt_rd16_le(p + 2)) if (p[0] == 0x11) return true;
+    return false;
+}
+static DWORD caller_il_rid(void)
+{
+    if (tt_caller_is_system_service()) return 16384u;
+    TokRef t((HANDLE)(LONG_PTR)-6);
+    if (!t) return 12288u;
+    tt::ScopedLock l(t->lock);
+    return t->acct == TOK_ACCT_SYSTEM && t->il < 0 ? 16384u : token_il(t.t);
+}
+/* Win11 26100 (sweep190 q1440.labels.*): mandatory labels above the caller's IL (e.g. SYSTEM 0x4000) need SeRelabelPrivilege (32) */
+static bool sacl_label_needs_relabel(const ACL_ *sacl, DWORD limit_il)
+{
+    if (!sacl) return false;
+    const BYTE *p = (const BYTE *)(sacl + 1);
+    for (WORD i = 0; i < sacl->AceCount; i++, p += tt_rd16_le(p + 2)) {
+        if (p[0] != 0x11) continue;
+        const BYTE *sid = p + 8;
+        if (sid[0] == 1 && sid[1] == 1 && memcmp(sid + 2, "\0\0\0\0\0\x10", 6) == 0 && tt_rd32_le(sid + 8) > limit_il)
+            return true;
+    }
+    return false;
+}
 /* checks a descriptor a program sets and copies it to v, which is what gets stored; 0 or the error */
 static DWORD check_set_sd(const SD_ *sd, DWORD what, sd_snap &v, bool check_priv = true)
 {
@@ -180,6 +208,10 @@ static DWORD check_set_sd(const SD_ *sd, DWORD what, sd_snap &v, bool check_priv
     if ((what & 1) && !v.part[0]) return ERROR_INVALID_SECURITY_DESCR;
     if ((what & 2) && !v.part[1]) return ERROR_INVALID_SECURITY_DESCR;
     if (check_priv && (what & 8) && !priv_enabled(8 /* SeSecurityPrivilege */)) return ERROR_PRIVILEGE_NOT_HELD;
+    /* shortcut: on setters enforce SeRelabelPrivilege (32) for SYSTEM (0x4000+) labels; tighten HI under UAC once recorded on Win11 */
+    if ((what & 0x18) && (v.ctrl & 0x10) && sacl_label_needs_relabel((const ACL_ *)v.part[2], std::max(caller_il_rid(), 12288u)) &&
+        !priv_enabled(32 /* SeRelabelPrivilege */))
+        return ERROR_PRIVILEGE_NOT_HELD;
     if ((what & 1) && !owner_allowed(v.part[0])) return ERROR_INVALID_OWNER;   /* bug: any owner was taken */
     return 0;
 }
@@ -219,7 +251,7 @@ static DWORD store_sd(int fd, const char *upath, DWORD what, const SD_ *sd, bool
     bool label = (what & 0x10) && !(what & 8);   /* bug: LABEL_SECURITY_INFORMATION was dropped */
     what &= 0xF;
     if (sd && check_priv && (what & 8) && !priv_enabled(8)) return ERROR_PRIVILEGE_NOT_HELD;   /* a file is opened for its SACL before the descriptor is read */
-    if (DWORD e = check_set_sd(sd, what, in, check_priv)) return e;
+    if (DWORD e = check_set_sd(sd, what | (label ? 0x10u : 0u), in, check_priv)) return e;
     if (!what && !label) return 0;
     set_parts sp; prepare_parts(in, what, &file_mapping, autoinh, sp);
     stored_t st = stored_sd(fd, upath);
@@ -233,7 +265,7 @@ static DWORD store_sd(int fd, const char *upath, DWORD what, const SD_ *sd, bool
         acl_overflow = false;
         lab = merge_labels((v.ctrl & 0x10) ? (const ACL_ *)v.part[2] : NULL, (in.ctrl & 0x10) ? (const ACL_ *)in.part[2] : NULL);
         if (acl_overflow) return 1336 /* ERROR_INVALID_ACL */;
-        v.part[2] = lab.data(); v.ctrl |= 0x10;
+        v.part[2] = lab.data(); v.ctrl = (WORD)((v.ctrl & ~0x0800u) | 0x10u);
     }
     return write_sd(fd, upath, v, dyn);
 }
@@ -601,7 +633,7 @@ static DWORD kobj_store(tt_object *o, DWORD what, const SD_ *sd, HANDLE pseudo_h
     sd_snap in;
     bool label = (what & 0x10) && !(what & 8);
     what &= 0xF;
-    if (DWORD e = check_set_sd(sd, what, in, check_priv)) return e;
+    if (DWORD e = check_set_sd(sd, what | (label ? 0x10u : 0u), in, check_priv)) return e;
     bool is_pseudo = pseudo_h == (HANDLE)(LONG_PTR)-1 || pseudo_h == (HANDLE)(LONG_PTR)-2;
     if ((!what && !label) || (!o && !is_pseudo)) return 0;
     const GENERIC_MAPPING_ *map = pseudo_mapping(pseudo_h, o);
@@ -614,7 +646,7 @@ static DWORD kobj_store(tt_object *o, DWORD what, const SD_ *sd, HANDLE pseudo_h
         acl_overflow = false;
         lab = merge_labels((v.ctrl & 0x10) ? (const ACL_ *)v.part[2] : NULL, (in.ctrl & 0x10) ? (const ACL_ *)in.part[2] : NULL);
         if (acl_overflow) return 1336 /* ERROR_INVALID_ACL */;
-        v.part[2] = lab.data(); v.ctrl |= 0x10;
+        v.part[2] = lab.data(); v.ctrl = (WORD)((v.ctrl & ~0x0800u) | 0x10u);
     }
     return kobj_put(o, build_sd(v, 0xF), pseudo_h);
 }
@@ -625,17 +657,19 @@ static DWORD creator_error(const sd_view &v)
 {
     if (v.part[0] && !owner_allowed(v.part[0])) return ERROR_INVALID_OWNER;
     if ((v.ctrl & 0x10) && sacl_needs_privilege((const ACL_ *)v.part[2]) && !priv_enabled(8)) return ERROR_PRIVILEGE_NOT_HELD;
+    if ((v.ctrl & 0x10) && sacl_label_needs_relabel((const ACL_ *)v.part[2], caller_il_rid()) && !priv_enabled(32 /* SeRelabelPrivilege */))
+        return ERROR_PRIVILEGE_NOT_HELD;
     return 0;
 }
 /* checks the descriptor a creation call got before anything is made; 0 or the error (Windows' answers for each
  * damage: sweep164, q1440.create.*) */
 DWORD tt_sa_check(const void *sa)
 {
-    const SD_ *sd = sa_sd(sa);
     sd_snap v;
+    const SD_ *sd = sa_sd(sa);
     return !sd ? 0 : sd_copy(v, sd) ? creator_error(v) : v.err;
 }
-DWORD tt_sa_copy::check(const void *&sa, bool empty_sacl, bool null_sacl)
+DWORD tt_sa_copy::check(const void *&sa, bool empty_sacl, bool null_sacl, bool skip_relabel)
 {
     if (!sa) return 0;
     own = { sizeof own, nullptr, ((const SA_ *)sa)->inherit };
@@ -645,6 +679,10 @@ DWORD tt_sa_copy::check(const void *&sa, bool empty_sacl, bool null_sacl)
         const bool empty = v.part[2] && !((const ACL_ *)v.part[2])->AceCount;
         sacl = (v.ctrl & 0x10) && !empty && sacl_needs_privilege((const ACL_ *)v.part[2]);
         if ((empty ? empty_sacl : null_sacl && !v.part[2]) && !priv_enabled(8)) { v.part[2] = nullptr; v.ctrl &= ~part_ctrl[2]; }
+        if (skip_relabel && (!sacl || priv_enabled(8)) && (v.ctrl & 0x10) &&
+            sacl_label_needs_relabel((const ACL_ *)v.part[2], caller_il_rid()) && !priv_enabled(32)) {
+            v.part[2] = nullptr; v.ctrl &= ~part_ctrl[2];
+        }
         if (DWORD e = creator_error(v)) return e;
         sd = build_sd(v, 0xF);
         own.sd = sd.data();
@@ -670,7 +708,7 @@ static bool creation_sd(const void *sa, sd_snap &v)
 /* what a new file, directory or key keeps of its creator's descriptor: the owner and group it
  * names, its DACL unless defaulted while the parent passes ACEs on (generic rights mapped;
  * SE_DACL_AUTO_INHERIT_REQ: explicit ACEs plus a live inherited part), its SACL. False: nothing. */
-static bool creation_parts(const sd_view &in, const GENERIC_MAPPING_ *map, bool parent_inherits, set_parts &out)
+static bool creation_parts(const sd_view &in, const GENERIC_MAPPING_ *map, bool parent_inherits, set_parts &out, bool proc_or_thr = false)
 {
     DWORD what = (in.part[0] ? 1 : 0) | (in.part[1] ? 2 : 0) | ((in.ctrl & 0x10) ? 8 : 0);
     if ((in.ctrl & 4) && !((in.ctrl & 8) && parent_inherits)) what |= 4;
@@ -681,6 +719,17 @@ static bool creation_parts(const sd_view &in, const GENERIC_MAPPING_ *map, bool 
     for (int i = 0; i < 4; i++) { if (!(what & info_bit(i))) v.part[i] = NULL; else keep |= part_ctrl[i]; }
     v.ctrl &= keep;
     v.ctrl &= ~0x0123;   /* not defaulted, no AUTO_INHERIT_REQ */
+    /* Win11 26100 (sweep190 q1440.labels.* & kept.*): created objects with a mandatory label set SE_SACL_AUTO_INHERITED
+     * (AI), and processes/threads automatically add SYSTEM_MANDATORY_LABEL_NO_READ_UP (NR) to the label mask. */
+    if ((what & 8) && v.part[2] && sacl_has_label((const ACL_ *)v.part[2])) {
+        v.ctrl |= 0x0800u;
+        if (proc_or_thr && !out.sacl.empty()) {
+            ACL_ *a = (ACL_ *)out.sacl.data();
+            BYTE *p = (BYTE *)(a + 1);
+            for (WORD i = 0; i < a->AceCount; i++, p += tt_rd16_le(p + 2))
+                if (p[0] == 0x11) tt_wr32_le(p + 4, tt_rd32_le(p + 4) | 2u /* SYSTEM_MANDATORY_LABEL_NO_READ_UP */);
+        }
+    }
     return what != 0;
 }
 static bool inherits_any(const eff_dacl &d, bool container)
@@ -713,11 +762,11 @@ DWORD tt_sd_file_created(HANDLE h, const void *sa)
 }
 DWORD tt_sd_path_created(int fd, const char *upath, bool dir, const void *sa) { return sa_sd(sa) ? file_created(fd, fd >= 0 ? fd_path(fd, upath) : upath, dir, sa) : 0; }
 /* a new kernel object's descriptor: the creator's parts, the token's defaults for the others; empty: all defaults */
-static std::vector<BYTE> kobj_creation_sd(const void *sa, const GENERIC_MAPPING_ *map)
+static std::vector<BYTE> kobj_creation_sd(const void *sa, const GENERIC_MAPPING_ *map, bool proc_or_thr = false)
 {
     sd_snap in;
     set_parts sp;
-    if (!creation_sd(sa, in) || !creation_parts(in, map, false, sp)) return {};
+    if (!creation_sd(sa, in) || !creation_parts(in, map, false, sp, proc_or_thr)) return {};
     sd_view &v = sp.v;
     sid_buf owner, group;
     eff_dacl d;
@@ -733,7 +782,8 @@ static std::vector<BYTE> kobj_creation_sd(const void *sa, const GENERIC_MAPPING_
 bool tt_sa_build_sd_for_type(int obj_type, int custom_kind, const void *sa, std::vector<BYTE> *out)
 {
     if (!out) return false;
-    std::vector<BYTE> b = kobj_creation_sd(sa, kobj_mapping_type(obj_type, custom_kind));
+    std::vector<BYTE> b = kobj_creation_sd(sa, kobj_mapping_type(obj_type, custom_kind),
+                                           obj_type == TT_OBJ_PROCESS || obj_type == TT_OBJ_THREAD);
     if (b.empty()) return false;
     *out = std::move(b);
     return true;
@@ -756,7 +806,7 @@ NTSTATUS tt_sd_for_new(const void *sd, int obj_type, int custom_kind, std::vecto
 void tt_object_created(tt_object *o, const void *sa)
 {
     if (!o || !sa_sd(sa)) return;
-    std::vector<BYTE> b = kobj_creation_sd(sa, kobj_mapping(o));
+    std::vector<BYTE> b = kobj_creation_sd(sa, kobj_mapping(o), o->type == TT_OBJ_PROCESS || o->type == TT_OBJ_THREAD);
     if (!b.empty() && kobj_put(o, std::move(b))) local_sd(o, NULL);
 }
 /* Adopt initial CreateProcess lpProcessAttributes / lpThreadAttributes SDs on child startup. */
@@ -1036,7 +1086,7 @@ static DWORD key_store_handle(HANDLE k, DWORD what, const void *sdp, bool autoin
     const SD_ *sd = (const SD_ *)sdp;
     sd_snap in;
     what &= 0x1F;
-    if (DWORD e = check_set_sd(sd, what & 0xF, in, false)) return e;
+    if (DWORD e = check_set_sd(sd, what, in, false)) return e;
     std::vector<std::vector<BYTE>> chain; std::vector<char> dyn; int kind = 0;
     if (!tt_key_sd_chain(k, &chain, &dyn, &kind)) return ERROR_INVALID_HANDLE;
     if (!what) return 0;
@@ -1053,7 +1103,7 @@ static DWORD key_store_handle(HANDLE k, DWORD what, const void *sdp, bool autoin
         acl_overflow = false;
         lab = merge_labels((v.ctrl & 0x10) ? (const ACL_ *)v.part[2] : NULL, (in.ctrl & 0x10) ? (const ACL_ *)in.part[2] : NULL);
         if (acl_overflow) return 1336 /* ERROR_INVALID_ACL */;
-        v.part[2] = lab.data(); v.ctrl |= 0x10;
+        v.part[2] = lab.data(); v.ctrl = (WORD)((v.ctrl & ~0x0800u) | 0x10u);
     }
     if (what & 4) d = sp.dyn;
     return (DWORD)tt_key_sd_put(k, build_sd(v, 0xF), d);
@@ -1156,6 +1206,7 @@ static std::vector<BYTE> sd_for_handle(HANDLE h, int type, DWORD what, DWORD *er
     DWORD raw = 0;
     tt::Ref r = tt_ref_rights(h, 0, &raw);
     if (!r && !known_handle(h)) { *err = ERROR_INVALID_HANDLE; return {}; }
+    if (tt_console_is_any_handle(h)) { *err = 50 /* ERROR_NOT_SUPPORTED */; return {}; }
     if (r && r->type == TT_OBJ_FILE && r->u.file.pipe) {
         extern bool tt_pipe_client_disconnected(const tt_object *o);
         if (tt_pipe_client_disconnected(r.get())) { *err = 233 /* ERROR_PIPE_NOT_CONNECTED */; return {}; }
@@ -1287,6 +1338,7 @@ static DWORD set_handle_sd(HANDLE h, int type, DWORD what, const SD_ *sd, bool a
     DWORD raw = 0;
     tt::Ref r = tt_ref_rights(h, 0, &raw);
     if (!r && !known_handle(h)) return ERROR_INVALID_HANDLE;
+    if (tt_console_is_any_handle(h)) return ERROR_ACCESS_DENIED;
     if (r && r->type == TT_OBJ_FILE && r->u.file.pipe) {
         extern bool tt_pipe_client_disconnected(const tt_object *o);
         if (tt_pipe_client_disconnected(r.get())) return 233 /* ERROR_PIPE_NOT_CONNECTED */;
@@ -1296,7 +1348,7 @@ static DWORD set_handle_sd(HANDLE h, int type, DWORD what, const SD_ *sd, bool a
     if (r && r->type == TT_OBJ_KEY) return tt_key_store(h, what, sd, autoinh);
     if (is_token(h)) {
         sd_snap v;
-        if (DWORD e = check_set_sd(sd, what & 0xF, v, false)) return e;
+        if (DWORD e = check_set_sd(sd, what & 0x1F, v, false)) return e;
         if (what & 0x10 /* LABEL_SECURITY_INFORMATION */) {
             TokRef tk(h);
             if (tk) { tt::ScopedLock l(tk->lock); tk->label_explicit = true; }
@@ -1344,7 +1396,7 @@ static DWORD set_named_security(const char *n, int type, DWORD what, void *o, vo
         tt_object_handle_unpin(ko);
         return e;
     }
-    if (type != 1) { sd_snap v; return check_set_sd(&sd, what & 0xF, v, true); }
+    if (type != 1) { sd_snap v; return check_set_sd(&sd, what & 0x1F, v, true); }
     char *u;
     if (DWORD e = file_path(n, &u)) return e;
     DWORD e = store_sd(-1, u, what, &sd, true, true);
@@ -1383,6 +1435,7 @@ static WINAPI BOOL tt_SetFileSecurityA(const char *f, DWORD what, SD_ *sd) { ret
 static WINAPI BOOL tt_SetFileSecurityW(const WCHAR *f, DWORD what, SD_ *sd) { char *a = f ? tt_w2u(f, -1) : nullptr; BOOL r = set_file_security(a, what, sd); free(a); return r; }
 static WINAPI BOOL tt_SetKernelObjectSecurity(HANDLE h, DWORD what, SD_ *sd)
 {
+    if (TT_64 && h && tt_console_is_any_handle(h)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     if ((!sd && !h) || (sd && !tt_mem_readable(sd, 20))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     DWORD e = set_handle_sd(h, 6 /* SE_KERNEL_OBJECT */, what, sd, false);
     if (!sd && e == ERROR_INVALID_SECURITY_DESCR) e = 998;   /* sweep166, q1440.sec.SetKernelObjectSecurity.*.DACL_NULL_descriptor */
@@ -1398,6 +1451,7 @@ static NTSTATUS_S win_to_nt(DWORD e)
     case ERROR_INVALID_PRIMARY_GROUP: return (NTSTATUS_S)0xC000005B;
     case ERROR_INSUFFICIENT_BUFFER: return (NTSTATUS_S)0xC0000023;
     case ERROR_ACCESS_DENIED: return (NTSTATUS_S)0xC0000022;
+    case 50 /* ERROR_NOT_SUPPORTED */: return (NTSTATUS_S)0xC00000BB;
     case 233 /* ERROR_PIPE_NOT_CONNECTED */: return (NTSTATUS_S)0xC00000B0;   /* STATUS_PIPE_DISCONNECTED */
     case 112 /* ERROR_DISK_FULL */: return (NTSTATUS_S)0xC000007F;
     case 19 /* ERROR_WRITE_PROTECT */: return (NTSTATUS_S)0xC00000A2;
@@ -1407,6 +1461,7 @@ static NTSTATUS_S win_to_nt(DWORD e)
 }
 WINAPI NTSTATUS_S tt_sec::tt_NtSetSecurityObject(HANDLE h, DWORD what, SD_ *sd)
 {
+    if (TT_64 && h && tt_console_is_any_handle(h)) return (NTSTATUS_S)0xC0000022;
     NTSTATUS pst = 0;
     sd_snap v;
     const bool ok = sd_copy(v, sd, &pst);
@@ -1515,7 +1570,11 @@ static DWORD assign_sd(const SD_ *parent, const SD_ *creator, bool container, DW
     bool psinh = false; eff_dacl ps;
     if (parent && (p.ctrl & 0x10) && p.part[2]) { ps.acl.assign(p.part[2], p.part[2] + ((const ACL_ *)p.part[2])->AclSize); psinh = inherits_any(ps, container); }
     if ((c.ctrl & 0x10) && (!(c.ctrl & 0x20) || !psinh)) {
-        if (c.part[2] && sacl_needs_privilege((const ACL_ *)c.part[2]) && !(flags & SEF_AVOID_PRIVILEGE_CHECK) && !(t && token_priv_enabled(t.t, 8))) return ERROR_PRIVILEGE_NOT_HELD;
+        if (c.part[2] && !(flags & SEF_AVOID_PRIVILEGE_CHECK)) {
+            if (sacl_needs_privilege((const ACL_ *)c.part[2]) && !(t && token_priv_enabled(t.t, 8))) return ERROR_PRIVILEGE_NOT_HELD;
+            DWORD lim = t ? ([&]{ tt::ScopedLock l(t->lock); return t->acct == TOK_ACCT_SYSTEM && t->il < 0 ? 16384u : token_il(t.t); }()) : 12288u;
+            if (sacl_label_needs_relabel((const ACL_ *)c.part[2], lim) && !(t && token_priv_enabled(t.t, 32))) return ERROR_PRIVILEGE_NOT_HELD;
+        }
         if (c.part[2]) { sacl = mapped_acl((const ACL_ *)c.part[2], map); v.part[2] = sacl.data(); }
         v.ctrl |= 0x10 | (c.ctrl & 0x2000);
     } else if (psinh) {
