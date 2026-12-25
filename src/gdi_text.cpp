@@ -3113,33 +3113,50 @@ static BOOL text_out(HDC h, int x, int y, UINT opts, const RECT *rc, const WCHAR
     if (!dc_font(h, &dc, &font, &f)) return FALSE;
     UINT rcp = gi && raster_font(font) ? font_cp_from_charset(realized_charset(f, font->lf)) : 0;
     if (dc->mf) {
-        std::vector<int> syn_dx;
+        tt::guest_array<int, 128> syn_dx((dc->kind == 4 /* EMF */ && n > 0 && !dx) ? (size_t)n : 0);
+        if (!syn_dx.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         const int *edx = dx;
+        bool has_syn_dx = false;
         if (dc->kind == 4 /* EMF */ && n > 0 && !dx) {
-            syn_dx.resize((size_t)n);
-            advances(gdi_scale_x(dc), dc->s.charextra, dc->s.break_count, dc->s.break_extra, f, s, n, gi, syn_dx.data(), rcp);
-            for (int &a : syn_dx) a = dev_to_log_x(dc, a);
-            edx = syn_dx.data();
+            advances(gdi_scale_x(dc), dc->s.charextra, dc->s.break_count, dc->s.break_extra, f, s, n, gi, syn_dx.p, rcp);
+            for (int i = 0; i < n; i++) syn_dx.p[i] = dev_to_log_x(dc, syn_dx.p[i]);
+            edx = syn_dx.p;
+            has_syn_dx = true;
         }
         RECT tb = { 0, 0, -1, -1 };
         if (dc->kind == 4 && !dc->path.open) {
+            double dx0, dy0, dx1, dy1;
+            gdi_lp_to_dp(dc, 0, 0, &dx0, &dy0);
+            gdi_lp_to_dp(dc, 1, 1, &dx1, &dy1);
+            const int64_t x_step = dx1 < dx0 ? -1 : 1, y_down = dy1 < dy0 ? -1 : 1;
             if (n > 0) {
                 auto clamp32 = [](int64_t v) -> LONG {
                     return (LONG)std::max<int64_t>(INT32_MIN, std::min<int64_t>(INT32_MAX, v));
                 };
                 int64_t lh = std::max(1, dev_to_log_y(dc, f->main.ascent + f->main.descent));
-                int64_t cx = x, cy = y, x0 = x, x1 = x, y0 = y, y1 = y + lh;
+                int64_t cx = x, cy = y, x0 = x, x1 = x;
+                int64_t y0 = std::min<int64_t>(y, y + y_down * lh), y1 = std::max<int64_t>(y, y + y_down * lh);
                 for (int i = 0; i < n; i++) {
                     size_t idx = pdy ? (size_t)i * 2u : (size_t)i;
-                    cx += edx ? edx[idx] : 0;
-                    if (pdy && edx) cy -= edx[idx + 1u];
+                    cx += x_step * (edx ? edx[idx] : 0);
+                    if (pdy && edx) cy -= y_down * edx[idx + 1u];
                     x0 = std::min(x0, cx); x1 = std::max(x1, cx);
-                    y0 = std::min(y0, cy); y1 = std::max(y1, cy + lh);
+                    int64_t cy2 = cy + y_down * lh;
+                    y0 = std::min(y0, std::min(cy, cy2)); y1 = std::max(y1, std::max(cy, cy2));
                 }
                 tb = { clamp32(x0), clamp32(y0), clamp32(std::max(x0, x1 - 1)), clamp32(std::max(y0, y1 - 1)) };
             }
-            if (rc && (opts & 2 /* ETO_OPAQUE */) && rc->right > rc->left && rc->bottom > rc->top) {
-                RECT ob = { rc->left, rc->top, rc->right - 1, rc->bottom - 1 };
+            auto norm_rc = [](const RECT *r, RECT *out) -> bool {
+                auto [rl, rr] = std::minmax(r->left, r->right);
+                auto [rt, rb] = std::minmax(r->top, r->bottom);
+                if (rl == rr || rt == rb) return false;
+                *out = { rl, rt, rr, rb };
+                return true;
+            };
+            RECT nrc = {};
+            bool rc_ok = rc && norm_rc(rc, &nrc);
+            if (rc && (opts & 2 /* ETO_OPAQUE */) && rc_ok) {
+                RECT ob = { nrc.left, nrc.top, nrc.right - 1, nrc.bottom - 1 };
                 if (tb.right < tb.left) tb = ob;
                 else {
                     tb.left = std::min(tb.left, ob.left); tb.top = std::min(tb.top, ob.top);
@@ -3147,23 +3164,23 @@ static BOOL text_out(HDC h, int x, int y, UINT opts, const RECT *rc, const WCHAR
                 }
             }
             if (rc && (opts & 4 /* ETO_CLIPPED */) && tb.right >= tb.left) {
-                if (rc->right <= rc->left || rc->bottom <= rc->top) {
+                if (!rc_ok) {
                     tb = { 0, 0, -1, -1 };
                 } else {
-                    tb.left = std::max(tb.left, rc->left); tb.top = std::max(tb.top, rc->top);
-                    tb.right = std::min(tb.right, rc->right - 1); tb.bottom = std::min(tb.bottom, rc->bottom - 1);
+                    tb.left = std::max(tb.left, nrc.left); tb.top = std::max(tb.top, nrc.top);
+                    tb.right = std::min(tb.right, nrc.right - 1); tb.bottom = std::min(tb.bottom, nrc.bottom - 1);
                     if (tb.right < tb.left || tb.bottom < tb.top) tb = { 0, 0, -1, -1 };
                 }
             }
         }
-        tt_mf_text(dc, x, y, opts, rc, s, n, dx, syn_dx.empty() ? nullptr : syn_dx.data(), dc->kind == 4 ? &tb : nullptr);
+        tt_mf_text(dc, x, y, opts, rc, s, n, dx, has_syn_dx ? syn_dx.p : nullptr, dc->kind == 4 ? &tb : nullptr);
         if (!dc->path.open) return TRUE;
     }
     /* advances in device pixels: small-buffer optimization for n <= 128; pre-warm glyphs off gdi_lock */
-    int adv_s[128], advy_s[128];
-    std::vector<int> adv_heap, advy_heap;
-    int *adv = n <= 128 ? adv_s : (adv_heap.resize((size_t)n), adv_heap.data());
-    int *advy = !pdy ? nullptr : n <= 128 ? advy_s : (advy_heap.resize((size_t)n), advy_heap.data());
+    tt::guest_array<int, 128> adv_buf((size_t)n), advy_buf(pdy ? (size_t)n : 0);
+    if (!adv_buf.p || !advy_buf.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    int *adv = adv_buf.p;
+    int *advy = pdy ? advy_buf.p : nullptr;
     bool did_unlock = false;
     face_pin pin(f);
     text_advances(dc, f, s, n, gi, rcp, dx, pdy, adv, advy, { false, &did_unlock });
@@ -3354,31 +3371,38 @@ static WINAPI BOOL tt_ExtTextOutA(HDC h, int x, int y, UINT opts, const RECT *rc
     if (!s && n) return FALSE;
     if (opts & 0x10 /* ETO_GLYPH_INDEX */) return text_done(text_out(h, x, y, opts, rc, (const WCHAR *)s, (int)n, dx), n);
     if (!text_args(h, rc, opts, s, n, n, dx, (size_t)n * ((opts & 0x2000u) ? 2u : 1u))) return FALSE;
-    std::string a(s ? s : "", s ? n : 0);
-    tt::A16 w(a.c_str());
+    const size_t alen = s ? (size_t)n : 0u;
+    tt::guest_array<char> a(alen + 1u);
+    if (!a.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (alen) memcpy(a.p, s, alen);
+    a.p[alen] = '\0';
+    tt::A16 w(a.p);
+    if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     int len = (int)tt_wcslen(w.c_str());
-    std::vector<int> wdx;
-    if (dx && len != (int)n) {   /* multibyte input: one advance (or dx,dy pair) per character */
-        bool pdy = (opts & 0x2000u) != 0;
-        wdx.reserve((size_t)len * (pdy ? 2u : 1u));
-        int bi = 0, alen = (int)a.size();
+    bool pdy = (opts & 0x2000u) != 0;
+    size_t wdx_cnt = (dx && len != (int)n) ? (size_t)len * (pdy ? 2u : 1u) : 0u;
+    tt::guest_array<int, 2 * max_shared_text> wdx(wdx_cnt);
+    if (!wdx.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (wdx_cnt) {   /* multibyte input: one advance (or dx,dy pair) per character */
+        int bi = 0, ialen = (int)alen;
+        size_t out_i = 0;
         for (int i = 0; i < len; i++) {
             int sum_x = 0, sum_y = 0, bytes = 1;
-            if (bi < alen) {
-                unsigned char c = (unsigned char)a[bi];
+            if (bi < ialen) {
+                unsigned char c = (unsigned char)a.p[bi];
                 if (tt_acp_table) bytes = tt_acp_lead(c) ? 2 : 1;
                 else if (c >= 0xF0) bytes = 4;
                 else if (c >= 0xE0) bytes = 3;
                 else if (c >= 0xC0) bytes = 2;
             }
-            for (int k = 0; k < bytes && bi < alen; k++, bi++) {
+            for (int k = 0; k < bytes && bi < ialen; k++, bi++) {
                 if (pdy) { sum_x += dx[bi * 2]; sum_y += dx[bi * 2 + 1]; }
                 else sum_x += dx[bi];
             }
-            wdx.push_back(sum_x);
-            if (pdy) wdx.push_back(sum_y);
+            wdx.p[out_i++] = sum_x;
+            if (pdy) wdx.p[out_i++] = sum_y;
         }
-        dx = wdx.data();
+        dx = wdx.p;
     }
     return text_done(text_out(h, x, y, opts, rc, w.c_str(), len, dx), n);
 }

@@ -83,8 +83,10 @@ struct SessRef {
 };
 
 class InqLock {
+    static constexpr uint32_t WAITERS = 0x80000000u;
+    static constexpr uint32_t ID_MASK = 0x7FFFFFFFu;
     tt_console_inq *const q;
-    const uint32_t me = (uint32_t)getpid();
+    const uint32_t me = (uint32_t)syscall(SYS_gettid) & ID_MASK;
 public:
     explicit InqLock(tt_console_inq *inq) : q(inq)
     {
@@ -92,26 +94,52 @@ public:
         tt_nosuspend_enter();
         uint32_t v = 0;
         if (__atomic_compare_exchange_n(&q->lock, &v, me, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
-        const uint64_t t0 = tt_monotonic_100ns();
-        uint64_t next_check = t0 + 20000ull;       /* 2 ms */
-        const uint64_t steal_at = t0 + 5000000ull; /* 500 ms */
-        for (;;) {
+        for (int spin = 0; spin < 64 && !(v & WAITERS); spin++) {
+            __builtin_ia32_pause();
             v = 0;
             if (__atomic_compare_exchange_n(&q->lock, &v, me, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
-            const uint64_t now = tt_monotonic_100ns();
-            if (v && ((now >= next_check && !tt_tty_pid_alive(v)) || now >= steal_at)) {
-                if (__atomic_compare_exchange_n(&q->lock, &v, me, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+        }
+        const uint64_t t0 = tt_monotonic_100ns();
+        const uint64_t steal_at = t0 + 5000000ull; /* 500 ms */
+        uint32_t seen_owner = v & ID_MASK;
+        uint64_t next_check = t0 + 200000ull;      /* 20 ms dead-owner probe */
+        for (;;) {
+            v = __atomic_load_n(&q->lock, __ATOMIC_RELAXED);
+            if (!v) {
+                if (__atomic_compare_exchange_n(&q->lock, &v, me | WAITERS, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+                continue;
             }
-            if (now >= next_check) next_check = now + 20000ull;
-            const struct timespec wait = { 0, 100000 };
-            nanosleep(&wait, nullptr);
+            const uint32_t owner = v & ID_MASK;
+            const uint64_t now = tt_monotonic_100ns();
+            if (owner != seen_owner) { seen_owner = owner; next_check = now + 200000ull; }
+            if (owner && ((now >= next_check && !tt_tty_pid_alive(owner)) || now >= steal_at)) {
+                if (__atomic_compare_exchange_n(&q->lock, &v, me | WAITERS, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+                continue;
+            }
+            if (now >= next_check) next_check = now + 200000ull;
+            if (!(v & WAITERS)) {
+                if (!__atomic_compare_exchange_n(&q->lock, &v, v | WAITERS, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) continue;
+                v |= WAITERS;
+            }
+            const struct timespec wait = { 0, 20000000 }; /* 20 ms dead-owner recheck */
+            tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            syscall(SYS_futex, &q->lock, FUTEX_WAIT, v, &wait, nullptr, 0);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
         }
     }
     ~InqLock()
     {
         if (!q) return;
         uint32_t v = me;
-        __atomic_compare_exchange_n(&q->lock, &v, 0u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+        if (!__atomic_compare_exchange_n(&q->lock, &v, 0u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            while ((v & ID_MASK) == me) {
+                if (__atomic_compare_exchange_n(&q->lock, &v, 0u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+                    if (v & WAITERS)
+                        syscall(SYS_futex, &q->lock, FUTEX_WAKE, 1, nullptr, nullptr, 0);
+                    break;
+                }
+            }
+        }
         tt_nosuspend_leave();
     }
     InqLock(const InqLock &) = delete;

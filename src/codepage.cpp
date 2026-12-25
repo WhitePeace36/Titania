@@ -25,6 +25,8 @@
 #include <ctype.h>
 #include <errno.h>
 #include <iconv.h>
+#include <new>
+#include <pthread.h>
 #include <strings.h>
 #include <emmintrin.h>
 #define U_SHOW_CPLUSPLUS_API 0
@@ -533,6 +535,108 @@ void U_CALLCONV icu_to_sub_cb(const void *context, UConverterToUnicodeArgs *args
     *err = U_ZERO_ERROR;
     ucnv_cbToUWriteUChars(args, &ctx->defwc, 1, 0, err);
 }
+
+/* Lazy 64 KiB reverse lookup table for single-byte extended codepage tables (matches build_wc_table). */
+std::atomic<uint8_t *> ext_sb_rev[NEXT_TABLES];
+const uint8_t *ext_sb_table(const ext_cp_entry *e)
+{
+    size_t idx = (size_t)(e - ext_cp_entries);
+    if (uint8_t *p = ext_sb_rev[idx].load(std::memory_order_acquire)) return p;
+    uint8_t *m = (uint8_t *)malloc(0x10000);
+    if (!m) return nullptr;
+    memset(m, 0, 0x10000);
+    for (int b = 255; b >= 0; b--) m[e->sb[b]] = (uint8_t)b;
+    uint8_t *expected = nullptr;
+    if (!ext_sb_rev[idx].compare_exchange_strong(expected, m, std::memory_order_acq_rel)) { free(m); m = expected; }
+    return m;
+}
+
+/* Per-thread 4-slot LRU cache for ICU UConverter and glibc iconv_t handles (0 bytes static TLS). */
+struct ExtCpCache {
+    static constexpr int N = 4;
+    struct IcuSlot { const char *name = nullptr; UConverter *cnv = nullptr; };
+    struct IconvSlot { const char *name = nullptr; bool to_wide = false; iconv_t cd = (iconv_t)-1; };
+    IcuSlot icu[N];
+    IconvSlot icv[N];
+    icu_to_ctx tctx = {};
+    icu_from_ctx fctx = {};
+    ~ExtCpCache()
+    {
+        for (auto &s : icu) if (s.cnv) ucnv_close(s.cnv);
+        for (auto &s : icv) if (s.cd != (iconv_t)-1) iconv_close(s.cd);
+    }
+};
+pthread_key_t ext_cp_key;
+pthread_once_t ext_cp_key_once = PTHREAD_ONCE_INIT;
+bool ext_cp_key_ok;
+void ext_cp_key_init()
+{
+    ext_cp_key_ok = pthread_key_create(&ext_cp_key, [](void *p) { delete (ExtCpCache *)p; }) == 0;
+}
+ExtCpCache *ext_cp_tls()
+{
+    pthread_once(&ext_cp_key_once, ext_cp_key_init);
+    if (!ext_cp_key_ok) return nullptr;
+    ExtCpCache *c = (ExtCpCache *)pthread_getspecific(ext_cp_key);
+    if (!c) {
+        c = new (std::nothrow) ExtCpCache();
+        if (c && pthread_setspecific(ext_cp_key, c) != 0) { delete c; return nullptr; }
+    }
+    return c;
+}
+UConverter *ext_cp_get_icu(ExtCpCache *c, const char *name, bool &owned)
+{
+    if (c) {
+        for (int i = 0; i < ExtCpCache::N; i++) {
+            if (c->icu[i].cnv && (c->icu[i].name == name || strcmp(c->icu[i].name, name) == 0)) {
+                auto hit = c->icu[i];
+                for (int j = i; j > 0; j--) c->icu[j] = c->icu[j - 1];
+                c->icu[0] = hit;
+                owned = false;
+                return hit.cnv;
+            }
+        }
+    }
+    UErrorCode uerr = U_ZERO_ERROR;
+    UConverter *cnv = ucnv_open(name, &uerr);
+    if (!cnv || U_FAILURE(uerr)) { if (cnv) ucnv_close(cnv); return nullptr; }
+    if (c) {
+        if (c->icu[ExtCpCache::N - 1].cnv) ucnv_close(c->icu[ExtCpCache::N - 1].cnv);
+        for (int j = ExtCpCache::N - 1; j > 0; j--) c->icu[j] = c->icu[j - 1];
+        c->icu[0] = { name, cnv };
+        owned = false;
+    } else {
+        owned = true;
+    }
+    return cnv;
+}
+iconv_t ext_cp_get_iconv(ExtCpCache *c, const char *name, bool to_wide, bool &owned)
+{
+    if (c) {
+        for (int i = 0; i < ExtCpCache::N; i++) {
+            if (c->icv[i].cd != (iconv_t)-1 && c->icv[i].to_wide == to_wide &&
+                (c->icv[i].name == name || strcmp(c->icv[i].name, name) == 0)) {
+                auto hit = c->icv[i];
+                for (int j = i; j > 0; j--) c->icv[j] = c->icv[j - 1];
+                c->icv[0] = hit;
+                iconv(hit.cd, nullptr, nullptr, nullptr, nullptr);
+                owned = false;
+                return hit.cd;
+            }
+        }
+    }
+    iconv_t cd = to_wide ? iconv_open("UTF-16LE", name) : iconv_open(name, "UTF-16LE");
+    if (cd == (iconv_t)-1) return (iconv_t)-1;
+    if (c) {
+        if (c->icv[ExtCpCache::N - 1].cd != (iconv_t)-1) iconv_close(c->icv[ExtCpCache::N - 1].cd);
+        for (int j = ExtCpCache::N - 1; j > 0; j--) c->icv[j] = c->icv[j - 1];
+        c->icv[0] = { name, to_wide, cd };
+        owned = false;
+    } else {
+        owned = true;
+    }
+    return cd;
+}
 } // namespace
 
 static __attribute__((noinline)) WINAPI int ext_cp_mbstowcs(const cp_table *t, DWORD flags, const char *src, int srclen, WCHAR *dst, int dstlen)
@@ -548,12 +652,16 @@ static __attribute__((noinline)) WINAPI int ext_cp_mbstowcs(const cp_table *t, D
         return srclen <= dstlen ? srclen : -1;
     }
     if (e->icu) {
+        ExtCpCache *cache = ext_cp_tls();
+        bool owned = false;
+        UConverter *cnv = ext_cp_get_icu(cache, e->icu, owned);
+        if (!cnv) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        ucnv_resetToUnicode(cnv);
+        icu_to_ctx local_tctx = { t->defwc };
+        icu_to_ctx *tctx = cache ? (cache->tctx = { t->defwc }, &cache->tctx) : &local_tctx;
         UErrorCode uerr = U_ZERO_ERROR;
-        UConverter *cnv = ucnv_open(e->icu, &uerr);
-        if (!cnv || U_FAILURE(uerr)) { if (cnv) ucnv_close(cnv); tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-        icu_to_ctx tctx = { t->defwc };
         if (strict) ucnv_setToUCallBack(cnv, UCNV_TO_U_CALLBACK_STOP, nullptr, nullptr, nullptr, &uerr);
-        else ucnv_setToUCallBack(cnv, icu_to_sub_cb, &tctx, nullptr, nullptr, &uerr);
+        else ucnv_setToUCallBack(cnv, icu_to_sub_cb, tctx, nullptr, nullptr, &uerr);
         const char *s = src, *se = src + srclen;
         int total = 0;
         if (!dstlen) {
@@ -564,7 +672,7 @@ static __attribute__((noinline)) WINAPI int ext_cp_mbstowcs(const cp_table *t, D
                 ucnv_toUnicode(cnv, &tp, tmp + 256, &s, se, nullptr, TRUE, &uerr);
                 total += (int)(tp - tmp);
                 if (uerr == U_BUFFER_OVERFLOW_ERROR) continue;
-                if (U_FAILURE(uerr)) { ucnv_close(cnv); return -2; }
+                if (U_FAILURE(uerr)) { if (owned) ucnv_close(cnv); return -2; }
                 break;
             }
         } else {
@@ -572,14 +680,16 @@ static __attribute__((noinline)) WINAPI int ext_cp_mbstowcs(const cp_table *t, D
             uerr = U_ZERO_ERROR;
             ucnv_toUnicode(cnv, &tp, te, &s, se, nullptr, TRUE, &uerr);
             total = (int)(tp - (UChar *)dst);
-            if (uerr == U_BUFFER_OVERFLOW_ERROR) { ucnv_close(cnv); return -1; }
-            if (U_FAILURE(uerr)) { ucnv_close(cnv); return -2; }
+            if (uerr == U_BUFFER_OVERFLOW_ERROR) { if (owned) ucnv_close(cnv); return -1; }
+            if (U_FAILURE(uerr)) { if (owned) ucnv_close(cnv); return -2; }
         }
-        ucnv_close(cnv);
+        if (owned) ucnv_close(cnv);
         return total;
     }
     if (e->iconv_name) {
-        iconv_t cd = iconv_open("UTF-16LE", e->iconv_name);
+        ExtCpCache *cache = ext_cp_tls();
+        bool owned = false;
+        iconv_t cd = ext_cp_get_iconv(cache, e->iconv_name, true, owned);
         if (cd == (iconv_t)-1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
         char *in = (char *)src;
         size_t inleft = (size_t)srclen;
@@ -598,20 +708,20 @@ static __attribute__((noinline)) WINAPI int ext_cp_mbstowcs(const cp_table *t, D
             total += (int)((out - out0) / 2);
             if (r != (size_t)-1) break;
             if (errno == E2BIG) {
-                if (dstlen) { iconv_close(cd); return -1; }
+                if (dstlen) { if (owned) iconv_close(cd); return -1; }
                 continue;
             }
             if (errno == EILSEQ || errno == EINVAL) {
-                if (strict) { iconv_close(cd); return -2; }
-                if (!emit_w(t->defwc)) { iconv_close(cd); return -1; }
+                if (strict) { if (owned) iconv_close(cd); return -2; }
+                if (!emit_w(t->defwc)) { if (owned) iconv_close(cd); return -1; }
                 in++; inleft--;
                 iconv(cd, nullptr, nullptr, nullptr, nullptr);
                 continue;
             }
-            iconv_close(cd);
+            if (owned) iconv_close(cd);
             return -2;
         }
-        iconv_close(cd);
+        if (owned) iconv_close(cd);
         return total;
     }
     tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -640,11 +750,17 @@ static __attribute__((noinline)) WINAPI int ext_cp_wcstombs(const cp_table *t, D
         fctx.def[0] = defchar[0]; fctx.def_len = 1;
     }
     if (e->sb) {
+        const uint8_t *rev = ext_sb_table(e);
         int k = 0;
         for (int i = 0; i < srclen; i++) {
             WCHAR w = src[i];
             int found = -1;
-            for (int b = 0; b < 256; b++) if (e->sb[b] == w) { found = b; break; }
+            if (rev) {
+                uint8_t b = rev[w];
+                if (e->sb[b] == w) found = b;
+            } else {
+                for (int b = 0; b < 256; b++) if (e->sb[b] == w) { found = b; break; }
+            }
             char outb = found >= 0 ? (char)found : (fctx.used = true, fctx.def[0]);
             if (dstlen) {
                 if (k >= dstlen) return -1;
@@ -656,14 +772,18 @@ static __attribute__((noinline)) WINAPI int ext_cp_wcstombs(const cp_table *t, D
         return k;
     }
     if (e->icu) {
+        ExtCpCache *cache = ext_cp_tls();
+        bool owned = false;
+        UConverter *cnv = ext_cp_get_icu(cache, e->icu, owned);
+        if (!cnv) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        ucnv_resetFromUnicode(cnv);
+        icu_from_ctx *fctxp = cache ? (cache->fctx = fctx, &cache->fctx) : &fctx;
         UErrorCode uerr = U_ZERO_ERROR;
-        UConverter *cnv = ucnv_open(e->icu, &uerr);
-        if (!cnv || U_FAILURE(uerr)) { if (cnv) ucnv_close(cnv); tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
         if (strict) ucnv_setFromUCallBack(cnv, UCNV_FROM_U_CALLBACK_STOP, nullptr, nullptr, nullptr, &uerr);
         else {
-            ucnv_setSubstChars(cnv, fctx.def, (int8_t)fctx.def_len, &uerr);
+            ucnv_setSubstChars(cnv, fctxp->def, (int8_t)fctxp->def_len, &uerr);
             uerr = U_ZERO_ERROR;
-            ucnv_setFromUCallBack(cnv, icu_from_sub_cb, &fctx, nullptr, nullptr, &uerr);
+            ucnv_setFromUCallBack(cnv, icu_from_sub_cb, fctxp, nullptr, nullptr, &uerr);
         }
         const UChar *s = (const UChar *)src, *se = (const UChar *)src + srclen;
         int total = 0;
@@ -675,7 +795,7 @@ static __attribute__((noinline)) WINAPI int ext_cp_wcstombs(const cp_table *t, D
                 ucnv_fromUnicode(cnv, &tp, tmp + 256, &s, se, nullptr, TRUE, &uerr);
                 total += (int)(tp - tmp);
                 if (uerr == U_BUFFER_OVERFLOW_ERROR) continue;
-                if (U_FAILURE(uerr)) { ucnv_close(cnv); tt_set_last_error(1113 /* ERROR_NO_UNICODE_TRANSLATION */); return 0; }
+                if (U_FAILURE(uerr)) { if (owned) ucnv_close(cnv); tt_set_last_error(1113 /* ERROR_NO_UNICODE_TRANSLATION */); return 0; }
                 break;
             }
         } else {
@@ -683,15 +803,17 @@ static __attribute__((noinline)) WINAPI int ext_cp_wcstombs(const cp_table *t, D
             uerr = U_ZERO_ERROR;
             ucnv_fromUnicode(cnv, &tp, te, &s, se, nullptr, TRUE, &uerr);
             total = (int)(tp - dst);
-            if (uerr == U_BUFFER_OVERFLOW_ERROR) { ucnv_close(cnv); return -1; }
-            if (U_FAILURE(uerr)) { ucnv_close(cnv); tt_set_last_error(1113 /* ERROR_NO_UNICODE_TRANSLATION */); return 0; }
+            if (uerr == U_BUFFER_OVERFLOW_ERROR) { if (owned) ucnv_close(cnv); return -1; }
+            if (U_FAILURE(uerr)) { if (owned) ucnv_close(cnv); tt_set_last_error(1113 /* ERROR_NO_UNICODE_TRANSLATION */); return 0; }
         }
-        ucnv_close(cnv);
-        if (used) *used = fctx.used ? TRUE : FALSE;
+        if (owned) ucnv_close(cnv);
+        if (used) *used = fctxp->used ? TRUE : FALSE;
         return total;
     }
     if (e->iconv_name) {
-        iconv_t cd = iconv_open(e->iconv_name, "UTF-16LE");
+        ExtCpCache *cache = ext_cp_tls();
+        bool owned = false;
+        iconv_t cd = ext_cp_get_iconv(cache, e->iconv_name, false, owned);
         if (cd == (iconv_t)-1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
         char *in = (char *)src;
         size_t inleft = (size_t)srclen * 2;
@@ -710,14 +832,14 @@ static __attribute__((noinline)) WINAPI int ext_cp_wcstombs(const cp_table *t, D
             total += (int)(out - out0);
             if (r != (size_t)-1) break;
             if (errno == E2BIG) {
-                if (dstlen) { iconv_close(cd); return -1; }
+                if (dstlen) { if (owned) iconv_close(cd); return -1; }
                 continue;
             }
             if (errno == EILSEQ || errno == EINVAL) {
-                if (strict) { iconv_close(cd); tt_set_last_error(1113 /* ERROR_NO_UNICODE_TRANSLATION */); return 0; }
+                if (strict) { if (owned) iconv_close(cd); tt_set_last_error(1113 /* ERROR_NO_UNICODE_TRANSLATION */); return 0; }
                 fctx.used = true;
                 for (int di = 0; di < fctx.def_len; di++)
-                    if (!emit_b(fctx.def[di])) { iconv_close(cd); return -1; }
+                    if (!emit_b(fctx.def[di])) { if (owned) iconv_close(cd); return -1; }
                 size_t adv = 2;
                 if (inleft >= 4) {
                     WCHAR h = 0, l = 0;
@@ -729,11 +851,11 @@ static __attribute__((noinline)) WINAPI int ext_cp_wcstombs(const cp_table *t, D
                 iconv(cd, nullptr, nullptr, nullptr, nullptr);
                 continue;
             }
-            iconv_close(cd);
+            if (owned) iconv_close(cd);
             tt_set_last_error(1113 /* ERROR_NO_UNICODE_TRANSLATION */);
             return 0;
         }
-        iconv_close(cd);
+        if (owned) iconv_close(cd);
         if (used) *used = fctx.used ? TRUE : FALSE;
         return total;
     }

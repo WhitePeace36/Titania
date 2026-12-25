@@ -1596,7 +1596,8 @@ struct tt_hidh {
         uint64_t seen_abs = 0;
         uint8_t seen_keys[KEY_CNT / 8 + 1] = {};
         bool synced = false;
-        std::vector<uint8_t> last;
+        uint8_t last[TT_HID_PAD_REPORT_MAX] = {};
+        size_t last_len = 0;
     } *ev;
 };
 static_assert(ABS_CNT <= 64, "evdev_state::seen_abs");
@@ -1674,7 +1675,10 @@ static void *reader(void *arg)
         if (h->count == h->nbuf) { h->head = (h->head + 1) % h->nbuf; h->count--; }   /* full: drop the oldest */
         memcpy(h->ring + ((h->head + h->count) % h->nbuf) * L, buf.data(), L);
         h->count++;
-        pthread_cond_broadcast(&h->c);
+        if (!h->syncs.empty()) {
+            if (h->completing.waiters) pthread_cond_broadcast(&h->c);
+            else pthread_cond_signal(&h->c);
+        }
         pthread_mutex_unlock(&h->m);
     }
     pthread_mutex_lock(&h->m);
@@ -1699,8 +1703,15 @@ static void *reader(void *arg)
 static void evdev_on_joy(void *, uint32_t id, int type, int code, int v)
 {
     if (!__atomic_load_n(&hid_list.ev_open, __ATOMIC_RELAXED)) return;
-    struct ev_done { tt_object *obj; tt_hidh *h; tt_hidh::pend p; DWORD st; std::vector<uint8_t> data; };
-    std::vector<ev_done> done;
+    struct ev_done { tt_object *obj; tt_hidh *h; tt_hidh::pend p; DWORD st; uint8_t data[TT_HID_PAD_REPORT_MAX]; size_t data_len; };
+    ev_done sbo[4];
+    size_t nsbo = 0;
+    std::vector<ev_done> extra;
+    auto push_done = [&](tt_object *obj, tt_hidh *h, tt_hidh::pend &&p, DWORD st, const uint8_t *rep, size_t n) {
+        ev_done *slot = nsbo < 4 ? &sbo[nsbo++] : &extra.emplace_back();
+        slot->obj = obj; slot->h = h; slot->p = std::move(p); slot->st = st; slot->data_len = n;
+        if (n) memcpy(slot->data, rep, n);
+    };
     {
         tt::ScopedLock l(hid_list.lock);
         for (tt_hidh *h : hid_list.handles) {
@@ -1711,7 +1722,7 @@ static void evdev_on_joy(void *, uint32_t id, int type, int code, int v)
                 for (size_t i = 0; i < h->pending.size(); ) {
                     if (tt_object_try_ref(h->obj)) {
                         h->completing.begin();
-                        done.push_back({ h->obj, h, std::move(h->pending[i]), ST_NOT_CONNECTED, {} });
+                        push_done(h->obj, h, std::move(h->pending[i]), ST_NOT_CONNECTED, nullptr, 0);
                         h->pending.erase(h->pending.begin() + (long)i);
                     } else i++;
                 }
@@ -1726,28 +1737,32 @@ static void evdev_on_joy(void *, uint32_t id, int type, int code, int v)
             } else if (type == EV_SYN && h->ev->synced) {
                 uint8_t rep[TT_HID_PAD_REPORT_MAX];
                 size_t n = tt_hid_pad_report(h->ev->info, h->ev->layout, h->ev->abs, h->ev->keys, h->len[0], rep, sizeof rep);
-                if (n && (h->ev->last.size() != n || memcmp(h->ev->last.data(), rep, n) != 0)) {
-                    h->ev->last.assign(rep, rep + n);
+                if (n && (h->ev->last_len != n || memcmp(h->ev->last, rep, n) != 0)) {
+                    memcpy(h->ev->last, rep, n);
+                    h->ev->last_len = n;
                     if (!h->pending.empty() && tt_object_try_ref(h->obj)) {
                         tt_hidh::pend p = std::move(h->pending.front());
                         h->pending.pop_front();
                         h->completing.begin();
-                        done.push_back({ h->obj, h, std::move(p), 0, std::vector<uint8_t>(rep, rep + n) });
+                        push_done(h->obj, h, std::move(p), 0, rep, n);
                     } else {
                         if (h->count == h->nbuf) { h->head = (h->head + 1) % h->nbuf; h->count--; }
                         memcpy(h->ring + ((h->head + h->count) % h->nbuf) * h->len[0], rep, n);
                         h->count++;
-                        pthread_cond_broadcast(&h->c);
+                        if (!h->syncs.empty()) {
+                            if (h->completing.waiters) pthread_cond_broadcast(&h->c);
+                            else pthread_cond_signal(&h->c);
+                        }
                     }
                 }
             }
             pthread_mutex_unlock(&h->m);
         }
     }
-    for (auto &d : done) {
+    auto finish = [](ev_done &d) {
         DWORD st = d.st, len = 0;
         if (!st) {
-            if (tt_poke_copy(d.p.buf, d.data.data(), d.data.size())) len = (DWORD)d.data.size();
+            if (tt_poke_copy(d.p.buf, d.data, d.data_len)) len = (DWORD)d.data_len;
             else st = (DWORD)STATUS_ACCESS_VIOLATION;
         }
         hid_finish_pend(d.obj, d.p, st, len);
@@ -1755,7 +1770,9 @@ static void evdev_on_joy(void *, uint32_t id, int type, int code, int v)
         d.h->completing.end(&d.h->c);
         pthread_mutex_unlock(&d.h->m);
         tt_object_release(d.obj);
-    }
+    };
+    for (size_t i = 0; i < nsbo; i++) finish(sbo[i]);
+    for (auto &d : extra) finish(d);
 }
 static void ensure_evdev_listener()
 {
@@ -2068,7 +2085,8 @@ HANDLE tt_hid_open(const char *path, DWORD access, DWORD flags)
             uint8_t rep[TT_HID_PAD_REPORT_MAX];
             size_t n = tt_hid_pad_report(h->ev->info, h->ev->layout, h->ev->abs, h->ev->keys, h->len[0], rep, sizeof rep);
             if (n) {
-                h->ev->last.assign(rep, rep + n);
+                memcpy(h->ev->last, rep, n);
+                h->ev->last_len = n;
                 if (early) {
                     memcpy(h->ring + ((h->head + h->count) % h->nbuf) * h->len[0], rep, n);
                     h->count++;

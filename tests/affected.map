@@ -12334,3 +12334,12 @@ src/wintrust_cat.cpp                 ^test_h8_w2c_crypto_mmap_1440\b
 src/mssign32.cpp                     ^test_h8_w2c_crypto_mmap_1440\b
 src/netapi32.cpp                     ^test_h8_w2c_crypto_mmap_1440\b
 tests/test_h8_w2c_crypto_mmap_1440.c ^test_h8_w2c_crypto_mmap_1440\b
+# test_h8_w3c_hid_cp_con_1440: Hunt-8 Wave 3C (H8LP-9, H8LP-4, H8V-2, H8LP-13, H8-J-2, H8LP-11, H8P-12, H8P-20)
+src/hid.cpp                          ^test_h8_w3c_hid_cp_con_1440\b
+src/codepage.cpp                     ^test_h8_w3c_hid_cp_con_1440\b
+src/console_output.cpp               ^test_h8_w3c_hid_cp_con_1440\b
+src/console_input.cpp                ^test_h8_w3c_hid_cp_con_1440\b
+src/file_lock.cpp                    ^test_h8_w3c_hid_cp_con_1440\b
+src/gdi_text.cpp                     ^test_h8_w3c_hid_cp_con_1440\b
+src/scrollbar.cpp                    ^test_h8_w3c_hid_cp_con_1440\b
+tests/test_h8_w3c_hid_cp_con_1440.c  ^test_h8_w3c_hid_cp_con_1440\b

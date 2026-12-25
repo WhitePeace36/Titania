@@ -373,6 +373,21 @@ static void pcon_move_abs(std::string &out, Buffer *b, int x, int y)
     else { char s[32]; snprintf(s, sizeof s, "\033[%d;%dH", ry + 1, x + 1); out += s; }
     pcon_vt.cx = x; pcon_vt.cy = ry;
 }
+static inline void append_cell_u16(std::u16string &run, Buffer *b, int &x, int y, int x1)
+{
+    WCHAR ch = b->at(x, y).ch;
+    if (ch >= 0xD800 && ch <= 0xDBFF && x + 1 <= x1 && x + 1 < b->w) {
+        WCHAR lo = b->at(x + 1, y).ch;
+        if (lo >= 0xDC00 && lo <= 0xDFFF) {
+            run.push_back((char16_t)ch);
+            run.push_back((char16_t)lo);
+            x++;
+            return;
+        }
+    }
+    if (ch >= 0xD800 && ch <= 0xDFFF) run.push_back((char16_t)0xFFFD);
+    else run.push_back((char16_t)(ch >= 0x20 ? ch : ' '));
+}
 static void pcon_emit_cells(std::string &out, Buffer *b, int y, int x0, int x1)
 {
     pcon_flush_hi(out);
@@ -383,17 +398,7 @@ static void pcon_emit_cells(std::string &out, Buffer *b, int y, int x0, int x1)
             if (!run.empty()) { out += tt_u16_to_utf8(run); run.clear(); }
             pcon_sgr(out, c.attr);
         }
-        if (c.ch >= 0xD800 && c.ch <= 0xDBFF && x + 1 <= x1 && x + 1 < b->w) {
-            WCHAR lo = b->at(x + 1, y).ch;
-            if (lo >= 0xDC00 && lo <= 0xDFFF) {
-                run.push_back((char16_t)c.ch);
-                run.push_back((char16_t)lo);
-                x++;
-                continue;
-            }
-        }
-        if (c.ch >= 0xD800 && c.ch <= 0xDFFF) run.push_back((char16_t)0xFFFD);
-        else run.push_back((char16_t)(c.ch >= 0x20 ? c.ch : ' '));
+        append_cell_u16(run, b, x, y, x1);
     }
     if (!run.empty()) out += tt_u16_to_utf8(run);
     pcon_vt.cx = x1 + 1;
@@ -544,7 +549,7 @@ void build_draw(std::string &out, Buffer *b, int x0, int y0, int x1, int y1)
                 sgr(out, c.attr);
                 cur = c.attr;
             }
-            run.push_back((char16_t)(c.ch >= 0x20 ? c.ch : ' '));
+            append_cell_u16(run, b, x, y, x1);
         }
         if (!run.empty()) out += tt_u16_to_utf8(run);
     }

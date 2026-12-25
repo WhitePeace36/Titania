@@ -961,6 +961,16 @@ static WINAPI int tt_ScrollWindowEx(HWND h, int dx, int dy, const RECT *scroll, 
 static WINAPI BOOL tt_ScrollDC(HDC dc, int dx, int dy, const RECT *scroll, const RECT *clip, HANDLE rgn, RECT *upd)
 {
     UI("gdi32", GetClipBox, int (WINAPI *)(HDC, RECT *));
+    UI("gdi32", LPtoDP, BOOL (WINAPI *)(HDC, POINT *, int));
+    UI("gdi32", SaveDC, int (WINAPI *)(HDC));
+    UI("gdi32", RestoreDC, BOOL (WINAPI *)(HDC, int));
+    UI("gdi32", SetGraphicsMode, int (WINAPI *)(HDC, int));
+    UI("gdi32", ModifyWorldTransform, BOOL (WINAPI *)(HDC, const void *, DWORD));
+    UI("gdi32", SetMapMode, int (WINAPI *)(HDC, int));
+    UI("gdi32", SetViewportOrgEx, BOOL (WINAPI *)(HDC, int, int, POINT *));
+    UI("gdi32", SetWindowOrgEx, BOOL (WINAPI *)(HDC, int, int, POINT *));
+    UI("gdi32", GetLayout, DWORD (WINAPI *)(HDC));
+    UI("gdi32", SetLayout, DWORD (WINAPI *)(HDC, DWORD));
     UI("gdi32", CreateRectRgn, HANDLE (WINAPI *)(int, int, int, int));
     UI("gdi32", CombineRgn, int (WINAPI *)(HANDLE, HANDLE, HANDLE, int));
     UI("gdi32", OffsetRgn, int (WINAPI *)(HANDLE, int, int));
@@ -978,13 +988,46 @@ static WINAPI BOOL tt_ScrollDC(HDC dc, int dx, int dy, const RECT *scroll, const
     UI("gdi32", GetObjectType, DWORD (WINAPI *)(HANDLE));
     if (rgn && GetObjectType_(rgn) != 8 /* OBJ_REGION */) return FALSE;   /* a bad or deleted region: nothing moves (Win11) */
     if (GetClipBox_(dc, &box) == 0 /* ERROR */) return FALSE;
-    if (box.left > box.right) std::swap(box.left, box.right);
-    if (box.top > box.bottom) std::swap(box.top, box.bottom);
-    RECT src = scroll ? *scroll : box, cl = clip ? *clip : src;
+    auto to_dev = [&](RECT r) {
+        if (LPtoDP_) LPtoDP_(dc, (POINT *)&r, 2);
+        if (r.left > r.right) std::swap(r.left, r.right);
+        if (r.top > r.bottom) std::swap(r.top, r.bottom);
+        return r;
+    };
+    int ddx = dx, ddy = dy;
+    bool identity = true;
+    if (LPtoDP_) {
+        POINT dpt[2] = { { 0, 0 }, { dx, dy } };
+        LPtoDP_(dc, dpt, 2);
+        ddx = dpt[1].x - dpt[0].x;
+        ddy = dpt[1].y - dpt[0].y;
+        POINT id[3] = { { 0, 0 }, { 1, 0 }, { 0, 1 } };
+        LPtoDP_(dc, id, 3);
+        identity = id[0].x == 0 && id[0].y == 0 && id[1].x == 1 && id[1].y == 0 && id[2].x == 0 && id[2].y == 1;
+    }
+    RECT dbox = to_dev(box);
+    RECT src = scroll ? to_dev(*scroll) : dbox;
+    RECT cl = clip ? to_dev(*clip) : src;
     RECT moved; if (!IntersectRect_(&moved, &src, &cl)) moved = {};
-    RECT dst = { moved.left + dx, moved.top + dy, moved.right + dx, moved.bottom + dy };
+    RECT dst = { moved.left + ddx, moved.top + ddy, moved.right + ddx, moved.bottom + ddy };
     if (!IntersectRect_(&dst, &dst, &cl)) dst = {};
-    if (!rect_empty(dst)) gdi(dc).blit(dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top, dc, dst.left - dx, dst.top - dy);
+    if (!rect_empty(dst)) {
+        if (identity) {
+            gdi(dc).blit(dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top, dc, dst.left - ddx, dst.top - ddy);
+        } else {
+            int saved = SaveDC_ ? SaveDC_(dc) : 0;
+            if (saved) {
+                if (GetLayout_ && SetLayout_ && (GetLayout_(dc) & 1u /* LAYOUT_RTL */)) SetLayout_(dc, 0);
+                if (SetGraphicsMode_) SetGraphicsMode_(dc, 2 /* GM_ADVANCED */);
+                if (ModifyWorldTransform_) ModifyWorldTransform_(dc, nullptr, 1 /* MWT_IDENTITY */);
+                if (SetMapMode_) SetMapMode_(dc, 1 /* MM_TEXT */);
+                if (SetViewportOrgEx_) SetViewportOrgEx_(dc, 0, 0, nullptr);
+                if (SetWindowOrgEx_) SetWindowOrgEx_(dc, 0, 0, nullptr);
+            }
+            gdi(dc).blit(dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top, dc, dst.left - ddx, dst.top - ddy);
+            if (saved && RestoreDC_) RestoreDC_(dc, saved);
+        }
+    }
     HANDLE vis = CreateRectRgn_(cl.left, cl.top, cl.right, cl.bottom);
     HANDLE tmp = CreateRectRgn_(0, 0, 0, 0);
     HWND hw = WindowFromDC_ ? WindowFromDC_(dc) : nullptr;
@@ -1036,11 +1079,11 @@ static WINAPI BOOL tt_ScrollDC(HDC dc, int dx, int dy, const RECT *scroll, const
     CombineRgn_(all, src_r, vis, 1 /* RGN_AND */);
     HANDLE got = CreateRectRgn_(0, 0, 0, 0);
     CombineRgn_(got, all, nullptr, 5 /* RGN_COPY */);
-    OffsetRgn_(got, dx, dy);
+    OffsetRgn_(got, ddx, ddy);
     CombineRgn_(got, got, vis, 1 /* RGN_AND */);
     HANDLE dst_area = CreateRectRgn_(0, 0, 0, 0);
     CombineRgn_(dst_area, src_r, nullptr, 5 /* RGN_COPY */);
-    OffsetRgn_(dst_area, dx, dy);
+    OffsetRgn_(dst_area, ddx, ddy);
     CombineRgn_(dst_area, dst_area, vis, 1 /* RGN_AND */);
     CombineRgn_(all, all, dst_area, 2 /* RGN_OR */);
     CombineRgn_(all, all, got, 4 /* RGN_DIFF */);

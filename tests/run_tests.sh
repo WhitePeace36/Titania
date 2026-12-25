@@ -6254,6 +6254,49 @@ run "test_h8_w1b_sync_iocp_xmm_1440 (H8LP-1/2, H8HP-2/4/5: SRW/lock fairness, li
 run "test_h8_w2b_rpc_sec_1440 (H8-J-1, H8P-11, H8-H-1, H8P-6, H8P-3, H8HP-12: async RPC ordering/unwind, NdrPipeSendReceive probe, guest-write-under-lock, ORPC TryBuf header, AccessCheckByTypeResultList probe/cap, token_snap SBO)" "TEST_H8_W2B_RPC_SEC_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_h8_w2b_rpc_sec_1440.exe
 run "test_h8_w1d_media_teardown_1440 (H8-C-3/C-4/C-6/C-9, H8E-4/E-6, H8P-13/P-14/P-18: media/audio teardown deadlocks, UAF, OOM, clock drift)" "TEST_H8_W1D_MEDIA_TEARDOWN_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_h8_w1d_media_teardown_1440.exe
 run "test_h8_w2c_crypto_mmap_1440 (H8P-4/5/7/10, H8U-6/10, H8S-6: CryptMsg, FileView mmap, MemStream/LockBytes, Schannel, dssenh HMAC, WinTrust CAT, mssign32/netapi32 ACP)" "TEST_H8_W2C_CRYPTO_MMAP_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_h8_w2c_crypto_mmap_1440.exe
+run "test_h8_w3c_hid_cp_con_1440 core (H8LP-4 ext codepage TLS LRU + SBCS rev, H8-J-2 UnlockFileEx hEvent snapshot, H8LP-11 HintStripe, H8P-12 Y-up EMF bounds & ScrollDC, H8P-20 ExtTextOutA nothrow, H8LP-13 InqLock, H8LP-9 HID)" "TEST_H8_W3C_HID_CP_CON_1440 CORE OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_h8_w3c_hid_cp_con_1440.exe
+run "test_h8_w3c_hid_cp_con_1440 pty (H8V-2: non-ConPTY TTY build_draw UTF-16 surrogate pair combining & lone surrogate U+FFFD)" "TEST_H8_W3C_HID_CP_CON_1440 PTY OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 python3 -I -c '
+import fcntl, os, pty, select, struct, subprocess, sys, termios, time
+m, s = pty.openpty()
+fcntl.ioctl(m, termios.TIOCSWINSZ, struct.pack("HHHH", 25, 80, 0, 0))
+def preexec():
+    os.setsid()
+    fcntl.ioctl(s, termios.TIOCSCTTY, 0)
+p = subprocess.Popen(["../titania", "test_h8_w3c_hid_cp_con_1440.exe", "pty"], stdin=s, stdout=s, stderr=s, preexec_fn=preexec, close_fds=True)
+os.close(s)
+buf = bytearray()
+answered = 0
+dead = time.monotonic() + 5.0
+while time.monotonic() < dead:
+    r, _, _ = select.select([m], [], [], 0.05)
+    if r:
+        try:
+            d = os.read(m, 8192)
+        except OSError:
+            break
+        if not d:
+            break
+        buf.extend(d)
+        while buf.count(b"\x1b[6n") > answered:
+            answered += 1
+            os.write(m, b"\x1b[1;1R")
+    elif p.poll() is not None:
+        break
+if p.poll() is None:
+    p.kill()
+rc = p.wait()
+os.close(m)
+out = bytes(buf)
+if rc != 0:
+    sys.stderr.write(f"pty child rc={rc}\n"); sys.exit(1)
+if b"\xf0\x9f\x9a\x80" not in out:
+    sys.stderr.write(f"H8V-2 missing combined UTF-8 U+1F680 in TTY build_draw output ({len(out)} bytes)\n"); sys.exit(2)
+if b"\xef\xbf\xbdZ" not in out or b"\xef\xbf\xbdQ" not in out:
+    sys.stderr.write(f"H8V-2 missing U+FFFD replacement for lone surrogates in TTY build_draw output\n"); sys.exit(3)
+if b"\xed\xa0\xbd" in out or b"\xed\xb0\x80" in out or b"\xed\xba\x80" in out:
+    sys.stderr.write("H8V-2 emitted raw WTF-8 surrogate bytes in TTY build_draw output\n"); sys.exit(4)
+print("TEST_H8_W3C_HID_CP_CON_1440 PTY OK")
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

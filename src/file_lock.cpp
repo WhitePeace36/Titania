@@ -97,7 +97,7 @@ int hint_sweep_fd = -1;            /* separate OFD for F_WRLCK sweeps so intra-p
 pthread_once_t hint_once = PTHREAD_ONCE_INIT;
 pthread_mutex_t hint_sweep_m = PTHREAD_MUTEX_INITIALIZER;
 uint32_t hint_sweep_gen;           /* bumped when hint_sweep releases a byte lock */
-struct HintStripe { pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; };
+struct alignas(64) HintStripe { pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; };
 HintStripe hint_stripes[32];       /* serializes 0<->1 F_RDLCK/F_UNLCK transitions per hint_local[b] bucket */
 uint32_t hint_local[1024];         /* this process's locked files per counter (changed under hint_stripes[b&31], read atomically) */
 uint64_t hint_cleaned_ms;          /* the last sweep for counters of dead processes */
@@ -1258,10 +1258,14 @@ static WINAPI BOOL tt_UnlockFile(HANDLE h, DWORD lo, DWORD hi, DWORD nlo, DWORD 
 }
 static void overlapped_done(OVERLAPPED *o)
 {
+    /* Snapshot hEvent (masking bit 0) and pin its object before publishing Internal = 0. */
+    tt::Ref ev;
+    HANDLE h = (HANDLE)((uintptr_t)__atomic_load_n(&o->hEvent, __ATOMIC_RELAXED) & ~(uintptr_t)1);
+    if (h) ev = tt::handle(h, TT_OBJ_EVENT);
     o->InternalHigh = 0;
     __atomic_store_n(&o->Internal, 0, __ATOMIC_SEQ_CST);
     tt_ov_wake_if_needed(o);
-    if (o->hEvent) TT_BUILTIN_FN("kernel32", SetEvent, BOOL, HANDLE)(o->hEvent);
+    if (ev) tt_event_set(ev.get());
 }
 static WINAPI BOOL tt_LockFileEx(HANDLE h, DWORD flags, DWORD reserved, DWORD nlo, DWORD nhi, OVERLAPPED *o)
 {
