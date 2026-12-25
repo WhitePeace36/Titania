@@ -27,8 +27,12 @@
 #include "util/poll_eintr.h"
 #include "util/k32_alloc.h"
 #include "util/io_threads.h"
+#include "util/uevent.h"
 #include <dirent.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
+#include <linux/rtnetlink.h>
+#include <net/if.h>
 #include <sys/eventfd.h>
 #include <sys/file.h>
 #include <sys/inotify.h>
@@ -63,6 +67,7 @@ extern __thread bool tt_spawn_no_job;   /* spawn.cpp */
 #define ERROR_INVALID_NAME_ 123
 #define ERROR_INVALID_LEVEL_ 124
 #define ERROR_BAD_EXE_FORMAT_ 193
+#define ERROR_INVALID_ADDRESS_ 487
 #define ERROR_MORE_DATA_ 234
 #define ERROR_INVALID_SERVICE_CONTROL 1052
 #define ERROR_SERVICE_REQUEST_TIMEOUT 1053
@@ -1536,6 +1541,7 @@ template <class C> static BOOL query_config(HANDLE h, BYTE *buf, DWORD size, DWO
         if (key_missing) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
         if (v.account.empty() && !is_driver_type(v.type)) v.account = "LocalSystem";
     }
+    if (!need || !tt_mem_writable(need, sizeof *need)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
     std::string deps = v.deps; for (char &ch : deps) if (ch == ';') ch = '\0';
     /* ImagePath as services.exe expands it (Windows 26100, run 24, q1440.path.*: "path CHANGED", the registry's text stays) */
     std::string strs[5] = { is_driver_type(v.type) ? v.binary : system_expand(v.binary), v.group, deps, v.account, v.display };   /* dependencies: a double-NUL list */
@@ -1543,17 +1549,18 @@ template <class C> static BOOL query_config(HANDLE h, BYTE *buf, DWORD size, DWO
     size_t total = sizeof(qsc);
     std::vector<std::vector<C>> enc(5);
     for (int k = 0; k < 5; k++) {
-        size_t a = 0;   /* each part of a list on its own: UTF-16, or the ANSI code page for the A call */
+        size_t a = 0, wchars = 0;   /* each part of a list on its own: UTF-16, or the ANSI code page for the A call */
         while (a <= strs[k].size()) { size_t e = strs[k].find('\0', a); std::string part = strs[k].substr(a, e == std::string::npos ? std::string::npos : e - a);
-            if (sizeof(C) == 1) { std::string x = ua(part); enc[k].insert(enc[k].end(), x.begin(), x.end()); }
+            if (sizeof(C) == 1) { std::string x = ua(part); enc[k].insert(enc[k].end(), x.begin(), x.end()); tt::U16 w(part.c_str()); wchars += tt_wcslen(w.c_str()) + 1; }
             else { tt::U16 w(part.c_str()); for (const WCHAR *q = w.c_str(); q && *q; q++) enc[k].push_back((C)*q); }
             if (e == std::string::npos) break; enc[k].push_back(0); a = e + 1; }
         enc[k].push_back(0);
-        if (k == 2) enc[k].push_back(0);
-        total += enc[k].size() * sizeof(C);
+        if (k == 2) { enc[k].push_back(0); wchars++; }
+        total += sizeof(C) == 1 ? std::max(wchars * 2, enc[k].size()) : enc[k].size() * 2;
     }
-    if (need) *need = (DWORD)total;
-    if (!buf || size < total) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
+    if (size < total) { *need = (DWORD)total; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
+    if (!buf || !tt_mem_writable(buf, total)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
+    *need = (DWORD)total;
     memset(buf, 0, total);
     C *p = (C *)(buf + sizeof(qsc));
     C *ptrs[5];
@@ -1568,7 +1575,6 @@ static WINAPI BOOL tt_QueryServiceConfigA(HANDLE h, BYTE *buf, DWORD size, DWORD
 /* QueryServiceConfig2(A/W): the levels Windows knows (others ERROR_INVALID_LEVEL, checked first),
  * then a NULL size pointer (ERROR_INVALID_ADDRESS); the description's size counts its characters as
  * UTF-16 in the A call too, as Windows does; an empty description is a NULL pointer. */
-#define ERROR_INVALID_ADDRESS_ 487
 template <class C> static C *put_text(BYTE *&p, const std::string &s)
 {
     C *r = (C *)p;
@@ -1711,8 +1717,8 @@ template <class C> static BOOL query_config2(HANDLE h, DWORD level, BYTE *buf, D
     case 8: total = unpack_triggers(v.triggers, nullptr).size(); break;                        /* SERVICE_TRIGGER_INFO */
     default: tt_set_last_error(ERROR_INVALID_LEVEL_); return FALSE;
     }
-    if (!buf || size < total) { *need = (DWORD)total; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
-    if (!tt_mem_writable(buf, total)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
+    if (size < total) { *need = (DWORD)total; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
+    if (!buf || !tt_mem_writable(buf, total)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
     if (level != 8) *need = (DWORD)total;   /* Win11 10.0.26100 leaves *need unchanged on level 8 success */
     BYTE *p = buf;
     switch (level) {
@@ -1805,8 +1811,8 @@ static WINAPI BOOL tt_ChangeServiceConfigA(HANDLE h, DWORD t, DWORD s, DWORD e, 
 }
 /* ChangeServiceConfig2: the description (NULL: unchanged, "": none), delayed auto-start (TRUE/FALSE
  * only), preshutdown timeout, failure-actions flag, SID type, required privileges, launch protection, preferred node,
- * failure actions (run by services.exe: failure_actions below) and triggers (stored and returned; shortcut: no trigger
- * event starts or stops a service, add them when a program depends on one) */
+ * failure actions (run by services.exe: failure_actions below) and triggers (stored, returned, and evaluated by
+ * services.exe for IP availability & device arrival; shortcut: pipe/RPC/ETW/WNF trigger senders live outside services.cpp) */
 static BOOL change_config2(HANDLE h, DWORD level, void *info, bool wide)
 {
     svc_handle s;
@@ -2560,14 +2566,88 @@ bool tt_services_session_alive(void)
  * SC_ACTION_REBOOT never touches the computer: refused and logged, as InitiateSystemShutdown is (security_access.cpp).
  * shortcut: the counts live as long as services.exe (a session, not a boot), keep them in a file if a program needs it. */
 static BOOL start_service(HANDLE h, const std::vector<std::string> &args);
+static WINAPI BOOL tt_ControlService(HANDLE h, DWORD code, DWORD *st);
+static bool runs_svchost(const std::string &cmd);
+struct parsed_trigger { DWORD type, action; bool has_subtype; guid_ subtype; };
+static std::vector<parsed_trigger> parse_triggers(const std::string &hex)
+{
+    std::vector<parsed_trigger> res;
+    std::vector<BYTE> in = from_hex(hex);
+    size_t pos = 0;
+    bool ok = true;
+    auto take = [&](void *to, size_t n) { ok = ok && in.size() - pos >= n; if (ok && n) { if (to) memcpy(to, in.data() + pos, n); pos += n; } };
+    auto num = [&] { DWORD v = 0; take(&v, 4); return v; };
+    if (in.empty()) return res;
+    DWORD count = num();
+    if (!ok || count > 64) return res;
+    for (DWORD i = 0; ok && i < count; i++) {
+        parsed_trigger pt = {};
+        pt.type = num(); pt.action = num();
+        pt.has_subtype = num() != 0;
+        take(&pt.subtype, sizeof pt.subtype);
+        DWORD items = num();
+        if (!ok || items > 64) { ok = false; break; }
+        for (DWORD k = 0; ok && k < items; k++) {
+            (void)num();
+            DWORD sz = num();
+            if (!ok || sz > 1024) { ok = false; break; }
+            take(nullptr, sz);
+        }
+        if (ok) res.push_back(pt);
+    }
+    if (!ok) res.clear();
+    return res;
+}
+static bool has_ip_address(void)
+{
+    struct ifaddrs *ifa = nullptr;
+    if (getifaddrs(&ifa) != 0) return false;
+    bool ok = false;
+    for (struct ifaddrs *p = ifa; p; p = p->ifa_next) {
+        if (!p->ifa_addr || !(p->ifa_flags & IFF_UP)) continue;
+        int fam = p->ifa_addr->sa_family;
+        if (fam == AF_INET || fam == AF_INET6) { ok = true; break; }
+    }
+    freeifaddrs(ifa);
+    return ok;
+}
+static int open_rtnetlink(void)
+{
+    int fd = socket(AF_NETLINK, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, NETLINK_ROUTE);
+    if (fd < 0) return -1;
+    struct sockaddr_nl nl = {};
+    nl.nl_family = AF_NETLINK;
+    nl.nl_groups = RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR;
+    if (bind(fd, (struct sockaddr *)&nl, sizeof nl) < 0) { close(fd); return -1; }
+    return fd;
+}
 struct failure_watch {
-    struct service { std::string name; DWORD pid = 0; uint64_t start = 0; bool over = true; int pidfd = -1; DWORD count = 0; uint64_t last = 0, due = 0; sc_action act = {}; };
+    static constexpr DWORD JOB_TRIGGER_STOP = 100;
+    struct service { std::string name; DWORD pid = 0; uint64_t start = 0; bool over = true; int pidfd = -1; DWORD count = 0, rapid = 0; uint64_t last = 0, due = 0, last_delay = 0; sc_action act = {}; };
+    struct trig_entry {
+        ino_t ino = 0;
+        struct timespec mtim = {};
+        std::string hex;
+        std::vector<parsed_trigger> list;
+        bool disabled = false, skip = false;
+        bool ip_start_fired = false, ip_stop_fired = false;
+        bool noip_start_fired = false, noip_stop_fired = false;
+    };
     struct job { std::string name, command; DWORD type; };
     std::map<std::string, service> all;
+    std::map<std::string, trig_entry> trigs;
     struct timespec since;   /* when this session's services.exe was started (state_clock) */
     bool blind = false;      /* a running service without a pidfd (no descriptor left): scan once a second */
+    int rtnl_fd = -1, uev_fd = -1;
+    bool ip_known = false, ip_up = false;
     static inline std::atomic<int> busy{ 0 };   /* actions that run now */
     explicit failure_watch(const struct timespec &t) : since(t) {}
+    ~failure_watch()
+    {
+        for (auto &x : all) if (x.second.pidfd >= 0) { close(x.second.pidfd); x.second.pidfd = -1; }
+        if (rtnl_fd >= 0) close(rtnl_fd);
+        if (uev_fd >= 0) close(uev_fd);
+    }
 
     static WINAPI DWORD act(void *p)
     {
@@ -2594,17 +2674,35 @@ struct failure_watch {
                 g_fail_commands.push_back(c);
             }
             for (HANDLE h : { pi.p, pi.t }) if (h) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(h);
-        } else {   /* a restart; not when somebody started it meanwhile, disabled or deleted it */
+        } else if (j->type == JOB_TRIGGER_STOP) {
+            tt_scm_system = true;
+            HANDLE scm = open_scm(1 /* SC_MANAGER_CONNECT */), h = scm ? open_service(scm, j->name, 0x24 /* SERVICE_STOP | SERVICE_QUERY_STATUS */) : nullptr;
+            DWORD st[7] = {};
+            BOOL ok = h && tt_ControlService(h, 1 /* SERVICE_CONTROL_STOP */, st);
+            TT_TRACE("service %s: trigger stop: %s (error %u)\n", j->name.c_str(), ok ? "yes" : "no", ok ? 0 : tt_get_last_error());
+            if (h) tt_CloseServiceHandle(h);
+            if (scm) tt_CloseServiceHandle(scm);
+            tt_scm_system = false;
+        } else {   /* a restart or trigger start; not when somebody started it meanwhile, disabled or deleted it */
             tt_scm_system = true;
             HANDLE scm = open_scm(1 /* SC_MANAGER_CONNECT */), h = scm ? open_service(scm, j->name, 0x14 /* SERVICE_START | SERVICE_QUERY_STATUS */) : nullptr;
             BOOL ok = h && start_service(h, {});
-            TT_TRACE("service %s: restarted after a failure: %s (error %u)\n", j->name.c_str(), ok ? "yes" : "no", ok ? 0 : tt_get_last_error());
+            TT_TRACE("service %s: started by services.exe: %s (error %u)\n", j->name.c_str(), ok ? "yes" : "no", ok ? 0 : tt_get_last_error());
             if (h) tt_CloseServiceHandle(h);
             if (scm) tt_CloseServiceHandle(scm);
             tt_scm_system = false;
         }
         busy--;
         return 0;
+    }
+    void dispatch_job(const std::string &name, const std::string &cmd, DWORD type)
+    {
+        busy++;
+        job *j = new job{ name, cmd, type };
+        typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
+        HANDLE t = k32<ct_t>("CreateThread")(nullptr, 0, act, j, 0, nullptr);   /* (a start takes up to 30 s) */
+        if (t) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(t);
+        else { delete j; busy--; }
     }
     void failed(service &s)
     {
@@ -2613,14 +2711,24 @@ struct failure_watch {
         std::vector<sc_action> a = actions_of(c);
         const uint64_t now = tt_monotonic_100ns();
         if (c.fail_reset != 0xFFFFFFFF /* INFINITE */ && now - s.last >= c.fail_reset * 10000000ull) s.count = 0;
-        s.count++; s.last = now; s.due = 0;
+        /* SV-9 crash-loop brake: after 5 rapid consecutive crashes (within 10s of prior restart/failure),
+         * apply exponential backoff (250ms..5000ms) so delay=0/reset=0 crash loops cannot respawn endlessly. */
+        constexpr uint64_t kRapidWindow = 100000000ull;   /* 10 s */
+        if (s.last && now - s.last < kRapidWindow + s.last_delay) s.rapid++;
+        else s.rapid = 1;
+        s.count++; s.last = now; s.due = 0; s.last_delay = 0;
         if (a.empty()) return;
         s.act = a[std::min<size_t>(s.count, a.size()) - 1];
-        TT_TRACE("service %s: failure %u, action %u in %u ms\n", s.name.c_str(), s.count, s.act.type, s.act.delay);
-        if (s.act.type) s.due = now + s.act.delay * 10000ull;
+        uint64_t delay_ms = s.act.delay;
+        if (s.rapid > 5 && (s.act.type == 1 || s.act.type == 3 || s.act.type == 4)) {
+            uint64_t brake_ms = std::min<uint64_t>(5000ull, 250ull << std::min<DWORD>(s.rapid - 6, 5));
+            if (delay_ms < brake_ms) delay_ms = brake_ms;
+        }
+        TT_TRACE("service %s: failure %u (rapid %u), action %u in %llu ms\n", s.name.c_str(), s.count, s.rapid, s.act.type, (unsigned long long)delay_ms);
+        if (s.act.type) { s.last_delay = delay_ms * 10000ull; s.due = now + s.last_delay; }
     }
-    /* looks at every installed service's state file */
-    void scan()
+    /* looks at every installed service's state file and stored SERVICE_TRIGGER_INFO */
+    void scan(bool allow_triggers)
     {
         /* an ended process's pidfd leaves the set here, whatever became of its state file (bug: DeleteService removed the
          * file first, the descriptor stayed, always readable: a full core until the session's end) */
@@ -2628,11 +2736,50 @@ struct failure_watch {
             pollfd p = { x.second.pidfd, POLLIN, 0 };
             if (p.fd >= 0 && tt_poll_eintr(&p, 1, 0)) { close(p.fd); x.second.pidfd = -1; }
         }
+        bool rtnl_changed = false;
+        if (rtnl_fd >= 0) {
+            char nb[4096];
+            for (;;) {
+                ssize_t r = recv(rtnl_fd, nb, sizeof nb, MSG_DONTWAIT);
+                if (r > 0) { rtnl_changed = true; continue; }
+                if (r < 0 && errno == EINTR) continue;
+                if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+                if (r < 0 && errno == ENOBUFS) { rtnl_changed = true; continue; }
+                close(rtnl_fd); rtnl_fd = -1; break;
+            }
+        }
+        bool dev_added = false;
+        if (uev_fd >= 0) {
+            dev_added = (tt_uevent_read(&uev_fd, { "ACTION=add" }) & 1u) != 0;
+        }
         blind = false;
+        std::set<std::string> seen_conf;
         DIR *d = opendir(dir().c_str());
         if (!d) return;
         while (dirent *e = readdir(d)) {
             size_t n = strlen(e->d_name);
+            if (n > 5 && !strcmp(e->d_name + n - 5, ".conf")) {
+                std::string name(e->d_name, n - 5);
+                if (find_builtin(name) >= 0) continue;
+                seen_conf.insert(name);
+                struct stat cf;
+                if (stat(conf_path(name).c_str(), &cf)) continue;
+                trig_entry &te = trigs[name];
+                if (te.ino != cf.st_ino || te.mtim.tv_sec != cf.st_mtim.tv_sec || te.mtim.tv_nsec != cf.st_mtim.tv_nsec) {
+                    config c;
+                    if (load_config(name, c)) {
+                        te.ino = cf.st_ino; te.mtim = cf.st_mtim;
+                        te.disabled = (c.start == 4 /* SERVICE_DISABLED */);
+                        te.skip = c.deleted || is_driver_type(c.type) || runs_svchost(c.binary);
+                        if (c.triggers != te.hex) {
+                            te.hex = c.triggers;
+                            te.list = parse_triggers(c.triggers);
+                            te.ip_start_fired = te.ip_stop_fired = te.noip_start_fired = te.noip_stop_fired = false;
+                        }
+                    }
+                }
+                continue;
+            }
             if (n <= 6 || strcmp(e->d_name + n - 6, ".state")) continue;
             std::string name(e->d_name, n - 6);
             if (find_builtin(name) >= 0) continue;
@@ -2667,6 +2814,61 @@ struct failure_watch {
             if (ended) remove_socket(name, st);
         }
         closedir(d);
+
+        /* SV-1: evaluate stored SERVICE_TRIGGER_INFO triggers (event-driven via dir_watch + lazy netlink) */
+        for (auto it = trigs.begin(); it != trigs.end();) {
+            if (!seen_conf.count(it->first)) it = trigs.erase(it);
+            else ++it;
+        }
+        bool want_ip = false, want_dev = false;
+        for (const auto &kv : trigs) {
+            if (kv.second.disabled || kv.second.skip) continue;
+            for (const parsed_trigger &pt : kv.second.list) {
+                if (pt.type == 2 /* IP_ADDRESS_AVAILABILITY */) want_ip = true;
+                else if (pt.type == 1 /* DEVICE_INTERFACE_ARRIVAL */) want_dev = true;
+            }
+        }
+        if (want_ip && rtnl_fd < 0) rtnl_fd = open_rtnetlink();
+        else if (!want_ip && rtnl_fd >= 0) { close(rtnl_fd); rtnl_fd = -1; ip_known = false; }
+        if (want_dev && uev_fd < 0) uev_fd = tt_uevent_open();
+        else if (!want_dev && uev_fd >= 0) { close(uev_fd); uev_fd = -1; }
+        if (want_ip && (!ip_known || rtnl_changed)) {
+            bool now_ip = has_ip_address();
+            if (ip_known && now_ip != ip_up) {
+                for (auto &kv : trigs) {
+                    if (now_ip) { kv.second.ip_start_fired = false; kv.second.ip_stop_fired = false; }
+                    else { kv.second.noip_start_fired = false; kv.second.noip_stop_fired = false; }
+                }
+            }
+            ip_up = now_ip; ip_known = true;
+        }
+        if (!allow_triggers || (!want_ip && !want_dev)) return;
+        /* NETWORK_MANAGER_FIRST_IP_ADDRESS_ARRIVAL_GUID {4F27F2DE-14E2-430B-A549-7CD48CBC8245} */
+        static const BYTE kFirstIp[16] = { 0xDE,0xF2,0x27,0x4F, 0xE2,0x14, 0x0B,0x43, 0xA5,0x49,0x7C,0xD4,0x8C,0xBC,0x82,0x45 };
+        /* NETWORK_MANAGER_LAST_IP_ADDRESS_REMOVAL_GUID  {CC4BA62A-162E-4648-847A-B6BDF993E335} */
+        static const BYTE kLastIp[16]  = { 0x2A,0xA6,0x4B,0xCC, 0x2E,0x16, 0x48,0x46, 0x84,0x7A,0xB6,0xBD,0xF9,0x93,0xE3,0x35 };
+        for (auto &kv : trigs) {
+            trig_entry &te = kv.second;
+            if (te.disabled || te.skip || te.list.empty()) continue;
+            for (const parsed_trigger &pt : te.list) {
+                bool fire = false;
+                if (pt.type == 2 && pt.has_subtype) {
+                    if (ip_up && !memcmp(&pt.subtype, kFirstIp, 16)) {
+                        if (pt.action == 1 && !te.ip_start_fired) { te.ip_start_fired = true; fire = true; }
+                        else if (pt.action == 2 && !te.ip_stop_fired) { te.ip_stop_fired = true; fire = true; }
+                    } else if (!ip_up && !memcmp(&pt.subtype, kLastIp, 16)) {
+                        if (pt.action == 1 && !te.noip_start_fired) { te.noip_start_fired = true; fire = true; }
+                        else if (pt.action == 2 && !te.noip_stop_fired) { te.noip_stop_fired = true; fire = true; }
+                    }
+                } else if (pt.type == 1 && dev_added) {
+                    fire = true;
+                }
+                if (!fire) continue;
+                status st = read_status(kv.first);
+                if (pt.action == 1 && st.state == SVC_STOPPED) dispatch_job(kv.first, "", 1);
+                else if (pt.action == 2 && st.state != SVC_STOPPED) dispatch_job(kv.first, "", JOB_TRIGGER_STOP);
+            }
+        }
     }
     /* starts what is due; ms until the next one (at most `ms`) */
     int run_due(int ms)
@@ -2686,12 +2888,7 @@ struct failure_watch {
             std::string cmd = c.fail_command;   /* "%1%": the number of failures ("/fail=%1%", as Windows' services console writes it) */
             for (size_t p = 0; (p = cmd.find("%1%", p)) != std::string::npos;) cmd.replace(p, 3, std::to_string(s.count));
             if (s.act.type == 3 && cmd.empty()) continue;
-            busy++;
-            job *j = new job{ s.name, cmd, s.act.type };
-            typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
-            HANDLE t = k32<ct_t>("CreateThread")(nullptr, 0, act, j, 0, nullptr);   /* (a start takes up to 30 s) */
-            if (t) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(t);
-            else { delete j; busy--; }
+            dispatch_job(s.name, cmd, s.act.type);
         }
         return ms;
     }
@@ -2699,6 +2896,8 @@ struct failure_watch {
     {
         std::vector<pollfd> r;
         for (auto &x : all) if (x.second.pidfd >= 0) r.push_back({ x.second.pidfd, POLLIN, 0 });
+        if (rtnl_fd >= 0) r.push_back({ rtnl_fd, POLLIN, 0 });
+        if (uev_fd >= 0) r.push_back({ uev_fd, POLLIN, 0 });
         return r;
     }
 };
@@ -2751,7 +2950,7 @@ int tt_services_main(void)
         uint64_t next = now_ms() + look;
         bool changed = true;
         for (int idle = 0; idle < 3;) {   /* (the session is asked for once a second) */
-            if (changed) services.scan();
+            if (changed) services.scan(here);
             uint64_t now = now_ms();
             if (now >= next) {
                 next = now + look;
@@ -3382,15 +3581,17 @@ template <class C> static BOOL enum_services(HANDLE scm, bool ex, int level, DWO
         if (!buf || used + add > size) break;
         used += add; n++;
     }
-    C *str = (C *)(buf + entry * n);
-    for (size_t k = 0; k < n; k++) {
-        const view &v = pick[start + k];
-        BYTE *e = buf + entry * k;
-        put_str(str, v.name, (C **)e);
-        put_str(str, v.display, (C **)(e + P));
-        DWORD *st = (DWORD *)(e + 2 * P);
-        fill_status(v.st, st);
-        if (ex) { st[7] = status_pid(v); st[8] = 0; }
+    if (n) {
+        C *str = (C *)(buf + entry * n);
+        for (size_t k = 0; k < n; k++) {
+            const view &v = pick[start + k];
+            BYTE *e = buf + entry * k;
+            put_str(str, v.name, (C **)e);
+            put_str(str, v.display, (C **)(e + P));
+            DWORD *st = (DWORD *)(e + 2 * P);
+            fill_status(v.st, st);
+            if (ex) { st[7] = status_pid(v); st[8] = 0; }
+        }
     }
     *count = (DWORD)n;
     if (start + n < pick.size()) {
@@ -3911,6 +4112,7 @@ template <class C> static BOOL enum_dependent_services(HANDLE h, DWORD state, BY
     }
     *need = 0; *count = 0;
     if (state < 1 || state > 3) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (size && (!buf || !tt_mem_writable(buf, size))) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
     std::string target_l = lower(target.name);
     std::vector<view> pick;
     for (const std::string &n : installed()) {
@@ -3929,7 +4131,11 @@ template <class C> static BOOL enum_dependent_services(HANDLE h, DWORD state, BY
     size_t entry = ((2 * P + 28) + P - 1) & ~(P - 1);
     auto clen = [](const std::string &s) { return sizeof(C) == 1 ? ua(s).size() + 1 : wlen(s); };
     size_t req = 0;
-    for (const view &v : pick) req += entry + (clen(v.name) + clen(v.display)) * sizeof(C);
+    for (const view &v : pick) {
+        size_t utf16_b = (wlen(v.name) + wlen(v.display)) * 2;
+        size_t text_b = sizeof(C) == 1 ? std::max(utf16_b, clen(v.name) + clen(v.display)) : utf16_b;
+        req += entry + text_b;
+    }
     if (pick.empty()) return TRUE;
     if (!buf || size < req) {
         *need = (DWORD)req;

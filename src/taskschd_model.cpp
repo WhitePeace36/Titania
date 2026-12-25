@@ -659,21 +659,38 @@ int64_t next_fire(Node *t, int64_t after, bool starts_only, bool disabled)
         }
         constexpr int64_t kMaxBack = 366 * 8 + 2;
         int64_t d0 = day_number(start), da = day_number(after);
-        int64_t back = (dur ? std::min<int64_t>(dur / 86400 + 2, kMaxBack) : 0) + 1;
-        /* a day that exists only every 4 years (29 February) is within 8 */
-        for (int64_t d = std::max(d0, da - back); d <= std::max(da, d0) + 366 * 8 + 1; d++) {
+        auto day_hit = [&](int64_t d, int *mon_out, int *mday_out, int *dim_out) {
             int64_t year; int mon, mday, wday = (int)(((d + 4) % 7 + 7) % 7);   /* (day 0 was a Thursday) */
             tt_civil_from_days(d, &year, &mon, &mday);
             int dim = tt_days_in_month(year, mon);
-            if (!(mmask & (1 << (mon - 1)))) { d += dim - mday; continue; }   /* (the rest of the month) */
-            bool hit;
+            *mon_out = mon; *mday_out = mday; *dim_out = dim;
+            if (!(mmask & (1 << (mon - 1)))) return -1;
             /* a day the month does not have (31 in a 30-day month) is skipped, as on Windows; Last is the month's last */
-            if (type == TT_MONTHLY) hit = (dmask & (1u << mday)) || (last && mday == dim);
-            else {
-                int wk = (mday - 1) / 7 + 1;
-                hit = (dow & (1 << wday)) && ((wk <= 4 && (wmask & (1 << wk))) || (last && mday + 7 > dim));
+            if (type == TT_MONTHLY) return ((dmask & (1u << mday)) || (last && mday == dim)) ? 1 : 0;
+            int wk = (mday - 1) / 7 + 1;
+            return ((dow & (1 << wday)) && ((wk <= 4 && (wmask & (1 << wk))) || (last && mday + 7 > dim))) ? 1 : 0;
+        };
+        /* TS-1: with indefinite repetition (iv && !dur), scan backward to the most recent prior occurrence
+         * (at most kMaxBack days — 8 years covers 29 February across non-leap century years). */
+        if (iv && !dur) {
+            for (int64_t d = da, lim = std::max(d0, da - kMaxBack); d >= lim; d--) {
+                int mon, mday, dim;
+                int h = day_hit(d, &mon, &mday, &dim);
+                if (h < 0) { d -= mday - 1; continue; }
+                if (!h) continue;
+                int64_t a = at_day(d, hms);
+                if (a < start) continue;
+                best = std::min(best, series(a));
+                if (a <= after) break;
             }
-            if (!hit) continue;
+        }
+        int64_t back = !iv || !dur ? (hms >= 20 * 3600) : std::min<int64_t>(dur / 86400 + 2, kMaxBack) + 1;
+        /* a day that exists only every 4 years (29 February) is within 8 */
+        for (int64_t d = std::max(d0, da - back); d <= std::max(da, d0) + 366 * 8 + 1; d++) {
+            int mon, mday, dim;
+            int h = day_hit(d, &mon, &mday, &dim);
+            if (h < 0) { d += dim - mday; continue; }   /* (the rest of the month) */
+            if (!h) continue;
             int64_t a = at_day(d, hms);
             if (a < start) continue;
             best = std::min(best, series(a));

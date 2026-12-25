@@ -12780,3 +12780,8 @@ tests/test_p2_6b_wl_commit_1440.c    ^test_p2_6b_wl_commit_1440\b
 src/winhttp.cpp                      ^test_p2_wh1_own8_1440\b
 src/wininet.cpp                      ^test_p2_wh1_own8_1440\b
 tests/test_p2_wh1_own8_1440.c        ^test_p2_wh1_own8_1440\b
+# test_p1_sv1_ts1_1440: SV-1 triggers, SV-9 crash-loop brake, LV-1 enum/config sizes, TS-1/TS-2 taskschd
+src/services.cpp                     ^test_p1_sv1_ts1_1440\b
+src/taskschd_model.cpp               ^test_p1_sv1_ts1_1440\b
+src/taskschd_engine.cpp              ^test_p1_sv1_ts1_1440\b
+tests/test_p1_sv1_ts1_1440.c         ^test_p1_sv1_ts1_1440\b

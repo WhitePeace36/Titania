@@ -1595,37 +1595,57 @@ WINAPI void rpc_SchRpcScheduledRuntimes(RPC_MESSAGE_ *msg)
     uint32_t end_ref = r.u32();
     SYSTEMTIME_ st_end = {};
     if (end_ref) st_end = r.systime();
-    (void)r.u32(); /* flags */
+    uint32_t flags = r.u32();
     uint32_t n_req = r.u32();
     if (!r.ok) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
 
     std::vector<SYSTEMTIME_> times;
     std::vector<std::string> parts;
-    HRESULT hr = split_path("\\", path, &parts);
+    HRESULT hr = flags ? E_INVALIDARG : split_path("\\", path, &parts);
     if (hr == S_OK) {
         bool is_dir = false;
         std::string h = host_path(parts, &is_dir);
         if (parts.empty() || h.empty() || is_dir) hr = TS_HR_WIN32(2);
         else {
+            /* TS-2: match IRegisteredTask::GetRunTimes / Win11 26100 (sweep156, 169, 188) */
+            const int64_t first = wall_time(1601, 1, 1, 0, 0, 0) - 1, last = wall_time(30828, 1, 1, 0, 0, 0) - 1;
+            int64_t cur = first, lim = last;
+            auto bad = [&](uint32_t ref, const SYSTEMTIME_ &s, int64_t *at) {
+                if (ref && !s.wYear) *at = first;
+                return ref && s.wYear && !parse_systime(&s.wYear, at);
+            };
             Node *t = nullptr;
-            int64_t cur = time(nullptr), lim = TS_NEVER;
-            /* bug: a date that does not exist was 0: no limit as the end, 1970 as the start */
-            if ((start_ref && !parse_systime(&st_start.wYear, &cur)) || (end_ref && !parse_systime(&st_end.wYear, &lim))) hr = E_INVALIDARG;
+            if (bad(start_ref, st_start, &cur) || bad(end_ref, st_end, &lim)) hr = E_INVALIDARG;
             else hr = load_task(h, &t);
             if (hr == S_OK) {
-                uint32_t cap = std::min(n_req ? n_req : 64u, 256u);
-                if (Node *tr = find(t, "Triggers")) {
-                    while (times.size() < cap) {
-                        int64_t best = TS_NEVER;
-                        for (Node *k : tr->kids) best = std::min(best, next_fire(k, cur));
-                        if (best == TS_NEVER || best > lim) break;
-                        SYSTEMTIME_ out_st;
-                        time_to_systime(best, &out_st);
-                        times.push_back(out_st);
-                        cur = best;
+                const size_t want = n_req ? std::min<size_t>(n_req, 100000) : 65000 / sizeof(SYSTEMTIME_);
+                std::vector<std::pair<Node *, int64_t>> each;
+                if (Node *tr = find(t, "Triggers"))
+                    for (Node *k : tr->kids)
+                        if (int y = trigger_type(k); y >= TT_TIME && y <= TT_MONTHLYDOW) each.push_back({ k, INT64_MIN });
+                std::vector<int64_t> got;
+                while (got.size() <= want) {
+                    int64_t best = TS_NEVER;
+                    for (auto &[k, at] : each) {
+                        if (at <= cur) at = next_fire(k, cur, false, true);
+                        if (at > last && at != TS_NEVER && trigger_type(k) == TT_DAILY) at = last;
+                        best = std::min(best, at);
                     }
+                    if (best > lim) break;
+                    for (auto &[k, at] : each) if (at == best) got.push_back(best);
+                    cur = best;
                 }
                 node_unref(t);
+                const bool more = got.size() > want;
+                if (more) got.resize(want);
+                times.reserve(got.size());
+                for (int64_t x : got) {
+                    SYSTEMTIME_ out_st;
+                    time_to_systime(x, &out_st);
+                    times.push_back(out_st);
+                }
+                if (times.empty()) hr = each.empty() ? SCHED_S_TASK_NOT_SCHEDULED : SCHED_S_TASK_NO_MORE_RUNS;
+                else hr = more ? S_FALSE : S_OK;
             }
         }
     }
@@ -2385,10 +2405,14 @@ std::string status_of(const std::string &path, Node *t)
 }
 std::string next_run(Node *t)
 {
+    if (!setting(t, "Enabled", true)) return "N/A";   /* Win11 26100 RUN16 AN: disabled task shows N/A; disabled trigger shows date */
+    const int64_t last = wall_time(30828, 1, 1, 0, 0, 0) - 1;
     int64_t best = TS_NEVER, now = time(nullptr);
-    if (Node *tr = find(t, "Triggers")) for (Node *k : tr->kids) best = std::min(best, next_fire(k, now));
+    if (Node *tr = find(t, "Triggers"))
+        for (Node *k : tr->kids)
+            if (int y = trigger_type(k); y >= TT_TIME && y <= TT_MONTHLYDOW) best = std::min(best, next_fire(k, now, false, true));
     struct tm tm;
-    if (best == TS_NEVER || !tt_localtime64(best, &tm)) return "N/A";
+    if (best == TS_NEVER || best > last || !tt_localtime64(best, &tm)) return "N/A";
     char b[40]; strftime(b, sizeof b, "%m/%d/%Y %I:%M:%S %p", &tm);
     return b;
 }
