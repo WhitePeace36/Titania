@@ -3418,7 +3418,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
         std::vector<proc_rec> procs;
         std::vector<tt_procinfo> visible = tt_visible_processes();   /* Idle, System, this process, the others */
         extern LONG tt_process_get_base_priority(void);
-        extern LONG tt_process_base_priority_by_pid(DWORD pid, DWORD *out_class);
+        extern LONG tt_proclist_base_priority(const tt_procinfo &p);
         extern LONG tt_thread_get_nt_priority(tt_thread *t);
         proc_rec self_p;
         {
@@ -3460,14 +3460,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
         for (const tt_procinfo &pi : visible) {   /* in their order: Idle, System, this process, the others */
             if (pi.pid == self_pid) { procs.push_back(std::move(self_p)); continue; }
             uint64_t ct = pi.create_time || pi.kernel ? pi.create_time : now_ft;   /* (Idle's is 0, as on Windows) */
-            LONG pbp = (pi.kernel && !pi.pid) ? 0 : (pi.kernel || pi.host) ? 8 : tt_process_base_priority_by_pid(pi.pid, nullptr);
-            if (!pi.kernel && pbp == 8) {
-                const char *bn = strrchr(pi.image.c_str(), '\\');
-                if (!bn) bn = strrchr(pi.image.c_str(), '/');
-                bn = bn ? bn + 1 : pi.image.c_str();
-                if (!strcasecmp(bn, "services.exe")) pbp = 9;   /* Win11 26100 (RUN20 DS 2): services.exe BasePriority == 9 */
-            }
-            proc_rec pr = { pi.pid, pi.ppid, 0, pi.session, ct, shown(wide(pi.image.c_str())), {}, pi.kernel, pbp };
+            proc_rec pr = { pi.pid, pi.ppid, 0, pi.session, ct, shown(wide(pi.image.c_str())), {}, pi.kernel, 8 };
             if (pr.name.empty() && !pi.kernel) {
                 char cpath[64], cbuf[64] = {};
                 snprintf(cpath, sizeof cpath, "/proc/%u/comm", (unsigned)pi.pid);
@@ -3481,7 +3474,16 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
                 }
             }
             void *start = pi.kernel ? nullptr : fallback_start;   /* (kernel addresses: not shown to user mode, 24H2) */
-            for (DWORD tid : tt_process_threads(pi, &pr.handles, until)) pr.threads.push_back({ tid, start, start, nullptr, nullptr, nullptr, ct, pbp });
+            std::vector<DWORD> tids = tt_process_threads(pi, &pr.handles, until);
+            LONG pbp = tt_proclist_base_priority(pi);
+            if (!pi.kernel && pbp == 8) {
+                const char *bn = strrchr(pi.image.c_str(), '\\');
+                if (!bn) bn = strrchr(pi.image.c_str(), '/');
+                bn = bn ? bn + 1 : pi.image.c_str();
+                if (!strcasecmp(bn, "services.exe")) pbp = 9;   /* Win11 26100 (RUN20 DS 2): services.exe BasePriority == 9 */
+            }
+            pr.base_prio = pbp;
+            for (DWORD tid : tids) pr.threads.push_back({ tid, start, start, nullptr, nullptr, nullptr, ct, pbp });
             procs.push_back(std::move(pr));
         }
         /* Win11 26100 (RUN20 DS 1): Idle (0), System (4), then oldest first by creation time. */
@@ -3883,7 +3885,16 @@ LONG tt_process_info_remote(HANDLE h, bool set, int cls, uint8_t d[24], bool *re
         tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);   /* (it keeps the page mapped) */
         tt_proc_page *p = o ? tt_proc_page_of(o.get(), pid) : NULL;
         if (tt_spawn_ended(h)) { *reached = set; return set ? ended : ST_ACCESS_DENIED; }   /* (meanwhile: perhaps another process's page) */
-        if (p) { *reached = true; return tt_proc_page_info(p, set, cls, d, tt_process_il()); }
+        if (p) {
+            *reached = true;
+            LONG st = tt_proc_page_info(p, set, cls, d, tt_process_il());
+            if (!st && set && (cls == 5 || cls == 18)) {
+                extern LONG tt_proc_page_base_priority(const tt_proc_page *p, DWORD *out_class);
+                extern void tt_proclist_set_base_priority(DWORD pid, LONG bp);
+                tt_proclist_set_base_priority((DWORD)pid, tt_proc_page_base_priority(p, nullptr));
+            }
+            return st;
+        }
     }
     LONG st = tt_hbroker_pinfo(pid, set, cls, d, reached);
     if (!*reached && set && tt_spawn_ended(h)) { *reached = true; return ended; }   /* (it ended meanwhile) */
@@ -4605,12 +4616,13 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         if (h != (HANDLE)(LONG_PTR)-1) {
             DWORD ppid, st; tt_spawn_query(proc.get(), &pid, &ppid, &st);
             if (cls == 20 && pid != (DWORD)tt_self_pid()) {
-                uint64_t n = 1;   /* (review 145 L5: GetProcessHandleCount of a child failed) */
+                uint64_t n = 1, hstart; DWORD hopen;   /* (review 145 L5: GetProcessHandleCount of a child failed) */
                 if (tt_process_scope(pid) == TT_SCOPE_HOST) {}   /* Steam's client: what class 5 says, nobody answers there (bug: waited 5 s) */
-                else if (NTSTATUS_ e = tt_vm_status(tt_hbroker_vm((pid_t)pid, TT_VM_HCOUNT, 0, 0, 0, 0, 0, &n, NULL), TT_VM_QUERY)) {
-                    uint64_t start; DWORD open;   /* (bug: of a stopped process none; its page has the count) */
-                    if (!tt_proc_stopped((pid_t)pid) || !tt_process_handle_table(pid, &start, NULL, &open)) return e;
-                    n = open;
+                else if (!tt_process_peb(pid) && tt_process_handle_table(pid, &hstart, NULL, &hopen, tt_monotonic_100ns() + 300000000)) {
+                    n = hopen;
+                } else if (NTSTATUS_ e = tt_vm_status(tt_hbroker_vm((pid_t)pid, TT_VM_HCOUNT, 0, 0, 0, 0, 0, &n, NULL), TT_VM_QUERY)) {
+                    if (!tt_proc_stopped((pid_t)pid) || !tt_process_handle_table(pid, &hstart, NULL, &hopen)) return e;   /* (bug: of a stopped process none; its page has the count) */
+                    n = hopen;
                 }
                 ULONG out[2] = { (ULONG)n, (ULONG)n };
                 memcpy(b, out, len);

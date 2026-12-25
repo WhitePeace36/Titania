@@ -81,12 +81,13 @@ struct tt_proc_page {
      * of its threads. An older Titania's does not, its page reads as 0 here (bug: a wait for its thread did not return) */
     uint32_t watch;
     uint32_t sds;     /* SDS_*: a descriptor lies behind the page (0: an older runtime's, or none) */
+    uint32_t base_prio;   /* Windows process BasePriority (1..31; 0: default 8 / older runtime) */
     const uint32_t *end() const { uint32_t n = __atomic_load_n(&top, __ATOMIC_ACQUIRE); return tids + (n < 4092 ? n : 4092); }   /* (another process writes it) */
     uint32_t handles() const { uint32_t n = 0; for (const tt_open_handles &o : open) n += __atomic_load_n(&o.n, __ATOMIC_RELAXED); return n; }
 };
 static_assert(sizeof(tt_proc_page) == 21184 && offsetof(tt_proc_page, exit) == 8 && offsetof(tt_proc_page, table) == 16384 && offsetof(tt_proc_page, open) == 16512 && offsetof(tt_proc_page, ended) == 20608,
               "one layout for 32- and 64-bit processes; a page without `ended` or without `watch` (an older runtime's) reads as zeros up to the end of its last 4 KiB");
-static_assert(offsetof(tt_proc_page, nended) == 21112 && offsetof(tt_proc_page, by_job) == 21116 && offsetof(tt_proc_page, watch) == 21120 && offsetof(tt_proc_page, sds) == 21124,
+static_assert(offsetof(tt_proc_page, nended) == 21112 && offsetof(tt_proc_page, by_job) == 21116 && offsetof(tt_proc_page, watch) == 21120 && offsetof(tt_proc_page, sds) == 21124 && offsetof(tt_proc_page, base_prio) == 21128,
               "one word for each: by_job is read with pread, also from pages of 21120 bytes");
 static const uint32_t PAGE_MAGIC = 0x32545054;   /* "TPT2" */
 static tt_proc_page first_page;                  /* until the process has registered */
@@ -256,6 +257,7 @@ static void publish_page(const std::string &f)
     for (uint32_t t : first_page.tids) if (t) page_add(p, t);
     p->exit.code = 1;
     p->watch = __builtin_expect(tt_test_hooks, 0) && getenv("TITANIA_TEST_OLD_PAGE") ? 0 : 2;
+    p->base_prio = __atomic_load_n(&first_page.base_prio, __ATOMIC_ACQUIRE);
     __atomic_store_n(&p->magic, PAGE_MAGIC, __ATOMIC_RELEASE);
     __atomic_store_n(&own_page, p, __ATOMIC_SEQ_CST);
     /* (a thread that came meanwhile; one that went meanwhile stays in the list: there is one thread this early) */
@@ -331,7 +333,7 @@ static uint64_t creation_time(pid_t pid)
     if (start >= 2 && hz > 0) return boot + (start - 2) / (uint64_t)hz * 10000000ull + (start - 2) % (uint64_t)hz * 10000000ull / (uint64_t)hz;
     return tt_now_ft100();
 }
-static bool read_entry(DWORD pid, uint64_t start, tt_procinfo &out);
+static bool read_entry(DWORD pid, uint64_t start, tt_procinfo &out, int *err = nullptr);
 /* Lazy-spawned session-0 service hosts (svchost.exe) must appear older than user-session processes, as on Windows. */
 static uint64_t session0_create_time(uint64_t actual_ft)
 {
@@ -488,12 +490,12 @@ void tt_proclist_unregister(void)
 }
 
 /* the entry of the process that has pid now (start: its start time), read through no symlink */
-static bool read_entry(DWORD pid, uint64_t start, tt_procinfo &out)
+static bool read_entry(DWORD pid, uint64_t start, tt_procinfo &out, int *err)
 {
     std::string d = proc_dir();
     if (d.empty()) return false;
     int fd = open((d + "/" + entry_name(pid, tt_pidns_id(), start)).c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) return false;
+    if (fd < 0) { if (err) *err = errno; return false; }
     struct stat st;
     std::string data;
     if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size < (1 << 20)) {
@@ -531,15 +533,17 @@ std::unordered_map<DWORD, member> members;   /* members_lock */
 std::unordered_map<DWORD, uint64_t> waited;   /* members_lock; id -> create_time: once for a handle table that did not come */
 pthread_mutex_t members_lock = PTHREAD_MUTEX_INITIALIZER;
 
-page_ref map_page(DWORD pid, uint64_t start)
+page_ref map_page(DWORD pid, uint64_t start, int *err = nullptr)
 {
     int fd = page_file(pid, start);
+    if (fd < 0) { if (err) *err = errno; return nullptr; }
     struct stat st;
-    void *m = fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= (off_t)offsetof(tt_proc_page, ended) &&
+    void *m = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= (off_t)offsetof(tt_proc_page, ended) &&
               tt_fd_fill(fd, (size_t)std::min<off_t>(st.st_size, (off_t)sizeof(tt_proc_page)))
               ? mmap(NULL, sizeof(tt_proc_page), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;   /* (written: the exit code) */
-    if (fd >= 0) close(fd);
-    if (m == MAP_FAILED) return nullptr;
+    const int se = errno;
+    close(fd);
+    if (m == MAP_FAILED) { if (err) *err = se; return nullptr; }
     page_ref p((tt_proc_page *)m, [](tt_proc_page *x) { munmap(x, sizeof *x); });
     return __atomic_load_n(&p->magic, __ATOMIC_ACQUIRE) == PAGE_MAGIC ? p : nullptr;
 }
@@ -555,20 +559,22 @@ member *kept(DWORD pid)
 tt_exit_ref exit_of(const page_ref &p) { return p ? tt_exit_ref(p, &p->exit) : nullptr; }
 }
 tt_exit_ref tt_proclist_exit_code(DWORD pid, uint64_t start) { return start ? exit_of(map_page(pid, start)) : nullptr; }
-static bool live_member(DWORD pid, tt_procinfo &out, tt_exit_ref *exit = nullptr)
+static bool live_member(DWORD pid, tt_procinfo &out, tt_exit_ref *exit = nullptr, int *err = nullptr)
 {
     tt::ScopedLock l(members_lock);
     if (member *m = kept(pid)) { out = m->info; if (exit) *exit = exit_of(m->page); return true; }
+    errno = 0;
     uint64_t start = pid ? tt_proc_start((pid_t)pid) : 0;
-    if (!start || !read_entry(pid, start, out)) return false;
+    if (!start) { if (err) *err = errno; return false; }
+    if (!read_entry(pid, start, out, err)) return false;
     /* (no peb: its parent wrote it, not final; no page: perhaps no descriptor was left just now) */
-    page_ref pg = out.peb || exit ? map_page(pid, start) : nullptr;
+    page_ref pg = out.peb || exit ? map_page(pid, start, err) : nullptr;
     if (exit) *exit = exit_of(pg);
     if (pg && out.peb) members[pid] = { start, out, std::move(pg) };
     return true;
 }
 /* f(page, start time) for the page of the running process pid, also of one that is still starting. false: there is none */
-template <class F> static bool with_page(DWORD pid, F f)
+template <class F> static bool with_page(DWORD pid, F f, int *err = nullptr)
 {
     for (bool again = true;; again = false) {
         {
@@ -576,10 +582,15 @@ template <class F> static bool with_page(DWORD pid, F f)
             if (const member *m = kept(pid)) { f(m->page.get(), m->start); return true; }
         }
         tt_procinfo pi;
-        if (!again || !live_member(pid, pi)) return false;
-        if (pi.peb) continue;   /* (live_member keeps it now) */
+        if (!again || !live_member(pid, pi, nullptr, err)) return false;
+        if (pi.peb) {
+            if (err && (*err == EMFILE || *err == ENFILE)) return false;
+            continue;   /* (live_member keeps it now) */
+        }
+        errno = 0;
         const uint64_t start = tt_proc_start((pid_t)pid);
-        const page_ref pg = start ? map_page(pid, start) : nullptr;
+        if (!start) { if (err) *err = errno; return false; }
+        const page_ref pg = map_page(pid, start, err);
         if (!pg) return false;
         f(pg.get(), start);
         return true;
@@ -820,12 +831,23 @@ tt_scope tt_thread_scope(DWORD tid, pid_t *owner)
     pid_t pid = thread_group(tid);
     tt_scope s = pid > 0 ? tt_process_scope((DWORD)pid) : TT_SCOPE_NONE;
     if (pid == getpid()) s = TT_SCOPE_NONE;   /* (not in our page: a thread of the runtime, or one that has ended) */
-    else if (s == TT_SCOPE_PREFIX) {   /* one of the runtime's own threads there is no Windows thread */
-        tt_procinfo pi;
-        live_member((DWORD)pid, pi);
-        tt::ScopedLock l(members_lock);
-        member *m = kept((DWORD)pid);
-        if (m && m->page && !page_has(m->page.get(), tid)) s = TT_SCOPE_NONE;
+    else if (s == TT_SCOPE_PREFIX) {   /* one of the runtime's own threads there is no Windows thread (PB-7b) */
+        bool in_page = false, has_tids = false;
+        if (with_page((DWORD)pid, [&](const tt_proc_page *pg, uint64_t) {
+                has_tids = __atomic_load_n(&pg->top, __ATOMIC_ACQUIRE) != 0;
+                in_page = has_tids && page_has(pg, tid);
+            })) {
+            if (!in_page) {
+                tt_procinfo pi;
+                const bool have_pi = !has_tids && live_member((DWORD)pid, pi);
+                s = (have_pi && !pi.main_tid && tid == (DWORD)pid) ? TT_SCOPE_HOST
+                  : (have_pi && pi.main_tid && tid == pi.main_tid) ? TT_SCOPE_PREFIX
+                  : TT_SCOPE_NONE;
+            }
+        } else if (tid == (DWORD)pid) {
+            tt_procinfo pi;
+            s = (live_member((DWORD)pid, pi) && !pi.main_tid) ? TT_SCOPE_HOST : TT_SCOPE_NONE;
+        }
     } else if (s == TT_SCOPE_HOST && pid != (pid_t)tid) s = TT_SCOPE_NONE;   /* (the one thread it is listed with) */
     *owner = s ? pid : 0;
     return s;
@@ -874,7 +896,8 @@ std::vector<DWORD> tt_process_threads(const tt_procinfo &p, DWORD *handles, uint
     };
     if (p.pid == (DWORD)getpid()) { take(__atomic_load_n(&own_page, __ATOMIC_ACQUIRE)); *handles = (DWORD)tt_handle_enum(NULL, 0, false); }
     else if (!p.host) with_page(p.pid, take);
-    if (uint64_t start; !ready && until) tt_listed_handle_table(p, &start, nullptr, handles, until);
+    if (uint64_t start; !ready && until && tt_listed_handle_table(p, &start, nullptr, handles, until) && r.empty())
+        with_page(p.pid, take);
     if (r.empty()) r.push_back(p.main_tid ? p.main_tid : p.pid);
     return r;
 }
@@ -882,9 +905,11 @@ bool tt_process_handle_table(DWORD pid, uint64_t *start, tt_handle_table *t, DWO
 {
     bool ready = false;
     auto look = [&](const tt_proc_page *pg, uint64_t st) { ready = __atomic_load_n(&pg->table.ptr, __ATOMIC_ACQUIRE); *start = st; *open = pg->handles(); if (t) *t = pg->table; };
-    while (!with_page(pid, look) || !ready) {
-        /* (Steam's client, a host process, never has a table; bug: waited 5 s) */
-        if (tt_monotonic_100ns() >= until || tt_process_scope(pid) != TT_SCOPE_PREFIX || tt_proc_stopped((pid_t)pid)) return false;
+    int err = 0;
+    while (!with_page(pid, look, &err) || !ready) {
+        /* (Steam's client, a host process, never has a table; bug: waited 5 s; EMFILE/ENFILE: no fd left, do not spin) */
+        if (err == EMFILE || err == ENFILE || tt_monotonic_100ns() >= until || tt_process_scope(pid) != TT_SCOPE_PREFIX || tt_proc_stopped((pid_t)pid)) return false;
+        err = 0;
         usleep(1000);
     }
     return true;
@@ -918,6 +943,29 @@ bool tt_listed_handle_table(const tt_procinfo &p, uint64_t *start, tt_handle_tab
         waited[p.pid] = tag;
     }
     return false;
+}
+void tt_proclist_set_base_priority(DWORD pid, LONG bp)
+{
+    const uint32_t v = bp >= 1 && bp <= 31 ? (uint32_t)bp : 8u;
+    if (!pid || pid == (DWORD)getpid()) {
+        __atomic_store_n(&first_page.base_prio, v, __ATOMIC_RELEASE);
+        tt_proc_page *p = __atomic_load_n(&own_page, __ATOMIC_ACQUIRE);
+        if (p != &first_page) __atomic_store_n(&p->base_prio, v, __ATOMIC_RELEASE);
+        return;
+    }
+    with_page(pid, [v](tt_proc_page *pg, uint64_t) { __atomic_store_n(&pg->base_prio, v, __ATOMIC_RELEASE); });
+}
+LONG tt_proclist_base_priority(const tt_procinfo &p)
+{
+    if (p.kernel) return p.pid ? 8 : 0;
+    if (p.host) return 8;
+    if (p.pid == (DWORD)getpid()) {
+        extern LONG tt_process_get_base_priority(void);
+        return tt_process_get_base_priority();
+    }
+    uint32_t bp = 0;
+    with_page(p.pid, [&](const tt_proc_page *pg, uint64_t) { bp = __atomic_load_n(&pg->base_prio, __ATOMIC_ACQUIRE); });
+    return bp >= 1 && bp <= 31 ? (LONG)bp : 8;
 }
 void tt_visible_totals(DWORD *processes, DWORD *threads, DWORD *handles)
 {

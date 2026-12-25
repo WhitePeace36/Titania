@@ -159,25 +159,31 @@ static void test_wpm_rpm_and_dbg(void)
           "self WPM buf wrap: err=%lu done=%Iu", GetLastError(), done);
     CHECK(pair[0] == 0xAA, "self WPM buf wrap mutated page");
 
-    /* Self RPM buf+n wraparound (addr=0, n=(SIZE_T)-1 -> ERROR_NOACCESS, not ERROR_PARTIAL_COPY) */
+    /* Self RPM wraparound / high-range parity (Win11 26100 sweep111_win26100_x64.tsv:3596,6095 -> 998 ERROR_NOACCESS;
+     * sweep111_win26100_x86.tsv:1436,2532,3566,4662 -> 299 ERROR_PARTIAL_COPY as WoW64 zero-extends below 47-bit limit) */
+#ifdef _WIN64
+    const DWORD rpm_wrap_err = ERROR_NOACCESS;
+#else
+    const DWORD rpm_wrap_err = ERROR_PARTIAL_COPY;
+#endif
     SetLastError(0);
     done = 999;
     CHECK(!ReadProcessMemory(self, NULL, dst, (SIZE_T)-1, &done) &&
-          GetLastError() == ERROR_NOACCESS && done == 0,
-          "self RPM NULL/(SIZE_T)-1: err=%lu done=%Iu want NOACCESS/0", GetLastError(), done);
+          GetLastError() == rpm_wrap_err && done == 0,
+          "self RPM NULL/(SIZE_T)-1: err=%lu done=%Iu want %lu/0", GetLastError(), done, rpm_wrap_err);
     CHECK(dst[0] == 0xA5 && dst[sizeof(dst) - 1] == 0xA5, "self RPM wrap overwrote dst");
 
     SetLastError(0);
     done = 999;
     CHECK(!ReadProcessMemory(self, pair, (void *)(~(ULONG_PTR)0 - 0x100), 0x200, &done) &&
-          GetLastError() == ERROR_NOACCESS && done == 0,
-          "self RPM buf wrap: err=%lu done=%Iu want NOACCESS/0", GetLastError(), done);
+          GetLastError() == rpm_wrap_err && done == 0,
+          "self RPM buf wrap: err=%lu done=%Iu want %lu/0", GetLastError(), done, rpm_wrap_err);
 
     SetLastError(0);
     done = 999;
     CHECK(!ReadProcessMemory(self, (const void *)(~(ULONG_PTR)0 - 0x100), dst, 0x200, &done) &&
-          GetLastError() == ERROR_PARTIAL_COPY && done == 0,
-          "self RPM addr wrap: err=%lu done=%Iu want PARTIAL_COPY/0", GetLastError(), done);
+          GetLastError() == rpm_wrap_err && done == 0,
+          "self RPM addr wrap: err=%lu done=%Iu want %lu/0", GetLastError(), done, rpm_wrap_err);
 
 #ifndef _WIN64
     /* i386 NtWow64ReadVirtualMemory64 / NtWow64WriteVirtualMemory64 47-bit wraparound -> STATUS_ACCESS_VIOLATION */

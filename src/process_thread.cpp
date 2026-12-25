@@ -142,6 +142,10 @@ static void page_set_base_priority(tt_proc_page *p, LONG bp)
 {
     __atomic_store_n(&p->base_prio, (uint32_t)bp, __ATOMIC_RELAXED);
     __atomic_fetch_add(&p->prio_gen, 1u, __ATOMIC_RELEASE);
+    if (p == tt_proc_page_self()) {
+        extern void tt_proclist_set_base_priority(DWORD pid, LONG bp);
+        tt_proclist_set_base_priority(0, bp);
+    }
 }
 static void nt_prio_erase_serial(uint64_t serial)
 {

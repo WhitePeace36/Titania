@@ -521,13 +521,19 @@ static int files_child(void)
 {
     static HANDLE fs[4096];
     static DWORD T[MAXP];
+    static BYTE qb[1 << 18];
     HANDLE full = OpenEventA(EVENT_ALL_ACCESS, FALSE, "procscope_full"), go = OpenEventA(EVENT_ALL_ACCESS, FALSE, "procscope_go");
-    char e[MAX_PATH]; int n = 0;
+    NTSTATUS_ (WINAPI *qsi)(ULONG, void *, ULONG, ULONG *) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQuerySystemInformation");
+    char e[MAX_PATH]; int n = 0; ULONG ret = 0;
     GetModuleFileNameA(NULL, e, sizeof e);
     while (n < 4096 && (fs[n] = CreateFileA(e, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL)) != INVALID_HANDLE_VALUE) n++;
     SetEvent(full);
     WaitForSingleObject(go, 20000);
-    for (int i = 1; i <= 3 && i < n; i++) { CloseHandle(fs[n - i]); toolhelp_pids(T); }
+    for (int i = 1; i <= 3 && i < n; i++) {
+        CloseHandle(fs[n - i]);
+        toolhelp_pids(T);
+        if (qsi) { qsi(5, qb, sizeof qb, &ret); qsi(64, qb, sizeof qb, &ret); }
+    }
     return n < 4096 ? 0 : 2;   /* (2: no limit reached) */
 }
 static void check_short_of_files(const char *exe)
@@ -538,10 +544,13 @@ static void check_short_of_files(const char *exe)
     CHECK(WaitForSingleObject(full, 20000) == WAIT_OBJECT_0);
     PROCESS_INFORMATION p = run_self(exe, "child");
     for (int i = 0; i < 100 && !has(T, toolhelp_pids(T), p.dwProcessId); i++) Sleep(20);
+    ULONGLONG t0 = GetTickCount64();
     SetEvent(go);
     DWORD code = 99;
     CHECK(WaitForSingleObject(f.hProcess, 20000) == WAIT_OBJECT_0 && GetExitCodeProcess(f.hProcess, &code));
+    ULONGLONG dt = GetTickCount64() - t0;
     CHECK(code == 0);   /* (2: no descriptor limit within 4096, nothing tested) */
+    CHECK(dt < 2000);   /* MCT16: EMFILE must abort immediately, never spin to the 2 s handle-table deadline */
     CHECK(has(T, toolhelp_pids(T), p.dwProcessId) && has(T, toolhelp_pids(T), GetCurrentProcessId()));
     TerminateProcess(p.hProcess, 0);
     HANDLE hs[] = { f.hProcess, f.hThread, p.hProcess, p.hThread, full, go };

@@ -1816,17 +1816,14 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
             }
         }
     }
-    extern LONG tt_process_base_priority_by_pid(DWORD pid, DWORD *out_class);
+    extern LONG tt_proclist_base_priority(const tt_procinfo &p);
     extern LONG tt_thread_get_nt_priority(tt_thread *t);
     std::vector<tt_procinfo> others;
     std::vector<LONG> proc_bp;
     if (flags & (0x2 | 0x4)) {
         others = tt_visible_processes();   /* the one set every enumeration reports */
         proc_bp.resize(others.size(), 8);
-        for (size_t i = 0; i < others.size(); i++) {
-            const tt_procinfo &o = others[i];
-            proc_bp[i] = (o.kernel && !o.pid) ? 0 : (o.kernel || o.host) ? 8 : tt_process_base_priority_by_pid(o.pid, nullptr);
-        }
+        for (size_t i = 0; i < others.size(); i++) proc_bp[i] = tt_proclist_base_priority(others[i]);
     }
     if (flags & 0x2) {   /* TH32CS_SNAPPROCESS: in tt_visible_processes' order ([System Process], System, then the oldest first) */
         s->procs = (PROCESSENTRY32W_ *)calloc(others.size() + 1, sizeof *s->procs);
