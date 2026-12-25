@@ -23,6 +23,7 @@
  *      InternalRegisterWindowPropInterface, InternalSetOleThunkWowPtr
  */
 #include "titania.h"
+#include "util/call_refs.h"
 #include "util/unwind_undo.h"
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
@@ -804,6 +805,7 @@ struct ObjRefEntry {
     DWORD    dest_ctx;
     DWORD    pid;
     DWORD    tid;
+    uintptr_t pin_id;
     int      in_use;
     bool     removed;
     bool     has_remote;
@@ -811,7 +813,82 @@ struct ObjRefEntry {
 };
 static std::vector<ObjRefEntry> g_objref_table;
 static uint64_t g_next_oid = 1;
+static uintptr_t g_next_objref_pin = 1;
 constexpr size_t MAX_OBJREF_ENTRIES = 4096;
+
+/* Count-only unpin safe inside at_end=true unwind (zero guest COM or orpc calls). */
+static void unpin_objref_count_only(void *p)
+{
+    uintptr_t pin_id = (uintptr_t)p;
+    if (!pin_id) return;
+    tt::ScopedLock l(g_state_lock);
+    for (size_t i = 0; i < g_objref_table.size(); i++) {
+        auto &e = g_objref_table[i];
+        if (e.pin_id != pin_id) continue;
+        if (e.in_use > 0) e.in_use--;
+        if (e.in_use == 0 && e.removed && (e.mshlflags & MSHLFLAGS_TABLEWEAK_) && !e.has_remote)
+            g_objref_table.erase(g_objref_table.begin() + (long)i);
+        break;
+    }
+}
+
+/* Off-lock reclamation of a removed OBJREF entry (safe for normal exit & SEH/longjmp via CallRefs). */
+static void drain_removed_objref(void *p)
+{
+    uintptr_t pin_id = (uintptr_t)p;
+    if (!pin_id) return;
+    tt::IUnknown *drop = nullptr;
+    orpc::ObjRef drop_remote{};
+    bool do_drop_remote = false;
+    {
+        tt::ScopedLock l(g_state_lock);
+        for (size_t i = 0; i < g_objref_table.size(); i++) {
+            auto &e = g_objref_table[i];
+            if (e.pin_id != pin_id) continue;
+            if (e.in_use == 0 && e.removed) {
+                if (!(e.mshlflags & MSHLFLAGS_TABLEWEAK_)) drop = e.itf;
+                if (e.has_remote) { drop_remote = e.remote_ref; do_drop_remote = true; }
+                g_objref_table.erase(g_objref_table.begin() + (long)i);
+            }
+            break;
+        }
+    }
+    if (do_drop_remote) orpc::drop_ref(drop_remote);
+    if (drop) tt_com_safe_release(drop);
+}
+
+static void unpin_dde_count_only(void *p)
+{
+    uintptr_t key = (uintptr_t)p;
+    if (!key) return;
+    tt::ScopedLock l(g_state_lock);
+    for (size_t i = 0; i < g_dde_cache.size(); i++) {
+        if ((uintptr_t)g_dde_cache[i].key != key) continue;
+        if (g_dde_cache[i].in_use > 0) g_dde_cache[i].in_use--;
+        if (g_dde_cache[i].in_use == 0 && g_dde_cache[i].removed && !g_dde_cache[i].punk)
+            g_dde_cache.erase(g_dde_cache.begin() + (long)i);
+        break;
+    }
+}
+
+static void drain_removed_dde(void *p)
+{
+    uintptr_t key = (uintptr_t)p;
+    if (!key) return;
+    tt::IUnknown *drop = nullptr;
+    {
+        tt::ScopedLock l(g_state_lock);
+        for (size_t i = 0; i < g_dde_cache.size(); i++) {
+            if ((uintptr_t)g_dde_cache[i].key != key) continue;
+            if (g_dde_cache[i].in_use == 0 && g_dde_cache[i].removed) {
+                drop = g_dde_cache[i].punk;
+                g_dde_cache.erase(g_dde_cache.begin() + (long)i);
+            }
+            break;
+        }
+    }
+    if (drop) tt_com_safe_release(drop);
+}
 
 /* Window property interface table (keyed by live tt_window*, pruned on every access) */
 struct WinPropEntry {
@@ -1098,6 +1175,8 @@ static WINAPI BOOL tt_InternalCCGetClassInformationFromKey(DDECLASSINFO_ *lpDdeI
     tt::IUnknown *punk = nullptr;
     bool found = false;
     bool pinned = false;
+    tt::CallRefs refs;
+    tt::UnwindUndo dde_undo(nullptr, unpin_dde_count_only, /*at_end=*/true);
     {
         tt::ScopedLock l(g_state_lock);
         prune_dead_dde_locked();
@@ -1111,6 +1190,7 @@ static WINAPI BOOL tt_InternalCCGetClassInformationFromKey(DDECLASSINFO_ *lpDdeI
                     punk = e.punk;
                     e.in_use++;
                     pinned = true;
+                    dde_undo.held((void *)(uintptr_t)key);
                 }
                 found = true;
                 break;
@@ -1120,20 +1200,20 @@ static WINAPI BOOL tt_InternalCCGetClassInformationFromKey(DDECLASSINFO_ *lpDdeI
     if (!found) return FALSE;
 
     if (pinned && punk) {
-        { tt::AppCall app; punk->AddRef(); }
-        tt::IUnknown *drop = nullptr;
+        refs.hold((void *)(uintptr_t)key, drain_removed_dde);
+        bool alive = probe_com_obj(punk, 3);
+        if (alive) { tt::AppCall app; punk->AddRef(); }
         {
             tt::ScopedLock l(g_state_lock);
             for (size_t i = 0; i < g_dde_cache.size(); i++) {
                 if (g_dde_cache[i].key != key) continue;
-                if (--g_dde_cache[i].in_use == 0 && g_dde_cache[i].removed) {
-                    drop = g_dde_cache[i].punk;
-                    g_dde_cache.erase(g_dde_cache.begin() + (long)i);
-                }
+                if (g_dde_cache[i].in_use > 0) g_dde_cache[i].in_use--;
                 break;
             }
+            dde_undo.end();
         }
-        if (drop) { tt::AppCall app; drop->Release(); }
+        refs.undo((void *)(uintptr_t)key);
+        if (!alive) punk = nullptr;
     }
 
     DDECLASSINFO_ out = in;
@@ -1161,6 +1241,8 @@ static WINAPI BOOL tt_InternalCCGetClassInformationForDde(const GUID *rclsid, DD
     tt::IUnknown *punk = nullptr;
     bool found = false;
     bool pinned = false;
+    tt::CallRefs refs;
+    tt::UnwindUndo dde_undo(nullptr, unpin_dde_count_only, /*at_end=*/true);
     {
         tt::ScopedLock l(g_state_lock);
         prune_dead_dde_locked();
@@ -1174,6 +1256,7 @@ static WINAPI BOOL tt_InternalCCGetClassInformationForDde(const GUID *rclsid, DD
                     punk = e.punk;
                     e.in_use++;
                     pinned = true;
+                    dde_undo.held((void *)(uintptr_t)key);
                 }
                 found = true;
                 break;
@@ -1182,20 +1265,20 @@ static WINAPI BOOL tt_InternalCCGetClassInformationForDde(const GUID *rclsid, DD
     }
     if (found) {
         if (pinned && punk) {
-            { tt::AppCall app; punk->AddRef(); }
-            tt::IUnknown *drop = nullptr;
+            refs.hold((void *)(uintptr_t)key, drain_removed_dde);
+            bool alive = probe_com_obj(punk, 3);
+            if (alive) { tt::AppCall app; punk->AddRef(); }
             {
                 tt::ScopedLock l(g_state_lock);
                 for (size_t i = 0; i < g_dde_cache.size(); i++) {
                     if (g_dde_cache[i].key != key) continue;
-                    if (--g_dde_cache[i].in_use == 0 && g_dde_cache[i].removed) {
-                        drop = g_dde_cache[i].punk;
-                        g_dde_cache.erase(g_dde_cache.begin() + (long)i);
-                    }
+                    if (g_dde_cache[i].in_use > 0) g_dde_cache[i].in_use--;
                     break;
                 }
+                dde_undo.end();
             }
-            if (drop) { tt::AppCall app; drop->Release(); }
+            refs.undo((void *)(uintptr_t)key);
+            if (!alive) punk = nullptr;
         }
         DDECLASSINFO_ out = in;
         out.dwContext         = ctx;
@@ -1284,6 +1367,8 @@ static WINAPI HRESULT tt_InternalMarshalObjRef(OBJREF_ *objref, const GUID *riid
             e.dest_ctx   = dwDestCtx;
             e.pid        = pid;
             e.tid        = tid;
+            e.pin_id     = g_next_objref_pin++;
+            if (!e.pin_id) e.pin_id = g_next_objref_pin++;
             e.in_use     = 0;
             e.removed    = false;
             e.has_remote = has_remote;
@@ -1339,7 +1424,9 @@ static WINAPI HRESULT tt_InternalUnmarshalObjRef(OBJREF_ *objref, void **ppv, BO
     bool pinned = false;
     orpc::ObjRef normal_drop_remote{};
     bool normal_do_drop_remote = false;
-    uint64_t match_oid = 0;
+    uintptr_t match_pin_id = 0;
+    tt::CallRefs refs;
+    tt::UnwindUndo pin_undo(nullptr, unpin_objref_count_only, /*at_end=*/true);
     {
         tt::ScopedLock l(g_state_lock);
         for (size_t i = 0; i < g_objref_table.size(); i++) {
@@ -1347,7 +1434,7 @@ static WINAPI HRESULT tt_InternalUnmarshalObjRef(OBJREF_ *objref, void **ppv, BO
             if (e.removed) continue;
             if (e.oxid != std_ref.oxid || e.oid != std_ref.oid || !(e.ipid == std_ref.ipid)) continue;
             itf = e.itf;
-            match_oid = e.oid;
+            match_pin_id = e.pin_id;
             if ((e.mshlflags & (MSHLFLAGS_TABLESTRONG_ | MSHLFLAGS_TABLEWEAK_)) == 0) {
                 /* MSHLFLAGS_NORMAL: consume entry and transfer its held reference directly */
                 e.removed = true;
@@ -1358,6 +1445,7 @@ static WINAPI HRESULT tt_InternalUnmarshalObjRef(OBJREF_ *objref, void **ppv, BO
             } else {
                 e.in_use++;
                 pinned = true;
+                pin_undo.held((void *)(uintptr_t)match_pin_id);
             }
             break;
         }
@@ -1366,33 +1454,31 @@ static WINAPI HRESULT tt_InternalUnmarshalObjRef(OBJREF_ *objref, void **ppv, BO
     if (normal_do_drop_remote) orpc::drop_ref(normal_drop_remote);
 
     if (pinned) {
-        { tt::AppCall app; itf->AddRef(); }
-        tt::IUnknown *drop = nullptr;
-        orpc::ObjRef drop_remote{};
-        bool do_drop_remote = false;
+        refs.hold((void *)(uintptr_t)match_pin_id, drain_removed_objref);
+        bool alive = probe_com_obj(itf, 3);
+        if (alive) { tt::AppCall app; itf->AddRef(); }
         {
             tt::ScopedLock l(g_state_lock);
             for (size_t i = 0; i < g_objref_table.size(); i++) {
                 auto &e = g_objref_table[i];
-                if (e.oid != match_oid) continue;
-                if (--e.in_use == 0 && e.removed) {
-                    if (!(e.mshlflags & MSHLFLAGS_TABLEWEAK_)) drop = e.itf;
-                    if (e.has_remote) { drop_remote = e.remote_ref; do_drop_remote = true; }
-                    g_objref_table.erase(g_objref_table.begin() + (long)i);
-                }
+                if (e.pin_id != match_pin_id) continue;
+                if (e.in_use > 0) e.in_use--;
                 break;
             }
+            pin_undo.end();
         }
-        if (do_drop_remote) orpc::drop_ref(drop_remote);
-        if (drop) tt_com_safe_release(drop);
+        refs.undo((void *)(uintptr_t)match_pin_id);
+        if (!alive) return CO_E_OBJNOTCONNECTED_;
     }
 
+    if (!probe_com_obj(itf, 3)) return CO_E_OBJNOTCONNECTED_;
+    refs.hold(itf, [](void *p) { tt_com_safe_release(p); });
     /* Use snapshotted hdr.iid (never re-read guest objref->iid) */
     {
         tt::AppCall app;
         hr = itf->QueryInterface(hdr.iid, ppv);
-        itf->Release();
     }
+    refs.undo(itf);
     if (hr < 0) *ppv = nullptr;
     return hr;
 }

@@ -26,7 +26,9 @@
  *      ReleaseFuncDescs, SetCleanupFlag
  */
 #include "titania.h"
+#include "util/call_refs.h"
 #include "util/rwlock.h"
+#include "util/unwind_undo.h"
 #include "winrt.h"
 #include "com.h"
 #include "util/guest_probe.h"
@@ -906,6 +908,7 @@ static_assert(offsetof(CapturedErrorBlock, frames) == sizeof(CapturedErrorHeader
 struct CancelEntry {
     tt::IUnknown *obj;
     uint64_t id;
+    uintptr_t pin_id = 0;
     int in_use = 0;
     bool popped = false;
     bool canceled = false;
@@ -987,6 +990,7 @@ volatile DWORD g_cleanup_flags = 0;
 volatile LONG g_failed_delegate_count = 0;
 volatile LONG g_cap_failure_count = 0;
 uint64_t g_next_cancel_id = 1;
+uintptr_t g_next_cancel_pin = 1;
 
 static uint64_t serial_for_tid(DWORD tid)
 {
@@ -1029,27 +1033,47 @@ void maybe_prune_service_domain_locked(uint64_t serial)
     sync_thread_state_live_locked();
 }
 
-void unpin_cancel_entry(uint64_t serial, uint64_t id)
+static void unpin_cancel_count_only(void *p)
 {
+    uintptr_t pin_id = (uintptr_t)p;
+    if (!pin_id) return;
+    tt::ScopedLock l(g_state_lock);
+    for (auto it = g_cancel_threads.begin(); it != g_cancel_threads.end(); ++it) {
+        auto &st = it->second.stack;
+        for (size_t i = 0; i < st.size(); i++) {
+            if (st[i].pin_id != pin_id) continue;
+            if (st[i].in_use > 0) st[i].in_use--;
+            return;
+        }
+    }
+}
+
+static void drain_popped_cancel(void *p)
+{
+    uintptr_t pin_id = (uintptr_t)p;
+    if (!pin_id) return;
     tt::IUnknown *drop = nullptr;
     {
         tt::ScopedLock l(g_state_lock);
-        auto it = g_cancel_threads.find(serial);
-        if (it != g_cancel_threads.end()) {
+        for (auto it = g_cancel_threads.begin(); it != g_cancel_threads.end(); ++it) {
             auto &st = it->second.stack;
+            bool found = false;
             for (size_t i = 0; i < st.size(); i++) {
-                if (st[i].id == id) {
-                    if (--st[i].in_use == 0 && st[i].popped) {
-                        drop = st[i].obj;
-                        st.erase(st.begin() + (long)i);
-                    }
-                    break;
+                if (st[i].pin_id != pin_id) continue;
+                if (st[i].in_use == 0 && st[i].popped) {
+                    drop = st[i].obj;
+                    st.erase(st.begin() + (long)i);
                 }
+                found = true;
+                break;
             }
-            maybe_prune_cancel_thread_locked(serial);
+            if (found) {
+                maybe_prune_cancel_thread_locked(it->first);
+                break;
+            }
         }
     }
-    if (drop) { tt::AppCall app; drop->Release(); }
+    if (drop) tt_com_safe_release(drop);
 }
 
 /* Returns an AddRef'd pointer to the top live cancel object on serial (0 locks held on return). */
@@ -1057,10 +1081,13 @@ tt::IUnknown *acquire_top_cancel_obj(uint64_t serial, uint64_t *out_id, bool *ou
 {
     tt::IUnknown *obj = nullptr;
     uint64_t id = 0;
+    uintptr_t pin_id = 0;
     bool canceled = false;
     if (out_id) *out_id = 0;
     if (out_entry_canceled) *out_entry_canceled = false;
     if (!serial) return nullptr;
+    tt::CallRefs refs;
+    tt::UnwindUndo pin_undo(nullptr, unpin_cancel_count_only, /*at_end=*/true);
     {
         tt::ScopedLock l(g_state_lock);
         auto it = g_cancel_threads.find(serial);
@@ -1071,7 +1098,9 @@ tt::IUnknown *acquire_top_cancel_obj(uint64_t serial, uint64_t *out_id, bool *ou
                     st[i - 1].in_use++;
                     obj = st[i - 1].obj;
                     id = st[i - 1].id;
+                    pin_id = st[i - 1].pin_id;
                     canceled = st[i - 1].canceled;
+                    pin_undo.held((void *)(uintptr_t)pin_id);
                     break;
                 }
             }
@@ -1080,8 +1109,23 @@ tt::IUnknown *acquire_top_cancel_obj(uint64_t serial, uint64_t *out_id, bool *ou
     if (!obj) return nullptr;
     if (out_id) *out_id = id;
     if (out_entry_canceled) *out_entry_canceled = canceled;
+    refs.hold((void *)(uintptr_t)pin_id, drain_popped_cancel);
     { tt::AppCall app; obj->AddRef(); }
-    unpin_cancel_entry(serial, id);
+    {
+        tt::ScopedLock l(g_state_lock);
+        auto it = g_cancel_threads.find(serial);
+        if (it != g_cancel_threads.end()) {
+            auto &st = it->second.stack;
+            for (size_t i = 0; i < st.size(); i++) {
+                if (st[i].pin_id == pin_id) {
+                    if (st[i].in_use > 0) st[i].in_use--;
+                    break;
+                }
+            }
+        }
+        pin_undo.end();
+    }
+    refs.undo((void *)(uintptr_t)pin_id);
     return obj;
 }
 
@@ -1875,7 +1919,9 @@ static WINAPI HRESULT tt_CoSetCancelObject(tt::IUnknown *pUnk)
         { tt::AppCall app; pUnk->AddRef(); }
         uint64_t id = __atomic_fetch_add(&g_next_cancel_id, 1, __ATOMIC_RELAXED);
         tt::ScopedLock l(g_state_lock);
-        g_cancel_threads[serial].stack.push_back({ pUnk, id, 0, false, false, 0 });
+        uintptr_t pin_id = g_next_cancel_pin++;
+        if (!pin_id) pin_id = g_next_cancel_pin++;
+        g_cancel_threads[serial].stack.push_back({ pUnk, id, pin_id, 0, false, false, 0 });
         sync_thread_state_live_locked();
         return S_OK;
     }
@@ -2132,6 +2178,23 @@ static WINAPI HRESULT tt_CoPopServiceDomain(tt::IUnknown **ppObjContext)
     return S_OK;
 }
 
+static void pop_service_domain_current_thread(void *p)
+{
+    if (!p) return;
+    tt::IUnknown *popped = nullptr;
+    uint64_t serial = tt_issuer();
+    {
+        tt::ScopedLock l(g_state_lock);
+        auto it = g_service_domains.find(serial);
+        if (it != g_service_domains.end() && !it->second.empty()) {
+            popped = it->second.back();
+            it->second.pop_back();
+            maybe_prune_service_domain_locked(serial);
+        }
+    }
+    if (popped) tt_com_safe_release(popped);
+}
+
 static WINAPI HRESULT tt_CoCreateObjectInContext(tt::IUnknown *pUnk, tt::IUnknown *pObjContext, const GUID *riid, void **ppv)
 {
     NTSTATUS st = 0;
@@ -2144,29 +2207,21 @@ static WINAPI HRESULT tt_CoCreateObjectInContext(tt::IUnknown *pUnk, tt::IUnknow
     if (pObjContext && !probe_com_obj(pObjContext)) return E_INVALIDARG;
     if (tt_com_apartment() < 0) return CO_E_NOTINITIALIZED_;
 
+    tt::UnwindUndo sd_undo(nullptr, pop_service_domain_current_thread);
     bool pushed = false;
     if (pObjContext) {
         HRESULT phr = tt_CoPushServiceDomain(pObjContext);
         if (phr < 0) return phr;
         pushed = true;
+        sd_undo.held((void *)(uintptr_t)1);
     }
 
     HRESULT hr;
     { tt::AppCall app; hr = pUnk->QueryInterface(giid, ppv); }
 
     if (pushed) {
-        tt::IUnknown *popped = nullptr;
-        uint64_t serial = tt_issuer();
-        {
-            tt::ScopedLock l(g_state_lock);
-            auto it = g_service_domains.find(serial);
-            if (it != g_service_domains.end() && !it->second.empty()) {
-                popped = it->second.back();
-                it->second.pop_back();
-                maybe_prune_service_domain_locked(serial);
-            }
-        }
-        if (popped) { tt::AppCall app; popped->Release(); }
+        sd_undo.end();
+        pop_service_domain_current_thread((void *)(uintptr_t)1);
     }
     return hr;
 }

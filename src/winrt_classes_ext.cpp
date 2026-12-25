@@ -763,8 +763,35 @@ public:
         info_.outer = this;
     }
 
+    static void unpin_user_count_only(void *p)
+    {
+        auto *self = static_cast<CompletedAsyncAction *>(p);
+        if (!self) return;
+        tt::ScopedLock l(self->mu_);
+        if (self->active_users_ > 0) self->active_users_--;
+    }
+    static void drain_deferred_handler(void *p)
+    {
+        auto *self = static_cast<CompletedAsyncAction *>(p);
+        if (!self) return;
+        IAsyncActionCompletedHandler_ *to_rel = nullptr;
+        {
+            tt::ScopedLock l(self->mu_);
+            if (self->active_users_ == 0 && self->deferred_release_) {
+                to_rel = self->handler_;
+                self->handler_ = nullptr;
+                self->deferred_release_ = false;
+            }
+        }
+        if (to_rel) { tt::AppCall app; to_rel->Release(); }
+    }
+
     void Complete(HRESULT hr)
     {
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
+        tt::UnwindUndo user_undo(nullptr, unpin_user_count_only, /*at_end=*/true);
         IAsyncActionCompletedHandler_ *h = nullptr;
         int32_t st = (hr >= 0) ? 1 : 3;
         {
@@ -775,23 +802,18 @@ public:
             if (h) {
                 active_users_++;
                 deferred_release_ = true;
+                user_undo.held(this);
             }
         }
         if (h) {
-            AddRef();
+            refs.hold(this, drain_deferred_handler);
             { tt::AppCall app; h->Invoke(this, st); }
-            Release();
-            IAsyncActionCompletedHandler_ *to_rel = nullptr;
             {
                 tt::ScopedLock l(mu_);
-                active_users_--;
-                if (active_users_ == 0 && deferred_release_) {
-                    to_rel = handler_;
-                    handler_ = nullptr;
-                    deferred_release_ = false;
-                }
+                if (active_users_ > 0) active_users_--;
+                user_undo.end();
             }
-            if (to_rel) { tt::AppCall app; to_rel->Release(); }
+            refs.undo(this);
         }
     }
 
@@ -840,10 +862,11 @@ public:
             return E_ILLEGAL_DELEGATE_ASSIGNMENT_;
         }
         if (already_done) {
+            tt::CallRefs refs;
             AddRef();
+            refs.hold(this);
+            refs.hold(handler, [](void *p) { tt::AppCall app; static_cast<IAsyncActionCompletedHandler_ *>(p)->Release(); });
             { tt::AppCall app; handler->Invoke(this, st); }
-            { tt::AppCall app; handler->Release(); }
-            Release();
         }
         return S_OK;
     }
@@ -851,26 +874,29 @@ public:
     {
         if (!tt_probe_out_ptr((void **)handler)) return E_POINTER;
         *handler = nullptr;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
+        tt::UnwindUndo user_undo(nullptr, unpin_user_count_only, /*at_end=*/true);
         IAsyncActionCompletedHandler_ *h = nullptr;
         {
             tt::ScopedLock l(mu_);
             h = handler_;
-            if (h) active_users_++;
-        }
-        if (!h) return S_OK;
-        { tt::AppCall app; h->AddRef(); }
-        *handler = h;
-        IAsyncActionCompletedHandler_ *to_rel = nullptr;
-        {
-            tt::ScopedLock l(mu_);
-            active_users_--;
-            if (active_users_ == 0 && deferred_release_) {
-                to_rel = handler_;
-                handler_ = nullptr;
-                deferred_release_ = false;
+            if (h) {
+                active_users_++;
+                user_undo.held(this);
             }
         }
-        if (to_rel) { tt::AppCall app; to_rel->Release(); }
+        if (!h) return S_OK;
+        refs.hold(this, drain_deferred_handler);
+        { tt::AppCall app; h->AddRef(); }
+        *handler = h;
+        {
+            tt::ScopedLock l(mu_);
+            if (active_users_ > 0) active_users_--;
+            user_undo.end();
+        }
+        refs.undo(this);
         return S_OK;
     }
     HRESULT WINAPI GetResults() override
@@ -9816,7 +9842,7 @@ public:
     HRESULT WINAPI CreateCaptureSession(IGraphicsCaptureItem_ *item, IGraphicsCaptureSession_ **result) override
     {
         if (!tt_probe_out_ptr((void **)result)) return E_POINTER;
-        if (!item || !tt_probe_com_iface(item, 6, true)) return E_INVALIDARG;
+        if (!item || !tt_probe_com_iface(item, 8, true)) return E_INVALIDARG;
         {
             tt::ScopedLock l(mu_);
             if (closed_) return RO_E_CLOSED_;
@@ -9978,6 +10004,9 @@ void GraphicsCaptureSessionImpl::on_pw_frame(void *ctx, uint32_t w, uint32_t h, 
 
 HRESULT WINAPI GraphicsCaptureSessionImpl::StartCapture()
 {
+    tt::CallRefs refs;
+    AddRef();
+    refs.hold(this);
     Direct3D11CaptureFramePoolImpl *p = nullptr;
     WgcSizeInt32_ sz{ 640, 480 };
     {
@@ -9986,7 +10015,7 @@ HRESULT WINAPI GraphicsCaptureSessionImpl::StartCapture()
         if (started_) return S_OK;
         started_ = true;
         p = pool_;
-        if (p) p->grab();
+        if (p) { p->grab(); refs.hold(p); }
     }
     if (item_) {
         WgcSizeInt32_ isz{};
@@ -10015,9 +10044,11 @@ HRESULT WINAPI GraphicsCaptureSessionImpl::StartCapture()
             }
         }
         if (cfd >= 0) close(cfd);
-        if (p) p->Release();
         return was_closed ? RO_E_CLOSED_ : S_OK;
     } else {
+        bool was_closed = false;
+        { tt::ScopedLock l(mu_); was_closed = closed_; }
+        if (was_closed) return RO_E_CLOSED_;
         const char *th = getenv("TITANIA_TEST_HOOKS");
         const char *tw = getenv("TITANIA_TEST_WGC");
         if (p && th && !strcmp(th, "1") && tw && !strcmp(tw, "1")) {
@@ -10026,7 +10057,6 @@ HRESULT WINAPI GraphicsCaptureSessionImpl::StartCapture()
             p->enqueue_frame_only(sz.Width, sz.Height, (int64_t)tt_qpc_100ns(), std::move(synth), true);
         }
     }
-    if (p) p->Release();
     return S_OK;
 }
 
@@ -16454,6 +16484,9 @@ class MemoryBufferReferenceImpl final : public IMemoryBufferReference_ {
         HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
         HRESULT WINAPI Close() override
         {
+            tt::CallRefs refs;
+            outer->AddRef();
+            refs.hold(outer);
             std::vector<std::pair<int64_t, tt::IUnknown *>> fire;
             MemoryBufferShared *drop = nullptr;
             {
@@ -16468,8 +16501,13 @@ class MemoryBufferReferenceImpl final : public IMemoryBufferReference_ {
             if (drop) drop->release();
             for (auto &kv : fire) {
                 if (kv.second) {
+                    refs.hold(kv.second, [](void *p) { tt::AppCall app; static_cast<tt::IUnknown *>(p)->Release(); });
+                }
+            }
+            for (auto &kv : fire) {
+                if (kv.second) {
                     { tt::AppCall app; reinterpret_cast<ITypedEventHandler_MemRef_ *>(kv.second)->Invoke(outer, nullptr); }
-                    { tt::AppCall app; kv.second->Release(); }
+                    refs.undo(kv.second);
                 }
             }
             return S_OK;
@@ -17147,6 +17185,9 @@ class ObservableStringMapImpl final : public IMap_S_<typename Traits::Val> {
 
     void fire_changed(int32_t change, const std::u16string &key)
     {
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         std::vector<ComRefBox<IMapChangedEventHandler_Raw_> *> snap;
         {
             tt::ScopedLock l(mu_);
@@ -17156,14 +17197,16 @@ class ObservableStringMapImpl final : public IMap_S_<typename Traits::Val> {
                 if (kv.second) { kv.second->retain(); snap.push_back(kv.second); }
             }
         }
+        for (auto *b : snap) {
+            refs.hold(b, [](void *p) { static_cast<ComRefBox<IMapChangedEventHandler_Raw_> *>(p)->drop(); });
+        }
         auto *args = new (std::nothrow) MapChangedEventArgsImpl(change, key);
         if (args) {
+            refs.hold(args);
             for (auto *b : snap) {
                 if (b->ptr) { tt::AppCall app; b->ptr->Invoke(static_cast<IObservableMap_S_<Val> *>(&obs_), args); }
             }
-            args->Release();
         }
-        for (auto *b : snap) b->drop();
     }
 
     HRESULT make_iterator(IIterator_KVP_S_<Val> **first)

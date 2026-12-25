@@ -5,6 +5,8 @@
 #include "titania.h"
 #include "winrt.h"
 #include "guest_probe.h"
+#include "call_refs.h"
+#include "unwind_undo.h"
 #include <algorithm>
 #include <pthread.h>
 #include <stdint.h>
@@ -49,7 +51,7 @@ struct WinRtTxStream {
 
     static void close_and_release(tt::IInspectable *s)
     {
-        if (!s) return;
+        if (!s || !tt_probe_com_iface(s, 3, true)) return;
         WinRtClosableIface *cl = nullptr;
         HRESULT hr = E_NOINTERFACE;
         { tt::AppCall app; hr = s->QueryInterface(kWinRtClosableIid, (void **)&cl); }
@@ -60,25 +62,50 @@ struct WinRtTxStream {
         { tt::AppCall app; s->Release(); }
     }
 
-    tt::IInspectable *borrow()
+    static void drain_retired(void *p)
     {
-        tt::IInspectable *s = nullptr;
-        {
-            tt::ScopedLock lk(mu);
-            if (!closed && stream) { s = stream; ++borrows; }
-        }
-        if (!s) return nullptr;
-        { tt::AppCall app; s->AddRef(); }
+        auto *self = static_cast<WinRtTxStream *>(p);
+        if (!self) return;
         tt::IInspectable *to_close = nullptr;
         {
-            tt::ScopedLock lk(mu);
-            if (--borrows == 0 && retired) {
-                to_close = retired;
-                retired = nullptr;
+            tt::ScopedLock lk(self->mu);
+            if (self->borrows == 0 && self->retired) {
+                to_close = self->retired;
+                self->retired = nullptr;
             }
         }
         close_and_release(to_close);
-        return s;
+    }
+
+    tt::IInspectable *borrow()
+    {
+        tt::CallRefs refs;
+        tt::UnwindUndo borrow_undo(nullptr, [](void *p) {
+            auto *self = static_cast<WinRtTxStream *>(p);
+            if (!self) return;
+            tt::ScopedLock lk(self->mu);
+            if (self->borrows > 0) --self->borrows;
+        }, /*at_end=*/true);
+        tt::IInspectable *s = nullptr;
+        {
+            tt::ScopedLock lk(mu);
+            if (!closed && stream) {
+                s = stream;
+                ++borrows;
+                borrow_undo.held(this);
+            }
+        }
+        if (!s) return nullptr;
+        refs.hold(this, drain_retired);
+        bool ok = tt_probe_com_iface(s, 3, true);
+        if (ok) { tt::AppCall app; s->AddRef(); }
+        {
+            tt::ScopedLock lk(mu);
+            if (borrows > 0) --borrows;
+            borrow_undo.end();
+        }
+        refs.undo(this);
+        return ok ? s : nullptr;
     }
 
     void close()
@@ -91,6 +118,9 @@ struct WinRtTxStream {
                 if (borrows == 0) to_close = stream;
                 else retired = stream;
                 stream = nullptr;
+            } else if (borrows == 0 && retired) {
+                to_close = retired;
+                retired = nullptr;
             }
         }
         close_and_release(to_close);
@@ -100,16 +130,18 @@ struct WinRtTxStream {
     {
         tt::IInspectable *s = borrow();
         if (!s) return false;
+        tt::CallRefs refs;
+        refs.hold(s, [](void *p) { tt::AppCall app; static_cast<tt::IInspectable *>(p)->Release(); });
         WinRtOutputStreamIface *os = nullptr;
         HRESULT hr = E_NOINTERFACE;
         { tt::AppCall app; hr = s->QueryInterface(kWinRtOutputStreamIid, (void **)&os); }
         if (hr >= 0 && os) {
+            if (tt_probe_com_iface(os, 3, true))
+                refs.hold(os, [](void *p) { tt::AppCall app; static_cast<WinRtOutputStreamIface *>(p)->Release(); });
             tt::IInspectable *flush_op = nullptr;
             if (tt_probe_com_iface(os, 8, true)) { tt::AppCall app; os->FlushAsync(&flush_op); }
             if (flush_op && tt_probe_com_iface(flush_op, 3, true)) { tt::AppCall app; flush_op->Release(); }
-            if (tt_probe_com_iface(os, 3, true)) { tt::AppCall app; os->Release(); }
         }
-        { tt::AppCall app; s->Release(); }
         return true;
     }
 };

@@ -13039,3 +13039,9 @@ src/shlwapi_com.cpp                  ^test_h11_w1b_shlwapi_1440\b
 src/shlwapi_stream.cpp               ^test_h11_w1b_shlwapi_1440\b
 src/shlwapi_misc.cpp                 ^test_h11_w1b_shlwapi_1440\b
 tests/test_h11_w1b_shlwapi_1440.c    ^test_h11_w1b_shlwapi_1440\b
+src/combase_ext.cpp                  ^test_h11_w1c_combase_1440\b
+src/combase_internal_ext.cpp         ^test_h11_w1c_combase_1440\b
+src/combase_winrt_co_ext.cpp         ^test_h11_w1c_combase_1440\b
+src/winrt_classes_ext.cpp            ^test_h11_w1c_combase_1440\b
+src/util/winrt_storage.h             ^test_h11_w1c_combase_1440\b
+tests/test_h11_w1c_combase_1440.c    ^test_h11_w1c_combase_1440\b
