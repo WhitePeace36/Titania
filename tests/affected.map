@@ -12260,3 +12260,8 @@ src/winrt_classes_ext.cpp            ^test_t3_w1f_netsec_1440\b
 src/p2_web_mshtml_classes.cpp        ^test_t3_w1f_netsec_1440\b
 src/urlmon.cpp                       ^test_t3_w1f_netsec_1440\b
 tests/test_t3_w1f_netsec_1440.c      ^test_t3_w1f_netsec_1440\b
+
+# test_t3_w2b_reggpu_1440: K37/REGSP-1 non-reg process LOCK_SH regression pin
+src/registry.cpp                     ^test_t3_w2b_reggpu_1440\b
+src/kernel32.cpp                     ^test_t3_w2b_reggpu_1440\b
+tests/test_t3_w2b_reggpu_1440.c      ^test_t3_w2b_reggpu_1440\b

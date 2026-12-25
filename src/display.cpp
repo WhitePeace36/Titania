@@ -970,21 +970,8 @@ static const std::vector<vk_gpu_name_rec> &vk_gpu_names_cached(void)
     const std::string rt_path = (rt && *rt) ? (std::string(rt) + "/" + cache_name) : std::string();
     std::vector<uint8_t> raw;
     bool hit = false;
-    auto read_cache = [&]() -> bool {
-        if (!rt_path.empty()) {
-            tt_cache_head h;
-            if (tt_read_regular_file(rt_path.c_str(), raw, 64u << 10) && raw.size() >= sizeof h) {
-                memcpy(&h, raw.data(), sizeof h);
-                const size_t n = raw.size() - sizeof h;
-                if (!memcmp(h.magic, TT_CACHE_MAGIC, sizeof h.magic) && h.version == 1 && h.size == n &&
-                    h.crc == tt_crc32(raw.data() + sizeof h, n)) return true;
-            }
-            raw.clear();
-            return false;
-        }
-        return tt_cache_read(cache_name, 1, raw);
-    };
-    if (have_bid && read_cache() && raw.size() >= sizeof(tt_cache_head) + sizeof(vk_gpu_cache_hdr)) {
+    const bool read_ok = !rt_path.empty() ? tt_cache_read_file(rt_path.c_str(), 1, raw, 64u << 10) : tt_cache_read(cache_name, 1, raw);
+    if (have_bid && read_ok && raw.size() >= sizeof(tt_cache_head) + sizeof(vk_gpu_cache_hdr)) {
         const uint8_t *body = raw.data() + sizeof(tt_cache_head);
         size_t blen = raw.size() - sizeof(tt_cache_head);
         vk_gpu_cache_hdr hdr;
@@ -1006,15 +993,8 @@ static const std::vector<vk_gpu_name_rec> &vk_gpu_names_cached(void)
             hdr.env_hash = eh;
             std::string buf((const char *)&hdr, sizeof hdr);
             if (!list->empty()) buf.append((const char *)list->data(), list->size() * sizeof(vk_gpu_name_rec));
-            if (!rt_path.empty()) {
-                tt_cache_head h = { {}, 1, tt_crc32(buf.data(), buf.size()), buf.size() };
-                memcpy(h.magic, TT_CACHE_MAGIC, sizeof h.magic);
-                std::string all((const char *)&h, sizeof h);
-                all.append(buf);
-                tt_write_file_atomic(rt_path.c_str(), all.data(), all.size(), 0600, false);
-            } else {
-                tt_cache_write(cache_name, 1, buf);
-            }
+            if (!rt_path.empty()) tt_cache_write_file(rt_path.c_str(), 1, buf, 0600);
+            else tt_cache_write(cache_name, 1, buf);
         }
     }
     __atomic_store_n(&cached, list, __ATOMIC_RELEASE);

@@ -49,7 +49,6 @@
 #include "skeleton.h"
 extern const char tt_amd_driver_version[];     /* src/amd_gpu.cpp */
 extern const char tt_amd_software_version[];   /* src/amd_gpu.cpp */
-extern bool tt_drm_card_reachable(const std::string &card, const std::string &dev_dir, long ven);   /* src/display.cpp */
 #include "nls.h"
 #include "timezones.h"
 #include <algorithm>
@@ -2075,34 +2074,44 @@ void reload(int hive)
     if (h.lock_err) read_failed(hive, h.lock_err);   /* read in the middle of a change, maybe: once more with the lock */
 }
 static bool is_service_host();
-/* registry.gen, when it can be opened (tried again with each call until then: the prefix may become writable) */
-void map_gen()
+/* registry.gen, when it can be opened (tried again with each call until then: the prefix may become writable).
+ * take_session_lock: true from registry load/catch_up (REGSP-1 LOCK_SH), false from tt_reg_zone_page() so
+ * processes that never load the registry (and service hosts before service_marker) never hold LOCK_SH. */
+void map_gen(bool take_session_lock = true)
 {
-    int fd = open((std::string(tt_prefix) + "/registry.gen").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    char path[PATH_MAX];
+    if ((size_t)snprintf(path, sizeof path, "%s/registry.gen", tt_prefix) >= sizeof path) {
+        if (!reg.gen) reg.gen_shut = true;
+        return;
+    }
+    const bool already = reg.gen != nullptr;
+    if (already && (!take_session_lock || reg.gen_fd >= 0 || is_service_host())) return;
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     /* (a user who may never open it compacts: a log of an earlier boot needs that. Shortcut: killed between the renames he leaves
      * no mark, and what processes with registry.gen write until one without, or a new one, finishes it is lost) */
-    reg.gen_shut = fd < 0 && errno != EACCES && errno != EPERM;
+    if (!already) reg.gen_shut = fd < 0 && errno != EACCES && errno != EPERM;
     if (fd < 0) return;
-    void *m = tt_fd_fill(fd, 4096) ? mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+    void *m = already ? (void *)reg.gen : (tt_fd_fill(fd, 4096) ? mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED);
     if (m == MAP_FAILED) { close(fd); return; }
-    /* REGSP-1: user-session processes hold LOCK_SH on registry.gen so exiting processes know whether
-     * another user process is still alive in the prefix (service hosts do not hold it so shell tests
-     * and Lutris see compacted hives as soon as the last user process exits). */
-    if (!is_service_host()) {
+    /* REGSP-1: user-session processes hold LOCK_SH on registry.gen once the registry is loaded so exiting
+     * processes know whether another registry-using user process is still alive in the prefix (service hosts
+     * do not hold it so shell tests and Lutris see compacted hives as soon as the last user process exits). */
+    if (take_session_lock && reg.gen_fd < 0 && !is_service_host()) {
         if (tt_flock_eintr_blocked(fd, LOCK_SH) == 0) {
-            if (reg.gen_fd >= 0) close(reg.gen_fd);
             reg.gen_fd = fd;
             fd = -1;
         }
     }
     if (fd >= 0) close(fd);
-    __atomic_store_n(&reg.gen, (uint64_t *)m, __ATOMIC_RELEASE);
-    if (reg.loaded) { bump(0); bump(1); }   /* this process's changes until now */
-    for (auto &h : reg.hv) {
-        h.seen_gen = ~UINT64_C(0);   /* what the counters stand for has not been looked at yet */
-        h.log_new = true;            /* nor whether a compaction died that left no mark (settle) */
+    if (!already) {
+        __atomic_store_n(&reg.gen, (uint64_t *)m, __ATOMIC_RELEASE);
+        if (reg.loaded) { bump(0); bump(1); }   /* this process's changes until now */
+        for (auto &h : reg.hv) {
+            h.seen_gen = ~UINT64_C(0);   /* what the counters stand for has not been looked at yet */
+            h.log_new = true;            /* nor whether a compaction died that left no mark (settle) */
+        }
+        if (__atomic_load_n(&watches_n, __ATOMIC_ACQUIRE)) start_watcher();
     }
-    if (__atomic_load_n(&watches_n, __ATOMIC_ACQUIRE)) start_watcher();
 }
 /* another process compacted what this one follows (hive lock held): the log it had until then is read to its end through the
  * descriptor that is still open (nobody writes to it any more), then the changes in the new one (bug: the whole hive was parsed
@@ -2141,7 +2150,7 @@ bool follow(int hive)
 void catch_up(int hive, bool force = false)
 {
     Registry::Hive &h = reg.hv[hive];
-    if (!reg.gen && !reg.no_seed) map_gen();
+    if (!reg.gen && !reg.no_seed) map_gen(true);
     if (h.load_err) { reload(hive); return; }
     /* nobody logged anything since we last caught up (every append and compaction bumps the counter) */
     if (!force && reg.gen && h.log_fd >= 0 && __atomic_load_n(&reg.gen[hive], __ATOMIC_ACQUIRE) == h.seen_gen) return;
@@ -3954,7 +3963,7 @@ void ensure_loaded()
         fclose(b);
     }
     /* titania --check-prefix never watches nor writes: no registry.gen (it would be created or extended) */
-    if (!reg.no_seed && !reg.gen) map_gen();
+    if (!reg.no_seed) map_gen(true);
     for (int h = 0; h < 2; h++) {
         hive_lock(h, false);
         uint64_t g = reg.gen ? __atomic_load_n(&reg.gen[h], __ATOMIC_ACQUIRE) : 0;
@@ -7113,7 +7122,7 @@ tt_zone_page *tt_reg_zone_page(void)
     if (__builtin_expect(!p, 0) && tt_prefix && *tt_prefix &&
         !__atomic_load_n(&reg.zone_gen_tried, __ATOMIC_ACQUIRE)) {
         RegLock l;
-        if (!reg.gen && !reg.no_seed) map_gen();
+        if (!reg.gen && !reg.no_seed) map_gen(false);
         __atomic_store_n(&reg.zone_gen_tried, true, __ATOMIC_RELEASE);
         p = __atomic_load_n(&reg.gen, __ATOMIC_ACQUIRE);
     }

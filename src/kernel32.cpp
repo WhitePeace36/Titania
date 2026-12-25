@@ -23,7 +23,7 @@
 #include <signal.h>
 #include "util/random.h"
 #include "util/rwlock.h"
-#include "util/flock_ns.h"
+#include "util/byte_lock.h"
 #include "util/nosuspend.h"
 #include "util/time64.h"
 #include "util/walk_module.h"
@@ -748,15 +748,9 @@ static bool same_zone(const TIME_ZONE_INFORMATION &a, const TIME_ZONE_INFORMATIO
 /* F_OFD_SETLK on TT_ZONE_PAGE_AT serializes concurrent tt_zone_set writers independently of REGSP-1's flock(LOCK_SH). */
 static bool zone_page_lock_for(int fd, unsigned ms)
 {
-    struct flock fl = {};
-    fl.l_type = F_WRLCK;
-    fl.l_whence = SEEK_SET;
-    fl.l_start = TT_ZONE_PAGE_AT;
-    fl.l_len = 1;
     const uint64_t end = tt_host_monotonic_100ns() + (uint64_t)ms * 10000u;
     for (;;) {
-        if (fcntl(fd, F_OFD_SETLK, &fl) == 0) return true;
-        if (errno == EINTR) continue;
+        if (tt_byte_lock(fd, TT_ZONE_PAGE_AT, F_WRLCK)) return true;
         if (errno != EAGAIN && errno != EACCES) return false;
         if (tt_host_monotonic_100ns() >= end) return false;
         struct timespec ts = { 0, 1000000 };

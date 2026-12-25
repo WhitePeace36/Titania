@@ -22,6 +22,7 @@
 #include "display.h"
 #include "util/drm_ioctl.h"
 #include "util/fnv1a.h"
+#include "util/gpu_name.h"
 #include "util/poll_eintr.h"
 #include <vulkan/vulkan.h>
 #include <dirent.h>
@@ -62,8 +63,6 @@ static bool env_on(const char *n)
     return r;
 }
 static bool amd_hidden(void) { return env_on("PROTON_HIDE_AMD_GPU") || env_on("WINE_HIDE_AMD_GPU"); }
-
-extern bool tt_drm_card_reachable(const std::string &card, const std::string &dev_dir, long ven);   /* display.cpp */
 
 bool tt_amd_gpu_installed(void)
 {
