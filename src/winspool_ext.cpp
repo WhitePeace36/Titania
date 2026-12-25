@@ -1895,7 +1895,7 @@ static DWORD set_printer_data_ex_impl(HANDLE hp, const WCHAR *key, const WCHAR *
     if (cb && !data) return ERR_INVALID_PARAM_;
     if (cb > MAX_PRINTER_DATA_CB_) return ERR_NOT_ENOUGH_MEM_;
     NTSTATUS st = 0;
-    if (cb && (!tt_probe_read_range(data, cb, &st) || !tt_mem_readable(data, cb))) return ERR_INVALID_PARAM_;
+    if (cb && !tt_probe_read_range(data, cb, &st)) return ERR_INVALID_PARAM_;
     tt_wstr sub = normalize_reg_subkey(root, key ? kname.c_str() : nullptr);
     reg_value rv;
     rv.type = type;

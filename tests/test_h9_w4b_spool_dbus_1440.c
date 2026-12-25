@@ -1,14 +1,16 @@
 /*
  * Regression tests for Hunt-9 Wave 4 Batch 4B (H9H-13, H9H-14, H9H-15, H9H-17, CLR-56):
- *  - H9H-13: SetPrinterDataExW/A, GetPrinterDataExW, DeletePrinterDataExW, EnumPrinterDataExW,
- *            EnumPrinterKeyW bounded key/val probing (page-boundary unterminated strings & bad ptrs)
- *            and 16 MiB cb cap returning ERROR_NOT_ENOUGH_MEMORY without OOM abort.
+ *  - H9H-13: SetPrinterDataExW/A, SetPrinterDataW, GetPrinterDataExW, DeletePrinterDataExW
+ *            bounded key/val probing (page-boundary unterminated strings & bad ptrs) and
+ *            16 MiB cb cap returning ERROR_NOT_ENOUGH_MEMORY without OOM abort.
+ *  - H9H-14: Trayicon D-Bus disconnect/reconnect without POLLHUP spin (--tray-reconnect):
+ *            empty-icons taskbar_waiters reconnect on late bus start, active bus drop+reconnect,
+ *            and retry after transient open_icon() failure; plus headless Shell_NotifyIconW sanity.
  *  - H9H-15: StartDocPrinterW/WritePrinter/AbortPrinter print-to-file staging preserves
  *            pre-existing target file contents and does not truncate/unlink on abort;
  *            EndDocPrinter atomically replaces target file; NUL: sink works cleanly.
  *  - H9H-17: 64-bit time (past Y2038) in HTTP cookie expiry & InternetTimeToSystemTimeA,
- *            PDF /CreationDate, and MSI verbose logging timestamps; concurrent libxml2 init sanity.
- *  - H9H-14: Headless Shell_NotifyIconW sanity (no crash/hang without watcher/bus).
+ *            PDF /CreationDate, and MSI verbose logging timestamps.
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -430,8 +432,158 @@ static void test_h9h14_trayicon_sanity(void)
     FreeLibrary(sh);
 }
 
+static UINT g_tb_msg = 0;
+static int g_tb_count = 0;
+
+static LRESULT CALLBACK tray_test_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (g_tb_msg && m == g_tb_msg) {
+        g_tb_count++;
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+static int count_substr_in_file(const WCHAR *path, const char *needle)
+{
+    char buf[16384];
+    DWORD rd = 0;
+    if (!read_entire_file(path, buf, sizeof(buf) - 1, &rd)) return 0;
+    buf[rd] = '\0';
+    int n = 0;
+    size_t nlen = strlen(needle);
+    for (const char *p = buf; (p = strstr(p, needle)) != NULL; p += nlen) n++;
+    return n;
+}
+
+static int wait_file_count(const WCHAR *path, const char *needle, int want, DWORD max_ms)
+{
+    DWORD t0 = GetTickCount();
+    while (GetTickCount() - t0 < max_ms) {
+        if (count_substr_in_file(path, needle) >= want) return 1;
+        Sleep(15);
+    }
+    return count_substr_in_file(path, needle) >= want;
+}
+
+static int wait_file_contains(const WCHAR *path, const char *needle, DWORD max_ms)
+{
+    return wait_file_count(path, needle, 1, max_ms);
+}
+
+static int pump_until_tb(int target, DWORD max_ms)
+{
+    DWORD t0 = GetTickCount();
+    while (g_tb_count < target) {
+        MSG msg;
+        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if (g_tb_count >= target) return 1;
+        DWORD elapsed = GetTickCount() - t0;
+        if (elapsed >= max_ms) return 0;
+        MsgWaitForMultipleObjects(0, NULL, FALSE, max_ms - elapsed < 50 ? max_ms - elapsed : 50, QS_ALLINPUT);
+    }
+    return 1;
+}
+
+static int run_tray_reconnect(const char *ctrl_dir_a)
+{
+    HMODULE sh = LoadLibraryW(L"shell32.dll");
+    pShell_NotifyIconW SNI = sh ? (pShell_NotifyIconW)GetProcAddress(sh, "Shell_NotifyIconW") : NULL;
+    CHECK(SNI != NULL, "Shell_NotifyIconW missing");
+    if (!SNI) return 1;
+
+    WCHAR ctrl_dir[MAX_PATH], p_go1[MAX_PATH], p_drop[MAX_PATH], p_stop[MAX_PATH], p_log[MAX_PATH];
+    MultiByteToWideChar(CP_UTF8, 0, ctrl_dir_a, -1, ctrl_dir, MAX_PATH);
+    wsprintfW(p_go1, L"%s\\go1", ctrl_dir);
+    wsprintfW(p_drop, L"%s\\drop", ctrl_dir);
+    wsprintfW(p_stop, L"%s\\stop", ctrl_dir);
+    wsprintfW(p_log, L"%s\\sni.log", ctrl_dir);
+
+    g_tb_msg = RegisterWindowMessageW(L"TaskbarCreated");
+    CHECK(g_tb_msg != 0, "RegisterWindowMessageW TaskbarCreated failed");
+
+    WNDCLASSW wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.lpfnWndProc = tray_test_wndproc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"H9W4BTrayReconnectCls";
+    RegisterClassW(&wc);
+    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"tray", 0, 0, 0, 0, 0, NULL, NULL, wc.hInstance, NULL);
+    CHECK(hwnd != NULL, "CreateWindowExW failed");
+    if (!hwnd) return 1;
+
+    NIDW_V1_ nid;
+    memset(&nid, 0, sizeof(nid));
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = hwnd;
+    nid.uID = 42;
+    nid.uFlags = 0x04 /* NIF_TIP */;
+    lstrcpyW(nid.szTip, L"init");
+
+    /* Phase 1 (review #1): bus starts down -> NIM_ADD fails, registers taskbar_waiter with 0 icons */
+    CHECK(SNI(0 /* NIM_ADD */, &nid) == FALSE, "H9H-14: NIM_ADD unexpectedly succeeded while bus down");
+
+    /* Bring bus proxy UP; sni_thread must retry open_mon() even with icons.empty() and send TaskbarCreated */
+    CHECK(write_entire_file(p_go1, "1", 1), "write go1 marker");
+    CHECK(pump_until_tb(1, 3000), "H9H-14: TaskbarCreated never arrived after late bus start (empty-icons wedge)");
+
+    /* Now NIM_ADD + NIM_MODIFY must register and deliver NewTitle -> PROPS title=phase1 on fake_sni.py */
+    CHECK(SNI(0 /* NIM_ADD */, &nid) == TRUE, "H9H-14: NIM_ADD failed after TaskbarCreated");
+    CHECK(wait_file_count(p_log, "REGISTER org.kde.StatusNotifierItem-", 1, 2500),
+          "H9H-14: initial REGISTER not seen in fake_sni log");
+    lstrcpyW(nid.szTip, L"phase1");
+    CHECK(SNI(1 /* NIM_MODIFY */, &nid) == TRUE, "H9H-14: initial NIM_MODIFY failed");
+    CHECK(wait_file_contains(p_log, "title=phase1", 2500), "H9H-14: initial icon phase1 not seen in fake_sni log");
+
+    /* Phase 2 (H9H-14 + review #2): drop all bus sockets for 180ms, then restore (dropping 1st icon attempt once) */
+    FILETIME ct0, et0, kt0, ut0, ct1, et1, kt1, ut1;
+    GetProcessTimes(GetCurrentProcess(), &ct0, &et0, &kt0, &ut0);
+    CHECK(write_entire_file(p_drop, "1", 1), "write drop marker");
+    Sleep(200);
+    GetProcessTimes(GetCurrentProcess(), &ct1, &et1, &kt1, &ut1);
+    ULONGLONG cpu0 = (((ULONGLONG)kt0.dwHighDateTime << 32) | kt0.dwLowDateTime) +
+                     (((ULONGLONG)ut0.dwHighDateTime << 32) | ut0.dwLowDateTime);
+    ULONGLONG cpu1 = (((ULONGLONG)kt1.dwHighDateTime << 32) | kt1.dwLowDateTime) +
+                     (((ULONGLONG)ut1.dwHighDateTime << 32) | ut1.dwLowDateTime);
+    ULONGLONG cpu_ms = (cpu1 >= cpu0) ? (cpu1 - cpu0) / 10000ULL : 0ULL;
+    CHECK(cpu_ms < 140ULL, "H9H-14: excessive CPU during bus outage (%llu ms in 200 ms wall, POLLHUP spin?)",
+          (unsigned long long)cpu_ms);
+
+    /* Wait for proxy to restore bus, mon reconnect, and icon retry (2nd REGISTER after 1st open_icon rejected) */
+    WCHAR p_up2[MAX_PATH];
+    wsprintfW(p_up2, L"%s\\up2", ctrl_dir);
+    {
+        DWORD t0 = GetTickCount();
+        while (GetFileAttributesW(p_up2) == INVALID_FILE_ATTRIBUTES && GetTickCount() - t0 < 2000) Sleep(10);
+    }
+    CHECK(GetFileAttributesW(p_up2) != INVALID_FILE_ATTRIBUTES, "H9H-14: proxy did not signal up2");
+    CHECK(wait_file_count(p_log, "REGISTER org.kde.StatusNotifierItem-", 2, 3000),
+          "H9H-14: icon did not re-register after bus drop + transient open_icon failure");
+    lstrcpyW(nid.szTip, L"reconnected");
+    CHECK(SNI(1 /* NIM_MODIFY */, &nid) == TRUE, "H9H-14: NIM_MODIFY failed after reconnect");
+    CHECK(wait_file_contains(p_log, "title=reconnected", 3000),
+          "H9H-14: reconnected icon did not deliver title=reconnected");
+
+    CHECK(SNI(2 /* NIM_DELETE */, &nid) == TRUE, "H9H-14: NIM_DELETE failed");
+    DestroyWindow(hwnd);
+    write_entire_file(p_stop, "1", 1);
+    FreeLibrary(sh);
+    if (g_fail) {
+        fprintf(stderr, "TEST_H9_W4B_SPOOL_DBUS_1440 TRAY_RECONNECT FAILED (%d failures)\n", g_fail);
+        return 1;
+    }
+    printf("TEST_H9_W4B_SPOOL_DBUS_1440 TRAY_RECONNECT OK\n");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc > 2 && strcmp(argv[1], "--tray-reconnect") == 0)
+        return run_tray_reconnect(argv[2]);
+
     int run_fault_cases = 1;
     if (argc > 1 && strcmp(argv[1], "--no-fault") == 0) run_fault_cases = 0;
 

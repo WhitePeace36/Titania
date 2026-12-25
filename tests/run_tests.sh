@@ -6379,6 +6379,68 @@ run "test_h9_w3b_audio_dsp_div_1440 (H9A-6, H9P-11, H9A-8: XAudio2/DSound DSP x8
 run "test_fix_t3_int3_rest_1440 (T3#8, H9A-12-REST, H9G-2-P4-BLOBPART: x64 DRAP suspend, 0-spill KeyedEvent/SEH/RemotePtr/HandleInfo/TimerCancel, D3DGet/SetBlobPart probes)" "TEST_FIX_T3_INT3_REST_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_fix_t3_int3_rest_1440.exe
 run "test_h9_w3a_xmm_gdi_wl_1440 (H9A-13, H9A-7, H9G-10, H9G-11, H9G-12, H9P-10: BitBlt/StretchBlt RTL & Y-up, GetTextExtentA embedded NUL & probes, TabbedTextOutW neg-origin tabs, ExtCreateRegion, GDI rnd, concurrent fallback, User32/XInput/GDI fast paths)" "TEST_H9_W3A_XMM_GDI_WL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_h9_w3a_xmm_gdi_wl_1440.exe
 run "test_h9_w4b_spool_dbus_1440 (H9H-13, H9H-14, H9H-15, H9H-17, CLR-56: winspool printer-data cap/probes, atomic print-to-file staging, Y2038 http/pdf/msi timestamps, trayicon sanity)" "TEST_H9_W4B_SPOOL_DBUS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_h9_w4b_spool_dbus_1440.exe
+if have_dbus; then
+    run "test_h9_w4b_spool_dbus_1440 tray_reconnect (H9H-14: trayicon D-Bus late start with empty icons, bus drop without POLLHUP spin, reconnect + transient open_icon retry)" "TEST_H9_W4B_SPOOL_DBUS_1440 TRAY_RECONNECT OK" dbus-run-session -- python3 -I -c 'import os,shutil,socket,subprocess,sys,tempfile,threading,time
+d=tempfile.mkdtemp(prefix="h9tray-"); sp=d+"/bus.sock"; logp=d+"/sni.log"
+st={"up":False,"drop_once":0}; conns=[]; lk=threading.Lock()
+def up():
+ for part in os.environ["DBUS_SESSION_BUS_ADDRESS"].split(";"):
+  kv=dict(x.split("=",1) for x in part.split(":",1)[1].split(",") if "=" in x)
+  s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+  if "path" in kv: s.connect(kv["path"]); return s
+  if "abstract" in kv: s.connect("\0"+kv["abstract"]); return s
+ raise SystemExit(1)
+def pump(a,b):
+ try:
+  while (x:=a.recv(65536)): b.sendall(x)
+ except OSError: pass
+ for s in (a,b):
+  try: s.shutdown(socket.SHUT_RDWR); s.close()
+  except OSError: pass
+def serve(c):
+ with lk:
+  if not st["up"]: c.close(); return
+  if st["drop_once"]>0:
+   st["drop_once"]-=1
+   if st["drop_once"]==0: c.close(); return
+ try: u=up()
+ except OSError: c.close(); return
+ with lk: conns.extend([c,u])
+ threading.Thread(target=pump,args=(c,u),daemon=True).start(); pump(u,c)
+def watch():
+ dr=False
+ while not os.path.exists(d+"/stop"):
+  if not st["up"] and not dr and os.path.exists(d+"/go1"):
+   with lk: st["up"]=True
+  if not dr and os.path.exists(d+"/drop"):
+   dr=True
+   with lk:
+    st["up"]=False
+    for s in conns:
+     try: s.shutdown(socket.SHUT_RDWR); s.close()
+     except OSError: pass
+    conns.clear()
+   time.sleep(0.18)
+   with lk: st["up"]=True; st["drop_once"]=2
+   open(d+"/up2","w").close()
+  time.sleep(0.01)
+sni_f=open(logp,"wb"); sni=subprocess.Popen(["python3","-I","../../tests/fake_sni.py","30"],stdout=sni_f,stderr=subprocess.STDOUT)
+try:
+ for _ in range(200):
+  if os.path.exists(logp) and b"FAKE SNI READY" in open(logp,"rb").read(): break
+  time.sleep(0.05)
+ l=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); l.bind(sp); l.listen(32)
+ def acc():
+  while True:
+   try: c,_=l.accept(); threading.Thread(target=serve,args=(c,),daemon=True).start()
+   except OSError: break
+ threading.Thread(target=watch,daemon=True).start(); threading.Thread(target=acc,daemon=True).start()
+ env=dict(os.environ,WAYLAND_DISPLAY=f"titania-none-{os.getpid()}",PIPEWIRE_REMOTE="titania-no-such-server",DBUS_SESSION_BUS_ADDRESS="unix:path="+sp,TITANIA_TEST_HOOKS="1",TITANIA_TEST_SNI_RETRY_MS="80",TITANIA_STRICT="1")
+ rc=subprocess.call(["../titania","test_h9_w4b_spool_dbus_1440.exe","--tray-reconnect","Z:"+d],env=env)
+ open(d+"/stop","w").close(); l.close(); sys.exit(rc)
+finally:
+ sni.kill(); sni.wait(); sni_f.close(); shutil.rmtree(d,ignore_errors=True)'
+else skip "test_h9_w4b_spool_dbus_1440 tray_reconnect" "dbus-run-session or python3-dbus/gi missing"; fi
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

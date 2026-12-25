@@ -584,12 +584,41 @@ void run(Job &j)
         return;
     }
 }
+uint64_t retry_delay_ms()
+{
+    const char *th = getenv("TITANIA_TEST_HOOKS");
+    const char *ms = (th && !strcmp(th, "1")) ? getenv("TITANIA_TEST_SNI_RETRY_MS") : nullptr;
+    if (ms && *ms) {
+        long v = strtol(ms, nullptr, 10);
+        if (v >= 20 && v <= 5000) return (uint64_t)v;
+    }
+    return 5000;
+}
+void wake_thread()
+{
+    if (wake_fd >= 0) { uint64_t one = 1; ssize_t k = write(wake_fd, &one, sizeof one); (void)k; }
+}
+void reconnect_mon(uint64_t now, uint64_t backoff, uint64_t &mon_retry_ms, uint64_t &icon_retry_ms)
+{
+    open_mon();
+    mon_retry_ms = mon ? 0 : now + backoff;
+    if (mon && state_now() > 0) {
+        for (Icon *ic : icons) {
+            if (ic->c) register_icon(ic);
+            else {
+                open_icon(ic);
+                if (!ic->c && !icon_retry_ms) icon_retry_ms = now + backoff;
+            }
+        }
+    }
+}
 void *sni_thread(void *)
 {
     pthread_setname_np(pthread_self(), "tt-sni");
+    const uint64_t backoff = retry_delay_ms();
     open_mon();
     uint64_t last_sweep = now_ms();
-    uint64_t mon_retry_ms = mon ? 0 : last_sweep + 5000;
+    uint64_t mon_retry_ms = mon ? 0 : last_sweep + backoff;
     uint64_t icon_retry_ms = 0;
     for (;;) {
         bool had_jobs = false;
@@ -599,33 +628,32 @@ void *sni_thread(void *)
             if (j) jobs.pop_front();
             pthread_mutex_unlock(&q_lock);
             if (!j) break;
-            if (!had_jobs && !mon && now_ms() >= mon_retry_ms) {
-                open_mon();
-                mon_retry_ms = mon ? 0 : now_ms() + 5000;
-                if (mon && state_now() > 0)
-                    for (Icon *ic : icons) { if (ic->c) register_icon(ic); else open_icon(ic); }
-            }
+            if (!had_jobs && !mon && now_ms() >= mon_retry_ms)
+                reconnect_mon(now_ms(), backoff, mon_retry_ms, icon_retry_ms);
             had_jobs = true;
             run(*j);
             delete j;
         }
         if (mon && !drain(mon, nullptr)) {
             drop_mon();
-            mon_retry_ms = now_ms() + 5000;
+            mon_retry_ms = now_ms() + backoff;
         }
         for (Icon *ic : icons) {
             if (ic->c && !drain(ic->c, ic)) {
                 close_conn(ic->c);
                 ic->name.clear();
-                if (!icon_retry_ms) icon_retry_ms = now_ms() + 5000;
+                if (!icon_retry_ms) icon_retry_ms = now_ms() + backoff;
             }
         }
         uint64_t now = now_ms();
-        if (!mon && !icons.empty() && now >= mon_retry_ms) {
-            open_mon();
-            mon_retry_ms = mon ? 0 : now + 5000;
-            if (mon && state_now() > 0)
-                for (Icon *ic : icons) { if (ic->c) register_icon(ic); else open_icon(ic); }
+        bool has_waiters = false;
+        pthread_mutex_lock(&reg_lock);
+        has_waiters = !taskbar_waiters.empty();
+        pthread_mutex_unlock(&reg_lock);
+        if (!mon && (!icons.empty() || has_waiters) && now >= mon_retry_ms)
+            reconnect_mon(now, backoff, mon_retry_ms, icon_retry_ms);
+        if (mon && state_now() > 0 && !icon_retry_ms) {
+            for (Icon *ic : icons) if (!ic->c) { icon_retry_ms = now + backoff; break; }
         }
         if (mon && state_now() > 0 && icon_retry_ms && now >= icon_retry_ms) {
             bool any_dead = false;
@@ -635,7 +663,7 @@ void *sni_thread(void *)
                     if (!ic->c) any_dead = true;
                 }
             }
-            icon_retry_ms = any_dead ? now + 5000 : 0;
+            icon_retry_ms = any_dead ? now + backoff : 0;
         }
         if (now - last_sweep >= 2000) {   /* icons of windows that are gone go, as Explorer drops them (GUID icons without one stay) */
             last_sweep = now;
@@ -647,7 +675,16 @@ void *sni_thread(void *)
         int fd;
         if (mon && dbus.get_unix_fd(mon, &fd)) fds.push_back({ fd, POLLIN, 0 });
         for (Icon *ic : icons) if (ic->c && dbus.get_unix_fd(ic->c, &fd)) fds.push_back({ fd, POLLIN, 0 });
-        tt_poll_eintr(fds.data(), fds.size(), icons.empty() ? -1 : 2000);
+        int poll_ms = icons.empty() ? -1 : 2000;
+        if (!mon && (!icons.empty() || has_waiters)) {
+            uint64_t rem = mon_retry_ms > now ? mon_retry_ms - now : 1;
+            if (poll_ms < 0 || rem < (uint64_t)poll_ms) poll_ms = (int)rem;
+        }
+        if (mon && state_now() > 0 && icon_retry_ms) {
+            uint64_t rem = icon_retry_ms > now ? icon_retry_ms - now : 1;
+            if (poll_ms < 0 || rem < (uint64_t)poll_ms) poll_ms = (int)rem;
+        }
+        tt_poll_eintr(fds.data(), fds.size(), poll_ms);
         if (fds[0].revents & POLLIN) { uint64_t v; ssize_t k = read(wake_fd, &v, sizeof v); (void)k; }
     }
     return nullptr;
@@ -672,7 +709,7 @@ void queue(Job *j)
     pthread_mutex_lock(&q_lock);
     jobs.push_back(j);
     pthread_mutex_unlock(&q_lock);
-    uint64_t one = 1; ssize_t k = write(wake_fd, &one, sizeof one); (void)k;
+    wake_thread();
 }
 
 /* the icon's pixels: ARGB32 in network byte order (the tray), RGBA (notification images) */
@@ -731,7 +768,7 @@ BOOL notify(DWORD msg, Req &q)
     }
     size_t at = reg.size();
     for (size_t i = 0; i < reg.size(); i++) if (same_key(reg[i], g, q.guid, q.hwnd, q.id)) { at = i; break; }
-    bool found = at < reg.size(), go = false;
+    bool found = at < reg.size(), go = false, wake = false;
     BOOL ok = FALSE;
     switch (msg) {
     case NIM_ADD_:
@@ -739,6 +776,7 @@ BOOL notify(DWORD msg, Req &q)
         if (watcher_state <= 0) {   /* no notification area: told when one appears */
             bool seen = false; for (HWND h : taskbar_waiters) seen |= h == q.hwnd;
             if (q.hwnd && !seen) taskbar_waiters.push_back(q.hwnd);
+            wake = true;
             break;
         }
         reg.push_back({ q.hwnd, q.id, g, q.guid });
@@ -750,6 +788,7 @@ BOOL notify(DWORD msg, Req &q)
     case NIM_SETVERSION_: ok = go = found && q.level >= 2; break;
     }
     if (go) queue(j);   /* (under reg_lock: two threads' calls on one icon reach the bus in the order answered) */
+    else if (wake) wake_thread();
     pthread_mutex_unlock(&reg_lock);
     if (!go) delete j;
     tt_set_last_error(ok ? 0 : (DWORD)E_FAIL);
