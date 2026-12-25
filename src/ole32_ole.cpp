@@ -19,6 +19,7 @@
 #include "util/com_alloc.h"
 #include "util/k32_alloc.h"
 #include "util/guest_probe.h"
+#include "util/unwind_undo.h"
 #include "com.h"
 #include <vector>
 #include <string>
@@ -450,6 +451,7 @@ HRESULT read_stream(IStorage_ *stg, const WCHAR *name, std::vector<uint8_t> *out
     { tt::AppCall app; hr = stg->OpenStream(name, nullptr, 0x10 /* STGM_READ | STGM_SHARE_EXCLUSIVE */, 0, &s); }
     if (hr < 0 || !s) return hr < 0 ? hr : E_FAIL;
     if (!tt_probe_com_iface(s, 13, true)) { if (tt_probe_com_iface(s, 3, true)) { tt::AppCall app; s->Release(); } return E_INVALIDARG_; }
+    tt::UnwindUndo s_u(s, [](void *p) { if (tt_probe_com_iface(p, 3, true)) { tt::AppCall app; static_cast<IStream_ *>(p)->Release(); } });
     /* up to the stream's size (Stat): the storage may be the program's, whose streams must not be read at their end
      * (bug: 4 KiB reads until one returned nothing) */
     STATSTG_ st = {};
@@ -467,6 +469,7 @@ HRESULT read_stream(IStorage_ *stg, const WCHAR *name, std::vector<uint8_t> *out
         out->insert(out->end(), buf, buf + got);
         if (left != ~0ull) left -= got;
     }
+    s_u.end();
     { tt::AppCall app; s->Release(); }
     return S_OK;
 }
@@ -478,8 +481,10 @@ HRESULT write_stream(IStorage_ *stg, const WCHAR *name, const std::vector<uint8_
     { tt::AppCall app; hr = stg->CreateStream(name, 0x1012 /* STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE */, 0, 0, &s); }
     if (hr < 0 || !s) return hr < 0 ? hr : E_FAIL;
     if (!tt_probe_com_iface(s, 5, true)) { if (tt_probe_com_iface(s, 3, true)) { tt::AppCall app; s->Release(); } return E_INVALIDARG_; }
+    tt::UnwindUndo s_u(s, [](void *p) { if (tt_probe_com_iface(p, 3, true)) { tt::AppCall app; static_cast<IStream_ *>(p)->Release(); } });
     ULONG w = 0;
     { tt::AppCall app; hr = s->Write(data.data(), (ULONG)data.size(), &w); }
+    s_u.end();
     { tt::AppCall app; s->Release(); }
     return hr < 0 ? hr : S_OK;
 }

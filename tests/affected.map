@@ -13532,3 +13532,12 @@ src/com_runtime.cpp                  ^test_h13_w8a_com_mar_1440\b
 src/combase_internal_ext.cpp         ^test_h13_w8a_com_mar_1440\b
 src/combase_winrt_co_ext.cpp         ^test_h13_w8a_com_mar_1440\b
 tests/test_h13_w8a_com_mar_1440.c    ^test_h13_w8a_com_mar_1440\b
+# test_h13_w8b_ole_aut_1440: Hunt-13 Wave 8B (H13O-1, H13O-8, H13O-13, H13O-15, H13O-16, H13O-18)
+src/ole32_ext.cpp                    ^test_h13_w8b_ole_aut_1440\b
+src/ole32_propset.cpp                ^test_h13_w8b_ole_aut_1440\b
+src/ole32_ole1.cpp                   ^test_h13_w8b_ole_aut_1440\b
+src/ole32_ole.cpp                    ^test_h13_w8b_ole_aut_1440\b
+src/oleaut32.cpp                     ^test_h13_w8b_ole_aut_1440\b
+src/oleaut32_ext.cpp                 ^test_h13_w8b_ole_aut_1440\b
+src/oleaut32_typelib.cpp             ^test_h13_w8b_ole_aut_1440\b
+tests/test_h13_w8b_ole_aut_1440.c    ^test_h13_w8b_ole_aut_1440\b

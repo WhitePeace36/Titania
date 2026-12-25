@@ -3000,34 +3000,38 @@ static WINAPI HRESULT tt_OleSavePictureFile(IDispatch *lpdispPicture, BSTR bstrF
         return E_NOINTERFACE;
     }
 
+    tt::UnwindUndo pic_u(pic, [](void *p) { tt::com_release_safe(static_cast<IPicture_ *>(p)); });
     auto csohg = ext_api<HRESULT (WINAPI *)(HANDLE, BOOL, IStream_ **)>("ole32", "CreateStreamOnHGlobal");
-    if (!csohg) { { tt::AppCall app; pic->Release(); } return E_FAIL; }
+    if (!csohg) { pic_u.end(); { tt::AppCall app; pic->Release(); } return E_FAIL; }
     IStream_ *stm = nullptr;
     hr = csohg(nullptr, TRUE, &stm);
-    if (hr < 0) { { tt::AppCall app; pic->Release(); } return hr; }
+    if (hr < 0 || !stm) { pic_u.end(); { tt::AppCall app; pic->Release(); } return hr < 0 ? hr : E_FAIL; }
+    tt::UnwindUndo stm_u(stm, [](void *p) { tt::com_release_safe(static_cast<IStream_ *>(p)); });
     LONG sz = 0;
     { tt::AppCall app; hr = pic->SaveAsFile(stm, TRUE, &sz); }
+    pic_u.end();
     { tt::AppCall app; pic->Release(); }
-    if (hr < 0) { stm->Release(); return hr; }
-    if (sz < 0 || (uint64_t)sz > (64u << 20)) { stm->Release(); return E_FAIL; }
+    if (hr < 0) { stm_u.end(); stm->Release(); return hr; }
+    if (sz < 0 || (uint64_t)sz > (64u << 20)) { stm_u.end(); stm->Release(); return E_FAIL; }
 
     uint8_t *buf = nullptr;
     ULONG got = 0;
     if (sz > 0) {
         buf = (uint8_t *)malloc((size_t)sz);
-        if (!buf) { stm->Release(); return E_OUTOFMEMORY; }
+        if (!buf) { stm_u.end(); stm->Release(); return E_OUTOFMEMORY; }
         stm->Seek(0, 0, nullptr);
         ULONG total = 0;
         while (total < (ULONG)sz) {
             ULONG want = (ULONG)sz - total;
             ULONG n = 0;
             HRESULT rhr = stm->Read(buf + total, want, &n);
-            if (n > want) { free(buf); stm->Release(); return E_FAIL; }
+            if (n > want) { free(buf); stm_u.end(); stm->Release(); return E_FAIL; }
             if (rhr < 0 || n == 0) break;
             total += n;
         }
         got = total;
     }
+    stm_u.end();
     stm->Release();
 
     DWORD e = tt_save_file(bstrFileName, buf, got);
@@ -3476,28 +3480,46 @@ struct CtlTypeDesc {
     std::vector<CtlTypeDesc> inner; /* 1 element for VT_PTR / VT_SAFEARRAY / VT_CARRAY */
     std::vector<SAFEARRAYBOUND> bounds; /* dimensions for VT_CARRAY */
 
-    static CtlTypeDesc from_td(const TYPEDESC *td, int depth = 0)
+    static bool from_td(const TYPEDESC *td, CtlTypeDesc &out, int depth = 0)
     {
-        CtlTypeDesc out;
+        out = CtlTypeDesc{};
         if (!td || depth > 16) {
             out.vt = VT_VOID;
-            return out;
+            return true;
         }
-        out.vt = (VARTYPE)(td->vt & VT_TYPEMASK);
+        if (!tt_mem_readable(td, sizeof(*td))) return false;
+        TYPEDESC local{};
+        memcpy(&local, td, sizeof(local));
+        out.vt = (VARTYPE)(local.vt & VT_TYPEMASK);
         if (out.vt == VT_PTR || out.vt == VT_SAFEARRAY) {
-            if (td->lptdesc) out.inner.push_back(from_td(td->lptdesc, depth + 1));
-            else {
+            if (local.lptdesc) {
+                CtlTypeDesc sub;
+                if (!from_td(local.lptdesc, sub, depth + 1)) return false;
+                out.inner.push_back(std::move(sub));
+            } else {
                 CtlTypeDesc v;
                 v.vt = VT_VOID;
                 out.inner.push_back(v);
             }
         } else if (out.vt == VT_USERDEFINED) {
-            out.hreftype = td->hreftype;
+            out.hreftype = local.hreftype;
         } else if (out.vt == VT_CARRAY) {
-            if (td->lpadesc && td->lpadesc->cDims > 0) {
-                out.inner.push_back(from_td(&td->lpadesc->tdescElem, depth + 1));
-                USHORT nd = td->lpadesc->cDims > 64 ? 64 : td->lpadesc->cDims;
-                out.bounds.assign(td->lpadesc->rgbounds, td->lpadesc->rgbounds + nd);
+            if (local.lpadesc) {
+                if (!tt_mem_readable(local.lpadesc, sizeof(ARRAYDESC))) return false;
+                USHORT cdims = local.lpadesc->cDims;
+                if (cdims > 0) {
+                    USHORT nd = cdims > 64 ? 64 : cdims;
+                    if (!tt_probe_read_array(local.lpadesc->rgbounds, nd, sizeof(SAFEARRAYBOUND))) return false;
+                    CtlTypeDesc elem;
+                    if (!from_td(&local.lpadesc->tdescElem, elem, depth + 1)) return false;
+                    out.inner.push_back(std::move(elem));
+                    out.bounds.assign(local.lpadesc->rgbounds, local.lpadesc->rgbounds + nd);
+                } else {
+                    CtlTypeDesc v;
+                    v.vt = VT_VOID;
+                    out.inner.push_back(v);
+                    out.bounds.push_back(SAFEARRAYBOUND{ 1, 0 });
+                }
             } else {
                 CtlTypeDesc v;
                 v.vt = VT_VOID;
@@ -3505,7 +3527,7 @@ struct CtlTypeDesc {
                 out.bounds.push_back(SAFEARRAYBOUND{ 1, 0 });
             }
         }
-        return out;
+        return true;
     }
 };
 
@@ -3864,16 +3886,21 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     HRESULT WINAPI AddRefTypeInfo(ITypeInfo *pTInfo, HREFTYPE *phRefType) override;
     HRESULT WINAPI AddFuncDesc(UINT index, FUNCDESC *fd) override
     {
-        if (!fd || fd->cParams < 0 || fd->cParams > 1024) return E_INVALIDARG;
-        if (fd->cParamsOpt < -1 || fd->cParamsOpt > fd->cParams) return E_INVALIDARG;
-        if (fd->cParams > 0 && !fd->lprgelemdescParam) return E_INVALIDARG;
-        if (fd->funckind < 0 || fd->funckind > 4) return E_INVALIDARG;
-        int inv = fd->invkind ? fd->invkind : 1;
+        if (!fd) return E_INVALIDARG;
+        if (!tt_mem_readable(fd, sizeof(*fd))) return E_POINTER;
+        FUNCDESC flocal{};
+        memcpy(&flocal, fd, sizeof(flocal));
+        if (flocal.cParams < 0 || flocal.cParams > 1024) return E_INVALIDARG;
+        if (flocal.cParamsOpt < -1 || flocal.cParamsOpt > flocal.cParams) return E_INVALIDARG;
+        if (flocal.cParams > 0 && !flocal.lprgelemdescParam) return E_INVALIDARG;
+        if (flocal.cParams > 0 && !tt_probe_read_array(flocal.lprgelemdescParam, (size_t)flocal.cParams, sizeof(ELEMDESC))) return E_POINTER;
+        if (flocal.funckind < 0 || flocal.funckind > 4) return E_INVALIDARG;
+        int inv = flocal.invkind ? flocal.invkind : 1;
         if (inv != 1 && inv != 2 && inv != 4 && inv != 8) return E_INVALIDARG;
         if ((inv == 4 /* INVOKE_PROPERTYPUT */ || inv == 8 /* INVOKE_PROPERTYPUTREF */) &&
-            (fd->cParams == 0 || (fd->elemdescFunc.tdesc.vt != VT_VOID && fd->elemdescFunc.tdesc.vt != VT_HRESULT)))
+            (flocal.cParams == 0 || (flocal.elemdescFunc.tdesc.vt != VT_VOID && flocal.elemdescFunc.tdesc.vt != VT_HRESULT)))
             return (HRESULT)0x80029C83; /* TYPE_E_INCONSISTENTPROPFUNCS */
-        int fk = fd->funckind;
+        int fk = flocal.funckind;
         {
             tt::ScopedLock l(lock);
             bool kind_ok = false;
@@ -3884,26 +3911,28 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         }
         int sk = ctl_lib_syskind(this);
         uint32_t ptr_sz = (sk == 3 /* SYS_WIN64 */) ? 8u : 4u;
-        if (fd->oVft && (((uint16_t)fd->oVft) % ptr_sz) != 0) return E_INVALIDARG;
+        if (flocal.oVft && (((uint16_t)flocal.oVft) % ptr_sz) != 0) return E_INVALIDARG;
         CtlFunc f = {};
-        f.memid = fd->memid;
-        f.funckind = fd->funckind;
+        f.memid = flocal.memid;
+        f.funckind = flocal.funckind;
         f.invkind = inv;
-        f.callconv = fd->callconv ? fd->callconv : 4;
-        f.cParamsOpt = fd->cParamsOpt;
-        f.oVft = fd->oVft;
-        f.explicit_oVft = (fd->oVft != 0);
-        f.flags = fd->wFuncFlags;
-        f.ret_td = CtlTypeDesc::from_td(&fd->elemdescFunc.tdesc);
-        f.params.reserve((size_t)fd->cParams);
-        for (int i = 0; i < fd->cParams; i++) {
+        f.callconv = flocal.callconv ? flocal.callconv : 4;
+        f.cParamsOpt = flocal.cParamsOpt;
+        f.oVft = flocal.oVft;
+        f.explicit_oVft = (flocal.oVft != 0);
+        f.flags = flocal.wFuncFlags;
+        if (!CtlTypeDesc::from_td(&flocal.elemdescFunc.tdesc, f.ret_td)) return E_POINTER;
+        f.params.reserve((size_t)flocal.cParams);
+        for (int i = 0; i < flocal.cParams; i++) {
             CtlParam p;
-            p.td = CtlTypeDesc::from_td(&fd->lprgelemdescParam[i].tdesc);
-            p.flags = fd->lprgelemdescParam[i].paramdesc.wParamFlags;
-            if ((p.flags & 0x20 /* PARAMFLAG_FHASDEFAULT */) && fd->lprgelemdescParam[i].paramdesc.pparamdescex) {
+            if (!CtlTypeDesc::from_td(&flocal.lprgelemdescParam[i].tdesc, p.td)) return E_POINTER;
+            p.flags = flocal.lprgelemdescParam[i].paramdesc.wParamFlags;
+            if ((p.flags & 0x20 /* PARAMFLAG_FHASDEFAULT */) && flocal.lprgelemdescParam[i].paramdesc.pparamdescex) {
+                PARAMDESCEX *pdex = flocal.lprgelemdescParam[i].paramdesc.pparamdescex;
+                if (!tt_mem_readable(pdex, sizeof(*pdex))) return E_POINTER;
                 auto ov = std::shared_ptr<CtlOwnedVar>(new (std::nothrow) CtlOwnedVar());
                 if (!ov) return E_OUTOFMEMORY;
-                HRESULT hr = tt_VariantCopy(&ov->v, &fd->lprgelemdescParam[i].paramdesc.pparamdescex->varDefaultValue);
+                HRESULT hr = tt_VariantCopy(&ov->v, &pdex->varDefaultValue);
                 if (hr < 0) return hr;
                 if (p.td.vt == VT_INT && ov->v.vt == VT_INT) ov->v.vt = VT_I4;
                 else if (p.td.vt == VT_UINT && ov->v.vt == VT_UINT) ov->v.vt = VT_UI4;
@@ -3935,7 +3964,9 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         {
             ITypeInfo *base_ti = nullptr;
             if (ti_view.GetRefTypeInfo(href, &base_ti) >= 0 && base_ti) {
+                tt::UnwindUndo base_u(base_ti, [](void *p) { tt::com_release_safe(static_cast<ITypeInfo *>(p)); });
                 if (!tt_probe_com_slots(base_ti, { 3, 19 })) {
+                    base_u.end();
                     tt::com_release_safe(base_ti);
                     return E_INVALIDARG;
                 }
@@ -3950,6 +3981,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
                     { tt::AppCall app; base_ti->ReleaseTypeAttr(bta); }
                     if (ok_bta) {
                         if (btk != 3 /* TKIND_INTERFACE */ && btk != 4 /* TKIND_DISPATCH */) {
+                            base_u.end();
                             tt::com_release_safe(base_ti);
                             return (HRESULT)0x8002802A; /* TYPE_E_WRONGTYPEKIND */
                         }
@@ -3960,6 +3992,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
                             mark_disp = true;
                     }
                 }
+                base_u.end();
                 tt::com_release_safe(base_ti);
             }
         }
@@ -3984,8 +4017,12 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     HRESULT WINAPI SetSchema(WCHAR *) override { return S_OK; }
     HRESULT WINAPI AddVarDesc(UINT index, VARDESC *vd) override
     {
-        if (!vd || vd->varkind < 0 || vd->varkind > 3) return E_INVALIDARG;
-        int vk = vd->varkind;
+        if (!vd) return E_INVALIDARG;
+        if (!tt_mem_readable(vd, sizeof(*vd))) return E_POINTER;
+        VARDESC vlocal{};
+        memcpy(&vlocal, vd, sizeof(vlocal));
+        if (vlocal.varkind < 0 || vlocal.varkind > 3) return E_INVALIDARG;
+        int vk = vlocal.varkind;
         {
             tt::ScopedLock l(lock);
             bool ok = false;
@@ -3996,20 +4033,21 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
             if (!ok) return (HRESULT)0x800288BD; /* TYPE_E_BADMODULEKIND */
         }
         CtlVar v = {};
-        v.memid = vd->memid;
-        v.varkind = vd->varkind;
-        v.td = CtlTypeDesc::from_td(&vd->elemdescVar.tdesc);
-        v.flags = vd->wVarFlags;
-        if (vd->varkind == 2 /* VAR_CONST */) {
+        v.memid = vlocal.memid;
+        v.varkind = vlocal.varkind;
+        if (!CtlTypeDesc::from_td(&vlocal.elemdescVar.tdesc, v.td)) return E_POINTER;
+        v.flags = vlocal.wVarFlags;
+        if (vlocal.varkind == 2 /* VAR_CONST */) {
             auto ov = std::shared_ptr<CtlOwnedVar>(new (std::nothrow) CtlOwnedVar());
             if (!ov) return E_OUTOFMEMORY;
-            if (vd->lpvarValue) {
-                HRESULT hr = tt_VariantCopy(&ov->v, vd->lpvarValue);
+            if (vlocal.lpvarValue) {
+                if (!tt_mem_readable(vlocal.lpvarValue, sizeof(VARIANT))) return E_POINTER;
+                HRESULT hr = tt_VariantCopy(&ov->v, vlocal.lpvarValue);
                 if (hr < 0) return hr;
             }
             v.value = std::move(ov);
         } else {
-            v.oInst = vd->oInst;
+            v.oInst = vlocal.oInst;
         }
         {
             tt::ScopedLock l(lock);
@@ -4024,11 +4062,19 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     {
         if (!rgszNames) return E_INVALIDARG;
         if (!cNames || cNames > 1025u) return (HRESULT)0x8002802B;
+        if (!tt_probe_read_array(rgszNames, cNames, sizeof(WCHAR *))) return E_POINTER;
         std::vector<std::pair<bool, std::basic_string<WCHAR>>> names_in;
         names_in.reserve(cNames);
         for (UINT i = 0; i < cNames; i++) {
-            if (rgszNames[i]) names_in.push_back({ true, rgszNames[i] });
-            else names_in.push_back({ false, {} });
+            const WCHAR *nm = nullptr;
+            memcpy(&nm, &rgszNames[i], sizeof(nm));
+            if (nm) {
+                std::basic_string<WCHAR> s;
+                if (!ctl_read_wstr(nm, s)) return E_INVALIDARG;
+                names_in.push_back({ true, std::move(s) });
+            } else {
+                names_in.push_back({ false, {} });
+            }
         }
         tt::ScopedLock l(lock);
         if (index >= funcs.size()) return (HRESULT)0x8002802B;
@@ -4063,7 +4109,8 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     HRESULT WINAPI SetTypeDescAlias(TYPEDESC *p) override
     {
         if (!p) return E_INVALIDARG;
-        CtlTypeDesc td = CtlTypeDesc::from_td(p);
+        CtlTypeDesc td;
+        if (!CtlTypeDesc::from_td(p, td)) return E_POINTER;
         tt::ScopedLock l(lock);
         if (tkind != 6 /* TKIND_ALIAS */) return (HRESULT)0x800288BD; /* TYPE_E_BADMODULEKIND */
         alias_td = std::move(td);
@@ -5879,6 +5926,7 @@ HRESULT WINAPI CreateTypeInfo2Impl::AddRefTypeInfo(ITypeInfo *pTInfo, HREFTYPE *
         if (lib && !lib->try_addref()) lib = nullptr;
     }
     if (!lib) return S_OK;
+    tt::UnwindUndo lib_u(lib, [](void *p) { static_cast<CreateTypeLib2Impl *>(p)->Release(); });
     /* Check if pTInfo belongs to the same CreateTypeLib2 (via IID_ICreateTypeInfo_) */
     bool same_lib = false;
     HREFTYPE out_href = 0;
@@ -5899,13 +5947,14 @@ HRESULT WINAPI CreateTypeInfo2Impl::AddRefTypeInfo(ITypeInfo *pTInfo, HREFTYPE *
         tt::com_release_safe(cti);
     }
     if (!same_lib) {
-        if (!tt_probe_com_slots(pTInfo, { 3, 18, 19 })) { lib->Release(); return E_INVALIDARG; }
+        if (!tt_probe_com_slots(pTInfo, { 3, 18, 19 })) { lib_u.end(); lib->Release(); return E_INVALIDARG; }
         GUID libid = {}, type_guid = {};
         LCID lcid = 0; WORD maj = 0, min = 0;
         ITypeLib *other_tl = nullptr; UINT idx = 0;
         HRESULT gtl_hr;
         { tt::AppCall app; gtl_hr = pTInfo->GetContainingTypeLib(&other_tl, &idx); }
         if (gtl_hr >= 0 && other_tl) {
+            tt::UnwindUndo otl_u(other_tl, [](void *p) { tt::com_release_safe(static_cast<ITypeLib *>(p)); });
             if (tt_probe_com_slots(other_tl, { 7, 12 })) {
                 TLIBATTR *la = nullptr;
                 HRESULT la_hr;
@@ -5917,6 +5966,7 @@ HRESULT WINAPI CreateTypeInfo2Impl::AddRefTypeInfo(ITypeInfo *pTInfo, HREFTYPE *
                     { tt::AppCall app; other_tl->ReleaseTLibAttr(la); }
                 }
             }
+            otl_u.end();
             tt::com_release_safe(other_tl);
         }
         TYPEATTR *ta = nullptr;
@@ -5956,6 +6006,7 @@ HRESULT WINAPI CreateTypeInfo2Impl::AddRefTypeInfo(ITypeInfo *pTInfo, HREFTYPE *
         }
         if (!added) { tt::AppCall app; pTInfo->Release(); }
     }
+    lib_u.end();
     lib->Release();
     if (!tt_poke(phRefType, out_href)) return E_POINTER;
     return S_OK;

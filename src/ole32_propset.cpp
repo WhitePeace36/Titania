@@ -18,6 +18,7 @@
 #include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
 #include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
 #include <pthread.h>
 #include <string.h>
 #include <map>
@@ -1409,27 +1410,35 @@ public:
     }
 };
 
+void unwind_release_unk(void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
+
 /* a new, empty property set in `stm`; nullptr and *hr when it cannot be saved there */
 PropStg *new_set(IStream *stm, IStorage *holder, const GUID &fmtid, const GUID *clsid, DWORD flags, DWORD mode, bool keep_others, HRESULT *hr)
 {
     PropStg *p = new (std::nothrow) PropStg(stm, holder, fmtid, flags, mode);
     if (!p) { *hr = E_OUTOFMEMORY; return nullptr; }
+    tt::UnwindUndo p_u(p, unwind_release_unk);
     if (clsid) p->clsid = *clsid;
     p->cp = (flags & PROPSETFLAG_ANSI) ? acp() : CP_UNICODE;
     p->have_locale = true;
     p->locale = 0x0409;   /* Windows writes PID_LOCALE on newly created property sets */
     if (keep_others) {
         /* the user-defined section next to an existing document summary section */
-        PropStg probe(stm, nullptr, fmtid, 0, STGM_READ);
-        if (probe.load() >= 0) { p->others = std::move(probe.others); p->index = p->others.size(); p->clsid = probe.clsid; }
-        probe.others.clear();
+        PropStg *probe = new (std::nothrow) PropStg(stm, nullptr, fmtid, 0, STGM_READ);
+        if (!probe) { p_u.end(); p->Release(); *hr = E_OUTOFMEMORY; return nullptr; }
+        tt::UnwindUndo probe_u(probe, unwind_release_unk);
+        if (probe->load() >= 0) { p->others = std::move(probe->others); p->index = p->others.size(); p->clsid = probe->clsid; }
+        probe->others.clear();
+        probe_u.end();
+        probe->Release();
         if (fmtid == FMTID_DocSummaryInformation_) {
             /* the document summary section goes first */
             p->index = 0;
             for (size_t i = 0; i < p->others.size(); i++) if (p->others[i].fmtid == FMTID_DocSummaryInformation_) { p->others.erase(p->others.begin() + (ptrdiff_t)i); break; }
         }
     }
-    if ((*hr = p->save()) < 0) { p->Release(); return nullptr; }
+    if ((*hr = p->save()) < 0) { p_u.end(); p->Release(); return nullptr; }
+    p_u.end();
     return p;
 }
 
@@ -1442,8 +1451,10 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumSTATPROPSETSTG }); }
     HRESULT WINAPI Next(ULONG n, STATPROPSETSTG_ *out, ULONG *fetched) override
     {
+        if (fetched && !tt_mem_writable(fetched, sizeof(*fetched))) return E_POINTER;
         if (fetched) *fetched = 0;
         if (!out || (n != 1 && !fetched)) return E_INVALIDARG;
+        if (n && !tt_probe_write_array(out, n, sizeof(*out))) return E_POINTER;
         ULONG k = 0;
         for (; k < n && at < items->size(); k++, at++) out[k] = (*items)[at];
         if (fetched) *fetched = k;
@@ -1454,6 +1465,7 @@ public:
     HRESULT WINAPI Clone(IEnumSTATPROPSETSTG_ **out) override
     {
         if (!out) return E_INVALIDARG;
+        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         SetEnum *e = new (std::nothrow) SetEnum();
         if (!e) return E_OUTOFMEMORY;
@@ -1465,107 +1477,202 @@ class PropSetStg final : public IPropertySetStorage_ {
 public:
     IStorage *stg;
     explicit PropSetStg(IStorage *s) : stg(s) {}
-    ULONG WINAPI AddRef() override { return stg->AddRef(); }
-    ULONG WINAPI Release() override { return stg->Release(); }
+    ULONG WINAPI AddRef() override
+    {
+        if (!stg || !tt_probe_com_slots(stg, {1}, false)) return 0;
+        tt::CallOut app;
+        return stg->AddRef();
+    }
+    ULONG WINAPI Release() override
+    {
+        if (!stg || !tt_probe_com_slots(stg, {2}, false)) return 0;
+        tt::CallOut app;
+        return stg->Release();
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (*piid == IID_IPropertySetStorage) { AddRef(); *out = this; return S_OK; }
-        return stg->QueryInterface(*piid, out);   /* the storage's identity */
+        GUID giid{};
+        if (!tt_probe_read_guid(piid, &giid)) return E_POINTER;
+        if (giid == IID_IPropertySetStorage) { AddRef(); *out = this; return S_OK; }
+        if (!stg || !tt_probe_com_slots(stg, {0}, false)) return E_POINTER;
+        tt::CallOut app;
+        return stg->QueryInterface(giid, out);   /* the storage's identity */
     }
     HRESULT WINAPI Create(const GUID *pfmtid, const GUID *clsid, DWORD flags, DWORD mode, IPropertyStorage_ **out) override
     {
         if (!out) return E_INVALIDARG;
+        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         if (!pfmtid) return E_INVALIDARG;   /* Windows; bug: a fault */
-        const GUID &fmtid = *pfmtid;
+        GUID fmtid{}, cid{};
+        if (!tt_probe_read_guid(pfmtid, &fmtid)) return E_POINTER;
+        if (clsid && !tt_probe_read_guid(clsid, &cid)) return E_POINTER;
+        const GUID *pclsid = clsid ? &cid : nullptr;
         /* PROPSETFLAG_UNBUFFERED is StgCreatePropStg's only (Win11 26100) */
         if (flags & ~(PROPSETFLAG_NONSIMPLE | PROPSETFLAG_ANSI | PROPSETFLAG_CASE_SENSITIVE)) return cfb::STG_E_INVALIDFLAG;
         if ((mode & 0x70) != STGM_SHARE_EXCLUSIVE || (mode & 3) != STGM_READWRITE || (mode & ~(0x73u | STGM_CREATE | STGM_TRANSACTED | STGM_DIRECT)))
             return cfb::STG_E_INVALIDFLAG;
+        if (!stg) return E_POINTER;
         ustr name = fmtid_name(fmtid);
         DWORD sm = STGM_READWRITE | STGM_SHARE_EXCLUSIVE;
         HRESULT hr;
         bool shared = fmtid == FMTID_UserDefinedProperties_ || fmtid == FMTID_DocSummaryInformation_;
         /* STGM_CREATE replaces the set even while it is open: that instance is reverted (Win11 26100) */
-        if ((mode & STGM_CREATE) && !shared) stg->DestroyElement((const WCHAR *)name.c_str());
+        if ((mode & STGM_CREATE) && !shared && tt_probe_com_slots(stg, {12}, false)) {
+            tt::CallOut app;
+            stg->DestroyElement((const WCHAR *)name.c_str());
+        }
         if (flags & PROPSETFLAG_NONSIMPLE) {
+            if (!tt_probe_com_slots(stg, {5}, false)) return E_POINTER;
             IStorage *sub = nullptr;
-            if ((hr = stg->CreateStorage((const WCHAR *)name.c_str(), sm | (mode & STGM_CREATE), 0, 0, &sub)) < 0) return hr;
+            { tt::CallOut app; hr = stg->CreateStorage((const WCHAR *)name.c_str(), sm | (mode & STGM_CREATE), 0, 0, &sub); }
+            if (hr < 0 || !sub) return hr < 0 ? hr : E_FAIL;
+            tt::UnwindUndo sub_u(sub, unwind_release_unk);
+            if (!tt_probe_com_slots(sub, {1, 2, 3}, false)) {
+                sub_u.end();
+                tt::com_release_safe(sub);
+                if (tt_probe_com_slots(stg, {12}, false)) { tt::CallOut app; stg->DestroyElement((const WCHAR *)name.c_str()); }
+                return E_POINTER;
+            }
             IStream *s = nullptr;
             static const WCHAR contents[] = { 'C', 'O', 'N', 'T', 'E', 'N', 'T', 'S', 0 };
-            hr = sub->CreateStream(contents, sm | STGM_CREATE, 0, 0, &s);
-            if (hr >= 0) { *out = new_set(s, sub, fmtid, clsid, flags, mode, false, &hr); s->Release(); }
-            sub->Release();
-            if (hr < 0) stg->DestroyElement((const WCHAR *)name.c_str());
+            { tt::CallOut app; hr = sub->CreateStream(contents, sm | STGM_CREATE, 0, 0, &s); }
+            if (hr >= 0 && s) {
+                tt::UnwindUndo s_u(s, unwind_release_unk);
+                if (!tt_probe_com_slots(s, {1, 2}, false)) hr = E_POINTER;
+                else *out = new_set(s, sub, fmtid, pclsid, flags, mode, false, &hr);
+                s_u.end();
+                tt::com_release_safe(s);
+            } else if (hr >= 0) {
+                hr = E_FAIL;
+            }
+            sub_u.end();
+            tt::com_release_safe(sub);
+            if (hr < 0 && tt_probe_com_slots(stg, {12}, false)) { tt::CallOut app; stg->DestroyElement((const WCHAR *)name.c_str()); }
             return hr < 0 ? hr : S_OK;
         }
         IStream *s = nullptr;
         bool keep = false;
         if (shared) {
             /* the two share a stream: creating one keeps the other */
-            hr = stg->OpenStream((const WCHAR *)name.c_str(), nullptr, sm, 0, &s);
-            if (hr >= 0) {
-                PropStg probe(s, nullptr, fmtid, 0, STGM_READ);
-                if (probe.load() >= 0 && probe.found && !(mode & STGM_CREATE)) { s->Release(); return cfb::STG_E_FILEALREADYEXISTS; }
+            if (!tt_probe_com_slots(stg, {4}, false)) return E_POINTER;
+            { tt::CallOut app; hr = stg->OpenStream((const WCHAR *)name.c_str(), nullptr, sm, 0, &s); }
+            if (hr >= 0 && s) {
+                tt::UnwindUndo s_u(s, unwind_release_unk);
+                if (!tt_probe_com_slots(s, {1, 2}, false)) { s_u.end(); tt::com_release_safe(s); return E_POINTER; }
+                PropStg *probe = new (std::nothrow) PropStg(s, nullptr, fmtid, 0, STGM_READ);
+                if (!probe) { s_u.end(); tt::com_release_safe(s); return E_OUTOFMEMORY; }
+                tt::UnwindUndo probe_u(probe, unwind_release_unk);
+                bool exists = (probe->load() >= 0 && probe->found);
+                probe_u.end();
+                probe->Release();
+                if (exists && !(mode & STGM_CREATE)) { s_u.end(); tt::com_release_safe(s); return cfb::STG_E_FILEALREADYEXISTS; }
+                s_u.end();
                 keep = true;
             } else if (hr == cfb::STG_E_ACCESSDENIED) return hr;   /* the other set of the stream is open (Win11 26100) */
         }
-        if (!s && (hr = stg->CreateStream((const WCHAR *)name.c_str(), sm | (mode & STGM_CREATE), 0, 0, &s)) < 0) return hr;
-        PropStg *p = new_set(s, nullptr, fmtid, clsid, flags, mode, keep, &hr);
-        s->Release();
-        if (!p && !keep) stg->DestroyElement((const WCHAR *)name.c_str());   /* no set that is not one */
+        if (!s) {
+            if (!tt_probe_com_slots(stg, {3}, false)) return E_POINTER;
+            { tt::CallOut app; hr = stg->CreateStream((const WCHAR *)name.c_str(), sm | (mode & STGM_CREATE), 0, 0, &s); }
+            if (hr < 0 || !s) return hr < 0 ? hr : E_FAIL;
+        }
+        tt::UnwindUndo s_u(s, unwind_release_unk);
+        if (!tt_probe_com_slots(s, {1, 2}, false)) {
+            s_u.end();
+            tt::com_release_safe(s);
+            if (!keep && tt_probe_com_slots(stg, {12}, false)) { tt::CallOut app; stg->DestroyElement((const WCHAR *)name.c_str()); }
+            return E_POINTER;
+        }
+        PropStg *p = new_set(s, nullptr, fmtid, pclsid, flags, mode, keep, &hr);
+        s_u.end();
+        tt::com_release_safe(s);
+        if (!p && !keep && tt_probe_com_slots(stg, {12}, false)) { tt::CallOut app; stg->DestroyElement((const WCHAR *)name.c_str()); }   /* no set that is not one */
         *out = p;
         return p ? S_OK : hr;
     }
     HRESULT WINAPI Open(const GUID *pfmtid, DWORD mode, IPropertyStorage_ **out) override
     {
         if (!out) return E_INVALIDARG;
+        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         if (!pfmtid) return E_INVALIDARG;   /* Windows; bug: a fault */
-        const GUID &fmtid = *pfmtid;
+        GUID fmtid{};
+        if (!tt_probe_read_guid(pfmtid, &fmtid)) return E_POINTER;
         if ((mode & 0x70) != STGM_SHARE_EXCLUSIVE || (mode & ~(0x73u | STGM_TRANSACTED | STGM_DIRECT))) return cfb::STG_E_INVALIDFLAG;
+        if (!stg || !tt_probe_com_slots(stg, {4}, false)) return E_POINTER;
         ustr name = fmtid_name(fmtid);
         DWORD sm = (mode & 3) | STGM_SHARE_EXCLUSIVE;
         IStream *s = nullptr;
         IStorage *sub = nullptr;
-        HRESULT hr = stg->OpenStream((const WCHAR *)name.c_str(), nullptr, sm, 0, &s);
+        HRESULT hr;
+        { tt::CallOut app; hr = stg->OpenStream((const WCHAR *)name.c_str(), nullptr, sm, 0, &s); }
         DWORD flags = 0;
-        if (hr == cfb::STG_E_FILENOTFOUND) {
+        tt::UnwindUndo sub_u(nullptr, unwind_release_unk);
+        if (hr == cfb::STG_E_FILENOTFOUND && tt_probe_com_slots(stg, {6}, false)) {
             /* non-simple: a storage with the CONTENTS stream */
             static const WCHAR contents[] = { 'C', 'O', 'N', 'T', 'E', 'N', 'T', 'S', 0 };
-            if (stg->OpenStorage((const WCHAR *)name.c_str(), nullptr, sm, nullptr, 0, &sub) >= 0) {
-                hr = sub->OpenStream(contents, nullptr, sm, 0, &s);
+            HRESULT ohr;
+            { tt::CallOut app; ohr = stg->OpenStorage((const WCHAR *)name.c_str(), nullptr, sm, nullptr, 0, &sub); }
+            if (ohr >= 0 && sub) {
+                sub_u.held(sub);
+                if (!tt_probe_com_slots(sub, {1, 2, 4}, false)) {
+                    sub_u.end();
+                    tt::com_release_safe(sub);
+                    return E_POINTER;
+                }
+                { tt::CallOut app; hr = sub->OpenStream(contents, nullptr, sm, 0, &s); }
                 flags = PROPSETFLAG_NONSIMPLE;
-                if (hr < 0) { sub->Release(); sub = nullptr; }
+                if (hr < 0 || !s) { sub_u.end(); tt::com_release_safe(sub); sub = nullptr; if (hr >= 0) hr = E_FAIL; }
             }
         }
-        if (hr < 0) return hr;
+        if (hr < 0 || !s) {
+            if (sub) { sub_u.end(); tt::com_release_safe(sub); }
+            return hr < 0 ? hr : E_FAIL;
+        }
+        tt::UnwindUndo s_u(s, unwind_release_unk);
+        if (!tt_probe_com_slots(s, {1, 2}, false)) {
+            s_u.end(); tt::com_release_safe(s);
+            if (sub) { sub_u.end(); tt::com_release_safe(sub); }
+            return E_POINTER;
+        }
         PropStg *p = new (std::nothrow) PropStg(s, sub, fmtid, flags, mode);
-        s->Release();
-        if (sub) sub->Release();
+        s_u.end();
+        tt::com_release_safe(s);
+        if (sub) { sub_u.end(); tt::com_release_safe(sub); }
         if (!p) return E_OUTOFMEMORY;
-        if ((hr = p->load()) < 0 || !p->found) { p->Release(); return hr < 0 ? hr : cfb::STG_E_FILENOTFOUND; }
+        tt::UnwindUndo p_u(p, unwind_release_unk);
+        if ((hr = p->load()) < 0 || !p->found) { p_u.end(); p->Release(); return hr < 0 ? hr : cfb::STG_E_FILENOTFOUND; }
+        p_u.end();
         *out = p;
         return S_OK;
     }
     HRESULT WINAPI Delete(const GUID *pfmtid) override
     {
         if (!pfmtid) return E_INVALIDARG;   /* Windows; bug: a fault */
-        const GUID &fmtid = *pfmtid;
+        GUID fmtid{};
+        if (!tt_probe_read_guid(pfmtid, &fmtid)) return E_POINTER;
+        if (!stg) return E_POINTER;
         ustr name = fmtid_name(fmtid);
         IStream *s = nullptr;
-        HRESULT hr = fmtid == FMTID_UserDefinedProperties_
-            ? stg->OpenStream((const WCHAR *)name.c_str(), nullptr, STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, &s) : cfb::STG_E_FILENOTFOUND;
+        HRESULT hr = cfb::STG_E_FILENOTFOUND;
+        if (fmtid == FMTID_UserDefinedProperties_) {
+            if (!tt_probe_com_slots(stg, {4}, false)) return E_POINTER;
+            tt::CallOut app;
+            hr = stg->OpenStream((const WCHAR *)name.c_str(), nullptr, STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, &s);
+        }
         if (hr != cfb::STG_E_FILENOTFOUND) {
             /* simple user-defined set: only its section goes; non-simple (a storage) goes whole like any other set */
-            if (hr < 0) return hr;
+            if (hr < 0 || !s) return hr < 0 ? hr : E_FAIL;
+            tt::UnwindUndo s_u(s, unwind_release_unk);
+            if (!tt_probe_com_slots(s, {1, 2}, false)) { s_u.end(); tt::com_release_safe(s); return E_POINTER; }
             PropStg *p = new (std::nothrow) PropStg(s, nullptr, FMTID_DocSummaryInformation_, 0, STGM_READWRITE);
-            s->Release();
+            s_u.end();
+            tt::com_release_safe(s);
             if (!p) return E_OUTOFMEMORY;
+            tt::UnwindUndo p_u(p, unwind_release_unk);
             hr = p->load();
             if (hr >= 0) {
                 bool had = false;
@@ -1573,30 +1680,46 @@ public:
                 hr = had ? p->save() : cfb::STG_E_FILENOTFOUND;
             }
             p->dirty = false;
+            p_u.end();
             p->Release();
             return hr;
         }
+        if (!tt_probe_com_slots(stg, {12}, false)) return E_POINTER;
+        tt::CallOut app;
         return stg->DestroyElement((const WCHAR *)name.c_str());
     }
     HRESULT WINAPI Enum(IEnumSTATPROPSETSTG_ **out) override
     {
         if (!out) return E_INVALIDARG;
+        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
+        if (!stg || !tt_probe_com_slots(stg, {11}, false)) return E_POINTER;
         IEnumSTATSTG *e = nullptr;
-        HRESULT hr = stg->EnumElements(0, nullptr, 0, &e);
-        if (hr < 0) return hr;
+        HRESULT hr;
+        { tt::CallOut app; hr = stg->EnumElements(0, nullptr, 0, &e); }
+        if (hr < 0 || !e) return hr < 0 ? hr : E_FAIL;
+        tt::UnwindUndo e_u(e, unwind_release_unk);
+        if (!tt_probe_com_slots(e, {2, 3}, false)) { e_u.end(); tt::com_release_safe(e); return E_POINTER; }
         auto items = std::make_shared<std::vector<STATPROPSETSTG_>>();
         STATSTG st;
         ULONG got;
-        while (e->Next(1, &st, &got) == S_OK) {
+        for (;;) {
+            memset(&st, 0, sizeof(st));
+            got = 0;
+            HRESULT nhr;
+            { tt::CallOut app; nhr = e->Next(1, &st, &got); }
+            if (nhr != S_OK) break;
             GUID g;
-            ustr n = wz(st.pwcsName);
+            ustr n;
+            bool ok_name = st.pwcsName && tt_read_guest_wstr(st.pwcsName, n);
             co_free(st.pwcsName);
-            if (n.empty() || n[0] != 5 || name_fmtid(n, &g) < 0) continue;
+            if (!ok_name || n.empty() || n[0] != 5 || name_fmtid(n, &g) < 0) continue;
             IPropertyStorage_ *ps = nullptr;
             STATPROPSETSTG_ s = {};
             if (Open(&g, STGM_READ | STGM_SHARE_EXCLUSIVE, &ps) >= 0 && ps) {
+                tt::UnwindUndo ps_u(ps, unwind_release_unk);
                 ps->Stat(&s);
+                ps_u.end();
                 ps->Release();
             } else {
                 s.fmtid = g;
@@ -1607,7 +1730,8 @@ public:
             }
             items->push_back(s);   /* the user-defined section rides in the document summary stream: Windows lists only the stream */
         }
-        e->Release();
+        e_u.end();
+        tt::com_release_safe(e);
         SetEnum *se = new (std::nothrow) SetEnum();
         if (!se) return E_OUTOFMEMORY;
         se->items = items;
@@ -1655,19 +1779,22 @@ static HRESULT set_stream(tt::IUnknown *unk, DWORD flags, bool create, IStream *
         { tt::AppCall app; hr = unk->QueryInterface(IID_IStorage, (void **)&st); }
         if (hr < 0 || !st) return hr < 0 ? hr : E_NOINTERFACE;
         if (!tt_probe_com_slots(st, { 1u, 2u, create ? 3u : 4u }, false)) { tt::com_release_safe(st); return E_POINTER; }
+        tt::UnwindUndo st_u(st, unwind_release_unk);
         static const WCHAR contents[] = { 'C', 'O', 'N', 'T', 'E', 'N', 'T', 'S', 0 };
         {
             tt::AppCall app;
             hr = create ? st->CreateStream(contents, STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, 0, s)
                         : st->OpenStream(contents, nullptr, STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, s);
         }
-        if (hr < 0 || !*s) { tt::com_release_safe(st); return hr < 0 ? hr : (HRESULT)0x8000FFFF; }
+        if (hr < 0 || !*s) { st_u.end(); tt::com_release_safe(st); return hr < 0 ? hr : (HRESULT)0x8000FFFF; }
         if (!tt_probe_com_slots(*s, {1, 2}, false)) {
             tt::com_release_safe(*s);
             *s = nullptr;
+            st_u.end();
             tt::com_release_safe(st);
             return E_POINTER;
         }
+        st_u.end();
         *holder = st;
         return S_OK;
     }
@@ -1696,7 +1823,9 @@ static WINAPI HRESULT tt_StgCreatePropStg(tt::IUnknown *unk, const GUID *fmtid, 
     IStream *s; IStorage *h;
     HRESULT hr = set_stream(unk, flags, true, &s, &h);
     if (hr < 0) return hr;
+    tt::UnwindUndo s_u(s, unwind_release_unk), h_u(h, unwind_release_unk);
     *out = static_cast<IPropertyStorage_ *>(new_set(s, h, fid, clsid ? &cid : nullptr, flags, STGM_READWRITE | STGM_SHARE_EXCLUSIVE, false, &hr));
+    s_u.end(); h_u.end();
     tt::com_release_safe(s);
     tt::com_release_safe(h);
     return *out ? S_OK : hr;
@@ -1714,11 +1843,15 @@ static WINAPI HRESULT tt_StgOpenPropStg(tt::IUnknown *unk, const GUID *fmtid, DW
     IStream *s; IStorage *h;
     HRESULT hr = set_stream(unk, flags, false, &s, &h);
     if (hr < 0) return hr;
+    tt::UnwindUndo s_u(s, unwind_release_unk), h_u(h, unwind_release_unk);
     PropStg *p = new (std::nothrow) PropStg(s, h, fid, flags & (PROPSETFLAG_NONSIMPLE | PROPSETFLAG_UNBUFFERED), STGM_READWRITE | STGM_SHARE_EXCLUSIVE);
+    s_u.end(); h_u.end();
     tt::com_release_safe(s);
     tt::com_release_safe(h);
     if (!p) return E_OUTOFMEMORY;
-    if ((hr = p->load()) < 0) { p->Release(); return hr; }
+    tt::UnwindUndo p_u(p, unwind_release_unk);
+    if ((hr = p->load()) < 0) { p_u.end(); p->Release(); return hr; }
+    p_u.end();
     *out = static_cast<IPropertyStorage_ *>(p);
     return S_OK;
 }

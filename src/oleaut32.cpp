@@ -16,6 +16,7 @@
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
 #include "util/oleaut_decl.h"
+#include "util/unwind_undo.h"
 #include <atomic>
 #include <math.h>
 #include <new>
@@ -390,9 +391,11 @@ static HRESULT record_copy(const VARIANT *src, VARIANT *out)
     void *p = task_alloc(size ? size : 1);
     if (!p) return E_OUTOFMEMORY;
     memset(p, 0, size ? size : 1);
+    tt::UnwindUndo p_u(p, [](void *x) { task_free(x); });
     { tt::AppCall app; hr = ri->RecordCopy(rec, p); }
-    if (hr < 0) { task_free(p); return hr; }
+    if (hr < 0) { p_u.end(); task_free(p); return hr; }
     { tt::AppCall app; ri->AddRef(); }
+    p_u.end();
     out->rec.pvRecord = p; out->rec.pRecInfo = ri;
     return S_OK;
 }

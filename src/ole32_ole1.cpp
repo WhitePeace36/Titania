@@ -15,8 +15,10 @@
  */
 #include "ole32_storage.h"
 #include "com_moniker.h"
+#include "util/code_ptr.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/unwind_undo.h"
 #include <string.h>
 
 using namespace tt_stg;
@@ -351,7 +353,7 @@ static bool os_get(OLESTREAM_ *os, void *p, DWORD n)
 {
     if (!os || !tt_mem_readable(os, sizeof *os) || !os->lpstbl ||
         !tt_mem_readable(os->lpstbl, sizeof *os->lpstbl) || !os->lpstbl->Get ||
-        !tt_mem_readable((const void *)os->lpstbl->Get, 1))
+        !tt_code_callable((const void *)os->lpstbl->Get))
         return false;
     tt::AppCall app;
     return os->lpstbl->Get(os, p, n) == n;
@@ -394,7 +396,9 @@ static HRESULT os_to_medium(OLESTREAM_ *os, DWORD size, STGMEDIUM_ *med)
         tt_global_free(h);
         return E_OUTOFMEMORY;
     }
+    tt::UnwindUndo h_u(h, [](void *x) { tt_global_unlock(x); tt_global_free(x); });
     bool ok = !size || os_get(os, p, size);
+    h_u.end();
     tt_global_unlock(h);
     if (!ok) { tt_global_free(h); return CONVERT10_E_OLESTREAM_GET_; }
     med->tymed = TYMED_HGLOBAL_;
@@ -414,7 +418,7 @@ static WINAPI HRESULT tt_OleConvertOLESTREAMToIStorageEx(OLESTREAM_ *os, IStorag
         !tt_mem_writable(med, sizeof(*med))) return E_POINTER;
     if (!tt_mem_readable(os, sizeof *os) || !os->lpstbl ||
         !tt_mem_readable(os->lpstbl, sizeof *os->lpstbl) || !os->lpstbl->Get ||
-        !tt_mem_readable((const void *)os->lpstbl->Get, 1)) return E_INVALIDARG;
+        !tt_code_callable((const void *)os->lpstbl->Get)) return E_INVALIDARG;
     if (med->tymed != TYMED_NULL_ && med->tymed != TYMED_ISTREAM_) return DV_E_TYMED_;
     if (med->tymed == TYMED_ISTREAM_ && !med->u.pstm) return DV_E_STGMEDIUM_;
     if (med->tymed == TYMED_ISTREAM_ && !tt_probe_com_slots(med->u.pstm, {4}, false)) return E_POINTER;

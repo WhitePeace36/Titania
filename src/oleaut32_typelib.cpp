@@ -622,12 +622,21 @@ public:
         }
         pthread_mutex_destroy(&lock);
     }
-    void finish()
+    bool finish()
     {
         for (Type &t : L.types) {
-            infos.push_back(new TypeInfoImpl(this, &t, false));
-            ifaces.push_back(t.kind == TKIND_DISPATCH && (t.flags & TYPEFLAG_FDUAL) ? new TypeInfoImpl(this, &t, true) : nullptr);
+            TypeInfoImpl *ti = new (std::nothrow) TypeInfoImpl(this, &t, false);
+            if (!ti) return false;
+            infos.push_back(ti);
+            if (t.kind == TKIND_DISPATCH && (t.flags & TYPEFLAG_FDUAL)) {
+                TypeInfoImpl *iface = new (std::nothrow) TypeInfoImpl(this, &t, true);
+                if (!iface) return false;
+                ifaces.push_back(iface);
+            } else {
+                ifaces.push_back(nullptr);
+            }
         }
+        return true;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -2315,7 +2324,8 @@ HRESULT tt_load_typelib(const WCHAR *file, DWORD regkind, ITypeLib **out)
         }
     }
     if (!tl) {
-        tl = new TypeLibImpl;
+        tl = new (std::nothrow) TypeLibImpl;
+        if (!tl) return E_OUTOFMEMORY;
         HRESULT hr = file_bytes(full, res, tl->L.d);
         Reader rd(tl->L);
         if (hr >= 0 && !rd.parse()) {
@@ -2324,7 +2334,7 @@ HRESULT tt_load_typelib(const WCHAR *file, DWORD regkind, ITypeLib **out)
         }
         if (hr < 0) { delete tl; return hr; }
         tl->L.flags |= 0x8 /* LIBFLAG_FHASDISKIMAGE */;
-        tl->finish();
+        if (!tl->finish()) { delete tl; return E_OUTOFMEMORY; }
         tl->key = key;
         tt::ScopedLock l(cache_lock);
         tl->next = cache_head;
