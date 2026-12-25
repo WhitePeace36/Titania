@@ -9,6 +9,7 @@
  */
 #include "titania.h"
 #include "util/base64.h"
+#include "util/code_ptr.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
@@ -873,9 +874,13 @@ static SCODE copy_props_impl(INT cValues, const SPropValue *lpProps, LPVOID lpDs
     return S_OK;
 }
 
+static constexpr ULONG kMaxMapiTags = 65536u;
+
 static SCODE prop_copy_more_impl(SPropValue *lpDest, const SPropValue *lpSrc, PFN_ALLOCATEMORE lpAllocMore, LPVOID lpObject)
 {
     if (!lpDest || !lpSrc || !lpAllocMore) return MAPI_E_INVALID_PARAMETER;
+    if (lpAllocMore != mapi_alloc_more_cb && !tt_code_callable((const void *)lpAllocMore))
+        return MAPI_E_INVALID_PARAMETER;
     if (!tt_mem_writable(lpDest, sizeof(SPropValue)) || !tt_mem_readable(lpSrc, sizeof(SPropValue)))
         return MAPI_E_INVALID_PARAMETER;
     SPropValue src = *lpSrc;
@@ -1201,15 +1206,16 @@ struct IPropDataImpl final : IPropData_ {
     SCODE call_alloc_(ULONG cb, LPVOID *out) const { tt::AppCall app; return alloc_(cb, out); }
     ULONG call_free_(LPVOID p) const { tt::AppCall app; return free_(p); }
 
-    static bool read_tag_array(SPropTagArray *lpTags, std::vector<ULONG> &out) {
-        if (!lpTags) return true;
-        if (!tt_mem_readable(lpTags, sizeof(ULONG))) return false;
+    static HRESULT read_tag_array(SPropTagArray *lpTags, std::vector<ULONG> &out) {
+        if (!lpTags) return S_OK;
+        if (!tt_mem_readable(lpTags, sizeof(ULONG))) return MAPI_E_INVALID_PARAMETER;
         ULONG c = lpTags->cValues;
         size_t bytes = 0;
-        if (!checked_mul_sz(c, sizeof(ULONG), &bytes)) return false;
-        if (c && !tt_mem_readable(lpTags->aulPropTag, bytes)) return false;
+        if (!checked_mul_sz(c, sizeof(ULONG), &bytes)) return MAPI_E_INVALID_PARAMETER;
+        if (c && !tt_mem_readable(lpTags->aulPropTag, bytes)) return MAPI_E_INVALID_PARAMETER;
+        if (c > kMaxMapiTags) return MAPI_E_NOT_ENOUGH_MEMORY;
         out.assign(lpTags->aulPropTag, lpTags->aulPropTag + c);
-        return true;
+        return S_OK;
     }
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
@@ -1254,7 +1260,7 @@ struct IPropDataImpl final : IPropData_ {
         *lpcValues = 0;
         *lppProps = nullptr;
         std::vector<ULONG> want_tags;
-        if (!read_tag_array(lpTags, want_tags)) return MAPI_E_INVALID_PARAMETER;
+        if (HRESULT rhr = read_tag_array(lpTags, want_tags); rhr != S_OK) return rhr;
 
         /* Snapshot matching properties under mu_ using internal MAPI allocator (never call guest alloc_ under mu_) */
         std::vector<SPropValue *> snap;
@@ -1355,6 +1361,7 @@ struct IPropDataImpl final : IPropData_ {
         size_t pbytes = 0;
         if (!checked_mul_sz(cValues, sizeof(SPropValue), &pbytes)) return MAPI_E_INVALID_PARAMETER;
         if (cValues && (!lpProps || !tt_mem_readable(lpProps, pbytes))) return MAPI_E_INVALID_PARAMETER;
+        if (cValues > kMaxMapiTags) return MAPI_E_NOT_ENOUGH_MEMORY;
 
         /* Clone incoming properties into internal MAPI buffers BEFORE acquiring mu_ */
         std::vector<SPropValue *> staged(cValues, nullptr);
@@ -1432,7 +1439,7 @@ struct IPropDataImpl final : IPropData_ {
         }
         if (!lpTags) return MAPI_E_INVALID_PARAMETER;
         std::vector<ULONG> del_tags;
-        if (!read_tag_array(lpTags, del_tags)) return MAPI_E_INVALID_PARAMETER;
+        if (HRESULT rhr = read_tag_array(lpTags, del_tags); rhr != S_OK) return rhr;
 
         std::vector<SPropProblem> probs;
         std::vector<SPropValue *> to_free;
@@ -1530,7 +1537,7 @@ struct IPropDataImpl final : IPropData_ {
     HRESULT WINAPI HrSetPropAccess(SPropTagArray *lpTags, ULONG *rgulAccess) override {
         if (!lpTags || !rgulAccess) return MAPI_E_INVALID_PARAMETER;
         std::vector<ULONG> tags;
-        if (!read_tag_array(lpTags, tags)) return MAPI_E_INVALID_PARAMETER;
+        if (HRESULT rhr = read_tag_array(lpTags, tags); rhr != S_OK) return rhr;
         size_t abytes = 0;
         if (!checked_mul_sz(tags.size(), sizeof(ULONG), &abytes)) return MAPI_E_INVALID_PARAMETER;
         if (!tags.empty() && !tt_mem_readable(rgulAccess, abytes)) return MAPI_E_INVALID_PARAMETER;
@@ -1588,7 +1595,7 @@ struct IPropDataImpl final : IPropData_ {
         }
         if (!lpTags) return MAPI_E_INVALID_PARAMETER;
         std::vector<ULONG> tags;
-        if (!read_tag_array(lpTags, tags)) return MAPI_E_INVALID_PARAMETER;
+        if (HRESULT rhr = read_tag_array(lpTags, tags); rhr != S_OK) return rhr;
         pthread_mutex_lock(&mu_);
         if (obj_access_ == 1) { pthread_mutex_unlock(&mu_); return MAPI_E_NO_ACCESS; }
         for (ULONG tag : tags) {
@@ -2189,8 +2196,16 @@ static WINAPI SCODE tt_CreateIProp(const GUID *lpInterface, PFN_ALLOCATEBUFFER l
         return MAPI_E_INVALID_PARAMETER;
     *lppPropData = nullptr;
     if (lpReserved) return MAPI_E_INVALID_PARAMETER;
-    if (lpInterface && !(*lpInterface == IID_IMAPIPropData_) && !(*lpInterface == IID_IMAPIProp_) && !(*lpInterface == IID_IUnknown))
-        return E_NOINTERFACE;
+    if ((lpAlloc && !tt_code_callable((const void *)lpAlloc)) ||
+        (lpMore && !tt_code_callable((const void *)lpMore)) ||
+        (lpFree && !tt_code_callable((const void *)lpFree)))
+        return MAPI_E_INVALID_PARAMETER;
+    if (lpInterface) {
+        if (!tt_mem_readable(lpInterface, sizeof(GUID))) return MAPI_E_INVALID_PARAMETER;
+        GUID g; memcpy(&g, lpInterface, sizeof g);
+        if (!(g == IID_IMAPIPropData_) && !(g == IID_IMAPIProp_) && !(g == IID_IUnknown))
+            return E_NOINTERFACE;
+    }
     PFN_ALLOCATEBUFFER a = lpAlloc ? lpAlloc : tt_MAPIAllocateBuffer;
     PFN_ALLOCATEMORE m = lpMore ? lpMore : mapi_alloc_more_cb;
     PFN_FREEBUFFER f = lpFree ? lpFree : tt_MAPIFreeBuffer;
@@ -2770,7 +2785,8 @@ static WINAPI SCODE tt_ScRelocProps(INT cValues, SPropValue *lpProps, LPVOID lpB
 
 static WINAPI SCODE tt_ScDupPropset(INT cValues, SPropValue *lpProps, PFN_ALLOCATEBUFFER lpAlloc, SPropValue **lppNewProps)
 {
-    if (!lpAlloc || !lppNewProps || !tt_mem_writable(lppNewProps, sizeof(void *))) return MAPI_E_INVALID_PARAMETER;
+    if (!lpAlloc || !tt_code_callable((const void *)lpAlloc) || !lppNewProps || !tt_mem_writable(lppNewProps, sizeof(void *)))
+        return MAPI_E_INVALID_PARAMETER;
     *lppNewProps = nullptr;
     ULONG cb = 0;
     SCODE sc = count_props_impl(cValues, lpProps, &cb);
@@ -3383,7 +3399,7 @@ struct MapiTableViewImpl final : IMAPITable_ {
             PFN_CALLERRELEASE cb = rel_cb_;
             ULONG data = rel_data_;
             MapiTableDataImpl *ow = owner_;
-            if (cb && tt_mem_readable((const void *)cb, 1)) {
+            if (cb && tt_code_callable((const void *)cb)) {
                 ref_.store(1, std::memory_order_release); /* pin across guest callback */
                 tt::AppCall app;
                 cb(data, ow, static_cast<IMAPITable_ *>(this));
@@ -3437,6 +3453,7 @@ struct MapiTableViewImpl final : IMAPITable_ {
         size_t bytes = 0;
         if (!checked_mul_sz(c, sizeof(ULONG), &bytes) || (bytes && !tt_mem_readable(lpProps->aulPropTag, bytes)))
             return MAPI_E_INVALID_PARAMETER;
+        if (c > kMaxMapiTags) return MAPI_E_NOT_ENOUGH_MEMORY;
         std::vector<ULONG> nc(lpProps->aulPropTag, lpProps->aulPropTag + c);
         pthread_mutex_lock(&mu_);
         cols_ = std::move(nc);
@@ -3914,7 +3931,7 @@ struct MapiCallbackAdviseSink final : IMAPIAdviseSink_ {
         return r;
     }
     ULONG WINAPI OnNotify(ULONG cNotif, void *lpNotif) override {
-        if (!cb_) return 0;
+        if (!cb_ || !tt_code_callable((const void *)cb_)) return 0;
         AddRef();
         ULONG ret;
         { tt::AppCall app; ret = (ULONG)cb_(ctx_, cNotif, (NOTIFICATION_ *)lpNotif); }
@@ -4010,7 +4027,7 @@ struct IMsgOnIStgImpl final : IMessage_ {
         if (r == 0) {
             PFN_MSGCALLRELEASE cb = rel_cb_;
             ULONG cd = caller_data_;
-            if (cb && tt_mem_readable((const void *)cb, 1)) {
+            if (cb && tt_code_callable((const void *)cb)) {
                 ref_.store(1, std::memory_order_release);
                 tt::AppCall app;
                 cb(cd, static_cast<IMessage_ *>(this));
@@ -5090,6 +5107,7 @@ static WINAPI SCODE tt_CreateTable(const GUID *lpInterface, PFN_ALLOCATEBUFFER l
         size_t bytes = 0;
         if (!checked_mul_sz(c, sizeof(ULONG), &bytes) || (bytes && !tt_mem_readable(lpSPTAView->aulPropTag, bytes)))
             return MAPI_E_INVALID_PARAMETER;
+        if (c > kMaxMapiTags) return MAPI_E_NOT_ENOUGH_MEMORY;
         cols.assign(lpSPTAView->aulPropTag, lpSPTAView->aulPropTag + c);
     }
     MapiTableDataImpl *tbl = new (std::nothrow) MapiTableDataImpl(ulPropTagIndexColumn, cols);
@@ -5126,11 +5144,14 @@ static WINAPI HRESULT tt_HrAddColumnsEx(void *lptbl, SPropTagArray *lpNewCols, P
 {
     if (!tt_probe_com_iface(lptbl, 9, true) || !lpNewCols || !tt_mem_readable(lpNewCols, sizeof(ULONG)))
         return MAPI_E_INVALID_PARAMETER;
-    if (lpfnFilter && !tt_mem_readable((const void *)lpfnFilter, 1)) return MAPI_E_INVALID_PARAMETER;
+    if (lpfnFilter && !tt_code_callable((const void *)lpfnFilter)) return MAPI_E_INVALID_PARAMETER;
+    if ((lpAlloc && !tt_code_callable((const void *)lpAlloc)) || (lpFree && !tt_code_callable((const void *)lpFree)))
+        return MAPI_E_INVALID_PARAMETER;
     ULONG nc = lpNewCols->cValues;
     size_t nbytes = 0;
     if (!checked_mul_sz(nc, sizeof(ULONG), &nbytes) || (nbytes && !tt_mem_readable(lpNewCols->aulPropTag, nbytes)))
         return MAPI_E_INVALID_PARAMETER;
+    if (nc > kMaxMapiTags) return MAPI_E_NOT_ENOUGH_MEMORY;
     PFN_ALLOCATEBUFFER alloc_fn = lpAlloc ? lpAlloc : tt_MAPIAllocateBuffer;
     PFN_FREEBUFFER free_fn = lpFree ? lpFree : tt_MAPIFreeBuffer;
     IMAPITable_ *tbl = (IMAPITable_ *)lptbl;
@@ -5141,6 +5162,11 @@ static WINAPI HRESULT tt_HrAddColumnsEx(void *lptbl, SPropTagArray *lpNewCols, P
     std::vector<ULONG> merged(lpNewCols->aulPropTag, lpNewCols->aulPropTag + nc);
     if (cur && tt_mem_readable(cur, sizeof(ULONG))) {
         ULONG oc = cur->cValues;
+        if (oc > kMaxMapiTags) {
+            tt::AppCall app;
+            free_fn(cur);
+            return MAPI_E_NOT_ENOUGH_MEMORY;
+        }
         size_t obytes = 0;
         if (checked_mul_sz(oc, sizeof(ULONG), &obytes) && (!obytes || tt_mem_readable(cur->aulPropTag, obytes))) {
             for (ULONG i = 0; i < oc; i++) {
@@ -5184,7 +5210,7 @@ static WINAPI HRESULT tt_HrAddColumns(void *lptbl, SPropTagArray *lpNewCols, PFN
 
 static WINAPI HRESULT tt_HrAllocAdviseSink(PFN_NOTIFCALLBACK lpfnCallback, LPVOID lpvContext, void **lppAdviseSink)
 {
-    if (!lpfnCallback || !tt_mem_readable((const void *)lpfnCallback, 1) ||
+    if (!lpfnCallback || !tt_code_callable((const void *)lpfnCallback) ||
         !lppAdviseSink || !tt_mem_writable(lppAdviseSink, sizeof(void *)))
         return MAPI_E_INVALID_PARAMETER;
     *lppAdviseSink = nullptr;
@@ -5325,7 +5351,11 @@ static WINAPI SCODE tt_OpenIMsgOnIStg(void *lpMsgSess, PFN_ALLOCATEBUFFER lpAllo
     if (!lppMsg || !tt_mem_writable(lppMsg, sizeof(void *))) return MAPI_E_INVALID_PARAMETER;
     *lppMsg = nullptr;
     if (!tt_probe_com_iface(lpStg, 3, true)) return MAPI_E_INVALID_PARAMETER;
-    if (lpfRelease && !tt_mem_readable((const void *)lpfRelease, 1)) return MAPI_E_INVALID_PARAMETER;
+    if (lpfRelease && !tt_code_callable((const void *)lpfRelease)) return MAPI_E_INVALID_PARAMETER;
+    if ((lpAlloc && !tt_code_callable((const void *)lpAlloc)) ||
+        (lpMore && !tt_code_callable((const void *)lpMore)) ||
+        (lpFree && !tt_code_callable((const void *)lpFree)))
+        return MAPI_E_INVALID_PARAMETER;
     PFN_ALLOCATEBUFFER a = lpAlloc ? lpAlloc : tt_MAPIAllocateBuffer;
     PFN_ALLOCATEMORE m = lpMore ? lpMore : mapi_alloc_more_cb;
     PFN_FREEBUFFER f = lpFree ? lpFree : tt_MAPIFreeBuffer;
@@ -5348,6 +5378,7 @@ static WINAPI HRESULT tt_SetAttribIMsgOnIStg(LPVOID lpObject, SPropTagArray *lpP
     if (!checked_mul_sz(c, sizeof(ULONG), &bytes)) return MAPI_E_INVALID_PARAMETER;
     if (bytes && (!tt_mem_readable(lpPropTags->aulPropTag, bytes) || !tt_mem_readable(lpPropAttrs->aPropAttr, bytes)))
         return MAPI_E_INVALID_PARAMETER;
+    if (c > kMaxMapiTags) return MAPI_E_NOT_ENOUGH_MEMORY;
     std::vector<ULONG> tags(lpPropTags->aulPropTag, lpPropTags->aulPropTag + c);
     std::vector<ULONG> attrs(lpPropAttrs->aPropAttr, lpPropAttrs->aPropAttr + c);
     pthread_mutex_lock(&g_imsg_mu);
@@ -5368,6 +5399,7 @@ static WINAPI HRESULT tt_GetAttribIMsgOnIStg(LPVOID lpObject, SPropTagArray *lpP
     size_t bytes = 0;
     if (!checked_mul_sz(c, sizeof(ULONG), &bytes) || (bytes && !tt_mem_readable(lpPropTags->aulPropTag, bytes)))
         return MAPI_E_INVALID_PARAMETER;
+    if (c > kMaxMapiTags) return MAPI_E_NOT_ENOUGH_MEMORY;
     std::vector<ULONG> tags(lpPropTags->aulPropTag, lpPropTags->aulPropTag + c);
     LPVOID buf = nullptr;
     ULONG alloc_sz = (ULONG)(offsetof(SPropAttrArray_, aPropAttr) + (c ? c : 1) * sizeof(ULONG));

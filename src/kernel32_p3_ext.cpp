@@ -271,14 +271,15 @@ static uint64_t tx_next_stage_seq() { return s_tx_stage_seq.fetch_add(1, std::me
 static bool tx_copy_file_unix(const char *src, const char *dst, int *err_out = nullptr, bool data = true)
 {
     if (err_out) *err_out = 0;
-    int in_fd = open(src, O_RDONLY | O_CLOEXEC);
+    int in_fd = tt_open_regular_ro(src);
     if (in_fd < 0) { if (err_out) *err_out = errno; return false; }
     struct stat st{};
     tt_btime birth{};
     if (tt_stat_birth(in_fd, "", AT_EMPTY_PATH, &st, &birth)) { if (err_out) *err_out = errno; close(in_fd); return false; }
     const mode_t mode = st.st_mode & 0777u ? st.st_mode & 0777u : 0600u;
     /* writable until the end: a read-only file takes no attribute (bug: a transaction with one failed with ERROR_ACCESS_DENIED) */
-    int out_fd = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode | 0200u);
+    int out_fd;
+    do { out_fd = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode | 0200u); } while (out_fd < 0 && errno == EINTR);
     if (out_fd < 0) {
         int e = errno;
         close(in_fd);
@@ -1048,7 +1049,7 @@ static HANDLE stage_opened(HANDLE h)
     return h;
 }
 static HANDLE tx_create_file_w(const WCHAR *name, DWORD access, DWORD share, void *sa,
-                               DWORD disp, DWORD flags, HANDLE templ, HANDLE tx)
+                               DWORD disp, DWORD flags, HANDLE templ, HANDLE tx, bool from_guest = true)
 {
     tt_ktm::KtmRef<tt_ktm::tx_state> t;
     if (!tx_ref_active(tx, t)) return INVALID_HANDLE_VALUE;
@@ -1057,7 +1058,11 @@ static HANDLE tx_create_file_w(const WCHAR *name, DWORD access, DWORD share, voi
     if (!pCF) return INVALID_HANDLE_VALUE;
     if (!name) return pCF(name, access, share, sa, disp, flags, templ);
     std::u16string wname;
-    if (!tt_probe_copy_wstr(name, wname)) { tt_set_last_error(ERROR_NOACCESS); return INVALID_HANDLE_VALUE; }
+    if (from_guest) {
+        if (!tt_probe_copy_wstr(name, wname)) { tt_set_last_error(ERROR_NOACCESS); return INVALID_HANDLE_VALUE; }
+    } else {
+        wname = wptr_to_u16(name);
+    }
     std::string target_unix, key;
     if (!tx_resolve_unix_path(wname, target_unix, key))
         return pCF((const WCHAR *)wname.c_str(), access, share, sa, disp, flags, templ);
@@ -1261,7 +1266,7 @@ static WINAPI HANDLE tt_CreateFileTransactedA(const char *name, DWORD access, DW
     std::string aname;
     if (!tt_probe_copy_astr(name, aname)) { tt_set_last_error(ERROR_NOACCESS); return INVALID_HANDLE_VALUE; }
     tt::A16 w(aname.c_str());
-    return tx_create_file_w(w.c_str(), access, share, sa, disp, flags, templ, tx);
+    return tx_create_file_w(w.c_str(), access, share, sa, disp, flags, templ, tx, false);
 }
 
 static WINAPI BOOL tt_CreateHardLinkTransactedW(const WCHAR *fname, const WCHAR *existing, void *sa, HANDLE tx)
@@ -1280,7 +1285,7 @@ static WINAPI BOOL tt_CreateHardLinkTransactedA(const char *fname, const char *e
     return pHL ? pHL(fname, existing, sa) : FALSE;
 }
 
-static BOOL tx_delete_file_w(const WCHAR *name, HANDLE tx)
+static BOOL tx_delete_file_w(const WCHAR *name, HANDLE tx, bool from_guest = true)
 {
     tt_ktm::KtmRef<tt_ktm::tx_state> t;
     if (!tx_ref_active(tx, t)) return FALSE;
@@ -1288,7 +1293,11 @@ static BOOL tx_delete_file_w(const WCHAR *name, HANDLE tx)
     auto pDF = k32_fn<BOOL (WINAPI *)(const WCHAR *)>(&s_df, "DeleteFileW");
     if (!name) return pDF ? pDF(name) : FALSE;
     std::u16string wname;
-    if (!tt_probe_copy_wstr(name, wname)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (from_guest) {
+        if (!tt_probe_copy_wstr(name, wname)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    } else {
+        wname = wptr_to_u16(name);
+    }
     std::string target_unix, key;
     if (!tx_resolve_unix_path(wname, target_unix, key))
         return pDF ? pDF((const WCHAR *)wname.c_str()) : FALSE;
@@ -1342,7 +1351,7 @@ static WINAPI BOOL tt_DeleteFileTransactedA(const char *name, HANDLE tx)
     std::string aname;
     if (!tt_probe_copy_astr(name, aname)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     tt::A16 w(aname.c_str());
-    return tx_delete_file_w(w.c_str(), tx);
+    return tx_delete_file_w(w.c_str(), tx, false);
 }
 
 static WINAPI HANDLE tt_FindFirstFileTransactedW(const WCHAR *name, DWORD info_lvl, void *data, DWORD search_op,
@@ -1365,7 +1374,7 @@ static WINAPI HANDLE tt_FindFirstFileTransactedA(const char *name, DWORD info_lv
     return pFF ? pFF(name, info_lvl, data, search_op, filter, flags) : INVALID_HANDLE_VALUE;
 }
 
-static BOOL tx_get_file_attrs_w(const WCHAR *name, DWORD info_lvl, void *info, HANDLE tx)
+static BOOL tx_get_file_attrs_w(const WCHAR *name, DWORD info_lvl, void *info, HANDLE tx, bool from_guest = true)
 {
     if (info_lvl != 0u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt_ktm::KtmRef<tt_ktm::tx_state> t;
@@ -1375,7 +1384,11 @@ static BOOL tx_get_file_attrs_w(const WCHAR *name, DWORD info_lvl, void *info, H
     if (!pGA) return FALSE;
     if (!name) return pGA(name, info_lvl, info);
     std::u16string wname;
-    if (!tt_probe_copy_wstr(name, wname)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (from_guest) {
+        if (!tt_probe_copy_wstr(name, wname)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    } else {
+        wname = wptr_to_u16(name);
+    }
     std::string target_unix, key;
     if (tx_resolve_unix_path(wname, target_unix, key)) {
         std::u16string stage_win;
@@ -1406,19 +1419,24 @@ static WINAPI BOOL tt_GetFileAttributesTransactedA(const char *name, DWORD info_
     std::string aname;
     if (!tt_probe_copy_astr(name, aname)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     tt::A16 w(aname.c_str());
-    return tx_get_file_attrs_w(w.c_str(), info_lvl, info, tx);
+    return tx_get_file_attrs_w(w.c_str(), info_lvl, info, tx, false);
 }
 
 static BOOL tx_move_file_w(const WCHAR *src, const WCHAR *dst, LPPROGRESS_ROUTINE_ prog,
-                           void *data, DWORD flags, HANDLE tx)
+                           void *data, DWORD flags, HANDLE tx, bool from_guest = true)
 {
     tt_ktm::KtmRef<tt_ktm::tx_state> t;
     if (!tx_ref_active(tx, t)) return FALSE;
     if (!src || !dst) return tt_MoveFileWithProgressW(src, dst, prog, data, flags);
     std::u16string wsrc, wdst;
-    if (!tt_probe_copy_wstr(src, wsrc) || !tt_probe_copy_wstr(dst, wdst)) {
-        tt_set_last_error(ERROR_NOACCESS);
-        return FALSE;
+    if (from_guest) {
+        if (!tt_probe_copy_wstr(src, wsrc) || !tt_probe_copy_wstr(dst, wdst)) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
+    } else {
+        wsrc = wptr_to_u16(src);
+        wdst = wptr_to_u16(dst);
     }
     std::string src_unix, src_key, dst_unix, dst_key, dst_name;
     if (tx_resolve_unix_path(wsrc, src_unix, src_key) && !tt_is_stream(src_unix.c_str()) && tx_resolve_unix_path(wdst, dst_unix, dst_key, &dst_name)) {   /* streams: refused below, by MoveFile */
@@ -1456,7 +1474,7 @@ static BOOL tx_move_file_w(const WCHAR *src, const WCHAR *dst, LPPROGRESS_ROUTIN
                     return FALSE;
                 }
                 if (S_ISDIR(src_st.st_mode))
-                    return tt_MoveFileWithProgressW((const WCHAR *)wsrc.c_str(), (const WCHAR *)wdst.c_str(), prog, data, flags);
+                    return move_file_with_progress_impl(wsrc, &wdst, prog, data, flags);
             }
             if (same && src_name == dst_name) return TRUE;
 
@@ -1567,7 +1585,7 @@ static BOOL tx_move_file_w(const WCHAR *src, const WCHAR *dst, LPPROGRESS_ROUTIN
         tt_set_last_error(32 /* ERROR_SHARING_VIOLATION */);
         return FALSE;
     }
-    return tt_MoveFileWithProgressW((const WCHAR *)wsrc.c_str(), (const WCHAR *)wdst.c_str(), prog, data, flags);
+    return move_file_with_progress_impl(wsrc, &wdst, prog, data, flags);
 }
 
 static WINAPI BOOL tt_MoveFileTransactedW(const WCHAR *src, const WCHAR *dst, LPPROGRESS_ROUTINE_ prog,
@@ -1586,7 +1604,7 @@ static WINAPI BOOL tt_MoveFileTransactedA(const char *src, const char *dst, LPPR
         return FALSE;
     }
     tt::A16 ws(asrc.c_str()), wd(adst.c_str());
-    return tx_move_file_w(ws.c_str(), wd.c_str(), prog, data, flags, tx);
+    return tx_move_file_w(ws.c_str(), wd.c_str(), prog, data, flags, tx, false);
 }
 
 static WINAPI BOOL tt_RemoveDirectoryTransactedW(const WCHAR *name, HANDLE tx)

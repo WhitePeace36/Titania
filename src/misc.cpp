@@ -1310,17 +1310,18 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IClassFactory }); }
     HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) override
     {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        GUID g;
+        memcpy(&g, piid, sizeof g);
         if (cls_->create_agg) {
-            if (!out) return E_POINTER;
-            *out = nullptr;
-            const GUID *piid = tt_refiid_ptr(iid);
-            if (!piid) return E_POINTER;
-            if (outer && !(*piid == IID_IUnknown)) return E_NOINTERFACE;
-            return cls_->create_agg(outer, *piid, out);
+            if (outer && !(g == IID_IUnknown)) return E_NOINTERFACE;
+            return cls_->create_agg(outer, g, out);
         }
-        if (out) *out = nullptr;
         if (outer) return CLASS_E_NOAGGREGATION;
-        return cls_->create(iid, out);
+        return cls_->create(g, out);
     }
     HRESULT WINAPI LockServer(BOOL) override { return S_OK; }
 };

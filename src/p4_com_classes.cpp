@@ -14927,16 +14927,22 @@ public:
     HRESULT WINAPI AddTokens(ULONG cTokens, ISpObjectToken_ **pToken) override
     {
         if (cTokens == 0) return S_OK;
+        constexpr ULONG kMaxTokens = 65536u;
         size_t bytes = 0;
         if (!tt::checked_mul((size_t)cTokens, sizeof(ISpObjectToken_ *), &bytes)) return E_INVALIDARG;
         if (!pToken || !tt_mem_readable(pToken, bytes)) return E_INVALIDARG;
+        if (cTokens > kMaxTokens) return E_OUTOFMEMORY;
         std::u16string req;
         pthread_mutex_lock(&mu_);
         if (!initialized_) { pthread_mutex_unlock(&mu_); return SPERR_UNINITIALIZED_; }
+        if (tokens_.size() >= kMaxTokens || cTokens > kMaxTokens - tokens_.size()) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
         req = req_attribs_;
         pthread_mutex_unlock(&mu_);
         std::vector<ComBox<ISpObjectToken_>> add;
-        add.reserve(cTokens);
+        add.reserve(std::min<size_t>(cTokens, 256u));
         for (ULONG i = 0; i < cTokens; i++) {
             if (!pToken[i] || !(req.empty() ? tt_probe_com_slots(pToken[i], {}) : tt_probe_com_slots(pToken[i], {24}))) return E_INVALIDARG;
             if (!req.empty()) {
@@ -14949,6 +14955,10 @@ public:
             add.push_back(adopt_com(pToken[i]));
         }
         pthread_mutex_lock(&mu_);
+        if (tokens_.size() > kMaxTokens || add.size() > kMaxTokens - tokens_.size()) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
         for (auto &b : add) tokens_.push_back(std::move(b));
         pthread_mutex_unlock(&mu_);
         return S_OK;
@@ -17454,6 +17464,8 @@ class SpVoiceObj final : public ISpVoice_ {
     bool joining_ = false;
     bool spawning_ = false;
     bool dead_ = false;
+    std::atomic<bool> joining_unwound_{ false };
+    std::atomic<bool> speaking_unwound_{ false };
     HANDLE worker_ = nullptr;
     DWORD worker_tid_ = 0;
     DWORD speaking_tid_ = 0;
@@ -17474,6 +17486,27 @@ class SpVoiceObj final : public ISpVoice_ {
         if (life_refs_.fetch_sub(1, std::memory_order_acq_rel) == 1)
             delete this;
     }
+    /* Host-only drop for at_end=true undos: never runs ~SpVoiceObj()/guest COM Release on terminator thread. */
+    void drop_life_ref_if_not_last()
+    {
+        uint32_t cur = life_refs_.load(std::memory_order_acquire);
+        while (cur > 1u) {
+            if (life_refs_.compare_exchange_weak(cur, cur - 1u, std::memory_order_acq_rel, std::memory_order_acquire))
+                return;
+        }
+    }
+    static void undo_life_ref(void *p)
+    {
+        if (p) static_cast<SpVoiceObj *>(p)->drop_life_ref();
+    }
+    static void undo_joining_mark(void *p)
+    {
+        if (p) static_cast<SpVoiceObj *>(p)->joining_unwound_.store(true, std::memory_order_release);
+    }
+    static void undo_speaking_mark(void *p)
+    {
+        if (p) static_cast<SpVoiceObj *>(p)->speaking_unwound_.store(true, std::memory_order_release);
+    }
     static DWORD cur_tid()
     {
         auto fn = lookup_fn<DWORD (WINAPI *)(void)>("kernel32", "GetCurrentThreadId");
@@ -17485,9 +17518,10 @@ class SpVoiceObj final : public ISpVoice_ {
         auto *self = static_cast<SpVoiceObj *>(p);
         pthread_mutex_lock(&self->mu_);
         self->joining_ = false;
+        if (!self->joining_unwound_.load(std::memory_order_acquire))
+            self->drop_life_ref_if_not_last();
         pthread_cond_broadcast(&self->cv_);
         pthread_mutex_unlock(&self->mu_);
-        self->drop_life_ref();
     }
     static void undo_speaking(void *p)
     {
@@ -17498,9 +17532,10 @@ class SpVoiceObj final : public ISpVoice_ {
         self->speaking_ = false;
         self->speaking_tid_ = 0;
         self->cur_cancel_.reset();
+        if (!self->speaking_unwound_.load(std::memory_order_acquire))
+            self->drop_life_ref_if_not_last();
         pthread_cond_broadcast(&self->cv_);
         pthread_mutex_unlock(&self->mu_);
-        self->drop_life_ref();
     }
 
     struct SpeakJob {
@@ -17540,7 +17575,9 @@ class SpVoiceObj final : public ISpVoice_ {
     /* Returns with mu_ held. Returns true if idle, false if caller is the active speaker/worker or ExitProcess is active. */
     bool lock_until_idle(bool abort_first)
     {
+        tt::UnwindUndo join_ref_undo(nullptr, undo_life_ref);
         tt::UnwindUndo join_undo(nullptr, undo_joining, /*at_end=*/true);
+        tt::UnwindUndo join_mark_undo(nullptr, undo_joining_mark);
         DWORD me = cur_tid();
         pthread_mutex_lock(&mu_);
         for (;;) {
@@ -17560,8 +17597,11 @@ class SpVoiceObj final : public ISpVoice_ {
                 worker_ = nullptr;
                 worker_tid_ = 0;
                 joining_ = true;
+                joining_unwound_.store(false, std::memory_order_relaxed);
                 add_life_ref();
+                join_ref_undo.held(this);
                 join_undo.held(this);
+                join_mark_undo.held(this);
                 pthread_mutex_unlock(&mu_);
                 using fn_wfso = DWORD (WINAPI *)(HANDLE, DWORD);
                 using fn_ch = BOOL (WINAPI *)(HANDLE);
@@ -17572,7 +17612,9 @@ class SpVoiceObj final : public ISpVoice_ {
                 if (ch) ch(h);
                 pthread_mutex_lock(&mu_);
                 joining_ = false;
+                join_mark_undo.held(nullptr);
                 join_undo.held(nullptr);
+                join_ref_undo.held(nullptr);
                 pthread_cond_broadcast(&cv_);
                 pthread_mutex_unlock(&mu_);
                 drop_life_ref();
@@ -17648,11 +17690,13 @@ class SpVoiceObj final : public ISpVoice_ {
                     wfx.nSamplesPerSec, out_wfx.nSamplesPerSec, wfx.nAvgBytesPerSec,
                     resample, pace);
                 if (site) {
+                    tt::UnwindUndo site_undo(site, [](void *p) { static_cast<SpTTSEngineSiteObj *>(p)->Release(); });
                     if (!job->parsed.frags.empty()) {
                         tt::AppCall app;
                         hr = eng->Speak(job->dwFlags & SPF_NLP_MASK_, fmt, &wfx, &job->parsed.frags[0],
                                         static_cast<ISpTTSEngineSite_ *>(site));
                     }
+                    site_undo.end();
                     site->Release();
                 } else {
                     hr = E_OUTOFMEMORY;
@@ -17666,7 +17710,9 @@ class SpVoiceObj final : public ISpVoice_ {
     {
         auto *job = static_cast<SpeakJob *>(arg);
         SpVoiceObj *self = job->self;
+        tt::UnwindUndo speak_ref_undo(self, undo_life_ref);
         tt::UnwindUndo speak_undo(self, undo_speaking, /*at_end=*/true);
+        tt::UnwindUndo speak_mark_undo(self, undo_speaking_mark);
         {
             pthread_mutex_lock(&self->mu_);
             self->speaking_tid_ = cur_tid();
@@ -17693,7 +17739,9 @@ class SpVoiceObj final : public ISpVoice_ {
         self->speaking_ = false;
         self->speaking_tid_ = 0;
         self->cur_cancel_.reset();
+        speak_mark_undo.end();
         speak_undo.end();
+        speak_ref_undo.end();
         pthread_cond_broadcast(&self->cv_);
         pthread_mutex_unlock(&self->mu_);
 
@@ -18312,7 +18360,9 @@ public:
         }
         job->cancel = std::make_shared<int>(0);
 
+        tt::UnwindUndo speak_ref_undo(nullptr, undo_life_ref);
         tt::UnwindUndo speak_undo(nullptr, undo_speaking, /*at_end=*/true);
+        tt::UnwindUndo speak_mark_undo(nullptr, undo_speaking_mark);
         tt::UnwindUndo job_undo(nullptr, [](void *p) { delete static_cast<SpeakJob *>(p); });
 
         if (!lock_until_idle((dwFlags & SPF_PURGEBEFORESPEAK_) != 0) || dead_) {
@@ -18327,6 +18377,7 @@ public:
         ULONG n = (last_queued_ = 1);
         job->stream_num = n;
         speaking_ = true;
+        speaking_unwound_.store(false, std::memory_order_relaxed);
         running_state_ = 2; /* SPRS_IS_SPEAKING */
         cur_cancel_ = job->cancel;
         if (dwFlags & SPF_ASYNC_) {
@@ -18377,7 +18428,9 @@ public:
         }
         speaking_tid_ = cur_tid();
         add_life_ref();
+        speak_ref_undo.held(this);
         speak_undo.held(this);
+        speak_mark_undo.held(this);
         job_undo.held(job);
         pthread_mutex_unlock(&mu_);
 
@@ -18392,7 +18445,9 @@ public:
         speaking_ = false;
         speaking_tid_ = 0;
         cur_cancel_.reset();
+        speak_mark_undo.end();
         speak_undo.end();
+        speak_ref_undo.end();
         pthread_cond_broadcast(&cv_);
         pthread_mutex_unlock(&mu_);
         drop_life_ref();

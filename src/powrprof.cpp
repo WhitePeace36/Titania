@@ -19,6 +19,7 @@
 #include "titania.h"
 #include "power_events.h"
 #include "util/clock_sync.h"
+#include "util/code_ptr.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
 #include "util/k32_alloc.h"
@@ -1278,12 +1279,7 @@ static WINAPI HRESULT tt_PowerRegisterForEffectivePowerModeNotifications(ULONG v
         else if (guid_eq(g_active_scheme_guid, GUID_POWER_SAVER)) mode = 0; /* BatterySaver */
     }
     *reg_handle = (void *)e;
-    struct MBI_ { void *Base; void *AllocBase; DWORD AllocProt; SIZE_T Size; DWORD State; DWORD Prot; DWORD Type; };
-    typedef SIZE_T (WINAPI *vq_t)(const void *, MBI_ *, SIZE_T);
-    static void *vq_slot_;
-    auto vq = (vq_t)tt_cached_builtin(&vq_slot_, "kernel32", "VirtualQuery");
-    MBI_ mbi = {};
-    if (vq && vq((const void *)cb, &mbi, sizeof mbi) && mbi.State == 0x1000 && (mbi.Prot & 0xF0u) && !(mbi.Prot & 0x100u)) {
+    if (tt_code_callable((const void *)cb)) {
         tt::AppCall app;
         cb(mode, ctx);
     }

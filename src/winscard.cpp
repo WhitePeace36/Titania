@@ -122,7 +122,10 @@ struct SCARD_ATRMASK_ {
 
 static bool read_ansi_str(LPCSTR s, std::string &out, size_t max_len = 4096)
 {
-    return tt_read_guest_astr(s, out, max_len);
+    std::string a;
+    if (!tt_read_guest_astr(s, a, max_len)) return false;
+    out = a.empty() ? std::string() : tt_u16_to_utf8(tt_acp_to_u16(a));
+    return true;
 }
 
 static bool read_wide_to_utf8(LPCWSTR s, std::string &out, size_t max_len = 4096)
@@ -142,7 +145,8 @@ static bool read_multi_ansi(LPCSTR ms, std::vector<std::string> &out)
         size_t len = 0;
         if (!tt_safe_cstrnlen(p, 4096, &len)) return false;
         if (len == 0) return true;
-        out.emplace_back(p, len);
+        std::string a(p, len);
+        out.push_back(tt_u16_to_utf8(tt_acp_to_u16(a)));
         p += len + 1;
     }
     return false;
@@ -312,7 +316,8 @@ static LONG write_multi_string_a(SCARDCONTEXT_ ctx, const std::vector<std::strin
     if (!pcch || !tt_mem_writable(pcch, sizeof(DWORD))) return SCARD_E_INVALID_PARAMETER_;
     std::vector<char> buf;
     for (const auto &s : items) {
-        buf.insert(buf.end(), s.begin(), s.end());
+        std::string a = s.empty() ? std::string() : tt_u16_to_acp(tt_utf8_to_u16(s));
+        buf.insert(buf.end(), a.begin(), a.end());
         buf.push_back('\0');
     }
     if (buf.empty()) buf.push_back('\0');
@@ -395,8 +400,9 @@ static LONG write_multi_string_w(SCARDCONTEXT_ ctx, const std::vector<std::strin
 static LONG write_single_string_a(SCARDCONTEXT_ ctx, const std::string &s, LPSTR dst, LPDWORD pcch)
 {
     if (!pcch || !tt_mem_writable(pcch, sizeof(DWORD))) return SCARD_E_INVALID_PARAMETER_;
-    if (s.size() >= (size_t)SCARD_AUTOALLOCATE_ - 1) return SCARD_E_NO_MEMORY_;
-    DWORD needed = (DWORD)(s.size() + 1);
+    std::string a = s.empty() ? std::string() : tt_u16_to_acp(tt_utf8_to_u16(s));
+    if (a.size() >= (size_t)SCARD_AUTOALLOCATE_ - 1) return SCARD_E_NO_MEMORY_;
+    DWORD needed = (DWORD)(a.size() + 1);
     if (!dst) {
         *pcch = needed;
         return SCARD_S_SUCCESS_;
@@ -407,7 +413,7 @@ static LONG write_single_string_a(SCARDCONTEXT_ ctx, const std::string &s, LPSTR
         void *mem = scard_auto_alloc_locked(ctx, needed);
         pthread_mutex_unlock(&g_scard_lock);
         if (!mem) return SCARD_E_NO_MEMORY_;
-        memcpy(mem, s.c_str(), needed);
+        memcpy(mem, a.c_str(), needed);
         memcpy(dst, &mem, sizeof(void *));
         *pcch = needed;
         return SCARD_S_SUCCESS_;
@@ -417,7 +423,7 @@ static LONG write_single_string_a(SCARDCONTEXT_ ctx, const std::string &s, LPSTR
         return SCARD_E_INSUFFICIENT_BUFFER_;
     }
     if (!tt_mem_writable(dst, needed)) return SCARD_E_INVALID_PARAMETER_;
-    memcpy(dst, s.c_str(), needed);
+    memcpy(dst, a.c_str(), needed);
     *pcch = needed;
     return SCARD_S_SUCCESS_;
 }

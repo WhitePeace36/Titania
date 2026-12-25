@@ -145,7 +145,7 @@ struct LogFile {
     }
     bool open_backup(const std::string &path)
     {
-        fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        do { fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
         if (fd < 0) { err = (errno == ENOENT || errno == ENOTDIR) ? ERROR_FILE_NOT_FOUND : ERROR_ACCESS_DENIED; return false; }
         struct stat st;
         if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size > (off_t)(1u << 30)) {
@@ -171,7 +171,7 @@ struct LogFile {
         for (int tries = 0; tries < 8; tries++) {
             if (!exclusive && !writer) {
                 /* Read-only fast path: O_RDONLY + LOCK_SH allows concurrent readers without serializing on LOCK_EX. */
-                fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+                do { fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
                 if (fd >= 0) {
                     struct stat st, ps;
                     if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size > (off_t)(1u << 30)) { close(); err = ERROR_ACCESS_DENIED; return false; }
@@ -189,7 +189,7 @@ struct LogFile {
                     return false;
                 }
             }
-            fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NONBLOCK, 0600);
+            do { fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NONBLOCK, 0600); } while (fd < 0 && errno == EINTR);
             if (fd < 0) { err = ERROR_ACCESS_DENIED; return false; }
             struct stat st, ps;
             if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size > (off_t)(1u << 30)) { close(); err = ERROR_ACCESS_DENIED; return false; }
@@ -332,7 +332,8 @@ struct LogFile {
         n.CurrentRecordNumber++;
         n.MaxSize = max; n.Retention = retention;
         if (!pwrite_all(fd, rec.data(), rec.size(), at) || !put_header(n)) return ERROR_LOG_FILE_FULL_;
-        if (ftruncate(fd, (off_t)n.EndOffset + (off_t)sizeof(ELFEOF))) {}   /* (the space reclaimed) */
+        int tr;
+        do { tr = ftruncate(fd, (off_t)n.EndOffset + (off_t)sizeof(ELFEOF)); } while (tr < 0 && errno == EINTR);   /* (the space reclaimed) */
         h = n;
         return 0;
     }
@@ -444,8 +445,11 @@ HANDLE open_handle(const char16_t *server, const char16_t *name)
     e->source.assign(name, nlen);
     e->log = log_of(e->source);
     log_limits(e->log, &e->max, &e->retention);
-    int fd = ::open(path_of(e->log).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);   /* (the store must be writable) */
+    int fd;
+    do { fd = ::open(path_of(e->log).c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NONBLOCK, 0600); } while (fd < 0 && errno == EINTR);   /* (the store must be writable) */
     if (fd < 0) { delete e; tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { ::close(fd); delete e; tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
     ::close(fd);
     /* Mirror a backing .evtx file in C:\Windows\System32\winevt\Logs\<log>.evtx (Windows creates it on log open) */
     {
@@ -457,7 +461,8 @@ HANDLE open_handle(const char16_t *server, const char16_t *name)
             char *ldir = tt_win_to_unix("C:\\Windows\\System32\\winevt\\Logs");
             if (ldir) {
                 mkdir(ldir, 0755);
-                int efd = ::open((std::string(ldir) + "/" + safe + ".evtx").c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+                int efd;
+                do { efd = ::open((std::string(ldir) + "/" + safe + ".evtx").c_str(), O_WRONLY | O_CREAT | O_CLOEXEC | O_NONBLOCK, 0644); } while (efd < 0 && errno == EINTR);
                 if (efd >= 0) ::close(efd);
                 free(ldir);
             }
@@ -762,7 +767,10 @@ static BOOL clear_log(HANDLE h, const char16_t *backup)
     ELFHDR n = f.h;
     n.StartOffset = n.EndOffset = 48;
     n.OldestRecordNumber = n.CurrentRecordNumber;   /* numbers go on, as on Vista and later */
-    if (!f.put_header(n) || ftruncate(f.fd, 48 + sizeof(ELFEOF))) { tt_set_last_error(29); return FALSE; }
+    int tr = 0;
+    if (!f.put_header(n)) tr = -1;
+    else { do { tr = ftruncate(f.fd, 48 + sizeof(ELFEOF)); } while (tr < 0 && errno == EINTR); }
+    if (tr != 0) { tt_set_last_error(29); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_ClearEventLogW(HANDLE h, const WCHAR *backup) { return clear_log(h, (const char16_t *)backup); }

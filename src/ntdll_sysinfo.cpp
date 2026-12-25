@@ -31,6 +31,7 @@
 #include "fingerprint.h"
 #include "nt_hook_call.h"
 #include "util/endian.h"
+#include "util/fd_io.h"
 #include "util/guid.h"
 #include "util/pe_view.h"
 #include "util/proc_numbers.h"
@@ -320,7 +321,7 @@ ULONG kmod_checksum(const char *sysroot_path)
     for (int i = 0; i < n; i++) if (rel[i] == '\\') rel[i] = '/';
     char upath[4096];
     if (!*tt_prefix_path(upath, sizeof upath, nullptr, rel)) return 0;
-    int fd = open(upath, O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_regular_ro(upath);
     if (fd < 0) return 0;
     uint8_t hdr[0x400];
     ssize_t r;

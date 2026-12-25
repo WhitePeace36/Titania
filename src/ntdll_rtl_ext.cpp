@@ -2018,16 +2018,25 @@ static const ctx_layout *ctx_layout_of(ULONG flags)
     return nullptr;
 }
 
-static WINAPI NTSTATUS tt_RtlGetExtendedContextLength2(ULONG flags, ULONG *len, ULONG64 compaction_mask)
+static NTSTATUS rtl_get_extended_context_length2_impl(ULONG flags, ULONG *need_out, ULONG64 compaction_mask)
 {
-    NTSTATUS st = ST_SUCCESS;
     const ctx_layout *l = ctx_layout_of(flags);
-    if (!len || !l) return ST_INVALID_PARAMETER;
+    if (!need_out || !l) return ST_INVALID_PARAMETER;
     ULONG need = l->size + kCtxExLen + l->align;   /* room to align the CONTEXT (16, 4) */
     if ((flags & (l->arch | 0x40u)) == (l->arch | 0x40u)) {
         if (!(tt_xstate_flags() & TT_XS_AVX)) return ST_NOT_SUPPORTED;
         need = l->size + kCtxExLen + 63u + xstate_total_size(default_xstate_config(), compaction_mask);
     }
+    *need_out = need;
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_RtlGetExtendedContextLength2(ULONG flags, ULONG *len, ULONG64 compaction_mask)
+{
+    NTSTATUS st = ST_SUCCESS;
+    ULONG need = 0;
+    if (!len) return ST_INVALID_PARAMETER;
+    if ((st = rtl_get_extended_context_length2_impl(flags, &need, compaction_mask)) != ST_SUCCESS) return st;
     if (!tt_probe_write_val(len, need, &st)) return st;
     return ST_SUCCESS;
 }
@@ -2037,11 +2046,11 @@ static WINAPI NTSTATUS tt_RtlGetExtendedContextLength(ULONG flags, ULONG *len)
     return tt_RtlGetExtendedContextLength2(flags, len, ~0ull);
 }
 
-static WINAPI NTSTATUS tt_RtlInitializeExtendedContext2(void *buf, ULONG flags, CONTEXT_EX_ **out_ex, ULONG64 compaction_mask)
+static NTSTATUS rtl_initialize_extended_context2_impl(void *buf, ULONG flags, CONTEXT_EX_ **ex_out, ULONG64 compaction_mask)
 {
     NTSTATUS st = ST_SUCCESS;
     const ctx_layout *l = ctx_layout_of(flags);
-    if (!buf || !out_ex || !l) return ST_INVALID_PARAMETER;
+    if (!buf || !ex_out || !l) return ST_INVALID_PARAMETER;
     bool xstate = (flags & (l->arch | 0x40u)) == (l->arch | 0x40u);
     if (xstate && !(tt_xstate_flags() & TT_XS_AVX)) return ST_NOT_SUPPORTED;
     BYTE *aligned = (BYTE *)(((uintptr_t)buf + l->align) & ~(uintptr_t)l->align);
@@ -2066,6 +2075,16 @@ static WINAPI NTSTATUS tt_RtlInitializeExtendedContext2(void *buf, ULONG flags, 
         ex->XState.Length = 0;
         ex->All.Length = l->size + kCtxExLen;
     }
+    *ex_out = ex;
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_RtlInitializeExtendedContext2(void *buf, ULONG flags, CONTEXT_EX_ **out_ex, ULONG64 compaction_mask)
+{
+    NTSTATUS st = ST_SUCCESS;
+    CONTEXT_EX_ *ex = nullptr;
+    if (!out_ex) return ST_INVALID_PARAMETER;
+    if ((st = rtl_initialize_extended_context2_impl(buf, flags, &ex, compaction_mask)) != ST_SUCCESS) return st;
     if (!tt_probe_write_val(out_ex, ex, &st)) return st;
     return ST_SUCCESS;
 }
@@ -2083,13 +2102,12 @@ static WINAPI void *tt_RtlLocateLegacyContext(CONTEXT_EX_ *ex, ULONG *len)
     return (BYTE *)ex + ex->Legacy.Offset;
 }
 
-static WINAPI void *tt_RtlLocateExtendedFeature2(CONTEXT_EX_ *ex, ULONG feature_id,
-    XSTATE_CONFIGURATION_ *cfg, ULONG *len)
+static void *rtl_locate_extended_feature_impl(CONTEXT_EX_ *ex, ULONG feature_id,
+    const XSTATE_CONFIGURATION_ *cfg, ULONG *len)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!ex || !cfg || feature_id < 2 || feature_id >= 64) return nullptr;
     if (!tt_probe_read_range(ex, sizeof(CONTEXT_EX_), &st)) return nullptr;
-    if (!tt_probe_read_range(cfg, sizeof(XSTATE_CONFIGURATION_), &st)) return nullptr;
     if (ex->XState.Length < sizeof(XSAVE_AREA_HEADER_)) return nullptr;
     ULONG64 bit = 1ull << feature_id;
     if (!(cfg->EnabledFeatures & bit)) return nullptr;
@@ -2104,9 +2122,17 @@ static WINAPI void *tt_RtlLocateExtendedFeature2(CONTEXT_EX_ *ex, ULONG feature_
     return xs + off;
 }
 
+static WINAPI void *tt_RtlLocateExtendedFeature2(CONTEXT_EX_ *ex, ULONG feature_id,
+    XSTATE_CONFIGURATION_ *cfg, ULONG *len)
+{
+    NTSTATUS st = ST_SUCCESS;
+    if (!cfg || !tt_probe_read_range(cfg, sizeof(XSTATE_CONFIGURATION_), &st)) return nullptr;
+    return rtl_locate_extended_feature_impl(ex, feature_id, cfg, len);
+}
+
 static WINAPI void *tt_RtlLocateExtendedFeature(CONTEXT_EX_ *ex, ULONG feature_id, ULONG *len)
 {
-    return tt_RtlLocateExtendedFeature2(ex, feature_id, (XSTATE_CONFIGURATION_ *)default_xstate_config(), len);
+    return rtl_locate_extended_feature_impl(ex, feature_id, default_xstate_config(), len);
 }
 
 static WINAPI void tt_RtlSetExtendedFeaturesMask(CONTEXT_EX_ *ex, ULONG64 mask)
@@ -2198,7 +2224,7 @@ NTSTATUS tt_xstate_copy_context(CONTEXT *dst, DWORD flags, CONTEXT *src) { retur
 /* ---- kernel32's XState layer over these, as kernelbase's (Wine's ntdll exception tests describe Windows') */
 static BOOL xs_fail(NTSTATUS st)
 {
-    tt_set_last_error(st == ST_NOT_SUPPORTED ? ERROR_NOT_SUPPORTED : st == ST_BUFFER_OVERFLOW ? ERROR_MORE_DATA : ERROR_INVALID_PARAMETER);
+    tt_set_last_error(st == ST_NOT_SUPPORTED ? ERROR_NOT_SUPPORTED : st == ST_BUFFER_OVERFLOW ? ERROR_MORE_DATA : st == ST_ACCESS_VIOLATION ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER);
     return FALSE;
 }
 static ULONG64 g_xstate_enabled_features;
@@ -2223,11 +2249,15 @@ static WINAPI __attribute__((no_stack_protector)) ULONG64 tt_RtlGetEnabledExtend
 static WINAPI BOOL tt_InitializeContext2(void *buf, DWORD flags, CONTEXT **ctx, DWORD *len, ULONG64 mask)
 {
     ULONG need = 0;
+    DWORD cap = 0;
+    NTSTATUS st = ST_SUCCESS;
     if (!len) return xs_fail(ST_INVALID_PARAMETER);
-    if (NTSTATUS st = tt_RtlGetExtendedContextLength2(flags, &need, mask)) return xs_fail(st);
-    if (!buf || *len < need) { *len = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!tt_probe_read_val(len, &cap, &st) || !tt_probe_write_range(len, sizeof *len, &st)) return xs_fail(st);
+    if ((st = rtl_get_extended_context_length2_impl(flags, &need, mask)) != ST_SUCCESS) return xs_fail(st);
+    if (!buf || cap < need) { *len = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (ctx && !tt_probe_write_range(ctx, sizeof *ctx, &st)) return xs_fail(st);
     CONTEXT_EX_ *ex = nullptr;
-    if (NTSTATUS st = tt_RtlInitializeExtendedContext2(buf, flags, &ex, mask)) return xs_fail(st);
+    if ((st = rtl_initialize_extended_context2_impl(buf, flags, &ex, mask)) != ST_SUCCESS) return xs_fail(st);
     if (ctx) *ctx = (CONTEXT *)((BYTE *)ex + ex->Legacy.Offset);
     *len = need;
     return TRUE;

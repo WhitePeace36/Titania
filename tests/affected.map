@@ -13922,3 +13922,14 @@ src/anticheat.cpp                    ^test_sib_io_core_1440\b
 src/redist.cpp                       ^test_sib_io_core_1440\b
 src/shell32_ui.cpp                   ^test_sib_io_core_1440\b
 tests/test_sib_io_core_1440.c        ^test_sib_io_core_1440\b
+# test_sib_post106_1440: Push-106 newly unblocked sibling fixes across 9 files
+src/p4_com_classes.cpp               ^test_sib_post106_1440\b
+src/ntdll_rtl_ext.cpp                ^test_sib_post106_1440\b
+src/kernel32_p3_ext.cpp              ^test_sib_post106_1440\b
+src/powrprof.cpp                     ^test_sib_post106_1440\b
+src/misc.cpp                         ^test_sib_post106_1440\b
+src/mapi32.cpp                       ^test_sib_post106_1440\b
+src/winscard.cpp                     ^test_sib_post106_1440\b
+src/eventlog.cpp                     ^test_sib_post106_1440\b
+src/ntdll_sysinfo.cpp                ^test_sib_post106_1440\b
+tests/test_sib_post106_1440.c        ^test_sib_post106_1440\b
