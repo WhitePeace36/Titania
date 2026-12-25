@@ -3564,8 +3564,10 @@ static DWORD byid_call(tt_object *t, int op, DWORD arg, void *ctx, uint32_t size
     return err && rthread_gone(t) ? ERROR_ACCESS_DENIED : err;
 }
 HANDLE tt_spawn_open(DWORD pid);
-static HANDLE rthread_open(DWORD pid, DWORD tid, DWORD access, bool ask)
+static HANDLE rthread_open(DWORD pid, DWORD tid, DWORD access, bool ask, bool inherit = false, const void *sa = nullptr)
 {
+    extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
+    const uint8_t hflags = inherit ? 1u : 0u;
     tt_set_last_error(0);
     HANDLE ph = tt_spawn_open(pid);
     tt::Ref po = ph ? tt::handle(ph, TT_OBJ_PROCESS) : tt::Ref();
@@ -3587,7 +3589,8 @@ static HANDLE rthread_open(DWORD pid, DWORD tid, DWORD access, bool ask)
         }
         if (t) {
             tt_handle_close_if(ph, po.get());
-            HANDLE h = tt_handle_alloc_access(t, access);
+            if (sa) tt_object_created(t, sa);
+            HANDLE h = tt_handle_alloc_flags_access(t, hflags, access);
             if (!h) { tt_object_release(t); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }
             return h;
         }
@@ -3615,13 +3618,14 @@ static HANDLE rthread_open(DWORD pid, DWORD tid, DWORD access, bool ask)
     t->u.thread.tid = tid; t->u.thread.byid = true;
     t->u.thread.machine = is32 > 0 ? 0x14C : is32 == 0 ? 0x8664 : (TT_64 ? 0x8664 : 0x14C);
     t->u.thread.end_fd = -1;
+    if (sa) tt_object_created(t, sa);   /* attach SD before publishing into rthreads_live and handle table */
     test_look_delay();
     if (!rthread_watch(t)) { tt_object_release(t); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-    HANDLE h = tt_handle_alloc_access(t, access);
+    HANDLE h = tt_handle_alloc_flags_access(t, hflags, access);
     if (!h) { tt_object_release(t); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }
     return h;
 }
-HANDLE tt_rthread_open_access(DWORD pid, DWORD tid, DWORD access) { return rthread_open(pid, tid, access, true); }
+HANDLE tt_rthread_open_access(DWORD pid, DWORD tid, DWORD access, bool inherit, const void *sa) { return rthread_open(pid, tid, access, true, inherit, sa); }
 HANDLE tt_rthread_open(DWORD pid, DWORD tid) { return rthread_open(pid, tid, 0, true); }
 HANDLE tt_rthread_open_listed(DWORD pid, DWORD tid) { return rthread_open(pid, tid, 0, false); }
 void tt_rthread_set_ended(tt_object *t, DWORD code) { if (t->type == TT_OBJ_THREAD && !t->u.thread.t) rthread_signal(t, code); }

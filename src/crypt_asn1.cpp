@@ -12,12 +12,14 @@
  * NULL structure, ERROR_FILE_NOT_FOUND for an unknown structure type or encoding.
  */
 #include "crypt_int.h"
+#include "util/code_ptr.h"
 #include "util/filetime.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include "util/reg_set.h"
 #include "util/rwlock.h"
+#include "util/unwind_undo.h"
 #include <wctype.h>
 #include <time.h>
 #include <algorithm>
@@ -2274,9 +2276,25 @@ static bool read_encode_para(ENCODE_PARA *para, void *(WINAPI **alloc_fn)(size_t
     if (cb >= offsetof(ENCODE_PARA, pfnFree) + sizeof(para->pfnFree)) {
         if (!tt_peek_copy(free_fn, &para->pfnFree, sizeof(*free_fn))) return false;
     }
-    if (*alloc_fn && !tt_mem_readable((const void *)*alloc_fn, 1)) return false;
-    if (*free_fn && !tt_mem_readable((const void *)*free_fn, 1)) return false;
+    if (*alloc_fn && !tt_code_callable((const void *)*alloc_fn)) return false;
+    if (*free_fn && !tt_code_callable((const void *)*free_fn)) return false;
     return true;
+}
+
+struct crypt_alloc_undo {
+    BYTE *b;
+    void (WINAPI *free_fn)(void *);
+};
+static void crypt_free_undo(void *p)
+{
+    if (!p) return;
+    auto *u = (crypt_alloc_undo *)p;
+    BYTE *b = u->b;
+    auto fn = u->free_fn;
+    free(u);
+    if (!b) return;
+    if (!fn) tt_heap_free(b);
+    else { tt::AppCall app; fn(b); }
 }
 
 static WINAPI BOOL tt_CryptEncodeObjectEx(DWORD enc, const char *type, const void *info, DWORD flags, ENCODE_PARA *para, void *out, DWORD *len)
@@ -2297,12 +2315,12 @@ static WINAPI BOOL tt_CryptEncodeObjectEx(DWORD enc, const char *type, const voi
         typedef BOOL (WINAPI *encex_t)(DWORD, const char *, const void *, DWORD, ENCODE_PARA *, void *, DWORD *);
         typedef BOOL (WINAPI *enc_t)(DWORD, const char *, const void *, BYTE *, DWORD *);
         if (void *f = installed_coder("CryptDllEncodeObjectEx", enc, type)) {
-            if (!tt_mem_readable(f, 1)) return fail(E_ACCESS_VIOLATION);
+            if (!tt_code_callable(f)) return fail(E_ACCESS_VIOLATION);
             tt::AppCall app;
             return ((encex_t)f)(enc, type, info, flags, para, out, len);
         }
         if (void *f = lookup_nonex_coder("CryptDllEncodeObject", enc, type, true)) {
-            if (!tt_mem_readable(f, 1)) return fail(E_ACCESS_VIOLATION);
+            if (!tt_code_callable(f)) return fail(E_ACCESS_VIOLATION);
             auto fn = (enc_t)f;
             if (!(flags & 0x8000)) {
                 if (!len) return fail(ERROR_INVALID_PARAMETER);
@@ -2313,27 +2331,47 @@ static WINAPI BOOL tt_CryptEncodeObjectEx(DWORD enc, const char *type, const voi
             BOOL ok = FALSE;
             { tt::AppCall app; ok = fn(enc, type, info, nullptr, &need); }
             if (!ok) {
-                if (len) *len = need;
+                if (len) tt_poke(len, need);
                 return FALSE;
             }
             void *(WINAPI *alloc_fn)(size_t) = nullptr;
             void (WINAPI *free_fn)(void *) = nullptr;
             if (!read_encode_para(para, &alloc_fn, &free_fn)) return fail(E_ACCESS_VIOLATION);
+            size_t alloc_sz = need ? need : 1;
             BYTE *b = nullptr;
-            if (alloc_fn) { tt::AppCall app; b = (BYTE *)alloc_fn(need ? need : 1); }
-            else b = (BYTE *)tt_local_alloc(need ? need : 1, false);
+            if (alloc_fn) { tt::AppCall app; b = (BYTE *)alloc_fn(alloc_sz); }
+            else b = (BYTE *)tt_local_alloc(alloc_sz, false);
             if (!b) return fail(14 /* ERROR_OUTOFMEMORY */);
+            if (alloc_fn && !tt_mem_writable(b, alloc_sz)) { if (len) tt_poke(len, (DWORD)0); return fail(E_ACCESS_VIOLATION); }
             DWORD got = need;
-            { tt::AppCall app; ok = fn(enc, type, info, b, &got); }
+            {
+                crypt_alloc_undo *u = (!alloc_fn || free_fn) ? (crypt_alloc_undo *)malloc(sizeof *u) : nullptr;
+                if ((!alloc_fn || free_fn) && !u) {
+                    if (!alloc_fn) tt_heap_free(b);
+                    else { tt::AppCall app; free_fn(b); }
+                    return fail(14 /* ERROR_OUTOFMEMORY */);
+                }
+                if (u) { u->b = b; u->free_fn = alloc_fn ? free_fn : nullptr; }
+                {
+                    tt::UnwindUndo b_undo(u, crypt_free_undo);
+                    tt::AppCall app;
+                    ok = fn(enc, type, info, b, &got);
+                }
+                free(u);
+            }
             if (!ok) {
                 DWORD err = tt_get_last_error();
                 if (!alloc_fn) tt_heap_free(b);
                 else if (free_fn) { tt::AppCall app; free_fn(b); }
-                if (len) *len = got;
+                if (len) tt_poke(len, got);
                 return fail(err);
             }
-            *(BYTE **)out = b;
-            if (len) *len = got;
+            if (!tt_poke_copy(out, &b, sizeof b)) {
+                if (!alloc_fn) tt_heap_free(b);
+                else if (free_fn) { tt::AppCall app; free_fn(b); }
+                return fail(E_ACCESS_VIOLATION);
+            }
+            if (len) tt_poke(len, got);
             return TRUE;
         }
         if (tt_debug) TT_TRACE("CryptEncodeObjectEx: no encoder for %s\n", (uintptr_t)type >> 16 ? type : "(id)");
@@ -2352,13 +2390,29 @@ static WINAPI BOOL tt_CryptEncodeObjectEx(DWORD enc, const char *type, const voi
         void (WINAPI *free_fn)(void *) = nullptr;
         if (!read_encode_para(para, &alloc_fn, &free_fn)) { if (len) *len = 0; return fail(E_ACCESS_VIOLATION); }
         BYTE *b = nullptr;
-        if (alloc_fn) { tt::AppCall app; b = (BYTE *)alloc_fn(alloc_sz); }
+        if (alloc_fn) {
+            auto *op = new (std::nothrow) std::vector<BYTE>(std::move(o));
+            if (!op) { if (len) *len = 0; return fail(14 /* ERROR_OUTOFMEMORY */); }
+            {
+                tt::UnwindUndo o_undo(op, [](void *p) { delete (std::vector<BYTE> *)p; }, true);
+                tt::AppCall app;
+                b = (BYTE *)alloc_fn(alloc_sz);
+            }
+            o = std::move(*op);
+            delete op;
+        }
         else b = (BYTE *)tt_local_alloc(alloc_sz, false);
-        if (!b) { if (len) *len = 0; return fail(14 /* ERROR_OUTOFMEMORY */); }
-        if (alloc_fn && !tt_mem_writable(b, alloc_sz)) { if (len) *len = 0; return fail(E_ACCESS_VIOLATION); }   /* the program's allocator */
+        if (!b) { if (len) tt_poke(len, (DWORD)0); return fail(14 /* ERROR_OUTOFMEMORY */); }
+        if (alloc_fn && !tt_mem_writable(b, alloc_sz)) { if (len) tt_poke(len, (DWORD)0); return fail(E_ACCESS_VIOLATION); }   /* the program's allocator */
         if (!o.empty()) memcpy(b, o.data(), o.size());
-        *(BYTE **)out = b;
-        if (len) *len = (DWORD)o.size();
+        size_t osz = o.size();
+        o = {};
+        if (!tt_poke_copy(out, &b, sizeof b)) {
+            if (!alloc_fn) tt_heap_free(b);
+            else if (free_fn) { tt::AppCall app; free_fn(b); }
+            return fail(E_ACCESS_VIOLATION);
+        }
+        if (len) tt_poke(len, (DWORD)osz);
         return TRUE;
     }
     DWORD cap = out && len ? *len : 0;   /* read once: the program may change *len meanwhile (memcpy past o) */
@@ -2389,12 +2443,12 @@ static WINAPI BOOL tt_CryptDecodeObjectEx(DWORD enc, const char *type, const BYT
         typedef BOOL (WINAPI *decex_t)(DWORD, const char *, const BYTE *, DWORD, DWORD, ENCODE_PARA *, void *, DWORD *);
         typedef BOOL (WINAPI *dec_t)(DWORD, const char *, const BYTE *, DWORD, DWORD, void *, DWORD *);
         if (void *f = installed_coder("CryptDllDecodeObjectEx", enc, type)) {
-            if (!tt_mem_readable(f, 1)) return fail(E_ACCESS_VIOLATION);
+            if (!tt_code_callable(f)) return fail(E_ACCESS_VIOLATION);
             tt::AppCall app;
             return ((decex_t)f)(enc, type, d, n, flags, para, out, len);
         }
         if (void *f = lookup_nonex_coder("CryptDllDecodeObject", enc, type, false)) {
-            if (!tt_mem_readable(f, 1)) return fail(E_ACCESS_VIOLATION);
+            if (!tt_code_callable(f)) return fail(E_ACCESS_VIOLATION);
             auto fn = (dec_t)f;
             DWORD sub_flags = flags & ~0x8000u;
             if (!(flags & 0x8000)) {
@@ -2409,20 +2463,40 @@ static WINAPI BOOL tt_CryptDecodeObjectEx(DWORD enc, const char *type, const BYT
             void *(WINAPI *alloc_fn)(size_t) = nullptr;
             void (WINAPI *free_fn)(void *) = nullptr;
             if (!read_encode_para(para, &alloc_fn, &free_fn)) return fail(E_ACCESS_VIOLATION);
+            size_t alloc_sz = need ? need : 1;
             BYTE *b = nullptr;
-            if (alloc_fn) { tt::AppCall app; b = (BYTE *)alloc_fn(need ? need : 1); }
-            else b = (BYTE *)tt_local_alloc(need ? need : 1, true);
+            if (alloc_fn) { tt::AppCall app; b = (BYTE *)alloc_fn(alloc_sz); }
+            else b = (BYTE *)tt_local_alloc(alloc_sz, true);
             if (!b) return fail(14 /* ERROR_OUTOFMEMORY */);
+            if (alloc_fn && !tt_mem_writable(b, alloc_sz)) { if (len) tt_poke(len, (DWORD)0); return fail(E_ACCESS_VIOLATION); }
             DWORD got = need;
-            { tt::AppCall app; ok = fn(enc, type, d, n, sub_flags, b, &got); }
+            {
+                crypt_alloc_undo *u = (!alloc_fn || free_fn) ? (crypt_alloc_undo *)malloc(sizeof *u) : nullptr;
+                if ((!alloc_fn || free_fn) && !u) {
+                    if (!alloc_fn) tt_heap_free(b);
+                    else { tt::AppCall app; free_fn(b); }
+                    return fail(14 /* ERROR_OUTOFMEMORY */);
+                }
+                if (u) { u->b = b; u->free_fn = alloc_fn ? free_fn : nullptr; }
+                {
+                    tt::UnwindUndo b_undo(u, crypt_free_undo);
+                    tt::AppCall app;
+                    ok = fn(enc, type, d, n, sub_flags, b, &got);
+                }
+                free(u);
+            }
             if (!ok) {
                 DWORD err = tt_get_last_error();
                 if (!alloc_fn) tt_heap_free(b);
                 else if (free_fn) { tt::AppCall app; free_fn(b); }
                 return fail(err);
             }
-            *(BYTE **)out = b;
-            if (len) *len = got;
+            if (!tt_poke_copy(out, &b, sizeof b)) {
+                if (!alloc_fn) tt_heap_free(b);
+                else if (free_fn) { tt::AppCall app; free_fn(b); }
+                return fail(E_ACCESS_VIOLATION);
+            }
+            if (len) tt_poke(len, got);
             tt_set_last_error(0);
             return TRUE;
         }
@@ -2469,18 +2543,27 @@ static WINAPI BOOL tt_CryptDecodeObjectEx(DWORD enc, const char *type, const BYT
         void (WINAPI *free_fn)(void *) = nullptr;
         if (!read_encode_para(para, &alloc_fn, &free_fn)) { if (len) *len = 0; return fail(E_ACCESS_VIOLATION); }
         BYTE *b = nullptr;
-        if (alloc_fn) { tt::AppCall app; b = (BYTE *)alloc_fn(need); }
+        if (alloc_fn) {
+            tt::UnwindUndo snap_undo(heap_snap.get(), [](void *p) { delete[] (BYTE *)p; }, true);
+            tt::AppCall app;
+            b = (BYTE *)alloc_fn(need);
+        }
         else b = (BYTE *)tt_local_alloc(need ? need : 1, true);
-        if (!b) { if (len) *len = 0; return fail(14 /* ERROR_OUTOFMEMORY */); }
-        if (alloc_fn && need && !tt_mem_writable(b, need)) { if (len) *len = 0; return fail(E_ACCESS_VIOLATION); }
+        if (!b) { if (len) tt_poke(len, (DWORD)0); return fail(14 /* ERROR_OUTOFMEMORY */); }
+        if (alloc_fn && need && !tt_mem_writable(b, need)) { if (len) tt_poke(len, (DWORD)0); return fail(E_ACCESS_VIOLATION); }
         size_t out_need = need;
         if (!run_decoder(cd, src, n, flags, b, need, &out_need, &err)) {
+            heap_snap.reset();
             if (!alloc_fn) tt_global_free(b); else if (free_fn) { tt::AppCall app; free_fn(b); }
-            if (len) *len = 0;
+            if (len) tt_poke(len, (DWORD)0);
             return fail(err);
         }
-        *(BYTE **)out = b;
-        if (len) *len = (DWORD)out_need;
+        heap_snap.reset();
+        if (!tt_poke_copy(out, &b, sizeof b)) {
+            if (!alloc_fn) tt_global_free(b); else if (free_fn) { tt::AppCall app; free_fn(b); }
+            return fail(E_ACCESS_VIOLATION);
+        }
+        if (len) tt_poke(len, (DWORD)out_need);
         tt_set_last_error(0);
         return TRUE;
     }
@@ -2790,18 +2873,20 @@ typedef BOOL (WINAPI *enum_oid_info_cb)(const OID_INFO_ *pInfo, void *pvArg);
 static WINAPI BOOL tt_CryptEnumOIDInfo(DWORD group, DWORD flags, void *arg, enum_oid_info_cb cb)
 {
     (void)flags;
-    if (!cb || !tt_mem_readable((const void *)cb, 1)) return fail(E_INVALIDARG_);
+    if (!cb || !tt_code_callable((const void *)cb)) return fail(E_INVALIDARG_);
     pthread_once(&oid_once, oid_init);
     group &= 0xFFFF;
-    std::vector<const OID_INFO_ *> snap;
+    std::unique_ptr<std::vector<const OID_INFO_ *>> snap(new (std::nothrow) std::vector<const OID_INFO_ *>());
+    if (!snap) return fail(14 /* ERROR_OUTOFMEMORY */);
     {
         tt::ScopedRdLock lk(oid_info_lock);
-        snap.reserve(oid_infos->size());
+        snap->reserve(oid_infos->size());
         for (oid_info_entry *ep : *oid_infos) {
-            if (!group || ep->info.dwGroupId == group) snap.push_back(&ep->info);
+            if (!group || ep->info.dwGroupId == group) snap->push_back(&ep->info);
         }
     }
-    for (const OID_INFO_ *info : snap) {
+    tt::UnwindUndo snap_undo(snap.get(), [](void *p) { delete (std::vector<const OID_INFO_ *> *)p; }, true);
+    for (const OID_INFO_ *info : *snap) {
         BOOL cont = FALSE;
         { tt::AppCall app; cont = cb(info, arg); }
         if (!cont) return FALSE;
