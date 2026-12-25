@@ -32,7 +32,7 @@
 #include <new>
 
 using namespace tt_mfattr;
-extern bool tt_process_in_exit_process(void);   /* process_thread.cpp */
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 
 /* ---- MFPlay GUIDs (mfplay.h) ---- */
 TT_GUID(IID_IMFPMediaPlayer, 0xa714590a, 0x58af, 0x430a, 0x85, 0xbf, 0x44, 0xf5, 0xec, 0x83, 0x8d, 0x85);
@@ -2521,7 +2521,7 @@ public:
             }
         }
         /* here, so that the file is closed when it returns; the worker may be in a callback. Not in DLL_PROCESS_DETACH: the threads are gone */
-        if (!tt_process_in_exit_process()) teardown_session(true);
+        if (!tt_process_only_exiter()) teardown_session(true);
         for (auto &c : drop_cmds) release_cmd(c);
         for (auto &q : drop_events) if (q.item) q.item->Release();
         drop_cb.reset();

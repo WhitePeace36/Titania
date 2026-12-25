@@ -12189,3 +12189,12 @@ src/kernelbase_appmodel_ext.cpp      ^test_startup_oom_1440\b
 src/hostlibs.cpp                     ^test_startup_oom_1440\b
 gen/gen_hostlibs.py                  ^test_startup_oom_1440\b
 tests/test_startup_oom_1440.c        ^test_startup_oom_1440\b
+# test_media_xinput_1440: MV-YV12, XIN-1, EXIT-SIB-1
+src/mftransform.cpp                  ^test_media_xinput_1440\b
+src/xinput.cpp                       ^test_media_xinput_1440\b
+src/mfengine.cpp                     ^test_media_xinput_1440\b
+src/mfplay.cpp                       ^test_media_xinput_1440\b
+src/mfsession.cpp                    ^test_media_xinput_1440\b
+src/mfwriter.cpp                     ^test_media_xinput_1440\b
+src/wmvcore.cpp                      ^test_media_xinput_1440\b
+tests/test_media_xinput_1440.c       ^test_media_xinput_1440\b

@@ -862,8 +862,8 @@ void apply_filter_locked(const tt_si_policy &pol, std::shared_ptr<const tt_si_so
         bool hide = tt_si_device_hidden(pol, TT_SI_EVDEV, p->vendor, p->product, p->name.c_str(), true);
         if (hide && !p->hidden) {
             p->hidden = true;
+            stop_pad_rumble_locked(*p, rjobs);
             if (p->slot >= 0) {
-                stop_pad_rumble_locked(*p, rjobs);
                 int s = p->slot;
                 xi.slot[s] = nullptr;
                 p->slot = -1;
@@ -1069,7 +1069,7 @@ void *input_thread(void *)
         RumbleJobs rjobs;
         /* the Steam overlay opened or closed (seen within one wait): motors off, or the game's vibration again */
         uint32_t ov = __atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED);
-        if (ov != xi.overlay_seen) { xi.overlay_seen = ov; for (Pad *p : xi.pads) rumble_locked(*p, rjobs); }
+        if (ov != xi.overlay_seen) { xi.overlay_seen = ov; for (Pad *p : xi.pads) if (!p->hidden) rumble_locked(*p, rjobs); }
         for (Pad *p : xi.pads) {
             if (p->ff_pend && !p->ff_busy) {
                 if (now - p->ff_sent_at >= RUMBLE_MIN_MS) send_rumble_locked(*p, p->ff_ps, p->ff_pw, rjobs);
@@ -1217,9 +1217,9 @@ Pad *pad_locked(DWORD i)
     pthread_mutex_lock(&xi.lock);
     return i < 4 && !xi.xinput_off ? xi.slot[i] : nullptr;
 }
-Pad *by_id_locked(uint32_t id)
+Pad *by_id_locked(uint32_t id, bool allow_hidden = false)
 {
-    for (Pad *p : xi.pads) if (p->id == id) return p;
+    for (Pad *p : xi.pads) if (p->id == id) return (!allow_hidden && p->hidden) ? nullptr : p;
     return nullptr;
 }
 void fill_info(const Pad &p, tt_joy_info *o)
@@ -1485,7 +1485,7 @@ void *battery_thread(void *)
             bool ok = read_supply(t.second, &bi, &st) && bi.full > 0;
             int pct = ok ? (int)((long long)bi.remaining * 100 / bi.full) : -1;
             pthread_mutex_lock(&xi.lock);
-            Pad *p = by_id_locked(t.first);
+            Pad *p = by_id_locked(t.first, true);
             if (p) {
                 if (ok) { p->bat_info = bi; p->bat_has_info = true; }
                 else p->bat_has_info = false;
@@ -1546,6 +1546,7 @@ static WINAPI DWORD tt_XInputGetBatteryInformation(DWORD i, BYTE type, XINPUT_BA
 }
 bool tt_joy_xinput_battery(uint32_t id, uint8_t *type, uint8_t *level)
 {
+    if (__builtin_expect(filter_env_stale(), 0)) refresh_filter(false);
     pthread_mutex_lock(&xi.lock);
     Pad *p = by_id_locked(id);
     bool kick = p && battery_locked(*p, type, level);
@@ -1558,6 +1559,7 @@ bool tt_joy_xinput_battery(uint32_t id, uint8_t *type, uint8_t *level)
 bool tt_joy_battery_cached(uint32_t id, tt_joy_battery_info *out)
 {
     if (!out) return false;
+    if (__builtin_expect(filter_env_stale(), 0)) refresh_filter(false);
     pthread_mutex_lock(&xi.lock);
     Pad *p = by_id_locked(id);
     if (!p) { pthread_mutex_unlock(&xi.lock); return false; }
@@ -1674,7 +1676,7 @@ static WINAPI void tt_XInputEnable(BOOL e)
         }
     }
     for (int i = 0; i < 4; i++) publish(i);
-    for (Pad *p : xi.pads) rumble_locked(*p, rjobs);   /* disabling stops motors; enabling restores the last vibration */
+    for (Pad *p : xi.pads) if (!p->hidden) rumble_locked(*p, rjobs);   /* disabling stops motors; enabling restores the last vibration */
     pthread_mutex_unlock(&xi.lock);
     run_rumble_jobs(rjobs);
 }
@@ -1756,13 +1758,13 @@ bool tt_joy_info_of(uint32_t id, tt_joy_info *out)
 {
     lock_filtered();
     Pad *p = by_id_locked(id);
-    if (p && p->hidden) p = nullptr;
     if (p && out) fill_info(*p, out);
     pthread_mutex_unlock(&xi.lock);
     return p != nullptr;
 }
 bool tt_joy_state(uint32_t id, int *abs, uint8_t *keys)
 {
+    if (__builtin_expect(filter_env_stale(), 0)) refresh_filter(false);
     pthread_mutex_lock(&xi.lock);
     Pad *p = by_id_locked(id);
     if (p) {
@@ -1785,6 +1787,7 @@ void tt_joy_listen(tt_joy_listener fn, void *ctx)
 constexpr int FF_OUTSIDE = INT_MIN;
 template <class L, class IO> int ff_call(uint32_t id, L locked, IO io)
 {
+    if (__builtin_expect(filter_env_stale(), 0)) refresh_filter(false);
     pthread_mutex_lock(&xi.lock);
     Pad *p = by_id_locked(id);
     int r = p ? locked(*p) : -ENODEV;
@@ -1859,6 +1862,7 @@ bool tt_joy_is_gamepad(const tt_joy_info *j)
 }
 bool tt_joy_gamepad(uint32_t id, tt_joy_pad *out)
 {
+    if (__builtin_expect(filter_env_stale(), 0)) refresh_filter(false);
     pthread_mutex_lock(&xi.lock);
     Pad *p = by_id_locked(id);
     if (p) {
@@ -1872,6 +1876,7 @@ bool tt_joy_gamepad(uint32_t id, tt_joy_pad *out)
 int tt_joy_rumble(uint32_t id, uint16_t strong, uint16_t weak)
 {
     RumbleJobs rjobs;
+    if (__builtin_expect(filter_env_stale(), 0)) refresh_filter(false);
     pthread_mutex_lock(&xi.lock);
     Pad *p = by_id_locked(id);
     if (p) { p->vib.wLeftMotorSpeed = strong; p->vib.wRightMotorSpeed = weak; rumble_locked(*p, rjobs, false); }

@@ -43,7 +43,7 @@
 #include <vector>
 
 using namespace tt_mfattr;
-extern bool tt_process_in_exit_process(void);   /* process_thread.cpp: the other threads are ended, or about to be */
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp: the other threads are ended */
 
 TT_GUID(CLSID_MFMediaEngineClassFactory, 0xb44392da, 0x499b, 0x446b, 0xa4, 0xcb, 0x00, 0x5f, 0xea, 0xd0, 0xe6, 0xd5);
 TT_GUID(IID_IMFMediaEngine, 0x98a1b0bb, 0x03eb, 0x4935, 0xae, 0x7c, 0x93, 0xc1, 0xfa, 0x0e, 0x1c, 0x93);
@@ -559,7 +559,7 @@ public:
         clock_gettime(CLOCK_MONOTONIC, &end);
         end.tv_sec += 10;
         while (!worker_done_)
-            if (tt_process_in_exit_process() || pthread_cond_clockwait(&cond_, &lock_, CLOCK_MONOTONIC, &end) == ETIMEDOUT) return worker_done_;
+            if (tt_process_only_exiter() || pthread_cond_clockwait(&cond_, &lock_, CLOCK_MONOTONIC, &end) == ETIMEDOUT) return worker_done_;
         return true;
     }
     double current_time_locked()

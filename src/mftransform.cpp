@@ -3049,7 +3049,6 @@ public:
             AVPixelFormat conv_pix = AV_PIX_FMT_NONE;
             int conv_w = 0, conv_h = 0;
             int conv_dx = 0, conv_dy = 0, conv_dw = 0, conv_dh = 0;
-            bool conv_swap_uv = false;
             DWORD out_sz = 0;
             {
                 UnwindLock l(lock_);   /* the program's buffers are locked and read below */
@@ -3078,7 +3077,6 @@ public:
                         conv_dy = conv_.dst_y;
                         conv_dw = conv_.dst_w;
                         conv_dh = conv_.dst_h;
-                        conv_swap_uv = conv_.swap_uv;
                         out_sz = out_sample_size_;
                     }
                 }
@@ -3135,7 +3133,7 @@ public:
                                     }
                                 }
                             }
-                            if (conv_swap_uv) { uint8_t *x = splanes[1]; splanes[1] = splanes[2]; splanes[2] = x; }
+                            /* tt_av_convert and vp_sw_convert already write YV12 in [Y][V][U] order */
                             DWORD dst_cap = dst_2d_cap;
                             if (!dst_2d_has_bounds && !dst_cap && (dst_buf->GetMaxLength(&dst_cap) < 0 || !dst_cap)) dst_2d->GetContiguousLength(&dst_cap);
                             bool copy_ok = true;
