@@ -2045,7 +2045,6 @@ static WINAPI void tt_NdrProxyInitialize(void *This, RPC_MESSAGE_ *msg, MIDL_STU
         const GUID *piid = nullptr;
         IRpcChannelBuffer_ *chan = tt_ndr_proxy_channel(This, &piid);
         if (chan) {
-            chan->AddRef();
             sm->pRpcChannelBuffer = chan;
             chan->GetDestCtx(&sm->dwDestContext, &sm->pvDestContext);
         }
@@ -2055,7 +2054,9 @@ static WINAPI void tt_NdrProxyGetBuffer(void *This, MIDL_STUB_MESSAGE_ *sm)
 {
     if (!This || !sm || !sm->RpcMsg || !sm->pRpcChannelBuffer) { raise_rpc(RPC_S_INVALID_ARG); return; }
     const GUID *piid = nullptr;
-    tt_ndr_proxy_channel(This, &piid);
+    if (IRpcChannelBuffer_ *ch = tt_ndr_proxy_channel(This, &piid)) {
+        if (tt::com_outer_slot_ok(ch, 2)) { tt::AppCall app; ch->Release(); }
+    }
     if (!piid) {
         void *vtbl = nullptr;
         if (tt_peek_ptr(This, &vtbl) && vtbl && (uintptr_t)vtbl >= sizeof(void *)) {

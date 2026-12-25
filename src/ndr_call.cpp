@@ -11,6 +11,7 @@
  * (it reaches the program's own handlers, as an unhandled one would).
  */
 #include "ndr_engine.h"
+#include <new>
 
 extern "C" uintptr_t WINAPI tt_orpc_invoke(void *fn, const void *slots, size_t n);   /* src/orpc.cpp */
 IRpcChannelBuffer_ *tt_ndr_proxy_channel(void *itf, const GUID **iid);             /* src/rpcproxy.cpp */
@@ -451,7 +452,8 @@ void clear_outs(Call &c)
 ClientResult client_call(const MIDL_STUB_DESC_ *desc, const uint8_t *types, const uint8_t *f, uint8_t *frame, bool varargs)
 {
     ClientResult res = { 0, false, 0 };
-    Call *cp = new Call;
+    Call *cp = new (std::nothrow) Call;
+    if (!cp) { res.status = RPC_S_OUT_OF_MEMORY; return res; }
     Call &c = *cp;
     c.desc = *desc;
     c.desc.pFormatTypes = types;
@@ -480,7 +482,7 @@ ClientResult client_call(const MIDL_STUB_DESC_ *desc, const uint8_t *types, cons
     if (object) {
         chan = tt_ndr_proxy_channel(*(void **)frame, &iid);
         if (!chan) st = (DWORD)0x80010108;   /* RPC_E_DISCONNECTED */
-        else { chan->AddRef(); chan->GetDestCtx(&m.dwDestContext, &m.pvDestContext); }
+        else chan->GetDestCtx(&m.dwDestContext, &m.pvDestContext);
     } else st = client_binding(c, b);
     c.binding = b.h;
     m.SavedHandle = b.h;
@@ -631,7 +633,8 @@ bool proxy_format(const MIDL_STUBLESS_PROXY_INFO_ *info, unsigned n, const uint8
 DWORD server_call(MIDL_STUB_DESC_ const *desc, const uint8_t *types, const uint8_t *f, RPC_MESSAGE_ *msg, void *fn,
                   tt::IUnknown *object, IRpcChannelBuffer_ *chan, const GUID *iid)
 {
-    Call *cp = new Call;
+    Call *cp = new (std::nothrow) Call;
+    if (!cp) return RPC_S_OUT_OF_MEMORY;
     Call &c = *cp;
     c.desc = *desc;
     c.desc.pFormatTypes = types;
@@ -1105,7 +1108,8 @@ static uint64_t proxy_call(uint32_t idx, uint8_t *args, const uint64_t *fregs, u
     const MIDL_STUBLESS_PROXY_INFO_ *info = (const MIDL_STUBLESS_PROXY_INFO_ *)vtbl[-2];
     const uint8_t *f, *types;
     if (!proxy_format(info, idx, &f, &types)) { *pop = sizeof(void *); return (uint64_t)(int64_t)E_NOTIMPL; }
-    Proc *pr = new Proc;
+    Proc *pr = new (std::nothrow) Proc;
+    if (!pr) { *pop = sizeof(void *); return (uint64_t)(int64_t)proxy_error(RPC_S_OUT_OF_MEMORY); }
     bool ok = parse(f, types, *pr);
     uint32_t ps = pr->stack;
     if (ok && pr->ret >= 0) ps = pr->p[pr->ret].off;

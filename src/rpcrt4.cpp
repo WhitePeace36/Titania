@@ -57,15 +57,16 @@ static WINAPI LONG tt_UuidCreateSequential(GUID *u)
 {
     if (!u || !tt_mem_writable(u, sizeof *u)) return 87;
     static uint8_t node[6]; static uint16_t clock_seq; static uint64_t last;
-    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    tt::ScopedLock l(lock);
+    static int inited = 0;
     static LONG status = RPC_S_OK;
-    if (!node[0] && !node[1] && !node[2]) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    if (!__atomic_load_n(&inited, __ATOMIC_ACQUIRE)) {
         uint16_t seq = 0;
         if (!tt_getrandom_full(&seq, sizeof seq)) return RPC_S_OUT_OF_MEMORY;
+        uint8_t cand_node[6] = {};
+        LONG cand_status = RPC_S_OK;
         /* the node is the first network adapter's MAC address, as on Windows (stable across runs;
-         * programs use it as a hardware id). Bug: a random multicast node in every process.
-         * Without an adapter: random, multicast bit set, RPC_S_UUID_LOCAL_ONLY. */
+         * programs use it as a hardware id). Run GetAdaptersInfo off-lock. */
         struct ai_head { void *next; DWORD combo; char name[260]; char desc[132]; UINT addrlen; BYTE addr[8]; };
         typedef ULONG (WINAPI *gai_t)(void *, ULONG *);
         gai_t gai = (gai_t)tt_builtin_lookup("iphlpapi", "GetAdaptersInfo");
@@ -75,29 +76,40 @@ static WINAPI LONG tt_UuidCreateSequential(GUID *u)
             std::vector<unsigned char> b;
             if (!tt_sized_read(len, 111, [&](ULONG &n) { b.resize(n); return gai(b.data(), &n); }))
                 for (ai_head *a = (ai_head *)b.data(); a && !ok; a = (ai_head *)a->next)
-                    if (a->addrlen == 6) { memcpy(node, a->addr, 6); ok = true; }
+                    if (a->addrlen == 6) { memcpy(cand_node, a->addr, 6); ok = true; }
         }
         if (!ok) {
-            uint8_t rnode[6];
-            if (!tt_getrandom_full(rnode, sizeof rnode)) return RPC_S_OUT_OF_MEMORY;
-            rnode[0] |= 1;
-            memcpy(node, rnode, sizeof node);
-            status = RPC_S_UUID_LOCAL_ONLY;
+            if (!tt_getrandom_full(cand_node, sizeof cand_node)) return RPC_S_OUT_OF_MEMORY;
+            cand_node[0] |= 1;
+            cand_status = RPC_S_UUID_LOCAL_ONLY;
         }
-        clock_seq = seq;
+        tt::ScopedLock l(lock);
+        if (!__atomic_load_n(&inited, __ATOMIC_RELAXED)) {
+            memcpy(node, cand_node, sizeof node);
+            clock_seq = seq;
+            status = cand_status;
+            __atomic_store_n(&inited, 1, __ATOMIC_RELEASE);
+        }
     }
     struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
     /* 100 ns intervals since 1582-10-15 */
     uint64_t t = (uint64_t)ts.tv_sec * 10000000ull + (uint64_t)ts.tv_nsec / 100 + 0x01B21DD213814000ull;
-    if (t <= last) t = last + 1;
-    last = t;
-    u->d1 = (DWORD)t;
-    u->d2 = (WORD)(t >> 32);
-    u->d3 = (WORD)(((t >> 48) & 0x0FFF) | 0x1000);
-    u->d4[0] = (uint8_t)(((clock_seq >> 8) & 0x3F) | 0x80);
-    u->d4[1] = (uint8_t)clock_seq;
-    memcpy(u->d4 + 2, node, 6);
-    return status;
+    GUID tmp;
+    LONG st;
+    {
+        tt::ScopedLock l(lock);
+        if (t <= last) t = last + 1;
+        last = t;
+        tmp.d1 = (DWORD)t;
+        tmp.d2 = (WORD)(t >> 32);
+        tmp.d3 = (WORD)(((t >> 48) & 0x0FFF) | 0x1000);
+        tmp.d4[0] = (uint8_t)(((clock_seq >> 8) & 0x3F) | 0x80);
+        tmp.d4[1] = (uint8_t)clock_seq;
+        memcpy(tmp.d4 + 2, node, 6);
+        st = status;
+    }
+    *u = tmp;
+    return st;
 }
 static WINAPI LONG tt_UuidCreateNil(GUID *u) { if (u && tt_mem_writable(u, sizeof *u)) *u = nil; return RPC_S_OK; }
 static WINAPI int tt_UuidIsNil(const GUID *u, LONG *st) { if (st) *st = RPC_S_OK; return !u || !memcmp(u, &nil, sizeof nil); }
