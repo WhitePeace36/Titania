@@ -6183,6 +6183,21 @@ run "test_aion2_ft_perf_1440 (AION2-FT-1..4: XState single-probe vzeroupper, tt_
 run "test_gfx_mf_p2p3_1440 headless (PLY-5 mfsession rearm/Shutdown race, W18-18 MPEG-4/Mux/VIH parity, HPP-12 GL RBO SBO)" "TEST_GFX_MF_P2P3_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_MF_REARM_GAP=1 ../titania test_gfx_mf_p2p3_1440.exe headless
 run "test_vm_start_1440 (KEXT-REAP-32-1: vm_start >= 0x100000 keeps 0x10000 free for g_process_heap, NtFreeVirtualMemory, thread reap & explicit VirtualAlloc)" "TEST_VM_START_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_vm_start_1440.exe
 run "test_vm_start_1440 noaslr (KEXT-REAP-32-1: vm_start >= 0x100000 with TITANIA_ASLR=0)" "TEST_VM_START_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_ASLR=0 ../titania test_vm_start_1440.exe
+run "test_startup_oom_1440 st2_4 (ST2-4: no static ctor/dtor on ETW providers & AppModel g_pkg_slots + ETW traits/TDH & AppModel lazy handle table)" "STARTUP_OOM_1440 ST2_4 OK" sh -c '
+    if nm --demangle ../titania | grep -E "__tcf_.*(providers|g_pkg_slots)|_GLOBAL__sub_I_.*hostlib"; then echo "FAIL: static ctor/dtor still present"; exit 1; fi
+    sz=$(nm -S --demangle ../titania | awk "/::g_pkg_slots\$/ { print strtonum(\"0x\" \$2) }")
+    if [ -z "$sz" ] || [ "$sz" -gt 16 ]; then echo "FAIL: g_pkg_slots BSS size=${sz:-missing} (>16 or missing)"; exit 1; fi
+    env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_startup_oom_1440.exe st2_4'
+run "test_startup_oom_1440 emfile (ST2-6: lazy hostlib open failure under real EMFILE fails gracefully without _exit(127) and recovers after closing FDs)" "STARTUP_OOM_1440 EMFILE OK" sh -c '
+    WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server ../titania hello.exe >/dev/null 2>&1 || true
+    ulimit -Hn 64 -Sn 64
+    env LC_ALL=en_US.UTF-8 WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_startup_oom_1440.exe emfile'
+run "test_startup_oom_1440 inject (ST2-6: lazy hostlibs fail gracefully without crash/abort/NULL-deref under TITANIA_TEST_HOSTLIB_FAIL)" "STARTUP_OOM_1440 INJECT OK" sh -c '
+    fail=all; case $(../titania --version) in *i386*) fail=libicui18n,libxml2,libfontconfig,libfreetype,libpixman,libpng,libz ;; esac
+    env LC_ALL=en_US.UTF-8 WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_HOSTLIB_FAIL="$fail" ../titania test_startup_oom_1440.exe inject'
+run "test_startup_oom_1440 recover (ST2-6: transient hostlib open failure retries and succeeds under TITANIA_TEST_HOSTLIB_FAIL_ONCE=libz)" "STARTUP_OOM_1440 RECOVER OK" sh -c '
+    WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server ../titania hello.exe >/dev/null 2>&1 || true
+    env LC_ALL=en_US.UTF-8 WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_HOSTLIB_FAIL_ONCE=libz ../titania test_startup_oom_1440.exe recover'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -67,6 +67,8 @@ for i, (name, li, size) in enumerate(syms):
     o += ['.size %s,.-%s' % (name, name)]
 # resolver entries: the symbol's index, then the common path (src/hostlibs.cpp's tt_hostlib_resolve)
 for i, (name, li, size) in enumerate(syms):
+    if size:
+        continue
     o += ['.p2align 3', '.Lres%d:' % i, '    pushl $%d' % i if arch != 'x86_64' else '    pushq $%d' % i, '    jmp tt_hostlib_entry']
 o += ['.section .data.rel,"aw"', '.p2align 4', '.globl tt_hostlib_slots', '.hidden tt_hostlib_slots', 'tt_hostlib_slots:']
 for i, (name, li, size) in enumerate(syms):
@@ -80,8 +82,10 @@ o += ['    %s .Lso%d' % (ptr, li) for li in range(len(libs))]
 o += ['.globl tt_hostlib_nlibs', '.hidden tt_hostlib_nlibs', 'tt_hostlib_nlibs: .long %d' % len(libs)]
 for i, (name, li, size) in enumerate(syms):
     if size:
+        # xmlFree starts as a harmless no-op so failed libxml2 open never jumps to NULL (ST2-6)
+        init = '%s tt_hostlib_noop' % ptr if name == 'xmlFree' and size == psz else '.zero %d' % size
         o += ['.globl %s' % name, '.hidden %s' % name, '.type %s,@object' % name, '.size %s,%d' % (name, size),
-              '.p2align 4', '%s: .zero %d' % (name, size)]
+              '.p2align 4', '%s: %s' % (name, init)]
 o += ['.section .rodata.str1.1,"aMS",@progbits,1']
 o += ['.Lname%d: .asciz "%s"' % (i, n) for i, (n, _, _) in enumerate(syms)]
 o += ['.Lso%d: .asciz "%s"' % (li, soname(p)) for li, p in enumerate(libs)]

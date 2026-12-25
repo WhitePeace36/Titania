@@ -19,10 +19,12 @@
 #include <deque>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <string>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <type_traits>
 #include <unordered_map>
 #include <time.h>
 #include <unistd.h>
@@ -430,12 +432,20 @@ struct ProviderSlot {
     bool classic;
     void *callback;
     void *context;
-    std::string name;         /* optional TraceLogging provider name from EventProviderSetTraits */
+    char *name;               /* optional TraceLogging provider name from EventProviderSetTraits (heap-allocated on demand: ST2-4) */
 };
+static_assert(std::is_trivially_constructible_v<ProviderSlot> && std::is_trivially_destructible_v<ProviderSlot>,
+              "ProviderSlot must have no static ctor/dtor (ST2-4)");
 ProviderSlot providers[MAX_PROVIDERS];
 ULONG providers_hwm;          /* under etw_lock: exclusive upper bound of live/cb_active provider slots */
 ULONG providers_next_hint;    /* under etw_lock: next candidate free slot */
 uint32_t reg_next_tag;
+
+static inline void provider_clear_name_locked(ProviderSlot &p)
+{
+    free(p.name);
+    p.name = nullptr;
+}
 
 static inline void providers_release_hint_locked(ULONG idx)
 {
@@ -981,7 +991,7 @@ static ULONG register_provider(const GUID *guid, bool classic, void *cb, void *c
         p.classic = classic;
         p.callback = cb;
         p.context = ctx;
-        p.name.clear();
+        provider_clear_name_locked(p);
         uint32_t ecnt = 0;
         UCHAR elvl = 0;
         ULONGLONG eany = 0, eall = 0;
@@ -1026,7 +1036,7 @@ static bool unregister_provider(ULONGLONG h)
     provider_publish_enable_locked(providers[idx], 0, 0, 0, 0);
     providers[idx].callback = nullptr;
     providers[idx].context = nullptr;
-    providers[idx].name.clear();
+    provider_clear_name_locked(providers[idx]);
     uint32_t self_depth = tt_pin_count(&providers[idx]);
     while (providers[idx].cb_active > self_depth && !tt_process_is_shutting_down())   /* (ExitProcess ended the others: UNDO-2) */
         pthread_cond_wait(&etw_cb_done, &etw_lock);
@@ -1715,12 +1725,12 @@ std::vector<tt_etw_provider_info> tt_etw_snapshot_providers(void)
         bool dup = false;
         for (auto &x : out) {
             if (x.guid == providers[i].guid) {
-                if (x.name.empty() && !providers[i].name.empty()) x.name = providers[i].name;
+                if (x.name.empty() && providers[i].name && providers[i].name[0]) x.name = providers[i].name;
                 dup = true;
                 break;
             }
         }
-        if (!dup) out.push_back({ providers[i].guid, providers[i].name, providers[i].classic });
+        if (!dup) out.push_back({ providers[i].guid, providers[i].name ? providers[i].name : "", providers[i].classic });
     }
     return out;
 }
@@ -1730,7 +1740,7 @@ bool tt_etw_find_provider(const GUID &guid, tt_etw_provider_info *out)
     tt::ScopedLock lock(etw_lock);
     for (ULONG i = 0; i < providers_hwm; i++) {
         if (providers[i].tag && providers[i].guid == guid) {
-            if (out) *out = { providers[i].guid, providers[i].name, providers[i].classic };
+            if (out) *out = { providers[i].guid, providers[i].name ? providers[i].name : "", providers[i].classic };
             return true;
         }
     }
@@ -1826,7 +1836,15 @@ static WINAPI ULONG tt_EventSetInformation(ULONGLONG h, int cls, void *info, ULO
         while (n < max_n && ns[n]) n++;
         tt::ScopedLock lock(etw_lock);
         if (providers[idx].tag != tag) return ERROR_INVALID_HANDLE;
-        providers[idx].name.assign(ns, n);
+        char *copy = nullptr;
+        if (n) {
+            copy = (char *)malloc(n + 1);
+            if (!copy) return ERROR_NOT_ENOUGH_MEMORY;
+            memcpy(copy, ns, n);
+            copy[n] = '\0';
+        }
+        provider_clear_name_locked(providers[idx]);
+        providers[idx].name = copy;
         return ERROR_SUCCESS;
     }
     case 3: return ERROR_SUCCESS;

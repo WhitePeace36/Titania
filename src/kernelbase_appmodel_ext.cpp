@@ -26,6 +26,7 @@
 #include <atomic>
 #include <limits.h>
 #include <mutex>
+#include <new>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -750,7 +751,7 @@ struct PkgInfoRecord {
 
 static constexpr size_t MAX_PKG_HANDLES = 1024;
 static pthread_mutex_t g_pkg_mu = PTHREAD_MUTEX_INITIALIZER;
-static PkgInfoRecord g_pkg_slots[MAX_PKG_HANDLES];
+static PkgInfoRecord *g_pkg_slots;   /* allocated on first OpenPackageInfoByFullName (ST2-4: avoids static ctor dirtying 221 KB) */
 
 static void *encode_pkg_handle(uint32_t slot, uint32_t gen, PkgHandleKind kind)
 {
@@ -778,6 +779,7 @@ static bool snapshot_pkg_handle(void *raw, PkgHandleKind expected_kind, PkgInfoR
     uint32_t slot = 0, gen = 0;
     if (!decode_pkg_handle(raw, expected_kind, &slot, &gen)) return false;
     tt::ScopedLock lk(g_pkg_mu);
+    if (!g_pkg_slots) return false;
     const PkgInfoRecord &rec = g_pkg_slots[slot];
     if (!rec.in_use || rec.gen != gen) return false;
     snap = rec;
@@ -800,6 +802,10 @@ static LONG open_package_info_impl(const WCHAR *packageFullName, UINT32 reserved
     if (!reg_get_installed_path(full, path)) return ERROR_NOT_FOUND_KB2;
 
     tt::ScopedLock lk(g_pkg_mu);
+    if (!g_pkg_slots) {
+        g_pkg_slots = new (std::nothrow) PkgInfoRecord[MAX_PKG_HANDLES]();
+        if (!g_pkg_slots) return (LONG)ERROR_OUTOFMEMORY_KB2;
+    }
     for (uint32_t i = 0; i < MAX_PKG_HANDLES; i++) {
         if (!g_pkg_slots[i].in_use) {
             g_pkg_slots[i].in_use = true;
@@ -920,6 +926,7 @@ static WINAPI LONG tt_ClosePackageInfo(void *packageInfoReference)
     if (!decode_pkg_handle(packageInfoReference, PKGH_INFO, &slot, &gen))
         return ERROR_INVALID_PARAMETER;
     tt::ScopedLock lk(g_pkg_mu);
+    if (!g_pkg_slots) return ERROR_INVALID_PARAMETER;
     PkgInfoRecord &rec = g_pkg_slots[slot];
     if (!rec.in_use || rec.gen != gen) return ERROR_INVALID_PARAMETER;
     rec.in_use = false;
@@ -2219,6 +2226,7 @@ static LONG pkg_ctx_from_ref(void *pkgInfoRef, UINT32 index, void *reserved, voi
     if (!decode_pkg_handle(pkgInfoRef, PKGH_INFO, &slot, &gen))
         return ERROR_INVALID_PARAMETER;
     tt::ScopedLock lk(g_pkg_mu);
+    if (!g_pkg_slots) return ERROR_INVALID_PARAMETER;
     const PkgInfoRecord &rec = g_pkg_slots[slot];
     if (!rec.in_use || rec.gen != gen) return ERROR_INVALID_PARAMETER;
     if (index > 0) return ERROR_NO_MORE_ITEMS_KB2;

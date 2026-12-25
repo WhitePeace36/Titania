@@ -12,19 +12,33 @@
  *
  * gen/gen_hostlibs.py makes a stub for every symbol the runtime uses from these libraries: "jmp *slot", one pointer
  * load per call. A slot starts at a resolver entry for its symbol (below), which loads the symbol's library once
- * (under a lock), looks the symbol up, fills its slot and goes on to it. A library or symbol that is missing ends the
- * process with a message naming it (as a missing linked library did, at start), not with a crash.
+ * (under a lock), looks the symbol up, fills its slot and goes on to it.
+ *
+ * ST2-6: if a library cannot be opened on first use (i386 VA exhaustion for ICU's 35 MB data, EMFILE with no free FD,
+ * or missing library/symbol), NEVER abort or _exit(127) the guest process. Leave the slot unresolved so transient
+ * resource exhaustion recovers automatically once FDs/VA are freed, log once per library, and tail-jump to an
+ * ABI-matched fallback stub that returns that library's documented failure result cleanly.
  *
  * Titania's own copy (packaging/corelibs.sh, lib/<arch>/<soname>: the build it was compiled and tested against, RUNPATH
  * $ORIGIN) comes first; the host's library of the same soname only when there is none.
  */
 #include "titania.h"
-#include "console_session.h"
+#include "util/keep_errno.h"
 #include <dlfcn.h>
+#include <pixman.h>
 #include <pthread.h>
+#include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <type_traits>
 #include <unistd.h>
+#define U_SHOW_CPLUSPLUS_API 0
+#define U_HIDE_OBSOLETE_UTF_OLD_H 1
+#define ICU_HEADERS
+#include "icu_exports.inc"
+#undef ICU_HEADERS
+#include <unicode/ucnv_err.h>
 
 extern "C" {
 struct tt_hostlib_sym { const char *name; void *data; long lib, size; };
@@ -34,31 +48,267 @@ extern const int tt_hostlib_nsyms;
 extern const char *const tt_hostlib_sonames[];
 extern const int tt_hostlib_nlibs;
 __attribute__((visibility("hidden"), used)) void *tt_hostlib_resolve(long i);
+__attribute__((visibility("hidden"), used)) void tt_hostlib_noop(void *) {}
 }
 void *tt_bundled_dlopen(const char *soname, int flags);   /* proton.cpp */
 
 namespace {
 pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 void *handles[16];   /* per library, once loaded (gen_hostlibs.py: ICU, libxml2, fontconfig, freetype, pixman, png, zlib) */
+bool logged_fail[16];
 
-[[noreturn]] void fail(const char *what, const char *why, const char *sym)
+/* Generic ABI-safe fallback stubs (only reached on cold hostlib open/symbol failure). */
+uintptr_t fail_zero(void) { return 0; }
+uintptr_t fail_one(void) { return 1; }
+intptr_t fail_neg1(void) { return -1; }
+intptr_t fail_neg4(void) { return -4; }   /* Z_MEM_ERROR */
+double fail_double_zero(void) { return 0.0; }
+double fail_icu_no_num(void) { return U_NO_NUMERIC_VALUE; }
+uint32_t fail_pass_u32(uint32_t c) { return c; }
+void fail_u_getVersion(uint8_t *v) { if (v) memset(v, 0, 4); }
+void fail_ucol_getVersion(const void *, uint8_t *v) { if (v) memset(v, 0, 4); }
+uintptr_t fail_ft_first_char(void *, uint32_t *agindex) { if (agindex) *agindex = 0; return 0; }
+uintptr_t fail_ft_next_char(void *, uintptr_t, uint32_t *agindex) { if (agindex) *agindex = 0; return 0; }
+
+const pixman_box32_t empty_pixman_box = { 0, 0, 0, 0 };
+const pixman_box32_t *fail_pixman_extents(void *) { return &empty_pixman_box; }
+const pixman_box32_t *fail_pixman_rects(void *, int *n) { if (n) *n = 0; return &empty_pixman_box; }
+/* Return 0 (FALSE) for pixman_region32_init_rects (pixman_bool_t); void init/clear/fini callers ignore eax/rax. */
+uintptr_t fail_pixman_init(void *r) { if (r) memset(r, 0, sizeof(pixman_region32_t)); return 0; }
+
+/* Compile-time ABI-matched ICU fallback stubs: collapses identical-ABI parameter/return shapes into a handful
+ * of tiny functions while preserving exact SysV x64/i386 calling conventions (doubles, 64-bit args, structs)
+ * and setting every UErrorCode * parameter to U_MEMORY_ALLOCATION_ERROR. */
+template <class T> struct NormArg {
+    using type = std::conditional_t<
+        std::is_same_v<T, UErrorCode *>, UErrorCode *,
+        std::conditional_t<(std::is_floating_point_v<T> || !std::is_scalar_v<T> || (sizeof(T) > sizeof(uintptr_t))),
+                           T, uintptr_t>>;
+};
+template <class R> struct NormRet {
+    using type = std::conditional_t<
+        (std::is_same_v<R, const char *> || std::is_floating_point_v<R> ||
+         !std::is_scalar_v<R> || (sizeof(R) > sizeof(uintptr_t))),
+        R, uintptr_t>;
+};
+template <> struct NormRet<void> { using type = void; };
+
+template <class... A>
+void mark_uerrors(A... a)
 {
-    char msg[1024];
-    int n = snprintf(msg, sizeof msg, "titania: cannot load %s (%s), needed for %s\n", what, why ? why : "?", sym);
-    if (n > 0) { ssize_t r = write(2, msg, (size_t)n < sizeof msg ? (size_t)n : sizeof msg - 1); (void)r; }
-    tt_log("%s", msg);
-    tt_console_exit();   /* the terminal's mode */
-    _exit(127);
+    if constexpr (sizeof...(A) > 0) {
+        auto mark = [](auto x) {
+            if constexpr (std::is_same_v<decltype(x), UErrorCode *>) {
+                if (x && U_SUCCESS(*x)) *x = U_MEMORY_ALLOCATION_ERROR;
+            }
+        };
+        (mark(a), ...);
+    }
+}
+
+template <class R, class... A>
+R icu_fail_fn(A... a)
+{
+    mark_uerrors(a...);
+    if constexpr (!std::is_void_v<R>) {
+        if constexpr (std::is_same_v<R, const char *>) return "";
+        else return R{};
+    }
+}
+
+template <class... A>
+intptr_t icu_fail_neg1_fn(A... a)
+{
+    mark_uerrors(a...);
+    return -1;
+}
+
+template <class R>
+constexpr bool ret_needs_custom()
+{
+    if constexpr (std::is_void_v<R>) return false;
+    else return std::is_same_v<R, const char *> || std::is_floating_point_v<R> ||
+                !std::is_scalar_v<R> || (sizeof(R) > sizeof(uintptr_t));
+}
+
+template <class F> struct IcuFailOf;
+template <class R, class... A> struct IcuFailOf<R (*)(A...)> {
+    static constexpr bool custom = (std::is_same_v<A, UErrorCode *> || ...) || ret_needs_custom<R>();
+    static constexpr auto call = &icu_fail_fn<typename NormRet<R>::type, typename NormArg<A>::type...>;
+};
+
+template <class F> struct IcuFailNeg1Of;
+template <class R, class... A> struct IcuFailNeg1Of<R (*)(A...)> {
+    static constexpr auto call = &icu_fail_neg1_fn<typename NormArg<A>::type...>;
+};
+
+#define TT_HL_STR2(x) #x
+#define TT_HL_STR(x) TT_HL_STR2(x)
+
+bool str_starts(const char *s, const char *p) { return strncmp(s, p, strlen(p)) == 0; }
+
+/* Cold-only lookup (zero static constructors, zero .data.rel.ro startup relocations). */
+__attribute__((noinline, cold)) void *icu_fallback(const char *name)
+{
+    /* Special sentinels & pass-throughs checked before generic zero/UErrorCode fallback. */
+    if (!strcmp(name, TT_HL_STR(ubrk_next)) || !strcmp(name, TT_HL_STR(ubrk_first)) ||
+        !strcmp(name, TT_HL_STR(ubrk_last)) || !strcmp(name, TT_HL_STR(ubrk_previous)) ||
+        !strcmp(name, TT_HL_STR(ubrk_following)) || !strcmp(name, TT_HL_STR(ubrk_preceding)) ||
+        !strcmp(name, TT_HL_STR(ubrk_current)) || !strcmp(name, TT_HL_STR(u_getPropertyValueEnum)) ||
+        !strcmp(name, TT_HL_STR(u_getPropertyEnum)))
+        return (void *)fail_neg1;
+    if (!strcmp(name, TT_HL_STR(usearch_first)))     return (void *)IcuFailNeg1Of<decltype(&usearch_first)>::call;
+    if (!strcmp(name, TT_HL_STR(usearch_last)))      return (void *)IcuFailNeg1Of<decltype(&usearch_last)>::call;
+    if (!strcmp(name, TT_HL_STR(usearch_next)))      return (void *)IcuFailNeg1Of<decltype(&usearch_next)>::call;
+    if (!strcmp(name, TT_HL_STR(usearch_previous)))  return (void *)IcuFailNeg1Of<decltype(&usearch_previous)>::call;
+    if (!strcmp(name, TT_HL_STR(usearch_following))) return (void *)IcuFailNeg1Of<decltype(&usearch_following)>::call;
+    if (!strcmp(name, TT_HL_STR(usearch_preceding))) return (void *)IcuFailNeg1Of<decltype(&usearch_preceding)>::call;
+    if (!strcmp(name, TT_HL_STR(u_getNumericValue))) return (void *)fail_icu_no_num;
+    if (!strcmp(name, TT_HL_STR(u_tolower)) || !strcmp(name, TT_HL_STR(u_toupper)) ||
+        !strcmp(name, TT_HL_STR(u_totitle)) || !strcmp(name, TT_HL_STR(u_charMirror)) ||
+        !strcmp(name, TT_HL_STR(u_foldCase)))
+        return (void *)fail_pass_u32;
+    if (!strcmp(name, TT_HL_STR(u_getVersion))) return (void *)fail_u_getVersion;
+    if (!strcmp(name, TT_HL_STR(ucol_getVersion)) || !strcmp(name, TT_HL_STR(ucol_getUCAVersion)))
+        return (void *)fail_ucol_getVersion;
+
+    /* 11 ICU symbols wired directly in src/icu.cpp (absent from src/icu_exports.inc). */
+#define TT_ICU_EXTRA(f) if (!strcmp(name, TT_HL_STR(f))) return (void *)IcuFailOf<decltype(&f)>::call;
+    TT_ICU_EXTRA(ubrk_safeClone)
+    TT_ICU_EXTRA(ucnv_safeClone)
+    TT_ICU_EXTRA(ucol_safeClone)
+    TT_ICU_EXTRA(UCNV_FROM_U_CALLBACK_ESCAPE)
+    TT_ICU_EXTRA(UCNV_FROM_U_CALLBACK_SKIP)
+    TT_ICU_EXTRA(UCNV_FROM_U_CALLBACK_STOP)
+    TT_ICU_EXTRA(UCNV_FROM_U_CALLBACK_SUBSTITUTE)
+    TT_ICU_EXTRA(UCNV_TO_U_CALLBACK_ESCAPE)
+    TT_ICU_EXTRA(UCNV_TO_U_CALLBACK_SKIP)
+    TT_ICU_EXTRA(UCNV_TO_U_CALLBACK_STOP)
+    TT_ICU_EXTRA(UCNV_TO_U_CALLBACK_SUBSTITUTE)
+#undef TT_ICU_EXTRA
+
+#define ICU_FN(f) \
+    if constexpr (IcuFailOf<decltype(&f)>::custom) { \
+        if (!strcmp(name, TT_HL_STR(f))) return (void *)IcuFailOf<decltype(&f)>::call; \
+    }
+#include "icu_exports.inc"
+#undef ICU_FN
+    return (void *)fail_zero;
+}
+
+__attribute__((noinline, cold)) void *fallback_for(long li, const char *name)
+{
+    const char *so = (li >= 0 && li < tt_hostlib_nlibs) ? tt_hostlib_sonames[li] : "";
+    if (strstr(so, "libicu")) return icu_fallback(name);
+    if (strstr(so, "libfreetype")) {
+        if (!strcmp(name, "FT_Get_First_Char")) return (void *)fail_ft_first_char;
+        if (!strcmp(name, "FT_Get_Next_Char"))  return (void *)fail_ft_next_char;
+        if (!strcmp(name, "FT_Get_Gasp") || !strcmp(name, "FT_Get_CMap_Format"))
+            return (void *)fail_neg1;
+        if (!strcmp(name, "FT_Get_Font_Format") || !strcmp(name, "FT_Get_Postscript_Name") ||
+            !strcmp(name, "FT_Get_Sfnt_Table") || !strcmp(name, "FT_Get_Char_Index") ||
+            !strcmp(name, "FT_Get_Sfnt_Name_Count") || !strcmp(name, "FT_Get_Color_Glyph_Layer") ||
+            !strcmp(name, "FT_MulDiv"))
+            return (void *)fail_zero;
+        return (void *)fail_one;   /* FT_Err_Cannot_Open_Resource (non-zero = error) */
+    }
+    if (strstr(so, "libfontconfig")) {
+        if (str_starts(name, "FcPatternGet")) return (void *)fail_one;   /* FcResultNoMatch */
+        if (!strcmp(name, "FcWeightFromOpenTypeDouble") || !strcmp(name, "FcWeightToOpenTypeDouble"))
+            return (void *)fail_double_zero;
+        return (void *)fail_zero;
+    }
+    if (strstr(so, "libpixman")) {
+        if (!strcmp(name, "pixman_region32_extents")) return (void *)fail_pixman_extents;
+        if (!strcmp(name, "pixman_region32_rectangles")) return (void *)fail_pixman_rects;
+        if (str_starts(name, "pixman_region32_init") || !strcmp(name, "pixman_region32_clear") ||
+            !strcmp(name, "pixman_region32_fini"))
+            return (void *)fail_pixman_init;
+        return (void *)fail_zero;
+    }
+    if (strstr(so, "libz")) {
+        if (!strcmp(name, "compressBound") || !strcmp(name, "deflateBound") ||
+            !strcmp(name, "crc32") || !strcmp(name, "adler32"))
+            return (void *)fail_zero;
+        return (void *)fail_neg4;   /* Z_MEM_ERROR */
+    }
+    if (strstr(so, "libxml2")) {
+        if (!strcmp(name, "xmlXPathPopNumber")) return (void *)fail_double_zero;
+        if (!strcmp(name, "xmlValidateName") || !strcmp(name, "xmlParseChunk") ||
+            !strcmp(name, "xmlCtxtSetOptions") || !strcmp(name, "xmlCtxtUseOptions") ||
+            !strcmp(name, "xmlC14NDocDumpMemory") || !strcmp(name, "xmlC14NExecute") ||
+            !strcmp(name, "xmlNodeDump") || !strcmp(name, "xmlSaveDoc") ||
+            !strcmp(name, "xmlSaveClose") || !strcmp(name, "xmlSchemaValidateDoc") ||
+            !strcmp(name, "xmlSchemaValidateOneElement") || !strcmp(name, "xmlOutputBufferClose") ||
+            !strcmp(name, "xmlOutputBufferFlush") || !strcmp(name, "xmlOutputBufferWriteString") ||
+            !strcmp(name, "xmlDOMWrapAdoptNode") || !strcmp(name, "xmlCharEncCloseFunc") ||
+            !strcmp(name, "htmlSetMetaEncoding") || !strcmp(name, "xmlXPathRegisterFunc") ||
+            !strcmp(name, "xmlXPathRegisterNs") || !strcmp(name, "xmlXPathValuePush") ||
+            !strcmp(name, "xmlXPathNodeSetAdd") || !strcmp(name, "xmlRemoveID") ||
+            !strcmp(name, "xmlRemoveProp") || !strcmp(name, "xmlDictReference"))
+            return (void *)fail_neg1;
+        if (!strcmp(name, "xmlStrcmp") || !strcmp(name, "xmlStrcasecmp"))
+            return (void *)fail_one;
+        return (void *)fail_zero;
+    }
+    /* libpng and any other library: NULL / 0 indicates failure */
+    return (void *)fail_zero;
+}
+
+/* Cold test-only fault injection (TITANIA_TEST_HOOKS=1): zero cost when unset or once loaded. */
+__attribute__((noinline, cold)) bool test_fail_lib(long li, const char *so)
+{
+    const char *hooks = getenv("TITANIA_TEST_HOOKS");
+    if (!hooks || strcmp(hooks, "1") != 0) return false;
+    auto match = [&](const char *spec) -> bool {
+        if (!spec || !*spec) return false;
+        if (!strcmp(spec, "all")) return true;
+        const char *p = spec;
+        while (*p) {
+            const char *c = strchr(p, ',');
+            size_t len = c ? (size_t)(c - p) : strlen(p);
+            if (len > 0) {
+                for (const char *s = so; *s; s++)
+                    if (!strncmp(s, p, len)) return true;
+            }
+            if (!c) break;
+            p = c + 1;
+        }
+        return false;
+    };
+    if (match(getenv("TITANIA_TEST_HOSTLIB_FAIL"))) return true;
+    static bool failed_once[16];   /* accessed only under lock in library() */
+    if (li >= 0 && li < 16 && !failed_once[li] && match(getenv("TITANIA_TEST_HOSTLIB_FAIL_ONCE"))) {
+        failed_once[li] = true;
+        return true;
+    }
+    return false;
+}
+
+__attribute__((noinline, cold)) void log_load_failure(long li, const char *what, const char *why, const char *sym)
+{
+    if (li >= 0 && li < (long)(sizeof logged_fail / sizeof *logged_fail)) {
+        if (__atomic_exchange_n(&logged_fail[li], true, __ATOMIC_RELAXED)) return;
+    }
+    tt_log("hostlibs: cannot load %s (%s), needed for %s; falling back gracefully\n",
+           what, why ? why : "?", sym);
 }
 
 void *library(long li, const char *sym)
 {
-    if (li < 0 || li >= tt_hostlib_nlibs || li >= (long)(sizeof handles / sizeof *handles)) fail("a host library", "bad index", sym);
+    if (li < 0 || li >= tt_hostlib_nlibs || li >= (long)(sizeof handles / sizeof *handles)) {
+        log_load_failure(-1, "a host library", "bad index", sym);
+        return nullptr;
+    }
     void *h = __atomic_load_n(&handles[li], __ATOMIC_ACQUIRE);
     if (h) return h;
-    pthread_mutex_lock(&lock);
+    tt::ScopedLock lk(lock);
     if (!(h = handles[li])) {
         const char *so = tt_hostlib_sonames[li];
+        if (test_fail_lib(li, so)) {
+            log_load_failure(li, so, "injected test failure", sym);
+            return nullptr;
+        }
         /* the program may have used up its descriptors: the 16 that process.cpp main keeps back, for as long as this takes. Only here, under
          * the lock, is the limit changed after the start */
         struct rlimit was, all;
@@ -66,18 +316,30 @@ void *library(long li, const char *sym)
         if (more) { all = was; all.rlim_cur = was.rlim_max; setrlimit(RLIMIT_NOFILE, &all); }
         h = tt_bundled_dlopen(so, RTLD_LAZY | RTLD_LOCAL);   /* lazy, as a linked library binds */
         if (more) setrlimit(RLIMIT_NOFILE, &was);
-        if (!h) fail(so, dlerror(), sym);
+        if (!h) {
+            log_load_failure(li, so, dlerror(), sym);
+            return nullptr;
+        }
         /* its variables (xmlFree): their values now, before any of its functions runs */
         for (int j = 0; j < tt_hostlib_nsyms; j++) {
             const tt_hostlib_sym &t = tt_hostlib_syms[j];
             if (t.lib != li || !t.size) continue;
             void *p = dlsym(h, t.name);
-            if (!p) fail(so, "symbol missing", t.name);
-            memcpy(t.data, p, (size_t)t.size);
+            if (!p) {
+                log_load_failure(li, so, "data symbol missing", t.name);
+                dlclose(h);
+                return nullptr;
+            }
+            if ((size_t)t.size == sizeof(void *)) {
+                void *val = nullptr;
+                memcpy(&val, p, sizeof val);
+                __atomic_store_n((void **)t.data, val, __ATOMIC_RELEASE);
+            } else {
+                memcpy(t.data, p, (size_t)t.size);
+            }
         }
         __atomic_store_n(&handles[li], h, __ATOMIC_RELEASE);
     }
-    pthread_mutex_unlock(&lock);
     return h;
 }
 } // namespace
@@ -86,10 +348,16 @@ void *library(long li, const char *sym)
  * library's symbols at once made every start that uses ICU 5 ms slower). Racing first calls store the same value. */
 void *tt_hostlib_resolve(long i)
 {
+    tt::KeepErrno keep_errno;
+    if (i < 0 || i >= tt_hostlib_nsyms) return (void *)fail_zero;
     const tt_hostlib_sym &s = tt_hostlib_syms[i];
     void *h = library(s.lib, s.name);
+    if (!h) return fallback_for(s.lib, s.name);
     void *p = dlsym(h, s.name);
-    if (!p) fail(tt_hostlib_sonames[s.lib], "symbol missing", s.name);
+    if (!p) {
+        log_load_failure(s.lib, tt_hostlib_sonames[s.lib], "symbol missing", s.name);
+        return fallback_for(s.lib, s.name);
+    }
     __atomic_store_n(&tt_hostlib_slots[i], p, __ATOMIC_RELEASE);
     return p;
 }

@@ -12183,3 +12183,9 @@ src/ordinals.inc                     ^test_ordinals_iso_1440\b
 src/ordinals_win26100.cpp            ^test_ordinals_iso_1440\b
 src/comsvcs.cpp                      ^test_ordinals_iso_1440\b
 tests/test_ordinals_iso_1440.c       ^test_ordinals_iso_1440\b
+# test_startup_oom_1440: ST2-4 (etw providers & appmodel g_pkg_slots static ctor removal), ST2-6 (lazy hostlib graceful open failure)
+src/etw.cpp                          ^test_startup_oom_1440\b
+src/kernelbase_appmodel_ext.cpp      ^test_startup_oom_1440\b
+src/hostlibs.cpp                     ^test_startup_oom_1440\b
+gen/gen_hostlibs.py                  ^test_startup_oom_1440\b
+tests/test_startup_oom_1440.c        ^test_startup_oom_1440\b
