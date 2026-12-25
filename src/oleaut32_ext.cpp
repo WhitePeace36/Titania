@@ -17,6 +17,7 @@
 #include "util/str_conv.h"
 #include "util/filetime.h"
 #include "util/guest_probe.h"
+#include "util/com_box.h"
 #include "util/guest_copy.h"
 #include "util/k32_alloc.h"
 #include <math.h>
@@ -1658,8 +1659,11 @@ struct OleFontImpl final : IFont_ {
     HRESULT WINAPI IsEqual(IFont_ *other) override
     {
         if (!other) return E_POINTER;
+        if (!tt_probe_com_iface(other, 18, true)) return E_INVALIDARG;
         BSTR oname = nullptr; CY_ osz = {}; SHORT ow = 0, oc = 0; BOOL oi = 0, ou = 0, os = 0;
-        if (other->get_Name(&oname) < 0) return S_FALSE;
+        HRESULT hr;
+        { tt::AppCall app; hr = other->get_Name(&oname); }
+        if (hr < 0) return S_FALSE;
         std::basic_string<WCHAR> oname_str;
         if (oname) {
             size_t olen = 0;
@@ -1667,9 +1671,12 @@ struct OleFontImpl final : IFont_ {
             oname_str.assign(oname, olen);
             tt_SysFreeString(oname);
         }
-        if (other->get_Size(&osz) < 0 || other->get_Weight(&ow) < 0 || other->get_Charset(&oc) < 0 ||
-            other->get_Italic(&oi) < 0 || other->get_Underline(&ou) < 0 || other->get_Strikethrough(&os) < 0) {
-            return S_FALSE;
+        {
+            tt::AppCall app;
+            if (other->get_Size(&osz) < 0 || other->get_Weight(&ow) < 0 || other->get_Charset(&oc) < 0 ||
+                other->get_Italic(&oi) < 0 || other->get_Underline(&ou) < 0 || other->get_Strikethrough(&os) < 0) {
+                return S_FALSE;
+            }
         }
         tt::ScopedLock l(lock);
         bool eq = (osz.int64 == size.int64 && ow == weight && oc == charset &&
@@ -1729,7 +1736,7 @@ std::vector<tt::IUnknown *> FontPoint::snapshot()
     }
     std::vector<tt::IUnknown *> v;
     v.reserve(boxes.size());
-    for (const auto &b : boxes) { b->p->AddRef(); v.push_back(b->p); }
+    for (const auto &b : boxes) { tt::com_addref_safe(b->p); v.push_back(b->p); }
     return v;
 }
 HRESULT WINAPI FontPoint::QueryInterface(const GUID &id, void **out)
@@ -1759,8 +1766,10 @@ HRESULT WINAPI FontPoint::Advise(tt::IUnknown *sink, DWORD *cookie)
     HRESULT qhr;
     { tt::AppCall app; qhr = sink->QueryInterface(*iid, (void **)&s); }
     if (qhr < 0 || !s) return (HRESULT)0x80040202;   /* CONNECT_E_CANNOTCONNECT */
+    const size_t need = (*iid == IID_IPropertyNotifySink_) ? 4 : 7;
+    if (!tt_probe_com_iface(s, need, true)) { tt::com_release_safe(s); return (HRESULT)0x80040202; }
     SinkBox *raw = new (std::nothrow) SinkBox(s);
-    if (!raw) { tt::AppCall app; s->Release(); return E_OUTOFMEMORY; }
+    if (!raw) { tt::com_release_safe(s); return E_OUTOFMEMORY; }
     SinkRef box(raw);
     DWORD ck = 0;
     {
@@ -1804,9 +1813,9 @@ HRESULT WINAPI FontPoint::EnumConnections(tt::IUnknown **out)
     }
     std::vector<tt_snap::CONNECTDATA_> v;
     v.reserve(items.size());
-    for (const auto &it : items) { it.second->p->AddRef(); v.push_back({ it.second->p, it.first }); }
+    for (const auto &it : items) { tt::com_addref_safe(it.second->p); v.push_back({ it.second->p, it.first }); }
     auto *en = new (std::nothrow) tt_snap::SnapEnum<tt_snap::CONNECTDATA_>(v, &IID_IEnumConnections_);
-    for (auto &c : v) c.unk->Release();
+    for (auto &c : v) tt::com_release_safe(c.unk);
     if (!en) { *out = nullptr; return E_OUTOFMEMORY; }
     *out = en;
     return S_OK;
@@ -1842,11 +1851,17 @@ void OleFontImpl::changed(LONG dispid)
         arg.vt = VT_BSTR;
         arg.bstrVal = tt_SysAllocString((const WCHAR *)names[dispid]);
         DISPPARAMS dp = { &arg, nullptr, 1, 0 };
-        ((IDispatch *)u)->Invoke(9 /* DISPID_FONT_CHANGED */, null_iid, 0, 1 /* DISPATCH_METHOD */, &dp, nullptr, nullptr, nullptr);
+        if (tt_probe_com_iface(u, 7, true)) {
+            tt::AppCall app;
+            ((IDispatch *)u)->Invoke(9 /* DISPID_FONT_CHANGED */, null_iid, 0, 1 /* DISPATCH_METHOD */, &dp, nullptr, nullptr, nullptr);
+        }
         tt_VariantClear(&arg);
-        u->Release();
+        tt::com_release_safe(u);
     }
-    for (tt::IUnknown *u : points.notify.snapshot()) { ((IPropertyNotifySink_ *)u)->OnChanged(dispid); u->Release(); }
+    for (tt::IUnknown *u : points.notify.snapshot()) {
+        if (tt_probe_com_iface(u, 4, true)) { tt::AppCall app; ((IPropertyNotifySink_ *)u)->OnChanged(dispid); }
+        tt::com_release_safe(u);
+    }
     Release();
 }
 HRESULT WINAPI OleFontDispTearOff::QueryInterface(const GUID &iid, void **out) { return o->QueryInterface(iid, out); }
@@ -4611,7 +4626,7 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
             t->disown();
         }
         custdata.clear();
-        for (auto &ie : imp_entries) if (ie.ti) ie.ti->Release();
+        for (auto &ie : imp_entries) tt::com_release_safe(ie.ti);
         pthread_mutex_destroy(&lock);
     }
 
@@ -5728,9 +5743,10 @@ HRESULT WINAPI CreateTypeInfo2Impl::AddRefTypeInfo(ITypeInfo *pTInfo, HREFTYPE *
                 }
             }
         }
-        { tt::AppCall app; cti->Release(); }
+        tt::com_release_safe(cti);
     }
     if (!same_lib) {
+        if (!tt_probe_com_iface(pTInfo, 20, true)) { lib->Release(); return E_INVALIDARG; }
         GUID libid = {}, type_guid = {};
         LCID lcid = 0; WORD maj = 0, min = 0;
         ITypeLib *other_tl = nullptr; UINT idx = 0;

@@ -28,6 +28,7 @@
  * always vtable-probed and NEVER invoked while holding any mutex.
  */
 #include "mf_dxva_ifaces.h"
+#include "util/com_box.h"
 #include "util/guest_array.h"
 #include "util/guest_probe.h"
 #include "mf_attr.h"
@@ -64,14 +65,7 @@ constexpr HRESULT E_INVALID_OPERATION_ = (HRESULT)0x800710DD;
 
 bool probe_vtable(const void *obj, size_t slots)
 {
-    if (!obj || !tt_mem_readable(obj, sizeof(void *))) return false;
-    void *const *vtbl = *(void *const *const *)obj;
-    if (!vtbl || !slots || slots > 256) return false;
-    if (!tt_mem_readable(vtbl, slots * sizeof(void *))) return false;
-    for (size_t i = 0; i < slots; i++) {
-        if (!vtbl[i]) return false;
-    }
-    return true;
+    return slots && slots <= 256 && tt_probe_com_iface(obj, slots, true);
 }
 
 static const GUID *probe_guid_ptr(const GUID &g)
@@ -414,10 +408,11 @@ class WorkQueueServices final : public tt::Com<WorkQueueServices, IMFWorkQueueSe
     static HRESULT fire_async(IMFAsyncCallback_ *cb, tt::IUnknown *state, tt::IUnknown *obj, HRESULT status)
     {
         if (!cb) return E_POINTER;
-        if (!probe_vtable(cb, 5)) return E_INVALIDARG;
-        if (state && !probe_vtable(state, 3)) return E_INVALIDARG;
+        if (!tt_probe_com_iface(cb, 5, true)) return E_INVALIDARG;
+        if (state && !tt_probe_com_iface(state, 3, true)) return E_INVALIDARG;
         IMFAsyncResult_ *res = nullptr;
-        HRESULT hr = tt_mf_create_async_result(obj, cb, state, &res);
+        HRESULT hr;
+        { tt::AppCall app; hr = tt_mf_create_async_result(obj, cb, state, &res); }
         if (hr < 0) return hr;
         res->SetStatus(status);
         hr = tt_mf_invoke(res);
@@ -444,7 +439,8 @@ public:
     HRESULT WINAPI EndRegisterTopologyWorkQueuesWithMMCSS(IMFAsyncResult_ *result) override
     {
         if (!result) return E_POINTER;
-        if (!probe_vtable(result, 8)) return E_INVALIDARG;
+        if (!tt_probe_com_iface(result, 5, true)) return E_INVALIDARG;
+        tt::AppCall app;
         return result->GetStatus();
     }
     HRESULT WINAPI BeginUnregisterTopologyWorkQueuesWithMMCSS(IMFAsyncCallback_ *cb, tt::IUnknown *state) override
@@ -458,7 +454,8 @@ public:
     HRESULT WINAPI EndUnregisterTopologyWorkQueuesWithMMCSS(IMFAsyncResult_ *result) override
     {
         if (!result) return E_POINTER;
-        if (!probe_vtable(result, 8)) return E_INVALIDARG;
+        if (!tt_probe_com_iface(result, 5, true)) return E_INVALIDARG;
+        tt::AppCall app;
         return result->GetStatus();
     }
     HRESULT WINAPI GetTopologyWorkQueueMMCSSClass(DWORD queue, WCHAR *classname, DWORD *classname_len) override
@@ -491,18 +488,21 @@ public:
     HRESULT WINAPI EndRegisterPlatformWorkQueueWithMMCSS(IMFAsyncResult_ *result, DWORD *taskid) override
     {
         if (!result) return E_POINTER;
-        if (!probe_vtable(result, 8)) return E_INVALIDARG;
+        if (!tt_probe_com_iface(result, taskid ? 7 : 5, true)) return E_INVALIDARG;
         if (taskid && !tt_mem_writable(taskid, sizeof(*taskid))) return E_POINTER;
-        HRESULT st = result->GetStatus();
+        HRESULT st;
+        { tt::AppCall app; st = result->GetStatus(); }
         if (taskid) {
             *taskid = 0;
             tt::IUnknown *obj = nullptr;
-            if (result->GetObject(&obj) >= 0 && obj) {
+            HRESULT ghr;
+            { tt::AppCall app; ghr = result->GetObject(&obj); }
+            if (ghr >= 0 && obj) {
                 if (TaskIdObj *tok = acquire_own_task_id(obj)) {
                     *taskid = tok->task_id;
                     tok->Release();
                 }
-                if (probe_vtable(obj, 3)) obj->Release();
+                tt::com_release_safe(obj);
             }
         }
         return st;
@@ -518,7 +518,8 @@ public:
     HRESULT WINAPI EndUnregisterPlatformWorkQueueWithMMCSS(IMFAsyncResult_ *result) override
     {
         if (!result) return E_POINTER;
-        if (!probe_vtable(result, 8)) return E_INVALIDARG;
+        if (!tt_probe_com_iface(result, 5, true)) return E_INVALIDARG;
+        tt::AppCall app;
         return result->GetStatus();
     }
     HRESULT WINAPI GetPlaftormWorkQueueMMCSSClass(DWORD platform_queue, WCHAR *classname, DWORD *classname_len) override
@@ -592,26 +593,25 @@ public:
 
 class TopoNodeAttrEditor final : public AggCom<TopoNodeAttrEditor, IMFTopologyNodeAttributeEditor_> {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
-    ComRef<IMFTopology_> *topo_ = nullptr;
+    tt::ComBox<IMFTopology_> topo_;
     IMFTopology_ *owned_topo_ = nullptr;   /* non-owning when aggregated by Topology itself */
 public:
     explicit TopoNodeAttrEditor(IMFTopology_ *t, tt::IUnknown *owner = nullptr)
-        : AggCom(owner), topo_(owner ? nullptr : (t ? new (std::nothrow) ComRef<IMFTopology_>(t) : nullptr)),
+        : AggCom(owner), topo_(owner ? tt::ComBox<IMFTopology_>{} : tt::ComBox<IMFTopology_>::retain(t)),
           owned_topo_(owner ? t : nullptr) {}
-    bool init_ok(IMFTopology_ *t) const { return agg_owner() != nullptr || !t || topo_ != nullptr; }
-    ~TopoNodeAttrEditor() { if (topo_) topo_->drop(); }
+    bool init_ok(IMFTopology_ *t) const { return agg_owner() != nullptr || !t || (bool)topo_; }
+    ~TopoNodeAttrEditor() = default;
     void set_topology(IMFTopology_ *t)
     {
         if (agg_owner()) return;
-        ComRef<IMFTopology_> *nr = t ? new (std::nothrow) ComRef<IMFTopology_>(t) : nullptr;
+        tt::ComBox<IMFTopology_> nr = t ? tt::ComBox<IMFTopology_>::retain(t) : tt::ComBox<IMFTopology_>{};
         if (t && !nr) return;
-        ComRef<IMFTopology_> *old = nullptr;
+        tt::ComBox<IMFTopology_> old;
         {
             tt::ScopedLock l(lock_);
-            old = topo_;
-            topo_ = nr;
+            old = std::move(topo_);
+            topo_ = std::move(nr);
         }
-        if (old) old->drop();
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -624,35 +624,41 @@ public:
         if (!attr_updates || !tt_mem_readable(attr_updates, (size_t)count * sizeof(*attr_updates)))
             return E_POINTER;
         std::vector<MFTOPONODE_ATTRIBUTE_UPDATE_> updates(attr_updates, attr_updates + count);
-        ComRef<IMFTopology_> *tr = nullptr;
+        tt::ComBox<IMFTopology_> tr;
         IMFTopology_ *topo = owned_topo_;
         if (!topo) {
             tt::ScopedLock l(lock_);
             tr = topo_;
-            if (tr) tr->grab();
-            if (tr) topo = tr->ptr;
+            topo = tr.get();
         }
         if (!topo) return MF_E_NOT_FOUND;
+        if (!tt_probe_com_iface(topo, 41, true)) return E_INVALIDARG;
         ULONGLONG cur_id = 0;
-        if (topo->GetTopologyID(&cur_id) >= 0 && id != 0 && cur_id != id) {
-            if (tr) tr->drop();
-            return MF_E_NOT_FOUND;
-        }
+        HRESULT id_hr;
+        { tt::AppCall app; id_hr = topo->GetTopologyID(&cur_id); }
+        if (id_hr >= 0 && id != 0 && cur_id != id) return MF_E_NOT_FOUND;
         HRESULT hr = S_OK;
         for (const auto &u : updates) {
             IMFTopologyNode_ *node = nullptr;
-            hr = topo->GetNodeByID(u.NodeId, &node);
+            { tt::AppCall app; hr = topo->GetNodeByID(u.NodeId, &node); }
             if (hr < 0 || !node) { hr = hr < 0 ? hr : MF_E_NOT_FOUND; break; }
-            switch (u.attrType) {
-            case 19 /* MF_ATTRIBUTE_UINT32 */: hr = node->SetUINT32(u.guidAttributeKey, u.u32); break;
-            case 21 /* MF_ATTRIBUTE_UINT64 */: hr = node->SetUINT64(u.guidAttributeKey, u.u64); break;
-            case 5  /* MF_ATTRIBUTE_DOUBLE */: hr = node->SetDouble(u.guidAttributeKey, u.d); break;
-            default: hr = E_INVALIDARG; break;
+            if (!tt_probe_com_iface(node, 24, true)) {
+                tt::com_release_safe(node);
+                hr = E_INVALIDARG;
+                break;
             }
-            node->Release();
+            {
+                tt::AppCall app;
+                switch (u.attrType) {
+                case 19 /* MF_ATTRIBUTE_UINT32 */: hr = node->SetUINT32(u.guidAttributeKey, u.u32); break;
+                case 21 /* MF_ATTRIBUTE_UINT64 */: hr = node->SetUINT64(u.guidAttributeKey, u.u64); break;
+                case 5  /* MF_ATTRIBUTE_DOUBLE */: hr = node->SetDouble(u.guidAttributeKey, u.d); break;
+                default: hr = E_INVALIDARG; break;
+                }
+            }
+            tt::com_release_safe(node);
             if (hr < 0) break;
         }
-        if (tr) tr->drop();
         return hr;
     }
 };
@@ -660,8 +666,11 @@ public:
 class TopoServiceLookup final : public tt::Com<TopoServiceLookup, IMFTopologyServiceLookup_> {
     IMFGetService_ *host_ = nullptr;
 public:
-    explicit TopoServiceLookup(IMFGetService_ *host) : host_(host) { if (host_) host_->AddRef(); }
-    ~TopoServiceLookup() { if (host_) host_->Release(); }
+    explicit TopoServiceLookup(IMFGetService_ *host) : host_(host)
+    {
+        if (host_ && !tt::com_addref_safe(host_)) host_ = nullptr;
+    }
+    ~TopoServiceLookup() { tt::com_release_safe(host_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
@@ -679,9 +688,10 @@ public:
         if (!objects || !tt_mem_writable(objects, sizeof(*objects))) return E_POINTER;
         *objects = nullptr;
         *num_objects = 0;
-        if (!host_) return MF_E_UNSUPPORTED_SERVICE;
+        if (!host_ || !tt_probe_com_iface(host_, 4, true)) return MF_E_UNSUPPORTED_SERVICE;
         void *obj = nullptr;
-        HRESULT hr = host_->GetService(service, riid, &obj);
+        HRESULT hr;
+        { tt::AppCall app; hr = host_->GetService(service, riid, &obj); }
         if (hr < 0 || !obj) return hr < 0 ? hr : MF_E_UNSUPPORTED_SERVICE;
         *objects = obj;
         *num_objects = 1;
@@ -696,9 +706,9 @@ public:
     explicit SourceTopologyProvider(IMFMediaSource_ *src, tt::IUnknown *owner = nullptr)
         : AggCom(owner), src_(src), owns_src_(owner == nullptr && src != nullptr)
     {
-        if (owns_src_) src_->AddRef();
+        if (owns_src_ && !tt::com_addref_safe(src_)) { src_ = nullptr; owns_src_ = false; }
     }
-    ~SourceTopologyProvider() { if (owns_src_) src_->Release(); }
+    ~SourceTopologyProvider() { if (owns_src_) tt::com_release_safe(src_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         return agg_qi(iid, out, { &IID_IMFMediaSourceTopologyProvider });
@@ -708,7 +718,7 @@ public:
         if (!tt_probe_out_ptr((void **)topology)) return E_POINTER;
         *topology = nullptr;
         if (!pd) return E_POINTER;
-        if (!probe_vtable(pd, 35)) return E_INVALIDARG;
+        if (!tt_probe_com_iface(pd, 35, true)) return E_INVALIDARG;
         typedef HRESULT (WINAPI *create_topo_t)(IMFTopology_ **);
         typedef HRESULT (WINAPI *create_node_t)(DWORD, IMFTopologyNode_ **);
         auto fn_topo = (create_topo_t)tt_builtin_lookup("mf", "MFCreateTopology");
@@ -718,13 +728,16 @@ public:
         HRESULT hr = fn_topo(&t);
         if (hr < 0 || !t) return hr < 0 ? hr : E_OUTOFMEMORY;
         DWORD n = 0;
-        hr = pd->GetStreamDescriptorCount(&n);
+        { tt::AppCall app; hr = pd->GetStreamDescriptorCount(&n); }
         if (hr >= 0) {
             if (n > 256) n = 256;
             for (DWORD i = 0; i < n; i++) {
                 BOOL sel = FALSE;
                 IMFStreamDescriptor_ *sd = nullptr;
-                if (pd->GetStreamDescriptorByIndex(i, &sel, &sd) < 0 || !sd) continue;
+                HRESULT shr;
+                { tt::AppCall app; shr = pd->GetStreamDescriptorByIndex(i, &sel, &sd); }
+                if (shr < 0 || !sd) continue;
+                if (!tt_probe_com_iface(sd, 3, true)) { tt::com_release_safe(sd); continue; }
                 if (sel) {
                     IMFTopologyNode_ *node = nullptr;
                     if (fn_node(MF_TOPOLOGY_SOURCESTREAM_NODE, &node) >= 0 && node) {
@@ -735,7 +748,7 @@ public:
                         node->Release();
                     }
                 }
-                sd->Release();
+                tt::com_release_safe(sd);
             }
         }
         *topology = t;
@@ -872,9 +885,9 @@ class RemoteAsyncCallback final : public tt::Com<RemoteAsyncCallback, IMFRemoteA
 public:
     explicit RemoteAsyncCallback(IMFAsyncCallback_ *inner) : inner_(inner)
     {
-        if (inner_) inner_->AddRef();
+        if (inner_ && !tt::com_addref_safe(inner_)) inner_ = nullptr;
     }
-    ~RemoteAsyncCallback() { if (inner_) inner_->Release(); }
+    ~RemoteAsyncCallback() { tt::com_release_safe(inner_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
@@ -883,25 +896,34 @@ public:
     }
     HRESULT WINAPI Invoke(HRESULT hr, tt::IUnknown *pRemoteResult) override
     {
-        if (pRemoteResult && !probe_vtable(pRemoteResult, 3)) return E_INVALIDARG;
+        if (pRemoteResult && !tt_probe_com_iface(pRemoteResult, 3, true)) return E_INVALIDARG;
         if (!inner_) return S_OK;
         IMFAsyncResult_ *res = nullptr;
         if (pRemoteResult) {
-            if (pRemoteResult->QueryInterface(IID_IMFAsyncResult, (void **)&res) < 0) res = nullptr;
-            else if (res && !probe_vtable(res, 8)) {
-                if (probe_vtable(res, 3)) res->Release();
+            HRESULT qhr;
+            { tt::AppCall app; qhr = pRemoteResult->QueryInterface(IID_IMFAsyncResult, (void **)&res); }
+            if (qhr < 0) res = nullptr;
+            else if (res && !tt_probe_com_iface(res, 6, true)) {
+                tt::com_release_safe(res);
                 res = nullptr;
             }
         }
         if (res) {
-            res->SetStatus(hr);
-            HRESULT r = inner_->Invoke(res);
-            res->Release();
+            HRESULT r;
+            {
+                tt::AppCall app;
+                res->SetStatus(hr);
+                r = inner_->Invoke(res);
+            }
+            tt::com_release_safe(res);
             return r;
         }
-        if (tt_mf_create_async_result(pRemoteResult, inner_, nullptr, &res) >= 0 && res) {
+        HRESULT ahr;
+        { tt::AppCall app; ahr = tt_mf_create_async_result(pRemoteResult, inner_, nullptr, &res); }
+        if (ahr >= 0 && res) {
             res->SetStatus(hr);
-            HRESULT r = inner_->Invoke(res);
+            HRESULT r;
+            { tt::AppCall app; r = inner_->Invoke(res); }
             res->Release();
             return r;
         }
@@ -1473,25 +1495,22 @@ public:
 
 class TimedText final : public AggCom<TimedText, IMFTimedText_> {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
-    ComRef<IMFTimedTextNotify_> *notify_ = nullptr;
+    tt::ComBox<IMFTimedTextNotify_> notify_;
     std::vector<TimedTextTrack *> tracks_;
     DWORD next_track_id_ = 1;
     double offset_ = 0.0;
     bool in_band_enabled_ = false;
 
-    ComRef<IMFTimedTextNotify_> *snap_notify()
+    tt::ComBox<IMFTimedTextNotify_> snap_notify()
     {
         tt::ScopedLock l(lock_);
-        ComRef<IMFTimedTextNotify_> *n = notify_;
-        if (n) n->grab();
-        return n;
+        return notify_;
     }
 public:
     explicit TimedText(tt::IUnknown *owner = nullptr) : AggCom(owner) {}
     ~TimedText()
     {
         for (auto *t : tracks_) t->Release();
-        if (notify_) notify_->drop();
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1499,16 +1518,15 @@ public:
     }
     HRESULT WINAPI RegisterNotifications(IMFTimedTextNotify_ *notify) override
     {
-        if (notify && !probe_vtable(notify, 10)) return E_INVALIDARG;
-        ComRef<IMFTimedTextNotify_> *nr = notify ? new (std::nothrow) ComRef<IMFTimedTextNotify_>(notify) : nullptr;
+        if (notify && !tt_probe_com_iface(notify, 10, true)) return E_INVALIDARG;
+        tt::ComBox<IMFTimedTextNotify_> nr = notify ? tt::ComBox<IMFTimedTextNotify_>::retain(notify) : tt::ComBox<IMFTimedTextNotify_>{};
         if (notify && !nr) return E_OUTOFMEMORY;
-        ComRef<IMFTimedTextNotify_> *old = nullptr;
+        tt::ComBox<IMFTimedTextNotify_> old;
         {
             tt::ScopedLock l(lock_);
-            old = notify_;
-            notify_ = nr;
+            old = std::move(notify_);
+            notify_ = std::move(nr);
         }
-        if (old) old->drop();
         return S_OK;
     }
     HRESULT WINAPI SelectTrack(DWORD id, BOOL selected) override
@@ -1521,9 +1539,8 @@ public:
             }
         }
         if (!found) return MF_E_NOT_FOUND;
-        if (ComRef<IMFTimedTextNotify_> *n = snap_notify()) {
-            n->ptr->TrackSelected(id, selected);
-            n->drop();
+        if (auto n = snap_notify()) {
+            if (tt_probe_com_iface(n.get(), 10, true)) { tt::AppCall app; n->TrackSelected(id, selected); }
         }
         return S_OK;
     }
@@ -1545,10 +1562,12 @@ public:
             tracks_.push_back(trk);
         }
         if (id) *id = tid;
-        if (ComRef<IMFTimedTextNotify_> *n = snap_notify()) {
-            n->ptr->TrackAdded(tid);
-            n->ptr->TrackReadyStateChanged(tid);
-            n->drop();
+        if (auto n = snap_notify()) {
+            if (tt_probe_com_iface(n.get(), 10, true)) {
+                tt::AppCall app;
+                n->TrackAdded(tid);
+                n->TrackReadyStateChanged(tid);
+            }
         }
         return S_OK;
     }
@@ -1571,10 +1590,12 @@ public:
             tracks_.push_back(trk);
         }
         if (id) *id = tid;
-        if (ComRef<IMFTimedTextNotify_> *n = snap_notify()) {
-            n->ptr->TrackAdded(tid);
-            n->ptr->TrackReadyStateChanged(tid);
-            n->drop();
+        if (auto n = snap_notify()) {
+            if (tt_probe_com_iface(n.get(), 10, true)) {
+                tt::AppCall app;
+                n->TrackAdded(tid);
+                n->TrackReadyStateChanged(tid);
+            }
         }
         return S_OK;
     }
@@ -1597,9 +1618,8 @@ public:
             t->grab_ref();
         }
         *track = t;
-        if (ComRef<IMFTimedTextNotify_> *n = snap_notify()) {
-            n->ptr->TrackAdded(tid);
-            n->drop();
+        if (auto n = snap_notify()) {
+            if (tt_probe_com_iface(n.get(), 10, true)) { tt::AppCall app; n->TrackAdded(tid); }
         }
         return S_OK;
     }
@@ -1621,9 +1641,8 @@ public:
         }
         if (!removed) return MF_E_NOT_FOUND;
         removed->Release();
-        if (ComRef<IMFTimedTextNotify_> *n = snap_notify()) {
-            n->ptr->TrackRemoved(tid);
-            n->drop();
+        if (auto n = snap_notify()) {
+            if (tt_probe_com_iface(n.get(), 10, true)) { tt::AppCall app; n->TrackRemoved(tid); }
         }
         return S_OK;
     }
@@ -1692,7 +1711,7 @@ HRESULT qi_timed_text(TimedTextState *st, const GUID &iid, void **out)
 class SourceBuffer final : public tt::Com<SourceBuffer, IMFSourceBuffer_> {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::u16string mime_;
-    ComRef<IMFSourceBufferNotify_> *notify_ = nullptr;
+    tt::ComBox<IMFSourceBufferNotify_> notify_;
     bool updating_ = false;
     double ts_offset_ = 0.0;
     double win_start_ = 0.0;
@@ -1700,18 +1719,16 @@ class SourceBuffer final : public tt::Com<SourceBuffer, IMFSourceBuffer_> {
     size_t total_bytes_ = 0;
     std::vector<std::pair<double, double>> ranges_;
 
-    ComRef<IMFSourceBufferNotify_> *snap_notify()
+    tt::ComBox<IMFSourceBufferNotify_> snap_notify()
     {
         tt::ScopedLock l(lock_);
-        ComRef<IMFSourceBufferNotify_> *n = notify_;
-        if (n) n->grab();
-        return n;
+        return notify_;
     }
 public:
     void grab_ref() { tt::Com<SourceBuffer, IMFSourceBuffer_>::AddRef(); }
     SourceBuffer(std::u16string mime, IMFSourceBufferNotify_ *notify)
-        : mime_(std::move(mime)), notify_(notify ? new ComRef<IMFSourceBufferNotify_>(notify) : nullptr) {}
-    ~SourceBuffer() { if (notify_) notify_->drop(); }
+        : mime_(std::move(mime)), notify_(notify ? tt::ComBox<IMFSourceBufferNotify_>::retain(notify) : tt::ComBox<IMFSourceBufferNotify_>{}) {}
+    ~SourceBuffer() = default;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
@@ -1769,8 +1786,8 @@ public:
             if (total_bytes_ + len > MAX_MSE_BUFFER_BYTES) return E_OUTOFMEMORY;
             updating_ = true;
         }
-        ComRef<IMFSourceBufferNotify_> *n = snap_notify();
-        if (n) n->ptr->OnUpdateStart();
+        auto n = snap_notify();
+        if (n && tt_probe_com_iface(n.get(), 8, true)) { tt::AppCall app; n->OnUpdateStart(); }
         {
             tt::ScopedLock l(lock_);
             total_bytes_ += len;
@@ -1794,19 +1811,16 @@ public:
             }
             updating_ = false;
         }
-        if (n) {
-            if (tt_probe_com_iface(n->ptr, 8, true)) {
-                tt::AppCall app;
-                n->ptr->OnUpdate();
-                n->ptr->OnUpdateEnd();
-            }
-            n->drop();
+        if (n && tt_probe_com_iface(n.get(), 8, true)) {
+            tt::AppCall app;
+            n->OnUpdate();
+            n->OnUpdateEnd();
         }
         return S_OK;
     }
     HRESULT WINAPI AppendByteStream(IMFByteStream_ *stream, ULONGLONG *max_len) override
     {
-        if (!stream || !probe_vtable(stream, 18)) return E_POINTER;
+        if (!stream || !tt_probe_com_iface(stream, 10, true)) return E_POINTER;
         if (max_len && !tt_mem_readable(max_len, sizeof(*max_len))) return E_POINTER;
         ULONGLONG cap = max_len ? *max_len : (ULONGLONG)MAX_MSE_BUFFER_BYTES;
         if (cap > MAX_MSE_BUFFER_BYTES) cap = MAX_MSE_BUFFER_BYTES;
@@ -1829,9 +1843,8 @@ public:
             tt::ScopedLock l(lock_);
             updating_ = false;
         }
-        if (ComRef<IMFSourceBufferNotify_> *n = snap_notify()) {
-            if (tt_probe_com_iface(n->ptr, 8, true)) { tt::AppCall app; n->ptr->OnAbort(); }
-            n->drop();
+        if (auto n = snap_notify()) {
+            if (tt_probe_com_iface(n.get(), 8, true)) { tt::AppCall app; n->OnAbort(); }
         }
         return S_OK;
     }
@@ -1843,8 +1856,8 @@ public:
             if (updating_) return E_INVALID_OPERATION_;
             updating_ = true;
         }
-        ComRef<IMFSourceBufferNotify_> *n = snap_notify();
-        if (n && tt_probe_com_iface(n->ptr, 8, true)) { tt::AppCall app; n->ptr->OnUpdateStart(); }
+        auto n = snap_notify();
+        if (n && tt_probe_com_iface(n.get(), 8, true)) { tt::AppCall app; n->OnUpdateStart(); }
         {
             tt::ScopedLock l(lock_);
             std::vector<std::pair<double, double>> kept;
@@ -1859,10 +1872,10 @@ public:
             ranges_.swap(kept);
             updating_ = false;
         }
-        if (n) {
-            n->ptr->OnUpdate();
-            n->ptr->OnUpdateEnd();
-            n->drop();
+        if (n && tt_probe_com_iface(n.get(), 8, true)) {
+            tt::AppCall app;
+            n->OnUpdate();
+            n->OnUpdateEnd();
         }
         return S_OK;
     }
@@ -1893,32 +1906,28 @@ public:
 
 class MediaSourceExtension final : public tt::Com<MediaSourceExtension, IMFMediaSourceExtension_> {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
-    ComRef<IMFMediaSourceExtensionNotify_> *notify_ = nullptr;
+    tt::ComBox<IMFMediaSourceExtensionNotify_> notify_;
     DWORD ready_state_ = 2 /* MF_MSE_READY_OPEN */;
     double duration_ = NAN;
     std::vector<SourceBuffer *> bufs_;
 
-    ComRef<IMFMediaSourceExtensionNotify_> *snap_notify()
+    tt::ComBox<IMFMediaSourceExtensionNotify_> snap_notify()
     {
         tt::ScopedLock l(lock_);
-        ComRef<IMFMediaSourceExtensionNotify_> *n = notify_;
-        if (n) n->grab();
-        return n;
+        return notify_;
     }
 public:
     explicit MediaSourceExtension(IMFMediaSourceExtensionNotify_ *notify)
-        : notify_(notify ? new (std::nothrow) ComRef<IMFMediaSourceExtensionNotify_>(notify) : nullptr) {}
-    bool init_ok(IMFMediaSourceExtensionNotify_ *notify) const { return !notify || notify_ != nullptr; }
+        : notify_(notify ? tt::ComBox<IMFMediaSourceExtensionNotify_>::retain(notify) : tt::ComBox<IMFMediaSourceExtensionNotify_>{}) {}
+    bool init_ok(IMFMediaSourceExtensionNotify_ *notify) const { return !notify || (bool)notify_; }
     ~MediaSourceExtension()
     {
         for (auto *b : bufs_) b->Release();
-        if (notify_) notify_->drop();
     }
     void fire_open()
     {
-        if (ComRef<IMFMediaSourceExtensionNotify_> *n = snap_notify()) {
-            n->ptr->OnSourceOpen();
-            n->drop();
+        if (auto n = snap_notify()) {
+            if (tt_probe_com_iface(n.get(), 6, true)) { tt::AppCall app; n->OnSourceOpen(); }
         }
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -2001,9 +2010,8 @@ public:
             tt::ScopedLock l(lock_);
             ready_state_ = 3 /* MF_MSE_READY_ENDED */;
         }
-        if (ComRef<IMFMediaSourceExtensionNotify_> *n = snap_notify()) {
-            n->ptr->OnSourceEnded();
-            n->drop();
+        if (auto n = snap_notify()) {
+            if (tt_probe_com_iface(n.get(), 6, true)) { tt::AppCall app; n->OnSourceEnded(); }
         }
         return S_OK;
     }
@@ -2041,7 +2049,7 @@ class MediaKeySession final : public tt::Com<MediaKeySession, IMFMediaKeySession
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::u16string key_system_;
     std::u16string session_id_;
-    ComRef<IMFMediaKeySessionNotify_> *notify_ = nullptr;
+    tt::ComBox<IMFMediaKeySessionNotify_> notify_;
     USHORT err_code_ = 0;
     DWORD sys_err_ = 0;
     bool closed_ = false;
@@ -2050,9 +2058,9 @@ class MediaKeySession final : public tt::Com<MediaKeySession, IMFMediaKeySession
 public:
     MediaKeySession(std::u16string ks, std::u16string sid, IMFMediaKeySessionNotify_ *notify)
         : key_system_(std::move(ks)), session_id_(std::move(sid)),
-          notify_(notify ? new (std::nothrow) ComRef<IMFMediaKeySessionNotify_>(notify) : nullptr) {}
-    bool init_ok(IMFMediaKeySessionNotify_ *notify) const { return !notify || notify_ != nullptr; }
-    ~MediaKeySession() { if (notify_) notify_->drop(); }
+          notify_(notify ? tt::ComBox<IMFMediaKeySessionNotify_>::retain(notify) : tt::ComBox<IMFMediaKeySessionNotify_>{}) {}
+    bool init_ok(IMFMediaKeySessionNotify_ *notify) const { return !notify || (bool)notify_; }
+    ~MediaKeySession() = default;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
@@ -2095,7 +2103,7 @@ public:
         if (!buf) return E_OUTOFMEMORY;
         if (!tt_peek_copy(buf.get(), key, key_len)) return E_POINTER;
         std::unique_ptr<BYTE[]> old_key;
-        ComRef<IMFMediaKeySessionNotify_> *n = nullptr;
+        tt::ComBox<IMFMediaKeySessionNotify_> n;
         {
             tt::ScopedLock l(lock_);
             if (closed_) return MF_E_SHUTDOWN;
@@ -2103,24 +2111,18 @@ public:
             key_data_ = std::move(buf);
             key_len_ = key_len;
             n = notify_;
-            if (n) n->grab();
         }
-        if (n) {
-            { tt::AppCall app; n->ptr->KeyAdded(); }
-            n->drop();
-        }
+        if (n && tt_probe_com_iface(n.get(), 6, true)) { tt::AppCall app; n->KeyAdded(); }
         return S_OK;
     }
     HRESULT WINAPI Close() override
     {
-        ComRef<IMFMediaKeySessionNotify_> *old = nullptr;
+        tt::ComBox<IMFMediaKeySessionNotify_> old;
         {
             tt::ScopedLock l(lock_);
             closed_ = true;
-            old = notify_;
-            notify_ = nullptr;
+            old = std::move(notify_);
         }
-        if (old) old->drop();
         return S_OK;
     }
 };
@@ -2167,7 +2169,7 @@ public:
             const BYTE *msg = (init_data && init_data_len) ? init_data : kReq;
             DWORD msg_len = (init_data && init_data_len) ? init_data_len : (DWORD)sizeof(kReq);
             BSTR dst = tt_SysAllocString((const WCHAR *)u"");
-            notify->KeyMessage(dst, msg, msg_len);
+            { tt::AppCall app; notify->KeyMessage(dst, msg, msg_len); }
             if (dst) tt_SysFreeString(dst);
         }
         return S_OK;
@@ -2231,7 +2233,8 @@ public:
         if (!read_wstr_opt(url, u)) return E_POINTER;
         if (type > 1) return E_INVALIDARG;
         IMFAsyncResult_ *res = nullptr;
-        HRESULT hr = tt_mf_create_async_result(bytestream, callback, state, &res);
+        HRESULT hr;
+        { tt::AppCall app; hr = tt_mf_create_async_result(bytestream, callback, state, &res); }
         if (hr < 0) return hr;
         res->SetStatus(bytestream ? S_OK : MF_E_UNSUPPORTED_SCHEME);
         hr = tt_mf_invoke(res);
@@ -2243,9 +2246,11 @@ public:
     {
         if (!tt_probe_out_ptr((void **)object)) return E_POINTER;
         *object = nullptr;
-        if (!result || !probe_vtable(result, 8)) return E_POINTER;
-        HRESULT hr = result->GetStatus();
+        if (!result || !tt_probe_com_iface(result, 7, true)) return E_POINTER;
+        HRESULT hr;
+        { tt::AppCall app; hr = result->GetStatus(); }
         if (hr < 0) return hr;
+        tt::AppCall app;
         return result->GetObject(object);
     }
 };
@@ -2446,36 +2451,40 @@ public:
     HRESULT WINAPI BeginWriteSample(IMFSample_ *sample, IMFAsyncCallback_ *callback, tt::IUnknown *state) override
     {
         if (!sample || !callback) return E_POINTER;
-        if (!probe_vtable(sample, 47) || !probe_vtable(callback, 5)) return E_INVALIDARG;
-        if (state && !probe_vtable(state, 3)) return E_INVALIDARG;
+        if (!tt_probe_com_iface(sample, 42, true) || !tt_probe_com_iface(callback, 5, true)) return E_INVALIDARG;
+        if (state && !tt_probe_com_iface(state, 3, true)) return E_INVALIDARG;
         {
             tt::ScopedLock l(lock_);
             if (closed_) return MF_E_SHUTDOWN;
         }
         HRESULT write_hr = S_OK;
         IMFMediaBuffer_ *buf = nullptr;
-        if (sample->ConvertToContiguousBuffer(&buf) >= 0 && buf) {
-            if (probe_vtable(buf, 8)) {
+        HRESULT chr;
+        { tt::AppCall app; chr = sample->ConvertToContiguousBuffer(&buf); }
+        if (chr >= 0 && buf) {
+            if (tt_probe_com_iface(buf, 5, true)) {
                 BYTE *data = nullptr;
                 DWORD cur = 0;
-                if (buf->Lock(&data, nullptr, &cur) >= 0) {
+                HRESULT lhr;
+                { tt::AppCall app; lhr = buf->Lock(&data, nullptr, &cur); }
+                if (lhr >= 0) {
                     if (bs_ && data && cur > 0) {
                         if (!tt_mem_readable(data, cur)) {
                             write_hr = E_POINTER;
-                        } else {
+                        } else if (tt_probe_com_iface(bs_, 13, true)) {
                             ULONG written = 0;
+                            tt::AppCall app;
                             write_hr = bs_->Write(data, cur, &written);
                         }
                     }
-                    buf->Unlock();
+                    { tt::AppCall app; buf->Unlock(); }
                 }
-                buf->Release();
-            } else if (probe_vtable(buf, 3)) {
-                buf->Release();
             }
+            tt::com_release_safe(buf);
         }
         IMFAsyncResult_ *res = nullptr;
-        HRESULT hr = tt_mf_create_async_result(nullptr, callback, state, &res);
+        HRESULT hr;
+        { tt::AppCall app; hr = tt_mf_create_async_result(nullptr, callback, state, &res); }
         if (hr < 0) return hr;
         res->SetStatus(write_hr);
         hr = tt_mf_invoke(res);
@@ -2484,7 +2493,8 @@ public:
     }
     HRESULT WINAPI EndWriteSample(IMFAsyncResult_ *result) override
     {
-        if (!result || !probe_vtable(result, 8)) return E_POINTER;
+        if (!result || !tt_probe_com_iface(result, 5, true)) return E_POINTER;
+        tt::AppCall app;
         return result->GetStatus();
     }
     HRESULT WINAPI Close() override
@@ -2775,7 +2785,7 @@ class VideoProcessorControl final : public AggCom<VideoProcessorControl, IMFVide
     tt::IUnknown *output_dev_ = nullptr;
 public:
     explicit VideoProcessorControl(tt::IUnknown *owner = nullptr) : AggCom(owner) {}
-    ~VideoProcessorControl() { if (output_dev_) output_dev_->Release(); }
+    ~VideoProcessorControl() { tt::com_release_safe(output_dev_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         return agg_qi(iid, out, { &IID_IMFVideoProcessorControl, &IID_IMFVideoProcessorControl2, &IID_IMFVideoProcessorControl3 });
@@ -2883,15 +2893,15 @@ public:
     }
     HRESULT WINAPI SetOutputDevice(tt::IUnknown *output_device) override
     {
-        if (output_device && !probe_vtable(output_device, 3)) return E_INVALIDARG;
-        if (output_device) output_device->AddRef();
+        if (output_device && !tt_probe_com_iface(output_device, 3, true)) return E_INVALIDARG;
+        if (output_device) { tt::AppCall app; output_device->AddRef(); }
         tt::IUnknown *old = nullptr;
         {
             tt::ScopedLock l(lock_);
             old = output_dev_;
             output_dev_ = output_device;
         }
-        if (old) old->Release();
+        tt::com_release_safe(old);
         return S_OK;
     }
 };
@@ -2989,42 +2999,39 @@ HRESULT WINAPI QualityAdviseLimitsIface::GetMinimumQualityLevel(DWORD *level)
 
 class ClockConsumer final : public AggCom<ClockConsumer, IMFClockConsumer_> {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
-    ComRef<IMFPresentationClock_> *clock_ = nullptr;
+    tt::ComBox<IMFPresentationClock_> clock_;
 public:
     explicit ClockConsumer(tt::IUnknown *owner = nullptr) : AggCom(owner) {}
-    ~ClockConsumer() { if (clock_) clock_->drop(); }
+    ~ClockConsumer() = default;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         return agg_qi(iid, out, { &IID_IMFClockConsumer });
     }
     HRESULT WINAPI SetPresentationClock(IMFPresentationClock_ *clock) override
     {
-        if (clock && !probe_vtable(clock, 16)) return E_INVALIDARG;
-        ComRef<IMFPresentationClock_> *nr = clock ? new (std::nothrow) ComRef<IMFPresentationClock_>(clock) : nullptr;
+        if (clock && !tt_probe_com_iface(clock, 16, true)) return E_INVALIDARG;
+        tt::ComBox<IMFPresentationClock_> nr = clock ? tt::ComBox<IMFPresentationClock_>::retain(clock) : tt::ComBox<IMFPresentationClock_>{};
         if (clock && !nr) return E_OUTOFMEMORY;
-        ComRef<IMFPresentationClock_> *old = nullptr;
+        tt::ComBox<IMFPresentationClock_> old;
         {
             tt::ScopedLock l(lock_);
-            old = clock_;
-            clock_ = nr;
+            old = std::move(clock_);
+            clock_ = std::move(nr);
         }
-        if (old) old->drop();
         return S_OK;
     }
     HRESULT WINAPI GetPresentationClock(IMFPresentationClock_ **clock) override
     {
         if (!tt_probe_out_ptr((void **)clock)) return E_POINTER;
         *clock = nullptr;
-        ComRef<IMFPresentationClock_> *cr = nullptr;
+        tt::ComBox<IMFPresentationClock_> cr;
         {
             tt::ScopedLock l(lock_);
             cr = clock_;
-            if (cr) cr->grab();
         }
         if (!cr) return MF_E_NO_CLOCK;
-        cr->ptr->AddRef();
-        *clock = cr->ptr;
-        cr->drop();
+        if (!tt::com_addref_safe(cr.get())) return MF_E_NO_CLOCK;
+        *clock = cr.get();
         return S_OK;
     }
 };
@@ -3280,16 +3287,18 @@ HRESULT create_media_source_extension(DWORD, IMFAttributes_ *attrs, const GUID &
     *out = nullptr;
     IMFMediaSourceExtensionNotify_ *notify = nullptr;
     if (attrs) {
-        if (!probe_vtable(attrs, 33)) return E_INVALIDARG;
-        if (attrs->GetUnknown(MF_MEDIA_ENGINE_CALLBACK_, IID_IMFMediaSourceExtensionNotify, (void **)&notify) >= 0 && notify) {
-            if (!probe_vtable(notify, 6)) {
-                if (probe_vtable(notify, 3)) notify->Release();
+        if (!tt_probe_com_iface(attrs, 18, true)) return E_INVALIDARG;
+        HRESULT ghr;
+        { tt::AppCall app; ghr = attrs->GetUnknown(MF_MEDIA_ENGINE_CALLBACK_, IID_IMFMediaSourceExtensionNotify, (void **)&notify); }
+        if (ghr >= 0 && notify) {
+            if (!tt_probe_com_iface(notify, 6, true)) {
+                tt::com_release_safe(notify);
                 return E_INVALIDARG;
             }
         }
     }
     MediaSourceExtension *mse = new (std::nothrow) MediaSourceExtension(notify);
-    if (notify) notify->Release();
+    tt::com_release_safe(notify);
     if (!mse || !mse->init_ok(notify)) { if (mse) mse->Release(); return E_OUTOFMEMORY; }
     HRESULT hr = mse->QueryInterface(iid, out);
     if (hr >= 0) mse->fire_open();

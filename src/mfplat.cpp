@@ -12,6 +12,7 @@
 #include "rtworkq.h"
 #include "istream.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
@@ -97,20 +98,26 @@ public:
             return E_INVALIDARG;
         }
         if (!other) return E_POINTER;   /* Windows faults here */
+        if (!tt_probe_com_iface(other, 32, true)) return E_INVALIDARG;
         *flags = 0;
-        if (other->GetGUID(MF_MT_MAJOR_TYPE, &b) < 0) return E_INVALIDARG;
+        HRESULT ghr;
+        { tt::AppCall app; ghr = other->GetGUID(MF_MT_MAJOR_TYPE, &b); }
+        if (ghr < 0) return E_INVALIDARG;
         if (guid_eq(a, b)) *flags |= 1;   /* MF_MEDIATYPE_EQUAL_MAJOR_TYPES */
-        bool sa = GetGUID(MF_MT_SUBTYPE, &a) >= 0, sb = other->GetGUID(MF_MT_SUBTYPE, &b) >= 0;
+        bool sa = GetGUID(MF_MT_SUBTYPE, &a) >= 0;
+        bool sb;
+        { tt::AppCall app; sb = other->GetGUID(MF_MT_SUBTYPE, &b) >= 0; }
         if (sa == sb && (!sa || guid_eq(a, b))) *flags |= 2;   /* FORMAT_TYPES */
         /* format data: the items (except major/subtype/user-data/independence) of one type are a subset of the other's */
         auto data_match = [&](IMFAttributes_ *x, IMFAttributes_ *y) {
-            UINT n = 0; x->GetCount(&n);
+            UINT n = 0;
+            { tt::AppCall app; x->GetCount(&n); }
             for (UINT i = 0; i < n; i++) {
-                GUID k; PROPVARIANT pv; BOOL eq = FALSE;
-                x->GetItemByIndex(i, &k, &pv);
+                GUID k; PROPVARIANT pv = {}; BOOL eq = FALSE;
+                { tt::AppCall app; x->GetItemByIndex(i, &k, &pv); }
                 if (!guid_eq(k, MF_MT_MAJOR_TYPE) && !guid_eq(k, MF_MT_SUBTYPE) &&
                     !guid_eq(k, MF_MT_USER_DATA) && !guid_eq(k, MF_MT_ALL_SAMPLES_INDEPENDENT))
-                    y->CompareItem(k, pv, &eq);
+                { tt::AppCall app; y->CompareItem(k, pv, &eq); }
                 else eq = TRUE;
                 tt_PropVariantClear(&pv);
                 if (!eq) return false;
@@ -119,12 +126,15 @@ public:
         };
         if ((*flags & 1) && (!sa || !sb || guid_eq(a, b)) && (data_match(this, other) || data_match(other, this))) *flags |= 4;   /* FORMAT_DATA */
         UINT la = 0, lb = 0;
-        bool ua = GetBlobSize(MF_MT_USER_DATA, &la) >= 0, ub = other->GetBlobSize(MF_MT_USER_DATA, &lb) >= 0;
+        bool ua = GetBlobSize(MF_MT_USER_DATA, &la) >= 0;
+        bool ub;
+        { tt::AppCall app; ub = other->GetBlobSize(MF_MT_USER_DATA, &lb) >= 0; }
         if (ua == ub) {
             bool same = !ua;
             if (ua && la == lb) {
                 std::vector<BYTE> x(la ? la : 1), y(lb ? lb : 1);
-                GetBlob(MF_MT_USER_DATA, x.data(), la, nullptr); other->GetBlob(MF_MT_USER_DATA, y.data(), lb, nullptr);
+                GetBlob(MF_MT_USER_DATA, x.data(), la, nullptr);
+                { tt::AppCall app; other->GetBlob(MF_MT_USER_DATA, y.data(), lb, nullptr); }
                 same = !memcmp(x.data(), y.data(), la);
             }
             if (same) *flags |= 8;   /* FORMAT_USER_DATA */
@@ -446,8 +456,7 @@ public:
             if (snap.size() == 1) {
                 if (out && snap[0] && snap[0]->p) {
                     auto *mb = static_cast<IMFMediaBuffer_ *>(snap[0]->p);
-                    mb->AddRef();
-                    *out = mb;
+                    if (tt::com_addref_safe(mb)) *out = mb;
                 }
                 return S_OK;
             }
@@ -455,7 +464,10 @@ public:
             DWORD total = 0;
             for (auto *b : snap) {
                 DWORD n = 0;
-                if (b && b->p) static_cast<IMFMediaBuffer_ *>(b->p)->GetCurrentLength(&n);
+                if (b && b->p && tt_probe_com_iface(b->p, 6, true)) {
+                    tt::AppCall app;
+                    static_cast<IMFMediaBuffer_ *>(b->p)->GetCurrentLength(&n);
+                }
                 total += n;
             }
             uint64_t need = (uint64_t)total + 16;
@@ -471,13 +483,14 @@ public:
                 for (auto *b : snap) {
                     if (!b || !b->p) continue;
                     auto *sb = static_cast<IMFMediaBuffer_ *>(b->p);
+                    if (!tt_probe_com_iface(sb, 6, true)) { hr = E_INVALIDARG; break; }
                     BYTE *p = nullptr; DWORD n = 0;
-                    hr = sb->Lock(&p, nullptr, &n);
+                    { tt::AppCall app; hr = sb->Lock(&p, nullptr, &n); }
                     if (hr < 0) break;
-                    if (n > dst_max - off) { sb->Unlock(); hr = MF_E_BUFFERTOOSMALL; break; }
-                    if (n && (!p || !dst_p)) { sb->Unlock(); hr = E_UNEXPECTED_; break; }
+                    if (n > dst_max - off) { { tt::AppCall app; sb->Unlock(); } hr = MF_E_BUFFERTOOSMALL; break; }
+                    if (n && (!p || !dst_p)) { { tt::AppCall app; sb->Unlock(); } hr = E_UNEXPECTED_; break; }
                     if (n) memcpy(dst_p + off, p, n);
-                    sb->Unlock();
+                    { tt::AppCall app; sb->Unlock(); }
                     off += n;
                 }
                 nb->Unlock();
@@ -513,8 +526,7 @@ public:
             if (retry) continue;
             if (hr >= 0 && out && ret_box && ret_box->p) {
                 auto *mb = static_cast<IMFMediaBuffer_ *>(ret_box->p);
-                mb->AddRef();
-                *out = mb;
+                if (tt::com_addref_safe(mb)) *out = mb;
             }
             if (out && ret_box) ret_box->unpin();
             return hr;
@@ -522,8 +534,8 @@ public:
     }
     HRESULT WINAPI AddBuffer(IMFMediaBuffer_ *b) override
     {
-        if (!b) return E_INVALIDARG;
-        b->AddRef();
+        if (!b || !tt_probe_com_iface(b, 3, true)) return E_INVALIDARG;
+        { tt::AppCall app; b->AddRef(); }
         tt_mfattr::UnkBox *box = tt_mfattr::UnkBox::adopt(b);
         if (!box) return E_OUTOFMEMORY;
         tt::ScopedLock l(lock_);
@@ -567,7 +579,10 @@ public:
         DWORD t = 0;
         for (auto *b : snap) {
             DWORD n = 0;
-            if (b && b->p) static_cast<IMFMediaBuffer_ *>(b->p)->GetCurrentLength(&n);
+            if (b && b->p && tt_probe_com_iface(b->p, 6, true)) {
+                tt::AppCall app;
+                static_cast<IMFMediaBuffer_ *>(b->p)->GetCurrentLength(&n);
+            }
             t += n;
             if (b) b->unpin();
         }
@@ -577,7 +592,7 @@ public:
     HRESULT WINAPI CopyToBuffer(IMFMediaBuffer_ *dst) override
     {
         if (surface_sample_) return E_NOTIMPL;
-        if (!dst) return E_INVALIDARG;
+        if (!dst || !tt_probe_com_iface(dst, 7, true)) return E_INVALIDARG;
         std::vector<tt_mfattr::UnkBox *> snap;
         {
             tt::ScopedLock l(lock_);
@@ -588,28 +603,33 @@ public:
         DWORD total = 0, max = 0;
         for (auto *b : snap) {
             DWORD n = 0;
-            if (b && b->p) static_cast<IMFMediaBuffer_ *>(b->p)->GetCurrentLength(&n);
+            if (b && b->p && tt_probe_com_iface(b->p, 6, true)) {
+                tt::AppCall app;
+                static_cast<IMFMediaBuffer_ *>(b->p)->GetCurrentLength(&n);
+            }
             total += n;
         }
         BYTE *out = nullptr;
-        HRESULT hr = dst->Lock(&out, &max, nullptr);
+        HRESULT hr;
+        { tt::AppCall app; hr = dst->Lock(&out, &max, nullptr); }
         if (hr < 0) return hr;
-        if (total > max) { dst->Unlock(); return MF_E_BUFFERTOOSMALL; }
+        if (total > max) { { tt::AppCall app; dst->Unlock(); } return MF_E_BUFFERTOOSMALL; }
         DWORD off = 0;
         for (auto *b : snap) {
             if (!b || !b->p) continue;
             auto *sb = static_cast<IMFMediaBuffer_ *>(b->p);
+            if (!tt_probe_com_iface(sb, 6, true)) { { tt::AppCall app; dst->Unlock(); } return E_INVALIDARG; }
             BYTE *p = nullptr; DWORD n = 0;
-            hr = sb->Lock(&p, nullptr, &n);
-            if (hr < 0) { dst->Unlock(); return hr; }
-            if (n > max - off) { sb->Unlock(); dst->Unlock(); return MF_E_BUFFERTOOSMALL; }
-            if (n && (!p || !out)) { sb->Unlock(); dst->Unlock(); return E_UNEXPECTED_; }
+            { tt::AppCall app; hr = sb->Lock(&p, nullptr, &n); }
+            if (hr < 0) { { tt::AppCall app; dst->Unlock(); } return hr; }
+            if (n > max - off) { { tt::AppCall app; sb->Unlock(); dst->Unlock(); } return MF_E_BUFFERTOOSMALL; }
+            if (n && (!p || !out)) { { tt::AppCall app; sb->Unlock(); dst->Unlock(); } return E_UNEXPECTED_; }
             if (n) memcpy(out + off, p, n);
-            sb->Unlock();
+            { tt::AppCall app; sb->Unlock(); }
             off += n;
         }
-        dst->Unlock();
-        return dst->SetCurrentLength(off);
+        { tt::AppCall app; dst->Unlock(); }
+        { tt::AppCall app; return dst->SetCurrentLength(off); }
     }
 };
 
@@ -852,9 +872,9 @@ class EventQueue final : public tt::Com<EventQueue, IMFMediaEventQueue_> {
 public:
     ~EventQueue()
     {
-        for (auto *e : events_) if (e) e->Release();
-        for (auto &p : completed_) if (p.second) p.second->Release();
-        if (waiting_) waiting_->Release();
+        for (auto *e : events_) tt::com_release_safe(e);
+        for (auto &p : completed_) tt::com_release_safe(p.second);
+        tt::com_release_safe(waiting_);
         pthread_cond_destroy(&c_);
         pthread_mutex_destroy(&m_);
     }
@@ -958,13 +978,18 @@ public:
             }
             return S_OK;
         }
+        if (!tt_probe_com_iface(result, 7, true)) return E_INVALIDARG;
         tt::IUnknown *o = nullptr;
-        if (result->GetObject(&o) < 0 || !o) return E_FAIL;
+        HRESULT ghr;
+        { tt::AppCall app; ghr = result->GetObject(&o); }
+        if (ghr < 0 || !o) return E_FAIL;
+        if (!tt_probe_com_iface(o, 3, true)) return E_FAIL;
         IMFMediaEvent_ *qi_ev = nullptr;
-        HRESULT hr = o->QueryInterface(IID_IMFMediaEvent, (void **)&qi_ev);
-        o->Release();
+        HRESULT hr;
+        { tt::AppCall app; hr = o->QueryInterface(IID_IMFMediaEvent, (void **)&qi_ev); }
+        tt::com_release_safe(o);
         if (hr >= 0 && !tt_poke(ev, qi_ev)) {
-            if (qi_ev) { tt::AppCall app; qi_ev->Release(); }
+            tt::com_release_safe(qi_ev);
             return E_POINTER;
         }
         return hr;
@@ -972,7 +997,11 @@ public:
     HRESULT WINAPI QueueEvent(IMFMediaEvent_ *ev) override
     {
         /* NULL is queued as it is: GetEvent hands it back with S_OK (Win11 26100) */
-        if (ev) ev->AddRef();
+        if (ev) {
+            if (!tt_probe_com_iface(ev, 3, true)) return E_INVALIDARG;
+            tt::AppCall app;
+            ev->AddRef();
+        }
         IMFAsyncResult_ *r = nullptr;
         IMFMediaEvent_ *ov = nullptr;
         bool shut = false;
@@ -985,8 +1014,8 @@ public:
                 r = complete_locked(&ov);
             }
         }
-        if (ov) ov->Release();
-        if (shut) { if (ev) ev->Release(); return MF_E_SHUTDOWN; }
+        tt::com_release_safe(ov);
+        if (shut) { tt::com_release_safe(ev); return MF_E_SHUTDOWN; }
         if (r) tt_rtwq_invoke_callback_take(r);
         return S_OK;
     }
@@ -1001,6 +1030,7 @@ public:
     }
     HRESULT WINAPI QueueEventParamUnk(MediaEventType type, const GUID &ext, HRESULT status, tt::IUnknown *unk) override
     {
+        if (unk && !tt_probe_com_iface(unk, 3, true)) return E_INVALIDARG;
         PROPVARIANT pv; memset(&pv, 0, sizeof pv);
         pv.vt = VT_UNKNOWN; pv.punkVal = unk;
         return QueueEventParamVar(type, ext, status, &pv);
@@ -1021,8 +1051,8 @@ public:
             in_flight_ = nullptr; in_flight_cb_ = nullptr; in_flight_state_ = nullptr;
             pthread_cond_broadcast(&c_);
         }
-        for (auto *e : drop) if (e) e->Release();
-        if (r) r->Release();
+        for (auto *e : drop) tt::com_release_safe(e);
+        tt::com_release_safe(r);
         return S_OK;
     }
 };
@@ -1099,7 +1129,7 @@ public:
             if (b) b->pin();
         }
         if (!b || !b->p) { if (b) b->unpin(); return E_UNEXPECTED_; }
-        b->p->AddRef();
+        if (!tt::com_addref_safe(b->p)) { b->unpin(); return E_UNEXPECTED_; }
         *out = b->p;
         b->unpin();
         return S_OK;
@@ -1108,7 +1138,8 @@ public:
     {
         tt_mfattr::UnkBox *box = nullptr;
         if (e) {
-            e->AddRef();
+            if (!tt_probe_com_iface(e, 3, true)) return E_INVALIDARG;
+            { tt::AppCall app; e->AddRef(); }
             box = tt_mfattr::UnkBox::adopt(e);
             if (!box) return E_OUTOFMEMORY;
         }
@@ -1127,10 +1158,7 @@ public:
             b = items_[i];
             items_.erase(items_.begin() + i);
         }
-        if (b && b->p) {
-            b->p->AddRef();
-            *out = b->p;
-        }
+        if (b && b->p && tt::com_addref_safe(b->p)) *out = b->p;
         if (b) b->unpin();
         return S_OK;
     }
@@ -1138,7 +1166,8 @@ public:
     {
         tt_mfattr::UnkBox *box = nullptr;
         if (e) {
-            e->AddRef();
+            if (!tt_probe_com_iface(e, 3, true)) return E_INVALIDARG;
+            { tt::AppCall app; e->AddRef(); }
             box = tt_mfattr::UnkBox::adopt(e);
             if (!box) return E_OUTOFMEMORY;
         }
@@ -1186,7 +1215,7 @@ static WINAPI HRESULT tt_MFInitMediaTypeFromWaveFormatEx(IMFMediaType_ *type, co
     WORD cb_extra = wfx_s.cbSize;
     if (cb_extra > size - sizeof(WAVEFORMATEX_))
         return E_INVALIDARG;
-    if (!tt_mem_readable(type, sizeof(void *)) || !tt_mem_readable(*(void *const *)type, 36 * sizeof(void *))) return E_INVALIDARG;
+    if (!tt_probe_com_iface(type, 27, true)) return E_INVALIDARG;
     GUID sub = media_subtype_base;
     sub.d1 = wfx_s.wFormatTag;
     bool ext = wfx_s.wFormatTag == 0xFFFE /* WAVE_FORMAT_EXTENSIBLE */;
@@ -1197,51 +1226,60 @@ static WINAPI HRESULT tt_MFInitMediaTypeFromWaveFormatEx(IMFMediaType_ *type, co
         asm volatile("" : "+m"(ext_s));
         sub = ext_s.SubFormat;
     }
-    type->DeleteAllItems();
-    type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
-    type->SetGUID(MF_MT_SUBTYPE, sub);
-    type->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, wfx_s.nChannels);
-    type->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, wfx_s.nSamplesPerSec);
-    /* zero rates, alignments and sizes and valid bits equal to the sample size are left out (Win11 26100) */
-    if (wfx_s.nAvgBytesPerSec) type->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, wfx_s.nAvgBytesPerSec);
-    if (wfx_s.nBlockAlign) type->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, wfx_s.nBlockAlign);
-    if (wfx_s.wBitsPerSample) type->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, wfx_s.wBitsPerSample);
-    if (ext) {
-        if (ext_s.wValidBitsPerSample && ext_s.wValidBitsPerSample != wfx_s.wBitsPerSample)
-            type->SetUINT32(MF_MT_AUDIO_VALID_BITS_PER_SAMPLE, ext_s.wValidBitsPerSample);
-        type->SetUINT32(MF_MT_AUDIO_CHANNEL_MASK, ext_s.dwChannelMask);
-    } else type->SetUINT32(MF_MT_AUDIO_PREFER_WAVEFORMATEX, 1);
-    if (guid_eq(sub, MFAudioFormat_PCM) || guid_eq(sub, MFAudioFormat_Float)) type->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
-    size_t extra = ext ? 0 : cb_extra;
-    if (extra && tt_mem_readable((const BYTE *)(wfx + 1), extra)) type->SetBlob(MF_MT_USER_DATA, (const BYTE *)(wfx + 1), (UINT)extra);
+    {
+        tt::AppCall app;
+        type->DeleteAllItems();
+        type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+        type->SetGUID(MF_MT_SUBTYPE, sub);
+        type->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, wfx_s.nChannels);
+        type->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, wfx_s.nSamplesPerSec);
+        /* zero rates, alignments and sizes and valid bits equal to the sample size are left out (Win11 26100) */
+        if (wfx_s.nAvgBytesPerSec) type->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, wfx_s.nAvgBytesPerSec);
+        if (wfx_s.nBlockAlign) type->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, wfx_s.nBlockAlign);
+        if (wfx_s.wBitsPerSample) type->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, wfx_s.wBitsPerSample);
+        if (ext) {
+            if (ext_s.wValidBitsPerSample && ext_s.wValidBitsPerSample != wfx_s.wBitsPerSample)
+                type->SetUINT32(MF_MT_AUDIO_VALID_BITS_PER_SAMPLE, ext_s.wValidBitsPerSample);
+            type->SetUINT32(MF_MT_AUDIO_CHANNEL_MASK, ext_s.dwChannelMask);
+        } else type->SetUINT32(MF_MT_AUDIO_PREFER_WAVEFORMATEX, 1);
+        if (guid_eq(sub, MFAudioFormat_PCM) || guid_eq(sub, MFAudioFormat_Float)) type->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
+        size_t extra = ext ? 0 : cb_extra;
+        if (extra && tt_mem_readable((const BYTE *)(wfx + 1), extra)) type->SetBlob(MF_MT_USER_DATA, (const BYTE *)(wfx + 1), (UINT)extra);
+    }
     return S_OK;
 }
 static WINAPI HRESULT tt_MFCreateWaveFormatExFromMFMediaType(IMFMediaType_ *type, WAVEFORMATEX_ **out, UINT *size, UINT flags)
 {
     if (!type || !out) return E_INVALIDARG;
     *out = nullptr;
+    if (!tt_probe_com_iface(type, 16, true)) return E_INVALIDARG;
     GUID major, sub;
-    HRESULT hr = type->GetGUID(MF_MT_MAJOR_TYPE, &major);
+    HRESULT hr;
+    { tt::AppCall app; hr = type->GetGUID(MF_MT_MAJOR_TYPE, &major); }
     if (hr < 0) return hr;
     if (!guid_eq(major, MFMediaType_Audio)) return E_INVALIDARG;
-    hr = type->GetGUID(MF_MT_SUBTYPE, &sub);
+    { tt::AppCall app; hr = type->GetGUID(MF_MT_SUBTYPE, &sub); }
     if (hr < 0) return hr;
     UINT ch = 0, rate = 0, bits = 0, align = 0, bytes = 0, mask = 0, valid = 0;
-    type->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch);
-    type->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate);
-    type->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bits);
-    /* absent alignment / byte rate stay 0 (Win11 26100) */
-    type->GetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, &align);
-    type->GetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, &bytes);
+    bool has_mask = false, has_valid = false;
+    UINT user = 0;
+    {
+        tt::AppCall app;
+        type->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch);
+        type->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate);
+        type->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bits);
+        /* absent alignment / byte rate stay 0 (Win11 26100) */
+        type->GetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, &align);
+        type->GetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, &bytes);
+        has_mask = type->GetUINT32(MF_MT_AUDIO_CHANNEL_MASK, &mask) >= 0;
+        has_valid = type->GetUINT32(MF_MT_AUDIO_VALID_BITS_PER_SAMPLE, &valid) >= 0;
+        type->GetBlobSize(MF_MT_USER_DATA, &user);
+    }
     /* WAVEFORMATEXTENSIBLE only when asked or needed: more than two channels, a mask other than the plain
      * mono/stereo one, or valid bits other than the sample size (Win11 26100: a stereo PCM type is a WAVEFORMATEX) */
-    bool has_mask = type->GetUINT32(MF_MT_AUDIO_CHANNEL_MASK, &mask) >= 0;
-    bool has_valid = type->GetUINT32(MF_MT_AUDIO_VALID_BITS_PER_SAMPLE, &valid) >= 0;
     bool extensible = (flags & 1 /* MFWaveFormatExConvertFlag_ForceExtensible */) || ch > 2 ||
                       (has_mask && mask != (ch == 1 ? 0x4u : 0x3u)) || (has_valid && valid != bits);
     if (!memcmp(&sub.d2, &media_subtype_base.d2, sizeof(GUID) - 4) && sub.d1 > 0xFFFF) extensible = true;
-    UINT user = 0;
-    type->GetBlobSize(MF_MT_USER_DATA, &user);
     if (!extensible && user > 0xFFFFu) return E_INVALIDARG;
     UINT n = extensible ? sizeof(WAVEFORMATEXTENSIBLE_) : (UINT)sizeof(WAVEFORMATEX_) + user;
     WAVEFORMATEX_ *w = (WAVEFORMATEX_ *)co_alloc(n);
@@ -1258,7 +1296,7 @@ static WINAPI HRESULT tt_MFCreateWaveFormatExFromMFMediaType(IMFMediaType_ *type
     } else {
         w->wFormatTag = (WORD)sub.d1;
         w->cbSize = (WORD)user;
-        if (user) type->GetBlob(MF_MT_USER_DATA, (BYTE *)(w + 1), user, nullptr);
+        if (user) { tt::AppCall app; type->GetBlob(MF_MT_USER_DATA, (BYTE *)(w + 1), user, nullptr); }
     }
     *out = w;
     if (size) *size = n;
@@ -1346,8 +1384,12 @@ class LegacyBuffer final : public tt::Com<LegacyBuffer, IMediaBuffer_> {
     BYTE *locked_ = nullptr;
     bool is_locked_ = false;
 public:
-    LegacyBuffer(IMFMediaBuffer_ *b, DWORD off) : buf_(b), offset_(off) { b->AddRef(); }
-    ~LegacyBuffer() { if (is_locked_) buf_->Unlock(); buf_->Release(); }
+    LegacyBuffer(IMFMediaBuffer_ *b, DWORD off) : buf_(b), offset_(off) { tt::AppCall app; b->AddRef(); }
+    ~LegacyBuffer()
+    {
+        if (is_locked_ && tt_probe_com_iface(buf_, 5, true)) { tt::AppCall app; buf_->Unlock(); }
+        tt::com_release_safe(buf_);
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
@@ -1358,16 +1400,19 @@ public:
     HRESULT WINAPI SetLength(DWORD len) override
     {
         DWORD max = 0;
-        HRESULT hr = buf_->GetMaxLength(&max);
+        HRESULT hr;
+        { tt::AppCall app; hr = buf_->GetMaxLength(&max); }
         if (hr < 0) return hr;
         if (offset_ > max || len > max - offset_) return E_INVALIDARG;
+        tt::AppCall app;
         return buf_->SetCurrentLength(len + offset_);
     }
     HRESULT WINAPI GetMaxLength(DWORD *len) override
     {
         if (!len) return E_POINTER;
         DWORD max = 0;
-        HRESULT hr = buf_->GetMaxLength(&max);
+        HRESULT hr;
+        { tt::AppCall app; hr = buf_->GetMaxLength(&max); }
         if (hr < 0) return hr;
         *len = max > offset_ ? max - offset_ : 0;
         return S_OK;
@@ -1379,14 +1424,16 @@ public:
         if (len) *len = 0;
         if (data && !is_locked_) {
             BYTE *p = nullptr;
-            HRESULT hr = buf_->Lock(&p, nullptr, nullptr);
+            HRESULT hr;
+            { tt::AppCall app; hr = buf_->Lock(&p, nullptr, nullptr); }
             if (hr < 0) return hr;
             locked_ = p;
             is_locked_ = true;
         }
         DWORD cur = 0;
         if (len) {
-            HRESULT hr = buf_->GetCurrentLength(&cur);
+            HRESULT hr;
+            { tt::AppCall app; hr = buf_->GetCurrentLength(&cur); }
             if (hr < 0) return hr;
         }
         if (data) {
@@ -1402,8 +1449,9 @@ static WINAPI HRESULT tt_MFCreateLegacyMediaBufferOnMFMediaBuffer(IMFSample_ *sa
 {
     (void)sample;
     if (!buf || !out) return E_INVALIDARG;
+    if (!tt_probe_com_iface(buf, 8, true)) return E_INVALIDARG;
     DWORD max = 0;
-    buf->GetMaxLength(&max);
+    { tt::AppCall app; buf->GetMaxLength(&max); }
     if (offset > max) return E_INVALIDARG;
     LegacyBuffer *lb = new (std::nothrow) LegacyBuffer(buf, offset);
     if (!lb) { *out = nullptr; return E_OUTOFMEMORY; }
@@ -1417,23 +1465,24 @@ class BufferWrapper final : public tt::Com<BufferWrapper, IMFMediaBuffer_> {
     IMFMediaBuffer_ *inner_;
     DWORD offset_, max_, cur_;
 public:
-    BufferWrapper(IMFMediaBuffer_ *b, DWORD off, DWORD len) : inner_(b), offset_(off), max_(len), cur_(len) { b->AddRef(); }
-    ~BufferWrapper() { inner_->Release(); }
+    BufferWrapper(IMFMediaBuffer_ *b, DWORD off, DWORD len) : inner_(b), offset_(off), max_(len), cur_(len) { tt::AppCall app; b->AddRef(); }
+    ~BufferWrapper() { tt::com_release_safe(inner_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFMediaBuffer }); }
     HRESULT WINAPI Lock(BYTE **data, DWORD *max, DWORD *cur) override
     {
         if (!data) return E_POINTER;
         BYTE *base = nullptr;
         DWORD imax = 0, icur = 0;
-        HRESULT hr = inner_->Lock(&base, &imax, &icur);
+        HRESULT hr;
+        { tt::AppCall app; hr = inner_->Lock(&base, &imax, &icur); }
         if (hr < 0) return hr;
-        if ((!base && (offset_ || max_)) || offset_ > imax || max_ > imax - offset_) { inner_->Unlock(); return E_INVALIDARG; }
+        if ((!base && (offset_ || max_)) || offset_ > imax || max_ > imax - offset_) { { tt::AppCall app; inner_->Unlock(); } return E_INVALIDARG; }
         *data = base + offset_;
         if (max) *max = max_;
         if (cur) *cur = cur_;
         return S_OK;
     }
-    HRESULT WINAPI Unlock() override { return inner_->Unlock(); }
+    HRESULT WINAPI Unlock() override { tt::AppCall app; return inner_->Unlock(); }
     HRESULT WINAPI GetCurrentLength(DWORD *len) override { if (!len) return E_POINTER; *len = cur_; return S_OK; }
     HRESULT WINAPI SetCurrentLength(DWORD len) override { if (len > max_) return E_INVALIDARG; cur_ = len; return S_OK; }
     HRESULT WINAPI GetMaxLength(DWORD *len) override { if (!len) return E_POINTER; *len = max_; return S_OK; }
@@ -1449,7 +1498,8 @@ HRESULT stm_write_all(IStream_ *s, const void *buf, ULONG cb)
     const BYTE *p = (const BYTE *)buf;
     while (cb > 0) {
         ULONG wr = 0;
-        HRESULT hr = s->Write(p, cb, &wr);
+        HRESULT hr;
+        { tt::AppCall app; hr = s->Write(p, cb, &wr); }
         if (hr < 0) return hr;
         if (!wr || wr > cb) return E_FAIL;
         p += wr; cb -= wr;
@@ -1461,7 +1511,8 @@ HRESULT stm_read_all(IStream_ *s, void *buf, ULONG cb)
     BYTE *p = (BYTE *)buf;
     while (cb > 0) {
         ULONG rd = 0;
-        HRESULT hr = s->Read(p, cb, &rd);
+        HRESULT hr;
+        { tt::AppCall app; hr = s->Read(p, cb, &rd); }
         if (hr < 0) return hr;
         if (!rd || rd > cb) return E_FAIL;
         p += rd; cb -= rd;
@@ -1493,10 +1544,12 @@ static WINAPI HRESULT tt_MFCreateMediaBufferWrapper(IMFMediaBuffer_ *buf, DWORD 
     if (!out) return E_POINTER;
     *out = nullptr;
     if (!buf) return E_POINTER;
+    if (!tt_probe_com_iface(buf, 8, true)) return E_INVALIDARG;
     DWORD cur = 0, max = 0;
-    HRESULT hr = buf->GetCurrentLength(&cur);
+    HRESULT hr;
+    { tt::AppCall app; hr = buf->GetCurrentLength(&cur); }
     if (hr < 0) return hr;
-    hr = buf->GetMaxLength(&max);
+    { tt::AppCall app; hr = buf->GetMaxLength(&max); }
     if (hr < 0) return hr;
     DWORD bound = cur < max ? cur : max;
     if (offset > bound || len > bound - offset) return E_INVALIDARG;
@@ -1510,13 +1563,15 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
 {
     if (!attr || !stm) return E_POINTER;
     if (options & ~MF_ATTR_SER_UNKNOWN_BYREF) return E_INVALIDARG;
+    if (!tt_probe_com_iface(attr, 32, true) || !tt_probe_com_iface(stm, 5, true)) return E_INVALIDARG;
 
-    HRESULT hr = attr->LockStore();
+    HRESULT hr;
+    { tt::AppCall app; hr = attr->LockStore(); }
     if (hr < 0) return hr;
     UINT total = 0;
-    hr = attr->GetCount(&total);
-    if (hr < 0) { attr->UnlockStore(); return hr; }
-    if (total > MF_ATTR_SER_MAX_ITEMS) { attr->UnlockStore(); return E_FAIL; }
+    { tt::AppCall app; hr = attr->GetCount(&total); }
+    if (hr < 0) { { tt::AppCall app; attr->UnlockStore(); } return hr; }
+    if (total > MF_ATTR_SER_MAX_ITEMS) { { tt::AppCall app; attr->UnlockStore(); } return E_FAIL; }
 
     struct SerItem { GUID key; uint32_t vt; std::vector<BYTE> data; tt::ComPtr<tt::IUnknown> unk; };
     std::vector<SerItem> items;
@@ -1525,7 +1580,7 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
     for (UINT i = 0; i < total && hr >= 0; i++) {
         GUID key = {};
         PROPVARIANT pv = {};
-        hr = attr->GetItemByIndex(i, &key, &pv);
+        { tt::AppCall app; hr = attr->GetItemByIndex(i, &key, &pv); }
         if (hr < 0) break;
         SerItem it;
         it.key = key;
@@ -1590,7 +1645,7 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
         tt_PropVariantClear(&pv);
         if (keep) items.push_back(std::move(it));
     }
-    attr->UnlockStore();
+    { tt::AppCall app; attr->UnlockStore(); }
     deferred_release.clear();
     if (hr < 0) return hr;
 
@@ -1645,6 +1700,7 @@ static WINAPI HRESULT tt_MFDeserializeAttributesFromStream(IMFAttributes_ *attr,
     if (!tt_mf_started()) return MF_E_NOT_INITIALIZED;
     if (!attr || !stm) return E_POINTER;
     if (options & ~MF_ATTR_SER_UNKNOWN_BYREF) return E_INVALIDARG;
+    if (!tt_probe_com_iface(attr, 30, true) || !tt_probe_com_iface(stm, 4, true)) return E_INVALIDARG;
 
     uint32_t hdr[2] = {};
     HRESULT hr = stm_read_all(stm, hdr, sizeof hdr);
@@ -1734,22 +1790,25 @@ static WINAPI HRESULT tt_MFDeserializeAttributesFromStream(IMFAttributes_ *attr,
     }
     if (hr < 0) return hr;
 
-    hr = attr->LockStore();
+    { tt::AppCall app; hr = attr->LockStore(); }
     if (hr < 0) return hr;
-    attr->DeleteAllItems();
-    for (const auto &it : items) {
-        switch (it.vt) {
-        case VT_UI4: hr = attr->SetUINT32(it.key, it.u32); break;
-        case VT_UI8: hr = attr->SetUINT64(it.key, it.u64); break;
-        case VT_R8: hr = attr->SetDouble(it.key, it.dbl); break;
-        case VT_CLSID: hr = attr->SetGUID(it.key, it.guid); break;
-        case VT_LPWSTR: hr = attr->SetString(it.key, it.wstr.data()); break;
-        case VT_VECTOR | VT_UI1: hr = attr->SetBlob(it.key, it.blob.empty() ? (const BYTE *)"" : it.blob.data(), (UINT)it.blob.size()); break;
-        case VT_UNKNOWN: hr = attr->SetUnknown(it.key, it.unk.get()); break;
+    {
+        tt::AppCall app;
+        attr->DeleteAllItems();
+        for (const auto &it : items) {
+            switch (it.vt) {
+            case VT_UI4: hr = attr->SetUINT32(it.key, it.u32); break;
+            case VT_UI8: hr = attr->SetUINT64(it.key, it.u64); break;
+            case VT_R8: hr = attr->SetDouble(it.key, it.dbl); break;
+            case VT_CLSID: hr = attr->SetGUID(it.key, it.guid); break;
+            case VT_LPWSTR: hr = attr->SetString(it.key, it.wstr.data()); break;
+            case VT_VECTOR | VT_UI1: hr = attr->SetBlob(it.key, it.blob.empty() ? (const BYTE *)"" : it.blob.data(), (UINT)it.blob.size()); break;
+            case VT_UNKNOWN: hr = attr->SetUnknown(it.key, it.unk.get()); break;
+            }
+            if (hr < 0) break;
         }
-        if (hr < 0) break;
+        attr->UnlockStore();
     }
-    attr->UnlockStore();
     return hr;
 }
 
@@ -2247,16 +2306,25 @@ TT_GUID(IID_ID3D12Fence_, 0x0a753dcf, 0xc4d8, 0x4b91, 0xad, 0xf6, 0xbe, 0x5a, 0x
 
 /* ID3D12Device::CreateFence = slot 36, ID3D12CommandQueue::Signal = 14, Wait = 15,
  * ID3D12Fence::GetCompletedValue = 8, SetEventOnCompletion = 9 */
+inline bool probe_d3d12_slot(const void *obj, size_t slot)
+{
+    if (!tt_probe_com_iface(obj, slot + 1, false)) return false;
+    const void *vtbl = nullptr;
+    memcpy(&vtbl, obj, sizeof(void *));
+    const void *fn = nullptr;
+    memcpy(&fn, static_cast<const uint8_t *>(vtbl) + slot * sizeof(void *), sizeof(void *));
+    return fn && tt_mem_readable(fn, 1);
+}
 inline HRESULT d3d12_create_fence(void *dev, UINT64 init, UINT flags, void **out)
-{ return tt_d3d::call<HRESULT>(dev, 36, init, flags, &IID_ID3D12Fence_, out); }
+{ tt::AppCall app; return tt_d3d::call<HRESULT>(dev, 36, init, flags, &IID_ID3D12Fence_, out); }
 inline HRESULT d3d12_queue_signal(void *q, void *fence, UINT64 val)
-{ return tt_d3d::call<HRESULT>(q, 14, fence, val); }
+{ tt::AppCall app; return tt_d3d::call<HRESULT>(q, 14, fence, val); }
 inline HRESULT d3d12_queue_wait(void *q, void *fence, UINT64 val)
-{ return tt_d3d::call<HRESULT>(q, 15, fence, val); }
+{ tt::AppCall app; return tt_d3d::call<HRESULT>(q, 15, fence, val); }
 inline UINT64 d3d12_fence_completed(void *fence)
-{ return tt_d3d::call<UINT64>(fence, 8); }
+{ tt::AppCall app; return tt_d3d::call<UINT64>(fence, 8); }
 inline HRESULT d3d12_fence_set_event(void *fence, UINT64 val, HANDLE ev)
-{ return tt_d3d::call<HRESULT>(fence, 9, val, ev); }
+{ tt::AppCall app; return tt_d3d::call<HRESULT>(fence, 9, val, ev); }
 
 class D3D12SyncObject;
 class D3D12SyncCommands final : public IMFD3D12SynchronizationObjectCommands_ {
@@ -2288,9 +2356,9 @@ public:
         : dev_(dev), ready_fence_(ready_fence), release_fence_(release_fence) {}
     ~D3D12SyncObject()
     {
-        if (ready_fence_) tt_d3d::unk(ready_fence_)->Release();
-        if (release_fence_) tt_d3d::unk(release_fence_)->Release();
-        if (dev_) tt_d3d::unk(dev_)->Release();
+        if (ready_fence_) tt::com_release_safe(tt_d3d::unk(ready_fence_));
+        if (release_fence_) tt::com_release_safe(tt_d3d::unk(release_fence_));
+        if (dev_) tt::com_release_safe(tt_d3d::unk(dev_));
         pthread_mutex_destroy(&lock_);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -2338,6 +2406,7 @@ ULONG WINAPI D3D12SyncCommands::Release() { return o_->Release(); }
 HRESULT WINAPI D3D12SyncCommands::EnqueueResourceReady(void *producer_queue)
 {
     if (!producer_queue) return E_POINTER;
+    if (!probe_d3d12_slot(producer_queue, 14)) return E_INVALIDARG;
     UINT64 val;
     { tt::ScopedLock l(o_->lock_); val = o_->ready_val_; }
     o_->AddRef();
@@ -2352,6 +2421,7 @@ HRESULT WINAPI D3D12SyncCommands::EnqueueResourceReady(void *producer_queue)
 HRESULT WINAPI D3D12SyncCommands::EnqueueResourceReadyWait(void *consumer_queue)
 {
     if (!consumer_queue) return E_POINTER;
+    if (!probe_d3d12_slot(consumer_queue, 15)) return E_INVALIDARG;
     UINT64 val;
     { tt::ScopedLock l(o_->lock_); val = o_->ready_val_; }
     o_->AddRef();
@@ -2372,6 +2442,7 @@ HRESULT WINAPI D3D12SyncCommands::SignalEventOnResourceReady(HANDLE hEvent)
 HRESULT WINAPI D3D12SyncCommands::EnqueueResourceRelease(void *consumer_queue)
 {
     if (!consumer_queue) return E_POINTER;
+    if (!probe_d3d12_slot(consumer_queue, 14)) return E_INVALIDARG;
     UINT64 next;
     { tt::ScopedLock l(o_->lock_); next = ++o_->release_next_; }
     o_->AddRef();
@@ -2390,23 +2461,31 @@ static WINAPI HRESULT tt_MFCreateD3D12SynchronizationObject(tt::IUnknown *device
     if (out) *out = nullptr;
     if (!device) return E_INVALIDARG;
     if (!out || !riid) return E_POINTER;
+    if (!tt_probe_com_iface(device, 3, true)) return E_INVALIDARG;
     void *d3d12_dev = nullptr;
-    HRESULT hr = device->QueryInterface(IID_ID3D12Device, &d3d12_dev);
+    HRESULT hr;
+    { tt::AppCall app; hr = device->QueryInterface(IID_ID3D12Device, &d3d12_dev); }
     if (hr < 0 || !d3d12_dev) return hr < 0 ? hr : E_NOINTERFACE;
+    if (!probe_d3d12_slot(d3d12_dev, 36)) {
+        tt::com_release_safe(tt_d3d::unk(d3d12_dev));
+        return E_INVALIDARG;
+    }
     void *ready_fence = nullptr, *release_fence = nullptr;
     hr = d3d12_create_fence(d3d12_dev, 0, 0, &ready_fence);
     if (hr >= 0) hr = d3d12_create_fence(d3d12_dev, 0, 0, &release_fence);
-    if (hr < 0 || !ready_fence || !release_fence) {
-        if (ready_fence) tt_d3d::unk(ready_fence)->Release();
-        if (release_fence) tt_d3d::unk(release_fence)->Release();
-        tt_d3d::unk(d3d12_dev)->Release();
+    if (hr < 0 || !ready_fence || !release_fence ||
+        !probe_d3d12_slot(ready_fence, 8) || !probe_d3d12_slot(ready_fence, 9) ||
+        !probe_d3d12_slot(release_fence, 8) || !probe_d3d12_slot(release_fence, 9)) {
+        if (ready_fence) tt::com_release_safe(tt_d3d::unk(ready_fence));
+        if (release_fence) tt::com_release_safe(tt_d3d::unk(release_fence));
+        tt::com_release_safe(tt_d3d::unk(d3d12_dev));
         return hr < 0 ? hr : E_FAIL;
     }
     D3D12SyncObject *obj = new (std::nothrow) D3D12SyncObject(d3d12_dev, ready_fence, release_fence);
     if (!obj) {
-        tt_d3d::unk(ready_fence)->Release();
-        tt_d3d::unk(release_fence)->Release();
-        tt_d3d::unk(d3d12_dev)->Release();
+        tt::com_release_safe(tt_d3d::unk(ready_fence));
+        tt::com_release_safe(tt_d3d::unk(release_fence));
+        tt::com_release_safe(tt_d3d::unk(d3d12_dev));
         return E_OUTOFMEMORY;
     }
     hr = obj->QueryInterface(*riid, out);

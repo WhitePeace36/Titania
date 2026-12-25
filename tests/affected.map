@@ -12800,3 +12800,12 @@ src/ole32_storage.cpp                ^test_h9_w5a1_com_probe_1440\b
 src/oleaut32_typelib.cpp             ^test_h9_w5a1_com_probe_1440\b
 src/oledrag.cpp                      ^test_h9_w5a1_com_probe_1440\b
 tests/test_h9_w5a1_com_probe_1440.c  ^test_h9_w5a1_com_probe_1440\b
+src/mf_dxva_ifaces.cpp    ^test_h9_w5a2_com_probe_1440\b
+src/mfplat.cpp            ^test_h9_w5a2_com_probe_1440\b
+src/mf_video_classes.cpp  ^test_h9_w5a2_com_probe_1440\b
+src/mfbuffer.cpp          ^test_h9_w5a2_com_probe_1440\b
+src/mfsession.cpp         ^test_h9_w5a2_com_probe_1440\b
+src/oleaut32_ext.cpp      ^test_h9_w5a2_com_probe_1440\b
+src/dshow_classes.cpp     ^test_h9_w5a2_com_probe_1440\b
+src/mf_ext.cpp            ^test_h9_w5a2_com_probe_1440\b
+tests/test_h9_w5a2_com_probe_1440.c ^test_h9_w5a2_com_probe_1440\b
