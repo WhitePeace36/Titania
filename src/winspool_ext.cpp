@@ -566,23 +566,24 @@ static BOOL set_form_impl(HANDLE hp, const WCHAR *name, DWORD level, const void 
 {
     if (!tt_ws_is_valid_handle(hp, nullptr, nullptr, nullptr)) return FALSE;
     if (level != 1 && level != 2) { tt_set_last_error(ERR_INVALID_LEVEL_); return FALSE; }
-    if (!name || !*name) { tt_set_last_error(ERR_INVALID_FORM_NAME_); return FALSE; }
+    tt_wstr fname = read_str_arg(name, true);
+    if (fname.empty()) { tt_set_last_error(ERR_INVALID_FORM_NAME_); return FALSE; }
     NTSTATUS st = 0;
     if (!pForm || !tt_probe_read_range(pForm, sizeof(form_info_1_), &st)) {
         tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
     }
-    if (tt_ws_is_builtin_form(name)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    if (tt_ws_is_builtin_form(fname.c_str())) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     form_info_1_ f = {};
     memcpy(&f, pForm, sizeof f);
     if (f.Size.cx <= 0 || f.Size.cy <= 0) { tt_set_last_error(ERR_INVALID_FORM_SIZE_); return FALSE; }
+    tt_wstr new_name = read_str_arg(f.pName, wide);
     spooler_state &s = S();
     bool found = false;
     {
         tt::ScopedLock g(s.mu);
         for (auto &cf : s.custom_forms) {
-            if (tt_ws_same_name(cf.name, name)) {
-                tt_wstr new_name = read_str_arg(f.pName, wide);
-                if (!new_name.empty()) cf.name = new_name;
+            if (tt_ws_same_name(cf.name, fname.c_str())) {
+                if (!new_name.empty()) cf.name = std::move(new_name);
                 cf.flags = f.Flags & ~1u;
                 cf.w = f.Size.cx; cf.h = f.Size.cy;
                 cf.area = f.ImageableArea;
@@ -605,14 +606,15 @@ static WINAPI BOOL tt_SetFormA(HANDLE h, LPSTR name, DWORD lv, BYTE *p)
 static BOOL delete_form_impl(HANDLE hp, const WCHAR *name)
 {
     if (!tt_ws_is_valid_handle(hp, nullptr, nullptr, nullptr)) return FALSE;
-    if (!name || !*name) { tt_set_last_error(ERR_INVALID_FORM_NAME_); return FALSE; }
-    if (tt_ws_is_builtin_form(name)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    tt_wstr fname = read_str_arg(name, true);
+    if (fname.empty()) { tt_set_last_error(ERR_INVALID_FORM_NAME_); return FALSE; }
+    if (tt_ws_is_builtin_form(fname.c_str())) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     spooler_state &s = S();
     bool found = false;
     {
         tt::ScopedLock g(s.mu);
         for (size_t i = 0; i < s.custom_forms.size(); i++) {
-            if (tt_ws_same_name(s.custom_forms[i].name, name)) {
+            if (tt_ws_same_name(s.custom_forms[i].name, fname.c_str())) {
                 s.custom_forms.erase(s.custom_forms.begin() + (long)i);
                 found = true;
                 break;

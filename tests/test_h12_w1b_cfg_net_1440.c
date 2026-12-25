@@ -537,6 +537,54 @@ static void test_h12n8_setjob_offlock(void)
         CHECK(SetJobW(hp, jid, 1, (LPBYTE)&j1, 0), "SetJobW post-race failed err=%lu", (unsigned long)GetLastError());
         EndDocPrinter(hp);
     }
+
+    /* Sibling H12N-8: SetFormW concurrent VirtualProtect race on form name and f.pName off s.mu */
+    {
+        FORM_INFO_1W fi;
+        memset(&fi, 0, sizeof(fi));
+        fi.Flags = FORM_USER;
+        fi.pName = (LPWSTR)L"H12N8_Form";
+        fi.Size.cx = 100000; fi.Size.cy = 100000;
+        fi.ImageableArea.right = 100000; fi.ImageableArea.bottom = 100000;
+        DeleteFormW(hp, (LPWSTR)L"H12N8_Form");
+        CHECK(AddFormW(hp, 1, (LPBYTE)&fi), "AddFormW failed err=%lu", (unsigned long)GetLastError());
+
+        BYTE *page = (BYTE *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(page != NULL, "VirtualAlloc SetForm page failed");
+        if (page) {
+            WCHAR *fname = (WCHAR *)(page + 256);
+            WCHAR *nname = (WCHAR *)(page + 512);
+            wcscpy(fname, L"H12N8_Form");
+            wcscpy(nname, L"H12N8_Form");
+            FORM_INFO_1W *pf = (FORM_INFO_1W *)page;
+            memset(pf, 0, sizeof(*pf));
+            pf->Flags = FORM_USER;
+            pf->pName = nname;
+            pf->Size.cx = 120000; pf->Size.cy = 120000;
+            pf->ImageableArea.right = 120000; pf->ImageableArea.bottom = 120000;
+
+            ProtFlipCtx fc = { page, 0 };
+            HANDLE th = CreateThread(NULL, 0, prot_flip_thread, &fc, 0, NULL);
+            g_veh_tid = GetCurrentThreadId();
+            DWORD t0 = GetTickCount();
+            int iters = 0;
+            while (GetTickCount() - t0 < 150 && iters < 2000) {
+                if (setjmp(g_veh_jmp) == 0) {
+                    g_veh_armed = 1;
+                    (void)SetFormW(hp, fname, 1, (LPBYTE)pf);
+                    g_veh_armed = 0;
+                }
+                iters++;
+            }
+            InterlockedExchange(&fc.stop, 1);
+            WaitForSingleObject(th, 2000);
+            CloseHandle(th);
+            VirtualFree(page, 0, MEM_RELEASE);
+            CHECK(iters > 0, "SetFormW race ran 0 iters");
+        }
+        CHECK(DeleteFormW(hp, (LPWSTR)L"H12N8_Form"), "DeleteFormW post-race failed err=%lu", (unsigned long)GetLastError());
+    }
+
     ClosePrinter(hp);
     DeleteFileW(outpath);
 }
@@ -799,6 +847,37 @@ static void test_h12n6_wldap_tls_unwind(ULONG port)
             if (w != WAIT_OBJECT_0) TerminateThread(th, 1);
             CloseHandle(th);
             ldap_unbind(ld);
+        }
+    }
+
+    /* 6c: Auto-connecting ldap_simple_bind_sA (no prior ldap_connect) unwinds via longjmp out of VERIFYSERVERCERT */
+    {
+        LDAP *ld = ldap_sslinitA("127.0.0.1", port, 1);
+        CHECK(ld != NULL, "6c ldap_sslinitA failed");
+        if (ld) {
+            ULONG ver = LDAP_VERSION3;
+            ldap_set_optionW(ld, LDAP_OPT_PROTOCOL_VERSION, &ver);
+            ldap_set_optionW(ld, LDAP_OPT_SERVER_CERTIFICATE, (void *)ldap_cb_longjmp);
+            g_ldap_cb_hits = 0;
+            int unwound = 0;
+            if (setjmp(g_ldap_jmp) == 0) {
+                (void)ldap_simple_bind_sA(ld, "cn=h12n6_auto", "pw");
+            } else {
+                unwound = 1;
+            }
+            CHECK(unwound == 1 && g_ldap_cb_hits == 1, "6c expected longjmp from auto-connect bind (unwound=%d hits=%ld)",
+                  unwound, (long)g_ldap_cb_hits);
+
+            ldap_set_optionW(ld, LDAP_OPT_SERVER_CERTIFICATE, (void *)ldap_cb_accept);
+            LdapPeerCtx pc = { ld, 0xFFFF, 0xFFFF, 0 };
+            HANDLE th = CreateThread(NULL, 0, ldap_peer_connect_thread, &pc, 0, NULL);
+            DWORD w = WaitForSingleObject(th, 2000);
+            CHECK(w == WAIT_OBJECT_0 && pc.rc_connect == LDAP_SUCCESS && pc.rc_bind == LDAP_SUCCESS,
+                  "6c peer connect+bind after auto-connect unwind failed (w=%lu conn=%lu bind=%lu)",
+                  (unsigned long)w, (unsigned long)pc.rc_connect, (unsigned long)pc.rc_bind);
+            if (w != WAIT_OBJECT_0) TerminateThread(th, 1);
+            CloseHandle(th);
+            CHECK(ldap_unbind(ld) == LDAP_SUCCESS, "6c ldap_unbind failed");
         }
     }
 }
