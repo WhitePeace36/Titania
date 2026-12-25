@@ -12810,3 +12810,6 @@ src/dshow_classes.cpp     ^test_h9_w5a2_com_probe_1440\b
 src/mf_ext.cpp            ^test_h9_w5a2_com_probe_1440\b
 src/util/com_slots.h      ^test_h9_w5a2_com_probe_1440\b
 tests/test_h9_w5a2_com_probe_1440.c ^test_h9_w5a2_com_probe_1440\b
+# test_p2_heap_prot_1440: HEAP-PROT-2 heap page-protection fault safety
+src/kernel32_heap.cpp                ^test_p2_heap_prot_1440\b
+tests/test_p2_heap_prot_1440.c       ^test_p2_heap_prot_1440\b

@@ -2,6 +2,7 @@
 #include "kernel32_internal.h"
 #include "util/far_call.h"
 #include "util/guest_copy.h"
+#include "util/guest_raise.h"
 #include "util/k32_alloc.h"
 #include "util/proc_numbers.h"
 #include "util/wow64_mirror.h"
@@ -308,6 +309,65 @@ static inline size_t xheap_sig(const xheap *h) { return (size_t)0x50544845415048
 static inline xchunk *xh_chunk(const void *user) { return (xchunk *)((uint8_t *)user - XHDR); }
 static inline size_t &xh_word(xchunk *c, size_t i) { return ((size_t *)c)[i]; }
 static inline xvblk *xh_vblk(const xchunk *c) { return (xvblk *)((uint8_t *)c - XVBLK_OFF); }
+static inline bool xh_page_same(const void *a, const void *b) { return (((uintptr_t)a ^ (uintptr_t)b) & ~(uintptr_t)4095u) == 0; }
+static inline bool xh_peek_ptr(xchunk *const *a, xchunk **out)
+{
+    size_t w = 0;
+    if (!peek_inline((const size_t *)a, &w)) return false;
+    *out = (xchunk *)(uintptr_t)w;
+    return true;
+}
+/* Fault-safe atomic chunk header operations via tt_peek_table (zero extra cost when writable;
+ * prevents tt_host_fault_fatal when a guest write-protects a heap page under h->lock). */
+static inline bool xh_try_or_size(xchunk *c, size_t f)
+{
+#ifdef __SANITIZE_THREAD__
+    if (!tt_touch_write_byte(&c->size)) return false;
+    __atomic_fetch_or(&c->size, f, __ATOMIC_RELAXED);
+    return true;
+#else
+    __asm__ goto("1: lock or %1, %0\n"
+                 ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
+                 : "+m"(c->size) : "r"(f) : "cc", "memory" : fault);
+    return true;
+fault:
+    return false;
+#endif
+}
+static inline bool xh_try_and_size(xchunk *c, size_t m)
+{
+#ifdef __SANITIZE_THREAD__
+    if (!tt_touch_write_byte(&c->size)) return false;
+    __atomic_fetch_and(&c->size, m, __ATOMIC_RELAXED);
+    return true;
+#else
+    __asm__ goto("1: lock and %1, %0\n"
+                 ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
+                 : "+m"(c->size) : "r"(m) : "cc", "memory" : fault);
+    return true;
+fault:
+    return false;
+#endif
+}
+/* Fault-safe CAS: 1 = swapped, 0 = mismatch (*exp updated), -1 = write fault. */
+static inline int xh_try_cas(size_t *a, size_t *exp, size_t des)
+{
+#ifdef __SANITIZE_THREAD__
+    if (!tt_touch_write_byte(a)) return -1;
+    return __atomic_compare_exchange_n(a, exp, des, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ? 1 : 0;
+#else
+    bool ok;
+    __asm__ goto("1: lock cmpxchg %3, %1\n"
+                 ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
+                 : "=@ccz"(ok), "+m"(*a), "+a"(*exp)
+                 : "r"(des)
+                 : "cc", "memory"
+                 : fault);
+    return ok ? 1 : 0;
+fault:
+    return -1;
+#endif
+}
 #ifdef __x86_64__
 static inline size_t xchunk_tag(const xchunk *c) { return ((((uintptr_t)c * 0x9E3779B97F4A7C15ull) ^ 0x5848454100000000ull) & ~(size_t)0xFu); }
 static inline xchunk *&xh_nextf(xchunk *c) { return ((xchunk **)c)[1]; }      /* free in bin: next chunk (8 mod 16) */
@@ -325,38 +385,7 @@ static TT_AI size_t xh_csize(const xchunk *c)
     return m & XH_INUSE ? xh_used_csize(c, m) : m & ~XH_FLAGS;
 }
 static inline void xh_set_size(xchunk *c, size_t v) { __atomic_store_n(&c->size, v, __ATOMIC_RELAXED); }
-static inline void xh_set_fence(xchunk *f, size_t fl) { xh_set_size(f, (fl | XH_INUSE) ^ xchunk_tag(f)); }
-static inline void xh_or_size(xchunk *c, size_t f) { __atomic_fetch_or(&c->size, f, __ATOMIC_RELAXED); }
-static inline void xh_and_size(xchunk *c, size_t m) { __atomic_fetch_and(&c->size, m, __ATOMIC_RELAXED); }
-static inline bool xh_is_live(const xchunk *c)
-{
-    size_t m = __atomic_load_n(&c->size, __ATOMIC_ACQUIRE);
-    return (m & XH_INUSE) && ((m ^ xchunk_tag(c)) & XH_LIVE);
-}
-static inline void xh_set_inuse(xchunk *c, size_t csz, size_t n, xheap *h, bool is_vblk)
-{
-    size_t fl = __atomic_load_n(&c->size, __ATOMIC_RELAXED) & (XH_PINUSE | XH_FIRST);
-    if (is_vblk) {
-        *xh_vblk(c) = { h, csz, n, xheap_magic((uint8_t *)c + XHDR) };
-        __atomic_store_n(&c->size, (fl | XH_INUSE | XH_VBLK | XH_LIVE) ^ xchunk_tag(c), __ATOMIC_RELEASE);
-    } else {
-        size_t slack = csz > n ? csz - n : 0;
-        size_t raw = fl | XH_INUSE | (((csz >> 4) & 0x1FFFFu) << 4) | ((slack & 0x7FFu) << 21) | XH_LIVE | (((uintptr_t)h >> 16) << 33);
-        __atomic_store_n(&c->size, raw ^ xchunk_tag(c), __ATOMIC_RELEASE);
-    }
-}
-static inline void xh_revive(xchunk *c, size_t n)
-{
-    size_t tag = xchunk_tag(c);
-    size_t cur = __atomic_load_n(&c->size, __ATOMIC_RELAXED);
-    for (;;) {
-        size_t d = cur ^ tag;
-        size_t csz = ((d >> 4) & 0x1FFFFu) << 4;
-        size_t slack = csz > n ? csz - n : 0;
-        size_t nd = (d & ~((size_t)0x7FFu << 21)) | ((slack & 0x7FFu) << 21) | XH_LIVE;
-        if (__atomic_compare_exchange_n(&c->size, &cur, nd ^ tag, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) return;
-    }
-}
+static inline void xh_set_fence(xchunk *f, size_t fl) { (void)tt_poke(&f->size, (fl | XH_INUSE) ^ xchunk_tag(f)); }
 static inline bool xh_try_clear_live(xchunk *c)
 {
     size_t tag = xchunk_tag(c);
@@ -366,11 +395,6 @@ static inline bool xh_try_clear_live(xchunk *c)
         if ((d & (XH_INUSE | XH_LIVE)) != (XH_INUSE | XH_LIVE)) return false;
         if (__atomic_compare_exchange_n(&c->size, &cur, (d & ~XH_LIVE) ^ tag, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return true;
     }
-}
-static inline void xh_clear_inuse_for_release(xchunk *c)
-{
-    size_t sz = xh_csize(c);
-    xh_set_size(c, sz | (__atomic_load_n(&c->size, __ATOMIC_RELAXED) & (XH_PINUSE | XH_FIRST)));
 }
 static inline size_t xh_user_size(const void *p)
 {
@@ -396,13 +420,111 @@ static inline void xh_set_user_size(void *p, size_t n)
         if (__atomic_compare_exchange_n(&c->size, &cur, nd ^ tag, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
     }
 }
-static inline xheap *xh_chunk_heap_raw(const xchunk *c)
+static inline bool xh_set_inuse_safe(xchunk *c, size_t csz, size_t n, xheap *h, bool is_vblk)
 {
-    size_t m = __atomic_load_n(&c->size, __ATOMIC_RELAXED);
-    if (!(m & XH_INUSE)) return NULL;
-    if (m & XH_VBLK) return xh_vblk(c)->heap;
+    size_t cur = 0;
+    if (!peek_inline(&c->size, &cur)) return false;
+    size_t fl = cur & (XH_PINUSE | XH_FIRST);
+    if (is_vblk) {
+        xvblk *v = xh_vblk(c);
+        if (!tt_poke(&v->heap, h) || !tt_poke(&v->csize, csz) || !tt_poke(&v->n, n)
+            || !tt_poke(&v->magic, xheap_magic((uint8_t *)c + XHDR)))
+            return false;
+        return tt_poke(&c->size, (fl | XH_INUSE | XH_VBLK | XH_LIVE) ^ xchunk_tag(c));
+    }
+    size_t slack = csz > n ? csz - n : 0;
+    size_t raw = fl | XH_INUSE | (((csz >> 4) & 0x1FFFFu) << 4) | ((slack & 0x7FFu) << 21) | XH_LIVE | (((uintptr_t)h >> 16) << 33);
+    return tt_poke(&c->size, raw ^ xchunk_tag(c));
+}
+static inline bool xh_revive_safe(xchunk *c, size_t n)
+{
+    size_t tag = xchunk_tag(c), cur = 0;
+    if (!peek_inline(&c->size, &cur)) return false;
+    for (;;) {
+        size_t d = cur ^ tag;
+        size_t csz = ((d >> 4) & 0x1FFFFu) << 4;
+        size_t slack = csz > n ? csz - n : 0;
+        size_t nd = (d & ~((size_t)0x7FFu << 21)) | ((slack & 0x7FFu) << 21) | XH_LIVE;
+        int r = xh_try_cas(&c->size, &cur, nd ^ tag);
+        if (r != 0) return r > 0;
+    }
+}
+static inline int xh_try_clear_live_safe(xchunk *c)   /* 1 = cleared, 0 = not live, -1 = write fault, -2 = read fault */
+{
+    size_t tag = xchunk_tag(c), cur = 0;
+    if (!peek_inline(&c->size, &cur)) return -2;
+    for (;;) {
+        size_t d = cur ^ tag;
+        if ((d & (XH_INUSE | XH_LIVE)) != (XH_INUSE | XH_LIVE)) return 0;
+        int r = xh_try_cas(&c->size, &cur, (d & ~XH_LIVE) ^ tag);
+        if (r != 0) return r;
+    }
+}
+static inline bool xh_peek_csize(const xchunk *c, size_t *m_out, size_t *sz_out)
+{
+    size_t m = 0;
+    if (!peek_inline(&c->size, &m)) return false;
+    size_t sz;
+    if (m & XH_INUSE) {
+        if (m & XH_VBLK) {
+            if (!peek_inline(&xh_vblk(c)->csize, &sz)) return false;
+        } else {
+            sz = (((m ^ xchunk_tag(c)) >> 4) & 0x1FFFFu) << 4;
+        }
+    } else {
+        sz = m & ~(XALIGN - 1);
+    }
+    if (m_out) *m_out = m;
+    if (sz_out) *sz_out = sz;
+    return true;
+}
+static inline bool xh_peek_live(const xchunk *c, bool *live_out)
+{
+    size_t m = 0;
+    if (!peek_inline(&c->size, &m)) return false;
+    *live_out = (m & XH_INUSE) && ((m ^ xchunk_tag(c)) & XH_LIVE);
+    return true;
+}
+static inline bool xh_peek_user_size(const void *p, size_t *sz_out)
+{
+    const xchunk *c = xh_chunk(p);
+    size_t m = 0;
+    if (!peek_inline(&c->size, &m)) return false;
+    if (m & XH_VBLK) return peek_inline(&xh_vblk(c)->n, sz_out);
     size_t d = m ^ xchunk_tag(c);
-    return (xheap *)((d >> 33) << 16);
+    size_t csz = ((d >> 4) & 0x1FFFFu) << 4;
+    size_t slack = (d >> 21) & 0x7FFu;
+    *sz_out = csz > slack ? csz - slack : 0;
+    return true;
+}
+static inline bool xh_set_user_size_safe(void *p, size_t n)
+{
+    xchunk *c = xh_chunk(p);
+    size_t tag = xchunk_tag(c), cur = 0;
+    if (!peek_inline(&c->size, &cur)) return false;
+    if (cur & XH_VBLK) return tt_poke(&xh_vblk(c)->n, n);
+    for (;;) {
+        size_t d = cur ^ tag;
+        size_t csz = ((d >> 4) & 0x1FFFFu) << 4;
+        size_t slack = csz > n ? csz - n : 0;
+        size_t nd = (d & ~((size_t)0x7FFu << 21)) | ((slack & 0x7FFu) << 21);
+        int r = xh_try_cas(&c->size, &cur, nd ^ tag);
+        if (r != 0) return r > 0;
+    }
+}
+static inline bool xh_peek_chunk_heap_raw(const xchunk *c, xheap **h_out)
+{
+    size_t m = 0;
+    if (!peek_inline(&c->size, &m)) return false;
+    if (!(m & XH_INUSE)) { *h_out = NULL; return true; }
+    if (m & XH_VBLK) {
+        size_t hw = 0;
+        if (!peek_inline((const size_t *)&xh_vblk(c)->heap, &hw)) return false;
+        *h_out = (xheap *)(uintptr_t)hw;
+        return true;
+    }
+    *h_out = (xheap *)(((m ^ xchunk_tag(c)) >> 33) << 16);
+    return true;
 }
 #else
 static inline size_t xchunk_tag0(const xchunk *c) { return ((((uintptr_t)c * 0x9E3779B1u) ^ 0x58484540u) & ~(size_t)0xFu); }
@@ -422,42 +544,7 @@ static TT_AI size_t xh_csize(const xchunk *c)
     return m & XH_INUSE ? xh_used_csize(c, m) : m & ~(size_t)7u;
 }
 static inline void xh_set_size(xchunk *c, size_t v) { __atomic_store_n(&c->size, v, __ATOMIC_RELAXED); }
-static inline void xh_set_fence(xchunk *f, size_t fl) { xh_set_size(f, (fl | XH_INUSE) ^ xchunk_tag0(f)); }
-static inline void xh_or_size(xchunk *c, size_t f) { __atomic_fetch_or(&c->size, f, __ATOMIC_RELAXED); }
-static inline void xh_and_size(xchunk *c, size_t m) { __atomic_fetch_and(&c->size, m, __ATOMIC_RELAXED); }
-static inline bool xh_is_live(const xchunk *c)
-{
-    size_t m1 = __atomic_load_n(&c->meta, __ATOMIC_ACQUIRE);
-    size_t m0 = __atomic_load_n(&c->size, __ATOMIC_RELAXED);
-    return (m0 & XH_INUSE) && ((m1 ^ xchunk_tag1(c)) & XH_LIVE);
-}
-static inline void xh_set_inuse(xchunk *c, size_t csz, size_t n, xheap *h, bool is_vblk)
-{
-    size_t fl = __atomic_load_n(&c->size, __ATOMIC_RELAXED) & (XH_PINUSE | XH_FIRST);
-    if (is_vblk) {
-        *xh_vblk(c) = { h, csz, n, xheap_magic((uint8_t *)c + XHDR) };
-        __atomic_store_n(&c->size, (fl | XH_INUSE | XH_VBLK) ^ xchunk_tag0(c), __ATOMIC_RELAXED);
-        __atomic_store_n(&c->meta, (XH_LIVE | 2u) ^ xchunk_tag1(c), __ATOMIC_RELEASE);
-    } else {
-        size_t slack = csz > n ? csz - n : 0;
-        size_t raw0 = fl | XH_INUSE | (((csz >> 3) & 0x3FFFFu) << 4);
-        size_t raw1 = XH_LIVE | ((slack & 0x7FFFu) << 1) | (((uintptr_t)h >> 16) << 16);
-        __atomic_store_n(&c->size, raw0 ^ xchunk_tag0(c), __ATOMIC_RELAXED);
-        __atomic_store_n(&c->meta, raw1 ^ xchunk_tag1(c), __ATOMIC_RELEASE);
-    }
-}
-static inline void xh_revive(xchunk *c, size_t n)
-{
-    size_t csz = xh_csize(c);
-    size_t slack = csz > n ? csz - n : 0;
-    size_t tag1 = xchunk_tag1(c);
-    size_t cur = __atomic_load_n(&c->meta, __ATOMIC_RELAXED);
-    for (;;) {
-        size_t d = cur ^ tag1;
-        size_t nd = (d & ~(size_t)0xFFFFu) | ((slack & 0x7FFFu) << 1) | XH_LIVE;
-        if (__atomic_compare_exchange_n(&c->meta, &cur, nd ^ tag1, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) return;
-    }
-}
+static inline void xh_set_fence(xchunk *f, size_t fl) { (void)tt_poke(&f->size, (fl | XH_INUSE) ^ xchunk_tag0(f)); }
 static inline bool xh_try_clear_live(xchunk *c)
 {
     if (!(__atomic_load_n(&c->size, __ATOMIC_RELAXED) & XH_INUSE)) return false;
@@ -468,11 +555,6 @@ static inline bool xh_try_clear_live(xchunk *c)
         if (!(d & XH_LIVE)) return false;
         if (__atomic_compare_exchange_n(&c->meta, &cur, (d & ~XH_LIVE) ^ tag1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return true;
     }
-}
-static inline void xh_clear_inuse_for_release(xchunk *c)
-{
-    size_t sz = xh_csize(c);
-    xh_set_size(c, sz | (__atomic_load_n(&c->size, __ATOMIC_RELAXED) & (XH_PINUSE | XH_FIRST)));
 }
 static inline size_t xh_user_size(const void *p)
 {
@@ -498,15 +580,127 @@ static inline void xh_set_user_size(void *p, size_t n)
         if (__atomic_compare_exchange_n(&c->meta, &cur, nd ^ tag1, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
     }
 }
-static inline xheap *xh_chunk_heap_raw(const xchunk *c)
+static inline bool xh_set_inuse_safe(xchunk *c, size_t csz, size_t n, xheap *h, bool is_vblk)
 {
-    size_t m0 = __atomic_load_n(&c->size, __ATOMIC_RELAXED);
-    if (!(m0 & XH_INUSE)) return NULL;
-    if (m0 & XH_VBLK) return xh_vblk(c)->heap;
-    size_t d1 = __atomic_load_n(&c->meta, __ATOMIC_RELAXED) ^ xchunk_tag1(c);
-    return (xheap *)((d1 >> 16) << 16);
+    size_t cur0 = 0;
+    if (!peek_inline(&c->size, &cur0)) return false;
+    size_t fl = cur0 & (XH_PINUSE | XH_FIRST);
+    if (is_vblk) {
+        xvblk *v = xh_vblk(c);
+        if (!tt_poke(&v->heap, h) || !tt_poke(&v->csize, csz) || !tt_poke(&v->n, n)
+            || !tt_poke(&v->magic, xheap_magic((uint8_t *)c + XHDR)))
+            return false;
+        return tt_poke(&c->size, (fl | XH_INUSE | XH_VBLK) ^ xchunk_tag0(c))
+            && tt_poke(&c->meta, (XH_LIVE | 2u) ^ xchunk_tag1(c));
+    }
+    size_t slack = csz > n ? csz - n : 0;
+    size_t raw0 = fl | XH_INUSE | (((csz >> 3) & 0x3FFFFu) << 4);
+    size_t raw1 = XH_LIVE | ((slack & 0x7FFFu) << 1) | (((uintptr_t)h >> 16) << 16);
+    return tt_poke(&c->size, raw0 ^ xchunk_tag0(c)) && tt_poke(&c->meta, raw1 ^ xchunk_tag1(c));
+}
+static inline bool xh_peek_csize(const xchunk *c, size_t *m_out, size_t *sz_out)
+{
+    size_t m = 0;
+    if (!peek_inline(&c->size, &m)) return false;
+    size_t sz;
+    if (m & XH_INUSE) {
+        if (m & XH_VBLK) {
+            if (!peek_inline(&xh_vblk(c)->csize, &sz)) return false;
+        } else {
+            sz = (((m ^ xchunk_tag0(c)) >> 4) & 0x3FFFFu) << 3;
+        }
+    } else {
+        sz = m & ~(XALIGN - 1);
+    }
+    if (m_out) *m_out = m;
+    if (sz_out) *sz_out = sz;
+    return true;
+}
+static inline bool xh_revive_safe(xchunk *c, size_t n)
+{
+    size_t m0 = 0, csz = 0, cur = 0;
+    if (!xh_peek_csize(c, &m0, &csz) || !peek_inline(&c->meta, &cur)) return false;
+    size_t slack = csz > n ? csz - n : 0;
+    size_t tag1 = xchunk_tag1(c);
+    for (;;) {
+        size_t d = cur ^ tag1;
+        size_t nd = (d & ~(size_t)0xFFFFu) | ((slack & 0x7FFFu) << 1) | XH_LIVE;
+        int r = xh_try_cas(&c->meta, &cur, nd ^ tag1);
+        if (r != 0) return r > 0;
+    }
+}
+static inline int xh_try_clear_live_safe(xchunk *c)   /* 1 = cleared, 0 = not live, -1 = write fault, -2 = read fault */
+{
+    size_t m0 = 0, cur = 0;
+    if (!peek_inline(&c->size, &m0)) return -2;
+    if (!(m0 & XH_INUSE)) return 0;
+    size_t tag1 = xchunk_tag1(c);
+    if (!peek_inline(&c->meta, &cur)) return -2;
+    for (;;) {
+        size_t d = cur ^ tag1;
+        if (!(d & XH_LIVE)) return 0;
+        int r = xh_try_cas(&c->meta, &cur, (d & ~XH_LIVE) ^ tag1);
+        if (r != 0) return r;
+    }
+}
+static inline bool xh_peek_live(const xchunk *c, bool *live_out)
+{
+    size_t m0 = 0, m1 = 0;
+    if (!peek_inline(&c->size, &m0) || !peek_inline(&c->meta, &m1)) return false;
+    *live_out = (m0 & XH_INUSE) && ((m1 ^ xchunk_tag1(c)) & XH_LIVE);
+    return true;
+}
+static inline bool xh_peek_user_size(const void *p, size_t *sz_out)
+{
+    const xchunk *c = xh_chunk(p);
+    size_t m0 = 0, m1 = 0;
+    if (!peek_inline(&c->size, &m0)) return false;
+    if (m0 & XH_VBLK) return peek_inline(&xh_vblk(c)->n, sz_out);
+    if (!peek_inline(&c->meta, &m1)) return false;
+    size_t csz = (((m0 ^ xchunk_tag0(c)) >> 4) & 0x3FFFFu) << 3;
+    size_t slack = ((m1 ^ xchunk_tag1(c)) >> 1) & 0x7FFFu;
+    *sz_out = csz > slack ? csz - slack : 0;
+    return true;
+}
+static inline bool xh_set_user_size_safe(void *p, size_t n)
+{
+    xchunk *c = xh_chunk(p);
+    size_t m0 = 0, cur = 0;
+    if (!peek_inline(&c->size, &m0)) return false;
+    if (m0 & XH_VBLK) return tt_poke(&xh_vblk(c)->n, n);
+    size_t csz = (((m0 ^ xchunk_tag0(c)) >> 4) & 0x3FFFFu) << 3;
+    size_t slack = csz > n ? csz - n : 0;
+    size_t tag1 = xchunk_tag1(c);
+    if (!peek_inline(&c->meta, &cur)) return false;
+    for (;;) {
+        size_t d = cur ^ tag1;
+        size_t nd = (d & ~((size_t)0x7FFFu << 1)) | ((slack & 0x7FFFu) << 1);
+        int r = xh_try_cas(&c->meta, &cur, nd ^ tag1);
+        if (r != 0) return r > 0;
+    }
+}
+static inline bool xh_peek_chunk_heap_raw(const xchunk *c, xheap **h_out)
+{
+    size_t m0 = 0, m1 = 0;
+    if (!peek_inline(&c->size, &m0)) return false;
+    if (!(m0 & XH_INUSE)) { *h_out = NULL; return true; }
+    if (m0 & XH_VBLK) {
+        size_t hw = 0;
+        if (!peek_inline((const size_t *)&xh_vblk(c)->heap, &hw)) return false;
+        *h_out = (xheap *)(uintptr_t)hw;
+        return true;
+    }
+    if (!peek_inline(&c->meta, &m1)) return false;
+    *h_out = (xheap *)(((m1 ^ xchunk_tag1(c)) >> 16) << 16);
+    return true;
 }
 #endif
+static inline bool xh_clear_inuse_for_release(xchunk *c)
+{
+    size_t m = 0, sz = 0;
+    if (!xh_peek_csize(c, &m, &sz)) return false;
+    return tt_poke(&c->size, sz | (m & (XH_PINUSE | XH_FIRST)));
+}
 static inline size_t xh_free_size(const xchunk *c) { return c->size & ~(XALIGN - 1); }   /* (one that lies in a bin) */
 static inline xchunk *xh_next(xchunk *c) { return (xchunk *)((uint8_t *)c + xh_csize(c)); }
 static inline xchunk *xh_prev(xchunk *c) { return (xchunk *)((uint8_t *)c - ((size_t *)c)[-1]); }   /* when !PINUSE */
@@ -612,17 +806,37 @@ static inline int xh_next_bin(const xheap *h, unsigned b)
     while (!m) { if (++w >= XMAPW) return -1; m = h->map[w]; }
     return (int)(w * 64 + (unsigned)__builtin_ctzll(m));
 }
-/* a free chunk into its bin: its links and its size at its end */
-static void xh_link(xheap *h, xchunk *c)
+static inline bool xh_span_writable(void *p, size_t n);
+static inline xseg *xh_find_seg(xheap *h, const void *p, xseg *last = NULL);
+/* a free chunk into its bin: its links and its size at its end (fault-safe under h->lock) */
+static bool xh_link(xheap *h, xchunk *c)
 {
-    size_t sz = xh_csize(c);
+    size_t m = 0, sz = 0;
+    if (!xh_peek_csize(c, &m, &sz) || sz < XMIN) return false;
     unsigned b = xh_bin(sz);
-    ((size_t *)((uint8_t *)c + sz))[-1] = sz;
-    xh_prevf(c) = NULL; xh_nextf(c) = h->bins[b];
-    if (h->bins[b]) xh_prevf(h->bins[b]) = c;
+    if (!tt_poke((size_t *)((uint8_t *)c + sz) - 1, sz) || !tt_poke(&xh_prevf(c), (xchunk *)NULL)) {
+        (void)tt_poke(&xh_nextf(c), (xchunk *)NULL);
+        (void)tt_poke(&xh_prevf(c), (xchunk *)NULL);
+        return false;
+    }
+    xchunk *head = h->bins[b];
+    for (int limit = 64; head; limit--) {
+        if (tt_poke(&xh_prevf(head), c)) break;
+        /* Bin head page was write-protected by guest: detach it so linking c never faults under h->lock. */
+        xchunk *next = NULL;
+        if (!limit || !xh_peek_ptr(&xh_nextf(head), &next) || next == head || !xh_find_seg(h, next)) { head = NULL; break; }
+        head = next;
+    }
+    if (!tt_poke(&xh_nextf(c), head)) {
+        if (head) (void)tt_poke(&xh_prevf(head), (xchunk *)NULL);
+        h->bins[b] = head;
+        if (!head) h->map[b / 64] &= ~(1ull << (b % 64));
+        return false;
+    }
     h->bins[b] = c;
     h->map[b / 64] |= 1ull << (b % 64);
     if (b == h->none_bin && sz >= h->none_size) h->none_bin = 0;
+    return true;
 }
 /* how many extra segments start at or below a: the last of them is the only one that can contain it (lock held) */
 static inline unsigned xh_segs_upto(const xheap *h, uintptr_t a)
@@ -637,7 +851,7 @@ static inline unsigned xh_segs_upto(const xheap *h, uintptr_t a)
 /* Locate the segment of `h` containing chunk `c` with at least XMIN bytes before the fence (lock held). (Bug: it walked the list
  * of all segments, for each free chunk xh_take looked at: with a large heap one allocation took milliseconds.) last: a segment of
  * `h` that is looked at first, for a walk: chunks freed one after another mostly lie in the same one */
-static inline xseg *xh_find_seg(xheap *h, const void *p, xseg *last = NULL)
+static inline xseg *xh_find_seg(xheap *h, const void *p, xseg *last)
 {
     uintptr_t a = (uintptr_t)p;
     if (!a || (a & (XALIGN - 1)) != (XHDR & (XALIGN - 1))) return NULL;
@@ -656,33 +870,45 @@ static __attribute__((noinline, cold)) void xh_corrupt_log(const char *where, co
     if (tt_debug && __atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 8)
         TT_TRACE("xheap %p: corrupt free chunk %p in %s — skipping unlink\n", (const void *)h, c, where);
 }
-static bool xh_unlink(xheap *h, xchunk *c)   /* (c's size as it was linked; validates links before dereferencing) */
+static bool xh_unlink(xheap *h, xchunk *c)   /* (c's size as it was linked; validates links and writability before mutating) */
 {
     xseg *sc = xh_find_seg(h, c);
     if (!sc) { xh_corrupt_log("xh_unlink(seg)", h, c); return false; }
-    size_t sz = xh_csize(c);
+    size_t cm = 0, sz = 0;
+    xchunk *n = NULL, *p = NULL;
+    if (!xh_peek_csize(c, &cm, &sz) || !xh_peek_ptr(&xh_nextf(c), &n) || !xh_peek_ptr(&xh_prevf(c), &p))
+        return false;
     uintptr_t hi = (uintptr_t)xh_fence(sc, h);
-    if ((c->size & XH_INUSE) || sz < XMIN || (sz & (XALIGN - 1)) || sz > hi - (uintptr_t)c
-        || (xh_nextf(c) && ((uintptr_t)xh_nextf(c) & (XALIGN - 1)) != (XHDR & (XALIGN - 1)))) {
+    if ((cm & XH_INUSE) || sz < XMIN || (sz & (XALIGN - 1)) || sz > hi - (uintptr_t)c
+        || (n && ((uintptr_t)n & (XALIGN - 1)) != (XHDR & (XALIGN - 1)))) {
         xh_corrupt_log("xh_unlink(hdr)", h, c);
         return false;
     }
     unsigned b = xh_bin(sz);
     if (b >= XNBINS) { xh_corrupt_log("xh_unlink(bin)", h, c); return false; }
-    xchunk *n = xh_nextf(c), *p = xh_prevf(c);
     if (p) {
-        if (!xh_find_seg(h, p) || xh_nextf(p) != c) { xh_corrupt_log("xh_unlink(prev)", h, c); return false; }
+        xchunk *pn = NULL;
+        if (!xh_find_seg(h, p) || !xh_peek_ptr(&xh_nextf(p), &pn) || pn != c) { xh_corrupt_log("xh_unlink(prev)", h, c); return false; }
     } else if (h->bins[b] != c) {
         xh_corrupt_log("xh_unlink(head)", h, c);
         return false;
     }
-    if (n && (!xh_find_seg(h, n) || xh_prevf(n) != c)) {
-        xh_corrupt_log("xh_unlink(next)", h, c);
-        return false;
+    if (n) {
+        xchunk *np = NULL;
+        if (!xh_find_seg(h, n) || !xh_peek_ptr(&xh_prevf(n), &np) || np != c) {
+            xh_corrupt_log("xh_unlink(next)", h, c);
+            return false;
+        }
+        if (!tt_poke(&xh_prevf(n), p)) return false;
     }
-    if (p) xh_nextf(p) = n;
-    else if (!(h->bins[b] = n)) h->map[b / 64] &= ~(1ull << (b % 64));
-    if (n) xh_prevf(n) = p;
+    if (p) {
+        if (!tt_poke(&xh_nextf(p), n)) {
+            if (n) (void)tt_poke(&xh_prevf(n), c);
+            return false;
+        }
+    } else if (!(h->bins[b] = n)) {
+        h->map[b / 64] &= ~(1ull << (b % 64));
+    }
     return true;
 }
 /* a segment's one free chunk of `area` bytes and its fence (hdr: where the first chunk starts; the word
@@ -711,15 +937,18 @@ static xchunk *xh_grow_commit(xheap *h, size_t need, xh_held &held)
     for (xseg *s = h->roomy; s; s = s->next_roomy) {
         xchunk *old_fence = xh_fence(s, h);
         xchunk *tail = NULL;
-        size_t tail_sz = 0;
-        if (!(old_fence->size & XH_PINUSE)) {
-            size_t psz = ((size_t *)old_fence)[-1];
+        size_t tail_sz = 0, fm = 0, fsz = 0;
+        if (!xh_peek_csize(old_fence, &fm, &fsz)) continue;
+        if (!(fm & XH_PINUSE)) {
+            size_t psz = 0;
             uintptr_t lo = (uintptr_t)xh_first(s, h);
-            if (psz >= XMIN && (psz & (XALIGN - 1)) == 0 && psz <= (uintptr_t)old_fence - lo) {
+            if (peek_inline((const size_t *)old_fence - 1, &psz) && psz >= XMIN && (psz & (XALIGN - 1)) == 0 && psz <= (uintptr_t)old_fence - lo) {
                 xchunk *pv = (xchunk *)((uint8_t *)old_fence - psz);
-                if (xh_csize(pv) == psz && !(pv->size & XH_INUSE)) { tail = pv; tail_sz = psz; }
+                size_t pm = 0, pvsz = 0;
+                if (xh_peek_csize(pv, &pm, &pvsz) && pvsz == psz && !(pm & XH_INUSE) && tt_poke(&pv->size, pm)) { tail = pv; tail_sz = psz; }
             }
         }
+        if (!tail && !tt_poke(&old_fence->size, fm)) continue;
         size_t min_extra = tail_sz < need ? need - tail_sz : 0;
         size_t min_delta = (min_extra + 0xFFFu) & ~(size_t)0xFFFu;
         size_t avail = s->reserved - s->size;
@@ -749,15 +978,18 @@ static xchunk *xh_grow_commit(xheap *h, size_t need, xh_held &held)
             delta = got;
             /* Re-derive tail chunk under the re-acquired lock in case chunks changed while unlocked. */
             old_fence = xh_fence(s, h);
-            tail = NULL; tail_sz = 0;
-            if (!(old_fence->size & XH_PINUSE)) {
-                size_t psz = ((size_t *)old_fence)[-1];
+            tail = NULL; tail_sz = 0; fm = 0; fsz = 0;
+            if (!xh_peek_csize(old_fence, &fm, &fsz)) continue;
+            if (!(fm & XH_PINUSE)) {
+                size_t psz = 0;
                 uintptr_t lo = (uintptr_t)xh_first(s, h);
-                if (psz >= XMIN && (psz & (XALIGN - 1)) == 0 && psz <= (uintptr_t)old_fence - lo) {
+                if (peek_inline((const size_t *)old_fence - 1, &psz) && psz >= XMIN && (psz & (XALIGN - 1)) == 0 && psz <= (uintptr_t)old_fence - lo) {
                     xchunk *pv = (xchunk *)((uint8_t *)old_fence - psz);
-                    if (xh_csize(pv) == psz && !(pv->size & XH_INUSE)) { tail = pv; tail_sz = psz; }
+                    size_t pm = 0, pvsz = 0;
+                    if (xh_peek_csize(pv, &pm, &pvsz) && pvsz == psz && !(pm & XH_INUSE) && tt_poke(&pv->size, pm)) { tail = pv; tail_sz = psz; }
                 }
             }
+            if (!tail && !tt_poke(&old_fence->size, fm)) continue;
         } else {
             /* a sixteenth of the segment at once, 1 MB at most (bug: nearly every larger block of a growing heap came here, under the
              * lock); just the need where that much is refused */
@@ -768,21 +1000,24 @@ static xchunk *xh_grow_commit(xheap *h, size_t need, xh_held &held)
             else if (more == delta || !tt_virtual_alloc(end, delta, MEM_COMMIT, xh_prot(h->flags), &err)) continue;
         }
         bool merged = tail && xh_unlink(h, tail);
+        xchunk *c;
+        if (merged) {
+            c = tail;
+            size_t cm = 0;
+            if (!peek_inline(&c->size, &cm) || !tt_poke(&c->size, (tail_sz + delta) | (cm & (XH_PINUSE | XH_FIRST)))) {
+                (void)xh_link(h, tail);
+                continue;
+            }
+        } else {
+            c = old_fence;
+            if (!tt_poke(&c->size, delta | XH_PINUSE)) continue;
+        }
         s->size += delta;
         if (s->size >= s->reserved) xh_not_roomy(h, s);
         if (s == &h->seg0)
             h->hdr.NumberOfUnCommittedPages = (ULONG)((s->reserved > s->size ? s->reserved - s->size : 0) / 0x1000u);
-        xchunk *c;
-        if (merged) {
-            c = tail;
-            xh_set_size(c, (tail_sz + delta) | (c->size & (XH_PINUSE | XH_FIRST)));
-        } else {
-            c = old_fence;
-            xh_set_size(c, delta | XH_PINUSE);
-        }
         xh_set_fence(xh_fence(s, h), 0);
-        xh_link(h, c);
-        if (xh_csize(c) >= need) return c;
+        if (xh_link(h, c) && xh_csize(c) >= need) return c;
     }
     return NULL;
 }
@@ -876,10 +1111,34 @@ static size_t xh_split_raw(xheap *h, xchunk *c, size_t csz, size_t need)
     if (csz < need || csz - need < XMIN) return csz;
     xchunk *nx = (xchunk *)((uint8_t *)c + csz), *r = (xchunk *)((uint8_t *)c + need);
     size_t rsz = csz - need;
-    if (!(nx->size & XH_INUSE) && xh_unlink(h, nx)) rsz += xh_csize(nx);
-    xh_set_size(r, rsz | XH_PINUSE);
-    xh_and_size(xh_next(r), ~XH_PINUSE);
-    xh_link(h, r);
+    if (!xh_span_writable(r, XMIN)) return csz;
+    xseg *seg = xh_find_seg(h, c);
+    uintptr_t hi = seg ? (uintptr_t)xh_fence(seg, h) : 0;
+    size_t nxm = 0, nxsz = 0;
+    bool merged_nx = false;
+    if (seg && (uintptr_t)nx < hi && xh_peek_csize(nx, &nxm, &nxsz) && !(nxm & XH_INUSE)
+        && nxsz >= XMIN && (nxsz & (XALIGN - 1)) == 0 && nxsz <= hi - (uintptr_t)nx
+        && tt_poke(&nx->size, nxm) && tt_poke((size_t *)((uint8_t *)nx + nxsz) - 1, nxsz)) {
+        if (xh_unlink(h, nx)) { rsz += nxsz; merged_nx = true; }
+    }
+    if (!merged_nx && !tt_touch_write_byte((uint8_t *)r + rsz - sizeof(size_t)))
+        return csz;
+    if (!tt_poke(&r->size, rsz | XH_PINUSE)) {
+        if (merged_nx) (void)xh_link(h, nx);
+        return csz;
+    }
+    xchunk *after = (xchunk *)((uint8_t *)r + rsz);
+    size_t am = 0, asz = 0;
+    bool after_inuse = xh_peek_csize(after, &am, &asz) && (am & XH_INUSE);
+    if (after_inuse) (void)xh_try_and_size(after, ~XH_PINUSE);
+    if (!xh_link(h, r)) {
+        if (after_inuse) (void)xh_try_or_size(after, XH_PINUSE);
+        if (merged_nx) {
+            (void)tt_poke(&nx->size, nxsz | XH_PINUSE);
+            (void)xh_link(h, nx);
+        }
+        return csz;
+    }
     return need;
 }
 static inline size_t xh_need(size_t n) { size_t need = (n + XHDR + XALIGN - 1) & ~(XALIGN - 1); return need < XMIN ? XMIN : need; }
@@ -910,8 +1169,9 @@ static void xh_consolidate(xheap *h);
 static void xh_give(xheap *h, xchunk *head, xchunk *tail)
 {
     xchunk *old = __atomic_load_n(&h->given, __ATOMIC_RELAXED);
-    do xh_fast_next(tail) = old;
-    while (!__atomic_compare_exchange_n(&h->given, &old, head, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    do {
+        if (!tt_poke(&xh_fast_next(tail), old)) return;
+    } while (!__atomic_compare_exchange_n(&h->given, &old, head, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
 }
 static xtb_chunk xtb_remove(xh_tcache *t, unsigned i)
 {
@@ -964,13 +1224,20 @@ void tt_heap_thread_gone(uint64_t serial)
 {
     if (xh_tcache *t = serial ? xtb_leave(NULL, serial) : NULL) while (t->nbig) xtb_give(xtb_remove(t, 0));
 }
-static void xtc_empty(xh_tcache *t, xheap *h)   /* (h: it is there) */
+static void xtc_empty(xh_tcache *t, xheap *h)   /* (h: it is there; fault-safe under heaps_lock / h->lock) */
 {
     xchunk *head = NULL, *tail = NULL;
     for (int i = 0; h && i < XTC_CLASSES; i++) {
-        if (!t->bin[i]) continue;
-        if (tail) xh_fast_next(tail) = t->bin[i]; else head = t->bin[i];
-        for (tail = t->bin[i]; xh_fast_next(tail); tail = xh_fast_next(tail)) {}
+        for (xchunk *c = t->bin[i], *next = NULL; c; c = next) {
+            if (!xh_peek_ptr(&xh_fast_next(c), &next)) break;
+            if (!tt_poke(&xh_fast_next(c), (xchunk *)NULL)) continue;
+            if (tail) {
+                if (!tt_poke(&xh_fast_next(tail), c)) { head = tail = c; continue; }
+            } else {
+                head = c;
+            }
+            tail = c;
+        }
     }
     if (head) xh_give(h, head, tail);
     memset(t->bin, 0, sizeof t->bin); memset(t->n, 0, sizeof t->n);
@@ -1025,9 +1292,15 @@ static __attribute__((noinline, cold)) void xh_fast_full(xheap *h, size_t sz)
     for (unsigned i = 0, left = 8; i < 64 && left && h->fast_room; ) {
         xchunk *c = h->fast[i];
         if (!c) { i++; continue; }
-        if (!xh_find_seg(h, c) || !(c->size & XH_INUSE)) { xh_consolidate(h); return; }   /* (damaged) */
-        h->fast[i] = xh_fast_next(c); h->fast_room += xh_csize(c); left--;
-        xh_clear_inuse_for_release(c); xh_release(h, c);
+        size_t cm = 0, csz = 0;
+        xchunk *fn = NULL;
+        if (!xh_find_seg(h, c) || !xh_peek_csize(c, &cm, &csz) || !(cm & XH_INUSE) || !xh_peek_ptr(&xh_fast_next(c), &fn)) {
+            h->fast[i] = NULL;
+            i++;
+            continue;
+        }
+        h->fast[i] = fn; h->fast_room += csz; left--;
+        if (xh_clear_inuse_for_release(c)) xh_release(h, c);
     }
 }
 static __attribute__((noinline, cold)) void xh_fast_again(xheap *h, size_t need)
@@ -1041,19 +1314,22 @@ static __attribute__((noinline, cold)) void xh_fast_again(xheap *h, size_t need)
 static TT_AI void xh_unused(xheap *h, xchunk *c, size_t sz)
 {
     if (sz < XFAST_MAX && !(h->flags & 1)) {
-        if (__builtin_expect((h->fast_room -= sz) >= 0, 1)) { xh_fast_next(c) = h->fast[sz >> XSHIFT]; h->fast[sz >> XSHIFT] = c; return; }
+        if (__builtin_expect((h->fast_room -= sz) >= 0, 1)) {
+            if (tt_poke(&xh_fast_next(c), h->fast[sz >> XSHIFT])) { h->fast[sz >> XSHIFT] = c; return; }
+            h->fast_room += sz;
+            return;
+        }
         xh_fast_full(h, sz);
     }
-    xh_clear_inuse_for_release(c); xh_release(h, c);
+    if (xh_clear_inuse_for_release(c)) xh_release(h, c);
 }
 /* the chunks thread caches gave back, into the fast lists (or the bins, from 1 KiB) (lock held) */
 __attribute__((noinline)) static void xh_take_given(xheap *h)
 {
     xchunk *c = __atomic_exchange_n(&h->given, (xchunk *)NULL, __ATOMIC_ACQUIRE);
-    for (xchunk *n; c; c = n) {
-        if (!xh_find_seg(h, c)) { xh_corrupt_log("xh_take_given", h, c); break; }
-        n = xh_fast_next(c);
-        size_t sz = xh_csize(c);
+    for (xchunk *n = NULL; c; c = n) {
+        size_t cm = 0, sz = 0;
+        if (!xh_find_seg(h, c) || !xh_peek_ptr(&xh_fast_next(c), &n) || !xh_peek_csize(c, &cm, &sz)) { xh_corrupt_log("xh_take_given", h, c); break; }
         xh_unused(h, c, sz);
     }
 }
@@ -1065,24 +1341,27 @@ static __attribute__((noinline)) xchunk *xtb_take(xheap *h, size_t need, size_t 
     for (unsigned i = t->nbig; i--; )
         if (t->big[i].h == h && t->big[i].gen == h->gen && t->big[i].sz >= need && t->big[i].sz - need < XMIN) {
             xchunk *c = xtb_remove(t, i).c;
-            xh_revive(c, n);
-            return c;
+            if (xh_revive_safe(c, n)) return c;
         }
     return NULL;
 }
 /* a larger chunk that is freed into this thread's cache; -1: not that one, else the error of the free */
 static __attribute__((noinline)) int xtb_put(xheap *h, xchunk *c, size_t sz)
 {
-    if (sz > XFIXED_MAX || (c->size & XH_VBLK) || h->fixed || (h->flags & (HEAP_GROWABLE_ | 1)) != HEAP_GROWABLE_ || __atomic_load_n(&h->owner, __ATOMIC_ACQUIRE)) return -1;
+    size_t m = 0;
+    if (sz > XFIXED_MAX || !peek_inline(&c->size, &m) || (m & XH_VBLK) || h->fixed
+        || (h->flags & (HEAP_GROWABLE_ | 1)) != HEAP_GROWABLE_ || __atomic_load_n(&h->owner, __ATOMIC_ACQUIRE)) return -1;
     xh_tcache *t = xtc_p;
     if (!t && !(t = xtc_make())) return -1;
     if (!t->keeps && !xtb_join(t)) return -1;
-    if (!xh_try_clear_live(c)) return ERROR_INVALID_PARAMETER;
+    int cleared = xh_try_clear_live_safe(c);
+    if (cleared < 0) return -1;   /* fall back to xh_free_locked for clean tt_raise_guest_fault + retry */
+    if (!cleared) return ERROR_INVALID_PARAMETER;
     while (t->nbig == XTB_N || t->big_bytes + sz > XTB_BYTES) {
         xtb_chunk b = xtb_remove(t, 0);
         if (b.h != h || b.gen != h->gen) { xtb_give(b); continue; }
         xh_held taken = xh_enter(h);
-        xh_clear_inuse_for_release(b.c); xh_release(h, b.c);
+        if (xh_clear_inuse_for_release(b.c)) xh_release(h, b.c);
         xh_leave(h, taken);
     }
     tt_nosuspend_enter();
@@ -1099,10 +1378,27 @@ static bool xtb_drain(xheap *h)
     for (unsigned i = t ? t->nbig : 0; i--; )
         if (t->big[i].h == h && t->big[i].gen == h->gen) {
             xchunk *c = xtb_remove(t, i).c;
-            xh_clear_inuse_for_release(c); xh_release(h, c);
+            if (xh_clear_inuse_for_release(c)) xh_release(h, c);
             any = true;
         }
     return any;
+}
+/* Verify free chunk `c` and any split remainder header/links/footer are writable before unlinking (lock held). */
+static inline bool xh_can_take(xchunk *c, size_t need, size_t *csz_out)
+{
+    size_t m = 0, csz = 0;
+    if (!xh_peek_csize(c, &m, &csz) || (m & XH_INUSE) || csz < need) return false;
+    if (!tt_poke(&c->size, m)) return false;
+    if (csz - need >= XMIN) {
+        uint8_t *r = (uint8_t *)c + need;
+        if ((!xh_page_same(c, r) && !tt_touch_write_byte(r))
+            || (!xh_page_same(c, r + XMIN - 1) && !tt_touch_write_byte(r + XMIN - 1)))
+            return false;
+        size_t *ft = (size_t *)((uint8_t *)c + csz) - 1;
+        if (!xh_page_same(c, ft) && !tt_poke(ft, csz)) return false;
+    }
+    if (csz_out) *csz_out = csz;
+    return true;
 }
 /* the first chunk of bin b that has `need` bytes, if it is among the first `looks` (lock held). A search of the whole bin without a
  * find is not made again until a chunk that large comes into it.
@@ -1112,18 +1408,35 @@ static xchunk *xh_fit(xheap *h, unsigned b, size_t need, size_t looks)
     if (b == h->none_bin && need >= h->none_size) return NULL;
     xchunk *prev = NULL;
     xseg *s = NULL;
-    for (xchunk *x = h->bins[b]; x; prev = x, x = xh_nextf(x)) {
+    for (xchunk *x = h->bins[b], *xn = NULL; x; prev = x, x = xn) {
         if (!looks--) return NULL;
-        if (!(s = xh_find_seg(h, x, s)) || (x->size & XH_INUSE) || xh_prevf(x) != prev) {
+        size_t xm = 0, xsz = 0;
+        xchunk *xp = NULL;
+        if (!(s = xh_find_seg(h, x, s)) || !xh_peek_csize(x, &xm, &xsz) || (xm & XH_INUSE)
+            || !xh_peek_ptr(&xh_prevf(x), &xp) || xp != prev || !xh_peek_ptr(&xh_nextf(x), &xn)) {
             xh_corrupt_log("xh_take(walk)", h, x);
+            if (prev && tt_poke(&xh_nextf(prev), (xchunk *)NULL)) break;
             h->bins[b] = NULL;
             h->map[b / 64] &= ~(1ull << (b % 64));
             break;
         }
-        if (xh_csize(x) >= need) return x;
+        if (xsz >= need && xh_can_take(x, need, NULL)) return x;
     }
     if (prev) { h->none_bin = b; h->none_size = need; }   /* (bug: an empty bin took the mark of a full one: with two sizes in turn that one was searched each time) */
     return NULL;
+}
+/* Detach an unwritable/corrupt bin head, advancing to the first writable successor or clearing the bin (lock held). */
+static void xh_detach_bin_head(xheap *h, unsigned b, xchunk *c)
+{
+    if (h->bins[b] == c) {
+        xchunk *next = NULL;
+        for (int limit = 64; limit && xh_peek_ptr(&xh_nextf(c), &next) && next && next != c && xh_find_seg(h, next); limit--) {
+            if (tt_poke(&xh_prevf(next), (xchunk *)NULL)) { h->bins[b] = next; return; }
+            c = next;
+        }
+    }
+    h->bins[b] = NULL;
+    h->map[b / 64] &= ~(1ull << (b % 64));
 }
 /* a chunk of `need` bytes from the heap itself, under its lock; NULL when there is no room. */
 __attribute__((noinline)) static xchunk *xh_take(xheap *h, size_t need, size_t n, bool *fresh_out)
@@ -1133,15 +1446,21 @@ __attribute__((noinline)) static xchunk *xh_take(xheap *h, size_t need, size_t n
     xchunk *c = NULL;
     bool fresh = false;
     if (__atomic_load_n(&h->given, __ATOMIC_RELAXED)) xh_take_given(h);
-    if (need < XFAST_MAX && (c = h->fast[need >> XSHIFT])) {   /* a freed chunk of this size, as it was */
-        h->fast[need >> XSHIFT] = xh_fast_next(c); h->fast_room += need;
-        xh_revive(c, n);
-        xh_leave(h, taken);
-        if (fresh_out) *fresh_out = false;
-        return c;
+    if (need < XFAST_MAX) {   /* a freed chunk of this size, as it was */
+        while ((c = h->fast[need >> XSHIFT])) {
+            xchunk *fn = NULL;
+            if (!xh_peek_ptr(&xh_fast_next(c), &fn)) { h->fast[need >> XSHIFT] = NULL; break; }
+            h->fast[need >> XSHIFT] = fn; h->fast_room += need;
+            if (xh_revive_safe(c, n)) {
+                xh_leave(h, taken);
+                if (fresh_out) *fresh_out = false;
+                return c;
+            }
+        }
     }
     const bool one_size = need < XFAST_MAX;
     if (one_size && __builtin_expect(!h->fast_max, 0)) xh_fast_again(h, need);
+    unsigned retries = 0;
 search:
     unsigned from_bin = b;
     c = h->bins[b];
@@ -1153,18 +1472,19 @@ search:
     if (!c) { c = xh_grow_commit(h, need, taken); from_bin = XNBINS; }
     if (!c) c = xh_grow(h, need, &fresh, taken);
     if (!c) { xh_leave(h, taken); return NULL; }
-    if (!xh_unlink(h, c)) {
+    size_t free_sz = 0;
+    if (!xh_can_take(c, need, &free_sz) || !xh_unlink(h, c)) {
         if (from_bin < XNBINS) {
-            h->bins[from_bin] = NULL;
-            h->map[from_bin / 64] &= ~(1ull << (from_bin % 64));
+            xh_detach_bin_head(h, from_bin, c);
+            if (++retries <= 64) goto search;
         }
         c = xh_grow(h, need, &fresh, taken);
-        if (!c || !xh_unlink(h, c)) { xh_leave(h, taken); return NULL; }
+        if (!c || !xh_can_take(c, need, &free_sz) || !xh_unlink(h, c)) { xh_leave(h, taken); return NULL; }
     }
     if (h->spare && c == xh_first(h->spare, h)) h->spare = NULL;   /* the spare is in use again */
-    size_t csz = xh_split_raw(h, c, xh_free_size(c), need);
-    xh_set_inuse(c, csz, n, h, false);
-    xh_or_size((xchunk *)((uint8_t *)c + csz), XH_PINUSE);
+    size_t csz = xh_split_raw(h, c, free_sz, need);
+    if (!xh_set_inuse_safe(c, csz, n, h, false)) { xh_leave(h, taken); return NULL; }
+    (void)xh_try_or_size((xchunk *)((uint8_t *)c + csz), XH_PINUSE);
     xh_leave(h, taken);
     if (fresh_out) *fresh_out = fresh;
     return c;
@@ -1177,8 +1497,8 @@ static __attribute__((noinline)) xchunk *xh_take_big(xheap *h, size_t need, size
     xh_held taken = xh_enter(h);
     xchunk *c = xh_link_seg(h, s);
     if (c && xh_unlink(h, c)) {
-        xh_set_inuse(c, xh_free_size(c), n, h, true);
-        xh_or_size(xh_fence(s, h), XH_PINUSE);
+        (void)xh_set_inuse_safe(c, xh_free_size(c), n, h, true);
+        (void)xh_try_or_size(xh_fence(s, h), XH_PINUSE);
     } else c = NULL;
     xh_leave(h, taken);
     return c;
@@ -1199,9 +1519,10 @@ static inline void *xh_alloc_raw(xheap *h, size_t n, bool zero, size_t room = 0)
         __atomic_signal_fence(__ATOMIC_ACQ_REL);
         if (__builtin_expect(xtc_for(h) == t && t->seq == seq, 1)) {
             t->bin[k] = next; t->n[k]--; t->total--; t->seq = seq + 1;
-            p = (uint8_t *)c + XHDR;
-            xh_revive(c, n);
-            goto got;
+            if (__builtin_expect(xh_revive_safe(c, n), 1)) {
+                p = (uint8_t *)c + XHDR;
+                goto got;
+            }
         }
     }
     if (need > XFIXED_MAX && !h->fixed) c = xh_take_big(h, need, n, &fresh, room);
@@ -1228,60 +1549,86 @@ static inline void *xh_alloc(xheap *h, size_t n, bool zero)
 {
     return xh_alloc_raw(h, n, zero || tt_proton_heap_zero);
 }
+static void xh_unlink_seg(xheap *h, xseg *s)
+{
+    h->walk_seg = NULL;
+    if (s->hdr_off == XSEG) xh_not_roomy(h, s);
+    if (h->spare == s) h->spare = NULL;
+    s->prev->next = s->next;
+    (s->next ? s->next : &h->seg0)->prev = s->prev;
+    unsigned at = xh_segs_upto(h, (uintptr_t)xh_seg_base(s, h));   /* (the one behind it) */
+    memmove(h->segs + at - 1, h->segs + at, (h->nsegs-- - at) * sizeof *h->segs);
+    s->prev = NULL;
+    s->next = h->dead_segs;
+    h->dead_segs = s;
+}
 /* a chunk back into the bins, merged with free neighbours; an extra segment that empties goes back, but one
  * spare (lock held) */
 static void xh_release(xheap *h, xchunk *c)
 {
     xseg *seg = xh_find_seg(h, c);
     if (!seg) { xh_corrupt_log("xh_release(seg)", h, c); return; }
+    if (xh_seg_is_vblk(seg, h)) {
+        /* Dedicated vblk segment: always unlinked and MEM_RELEASE'd; never touch trailing fence page. */
+        xh_unlink_seg(h, seg);
+        return;
+    }
     uintptr_t lo = (uintptr_t)xh_first(seg, h), hi = (uintptr_t)xh_fence(seg, h);
-    size_t sz = xh_csize(c);
-    if (sz < XMIN || (sz & (XALIGN - 1)) || sz > hi - (uintptr_t)c) {
+    size_t cm = 0, sz = 0;
+    if (!xh_peek_csize(c, &cm, &sz) || sz < XMIN || (sz & (XALIGN - 1)) || sz > hi - (uintptr_t)c) {
         xh_corrupt_log("xh_release(hdr)", h, c);
         return;
     }
     xchunk *nx = (xchunk *)((uint8_t *)c + sz);
-    if (!(c->size & XH_PINUSE) && !(c->size & XH_FIRST)) {
-        size_t psz = ((size_t *)c)[-1];
-        if (psz >= XMIN && (psz & (XALIGN - 1)) == 0 && psz <= (uintptr_t)c - lo) {
+    size_t c_flags = cm & (XH_PINUSE | XH_FIRST);
+    if (!(c_flags & XH_PINUSE) && !(c_flags & XH_FIRST)) {
+        size_t psz = 0;
+        bool prev_read = peek_inline((const size_t *)c - 1, &psz);
+        if (prev_read && psz >= XMIN && (psz & (XALIGN - 1)) == 0 && psz <= (uintptr_t)c - lo) {
             xchunk *pv = (xchunk *)((uint8_t *)c - psz);
-            if (xh_csize(pv) == psz && !(pv->size & XH_INUSE) && xh_unlink(h, pv)) {
+            size_t pm = 0, pvsz = 0;
+            bool pv_writable = xh_peek_csize(pv, &pm, &pvsz) && pvsz == psz && !(pm & XH_INUSE)
+                && tt_poke(&pv->size, pm)
+                && (xh_page_same(pv, (uint8_t *)pv + XMIN - 1) || tt_touch_write_byte((uint8_t *)pv + XMIN - 1));
+            if (pv_writable && xh_unlink(h, pv)) {
                 sz += psz;
                 c = pv;
+                c_flags = pm & (XH_PINUSE | XH_FIRST);
             } else {
-                xh_or_size(c, XH_PINUSE);
+                c_flags |= XH_PINUSE;
+                (void)xh_try_or_size(c, XH_PINUSE);
             }
         } else {
-            xh_corrupt_log("xh_release(prev)", h, c);
-            xh_or_size(c, XH_PINUSE);
+            if (prev_read) xh_corrupt_log("xh_release(prev)", h, c);
+            c_flags |= XH_PINUSE;
+            (void)xh_try_or_size(c, XH_PINUSE);
         }
     }
     if ((uintptr_t)nx < hi) {
-        size_t nsz = xh_csize(nx);
-        if (!(nx->size & XH_INUSE)) {
-            if (nsz >= XMIN && (nsz & (XALIGN - 1)) == 0 && nsz <= hi - (uintptr_t)nx && xh_unlink(h, nx))
+        size_t nm = 0, nsz = 0;
+        if (xh_peek_csize(nx, &nm, &nsz) && !(nm & XH_INUSE)) {
+            if (nsz >= XMIN && (nsz & (XALIGN - 1)) == 0 && nsz <= hi - (uintptr_t)nx
+                && tt_poke(&nx->size, nm) && tt_poke((size_t *)((uint8_t *)nx + nsz) - 1, nsz)
+                && xh_unlink(h, nx))
                 sz += nsz;
         }
     }
-    xh_set_size(c, sz | (c->size & (XH_PINUSE | XH_FIRST)));
-    nx = xh_next(c);
-    if ((uintptr_t)nx <= hi) xh_and_size(nx, ~XH_PINUSE);
-    bool empty = (c->size & XH_FIRST) && (uintptr_t)nx == hi && !xh_csize(nx);
+    if (!tt_poke(&c->size, sz | c_flags)) return;
+    nx = (xchunk *)((uint8_t *)c + sz);
+    size_t nxm = 0, nxsz = 0;
+    bool nx_ok = (uintptr_t)nx <= hi && xh_peek_csize(nx, &nxm, &nxsz);
+    bool nx_inuse = nx_ok && (nxm & XH_INUSE);
+    if (nx_inuse) (void)xh_try_and_size(nx, ~XH_PINUSE);
+    bool empty = (c_flags & XH_FIRST) && (uintptr_t)nx == hi && (!nx_ok || !nxsz);
     xseg *s = empty ? seg : NULL;
     if (s == &h->seg0) s = NULL;   /* the heap's own segment stays */
     if (s && (h->spare || s->reserved > h->keep || (s->hdr_off && s->hdr_off != XSEG))) {
-        h->walk_seg = NULL;
-        if (s->hdr_off == XSEG) xh_not_roomy(h, s);
-        s->prev->next = s->next;
-        (s->next ? s->next : &h->seg0)->prev = s->prev;
-        unsigned at = xh_segs_upto(h, (uintptr_t)xh_seg_base(s, h));   /* (the one behind it) */
-        memmove(h->segs + at - 1, h->segs + at, (h->nsegs-- - at) * sizeof *h->segs);
-        s->prev = NULL;
-        s->next = h->dead_segs;
-        h->dead_segs = s;
-    } else {
-        if (s) h->spare = s;
-        xh_link(h, c);
+        xh_unlink_seg(h, s);
+    } else if (!xh_link(h, c)) {
+        if (s) xh_unlink_seg(h, s);
+        else if (nx_inuse) (void)xh_try_or_size(nx, XH_PINUSE);
+    } else if (s) {
+        h->spare = s;
     }
 }
 /* the fast lists into the bins: when an allocation finds no free chunk, for HeapCompact, HeapValidate, HeapWalk (lock held) */
@@ -1289,9 +1636,15 @@ static void xh_consolidate(xheap *h)
 {
     if (__atomic_load_n(&h->given, __ATOMIC_RELAXED)) xh_take_given(h);
     for (int i = 0; i < 64 && h->fast_room < h->fast_max; i++)
-        for (xchunk *c = h->fast[i], *n; c; c = n) {
-            if (!xh_find_seg(h, c) || !(c->size & XH_INUSE) || h->fast_room >= h->fast_max) { xh_corrupt_log("xh_consolidate", h, c); break; }
-            n = xh_fast_next(c); h->fast_room += xh_csize(c); xh_clear_inuse_for_release(c); xh_release(h, c);
+        for (xchunk *c = h->fast[i], *n = NULL; c; c = n) {
+            size_t cm = 0, csz = 0;
+            if (!xh_find_seg(h, c) || !xh_peek_csize(c, &cm, &csz) || !(cm & XH_INUSE)
+                || !xh_peek_ptr(&xh_fast_next(c), &n) || h->fast_room >= h->fast_max) {
+                xh_corrupt_log("xh_consolidate", h, c);
+                break;
+            }
+            h->fast_room += csz;
+            if (xh_clear_inuse_for_release(c)) xh_release(h, c);
         }
     memset(h->fast, 0, sizeof h->fast);
     h->fast_room = h->fast_max;
@@ -1299,19 +1652,57 @@ static void xh_consolidate(xheap *h)
 __attribute__((noinline)) static DWORD xh_free_locked(xheap *h, xchunk *c, void *p)
 {
     (void)p;
-    xh_held taken = xh_enter(h);
-    if (((c->size & XH_VBLK) && !xh_vblk(c)->magic) || !xh_try_clear_live(c)) {   /* (no magic: xh_resize_in_place) */
+    for (;;) {
+        xh_held taken = xh_enter(h);
+        size_t m = 0, mg = 0;
+        if (__builtin_expect(!peek_inline(&c->size, &m), 0)) {
+            xh_leave(h, taken);
+            tt_raise_guest_fault(false);
+            continue;
+        }
+        if (m & XH_VBLK) {
+            if (__builtin_expect(!peek_inline(&xh_vblk(c)->magic, &mg), 0)) {
+                xh_leave(h, taken);
+                tt_raise_guest_fault(false);
+                continue;
+            }
+            if (!mg) { xh_leave(h, taken); return ERROR_INVALID_PARAMETER; }   /* (no magic: xh_resize_in_place) */
+        } else if (__builtin_expect((m & XH_INUSE) && !xh_page_same(c, (uint8_t *)c + XMIN - 1), 0)) {
+            bool live = false;
+            if (!xh_peek_live(c, &live)) {
+                xh_leave(h, taken);
+                tt_raise_guest_fault(false);
+                continue;
+            }
+            if (live && !tt_touch_write_byte((uint8_t *)c + XMIN - 1)) {
+                xh_leave(h, taken);
+                tt_raise_guest_fault(true);
+                continue;
+            }
+        }
+        int cleared = xh_try_clear_live_safe(c);
+        if (__builtin_expect(cleared < 0, 0)) {
+            xh_leave(h, taken);
+            tt_raise_guest_fault(cleared == -1);
+            continue;
+        }
+        if (__builtin_expect(!cleared, 0)) {
+            xh_leave(h, taken);
+            return ERROR_INVALID_PARAMETER;
+        }
+        size_t sz = 0;
+        if (__builtin_expect(xh_peek_csize(c, &m, &sz), 1))
+            xh_unused(h, c, sz);
         xh_leave(h, taken);
-        return ERROR_INVALID_PARAMETER;
+        return 0;
     }
-    xh_unused(h, c, xh_used_csize(c, c->size));
-    xh_leave(h, taken);
-    return 0;
 }
 __attribute__((noinline)) static DWORD xh_free_locked_claimed(xheap *h, xchunk *c)
 {
     xh_held taken = xh_enter(h);
-    xh_unused(h, c, xh_used_csize(c, c->size));
+    size_t m = 0, sz = 0;
+    if (__builtin_expect(xh_peek_csize(c, &m, &sz), 1))
+        xh_unused(h, c, sz);
     xh_leave(h, taken);
     return 0;
 }
@@ -1432,15 +1823,16 @@ static bool xh_commit_more(xheap *h, xseg *s, xchunk *c, size_t need)
     DWORD err = 0;
     if (size > s->reserved || !xh_span_writable(xh_fence(s, h), XFENCE)
         || !tt_virtual_alloc(s->base + s->size, size - s->size, MEM_COMMIT, xh_prot(h->flags), &err)) return false;
-    memset((void *)xh_fence(s, h), 0, XFENCE);   /* it is inside the block now, whose new pages are zero */
+    if (!tt_poke_zero((void *)xh_fence(s, h), XFENCE)) return false;   /* it is inside the block now, whose new pages are zero */
     s->size = size;
-    xh_vblk(c)->csize = size - XVBLK_OFF - XFENCE;
+    (void)tt_poke(&xh_vblk(c)->csize, size - XVBLK_OFF - XFENCE);
     xh_set_fence(xh_fence(s, h), XH_PINUSE);
     return true;
 }
 /* resize without moving: shrink, or grow into a free chunk after it. commit: or into what a big block has reserved, which
- * HEAP_REALLOC_IN_PLACE_ONLY does not do: Windows fails it at the end of the block's pages */
-static bool xh_resize_in_place(void *p, size_t n, bool commit)
+ * HEAP_REALLOC_IN_PLACE_ONLY does not do: Windows fails it at the end of the block's pages.
+ * hdr_fault_out (optional): set to +1 (write) or -1 (read) if c's own header page was protected. */
+static bool xh_resize_in_place(void *p, size_t n, bool commit, int *hdr_fault_out = nullptr)
 {
     if (n > (size_t)-1 / 4) return false;
     xchunk *c = xh_chunk(p);
@@ -1448,49 +1840,75 @@ static bool xh_resize_in_place(void *p, size_t n, bool commit)
     if (!h || (h->fixed && n > XFIXED_MAX)) return false;
     size_t need = xh_need(n);
     xh_held taken = xh_enter(h);
-    if (!xh_span_writable(c, sizeof(xchunk))) { xh_leave(h, taken); return false; }
+    size_t cm = 0, csz = 0;
+    if (!xh_peek_csize(c, &cm, &csz)) {
+        if (hdr_fault_out) *hdr_fault_out = -1;
+        xh_leave(h, taken);
+        return false;
+    }
+    if (!tt_poke(&c->size, cm)) {
+        if (hdr_fault_out) *hdr_fault_out = 1;
+        xh_leave(h, taken);
+        return false;
+    }
     xseg *seg = xh_find_seg(h, c);
     bool is_vblk = seg && xh_seg_is_vblk(seg, h);
     if (!is_vblk && need > XFIXED_MAX) { xh_leave(h, taken); return false; }
-    size_t csz = xh_csize(c);
-    if (commit && is_vblk && need > csz && xh_commit_more(h, seg, c, need)) csz = xh_csize(c);
+    if (commit && is_vblk && need > csz && xh_commit_more(h, seg, c, need) && !xh_peek_csize(c, &cm, &csz)) { xh_leave(h, taken); return false; }
     if (need > csz) {
-        xchunk *nx = xh_next(c);
+        xchunk *nx = (xchunk *)((uint8_t *)c + csz);
         if (!xh_span_writable(nx, sizeof(xchunk))) { xh_leave(h, taken); return false; }
-        if ((nx->size & XH_INUSE) && xh_csize(nx) && !xh_is_live(nx)) {   /* freed: in this thread's cache or a fast list */
-            size_t k = xh_csize(nx) >> XSHIFT;
-            if (xh_tcache *t = xtc_for(h); t && k < XTC_CLASSES)
-                for (xchunk **pp = &t->bin[k]; *pp; pp = &xh_fast_next(*pp))
-                    if (*pp == nx) { *pp = xh_fast_next(nx); t->n[k]--; t->total--; t->seq++; xh_clear_inuse_for_release(nx); xh_release(h, nx); break; }
-            if (xh_csize(nx) >= XTB_MIN) xtb_drain(h);
-            if (nx == xh_next(c) && (nx->size & XH_INUSE) && (h->fast_room != h->fast_max || __atomic_load_n(&h->given, __ATOMIC_RELAXED))) xh_consolidate(h);
-            nx = xh_next(c);
+        size_t nxm = 0, nxsz = 0;
+        bool nx_live = true;
+        if (xh_peek_csize(nx, &nxm, &nxsz) && (nxm & XH_INUSE) && nxsz && xh_peek_live(nx, &nx_live) && !nx_live) {   /* freed: in this thread's cache or a fast list */
+            size_t k = nxsz >> XSHIFT;
+            if (xh_tcache *t = xtc_for(h); t && k < XTC_CLASSES) {
+                for (xchunk **pp = &t->bin[k], *cur = *pp; cur; ) {
+                    xchunk *fn = NULL;
+                    if (!xh_peek_ptr(&xh_fast_next(cur), &fn)) break;
+                    if (cur == nx) {
+                        if (pp == &t->bin[k]) *pp = fn;
+                        else if (!tt_poke(pp, fn)) break;
+                        t->n[k]--; t->total--; t->seq++;
+                        if (xh_clear_inuse_for_release(nx)) xh_release(h, nx);
+                        break;
+                    }
+                    pp = &xh_fast_next(cur);
+                    cur = fn;
+                }
+            }
+            if (nxsz >= XTB_MIN) xtb_drain(h);
+            if (nx == (xchunk *)((uint8_t *)c + csz) && xh_peek_csize(nx, &nxm, &nxsz) && (nxm & XH_INUSE)
+                && (h->fast_room != h->fast_max || __atomic_load_n(&h->given, __ATOMIC_RELAXED))) xh_consolidate(h);
+            nx = (xchunk *)((uint8_t *)c + csz);
             if (!xh_span_writable(nx, sizeof(xchunk))) { xh_leave(h, taken); return false; }
         }
-        if ((nx->size & XH_INUSE) || csz + xh_csize(nx) < need || !xh_span_writable(nx, XMIN)) { xh_leave(h, taken); return false; }
-        size_t total = csz + xh_csize(nx);
+        if (!xh_peek_csize(nx, &nxm, &nxsz) || (nxm & XH_INUSE) || csz + nxsz < need || !xh_span_writable(nx, XMIN)) { xh_leave(h, taken); return false; }
+        size_t total = csz + nxsz;
         xchunk *end_c = (xchunk *)((uint8_t *)c + total);
         if (!xh_span_writable(end_c, sizeof(xchunk))) { xh_leave(h, taken); return false; }
         if (total - need >= XMIN) {
             if (!xh_span_writable((uint8_t *)c + need, XMIN) ||
                 !tt_touch_write_byte((uint8_t *)end_c - sizeof(size_t))) { xh_leave(h, taken); return false; }
-            if (!(end_c->size & XH_INUSE)) {
-                xchunk *nnx = xh_next(end_c);
+            size_t em = 0, esz = 0;
+            if (xh_peek_csize(end_c, &em, &esz) && !(em & XH_INUSE)) {
+                xchunk *nnx = (xchunk *)((uint8_t *)end_c + esz);
                 if (!xh_span_writable(end_c, XMIN) || !xh_span_writable(nnx, sizeof(xchunk)) ||
                     !tt_touch_write_byte((uint8_t *)nnx - sizeof(size_t))) { xh_leave(h, taken); return false; }
             }
         }
         if (!xh_unlink(h, nx)) { xh_leave(h, taken); return false; }
         csz = xh_split_raw(h, c, total, need);
-        xh_set_inuse(c, csz, n, h, false);
-        xh_or_size((xchunk *)((uint8_t *)c + csz), XH_PINUSE);
+        (void)xh_set_inuse_safe(c, csz, n, h, false);
+        (void)xh_try_or_size((xchunk *)((uint8_t *)c + csz), XH_PINUSE);
         xh_leave(h, taken);
         return true;
     }
     if (is_vblk) {
         size_t seg_hdr = xh_seg_hdr(seg, h);
         size_t new_commit = (seg_hdr + need + XFENCE + 0xFFFu) & ~(size_t)0xFFFu;
-        if (n < xh_user_size(p) && new_commit < seg->size) {   /* (bug: also when it grew: the next step had no room and copied it) */
+        size_t cur_usz = 0;
+        if (xh_peek_user_size(p, &cur_usz) && n < cur_usz && new_commit < seg->size) {   /* (bug: also when it grew: the next step had no room and copied it) */
             uint8_t *base = xh_seg_base(seg, h);
             if (!xh_span_writable(base + new_commit - XFENCE, sizeof(xchunk))) { xh_leave(h, taken); return false; }
             const size_t old_commit = seg->size, old_reserved = seg->reserved;
@@ -1499,11 +1917,11 @@ static bool xh_resize_in_place(void *p, size_t n, bool commit)
             if (const size_t units = (new_commit + 0xFFFF) & ~(size_t)0xFFFF; tt_vm_place_top() <= 0xFFFFFFFFu && units < old_reserved / 2) seg->reserved = units;
             const size_t reserved = seg->reserved;
             size_t new_csz = new_commit - seg_hdr - XFENCE;
-            xh_set_inuse(c, new_csz, n, h, true);
+            (void)xh_set_inuse_safe(c, new_csz, n, h, true);
             xh_set_fence(xh_fence(seg, h), XH_PINUSE);
             /* the pages go when the lock is free (bug: every large allocation of the process waited for them). Another thread that
              * wrongly frees or resizes the block meanwhile finds none here */
-            __atomic_store_n(&xh_vblk(c)->magic, (size_t)0, __ATOMIC_RELEASE);
+            (void)tt_poke<true>(&xh_vblk(c)->magic, (size_t)0);
             xh_leave(h, taken);
             if (__builtin_expect(xh_map_pause, 0)) usleep(xh_map_pause * 1000);
             if (reserved < old_reserved) tt_virtual_free(base + reserved, old_reserved - reserved, MEM_RELEASE);
@@ -1511,20 +1929,21 @@ static bool xh_resize_in_place(void *p, size_t n, bool commit)
             __atomic_store_n(&xh_vblk(c)->magic, xheap_magic(p), __ATOMIC_RELEASE);
             return true;
         }
-        xh_set_user_size(p, n);
+        (void)xh_set_user_size_safe(p, n);
     } else {
         if (csz - need >= XMIN) {
             xchunk *nx = (xchunk *)((uint8_t *)c + csz);
             if (!xh_span_writable((uint8_t *)c + need, XMIN) || !xh_span_writable(nx, sizeof(xchunk)) ||
                 !tt_touch_write_byte((uint8_t *)nx - sizeof(size_t))) { xh_leave(h, taken); return false; }
-            if (!(nx->size & XH_INUSE)) {
-                xchunk *nnx = xh_next(nx);
+            size_t nxm = 0, nxsz = 0;
+            if (xh_peek_csize(nx, &nxm, &nxsz) && !(nxm & XH_INUSE)) {
+                xchunk *nnx = (xchunk *)((uint8_t *)nx + nxsz);
                 if (!xh_span_writable(nx, XMIN) || !xh_span_writable(nnx, sizeof(xchunk)) ||
                     !tt_touch_write_byte((uint8_t *)nnx - sizeof(size_t))) { xh_leave(h, taken); return false; }
             }
         }
         size_t new_csz = xh_split_raw(h, c, csz, need);
-        xh_set_inuse(c, new_csz, n, h, false);
+        (void)xh_set_inuse_safe(c, new_csz, n, h, false);
     }
     xh_leave(h, taken);
     return true;
@@ -3068,23 +3487,39 @@ static bool xheap_destroy(HANDLE hh)
     if (xh_tcache *t = xtc_p; t && t->h == h) { memset(t->bin, 0, sizeof t->bin); memset(t->n, 0, sizeof t->n); t->total = 0; t->h = NULL; t->seq++; }
     return true;
 }
-/* the whole heap, chunk by chunk: sizes, boundary tags, fences, block magics (lock held) */
+/* the whole heap, chunk by chunk: sizes, boundary tags, fences, block magics (lock held; fault-safe) */
 static bool xh_check(xheap *h)
 {
     for (xseg *s = &h->seg0; s; s = s->next) {
         xchunk *c = xh_first(s, h), *end = xh_fence(s, h);
         bool prev_used = true;
         while (c != end) {
-            size_t sz = xh_csize(c);
+            size_t cm = 0, sz = 0;
+            if (!xh_peek_csize(c, &cm, &sz)) return false;
             if (sz < XMIN || (sz & (XALIGN - 1)) || (uint8_t *)c + sz > (uint8_t *)end) return false;
-            if (!(c->size & XH_PINUSE) != !prev_used) return false;
-            bool used = c->size & XH_INUSE;
-            if (used && (xh_chunk_heap_raw(c) != h || (!xh_is_live(c) && sz >= XALIGN * XTC_CLASSES && (sz < XTB_MIN || sz > XFIXED_MAX)))) return false;   /* (!live: cached or in a fast list) */
-            if (!used && (!prev_used || (xh_nextf(c) && ((uintptr_t)xh_nextf(c) & (XALIGN - 1)) != (XHDR & (XALIGN - 1))) || ((size_t *)((uint8_t *)c + sz))[-1] != sz)) return false;
+            if (prev_used && !(cm & XH_PINUSE)) return false;
+            bool used = cm & XH_INUSE;
+            if (used) {
+                xheap *ch = NULL;
+                bool live = false;
+                if (!xh_peek_chunk_heap_raw(c, &ch) || ch != h || !xh_peek_live(c, &live)
+                    || (!live && sz >= XALIGN * XTC_CLASSES && (sz < XTB_MIN || sz > XFIXED_MAX)))
+                    return false;   /* (!live: cached or in a fast list) */
+            } else {
+                xchunk *nf = NULL;
+                size_t ft = 0, nxm = 0;
+                xchunk *nx = (xchunk *)((uint8_t *)c + sz);
+                if ((!prev_used && !(cm & XH_PINUSE)) || !xh_peek_ptr(&xh_nextf(c), &nf)
+                    || (nf && ((uintptr_t)nf & (XALIGN - 1)) != (XHDR & (XALIGN - 1)))
+                    || !peek_inline(&nx->size, &nxm)
+                    || (!(nxm & XH_PINUSE) && (!peek_inline((const size_t *)nx - 1, &ft) || ft != sz)))
+                    return false;
+            }
             prev_used = used;
-            c = xh_next(c);
+            c = (xchunk *)((uint8_t *)c + sz);
         }
-        if (!(c->size & XH_INUSE) || xh_csize(c) || !(c->size & XH_PINUSE) != !prev_used) return false;
+        size_t em = 0, esz = 0;
+        if (!xh_peek_csize(c, &em, &esz) || !(em & XH_INUSE) || esz || (prev_used && !(em & XH_PINUSE))) return false;
     }
     return true;
 }
@@ -3405,7 +3840,13 @@ static void *heap_realloc_status(void *p, size_t n, bool zero_new, DWORD *err)
         if (!h) { *err = ERROR_INVALID_PARAMETER; return NULL; }
         size_t old = xh_user_size(p);
         heap_user_info_detach_inline(p);
-        if (xh_resize_in_place(p, n, true)) { if (z) heap_zero_grown(p, old, n); return p; }
+        int hdr_fault = 0;
+        for (;;) {
+            if (xh_resize_in_place(p, n, true, &hdr_fault)) { if (z) heap_zero_grown(p, old, n); return p; }
+            if (!hdr_fault) break;
+            tt_raise_guest_fault(hdr_fault > 0);
+            hdr_fault = 0;
+        }
         if (__atomic_load_n(&h->lfh, __ATOMIC_ACQUIRE) && n <= LFH_MAX_SIZE) {   /* large block shrinking into LFH */
             void *q = lfh_alloc_raw(h, n, false);
             if (q) {
@@ -3699,7 +4140,18 @@ static WINAPI __attribute__((noinline, cold)) void *ms_heap_realloc_slow(HANDLE 
         /* a big block ends with its last page, however much lies behind it. Windows has 60h bytes (x86: 20h) before the block */
         const size_t before = TT_64 ? 0x60 : 0x20;
         if (k == HEAP_PRIVATE && n > old && (xh_chunk(p)->size & XH_VBLK) && (n + before - 1) / 0x1000 != (old + before - 1) / 0x1000) { heap_no_memory(h, flags); return NULL; }
-        if (tt_heap_resize_in_place(p, n)) { if (zero) heap_zero_grown(p, old, n); return p; }
+        if (k == HEAP_PRIVATE) {
+            int hdr_fault = 0;
+            for (;;) {
+                if (xh_resize_in_place(p, n, false, &hdr_fault)) { if (zero) heap_zero_grown(p, old, n); return p; }
+                if (!hdr_fault) break;
+                tt_raise_guest_fault(hdr_fault > 0);
+                hdr_fault = 0;
+            }
+        } else if (tt_heap_resize_in_place(p, n)) {
+            if (zero) heap_zero_grown(p, old, n);
+            return p;
+        }
         heap_no_memory(h, flags); return NULL;
     }
     DWORD e;
@@ -3808,8 +4260,13 @@ static WINAPI SIZE_T tt_HeapCompact(HANDLE h, DWORD f)
     }
     xtb_drain(x);
     xh_consolidate(x);
-    for (int b = xh_next_bin(x, 0); b >= 0; b = xh_next_bin(x, (unsigned)b + 1))
-        for (xchunk *c = x->bins[b]; c; c = xh_nextf(c)) if (xh_csize(c) > best) best = xh_csize(c);
+    for (int b = xh_next_bin(x, 0); b >= 0; b = xh_next_bin(x, (unsigned)b + 1)) {
+        for (xchunk *c = x->bins[b], *next = NULL; c; c = next) {
+            size_t cm = 0, csz = 0;
+            if (!xh_peek_csize(c, &cm, &csz) || !xh_peek_ptr(&xh_nextf(c), &next)) break;
+            if (csz > best) best = csz;
+        }
+    }
     xh_leave(x, taken);
     lfh_reserve_drop(0);
     xh_kept_drop(0);
@@ -3866,13 +4323,14 @@ static void collect_one_heap_info(xheap *x, tt_heap_debug_info *out)
         for (xseg *s = &x->seg0; s; s = s->next) {
             committed += s->size;
             for (xchunk *c = xh_first(s, x), *end = xh_fence(s, x); c < end; ) {
-                size_t cs = xh_csize(c);
-                if (cs < XHDR) break;
-                if (xh_is_live(c)) {
+                size_t cm = 0, cs = 0;
+                bool live = false;
+                if (!xh_peek_csize(c, &cm, &cs) || cs < XHDR) break;
+                if (xh_peek_live(c, &live) && live) {
                     allocated += cs - XHDR;
                     entries++;
                 }
-                c = xh_next(c);
+                c = (xchunk *)((uint8_t *)c + cs);
             }
         }
         if (lfh_state *lfh = __atomic_load_n(&x->lfh, __ATOMIC_ACQUIRE)) {
@@ -3982,7 +4440,9 @@ static void xh_walk_vblk(xheap *h, xseg *s, PROCESS_HEAP_ENTRY_ *e)
 {
     xchunk *c = xh_first(s, h);
     uint8_t *p = (uint8_t *)c + XHDR;
-    e->lpData = p; e->cbData = (DWORD)xh_user_size(p); e->cbOverhead = 0; e->iRegionIndex = 64;
+    size_t n = 0;
+    if (!xh_peek_user_size(p, &n)) n = s->size > XVBLK_OFF + XHDR + XFENCE ? s->size - XVBLK_OFF - XHDR - XFENCE : 0;
+    e->lpData = p; e->cbData = (DWORD)n; e->cbOverhead = 0; e->iRegionIndex = 64;
     e->wFlags = PROCESS_HEAP_ENTRY_BUSY_;
     e->Block.hMem = NULL; e->Block.dwReserved[0] = e->Block.dwReserved[1] = e->Block.dwReserved[2] = 0;
 }
@@ -4015,13 +4475,18 @@ static void xh_walk_region(xheap *h, xseg *s, BYTE idx, PROCESS_HEAP_ENTRY_ *e)
 static void xh_walk_block(xheap *h, xseg *seg, xchunk *c, BYTE idx, PROCESS_HEAP_ENTRY_ *e)
 {
     uint8_t *p = (uint8_t *)c + XHDR;
-    size_t csz = xh_csize(c);
-    bool busy = xh_is_live(c);
+    size_t cm = 0, csz = 0;
+    bool busy = false;
+    if (!xh_peek_csize(c, &cm, &csz) || !xh_peek_live(c, &busy)) {
+        csz = (uintptr_t)xh_fence(seg, h) > (uintptr_t)c ? (uintptr_t)xh_fence(seg, h) - (uintptr_t)c : XHDR;
+        busy = true;
+    }
     if (busy) {
-        size_t n = xh_user_size(p);
+        size_t n = 0;
+        if (!xh_peek_user_size(p, &n)) n = csz > XHDR ? csz - XHDR : 0;
         e->lpData = p;
         e->cbData = (DWORD)n;
-        e->cbOverhead = (BYTE)(csz - n > 255 ? 255 : csz - n);
+        e->cbOverhead = (BYTE)(csz > n ? (csz - n > 255 ? 255 : csz - n) : 0);
         e->wFlags = PROCESS_HEAP_ENTRY_BUSY_;
     } else {
         const size_t free_ovh = 4 * sizeof(void *);
@@ -4108,10 +4573,9 @@ static BOOL heap_walk_impl(HANDLE heap, PROCESS_HEAP_ENTRY_ *e, bool *is_lfh_out
         /* Drain calling thread's xheap cache directly under h->lock so freshly freed blocks coalesce cleanly. */
         if (xh_tcache *t = xtc_for(h); t && t->total) {
             for (int i = 0; i < XTC_CLASSES; i++) {
-                for (xchunk *c = t->bin[i], *n; c; c = n) {
-                    n = xh_fast_next(c);
-                    xh_clear_inuse_for_release(c);
-                    xh_release(h, c);
+                for (xchunk *c = t->bin[i], *n = NULL; c; c = n) {
+                    if (!xh_peek_ptr(&xh_fast_next(c), &n)) break;
+                    if (xh_clear_inuse_for_release(c)) xh_release(h, c);
                 }
                 t->bin[i] = NULL; t->n[i] = 0;
             }
@@ -4212,10 +4676,11 @@ static BOOL heap_walk_impl(HANDLE heap, PROCESS_HEAP_ENTRY_ *e, bool *is_lfh_out
                         err = ERROR_INVALID_PARAMETER;
                     } else {
                         xchunk *cur = (xchunk *)((uint8_t *)local.lpData - hdr_off);
-                        if ((cur->size & (XH_INUSE | XH_VBLK)) == (XH_INUSE | XH_VBLK)) {
+                        size_t curm = 0, cursz = 0;
+                        if (!xh_peek_csize(cur, &curm, &cursz) || (curm & (XH_INUSE | XH_VBLK)) == (XH_INUSE | XH_VBLK)) {
                             err = ERROR_INVALID_PARAMETER;
                         } else {
-                            c = xh_next(cur);
+                            c = (xchunk *)((uint8_t *)cur + cursz);
                             if (c <= cur || c > xh_fence(seg, h)) err = ERROR_INVALID_PARAMETER;
                         }
                     }
