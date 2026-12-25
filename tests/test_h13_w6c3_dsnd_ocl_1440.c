@@ -179,9 +179,12 @@ static HRESULT WINAPI cdmo_set_out(IMediaObject *iface, DWORD i, const DMO_MEDIA
 }
 static HRESULT WINAPI cdmo_disc(IMediaObject *iface, DWORD i)
 {
-    (void)iface; (void)i;
+    CustomDmo *self = (CustomDmo *)iface;
+    (void)i;
     InterlockedIncrement(&g_dmo_disc_calls);
     (void)GetCurrentThreadId();
+    if (self->mode == 3)
+        RaiseException(0xE0130001u, 0, 0, NULL);
     return S_OK;
 }
 static HRESULT WINAPI cdmo_stub_hr(IMediaObject *iface) { (void)iface; return E_NOTIMPL; }
@@ -543,7 +546,23 @@ static void test_h13x9_h13x14_h13x24_dsound(void)
                 CHECK(!bfault && FAILED(bhr), "Bogus IP in app_dmo_create fault=%d hr=0x%lx", bfault, (unsigned long)bhr);
                 CHECK(g_dmo_alive == 0, "custom DMO leaked on bogus IP! alive=%ld", (long)g_dmo_alive);
 
+                /* Case 4: SEH in Discontinuity() on Play must NOT leak FxBox pins (review F3b) */
+                g_dmo_mode = 3;
+                g_dmo_alive = 0;
+                CHECK(IDirectSoundBuffer8_SetFX(sb8, 1, &ed, &res) == DS_OK && g_dmo_alive == 1, "SetFX mode=3");
+                int disc_caught = CATCH_EXC(IDirectSoundBuffer8_Play(sb8, 0, 0, 0));
+                CHECK(disc_caught == 1, "SEH in Discontinuity not propagated (caught=%d)", disc_caught);
+                IDirectSoundBuffer8_Stop(sb8);
+                CHECK(IDirectSoundBuffer8_SetFX(sb8, 0, NULL, NULL) == DS_OK, "SetFX(0) after Discontinuity SEH");
+                CHECK(g_dmo_alive == 0, "custom DMO leaked after SEH in Discontinuity! alive=%ld", (long)g_dmo_alive);
+
+                /* Case 5: Direct Buffer::Release without SetFX(0) releases guest DMO cleanly under AppCall (review F3a) */
+                g_dmo_mode = 0;
+                g_dmo_alive = 0;
+                CHECK(IDirectSoundBuffer8_SetFX(sb8, 1, &ed, &res) == DS_OK && g_dmo_alive == 1, "SetFX for direct Release");
                 IDirectSoundBuffer8_Release(sb8);
+                sb8 = NULL;
+                CHECK(g_dmo_alive == 0, "custom DMO not released on direct Buffer::Release! alive=%ld", (long)g_dmo_alive);
             }
             pCoRevokeClassObject(cookie);
         }
@@ -701,6 +720,26 @@ static void test_h13x18_nvcuda(void)
     /* Excessive numOptions (>1024) -> CUDA_ERROR_INVALID_VALUE (1) */
     r = pLoadEx(&mod, img, 2000, opts1, vals1);
     CHECK(r == 1, "cuModuleLoadDataEx(numOptions=2000) got %d expected 1", r);
+
+    /* Review F4a: CU_JIT_GLOBAL_SYMBOL_NAMES[0] = unmapped 0x1000 -> CUDA_ERROR_INVALID_VALUE (1) */
+    {
+        const char *bad_names[1] = { (const char *)(uintptr_t)0x1000 };
+        int sopts[2] = { 17, 19 };
+        void *svals[2] = { (void *)bad_names, (void *)(uintptr_t)1 };
+        r = pLoadEx(&mod, img, 2, sopts, svals);
+        CHECK(r == 1, "cuModuleLoadDataEx(GLOBAL_SYMBOL_NAMES[0]=0x1000) got %d expected 1", r);
+    }
+
+#ifdef _WIN64
+    /* Review F4b: 32-bit unsigned int size packed into 64-bit optionValues with dirty upper 32 bits must pass probe */
+    {
+        char logbuf[256] = { 0 };
+        int uopts[2] = { 3, 4 };
+        void *uvals[2] = { logbuf, (void *)((uintptr_t)0xdeadbeef00000000ULL | 256u) };
+        r = pLoadEx(&mod, img, 2, uopts, uvals);
+        CHECK(r != 1, "cuModuleLoadDataEx(dirty upper32 size) falsely returned CUDA_ERROR_INVALID_VALUE (1)");
+    }
+#endif
 
     /* cuModuleGetGlobal invalid out pointer -> CUDA_ERROR_INVALID_VALUE (1) */
     r = pGetGlob((uint32_t *)(uintptr_t)0x1000, NULL, (void *)(uintptr_t)0x1, "sym");

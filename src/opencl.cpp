@@ -2415,6 +2415,8 @@ static bool probe_rect_host_ptr(const void *ptr, const size_t host_offset[3], co
 static bool probe_image_host_ptr(cl_mem image, const void *ptr, const size_t region[3],
                                  size_t row_pitch, size_t slice_pitch, bool for_write)
 {
+    constexpr cl_uint CL_MEM_TYPE_ = 0x1100;
+    constexpr cl_uint CL_MEM_OBJECT_IMAGE1D_ARRAY_ = 0x10F5;
     constexpr cl_uint CL_IMAGE_ELEMENT_SIZE_ = 0x1111;
     size_t elem_sz = 0;
     if (!host_clGetImageInfo ||
@@ -2425,16 +2427,32 @@ static bool probe_image_host_ptr(cl_mem image, const void *ptr, const size_t reg
     if (__builtin_mul_overflow(region[0], elem_sz, &row_bytes)) return false;
     size_t rp = row_pitch ? row_pitch : row_bytes;
     if (rp < row_bytes) return false;
-    size_t min_slice = 0;
-    if (__builtin_mul_overflow(region[1], rp, &min_slice)) return false;
-    size_t sp = slice_pitch ? slice_pitch : min_slice;
-    if (sp < min_slice) return false;
-    size_t span_z = 0, span_y = 0, span_zy = 0, span = 0;
-    if (__builtin_mul_overflow(region[2] - 1, sp, &span_z) ||
-        __builtin_mul_overflow(region[1] - 1, rp, &span_y) ||
-        __builtin_add_overflow(span_z, span_y, &span_zy) ||
-        __builtin_add_overflow(span_zy, row_bytes, &span))
-        return false;
+
+    cl_uint mem_type = 0;
+    bool is_1d_array = host_clGetMemObjectInfo &&
+        host_clGetMemObjectInfo(image, CL_MEM_TYPE_, sizeof(mem_type), &mem_type, nullptr) == CL_SUCCESS &&
+        mem_type == CL_MEM_OBJECT_IMAGE1D_ARRAY_;
+
+    size_t span = 0;
+    if (is_1d_array) {
+        size_t sp = slice_pitch ? slice_pitch : rp;
+        if (sp < rp) return false;
+        size_t span_s = 0;
+        if (__builtin_mul_overflow(region[1] - 1, sp, &span_s) ||
+            __builtin_add_overflow(span_s, row_bytes, &span))
+            return false;
+    } else {
+        size_t min_slice = 0;
+        if (__builtin_mul_overflow(region[1], rp, &min_slice)) return false;
+        size_t sp = slice_pitch ? slice_pitch : min_slice;
+        if (sp < min_slice) return false;
+        size_t span_z = 0, span_y = 0, span_zy = 0;
+        if (__builtin_mul_overflow(region[2] - 1, sp, &span_z) ||
+            __builtin_mul_overflow(region[1] - 1, rp, &span_y) ||
+            __builtin_add_overflow(span_z, span_y, &span_zy) ||
+            __builtin_add_overflow(span_zy, row_bytes, &span))
+            return false;
+    }
     return for_write ? tt_mem_writable(const_cast<void *>(ptr), span) : tt_mem_readable(ptr, span);
 }
 
@@ -3295,8 +3313,8 @@ static WINAPI cl_int tt_ext_clCreateSubDevicesEXT(cl_device_id in_device, const 
     if (!props || !probe_partition_props_ext(props)) return CL_INVALID_VALUE;
     cl_ensure_host();
     if (!valid_cl_obj(in_device)) return CL_INVALID_DEVICE;
-    auto fn = host_clCreateSubDevicesEXT.load();
-    if (!fn) fn = (pfn_clCreateSubDevicesEXT)lookup_plat_ext(platform_of_device(in_device), EXT_CREATE_SUB_DEVICES);
+    auto fn = (pfn_clCreateSubDevicesEXT)lookup_plat_ext(platform_of_device(in_device), EXT_CREATE_SUB_DEVICES);
+    if (!fn) fn = host_clCreateSubDevicesEXT.load();
     if (!fn) return CL_INVALID_OPERATION;
     cl_uint n = 0;
     cl_int r = fn(in_device, props, num_entries, out_devices, num_devices ? &n : nullptr);
@@ -3308,8 +3326,8 @@ static WINAPI cl_int tt_ext_clRetainDeviceEXT(cl_device_id device)
 {
     cl_ensure_host();
     if (!valid_cl_obj(device)) return CL_INVALID_DEVICE;
-    auto fn = host_clRetainDeviceEXT.load();
-    if (!fn) fn = (pfn_clRetainDeviceEXT)lookup_plat_ext(platform_of_device(device), EXT_RETAIN_DEVICE);
+    auto fn = (pfn_clRetainDeviceEXT)lookup_plat_ext(platform_of_device(device), EXT_RETAIN_DEVICE);
+    if (!fn) fn = host_clRetainDeviceEXT.load();
     if (!fn) return CL_INVALID_OPERATION;
     return fn(device);
 }
@@ -3318,8 +3336,8 @@ static WINAPI cl_int tt_ext_clReleaseDeviceEXT(cl_device_id device)
 {
     cl_ensure_host();
     if (!valid_cl_obj(device)) return CL_INVALID_DEVICE;
-    auto fn = host_clReleaseDeviceEXT.load();
-    if (!fn) fn = (pfn_clReleaseDeviceEXT)lookup_plat_ext(platform_of_device(device), EXT_RELEASE_DEVICE);
+    auto fn = (pfn_clReleaseDeviceEXT)lookup_plat_ext(platform_of_device(device), EXT_RELEASE_DEVICE);
+    if (!fn) fn = host_clReleaseDeviceEXT.load();
     if (!fn) return CL_INVALID_OPERATION;
     return fn(device);
 }
@@ -3339,8 +3357,8 @@ static WINAPI cl_event tt_ext_clCreateEventFromGLsyncKHR(cl_context context, cl_
     if (!probe_out_err(errcode_ret)) return nullptr;
     cl_ensure_host();
     if (!valid_cl_obj(context)) { set_err_safe(errcode_ret, CL_INVALID_CONTEXT); return nullptr; }
-    auto fn = host_clCreateEventFromGLsyncKHR.load();
-    if (!fn) fn = (pfn_clCreateEventFromGLsyncKHR)lookup_plat_ext(platform_of_context(context), EXT_CREATE_EVENT_GLSYNC);
+    auto fn = (pfn_clCreateEventFromGLsyncKHR)lookup_plat_ext(platform_of_context(context), EXT_CREATE_EVENT_GLSYNC);
+    if (!fn) fn = host_clCreateEventFromGLsyncKHR.load();
     if (!fn) { set_err_safe(errcode_ret, CL_INVALID_OPERATION); return nullptr; }
     cl_int err = CL_SUCCESS;
     cl_event ev = fn(context, sync, &err);
@@ -3358,8 +3376,8 @@ static WINAPI cl_int tt_ext_clGetKernelSubGroupInfoKHR(cl_kernel kernel, cl_devi
     cl_ensure_host();
     if (!valid_cl_obj(kernel)) return CL_INVALID_KERNEL;
     if (device && !valid_cl_obj(device)) return CL_INVALID_DEVICE;
-    auto fn = host_clGetKernelSubGroupInfoKHR.load();
-    if (!fn) fn = (pfn_clGetKernelSubGroupInfoKHR)lookup_plat_ext(platform_of_kernel(kernel, device), EXT_GET_KERNEL_SUBGROUP);
+    auto fn = (pfn_clGetKernelSubGroupInfoKHR)lookup_plat_ext(platform_of_kernel(kernel, device), EXT_GET_KERNEL_SUBGROUP);
+    if (!fn) fn = host_clGetKernelSubGroupInfoKHR.load();
     if (!fn) return CL_INVALID_OPERATION;
     size_t sz_ret = 0;
     cl_int r = fn(kernel, device, param_name, input_value_size, input_value,
@@ -3501,18 +3519,19 @@ static WINAPI void *tt_clGetExtensionFunctionAddressForPlatform(cl_platform_id p
     void *plat_fn = host_clGetExtensionFunctionAddressForPlatform(platform, name.c_str());
     if (!plat_fn) return nullptr;
 
-    /* Never overwrite the shared ICD-dispatched host slot with a vendor-private pointer. */
+    /* Per-platform EXT/KHR thunks dispatch via per-platform table so multi-ICD loaders
+     * never misdispatch Platform B into Platform A's vendor-private pointer. */
+    if (entry->plat_ext_id != EXT_NONE) {
+        record_plat_ext(platform, entry->plat_ext_id, plat_fn);
+        return entry->win_fn;
+    }
+
+    /* Core/GL slots must hold only an ICD-loader-dispatched symbol from libOpenCL.so.1. */
     if (entry->load_fn(entry->host_slot))
         return entry->win_fn;
     void *icd_fn = cl_lib ? dlsym(cl_lib, name.c_str()) : nullptr;
-    if (!icd_fn && host_clGetExtensionFunctionAddress)
-        icd_fn = host_clGetExtensionFunctionAddress(name.c_str());
     if (icd_fn) {
         entry->bind_fn(entry->host_slot, icd_fn);
-        return entry->win_fn;
-    }
-    if (entry->plat_ext_id != EXT_NONE) {
-        record_plat_ext(platform, entry->plat_ext_id, plat_fn);
         return entry->win_fn;
     }
     return nullptr;

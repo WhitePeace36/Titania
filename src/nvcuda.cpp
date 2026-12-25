@@ -944,6 +944,11 @@ static WINAPI CUresult tt_cuModuleLoadDataEx(CUmodule *module, const void *image
         void **sym_addrs = nullptr;
         size_t sym_cnt = 0;
 
+        auto jit_u32 = [](void *v) -> size_t {
+            uint32_t u = 0;
+            memcpy(&u, &v, sizeof(u));
+            return (size_t)u;
+        };
         for (unsigned int i = 0; i < numOptions; i++) {
             int o = opts[i];
             if (o == CU_JIT_THREADS_PER_BLOCK || o == CU_JIT_WALL_TIME ||
@@ -952,12 +957,12 @@ static WINAPI CUresult tt_cuModuleLoadDataEx(CUmodule *module, const void *image
                     return CUDA_ERROR_INVALID_VALUE;
             }
             if (o == CU_JIT_INFO_LOG_BUFFER) { has_info_buf = true; info_buf = vals[i]; }
-            else if (o == CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES) info_sz = (size_t)(uintptr_t)vals[i];
+            else if (o == CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES) info_sz = jit_u32(vals[i]);
             else if (o == CU_JIT_ERROR_LOG_BUFFER) { has_err_buf = true; err_buf = vals[i]; }
-            else if (o == CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES) err_sz = (size_t)(uintptr_t)vals[i];
+            else if (o == CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES) err_sz = jit_u32(vals[i]);
             else if (o == CU_JIT_GLOBAL_SYMBOL_NAMES) sym_names = (const char **)vals[i];
             else if (o == CU_JIT_GLOBAL_SYMBOL_ADDRESSES) sym_addrs = (void **)vals[i];
-            else if (o == CU_JIT_GLOBAL_SYMBOL_COUNT) sym_cnt = (size_t)(uintptr_t)vals[i];
+            else if (o == CU_JIT_GLOBAL_SYMBOL_COUNT) sym_cnt = jit_u32(vals[i]);
         }
         if (has_info_buf) {
             if (!info_buf && info_sz > 0) return CUDA_ERROR_INVALID_VALUE;
@@ -971,8 +976,17 @@ static WINAPI CUresult tt_cuModuleLoadDataEx(CUmodule *module, const void *image
         }
         if (sym_cnt > 0) {
             if (sym_cnt > 65536u) return CUDA_ERROR_INVALID_VALUE;
-            if (sym_names && !tt_probe_read_array(sym_names, sym_cnt, sizeof(const char *)))
-                return CUDA_ERROR_INVALID_VALUE;
+            if (sym_names) {
+                if (!tt_probe_read_array(sym_names, sym_cnt, sizeof(const char *)))
+                    return CUDA_ERROR_INVALID_VALUE;
+                for (size_t j = 0; j < sym_cnt; j++) {
+                    const char *s = nullptr;
+                    memcpy(&s, sym_names + j, sizeof(s));
+                    size_t slen = 0;
+                    if (!s || !tt_safe_strnlen(s, 1, 4096, &slen) || slen == 0 || slen >= 4096)
+                        return CUDA_ERROR_INVALID_VALUE;
+                }
+            }
             if (sym_addrs && !tt_probe_read_array(sym_addrs, sym_cnt, sizeof(void *)))
                 return CUDA_ERROR_INVALID_VALUE;
         }

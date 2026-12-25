@@ -539,6 +539,13 @@ void Buffer::iface_down()
         for (size_t i = 0; i < d->buffers.size(); i++) if (d->buffers[i] == this) { d->buffers.erase(d->buffers.begin() + i); break; }
         d->lock.unlock();
     }
+    if (!fx.empty()) {
+        {
+            tt::ScopedLock l(dev->dsp_lock);
+            for (FxSlot &s : fx) if (s.core()) s.core()->set_lock(nullptr);
+        }
+        release_fx_slots(fx);
+    }
     delete this;
 }
 
@@ -1008,12 +1015,19 @@ static WINAPI __attribute__((noinline, cold)) bool region_unlock_extra_ms(Shared
 }
 static WINAPI __attribute__((noinline, cold)) void play_dmos_and_unlock_ms(Buffer *b)
 {
-    std::vector<FxRef> dmos;
-    for (FxSlot &s : b->fx)
-        if (s.inplace() && s.obj()) dmos.push_back(s.box);
+    std::vector<FxBox *> dmos;
+    tt::CallRefs refs;
+    for (FxSlot &s : b->fx) {
+        if (s.inplace() && s.obj() && s.box) {
+            s.box->pin();
+            FxBox *raw = s.box.b;
+            refs.hold(raw, [](void *p) { auto *x = (FxBox *)p; if (!x->core) { tt::AppCall a; x->unpin(); } else x->unpin(); });
+            dmos.push_back(raw);
+        }
+    }
     b->fx_lock.unlock();
     /* application effects: a new Play is a discontinuity; their code runs outside the buffer and device locks */
-    for (FxRef &r : dmos) { app_dmo_discontinuity(r->obj); release_fx_ref(r); }
+    for (FxBox *raw : dmos) app_dmo_discontinuity(raw->obj);
 }
 
 HRESULT WINAPI TT_NOSP Buffer::GetCaps(DSBCAPS *caps)
