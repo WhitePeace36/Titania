@@ -873,7 +873,7 @@ static HRESULT open_xps_job_state(const WCHAR *printerName, const WCHAR *jobName
     if (jobName && !tt_safe_wcsnlen(jobName, 1024, &jname_len)) return E_INVALIDARG;
 
     size_t out_len = 0;
-    if (outputFileName && !tt_safe_wcsnlen(outputFileName, 2048, &out_len)) return E_INVALIDARG;
+    if (outputFileName && !tt_safe_cwcsnlen(outputFileName, 2048, &out_len)) return E_INVALIDARG;
 
     HANDLE h_file = nullptr;
     HANDLE h_printer = nullptr;
@@ -883,7 +883,8 @@ static HRESULT open_xps_job_state(const WCHAR *printerName, const WCHAR *jobName
     if (outputFileName && out_len > 0) {
         auto cfw = XPS_API("kernel32", CreateFileW, HANDLE, const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
         if (!cfw) return E_FAIL;
-        HANDLE hf = cfw(outputFileName, 0x40000000u /* GENERIC_WRITE */, 1u /* FILE_SHARE_READ */,
+        std::basic_string<WCHAR> out_copy(outputFileName, out_len);
+        HANDLE hf = cfw(out_copy.c_str(), 0x40000000u /* GENERIC_WRITE */, 1u /* FILE_SHARE_READ */,
                         nullptr, 2u /* CREATE_ALWAYS */, 0x80u /* FILE_ATTRIBUTE_NORMAL */, nullptr);
         if (!hf || hf == (HANDLE)(intptr_t)-1) return hr_from_win32(tt_get_last_error());
         h_file = hf;

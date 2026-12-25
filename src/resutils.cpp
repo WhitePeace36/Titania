@@ -3,6 +3,8 @@
  */
 #include "titania.h"
 #include "util/ascii.h"
+#include "util/code_ptr.h"
+#include "util/guest_array.h"
 #include "util/k32_alloc.h"
 #include "util/sized_read.h"
 #include <atomic>
@@ -131,15 +133,20 @@ static WCHAR *resutil_dup_wstr(const WCHAR *s, size_t len)
 static WCHAR *resutil_expand_env(const WCHAR *src)
 {
     size_t slen = 0;
-    if (!src || !tt_safe_wcsnlen(src, 65536, &slen)) {
+    if (!src || !tt_safe_cwcsnlen(src, 65536, &slen)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
+    tt::guest_array<WCHAR> snap(slen + 1);
+    if (!snap.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    if (slen && !snap.read(src, slen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    snap.p[slen] = 0;
+    const WCHAR *sp = snap.p;
     typedef DWORD (WINAPI *exp_t)(const WCHAR *, WCHAR *, DWORD);
     static void *s_;
     auto fn = (exp_t)tt_cached_builtin(&s_, "kernel32", "ExpandEnvironmentStringsW");
-    if (!fn) return resutil_dup_wstr(src, slen);
-    DWORD need = fn(src, nullptr, 0);
+    if (!fn) return resutil_dup_wstr(sp, slen);
+    DWORD need = fn(sp, nullptr, 0);
     if (need == 0) return nullptr;
     size_t bytes = 0;
     if (__builtin_mul_overflow((size_t)need, sizeof(WCHAR), &bytes)) {
@@ -148,7 +155,7 @@ static WCHAR *resutil_expand_env(const WCHAR *src)
     }
     auto *out = (WCHAR *)tt_local_alloc(bytes, true);
     if (!out) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-    DWORD got = fn(src, out, need);
+    DWORD got = fn(sp, out, need);
     if (got == 0 || got > need) {
         resutil_local_free(out);
         return nullptr;
@@ -383,7 +390,7 @@ static WINAPI DWORD clus_worker_trampoline(void *arg)
     PWORKER_START_ROUTINE_ fn = ctx->fn;
     void *param = ctx->param;
     free(ctx);
-    if (!fn || !tt_mem_readable((const void *)fn, 1)) return ERROR_INVALID_PARAMETER;
+    if (!tt_code_callable((const void *)fn)) return ERROR_INVALID_PARAMETER;
     tt::AppCall app;
     return fn(w, param);
 }
@@ -399,9 +406,8 @@ static WINAPI DWORD tt_ClusWorkerStart(void *lpParameter)
 
 static WINAPI DWORD tt_ClusWorkerCreate(CLUS_WORKER_ *lpWorker, PWORKER_START_ROUTINE_ lpStartAddress, void *lpParameter)
 {
-    if (!lpWorker || !lpStartAddress ||
-        !tt_mem_writable(lpWorker, sizeof(CLUS_WORKER_)) ||
-        !tt_mem_readable((const void *)lpStartAddress, 1))
+    if (!lpWorker || !tt_mem_writable(lpWorker, sizeof(CLUS_WORKER_)) ||
+        !tt_code_callable((const void *)lpStartAddress))
         return ERROR_INVALID_PARAMETER;
     lpWorker->hThread = nullptr;
     __atomic_store_n(&lpWorker->Terminate, FALSE, __ATOMIC_RELEASE);
@@ -1752,7 +1758,7 @@ static WINAPI BOOL tt_ResUtilIsResourceClassEqual(const void *prci, HANDLE hReso
 static WINAPI DWORD tt_ResUtilEnumResources(HANDLE hSelf, const WCHAR *lpszResTypeName, void *pResCallBack, void *pParameter)
 {
     (void)pParameter;
-    if (!pResCallBack || !tt_mem_readable(pResCallBack, 1)) return ERROR_INVALID_PARAMETER;
+    if (!tt_code_callable(pResCallBack)) return ERROR_INVALID_PARAMETER;
     if (lpszResTypeName) {
         size_t len = 0;
         if (!tt_safe_wcsnlen(lpszResTypeName, 256, &len)) return ERROR_INVALID_PARAMETER;
@@ -1765,7 +1771,7 @@ static WINAPI DWORD tt_ResUtilEnumResourcesEx(HANDLE hCluster, HANDLE hSelf, con
                                               void *pResCallBack, void *pParameter)
 {
     (void)hSelf; (void)pParameter;
-    if (!hCluster || !pResCallBack || !tt_mem_readable(pResCallBack, 1)) return ERROR_INVALID_PARAMETER;
+    if (!hCluster || !tt_code_callable(pResCallBack)) return ERROR_INVALID_PARAMETER;
     if (lpszResTypeName) {
         size_t len = 0;
         if (!tt_safe_wcsnlen(lpszResTypeName, 256, &len)) return ERROR_INVALID_PARAMETER;

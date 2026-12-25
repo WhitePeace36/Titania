@@ -25,6 +25,7 @@
 #include "com_server.h"
 #include "oleauto.h"
 #include "user.h"
+#include "util/code_ptr.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
@@ -1960,8 +1961,8 @@ HRESULT WINAPI LegacyAccTearOff::SetValue(const WCHAR *szValue)
     BSTR b = nullptr;
     if (szValue) {
         size_t len = 0;
-        if (!tt_safe_wcsnlen(szValue, 1u << 20, &len)) return E_INVALIDARG;
-        b = tt_SysAllocString(szValue);
+        if (!tt_safe_cwcsnlen(szValue, 1u << 20, &len)) return E_INVALIDARG;
+        b = tt_SysAllocStringLen(szValue, (UINT)len);
         if (!b) return E_OUTOFMEMORY;
     }
     VARIANT cid = {}; cid.vt = VT_I4; cid.lVal = owner_->child_id_;
@@ -7509,7 +7510,7 @@ static WINAPI BOOL tt_PostTestCheckForLeaks(void)
 
 static WINAPI HRESULT tt_UpdateErrorLoggingCallback(void *pfnCallback)
 {
-    if (pfnCallback && !tt_mem_readable(pfnCallback, 1)) return E_INVALIDARG;
+    if (pfnCallback && !tt_code_callable(pfnCallback)) return E_INVALIDARG;
     pthread_mutex_lock(&g_uia_lock);
     g_uia_error_log_callback = pfnCallback;
     pthread_mutex_unlock(&g_uia_lock);

@@ -4596,9 +4596,10 @@ static int remove_resource(uintptr_t resource)
     return n;
 }
 /* a font file name: Win11 bare filename order is Fonts -> cwd -> system32 */
-static char *font_unix_path(LPCWSTR name)
+static char *font_unix_path(LPCWSTR name, size_t len)
 {
-    tt::U8 n(name);
+    tt::U8 n(name, (int)len);
+    if (!n.c_str()) return nullptr;
     struct stat st;
     if (!strchr(n.c_str(), '\\') && !strchr(n.c_str(), '/') && !strchr(n.c_str(), ':')) {
         std::string in_fonts = std::string("C:\\windows\\Fonts\\") + n.c_str();
@@ -4630,12 +4631,12 @@ static WINAPI int tt_AddFontResourceExW(LPCWSTR name, DWORD flags, void *res)
 {
     if (!name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     size_t len = 0;
-    if (!tt_safe_wcsnlen(name, 4096, &len)) return 0;
+    if (!tt_safe_cwcsnlen(name, 4096, &len)) return 0;
     if (len == 0 || (flags & ~(FR_PRIVATE_ | FR_NOT_ENUM_)) || res != nullptr) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    char *u = font_unix_path(name);
+    char *u = font_unix_path(name, len);
     if (!u) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return 0; }
     uintptr_t id;
     int r = add_faces(u, nullptr, !(flags & FR_NOT_ENUM_), flags & FR_PRIVATE_, &id);
@@ -4647,27 +4648,29 @@ static WINAPI int tt_AddFontResourceW(LPCWSTR name) { return tt_AddFontResourceE
 static WINAPI int tt_AddFontResourceA(LPCSTR name)
 {
     size_t len = 0;
-    if (!name || !tt_safe_strnlen(name, 1, 4096, &len)) return 0;
-    tt::A16 w(name);
+    if (!name || !tt_safe_cstrnlen(name, 4096, &len)) return 0;
+    tt::A16 w(name, (int)len);
+    if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     return tt_AddFontResourceExW(w.c_str(), 0, nullptr);
 }
 static WINAPI int tt_AddFontResourceExA(LPCSTR name, DWORD flags, void *res)
 {
     size_t len = 0;
-    if (!name || !tt_safe_strnlen(name, 1, 4096, &len)) return 0;
-    tt::A16 w(name);
+    if (!name || !tt_safe_cstrnlen(name, 4096, &len)) return 0;
+    tt::A16 w(name, (int)len);
+    if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     return tt_AddFontResourceExW(w.c_str(), flags, res);
 }
 /* the latest add of that file with the same FR_PRIVATE flag */
 static WINAPI BOOL tt_RemoveFontResourceExW(LPCWSTR name, DWORD flags, void *res)
 {
     size_t len = 0;
-    if (!name || !tt_safe_wcsnlen(name, 4096, &len)) return FALSE;
+    if (!name || !tt_safe_cwcsnlen(name, 4096, &len)) return FALSE;
     if (len == 0 || (flags & ~(FR_PRIVATE_ | FR_NOT_ENUM_)) || res != nullptr) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    char *u = font_unix_path(name);
+    char *u = font_unix_path(name, len);
     if (!u) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
     gdi_guard g;
     uintptr_t found = 0;
@@ -4681,15 +4684,17 @@ static WINAPI BOOL tt_RemoveFontResourceW(LPCWSTR name) { return tt_RemoveFontRe
 static WINAPI BOOL tt_RemoveFontResourceA(LPCSTR name)
 {
     size_t len = 0;
-    if (!name || !tt_safe_strnlen(name, 1, 4096, &len)) return FALSE;
-    tt::A16 w(name);
+    if (!name || !tt_safe_cstrnlen(name, 4096, &len)) return FALSE;
+    tt::A16 w(name, (int)len);
+    if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     return tt_RemoveFontResourceExW(w.c_str(), 0, nullptr);
 }
 static WINAPI BOOL tt_RemoveFontResourceExA(LPCSTR name, DWORD flags, void *res)
 {
     size_t len = 0;
-    if (!name || !tt_safe_strnlen(name, 1, 4096, &len)) return FALSE;
-    tt::A16 w(name);
+    if (!name || !tt_safe_cstrnlen(name, 4096, &len)) return FALSE;
+    tt::A16 w(name, (int)len);
+    if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     return tt_RemoveFontResourceExW(w.c_str(), flags, res);
 }
 /* private to the process and never enumerated */
@@ -5002,12 +5007,18 @@ static int draw_text_ex_a(HDC h, LPSTR s, int n, RECT *rc, UINT fmt, DRAWTEXTPAR
         tt_raise_av(false, s);
         return 0;
     }
-    int wn = n ? tt_acp_to_utf16(s, n, nullptr, 0) : 0;
+    tt::guest_array<char> a((size_t)n);
+    if (!a.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    if (n && !a.read(s, (size_t)n)) { tt_raise_av(false, s); return 0; }
+    int wn = n ? tt_acp_to_utf16(a.p, n, nullptr, 0) : 0;
     if (wn < 0) wn = 0;
     tt::guest_array<WCHAR> w((size_t)wn + 5);   /* DT_MODIFYSTRING adds up to four characters */
     if (!w.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
-    memset(w.p + wn, 0, 5 * sizeof(WCHAR));
-    if (wn) tt_acp_to_utf16(s, n, w.p, wn);
+    int got = wn ? tt_acp_to_utf16(a.p, n, w.p, wn) : 0;
+    if (got < 0) got = 0;
+    if (got > wn) got = wn;
+    memset(w.p + got, 0, ((size_t)(wn - got) + 5) * sizeof(WCHAR));
+    wn = got;
     bool modify = wn && fmt & DT_MODIFYSTRING;
     int r = draw_text_ex_w(h, w.p, modify || !wn ? -1 : wn, rc, fmt, params);
     if (modify && r) tt_utf16_to_acp(w.p, -1, s, n + 4);

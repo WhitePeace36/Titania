@@ -21,6 +21,7 @@
  *    thread's hidden "IME" window.
  */
 #include "user.h"
+#include "util/code_ptr.h"
 #include "util/k32_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/win_id.h"
@@ -2248,21 +2249,12 @@ static WINAPI BOOL tt_ImmDisableLegacyIME(void)
 }
 
 typedef BOOL (WINAPI *IMCENUMPROC_)(void *, LPARAM);
-static bool imm_code_ptr_ok(const void *fn)
-{
-    if (!fn || !tt_mem_readable(fn, 1)) return false;
-    struct MBI_ { void *Base, *AllocBase; DWORD AllocProt; SIZE_T Size; DWORD State, Protect, Type; };
-    MBI_ mbi = {};
-    DWORD err = 0;
-    if (tt_virtual_query(fn, &mbi, sizeof mbi, &err) && mbi.State == 0x1000u && (mbi.Protect & 0xF0u) == 0) return false;
-    return true;
-}
 static WINAPI BOOL tt_ImmEnumInputContext(DWORD idThread, IMCENUMPROC_ lpfn, LPARAM lParam)
 {
     drain_deferred_imm();
     if (!lpfn) return FALSE;
     if (!valid_own_tid(idThread)) return FALSE;
-    if (!imm_code_ptr_ok((const void *)lpfn)) return FALSE;
+    if (!tt_code_callable((const void *)lpfn)) return FALSE;
     DWORD target_tid = (idThread == 0) ? current_tid() : idThread;
     auto *snap = new (std::nothrow) std::vector<imc *>();
     if (!snap) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
@@ -2452,7 +2444,7 @@ static UINT call_ime_enum_reg_word(void *hkl, void *proc, const void *reading, D
 
 static WINAPI UINT tt_ImmEnumRegisterWordW(void *hkl, REGWORDENUMW_ lpfnEnumProc, LPCWSTR lpszReading, DWORD dwStyle, LPCWSTR lpszRegister, void *lpData)
 {
-    if (!imm_code_ptr_ok((const void *)lpfnEnumProc)) return 0;
+    if (!tt_code_callable((const void *)lpfnEnumProc)) return 0;
     bool handled = false;
     UINT dr = call_ime_enum_reg_word(hkl, (void *)lpfnEnumProc, lpszReading, dwStyle, lpszRegister, lpData, true, &handled);
     if (handled) return dr;
@@ -2484,7 +2476,7 @@ static WINAPI UINT tt_ImmEnumRegisterWordW(void *hkl, REGWORDENUMW_ lpfnEnumProc
 
 static WINAPI UINT tt_ImmEnumRegisterWordA(void *hkl, REGWORDENUMA_ lpfnEnumProc, LPCSTR lpszReading, DWORD dwStyle, LPCSTR lpszRegister, void *lpData)
 {
-    if (!imm_code_ptr_ok((const void *)lpfnEnumProc)) return 0;
+    if (!tt_code_callable((const void *)lpfnEnumProc)) return 0;
     bool handled = false;
     UINT dr = call_ime_enum_reg_word(hkl, (void *)lpfnEnumProc, lpszReading, dwStyle, lpszRegister, lpData, false, &handled);
     if (handled) return dr;
@@ -2628,7 +2620,7 @@ static LRESULT call_ime_escape(void *hkl, void *himc, UINT uEscape, void *lpData
         } else {
             std::u16string w;
             size_t n = 0;
-            if (tt_safe_cstrnlen((const char *)lpData, 511, &n)) w = from_acp((const char *)lpData, (int)n);
+            if (tt_safe_strnlen((const char *)lpData, 1, 511, &n)) w = from_acp((const char *)lpData, (int)n);
             WCHAR wbuf[512] = {};
             size_t cp = std::min(w.size(), (size_t)511);
             memcpy(wbuf, w.data(), cp * sizeof(WCHAR));
@@ -2926,7 +2918,7 @@ static WORD read_ime_lang_id(LPCWSTR path)
 static WINAPI void *tt_ImmInstallIMEW(LPCWSTR lpszIMEFileName, LPCWSTR lpszLayoutText)
 {
     size_t fnlen = 0;
-    if (!lpszIMEFileName || !tt_safe_wcsnlen(lpszIMEFileName, 65536, &fnlen) || !fnlen) {
+    if (!lpszIMEFileName || !tt_safe_cwcsnlen(lpszIMEFileName, 65536, &fnlen) || !fnlen) {
         tt_set_last_error(123 /* ERROR_INVALID_NAME */);
         return nullptr;
     }
@@ -2934,7 +2926,7 @@ static WINAPI void *tt_ImmInstallIMEW(LPCWSTR lpszIMEFileName, LPCWSTR lpszLayou
     size_t slash = path.find_last_of(u"\\/");
     if (slash != std::u16string::npos) {
         auto gfa = api<DWORD (WINAPI *)(LPCWSTR)>("kernel32", "GetFileAttributesW");
-        if (gfa && gfa(lpszIMEFileName) == 0xFFFFFFFFu) {
+        if (gfa && gfa((LPCWSTR)path.c_str()) == 0xFFFFFFFFu) {
             tt_set_last_error(ERROR_FILE_NOT_FOUND);
             return nullptr;
         }
@@ -2948,7 +2940,7 @@ static WINAPI void *tt_ImmInstallIMEW(LPCWSTR lpszIMEFileName, LPCWSTR lpszLayou
     std::u16string base = (slash != std::u16string::npos) ? path.substr(slash + 1) : path;
     for (char16_t &ch : base) if (ch >= u'a' && ch <= u'z') ch = (char16_t)(ch - 32);
 
-    WORD lang = read_ime_lang_id(lpszIMEFileName);
+    WORD lang = read_ime_lang_id((LPCWSTR)path.c_str());
     DWORD saved_err = tt_get_last_error();
     auto rck = api<LONG (WINAPI *)(HANDLE, LPCWSTR, DWORD, LPWSTR, DWORD, DWORD, void *, HANDLE *, DWORD *)>("advapi32", "RegCreateKeyExW");
     auto rok = api<LONG (WINAPI *)(HANDLE, LPCWSTR, DWORD, DWORD, HANDLE *)>("advapi32", "RegOpenKeyExW");

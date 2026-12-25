@@ -13873,3 +13873,12 @@ src/netapi32_ext.cpp                 ^test_sib_net_http_1440\b
 src/dplay.cpp                        ^test_sib_net_http_1440\b
 src/rasapi32.cpp                     ^test_sib_net_http_1440\b
 tests/test_sib_net_http_1440.c       ^test_sib_net_http_1440\b
+# test_sib_gditext_str_1440: Sibling string-boundary, uninit 2-pass, callback executability, and USP10 ScriptTextOut
+src/gdi_text.cpp                     ^test_sib_gditext_str_1440\b
+src/propsys.cpp                      ^test_sib_gditext_str_1440\b
+src/uiautomation.cpp                 ^test_sib_gditext_str_1440\b
+src/resutils.cpp                     ^test_sib_gditext_str_1440\b
+src/imm.cpp                          ^test_sib_gditext_str_1440\b
+src/xps.cpp                          ^test_sib_gditext_str_1440\b
+src/usp10.cpp                        ^test_sib_gditext_str_1440\b
+tests/test_sib_gditext_str_1440.c    ^test_sib_gditext_str_1440\b

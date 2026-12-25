@@ -19,6 +19,7 @@
 #include "util/com_slots.h"
 #include "util/call_refs.h"
 #include "util/unwind_undo.h"
+#include "util/guest_array.h"
 #include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
 extern DWORD tt_set_last_nt_error(NTSTATUS s);
@@ -4882,13 +4883,15 @@ static WINAPI HRESULT tt_InitPropVariantFromStrRet(void *pstrret_raw, const void
     write_pv(ppropvar, empty);
     if (!pstrret_raw || !tt_mem_readable(pstrret_raw, tt_propsys_ext::STRRET_HDR_SIZE)) return E_INVALIDARG_;
     auto *sr = (tt_propsys_ext::STRRET_ps *)pstrret_raw;
-    if (sr->uType == 0 /* STRRET_WSTR */) {
-        if (!sr->pOleStr) return E_INVALIDARG_;
+    UINT utype = sr->uType;
+    if (utype == 0 /* STRRET_WSTR */) {
+        const WCHAR *ws = sr->pOleStr;
+        if (!ws) return E_INVALIDARG_;
         size_t len = 0;
-        if (!tt_safe_cwcsnlen(sr->pOleStr, 0x3FFFFFFF, &len)) return E_INVALIDARG_;
+        if (!tt_safe_cwcsnlen(ws, 0x3FFFFFFF, &len)) return E_INVALIDARG_;
         WCHAR *copy = (WCHAR *)co_alloc((len + 1) * sizeof(WCHAR));
         if (!copy) return E_OUTOFMEMORY_;
-        if (len) memcpy(copy, sr->pOleStr, len * sizeof(WCHAR));
+        if (len) memcpy(copy, ws, len * sizeof(WCHAR));
         copy[len] = 0;
         empty.vt = VT_LPWSTR;
         empty.pwszVal = copy;
@@ -4896,10 +4899,10 @@ static WINAPI HRESULT tt_InitPropVariantFromStrRet(void *pstrret_raw, const void
         return S_OK;
     }
     const char *csrc = nullptr;
-    if (sr->uType == 1 /* STRRET_OFFSET */) {
+    if (utype == 1 /* STRRET_OFFSET */) {
         if (!pidl) return E_INVALIDARG_;
         csrc = (const char *)pidl + sr->uOffset;
-    } else if (sr->uType == 2 /* STRRET_CSTR */) {
+    } else if (utype == 2 /* STRRET_CSTR */) {
         if (!tt_mem_readable(sr, sizeof(*sr))) return E_INVALIDARG_;
         csrc = sr->cStr;
     } else {
@@ -4907,12 +4910,17 @@ static WINAPI HRESULT tt_InitPropVariantFromStrRet(void *pstrret_raw, const void
     }
     size_t clen = 0;
     if (!tt_safe_cstrnlen(csrc, 0x3FFFFFFF, &clen)) return E_INVALIDARG_;
-    int wneed = clen ? tt_acp_to_utf16(csrc, (int)clen, nullptr, 0) : 0;
+    tt::guest_array<char> snap(clen);
+    if (!snap.p) return E_OUTOFMEMORY_;
+    if (clen && !snap.read(csrc, clen)) return E_INVALIDARG_;
+    int wneed = clen ? tt_acp_to_utf16(snap.p, (int)clen, nullptr, 0) : 0;
     if (wneed < 0) wneed = 0;
     WCHAR *copy = (WCHAR *)co_alloc(((size_t)wneed + 1) * sizeof(WCHAR));
     if (!copy) return E_OUTOFMEMORY_;
-    if (wneed > 0) tt_acp_to_utf16(csrc, (int)clen, copy, wneed);
-    copy[wneed] = 0;
+    int got = (wneed > 0) ? tt_acp_to_utf16(snap.p, (int)clen, copy, wneed) : 0;
+    if (got < 0) got = 0;
+    if (got > wneed) got = wneed;
+    memset(copy + got, 0, ((size_t)(wneed - got) + 1) * sizeof(WCHAR));
     empty.vt = VT_LPWSTR;
     empty.pwszVal = copy;
     write_pv(ppropvar, empty);
@@ -6253,12 +6261,13 @@ static WINAPI HRESULT tt_PSPropertyBag_ReadStrAlloc(IPropertyBag_ps *bag, const 
 }
 static WINAPI HRESULT tt_PSPropertyBag_WriteStr(IPropertyBag_ps *bag, const WCHAR *name, const WCHAR *val)
 {
+    WCHAR *b = nullptr;
     if (val) {
         size_t len = 0;
-        if (!tt_safe_wcsnlen(val, 65536, &len)) return E_INVALIDARG;
+        if (!tt_safe_cwcsnlen(val, 65536, &len)) return E_INVALIDARG;
+        b = tt_SysAllocStringLen(val, (UINT)len);
+        if (!b) return E_OUTOFMEMORY;
     }
-    WCHAR *b = val ? tt_SysAllocString(val) : nullptr;
-    if (val && !b) return E_OUTOFMEMORY;
     PROPVARIANT v{}; v.vt = VT_BSTR; v.pwszVal = b;
     HRESULT hr = pb_write_var(bag, name, &v);
     if (b) tt_SysFreeString(b);

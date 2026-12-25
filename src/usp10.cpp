@@ -1717,37 +1717,57 @@ static WINAPI HRESULT tt_ScriptTextOut(HDC hdc, void **psc, int x, int y, UINT o
                                        const GOFFSET_ *off)
 {
     if (!hdc || !psc || !psa || !adv || n < 0 || (n && !glyphs)) return E_INVALIDARG;
+    if (!tt_mem_writable(psc, sizeof(*psc)) || !tt_mem_readable(psa, sizeof(*psa))) return E_INVALIDARG;
+    SCRIPT_ANALYSIS_ sa = *psa;
+    if (n > 0) {
+        const int *src_adv = justify ? justify : adv;
+        if (!usp_buf_r(glyphs, n, sizeof(WORD)) || !usp_buf_r(src_adv, n, sizeof(int)) ||
+            (off && !usp_buf_r(off, n, sizeof(*off))))
+            return E_INVALIDARG;
+        if (n > (1 << 24)) return E_OUTOFMEMORY;
+    }
     usp_cache *c;
     HRESULT hr = get_cache(hdc, psc, &c);
     if (hr != S_OK) return hr;
     if (!gdi.ExtTextOutW) return E_FAIL_;
     opts &= 4 /* ETO_CLIPPED */ | 2 /* ETO_OPAQUE */;
-    if (!psa->fNoGlyphIndex) opts |= 0x10 /* ETO_GLYPH_INDEX */;
+    if (!sa.fNoGlyphIndex) opts |= 0x10 /* ETO_GLYPH_INDEX */;
     if (!n) return gdi.ExtTextOutW(hdc, x, y, opts, rc, nullptr, 0, nullptr) ? S_OK : E_FAIL_;
     /* one ExtTextOut call (the DC's alignment and TA_UPDATECP apply to the whole run) with
      * ETO_PDY: (dx, dy) pairs carry the GOFFSET moves; dy counts upwards like GOFFSET.dv.
      * An RTL run in logical order is drawn reversed. */
-    bool rev = psa->fRTL && psa->fLogicalOrder;
-    std::vector<WORD> vg;
-    if (rev) vg.assign(glyphs, glyphs + n), std::reverse(vg.begin(), vg.end());
+    bool rev = sa.fRTL && sa.fLogicalOrder;
+    tt::guest_array<WORD, 128> vg(rev ? (size_t)n : 0);
+    tt::guest_array<int, 128> adv_snap((size_t)n);
+    tt::guest_array<GOFFSET_, 128> off_snap(off ? (size_t)n : 0);
+    if ((rev && !vg.p) || !adv_snap.p || (off && !off_snap.p)) return E_OUTOFMEMORY;
+    if (rev) {
+        if (!vg.read(glyphs, (size_t)n)) return E_INVALIDARG;
+        std::reverse(vg.p, vg.p + n);
+    }
+    if (!adv_snap.read(justify ? justify : adv, (size_t)n)) return E_INVALIDARG;
+    if (off && !off_snap.read(off, (size_t)n)) return E_INVALIDARG;
     auto at = [&](int i) { return rev ? n - 1 - i : i; };
-    std::vector<int> dx((size_t)n * 2);
     bool offsets = false;
-    for (int i = 0; i < n; i++) if (off && (off[i].du || off[i].dv)) { offsets = true; break; }
+    if (off) {
+        for (int i = 0; i < n; i++) if (off_snap.p[i].du || off_snap.p[i].dv) { offsets = true; break; }
+    }
+    tt::guest_array<int, 256> dx((size_t)n * (offsets ? 2u : 1u));
+    if (!dx.p) return E_OUTOFMEMORY;
     for (int i = 0; i < n; i++) {
         int k = at(i);
-        int a = justify ? justify[k] : adv[k];
-        if (!offsets) { dx[i] = a; continue; }
-        const GOFFSET_ &o = off[k];
-        const GOFFSET_ *nx = i + 1 < n ? &off[at(i + 1)] : nullptr;
-        dx[i * 2] = a - o.du + (nx ? nx->du : 0);
-        dx[i * 2 + 1] = (nx ? nx->dv : 0) - o.dv;
+        int a = adv_snap.p[k];
+        if (!offsets) { dx.p[i] = a; continue; }
+        const GOFFSET_ &o = off_snap.p[k];
+        const GOFFSET_ *nx = i + 1 < n ? &off_snap.p[at(i + 1)] : nullptr;
+        dx.p[i * 2] = a - o.du + (nx ? nx->du : 0);
+        dx.p[i * 2 + 1] = (nx ? nx->dv : 0) - o.dv;
     }
     if (offsets) {
         opts |= 0x2000 /* ETO_PDY */;
-        x += off[at(0)].du; y -= off[at(0)].dv;
+        x += off_snap.p[at(0)].du; y -= off_snap.p[at(0)].dv;
     }
-    return gdi.ExtTextOutW(hdc, x, y, opts, rc, (const WCHAR *)(rev ? vg.data() : glyphs), (UINT)n, dx.data()) ? S_OK : E_FAIL_;
+    return gdi.ExtTextOutW(hdc, x, y, opts, rc, (const WCHAR *)(rev ? vg.p : glyphs), (UINT)n, dx.p) ? S_OK : E_FAIL_;
 }
 
 /* ---- clusters, carets and hit testing.
