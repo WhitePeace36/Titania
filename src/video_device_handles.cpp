@@ -3,9 +3,23 @@
  * (src/video_device_handles.h).
  */
 #include "video_device_handles.h"
+#include "util/com_box.h"
+#include "util/com_slots.h"
+#include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
 #include <new>
 
 enum : unsigned { H_OPEN = 1, H_INVALID = 2, H_LOCKED = 4 };
+
+template <class Box> static void unpin_dev(Box *b)
+{
+    if (!b) return;
+    if (__atomic_sub_fetch(&b->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        tt::IUnknown *p = b->p;
+        delete b;
+        if (!tt_unwind_ending) tt::com_release_safe(p);
+    }
+}
 
 static DWORD current_tid(void)
 {
@@ -18,8 +32,9 @@ static DWORD current_tid(void)
 
 VideoDeviceHandles::~VideoDeviceHandles()
 {
-    for (auto &s : handles_) if (s.state) s.state->Release();
-    if (device_) device_->unpin();
+    for (auto &s : handles_) if (s.state) { tt::IUnknown *st = s.state; s.state = nullptr; tt::com_release_safe(st); }
+    unpin_dev(device_);
+    device_ = nullptr;
     pthread_cond_destroy(&unlocked_);
     pthread_mutex_destroy(&lock_);
 }
@@ -65,7 +80,7 @@ HRESULT VideoDeviceHandles::close(HANDLE h)
         while (!handles_.empty() && !handles_.back().flags) handles_.pop_back();
         pthread_cond_broadcast(&unlocked_);
     }
-    if (state) state->Release();   /* outside lock_: the device is not called under it */
+    if (state) tt::com_release_safe(state);   /* outside lock_: the device is not called under it */
     return S_OK;
 }
 HRESULT VideoDeviceHandles::test(HANDLE h)
@@ -90,70 +105,120 @@ HRESULT VideoDeviceHandles::device(HANDLE h, tt::IUnknown **dev)
         b = device_;
         b->pin();
     }
-    b->p->AddRef();
+    if (!tt_probe_com_slots(b->p, { 1 }, false)) {
+        unpin_dev(b);
+        return E_FAIL;
+    }
+    tt::UnwindUndo pin_u(b, [](void *p) { unpin_dev(static_cast<DevBox *>(p)); }, true);
+    { tt::AppCall app; b->p->AddRef(); }
+    pin_u.end();
     *dev = b->p;
-    b->unpin();
+    unpin_dev(b);
     return S_OK;
 }
 HRESULT VideoDeviceHandles::lock(HANDLE h, BOOL block, const GUID &iid, void **out, tt::IUnknown **state)
 {
     if (state) *state = nullptr;
-    DevBox *b = nullptr;
-    tt::IUnknown *saved_state = nullptr;
-    bool newly_locked = false;
-    uint64_t saved_gen = 0, saved_lock_gen = 0;
-    DWORD tid = current_tid();
-    {
-        tt::ScopedLock l(lock_);
-        if (!device_) return E_NOT_INITIALIZED;   /* Windows checks the device before the handle */
-        Slot *s = handle(h);
-        if (!s || !(s->flags & H_OPEN)) return E_HANDLE_INVALID;
-        auto busy = [&] { return locks_ && (per_handle_ || locking_tid_ != tid); };
-        if (busy()) {
-            if (!block) return E_VIDEO_DEVICE_LOCKED;
-            while (busy()) pthread_cond_wait(&unlocked_, &lock_);
-            if (!device_) return E_NOT_INITIALIZED;
-            s = handle(h);   /* the handle may have been closed (or the device reset) meanwhile */
-            if (!s || !(s->flags & H_OPEN)) return E_HANDLE_INVALID;
-        }
-        if (s->flags & H_INVALID) return E_NEW_VIDEO_DEVICE;
-        b = device_;
-        b->pin();
-        saved_gen = s->gen;
-        locking_tid_ = tid;
-        if (!(s->flags & H_LOCKED)) {
-            s->flags |= H_LOCKED;
-            s->lock_gen = ++next_gen_;
-            saved_lock_gen = s->lock_gen;
-            locks_++;
-            newly_locked = true;
-        }
-        if (state) { saved_state = s->state; s->state = nullptr; }
-    }
-    /* QueryInterface runs off-lock on the pinned DevBox; roll back lock state on failure */
-    HRESULT hr = b->p->QueryInterface(iid, out);
-    if (hr < 0) {
+    struct LockUndo {
+        VideoDeviceHandles *self;
+        HANDLE h;
+        DevBox *b;
+        tt::IUnknown *saved_state;
+        uint64_t saved_gen;
+        uint64_t saved_lock_gen;
+        bool newly_locked;
+    };
+    auto rollback = [](void *arg) {
+        auto *u = static_cast<LockUndo *>(arg);
         tt::IUnknown *drop_state = nullptr;
         {
-            tt::ScopedLock l(lock_);
-            Slot *s = handle(h);
-            if (device_ == b && s && (s->flags & H_OPEN) && s->gen == saved_gen) {
-                if (newly_locked && s->lock_gen == saved_lock_gen) unlock_handle(s);
-                if (saved_state) {
-                    if (!s->state) { s->state = saved_state; saved_state = nullptr; }
-                    else { drop_state = saved_state; saved_state = nullptr; }
+            tt::ScopedLock l(u->self->lock_);
+            Slot *s = u->self->handle(u->h);
+            if (u->self->device_ == u->b && s && (s->flags & H_OPEN) && s->gen == u->saved_gen) {
+                if (u->newly_locked && s->lock_gen == u->saved_lock_gen) u->self->unlock_handle(s);
+                if (u->saved_state) {
+                    if (!s->state) { s->state = u->saved_state; u->saved_state = nullptr; }
+                    else { drop_state = u->saved_state; u->saved_state = nullptr; }
                 }
             } else {
-                drop_state = saved_state;
-                saved_state = nullptr;
+                drop_state = u->saved_state;
+                u->saved_state = nullptr;
             }
         }
-        if (drop_state) drop_state->Release();
-        b->unpin();
+        DevBox *b = u->b;
+        delete u;
+        if (!tt_unwind_ending && drop_state) tt::com_release_safe(drop_state);
+        unpin_dev(b);
+    };
+    LockUndo *u = new (std::nothrow) LockUndo{ this, h, nullptr, nullptr, 0, 0, false };
+    if (!u) return E_OUTOFMEMORY;
+    DWORD tid = current_tid();
+    tt::UnwindUndo undo(nullptr, rollback, true);
+    HRESULT early = S_OK;
+    {
+        tt::ScopedLock l(lock_);
+        if (!device_) { early = E_NOT_INITIALIZED; }   /* Windows checks the device before the handle */
+        else {
+            Slot *s = handle(h);
+            if (!s || !(s->flags & H_OPEN)) { early = E_HANDLE_INVALID; }
+            else {
+                auto busy = [&] { return locks_ && (per_handle_ || locking_tid_ != tid); };
+                if (busy()) {
+                    if (!block) { early = E_VIDEO_DEVICE_LOCKED; }
+                    else {
+                        while (busy()) pthread_cond_wait(&unlocked_, &lock_);
+                        if (!device_) early = E_NOT_INITIALIZED;
+                        else {
+                            s = handle(h);   /* the handle may have been closed (or the device reset) meanwhile */
+                            if (!s || !(s->flags & H_OPEN)) early = E_HANDLE_INVALID;
+                        }
+                    }
+                }
+                if (early == S_OK && (s->flags & H_INVALID)) early = E_NEW_VIDEO_DEVICE;
+                if (early == S_OK) {
+                    u->b = device_;
+                    u->b->pin();
+                    u->saved_gen = s->gen;
+                    locking_tid_ = tid;
+                    if (!(s->flags & H_LOCKED)) {
+                        s->flags |= H_LOCKED;
+                        s->lock_gen = ++next_gen_;
+                        u->saved_lock_gen = s->lock_gen;
+                        locks_++;
+                        u->newly_locked = true;
+                    }
+                    if (state) { u->saved_state = s->state; s->state = nullptr; }
+                    undo.held(u);
+                }
+            }
+        }
+    }
+    if (early < 0) { delete u; return early; }
+    /* QueryInterface runs off-lock on the pinned DevBox; roll back lock state on failure or unwind */
+    if (!tt_probe_com_slots(u->b->p, { 0 }, false)) {
+        undo.end();
+        rollback(u);
+        return E_FAIL;
+    }
+    HRESULT hr;
+    { tt::AppCall app; hr = u->b->p->QueryInterface(iid, out); }
+    if (hr < 0) {
+        undo.end();
+        rollback(u);
         return hr;
     }
-    b->unpin();
-    if (state) *state = saved_state;
+    undo.end();
+    DevBox *b = u->b;
+    tt::IUnknown *st = u->saved_state;
+    delete u;
+    if (st) {
+        tt::UnwindUndo su(st, [](void *p) { if (!tt_unwind_ending) tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+        unpin_dev(b);
+        su.end();
+    } else {
+        unpin_dev(b);
+    }
+    if (state) *state = st;
     return S_OK;
 }
 HRESULT VideoDeviceHandles::unlock(HANDLE h, tt::IUnknown *state)
@@ -168,13 +233,13 @@ HRESULT VideoDeviceHandles::unlock(HANDLE h, tt::IUnknown *state)
         old = s->state;
         s->state = state;
     }
-    if (old) old->Release();
+    if (old) tt::com_release_safe(old);
     return S_OK;
 }
 void VideoDeviceHandles::reset(tt::IUnknown *dev)
 {
     DevBox *nb = dev ? new (std::nothrow) DevBox(dev) : nullptr;
-    if (dev && !nb) dev->Release();
+    if (dev && !nb) tt::com_release_safe(dev);
     DevBox *old = nullptr;
     std::vector<tt::IUnknown *> states;   /* saved for the old device: released with it */
     {
@@ -188,6 +253,31 @@ void VideoDeviceHandles::reset(tt::IUnknown *dev)
         device_ = nb;
         pthread_cond_broadcast(&unlocked_);
     }
-    for (auto *s : states) s->Release();
-    if (old) old->unpin();
+    tt::UnwindUndo old_u(old, [](void *p) { if (p) unpin_dev(static_cast<DevBox *>(p)); }, true);
+    if (!states.empty()) {
+        struct StatesClean { std::vector<tt::IUnknown *> v; size_t next; };
+        auto *sc = new (std::nothrow) StatesClean{ std::move(states), 0 };
+        if (sc) {
+            tt::UnwindUndo sc_u(sc, [](void *p) {
+                auto *c = static_cast<StatesClean *>(p);
+                if (!tt_unwind_ending) {
+                    while (c->next < c->v.size()) {
+                        tt::IUnknown *u = c->v[c->next++];
+                        tt::com_release_safe(u);
+                    }
+                }
+                delete c;
+            }, true);
+            while (sc->next < sc->v.size()) {
+                tt::IUnknown *u = sc->v[sc->next++];
+                tt::com_release_safe(u);
+            }
+            sc_u.end();
+            delete sc;
+        } else {
+            for (auto *s : states) tt::com_release_safe(s);
+        }
+    }
+    old_u.end();
+    unpin_dev(old);
 }

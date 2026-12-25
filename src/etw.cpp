@@ -514,7 +514,9 @@ struct TraceSession : TraceSessionMeta {
 };
 TraceSession sessions[MAX_SESSIONS];
 uint32_t session_next_gen;
+uint32_t active_user_sessions;   /* atomic count of active non-system sessions */
 bool system_sessions_seeded;
+constexpr ULONG64 SYSTEM_SESSION_HANDLE = ((ULONG64)1u << 16) | 1u;
 
 static void ensure_system_sessions_locked()
 {
@@ -1304,6 +1306,7 @@ static ULONG start_trace_impl(ULONG64 *h, const std::string &name_u8, void *prop
                     s.active = false;
                     rc = we;
                 } else {
+                    __atomic_add_fetch(&active_user_sessions, 1u, __ATOMIC_RELEASE);
                     out_h = s.handle;
                 }
             }
@@ -1358,6 +1361,7 @@ static ULONG control_trace_impl(ULONG64 h, const std::string &name_u8, bool has_
                 }
             }
             s->active = false;
+            __atomic_sub_fetch(&active_user_sessions, 1u, __ATOMIC_RELEASE);
             s->enables.clear();
             s->events.clear();
             pthread_cond_broadcast(&etw_trace_cv);
@@ -1890,14 +1894,21 @@ static WINAPI ULONG tt_UnregisterTraceGuids(ULONG64 h)
     if (!h) return ERROR_INVALID_PARAMETER;
     return unregister_provider(h) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
 }
-static WINAPI ULONG tt_TraceEvent(ULONG64 logger, void *hdr)
+static WINAPI __attribute__((noinline, cold)) ULONG trace_event_slow_ms(ULONG64 logger)
 {
-    if (!hdr) return ERROR_INVALID_PARAMETER;
     tt::ScopedLock lock(etw_lock);
     TraceSession *s = find_session_by_handle_locked(logger);
     if (!s) return ERROR_INVALID_HANDLE;
     s->events_written++;
     return ERROR_SUCCESS;
+}
+static WINAPI __attribute__((no_stack_protector)) ULONG tt_TraceEvent(ULONG64 logger, void *hdr)
+{
+    if (!hdr) return ERROR_INVALID_PARAMETER;
+    if (!logger) return ERROR_INVALID_HANDLE;
+    if (__builtin_expect(!__atomic_load_n(&active_user_sessions, __ATOMIC_ACQUIRE) && logger != SYSTEM_SESSION_HANDLE, 1))
+        return ERROR_INVALID_HANDLE;
+    return trace_event_slow_ms(logger);
 }
 static WINAPI ULONG64 tt_GetTraceLoggerHandle(void *buf)
 {
@@ -2977,6 +2988,7 @@ NTSTATUS tt_etw_nt_trace_control(ULONG code, const void *in_buf, ULONG in_len,
             s.events.clear();
             st = write_out(s);
             if (st != 0) s.active = false;
+            else __atomic_add_fetch(&active_user_sessions, 1u, __ATOMIC_RELEASE);
         } else {
             TraceSession *s = find_session_nt_locked(wnode.HistoricalContext, name_u8, wnode.Guid);
             if (!s) return 0xC0000296u; /* STATUS_WMI_INSTANCE_NOT_FOUND */
@@ -2999,6 +3011,7 @@ NTSTATUS tt_etw_nt_trace_control(ULONG code, const void *in_buf, ULONG in_len,
                     }
                 }
                 s->active = false;
+                __atomic_sub_fetch(&active_user_sessions, 1u, __ATOMIC_RELEASE);
                 s->enables.clear();
                 s->events.clear();
                 pthread_cond_broadcast(&etw_trace_cv);

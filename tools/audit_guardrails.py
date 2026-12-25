@@ -536,6 +536,9 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
         "tt_GetRawInputBuffer",
         "tt_GetRawInputData",
     ),
+    "etw.o": (                      # H12T-20
+        "tt_TraceEvent",
+    ),
     "msvcrt.o": (
         "tt_memcmp",
         "tt_memchr",

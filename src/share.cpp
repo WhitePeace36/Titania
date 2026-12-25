@@ -160,20 +160,8 @@ void entry_unref(entry *e)
         delete e;
     }
 }
-void entry_lock(entry *e)
-{
-    tt_nosuspend_enter();
-    if (__builtin_expect(pthread_mutex_trylock(&e->mu) != 0, 0)) {
-        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        pthread_mutex_lock(&e->mu);
-        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
-    }
-}
-void entry_unlock(entry *e)
-{
-    pthread_mutex_unlock(&e->mu);
-    tt_nosuspend_leave();
-}
+void entry_lock(entry *e) { pthread_mutex_lock(&e->mu); }
+void entry_unlock(entry *e) { pthread_mutex_unlock(&e->mu); }
 
 bool lk(int fd, int cmd, short type, off_t start, off_t len = 1)
 {

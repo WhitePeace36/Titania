@@ -26,8 +26,12 @@
 #include "joystick.h"
 #include "com_server.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
 #include "util/com_identity.h"
+#include "util/com_slots.h"
 #include "util/fnv1a.h"
+#include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
 #include <dirent.h>
 #include <limits.h>
 #include <string>
@@ -1136,15 +1140,19 @@ public:
     IInspectable *inner;
     ControllerPart<CustomControllerWrap> ctl{ this };
     BatteryPart<CustomControllerWrap> battery{ this };
-    CustomControllerWrap(Dev *d, IInspectable *in) : dev(d), inner(in) { d->addref(); in->AddRef(); }
+    CustomControllerWrap(Dev *d, IInspectable *in) : dev(d), inner(in)
+    {
+        d->addref();
+        if (in && !tt::com_addref_safe(in)) inner = nullptr;
+    }
     ~CustomControllerWrap()
     {
         /* detach inner before releasing so re-entrant calls during inner's teardown see inner == nullptr;
          * refs_ was raised to a high sentinel in Release() so nested Release() calls cannot re-delete this */
         IInspectable *in = inner;
         inner = nullptr;
-        if (in) in->Release();
         dev->release();
+        if (in && !tt_unwind_ending) tt::com_release_safe(in);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -1235,14 +1243,35 @@ struct CustomCtl {
     bool pending_remove;
     ~CustomCtl()
     {
-        if (sink) sink->Release();
-        gc->Release();
-        provider->Release();
-        factory->Release();
-        dev->release();
+        if (sink) tt::com_release_safe(sink);
+        if (gc) tt::com_release_safe(gc);
+        if (provider) provider->Release();
+        if (factory) tt::com_release_safe(factory);
+        if (dev) dev->release();
     }
     void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    void release() { if (!__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL)) delete this; }
+    void release()
+    {
+        if (!__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL)) {
+            IGameControllerInputSink *s = sink;
+            IGameController *g = gc;
+            ICustomGameControllerFactory *f = factory;
+            ProviderObj *p = provider;
+            Dev *d = dev;
+            sink = nullptr; gc = nullptr; factory = nullptr; provider = nullptr; dev = nullptr;
+            delete this;
+            if (p) p->Release();
+            if (d) d->release();
+            if (tt_unwind_ending) return;
+            tt::UnwindUndo f_u(f, [](void *x) { if (x && !tt_unwind_ending) tt::com_release_safe(static_cast<ICustomGameControllerFactory *>(x)); });
+            tt::UnwindUndo g_u(g, [](void *x) { if (x && !tt_unwind_ending) tt::com_release_safe(static_cast<IGameController *>(x)); });
+            if (s) tt::com_release_safe(s);
+            g_u.end();
+            if (g) tt::com_release_safe(g);
+            f_u.end();
+            if (f) tt::com_release_safe(f);
+        }
+    }
 };
 std::vector<Ctl> ctls;
 std::vector<FactoryReg> custom_regs;
@@ -1251,6 +1280,17 @@ std::vector<std::pair<void *, Dev *>> custom_creating;
 Handlers added[K_COUNT], removed[K_COUNT];
 pthread_once_t init_once = PTHREAD_ONCE_INIT;
 tt_object *wake_obj;
+
+void *safe_com_identity(tt::IUnknown *p)
+{
+    if (!p || !tt_probe_com_slots(p, { 0 }, false)) return p;
+    tt::IUnknown *id = nullptr;
+    HRESULT hr;
+    { tt::AppCall app; hr = p->QueryInterface(IID_IUnknown, (void **)&id); }
+    if (hr < 0 || !id) return p;
+    tt::com_release_safe(id);
+    return id;
+}
 
 bool matches_reg(const FactoryReg &r, const Dev *d)
 {
@@ -1286,63 +1326,167 @@ void erase_creating_locked(void *fid, Dev *d)
 }
 void finish_remove_custom(CustomCtl *cc)
 {
-    if (cc->sink) cc->sink->OnInputSuspended(now_us());
-    cc->factory->OnGameControllerRemoved(cc->gc);
+    tt::UnwindUndo cc_u(cc, [](void *p) { static_cast<CustomCtl *>(p)->release(); }, true);
+    if (cc->sink && tt_probe_com_slots(cc->sink, { 7 }, false)) {
+        tt::AppCall app;
+        cc->sink->OnInputSuspended(now_us());
+    }
+    if (cc->factory && tt_probe_com_slots(cc->factory, { 8 }, false)) {
+        tt::AppCall app;
+        cc->factory->OnGameControllerRemoved(cc->gc);
+    }
+    cc_u.end();
     cc->release();
 }
 
 /* instantiate a custom controller for (factory, dev) with no lock held across guest COM calls */
 void attach_custom_controller(ICustomGameControllerFactory *factory, void *fid, Dev *dev, bool as_xusb)
 {
-    {
-        tt::ScopedLock l(g_lock);
-        if (!dev_in_ctls_locked(dev)) return;
-        for (CustomCtl *cc : custom_ctls) if (!cc->pending_remove && cc->factory_id == fid && cc->dev == dev) return;
-        for (auto &p : custom_creating) if (p.first == fid && p.second == dev) return;
-        custom_creating.push_back({ fid, dev });
-    }
-    ProviderObj *prov = new ProviderObj(dev, as_xusb);
-    IInspectable *raw_obj = nullptr;
-    HRESULT hr = factory->CreateGameController(static_cast<IGameControllerProvider *>(prov), &raw_obj);
-    if (hr < 0 || !raw_obj) {
+    if (!factory || !tt_probe_com_slots(factory, { 6 }, true)) return;
+    struct CreatingUndo { void *fid; Dev *dev; ProviderObj *prov; };
+    auto undo_creating = [](void *p) {
+        auto *c = static_cast<CreatingUndo *>(p);
         {
             tt::ScopedLock l(g_lock);
-            erase_creating_locked(fid, dev);
+            erase_creating_locked(c->fid, c->dev);
         }
-        prov->Release();
+        ProviderObj *pr = c->prov;
+        Dev *dv = c->dev;
+        delete c;
+        if (pr) pr->Release();
+        if (dv) dv->release();
+    };
+    CreatingUndo *cu = new (std::nothrow) CreatingUndo{ fid, dev, nullptr };
+    if (!cu) return;
+    dev->addref();
+    tt::UnwindUndo create_u(nullptr, undo_creating, true);
+    bool skip = false;
+    {
+        tt::ScopedLock l(g_lock);
+        if (!dev_in_ctls_locked(dev)) skip = true;
+        if (!skip) for (CustomCtl *cc : custom_ctls) if (!cc->pending_remove && cc->factory_id == fid && cc->dev == dev) { skip = true; break; }
+        if (!skip) for (auto &p : custom_creating) if (p.first == fid && p.second == dev) { skip = true; break; }
+        if (!skip) {
+            custom_creating.push_back({ fid, dev });
+            create_u.held(cu);
+        }
+    }
+    if (skip) { dev->release(); delete cu; return; }
+
+    ProviderObj *prov = new (std::nothrow) ProviderObj(dev, as_xusb);
+    if (!prov) { create_u.end(); undo_creating(cu); return; }
+    cu->prov = prov;
+
+    IInspectable *raw_obj = nullptr;
+    HRESULT hr;
+    { tt::AppCall app; hr = factory->CreateGameController(static_cast<IGameControllerProvider *>(prov), &raw_obj); }
+    if (hr < 0 || !raw_obj || !tt_probe_com_slots(raw_obj, {}, true)) {
+        create_u.end();
+        undo_creating(cu);
         return;
     }
+    tt::UnwindUndo raw_u(raw_obj, [](void *p) { if (!tt_unwind_ending) tt::com_release_safe(static_cast<IInspectable *>(p)); });
+
     IGameController *gc = nullptr;
-    if (raw_obj->QueryInterface(IID_IGameController, (void **)&gc) != S_OK || !gc) {
-        CustomControllerWrap *wrap = new CustomControllerWrap(dev, raw_obj);
+    HRESULT qhr = E_NOINTERFACE;
+    { tt::AppCall app; qhr = raw_obj->QueryInterface(IID_IGameController, (void **)&gc); }
+    if (qhr != S_OK || !gc || !tt_probe_com_slots(gc, { 0, 1, 2 }, false)) {
+        if (gc) { tt::com_release_safe(gc); gc = nullptr; }
+        CustomControllerWrap *wrap = new (std::nothrow) CustomControllerWrap(dev, raw_obj);
+        if (!wrap) {
+            raw_u.end();
+            tt::com_release_safe(raw_obj);
+            create_u.end();
+            undo_creating(cu);
+            return;
+        }
         wrap->QueryInterface(IID_IGameController, (void **)&gc);
         wrap->Release();
     }
+    tt::UnwindUndo gc_u(gc, [](void *p) { if (!tt_unwind_ending) tt::com_release_safe(static_cast<IGameController *>(p)); });
+
     IGameControllerInputSink *sink = nullptr;
-    if (raw_obj->QueryInterface(IID_IGameControllerInputSink, (void **)&sink) != S_OK) sink = nullptr;
-    void *gc_id = tt::com_identity(gc) ?: gc;
-    raw_obj->Release();
-    factory->AddRef();
+    HRESULT shr = E_NOINTERFACE;
+    { tt::AppCall app; shr = raw_obj->QueryInterface(IID_IGameControllerInputSink, (void **)&sink); }
+    if (shr != S_OK || !sink || !tt_probe_com_slots(sink, { 2 }, false)) {
+        if (sink) tt::com_release_safe(sink);
+        sink = nullptr;
+    }
+    tt::UnwindUndo sink_u(sink, [](void *p) { if (p && !tt_unwind_ending) tt::com_release_safe(static_cast<IGameControllerInputSink *>(p)); });
+
+    void *gc_id = safe_com_identity(gc);
+    raw_u.end();
+    tt::com_release_safe(raw_obj);
+    raw_obj = nullptr;
+
+    if (!tt::com_addref_safe(factory)) {
+        sink_u.end();
+        if (sink) tt::com_release_safe(sink);
+        gc_u.end();
+        tt::com_release_safe(gc);
+        create_u.end();
+        undo_creating(cu);
+        return;
+    }
+    tt::UnwindUndo fac_u(factory, [](void *p) { if (!tt_unwind_ending) tt::com_release_safe(static_cast<ICustomGameControllerFactory *>(p)); });
+
+    CustomCtl *cc = new (std::nothrow) CustomCtl{ 1, dev, factory, fid, prov, gc, gc_id, sink, false, false };
+    if (!cc) {
+        fac_u.end();
+        tt::com_release_safe(factory);
+        sink_u.end();
+        if (sink) tt::com_release_safe(sink);
+        gc_u.end();
+        tt::com_release_safe(gc);
+        create_u.end();
+        undo_creating(cu);
+        return;
+    }
     dev->addref();
-    CustomCtl *cc = nullptr;
+
+    auto undo_added = [](void *p) {
+        CustomCtl *c = static_cast<CustomCtl *>(p);
+        bool remove_now = false;
+        {
+            tt::ScopedLock l(g_lock);
+            c->added_sent = true;
+            if (c->pending_remove) {
+                remove_now = true;
+                for (size_t i = 0; i < custom_ctls.size(); i++)
+                    if (custom_ctls[i] == c) { custom_ctls.erase(custom_ctls.begin() + (long)i); break; }
+            }
+        }
+        if (remove_now && !tt_unwind_ending) finish_remove_custom(c);
+    };
+    tt::UnwindUndo added_u(nullptr, undo_added, true);
+    bool published = false;
     {
         tt::ScopedLock l(g_lock);
         erase_creating_locked(fid, dev);
+        create_u.end();
+        fac_u.end();
+        sink_u.end();
+        gc_u.end();
         if (dev_in_ctls_locked(dev)) {
-            cc = new CustomCtl{ 1, dev, factory, fid, prov, gc, gc_id, sink, false, false };
             custom_ctls.push_back(cc);
+            added_u.held(cc);
+            published = true;
         }
     }
-    if (!cc) {
-        if (sink) sink->Release();
-        gc->Release();
-        prov->Release();
-        factory->Release();
-        dev->release();
+    cu->dev->release();
+    delete cu;
+    if (!published) {
+        cc->release();
         return;
     }
-    factory->OnGameControllerAdded(gc);
-    if (sink) sink->OnInputResumed(now_us());
+    if (tt_probe_com_slots(factory, { 7 }, false)) {
+        tt::AppCall app;
+        factory->OnGameControllerAdded(gc);
+    }
+    if (sink && tt_probe_com_slots(sink, { 6 }, false)) {
+        tt::AppCall app;
+        sink->OnInputResumed(now_us());
+    }
     bool remove_now = false;
     {
         tt::ScopedLock l(g_lock);
@@ -1352,6 +1496,7 @@ void attach_custom_controller(ICustomGameControllerFactory *factory, void *fid, 
             for (size_t i = 0; i < custom_ctls.size(); i++)
                 if (custom_ctls[i] == cc) { custom_ctls.erase(custom_ctls.begin() + (long)i); break; }
         }
+        added_u.end();
     }
     if (remove_now) finish_remove_custom(cc);
 }
@@ -1359,25 +1504,36 @@ void attach_custom_controller(ICustomGameControllerFactory *factory, void *fid, 
 HRESULT register_custom_factory(FactoryRegKind kind, ICustomGameControllerFactory *factory, GUID gip_id,
                                 UINT16 vid, UINT16 pid, XusbDeviceType xtype, XusbDeviceSubtype xsub)
 {
-    if (!factory) return E_INVALIDARG;
-    void *fid = tt::com_identity(factory) ?: factory;
+    if (!factory || !tt_probe_com_slots(factory, { 6, 7, 8 }, true)) return E_INVALIDARG;
+    void *fid = safe_com_identity(factory);
     FactoryReg reg = { kind, factory, fid, gip_id, vid, pid, xtype, xsub };
-    factory->AddRef();
-    std::vector<Dev *> matched;
+    if (!tt::com_addref_safe(factory)) return E_INVALIDARG;
+    struct MatchedDevs { std::vector<Dev *> devs; size_t next; };
+    MatchedDevs *ml = new (std::nothrow) MatchedDevs{ {}, 0 };
+    if (!ml) { tt::com_release_safe(factory); return E_OUTOFMEMORY; }
     bool dup = false;
     {
         tt::ScopedLock l(g_lock);
         for (auto &r : custom_regs) if (same_reg(r, reg)) { dup = true; break; }
         if (!dup) {
             custom_regs.push_back(reg);
-            for (auto &c : ctls) if (matches_reg(reg, c.dev)) { c.dev->addref(); matched.push_back(c.dev); }
+            for (auto &c : ctls) if (matches_reg(reg, c.dev)) { c.dev->addref(); ml->devs.push_back(c.dev); }
         }
     }
-    if (dup) { factory->Release(); return S_OK; }
-    for (Dev *d : matched) {
+    if (dup) { delete ml; tt::com_release_safe(factory); return S_OK; }
+    tt::UnwindUndo ml_u(ml, [](void *p) {
+        auto *m = static_cast<MatchedDevs *>(p);
+        for (size_t i = m->next; i < m->devs.size(); i++) m->devs[i]->release();
+        delete m;
+    }, true);
+    while (ml->next < ml->devs.size()) {
+        Dev *d = ml->devs[ml->next];
         attach_custom_controller(factory, fid, d, kind == REG_XUSB);
+        ml->next++;
         d->release();
     }
+    ml_u.end();
+    delete ml;
     return S_OK;
 }
 
@@ -1520,7 +1676,7 @@ View *list_view(int k)
 /* resolves the underlying Dev for either a builtin or custom factory IGameController via COM identity */
 Dev *dev_from_controller(IGameController *gc)
 {
-    void *id = tt::com_identity(gc) ?: gc;
+    void *id = safe_com_identity(gc);
     tt::ScopedLock l(g_lock);
     for (auto &c : ctls) {
         for (int k = 0; k < K_COUNT; k++)
@@ -1564,7 +1720,7 @@ HRESULT try_get_factory_controller(ICustomGameControllerFactory *factory, IGameC
     if (!factory || !gc) return E_INVALIDARG;
     Dev *d = dev_from_controller(gc);
     if (!d) return S_OK;
-    void *fid = tt::com_identity(factory) ?: factory;
+    void *fid = safe_com_identity(factory);
     CustomCtl *hit = nullptr;
     {
         tt::ScopedLock l(g_lock);
@@ -1577,9 +1733,12 @@ HRESULT try_get_factory_controller(ICustomGameControllerFactory *factory, IGameC
         }
     }
     if (hit) {
-        hit->gc->AddRef();
-        *out = hit->gc;
+        tt::UnwindUndo d_u(d, [](void *p) { static_cast<Dev *>(p)->release(); }, true);
+        tt::UnwindUndo h_u(hit, [](void *p) { static_cast<CustomCtl *>(p)->release(); }, true);
+        if (tt::com_addref_safe(hit->gc)) *out = hit->gc;
+        h_u.end();
         hit->release();
+        d_u.end();
     }
     d->release();
     return S_OK;

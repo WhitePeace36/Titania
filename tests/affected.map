@@ -13303,3 +13303,11 @@ src/xps.cpp                          ^test_h12_w5d_orpc_sam_1440\b
 src/comsvcs.cpp                      ^test_h12_w5d_orpc_sam_1440\b
 src/rtl_path.cpp                     ^test_h12_w5d_orpc_sam_1440\b
 tests/test_h12_w5d_orpc_sam_1440.c   ^test_h12_w5d_orpc_sam_1440\b
+# test_h12_w5a_gaming_1440: Hunt-12 Wave 5A gaming/hot-path (H12T-3, H12T-4, H12T-5, H12T-8, H12T-19, H12T-20)
+src/dstorage.cpp                     ^test_h12_w5a_gaming_1440\b
+src/wgi.cpp                          ^test_h12_w5a_gaming_1440\b
+src/share.cpp                        ^test_h12_w5a_gaming_1440\b
+src/video_device_handles.cpp         ^test_h12_w5a_gaming_1440\b
+src/d3d10.cpp                        ^test_h12_w5a_gaming_1440\b
+src/etw.cpp                          ^test_h12_w5a_gaming_1440\b
+tests/test_h12_w5a_gaming_1440.c     ^test_h12_w5a_gaming_1440\b

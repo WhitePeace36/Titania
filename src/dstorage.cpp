@@ -15,6 +15,7 @@
 #include "util/str_conv.h"
 #include "util/file_stamp.h"
 #include "util/filetime.h"
+#include "util/fd_io.h"
 #include "util/io_threads.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -2258,10 +2259,11 @@ public:
         char *unix_p = tt_win_to_unix(u8.c_str());
         if (!unix_p) return hr_from_win32(3u /* ERROR_PATH_NOT_FOUND */);
 
-        int fd = open(unix_p, O_RDONLY | O_CLOEXEC);
+        struct stat st = {};
+        int fd = tt_open_regular_ro(unix_p, &st);
         if (fd < 0) {
             int e = errno;
-            DWORD win_err = tt_errno_to_win(e);
+            DWORD win_err = (e == EISDIR) ? 5u /* ERROR_ACCESS_DENIED */ : tt_errno_to_win(e);
             if (e == ENOENT) {
                 /* Distinguish missing file (ERROR_FILE_NOT_FOUND) vs missing parent dir (ERROR_PATH_NOT_FOUND) */
                 std::string pstr(unix_p);
@@ -2279,17 +2281,6 @@ public:
             return hr_from_win32(win_err);
         }
         free(unix_p);
-
-        struct stat st = {};
-        if (fstat(fd, &st) != 0) {
-            int e = errno;
-            close(fd);
-            return hr_from_win32(tt_errno_to_win(e));
-        }
-        if (S_ISDIR(st.st_mode)) {
-            close(fd);
-            return hr_from_win32(5u /* ERROR_ACCESS_DENIED */);
-        }
 
         DsFile *f = new (std::nothrow) DsFile(fd, std::move(wpath));
         if (!f) { close(fd); return E_OUTOFMEMORY; }
