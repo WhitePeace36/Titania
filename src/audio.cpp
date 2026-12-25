@@ -1597,7 +1597,9 @@ public:
             ClientGuard l(lock_);
             if (__builtin_expect(!initialized_, 0)) return AUDCLNT_E_NOT_INITIALIZED;
             if (__builtin_expect(gone_fast_ms(), 0)) return AUDCLNT_E_DEVICE_INVALIDATED;   /* bug: S_OK forever after an unplug (XAudio2 never noticed) */
-            h = held_;   /* render: queued for playback; capture: recorded, not yet read */
+            h = held_;   /* render: queued for playback; capture: complete packets ready to read */
+            if (__builtin_expect(capture_, 0) && period_frames_)
+                h = h < period_frames_ ? 0 : h - h % period_frames_;
         }
         *frames = h;
         return S_OK;
