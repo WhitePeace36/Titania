@@ -10,6 +10,8 @@
 #include "oaidl.h"
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
+#include "util/com_slots.h"
 #include "util/guest_probe.h"
 #include "util/guest_raise.h"
 #include "util/rwlock.h"
@@ -36,7 +38,7 @@ struct DShowBox {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
             tt::IUnknown *u = p;
             delete this;
-            if (u) { tt::AppCall app; u->Release(); }
+            tt::com_release_safe(u);
         }
     }
 };
@@ -135,7 +137,7 @@ static tt::IUnknown *slot_addref(const void *key)
 {
     DShowRef box = slot_pin(key);
     if (!box || !box->p) return nullptr;
-    box->p->AddRef();
+    if (!tt::com_addref_safe(box->p)) return nullptr;
     return box->p;
 }
 } // namespace
@@ -254,10 +256,12 @@ HANDLE thread_start(void (*fn)(void *), void *ctx)
 void thread_join(HANDLE h)
 {
     if (!h) return;
+    tt::UnwindUndo u(h, [](void *p) { w32.CloseHandle((HANDLE)p); }, true);
     /* the thread itself dropped the last reference: it ends after returning */
     if (!tt_process_only_exiter() && (!w32.GetThreadId || w32.GetThreadId(h) != w32.GetCurrentThreadId()))
         while (w32.WaitForSingleObject(h, 10) == 0x102 /* WAIT_TIMEOUT */ && !tt_process_only_exiter())
             tt::answer_sent_messages();   /* it delivers to the program */
+    u.end();
     w32.CloseHandle(h);
 }
 void cond_wait_ms(pthread_cond_t *cond, pthread_mutex_t *lock, DWORD ms)
@@ -291,7 +295,7 @@ void mt_free(AM_MEDIA_TYPE *mt)
 {
     if (!mt || !tt_mem_writable(mt, sizeof *mt)) return;
     if (mt->pbFormat) tt_CoTaskMemFree(mt->pbFormat);
-    if (mt->pUnk && tt_probe_com_iface(mt->pUnk)) { tt::AppCall ac; mt->pUnk->Release(); }
+    tt::com_release_safe(mt->pUnk);
     mt->pbFormat = nullptr; mt->cbFormat = 0; mt->pUnk = nullptr;
 }
 HRESULT mt_copy(AM_MEDIA_TYPE *dst, const AM_MEDIA_TYPE *src)
@@ -300,19 +304,28 @@ HRESULT mt_copy(AM_MEDIA_TYPE *dst, const AM_MEDIA_TYPE *src)
         return E_POINTER;
     AM_MEDIA_TYPE snap;
     memcpy(&snap, src, sizeof snap);
+    if (snap.cbFormat && snap.pbFormat && !tt_mem_readable(snap.pbFormat, snap.cbFormat)) {
+        memset(dst, 0, sizeof *dst);
+        return E_POINTER;
+    }
+    if (snap.pUnk && !tt_probe_com_iface(snap.pUnk, 3, true)) {
+        memset(dst, 0, sizeof *dst);
+        return E_POINTER;
+    }
     if (snap.cbFormat && snap.pbFormat) {
-        if (!tt_mem_readable(snap.pbFormat, snap.cbFormat)) {
-            memset(dst, 0, sizeof *dst);
-            return E_POINTER;
-        }
         /* cbFormat comes from the program: out of memory leaves dst empty (CopyMediaType: E_OUTOFMEMORY) */
         BYTE *fmt = (BYTE *)co_alloc(snap.cbFormat);
         if (!fmt) { *dst = snap; dst->pbFormat = nullptr; dst->cbFormat = 0; dst->pUnk = nullptr; return E_OUTOFMEMORY; }
         memcpy(fmt, snap.pbFormat, snap.cbFormat);
         snap.pbFormat = fmt;
     } else { snap.pbFormat = nullptr; snap.cbFormat = 0; }
+    if (snap.pUnk) {
+        tt::CallRefs refs;
+        if (snap.pbFormat) refs.hold(snap.pbFormat, [](void *p) { tt_CoTaskMemFree(p); });
+        tt::com_addref_safe(snap.pUnk);
+        if (snap.pbFormat) refs.give(snap.pbFormat);
+    }
     *dst = snap;
-    if (dst->pUnk) dst->pUnk->AddRef();
     return S_OK;
 }
 AM_MEDIA_TYPE *mt_dup(const AM_MEDIA_TYPE *src)
@@ -332,7 +345,10 @@ bool mt_match(const AM_MEDIA_TYPE *p, const AM_MEDIA_TYPE *f)
     if (!(p->subtype == GUID_NULL_) && !(p->subtype == f->subtype)) return false;
     if (!(p->formattype == GUID_NULL_)) {
         if (!(p->formattype == f->formattype)) return false;
-        if (p->cbFormat && p->pbFormat && (p->cbFormat != f->cbFormat || memcmp(p->pbFormat, f->pbFormat, p->cbFormat))) return false;
+        if (p->cbFormat && p->pbFormat &&
+            (p->cbFormat != f->cbFormat || !f->pbFormat ||
+             !tt_mem_readable(p->pbFormat, p->cbFormat) || !tt_mem_readable(f->pbFormat, f->cbFormat) ||
+             memcmp(p->pbFormat, f->pbFormat, p->cbFormat))) return false;
     }
     return true;
 }
@@ -484,7 +500,7 @@ public:
         if (size >= offsetof(AM_SAMPLE2_PROPERTIES, dwStreamId)) { start_ = pr.tStart; end_ = pr.tStop; }
         return S_OK;
     }
-    void reset() { flags_ = 0; start_ = 0; end_ = 0; mtime_ = false; mt_delete(mt_); mt_ = nullptr; }
+    AM_MEDIA_TYPE *reset_detach() { flags_ = 0; start_ = 0; end_ = 0; mtime_ = false; AM_MEDIA_TYPE *m = mt_; mt_ = nullptr; return m; }
 };
 
 class Allocator final : public tt::AggCom<Allocator, IMemAllocator_> {
@@ -495,7 +511,7 @@ public:
     bool committed_ = false, decommit_pending_ = false;
     std::vector<Sample *> all_, free_;
     std::vector<BYTE *> mem_;
-    ~Allocator() { free_buffers(); pthread_cond_destroy(&cond_); pthread_mutex_destroy(&lock_); }
+    ~Allocator() { destroy_buffers(all_, mem_); free_.clear(); pthread_cond_destroy(&cond_); pthread_mutex_destroy(&lock_); }
     /* guard bytes after each buffer: a filter writing past its sample is reported (fatal with TITANIA_STRICT) */
     static constexpr size_t GUARD = 16;
     static constexpr BYTE GUARD_BYTE = 0xFD;
@@ -510,12 +526,18 @@ public:
             }
     }
     HRESULT inner_qi(const GUID &iid, void **out) { return qi(iid, out, { &IID_IMemAllocator }); }
-    void free_buffers()
+    void detach_buffers_locked(std::vector<Sample *> &old_all, std::vector<BYTE *> &old_mem)
     {
-        for (Sample *s : all_) delete s;
-        for (BYTE *m : mem_) free(m);
+        old_all.insert(old_all.end(), all_.begin(), all_.end());
+        old_mem.insert(old_mem.end(), mem_.begin(), mem_.end());
         all_.clear(); free_.clear(); mem_.clear();
         decommit_pending_ = false;
+    }
+    static void destroy_buffers(std::vector<Sample *> &old_all, std::vector<BYTE *> &old_mem)
+    {
+        for (Sample *s : old_all) delete s;
+        for (BYTE *m : old_mem) free(m);
+        old_all.clear(); old_mem.clear();
     }
     HRESULT WINAPI SetProperties(ALLOCATOR_PROPERTIES *req, ALLOCATOR_PROPERTIES *actual) override
     {
@@ -558,53 +580,78 @@ public:
     }
     HRESULT WINAPI Commit() override
     {
-        tt::ScopedLock l(lock_);
-        if (committed_) return S_OK;
-        if (props_.cBuffers <= 0 || props_.cbBuffer <= 0) return VFW_E_SIZENOTSET;
-        if (decommit_pending_ && all_.size() != free_.size()) { committed_ = true; decommit_pending_ = false; return S_OK; }
-        free_buffers();
-        for (LONG i = 0; i < props_.cBuffers; i++) {
-            uint64_t n64 = (uint64_t)props_.cbBuffer + (uint64_t)props_.cbPrefix + (uint64_t)props_.cbAlign + GUARD;
-            if (props_.cbAlign <= 0 || props_.cbPrefix < 0 || n64 > SIZE_MAX) { free_buffers(); return E_OUTOFMEMORY; }
-            size_t n = (size_t)n64;
-            BYTE *m = (BYTE *)calloc(1, n);
-            if (!m) { free_buffers(); return E_OUTOFMEMORY; }
-            mem_.push_back(m);
-            uintptr_t p = ((uintptr_t)m + (size_t)props_.cbPrefix + (size_t)props_.cbAlign - 1) / (size_t)props_.cbAlign * (size_t)props_.cbAlign;
-            memset((BYTE *)p + props_.cbBuffer, GUARD_BYTE, GUARD);
-            Sample *s = new (std::nothrow) Sample(this, (BYTE *)p, props_.cbBuffer);
-            if (!s) { free_buffers(); return E_OUTOFMEMORY; }
-            all_.push_back(s); free_.push_back(s);
+        std::vector<Sample *> old_all;
+        std::vector<BYTE *> old_mem;
+        HRESULT hr = S_OK;
+        {
+            tt::ScopedLock l(lock_);
+            if (committed_) return S_OK;
+            if (props_.cBuffers <= 0 || props_.cbBuffer <= 0) return VFW_E_SIZENOTSET;
+            if (decommit_pending_ && all_.size() != free_.size()) { committed_ = true; decommit_pending_ = false; return S_OK; }
+            detach_buffers_locked(old_all, old_mem);
+            for (LONG i = 0; i < props_.cBuffers; i++) {
+                uint64_t n64 = (uint64_t)props_.cbBuffer + (uint64_t)props_.cbPrefix + (uint64_t)props_.cbAlign + GUARD;
+                if (props_.cbAlign <= 0 || props_.cbPrefix < 0 || n64 > SIZE_MAX) { detach_buffers_locked(old_all, old_mem); hr = E_OUTOFMEMORY; break; }
+                size_t n = (size_t)n64;
+                BYTE *m = (BYTE *)calloc(1, n);
+                if (!m) { detach_buffers_locked(old_all, old_mem); hr = E_OUTOFMEMORY; break; }
+                mem_.push_back(m);
+                uintptr_t p = ((uintptr_t)m + (size_t)props_.cbPrefix + (size_t)props_.cbAlign - 1) / (size_t)props_.cbAlign * (size_t)props_.cbAlign;
+                memset((BYTE *)p + props_.cbBuffer, GUARD_BYTE, GUARD);
+                Sample *s = new (std::nothrow) Sample(this, (BYTE *)p, props_.cbBuffer);
+                if (!s) { detach_buffers_locked(old_all, old_mem); hr = E_OUTOFMEMORY; break; }
+                all_.push_back(s); free_.push_back(s);
+            }
+            if (hr == S_OK) committed_ = true;
         }
-        committed_ = true;
-        return S_OK;
+        destroy_buffers(old_all, old_mem);
+        return hr;
     }
     HRESULT WINAPI Decommit() override
     {
-        tt::ScopedLock l(lock_);
-        if (!committed_) return S_OK;
-        committed_ = false;
-        if (all_.size() == free_.size()) free_buffers();
-        else decommit_pending_ = true;   /* freed when the last sample comes back */
-        pthread_cond_broadcast(&cond_);
+        std::vector<Sample *> old_all;
+        std::vector<BYTE *> old_mem;
+        {
+            tt::ScopedLock l(lock_);
+            if (!committed_) return S_OK;
+            committed_ = false;
+            if (all_.size() == free_.size()) detach_buffers_locked(old_all, old_mem);
+            else decommit_pending_ = true;   /* freed when the last sample comes back */
+            pthread_cond_broadcast(&cond_);
+        }
+        destroy_buffers(old_all, old_mem);
         return S_OK;
     }
     HRESULT WINAPI GetBuffer(IMediaSample_ **out, REFERENCE_TIME *, REFERENCE_TIME *, DWORD flags) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
-        pthread_mutex_lock(&lock_);
-        while (committed_ && free_.empty()) {
-            if (flags & 4 /* AM_GBF_NOWAIT */) { pthread_mutex_unlock(&lock_); return VFW_E_TIMEOUT; }
-            pthread_cond_wait(&cond_, &lock_);
+        /* Take allocator reference off-lock: when aggregated, AddRef invokes guest outer_->AddRef(). */
+        AddRef();
+        Sample *s = nullptr;
+        AM_MEDIA_TYPE *old_mt = nullptr;
+        HRESULT hr = S_OK;
+        {
+            tt::ScopedLock l(lock_);
+            while (committed_ && free_.empty() && !tt_process_only_exiter()) {
+                if (flags & 4 /* AM_GBF_NOWAIT */) { hr = VFW_E_TIMEOUT; break; }
+                pthread_cond_wait(&cond_, &lock_);
+            }
+            if (hr == S_OK && (!committed_ || free_.empty())) hr = VFW_E_NOT_COMMITTED;
+            if (hr == S_OK) {
+                s = free_.back();
+                free_.pop_back();
+                old_mt = s->reset_detach();
+                s->refs_ = 1;
+            }
         }
-        if (!committed_) { pthread_mutex_unlock(&lock_); return VFW_E_NOT_COMMITTED; }
-        Sample *s = free_.back();
-        free_.pop_back();
-        s->reset();
-        s->refs_ = 1;
-        AddRef();   /* an outstanding sample keeps its allocator */
-        pthread_mutex_unlock(&lock_);
+        if (hr < 0) { Release(); return hr; }
+        if (old_mt) {
+            tt::CallRefs refs;
+            refs.hold(s);
+            mt_delete(old_mt);
+            refs.give(s);
+        }
         *out = s;
         return S_OK;
     }
@@ -613,13 +660,22 @@ public:
         if (!smp) return E_POINTER;
         Sample *s = (Sample *)smp;
         check_guard(s);
-        pthread_mutex_lock(&lock_);
-        free_.push_back(s);
-        bool decommit_done = decommit_pending_ && free_.size() == all_.size();
-        if (decommit_done) free_buffers();
-        if (decommit_done) pthread_cond_broadcast(&cond_);
-        else pthread_cond_signal(&cond_);
-        pthread_mutex_unlock(&lock_);
+        std::vector<Sample *> old_all;
+        std::vector<BYTE *> old_mem;
+        {
+            tt::ScopedLock l(lock_);
+            free_.push_back(s);
+            bool decommit_done = decommit_pending_ && free_.size() == all_.size();
+            if (decommit_done) detach_buffers_locked(old_all, old_mem);
+            if (decommit_done) pthread_cond_broadcast(&cond_);
+            else pthread_cond_signal(&cond_);
+        }
+        if (!old_all.empty() || !old_mem.empty()) {
+            tt::CallRefs refs;
+            refs.hold(static_cast<IMemAllocator_ *>(this));
+            destroy_buffers(old_all, old_mem);
+            return S_OK;
+        }
         Release();
         return S_OK;
     }
@@ -910,15 +966,18 @@ ULONG BasePin::Release() { return filter_->Release(); }
 HRESULT BasePin::Disconnect()
 {
     DShowRef peer_box;
+    AM_MEDIA_TYPE old_mt = {};
     {
         tt::UnwindLock l(filter_->lock_);
         if (filter_->state_ != State_Stopped) return VFW_E_NOT_STOPPED;
         if (!peer_) return S_FALSE;
         peer_ = nullptr;
         peer_box = slot_take(&peer_);
-        mt_free(&mt_); memset(&mt_, 0, sizeof mt_);
+        old_mt = mt_; memset(&mt_, 0, sizeof mt_);
         on_disconnect();
     }
+    if (old_mt.pUnk) weak_drain(&mt_);
+    mt_free(&old_mt);
     peer_box.reset();
     return S_OK;
 }
@@ -931,10 +990,55 @@ HRESULT BasePin::ConnectedTo(IPin_ **pin)
 }
 HRESULT BasePin::ConnectionMediaType(AM_MEDIA_TYPE *mt)
 {
-    if (!mt) return E_POINTER;
-    tt::UnwindLock l(filter_->lock_);
-    if (!peer_) { memset(mt, 0, sizeof *mt); return VFW_E_NOT_CONNECTED; }
-    return mt_copy(mt, &mt_);
+    if (!mt || !tt_mem_writable(mt, sizeof *mt)) return E_POINTER;
+    AM_MEDIA_TYPE snap = {};
+    tt::UnwindUndo u(nullptr, weak_pin_undo, true);
+    WeakStripe *st = nullptr;
+    HRESULT pre_hr = S_OK;
+    {
+        tt::ScopedLock l(filter_->lock_);
+        if (!peer_) { pre_hr = VFW_E_NOT_CONNECTED; }
+        else {
+            snap = mt_;
+            if (snap.cbFormat && snap.pbFormat) {
+                BYTE *fmt = (BYTE *)co_alloc(snap.cbFormat);
+                if (!fmt) {
+                    snap.pbFormat = nullptr; snap.cbFormat = 0; snap.pUnk = nullptr;
+                    pre_hr = E_OUTOFMEMORY;
+                } else {
+                    memcpy(fmt, snap.pbFormat, snap.cbFormat);
+                    snap.pbFormat = fmt;
+                }
+            } else {
+                snap.pbFormat = nullptr; snap.cbFormat = 0;
+            }
+            if (pre_hr == S_OK && snap.pUnk) st = weak_pin_enter(&mt_, u);
+        }
+    }
+    if (pre_hr < 0) {
+        if (pre_hr == VFW_E_NOT_CONNECTED) memset(mt, 0, sizeof *mt);
+        else *mt = snap;
+        return pre_hr;
+    }
+    if (snap.pUnk) {
+        if (!st) {
+            if (snap.pbFormat) tt_CoTaskMemFree(snap.pbFormat);
+            memset(mt, 0, sizeof *mt);
+            return E_OUTOFMEMORY;
+        }
+        tt::CallRefs refs;
+        if (snap.pbFormat) refs.hold(snap.pbFormat, [](void *p) { tt_CoTaskMemFree(p); });
+        if (!tt_probe_com_iface(snap.pUnk, 3, true)) {
+            weak_pin_leave(st, u);
+            memset(mt, 0, sizeof *mt);
+            return E_POINTER;
+        }
+        tt::com_addref_safe(snap.pUnk);
+        weak_pin_leave(st, u);
+        if (snap.pbFormat) refs.give(snap.pbFormat);
+    }
+    *mt = snap;
+    return S_OK;
 }
 HRESULT BasePin::QueryPinInfo(PIN_INFO *info)
 {
@@ -963,55 +1067,70 @@ static void connect_unwound(void *self)
     if (tt_unwind_ending) return;   /* (Release is the program's) */
     BasePin *p = (BasePin *)self;
     DShowRef drop;
+    AM_MEDIA_TYPE old_mt = {};
     IMemInputPin_ *input = nullptr;
     {
         tt::UnwindLock l(p->filter_->lock_);
         p->peer_ = nullptr;
         drop = slot_take(&p->peer_);
-        mt_free(&p->mt_); memset(&p->mt_, 0, sizeof p->mt_);
+        old_mt = p->mt_; memset(&p->mt_, 0, sizeof p->mt_);
         if (p->dir_ == PINDIR_OUTPUT) { input = ((OutputPin *)p)->input_; ((OutputPin *)p)->input_ = nullptr; }
     }
-    if (input) input->Release();
+    if (old_mt.pUnk) weak_drain(&p->mt_);
+    mt_free(&old_mt);
+    tt::com_release_safe(input);
 }
 HRESULT OutputPin::try_connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt)
 {
+    if (!mt || !tt_mem_readable(mt, sizeof *mt)) return E_POINTER;
+    if (!tt_probe_com_slots(receiver, { 4, 5 })) return E_POINTER;
     if (check_type(mt) != S_OK) return VFW_E_TYPE_NOT_ACCEPTED;
-    receiver->AddRef();
+    tt::CallRefs refs;
+    if (!tt::com_addref_safe(receiver)) return E_POINTER;
+    refs.hold(receiver, [](void *p) { tt::com_release_safe((IPin_ *)p); });
+    AM_MEDIA_TYPE mt_local = {};
+    HRESULT mhr = mt_copy(&mt_local, mt);
+    if (mhr < 0) return mhr;
     auto pbox = slot_make(receiver);
-    if (!pbox) { receiver->Release(); return E_OUTOFMEMORY; }
+    if (!pbox) { mt_free(&mt_local); return E_OUTOFMEMORY; }
+    refs.give(receiver);
     DShowRef prev;
     HRESULT pre_hr = S_OK;
     {
-        tt::UnwindLock l(filter_->lock_);
+        tt::ScopedLock l(filter_->lock_);
         if (peer_) pre_hr = VFW_E_ALREADY_CONNECTED;
         else if (filter_->state_ != State_Stopped) pre_hr = VFW_E_NOT_STOPPED;
-        else if (mt_copy(&mt_, mt) < 0) { memset(&mt_, 0, sizeof mt_); pre_hr = E_OUTOFMEMORY; }
         else {
+            mt_ = mt_local;
+            memset(&mt_local, 0, sizeof mt_local);
             peer_ = receiver;
             prev = slot_swap(&peer_, std::move(pbox));
         }
     }
-    if (pre_hr < 0) return pre_hr;
+    if (pre_hr < 0) { mt_free(&mt_local); pbox.reset(); return pre_hr; }
     prev.reset();
     HRESULT hr;
     {
         tt_unwind_entry u(static_cast<BasePin *>(this), connect_unwound);
-        hr = receiver->ReceiveConnection(this, mt);
+        { tt::AppCall app; hr = receiver->ReceiveConnection(this, mt); }
         if (hr >= 0) {
             hr = on_connect(receiver);
-            if (hr < 0) receiver->Disconnect();
+            if (hr < 0) { tt::AppCall app; receiver->Disconnect(); }
         }
     }
     if (hr < 0) {
         DShowRef drop;
+        AM_MEDIA_TYPE old_mt = {};
         {
-            tt::UnwindLock l(filter_->lock_);
+            tt::ScopedLock l(filter_->lock_);
             if (peer_ == receiver) {
                 peer_ = nullptr;
                 drop = slot_take(&peer_);
-                mt_free(&mt_); memset(&mt_, 0, sizeof mt_);
+                old_mt = mt_; memset(&mt_, 0, sizeof mt_);
             }
         }
+        if (old_mt.pUnk) weak_drain(&mt_);
+        mt_free(&old_mt);
         drop.reset();
         return hr;
     }
@@ -1019,28 +1138,44 @@ HRESULT OutputPin::try_connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt)
 }
 HRESULT OutputPin::Connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt)
 {
-    if (!receiver) return E_POINTER;
+    if (!receiver || !tt_probe_com_slots(receiver, { 9 })) return E_POINTER;
+    if (mt && !tt_mem_readable(mt, sizeof *mt)) return E_POINTER;
     {
         tt::ScopedLock l(filter_->lock_);
         if (peer_) return VFW_E_ALREADY_CONNECTED;
         if (filter_->state_ != State_Stopped) return VFW_E_NOT_STOPPED;
     }
     PIN_DIRECTION d;
-    if (receiver->QueryDirection(&d) >= 0 && d != PINDIR_INPUT) return VFW_E_INVALID_DIRECTION;
+    HRESULT dhr;
+    { tt::AppCall app; dhr = receiver->QueryDirection(&d); }
+    if (dhr >= 0 && d != PINDIR_INPUT) return VFW_E_INVALID_DIRECTION;
     /* CBasePin::Connect: only majortype==GUID_NULL or formattype==GUID_NULL is partial; subtype==GUID_NULL can be complete */
     if (mt && !(mt->majortype == GUID_NULL_) && !(mt->formattype == GUID_NULL_))
         return try_connect(receiver, mt);
     HRESULT res = VFW_E_NO_ACCEPTABLE_TYPES;
     IEnumMediaTypes_ *e = nullptr;
-    if (receiver->EnumMediaTypes(&e) >= 0 && e) {
-        AM_MEDIA_TYPE *t;
-        ULONG got;
-        while (e->Next(1, &t, &got) == S_OK && got == 1) {
-            HRESULT hr = mt_match(mt, t) && check_type(t) == S_OK ? try_connect(receiver, t) : VFW_E_TYPE_NOT_ACCEPTED;
-            mt_delete(t);
-            if (hr >= 0) { res = hr; break; }
+    HRESULT ehr = E_NOTIMPL;
+    if (tt_probe_com_slots(receiver, { 12 })) {
+        tt::AppCall app;
+        ehr = receiver->EnumMediaTypes(&e);
+    }
+    if (ehr >= 0 && e) {
+        tt::CallRefs erefs;
+        erefs.hold(e, [](void *p) { tt::com_release_safe((IEnumMediaTypes_ *)p); });
+        if (tt_probe_com_slots(e, { 3 })) {
+            for (;;) {
+                AM_MEDIA_TYPE *t = nullptr;
+                ULONG got = 0;
+                HRESULT nhr;
+                { tt::AppCall app; nhr = e->Next(1, &t, &got); }
+                if (nhr != S_OK || got != 1) break;
+                if (!t || !tt_mem_readable(t, sizeof *t)) continue;
+                erefs.hold(t, [](void *p) { mt_delete((AM_MEDIA_TYPE *)p); });
+                HRESULT hr = mt_match(mt, t) && check_type(t) == S_OK ? try_connect(receiver, t) : VFW_E_TYPE_NOT_ACCEPTED;
+                erefs.undo(t);
+                if (hr >= 0) { res = hr; break; }
+            }
         }
-        e->Release();
     }
     if (res < 0) {
         for (int i = 0;; i++) {
@@ -1055,28 +1190,64 @@ HRESULT OutputPin::Connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt)
 }
 HRESULT OutputPin::on_connect(IPin_ *peer)
 {
-    if (peer->QueryInterface(IID_IMemInputPin, (void **)&input_) < 0) { input_ = nullptr; return E_NOINTERFACE; }
-    ALLOCATOR_PROPERTIES req = {}, theirs = {}, act;
+    if (!peer || !tt_probe_com_iface(peer, 3, true)) return E_POINTER;
+    IMemInputPin_ *inp = nullptr;
+    HRESULT qhr;
+    { tt::AppCall app; qhr = peer->QueryInterface(IID_IMemInputPin, (void **)&inp); }
+    if (qhr < 0 || !inp) { input_ = nullptr; return E_NOINTERFACE; }
+    tt::CallRefs refs;
+    refs.hold(inp, [](void *p) { tt::com_release_safe((IMemInputPin_ *)p); });
+    if (!tt_probe_com_slots(inp, { 3, 4, 5 })) return E_NOINTERFACE;
+    ALLOCATOR_PROPERTIES req = {}, theirs = {}, act = {};
     buffer_props(&req);
-    if (input_->GetAllocatorRequirements(&theirs) >= 0) {
+    HRESULT rhr;
+    { tt::AppCall app; rhr = inp->GetAllocatorRequirements(&theirs); }
+    if (rhr >= 0) {
         if (theirs.cBuffers > req.cBuffers) req.cBuffers = theirs.cBuffers;
         if (theirs.cbAlign > req.cbAlign) req.cbAlign = theirs.cbAlign;
         if (theirs.cbPrefix > req.cbPrefix) req.cbPrefix = theirs.cbPrefix;
     }
     if (req.cbAlign <= 0) req.cbAlign = 1;
     IMemAllocator_ *a = nullptr;
-    tt::CallRefs refs;
-    if (input_->GetAllocator(&a) >= 0 && a) {
-        refs.hold(a);
-        if (a->SetProperties(&req, &act) >= 0 && act.cbBuffer >= req.cbBuffer && input_->NotifyAllocator(a, FALSE) >= 0) { refs.give(a); alloc_ = a; return S_OK; }
+    HRESULT ghr;
+    { tt::AppCall app; ghr = inp->GetAllocator(&a); }
+    if (ghr >= 0 && a) {
+        refs.hold(a, [](void *p) { tt::com_release_safe((IMemAllocator_ *)p); });
+        if (tt_probe_com_slots(a, { 3 })) {
+            HRESULT shr, nhr = E_FAIL;
+            { tt::AppCall app; shr = a->SetProperties(&req, &act); }
+            if (shr >= 0 && act.cbBuffer >= req.cbBuffer) {
+                tt::AppCall app;
+                nhr = inp->NotifyAllocator(a, FALSE);
+            }
+            if (nhr >= 0) {
+                refs.give(a);
+                refs.give(inp);
+                input_ = inp;
+                alloc_ = a;
+                return S_OK;
+            }
+        }
         refs.undo(a);
     }
-    if (create_mem_allocator(&a) >= 0) {
-        refs.hold(a);
-        if (a->SetProperties(&req, &act) >= 0 && input_->NotifyAllocator(a, FALSE) >= 0) { refs.give(a); alloc_ = a; return S_OK; }
+    a = nullptr;
+    if (create_mem_allocator(&a) >= 0 && a) {
+        refs.hold(a, [](void *p) { tt::com_release_safe((IMemAllocator_ *)p); });
+        HRESULT shr = a->SetProperties(&req, &act), nhr = E_FAIL;
+        if (shr >= 0) {
+            tt::AppCall app;
+            nhr = inp->NotifyAllocator(a, FALSE);
+        }
+        if (nhr >= 0) {
+            refs.give(a);
+            refs.give(inp);
+            input_ = inp;
+            alloc_ = a;
+            return S_OK;
+        }
         refs.undo(a);
     }
-    input_->Release(); input_ = nullptr;
+    input_ = nullptr;
     return VFW_E_NO_ALLOCATOR;
 }
 HRESULT OutputPin::Disconnect()
@@ -1084,6 +1255,7 @@ HRESULT OutputPin::Disconnect()
     IMemAllocator_ *alloc = nullptr;
     IMemInputPin_ *input = nullptr;
     DShowRef peer_box;
+    AM_MEDIA_TYPE old_mt = {};
     {
         tt::UnwindLock l(filter_->lock_);
         if (filter_->state_ != State_Stopped) return VFW_E_NOT_STOPPED;
@@ -1092,16 +1264,21 @@ HRESULT OutputPin::Disconnect()
         input = input_; input_ = nullptr;
         peer_ = nullptr;
         peer_box = slot_take(&peer_);
-        mt_free(&mt_); memset(&mt_, 0, sizeof mt_);
+        old_mt = mt_; memset(&mt_, 0, sizeof mt_);
         on_disconnect();
     }
+    if (old_mt.pUnk) weak_drain(&mt_);
+    mt_free(&old_mt);
     if (alloc) {
         weak_drain(&alloc_);
-        tt::AppCall app;
-        alloc->Decommit();
-        alloc->Release();
+        tt::CallRefs refs;
+        refs.hold(alloc, [](void *p) { tt::com_release_safe((IMemAllocator_ *)p); });
+        if (tt_probe_com_slots(alloc, { 6 })) {
+            tt::AppCall app;
+            alloc->Decommit();
+        }
     }
-    if (input) input->Release();
+    tt::com_release_safe(input);
     peer_box.reset();
     return S_OK;
 }
@@ -1195,40 +1372,50 @@ HRESULT InputPin::query_extra(const GUID &iid, void **out)
 }
 HRESULT InputPin::ReceiveConnection(IPin_ *connector, const AM_MEDIA_TYPE *mt)
 {
-    if (!connector || !mt) return E_POINTER;
+    if (!connector || !mt || !tt_mem_readable(mt, sizeof *mt) || !tt_probe_com_slots(connector, { 9 })) return E_POINTER;
+    {
+        tt::ScopedLock l(filter_->lock_);
+        if (peer_) return VFW_E_ALREADY_CONNECTED;
+        if (filter_->state_ != State_Stopped) return VFW_E_NOT_STOPPED;
+    }
     tt::CallRefs refs;
-    connector->AddRef();
-    refs.hold(connector);
+    if (!tt::com_addref_safe(connector)) return E_POINTER;
+    refs.hold(connector, [](void *p) { tt::com_release_safe((IPin_ *)p); });
+    PIN_DIRECTION d;
+    HRESULT dhr;
+    { tt::AppCall app; dhr = connector->QueryDirection(&d); }
+    if (dhr >= 0 && d != PINDIR_OUTPUT) return VFW_E_INVALID_DIRECTION;
+    AM_MEDIA_TYPE mt_local = {};
+    HRESULT mhr = mt_copy(&mt_local, mt);
+    if (mhr < 0) return mhr;
     DShowRef drop, failed;
+    AM_MEDIA_TYPE old_mt = {};
     HRESULT hr = S_OK;
     {
         tt::UnwindLock l(filter_->lock_);
         if (peer_) hr = VFW_E_ALREADY_CONNECTED;
         else if (filter_->state_ != State_Stopped) hr = VFW_E_NOT_STOPPED;
         else {
-            PIN_DIRECTION d;
-            HRESULT dhr;
-            { tt::AppCall app; dhr = connector->QueryDirection(&d); }
-            if (dhr >= 0 && d != PINDIR_OUTPUT) hr = VFW_E_INVALID_DIRECTION;
+            HRESULT chk = check_type(mt);
+            if (chk != S_OK) hr = chk < 0 ? chk : VFW_E_TYPE_NOT_ACCEPTED;
+            else if (auto pbox = slot_make(connector); !pbox) hr = E_OUTOFMEMORY;
             else {
-                HRESULT chk = check_type(mt);
-                if (chk != S_OK) hr = chk < 0 ? chk : VFW_E_TYPE_NOT_ACCEPTED;
-                else if (mt_copy(&mt_, mt) < 0) { memset(&mt_, 0, sizeof mt_); hr = E_OUTOFMEMORY; }
-                else if (auto pbox = slot_make(connector); !pbox) { mt_free(&mt_); memset(&mt_, 0, sizeof mt_); hr = E_OUTOFMEMORY; }
-                else {
-                    refs.give(connector);
-                    peer_ = connector;
-                    drop = slot_swap(&peer_, std::move(pbox));
-                    { tt_unwind_entry u(static_cast<BasePin *>(this), connect_unwound); hr = on_connect(connector); }
-                    if (hr < 0) {
-                        peer_ = nullptr;
-                        failed = slot_take(&peer_);
-                        mt_free(&mt_); memset(&mt_, 0, sizeof mt_);
-                    }
+                refs.give(connector);
+                mt_ = mt_local; memset(&mt_local, 0, sizeof mt_local);
+                peer_ = connector;
+                drop = slot_swap(&peer_, std::move(pbox));
+                { tt_unwind_entry u(static_cast<BasePin *>(this), connect_unwound); hr = on_connect(connector); }
+                if (hr < 0) {
+                    peer_ = nullptr;
+                    failed = slot_take(&peer_);
+                    old_mt = mt_; memset(&mt_, 0, sizeof mt_);
                 }
             }
         }
     }
+    mt_free(&mt_local);
+    if (old_mt.pUnk) weak_drain(&mt_);
+    mt_free(&old_mt);
     failed.reset();
     drop.reset();
     return hr;
@@ -1237,6 +1424,7 @@ HRESULT InputPin::Disconnect()
 {
     DShowRef alloc_box;
     DShowRef peer_box;
+    AM_MEDIA_TYPE old_mt = {};
     {
         tt::UnwindLock l(filter_->lock_);
         if (filter_->state_ != State_Stopped) return VFW_E_NOT_STOPPED;
@@ -1245,9 +1433,11 @@ HRESULT InputPin::Disconnect()
         alloc_box = slot_take(&alloc_);
         peer_ = nullptr;
         peer_box = slot_take(&peer_);
-        mt_free(&mt_); memset(&mt_, 0, sizeof mt_);
+        old_mt = mt_; memset(&mt_, 0, sizeof mt_);
         on_disconnect();
     }
+    if (old_mt.pUnk) weak_drain(&mt_);
+    mt_free(&old_mt);
     alloc_box.reset();
     peer_box.reset();
     return S_OK;
@@ -1257,6 +1447,7 @@ HRESULT input_pin_dynamic_disconnect(InputPin *pin)
     if (!pin) return E_FAIL;
     DShowRef alloc_box;
     DShowRef peer_box;
+    AM_MEDIA_TYPE old_mt = {};
     {
         tt::UnwindLock l(pin->filter_->lock_);
         if (!pin->peer_) return S_FALSE;
@@ -1264,9 +1455,11 @@ HRESULT input_pin_dynamic_disconnect(InputPin *pin)
         alloc_box = slot_take(&pin->alloc_);
         pin->peer_ = nullptr;
         peer_box = slot_take(&pin->peer_);
-        mt_free(&pin->mt_); memset(&pin->mt_, 0, sizeof pin->mt_);
+        old_mt = pin->mt_; memset(&pin->mt_, 0, sizeof pin->mt_);
         pin->on_disconnect();
     }
+    if (old_mt.pUnk) weak_drain(&pin->mt_);
+    mt_free(&old_mt);
     alloc_box.reset();
     peer_box.reset();
     return S_OK;
@@ -1349,7 +1542,9 @@ HRESULT BaseFilter::Stop()
     if (state_ == State_Stopped) return S_OK;
     /* inactive pins: blocked GetBuffer calls fail, streaming threads end */
     for (BasePin *p : pins_) {
-        if (p->dir_ == PINDIR_OUTPUT && ((OutputPin *)p)->alloc_) { tt::AppCall app; ((OutputPin *)p)->alloc_->Decommit(); }
+        if (p->dir_ == PINDIR_OUTPUT && ((OutputPin *)p)->alloc_ && tt_probe_com_slots(((OutputPin *)p)->alloc_, { 6 })) {
+            tt::AppCall app; ((OutputPin *)p)->alloc_->Decommit();
+        }
     }
     HRESULT hr = on_stop();
     state_ = State_Stopped;
@@ -1363,13 +1558,17 @@ HRESULT BaseFilter::Pause()
     bool from_stop = state_ == State_Stopped;
     if (from_stop)
         for (BasePin *p : pins_) {
-            if (p->dir_ == PINDIR_OUTPUT && ((OutputPin *)p)->alloc_) { tt::AppCall app; ((OutputPin *)p)->alloc_->Commit(); }
+            if (p->dir_ == PINDIR_OUTPUT && ((OutputPin *)p)->alloc_ && tt_probe_com_slots(((OutputPin *)p)->alloc_, { 5 })) {
+                tt::AppCall app; ((OutputPin *)p)->alloc_->Commit();
+            }
         }
     HRESULT hr = on_pause();
     if (hr < 0) {   /* the state stays as it was (strmbase: only a successful transition changes it) */
         if (from_stop)
             for (BasePin *p : pins_) {
-                if (p->dir_ == PINDIR_OUTPUT && ((OutputPin *)p)->alloc_) { tt::AppCall app; ((OutputPin *)p)->alloc_->Decommit(); }
+                if (p->dir_ == PINDIR_OUTPUT && ((OutputPin *)p)->alloc_ && tt_probe_com_slots(((OutputPin *)p)->alloc_, { 6 })) {
+                    tt::AppCall app; ((OutputPin *)p)->alloc_->Decommit();
+                }
             }
         return hr;
     }
@@ -1412,9 +1611,10 @@ HRESULT BaseFilter::SetSyncSource(IReferenceClock_ *clock)
 {
     DShowRef cbox;
     if (clock) {
-        clock->AddRef();
+        if (!tt_probe_com_iface(clock, 3, true)) return E_POINTER;
+        tt::com_addref_safe(clock);
         cbox = slot_make(clock);
-        if (!cbox) { clock->Release(); return E_OUTOFMEMORY; }
+        if (!cbox) { tt::com_release_safe(clock); return E_OUTOFMEMORY; }
     }
     DShowRef old;
     {
@@ -1516,9 +1716,17 @@ IMediaSeeking_ *PassThruSeeking::up()
     IPin_ *peer = nullptr;
     pin_->ConnectedTo(&peer);
     if (!peer) return nullptr;
+    tt::CallRefs refs;
+    refs.hold(peer, [](void *p) { tt::com_release_safe((IPin_ *)p); });
+    if (!tt_probe_com_iface(peer, 3, true)) return nullptr;
     IMediaSeeking_ *s = nullptr;
-    if (peer->QueryInterface(IID_IMediaSeeking, (void **)&s) < 0) s = nullptr;
-    peer->Release();
+    HRESULT qhr;
+    { tt::AppCall app; qhr = peer->QueryInterface(IID_IMediaSeeking, (void **)&s); }
+    if (qhr < 0 || !s) return nullptr;
+    if (!tt_probe_com_iface(s, 20, false) || !tt_probe_com_iface(s, 3, true)) {
+        tt::com_release_safe(s);
+        return nullptr;
+    }
     return s;
 }
 HRESULT WINAPI PassThruSeeking::GetCurrentPosition(LONGLONG *c)
@@ -1533,8 +1741,11 @@ HRESULT WINAPI PassThruSeeking::GetCurrentPosition(LONGLONG *c)
     }
     IMediaSeeking_ *s = up();
     if (!s) return E_NOTIMPL;
-    HRESULT hr = s->GetCurrentPosition(c);
-    s->Release();
+    tt::CallRefs refs;
+    refs.hold(s, [](void *p) { tt::com_release_safe((IMediaSeeking_ *)p); });
+    if (!tt_probe_com_slots(s, { 12 })) return E_POINTER;
+    HRESULT hr;
+    { tt::AppCall app; hr = s->GetCurrentPosition(c); }
     return hr;
 }
 
@@ -1653,19 +1864,48 @@ void Renderer::eos_thread_proc(void *arg)
     REFERENCE_TIME target = ctx->target;
     delete ctx;
     bool send = false;
-    pthread_mutex_lock(&r->lock_);
-    while (r->eos_gen_ == gen && r->state_ == State_Running && r->eos_ && !r->flushing_ && !r->complete_sent_) {
-        if (!r->clock_) { send = true; break; }
-        REFERENCE_TIME now = r->stream_now();
+    for (;;) {
+        DShowRef clk;
+        REFERENCE_TIME start = 0;
+        {
+            tt::ScopedLock l(r->lock_);
+            if (!(r->eos_gen_ == gen && r->state_ == State_Running && r->eos_ && !r->flushing_ && !r->complete_sent_) ||
+                tt_process_only_exiter())
+                break;
+            if (!r->clock_) { send = true; break; }
+            clk = slot_pin(&r->clock_);
+            start = r->start_;
+        }
+        if (!clk || !clk->p) { send = true; break; }
+        DShowBox *raw = clk.detach();
+        REFERENCE_TIME t = 0;
+        {
+            tt::CallRefs refs;
+            refs.hold(raw, [](void *p) { static_cast<DShowBox *>(p)->unpin(); });
+            auto *iclk = static_cast<IReferenceClock_ *>(raw->p);
+            if (tt_probe_com_slots(iclk, { 3 })) {
+                tt::AppCall app;
+                iclk->GetTime(&t);
+            }
+        }
+        REFERENCE_TIME now = t - start;
         if (now >= target) { send = true; break; }
         REFERENCE_TIME ms = (target - now) / 10000 + 1;
-        r->cond_wait_ms((DWORD)(ms > 15 ? 15 : ms));
+        {
+            tt::ScopedLock l(r->lock_);
+            if (!(r->eos_gen_ == gen && r->state_ == State_Running && r->eos_ && !r->flushing_ && !r->complete_sent_) ||
+                tt_process_only_exiter())
+                break;
+            r->cond_wait_ms((DWORD)(ms > 15 ? 15 : ms));
+        }
     }
-    if (send && r->eos_gen_ == gen && r->state_ == State_Running && r->eos_ && !r->flushing_ && !r->complete_sent_)
-        r->complete_sent_ = true;
-    else
-        send = false;
-    pthread_mutex_unlock(&r->lock_);
+    if (send) {
+        tt::ScopedLock l(r->lock_);
+        if (r->eos_gen_ == gen && r->state_ == State_Running && r->eos_ && !r->flushing_ && !r->complete_sent_)
+            r->complete_sent_ = true;
+        else
+            send = false;
+    }
     if (send) r->notify(EC_COMPLETE, S_OK, (LONG_PTR)static_cast<IBaseFilter_ *>(r));
 }
 HRESULT Renderer::query_extra(const GUID &iid, void **out)
@@ -1746,14 +1986,25 @@ HRESULT Renderer::intermediate()
 REFERENCE_TIME Renderer::stream_now()
 {
     if (state_ != State_Running || !clock_) return -1;
+    DShowRef clk = slot_pin(&clock_);
+    if (!clk || !clk->p) return -1;
+    DShowBox *raw = clk.detach();
     REFERENCE_TIME t = 0;
-    clock_->GetTime(&t);
+    {
+        tt::CallRefs refs;
+        refs.hold(raw, [](void *p) { static_cast<DShowBox *>(p)->unpin(); });
+        auto *iclk = static_cast<IReferenceClock_ *>(raw->p);
+        if (tt_probe_com_slots(iclk, { 3 })) {
+            tt::AppCall app;
+            iclk->GetTime(&t);
+        }
+    }
     return t - start_;
 }
 bool Renderer::wait_until(REFERENCE_TIME t)
 {
     for (;;) {
-        if (state_ != State_Running || flushing_) return false;
+        if (state_ != State_Running || flushing_ || tt_process_only_exiter()) return false;
         if (!clock_) return true;   /* no clock: as fast as possible */
         REFERENCE_TIME now = stream_now();
         if (now >= t) return true;

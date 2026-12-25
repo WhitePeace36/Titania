@@ -20,6 +20,7 @@
 #include "util/endian.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/guest_raise.h"
 #include "util/locked_copy.h"
 #include "util/fnv1a.h"
 #include "util/guid.h"
@@ -29,7 +30,9 @@
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
 #include "util/v4l2_cam.h"
 #include "fingerprint.h"
 #include "com_moniker.h"
@@ -46,6 +49,8 @@
 #include <new>
 #include <stdio.h>
 #include <unordered_set>
+
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 
 namespace tt_dshow_ext {
 
@@ -4840,7 +4845,6 @@ public:
     int mpeg_sws_sw_ = 0, mpeg_sws_sh_ = 0, mpeg_sws_sfmt_ = -1;
     int mpeg_sws_dw_ = 0, mpeg_sws_dh_ = 0, mpeg_sws_dfmt_ = -1;
     AVCodecID mpeg_id_ = AV_CODEC_ID_NONE;
-    std::vector<uint8_t> mpeg_pad_;
     std::vector<uint8_t> mpeg_vbuf_;
     void mpeg_close_locked()
     {
@@ -5663,9 +5667,19 @@ public:
                 if (owf.wBitsPerSample == 8 || owf.wBitsPerSample == 16) out_bits = owf.wBitsPerSample;
             }
             WORD blk = (WORD)(out_ch * (out_bits / 8));
-            std::vector<uint8_t> pcm_out;
-            std::vector<uint8_t> in(src_p, src_p + src_len);   /* a bad sample faults here, not under mpeg_mu_ */
-            src_p = in.data();
+            static constexpr LONG kMaxMpegSampleBytes = 64 * 1024 * 1024;
+            if (src_len > kMaxMpegSampleBytes) return E_OUTOFMEMORY;
+            tt_guest_need(src_p, (size_t)src_len);   /* a bad sample faults here, not under mpeg_mu_ */
+            size_t in_alloc = (size_t)src_len + AV_INPUT_BUFFER_PADDING_SIZE;
+            std::unique_ptr<uint8_t, decltype(&free)> in_buf((uint8_t *)malloc(in_alloc), &free);
+            if (!in_buf) return E_OUTOFMEMORY;
+            if (!tt_peek_copy(in_buf.get(), src_p, (size_t)src_len)) return E_POINTER;
+            memset(in_buf.get() + (size_t)src_len, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+            src_p = in_buf.get();
+            tt::TryBuf pcm_out;
+            std::unique_ptr<uint8_t, decltype(&free)> pad_buf(nullptr, &free);
+            size_t pad_cap = 0;
+            HRESULT dec_hr = S_OK;
             {
                 pthread_mutex_lock(&mpeg_mu_);
                 if (!mpeg_open_locked(cid)) {
@@ -5679,9 +5693,23 @@ public:
                     size_t flen = (scan + 4 <= (size_t)src_len) ? tt_mpeg_audio_frame_bytes(src_p + scan, (size_t)src_len - scan) : 0;
                     size_t chunk = (flen > 0 && flen <= (size_t)src_len - scan) ? flen : ((size_t)src_len - pos);
                     if (flen > 0 && flen <= (size_t)src_len - scan) pos = scan;
-                    mpeg_pad_.assign(src_p + pos, src_p + pos + chunk);
-                    mpeg_pad_.resize(chunk + AV_INPUT_BUFFER_PADDING_SIZE, 0);
-                    mpeg_pkt_->data = mpeg_pad_.data();
+                    uint8_t *pkt_data = nullptr;
+                    if (pos + chunk == (size_t)src_len) {
+                        pkt_data = src_p + pos;
+                    } else {
+                        size_t need = chunk + AV_INPUT_BUFFER_PADDING_SIZE;
+                        if (need > pad_cap) {
+                            uint8_t *nb = (uint8_t *)realloc(pad_buf.get(), need);
+                            if (!nb) { dec_hr = E_OUTOFMEMORY; break; }
+                            pad_buf.release();
+                            pad_buf.reset(nb);
+                            pad_cap = need;
+                        }
+                        memcpy(pad_buf.get(), src_p + pos, chunk);
+                        memset(pad_buf.get() + chunk, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+                        pkt_data = pad_buf.get();
+                    }
+                    mpeg_pkt_->data = pkt_data;
                     mpeg_pkt_->size = (int)chunk;
                     av.avcodec_send_packet(mpeg_ctx_, mpeg_pkt_);
                     while (av.avcodec_receive_frame(mpeg_ctx_, mpeg_frm_) >= 0) {
@@ -5689,9 +5717,10 @@ public:
                         if (f->ch_layout.nb_channels <= 0 || f->nb_samples <= 0) continue;
                         unsigned fch = (unsigned)f->ch_layout.nb_channels, ns = (unsigned)f->nb_samples;
                         bool planar = f->format == AV_SAMPLE_FMT_FLTP || f->format == AV_SAMPLE_FMT_S16P || f->format == AV_SAMPLE_FMT_S32P;
-                        size_t base = pcm_out.size();
-                        pcm_out.resize(base + (size_t)ns * blk, 0);
-                        uint8_t *dst = pcm_out.data() + base;
+                        size_t fbytes = (size_t)ns * blk;
+                        std::unique_ptr<uint8_t, decltype(&free)> ftmp((uint8_t *)malloc(fbytes), &free);
+                        if (!ftmp) { dec_hr = E_OUTOFMEMORY; break; }
+                        uint8_t *dst = ftmp.get();
                         for (unsigned i = 0; i < ns; ++i) {
                             for (WORD k = 0; k < out_ch; ++k) {
                                 unsigned sk = k < fch ? k : 0;
@@ -5713,12 +5742,15 @@ public:
                                 else { *dst++ = (uint8_t)v; *dst++ = (uint8_t)(v >> 8); }
                             }
                         }
+                        if (!pcm_out.append(ftmp.get(), fbytes)) { dec_hr = E_OUTOFMEMORY; break; }
                     }
+                    if (dec_hr < 0) break;
                     pos += chunk;
                 }
                 pthread_mutex_unlock(&mpeg_mu_);
             }
-            if (pcm_out.empty()) return S_OK;
+            if (dec_hr < 0) return dec_hr;
+            if (pcm_out.size() == 0) return S_OK;
             REFERENCE_TIME t0 = 0, t1 = 0;
             HRESULT thr;
             bool disc;
@@ -5772,12 +5804,16 @@ public:
             HRESULT ghr;
             { tt::AppCall app; ghr = s->GetPointer(&src_p); }
             if (ghr < 0 || !src_p) return E_FAIL;
-            bool is_seq_end = (src_len == 4 && src_p[0] == 0x00 && src_p[1] == 0x00 && src_p[2] == 0x01 && src_p[3] == 0xb7);
+            static constexpr LONG kMaxMpegSampleBytes = 64 * 1024 * 1024;
+            if (src_len > kMaxMpegSampleBytes) return E_OUTOFMEMORY;
+            tt_guest_need(src_p, (size_t)src_len);   /* a bad sample faults here, not under mpeg_mu_ */
+            size_t in_alloc = (size_t)src_len + AV_INPUT_BUFFER_PADDING_SIZE;
+            std::unique_ptr<uint8_t, decltype(&free)> in_buf((uint8_t *)malloc(in_alloc), &free);
+            if (!in_buf) return E_OUTOFMEMORY;
+            if (!tt_peek_copy(in_buf.get(), src_p, (size_t)src_len)) return E_POINTER;
+            memset(in_buf.get() + (size_t)src_len, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+            bool is_seq_end = (src_len == 4 && in_buf.get()[0] == 0x00 && in_buf.get()[1] == 0x00 && in_buf.get()[2] == 0x01 && in_buf.get()[3] == 0xb7);
             std::vector<std::vector<uint8_t>> frames;
-            std::vector<uint8_t> in;
-            in.reserve((size_t)src_len + AV_INPUT_BUFFER_PADDING_SIZE);
-            in.assign(src_p, src_p + src_len);   /* a bad sample faults here, not under mpeg_mu_ */
-            in.resize((size_t)src_len + AV_INPUT_BUFFER_PADDING_SIZE, 0);
             {
                 pthread_mutex_lock(&mpeg_mu_);
                 if (!mpeg_open_locked(AV_CODEC_ID_MPEG1VIDEO)) {
@@ -5787,7 +5823,7 @@ public:
                 if (is_seq_end) {
                     av.avcodec_send_packet(mpeg_ctx_, nullptr);
                 } else {
-                    mpeg_pkt_->data = in.data();
+                    mpeg_pkt_->data = in_buf.get();
                     mpeg_pkt_->size = (int)src_len;
                     av.avcodec_send_packet(mpeg_ctx_, mpeg_pkt_);
                 }
@@ -6919,21 +6955,50 @@ public:
         }
         return S_OK;
     }
-    HRESULT on_stop() override
+    static void stop_unwound(void *p)
     {
-        while (stopping_) cond_wait();   /* a concurrent Stop() owns the join */
-        if (state_ == State_Stopped) return S_OK;
-        for (auto *op : outs_) if (op->alloc_) op->alloc_->Decommit();   /* a Pause() may have recommitted while we waited */
-        stopping_ = true;
-        __atomic_store_n(&stop_worker_, true, __ATOMIC_RELEASE);
-        while (HANDLE th = worker_) {
-            worker_ = nullptr;
-            pthread_mutex_unlock(&lock_);
-            ds::thread_join(th);
-            pthread_mutex_lock(&lock_);
+        auto *sf = static_cast<PullSplitterFilter *>(p);
+        tt::ScopedLock l(sf->lock_);
+        sf->stopping_ = false;
+        sf->cond_broadcast();
+    }
+    HRESULT WINAPI Stop() override
+    {
+        tt::UnwindUndo u(nullptr, stop_unwound, true);
+        std::vector<PullSplitterOutPin *> pins;
+        {
+            tt::ScopedLock l(lock_);
+            while (stopping_ && !tt_process_only_exiter()) cond_wait();   /* a concurrent Stop() owns the join */
+            if (state_ == State_Stopped || tt_process_only_exiter()) return S_OK;
+            stopping_ = true;
+            u.held(this);
+            __atomic_store_n(&stop_worker_, true, __ATOMIC_RELEASE);
+            pins = outs_;
         }
-        stopping_ = false;   /* lock_ held until BaseFilter::Stop sets State_Stopped */
-        return S_OK;
+        /* Decommit allocators and join worker outside lock_ (never manually unlock BaseFilter::Stop's UnwindLock). */
+        for (auto *op : pins) {
+            if (IMemAllocator_ *a = ds::weak_addref(&lock_, &op->alloc_, &op->alloc_)) {
+                tt::CallRefs refs;
+                refs.hold(a, [](void *p) { tt::com_release_safe((IMemAllocator_ *)p); });
+                if (tt_probe_com_slots(a, { 6 })) { tt::AppCall app; a->Decommit(); }
+            }
+        }
+        for (;;) {
+            HANDLE th = nullptr;
+            {
+                tt::ScopedLock l(lock_);
+                th = worker_;
+                worker_ = nullptr;
+                if (!th) {
+                    state_ = State_Stopped;
+                    stopping_ = false;
+                    u.end();
+                    cond_broadcast();
+                    return S_OK;
+                }
+            }
+            ds::thread_join(th);
+        }
     }
 };
 
@@ -8704,7 +8769,9 @@ public:
     HRESULT WINAPI Next(ULONG n, AM_MEDIA_TYPE **out, ULONG *got) override;
     HRESULT WINAPI Skip(ULONG n) override
     {
-        idx_ = (idx_ > UINT32_MAX - n) ? UINT32_MAX : idx_ + n;
+        ULONG rem = (pin_ && idx_ == 0) ? 1u : 0u;
+        if (n > rem) { idx_ = 1; return S_FALSE; }
+        idx_ += n;
         return S_OK;
     }
     HRESULT WINAPI Reset() override { idx_ = 0; return S_OK; }
@@ -8910,8 +8977,8 @@ public:
             if (s->pending_ && ((flags & 1u /* SSUPDATE_ASYNC */) || ev || apc)) {
                 hr = MS_S_PENDING_;
             } else {
-                while (s->pending_) pthread_cond_wait(&cv_, lock_);
-                hr = s->update_hr_;
+                while (s->pending_ && !tt_process_only_exiter()) pthread_cond_wait(&cv_, lock_);
+                hr = s->pending_ ? MS_S_NOUPDATE_ : s->update_hr_;
             }
         }
         pthread_mutex_unlock(lock_);
@@ -8931,7 +8998,7 @@ public:
             } else if (flags & 2u /* COMPSTAT_WAIT */) {
                 s->continuous_ = false;
                 REFERENCE_TIME start = ds::now_100ns();
-                while (s->pending_) {
+                while (s->pending_ && !tt_process_only_exiter()) {
                     if (ms == 0xFFFFFFFFu) { pthread_cond_wait(&cv_, lock_); continue; }
                     REFERENCE_TIME spent = (ds::now_100ns() - start) / 10000;
                     if (spent >= (REFERENCE_TIME)ms) break;
@@ -9445,15 +9512,44 @@ HRESULT AMStreamPin::receive_video(IMediaSample_ *ms)
     if (stopped) return S_OK;
     if (flushing) return S_FALSE;
     IMediaStreamFilter_ *f = filter();
+    tt::CallRefs frefs;
+    if (f) frefs.hold(f, [](void *p) { tt::com_release_safe((IMediaStreamFilter_ *)p); });
     /* presented at its time on the filter's clock, as a renderer: outside lock_, the filter locks itself */
     if (f && thr >= 0) {
         REFERENCE_TIME now = 0;
-        if (f->GetCurrentStreamTime(&now) == S_OK && st - now >= 10000)
+        HRESULT chr = E_FAIL;
+        { tt::AppCall app; chr = f->GetCurrentStreamTime(&now); }
+        if (chr == S_OK && st - now >= 10000) {
+            tt::AppCall app;
             f->WaitUntil(st);
+        }
     }
     HRESULT hr = S_OK;
     bool delivered = false;
     std::shared_ptr<IPin_> peer_snap;
+    auto checkout_unwound = [](void *arg) {
+        auto *qs = static_cast<AMQueuedSample *>(arg);
+        if (!qs || !qs->qpin_) return;
+        {
+            tt::ScopedLock l(*qs->qpin_->lock_);
+            qs->checked_out_ = false;
+            if (qs->pending_) {
+                if (tt_unwind_ending) {
+                    auto &u = qs->qpin_->updates_;
+                    u.erase(std::remove(u.begin(), u.end(), qs), u.end());
+                    qs->pending_ = false;
+                    qs->update_hr_ = E_FAIL;
+                    pthread_cond_broadcast(&qs->qpin_->cv_);
+                } else {
+                    qs->qpin_->complete_locked(qs, E_FAIL);
+                }
+            } else {
+                pthread_cond_broadcast(&qs->qpin_->cv_);
+            }
+        }
+        if (!tt_unwind_ending) qs->pin_release();
+    };
+    tt::UnwindUndo u(nullptr, checkout_unwound, true);
     pthread_mutex_lock(lock_);
     const BITMAPINFOHEADER_ *bih = mt_ ? ds::mt_bih(mt_.get()) : nullptr;
     LONG w = bih ? bih->biWidth : 0, h = bih ? bih->biHeight : 0, bpp = bih ? bih->biBitCount : 0;
@@ -9468,7 +9564,7 @@ HRESULT AMStreamPin::receive_video(IMediaSample_ *ms)
     AMQueuedSample *release_s = nullptr;
     for (;;) {
         if (state_ == State_Stopped) { hr = S_OK; break; }
-        if (flushing_) { hr = S_FALSE; break; }
+        if (flushing_ || tt_process_only_exiter()) { hr = S_FALSE; break; }
         AMQueuedSample *s = nullptr;
         for (auto *cand : updates_) {
             if (!cand->checked_out_) { s = cand; break; }
@@ -9478,6 +9574,7 @@ HRESULT AMStreamPin::receive_video(IMediaSample_ *ms)
         s->snapshot_rect(rc);
         s->checked_out_ = true;
         s->pin_addref();
+        u.held(s);
         pthread_mutex_unlock(lock_);
         HRESULT chr = S_OK;
         if (w > 0 && h > 0 && stride > 0) {
@@ -9486,6 +9583,7 @@ HRESULT AMStreamPin::receive_video(IMediaSample_ *ms)
         }
         pthread_mutex_lock(lock_);
         s->checked_out_ = false;
+        u.end();
         release_s = s;
         if (s->pending_) {
             if (chr >= 0) {
@@ -9511,20 +9609,27 @@ HRESULT AMStreamPin::receive_video(IMediaSample_ *ms)
     if (release_s) release_s->pin_release();
     if (delivered && f && thr >= 0 && peer_snap) {
         REFERENCE_TIME now = 0;
-        if (f->GetCurrentStreamTime(&now) == S_OK) {
+        HRESULT chr = E_FAIL;
+        { tt::AppCall app; chr = f->GetCurrentStreamTime(&now); }
+        if (chr == S_OK && tt_probe_com_iface(peer_snap.get(), 3, true)) {
             IQualityControl_ *qc = nullptr;
-            if (peer_snap->QueryInterface(IID_IQualityControl, (void **)&qc) >= 0 && qc) {
-                Quality_ q{};
-                q.Type = 0; /* Famine */
-                q.Proportion = 1000;
-                q.Late = now - st;
-                q.TimeStamp = st;
-                { tt::AppCall ac; qc->Notify(static_cast<IBaseFilter_ *>(f), q); }
-                qc->Release();
+            HRESULT qhr;
+            { tt::AppCall app; qhr = peer_snap->QueryInterface(IID_IQualityControl, (void **)&qc); }
+            if (qhr >= 0 && qc) {
+                tt::CallRefs qrefs;
+                qrefs.hold(qc, [](void *p) { tt::com_release_safe((IQualityControl_ *)p); });
+                if (tt_probe_com_slots(qc, { 3 })) {
+                    Quality_ q{};
+                    q.Type = 0; /* Famine */
+                    q.Proportion = 1000;
+                    q.Late = now - st;
+                    q.TimeStamp = st;
+                    tt::AppCall ac;
+                    qc->Notify(static_cast<IBaseFilter_ *>(f), q);
+                }
             }
         }
     }
-    if (f) f->Release();
     return hr;
 }
 
@@ -9532,9 +9637,12 @@ AMStreamEnumMT::AMStreamEnumMT(AMStreamPin *p, ULONG i) : pin_(p), idx_(i) { if 
 AMStreamEnumMT::~AMStreamEnumMT() { if (pin_) pin_->Release(); }
 HRESULT WINAPI AMStreamEnumMT::Next(ULONG n, AM_MEDIA_TYPE **out, ULONG *got)
 {
-    if (!got || !tt_mem_writable(got, sizeof(*got))) return E_POINTER;
-    *got = 0;
+    if (got) {
+        if (!tt_mem_writable(got, sizeof(*got))) return E_POINTER;
+        *got = 0;
+    }
     if (!out) return E_POINTER;
+    if (n > 1 && !got) return E_POINTER;
     if (n == 0) return S_OK;
     if (n > SIZE_MAX / sizeof(*out) || !tt_mem_writable(out, (size_t)n * sizeof(*out))) return E_POINTER;
     if (idx_ > 0 || !pin_) return S_FALSE;
@@ -9546,7 +9654,7 @@ HRESULT WINAPI AMStreamEnumMT::Next(ULONG n, AM_MEDIA_TYPE **out, ULONG *got)
     *mt = tmp;
     out[0] = mt;
     idx_ = 1;
-    *got = 1;
+    if (got) *got = 1;
     return n == 1 ? S_OK : S_FALSE;
 }
 
@@ -9964,19 +10072,28 @@ static HRESULT build_ddraw_videoinfo_mt(AM_MEDIA_TYPE *mt, const GUID &sub, LONG
     } else if (sub == MEDIASUBTYPE_RGB8) {
         depth = 8;
         vi->hdr.bmiHeader.biClrUsed = 256;
-        if (pal) {
+        if (pal && tt_probe_com_iface(pal, 3, true)) {
+            tt::CallRefs prets;
+            prets.hold(vi, [](void *p) { tt_CoTaskMemFree(p); });
             IDDPal_AMS *ddp = nullptr;
-            if (pal->QueryInterface(IID_IDirectDrawPalette_AMS, (void **)&ddp) >= 0 && ddp) {
-                DWORD entries[256] = {};
-                if (ddp->GetEntries(0, 0, 256, entries) >= 0) {
-                    for (int i = 0; i < 256; ++i) {
-                        DWORD e = entries[i];
-                        DWORD r = e & 0xffu, g = (e >> 8) & 0xffu, b = (e >> 16) & 0xffu;
-                        vi->bmiColors[i] = (r << 16) | (g << 8) | b;
+            HRESULT qhr;
+            { tt::AppCall app; qhr = pal->QueryInterface(IID_IDirectDrawPalette_AMS, (void **)&ddp); }
+            if (qhr >= 0 && ddp) {
+                prets.hold(ddp, [](void *p) { tt::com_release_safe((IDDPal_AMS *)p); });
+                if (tt_probe_com_slots(ddp, { 4 })) {
+                    DWORD entries[256] = {};
+                    HRESULT ehr;
+                    { tt::AppCall app; ehr = ddp->GetEntries(0, 0, 256, entries); }
+                    if (ehr >= 0) {
+                        for (int i = 0; i < 256; ++i) {
+                            DWORD e = entries[i];
+                            DWORD r = e & 0xffu, g = (e >> 8) & 0xffu, b = (e >> 16) & 0xffu;
+                            vi->bmiColors[i] = (r << 16) | (g << 8) | b;
+                        }
                     }
                 }
-                ddp->Release();
             }
+            prets.give(vi);
         }
     }
     if (bi_w < 0 || bi_h < 0 || (uint64_t)bi_w * (uint64_t)bi_h * (depth / 8u) > (uint64_t)INT32_MAX) {
@@ -10020,6 +10137,7 @@ public:
     IMediaStream_ *stream_;
     IAMMultiMediaStream_ *mm_;
     IDDSurf_AMS *surf_;   /* IDirectDrawSurface */
+    void *locked_ptr_ = nullptr;
     RECT rect_{ 0, 0, 0, 0 };
     int *active_counter_ = nullptr;
     DDMediaSampleTearOff ddms_{ this };
@@ -10083,19 +10201,32 @@ public:
     /* called unlocked: one frame (rows top-down, `stride` apart) into the snapshotted rectangle */
     HRESULT copy_frame(const BYTE *src, LONG stride, LONG w, LONG h, LONG bpp, const RECT &rc_in) override
     {
+        if (!surf_ || !tt_probe_com_slots(surf_, { 25, 32 })) return E_POINTER;
         RECT rc = rc_in;
         DDSD2_VMR d{};
         d.dwSize = kDdsdV1Size;
-        HRESULT hr = surf_->Lock(&rc, &d, 1 /* DDLOCK_WAIT */, nullptr);
+        HRESULT hr;
+        { tt::AppCall app; hr = surf_->Lock(&rc, &d, 1 /* DDLOCK_WAIT */, nullptr); }
         if (hr < 0) return hr;
-        LONG rows = std::min<LONG>(rc.bottom - rc.top, h);
-        size_t dst_row = (size_t)(rc.right - rc.left) * d.pf.dwRGBBitCount / 8;
+        LONG rows = (rc.bottom > rc.top) ? std::min<LONG>(rc.bottom - rc.top, h) : 0;
+        size_t dst_row = (rc.right > rc.left) ? (size_t)(rc.right - rc.left) * d.pf.dwRGBBitCount / 8 : 0;
         size_t src_row = (size_t)w * (size_t)bpp / 8;
         size_t n = std::min(dst_row, src_row);
         BYTE *dst = (BYTE *)d.lpSurface;
-        for (LONG y = 0; dst && y < rows; ++y)
-            memcpy(dst + (ptrdiff_t)y * d.lPitch, src + (ptrdiff_t)y * stride, n);
-        return surf_->Unlock(d.lpSurface);
+        if (dst && rows > 0 && n > 0) {
+            for (LONG y = 0; y < rows; ++y) {
+                BYTE *dl = dst + (ptrdiff_t)y * d.lPitch;
+                const BYTE *sl = src + (ptrdiff_t)y * stride;
+                if (!tt_mem_writable(dl, n) || !tt_mem_readable(sl, n)) {
+                    { tt::AppCall app; surf_->Unlock(d.lpSurface); }
+                    return E_POINTER;
+                }
+                memcpy(dl, sl, n);
+            }
+        }
+        HRESULT uhr;
+        { tt::AppCall app; uhr = surf_->Unlock(d.lpSurface); }
+        return uhr;
     }
     HRESULT WINAPI GetSurface(tt::IUnknown **ppSurf, RECT *pRect) override
     {
@@ -10153,27 +10284,44 @@ public:
         tt::ScopedLock l(ddas_live_lock);
         live_ddas.erase(static_cast<IMediaSample_ *>(this));
     }
+    static void release_checkout_unwound(void *p)
+    {
+        auto *ds = static_cast<DDStreamSampleImpl *>(p);
+        if (!ds || !ds->qpin_) return;
+        {
+            tt::ScopedLock l(*ds->qpin_->lock_);
+            ds->checked_out_ = false;
+            pthread_cond_broadcast(&ds->qpin_->cv_);
+        }
+        if (!tt_unwind_ending) ds->Release();
+    }
     ~DDAllocatorSample()
     {
         unreg();
         ds::mt_free(&mt_);
         if (ds_) {
-            if (ds_->surf_ && ptr_) ds_->surf_->Unlock(ptr_);
-            pthread_mutex_lock(ds_->qpin_->lock_);
-            ds_->checked_out_ = false;
-            ds_->mt_sent_ = true;
-            if (received_ && ds_->pending_) {
-                if (ds_->continuous_) {
-                    auto &u = ds_->qpin_->updates_;
-                    u.erase(std::remove(u.begin(), u.end(), static_cast<AMQueuedSample *>(ds_)), u.end());
-                    u.push_back(ds_);
-                    ds_->update_hr_ = S_OK;
-                } else {
-                    ds_->qpin_->complete_locked(ds_, S_OK);
-                }
+            tt::UnwindUndo u(ds_, release_checkout_unwound, true);
+            if (ds_->surf_ && ptr_ && tt_probe_com_slots(ds_->surf_, { 32 })) {
+                tt::AppCall app;
+                ds_->surf_->Unlock(ptr_);
             }
-            pthread_cond_broadcast(&ds_->qpin_->cv_);
-            pthread_mutex_unlock(ds_->qpin_->lock_);
+            {
+                tt::ScopedLock l(*ds_->qpin_->lock_);
+                ds_->checked_out_ = false;
+                ds_->mt_sent_ = true;
+                u.end();
+                if (received_ && ds_->pending_) {
+                    if (ds_->continuous_) {
+                        auto &upd = ds_->qpin_->updates_;
+                        upd.erase(std::remove(upd.begin(), upd.end(), static_cast<AMQueuedSample *>(ds_)), upd.end());
+                        upd.push_back(ds_);
+                        ds_->update_hr_ = S_OK;
+                    } else {
+                        ds_->qpin_->complete_locked(ds_, S_OK);
+                    }
+                }
+                pthread_cond_broadcast(&ds_->qpin_->cv_);
+            }
             ds_->Release();
         }
     }
@@ -10446,38 +10594,59 @@ public:
             *out = nullptr;
             DDStreamSampleImpl *ds = nullptr;
             bool expose_mt = false;
+            RECT rc_dst{};
             std::shared_ptr<tt::IUnknown> pal;
-            pthread_mutex_lock(&owner_->lock_);
-            for (;;) {
-                if (!committed_ || owner_->pin_.flushing_) {
-                    pthread_mutex_unlock(&owner_->lock_);
-                    return (HRESULT)0x80040211u; /* VFW_E_NOT_COMMITTED */
-                }
-                for (auto *cand : owner_->pin_.updates_) {
-                    if (!cand->checked_out_) {
-                        ds = static_cast<DDStreamSampleImpl *>(cand);
-                        ds->checked_out_ = true;
-                        expose_mt = !ds->mt_sent_;
-                        ds->ref_internal();
-                        pal = owner_->palette_;
-                        break;
+            tt::UnwindUndo u(nullptr, DDAllocatorSample::release_checkout_unwound, true);
+            {
+                tt::ScopedLock l(owner_->lock_);
+                for (;;) {
+                    if (!committed_ || owner_->pin_.flushing_ || tt_process_only_exiter())
+                        return (HRESULT)0x80040211u; /* VFW_E_NOT_COMMITTED */
+                    for (auto *cand : owner_->pin_.updates_) {
+                        if (!cand->checked_out_) {
+                            ds = static_cast<DDStreamSampleImpl *>(cand);
+                            ds->checked_out_ = true;
+                            expose_mt = !ds->mt_sent_;
+                            rc_dst = ds->rect_;
+                            ds->ref_internal();
+                            u.held(ds);
+                            pal = owner_->palette_;
+                            break;
+                        }
                     }
+                    if (ds) break;
+                    pthread_cond_wait(&owner_->pin_.cv_, &owner_->lock_);
                 }
-                if (ds) break;
-                pthread_cond_wait(&owner_->pin_.cv_, &owner_->lock_);
             }
-            pthread_mutex_unlock(&owner_->lock_);
+            auto abort_checkout = [&](HRESULT err) -> HRESULT {
+                {
+                    tt::ScopedLock l(owner_->lock_);
+                    ds->checked_out_ = false;
+                    u.end();
+                    pthread_cond_broadcast(&owner_->pin_.cv_);
+                }
+                ds->Release();
+                return err;
+            };
+            if (!ds->surf_ || !tt_probe_com_slots(ds->surf_, { 25, 32 }))
+                return abort_checkout(E_POINTER);
             DDSD2_VMR ddsd{};
             ddsd.dwSize = kDdsdV1Size;
-            HRESULT lhr = ds->surf_->Lock(nullptr, &ddsd, 1 /* DDLOCK_WAIT */, nullptr);
-            if (lhr < 0 || !ddsd.lpSurface) {
-                pthread_mutex_lock(&owner_->lock_);
-                ds->checked_out_ = false;
-                pthread_cond_broadcast(&owner_->pin_.cv_);
-                pthread_mutex_unlock(&owner_->lock_);
-                ds->Release();
-                return lhr < 0 ? lhr : E_FAIL;
-            }
+            HRESULT lhr;
+            { tt::AppCall app; lhr = ds->surf_->Lock(nullptr, &ddsd, 1 /* DDLOCK_WAIT */, nullptr); }
+            if (lhr < 0 || !ddsd.lpSurface)
+                return abort_checkout(lhr < 0 ? lhr : E_FAIL);
+            ds->locked_ptr_ = ddsd.lpSurface;
+            tt::CallRefs lock_guard;
+            lock_guard.hold(ds, [](void *p) {
+                auto *d = static_cast<DDStreamSampleImpl *>(p);
+                void *lp = d->locked_ptr_;
+                d->locked_ptr_ = nullptr;
+                if (lp && d->surf_ && tt_probe_com_slots(d->surf_, { 32 })) {
+                    tt::AppCall app;
+                    d->surf_->Unlock(lp);
+                }
+            });
             GUID sub = MEDIASUBTYPE_RGB32;
             ddpf_validate_and_subtype(ddsd.pf, &sub);
             LONG bpp = ddsd.pf.dwRGBBitCount ? (LONG)(ddsd.pf.dwRGBBitCount / 8) : 4;
@@ -10486,13 +10655,8 @@ public:
             uint64_t h64 = (uint64_t)ddsd.dwHeight;
             uint64_t sz64 = pitch64 * h64;
             auto abort_lock = [&](HRESULT err) -> HRESULT {
-                ds->surf_->Unlock(ddsd.lpSurface);
-                pthread_mutex_lock(&owner_->lock_);
-                ds->checked_out_ = false;
-                pthread_cond_broadcast(&owner_->pin_.cv_);
-                pthread_mutex_unlock(&owner_->lock_);
-                ds->Release();
-                return err;
+                lock_guard.undo(ds);
+                return abort_checkout(err);
             };
             if (!pitch64 || !h64 || pitch64 > (uint64_t)INT32_MAX || h64 > (uint64_t)INT32_MAX || sz64 > (uint64_t)INT32_MAX)
                 return abort_lock(E_OUTOFMEMORY);
@@ -10500,7 +10664,6 @@ public:
             LONG bi_w = pitch / bpp;
             LONG bi_h = (LONG)h64;
             LONG sz = (LONG)sz64;
-            RECT rc_dst = ds->rect_;
             RECT rc_src = { 0, 0, rc_dst.right - rc_dst.left, rc_dst.bottom - rc_dst.top };
             AM_MEDIA_TYPE mt{};
             HRESULT mhr = build_ddraw_videoinfo_mt(&mt, sub, bi_w, bi_h, rc_src, rc_dst, pal.get());
@@ -10508,6 +10671,9 @@ public:
             auto *ms = new (std::nothrow) DDAllocatorSample(ds, (BYTE *)ddsd.lpSurface, sz, &mt, expose_mt);
             ds::mt_free(&mt);
             if (!ms) return abort_lock(E_OUTOFMEMORY);
+            ds->locked_ptr_ = nullptr;
+            lock_guard.give(ds);
+            u.end();
             *out = ms;
             return S_OK;
         }
