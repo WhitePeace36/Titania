@@ -11,12 +11,14 @@
 #include "nls.h"
 #include "util/ascii.h"
 #include "util/fnv1a.h"
+#include "util/guest_copy.h"
 #include "util/idn.h"
 #include "util/poll_eintr.h"
 #include "util/random.h"
 #include "util/str_conv.h"
 #include "util/sized_read.h"
 #include "util/unwind_undo.h"
+#include "util/wipe.h"
 #include <arpa/inet.h>
 #include <array>
 #include <netinet/in.h>
@@ -1267,26 +1269,54 @@ struct dns_ctx { DWORD magic; DWORD flags; std::u16string user, domain, password
 struct auth_identity { void *User; ULONG UserLength; void *Domain; ULONG DomainLength; void *Password; ULONG PasswordLength; ULONG Flags; };
 DWORD acquire_ctx(DWORD flags, const auth_identity *id, HANDLE *out, int cs)
 {
-    if (!out) return ERROR_INVALID_PARAMETER;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return ERROR_INVALID_PARAMETER;
+    auth_identity snap = {};
+    if (id && (!tt_mem_readable(id, sizeof snap) || !tt_peek_copy(&snap, id, sizeof snap)))
+        return ERROR_INVALID_PARAMETER;
     dns_ctx *c = new (std::nothrow) dns_ctx{ DNS_CTX_MAGIC, flags, u"", u"", u"", id != nullptr };
     if (!c) return ERROR_NOT_ENOUGH_MEMORY;
     if (id) {
         /* SEC_WINNT_AUTH_IDENTITY_UNICODE (2) names the strings' charset, ANSI otherwise */
-        int scs = id->Flags == 2 ? CS_UNICODE : cs == CS_UNICODE ? CS_ANSI : cs;
+        int scs = snap.Flags == 2 ? CS_UNICODE : cs == CS_UNICODE ? CS_ANSI : cs;
+        constexpr ULONG kMaxCredLen = 65536;
         /* counted strings, not NUL-terminated: never read past n */
-        auto take = [scs](const void *s, ULONG n) -> std::u16string {
-            if (!s || !n) return u"";
-            if (scs == CS_UNICODE) return std::u16string((const char16_t *)s, n);
-            if (n > INT_MAX) return u"";
-            WCHAR *w = tt_a2w((const char *)s, (int)n, scs == CS_UTF8 ? 65001 : tt_acp);
-            std::u16string r = w ? (const char16_t *)w : u"";
-            free(w);
-            return r;
+        auto take = [scs](const void *s, ULONG n, std::u16string &dst) -> bool {
+            if (!n) { dst.clear(); return true; }
+            if (!s || n > kMaxCredLen) return false;
+            if (scs == CS_UNICODE) {
+                size_t bytes = 0;
+                if (!tt::checked_mul((size_t)n, sizeof(char16_t), &bytes) || !tt_mem_readable(s, bytes))
+                    return false;
+                dst.resize(n);
+                if (!tt_peek_copy(dst.data(), s, bytes)) { tt_wipe(dst); dst.clear(); return false; }
+                return true;
+            }
+            if (!tt_mem_readable(s, n)) return false;
+            std::string raw(n, '\0');
+            tt_wipe_on_exit wipe_raw{ raw };
+            if (!tt_peek_copy(raw.data(), s, n)) return false;
+            unsigned cp = scs == CS_UTF8 ? 65001u : tt_acp;
+            int wn = tt_mb_to_utf16(cp, raw.data(), (int)n, nullptr, 0);
+            if (wn < 0) return false;
+            dst.resize((size_t)wn);
+            if (wn > 0) tt_mb_to_utf16(cp, raw.data(), (int)n, (WCHAR *)dst.data(), wn);
+            return true;
         };
-        c->user = take(id->User, id->UserLength); c->domain = take(id->Domain, id->DomainLength); c->password = take(id->Password, id->PasswordLength);
+        if (!take(snap.User, snap.UserLength, c->user) ||
+            !take(snap.Domain, snap.DomainLength, c->domain) ||
+            !take(snap.Password, snap.PasswordLength, c->password)) {
+            tt_wipe(c->password);
+            delete c;
+            return ERROR_INVALID_PARAMETER;
+        }
     }
     { tt::ScopedLock l(dns_alloc_lock); dns_ctx_handles.insert(c); }
-    *out = (HANDLE)c;
+    if (!tt_poke(out, (HANDLE)c)) {
+        { tt::ScopedLock l(dns_alloc_lock); dns_ctx_handles.erase(c); }
+        tt_wipe(c->password);
+        delete c;
+        return ERROR_INVALID_PARAMETER;
+    }
     return 0;
 }
 } // namespace
@@ -3131,8 +3161,12 @@ struct resolve_delivery {
 WINAPI DWORD resolve_cb_thread(void *p)
 {
     resolve_delivery *d = (resolve_delivery *)p;
-    { tt::AppCall app; d->cb(d->status, d->ctx, d->inst); }
+    dns_svc_resolve_cb cb = d->cb;
+    void *ctx = d->ctx;
+    DWORD status = d->status;
+    DNS_SERVICE_INSTANCE_ *inst = d->inst;
     delete d;
+    { tt::AppCall app; cb(status, ctx, inst); }
     return 0;
 }
 
@@ -3725,8 +3759,11 @@ WINAPI DWORD reg_cancel_cb_thread(void *p)
 WINAPI DWORD dereg_worker_thread(void *p)
 {
     dereg_op *op = (dereg_op *)p;
-    { tt::AppCall app; op->cb(0, op->ctx, op->inst); }
+    dns_svc_register_cb cb = op->cb;
+    void *ctx = op->ctx;
+    DNS_SERVICE_INSTANCE_ *inst = op->inst;
     delete op;
+    { tt::AppCall app; cb(0, ctx, inst); }
     return 0;
 }
 
@@ -3761,11 +3798,11 @@ WINAPI DWORD resolve_local_worker_thread(void *p)
         }
         sd_unref_resolve_locked(op);
     }
+    DNS_SERVICE_INSTANCE_ *inst = won ? instance_from_service(arg->svc, arg->from_local) : nullptr;
+    delete arg;
     if (won) {
-        DNS_SERVICE_INSTANCE_ *inst = instance_from_service(arg->svc, arg->from_local);
         { tt::AppCall app; cb(inst ? 0u : (DWORD)ERROR_NOT_ENOUGH_MEMORY, ctx, inst); }
     }
-    delete arg;
     return 0;
 }
 } // namespace
@@ -7164,7 +7201,7 @@ static WINAPI BYTE *tt_Dns_WriteDottedNameToPacket(BYTE *pos, const BYTE *end, c
         const char *dot = s;
         while (dot < se && *dot != '.') dot++;
         size_t ll = (size_t)(dot - s);
-        if (ll > 63 || cur + 1 + ll >= end || !tt_mem_writable(cur, 1 + ll)) return nullptr;
+        if (ll > 63 || cur >= end || 1u + ll >= (size_t)(end - cur) || !tt_mem_writable(cur, 1 + ll)) return nullptr;
         if (ll > 0) { *cur++ = (BYTE)ll; memcpy(cur, s, ll); cur += ll; }
         s = (dot < se) ? (dot + 1) : se;
     }
@@ -7175,10 +7212,14 @@ static WINAPI BYTE *tt_Dns_WriteDottedNameToPacket(BYTE *pos, const BYTE *end, c
 static WINAPI BOOL tt_Dns_WriteQuestionToMessage(DnsMsgBuf_ *m, const char *name, WORD type, BOOL unicode)
 {
     (void)unicode;
-    if (!m || !name || !tt_mem_writable(m, offsetof(DnsMsgBuf_, MessageBody) + 64)) return FALSE;
-    BYTE *end = m->MessageBody + m->BufferLength;
+    if (!m || !name || !tt_mem_writable(m, offsetof(DnsMsgBuf_, MessageBody))) return FALSE;
+    WORD buf_len = m->BufferLength;
+    if (buf_len == 0 || buf_len > (WORD)(0xFFFFu - sizeof(m->MessageHead)) ||
+        !tt_mem_writable(m->MessageBody, buf_len))
+        return FALSE;
+    BYTE *end = m->MessageBody + buf_len;
     BYTE *p = tt_Dns_WriteDottedNameToPacket(m->MessageBody, end, name, nullptr);
-    if (!p || p + 4 > end || !tt_mem_writable(p, 4)) return FALSE;
+    if (!p || p > end || (size_t)(end - p) < 4u || !tt_mem_writable(p, 4)) return FALSE;
     WORD qt = htons(type), qc = htons(1);
     memcpy(p, &qt, 2); memcpy(p + 2, &qc, 2); p += 4;
     m->MessageLength = (WORD)(p - m->MessageHead);
@@ -7187,22 +7228,24 @@ static WINAPI BOOL tt_Dns_WriteQuestionToMessage(DnsMsgBuf_ *m, const char *name
 }
 static WINAPI BYTE *tt_Dns_SkipToRecord(const BYTE *hdr, const BYTE *end, DWORD idx)
 {
-    if (!hdr || !end || hdr + 12 > end) return nullptr;
+    if (!hdr || !end || hdr >= end || (size_t)(end - hdr) < 12u) return nullptr;
     const BYTE *p = hdr + 12;
     p = tt_Dns_SkipPacketName(p, end);
-    if (!p || p + 4 > end) return nullptr;
+    if (!p || p > end || (size_t)(end - p) < 4u) return nullptr;
     p += 4;
-    for (DWORD i = 0; i < idx && p < end; i++) {
+    for (DWORD i = 0; i < idx; i++) {
+        if (p >= end) return nullptr;
         p = tt_Dns_SkipPacketName(p, end);
-        if (!p || p + 10 > end || !tt_mem_readable(p, 10)) return nullptr;
+        if (!p || p > end || (size_t)(end - p) < 10u || !tt_mem_readable(p, 10)) return nullptr;
         WORD rdlen = (WORD)((p[8] << 8) | p[9]);
-        p += 10 + rdlen;
+        if ((size_t)rdlen > (size_t)(end - p) - 10u) return nullptr;
+        p += 10u + (size_t)rdlen;
     }
-    return (p <= end) ? (BYTE *)p : nullptr;
+    return (BYTE *)p;
 }
 static WINAPI BYTE *tt_Dns_ReadRecordStructureFromPacket(const BYTE *pos, const BYTE *end, void *rr)
 {
-    if (!pos || !end || pos + 10 > end || !tt_mem_readable(pos, 10) || !rr || !tt_mem_writable(rr, 10)) return nullptr;
+    if (!pos || !end || pos > end || (size_t)(end - pos) < 10u || !tt_mem_readable(pos, 10) || !rr || !tt_mem_writable(rr, 10)) return nullptr;
     memcpy(rr, pos, 10);
     return (BYTE *)(pos + 10);
 }
@@ -7311,11 +7354,14 @@ static WINAPI BOOL tt_HostsFile_Open(HostsFileCtx_ *ctx)
 }
 static WINAPI BOOL tt_HostsFile_ReadLine(HostsFileCtx_ *ctx)
 {
-    if (!ctx || !tt_mem_readable(ctx, sizeof *ctx) || ctx->magic != 0x54534F48u || !ctx->handle) return FALSE;
+    HostsFileCtx_ snap = {};
+    if (!ctx || !tt_mem_readable(ctx, sizeof *ctx) || !tt_peek_copy(&snap, ctx, sizeof snap) ||
+        snap.magic != 0x54534F48u || !snap.handle)
+        return FALSE;
     HostsFileEntry_ *e = nullptr;
     pthread_mutex_lock(&g_dns26_mu);
     if (g_dns_hosts_map) {
-        auto it = g_dns_hosts_map->find(ctx->handle);
+        auto it = g_dns_hosts_map->find(snap.handle);
         if (it != g_dns_hosts_map->end()) { e = it->second; e->refs++; }
     }
     pthread_mutex_unlock(&g_dns26_mu);

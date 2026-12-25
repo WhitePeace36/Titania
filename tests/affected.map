@@ -13514,3 +13514,9 @@ src/crypt_message.cpp                ^test_h13_w7b_crypt2_1440\b
 src/crypt_chain.cpp                  ^test_h13_w7b_crypt2_1440\b
 src/cryptui.cpp                      ^test_h13_w7b_crypt2_1440\b
 tests/test_h13_w7b_crypt2_1440.c     ^test_h13_w7b_crypt2_1440\b
+# test_h13_w7c_dns_net_1440: Hunt-13 Wave 7C (H13S-2, H13S-6, H13S-11, H13S-21, H13S-23)
+src/dnsapi.cpp                       ^test_h13_w7c_dns_net_1440\b
+src/iphlpapi.cpp                     ^test_h13_w7c_dns_net_1440\b
+src/netapi32.cpp                     ^test_h13_w7c_dns_net_1440\b
+src/dhcpcsvc.cpp                     ^test_h13_w7c_dns_net_1440\b
+tests/test_h13_w7c_dns_net_1440.c    ^test_h13_w7c_dns_net_1440\b

@@ -865,13 +865,13 @@ DWORD do_dhcp4_request_params(DWORD flags, void *reserved, const WCHAR *adapter_
         return DHCP_ERR_INVALID_PARAMETER;
 
     if (flags & DHCPCAPI_REQ_PERSISTENT) {
+        std::vector<ULONG> ids;
+        ids.reserve(recd_params.nParams);
+        for (ULONG k = 0; k < recd_params.nParams; k++) ids.push_back(recd_params.Params[k].OptionId);
         tt::ScopedLock l(g_state_lock);
         std::string akey = ascii_lower(ifc->name);
         auto it = std::find_if(g_persistent_reqs.begin(), g_persistent_reqs.end(),
                                [&](const persistent_req &pr) { return pr.adapter_key == akey && pr.req_id == req_id_utf8; });
-        std::vector<ULONG> ids;
-        ids.reserve(recd_params.nParams);
-        for (ULONG k = 0; k < recd_params.nParams; k++) ids.push_back(recd_params.Params[k].OptionId);
         if (it != g_persistent_reqs.end()) it->option_ids = std::move(ids);
         else g_persistent_reqs.push_back({ akey, req_id_utf8, std::move(ids) });
     }
@@ -1011,10 +1011,12 @@ DWORD do_dhcp4_renew_lease(DWORD adapter_ip, DHCP_LEASE_INFO_ *lease_info,
         if (!tt_mem_writable(opt_out, sizeof *opt_out)) return DHCP_ERR_INVALID_PARAMETER;
         *opt_out = nullptr;
     }
-    if (lease_info->ClientUID.ClientUIDLength == 0 || lease_info->ClientUID.ClientUIDLength > 256 ||
-        !lease_info->ClientUID.ClientUID ||
-        !tt_mem_readable(lease_info->ClientUID.ClientUID, lease_info->ClientUID.ClientUIDLength))
+    DWORD uid_len = lease_info->ClientUID.ClientUIDLength;
+    BYTE *uid_ptr = lease_info->ClientUID.ClientUID;
+    if (uid_len == 0 || uid_len > 256 || !uid_ptr || !tt_mem_readable(uid_ptr, uid_len))
         return DHCP_ERR_INVALID_PARAMETER;
+    std::vector<BYTE> uid(uid_ptr, uid_ptr + uid_len);
+    DWORD ip_addr = lease_info->IpAddress;
 
     DWORD now = (DWORD)time(nullptr);
     DWORD dur = lease_info->Lease ? lease_info->Lease : 86400u;
@@ -1024,9 +1026,9 @@ DWORD do_dhcp4_renew_lease(DWORD adapter_ip, DHCP_LEASE_INFO_ *lease_info,
         tt::ScopedLock l(g_state_lock);
         bool found = false;
         for (active_ip4_lease &rec : g_ip4_leases) {
-            if (rec.uid.size() == lease_info->ClientUID.ClientUIDLength &&
-                !memcmp(rec.uid.data(), lease_info->ClientUID.ClientUID, rec.uid.size()) &&
-                rec.ip_addr == lease_info->IpAddress) {
+            if (rec.uid.size() == uid.size() &&
+                !memcmp(rec.uid.data(), uid.data(), rec.uid.size()) &&
+                rec.ip_addr == ip_addr) {
                 rec.obtained = now;
                 rec.t1 = now + t1_off;
                 rec.t2 = now + t2_off;
@@ -1049,16 +1051,18 @@ DWORD do_dhcp4_release_lease(DWORD adapter_ip, DHCP_LEASE_INFO_ *lease_info)
     (void)adapter_ip;
     if (!lease_info || !tt_mem_readable(lease_info, sizeof *lease_info))
         return DHCP_ERR_INVALID_PARAMETER;
-    if (lease_info->ClientUID.ClientUIDLength == 0 || lease_info->ClientUID.ClientUIDLength > 256 ||
-        !lease_info->ClientUID.ClientUID ||
-        !tt_mem_readable(lease_info->ClientUID.ClientUID, lease_info->ClientUID.ClientUIDLength))
+    DWORD uid_len = lease_info->ClientUID.ClientUIDLength;
+    BYTE *uid_ptr = lease_info->ClientUID.ClientUID;
+    if (uid_len == 0 || uid_len > 256 || !uid_ptr || !tt_mem_readable(uid_ptr, uid_len))
         return DHCP_ERR_INVALID_PARAMETER;
+    std::vector<BYTE> uid(uid_ptr, uid_ptr + uid_len);
+    DWORD ip_addr = lease_info->IpAddress;
 
     tt::ScopedLock l(g_state_lock);
     for (auto it = g_ip4_leases.begin(); it != g_ip4_leases.end(); ++it) {
-        if (it->uid.size() == lease_info->ClientUID.ClientUIDLength &&
-            !memcmp(it->uid.data(), lease_info->ClientUID.ClientUID, it->uid.size()) &&
-            it->ip_addr == lease_info->IpAddress) {
+        if (it->uid.size() == uid.size() &&
+            !memcmp(it->uid.data(), uid.data(), it->uid.size()) &&
+            it->ip_addr == ip_addr) {
             g_ip4_leases.erase(it);
             return DHCP_ERR_SUCCESS;
         }
@@ -1139,8 +1143,8 @@ DWORD do_v6_request_prefix(const WCHAR *adapter_w, const DHCPV6CAPI_CLASSID_ *cl
         tt::ScopedLock l(g_state_lock);
         auto it = std::find_if(g_v6_prefix_leases.begin(), g_v6_prefix_leases.end(),
                                [&](const active_v6_prefix_lease &x) { return x.adapter_key == akey && x.iaid == iaid; });
-        active_v6_prefix_lease rec = { akey, iaid, std::move(stored), lease_info->T1,
-                                       lease_info->T2, lease_info->MaxLeaseExpirationTime, now };
+        active_v6_prefix_lease rec = { akey, iaid, std::move(stored), now + 1800,
+                                       now + 2880, now + 7200, now };
         if (it != g_v6_prefix_leases.end()) *it = std::move(rec);
         else g_v6_prefix_leases.push_back(std::move(rec));
     }
@@ -1171,21 +1175,26 @@ DWORD do_v6_renew_prefix(const WCHAR *adapter_w, const DHCPV6CAPI_CLASSID_ *clas
     if (!ifc) return DHCP_ERR_FILE_NOT_FOUND;
 
     std::string akey = ascii_lower(ifc->name);
+    DWORD iaid = lease_info->iaid;
     int64_t now = (int64_t)time(nullptr);
+    bool found = false;
     {
         tt::ScopedLock l(g_state_lock);
         auto it = std::find_if(g_v6_prefix_leases.begin(), g_v6_prefix_leases.end(),
                                [&](const active_v6_prefix_lease &x) {
-                                   return x.adapter_key == akey && x.iaid == lease_info->iaid;
+                                   return x.adapter_key == akey && x.iaid == iaid;
                                });
-        if (it == g_v6_prefix_leases.end()) {
-            lease_info->status = DHCPV6_STATUS_NO_BINDING;
-            return DHCP_ERR_NOT_FOUND;
+        if (it != g_v6_prefix_leases.end()) {
+            it->t1 = now + 1800;
+            it->t2 = now + 2880;
+            it->max_exp = now + 7200;
+            it->last_renew = now;
+            found = true;
         }
-        it->t1 = now + 1800;
-        it->t2 = now + 2880;
-        it->max_exp = now + 7200;
-        it->last_renew = now;
+    }
+    if (!found) {
+        lease_info->status = DHCPV6_STATUS_NO_BINDING;
+        return DHCP_ERR_NOT_FOUND;
     }
 
     lease_info->T1 = now + 1800;
@@ -1226,16 +1235,20 @@ DWORD do_v6_release_prefix(const WCHAR *adapter_w, const DHCPV6CAPI_CLASSID_ *cl
     if (!ifc) return DHCP_ERR_FILE_NOT_FOUND;
 
     std::string akey = ascii_lower(ifc->name);
-    tt::ScopedLock l(g_state_lock);
-    for (auto it = g_v6_prefix_leases.begin(); it != g_v6_prefix_leases.end(); ++it) {
-        if (it->adapter_key == akey && it->iaid == lease_info->iaid) {
-            g_v6_prefix_leases.erase(it);
-            lease_info->status = DHCPV6_STATUS_NO_ERROR;
-            return DHCP_ERR_SUCCESS;
+    DWORD iaid = lease_info->iaid;
+    bool found = false;
+    {
+        tt::ScopedLock l(g_state_lock);
+        for (auto it = g_v6_prefix_leases.begin(); it != g_v6_prefix_leases.end(); ++it) {
+            if (it->adapter_key == akey && it->iaid == iaid) {
+                g_v6_prefix_leases.erase(it);
+                found = true;
+                break;
+            }
         }
     }
-    lease_info->status = DHCPV6_STATUS_NO_BINDING;
-    return DHCP_ERR_NOT_FOUND;
+    lease_info->status = found ? DHCPV6_STATUS_NO_ERROR : DHCPV6_STATUS_NO_BINDING;
+    return found ? DHCP_ERR_SUCCESS : DHCP_ERR_NOT_FOUND;
 }
 
 bool populate_v6_lease_entry(const tt_net::ifc &ifc, DHCPV6_LEASE_INFO_ *dst, std::vector<void *> &sub_allocs)
@@ -1911,10 +1924,12 @@ static WINAPI DWORD tt_DhcpSetMSFTVendorSpecificOptions(
     if (!ifc) return DHCP_ERR_FILE_NOT_FOUND;
 
     std::string akey = ascii_lower(ifc->name);
+    std::vector<BYTE> opts;
+    if (OptionListSize > 0) opts.assign(OptionList, OptionList + OptionListSize);
     {
         tt::ScopedLock l(g_state_lock);
-        if (OptionListSize > 0)
-            g_adapter4_state[akey].msft_vendor_opts.assign(OptionList, OptionList + OptionListSize);
+        if (!opts.empty())
+            g_adapter4_state[akey].msft_vendor_opts = std::move(opts);
         else
             g_adapter4_state[akey].msft_vendor_opts.clear();
     }
@@ -2530,12 +2545,14 @@ static WINAPI DWORD tt_Dhcpv6IsEnabled(WCHAR *adapterName, BOOL *enabled)
     if (!ifc) return DHCP_ERR_FILE_NOT_FOUND;
 
     std::string akey = ascii_lower(ifc->name);
-    tt::ScopedLock l(g_state_lock);
-    auto it = g_v6_enabled.find(akey);
-    if (it != g_v6_enabled.end())
-        *enabled = it->second ? TRUE : FALSE;
-    else
-        *enabled = !ifc->v6.empty() ? TRUE : FALSE;
+    BOOL en = !ifc->v6.empty() ? TRUE : FALSE;
+    {
+        tt::ScopedLock l(g_state_lock);
+        auto it = g_v6_enabled.find(akey);
+        if (it != g_v6_enabled.end())
+            en = it->second ? TRUE : FALSE;
+    }
+    *enabled = en;
     return DHCP_ERR_SUCCESS;
 }
 
@@ -2710,8 +2727,10 @@ static WINAPI DWORD tt_Dhcpv6SetUserClass(WCHAR *AdapterName, DWORD ClassLen, BY
     if (!ifc) return DHCP_ERR_FILE_NOT_FOUND;
 
     std::string akey = ascii_lower(ifc->name);
+    std::vector<BYTE> data;
+    if (ClassLen > 0) data.assign(ClassData, ClassData + ClassLen);
     tt::ScopedLock l(g_state_lock);
-    if (ClassLen > 0) g_v6_user_classes[akey].assign(ClassData, ClassData + ClassLen);
+    if (!data.empty()) g_v6_user_classes[akey] = std::move(data);
     else g_v6_user_classes.erase(akey);
     return DHCP_ERR_SUCCESS;
 }

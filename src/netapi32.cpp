@@ -4963,21 +4963,25 @@ static WINAPI DWORD tt_NetScheduleJobAdd(LPCWSTR server, LPBYTE bufptr, LPDWORD 
     DWORD err = 0;
     if (!is_local_server(server, &err)) return err;
 
-    auto *in = (const AT_INFO_ *)bufptr;
+    AT_INFO_ in;
+    memcpy(&in, bufptr, sizeof in);
     SchedJobRec rec;
-    rec.job_time      = in->JobTime;
-    rec.days_of_month = in->DaysOfMonth;
-    rec.days_of_week  = in->DaysOfWeek;
-    rec.flags         = in->Flags;
-    if (!in->Command || !read_guest_wstr(in->Command, rec.command, 4096) || rec.command.empty())
+    rec.job_time      = in.JobTime;
+    rec.days_of_month = in.DaysOfMonth;
+    rec.days_of_week  = in.DaysOfWeek;
+    rec.flags         = in.Flags;
+    if (!in.Command || !read_guest_wstr(in.Command, rec.command, 4096) || rec.command.empty())
         return ERROR_INVALID_PARAMETER;
 
-    auto &st = net_state();
-    tt::ScopedLock lk(st.mu);
-    st.ensure_init_locked();
-    rec.job_id = st.next_job_id++;
-    *jobid = rec.job_id;
-    st.jobs.push_back(std::move(rec));
+    DWORD id = 0;
+    {
+        auto &st = net_state();
+        tt::ScopedLock lk(st.mu);
+        st.ensure_init_locked();
+        id = rec.job_id = st.next_job_id++;
+        st.jobs.push_back(std::move(rec));
+    }
+    *jobid = id;
     return NERR_Success_;
 }
 
@@ -5744,16 +5748,23 @@ static WINAPI DWORD tt_NetShareCheck(LPCWSTR server, LPCWSTR device, LPDWORD typ
     std::u16string dev;
     if (!read_guest_wstr(device, dev, 1024)) return ERROR_NOACCESS;
     if (dev.empty()) return ERROR_INVALID_PARAMETER;
-    auto &st = net_state();
-    tt::ScopedLock lk(st.mu);
-    st.ensure_init_locked();
-    for (const auto &s : st.shares) {
-        if (!s.path.empty() && ieq_u16(s.path, dev)) {
-            *type = s.type;
-            return NERR_Success_;
+    DWORD found_type = 0;
+    bool found = false;
+    {
+        auto &st = net_state();
+        tt::ScopedLock lk(st.mu);
+        st.ensure_init_locked();
+        for (const auto &s : st.shares) {
+            if (!s.path.empty() && ieq_u16(s.path, dev)) {
+                found_type = s.type;
+                found = true;
+                break;
+            }
         }
     }
-    return NERR_DeviceNotShared_srv_;
+    if (!found) return NERR_DeviceNotShared_srv_;
+    *type = found_type;
+    return NERR_Success_;
 }
 
 static WINAPI DWORD tt_NetShareDelEx(LPCWSTR server, DWORD level, LPBYTE buf)

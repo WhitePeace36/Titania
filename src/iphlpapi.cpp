@@ -1659,10 +1659,14 @@ void tt_iphlp_thread_gone(uint64_t serial)
 }
 static DWORD subscribe(int kind, ULONG family, void *cb, void *ctx, BOOLEAN initial, HANDLE *out)
 {
-    if (!cb || !out) return ERR_INVALID_PARAMETER;
+    if (!cb || !out || !tt_mem_writable(out, sizeof *out)) return ERR_INVALID_PARAMETER;
     if (family != AF_UNSPEC && family != AF_INET && family != WS_AF_INET6) return ERR_INVALID_PARAMETER;   /* bug: any was taken */
-    mib_sub *s = new mib_sub{ kind, cb, ctx, family, initial != 0 };
+    mib_sub *s = new (std::nothrow) mib_sub{ kind, cb, ctx, family, initial != 0 };
+    if (!s) return ERR_NOT_ENOUGH_MEMORY;
     if (kind == 4) s->level = hint_level(0);   /* before the monitor knows it: no change is lost */
+    /* Populate *out before publishing s into subs so an unwritable out cannot leak a live subscription
+     * and callbacks (monitor or synchronous initial) always observe *out already set. */
+    if (!tt_poke(out, (HANDLE)s)) { delete s; return ERR_INVALID_PARAMETER; }
     tt::UnwindUndo on_unwind(nullptr, [](void *p) { if (p) { tt::ScopedLock l(note_lock); sub_unref_locked((mib_sub *)p); } }, true);
     {
         tt::ScopedLock l(note_lock);
@@ -1670,7 +1674,6 @@ static DWORD subscribe(int kind, ULONG family, void *cb, void *ctx, BOOLEAN init
         if (initial) { s->refs++; on_unwind.held(s); }   /* the initial notification's */
     }
     start_monitor();
-    *out = (HANDLE)s;
     if (initial) {
         /* Windows delivers MibInitialNotification synchronously on the calling thread before returning. */
         sub_call(s, nullptr, 3 /* MibInitialNotification */);
@@ -3248,8 +3251,11 @@ struct echo_job {
 WINAPI void echo_apc(ULONG_PTR p)
 {
     echo_job *j = (echo_job *)p;
-    ((void (WINAPI *)(void *, void *, ULONG))j->apc)(j->apc_ctx, &j->iosb, 0);
+    auto apc = (void (WINAPI *)(void *, void *, ULONG))j->apc;
+    void *ctx = j->apc_ctx;
+    auto iosb = j->iosb;
     delete j;
+    apc(ctx, &iosb, 0);
 }
 void echo_apc_drop(ULONG_PTR p) { delete (echo_job *)p; }
 void icmp_release(icmp_h *i)
