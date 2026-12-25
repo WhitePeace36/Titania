@@ -9,6 +9,7 @@
 
 #include "titania.h"
 #include "guest_probe.h"
+#include "code_ptr.h"
 #include <cstddef>
 #include <new>
 #include <stdint.h>
@@ -24,7 +25,7 @@ inline void com_release_safe(T *p)
     memcpy(&vtbl, p, sizeof(void *));
     const void *rel = nullptr;
     memcpy(&rel, static_cast<const uint8_t *>(vtbl) + 2 * sizeof(void *), sizeof(void *));
-    if (!rel || !tt_mem_readable(rel, 1)) return;
+    if (!tt_code_callable(rel)) return;
     tt::AppCall app;
     p->Release();
 }
@@ -37,7 +38,7 @@ inline bool com_addref_safe(T *p)
     memcpy(&vtbl, p, sizeof(void *));
     const void *ar = nullptr;
     memcpy(&ar, static_cast<const uint8_t *>(vtbl) + sizeof(void *), sizeof(void *));
-    if (!ar || !tt_mem_readable(ar, 1)) return false;
+    if (!tt_code_callable(ar)) return false;
     tt::AppCall app;
     p->AddRef();
     return true;

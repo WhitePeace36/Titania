@@ -10,6 +10,7 @@
 #define TT_GUEST_PROBE_H
 
 #include "titania.h"
+#include "code_ptr.h"
 #include <stdint.h>
 #include <string.h>
 #include <string>
@@ -252,7 +253,7 @@ static inline bool tt_probe_com_iface(const void *obj, size_t min_slots = 3, boo
         for (size_t i = 0; i < min_slots; i++) {
             const void *fn = nullptr;
             memcpy(&fn, base + i * sizeof(void *), sizeof(void *));
-            if (!fn || !tt_mem_readable(fn, 1)) return false;
+            if (!tt_code_callable(fn)) return false;
         }
     }
     return true;
