@@ -441,8 +441,9 @@ HRESULT WINAPI WsResetHeap(WS_HEAP *heap, WS_ERROR *error) {
     heap->ownedBuffers.clear();
     heap->requestedSize = 0;
     if (!heap->blocks.empty()) {
-        /* WWSAPI retains the initial chunk (or up to trimSize) across WsResetHeap */
-        SIZE_T keepLimit = heap->trimSize > 0 ? heap->trimSize : heap->blocks[0].size;
+        /* Win11 26100 (sweep269:113-128): always retain initial <=128B chunk regardless of trimSize;
+         * larger blocks are retained only while keptBytes + block.size <= trimSize. */
+        SIZE_T keepLimit = std::max<SIZE_T>(heap->trimSize, (SIZE_T)128u);
         SIZE_T keptBytes = 0;
         size_t keepCount = 0;
         for (size_t i = 0; i < heap->blocks.size(); ++i) {

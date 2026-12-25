@@ -434,7 +434,7 @@ bool tt_wl_drag_start(const std::vector<std::string> &mimes, uint32_t actions, v
     if (!tt_wl_available() || !actions) return false;
     tt_wl_lock();
     struct tt_wl_window *ww = wl.pointer_focus;
-    if (!wl.data_device || !wl.data_device_mgr || !ww || !ww->surface || wl.buttons_down <= 0 || drag.src) { tt_wl_unlock(); return false; }
+    if ((!wl.data_device && !drag_ignore_test) || !wl.data_device_mgr || !ww || !ww->surface || wl.buttons_down <= 0 || drag.src) { tt_wl_unlock(); return false; }
     drag.src = wl_data_device_manager_create_data_source(wl.data_device_mgr);
     drag.cb = cb; drag.engaged = false;
     wl_data_source_add_listener(drag.src, &drag_listener, NULL);

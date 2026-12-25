@@ -7,6 +7,7 @@
 #define COBJMACROS
 #include <windows.h>
 #include <stdio.h>
+#include <setjmp.h>
 #include <stdint.h>
 #include <string.h>
 #include <wchar.h>
@@ -18,6 +19,25 @@ static int g_fails = 0;
         g_fails++; \
     } \
 } while (0)
+
+static jmp_buf g_av_jmp;
+static volatile DWORD g_av_exc;
+static LONG CALLBACK p2_av_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
+        g_av_exc = ep->ExceptionRecord->ExceptionCode;
+        longjmp(g_av_jmp, 1);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+static DWORD call_cfs_expect_av(HRESULT (WINAPI *fn)(void *, void *, void **), void *self, void *stream, void **out)
+{
+    g_av_exc = 0;
+    void *vh = AddVectoredExceptionHandler(1, p2_av_veh);
+    if (!setjmp(g_av_jmp)) (void)fn(self, stream, out);
+    RemoveVectoredExceptionHandler(vh);
+    return g_av_exc;
+}
 
 typedef struct HSTRING__ *HSTRING_;
 typedef struct { INT64 value; } EventRegistrationToken_;
@@ -773,10 +793,17 @@ static void test_windows_storage(void)
     if (rrs) {
         void *ref = (void *)(uintptr_t)1;
         ThreeSlotObj bad3 = { g_3slot_vtbl };
+        /* Win11 26100 (run18/p27_sweep269:58-63, W19-82): NULL -> E_POINTER, unreadable -> C0000005 (*out=NULL),
+         * 3-slot non-IRandomAccessStream -> E_NOINTERFACE, NULL out -> C0000005 */
         CHECK(rrs->lpVtbl->CreateFromStream(rrs, NULL, &ref) == E_POINTER && ref == NULL, "CreateFromStream NULL");
-        CHECK(rrs->lpVtbl->CreateFromStream(rrs, g_noaccess, &ref) == E_INVALIDARG && ref == NULL, "CreateFromStream noaccess");
-        CHECK(rrs->lpVtbl->CreateFromStream(rrs, &bad3, &ref) == E_INVALIDARG && ref == NULL, "CreateFromStream 3-slot");
+        ref = (void *)(uintptr_t)1;
+        CHECK(call_cfs_expect_av((HRESULT (WINAPI *)(void *, void *, void **))(void *)rrs->lpVtbl->CreateFromStream, rrs, g_noaccess, &ref) == EXCEPTION_ACCESS_VIOLATION && ref == NULL,
+              "CreateFromStream noaccess -> C0000005");
+        ref = (void *)(uintptr_t)1;
+        CHECK(rrs->lpVtbl->CreateFromStream(rrs, &bad3, &ref) == E_NOINTERFACE && ref == NULL, "CreateFromStream 3-slot -> E_NOINTERFACE");
         if (ras) {
+            CHECK(call_cfs_expect_av((HRESULT (WINAPI *)(void *, void *, void **))(void *)rrs->lpVtbl->CreateFromStream, rrs, ras, NULL) == EXCEPTION_ACCESS_VIOLATION,
+                  "CreateFromStream NULL out -> C0000005");
             IRasRef_t *sref = NULL;
             CHECK(SUCCEEDED(rrs->lpVtbl->CreateFromStream(rrs, ras, (void **)&sref)) && sref != NULL, "CreateFromStream ok");
             if (sref) {

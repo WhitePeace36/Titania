@@ -5866,9 +5866,11 @@ public:
         emit_notif(has_tool, true, now_rt, now_mt, GUID_NOTIFICATION_PERFORMANCE_, DMUS_NOTIFICATION_MUSICSTARTED_, nullptr);
         emit_notif(has_tool, true, now_rt, now_mt, GUID_NOTIFICATION_SEGMENT_, DMUS_NOTIFICATION_SEGSTART_, st);
 
+        bool has_midi_events = false;
         if (has_tool) {
             bool std_midi = false;
             std::vector<MidiSegEvent> events = DirectMusicSegmentObj::copy_midi_events(pSegment, &std_midi);
+            has_midi_events = !events.empty();
             DMUS_PMSG_ *dirty = nullptr;
             if (AllocPMsg(sizeof(DMUS_PMSG_), &dirty) == S_OK && dirty) {
                 dirty->rtTime = now_rt;
@@ -5955,7 +5957,7 @@ public:
         if (seg_len > 0) {
             emit_notif(has_tool, true, now_rt, now_mt + seg_len - 1450, GUID_NOTIFICATION_SEGMENT_, DMUS_NOTIFICATION_SEGALMOSTEND_, st);
             emit_notif(has_tool, true, now_rt, now_mt + seg_len, GUID_NOTIFICATION_SEGMENT_, DMUS_NOTIFICATION_SEGEND_, st);
-            if (has_tool && start_mt == 0) {
+            if (has_tool && (start_mt == 0 || has_midi_events)) {
                 DMUS_PMSG_ *end_dirty = nullptr;
                 if (AllocPMsg(sizeof(DMUS_PMSG_), &end_dirty) == S_OK && end_dirty) {
                     end_dirty->rtTime = now_rt;

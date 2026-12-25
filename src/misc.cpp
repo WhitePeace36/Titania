@@ -818,12 +818,12 @@ static WINAPI HRESULT tt_CoRegisterInitializeSpy(tt::IUnknown *spy, uint64_t *co
     init_spy *node = new (std::nothrow) init_spy{ init_spies, id, s };
     if (!node) { s->Release(); return E_OUTOFMEMORY; }
     init_spies = node;
-    *cookie = (uint64_t)(DWORD)syscall(SYS_gettid) << 32 | id;
+    *cookie = (uint64_t)tt_win_id((uint32_t)syscall(SYS_gettid)) << 32 | id;
     return S_OK;
 }
 static WINAPI HRESULT tt_CoRevokeInitializeSpy(uint64_t cookie)
 {
-    if ((DWORD)(cookie >> 32) != (DWORD)syscall(SYS_gettid)) return E_INVALIDARG;   /* only its own thread's */
+    if ((DWORD)(cookie >> 32) != tt_win_id((uint32_t)syscall(SYS_gettid))) return E_INVALIDARG;   /* only its own thread's */
     for (init_spy **p = &init_spies; *p; p = &(*p)->next) if ((*p)->id == (DWORD)cookie) {
         init_spy *e = *p;
         *p = e->next;

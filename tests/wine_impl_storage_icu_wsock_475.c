@@ -20,6 +20,7 @@
 #include <shlobj.h>
 #include <mmsystem.h>
 #include <stdio.h>
+#include <setjmp.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,6 +30,25 @@ static int fails;
 #define CHECK(cond, msg) do { \
     if (!(cond)) { printf("FAIL line %d: %s (%s)\n", __LINE__, #cond, (msg)); fails++; } \
 } while (0)
+
+static jmp_buf g_cfs_jmp;
+static volatile DWORD g_cfs_exc;
+static LONG CALLBACK cfs_av_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
+        g_cfs_exc = ep->ExceptionRecord->ExceptionCode;
+        longjmp(g_cfs_jmp, 1);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+static DWORD call_cfs_expect_av(HRESULT (WINAPI *fn)(void *, void *, void **), void *self, void *stream, void **out)
+{
+    g_cfs_exc = 0;
+    void *vh = AddVectoredExceptionHandler(1, cfs_av_veh);
+    if (!setjmp(g_cfs_jmp)) (void)fn(self, stream, out);
+    RemoveVectoredExceptionHandler(vh);
+    return g_cfs_exc;
+}
 
 static int eat_has_name(HMODULE mod, const char *target)
 {
@@ -298,9 +318,12 @@ static void test_windows_storage(void)
                         CHECK(rfv->QueryInterface(refFact, &kIID_IRasRefStatics, &statics) == S_OK && statics, "QI RasRefStatics");
                         if (statics) {
                             IRandomAccessStreamReferenceStatics_vtbl *sv = *(IRandomAccessStreamReferenceStatics_vtbl **)statics;
-                            void *refObj = NULL;
-                            /* an unreadable stream is rejected like NULL: E_POINTER (Wine windows.storage storage.c:186-187; d12e8e08) */
-                            CHECK(sv->CreateFromStream(statics, (void *)(uintptr_t)0x10, &refObj) == E_POINTER && !refObj, "CreateFromStream bad stream ptr (H4)");
+                            void *refObj = (void *)(uintptr_t)1;
+                            /* Win11 26100 (run18/p27_sweep269:58-60, W19-82): NULL -> E_POINTER, unreadable 0x10 -> C0000005 with *out zeroed */
+                            CHECK(sv->CreateFromStream(statics, NULL, &refObj) == E_POINTER && !refObj, "CreateFromStream NULL stream -> E_POINTER");
+                            refObj = (void *)(uintptr_t)1;
+                            CHECK(call_cfs_expect_av(sv->CreateFromStream, statics, (void *)(uintptr_t)0x10, &refObj) == EXCEPTION_ACCESS_VIOLATION && !refObj,
+                                  "CreateFromStream bad stream ptr -> C0000005 (W19-82)");
                             CHECK(sv->CreateFromStream(statics, ras, &refObj) == S_OK && refObj, "CreateFromStream");
                             if (refObj) {
                                 IRandomAccessStreamReference_vtbl *refv = *(IRandomAccessStreamReference_vtbl **)refObj;

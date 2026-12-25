@@ -1119,12 +1119,11 @@ public:
         std::vector<ShutdownAsyncAction *> actions;
         pthread_mutex_lock(&lock_);
         state_ = QState::ShutDown;
-        for (auto *a : shutdown_actions_) {
-            if (a) { a->addref_internal(); actions.push_back(a); }
-        }
+        actions.swap(shutdown_actions_);
         pthread_mutex_unlock(&lock_);
 
         for (auto *a : actions) {
+            if (!a) continue;
             a->mark_completed();
             a->Release();
         }

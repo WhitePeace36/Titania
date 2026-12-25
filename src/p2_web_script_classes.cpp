@@ -33099,6 +33099,13 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
         auto *ctx = static_cast<SaxParseCtx *>(vctx);
         if (ctx->check_abort() || !ctx->ch || len <= 0) return;
         size_t off = ctx->cur_offset();
+        if (ctx->raw_utf8() && ctx->prev_end_off < off && (*ctx->bytes)[ctx->prev_end_off] == '&') {
+            ctx->flush_chars();
+            if (ctx->check_abort()) return;
+            ctx->emit_chars_with_lb(ctx->prev_end_off, off, ch_utf8, len);
+            ctx->prev_end_off = off;
+            return;
+        }
         if (!ctx->has_pending_chars) {
             ctx->has_pending_chars = true;
             ctx->pending_start = ctx->prev_end_off;

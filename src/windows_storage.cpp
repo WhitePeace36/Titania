@@ -13,6 +13,7 @@
 #include "util/ascii.h"
 #include "util/file_url.h"
 #include "util/guest_probe.h"
+#include "util/guest_raise.h"
 #include "util/com_box.h"
 #include "util/win_dir_rm.h"
 #include "util/win_path.h"
@@ -1161,12 +1162,27 @@ struct RasRefFactory final : tt::IActivationFactory {
         }
         HRESULT WINAPI CreateFromStream(IRandomAccessStream_ *stream, IRandomAccessStreamReference_ **out) override
         {
-            if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-            *out = nullptr;
+            /* Win11 26100 (run18/p27_sweep269:58-63, W19-82): zero *out first (faults on NULL/bad out),
+             * NULL stream -> E_POINTER, unreadable stream -> C0000005, non-IRandomAccessStream -> E_NOINTERFACE. */
+            IRandomAccessStreamReference_ *zero = nullptr;
+            tt_guest_write(out, &zero, sizeof(zero));
             if (!stream) return E_POINTER;
-            if (!tt_probe_com_iface(stream, 15, true)) return E_INVALIDARG;
-            *out = new (std::nothrow) RandomAccessStreamRefObj(stream, u"application/octet-stream");
-            return *out ? S_OK : E_OUTOFMEMORY;
+            void *vtbl = nullptr;
+            tt_guest_read(&vtbl, stream, sizeof(vtbl));
+            tt_guest_need(vtbl, sizeof(void *));
+            IRandomAccessStream_ *ras = nullptr;
+            HRESULT hr = E_NOINTERFACE;
+            { tt::AppCall app; hr = stream->QueryInterface(IID_IRandomAccessStream, (void **)&ras); }
+            if (FAILED(hr)) return hr;
+            if (!ras) return E_NOINTERFACE;
+            auto *obj = new (std::nothrow) RandomAccessStreamRefObj(ras, u"application/octet-stream");
+            { tt::AppCall app; ras->Release(); }
+            if (!obj) return E_OUTOFMEMORY;
+            if (!tt_poke_copy(out, &obj, sizeof(obj))) {
+                obj->Release();
+                tt_raise_guest_fault(true);
+            }
+            return S_OK;
         }
     };
 

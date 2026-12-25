@@ -248,13 +248,21 @@ static void test_webservices_closure(void)
     CHECK(pWsGetHeapProperty(heap, 3, &actual, sizeof(actual), NULL) == S_OK && actual == 128,
           "actual after WsResetHeap = %Iu (expected 128)", actual);
 
-    /* WsResetHeap with trimSize < blocks[0].size frees blocks[0] */
+    /* Win11 26100 (run18/p27_sweep269:113-128): initial 128B chunk stays even with trim=1; 4096B chunk with trim=1 drops to 0 */
     WS_HEAP *trimHeap = NULL;
     CHECK(pWsCreateHeap(65536, 1, NULL, 0, &trimHeap, NULL) == S_OK, "WsCreateHeap(trim=1)");
     CHECK(pWsAlloc(trimHeap, 16, &ptr, NULL) == S_OK, "WsAlloc(trimHeap, 16)");
     CHECK(pWsResetHeap(trimHeap, NULL) == S_OK, "WsResetHeap(trimHeap)");
+    CHECK(pWsGetHeapProperty(trimHeap, 3, &actual, sizeof(actual), NULL) == S_OK && actual == 128,
+          "actual after WsResetHeap(16, trim=1) = %Iu (expected 128)", actual);
+    pWsFreeHeap(trimHeap);
+
+    trimHeap = NULL;
+    CHECK(pWsCreateHeap(65536, 1, NULL, 0, &trimHeap, NULL) == S_OK, "WsCreateHeap(4096, trim=1)");
+    CHECK(pWsAlloc(trimHeap, 4096, &ptr, NULL) == S_OK, "WsAlloc(trimHeap, 4096)");
+    CHECK(pWsResetHeap(trimHeap, NULL) == S_OK, "WsResetHeap(trimHeap 4096)");
     CHECK(pWsGetHeapProperty(trimHeap, 3, &actual, sizeof(actual), NULL) == S_OK && actual == 0,
-          "actual after WsResetHeap(trim=1) = %Iu (expected 0)", actual);
+          "actual after WsResetHeap(4096, trim=1) = %Iu (expected 0)", actual);
     pWsFreeHeap(trimHeap);
 
     /* 2. DateTime <-> FileTime boundary parity */

@@ -1811,7 +1811,8 @@ static WINAPI HRESULT tt_SafeArrayCopy(SAFEARRAY *psa, SAFEARRAY **out)
     if (!sa_probe_desc(psa, false, &dims)) return E_INVALIDARG;
     SaCells c = sa_cells(psa, dims);
     if (!c.cb) return E_INVALIDARG;
-    if (__builtin_expect(psa->cLocks >= 0xFFFF, 0)) return E_UNEXPECTED_;
+    /* FADF_RECORD with data proceeds through AddRef -> AllocData -> SaHold -> SafeArrayDestroy (Win11 26100, sweep166) */
+    if (!(c.ri && c.pv) && __builtin_expect(psa->cLocks >= 0xFFFF, 0)) return E_UNEXPECTED_;
     SAFEARRAY *n;
     HRESULT hr = tt_SafeArrayAllocDescriptor(dims, &n);
     if (hr < 0) return hr;

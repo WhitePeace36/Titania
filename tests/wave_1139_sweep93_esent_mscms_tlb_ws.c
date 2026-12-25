@@ -507,7 +507,7 @@ static void test_webservices(void)
 #undef WFN
     if (g_fails) return;
 
-    /* 4a. WsResetHeap retains min(actualSize, trimSize) */
+    /* 4a. WsResetHeap retains initial 128B chunk regardless of trimSize, trims >128B chunks above trimSize (Win11 26100, run18/p27_sweep269:113-128) */
     void *heap = NULL;
     CHECK(p_WsCreateHeap(65536, 1, NULL, 0, &heap, NULL) == S_OK && heap != NULL, "WsCreateHeap");
     if (heap) {
@@ -515,8 +515,19 @@ static void test_webservices(void)
         CHECK(p_WsAlloc(heap, 64, &mem, NULL) == S_OK && mem != NULL, "WsAlloc");
         CHECK(p_WsResetHeap(heap, NULL) == S_OK, "WsResetHeap");
         SIZE_T actual = 0;
-        CHECK(p_WsGetHeapProperty(heap, 3 /* WS_HEAP_PROPERTY_ACTUAL_SIZE */, &actual, sizeof(actual), NULL) == S_OK && actual == 1,
-              "WsResetHeap actualSize=%lu (expected 1)", (unsigned long)actual);
+        CHECK(p_WsGetHeapProperty(heap, 3 /* WS_HEAP_PROPERTY_ACTUAL_SIZE */, &actual, sizeof(actual), NULL) == S_OK && actual == 128,
+              "WsResetHeap actualSize=%lu (expected 128)", (unsigned long)actual);
+        p_WsFreeHeap(heap);
+    }
+    heap = NULL;
+    CHECK(p_WsCreateHeap(65536, 1, NULL, 0, &heap, NULL) == S_OK && heap != NULL, "WsCreateHeap(4096)");
+    if (heap) {
+        void *mem = NULL;
+        CHECK(p_WsAlloc(heap, 4096, &mem, NULL) == S_OK && mem != NULL, "WsAlloc(4096)");
+        CHECK(p_WsResetHeap(heap, NULL) == S_OK, "WsResetHeap(4096)");
+        SIZE_T actual = 99;
+        CHECK(p_WsGetHeapProperty(heap, 3 /* WS_HEAP_PROPERTY_ACTUAL_SIZE */, &actual, sizeof(actual), NULL) == S_OK && actual == 0,
+              "WsResetHeap(4096, trim=1) actualSize=%lu (expected 0)", (unsigned long)actual);
         p_WsFreeHeap(heap);
     }
 

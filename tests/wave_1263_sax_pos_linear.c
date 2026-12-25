@@ -472,9 +472,9 @@ static void test_locator_parity(const GUID *clsid, int is_v6, int normalize_lb, 
                       label, e_mid ? e_mid->line : -1, e_mid ? e_mid->col : -1, rl, rc + 4);
             }
         } else {
-            /* Raw un-normalized single chunk for the CRLF tail */
+            /* Raw un-normalized single chunk starts at hi_start (Win11 26100 own-tests/run6: (2,7)) */
             check_ev_pos(&h, EV_CHARS, "\\r\\n\\r\\nmid\\r\\nend", 0, kXml,
-                         is_v6 ? a1_txt_end : crlf_start, label);
+                         is_v6 ? a1_txt_end : hi_start, label);
         }
     }
 
@@ -505,16 +505,16 @@ static void test_locator_parity(const GUID *clsid, int is_v6, int normalize_lb, 
         } else {
             const SaxEv *e_l3 = find_ev(&h, EV_CHARS, "L3", 0);
             int rl = 0, rc = 0;
-            ref_pos_at(kXml, l3_start, &rl, &rc);
-            int exp_col = normalize_lb ? rc + 2 : rc; /* normalize_lb splits leading \r\n (+2 col) */
+            ref_pos_at(kXml, normalize_lb ? l3_start : amp_start + 5, &rl, &rc);
+            int exp_col = normalize_lb ? rc + 2 : rc; /* Win11 26100 (run6): norm splits at col 21; raw keeps " L2\r\nL3" at col 16 */
             CHECK(e_l3 && e_l3->line == rl && e_l3->col == exp_col, "%s: v3 L3 chars (%d,%d) != (%d,%d)",
                   label, e_l3 ? e_l3->line : -1, e_l3 ? e_l3->col : -1, rl, exp_col);
         }
         check_ev_pos(&h, EV_END, "ent", 0, kXml, is_v6 ? ent_close + 5 : ent_close + 2, label);
     }
 
-    /* 6. Comment (calls pos_at(prev_end_off), right after preceding whitespace text node) */
-    size_t cmt_prev_end = is_v6 ? find_off(kXml, "line-->") + 6 : find_off(kXml, "<!--cmt");   /* v6: the closing '>' (Win11 26100) */
+    /* 6. Comment (Win11 26100 own-tests/run6: v6 at closing '>', v3 at first char after "<!--") */
+    size_t cmt_prev_end = is_v6 ? find_off(kXml, "line-->") + 6 : find_off(kXml, "<!--cmt") + 4;
     check_ev_pos(&h, EV_COMMENT, "cmt", 0, kXml, cmt_prev_end, label);
 
     /* 7. CDATA with CRLF (calls pos_at(data_start-1), split CRLF pos_at, pos_at(off-1)) */
@@ -534,7 +534,7 @@ static void test_locator_parity(const GUID *clsid, int is_v6, int normalize_lb, 
     size_t sc_open_end = find_off(kXml, "<sc/>") + 5;
     check_ev_pos(&h, EV_START, "sc", 0, kXml, is_v6 ? sc_open_end - 1 : sc_open_end, label);
     check_ev_pos(&h, EV_END, "sc", 0, kXml, is_v6 ? sc_open_end - 1 : sc_open_end, label);
-    check_ev_pos(&h, EV_COMMENT, "after_sc", 0, kXml, is_v6 ? find_off(kXml, "after_sc-->") + 10 : sc_open_end, label);
+    check_ev_pos(&h, EV_COMMENT, "after_sc", 0, kXml, is_v6 ? find_off(kXml, "after_sc-->") + 10 : sc_open_end + 4, label);
 
     /* 9. Final </doc> */
     size_t doc_close = find_off(kXml, "</doc>");
