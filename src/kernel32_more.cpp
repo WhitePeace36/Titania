@@ -647,6 +647,7 @@ static WINAPI DWORD tt_GetFinalPathNameByHandleA(HANDLE h, char *buf, DWORD n, D
  * share mode and flags, checked against the other opens like CreateFile. FILE_ATTRIBUTE_* bits are
  * ERROR_INVALID_PARAMETER, a directory ERROR_ACCESS_DENIED (it opens non-directories only, as Windows). */
 extern DWORD tt_share_open(tt_object *o, DWORD access, DWORD share, bool delete_on_close);
+extern "C" void tt_file_set_mode_extra(tt_object *o, DWORD extra);   /* file.cpp */
 static WINAPI HANDLE tt_ReOpenFile(HANDLE h, DWORD acc, DWORD share, DWORD flags)
 {
     if (flags & 0x7FFFF) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return INVALID_HANDLE_VALUE; }
@@ -688,7 +689,16 @@ static WINAPI HANDLE tt_ReOpenFile(HANDLE h, DWORD acc, DWORD share, DWORD flags
     bool rd = rights & 0x21 /* FILE_READ_DATA | FILE_EXECUTE */, wr = rights & 6 /* FILE_WRITE_DATA | FILE_APPEND_DATA */;
     char p[48]; snprintf(p, sizeof p, "/proc/self/fd/%d", o->u.file.fd);
     bool append = (rights & 6) == 4;   /* FILE_APPEND_DATA only: O_APPEND, as CreateFile (a new open: not inherited from the source fd) */
-    int fd = open(p, O_CLOEXEC | O_NOCTTY | (rd && wr ? O_RDWR : wr ? O_WRONLY : O_RDONLY) | (append ? O_APPEND : 0));
+    struct stat os;
+    bool is_reg = !fstat(o->u.file.fd, &os) && S_ISREG(os.st_mode);
+    int of = O_CLOEXEC | O_NOCTTY | (rd && wr ? O_RDWR : wr ? O_WRONLY : O_RDONLY) | (append ? O_APPEND : 0);
+    if ((flags & 0x80000000u /* FILE_FLAG_WRITE_THROUGH */) && is_reg) of |= O_DSYNC;
+    int fd = open(p, of);
+    bool dsync_fallback = false;
+    if (__builtin_expect(fd < 0 && errno == EINVAL && (of & O_DSYNC), 0)) {
+        fd = open(p, of & ~O_DSYNC);
+        dsync_fallback = fd >= 0;
+    }
     if (fd < 0 && errno == EACCES && !rd && !wr) fd = open(p, O_CLOEXEC | O_PATH);   /* attributes only */
     if (fd < 0) { tt_set_last_error(tt_errno_to_win(errno)); return INVALID_HANDLE_VALUE; }
     tt_object *n = tt_object_new(TT_OBJ_FILE);
@@ -700,11 +710,11 @@ static WINAPI HANDLE tt_ReOpenFile(HANDLE h, DWORD acc, DWORD share, DWORD flags
     if (DWORD e = tt_share_open(n, rights, share, del)) { tt_object_release(n); tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
     n->u.file.delete_on_close = del;
     n->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;
-    struct stat rs;   /* regular files only, as CreateFile */
-    n->u.file.unbuffered = (flags & 0x20000000 /* FILE_FLAG_NO_BUFFERING */) && !fstat(fd, &rs) && S_ISREG(rs.st_mode);
+    n->u.file.unbuffered = (flags & 0x20000000 /* FILE_FLAG_NO_BUFFERING */) && is_reg;
     n->u.file.append = append;
     extern void tt_file_note_open_flags(tt_object *o, DWORD flags);   /* file.cpp */
     tt_file_note_open_flags(n, flags);
+    if (dsync_fallback) tt_file_set_mode_extra(n, 0x02u /* FILE_WRITE_THROUGH */);
     HANDLE nh = tt_handle_alloc_access(n, rights | 0x00800000u);
     if (!nh) { n->u.file.delete_on_close = false; tt_object_release(n); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return INVALID_HANDLE_VALUE; }   /* handle table full (the file stays) */
     extern bool tt_tx_stage_gone(tt_object *o, const char *path, uint8_t how, bool gone);

@@ -6570,6 +6570,7 @@ finally:
         shutil.rmtree(d, ignore_errors=True)
 '
 run "test_p2_own8_ws2_1440 (OWN-8 Winsock Win11 26100 sweep162 parity: options.fragment IPv4/IPv6, options.ttl, WSARecv/From/Msg & WSASend/To/Msg arrays/overlapped, closesocket_during, connect.refused)" "TEST_P2_OWN8_WS2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p2_own8_ws2_1440.exe
+run "test_p1_fl1b_sibs_1440 (FL-1b P1 MF FileStream::Flush error propagation + KR3-5-SIB1 ReOpenFile O_DSYNC + KR3-5-SIB2 NtWriteFileGather dynamic write-through sync)" "TEST_P1_FL1B_SIBS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 LD_PRELOAD="$PWD/$T/syncfail.so" prlimit --core=1 ../titania test_p1_fl1b_sibs_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

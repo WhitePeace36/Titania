@@ -12836,3 +12836,8 @@ src/ieframe_webbrowser.cpp           ^test_p2_mxv9_logic3_1440\b
 src/quartz.cpp                       ^test_p2_mxv9_logic3_1440\b
 tools/audit_guardrails.py            ^test_p2_mxv9_logic3_1440\b
 tests/test_p2_mxv9_logic3_1440.c     ^test_p2_mxv9_logic3_1440\b
+src/mfsource.cpp                     ^test_p1_fl1b_sibs_1440\b
+src/kernel32_more.cpp                ^test_p1_fl1b_sibs_1440\b
+src/ntdll_syscalls_ext.cpp           ^test_p1_fl1b_sibs_1440\b
+tests/syncfail.c                     ^test_p1_fl1b_sibs_1440\b
+tests/test_p1_fl1b_sibs_1440.c       ^test_p1_fl1b_sibs_1440\b

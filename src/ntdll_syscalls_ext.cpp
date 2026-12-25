@@ -28,6 +28,7 @@
  */
 #include "titania.h"
 #include "util/handle_rights.h"
+#include "util/fd_sync.h"
 #include "util/filetime.h"
 #include "util/guid.h"
 #include "util/sd_tail.h"
@@ -79,6 +80,7 @@ namespace tt_sec { bool probe_sd_read(const SD_ *sd, NTSTATUS *status); }   /* s
 extern WINAPI NTSTATUS tt_wait_multi_nt(DWORD count, const HANDLE *hs, bool all, bool alertable, const LONGLONG *timeout);
 extern NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx, void *iosb,
                                       void *buf, ULONG len, ULONG filter, BOOLEAN subtree);
+extern DWORD tt_file_mode_extra(tt_object *o);   /* file.cpp */
 
 namespace {
 
@@ -1917,6 +1919,12 @@ NTSTATUS nt_scatter_gather(HANDLE file_h, HANDLE event, void *apc, void *apc_ctx
     }
     if (is_write && total < (int64_t)len)
         return (!last_err || last_err == EAGAIN) ? ST_DISK_FULL : scatter_err_status(last_err);
+    if (is_write && total > 0 && (tt_file_mode_extra(f.get()) & 0x02u /* FILE_WRITE_THROUGH */)) {
+        int fl = fcntl(fd, F_GETFL);
+        if (fl >= 0 && !(fl & (O_DSYNC | O_PATH))) {
+            if (int se = tt_fd_sync(fd, true)) return scatter_err_status(se);
+        }
+    }
 
     NTSTATUS done_st = (!is_write && total == 0 && len > 0) ? ST_END_OF_FILE : ST_OK;
     tt_object *port = (!apc && apc_ctx) ? __atomic_load_n(&f->port, __ATOMIC_ACQUIRE) : nullptr;

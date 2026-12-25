@@ -15,6 +15,7 @@
 #include "mf_attr.h"
 #include "mf_dxva_ifaces.h"
 #include "util/fd_io.h"
+#include "util/fd_sync.h"
 #include "util/file_url.h"
 #include "util/com_box.h"
 #include "util/guest_probe.h"
@@ -578,7 +579,10 @@ public:
     {
         tt::ScopedLock l(lock_);
         if (fd_ < 0) return E_INVALIDARG;
-        if (access_ & 2) fdatasync(fd_);
+        if (access_ & 2) {
+            if (int e = tt_fd_sync(fd_, true))
+                return (HRESULT)(0x80070000u | (tt_errno_to_win(e) & 0xFFFFu));
+        }
         return S_OK;
     }
     HRESULT WINAPI Close() override
