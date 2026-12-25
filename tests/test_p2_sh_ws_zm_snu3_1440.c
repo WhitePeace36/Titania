@@ -357,9 +357,14 @@ static DWORD WINAPI ws_recv_thread(void *p)
     WsRecvArg *a = (WsRecvArg *)p;
     const WS_MESSAGE_DESCRIPTION *d = &g_ws_msg_desc;
     SetEvent(a->ev_started);
-    a->hr = WsReceiveMessage(a->ch, a->msg, &d, 1, WS_RECEIVE_REQUIRED_MESSAGE,
-                             WS_READ_REQUIRED_VALUE, NULL, &a->got_val, sizeof(a->got_val),
-                             NULL, NULL, NULL);
+    /* Retry if main's startup WsResetMessage readiness probe overlaps entry */
+    for (int i = 0; i < 200; i++) {
+        a->hr = WsReceiveMessage(a->ch, a->msg, &d, 1, WS_RECEIVE_REQUIRED_MESSAGE,
+                                 WS_READ_REQUIRED_VALUE, NULL, &a->got_val, sizeof(a->got_val),
+                                 NULL, NULL, NULL);
+        if (a->hr != WS_E_INVALID_OPERATION) break;
+        Sleep(1);
+    }
     return 0;
 }
 
