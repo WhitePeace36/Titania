@@ -3,6 +3,7 @@
 #include "monitor_list.h"
 #include "util/display_guid.h"
 #include "util/guest_probe.h"
+#include "util/muldiv64.h"
 #include "util/win_id.h"
 #include "nls.h"
 #include <limits.h>
@@ -1877,9 +1878,16 @@ static WINAPI LONG tt_GetDpiForMonitor(HMONITOR h, int t, UINT *x, UINT *y)
 int tt_user32::MulDiv_(int a, int b, int c)
 {
     if (!c) return -1;
-    int64_t p = (int64_t)a * b, d = c;
-    if (d < 0) { p = -p; d = -d; }
-    return (int)(p >= 0 ? (p + d / 2) / d : -((-p + d / 2) / d));
+    int64_t p = (int64_t)a * b;
+    bool neg = (p < 0) != (c < 0);
+    uint64_t up = p < 0 ? (uint64_t)-p : (uint64_t)p;
+    uint32_t uc = c < 0 ? 0u - (uint32_t)c : (uint32_t)c;
+    uint64_t num = up + (uc >> 1);
+    if ((uint32_t)(num >> 32) >= uc) return -1;
+    uint32_t rem;
+    uint32_t q = (uint32_t)tt_div64_32(num, uc, &rem);
+    if (q > (uint32_t)INT32_MAX + (neg ? 1u : 0u)) return -1;
+    return neg ? (int)(0u - q) : (int)q;
 }
 /* points between a window's logical coordinates and the physical pixels of its monitor: with an
  * unaware process the desktop is in the compositor's logical units, aware processes see pixels */

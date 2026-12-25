@@ -1085,7 +1085,15 @@ static WINAPI signed char tt_RtlFindMostSignificantBit(ULONGLONG v) { return v ?
 /* ================================================================== random numbers */
 
 /* Windows' exact generator: seed = (seed * 0x7fffffed + 0x7fffffc3) mod 0x7fffffff */
-static WINAPI ULONG tt_RtlUniform(ULONG *seed) { if (!seed) return 0; return *seed = (ULONG)(((ULONGLONG)*seed * 0x7fffffed + 0x7fffffc3) % 0x7fffffff); }
+static WINAPI ULONG tt_RtlUniform(ULONG *seed)
+{
+    if (!seed) return 0;
+    uint64_t v = (uint64_t)*seed * 0x7fffffedULL + 0x7fffffc3ULL;
+    uint64_t r1 = (v & 0x7FFFFFFFu) + (v >> 31);
+    uint32_t r = (uint32_t)(r1 & 0x7FFFFFFFu) + (uint32_t)(r1 >> 31);
+    if (r >= 0x7FFFFFFFu) r -= 0x7FFFFFFFu;
+    return *seed = r;
+}
 /* RtlUniform behind a process-global 128-entry atomic shuffle table (matching Win11 ntdll!RtlRandomEx, 0B static TLS) */
 static ULONG g_rtl_rand_table[128];
 static pthread_once_t g_rtl_rand_once = PTHREAD_ONCE_INIT;

@@ -860,7 +860,7 @@ public:
                 e->voices.push_back(v);
                 e->master = v;
                 if (e->running) v->client->Start();
-                api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(e->wake);
+                k32_set_event(e->wake);
             }
         }
         if (hr != S_OK) {
@@ -878,7 +878,7 @@ public:
         EngineHold l(e->lock);
         if (!e->running && e->master) e->master->client->Start();
         e->running = true;
-        api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(e->wake);
+        k32_set_event(e->wake);
         return S_OK;
     }
     void stop()

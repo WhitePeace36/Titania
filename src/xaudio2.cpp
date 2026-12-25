@@ -27,6 +27,7 @@
  */
 #include "xaudio2_internal.h"
 #include "util/com_alloc.h"
+#include "util/muldiv64.h"
 namespace tt_xa2 {
 /* ------------------------------------------------------------------ formats */
 
@@ -744,8 +745,9 @@ UINT32 Engine::bytes_required(Voice *v, UINT32 need)
         if (have >= need) return 0;
     }
     UINT64 missing = need - have;
-    if (compressed(v->fmt)) return (UINT32)((missing * v->fmt.avg + v->fmt.rate - 1) / v->fmt.rate);
-    if (v->fmt.tag == 2) return (UINT32)((missing + v->fmt.spb - 1) / v->fmt.spb * v->fmt.block);
+    uint32_t rem;
+    if (compressed(v->fmt)) return (UINT32)tt_div64_32(missing * v->fmt.avg + v->fmt.rate - 1, v->fmt.rate, &rem);
+    if (v->fmt.tag == 2) return (UINT32)tt_div64_32(missing + v->fmt.spb - 1, v->fmt.spb, &rem) * v->fmt.block;
     return (UINT32)(missing * v->fmt.block);
 }
 
@@ -822,10 +824,10 @@ void Engine::process_source(Voice *v)
             set_busy(&dsp_busy, v);
             callout([&]() {
                 v->a.resize((size_t)n * ch);
-                if (unity && dec_n && (UINT32)v->rs.pos <= v->rs.frames) {
+                if (unity && dec_n && v->rs.pos >= 0.0 && v->rs.pos <= (double)v->rs.frames && v->rs.frames <= (UINT32)INT32_MAX) {
                     /* Unity-pitch direct decode: write straight into v->a, skipping rs.fifo copy & memmove,
                      * and keep only the final frame at fifo[0] as history in case ratio changes next pass. */
-                    UINT32 i0 = (UINT32)v->rs.pos;
+                    UINT32 i0 = (UINT32)(int)v->rs.pos;
                     UINT32 avail = v->rs.frames - i0;
                     if (avail) memcpy(v->a.data(), v->rs.fifo.data() + (size_t)i0 * ch, (size_t)avail * ch * sizeof(float));
                     decode_pcm_adpcm(v, f, data, pos, dec_n, v->a.data() + (size_t)avail * ch);

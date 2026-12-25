@@ -26,6 +26,7 @@
 #include "util/res_lang.h"
 #include "util/win_path.h"
 #include "util/win_id.h"
+#include "util/muldiv64.h"
 #include "proclist.h"
 #include "nt_internal.h"
 #include "nt_hook_call.h"
@@ -95,10 +96,14 @@ static WINAPI int tt_MulDiv(int a, int b, int c)
     if (!c) return -1;
     int64_t p = (int64_t)a * b;
     bool neg = (p < 0) != (c < 0);
-    uint64_t up = p < 0 ? (uint64_t)-p : (uint64_t)p, uc = c < 0 ? (uint64_t)-(int64_t)c : (uint64_t)c;
-    uint64_t q = (up + uc / 2) / uc;
-    if (q > (uint64_t)INT32_MAX + (neg ? 1 : 0)) return -1;
-    return neg ? -(int)q : (int)q;
+    uint64_t up = p < 0 ? (uint64_t)-p : (uint64_t)p;
+    uint32_t uc = c < 0 ? 0u - (uint32_t)c : (uint32_t)c;
+    uint64_t num = up + (uc >> 1);
+    if ((uint32_t)(num >> 32) >= uc) return -1;
+    uint32_t rem;
+    uint32_t q = (uint32_t)tt_div64_32(num, uc, &rem);
+    if (q > (uint32_t)INT32_MAX + (neg ? 1u : 0u)) return -1;
+    return neg ? (int)(0u - q) : (int)q;
 }
 static WINAPI __attribute__((noinline, cold)) void get_thread_stack_limits_slow(ULONG_PTR *low, ULONG_PTR *high)
 {

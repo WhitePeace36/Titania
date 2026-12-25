@@ -20,6 +20,7 @@
  *    LsPointXYFromPointUV, LsPointUV2FromPointUV1)
  */
 #include "titania.h"
+#include "util/muldiv64.h"
 #include <algorithm>
 #include <limits>
 #include <new>
@@ -498,14 +499,16 @@ static LSERR fill_builtin_lsimethods(LSIMETHODS_ *plsim)
 static WINAPI LONG tt_LsLwMultDivR(LONG a, LONG b, LONG c)
 {
     if (c == 0) return 0;
-    int64_t num = (int64_t)a * (int64_t)b;
-    int64_t den = (int64_t)c;
-    int64_t half = (den >= 0 ? den : -den) / 2;
-    int64_t q = ((num >= 0) == (den >= 0)) ? (num + (den >= 0 ? half : -half)) / den
-                                           : (num - (den >= 0 ? half : -half)) / den;
-    if (q > std::numeric_limits<int32_t>::max()) return std::numeric_limits<int32_t>::max();
-    if (q < std::numeric_limits<int32_t>::min()) return std::numeric_limits<int32_t>::min();
-    return (LONG)q;
+    int64_t p = (int64_t)a * (int64_t)b;
+    bool neg = (p < 0) != (c < 0);
+    uint64_t up = p < 0 ? (uint64_t)-p : (uint64_t)p;
+    uint32_t uc = c < 0 ? 0u - (uint32_t)c : (uint32_t)c;
+    uint64_t num = up + (uc >> 1);
+    if ((uint32_t)(num >> 32) >= uc) return neg ? INT32_MIN : INT32_MAX;
+    uint32_t rem;
+    uint32_t q = (uint32_t)tt_div64_32(num, uc, &rem);
+    if (!neg) return q > (uint32_t)INT32_MAX ? INT32_MAX : (LONG)q;
+    return q >= (uint32_t)INT32_MAX + 1u ? INT32_MIN : (LONG)(0u - q);
 }
 
 static void uv_to_xy_delta(LSTFLOW tf, LONG u, LONG v, LONG *dx, LONG *dy)

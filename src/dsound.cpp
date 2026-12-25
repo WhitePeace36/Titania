@@ -53,6 +53,7 @@
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
+#include "util/muldiv64.h"
 #include <sched.h>
 #include <new>
 HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
@@ -599,11 +600,20 @@ void Device::recalc_3d_all()
  * step on the play position goes forward by the clock, at most 22 ms and never beyond what is mixed: never less than what the
  * server took, or a program that writes up to a lead before the play cursor would have less time. What the server and the card
  * hold is not in it: many programs' buffers are too short for that. */
+/* wrap a Q32.32 cursor modulo (nf << 32) without 64-bit libgcc __umoddi3 on i386 */
+static inline uint64_t wrap_fp(uint64_t p, uint32_t nf)
+{
+    uint32_t hi = (uint32_t)(p >> 32);
+    if (hi >= nf) hi = (hi - nf < nf) ? hi - nf : hi % nf;
+    return ((uint64_t)hi << 32) | (uint32_t)p;
+}
+
 uint64_t Device::lag()
 {
     const uint64_t taken = mixed - std::min<uint64_t>(padding(), mixed), now = tt_qpc_fast_100ns();
     if (taken != step_at) { step_at = taken; step_time = now; }
-    const uint64_t gone = now > step_time ? std::min<uint64_t>(now - step_time, 220000) * rate / 10000000 : 0;
+    uint32_t rem;
+    const uint64_t gone = now > step_time ? tt_div64_32(std::min<uint64_t>(now - step_time, 220000) * rate, 10000000u, &rem) : 0;
     played = std::max(played, std::min(taken + gone, mixed));
     return mixed - played;
 }
@@ -619,7 +629,7 @@ DWORD Buffer::play_cursor_locked()
     }
     uint64_t p = pos;
     if (back <= p) p -= back;
-    else if (looping && n) { back %= n; p = p + n - back; if (p >= n) p -= n; }
+    else if (looping && n) { back = wrap_fp(back, nframes()); p = p + n - back; if (p >= n) p -= n; }
     else p = 0;
     return (DWORD)(p >> 32);
 }
@@ -753,7 +763,7 @@ bool Buffer::mix_begin(UINT32 frames)
     mx.gen = cur_gen;
     memcpy(mx.mat, mat, sizeof mat);
     const uint64_t endfp = (uint64_t)nframes() << 32, to = pos + frames * step;
-    mx.next = looping ? to % endfp : to + step <= endfp ? to : 0;   /* (as mix_end leaves pos) */
+    mx.next = looping ? wrap_fp(to, nframes()) : to + step <= endfp ? to : 0;   /* (as mix_end leaves pos) */
     mx.running = true;
     return true;
 }
@@ -791,23 +801,21 @@ void Buffer::mix_run(float *acc, UINT32 frames)
     bool heard = !fx.empty();   /* (an effect goes on with silence) */
     for (unsigned o = 0; o < dev->ch; o++) for (unsigned s = 0; s < ch; s++) heard = heard || mx.mat[o][s] != 0.0f;
     if (!heard) {   /* only the cursor moves, as in the loops below */
-        while (produced < frames) {
-            if (p >= endfp) {
-                if (!looping) { ended = true; break; }
-                p %= endfp;
-            }
-            const UINT32 k = (UINT32)std::min<uint64_t>(frames - produced, (endfp - 1 - p) / step + 1);
-            p += k * step;
-            unwrapped += k * step;
-            produced += k;
+        const uint64_t delta = (uint64_t)frames * step;
+        if (looping) {
+            p = wrap_fp(p + delta, (uint32_t)n);
+            unwrapped += delta;
+        } else if (p >= endfp || delta >= endfp - p) {
+            ended = true;
+        } else {
+            p += delta;
+            unwrapped += delta;
         }
     } else if (step == ONE) {
         while (produced < frames) {
             if (p >= endfp) {
                 if (!looping) { ended = true; break; }
-                uint32_t hi = (uint32_t)(p >> 32), nf = (uint32_t)n;
-                hi = (hi - nf < nf) ? hi - nf : hi % nf;
-                p = ((uint64_t)hi << 32) | (uint32_t)p;
+                p = wrap_fp(p, (uint32_t)n);
             }
             uint64_t idx = p >> 32;
             uint64_t avail = n - idx;
@@ -889,11 +897,7 @@ void Buffer::mix_end(UINT32 frames)
         return;
     }
     fire_range(dev, notifies, (DWORD)((start >> 32) * block), mx.adv * block, len);
-    if (p >= endfp && mx.looping) {
-        uint32_t hi = (uint32_t)(p >> 32), nf = (uint32_t)n;
-        hi = (hi - nf < nf) ? hi - nf : hi % nf;
-        p = ((uint64_t)hi << 32) | (uint32_t)p;
-    }
+    if (p >= endfp && mx.looping) p = wrap_fp(p, (uint32_t)n);
     pos = p;
     if (!mx.looping && pos >= endfp) {   /* consumed exactly to the end */
         over();
@@ -988,8 +992,12 @@ HRESULT WINAPI Buffer::GetCurrentPosition(DWORD *play, DWORD *write)
             /* the primary buffer as the device plays it: a ring of the primary format's size */
             DWORD len = data ? data->len : 4096, blk = fmt.block ? fmt.block : 1;
             const uint64_t lag = dev->lag();
-            pc = (DWORD)(((dev->mixed - lag) * fmt.rate / dev->rate) * blk % len);
-            wc = (DWORD)(((uint64_t)pc + lag * fmt.rate / dev->rate * blk) % len) / blk * blk;
+            uint32_t rem, wr;
+            const uint64_t pf = tt_div64_32((dev->mixed - lag) * fmt.rate, dev->rate, &rem);
+            tt_div64_32(pf * blk, len, &pc);
+            const uint64_t lf = tt_div64_32(lag * fmt.rate, dev->rate, &rem);
+            tt_div64_32((uint64_t)pc + lf * blk, len, &wr);
+            wc = wr / blk * blk;
         } else {
             wc = write_cursor_locked() * fmt.block;
             pc = play_cursor_locked() * fmt.block;

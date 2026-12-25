@@ -5,6 +5,7 @@
 #include "mmcss.h"
 #include "util/known_wait.h"
 #include "util/unwind_lock.h"
+#include "util/win_id.h"
 #include <algorithm>
 #include <deque>
 #include <emmintrin.h>
@@ -186,6 +187,22 @@ inline constexpr const GUID &KSDATAFORMAT_SUBTYPE_PCM_ = tt_wasapi::KSDATAFORMAT
 inline constexpr const GUID &KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_ = tt_wasapi::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
 
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+inline DWORD current_win_tid()
+{
+    if (!tt_thread_has_teb()) return 0;
+    tt_thread *t = tt_current();
+    return t ? tt_win_id((uint32_t)t->tid) : 0;
+}
+inline BOOL k32_set_event(HANDLE h)
+{
+    static void *slot;
+    return ((BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&slot, "kernel32", "SetEvent"))(h);
+}
+inline DWORD k32_wait_single(HANDLE h, DWORD ms)
+{
+    static void *slot;
+    return ((DWORD (WINAPI *)(HANDLE, DWORD))tt_cached_builtin(&slot, "kernel32", "WaitForSingleObject"))(h, ms);
+}
 
 struct SrcFormat {
     WORD tag = 1, ch = 1, bits = 16, block = 2;   /* tag: 1 PCM, 3 float, 2 MS ADPCM, 0x161/0x162 xWMA, 0x166 XMA2 */
@@ -223,7 +240,11 @@ struct Resampler {
         frames += n;
     }
     float *push_space(UINT32 n) { fifo.resize((size_t)(frames + n) * ch); float *p = fifo.data() + (size_t)frames * ch; frames += n; return p; }
-    bool is_unity(double step) const { return step == 1.0 && pos == floor(pos); }
+    bool is_unity(double step) const
+    {
+        if (step != 1.0 || !(pos >= 0.0) || pos > (double)INT32_MAX) return false;
+        return pos == (double)(int)pos;
+    }
     /* input frames needed to produce n output frames at this step */
     UINT32 need(UINT32 n, double step) const
     {
@@ -259,8 +280,8 @@ struct Resampler {
     {
         UINT32 made = 0;
         double p = pos;
-        if (step == 1.0 && p == floor(p)) {   /* rates match: a copy, exact */
-            UINT32 i = (UINT32)p, avail = frames > i ? frames - i : 0;
+        if (is_unity(step)) {   /* rates match: a copy, exact */
+            UINT32 i = (UINT32)(int)p, avail = frames > i ? frames - i : 0;
             made = n < avail ? n : avail;
             if (made) memcpy(out, fifo.data() + (size_t)i * ch, (size_t)made * ch * sizeof(float));
             p += made;
@@ -637,7 +658,7 @@ public:
         DWORD err = 0;
         thread = tt_thread_create_native((void *)+[](void *p) WINAPI -> DWORD {
             Engine *e = (Engine *)p;
-            __atomic_store_n(&e->thread_id, api<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId")(), __ATOMIC_RELEASE);
+            __atomic_store_n(&e->thread_id, current_win_tid(), __ATOMIC_RELEASE);
             e->run();
             bool own;
             { EngineHold l(e->lock); own = e->self_delete; }
@@ -655,7 +676,7 @@ public:
      * as on Windows; freeing under it after a timeout was a use-after-free). */
     void close()
     {
-        if (api<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId")() == __atomic_load_n(&thread_id, __ATOMIC_ACQUIRE)) {
+        if (on_engine_thread()) {
             EngineHold l(lock);
             quit = self_delete = true;
             return;
@@ -666,9 +687,9 @@ public:
     {
         { EngineHold l(lock); quit = true; }
         if (!self_delete && thread) {
-            api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(wake);
+            k32_set_event(wake);
             if (!tt_process_only_exiter())
-                api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(thread, 0xFFFFFFFF /* INFINITE */);
+                k32_wait_single(thread, 0xFFFFFFFF /* INFINITE */);
         }
         auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
         if (thread) close_h(thread);
@@ -819,7 +840,11 @@ public:
             for (Voice *o : doomed) if (o == dv && o != v) return true;
         return false;
     }
-    bool on_engine_thread() { return api<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId")() == __atomic_load_n(&thread_id, __ATOMIC_ACQUIRE); }
+    bool on_engine_thread()
+    {
+        DWORD eid = __atomic_load_n(&thread_id, __ATOMIC_ACQUIRE);
+        return eid != 0 && current_win_tid() == eid;
+    }
     /* engine thread, lock held exactly once (run()): drops the lock around application code f */
     template <class F> void callout(F f)
     {
@@ -865,7 +890,7 @@ public:
         }
         /* ExitProcess ended the engine thread before DLL_PROCESS_DETACH: it was waited for until the watchdog ended the process.
          * What it was busy with stays as it is (in_pass: a voice destroyed now is never freed, it may be half changed) */
-        if (!api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(thread, 0)) return;
+        if (!k32_wait_single(thread, 0)) return;
         busy_waiters++;
         tt_unwind_entry on_unwind(this, [](void *p) { Engine *e = (Engine *)p; EngineHold l(e->lock); e->busy_waiters--; });
         while (busy()) {   /* the engine may have started another one meanwhile */

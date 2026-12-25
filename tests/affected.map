@@ -12593,3 +12593,12 @@ src/mf_ext.cpp                       ^test_h9_w3c_dshow_io_1440\b
 src/dplay.cpp                        ^test_h9_w3c_dshow_io_1440\b
 src/opcservices.cpp                  ^test_h9_w3c_dshow_io_1440\b
 tests/test_h9_w3c_dshow_io_1440.c    ^test_h9_w3c_dshow_io_1440\b
+src/xaudio2.cpp                        ^test_h9_w3b_audio_dsp_div_1440\b
+src/xaudio2_internal.h                 ^test_h9_w3b_audio_dsp_div_1440\b
+src/xaudio2_voice.cpp                  ^test_h9_w3b_audio_dsp_div_1440\b
+src/dsound.cpp                         ^test_h9_w3b_audio_dsp_div_1440\b
+src/kernel32_ext.cpp                   ^test_h9_w3b_audio_dsp_div_1440\b
+src/user32_display.cpp                 ^test_h9_w3b_audio_dsp_div_1440\b
+src/msls31.cpp                         ^test_h9_w3b_audio_dsp_div_1440\b
+src/rtl.cpp                            ^test_h9_w3b_audio_dsp_div_1440\b
+tests/test_h9_w3b_audio_dsp_div_1440.c ^test_h9_w3b_audio_dsp_div_1440\b
