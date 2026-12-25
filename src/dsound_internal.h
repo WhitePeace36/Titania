@@ -355,12 +355,63 @@ void app_dmo_process(tt::IUnknown *inplace, BYTE *data, ULONG bytes);
 
 /* ------------------------------------------------------------------ device and buffers */
 
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+
+/* 0-spill futex lock for hot DirectSound WINAPI methods (mirrors AudioClient::ClientLock) */
+struct DsLock {
+    uint32_t w = 0;   /* 0=free, 1=held, 2=contended */
+    static WINAPI __attribute__((noinline, cold)) void lock_slow(uint32_t *lk)
+    {
+        for (int spin = 0; spin < 40; spin++) {
+            uint32_t v = __atomic_load_n(lk, __ATOMIC_RELAXED);
+            if (v == 0u && __atomic_compare_exchange_n(lk, &v, 2u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+                return;
+            __builtin_ia32_pause();
+        }
+        for (;;) {
+            if (__atomic_exchange_n(lk, 2u, __ATOMIC_ACQUIRE) == 0u) return;
+            tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_futex_wait(lk, 2u, NULL);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+        }
+    }
+    static WINAPI __attribute__((noinline, cold)) void unlock_wake(uint32_t *lk) { tt_futex_wake(lk, 1); }
+    static WINAPI __attribute__((noinline, cold)) void nosuspend_leave_slow(void) { tt_nosuspend_leave_slow(); }
+    __attribute__((always_inline)) void lock()
+    {
+        tt_nosuspend_enter();
+        uint32_t z = 0;
+        if (__builtin_expect(!__atomic_compare_exchange_n(&w, &z, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 0))
+            lock_slow(&w);
+    }
+    __attribute__((always_inline)) void unlock()
+    {
+        if (__builtin_expect(__atomic_exchange_n(&w, 0u, __ATOMIC_RELEASE) != 1u, 0))
+            unlock_wake(&w);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(--tt_nosuspend == 0 && tt_suspend_pending, 0))
+            nosuspend_leave_slow();
+    }
+};
+struct DsGuard {
+    DsLock &l;
+    __attribute__((always_inline)) explicit DsGuard(DsLock &m) : l(m) { l.lock(); }
+    __attribute__((always_inline)) ~DsGuard() { l.unlock(); }
+    DsGuard(const DsGuard &) = delete;
+    DsGuard &operator=(const DsGuard &) = delete;
+};
+
 struct Shared {   /* sound data shared by a buffer and its duplicates */
     LONG refs = 1;
     BYTE *mem = nullptr;
     DWORD len = 0;
     LONG locked = 0;   /* bytes locked and not yet unlocked */
-    std::vector<std::pair<DWORD, DWORD>> regions;   /* locked pieces (offset, bytes): Lock/Unlock track them like Windows */
+    struct Region { DWORD off, bytes; };
+    Region inline_regions[4];                    /* fast inline storage (0-spill Lock/Unlock) */
+    uint32_t n_inline = 0;
+    std::vector<Region> extra_regions;           /* overflow beyond 4 simultaneous locks */
     ~Shared() { free(mem); }
 };
 /* Host-refcounted COM owner for an effect slot: pinned under dev->lock so GetObjectInPath / Play
@@ -416,7 +467,7 @@ const DS3DBUFFER default_3d = { sizeof(DS3DBUFFER), { 0, 0, 0 }, { 0, 0, 0 }, 36
 
 struct Device {
     LONG refs = 1;
-    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    DsLock lock;
     bool ds8 = false, dead = false, self_shutdown = false;
     GUID guid = {};
     IAudioClient_ *client = nullptr;
@@ -456,14 +507,14 @@ struct Device {
     void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     void release();
     HRESULT open(IMMDevice_ *dev, int role);   /* role: default_role(), of the GUID it was found by */
-    UINT32 padding()                  /* frames the device has not played yet (lock held) */
+    inline __attribute__((always_inline)) UINT32 padding()   /* frames the device has not played yet (lock held) */
     {
         UINT32 pad;
         if (!client || dead) return 0;
         if (client->GetCurrentPadding(&pad) == S_OK) held = pad;
         return held;
     }
-    uint64_t lag();                   /* frames mixed, but not yet played (lock held) */
+    WINAPI TT_NOSP __attribute__((optimize("no-devirtualize-speculatively"))) uint64_t lag(); /* frames mixed, but not yet played (lock held) */
     void renew(bool lost, UINT32 left);   /* the mixer thread, unlocked; left: held */
     void shutdown();
     void mix_pass(float *out, UINT32 frames);   /* lock held; dropped while it mixes */
@@ -482,9 +533,9 @@ struct Device {
         unsigned n = npend;
         memcpy(hs, pend, n * sizeof *hs);
         npend = 0;
-        pthread_mutex_unlock(&lock);
+        lock.unlock();
         for (unsigned i = 0; i < n; i++) k32().SetEvent(hs[i]);
-        pthread_mutex_lock(&lock);
+        lock.lock();
     }
     void recalc_master()
     {
@@ -640,8 +691,8 @@ public:
     uint64_t fx_start = 0, fx_count = 0;   /* frames of fxdata processed from fx_start on (wrapping) */
     uint64_t fx_pending = 0;               /* frames after those the mixer is processing unlocked */
     uint32_t fx_gen = 0;                   /* bumped when fxdata's processed frames go stale (Play, Unlock): drops pending ones */
-    pthread_mutex_t fx_lock = PTHREAD_MUTEX_INITIALIZER;   /* SetFX vs Play: fx stays put while Play calls its DMOs
-                                                            * outside the device lock; taken before dev->lock */
+    DsLock fx_lock;   /* SetFX vs Play: fx stays put while Play calls its DMOs
+                       * outside the device lock; taken before dev->lock */
     Notify notify_if{ this };
     Buffer3D b3d_if{ this };
     Listener3D lis_if{ this };
@@ -656,7 +707,6 @@ public:
         }
         fx.clear();
         if (data && !__atomic_sub_fetch(&data->refs, 1, __ATOMIC_ACQ_REL)) delete data;
-        pthread_mutex_destroy(&fx_lock);
         dev->release();
     }
     void iface_up() { __atomic_add_fetch(&ifaces_, 1, __ATOMIC_ACQ_REL); }
@@ -677,10 +727,13 @@ public:
     }
     uint64_t app_fx_want(uint64_t need);          /* device lock held */
     bool app_fx_queue(uint64_t need, FxJob &j);   /* device lock held */
-    void app_fx_trim(DWORD off, DWORD bytes);     /* device lock held */
-    DWORD play_cursor_locked();
-    DWORD write_cursor_locked() const;
-    void stop_locked(bool to_play_cursor);
+    WINAPI __attribute__((noinline, cold)) void app_fx_trim(DWORD off, DWORD bytes);     /* device lock held */
+    WINAPI TT_NOSP DWORD play_cursor_locked();
+    inline __attribute__((always_inline)) DWORD write_cursor_locked() const
+    {
+        return (DWORD)((mx.running && playing && cur_gen == mx.gen ? mx.next : pos) >> 32);
+    }
+    WINAPI TT_NOSP void stop_locked(bool to_play_cursor);
     bool mix_begin(UINT32 frames);                /* device lock held */
     void mix_run(float *acc, UINT32 frames);
     void mix_end(UINT32 frames);                  /* device lock held */
@@ -768,12 +821,12 @@ public:
         if (mta_cookie) if (auto dec = (dec_t)tt_builtin_lookup("ole32", "CoDecrementMTAUsage")) dec(mta_cookie);
         if (!dev) return;
         dev->shutdown();
-        pthread_mutex_lock(&dev->lock);
+        dev->lock.lock();
         for (Buffer *b : dev->buffers) b->playing = false;
         Buffer *p = dev->primary;
         if (p) p->playing = false;
         dev->primary = nullptr;
-        pthread_mutex_unlock(&dev->lock);
+        dev->lock.unlock();
         if (p) p->iface_down();   /* drop DSound's owner ref; caller refs keep p and p->dev alive */
         dev->release();
     }
@@ -795,7 +848,7 @@ public:
     HRESULT WINAPI Compact() override
     {
         if (!dev) return DSERR_UNINITIALIZED;
-        tt::ScopedLock l(dev->lock);
+        DsGuard l(dev->lock);
         return dev->level < DSSCL_PRIORITY ? DSERR_PRIOLEVELNEEDED : DS_OK_;
     }
     HRESULT WINAPI GetSpeakerConfig(DWORD *config) override

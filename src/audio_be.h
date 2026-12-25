@@ -70,7 +70,7 @@ public:
     /* recorded: `total` frames came in up to now */
     void got(uint64_t total, uint64_t now) { publish({ now, total, 0, 0, 0, 0, 0 }); }
     void start(uint64_t now) { __atomic_store_n(&start_, now, __ATOMIC_RELEASE); }
-    uint64_t heard(uint64_t now, uint32_t rate, uint32_t quantum)
+    uint64_t TT_NOSP heard(uint64_t now, uint32_t rate, uint32_t quantum)
     {
         const Set &v = read();
         uint64_t go = 0;
@@ -104,7 +104,7 @@ private:
         for (size_t i = 0; i < WORDS; i++) __atomic_store_n(&set_[i], w[i], __ATOMIC_RELAXED);
         __atomic_store_n(&seq_, seq_ + 1, __ATOMIC_RELEASE);
     }
-    const Set &read()
+    const Set & TT_NOSP read()
     {
         for (int tries = 0; tries < 8; tries++) {
             uint64_t w[WORDS];
@@ -127,7 +127,7 @@ struct Stream {
     virtual uint32_t WINAPI writable() = 0;                     /* render: frames the server takes now (WINAPI for 0-spill ReleaseBuffer) */
     virtual void write(const void *data, uint32_t frames) = 0;
     virtual uint32_t read(void *data, uint32_t max_frames) = 0; /* capture: frames copied (holes come as silence) */
-    virtual uint64_t heard(uint64_t now) = 0;                   /* render: how many of the frames written are heard at this QPC time (StreamClock) */
+    virtual uint64_t WINAPI heard(uint64_t now) = 0;            /* render: how many of the frames written are heard at this QPC time (StreamClock; WINAPI for 0-spill Clock::GetPosition) */
     virtual uint64_t latency_frames() = 0;                      /* the device side's latency */
     virtual uint32_t quantum_frames() { return 0; }             /* the server's processing period, when it has one */
     virtual uint32_t WINAPI buffered_frames(uint32_t period) { return 3 * period; }   /* render: what is kept queued ahead of the device */

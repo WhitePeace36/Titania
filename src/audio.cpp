@@ -1043,7 +1043,12 @@ public:
         st(&r_, r + k);
         return k;
     }
-    uint64_t heard(uint64_t now) override { return clock_.heard(virt_ ? time() : now, rate_, quantum_); }
+    WINAPI __attribute__((noinline, cold)) uint64_t heard_virt_ms() { return clock_.heard(time(), rate_, quantum_); }
+    uint64_t WINAPI TT_NOSP heard(uint64_t now) override
+    {
+        if (__builtin_expect(virt_, 0)) return heard_virt_ms();
+        return clock_.heard(now, rate_, quantum_);
+    }
     uint64_t total_frames(uint64_t *time) override { return clock_.total_since_start(time); }
     uint64_t read_time() override
     {
@@ -1872,68 +1877,73 @@ public:
     }
 
     /* ---- capture (IAudioCaptureClient): one packet of a period at a time, like the shared engine */
-    HRESULT cap_get_buffer(BYTE **data, UINT32 *frames, DWORD *flags, UINT64 *devpos, UINT64 *qpcpos)
+    WINAPI __attribute__((noinline, cold)) BYTE *cap_buffer_wrap_ms(UINT32 rpos, UINT32 n)
+    {
+        staging_.resize((size_t)n * fmt_.block);
+        UINT32 first = bufsize_ - rpos;
+        memcpy(staging_.data(), ring_ + (size_t)rpos * fmt_.block, (size_t)first * fmt_.block);
+        memcpy(staging_.data() + (size_t)first * fmt_.block, ring_, (size_t)(n - first) * fmt_.block);
+        return staging_.data();
+    }
+    HRESULT WINAPI TT_NOSP cap_get_buffer(BYTE **data, UINT32 *frames, DWORD *flags, UINT64 *devpos, UINT64 *qpcpos)
     {
         if (data) *data = nullptr;
-        if (!data || !frames || !flags) return E_POINTER;
-        struct { BYTE *data; UINT32 frames; DWORD flags; UINT64 dev, qpc; } o = {};   /* the outputs are written without the lock */
-        HRESULT hr = cap_packet(o);
-        if (hr == AUDCLNT_E_OUT_OF_ORDER) return hr;   /* outputs other than data stay untouched, like Windows */
-        *frames = o.frames;
+        if (__builtin_expect(!data || !frames || !flags, 0)) return E_POINTER;
+        BYTE *od = nullptr;
+        UINT32 ofr = 0;
+        DWORD ofl = 0;
+        UINT64 odev = 0, oqpc = 0;
+        HRESULT hr = S_OK;
+        {
+            ClientGuard l(lock_);
+            if (__builtin_expect(gone_fast_ms(), 0)) hr = AUDCLNT_E_DEVICE_INVALIDATED;
+            else if (__builtin_expect(getbuf_pending_, 0)) hr = AUDCLNT_E_OUT_OF_ORDER;
+            else if (held_ < period_frames_) hr = AUDCLNT_S_BUFFER_EMPTY;
+            else {
+                UINT32 n = period_frames_, rpos = (wpos_ + bufsize_ - held_) % bufsize_;
+                if (__builtin_expect(rpos + n <= bufsize_, 1)) getbuf_ptr_ = ring_ + (size_t)rpos * fmt_.block;
+                else getbuf_ptr_ = cap_buffer_wrap_ms(rpos, n);
+                if (!pkt_valid_) {   /* a packet released with 0 frames comes back with the same flags and positions */
+                    pkt_valid_ = true;
+                    pkt_flags_ = discont_ ? AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY : 0;
+                    discont_ = false;
+                    pkt_qpc_ = cap_end_ - (UINT64)held_ * 10000000 / fmt_.rate;   /* when its first frame was recorded, a QPC value */
+                }
+                getbuf_pending_ = true; getbuf_frames_ = n;
+                od = getbuf_ptr_; ofr = n; ofl = pkt_flags_; odev = read_pos_; oqpc = pkt_qpc_;
+            }
+        }
+        if (__builtin_expect(hr == AUDCLNT_E_OUT_OF_ORDER, 0)) return hr;   /* outputs other than data stay untouched, like Windows */
+        *frames = ofr;
         if (hr != S_OK) return hr;
-        *data = o.data; *flags = o.flags;
-        if (devpos) *devpos = o.dev;
-        if (qpcpos) *qpcpos = o.qpc;
+        *data = od; *flags = ofl;
+        if (devpos) *devpos = odev;
+        if (qpcpos) *qpcpos = oqpc;
         return S_OK;
     }
-    template <class O> HRESULT cap_packet(O &o)
+    HRESULT WINAPI TT_NOSP cap_release_buffer(UINT32 n)
     {
         ClientGuard l(lock_);
-        if (gone()) return AUDCLNT_E_DEVICE_INVALIDATED;
-        if (getbuf_pending_) return AUDCLNT_E_OUT_OF_ORDER;
-        if (held_ < period_frames_) return AUDCLNT_S_BUFFER_EMPTY;
-        UINT32 n = period_frames_, rpos = (wpos_ + bufsize_ - held_) % bufsize_;
-        if (rpos + n <= bufsize_) getbuf_ptr_ = ring_ + (size_t)rpos * fmt_.block;
-        else {
-            staging_.resize((size_t)n * fmt_.block);
-            UINT32 first = bufsize_ - rpos;
-            memcpy(staging_.data(), ring_ + (size_t)rpos * fmt_.block, (size_t)first * fmt_.block);
-            memcpy(staging_.data() + (size_t)first * fmt_.block, ring_, (size_t)(n - first) * fmt_.block);
-            getbuf_ptr_ = staging_.data();
-        }
-        if (!pkt_valid_) {   /* a packet released with 0 frames comes back with the same flags and positions */
-            pkt_valid_ = true;
-            pkt_flags_ = discont_ ? AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY : 0;
-            discont_ = false;
-            pkt_qpc_ = cap_end_ - (UINT64)held_ * 10000000 / fmt_.rate;   /* when its first frame was recorded, a QPC value */
-        }
-        getbuf_pending_ = true; getbuf_frames_ = n;
-        o = { getbuf_ptr_, n, pkt_flags_, read_pos_, pkt_qpc_ };
-        return S_OK;
-    }
-    HRESULT cap_release_buffer(UINT32 n)
-    {
-        ClientGuard l(lock_);
-        if (gone()) { getbuf_pending_ = false; return AUDCLNT_E_DEVICE_INVALIDATED; }
-        if (!getbuf_pending_) return n ? AUDCLNT_E_OUT_OF_ORDER : S_OK;
-        if (n && n != getbuf_frames_) return AUDCLNT_E_INVALID_SIZE;   /* a packet is released whole or not at all */
+        if (__builtin_expect(gone_fast_ms(), 0)) { getbuf_pending_ = false; return AUDCLNT_E_DEVICE_INVALIDATED; }
+        if (__builtin_expect(!getbuf_pending_, 0)) return n ? AUDCLNT_E_OUT_OF_ORDER : S_OK;
+        if (__builtin_expect(n && n != getbuf_frames_, 0)) return AUDCLNT_E_INVALID_SIZE;   /* a packet is released whole or not at all */
         getbuf_pending_ = false;
-        if (!n) return S_OK;
+        if (__builtin_expect(!n, 0)) return S_OK;
         held_ -= n;
         cap_full_ = false;
         read_pos_ += n;
         pkt_valid_ = false;
         return S_OK;
     }
-    HRESULT cap_next_packet(UINT32 *n)
+    HRESULT WINAPI TT_NOSP cap_next_packet(UINT32 *n)
     {
-        if (!n) return E_POINTER;
+        if (__builtin_expect(!n, 0)) return E_POINTER;
         bool lost;
         UINT32 frames;
         {
             ClientGuard l(lock_);
-            if (!initialized_) return AUDCLNT_E_NOT_INITIALIZED;
-            lost = gone();
+            if (__builtin_expect(!initialized_, 0)) return AUDCLNT_E_NOT_INITIALIZED;
+            lost = gone_fast_ms();
             frames = !lost && held_ >= period_frames_ ? period_frames_ : 0;
         }
         *n = frames;
@@ -1941,32 +1951,30 @@ public:
     }
 
     UINT64 frequency() const { return shared_ ? (UINT64)fmt_.rate * fmt_.block : fmt_.rate; }
-    HRESULT position(UINT64 *pos, UINT64 *qpc, bool frames)
+    HRESULT WINAPI TT_NOSP position(UINT64 *pos, UINT64 *qpc, bool frames)
     {
         UINT64 now, p;
-        if (HRESULT hr = position(&p, &now)) return hr;
+        {
+            ClientGuard l(lock_);
+            if (__builtin_expect(gone_fast_ms(), 0)) return AUDCLNT_E_DEVICE_INVALIDATED;
+            now = tt_qpc_fast_100ns();   /* shared monotonic QPC domain (zero vDSO call on invariant TSC) */
+            if (capture_) p = captured_;
+            else {
+                p = consumed_;
+                /* audible position: what has left the speakers, sink latency included. A stopped stream
+                 * reports everything the engine took (Windows: written - padding after Stop; bug: the
+                 * frames still queued in the server were missing). If the program asked for that, the position stays
+                 * there after Start until the sound has caught up: nothing is told as heard before it is */
+                if (stream_ && started_) {
+                    UINT64 h = heard_frames(now);
+                    if (h < p) p = h;
+                }
+            }
+            if (p < last_pos_) p = last_pos_;
+            last_pos_ = p;
+        }
         if (pos) *pos = shared_ && !frames ? p * fmt_.block : p;
         if (qpc) *qpc = now;   /* QueryPerformanceCounter runs at 10 MHz */
-        return S_OK;
-    }
-    HRESULT position(UINT64 *frames, UINT64 *qpc)   /* outputs: ours, not the program's */
-    {
-        ClientGuard l(lock_);
-        if (gone()) return AUDCLNT_E_DEVICE_INVALIDATED;
-        UINT64 now = tt_qpc_fast_100ns(), p;   /* shared monotonic QPC domain (zero vDSO call on invariant TSC) */
-        if (capture_) p = captured_;
-        else {
-            p = consumed_;
-            /* audible position: what has left the speakers, sink latency included. A stopped stream
-             * reports everything the engine took (Windows: written - padding after Stop; bug: the
-             * frames still queued in the server were missing). If the program asked for that, the position stays
-             * there after Start until the sound has caught up: nothing is told as heard before it is */
-            if (stream_ && started_) p = std::min(heard_frames(now), consumed_);
-        }
-        if (p < last_pos_) p = last_pos_;
-        last_pos_ = p;
-        *frames = p;
-        *qpc = now;
         return S_OK;
     }
     unsigned channels() const { return fmt_.channels; }
@@ -2272,17 +2280,22 @@ private:
 
     /* the application's frames heard since the Reset, by the server's clock: the server counts output frames, IAudioClockAdjustment's
      * rate and a server stream that came late lie between them and the application's */
-    UINT64 heard_frames(UINT64 now)
+    WINAPI __attribute__((noinline, cold)) UINT64 heard_frames_scaled_ms(UINT64 out) const
     {
-        if (!stream_) return 0;
-        UINT64 out = stream_->heard(now);
-        out = out > pos_base_ ? out - pos_base_ : 0;
-        if (!rates_) return ratio_ == 1.0 ? out : (UINT64)((double)out * ratio_);
+        if (!rates_) return (UINT64)((double)out * ratio_);
         unsigned i = rates_ - 1;
         if (out >= rate_at_[i].out) return rate_at_[i].in + (UINT64)((double)(out - rate_at_[i].out) * ratio_);
         while (out < rate_at_[--i].out) {}
         const RateAt &a = rate_at_[i], &b = rate_at_[i + 1];
         return a.in + (UINT64)((double)(out - a.out) * (double)(b.in - a.in) / (double)(b.out - a.out));
+    }
+    UINT64 WINAPI TT_NOSP heard_frames(UINT64 now)
+    {
+        if (!stream_) return 0;
+        UINT64 out = stream_->heard(now);
+        out = out > pos_base_ ? out - pos_base_ : 0;
+        if (__builtin_expect(!rates_ && ratio_ == 1.0, 1)) return out;
+        return heard_frames_scaled_ms(out);
     }
     UINT64 device_latency_frames() { return stream_ ? stream_->latency_frames() : 0; }
 
@@ -3079,10 +3092,10 @@ class CaptureClient final : public Service<CaptureClient, IAudioCaptureClient> {
 public:
     using Service::Service;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IAudioCaptureClient }); }
-    HRESULT WINAPI GetBuffer(BYTE **data, UINT32 *frames, DWORD *flags, UINT64 *devpos, UINT64 *qpcpos) override
+    HRESULT WINAPI TT_NOSP GetBuffer(BYTE **data, UINT32 *frames, DWORD *flags, UINT64 *devpos, UINT64 *qpcpos) override
     { return c_->cap_get_buffer(data, frames, flags, devpos, qpcpos); }
-    HRESULT WINAPI ReleaseBuffer(UINT32 n) override { return c_->cap_release_buffer(n); }
-    HRESULT WINAPI GetNextPacketSize(UINT32 *n) override { return c_->cap_next_packet(n); }
+    HRESULT WINAPI TT_NOSP ReleaseBuffer(UINT32 n) override { return c_->cap_release_buffer(n); }
+    HRESULT WINAPI TT_NOSP GetNextPacketSize(UINT32 *n) override { return c_->cap_next_packet(n); }
 };
 
 class Clock2 final : public tt::Com<Clock2, IAudioClock2> {
@@ -3099,7 +3112,7 @@ public:
         if (*piid == IID_IAudioClock2) { AddRef(); *out = this; return S_OK; }
         return clock_->QueryInterface(*piid, out);
     }
-    HRESULT WINAPI GetDevicePosition(UINT64 *pos, UINT64 *qpc) override { if (!pos) return E_POINTER; return c_->position(pos, qpc, true); }
+    HRESULT WINAPI TT_NOSP GetDevicePosition(UINT64 *pos, UINT64 *qpc) override { if (!pos) return E_POINTER; return c_->position(pos, qpc, true); }
 };
 
 class Clock final : public Service<Clock, IAudioClock> {
@@ -3117,9 +3130,9 @@ public:
         }
         return qi(*piid, out, { &IID_IAudioClock });
     }
-    HRESULT WINAPI GetFrequency(UINT64 *f) override { if (!f) return E_POINTER; *f = c_->frequency(); return S_OK; }
-    HRESULT WINAPI GetPosition(UINT64 *pos, UINT64 *qpc) override { if (!pos) return E_POINTER; return c_->position(pos, qpc, false); }
-    HRESULT WINAPI GetCharacteristics(DWORD *c) override { if (!c) return E_POINTER; *c = 1; /* AUDIOCLOCK_CHARACTERISTIC_FIXED_FREQ */ return S_OK; }
+    HRESULT WINAPI TT_NOSP GetFrequency(UINT64 *f) override { if (!f) return E_POINTER; *f = c_->frequency(); return S_OK; }
+    HRESULT WINAPI TT_NOSP GetPosition(UINT64 *pos, UINT64 *qpc) override { if (!pos) return E_POINTER; return c_->position(pos, qpc, false); }
+    HRESULT WINAPI TT_NOSP GetCharacteristics(DWORD *c) override { if (!c) return E_POINTER; *c = 1; /* AUDIOCLOCK_CHARACTERISTIC_FIXED_FREQ */ return S_OK; }
 };
 
 /* session volume: from IAudioClient::GetService and IAudioSessionManager::GetSimpleAudioVolume */

@@ -25,7 +25,7 @@ HRESULT WINAPI Notify::SetNotificationPositions(DWORD count, const DSBPOSITIONNO
     std::vector<DSBPOSITIONNOTIFY> n;
     if (HRESULT hr = notify_positions_sorted(count, pos, n); hr < 0) return hr;
     Buffer *b = o_;
-    tt::ScopedLock l(b->dev->lock);
+    DsGuard l(b->dev->lock);
     if (b->playing) return DSERR_INVALIDCALL;
     for (const DSBPOSITIONNOTIFY &x : n) if (x.dwOffset != DSBPN_OFFSETSTOP && x.dwOffset >= b->data->len) return DSERR_INVALIDPARAM;
     b->notifies.swap(n);
@@ -40,7 +40,7 @@ template <class F> HRESULT Buffer3D::set(DWORD apply, F f)
 {
     if (apply > DS3D_DEFERRED) return DSERR_INVALIDPARAM;
     Buffer *b = o_;
-    tt::ScopedLock l(b->dev->lock);
+    DsGuard l(b->dev->lock);
     f(b->pend3d);
     if (apply == DS3D_IMMEDIATE) { f(b->cur3d); b->recalc(); }
     else b->dirty3d = true;
@@ -50,13 +50,13 @@ HRESULT WINAPI Buffer3D::GetAllParameters(DS3DBUFFER *p)
 {
     if (!p || !tt_mem_writable(p, sizeof(*p)) || p->dwSize != sizeof(DS3DBUFFER)) return DSERR_INVALIDPARAM;
     DS3DBUFFER v;
-    { tt::ScopedLock l(o_->dev->lock); v = o_->pend3d; }
+    { DsGuard l(o_->dev->lock); v = o_->pend3d; }
     v.dwSize = sizeof v;
     *p = v;
     return DS_OK_;
 }
 /* the outputs are the program's memory: written without the lock */
-#define GET3D(expr) do { DS3DBUFFER B; { tt::ScopedLock l(o_->dev->lock); B = o_->pend3d; } expr; } while (0)
+#define GET3D(expr) do { DS3DBUFFER B; { DsGuard l(o_->dev->lock); B = o_->pend3d; } expr; } while (0)
 HRESULT WINAPI Buffer3D::GetConeAngles(DWORD *in, DWORD *out)
 {
     if (!in && !out) return DSERR_INVALIDPARAM;
@@ -132,13 +132,13 @@ template <class F> HRESULT Listener3D::set(DWORD apply, F f)
 {
     if (apply > DS3D_DEFERRED) return DSERR_INVALIDPARAM;
     Device *d = o_->dev;
-    tt::ScopedLock l(d->lock);
+    DsGuard l(d->lock);
     f(d->lis.pend);
     if (apply == DS3D_IMMEDIATE) { f(d->lis.cur); d->recalc_3d_all(); }
     else d->lis.dirty = true;
     return DS_OK_;
 }
-#define GETL(expr) do { DS3DLISTENER L; { tt::ScopedLock l(o_->dev->lock); L = o_->dev->lis.pend; } expr; } while (0)
+#define GETL(expr) do { DS3DLISTENER L; { DsGuard l(o_->dev->lock); L = o_->dev->lis.pend; } expr; } while (0)
 HRESULT WINAPI Listener3D::GetAllParameters(DS3DLISTENER *p)
 {
     if (!p || !tt_mem_writable(p, sizeof(*p)) || p->dwSize != sizeof(DS3DLISTENER)) return DSERR_INVALIDPARAM;
@@ -208,7 +208,7 @@ HRESULT WINAPI Listener3D::SetVelocity(float x, float y, float z, DWORD apply)
 HRESULT WINAPI Listener3D::CommitDeferredSettings()
 {
     Device *d = o_->dev;
-    tt::ScopedLock l(d->lock);
+    DsGuard l(d->lock);
     bool all = d->lis.dirty;
     if (all) { d->lis.cur = d->lis.pend; d->lis.dirty = false; }
     for (Buffer *b : d->buffers) {
@@ -283,7 +283,7 @@ HRESULT WINAPI DSound::CreateSoundBuffer(const DSBUFFERDESC *desc, IDirectSoundB
         if (d.lpwfxFormat || (fl & DSBCAPS_CTRLFX)) return DSERR_INVALIDPARAM;
         Buffer *prim;
         {
-            tt::ScopedLock l(dev->lock);
+            DsGuard l(dev->lock);
             if (!dev->primary) {
                 Buffer *p = new (std::nothrow) Buffer(dev, true);
                 if (!p) return DSERR_OUTOFMEMORY;
@@ -336,7 +336,7 @@ HRESULT WINAPI DSound::CreateSoundBuffer(const DSBUFFERDESC *desc, IDirectSoundB
     b->fmt = f;
     b->freq = f.rate;
     {
-        tt::ScopedLock l(dev->lock);
+        DsGuard l(dev->lock);
         b->lost = dev->level == DSSCL_WRITEPRIMARY;
         b->recalc();
         dev->buffers.push_back(b);
@@ -352,7 +352,7 @@ HRESULT WINAPI DSound::DuplicateSoundBuffer(IDirectSoundBuffer *src, IDirectSoun
     *out = nullptr;
     Buffer *b;
     {
-        tt::ScopedLock l(dev->lock);
+        DsGuard l(dev->lock);
         Buffer *s = nullptr;
         for (Buffer *x : dev->buffers) if (static_cast<IDirectSoundBuffer *>(x) == src) s = x;
         if (!s) return DSERR_INVALIDCALL;   /* the primary buffer, or a buffer of another device */
@@ -383,7 +383,7 @@ HRESULT WINAPI DSound::SetCooperativeLevel(HWND hwnd, DWORD level)
     (void)hwnd;
     if (!dev) return DSERR_UNINITIALIZED;
     if (level < DSSCL_NORMAL || level > DSSCL_WRITEPRIMARY) return DSERR_INVALIDPARAM;
-    tt::ScopedLock l(dev->lock);
+    DsGuard l(dev->lock);
     if (level == DSSCL_WRITEPRIMARY && dev->level != DSSCL_WRITEPRIMARY) {
         /* the application takes over the primary buffer: secondary buffers stop and are lost */
         for (Buffer *b : dev->buffers) { b->stop_locked(false); b->lost = true; }

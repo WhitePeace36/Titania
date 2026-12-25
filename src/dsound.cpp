@@ -405,7 +405,7 @@ HRESULT Device::open(IMMDevice_ *dev, int role)
         HANDLE hs[2] = { d->quit, d->event };
         for (tt_own_thread own;;) {
             if (k32().WaitForMultipleObjects(2, hs, FALSE, d->keep.active() ? 10 : d->rests ? INFINITE : 100) == 0) break;
-            pthread_mutex_lock(&d->lock);
+            d->lock.lock();
             UINT32 pad = 0;
             HRESULT hr = d->dead ? E_FAIL : d->client->GetCurrentPadding(&pad);
             if (hr == S_OK) d->held = pad;
@@ -428,15 +428,15 @@ HRESULT Device::open(IMMDevice_ *dev, int role)
             }
             if (d->npend) d->flush_events();
             const UINT32 left = d->held;
-            pthread_mutex_unlock(&d->lock);
+            d->lock.unlock();
             d->drop_jobs();
             if (hr == tt::AUDIO_DEVICE_LOST || d->keep.active()) d->renew(hr == tt::AUDIO_DEVICE_LOST, left);
         }
         t_mixer_dev = nullptr;
         HANDLE self_th = nullptr;
-        pthread_mutex_lock(&d->lock);
+        d->lock.lock();
         if (d->self_shutdown) { self_th = d->thread; d->thread = nullptr; }
-        pthread_mutex_unlock(&d->lock);
+        d->lock.unlock();
         if (self_th) {
             k32().CloseHandle(self_th);
             d->release();
@@ -468,12 +468,12 @@ void Device::renew(bool lost, UINT32 left)
     if (lost) tt_log("dsound: the audio device went away; opening it again (%u Hz)\n", rate);
     UINT32 size = 0;
     c->GetBufferSize(&size);
-    pthread_mutex_lock(&lock);
+    lock.lock();
     std::swap(c, client);
     void *old = render;
     render = (IAudioRenderClient_ *)r;
     bufsize = std::min(size, (UINT32)(mix.size() / ch));
-    pthread_mutex_unlock(&lock);
+    lock.unlock();
     keep.drop(c, old, 0);
 }
 
@@ -483,11 +483,11 @@ void Device::shutdown()
         if (t_mixer_dev == this) {
             /* final IDirectSound::Release() on this device's mixer thread: cannot join itself;
              * signal quit and let the mixer thread close its handle and drop its ref on exit */
-            pthread_mutex_lock(&lock);
+            lock.lock();
             dead = true;
             self_shutdown = true;
             if (client) client->Stop();
-            pthread_mutex_unlock(&lock);
+            lock.unlock();
             k32().SetEvent(quit);
             return;
         }
@@ -497,10 +497,10 @@ void Device::shutdown()
         thread = nullptr;
         release();   /* the thread's reference */
     }
-    pthread_mutex_lock(&lock);
+    lock.lock();
     dead = true;
     if (client) client->Stop();
-    pthread_mutex_unlock(&lock);
+    lock.unlock();
 }
 
 /* ------------------------------------------------------------------ buffers */
@@ -523,9 +523,9 @@ void Buffer::iface_down()
     if (__atomic_sub_fetch(&ifaces_, 1, __ATOMIC_ACQ_REL)) return;
     if (!primary) {
         Device *d = dev;
-        pthread_mutex_lock(&d->lock);
+        d->lock.lock();
         for (size_t i = 0; i < d->buffers.size(); i++) if (d->buffers[i] == this) { d->buffers.erase(d->buffers.begin() + i); break; }
-        pthread_mutex_unlock(&d->lock);
+        d->lock.unlock();
     }
     delete this;
 }
@@ -608,7 +608,7 @@ static inline uint64_t wrap_fp(uint64_t p, uint32_t nf)
     return ((uint64_t)hi << 32) | (uint32_t)p;
 }
 
-uint64_t Device::lag()
+WINAPI TT_NOSP __attribute__((optimize("no-devirtualize-speculatively"))) uint64_t Device::lag()
 {
     const uint64_t taken = mixed - std::min<uint64_t>(padding(), mixed), now = tt_qpc_fast_100ns();
     if (taken != step_at) { step_at = taken; step_time = now; }
@@ -618,7 +618,7 @@ uint64_t Device::lag()
     return mixed - played;
 }
 
-DWORD Buffer::play_cursor_locked()
+WINAPI TT_NOSP DWORD Buffer::play_cursor_locked()
 {
     if (!playing) return (DWORD)(pos >> 32);
     uint64_t left = std::min<uint64_t>(dev->lag(), dev_mixed), back = 0, n = (uint64_t)nframes() << 32;
@@ -635,7 +635,7 @@ DWORD Buffer::play_cursor_locked()
 }
 
 /* DSBPN_OFFSETSTOP notifications (they sort first) */
-void fire_stop(Device *d, const std::vector<DSBPOSITIONNOTIFY> &n)
+static WINAPI __attribute__((noinline, cold)) void fire_stop_ms(Device *d, const std::vector<DSBPOSITIONNOTIFY> &n)
 {
     for (const DSBPOSITIONNOTIFY &x : n) { if (x.dwOffset != DSBPN_OFFSETSTOP) break; d->queue_event(x.hEventNotify); }
 }
@@ -651,13 +651,13 @@ void fire_range(Device *d, const std::vector<DSBPOSITIONNOTIFY> &n, DWORD from, 
     }
 }
 
-void Buffer::stop_locked(bool to_play_cursor)
+WINAPI TT_NOSP void Buffer::stop_locked(bool to_play_cursor)
 {
     if (!playing) return;
     if (to_play_cursor) pos = (uint64_t)play_cursor_locked() << 32;
     playing = false;
     cur_gen++;
-    fire_stop(dev, notifies);
+    if (__builtin_expect(!notifies.empty(), 0)) fire_stop_ms(dev, notifies);
 }
 
 /* Application effects (DMOs) work on the buffer's own data, in its format (Windows): the frames the mixer is about
@@ -695,7 +695,7 @@ bool Buffer::app_fx_queue(uint64_t need, FxJob &j)
 
 /* Unlock of [off, off + bytes): data written over frames already processed (or in flight) ahead of the play position
  * is processed again from its first frame on (bug: up to the resampler's lookahead of old frames played) */
-void Buffer::app_fx_trim(DWORD off, DWORD bytes)
+WINAPI __attribute__((noinline, cold)) void Buffer::app_fx_trim(DWORD off, DWORD bytes)
 {
     const uint64_t n = nframes(), done = fx_count + fx_pending;
     if (!n || !done) return;
@@ -722,14 +722,14 @@ void Device::run_app_fx(UINT32 frames)
     }
     if (fx_jobs.empty()) return;
     __atomic_store_n(&fx_inflight, 1u, __ATOMIC_RELEASE);
-    pthread_mutex_unlock(&lock);
+    lock.unlock();
     {
         tt_program_call prog;
         for (FxJob &j : fx_jobs)
             for (int k = 0; k < 2 && j.bytes[k]; k++)
                 for (FxSlot &s : j.b->fx) if (s.inplace()) app_dmo_process(s.inplace(), j.p[k], j.bytes[k]);
     }
-    pthread_mutex_lock(&lock);
+    lock.lock();
     for (FxJob &j : fx_jobs) {
         if (j.gen == j.b->fx_gen) j.b->fx_count += j.frames;
         j.b->fx_pending = 0;
@@ -752,6 +752,7 @@ void Device::drop_jobs()
 bool Buffer::mix_begin(UINT32 frames)
 {
     if (!nframes()) { playing = false; return false; }
+    if (stale3d) recalc();
     mx.mem = data->mem;
     if (!fxdata.empty()) {
         if (fx_count < app_fx_want(fx_need(frames))) return false;   /* not processed yet (started or moved while the effects ran) */
@@ -766,13 +767,6 @@ bool Buffer::mix_begin(UINT32 frames)
     mx.next = looping ? wrap_fp(to, nframes()) : to + step <= endfp ? to : 0;   /* (as mix_end leaves pos) */
     mx.running = true;
     return true;
-}
-
-/* lock held: the frame from which on the program may write. While a pass mixes this buffer that is where the pass ends:
- * the mixer reads what comes before it */
-DWORD Buffer::write_cursor_locked() const
-{
-    return (DWORD)((mx.running && playing && cur_gen == mx.gen ? mx.next : pos) >> 32);
 }
 
 /* resamples this buffer into dev->tmp (source channels), runs its effects and adds it to acc. Without the lock: of what
@@ -880,7 +874,7 @@ void Buffer::mix_end(UINT32 frames)
         pos = 0;
         if (looping && !mx.looping) { dev_mixed = 0; fx_count = 0; fx_gen++; }   /* Play(DSBPLAY_LOOPING) came during the pass: started again */
         else playing = false;
-        fire_stop(dev, notifies);
+        fire_stop_ms(dev, notifies);
     };
     if (mx.ended) {
         fire_range(dev, notifies, (DWORD)((start >> 32) * block), (n - (start >> 32)) * block, len);
@@ -933,14 +927,14 @@ void Device::mix_pass(float *out, UINT32 frames)
     uint32_t idle = 0;   /* (1 or 2 already when run_app_fx had something to do: SetFX's mark must stay) */
     if (mix_jobs) __atomic_compare_exchange_n(&fx_inflight, &idle, 1u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
     const bool unlocked = mix_jobs;   /* (bug: the cursor of the primary buffer ran ahead by this pass until `mixed` followed) */
-    if (unlocked) pthread_mutex_unlock(&lock);
+    if (unlocked) lock.unlock();
     for (Buffer *b = mix_jobs; b; b = b->mix_next) b->mix_run(m, frames);
     for (UINT32 i = 0; i < frames; i++)
         for (unsigned c = 0; c < ch; c++) {
             float s = m[(size_t)i * ch + c] * vol[c];
             out[(size_t)i * ch + c] = s > 1.0f ? 1.0f : s < -1.0f ? -1.0f : s;
         }
-    if (unlocked) pthread_mutex_lock(&lock);
+    if (unlocked) lock.lock();
     for (Buffer *b = mix_jobs; b; b = b->mix_next) b->mix_end(frames);
     mixed += frames;
 }
@@ -965,12 +959,57 @@ HRESULT WINAPI Buffer::QueryInterface(const GUID &iid, void **out)
     return S_OK;
 }
 
-HRESULT WINAPI Buffer::GetCaps(DSBCAPS *caps)
+static WINAPI __attribute__((noinline, cold)) void wake_device_ms(Device *d)
+{
+    k32().SetEvent(d->event);
+}
+static WINAPI __attribute__((noinline, cold)) void flush_events_ms(Device *d)
+{
+    d->flush_events();
+}
+static WINAPI __attribute__((noinline, cold)) void recalc_master_ms(Device *d)
+{
+    d->recalc_master();
+}
+static WINAPI __attribute__((noinline, cold)) bool region_overlaps_extra_ms(const Shared *s, DWORD o, DWORD n)
+{
+    for (const auto &r : s->extra_regions)
+        if ((uint64_t)o < (uint64_t)r.off + r.bytes && (uint64_t)r.off < (uint64_t)o + n) return true;
+    return false;
+}
+static WINAPI __attribute__((noinline, cold)) void region_push_extra_ms(Shared *s, DWORD o, DWORD n)
+{
+    s->extra_regions.push_back({ o, n });
+}
+static WINAPI __attribute__((noinline, cold)) bool region_unlock_extra_ms(Shared *s, const BYTE *p, DWORD *off, DWORD *bytes)
+{
+    for (size_t i = 0; i < s->extra_regions.size(); i++) {
+        if (s->mem + s->extra_regions[i].off == p) {
+            *off = s->extra_regions[i].off;
+            *bytes = s->extra_regions[i].bytes;
+            s->extra_regions[i] = s->extra_regions.back();
+            s->extra_regions.pop_back();
+            return true;
+        }
+    }
+    return false;
+}
+static WINAPI __attribute__((noinline, cold)) void play_dmos_and_unlock_ms(Buffer *b)
+{
+    std::vector<FxRef> dmos;
+    for (FxSlot &s : b->fx)
+        if (s.inplace() && s.obj()) dmos.push_back(s.box);
+    b->fx_lock.unlock();
+    /* application effects: a new Play is a discontinuity; their code runs outside the buffer and device locks */
+    for (FxRef &r : dmos) app_dmo_discontinuity(r->obj);
+}
+
+HRESULT WINAPI TT_NOSP Buffer::GetCaps(DSBCAPS *caps)
 {
     if (!caps || caps->dwSize < sizeof(DSBCAPS)) return DSERR_INVALIDPARAM;
     DWORD buf_bytes = 0;
     {
-        tt::ScopedLock l(dev->lock);
+        DsGuard l(dev->lock);
         buf_bytes = data ? data->len : 0;
     }
     caps->dwFlags = flags | DSBCAPS_LOCSOFTWARE;
@@ -980,13 +1019,13 @@ HRESULT WINAPI Buffer::GetCaps(DSBCAPS *caps)
     return DS_OK_;
 }
 
-HRESULT WINAPI Buffer::GetCurrentPosition(DWORD *play, DWORD *write)
+HRESULT WINAPI TT_NOSP Buffer::GetCurrentPosition(DWORD *play, DWORD *write)
 {
     DWORD pc = 0, wc = 0;
     bool wake = false;
     {
-        tt::ScopedLock l(dev->lock);
-        if (primary && dev->level != DSSCL_WRITEPRIMARY) {
+        DsGuard l(dev->lock);
+        if (__builtin_expect(primary && dev->level != DSSCL_WRITEPRIMARY, 0)) {
             dev->watched = true;
             wake = dev->rests;
             /* the primary buffer as the device plays it: a ring of the primary format's size */
@@ -1003,7 +1042,7 @@ HRESULT WINAPI Buffer::GetCurrentPosition(DWORD *play, DWORD *write)
             pc = play_cursor_locked() * fmt.block;
         }
     }
-    if (wake) k32().SetEvent(dev->event);
+    if (__builtin_expect(wake, 0)) wake_device_ms(dev);
     if (play) *play = pc;
     if (write) *write = wc;
     return DS_OK_;
@@ -1013,39 +1052,39 @@ HRESULT WINAPI Buffer::GetFormat(WAVEFORMATEX *f, DWORD size, DWORD *written)
 {
     std::vector<BYTE> snap;
     {
-        tt::ScopedLock l(dev->lock);
+        DsGuard l(dev->lock);
         snap = primary ? dev->primary_fmt : wfx;
     }
     return get_format(snap, f, size, written);
 }
 
-HRESULT WINAPI Buffer::GetVolume(LONG *v)
+HRESULT WINAPI TT_NOSP Buffer::GetVolume(LONG *v)
 {
     if (!(flags & DSBCAPS_CTRLVOLUME)) return DSERR_CONTROLUNAVAIL;
     if (!v) return DSERR_INVALIDPARAM;
     LONG val = 0;
     {
-        tt::ScopedLock l(dev->lock);
+        DsGuard l(dev->lock);
         val = primary ? dev->master_vol : vol;
     }
     *v = val;
     return DS_OK_;
 }
 
-HRESULT WINAPI Buffer::GetPan(LONG *p)
+HRESULT WINAPI TT_NOSP Buffer::GetPan(LONG *p)
 {
     if (!(flags & DSBCAPS_CTRLPAN)) return DSERR_CONTROLUNAVAIL;
     if (!p) return DSERR_INVALIDPARAM;
     LONG val = 0;
     {
-        tt::ScopedLock l(dev->lock);
+        DsGuard l(dev->lock);
         val = primary ? dev->master_pan : pan;
     }
     *p = val;
     return DS_OK_;
 }
 
-HRESULT WINAPI Buffer::GetFrequency(DWORD *f)
+HRESULT WINAPI TT_NOSP Buffer::GetFrequency(DWORD *f)
 {
     if (!f) return DSERR_INVALIDPARAM;
     if (primary) {
@@ -1055,19 +1094,19 @@ HRESULT WINAPI Buffer::GetFrequency(DWORD *f)
     }
     DWORD val = 0;
     {
-        tt::ScopedLock l(dev->lock);
+        DsGuard l(dev->lock);
         val = freq;
     }
     *f = val;
     return DS_OK_;
 }
 
-HRESULT WINAPI Buffer::GetStatus(DWORD *s)
+HRESULT WINAPI TT_NOSP Buffer::GetStatus(DWORD *s)
 {
     if (!s) return DSERR_INVALIDPARAM;
     DWORD st = 0;
     {
-        tt::ScopedLock l(dev->lock);
+        DsGuard l(dev->lock);
         if (lost) st |= DSBSTATUS_BUFFERLOST;
         if (primary) {
             if (playing || (dev->level != DSSCL_WRITEPRIMARY && !dev->dead)) {
@@ -1091,7 +1130,7 @@ HRESULT WINAPI Buffer::GetStatus(DWORD *s)
 /* Windows tracks every locked piece (Wine's Windows-verified dsound.c test_lock): a piece cannot be
  * locked twice, Unlock frees the pieces whose start pointers it is given (sizes ignored), in order,
  * stopping at the first pointer that starts no locked piece. Bug: any Lock/Unlock went through. */
-HRESULT WINAPI Buffer::Lock(DWORD offset, DWORD bytes, void **p1, DWORD *n1, void **p2, DWORD *n2, DWORD lflags)
+HRESULT WINAPI TT_NOSP Buffer::Lock(DWORD offset, DWORD bytes, void **p1, DWORD *n1, void **p2, DWORD *n2, DWORD lflags)
 {
     if (!p1 || !n1) { if (p1) *p1 = nullptr; return DSERR_INVALIDPARAM; }   /* only the first pointer is cleared then */
     *p1 = nullptr; *n1 = 0;   /* every output given is cleared on the other errors */
@@ -1100,7 +1139,7 @@ HRESULT WINAPI Buffer::Lock(DWORD offset, DWORD bytes, void **p1, DWORD *n1, voi
     void *rp1 = nullptr, *rp2 = nullptr;
     DWORD rn1 = 0, rn2 = 0;
     {
-        tt::ScopedLock l(dev->lock);
+        DsGuard l(dev->lock);
         if (primary && dev->level != DSSCL_WRITEPRIMARY) return DSERR_PRIOLEVELNEEDED;
         if (lost) return DSERR_BUFFERLOST;
         DWORD len = data->len;
@@ -1109,16 +1148,23 @@ HRESULT WINAPI Buffer::Lock(DWORD offset, DWORD bytes, void **p1, DWORD *n1, voi
         if (offset >= len || !bytes || bytes > len) return DSERR_INVALIDPARAM;
         DWORD a = bytes, b = 0;
         if (bytes > len - offset) { a = len - offset; b = p2 || n2 ? bytes - a : 0; }   /* without either second output the wrapped part is not locked: the caller could never unlock it */
-        auto overlaps = [&](DWORD o, DWORD n) {
-            for (auto &r : data->regions) if ((uint64_t)o < (uint64_t)r.first + r.second && (uint64_t)r.first < (uint64_t)o + n) return true;
+        auto overlaps = [&](DWORD o, DWORD n) -> bool {
+            for (uint32_t i = 0; i < data->n_inline; i++) {
+                const auto &r = data->inline_regions[i];
+                if ((uint64_t)o < (uint64_t)r.off + r.bytes && (uint64_t)r.off < (uint64_t)o + n) return true;
+            }
+            if (__builtin_expect(!data->extra_regions.empty(), 0))
+                return region_overlaps_extra_ms(data, o, n);
             return false;
         };
         if (overlaps(offset, a) || (b && overlaps(0, b))) return DSERR_INVALIDPARAM;   /* already locked */
-        data->regions.push_back({ offset, a });
+        if (__builtin_expect(data->n_inline < 4, 1)) data->inline_regions[data->n_inline++] = { offset, a };
+        else region_push_extra_ms(data, offset, a);
         rp1 = data->mem + offset;
         rn1 = a;
         if (b) {
-            data->regions.push_back({ 0, b });
+            if (__builtin_expect(data->n_inline < 4, 1)) data->inline_regions[data->n_inline++] = { 0, b };
+            else region_push_extra_ms(data, 0, b);
             rp2 = data->mem;
             rn2 = b;
         }
@@ -1133,74 +1179,83 @@ HRESULT WINAPI Buffer::Lock(DWORD offset, DWORD bytes, void **p1, DWORD *n1, voi
     return DS_OK_;
 }
 
-HRESULT WINAPI Buffer::Unlock(void *p1, DWORD n1, void *p2, DWORD n2)
+HRESULT WINAPI TT_NOSP Buffer::Unlock(void *p1, DWORD n1, void *p2, DWORD n2)
 {
     (void)n1; (void)n2;
-    tt::ScopedLock l(dev->lock);
+    DsGuard l(dev->lock);
     if (primary && dev->level != DSSCL_WRITEPRIMARY) return DSERR_PRIOLEVELNEEDED;
-    for (void *p : { p1, p2 }) {
+    void *ps[2] = { p1, p2 };
+    for (int k = 0; k < 2; k++) {
+        void *p = ps[k];
         if (!p) continue;
-        size_t i = 0;
-        while (i < data->regions.size() && data->mem + data->regions[i].first != (BYTE *)p) i++;
-        if (i == data->regions.size()) return DSERR_INVALIDPARAM;   /* starts no locked piece */
-        if (!fxdata.empty()) app_fx_trim(data->regions[i].first, data->regions[i].second);
-        data->locked -= (LONG)data->regions[i].second;
-        data->regions.erase(data->regions.begin() + (long)i);
+        DWORD off = 0, bytes = 0;
+        bool found = false;
+        for (uint32_t i = 0; i < data->n_inline; i++) {
+            if (data->mem + data->inline_regions[i].off == (BYTE *)p) {
+                off = data->inline_regions[i].off;
+                bytes = data->inline_regions[i].bytes;
+                data->inline_regions[i] = data->inline_regions[--data->n_inline];
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            if (__builtin_expect(data->extra_regions.empty(), 1) ||
+                !region_unlock_extra_ms(data, (const BYTE *)p, &off, &bytes))
+                return DSERR_INVALIDPARAM;   /* starts no locked piece */
+        }
+        if (__builtin_expect(!fxdata.empty(), 0)) app_fx_trim(off, bytes);
+        data->locked -= (LONG)bytes;
     }
     if (data->locked < 0) data->locked = 0;
     return DS_OK_;
 }
 
-HRESULT WINAPI Buffer::Play(DWORD r1, DWORD prio, DWORD pflags)
+HRESULT WINAPI TT_NOSP Buffer::Play(DWORD r1, DWORD prio, DWORD pflags)
 {
     (void)r1;
-    std::vector<FxRef> dmos;
     HRESULT hr = DS_OK_;
+    bool started = false, wake;
+    fx_lock.lock();
     {
-        tt::ScopedLock fl(fx_lock);
-        bool started = false, wake;
-        {
-            tt::ScopedLock l(dev->lock);
-            if (primary) {
-                if (!(pflags & DSBPLAY_LOOPING)) hr = DSERR_INVALIDPARAM;
-                else playing = looping = true;
-            } else if (prio && !(flags & DSBCAPS_LOCDEFER)) hr = DSERR_INVALIDPARAM;
-            else if (lost || dev->dead) hr = DSERR_BUFFERLOST;
-            else {
-                looping = pflags & DSBPLAY_LOOPING;
-                if (!playing) {
-                    playing = true; dev_mixed = 0; fx_count = 0; fx_gen++;
-                    if (stale3d) recalc();
-                    started = true;
-                }
-                acquired = true;
+        DsGuard l(dev->lock);
+        if (primary) {
+            if (!(pflags & DSBPLAY_LOOPING)) hr = DSERR_INVALIDPARAM;
+            else playing = looping = true;
+        } else if (prio && !(flags & DSBCAPS_LOCDEFER)) hr = DSERR_INVALIDPARAM;
+        else if (lost || dev->dead) hr = DSERR_BUFFERLOST;
+        else {
+            looping = pflags & DSBPLAY_LOOPING;
+            if (!playing) {
+                playing = true; dev_mixed = 0; fx_count = 0; fx_gen++;
+                started = true;
             }
-            wake = dev->rests;
+            acquired = true;
         }
-        if (wake) k32().SetEvent(dev->event);
-        if (hr == DS_OK_ && started) {
-            for (FxSlot &s : fx)
-                if (s.inplace() && s.obj()) dmos.push_back(s.box);
-        }
+        wake = dev->rests;
     }
-    /* application effects: a new Play is a discontinuity; their code runs outside the buffer and device locks */
-    for (FxRef &b : dmos) app_dmo_discontinuity(b->obj);
+    if (__builtin_expect(wake, 0)) wake_device_ms(dev);
+    if (__builtin_expect(hr == DS_OK_ && started && !fx.empty(), 0)) {
+        play_dmos_and_unlock_ms(this);
+        return hr;
+    }
+    fx_lock.unlock();
     return hr;
 }
 
-HRESULT WINAPI Buffer::Stop()
+HRESULT WINAPI TT_NOSP Buffer::Stop()
 {
-    tt::ScopedLock l(dev->lock);
+    DsGuard l(dev->lock);
     if (primary) { playing = false; return DS_OK_; }
     stop_locked(true);
-    if (dev->npend) dev->flush_events();
+    if (__builtin_expect(dev->npend != 0, 0)) flush_events_ms(dev);
     return DS_OK_;
 }
 
-HRESULT WINAPI Buffer::SetCurrentPosition(DWORD p)
+HRESULT WINAPI TT_NOSP Buffer::SetCurrentPosition(DWORD p)
 {
     if (primary) return DSERR_INVALIDCALL;
-    tt::ScopedLock l(dev->lock);
+    DsGuard l(dev->lock);
     if (p >= data->len) return DSERR_INVALIDPARAM;
     pos = (uint64_t)(p / fmt.block) << 32;
     cur_gen++;
@@ -1212,7 +1267,7 @@ HRESULT WINAPI Buffer::SetFormat(const WAVEFORMATEX *f)
 {
     if (!primary) return DSERR_INVALIDCALL;
     {
-        tt::ScopedLock l(dev->lock);
+        DsGuard l(dev->lock);
         if (dev->level == DSSCL_NORMAL) return DSERR_PRIOLEVELNEEDED;
     }
     if (!f || !basic_format_ok(f)) return DSERR_INVALIDPARAM;
@@ -1224,7 +1279,7 @@ HRESULT WINAPI Buffer::SetFormat(const WAVEFORMATEX *f)
     const WAVEFORMATEX *lf = (const WAVEFORMATEX *)wf_copy.data();
     Fmt nf;
     bool mixable = parse_format(lf, &nf) == DS_OK_;
-    tt::ScopedLock l(dev->lock);
+    DsGuard l(dev->lock);
     if (dev->level == DSSCL_NORMAL) return DSERR_PRIOLEVELNEEDED;
     /* the primary buffer (written by DSSCL_WRITEPRIMARY applications) is re-created in the format;
      * other levels only record it (since Vista the engine mixes in the endpoint's format) */
@@ -1238,40 +1293,40 @@ HRESULT WINAPI Buffer::SetFormat(const WAVEFORMATEX *f)
     return DS_OK_;
 }
 
-HRESULT WINAPI Buffer::SetVolume(LONG v)
+HRESULT WINAPI TT_NOSP Buffer::SetVolume(LONG v)
 {
     if (!(flags & DSBCAPS_CTRLVOLUME)) return DSERR_CONTROLUNAVAIL;
     if (v > DSBVOLUME_MAX || v < DSBVOLUME_MIN) return DSERR_INVALIDPARAM;
-    tt::ScopedLock l(dev->lock);
-    if (primary) { dev->master_vol = v; dev->recalc_master(); }
-    else { vol = v; recalc(); }
+    DsGuard l(dev->lock);
+    if (__builtin_expect(primary, 0)) { dev->master_vol = v; recalc_master_ms(dev); }
+    else { vol = v; stale3d = true; }
     return DS_OK_;
 }
 
-HRESULT WINAPI Buffer::SetPan(LONG p)
+HRESULT WINAPI TT_NOSP Buffer::SetPan(LONG p)
 {
     if (p > DSBPAN_RIGHT || p < DSBPAN_LEFT) return DSERR_INVALIDPARAM;
     if (!(flags & DSBCAPS_CTRLPAN)) return DSERR_CONTROLUNAVAIL;
-    tt::ScopedLock l(dev->lock);
-    if (primary) { dev->master_pan = p; dev->recalc_master(); }
-    else { pan = p; recalc(); }
+    DsGuard l(dev->lock);
+    if (__builtin_expect(primary, 0)) { dev->master_pan = p; recalc_master_ms(dev); }
+    else { pan = p; stale3d = true; }
     return DS_OK_;
 }
 
-HRESULT WINAPI Buffer::SetFrequency(DWORD f)
+HRESULT WINAPI TT_NOSP Buffer::SetFrequency(DWORD f)
 {
     if (primary || !(flags & DSBCAPS_CTRLFREQUENCY)) return DSERR_CONTROLUNAVAIL;
     if (f == DSBFREQUENCY_ORIGINAL) f = fmt.rate;
     if (f < DSBFREQUENCY_MIN || f > DSBFREQUENCY_MAX) return DSERR_INVALIDPARAM;
-    tt::ScopedLock l(dev->lock);
+    DsGuard l(dev->lock);
     freq = f;
-    recalc();
+    stale3d = true;
     return DS_OK_;
 }
 
-HRESULT WINAPI Buffer::Restore()
+HRESULT WINAPI TT_NOSP Buffer::Restore()
 {
-    tt::ScopedLock l(dev->lock);
+    DsGuard l(dev->lock);
     if (!lost) return DS_OK_;
     if (dev->level == DSSCL_WRITEPRIMARY && !primary) return DSERR_BUFFERLOST;   /* the primary buffer is still taken */
     lost = false;
@@ -1284,7 +1339,7 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
     if ((count && !desc) || (!count && (desc || results))) return DSERR_INVALIDPARAM;
     if (!(flags & DSBCAPS_CTRLFX)) return DSERR_CONTROLUNAVAIL;
     {
-        tt::ScopedLock l(dev->lock);
+        DsGuard l(dev->lock);
         if (playing || data->locked > 0) return DSERR_INVALIDCALL;
     }
     std::vector<FxSlot> slots;
@@ -1327,11 +1382,11 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
      * effects are set (it would start the buffer with them half set); not held while waiting: an effect's Process
      * may call Play. */
     for (;;) {
-        pthread_mutex_lock(&fx_lock);
-        pthread_mutex_lock(&dev->lock);
+        fx_lock.lock();
+        dev->lock.lock();
         if (!__atomic_load_n(&dev->fx_inflight, __ATOMIC_ACQUIRE)) break;
-        pthread_mutex_unlock(&dev->lock);
-        pthread_mutex_unlock(&fx_lock);
+        dev->lock.unlock();
+        fx_lock.unlock();
         if (t_mixer_dev == dev) {   /* from an effect's own code on the mixer thread: waiting would never end */
             slots.clear();
             return DSERR_INVALIDCALL;
@@ -1341,8 +1396,8 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
             tt_futex_wait(&dev->fx_inflight, 2u, NULL);
     }
     if (playing || data->locked > 0) {   /* played or locked since the check above */
-        pthread_mutex_unlock(&dev->lock);
-        pthread_mutex_unlock(&fx_lock);
+        dev->lock.unlock();
+        fx_lock.unlock();
         slots.clear();
         return DSERR_INVALIDCALL;
     }
@@ -1363,9 +1418,9 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
         size_t k = 0;   /* a job per buffer with application effects */
         for (Buffer *b : dev->buffers) k += !b->fxdata.empty();
         if (dev->fx_jobs.capacity() < k) dev->fx_jobs.reserve(k);
-        pthread_mutex_unlock(&dev->lock);
+        dev->lock.unlock();
     }
-    pthread_mutex_unlock(&fx_lock);
+    fx_lock.unlock();
     old.clear();   /* unpins outside all locks; concurrent GetObjectInPath/Play keep their own FxRef */
     return hr;
 }
@@ -1375,7 +1430,7 @@ HRESULT WINAPI Buffer::AcquireResources(DWORD aflags, DWORD count, DWORD *result
     (void)aflags;
     if (primary || !(flags & DSBCAPS_LOCDEFER)) return DSERR_INVALIDCALL;
     {
-        tt::ScopedLock l(dev->lock);
+        DsGuard l(dev->lock);
         if (count != fx.size() || (count && !results)) return DSERR_INVALIDPARAM;
         acquired = true;
     }
@@ -1392,7 +1447,7 @@ HRESULT WINAPI Buffer::GetObjectInPath(const GUID &obj, DWORD index, const GUID 
     const GUID want = *pobj;   /* the program's memory: read without the lock */
     FxRef found;
     {
-        tt::ScopedLock l(dev->lock);
+        DsGuard l(dev->lock);
         DWORD k = 0;
         for (FxSlot &s : fx)
             if ((want == GUID_All_Objects || s.clsid == want) && k++ == index) { found = s.box; break; }
