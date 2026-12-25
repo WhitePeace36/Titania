@@ -397,8 +397,16 @@ class UPnPDeviceFinderImpl final : public tt::Com<UPnPDeviceFinderImpl, IUPnPDev
         std::atomic<bool> cancelled{ false };
         std::atomic<DWORD> worker_tid{ 0 };
         HANDLE thread_handle = nullptr;
+        pthread_mutex_t start_mu = PTHREAD_MUTEX_INITIALIZER;
+        pthread_cond_t start_cv = PTHREAD_COND_INITIALIZER;
+        bool ready = false;
         bool started = false;
         LONG refs = 1;
+        ~AsyncFindJob()
+        {
+            pthread_cond_destroy(&start_cv);
+            pthread_mutex_destroy(&start_mu);
+        }
         void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
         void release()
         {
@@ -436,6 +444,10 @@ class UPnPDeviceFinderImpl final : public tt::Com<UPnPDeviceFinderImpl, IUPnPDev
     static WINAPI DWORD async_find_worker(void *arg)
     {
         auto *job = (AsyncFindJob *)arg;
+        {
+            tt::ScopedLock sl(job->start_mu);
+            while (!job->ready) pthread_cond_wait(&job->start_cv, &job->start_mu);
+        }
         job->worker_tid.store(cur_tid(), std::memory_order_release);
         if (!job->cancelled.load(std::memory_order_acquire)) {
             std::vector<tt_upnp_device_desc> devs = discover_devices_for_type(job->type_uri);
@@ -566,6 +578,11 @@ public:
             } else {
                 job->cancelled.store(true, std::memory_order_release);
             }
+        }
+        {
+            tt::ScopedLock sl(job->start_mu);
+            job->ready = true;
+            pthread_cond_signal(&job->start_cv);
         }
         if (!keep) drain_job_off_lock(tid, t);
         return S_OK;

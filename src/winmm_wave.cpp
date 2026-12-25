@@ -1802,7 +1802,7 @@ bool read_file(const WCHAR *name, tt::TryBuf &out)
               fsz >= 0 && fsz <= (int64_t)(256u << 20);
     if (ok) {
         auto rf = api<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
-        BYTE chunk[65536];
+        BYTE chunk[8192];
         uint64_t rem = (uint64_t)fsz;
         while (rem > 0) {
             DWORD want = rem > sizeof(chunk) ? (DWORD)sizeof(chunk) : (DWORD)rem;

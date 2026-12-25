@@ -5482,7 +5482,8 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
             if (!player_thr_ && !player_spawning_ && !player_stop_) {
                 player_spawning_ = true;
                 spawn_gen = player_gen_;
-                add_life_ref();
+                add_life_ref(); /* owned by player_thread_entry */
+                add_life_ref(); /* owned by this spawner until post-spawn cleanup completes */
                 need_spawn = true;
             }
             pthread_cond_signal(&player_cv_);
@@ -5493,22 +5494,45 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
             HANDLE h = ps ? tt_thread_create_native((void *)player_thread_entry, ps, &err) : nullptr;
             if (!h) {
                 delete ps;
-                drop_life_ref();
+                drop_life_ref(); /* drop worker's ref; spawner's ref keeps this alive */
             }
             HANDLE stale = nullptr;
+            bool join_stale = false;
             {
                 tt::ScopedLock l(mtx_);
                 if (h) {
-                    if (!player_stop_ && player_gen_ == spawn_gen) player_thr_ = h;
-                    else stale = h;
+                    if (!player_stop_ && player_gen_ == spawn_gen) {
+                        player_thr_ = h;
+                        player_spawning_ = false;
+                        pthread_cond_broadcast(&player_cv_);
+                    } else {
+                        stale = h;
+                        join_stale = !tt_process_in_exit_process();
+                        if (!join_stale) {
+                            player_spawning_ = false;
+                            pthread_cond_broadcast(&player_cv_);
+                        }
+                    }
+                } else {
+                    player_spawning_ = false;
+                    pthread_cond_broadcast(&player_cv_);
                 }
-                player_spawning_ = false;
-                pthread_cond_broadcast(&player_cv_);
             }
             if (stale) {
+                if (join_stale) {
+                    using WaitFn = DWORD (WINAPI *)(HANDLE, DWORD);
+                    if (auto wf = (WaitFn)tt_builtin_lookup("kernel32", "WaitForSingleObject"))
+                        wf(stale, 0xFFFFFFFFu /* INFINITE */);
+                }
                 using CloseFn = BOOL (WINAPI *)(HANDLE);
                 if (auto ch = (CloseFn)tt_builtin_lookup("kernel32", "CloseHandle")) ch(stale);
+                if (join_stale) {
+                    tt::ScopedLock l(mtx_);
+                    player_spawning_ = false;
+                    pthread_cond_broadcast(&player_cv_);
+                }
             }
+            drop_life_ref(); /* drop spawner's ref */
         }
     }
 

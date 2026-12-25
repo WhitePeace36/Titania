@@ -581,6 +581,114 @@ static void test_dmusic_idle_and_overflow(void)
  * 3. H8P-13: PlaySoundW rejects >= 4 GiB sparse file (GetFileSizeEx) & plays valid WAV
  * ========================================================================= */
 
+/* Review pin #2: concurrent UPnP StartAsyncFind + CancelAsyncFind must never invoke callback after CancelAsyncFind returns */
+typedef struct {
+    void *vtbl;
+    LONG refs;
+    volatile LONG cancelled;
+    volatile LONG cb_after_cancel;
+} RaceUPnPCb;
+static HRESULT WINAPI race_upnp_qi(IUnknown *self, REFIID riid, void **ppv)
+{
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &T_IID_UPnPCb)) {
+        self->lpVtbl->AddRef(self); *ppv = self; return S_OK;
+    }
+    *ppv = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI race_upnp_ar(IUnknown *self) { return (ULONG)InterlockedIncrement(&((RaceUPnPCb *)self)->refs); }
+static ULONG WINAPI race_upnp_rel(IUnknown *self) { return (ULONG)InterlockedDecrement(&((RaceUPnPCb *)self)->refs); }
+static HRESULT WINAPI race_upnp_added(IUnknown *self, LONG id, void *dev)
+{
+    RaceUPnPCb *c = (RaceUPnPCb *)self; (void)id; (void)dev;
+    if (InterlockedCompareExchange(&c->cancelled, 0, 0)) InterlockedIncrement(&c->cb_after_cancel);
+    return S_OK;
+}
+static HRESULT WINAPI race_upnp_removed(IUnknown *self, LONG id, BSTR udn) { (void)self; (void)id; (void)udn; return S_OK; }
+static HRESULT WINAPI race_upnp_complete(IUnknown *self, LONG id)
+{
+    RaceUPnPCb *c = (RaceUPnPCb *)self; (void)id;
+    Sleep(2);
+    if (InterlockedCompareExchange(&c->cancelled, 0, 0)) InterlockedIncrement(&c->cb_after_cancel);
+    return S_OK;
+}
+static void *g_race_upnp_vtbl[6] = {
+    (void *)race_upnp_qi, (void *)race_upnp_ar, (void *)race_upnp_rel,
+    (void *)race_upnp_added, (void *)race_upnp_removed, (void *)race_upnp_complete
+};
+
+typedef struct { T_UPnPFinder *f; LONG id; HANDLE go; } UpnpStartArg;
+static DWORD WINAPI upnp_starter_thread(void *arg)
+{
+    UpnpStartArg *a = (UpnpStartArg *)arg;
+    WaitForSingleObject(a->go, 2000);
+    a->f->v->StartAsyncFind(a->f, a->id);
+    return 0;
+}
+
+static void test_upnp_start_cancel_race(void)
+{
+    T_UPnPFinder *f = NULL;
+    CHECK(CoCreateInstance(&T_CLSID_UPnPFinder, NULL, CLSCTX_INPROC_SERVER, &T_IID_UPnPFinder, (void **)&f) == S_OK && f, "upnp race finder");
+    if (!f) return;
+    BSTR uri = SysAllocString(L"upnp:rootdevice");
+    HANDLE go = CreateEventA(NULL, TRUE, FALSE, NULL);
+    for (int i = 0; i < 16; i++) {
+        RaceUPnPCb cb = { g_race_upnp_vtbl, 1, 0, 0 };
+        LONG fid = 0;
+        if (f->v->CreateAsyncFind(f, uri, 0, (IUnknown *)&cb, &fid) != S_OK) { CHECK(0, "CreateAsyncFind race"); break; }
+        ResetEvent(go);
+        UpnpStartArg sa = { f, fid, go };
+        HANDLE th = CreateThread(NULL, 0, upnp_starter_thread, &sa, 0, NULL);
+        SetEvent(go);
+        if (i & 1) Sleep(0);
+        HRESULT chr = f->v->CancelAsyncFind(f, fid);
+        InterlockedExchange(&cb.cancelled, 1);
+        WaitForSingleObject(th, 2000);
+        CloseHandle(th);
+        CHECK(chr == S_OK, "upnp race CancelAsyncFind hr=0x%lx", (unsigned long)chr);
+        CHECK(cb.cb_after_cancel == 0, "upnp callback fired after CancelAsyncFind returned (%ld)", (long)cb.cb_after_cancel);
+    }
+    CloseHandle(go);
+    SysFreeString(uri);
+    f->v->Release(f);
+}
+
+/* Review pin #1: concurrent DirectMusic PlaySegmentEx (spawning player_thr_) + CloseDown */
+typedef struct { T_DMPerf8 *perf; T_DMSeg8 *seg; HANDLE go; } DmSpawnRaceArg;
+static DWORD WINAPI dm_play_racer(void *arg)
+{
+    DmSpawnRaceArg *a = (DmSpawnRaceArg *)arg;
+    WaitForSingleObject(a->go, 2000);
+    a->perf->v->PlaySegmentEx(a->perf, a->seg, NULL, NULL, 0, 0, NULL, NULL, NULL);
+    return 0;
+}
+
+static void test_dmusic_spawn_closedown_race(void)
+{
+    T_DMPerf8 *perf = NULL;
+    T_DMSeg8 *seg = NULL;
+    if (CoCreateInstance(&T_CLSID_DMPerf, NULL, CLSCTX_INPROC_SERVER, &T_IID_DMPerf8, (void **)&perf) != S_OK || !perf) return;
+    if (CoCreateInstance(&T_CLSID_DMSeg, NULL, CLSCTX_INPROC_SERVER, &T_IID_DMSeg8, (void **)&seg) != S_OK || !seg) {
+        perf->v->Release(perf); return;
+    }
+    seg->v->SetLength(seg, 76800);
+    HANDLE go = CreateEventA(NULL, TRUE, FALSE, NULL);
+    for (int i = 0; i < 8; i++) {
+        CHECK(perf->v->InitAudio(perf, NULL, NULL, NULL, 1, 16, 0x3F, NULL) >= 0, "dmusic race InitAudio %d", i);
+        ResetEvent(go);
+        DmSpawnRaceArg ra = { perf, seg, go };
+        HANDLE th = CreateThread(NULL, 0, dm_play_racer, &ra, 0, NULL);
+        SetEvent(go);
+        if (i & 1) Sleep(0);
+        perf->v->CloseDown(perf);
+        WaitForSingleObject(th, 2000);
+        CloseHandle(th);
+    }
+    CloseHandle(go);
+    seg->v->Release(seg);
+    perf->v->Release(perf);
+}
+
 static void test_playsound_4gb(void)
 {
     wchar_t dir[MAX_PATH], small_wav[MAX_PATH], big_wav[MAX_PATH];
@@ -1130,7 +1238,9 @@ int main(int argc, char **argv)
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
 #ifndef _WIN64
     test_dmusic_idle_and_overflow();
+    test_dmusic_spawn_closedown_race();
 #endif
+    test_upnp_start_cancel_race();
     test_playsound_4gb();
     test_mci_video();
     test_wmvcore();
