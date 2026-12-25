@@ -12671,3 +12671,11 @@ src/xps.cpp                          ^test_thd1_prace2_1440\b
 src/process_env.cpp                  ^test_thd1_prace2_1440\b
 src/prefix_tools.cpp                 ^test_thd1_prace2_1440\b
 tests/test_thd1_prace2_1440.c        ^test_thd1_prace2_1440\b
+src/loader.cpp                       ^test_backlog_gaming_1440\b
+src/xaudio2_internal.h               ^test_backlog_gaming_1440\b
+src/xaudio2_voice.cpp                ^test_backlog_gaming_1440\b
+src/fiber.cpp                        ^test_backlog_gaming_1440\b
+src/seh.cpp                          ^test_backlog_gaming_1440\b
+src/seh32.cpp                        ^test_backlog_gaming_1440\b
+src/cxx_eh64.cpp                     ^test_backlog_gaming_1440\b
+tests/test_backlog_gaming_1440.c     ^test_backlog_gaming_1440\b

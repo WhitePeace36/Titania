@@ -2479,9 +2479,73 @@ static const char *export_forwarder(const char *lname, const char *name, char *b
 }
 /* Real Windows ordinal mappings (src/ordinals.inc) kept local to loader.cpp so lazy_dir_measure and
  * lazy_dir_fill can assign exact Windows ordinals async-signal-safely (zero locks, zero malloc). */
-static const struct { const char *dll; WORD ordinal; const char *name; } eat_ordinals[] = {
+static constexpr struct { const char *dll; WORD ordinal; const char *name; } eat_ordinals[] = {
 #include "ordinals.inc"
 };
+/* Compile-time sorted run index over eat_ordinals[] (ordinals.inc groups each DLL contiguously,
+ * though not all DLLs are lexicographically sorted): O(log D) lookup, 0 static ctors, async-signal-safe. */
+struct eat_ord_range { const char *dll; size_t lo, hi; };
+static constexpr auto make_eat_ord_index()
+{
+    constexpr size_t N = sizeof eat_ordinals / sizeof *eat_ordinals;
+    constexpr size_t MAX_DLLS = 128;
+    struct { eat_ord_range r[MAX_DLLS]; size_t n; bool overflow; } idx = {};
+    auto str_eq = [](const char *a, const char *b) constexpr -> bool {
+        while (*a && *a == *b) { a++; b++; }
+        return *a == *b;
+    };
+    auto str_lt = [](const char *a, const char *b) constexpr -> bool {
+        while (*a && *a == *b) { a++; b++; }
+        return (unsigned char)*a < (unsigned char)*b;
+    };
+    for (size_t i = 0; i < N;) {
+        size_t j = i + 1;
+        while (j < N && str_eq(eat_ordinals[j].dll, eat_ordinals[i].dll)) j++;
+        if (idx.n < MAX_DLLS) idx.r[idx.n++] = { eat_ordinals[i].dll, i, j };
+        else idx.overflow = true;
+        i = j;
+    }
+    for (size_t i = 1; i < idx.n; i++) {
+        eat_ord_range cur = idx.r[i];
+        size_t j = i;
+        while (j > 0 && str_lt(cur.dll, idx.r[j - 1].dll)) { idx.r[j] = idx.r[j - 1]; j--; }
+        idx.r[j] = cur;
+    }
+    return idx;
+}
+static constexpr auto eat_ord_index = make_eat_ord_index();
+static constexpr bool eat_ord_index_valid()
+{
+    if (eat_ord_index.overflow) return false;
+    for (size_t i = 1; i < eat_ord_index.n; i++) {
+        const char *a = eat_ord_index.r[i - 1].dll, *b = eat_ord_index.r[i].dll;
+        while (*a && *a == *b) { a++; b++; }
+        if ((unsigned char)*a >= (unsigned char)*b) return false;
+    }
+    return true;
+}
+static_assert(eat_ord_index_valid(), "ordinals.inc must group each DLL contiguously (<128 DLLs)");
+static inline const eat_ord_range *eat_ord_find(const char *dll)
+{
+    size_t lo = 0, hi = eat_ord_index.n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        int c = strcmp(eat_ord_index.r[mid].dll, dll);
+        if (!c) return &eat_ord_index.r[mid];
+        if (c < 0) lo = mid + 1; else hi = mid;
+    }
+    return nullptr;
+}
+/* Build/refresh BuiltinExportIdx from non-signal contexts (cold prefix install, layout_with_rsrc,
+ * --check-exports) so collect_builtin_exports/scan_table_only hit O(1) table lookup instead of
+ * scanning all ~1,100 export tables — including right after tt_win32u_init() invalidates it. */
+static inline void warm_builtin_export_index(void)
+{
+    tt_export_table *const *tabs = nullptr;
+    size_t ntabs = 0;
+    if (!tt_loader_dll_tables_try("ntdll", &tabs, &ntabs))
+        (void)tt_loader_own_export_blocked("ntdll", "NtClose");
+}
 static bool parse_ordinal_name(const char *s, WORD *out)
 {
     if (!s || s[0] != '#' || s[1] < '1' || s[1] > '9') return false;
@@ -2777,14 +2841,16 @@ static bool collect_builtin_exports(const char *lname, builtin_eat_plan &plan)
     };
     uint32_t max_pinned = 0;
     const auto *own = std::end(eat_ordinals), *own_end = own;   /* from the first to behind the last ordinal of this DLL */
-    for (const auto &o : eat_ordinals) {
-        if (!tt_str_is(o.dll, ord_table)) continue;
-        if (own == std::end(eat_ordinals)) own = &o;
-        own_end = &o + 1;
-        if (is_cc5 && comctl32_v6_only_ord(o.ordinal)) continue;
-        if (o.ordinal > max_pinned) max_pinned = o.ordinal;
-        int32_t idx = find_named(o.name);
-        if (idx >= 0 && slot[idx] == UINT32_MAX) slot[idx] = (uint32_t)(o.ordinal - 1);
+    if (const eat_ord_range *orng = eat_ord_find(ord_table)) {
+        own = eat_ordinals + orng->lo;
+        own_end = eat_ordinals + orng->hi;
+        for (const auto *p = own; p != own_end; p++) {
+            const auto &o = *p;
+            if (is_cc5 && comctl32_v6_only_ord(o.ordinal)) continue;
+            if (o.ordinal > max_pinned) max_pinned = o.ordinal;
+            int32_t idx = find_named(o.name);
+            if (idx >= 0 && slot[idx] == UINT32_MAX) slot[idx] = (uint32_t)(o.ordinal - 1);
+        }
     }
     for_each_ord_forwarder(lname, [&](WORD ord, const char *) {
         if (ord > max_pinned) max_pinned = ord;
@@ -2902,6 +2968,7 @@ bool tt_builtin_exports_nothing(const char *lname)
         base_eat_dump(dump);   /* writes blob and _exit(0) */
     if (base_eat_index(lname) >= 0 && !base_eat_verify(lname))
         return true;   /* fails --check-exports */
+    warm_builtin_export_index();
     builtin_eat_plan plan;
     if (!collect_builtin_exports(lname, plan)) return true;
     munmap(plan.mem, plan.scratch);
@@ -4349,6 +4416,7 @@ static builtin_layout layout_of(const char *lname, bool dir_slot, uint32_t rsrc_
 /* the layout and .rsrc of a builtin (every one but an API set): built at its RVA, then the sections after it placed */
 static builtin_layout layout_with_rsrc(const char *lname, bool dir_slot, std::vector<uint8_t> &rsrc, builtin_eat_plan *keep = nullptr)
 {
+    if (dir_slot) warm_builtin_export_index();
     builtin_layout L = layout_of(lname, dir_slot, 0, keep);
     if (!is_apiset_name(lname)) {
         rsrc = builtin_rsrc_build(lname, L.rsrc_rva);
@@ -5201,6 +5269,7 @@ static void raise_page_code(uint8_t *at, uint32_t raise_rva, uint32_t iat_rva, u
 bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out)
 {
     if (!strcmp(lname, "win32u")) tt_win32u_init();
+    warm_builtin_export_index();
     std::vector<uint8_t> rsrc;
     builtin_eat_plan kept = {};   /* (a base DLL's fixed sections are not measured: nothing kept) */
     builtin_layout L = layout_with_rsrc(lname, true, rsrc, &kept);
@@ -6902,24 +6971,127 @@ static bool search_order(const char *name, char *out, size_t outsz, bool system,
     if (*sys && take(file_exists_ci(sys, fname, out, outsz))) return true;
     if (system || lf) return last(search_wine_dll(fname, out, outsz));   /* no current directory, no PATH */
     if (!set_dll_dir && take(file_exists_ci(".", fname, out, outsz))) return true;
-    /* the standard search order ends with the directories in PATH (programs put their own bin there) */
+    /* the standard search order ends with the directories in PATH (programs put their own bin there).
+     * Cache converted Unix dirs while PATH and prefix stay unchanged (LSE-1); re-resolve relative entries,
+     * i386 WOW64-disabled lookups, non-existent entries, and any cached dir whose stat() misses. */
     if (char *path = tt_env_get("PATH")) {
         size_t sys_len = strlen(sys);
         while (sys_len > 1 && sys[sys_len - 1] == '/') sys_len--;
-        char *save = NULL;
-        for (char *d = strtok_r(path, ";", &save); d; d = strtok_r(NULL, ";", &save)) {
-            if (!*d) continue;
+        auto trim_slash = [](std::string &s) {
+            while (s.size() > 1 && s.back() == '/') s.pop_back();
+        };
+        auto is_sys = [&](const char *u, size_t ul) {
+            return sys_len && ul == sys_len && !memcmp(u, sys, sys_len);
+        };
+        auto probe_uncached = [&](const char *d) -> bool {
             char *u = tt_win_to_unix(d);
             bool hit = false;
             if (u) {
                 size_t ul = strlen(u);
                 while (ul > 1 && u[ul - 1] == '/') ul--;
-                /* Skip duplicate probe of system32/SysWOW64 already checked right above (H9P-6). */
-                if (!(sys_len && ul == sys_len && !memcmp(u, sys, sys_len)))
-                    hit = take(file_exists_ci(u, fname, out, outsz));
+                if (!is_sys(u, ul)) hit = take(file_exists_ci(u, fname, out, outsz));
                 free(u);
             }
-            if (hit) { free(path); return true; }
+            return hit;
+        };
+#if !TT_64
+        if (tt_wow64_fsredir_off) {
+            char *save = NULL;
+            for (char *d = strtok_r(path, ";", &save); d; d = strtok_r(NULL, ";", &save)) {
+                if (!*d) continue;
+                if (probe_uncached(d)) { free(path); return true; }
+            }
+            free(path);
+            return last(search_wine_dll(fname, out, outsz));
+        }
+#endif
+        struct path_dir_entry {
+            std::string win, unix_dir;
+            bool fixed, exists;
+        };
+        struct path_dir_cache {
+            std::string raw, prefix;
+            std::vector<path_dir_entry> dirs;
+        };
+        static pthread_mutex_t path_cache_lk = PTHREAD_MUTEX_INITIALIZER;
+        static path_dir_cache *g_path_cache;
+        const char *pfx = tt_prefix ? tt_prefix : "";
+        std::string raw_key(path);
+        std::vector<path_dir_entry> dirs;
+        bool rebuilt = false;
+        {
+            pthread_mutex_lock(&path_cache_lk);
+            rebuilt = !g_path_cache || g_path_cache->raw != raw_key || g_path_cache->prefix != pfx;
+            if (!rebuilt) dirs = g_path_cache->dirs;
+            pthread_mutex_unlock(&path_cache_lk);
+            if (rebuilt) {
+                char *save = NULL;
+                for (char *d = strtok_r(path, ";", &save); d; d = strtok_r(NULL, ";", &save)) {
+                    if (!*d) continue;
+                    bool fixed = ((((d[0] >= 'A' && d[0] <= 'Z') || (d[0] >= 'a' && d[0] <= 'z')) &&
+                                   d[1] == ':' && (d[2] == '\\' || d[2] == '/')) ||
+                                  (d[0] == '\\' && d[1] == '\\') || (d[0] == '/' && d[1] == '/'));
+                    path_dir_entry e = { d, {}, fixed, false };
+                    if (fixed) {
+                        if (char *u = tt_win_to_unix(d)) {
+                            e.unix_dir = u;
+                            free(u);
+                            trim_slash(e.unix_dir);
+                            struct stat st;
+                            e.exists = !e.unix_dir.empty() && stat(e.unix_dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+                        }
+                    }
+                    dirs.push_back(std::move(e));
+                }
+                pthread_mutex_lock(&path_cache_lk);
+                if (!g_path_cache) g_path_cache = new path_dir_cache();
+                g_path_cache->raw = raw_key;
+                g_path_cache->prefix = pfx;
+                g_path_cache->dirs = dirs;
+                pthread_mutex_unlock(&path_cache_lk);
+            }
+        }
+        for (size_t idx = 0; idx < dirs.size(); idx++) {
+            const path_dir_entry &e = dirs[idx];
+            if (!e.fixed) {
+                if (probe_uncached(e.win.c_str())) { free(path); return true; }
+                continue;
+            }
+            if (e.exists) {
+                /* Skip duplicate probe of system32/SysWOW64 already checked right above (H9P-6). */
+                if (is_sys(e.unix_dir.c_str(), e.unix_dir.size())) continue;
+                struct stat st;
+                if (stat(e.unix_dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+                    if (take(file_exists_ci(e.unix_dir.c_str(), fname, out, outsz))) { free(path); return true; }
+                    continue;
+                }
+            } else if (rebuilt) {
+                continue;
+            }
+            /* Unresolved, newly created, or deleted/case-renamed dir: re-resolve and refresh cache entry. */
+            std::string nu;
+            bool now_exists = false;
+            if (char *u = tt_win_to_unix(e.win.c_str())) {
+                nu = u;
+                free(u);
+                trim_slash(nu);
+                struct stat st;
+                now_exists = !nu.empty() && stat(nu.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+            }
+            if (now_exists != e.exists || nu != e.unix_dir) {
+                pthread_mutex_lock(&path_cache_lk);
+                if (g_path_cache && g_path_cache->raw == raw_key && g_path_cache->prefix == pfx &&
+                    idx < g_path_cache->dirs.size() && g_path_cache->dirs[idx].win == e.win) {
+                    g_path_cache->dirs[idx].unix_dir = nu;
+                    g_path_cache->dirs[idx].exists = now_exists;
+                }
+                pthread_mutex_unlock(&path_cache_lk);
+            }
+            if (now_exists && !is_sys(nu.c_str(), nu.size()) &&
+                take(file_exists_ci(nu.c_str(), fname, out, outsz))) {
+                free(path);
+                return true;
+            }
         }
         free(path);
     }

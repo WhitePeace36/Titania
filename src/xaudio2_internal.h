@@ -890,7 +890,7 @@ public:
         }
         /* ExitProcess ended the engine thread before DLL_PROCESS_DETACH: it was waited for until the watchdog ended the process.
          * What it was busy with stays as it is (in_pass: a voice destroyed now is never freed, it may be half changed) */
-        if (!k32_wait_single(thread, 0)) return;
+        if (tt_process_only_exiter() || !thread || !k32_wait_single(thread, 0)) return;
         busy_waiters++;
         tt_unwind_entry on_unwind(this, [](void *p) { Engine *e = (Engine *)p; EngineHold l(e->lock); e->busy_waiters--; });
         while (busy()) {   /* the engine may have started another one meanwhile */
