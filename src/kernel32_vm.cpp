@@ -8718,10 +8718,8 @@ static void preload_host_libraries(void)
     dl_iterate_phdr([](struct dl_phdr_info *info, size_t, void *ctx) -> int {
         if (!info->dlpi_name || !strchr(info->dlpi_name, '/')) return 0;
         uintptr_t base = (uintptr_t)info->dlpi_addr;
-        if (!base) {
-            for (ElfW(Half) i = 0; i < info->dlpi_phnum; i++)
-                if (info->dlpi_phdr[i].p_type == PT_LOAD) { base = (uintptr_t)info->dlpi_phdr[i].p_vaddr; break; }
-        }
+        for (ElfW(Half) i = 0; i < info->dlpi_phnum; i++)
+            if (info->dlpi_phdr[i].p_type == PT_LOAD) { base += (uintptr_t)info->dlpi_phdr[i].p_vaddr; break; }
         if (base >= 0x7FFF0000u)
             ((std::vector<std::string> *)ctx)->emplace_back(info->dlpi_name);
         return 0;

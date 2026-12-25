@@ -1032,7 +1032,6 @@ bool tt_user32::shown_on_screen(const tt_window *w)
  * late: "hidden" may be over, so it is asked then */
 bool tt_user32::parent_shown(const tt_window *w)
 {
-    if (!w->parent || w->parent == HWND_FROM_INDEX(DESKTOP_INDEX)) return !w->message_only;
     if (const tt_window *p = tt_window_get(w->parent)) return shown_on_screen(p);
     tt_xwin_info xi;
     return tt_xembed_parent_shown(w->hwnd) > 0 || (foreign(w->parent, &xi) && xi.visible);
@@ -2312,7 +2311,26 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
             if (show != was) {
                 w->no_redraw = false;
                 w->visible = show;
+                if (!show) w->cfg_maximized = false;
                 if (show) w->style |= WS_VISIBLE; else w->style &= ~WS_VISIBLE;
+                /* A WS_CHILD reparented back to desktop owns a live Wayland toplevel via sync_toplevel:
+                 * map/unmap it here without taking the SWP path (preserves W19-19 SetParent messages). */
+                if (w->wl && !w->wl_parked) {
+                    if (show) {
+                        sync_backend(w);
+                        if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
+                        if (w->wl && !w->wl_parked && w->visible) {
+                            tt_wlhints_before_show(w);
+                            tt_wl_set_passive(w->wl, cmd == 8 /* SW_SHOWNA */ || cmd == 4 /* SW_SHOWNOACTIVATE */);
+                            tt_wl_show(w->wl, true);
+                        }
+                    } else {
+                        tt_wl_show(w->wl, false);
+                    }
+                    if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
+                    if (show && w->visible && !tt_window_is_unredirected_layered(w)) redraw_tree(w);
+                    else if (!show && !w->visible) redraw_locked(w, nullptr, RDW_VALIDATE_ | RDW_NOFRAME_ | RDW_NOERASE_ | RDW_ALLCHILDREN_);
+                }
                 tt_dcomp_window_changed();
                 embed_sync(w); tt_xembed_relayout();
                 if (!show && __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE) == h && w->parent && w->parent != HWND_FROM_INDEX(DESKTOP_INDEX)) {

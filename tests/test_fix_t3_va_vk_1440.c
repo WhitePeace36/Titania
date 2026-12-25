@@ -1,9 +1,10 @@
 /*
  * Regression tests for Tier 3 VA/Vulkan/User32 fixes:
  *   reparent: WS_CHILD window reparented to desktop (SetParent NULL / GetDesktopWindow)
- *             must report parent_shown() == true so ShowWindow(SW_HIDE/SW_SHOW) delivers
- *             WM_WINDOWPOSCHANGING/WM_WINDOWPOSCHANGED and unmaps any Wayland surface,
- *             while HWND_MESSAGE children stay message_only (parent_shown() == false).
+ *             unmaps/remaps its Wayland toplevel on ShowWindow(SW_HIDE/SW_SHOW) without
+ *             emitting spurious WM_WINDOWPOSCHANGING/WM_WINDOWPOSCHANGED messages
+ *             (preserving test_embedded_paint_1440 W19-19 order), while HWND_MESSAGE
+ *             children stay hidden with no Wayland surface.
  *   cold_va:  Cold XDG_RUNTIME_DIR startup + EnumDisplayDevicesA must probe Vulkan GPU
  *             names out-of-process (--vk-gpu-names), leaving zero libLLVM/libvulkan
  *             mappings in a non-GPU process and preserving 32-bit <2 GiB VA headroom.
@@ -28,18 +29,11 @@ static int fails = 0;
 
 static int g_wp_changing = 0;
 static int g_wp_changed = 0;
-static UINT g_last_changing_flags = 0;
-static UINT g_last_changed_flags = 0;
 
 static LRESULT CALLBACK reparent_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
-    if (msg == WM_WINDOWPOSCHANGING && lp) {
-        g_wp_changing++;
-        g_last_changing_flags = ((const WINDOWPOS *)lp)->flags;
-    } else if (msg == WM_WINDOWPOSCHANGED && lp) {
-        g_wp_changed++;
-        g_last_changed_flags = ((const WINDOWPOS *)lp)->flags;
-    }
+    if (msg == WM_WINDOWPOSCHANGING) g_wp_changing++;
+    else if (msg == WM_WINDOWPOSCHANGED) g_wp_changed++;
     return DefWindowProcW(h, msg, wp, lp);
 }
 
@@ -61,6 +55,7 @@ static int test_reparent(void)
     wc.lpszClassName = L"FixT3ReparentCls";
     CHECK(RegisterClassW(&wc) != 0, "RegisterClassW failed (%lu)", GetLastError());
 
+    int need_wl = getenv("T3_NEED_WAYLAND") && atoi(getenv("T3_NEED_WAYLAND")) != 0;
     int (WINAPI *wl_shown)(HWND, int, int, DWORD *, RECT *, int) =
         (void *)GetProcAddress(GetModuleHandleA("user32.dll"), "TitaniaWlTestFrames");
 
@@ -77,17 +72,14 @@ static int test_reparent(void)
     CHECK(IsWindowVisible(t) == TRUE, "desktop-reparented WS_CHILD should be visible");
 
     int s_before = wl_shown ? wl_shown(t, 0, 0, NULL, NULL, -1) : -2;
+    if (need_wl) CHECK(s_before == 1, "expected mapped Wayland surface before SW_HIDE (got %d)", s_before);
 
     g_wp_changing = g_wp_changed = 0;
-    g_last_changing_flags = g_last_changed_flags = 0;
     ShowWindow(t, SW_HIDE);
     pump_msgs();
-    CHECK(g_wp_changing > 0, "SW_HIDE on desktop WS_CHILD did not send WM_WINDOWPOSCHANGING");
-    CHECK(g_wp_changed > 0, "SW_HIDE on desktop WS_CHILD did not send WM_WINDOWPOSCHANGED");
-    CHECK((g_last_changed_flags & SWP_HIDEWINDOW) != 0,
-          "SW_HIDE WM_WINDOWPOSCHANGED missing SWP_HIDEWINDOW (flags=0x%x)", g_last_changed_flags);
-    CHECK((g_last_changed_flags & SWP_NOREDRAW) == 0,
-          "SW_HIDE WM_WINDOWPOSCHANGED unexpectedly set SWP_NOREDRAW (flags=0x%x)", g_last_changed_flags);
+    CHECK(g_wp_changing == 0 && g_wp_changed == 0,
+          "SW_HIDE on desktop WS_CHILD emitted unexpected WM_WINDOWPOS* (changing=%d changed=%d)",
+          g_wp_changing, g_wp_changed);
     CHECK(IsWindowVisible(t) == FALSE, "window still visible after SW_HIDE");
     if (s_before == 1) {
         int s_after = wl_shown(t, 0, 0, NULL, NULL, -1);
@@ -96,14 +88,11 @@ static int test_reparent(void)
 
     /* 2. Show again after hiding */
     g_wp_changing = g_wp_changed = 0;
-    g_last_changing_flags = g_last_changed_flags = 0;
     ShowWindow(t, SW_SHOW);
     pump_msgs();
-    CHECK(g_wp_changed > 0, "SW_SHOW on desktop WS_CHILD did not send WM_WINDOWPOSCHANGED");
-    CHECK((g_last_changed_flags & SWP_SHOWWINDOW) != 0,
-          "SW_SHOW WM_WINDOWPOSCHANGED missing SWP_SHOWWINDOW (flags=0x%x)", g_last_changed_flags);
-    CHECK((g_last_changed_flags & SWP_NOREDRAW) == 0,
-          "SW_SHOW WM_WINDOWPOSCHANGED unexpectedly set SWP_NOREDRAW (flags=0x%x)", g_last_changed_flags);
+    CHECK(g_wp_changing == 0 && g_wp_changed == 0,
+          "SW_SHOW on desktop WS_CHILD emitted unexpected WM_WINDOWPOS* (changing=%d changed=%d)",
+          g_wp_changing, g_wp_changed);
     CHECK(IsWindowVisible(t) == TRUE, "window not visible after SW_SHOW");
     if (s_before == 1) {
         int s_shown = wl_shown(t, 0, 0, NULL, NULL, -1);
@@ -114,32 +103,38 @@ static int test_reparent(void)
     SetParent(t, GetDesktopWindow());
     pump_msgs();
     g_wp_changing = g_wp_changed = 0;
-    g_last_changed_flags = 0;
     ShowWindow(t, SW_HIDE);
     pump_msgs();
-    CHECK(g_wp_changed > 0 && (g_last_changed_flags & SWP_HIDEWINDOW) != 0,
-          "SW_HIDE with GetDesktopWindow() parent failed (changed=%d flags=0x%x)",
-          g_wp_changed, g_last_changed_flags);
+    CHECK(g_wp_changing == 0 && g_wp_changed == 0,
+          "SW_HIDE with GetDesktopWindow() parent emitted unexpected WM_WINDOWPOS* (changing=%d changed=%d)",
+          g_wp_changing, g_wp_changed);
+    CHECK(IsWindowVisible(t) == FALSE, "window still visible after GetDesktopWindow() + SW_HIDE");
+    if (s_before == 1) {
+        int s_desk = wl_shown(t, 0, 0, NULL, NULL, -1);
+        CHECK(s_desk == 0, "Wayland surface still mapped after GetDesktopWindow() + SW_HIDE (%d)", s_desk);
+    }
     DestroyWindow(t);
 
-    /* 4. Negative case: HWND_MESSAGE child must keep parent_shown() == false */
+    /* 4. Negative case: HWND_MESSAGE child stays hidden with no Wayland surface */
     HWND m = CreateWindowExW(0, L"FixT3ReparentCls", L"msg-child",
                              WS_CHILD, 0, 0, 10, 10, HWND_MESSAGE, NULL, wc.hInstance, NULL);
     CHECK(m != NULL, "CreateWindowExW(HWND_MESSAGE) failed (%lu)", GetLastError());
     if (m) {
-        g_wp_changed = 0;
-        g_last_changed_flags = 0;
+        g_wp_changing = g_wp_changed = 0;
         ShowWindow(m, SW_SHOW);
         CHECK(IsWindowVisible(m) == FALSE, "HWND_MESSAGE child must never be IsWindowVisible");
-        CHECK(g_wp_changed == 0, "SW_SHOW on HWND_MESSAGE child should not send WM_WINDOWPOSCHANGED");
-        g_wp_changed = 0;
+        CHECK(g_wp_changing == 0 && g_wp_changed == 0, "SW_SHOW on HWND_MESSAGE child should not send WM_WINDOWPOS*");
+        if (s_before == 1) CHECK(wl_shown(m, 0, 0, NULL, NULL, -1) == -1, "HWND_MESSAGE child must have no Wayland surface");
+        g_wp_changing = g_wp_changed = 0;
         ShowWindow(m, SW_HIDE);
         CHECK(IsWindowVisible(m) == FALSE, "HWND_MESSAGE child visible after SW_HIDE");
-        CHECK(g_wp_changed == 0, "SW_HIDE on HWND_MESSAGE child should not send WM_WINDOWPOSCHANGED");
+        CHECK(g_wp_changing == 0 && g_wp_changed == 0, "SW_HIDE on HWND_MESSAGE child should not send WM_WINDOWPOS*");
         DestroyWindow(m);
     }
 
-    printf(fails ? "TEST_FIX_T3_VA_VK_1440 REPARENT FAIL (%d)\n" : "TEST_FIX_T3_VA_VK_1440 REPARENT OK\n", fails);
+    printf(fails ? "TEST_FIX_T3_VA_VK_1440 REPARENT FAIL (%d)\n"
+                 : "TEST_FIX_T3_VA_VK_1440 REPARENT OK (wayland=%d)\n",
+           fails ? fails : (s_before == 1 ? 1 : 0));
     return fails != 0;
 }
 
