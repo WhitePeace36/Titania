@@ -11,6 +11,7 @@
 #include "mf_dxva_ifaces.h"
 #include "util/call_refs.h"
 #include "util/com_box.h"
+#include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/unwind_lock.h"
@@ -112,24 +113,6 @@ struct IDirect3DSurface9_ : tt::IUnknown {
 namespace {
 constexpr DWORD fcc(char a, char b, char c, char d) { return (DWORD)(BYTE)a | (DWORD)(BYTE)b << 8 | (DWORD)(BYTE)c << 16 | (DWORD)(BYTE)d << 24; }
 enum : DWORD { LOCK_READ = 1, LOCK_WRITE = 2, LOCK_READWRITE = 3 };   /* MF2DBuffer_LockFlags */
-
-static inline bool probe_com_slots(const void *obj, std::initializer_list<size_t> slots)
-{
-    size_t max_slot = 2;
-    for (size_t s : slots) if (s > max_slot) max_slot = s;
-    if (!tt_probe_com_iface(obj, max_slot + 1, false)) return false;
-    const void *vtbl = nullptr;
-    memcpy(&vtbl, obj, sizeof(void *));
-    const uint8_t *base = static_cast<const uint8_t *>(vtbl);
-    auto check = [&](size_t idx) -> bool {
-        const void *fn = nullptr;
-        memcpy(&fn, base + idx * sizeof(void *), sizeof(void *));
-        return fn && tt_mem_readable(fn, 1);
-    };
-    if (!check(0) || !check(1) || !check(2)) return false;
-    for (size_t s : slots) if (!check(s)) return false;
-    return true;
-}
 
 /* ================================================================== 2D buffers in system memory */
 
@@ -351,7 +334,7 @@ HRESULT WINAPI TwoD::Lock2DSize(DWORD flags, BYTE **scan0, LONG *pitch, BYTE **s
 HRESULT WINAPI TwoD::Copy2DTo(IMF2DBuffer2_ *dst)
 {
     if (!dst) return E_POINTER;
-    if (!probe_com_slots(dst, { 4, 7, 10 })) return E_INVALIDARG;
+    if (!tt_probe_com_slots(dst, { 4, 7, 10 })) return E_INVALIDARG;
     DWORD dlen = 0;
     HRESULT ghr;
     { tt::AppCall app; ghr = dst->GetContiguousLength(&dlen); }
@@ -447,7 +430,7 @@ static WINAPI HRESULT tt_MFCreateMediaBufferFromMediaType(IMFMediaType_ *type, L
 {
     if (!out) return E_POINTER;
     *out = nullptr;
-    if (!type || !probe_com_slots(type, { 7, 8, 10, 33 })) return E_INVALIDARG;
+    if (!type || !tt_probe_com_slots(type, { 7, 8, 10, 33 })) return E_INVALIDARG;
     GUID major, sub;
     HRESULT hr;
     { tt::AppCall app; hr = type->GetMajorType(&major); }
@@ -540,9 +523,9 @@ public:
     AllocCallback callback_{ this };
     Tracking tracking_{ this };
     bool ex_;                                   /* mfplat's (IMFVideoSampleAllocatorEx) or evr's */
-    tt_mf_ifaces::ComRef<IMFDXGIDeviceManager_> *dxgi_ = nullptr;
-    tt_mf_ifaces::ComRef<IDirect3DDeviceManager9_buf> *d3d9_ = nullptr;
-    tt_mf_ifaces::ComRef<IMFVideoSampleAllocatorNotify_> *notify_ = nullptr;
+    tt::ComBox<IMFDXGIDeviceManager_> dxgi_;
+    tt::ComBox<IDirect3DDeviceManager9_buf> d3d9_;
+    tt::ComBox<IMFVideoSampleAllocatorNotify_> notify_;
     IMFMediaType_ *type_ = nullptr;
     IMFAttributes_ *attrs_ = nullptr;
     struct Config {
@@ -565,9 +548,9 @@ public:
         free_.clear(); used_.clear(); cold_ = 0;
         tt::com_release_safe(type_);
         tt::com_release_safe(attrs_);
-        if (dxgi_) dxgi_->drop();
-        if (d3d9_) d3d9_->drop();
-        if (notify_) notify_->drop();
+        dxgi_.reset();
+        d3d9_.reset();
+        notify_.reset();
         pthread_mutex_destroy(&lock_);
     }
     static HRESULT make_buffer(const Config &cfg, void *device, bool is_d3d9, IMFMediaBuffer_ **out)
@@ -679,24 +662,22 @@ public:
         bool locked_d3d12 = false;
         for (;;) {
             pthread_mutex_lock(&lock_);
-            IMFDXGIDeviceManager_ *cur = dxgi_ ? dxgi_->ptr : nullptr;
-            IDirect3DDeviceManager9_buf *cur9 = d3d9_ ? d3d9_->ptr : nullptr;
+            IMFDXGIDeviceManager_ *cur = dxgi_.get();
+            IDirect3DDeviceManager9_buf *cur9 = d3d9_.get();
             bool cur_d3d12 = want_d3d12();
             if (!need() || (cur == *m && cur9 == *m9 && (!cur || cur_d3d12 == locked_d3d12))) return S_OK;
-            tt_mf_ifaces::ComRef<IMFDXGIDeviceManager_> *now_ref = dxgi_;
-            tt_mf_ifaces::ComRef<IDirect3DDeviceManager9_buf> *now9_ref = d3d9_;
-            if (now_ref) now_ref->grab();
-            if (now9_ref) now9_ref->grab();
+            tt::ComBox<IMFDXGIDeviceManager_> now_ref = dxgi_;
+            tt::ComBox<IDirect3DDeviceManager9_buf> now9_ref = d3d9_;
             pthread_mutex_unlock(&lock_);
             unlock_device(*m, *m9, *h, *dev);
             tt::com_release_safe(*m);
             tt::com_release_safe(*m9);
-            IMFDXGIDeviceManager_ *now = now_ref ? now_ref->ptr : nullptr;
-            IDirect3DDeviceManager9_buf *now9 = now9_ref ? now9_ref->ptr : nullptr;
+            IMFDXGIDeviceManager_ *now = now_ref.get();
+            IDirect3DDeviceManager9_buf *now9 = now9_ref.get();
             tt::com_addref_safe(now);
             tt::com_addref_safe(now9);
-            if (now_ref) now_ref->drop();
-            if (now9_ref) now9_ref->drop();
+            now_ref.reset();
+            now9_ref.reset();
             *m = now; *m9 = now9;
             *h = nullptr; *dev = nullptr;
             locked_d3d12 = cur_d3d12;
@@ -713,8 +694,8 @@ public:
     }
     HRESULT init(DWORD initial, DWORD max, IMFAttributes_ *attrs, IMFMediaType_ *type)
     {
-        if (!probe_com_slots(type, { 7, 8, 10, 33 })) return E_INVALIDARG;
-        if (attrs && !probe_com_slots(attrs, { 7 })) return E_INVALIDARG;
+        if (!tt_probe_com_slots(type, { 7, 8, 10, 33 })) return E_INVALIDARG;
+        if (attrs && !tt_probe_com_slots(attrs, { 7 })) return E_INVALIDARG;
         GUID major, sub;
         ULONGLONG size = 0;
         HRESULT hr;
@@ -802,8 +783,8 @@ public:
             bool committed = false;
             {
                 tt::ScopedLock l(lock_);
-                IMFDXGIDeviceManager_ *cur = dxgi_ ? dxgi_->ptr : nullptr;
-                IDirect3DDeviceManager9_buf *cur9 = d3d9_ ? d3d9_->ptr : nullptr;
+                IMFDXGIDeviceManager_ *cur = dxgi_.get();
+                IDirect3DDeviceManager9_buf *cur9 = d3d9_.get();
                 if (cur == m && cur9 == m9) {
                     old_free.swap(free_);
                     free_.swap(built);
@@ -862,35 +843,29 @@ public:
                 return E_NOINTERFACE;
             }
         }
-        tt_mf_ifaces::ComRef<IMFDXGIDeviceManager_> *next_dxgi = nullptr;
-        tt_mf_ifaces::ComRef<IDirect3DDeviceManager9_buf> *next_d3d9 = nullptr;
-        if (m) {
-            next_dxgi = new (std::nothrow) tt_mf_ifaces::ComRef<IMFDXGIDeviceManager_>(m, false);
-            if (!next_dxgi) { if (tt_probe_com_iface(m, 3, true)) { tt::AppCall app; m->Release(); } return E_OUTOFMEMORY; }
-        }
-        if (m9) {
-            next_d3d9 = new (std::nothrow) tt_mf_ifaces::ComRef<IDirect3DDeviceManager9_buf>(m9, false);
-            if (!next_d3d9) { if (tt_probe_com_iface(m9, 3, true)) { tt::AppCall app; m9->Release(); } return E_OUTOFMEMORY; }
-        }
-        tt_mf_ifaces::ComRef<IMFDXGIDeviceManager_> *old_dxgi = nullptr;
-        tt_mf_ifaces::ComRef<IDirect3DDeviceManager9_buf> *old_d3d9 = nullptr;
+        tt::ComBox<IMFDXGIDeviceManager_> next_dxgi = tt::ComBox<IMFDXGIDeviceManager_>::adopt(m);
+        if (m && !next_dxgi) return E_OUTOFMEMORY;
+        tt::ComBox<IDirect3DDeviceManager9_buf> next_d3d9 = tt::ComBox<IDirect3DDeviceManager9_buf>::adopt(m9);
+        if (m9 && !next_d3d9) return E_OUTOFMEMORY;
+        tt::ComBox<IMFDXGIDeviceManager_> old_dxgi;
+        tt::ComBox<IDirect3DDeviceManager9_buf> old_d3d9;
         std::deque<IMFSample_ *> old_free;
         {
             tt::ScopedLock l(lock_);
-            if (m != (dxgi_ ? dxgi_->ptr : nullptr) || m9 != (d3d9_ ? d3d9_->ptr : nullptr)) {
+            if (m != dxgi_.get() || m9 != d3d9_.get()) {
                 old_free.swap(free_);
                 used_.clear();
                 cold_ = 0;
                 init_gen_++;
             }
-            old_dxgi = dxgi_;
-            dxgi_ = next_dxgi;
-            old_d3d9 = d3d9_;
-            d3d9_ = next_d3d9;
+            old_dxgi = std::move(dxgi_);
+            dxgi_ = std::move(next_dxgi);
+            old_d3d9 = std::move(d3d9_);
+            d3d9_ = std::move(next_d3d9);
         }
         for (auto *s : old_free) s->Release();
-        if (old_dxgi) old_dxgi->drop();
-        if (old_d3d9) old_d3d9->drop();
+        old_dxgi.reset();
+        old_d3d9.reset();
         return S_OK;
     }
     HRESULT WINAPI UninitializeSampleAllocator() override
@@ -898,7 +873,7 @@ public:
         std::deque<IMFSample_ *> pruned;
         IMFMediaType_ *old_type = nullptr;
         IMFAttributes_ *old_attrs = nullptr;
-        tt_mf_ifaces::ComRef<IMFVideoSampleAllocatorNotify_> *nr = nullptr;
+        tt::ComBox<IMFVideoSampleAllocatorNotify_> nr;
         {
             tt::ScopedLock l(lock_);
             pruned.swap(free_);
@@ -909,14 +884,14 @@ public:
             type_ = nullptr;
             old_attrs = attrs_;
             attrs_ = nullptr;
-            if ((nr = notify_)) nr->grab();
+            nr = notify_;
         }
         tt::com_release_safe(old_type);
         tt::com_release_safe(old_attrs);
         tt_mf_ifaces::IMFVideoSampleAllocatorNotifyEx_ *nex = nullptr;
-        if (nr && nr->ptr && tt_mf_ifaces::probe_vtable(nr->ptr, 4)) {
+        if (nr && tt_mf_ifaces::probe_vtable(nr.get(), 4)) {
             HRESULT qhr;
-            { tt::AppCall app; qhr = nr->ptr->QueryInterface(tt_mf_ifaces::IID_IMFVideoSampleAllocatorNotifyEx, (void **)&nex); }
+            { tt::AppCall app; qhr = nr->QueryInterface(tt_mf_ifaces::IID_IMFVideoSampleAllocatorNotifyEx, (void **)&nex); }
             if (qhr < 0)
                 nex = nullptr;
             else if (nex && !tt_mf_ifaces::probe_vtable(nex, 5)) {
@@ -929,7 +904,7 @@ public:
             s->Release();
         }
         tt::com_release_safe(nex);
-        if (nr) nr->drop();
+        nr.reset();
         return S_OK;
     }
     HRESULT WINAPI InitializeSampleAllocator(DWORD count, IMFMediaType_ *type) override
@@ -1013,18 +988,15 @@ ULONG WINAPI AllocCallback::Release() { return a->Release(); }
 HRESULT WINAPI AllocCallback::SetCallback(IMFVideoSampleAllocatorNotify_ *notify)
 {
     if (notify && !tt_mf_ifaces::probe_vtable(notify, 4)) return E_INVALIDARG;
-    tt_mf_ifaces::ComRef<IMFVideoSampleAllocatorNotify_> *nr = nullptr;
-    if (notify) {
-        nr = new (std::nothrow) tt_mf_ifaces::ComRef<IMFVideoSampleAllocatorNotify_>(notify);
-        if (!nr) return E_OUTOFMEMORY;
-    }
-    tt_mf_ifaces::ComRef<IMFVideoSampleAllocatorNotify_> *old = nullptr;
+    tt::ComBox<IMFVideoSampleAllocatorNotify_> nr = tt::ComBox<IMFVideoSampleAllocatorNotify_>::retain(notify);
+    if (notify && !nr) return E_OUTOFMEMORY;
+    tt::ComBox<IMFVideoSampleAllocatorNotify_> old;
     {
         tt::ScopedLock l(a->lock_);
-        old = a->notify_;
-        a->notify_ = nr;
+        old = std::move(a->notify_);
+        a->notify_ = std::move(nr);
     }
-    if (old) old->drop();
+    old.reset();
     return S_OK;
 }
 HRESULT WINAPI AllocCallback::GetFreeSampleCount(LONG *n)
@@ -1049,7 +1021,7 @@ ULONG WINAPI Tracking::AddRef() { return a->AddRef(); }
 ULONG WINAPI Tracking::Release() { return a->Release(); }
 HRESULT WINAPI Tracking::Invoke(IMFAsyncResult_ *r)
 {
-    if (!r || !probe_com_slots(r, { 6 })) return E_INVALIDARG;
+    if (!r || !tt_probe_com_slots(r, { 6 })) return E_INVALIDARG;
     tt::IUnknown *obj = nullptr;
     HRESULT ohr;
     { tt::AppCall app; ohr = r->GetObject(&obj); }
@@ -1060,7 +1032,7 @@ HRESULT WINAPI Tracking::Invoke(IMFAsyncResult_ *r)
     { tt::AppCall app; hr = obj->QueryInterface(IID_IMFSample, (void **)&s); }
     tt::com_release_safe(obj);
     if (hr < 0 || !s) return E_UNEXPECTED_;
-    tt_mf_ifaces::ComRef<IMFVideoSampleAllocatorNotify_> *nr = nullptr;
+    tt::ComBox<IMFVideoSampleAllocatorNotify_> nr;
     bool recycled = false;
     {
         tt::ScopedLock l(a->lock_);
@@ -1070,14 +1042,14 @@ HRESULT WINAPI Tracking::Invoke(IMFAsyncResult_ *r)
                 a->used_.pop_back();
                 a->free_.push_back(s);
                 recycled = true;
-                if ((nr = a->notify_)) nr->grab();
+                nr = a->notify_;
                 break;
             }
     }
     if (!recycled) tt::com_release_safe(s);
     if (nr) {
-        if (nr->ptr && tt_probe_com_iface(nr->ptr, 4, true)) { tt::AppCall app; nr->ptr->NotifyRelease(); }
-        nr->drop();
+        if (tt_probe_com_iface(nr.get(), 4, true)) { tt::AppCall app; nr->NotifyRelease(); }
+        nr.reset();
     }   /* not for orphans of an old initialization */
     return S_OK;
 }
@@ -1130,7 +1102,7 @@ public:
     explicit D3D9SurfaceBuffer(IDirect3DSurface9_ *s) : surface_(s) {}
     ~D3D9SurfaceBuffer()
     {
-        if (locks_ && !linear_ && probe_com_slots(surface_, { 14 })) { tt::AppCall app; surface_->UnlockRect(); }
+        if (locks_ && !linear_ && tt_probe_com_slots(surface_, { 14 })) { tt::AppCall app; surface_->UnlockRect(); }
         free(linear_);
         tt::com_release_safe(surface_);
         pthread_mutex_destroy(&lock_);
@@ -1184,7 +1156,7 @@ public:
     }
     static void unlock_rect(void *s)
     {
-        if (probe_com_slots(s, { 14 })) { tt::AppCall app; ((IDirect3DSurface9_ *)s)->UnlockRect(); }
+        if (tt_probe_com_slots(s, { 14 })) { tt::AppCall app; ((IDirect3DSurface9_ *)s)->UnlockRect(); }
     }
     HRESULT lock2d(DWORD flags, BYTE **scan0, LONG *pitch, BYTE **start, DWORD *len)
     {
@@ -1353,7 +1325,7 @@ HRESULT WINAPI D3D9TwoD::Copy2DTo(IMF2DBuffer2_ *dst)
 {
     if (!dst) return E_POINTER;
     if (dst == this) return S_OK;
-    if (!probe_com_slots(dst, { 4, 7, 10 })) return E_INVALIDARG;
+    if (!tt_probe_com_slots(dst, { 4, 7, 10 })) return E_INVALIDARG;
     DWORD dlen = 0;
     HRESULT ghr;
     { tt::AppCall app; ghr = dst->GetContiguousLength(&dlen); }
@@ -1392,7 +1364,7 @@ HRESULT WINAPI D3D9TwoD::Copy2DTo(IMF2DBuffer2_ *dst)
             HRESULT qhr;
             { tt::AppCall app; qhr = dst->QueryInterface(IID_IMFMediaBuffer, (void **)&mb); }
             if (qhr >= 0 && mb) {
-                if (probe_com_slots(mb, { 6 })) { tt::AppCall app; mb->SetCurrentLength(b->plane_size_); }
+                if (tt_probe_com_slots(mb, { 6 })) { tt::AppCall app; mb->SetCurrentLength(b->plane_size_); }
                 tt::com_release_safe(mb);
             }
         }
@@ -1432,7 +1404,7 @@ static WINAPI HRESULT tt_MFCreateDXSurfaceBuffer(const GUID *riid, tt::IUnknown 
     HRESULT hr;
     { tt::AppCall app; hr = surface->QueryInterface(IID_IDirect3DSurface9, (void **)&surf); }
     if (hr < 0 || !surf) return hr < 0 ? hr : E_NOINTERFACE;
-    if (!probe_com_slots(surf, { 12, 13, 14 })) { tt::com_release_safe(surf); return E_NOINTERFACE; }
+    if (!tt_probe_com_slots(surf, { 12, 13, 14 })) { tt::com_release_safe(surf); return E_NOINTERFACE; }
     D3DSURFACE_DESC_ desc = {};
     { tt::AppCall app; hr = surf->GetDesc(&desc); }
     if (hr < 0) { tt::com_release_safe(surf); return hr; }

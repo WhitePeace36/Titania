@@ -13,6 +13,7 @@
 #include "istream.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
@@ -427,7 +428,7 @@ public:
         }
         if (!b || !b->p) { if (b) b->unpin(); return E_UNEXPECTED_; }
         auto *mb = static_cast<IMFMediaBuffer_ *>(b->p);
-        mb->AddRef();
+        tt::com_addref_safe(mb);
         *out = mb;
         b->unpin();
         return S_OK;
@@ -943,8 +944,8 @@ public:
                 r = complete_locked(&ov);
             }
         }
-        if (ar) { tt::AppCall app; ar->Release(); }
-        if (ov) { tt::AppCall app; ov->Release(); }
+        tt::com_release_safe(ar);
+        tt::com_release_safe(ov);
         if (r) tt_rtwq_invoke_callback_take(r);
         return ret;
     }
@@ -973,7 +974,7 @@ public:
         }
         if (found) {
             if (!tt_poke(ev, res)) {
-                if (res) { tt::AppCall app; res->Release(); }
+                tt::com_release_safe(res);
                 return E_POINTER;
             }
             return S_OK;
@@ -2306,15 +2307,6 @@ TT_GUID(IID_ID3D12Fence_, 0x0a753dcf, 0xc4d8, 0x4b91, 0xad, 0xf6, 0xbe, 0x5a, 0x
 
 /* ID3D12Device::CreateFence = slot 36, ID3D12CommandQueue::Signal = 14, Wait = 15,
  * ID3D12Fence::GetCompletedValue = 8, SetEventOnCompletion = 9 */
-inline bool probe_d3d12_slot(const void *obj, size_t slot)
-{
-    if (!tt_probe_com_iface(obj, slot + 1, false)) return false;
-    const void *vtbl = nullptr;
-    memcpy(&vtbl, obj, sizeof(void *));
-    const void *fn = nullptr;
-    memcpy(&fn, static_cast<const uint8_t *>(vtbl) + slot * sizeof(void *), sizeof(void *));
-    return fn && tt_mem_readable(fn, 1);
-}
 inline HRESULT d3d12_create_fence(void *dev, UINT64 init, UINT flags, void **out)
 { tt::AppCall app; return tt_d3d::call<HRESULT>(dev, 36, init, flags, &IID_ID3D12Fence_, out); }
 inline HRESULT d3d12_queue_signal(void *q, void *fence, UINT64 val)
@@ -2406,7 +2398,7 @@ ULONG WINAPI D3D12SyncCommands::Release() { return o_->Release(); }
 HRESULT WINAPI D3D12SyncCommands::EnqueueResourceReady(void *producer_queue)
 {
     if (!producer_queue) return E_POINTER;
-    if (!probe_d3d12_slot(producer_queue, 14)) return E_INVALIDARG;
+    if (!tt_probe_com_slots(producer_queue, { 14 }, false)) return E_INVALIDARG;
     UINT64 val;
     { tt::ScopedLock l(o_->lock_); val = o_->ready_val_; }
     o_->AddRef();
@@ -2421,7 +2413,7 @@ HRESULT WINAPI D3D12SyncCommands::EnqueueResourceReady(void *producer_queue)
 HRESULT WINAPI D3D12SyncCommands::EnqueueResourceReadyWait(void *consumer_queue)
 {
     if (!consumer_queue) return E_POINTER;
-    if (!probe_d3d12_slot(consumer_queue, 15)) return E_INVALIDARG;
+    if (!tt_probe_com_slots(consumer_queue, { 15 }, false)) return E_INVALIDARG;
     UINT64 val;
     { tt::ScopedLock l(o_->lock_); val = o_->ready_val_; }
     o_->AddRef();
@@ -2442,7 +2434,7 @@ HRESULT WINAPI D3D12SyncCommands::SignalEventOnResourceReady(HANDLE hEvent)
 HRESULT WINAPI D3D12SyncCommands::EnqueueResourceRelease(void *consumer_queue)
 {
     if (!consumer_queue) return E_POINTER;
-    if (!probe_d3d12_slot(consumer_queue, 14)) return E_INVALIDARG;
+    if (!tt_probe_com_slots(consumer_queue, { 14 }, false)) return E_INVALIDARG;
     UINT64 next;
     { tt::ScopedLock l(o_->lock_); next = ++o_->release_next_; }
     o_->AddRef();
@@ -2466,7 +2458,7 @@ static WINAPI HRESULT tt_MFCreateD3D12SynchronizationObject(tt::IUnknown *device
     HRESULT hr;
     { tt::AppCall app; hr = device->QueryInterface(IID_ID3D12Device, &d3d12_dev); }
     if (hr < 0 || !d3d12_dev) return hr < 0 ? hr : E_NOINTERFACE;
-    if (!probe_d3d12_slot(d3d12_dev, 36)) {
+    if (!tt_probe_com_slots(d3d12_dev, { 36 }, false)) {
         tt::com_release_safe(tt_d3d::unk(d3d12_dev));
         return E_INVALIDARG;
     }
@@ -2474,8 +2466,8 @@ static WINAPI HRESULT tt_MFCreateD3D12SynchronizationObject(tt::IUnknown *device
     hr = d3d12_create_fence(d3d12_dev, 0, 0, &ready_fence);
     if (hr >= 0) hr = d3d12_create_fence(d3d12_dev, 0, 0, &release_fence);
     if (hr < 0 || !ready_fence || !release_fence ||
-        !probe_d3d12_slot(ready_fence, 8) || !probe_d3d12_slot(ready_fence, 9) ||
-        !probe_d3d12_slot(release_fence, 8) || !probe_d3d12_slot(release_fence, 9)) {
+        !tt_probe_com_slots(ready_fence, { 8, 9 }, false) ||
+        !tt_probe_com_slots(release_fence, { 8, 9 }, false)) {
         if (ready_fence) tt::com_release_safe(tt_d3d::unk(ready_fence));
         if (release_fence) tt::com_release_safe(tt_d3d::unk(release_fence));
         tt::com_release_safe(tt_d3d::unk(d3d12_dev));

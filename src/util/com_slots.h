@@ -1,0 +1,33 @@
+#ifndef TT_UTIL_COM_SLOTS_H
+#define TT_UTIL_COM_SLOTS_H
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <initializer_list>
+#include "titania.h"
+#include "guest_probe.h"
+
+/* Probe a guest COM object whose vtable may be sparse (e.g. mocks populating
+ * only the called slots). Verifies the vtable is readable through max(slots)
+ * and that each requested slot (plus IUnknown 0..2 when check_iunk is true)
+ * holds a non-null readable function pointer. */
+static inline bool tt_probe_com_slots(const void *obj, std::initializer_list<size_t> slots, bool check_iunk = true)
+{
+    size_t max_slot = check_iunk ? 2 : 0;
+    for (size_t s : slots) if (s > max_slot) max_slot = s;
+    if (!tt_probe_com_iface(obj, max_slot + 1, false)) return false;
+    const void *vtbl = nullptr;
+    memcpy(&vtbl, obj, sizeof(void *));
+    const uint8_t *base = static_cast<const uint8_t *>(vtbl);
+    auto check = [&](size_t idx) -> bool {
+        const void *fn = nullptr;
+        memcpy(&fn, base + idx * sizeof(void *), sizeof(void *));
+        return fn && tt_mem_readable(fn, 1);
+    };
+    if (check_iunk && (!check(0) || !check(1) || !check(2))) return false;
+    for (size_t s : slots) if (!check(s)) return false;
+    return true;
+}
+
+#endif

@@ -5218,50 +5218,56 @@ void CreateTypeInfo2Impl::ensure_layout(int rec_depth)
     if (have_impl && (my_kind == 3 /* TKIND_INTERFACE */ || my_kind == 4 /* TKIND_DISPATCH */)) {
         ITypeInfo *base_ti = nullptr;
         if (ti_view.GetRefTypeInfo(impl0, &base_ti) >= 0 && base_ti) {
-            ICreateTypeInfo_ *base_cti = nullptr;
-            bool local = false;
-            if (base_ti->QueryInterface(IID_ICreateTypeInfo_, (void **)&base_cti) >= 0 && base_cti) {
-                CreateTypeInfo2Impl *bimpl = nullptr;
-                CreateTypeLib2Impl *lib = nullptr;
-                {
-                    tt::ScopedLock l(lock);
-                    lib = owner;
-                    if (lib && !lib->try_addref()) lib = nullptr;
-                }
-                if (lib) {
+            if (tt_probe_com_iface(base_ti, 3, true)) {
+                ICreateTypeInfo_ *base_cti = nullptr;
+                bool local = false;
+                HRESULT qhr;
+                { tt::AppCall app; qhr = base_ti->QueryInterface(IID_ICreateTypeInfo_, (void **)&base_cti); }
+                if (qhr >= 0 && base_cti) {
+                    CreateTypeInfo2Impl *bimpl = nullptr;
+                    CreateTypeLib2Impl *lib = nullptr;
                     {
-                        tt::ScopedLock ll(lib->lock);
-                        for (auto *x : lib->types) {
-                            if (static_cast<ICreateTypeInfo_ *>(x) == base_cti && x != this) { bimpl = x; bimpl->pin_ref(); break; }
+                        tt::ScopedLock l(lock);
+                        lib = owner;
+                        if (lib && !lib->try_addref()) lib = nullptr;
+                    }
+                    if (lib) {
+                        {
+                            tt::ScopedLock ll(lib->lock);
+                            for (auto *x : lib->types) {
+                                if (static_cast<ICreateTypeInfo_ *>(x) == base_cti && x != this) { bimpl = x; bimpl->pin_ref(); break; }
+                            }
                         }
+                        lib->Release();
                     }
-                    lib->Release();
-                }
-                base_cti->Release();
-                if (bimpl) {
-                    local = true;
-                    bimpl->ensure_layout(rec_depth + 1);
-                    {
-                        tt::ScopedLock bl(bimpl->lock);
-                        depth = bimpl->inherit_depth + 1;
-                        b_vft = bimpl->cb_size_vft;
-                        b_slots = bimpl->base_vft_slots + (uint32_t)bimpl->funcs.size();
+                    tt::com_release_safe(base_cti);
+                    if (bimpl) {
+                        local = true;
+                        bimpl->ensure_layout(rec_depth + 1);
+                        {
+                            tt::ScopedLock bl(bimpl->lock);
+                            depth = bimpl->inherit_depth + 1;
+                            b_vft = bimpl->cb_size_vft;
+                            b_slots = bimpl->base_vft_slots + (uint32_t)bimpl->funcs.size();
+                        }
+                        bimpl->Release();
                     }
-                    bimpl->Release();
                 }
-            }
-            if (!local) {
-                TYPEATTR *bta = nullptr;
-                if (base_ti->GetTypeAttr(&bta) >= 0 && bta) {
-                    static const GUID iid_unk  = { 0x00000000, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
-                    static const GUID iid_disp = { 0x00020400, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
-                    if (bta->guid == iid_unk) { depth = 1; b_slots = 3; b_vft = 3 * ptr_sz; }
-                    else if (bta->guid == iid_disp) { depth = 2; b_slots = 7; b_vft = 7 * ptr_sz; }
-                    else { depth = 1; b_slots = bta->cbSizeVft / ptr_sz; b_vft = b_slots * ptr_sz; }
-                    base_ti->ReleaseTypeAttr(bta);
+                if (!local && tt_probe_com_iface(base_ti, 20, true)) {
+                    TYPEATTR *bta = nullptr;
+                    HRESULT ghr;
+                    { tt::AppCall app; ghr = base_ti->GetTypeAttr(&bta); }
+                    if (ghr >= 0 && bta) {
+                        static const GUID iid_unk  = { 0x00000000, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
+                        static const GUID iid_disp = { 0x00020400, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
+                        if (bta->guid == iid_unk) { depth = 1; b_slots = 3; b_vft = 3 * ptr_sz; }
+                        else if (bta->guid == iid_disp) { depth = 2; b_slots = 7; b_vft = 7 * ptr_sz; }
+                        else { depth = 1; b_slots = bta->cbSizeVft / ptr_sz; b_vft = b_slots * ptr_sz; }
+                        { tt::AppCall app; base_ti->ReleaseTypeAttr(bta); }
+                    }
                 }
+                tt::com_release_safe(base_ti);
             }
-            base_ti->Release();
         }
     }
     tt::ScopedLock l(lock);

@@ -24,6 +24,7 @@
 #include "rtworkq.h"
 #include "wasapi_com.h"
 #include "util/com_box.h"
+#include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/clock_sync.h"
 #include "util/com_alloc.h"
@@ -808,12 +809,15 @@ namespace {
 /* does the (complete) type `have` carry every attribute `want` sets, with the same value */
 bool type_covers(IMFMediaType_ *want, IMFMediaType_ *have)
 {
+    if (!tt_probe_com_slots(want, { 30, 31 }) || !tt_probe_com_slots(have, { 5 })) return false;
     UINT n = 0;
-    want->GetCount(&n);
+    { tt::AppCall app; if (want->GetCount(&n) < 0) return false; }
     for (UINT i = 0; i < n; i++) {
-        GUID k; PROPVARIANT pv; BOOL eq = FALSE;
-        want->GetItemByIndex(i, &k, &pv);
-        have->CompareItem(k, pv, &eq);
+        GUID k{}; PROPVARIANT pv{}; BOOL eq = FALSE;
+        HRESULT ghr;
+        { tt::AppCall app; ghr = want->GetItemByIndex(i, &k, &pv); }
+        if (ghr < 0) return false;
+        { tt::AppCall app; have->CompareItem(k, pv, &eq); }
         prop_clear(&pv);
         if (!eq) return false;
     }
@@ -1798,16 +1802,16 @@ public:
             if (hr < 0) break;
             IMFPresentationDescriptor_ *pd = nullptr;
             IMFStreamDescriptor_ *sd = nullptr;
-            if (n->GetUnknown(MF_TOPONODE_PRESENTATION_DESCRIPTOR, IID_IMFPresentationDescriptor, (void **)&pd) < 0) { hr = MF_E_TOPO_MISSING_PRESENTATION_DESCRIPTOR; break; }
-            pd->Release();
-            if (n->GetUnknown(MF_TOPONODE_STREAM_DESCRIPTOR, IID_IMFStreamDescriptor, (void **)&sd) < 0) { hr = MF_E_TOPO_MISSING_STREAM_DESCRIPTOR; break; }
+            if (n->GetUnknown(MF_TOPONODE_PRESENTATION_DESCRIPTOR, IID_IMFPresentationDescriptor, (void **)&pd) < 0 || !pd) { hr = MF_E_TOPO_MISSING_PRESENTATION_DESCRIPTOR; break; }
+            tt::com_release_safe(pd);
+            if (n->GetUnknown(MF_TOPONODE_STREAM_DESCRIPTOR, IID_IMFStreamDescriptor, (void **)&sd) < 0 || !sd) { hr = MF_E_TOPO_MISSING_STREAM_DESCRIPTOR; break; }
             UINT64 mstart = 0;
             if (n->GetUINT64(MF_TOPONODE_MEDIASTART, &mstart) < 0)
                 n->SetUINT64(MF_TOPONODE_MEDIASTART, 0);
             IMFMediaTypeHandler_ *h = nullptr;
-            sd->GetMediaTypeHandler(&h);
-            sd->Release();
-            if (!h) { hr = MF_E_INVALIDMEDIATYPE; break; }
+            if (tt_probe_com_slots(sd, { 34 })) { tt::AppCall app; sd->GetMediaTypeHandler(&h); }
+            tt::com_release_safe(sd);
+            if (!h || !tt_probe_com_slots(h, { 5, 6, 7 })) { tt::com_release_safe(h); hr = MF_E_INVALIDMEDIATYPE; break; }
 
             UINT32 enum_src = 0;
             t->GetUINT32(MF_TOPOLOGY_ENUMERATE_SOURCE_TYPES_, &enum_src);
@@ -1817,25 +1821,32 @@ public:
             if (enum_src) {
                 for (DWORD i = 0; i < 64; i++) {
                     IMFMediaType_ *mt = nullptr;
-                    if (h->GetMediaTypeByIndex(i, &mt) < 0 || !mt) break;
+                    HRESULT ghr;
+                    { tt::AppCall app; ghr = h->GetMediaTypeByIndex(i, &mt); }
+                    if (ghr < 0 || !mt) break;
                     cand_types.push_back(mt);
                 }
             } else {
                 IMFMediaType_ *mt = nullptr;
-                if (h->GetCurrentMediaType(&mt) >= 0 && mt) cand_types.push_back(mt);
-                else if (h->GetMediaTypeByIndex(0, &mt) >= 0 && mt) {
-                    h->SetCurrentMediaType(mt);
-                    cand_types.push_back(mt);
+                HRESULT ghr;
+                { tt::AppCall app; ghr = h->GetCurrentMediaType(&mt); }
+                if (ghr >= 0 && mt) cand_types.push_back(mt);
+                else {
+                    { tt::AppCall app; ghr = h->GetMediaTypeByIndex(0, &mt); }
+                    if (ghr >= 0 && mt) {
+                        { tt::AppCall app; h->SetCurrentMediaType(mt); }
+                        cand_types.push_back(mt);
+                    }
                 }
             }
-            if (cand_types.empty()) { h->Release(); hr = MF_E_INVALIDMEDIATYPE; break; }
+            if (cand_types.empty()) { tt::com_release_safe(h); hr = MF_E_INVALIDMEDIATYPE; break; }
 
             std::vector<Node::Link> outs = n->outputs_;
             bool any_out = false;
             for (const auto &lk : outs) if (lk.node) { any_out = true; break; }
             if (!any_out) {
-                for (IMFMediaType_ *mt : cand_types) mt->Release();
-                h->Release();
+                for (IMFMediaType_ *mt : cand_types) tt::com_release_safe(mt);
+                tt::com_release_safe(h);
                 hr = MF_E_TOPO_UNSUPPORTED;
                 break;
             }
@@ -1855,19 +1866,19 @@ public:
                 /* First try direct connection across all enumerated source types, then full resolution */
                 for (IMFMediaType_ *mt : cand_types) {
                     branch_hr = try_connect_all(mt, true);
-                    if (branch_hr >= 0) { h->SetCurrentMediaType(mt); break; }
+                    if (branch_hr >= 0) { { tt::AppCall app; h->SetCurrentMediaType(mt); } break; }
                 }
                 if (branch_hr < 0) {
                     for (IMFMediaType_ *mt : cand_types) {
                         branch_hr = try_connect_all(mt, false);
-                        if (branch_hr >= 0) { h->SetCurrentMediaType(mt); break; }
+                        if (branch_hr >= 0) { { tt::AppCall app; h->SetCurrentMediaType(mt); } break; }
                     }
                 }
             } else {
                 for (IMFMediaType_ *mt : cand_types) {
                     branch_hr = try_connect_all(mt, false);
                     if (branch_hr >= 0) {
-                        if (enum_src) h->SetCurrentMediaType(mt);
+                        if (enum_src) { tt::AppCall app; h->SetCurrentMediaType(mt); }
                         break;
                     }
                 }
@@ -1875,8 +1886,8 @@ public:
             if (branch_hr < 0 && enum_src && branch_hr == MF_E_INVALIDMEDIATYPE)
                 branch_hr = MF_E_NO_MORE_TYPES;
             hr = branch_hr;
-            for (IMFMediaType_ *mt : cand_types) mt->Release();
-            h->Release();
+            for (IMFMediaType_ *mt : cand_types) tt::com_release_safe(mt);
+            tt::com_release_safe(h);
         }
         if (hr >= 0) resolve_dxva(ctx);
         if (hr < 0) { t->Release(); return hr; }
@@ -5606,7 +5617,9 @@ static WINAPI HRESULT tt_MFEnumDeviceSources(IMFAttributes_ *attrs, IMFActivate_
     if (hr < 0 || !devenum) return S_OK;
 
     UINT role = 0;
-    bool has_role = attrs->GetUINT32(MF_DEVSOURCE_ATTR_AUDCAP_ROLE, &role) >= 0;
+    HRESULT rhr;
+    { tt::AppCall app; rhr = attrs->GetUINT32(MF_DEVSOURCE_ATTR_AUDCAP_ROLE, &role); }
+    bool has_role = rhr >= 0;
     std::vector<IMMDevice_mf *> devs;
     if (has_role) {
         IMMDevice_mf *d = nullptr;

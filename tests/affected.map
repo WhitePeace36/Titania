@@ -12808,4 +12808,5 @@ src/mfsession.cpp         ^test_h9_w5a2_com_probe_1440\b
 src/oleaut32_ext.cpp      ^test_h9_w5a2_com_probe_1440\b
 src/dshow_classes.cpp     ^test_h9_w5a2_com_probe_1440\b
 src/mf_ext.cpp            ^test_h9_w5a2_com_probe_1440\b
+src/util/com_slots.h      ^test_h9_w5a2_com_probe_1440\b
 tests/test_h9_w5a2_com_probe_1440.c ^test_h9_w5a2_com_probe_1440\b

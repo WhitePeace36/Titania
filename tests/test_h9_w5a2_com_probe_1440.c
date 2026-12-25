@@ -705,6 +705,353 @@ static void test_mf_ext(HMODULE hmfp, HMODULE hmf)
     free_guarded(&g10); free_guarded(&g21); free_guarded(&g32); free_guarded(&g34); free_guarded(&g36);
 }
 
+/* ---- Review regression pins (Fixes 1-4) ---- */
+static const GUID CLSID_MediaDet_           = { 0x65BD0711,0x24D2,0x4FF7,{0x93,0x24,0xED,0x2E,0x5D,0x3A,0xBA,0xFA} };
+static const GUID IID_IMediaDet_            = { 0x65BD0710,0x24D2,0x4FF7,{0x93,0x24,0xED,0x2E,0x5D,0x3A,0xBA,0xFA} };
+static const GUID IID_IAsyncReader_         = { 0x56A868AA,0x0AD4,0x11CE,{0xB0,0x3A,0x00,0x20,0xAF,0x0B,0xA7,0x70} };
+static const GUID CLSID_Colour_             = { 0x1643E180,0x90F5,0x11CE,{0x97,0xD5,0x00,0xAA,0x00,0x55,0x59,0x5A} };
+static const GUID MEDIASUBTYPE_RGB32_       = { 0xE436EB7E,0x524F,0x11CE,{0x9F,0x53,0x00,0x20,0xAF,0x0B,0xA7,0x70} };
+static const GUID FORMAT_VideoInfo_         = { 0x05589F80,0xC356,0x11CE,{0xBF,0x01,0x00,0xAA,0x00,0x55,0x59,0x5A} };
+static const GUID CLSID_WindowsMediaPlayer_ = { 0x6BF52A52,0x394A,0x11D3,{0xB1,0x53,0x00,0xC0,0x4F,0x79,0xFA,0xA6} };
+static const GUID IID_IOleObject_           = { 0x00000112,0x0000,0x0000,{0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46} };
+static const GUID IID_IPersistStreamInit_   = { 0x7FD52380,0x4E07,0x101B,{0xAE,0x2D,0x08,0x00,0x2B,0x2E,0xC7,0x13} };
+static const GUID IID_IOleClientSite_       = { 0x00000118,0x0000,0x0000,{0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46} };
+static const GUID IID_IOleInPlaceSite_      = { 0x00000119,0x0000,0x0000,{0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46} };
+static const GUID IID_IDispatch_            = { 0x00020400,0x0000,0x0000,{0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46} };
+static const GUID IID_IMFTopoLoader_        = { 0xDE9A6157,0xF660,0x4643,{0xB5,0x6A,0xDF,0x9F,0x79,0x98,0xC7,0xCD} };
+static const GUID IID_IMFPresDesc_          = { 0x03CB2711,0x24D7,0x4DB6,{0xA1,0x7F,0xF3,0xA7,0xA4,0x79,0xA5,0x36} };
+static const GUID IID_IMFStreamDesc_        = { 0x56C03D9C,0x9DBB,0x45F5,{0xAB,0x4B,0xD8,0x0F,0x47,0xC0,0x59,0x38} };
+static const GUID MF_TOPONODE_PD_           = { 0x835C58ED,0xE075,0x4BC7,{0xBC,0xBA,0x4D,0xE0,0x00,0xDF,0x9A,0xE6} };
+static const GUID MF_TOPONODE_SD_           = { 0x835C58EE,0xE075,0x4BC7,{0xBC,0xBA,0x4D,0xE0,0x00,0xDF,0x9A,0xE6} };
+static const GUID IID_IMFVideoSampleAllocCb_= { 0x992388B4,0x3372,0x4F67,{0x8B,0x6F,0xC8,0x4C,0x07,0x1F,0x47,0x51} };
+
+/* Fix 1: MediaDet IAsyncReader slot 7 (SyncRead) vs slot 10 (EndFlush) */
+typedef struct { void **vtbl; LONG refs; void *target; int emitted; } MockWrap;
+static ULONG STDMETHODCALLTYPE mwrap_addref(void *s) { return (ULONG)InterlockedIncrement(&((MockWrap *)s)->refs); }
+static ULONG STDMETHODCALLTYPE mwrap_release(void *s) { return (ULONG)InterlockedDecrement(&((MockWrap *)s)->refs); }
+static HRESULT STDMETHODCALLTYPE mwrap_qi_none(void *s, const GUID *iid, void **out) { (void)s; (void)iid; if (out) *out = NULL; return E_NOINTERFACE; }
+
+static HRESULT STDMETHODCALLTYPE md_rdr_len(void *s, LONGLONG *tot, LONGLONG *avail)
+{ (void)s; if (tot) *tot = 44; if (avail) *avail = 44; return S_OK; }
+static HRESULT STDMETHODCALLTYPE md_rdr_syncread(void *s, LONGLONG pos, LONG len, BYTE *buf)
+{
+    static const BYTE wav44[44] = {
+        'R','I','F','F', 36,0,0,0, 'W','A','V','E',
+        'f','m','t',' ', 16,0,0,0, 1,0, 1,0, 0x44,0xAC,0,0, 0x88,0x58,1,0, 2,0, 16,0,
+        'd','a','t','a', 0,0,0,0
+    };
+    (void)s;
+    if (pos != 0 || len < 44 || !buf) return E_FAIL;
+    memcpy(buf, wav44, 44);
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE md_pin_qi(void *s, const GUID *iid, void **out)
+{
+    MockWrap *w = (MockWrap *)s;
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (IsEqualGUID(iid, &IID_IAsyncReader_) && w->target) {
+        *out = w->target;
+        VT(w->target, 1, FnAddRef)(w->target);
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+static HRESULT STDMETHODCALLTYPE md_pin_conn_to(void *s, void **p) { (void)s; if (p) *p = NULL; return (HRESULT)0x80040209u /* VFW_E_NOT_CONNECTED */; }
+static HRESULT STDMETHODCALLTYPE md_pin_enum_mt(void *s, void **out) { (void)s; if (out) *out = NULL; return E_FAIL; }
+static HRESULT STDMETHODCALLTYPE md_ep_next(void *s, ULONG n, void **pins, ULONG *got)
+{
+    MockWrap *w = (MockWrap *)s;
+    if (got) *got = 0;
+    if (n == 0 || w->emitted || !w->target) return S_FALSE;
+    w->emitted = 1;
+    pins[0] = w->target;
+    VT(w->target, 1, FnAddRef)(w->target);
+    if (got) *got = 1;
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE md_flt_qi(void *s, const GUID *iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualGUID(iid, &IID_IUnknown_) || IsEqualGUID(iid, &IID_IBaseFilter_)) {
+        *out = s; mwrap_addref(s); return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static HRESULT STDMETHODCALLTYPE md_flt_ok0(void *s) { (void)s; return S_OK; }
+static HRESULT STDMETHODCALLTYPE md_flt_ok1(void *s, void *a) { (void)s; (void)a; return S_OK; }
+static HRESULT STDMETHODCALLTYPE md_flt_ok2(void *s, void *a, const WCHAR *b) { (void)s; (void)a; (void)b; return S_OK; }
+static HRESULT STDMETHODCALLTYPE md_flt_enumpins(void *s, void **out)
+{
+    MockWrap *w = (MockWrap *)s;
+    MockWrap *ep = (MockWrap *)w->target;
+    ep->emitted = 0;
+    *out = ep;
+    mwrap_addref(ep);
+    return S_OK;
+}
+
+static void test_review_fix1_mediadet_asyncreader(void)
+{
+    void *det = NULL;
+    if (CoCreateInstance(&CLSID_MediaDet_, NULL, CLSCTX_INPROC_SERVER, &IID_IMediaDet_, &det) != S_OK || !det) {
+        CHECK(0, "CoCreateInstance(MediaDet) failed");
+        return;
+    }
+    typedef HRESULT (STDMETHODCALLTYPE *FnPutFilter)(void *, void *);
+    typedef HRESULT (STDMETHODCALLTYPE *FnGetStreams)(void *, LONG *);
+
+    /* 1a: sparse IAsyncReader with slots {0,1,2,8,10} valid and slot 7 (SyncRead) = NULL */
+    void *rdr_null7_vt[11]; memset(rdr_null7_vt, 0, sizeof(rdr_null7_vt));
+    rdr_null7_vt[0] = (void *)mwrap_qi_none; rdr_null7_vt[1] = (void *)mwrap_addref; rdr_null7_vt[2] = (void *)mwrap_release;
+    rdr_null7_vt[8] = (void *)md_rdr_len; rdr_null7_vt[10] = (void *)fake_method;
+    MockWrap rdr_null7 = { rdr_null7_vt, 1, NULL, 0 };
+
+    /* 1b: sparse IAsyncReader with slots {0,1,2,7,8} valid and slot 10 (EndFlush) = NULL */
+    void *rdr_ok_vt[11]; memset(rdr_ok_vt, 0, sizeof(rdr_ok_vt));
+    rdr_ok_vt[0] = (void *)mwrap_qi_none; rdr_ok_vt[1] = (void *)mwrap_addref; rdr_ok_vt[2] = (void *)mwrap_release;
+    rdr_ok_vt[7] = (void *)md_rdr_syncread; rdr_ok_vt[8] = (void *)md_rdr_len;
+    MockWrap rdr_ok = { rdr_ok_vt, 1, NULL, 0 };
+
+    void *pin_vt[13]; memset(pin_vt, 0, sizeof(pin_vt));
+    pin_vt[0] = (void *)md_pin_qi; pin_vt[1] = (void *)mwrap_addref; pin_vt[2] = (void *)mwrap_release;
+    pin_vt[6] = (void *)md_pin_conn_to; pin_vt[9] = (void *)fake_pin_qdir; pin_vt[12] = (void *)md_pin_enum_mt;
+    MockWrap pin = { pin_vt, 1, &rdr_null7, 0 };
+
+    void *ep_vt[4]; memset(ep_vt, 0, sizeof(ep_vt));
+    ep_vt[0] = (void *)mwrap_qi_none; ep_vt[1] = (void *)mwrap_addref; ep_vt[2] = (void *)mwrap_release;
+    ep_vt[3] = (void *)md_ep_next;
+    MockWrap ep = { ep_vt, 1, &pin, 0 };
+
+    void *flt_vt[14]; memset(flt_vt, 0, sizeof(flt_vt));
+    flt_vt[0] = (void *)md_flt_qi; flt_vt[1] = (void *)mwrap_addref; flt_vt[2] = (void *)mwrap_release;
+    flt_vt[4] = (void *)md_flt_ok0; flt_vt[8] = (void *)md_flt_ok1;
+    flt_vt[10] = (void *)md_flt_enumpins; flt_vt[13] = (void *)md_flt_ok2;
+    MockWrap flt = { flt_vt, 1, &ep, 0 };
+
+    LONG n = -1;
+    CHECK(VT(det, 4, FnPutFilter)(det, &flt) == S_OK, "MediaDet put_Filter null slot 7");
+    CHECK(VT(det, 5, FnGetStreams)(det, &n) == S_OK && n == 0, "MediaDet null slot 7 rejected cleanly (n=%ld)", n);
+
+    pin.target = &rdr_ok;
+    n = -1;
+    CHECK(VT(det, 4, FnPutFilter)(det, &flt) == S_OK, "MediaDet put_Filter sparse {7,8}");
+    CHECK(VT(det, 5, FnGetStreams)(det, &n) == S_OK && n == 1, "MediaDet sparse {7,8} parsed WAV (n=%ld)", n);
+    rel(det);
+}
+
+/* Fix 2: CLSID_Colour GenericFilter::receive rejects sparse IMediaSample missing slot 13 */
+static void test_review_fix2_colour_sparse_sample(void)
+{
+    void *clr = NULL;
+    if (CoCreateInstance(&CLSID_Colour_, NULL, CLSCTX_INPROC_SERVER, &IID_IBaseFilter_, &clr) != S_OK || !clr) {
+        CHECK(0, "CoCreateInstance(CLSID_Colour) failed");
+        return;
+    }
+    typedef HRESULT (STDMETHODCALLTYPE *FnFindPin)(void *, const WCHAR *, void **);
+    typedef HRESULT (STDMETHODCALLTYPE *FnRecvConn)(void *, void *, const void *);
+    typedef HRESULT (STDMETHODCALLTYPE *FnConnect)(void *, void *, const void *);
+    typedef HRESULT (STDMETHODCALLTYPE *FnPause)(void *);
+    typedef HRESULT (STDMETHODCALLTYPE *FnStop)(void *);
+    typedef HRESULT (STDMETHODCALLTYPE *FnDisconn)(void *);
+    typedef HRESULT (STDMETHODCALLTYPE *FnReceive)(void *, void *);
+
+    void *in_pin = NULL, *out_pin = NULL;
+    VT(clr, 11, FnFindPin)(clr, L"In", &in_pin);
+    VT(clr, 11, FnFindPin)(clr, L"Out", &out_pin);
+    CHECK(in_pin && out_pin, "Colour FindPin failed");
+    if (in_pin && out_pin) {
+        struct {
+            LONG rcSrc[4]; LONG rcDst[4]; DWORD dwBitRate; DWORD dwBitErrorRate; LONGLONG avgTime;
+            BITMAPINFOHEADER bih;
+        } vih;
+        memset(&vih, 0, sizeof(vih));
+        vih.bih.biSize = sizeof(BITMAPINFOHEADER);
+        vih.bih.biWidth = 4; vih.bih.biHeight = 4; vih.bih.biPlanes = 1; vih.bih.biBitCount = 32;
+        vih.bih.biSizeImage = 64;
+        struct { GUID major, sub; BOOL fixed, comp; ULONG sz; GUID fmt; void *unk; ULONG cb; void *pb; } mt;
+        memset(&mt, 0, sizeof(mt));
+        mt.major = MFMediaType_Video_; mt.sub = MEDIASUBTYPE_RGB32_;
+        mt.fixed = TRUE; mt.sz = 64; mt.fmt = FORMAT_VideoInfo_; mt.cb = sizeof(vih); mt.pb = &vih;
+
+        GuardedIface gup;
+        init_guarded(&gup, 14, -1);
+        gup.obj.vtbl[9] = (void *)fake_pin_qdir;
+
+        void *clr2 = NULL, *in2 = NULL;
+        CoCreateInstance(&CLSID_Colour_, NULL, CLSCTX_INPROC_SERVER, &IID_IBaseFilter_, &clr2);
+        if (clr2) VT(clr2, 11, FnFindPin)(clr2, L"In", &in2);
+
+        void *mip = NULL;
+        VT(in_pin, 0, FnQI)(in_pin, &IID_IMemInputPin_, &mip);
+        if (mip && in2 &&
+            VT(in_pin, 4, FnRecvConn)(in_pin, &gup.obj, &mt) == S_OK &&
+            VT(out_pin, 3, FnConnect)(out_pin, in2, &mt) == S_OK) {
+            VT(clr, 5, FnPause)(clr);
+            /* Sparse IMediaSample: slots {0,1,2,3,11} valid, slot 13 (GetMediaType) = NULL */
+            void *samp_vt[18]; memset(samp_vt, 0, sizeof(samp_vt));
+            samp_vt[0] = (void *)mwrap_qi_none; samp_vt[1] = (void *)mwrap_addref; samp_vt[2] = (void *)mwrap_release;
+            samp_vt[3] = (void *)fake_method; samp_vt[11] = (void *)fake_method;
+            MockWrap bad_samp = { samp_vt, 1, NULL, 0 };
+            CHECK(VT(mip, 6, FnReceive)(mip, &bad_samp) == E_POINTER, "Colour::Receive sparse IMediaSample null slot 13");
+            VT(clr, 4, FnStop)(clr);
+            VT(out_pin, 5, FnDisconn)(out_pin);
+            VT(in2, 5, FnDisconn)(in2);
+            VT(in_pin, 5, FnDisconn)(in_pin);
+        } else {
+            CHECK(0, "Colour connect setup failed");
+        }
+        rel(mip); rel(in2); rel(clr2);
+        free_guarded(&gup);
+    }
+    rel(in_pin); rel(out_pin); rel(clr);
+}
+
+/* Fix 3: CaptureGraphBuilder2::FindPin bad IPin + WMP sparse site interfaces */
+static HRESULT STDMETHODCALLTYPE wmp_site_qi(void *s, const GUID *iid, void **out)
+{
+    MockWrap *w = (MockWrap *)s;
+    if (!out) return E_POINTER;
+    if (IsEqualGUID(iid, &IID_IUnknown_) || IsEqualGUID(iid, &IID_IOleClientSite_) ||
+        IsEqualGUID(iid, &IID_IOleInPlaceSite_) || IsEqualGUID(iid, &IID_IDispatch_)) {
+        *out = w->target;
+        VT(w->target, 1, FnAddRef)(w->target);
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static void test_review_fix3_cgb_and_wmp(void)
+{
+    /* 3a: CaptureGraphBuilder2::FindPin when EnumPins yields IPin with NULL slot 9 (QueryDirection) */
+    void *cgb = NULL;
+    if (CoCreateInstance(&CLSID_CaptureGraphBuilder2_, NULL, CLSCTX_INPROC_SERVER, &IID_ICaptureGraphBuilder2_, &cgb) == S_OK && cgb) {
+        void *bad_pin_vt[10]; memset(bad_pin_vt, 0, sizeof(bad_pin_vt));
+        bad_pin_vt[0] = (void *)mwrap_qi_none; bad_pin_vt[1] = (void *)mwrap_addref; bad_pin_vt[2] = (void *)mwrap_release;
+        MockWrap bad_pin = { bad_pin_vt, 1, NULL, 0 };
+
+        void *ep_vt[4]; memset(ep_vt, 0, sizeof(ep_vt));
+        ep_vt[0] = (void *)mwrap_qi_none; ep_vt[1] = (void *)mwrap_addref; ep_vt[2] = (void *)mwrap_release;
+        ep_vt[3] = (void *)md_ep_next;
+        MockWrap ep = { ep_vt, 1, &bad_pin, 0 };
+
+        void *flt_vt[11]; memset(flt_vt, 0, sizeof(flt_vt));
+        flt_vt[0] = (void *)md_flt_qi; flt_vt[1] = (void *)mwrap_addref; flt_vt[2] = (void *)mwrap_release;
+        flt_vt[10] = (void *)md_flt_enumpins;
+        MockWrap flt = { flt_vt, 1, &ep, 0 };
+
+        typedef HRESULT (STDMETHODCALLTYPE *FnCgbFindPin)(void *, void *, DWORD, const GUID *, const GUID *, BOOL, int, void **);
+        void *found = NULL;
+        CHECK(VT(cgb, 11, FnCgbFindPin)(cgb, &flt, 1, NULL, NULL, TRUE, 0, &found) == E_FAIL && !found,
+              "CaptureGraphBuilder2::FindPin null slot 9 IPin");
+        rel(cgb);
+    }
+
+    /* 3b: WMP SetClientSite / InitNew / DoVerb(SHOW) / Close with sparse site (slots 3..18 NULL) */
+    void *wmp = NULL;
+    if (CoCreateInstance(&CLSID_WindowsMediaPlayer_, NULL, CLSCTX_INPROC_SERVER, &IID_IOleObject_, &wmp) == S_OK && wmp) {
+        void *sparse_vt[19]; memset(sparse_vt, 0, sizeof(sparse_vt));
+        sparse_vt[0] = (void *)mwrap_qi_none; sparse_vt[1] = (void *)mwrap_addref; sparse_vt[2] = (void *)mwrap_release;
+        MockWrap sparse_obj = { sparse_vt, 1, NULL, 0 };
+
+        void *site_vt[3];
+        site_vt[0] = (void *)wmp_site_qi; site_vt[1] = (void *)mwrap_addref; site_vt[2] = (void *)mwrap_release;
+        MockWrap site = { site_vt, 1, &sparse_obj, 0 };
+
+        typedef HRESULT (STDMETHODCALLTYPE *FnSetSite)(void *, void *);
+        typedef HRESULT (STDMETHODCALLTYPE *FnClose)(void *, DWORD);
+        typedef HRESULT (STDMETHODCALLTYPE *FnDoVerb)(void *, LONG, void *, void *, LONG, HWND, const void *);
+        typedef HRESULT (STDMETHODCALLTYPE *FnInitNew)(void *);
+
+        CHECK(VT(wmp, 3, FnSetSite)(wmp, &site) == S_OK, "WMP SetClientSite sparse site");
+        void *psi = NULL;
+        if (VT(wmp, 0, FnQI)(wmp, &IID_IPersistStreamInit_, &psi) == S_OK && psi) {
+            CHECK(VT(psi, 8, FnInitNew)(psi) == S_OK, "WMP InitNew sparse site");
+            rel(psi);
+        }
+        RECT rc = { 0, 0, 64, 64 };
+        CHECK(VT(wmp, 11, FnDoVerb)(wmp, -1 /* OLEIVERB_SHOW */, NULL, &site, 0, NULL, &rc) == S_OK,
+              "WMP DoVerb(SHOW) sparse site");
+        CHECK(VT(wmp, 6, FnClose)(wmp, 0) == S_OK, "WMP Close sparse site");
+        CHECK(VT(wmp, 3, FnSetSite)(wmp, NULL) == S_OK, "WMP SetClientSite(NULL)");
+        rel(wmp);
+    }
+}
+
+/* Fix 4: TopoLoader::Load bad IMFStreamDescriptor + VideoSampleAllocator ComBox notify */
+static HRESULT STDMETHODCALLTYPE mf_pd_qi(void *s, const GUID *iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualGUID(iid, &IID_IUnknown_) || IsEqualGUID(iid, &IID_IMFPresDesc_)) { *out = s; mwrap_addref(s); return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static HRESULT STDMETHODCALLTYPE mf_sd_qi(void *s, const GUID *iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualGUID(iid, &IID_IUnknown_) || IsEqualGUID(iid, &IID_IMFStreamDesc_)) { *out = s; mwrap_addref(s); return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+
+static void test_review_fix4_mf_combox_and_topoloader(HMODULE hmf, HMODULE hmfp)
+{
+    typedef HRESULT (WINAPI *FnCreateTopo)(void **);
+    typedef HRESULT (WINAPI *FnCreateNode)(DWORD, void **);
+    typedef HRESULT (WINAPI *FnCreateLoader)(void **);
+    typedef HRESULT (WINAPI *FnCreateAllocEx)(const GUID *, void **);
+    FnCreateTopo fn_topo = (FnCreateTopo)GetProcAddress(hmf, "MFCreateTopology");
+    FnCreateNode fn_node = (FnCreateNode)GetProcAddress(hmf, "MFCreateTopologyNode");
+    FnCreateLoader fn_loader = (FnCreateLoader)GetProcAddress(hmf, "MFCreateTopoLoader");
+    FnCreateAllocEx fn_alloc = (FnCreateAllocEx)GetProcAddress(hmfp, "MFCreateVideoSampleAllocatorEx");
+
+    if (fn_topo && fn_node && fn_loader) {
+        void *topo = NULL, *node = NULL, *loader = NULL;
+        fn_topo(&topo);
+        fn_node(1 /* MF_TOPOLOGY_SOURCESTREAM_NODE */, &node);
+        fn_loader(&loader);
+        if (topo && node && loader) {
+            void *pd_vt[3]; pd_vt[0] = (void *)mf_pd_qi; pd_vt[1] = (void *)mwrap_addref; pd_vt[2] = (void *)mwrap_release;
+            MockWrap mock_pd = { pd_vt, 1, NULL, 0 };
+            /* Sparse IMFStreamDescriptor with NULL slot 34 (GetMediaTypeHandler) */
+            void *sd_vt[35]; memset(sd_vt, 0, sizeof(sd_vt));
+            sd_vt[0] = (void *)mf_sd_qi; sd_vt[1] = (void *)mwrap_addref; sd_vt[2] = (void *)mwrap_release;
+            MockWrap mock_sd = { sd_vt, 1, NULL, 0 };
+
+            typedef HRESULT (STDMETHODCALLTYPE *FnSetUnk)(void *, const GUID *, void *);
+            typedef HRESULT (STDMETHODCALLTYPE *FnAddNode)(void *, void *);
+            typedef HRESULT (STDMETHODCALLTYPE *FnLoad)(void *, void *, void **, void *);
+            VT(node, 27, FnSetUnk)(node, &MF_TOPONODE_PD_, &mock_pd);
+            VT(node, 27, FnSetUnk)(node, &MF_TOPONODE_SD_, &mock_sd);
+            VT(topo, 34, FnAddNode)(topo, node);
+            void *out_topo = NULL;
+            HRESULT hr = VT(loader, 3, FnLoad)(loader, topo, &out_topo, NULL);
+            CHECK(hr == (HRESULT)0xC00D36B4u /* MF_E_INVALIDMEDIATYPE */ && !out_topo,
+                  "TopoLoader::Load null slot 34 SD -> 0x%08lx", (unsigned long)hr);
+        }
+        rel(loader); rel(node); rel(topo);
+    }
+
+    if (fn_alloc) {
+        void *alloc = NULL;
+        if (fn_alloc(&IID_IMFVideoSampleAllocEx_, &alloc) == S_OK && alloc) {
+            void *cb = NULL;
+            if (VT(alloc, 0, FnQI)(alloc, &IID_IMFVideoSampleAllocCb_, &cb) == S_OK && cb) {
+                GuardedIface g4;
+                init_guarded(&g4, 4, -1);
+                typedef HRESULT (STDMETHODCALLTYPE *FnSetCb)(void *, void *);
+                typedef HRESULT (STDMETHODCALLTYPE *FnUninit)(void *);
+                CHECK(VT(cb, 3, FnSetCb)(cb, &g4.obj) == S_OK, "VideoSampleAllocator::SetCallback ComBox");
+                CHECK(VT(alloc, 4, FnUninit)(alloc) == S_OK, "VideoSampleAllocator::UninitializeSampleAllocator ComBox");
+                CHECK(VT(cb, 3, FnSetCb)(cb, NULL) == S_OK, "VideoSampleAllocator::SetCallback(NULL)");
+                free_guarded(&g4);
+                rel(cb);
+            }
+            rel(alloc);
+        }
+    }
+}
+
 int main(void)
 {
     g_noaccess = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
@@ -731,6 +1078,10 @@ int main(void)
     test_oleaut32_ext(holeaut);
     test_dshow_classes();
     test_mf_ext(hmfp, hmf);
+    test_review_fix1_mediadet_asyncreader();
+    test_review_fix2_colour_sparse_sample();
+    test_review_fix3_cgb_and_wmp();
+    test_review_fix4_mf_combox_and_topoloader(hmf, hmfp);
 
     if (fn_shut) fn_shut();
     CoUninitialize();
