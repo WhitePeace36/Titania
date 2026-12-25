@@ -93,11 +93,81 @@ static HRESULT WINAPI mefe_clone(IEnumFORMATETC *s, IEnumFORMATETC **out) { (voi
 static IEnumFORMATETCVtbl g_mefe_vtbl = { mefe_qi, mefe_addref, mefe_release, mefe_next, mefe_skip, mefe_reset, mefe_clone };
 
 typedef struct {
+    void **vtbl;
+    LONG refs;
+    DWORD throw_copyto;
+} MockStg;
+static HRESULT WINAPI mstg_qi(MockStg *s, REFIID i, void **o) { (void)s; (void)i; *o = NULL; return E_NOINTERFACE; }
+static ULONG WINAPI mstg_ar(MockStg *s) { return (ULONG)InterlockedIncrement(&s->refs); }
+static ULONG WINAPI mstg_rl(MockStg *s) { return (ULONG)InterlockedDecrement(&s->refs); }
+static HRESULT WINAPI mstg_stub(void) { return E_NOTIMPL; }
+static HRESULT WINAPI mstg_copyto(MockStg *s, DWORD a, const IID *b, void *c, void *d)
+{
+    (void)a; (void)b; (void)c; (void)d;
+    if (s->throw_copyto) RaiseException(s->throw_copyto, 0, 0, NULL);
+    return S_OK;
+}
+
+typedef struct {
+    IUnknown iface;
+    LONG refs;
+    HGLOBAL h_to_free;
+} MockUnkRel;
+static HRESULT WINAPI murel_qi(IUnknown *s, REFIID i, void **o) { (void)s; (void)i; *o = NULL; return E_NOINTERFACE; }
+static ULONG WINAPI murel_ar(IUnknown *s) { return (ULONG)InterlockedIncrement(&((MockUnkRel *)s)->refs); }
+static ULONG WINAPI murel_rl(IUnknown *s)
+{
+    MockUnkRel *m = (MockUnkRel *)s;
+    LONG r = InterlockedDecrement(&m->refs);
+    if (r == 0 && m->h_to_free) { GlobalFree(m->h_to_free); m->h_to_free = NULL; }
+    return (ULONG)r;
+}
+static IUnknownVtbl g_murel_vtbl = { murel_qi, murel_ar, murel_rl };
+
+typedef struct {
+    IStream iface;
+    LONG refs;
+    DWORD throw_write;
+} MockThrowStream;
+static HRESULT WINAPI mts_qi(IStream *s, REFIID i, void **o) { (void)s; (void)i; *o = NULL; return E_NOINTERFACE; }
+static ULONG WINAPI mts_ar(IStream *s) { return (ULONG)InterlockedIncrement(&((MockThrowStream *)s)->refs); }
+static ULONG WINAPI mts_rl(IStream *s) { return (ULONG)InterlockedDecrement(&((MockThrowStream *)s)->refs); }
+static HRESULT WINAPI mts_read(IStream *s, void *p, ULONG n, ULONG *r) { (void)s; (void)p; (void)n; if (r) *r = 0; return E_NOTIMPL; }
+static HRESULT WINAPI mts_write(IStream *s, const void *p, ULONG n, ULONG *w)
+{
+    MockThrowStream *m = (MockThrowStream *)s;
+    (void)p; (void)n; (void)w;
+    if (m->throw_write) RaiseException(m->throw_write, 0, 0, NULL);
+    return S_OK;
+}
+static HRESULT WINAPI mts_seek(IStream *s, LARGE_INTEGER a, DWORD b, ULARGE_INTEGER *c) { (void)s; (void)a; (void)b; (void)c; return E_NOTIMPL; }
+static HRESULT WINAPI mts_setsize(IStream *s, ULARGE_INTEGER a) { (void)s; (void)a; return E_NOTIMPL; }
+static HRESULT WINAPI mts_copyto(IStream *s, IStream *a, ULARGE_INTEGER b, ULARGE_INTEGER *c, ULARGE_INTEGER *d) { (void)s; (void)a; (void)b; (void)c; (void)d; return E_NOTIMPL; }
+static HRESULT WINAPI mts_commit(IStream *s, DWORD a) { (void)s; (void)a; return E_NOTIMPL; }
+static HRESULT WINAPI mts_revert(IStream *s) { (void)s; return E_NOTIMPL; }
+static HRESULT WINAPI mts_lock(IStream *s, ULARGE_INTEGER a, ULARGE_INTEGER b, DWORD c) { (void)s; (void)a; (void)b; (void)c; return E_NOTIMPL; }
+static HRESULT WINAPI mts_unlock(IStream *s, ULARGE_INTEGER a, ULARGE_INTEGER b, DWORD c) { (void)s; (void)a; (void)b; (void)c; return E_NOTIMPL; }
+static HRESULT WINAPI mts_stat(IStream *s, STATSTG *a, DWORD b) { (void)s; (void)a; (void)b; return E_NOTIMPL; }
+static HRESULT WINAPI mts_clone(IStream *s, IStream **a) { (void)s; (void)a; return E_NOTIMPL; }
+static IStreamVtbl g_mts_vtbl = {
+    mts_qi, mts_ar, mts_rl, mts_read, mts_write, mts_seek, mts_setsize,
+    mts_copyto, mts_commit, mts_revert, mts_lock, mts_unlock, mts_stat, mts_clone
+};
+
+static LRESULT CALLBACK render_throw_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_RENDERFORMAT) RaiseException(0xE1200005u, 0, 0, NULL);
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+typedef struct {
     IDataObject iface;
     LONG refs;
     int throw_on_enum;
     DWORD throw_on_getdata_code;
     MockEnumFE *en;
+    MockStg *ret_stg;
+    MockUnkRel *ret_hglob_rel;
 } MockDataObj;
 
 static HRESULT WINAPI mdo_qi(IDataObject *s, REFIID iid, void **out)
@@ -115,8 +185,26 @@ static ULONG WINAPI mdo_release(IDataObject *s) { return (ULONG)InterlockedDecre
 static HRESULT WINAPI mdo_getdata(IDataObject *s, FORMATETC *f, STGMEDIUM *m)
 {
     MockDataObj *d = (MockDataObj *)s;
-    (void)f; (void)m;
     if (d->throw_on_getdata_code) RaiseException(d->throw_on_getdata_code, 0, 0, NULL);
+    if (d->ret_stg && (f->tymed & TYMED_ISTORAGE)) {
+        InterlockedIncrement(&d->ret_stg->refs);
+        m->tymed = TYMED_ISTORAGE;
+        m->pstg = (IStorage *)d->ret_stg;
+        m->pUnkForRelease = NULL;
+        return S_OK;
+    }
+    if (d->ret_hglob_rel && (f->tymed & TYMED_HGLOBAL)) {
+        HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, 16);
+        if (!hg) return E_OUTOFMEMORY;
+        void *p = GlobalLock(hg);
+        if (p) { memcpy(p, "H12T1_STREAM_OK", 16); GlobalUnlock(hg); }
+        d->ret_hglob_rel->h_to_free = hg;
+        InterlockedIncrement(&d->ret_hglob_rel->refs);
+        m->tymed = TYMED_HGLOBAL;
+        m->hGlobal = hg;
+        m->pUnkForRelease = &d->ret_hglob_rel->iface;
+        return S_OK;
+    }
     return DV_E_FORMATETC;
 }
 static HRESULT WINAPI mdo_getdatahere(IDataObject *s, FORMATETC *f, STGMEDIUM *m) { (void)s; (void)f; (void)m; return E_NOTIMPL; }
@@ -148,7 +236,7 @@ static void test_h12t1_oleclip(void)
     /* 1a: corrupt guest IDataObject vtable -> clean error, no crash, clipboard not locked */
     IDataObjectVtbl bad_vtbl = g_mdo_vtbl;
     bad_vtbl.EnumFormatEtc = NULL;
-    MockDataObj bad_do = { { &bad_vtbl }, 1, 0, 0, NULL };
+    MockDataObj bad_do = { { &bad_vtbl }, 1, 0, 0, NULL, NULL, NULL };
     HRESULT hr = OleSetClipboard(&bad_do.iface);
     CHECK(FAILED(hr), "H12T-1a: corrupt IDataObject NULL EnumFormatEtc should fail, got 0x%08lx", (unsigned long)hr);
 
@@ -157,7 +245,7 @@ static void test_h12t1_oleclip(void)
     CHECK(FAILED(hr), "H12T-1a: unmapped vtable IDataObject should fail, got 0x%08lx", (unsigned long)hr);
 
     /* 1b: SEH unwind from data->EnumFormatEtc -> CloseClipboard must have run */
-    MockDataObj do_enum_throw = { { &g_mdo_vtbl }, 1, 1, 0, NULL };
+    MockDataObj do_enum_throw = { { &g_mdo_vtbl }, 1, 1, 0, NULL, NULL, NULL };
     g_seh_caught = 0;
     g_seh_tid = GetCurrentThreadId();
     g_seh_code = 0xE1200001u;
@@ -173,7 +261,7 @@ static void test_h12t1_oleclip(void)
 
     /* 1c: SEH unwind from e->Next -> CloseClipboard AND e->Release must have run */
     MockEnumFE en_throw = { { &g_mefe_vtbl }, 0, 1, 0, CF_UNICODETEXT };
-    MockDataObj do_next_throw = { { &g_mdo_vtbl }, 1, 0, 0, &en_throw };
+    MockDataObj do_next_throw = { { &g_mdo_vtbl }, 1, 0, 0, &en_throw, NULL, NULL };
     g_seh_caught = 0;
     g_seh_tid = GetCurrentThreadId();
     g_seh_code = 0xE1200002u;
@@ -189,7 +277,7 @@ static void test_h12t1_oleclip(void)
 
     /* 1d: ClipData::GetData SEH unwind -> ClipRef must unpin ClipBox so data_obj is released */
     MockEnumFE en_ok = { { &g_mefe_vtbl }, 0, 0, 0, CF_UNICODETEXT };
-    MockDataObj do_gd_throw = { { &g_mdo_vtbl }, 0, 0, 0xE1200003u, &en_ok };
+    MockDataObj do_gd_throw = { { &g_mdo_vtbl }, 0, 0, 0xE1200003u, &en_ok, NULL, NULL };
     hr = OleSetClipboard(&do_gd_throw.iface);
     CHECK(hr == S_OK && do_gd_throw.refs == 1, "H12T-1d: OleSetClipboard hr=0x%08lx refs=%ld", (unsigned long)hr, (long)do_gd_throw.refs);
     IDataObject *clip_do = NULL;
@@ -212,7 +300,7 @@ static void test_h12t1_oleclip(void)
     CHECK(do_gd_throw.refs == 0, "H12T-1d: ClipRef leaked ClipBox/IDataObject on GetData SEH unwind (refs=%ld)", (long)do_gd_throw.refs);
 
     /* 1e: OleFlushClipboard SEH unwind -> CloseClipboard AND ClipRef unpin must run */
-    MockDataObj do_flush_throw = { { &g_mdo_vtbl }, 0, 0, 0xE1200004u, &en_ok };
+    MockDataObj do_flush_throw = { { &g_mdo_vtbl }, 0, 0, 0xE1200004u, &en_ok, NULL, NULL };
     hr = OleSetClipboard(&do_flush_throw.iface);
     CHECK(hr == S_OK && do_flush_throw.refs == 1, "H12T-1e: OleSetClipboard hr=0x%08lx", (unsigned long)hr);
     g_seh_caught = 0;
@@ -228,6 +316,104 @@ static void test_h12t1_oleclip(void)
     if (open_w) CloseClipboard();
     CHECK(OleSetClipboard(NULL) == S_OK, "H12T-1e: OleSetClipboard(NULL)");
     CHECK(do_flush_throw.refs == 0, "H12T-1e: ClipBox leaked after OleFlushClipboard SEH unwind (refs=%ld)", (long)do_flush_throw.refs);
+
+    /* 1f (Review #2): ClipData::GetData WM_RENDERFORMAT SEH unwind -> CloseClipboard must run */
+    {
+        WNDCLASSW wc;
+        memset(&wc, 0, sizeof(wc));
+        wc.lpfnWndProc = render_throw_wndproc;
+        wc.hInstance = GetModuleHandleW(NULL);
+        wc.lpszClassName = L"H12T1RenderThrowCls";
+        RegisterClassW(&wc);
+        HWND rw = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, wc.hInstance, NULL);
+        CHECK(rw != NULL, "H12T-1f: CreateWindowExW");
+        if (rw) {
+            CHECK(OpenClipboard(rw) && EmptyClipboard(), "H12T-1f: Open/EmptyClipboard");
+            SetClipboardData(CF_UNICODETEXT, NULL);
+            CHECK(CloseClipboard(), "H12T-1f: CloseClipboard");
+            IDataObject *cdo = NULL;
+            CHECK(OleGetClipboard(&cdo) == S_OK && cdo != NULL, "H12T-1f: OleGetClipboard");
+            if (cdo) {
+                FORMATETC fe = { CF_UNICODETEXT, NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+                STGMEDIUM med = { 0 };
+                g_seh_caught = 0;
+                g_seh_tid = GetCurrentThreadId();
+                g_seh_code = 0xE1200005u;
+                if (setjmp(g_seh_jmp) == 0) {
+                    IDataObject_GetData(cdo, &fe, &med);
+                }
+                g_seh_code = 0;
+                CHECK(g_seh_caught == 1, "H12T-1f: expected SEH unwind from WM_RENDERFORMAT");
+                open_w = GetOpenClipboardWindow();
+                CHECK(open_w == NULL, "H12T-1f: clipboard stayed open after WM_RENDERFORMAT unwind (owner=%p)", (void *)open_w);
+                if (open_w) CloseClipboard();
+                IDataObject_Release(cdo);
+            }
+            if (OpenClipboard(NULL)) { EmptyClipboard(); CloseClipboard(); }
+            DestroyWindow(rw);
+        }
+    }
+
+    /* 1g (Review #3): ClipData::GetDataHere TYMED_ISTORAGE corrupt m->h & CopyTo SEH unwind + TYMED_ISTREAM Write unwind */
+    {
+        void *stg_vtbl[10];
+        for (int i = 0; i < 10; i++) stg_vtbl[i] = (void *)mstg_stub;
+        stg_vtbl[0] = (void *)mstg_qi;
+        stg_vtbl[1] = (void *)mstg_ar;
+        stg_vtbl[2] = (void *)mstg_rl;
+        stg_vtbl[7] = (void *)mstg_copyto;
+        MockStg src_stg = { stg_vtbl, 0, 0xE1200006u };
+        MockStg dst_stg = { stg_vtbl, 1, 0 };
+        MockUnkRel hrel = { { &g_murel_vtbl }, 0, NULL };
+        MockDataObj do_gdh = { { &g_mdo_vtbl }, 0, 0, 0, &en_ok, &src_stg, &hrel };
+        CHECK(OleSetClipboard(&do_gdh.iface) == S_OK, "H12T-1g: OleSetClipboard");
+        IDataObject *cdo = NULL;
+        CHECK(OleGetClipboard(&cdo) == S_OK && cdo != NULL, "H12T-1g: OleGetClipboard");
+        if (cdo) {
+            FORMATETC fe_stg = { CF_UNICODETEXT, NULL, DVASPECT_CONTENT, -1, TYMED_ISTORAGE };
+            struct { void *vtbl; } bad_stg = { g_noaccess_page };
+            STGMEDIUM m_bad = { 0 };
+            m_bad.tymed = TYMED_ISTORAGE;
+            m_bad.pstg = (IStorage *)&bad_stg;
+            hr = IDataObject_GetDataHere(cdo, &fe_stg, &m_bad);
+            CHECK(hr == E_INVALIDARG && src_stg.refs == 0,
+                  "H12T-1g: GetDataHere(ISTORAGE corrupt dst) expected E_INVALIDARG refs=0, got 0x%08lx refs=%ld",
+                  (unsigned long)hr, (long)src_stg.refs);
+
+            STGMEDIUM m_good = { 0 };
+            m_good.tymed = TYMED_ISTORAGE;
+            m_good.pstg = (IStorage *)&dst_stg;
+            g_seh_caught = 0;
+            g_seh_tid = GetCurrentThreadId();
+            g_seh_code = 0xE1200006u;
+            if (setjmp(g_seh_jmp) == 0) {
+                IDataObject_GetDataHere(cdo, &fe_stg, &m_good);
+            }
+            g_seh_code = 0;
+            CHECK(g_seh_caught == 1 && src_stg.refs == 0,
+                  "H12T-1g: GetDataHere(ISTORAGE CopyTo unwind) caught=%ld src_stg.refs=%ld",
+                  (long)g_seh_caught, (long)src_stg.refs);
+
+            FORMATETC fe_stm = { CF_UNICODETEXT, NULL, DVASPECT_CONTENT, -1, TYMED_ISTREAM };
+            MockThrowStream tstm = { { &g_mts_vtbl }, 1, 0xE1200007u };
+            STGMEDIUM m_stm = { 0 };
+            m_stm.tymed = TYMED_ISTREAM;
+            m_stm.pstm = &tstm.iface;
+            g_seh_caught = 0;
+            g_seh_tid = GetCurrentThreadId();
+            g_seh_code = 0xE1200007u;
+            if (setjmp(g_seh_jmp) == 0) {
+                IDataObject_GetDataHere(cdo, &fe_stm, &m_stm);
+            }
+            g_seh_code = 0;
+            CHECK(g_seh_caught == 1 && hrel.refs == 0 && hrel.h_to_free == NULL,
+                  "H12T-1g: GetDataHere(ISTREAM Write unwind) caught=%ld hrel.refs=%ld",
+                  (long)g_seh_caught, (long)hrel.refs);
+
+            IDataObject_Release(cdo);
+        }
+        CHECK(OleSetClipboard(NULL) == S_OK && do_gdh.refs == 0, "H12T-1g: cleanup refs=%ld", (long)do_gdh.refs);
+    }
 
     OleUninitialize();
 }
@@ -510,24 +696,52 @@ static void test_h12t2_qedit(void)
     CHECK(hr == S_OK && sz == 16 && memcmp(out_buf, payload, 16) == 0,
           "H12T-2d: GetCurrentBuffer(valid) hr=0x%08lx sz=%ld", (unsigned long)hr, (long)sz);
 
-    /* 2e: GetConnectedMediaType with PAGE_NOACCESS mt -> clean E_POINTER off-lock */
+    /* 2e: GetConnectedMediaType with PAGE_NOACCESS mt & pUnk ordering/unwind (Review #4) */
     MockOutPin out_pin = { { &g_mop_vtbl }, 1 };
+    MockGrabCB mt_unk = { { &g_mgcb_vtbl }, 1, 0, 0 };
+    BYTE fmt_bytes[16] = "H12T2_FMT_BYTES";
     AM_MEDIA_TYPE_t conn_mt;
     memset(&conn_mt, 0, sizeof(conn_mt));
     conn_mt.majortype = MEDIATYPE_Video_t;
     conn_mt.subtype = MEDIASUBTYPE_RGB24_t;
     conn_mt.bFixedSizeSamples = TRUE;
     conn_mt.lSampleSize = 16;
+    conn_mt.pUnk = (IUnknown *)&mt_unk.iface;
+    conn_mt.cbFormat = sizeof(fmt_bytes);
+    conn_mt.pbFormat = fmt_bytes;
     if (in_pin) {
         hr = in_pin->lpVtbl->ReceiveConnection(in_pin, &out_pin.iface, &conn_mt);
         CHECK(hr == S_OK, "H12T-2e: ReceiveConnection hr=0x%08lx", (unsigned long)hr);
+        LONG refs_before = mt_unk.refs;
         hr = sg->lpVtbl->GetConnectedMediaType(sg, (AM_MEDIA_TYPE_t *)g_noaccess_page);
-        CHECK(hr == E_POINTER, "H12T-2e: GetConnectedMediaType(PAGE_NOACCESS) expected E_POINTER, got 0x%08lx", (unsigned long)hr);
+        CHECK(hr == E_POINTER && mt_unk.refs == refs_before,
+              "H12T-2e: GetConnectedMediaType(PAGE_NOACCESS) expected E_POINTER refs=%ld, got 0x%08lx refs=%ld",
+              (long)refs_before, (unsigned long)hr, (long)mt_unk.refs);
+
+        /* Review #4: pUnk->AddRef() SEH unwind must happen BEFORE writing *mt and must not leak pbFormat */
         AM_MEDIA_TYPE_t got_mt;
         memset(&got_mt, 0, sizeof(got_mt));
+        mt_unk.throw_addref = 0xE1200015u;
+        g_seh_caught = 0;
+        g_seh_tid = GetCurrentThreadId();
+        g_seh_code = 0xE1200015u;
+        if (setjmp(g_seh_jmp) == 0) {
+            sg->lpVtbl->GetConnectedMediaType(sg, &got_mt);
+        }
+        g_seh_code = 0;
+        mt_unk.throw_addref = 0;
+        CHECK(g_seh_caught == 1 && got_mt.pUnk == NULL && got_mt.pbFormat == NULL && mt_unk.refs == refs_before,
+              "H12T-2e: GetConnectedMediaType pUnk unwind caught=%ld pUnk=%p pbFormat=%p refs=%ld/%ld",
+              (long)g_seh_caught, (void *)got_mt.pUnk, (void *)got_mt.pbFormat, (long)mt_unk.refs, (long)refs_before);
+
+        memset(&got_mt, 0, sizeof(got_mt));
         hr = sg->lpVtbl->GetConnectedMediaType(sg, &got_mt);
-        CHECK(hr == S_OK && IsEqualGUID(&got_mt.majortype, &MEDIATYPE_Video_t) && IsEqualGUID(&got_mt.subtype, &MEDIASUBTYPE_RGB24_t),
+        CHECK(hr == S_OK && IsEqualGUID(&got_mt.majortype, &MEDIATYPE_Video_t) &&
+              IsEqualGUID(&got_mt.subtype, &MEDIASUBTYPE_RGB24_t) &&
+              got_mt.pUnk == (IUnknown *)&mt_unk.iface && got_mt.pbFormat != NULL &&
+              got_mt.cbFormat == sizeof(fmt_bytes) && memcmp(got_mt.pbFormat, fmt_bytes, sizeof(fmt_bytes)) == 0,
               "H12T-2e: GetConnectedMediaType(valid) hr=0x%08lx", (unsigned long)hr);
+        if (got_mt.pUnk) IUnknown_Release(got_mt.pUnk);
         if (got_mt.pbFormat) CoTaskMemFree(got_mt.pbFormat);
         in_pin->lpVtbl->Disconnect(in_pin);
     }
@@ -588,11 +802,18 @@ static void test_h12t6_ktm(void)
           "H12T-6: KTM handle creation");
 
     if (hEn != INVALID_HANDLE_VALUE) {
-        /* 3a: valid round-trip */
+        /* 3a: valid round-trip + size query without copy + PAGE_NOACCESS output */
         const char rec[] = "H12T6_REC_INFO";
         CHECK(pSetEnRec(hEn, sizeof(rec), (void *)rec), "H12T-6a: SetEnlistmentRecoveryInformation(valid)");
-        char out[32] = { 0 };
         ULONG used = 0;
+        SetLastError(0);
+        CHECK(!pGetEnRec(hEn, 0, NULL, &used) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && used == sizeof(rec),
+              "H12T-6a: size-only query used=%lu err=%lu", (unsigned long)used, (unsigned long)GetLastError());
+        SetLastError(0);
+        CHECK(!pGetEnRec(hEn, 32, g_noaccess_page, &used) && GetLastError() == ERROR_NOACCESS,
+              "H12T-6a: PAGE_NOACCESS out buf err=%lu", (unsigned long)GetLastError());
+        char out[32] = { 0 };
+        used = 0;
         CHECK(pGetEnRec(hEn, sizeof(out), out, &used) && used == sizeof(rec) && memcmp(out, rec, sizeof(rec)) == 0,
               "H12T-6a: GetEnlistmentRecoveryInformation round-trip (used=%lu)", (unsigned long)used);
 

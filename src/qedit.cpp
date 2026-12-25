@@ -12,7 +12,6 @@
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
-#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <new>
 #include <stdlib.h>
@@ -448,11 +447,14 @@ HRESULT GrabberImpl::GetConnectedMediaType(AM_MEDIA_TYPE *mt)
 {
     AM_MEDIA_TYPE tmp = {};
     BYTE *raw_fmt = nullptr;
+    tt::IUnknown *unk = nullptr;
     {
         tt::ScopedLock l(g->lock_);
         if (!g->in_->connected()) return VFW_E_NOT_CONNECTED;   /* before the pointer (Win11 26100) */
         if (!mt) return E_POINTER;
         tmp = g->in_->mt_;
+        unk = tmp.pUnk;
+        tmp.pUnk = nullptr;
         if (tmp.cbFormat && tmp.pbFormat) {
             raw_fmt = (BYTE *)malloc(tmp.cbFormat);
             if (!raw_fmt) return E_OUTOFMEMORY;
@@ -471,11 +473,16 @@ HRESULT GrabberImpl::GetConnectedMediaType(AM_MEDIA_TYPE *mt)
         free(raw_fmt);
         tmp.pbFormat = fmt;
     }
+    if (unk) {
+        tt::UnwindUndo fmt_undo(tmp.pbFormat, [](void *p) { tt_CoTaskMemFree(p); }, false);
+        if (tt::com_addref_safe(unk)) tmp.pUnk = unk;
+        fmt_undo.end();
+    }
     if (!tt_poke_copy(mt, &tmp, sizeof tmp)) {
         if (tmp.pbFormat) tt_CoTaskMemFree(tmp.pbFormat);
+        if (tmp.pUnk) tt::com_release_safe(tmp.pUnk);
         return E_POINTER;
     }
-    if (tmp.pUnk) tt::com_addref_safe(tmp.pUnk);
     return S_OK;
 }
 HRESULT GrabberImpl::SetBufferSamples(BOOL buffer) { tt::ScopedLock l(g->lock_); g->buffer_ = buffer != 0; return S_OK; }

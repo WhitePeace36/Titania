@@ -13280,6 +13280,8 @@ tests/test_opus_p4_unify_1440.c      ^test_opus_p4_unify_1440\b
 src/oleclip.cpp                      ^test_h12_w5b_tail_p1_1440\b
 src/qedit.cpp                        ^test_h12_w5b_tail_p1_1440\b
 src/ktm.cpp                          ^test_h12_w5b_tail_p1_1440\b
+src/ktm_internal.h                   ^test_h12_w5b_tail_p1_1440\b
+src/ntdll_ktm_syscalls.cpp           ^test_h12_w5b_tail_p1_1440\b
 src/netprofm.cpp                     ^test_h12_w5b_tail_p1_1440\b
 src/shelllink.cpp                    ^test_h12_w5b_tail_p1_1440\b
 tests/test_h12_w5b_tail_p1_1440.c    ^test_h12_w5b_tail_p1_1440\b

@@ -2404,16 +2404,27 @@ static WINAPI NTSTATUS tt_NtQueryInformationEnlistment(HANDLE en_handle, ULONG i
         return ST_OK;
     }
     case 1: { /* EnlistmentRecoveryInformation */
-        std::vector<BYTE> copy;
+        BYTE *copy = nullptr;
+        ULONG need = 0;
+        bool oom = false;
         {
             auto &reg = tt_ktm::ktm_reg();
             tt::ScopedLock lk(reg.mu);
-            copy = e->recovery_info;
+            need = (ULONG)e->recovery_size;
+            if (need > 0 && info_len >= need) {
+                copy = (BYTE *)malloc(need);
+                if (!copy) oom = true;
+                else memcpy(copy, e->recovery_data, need);
+            }
         }
-        ULONG need = (ULONG)copy.size();
+        if (oom) return ST_NO_MEMORY;
         write_opt_retlen(ret_len, need);
-        if (info_len < need) return ST_BUFFER_TOO_SMALL;
-        if (need > 0) memcpy(info, copy.data(), need);
+        if (info_len < need) { free(copy); return ST_BUFFER_TOO_SMALL; }
+        if (need > 0) {
+            bool ok = tt_poke_copy(info, copy, need);
+            free(copy);
+            if (!ok) return ST_ACCESS_VIOLATION;
+        }
         return ST_OK;
     }
     case 2: { /* EnlistmentCrmInformation */
@@ -2449,14 +2460,21 @@ static WINAPI NTSTATUS tt_NtSetInformationEnlistment(HANDLE en_handle, ULONG inf
     if (info_class != 1u /* EnlistmentRecoveryInformation */)
         return ST_INVALID_INFO_CLASS;
 
-    std::vector<BYTE> blob;
+    BYTE *staged = nullptr;
     if (info_len > 0) {
-        blob.resize(info_len);
-        memcpy(blob.data(), info, info_len);
+        staged = (BYTE *)malloc(info_len);
+        if (!staged) return ST_NO_MEMORY;
+        if (!tt_peek_copy(staged, info, info_len)) { free(staged); return ST_ACCESS_VIOLATION; }
     }
-    auto &reg = tt_ktm::ktm_reg();
-    tt::ScopedLock lk(reg.mu);
-    e->recovery_info = std::move(blob);
+    BYTE *old = nullptr;
+    {
+        auto &reg = tt_ktm::ktm_reg();
+        tt::ScopedLock lk(reg.mu);
+        old = e->recovery_data;
+        e->recovery_data = staged;
+        e->recovery_size = info_len;
+    }
+    free(old);
     return ST_OK;
 }
 

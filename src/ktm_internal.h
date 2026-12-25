@@ -12,6 +12,7 @@
 #include "titania.h"
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -258,7 +259,12 @@ struct enlist_state {
     void *key = nullptr;
     DWORD phase = 0; /* 0 active, 1 preprepared, 2 prepared, 3 committed, 4 rolledback, 5 readonly */
     bool recovered = false;
-    std::vector<BYTE> recovery_info;
+    BYTE *recovery_data = nullptr;
+    size_t recovery_size = 0;
+    enlist_state() = default;
+    ~enlist_state() { free(recovery_data); }
+    enlist_state(const enlist_state &) = delete;
+    enlist_state &operator=(const enlist_state &) = delete;
 };
 
 struct regtx_state {

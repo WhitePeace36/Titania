@@ -979,26 +979,28 @@ static WINAPI BOOL tt_SetEnlistmentRecoveryInformation(HANDLE h, ULONG buf_size,
         tt_set_last_error(KTM_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    std::vector<BYTE> staged;
+    BYTE *staged = nullptr;
     if (buf_size) {
-        BYTE *raw = (BYTE *)malloc(buf_size);
-        if (!raw) {
+        staged = (BYTE *)malloc(buf_size);
+        if (!staged) {
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return FALSE;
         }
-        if (!tt_peek_copy(raw, buf, buf_size)) {
-            free(raw);
+        if (!tt_peek_copy(staged, buf, buf_size)) {
+            free(staged);
             tt_set_last_error(KTM_ERR_INVALID_PARAMETER);
             return FALSE;
         }
-        staged.assign(raw, raw + buf_size);
-        free(raw);
     }
+    BYTE *old = nullptr;
     {
         auto &reg = ktm_reg();
         tt::ScopedLock lk(reg.mu);
-        e->recovery_info.swap(staged);
+        old = e->recovery_data;
+        e->recovery_data = staged;
+        e->recovery_size = buf_size;
     }
+    free(old);
     return TRUE;
 }
 
@@ -1006,24 +1008,40 @@ static WINAPI BOOL tt_GetEnlistmentRecoveryInformation(HANDLE h, ULONG buf_size,
 {
     auto e = enlist_get(h);
     if (!e) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    std::vector<BYTE> copy;
+    BYTE *copy = nullptr;
+    ULONG need = 0;
+    bool oom = false;
     {
         auto &reg = ktm_reg();
         tt::ScopedLock lk(reg.mu);
-        copy = e->recovery_info;
+        need = (ULONG)e->recovery_size;
+        if (need > 0 && buf && buf_size >= need) {
+            copy = (BYTE *)malloc(need);
+            if (!copy) oom = true;
+            else memcpy(copy, e->recovery_data, need);
+        }
     }
-    ULONG need = (ULONG)copy.size();
+    if (oom) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     if (buf_used && !tt_poke_copy(buf_used, &need, sizeof need)) {
+        free(copy);
         tt_set_last_error(KTM_ERR_NOACCESS);
         return FALSE;
     }
     if (buf_size < need) {
+        free(copy);
         tt_set_last_error(KTM_ERR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
-    if (need > 0 && (!buf || !tt_poke_copy(buf, copy.data(), need))) {
-        tt_set_last_error(KTM_ERR_NOACCESS);
-        return FALSE;
+    if (need > 0) {
+        bool ok = buf && tt_poke_copy(buf, copy, need);
+        free(copy);
+        if (!ok) {
+            tt_set_last_error(KTM_ERR_NOACCESS);
+            return FALSE;
+        }
     }
     return TRUE;
 }

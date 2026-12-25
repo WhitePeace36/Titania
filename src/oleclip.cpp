@@ -537,6 +537,7 @@ public:
         DWORD ty; HRESULT hr = check(f, &ty);
         if (hr < 0) return hr == DV_E_CLIPFORMAT ? DV_E_FORMATETC : hr;
         if (!open_clipboard()) return CLIPBRD_E_CANT_OPEN;
+        tt::UnwindUndo close_undo(nullptr, clip_undo_close, false);
         U32(GetClipboardData, HANDLE (WINAPI *)(UINT));
         U32(CloseClipboard, BOOL (WINAPI *)(void));
         HANDLE h = GetClipboardData_(f->cfFormat), r = nullptr;
@@ -546,6 +547,7 @@ public:
             else if (ty == TYMED_MFPICT_) r = copy_mfpict(h);
             else r = copy_global(h);
         }
+        close_undo.end();
         CloseClipboard_();
         if (!r) return DV_E_FORMATETC;
         m->pUnkForRelease = nullptr;
@@ -597,7 +599,11 @@ public:
                 api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&tmp);
                 return E_FAIL;
             }
-            hr = ((IStorage_ *)tmp.h)->CopyTo(0, nullptr, nullptr, (IStorage_ *)m->h);
+            tt::IUnknown *rel = tmp.pUnkForRelease ? tmp.pUnkForRelease : (tt::IUnknown *)tmp.h;
+            tt::UnwindUndo tmp_undo(rel, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }, false);
+            if (!tt_probe_com_slots(tmp.h, { 7 }) || !tt_probe_com_slots(m->h, {})) hr = E_INVALIDARG;
+            else { tt::AppCall app; hr = ((IStorage_ *)tmp.h)->CopyTo(0, nullptr, nullptr, (IStorage_ *)m->h); }
+            tmp_undo.end();
             api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&tmp);
             return hr < 0 ? hr : S_OK;
         }
@@ -625,7 +631,18 @@ public:
         } else {
             ULONG w = 0;
             if (!tt_probe_com_slots(m->h, { 4 })) hr = E_INVALIDARG;
-            else { tt::AppCall app; hr = ((IStream_ *)m->h)->Write(s, (ULONG)n, &w); }
+            else {
+                tt::UnwindUndo med_undo(
+                    tmp.pUnkForRelease ? (void *)tmp.pUnkForRelease : (void *)tmp.h,
+                    tmp.pUnkForRelease
+                        ? [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
+                        : [](void *p) { tt_GlobalFree((HANDLE)p); },
+                    false);
+                tt::UnwindUndo lock_undo((void *)tmp.h, [](void *p) { tt_GlobalUnlock((HANDLE)p); }, false);
+                { tt::AppCall app; hr = ((IStream_ *)m->h)->Write(s, (ULONG)n, &w); }
+                lock_undo.end();
+                med_undo.end();
+            }
         }
         tt_GlobalUnlock(tmp.h);
         api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&tmp);
