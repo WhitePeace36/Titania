@@ -6325,6 +6325,49 @@ run "test_h8_w4a_scm_rights_1440 snd_rest_cmsg (H8U-9: titania --send-rest handl
 run "test_h9_w1b_x3d_xmm_vk_1440 (H9A-11, H9A-12, H9A-5, H9P-8: X3DAudioCalculate/XAPO without process_vm syscalls + bad pointers, CS debug info, SwitchToFiber xmm6-15, keyed events, Rtl KUSER/TEB, i386 timed waits, DComposition statistics)" "TEST_H9_W1B_X3D_XMM_VK_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania test_h9_w1b_x3d_xmm_vk_1440.exe
 run "test_h9_w3d_crypt_msi_1440 (H9H-7/9/10/11/12/16: crypt_chain/cryptnet locked HTTP, isolated legacy PFX, setupapi/crypt32 FIFO & 64MiB cap, MsiGetFileHashW read error, DPAPI/MSI EINTR)" "TEST_H9_W3D_CRYPT_MSI_1440 OK" sh -c 'D=$(mktemp -d) || exit 1; trap "chmod 600 \"\$D/noaccess.bin\" 2>/dev/null || true; command rm -rf \"\$D\"" EXIT; mkfifo "$D/inf.fifo" "$D/cab.fifo" "$D/ssl.fifo" && : >"$D/noaccess.bin" && chmod 000 "$D/noaccess.bin" && env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 SSL_CERT_FILE="$D/ssl.fifo" ../titania test_h9_w3d_crypt_msi_1440.exe "Z:$D"'
 run "test_h9_w1c_startup_loader_1440 (H9P-1/2/6/7/9, H9H-2: O(1) builtin export index parity, non-KnownDLL search, i386 vm_away gated futex, modlist_synchronize backoff, RCU unix env unset)" "TEST_H9_W1C_STARTUP_LOADER_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_h9_w1c_startup_loader_1440.exe
+run "test_h9_w1c_startup_loader_1440 stamp (H9P-1: warm start skips StageLock flock(LOCK_EX) via stamps; empty-dir population, symlink repoint, and i386 ddraw.dll invalidate stamps)" "TEST_H9_W1C_STARTUP_LOADER_1440 STAMP OK" sh -c '
+set -e
+T=$(mktemp -d) || exit 1
+trap "../titania --kill-prefix \"\$T/p\" >/dev/null 2>&1 || :; command rm -rf \"\$T\" || :" EXIT
+case $(../titania --version) in *i386*) ARCH=i386-windows; SYS=SysWOW64; ST=.titania-stage-stamp-32; MN=.titania-proton-dlls-32; IS32=1 ;; *) ARCH=x86_64-windows; SYS=system32; ST=.titania-stage-stamp-64; MN=.titania-proton-dlls-64; IS32=0 ;; esac
+P=$T/p; PR=$T/proton; DX=$PR/files/lib/wine/dxvk/$ARCH
+mkdir -p "$P/drive_c/windows/$SYS" "$P/drive_c/windows/system32" "$DX" "$T/nv1" "$T/nv2"
+command cp -f fakedll.dll "$DX/d3d11.dll"; printf "H9P1_V1" >>"$DX/d3d11.dll"
+ln -s "$T/nv1" "$T/nvlink"
+run_p() { env -u TITANIA_DLL_PATH WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_NO_AUTOSTART_SERVICES=1 TITANIA_BUNDLED=0 TITANIA_VCREDIST=0 TITANIA_PROTON="$PR" TITANIA_PREFIX="$P" "$@"; }
+# 1. Warm up prefix twice (run 1 installs builtin images, run 2 writes steady-state stamps)
+run_p TITANIA_NVNGX_DIR="$T/nvlink" ../titania test_h9_w1c_startup_loader_1440.exe --noop >/dev/null
+run_p TITANIA_NVNGX_DIR="$T/nvlink" ../titania test_h9_w1c_startup_loader_1440.exe --noop >/dev/null
+[ -f "$P/$ST" ] && [ -f "$P/.titania-nvngx-stamp" ] || { echo "FAIL stamps missing"; exit 1; }
+# 2. Warm start MUST succeed without blocking while .titania-stage.lock is held LOCK_EX (fails on golden)
+python3 -I -c "import fcntl,os,sys,time; fd=os.open(sys.argv[1],os.O_RDWR|os.O_CREAT,0o644); fcntl.flock(fd,fcntl.LOCK_EX); open(sys.argv[2],\"w\").close(); time.sleep(6)" "$P/.titania-stage.lock" "$T/.lk" &
+LP=$!; i=0; while [ ! -f "$T/.lk" ] && [ $i -lt 100 ]; do sleep 0.02; i=$((i+1)); done
+rc=0; run_p TITANIA_NVNGX_DIR="$T/nvlink" timeout -k 1 2 ../titania test_h9_w1c_startup_loader_1440.exe --noop >/dev/null 2>&1 || rc=$?
+kill $LP 2>/dev/null || :; wait $LP 2>/dev/null || :
+[ "$rc" = 0 ] || { echo "FAIL warm start blocked on StageLock (rc=$rc)"; exit 1; }
+# 3. Finding #2: empty TITANIA_NVNGX_DIR populated -> stamp invalidated & nvngx.dll staged
+printf "NV_ONE" >"$T/nv1/nvngx.dll"
+run_p TITANIA_NVNGX_DIR="$T/nvlink" ../titania test_h9_w1c_startup_loader_1440.exe --noop >/dev/null
+[ "$(cat "$P/drive_c/windows/system32/nvngx.dll" 2>/dev/null)" = "NV_ONE" ] || { echo "FAIL empty-dir population missed"; exit 1; }
+# 4. Finding #2: symlink repointed to nv2 -> stamp invalidated & nvngx.dll updated
+printf "NV_TWO" >"$T/nv2/nvngx.dll"
+ln -sfn "$T/nv2" "$T/nvlink"
+run_p TITANIA_NVNGX_DIR="$T/nvlink" ../titania test_h9_w1c_startup_loader_1440.exe --noop >/dev/null
+[ "$(cat "$P/drive_c/windows/system32/nvngx.dll" 2>/dev/null)" = "NV_TWO" ] || { echo "FAIL symlink repoint missed"; exit 1; }
+# 5. Finding #3: i386 staged ddraw.dll must NOT write .titania-stage-stamp-32 so VK_ICD_FILENAMES=/nonexistent removes it
+if [ "$IS32" = 1 ]; then
+    mkdir -p "$PR/files/lib/wine/d7vk/$ARCH"
+    command cp -f fakedll.dll "$PR/files/lib/wine/d7vk/$ARCH/ddraw.dll"
+    printf "ddraw.dll\t/nonexistent/ddraw.dll\t1\t1\t0:1:1:0\t1\t1\t0\t1\n" >>"$P/$MN"
+    run_p TITANIA_NVNGX_DIR=0 ../titania test_h9_w1c_startup_loader_1440.exe --noop >/dev/null
+    if [ -f "$P/drive_c/windows/$SYS/ddraw.dll" ]; then
+        [ ! -e "$P/$ST" ] || { echo "FAIL i386 ddraw stamp written"; exit 1; }
+        run_p VK_ICD_FILENAMES=/nonexistent TITANIA_NVNGX_DIR=0 ../titania test_h9_w1c_startup_loader_1440.exe --noop >/dev/null
+        [ ! -e "$P/drive_c/windows/$SYS/ddraw.dll" ] || { echo "FAIL i386 ddraw not removed without Vulkan"; exit 1; }
+    fi
+fi
+echo "TEST_H9_W1C_STARTUP_LOADER_1440 STAMP OK"
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

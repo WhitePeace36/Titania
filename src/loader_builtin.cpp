@@ -879,10 +879,10 @@ static pthread_mutex_t g_exp_idx_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static inline uint32_t exp_hash_str(const char *s)
 {
-    uint32_t h = 2166136261u;
+    uint32_t h = TT_FNV1A_32_OFFSET;
     for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
         h ^= *p;
-        h *= 16777619u;
+        h *= TT_FNV1A_32_PRIME;
     }
     return h ? h : 1u;
 }
@@ -915,15 +915,15 @@ static BuiltinExportIdx *exp_idx_get(void)
     for (tt_export_table *t = head; t; t = t->next) ntabs++;
     if (!ntabs) return nullptr;
 
-    /* Index only the ~1,097 table headers by DLL (~285 unique DLLs, zero builtin_group() scans). */
-    uint32_t cap = 1024u;
+    /* Index only the ~1,097 table headers by DLL (zero builtin_group() scans; cap >= ntabs keeps load < 50%). */
+    uint32_t cap = exp_next_pow2(ntabs);
     uint32_t mask = cap - 1u;
     ExpDllBucket *dlls = (ExpDllBucket *)calloc(cap, sizeof *dlls);
     tt_export_table **dll_tabs = (tt_export_table **)malloc(ntabs * sizeof *dll_tabs);
     BuiltinExportIdx *ni = (BuiltinExportIdx *)calloc(1, sizeof *ni);
     if (!dlls || !dll_tabs || !ni) {
         free(dlls); free(dll_tabs); free(ni);
-        return cur;
+        return nullptr;   /* never return stale cur on OOM; callers fall back to linear scan */
     }
     auto find_or_add_dll = [&](const char *d) -> ExpDllBucket * {
         uint32_t h = exp_hash_str(d);
@@ -970,7 +970,7 @@ static BuiltinGrpIdx *exp_grp_idx_get(BuiltinExportIdx *idx)
     tt::ScopedLock l(g_exp_idx_lock);
     gi = __atomic_load_n(&idx->grp_idx, __ATOMIC_RELAXED);
     if (gi) return gi;
-    uint32_t cap = 1024u, mask = cap - 1u;
+    uint32_t cap = exp_next_pow2(idx->ntabs), mask = cap - 1u;
     ExpGrpBucket *grps = (ExpGrpBucket *)calloc(cap, sizeof *grps);
     tt_export_table **grp_tabs = (tt_export_table **)malloc(idx->ntabs * sizeof *grp_tabs);
     gi = (BuiltinGrpIdx *)calloc(1, sizeof *gi);
@@ -1123,18 +1123,8 @@ static void *exp_dll_lookup(const char *dll, const char *func, bool *found_out)
     ExpDllBucket *b = exp_find_dll(idx, dll);
     if (!b || !b->total_exports) return NULL;
     ExpDllHash *dh = __atomic_load_n(&b->sym_hash, __ATOMIC_ACQUIRE);
-    if (!dh && (b->total_exports <= 8u || __atomic_add_fetch(&b->lookups, 1u, __ATOMIC_RELAXED) < 4u)) {
-        for (uint32_t ti = 0; ti < b->tab_cnt; ti++) {
-            tt_export_table *t = idx->dll_tabs[b->tab_off + ti];
-            for (size_t i = 0; i < t->count; i++)
-                if (tt_str_is(t->exports[i].name, func)) {
-                    if (found_out) *found_out = true;
-                    return t->exports[i].fn;
-                }
-        }
-        return NULL;
-    }
-    if (!dh) dh = exp_dll_hash_get(idx, b);
+    if (!dh && b->total_exports > 8u && __atomic_add_fetch(&b->lookups, 1u, __ATOMIC_RELAXED) >= 4u)
+        dh = exp_dll_hash_get(idx, b);
     if (!dh) {
         for (uint32_t ti = 0; ti < b->tab_cnt; ti++) {
             tt_export_table *t = idx->dll_tabs[b->tab_off + ti];
@@ -1173,15 +1163,8 @@ static void *exp_grp_lookup(const char *group, const char *func)
     ExpGrpBucket *b = exp_find_grp(gi, group);
     if (!b || !b->total_exports) return NULL;
     ExpGrpHash *gh = __atomic_load_n(&b->sym_hash, __ATOMIC_ACQUIRE);
-    if (!gh && __atomic_add_fetch(&b->lookups, 1u, __ATOMIC_RELAXED) < 4u) {
-        for (uint32_t ti = 0; ti < b->tab_cnt; ti++) {
-            tt_export_table *t = gi->grp_tabs[b->tab_off + ti];
-            for (size_t i = 0; i < t->count; i++)
-                if (tt_str_is(t->exports[i].name, func)) return t->exports[i].fn;
-        }
-        return NULL;
-    }
-    if (!gh) gh = exp_grp_hash_get(gi, b);
+    if (!gh && __atomic_add_fetch(&b->lookups, 1u, __ATOMIC_RELAXED) >= 4u)
+        gh = exp_grp_hash_get(gi, b);
     if (!gh) {
         for (uint32_t ti = 0; ti < b->tab_cnt; ti++) {
             tt_export_table *t = gi->grp_tabs[b->tab_off + ti];
@@ -1238,22 +1221,8 @@ const char *tt_loader_find_export_owner(const char *group, const char *skip_dll,
     ExpGrpBucket *b = exp_find_grp(gi, group);
     if (!b || !b->total_exports) return nullptr;
     ExpGrpHash *gh = __atomic_load_n(&b->sym_hash, __ATOMIC_ACQUIRE);
-    if (!gh && __atomic_add_fetch(&b->lookups, 1u, __ATOMIC_RELAXED) < 4u) {
-        const char *fallback = nullptr;
-        for (uint32_t ti = 0; ti < b->tab_cnt; ti++) {
-            tt_export_table *t = gi->grp_tabs[b->tab_off + ti];
-            if (!strcmp(t->dll, "win32u") || (skip_dll && !strcmp(t->dll, skip_dll))) continue;
-            for (size_t i = 0; i < t->count; i++) {
-                if (strcmp(t->exports[i].name, sym)) continue;
-                if (!is_builtin_only_fn(t->dll)) break;
-                if (!t->exports[i].fn || !is_code_fn(t->exports[i].fn)) return nullptr;
-                if (!strcmp(t->dll, group)) return t->dll;
-                if (!fallback) fallback = t->dll;
-            }
-        }
-        return fallback;
-    }
-    if (!gh) gh = exp_grp_hash_get(gi, b);
+    if (!gh && __atomic_add_fetch(&b->lookups, 1u, __ATOMIC_RELAXED) >= 4u)
+        gh = exp_grp_hash_get(gi, b);
     if (!gh) {
         const char *fallback = nullptr;
         for (uint32_t ti = 0; ti < b->tab_cnt; ti++) {

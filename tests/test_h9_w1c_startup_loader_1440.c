@@ -360,8 +360,9 @@ static void test_h9h2_unix_env_unset(void)
           "H9H2_CANARY still present after unset");
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc > 1 && !strcmp(argv[1], "--noop")) return 0;
     test_h9p2_exports();
     test_h9p6_dll_search();
     test_h9p7_vm_away();
