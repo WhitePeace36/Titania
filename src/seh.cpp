@@ -2373,7 +2373,7 @@ static __attribute__((noinline)) seh_fiber_slot *fiber_swap_used(seh_fiber_slot 
         tt_undo_swap(s->undos);
     };
     if (slot) { swap(slot); slot->used = used; }
-    else { seh_fiber_slot lost = {}; swap(&lost); lost.dstack.drop_heap(); lost.undos.drop(); free(lost.guards.e); }   /* no memory (bug: they stayed, in the other fiber's list) */
+    else { seh_fiber_slot lost = {}; tt_nosuspend_enter(); swap(&lost); lost.veh_calls.drop_all(); tt_nosuspend_leave(); lost.dstack.drop_heap(); lost.undos.drop(); free(lost.guards.e); }   /* no memory (bug: they stayed, in the other fiber's list) */
     return slot;
 }
 /* to: what the fiber switched to left here, or NULL; returns the same for the one switched away from. Nearly always neither has anything
@@ -2386,7 +2386,7 @@ extern "C" void *tt_seh_fiber_swap(void *to)
     if (__builtin_expect(!tt_undos.e, 0)) tt_undo_ready();   /* calls in progress may have lost their entries: no memory */
     return slot;
 }
-extern "C" void tt_seh_fiber_free(void *raw) { ((seh_fiber_slot *)raw)->dstack.drop_heap(); ((seh_fiber_slot *)raw)->undos.drop(); free(((seh_fiber_slot *)raw)->guards.e); free(raw); }
+extern "C" void tt_seh_fiber_free(void *raw) { auto *s = (seh_fiber_slot *)raw; s->veh_calls.drop_all(); s->dstack.drop_heap(); s->undos.drop(); free(s->guards.e); free(raw); }
 /* TODO(153): rpcrt4's NDR server call path (wip/rpcndr, not on main yet) runs the server routine under this guard.
  * Rule (include/titania.h): no Titania lock or no-suspend region held between here and the program code; one held
  * makes the guard decline (logged), the exception is unhandled. */

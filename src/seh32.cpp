@@ -581,7 +581,7 @@ static __attribute__((noinline)) seh32_fiber_state *fiber_swap_used(seh32_fiber_
         tt_undo_swap(s->undos);
     };
     if (slot) { swap(slot); slot->used = used; }
-    else { seh32_fiber_state lost = {}; swap(&lost); lost.undos.drop(); }   /* no memory */
+    else { seh32_fiber_state lost = {}; tt_nosuspend_enter(); swap(&lost); lost.veh_calls.drop_all(); tt_nosuspend_leave(); lost.undos.drop(); }   /* no memory */
     return slot;
 }
 extern "C" void *tt_seh_fiber_swap(void *to)   /* seh.cpp has the same */
@@ -592,7 +592,7 @@ extern "C" void *tt_seh_fiber_swap(void *to)   /* seh.cpp has the same */
     if (__builtin_expect(!tt_undos.e, 0)) tt_undo_ready();
     return slot;
 }
-extern "C" void tt_seh_fiber_free(void *raw) { ((seh32_fiber_state *)raw)->undos.drop(); free(raw); }
+extern "C" void tt_seh_fiber_free(void *raw) { auto *s = (seh32_fiber_state *)raw; s->veh_calls.drop_all(); s->undos.drop(); free(raw); }
 
 /* SafeSEH validation (Win11 RtlIsValidHandler): for handlers inside a loaded native PE32 image,
  * reject IMAGE_DLLCHARACTERISTICS_NO_SEH (0x0400) and verify membership in SEHandlerTable when present.

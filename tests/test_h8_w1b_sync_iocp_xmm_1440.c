@@ -480,6 +480,23 @@ static LONG CALLBACK veh_ntcont(EXCEPTION_POINTERS *ep)
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+static void *g_main_fiber;
+static volatile LONG g_fiber_veh_hits;
+static LONG CALLBACK veh_fiber_switch(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode == 0xE0008B02u) {
+        InterlockedIncrement(&g_fiber_veh_hits);
+        SwitchToFiber(g_main_fiber);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+static VOID CALLBACK veh_fiber_entry(PVOID arg)
+{
+    (void)arg;
+    RaiseException(0xE0008B02u, 0, 0, NULL);
+    SwitchToFiber(g_main_fiber);
+}
+
 static void test_h8hp2_veh_rcu(void)
 {
     /* 3a. 4-thread storm with k=2 handlers + concurrent Add/Remove churn */
@@ -560,6 +577,32 @@ static void test_h8hp2_veh_rcu(void)
     CHECK(g_veh_hits == 1, "H8HP-2 >32 handlers hit=%ld", g_veh_hits);
     for (int i = 0; i < 37; i++) CHECK(RemoveVectoredExceptionHandler(many[i]) == 1, "H8HP-2 remove many[%d]", i);
     CHECK((peb_cpf() & CPF_USING_VEH) == 0, "H8HP-2 USING_VEH after >32");
+
+    /* 3g. SwitchToFiber + DeleteFiber while inside VEH: drops fiber's RCU reader stripe cleanly */
+    {
+        g_main_fiber = ConvertThreadToFiber(NULL);
+        CHECK(g_main_fiber != NULL, "H8HP-2 ConvertThreadToFiber");
+        if (g_main_fiber) {
+            g_fiber_veh_hits = 0;
+            PVOID hf = AddVectoredExceptionHandler(1, veh_fiber_switch);
+            PVOID fb = CreateFiber(0, veh_fiber_entry, NULL);
+            CHECK(hf != NULL && fb != NULL, "H8HP-2 fiber VEH setup");
+            if (fb) {
+                SwitchToFiber(fb);
+                DeleteFiber(fb);
+            }
+            CHECK(g_fiber_veh_hits == 1, "H8HP-2 fiber VEH hits=%ld", g_fiber_veh_hits);
+            CHECK(RemoveVectoredExceptionHandler(hf) == 1, "H8HP-2 remove fiber VEH");
+            /* Churn 4 add/remove rounds to advance epochs and verify clean reclamation */
+            for (int r = 0; r < 4; r++) {
+                PVOID tmp = AddVectoredExceptionHandler(1, veh_noop);
+                CHECK(tmp != NULL && RemoveVectoredExceptionHandler(tmp) == 1, "H8HP-2 post-fiber churn %d", r);
+            }
+            CHECK((peb_cpf() & CPF_USING_VEH) == 0, "H8HP-2 USING_VEH after DeleteFiber");
+            ConvertFiberToThread();
+            g_main_fiber = NULL;
+        }
+    }
 }
 
 /* ================================================================== 4. H8HP-4 & H8HP-5 APIs */
@@ -651,12 +694,12 @@ static void test_h8hp4_5_apis(void)
         SOCKET s2 = WSASocketA(AF_INET, SOCK_DGRAM, IPPROTO_UDP, NULL, 0, WSA_FLAG_OVERLAPPED);
         CHECK(s1 != INVALID_SOCKET && s2 != INVALID_SOCKET, "WSASocketA UDP");
 
-        /* Non-socket & unaligned bogus handle & raw DuplicateHandle -> WSAENOTSOCK */
+        /* Non-socket & bogus handle & raw DuplicateHandle -> WSAENOTSOCK */
         HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
         CHECK(!WSAGetOverlappedResult((SOCKET)ev, &ov, &bytes, FALSE, &flags) && WSAGetLastError() == WSAENOTSOCK,
               "WSAGetOverlappedResult event handle");
-        CHECK(!WSAGetOverlappedResult((SOCKET)5, &ov, &bytes, FALSE, &flags) && WSAGetLastError() == WSAENOTSOCK,
-              "WSAGetOverlappedResult unaligned handle 5");
+        CHECK(!WSAGetOverlappedResult((SOCKET)(uintptr_t)0xDEADBEF0u, &ov, &bytes, FALSE, &flags) && WSAGetLastError() == WSAENOTSOCK,
+              "WSAGetOverlappedResult bogus handle");
         HANDLE raw_dup = NULL;
         CHECK(DuplicateHandle(GetCurrentProcess(), (HANDLE)s1, GetCurrentProcess(), &raw_dup, 0, FALSE, DUPLICATE_SAME_ACCESS),
               "DuplicateHandle socket");
@@ -687,9 +730,12 @@ static void test_h8hp4_5_apis(void)
         ov.hEvent = ev;
         int rc = WSARecv(s1, &wb, 1, &rbytes, &rflags, &ov, NULL);
         CHECK(rc == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING, "WSARecv pending rc=%d gle=%d", rc, WSAGetLastError());
-        /* Non-blocking poll while pending */
+        /* Non-blocking poll while pending (including tagged handle s1 | 1 parity with main) */
         CHECK(!WSAGetOverlappedResult(s1, &ov, &bytes, FALSE, &flags) && WSAGetLastError() == WSA_IO_INCOMPLETE,
               "WSAGetOverlappedResult pending poll gle=%d", WSAGetLastError());
+        CHECK(!WSAGetOverlappedResult((SOCKET)((uintptr_t)s1 | 1u), &ov, &bytes, FALSE, &flags) &&
+              WSAGetLastError() == WSA_IO_INCOMPLETE,
+              "WSAGetOverlappedResult tagged pending poll gle=%d", WSAGetLastError());
         /* Send 7 bytes -> blocking wait completes, then already-completed fast-path poll succeeds */
         const char msg[7] = "H8W1B!!";
         CHECK(sendto(s2, msg, 7, 0, (struct sockaddr *)&sa, sizeof sa) == 7, "sendto");
@@ -699,6 +745,9 @@ static void test_h8hp4_5_apis(void)
         bytes = 0; flags = 0x1234;
         CHECK(WSAGetOverlappedResult(s1, &ov, &bytes, FALSE, &flags) && bytes == 7 && flags == 0,
               "WSAGetOverlappedResult fast-poll bytes=%lu flags=%lu", bytes, flags);
+        bytes = 0; flags = 0x1234;
+        CHECK(WSAGetOverlappedResult((SOCKET)((uintptr_t)s1 | 1u), &ov, &bytes, FALSE, &flags) && bytes == 7 && flags == 0,
+              "WSAGetOverlappedResult tagged fast-poll bytes=%lu flags=%lu", bytes, flags);
 
         CloseHandle(ev);
         closesocket(s1);

@@ -239,10 +239,23 @@ struct veh_call_stack {
     size_t n;
     void unwind(uintptr_t sp)
     {
+        if (__builtin_expect(!n || !frame_left(items[n - 1].sp, sp), 1)) return;
+        tt_nosuspend_enter();
         while (n && frame_left(items[n - 1].sp, sp)) {
             veh_call_frame vf = items[--n];
             __atomic_fetch_sub(&veh_reader_stripes[vf.stripe].n[vf.ep_bit], 1u, __ATOMIC_RELEASE);
         }
+        tt_nosuspend_leave();
+    }
+    void drop_all()
+    {
+        if (__builtin_expect(!n, 1)) return;
+        tt_nosuspend_enter();
+        while (n) {
+            veh_call_frame vf = items[--n];
+            __atomic_fetch_sub(&veh_reader_stripes[vf.stripe].n[vf.ep_bit], 1u, __ATOMIC_RELEASE);
+        }
+        tt_nosuspend_leave();
     }
     bool push(uintptr_t sp, veh *head, veh *v, uint64_t id, uintptr_t fault_addr, uint8_t stripe, uint8_t ep_bit)
     {

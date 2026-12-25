@@ -750,7 +750,7 @@ static WINAPI __attribute__((noinline, cold)) uint8_t handle_get_internal_flags_
 WINAPI __attribute__((no_stack_protector)) uint8_t tt_handle_get_internal_flags_ms(HANDLE h)
 {
     uintptr_t v = (uintptr_t)h;
-    if (__builtin_expect(v < 4 || (v & 3u), 0)) return 0;
+    if (__builtin_expect(v < 4, 0)) return 0;
     if (__builtin_expect(v / 4 >= MAX_HANDLES, 0)) return handle_get_internal_flags_ms_behind(h);
     return __atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE) ? (uint8_t)(__atomic_load_n(&handle_flags[v / 4], __ATOMIC_RELAXED) & ~3u) : 0;
 }
