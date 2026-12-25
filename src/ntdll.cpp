@@ -10272,25 +10272,24 @@ static WINAPI NTSTATUS_ tt_RtlQueryProcessDebugInformation(ULONG pid, ULONG mask
             ULONG size;
             USHORT refs;
             bool is_dll;
-            std::string path;
+            std::u16string win_path;
+            std::string name;
         };
         std::vector<mod_snap> mods;
         {
-            tt::ScopedLock l(tt_loader_lock);
-            for (tt_module *m = tt_modules; m; m = m->next) {
-                if (!m->base || (m->builtin && m->refcount <= 0)) continue;   /* (freed) */
+            tt::ModListRead rd;   /* striped read section: avoids exclusive tt_loader_lock / DllMain stalls */
+            TT_FOR_EACH_MODULE(m) {
+                int rc = __atomic_load_n(&m->refcount, __ATOMIC_ACQUIRE);
+                if (!m->base || (m->builtin && rc <= 0)) continue;   /* (freed) */
                 mod_snap s = {};
                 s.base = m->base;
                 s.size = (ULONG)m->size;
-                s.refs = m->refcount > 0 ? (USHORT)(m->refcount > 0xFFFF ? 0xFFFF : m->refcount) : 1;
+                s.refs = rc > 0 ? (USHORT)(rc > 0xFFFF ? 0xFFFF : rc) : 1;
                 s.is_dll = (m != tt_main_module);
-                if (m->win_path) {
-                    char *u = tt_w2u(m->win_path, -1);
-                    if (u) { s.path = u; free(u); }
-                }
-                if (s.path.empty()) {
-                    s.path = std::string("C:\\Windows\\System32\\") + m->name;
-                }
+                if (m->win_path && m->win_path[0])
+                    s.win_path.assign(reinterpret_cast<const char16_t *>(m->win_path));
+                else
+                    s.name = m->name;
                 mods.push_back(std::move(s));
             }
         }
@@ -10311,9 +10310,12 @@ static WINAPI NTSTATUS_ tt_RtlQueryProcessDebugInformation(ULONG pid, ULONG mask
             dst.LoadOrderIndex = (USHORT)i;
             dst.InitOrderIndex = (USHORT)i;
             dst.LoadCount = mods[i].refs;
-            size_t len = mods[i].path.size();
+            std::string path = mods[i].win_path.empty() ? std::string() : tt_u16_to_utf8(mods[i].win_path);
+            if (path.empty())
+                path = std::string("C:\\Windows\\System32\\") + mods[i].name;
+            size_t len = path.size();
             if (len >= sizeof(dst.FullPathName)) len = sizeof(dst.FullPathName) - 1;
-            memcpy(dst.FullPathName, mods[i].path.data(), len);
+            memcpy(dst.FullPathName, path.data(), len);
             dst.FullPathName[len] = '\0';
             USHORT off = 0;
             for (size_t k = 0; k < len; k++)

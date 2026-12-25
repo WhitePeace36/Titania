@@ -468,7 +468,7 @@ DWORD timeout_val_ms(int64_t v)
     if (!d) return 0;
     uint32_t rem;
     uint64_t ms = tt_div64_32(d + 9999, 10000u, &rem);   /* no libgcc division on i386 (H9A-5) */
-    return ms >= INFINITE ? INFINITE : (DWORD)ms;   /* more than 49 days: no timeout */
+    return ms >= INFINITE ? 0xFFFFFFFEu : (DWORD)ms;   /* cap finite >= 49.7d below INFINITE (matches tt_nt_timeout_val_ms) */
 }
 /* ... -> dual-anchored deadline (CLOCK_MONOTONIC + QPC/GetTickCount64) so negative-ppm TSC slew
  * cannot let NtWaitForKeyedEvent / NtWaitForAlertByThreadId time out while GetTickCount64() - t0 < ms. */

@@ -35,6 +35,7 @@ constexpr NTSTATUS ST_BUFFER_TOO_SMALL         = (NTSTATUS)0xC0000023;
 constexpr NTSTATUS ST_OBJECT_TYPE_MISMATCH     = (NTSTATUS)0xC0000024;
 constexpr NTSTATUS ST_PRIVILEGE_NOT_HELD       = (NTSTATUS)0xC0000061;
 constexpr NTSTATUS ST_INVALID_SID              = (NTSTATUS)0xC0000078;
+constexpr NTSTATUS ST_DISK_FULL                = (NTSTATUS)0xC000007F;
 constexpr NTSTATUS ST_PROFILING_NOT_STARTED    = (NTSTATUS)0xC00000B7;
 constexpr NTSTATUS ST_PROFILING_NOT_STOPPED    = (NTSTATUS)0xC00000B8;
 constexpr NTSTATUS ST_NOT_SUPPORTED            = (NTSTATUS)0xC00000BB;
@@ -376,9 +377,11 @@ static WINAPI NTSTATUS tt_NtCopyFileChunk(HANDLE src_h, HANDLE dst_h, HANDLE eve
                                 (off_t)(dst_off + total_copied + written));
                 } while (nw < 0 && errno == EINTR);
                 if (nw <= 0) {
-                    IOSB_ io = { { ST_IO_DEVICE_ERROR }, total_copied + written };
+                    NTSTATUS err = (nw < 0 && (errno == ENOSPC || errno == EDQUOT || errno == EFBIG))
+                                   ? ST_DISK_FULL : ST_IO_DEVICE_ERROR;
+                    IOSB_ io = { { err }, total_copied + written };
                     memcpy(iosb, &io, sizeof io);
-                    return ST_IO_DEVICE_ERROR;
+                    return err;
                 }
                 written += (size_t)nw;
             }

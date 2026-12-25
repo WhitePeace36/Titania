@@ -12964,3 +12964,9 @@ src/steam.cpp                        ^test_h10_w3a_sys_1440\b
 src/proton.cpp                       ^test_h10_w3a_sys_1440\b
 src/xusb.cpp                         ^test_h10_w3a_sys_1440\b
 tests/test_h10_w3a_sys_1440.c        ^test_h10_w3a_sys_1440\b
+# test_h10_w3c_core_p2_1440: Hunt-10 Wave 3C Core P2 (H10K-12, H10K-13, H10K-15, H10K-16)
+src/sync.cpp                         ^test_h10_w3c_core_p2_1440\b
+src/ntdll_obj.cpp                    ^test_h10_w3c_core_p2_1440\b
+src/ntdll_prof_enclave.cpp           ^test_h10_w3c_core_p2_1440\b
+src/ntdll.cpp                        ^test_h10_w3c_core_p2_1440\b
+tests/test_h10_w3c_core_p2_1440.c    ^test_h10_w3c_core_p2_1440\b

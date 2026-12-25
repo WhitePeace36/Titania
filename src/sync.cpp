@@ -7364,10 +7364,37 @@ static void fls_wait_runs(DWORD slot)
         fls_waits--;
     }
 }
+struct fls_free_ctx {
+    FLS_INFO_CHUNK_ *ch;
+    unsigned in_c;
+    void *vals[];
+};
+static void fls_free_finish(void *p)
+{
+    if (!p) return;
+    FLS_INFO_CHUNK_ *ch;
+    unsigned in_c = 0;
+    fls_free_ctx *ctx = NULL;
+    if ((uintptr_t)p & 1u) {
+        ch = g_fls_data.fls_callback_chunks[fls_chunk_of((DWORD)((uintptr_t)p >> 1), &in_c)];
+    } else {
+        ctx = (fls_free_ctx *)p;
+        ch = ctx->ch;
+        in_c = ctx->in_c;
+    }
+    {
+        tt::ScopedLock l(tls_lock);
+        __atomic_store_n(&ch->callbacks[in_c].callback, (void *)NULL, __ATOMIC_RELEASE);
+        if (ch->count > 0) ch->count--;
+    }
+    free(ctx);
+}
 /* the slot's callback runs (on this thread) for every non-NULL value of every thread and fiber;
  * keep the slot reserved (FLS_CB_FREEING_) until callbacks finish so FlsAlloc cannot reuse it mid-callback */
 static WINAPI BOOL tt_FlsFree(DWORD i)
 {
+    /* Guard FLS_CB_FREEING_ cleanup and vals against SEH unwind, longjmp, or thread exit in fls_wait_runs / cb */
+    tt::UnwindUndo undo(nullptr, fls_free_finish, true);
     pthread_mutex_lock(&tls_lock);
     if (!i || i > g_fls_data.fls_high_index) { pthread_mutex_unlock(&tls_lock); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     unsigned in_c = 0;
@@ -7379,7 +7406,7 @@ static WINAPI BOOL tt_FlsFree(DWORD i)
     __atomic_store_n(&ch->callbacks[in_c].callback, (void *)FLS_CB_FREEING_, __ATOMIC_RELEASE);
     ch->callbacks[in_c].unknown = NULL;
     size_t n = 0, cap = 0;
-    void **vals = NULL;
+    fls_free_ctx *ctx = NULL;
     pthread_mutex_lock(&fls_list_lock);
     for (FLS_LIST_ENTRY_ *e = g_fls_data.fls_list_head.Flink; e && e != &g_fls_data.fls_list_head; e = e->Flink) {
         TEB_FLS_DATA_ *d = (TEB_FLS_DATA_ *)e;
@@ -7388,18 +7415,41 @@ static WINAPI BOOL tt_FlsFree(DWORD i)
         void *v = __atomic_exchange_n(&dc[in_c + 1], (void *)NULL, __ATOMIC_ACQ_REL);
         if (!v) continue;
         if (!cb) continue;
-        if (n == cap) { cap = cap ? cap * 2 : 16; void **nv = (void **)realloc(vals, cap * sizeof *vals); if (!nv) break; vals = nv; }
-        vals[n++] = v;
+        if (n == cap) {
+            cap = cap ? cap * 2 : 16;
+            auto *nv = (fls_free_ctx *)realloc(ctx, offsetof(fls_free_ctx, vals) + cap * sizeof(void *));
+            if (!nv) break;
+            ctx = nv;
+        }
+        ctx->vals[n++] = v;
     }
     pthread_mutex_unlock(&fls_list_lock);
+    /* Arm UnwindUndo BEFORE fls_wait_runs(): pthread_cond_wait drops tls_lock & tt_nosuspend while sleeping */
+    if (ctx) {
+        ctx->ch = ch;
+        ctx->in_c = in_c;
+        undo.held(ctx);
+    } else {
+        undo.held((void *)(((uintptr_t)i << 1) | 1u));
+    }
     fls_wait_runs(i);
+    if (!n) {
+        undo.end();
+        __atomic_store_n(&ch->callbacks[in_c].callback, (void *)NULL, __ATOMIC_RELEASE);
+        if (ch->count > 0) ch->count--;
+        pthread_mutex_unlock(&tls_lock);
+        free(ctx);
+        return TRUE;
+    }
     pthread_mutex_unlock(&tls_lock);
-    for (size_t k = 0; k < n; k++) cb(vals[k]);
-    free(vals);
+    for (size_t k = 0; k < n; k++) { tt::AppCall app; cb(ctx->vals[k]); }
+    undo.back();
     pthread_mutex_lock(&tls_lock);
+    undo.end();
     __atomic_store_n(&ch->callbacks[in_c].callback, (void *)NULL, __ATOMIC_RELEASE);
     if (ch->count > 0) ch->count--;
     pthread_mutex_unlock(&tls_lock);
+    free(ctx);
     return TRUE;
 }
 /* Windows looks only at the range of the index, not whether it is allocated: 1 to FLS_MAX - 1 can be read and set, also
