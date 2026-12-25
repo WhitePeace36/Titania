@@ -757,7 +757,10 @@ public:
         return complete(op, true, found);
     }
 };
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winvalid-offsetof"
 static_assert(alignof(Motor) >= 8 && (offsetof(Motor, master) % 8) == 0, "Motor::master 8-byte aligned");
+#pragma GCC diagnostic pop
 
 HRESULT Effect::upload_locked()
 {
