@@ -25,9 +25,11 @@
 #include "util/east_asian_fonts.h"
 #include "util/filetime.h"
 #include "util/guest_array.h"
+#include "util/guest_raise.h"
 #include "util/read_once.h"
 #include "util/rwlock.h"
 #include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
 #include <fontconfig/fontconfig.h>
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -2469,28 +2471,58 @@ HRESULT build_analysis(const DWRITE_GLYPH_RUN_ *app_run, FLOAT ppd, const DWRITE
     if (t && !tt_mem_readable(t, sizeof *t)) return E_INVALIDARG;
     DWRITE_GLYPH_RUN_ own;
     tt_read_once(own, app_run);
+    DWRITE_MATRIX_ m = { 1, 0, 0, 1, 0, 0 };
+    if (t) tt_read_once(m, t);
     const DWRITE_GLYPH_RUN_ *run = &own;
     if (!run->fontFace || (run->glyphCount && !run->glyphIndices) ||
         mode < 1 || mode > 5 /* DEFAULT and OUTLINE are not rasterized */ || measuring < 0 || measuring > 2 ||
         !isfinite(run->fontEmSize) || !isfinite(ppd) || !(run->fontEmSize >= 0) || !(ppd > 0))
         return E_INVALIDARG;
     if (run->glyphCount > DWRITE_MAX_GLYPHS) return E_OUTOFMEMORY;
-    if (run->glyphCount) {
-        size_t gcb = 0, acb = 0, ocb = 0;
-        if (!tt::checked_mul((size_t)run->glyphCount, sizeof(UINT16), &gcb) || !tt_mem_readable(run->glyphIndices, gcb))
-            return E_INVALIDARG;
-        if (run->glyphAdvances && (!tt::checked_mul((size_t)run->glyphCount, sizeof(FLOAT), &acb) || !tt_mem_readable(run->glyphAdvances, acb)))
-            return E_INVALIDARG;
-        if (run->glyphOffsets && (!tt::checked_mul((size_t)run->glyphCount, sizeof(DWRITE_GLYPH_OFFSET_), &ocb) || !tt_mem_readable(run->glyphOffsets, ocb)))
-            return E_INVALIDARG;
-    }
     auto ff = as_font_face(run->fontFace);
     if (!ff) return E_INVALIDARG;
-    DWRITE_MATRIX_ m = t ? *t : DWRITE_MATRIX_{ 1, 0, 0, 1, 0, 0 };
+    constexpr UINT32 CHUNK = 256;
+    UINT32 n = run->glyphCount;
+    UINT16 gstack[CHUNK];
+    FLOAT astack[CHUNK];
+    DWRITE_GLYPH_OFFSET_ ostack[CHUNK];
+    std::unique_ptr<uint8_t[]> heap;
+    UINT16 *gbuf = gstack;
+    FLOAT *abuf = astack;
+    DWRITE_GLYPH_OFFSET_ *obuf = ostack;
+    if (n) {
+        size_t gid_bytes = (size_t)n * sizeof(UINT16);
+        size_t adv_bytes = run->glyphAdvances ? (size_t)n * sizeof(FLOAT) : 0;
+        size_t off_bytes = run->glyphOffsets ? (size_t)n * sizeof(DWRITE_GLYPH_OFFSET_) : 0;
+        if (n > CHUNK) {
+            heap.reset(new (std::nothrow) uint8_t[off_bytes + adv_bytes + gid_bytes]);
+            if (!heap) return E_OUTOFMEMORY;
+            uint8_t *p = heap.get();
+            obuf = (DWRITE_GLYPH_OFFSET_ *)p; p += off_bytes;
+            abuf = (FLOAT *)p;                p += adv_bytes;
+            gbuf = (UINT16 *)p;
+        }
+        /* Copy guest glyph arrays off-lock before allocating analysis state so PAGE_NOACCESS faults
+         * cleanly with EXCEPTION_ACCESS_VIOLATION (Win11 / wave_992) without leaking ff or heap. */
+        tt::UnwindUndo undo_ff(ff.get(), [](void *p) { ((FontFace *)p)->Release(); });
+        if (heap) {
+            tt::UnwindUndo undo_heap(heap.get(), [](void *p) { delete[] (uint8_t *)p; });
+            tt_guest_read(gbuf, run->glyphIndices, gid_bytes);
+            if (adv_bytes) tt_guest_read(abuf, run->glyphAdvances, adv_bytes);
+            if (off_bytes) tt_guest_read(obuf, run->glyphOffsets, off_bytes);
+        } else {
+            tt_guest_read(gbuf, run->glyphIndices, gid_bytes);
+            if (adv_bytes) tt_guest_read(abuf, run->glyphAdvances, adv_bytes);
+            if (off_bytes) tt_guest_read(obuf, run->glyphOffsets, off_bytes);
+        }
+        own.glyphIndices = gbuf;
+        if (own.glyphAdvances) own.glyphAdvances = abuf;
+        if (own.glyphOffsets) own.glyphOffsets = obuf;
+    }
     const FLOAT *advances = run->glyphAdvances;
     std::vector<FLOAT> nominal;
     if (!advances) {
-        if (HRESULT hr = dwrite_run_advances(run, measuring, ppd, t, nominal)) return hr;
+        if (HRESULT hr = dwrite_run_advances(run, measuring, ppd, t ? &m : nullptr, nominal)) return hr;
         advances = nominal.data();
     }
     auto *a = new (std::nothrow) GlyphRunAnalysis();
@@ -2513,28 +2545,21 @@ HRESULT build_analysis(const DWRITE_GLYPH_RUN_ *app_run, FLOAT ppd, const DWRITE
     bool first = true;
     FLOAT pen = 0;
     bool rtl = run->bidiLevel & 1;
-    constexpr UINT32 CHUNK = 256;
     constexpr size_t MAX_ANALYSIS_BYTES = 64u << 20;   /* 64 MiB total bitmap budget across the run */
     size_t total_bytes = 0;
     bool oom = false;
-    UINT16 gin[CHUNK];
-    FLOAT ain[CHUNK];
-    DWRITE_GLYPH_OFFSET_ oin[CHUNK];
     DWRITE_GLYPH_METRICS_ gmet[CHUNK];
     for (UINT32 off = 0, k = 0; off < run->glyphCount && !oom; off += k) {
         k = std::min(CHUNK, run->glyphCount - off);
-        memcpy(gin, run->glyphIndices + off, (size_t)k * sizeof(UINT16));
-        memcpy(ain, advances + off, (size_t)k * sizeof(FLOAT));
-        if (run->glyphOffsets) memcpy(oin, run->glyphOffsets + off, (size_t)k * sizeof(DWRITE_GLYPH_OFFSET_));
-        if (side && ff->GetDesignGlyphMetrics(gin, k, gmet, TRUE)) memset(gmet, 0, sizeof gmet);   /* before the face lock: it takes it */
+        if (side && ff->GetDesignGlyphMetrics(gbuf + off, k, gmet, TRUE)) memset(gmet, 0, sizeof gmet);   /* before the face lock: it takes it */
         tt::ScopedLock l(ff->data->lock);
         FT_Face f = ff->data->face;
         FT_Set_Char_Size(f, 0, char_sz, 72, 72);
         for (UINT32 i = 0; i < k; i++) {
-            FLOAT advance = ain[i];
+            FLOAT advance = advances[off + i];
             if (rtl) pen -= advance;
-            FLOAT gx = ox + pen + (run->glyphOffsets ? oin[i].advanceOffset * (rtl ? -1.f : 1.f) : 0);
-            FLOAT gy = oy - (run->glyphOffsets ? oin[i].ascenderOffset : 0);
+            FLOAT gx = ox + pen + (run->glyphOffsets ? obuf[off + i].advanceOffset * (rtl ? -1.f : 1.f) : 0);
+            FLOAT gy = oy - (run->glyphOffsets ? obuf[off + i].ascenderOffset : 0);
             if (side) { gx += (FLOAT)gmet[i].verticalOriginY * unit; gy += gmet[i].advanceWidth * unit / 2; }   /* the glyph's own origin */
             /* device position of the glyph origin, split into whole pixels and a 26.6 remainder */
             double dx = (gx * m.m11 + gy * m.m21) * ppd + m.dx, dy = (gx * m.m12 + gy * m.m22) * ppd + m.dy;
@@ -2542,7 +2567,7 @@ HRESULT build_analysis(const DWRITE_GLYPH_RUN_ *app_run, FLOAT ppd, const DWRITE
             FT_Vector delta = { (FT_Pos)lround((dx - ix) * 64), (FT_Pos)lround(-(dy - iy) * 64) };
             FT_Set_Transform(f, &fm, &delta);
             int flags = FT_LOAD_NO_BITMAP | FT_LOAD_NO_HINTING | (aliased ? FT_LOAD_TARGET_MONO : FT_LOAD_TARGET_NORMAL);
-            if (!FT_Load_Glyph(f, gin[i], flags)) {
+            if (!FT_Load_Glyph(f, gbuf[off + i], flags)) {
                 if (ff->sims & 1 && f->glyph->format == FT_GLYPH_FORMAT_OUTLINE) FT_Outline_Embolden(&f->glyph->outline, (FT_Pos)(px * 64 / 24));
                 /* a transform that scales the glyph to more than 4096x4096 pixels: not rasterized (the bitmap and its copy
                  * ran out of memory, an abort); the advance still counts */

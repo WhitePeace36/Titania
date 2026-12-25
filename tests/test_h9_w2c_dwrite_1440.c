@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <setjmp.h>
 #include <windows.h>
 #include <d2d1.h>
 #include <dwrite_3.h>
@@ -13,6 +14,19 @@
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
 #define BAD_PTR ((void *)(ULONG_PTR)0xdeadbeef)
+
+static jmp_buf g_av_jmp;
+static volatile int g_av_armed;
+static volatile DWORD g_av_code;
+static LONG CALLBACK h9_veh_av(PEXCEPTION_POINTERS ep)
+{
+    if (g_av_armed && ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
+        g_av_code = ep->ExceptionRecord->ExceptionCode;
+        g_av_armed = 0;
+        longjmp(g_av_jmp, 1);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
 
 /* ---- controllable IDWriteTextAnalysisSource & Sink for H9G-5 ---- */
 typedef struct {
@@ -417,6 +431,41 @@ int main(void)
             CHECK(IDWriteFactory_CreateGlyphRunAnalysis(f0, &small_run, 1.0f, NULL,
                 DWRITE_RENDERING_MODE_NATURAL, DWRITE_MEASURING_MODE_NATURAL, 0.0f, 0.0f, &ga) == S_OK && ga);
             if (ga) IDWriteGlyphRunAnalysis_Release(ga);
+
+            /* Win11 / wave_992 parity: bad glyphIndices/glyphAdvances/glyphOffsets (both <=256 stack and >256 heap)
+             * must fault cleanly off-lock with EXCEPTION_ACCESS_VIOLATION and leave face live. */
+            void *noacc = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
+            PVOID vh = AddVectoredExceptionHandler(1, h9_veh_av);
+            CHECK(noacc != NULL && vh != NULL);
+            if (noacc && vh) {
+                UINT16 g300[300];
+                FLOAT a300[300];
+                for (int i = 0; i < 300; i++) { g300[i] = gM; a300[i] = 10.0f; }
+                DWRITE_GLYPH_RUN bad_runs[4] = {
+                    { face, 16.0f, 1,   (const UINT16 *)noacc, a300, NULL, FALSE, 0 },
+                    { face, 16.0f, 300, (const UINT16 *)noacc, a300, NULL, FALSE, 0 },
+                    { face, 16.0f, 1,   g300, (const FLOAT *)noacc, NULL, FALSE, 0 },
+                    { face, 16.0f, 1,   g300, a300, (const DWRITE_GLYPH_OFFSET *)noacc, FALSE, 0 },
+                };
+                for (int ci = 0; ci < 4; ci++) {
+                    g_av_code = 0;
+                    if (setjmp(g_av_jmp) == 0) {
+                        g_av_armed = 1;
+                        IDWriteGlyphRunAnalysis *an = NULL;
+                        IDWriteFactory_CreateGlyphRunAnalysis(f0, &bad_runs[ci], 1.0f, NULL,
+                            DWRITE_RENDERING_MODE_NATURAL, DWRITE_MEASURING_MODE_NATURAL, 0.0f, 0.0f, &an);
+                        g_av_armed = 0;
+                        if (an) IDWriteGlyphRunAnalysis_Release(an);
+                    }
+                    CHECK(g_av_code == EXCEPTION_ACCESS_VIOLATION);
+                }
+                ga = NULL;
+                CHECK(IDWriteFactory_CreateGlyphRunAnalysis(f0, &small_run, 1.0f, NULL,
+                    DWRITE_RENDERING_MODE_NATURAL, DWRITE_MEASURING_MODE_NATURAL, 0.0f, 0.0f, &ga) == S_OK && ga);
+                if (ga) IDWriteGlyphRunAnalysis_Release(ga);
+            }
+            if (vh) RemoveVectoredExceptionHandler(vh);
+            if (noacc) VirtualFree(noacc, 0, MEM_RELEASE);
         }
 
         /* UnpackFontFile valid WOFF 1.0 still works with fallible buffer */
