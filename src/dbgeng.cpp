@@ -232,10 +232,7 @@ struct TargetHandle {
     bool owns = false;
     bool target_64bit = false;
     ~TargetHandle() {
-        if (owns && h) {
-            typedef BOOL (WINAPI *close_t)(HANDLE);
-            if (auto fn = (close_t)tt_builtin_lookup("kernel32", "CloseHandle")) fn(h);
-        }
+        if (owns && h) tt_handle_close(h);
     }
 };
 
@@ -250,11 +247,9 @@ static HRESULT snap_target(DebugClientObj *o, TargetHandle &th)
         return S_OK;
     }
     if (!o->proc_handle) return E_FAIL;
-    typedef BOOL (WINAPI *dup_t)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD);
-    auto pdup = (dup_t)tt_builtin_lookup("kernel32", "DuplicateHandle");
     HANDLE self = (HANDLE)(LONG_PTR)-1;
     HANDLE dup = nullptr;
-    if (!pdup || !pdup(self, o->proc_handle, self, &dup, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */) || !dup)
+    if (!tt_duplicate_handle_internal(self, o->proc_handle, self, &dup, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */) || !dup)
         return hr_from_win32(tt_get_last_error());
     th.h = dup;
     th.owns = true;

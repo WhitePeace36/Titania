@@ -431,6 +431,54 @@ static void test_h13t5_and_h13t22_dbgeng(void)
                   strcmp(path_out, "C:\\symbols\\test") == 0, "post-stress GetSymbolPath");
             VirtualFree(buf, 0, MEM_RELEASE);
         }
+
+        /* R1 review regression: remote (!self_target) IDebugDataSpaces::ReadVirtual on both x64 and non-LAA i386 */
+        {
+            char exe[MAX_PATH] = { 0 };
+            DWORD pid = GetCurrentProcessId();
+            char rdy_name[64], stp_name[64], cmd[MAX_PATH + 160];
+            snprintf(rdy_name, sizeof(rdy_name), "Local\\H13W11A2Rdy_%lu", (unsigned long)pid);
+            snprintf(stp_name, sizeof(stp_name), "Local\\H13W11A2Stp_%lu", (unsigned long)pid);
+            HANDLE rdy_ev = CreateEventA(NULL, TRUE, FALSE, rdy_name);
+            HANDLE stp_ev = CreateEventA(NULL, TRUE, FALSE, stp_name);
+            if (GetModuleFileNameA(NULL, exe, MAX_PATH) && rdy_ev && stp_ev) {
+                snprintf(cmd, sizeof(cmd), "\"%s\" child_wait %s %s", exe, rdy_name, stp_name);
+                STARTUPINFOA si;
+                PROCESS_INFORMATION pi;
+                memset(&si, 0, sizeof(si));
+                memset(&pi, 0, sizeof(pi));
+                si.cb = sizeof(si);
+                BOOL spawned = CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+                CHECK(spawned, "spawn remote dbgeng child");
+                if (spawned) {
+                    CHECK(WaitForSingleObject(rdy_ev, 3000) == WAIT_OBJECT_0, "remote child ready");
+                    typedef HRESULT (WINAPI *get_mod_idx_fn)(void *, ULONG, uint64_t *);
+                    HRESULT hr_att = pAttach(client, 0, pi.dwProcessId, 0);
+                    CHECK(hr_att == S_OK, "AttachProcess(remote) hr=%#lx", (unsigned long)hr_att);
+                    if (hr_att == S_OK) {
+                        CHECK(((wfe_fn)ctvtbl[93])(ctl, 0, 0) == S_OK, "WaitForEvent(remote)");
+                        uint64_t mod_base = 0;
+                        HRESULT hr_mb = ((get_mod_idx_fn)svtbl[13])(sym, 0, &mod_base);
+                        CHECK(hr_mb == S_OK && mod_base != 0, "remote GetModuleByIndex(0) hr=%#lx base=%#llx",
+                              (unsigned long)hr_mb, (unsigned long long)mod_base);
+                        if (hr_mb == S_OK && mod_base) {
+                            char mz[2] = { 0, 0 };
+                            ULONG got = 0;
+                            HRESULT hr_rv = ((read_virt_fn)dsvtbl[3])(ds, mod_base, mz, 2, &got);
+                            CHECK(hr_rv == S_OK && got == 2 && mz[0] == 'M' && mz[1] == 'Z',
+                                  "remote ReadVirtual(MZ) hr=%#lx got=%lu mz=%02x%02x",
+                                  (unsigned long)hr_rv, (unsigned long)got, (unsigned char)mz[0], (unsigned char)mz[1]);
+                        }
+                    }
+                    SetEvent(stp_ev);
+                    WaitForSingleObject(pi.hProcess, 3000);
+                    CloseHandle(pi.hThread);
+                    CloseHandle(pi.hProcess);
+                }
+            }
+            if (rdy_ev) CloseHandle(rdy_ev);
+            if (stp_ev) CloseHandle(stp_ev);
+        }
     }
     if (so) ((rel_fn)(*(const void *const **)so)[2])(so);
     if (ctl) ((rel_fn)(*(const void *const **)ctl)[2])(ctl);
@@ -1003,6 +1051,13 @@ static void test_h13t11_icu(void)
 
 int main(int argc, char **argv)
 {
+    if (argc >= 4 && !strcmp(argv[1], "child_wait")) {
+        HANDLE rdy = OpenEventA(EVENT_MODIFY_STATE, FALSE, argv[2]);
+        HANDLE stp = OpenEventA(SYNCHRONIZE, FALSE, argv[3]);
+        if (rdy) { SetEvent(rdy); CloseHandle(rdy); }
+        if (stp) { WaitForSingleObject(stp, 4000); CloseHandle(stp); }
+        return 0;
+    }
     const char *only = (argc > 1) ? argv[1] : NULL;
     PVOID vh = AddVectoredExceptionHandler(1, test_veh);
     if (!only || !strcmp(only, "atom"))    test_h13t4_atom();
