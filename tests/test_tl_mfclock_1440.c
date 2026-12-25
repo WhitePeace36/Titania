@@ -230,6 +230,9 @@ typedef struct {
     IMFPresentationClock *reent_clk;
     IMFTimer *reent_timer;
     IUnknown *reent_cancel_key;
+    /* Optional state verification inside Invoke */
+    IUnknown *expect_state;
+    volatile LONG state_matched;
 } SimpleTimerCb;
 
 static HRESULT WINAPI stc_qi(IMFAsyncCallback *i, REFIID riid, void **out)
@@ -250,7 +253,13 @@ static HRESULT WINAPI stc_gp(IMFAsyncCallback *i, DWORD *f, DWORD *q)
 static HRESULT WINAPI stc_invoke(IMFAsyncCallback *i, IMFAsyncResult *res)
 {
     SimpleTimerCb *cb = (SimpleTimerCb *)i;
-    (void)res;
+    if (cb->expect_state && res) {
+        IUnknown *st = NULL;
+        if (SUCCEEDED(IMFAsyncResult_GetState(res, &st)) && st) {
+            if (st == cb->expect_state) InterlockedIncrement(&cb->state_matched);
+            IUnknown_Release(st);
+        }
+    }
     InterlockedIncrement(&cb->fired);
     if (cb->order_cs) {
         EnterCriticalSection(cb->order_cs);
@@ -274,6 +283,58 @@ static void stc_init(SimpleTimerCb *cb, HANDLE ev, int id)
     cb->ref = 1;
     cb->ev = ev;
     cb->id = id;
+}
+
+/* ---- Tracked guest IUnknown state for SetTimer AddRef/Release parity ---- */
+typedef struct {
+    IUnknown iface;
+    LONG ref;
+    volatile LONG addrefs;
+    volatile LONG releases;
+} TrackedState;
+
+static HRESULT WINAPI tst_qi(IUnknown *i, REFIID riid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown)) {
+        TrackedState *s = (TrackedState *)i;
+        InterlockedIncrement(&s->addrefs);
+        InterlockedIncrement(&s->ref);
+        *out = i;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI tst_addref(IUnknown *i)
+{
+    TrackedState *s = (TrackedState *)i;
+    InterlockedIncrement(&s->addrefs);
+    return (ULONG)InterlockedIncrement(&s->ref);
+}
+static ULONG WINAPI tst_rel(IUnknown *i)
+{
+    TrackedState *s = (TrackedState *)i;
+    InterlockedIncrement(&s->releases);
+    return (ULONG)InterlockedDecrement(&s->ref);
+}
+static IUnknownVtbl g_tst_vtbl = { tst_qi, tst_addref, tst_rel };
+
+typedef struct {
+    IMFPresentationClock *clk;
+    IMFPresentationTimeSource *src_a;
+    IMFPresentationTimeSource *src_b;
+    volatile LONG stop;
+} SwitchArgs;
+
+static DWORD WINAPI switch_ts_thread(void *arg)
+{
+    SwitchArgs *a = (SwitchArgs *)arg;
+    for (int i = 0; i < 40 && !InterlockedCompareExchange(&a->stop, 0, 0); i++) {
+        IMFPresentationClock_SetTimeSource(a->clk, (i & 1) ? a->src_a : a->src_b);
+        Sleep(1);
+    }
+    return 0;
 }
 
 int main(void)
@@ -541,6 +602,73 @@ int main(void)
         IMFTimer_Release(tmr2);
         IMFPresentationClock_Release(clk2);
         rts_destroy(&rts2);
+    }
+
+    /* 6. Review regression: SetTimeSource(srcB) after parked poll thread + concurrent SetTimeSource/SetTimer + non-null state AddRef/Release */
+    {
+        IMFPresentationClock *clk3 = NULL;
+        IMFTimer *tmr3 = NULL;
+        RealCustomTS rts_a, rts_b;
+        rts_init(&rts_a);
+        rts_init(&rts_b);
+        CHECK(MFCreatePresentationClock(&clk3) == S_OK && clk3, "MFCreatePresentationClock #3");
+        CHECK(IMFPresentationClock_QueryInterface(clk3, &IID_IMFTimer, (void **)&tmr3) == S_OK && tmr3, "QI IMFTimer #3");
+        CHECK(IMFPresentationClock_SetTimeSource(clk3, &rts_a.ts) == S_OK, "SetTimeSource(srcA)");
+        CHECK(IMFPresentationClock_Start(clk3, 0) == S_OK, "Start(srcA)");
+
+        /* Park poll_proc on srcA by adding and cancelling a timer */
+        {
+            HANDLE ev0 = CreateEventW(NULL, TRUE, FALSE, NULL);
+            SimpleTimerCb cb0;
+            IUnknown *k0 = NULL;
+            stc_init(&cb0, ev0, 60);
+            ResetEvent(rts_a.corr_ev);
+            CHECK(IMFTimer_SetTimer(tmr3, 0, 50000000LL, &cb0.iface, NULL, &k0) == S_OK, "SetTimer park srcA");
+            CHECK(WaitForSingleObject(rts_a.corr_ev, 500) == WAIT_OBJECT_0, "poll_proc running on srcA");
+            CHECK(IMFTimer_CancelTimer(tmr3, k0) == S_OK, "CancelTimer park srcA");
+            IUnknown_Release(k0);
+            CloseHandle(ev0);
+        }
+
+        /* Start rts_b running too so switching to it advances time */
+        rts_on_start(&rts_b.cs, qpc_100ns(), 0);
+
+        /* Concurrent SetTimeSource(srcA <-> srcB) racing SetTimer must never strand a timer */
+        SwitchArgs sw = { clk3, &rts_a.ts, &rts_b.ts, 0 };
+        HANDLE th = CreateThread(NULL, 0, switch_ts_thread, &sw, 0, NULL);
+        CHECK(th != NULL, "CreateThread switch_ts_thread");
+        int delivered = 0;
+        for (int i = 0; i < 6; i++) {
+            HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+            SimpleTimerCb cb;
+            TrackedState st = { { &g_tst_vtbl }, 1, 0, 0 };
+            IUnknown *k = NULL;
+            LONGLONG now = 0;
+            stc_init(&cb, ev, 70 + i);
+            cb.expect_state = &st.iface;
+            IMFPresentationClock_GetTime(clk3, &now);
+            CHECK(IMFTimer_SetTimer(tmr3, 0, now + 150000LL, &cb.iface, &st.iface, &k) == S_OK, "Race SetTimer #%d", i);
+            if (WaitForSingleObject(ev, 500) == WAIT_OBJECT_0) delivered++;
+            if (k) IUnknown_Release(k);
+            for (int w = 0; w < 200 && (InterlockedCompareExchange(&st.ref, 0, 0) != 1 || InterlockedCompareExchange(&cb.ref, 0, 0) != 1); w++)
+                Sleep(1);
+            CloseHandle(ev);
+            CHECK(cb.state_matched == 1 && st.addrefs >= 2 && st.ref == 1 && cb.ref == 1,
+                  "State AddRef/Release balanced #%d (matched=%ld, add=%ld, rel=%ld, ref=%ld, cbref=%ld)",
+                  i, (long)cb.state_matched, (long)st.addrefs, (long)st.releases, (long)st.ref, (long)cb.ref);
+        }
+        InterlockedExchange(&sw.stop, 1);
+        if (th) {
+            CHECK(WaitForSingleObject(th, 2000) == WAIT_OBJECT_0, "switch_ts_thread exited");
+            CloseHandle(th);
+        }
+        CHECK(delivered == 6, "All 6 timers delivered across concurrent SetTimeSource switches (got %d)", delivered);
+
+        IMFPresentationClock_Stop(clk3);
+        IMFTimer_Release(tmr3);
+        IMFPresentationClock_Release(clk3);
+        rts_destroy(&rts_a);
+        rts_destroy(&rts_b);
     }
 
     MFShutdown();

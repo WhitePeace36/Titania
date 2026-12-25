@@ -2199,7 +2199,6 @@ public:
         bool is_sys = (caps & 8u /* MFCLOCK_CHARACTERISTICS_FLAG_IS_SYSTEM_CLOCK */) != 0;
         ComRef<IMFPresentationTimeSource_> next, old;
         if (!ComRef<IMFPresentationTimeSource_>::retain(src, next)) return E_OUTOFMEMORY;
-        bool need_poll = false;
         bool stop_old = false;
         {
             tt::ScopedLock l(lock_);
@@ -2208,11 +2207,10 @@ public:
             is_sys_source_ = is_sys;
             poll_epoch_++;
             poll_gen_++;
-            need_poll = has_active_poll_work_locked();
-            stop_old = poll_running_ && (!need_poll || old.get() != src);
+            stop_old = poll_running_ && (!has_active_poll_work_locked() || old.get() != src);
         }
         if (stop_old) stop_poll();
-        if (need_poll) start_poll();
+        start_poll();
         reschedule_timers();
         return S_OK;
     }
@@ -2585,8 +2583,11 @@ void PresentationClock::poll_proc(void *arg)
 
         LONGLONG now = 0, sys = 0;
         HRESULT hr;
-        { tt_program_call prog; tt::AppCall app; hr = src.get()->GetCorrelatedTime(0, &now, &sys); }
-        { tt_program_call prog; src.reset(); }
+        {
+            tt_program_call prog;
+            { tt::AppCall app; hr = src.get()->GetCorrelatedTime(0, &now, &sys); }
+            src.reset();
+        }
 
         std::vector<ClockTimerKey *> due;
         LONGLONG fwd_lim = (now <= INT64_MAX - 50000LL) ? (now + 50000LL) : INT64_MAX;
@@ -2628,25 +2629,27 @@ void PresentationClock::poll_proc(void *arg)
         }
         if (!to_release.empty() || !due.empty()) {
             pthread_mutex_unlock(&c->lock_);
-            { tt_program_call prog; for (ClockTimerKey *k : to_release) k->Release(); }
-            if (!due.empty()) {
-                std::sort(due.begin(), due.end(), [rate](ClockTimerKey *a, ClockTimerKey *b) {
-                    if (a->target != b->target) return rate < 0.0f ? (a->target > b->target) : (a->target < b->target);
-                    return a->order < b->order;
-                });
-                for (ClockTimerKey *k : due) {
-                    if (!__atomic_load_n(&k->cancelled, __ATOMIC_ACQUIRE)) {
-                        ComRef<IMFAsyncCallback_> cb = k->cb;
-                        if (cb) {
-                            IMFAsyncResult_ *res = nullptr;
-                            if (tt_mf_create_async_result(nullptr, cb.get(), k->state.get(), &res) >= 0 && res) {
-                                { tt_program_call prog; tt::AppCall app; cb.get()->Invoke(res); }
-                                { tt_program_call prog; res->Release(); }
+            {
+                tt_program_call prog;
+                for (ClockTimerKey *k : to_release) k->Release();
+                if (!due.empty()) {
+                    std::sort(due.begin(), due.end(), [rate](ClockTimerKey *a, ClockTimerKey *b) {
+                        if (a->target != b->target) return rate < 0.0f ? (a->target > b->target) : (a->target < b->target);
+                        return a->order < b->order;
+                    });
+                    for (ClockTimerKey *k : due) {
+                        if (!__atomic_load_n(&k->cancelled, __ATOMIC_ACQUIRE)) {
+                            ComRef<IMFAsyncCallback_> cb = k->cb;
+                            if (cb) {
+                                IMFAsyncResult_ *res = nullptr;
+                                if (tt_mf_create_async_result(nullptr, cb.get(), k->state.get(), &res) >= 0 && res) {
+                                    { tt::AppCall app; cb.get()->Invoke(res); }
+                                    res->Release();
+                                }
                             }
                         }
-                        { tt_program_call prog; cb.reset(); }
+                        k->Release();
                     }
-                    { tt_program_call prog; k->Release(); }
                 }
             }
             pthread_mutex_lock(&c->lock_);
