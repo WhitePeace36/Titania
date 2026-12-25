@@ -133,15 +133,20 @@ bool read_wstr(const WCHAR *s, size_t max_chars, std::u16string &out)
     return tt_read_guest_wstr(s, out, max_chars);
 }
 
-bool read_us(const void *p, std::u16string &out)
+bool read_us(const void *p, std::u16string &out, sat_unicode_string *snap_out = nullptr)
 {
     if (!p || !tt_mem_readable(p, sizeof(sat_unicode_string))) return false;
     sat_unicode_string us = {};
     memcpy(&us, p, sizeof(us));
-    if (us.Length == 0) { out.clear(); return true; }
+    if (us.Length == 0) {
+        out.clear();
+        if (snap_out) *snap_out = us;
+        return true;
+    }
     if ((us.Length & 1u) || us.Length > us.MaximumLength || !us.Buffer) return false;
     if (!tt_mem_readable(us.Buffer, us.Length)) return false;
     out.assign((const char16_t *)us.Buffer, us.Length / 2);
+    if (snap_out) *snap_out = us;
     return true;
 }
 
@@ -1224,13 +1229,44 @@ TT_EXPORTS("secur32", secur32_eat472,
 
 static ULONG ctx_attr_required_size(ULONG attr)
 {
+    struct Lifespan_     { int64_t start, expiry; };
+    struct KeyInfo_      { void *sig_name, *enc_name; ULONG key_size, sig_alg, enc_alg; };
+    struct ProtoInfo_    { void *name; ULONG major, minor; };
+    struct SessionKey_   { ULONG len; uint8_t *key; };
+    struct NegoInfo_     { void *pkg_info; ULONG state; };
+    struct SecBindings_  { ULONG len; void *bindings; };
+    struct NegTlsExt_    { ULONG count; USHORT *exts; };
+    struct IssuerListEx_ { void *issuers; DWORD count; };
+    static_assert(sizeof(Lifespan_)     == 16, "SecPkgContext_Lifespan ABI");
+    static_assert(sizeof(KeyInfo_)      == (TT_64 ? 32 : 20), "SecPkgContext_KeyInfo ABI");
+    static_assert(sizeof(ProtoInfo_)    == (TT_64 ? 16 : 12), "SecPkgContext_ProtoInfo ABI");
+    static_assert(sizeof(SessionKey_)   == (TT_64 ? 16 : 8),  "SecPkgContext_SessionKey ABI");
+    static_assert(sizeof(NegoInfo_)     == (TT_64 ? 16 : 8),  "SecPkgContext_NegotiationInfo ABI");
+    static_assert(sizeof(SecBindings_)  == (TT_64 ? 16 : 8),  "SecPkgContext_Bindings ABI");
+    static_assert(sizeof(NegTlsExt_)    == (TT_64 ? 16 : 8),  "SecPkgContext_NegotiatedTlsExtensions ABI");
+    static_assert(sizeof(IssuerListEx_) == (TT_64 ? 16 : 8),  "SecPkgContext_IssuerListInfoEx ABI");
     switch (attr) {
-    case 0:    return 16u;               /* SECPKG_ATTR_SIZES (4 * ULONG) */
-    case 4:    return 20u;               /* SECPKG_ATTR_STREAM_SIZES (5 * ULONG) */
-    case 0x23: return 264u;              /* SECPKG_ATTR_APPLICATION_PROTOCOL (8 + 256) */
-    case 0x53: return (ULONG)sizeof(void *); /* SECPKG_ATTR_REMOTE_CERT_CONTEXT */
-    case 0x54: return (ULONG)sizeof(void *); /* SECPKG_ATTR_LOCAL_CERT_CONTEXT */
-    case 0x5a: return 28u;               /* SECPKG_ATTR_CONNECTION_INFO (7 * DWORD) */
+    case 0:    return 16u;                            /* SECPKG_ATTR_SIZES (4 * ULONG) */
+    case 1:    return (ULONG)sizeof(void *);          /* SECPKG_ATTR_NAMES */
+    case 2:    return (ULONG)sizeof(Lifespan_);       /* SECPKG_ATTR_LIFESPAN */
+    case 4:    return 20u;                            /* SECPKG_ATTR_STREAM_SIZES (5 * ULONG) */
+    case 5:    return (ULONG)sizeof(KeyInfo_);        /* SECPKG_ATTR_KEY_INFO */
+    case 6:    return (ULONG)sizeof(void *);          /* SECPKG_ATTR_AUTHORITY */
+    case 7:    return (ULONG)sizeof(ProtoInfo_);      /* SECPKG_ATTR_PROTO_INFO */
+    case 9:    return (ULONG)sizeof(SessionKey_);     /* SECPKG_ATTR_SESSION_KEY */
+    case 10:   return (ULONG)sizeof(void *);          /* SECPKG_ATTR_PACKAGE_INFO */
+    case 12:   return (ULONG)sizeof(NegoInfo_);       /* SECPKG_ATTR_NEGOTIATION_INFO */
+    case 14:   return (ULONG)sizeof(ULONG);           /* SECPKG_ATTR_FLAGS */
+    case 0x19: return (ULONG)sizeof(SecBindings_);    /* SECPKG_ATTR_UNIQUE_BINDINGS */
+    case 0x1a: return (ULONG)sizeof(SecBindings_);    /* SECPKG_ATTR_ENDPOINT_BINDINGS */
+    case 0x23: return 264u;                           /* SECPKG_ATTR_APPLICATION_PROTOCOL (8 + 256) */
+    case 0x24: return (ULONG)sizeof(NegTlsExt_);      /* SECPKG_ATTR_NEGOTIATED_TLS_EXTENSIONS */
+    case 0x53: return (ULONG)sizeof(void *);          /* SECPKG_ATTR_REMOTE_CERT_CONTEXT */
+    case 0x54: return (ULONG)sizeof(void *);          /* SECPKG_ATTR_LOCAL_CERT_CONTEXT */
+    case 0x59: return (ULONG)sizeof(IssuerListEx_);   /* SECPKG_ATTR_ISSUER_LIST_EX */
+    case 0x5a: return 28u;                            /* SECPKG_ATTR_CONNECTION_INFO (7 * DWORD) */
+    case 0x5d: return 40u;                            /* SECPKG_ATTR_SESSION_INFO */
+    case 0x64: return 680u;                           /* SECPKG_ATTR_CIPHER_INFO */
     default:   return 0u;
     }
 }
@@ -1239,22 +1275,13 @@ static LONG query_ctx_attr_ex_common(void *ctx, ULONG attr, void *buf, ULONG cb,
 {
     if (!buf || cb == 0 || !tt_mem_writable(buf, cb)) return SEC_INVALID_PARAM_;
     ULONG req = ctx_attr_required_size(attr);
-    uint8_t scratch[512] = {};
-    if (req == 0) {
-        auto qca = wide ? SAT_API("secur32", QueryContextAttributesW, LONG, void *, ULONG, void *)
-                        : SAT_API("secur32", QueryContextAttributesA, LONG, void *, ULONG, void *);
-        return qca ? qca(ctx, attr, scratch) : SEC_UNSUPPORTED_;
-    }
+    if (req == 0) return SEC_UNSUPPORTED_;
     if (cb < req) return SEC_BUFFER_TOO_SMALL_;
+    alignas(8) uint8_t scratch[680] = {};
     if (req > sizeof(scratch)) return SEC_UNSUPPORTED_;
-    LONG st = SEC_UNSUPPORTED_;
-    if (wide) {
-        auto qca = SAT_API("secur32", QueryContextAttributesW, LONG, void *, ULONG, void *);
-        st = qca ? qca(ctx, attr, scratch) : SEC_UNSUPPORTED_;
-    } else {
-        auto qca = SAT_API("secur32", QueryContextAttributesA, LONG, void *, ULONG, void *);
-        st = qca ? qca(ctx, attr, scratch) : SEC_UNSUPPORTED_;
-    }
+    auto qca = wide ? SAT_API("secur32", QueryContextAttributesW, LONG, void *, ULONG, void *)
+                    : SAT_API("secur32", QueryContextAttributesA, LONG, void *, ULONG, void *);
+    LONG st = qca ? qca(ctx, attr, scratch) : SEC_UNSUPPORTED_;
     if (st == SEC_OK_) memcpy(buf, scratch, req);
     return st;
 }
@@ -2413,12 +2440,11 @@ static WINAPI BOOL tt_CredWriteDomainCredentialsW(void *target_info, void *cred,
 static WINAPI NTSTATUS tt_CredParseUserNameWithType(void *full_name, void *user_out, void *domain_out, ULONG *type_out)
 {
     std::u16string full;
-    if (!read_us(full_name, full) || !type_out || !tt_mem_writable(type_out, sizeof(*type_out)))
+    sat_unicode_string us = {};
+    if (!read_us(full_name, full, &us) || !type_out || !tt_mem_writable(type_out, sizeof(*type_out)))
         return ST_INVALID_PARAM_;
     if (user_out && !tt_mem_writable(user_out, sizeof(sat_unicode_string))) return ST_INVALID_PARAM_;
     if (domain_out && !tt_mem_writable(domain_out, sizeof(sat_unicode_string))) return ST_INVALID_PARAM_;
-    sat_unicode_string us = {};
-    memcpy(&us, full_name, sizeof(us));
     sat_unicode_string uu = {}, ud = {};
     size_t bs = full.find(u'\\');
     if (bs != std::u16string::npos) {
@@ -3159,10 +3185,12 @@ bool sechost_validate_and_copy_sd(const void *sd, std::vector<uint8_t> &out)
     if (ctrl & 0x8000u) { /* SE_SELF_RELATIVE */
         if (!tt_mem_readable(sd, 20)) return false;
         const uint8_t *base = (const uint8_t *)sd;
+        uint8_t hdr[20];
+        memcpy(hdr, base, sizeof(hdr));
         size_t max_end = 20;
         for (int i = 0; i < 4; i++) {
             DWORD off = 0;
-            memcpy(&off, base + 4 + 4 * i, 4);
+            memcpy(&off, hdr + 4 + 4 * i, 4);
             if (!off) continue;
             if (off < 20 || (off & 3u) != 0 || off > 0x100000u) return false;
             size_t plen = 0;
@@ -3170,27 +3198,61 @@ bool sechost_validate_and_copy_sd(const void *sd, std::vector<uint8_t> &out)
             if (plen > 0x100000u - (size_t)off) return false;
             if ((size_t)off + plen > max_end) max_end = (size_t)off + plen;
         }
-        /* Probe the full contiguous span so an interior unmapped page between header and a part cannot SIGSEGV. */
+        /* Copy guest SD into private buffer first, re-verify offsets inside copy, then validate. */
         if (!tt_mem_readable(base, max_end)) return false;
-        if (!fn_valid(sd)) return false;
         out.assign(base, base + max_end);
+        WORD copy_ctrl = 0;
+        memcpy(&copy_ctrl, out.data() + 2, 2);
+        if (out[0] != 1 || !(copy_ctrl & 0x8000u)) { out.clear(); return false; }
+        for (int i = 0; i < 4; i++) {
+            DWORD off = 0;
+            memcpy(&off, out.data() + 4 + 4 * i, 4);
+            if (!off) continue;
+            if (off < 20 || (off & 3u) != 0 || (size_t)off >= out.size()) { out.clear(); return false; }
+            size_t avail = out.size() - (size_t)off;
+            if (i < 2) {
+                if (avail < 8 || out[off] != 1 || out[off + 1] > 15 ||
+                    8u + 4u * (size_t)out[off + 1] > avail) { out.clear(); return false; }
+            } else {
+                WORD acl_sz = 0;
+                if (avail < 8) { out.clear(); return false; }
+                memcpy(&acl_sz, out.data() + off + 2, 2);
+                if (acl_sz < 8 || (size_t)acl_sz > avail) { out.clear(); return false; }
+            }
+        }
+        if (!fn_valid(out.data())) { out.clear(); return false; }
         return true;
     }
     /* Absolute SECURITY_DESCRIPTOR: 4-byte header (+ 4-byte pad on x64) + 4 pointers.
-     * Copy locally and zero Sacl/Dacl when their PRESENT bits are clear so downstream helpers never deref them. */
+     * Snapshot header and referenced SID/ACL parts locally so validation and conversion never see guest TOCTOU. */
     constexpr size_t ptr_off = sizeof(void *);
     constexpr size_t abs_sz = 5 * sizeof(void *);
     if (!tt_mem_readable(sd, abs_sz)) return false;
     uint8_t abs_copy[abs_sz];
     memcpy(abs_copy, sd, abs_sz);
-    if (!(ctrl & 0x10u)) memset(abs_copy + ptr_off + 2 * sizeof(void *), 0, sizeof(void *)); /* SE_SACL_PRESENT */
-    if (!(ctrl & 0x04u)) memset(abs_copy + ptr_off + 3 * sizeof(void *), 0, sizeof(void *)); /* SE_DACL_PRESENT */
+    WORD abs_ctrl = 0;
+    memcpy(&abs_ctrl, abs_copy + 2, 2);
+    if (abs_copy[0] != 1 || (abs_ctrl & 0x8000u)) return false;
+    if (!(abs_ctrl & 0x10u)) memset(abs_copy + ptr_off + 2 * sizeof(void *), 0, sizeof(void *)); /* SE_SACL_PRESENT */
+    if (!(abs_ctrl & 0x04u)) memset(abs_copy + ptr_off + 3 * sizeof(void *), 0, sizeof(void *)); /* SE_DACL_PRESENT */
+    std::vector<uint8_t> part_bufs[4];
     for (int i = 0; i < 4; i++) {
         const uint8_t *part = nullptr;
         memcpy(&part, abs_copy + ptr_off + (size_t)i * sizeof(void *), sizeof(part));
         if (!part) continue;
         size_t plen = 0;
         if (!sechost_probe_sid_or_acl(part, i < 2, &plen)) return false;
+        part_bufs[i].assign(part, part + plen);
+        if (i < 2) {
+            if (part_bufs[i][0] != 1 || part_bufs[i][1] > 15 ||
+                8u + 4u * (size_t)part_bufs[i][1] > part_bufs[i].size()) return false;
+        } else {
+            WORD acl_sz = 0;
+            memcpy(&acl_sz, part_bufs[i].data() + 2, 2);
+            if (acl_sz < 8 || (size_t)acl_sz > part_bufs[i].size()) return false;
+        }
+        uint8_t *local_p = part_bufs[i].data();
+        memcpy(abs_copy + ptr_off + (size_t)i * sizeof(void *), &local_p, sizeof(local_p));
     }
     if (!fn_valid(abs_copy)) return false;
     auto fn_make_rel = SAT_API("advapi32", MakeSelfRelativeSD, BOOL, void *, void *, DWORD *);
@@ -4113,13 +4175,21 @@ static HRESULT sat_open_in_browser(std::u16string url, const std::u16string *loc
 static WINAPI HRESULT tt_HlinkFrameNavigate(DWORD flags, void *pbc, void *pibsc, void *pihl_nav, void *pihl_ctx)
 {
     (void)flags; (void)pbc; (void)pibsc; (void)pihl_ctx;
-    /* the hyperlink: a readable object whose vtable reaches GetStringReference */
+    /* the hyperlink: a readable object whose vtable reaches callable GetStringReference (slot 8) */
     void *vt = nullptr;
     if (!pihl_nav || !tt_mem_readable(pihl_nav, sizeof(void *))) return E_INVALIDARG;
     memcpy(&vt, pihl_nav, sizeof(vt));
     if (!vt || !tt_mem_readable(vt, 9 * sizeof(void *))) return E_INVALIDARG;
+    void *fn = nullptr;
+    memcpy(&fn, (const uint8_t *)vt + 8 * sizeof(void *), sizeof(fn));
+    if (!tt_code_callable(fn)) return E_INVALIDARG;
     WCHAR *target = nullptr, *loc = nullptr;
-    HRESULT hr = ((IHlink_sat *)pihl_nav)->GetStringReference(0 /* HLINKGETREF_DEFAULT */, &target, &loc);
+    typedef HRESULT (WINAPI *get_str_ref_t)(void *, DWORD, WCHAR **, WCHAR **);
+    HRESULT hr;
+    {
+        tt::AppCall ac;
+        hr = ((get_str_ref_t)fn)(pihl_nav, 0 /* HLINKGETREF_DEFAULT */, &target, &loc);
+    }
     if (hr < 0) return hr;
     std::u16string t, l;
     bool ok = target && read_wstr(target, 4096, t) && (!loc || read_wstr(loc, 1024, l));
@@ -4298,32 +4368,41 @@ struct colormatchsetup_a {
 static WINAPI BOOL tt_SetupColorMatchingA(colormatchsetup_a *cms)
 {
     if (!cms || !tt_mem_readable(cms, sizeof(colormatchsetup_a)) ||
-        !tt_mem_writable(cms, sizeof(colormatchsetup_a)) ||
-        cms->dwSize != sizeof(colormatchsetup_a) ||
-        cms->dwVersion != 0x0200u /* COLOR_MATCH_VERSION */) {
+        !tt_mem_writable(cms, sizeof(colormatchsetup_a))) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
-    void *apply_cb = ((cms->dwFlags & 0x00000100u /* CMS_USEAPPLYCALLBACK */) && cms->lpfnApplyCallback)
-                     ? cms->lpfnApplyCallback : nullptr;
-    LPARAM apply_lparam = cms->lParamApplyCallback;
+    colormatchsetup_a snap = {};
+    memcpy(&snap, cms, sizeof(snap));
+    if (snap.dwSize != sizeof(colormatchsetup_a) ||
+        snap.dwVersion != 0x0200u /* COLOR_MATCH_VERSION */) {
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return FALSE;
+    }
+    void *apply_cb = ((snap.dwFlags & 0x00000100u /* CMS_USEAPPLYCALLBACK */) && snap.lpfnApplyCallback)
+                     ? snap.lpfnApplyCallback : nullptr;
+    LPARAM apply_lparam = snap.lParamApplyCallback;
     if (apply_cb && !tt_code_callable(apply_cb)) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
-    static const char kSrgb[] = "sRGB Color Space Profile.icm";
-    auto fill_a = [](char *buf, DWORD cc) -> bool {
-        if (!buf || !cc) return true;
-        if (!tt_mem_writable(buf, cc)) return false;
-        if (buf[0] == 0 && cc >= sizeof(kSrgb)) memcpy(buf, kSrgb, sizeof(kSrgb));
-        return true;
+    auto probe_a = [](char *buf, DWORD cc) -> bool {
+        return !buf || !cc || tt_mem_writable(buf, cc);
     };
-    if (!fill_a(cms->pMonitorProfile, cms->ccMonitorProfile) ||
-        !fill_a(cms->pPrinterProfile, cms->ccPrinterProfile) ||
-        !fill_a(cms->pTargetProfile, cms->ccTargetProfile)) {
+    if (!probe_a(snap.pMonitorProfile, snap.ccMonitorProfile) ||
+        !probe_a(snap.pPrinterProfile, snap.ccPrinterProfile) ||
+        !probe_a(snap.pTargetProfile, snap.ccTargetProfile)) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
+    static const char kSrgb[] = "sRGB Color Space Profile.icm";
+    auto fill_a = [](char *buf, DWORD cc) {
+        if (buf && cc && buf[0] == 0 && cc >= sizeof(kSrgb))
+            memcpy(buf, kSrgb, sizeof(kSrgb));
+    };
+    fill_a(snap.pMonitorProfile, snap.ccMonitorProfile);
+    fill_a(snap.pPrinterProfile, snap.ccPrinterProfile);
+    fill_a(snap.pTargetProfile, snap.ccTargetProfile);
     if (apply_cb) {
         typedef BOOL (WINAPI *apply_cb_t)(colormatchsetup_a *, LPARAM);
         tt::AppCall ac;

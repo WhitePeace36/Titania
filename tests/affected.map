@@ -13753,3 +13753,8 @@ src/tooltips.cpp                     ^test_h13_w11b4_ui_ctl_1440\b
 src/syslink.cpp                      ^test_h13_w11b4_ui_ctl_1440\b
 src/kbdlayout.cpp                    ^test_h13_w11b4_ui_ctl_1440\b
 tests/test_h13_w11b4_ui_ctl_1440.c   ^test_h13_w11b4_ui_ctl_1440\b
+
+# test_h13_w11c1_p0_sat_1440: Hunt-13 Wave 11C-1 (H13Z-1, 2, 17-22, 53-55, 65-68)
+src/eat_grouped_sat.cpp              ^test_h13_w11c1_p0_sat_1440\b
+src/p3_adsldpc.cpp                   ^test_h13_w11c1_p0_sat_1440\b
+tests/test_h13_w11c1_p0_sat_1440.c   ^test_h13_w11c1_p0_sat_1440\b
