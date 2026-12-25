@@ -1539,7 +1539,7 @@ static HRESULT read_stream(tt::IUnknown *u, tt::TryBuf &out)
 {
     SvgStream *s = qi_svg_stream(u);
     if (!s) return E_INVALIDARG;
-    char chunk[65536];
+    char chunk[4096];
     HRESULT hr = S_OK;
     {
         tt::AppCall ac;

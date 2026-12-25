@@ -748,7 +748,7 @@ struct TransformedImageSource final : Com<TransformedImageSource, ID2D1Transform
     D2D1_TRANSFORMED_IMAGE_SOURCE_PROPERTIES props;
     TransformedImageSource(ID2D1ImageSource *s, tt::IUnknown *e, const D2D1_TRANSFORMED_IMAGE_SOURCE_PROPERTIES &p) : src(s), fx(e), props(p)
     { src->AddRef(); }
-    void publish(Effect *efx) { live_reg_obj(static_cast<ID2D1TransformedImageSource *>(this), efx, efx, ObjKind::Effect); }
+    void publish(Effect *efx) { live_reg_obj(static_cast<ID2D1TransformedImageSource *>(this), efx, this, ObjKind::Effect); }
     void unpublish() { live_unreg(static_cast<ID2D1TransformedImageSource *>(this)); }
     ~TransformedImageSource() { unpublish(); fx->Release(); src->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override

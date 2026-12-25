@@ -113,7 +113,11 @@ struct Effect final : PropsT<ID2D1Effect> {
     UINT32 u(UINT32 i) const { return entries[i].u[0]; }
     UINT32 precision() const { return entries[desc.count + (P_PRECISION - P_CLSID)].u[0]; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI AddRef() override
+    {
+        if (__builtin_expect(t_qi_top != nullptr, 0)) qi_note_addref(&output);
+        return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL);
+    }
     ULONG WINAPI Release() override;
     bool try_addref()
     {

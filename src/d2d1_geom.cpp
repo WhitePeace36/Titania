@@ -1033,7 +1033,7 @@ template <class D, class I> struct Geom : Com<D, I> {
     {
         core.sync();
         if (!core.is_ready()) return D2DERR_WRONG_STATE;
-        if (!sink || option > 1) return E_INVALIDARG;
+        if (!sink || option > 1 || !tt_probe_com_iface(sink, 10, true)) return E_INVALIDARG;
         emit_path(core.path, xf, option == D2D1_GEOMETRY_SIMPLIFICATION_OPTION_LINES, tol, sink);
         return S_OK;
     }
@@ -1041,13 +1041,13 @@ template <class D, class I> struct Geom : Com<D, I> {
     {
         core.sync();
         if (!core.is_ready()) return D2DERR_WRONG_STATE;
-        if (!sink) return E_INVALIDARG;
+        if (!sink || !tt_probe_com_iface(sink, 5, true)) return E_INVALIDARG;
         Filled a;
         std::vector<D2D1_TRIANGLE> t;
         area(core, xf, tol, a);
         HRESULT hr = tessellate(a, t);
         if (FAILED(hr)) return hr;
-        if (!t.empty()) sink->AddTriangles(t.data(), (UINT32)t.size());
+        if (!t.empty()) { tt::AppCall ac; sink->AddTriangles(t.data(), (UINT32)t.size()); }
         return S_OK;
     }
     /* nothing is written to the sink when the operation fails */
@@ -1055,7 +1055,7 @@ template <class D, class I> struct Geom : Com<D, I> {
     {
         core.sync();
         if (!core.is_ready()) return D2DERR_WRONG_STATE;
-        if (!sink || mode > D2D1_COMBINE_MODE_EXCLUDE) return E_INVALIDARG;
+        if (!sink || mode > D2D1_COMBINE_MODE_EXCLUDE || !tt_probe_com_iface(sink, 10, true)) return E_INVALIDARG;
         Filled a, b;
         std::vector<Poly> loops;
         HRESULT hr = other_area(g, xf, tol, b);
@@ -1070,7 +1070,7 @@ template <class D, class I> struct Geom : Com<D, I> {
     {
         core.sync();
         if (!core.is_ready()) return D2DERR_WRONG_STATE;
-        if (!sink) return E_INVALIDARG;
+        if (!sink || !tt_probe_com_iface(sink, 10, true)) return E_INVALIDARG;
         Filled a;
         std::vector<Poly> loops;
         area(core, xf, tol, a);
@@ -1148,10 +1148,11 @@ template <class D, class I> struct Geom : Com<D, I> {
     }
     HRESULT WINAPI Widen(FLOAT width, ID2D1StrokeStyle *style, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, ID2D1SimplifiedGeometrySink *sink) override
     {
-        if (!sink) return E_INVALIDARG;
+        if (!sink || !tt_probe_com_iface(sink, 10, true)) return E_INVALIDARG;
         std::vector<Poly> polys;
         HRESULT hr = widened(width, style, xf, tol, polys);
         if (FAILED(hr)) return hr;
+        tt::AppCall ac;
         sink->SetFillMode(D2D1_FILL_MODE_WINDING);
         for (const Poly &p : polys) {
             if (p.p.size() < 3) continue;

@@ -134,6 +134,7 @@ typedef struct {
     int armed;
     int addref_ok;
     int release_ok;
+    ID2D1RenderTarget *clear_rt;
 } ReentrantParams;
 
 static HRESULT WINAPI rpar_qi(ReentrantParams *s, REFIID iid, void **out)
@@ -155,9 +156,19 @@ static ULONG WINAPI rpar_release(ReentrantParams *s)
 }
 static FLOAT WINAPI rpar_f0(ReentrantParams *s) { (void)s; return 1.0f; }
 static UINT32 WINAPI rpar_u0(ReentrantParams *s) { (void)s; return 0; }
+static UINT32 WINAPI rpar_rm(ReentrantParams *s)
+{
+    if (s->clear_rt) {
+        ID2D1RenderTarget *rt = s->clear_rt;
+        s->clear_rt = NULL;
+        /* Drop RT::params while draw_text_layout holds its local ComBox copy; ~ComBox must run inside FUnlock! */
+        ID2D1RenderTarget_SetTextRenderingParams(rt, NULL);
+    }
+    return 0;
+}
 static void *g_rpar_vtbl[8] = {
     (void *)rpar_qi, (void *)rpar_addref, (void *)rpar_release,
-    (void *)rpar_f0, (void *)rpar_f0, (void *)rpar_f0, (void *)rpar_u0, (void *)rpar_u0
+    (void *)rpar_f0, (void *)rpar_f0, (void *)rpar_f0, (void *)rpar_u0, (void *)rpar_rm
 };
 
 typedef struct {
@@ -262,7 +273,7 @@ static void test_h9g3(void)
     if (tgt) ID2D1DeviceContext_SetTarget(dc, (ID2D1Image *)tgt);
 
     /* 1b. SetTextRenderingParams & GetTextRenderingParams must invoke AddRef/Release OFF FLock */
-    ReentrantParams rpar = { g_rpar_vtbl, 1, mt, 1, 0, 0 };
+    ReentrantParams rpar = { g_rpar_vtbl, 1, mt, 1, 0, 0, NULL };
     ID2D1RenderTarget_SetTextRenderingParams(rt, (IDWriteRenderingParams *)&rpar);
     CHECK(rpar.addref_ok == 1, "H9G-3 SetTextRenderingParams AddRef off-FLock ok=%d", rpar.addref_ok);
     rpar.addref_ok = 0;
@@ -277,6 +288,60 @@ static void test_h9g3(void)
     CHECK(rpar.release_ok == 1 && rpar.refs == 1,
           "H9G-3 SetTextRenderingParams Release off-FLock ok=%d refs=%ld", rpar.release_ok, rpar.refs);
     ID2D1RenderTarget_GetTextRenderingParams(rt, (IDWriteRenderingParams **)BAD_PTR);
+
+    /* 1b-2 (Finding #2): nested CommandList replay -> SetTextRenderingParams AND draw_text_layout rp.reset()
+     * must drop ALL recursive FLock levels via FUnlock (zero MT deadlock). */
+    {
+        ID2D1CommandList *cl = NULL;
+        if (SUCCEEDED(ID2D1DeviceContext_CreateCommandList(dc, &cl)) && cl && tgt) {
+            ID2D1DeviceContext_SetTarget(dc, (ID2D1Image *)cl);
+            rpar.armed = 0;
+            ID2D1RenderTarget_BeginDraw(rt);
+            ID2D1RenderTarget_SetTextRenderingParams(rt, (IDWriteRenderingParams *)&rpar);
+            ID2D1RenderTarget_Clear(rt, NULL);
+            ID2D1RenderTarget_EndDraw(rt, NULL, NULL);
+            typedef HRESULT (WINAPI *pClClose)(ID2D1CommandList *);
+            ((pClClose)SLOT(cl, 5))(cl);
+            ID2D1DeviceContext_SetTarget(dc, (ID2D1Image *)tgt);
+            ID2D1RenderTarget_SetTextRenderingParams(rt, NULL);
+            rpar.addref_ok = 0; rpar.release_ok = 0; rpar.armed = 1;
+            ID2D1RenderTarget_BeginDraw(rt);
+            ID2D1DeviceContext_DrawImage(dc, (ID2D1Image *)cl, NULL, NULL,
+                                         D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+            hr = ID2D1RenderTarget_EndDraw(rt, NULL, NULL);
+            CHECK(hr == S_OK && rpar.addref_ok == 1 && rpar.release_ok == 1,
+                  "H9G-3 nested CommandList SetTextRenderingParams off-FLock hr=%#lx ar=%d rel=%d",
+                  (unsigned long)hr, rpar.addref_ok, rpar.release_ok);
+            rpar.armed = 0;
+            REL(cl);
+        }
+        /* draw_text_layout: GetRenderingMode clears RT::params so local ComBox drops last ref inside draw_text_layout */
+        IDWriteFactory *dw = NULL;
+        IDWriteTextFormat *tf = NULL;
+        IDWriteTextLayout *tl = NULL;
+        if (SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, &IID_IDWriteFactory, (IUnknown **)&dw)) && dw) {
+            IDWriteFactory_CreateTextFormat(dw, L"Arial", NULL, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+                                            DWRITE_FONT_STRETCH_NORMAL, 12.0f, L"en-us", &tf);
+            if (tf) IDWriteFactory_CreateTextLayout(dw, L"A", 1, tf, 32.0f, 32.0f, &tl);
+        }
+        D2D1_COLOR_F wcol = { 1, 1, 1, 1 };
+        ID2D1SolidColorBrush *wb = NULL;
+        ID2D1RenderTarget_CreateSolidColorBrush(rt, &wcol, NULL, &wb);
+        if (tl && wb && tgt) {
+            rpar.armed = 0; rpar.clear_rt = NULL;
+            ID2D1RenderTarget_SetTextRenderingParams(rt, (IDWriteRenderingParams *)&rpar);
+            rpar.release_ok = 0; rpar.armed = 1; rpar.clear_rt = rt;
+            ID2D1RenderTarget_BeginDraw(rt);
+            D2D1_POINT_2F orig = { 0, 0 };
+            ID2D1RenderTarget_DrawTextLayout(rt, orig, tl, (ID2D1Brush *)wb, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            hr = ID2D1RenderTarget_EndDraw(rt, NULL, NULL);
+            CHECK(hr == S_OK && rpar.clear_rt == NULL && rpar.release_ok == 1 && rpar.refs == 1,
+                  "H9G-3 draw_text_layout rp.reset() off-FLock hr=%#lx rel=%d refs=%ld",
+                  (unsigned long)hr, rpar.release_ok, rpar.refs);
+            rpar.armed = 0;
+        }
+        REL(wb); REL(tl); REL(tf); REL(dw);
+    }
 
     /* 1c. ImageSource::EnsureCached must invoke guest IWICBitmapSource OFF FLock + concurrent double-ensure */
     void *dc3 = NULL;
@@ -418,6 +483,52 @@ static void *g_estr_vtbl[5] = {
     (void *)estr_qi, (void *)estr_addref, (void *)estr_release, (void *)estr_read, (void *)estr_write
 };
 
+typedef struct {
+    ID2D1Factory1 *fac;
+    void *dc5;
+    HRESULT svg_hr;
+    HRESULT mf_hr;
+} SmallStackArg;
+
+static DWORD WINAPI small_stack_stream_worker(LPVOID arg)
+{
+    SmallStackArg *a = (SmallStackArg *)arg;
+    const char *xml = "<svg xmlns='http://www.w3.org/2000/svg'/>";
+    IStream *st = NULL;
+    if (SUCCEEDED(CreateStreamOnHGlobal(NULL, TRUE, &st)) && st) {
+        ULONG written = 0;
+        LARGE_INTEGER z = { { 0 } };
+        IStream_Write(st, xml, (ULONG)strlen(xml), &written);
+        IStream_Seek(st, z, STREAM_SEEK_SET, NULL);
+        typedef HRESULT (WINAPI *pCreateSvg)(void *, IStream *, D2D1_SIZE_F, void **);
+        D2D1_SIZE_F vp = { 16, 16 };
+        void *doc = NULL;
+        a->svg_hr = ((pCreateSvg)SLOT(a->dc5, SLOT_CREATE_SVG_DOC))(a->dc5, st, vp, &doc);
+        REL(doc);
+        REL(st);
+    }
+    /* Minimal valid EMF (88-byte EMR_HEADER + 20-byte EMR_EOF = 108 bytes) */
+    BYTE emf[108];
+    memset(emf, 0, sizeof emf);
+    *(DWORD *)(emf + 0) = 1u;          /* EMR_HEADER */
+    *(DWORD *)(emf + 4) = 88u;         /* nSize */
+    *(DWORD *)(emf + 40) = 0x464d4520u;/* " EMF" */
+    *(DWORD *)(emf + 88) = 14u;        /* EMR_EOF */
+    *(DWORD *)(emf + 92) = 20u;
+    IStream *mst = NULL;
+    if (SUCCEEDED(CreateStreamOnHGlobal(NULL, TRUE, &mst)) && mst) {
+        ULONG written = 0;
+        LARGE_INTEGER z = { { 0 } };
+        IStream_Write(mst, emf, sizeof emf, &written);
+        IStream_Seek(mst, z, STREAM_SEEK_SET, NULL);
+        ID2D1GdiMetafile *mf = NULL;
+        a->mf_hr = ID2D1Factory1_CreateGdiMetafile(a->fac, mst, &mf);
+        REL(mf);
+        REL(mst);
+    }
+    return 0;
+}
+
 static void test_h9g6(void)
 {
     ID3D11Device *d3d_dev = NULL;
@@ -489,7 +600,7 @@ static void test_h9g6(void)
         REL(dc3);
     }
 
-    /* 2d. SVG > 64 MiB stream returns E_OUTOFMEMORY cleanly */
+    /* 2d. SVG > 64 MiB stream returns E_OUTOFMEMORY cleanly + 64 KiB thread stack safety (Finding #3) */
     void *dc5 = NULL;
     IUnknown_QueryInterface((IUnknown *)dc, &IID_ID2D1DeviceContext5_L, &dc5);
     if (dc5) {
@@ -499,6 +610,18 @@ static void test_h9g6(void)
         void *doc = NULL;
         hr = ((pCreateSvg)SLOT(dc5, SLOT_CREATE_SVG_DOC))(dc5, (IStream *)&es2, vp, &doc);
         CHECK(hr == E_OUTOFMEMORY && !doc, "H9G-6 CreateSvgDocument >64MiB hr=%#lx", (unsigned long)hr);
+
+        /* 64 KiB stack thread: 64 KiB stack chunk would trigger STATUS_STACK_OVERFLOW */
+        SmallStackArg sa = { fac, dc5, E_FAIL, E_FAIL };
+        HANDLE th = CreateThread(NULL, 65536, small_stack_stream_worker, &sa, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+        CHECK(th != NULL, "H9G-6 CreateThread(64KiB stack)");
+        if (th) {
+            DWORD w = WaitForSingleObject(th, 5000);
+            CloseHandle(th);
+            CHECK(w == WAIT_OBJECT_0 && sa.svg_hr == S_OK && sa.mf_hr == S_OK,
+                  "H9G-6 64KiB stack stream read w=%lu svg=%#lx mf=%#lx",
+                  (unsigned long)w, (unsigned long)sa.svg_hr, (unsigned long)sa.mf_hr);
+        }
         REL(dc5);
     }
 
@@ -841,7 +964,22 @@ static void test_h9g13(void)
     ID2D1Factory_CreateEllipseGeometry((ID2D1Factory *)fac, &el, &eg);
     if (rg) ID2D1Factory_CreateTransformedGeometry((ID2D1Factory *)fac, (ID2D1Geometry *)rg, &id, &tg);
     CHECK(rg && rrg && eg && tg, "H9G-13 create geometries");
-    if (rg) { ID2D1RectangleGeometry_GetRect(rg, NULL); ID2D1RectangleGeometry_GetRect(rg, (D2D1_RECT_F *)BAD_PTR); }
+    if (rg) {
+        ID2D1RectangleGeometry_GetRect(rg, NULL);
+        ID2D1RectangleGeometry_GetRect(rg, (D2D1_RECT_F *)BAD_PTR);
+        /* Finding #4: 3-slot fake sink to Simplify/Tessellate/CombineWithGeometry/Outline/Widen must not read slot 3+ */
+        CHECK(ID2D1Geometry_Simplify((ID2D1Geometry *)rg, D2D1_GEOMETRY_SIMPLIFICATION_OPTION_LINES, NULL, 0.25f,
+                                     (ID2D1SimplifiedGeometrySink *)&fake3) == E_INVALIDARG, "H9G-13 Simplify(fake3)");
+        CHECK(ID2D1Geometry_Tessellate((ID2D1Geometry *)rg, NULL, 0.25f,
+                                       (ID2D1TessellationSink *)&fake3) == E_INVALIDARG, "H9G-13 Tessellate(fake3)");
+        CHECK(ID2D1Geometry_CombineWithGeometry((ID2D1Geometry *)rg, (ID2D1Geometry *)rg, D2D1_COMBINE_MODE_UNION,
+                                                NULL, 0.25f, (ID2D1SimplifiedGeometrySink *)&fake3) == E_INVALIDARG,
+              "H9G-13 CombineWithGeometry(fake3)");
+        CHECK(ID2D1Geometry_Outline((ID2D1Geometry *)rg, NULL, 0.25f,
+                                    (ID2D1SimplifiedGeometrySink *)&fake3) == E_INVALIDARG, "H9G-13 Outline(fake3)");
+        CHECK(ID2D1Geometry_Widen((ID2D1Geometry *)rg, 2.0f, NULL, NULL, 0.25f,
+                                  (ID2D1SimplifiedGeometrySink *)&fake3) == E_INVALIDARG, "H9G-13 Widen(fake3)");
+    }
     if (rrg) { ID2D1RoundedRectangleGeometry_GetRoundedRect(rrg, NULL); ID2D1RoundedRectangleGeometry_GetRoundedRect(rrg, (D2D1_ROUNDED_RECT *)BAD_PTR); }
     if (eg) { ID2D1EllipseGeometry_GetEllipse(eg, NULL); ID2D1EllipseGeometry_GetEllipse(eg, (D2D1_ELLIPSE *)BAD_PTR); }
     if (tg) {
@@ -998,6 +1136,15 @@ static HRESULT WINAPI imgw_qi(ImgWrapper *s, REFIID iid, void **out)
     if (s->mt) s->worker_ok = check_mt_unlocked(s->mt);
     if (!out) return E_POINTER;
     if (s->mode == 0 && s->inner) return IUnknown_QueryInterface(s->inner, iid, out);
+    if (s->mode == 3 && s->inner) {
+        /* Standard ComPtr copy pattern: QI + AddRef + Release (pins Effect::AddRef QiScope tracking, Finding #1) */
+        HRESULT hr = IUnknown_QueryInterface(s->inner, iid, out);
+        if (SUCCEEDED(hr) && *out) {
+            IUnknown_AddRef((IUnknown *)*out);
+            IUnknown_Release((IUnknown *)*out);
+        }
+        return hr;
+    }
     if (s->mode == 1 && s->inner) { *out = s->inner; return S_OK; } /* hostile non-AddRef */
     *out = NULL;
     return E_NOINTERFACE;
@@ -1065,6 +1212,27 @@ static void test_h9g14(void)
         ((pSetInput)SLOT(fx, 14))(fx, 0, (ID2D1Image *)&forged, TRUE);
         ((pGetInput)SLOT(fx, 16))(fx, 0, &got);
         CHECK(got == NULL, "H9G-14 forged COM rejected got=%p", (void *)got);
+
+        /* Finding #1: delegating ID2D1Effect wrapper doing QI+AddRef+Release (ComPtr copy) must succeed with 0 ref leak */
+        ID2D1Effect *fx_src = NULL;
+        if (SUCCEEDED(ID2D1DeviceContext_CreateEffect(dc, &CLSID_D2D12DAffine_L, &fx_src)) && fx_src) {
+            typedef void (WINAPI *pGetOutput)(ID2D1Effect *, ID2D1Image **);
+            ID2D1Image *fx_out = NULL;
+            ((pGetOutput)SLOT(fx_src, 18))(fx_src, &fx_out);
+            ULONG er0 = get_refcount(fx_src);
+            ImgWrapper eff_wrap = { g_imgw_vtbl, 1, (IUnknown *)fx_src, mt, 3, 0, 0 };
+            ((pSetInput)SLOT(fx, 14))(fx, 0, (ID2D1Image *)&eff_wrap, TRUE);
+            ((pGetInput)SLOT(fx, 16))(fx, 0, &got);
+            CHECK(eff_wrap.qi_calls >= 1 && eff_wrap.worker_ok == 1 && got == fx_out,
+                  "H9G-14 Effect ComPtr-copy wrapper SetInput qi=%ld worker=%d got=%p out=%p",
+                  eff_wrap.qi_calls, eff_wrap.worker_ok, (void *)got, (void *)fx_out);
+            REL(got);
+            ((pSetInput)SLOT(fx, 14))(fx, 0, NULL, TRUE);
+            CHECK(get_refcount(fx_src) == er0, "H9G-14 Effect wrapper refcount leak %lu != %lu",
+                  get_refcount(fx_src), er0);
+            REL(fx_out);
+            REL(fx_src);
+        }
     }
 
     REL(fx); REL(bmp); REL(dc); REL(dev); REL(mt); REL(fac); REL(dxgi); REL(d3d_ctx); REL(d3d_dev);

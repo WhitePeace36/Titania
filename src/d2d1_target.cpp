@@ -1294,11 +1294,18 @@ void RT::draw_text_layout(D2D1_POINT_2F origin, IDWriteTextLayout *layout, ID2D1
     auto rp = params;
     if (rp && tt_probe_com_iface(rp.get(), 8, true)) {
         int rm;
-        { FUnlock u(factory); tt::AppCall ac; rm = d3d::call<int>(rp.get(), 7 /* IDWriteRenderingParams::GetRenderingMode */); }
+        {
+            FUnlock u(factory);
+            { tt::AppCall ac; rm = d3d::call<int>(rp.get(), 7 /* IDWriteRenderingParams::GetRenderingMode */); }
+            rp.reset();
+        }
         bool bad = (text_aa == 1 /* CLEARTYPE */ && (rm == 1 /* ALIASED */ || rm == 6 /* OUTLINE */))
                 || (text_aa == 2 /* GRAYSCALE */ && rm == 1 /* ALIASED */)
                 || (text_aa == 3 /* ALIASED */ && rm >= 2 && rm <= 5 /* CLEARTYPE_* */);
         if (bad) { set_error(E_INVALIDARG); return; }
+    } else if (rp) {
+        FUnlock u(factory);
+        rp.reset();
     }
     auto *r = new (std::nothrow) TextRenderer(this, b, options);
     if (!r) { set_error(E_OUTOFMEMORY); return; }
@@ -1700,7 +1707,6 @@ template <class I> struct RTFront : I {
         rc = &v_;
         auto bp_ = pin_brush(b);
         RTL;
-        if (!rc) { r->set_error(E_INVALIDARG); return; }
         RECORD(rectangle(*rc, b, w, s));
         if ((rc->left == rc->right || rc->top == rc->bottom) && !s && fabsf(w) > 0) {
             float hw = fabsf(w) * 0.5f;
@@ -1721,7 +1727,6 @@ template <class I> struct RTFront : I {
         rc = &v_;
         auto bp_ = pin_brush(b);
         RTL;
-        if (!rc) { r->set_error(E_INVALIDARG); return; }
         r->fill_rect(*rc, b);
     }
     /* a command sink only knows geometries */
@@ -1743,7 +1748,6 @@ template <class I> struct RTFront : I {
         rr = &v_;
         auto bp_ = pin_brush(b);
         RTL;
-        if (!rr) { r->set_error(E_INVALIDARG); return; }
         RECORD_SHAPE(rr, nullptr, false, b, w, s);
         if ((rr->rect.left == rr->rect.right || rr->rect.top == rr->rect.bottom) && !s && fabsf(w) > 0) {
             float hw = fabsf(w) * 0.5f;
@@ -1781,7 +1785,6 @@ template <class I> struct RTFront : I {
         rr = &v_;
         auto bp_ = pin_brush(b);
         RTL;
-        if (!rr) { r->set_error(E_INVALIDARG); return; }
         RECORD_SHAPE(rr, nullptr, true, b, 0, nullptr);
         if (r->draw_shape(*rr, b, -1, nullptr)) return;
         Path p;
@@ -1797,7 +1800,6 @@ template <class I> struct RTFront : I {
         e = &v_;
         auto bp_ = pin_brush(b);
         RTL;
-        if (!e) { r->set_error(E_INVALIDARG); return; }
         RECORD_SHAPE(nullptr, e, false, b, w, s);
         if ((e->radiusX == 0 || e->radiusY == 0) && !s && fabsf(w) > 0) {
             float hw = fabsf(w) * 0.5f, rx = fabsf(e->radiusX), ry = fabsf(e->radiusY);
@@ -1828,7 +1830,6 @@ template <class I> struct RTFront : I {
         e = &v_;
         auto bp_ = pin_brush(b);
         RTL;
-        if (!e) { r->set_error(E_INVALIDARG); return; }
         RECORD_SHAPE(nullptr, e, true, b, 0, nullptr);
         if (r->draw_shape(ellipse_rr(*e), b, -1, nullptr)) return;
         Path p;
@@ -1932,12 +1933,14 @@ template <class I> struct RTFront : I {
     UINT32 WINAPI TT_NOSP GetAntialiasMode() override { return r->aa; }
     void WINAPI TT_NOSP SetTextAntialiasMode(UINT32 m) override { RTL; if (m <= 3) r->text_aa = m; }
     UINT32 WINAPI TT_NOSP GetTextAntialiasMode() override { return r->text_aa; }
-    /* params may be the program's object: ComBox pins atomically under FLock; AddRef/Release run off-lock under AppCall */
+    /* params may be the program's object: ComBox pins atomically under FLock; AddRef/Release run off-lock under AppCall
+     * (FUnlock also drops nested FLock when called from CommandList replay inside DrawImage). */
     void WINAPI TT_NOSP SetTextRenderingParams(IDWriteRenderingParams *p) override
     {
-        auto next = p ? tt::ComBox<IDWriteRenderingParams>::retain(p) : tt::ComBox<IDWriteRenderingParams>{};
-        tt::ComBox<IDWriteRenderingParams> old;
+        tt::ComBox<IDWriteRenderingParams> next, old;
+        if (p) { FUnlock u(r->factory); next = tt::ComBox<IDWriteRenderingParams>::retain(p); }
         { RTL; old = std::move(r->params); r->params = std::move(next); }
+        if (old) { FUnlock u(r->factory); old.reset(); }
     }
     void WINAPI TT_NOSP GetTextRenderingParams(IDWriteRenderingParams **p) override
     {

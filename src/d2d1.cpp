@@ -689,10 +689,21 @@ Pin<BrushCore> brush_core(ID2D1Brush *b)
 }
 /* a brush of its own with the same properties (the application may change or release the original) */
 bool is_image(ID2D1Image *img) { return bitmap_of(img) || list_of(img) || effect_of(img) || is_custom_effect(img) || image_source_bitmap(img, nullptr, nullptr) == S_OK; }
+/* Atomically pins img in live_map if it is any live Titania image kind; caller owns the returned ref. */
+static bool live_pin_image_direct(ID2D1Image *img)
+{
+    static const ObjKind kinds[] = {
+        ObjKind::Bitmap, ObjKind::CommandList, ObjKind::Effect, ObjKind::CustomEffect, ObjKind::ImageSource
+    };
+    LiveEntry e{};
+    for (ObjKind k : kinds)
+        if (live_pin_raw(img, k, &e)) return true;
+    return false;
+}
 ID2D1Image *image_retain_or_qi(ID2D1Image *img)
 {
     if (!img) return nullptr;
-    if (is_image(img)) { img->AddRef(); return img; }
+    if (live_pin_image_direct(img)) return img;
     if (t_flock_factory || !tt_probe_com_iface(img, 3, true)) return nullptr;
     QiScope scope{ nullptr, nullptr, nullptr, 0 };
     void *raw = nullptr;
@@ -1223,7 +1234,7 @@ HRESULT WINAPI Factory::CreateGdiMetafile(tt::IUnknown *stream, tt::IUnknown **o
             if (FAILED(stream->QueryInterface(IID_IStream_, (void **)&s)) || !s) return E_INVALIDARG;
         }
         if (!tt_probe_com_iface(s, 5, true)) { s->Release(); return E_INVALIDARG; }
-        BYTE chunk[65536];
+        BYTE chunk[4096];
         for (;;) {
             if (raw.size() >= (64u << 20)) { read_hr = E_OUTOFMEMORY; break; }
             ULONG got = 0;

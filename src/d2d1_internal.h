@@ -93,7 +93,7 @@ template <class T> struct FallibleVec {
         n_ = k;
         return true;
     }
-    bool copy_from(const FallibleVec &o) { return assign(o.p_, o.n_); }
+    bool copy_from(const FallibleVec &o) { if (this == &o) return true; return assign(o.p_, o.n_); }
 };
 
 /* ---- GUIDs ---- */
@@ -853,32 +853,39 @@ struct FLock {
     FLock(const FLock &) = delete;
     FLock &operator=(const FLock &) = delete;
 };
-/* drops the factory lock around calls of application code; the FLock's unwind entry is disarmed meanwhile, so that a
- * fault unwinding out of here does not unlock (the caller's ID2D1Multithread::Enter) a second time */
+/* drops ALL recursive levels of the factory lock around calls of application code; all of f's unwind entries are
+ * disarmed meanwhile so a fault unwinding out of here never unlocks the caller's ID2D1Multithread::Enter a second time */
 struct FUnlock {
     Factory *f;
     Factory *prev_f = nullptr;
-    int at = -1;
-    explicit FUnlock(Factory *f_) : f(f_ && f_->mt ? f_ : nullptr)
+    uint32_t saved_depth = 0;
+    uint32_t mask = 0;
+    explicit FUnlock(Factory *f_) : f(f_ && f_->mt && t_flock_factory == f_ ? f_ : nullptr)
     {
         if (!f) return;
-        for (unsigned i = std::min(tt_unwind_locks.n, (unsigned)(sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e)); i--;)
-            if (tt_unwind_locks.e[i].obj == f) { tt_unwind_locks.e[i].obj = nullptr; at = (int)i; break; }
+        static_assert(sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e <= 32);
+        unsigned lim = std::min(tt_unwind_locks.n, (unsigned)(sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e));
+        for (unsigned i = 0; i < lim; i++)
+            if (tt_unwind_locks.e[i].obj == f) { tt_unwind_locks.e[i].obj = nullptr; mask |= 1u << i; }
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
         prev_f = t_flock_factory;
-        bool zero = --f->flock_depth == 0;
-        t_flock_factory = zero ? nullptr : f;
-        if (zero && !f->dropped_faces.empty()) f->unlock_release_faces();
-        else pthread_mutex_unlock(&f->lock);
+        saved_depth = f->flock_depth;
+        f->flock_depth = 0;
+        t_flock_factory = nullptr;
+        for (uint32_t k = 1; k < saved_depth; k++) pthread_mutex_unlock(&f->lock);
+        if (saved_depth) {
+            if (!f->dropped_faces.empty()) f->unlock_release_faces();
+            else pthread_mutex_unlock(&f->lock);
+        }
     }
     ~FUnlock()
     {
         if (!f) return;
-        pthread_mutex_lock(&f->lock);
-        f->flock_depth++;
+        for (uint32_t k = 0; k < saved_depth; k++) pthread_mutex_lock(&f->lock);
+        f->flock_depth = saved_depth;
         t_flock_factory = prev_f;
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        if (at >= 0) tt_unwind_locks.e[at].obj = f;
+        for (uint32_t m = mask; m; m &= m - 1) tt_unwind_locks.e[__builtin_ctz(m)].obj = f;
     }
     FUnlock(const FUnlock &) = delete;
     FUnlock &operator=(const FUnlock &) = delete;
