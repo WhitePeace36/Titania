@@ -19,6 +19,7 @@
 #include "util/file_url.h"
 #include "util/filetime.h"
 #include "util/flock_ns.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/io_threads.h"
@@ -1250,25 +1251,31 @@ public:
         return qi(*p, out, { &IID_IBackgroundCopyJob_, &IID_IBackgroundCopyJob2_, &IID_IBackgroundCopyJob3_,
                              &IID_IBackgroundCopyJob4_, &IID_IBackgroundCopyJob5_ });
     }
+    static constexpr ULONG kMaxBitsFileSet_ = 65536u;
     HRESULT WINAPI AddFileSet(ULONG cFileCount, BG_FILE_INFO_ *pFileSet) override
     {
         if (cFileCount == 0) return S_OK;
         size_t bytes = 0;
         if (!pFileSet || !tt::checked_mul((size_t)cFileCount, sizeof(*pFileSet), &bytes) || !tt_mem_readable(pFileSet, bytes))
             return E_INVALIDARG;
-        std::vector<std::pair<std::u16string, std::u16string>> entries;
-        entries.reserve(cFileCount);
+        if (cFileCount > kMaxBitsFileSet_) return E_OUTOFMEMORY;
+        struct Entry { std::u16string remote, local; };
+        std::unique_ptr<Entry[]> entries(new (std::nothrow) Entry[cFileCount]);
+        if (!entries) return E_OUTOFMEMORY;
         for (ULONG i = 0; i < cFileCount; i++) {
-            std::u16string r, loc;
-            if (!probe_u16(pFileSet[i].RemoteName, r) || r.empty() || !probe_u16(pFileSet[i].LocalName, loc) || !full_path(loc))
+            BG_FILE_INFO_ info{};
+            if (!tt_peek_copy(&info, &pFileSet[i], sizeof(info))) return E_INVALIDARG;
+            if (!probe_u16(info.RemoteName, entries[i].remote) || entries[i].remote.empty() ||
+                !probe_u16(info.LocalName, entries[i].local) || !full_path(entries[i].local))
                 return E_INVALIDARG;
-            entries.emplace_back(std::move(r), std::move(loc));
         }
         return bits_mutate_job(*data_, [&](JobData &j) -> HRESULT {
-            for (auto &e : entries) {
+            if (j.files.size() > kMaxBitsFileSet_ || cFileCount > kMaxBitsFileSet_ - j.files.size())
+                return E_OUTOFMEMORY;
+            for (ULONG i = 0; i < cFileCount; i++) {
                 auto f = std::make_shared<FileData>();
-                f->remote_url = std::move(e.first);
-                f->local_name = std::move(e.second);
+                f->remote_url = std::move(entries[i].remote);
+                f->local_name = std::move(entries[i].local);
                 j.files.push_back(std::move(f));
             }
             return S_OK;

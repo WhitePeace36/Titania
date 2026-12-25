@@ -24,6 +24,7 @@
 #include "util/com_alloc.h"
 #include "util/guid.h"
 #include "util/oleaut_decl.h"
+#include <new>
 #include <pthread.h>
 #include <string>
 #include <unistd.h>
@@ -74,11 +75,11 @@ const Type T_I1 = mk(K_I1, 1), T_I2 = mk(K_I2, 2), T_I4 = mk(K_I4, 4), T_I8 = mk
            T_DECIMAL = mk(K_FLAT, 16);
 
 /* type nodes made at run time live as long as the process (descriptions are cached) */
-Type *newtype(const Type &t) { return new Type(t); }
-const Type *ptr_to(const Type *sub, bool unique = false) { Type t = mk(K_PTR, PTR); t.sub = sub; t.unique = unique; return newtype(t); }
+Type *newtype(const Type &t) { return new (std::nothrow) Type(t); }
+const Type *ptr_to(const Type *sub, bool unique = false) { if (!sub) return nullptr; Type t = mk(K_PTR, PTR); t.sub = sub; t.unique = unique; return newtype(t); }
 const Type *iface(const GUID *iid) { Type t = mk(K_IFACE, PTR); t.iid = iid; return newtype(t); }
 const Type *iface_is(int16_t param) { Type t = mk(K_IFACE, PTR); t.iid_is.src = param; return newtype(t); }
-const Type *carray(const Type *sub, int16_t param, bool deref = false) { Type t = mk(K_CARRAY, PTR); t.sub = sub; t.size_is.src = param; t.size_is.deref = deref; return newtype(t); }
+const Type *carray(const Type *sub, int16_t param, bool deref = false) { if (!sub) return nullptr; Type t = mk(K_CARRAY, PTR); t.sub = sub; t.size_is.src = param; t.size_is.deref = deref; return newtype(t); }
 }
 
 /* ================================================================== serialisation */
@@ -558,13 +559,27 @@ Method method(std::initializer_list<P> ps)
 {
     Method m;
     m.n = (uint16_t)ps.size();
-    m.p = m.n ? new Param[m.n] : nullptr;
+    if (m.n) {
+        m.p = new (std::nothrow) Param[m.n];
+        if (!m.p) { m.n = 0; return m; }
+    }
     int i = 0;
-    for (const P &x : ps) m.p[i++] = Param{ x.t, x.in, x.out, 0, 0, 0 };
+    for (const P &x : ps) {
+        if (!x.t) { delete[] m.p; m.p = nullptr; m.n = 0; return m; }
+        m.p[i++] = Param{ x.t, x.in, x.out, 0, 0, 0 };
+    }
     layout(m);
     return m;
 }
-Iface *iface_new(const GUID &iid, uint32_t n) { Iface *f = new Iface; f->iid = iid; f->nmethods = n; f->m = new Method[n](); return f; }
+Iface *iface_new(const GUID &iid, uint32_t n)
+{
+    Iface *f = new (std::nothrow) Iface;
+    if (!f) return nullptr;
+    f->iid = iid; f->nmethods = n;
+    f->m = n ? new (std::nothrow) Method[n]() : nullptr;
+    if (n && !f->m) { delete f; return nullptr; }
+    return f;
+}
 /* the i386 argument bytes (this included) of slots first.. that have no description: their proxies
  * return E_NOTIMPL and must pop what the caller pushed (review 103 F2) */
 void stack_sizes(Iface *f, uint32_t first, std::initializer_list<uint16_t> bytes)
@@ -627,13 +642,15 @@ Iface *builtin(const GUID &iid)
     if (iid == IID_IUnknown) return iface_new(iid, 3);
     if (iid == IID_IClassFactory) {
         Iface *f = iface_new(iid, 5);
+        if (!f) return nullptr;
         f->m[3] = method({ { unk, I, 0 }, { refiid(), I, 0 }, { ptr_to(iface_is(1)), 0, O } });
         f->m[4] = method({ { &T_I4, I, 0 } });
         return f;
     }
-    if (iid == IID_IDispatch_) { Iface *f = iface_new(iid, 7); dispatch_methods(f); return f; }
+    if (iid == IID_IDispatch_) { Iface *f = iface_new(iid, 7); if (f) dispatch_methods(f); return f; }
     if (iid == IID_IPersist_o || iid == IID_IPersistStream_o) {
         Iface *f = iface_new(iid, iid == IID_IPersist_o ? 4 : 8);
+        if (!f) return nullptr;
         f->m[3] = method({ { ptr_to(&T_GUID), 0, O } });                                 /* GetClassID */
         if (iid == IID_IPersist_o) return f;
         f->m[4] = method({});                                                            /* IsDirty */
@@ -647,6 +664,7 @@ Iface *builtin(const GUID &iid)
         bool stm = iid == IID_IStream_o;
         const Type *opt_i4 = ptr_to(&T_I4, true), *opt_i8 = ptr_to(&T_I8, true);
         Iface *f = iface_new(iid, stm ? 14 : 5);
+        if (!f) return nullptr;
         f->m[3] = method({ { carray(&T_I1, 1), 0, O }, { &T_I4, I, 0 }, { opt_i4, 0, O } });   /* Read */
         f->m[4] = method({ { carray(&T_I1, 1), I, 0 }, { &T_I4, I, 0 }, { opt_i4, 0, O } });   /* Write */
         if (!stm) return f;
@@ -683,12 +701,14 @@ Iface *builtin(const GUID &iid)
     }
     if (iid == IID_IConnectionPointContainer_) {
         Iface *f = iface_new(iid, 5);
+        if (!f) return nullptr;
         f->m[3] = method({ { ptr_to(unk), 0, O } });                                     /* EnumConnectionPoints: IEnumConnectionPoints as IUnknown */
         f->m[4] = method({ { refiid(), I, 0 }, { ptr_to(iface(&IID_IConnectionPoint_)), 0, O } });
         return f;
     }
     if (iid == IID_IConnectionPoint_) {
         Iface *f = iface_new(iid, 8);
+        if (!f) return nullptr;
         f->m[3] = method({ { ptr_to(&T_GUID), 0, O } });
         f->m[4] = method({ { ptr_to(iface(&IID_IConnectionPointContainer_)), 0, O } });
         f->m[5] = method({ { unk, I, 0 }, { out_i4(), 0, O } });
@@ -699,6 +719,7 @@ Iface *builtin(const GUID &iid)
     if (iid == IID_IEnumVARIANT_ || iid == IID_IEnumUnknown_) {
         bool var = iid == IID_IEnumVARIANT_;
         Iface *f = iface_new(iid, 7);
+        if (!f) return nullptr;
         f->m[3] = method({ { &T_I4, I, 0 }, { carray(var ? &T_VARIANT : unk, 0), 0, O }, { ptr_to(&T_I4, true), 0, O } });
         f->m[4] = method({ { &T_I4, I, 0 } });
         f->m[5] = method({});
@@ -707,11 +728,13 @@ Iface *builtin(const GUID &iid)
     }
     if (iid == IID_IServiceProvider_) {
         Iface *f = iface_new(iid, 4);
+        if (!f) return nullptr;
         f->m[3] = method({ { refiid(), I, 0 }, { refiid(), I, 0 }, { ptr_to(iface_is(1)), 0, O } });
         return f;
     }
     if (iid == IID_IOleWindow_ || iid == IID_IShellBrowser_ || iid == IID_IShellView_) {
         Iface *f = iface_new(iid, iid == IID_IOleWindow_ ? 5 : iid == IID_IShellBrowser_ ? 18 : 16);
+        if (!f) return nullptr;
         f->m[3] = method({ { ptr_to(&T_PTRINT), 0, O } });                               /* GetWindow */
         f->m[4] = method({ { &T_I4, I, 0 } });                                            /* ContextSensitiveHelp */
         if (iid == IID_IShellBrowser_) {
@@ -733,6 +756,7 @@ Iface *builtin(const GUID &iid)
     }
     if (iid == IID_IShellWindows_) {
         Iface *f = iface_new(iid, 18);
+        if (!f) return nullptr;
         dispatch_methods(f);
         const Type *vptr = ptr_to(&T_VARIANT, true);
         f->m[7] = method({ { out_i4(), 0, O } });                                                       /* get_Count */
@@ -776,6 +800,7 @@ Iface *builtin(const GUID &iid)
         };
         static const Type ta = { .kind = K_STRUCT, .mem = sizeof(TYPEATTR_o), .align = PTR, .count = 17, .fields = taf };
         Iface *f = iface_new(iid, 22);
+        if (!f) return nullptr;
         f->m[3] = method({ { ptr_to(ptr_to(&ta, true)), 0, O } });                       /* GetTypeAttr */
         stack_sizes(f, 4, { 8, 12, 12, 20, 12, 12, 16, 32, 24, 24, 12, 16, 16, 12, 12 });
         stack_sizes(f, 19, { 8, 8, 8 }); /* ReleaseTypeAttr ([local] in proxy_call), ReleaseFuncDesc, ReleaseVarDesc */
@@ -783,6 +808,7 @@ Iface *builtin(const GUID &iid)
     }
     if (iid == IID_IShellFolderViewDual_ || iid == IID_IShellFolderViewDual2_ || iid == IID_IShellFolderViewDual3_) {
         Iface *f = iface_new(iid, iid == IID_IShellFolderViewDual_ ? 16 : iid == IID_IShellFolderViewDual2_ ? 19 : 28);
+        if (!f) return nullptr;
         dispatch_methods(f);
         f->m[7] = method({ { ptr_to(disp), 0, O } });                                   /* get_Application */
         f->m[8] = method({ { ptr_to(disp), 0, O } });                                   /* get_Parent */
@@ -796,12 +822,15 @@ Iface *builtin(const GUID &iid)
     }
     if (iid == IID_IWebBrowser2_) {
         Iface *f = iface_new(iid, 71);
+        if (!f) return nullptr;
         dispatch_methods(f);
         f->m[12] = method({});                                                           /* Refresh */
         f->m[15] = method({ { ptr_to(disp), 0, O } });                                   /* get_Application */
         f->m[16] = method({ { ptr_to(disp), 0, O } });                                   /* get_Parent */
         f->m[17] = method({ { ptr_to(disp), 0, O } });                                   /* get_Container */
         f->m[18] = method({ { ptr_to(disp), 0, O } });                                   /* get_Document */
+        f->m[34] = method({ { &T_BSTR, I, 0 }, { &T_VARIANT, I, 0 } });                  /* PutProperty */
+        f->m[35] = method({ { &T_BSTR, I, 0 }, { ptr_to(&T_VARIANT), 0, O } });          /* GetProperty */
         f->m[37] = method({ { ptr_to(&T_PTRINT), 0, O } });                              /* get_HWND */
         stack_sizes(f, 7, { 4, 4, 4, 4, 24 });
         stack_sizes(f, 13, { 8, 4 });
@@ -812,6 +841,7 @@ Iface *builtin(const GUID &iid)
     }
     if (iid == IID_IShellDispatch_ || iid == IID_IShellDispatch2_) {
         Iface *f = iface_new(iid, iid == IID_IShellDispatch_ ? 30 : 39);
+        if (!f) return nullptr;
         dispatch_methods(f);
         f->m[7] = method({ { ptr_to(disp), 0, O } });                                   /* get_Application */
         f->m[8] = method({ { ptr_to(disp), 0, O } });                                   /* get_Parent */
@@ -845,6 +875,7 @@ Iface *from_proxy_dll(const GUID &iid, const GUID &psclsid)
     tt::IUnknown *ps = nullptr;
     if (tt_co_get_class_object(psclsid, 1 /* CLSCTX_INPROC_SERVER */, IID_IPSFactoryBuffer, (void **)&ps) < 0 || !ps) return nullptr;
     Iface *f = iface_new(iid, 3);
+    if (!f) { ps->Release(); return nullptr; }
     f->ps = ps;
     return f;
 }
@@ -964,7 +995,9 @@ const Type *tlb_href(Tlb &t, int32_t href, bool byptr, int depth, bool is_param 
                 if (flags & 0x10000) {
                     GUID *g = new (std::nothrow) GUID{};
                     if (!g) return nullptr;
-                    if (t.guid(t.i32(ii + 8), g)) return iface(g);
+                    if (t.guid(t.i32(ii + 8), g)) {
+                        if (const Type *itf = iface(g)) return itf;
+                    }
                     delete g;
                 }
             }
@@ -985,7 +1018,9 @@ const Type *tlb_href(Tlb &t, int32_t href, bool byptr, int depth, bool is_param 
         GUID *g = new (std::nothrow) GUID{};
         if (!g) return nullptr;
         if (!t.guid(t.i32(ti + 0x2c), g)) { delete g; return nullptr; }
-        return iface(g);
+        const Type *itf = iface(g);
+        if (!itf) { delete g; return nullptr; }
+        return itf;
     }
     case 5: {                                                           /* TKIND_COCLASS: default non-source interface */
         if (!byptr && !is_param) return nullptr;
@@ -1014,11 +1049,13 @@ const Type *tlb_href(Tlb &t, int32_t href, bool byptr, int depth, bool is_param 
         if (it != t.memo.end()) return it->second == &T_BUSY ? nullptr : it->second;   /* a cycle: not marshallable */
         t.memo[href | 0x40000000] = &T_BUSY;
         int nvars = (int)((uint32_t)t.i32(ti + 0x18) >> 16);
-        size_t rec = (size_t)t.i32(ti + 4) + 4;
+        int32_t rec_off = t.i32(ti + 4);
         uint32_t size = (uint32_t)t.i32(ti + 0x50);
-        if (size > (1u << 20) || nvars > 4096) { t.memo[href | 0x40000000] = nullptr; return nullptr; }
+        if (size > (1u << 20) || nvars > 4096 || (nvars > 0 && rec_off < 0)) { t.memo[href | 0x40000000] = nullptr; return nullptr; }
+        size_t rec = (size_t)rec_off + 4;
         Type rt; rt.kind = K_STRUCT; rt.mem = size; rt.align = PTR;
-        Field *ff = new Field[nvars ? nvars : 1];
+        Field *ff = new (std::nothrow) Field[nvars ? nvars : 1];
+        if (!ff) { t.memo[href | 0x40000000] = nullptr; return nullptr; }
         bool flat = true, good = true;
         for (int i = 0; i < nvars && good; i++) {
             int32_t len = t.i32(rec) & 0xFFFF;
@@ -1034,8 +1071,19 @@ const Type *tlb_href(Tlb &t, int32_t href, bool byptr, int depth, bool is_param 
             rec += (size_t)len;
         }
         const Type *res = nullptr;
-        if (good) { rt.count = (uint32_t)nvars; rt.fields = ff; res = flat ? newtype(mk(K_FLAT, rt.mem)) : newtype(rt); }
-        else delete[] ff;
+        if (good) {
+            if (flat) {
+                delete[] ff;
+                res = newtype(mk(K_FLAT, rt.mem));
+            } else {
+                rt.count = (uint32_t)nvars;
+                rt.fields = ff;
+                res = newtype(rt);
+                if (!res) delete[] ff;
+            }
+        } else {
+            delete[] ff;
+        }
         t.memo[href | 0x40000000] = res;
         return res;
     }
@@ -1105,11 +1153,14 @@ const Type *tlb_type(Tlb &t, int32_t td, bool byptr, int depth, bool is_param)
             st.mem = (uint32_t)(total * el->mem);
             st.align = el->align;
             st.count = (uint32_t)total;
-            Field *ff = new Field[total];
+            Field *ff = new (std::nothrow) Field[total];
+            if (!ff) return nullptr;
             for (uint64_t k = 0; k < total; k++) ff[k] = { el, (uint32_t)(k * el->mem) };
             st.fields = ff;
             arr = newtype(st);
+            if (!arr) { delete[] ff; return nullptr; }
         }
+        if (!arr) return nullptr;
         return is_param ? ptr_to(arr) : arr;
     }
     case VT_USERDEFINED: return td < 0 ? nullptr : tlb_href(t, ref, byptr, depth + 1, is_param);
@@ -1188,7 +1239,9 @@ bool tlb_iface(Tlb &t, int idx, Iface *f, int depth)
         } else if (base % 0x64 == 0 && base / 0x64 < t.ntypes && !tlb_iface(t, base / 0x64, f, depth + 1)) return false;
     } else if (kind == 4) dispatch_methods(f);
     int nfuncs = t.i32(ti + 0x18) & 0xFFFF;
-    size_t rec = (size_t)t.i32(ti + 4) + 4;
+    int32_t rec_off = t.i32(ti + 4);
+    if (nfuncs > 0 && rec_off < 0) return false;
+    size_t rec = (size_t)rec_off + 4;
     uint32_t vsize = t.syskind == 3 ? 8 : 4;
     for (int i = 0; i < nfuncs; i++) {
         int32_t len = t.i32(rec) & 0xFFFF;
@@ -1196,12 +1249,14 @@ bool tlb_iface(Tlb &t, int idx, Iface *f, int depth)
         uint32_t slot = t.u16(rec + 12) / vsize;
         int nargs = t.u16(rec + 20);
         int32_t fkccic = t.i32(rec + 16);
-        if ((fkccic & 7) == 4 /* FUNC_DISPATCH */) { rec += len; continue; }
+        if ((fkccic & 7) == 4 /* FUNC_DISPATCH */) { rec += (size_t)len; continue; }
+        if ((size_t)nargs * 12 > (size_t)len - 24) return false;
         size_t pi = rec + (size_t)len - (size_t)nargs * 12;
         if (slot < f->nmethods && slot >= 3) {
             Method m;
             m.n = (uint16_t)nargs;
-            m.p = new Param[nargs ? nargs : 1];
+            m.p = new (std::nothrow) Param[nargs ? nargs : 1];
+            if (!m.p) return false;
             bool good = true;
             uint32_t bytes = PTR;   /* this */
             for (int a = 0; a < nargs; a++) {   /* the argument bytes first: they are needed even when a type is not marshallable */
@@ -1214,7 +1269,10 @@ bool tlb_iface(Tlb &t, int idx, Iface *f, int depth)
                 const Type *pt = tlb_type(t, t.i32(pi + a * 12), false, 0, true);
                 if (!pt) { good = false; break; }
                 bool out = pflags & 0x2, in = (pflags & 0x1) || !out;
-                if (out && pt->kind == K_PTR && pt->unique) pt = ptr_to(pt->sub);   /* a top-level [out] pointer is a reference pointer */
+                if (out && pt->kind == K_PTR && pt->unique) {
+                    pt = ptr_to(pt->sub);   /* a top-level [out] pointer is a reference pointer */
+                    if (!pt) { good = false; break; }
+                }
                 m.p[a] = Param{ pt, (uint8_t)in, (uint8_t)out, 0, 0, 0 };
             }
             if (good) { layout(m); f->m[slot] = m; }
@@ -1326,7 +1384,13 @@ Iface *from_typelib(const GUID &iid)
     if ((t.i32(ti + 0x30) & 0x40) == 0 && kind == 4) n = 7;
     if (n < 3 || n > 1024) n = n < 3 ? 7 : 1024;
     Iface *f = iface_new(iid, n);
-    if (!tlb_iface(t, idx, f, 0)) { TT_TRACE("orpc: type library interface {%08x-...} not supported\n", iid.d1); return nullptr; }
+    if (!f) return nullptr;
+    if (!tlb_iface(t, idx, f, 0)) {
+        TT_TRACE("orpc: type library interface {%08x-...} not supported\n", iid.d1);
+        delete[] f->m;
+        delete f;
+        return nullptr;
+    }
     return f;
 }
 }
@@ -1345,7 +1409,8 @@ const Iface *orpc::lookup(const GUID &iid)
 {
     {
         tt::ScopedLock l(cache_lock);
-        if (!cache) cache = new std::vector<CacheEntry>;
+        if (!cache) cache = new (std::nothrow) std::vector<CacheEntry>;
+        if (!cache) return nullptr;
         for (const CacheEntry &e : *cache) if (e.iid == iid) return e.f;
     }
     /* outside the lock: loading a proxy DLL runs its code, a base interface recurses */
@@ -1365,7 +1430,7 @@ const Iface *orpc::lookup(const GUID &iid)
         }
         if (have && !(ps == CLSID_PSOAInterface) && !(ps == CLSID_PSDispatch)) f = from_proxy_dll(iid, ps);
         if (!f) f = from_typelib(iid);
-        if (!f && have && ps == CLSID_PSDispatch) { f = iface_new(iid, 7); dispatch_methods(f); }   /* a dispinterface */
+        if (!f && have && ps == CLSID_PSDispatch) { f = iface_new(iid, 7); if (f) dispatch_methods(f); }   /* a dispinterface */
     }
     if (f && !f->ps && !TT_64)   /* i386: every slot's proxy must know what to pop (review 103 F2) */
         for (uint32_t i = 3; i < f->nmethods; i++) if (!f->m[i].stack) {

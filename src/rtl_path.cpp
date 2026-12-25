@@ -5,6 +5,8 @@
 // current behaviour is taken: "\\.\CON" and CONIN$/CONOUT$ as Windows 8 and later, device names as Windows 11
 // (dos_device).
 #include "titania.h"
+#include "util/guest_raise.h"
+#include "util/unwind_undo.h"
 #include <string.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -327,7 +329,16 @@ DWORD tt_rtl_full_path(const WCHAR *name, ULONG size, WCHAR *buf, WCHAR **file_p
     /* Windows sizes the path before "." and ".." are collapsed, and needs that much room even when the result is
      * shorter (Win11 26100: "C:\a\..\..\..\b" into 5 characters is 16, nothing written) */
     if (need * sizeof(WCHAR) + sizeof(WCHAR) > size) { free(full); return (DWORD)(need * sizeof(WCHAR) + sizeof(WCHAR)); }
-    memcpy(buf, full, (n + 1) * sizeof(WCHAR));   /* (buf may be name: everything was read) */
+    size_t copy_bytes = (n + 1) * sizeof(WCHAR), off = 0;
+    while (off < copy_bytes) {
+        size_t done = 0;
+        if (__builtin_expect(tt_poke_copy((char *)buf + off, (const char *)full + off, copy_bytes - off, &done), 1))
+            break;
+        off += done;
+        tt::UnwindUndo undo_full(full, free);
+        tt_raise_guest_fault(true);
+        undo_full.end();
+    }
     free(full);
     if (file_part && fo != (size_t)-1) *file_part = buf + fo;
     return (DWORD)(n * sizeof(WCHAR));
@@ -394,7 +405,6 @@ NTSTATUS_ dos_to_nt(const WCHAR *dos, UNICODE_STRING *nt, WCHAR **file_part)
     return ST_SUCCESS;
 }
 
-extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 /* NULL: the access violation of reading it (Win11 26100; a caller's SEH sees it) */
 WINAPI ULONG tt_RtlDetermineDosPathNameType_U(const WCHAR *p)
 {

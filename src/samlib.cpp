@@ -8,12 +8,15 @@
  */
 #include "titania.h"
 #include "util/ascii.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include "fingerprint.h"
 #include "security_internal.h"
 #include <algorithm>
 #include <map>
+#include <memory>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -1066,6 +1069,8 @@ static WINAPI NTSTATUS tt_SamSetInformationDomain(HANDLE DomainHandle, ULONG Dom
     return ST_SUCCESS;
 }
 
+static constexpr ULONG kSamMaxBatch_ = 65536u;
+
 static WINAPI NTSTATUS tt_SamLookupIdsInDomain(HANDLE DomainHandle, ULONG Count, ULONG *RelativeIds,
                                                UNICODE_STRING **Names, ULONG **Use)
 {
@@ -1079,10 +1084,14 @@ static WINAPI NTSTATUS tt_SamLookupIdsInDomain(HANDLE DomainHandle, ULONG Count,
     if (!RelativeIds || !tt::checked_mul((size_t)Count, sizeof(ULONG), &rid_bytes) ||
         !tt_mem_readable(RelativeIds, rid_bytes))
         return ST_INVALID_PARAMETER;
+    if (Count > kSamMaxBatch_) return ST_NO_MEMORY;
 
-    std::vector<ULONG> rids(RelativeIds, RelativeIds + Count);
-    std::vector<std::u16string> found_names(Count);
-    std::vector<ULONG> found_uses(Count, SID_TYPE_UNKNOWN);
+    std::unique_ptr<ULONG, decltype(&free)> rids((ULONG *)malloc(rid_bytes), free);
+    std::unique_ptr<ULONG, decltype(&free)> found_uses((ULONG *)malloc(rid_bytes), free);
+    std::unique_ptr<std::u16string[]> found_names(new (std::nothrow) std::u16string[Count]);
+    if (!rids || !found_uses || !found_names) return ST_NO_MEMORY;
+    if (!tt_peek_copy(rids.get(), RelativeIds, rid_bytes)) return ST_INVALID_PARAMETER;
+    for (ULONG i = 0; i < Count; i++) found_uses.get()[i] = SID_TYPE_UNKNOWN;
     ULONG mapped = 0;
 
     {
@@ -1093,18 +1102,18 @@ static WINAPI NTSTATUS tt_SamLookupIdsInDomain(HANDLE DomainHandle, ULONG Count,
             return ST_INVALID_HANDLE;
         const auto &d = st.domains[e.domain_idx];
         for (ULONG i = 0; i < Count; i++) {
-            ULONG r = rids[i];
+            ULONG r = rids.get()[i];
             if (auto it = d.users.find(r); it != d.users.end()) {
                 found_names[i] = it->second.name;
-                found_uses[i] = SID_TYPE_USER;
+                found_uses.get()[i] = SID_TYPE_USER;
                 mapped++;
             } else if (auto it2 = d.groups.find(r); it2 != d.groups.end()) {
                 found_names[i] = it2->second.name;
-                found_uses[i] = SID_TYPE_GROUP;
+                found_uses.get()[i] = SID_TYPE_GROUP;
                 mapped++;
             } else if (auto it3 = d.aliases.find(r); it3 != d.aliases.end()) {
                 found_names[i] = it3->second.name;
-                found_uses[i] = SID_TYPE_ALIAS;
+                found_uses.get()[i] = SID_TYPE_ALIAS;
                 mapped++;
             }
         }
@@ -1121,7 +1130,7 @@ static WINAPI NTSTATUS tt_SamLookupIdsInDomain(HANDLE DomainHandle, ULONG Count,
         sam_free_internal(ub);
         return ST_NO_MEMORY;
     }
-    memcpy(ub, found_uses.data(), rid_bytes);
+    memcpy(ub, found_uses.get(), rid_bytes);
     *Names = (UNICODE_STRING *)nb;
     *Use = ub;
     if (mapped == 0) return ST_NONE_MAPPED;
@@ -1141,14 +1150,19 @@ static WINAPI NTSTATUS tt_SamLookupNamesInDomain(HANDLE DomainHandle, ULONG Coun
     if (!Names || !tt::checked_mul((size_t)Count, sizeof(UNICODE_STRING), &in_bytes) ||
         !tt_mem_readable(Names, in_bytes))
         return ST_INVALID_PARAMETER;
+    if (Count > kSamMaxBatch_) return ST_NO_MEMORY;
 
-    std::vector<std::u16string> qnames(Count);
+    size_t out_bytes = 0;
+    if (!tt::checked_mul((size_t)Count, sizeof(ULONG), &out_bytes)) return ST_NO_MEMORY;
+    std::unique_ptr<std::u16string[]> qnames(new (std::nothrow) std::u16string[Count]);
+    std::unique_ptr<ULONG, decltype(&free)> out_rids((ULONG *)calloc(Count, sizeof(ULONG)), free);
+    std::unique_ptr<ULONG, decltype(&free)> out_uses((ULONG *)malloc(out_bytes), free);
+    if (!qnames || !out_rids || !out_uses) return ST_NO_MEMORY;
     for (ULONG i = 0; i < Count; i++) {
         if (!probe_ustr(&Names[i], qnames[i], false)) return ST_INVALID_PARAMETER;
+        out_uses.get()[i] = SID_TYPE_UNKNOWN;
     }
 
-    std::vector<ULONG> out_rids(Count, 0);
-    std::vector<ULONG> out_uses(Count, SID_TYPE_UNKNOWN);
     ULONG mapped = 0;
     {
         auto &st = sam_state();
@@ -1161,20 +1175,20 @@ static WINAPI NTSTATUS tt_SamLookupNamesInDomain(HANDLE DomainHandle, ULONG Coun
             bool hit = false;
             for (const auto &kv : d.users) {
                 if (u16_ieq(kv.second.name, qnames[i])) {
-                    out_rids[i] = kv.first; out_uses[i] = SID_TYPE_USER; hit = true; break;
+                    out_rids.get()[i] = kv.first; out_uses.get()[i] = SID_TYPE_USER; hit = true; break;
                 }
             }
             if (!hit) {
                 for (const auto &kv : d.groups) {
                     if (u16_ieq(kv.second.name, qnames[i])) {
-                        out_rids[i] = kv.first; out_uses[i] = SID_TYPE_GROUP; hit = true; break;
+                        out_rids.get()[i] = kv.first; out_uses.get()[i] = SID_TYPE_GROUP; hit = true; break;
                     }
                 }
             }
             if (!hit) {
                 for (const auto &kv : d.aliases) {
                     if (u16_ieq(kv.second.name, qnames[i])) {
-                        out_rids[i] = kv.first; out_uses[i] = SID_TYPE_ALIAS; hit = true; break;
+                        out_rids.get()[i] = kv.first; out_uses.get()[i] = SID_TYPE_ALIAS; hit = true; break;
                     }
                 }
             }
@@ -1182,8 +1196,6 @@ static WINAPI NTSTATUS tt_SamLookupNamesInDomain(HANDLE DomainHandle, ULONG Coun
         }
     }
 
-    size_t out_bytes = 0;
-    if (!tt::checked_mul((size_t)Count, sizeof(ULONG), &out_bytes)) return ST_NO_MEMORY;
     ULONG *rb = (ULONG *)sam_alloc(out_bytes);
     ULONG *ub = (ULONG *)sam_alloc(out_bytes);
     if (!rb || !ub) {
@@ -1191,8 +1203,8 @@ static WINAPI NTSTATUS tt_SamLookupNamesInDomain(HANDLE DomainHandle, ULONG Coun
         sam_free_internal(ub);
         return ST_NO_MEMORY;
     }
-    memcpy(rb, out_rids.data(), out_bytes);
-    memcpy(ub, out_uses.data(), out_bytes);
+    memcpy(rb, out_rids.get(), out_bytes);
+    memcpy(ub, out_uses.get(), out_bytes);
     *RelativeIds = rb;
     *Use = ub;
     if (mapped == 0) return ST_NONE_MAPPED;
@@ -2295,9 +2307,12 @@ static WINAPI NTSTATUS tt_SamAddMultipleMembersToAlias(HANDLE AliasHandle, void 
     if (!MembersBuffer || !tt::checked_mul((size_t)MemberCount, sizeof(void *), &ptr_bytes) ||
         !tt_mem_readable(MembersBuffer, ptr_bytes))
         return ST_INVALID_PARAMETER;
-    std::vector<std::vector<BYTE>> sids(MemberCount);
+    if (MemberCount > kSamMaxBatch_) return ST_NO_MEMORY;
+    std::unique_ptr<std::vector<BYTE>[]> sids(new (std::nothrow) std::vector<BYTE>[MemberCount]);
+    if (!sids) return ST_NO_MEMORY;
     for (ULONG i = 0; i < MemberCount; i++) {
-        if (!sid_bytes_from_guest(MembersBuffer[i], sids[i])) return ST_INVALID_SID;
+        void *sp = nullptr;
+        if (!tt_peek_ptr(&MembersBuffer[i], &sp) || !sid_bytes_from_guest(sp, sids[i])) return ST_INVALID_SID;
     }
     auto &st = sam_state();
     tt::ScopedLock lk(st.mu);
@@ -2307,10 +2322,10 @@ static WINAPI NTSTATUS tt_SamAddMultipleMembersToAlias(HANDLE AliasHandle, void 
     auto &d = st.domains[e.domain_idx];
     auto it = d.aliases.find(e.rid);
     if (it == d.aliases.end()) return ST_NO_SUCH_ALIAS;
-    for (auto &sid : sids) {
+    for (ULONG i = 0; i < MemberCount; i++) {
         bool exists = false;
-        for (const auto &m : it->second.members) if (m == sid) { exists = true; break; }
-        if (!exists) it->second.members.push_back(std::move(sid));
+        for (const auto &m : it->second.members) if (m == sids[i]) { exists = true; break; }
+        if (!exists) it->second.members.push_back(std::move(sids[i]));
     }
     d.modified_count++;
     return ST_SUCCESS;
@@ -2351,9 +2366,12 @@ static WINAPI NTSTATUS tt_SamRemoveMultipleMembersFromAlias(HANDLE AliasHandle, 
     if (!MembersBuffer || !tt::checked_mul((size_t)MemberCount, sizeof(void *), &ptr_bytes) ||
         !tt_mem_readable(MembersBuffer, ptr_bytes))
         return ST_INVALID_PARAMETER;
-    std::vector<std::vector<BYTE>> sids(MemberCount);
+    if (MemberCount > kSamMaxBatch_) return ST_NO_MEMORY;
+    std::unique_ptr<std::vector<BYTE>[]> sids(new (std::nothrow) std::vector<BYTE>[MemberCount]);
+    if (!sids) return ST_NO_MEMORY;
     for (ULONG i = 0; i < MemberCount; i++) {
-        if (!sid_bytes_from_guest(MembersBuffer[i], sids[i])) return ST_INVALID_SID;
+        void *sp = nullptr;
+        if (!tt_peek_ptr(&MembersBuffer[i], &sp) || !sid_bytes_from_guest(sp, sids[i])) return ST_INVALID_SID;
     }
     auto &st = sam_state();
     tt::ScopedLock lk(st.mu);
@@ -2363,9 +2381,9 @@ static WINAPI NTSTATUS tt_SamRemoveMultipleMembersFromAlias(HANDLE AliasHandle, 
     auto &d = st.domains[e.domain_idx];
     auto it = d.aliases.find(e.rid);
     if (it == d.aliases.end()) return ST_NO_SUCH_ALIAS;
-    for (const auto &sid : sids) {
+    for (ULONG i = 0; i < MemberCount; i++) {
         it->second.members.erase(
-            std::remove(it->second.members.begin(), it->second.members.end(), sid),
+            std::remove(it->second.members.begin(), it->second.members.end(), sids[i]),
             it->second.members.end());
     }
     d.modified_count++;
@@ -2411,15 +2429,18 @@ static WINAPI NTSTATUS tt_SamGetAliasMembership(HANDLE DomainHandle, ULONG Passe
     *MembershipCount = 0;
     *Aliases = nullptr;
 
-    std::vector<std::vector<BYTE>> q_sids;
+    std::unique_ptr<std::vector<BYTE>[]> q_sids;
     if (PassedCount > 0) {
         size_t ptr_bytes = 0;
         if (!Sids || !tt::checked_mul((size_t)PassedCount, sizeof(void *), &ptr_bytes) ||
             !tt_mem_readable(Sids, ptr_bytes))
             return ST_INVALID_PARAMETER;
-        q_sids.resize(PassedCount);
+        if (PassedCount > kSamMaxBatch_) return ST_NO_MEMORY;
+        q_sids.reset(new (std::nothrow) std::vector<BYTE>[PassedCount]);
+        if (!q_sids) return ST_NO_MEMORY;
         for (ULONG i = 0; i < PassedCount; i++) {
-            if (!sid_bytes_from_guest(Sids[i], q_sids[i])) return ST_INVALID_SID;
+            void *sp = nullptr;
+            if (!tt_peek_ptr(&Sids[i], &sp) || !sid_bytes_from_guest(sp, q_sids[i])) return ST_INVALID_SID;
         }
     }
 
@@ -2433,9 +2454,9 @@ static WINAPI NTSTATUS tt_SamGetAliasMembership(HANDLE DomainHandle, ULONG Passe
         const auto &d = st.domains[e.domain_idx];
         for (const auto &kv : d.aliases) {
             bool matched = false;
-            for (const auto &qs : q_sids) {
+            for (ULONG i = 0; i < PassedCount; i++) {
                 for (const auto &ms : kv.second.members) {
-                    if (ms == qs) { matched = true; break; }
+                    if (ms == q_sids[i]) { matched = true; break; }
                 }
                 if (matched) break;
             }

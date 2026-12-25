@@ -13294,3 +13294,12 @@ src/progress.cpp                     ^test_h12_w5c_usp_dpa_1440\b
 src/mscms.cpp                        ^test_h12_w5c_usp_dpa_1440\b
 src/user32_misc.cpp                  ^test_h12_w5c_usp_dpa_1440\b
 tests/test_h12_w5c_usp_dpa_1440.c    ^test_h12_w5c_usp_dpa_1440\b
+# test_h12_w5d_orpc_sam_1440: Hunt-12 Wave 5D (H12T-13, H12T-15, H12T-16, H12T-18, H12T-22)
+src/orpc_types.cpp                   ^test_h12_w5d_orpc_sam_1440\b
+src/samlib.cpp                       ^test_h12_w5d_orpc_sam_1440\b
+src/qmgr.cpp                         ^test_h12_w5d_orpc_sam_1440\b
+src/explorer.cpp                     ^test_h12_w5d_orpc_sam_1440\b
+src/xps.cpp                          ^test_h12_w5d_orpc_sam_1440\b
+src/comsvcs.cpp                      ^test_h12_w5d_orpc_sam_1440\b
+src/rtl_path.cpp                     ^test_h12_w5d_orpc_sam_1440\b
+tests/test_h12_w5d_orpc_sam_1440.c   ^test_h12_w5d_orpc_sam_1440\b

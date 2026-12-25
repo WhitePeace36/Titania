@@ -6,6 +6,8 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "util/com_slots.h"
+#include "util/unwind_undo.h"
 #include <cstring>
 #include <new>
 #include <string>
@@ -93,7 +95,7 @@ struct ServiceDomainTls {
         while (top) {
             ServiceDomainFrame *f = top;
             top = f->prev;
-            if (f->config) f->config->Release();
+            if (f->config && tt_probe_com_slots(f->config, {2}, false)) { tt::AppCall app; f->config->Release(); }
             delete f;
         }
     }
@@ -256,6 +258,7 @@ struct AsyncWorkItem {
     ServiceActivityObj *activity;
     IServiceCall_      *svc_call;
     IMTSCall_          *mts_call;
+    bool                domain_pushed;
 };
 
 struct MtsActivityTearOff final : IMTSActivity_ {
@@ -273,12 +276,17 @@ struct MtsActivityTearOff final : IMTSActivity_ {
 
 static HRESULT push_service_domain(tt::IUnknown *config)
 {
+    if (config && !tt_probe_com_slots(config, {1}, false)) return E_INVALIDARG;
     auto *frame = new (std::nothrow) ServiceDomainFrame();
     if (!frame) return E_OUTOFMEMORY;
     frame->prev = g_domain_tls.top;
     frame->config = config;
     frame->id = (ULONG_PTR)__atomic_fetch_add(&g_next_domain_id, 1, __ATOMIC_RELAXED);
-    if (config) { tt::AppCall app; config->AddRef(); }
+    if (config) {
+        tt::UnwindUndo undo_f(frame, [](void *p) { delete static_cast<ServiceDomainFrame *>(p); });
+        { tt::AppCall app; config->AddRef(); }
+        undo_f.end();
+    }
     g_domain_tls.top = frame;
     return S_OK;
 }
@@ -289,19 +297,30 @@ static void pop_service_domain(tt::IUnknown *pUnkStatus)
     if (!frame) return;
     g_domain_tls.top = frame->prev;
     HRESULT tx_hr = (frame->tx_vote != 0) ? CONTEXT_E_ABORTED_ : S_OK;
-    if (pUnkStatus && tt_mem_readable(pUnkStatus, sizeof(void *))) {
+    tt::IUnknown *cfg = frame->config;
+    delete frame;
+    if (pUnkStatus && tt_probe_com_slots(pUnkStatus, {}, true)) {
+        tt::UnwindUndo undo_cfg(cfg, [](void *p) {
+            auto *c = static_cast<tt::IUnknown *>(p);
+            if (c && tt_probe_com_slots(c, {2}, false)) { tt::AppCall app; c->Release(); }
+        });
         ITransactionStatus_ *ts = nullptr;
         HRESULT qhr;
         { tt::AppCall app; qhr = pUnkStatus->QueryInterface(IID_ITransactionStatus_, (void **)&ts); }
         if (qhr == S_OK && ts) {
-            tt::AppCall app;
-            ts->SetTransactionStatus(tx_hr);
-            ts->Release();
+            if (tt_probe_com_slots(ts, {3}, true)) {
+                tt::UnwindUndo undo_ts(ts, [](void *p) {
+                    auto *t = static_cast<ITransactionStatus_ *>(p);
+                    if (tt_probe_com_slots(t, {2}, false)) { tt::AppCall app; t->Release(); }
+                });
+                { tt::AppCall app; ts->SetTransactionStatus(tx_hr); }
+                undo_ts.end();
+            }
+            if (tt_probe_com_slots(ts, {2}, false)) { tt::AppCall app; ts->Release(); }
         }
+        undo_cfg.end();
     }
-    tt::IUnknown *cfg = frame->config;
-    delete frame;
-    if (cfg) { tt::AppCall app; cfg->Release(); }
+    if (cfg && tt_probe_com_slots(cfg, {2}, false)) { tt::AppCall app; cfg->Release(); }
 }
 
 struct ServiceActivityObj final : tt::Com<ServiceActivityObj, IServiceActivity_> {
@@ -309,14 +328,11 @@ struct ServiceActivityObj final : tt::Com<ServiceActivityObj, IServiceActivity_>
     tt::IUnknown      *config_ = nullptr;
     DWORD              bound_tid_ = 0;
 
-    explicit ServiceActivityObj(tt::IUnknown *cfg) : config_(cfg)
-    {
-        if (config_) { tt::AppCall app; config_->AddRef(); }
-    }
+    explicit ServiceActivityObj(tt::IUnknown *cfg) : config_(cfg) {} /* adopts caller's ref */
 
     ~ServiceActivityObj()
     {
-        if (config_) { tt::AppCall app; config_->Release(); }
+        if (config_ && tt_probe_com_slots(config_, {2}, false)) { tt::AppCall app; config_->Release(); }
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -338,49 +354,79 @@ struct ServiceActivityObj final : tt::Com<ServiceActivityObj, IServiceActivity_>
         return E_NOINTERFACE;
     }
 
+    static void cleanup_async_item(void *p)
+    {
+        auto *item = static_cast<AsyncWorkItem *>(p);
+        bool pushed = item->domain_pushed;
+        IServiceCall_ *sc = item->svc_call;
+        IMTSCall_ *mc = item->mts_call;
+        ServiceActivityObj *act = item->activity;
+        delete item;
+        __atomic_sub_fetch(&g_mta_busy_threads, 1, __ATOMIC_RELAXED);
+        if (pushed) pop_service_domain(nullptr);
+        if (sc && tt_probe_com_slots(sc, {2}, false)) { tt::AppCall app; sc->Release(); }
+        if (mc && tt_probe_com_slots(mc, {2}, false)) { tt::AppCall app; mc->Release(); }
+        if (act) act->Release();
+    }
+
     static DWORD WINAPI async_worker(void *param)
     {
         auto *item = (AsyncWorkItem *)param;
         __atomic_sub_fetch(&g_mta_queued_items, 1, __ATOMIC_RELAXED);
         __atomic_add_fetch(&g_mta_busy_threads, 1, __ATOMIC_RELAXED);
-        if (push_service_domain(item->activity->config_) == S_OK) {
-            if (item->svc_call) { tt::AppCall app; item->svc_call->OnCall(); }
-            else if (item->mts_call) { tt::AppCall app; item->mts_call->OnCall(); }
-            pop_service_domain(nullptr);
+        {
+            tt::UnwindUndo undo_item(item, cleanup_async_item);
+            if (push_service_domain(item->activity->config_) == S_OK) {
+                item->domain_pushed = true;
+                if (item->svc_call && tt_probe_com_slots(item->svc_call, {3}, false)) {
+                    tt::AppCall app;
+                    item->svc_call->OnCall();
+                } else if (item->mts_call && tt_probe_com_slots(item->mts_call, {3}, false)) {
+                    tt::AppCall app;
+                    item->mts_call->OnCall();
+                }
+                item->domain_pushed = false;
+                pop_service_domain(nullptr);
+            }
+            undo_item.end();
         }
-        __atomic_sub_fetch(&g_mta_busy_threads, 1, __ATOMIC_RELAXED);
-        if (item->svc_call) { tt::AppCall app; item->svc_call->Release(); }
-        if (item->mts_call) { tt::AppCall app; item->mts_call->Release(); }
-        item->activity->Release();
-        delete item;
+        cleanup_async_item(item);
         return 0;
     }
 
     HRESULT WINAPI SynchronousCall(IServiceCall_ *pIServiceCall) override
     {
-        if (!pIServiceCall || !tt_mem_readable(pIServiceCall, sizeof(void *))) return E_INVALIDARG;
+        if (!pIServiceCall || !tt_probe_com_slots(pIServiceCall, {3}, true)) return E_INVALIDARG;
         HRESULT hr = push_service_domain(config_);
         if (hr < 0) return hr;
-        { tt::AppCall app; hr = pIServiceCall->OnCall(); }
+        {
+            tt::UnwindUndo undo_dom(nullptr, [](void *) { pop_service_domain(nullptr); });
+            { tt::AppCall app; hr = pIServiceCall->OnCall(); }
+            undo_dom.end();
+        }
         pop_service_domain(nullptr);
         return hr;
     }
 
     HRESULT WINAPI AsynchronousCall(IServiceCall_ *pIServiceCall) override
     {
-        if (!pIServiceCall || !tt_mem_readable(pIServiceCall, sizeof(void *))) return E_INVALIDARG;
+        if (!pIServiceCall || !tt_probe_com_slots(pIServiceCall, {3}, true)) return E_INVALIDARG;
         auto quwi = COMSVCS_API("kernel32", QueueUserWorkItem, BOOL, DWORD (WINAPI *)(void *), void *, ULONG);
         if (!quwi) return E_FAIL;
-        auto *item = new (std::nothrow) AsyncWorkItem{ this, pIServiceCall, nullptr };
+        auto *item = new (std::nothrow) AsyncWorkItem{ this, pIServiceCall, nullptr, false };
         if (!item) return E_OUTOFMEMORY;
+        {
+            tt::UnwindUndo undo_item(item, [](void *p) { delete static_cast<AsyncWorkItem *>(p); });
+            { tt::AppCall app; pIServiceCall->AddRef(); }
+            undo_item.end();
+        }
         AddRef();
-        { tt::AppCall app; pIServiceCall->AddRef(); }
         __atomic_add_fetch(&g_mta_queued_items, 1, __ATOMIC_RELAXED);
         if (!quwi(async_worker, item, 0)) {
             __atomic_sub_fetch(&g_mta_queued_items, 1, __ATOMIC_RELAXED);
-            { tt::AppCall app; pIServiceCall->Release(); }
             Release();
             delete item;
+            if (tt_probe_com_slots(pIServiceCall, {2}, false)) { tt::AppCall app; pIServiceCall->Release(); }
             return E_FAIL;
         }
         return S_OK;
@@ -407,29 +453,37 @@ ULONG   WINAPI MtsActivityTearOff::Release() { return parent_->Release(); }
 
 HRESULT WINAPI MtsActivityTearOff::SynchronousCall(IMTSCall_ *pCall)
 {
-    if (!pCall || !tt_mem_readable(pCall, sizeof(void *))) return E_INVALIDARG;
+    if (!pCall || !tt_probe_com_slots(pCall, {3}, true)) return E_INVALIDARG;
     HRESULT hr = push_service_domain(parent_->config_);
     if (hr < 0) return hr;
-    { tt::AppCall app; hr = pCall->OnCall(); }
+    {
+        tt::UnwindUndo undo_dom(nullptr, [](void *) { pop_service_domain(nullptr); });
+        { tt::AppCall app; hr = pCall->OnCall(); }
+        undo_dom.end();
+    }
     pop_service_domain(nullptr);
     return hr;
 }
 
 HRESULT WINAPI MtsActivityTearOff::AsyncCall(IMTSCall_ *pCall)
 {
-    if (!pCall || !tt_mem_readable(pCall, sizeof(void *))) return E_INVALIDARG;
+    if (!pCall || !tt_probe_com_slots(pCall, {3}, true)) return E_INVALIDARG;
     auto quwi = COMSVCS_API("kernel32", QueueUserWorkItem, BOOL, DWORD (WINAPI *)(void *), void *, ULONG);
     if (!quwi) return E_FAIL;
-    auto *item = new (std::nothrow) AsyncWorkItem{ parent_, nullptr, pCall };
+    auto *item = new (std::nothrow) AsyncWorkItem{ parent_, nullptr, pCall, false };
     if (!item) return E_OUTOFMEMORY;
+    {
+        tt::UnwindUndo undo_item(item, [](void *p) { delete static_cast<AsyncWorkItem *>(p); });
+        { tt::AppCall app; pCall->AddRef(); }
+        undo_item.end();
+    }
     parent_->AddRef();
-    { tt::AppCall app; pCall->AddRef(); }
     __atomic_add_fetch(&g_mta_queued_items, 1, __ATOMIC_RELAXED);
     if (!quwi(ServiceActivityObj::async_worker, item, 0)) {
         __atomic_sub_fetch(&g_mta_queued_items, 1, __ATOMIC_RELAXED);
-        { tt::AppCall app; pCall->Release(); }
         parent_->Release();
         delete item;
+        if (tt_probe_com_slots(pCall, {2}, false)) { tt::AppCall app; pCall->Release(); }
         return E_FAIL;
     }
     return S_OK;
@@ -459,10 +513,19 @@ static WINAPI HRESULT tt_CoCreateActivity(tt::IUnknown *pIUnknown, const GUID *r
 {
     if (!ppObj || !tt_mem_writable(ppObj, sizeof(*ppObj))) return E_POINTER;
     *ppObj = nullptr;
-    if (!pIUnknown || !tt_mem_readable(pIUnknown, sizeof(void *))) return E_INVALIDARG;
+    if (!pIUnknown || !tt_probe_com_slots(pIUnknown, {}, true)) return E_INVALIDARG;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
     auto *act = new (std::nothrow) ServiceActivityObj(pIUnknown);
     if (!act) return E_OUTOFMEMORY;
+    {
+        tt::UnwindUndo undo_act(act, [](void *p) {
+            auto *a = static_cast<ServiceActivityObj *>(p);
+            a->config_ = nullptr;
+            delete a;
+        });
+        { tt::AppCall app; pIUnknown->AddRef(); }
+        undo_act.end();
+    }
     HRESULT hr = act->QueryInterface(*riid, ppObj);
     act->Release();
     return hr;
@@ -482,7 +545,7 @@ static WINAPI HRESULT tt_MTSCreateActivity(const GUID *riid, void **ppobj)
 
 static WINAPI HRESULT tt_CoEnterServiceDomain(tt::IUnknown *pConfigObject)
 {
-    if (!pConfigObject || !tt_mem_readable(pConfigObject, sizeof(void *))) return E_INVALIDARG;
+    if (!pConfigObject || !tt_probe_com_slots(pConfigObject, {}, true)) return E_INVALIDARG;
     return push_service_domain(pConfigObject);
 }
 
@@ -525,7 +588,7 @@ static CDECL HRESULT tt_RecycleSurrogate(LONG lReasonCode)
 static CDECL void *tt_SafeRef(const GUID *rid, tt::IUnknown *pUnk)
 {
     if (!rid || !pUnk) return nullptr;
-    if (!tt_mem_readable(rid, sizeof(GUID)) || !tt_mem_readable(pUnk, sizeof(void *))) return nullptr;
+    if (!tt_mem_readable(rid, sizeof(GUID)) || !tt_probe_com_slots(pUnk, {}, true)) return nullptr;
     void *pv = nullptr;
     HRESULT qhr;
     { tt::AppCall app; qhr = pUnk->QueryInterface(*rid, &pv); }

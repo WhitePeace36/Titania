@@ -18,6 +18,8 @@
 #include "titania.h"
 #include "com.h"
 #include "proclist.h"
+#include "util/com_slots.h"
+#include "util/unwind_undo.h"
 #include <fcntl.h>
 #include <pthread.h>
 #include <sys/stat.h>
@@ -724,9 +726,10 @@ class DesktopDispatch final : public Obj<DesktopDispatch, IWebBrowser2_> {
         void drop()
         {
             if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-                auto vc = fn<HRESULT (WINAPI *)(VAR *)>("oleaut32", "VariantClear");
-                if (vc) { tt::AppCall app; vc(&v); }
+                VAR tmp = v;
                 delete this;
+                auto vc = fn<HRESULT (WINAPI *)(VAR *)>("oleaut32", "VariantClear");
+                if (vc) { tt::AppCall app; vc(&tmp); }
             }
         }
     };
@@ -826,25 +829,34 @@ public:
     }
     HRESULT WINAPI PutProperty(WCHAR *prop, VAR val) override
     {
-        std::u16string k;
-        if (!prop || !exp_read_wstr(prop, k) || k.empty()) return E_INVALIDARG;
+        if (!prop) return E_INVALIDARG;
+        auto *kp = new (std::nothrow) std::u16string();
+        if (!kp) return E_OUTOFMEMORY;
+        if (!exp_read_wstr(prop, *kp) || kp->empty()) { delete kp; return E_INVALIDARG; }
         auto *box = new (std::nothrow) ExpVarBox();
-        if (!box) return E_OUTOFMEMORY;
+        if (!box) { delete kp; return E_OUTOFMEMORY; }
         auto vcopy = fn<HRESULT (WINAPI *)(VAR *, const VAR *)>("oleaut32", "VariantCopy");
         if (vcopy) {
             HRESULT hr;
-            { tt::AppCall app; hr = vcopy(&box->v, &val); }
-            if (hr < 0) { delete box; return hr; }
+            {
+                tt::UnwindUndo undo_kp(kp, [](void *p) { delete static_cast<std::u16string *>(p); });
+                tt::UnwindUndo undo_box(box, [](void *p) { delete static_cast<ExpVarBox *>(p); });
+                { tt::AppCall app; hr = vcopy(&box->v, &val); }
+                undo_box.end();
+                undo_kp.end();
+            }
+            if (hr < 0) { delete box; delete kp; return hr; }
         } else {
             box->v = val;
         }
         ExpVarBox *old = nullptr;
         {
             tt::ScopedLock l(mu_);
-            auto it = props_.find(k);
+            auto it = props_.find(*kp);
             if (it != props_.end()) { old = it->second; it->second = box; }
-            else props_.emplace(std::move(k), box);
+            else props_.emplace(std::move(*kp), box);
         }
+        delete kp;
         if (old) old->drop();
         return S_OK;
     }
@@ -852,10 +864,10 @@ public:
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         memset(out, 0, sizeof *out);
-        std::u16string k;
-        if (!prop || !exp_read_wstr(prop, k) || k.empty()) return E_INVALIDARG;
         ExpVarBox *box = nullptr;
         {
+            std::u16string k;
+            if (!prop || !exp_read_wstr(prop, k) || k.empty()) return E_INVALIDARG;
             tt::ScopedLock l(mu_);
             auto it = props_.find(k);
             if (it != props_.end() && it->second) { box = it->second; box->grab(); }
@@ -863,8 +875,13 @@ public:
         if (!box) return S_OK; /* VT_EMPTY per Win11 IWebBrowserApp::GetProperty */
         auto vcopy = fn<HRESULT (WINAPI *)(VAR *, const VAR *)>("oleaut32", "VariantCopy");
         HRESULT hr = S_OK;
-        if (vcopy) { tt::AppCall app; hr = vcopy(out, &box->v); }
-        else *out = box->v;
+        if (vcopy) {
+            tt::UnwindUndo undo_box(box, [](void *p) { static_cast<ExpVarBox *>(p)->drop(); });
+            { tt::AppCall app; hr = vcopy(out, &box->v); }
+            undo_box.end();
+        } else {
+            *out = box->v;
+        }
         box->drop();
         return hr;
     }
@@ -977,7 +994,7 @@ public:
     TT_DISPATCH_NONE
     HRESULT WINAPI get_Count(LONG *n) override
     {
-        if (!n) return E_POINTER;
+        if (!n || !tt_mem_writable(n, sizeof *n)) return E_POINTER;
         LONG cnt = 0;
         {
             tt::ScopedLock l(g_sw_lock);
@@ -988,7 +1005,7 @@ public:
     }
     HRESULT WINAPI Item(VAR idx, IDispatch_ **o) override
     {
-        if (!o) return E_POINTER;
+        if (!o || !tt_mem_writable(o, sizeof *o)) return E_POINTER;
         *o = nullptr;
         LONG i = (idx.vt == VT_I4 || idx.vt == VT_INT) ? idx.i4 : (idx.vt == VT_I2 ? idx.i2 : -1);
         ExpDispRef *snap = nullptr;
@@ -1001,7 +1018,11 @@ public:
         }
         if (snap) {
             IDispatch_ *d = snap->ptr;
-            if (d) { tt::AppCall app; d->AddRef(); }
+            if (d) {
+                tt::UnwindUndo undo_snap(snap, [](void *p) { static_cast<ExpDispRef *>(p)->drop(); });
+                { tt::AppCall app; d->AddRef(); }
+                undo_snap.end();
+            }
             snap->drop();
             if (d) { *o = d; return S_OK; }
         }
@@ -1077,19 +1098,25 @@ public:
     }
     HRESULT WINAPI Register(IDispatch_ *disp, LONG hwnd, int cls, LONG *c) override
     {
-        if (!c) return E_POINTER;
+        if (!c || !tt_mem_writable(c, sizeof *c)) return E_POINTER;
         *c = 0;
         if (!hwnd) return E_POINTER;
         ExpDispRef *ref = nullptr;
         if (disp) {
+            if (!tt_probe_com_slots(disp, {}, true)) return E_INVALIDARG;
             ref = new (std::nothrow) ExpDispRef(disp);
             if (!ref) return E_OUTOFMEMORY;
+            tt::UnwindUndo undo_ref(ref, [](void *p) { delete static_cast<ExpDispRef *>(p); });
             { tt::AppCall app; disp->AddRef(); }
+            undo_ref.end();
         }
-        tt::ScopedLock l(g_sw_lock);
-        LONG cookie = g_sw_next_cookie++;
-        if (g_sw_next_cookie <= 0) g_sw_next_cookie = 1;
-        g_sw_entries.push_back({ cookie, hwnd, cls, ref, {} });
+        LONG cookie;
+        {
+            tt::ScopedLock l(g_sw_lock);
+            cookie = g_sw_next_cookie++;
+            if (g_sw_next_cookie <= 0) g_sw_next_cookie = 1;
+            g_sw_entries.push_back({ cookie, hwnd, cls, ref, {} });
+        }
         *c = cookie;
         return S_OK;
     }
@@ -1099,10 +1126,13 @@ public:
         *c = 0;
         std::vector<uint8_t> loc;
         if (pvarloc && tt_mem_readable(pvarloc, sizeof *pvarloc)) extract_pidl_bytes(pvarloc, &loc);
-        tt::ScopedLock l(g_sw_lock);
-        LONG cookie = g_sw_next_cookie++;
-        if (g_sw_next_cookie <= 0) g_sw_next_cookie = 1;
-        g_sw_entries.push_back({ cookie, lThreadId, swClass, nullptr, std::move(loc) });
+        LONG cookie;
+        {
+            tt::ScopedLock l(g_sw_lock);
+            cookie = g_sw_next_cookie++;
+            if (g_sw_next_cookie <= 0) g_sw_next_cookie = 1;
+            g_sw_entries.push_back({ cookie, lThreadId, swClass, nullptr, std::move(loc) });
+        }
         *c = cookie;
         return S_OK;
     }
@@ -1139,8 +1169,9 @@ public:
     HRESULT WINAPI OnActivated(LONG, short) override { return S_OK; }
     HRESULT WINAPI FindWindowSW(VAR *loc, VAR *, int cls, LONG *hwnd, int opts, IDispatch_ **out) override
     {
-        if (out) *out = nullptr;
-        if (hwnd) *hwnd = 0;
+        if (out) { if (!tt_mem_writable(out, sizeof *out)) return E_POINTER; *out = nullptr; }
+        if (hwnd) { if (!tt_mem_writable(hwnd, sizeof *hwnd)) return E_POINTER; *hwnd = 0; }
+        if (loc && !tt_mem_readable(loc, sizeof *loc)) return E_INVALIDARG;
         if (cls == 8 /* SWC_DESKTOP */) {
             if (hwnd) *hwnd = (LONG)(LONG_PTR)desktop();
             if (opts & 1 /* SWFO_NEEDDISPATCH */) {
@@ -1150,22 +1181,22 @@ public:
             }
             return S_OK;
         }
-        bool by_cookie = (opts & 4 /* SWFO_COOKIEPASSED */) != 0;
-        LONG want_cookie = 0;
-        std::vector<uint8_t> want;
-        bool has_loc = false;
-        if (by_cookie) {
-            if (!loc) return S_FALSE;
-            if (loc->vt == VT_I4 || loc->vt == VT_INT) want_cookie = loc->i4;
-            else if (loc->vt == VT_I2) want_cookie = loc->i2;
-            else return S_FALSE;
-        } else {
-            has_loc = extract_pidl_bytes(loc, &want);
-        }
         LONG found_hwnd = 0;
         ExpDispRef *snap = nullptr;
         bool found = false;
         {
+            bool by_cookie = (opts & 4 /* SWFO_COOKIEPASSED */) != 0;
+            LONG want_cookie = 0;
+            std::vector<uint8_t> want;
+            bool has_loc = false;
+            if (by_cookie) {
+                if (!loc) return S_FALSE;
+                if (loc->vt == VT_I4 || loc->vt == VT_INT) want_cookie = loc->i4;
+                else if (loc->vt == VT_I2) want_cookie = loc->i2;
+                else return S_FALSE;
+            } else {
+                has_loc = extract_pidl_bytes(loc, &want);
+            }
             tt::ScopedLock l(g_sw_lock);
             for (const auto &e : g_sw_entries) {
                 if (e.cls != cls) continue;
@@ -1186,7 +1217,11 @@ public:
         if ((opts & 1 /* SWFO_NEEDDISPATCH */) && snap) {
             if (!out) { snap->drop(); return E_POINTER; }
             IDispatch_ *d = snap->ptr;
-            if (d) { tt::AppCall app; d->AddRef(); }
+            if (d) {
+                tt::UnwindUndo undo_snap(snap, [](void *p) { static_cast<ExpDispRef *>(p)->drop(); });
+                { tt::AppCall app; d->AddRef(); }
+                undo_snap.end();
+            }
             *out = d;
         }
         if (snap) snap->drop();

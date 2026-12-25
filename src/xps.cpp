@@ -8,7 +8,10 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "util/com_slots.h"
+#include "util/unwind_undo.h"
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <new>
 #include <string>
@@ -619,18 +622,29 @@ struct SeekableBufferStream final : tt::Com<SeekableBufferStream, IStream_> {
             if (!tt_mem_writable(pcbWritten, sizeof(*pcbWritten))) return STG_E_INVALIDPOINTER_;
             *pcbWritten = 0;
         }
-        if (!pstm || !tt_mem_readable(pstm, sizeof(void *))) return STG_E_INVALIDPOINTER_;
-        std::vector<BYTE> chunk;
+        if (!pstm || !tt_probe_com_slots(pstm, {4}, false)) return STG_E_INVALIDPOINTER_;
+        size_t n = 0;
+        BYTE *chunk = nullptr;
         {
             tt::ScopedLock g(mu_);
             ULONGLONG avail = pos_ < data_.size() ? (data_.size() - pos_) : 0;
-            size_t n = (size_t)std::min<ULONGLONG>(cb, avail);
-            chunk.assign(data_.begin() + (size_t)pos_, data_.begin() + (size_t)pos_ + n);
-            pos_ += n;
+            n = (size_t)std::min<ULONGLONG>(cb, std::min<ULONGLONG>(avail, 0xFFFFFFFFu));
+            if (n) {
+                chunk = (BYTE *)malloc(n);
+                if (!chunk) return E_OUTOFMEMORY;
+                memcpy(chunk, data_.data() + (size_t)pos_, n);
+                pos_ += n;
+            }
         }
         ULONG wr = 0;
-        HRESULT hr = chunk.empty() ? S_OK : pstm->Write(chunk.data(), (ULONG)chunk.size(), &wr);
-        if (pcbRead) *pcbRead = chunk.size();
+        HRESULT hr = S_OK;
+        if (chunk) {
+            tt::UnwindUndo undo_chunk(chunk, free);
+            { tt::AppCall app; hr = pstm->Write(chunk, (ULONG)n, &wr); }
+            undo_chunk.end();
+            free(chunk);
+        }
+        if (pcbRead) *pcbRead = n;
         if (pcbWritten) *pcbWritten = wr;
         return hr;
     }
@@ -781,7 +795,13 @@ struct FileHandleStream final : tt::Com<FileHandleStream, IStream_> {
 struct StreamSenderAdapter final : tt::Com<StreamSenderAdapter, ISequentialStream_> {
     ISequentialStream_ *inner_;
     explicit StreamSenderAdapter(ISequentialStream_ *s) : inner_(s) {} /* adopts ref */
-    ~StreamSenderAdapter() { if (inner_) inner_->Release(); }
+    ~StreamSenderAdapter()
+    {
+        if (inner_ && tt_probe_com_slots(inner_, {2}, false)) {
+            tt::AppCall app;
+            inner_->Release();
+        }
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -808,14 +828,22 @@ struct StreamSenderAdapter final : tt::Com<StreamSenderAdapter, ISequentialStrea
 
     HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) override
     {
+        if (!inner_ || !tt_probe_com_slots(inner_, {4}, false)) return (HRESULT)0x8000FFFFu /* E_UNEXPECTED */;
+        tt::AppCall app;
         return inner_->Write(pv, cb, pcbWritten);
     }
 };
 
 struct XpsPipelineObj final : tt::Com<XpsPipelineObj, tt::IUnknown> {
     tt::IUnknown *backing_;
-    explicit XpsPipelineObj(tt::IUnknown *b) : backing_(b) { if (backing_) backing_->AddRef(); }
-    ~XpsPipelineObj() { if (backing_) backing_->Release(); }
+    explicit XpsPipelineObj(tt::IUnknown *b) : backing_(b) {} /* adopts caller's ref */
+    ~XpsPipelineObj()
+    {
+        if (backing_ && tt_probe_com_slots(backing_, {2}, false)) {
+            tt::AppCall app;
+            backing_->Release();
+        }
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1019,57 +1047,51 @@ TT_EXPORTS("xpsprint", xpsprint_mod,
 
 /* ================================================================== xpssvcs.dll (9 exports) */
 
-static WINAPI HRESULT tt_CreateContainerConsumer(tt::IUnknown *pStream, void **ppConsumer)
+static HRESULT create_xps_pipeline_obj(tt::IUnknown *pStream, void **ppOut)
 {
-    if (!ppConsumer || !tt_mem_writable(ppConsumer, sizeof(*ppConsumer))) return E_POINTER;
-    *ppConsumer = nullptr;
-    if (!pStream || !tt_mem_readable(pStream, sizeof(void *))) return E_INVALIDARG;
+    if (!ppOut || !tt_mem_writable(ppOut, sizeof(*ppOut))) return E_POINTER;
+    *ppOut = nullptr;
+    if (!pStream || !tt_probe_com_slots(pStream, {}, true)) return E_INVALIDARG;
     auto *obj = new (std::nothrow) XpsPipelineObj(pStream);
     if (!obj) return E_OUTOFMEMORY;
-    *ppConsumer = static_cast<tt::IUnknown *>(obj);
+    tt::UnwindUndo undo_obj(obj, [](void *p) {
+        auto *o = static_cast<XpsPipelineObj *>(p);
+        o->backing_ = nullptr;
+        delete o;
+    });
+    { tt::AppCall app; pStream->AddRef(); }
+    undo_obj.end();
+    *ppOut = static_cast<tt::IUnknown *>(obj);
     return S_OK;
+}
+
+static WINAPI HRESULT tt_CreateContainerConsumer(tt::IUnknown *pStream, void **ppConsumer)
+{
+    return create_xps_pipeline_obj(pStream, ppConsumer);
 }
 
 static WINAPI HRESULT tt_CreateContainerProducer(tt::IUnknown *pStream, void **ppProducer)
 {
-    if (!ppProducer || !tt_mem_writable(ppProducer, sizeof(*ppProducer))) return E_POINTER;
-    *ppProducer = nullptr;
-    if (!pStream || !tt_mem_readable(pStream, sizeof(void *))) return E_INVALIDARG;
-    auto *obj = new (std::nothrow) XpsPipelineObj(pStream);
-    if (!obj) return E_OUTOFMEMORY;
-    *ppProducer = static_cast<tt::IUnknown *>(obj);
-    return S_OK;
+    return create_xps_pipeline_obj(pStream, ppProducer);
 }
 
 static WINAPI HRESULT tt_CreateReachPackageReceiver(tt::IUnknown *pStream, void *pReserved, void **ppReceiver)
 {
     (void)pReserved;
-    if (!ppReceiver || !tt_mem_writable(ppReceiver, sizeof(*ppReceiver))) return E_POINTER;
-    *ppReceiver = nullptr;
-    if (!pStream || !tt_mem_readable(pStream, sizeof(void *))) return E_INVALIDARG;
-    auto *obj = new (std::nothrow) XpsPipelineObj(pStream);
-    if (!obj) return E_OUTOFMEMORY;
-    *ppReceiver = static_cast<tt::IUnknown *>(obj);
-    return S_OK;
+    return create_xps_pipeline_obj(pStream, ppReceiver);
 }
 
 static WINAPI HRESULT tt_CreateReachPackageSender(tt::IUnknown *pStream, void *pReserved, void **ppSender)
 {
     (void)pReserved;
-    if (!ppSender || !tt_mem_writable(ppSender, sizeof(*ppSender))) return E_POINTER;
-    *ppSender = nullptr;
-    if (!pStream || !tt_mem_readable(pStream, sizeof(void *))) return E_INVALIDARG;
-    auto *obj = new (std::nothrow) XpsPipelineObj(pStream);
-    if (!obj) return E_OUTOFMEMORY;
-    *ppSender = static_cast<tt::IUnknown *>(obj);
-    return S_OK;
+    return create_xps_pipeline_obj(pStream, ppSender);
 }
 
 static WINAPI HRESULT tt_CreateSeekableBuffer(tt::IUnknown *pStream, void **ppBuffer)
 {
     if (!ppBuffer || !tt_mem_writable(ppBuffer, sizeof(*ppBuffer))) return E_POINTER;
     *ppBuffer = nullptr;
-    if (pStream && !tt_mem_readable(pStream, sizeof(void *))) return E_INVALIDARG;
+    if (pStream && !tt_probe_com_slots(pStream, {}, true)) return E_INVALIDARG;
     auto *buf = new (std::nothrow) SeekableBufferStream();
     if (!buf) return E_OUTOFMEMORY;
     *ppBuffer = static_cast<IStream_ *>(buf);
@@ -1104,16 +1126,22 @@ static WINAPI HRESULT tt_CreateStreamSenderOnIStream(tt::IUnknown *pStream, void
 {
     if (!ppSender || !tt_mem_writable(ppSender, sizeof(*ppSender))) return E_POINTER;
     *ppSender = nullptr;
-    if (!pStream || !tt_mem_readable(pStream, sizeof(void *))) return E_INVALIDARG;
+    if (!pStream || !tt_probe_com_slots(pStream, {}, true)) return E_INVALIDARG;
     ISequentialStream_ *seq = nullptr;
-    HRESULT hr = pStream->QueryInterface(IID_ISequentialStream_, (void **)&seq);
+    HRESULT hr;
+    { tt::AppCall app; hr = pStream->QueryInterface(IID_ISequentialStream_, (void **)&seq); }
     if (hr < 0 || !seq) {
-        hr = pStream->QueryInterface(IID_IStream_, (void **)&seq);
+        seq = nullptr;
+        { tt::AppCall app; hr = pStream->QueryInterface(IID_IStream_, (void **)&seq); }
         if (hr < 0 || !seq) return hr < 0 ? hr : E_NOINTERFACE;
+    }
+    if (!tt_probe_com_slots(seq, {4}, true)) {
+        if (tt_probe_com_slots(seq, {2}, false)) { tt::AppCall app; seq->Release(); }
+        return E_NOINTERFACE;
     }
     auto *ad = new (std::nothrow) StreamSenderAdapter(seq);
     if (!ad) {
-        seq->Release();
+        { tt::AppCall app; seq->Release(); }
         return E_OUTOFMEMORY;
     }
     *ppSender = static_cast<ISequentialStream_ *>(ad);
