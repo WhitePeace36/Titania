@@ -678,27 +678,31 @@ static void test_h13m12_dxva2_toctou_and_appcall(void)
         desc.SampleHeight = 64;
         desc.Format = (D3DFORMAT)0x3231564eu; /* NV12 */
         DXVA2_ConfigPictureDecode cfg = { 0 };
-        IDirect3DSurface9 *rts[1] = { (IDirect3DSurface9 *)&surf0 };
+        IDirect3DSurface9 *rts[2] = { (IDirect3DSurface9 *)&surf0, (IDirect3DSurface9 *)&surf1 };
         IDirectXVideoDecoder *dec = NULL;
-        CHECKHR(IDirectXVideoDecoderService_CreateVideoDecoder(ds, &T_DXVA2_ModeH264_E, &desc, &cfg, rts, 1, &dec), S_OK);
+        CHECKHR(IDirectXVideoDecoderService_CreateVideoDecoder(ds, &T_DXVA2_ModeH264_E, &desc, &cfg, rts, 2, &dec), S_OK);
         if (dec) {
             /* Normal GetCreationParameters */
             IDirect3DSurface9 **out_rts = NULL;
             UINT n = 0;
-            LONG before = surf0.refs;
+            LONG before0 = surf0.refs, before1 = surf1.refs;
             CHECKHR(IDirectXVideoDecoder_GetCreationParameters(dec, NULL, NULL, NULL, &out_rts, &n), S_OK);
-            CHECK(n == 1 && out_rts && out_rts[0] == (IDirect3DSurface9 *)&surf0 && surf0.refs == before + 1);
+            CHECK(n == 2 && out_rts && out_rts[0] == (IDirect3DSurface9 *)&surf0 && out_rts[1] == (IDirect3DSurface9 *)&surf1);
+            CHECK(surf0.refs == before0 + 1 && surf1.refs == before1 + 1);
             if (out_rts) {
                 IDirect3DSurface9_Release(out_rts[0]);
+                IDirect3DSurface9_Release(out_rts[1]);
                 CoTaskMemFree(out_rts);
             }
-            /* Faulting guest AddRef must unwind via SEH/VEH (AppCall), not host-fault fatal */
-            surf0.fault_on_addref = 1;
+            /* Faulting guest AddRef on surf1 must unwind via AppCall AND roll back surf0's AddRef (UnwindUndo) */
+            LONG rollback_before0 = surf0.refs;
+            surf1.fault_on_addref = 1;
             out_rts = NULL;
             n = 0;
             int raised = RAISES_AV(IDirectXVideoDecoder_GetCreationParameters(dec, NULL, NULL, NULL, &out_rts, &n));
-            surf0.fault_on_addref = 0;
+            surf1.fault_on_addref = 0;
             CHECK(raised == 1);
+            CHECK(surf0.refs == rollback_before0);
             IDirectXVideoDecoder_Release(dec);
         }
         IDirectXVideoDecoderService_Release(ds);

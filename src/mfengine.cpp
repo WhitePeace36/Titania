@@ -31,7 +31,6 @@
 #include "util/com_box.h"
 #include "util/guest_probe.h"
 #include "util/overread.h"
-#include "util/try_alloc.h"
 #include "wasapi_com.h"
 #include "wic.h"
 #ifdef TT_HAVE_FFMPEG
@@ -398,7 +397,14 @@ public:
     /* the newest video frame (NV12 or BGRX), filled by the grabber at presentation time. Buffers are reference
      * counted: TransferVideoFrame scales one without frame_lock_ while the grabber stores the next.
      * Lock order: lock_ may be held when taking frame_lock_, never the other way round. */
-    struct FrameBuf { tt::TryBuf px; UINT w = 0, h = 0; bool nv12 = false; int refs = 0; };
+    struct FrameBuf {
+        uint8_t *px = nullptr;
+        size_t cap = 0, sz = 0;
+        UINT w = 0, h = 0;
+        bool nv12 = false;
+        int refs = 0;
+        ~FrameBuf() { free(px); }
+    };
     pthread_mutex_t frame_lock_ = PTHREAD_MUTEX_INITIALIZER;
     FrameBuf *frame_ = nullptr;
     FrameBuf *held_ = nullptr;   /* a scrub's newest frame before its target, presented only if the clip ends first */
@@ -871,13 +877,19 @@ public:
             b = new (std::nothrow) FrameBuf;
             if (!b) return;
         }
-        static const uint8_t kPad[TT_OVERREAD] = {};
-        b->px.drop_front(b->px.size());
-        /* Append pixels + TT_OVERREAD zero padding (sws_scale SIMD reads behind frame); fallible on OOM */
-        if (!b->px.append(p, need) || !b->px.append(kPad, TT_OVERREAD)) {
-            delete b;
-            return;
+        size_t alloc_sz = need + TT_OVERREAD;
+        if (b->cap < alloc_sz) {
+            uint8_t *q = (uint8_t *)realloc(b->px, alloc_sz);
+            if (!q) {
+                delete b;
+                return;
+            }
+            b->px = q;
+            b->cap = alloc_sz;
         }
+        memcpy(b->px, p, need);
+        memset(b->px + need, 0, TT_OVERREAD);   /* sws_scale SIMD reads behind frame */
+        b->sz = need;
         b->w = w; b->h = h; b->nv12 = nv12; b->refs = 1;
         tt::ScopedLock l(frame_lock_);
         if (hold) { put_frame_locked(held_); held_ = b; held_pts_ = ts; return; }
@@ -2006,7 +2018,7 @@ public:
         int ow = (int)(vx1 - vx0), oh = (int)(vy1 - vy0);
         if (!f->nv12 && !rgba && cw == ow && ch == oh) {
             /* 1:1 BGR0 -> BGRA copy with opaque alpha (and optional mirror): skip sws_scale completely. */
-            const uint32_t *src_px = (const uint32_t *)f->px.data() + (size_t)cy * fw + (size_t)cx;
+            const uint32_t *src_px = (const uint32_t *)f->px + (size_t)cy * fw + (size_t)cx;
             for (int y = 0; y < oh; y++) {
                 const uint32_t *srow = src_px + (size_t)y * fw;
                 uint32_t *drow = px + (size_t)(vy0 + y) * W + (size_t)vx0;
@@ -2030,12 +2042,12 @@ public:
             if (ox + adj_w > (int)fw) { adj_w = (int)fw - ox; if (adj_w < 2 && ox >= 2) { ox -= 2; adj_w = 2; } }
             if (oy + adj_h > (int)fh) { adj_h = (int)fh - oy; if (adj_h < 2 && oy >= 2) { oy -= 2; adj_h = 2; } }
             cx = ox; cy = oy; cw = adj_w; ch = adj_h;
-            in[0] = (const uint8_t *)f->px.data() + (size_t)cy * fw + (size_t)cx;
-            in[1] = (const uint8_t *)f->px.data() + (size_t)fw * fh + (size_t)(cy / 2) * fw + (size_t)cx;
+            in[0] = f->px + (size_t)cy * fw + (size_t)cx;
+            in[1] = f->px + (size_t)fw * fh + (size_t)(cy / 2) * fw + (size_t)cx;
             inl[0] = (int)fw;
             inl[1] = (int)fw;
         } else {
-            in[0] = (const uint8_t *)f->px.data() + ((size_t)cy * fw + (size_t)cx) * 4;
+            in[0] = f->px + ((size_t)cy * fw + (size_t)cx) * 4;
             inl[0] = (int)fw * 4;
         }
         /* Write directly into img_ at (vx0, vy0) with stride W*4; sws fills 0xFF alpha for non-alpha sources. */
@@ -2107,7 +2119,7 @@ public:
                             !mirror && d.Width == f->w && d.Height == f->h && sx == 0 && sy == 0 && sw == (int)f->w && sh == (int)f->h) {
                             direct = true;
                         } else if (full_cover && f->w >= 2 && f->h >= 2 && !((f->w | f->h) & 1) &&
-                                   f->px.size() >= (size_t)f->w * f->h * 3 / 2) {
+                                   f->sz >= (size_t)f->w * f->h * 3 / 2) {
                             /* Compute clipped source rect in frame pixels (same math as compose_frame). */
                             double fx0 = (vx0 - bx) / bw, fx1 = (vx1 - bx) / bw, fy0 = (vy0 - by) / bh, fy1 = (vy1 - by) / bh;
                             if (mirror) { double t = fx0; fx0 = 1 - fx1; fx1 = 1 - t; }
@@ -2134,7 +2146,7 @@ public:
                     return valid;
                 }
                 if (direct) {
-                    HRESULT hr = tt_mf_d3d11_write(tex, 0, (const uint8_t *)f->px.data(), d.Width);
+                    HRESULT hr = tt_mf_d3d11_write(tex, 0, f->px, d.Width);
                     tt::ScopedLock fl(frame_lock_);
                     put_frame_locked(f);
                     return hr;
@@ -2158,8 +2170,8 @@ public:
                         } else {
                             img2_.resize(nv12_bytes);
                             const uint8_t *in[4] = {
-                                (const uint8_t *)f->px.data() + (size_t)sy * f->w + (size_t)sx,
-                                (const uint8_t *)f->px.data() + (size_t)f->w * f->h + (size_t)(sy / 2) * f->w + (size_t)sx,
+                                f->px + (size_t)sy * f->w + (size_t)sx,
+                                f->px + (size_t)f->w * f->h + (size_t)(sy / 2) * f->w + (size_t)sx,
                                 nullptr, nullptr
                             };
                             int inl[4] = { (int)f->w, (int)f->w, 0, 0 };

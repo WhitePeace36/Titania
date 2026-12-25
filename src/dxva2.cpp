@@ -19,7 +19,7 @@
 #include "com.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
-#include "util/unwind_lock.h"
+#include "util/read_once.h"
 #include "util/unwind_undo.h"
 #include "mf_d3d.h"
 #include "video_device_handles.h"
@@ -335,20 +335,18 @@ public:
         UINT n = (UINT)rts_.size();
         if (pDecoderRenderTargets) {
             if (n > 0) {
-                arr = (void **)tt_CoTaskMemAlloc(n * sizeof(void *));
+                arr = (void **)tt_CoTaskMemAlloc((size_t)n * sizeof(void *));
                 if (!arr) return E_OUTOFMEMORY;
-                struct ArrGuard { void **arr; UINT done; } ag = { arr, 0 };
-                tt::UnwindUndo undo(&ag, [](void *p) {
-                    auto *g = static_cast<ArrGuard *>(p);
-                    if (!tt_unwind_ending) {
-                        for (UINT j = 0; j < g->done; j++) tt::com_release_safe(tt_d3d::unk(g->arr[j]));
-                    }
-                    tt_CoTaskMemFree(g->arr);
-                }, true);
+                memset(arr, 0, (size_t)n * sizeof(void *));
+                /* Heap-allocated zero-terminated sentinel: safe across guest SEH/longjmp, at_end=false for guest Release. */
+                tt::UnwindUndo undo(arr, [](void *p) {
+                    void **a = static_cast<void **>(p);
+                    for (UINT j = 0; a[j]; j++) tt::com_release_safe(tt_d3d::unk(a[j]));
+                    tt_CoTaskMemFree(a);
+                });
                 for (UINT i = 0; i < n; i++) {
                     { tt::AppCall app; tt_d3d::unk(rts_[i])->AddRef(); }
                     arr[i] = rts_[i];
-                    ag.done = i + 1;
                 }
                 undo.end();
             }
@@ -636,8 +634,10 @@ public:
         std::vector<void *> targets;
         targets.reserve(n);
         for (UINT i = 0; i < n; i++) {
-            if (!tt_dxva2::probe_com_unk(rts[i])) return E_INVALIDARG;
-            targets.push_back(rts[i]);
+            void *s = nullptr;
+            tt_read_once(s, &rts[i]);
+            if (!tt_dxva2::probe_com_unk(s)) return E_INVALIDARG;
+            targets.push_back(s);
         }
         auto *d = new (std::nothrow) tt_dxva2::VideoDecoder(this, *pg, vd, cfg, targets);
         if (!d) return E_OUTOFMEMORY;
