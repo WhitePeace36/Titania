@@ -391,11 +391,95 @@ struct MasterClient {
 };
 void release_fx_list(std::vector<Fx> &list);
 void release_master_client(MasterClient &mc);
+struct DpdsBuf {
+    UINT32 *p = nullptr;
+    size_t n = 0;
+    DpdsBuf() = default;
+    DpdsBuf(const DpdsBuf &) = delete;
+    DpdsBuf &operator=(const DpdsBuf &) = delete;
+    DpdsBuf(DpdsBuf &&o) noexcept : p(o.p), n(o.n) { o.p = nullptr; o.n = 0; }
+    WINAPI __attribute__((noinline, cold)) void free_slow() { free(p); p = nullptr; n = 0; }
+    __attribute__((always_inline)) void reset() { if (__builtin_expect(p != nullptr, 0)) free_slow(); }
+    __attribute__((always_inline)) DpdsBuf &operator=(DpdsBuf &&o) noexcept
+    {
+        if (this != &o) { reset(); p = o.p; n = o.n; o.p = nullptr; o.n = 0; }
+        return *this;
+    }
+    __attribute__((always_inline)) ~DpdsBuf() { reset(); }
+    bool assign_copy(const UINT32 *src, size_t cnt)
+    {
+        reset();
+        if (!cnt) return true;
+        size_t bytes = 0;
+        if (!tt::checked_mul(cnt, sizeof(UINT32), &bytes)) return false;
+        UINT32 *buf = (UINT32 *)malloc(bytes);
+        if (!buf) return false;
+        memcpy(buf, src, bytes);
+        p = buf; n = cnt;
+        return true;
+    }
+    const UINT32 *data() const { return p; }
+    UINT32 *data() { return p; }
+    size_t size() const { return n; }
+    UINT32 operator[](size_t i) const { return p[i]; }
+    void swap(DpdsBuf &o) noexcept { std::swap(p, o.p); std::swap(n, o.n); }
+};
 struct QBuf {
     XAUDIO2_BUFFER b;
     UINT32 total, play_end, loop_begin, loop_end, pos, loops;
     bool started, exit_loop, was_exit;   /* was_exit: exit_loop while the voice is HELD */
-    std::vector<UINT32> dpds;   /* xWMA: owned copy of XAUDIO2_BUFFER_WMA::pDecodedPacketCumulativeBytes */
+    DpdsBuf dpds;   /* xWMA: owned copy of XAUDIO2_BUFFER_WMA::pDecodedPacketCumulativeBytes */
+};
+/* Fixed-capacity 64-slot ring buffer for Voice::q (XAUDIO2_MAX_QUEUED_BUFFERS == 64):
+ * lazily allocated once on first submit so per-frame SubmitSourceBuffer does 0 heap allocs & 0 SysV calls. */
+struct QBufRing {
+    static constexpr uint32_t CAP = XAUDIO2_MAX_QUEUED_BUFFERS;
+    static_assert((CAP & (CAP - 1u)) == 0, "QBufRing CAP must be power of 2");
+    QBuf *slots = nullptr;
+    uint32_t head = 0, len = 0;
+    QBufRing() = default;
+    QBufRing(const QBufRing &) = delete;
+    QBufRing &operator=(const QBufRing &) = delete;
+    ~QBufRing() { clear(); delete[] slots; }
+    bool empty() const { return len == 0; }
+    size_t size() const { return len; }
+    QBuf &front() { return slots[head]; }
+    QBuf &back() { return slots[(head + len - 1u) & (CAP - 1u)]; }
+    WINAPI __attribute__((noinline, cold)) bool alloc_slow()
+    {
+        slots = new (std::nothrow) QBuf[CAP]();
+        return slots != nullptr;
+    }
+    __attribute__((always_inline)) bool try_push_back(QBuf &&q)
+    {
+        if (__builtin_expect(!slots, 0) && !alloc_slow()) return false;
+        slots[(head + len) & (CAP - 1u)] = std::move(q);
+        len++;
+        return true;
+    }
+    void pop_front()
+    {
+        if (!len) return;
+        slots[head].dpds.reset();
+        head = (head + 1u) & (CAP - 1u);
+        len--;
+    }
+    void pop_back()
+    {
+        if (!len) return;
+        len--;
+        slots[(head + len) & (CAP - 1u)].dpds.reset();
+    }
+    void clear() { while (len) pop_front(); }
+    struct Iter {
+        QBuf *slots;
+        uint32_t head, idx;
+        QBuf &operator*() const { return slots[(head + idx) & (CAP - 1u)]; }
+        Iter &operator++() { idx++; return *this; }
+        bool operator!=(const Iter &o) const { return idx != o.idx; }
+    };
+    Iter begin() { return { slots, head, 0 }; }
+    Iter end() { return { slots, head, len }; }
 };
 enum Kind { SOURCE, SUBMIX, MASTER };
 
@@ -441,7 +525,7 @@ struct Voice : Settings {
     SrcFormat fmt;
     IXAudio2VoiceCallback *cb = nullptr;
     float max_ratio = 2.0f;
-    std::deque<QBuf> q;
+    QBufRing q;
     std::vector<void *> flushed;   /* OnBufferEnd for these at the next pass */
     Resampler rs;
     UINT64 played = 0;
@@ -450,7 +534,7 @@ struct Voice : Settings {
     void *state_ctx = nullptr;
     UINT32 state_qsz = 0;
     alignas(8) UINT64 state_played = 0;
-    void publish_state()
+    __attribute__((always_inline)) void publish_state()
     {
         void *ctx = q.empty() ? nullptr : q.front().b.pContext;
         UINT32 qsz = (UINT32)q.size();
@@ -561,37 +645,52 @@ struct SendSnap {
     size_t m_off, m_len;
     size_t send_idx;   /* index into v->sends for fstate (pinned while dsp_busy == v) */
 };
-/* the recursive engine lock and its owner's recursion depth (changed only by the owner, under the lock):
- * wait_idle can only drop a lock held once */
+/* Recursive 0-spill engine lock backed by tt::CallMutex (inline CAS fast path; WINAPI cold contention wait)
+ * and its owner's recursion depth (changed only by the owner, under the lock): wait_idle drops a depth-1 lock. */
+struct EngineEntry : tt_unwind_entry {
+    __attribute__((always_inline)) explicit EngineEntry(void (*drop)(void *)) : tt_unwind_entry(nullptr, drop) {}
+    __attribute__((always_inline)) ~EngineEntry() = default;
+    __attribute__((always_inline)) void held(void *obj) { if (at < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) tt_unwind_locks.e[at].obj = obj; }
+};
 struct EngineLock {
-    pthread_mutex_t m;
+    tt::CallMutex m;
     int depth = 0;
-    tt::CallEntry *entry = nullptr;   /* of the hold that took it */
-    void acquire()
+    EngineEntry *entry = nullptr;   /* of the hold that took it */
+    WINAPI __attribute__((noinline, cold)) void acquire_slow()
+    {
+        for (;;) {
+            if (m.wait()) return;
+            tt_nosuspend_leave();
+            tt_nosuspend_enter();
+            if (m.try_lock()) return;
+        }
+    }
+    __attribute__((always_inline)) void acquire()
     {
         tt_nosuspend_enter();
-        int r = tt_mutex_trylock_plain(&m);
-        if (__builtin_expect(r == EBUSY, 0)) r = tt_mutex_lock_blocked(&m);
-        if (r && r != EOWNERDEAD) { tt_nosuspend_leave(); return; }
+        if (__builtin_expect(!m.try_lock(), 0)) acquire_slow();
         depth++;
     }
-    void release()
+    __attribute__((always_inline)) void release()
     {
         depth--;
-        tt_mutex_unlock_plain(&m);
-        tt_nosuspend_leave();
+        m.unlock();
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(--tt_nosuspend == 0 && tt_suspend_pending != 0, 0))
+            tt_unwind_leave_ms();
     }
 };
 class EngineHold {
-    struct Hold { EngineLock &l; ~Hold() { l.release(); } } hold_;
-    tt::CallEntry on_unwind_;   /* gone before the release: a thread that was ended stops in there and runs what is listed */
+    struct Hold { EngineLock &l; __attribute__((always_inline)) ~Hold() { l.release(); } } hold_;
+    EngineEntry on_unwind_;   /* gone before the release: a thread that was ended stops in there and runs what is listed */
 public:
     __attribute__((always_inline)) explicit EngineHold(EngineLock &l)
-        : hold_{ (l.acquire(), l) }, on_unwind_([](void *p) { if (auto *e = static_cast<EngineLock *>(p)) { e->depth--; tt_mutex_unlock_unwind(&e->m); } })
+        : hold_{ (l.acquire(), l) }, on_unwind_([](void *p) { if (auto *e = static_cast<EngineLock *>(p)) { e->depth--; e->m.unlock(); if (tt_nosuspend > 0) tt_nosuspend_leave(); } })
     {
         on_unwind_.held(&l);
         if (l.depth == 1) l.entry = &on_unwind_;
     }
+    __attribute__((always_inline)) ~EngineHold() = default;
     EngineHold(const EngineHold &) = delete;
     EngineHold &operator=(const EngineHold &) = delete;
 };
@@ -599,7 +698,7 @@ public:
  * does not come back (a jump, an exception, an ended thread) gave the lock back a second time, and the depth stayed wrong */
 class EngineFree {
     EngineLock &l_;
-    tt::CallEntry *entry_;
+    EngineEntry *entry_;
 public:
     explicit EngineFree(EngineLock &l) : l_(l), entry_(l.entry) { entry_->held(nullptr); l_.release(); }
     ~EngineFree() { l_.acquire(); l_.entry = entry_; entry_->held(&l_); }
@@ -648,11 +747,6 @@ public:
 
     Engine()
     {
-        pthread_mutexattr_t a;
-        pthread_mutexattr_init(&a);
-        pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
-        pthread_mutex_init(&lock.m, &a);
-        pthread_mutexattr_destroy(&a);
         wake = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, FALSE, FALSE, nullptr);
         dev_event = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, FALSE, FALSE, nullptr);
         DWORD err = 0;
@@ -700,7 +794,6 @@ public:
         for (CommitScope *c = committing; c; c = c->prev) c->e = nullptr;
         pthread_cond_destroy(&busy_cv);
         pthread_mutex_destroy(&busy_mx);
-        pthread_mutex_destroy(&lock.m);
     }
 
     /* runs a deferred Pending operation under lock */

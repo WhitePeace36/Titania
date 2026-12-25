@@ -13248,3 +13248,14 @@ src/nls_geo.cpp                      ^test_h12_w4c_heap_misc_1440\b
 src/redist_dotnet.cpp                ^test_h12_w4c_heap_misc_1440\b
 src/rtl_tree.cpp                     ^test_h12_w4c_heap_misc_1440\b
 tests/test_h12_w4c_heap_misc_1440.c  ^test_h12_w4c_heap_misc_1440\b
+# test_h11_w2d_gpu_xmm_1440: Hunt-11 Wave 2D (H11G-7..13: 0-spill XAudio2/D3DKMT, ADL, DPlay, D3DRM, DInput, Wayland cursor)
+src/xaudio2_voice.cpp                ^test_h11_w2d_gpu_xmm_1440\b
+src/xaudio2_internal.h               ^test_h11_w2d_gpu_xmm_1440\b
+src/d3dkmt.cpp                       ^test_h11_w2d_gpu_xmm_1440\b
+src/vblank.cpp                       ^test_h11_w2d_gpu_xmm_1440\b
+src/amd_adl.cpp                      ^test_h11_w2d_gpu_xmm_1440\b
+src/dplay.cpp                        ^test_h11_w2d_gpu_xmm_1440\b
+src/d3drm.cpp                        ^test_h11_w2d_gpu_xmm_1440\b
+src/dinput.cpp                       ^test_h11_w2d_gpu_xmm_1440\b
+src/wayland_input.cpp                ^test_h11_w2d_gpu_xmm_1440\b
+tests/test_h11_w2d_gpu_xmm_1440.c    ^test_h11_w2d_gpu_xmm_1440\b

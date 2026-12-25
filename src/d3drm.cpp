@@ -383,27 +383,30 @@ struct ObjState {
     {
         std::vector<DestroyCb> cbs;
         { tt::ScopedLock l(mu); cbs.swap(destroy_cbs); }
-        for (auto &c : cbs) c.cb(iface, c.ctx);
+        for (auto &c : cbs) { tt::AppCall app; c.cb(iface, c.ctx); }
     }
     HRESULT set_name(const char *s)
     {
         if (!s) { tt::ScopedLock l(mu); name.clear(); return D3DRM_OK_; }
         size_t n = 0;
         if (!tt_safe_strnlen(s, 1, 4096, &n) || n >= 4096) return E_INVALIDARG;
+        std::string tmp(s, n);
         tt::ScopedLock l(mu);
-        name.assign(s, n);
+        name.swap(tmp);
         return D3DRM_OK_;
     }
     HRESULT get_name(DWORD *sz, char *out)
     {
         if (!sz || !tt_mem_writable(sz, sizeof(DWORD))) return E_INVALIDARG;
-        tt::ScopedLock l(mu);
-        DWORD req = name.empty() ? 0u : (DWORD)(name.size() + 1);
+        DWORD cap = *sz;
+        std::string snap;
+        { tt::ScopedLock l(mu); snap = name; }
+        DWORD req = snap.empty() ? 0u : (DWORD)(snap.size() + 1);
         if (out) {
-            if (*sz < req) return E_INVALIDARG;
+            if (cap < req) return E_INVALIDARG;
             if (req && !tt_mem_writable(out, req)) return E_INVALIDARG;
-            if (req) memcpy(out, name.c_str(), req);
-            else if (*sz && tt_mem_writable(out, 1)) *out = 0;
+            if (req) memcpy(out, snap.c_str(), req);
+            else if (cap && tt_mem_writable(out, 1)) *out = 0;
         }
         *sz = req;
         return D3DRM_OK_;
@@ -649,17 +652,26 @@ public:
     HRESULT WINAPI GetSpecular(D3DVALUE *r, D3DVALUE *g, D3DVALUE *b) override
     {
         if (!r || !g || !b || !tt_mem_writable(r, 4) || !tt_mem_writable(g, 4) || !tt_mem_writable(b, 4)) return E_INVALIDARG;
-        tt::ScopedLock l(st_.mu); *r = sr_; *g = sg_; *b = sb_; return D3DRM_OK_;
+        D3DVALUE lr, lg, lb;
+        { tt::ScopedLock l(st_.mu); lr = sr_; lg = sg_; lb = sb_; }
+        *r = lr; *g = lg; *b = lb;
+        return D3DRM_OK_;
     }
     HRESULT WINAPI GetEmissive(D3DVALUE *r, D3DVALUE *g, D3DVALUE *b) override
     {
         if (!r || !g || !b || !tt_mem_writable(r, 4) || !tt_mem_writable(g, 4) || !tt_mem_writable(b, 4)) return E_INVALIDARG;
-        tt::ScopedLock l(st_.mu); *r = er_; *g = eg_; *b = eb_; return D3DRM_OK_;
+        D3DVALUE lr, lg, lb;
+        { tt::ScopedLock l(st_.mu); lr = er_; lg = eg_; lb = eb_; }
+        *r = lr; *g = lg; *b = lb;
+        return D3DRM_OK_;
     }
     HRESULT WINAPI GetAmbient(D3DVALUE *r, D3DVALUE *g, D3DVALUE *b) override
     {
         if (!r || !g || !b || !tt_mem_writable(r, 4) || !tt_mem_writable(g, 4) || !tt_mem_writable(b, 4)) return E_INVALIDARG;
-        tt::ScopedLock l(st_.mu); *r = ar_; *g = ag_; *b = ab_; return D3DRM_OK_;
+        D3DVALUE lr, lg, lb;
+        { tt::ScopedLock l(st_.mu); lr = ar_; lg = ag_; lb = ab_; }
+        *r = lr; *g = lg; *b = lb;
+        return D3DRM_OK_;
     }
     HRESULT WINAPI SetAmbient(D3DVALUE r, D3DVALUE g, D3DVALUE b) override { tt::ScopedLock l(st_.mu); ar_ = r; ag_ = g; ab_ = b; return D3DRM_OK_; }
 };
@@ -865,12 +877,18 @@ public:
         HRESULT WINAPI GetDecalSize(D3DVALUE *w, D3DVALUE *h) override
         {
             if ((w && !tt_mem_writable(w, 4)) || (h && !tt_mem_writable(h, 4))) return E_INVALIDARG;
-            tt::ScopedLock l(t->st_.mu); if (w) *w = t->decal_w_; if (h) *h = t->decal_h_; return D3DRM_OK_;
+            D3DVALUE lw, lh;
+            { tt::ScopedLock l(t->st_.mu); lw = t->decal_w_; lh = t->decal_h_; }
+            if (w) *w = lw; if (h) *h = lh;
+            return D3DRM_OK_;
         }
         HRESULT WINAPI GetDecalOrigin(LONG *x, LONG *y) override
         {
             if ((x && !tt_mem_writable(x, 4)) || (y && !tt_mem_writable(y, 4))) return E_INVALIDARG;
-            tt::ScopedLock l(t->st_.mu); if (x) *x = t->decal_x_; if (y) *y = t->decal_y_; return D3DRM_OK_;
+            LONG lx, ly;
+            { tt::ScopedLock l(t->st_.mu); lx = t->decal_x_; ly = t->decal_y_; }
+            if (x) *x = lx; if (y) *y = ly;
+            return D3DRM_OK_;
         }
         D3DRMIMAGE_ *WINAPI GetImage() override { tt::ScopedLock l(t->st_.mu); return t->image_; }
         DWORD WINAPI GetShades() override { tt::ScopedLock l(t->st_.mu); return t->shades_; }
@@ -925,7 +943,10 @@ public:
         HRESULT WINAPI GetCacheOptions(LONG *imp, DWORD *fl) override
         {
             if ((imp && !tt_mem_writable(imp, 4)) || (fl && !tt_mem_writable(fl, 4))) return E_INVALIDARG;
-            tt::ScopedLock l(t->st_.mu); if (imp) *imp = t->cache_imp_; if (fl) *fl = t->cache_flags_; return D3DRM_OK_;
+            LONG limp; DWORD lfl;
+            { tt::ScopedLock l(t->st_.mu); limp = t->cache_imp_; lfl = t->cache_flags_; }
+            if (imp) *imp = limp; if (fl) *fl = lfl;
+            return D3DRM_OK_;
         }
         HRESULT WINAPI SetDownsampleCallback(void *, void *) override { return D3DRM_OK_; }
         HRESULT WINAPI SetValidationCallback(void *, void *) override { return D3DRM_OK_; }
@@ -1297,50 +1318,76 @@ public:
     HRESULT WINAPI SetTextureTopology(BOOL wu, BOOL wv) override { tt::ScopedLock l(st_.mu); wrap_u_ = wu ? TRUE : FALSE; wrap_v_ = wv ? TRUE : FALSE; return D3DRM_OK_; }
     HRESULT WINAPI GetVertex(DWORD idx, D3DVECTOR_ *v, D3DVECTOR_ *n) override
     {
-        tt::ScopedLock l(st_.mu);
-        if (idx >= verts_.size()) return D3DRMERR_BADVALUE_;
-        if (v) { if (!tt_mem_writable(v, sizeof *v)) return E_INVALIDARG; *v = verts_[idx]; }
-        if (n) { if (!tt_mem_writable(n, sizeof *n)) return E_INVALIDARG; *n = norms_[idx]; }
+        if ((v && !tt_mem_writable(v, sizeof *v)) || (n && !tt_mem_writable(n, sizeof *n))) return E_INVALIDARG;
+        D3DVECTOR_ lv{}, ln{};
+        {
+            tt::ScopedLock l(st_.mu);
+            if (idx >= verts_.size()) return D3DRMERR_BADVALUE_;
+            lv = verts_[idx];
+            ln = norms_[idx];
+        }
+        if (v) *v = lv;
+        if (n) *n = ln;
         return D3DRM_OK_;
     }
     HRESULT WINAPI GetVertices(DWORD *cnt, D3DVECTOR_ *v, D3DVECTOR_ *n) override
     {
         if (!cnt || !tt_mem_writable(cnt, 4)) return E_INVALIDARG;
-        tt::ScopedLock l(st_.mu);
-        DWORD k = (DWORD)verts_.size();
+        DWORD cap = *cnt;
+        std::vector<D3DVECTOR_> vs, ns;
+        DWORD k = 0;
+        {
+            tt::ScopedLock l(st_.mu);
+            k = (DWORD)verts_.size();
+            if ((v || n) && cap >= k) {
+                if (v) vs = verts_;
+                if (n) ns = norms_;
+            }
+        }
         if (v || n) {
-            if (*cnt < k) { *cnt = k; return D3DRMERR_BADVALUE_; }
-            if (v && k) { if (!tt_probe_write_array(v, k, sizeof(D3DVECTOR_))) return E_INVALIDARG; memcpy(v, verts_.data(), (size_t)k * sizeof(D3DVECTOR_)); }
-            if (n && k) { if (!tt_probe_write_array(n, k, sizeof(D3DVECTOR_))) return E_INVALIDARG; memcpy(n, norms_.data(), (size_t)k * sizeof(D3DVECTOR_)); }
+            if (cap < k) { *cnt = k; return D3DRMERR_BADVALUE_; }
+            if (v && k) { if (!tt_probe_write_array(v, k, sizeof(D3DVECTOR_))) return E_INVALIDARG; memcpy(v, vs.data(), (size_t)k * sizeof(D3DVECTOR_)); }
+            if (n && k) { if (!tt_probe_write_array(n, k, sizeof(D3DVECTOR_))) return E_INVALIDARG; memcpy(n, ns.data(), (size_t)k * sizeof(D3DVECTOR_)); }
         }
         *cnt = k;
         return D3DRM_OK_;
     }
     HRESULT WINAPI GetTextureCoordinates(DWORD v, D3DVALUE *tu, D3DVALUE *tv) override
     {
-        tt::ScopedLock l(st_.mu);
-        if (v >= uvs_.size()) return D3DRMERR_BADVALUE_;
-        if (tu) { if (!tt_mem_writable(tu, 4)) return E_INVALIDARG; *tu = uvs_[v].first; }
-        if (tv) { if (!tt_mem_writable(tv, 4)) return E_INVALIDARG; *tv = uvs_[v].second; }
+        if ((tu && !tt_mem_writable(tu, 4)) || (tv && !tt_mem_writable(tv, 4))) return E_INVALIDARG;
+        std::pair<D3DVALUE, D3DVALUE> uv{};
+        {
+            tt::ScopedLock l(st_.mu);
+            if (v >= uvs_.size()) return D3DRMERR_BADVALUE_;
+            uv = uvs_[v];
+        }
+        if (tu) *tu = uv.first;
+        if (tv) *tv = uv.second;
         return D3DRM_OK_;
     }
     HRESULT WINAPI GetTextureTopology(BOOL *wu, BOOL *wv) override
     {
         if ((wu && !tt_mem_writable(wu, 4)) || (wv && !tt_mem_writable(wv, 4))) return E_INVALIDARG;
-        tt::ScopedLock l(st_.mu); if (wu) *wu = wrap_u_; if (wv) *wv = wrap_v_; return D3DRM_OK_;
+        BOOL lu, lv;
+        { tt::ScopedLock l(st_.mu); lu = wrap_u_; lv = wrap_v_; }
+        if (wu) *wu = lu; if (wv) *wv = lv;
+        return D3DRM_OK_;
     }
     HRESULT WINAPI GetNormal(D3DVECTOR_ *n) override
     {
         if (!n || !tt_mem_writable(n, sizeof *n)) return E_INVALIDARG;
-        tt::ScopedLock l(st_.mu);
-        if (verts_.size() >= 3) {
-            D3DVECTOR_ a = { verts_[1].x - verts_[0].x, verts_[1].y - verts_[0].y, verts_[1].z - verts_[0].z };
-            D3DVECTOR_ b = { verts_[2].x - verts_[0].x, verts_[2].y - verts_[0].y, verts_[2].z - verts_[0].z };
-            D3DVECTOR_ c = { a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x };
-            float len = sqrtf(c.x * c.x + c.y * c.y + c.z * c.z);
-            if (len > 0.0f) { c.x /= len; c.y /= len; c.z /= len; *n = c; return D3DRM_OK_; }
+        D3DVECTOR_ out = { 0.0f, 0.0f, 1.0f };
+        {
+            tt::ScopedLock l(st_.mu);
+            if (verts_.size() >= 3) {
+                D3DVECTOR_ a = { verts_[1].x - verts_[0].x, verts_[1].y - verts_[0].y, verts_[1].z - verts_[0].z };
+                D3DVECTOR_ b = { verts_[2].x - verts_[0].x, verts_[2].y - verts_[0].y, verts_[2].z - verts_[0].z };
+                D3DVECTOR_ c = { a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x };
+                float len = sqrtf(c.x * c.x + c.y * c.y + c.z * c.z);
+                if (len > 0.0f) { c.x /= len; c.y /= len; c.z /= len; out = c; }
+            }
         }
-        *n = { 0.0f, 0.0f, 1.0f };
+        *n = out;
         return D3DRM_OK_;
     }
     HRESULT WINAPI GetTexture(tt::IUnknown **out) override
@@ -1453,15 +1500,17 @@ public:
     HRESULT WINAPI GetBox(D3DRMBOX_ *box) override
     {
         if (!box || !tt_mem_writable(box, sizeof *box)) return E_INVALIDARG;
-        tt::ScopedLock l(st_.mu);
-        bool any = false;
         D3DRMBOX_ b = {};
-        for (auto &g : groups_) {
-            for (auto &v : g.verts) {
-                if (!any) { b.min = b.max = v.position; any = true; }
-                else {
-                    b.min.x = std::min(b.min.x, v.position.x); b.min.y = std::min(b.min.y, v.position.y); b.min.z = std::min(b.min.z, v.position.z);
-                    b.max.x = std::max(b.max.x, v.position.x); b.max.y = std::max(b.max.y, v.position.y); b.max.z = std::max(b.max.z, v.position.z);
+        {
+            tt::ScopedLock l(st_.mu);
+            bool any = false;
+            for (auto &g : groups_) {
+                for (auto &v : g.verts) {
+                    if (!any) { b.min = b.max = v.position; any = true; }
+                    else {
+                        b.min.x = std::min(b.min.x, v.position.x); b.min.y = std::min(b.min.y, v.position.y); b.min.z = std::min(b.min.z, v.position.z);
+                        b.max.x = std::max(b.max.x, v.position.x); b.max.y = std::max(b.max.y, v.position.y); b.max.z = std::max(b.max.z, v.position.z);
+                    }
                 }
             }
         }
@@ -1472,12 +1521,19 @@ public:
     {
         if (!ret || !tt_mem_writable(ret, sizeof *ret)) return E_INVALIDARG;
         if (vc > 0x1000000u || fc > 0x1000000u) return E_OUTOFMEMORY;
+        size_t vbytes = (size_t)vc * sizeof(D3DRMVERTEX_);
+        void *probe = vbytes ? malloc(vbytes) : nullptr;
+        if (vbytes && !probe) return E_OUTOFMEMORY;
+        free(probe);
         std::vector<unsigned> fd;
         if (fc && fdata) {
             if (vpf) {
                 uint64_t total = (uint64_t)fc * vpf;
                 if (total > 0x1000000u) return E_OUTOFMEMORY;
                 if (!tt_probe_read_array(fdata, (size_t)total, sizeof(unsigned))) return E_INVALIDARG;
+                void *fp = malloc((size_t)total * sizeof(unsigned));
+                if (!fp) return E_OUTOFMEMORY;
+                free(fp);
                 fd.assign(fdata, fdata + total);
             } else {
                 size_t idx = 0;
@@ -1496,20 +1552,37 @@ public:
         g.face_data = std::move(fd);
         g.fcount = fc;
         g.vpf = vpf;
-        tt::ScopedLock l(st_.mu);
-        *ret = (D3DRMGROUPINDEX)groups_.size();
-        groups_.push_back(std::move(g));
+        D3DRMGROUPINDEX gid = 0;
+        {
+            tt::ScopedLock l(st_.mu);
+            gid = (D3DRMGROUPINDEX)groups_.size();
+            groups_.push_back(std::move(g));
+        }
+        *ret = gid;
         return D3DRM_OK_;
     }
     HRESULT WINAPI SetVertices(D3DRMGROUPINDEX id, unsigned idx, unsigned cnt, D3DRMVERTEX_ *vals) override
     {
+        if (cnt > 0x1000000u) return E_OUTOFMEMORY;
         if (cnt && !tt_probe_read_array(vals, cnt, sizeof(D3DRMVERTEX_))) return E_INVALIDARG;
-        tt::ScopedLock l(st_.mu);
-        if (id < 0 || (size_t)id >= groups_.size()) return D3DRMERR_BADVALUE_;
-        auto &v = groups_[(size_t)id].verts;
-        if ((uint64_t)idx + cnt > v.size()) return D3DRMERR_BADVALUE_;
-        if (cnt) memcpy(v.data() + idx, vals, (size_t)cnt * sizeof(D3DRMVERTEX_));
-        return D3DRM_OK_;
+        D3DRMVERTEX_ *snap = nullptr;
+        if (cnt) {
+            snap = (D3DRMVERTEX_ *)malloc((size_t)cnt * sizeof(D3DRMVERTEX_));
+            if (!snap) return E_OUTOFMEMORY;
+            memcpy(snap, vals, (size_t)cnt * sizeof(D3DRMVERTEX_));
+        }
+        HRESULT hr = D3DRM_OK_;
+        {
+            tt::ScopedLock l(st_.mu);
+            if (id < 0 || (size_t)id >= groups_.size()) hr = D3DRMERR_BADVALUE_;
+            else {
+                auto &v = groups_[(size_t)id].verts;
+                if ((uint64_t)idx + cnt > v.size()) hr = D3DRMERR_BADVALUE_;
+                else if (cnt) memcpy(v.data() + idx, snap, (size_t)cnt * sizeof(D3DRMVERTEX_));
+            }
+        }
+        free(snap);
+        return hr;
     }
     HRESULT WINAPI SetGroupColor(D3DRMGROUPINDEX id, D3DCOLOR c) override
     {
@@ -1576,19 +1649,31 @@ public:
     unsigned WINAPI GetGroupCount() override { tt::ScopedLock l(st_.mu); return (unsigned)groups_.size(); }
     HRESULT WINAPI GetGroup(D3DRMGROUPINDEX id, unsigned *vc, unsigned *fc, unsigned *vpf, DWORD *fdsz, unsigned *fdata) override
     {
-        tt::ScopedLock l(st_.mu);
-        if (id < 0 || (size_t)id >= groups_.size()) return D3DRMERR_BADVALUE_;
-        auto &g = groups_[(size_t)id];
-        if (vc) { if (!tt_mem_writable(vc, 4)) return E_INVALIDARG; *vc = (unsigned)g.verts.size(); }
-        if (fc) { if (!tt_mem_writable(fc, 4)) return E_INVALIDARG; *fc = g.fcount; }
-        if (vpf) { if (!tt_mem_writable(vpf, 4)) return E_INVALIDARG; *vpf = g.vpf; }
+        if ((vc && !tt_mem_writable(vc, 4)) || (fc && !tt_mem_writable(fc, 4)) ||
+            (vpf && !tt_mem_writable(vpf, 4)) || (fdsz && !tt_mem_writable(fdsz, 4)))
+            return E_INVALIDARG;
+        DWORD cap = fdsz ? *fdsz : 0;
+        unsigned lvc = 0, lfc = 0, lvpf = 0;
+        DWORD need = 0;
+        std::vector<unsigned> fd;
+        {
+            tt::ScopedLock l(st_.mu);
+            if (id < 0 || (size_t)id >= groups_.size()) return D3DRMERR_BADVALUE_;
+            auto &g = groups_[(size_t)id];
+            lvc = (unsigned)g.verts.size();
+            lfc = g.fcount;
+            lvpf = g.vpf;
+            need = (DWORD)g.face_data.size();
+            if (fdsz && fdata && cap >= need && need) fd = g.face_data;
+        }
+        if (vc) *vc = lvc;
+        if (fc) *fc = lfc;
+        if (vpf) *vpf = lvpf;
         if (fdsz) {
-            if (!tt_mem_writable(fdsz, 4)) return E_INVALIDARG;
-            DWORD need = (DWORD)g.face_data.size();
             if (fdata) {
-                if (*fdsz < need) { *fdsz = need; return D3DRMERR_BADVALUE_; }
+                if (cap < need) { *fdsz = need; return D3DRMERR_BADVALUE_; }
                 if (need && !tt_probe_write_array(fdata, need, sizeof(unsigned))) return E_INVALIDARG;
-                if (need) memcpy(fdata, g.face_data.data(), (size_t)need * sizeof(unsigned));
+                if (need) memcpy(fdata, fd.data(), (size_t)need * sizeof(unsigned));
             }
             *fdsz = need;
         }
@@ -1597,11 +1682,15 @@ public:
     HRESULT WINAPI GetVertices(D3DRMGROUPINDEX id, DWORD idx, DWORD cnt, D3DRMVERTEX_ *out) override
     {
         if (cnt && !tt_probe_write_array(out, cnt, sizeof(D3DRMVERTEX_))) return E_INVALIDARG;
-        tt::ScopedLock l(st_.mu);
-        if (id < 0 || (size_t)id >= groups_.size()) return D3DRMERR_BADVALUE_;
-        auto &v = groups_[(size_t)id].verts;
-        if ((uint64_t)idx + cnt > v.size()) return D3DRMERR_BADVALUE_;
-        if (cnt) memcpy(out, v.data() + idx, (size_t)cnt * sizeof(D3DRMVERTEX_));
+        std::vector<D3DRMVERTEX_> snap;
+        {
+            tt::ScopedLock l(st_.mu);
+            if (id < 0 || (size_t)id >= groups_.size()) return D3DRMERR_BADVALUE_;
+            auto &v = groups_[(size_t)id].verts;
+            if ((uint64_t)idx + cnt > v.size()) return D3DRMERR_BADVALUE_;
+            if (cnt) snap.assign(v.begin() + idx, v.begin() + idx + cnt);
+        }
+        if (cnt) memcpy(out, snap.data(), (size_t)cnt * sizeof(D3DRMVERTEX_));
         return D3DRM_OK_;
     }
     D3DCOLOR WINAPI GetGroupColor(D3DRMGROUPINDEX id) override { tt::ScopedLock l(st_.mu); return (id >= 0 && (size_t)id < groups_.size()) ? groups_[(size_t)id].color : 0; }
@@ -2299,12 +2388,16 @@ public:
     HRESULT get_box_impl(D3DRMBOX_ *box)
     {
         if (!box || !tt_mem_writable(box, sizeof *box)) return E_INVALIDARG;
-        tt::ScopedLock l(st_.mu);
-        if (verts_.empty()) { *box = {}; return D3DRM_OK_; }
-        D3DRMBOX_ b = { verts_[0], verts_[0] };
-        for (const auto &v : verts_) {
-            b.min.x = std::min(b.min.x, v.x); b.min.y = std::min(b.min.y, v.y); b.min.z = std::min(b.min.z, v.z);
-            b.max.x = std::max(b.max.x, v.x); b.max.y = std::max(b.max.y, v.y); b.max.z = std::max(b.max.z, v.z);
+        D3DRMBOX_ b{};
+        {
+            tt::ScopedLock l(st_.mu);
+            if (!verts_.empty()) {
+                b = { verts_[0], verts_[0] };
+                for (const auto &v : verts_) {
+                    b.min.x = std::min(b.min.x, v.x); b.min.y = std::min(b.min.y, v.y); b.min.z = std::min(b.min.z, v.z);
+                    b.max.x = std::max(b.max.x, v.x); b.max.y = std::max(b.max.y, v.y); b.max.z = std::max(b.max.z, v.z);
+                }
+            }
         }
         *box = b;
         return D3DRM_OK_;
@@ -2316,6 +2409,19 @@ public:
         if (vc && !tt_probe_read_array(v, vc, sizeof(D3DVECTOR_))) return E_INVALIDARG;
         if (nc && !tt_probe_read_array(n, nc, sizeof(D3DVECTOR_))) return E_INVALIDARG;
         if (!fdata || !tt_mem_readable(fdata, sizeof(DWORD))) return E_INVALIDARG;
+        std::vector<D3DVECTOR_> vsnap, nsnap;
+        if (vc) {
+            void *p = malloc((size_t)vc * sizeof(D3DVECTOR_));
+            if (!p) return E_OUTOFMEMORY;
+            free(p);
+            vsnap.assign(v, v + vc);
+        }
+        if (nc) {
+            void *p = malloc((size_t)nc * sizeof(D3DVECTOR_));
+            if (!p) return E_OUTOFMEMORY;
+            free(p);
+            nsnap.assign(n, n + nc);
+        }
         std::vector<DWORD> parsed;
         size_t pos = 0;
         std::vector<ComBox<ID3DRMFace2>> created_faces;
@@ -2330,7 +2436,7 @@ public:
             if (!face) return E_OUTOFMEMORY;
             for (DWORD i = 0; i < nverts; i++) {
                 DWORD vi = fdata[pos + 1 + (nc ? i * 2 : i)];
-                if (vi < vc) face->AddVertex(v[vi].x, v[vi].y, v[vi].z);
+                if (vi < vc) face->AddVertex(vsnap[vi].x, vsnap[vi].y, vsnap[vi].z);
             }
             ComBox<ID3DRMFace2> fbox = adopt_com(static_cast<ID3DRMFace2 *>(face));
             if (!fbox) return E_OUTOFMEMORY;
@@ -2340,10 +2446,10 @@ public:
         }
         {
             tt::ScopedLock l(st_.mu);
-            verts_.insert(verts_.end(), v, v + vc);
+            verts_.insert(verts_.end(), vsnap.begin(), vsnap.end());
             uvs_.resize(verts_.size(), { 0.0f, 0.0f });
             vcolors_.resize(verts_.size(), color_);
-            norms_.insert(norms_.end(), n, n + nc);
+            norms_.insert(norms_.end(), nsnap.begin(), nsnap.end());
             face_data_.insert(face_data_.end(), parsed.begin(), parsed.end());
             for (auto &f : created_faces) faces_.push_back(f);
         }
@@ -2360,39 +2466,50 @@ public:
     HRESULT get_geom_impl(DWORD *vc, D3DVECTOR_ *v, DWORD *nc, D3DVECTOR_ *n, DWORD *fdsz, DWORD *fd)
     {
         if ((v && !vc) || (n && !nc) || (fd && !fdsz)) return D3DRMERR_BADVALUE_;
-        tt::ScopedLock l(st_.mu);
+        if ((vc && !tt_mem_writable(vc, 4)) || (nc && !tt_mem_writable(nc, 4)) || (fdsz && !tt_mem_writable(fdsz, 4)))
+            return E_INVALIDARG;
+        DWORD vcap = vc ? *vc : 0, ncap = nc ? *nc : 0, fcap = fdsz ? *fdsz : 0;
+        std::vector<D3DVECTOR_> vs, ns;
+        std::vector<DWORD> fs;
+        DWORD vsz = 0, nsz = 0, fsz = 0;
+        {
+            tt::ScopedLock l(st_.mu);
+            vsz = (DWORD)verts_.size();
+            nsz = (DWORD)norms_.size();
+            fsz = (DWORD)face_data_.size();
+            if (vc && v && vcap >= vsz) vs = verts_;
+            if (nc && n && ncap >= nsz) ns = norms_;
+            if (fdsz && fd && fcap >= fsz) fs = face_data_;
+        }
         if (vc) {
-            if (!tt_mem_writable(vc, 4)) return E_INVALIDARG;
             if (v) {
-                if (*vc < verts_.size()) { *vc = (DWORD)verts_.size(); return D3DRMERR_BADVALUE_; }
-                if (!verts_.empty()) {
-                    if (!tt_probe_write_array(v, verts_.size(), sizeof(D3DVECTOR_))) return E_INVALIDARG;
-                    memcpy(v, verts_.data(), verts_.size() * sizeof(D3DVECTOR_));
+                if (vcap < vsz) { *vc = vsz; return D3DRMERR_BADVALUE_; }
+                if (vsz) {
+                    if (!tt_probe_write_array(v, vsz, sizeof(D3DVECTOR_))) return E_INVALIDARG;
+                    memcpy(v, vs.data(), (size_t)vsz * sizeof(D3DVECTOR_));
                 }
             }
-            *vc = (DWORD)verts_.size();
+            *vc = vsz;
         }
         if (nc) {
-            if (!tt_mem_writable(nc, 4)) return E_INVALIDARG;
             if (n) {
-                if (*nc < norms_.size()) { *nc = (DWORD)norms_.size(); return D3DRMERR_BADVALUE_; }
-                if (!norms_.empty()) {
-                    if (!tt_probe_write_array(n, norms_.size(), sizeof(D3DVECTOR_))) return E_INVALIDARG;
-                    memcpy(n, norms_.data(), norms_.size() * sizeof(D3DVECTOR_));
+                if (ncap < nsz) { *nc = nsz; return D3DRMERR_BADVALUE_; }
+                if (nsz) {
+                    if (!tt_probe_write_array(n, nsz, sizeof(D3DVECTOR_))) return E_INVALIDARG;
+                    memcpy(n, ns.data(), (size_t)nsz * sizeof(D3DVECTOR_));
                 }
             }
-            *nc = (DWORD)norms_.size();
+            *nc = nsz;
         }
         if (fdsz) {
-            if (!tt_mem_writable(fdsz, 4)) return E_INVALIDARG;
             if (fd) {
-                if (*fdsz < face_data_.size()) { *fdsz = (DWORD)face_data_.size(); return D3DRMERR_BADVALUE_; }
-                if (!face_data_.empty()) {
-                    if (!tt_probe_write_array(fd, face_data_.size(), sizeof(DWORD))) return E_INVALIDARG;
-                    memcpy(fd, face_data_.data(), face_data_.size() * sizeof(DWORD));
+                if (fcap < fsz) { *fdsz = fsz; return D3DRMERR_BADVALUE_; }
+                if (fsz) {
+                    if (!tt_probe_write_array(fd, fsz, sizeof(DWORD))) return E_INVALIDARG;
+                    memcpy(fd, fs.data(), (size_t)fsz * sizeof(DWORD));
                 }
             }
-            *fdsz = (DWORD)face_data_.size();
+            *fdsz = fsz;
         }
         return D3DRM_OK_;
     }
@@ -2861,7 +2978,18 @@ public:
         HRESULT WINAPI ReserveSpace(DWORD vc, DWORD nc, DWORD fc) override
         {
             if (vc > 0x1000000u || nc > 0x1000000u || fc > 0x1000000u) return E_OUTOFMEMORY;
-            tt::ScopedLock l(b->st_.mu); b->verts_.reserve(vc); b->norms_.reserve(nc); b->faces_.reserve(fc); return D3DRM_OK_;
+            /* Verify requested capacity is allocatable off-lock (avoid throwing bad_alloc / SIGABRT under -fno-exceptions). */
+            void *p1 = vc ? malloc((size_t)vc * sizeof(D3DVECTOR_)) : nullptr;
+            void *p2 = nc ? malloc((size_t)nc * sizeof(D3DVECTOR_)) : nullptr;
+            void *p3 = fc ? malloc((size_t)fc * sizeof(ComBox<ID3DRMFace2>)) : nullptr;
+            bool ok = (!vc || p1) && (!nc || p2) && (!fc || p3);
+            free(p3); free(p2); free(p1);
+            if (!ok) return E_OUTOFMEMORY;
+            constexpr DWORD PRE_CAP = 0x10000u;
+            DWORD rv = std::min(vc, PRE_CAP), rn = std::min(nc, PRE_CAP), rf = std::min(fc, PRE_CAP);
+            tt::ScopedLock l(b->st_.mu);
+            b->verts_.reserve(rv); b->norms_.reserve(rn); b->faces_.reserve(rf);
+            return D3DRM_OK_;
         }
         HRESULT WINAPI SetColorRGB(D3DVALUE r, D3DVALUE g, D3DVALUE bl) override { tt::ScopedLock l(b->st_.mu); b->color_ = make_rgba(r, g, bl, 1.0f); return D3DRM_OK_; }
         HRESULT WINAPI SetColor(D3DCOLOR c) override { tt::ScopedLock l(b->st_.mu); b->color_ = c; return D3DRM_OK_; }
@@ -2915,10 +3043,15 @@ public:
         HRESULT WINAPI GetVertices(DWORD *vc, D3DVECTOR_ *v, DWORD *nc, D3DVECTOR_ *n, DWORD *fdsz, DWORD *fd) override { return b->get_geom_impl(vc, v, nc, n, fdsz, fd); }
         HRESULT WINAPI GetTextureCoordinates(DWORD idx, D3DVALUE *tu, D3DVALUE *tv) override
         {
-            tt::ScopedLock l(b->st_.mu);
-            if (idx >= b->uvs_.size()) return D3DRMERR_BADVALUE_;
-            if (tu) { if (!tt_mem_writable(tu, 4)) return E_INVALIDARG; *tu = b->uvs_[idx].first; }
-            if (tv) { if (!tt_mem_writable(tv, 4)) return E_INVALIDARG; *tv = b->uvs_[idx].second; }
+            if ((tu && !tt_mem_writable(tu, 4)) || (tv && !tt_mem_writable(tv, 4))) return E_INVALIDARG;
+            std::pair<D3DVALUE, D3DVALUE> uv{};
+            {
+                tt::ScopedLock l(b->st_.mu);
+                if (idx >= b->uvs_.size()) return D3DRMERR_BADVALUE_;
+                uv = b->uvs_[idx];
+            }
+            if (tu) *tu = uv.first;
+            if (tv) *tv = uv.second;
             return D3DRM_OK_;
         }
         int WINAPI AddVertex(D3DVALUE x, D3DVALUE y, D3DVALUE z) override
@@ -3016,16 +3149,26 @@ public:
         HRESULT WINAPI GetVertex(DWORD idx, D3DVECTOR_ *v) override
         {
             if (!v || !tt_mem_writable(v, sizeof *v)) return E_INVALIDARG;
-            tt::ScopedLock l(b->st_.mu);
-            if (idx >= b->verts_.size()) return D3DRMERR_BADVALUE_;
-            *v = b->verts_[idx]; return D3DRM_OK_;
+            D3DVECTOR_ lv{};
+            {
+                tt::ScopedLock l(b->st_.mu);
+                if (idx >= b->verts_.size()) return D3DRMERR_BADVALUE_;
+                lv = b->verts_[idx];
+            }
+            *v = lv;
+            return D3DRM_OK_;
         }
         HRESULT WINAPI GetNormal(DWORD idx, D3DVECTOR_ *n) override
         {
             if (!n || !tt_mem_writable(n, sizeof *n)) return E_INVALIDARG;
-            tt::ScopedLock l(b->st_.mu);
-            if (idx >= b->norms_.size()) return D3DRMERR_BADVALUE_;
-            *n = b->norms_[idx]; return D3DRM_OK_;
+            D3DVECTOR_ ln{};
+            {
+                tt::ScopedLock l(b->st_.mu);
+                if (idx >= b->norms_.size()) return D3DRMERR_BADVALUE_;
+                ln = b->norms_[idx];
+            }
+            *n = ln;
+            return D3DRM_OK_;
         }
         HRESULT WINAPI DeleteVertices(DWORD first, DWORD cnt) override
         {
@@ -3113,7 +3256,7 @@ public:
         }
         HRESULT WINAPI DeleteSubMesh(tt::IUnknown *) override { return D3DRMERR_NOTFOUND_; }
         HRESULT WINAPI Enable(DWORD v) override { tt::ScopedLock l(b->st_.mu); b->enabled_ = v; return D3DRM_OK_; }
-        HRESULT WINAPI GetEnable(DWORD *v) override { if (!v || !tt_mem_writable(v, 4)) return E_INVALIDARG; tt::ScopedLock l(b->st_.mu); *v = b->enabled_; return D3DRM_OK_; }
+        HRESULT WINAPI GetEnable(DWORD *v) override { if (!v || !tt_mem_writable(v, 4)) return E_INVALIDARG; DWORD e; { tt::ScopedLock l(b->st_.mu); e = b->enabled_; } *v = e; return D3DRM_OK_; }
         HRESULT WINAPI AddTriangles(DWORD, DWORD format, DWORD vcount, void *data) override
         {
             if (vcount == 0) return D3DRM_OK_;
@@ -3142,26 +3285,52 @@ public:
         {
             if ((uint64_t)start + cnt > 0x1000000u) return E_OUTOFMEMORY;
             if (cnt && !tt_probe_read_array(v, cnt, sizeof(D3DVECTOR_))) return E_INVALIDARG;
-            tt::ScopedLock l(b->st_.mu);
-            if (start + cnt > b->verts_.size()) {
-                b->verts_.resize(start + cnt);
-                b->uvs_.resize(start + cnt, { 0.0f, 0.0f });
-                b->vcolors_.resize(start + cnt, b->color_);
+            size_t need = (size_t)start + cnt;
+            D3DVECTOR_ *snap = nullptr;
+            if (cnt) {
+                snap = (D3DVECTOR_ *)malloc((size_t)cnt * sizeof(D3DVECTOR_));
+                if (!snap) return E_OUTOFMEMORY;
+                memcpy(snap, v, (size_t)cnt * sizeof(D3DVECTOR_));
             }
-            if (cnt) memcpy(b->verts_.data() + start, v, (size_t)cnt * sizeof(D3DVECTOR_));
+            if (need) {
+                void *p1 = malloc(need * sizeof(D3DVECTOR_));
+                void *p2 = malloc(need * sizeof(std::pair<D3DVALUE, D3DVALUE>));
+                void *p3 = malloc(need * sizeof(D3DCOLOR));
+                bool ok = p1 && p2 && p3;
+                free(p3); free(p2); free(p1);
+                if (!ok) { free(snap); return E_OUTOFMEMORY; }
+            }
+            {
+                tt::ScopedLock l(b->st_.mu);
+                if (need > b->verts_.size()) {
+                    b->verts_.resize(need);
+                    b->uvs_.resize(need, { 0.0f, 0.0f });
+                    b->vcolors_.resize(need, b->color_);
+                }
+                if (cnt) memcpy(b->verts_.data() + start, snap, (size_t)cnt * sizeof(D3DVECTOR_));
+            }
+            free(snap);
             return D3DRM_OK_;
         }
         HRESULT WINAPI GetVertices(DWORD start, DWORD *cnt, D3DVECTOR_ *v) override
         {
             if (!cnt || !tt_mem_writable(cnt, 4)) return E_INVALIDARG;
-            tt::ScopedLock l(b->st_.mu);
-            if (start > b->verts_.size()) return D3DRMERR_BADVALUE_;
-            DWORD avail = (DWORD)(b->verts_.size() - start);
+            DWORD want = *cnt;
+            DWORD avail = 0, n = 0;
+            std::vector<D3DVECTOR_> snap;
+            {
+                tt::ScopedLock l(b->st_.mu);
+                if (start > b->verts_.size()) return D3DRMERR_BADVALUE_;
+                avail = (DWORD)(b->verts_.size() - start);
+                if (v) {
+                    n = std::min(avail, want);
+                    if (n) snap.assign(b->verts_.begin() + start, b->verts_.begin() + start + n);
+                }
+            }
             if (v) {
-                DWORD n = std::min(avail, *cnt);
                 if (n) {
                     if (!tt_probe_write_array(v, n, sizeof(D3DVECTOR_))) return E_INVALIDARG;
-                    memcpy(v, b->verts_.data() + start, (size_t)n * sizeof(D3DVECTOR_));
+                    memcpy(v, snap.data(), (size_t)n * sizeof(D3DVECTOR_));
                 }
                 *cnt = n;
             } else {
@@ -3173,22 +3342,45 @@ public:
         {
             if ((uint64_t)start + cnt > 0x1000000u) return E_OUTOFMEMORY;
             if (cnt && !tt_probe_read_array(n, cnt, sizeof(D3DVECTOR_))) return E_INVALIDARG;
-            tt::ScopedLock l(b->st_.mu);
-            if (start + cnt > b->norms_.size()) b->norms_.resize(start + cnt);
-            if (cnt) memcpy(b->norms_.data() + start, n, (size_t)cnt * sizeof(D3DVECTOR_));
+            size_t need = (size_t)start + cnt;
+            D3DVECTOR_ *snap = nullptr;
+            if (cnt) {
+                snap = (D3DVECTOR_ *)malloc((size_t)cnt * sizeof(D3DVECTOR_));
+                if (!snap) return E_OUTOFMEMORY;
+                memcpy(snap, n, (size_t)cnt * sizeof(D3DVECTOR_));
+            }
+            if (need) {
+                void *p1 = malloc(need * sizeof(D3DVECTOR_));
+                if (!p1) { free(snap); return E_OUTOFMEMORY; }
+                free(p1);
+            }
+            {
+                tt::ScopedLock l(b->st_.mu);
+                if (need > b->norms_.size()) b->norms_.resize(need);
+                if (cnt) memcpy(b->norms_.data() + start, snap, (size_t)cnt * sizeof(D3DVECTOR_));
+            }
+            free(snap);
             return D3DRM_OK_;
         }
         HRESULT WINAPI GetNormals(DWORD start, DWORD *cnt, D3DVECTOR_ *n) override
         {
             if (!cnt || !tt_mem_writable(cnt, 4)) return E_INVALIDARG;
-            tt::ScopedLock l(b->st_.mu);
-            if (start > b->norms_.size()) return D3DRMERR_BADVALUE_;
-            DWORD avail = (DWORD)(b->norms_.size() - start);
+            DWORD want = *cnt;
+            DWORD avail = 0, k = 0;
+            std::vector<D3DVECTOR_> snap;
+            {
+                tt::ScopedLock l(b->st_.mu);
+                if (start > b->norms_.size()) return D3DRMERR_BADVALUE_;
+                avail = (DWORD)(b->norms_.size() - start);
+                if (n) {
+                    k = std::min(avail, want);
+                    if (k) snap.assign(b->norms_.begin() + start, b->norms_.begin() + start + k);
+                }
+            }
             if (n) {
-                DWORD k = std::min(avail, *cnt);
                 if (k) {
                     if (!tt_probe_write_array(n, k, sizeof(D3DVECTOR_))) return E_INVALIDARG;
-                    memcpy(n, b->norms_.data() + start, (size_t)k * sizeof(D3DVECTOR_));
+                    memcpy(n, snap.data(), (size_t)k * sizeof(D3DVECTOR_));
                 }
                 *cnt = k;
             } else {
@@ -3580,20 +3772,28 @@ public:
     HRESULT get_parent(tt::IUnknown **out, bool v3)
     {
         if (!tt_probe_out_ptr((void **)out)) return D3DRMERR_BADVALUE_;
-        tt::ScopedLock l(g_d3drm_lock);
-        if (!parent_ || !parent_->st_.try_addref()) { *out = nullptr; return D3DRM_OK_; }
-        *out = v3 ? static_cast<tt::IUnknown *>(&parent_->i3) : static_cast<tt::IUnknown *>(&parent_->i2);
+        tt::IUnknown *res = nullptr;
+        {
+            tt::ScopedLock l(g_d3drm_lock);
+            if (parent_ && parent_->st_.try_addref())
+                res = v3 ? static_cast<tt::IUnknown *>(&parent_->i3) : static_cast<tt::IUnknown *>(&parent_->i2);
+        }
+        *out = res;
         return D3DRM_OK_;
     }
     HRESULT get_scene(tt::IUnknown **out, bool v3)
     {
         if (!tt_probe_out_ptr((void **)out)) return D3DRMERR_BADVALUE_;
-        tt::ScopedLock l(g_d3drm_lock);
-        D3DRMFrame *cur = this;
-        while (cur->parent_) cur = cur->parent_;
-        if (!cur->st_.try_addref()) { *out = nullptr; return D3DRMERR_BADOBJECT_; }
-        *out = v3 ? static_cast<tt::IUnknown *>(&cur->i3) : static_cast<tt::IUnknown *>(&cur->i2);
-        return D3DRM_OK_;
+        tt::IUnknown *res = nullptr;
+        {
+            tt::ScopedLock l(g_d3drm_lock);
+            D3DRMFrame *cur = this;
+            while (cur->parent_) cur = cur->parent_;
+            if (cur->st_.try_addref())
+                res = v3 ? static_cast<tt::IUnknown *>(&cur->i3) : static_cast<tt::IUnknown *>(&cur->i2);
+        }
+        *out = res;
+        return res ? D3DRM_OK_ : D3DRMERR_BADOBJECT_;
     }
     HRESULT move_impl(D3DVALUE delta)
     {
@@ -3607,7 +3807,7 @@ public:
             xform_[3][2] += vel_.z * delta;
             cbs = move_cbs_;
         }
-        for (auto &c : cbs) c.cb(c.v3 ? (void *)&i3 : (void *)&i2, c.ctx, delta);
+        for (auto &c : cbs) { tt::AppCall app; c.cb(c.v3 ? (void *)&i3 : (void *)&i2, c.ctx, delta); }
         {
             tt::ScopedLock l(g_d3drm_lock);
             for (auto *k : children_) {
@@ -3728,12 +3928,18 @@ public:
         HRESULT WINAPI GetPosition(tt::IUnknown *, D3DVECTOR_ *p) override
         {
             if (!p || !tt_mem_writable(p, sizeof *p)) return E_INVALIDARG;
-            tt::ScopedLock l(f->st_.mu); p->x = f->xform_[3][0]; p->y = f->xform_[3][1]; p->z = f->xform_[3][2]; return D3DRM_OK_;
+            D3DVECTOR_ pos{};
+            { tt::ScopedLock l(f->st_.mu); pos = { f->xform_[3][0], f->xform_[3][1], f->xform_[3][2] }; }
+            *p = pos;
+            return D3DRM_OK_;
         }
         HRESULT WINAPI GetRotation(tt::IUnknown *, D3DVECTOR_ *ax, D3DVALUE *th) override
         {
             if (!ax || !th || !tt_mem_writable(ax, sizeof *ax) || !tt_mem_writable(th, 4)) return E_INVALIDARG;
-            tt::ScopedLock l(f->st_.mu); *ax = f->rot_axis_; *th = f->rot_theta_; return D3DRM_OK_;
+            D3DVECTOR_ la{}; D3DVALUE lt = 0;
+            { tt::ScopedLock l(f->st_.mu); la = f->rot_axis_; lt = f->rot_theta_; }
+            *ax = la; *th = lt;
+            return D3DRM_OK_;
         }
         HRESULT WINAPI GetScene(tt::IUnknown **out) override { return f->get_scene(out, false); }
         DWORD WINAPI GetSortMode() override { tt::ScopedLock l(f->st_.mu); return f->sort_mode_; }
@@ -3749,19 +3955,30 @@ public:
         HRESULT WINAPI GetTransform(D3DRMMATRIX4D_ m) override
         {
             if (!m || !tt_mem_writable(m, sizeof(D3DRMMATRIX4D_))) return E_INVALIDARG;
-            tt::ScopedLock l(f->st_.mu); memcpy(m, f->xform_, sizeof(D3DRMMATRIX4D_)); return D3DRM_OK_;
+            D3DRMMATRIX4D_ cur;
+            { tt::ScopedLock l(f->st_.mu); memcpy(cur, f->xform_, sizeof(D3DRMMATRIX4D_)); }
+            memcpy(m, cur, sizeof(D3DRMMATRIX4D_));
+            return D3DRM_OK_;
         }
         HRESULT WINAPI GetVelocity(tt::IUnknown *, D3DVECTOR_ *v, BOOL) override
         {
             if (!v || !tt_mem_writable(v, sizeof *v)) return E_INVALIDARG;
-            tt::ScopedLock l(f->st_.mu); *v = f->vel_; return D3DRM_OK_;
+            D3DVECTOR_ lv{};
+            { tt::ScopedLock l(f->st_.mu); lv = f->vel_; }
+            *v = lv;
+            return D3DRM_OK_;
         }
         HRESULT WINAPI GetOrientation(tt::IUnknown *, D3DVECTOR_ *dir, D3DVECTOR_ *up) override
         {
             if ((dir && !tt_mem_writable(dir, sizeof *dir)) || (up && !tt_mem_writable(up, sizeof *up))) return E_INVALIDARG;
-            tt::ScopedLock l(f->st_.mu);
-            if (dir) *dir = { f->xform_[2][0], f->xform_[2][1], f->xform_[2][2] };
-            if (up) *up = { f->xform_[1][0], f->xform_[1][1], f->xform_[1][2] };
+            D3DVECTOR_ ld{}, lu{};
+            {
+                tt::ScopedLock l(f->st_.mu);
+                ld = { f->xform_[2][0], f->xform_[2][1], f->xform_[2][2] };
+                lu = { f->xform_[1][0], f->xform_[1][1], f->xform_[1][2] };
+            }
+            if (dir) *dir = ld;
+            if (up) *up = lu;
             return D3DRM_OK_;
         }
         HRESULT WINAPI GetVisuals(ID3DRMArray **out) override
@@ -3780,7 +3997,10 @@ public:
         HRESULT WINAPI GetTextureTopology(BOOL *wu, BOOL *wv) override
         {
             if ((wu && !tt_mem_writable(wu, 4)) || (wv && !tt_mem_writable(wv, 4))) return E_INVALIDARG;
-            tt::ScopedLock l(f->st_.mu); if (wu) *wu = f->wrap_u_; if (wv) *wv = f->wrap_v_; return D3DRM_OK_;
+            BOOL lu, lv;
+            { tt::ScopedLock l(f->st_.mu); lu = f->wrap_u_; lv = f->wrap_v_; }
+            if (wu) *wu = lu; if (wv) *wv = lv;
+            return D3DRM_OK_;
         }
         HRESULT WINAPI InverseTransform(D3DVECTOR_ *d, D3DVECTOR_ *s) override
         {
@@ -3822,7 +4042,10 @@ public:
         HRESULT WINAPI GetSceneFogParams(D3DVALUE *s, D3DVALUE *e, D3DVALUE *d) override
         {
             if ((s && !tt_mem_writable(s, 4)) || (e && !tt_mem_writable(e, 4)) || (d && !tt_mem_writable(d, 4))) return E_INVALIDARG;
-            tt::ScopedLock l(f->st_.mu); if (s) *s = f->fog_start_; if (e) *e = f->fog_end_; if (d) *d = f->fog_density_; return D3DRM_OK_;
+            D3DVALUE ls, le, ld;
+            { tt::ScopedLock l(f->st_.mu); ls = f->fog_start_; le = f->fog_end_; ld = f->fog_density_; }
+            if (s) *s = ls; if (e) *e = le; if (d) *d = ld;
+            return D3DRM_OK_;
         }
         HRESULT WINAPI SetSceneBackground(D3DCOLOR c) override { tt::ScopedLock l(f->st_.mu); f->bg_color_ = c; return D3DRM_OK_; }
         HRESULT WINAPI SetSceneBackgroundRGB(D3DVALUE r, D3DVALUE g, D3DVALUE b) override { tt::ScopedLock l(f->st_.mu); f->bg_color_ = make_rgba(r, g, b, 1.0f); return D3DRM_OK_; }
@@ -3876,15 +4099,23 @@ public:
         HRESULT WINAPI GetBox(D3DRMBOX_ *box) override
         {
             if (!box || !tt_mem_writable(box, sizeof *box)) return E_INVALIDARG;
-            tt::ScopedLock l(f->st_.mu);
-            if (!f->box_set_) return D3DRMERR_BOXNOTSET_;
-            *box = f->box_; return D3DRM_OK_;
+            D3DRMBOX_ b{};
+            {
+                tt::ScopedLock l(f->st_.mu);
+                if (!f->box_set_) return D3DRMERR_BOXNOTSET_;
+                b = f->box_;
+            }
+            *box = b;
+            return D3DRM_OK_;
         }
         BOOL WINAPI GetBoxEnable() override { tt::ScopedLock l(f->st_.mu); return f->box_enable_; }
         HRESULT WINAPI GetAxes(D3DVECTOR_ *dir, D3DVECTOR_ *up) override
         {
             if ((dir && !tt_mem_writable(dir, sizeof *dir)) || (up && !tt_mem_writable(up, sizeof *up))) return E_INVALIDARG;
-            tt::ScopedLock l(f->st_.mu); if (dir) *dir = f->axis_dir_; if (up) *up = f->axis_up_; return D3DRM_OK_;
+            D3DVECTOR_ ld{}, lu{};
+            { tt::ScopedLock l(f->st_.mu); ld = f->axis_dir_; lu = f->axis_up_; }
+            if (dir) *dir = ld; if (up) *up = lu;
+            return D3DRM_OK_;
         }
         HRESULT WINAPI GetMaterial(tt::IUnknown **out) override
         {
@@ -3900,7 +4131,8 @@ public:
         HRESULT WINAPI SetBox(D3DRMBOX_ *box) override
         {
             if (!box || !tt_mem_readable(box, sizeof *box)) return E_INVALIDARG;
-            tt::ScopedLock l(f->st_.mu); f->box_ = *box; f->box_set_ = TRUE; return D3DRM_OK_;
+            D3DRMBOX_ b = *box;
+            tt::ScopedLock l(f->st_.mu); f->box_ = b; f->box_set_ = TRUE; return D3DRM_OK_;
         }
         HRESULT WINAPI SetBoxEnable(BOOL e) override { tt::ScopedLock l(f->st_.mu); f->box_enable_ = e ? TRUE : FALSE; return D3DRM_OK_; }
         HRESULT WINAPI SetAxes(D3DVALUE dx, D3DVALUE dy, D3DVALUE dz, D3DVALUE ux, D3DVALUE uy, D3DVALUE uz) override
@@ -4101,7 +4333,7 @@ public:
             return D3DRM_OK_;
         }
         HRESULT WINAPI SetTraversalOptions(DWORD fl) override { if (fl & ~3u) return D3DRMERR_BADVALUE_; tt::ScopedLock l(f->st_.mu); f->traversal_opts_ = fl; return D3DRM_OK_; }
-        HRESULT WINAPI GetTraversalOptions(DWORD *fl) override { if (!fl || !tt_mem_writable(fl, 4)) return E_INVALIDARG; tt::ScopedLock l(f->st_.mu); *fl = f->traversal_opts_; return D3DRM_OK_; }
+        HRESULT WINAPI GetTraversalOptions(DWORD *fl) override { if (!fl || !tt_mem_writable(fl, 4)) return E_INVALIDARG; DWORD v; { tt::ScopedLock l(f->st_.mu); v = f->traversal_opts_; } *fl = v; return D3DRM_OK_; }
         HRESULT WINAPI SetSceneFogMethod(DWORD m) override { tt::ScopedLock l(f->st_.mu); f->fog_method_ = m; return D3DRM_OK_; }
         HRESULT WINAPI GetSceneFogMethod(DWORD *m) override { if (!m || !tt_mem_writable(m, 4)) return E_INVALIDARG; tt::ScopedLock l(f->st_.mu); *m = f->fog_method_; return D3DRM_OK_; }
         HRESULT WINAPI SetMaterialOverride(D3DRMMATERIALOVERRIDE_ *ov) override
@@ -5529,7 +5761,10 @@ public:
         HRESULT WINAPI GetPlane(D3DVALUE *lf, D3DVALUE *rt, D3DVALUE *bt, D3DVALUE *tp) override
         {
             if ((lf && !tt_mem_writable(lf, 4)) || (rt && !tt_mem_writable(rt, 4)) || (bt && !tt_mem_writable(bt, 4)) || (tp && !tt_mem_writable(tp, 4))) return E_INVALIDARG;
-            tt::ScopedLock l(v->st_.mu); if (lf) *lf = v->left_; if (rt) *rt = v->right_; if (bt) *bt = v->bottom_; if (tp) *tp = v->top_; return D3DRM_OK_;
+            D3DVALUE ll, lr, lb, lt;
+            { tt::ScopedLock l(v->st_.mu); ll = v->left_; lr = v->right_; lb = v->bottom_; lt = v->top_; }
+            if (lf) *lf = ll; if (rt) *rt = lr; if (bt) *bt = lb; if (tp) *tp = lt;
+            return D3DRM_OK_;
         }
         HRESULT WINAPI Pick(LONG, LONG, ID3DRMPickedArray **out) override
         {
@@ -5877,11 +6112,14 @@ public:
     HRESULT WINAPI GetKeys(D3DVALUE tmin, D3DVALUE tmax, DWORD *cnt, D3DRMANIMATIONKEY_ *out) override
     {
         if (!cnt || !tt_mem_writable(cnt, 4)) return E_INVALIDARG;
-        tt::ScopedLock l(st_.mu);
+        DWORD want = *cnt;
         std::vector<D3DRMANIMATIONKEY_> hit;
-        for (const auto &k : keys_) if (k.dvTime >= tmin && k.dvTime <= tmax) hit.push_back(k);
+        {
+            tt::ScopedLock l(st_.mu);
+            for (const auto &k : keys_) if (k.dvTime >= tmin && k.dvTime <= tmax) hit.push_back(k);
+        }
         if (out) {
-            DWORD n = std::min((DWORD)hit.size(), *cnt);
+            DWORD n = std::min((DWORD)hit.size(), want);
             if (n) {
                 if (!tt_probe_write_array(out, n, sizeof(D3DRMANIMATIONKEY_))) return E_INVALIDARG;
                 memcpy(out, hit.data(), (size_t)n * sizeof(D3DRMANIMATIONKEY_));
@@ -6168,20 +6406,20 @@ public:
     HRESULT WINAPI GetLoadStatus(void *st) override { if (!st || !tt_mem_writable(st, 4)) return E_INVALIDARG; DWORD sz = 0; memcpy(&sz, st, 4); if (sz >= 4 && sz <= 256 && tt_mem_writable(st, sz)) { memset(st, 0, sz); memcpy(st, &sz, 4); } return D3DRM_OK_; }
     HRESULT WINAPI SetMinRenderDetail(D3DVALUE d) override { tt::ScopedLock l(st_.mu); min_detail_ = d; return D3DRM_OK_; }
     HRESULT WINAPI Abort(DWORD) override { return D3DRM_OK_; }
-    HRESULT WINAPI GetFaceDetail(DWORD *c) override { if (!c || !tt_mem_writable(c, 4)) return E_INVALIDARG; tt::ScopedLock l(st_.mu); *c = face_detail_; return D3DRM_OK_; }
-    HRESULT WINAPI GetVertexDetail(DWORD *c) override { if (!c || !tt_mem_writable(c, 4)) return E_INVALIDARG; tt::ScopedLock l(st_.mu); *c = vert_detail_; return D3DRM_OK_; }
+    HRESULT WINAPI GetFaceDetail(DWORD *c) override { if (!c || !tt_mem_writable(c, 4)) return E_INVALIDARG; DWORD v; { tt::ScopedLock l(st_.mu); v = face_detail_; } *c = v; return D3DRM_OK_; }
+    HRESULT WINAPI GetVertexDetail(DWORD *c) override { if (!c || !tt_mem_writable(c, 4)) return E_INVALIDARG; DWORD v; { tt::ScopedLock l(st_.mu); v = vert_detail_; } *c = v; return D3DRM_OK_; }
     HRESULT WINAPI SetFaceDetail(DWORD c) override { tt::ScopedLock l(st_.mu); face_detail_ = c; return D3DRM_OK_; }
     HRESULT WINAPI SetVertexDetail(DWORD c) override { tt::ScopedLock l(st_.mu); vert_detail_ = c; return D3DRM_OK_; }
-    HRESULT WINAPI GetFaceDetailRange(DWORD *mn, DWORD *mx) override { if ((mn && !tt_mem_writable(mn, 4)) || (mx && !tt_mem_writable(mx, 4))) return E_INVALIDARG; tt::ScopedLock l(st_.mu); if (mn) *mn = 0; if (mx) *mx = face_detail_; return D3DRM_OK_; }
-    HRESULT WINAPI GetVertexDetailRange(DWORD *mn, DWORD *mx) override { if ((mn && !tt_mem_writable(mn, 4)) || (mx && !tt_mem_writable(mx, 4))) return E_INVALIDARG; tt::ScopedLock l(st_.mu); if (mn) *mn = 0; if (mx) *mx = vert_detail_; return D3DRM_OK_; }
-    HRESULT WINAPI GetDetail(D3DVALUE *d) override { if (!d || !tt_mem_writable(d, 4)) return E_INVALIDARG; tt::ScopedLock l(st_.mu); *d = detail_; return D3DRM_OK_; }
+    HRESULT WINAPI GetFaceDetailRange(DWORD *mn, DWORD *mx) override { if ((mn && !tt_mem_writable(mn, 4)) || (mx && !tt_mem_writable(mx, 4))) return E_INVALIDARG; DWORD v; { tt::ScopedLock l(st_.mu); v = face_detail_; } if (mn) *mn = 0; if (mx) *mx = v; return D3DRM_OK_; }
+    HRESULT WINAPI GetVertexDetailRange(DWORD *mn, DWORD *mx) override { if ((mn && !tt_mem_writable(mn, 4)) || (mx && !tt_mem_writable(mx, 4))) return E_INVALIDARG; DWORD v; { tt::ScopedLock l(st_.mu); v = vert_detail_; } if (mn) *mn = 0; if (mx) *mx = v; return D3DRM_OK_; }
+    HRESULT WINAPI GetDetail(D3DVALUE *d) override { if (!d || !tt_mem_writable(d, 4)) return E_INVALIDARG; D3DVALUE v; { tt::ScopedLock l(st_.mu); v = detail_; } *d = v; return D3DRM_OK_; }
     HRESULT WINAPI SetDetail(D3DVALUE d) override { if (d < 0.0f || d > 1.0f) return D3DRMERR_BADVALUE_; tt::ScopedLock l(st_.mu); detail_ = d; return D3DRM_OK_; }
     HRESULT WINAPI RegisterEvents(HANDLE, DWORD, DWORD) override { return D3DRM_OK_; }
     HRESULT WINAPI CreateMesh(ID3DRMMesh **out) override { if (!tt_probe_out_ptr((void **)out)) return E_INVALIDARG; auto *m = new (std::nothrow) D3DRMMesh(); if (!m) { *out = nullptr; return E_OUTOFMEMORY; } *out = m; return D3DRM_OK_; }
     HRESULT WINAPI Duplicate(ID3DRMProgressiveMesh **out) override { return Clone(nullptr, IID_IDirect3DRMProgressiveMesh_, (void **)out); }
     HRESULT WINAPI GetBox(D3DRMBOX_ *box) override { if (!box || !tt_mem_writable(box, sizeof(*box))) return E_INVALIDARG; memset(box, 0, sizeof(*box)); return D3DRM_OK_; }
     HRESULT WINAPI SetQuality(D3DRMRENDERQUALITY q) override { tt::ScopedLock l(st_.mu); quality_ = q; return D3DRM_OK_; }
-    HRESULT WINAPI GetQuality(D3DRMRENDERQUALITY *q) override { if (!q || !tt_mem_writable(q, 4)) return E_INVALIDARG; tt::ScopedLock l(st_.mu); *q = quality_; return D3DRM_OK_; }
+    HRESULT WINAPI GetQuality(D3DRMRENDERQUALITY *q) override { if (!q || !tt_mem_writable(q, 4)) return E_INVALIDARG; D3DRMRENDERQUALITY v; { tt::ScopedLock l(st_.mu); v = quality_; } *q = v; return D3DRM_OK_; }
 };
 
 struct ID3DRMClippedVisual : ID3DRMObject {
@@ -6237,9 +6475,12 @@ public:
         if (!pt || !norm || !id || !tt_mem_readable(pt, sizeof(*pt)) || !tt_mem_readable(norm, sizeof(*norm)) || !tt_mem_writable(id, 4))
             return E_INVALIDARG;
         D3DVECTOR_ p = *pt, n = *norm;
-        tt::ScopedLock l(st_.mu);
-        DWORD pid = next_id_++;
-        planes_.push_back({ pid, p, n });
+        DWORD pid = 0;
+        {
+            tt::ScopedLock l(st_.mu);
+            pid = next_id_++;
+            planes_.push_back({ pid, p, n });
+        }
         *id = pid;
         return D3DRM_OK_;
     }
@@ -6254,22 +6495,39 @@ public:
     HRESULT WINAPI GetPlaneIDs(DWORD *cnt, DWORD *ids, DWORD) override
     {
         if (!cnt || !tt_mem_writable(cnt, 4)) return E_INVALIDARG;
-        tt::ScopedLock l(st_.mu);
-        if (!ids) { *cnt = (DWORD)planes_.size(); return D3DRM_OK_; }
-        DWORD n = std::min(*cnt, (DWORD)planes_.size());
+        DWORD want = *cnt;
+        std::vector<DWORD> snap;
+        DWORD total = 0;
+        {
+            tt::ScopedLock l(st_.mu);
+            total = (DWORD)planes_.size();
+            if (ids) {
+                DWORD n = std::min(want, total);
+                snap.reserve(n);
+                for (DWORD i = 0; i < n; ++i) snap.push_back(planes_[i].id);
+            }
+        }
+        if (!ids) { *cnt = total; return D3DRM_OK_; }
+        DWORD n = (DWORD)snap.size();
         if (n && !tt_probe_write_array(ids, n, 4)) return E_INVALIDARG;
-        for (DWORD i = 0; i < n; ++i) ids[i] = planes_[i].id;
+        for (DWORD i = 0; i < n; ++i) ids[i] = snap[i];
         *cnt = n;
         return D3DRM_OK_;
     }
     HRESULT WINAPI GetPlane(DWORD id, tt::IUnknown *, D3DVECTOR_ *pt, D3DVECTOR_ *norm, DWORD) override
     {
         if ((pt && !tt_mem_writable(pt, sizeof(*pt))) || (norm && !tt_mem_writable(norm, sizeof(*norm)))) return E_INVALIDARG;
-        tt::ScopedLock l(st_.mu);
-        for (const auto &p : planes_) {
-            if (p.id == id) { if (pt) *pt = p.pt; if (norm) *norm = p.norm; return D3DRM_OK_; }
+        bool found = false;
+        D3DVECTOR_ lpt{}, lnorm{};
+        {
+            tt::ScopedLock l(st_.mu);
+            for (const auto &p : planes_) {
+                if (p.id == id) { lpt = p.pt; lnorm = p.norm; found = true; break; }
+            }
         }
-        return D3DRMERR_NOTFOUND_;
+        if (!found) return D3DRMERR_NOTFOUND_;
+        if (pt) *pt = lpt; if (norm) *norm = lnorm;
+        return D3DRM_OK_;
     }
     HRESULT WINAPI SetPlane(DWORD id, tt::IUnknown *, D3DVECTOR_ *pt, D3DVECTOR_ *norm, DWORD) override
     {
@@ -6806,26 +7064,30 @@ public:
         if (!p) { tt::ScopedLock l(mu_); search_path_.clear(); return D3DRM_OK_; }
         size_t n = 0;
         if (!tt_safe_strnlen(p, 1, 4096, &n) || n >= 4096) return E_INVALIDARG;
-        tt::ScopedLock l(mu_); search_path_.assign(p, n); return D3DRM_OK_;
+        std::string tmp(p, n);
+        tt::ScopedLock l(mu_); search_path_.swap(tmp); return D3DRM_OK_;
     }
     HRESULT add_search_path(const char *p)
     {
         if (!p) return D3DRMERR_BADVALUE_;
         size_t n = 0;
         if (!tt_safe_strnlen(p, 1, 4096, &n) || n >= 4096) return E_INVALIDARG;
+        std::string tmp(p, n);
         tt::ScopedLock l(mu_);
         if (!search_path_.empty()) search_path_.push_back(';');
-        search_path_.append(p, n);
+        search_path_.append(tmp);
         return D3DRM_OK_;
     }
     HRESULT get_search_path(DWORD *sz, char *out)
     {
         if (!sz || !tt_mem_writable(sz, 4)) return E_INVALIDARG;
-        tt::ScopedLock l(mu_);
-        DWORD req = (DWORD)(search_path_.size() + 1);
+        DWORD cap = *sz;
+        std::string snap;
+        { tt::ScopedLock l(mu_); snap = search_path_; }
+        DWORD req = (DWORD)(snap.size() + 1);
         if (out) {
-            if (*sz < req || !tt_mem_writable(out, req)) return E_INVALIDARG;
-            memcpy(out, search_path_.c_str(), req);
+            if (cap < req || !tt_mem_writable(out, req)) return E_INVALIDARG;
+            memcpy(out, snap.c_str(), req);
         }
         *sz = req;
         return D3DRM_OK_;
@@ -7145,7 +7407,7 @@ public:
             return D3DRM_OK_;
         }
         HRESULT WINAPI SetOptions(DWORD fl) override { tt::ScopedLock l(r->mu_); r->options_ = fl; return D3DRM_OK_; }
-        HRESULT WINAPI GetOptions(DWORD *fl) override { if (!fl || !tt_mem_writable(fl, 4)) return E_INVALIDARG; tt::ScopedLock l(r->mu_); *fl = r->options_; return D3DRM_OK_; }
+        HRESULT WINAPI GetOptions(DWORD *fl) override { if (!fl || !tt_mem_writable(fl, 4)) return E_INVALIDARG; DWORD v; { tt::ScopedLock l(r->mu_); v = r->options_; } *fl = v; return D3DRM_OK_; }
     } i3;
 };
 

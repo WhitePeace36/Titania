@@ -18,7 +18,10 @@
  */
 #include "amd_gpu.h"
 #include "display.h"
+#include "util/guest_probe.h"
+#include "util/unwind_undo.h"
 #include <dirent.h>
+#include <climits>
 #include <vector>
 
 enum {
@@ -96,14 +99,15 @@ struct Adapter {
 }   // namespace
 
 struct ADLContextImpl {
-    ADLContextImpl *next;
-    adl_malloc_t alloc;
+    ADLContextImpl *next = nullptr;
+    int refs = 1;                /* guarded by adl_lock (1 for live registry + 1 per in-flight Held) */
+    adl_malloc_t alloc = nullptr;
     std::vector<Adapter> adapters;
     std::vector<tt_gpu_display> displays;
 };
 
-/* recursive: the program's allocation callback runs under it and may call ADL again */
-static pthread_mutex_t adl_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+/* Non-recursive region mutex (tt_nosuspend active while held); held ONLY for context list/refcount ops. */
+static pthread_mutex_t adl_lock = PTHREAD_MUTEX_INITIALIZER;
 static ADLContextImpl *adl_contexts;   /* live contexts: a stale or foreign handle is rejected, not followed */
 static ADLContextImpl *adl_default;    /* ADL_Main_Control_Create's */
 
@@ -148,33 +152,52 @@ static ADLContextImpl *build(adl_malloc_t alloc)
     return c;
 }
 
-/* the context of a handle (NULL: ADL 1's), or NULL with *err set; the lock stays held on success */
-static ADLContextImpl *enter(void *handle, int *err)
+/* Acquire a refcounted context handle (NULL: ADL 1's) off-lock; drops ref safely on normal return or unwind. */
+static void adl_release(void *p)
 {
-    pthread_mutex_lock(&adl_lock);
-    ADLContextImpl *c = handle ? nullptr : adl_default;
-    for (ADLContextImpl *p = adl_contexts; handle && p; p = p->next) if (p == handle) c = p;
-    if (!c) { pthread_mutex_unlock(&adl_lock); *err = handle ? ADL_ERR_INVALID_PARAM : ADL_ERR_NOT_INIT; }
-    return c;
+    if (!p) return;
+    ADLContextImpl *c = static_cast<ADLContextImpl *>(p);
+    bool del = false;
+    {
+        tt::ScopedLock l(adl_lock);
+        if (--c->refs == 0) del = true;
+    }
+    if (del) delete c;
 }
-static void leave(void) { pthread_mutex_unlock(&adl_lock); }
-
-static int adl_depth;   /* ADL calls in progress (under adl_lock: on this thread) */
-struct HeldCore {
-    ADLContextImpl *c; int err;
-    explicit HeldCore(void *h) : c(enter(h, &err)) { if (c) adl_depth++; }
-    ~HeldCore() { if (c) { adl_depth--; leave(); } }
-};
-struct Held {   /* enter() .. leave() */
-    HeldCore core;
-    tt_unwind_entry on_unwind;
-    ADLContextImpl *&c;
-    int &err;
+struct Held {
+    adl_malloc_t alloc = nullptr;
+    int err = ADL_OK;
+    ADLContextImpl *c = nullptr;
+    tt::UnwindUndo on_unwind;
+    static ADLContextImpl *acquire(void *handle, adl_malloc_t *alloc_out, int *err_out)
+    {
+        tt::ScopedLock l(adl_lock);
+        ADLContextImpl *r = handle ? nullptr : adl_default;
+        for (ADLContextImpl *p = adl_contexts; handle && p; p = p->next) if (p == handle) { r = p; break; }
+        if (!r) { *err_out = handle ? ADL_ERR_INVALID_PARAM : ADL_ERR_NOT_INIT; return nullptr; }
+        r->refs++;
+        *alloc_out = r->alloc;
+        return r;
+    }
     __attribute__((always_inline)) explicit Held(void *h)
-        : core(h), on_unwind(core.c, [](void *p) { if (p) { adl_depth--; tt_mutex_unlock_unwind(&adl_lock); } }), c(core.c), err(core.err) {}
+        : c(acquire(h, &alloc, &err)), on_unwind(c, adl_release, true) {}
+    ~Held()
+    {
+        on_unwind.end();
+        adl_release(c);
+    }
     Held(const Held &) = delete;
     Held &operator=(const Held &) = delete;
 };
+/* Invoke the program's ADL_MAIN_MALLOC_CALLBACK off-lock inside tt::AppCall and verify the returned buffer is writable. */
+static void *adl_call_alloc(adl_malloc_t fn, size_t bytes)
+{
+    if (!fn || !bytes || bytes > (size_t)INT_MAX) return nullptr;
+    void *p;
+    { tt::AppCall app; p = fn((int)bytes); }
+    if (!p || !tt_mem_writable(p, bytes)) return nullptr;
+    return p;
+}
 
 static const tt_gpu &gpu_of(ADLContextImpl *c, int adapter)
 {
@@ -190,6 +213,7 @@ static CDECL int tt_ADL2_Main_Control_Create(adl_malloc_t alloc, int enum_connec
     (void)enum_connected;   /* every adapter is connected */
     if (!alloc) return ADL_ERR_INVALID_CALLBACK;
     if (!out) return ADL_ERR_NULL_POINTER;
+    if (!tt_mem_writable(out, sizeof *out)) return ADL_ERR_INVALID_PARAM;
     ADLContextImpl *c = build(alloc);
     {
         tt::ScopedLock l(adl_lock);
@@ -198,7 +222,7 @@ static CDECL int tt_ADL2_Main_Control_Create(adl_malloc_t alloc, int enum_connec
     *out = c;
     return ADL_OK;
 }
-static void unlink_ctx(ADLContextImpl *c)
+static void unlink_ctx_locked(ADLContextImpl *c)
 {
     for (ADLContextImpl **p = &adl_contexts; *p; p = &(*p)->next) if (*p == c) { *p = c->next; break; }
     if (adl_default == c) adl_default = nullptr;
@@ -206,14 +230,16 @@ static void unlink_ctx(ADLContextImpl *c)
 static CDECL int tt_ADL2_Main_Control_Destroy(void *handle)
 {
     if (!handle) return ADL_ERR_NULL_POINTER;
-    ADLContextImpl *c;
+    ADLContextImpl *doomed = nullptr;
     {
-        Held h(handle);
-        if (!(c = h.c)) return h.err;
-        if (adl_depth > 1) return ADL_ERR;   /* from the allocation callback of a call that still uses it */
-        unlink_ctx(c);
+        tt::ScopedLock l(adl_lock);
+        ADLContextImpl *c = nullptr;
+        for (ADLContextImpl *p = adl_contexts; p; p = p->next) if (p == handle) { c = p; break; }
+        if (!c) return ADL_ERR_INVALID_PARAM;
+        unlink_ctx_locked(c);
+        if (--c->refs == 0) doomed = c;
     }
-    delete c;
+    delete doomed;
     return ADL_OK;
 }
 /* ADL 1: one context; a second Create keeps it and succeeds, as AMD's DLL answers (bug: ADL_OK_WARNING sent
@@ -228,21 +254,25 @@ static CDECL int tt_ADL_Main_Control_Create(adl_malloc_t alloc, int enum_connect
         if (adl_default) { adl_default->alloc = alloc; return ADL_OK; }
     }
     ADLContextImpl *c = build(alloc);
-    tt::ScopedLock l(adl_lock);
-    if (adl_default) { delete c; return ADL_OK; }
-    c->next = adl_contexts; adl_contexts = c; adl_default = c;
+    {
+        tt::ScopedLock l(adl_lock);
+        if (adl_default) { adl_default->alloc = alloc; }
+        else { c->next = adl_contexts; adl_contexts = c; adl_default = c; c = nullptr; }
+    }
+    delete c;
     return ADL_OK;
 }
 static CDECL int tt_ADL_Main_Control_Destroy(void)
 {
-    ADLContextImpl *c;
+    ADLContextImpl *doomed = nullptr;
     {
         tt::ScopedLock l(adl_lock);
-        if (!(c = adl_default)) return ADL_OK;   /* nothing to release */
-        if (adl_depth) return ADL_ERR;           /* from the allocation callback of a call that still uses it */
-        unlink_ctx(c);
+        ADLContextImpl *c = adl_default;
+        if (!c) return ADL_OK;   /* nothing to release */
+        unlink_ctx_locked(c);
+        if (--c->refs == 0) doomed = c;
     }
-    delete c;
+    delete doomed;
     return ADL_OK;
 }
 static CDECL int tt_ADL_Main_Control_Refresh(void) { Held h(nullptr); return h.c ? ADL_OK : h.err; }
@@ -252,14 +282,19 @@ static CDECL int tt_ADL2_Main_Control_IsFunctionValid(void *ctx, HMODULE, const 
     Held h(ctx);
     if (!h.c) return h.err;
     if (!name) return 0;
+    std::string nm;
+    if (!tt_read_guest_astr(name, nm, 256)) return 0;
     /* a function that does something: the ones with an implementation, not the not-supported stubs */
     extern bool tt_adl_implemented(const char *name);
-    return tt_adl_implemented(name) ? 1 : 0;
+    return tt_adl_implemented(nm.c_str()) ? 1 : 0;
 }
 static CDECL void *tt_ADL2_Main_Control_GetProcAddress(void *ctx, HMODULE, const char *name)
 {
     Held h(ctx);
-    return h.c && name ? tt_builtin_lookup("atiadlxx", name) : nullptr;
+    if (!h.c || !name) return nullptr;
+    std::string nm;
+    if (!tt_read_guest_astr(name, nm, 256)) return nullptr;
+    return tt_builtin_lookup("atiadlxx", nm.c_str());
 }
 static CDECL int tt_ADL_Main_Control_IsFunctionValid(HMODULE m, const char *name) { return tt_ADL2_Main_Control_IsFunctionValid(nullptr, m, name); }
 static CDECL void *tt_ADL_Main_Control_GetProcAddress(HMODULE m, const char *name) { return tt_ADL2_Main_Control_GetProcAddress(nullptr, m, name); }
@@ -277,6 +312,7 @@ static CDECL int tt_ADL2_Graphics_Versions_Get(void *ctx, ADLVersionsInfo *v)
     Held h(ctx);
     if (!h.c) return h.err;
     if (!v) return ADL_ERR_NULL_POINTER;
+    if (!tt_mem_writable(v, sizeof *v)) return ADL_ERR_INVALID_PARAM;
     versions(v->strDriverVer, v->strCatalystVersion, nullptr, v->strCatalystWebLink);
     return ADL_OK;
 }
@@ -286,6 +322,7 @@ static CDECL int tt_ADL2_Graphics_VersionsX2_Get(void *ctx, ADLVersionsInfoX2 *v
     Held h(ctx);
     if (!h.c) return h.err;
     if (!v) return ADL_ERR_NULL_POINTER;
+    if (!tt_mem_writable(v, sizeof *v)) return ADL_ERR_INVALID_PARAM;
     versions(v->strDriverVer, v->strCatalystVersion, v->strCrimsonVersion, v->strCatalystWebLink);
     return ADL_OK;
 }
@@ -297,6 +334,7 @@ static CDECL int tt_ADL2_Graphics_VersionsX3_Get(void *ctx, int i, ADLVersionsIn
     if (!h.c) return h.err;
     if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
     if (!v) return ADL_ERR_NULL_POINTER;
+    if (!tt_mem_writable(v, sizeof *v)) return ADL_ERR_INVALID_PARAM;
     versions(v->strDriverVer, v->strCatalystVersion, v->strCrimsonVersion, v->strCatalystWebLink);
     return ADL_OK;
 }
@@ -328,6 +366,7 @@ static CDECL int tt_ADL2_Graphics_Platform_Get(void *ctx, int *platform)
     Held h(ctx);
     if (!h.c) return h.err;
     if (!platform) return ADL_ERR_NULL_POINTER;
+    if (!tt_mem_writable(platform, sizeof *platform)) return ADL_ERR_INVALID_PARAM;
     *platform = has_battery() ? 1 : 0;
     return ADL_OK;
 }
@@ -339,6 +378,7 @@ static CDECL int tt_ADL2_Adapter_NumberOfAdapters_Get(void *ctx, int *n)
     Held h(ctx);
     if (!h.c) return h.err;
     if (!n) return ADL_ERR_NULL_POINTER;
+    if (!tt_mem_writable(n, sizeof *n)) return ADL_ERR_INVALID_PARAM;
     *n = (int)h.c->adapters.size();
     return ADL_OK;
 }
@@ -373,6 +413,7 @@ static CDECL int tt_ADL2_Adapter_AdapterInfo_Get(void *ctx, ADLAdapterInfo *out,
     if (!out) return ADL_ERR_NULL_POINTER;
     int n = (int)h.c->adapters.size();
     if (size < (int)sizeof *out * n || size <= 0) return ADL_ERR_INVALID_PARAM_SIZE;
+    if (n && !tt_mem_writable(out, sizeof *out * (size_t)n)) return ADL_ERR_INVALID_PARAM;
     for (int i = 0; i < n; i++) adapter_info(h.c, i, &out[i]);
     return ADL_OK;
 }
@@ -383,10 +424,12 @@ static CDECL int tt_ADL2_Adapter_AdapterInfoX2_Get(void *ctx, ADLAdapterInfo **o
     Held h(ctx);
     if (!h.c) return h.err;
     if (!out) return ADL_ERR_NULL_POINTER;
+    if (!tt_mem_writable(out, sizeof *out)) return ADL_ERR_INVALID_PARAM;
     int n = (int)h.c->adapters.size();
-    *out = n ? (ADLAdapterInfo *)h.c->alloc((int)sizeof **out * n) : nullptr;
-    if (n && !*out) return ADL_ERR;
-    for (int i = 0; i < n; i++) adapter_info(h.c, i, &(*out)[i]);
+    ADLAdapterInfo *buf = n ? (ADLAdapterInfo *)adl_call_alloc(h.alloc, sizeof *buf * (size_t)n) : nullptr;
+    *out = buf;
+    if (n && !buf) return ADL_ERR;
+    for (int i = 0; i < n; i++) adapter_info(h.c, i, &buf[i]);
     return ADL_OK;
 }
 static CDECL int tt_ADL_Adapter_AdapterInfoX2_Get(ADLAdapterInfo **out) { return tt_ADL2_Adapter_AdapterInfoX2_Get(nullptr, out); }
@@ -397,6 +440,7 @@ static CDECL int tt_ADL2_Adapter_Active_Get(void *ctx, int i, int *active)
     if (!h.c) return h.err;
     if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
     if (!active) return ADL_ERR_NULL_POINTER;
+    if (!tt_mem_writable(active, sizeof *active)) return ADL_ERR_INVALID_PARAM;
     *active = 1;   /* every display source listed has its monitor; GPUs without monitors count as active too */
     return ADL_OK;
 }
@@ -409,6 +453,7 @@ static CDECL int tt_ADL2_Adapter_ASICFamilyType_Get(void *ctx, int i, int *type,
     if (!h.c) return h.err;
     if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
     if (!type || !valids) return ADL_ERR_NULL_POINTER;
+    if (!tt_mem_writable(type, sizeof *type) || !tt_mem_writable(valids, sizeof *valids)) return ADL_ERR_INVALID_PARAM;
     *type = gpu_of(h.c, i).integrated ? 0x2 | 0x20 : 0x1;
     *valids = 0xAF;
     return ADL_OK;
@@ -422,6 +467,7 @@ static CDECL int tt_ADL2_Adapter_ObservedClockInfo_Get(void *ctx, int i, int *co
     if (!h.c) return h.err;
     if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
     if (!core || !mem) return ADL_ERR_NULL_POINTER;
+    if (!tt_mem_writable(core, sizeof *core) || !tt_mem_writable(mem, sizeof *mem)) return ADL_ERR_INVALID_PARAM;
     const tt_gpu &g = gpu_of(h.c, i);
     *core = g.core_mhz; *mem = g.mem_mhz;
     return ADL_OK;
@@ -435,6 +481,7 @@ static CDECL int tt_ADL2_Adapter_Graphic_Core_Info_Get(void *ctx, int i, ADLGrap
     if (!h.c) return h.err;
     if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
     if (!info) return ADL_ERR_NULL_POINTER;
+    if (!tt_mem_writable(info, sizeof *info)) return ADL_ERR_INVALID_PARAM;
     const tt_gpu &g = gpu_of(h.c, i);
     if (!g.amdgpu) return ADL_ERR_NOT_SUPPORTED;   /* radeon (not amdgpu) kernel driver: nothing to read */
     memset(info, 0, sizeof *info);
@@ -452,6 +499,7 @@ static CDECL int tt_ADL2_Adapter_MemoryInfo_Get(void *ctx, int i, ADLMemoryInfo 
     if (!h.c) return h.err;
     if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
     if (!mi) return ADL_ERR_NULL_POINTER;
+    if (!tt_mem_writable(mi, sizeof *mi)) return ADL_ERR_INVALID_PARAM;
     const tt_gpu &g = gpu_of(h.c, i);
     memset(mi, 0, sizeof *mi);
     mi->iMemorySize = (long long)g.local_bytes;
@@ -467,6 +515,7 @@ static CDECL int tt_ADL2_Adapter_VRAMUsage_Get(void *ctx, int i, int *mb)
     if (!h.c) return h.err;
     if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
     if (!mb) return ADL_ERR_NULL_POINTER;
+    if (!tt_mem_writable(mb, sizeof *mb)) return ADL_ERR_INVALID_PARAM;
     long long used = tt_gpu_sysfs_int(gpu_of(h.c, i), "mem_info_vram_used", -1);
     if (used < 0) return ADL_ERR_NOT_SUPPORTED;
     *mb = (int)(used >> 20);
@@ -493,6 +542,7 @@ static CDECL int tt_ADL_Display_MVPUStatus_Get(int i, ADLMVPUStatus *s)
     if (!h.c) return h.err;
     if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
     if (!s) return ADL_ERR_NULL_POINTER;
+    if (!tt_mem_writable(s, sizeof *s)) return ADL_ERR_INVALID_PARAM;
     memset(s, 0, sizeof *s);
     s->iSize = sizeof *s;   /* no multi-GPU group active */
     return ADL_OK;
@@ -511,19 +561,21 @@ static CDECL int tt_ADL2_Display_DisplayInfo_Get(void *ctx, int i, int *n, ADLDi
     Held h(ctx);
     if (!h.c) return h.err;
     if (!n || !out) return ADL_ERR_NULL_POINTER;
+    if (!tt_mem_writable(n, sizeof *n) || !tt_mem_writable(out, sizeof *out)) return ADL_ERR_INVALID_PARAM;
     if (i != -1 && !valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
     std::vector<int> as;
     displays_of(h.c, i, as);
     *n = (int)as.size();
     *out = nullptr;
     if (as.empty()) return ADL_OK;
-    *out = (ADLDisplayInfo *)h.c->alloc((int)(sizeof **out * as.size()));
-    if (!*out) return ADL_ERR;
-    memset(*out, 0, sizeof **out * as.size());
+    ADLDisplayInfo *buf = (ADLDisplayInfo *)adl_call_alloc(h.alloc, sizeof *buf * as.size());
+    *out = buf;
+    if (!buf) return ADL_ERR;
+    memset(buf, 0, sizeof *buf * as.size());
     for (size_t k = 0; k < as.size(); k++) {
         const Adapter &ad = h.c->adapters[(size_t)as[k]];
         const tt_gpu_display &d = h.c->displays[(size_t)ad.display];
-        ADLDisplayInfo &o = (*out)[k];
+        ADLDisplayInfo &o = buf[k];
         o.displayID = { ad.display, ad.display, as[k], as[k] };
         o.iDisplayControllerIndex = ad.display;
         snprintf(o.strDisplayName, sizeof o.strDisplayName, "%s", d.name);
@@ -544,6 +596,9 @@ static CDECL int tt_ADL2_Display_DisplayMapConfig_Get(void *ctx, int i, int *nma
     Held h(ctx);
     if (!h.c) return h.err;
     if (!nmaps || !maps || !ntargets || !targets) return ADL_ERR_NULL_POINTER;
+    if (!tt_mem_writable(nmaps, sizeof *nmaps) || !tt_mem_writable(maps, sizeof *maps) ||
+        !tt_mem_writable(ntargets, sizeof *ntargets) || !tt_mem_writable(targets, sizeof *targets))
+        return ADL_ERR_INVALID_PARAM;
     if (i != -1 && !valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
     std::vector<int> as;
     displays_of(h.c, i, as);
@@ -552,17 +607,18 @@ static CDECL int tt_ADL2_Display_DisplayMapConfig_Get(void *ctx, int i, int *nma
     int n = (int)as.size();
     /* each block the program's allocator gave stays in its out-pointer, for the program to free, even when the
      * other allocation fails (bug: a successful first block was lost) */
-    *maps = (ADLDisplayMap *)h.c->alloc((int)sizeof **maps * n);
-    if (!*maps) return ADL_ERR;
-    memset(*maps, 0, sizeof **maps * (size_t)n);
-    *targets = (ADLDisplayTarget *)h.c->alloc((int)sizeof **targets * n);
-    if (!*targets) return ADL_ERR;
-    memset(*maps, 0, sizeof **maps * (size_t)n);
-    memset(*targets, 0, sizeof **targets * (size_t)n);
+    ADLDisplayMap *mbuf = (ADLDisplayMap *)adl_call_alloc(h.alloc, sizeof *mbuf * (size_t)n);
+    *maps = mbuf;
+    if (!mbuf) return ADL_ERR;
+    memset(mbuf, 0, sizeof *mbuf * (size_t)n);
+    ADLDisplayTarget *tbuf = (ADLDisplayTarget *)adl_call_alloc(h.alloc, sizeof *tbuf * (size_t)n);
+    *targets = tbuf;
+    if (!tbuf) return ADL_ERR;
+    memset(tbuf, 0, sizeof *tbuf * (size_t)n);
     for (int k = 0; k < n; k++) {
         const Adapter &ad = h.c->adapters[(size_t)as[k]];
         const tt_gpu_display &d = h.c->displays[(size_t)ad.display];
-        ADLDisplayMap &m = (*maps)[k];
+        ADLDisplayMap &m = mbuf[k];
         m.iDisplayMapIndex = k;
         m.displayMode.iAdapterIndex = as[k];
         m.displayMode.displayID = { ad.display, ad.display, as[k], as[k] };
@@ -575,7 +631,7 @@ static CDECL int tt_ADL2_Display_DisplayMapConfig_Get(void *ctx, int i, int *nma
         m.iFirstDisplayTargetArrayIndex = k;
         m.iDisplayMapMask = 0xF;
         m.iDisplayMapValue = 4;            /* ADL_DISPLAY_DISPLAYMAP_MANNER_SINGLE */
-        ADLDisplayTarget &t = (*targets)[k];
+        ADLDisplayTarget &t = tbuf[k];
         t.displayID = m.displayMode.displayID;
         t.iDisplayMapIndex = k;
         t.iDisplayTargetMask = t.iDisplayTargetValue = 1;   /* ADL_DISPLAY_DISPLAYTARGET_PREFERRED */
@@ -591,6 +647,7 @@ static CDECL int tt_ADL2_Display_DDCInfo2_Get(void *ctx, int i, int display, ADL
     Held h(ctx);
     if (!h.c) return h.err;
     if (!info) return ADL_ERR_NULL_POINTER;
+    if (!tt_mem_writable(info, sizeof *info)) return ADL_ERR_INVALID_PARAM;
     if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
     if (display < 0 || (size_t)display >= h.c->displays.size()) return ADL_ERR_INVALID_DISPLAY_IDX;
     const tt_gpu_display &d = h.c->displays[(size_t)display];
@@ -662,6 +719,7 @@ static CDECL int tt_ADL2_OverdriveN_Temperature_Get(void *ctx, int i, int type, 
     if (!h.c) return h.err;
     if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
     if (!t) return ADL_ERR_NULL_POINTER;
+    if (!tt_mem_writable(t, sizeof *t)) return ADL_ERR_INVALID_PARAM;
     if (type != 1 /* ODNTemperatureType_Core */) return ADL_ERR_NOT_SUPPORTED;
     int mc = temperature_mc(gpu_of(h.c, i));
     if (mc < 0) return ADL_ERR_NOT_SUPPORTED;
@@ -674,6 +732,7 @@ static CDECL int tt_ADL2_Overdrive5_Temperature_Get(void *ctx, int i, int contro
     if (!h.c) return h.err;
     if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
     if (!t) return ADL_ERR_NULL_POINTER;
+    if (!tt_mem_writable(t, sizeof *t)) return ADL_ERR_INVALID_PARAM;
     if (controller) return ADL_ERR_INVALID_PARAM;   /* one thermal controller */
     int mc = temperature_mc(gpu_of(h.c, i));
     if (mc < 0) return ADL_ERR_NOT_SUPPORTED;
@@ -688,6 +747,7 @@ static CDECL int tt_ADL2_Overdrive5_CurrentActivity_Get(void *ctx, int i, ADLPMA
     if (!h.c) return h.err;
     if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
     if (!a) return ADL_ERR_NULL_POINTER;
+    if (!tt_mem_writable(a, sizeof *a)) return ADL_ERR_INVALID_PARAM;
     const tt_gpu &g = gpu_of(h.c, i);
     long long busy = tt_gpu_sysfs_int(g, "gpu_busy_percent", -1);
     if (busy < 0) return ADL_ERR_NOT_SUPPORTED;
@@ -711,6 +771,8 @@ static CDECL int tt_ADL2_Overdrive_Caps(void *ctx, int i, int *supported, int *e
     if (!h.c) return h.err;
     if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
     if (!supported || !enabled || !version) return ADL_ERR_NULL_POINTER;
+    if (!tt_mem_writable(supported, sizeof *supported) || !tt_mem_writable(enabled, sizeof *enabled) || !tt_mem_writable(version, sizeof *version))
+        return ADL_ERR_INVALID_PARAM;
     *supported = *enabled = *version = 0;
     return ADL_ERR_NOT_SUPPORTED;
 }
@@ -722,6 +784,7 @@ static CDECL int tt_ADL_Display_ODClockInfo_Get(int i, ADLAdapterODClockInfo *ci
     if (!h.c) return h.err;
     if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
     if (!ci) return ADL_ERR_NULL_POINTER;
+    if (!tt_mem_writable(ci, sizeof *ci)) return ADL_ERR_INVALID_PARAM;
     const tt_gpu &g = gpu_of(h.c, i);
     memset(ci, 0, sizeof *ci);
     ci->iSize = sizeof *ci;
@@ -740,7 +803,7 @@ static CDECL int tt_ADL2_Device_PMLog_Device_Create(void *ctx, int i, unsigned *
     Held h(ctx);
     if (!h.c) return h.err;
     if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
-    if (dev) *dev = 0;
+    if (dev && tt_mem_writable(dev, sizeof *dev)) *dev = 0;
     return ADL_ERR_NOT_SUPPORTED;
 }
 
@@ -751,6 +814,7 @@ static CDECL int tt_ADL2_Adapter_Primary_Get(void *ctx, int *primary)
     Held h(ctx);
     if (!h.c) return h.err;
     if (!primary) return ADL_ERR_NULL_POINTER;
+    if (!tt_mem_writable(primary, sizeof *primary)) return ADL_ERR_INVALID_PARAM;
     if (h.c->adapters.empty()) return ADL_ERR;
     *primary = 0;
     for (size_t a = 0; a < h.c->adapters.size(); a++) {
@@ -767,15 +831,17 @@ static CDECL int tt_ADL2_Adapter_AdapterInfoX4_Get(void *ctx, int i, int *n, ADL
     Held h(ctx);
     if (!h.c) return h.err;
     if (!out || (i == -1 && !n)) return ADL_ERR_NULL_POINTER;
+    if (!tt_mem_writable(out, sizeof *out) || (n && !tt_mem_writable(n, sizeof *n))) return ADL_ERR_INVALID_PARAM;
     if (i != -1 && !valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
     int first = i == -1 ? 0 : i, count = i == -1 ? (int)h.c->adapters.size() : 1;
     *out = nullptr;
     if (n) *n = 0;
     if (!count) return ADL_OK;
-    *out = (ADLAdapterInfoX2 *)h.c->alloc((int)sizeof **out * count);
-    if (!*out) return ADL_ERR;
+    ADLAdapterInfoX2 *buf = (ADLAdapterInfoX2 *)adl_call_alloc(h.alloc, sizeof *buf * (size_t)count);
+    *out = buf;
+    if (!buf) return ADL_ERR;
     for (int k = 0; k < count; k++) {
-        ADLAdapterInfoX2 &o = (*out)[k];
+        ADLAdapterInfoX2 &o = buf[k];
         adapter_info(h.c, first + k, &o.info);
         o.info.iSize = sizeof o;
         o.iInfoMask = o.iInfoValue = 0;
@@ -792,6 +858,7 @@ static CDECL int tt_ADL2_Adapter_MemoryInfo2_Get(void *ctx, int i, ADLMemoryInfo
     if (!h.c) return h.err;
     if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
     if (!mi) return ADL_ERR_NULL_POINTER;
+    if (!tt_mem_writable(mi, sizeof *mi)) return ADL_ERR_INVALID_PARAM;
     const tt_gpu &g = gpu_of(h.c, i);
     memset(mi, 0, sizeof *mi);
     mi->iMemorySize = (long long)g.local_bytes;
@@ -814,6 +881,9 @@ static CDECL int tt_ADL_Adapter_ObservedGameClockInfo_Get(void *ctx, int i, int 
     if (!h.c) return h.err;
     if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
     if (!base || !game || !boost || !mem) return ADL_ERR_NULL_POINTER;
+    if (!tt_mem_writable(base, sizeof *base) || !tt_mem_writable(game, sizeof *game) ||
+        !tt_mem_writable(boost, sizeof *boost) || !tt_mem_writable(mem, sizeof *mem))
+        return ADL_ERR_INVALID_PARAM;
     const tt_gpu &g = gpu_of(h.c, i);
     *base = *game = *boost = g.core_mhz;
     *mem = g.mem_mhz;
@@ -827,6 +897,7 @@ static CDECL int tt_ADL2_Display_Modes_Get(void *ctx, int i, int display, int *n
     Held h(ctx);
     if (!h.c) return h.err;
     if (!n || !modes) return ADL_ERR_NULL_POINTER;
+    if (!tt_mem_writable(n, sizeof *n) || !tt_mem_writable(modes, sizeof *modes)) return ADL_ERR_INVALID_PARAM;
     if (i != -1 && !valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
     if (display < -1 || display >= (int)h.c->displays.size()) return ADL_ERR_INVALID_DISPLAY_IDX;
     std::vector<int> as, pick;
@@ -834,13 +905,14 @@ static CDECL int tt_ADL2_Display_Modes_Get(void *ctx, int i, int display, int *n
     for (int a : as) if (display == -1 || h.c->adapters[(size_t)a].display == display) pick.push_back(a);
     *n = 0; *modes = nullptr;
     if (pick.empty()) return display == -1 ? ADL_OK : ADL_ERR_INVALID_DISPLAY_IDX;
-    *modes = (ADLMode *)h.c->alloc((int)(sizeof **modes * pick.size()));
-    if (!*modes) return ADL_ERR;
-    memset(*modes, 0, sizeof **modes * pick.size());
+    ADLMode *mbuf = (ADLMode *)adl_call_alloc(h.alloc, sizeof *mbuf * pick.size());
+    *modes = mbuf;
+    if (!mbuf) return ADL_ERR;
+    memset(mbuf, 0, sizeof *mbuf * pick.size());
     for (size_t k = 0; k < pick.size(); k++) {
         const Adapter &ad = h.c->adapters[(size_t)pick[k]];
         const tt_gpu_display &d = h.c->displays[(size_t)ad.display];
-        ADLMode &m = (*modes)[k];
+        ADLMode &m = mbuf[k];
         m.iAdapterIndex = pick[k];
         m.displayID = { ad.display, ad.display, pick[k], pick[k] };
         m.iXPos = d.x; m.iYPos = d.y; m.iXRes = d.w; m.iYRes = d.h;
@@ -862,6 +934,7 @@ static CDECL int tt_ADL2_Display_FreeSync_Cap(void *ctx, int i, int display, ADL
     if (!h.c) return h.err;
     if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
     if (!caps) return ADL_ERR_NULL_POINTER;
+    if (!tt_mem_writable(caps, sizeof *caps)) return ADL_ERR_INVALID_PARAM;
     if (display < 0 || (size_t)display >= h.c->displays.size()) return ADL_ERR_INVALID_DISPLAY_IDX;
     const tt_gpu_display &d = h.c->displays[(size_t)display];
     bool gpu = gpu_of(h.c, i).amdgpu;
@@ -889,6 +962,7 @@ static CDECL int tt_ADL2_Display_SLSMapIndex_Get(void *ctx, int i, int ntargets,
     if (!h.c) return h.err;
     if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;   /* -1 is not accepted either */
     if (!targets || !index) return ADL_ERR_NULL_POINTER;
+    if (!tt_mem_writable(index, sizeof *index)) return ADL_ERR_INVALID_PARAM;
     if (ntargets <= 0) return ADL_ERR_INVALID_PARAM;
     *index = -1;
     return ADL_OK;
@@ -899,13 +973,14 @@ static CDECL int tt_ADL_Display_SLSMapIndex_Get(int i, int ntargets, ADLDisplayT
  * DXVK swap chain then uses (one state for all monitors: DXVK has no per-output one). The combinations DXGI has: */
 static CDECL int tt_ADL2_Display_SourceContentAttribute_Set(void *ctx, int i, int display, const ADLSourceContentAttributes *a)
 {
-    {   /* not under the ADL lock below: DXVK's dxgi.dll may load */
-        Held h(ctx);
-        if (!h.c) return h.err;
-        if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
-        if (!a) return ADL_ERR_NULL_POINTER;
-        if (display < 0 || (size_t)display >= h.c->displays.size()) return ADL_ERR_INVALID_DISPLAY_IDX;
-    }
+    Held h(ctx);
+    if (!h.c) return h.err;
+    if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
+    if (!a) return ADL_ERR_NULL_POINTER;
+    if (!tt_mem_readable(a, sizeof *a)) return ADL_ERR_INVALID_PARAM;
+    if (display < 0 || (size_t)display >= h.c->displays.size()) return ADL_ERR_INVALID_DISPLAY_IDX;
+    ADLSourceContentAttributes snap = *a;
+    a = &snap;
     enum { TF_sRGB = 0x1, TF_PQ2084 = 0x4, TF_LINEAR_0_125 = 0x20, TF_GAMMA_22 = 0x80, CS_sRGB = 0x1, CS_BT709 = 0x4, CS_BT2020 = 0x8, CS_scRGB = 0x40 };
     UINT cs;
     if (a->colorspace == CS_BT2020 && a->tf == TF_PQ2084) cs = 12;                                   /* RGB_FULL_G2084_NONE_P2020 */
@@ -935,6 +1010,7 @@ static CDECL int tt_ADL2_ApplicationProfiles_HitListsX3_Get(void *ctx, int type,
     Held h(ctx);
     if (!h.c) return h.err;
     if (!n || !list) return ADL_ERR_NULL_POINTER;
+    if (!tt_mem_writable(n, sizeof *n) || !tt_mem_writable(list, sizeof *list)) return ADL_ERR_INVALID_PARAM;
     if (type < 0 || type > 4 /* ADL_PX40_MRU .. ADL_MMD_PROFILED */) return ADL_ERR_INVALID_PARAM;
     *n = 0; *list = nullptr;
     return ADL_OK;
@@ -975,6 +1051,7 @@ static CDECL int tt_ADL2_Overdrive6_Capabilities_Get(void *ctx, int i, ADLOD6Cap
     if (!h.c) return h.err;
     if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
     if (!caps) return ADL_ERR_NULL_POINTER;
+    if (!tt_mem_writable(caps, sizeof *caps)) return ADL_ERR_INVALID_PARAM;
     const tt_gpu &g = gpu_of(h.c, i);
     if (!g.amdgpu) return ADL_ERR_NOT_SUPPORTED;
     Clocks c = clocks_of(g);
@@ -995,14 +1072,17 @@ static CDECL int tt_ADL2_Overdrive6_StateInfo_Get(void *ctx, int i, int type, AD
     if (!h.c) return h.err;
     if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
     if (!info) return ADL_ERR_NULL_POINTER;
+    if (!tt_mem_writable(info, sizeof *info)) return ADL_ERR_INVALID_PARAM;
     if (type == 2 || type == 5) return ADL_ERR_NOT_SUPPORTED;   /* the power-saving state */
     if (type != 1 && type != 3 && type != 4) return ADL_ERR_INVALID_PARAM;   /* DEFAULT_PERFORMANCE, CURRENT, CUSTOM_PERFORMANCE */
     const tt_gpu &g = gpu_of(h.c, i);
     if (!g.amdgpu) return ADL_ERR_NOT_SUPPORTED;
     int room = info->iNumberOfPerformanceLevels;
     if (room < 1) return ADL_ERR_INVALID_PARAM_SIZE;
-    Clocks c = clocks_of(g);
     int n = room < 2 ? room : 2;
+    size_t need_bytes = offsetof(ADLOD6StateInfo, aLevels) + (size_t)n * sizeof(ADLOD6PerformanceLevel);
+    if (!tt_mem_writable(info, need_bytes)) return ADL_ERR_INVALID_PARAM;
+    Clocks c = clocks_of(g);
     info->iNumberOfPerformanceLevels = n;
     info->iExtValue = info->iExtMask = 0;
     ADLOD6PerformanceLevel *lv = (ADLOD6PerformanceLevel *)((uint8_t *)info + offsetof(ADLOD6StateInfo, aLevels));   /* room levels */
@@ -1017,6 +1097,7 @@ static CDECL int tt_ADL2_Overdrive6_CurrentStatus_Get(void *ctx, int i, ADLOD6Cu
     if (!h.c) return h.err;
     if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
     if (!st) return ADL_ERR_NULL_POINTER;
+    if (!tt_mem_writable(st, sizeof *st)) return ADL_ERR_INVALID_PARAM;
     const tt_gpu &g = gpu_of(h.c, i);
     long long busy = tt_gpu_sysfs_int(g, "gpu_busy_percent", -1);
     if (!g.amdgpu || busy < 0) return ADL_ERR_NOT_SUPPORTED;

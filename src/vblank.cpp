@@ -40,6 +40,8 @@
 #include <time.h>
 #include <pthread.h>
 
+extern "C" WINAPI uint64_t tt_awake_fast_100ns(void);
+
 namespace {
 
 struct slot {
@@ -64,6 +66,17 @@ slot slots[17];                    /* 16 monitors (wayland.cpp) + the headless o
 pthread_mutex_t write_lock = PTHREAD_MUTEX_INITIALIZER;
 uint32_t wake_word;                /* bumped (and futex-woken) by every feedback event and mode change */
 uint32_t vblank_waiters;           /* threads currently blocked in tt_vblank_wait (Dekker-ordered with wake_word) */
+/* Lock-free per-monitor snapshot for 0-spill WINAPI tt_vblank_scanline_ms (invalidated on mode/remove/forget). */
+struct ScanlineSnap {
+    uint32_t seq;
+    uint32_t gen;
+    void *output;
+    int mode_mhz;
+    uint32_t vactive, vtotal;
+    slot *sl;
+};
+ScanlineSnap scanline_snap[16];
+uint32_t vblank_snap_gen = 1;
 
 const int64_t min_period_ns = 500000, max_period_ns = 1000000000;   /* 2 kHz .. 1 Hz */
 
@@ -161,7 +174,11 @@ slot *slot_for(void *output, int mhz)
 }   /* namespace */
 
 /* wayland.cpp: an output appeared (its slot starts counting) or its current mode changed */
-void tt_vblank_mode(void *output, int refresh_mhz) { slot_for(output, sane_mhz(refresh_mhz)); }
+void tt_vblank_mode(void *output, int refresh_mhz)
+{
+    slot_for(output, sane_mhz(refresh_mhz));
+    __atomic_add_fetch(&vblank_snap_gen, 1u, __ATOMIC_RELEASE);
+}
 
 /* wayland.cpp: an output was removed; recycle its slot while keeping period_ns valid for concurrent readers */
 void tt_vblank_remove(void *output)
@@ -182,6 +199,7 @@ void tt_vblank_remove(void *output)
         removed = true;
     }
     pthread_mutex_unlock(&write_lock);
+    __atomic_add_fetch(&vblank_snap_gen, 1u, __ATOMIC_RELEASE);
     if (removed) wake_waiters();
 }
 
@@ -196,6 +214,7 @@ void tt_vblank_test_forget(void *output)
         write_end(s);
     }
     pthread_mutex_unlock(&write_lock);
+    __atomic_add_fetch(&vblank_snap_gen, 1u, __ATOMIC_RELEASE);
 }
 
 void tt_vblank_feedback(void *output, int64_t ns, int64_t refresh_ns, uint64_t msc, bool vsync)
@@ -393,4 +412,85 @@ void tt_vblank_scanline(int mon, uint32_t vactive_override, uint32_t *line, bool
         *line = (uint32_t)pos - post_vsync;
         *in_vb = (*line >= vactive);
     }
+}
+
+static WINAPI __attribute__((noinline, cold)) bool vblank_scanline_cold(int mon, uint32_t *line, bool *in_vb)
+{
+    if (mon < 0 || mon >= tt_wl_monitor_count()) return false;
+    tt_vblank_scanline(mon, 0, line, in_vb);
+    if (mon < 16) {
+        uint32_t g = __atomic_load_n(&vblank_snap_gen, __ATOMIC_ACQUIRE);
+        tt_monitor *m = tt_wl_monitor(mon);
+        void *out = __atomic_load_n(&m->output, __ATOMIC_ACQUIRE);
+        int mhz = sane_mhz(m->refresh_mhz);
+        uint32_t va = 0, vt = 0;
+        vblank_vtiming(mon, 0, &va, &vt);
+        slot *sl = slot_for(out, mhz);
+        if (sl && vt > va) {
+            pthread_mutex_lock(&write_lock);
+            ScanlineSnap &sn = scanline_snap[mon];
+            uint32_t sq = __atomic_load_n(&sn.seq, __ATOMIC_RELAXED);
+            __atomic_store_n(&sn.seq, sq + 1u, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            sn.gen = g;
+            sn.output = out;
+            sn.mode_mhz = mhz;
+            sn.vactive = va;
+            sn.vtotal = vt;
+            sn.sl = sl;
+            __atomic_store_n(&sn.seq, sq + 2u, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&write_lock);
+        }
+    }
+    return true;
+}
+
+/* 0-spill WINAPI scanline fast path for D3DKMTGetScanLine (H11G-7): seqlock snapshot + invariant-TSC monotonic clock. */
+WINAPI __attribute__((no_stack_protector)) bool tt_vblank_scanline_ms(int mon, uint32_t *line, bool *in_vb)
+{
+    if (__builtin_expect((unsigned)mon < 16u, 1)) {
+        uint32_t gen = __atomic_load_n(&vblank_snap_gen, __ATOMIC_ACQUIRE);
+        const ScanlineSnap &sn = scanline_snap[mon];
+        uint32_t s1 = __atomic_load_n(&sn.seq, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(!(s1 & 1u), 1)) {
+            uint32_t sgen = sn.gen;
+            void *out = sn.output;
+            int mhz = sn.mode_mhz;
+            uint32_t vactive = sn.vactive, vtotal = sn.vtotal;
+            slot *sl = sn.sl;
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__builtin_expect(__atomic_load_n(&sn.seq, __ATOMIC_RELAXED) == s1 && sgen == gen && sl != nullptr, 1)) {
+                uint32_t a1 = __atomic_load_n(&sl->seq, __ATOMIC_ACQUIRE);
+                if (__builtin_expect(!(a1 & 1u) && __atomic_load_n(&sl->used, __ATOMIC_RELAXED), 1)) {
+                    void *sout = sl->output;
+                    int smhz = sl->mode_mhz;
+                    int64_t anchor_ns = sl->anchor_ns;
+                    int64_t period_ns = sl->period_ns;
+                    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                    if (__builtin_expect(__atomic_load_n(&sl->seq, __ATOMIC_RELAXED) == a1 &&
+                                         sout == out && smhz == mhz && period_ns > 0 && vtotal > vactive, 1)) {
+                        int64_t now = (int64_t)tt_awake_fast_100ns() * 100;
+                        int64_t diff = now - anchor_ns;
+                        int64_t rem = diff % period_ns;
+                        if (rem < 0) rem += period_ns;
+                        uint64_t pos = (uint64_t)rem * vtotal / (uint64_t)period_ns;
+                        if (pos >= vtotal) pos = vtotal - 1u;
+                        uint32_t blank = vtotal - vactive;
+                        uint32_t post_vsync = vtotal / 60u;
+                        if (post_vsync < 1u) post_vsync = 1u;
+                        if (post_vsync > blank) post_vsync = blank;
+                        if (pos < post_vsync) {
+                            *in_vb = true;
+                            *line = vtotal - post_vsync + (uint32_t)pos;
+                        } else {
+                            *line = (uint32_t)pos - post_vsync;
+                            *in_vb = (*line >= vactive);
+                        }
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return vblank_scanline_cold(mon, line, in_vb);
 }

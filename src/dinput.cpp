@@ -28,6 +28,7 @@
 #include "util/fd_io.h"
 #include "util/guest_probe.h"
 #include "util/pad_layout.h"
+#include "util/unwind_undo.h"
 #include <pthread.h>
 #include <math.h>
 #include <string>
@@ -1320,7 +1321,9 @@ public:
             DWORD inst = instance_of(flags);
             if ((flags & DIDFT_ANYINSTANCE) && inst != 0xFFFF && inst != instance_of(ob.type)) continue;
             fill_obj(&o, ob, sizeof o);
-            if (cb(&o, ctx) == DIENUM_STOP) break;
+            BOOL cont;
+            { tt::AppCall app; cont = cb(&o, ctx); }
+            if (cont == DIENUM_STOP) break;
         }
         return DI_OK;
     }
@@ -2053,13 +2056,36 @@ public:
     HRESULT WINAPI EnumCreatedEffectObjects(BOOL (WINAPI *cb)(IDirectInputEffect *, void *), void *ctx, DWORD flags) override
     {
         if (!cb || flags) return DIERR_INVALIDPARAM;
+        struct EffEnumState {
+            std::vector<Effect *> list;
+            size_t idx = 0;
+            static void drop(void *p)
+            {
+                auto *st = static_cast<EffEnumState *>(p);
+                for (size_t i = st->idx; i < st->list.size(); i++) st->list[i]->Release();
+                delete st;
+            }
+        };
+        auto *st = new (std::nothrow) EffEnumState();
+        if (!st) return DIERR_OUTOFMEMORY;
         pthread_mutex_lock(&v_->lock);
-        std::vector<Effect *> list;
-        list.reserve(v_->effects.size());
-        for (Effect *e : v_->effects) if (e->try_addref()) list.push_back(e);
+        st->list.reserve(v_->effects.size());
+        for (Effect *e : v_->effects) if (e->try_addref()) st->list.push_back(e);
         pthread_mutex_unlock(&v_->lock);
+        tt::UnwindUndo undo(st, EffEnumState::drop, true);
         bool stop = false;
-        for (Effect *e : list) { if (!stop && cb(e, ctx) == DIENUM_STOP) stop = true; e->Release(); }
+        while (st->idx < st->list.size()) {
+            Effect *e = st->list[st->idx];
+            if (!stop) {
+                BOOL cont;
+                { tt::AppCall app; cont = cb(e, ctx); }
+                if (cont == DIENUM_STOP) stop = true;
+            }
+            st->idx++;
+            e->Release();
+        }
+        undo.end();
+        delete st;
         return DI_OK;
     }
     HRESULT WINAPI Escape(DIEFFESCAPE_ *) override { return DIERR_UNSUPPORTED; }
@@ -2726,7 +2752,9 @@ template <class C> HRESULT WINAPI DeviceT<C>::EnumEffects(enum_effects_cb<C> cb,
         if (!kind_supported(v_->d.info, (int)k)) continue;
         if (want && want != 0xFF && want != effect_kinds[k].type) continue;
         if (GetEffectInfo((info.dwSize = sizeof info, &info), effect_kinds[k].guid)) continue;
-        if (cb(&info, ctx) == DIENUM_STOP) break;
+        BOOL cont;
+        { tt::AppCall app; cont = cb(&info, ctx); }
+        if (cont == DIENUM_STOP) break;
     }
     return DI_OK;
 }
@@ -2895,7 +2923,9 @@ public:
             if ((flags & DIEDFL_FORCEFEEDBACK) && !d.ff) continue;
             DWORD isz = (!di8 && s_->version < 0x500) ? devinst_dx3<C>() : (DWORD)sizeof inst;
             DeviceT<C>::fill_instance(&inst, isz, d, di8 ? 0x800 : s_->version);
-            if (cb(&inst, ctx) == DIENUM_STOP) break;
+            BOOL cont;
+            { tt::AppCall app; cont = cb(&inst, ctx); }
+            if (cont == DIENUM_STOP) break;
         }
         return DI_OK;
     }
@@ -2982,7 +3012,10 @@ public:
             if (!t) { delete v; return (HRESULT)0x8007000E; }
             if (sizeof(C) == 2) v->w = (DeviceT<WCHAR> *)(void *)t; else v->a = (DeviceT<char> *)(void *)t;
             DWORD rem = (DWORD)(matched.size() - 1 - i);
-            BOOL cont = cb(&inst, t, DIEDBS_MAPPEDPRI1, rem, ctx);
+            tt::UnwindUndo undo(t, [](void *p) { static_cast<DeviceT<C> *>(p)->Release(); }, true);
+            BOOL cont;
+            { tt::AppCall app; cont = cb(&inst, t, DIEDBS_MAPPEDPRI1, rem, ctx); }
+            undo.end();
             t->Release();
             if (cont == DIENUM_STOP) break;
         }
@@ -3372,7 +3405,9 @@ public:
             }
             if (dup) continue;
             seen.emplace_back((const char16_t *)t);
-            if (cb(t, ctx) == DIENUM_STOP) break;
+            BOOL cont;
+            { tt::AppCall app; cont = cb(t, ctx); }
+            if (cont == DIENUM_STOP) break;
         }
         return DI_OK;
     }
