@@ -25,6 +25,7 @@
 #include "com.h"
 #include "module_lookup.h"
 #include "util/same_stack.h"
+#include "util/unwind_undo.h"
 #include <sys/mman.h>
 
 extern __thread uint8_t tt_pe_new;   /* process_suspend.cpp */
@@ -152,7 +153,10 @@ struct catch_entry {
 constexpr int MAX_CATCH = 4096;   /* under 6 MiB of address space; a 1 MiB stack ends far earlier */
 __thread catch_entry *cstack;
 __thread int cdepth;
-pthread_key_t cstack_key;
+struct translator_mark { ULONG64 lo, hi; };
+__thread translator_mark *tmarks;
+__thread int tdepth, tcap;
+pthread_key_t cstack_key, tmarks_key;
 __attribute__((constructor)) void cstack_key_init()
 {
     pthread_key_create(&cstack_key, [](void *p) {
@@ -160,6 +164,7 @@ __attribute__((constructor)) void cstack_key_init()
         munmap(p, MAX_CATCH * sizeof(catch_entry));
         cstack = nullptr;
     });
+    pthread_key_create(&tmarks_key, [](void *p) { free(p); tmarks = nullptr; tdepth = tcap = 0; });
 }
 /* room for one more entry; false: none (the stack is full, or the block cannot be mapped) */
 bool catch_room()
@@ -193,33 +198,56 @@ __thread CrtEhTls64 eh_tls;
  * marked [host stack pointer, frame]; one of them seeing a structured exception means the translator
  * raised it. Frames of the translator itself lie below the mark and handle their own exceptions as
  * usual, where the translator is called again (bug: such a fault re-entered the translator endlessly). */
-struct translator_mark { ULONG64 lo, hi; };
-__thread translator_mark tmark;
+bool tmark_push(ULONG64 lo, ULONG64 hi)
+{
+    if (tdepth >= tcap) {
+        int ncap = tcap ? tcap * 2 : 8;
+        auto *np = (translator_mark *)realloc(tmarks, (size_t)ncap * sizeof(translator_mark));
+        if (!np) return false;
+        tmarks = np; tcap = ncap;
+        pthread_setspecific(tmarks_key, np);
+    }
+    tmarks[tdepth++] = { lo, hi };
+    return true;
+}
+void tmark_pop_to(void *arg)
+{
+    int target = (int)(uintptr_t)arg;
+    if (tdepth > target) tdepth = target;
+}
 bool is_managed(DWORD code) { return code == 0xE0434F4D || code == 0xE0434352; }
-void call_se_translator(EXCEPTION_RECORD *rec, CONTEXT *ctx, ULONG64 frame)
+void __attribute__((noinline)) call_se_translator(EXCEPTION_RECORD *rec, CONTEXT *ctx, ULONG64 frame)
 {
     void *t = eh_tls.se_translator;
     if (!t || rec->ExceptionCode == CXX_EXCEPTION || rec->ExceptionCode == 0x80000003 /* STATUS_BREAKPOINT */ ||
         rec->ExceptionCode == STATUS_UNWIND_CONSOLIDATE || rec->ExceptionCode == STATUS_LONGJUMP || is_managed(rec->ExceptionCode))
         return;
     EXCEPTION_POINTERS ep = { rec, ctx };
-    translator_mark prev = tmark;
-    tmark = { (ULONG64)__builtin_frame_address(0), frame };
-    ((void (WINAPI *)(unsigned, EXCEPTION_POINTERS *))t)(rec->ExceptionCode, &ep);
-    tmark = prev;
+    int saved = 0;
+    {
+        tt::UnwindUndo undo([&]() -> void * {
+            saved = tdepth;
+            return (void *)(uintptr_t)saved;
+        }, tmark_pop_to);
+        if (tmark_push((ULONG64)__builtin_frame_address(0), frame))
+            ((void (WINAPI *)(unsigned, EXCEPTION_POINTERS *))t)(rec->ExceptionCode, &ep);
+    }
+    if (tdepth > saved) tdepth = saved;
 }
 static WINAPI __attribute__((noinline, cold, noreturn)) void translator_mark_fatal(DWORD code)
 {
     tt_log("structured exception %#x raised in an exception translator: terminate\n", code);
-    tmark = {};
+    if (tdepth > 0) tdepth--;
     terminate_now();
 }
 /* a structured exception raised inside the translator, reaching a marked frame (the translator's own
  * frames are below the mark) */
 static inline __attribute__((always_inline)) void check_translator_mark(const EXCEPTION_RECORD *rec, ULONG64 frame)
 {
-    if (__builtin_expect(!tmark.hi || frame <= tmark.lo || frame > tmark.hi, 1)) return;
-    if (rec->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)) { if (frame == tmark.hi) tmark = {}; return; }   /* the frame is left */
+    if (__builtin_expect(!tdepth, 1)) return;
+    const translator_mark &m = tmarks[tdepth - 1];
+    if (__builtin_expect(frame <= m.lo || frame > m.hi || !tt_same_stack(frame, m.hi), 1)) return;
+    if (rec->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)) { if (frame == m.hi) tdepth--; return; }   /* the frame is left */
     if (rec->ExceptionCode == CXX_EXCEPTION || rec->ExceptionCode == STATUS_UNWIND_CONSOLIDATE) return;
     translator_mark_fatal(rec->ExceptionCode);
 }
@@ -386,7 +414,7 @@ void *WINAPI call_catch_block(EXCEPTION_RECORD *rec)
     bool fh4 = rec->ExceptionInformation[10] == CB_FH4;
     const ULONG64 at = rec->ExceptionInformation[9];
     retire_dead(at, is_cxx(orig) ? orig->ExceptionInformation[1] : 0);
-    if (tmark.hi && frame >= tmark.hi) tmark = {};                         /* caught at or above the translator's frame: it was left */
+    while (tdepth && tmarks[tdepth - 1].hi <= at && tt_same_stack(at, tmarks[tdepth - 1].hi)) tdepth--;   /* caught at or above the translator's frame: it was left */
     if (!catch_room()) terminate_now();
     catch_entry &e = cstack[cdepth++];
     e.rec = *orig;
@@ -600,11 +628,15 @@ EXCEPTION_DISPOSITION frame_handler3(EXCEPTION_RECORD *rec, ULONG64 frame, CONTE
         /* destructors run by an unwind see __uncaught_exception TRUE, also for __except and longjmp unwinds
          * (bug: only a C++ catch counted); find_catch3 counts the throw of its own consolidated unwind */
         bool count = !is_consolidate(rec, CB_FH3);
-        if (count) eh_tls.processing_throw++;
-        if (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND)
-            local_unwind3(orig_frame, dc, d, is_consolidate(rec, CB_FH3) ? (int)rec->ExceptionInformation[3] : level, mod_sz);
-        else local_unwind3(orig_frame, dc, d, unwind_level, mod_sz);
-        if (count) eh_tls.processing_throw--;
+        int last = (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND) ? (count ? level : (int)rec->ExceptionInformation[3]) : unwind_level;
+        if (count) {
+            {
+                tt::UnwindUndo undo(nullptr, [](void *) { if (eh_tls.processing_throw > 0) eh_tls.processing_throw--; });
+                eh_tls.processing_throw++;
+                local_unwind3(orig_frame, dc, d, last, mod_sz);
+            }
+            if (eh_tls.processing_throw > 0) eh_tls.processing_throw--;
+        } else local_unwind3(orig_frame, dc, d, last, mod_sz);
         return ExceptionContinueSearch;
     }
     if (d->tryblock_count) {
@@ -909,9 +941,14 @@ EXCEPTION_DISPOSITION frame_handler4(EXCEPTION_RECORD *rec, ULONG64 frame, CONTE
             DISPATCHER_CONTEXT t = *dc; t.ControlPc = dc->TargetIp;
             last = ip_to_state4(&d, &t, dc->TargetIp, mod_sz);
         }
-        if (count) eh_tls.processing_throw++;
-        local_unwind4(orig_frame, dc, &d, level, last, rec->ExceptionFlags & EXCEPTION_COLLIDED_UNWIND, mod_sz);
-        if (count) eh_tls.processing_throw--;
+        if (count) {
+            {
+                tt::UnwindUndo undo(nullptr, [](void *) { if (eh_tls.processing_throw > 0) eh_tls.processing_throw--; });
+                eh_tls.processing_throw++;
+                local_unwind4(orig_frame, dc, &d, level, last, rec->ExceptionFlags & EXCEPTION_COLLIDED_UNWIND, mod_sz);
+            }
+            if (eh_tls.processing_throw > 0) eh_tls.processing_throw--;
+        } else local_unwind4(orig_frame, dc, &d, level, last, rec->ExceptionFlags & EXCEPTION_COLLIDED_UNWIND, mod_sz);
         return ExceptionContinueSearch;
     }
     if (!d.tryblock_map) {
@@ -1008,7 +1045,8 @@ struct cxx_eh_fiber_state {
     catch_entry *cstack;
     int cdepth;
     CrtEhTls64 eh_tls;
-    translator_mark tmark;
+    translator_mark *tmarks;
+    int tdepth, tcap;
     frame_info_ *frame_chain;
 };
 static __attribute__((noinline)) cxx_eh_fiber_state *cxx_eh_swap_used(cxx_eh_fiber_state *slot, bool used)
@@ -1021,17 +1059,22 @@ static __attribute__((noinline)) cxx_eh_fiber_state *cxx_eh_swap_used(cxx_eh_fib
             pthread_setspecific(cstack_key, cstack);
         }
         std::swap(s->eh_tls, eh_tls);
-        std::swap(s->tmark, tmark);
+        if (tdepth || s->tdepth) {
+            std::swap(s->tmarks, tmarks);
+            std::swap(s->tdepth, tdepth);
+            std::swap(s->tcap, tcap);
+            pthread_setspecific(tmarks_key, tmarks);
+        }
         std::swap(s->frame_chain, frame_chain);
     };
     if (slot) { swap(slot); slot->used = used; }
-    else { cxx_eh_fiber_state lost = {}; swap(&lost); }   /* no memory */
+    else { cxx_eh_fiber_state lost = {}; swap(&lost); free(lost.tmarks); }   /* no memory */
     return slot;
 }
 extern "C" void *tt_cxx_eh_fiber_swap(void *to)   /* as tt_seh_fiber_swap (seh.cpp) */
 {
     auto *slot = (cxx_eh_fiber_state *)to;
-    const bool used = cdepth || tmark.hi || frame_chain || eh_tls.processing_throw || eh_tls.se_translator || eh_tls.cur_rec || eh_tls.cur_ctx;
+    const bool used = cdepth || tdepth || frame_chain || eh_tls.processing_throw || eh_tls.se_translator || eh_tls.cur_rec || eh_tls.cur_ctx;
     if (__builtin_expect(used || (slot && slot->used), 0)) slot = cxx_eh_swap_used(slot, used);
     return slot;
 }
@@ -1043,6 +1086,7 @@ extern "C" void tt_cxx_eh_fiber_free(void *raw)
         tt_vm_unhide_range(s->cstack, MAX_CATCH * sizeof(catch_entry));
         munmap(s->cstack, MAX_CATCH * sizeof(catch_entry));
     }
+    free(s->tmarks);
     free(s);
 }
 static CDECL frame_info_ *tt__CreateFrameInfo(frame_info_ *fi, void *obj) { fi->object = obj; fi->next = frame_chain; frame_chain = fi; return fi; }

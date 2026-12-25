@@ -7,6 +7,7 @@
  *   - fntcache: Windows Font Cache Service entry point (ServiceMain).
  */
 #include "titania.h"
+#include "util/code_ptr.h"
 #include "util/endian.h"
 #include "ui.h"
 #include <atomic>
@@ -297,14 +298,9 @@ static WINAPI LONG tt_TTGetEmbeddingType(HDC hdc, ULONG *status)
     return tt_get_embedding_type_impl(hdc, status, true);
 }
 
-static bool t2_code_ptr_ok(const void *fn)
+static inline bool t2_code_ptr_ok(const void *fn)
 {
-    if (!fn || !tt_mem_readable(fn, 1)) return false;
-    struct MBI_ { void *Base, *AllocBase; DWORD AllocProt; SIZE_T Size; DWORD State, Protect, Type; };
-    MBI_ mbi = {};
-    DWORD err = 0;
-    if (tt_virtual_query(fn, &mbi, sizeof mbi, &err) && mbi.State == 0x1000u && (mbi.Protect & 0xF0u) == 0) return false;
-    return true;
+    return fn && (tt_code_is_titania(fn) || tt_code_executable(fn));
 }
 
 static WINAPI LONG tt_TTLoadEmbeddedFont(HANDLE *phFontReference, ULONG ulFlags, ULONG *pulPrivStatus,
@@ -336,7 +332,8 @@ static WINAPI LONG tt_TTLoadEmbeddedFont(HANDLE *phFontReference, ULONG ulFlags,
     uint8_t chunk[8192];
     constexpr size_t MAX_FONT_BYTES = 32u * 1024u * 1024u;
     for (;;) {
-        ULONG got = reader(lpvReadStream, chunk, sizeof chunk);
+        ULONG got = 0;
+        { tt::AppCall ac; got = reader(lpvReadStream, chunk, sizeof chunk); }
         if (got == 0) break;
         if (got > sizeof chunk || got > MAX_FONT_BYTES - raw.size()) return T2_E_READFROMSTREAMFAILED;
         raw.insert(raw.end(), chunk, chunk + got);
@@ -409,7 +406,7 @@ static WINAPI LONG tt_TTEmbedFont(HDC hdc, ULONG ulFlags, ULONG ulCharSet, ULONG
     NTSTATUS st = 0;
     if (!pulPrivStatus || !tt_probe_write_range(pulPrivStatus, sizeof(ULONG), &st)) return T2_E_PERMISSIONSINVALID;
     if (!pulStatus || !tt_probe_write_range(pulStatus, sizeof(ULONG), &st)) return T2_E_INVALIDPARAM;
-    if (!lpfnWriteToStream) return T2_E_WRITETOSTREAMFAILED;
+    if (!t2_code_ptr_ok(lpfnWriteToStream)) return T2_E_WRITETOSTREAMFAILED;
 
     ULONG perm = EMBED_INSTALLABLE_;
     LONG r = tt_get_embedding_type_impl(hdc, &perm, false);
@@ -430,7 +427,8 @@ static WINAPI LONG tt_TTEmbedFont(HDC hdc, ULONG ulFlags, ULONG ulCharSet, ULONG
     size_t off = 0;
     while (off < got) {
         ULONG chunk = (ULONG)((got - off) > 8192 ? 8192 : (got - off));
-        ULONG w = writer(lpvWriteStream, buf.data() + off, chunk);
+        ULONG w = 0;
+        { tt::AppCall ac; w = writer(lpvWriteStream, buf.data() + off, chunk); }
         if (w == 0 || w > chunk) return T2_E_WRITETOSTREAMFAILED;
         off += w;
     }
@@ -458,7 +456,7 @@ static WINAPI LONG tt_TTEmbedFontFromFileA(HDC hdc, LPCSTR szFontFileName, USHOR
     if (!szFontFileName || !tt_probe_read_range(szFontFileName, 1, &st) || !*szFontFileName) return T2_E_INVALIDPARAM;
     if (!pulPrivStatus || !tt_probe_write_range(pulPrivStatus, sizeof(ULONG), &st)) return T2_E_PERMISSIONSINVALID;
     if (!pulStatus || !tt_probe_write_range(pulStatus, sizeof(ULONG), &st)) return T2_E_INVALIDPARAM;
-    if (!lpfnWriteToStream) return T2_E_WRITETOSTREAMFAILED;
+    if (!t2_code_ptr_ok(lpfnWriteToStream)) return T2_E_WRITETOSTREAMFAILED;
 
     UI("kernel32", CreateFileA, HANDLE (WINAPI *)(LPCSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
     UI("kernel32", GetFileSize, DWORD (WINAPI *)(HANDLE, DWORD *));
@@ -500,7 +498,8 @@ static WINAPI LONG tt_TTEmbedFontFromFileA(HDC hdc, LPCSTR szFontFileName, USHOR
     size_t off = 0;
     while (off < out_len) {
         ULONG chunk = (ULONG)((out_len - off) > 8192 ? 8192 : (out_len - off));
-        ULONG w = writer(lpvWriteStream, (void *)(out_ptr + off), chunk);
+        ULONG w = 0;
+        { tt::AppCall ac; w = writer(lpvWriteStream, (void *)(out_ptr + off), chunk); }
         if (w == 0 || w > chunk) return T2_E_WRITETOSTREAMFAILED;
         off += w;
     }
@@ -538,7 +537,7 @@ static WINAPI LONG tt_TTGetEmbeddedFontInfo(ULONG ulFlags, ULONG *pulPrivStatus,
     NTSTATUS st = 0;
     if (!pulPrivStatus || !tt_probe_write_range(pulPrivStatus, sizeof(ULONG), &st)) return T2_E_PERMISSIONSINVALID;
     if (!pulStatus || !tt_probe_write_range(pulStatus, sizeof(ULONG), &st)) return T2_E_INVALIDPARAM;
-    if (!lpfnReadFromStream) return T2_E_READFROMSTREAMFAILED;
+    if (!t2_code_ptr_ok(lpfnReadFromStream)) return T2_E_READFROMSTREAMFAILED;
     *pulPrivStatus = 0;
     *pulStatus = 0;
 
@@ -547,7 +546,8 @@ static WINAPI LONG tt_TTGetEmbeddedFontInfo(ULONG ulFlags, ULONG *pulPrivStatus,
     uint8_t chunk[8192];
     constexpr size_t MAX_FONT_BYTES = 32u * 1024u * 1024u;
     for (;;) {
-        ULONG got = reader(lpvReadStream, chunk, sizeof chunk);
+        ULONG got = 0;
+        { tt::AppCall ac; got = reader(lpvReadStream, chunk, sizeof chunk); }
         if (got == 0) break;
         if (got > sizeof chunk || got > MAX_FONT_BYTES - raw.size()) return T2_E_READFROMSTREAMFAILED;
         raw.insert(raw.end(), chunk, chunk + got);
@@ -630,7 +630,7 @@ static CDECL ULONG tt_CreateFontPackage(const unsigned char *src, const ULONG sr
     if (!dest || !tt_probe_write_range(dest, sizeof(*dest), &st)) return FS_ERR_GENERIC;
     if (!dest_len || !tt_probe_write_range(dest_len, sizeof(*dest_len), &st)) return FS_ERR_GENERIC;
     if (!written || !tt_probe_write_range(written, sizeof(*written), &st)) return FS_ERR_GENERIC;
-    if (!allocproc_p || !reallocproc_p || !freeproc_p) return FS_ERR_GENERIC;
+    if (!t2_code_ptr_ok(allocproc_p) || !t2_code_ptr_ok(reallocproc_p) || !t2_code_ptr_ok(freeproc_p)) return FS_ERR_GENERIC;
     if (!is_valid_sfnt(src, src_len)) return FS_ERR_GENERIC;
 
     const uint8_t *pkg_src = src;
@@ -643,8 +643,9 @@ static CDECL ULONG tt_CreateFontPackage(const unsigned char *src, const ULONG sr
     }
 
     cfp_alloc_t allocfn = (cfp_alloc_t)allocproc_p;
-    unsigned char *out = (unsigned char *)allocfn(pkg_len);
-    if (!out) return FS_ERR_MEM;
+    unsigned char *out = nullptr;
+    { tt::AppCall ac; out = (unsigned char *)allocfn(pkg_len); }
+    if (!out || !tt_mem_writable(out, pkg_len)) return FS_ERR_MEM;
     memcpy(out, pkg_src, pkg_len);
     *dest = out;
     *dest_len = (ULONG)pkg_len;

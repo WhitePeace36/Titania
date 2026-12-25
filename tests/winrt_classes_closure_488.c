@@ -503,6 +503,7 @@ struct TestWorkHandler {
     LONG refs;
     LONG ran;
     HANDLE ev;
+    HANDLE rel_ev;
 };
 
 static HRESULT WINAPI twh_qi(TestWorkHandler *self, const GUID *riid, void **ppv)
@@ -517,7 +518,19 @@ static HRESULT WINAPI twh_qi(TestWorkHandler *self, const GUID *riid, void **ppv
     return E_NOINTERFACE;
 }
 static ULONG WINAPI twh_addref(TestWorkHandler *self) { return (ULONG)InterlockedIncrement(&self->refs); }
-static ULONG WINAPI twh_release(TestWorkHandler *self) { return (ULONG)InterlockedDecrement(&self->refs); }
+static ULONG WINAPI twh_release(TestWorkHandler *self)
+{
+    HANDLE rev = self->rel_ev;
+    LONG ran = InterlockedCompareExchange(&self->ran, 0, 0);
+    LONG r = InterlockedDecrement(&self->refs);
+    if (r == 1 && rev && ran != 0) SetEvent(rev);
+    if (r == 0) {
+        if (self->ev) CloseHandle(self->ev);
+        if (rev) CloseHandle(rev);
+        HeapFree(GetProcessHeap(), 0, self);
+    }
+    return (ULONG)r;
+}
 static HRESULT WINAPI twh_invoke(TestWorkHandler *self, IAsyncActionC *act)
 {
     (void)act;
@@ -958,19 +971,24 @@ static void test_threadpool_toast_json_color_radio(void)
     IThreadPool *tp = NULL;
     CHECK(fn_RoGetActivationFactory(tpcls, &kIID_IThreadPoolStatics, (void **)&tp) == S_OK && tp != NULL, "IThreadPoolStatics");
     if (tp) {
-        TestWorkHandler wh;
-        wh.v = &kTwhVtbl;
-        wh.refs = 1;
-        wh.ran = 0;
-        wh.ev = CreateEventA(NULL, TRUE, FALSE, NULL);
-        IAsyncActionC *act = NULL;
-        CHECK(tp->v->RunAsync(tp, &wh, &act) == S_OK && act != NULL, "ThreadPool::RunAsync");
-        if (act) {
-            DWORD wr = WaitForSingleObject(wh.ev, 5000);
-            CHECK(wr == WAIT_OBJECT_0 && wh.ran == 1, "WorkItemHandler executed");
-            act->v->base.Release(act);
+        TestWorkHandler *wh = (TestWorkHandler *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*wh));
+        CHECK(wh != NULL, "HeapAlloc TestWorkHandler");
+        if (wh) {
+            wh->v = &kTwhVtbl;
+            wh->refs = 1;
+            wh->ran = 0;
+            wh->ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+            wh->rel_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+            IAsyncActionC *act = NULL;
+            CHECK(tp->v->RunAsync(tp, wh, &act) == S_OK && act != NULL, "ThreadPool::RunAsync");
+            if (act) {
+                DWORD wr = WaitForSingleObject(wh->ev, 5000);
+                CHECK(wr == WAIT_OBJECT_0 && wh->ran == 1, "WorkItemHandler executed");
+                WaitForSingleObject(wh->rel_ev, 5000);
+                act->v->base.Release(act);
+            }
+            wh->v->Release(wh);
         }
-        CloseHandle(wh.ev);
         tp->v->base.Release(tp);
     }
     fn_WindowsDeleteString(tpcls);

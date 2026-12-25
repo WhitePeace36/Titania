@@ -13259,3 +13259,10 @@ src/d3drm.cpp                        ^test_h11_w2d_gpu_xmm_1440\b
 src/dinput.cpp                       ^test_h11_w2d_gpu_xmm_1440\b
 src/wayland_input.cpp                ^test_h11_w2d_gpu_xmm_1440\b
 tests/test_h11_w2d_gpu_xmm_1440.c    ^test_h11_w2d_gpu_xmm_1440\b
+# test_h11_p4_sibs_1440: Hunt-11/12 P4 siblings (H11C-9-SIB64, H12K-19-SIB1, H12S-4-SIB1/2, H12G-25-SIB)
+src/cxx_eh64.cpp                     ^test_h11_p4_sibs_1440\b
+src/ntdll_proc_rtl.cpp               ^test_h11_p4_sibs_1440\b
+src/t2embed.cpp                      ^test_h11_p4_sibs_1440\b
+src/ui_satellites.cpp                ^test_h11_p4_sibs_1440\b
+src/gdiplus_draw.cpp                 ^test_h11_p4_sibs_1440\b
+tests/test_h11_p4_sibs_1440.c        ^test_h11_p4_sibs_1440\b

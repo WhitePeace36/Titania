@@ -15,6 +15,7 @@
 #include "titania.h"
 #include "util/wow64_mirror.h"
 #include "util/win_id.h"
+#include "util/guest_copy.h"
 #include "util/guest_raise.h"
 #include "util/handle_rights.h"
 #include "nt_internal.h"
@@ -1667,10 +1668,15 @@ static WINAPI NTSTATUS tt_RtlGetSystemGlobalData(ULONG id, void *buf, ULONG size
 
 static WINAPI BOOLEAN tt_RtlIsApiSetImplemented(const char *contract)
 {
-    if (!contract || !contract[0]) return FALSE;
-    std::string s(contract);
-    for (char &c : s) if (c >= 'A' && c <= 'Z') c += 32;
-    return tt_loader::apiset_resolve_host(s.c_str()) != nullptr ? TRUE : FALSE;
+    size_t len = 0;
+    if (!contract || !tt_safe_cstrnlen(contract, 256, &len) || !len) return FALSE;
+    char copy[256];
+    if (!tt_peek_copy(copy, contract, len)) return FALSE;
+    for (size_t i = 0; i < len; i++) {
+        if (copy[i] >= 'A' && copy[i] <= 'Z') copy[i] = (char)(copy[i] + 32);
+    }
+    copy[len] = '\0';
+    return tt_loader::apiset_resolve_host(copy) != nullptr ? TRUE : FALSE;
 }
 
 static WINAPI BOOLEAN tt_RtlIsCurrentThreadAttachExempt(void)

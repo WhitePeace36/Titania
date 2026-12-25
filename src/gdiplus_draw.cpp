@@ -81,10 +81,9 @@ struct Gdi {
     int (WINAPI *SetPolyFillMode)(HDC, int);
 };
 Gdi G;
-bool gdi_ready;
-const Gdi &gdi()
+pthread_once_t gdi_once = PTHREAD_ONCE_INIT;
+void init_gdi()
 {
-    if (__atomic_load_n(&gdi_ready, __ATOMIC_ACQUIRE)) return G;
 #define L(dll, n) G.n = (decltype(G.n))gp_api(dll, #n)
     L("gdi32", CreateCompatibleDC); L("gdi32", CreateDIBSection); L("gdi32", SelectObject); L("gdi32", DeleteDC);
     L("gdi32", DeleteObject); L("gdi32", BitBlt); L("gdi32", GetClipBox); L("gdi32", GetDeviceCaps);
@@ -98,7 +97,10 @@ const Gdi &gdi()
     L("gdi32", GetObjectType); L("gdi32", BeginPath); L("gdi32", EndPath); L("gdi32", FillPath);
     L("gdi32", PolyPolygon); L("gdi32", CreateSolidBrush); L("gdi32", SetPolyFillMode);
 #undef L
-    __atomic_store_n(&gdi_ready, true, __ATOMIC_RELEASE);
+}
+const Gdi &gdi()
+{
+    pthread_once(&gdi_once, init_gdi);
     return G;
 }
 const DWORD SRCCOPY = 0x00CC0020;

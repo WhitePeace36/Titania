@@ -6,6 +6,7 @@
  *   - icmui (1 export): SetupColorMatchingW.
  */
 #include "titania.h"
+#include "util/code_ptr.h"
 #include "ui.h"
 #include <map>
 #include <mutex>
@@ -1262,6 +1263,13 @@ static WINAPI BOOL tt_SetupColorMatchingW(void *pcms_p)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    void *apply_cb = ((cms->dwFlags & CMS_USEAPPLYCALLBACK_) && cms->lpfnApplyCallback)
+                     ? cms->lpfnApplyCallback : nullptr;
+    LPARAM apply_lparam = cms->lParamApplyCallback;
+    if (apply_cb && !(tt_code_is_titania(apply_cb) || tt_code_executable(apply_cb))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     static const char16_t srgb[] = u"sRGB Color Space Profile.icm";
     constexpr size_t srgb_len = sizeof(srgb) / sizeof(srgb[0]);
     auto fill_profile = [&](WCHAR *buf, DWORD cch) -> bool {
@@ -1277,9 +1285,10 @@ static WINAPI BOOL tt_SetupColorMatchingW(void *pcms_p)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if ((cms->dwFlags & CMS_USEAPPLYCALLBACK_) && cms->lpfnApplyCallback) {
+    if (apply_cb) {
         typedef BOOL (WINAPI *apply_cb_t)(COLORMATCHSETUPW_ *, LPARAM);
-        ((apply_cb_t)cms->lpfnApplyCallback)(cms, cms->lParamApplyCallback);
+        tt::AppCall ac;
+        ((apply_cb_t)apply_cb)(cms, apply_lparam);
     }
     return TRUE;
 }
