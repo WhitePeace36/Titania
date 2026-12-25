@@ -209,7 +209,7 @@ public:
     virtual Due due(IMFSample_ *s, LONGLONG now, DWORD *wait_ms) = 0;
     virtual void render(IMFSample_ *s) = 0;            /* called without the sink lock */
     /* may an end-of-segment marker be answered: everything rendered before it is presented */
-    virtual bool marker_ready(LONGLONG now) { (void)now; return true; }
+    virtual bool marker_ready(LONGLONG now, DWORD *wait_ms) { (void)now; (void)wait_ms; return true; }
     virtual void set_type(IMFMediaType_ *) {}
     /* The clock's changes: a time source gets them under the sink lock together with the sink's new state, or the
      * presenter renders for the old one in between. The grabber calls the program and gets them after it. */
@@ -559,6 +559,20 @@ public:
         st->Release();
         if (need_cancel && adopted) t.get()->CancelTimer(adopted.get());
     }
+    void wait_cond_ms(DWORD wait_ms)
+    {
+        if (wait_ms == 0xFFFFFFFFu /* INFINITE */) {
+            pthread_cond_wait(&cond_, &lock_);
+            return;
+        }
+        if (wait_ms > 3600000u) wait_ms = 3600000u;
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        int64_t ns = (int64_t)ts.tv_nsec + (int64_t)(wait_ms ? wait_ms : 1) * 1000000LL;
+        ts.tv_sec += (time_t)(ns / 1000000000LL);
+        ts.tv_nsec = (long)(ns % 1000000000LL);
+        pthread_cond_clockwait(&cond_, &lock_, CLOCK_MONOTONIC, &ts);
+    }
     /* the presenter thread */
     static void presenter(void *p)
     {
@@ -578,10 +592,9 @@ public:
             pthread_mutex_lock(&s->lock_);
             if (s->items_.empty() || s->state_ != RUNNING || s->shutdown_) continue;
             if (!s->items_.front().sample) {   /* a marker: everything before it was rendered (and presented) */
-                if (!s->r_->rateless() && !s->r_->marker_ready(now)) {
-                    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
-                    ts.tv_nsec += 5 * 1000000; if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
-                    pthread_cond_clockwait(&s->cond_, &s->lock_, CLOCK_MONOTONIC, &ts);
+                DWORD wait_ms = 5;
+                if (!s->r_->rateless() && !s->r_->marker_ready(now, &wait_ms)) {
+                    s->wait_cond_ms(wait_ms);
                     continue;
                 }
                 Item i = s->items_.front();
@@ -594,11 +607,7 @@ public:
             DWORD wait_ms = 5;
             Renderer::Due d = s->r_->rateless() ? Renderer::RENDER : s->r_->due(smp, now, &wait_ms);
             if (d == Renderer::WAIT) {
-                struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
-                int64_t ns = (int64_t)ts.tv_nsec + (int64_t)(wait_ms ? wait_ms : 1) * 1000000LL;
-                ts.tv_sec += (time_t)(ns / 1000000000LL);
-                ts.tv_nsec = (long)(ns % 1000000000LL);
-                pthread_cond_clockwait(&s->cond_, &s->lock_, CLOCK_MONOTONIC, &ts);
+                s->wait_cond_ms(wait_ms);
                 continue;
             }
             s->items_.pop_front();
@@ -1230,6 +1239,7 @@ HRESULT WINAPI StreamSink::Flush()
         tt::ScopedLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_STREAMSINK_REMOVED;
         dropped = std::move(sink->items_);
+        sink->wake();
     }
     sink->drop_items(dropped, E_ABORT_);
     return S_OK;
@@ -1332,6 +1342,7 @@ HRESULT WINAPI ClockSink::OnClockStop(LONGLONG)
             sink->timer_active_ = false;
             sink->timer_gen_++;
         }
+        sink->wake();
     }
     if (t && k) t.get()->CancelTimer(k.get());
     k.reset();
@@ -1351,6 +1362,7 @@ HRESULT WINAPI ClockSink::OnClockPause(LONGLONG)
         if (sink->r_->time_source()) sink->r_->clock_pause();
         sink->state_ = Sink::PAUSED;
         sink->stream_.event(MEStreamSinkPaused);
+        sink->wake();
     }
     if (!sink->r_->time_source()) sink->r_->clock_pause();
     return S_OK;
@@ -1394,6 +1406,7 @@ HRESULT WINAPI ClockSink::OnClockSetRate(LONGLONG, float rate)
         PROPVARIANT pv; memset(&pv, 0, sizeof pv);
         pv.vt = VT_R4; pv.fltVal = rate;
         sink->stream_.event(MEStreamSinkRateChanged, S_OK, &pv);
+        sink->wake();
     }
     if (!sink->r_->time_source()) sink->r_->clock_rate(rate);
     return S_OK;
@@ -1631,6 +1644,17 @@ public:
 }   /* namespace tt_mfsinks */
 using namespace tt_mfsinks;
 
+static DWORD wait_ms_100ns(LONGLONG d100ns, float rate)
+{
+    if (!(rate > 0.0f)) return 0xFFFFFFFFu;
+    if (d100ns <= 0) return 1u;
+    double ms = (double)d100ns / (10000.0 * (double)rate);
+    if (!(ms < 3600000.0)) return 3600000u;
+    if (ms <= 1.0) return 1u;
+    DWORD w = (DWORD)ms;
+    return ms > (double)w ? w + 1u : w;
+}
+
 /* ================================================================== the sample grabber */
 
 namespace {
@@ -1697,8 +1721,7 @@ public:
         s->GetSampleTime(&t);
         t += offset_;
         if (t <= now) return RENDER;
-        LONGLONG ms = (t - now) / 10000;
-        *wait = (DWORD)(ms > 20 ? 20 : ms < 1 ? 1 : ms);
+        *wait = wait_ms_100ns(t - now, sink->clock_rate_);
         return WAIT;
     }
     void render(IMFSample_ *s) override
@@ -1948,8 +1971,10 @@ public:
         spec.flags = 0x80000000u /* AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM */;
         spec.dur = 10000000;   /* 1 s */
         spec.fmt = f;
+        spec.rests = true;
         if (attrs && attrs->GetGUID(MF_AUDIO_RENDERER_ATTRIBUTE_SESSION_ID, &spec.session) < 0) spec.session = GUID{};
         hr = client_->Initialize(0 /* shared */, spec.flags, spec.dur, 0, &f.Format, &spec.session);
+        if (hr >= 0) tt_audio_client_rests(client_);
         if (hr >= 0) hr = client_->GetBufferSize(&bufsize_);
         if (hr >= 0) hr = client_->GetService(IID_IAudioRenderClient_mf, (void **)&render_);
         if (hr < 0) { tt_log("mf: the audio renderer cannot open its WASAPI stream (0x%08x)\n", (unsigned)hr); return MF_E_NO_AUDIO_PLAYBACK_DEVICE; }
@@ -2016,8 +2041,12 @@ public:
         { tt::AppCall app; s->GetSampleTime(&t); s->GetSampleDuration(&d); s->GetTotalLength(&len); }
         tt::ScopedLock l(lock_);
         if (shut_down_ || !client_) return DROP;
-        if (clock_rate_ == 0.0f) { *wait = 5; return WAIT; }
-        if (clock_rate_ != 1.0f) return t <= now ? DROP : (*wait = 5, WAIT);   /* other rates play muted */
+        if (clock_rate_ == 0.0f || !(clock_rate_ == clock_rate_)) { *wait = 0xFFFFFFFFu; return WAIT; }
+        if (clock_rate_ != 1.0f) {   /* other rates play muted */
+            if (t <= now) return DROP;
+            *wait = wait_ms_100ns(t - now, clock_rate_);
+            return WAIT;
+        }
         /* no audio up to t (a gap, or a device that took nothing): silence, and the clock goes on */
         extend_locked(t);
         UINT32 pad = 0;
@@ -2028,7 +2057,18 @@ public:
         if (t + d < now - 2000000) return DROP;              /* 200 ms late (after a seek) */
         UINT frames = len / (in_bits_ / 8 * channels_);
         /* a sample bigger than the whole buffer is written in pieces (render): it waits only for an empty buffer */
-        if (t > now + queued + 200000 || (frames > bufsize_ ? pad > 0 : pad + frames > bufsize_)) { *wait = 5; return WAIT; }
+        if (t > now + queued + 200000 || (frames > bufsize_ ? pad > 0 : pad + frames > bufsize_)) {
+            LONGLONG need_100ns = 0;
+            /* now + queued stays constant while queued drains, so the sample becomes due at now == t - 200000 */
+            if (t > now + queued + 200000) need_100ns = t - now - 200000;
+            UINT32 excess = frames > bufsize_ ? pad : (pad + frames > bufsize_ ? pad + frames - bufsize_ : 0u);
+            if (excess && rate_) {
+                LONGLONG buf_100ns = (LONGLONG)excess * 10000000LL / rate_;
+                if (buf_100ns > need_100ns) need_100ns = buf_100ns;
+            }
+            *wait = wait_ms_100ns(need_100ns, 1.0f);
+            return WAIT;
+        }
         render_gen_ = gen_;
         silence_ = t > end_ + 10000 && t > now + queued ? t - now - queued : 0;
         return RENDER;
@@ -2131,18 +2171,35 @@ public:
                     extend_locked(end_);
                 }
                 if (done >= frames) break;
+                UINT want = std::min(frames - done, std::max<UINT>(bufsize_ / 4, 1u));
+                int64_t wait_ns = rate_ ? (int64_t)want * 1000000000LL / rate_ : 20000000LL;
+                if (keep_.active() && wait_ns > 200000000LL) wait_ns = 200000000LL;
+                if (wait_ns < 5000000LL) wait_ns = 5000000LL;
+                struct timespec ts;
+                clock_gettime(CLOCK_MONOTONIC, &ts);
+                int64_t ns = (int64_t)ts.tv_nsec + wait_ns;
+                ts.tv_sec += (time_t)(ns / 1000000000LL);
+                ts.tv_nsec = (long)(ns % 1000000000LL);
+                pthread_cond_clockwait(&cond_, &lock_, CLOCK_MONOTONIC, &ts);
             }
-            usleep(5000);
         }
         b->Unlock();
         b->Release();
     }
-    bool marker_ready(LONGLONG now) override
+    bool marker_ready(LONGLONG now, DWORD *wait_ms) override
     {
         tt::ScopedLock l(lock_);
         if (shut_down_ || !client_) return true;
         UINT32 pad = 0;
-        return (client_->GetCurrentPadding(&pad) == S_OK && !pad) || now >= end_;
+        HRESULT hr = client_->GetCurrentPadding(&pad);
+        if ((hr == S_OK && !pad) || now >= end_) return true;
+        LONGLONG rem_100ns = end_ - now;
+        if (hr == S_OK && playing_ && rate_) {
+            LONGLONG pad_100ns = (LONGLONG)pad * 10000000LL / rate_;
+            if (pad_100ns < rem_100ns) rem_100ns = pad_100ns;
+        }
+        *wait_ms = wait_ms_100ns(rem_100ns, clock_rate_);
+        return false;
     }
     void on_eos_marker() override
     {
@@ -2227,6 +2284,7 @@ public:
         ts_state_ = MFCLOCK_STATE_PAUSED;
         if (!shut_down_ && playing_ && client_) client_->Stop();
         playing_ = false;
+        pthread_cond_broadcast(&cond_);
     }
     void clock_restart() override
     {
@@ -2256,9 +2314,11 @@ public:
             if (playing_) { client_->Stop(); playing_ = false; }
             client_->Reset();
             aud_written_ = 0;
+            gen_++;
         }
         aud_idle_ = false;
         clock_rate_ = r;
+        pthread_cond_broadcast(&cond_);
     }
     bool time_source() override { return true; }
     void abort() override { tt::ScopedLock l(lock_); shut_down_ = true; pthread_cond_broadcast(&cond_); }
@@ -2268,6 +2328,7 @@ public:
         shut_down_ = true;
         if (playing_ && client_) client_->Stop();
         playing_ = false;
+        pthread_cond_broadcast(&cond_);
     }
     HRESULT service(const GUID &service, const GUID &iid, void **out) override;
 };
@@ -2467,7 +2528,7 @@ public:
     {
         LONGLONG t = 0, d = 0;
         s->GetSampleTime(&t); s->GetSampleDuration(&d);
-        if (t > now) { LONGLONG ms = (t - now) / 10000; *wait = (DWORD)(ms > 20 ? 20 : ms < 1 ? 1 : ms); return WAIT; }
+        if (t > now) { *wait = wait_ms_100ns(t - now, sink->clock_rate_); return WAIT; }
         if (d <= 0) d = 333333;
         if (t + d < now - 500000 && frame_time_ >= 0) return DROP;   /* more than a frame and 50 ms late */
         return RENDER;

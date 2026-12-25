@@ -16,6 +16,7 @@
 #include "util/asf_bitrate.h"
 #include "util/call_refs.h"
 #include "util/dib.h"
+#include "util/disp_table.h"
 #include "util/endian.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -17334,6 +17335,219 @@ static double wmp_probe_mp3_duration(const std::u16string &url)
     return 0.0;
 }
 
+} // namespace tt_dshow_ext
+namespace tt {
+template <> inline constexpr const GUID *disp_iid<tt_dshow_ext::IWMPMedia_> = &tt_dshow_ext::IID_IWMPMedia_;
+template <> inline constexpr const GUID *disp_iid<tt_dshow_ext::IWMPPlaylist_> = &tt_dshow_ext::IID_IWMPPlaylist_;
+} // namespace tt
+namespace tt_dshow_ext {
+
+/* VT_R8 double property/method helpers for WMP (disp_table.h maps double to VT_DATE). */
+template <auto M, class C>
+static HRESULT wmp_get_r8_call(void *self, VARIANT *const *, VARIANT *res, DISPID, size_t *)
+{
+    double v = 0.0;
+    HRESULT hr = (static_cast<C *>(self)->*M)(&v);
+    if (hr >= 0) { res->vt = VT_R8; res->dblVal = v; }
+    return hr;
+}
+template <auto M, class C>
+static HRESULT wmp_put_r8_call(void *self, VARIANT *const *args, VARIANT *, DISPID, size_t *bad)
+{
+    VARIANT v; tt_VariantInit(&v);
+    HRESULT hr = tt_VariantCopyInd(&v, args[0]);
+    if (hr >= 0 && v.vt == VT_ERROR && v.scode == tt::DISP_E_PARAMNOTFOUND_) hr = tt::DISP_E_PARAMNOTOPTIONAL_;
+    if (hr >= 0) hr = tt_VariantChangeType(&v, &v, 0, VT_R8);
+    double d = v.dblVal;
+    tt_VariantClear(&v);
+    if (hr < 0) { *bad = 0; return hr; }
+    return (static_cast<C *>(self)->*M)(d);
+}
+template <auto M, class C>
+static HRESULT wmp_get_r8_i4_call(void *self, VARIANT *const *args, VARIANT *res, DISPID, size_t *bad)
+{
+    VARIANT v; tt_VariantInit(&v);
+    HRESULT hr = tt_VariantCopyInd(&v, args[0]);
+    if (hr >= 0 && v.vt == VT_ERROR && v.scode == tt::DISP_E_PARAMNOTFOUND_) hr = tt::DISP_E_PARAMNOTOPTIONAL_;
+    if (hr >= 0) hr = tt_VariantChangeType(&v, &v, 0, VT_I4);
+    LONG idx = v.lVal;
+    tt_VariantClear(&v);
+    if (hr < 0) { *bad = 0; return hr; }
+    double out = 0.0;
+    hr = (static_cast<C *>(self)->*M)(idx, &out);
+    if (hr >= 0) { res->vt = VT_R8; res->dblVal = out; }
+    return hr;
+}
+template <class C, auto M> consteval tt::DispMember wmp_disp_get_r8(const char *sig, DISPID id)
+{ return tt::disp_custom(sig, id, tt::DISP_GET, &wmp_get_r8_call<M, C>); }
+template <class C, auto M> consteval tt::DispMember wmp_disp_put_r8(const char *sig, DISPID id)
+{ return { sig, id, tt::DISP_PUT, 1, &wmp_put_r8_call<M, C> }; }
+template <class C, auto M> consteval tt::DispMember wmp_disp_method_r8_i4(const char *sig, DISPID id)
+{ return tt::disp_custom(sig, id, tt::DISP_METHOD, &wmp_get_r8_i4_call<M, C>); }
+
+#define WMP_DISPATCH_BY_NAME(I, table)                                                                                       \
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; *n = 0; return S_OK; } \
+    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { if (ti && tt_mem_writable(ti, sizeof(*ti))) *ti = nullptr; return E_NOTIMPL; } \
+    TT_DISPATCH_BY_NAME(I, table)
+
+static constexpr tt::DispMember kWmpMediaDisp[] = {
+    TT_DISP_GET(IWMPMedia_, sourceURL, 751),
+    TT_DISP_GET(IWMPMedia_, imageSourceWidth, 752),
+    TT_DISP_GET(IWMPMedia_, imageSourceHeight, 753),
+    TT_DISP_GET(IWMPMedia_, markerCount, 754),
+    wmp_disp_method_r8_i4<IWMPMedia_, &IWMPMedia_::getMarkerTime>("getMarkerTime MarkerNum", 755),
+    TT_DISP_METHOD(IWMPMedia_, getMarkerName, " MarkerNum", 756),
+    wmp_disp_get_r8<IWMPMedia_, &IWMPMedia_::get_duration>("duration", 757),
+    TT_DISP_GET(IWMPMedia_, durationString, 758),
+    TT_DISP_GET(IWMPMedia_, attributeCount, 759),
+    TT_DISP_METHOD(IWMPMedia_, getAttributeName, " lIndex", 760),
+    TT_DISP_METHOD(IWMPMedia_, getItemInfo, " bstrItemName", 761),
+    TT_DISP_METHOD(IWMPMedia_, setItemInfo, " bstrItemName bstrVal", 762),
+    tt::disp_get<&IWMPMedia_::get_isIdentical>("isIdentical pIWMPMedia", 763),
+    TT_DISP_PROP(IWMPMedia_, name, 764),
+    TT_DISP_METHOD(IWMPMedia_, getItemInfoByAtom, " lAtom", 765),
+    TT_DISP_METHOD(IWMPMedia_, isMemberOf, " pPlaylist", 766),
+    TT_DISP_METHOD(IWMPMedia_, isReadOnlyItem, " bstrItemName", 767),
+};
+static constexpr tt::DispTable kWmpMediaTable = { kWmpMediaDisp, std::size(kWmpMediaDisp) };
+
+static constexpr tt::DispMember kWmpPlaylistDisp[] = {
+    TT_DISP_GET(IWMPPlaylist_, count, 201),
+    TT_DISP_PROP(IWMPPlaylist_, name, 202),
+    TT_DISP_METHOD(IWMPPlaylist_, getItemInfo, " bstrName", 203),
+    TT_DISP_METHOD(IWMPPlaylist_, setItemInfo, " bstrName bstrValue", 204),
+    TT_DISP_METHOD(IWMPPlaylist_, clear, "", 205),
+    TT_DISP_METHOD(IWMPPlaylist_, insertItem, " lIndex pIWMPMedia", 206),
+    TT_DISP_METHOD(IWMPPlaylist_, appendItem, " pIWMPMedia", 207),
+    TT_DISP_METHOD(IWMPPlaylist_, removeItem, " pIWMPMedia", 208),
+    TT_DISP_METHOD(IWMPPlaylist_, moveItem, " lIndexOld lIndexNew", 209),
+    TT_DISP_GET(IWMPPlaylist_, attributeCount, 210),
+    tt::disp_get<&IWMPPlaylist_::get_attributeName>("attributeName lIndex", 211),
+    tt::disp_get<&IWMPPlaylist_::get_item>("item lIndex", 212),
+    tt::disp_get<&IWMPPlaylist_::get_isIdentical>("isIdentical pIWMPPlaylist", 213),
+};
+static constexpr tt::DispTable kWmpPlaylistTable = { kWmpPlaylistDisp, std::size(kWmpPlaylistDisp) };
+
+static constexpr tt::DispMember kWmpControlsDisp[] = {
+    TT_DISP_METHOD(IWMPControls_, play, "", 51),
+    TT_DISP_METHOD(IWMPControls_, stop, "", 52),
+    TT_DISP_METHOD(IWMPControls_, pause, "", 53),
+    TT_DISP_METHOD(IWMPControls_, fastForward, "", 54),
+    TT_DISP_METHOD(IWMPControls_, fastReverse, "", 55),
+    wmp_disp_get_r8<IWMPControls_, &IWMPControls_::get_currentPosition>("currentPosition", 56),
+    wmp_disp_put_r8<IWMPControls_, &IWMPControls_::put_currentPosition>("currentPosition", 56),
+    TT_DISP_GET(IWMPControls_, currentPositionString, 57),
+    TT_DISP_METHOD(IWMPControls_, next, "", 58),
+    TT_DISP_METHOD(IWMPControls_, previous, "", 59),
+    TT_DISP_PROP(IWMPControls_, currentItem, 60),
+    TT_DISP_PROP(IWMPControls_, currentMarker, 61),
+    tt::disp_get<&IWMPControls_::get_isAvailable>("isAvailable bstrItem", 62),
+    TT_DISP_METHOD(IWMPControls_, playItem, " pIWMPMedia", 63),
+};
+static constexpr tt::DispTable kWmpControlsTable = { kWmpControlsDisp, std::size(kWmpControlsDisp) };
+
+static constexpr tt::DispMember kWmpSettingsDisp[] = {
+    TT_DISP_PROP(IWMPSettings_, autoStart, 101),
+    TT_DISP_PROP(IWMPSettings_, balance, 102),
+    TT_DISP_PROP(IWMPSettings_, invokeURLs, 103),
+    TT_DISP_PROP(IWMPSettings_, mute, 104),
+    TT_DISP_PROP(IWMPSettings_, playCount, 105),
+    wmp_disp_get_r8<IWMPSettings_, &IWMPSettings_::get_rate>("rate", 106),
+    wmp_disp_put_r8<IWMPSettings_, &IWMPSettings_::put_rate>("rate", 106),
+    TT_DISP_PROP(IWMPSettings_, volume, 107),
+    TT_DISP_PROP(IWMPSettings_, baseURL, 108),
+    TT_DISP_PROP(IWMPSettings_, defaultFrame, 109),
+    TT_DISP_METHOD(IWMPSettings_, getMode, " bstrMode", 110),
+    TT_DISP_METHOD(IWMPSettings_, setMode, " bstrMode varfMode", 111),
+    TT_DISP_PROP(IWMPSettings_, enableErrorDialogs, 112),
+    tt::disp_get<&IWMPSettings_::get_isAvailable>("isAvailable bstrItem", 113),
+};
+static constexpr tt::DispTable kWmpSettingsTable = { kWmpSettingsDisp, std::size(kWmpSettingsDisp) };
+
+static constexpr tt::DispMember kWmpNetworkDisp[] = {
+    TT_DISP_GET(IWMPNetwork_, bandWidth, 801),
+    TT_DISP_GET(IWMPNetwork_, recoveredPackets, 802),
+    TT_DISP_GET(IWMPNetwork_, sourceProtocol, 803),
+    TT_DISP_GET(IWMPNetwork_, receivedPackets, 804),
+    TT_DISP_GET(IWMPNetwork_, lostPackets, 805),
+    TT_DISP_GET(IWMPNetwork_, receptionQuality, 806),
+    TT_DISP_GET(IWMPNetwork_, bufferingCount, 807),
+    TT_DISP_GET(IWMPNetwork_, bufferingProgress, 808),
+    TT_DISP_PROP(IWMPNetwork_, bufferingTime, 809),
+    TT_DISP_GET(IWMPNetwork_, frameRate, 810),
+    TT_DISP_GET(IWMPNetwork_, maxBitRate, 811),
+    TT_DISP_GET(IWMPNetwork_, bitRate, 812),
+    TT_DISP_METHOD(IWMPNetwork_, getProxySettings, " bstrProtocol", 813),
+    TT_DISP_METHOD(IWMPNetwork_, setProxySettings, " bstrProtocol lProxySetting", 814),
+    TT_DISP_METHOD(IWMPNetwork_, getProxyName, " bstrProtocol", 815),
+    TT_DISP_METHOD(IWMPNetwork_, setProxyName, " bstrProtocol pbstrProxyName", 816),
+    TT_DISP_METHOD(IWMPNetwork_, getProxyPort, " bstrProtocol", 817),
+    TT_DISP_METHOD(IWMPNetwork_, setProxyPort, " bstrProtocol lProxyPort", 818),
+    TT_DISP_METHOD(IWMPNetwork_, getProxyExceptionList, " bstrProtocol", 819),
+    TT_DISP_METHOD(IWMPNetwork_, setProxyExceptionList, " bstrProtocol pbstrExceptionList", 820),
+    TT_DISP_METHOD(IWMPNetwork_, getProxyBypassForLocal, " bstrProtocol", 821),
+    TT_DISP_METHOD(IWMPNetwork_, setProxyBypassForLocal, " bstrProtocol fBypassForLocal", 822),
+    TT_DISP_PROP(IWMPNetwork_, maxBandwidth, 823),
+    TT_DISP_GET(IWMPNetwork_, downloadProgress, 824),
+    TT_DISP_GET(IWMPNetwork_, encodedFrameRate, 825),
+    TT_DISP_GET(IWMPNetwork_, framesSkipped, 826),
+};
+static constexpr tt::DispTable kWmpNetworkTable = { kWmpNetworkDisp, std::size(kWmpNetworkDisp) };
+
+static constexpr tt::DispMember kWmpCoreDisp[] = {
+    TT_DISP_PROP(IWMPCore_, URL, 1),
+    TT_DISP_GET(IWMPCore_, openState, 2),
+    TT_DISP_METHOD(IWMPCore_, close, "", 3),
+    TT_DISP_GET(IWMPCore_, controls, 4),
+    TT_DISP_GET(IWMPCore_, settings, 5),
+    TT_DISP_PROP(IWMPCore_, currentMedia, 6),
+    TT_DISP_GET(IWMPCore_, network, 7),
+    TT_DISP_GET(IWMPCore_, mediaCollection, 8),
+    TT_DISP_GET(IWMPCore_, playlistCollection, 9),
+    TT_DISP_GET(IWMPCore_, playState, 10),
+    TT_DISP_GET(IWMPCore_, versionInfo, 11),
+    TT_DISP_METHOD(IWMPCore_, launchURL, " bstrURL", 12),
+    TT_DISP_PROP(IWMPCore_, currentPlaylist, 13),
+    TT_DISP_GET(IWMPCore_, cdromCollection, 14),
+    TT_DISP_GET(IWMPCore_, closedCaption, 15),
+    TT_DISP_GET(IWMPCore_, isOnline, 16),
+    TT_DISP_GET(IWMPCore_, Error, 17),
+    TT_DISP_GET(IWMPCore_, status, 18),
+};
+static constexpr tt::DispTable kWmpCoreTable = { kWmpCoreDisp, std::size(kWmpCoreDisp) };
+
+static constexpr tt::DispMember kWmpCore2Disp[] = {
+    TT_DISP_GET(IWMPCore2_, dvd, 40),
+};
+static constexpr tt::DispTable kWmpCore2Table = { kWmpCore2Disp, std::size(kWmpCore2Disp), &kWmpCoreTable };
+
+static constexpr tt::DispMember kWmpCore3Disp[] = {
+    TT_DISP_METHOD(IWMPCore3_, newPlaylist, " bstrName bstrURL", 41),
+    TT_DISP_METHOD(IWMPCore3_, newMedia, " bstrURL", 42),
+};
+static constexpr tt::DispTable kWmpCore3Table = { kWmpCore3Disp, std::size(kWmpCore3Disp), &kWmpCore2Table };
+
+static constexpr tt::DispMember kWmpPlayer4Disp[] = {
+    TT_DISP_PROP(IWMPPlayer4_, enabled, 19),
+    TT_DISP_PROP(IWMPPlayer4_, fullScreen, 21),
+    TT_DISP_PROP(IWMPPlayer4_, enableContextMenu, 22),
+    TT_DISP_PROP(IWMPPlayer4_, uiMode, 23),
+    TT_DISP_PROP(IWMPPlayer4_, stretchToFit, 24),
+    TT_DISP_PROP(IWMPPlayer4_, windowlessVideo, 25),
+    TT_DISP_GET(IWMPPlayer4_, isRemote, 26),
+    TT_DISP_GET(IWMPPlayer4_, playerApplication, 27),
+    TT_DISP_METHOD(IWMPPlayer4_, openPlayer, " bstrURL", 28),
+};
+static constexpr tt::DispTable kWmpPlayer4Table = { kWmpPlayer4Disp, std::size(kWmpPlayer4Disp), &kWmpCore3Table };
+
+static constexpr tt::DispMember kWmpPlayer1Disp[] = {
+    TT_DISP_PROP(IWMPPlayer_, enabled, 19),
+    TT_DISP_PROP(IWMPPlayer_, fullScreen, 21),
+    TT_DISP_PROP(IWMPPlayer_, enableContextMenu, 22),
+    TT_DISP_PROP(IWMPPlayer_, uiMode, 23),
+};
+static constexpr tt::DispTable kWmpPlayer1Table = { kWmpPlayer1Disp, std::size(kWmpPlayer1Disp), &kWmpCoreTable };
+
 class WmpMediaImpl final : public tt::Com<WmpMediaImpl, IWMPMedia_> {
 public:
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
@@ -17356,7 +17570,7 @@ public:
         }
         return E_NOINTERFACE;
     }
-    DS_DISPATCH_STUBS
+    WMP_DISPATCH_BY_NAME(IWMPMedia_, kWmpMediaTable)
 
     HRESULT WINAPI get_isIdentical(IWMPMedia_ *other, VARIANT_BOOL *pv) override
     {
@@ -17481,7 +17695,7 @@ public:
         }
         return E_NOINTERFACE;
     }
-    DS_DISPATCH_STUBS
+    WMP_DISPATCH_BY_NAME(IWMPPlaylist_, kWmpPlaylistTable)
 
     HRESULT WINAPI get_count(LONG *pl) override
     {
@@ -17957,7 +18171,7 @@ public:
         }
         return E_NOINTERFACE;
     }
-    DS_DISPATCH_STUBS
+    WMP_DISPATCH_BY_NAME(IWMPControls_, kWmpControlsTable)
 
     HRESULT WINAPI get_isAvailable(BSTR, VARIANT_BOOL *p) override;
     HRESULT WINAPI play() override;
@@ -17994,7 +18208,7 @@ public:
         }
         return E_NOINTERFACE;
     }
-    DS_DISPATCH_STUBS
+    WMP_DISPATCH_BY_NAME(IWMPNetwork_, kWmpNetworkTable)
 
     HRESULT WINAPI get_bandWidth(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 0; return S_OK; }
     HRESULT WINAPI get_recoveredPackets(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 0; return S_OK; }
@@ -18033,7 +18247,7 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
-    DS_DISPATCH_STUBS
+    WMP_DISPATCH_BY_NAME(IWMPSettings_, kWmpSettingsTable)
     HRESULT WINAPI get_isAvailable(BSTR, VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = VARIANT_TRUE; return S_OK; }
     HRESULT WINAPI get_autoStart(VARIANT_BOOL *p) override;
     HRESULT WINAPI put_autoStart(VARIANT_BOOL v) override;
@@ -18118,7 +18332,7 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
-    DS_DISPATCH_STUBS
+    WMP_DISPATCH_BY_NAME(IWMPPlayer_, kWmpPlayer1Table)
     HRESULT WINAPI close() override;
     HRESULT WINAPI get_URL(BSTR *pbstrURL) override;
     HRESULT WINAPI put_URL(BSTR pbstrURL) override;
@@ -18411,7 +18625,7 @@ public:
         return E_NOINTERFACE;
     }
 
-    DS_DISPATCH_STUBS
+    WMP_DISPATCH_BY_NAME(IWMPPlayer4_, kWmpPlayer4Table)
 
     HRESULT WINAPI close() override
     {
@@ -18869,6 +19083,86 @@ struct IWMPPlayerApplication_wmp : IDispatch {
     virtual HRESULT WINAPI get_hasDisplay(VARIANT_BOOL *pbHasDisplay) = 0;
 };
 
+static constexpr tt::DispMember kWmpErrorDisp[] = {
+    TT_DISP_METHOD(IWMPError_wmp, clearErrorQueue, "", 851),
+    TT_DISP_GET(IWMPError_wmp, errorCount, 852),
+    tt::disp_get<&IWMPError_wmp::get_Item>("Item dwIndex", 853),
+    TT_DISP_METHOD(IWMPError_wmp, webHelp, "", 854),
+};
+static constexpr tt::DispTable kWmpErrorTable = { kWmpErrorDisp, std::size(kWmpErrorDisp) };
+
+static constexpr tt::DispMember kWmpClosedCaptionDisp[] = {
+    TT_DISP_PROP(IWMPClosedCaption_wmp, SAMIStyle, 951),
+    TT_DISP_PROP(IWMPClosedCaption_wmp, SAMILang, 952),
+    TT_DISP_PROP(IWMPClosedCaption_wmp, SAMIFileName, 953),
+    TT_DISP_PROP(IWMPClosedCaption_wmp, captioningId, 954),
+};
+static constexpr tt::DispTable kWmpClosedCaptionTable = { kWmpClosedCaptionDisp, std::size(kWmpClosedCaptionDisp) };
+
+static constexpr tt::DispMember kWmpCdromCollectionDisp[] = {
+    TT_DISP_GET(IWMPCdromCollection_wmp, count, 301),
+    TT_DISP_METHOD(IWMPCdromCollection_wmp, Item, " lIndex", 302),
+    TT_DISP_METHOD(IWMPCdromCollection_wmp, getByDriveSpecifier, " bstrDriveSpecifier", 303),
+};
+static constexpr tt::DispTable kWmpCdromCollectionTable = { kWmpCdromCollectionDisp, std::size(kWmpCdromCollectionDisp) };
+
+static constexpr tt::DispMember kWmpStringCollectionDisp[] = {
+    TT_DISP_GET(IWMPStringCollection_wmp, count, 401),
+    TT_DISP_METHOD(IWMPStringCollection_wmp, Item, " lIndex", 402),
+};
+static constexpr tt::DispTable kWmpStringCollectionTable = { kWmpStringCollectionDisp, std::size(kWmpStringCollectionDisp) };
+
+static constexpr tt::DispMember kWmpPlaylistArrayDisp[] = {
+    TT_DISP_GET(IWMPPlaylistArray_wmp, count, 501),
+    TT_DISP_METHOD(IWMPPlaylistArray_wmp, Item, " lIndex", 502),
+};
+static constexpr tt::DispTable kWmpPlaylistArrayTable = { kWmpPlaylistArrayDisp, std::size(kWmpPlaylistArrayDisp) };
+
+static constexpr tt::DispMember kWmpMediaCollectionDisp[] = {
+    TT_DISP_METHOD(IWMPMediaCollection_wmp, add, " bstrURL", 452),
+    TT_DISP_METHOD(IWMPMediaCollection_wmp, getAll, "", 453),
+    TT_DISP_METHOD(IWMPMediaCollection_wmp, getByName, " bstrName", 454),
+    TT_DISP_METHOD(IWMPMediaCollection_wmp, getByGenre, " bstrGenre", 455),
+    TT_DISP_METHOD(IWMPMediaCollection_wmp, getByAuthor, " bstrAuthor", 456),
+    TT_DISP_METHOD(IWMPMediaCollection_wmp, getByAlbum, " bstrAlbum", 457),
+    TT_DISP_METHOD(IWMPMediaCollection_wmp, getByAttribute, " bstrAttribute bstrValue", 458),
+    TT_DISP_METHOD(IWMPMediaCollection_wmp, remove, " pItem varfDeleteFile", 459),
+    TT_DISP_METHOD(IWMPMediaCollection_wmp, getAttributeStringCollection, " bstrAttribute bstrMediaType", 461),
+    TT_DISP_METHOD(IWMPMediaCollection_wmp, getMediaAtom, " bstrItemName", 470),
+    TT_DISP_METHOD(IWMPMediaCollection_wmp, setDeleted, " pItem varfIsDeleted", 471),
+    TT_DISP_METHOD(IWMPMediaCollection_wmp, isDeleted, " pItem", 472),
+};
+static constexpr tt::DispTable kWmpMediaCollectionTable = { kWmpMediaCollectionDisp, std::size(kWmpMediaCollectionDisp) };
+
+static constexpr tt::DispMember kWmpPlaylistCollectionDisp[] = {
+    TT_DISP_METHOD(IWMPPlaylistCollection_wmp, newPlaylist, " bstrName", 552),
+    TT_DISP_METHOD(IWMPPlaylistCollection_wmp, getAll, "", 553),
+    TT_DISP_METHOD(IWMPPlaylistCollection_wmp, getByName, " bstrName", 554),
+    TT_DISP_METHOD(IWMPPlaylistCollection_wmp, remove, " pItem", 556),
+    TT_DISP_METHOD(IWMPPlaylistCollection_wmp, setDeleted, " pItem varfIsDeleted", 560),
+    TT_DISP_METHOD(IWMPPlaylistCollection_wmp, isDeleted, " pItem", 561),
+    TT_DISP_METHOD(IWMPPlaylistCollection_wmp, importPlaylist, " pItem", 562),
+};
+static constexpr tt::DispTable kWmpPlaylistCollectionTable = { kWmpPlaylistCollectionDisp, std::size(kWmpPlaylistCollectionDisp) };
+
+static constexpr tt::DispMember kWmpDvdDisp[] = {
+    tt::disp_get<&IWMPDVD_wmp::get_isAvailable>("isAvailable bstrItem", 1001),
+    TT_DISP_GET(IWMPDVD_wmp, domain, 1002),
+    TT_DISP_METHOD(IWMPDVD_wmp, topMenu, "", 1003),
+    TT_DISP_METHOD(IWMPDVD_wmp, titleMenu, "", 1004),
+    TT_DISP_METHOD(IWMPDVD_wmp, back, "", 1005),
+    TT_DISP_METHOD(IWMPDVD_wmp, resume, "", 1006),
+};
+static constexpr tt::DispTable kWmpDvdTable = { kWmpDvdDisp, std::size(kWmpDvdDisp) };
+
+static constexpr tt::DispMember kWmpPlayerAppDisp[] = {
+    TT_DISP_METHOD(IWMPPlayerApplication_wmp, switchToPlayerApplication, "", 1101),
+    TT_DISP_METHOD(IWMPPlayerApplication_wmp, switchToControl, "", 1102),
+    TT_DISP_GET(IWMPPlayerApplication_wmp, playerDocked, 1103),
+    TT_DISP_GET(IWMPPlayerApplication_wmp, hasDisplay, 1104),
+};
+static constexpr tt::DispTable kWmpPlayerAppTable = { kWmpPlayerAppDisp, std::size(kWmpPlayerAppDisp) };
+
 class WmpErrorImpl final : public tt::Com<WmpErrorImpl, IWMPError_wmp> {
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -18878,7 +19172,7 @@ public:
         if (g == IID_IUnknown || g == IID_IDispatch_ || g == IID_IWMPError_wmp) { AddRef(); *out = static_cast<IWMPError_wmp *>(this); return S_OK; }
         return E_NOINTERFACE;
     }
-    DS_DISPATCH_STUBS
+    WMP_DISPATCH_BY_NAME(IWMPError_wmp, kWmpErrorTable)
     HRESULT WINAPI clearErrorQueue() override { return S_OK; }
     HRESULT WINAPI get_errorCount(LONG *c) override { if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER; *c = 0; return S_OK; }
     HRESULT WINAPI get_Item(LONG, IDispatch **pp) override { if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER; *pp = nullptr; return E_INVALIDARG; }
@@ -18897,7 +19191,7 @@ public:
         if (g == IID_IUnknown || g == IID_IDispatch_ || g == IID_IWMPClosedCaption_wmp) { AddRef(); *out = static_cast<IWMPClosedCaption_wmp *>(this); return S_OK; }
         return E_NOINTERFACE;
     }
-    DS_DISPATCH_STUBS
+    WMP_DISPATCH_BY_NAME(IWMPClosedCaption_wmp, kWmpClosedCaptionTable)
     HRESULT get_str(const std::u16string &src, BSTR *out)
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -18935,7 +19229,7 @@ public:
         if (g == IID_IUnknown || g == IID_IDispatch_ || g == IID_IWMPCdromCollection_wmp) { AddRef(); *out = static_cast<IWMPCdromCollection_wmp *>(this); return S_OK; }
         return E_NOINTERFACE;
     }
-    DS_DISPATCH_STUBS
+    WMP_DISPATCH_BY_NAME(IWMPCdromCollection_wmp, kWmpCdromCollectionTable)
     HRESULT WINAPI get_count(LONG *c) override { if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER; *c = 0; return S_OK; }
     HRESULT WINAPI Item(LONG, IDispatch **pp) override { if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER; *pp = nullptr; return E_INVALIDARG; }
     HRESULT WINAPI getByDriveSpecifier(BSTR drv, IDispatch **pp) override
@@ -18958,7 +19252,7 @@ public:
         if (g == IID_IUnknown || g == IID_IDispatch_ || g == IID_IWMPStringCollection_wmp) { AddRef(); *out = static_cast<IWMPStringCollection_wmp *>(this); return S_OK; }
         return E_NOINTERFACE;
     }
-    DS_DISPATCH_STUBS
+    WMP_DISPATCH_BY_NAME(IWMPStringCollection_wmp, kWmpStringCollectionTable)
     HRESULT WINAPI get_count(LONG *c) override { if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER; *c = (LONG)items_.size(); return S_OK; }
     HRESULT WINAPI Item(LONG idx, BSTR *pb) override
     {
@@ -18981,7 +19275,7 @@ public:
         if (g == IID_IUnknown || g == IID_IDispatch_ || g == IID_IWMPPlaylistArray_wmp) { AddRef(); *out = static_cast<IWMPPlaylistArray_wmp *>(this); return S_OK; }
         return E_NOINTERFACE;
     }
-    DS_DISPATCH_STUBS
+    WMP_DISPATCH_BY_NAME(IWMPPlaylistArray_wmp, kWmpPlaylistArrayTable)
     HRESULT WINAPI get_count(LONG *c) override { if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER; *c = (LONG)items_.size(); return S_OK; }
     HRESULT WINAPI Item(LONG idx, IWMPPlaylist_ **pp) override
     {
@@ -19006,7 +19300,7 @@ public:
         if (g == IID_IUnknown || g == IID_IDispatch_ || g == IID_IWMPMediaCollection_wmp) { AddRef(); *out = static_cast<IWMPMediaCollection_wmp *>(this); return S_OK; }
         return E_NOINTERFACE;
     }
-    DS_DISPATCH_STUBS
+    WMP_DISPATCH_BY_NAME(IWMPMediaCollection_wmp, kWmpMediaCollectionTable)
     HRESULT WINAPI add(BSTR url, IWMPMedia_ **pp) override
     {
         if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
@@ -19131,7 +19425,7 @@ public:
         if (g == IID_IUnknown || g == IID_IDispatch_ || g == IID_IWMPPlaylistCollection_wmp) { AddRef(); *out = static_cast<IWMPPlaylistCollection_wmp *>(this); return S_OK; }
         return E_NOINTERFACE;
     }
-    DS_DISPATCH_STUBS
+    WMP_DISPATCH_BY_NAME(IWMPPlaylistCollection_wmp, kWmpPlaylistCollectionTable)
     HRESULT WINAPI newPlaylist(BSTR name, IWMPPlaylist_ **pp) override
     {
         if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
@@ -19224,7 +19518,7 @@ public:
         if (g == IID_IUnknown || g == IID_IDispatch_ || g == IID_IWMPDVD_wmp) { AddRef(); *out = static_cast<IWMPDVD_wmp *>(this); return S_OK; }
         return E_NOINTERFACE;
     }
-    DS_DISPATCH_STUBS
+    WMP_DISPATCH_BY_NAME(IWMPDVD_wmp, kWmpDvdTable)
     HRESULT WINAPI get_isAvailable(BSTR, VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = VARIANT_FALSE; return S_OK; }
     HRESULT WINAPI get_domain(BSTR *pb) override { if (!pb || !tt_mem_writable(pb, sizeof(*pb))) return E_POINTER; *pb = alloc_bstr_u16({}); return *pb ? S_OK : E_OUTOFMEMORY; }
     HRESULT WINAPI topMenu() override { return NS_S_WMPCORE_COMMAND_NOT_AVAILABLE_; }
@@ -19243,7 +19537,7 @@ public:
         if (g == IID_IUnknown || g == IID_IDispatch_ || g == IID_IWMPPlayerApplication_wmp) { AddRef(); *out = static_cast<IWMPPlayerApplication_wmp *>(this); return S_OK; }
         return E_NOINTERFACE;
     }
-    DS_DISPATCH_STUBS
+    WMP_DISPATCH_BY_NAME(IWMPPlayerApplication_wmp, kWmpPlayerAppTable)
     HRESULT WINAPI switchToPlayerApplication() override { __atomic_store_n(&docked_, VARIANT_FALSE, __ATOMIC_RELEASE); return S_OK; }
     HRESULT WINAPI switchToControl() override { __atomic_store_n(&docked_, VARIANT_TRUE, __ATOMIC_RELEASE); return S_OK; }
     HRESULT WINAPI get_playerDocked(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = __atomic_load_n(&docked_, __ATOMIC_ACQUIRE); return S_OK; }
@@ -20286,6 +20580,12 @@ TT_COM_CLASS_AGG(CResizerDMO,            CLSID_CResizerDMO,            create_CR
 
 /* wmp (1) */
 TT_COM_CLASS_AGG(WindowsMediaPlayer,     CLSID_WindowsMediaPlayer,     create_WindowsMediaPlayer)
+extern void tt_com_register_progid(const char *progid, const GUID *clsid);
+__attribute__((constructor)) static void dshow_wmp_progids(void)
+{
+    tt_com_register_progid("WMPlayer.OCX", &CLSID_WindowsMediaPlayer);
+    tt_com_register_progid("WMPlayer.OCX.7", &CLSID_WindowsMediaPlayer);
+}
 
 /* ================================================================== Per-DLL COM Entry Points */
 
