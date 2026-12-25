@@ -13498,3 +13498,10 @@ src/kernelbase_state_ext.cpp         ^test_h13_w6c4_app_wer_1440\b
 src/power_events.cpp                 ^test_h13_w6c4_app_wer_1440\b
 src/wer.cpp                          ^test_h13_w6c4_app_wer_1440\b
 tests/test_h13_w6c4_app_wer_1440.c   ^test_h13_w6c4_app_wer_1440\b
+# test_h13_w7a_crypt1_1440: Hunt-13 Wave 7A (H13S-1, H13S-3, H13S-4, H13S-5, H13S-8, H13S-12, H13S-19)
+src/crypt_cmsg_param.cpp             ^test_h13_w7a_crypt1_1440\b
+src/crypto.cpp                       ^test_h13_w7a_crypt1_1440\b
+src/dssenh.cpp                       ^test_h13_w7a_crypt1_1440\b
+src/crypt_sip.cpp                    ^test_h13_w7a_crypt1_1440\b
+src/crypt32_ext.cpp                  ^test_h13_w7a_crypt1_1440\b
+tests/test_h13_w7a_crypt1_1440.c     ^test_h13_w7a_crypt1_1440\b

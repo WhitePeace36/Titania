@@ -3,10 +3,12 @@
  * key-prov discovery, key identifier properties, I_CertUpdateStore, and I_Crypt* internal helpers.
  */
 #include "crypt_int.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include "util/reg_list.h"
 #include "util/reg_set.h"
+#include "util/unwind_undo.h"
 #include <algorithm>
 #include <climits>
 #include <openssl/evp.h>
@@ -1626,7 +1628,13 @@ static WINAPI BOOL tt_CryptCreateAsyncHandle(DWORD dwFlags, void **phAsync)
         tt::ScopedLock lk(g_async_lock);
         g_async_handles.push_back(h);
     }
-    *phAsync = h;
+    if (!tt_poke_copy(phAsync, &h, sizeof h)) {
+        tt::ScopedLock lk(g_async_lock);
+        for (auto it = g_async_handles.begin(); it != g_async_handles.end(); ++it)
+            if (*it == h) { g_async_handles.erase(it); break; }
+        delete h;
+        return fail(E_INVALIDARG_);
+    }
     return TRUE;
 }
 
@@ -1645,18 +1653,16 @@ static WINAPI BOOL tt_CryptCloseAsyncHandle(void *hAsync)
         }
     }
     if (!h) return fail(E_INVALIDARG_);
-    std::vector<async_param_item> items;
-    {
-        tt::ScopedLock lk(h->lock);
-        items.swap(h->params);
-    }
-    for (auto &it : items) {
+    /* h is now unreachable from g_async_handles; keep it alive until callbacks finish and delete on SEH unwind too */
+    tt::UnwindUndo h_undo(h, [](void *p) { delete (crypt_async_handle *)p; }, true);
+    for (auto &it : h->params) {
         if (it.pfn_free && tt_mem_readable((const void *)it.pfn_free, 1)) {
             const char *oid_ptr = it.is_int_oid ? (const char *)it.int_oid : it.str_oid.c_str();
             tt::AppCall app;
             it.pfn_free(oid_ptr, it.pv);
         }
     }
+    h_undo.end();
     delete h;
     return TRUE;
 }
@@ -1707,20 +1713,30 @@ static WINAPI BOOL tt_CryptGetAsyncParam(void *hAsync, const char *pszParamOid, 
     if (!hAsync || !async_oid_parse(pszParamOid, is_int, iv, sv)) return fail(E_INVALIDARG_);
     if (ppvParam && !tt_mem_writable(ppvParam, sizeof(void *))) return fail(E_INVALIDARG_);
     if (ppfnFree && !tt_mem_writable(ppfnFree, sizeof(void *))) return fail(E_INVALIDARG_);
-    if (ppvParam) *ppvParam = nullptr;
-    if (ppfnFree) *ppfnFree = nullptr;
-    tt::ScopedLock lk(g_async_lock);
-    crypt_async_handle *h = async_find_locked(hAsync);
-    if (!h) return fail(E_INVALIDARG_);
-    tt::ScopedLock hlk(h->lock);
-    for (const auto &it : h->params) {
-        if (async_oid_eq(it, is_int, iv, sv)) {
-            if (ppvParam) *ppvParam = it.pv;
-            if (ppfnFree) *ppfnFree = (void *)it.pfn_free;
-            return TRUE;
+    void *null_p = nullptr;
+    if (ppvParam && !tt_poke_copy(ppvParam, &null_p, sizeof(void *))) return fail(E_INVALIDARG_);
+    if (ppfnFree && !tt_poke_copy(ppfnFree, &null_p, sizeof(void *))) return fail(E_INVALIDARG_);
+    void *out_pv = nullptr;
+    void *out_fn = nullptr;
+    bool found = false;
+    {
+        tt::ScopedLock lk(g_async_lock);
+        crypt_async_handle *h = async_find_locked(hAsync);
+        if (!h) return fail(E_INVALIDARG_);
+        tt::ScopedLock hlk(h->lock);
+        for (const auto &it : h->params) {
+            if (async_oid_eq(it, is_int, iv, sv)) {
+                out_pv = it.pv;
+                out_fn = (void *)it.pfn_free;
+                found = true;
+                break;
+            }
         }
     }
-    return fail(E_NOT_FOUND);
+    if (!found) return fail(E_NOT_FOUND);
+    if (ppvParam && !tt_poke_copy(ppvParam, &out_pv, sizeof(void *))) return fail(E_INVALIDARG_);
+    if (ppfnFree && !tt_poke_copy(ppfnFree, &out_fn, sizeof(void *))) return fail(E_INVALIDARG_);
+    return TRUE;
 }
 
 /* ================================================================== CTL / Message / OID / PKCS8 / SIP */

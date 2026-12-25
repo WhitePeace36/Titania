@@ -15,6 +15,7 @@
 #include "titania.h"
 #include "com.h"
 #include "crypt_int.h"
+#include "util/guest_copy.h"
 #include "util/unwind_lock.h"
 #include <openssl/bn.h>
 #include <openssl/core_names.h>
@@ -123,6 +124,7 @@ constexpr DWORD NTE_BAD_TYPE_          = 0x8009000Au;
 constexpr DWORD NTE_BAD_KEY_STATE_     = 0x8009000Bu;
 constexpr DWORD NTE_BAD_HASH_STATE_    = 0x8009000Cu;
 constexpr DWORD NTE_NO_KEY_            = 0x8009000Du;
+constexpr DWORD NTE_NO_MEMORY_         = 0x8009000Eu;
 constexpr DWORD NTE_EXISTS_            = 0x8009000Fu;
 constexpr DWORD NTE_BAD_KEYSET_        = 0x80090016u;
 constexpr DWORD NTE_FAIL_              = 0x80090020u;
@@ -1604,6 +1606,28 @@ static WINAPI BOOL tt_CPImportKey(ULONG_PTR hProv, const BYTE *pbData, DWORD dwD
     return TRUE;
 }
 
+struct WipedBuf {
+    BYTE *p = nullptr;
+    size_t n = 0;
+    bool alloc(size_t sz)
+    {
+        reset();
+        if (!sz) return true;
+        p = (BYTE *)calloc(1, sz);
+        if (!p) return false;
+        n = sz;
+        return true;
+    }
+    void reset()
+    {
+        if (p) { explicit_bzero(p, n); free(p); p = nullptr; n = 0; }
+    }
+    ~WipedBuf() { reset(); }
+    WipedBuf() = default;
+    WipedBuf(const WipedBuf &) = delete;
+    WipedBuf &operator=(const WipedBuf &) = delete;
+};
+
 static WINAPI BOOL tt_CPEncrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hHash, BOOL Final, DWORD dwFlags,
                                 BYTE *pbData, DWORD *pdwDataLen, DWORD dwBufLen)
 {
@@ -1663,11 +1687,13 @@ static WINAPI BOOL tt_CPEncrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hHash
     if (in_len > 0 && !tt_mem_readable(pbData, in_len)) return fail(ERROR_INVALID_PARAMETER);
     if (out_need > 0 && !tt_mem_writable(pbData, out_need)) return fail(ERROR_INVALID_PARAMETER);
 
-    std::vector<BYTE> in_buf(in_len);
-    if (in_len > 0) memcpy(in_buf.data(), pbData, in_len);
-    struct WipeVec { std::vector<BYTE> &v; ~WipeVec() { if (!v.empty()) explicit_bzero(v.data(), v.size()); } } wipe_in{ in_buf };
+    WipedBuf in_buf;
+    if (in_len > 0) {
+        if (!in_buf.alloc(in_len)) return fail(NTE_NO_MEMORY_);
+        if (!tt_peek_copy(in_buf.p, pbData, in_len)) return fail(ERROR_INVALID_PARAMETER);
+    }
 
-    std::vector<BYTE> out;
+    WipedBuf out;
     DWORD total = 0;
     bool more_data = false;
     {
@@ -1683,11 +1709,14 @@ static WINAPI BOOL tt_CPEncrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hHash
         } else {
             DWORD blk = sym_block_bytes(k->algid);
             size_t total_in = k->enc_buffered + (size_t)in_len;
+            size_t buf_sz = 0;
+            if (!tt::checked_add((size_t)out_need, (size_t)blk + 16u, &buf_sz)) return fail(NTE_BAD_LEN_);
+            if (!out.alloc(buf_sz)) return fail(NTE_NO_MEMORY_);
 
             /* Optional hash before encryption (per CryptoAPI spec) */
             if (h) {
                 if (h->finished) return fail(NTE_BAD_HASH_STATE_);
-                if (in_len > 0 && !hash_update(*h, in_buf.data(), in_len)) return fail_ossl(NTE_FAIL_);
+                if (in_len > 0 && !hash_update(*h, in_buf.p, in_len)) return fail_ossl(NTE_FAIL_);
             }
 
             if (!k->enc_active) {
@@ -1721,39 +1750,28 @@ static WINAPI BOOL tt_CPEncrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hHash
                 k->enc_buffered = 0;
             }
 
-            size_t buf_sz = 0;
-            if (!tt::checked_add((size_t)out_need, (size_t)blk + 16u, &buf_sz)) return fail(NTE_BAD_LEN_);
-            out.assign(buf_sz, 0);
             int len1 = 0, len2 = 0;
             bool ok = true;
-            if (in_len > 0) ok = EVP_EncryptUpdate(k->enc_ctx, out.data(), &len1, in_buf.data(), (int)in_len) == 1;
+            if (in_len > 0) ok = EVP_EncryptUpdate(k->enc_ctx, out.p, &len1, in_buf.p, (int)in_len) == 1;
             if (ok && Final) {
-                ok = EVP_EncryptFinal_ex(k->enc_ctx, out.data() + len1, &len2) == 1;
+                ok = EVP_EncryptFinal_ex(k->enc_ctx, out.p + len1, &len2) == 1;
                 k->enc_active = false;
                 k->enc_buffered = 0;
             } else if (ok) {
                 k->enc_buffered = blk ? (total_in % blk) : 0;
             }
-            if (!ok) {
-                if (!out.empty()) explicit_bzero(out.data(), out.size());
-                return fail_ossl(NTE_FAIL_);
-            }
+            if (!ok) return fail_ossl(NTE_FAIL_);
             total = (DWORD)(len1 + len2);
             if (total > dwBufLen) more_data = true;
         }
     }
     if (more_data) {
-        if (!out.empty()) explicit_bzero(out.data(), out.size());
-        memcpy(pdwDataLen, &total, sizeof(DWORD));
+        if (!tt_poke_copy(pdwDataLen, &total, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
         return fail(ERR_MORE_DATA_);
     }
-    if (total > 0 && !tt_mem_writable(pbData, total)) {
-        if (!out.empty()) explicit_bzero(out.data(), out.size());
+    if (total > 0 && (!tt_mem_writable(pbData, total) || !tt_poke_copy(pbData, out.p, total)))
         return fail(ERROR_INVALID_PARAMETER);
-    }
-    if (total > 0) memcpy(pbData, out.data(), total);
-    if (!out.empty()) explicit_bzero(out.data(), out.size());
-    memcpy(pdwDataLen, &total, sizeof(DWORD));
+    if (!tt_poke_copy(pdwDataLen, &total, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
     return TRUE;
 }
 
@@ -1774,96 +1792,92 @@ static WINAPI BOOL tt_CPDecrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hHash
         return fail(ERROR_INVALID_PARAMETER);
 
     DWORD in_len = 0;
-    memcpy(&in_len, pdwDataLen, sizeof(DWORD));
+    if (!tt_peek_copy(&in_len, pdwDataLen, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
     if (in_len > 0x3FFFFFFFu) return fail(NTE_BAD_LEN_);
     if (in_len > 0 && !tt_mem_writable(pbData, in_len)) return fail(ERROR_INVALID_PARAMETER);
 
-    /* Lock order: h->mtx (if present) before k->mtx */
-    tt::CallLock hlk(h ? &h->mtx : nullptr);
-    tt::CallLock klk(&k->mtx);
+    WipedBuf in_buf;
+    if (in_len > 0) {
+        if (!in_buf.alloc(in_len)) return fail(NTE_NO_MEMORY_);
+        if (!tt_peek_copy(in_buf.p, pbData, in_len)) return fail(ERROR_INVALID_PARAMETER);
+    }
 
-    if (!is_sym_alg(k->algid) || k->raw_key.empty()) return fail(NTE_BAD_KEY_);
-    DWORD blk = sym_block_bytes(k->algid);
-    if (blk > 0 && (in_len % blk) != 0) return fail(NTE_BAD_DATA_);
+    WipedBuf out;
+    DWORD total = 0;
+    {
+        /* Lock order: h->mtx (if present) before k->mtx */
+        tt::CallLock hlk(h ? &h->mtx : nullptr);
+        tt::CallLock klk(&k->mtx);
 
-    if (!k->dec_active) {
-        if (k->dec_ctx) EVP_CIPHER_CTX_free(k->dec_ctx);
-        if (k->dec_cipher) EVP_CIPHER_free(k->dec_cipher);
-        k->dec_cipher = fetch_sym_cipher(k->algid, k->mode);
-        k->dec_ctx = EVP_CIPHER_CTX_new();
-        if (!k->dec_cipher || !k->dec_ctx) return fail_ossl(NTE_FAIL_);
-        if (EVP_DecryptInit_ex(k->dec_ctx, k->dec_cipher, nullptr, nullptr, nullptr) != 1)
-            return fail_ossl(NTE_FAIL_);
-        if (k->algid == CALG_RC4_ || k->algid == CALG_RC2_) {
-            int klen = (int)std::min<size_t>(k->raw_key.size(), (size_t)((k->bitlen + 7u) / 8u));
-            if (klen <= 0 || (size_t)klen > k->raw_key.size() ||
-                EVP_CIPHER_CTX_set_key_length(k->dec_ctx, klen) != 1)
-                return fail_ossl(NTE_BAD_KEY_);
-            if (k->algid == CALG_RC2_) {
-                int eff = (int)(k->eff_bitlen ? k->eff_bitlen : k->bitlen);
-                if (EVP_CIPHER_CTX_ctrl(k->dec_ctx, EVP_CTRL_SET_RC2_KEY_BITS, eff, nullptr) != 1)
+        if (!is_sym_alg(k->algid) || k->raw_key.empty()) return fail(NTE_BAD_KEY_);
+        DWORD blk = sym_block_bytes(k->algid);
+        if (blk > 0 && (in_len % blk) != 0) return fail(NTE_BAD_DATA_);
+
+        size_t buf_sz = 0;
+        if (!tt::checked_add((size_t)in_len, (size_t)blk + 16u, &buf_sz)) return fail(NTE_BAD_LEN_);
+        if (!out.alloc(buf_sz)) return fail(NTE_NO_MEMORY_);
+
+        if (!k->dec_active) {
+            if (k->dec_ctx) EVP_CIPHER_CTX_free(k->dec_ctx);
+            if (k->dec_cipher) EVP_CIPHER_free(k->dec_cipher);
+            k->dec_cipher = fetch_sym_cipher(k->algid, k->mode);
+            k->dec_ctx = EVP_CIPHER_CTX_new();
+            if (!k->dec_cipher || !k->dec_ctx) return fail_ossl(NTE_FAIL_);
+            if (EVP_DecryptInit_ex(k->dec_ctx, k->dec_cipher, nullptr, nullptr, nullptr) != 1)
+                return fail_ossl(NTE_FAIL_);
+            if (k->algid == CALG_RC4_ || k->algid == CALG_RC2_) {
+                int klen = (int)std::min<size_t>(k->raw_key.size(), (size_t)((k->bitlen + 7u) / 8u));
+                if (klen <= 0 || (size_t)klen > k->raw_key.size() ||
+                    EVP_CIPHER_CTX_set_key_length(k->dec_ctx, klen) != 1)
                     return fail_ossl(NTE_BAD_KEY_);
+                if (k->algid == CALG_RC2_) {
+                    int eff = (int)(k->eff_bitlen ? k->eff_bitlen : k->bitlen);
+                    if (EVP_CIPHER_CTX_ctrl(k->dec_ctx, EVP_CTRL_SET_RC2_KEY_BITS, eff, nullptr) != 1)
+                        return fail_ossl(NTE_BAD_KEY_);
+                }
+            } else {
+                int req_kl = EVP_CIPHER_get_key_length(k->dec_cipher);
+                if (req_kl <= 0 || k->raw_key.size() < (size_t)req_kl) return fail(NTE_BAD_KEY_);
             }
-        } else {
-            int req_kl = EVP_CIPHER_get_key_length(k->dec_cipher);
-            if (req_kl <= 0 || k->raw_key.size() < (size_t)req_kl) return fail(NTE_BAD_KEY_);
+            if (blk && k->iv.size() < blk) k->iv.assign(blk, 0);
+            const BYTE *ivp = (blk && !k->iv.empty()) ? k->iv.data() : nullptr;
+            if (EVP_DecryptInit_ex(k->dec_ctx, nullptr, nullptr, k->raw_key.data(), ivp) != 1)
+                return fail_ossl(NTE_FAIL_);
+            /* Disable OpenSSL's internal block holdback so non-final CAPI streaming chunks decrypt in-place immediately;
+             * validate and strip PKCS#5 padding explicitly on Final=TRUE. */
+            if (blk) EVP_CIPHER_CTX_set_padding(k->dec_ctx, 0);
+            k->dec_active = true;
         }
-        if (blk && k->iv.size() < blk) k->iv.assign(blk, 0);
-        const BYTE *ivp = (blk && !k->iv.empty()) ? k->iv.data() : nullptr;
-        if (EVP_DecryptInit_ex(k->dec_ctx, nullptr, nullptr, k->raw_key.data(), ivp) != 1)
-            return fail_ossl(NTE_FAIL_);
-        /* Disable OpenSSL's internal block holdback so non-final CAPI streaming chunks decrypt in-place immediately;
-         * validate and strip PKCS#5 padding explicitly on Final=TRUE. */
-        if (blk) EVP_CIPHER_CTX_set_padding(k->dec_ctx, 0);
-        k->dec_active = true;
-    }
 
-    size_t buf_sz = 0;
-    if (!tt::checked_add((size_t)in_len, (size_t)blk + 16u, &buf_sz)) return fail(NTE_BAD_LEN_);
-    std::vector<BYTE> out(buf_sz, 0);
-    int len1 = 0, len2 = 0;
-    bool ok = true;
-    if (in_len > 0) ok = EVP_DecryptUpdate(k->dec_ctx, out.data(), &len1, pbData, (int)in_len) == 1;
-    if (ok && Final) {
-        ok = EVP_DecryptFinal_ex(k->dec_ctx, out.data() + len1, &len2) == 1;
-        k->dec_active = false;
-    }
-    if (!ok || (DWORD)(len1 + len2) > in_len) {
-        if (!out.empty()) explicit_bzero(out.data(), out.size());
-        return fail_ossl(NTE_BAD_DATA_);
-    }
-    DWORD total = (DWORD)(len1 + len2);
-    if (Final && blk > 0 && k->padding != 0) {
-        if (total < blk) {
-            if (!out.empty()) explicit_bzero(out.data(), out.size());
-            return fail(NTE_BAD_DATA_);
+        int len1 = 0, len2 = 0;
+        bool ok = true;
+        if (in_len > 0) ok = EVP_DecryptUpdate(k->dec_ctx, out.p, &len1, in_buf.p, (int)in_len) == 1;
+        if (ok && Final) {
+            ok = EVP_DecryptFinal_ex(k->dec_ctx, out.p + len1, &len2) == 1;
+            k->dec_active = false;
         }
-        BYTE pad = out[total - 1];
-        unsigned bad_pad = (pad == 0 || pad > blk) ? 1u : 0u;
-        size_t check_len = bad_pad ? 0u : (size_t)pad;
-        for (size_t i = 0; i < check_len; i++) {
-            bad_pad |= (unsigned)(out[total - 1 - i] ^ pad);
+        if (!ok || (DWORD)(len1 + len2) > in_len) return fail_ossl(NTE_BAD_DATA_);
+        total = (DWORD)(len1 + len2);
+        if (Final && blk > 0 && k->padding != 0) {
+            if (total < blk) return fail(NTE_BAD_DATA_);
+            BYTE pad = out.p[total - 1];
+            unsigned bad_pad = (pad == 0 || pad > blk) ? 1u : 0u;
+            size_t check_len = bad_pad ? 0u : (size_t)pad;
+            for (size_t i = 0; i < check_len; i++) {
+                bad_pad |= (unsigned)(out.p[total - 1 - i] ^ pad);
+            }
+            if (bad_pad != 0) return fail(NTE_BAD_DATA_);
+            total -= (DWORD)pad;
         }
-        if (bad_pad != 0) {
-            if (!out.empty()) explicit_bzero(out.data(), out.size());
-            return fail(NTE_BAD_DATA_);
-        }
-        total -= (DWORD)pad;
-    }
-    /* Optional hash after decryption (hash host buffer before wiping) */
-    if (h && total > 0) {
-        if (h->finished) {
-            if (!out.empty()) explicit_bzero(out.data(), out.size());
-            return fail(NTE_BAD_HASH_STATE_);
-        }
-        if (!hash_update(*h, out.data(), total)) {
-            if (!out.empty()) explicit_bzero(out.data(), out.size());
-            return fail_ossl(NTE_FAIL_);
+        /* Optional hash after decryption (hash host buffer before wiping) */
+        if (h && total > 0) {
+            if (h->finished) return fail(NTE_BAD_HASH_STATE_);
+            if (!hash_update(*h, out.p, total)) return fail_ossl(NTE_FAIL_);
         }
     }
-    if (total > 0) memcpy(pbData, out.data(), total);
-    if (!out.empty()) explicit_bzero(out.data(), out.size());
-    memcpy(pdwDataLen, &total, sizeof(DWORD));
+    if (total > 0 && (!tt_mem_writable(pbData, total) || !tt_poke_copy(pbData, out.p, total)))
+        return fail(ERROR_INVALID_PARAMETER);
+    if (!tt_poke_copy(pdwDataLen, &total, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
     return TRUE;
 }
 

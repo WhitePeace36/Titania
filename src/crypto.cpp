@@ -11,6 +11,7 @@
  */
 #include "titania.h"
 #include "util/fd_io.h"
+#include "util/guest_copy.h"
 #include "util/rwlock.h"
 #include "util/unwind_lock.h"
 #include "com.h"
@@ -2462,56 +2463,66 @@ static WINAPI NTSTATUS_ tt_SystemFunction003(const BYTE *key, BYTE *output)
 static WINAPI NTSTATUS_ tt_SystemFunction004(const sf_ustring *in, const sf_ustring *key, sf_ustring *out)
 {
     constexpr NTSTATUS_ ST_INVALID_PARAM_2 = (NTSTATUS_)0xC00000F0;
-    if (!sf_rd(in, sizeof *in) || !sf_rd(key, sizeof *key) || !sf_wr(out, sizeof *out))
+    sf_ustring in_s{}, key_s{}, out_s{};
+    if (!sf_rd(in, sizeof in_s) || !tt_peek_copy(&in_s, in, sizeof in_s) ||
+        !sf_rd(key, sizeof key_s) || !tt_peek_copy(&key_s, key, sizeof key_s) ||
+        !sf_wr(out, sizeof out_s) || !tt_peek_copy(&out_s, out, sizeof out_s))
         return ST_UNSUCCESSFUL;
-    DWORD kn = key->Length;
+    DWORD kn = key_s.Length;
     if (!kn) return ST_INVALID_PARAM_2;
     DWORD kl = kn < 7 ? kn : 7;
-    if (!sf_rd(key->Buffer, kl)) return ST_UNSUCCESSFUL;
-    DWORD in_len = in->Length;
-    if (in_len && !sf_rd(in->Buffer, in_len)) return ST_UNSUCCESSFUL;
+    if (!sf_rd(key_s.Buffer, kl)) return ST_UNSUCCESSFUL;
+    DWORD in_len = in_s.Length;
+    if (in_len && !sf_rd(in_s.Buffer, in_len)) return ST_UNSUCCESSFUL;
     DWORD crypt_len = 0, total = 0;
     if (in_len > 0xFFFFFFF0u) return ST_BUFFER_TOO_SMALL;
     crypt_len = (in_len + 7u) & ~7u;
     if (!tt::checked_add(crypt_len, 8u, &total)) return ST_BUFFER_TOO_SMALL;
-    if (out->MaximumLength < total) return ST_BUFFER_TOO_SMALL;
-    if (!sf_wr(out->Buffer, total)) return ST_UNSUCCESSFUL;
+    if (out_s.MaximumLength < total) return ST_BUFFER_TOO_SMALL;
+    if (!sf_wr(out_s.Buffer, total)) return ST_UNSUCCESSFUL;
 
     BYTE k[7] = {}, blk[8] = {}, enc[8] = {};
-    memcpy(k, key->Buffer, kl);
+    if (!tt_peek_copy(k, key_s.Buffer, kl)) {
+        explicit_bzero(k, sizeof k);
+        return ST_UNSUCCESSFUL;
+    }
     /* Stage output when in/out overlap so writing the 8-byte header cannot clobber plaintext block 0 */
-    uintptr_t in_a = (uintptr_t)in->Buffer, out_a = (uintptr_t)out->Buffer;
-    bool overlap = in_len && out_a < in_a + in_len && in_a < out_a + total;
+    uintptr_t in_a = (uintptr_t)in_s.Buffer, out_a = (uintptr_t)out_s.Buffer;
+    bool overlap = in_len && (in_a <= out_a ? (out_a - in_a) < in_len : (in_a - out_a) < total);
     BYTE *staged = overlap ? (BYTE *)malloc(total) : nullptr;
     if (overlap && !staged) {
         explicit_bzero(k, sizeof k);
         return ST_NO_MEMORY;
     }
-    BYTE *dst = staged ? staged : out->Buffer;
     /* Header block: little-endian { in_len, version=1 } */
     memcpy(blk, &in_len, 4);
     DWORD ver = 1;
     memcpy(blk + 4, &ver, 4);
     bool ok = sf_des_block(k, blk, enc, true);
-    if (ok) memcpy(dst, enc, 8);
+    if (ok) {
+        if (staged) memcpy(staged, enc, 8);
+        else ok = tt_poke_copy(out_s.Buffer, enc, 8);
+    }
     for (DWORD ofs = 0; ok && ofs < crypt_len; ofs += 8) {
         memset(blk, 0, sizeof blk);
         DWORD rem = in_len > ofs ? in_len - ofs : 0;
         if (rem > 8) rem = 8;
-        if (rem) memcpy(blk, in->Buffer + ofs, rem);
+        if (rem && !tt_peek_copy(blk, in_s.Buffer + ofs, rem)) { ok = false; break; }
         ok = sf_des_block(k, blk, enc, true);
-        if (ok) memcpy(dst + 8 + ofs, enc, 8);
+        if (ok) {
+            if (staged) memcpy(staged + 8 + ofs, enc, 8);
+            else ok = tt_poke_copy(out_s.Buffer + 8 + ofs, enc, 8);
+        }
     }
     if (staged) {
-        if (ok) memcpy(out->Buffer, staged, total);
+        if (ok) ok = tt_poke_copy(out_s.Buffer, staged, total);
         explicit_bzero(staged, total);
         free(staged);
     }
     explicit_bzero(k, sizeof k);
     explicit_bzero(blk, sizeof blk);
     explicit_bzero(enc, sizeof enc);
-    if (!ok) return ST_UNSUCCESSFUL;
-    out->Length = total;
+    if (!ok || !tt_poke(&out->Length, total)) return ST_UNSUCCESSFUL;
     return ST_OK;
 }
 
@@ -2520,22 +2531,27 @@ static WINAPI NTSTATUS_ tt_SystemFunction005(const sf_ustring *in, const sf_ustr
     constexpr NTSTATUS_ ST_INVALID_PARAM_1 = (NTSTATUS_)0xC00000EF;
     constexpr NTSTATUS_ ST_INVALID_PARAM_2 = (NTSTATUS_)0xC00000F0;
     constexpr NTSTATUS_ ST_UNKNOWN_REVISION = (NTSTATUS_)0xC0000058;
-    if (!sf_rd(in, sizeof *in) || !sf_rd(key, sizeof *key) || !sf_wr(out, sizeof *out))
+    sf_ustring in_s{}, key_s{}, out_s{};
+    if (!sf_rd(in, sizeof in_s) || !tt_peek_copy(&in_s, in, sizeof in_s) ||
+        !sf_rd(key, sizeof key_s) || !tt_peek_copy(&key_s, key, sizeof key_s) ||
+        !sf_wr(out, sizeof out_s) || !tt_peek_copy(&out_s, out, sizeof out_s))
         return ST_UNSUCCESSFUL;
-    DWORD kn = key->Length;
+    DWORD kn = key_s.Length;
     if (!kn) return ST_INVALID_PARAM_2;
     DWORD kl = kn < 7 ? kn : 7;
-    if (!sf_rd(key->Buffer, kl)) return ST_UNSUCCESSFUL;
-    if (in->Length < 8) return ST_INVALID_PARAM_1;
-    if (!sf_rd(in->Buffer, 8)) return ST_UNSUCCESSFUL;
+    if (!sf_rd(key_s.Buffer, kl)) return ST_UNSUCCESSFUL;
+    if (in_s.Length < 8) return ST_INVALID_PARAM_1;
+    if (!sf_rd(in_s.Buffer, 8)) return ST_UNSUCCESSFUL;
 
-    BYTE k[7] = {}, hdr[8] = {}, dec[8] = {};
-    memcpy(k, key->Buffer, kl);
-    if (!sf_des_block(k, in->Buffer, hdr, false)) {
+    BYTE k[7] = {}, hdr_in[8] = {}, hdr[8] = {}, cblk[8] = {}, dec[8] = {};
+    if (!tt_peek_copy(k, key_s.Buffer, kl) || !tt_peek_copy(hdr_in, in_s.Buffer, 8) ||
+        !sf_des_block(k, hdr_in, hdr, false)) {
         explicit_bzero(k, sizeof k);
+        explicit_bzero(hdr_in, sizeof hdr_in);
         explicit_bzero(hdr, sizeof hdr);
         return ST_UNSUCCESSFUL;
     }
+    explicit_bzero(hdr_in, sizeof hdr_in);
     DWORD orig_len = 0, ver = 0;
     memcpy(&orig_len, hdr, 4);
     memcpy(&ver, hdr + 4, 4);
@@ -2544,7 +2560,7 @@ static WINAPI NTSTATUS_ tt_SystemFunction005(const sf_ustring *in, const sf_ustr
         explicit_bzero(k, sizeof k);
         return ST_UNKNOWN_REVISION;
     }
-    if (orig_len > out->MaximumLength) {
+    if (orig_len > out_s.MaximumLength) {
         explicit_bzero(k, sizeof k);
         return ST_BUFFER_TOO_SMALL;
     }
@@ -2554,24 +2570,25 @@ static WINAPI NTSTATUS_ tt_SystemFunction005(const sf_ustring *in, const sf_ustr
     }
     DWORD crypt_len = (orig_len + 7u) & ~7u;
     DWORD need_in = 0;
-    if (!tt::checked_add(crypt_len, 8u, &need_in) || in->Length < need_in ||
-        !sf_rd(in->Buffer, need_in) || (orig_len && !sf_wr(out->Buffer, orig_len))) {
+    if (!tt::checked_add(crypt_len, 8u, &need_in) || in_s.Length < need_in ||
+        !sf_rd(in_s.Buffer, need_in) || (orig_len && !sf_wr(out_s.Buffer, orig_len))) {
         explicit_bzero(k, sizeof k);
         return ST_UNSUCCESSFUL;
     }
     bool ok = true;
     for (DWORD ofs = 0; ok && ofs < orig_len; ofs += 8) {
-        ok = sf_des_block(k, in->Buffer + 8 + ofs, dec, false);
+        if (!tt_peek_copy(cblk, in_s.Buffer + 8 + ofs, 8)) { ok = false; break; }
+        ok = sf_des_block(k, cblk, dec, false);
         if (ok) {
             DWORD take = orig_len - ofs;
             if (take > 8) take = 8;
-            memcpy(out->Buffer + ofs, dec, take);
+            ok = tt_poke_copy(out_s.Buffer + ofs, dec, take);
         }
     }
     explicit_bzero(k, sizeof k);
+    explicit_bzero(cblk, sizeof cblk);
     explicit_bzero(dec, sizeof dec);
-    if (!ok) return ST_UNSUCCESSFUL;
-    out->Length = orig_len;
+    if (!ok || !tt_poke(&out->Length, orig_len)) return ST_UNSUCCESSFUL;
     return ST_OK;
 }
 
@@ -2972,24 +2989,35 @@ static WINAPI NTSTATUS_ tt_BCryptProcessMultiOperations(void *hHash, ULONG opTyp
     if (!mh) return ST_INVALID_HANDLE;
 
     const ULONG count = cbOperations / (ULONG)sizeof(BCRYPT_MULTI_HASH_OPERATION_);
-    std::vector<BCRYPT_MULTI_HASH_OPERATION_> local_ops(count);
-    if (cbOperations > 0) memcpy(local_ops.data(), pOperations, cbOperations);
-    std::vector<BYTE> scratch;
+    const auto *ops_guest = (const BCRYPT_MULTI_HASH_OPERATION_ *)pOperations;
+    BYTE chunk[4096];
+    struct WipeChunk { BYTE *p; size_t n; ~WipeChunk() { explicit_bzero(p, n); } } wipe{ chunk, sizeof chunk };
     for (ULONG i = 0; i < count; i++) {
-        const auto &op = local_ops[i];
+        BCRYPT_MULTI_HASH_OPERATION_ op{};
+        if (!tt_peek_copy(&op, ops_guest + i, sizeof op)) return ST_INVALID_PARAMETER;
         if (op.iHash >= mh->hashes.size()) return ST_INVALID_PARAMETER;
         if (op.hashOperation == BCRYPT_HASH_OPERATION_HASH_DATA_) {
-            if (op.cbBuffer && (!op.pbBuffer || !tt_mem_readable(op.pbBuffer, op.cbBuffer))) return ST_INVALID_PARAMETER;
-            scratch.resize(op.cbBuffer);
-            if (op.cbBuffer) memcpy(scratch.data(), op.pbBuffer, op.cbBuffer);
-            NTSTATUS_ st = tt_BCryptHashData(mh->hashes[op.iHash], op.cbBuffer ? scratch.data() : nullptr, op.cbBuffer, 0);
-            if (st != ST_OK) return st;
+            if (!op.cbBuffer) {
+                NTSTATUS_ st = tt_BCryptHashData(mh->hashes[op.iHash], nullptr, 0, 0);
+                if (st != ST_OK) return st;
+                continue;
+            }
+            if (!op.pbBuffer || !tt_mem_readable(op.pbBuffer, op.cbBuffer)) return ST_INVALID_PARAMETER;
+            ULONG off = 0;
+            while (off < op.cbBuffer) {
+                ULONG take = op.cbBuffer - off;
+                if (take > sizeof chunk) take = (ULONG)sizeof chunk;
+                if (!tt_peek_copy(chunk, op.pbBuffer + off, take)) return ST_INVALID_PARAMETER;
+                NTSTATUS_ st = tt_BCryptHashData(mh->hashes[op.iHash], chunk, take, 0);
+                if (st != ST_OK) return st;
+                off += take;
+            }
         } else if (op.hashOperation == BCRYPT_HASH_OPERATION_FINISH_HASH_) {
-            if (!op.pbBuffer || op.cbBuffer != mh->hash_len || !tt_mem_writable(op.pbBuffer, op.cbBuffer)) return ST_INVALID_PARAMETER;
-            scratch.resize(op.cbBuffer);
-            NTSTATUS_ st = tt_BCryptFinishHash(mh->hashes[op.iHash], scratch.data(), op.cbBuffer, 0);
+            if (!op.pbBuffer || op.cbBuffer != mh->hash_len || op.cbBuffer > sizeof chunk ||
+                !tt_mem_writable(op.pbBuffer, op.cbBuffer)) return ST_INVALID_PARAMETER;
+            NTSTATUS_ st = tt_BCryptFinishHash(mh->hashes[op.iHash], chunk, op.cbBuffer, 0);
             if (st != ST_OK) return st;
-            memcpy(op.pbBuffer, scratch.data(), op.cbBuffer);
+            if (!tt_poke_copy(op.pbBuffer, chunk, op.cbBuffer)) return ST_INVALID_PARAMETER;
         } else {
             return ST_INVALID_PARAMETER;
         }

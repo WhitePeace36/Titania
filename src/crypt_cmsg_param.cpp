@@ -1,5 +1,6 @@
 /* crypt_cmsg_param.cpp: CryptMsgGetParam, CryptMsgControl, signers, lengths, CTLs and the exports (split from crypt_cmsg.cpp) */
 #include "crypt_cmsg_internal.h"
+#include "util/guest_copy.h"
 #include "util/read_once.h"
 
 /* ================================================================== CryptMsgGetParam */
@@ -404,16 +405,30 @@ DWORD verify_signer_spki(msg_t *m, DWORD i, const SPKI *spki)
 }
 int signer_index_of(msg_t *m, const CERT_INFO *ci)
 {
+    CERT_INFO cis{};
+    if (!ci || !tt_mem_readable(ci, sizeof cis) || !tt_peek_copy(&cis, ci, sizeof cis)) return -1;
     for (size_t i = 0; i < m->signers.size(); i++) {
         const signer_t &s = m->signers[i];
         if (s.id_choice == 1) {
-            if (s.issuer.size() == ci->Issuer.cbData && !memcmp(s.issuer.data(), ci->Issuer.pbData, ci->Issuer.cbData) &&
-                same_serial(s.serial.data(), (DWORD)s.serial.size(), ci->SerialNumber.pbData, ci->SerialNumber.cbData)) return (int)i;
+            if (s.issuer.size() == cis.Issuer.cbData &&
+                (!cis.Issuer.cbData || (cis.Issuer.pbData && tt_mem_readable(cis.Issuer.pbData, cis.Issuer.cbData) &&
+                                        !memcmp(s.issuer.data(), cis.Issuer.pbData, cis.Issuer.cbData))) &&
+                (!cis.SerialNumber.cbData || (cis.SerialNumber.pbData && tt_mem_readable(cis.SerialNumber.pbData, cis.SerialNumber.cbData))) &&
+                same_serial(s.serial.data(), (DWORD)s.serial.size(), cis.SerialNumber.pbData, cis.SerialNumber.cbData)) return (int)i;
         } else {   /* key identifier: the certificate's subject key identifier */
-            for (DWORD e = 0; e < ci->cExtension; e++) {
-                if (strcmp(ci->rgExtension[e].pszObjId, "2.5.29.14")) continue;
+            size_t ext_bytes = 0;
+            if (!cis.cExtension || !cis.rgExtension ||
+                !tt::checked_mul((size_t)cis.cExtension, sizeof(EXT), &ext_bytes) ||
+                !tt_mem_readable(cis.rgExtension, ext_bytes)) continue;
+            for (DWORD e = 0; e < cis.cExtension; e++) {
+                EXT ext{};
+                if (!tt_peek_copy(&ext, &cis.rgExtension[e], sizeof ext)) break;
+                size_t oid_len = 0;
+                if (!ext.pszObjId || !tt_safe_cstrnlen(ext.pszObjId, 64, &oid_len) || oid_len != 9 ||
+                    memcmp(ext.pszObjId, "2.5.29.14", 9) != 0) continue;
+                if (!ext.Value.cbData || !ext.Value.pbData || !tt_mem_readable(ext.Value.pbData, ext.Value.cbData)) continue;
                 tlv t; DWORD err;
-                if (der_read(ci->rgExtension[e].Value.pbData, ci->rgExtension[e].Value.cbData, t, &err) && t.tag == 0x04 &&
+                if (der_read(ext.Value.pbData, ext.Value.cbData, t, &err) && t.tag == 0x04 &&
                     t.len == s.keyid.size() && !memcmp(t.v, s.keyid.data(), t.len)) return (int)i;
             }
         }
@@ -503,7 +518,7 @@ static WINAPI BOOL tt_CryptMsgControl(void *h, DWORD flags, DWORD ctrl, const vo
         if (m->type != M_SIGNED) return fail(E_INVALID_MSG_TYPE);
         if (!m->done) return fail(E_INVALID_MSG_TYPE);
         const CERT_INFO *ci = (const CERT_INFO *)para;
-        if (!ci) return fail(E_INVALIDARG_);
+        if (!ci || !tt_mem_readable(ci, sizeof *ci)) return fail(E_INVALIDARG_);
         if (m->signers.empty()) return fail(NTE_BAD_SIGNATURE_);
         int i = signer_index_of(m, ci);
         if (i < 0) return fail(E_SIGNER_NOT_FOUND);
@@ -720,9 +735,19 @@ static WINAPI BOOL tt_CryptMsgGetAndVerifySigner(void *h, DWORD nstores, void **
     if (signer) *signer = found; else cert_free(found);
     return TRUE;
 }
-/* CryptMsgCalculateEncodedLength: the size of the message for cbData bytes of content, from an
- * encoding of that many zero bytes. Nothing is signed: signatures are placeholders of the key's
- * longest signature (an upper bound for ECDSA, whose DER signatures vary by a few bytes). */
+/* CryptMsgCalculateEncodedLength: exact DER size for cbData bytes of content computed analytically
+ * (no n-byte allocation). Signatures are placeholders of the key's longest signature. */
+static uint64_t der_tlv_size(uint64_t body)
+{
+    uint64_t hl = 2;
+    if (body >= 0x80) for (uint64_t t = body; t; t >>= 8) hl++;
+    return hl + body;
+}
+static uint64_t der_body_len(const bytes &b)
+{
+    tlv t; DWORD err = 0;
+    return der_read(b.data(), b.size(), t, &err) ? (uint64_t)t.len : 0;
+}
 static WINAPI DWORD tt_CryptMsgCalculateEncodedLength(DWORD enc, DWORD flags, DWORD type, const void *info, const char *inner, DWORD n)
 {
     void *h = open_encode(enc, flags & ~(F_BARE | 2 /* LENGTH_ONLY */), type, info, inner, nullptr, true);
@@ -731,8 +756,71 @@ static WINAPI DWORD tt_CryptMsgCalculateEncodedLength(DWORD enc, DWORD flags, DW
     bool ok = false;
     {
         msg_ref m(msg_get(h));
-        std::vector<BYTE> zero(n);
-        ok = m && encode_update(m.get(), zero.data(), n, TRUE) && encode_get_param(m.get(), (flags & F_BARE) ? P_BARE : P_CONTENT, 0, nullptr, &len);
+        if (m) {
+            bool det = (m->flags & F_DETACHED) != 0;
+            uint64_t bare = 0;
+            ok = true;
+            switch (m->type) {
+            case M_DATA:
+                bare = der_tlv_size(n);
+                break;
+            case M_HASHED: {
+                m->st = S_FINAL;
+                bytes b0 = hashed_bare(m.get());
+                if (!det && n > 0) {
+                    uint64_t ci0 = oid_der(OID_DATA).size();
+                    uint64_t v = der_body_len(b0) - der_tlv_size(ci0) + der_tlv_size(ci0 + der_tlv_size(der_tlv_size(n)));
+                    bare = der_tlv_size(v);
+                } else {
+                    bare = b0.size();
+                }
+                break;
+            }
+            case M_SIGNED: {
+                m->st = S_FINAL;
+                for (auto &s : m->signers) if (!sign_signer(m.get(), s)) { ok = false; break; }
+                if (ok) {
+                    bytes b0 = signed_bare(m.get(), false);
+                    if (!det && n > 0) {
+                        bool is_data = m->inner.empty() || m->inner == OID_DATA;
+                        uint64_t e0 = oid_der(is_data ? OID_DATA : m->inner).size();
+                        uint64_t add = (is_data || (m->flags & F_CMS_ENCAP)) ? der_tlv_size(der_tlv_size(n)) : der_tlv_size(n);
+                        uint64_t v = der_body_len(b0) - der_tlv_size(e0) + der_tlv_size(e0 + add);
+                        bare = der_tlv_size(v);
+                    } else {
+                        bare = b0.size();
+                    }
+                }
+                break;
+            }
+            case M_ENVELOPED: {
+                m->st = S_FINAL;
+                DWORD saved_flags = m->flags;
+                m->flags |= F_DETACHED;
+                bytes b0 = enveloped_bare(m.get());
+                m->flags = saved_flags;
+                if (!det) {
+                    int blk = m->cx ? EVP_CIPHER_CTX_get_block_size(m->cx) : 0;
+                    uint64_t enc_len = blk > 1 ? ((uint64_t)n / (uint64_t)blk + 1u) * (uint64_t)blk : (uint64_t)n;
+                    uint64_t eci0 = der_oid(m->inner.empty() ? OID_DATA : m->inner.c_str()).size() + algid_der(m->ce_alg).size();
+                    uint64_t v = der_body_len(b0) - der_tlv_size(eci0) + der_tlv_size(eci0 + der_tlv_size(enc_len));
+                    bare = der_tlv_size(v);
+                } else {
+                    bare = b0.size();
+                }
+                break;
+            }
+            default:
+                ok = fail(E_INVALID_MSG_TYPE);
+                break;
+            }
+            if (ok) {
+                const char *oid = m->type == M_DATA ? OID_DATA : m->type == M_SIGNED ? OID_SIGNED : m->type == M_ENVELOPED ? OID_ENVELOPED : OID_DIGESTED;
+                uint64_t total = (flags & F_BARE) ? bare : der_tlv_size(der_oid(oid).size() + der_tlv_size(bare));
+                if (total > 0xFFFFFFFFULL) ok = fail(ERROR_NOT_ENOUGH_MEMORY);
+                else len = (DWORD)total;
+            }
+        }
     }
     DWORD err = ok ? 0 : tt_get_last_error();
     tt_CryptMsgClose(h);
