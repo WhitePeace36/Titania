@@ -9,7 +9,7 @@
 # (no case: all). Prints REDIST WEBVIEW2 OK.
 . "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
-CASES="install refused limit failing trigger notrigger own_trigger own exitafter trig32"
+CASES="install refused refused_id limit failing trigger notrigger own_trigger own exitafter trig32"
 B=${1:-build}
 B32=${2:-}; [ $# -lt 2 ] && set -- || shift 2
 R=$(cd "$B" && pwd)/titania
@@ -89,16 +89,22 @@ P=$T/p3; inst "$P"; rc=$?
 ck "a cached installer of another identity is dropped" '[ $rc -eq 0 ] && grep -q "the cached installer is not MicrosoftEdgeUpdateSetup.exe (OriginalFilename .MicrosoftEdgeUpdateSetuX.exe.); removing it" "$T/out" && grep -q "downloading" "$T/out" && state "$P" installed || { tail -5 "$T/out"; false; }'
 }
 
+refused_check() {
+    for c; do
+        f=${c%%:*}; msg=${c#*:}
+        rm -rf "$C"; url "$f"; P=$T/bad-$f; old "$P"
+        inst "$P"; rc=$?
+        ck "$f refused" '[ $rc -ne 0 ] && grep -q "$msg" "$T/out" && ! ran "$P" && state "$P" failed && [ ! -e "$C/webview2-standalone.x64.exe" ] || { tail -3 "$T/out"; false; }'
+    done
+}
 refused() { cache
-# what is refused: nothing runs
-for c in "evil.exe:the signer is not Microsoft Corporation" "unsigned.exe:it is not signed" "old.exe:version 1.3.299.9, older than 1.3.300.0" \
-         "next.exe:version 1.4.0.0, not below 1.4" "other.exe:not Microsoft Edge Update (ProductName \"\")" \
-         "orig.exe:not MicrosoftEdgeUpdateSetup.exe (OriginalFilename \"MicrosoftEdgeUpdateSetuX.exe\")"; do
-    f=${c%%:*}; msg=${c#*:}
-    rm -rf "$C"; url "$f"; P=$T/bad-$f; old "$P"
-    inst "$P"; rc=$?
-    ck "$f refused" '[ $rc -ne 0 ] && grep -q "$msg" "$T/out" && ! ran "$P" && state "$P" failed && [ ! -e "$C/webview2-standalone.x64.exe" ] || { tail -3 "$T/out"; false; }'
-done
+# what is refused: nothing runs (signer, unsigned, version floor)
+refused_check "evil.exe:the signer is not Microsoft Corporation" "unsigned.exe:it is not signed" "old.exe:version 1.3.299.9, older than 1.3.300.0"
+}
+refused_id() { cache
+# what is refused: nothing runs (upper version bound, product name, original filename)
+refused_check "next.exe:version 1.4.0.0, not below 1.4" "other.exe:not Microsoft Edge Update (ProductName \"\")" \
+              "orig.exe:not MicrosoftEdgeUpdateSetup.exe (OriginalFilename \"MicrosoftEdgeUpdateSetuX.exe\")"
 }
 limit() { cache
 # review 79 F1: the download limit is the entry's (1 GiB for WebView2, whose installer grows with every Edge release),

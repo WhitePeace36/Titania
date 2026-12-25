@@ -10,6 +10,10 @@ win() { printf 'Z:%s' "$(echo "$1" | tr / '\\')"; }
 fail=0
 bad() { echo "FAIL: $*"; fail=1; }
 for part; do case $part in
+flood_disk|flood_tmpfs)
+    f="$D"; [ $part = flood_tmpfs ] && f="$O"
+    : >"$f/count"
+    TT_DIR_READS=$f/count LD_PRELOAD=$B/folder_during.so "$T" "$X" flood "$(win "$f")" || bad "$part in $f";;
 count|during|others|stamps|flood|broken|twins)
     for f in "$D" "$O"; do   # (the preloaded file is for the runtime's word size)
         : >"$f/count"

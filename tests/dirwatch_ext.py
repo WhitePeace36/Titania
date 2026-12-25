@@ -71,6 +71,33 @@ for r in range(ROUNDS):
         touch(W + "/d%d/two%d.%d" % (i & 1, r, i))
 for f in ("a0", "a1"): touch(W + "/" + f)
 
+def par_dirs(fn, strict=True):
+    pids, bad = [], 0
+    try:
+        for k in range(4):
+            pid = os.fork()
+            if pid == 0:
+                signal.alarm(0)
+                try:
+                    for i in range(k, 60, 4): fn(i)
+                    os._exit(0)
+                except BaseException:
+                    os._exit(1)
+            pids.append(pid)
+        for pid in list(pids):
+            _, st = os.waitpid(pid, 0)
+            pids.remove(pid)
+            if st != 0 and bad == 0: bad = st
+    except BaseException:
+        for pid in pids:
+            try: os.kill(pid, signal.SIGKILL)
+            except OSError: pass
+        for pid in pids:
+            try: os.waitpid(pid, 0)
+            except OSError: pass
+        raise
+    if strict and bad != 0: raise OSError("parallel dir setup failed: %d" % bad)
+
 signal.signal(signal.SIGALRM, on_alarm)
 signal.alarm(30)
 p = subprocess.Popen([sys.argv[1], sys.argv[2], "print", win(W), win(REQ)], stdout=subprocess.PIPE)
@@ -90,10 +117,17 @@ try:
 
         # Many files in a few new folders: a CreateDirectoryW, and any other call that waits for the watcher, ends long before all are
         # listed. Bug: who came first listed them all, and the others waited for that.
+        names = [str(j) for j in range(4000)]
+        def mk_h(i):
+            d = W + "/h%d" % i
+            os.mkdir(d)
+            dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                for nm in names: os.mknod(nm, 0o100600, 0, dir_fd=dfd)
+            finally:
+                os.close(dfd)
         with Stopped():
-            for i in range(60):
-                os.mkdir(W + "/h%d" % i)
-                for j in range(4000): touch(W + "/h%d/%d" % (i, j))
+            par_dirs(mk_h)
             touch(REQ)
         t = time.monotonic()
         while line() != "mkdir": pass
@@ -460,6 +494,20 @@ except (TimeoutError, EOFError) as e:
 finally:
     signal.alarm(0)
     if p.poll() is None: p.kill(); p.wait()
+    if PART and os.path.isdir(W + "/h0"):
+        def rm_h(i):
+            d = W + "/h%d" % i
+            try:
+                dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    for nm in os.listdir(dfd): os.unlink(nm, dir_fd=dfd)
+                finally:
+                    os.close(dfd)
+                os.rmdir(d)
+            except OSError:
+                pass
+        try: par_dirs(rm_h, strict=False)
+        except OSError: pass
     shutil.rmtree(top, ignore_errors=True)
 if not fails: print("DIRWATCH EXT OK")
 sys.exit(1 if fails else 0)

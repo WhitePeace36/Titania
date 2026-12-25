@@ -45,8 +45,22 @@ static void flood(void)
     const int fd = open("/proc/sys/fs/inotify/max_queued_events", O_RDONLY | O_CLOEXEC);
     if (fd < 0 || read(fd, most, sizeof most - 1) <= 0) abort();
     close(fd);
-    const int m = atoi(most), n = (m < 65536 ? m : 65536) / 2 + 100;
-    for (int i = 0; i < n; i++) if (rename(in("File_00000.txt"), in("File_x.txt")) || rename(in("File_x.txt"), in("File_00000.txt"))) abort();
+    const int dfd = open(folder, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd < 0) abort();
+    int (*real_renameat2)(int, const char *, int, const char *, unsigned) = dlsym(RTLD_NEXT, "renameat2");
+    const int m = atoi(most);
+    int n = (m < 65536 ? m : 65536) / 2 + 100;
+    n += n & 1;   /* even so File_00000.txt and File_00001.txt end in their original places */
+    /* Queue File_x.txt once and remove it, then overflow inotify (RENAME_EXCHANGE emits 2 IN_MOVED_TO per call). */
+    if (renameat(dfd, "File_00000.txt", dfd, "File_x.txt") || renameat(dfd, "File_x.txt", dfd, "File_00000.txt")) abort();
+    if (real_renameat2 && !real_renameat2(dfd, "File_00000.txt", dfd, "File_00001.txt", RENAME_EXCHANGE)) {
+        for (int i = 1; i < n; i++)
+            if (real_renameat2(dfd, "File_00000.txt", dfd, "File_00001.txt", RENAME_EXCHANGE)) abort();
+    } else {
+        for (int i = 0; i < n; i++)
+            if (renameat(dfd, "File_00000.txt", dfd, "File_x.txt") || renameat(dfd, "File_x.txt", dfd, "File_00000.txt")) abort();
+    }
+    close(dfd);
     make(in("After_all.txt"));
 }
 static void step(int opened)

@@ -107,9 +107,10 @@ else
     ck "Lutris' path rules: <tool>/proton is a file, <tool>/files/bin/wine exists" '[ -f "$P/proton" ] && [ -e "$P/files/bin/wine" ]'
 fi
 }
-lutris() {   # beside the service hosts: Lutris waits until they ended too (3 s)
+lutris() {   # beside the service hosts (fast_looks: 0.3 s idle exit instead of 3 s)
 L=$T/lutris-pfx
 have_lutris || { no_lutris; return; }
+    TITANIA_PREFIX=$L fast_looks; unset TITANIA_PREFIX
     out=$(lut "$L" prefix)
     ck "Lutris makes the prefix through umu (createprefix: run \"\"), Titania's system.reg, user.reg (setup_defaults then rewrites it in Wine's format)" 'grep -qx "run \[\] " "$T/umu.trace" && head -1 "$L/system.reg" | grep -q "^TITANIA REGISTRY" &&
         [ -f "$L/user.reg" ] && [ -f "$L/userdef.reg" ] && [ -d "$L/drive_c/windows/system32" ] || { cat "$T/umu.trace"; tail -5 "$T/lutris.err"; false; }'

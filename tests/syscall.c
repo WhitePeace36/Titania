@@ -303,8 +303,18 @@ static void hijack_target(void)
 static DWORD WINAPI host_loop(void *p) { (void)p; region(41, 10000); return 0; }
 static volatile LONG depth_stop, depth_moves, depth_max;
 static DWORD depth_entry;
-static volatile LONG guard_depth = -1;
-static DWORD WINAPI guard_loop(void *p) { (void)p; while (!depth_stop) region(41, 20); guard_depth = region(43, 0); return 0; }
+static volatile LONG guard_depth = -1, guard_started = 0;
+static DWORD WINAPI guard_loop(void *p)
+{
+    (void)p;
+    InterlockedExchange(&guard_started, 1);
+    while (!depth_stop) {
+        region(41, 2);
+        for (volatile int k = 0; k < 10000; k++) {}   /* guest-code window so SuspendThread finishes instead of spinning 5 s on busy */
+    }
+    guard_depth = region(43, 0);
+    return 0;
+}
 static DWORD WINAPI depth_loop(void *p) { (void)p; while (!depth_stop) region(41, 20); return 0; }
 /* where a moved thread goes on: its resume slots in use (none outside a host call), then host calls again */
 static void depth_target(void)
@@ -454,13 +464,15 @@ static void test_review(void)
      * handler and the interrupted host call goes on (bug: it went through the executable's longjmp, which gave up
      * the slot still in use; the thread then went on at a wild address) */
     depth_stop = 0;
+    guard_started = 0;
     region(45, 1);
     t = CreateThread(NULL, 0, guard_loop, NULL, 0, NULL);
+    while (!guard_started) SwitchToThread();
     LONG faults = 0;
     for (tries = 0; tries < 3000 && (faults = region(45, 1)) < 20; tries++) {
-        Sleep(1);
         if (SuspendThread(t) != 0) { CHECK(0); break; }
         ResumeThread(t);
+        if (!(tries & 7)) Sleep(1);
     }
     region(45, 0);
     depth_stop = 1;

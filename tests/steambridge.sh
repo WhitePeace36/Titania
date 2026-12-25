@@ -9,7 +9,7 @@
 # STEAMBRIDGE SH OK.
 . "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
-CASES="game host marks restart badpid nothing compat links kept nols proton parent stages xproc"
+CASES="game host marks restart badpid badpid_edge nothing compat links kept nols proton parent stages xproc"
 B=${1:-build}; [ $# = 0 ] || shift
 BT=$(cd "$B" && pwd)/tests
 R=$(cd "$B" && pwd)/titania
@@ -82,12 +82,21 @@ ck "steam.pid names a process that ended: pid 0" 'printf "%s" "$out" | grep -q "
 }
 
 badpid() { steam_home
-kill $SPID; wait $SPID 2>/dev/null; DEAD=$SPID; SPID=
+kill $SPID; wait $SPID 2>/dev/null; SPID=
 sh -c 'sleep 300' & OTHER=$!; echo "$OTHER" >"$H/.steam/steam.pid"
 op; out=$(run "$H" SteamAppId=4000 -- steambridge.exe set 0)
 ck "steam.pid names a live process that is not Steam (a recycled pid): pid 0" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK"'
 kill $OTHER; wait $OTHER 2>/dev/null
-for bad in "" "abc" "12x" "-5" "1" "99999999999999999999" "$DEAD
+for bad in "" "abc" "12x" "-5"; do
+    printf '%s' "$bad" >"$H/.steam/steam.pid"
+    op; out=$(run "$H" SteamAppId=4000 -- steambridge.exe set 0)
+    ck "steam.pid \"$bad\": pid 0" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK"'
+done
+}
+
+badpid_edge() { steam_home
+kill $SPID; wait $SPID 2>/dev/null; DEAD=$SPID; SPID=
+for bad in "1" "99999999999999999999" "$DEAD
 $DEAD"; do
     printf '%s' "$bad" >"$H/.steam/steam.pid"
     op; out=$(run "$H" SteamAppId=4000 -- steambridge.exe set 0)

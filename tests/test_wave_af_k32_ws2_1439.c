@@ -247,12 +247,13 @@ static void test_pipe_xproc_iocp(const char *self)
 
 /* ---- Case 3: Debugger EXIT_PROCESS non-blocking & EXCEPTION before EXIT_THREAD ordering ---- */
 static volatile LONG g_dbg_ready = 0;
-static volatile LONG g_dbg_go = 0;
+static HANDLE g_dbg_go_ev = NULL;
+static HANDLE g_dbg_all_ready_ev = NULL;
 static DWORD WINAPI dbg_worker(void *arg)
 {
     (void)arg;
-    InterlockedIncrement(&g_dbg_ready);
-    while (!g_dbg_go) SwitchToThread();
+    if (InterlockedIncrement(&g_dbg_ready) == 12) SetEvent(g_dbg_all_ready_ev);
+    WaitForSingleObject(g_dbg_go_ev, INFINITE);
     __asm__ volatile("int3");
     return 7;
 }
@@ -262,11 +263,15 @@ static int child_dbg_mode(int mode)
     if (mode == 0) return 0x42;
     const int N = 12;
     HANDLE th[12];
+    g_dbg_go_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_dbg_all_ready_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     for (int i = 0; i < N; i++) th[i] = CreateThread(NULL, 0, dbg_worker, NULL, 0, NULL);
-    while (g_dbg_ready < N) Sleep(1);
-    InterlockedExchange(&g_dbg_go, 1);
+    WaitForSingleObject(g_dbg_all_ready_ev, 10000);
+    SetEvent(g_dbg_go_ev);
     WaitForMultipleObjects(N, th, TRUE, 10000);
     for (int i = 0; i < N; i++) CloseHandle(th[i]);
+    CloseHandle(g_dbg_all_ready_ev);
+    CloseHandle(g_dbg_go_ev);
     return 0;
 }
 
@@ -644,12 +649,22 @@ int main(int argc, char **argv)
     char self[MAX_PATH];
     GetModuleFileNameA(NULL, self, MAX_PATH);
 
-    test_heap_layout();
-    test_pipe_xproc_iocp(self);
-    test_debugger_parity(self);
-    test_parent_process_inherit(self);
-    test_xproc_nested_jobs(self);
-    test_nls_collation();
+    const char *part = argc >= 2 ? argv[1] : NULL;
+    if (!part || strcmp(part, "core") == 0) {
+        test_heap_layout();
+        test_pipe_xproc_iocp(self);
+        test_nls_collation();
+    }
+    if (!part || strcmp(part, "dbg") == 0) {
+        test_debugger_parity(self);
+    }
+    if (!part || strcmp(part, "jobs") == 0) {
+        test_parent_process_inherit(self);
+        test_xproc_nested_jobs(self);
+    }
+    if (part && strcmp(part, "core") != 0 && strcmp(part, "dbg") != 0 && strcmp(part, "jobs") != 0) {
+        CHECK(0, "unknown part '%s'", part);
+    }
 
     if (g_fail == 0) {
         printf("TEST_WAVE_AF_K32_WS2_1439 OK\n");

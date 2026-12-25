@@ -14,15 +14,12 @@ trap 'rm_prefixes "$R" "$T"' EXIT
 fails=0
 fail() { echo "FAIL: $1"; fails=$((fails+1)); }
 export TITANIA_VCREDIST=0 TITANIA_PREFIX=$T/p
+alone "$TITANIA_PREFIX"
 S=$TITANIA_PREFIX/drive_c/windows/system32
 "$R" "$B/tests/registry.exe" child-nop x >"$T/o.txt" 2>&1 || { cat "$T/o.txt"; fail "first start"; }
-# the images: in system32 (64-bit), in SysWOW64 (32-bit); if a 32-bit start spawned 64-bit services.exe
-# in the background, wait for its one-time system32 image install to finish so it never races on system32
+# the images: in system32 (64-bit), in SysWOW64 (32-bit); alone prevents background services.exe races on system32
 if [ -f "$TITANIA_PREFIX/.titania-images-32" ]; then
     I=$TITANIA_PREFIX/drive_c/windows/SysWOW64
-    if [ -x "$(dirname "$R")/../build/titania" ]; then
-        w=0; while [ ! -f "$TITANIA_PREFIX/.titania-images-64" ] && [ $w -lt 50 ]; do sleep 0.1; w=$((w+1)); done
-    fi
 else
     I=$S
 fi

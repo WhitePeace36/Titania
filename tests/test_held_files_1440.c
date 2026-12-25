@@ -537,13 +537,13 @@ static int child_count(const WCHAR *f, int n)
     return n != 0;
 }
 /* three processes open, change and commit one database: no commit that succeeded is lost (1: a file with two names) */
-static void test_msi_counted(void)
+static void test_msi_counted(int which)
 {
     enum { N = 200 };
     WCHAR f[MAX_PATH], g[MAX_PATH], a[MAX_PATH + 16];
     in_dir(f, L"n.msi"); in_dir(g, L"n2.msi");
     swprintf(a, MAX_PATH + 16, L"count \"%ls\" %d", f, N);
-    for (int two = 0; two < 2; two++) {
+    for (int two = (which < 0 ? 0 : which); two < (which < 0 ? 2 : which + 1); two++) {
         MSIHANDLE db = 0; HANDLE p[3]; DWORD e; int n;
         CHECK(!MsiOpenDatabaseW(f, MSIDBOPEN_CREATE, &db) && !sql(db, L"CREATE TABLE `T` (`K` SHORT NOT NULL, `N` LONG PRIMARY KEY `K`)") &&
               !sql(db, L"INSERT INTO `T` (`K`, `N`) VALUES (1, 0)") && !MsiDatabaseCommit(db), "a database with a number");
@@ -1516,7 +1516,25 @@ int wmain(int argc, WCHAR **argv)
     if (argc > 3 && !wcscmp(argv[1], L"bench")) bench(_wtoi(argv[2]), _wtoi(argv[3]));
     else if (argc > 1 && !wcscmp(argv[1], L"stages")) test_stages();
     else if (argc > 1 && !wcscmp(argv[1], L"names")) test_names();
-    else {
+    else if (argc > 1 && !wcscmp(argv[1], L"core")) {
+        test_icm();
+        test_ini();
+        test_siblings();
+        test_ktm();
+    } else if (argc > 1 && !wcscmp(argv[1], L"msi_db")) {
+        test_msi_open();
+        test_msi_held();
+        test_msi_left();
+        test_msi_direct();
+        test_msi_savers();
+    } else if (argc > 1 && !wcscmp(argv[1], L"msi_kill")) {
+        test_msi_killed();
+        test_msi_install();
+    } else if (argc > 1 && !wcscmp(argv[1], L"msi_count1")) {
+        test_msi_counted(0);
+    } else if (argc > 1 && !wcscmp(argv[1], L"msi_count2")) {
+        test_msi_counted(1);
+    } else {
         test_icm();
         test_ini();
         test_msi_open();
@@ -1524,7 +1542,7 @@ int wmain(int argc, WCHAR **argv)
         test_msi_left();
         test_msi_direct();
         test_msi_killed();
-        test_msi_counted();
+        test_msi_counted(-1);
         test_msi_savers();
         test_msi_install();
         test_siblings();

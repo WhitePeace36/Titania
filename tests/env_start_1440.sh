@@ -26,13 +26,15 @@ has() {
 }
 # ENV-2: a prefix that was copied, cloned or restored gets new DLLs, what the user put there stays
 staged() {
+    alone "$T/a"
     dxvk 1; start "$T/a"; has a "1111 4" "a new prefix"
-    cp -a "$T/a" "$T/b"; cp -a "$T/a" "$T/d"
+    cp -a --reflink=auto "$T/a" "$T/b"; cp -a --reflink=auto "$T/a" "$T/d"
     "$R" --clone-prefix "$T/a" "$T/c" >/dev/null || { echo "FAIL: --clone-prefix"; fails=$((fails+1)); }
     for f in d3d11 dxgi d3d9 d3d8; do f=$T/d/drive_c/windows/$SYS/$f.dll; touch -d "@$(stat -c %Y "$f")" "$f"; done   # an archive that knows whole seconds
     s=drive_c/windows/$SYS
-    cp -a "$T/a" "$T/e"; awk 'BEGIN { FS = OFS = "\t" } { $8 = 123456789 } 1' "$T/a/$LIST" >"$T/e/$LIST"   # an archive that knows 100 ns (7z, NTFS)
+    cp -a --reflink=auto "$T/a" "$T/e"; awk 'BEGIN { FS = OFS = "\t" } { $8 = 123456789 } 1' "$T/a/$LIST" >"$T/e/$LIST"   # an archive that knows 100 ns (7z, NTFS)
     for f in d3d11 dxgi d3d9 d3d8; do touch -d "@$(stat -c %Y "$T/e/$s/$f.dll").1234567" "$T/e/$s/$f.dll"; done
+    alone "$T/b"; alone "$T/c"; alone "$T/d"; alone "$T/e"
     rm "$T/b/$s/d3d9.dll"; echo "d3d9 u" >"$T/b/$s/d3d9.dll"                                      # the user's own: another file
     echo "d3d9 u" >"$T/c/$s/d3d9.dll"                                                             # written over ours
     echo "d3d8 u" >"$T/u"; touch -d "2020-01-01 00:00:00" "$T/u"; cp -p "$T/u" "$T/a/$s/d3d8.dll"   # an old one with its date

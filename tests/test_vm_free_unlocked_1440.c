@@ -366,6 +366,20 @@ int main(int argc, char **argv)
         printf("VM FREE FULL OK\n");
         return 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "part1")) {
+        for (int m = 0; m < UNMAP; m++) { run(m, FALSE); if (m == RELEASE) run(m, TRUE); }
+        printf("VM FREE UNLOCKED OK\n");
+        return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "part2")) {
+        run(UNMAP, FALSE);
+        run(UNMAP, TRUE);
+        special();
+        foreign_write();
+        sparse(FALSE);
+        printf("VM FREE UNLOCKED OK\n");
+        return 0;
+    }
     if (argc > 1) {
         int m = atoi(argv[1]);
         if (m < MODES) run(m, FALSE); else if (m == MODES) foreign_write(); else sparse(FALSE);

@@ -1354,7 +1354,11 @@ static DWORD WINAPI sl_worker(void *p)
 {
     int kind = (int)(ULONG_PTR)p; unsigned i = 0;
     InterlockedIncrement(&sl_started);
-    while (!sl_stop) { sl_work(kind, i++); InterlockedIncrement(&sl_iter); }
+    while (!sl_stop) {
+        sl_work(kind, i++);
+        InterlockedIncrement(&sl_iter);
+        if (kind == 8) for (volatile int k = 0; k < 5000; k++) {}   /* brief guest window between stdio /proc scans so SuspendThread finishes instead of spinning on busy */
+    }
     return 0x55;
 }
 static HANDLE sl_done;
@@ -2297,13 +2301,13 @@ static void test_exit_flush_suspended_holder(void)
     /* wrong use: a mode the hook does not know */
     CHECK(region(17, 7) == -1);
 }
-static void test_suspend_in_locks(void)
+static void test_suspend_in_locks_range(int first, int last, int stw)
 {
     LONG step = 0;
     sl_done = CreateEventW(NULL, TRUE, FALSE, NULL);
     HANDLE wd = CreateThread(NULL, 0, sl_watchdog, NULL, 0, NULL);
     unsigned seed = GetTickCount();
-    for (int kind = 0; kind < SL_KINDS; kind++) {
+    for (int kind = first; kind < last; kind++) {
         /* suspend at arbitrary points, do the same work with the worker stopped, resume */
         sl_stop = 0; sl_iter = 0;
         LONG started = sl_started;
@@ -2359,7 +2363,7 @@ static void test_suspend_in_locks(void)
     }
     /* stop the world, as a garbage collector does: every other thread of the process (workers of all kinds,
      * idle thread-pool and timer-queue threads waiting inside Titania), then all the work, then resume */
-    {
+    if (stw > 0) {
         HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL), tq = NULL, w[SL_KINDS];
         CHECK(QueueUserWorkItem(sl_pool_item, ev, 0) && WaitForSingleObject(ev, 10000) == WAIT_OBJECT_0);
         CHECK(CreateTimerQueueTimer(&tq, NULL, sl_pool_work, NULL, 3600000, 0, 0));
@@ -2372,7 +2376,7 @@ static void test_suspend_in_locks(void)
          * loader lock (on Windows too) */
         for (int k = 0; sl_started - started_before < SL_KINDS && k < 1000; k++) Sleep(10);
         DWORD me = GetCurrentThreadId(), wdid = GetThreadId(wd);
-        for (int r = 0; r < 30; r++) {
+        for (int r = 0; r < stw; r++) {
             sl_phase = (++step << 16) | 2;
             HANDLE th[256]; int n = 0;
             HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
@@ -2416,6 +2420,8 @@ static void test_suspend_in_locks(void)
     WaitForSingleObject(wd, INFINITE); CloseHandle(wd); CloseHandle(sl_done);
     RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\tt_sl");
 }
+static void test_suspend_in_locks(void) { test_suspend_in_locks_range(0, 5, 0); }
+static void test_suspend_in_locks_2(void) { test_suspend_in_locks_range(5, SL_KINDS, 30); }
 
 /* A named object shared with a process that is killed while it changes it. The object's page lock goes to the
  * next locker (it was a robust mutex, EOWNERDEAD; now a futex word taken over from a dead owner, shobj.cpp). Bug: the no-suspend lock wrapper
@@ -5456,7 +5462,7 @@ int wmain(int argc, wchar_t **argv)
     }
     static const struct part list[] = { PART(test_child_thread), PART(test_exit_watchdog), PART(test_exit_locks), PART(test_exit_flush_suspended_holder),
         PART(test_robust_shared), PART(test_jobs), PART(test_time_timer_probes), PART(test_nt_threads), PART(test_terminate_starting_thread),
-        PART(test_terminate_thread_creator), PART(test_thread_memory), PART(test_thread_creators), PART(test_threads_named), PART(test_threads_suspended), PART(test_thread_lifetime), PART(test_thread_races), PART(test_suspend_in_locks),
+        PART(test_terminate_thread_creator), PART(test_thread_memory), PART(test_thread_creators), PART(test_threads_named), PART(test_threads_suspended), PART(test_thread_lifetime), PART(test_thread_races), PART(test_suspend_in_locks), PART(test_suspend_in_locks_2),
         PART(test_suspend_edges), PART(test_thread_start_windows), PART(test_regions), PART(test_exit_in_regions), PART(test_region_contexts), PART(test_pe_frame_context),
         PART(test_suspend_in_libc), PART(test_suspend_return_rules), PART(test_initial_context), PART(test_deferred_termination),
         PART(test_suspend_in_dlopen), PART(test_open_ended_thread),
