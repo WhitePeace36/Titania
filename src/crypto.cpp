@@ -221,12 +221,17 @@ struct hasher {
     unsigned size() const { return is_md2 ? 16u : (unsigned)EVP_MD_get_size(type); }
     hasher *clone() const
     {
-        hasher *h = new hasher(); h->type = type; h->is_md2 = is_md2; h->md2 = md2; h->done = done; memcpy(h->value, value, sizeof value); h->vlen = vlen;
+        hasher *h = new (std::nothrow) hasher();
+        if (!h) return nullptr;
+        h->type = type; h->is_md2 = is_md2; h->md2 = md2; h->done = done; memcpy(h->value, value, sizeof value); h->vlen = vlen;
         if (md) {
             h->md = EVP_MD_CTX_new();
-            if (h->md && EVP_MD_CTX_copy_ex(h->md, md) != 1) { EVP_MD_CTX_free(h->md); h->md = nullptr; }
+            if (!h->md || EVP_MD_CTX_copy_ex(h->md, md) != 1) { delete h; return nullptr; }
         }
-        if (mac) h->mac = EVP_MAC_CTX_dup(mac);
+        if (mac) {
+            h->mac = EVP_MAC_CTX_dup(mac);
+            if (!h->mac) { delete h; return nullptr; }
+        }
         return h;
     }
 };
@@ -1299,6 +1304,7 @@ static WINAPI BOOL tt_CryptDuplicateHash(ULONG_PTR hh, DWORD *res, DWORD flags, 
         n->mac_len = h->mac_len;
     }
     hasher *c = h->h.clone();
+    if (!c) { delete n; return fail(ERROR_NOT_ENOUGH_MEMORY); }
     std::swap(n->h.md, c->md); std::swap(n->h.mac, c->mac); n->h.type = c->type; n->h.is_md2 = c->is_md2; n->h.md2 = c->md2; n->h.done = c->done; memcpy(n->h.value, c->value, sizeof c->value); n->h.vlen = c->vlen;
     delete c;
     capi_reg(n);

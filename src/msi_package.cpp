@@ -1452,12 +1452,13 @@ static bool write_whole(const std::string &path, const uint8_t *d, size_t n)
         done += (size_t)w;
     }
     int werr = errno;
-    if (done == n) {
-        if (int ce = tt_fd_close_error(fd)) { done = 0; werr = ce; }
+    bool ok = (done == n);
+    if (ok) {
+        if (int ce = tt_fd_close_error(fd)) { ok = false; werr = ce; }
     }
     close(fd);
-    if (done != n || rename(tmp.c_str(), path.c_str())) {
-        int e = done != n ? werr : errno;
+    if (!ok || rename(tmp.c_str(), path.c_str())) {
+        int e = !ok ? werr : errno;
         unlink(tmp.c_str());
         errno = e;
         return false;

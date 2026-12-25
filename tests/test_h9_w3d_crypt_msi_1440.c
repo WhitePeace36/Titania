@@ -242,10 +242,13 @@ static void test_msi_file_hash(const WCHAR *dir)
     CHECK(fn != NULL, "MsiGetFileHashW missing");
     if (!fn) return;
 
-    /* 1. Regular file whose read() fails with EIO (/proc/self/mem) MUST NOT return ERROR_SUCCESS */
+    /* 1. Regular file whose read() fails with EIO (/proc/self/mem) MUST NOT return ERROR_SUCCESS and leaves sentinel untouched */
     MSIFILEHASHINFO_ h = { sizeof(h), { 0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u } };
     UINT rc = fn(L"Z:\\proc\\self\\mem", 0, &h);
     CHECK(rc != ERROR_SUCCESS, "H9H-11: MsiGetFileHashW(Z:\\proc\\self\\mem) returned ERROR_SUCCESS with bogus hash");
+    CHECK(h.dwData[0] == 0x11111111u && h.dwData[1] == 0x22222222u &&
+          h.dwData[2] == 0x33333333u && h.dwData[3] == 0x44444444u,
+          "H9H-11: MsiGetFileHashW modified h.dwData on read() error");
 
     /* 2. Directory returns error (not ERROR_SUCCESS) */
     rc = fn(dir, 0, &h);
@@ -380,13 +383,15 @@ static void test_legacy_pfx(void)
                                                     &prov, &spec, &caller_free) && prov != 0,
                   "H9H-9: CryptAcquireCertificatePrivateKey failed (%lu)", GetLastError());
             if (prov) {
-                HCRYPTHASH hh = 0;
+                HCRYPTHASH hh = 0, hh2 = 0;
                 BYTE sig[256];
                 DWORD sl = sizeof(sig);
                 CHECK(CryptCreateHash(prov, CALG_SHA_256, 0, 0, &hh) &&
                       CryptHashData(hh, (const BYTE *)"test-h9h9", 9, 0) &&
-                      CryptSignHashW(hh, spec, NULL, 0, sig, &sl) && sl == 128,
-                      "H9H-9: signing with imported legacy PFX key failed (%lu)", GetLastError());
+                      CryptDuplicateHash(hh, NULL, 0, &hh2) && hh2 != 0 &&
+                      CryptSignHashW(hh2, spec, NULL, 0, sig, &sl) && sl == 128,
+                      "H9H-9: signing with duplicated hash / imported legacy PFX key failed (%lu)", GetLastError());
+                if (hh2) CryptDestroyHash(hh2);
                 if (hh) CryptDestroyHash(hh);
                 if (caller_free) CryptReleaseContext(prov, 0);
             }
@@ -488,7 +493,8 @@ struct http_srv_ctx {
 static DWORD WINAPI http_srv_thread(void *arg)
 {
     struct http_srv_ctx *s = (struct http_srv_ctx *)arg;
-    for (int served = 0; served < 8 && !s->stop; served++) {
+    int served = 0;
+    while (!s->stop && served < 8) {
         fd_set rfds;
         FD_ZERO(&rfds);
         FD_SET(s->listen_sock, &rfds);
@@ -496,6 +502,7 @@ static DWORD WINAPI http_srv_thread(void *arg)
         if (select(0, &rfds, NULL, NULL, &tv) <= 0) continue;
         SOCKET c = accept(s->listen_sock, NULL, NULL);
         if (c == INVALID_SOCKET) break;
+        served++;
         char req[1024] = {0};
         int n = recv(c, req, sizeof(req) - 1, 0);
         if (n > 0) {
@@ -638,11 +645,23 @@ static void test_setupapi_fifo(const WCHAR *dir)
     CHECK(hinf == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED,
           "H9H-10: SetupOpenInfFileW(fifo) got h=%p err=%lu", hinf, (unsigned long)GetLastError());
 
-    /* 2. SetupIterateCabinetW on FIFO fails immediately with ERROR_INVALID_DATA (no hang) */
+    /* 2. SetupIterateCabinetW on FIFO/dir -> ERROR_INVALID_DATA, missing -> ERROR_FILE_NOT_FOUND */
     SetLastError(0);
     BOOL ok = iter_cab(cab_fifo, 0, dummy_cab_cb, NULL);
     CHECK(!ok && GetLastError() == ERROR_INVALID_DATA,
           "H9H-10: SetupIterateCabinetW(fifo) got ok=%d err=%lu", ok, (unsigned long)GetLastError());
+
+    SetLastError(0);
+    ok = iter_cab(dir, 0, dummy_cab_cb, NULL);
+    CHECK(!ok && GetLastError() == ERROR_INVALID_DATA,
+          "H9H-10: SetupIterateCabinetW(dir) got ok=%d err=%lu", ok, (unsigned long)GetLastError());
+
+    WCHAR missing_cab[MAX_PATH];
+    _snwprintf(missing_cab, MAX_PATH, L"%ls\\does_not_exist.cab", dir);
+    SetLastError(0);
+    ok = iter_cab(missing_cab, 0, dummy_cab_cb, NULL);
+    CHECK(!ok && GetLastError() == ERROR_FILE_NOT_FOUND,
+          "H9H-10: SetupIterateCabinetW(missing) got ok=%d err=%lu", ok, (unsigned long)GetLastError());
 
     /* 3. SetupGetFileCompressionInfoExW on FIFO fails immediately without hanging */
     WCHAR actual[MAX_PATH] = {0};

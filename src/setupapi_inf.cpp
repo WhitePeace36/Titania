@@ -2715,10 +2715,11 @@ BOOL iterate_cabinet(const ustr &cabw, file_cb cb, void *ctx)
 {
     if (cabw.empty()) { set_error(ERR_NOT_ENOUGH_MEMORY); return FALSE; }
     char *u = tt_win_to_unix(u8(cabw).c_str());
-    int fd = u ? tt_open_regular_ro(u) : -1;
+    if (!u) { set_error(ERR_FILE_NOT_FOUND); return FALSE; }
+    int fd = tt_open_regular_ro(u);
     int e = errno;
     free(u);
-    if (fd < 0) { set_error(u && (e == EISDIR || e == EINVAL) ? ERR_INVALID_DATA : ERR_FILE_NOT_FOUND); return FALSE; }
+    if (fd < 0) { set_error((e == EISDIR || e == EINVAL) ? ERR_INVALID_DATA : ERR_FILE_NOT_FOUND); return FALSE; }
     tt_cab cab;
     tt_cab_from_fd(cab, fd);
     if (!cab.open()) { close(fd); set_error(ERR_INVALID_DATA); return FALSE; }
