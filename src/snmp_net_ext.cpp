@@ -3864,20 +3864,23 @@ static WINAPI DWORD tt_SnmpOidToStr(const smiOID_ *src, DWORD size, char *str)
 {
     if (!src || !str || size == 0 || !tt_mem_readable(src, sizeof(*src)) || !tt_mem_writable(str, size))
         return SNMPAPI_FAILURE_;
-    if (src->len == 0 || !src->ptr) return SNMPAPI_FAILURE_;
+    smiOID_ snap{};
+    memcpy(&snap, src, sizeof(snap));
+    if (snap.len == 0 || !snap.ptr) return SNMPAPI_FAILURE_;
     size_t rbytes = 0;
-    if (!tt::checked_mul((size_t)src->len, sizeof(uint32_t), &rbytes) || !tt_mem_readable(src->ptr, rbytes))
+    if (!tt::checked_mul((size_t)snap.len, sizeof(uint32_t), &rbytes) || rbytes > (1u << 20) ||
+        !tt_mem_readable(snap.ptr, rbytes))
         return SNMPAPI_FAILURE_;
     std::string out;
     char num[24];
-    for (uint32_t i = 0; i < src->len; i++) {
+    for (uint32_t i = 0; i < snap.len; i++) {
         if (i) out.push_back('.');
-        snprintf(num, sizeof(num), "%u", src->ptr[i]);
+        snprintf(num, sizeof(num), "%u", snap.ptr[i]);
         out += num;
-    }
-    if (out.size() + 1 > size) {
-        auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); st.last_error = SNMPAPI_SIZE_INVALID_;
-        return SNMPAPI_FAILURE_;
+        if (out.size() + 1 > size) {
+            auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); st.last_error = SNMPAPI_SIZE_INVALID_;
+            return SNMPAPI_FAILURE_;
+        }
     }
     memcpy(str, out.c_str(), out.size() + 1);
     return (DWORD)(out.size() + 1);
@@ -3887,17 +3890,19 @@ static WINAPI DWORD tt_SnmpOidCopy(const smiOID_ *src, smiOID_ *dst)
 {
     if (!src || !dst || !tt_mem_readable(src, sizeof(*src)) || !tt_mem_writable(dst, sizeof(*dst)))
         return SNMPAPI_FAILURE_;
-    if (src->len == 0 || !src->ptr) { dst->len = 0; dst->ptr = nullptr; return SNMPAPI_FAILURE_; }
+    smiOID_ snap{};
+    memcpy(&snap, src, sizeof(snap));
+    if (snap.len == 0 || !snap.ptr) { dst->len = 0; dst->ptr = nullptr; return SNMPAPI_FAILURE_; }
     size_t bytes = 0;
-    if (!tt::checked_mul((size_t)src->len, sizeof(uint32_t), &bytes) || bytes > (1u << 20) ||
-        !tt_mem_readable(src->ptr, bytes))
+    if (!tt::checked_mul((size_t)snap.len, sizeof(uint32_t), &bytes) || bytes > (1u << 20) ||
+        !tt_mem_readable(snap.ptr, bytes))
         return SNMPAPI_FAILURE_;
     uint32_t *buf = (uint32_t *)tt_SnmpUtilMemAlloc((UINT)bytes);
     if (!buf) return SNMPAPI_FAILURE_;
-    memcpy(buf, src->ptr, bytes);
-    dst->len = src->len;
+    memcpy(buf, snap.ptr, bytes);
+    dst->len = snap.len;
     dst->ptr = buf;
-    return dst->len;
+    return snap.len;
 }
 
 static WINAPI DWORD tt_SnmpOidCompare(const smiOID_ *x, const smiOID_ *y, DWORD maxlen, int32_t *result)
@@ -3907,20 +3912,24 @@ static WINAPI DWORD tt_SnmpOidCompare(const smiOID_ *x, const smiOID_ *y, DWORD 
         auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); st.last_error = SNMPAPI_OID_INVALID_;
         return SNMPAPI_FAILURE_;
     }
-    uint32_t lim = maxlen ? std::min(maxlen, std::min(x->len, y->len)) : std::min(x->len, y->len);
+    smiOID_ sx{}, sy{};
+    memcpy(&sx, x, sizeof(sx));
+    memcpy(&sy, y, sizeof(sy));
+    uint32_t lim = maxlen ? std::min(maxlen, std::min(sx.len, sy.len)) : std::min(sx.len, sy.len);
     if (lim > 0) {
         size_t bytes = 0;
-        if (!x->ptr || !y->ptr || !tt::checked_mul((size_t)lim, sizeof(uint32_t), &bytes) ||
-            !tt_mem_readable(x->ptr, bytes) || !tt_mem_readable(y->ptr, bytes)) {
+        if (!sx.ptr || !sy.ptr || !tt::checked_mul((size_t)lim, sizeof(uint32_t), &bytes) ||
+            !tt_mem_readable(sx.ptr, bytes) || !tt_mem_readable(sy.ptr, bytes)) {
             auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); st.last_error = SNMPAPI_OID_INVALID_;
             return SNMPAPI_FAILURE_;
         }
         for (uint32_t i = 0; i < lim; i++) {
-            if (x->ptr[i] != y->ptr[i]) { *result = (x->ptr[i] < y->ptr[i]) ? -1 : 1; return SNMPAPI_SUCCESS_; }
+            uint32_t a = sx.ptr[i], b = sy.ptr[i];
+            if (a != b) { *result = (a < b) ? -1 : 1; return SNMPAPI_SUCCESS_; }
         }
     }
     if (maxlen && lim == maxlen) { *result = 0; return SNMPAPI_SUCCESS_; }
-    *result = (x->len < y->len) ? -1 : ((x->len > y->len) ? 1 : 0);
+    *result = (sx.len < sy.len) ? -1 : ((sx.len > sy.len) ? 1 : 0);
     return SNMPAPI_SUCCESS_;
 }
 
@@ -4451,15 +4460,19 @@ static WINAPI DWORD tt_SnmpEncodeMsg(HANDLE sess, HANDLE src, HANDLE dst, HANDLE
 
 static WINAPI DWORD tt_SnmpDecodeMsg(HANDLE sess, HANDLE *pSrc, HANDLE *pDst, HANDLE *pCtx, HANDLE *pPdu, const smiOCTETS_ *buf)
 {
-    if (!buf || !tt_mem_readable(buf, sizeof(*buf)) || buf->len < 4 || !buf->ptr ||
-        buf->len > (1u << 20) || !tt_mem_readable(buf->ptr, buf->len) ||
+    if (!buf || !tt_mem_readable(buf, sizeof(*buf)))
+        return SNMPAPI_FAILURE_;
+    smiOCTETS_ snap{};
+    memcpy(&snap, buf, sizeof(snap));
+    if (snap.len < 4 || !snap.ptr || snap.len > (1u << 20) || !tt_mem_readable(snap.ptr, snap.len) ||
         (pSrc && !tt_mem_writable(pSrc, sizeof(*pSrc))) ||
         (pDst && !tt_mem_writable(pDst, sizeof(*pDst))) ||
         (pCtx && !tt_mem_writable(pCtx, sizeof(*pCtx))) ||
         (pPdu && !tt_mem_writable(pPdu, sizeof(*pPdu))))
         return SNMPAPI_FAILURE_;
 
-    std::vector<BYTE> raw(buf->ptr, buf->ptr + buf->len);
+    std::vector<BYTE> raw(snap.len);
+    memcpy(raw.data(), snap.ptr, snap.len);
     size_t pos = 0;
     BYTE tag = 0; const BYTE *body = nullptr; size_t blen = 0;
     if (!ber_read_tlv(raw.data(), raw.size(), pos, tag, body, blen) || tag != 0x30) {
@@ -4837,14 +4850,16 @@ static WINAPI BOOL tt_SnmpExtensionQuery(BYTE bPduType, SnmpVarBindList_ *pVarBi
         *pErrorIndex = 0;
         return FALSE;
     }
-    if (pVarBindList->len == 0) {
+    SnmpVarBindList_ vbl{};
+    memcpy(&vbl, pVarBindList, sizeof(vbl));
+    if (vbl.len == 0) {
         *pErrorStatus = 0;
         *pErrorIndex = 0;
         return TRUE;
     }
     size_t vbytes = 0;
-    if (!pVarBindList->list || !tt::checked_mul((size_t)pVarBindList->len, sizeof(SnmpVarBind_), &vbytes) ||
-        !tt_mem_writable(pVarBindList->list, vbytes)) {
+    if (!vbl.list || !tt::checked_mul((size_t)vbl.len, sizeof(SnmpVarBind_), &vbytes) ||
+        !tt_mem_writable(vbl.list, vbytes)) {
         *pErrorStatus = 5;
         *pErrorIndex = 1;
         return FALSE;
@@ -4860,17 +4875,22 @@ static WINAPI BOOL tt_SnmpExtensionQuery(BYTE bPduType, SnmpVarBindList_ *pVarBi
     AsnObjectIdentifier_ o_past{ 6, (UINT *)oid_past_mib2 };
     std::vector<MibEntry> entries = inetmib1_build_entries();
 
-    for (UINT i = 0; i < pVarBindList->len; i++) {
-        SnmpVarBind_ &vb = pVarBindList->list[i];
+    for (UINT i = 0; i < vbl.len; i++) {
+        SnmpVarBind_ &vb = vbl.list[i];
+        AsnObjectIdentifier_ name_snap{};
+        memcpy(&name_snap, &vb.name, sizeof(name_snap));
         size_t obytes = 0;
-        if (vb.name.idLength > 0 && (!vb.name.ids || !tt::checked_mul((size_t)vb.name.idLength, sizeof(UINT), &obytes) ||
-                                     !tt_mem_readable(vb.name.ids, obytes))) {
+        if (name_snap.idLength > 0 && (!name_snap.ids || !tt::checked_mul((size_t)name_snap.idLength, sizeof(UINT), &obytes) ||
+                                       obytes > (1u << 20) || !tt_mem_readable(name_snap.ids, obytes))) {
             *pErrorStatus = 5; *pErrorIndex = (int32_t)(i + 1); return FALSE;
         }
+        std::vector<UINT> oid_copy(name_snap.idLength);
+        if (obytes) memcpy(oid_copy.data(), name_snap.ids, obytes);
+        AsnObjectIdentifier_ safe_name{ (UINT)oid_copy.size(), oid_copy.empty() ? nullptr : oid_copy.data() };
         if (bPduType == 0xA1 /* GETNEXT */) {
             const MibEntry *next = nullptr;
             for (const auto &e : entries) {
-                if (inetmib1_cmp_vec_oid(e.oid, vb.name) > 0) { next = &e; break; }
+                if (inetmib1_cmp_vec_oid(e.oid, safe_name) > 0) { next = &e; break; }
             }
             if (next) {
                 AsnObjectIdentifier_ src{ (UINT)next->oid.size(), const_cast<UINT *>(next->oid.data()) };
@@ -4878,7 +4898,7 @@ static WINAPI BOOL tt_SnmpExtensionQuery(BYTE bPduType, SnmpVarBindList_ *pVarBi
                 if (!tt_SnmpUtilOidCpy(&vb.name, &src) || !inetmib1_assign_value(vb.value, *next)) {
                     *pErrorStatus = 5; *pErrorIndex = (int32_t)(i + 1); return FALSE;
                 }
-            } else if (tt_SnmpUtilOidCmp(&vb.name, &o_past) < 0) {
+            } else if (tt_SnmpUtilOidCmp(&safe_name, &o_past) < 0) {
                 tt_SnmpUtilOidFree(&vb.name);
                 if (!tt_SnmpUtilOidCpy(&vb.name, &o_past)) {
                     *pErrorStatus = 5; *pErrorIndex = (int32_t)(i + 1); return FALSE;
@@ -4893,11 +4913,11 @@ static WINAPI BOOL tt_SnmpExtensionQuery(BYTE bPduType, SnmpVarBindList_ *pVarBi
             continue;
         }
         /* GET: Win11 inetmib1 ignores out-of-region OIDs with NOERROR & unchanged OID. */
-        if (vb.name.idLength < 6 || tt_SnmpUtilOidNCmp(&vb.name, &o_mib2, 6) != 0)
+        if (safe_name.idLength < 6 || tt_SnmpUtilOidNCmp(&safe_name, &o_mib2, 6) != 0)
             continue;
         const MibEntry *hit = nullptr;
         for (const auto &e : entries) {
-            if (inetmib1_cmp_vec_oid(e.oid, vb.name) == 0) { hit = &e; break; }
+            if (inetmib1_cmp_vec_oid(e.oid, safe_name) == 0) { hit = &e; break; }
         }
         if (hit) {
             if (!inetmib1_assign_value(vb.value, *hit)) {
@@ -7167,10 +7187,13 @@ constexpr HRESULT HR_NDF_BAD_PARAM_     = (HRESULT)0x8008F905u;
 static HRESULT ndf_alloc_incident(HANDLE *ph)
 {
     if (!ph || !tt_mem_writable(ph, sizeof(*ph))) return HR_NDF_BAD_PARAM_;
-    auto &st = ndf_state();
-    tt::ScopedLock lk(st.mu);
-    HANDLE h = (HANDLE)(st.next_h++);
-    st.incidents.insert(h);
+    HANDLE h;
+    {
+        auto &st = ndf_state();
+        tt::ScopedLock lk(st.mu);
+        h = (HANDLE)(st.next_h++);
+        st.incidents.insert(h);
+    }
     *ph = h;
     return 0;
 }
@@ -9399,10 +9422,13 @@ static WINAPI LONG tt_ComDBOpen(HANDLE *phComDB)
         snmp_raise_av(1, phComDB);
         return (LONG)ERROR_INVALID_PARAMETER;
     }
-    auto &st = comdb_state();
-    tt::ScopedLock lk(st.mu);
-    HANDLE h = (HANDLE)(st.next_h++);
-    st.handles.insert(h);
+    HANDLE h;
+    {
+        auto &st = comdb_state();
+        tt::ScopedLock lk(st.mu);
+        h = (HANDLE)(st.next_h++);
+        st.handles.insert(h);
+    }
     *phComDB = h;
     return ERROR_SUCCESS;
 }
@@ -9680,10 +9706,13 @@ static WINAPI ULONG tt_TcRegisterClient(ULONG TciVersion, HANDLE ClRegCtx, void 
     *pClientHandle = nullptr;
     if (TciVersion != 2u /* CURRENT_TCI_VERSION */) return 7501u /* ERROR_INCOMPATIBLE_TCI_VERSION */;
     if (!HandlerList || !tt_mem_readable(HandlerList, sizeof(void *))) return ERROR_INVALID_PARAMETER;
-    auto &st = tc_state();
-    tt::ScopedLock lk(st.mu);
-    HANDLE h = (HANDLE)(st.next_h++);
-    st.clients.insert(h);
+    HANDLE h;
+    {
+        auto &st = tc_state();
+        tt::ScopedLock lk(st.mu);
+        h = (HANDLE)(st.next_h++);
+        st.clients.insert(h);
+    }
     *pClientHandle = h;
     return ERROR_SUCCESS;
 }

@@ -8,6 +8,7 @@
 #include "titania.h"
 #include "fingerprint.h"
 #include "iphlpapi_shared.h"
+#include "util/code_ptr.h"
 #include "util/read_once.h"
 #include "util/win_id.h"
 #include <arpa/inet.h>
@@ -1357,7 +1358,9 @@ void notify_nsi_callbacks(uint32_t mod, UINT table, const std::vector<BYTE> &key
     }
     void *kp = key_bytes.empty() ? nullptr : (void *)key_bytes.data();
     for (const auto &p : cbs) {
+        if (!tt_code_callable(p.first)) continue;
         NSI_CHANGE_CB fn = (NSI_CHANGE_CB)p.first;
+        tt::AppCall app;
         fn(p.second, kp, nullptr, notif_type);
     }
 }
@@ -2038,28 +2041,31 @@ static WINAPI DWORD tt_NsiSetAllPersistentParametersWithMask(
 static WINAPI DWORD tt_NsiRegisterChangeNotificationEx(NSI_REG_NOTIF_EX *params)
 {
     if (!params || !tt_mem_readable(params, sizeof *params)) return NSI_ERR_INVALID_PARAM;
-    if (!params->module || !tt_mem_readable(params->module, sizeof *params->module))
+    NSI_REG_NOTIF_EX p{};
+    memcpy(&p, params, sizeof(p));
+    if (!p.module || !tt_mem_readable(p.module, sizeof *p.module))
         return NSI_ERR_INVALID_PARAM;
-    if (!params->callback || !params->handle || !tt_mem_writable(params->handle, sizeof(HANDLE)))
+    if (!tt_code_callable(p.callback) || !p.handle || !tt_mem_writable(p.handle, sizeof(HANDLE)))
         return NSI_ERR_INVALID_PARAM;
 
-    uint32_t mod = identify_module(params->module);
+    uint32_t mod = identify_module(p.module);
     table_spec sp;
-    if (!mod || params->table > 0xFFFFFFFFu || !lookup_spec(mod, (UINT)params->table, &sp))
+    if (!mod || p.table > 0xFFFFFFFFu || !lookup_spec(mod, (UINT)p.table, &sp))
         return NSI_ERR_INVALID_PARAM;
 
     HANDLE h;
     {
         tt::ScopedLock l(g_nsi_notif_lock);
         h = (HANDLE)(g_nsi_next_handle += 2);
-        g_nsi_notifs.push_back({ h, mod, (UINT)params->table, params->callback, params->context });
+        g_nsi_notifs.push_back({ h, mod, (UINT)p.table, p.callback, p.context });
     }
-    *params->handle = h;
+    *p.handle = h;
 
     /* Never invoke guest callback while holding g_nsi_notif_lock */
-    if (params->initial_notification) {
-        NSI_CHANGE_CB fn = (NSI_CHANGE_CB)params->callback;
-        fn(params->context, nullptr, nullptr, 3 /* Initial */);
+    if (p.initial_notification) {
+        NSI_CHANGE_CB fn = (NSI_CHANGE_CB)p.callback;
+        tt::AppCall app;
+        fn(p.context, nullptr, nullptr, 3 /* Initial */);
     }
     return NSI_ERR_SUCCESS;
 }

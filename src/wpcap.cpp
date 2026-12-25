@@ -12,6 +12,7 @@
  */
 #include "titania.h"
 #include "util/ascii.h"
+#include "util/code_ptr.h"
 #include "util/file_save.h"
 #include "util/file_url.h"
 #include <arpa/inet.h>
@@ -671,6 +672,7 @@ static void host_to_win_trampoline(uint8_t *ctx_raw, const host_pcap_pkthdr *h, 
     wh.ts.tv_usec = (int32_t)h->ts.tv_usec;
     wh.caplen = h->caplen;
     wh.len = h->len;
+    tt::AppCall app;
     ctx->cb(ctx->user, &wh, bytes);
 }
 
@@ -1679,9 +1681,31 @@ static CDECL const uint8_t *tt_pcap_next(PcapHandle *p, win_pcap_pkthdr *h)
 
 static CDECL int tt_pcap_dispatch(PcapHandle *p, int cnt, win_pcap_handler callback, uint8_t *user)
 {
-    if (!p || !callback) return PCAP_ERROR;
+    if (!p || !tt_code_callable((const void *)callback)) return PCAP_ERROR;
     p->break_loop = false;
     HostPcapApi &h = host_pcap();
+    if (p->host && h.next_ex) {
+        int n = 0;
+        while (cnt <= 0 || n < cnt) {
+            if (p->break_loop) return PCAP_ERROR_BREAK;
+            host_pcap_pkthdr *hh = nullptr;
+            const uint8_t *hd = nullptr;
+            int r = h.next_ex(p->host, &hh, &hd);
+            if (r == 0) break;
+            if (r == -2) return p->break_loop ? PCAP_ERROR_BREAK : n;
+            if (r < 0) return r;
+            if (hh) {
+                win_pcap_pkthdr wh;
+                wh.ts.tv_sec = (int32_t)hh->ts.tv_sec;
+                wh.ts.tv_usec = (int32_t)hh->ts.tv_usec;
+                wh.caplen = hh->caplen;
+                wh.len = hh->len;
+                { tt::AppCall app; callback(user, &wh, hd); }
+                n++;
+            }
+        }
+        return n;
+    }
     if (p->host && h.dispatch) {
         TrampolineCtx ctx = { callback, user };
         return h.dispatch(p->host, cnt, host_to_win_trampoline, (uint8_t *)&ctx);
@@ -1695,7 +1719,7 @@ static CDECL int tt_pcap_dispatch(PcapHandle *p, int cnt, win_pcap_handler callb
             int r = read_offline_packet(p, &hp, &data);
             if (r == -2) break;
             if (r < 0) return r;
-            callback(user, hp, data);
+            { tt::AppCall app; callback(user, hp, data); }
             n++;
         }
         return n;
@@ -1705,9 +1729,31 @@ static CDECL int tt_pcap_dispatch(PcapHandle *p, int cnt, win_pcap_handler callb
 
 static CDECL int tt_pcap_loop(PcapHandle *p, int cnt, win_pcap_handler callback, uint8_t *user)
 {
-    if (!p || !callback) return PCAP_ERROR;
+    if (!p || !tt_code_callable((const void *)callback)) return PCAP_ERROR;
     p->break_loop = false;
     HostPcapApi &h = host_pcap();
+    if (p->host && h.next_ex) {
+        int n = 0;
+        while (cnt <= 0 || n < cnt) {
+            if (p->break_loop) return PCAP_ERROR_BREAK;
+            host_pcap_pkthdr *hh = nullptr;
+            const uint8_t *hd = nullptr;
+            int r = h.next_ex(p->host, &hh, &hd);
+            if (r == 0) continue;
+            if (r == -2) return p->break_loop ? PCAP_ERROR_BREAK : 0;
+            if (r < 0) return r;
+            if (hh) {
+                win_pcap_pkthdr wh;
+                wh.ts.tv_sec = (int32_t)hh->ts.tv_sec;
+                wh.ts.tv_usec = (int32_t)hh->ts.tv_usec;
+                wh.caplen = hh->caplen;
+                wh.len = hh->len;
+                { tt::AppCall app; callback(user, &wh, hd); }
+                n++;
+            }
+        }
+        return 0;
+    }
     if (p->host && h.loop) {
         TrampolineCtx ctx = { callback, user };
         return h.loop(p->host, cnt, host_to_win_trampoline, (uint8_t *)&ctx);
@@ -1721,7 +1767,7 @@ static CDECL int tt_pcap_loop(PcapHandle *p, int cnt, win_pcap_handler callback,
             int r = read_offline_packet(p, &hp, &data);
             if (r == -2) return 0;
             if (r < 0) return r;
-            callback(user, hp, data);
+            { tt::AppCall app; callback(user, hp, data); }
             n++;
         }
         return 0;
@@ -1781,11 +1827,13 @@ static CDECL void tt_pcap_dump(uint8_t *user, const win_pcap_pkthdr *h, const ui
 {
     PcapDumper *d = (PcapDumper *)user;
     if (!d || !d->fp || !h || !tt_mem_readable(h, sizeof(win_pcap_pkthdr))) return;
-    if (h->caplen > 16u * 1024u * 1024u) return;
-    if (h->caplen && (!sp || !tt_mem_readable(sp, h->caplen))) return;
-    uint32_t rec[4] = { (uint32_t)h->ts.tv_sec, (uint32_t)h->ts.tv_usec, h->caplen, h->len };
+    win_pcap_pkthdr hdr{};
+    memcpy(&hdr, h, sizeof(hdr));
+    if (hdr.caplen > 16u * 1024u * 1024u) return;
+    if (hdr.caplen && (!sp || !tt_mem_readable(sp, hdr.caplen))) return;
+    uint32_t rec[4] = { (uint32_t)hdr.ts.tv_sec, (uint32_t)hdr.ts.tv_usec, hdr.caplen, hdr.len };
     fwrite(rec, 4, 4, d->fp);
-    if (h->caplen) fwrite(sp, 1, h->caplen, d->fp);
+    if (hdr.caplen) fwrite(sp, 1, hdr.caplen, d->fp);
     fflush(d->fp);
 }
 

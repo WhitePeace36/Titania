@@ -344,7 +344,7 @@ bool read_all_unix(const std::string &path, std::vector<uint8_t> &out, size_t ma
     out.clear();
     if (path.empty()) { if (out_err) *out_err = 3 /* ERROR_PATH_NOT_FOUND */; return false; }
     int fd;
-    do { fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW); } while (fd < 0 && errno == EINTR);
+    do { fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
     if (fd < 0) { if (out_err) *out_err = ::tt_path_error(path.c_str(), errno); return false; }
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > max_bytes) {
@@ -748,7 +748,7 @@ static WINAPI HANDLE tt_WIMCreateFile(const WCHAR *path, DWORD desired_access, D
     int fd = -1;
     bool created = false;
     bool newly_created = false;
-    const int base_flags = O_CLOEXEC | O_NOFOLLOW;
+    const int base_flags = O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
     if (creation_disp == 1 /* CREATE_NEW */) {
         fd = open_retry(O_RDWR | O_CREAT | O_EXCL | base_flags);
         created = true;
@@ -794,6 +794,8 @@ static WINAPI HANDLE tt_WIMCreateFile(const WCHAR *path, DWORD desired_access, D
         tt_set_last_error(ERROR_ACCESS_DENIED);
         return nullptr;
     }
+    int fl = fcntl(fd, F_GETFL);
+    if (fl >= 0 && (fl & O_NONBLOCK)) fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
 
     auto obj = std::make_unique<WimHandleObj>();
     obj->path = pw;
@@ -1495,7 +1497,9 @@ struct SxsNameImpl final : tt::Com<SxsNameImpl, IAssemblyName_> {
     HRESULT WINAPI SetProperty(DWORD id, const void *pv, DWORD cb) override
     {
         if (pv && cb > 0 && !tt_mem_readable(pv, cb)) return E_INVALIDARG;
+        constexpr DWORD kMaxAsmPropBytes = 65536u;
         if (id == ASM_NAME_NAME && pv && cb >= 2) {
+            if (cb > kMaxAsmPropBytes) return E_OUTOFMEMORY;
             size_t cnt = cb / 2;
             name_.resize(cnt);
             memcpy(&name_[0], pv, cnt * 2);
@@ -1503,6 +1507,7 @@ struct SxsNameImpl final : tt::Com<SxsNameImpl, IAssemblyName_> {
             return S_OK;
         }
         if (id == ASM_NAME_CULTURE && pv && cb >= 2) {
+            if (cb > kMaxAsmPropBytes) return E_OUTOFMEMORY;
             size_t cnt = cb / 2;
             language_.resize(cnt);
             memcpy(&language_[0], pv, cnt * 2);
@@ -1516,11 +1521,12 @@ struct SxsNameImpl final : tt::Com<SxsNameImpl, IAssemblyName_> {
     HRESULT WINAPI GetProperty(DWORD id, void *pv, DWORD *pcb) override
     {
         if (!pcb || !tt_mem_writable(pcb, sizeof(DWORD))) return E_INVALIDARG;
-        if (pv && *pcb > 0 && !tt_mem_writable(pv, *pcb)) return E_INVALIDARG;
+        const DWORD cap = *pcb;
+        if (pv && cap > 0 && !tt_mem_writable(pv, cap)) return E_INVALIDARG;
         auto copy_wstr = [&](const u16str &s) -> HRESULT {
             if (s.empty()) { *pcb = 0; return S_OK; }
             DWORD need = (DWORD)((s.size() + 1) * sizeof(WCHAR));
-            if (!pv || *pcb < need) { *pcb = need; return (HRESULT)0x8007007Au /* ERROR_INSUFFICIENT_BUFFER */; }
+            if (!pv || cap < need) { *pcb = need; return (HRESULT)0x8007007Au /* ERROR_INSUFFICIENT_BUFFER */; }
             memcpy(pv, s.c_str(), need);
             *pcb = need;
             return S_OK;
@@ -1533,7 +1539,7 @@ struct SxsNameImpl final : tt::Com<SxsNameImpl, IAssemblyName_> {
         case ASM_NAME_PUBLIC_KEY_TOKEN: {
             uint8_t tok[8];
             if (!decode_hex_token(token_, tok)) { *pcb = 0; return S_OK; }
-            if (!pv || *pcb < 8) { *pcb = 8; return (HRESULT)0x8007007Au; }
+            if (!pv || cap < 8) { *pcb = 8; return (HRESULT)0x8007007Au; }
             memcpy(pv, tok, 8);
             *pcb = 8;
             return S_OK;
@@ -1544,7 +1550,7 @@ struct SxsNameImpl final : tt::Com<SxsNameImpl, IAssemblyName_> {
         case ASM_NAME_REVISION_NUMBER: {
             WORD parts[4];
             if (!parse_ver_parts(version_, parts)) { *pcb = 0; return S_OK; }
-            if (!pv || *pcb < 2) { *pcb = 2; return (HRESULT)0x8007007Au; }
+            if (!pv || cap < 2) { *pcb = 2; return (HRESULT)0x8007007Au; }
             WORD val = parts[id - ASM_NAME_MAJOR_VERSION];
             memcpy(pv, &val, 2);
             *pcb = 2;
@@ -4433,9 +4439,12 @@ static bool compute_patch_sig_hex(const uint8_t *raw_buf, ULONG fsize, ULONG fla
 {
     hex_out.clear();
     out_err = 0;
-    std::vector<uint8_t> work(fsize);
-    if (fsize > 0) memcpy(work.data(), raw_buf, fsize);
-    normalize_buffer_impl(work.empty() ? nullptr : work.data(), fsize, flags, opts, 0, 0,
+    constexpr ULONG kMaxPatchSigBytes = 256u * 1024u * 1024u;
+    if (fsize > kMaxPatchSigBytes) { out_err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+    std::unique_ptr<uint8_t, decltype(&free)> work(fsize ? (uint8_t *)malloc(fsize) : nullptr, free);
+    if (fsize && !work) { out_err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+    if (fsize > 0) memcpy(work.get(), raw_buf, fsize);
+    normalize_buffer_impl(work.get(), fsize, flags, opts, 0, 0,
                           ignore_cnt, ignores, retain_cnt, retains, out_err);
     if (out_err) return false;
 
@@ -4444,7 +4453,7 @@ static bool compute_patch_sig_hex(const uint8_t *raw_buf, ULONG fsize, ULONG fla
     unsigned char md[16] = {};
     unsigned int mdlen = 0;
     bool ok = EVP_DigestInit_ex(ctx, EVP_md5(), nullptr) == 1 &&
-              (work.empty() || EVP_DigestUpdate(ctx, work.data(), work.size()) == 1) &&
+              (!fsize || EVP_DigestUpdate(ctx, work.get(), fsize) == 1) &&
               EVP_DigestFinal_ex(ctx, md, &mdlen) == 1;
     EVP_MD_CTX_free(ctx);
     if (!ok || mdlen != 16) { out_err = ERROR_GEN_FAILURE_; return false; }

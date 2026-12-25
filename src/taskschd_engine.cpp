@@ -100,7 +100,9 @@ bool engine_running(void)
     sockaddr_un a; socklen_t l;
     int fd = engine_addr(&a, &l) ? socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0) : -1;
     if (fd < 0) return false;
-    bool runs = !connect(fd, (sockaddr *)&a, l) ? tt_hb_peer_ok(fd) : errno == EAGAIN;   /* (EAGAIN: the queue is full) */
+    int cr;
+    do { cr = connect(fd, (sockaddr *)&a, l); } while (cr < 0 && errno == EINTR);
+    bool runs = !cr ? tt_hb_peer_ok(fd) : errno == EAGAIN;   /* (EAGAIN: the queue is full) */
     close(fd);
     return runs;
 }
@@ -157,9 +159,12 @@ bool tt_sched_process_there(void)
 {
     char b[4200];
     snprintf(b, sizeof b, "%s/tasksched/engine.lock", tt_prefix);
-    int fd = open(b, O_RDONLY | O_CLOEXEC);
+    int fd;
+    do { fd = open(b, O_RDONLY | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return false;
-    bool held = flock(fd, LOCK_SH | LOCK_NB) != 0;   /* (the scheduler holds it exclusively) */
+    int fr;
+    do { fr = flock(fd, LOCK_SH | LOCK_NB); } while (fr < 0 && errno == EINTR);
+    bool held = fr != 0;   /* (the scheduler holds it exclusively) */
     close(fd);
     return held;
 }

@@ -416,8 +416,9 @@ LONG line_get_country_impl(DWORD country_id, DWORD api_ver, LINECOUNTRYLIST_ *li
 {
     if (!tapi_valid_api_ver(api_ver)) return LINEERR_INCOMPATIBLEAPIVERSION_;
     if (!list || !tt_mem_writable(list, sizeof(*list))) return LINEERR_INVALPOINTER_;
-    if (list->dwTotalSize < sizeof(*list)) return LINEERR_STRUCTURETOOSMALL_;
-    if (!tt_mem_writable(list, list->dwTotalSize)) return LINEERR_INVALPOINTER_;
+    const DWORD total_sz = list->dwTotalSize;
+    if (total_sz < sizeof(*list)) return LINEERR_STRUCTURETOOSMALL_;
+    if (!tt_mem_writable(list, total_sz)) return LINEERR_INVALPOINTER_;
 
     std::vector<const CountryInfo *> sel;
     constexpr size_t nc = sizeof(kCountries) / sizeof(kCountries[0]);
@@ -438,7 +439,7 @@ LONG line_get_country_impl(DWORD country_id, DWORD api_ver, LINECOUNTRYLIST_ *li
         needed += tapi_str_bytes<Wide>(c->intl);
     }
     list->dwNeededSize = (DWORD)needed;
-    if (list->dwTotalSize < needed) {
+    if (total_sz < needed) {
         list->dwUsedSize = sizeof(LINECOUNTRYLIST_);
         list->dwNumCountries = 0;
         list->dwCountryListSize = 0;
@@ -471,8 +472,9 @@ LONG line_get_translate_caps_impl(HLINEAPP_ app, DWORD api_ver, LINETRANSLATECAP
     if (!tapi_valid_api_ver(api_ver)) return LINEERR_INCOMPATIBLEAPIVERSION_;
     if (app && !valid_line_app(app)) return LINEERR_INVALAPPHANDLE_;
     if (!caps || !tt_mem_writable(caps, sizeof(*caps))) return LINEERR_INVALPOINTER_;
-    if (caps->dwTotalSize < sizeof(*caps)) return LINEERR_STRUCTURETOOSMALL_;
-    if (!tt_mem_writable(caps, caps->dwTotalSize)) return LINEERR_INVALPOINTER_;
+    const DWORD total_sz = caps->dwTotalSize;
+    if (total_sz < sizeof(*caps)) return LINEERR_STRUCTURETOOSMALL_;
+    if (!tt_mem_writable(caps, total_sz)) return LINEERR_INVALPOINTER_;
 
     std::string loc_name, city, toll;
     DWORD loc_id, cid, ccode;
@@ -497,7 +499,7 @@ LONG line_get_translate_caps_impl(HLINEAPP_ app, DWORD api_ver, LINETRANSLATECAP
         + tapi_str_bytes<Wide>(card_name)
         + tapi_str_bytes<Wide>("G") + tapi_str_bytes<Wide>("1FG") + tapi_str_bytes<Wide>("011EFG");
     caps->dwNeededSize = (DWORD)needed;
-    if (caps->dwTotalSize < needed) {
+    if (total_sz < needed) {
         caps->dwUsedSize = sizeof(LINETRANSLATECAPS_);
         caps->dwNumLocations = 0;
         caps->dwLocationListSize = 0;
@@ -555,8 +557,9 @@ LONG line_translate_address_impl(HLINEAPP_ app, DWORD dev_id, DWORD api_ver, con
     if (!tapi_valid_api_ver(api_ver)) return LINEERR_INCOMPATIBLEAPIVERSION_;
     if (app && !valid_line_app(app)) return LINEERR_INVALAPPHANDLE_;
     if (!out || !tt_mem_writable(out, sizeof(*out))) return LINEERR_INVALPOINTER_;
-    if (out->dwTotalSize < sizeof(*out)) return LINEERR_STRUCTURETOOSMALL_;
-    if (!tt_mem_writable(out, out->dwTotalSize)) return LINEERR_INVALPOINTER_;
+    const DWORD total_sz = out->dwTotalSize;
+    if (total_sz < sizeof(*out)) return LINEERR_STRUCTURETOOSMALL_;
+    if (!tt_mem_writable(out, total_sz)) return LINEERR_INVALPOINTER_;
     if (addr.empty()) return LINEERR_INVALADDRESS_;
 
     DWORD cur_cc = 1;
@@ -623,7 +626,7 @@ LONG line_translate_address_impl(HLINEAPP_ app, DWORD dev_id, DWORD api_ver, con
     out->dwCurrentCountry = cur_cc;
     out->dwDestCountry = dest_cc;
     out->dwTranslateResults = results;
-    if (out->dwTotalSize < needed) {
+    if (total_sz < needed) {
         out->dwUsedSize = sizeof(LINETRANSLATEOUTPUT_);
         out->dwDialableStringSize = 0;
         out->dwDialableStringOffset = 0;
@@ -646,15 +649,16 @@ LONG line_get_provider_list_impl(DWORD api_ver, LINEPROVIDERLIST_ *list)
     tt_set_last_error(0);
     if (!list || !tt_mem_writable(list, sizeof(*list))) return LINEERR_INVALPOINTER_;
     if (!tapi_valid_api_ver(api_ver)) return LINEERR_INCOMPATIBLEAPIVERSION_;
-    if (list->dwTotalSize < sizeof(*list)) return LINEERR_STRUCTURETOOSMALL_;
-    if (!tt_mem_writable(list, list->dwTotalSize)) return LINEERR_INVALPOINTER_;
+    const DWORD total_sz = list->dwTotalSize;
+    if (total_sz < sizeof(*list)) return LINEERR_STRUCTURETOOSMALL_;
+    if (!tt_mem_writable(list, total_sz)) return LINEERR_INVALPOINTER_;
     static const char *const provs[] = { "unimdm.tsp", "kmddsp.tsp" };
     constexpr size_t np = sizeof(provs) / sizeof(provs[0]);
     size_t arr_sz = np * sizeof(LINEPROVIDERENTRY_);
     size_t needed = sizeof(LINEPROVIDERLIST_) + arr_sz;
     for (size_t i = 0; i < np; i++) needed += tapi_str_bytes<Wide>(provs[i]);
     list->dwNeededSize = (DWORD)needed;
-    if (list->dwTotalSize < needed) {
+    if (total_sz < needed) {
         list->dwUsedSize = sizeof(LINEPROVIDERLIST_);
         list->dwNumProviders = 0;
         list->dwProviderListSize = 0;

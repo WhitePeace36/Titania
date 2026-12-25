@@ -22,6 +22,7 @@
 #include "util/copy_over.h"
 #include "util/fnv1a.h"
 #include "util/reg_list.h"
+#include "util/unwind_undo.h"
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -1460,7 +1461,11 @@ LONG do_ocx_reg(HANDLE hmod, bool do_reg, const ustr &flags, const ustr &param)
     bool call_inst = (fl.find(u'i') != ustr::npos || fl.find(u'n') != ustr::npos);
 
     LONG hr = HR_S_OK;
+    tt::UnwindUndo ole_undo(nullptr, [](void *p) {
+        if (p) if (auto f = (void (WINAPI *)(void))tt_builtin_lookup("ole32", "OleUninitialize")) f();
+    });
     tt_ole_scope ole;
+    if (ole.in) ole_undo.held((void *)1);
     if (call_reg) {
         reg_fn_t fn = (reg_fn_t)get_proc(hmod, do_reg ? "DllRegisterServer" : "DllUnregisterServer");
         if (!fn) return HR_E_FAIL;
@@ -1472,6 +1477,20 @@ LONG do_ocx_reg(HANDLE hmod, bool do_reg, const ustr &flags, const ustr &param)
         if (!fn) return HR_E_FAIL;
         { tt::AppCall app; hr = fn(do_reg ? TRUE : FALSE, param.empty() ? nullptr : wc(param)); }
     }
+    ole_undo.end();
+    return hr;
+}
+
+LONG load_and_reg_ocx(const ustr &file, bool do_reg, const ustr &flags, const ustr &param)
+{
+    HANDLE hm = k32<HANDLE (WINAPI *)(const WCHAR *, HANDLE, DWORD)>("LoadLibraryExW")(wc(file), nullptr, 8 /* LOAD_WITH_ALTERED_SEARCH_PATH */);
+    if (!hm) return HR_E_FAIL;
+    tt::UnwindUndo lib_undo(hm, [](void *p) {
+        if (p) k32<BOOL (WINAPI *)(HANDLE)>("FreeLibrary")(p);
+    });
+    LONG hr = do_ocx_reg(hm, do_reg, flags, param);
+    lib_undo.end();
+    k32<BOOL (WINAPI *)(HANDLE)>("FreeLibrary")(hm);
     return hr;
 }
 
@@ -1488,11 +1507,7 @@ WINAPI LONG tt_RegisterOCX(HANDLE hwnd, HANDLE hinst, const char *cmdline, INT s
     next_param(cmd, pos, u',', true, param, hp);
     if (!hf) return HR_E_FAIL;
 
-    HANDLE hm = k32<HANDLE (WINAPI *)(const WCHAR *, HANDLE, DWORD)>("LoadLibraryExW")(wc(file), nullptr, 8 /* LOAD_WITH_ALTERED_SEARCH_PATH */);
-    if (!hm) return HR_E_FAIL;
-    LONG hr = do_ocx_reg(hm, true, flags, param);
-    k32<BOOL (WINAPI *)(HANDLE)>("FreeLibrary")(hm);
-    return hr;
+    return load_and_reg_ocx(file, true, flags, param);
 }
 
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
@@ -1840,10 +1855,7 @@ LONG adv_install_run(AdvInstallInfo &info)
             if (!get_inf_field(&cc, 1, fname) || fname.empty() || fname[0] == u'@') continue;
             get_inf_field(&cc, 2, fl);
             get_inf_field(&cc, 3, prm);
-            HANDLE hm = k32<HANDLE (WINAPI *)(const WCHAR *, HANDLE, DWORD)>("LoadLibraryExW")(wc(fname), nullptr, 8);
-            if (!hm) { r = HR_E_FAIL; break; }
-            LONG oh = do_ocx_reg(hm, do_reg, fl, prm);
-            k32<BOOL (WINAPI *)(HANDLE)>("FreeLibrary")(hm);
+            LONG oh = load_and_reg_ocx(fname, do_reg, fl, prm);
             if (oh < 0) { r = HR_E_FAIL; break; }
         } while (find_next(&cc, &cc));
         return r;

@@ -1607,8 +1607,12 @@ DWORD clear_classic_evt_log(const std::u16string &canonical)
             uint32_t eof[10] = { 40, 0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u,
                                  48, 48, cur_rec, cur_rec, 40 };
             bool ok = pwrite_all(lk.fd(), hdr, sizeof(hdr), 0) &&
-                      pwrite_all(lk.fd(), eof, sizeof(eof), 48) &&
-                      ftruncate(lk.fd(), 88) == 0;
+                      pwrite_all(lk.fd(), eof, sizeof(eof), 48);
+            if (ok) {
+                int tr;
+                do { tr = ftruncate(lk.fd(), 88); } while (tr < 0 && errno == EINTR);
+                ok = (tr == 0);
+            }
             return ok ? ERROR_SUCCESS : ERROR_ACCESS_DENIED;
         }
         return ERROR_SUCCESS;

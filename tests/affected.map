@@ -13656,3 +13656,15 @@ src/cabinet.cpp                      ^test_h13_w10c1_mapi_cab_1440\b
 src/mpr.cpp                          ^test_h13_w10c1_mapi_cab_1440\b
 src/winspool_ext.cpp                 ^test_h13_w10c1_mapi_cab_1440\b
 tests/test_h13_w10c1_mapi_cab_1440.c ^test_h13_w10c1_mapi_cab_1440\b
+# test_h13_w10c2_ndr_snmp_1440: Hunt-13 Wave 10C-2 (H13R-7/8/9/10/11/14/15/16/17/18/19/21)
+src/ndr_ext.cpp                      ^test_h13_w10c2_ndr_snmp_1440\b
+src/p2_inst_ext.cpp                  ^test_h13_w10c2_ndr_snmp_1440\b
+src/snmp_net_ext.cpp                 ^test_h13_w10c2_ndr_snmp_1440\b
+src/wpcap.cpp                        ^test_h13_w10c2_ndr_snmp_1440\b
+src/nsi.cpp                          ^test_h13_w10c2_ndr_snmp_1440\b
+src/tapi32.cpp                       ^test_h13_w10c2_ndr_snmp_1440\b
+src/advpack.cpp                      ^test_h13_w10c2_ndr_snmp_1440\b
+src/wevtapi.cpp                      ^test_h13_w10c2_ndr_snmp_1440\b
+src/taskschd_engine.cpp              ^test_h13_w10c2_ndr_snmp_1440\b
+src/wldap32.cpp                      ^test_h13_w10c2_ndr_snmp_1440\b
+tests/test_h13_w10c2_ndr_snmp_1440.c ^test_h13_w10c2_ndr_snmp_1440\b

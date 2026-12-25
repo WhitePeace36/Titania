@@ -2061,7 +2061,11 @@ static void session_abandon_locked(LdapSession *s, ULONG msgid)
     body.push_back(0x50);
     body.insert(body.end(), op.begin(), op.end());
     if (!ber_wrap_constructed(wire, 0x30, body)) return;
-    if (s->use_udp) { send(s->sock, wire.data(), wire.size(), MSG_NOSIGNAL); return; }
+    if (s->use_udp) {
+        ssize_t n;
+        do { n = send(s->sock, wire.data(), wire.size(), MSG_NOSIGNAL); } while (n < 0 && errno == EINTR);
+        return;
+    }
     if (s->out.size() > 65536) return;   /* (a server that has stopped reading) */
     s->out.insert(s->out.end(), wire.begin(), wire.end());
     if (!s->writer && !s->exclusive && session_flush_out_locked(s) < 0) session_close_transport_locked(s);
@@ -2149,7 +2153,8 @@ static int64_t session_resend_locked(LdapSession *s, int64_t now, int64_t until)
     for (auto &[id, w] : s->waiting) {
         if (!w.tries || w.done || session_gone_locked(s, w.gen)) continue;   /* (a new connection may be to another server) */
         if (now >= w.resend_at) {
-            send(s->sock, w.wire.data(), w.wire.size(), MSG_NOSIGNAL);
+            ssize_t n;
+            do { n = send(s->sock, w.wire.data(), w.wire.size(), MSG_NOSIGNAL); } while (n < 0 && errno == EINTR);
             w.tries--;
             w.resend_at = now + w.resend_ms;
         }
