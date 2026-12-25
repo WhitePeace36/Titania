@@ -9,6 +9,7 @@
 #include "com.h"
 #include "snap_enum.h"
 #include "util/com_alloc.h"
+#include "util/guest_probe.h"
 #include "util/reg_list.h"
 #include <string>
 #include <vector>
@@ -89,7 +90,7 @@ ustr category_path(const GUID &id) { return u"Component Categories\\" + str(id);
 ustr class_path(const GUID &clsid, const char16_t *type) { return u"CLSID\\" + str(clsid) + u"\\" + type; }
 constexpr const char16_t IMPLEMENTED[] = u"Implemented Categories", REQUIRED[] = u"Required Categories";
 HRESULT hr_of(LONG e) { return e ? (HRESULT)(0x80070000u | (DWORD)e) : S_OK; }
-bool among(const GUID &g, const GUID *list, ULONG n) { for (ULONG i = 0; i < n; i++) if (list[i] == g) return true; return false; }
+bool among(const GUID &g, const GUID *list, ULONG n) { for (ULONG i = 0; i < n; i++) if (memcmp(&list[i], &g, sizeof(GUID)) == 0) return true; return false; }
 
 /* the description for lcid, else for its language (default or neutral sublanguage) */
 HRESULT description(const Key &k, DWORD lcid, WCHAR *buf, DWORD bytes)
@@ -123,9 +124,14 @@ class CategoryMgr final : public ICatRegister, public ICatInformation {
     LONG refs_ = 1;
     static HRESULT class_categories(const GUID &clsid, const char16_t *type, ULONG n, const GUID *ids, bool add)
     {
+        GUID c;
+        if (!tt_probe_guid_ref(clsid, &c)) return E_POINTER;
         if (n && !ids) return E_INVALIDARG;
+        if (n && !tt_probe_read_array(ids, n, sizeof(GUID))) return E_POINTER;
         for (ULONG i = 0; i < n; i++) {
-            ustr path = class_path(clsid, type) + u"\\" + str(ids[i]);
+            GUID g;
+            memcpy(&g, ids + i, sizeof(g));
+            ustr path = class_path(c, type) + u"\\" + str(g);
             LONG e = add ? Key(path, true).err : delete_tree(path);
             if (e && (add || e != 2 /* ERROR_FILE_NOT_FOUND */)) return hr_of(e);
         }
@@ -133,25 +139,28 @@ class CategoryMgr final : public ICatRegister, public ICatInformation {
     }
     static HRESULT enum_guids(const std::vector<GUID> &v, tt::IUnknown **out)
     {
-        *out = new tt_snap::SnapEnum<GUID>(v, &IID_IEnumGUID);
-        return S_OK;
+        *out = new (std::nothrow) tt_snap::SnapEnum<GUID>(v, &IID_IEnumGUID);
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
     static HRESULT enum_class(const GUID &clsid, const char16_t *type, tt::IUnknown **out)
     {
-        if (!out) return E_POINTER;
-        *out = nullptr;
-        if (Key(u"CLSID\\" + str(clsid), false).err) return (HRESULT)0x80040154; /* REGDB_E_CLASSNOTREG */
-        return enum_guids(Key(class_path(clsid, type), false).guids(), out);
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        GUID c;
+        if (!tt_probe_guid_ref(clsid, &c)) return E_POINTER;
+        if (Key(u"CLSID\\" + str(c), false).err) return (HRESULT)0x80040154; /* REGDB_E_CLASSNOTREG */
+        return enum_guids(Key(class_path(c, type), false).guids(), out);
     }
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_IUnknown || *piid == IID_ICatRegister) *out = static_cast<ICatRegister *>(this);
-        else if (*piid == IID_ICatInformation) *out = static_cast<ICatInformation *>(this);
-        else { *out = nullptr; return E_NOINTERFACE; }
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        GUID g;
+        memcpy(&g, piid, sizeof(g));
+        if (g == IID_IUnknown || g == IID_ICatRegister) *out = static_cast<ICatRegister *>(this);
+        else if (g == IID_ICatInformation) *out = static_cast<ICatInformation *>(this);
+        else return E_NOINTERFACE;
         AddRef();
         return S_OK;
     }
@@ -165,16 +174,19 @@ public:
     HRESULT WINAPI RegisterCategories(ULONG n, CATEGORYINFO *ci) override
     {
         if (n && !ci) return E_INVALIDARG;
+        if (n && !tt_probe_read_array(ci, n, sizeof(CATEGORYINFO))) return E_POINTER;
         for (ULONG i = 0; i < n; i++) {
-            Key k(category_path(ci[i].catid), true);
+            CATEGORYINFO item;
+            memcpy(&item, ci + i, sizeof(item));
+            Key k(category_path(item.catid), true);
             if (k.err) return hr_of(k.err);
             char name[12];
             WCHAR wname[12];
-            snprintf(name, sizeof name, "%X", (unsigned)ci[i].lcid);
+            snprintf(name, sizeof name, "%X", (unsigned)item.lcid);
             for (int c = 0; c < 12; c++) wname[c] = (WCHAR)(unsigned char)name[c];
             DWORD len = 0;
-            while (len < 127 && ci[i].desc[len]) len++;
-            ustr text((const char16_t *)ci[i].desc, len);
+            while (len < 127 && item.desc[len]) len++;
+            ustr text((const char16_t *)item.desc, len);
             LONG e = adv<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, const void *, DWORD)>("RegSetValueExW")(k.k, wname, 0, 1 /* REG_SZ */, text.c_str(), (len + 1) * (DWORD)sizeof(WCHAR));
             if (e) return hr_of(e);
         }
@@ -183,7 +195,12 @@ public:
     HRESULT WINAPI UnRegisterCategories(ULONG n, GUID *ids) override
     {
         if (n && !ids) return E_INVALIDARG;
-        for (ULONG i = 0; i < n; i++) delete_tree(category_path(ids[i]));
+        if (n && !tt_probe_read_array(ids, n, sizeof(GUID))) return E_POINTER;
+        for (ULONG i = 0; i < n; i++) {
+            GUID g;
+            memcpy(&g, ids + i, sizeof(g));
+            delete_tree(category_path(g));
+        }
         return S_OK;
     }
     HRESULT WINAPI RegisterClassImplCategories(const GUID &c, ULONG n, GUID *ids) override { return class_categories(c, IMPLEMENTED, n, ids, true); }
@@ -192,7 +209,7 @@ public:
     HRESULT WINAPI UnRegisterClassReqCategories(const GUID &c, ULONG n, GUID *ids) override { return class_categories(c, REQUIRED, n, ids, false); }
     HRESULT WINAPI EnumCategories(DWORD lcid, tt::IUnknown **out) override
     {
-        if (!out) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         std::vector<CATEGORYINFO> v;
         for (const GUID &g : Key(u"Component Categories", false).guids()) {
             CATEGORYINFO ci = { g, lcid, {} };
@@ -205,8 +222,11 @@ public:
     HRESULT WINAPI GetCategoryDesc(const GUID &id, DWORD lcid, WCHAR **desc) override
     {
         if (!desc) return E_INVALIDARG;
+        if (!tt_mem_writable(desc, sizeof(*desc))) return E_POINTER;
         *desc = nullptr;
-        Key k(category_path(id), false);
+        GUID g;
+        if (!tt_probe_guid_ref(id, &g)) return E_POINTER;
+        Key k(category_path(g), false);
         if (k.err) return CAT_E_CATIDNOEXIST;
         WCHAR buf[128];
         if (HRESULT hr = description(k, lcid, buf, sizeof buf)) return hr;
@@ -219,6 +239,9 @@ public:
     HRESULT WINAPI EnumClassesOfCategories(ULONG nimpl, const GUID *impl, ULONG nreq, const GUID *req, tt::IUnknown **out) override
     {
         if (!nimpl || !out || (nimpl != (ULONG)-1 && !impl) || (nreq && nreq != (ULONG)-1 && !req)) return E_INVALIDARG;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        if (nimpl != (ULONG)-1 && !tt_probe_read_array(impl, nimpl, sizeof(GUID))) return E_POINTER;
+        if (nreq && nreq != (ULONG)-1 && !tt_probe_read_array(req, nreq, sizeof(GUID))) return E_POINTER;
         std::vector<GUID> v;
         for (const GUID &g : Key(u"CLSID", false).guids()) if (class_matches(g, nimpl, impl, nreq, req)) v.push_back(g);
         return enum_guids(v, out);
@@ -227,14 +250,20 @@ public:
     {
         if (!nimpl) return E_INVALIDARG;
         if ((nimpl != (ULONG)-1 && !impl) || (nreq && nreq != (ULONG)-1 && !req)) return E_POINTER;
-        return class_matches(clsid, nimpl, impl, nreq, req) ? S_OK : S_FALSE;
+        GUID c;
+        if (!tt_probe_guid_ref(clsid, &c)) return E_POINTER;
+        if (nimpl != (ULONG)-1 && !tt_probe_read_array(impl, nimpl, sizeof(GUID))) return E_POINTER;
+        if (nreq && nreq != (ULONG)-1 && !tt_probe_read_array(req, nreq, sizeof(GUID))) return E_POINTER;
+        return class_matches(c, nimpl, impl, nreq, req) ? S_OK : S_FALSE;
     }
     HRESULT WINAPI EnumImplCategoriesOfClass(const GUID &clsid, tt::IUnknown **out) override { return enum_class(clsid, IMPLEMENTED, out); }
     HRESULT WINAPI EnumReqCategoriesOfClass(const GUID &clsid, tt::IUnknown **out) override { return enum_class(clsid, REQUIRED, out); }
 };
 HRESULT create_category_mgr(const GUID &iid, void **out)
 {
-    auto *m = new CategoryMgr;
+    if (!tt_probe_out_ptr(out)) return E_POINTER;
+    auto *m = new (std::nothrow) CategoryMgr;
+    if (!m) return E_OUTOFMEMORY;
     HRESULT hr = static_cast<ICatRegister *>(m)->QueryInterface(iid, out);
     static_cast<ICatRegister *>(m)->Release();
     return hr;
@@ -247,14 +276,17 @@ class ResetEvent final : public ISynchronize, public ISynchronizeHandle {
 public:
     ResetEvent() : h_(((HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *))tt_builtin_lookup("kernel32", "CreateEventW"))(nullptr, TRUE, FALSE, nullptr)) {}
     ~ResetEvent() { if (h_) call("CloseHandle"); }
+    bool valid() const { return h_ != nullptr; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_IUnknown || *piid == IID_ISynchronize) *out = static_cast<ISynchronize *>(this);
-        else if (*piid == IID_ISynchronizeHandle) *out = static_cast<ISynchronizeHandle *>(this);
-        else { *out = nullptr; return E_NOINTERFACE; }
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        GUID g;
+        memcpy(&g, piid, sizeof(g));
+        if (g == IID_IUnknown || g == IID_ISynchronize) *out = static_cast<ISynchronize *>(this);
+        else if (g == IID_ISynchronizeHandle) *out = static_cast<ISynchronizeHandle *>(this);
+        else return E_NOINTERFACE;
         AddRef();
         return S_OK;
     }
@@ -272,11 +304,18 @@ public:
     }
     HRESULT WINAPI Signal() override { return call("SetEvent") ? S_OK : E_FAIL; }
     HRESULT WINAPI Reset() override { return call("ResetEvent") ? S_OK : E_FAIL; }
-    HRESULT WINAPI GetHandle(HANDLE *h) override { if (!h) return E_POINTER; *h = h_; return S_OK; }
+    HRESULT WINAPI GetHandle(HANDLE *h) override { if (!tt_probe_write_obj(h)) return E_POINTER; *h = h_; return S_OK; }
 };
 HRESULT create_reset_event(const GUID &iid, void **out)
 {
-    auto *e = new ResetEvent;
+    if (!tt_probe_out_ptr(out)) return E_POINTER;
+    auto *e = new (std::nothrow) ResetEvent;
+    if (!e) return E_OUTOFMEMORY;
+    if (!e->valid()) {
+        DWORD err = tt_get_last_error();
+        static_cast<ISynchronize *>(e)->Release();
+        return err ? hr_of(err) : E_OUTOFMEMORY;
+    }
     HRESULT hr = static_cast<ISynchronize *>(e)->QueryInterface(iid, out);
     static_cast<ISynchronize *>(e)->Release();
     return hr;

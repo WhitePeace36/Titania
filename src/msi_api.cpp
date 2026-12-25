@@ -68,7 +68,8 @@ UINT handle_close_all()
 static thread_local Ptr<Record> last_error_rec;
 void set_last_error_record(int code, const std::vector<ustr> &args)
 {
-    Ptr<Record> r(new Record(args.size() + 1));
+    Ptr<Record> r(new (std::nothrow) Record(args.size() + 1));
+    if (!r) { last_error_rec = Ptr<Record>(); return; }
     r->f[1] = Field::of(code);
     for (size_t i = 0; i < args.size(); i++) r->f[i + 2] = Field::of(args[i]);
     last_error_rec = std::move(r);
@@ -108,7 +109,8 @@ static UINT open_database(const ustr &path, const WCHAR *persist, DWORD *ph)
         if (mode > 4) return ERROR_INVALID_PARAMETER;
     } else { out = wz(persist); mode = 1; }
     if (path.empty()) return ERROR_INVALID_PARAMETER;
-    Ptr<Database> db(new Database());
+    Ptr<Database> db(new (std::nothrow) Database());
+    if (!db) return 14 /* ERROR_OUTOFMEMORY */;
     UINT r = db->open(path, mode, out);
     if (r) return r;
     /* MSIDBOPEN_PATCHFILE: a patch package (a new one is made as one) */
@@ -170,7 +172,8 @@ static UINT open_view(DWORD hdb, const ustr &q, DWORD *ph)
     if (DWORD rh = remote_of(hdb, O_DB)) return r_open_view(rh, q, ph);
     Ptr<Database> db = db_of(hdb);
     if (!db) return ERROR_INVALID_HANDLE;
-    Ptr<View> v(new View());
+    Ptr<View> v(new (std::nothrow) View());
+    if (!v) return 14 /* ERROR_OUTOFMEMORY */;
     v->db = db;
     UINT r;
     {
@@ -417,7 +420,8 @@ static UINT primary_keys(DWORD hdb, const ustr &table, DWORD *phrec)
         /* the catalog tables are not tables of the database to it (Win11 26100: _Tables is ERROR_INVALID_TABLE) */
         Table *t = table == u"_Tables" || table == u"_Columns" ? nullptr : db->table(table);
         if (!t) return E_INVALID_TABLE;
-        r = Ptr<Record>(new Record(t->nkeys()));
+        r = Ptr<Record>(new (std::nothrow) Record(t->nkeys()));
+        if (!r) return 14 /* ERROR_OUTOFMEMORY */;
         r->f[0] = Field::of(table);
         UINT k = 1;
         for (auto &c : t->cols) if (c.type & T_KEY) r->f[k++] = Field::of(c.name);
@@ -737,9 +741,10 @@ static UINT get_suminfo(DWORD hdb, const ustr &path, UINT updates, DWORD *ph)
 {
     if (!ph) return ERROR_INVALID_PARAMETER;
     *ph = 0;
-    Ptr<SumInfoObj> s(new SumInfoObj());
-    s->updates = updates;
     if (DWORD rh = remote_of(hdb, O_DB)) return r_suminfo(rh, updates, ph);
+    Ptr<SumInfoObj> s(new (std::nothrow) SumInfoObj());
+    if (!s) return 14 /* ERROR_OUTOFMEMORY */;
+    s->updates = updates;
     if (hdb) {
         Ptr<Database> db = db_of(hdb);
         if (!db) return ERROR_INVALID_HANDLE;
@@ -752,7 +757,8 @@ static UINT get_suminfo(DWORD hdb, const ustr &path, UINT updates, DWORD *ph)
         if (!s->si) return 14 /* ERROR_OUTOFMEMORY */;
     } else {
         if (path.empty()) return 1619 /* ERROR_INSTALL_PACKAGE_OPEN_FAILED */;
-        Ptr<Database> db(new Database());
+        Ptr<Database> db(new (std::nothrow) Database());
+        if (!db) return 14 /* ERROR_OUTOFMEMORY */;
         UINT r = db->open(path, updates ? 1 : 0, ustr());
         if (r == E_INSTALL_PACKAGE_INVALID) {
             /* MsiGetSummaryInformation(0, path, ...) also works on raw CFB files (.mst/.msp) without _StringPool */

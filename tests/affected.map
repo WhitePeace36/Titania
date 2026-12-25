@@ -13098,3 +13098,12 @@ src/winrt_net.cpp                    ^test_h11_w3b_vhd_net_1440\b
 src/winrt.cpp                        ^test_h11_w3b_vhd_net_1440\b
 src/shlwapi_assoc.cpp                ^test_h11_w3b_vhd_net_1440\b
 tests/test_h11_w3b_vhd_net_1440.c    ^test_h11_w3b_vhd_net_1440\b
+# test_h11_w3a_msi_ole_1440: Hunt-11 Wave 3A (H11O-8 msi/ole32 nothrow allocs, H11O-12 comcat/ole32 probes)
+src/msi_api.cpp                      ^test_h11_w3a_msi_ole_1440\b
+src/msi_db.cpp                       ^test_h11_w3a_msi_ole_1440\b
+src/msi_ext.cpp                      ^test_h11_w3a_msi_ole_1440\b
+src/msi_patch.cpp                    ^test_h11_w3a_msi_ole_1440\b
+src/ole32_comcat.cpp                 ^test_h11_w3a_msi_ole_1440\b
+src/ole32_ext.cpp                    ^test_h11_w3a_msi_ole_1440\b
+src/ole32_ole.cpp                    ^test_h11_w3a_msi_ole_1440\b
+tests/test_h11_w3a_msi_ole_1440.c    ^test_h11_w3a_msi_ole_1440\b

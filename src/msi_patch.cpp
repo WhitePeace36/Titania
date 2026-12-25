@@ -22,6 +22,7 @@
 #include "msi.h"
 #include "util/endian.h"
 #include <algorithm>
+#include <new>
 #include <set>
 #include <sys/stat.h>
 
@@ -90,7 +91,8 @@ bool read_suminfo(const Storage &stg, const StgStreams &ss, SummaryInfo &si)
 ustr db_property(Database *db, const char *name)
 {
     if (!db->has_table(u"Property")) return ustr();
-    Ptr<Record> prm(new Record(1));
+    Ptr<Record> prm(new (std::nothrow) Record(1));
+    if (!prm) return ustr();
     prm->f[1] = Field::of(S(name));
     std::vector<Ptr<Record>> rows;
     if (db->run_locked(u"SELECT `Value` FROM `Property` WHERE `Property` = ?", prm.get(), &rows) || rows.empty()) return ustr();
@@ -597,7 +599,8 @@ UINT patch_open(const ustr &path, PatchFile &pf)
 {
     pf = PatchFile();
     pf.path = path;
-    Ptr<Database> db(new Database());
+    Ptr<Database> db(new (std::nothrow) Database());
+    if (!db) return 14 /* ERROR_OUTOFMEMORY */;
     UINT r = db->open(path, 0, ustr());
     if (r == E_OPEN_FAILED) return E_PATCH_PACKAGE_OPEN_FAILED;
     if (r || memcmp(db->clsid, CLSID_MSI_PATCH, 16) || !db->suminfo) return E_PATCH_PACKAGE_INVALID;
@@ -748,7 +751,8 @@ static UINT apply_patch(Package *p, const PatchFile &pf, const ustr &path, bool 
             Row &row = *added[k];
             int last = row.v[cl].integer();
             for (; fi < files.size() && (files[fi].first <= last || k + 1 == added.size()); fi++) {
-                Ptr<Record> prm(new Record(2));
+                Ptr<Record> prm(new (std::nothrow) Record(2));
+                if (!prm) return 14 /* ERROR_OUTOFMEMORY */;
                 prm->f[1] = Field::of(next); prm->f[2] = Field::of(files[fi].second);
                 db->run_locked(u"UPDATE `File` SET `Sequence` = ? WHERE `File` = ?", prm.get(), nullptr);
                 next++;

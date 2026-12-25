@@ -1099,29 +1099,38 @@ UINT begin_tx_impl(const ustr &name, DWORD attrs, DWORD *ph_tx, HANDLE *ph_event
     *ph_tx = 0;
     *ph_event = nullptr;
 
-    tt::ScopedLock l(tx_lock);
-    if (active_tx) return E_INSTALL_ALREADY_RUNNING;
+    DWORD h = 0;
+    HANDLE ev = nullptr;
+    {
+        tt::ScopedLock l(tx_lock);
+        if (active_tx) return E_INSTALL_ALREADY_RUNNING;
 
-    typedef HANDLE (WINAPI *cev_t)(void *, BOOL, BOOL, const WCHAR *);
-    auto create_ev = api<cev_t>("kernel32", "CreateEventW");
-    HANDLE ev = create_ev ? create_ev(nullptr, TRUE, FALSE, nullptr) : nullptr;
-    if (!ev) return E_CREATE_FAILED;
-    HANDLE internal_ev = dup_event_handle(ev);
-    if (!internal_ev) {
-        close_win_handle(ev);
-        return E_CREATE_FAILED;
+        typedef HANDLE (WINAPI *cev_t)(void *, BOOL, BOOL, const WCHAR *);
+        auto create_ev = api<cev_t>("kernel32", "CreateEventW");
+        ev = create_ev ? create_ev(nullptr, TRUE, FALSE, nullptr) : nullptr;
+        if (!ev) return E_CREATE_FAILED;
+        HANDLE internal_ev = dup_event_handle(ev);
+        if (!internal_ev) {
+            close_win_handle(ev);
+            return E_CREATE_FAILED;
+        }
+
+        Transaction *tx = new (std::nothrow) Transaction();
+        if (!tx) {
+            close_win_handle(internal_ev);
+            close_win_handle(ev);
+            return 14 /* ERROR_OUTOFMEMORY */;
+        }
+        tx->name = name;
+        tx->attrs = attrs;
+        tx->owner_event = internal_ev;
+        tx->active = true;
+        tx->add_ref();
+        active_tx = tx;
+
+        h = handle_new(tx);
+        tx->release();
     }
-
-    Transaction *tx = new Transaction();
-    tx->name = name;
-    tx->attrs = attrs;
-    tx->owner_event = internal_ev;
-    tx->active = true;
-    tx->add_ref();
-    active_tx = tx;
-
-    DWORD h = handle_new(tx);
-    tx->release();
     *ph_tx = h;
     *ph_event = ev;
     return ERROR_SUCCESS;

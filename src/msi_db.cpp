@@ -15,6 +15,7 @@
 #include "util/str_conv.h"
 #include "util/save_beside.h"
 #include <algorithm>
+#include <new>
 #include <tuple>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -2185,7 +2186,8 @@ UINT sql_execute_locked(Database *db, Query &q, const Record *params, std::vecto
         std::unordered_set<ustr> seen;
         if (q.distinct) seen.reserve(rows.size() * 2 + 8);
         for (auto &tu : rows) {
-            Ptr<Record> rec(new Record(q.sel.size()));
+            Ptr<Record> rec(new (std::nothrow) Record(q.sel.size()));
+            if (!rec) return 14 /* ERROR_OUTOFMEMORY */;
             for (size_t i = 0; i < q.sel.size(); i++) {
                 const ColRef &c = q.sel[i];
                 if (c.literal) { rec->f[i + 1] = Field::of(c.name); continue; }

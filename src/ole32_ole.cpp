@@ -268,12 +268,14 @@ public:
             v.push_back(e);
         }
         for (size_t i = 1; i < v.size(); i++) for (size_t j = i; j && v[j].id < v[j - 1].id; j--) std::swap(v[j], v[j - 1]);   /* by verb number */
-        return new VerbEnum(std::move(v));
+        return new (std::nothrow) VerbEnum(std::move(v));
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumOLEVERB_ }); }
     HRESULT WINAPI Next(ULONG n, OLEVERB_ *out, ULONG *fetched) override
     {
         if (!out || (n > 1 && !fetched)) return E_INVALIDARG_;
+        if (n && !tt_probe_write_array(out, n, sizeof(OLEVERB_))) return E_POINTER_;
+        if (fetched && !tt_mem_writable(fetched, sizeof(*fetched))) return E_POINTER_;
         ULONG k = 0;
         for (; k < n && pos_ < v_.size(); k++, pos_++)
             out[k] = { v_[pos_].id, co_strdup((const WCHAR *)v_[pos_].name.c_str()), v_[pos_].flags, v_[pos_].attribs };
@@ -284,8 +286,7 @@ public:
     HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
     HRESULT WINAPI Clone(IEnumOLEVERB_ **out) override
     {
-        if (!out) return E_POINTER_;
-        *out = nullptr;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER_;
         VerbEnum *e = new (std::nothrow) VerbEnum(v_);
         if (!e) return E_OUTOFMEMORY_;
         e->pos_ = pos_;
@@ -297,13 +298,17 @@ public:
 static WINAPI HRESULT tt_OleRegEnumVerbs(const GUID *clsid, IEnumOLEVERB_ **out)
 {
     if (!clsid || !out) return E_INVALIDARG_;
+    if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER_;
     *out = nullptr;
+    GUID c;
+    if (!tt_probe_read_guid(clsid, &c)) return E_POINTER_;
     HKEY k;
-    if (open_clsid_key(*clsid, nullptr, 0x20019, &k)) return builtin_class(*clsid) ? OLEOBJ_E_NOVERBS : REGDB_E_CLASSNOTREG;
+    if (open_clsid_key(c, nullptr, 0x20019, &k)) return builtin_class(c) ? OLEOBJ_E_NOVERBS : REGDB_E_CLASSNOTREG;
     close_key(k);
-    if (open_clsid_key(*clsid, "Verb", 0x20019, &k)) return OLEOBJ_E_NOVERBS;
+    if (open_clsid_key(c, "Verb", 0x20019, &k)) return OLEOBJ_E_NOVERBS;
     VerbEnum *e = VerbEnum::from_key(k);
     close_key(k);
+    if (!e) return E_OUTOFMEMORY_;
     *out = e;
     return S_OK;
 }

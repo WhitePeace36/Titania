@@ -4034,16 +4034,21 @@ HRESULT tt_class_moniker_parse(const std::u16string &name, ULONG *eaten, IMonike
     GUID clsid;
     if ((s.size() - 36 - braces * 2 + 1) * sizeof(WCHAR) > 0x10000) return (HRESULT)0x800401E4;   /* what Load reads back */
     if (api<HRESULT (WINAPI *)(const WCHAR *, GUID *)>("ole32", "IIDFromString")((const WCHAR *)g.c_str(), &clsid) < 0) return (HRESULT)0x800401E4;
-    *out = new ClassMoniker(clsid, std::u16string(s.substr(36 + braces * 2)));
+    ClassMoniker *m = new (std::nothrow) ClassMoniker(clsid, std::u16string(s.substr(36 + braces * 2)));
+    if (!m) return E_OUTOFMEMORY;
+    *out = m;
     *eaten = (ULONG)total;
     return S_OK;
 }
 static WINAPI HRESULT tt_CreateClassMoniker(const GUID *clsid, IMoniker **out)
 {
     if (!out) return E_INVALIDARG;
+    if (!tt_mem_writable(out, sizeof *out)) return E_POINTER;
     *out = nullptr;
     if (!clsid) return E_INVALIDARG;
-    *out = new (std::nothrow) ClassMoniker(*clsid);
+    GUID c;
+    if (!tt_probe_read_guid(clsid, &c)) return E_POINTER;
+    *out = new (std::nothrow) ClassMoniker(c);
     return *out ? S_OK : E_OUTOFMEMORY;
 }
 static WINAPI HRESULT tt_CreateObjrefMoniker(tt::IUnknown *u, IMoniker **out)
