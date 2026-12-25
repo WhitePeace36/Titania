@@ -14,6 +14,7 @@
 #include "titania.h"
 #include "util/guest_probe.h"
 #include "util/host_clock.h"
+#include "util/str_conv.h"
 #include "util/time64.h"
 #include "netapi32_internal.h"
 #include <algorithm>
@@ -2102,11 +2103,8 @@ struct LSA_FOREST_TRUST_INFORMATION_ {
     LSA_FOREST_TRUST_RECORD_ **Entries;
 };
 
-static WINAPI DWORD tt_DsValidateSubnetName(LPCWSTR subnet_name)
+static DWORD ds_validate_subnet_u16(const std::u16string &s)
 {
-    if (!subnet_name) return ERROR_INVALID_NAME;
-    std::u16string s;
-    if (!read_guest_wstr(subnet_name, s, 256)) return ERROR_NOACCESS;
     size_t slash = s.find(u'/');
     if (slash == std::u16string::npos || slash == 0 || slash + 1 >= s.size())
         return ERROR_INVALID_NAME;
@@ -2148,6 +2146,14 @@ static WINAPI DWORD tt_DsValidateSubnetName(LPCWSTR subnet_name)
         if (!ok) return ERROR_INVALID_NAME;
     }
     return NERR_Success_;
+}
+
+static WINAPI DWORD tt_DsValidateSubnetName(LPCWSTR subnet_name)
+{
+    if (!subnet_name) return ERROR_INVALID_NAME;
+    std::u16string s;
+    if (!read_guest_wstr(subnet_name, s, 256)) return ERROR_NOACCESS;
+    return ds_validate_subnet_u16(s);
 }
 
 static WINAPI DWORD tt_DsGetForestTrustInformationW(LPCWSTR server_name, LPCWSTR trusted_domain_name,
@@ -3147,24 +3153,22 @@ static WINAPI DWORD tt_NetpAccessCheck(LPVOID sd, DWORD desired_access, LPVOID g
         tt_cached_builtin(&s_check, "ntdll", "NtAccessCheck");
     auto close_h = (LONG (WINAPI *)(HANDLE))tt_cached_builtin(&s_close, "ntdll", "NtClose");
     if (!open_tok || !check || !close_h) return ERR_GEN_FAILURE_;
-    HANDLE tok = nullptr;
-    LONG st = open_tok((HANDLE)(LONG_PTR)-2 /* NtCurrentThread */, 0x0008 /* TOKEN_QUERY */, TRUE, &tok);
+    struct NetpAcScratch {
+        HANDLE tok;
+        alignas(8) BYTE privs[512];
+        ULONG priv_len;
+        DWORD granted;
+        LONG access_status;
+    };
+    tt::GuestScratch<NetpAcScratch> sc;
+    if (!sc) return ERROR_NOT_ENOUGH_MEMORY;
+    LONG st = open_tok((HANDLE)(LONG_PTR)-2 /* NtCurrentThread */, 0x0008 /* TOKEN_QUERY */, TRUE, &sc->tok);
     if (st < 0) return tt_NetpNtStatusToApiStatus(st);
-    alignas(8) BYTE privs[512];
-    ULONG priv_len = sizeof privs;
-    DWORD granted = 0;
-    LONG access_status = 0;
-    st = check(sd, tok, desired_access, generic_mapping, privs, &priv_len, &granted, &access_status);
-    close_h(tok);
+    sc->priv_len = sizeof sc->privs;
+    st = check(sd, sc->tok, desired_access, generic_mapping, sc->privs, &sc->priv_len, &sc->granted, &sc->access_status);
+    close_h(sc->tok);
     if (st < 0) return tt_NetpNtStatusToApiStatus(st);
-    return access_status < 0 ? (DWORD)ERROR_ACCESS_DENIED : (DWORD)NERR_Success_;
-}
-
-static void init_ustr(LSA_UNICODE_STRING_ &u, const std::u16string &s)
-{
-    u.Length = (USHORT)(s.size() * sizeof(WCHAR));
-    u.MaximumLength = u.Length;
-    u.Buffer = (WCHAR *)s.c_str();
+    return sc->access_status < 0 ? (DWORD)ERROR_ACCESS_DENIED : (DWORD)NERR_Success_;
 }
 
 /* An RPC server routine: impersonates the RPC client for NtAccessCheckAndAuditAlarm and reverts; outside an
@@ -3172,7 +3176,7 @@ static void init_ustr(LSA_UNICODE_STRING_ &u, const std::u16string &s)
 static WINAPI DWORD tt_NetpAccessCheckAndAudit(LPCWSTR subsystem, LPCWSTR object_type, LPVOID sd,
     DWORD desired_access, LPVOID generic_mapping)
 {
-    std::u16string sub, type, none;
+    std::u16string sub, type;
     if (!read_guest_wstr(subsystem, sub, 0x7FFE) || !read_guest_wstr(object_type, type, 0x7FFE)) return ERROR_NOACCESS;
     static void *s_imp, *s_rev, *s_check;
     auto imp = (LONG (WINAPI *)(void *))tt_cached_builtin(&s_imp, "rpcrt4", "RpcImpersonateClient");
@@ -3183,15 +3187,28 @@ static WINAPI DWORD tt_NetpAccessCheckAndAudit(LPCWSTR subsystem, LPCWSTR object
     if (!imp || !rev || !check) return ERR_GEN_FAILURE_;
     LONG rpc = imp(nullptr);
     if (rpc != 0) return (DWORD)rpc;
-    LSA_UNICODE_STRING_ usub, utype, uname;
-    init_ustr(usub, sub);
-    init_ustr(utype, type);
-    init_ustr(uname, none);
-    DWORD granted = 0;
-    LONG access_status = 0;
-    BOOLEAN on_close = FALSE;
-    LONG st = check(&usub, nullptr, &utype, &uname, sd, desired_access, generic_mapping, FALSE,
-                    &granted, &access_status, &on_close);
+    struct AuditScratch {
+        LSA_UNICODE_STRING_ usub, utype, uname;
+        DWORD granted;
+        LONG access_status;
+        BOOLEAN on_close;
+    };
+    const size_t sub_bytes = sub.size() * sizeof(WCHAR);
+    const size_t type_bytes = type.size() * sizeof(WCHAR);
+    auto *raw = (BYTE *)tt_heap_alloc(sizeof(AuditScratch) + sub_bytes + type_bytes + 2 * sizeof(WCHAR), true);
+    if (!raw) { rev(); return ERROR_NOT_ENOUGH_MEMORY; }
+    auto *sc = (AuditScratch *)raw;
+    WCHAR *sub_buf = (WCHAR *)(raw + sizeof(AuditScratch));
+    WCHAR *type_buf = sub_buf + sub.size() + 1;
+    if (sub_bytes) memcpy(sub_buf, sub.data(), sub_bytes);
+    if (type_bytes) memcpy(type_buf, type.data(), type_bytes);
+    sc->usub = { (USHORT)sub_bytes, (USHORT)sub_bytes, sub_buf };
+    sc->utype = { (USHORT)type_bytes, (USHORT)type_bytes, type_buf };
+    sc->uname = { 0, 0, nullptr };
+    LONG st = check(&sc->usub, nullptr, &sc->utype, &sc->uname, sd, desired_access, generic_mapping, FALSE,
+                    &sc->granted, &sc->access_status, &sc->on_close);
+    LONG access_status = sc->access_status;
+    tt_heap_free(raw);
     rev();
     if (st < 0) return tt_NetpNtStatusToApiStatus(st);
     return access_status < 0 ? tt_NetpNtStatusToApiStatus(access_status) : (DWORD)NERR_Success_;
@@ -3764,11 +3781,7 @@ static WINAPI DWORD tt_DsValidateSubnetNameA(const char *subnet)
     if (!subnet) return 1212u /* ERROR_INVALID_DOMAINNAME */;
     std::string s;
     if (!read_guest_astr(subnet, s, 256)) return ERROR_NOACCESS;
-    WCHAR *w = tt_a2w(s.c_str(), -1, 65001);
-    if (!w) return ERROR_NOT_ENOUGH_MEMORY;
-    DWORD r = tt_DsValidateSubnetName(w);
-    free(w);
-    return r;
+    return ds_validate_subnet_u16(tt_acp_to_u16(s));
 }
 
 /* Internal Netlogon / Domain RPC APIs (I_Ds* / I_Net*) */

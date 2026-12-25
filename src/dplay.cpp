@@ -20,6 +20,8 @@
 #include "titania.h"
 #include "util/url_pct.h"
 #include "util/ascii.h"
+#include "util/code_ptr.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/poll_eintr.h"
@@ -318,10 +320,10 @@ static HRESULT dp8addr_add_comp_locked(DP8AddressObj *o, const std::string &name
     } else if (type == DPNA_DATATYPE_STRING_ANSI_) {
         size_t n = strnlen((const char *)data, sz);
         if (n + 1 != sz) return E_INVALIDARG;
-        std::string a((const char *)data, n);
-        auto wv = utf8_to_wvec(a);
-        buf.resize(wv.size() * sizeof(WCHAR));
-        memcpy(buf.data(), wv.data(), buf.size());
+        std::u16string u16 = tt_acp_to_u16((const char *)data, n);
+        buf.resize((u16.size() + 1) * sizeof(WCHAR));
+        if (!u16.empty()) memcpy(buf.data(), u16.data(), u16.size() * sizeof(WCHAR));
+        memset(buf.data() + u16.size() * sizeof(WCHAR), 0, sizeof(WCHAR));
         type = DPNA_DATATYPE_STRING_;
     } else if (type == DPNA_DATATYPE_DWORD_) {
         if (sz != sizeof(DWORD)) return E_INVALIDARG;
@@ -474,6 +476,7 @@ static HRESULT WINAPI dp8addr_BuildFromURLA(DP8AddressObj *self, char *url)
 {
     std::string u;
     if (!read_safe_astr(url, 8192, u)) return E_POINTER;
+    u = tt_u16_to_utf8(tt_acp_to_u16(u));
     tt::ScopedLock l(self->mtx);
     return dp8addr_parse_url_locked(self, u);
 }
@@ -550,6 +553,7 @@ static HRESULT WINAPI dp8addr_GetURLA(DP8AddressObj *self, char *buf, DWORD *pNu
     if (!buf && *pNumChars) return E_POINTER;
     std::string url;
     { tt::ScopedLock l(self->mtx); url = dp8addr_build_url_locked(self); }
+    url = tt_u16_to_acp(tt_utf8_to_u16(url));
     DWORD need = (DWORD)url.size() + 1u;
     DWORD have = *pNumChars;
     *pNumChars = need;
@@ -1128,7 +1132,7 @@ static HRESULT WINAPI dp8net_Close(DP8NetObj *self, DWORD)
         self->async_ops.clear();
         dp8_host_unregister(self);
     }
-    if (was_hosting && handler) {
+    if (was_hosting && handler && tt_code_callable((const void *)handler)) {
         DPNMSG_DESTROY_PLAYER_ dp = { sizeof(dp), 1, nullptr, 1 /* DPNDESTROYPLAYERREASON_NORMAL */ };
         tt::AppCall app;
         handler(uctx, 0xFFFF0009u /* DPN_MSGID_DESTROY_PLAYER */, &dp);
@@ -1231,7 +1235,7 @@ static HRESULT WINAPI dp8net_CancelAsync(DP8NetObj *s, DWORD hAsyncHandle, DWORD
             s->async_ops.clear();
         }
     }
-    if (handler) {
+    if (handler && tt_code_callable((const void *)handler)) {
         for (const auto &kv : cancelled) {
             DPNMSG_ASYNC_OP_COMPLETE_ msg = {
                 sizeof(msg), kv.first, kv.second, (HRESULT)0x80158650 /* DPNERR_USERCANCEL */
@@ -1284,7 +1288,7 @@ static HRESULT WINAPI dp8net_EnumHosts(DP8NetObj *s, void *pAppDesc, void *pHost
             break;
         }
     }
-    if (match_desc.valid && handler) {
+    if (match_desc.valid && handler && tt_code_callable((const void *)handler)) {
         match_desc.fixup();
         DP8AddressObj *sender = dp8addr_create_obj();
         DP8AddressObj *dev = dp8addr_create_obj();
@@ -1339,7 +1343,7 @@ static HRESULT WINAPI dp8net_ConnectClient(DP8NetObj *s, const void *pAppDesc, v
         if (!tt_mem_writable(phAsyncHandle, sizeof(DWORD))) return E_POINTER;
         *phAsyncHandle = op;
     }
-    if (handler && tt_mem_readable((const void *)handler, 1)) {
+    if (handler && tt_code_callable((const void *)handler)) {
         DPNMSG_CONNECT_COMPLETE_ cc = {};
         cc.dwSize = sizeof(cc);
         cc.hAsyncOp = sync ? 0 : op;
@@ -1386,7 +1390,7 @@ static HRESULT WINAPI dp8net_Host(DP8NetObj *s, const void *app, void **rgpDevic
             g_dp8_hosts.push_back({ s, ag, host_port, std::move(deep) });
         }
     }
-    if (handler) {
+    if (handler && tt_code_callable((const void *)handler)) {
         DPNMSG_CREATE_PLAYER_ cp = { sizeof(cp), 1, nullptr };
         tt::AppCall app;
         handler(uctx, 0xFFFF0007u /* DPN_MSGID_CREATE_PLAYER */, &cp);
@@ -4912,9 +4916,12 @@ static HRESULT WINAPI dpws_SendEx(void *)         { return DP_OK_; }
 static HRESULT WINAPI tt_SPInit(SPINITDATA_ *lpspData)
 {
     if (!lpspData || !tt_mem_writable(lpspData, sizeof(SPINITDATA_))) return E_INVALIDARG;
-    if (!lpspData->lpGuid || !tt_mem_readable(lpspData->lpGuid, sizeof(GUID))) return E_INVALIDARG;
-    if (!tt_guid_eq(*lpspData->lpGuid, DPSPGUID_TCPIP_)) return DPERR_UNAVAILABLE_;
-    if (!lpspData->lpCB || !tt_mem_writable(lpspData->lpCB, sizeof(DWORD) * 2 + sizeof(void *) * 3))
+    SPINITDATA_ sp = {};
+    if (!tt_peek_copy(&sp, lpspData, sizeof(sp))) return E_INVALIDARG;
+    GUID guid = {};
+    if (!sp.lpGuid || !tt_peek_copy(&guid, sp.lpGuid, sizeof(guid))) return E_INVALIDARG;
+    if (!tt_guid_eq(guid, DPSPGUID_TCPIP_)) return DPERR_UNAVAILABLE_;
+    if (!sp.lpCB || !tt_mem_writable(sp.lpCB, sizeof(DWORD) * 2 + sizeof(void *) * 3))
         return E_INVALIDARG;
 
     /* Initialize Winsock 2.0 (MAKEWORD(2, 0) = 0x0002) via ws2_32 */
@@ -4924,12 +4931,13 @@ static HRESULT WINAPI tt_SPInit(SPINITDATA_ *lpspData)
         if (wsa_startup(0x0002, wsadata) != 0) return DPERR_UNAVAILABLE_;
     }
 
-    DPSP_SPCALLBACKS_ *cb = lpspData->lpCB;
-    DWORD cb_sz = cb->dwSize;
+    DPSP_SPCALLBACKS_ *cb = sp.lpCB;
+    DWORD cb_sz = 0;
+    if (!tt_peek_copy(&cb_sz, &cb->dwSize, sizeof(cb_sz))) return E_INVALIDARG;
     auto set_cb = [&](size_t off, void *fn) {
         if (cb_sz == 0 || off + sizeof(void *) <= cb_sz) {
             if (tt_mem_writable((BYTE *)cb + off, sizeof(void *)))
-                memcpy((BYTE *)cb + off, &fn, sizeof(void *));
+                tt_poke_copy((BYTE *)cb + off, &fn, sizeof(void *));
         }
     };
     set_cb(offsetof(DPSP_SPCALLBACKS_, EnumSessions), (void *)dpws_EnumSessions);
@@ -4946,15 +4954,20 @@ static HRESULT WINAPI tt_SPInit(SPINITDATA_ *lpspData)
     set_cb(offsetof(DPSP_SPCALLBACKS_, ShutdownEx),   (void *)dpws_ShutdownEx);
     set_cb(offsetof(DPSP_SPCALLBACKS_, SendEx),       (void *)dpws_SendEx);
 
-    if (lpspData->lpISP && tt_mem_readable(lpspData->lpISP, sizeof(void *)) &&
-        lpspData->lpISP->lpVtbl && tt_mem_readable(lpspData->lpISP->lpVtbl, sizeof(IDirectPlaySPVtbl_)) &&
-        lpspData->lpISP->lpVtbl->SetSPData) {
-        struct { void *lpISP; DWORD flags; } spdata = { lpspData->lpISP, 0 };
-        lpspData->lpISP->lpVtbl->SetSPData(lpspData->lpISP, &spdata, sizeof(spdata), 2 /* DPSET_LOCAL */);
+    if (sp.lpISP) {
+        IDirectPlaySPVtbl_ *vtbl = nullptr;
+        IDirectPlaySPVtbl_ vtbl_snap = {};
+        if (tt_peek_copy(&vtbl, &sp.lpISP->lpVtbl, sizeof(vtbl)) && vtbl &&
+            tt_peek_copy(&vtbl_snap, vtbl, sizeof(vtbl_snap)) &&
+            vtbl_snap.SetSPData && tt_code_callable((const void *)vtbl_snap.SetSPData)) {
+            struct { void *lpISP; DWORD flags; } spdata = { sp.lpISP, 0 };
+            tt::AppCall app;
+            vtbl_snap.SetSPData(sp.lpISP, &spdata, sizeof(spdata), 2 /* DPSET_LOCAL */);
+        }
     }
 
-    lpspData->dwSPHeaderSize = 20; /* sizeof(DPSP_MSG_HEADER) */
-    lpspData->dwSPVersion    = 0x00060000u;
+    tt_poke(&lpspData->dwSPHeaderSize, (DWORD)20); /* sizeof(DPSP_MSG_HEADER) */
+    tt_poke(&lpspData->dwSPVersion, (DWORD)0x00060000u);
     __atomic_add_fetch(&gdwDPlaySPRefCount, 1, __ATOMIC_ACQ_REL);
     return DP_OK_;
 }
@@ -4978,7 +4991,7 @@ static HRESULT WINAPI tt_DirectPlayCreate(const GUID *lpGUID, void **lplpDP, voi
 
 static HRESULT WINAPI tt_DirectPlayEnumerateA(void *lpEnumCallback, void *lpContext)
 {
-    if (!lpEnumCallback) return E_INVALIDARG;
+    if (!lpEnumCallback || !tt_code_callable(lpEnumCallback)) return E_INVALIDARG;
     typedef BOOL (WINAPI *DpEnumCbA)(const GUID *, char *, DWORD, DWORD, void *);
     char name[] = "Internet TCP/IP Connection For DirectPlay";
     { tt::AppCall app; ((DpEnumCbA)lpEnumCallback)(&DPSPGUID_TCPIP_, name, 6, 0, lpContext); }
@@ -4987,7 +5000,7 @@ static HRESULT WINAPI tt_DirectPlayEnumerateA(void *lpEnumCallback, void *lpCont
 
 static HRESULT WINAPI tt_DirectPlayEnumerateW(void *lpEnumCallback, void *lpContext)
 {
-    if (!lpEnumCallback) return E_INVALIDARG;
+    if (!lpEnumCallback || !tt_code_callable(lpEnumCallback)) return E_INVALIDARG;
     typedef BOOL (WINAPI *DpEnumCbW)(const GUID *, WCHAR *, DWORD, DWORD, void *);
     char16_t name[] = u"Internet TCP/IP Connection For DirectPlay";
     { tt::AppCall app; ((DpEnumCbW)lpEnumCallback)(&DPSPGUID_TCPIP_, (WCHAR *)name, 6, 0, lpContext); }

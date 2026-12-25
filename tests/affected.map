@@ -13866,3 +13866,10 @@ src/mfsession.cpp                    ^test_sib_com_media_1440\b
 src/mftransform.cpp                  ^test_sib_com_media_1440\b
 src/mfengine.cpp                     ^test_sib_com_media_1440\b
 tests/test_sib_com_media_1440.c      ^test_sib_com_media_1440\b
+# test_sib_net_http_1440: Networking siblings (SIB-BA-06/18/19/20/26, LT-C1-03, LT-C2-05/07, LT-C3-04, SIB-ACP-3/5)
+src/winhttp.cpp                      ^test_sib_net_http_1440\b
+src/ws2_32_ext.cpp                   ^test_sib_net_http_1440\b
+src/netapi32_ext.cpp                 ^test_sib_net_http_1440\b
+src/dplay.cpp                        ^test_sib_net_http_1440\b
+src/rasapi32.cpp                     ^test_sib_net_http_1440\b
+tests/test_sib_net_http_1440.c       ^test_sib_net_http_1440\b

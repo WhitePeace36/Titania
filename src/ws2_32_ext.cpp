@@ -1,5 +1,6 @@
 /* ws2_32_ext.cpp: extension functions (AcceptEx & co, WSAIoctl), WSAEventSelect, the catalog (split from ws2_32.cpp) */
 #include "ws2_32_internal.h"
+#include "util/code_ptr.h"
 #include "util/guest_array.h"
 #include "util/unwind_undo.h"
 #include "util/win_id.h"
@@ -1495,10 +1496,13 @@ static WINAPI DWORD tt_ProcessSocketNotifications(HANDLE iocp, uint32_t reg_cnt,
     static void *gqcse_slot;
     auto gqcse = (gqcse_t)tt_cached_builtin(&gqcse_slot, "kernel32", "GetQueuedCompletionStatusEx");
     if (!gqcse) return ERROR_PROC_NOT_FOUND;
-    ULONG removed = 0;
-    if (gqcse(iocp, entries, comp_cnt, &removed, timeout_ms, FALSE)) {
-        *got_cnt = (uint32_t)removed;
-        psn_level_dequeued(port.get(), entries, removed);
+    tt::GuestScratch<ULONG> removed;
+    if (!removed) return ERROR_NOT_ENOUGH_MEMORY;
+    *removed.get() = 0;
+    if (gqcse(iocp, entries, comp_cnt, removed.get(), timeout_ms, FALSE)) {
+        ULONG n = *removed.get();
+        *got_cnt = (uint32_t)n;
+        psn_level_dequeued(port.get(), entries, n);
         return 0;
     }
     DWORD le = tt_get_last_error();
@@ -1681,7 +1685,7 @@ static WINAPI DWORD tt_WahRemoveHandleContext(void *table, WahHandleContext_ *ct
 }
 static WINAPI BOOL tt_WahEnumerateHandleContexts(void *table, BOOL (WINAPI *proc)(void *, WahHandleContext_ *), void *arg)
 {
-    if (!proc) return FALSE;
+    if (!proc || !tt_code_callable((const void *)proc)) return FALSE;
     WahContextTable *wt = wah_table_get(table);
     if (!wt) return FALSE;
     WahHandleContext_ *stk[16];
@@ -1714,11 +1718,8 @@ static WINAPI DWORD tt_WahCloseApcHelper(HANDLE h) { return wah_close_helper(h, 
 static WINAPI DWORD tt_WahOpenCurrentThread(HANDLE helper, WahThreadId_ *tid)
 {
     if (!wah_helper_valid(helper, 1) || !tid || !user_writable(tid, sizeof *tid)) return ERROR_INVALID_PARAMETER;
-    typedef BOOL (WINAPI *dup_t)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD);
-    static void *dup_slot;
-    auto dup = (dup_t)tt_cached_builtin(&dup_slot, "kernel32", "DuplicateHandle");
     HANDLE out = nullptr;
-    if (!dup || !dup((HANDLE)(LONG_PTR)-1, (HANDLE)(LONG_PTR)-2, (HANDLE)(LONG_PTR)-1, &out, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */))
+    if (!tt_duplicate_handle_internal((HANDLE)(LONG_PTR)-1, (HANDLE)(LONG_PTR)-2, (HANDLE)(LONG_PTR)-1, &out, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */))
         return tt_get_last_error() ? tt_get_last_error() : ERROR_INVALID_HANDLE;
     tid->ThreadHandle = out;
     tid->Reserved = tt_win_id((uint32_t)syscall(SYS_gettid));

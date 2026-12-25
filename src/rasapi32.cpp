@@ -2083,9 +2083,10 @@ static WINAPI DWORD tt_RasQueryRedialOnLinkFailure(const WCHAR *book, const WCHA
     DWORD e = book_check(book);
     if (e) return e;
     size_t elen = 0;
-    if (!entry || !tt_safe_wcsnlen(entry, 32768, &elen) || !elen) return ERROR_INVALID_PARAMETER;
+    if (!entry || !tt_safe_cwcsnlen(entry, 32768, &elen) || !elen) return ERROR_INVALID_PARAMETER;
+    std::u16string entry_s((const char16_t *)entry, elen);
     found f;
-    if (DWORD r = find_entry(book, entry, &f)) return r;
+    if (DWORD r = find_entry(book, (const WCHAR *)entry_s.c_str(), &f)) return r;
     std::vector<pbk::line> l = f.lines();
     DWORD v = 0;
     *redial = num(pbk::get(l, pbk::entry_block(l), "RedialOnLinkFailure"), &v) && v;
@@ -2272,12 +2273,15 @@ static WINAPI DWORD tt_DwCloneEntry(const WCHAR *book, const WCHAR *src, const W
     size_t slen = 0, dlen = 0;
     DWORD e = book_check(book);
     if (e) return e;
-    if (!src || !tt_safe_wcsnlen(src, 32768, &slen) || !slen) return ERROR_INVALID_PARAMETER;
-    if (!dst || !tt_safe_wcsnlen(dst, 32768, &dlen)) return ERROR_INVALID_PARAMETER;
-    if (!name_valid(dst)) return ERROR_INVALID_NAME;
+    if (!src || !tt_safe_cwcsnlen(src, 32768, &slen) || !slen) return ERROR_INVALID_PARAMETER;
+    if (!dst || !tt_safe_cwcsnlen(dst, 32768, &dlen)) return ERROR_INVALID_PARAMETER;
+    std::u16string src_s((const char16_t *)src, slen);
+    std::u16string dst_s((const char16_t *)dst, dlen);
+    const WCHAR *dst_w = (const WCHAR *)dst_s.c_str();
+    if (!name_valid(dst_w)) return ERROR_INVALID_NAME;
     /* a copy in the same phonebook with its own DialParamsUID and Guid (nothing saved for the original is copied) */
-    return change_entry(book, src, [&](pbk::file &f, int s) -> DWORD {
-        if (f.find(dst) >= 0) return ERROR_ALREADY_EXISTS;
+    return change_entry(book, (const WCHAR *)src_s.c_str(), [&](pbk::file &f, int s) -> DWORD {
+        if (f.find(dst_w) >= 0) return ERROR_ALREADY_EXISTS;
         bool cut = false;
         std::vector<pbk::line> copy = f.read_lines(s, &cut);
         if (cut) return ERROR_CANNOT_WRITE_PHONEBOOK;   /* longer than is read: a copy would be cut */
@@ -2286,7 +2290,7 @@ static WINAPI DWORD tt_DwCloneEntry(const WCHAR *book, const WCHAR *src, const W
         pbk::set(copy, pbk::entry_block(copy), "Guid", new_guid());
         if (!pbk::get(copy, pbk::entry_block(copy), "Encoding")) copy.insert(copy.begin(), pbk::line{ "Encoding", "1" });
         pbk::set(copy, pbk::entry_block(copy), "Encoding", "1");   /* the lines are UTF-8 */
-        f.lines(f.add(dst)) = std::move(copy);
+        f.lines(f.add(dst_w)) = std::move(copy);
         return 0;
     });
 }

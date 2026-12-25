@@ -805,9 +805,9 @@ static WINAPI DWORD tt_WinHttpGetProxySettingsVersion(void *session, DWORD *vers
     href s = get_quiet(session, K_SESSION, &err);
     if (!s) return err;
     pthread_mutex_lock(&g_proxy_settings_mu);
-    *version = g_proxy_settings_version;
+    DWORD v = g_proxy_settings_version;
     pthread_mutex_unlock(&g_proxy_settings_mu);
-    return 0;
+    return tt_poke(version, v) ? 0u : (DWORD)ERROR_INVALID_PARAMETER;
 }
 static WINAPI void tt_WinHttpFreeProxySettings(PROXY_SETTINGS *settings)
 {
@@ -2341,9 +2341,7 @@ static WINAPI BOOL tt_WinHttpSetOption(void *hh, DWORD opt, void *buf, DWORD len
             memcpy(&ev, buf, sizeof ev);
             HANDLE dup = nullptr;
             if (ev) {
-                static BOOL (WINAPI *dup_h)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD) =
-                    (BOOL (WINAPI *)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD))tt_builtin_lookup("kernel32", "DuplicateHandle");
-                if (!dup_h || !dup_h((HANDLE)(LONG_PTR)-1, ev, (HANDLE)(LONG_PTR)-1, &dup, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */)) {
+                if (!tt_duplicate_handle_internal((HANDLE)(LONG_PTR)-1, ev, (HANDLE)(LONG_PTR)-1, &dup, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */)) {
                     tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
                 }
             }
