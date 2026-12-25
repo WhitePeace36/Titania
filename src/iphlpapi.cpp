@@ -3556,12 +3556,13 @@ static WINAPI DWORD tt_PfBindInterfaceToIPAddress(HANDLE h, int type, BYTE *addr
     if ((type != 0 && type != 1) || !addr) return ERR_INVALID_PARAMETER;
     size_t alen = (type == 0) ? 4 : 16;
     if (!tt_mem_readable(addr, alen)) return ERR_INVALID_PARAMETER;
+    BYTE tmp[16] = {};
+    memcpy(tmp, addr, alen);
     tt::ScopedLock l(pf_lock);
     auto it = pf_ifaces.find(h);
     if (it == pf_ifaces.end()) return 6 /* ERROR_INVALID_HANDLE */;
     it->second.bound_type = type;
-    memset(it->second.bound_addr, 0, sizeof it->second.bound_addr);
-    memcpy(it->second.bound_addr, addr, alen);
+    memcpy(it->second.bound_addr, tmp, sizeof it->second.bound_addr);
     it->second.bound = true;
     return NO_ERROR_;
 }

@@ -2124,41 +2124,44 @@ static PDH_STATUS add_counter_impl(void *hq, const std::string &path_str, DWORD_
         parsed_path tmp_pp;
         if (!parse_counter_path_syntax(path_str, tmp_pp)) return PDH_CSTATUS_BAD_COUNTERNAME_;
     }
-    tt::ScopedLock l(pdh_lock);
-    query *q = as_query_locked(hq);
-    if (!q) return PDH_INVALID_HANDLE_;
+    counter *c = nullptr;
+    {
+        tt::ScopedLock l(pdh_lock);
+        query *q = as_query_locked(hq);
+        if (!q) return PDH_INVALID_HANDLE_;
 
-    const object_desc *obj = nullptr;
-    const counter_desc *desc = nullptr;
-    parsed_path pp;
-    PDH_STATUS st = validate_path_str(path_str, &obj, &desc, &pp);
-    if (st != PDH_CSTATUS_VALID_DATA_) return st;
+        const object_desc *obj = nullptr;
+        const counter_desc *desc = nullptr;
+        parsed_path pp;
+        PDH_STATUS st = validate_path_str(path_str, &obj, &desc, &pp);
+        if (st != PDH_CSTATUS_VALID_DATA_) return st;
 
-    counter *c = new counter();
-    c->magic = CMAGIC;
-    c->q = q;
-    c->obj = obj;
-    c->desc = desc;
-    c->path = std::move(pp);
-    c->full_path = path_str;
-    c->user_data = user;
-    c->is_wildcard_inst = c->path.has_instance &&
-        (c->path.instance.find('*') != std::string::npos || c->path.instance.find('?') != std::string::npos);
-    if (!c->is_wildcard_inst) {
-        inst_sample is;
-        if (c->path.has_instance) {
-            is.name = c->path.instance;
-            if (c->path.instance_index > 0) {
-                is.name += "#";
-                is.name += std::to_string(c->path.instance_index);
+        c = new counter();
+        c->magic = CMAGIC;
+        c->q = q;
+        c->obj = obj;
+        c->desc = desc;
+        c->path = std::move(pp);
+        c->full_path = path_str;
+        c->user_data = user;
+        c->is_wildcard_inst = c->path.has_instance &&
+            (c->path.instance.find('*') != std::string::npos || c->path.instance.find('?') != std::string::npos);
+        if (!c->is_wildcard_inst) {
+            inst_sample is;
+            if (c->path.has_instance) {
+                is.name = c->path.instance;
+                if (c->path.instance_index > 0) {
+                    is.name += "#";
+                    is.name += std::to_string(c->path.instance_index);
+                }
             }
+            is.cur.CStatus = PDH_CSTATUS_VALID_DATA_;
+            is.cur.MultiCount = 1;
+            c->instances.push_back(std::move(is));
         }
-        is.cur.CStatus = PDH_CSTATUS_VALID_DATA_;
-        is.cur.MultiCount = 1;
-        c->instances.push_back(std::move(is));
+        q->counters.push_back(c);
+        live_counters.insert(c);
     }
-    q->counters.push_back(c);
-    live_counters.insert(c);
     *out = c;
     return PDH_CSTATUS_VALID_DATA_;
 }
@@ -2662,11 +2665,14 @@ static WINAPI PDH_STATUS tt_PdhCollectQueryData(void *hq)
 static WINAPI PDH_STATUS tt_PdhCollectQueryDataWithTime(void *hq, LONGLONG *pllTimeStamp)
 {
     if (!pllTimeStamp || !tt_mem_writable(pllTimeStamp, sizeof(LONGLONG))) return PDH_INVALID_ARGUMENT_;
-    tt::ScopedLock l(pdh_lock);
-    query *q = as_query_locked(hq);
-    if (!q) return PDH_INVALID_HANDLE_;
     LONGLONG ts = 0;
-    PDH_STATUS st = collect_query_locked(q, &ts);
+    PDH_STATUS st;
+    {
+        tt::ScopedLock l(pdh_lock);
+        query *q = as_query_locked(hq);
+        if (!q) return PDH_INVALID_HANDLE_;
+        st = collect_query_locked(q, &ts);
+    }
     *pllTimeStamp = ts;
     return st;
 }
@@ -2730,17 +2736,32 @@ static WINAPI PDH_STATUS tt_PdhGetFormattedCounterValue(void *hc, DWORD fmt, DWO
     v->CStatus = 0xFFFFFFFFu;   /* Win11: a rejected call leaves CStatus -1 */
     if (!valid_fmt_type(fmt)) return PDH_INVALID_ARGUMENT_;
     if (type && !tt_mem_writable(type, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
-    tt::ScopedLock l(pdh_lock);
-    counter *c = as_counter_locked(hc);
-    if (!c) return PDH_INVALID_HANDLE_;
-    if (type) *type = c->desc->perf_type;
-    if (c->instances.empty()) {
+    const counter_desc *desc = nullptr;
+    LONG scale_factor = 0;
+    bool has_inst = false;
+    int samples = 0;
+    PDH_RAW_COUNTER_ cur = {}, prev = {};
+    {
+        tt::ScopedLock l(pdh_lock);
+        counter *c = as_counter_locked(hc);
+        if (!c) return PDH_INVALID_HANDLE_;
+        desc = c->desc;
+        scale_factor = c->scale_factor;
+        if (!c->instances.empty()) {
+            has_inst = true;
+            samples = c->instances[0].samples;
+            cur = c->instances[0].cur;
+            prev = c->instances[0].prev;
+        }
+    }
+    if (type) *type = desc->perf_type;
+    if (!has_inst) {
         v->CStatus = 0xC0000BFAu;
         v->largeValue = 0;
         return PDH_INVALID_DATA_;
     }
-    if (!c->instances[0].samples) {
-        if (c->desc->needs_two_samples) {
+    if (!samples) {
+        if (desc->needs_two_samples) {
             v->CStatus = 0xC0000BFAu;   /* Win11 26100 before the first PdhCollectQueryData on rate counters */
             v->largeValue = 0;
             return PDH_INVALID_DATA_;
@@ -2748,25 +2769,34 @@ static WINAPI PDH_STATUS tt_PdhGetFormattedCounterValue(void *hc, DWORD fmt, DWO
         store_fmt_value(fmt, 0.0, v);
         return PDH_CSTATUS_VALID_DATA_;
     }
-    const inst_sample &is = c->instances[0];
-    const PDH_RAW_COUNTER_ *r2 = (is.samples >= 2) ? &is.prev : nullptr;
-    return compute_formatted_from_raw(c->desc, c->scale_factor, fmt, &is.cur, r2, v);
+    const PDH_RAW_COUNTER_ *r2 = (samples >= 2) ? &prev : nullptr;
+    return compute_formatted_from_raw(desc, scale_factor, fmt, &cur, r2, v);
 }
 
 static WINAPI PDH_STATUS tt_PdhGetRawCounterValue(void *hc, DWORD *type, PDH_RAW_COUNTER_ *v)
 {
     if (!v || !tt_mem_writable(v, sizeof(*v))) return PDH_INVALID_ARGUMENT_;
     if (type && !tt_mem_writable(type, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
-    tt::ScopedLock l(pdh_lock);
-    counter *c = as_counter_locked(hc);
-    if (!c) return PDH_INVALID_HANDLE_;
-    if (type) *type = c->desc->perf_type;
-    if (c->instances.empty()) {
+    DWORD perf_type = 0;
+    bool has_inst = false;
+    PDH_RAW_COUNTER_ cur = {};
+    {
+        tt::ScopedLock l(pdh_lock);
+        counter *c = as_counter_locked(hc);
+        if (!c) return PDH_INVALID_HANDLE_;
+        perf_type = c->desc->perf_type;
+        if (!c->instances.empty()) {
+            has_inst = true;
+            cur = c->instances[0].cur;
+        }
+    }
+    if (type) *type = perf_type;
+    if (!has_inst) {
         memset(v, 0, sizeof(*v));
         v->CStatus = (DWORD)PDH_CSTATUS_INVALID_DATA_;
         return PDH_INVALID_DATA_;
     }
-    *v = c->instances[0].cur;
+    *v = cur;
     return PDH_CSTATUS_VALID_DATA_;
 }
 
@@ -2776,10 +2806,16 @@ static WINAPI PDH_STATUS tt_PdhCalculateCounterFromRawValue(void *hc, DWORD fmt,
     if (!raw1 || !fmtv || !valid_fmt_type(fmt) || !tt_mem_readable(raw1, sizeof(*raw1)) || !tt_mem_writable(fmtv, sizeof(*fmtv)))
         return PDH_INVALID_ARGUMENT_;
     if (raw2 && !tt_mem_readable(raw2, sizeof(*raw2))) return PDH_INVALID_ARGUMENT_;
-    tt::ScopedLock l(pdh_lock);
-    counter *c = as_counter_locked(hc);
-    if (!c) return PDH_INVALID_HANDLE_;
-    return compute_formatted_from_raw(c->desc, c->scale_factor, fmt, raw1, raw2, fmtv);
+    const counter_desc *desc = nullptr;
+    LONG scale_factor = 0;
+    {
+        tt::ScopedLock l(pdh_lock);
+        counter *c = as_counter_locked(hc);
+        if (!c) return PDH_INVALID_HANDLE_;
+        desc = c->desc;
+        scale_factor = c->scale_factor;
+    }
+    return compute_formatted_from_raw(desc, scale_factor, fmt, raw1, raw2, fmtv);
 }
 
 static WINAPI PDH_STATUS tt_PdhComputeCounterStatistics(void *hc, DWORD fmt, DWORD first_entry, DWORD num_entries,
@@ -2793,9 +2829,15 @@ static WINAPI PDH_STATUS tt_PdhComputeCounterStatistics(void *hc, DWORD fmt, DWO
         !tt_mem_readable(raw_arr, arr_bytes))
         return PDH_INVALID_ARGUMENT_;
 
-    tt::ScopedLock l(pdh_lock);
-    counter *c = as_counter_locked(hc);
-    if (!c) return PDH_INVALID_HANDLE_;
+    const counter_desc *desc = nullptr;
+    LONG scale_factor = 0;
+    {
+        tt::ScopedLock l(pdh_lock);
+        counter *c = as_counter_locked(hc);
+        if (!c) return PDH_INVALID_HANDLE_;
+        desc = c->desc;
+        scale_factor = c->scale_factor;
+    }
 
     memset(data, 0, sizeof(*data));
     data->dwFormat = fmt;
@@ -2803,12 +2845,12 @@ static WINAPI PDH_STATUS tt_PdhComputeCounterStatistics(void *hc, DWORD fmt, DWO
 
     double vmin = 0.0, vmax = 0.0, vsum = 0.0;
     DWORD valid_cnt = 0;
-    if (c->desc->needs_two_samples) {
+    if (desc->needs_two_samples) {
         for (DWORD i = 1; i < num_entries; i++) {
             DWORD idx_prev = (DWORD)(((uint64_t)first_entry + (uint64_t)(i - 1)) % num_entries);
             DWORD idx_cur  = (DWORD)(((uint64_t)first_entry + (uint64_t)i) % num_entries);
             PDH_FMT_COUNTERVALUE_ fv = {};
-            if (compute_formatted_from_raw(c->desc, c->scale_factor, calc_fmt,
+            if (compute_formatted_from_raw(desc, scale_factor, calc_fmt,
                                            &raw_arr[idx_cur], &raw_arr[idx_prev], &fv) == PDH_CSTATUS_VALID_DATA_) {
                 double val = fv.doubleValue;
                 if (!valid_cnt || val < vmin) vmin = val;
@@ -2821,7 +2863,7 @@ static WINAPI PDH_STATUS tt_PdhComputeCounterStatistics(void *hc, DWORD fmt, DWO
         for (DWORD i = 0; i < num_entries; i++) {
             DWORD idx = (DWORD)(((uint64_t)first_entry + (uint64_t)i) % num_entries);
             PDH_FMT_COUNTERVALUE_ fv = {};
-            if (compute_formatted_from_raw(c->desc, c->scale_factor, calc_fmt,
+            if (compute_formatted_from_raw(desc, scale_factor, calc_fmt,
                                            &raw_arr[idx], nullptr, &fv) == PDH_CSTATUS_VALID_DATA_) {
                 double val = fv.doubleValue;
                 if (!valid_cnt || val < vmin) vmin = val;
@@ -3081,8 +3123,10 @@ static WINAPI PDH_STATUS tt_PdhGetCounterInfoW(void *hc, BOOLEAN explain, DWORD 
 static WINAPI PDH_STATUS tt_PdhGetCounterTimeBase(void *hc, LONGLONG *pTimeBase)
 {
     if (!pTimeBase || !tt_mem_writable(pTimeBase, sizeof(LONGLONG))) return PDH_INVALID_ARGUMENT_;
-    tt::ScopedLock l(pdh_lock);
-    if (!as_counter_locked(hc)) return PDH_INVALID_HANDLE_;
+    {
+        tt::ScopedLock l(pdh_lock);
+        if (!as_counter_locked(hc)) return PDH_INVALID_HANDLE_;
+    }
     *pTimeBase = 10000000LL; /* 100ns ticks per second */
     return PDH_CSTATUS_VALID_DATA_;
 }
@@ -3653,10 +3697,14 @@ static WINAPI PDH_STATUS tt_PdhUpdateLogFileCatalog(void *h_log)
 static WINAPI PDH_STATUS tt_PdhGetLogFileSize(void *h_log, LONGLONG *ll_size)
 {
     if (!ll_size || !tt_mem_writable(ll_size, sizeof(LONGLONG))) return PDH_INVALID_ARGUMENT_;
-    tt::ScopedLock l(pdh_lock);
-    PdhLogObj *lo = as_log_locked(h_log);
-    if (!lo) return PDH_INVALID_HANDLE_;
-    *ll_size = lo->file_size;
+    LONGLONG sz = 0;
+    {
+        tt::ScopedLock l(pdh_lock);
+        PdhLogObj *lo = as_log_locked(h_log);
+        if (!lo) return PDH_INVALID_HANDLE_;
+        sz = lo->file_size;
+    }
+    *ll_size = sz;
     return PDH_CSTATUS_VALID_DATA_;
 }
 
@@ -3664,11 +3712,17 @@ static WINAPI PDH_STATUS tt_PdhGetLogSetGUID(void *h_log, void *p_guid, int *p_r
 {
     if ((p_guid && !tt_mem_writable(p_guid, 16)) ||
         (p_run_id && !tt_mem_writable(p_run_id, sizeof(int)))) return PDH_INVALID_ARGUMENT_;
-    tt::ScopedLock l(pdh_lock);
-    PdhLogObj *lo = as_log_locked(h_log);
-    if (!lo) return PDH_INVALID_HANDLE_;
-    if (p_guid) memcpy(p_guid, lo->guid, 16);
-    if (p_run_id) *p_run_id = lo->run_id;
+    BYTE guid[16];
+    int run_id = 0;
+    {
+        tt::ScopedLock l(pdh_lock);
+        PdhLogObj *lo = as_log_locked(h_log);
+        if (!lo) return PDH_INVALID_HANDLE_;
+        memcpy(guid, lo->guid, 16);
+        run_id = lo->run_id;
+    }
+    if (p_guid) memcpy(p_guid, guid, 16);
+    if (p_run_id) *p_run_id = run_id;
     return PDH_CSTATUS_VALID_DATA_;
 }
 
@@ -3686,8 +3740,10 @@ static WINAPI PDH_STATUS tt_PdhReadRawLogRecord(void *h_log, PDH_FILETIME_ ft_re
     (void)ft_record;
     if (!p_len || !tt_mem_writable(p_len, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
     if (buf && *p_len && !tt_mem_writable(buf, *p_len)) return PDH_INVALID_ARGUMENT_;
-    tt::ScopedLock l(pdh_lock);
-    if (!as_log_locked(h_log)) return PDH_INVALID_HANDLE_;
+    {
+        tt::ScopedLock l(pdh_lock);
+        if (!as_log_locked(h_log)) return PDH_INVALID_HANDLE_;
+    }
     *p_len = 0;
     return PDH_NO_DATA_;
 }

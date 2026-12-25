@@ -16,6 +16,7 @@
 #include "util/random.h"
 #include "util/str_conv.h"
 #include "util/sized_read.h"
+#include "util/unwind_undo.h"
 #include <arpa/inet.h>
 #include <array>
 #include <netinet/in.h>
@@ -941,6 +942,7 @@ std::vector<async_query *> aq_table;
 uint64_t aq_next = 1;
 constexpr uint32_t CANCEL_MAGIC = 0x51534E44;   /* "DNSQ" */
 void aq_release(async_query *q) { if (!--q->refs) delete q; }
+void aq_release_undo(void *p) { aq_release((async_query *)p); }
 void aq_unlist(async_query *q)
 {
     pthread_mutex_lock(&aq_lock);
@@ -956,7 +958,11 @@ WINAPI DWORD aq_thread(void *p)
     if (q->state.compare_exchange_strong(run, 1)) {
         q->res->QueryStatus = (LONG)st; q->res->pQueryRecords = recs;
         aq_unlist(q);
-        q->cb(q->ctx, q->res);
+        {
+            tt::UnwindUndo rel(q, aq_release_undo, true);
+            tt::AppCall app;
+            q->cb(q->ctx, q->res);
+        }
     } else free_list(recs);   /* cancelled meanwhile: the answer is dropped */
     aq_release(q);
     return 0;
@@ -965,7 +971,11 @@ WINAPI DWORD aq_cancelled(void *p)   /* the cancelled query's callback, on a thr
 {
     async_query *q = (async_query *)p;
     q->res->QueryStatus = (LONG)ERROR_CANCELLED_; q->res->pQueryRecords = nullptr;
-    q->cb(q->ctx, q->res);
+    {
+        tt::UnwindUndo rel(q, aq_release_undo, true);
+        tt::AppCall app;
+        q->cb(q->ctx, q->res);
+    }
     aq_release(q);
     return 0;
 }
@@ -6295,7 +6305,9 @@ static DWORD validate_server_probe(const sockaddr_storage &ss, socklen_t sl, con
     /* connected: an ICMP port or host unreachable comes back as the socket's error */
     if (connect(fd, (const sockaddr *)&ss, sl) < 0) verdict = VALSVR_UNREACHABLE_;
     for (int attempt = 0; attempt < 2 && verdict == VALSVR_NO_RESPONSE_; attempt++) {
-        if (send(fd, q, qlen, MSG_NOSIGNAL) < 0) { verdict = VALSVR_UNREACHABLE_; break; }
+        ssize_t sent;
+        do sent = send(fd, q, qlen, MSG_NOSIGNAL); while (sent < 0 && errno == EINTR);
+        if (sent < 0) { verdict = VALSVR_UNREACHABLE_; break; }
         for (int64_t end = sd_now_ms() + 1500; verdict == VALSVR_NO_RESPONSE_;) {
             int64_t left = end - sd_now_ms();
             if (left <= 0) break;
@@ -7380,7 +7392,11 @@ static WINAPI int tt_Socket_RecvFrom(int s, void *buf, int len, void *sa, int *s
     if (sl_in < 0) return -1;
     socklen_t sl = (socklen_t)sl_in;
     if (sa && sl && !tt_mem_writable(sa, sl)) return -1;
-    ssize_t r = recvfrom(s, buf, (size_t)len, 0, (struct sockaddr *)sa, sa && salen ? &sl : nullptr);
+    ssize_t r;
+    do {
+        sl = (socklen_t)sl_in;
+        r = recvfrom(s, buf, (size_t)len, 0, (struct sockaddr *)sa, sa && salen ? &sl : nullptr);
+    } while (r < 0 && errno == EINTR);
     if (salen && tt_mem_writable(salen, sizeof *salen)) *salen = (int)sl;
     return (int)r;
 }
@@ -7499,7 +7515,7 @@ static WINAPI void tt_Reg_FreeUpdateInfo(void *info, BOOL free_self) { if (free_
 static WINAPI DWORD tt_Security_ContextListTimeout(void *p) { (void)p; return 0; }
 static WINAPI BOOL tt_IpHelp_IsAddrOnLink(const void *addr) { (void)addr; return TRUE; }
 static WINAPI DWORD tt_ThreadPool_QueueWork(void (WINAPI *cb)(void *), void *ctx)
-{ if (!cb) return ERROR_INVALID_PARAMETER; cb(ctx); return 0; }
+{ if (!cb) return ERROR_INVALID_PARAMETER; { tt::AppCall app; cb(ctx); } return 0; }
 static WINAPI void tt_Trace_Reset(void) {}
 static WINAPI BOOL tt_Util_IsIp6Running(void) { return TRUE; }
 static WINAPI BOOL tt_Util_IsRunningOnXboxOne(void) { return FALSE; }

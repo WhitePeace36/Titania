@@ -5428,9 +5428,11 @@ static WINAPI DWORD tt_FwpsClassifyUser0(HANDLE engineHandle, UINT16 layerId, co
     if (!inValues || !tt_mem_readable(inValues, sizeof(UINT32)) ||
         !classifyOut || !tt_mem_writable(classifyOut, FWPS_CLASSIFY_OUT0_SZ))
         return FWP_E_INVALID_PARAMETER_;
-    FwpEngine &eng = engine();
-    tt::ScopedLock g(eng.lock);
-    if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
+    {
+        FwpEngine &eng = engine();
+        tt::ScopedLock g(eng.lock);
+        if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
+    }
     /* FWP_ACTION_PERMIT = 0x00001002 */
     memset(classifyOut, 0, FWPS_CLASSIFY_OUT0_SZ);
     UINT32 action = 0x00001002u;
@@ -5718,9 +5720,11 @@ static DWORD wfp_filter_list_create_impl(UINT32 family, void *a1, void *a2, void
     obj->family = family;
     obj->flags = flags;
     obj->count = 0;
-    FwpEngine &eng = engine();
-    tt::ScopedLock g(eng.lock);
-    g_wfp_filter_lists.insert(obj);
+    {
+        FwpEngine &eng = engine();
+        tt::ScopedLock g(eng.lock);
+        g_wfp_filter_lists.insert(obj);
+    }
     memcpy(a4, &obj, sizeof(obj));
     return 0;
 }

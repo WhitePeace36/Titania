@@ -13180,3 +13180,10 @@ src/netapi32.cpp                     ^test_h12_w1b_cfg_net_1440\b
 src/netapi32_ext.cpp                 ^test_h12_w1b_cfg_net_1440\b
 src/winspool_ext.cpp                 ^test_h12_w1b_cfg_net_1440\b
 tests/test_h12_w1b_cfg_net_1440.c    ^test_h12_w1b_cfg_net_1440\b
+# test_h12_w1c_snmp_dns_1440: Hunt-12 Wave 1C (H12N-10, H12N-11, H12N-14, H12N-16, H12N-19)
+src/snmp_net_ext.cpp                 ^test_h12_w1c_snmp_dns_1440\b
+src/dnsapi.cpp                       ^test_h12_w1c_snmp_dns_1440\b
+src/pdh.cpp                          ^test_h12_w1c_snmp_dns_1440\b
+src/fwpuclnt.cpp                     ^test_h12_w1c_snmp_dns_1440\b
+src/iphlpapi.cpp                     ^test_h12_w1c_snmp_dns_1440\b
+tests/test_h12_w1c_snmp_dns_1440.c   ^test_h12_w1c_snmp_dns_1440\b

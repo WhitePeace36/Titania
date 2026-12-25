@@ -16,6 +16,8 @@
 #include "nt_io.h"
 #include "util/guid.h"
 #include "util/guest_probe.h"
+#include "util/locked_copy.h"
+#include "util/unwind_undo.h"
 #include "util/com_alloc.h"
 #include "util/k32_alloc.h"
 #include "util/poll_eintr.h"
@@ -587,9 +589,13 @@ public:
     }
     HRESULT WINAPI GetSockaddr(void *pSockAddr) override {
         if (!pSockAddr || !tt_mem_writable(pSockAddr, sizeof(sockaddr_))) return HR_E_POINTER_;
-        tt::ScopedLock lk(mu_);
-        if (!has_sockaddr_) return HR_E_FAIL_;
-        memcpy(pSockAddr, sockaddr_, sizeof(sockaddr_));
+        BYTE tmp[128];
+        {
+            tt::ScopedLock lk(mu_);
+            if (!has_sockaddr_) return HR_E_FAIL_;
+            memcpy(tmp, sockaddr_, sizeof(sockaddr_));
+        }
+        memcpy(pSockAddr, tmp, sizeof(tmp));
         return HR_OK_;
     }
     HRESULT WINAPI SetExclusive(BOOL fExclusive) override {
@@ -608,8 +614,7 @@ public:
     }
     HRESULT WINAPI GetMessageType(DWORD *pMsgType) override {
         if (!pMsgType || !tt_mem_writable(pMsgType, sizeof(*pMsgType))) return HR_E_POINTER_;
-        tt::ScopedLock lk(mu_);
-        *pMsgType = msg_type_;
+        *pMsgType = tt::locked_copy(mu_, msg_type_);
         return HR_OK_;
     }
     HRESULT WINAPI SetTTL(DWORD dwTTL) override {
@@ -619,20 +624,19 @@ public:
     }
     HRESULT WINAPI GetTTL(DWORD *pdwTTL) override {
         if (!pdwTTL || !tt_mem_writable(pdwTTL, sizeof(*pdwTTL))) return HR_E_POINTER_;
-        tt::ScopedLock lk(mu_);
-        *pdwTTL = ttl_;
+        *pdwTTL = tt::locked_copy(mu_, ttl_);
         return HR_OK_;
     }
     HRESULT WINAPI SetAlias(const GUID_WSD *pAlias) override {
         if (!pAlias || !tt_mem_readable(pAlias, sizeof(*pAlias))) return HR_E_INVALIDARG_;
+        GUID_WSD tmp = *pAlias;
         tt::ScopedLock lk(mu_);
-        alias_ = *pAlias;
+        alias_ = tmp;
         return HR_OK_;
     }
     HRESULT WINAPI GetAlias(GUID_WSD *pAlias) override {
         if (!pAlias || !tt_mem_writable(pAlias, sizeof(*pAlias))) return HR_E_POINTER_;
-        tt::ScopedLock lk(mu_);
-        *pAlias = alias_;
+        *pAlias = tt::locked_copy(mu_, alias_);
         return HR_OK_;
     }
 };
@@ -729,14 +733,14 @@ public:
     }
     HRESULT WINAPI SetRetransmitParams(const WSDUdpRetransmitParams_T *pParams) override {
         if (!pParams || !tt_mem_readable(pParams, sizeof(*pParams))) return HR_E_INVALIDARG_;
+        WSDUdpRetransmitParams_T tmp = *pParams;
         tt::ScopedLock lk(mu_);
-        retransmit_ = *pParams;
+        retransmit_ = tmp;
         return HR_OK_;
     }
     HRESULT WINAPI GetRetransmitParams(WSDUdpRetransmitParams_T *pParams) override {
         if (!pParams || !tt_mem_writable(pParams, sizeof(*pParams))) return HR_E_POINTER_;
-        tt::ScopedLock lk(mu_);
-        *pParams = retransmit_;
+        *pParams = tt::locked_copy(mu_, retransmit_);
         return HR_OK_;
     }
 };
@@ -1781,10 +1785,28 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
         return 0;
     }
 
+    struct SelfRef {
+        WsdDiscoveryPublisherImpl *self;
+        ~SelfRef() { if (self) self->Release(); }
+    };
+    static void undo_release_self(void *p) { static_cast<WsdDiscoveryPublisherImpl *>(p)->Release(); }
+    bool try_addref() {
+        ULONG cur = refs_.load(std::memory_order_relaxed);
+        while (cur != 0) {
+            if (refs_.compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel, std::memory_order_relaxed))
+                return true;
+        }
+        return false;
+    }
+
     void ensure_listener_started() {
+        SelfRef self_ref{nullptr};
         {
             tt::ScopedLock lk(mu_);
             if (listen_thread_ || listen_starting_ || stop_.load(std::memory_order_acquire)) return;
+            /* Keep `this` alive across unlocked thread startup so concurrent Release() cannot UAF `mu_`/`this`. */
+            if (!try_addref()) return;
+            self_ref.self = this;
             listen_starting_ = true;
         }
         int p[2] = { -1, -1 };
@@ -1903,6 +1925,10 @@ public:
     }
     HRESULT WINAPI RegisterNotificationSink(void *pSink) override {
         if (!pSink || !tt_probe_com_iface(pSink, 5, true)) return HR_E_INVALIDARG_;
+        if (!try_addref()) return HR_E_FAIL_;
+        SelfRef self_ref{this};
+        /* at_end=false: Release()->~WsdDiscoveryPublisherImpl() joins a thread and calls guest sink->Release(). */
+        tt::UnwindUndo self_undo(this, undo_release_self);
         auto *snk = static_cast<IWSDiscoveryPublisherNotifyObj *>(pSink);
         addref_sink(snk);
         std::shared_ptr<IWSDiscoveryPublisherNotifyObj> holder(snk, release_sink);
@@ -2702,9 +2728,10 @@ static bool snmp_push_trap(const AsnObjectIdentifier_ *ent, DWORD gen, DWORD spe
             for (UINT i = 0; i < vs.len; i++) {
                 SnmpVarBind_ vb = vs.list[i];
                 SnmpTrapRecord::VbEntry ve;
-                if (vb.name.idLength > 0 && vb.name.ids) {
+                if (vb.name.idLength > 0) {
                     size_t nb = 0;
-                    if (!tt::checked_mul((size_t)vb.name.idLength, sizeof(UINT), &nb) || !tt_mem_readable(vb.name.ids, nb))
+                    if (!vb.name.ids || vb.name.idLength > 128u ||
+                        !tt::checked_mul((size_t)vb.name.idLength, sizeof(UINT), &nb) || !tt_mem_readable(vb.name.ids, nb))
                         return false;
                     ve.oid.assign(vb.name.ids, vb.name.ids + vb.name.idLength);
                 }
@@ -2732,12 +2759,14 @@ static bool snmp_push_trap(const AsnObjectIdentifier_ *ent, DWORD gen, DWORD spe
                     }
                     break;
                 case ASN_OBJECTIDENTIFIER_:
-                    if (vb.value.asnValue.object.idLength > 0 && vb.value.asnValue.object.ids) {
+                    if (vb.value.asnValue.object.idLength > 0) {
                         size_t ob = 0;
-                        if (tt::checked_mul((size_t)vb.value.asnValue.object.idLength, sizeof(UINT), &ob) &&
-                            tt_mem_readable(vb.value.asnValue.object.ids, ob))
-                            ve.val_oid.assign(vb.value.asnValue.object.ids,
-                                              vb.value.asnValue.object.ids + vb.value.asnValue.object.idLength);
+                        if (!vb.value.asnValue.object.ids || vb.value.asnValue.object.idLength > 128u ||
+                            !tt::checked_mul((size_t)vb.value.asnValue.object.idLength, sizeof(UINT), &ob) ||
+                            !tt_mem_readable(vb.value.asnValue.object.ids, ob))
+                            return false;
+                        ve.val_oid.assign(vb.value.asnValue.object.ids,
+                                          vb.value.asnValue.object.ids + vb.value.asnValue.object.idLength);
                     }
                     break;
                 default:
