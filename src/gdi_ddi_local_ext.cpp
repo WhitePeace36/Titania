@@ -3095,13 +3095,19 @@ std::unordered_map<void *, std::shared_ptr<EngSemObj>> g_eng_sems;
 std::unordered_set<EngClipObj *> g_eng_clips;
 std::unordered_map<void *, bool> g_clip_enum_done;
 uintptr_t g_eng_sem_seq = 0x1000u;
-uint32_t g_eng_next_id = 0x1000u;
+uint32_t g_eng_next_id = 0x454E1000u;
 uint32_t g_dd_visrgn_uniq = 1u;
 
-HANDLE eng_alloc_handle()
+/* Must be called with g_eng_lock held; full 32-bit space + live-map collision check. */
+HANDLE eng_alloc_handle_locked()
 {
-    uint32_t id = __atomic_add_fetch(&g_eng_next_id, 1u, __ATOMIC_RELAXED);
-    return (HANDLE)(uintptr_t)(0x454E0000u | (id & 0xFFFFu));
+    for (uint32_t tries = 0; tries < 0x100000u; tries++) {
+        uint32_t id = ++g_eng_next_id;
+        if (id < 0x10000u || id == 0xFFFFFFFFu) id = g_eng_next_id = 0x10000u;
+        HANDLE h = (HANDLE)(uintptr_t)id;
+        if (!g_eng_surfs.count(h) && !g_eng_pals.count(h) && !g_dd_sprites.count(h)) return h;
+    }
+    return nullptr;
 }
 
 template <class F> F eng_fn(void **slot, const char *dll, const char *name)
@@ -3174,11 +3180,10 @@ static WINAPI void tt_EngMultiByteToUnicodeN(WCHAR *dst, ULONG max_bytes, ULONG 
 {
     if (out_bytes && tt_mem_writable(out_bytes, sizeof(ULONG))) *out_bytes = 0;
     if (!dst || !src || max_bytes < 2u || !src_bytes) return;
-    static void *s_mb;
-    auto fn = eng_fn<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>(&s_mb, "kernel32", "MultiByteToWideChar");
-    if (!fn) return;
-    int n = fn(0 /* CP_ACP */, 0, src, (int)src_bytes, dst, (int)(max_bytes / sizeof(WCHAR)));
-    if (n > 0 && out_bytes && tt_mem_writable(out_bytes, sizeof(ULONG))) *out_bytes = (ULONG)n * (ULONG)sizeof(WCHAR);
+    /* Win11 gdi32full forwards directly to ntdll!RtlMultiByteToUnicodeN (unsigned ULONG bounds + truncation). */
+    static void *s_rtl;
+    auto fn = eng_fn<NTSTATUS (WINAPI *)(WCHAR *, ULONG, ULONG *, const char *, ULONG)>(&s_rtl, "ntdll", "RtlMultiByteToUnicodeN");
+    if (fn) fn(dst, max_bytes, out_bytes, src, src_bytes);
 }
 
 static WINAPI void tt_EngUnicodeToMultiByteN(char *dst, ULONG max_bytes, ULONG *out_bytes,
@@ -3186,27 +3191,35 @@ static WINAPI void tt_EngUnicodeToMultiByteN(char *dst, ULONG max_bytes, ULONG *
 {
     if (out_bytes && tt_mem_writable(out_bytes, sizeof(ULONG))) *out_bytes = 0;
     if (!dst || !src || !max_bytes || src_bytes < 2u) return;
-    static void *s_wc;
-    auto fn = eng_fn<int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *)>(&s_wc, "kernel32", "WideCharToMultiByte");
-    if (!fn) return;
-    int n = fn(0 /* CP_ACP */, 0, src, (int)(src_bytes / sizeof(WCHAR)), dst, (int)max_bytes, nullptr, nullptr);
-    if (n > 0 && out_bytes && tt_mem_writable(out_bytes, sizeof(ULONG))) *out_bytes = (ULONG)n;
+    /* Win11 gdi32full forwards directly to ntdll!RtlUnicodeToMultiByteN (unsigned ULONG bounds + truncation). */
+    static void *s_rtl;
+    auto fn = eng_fn<NTSTATUS (WINAPI *)(char *, ULONG, ULONG *, const WCHAR *, ULONG)>(&s_rtl, "ntdll", "RtlUnicodeToMultiByteN");
+    if (fn) fn(dst, max_bytes, out_bytes, src, src_bytes);
 }
 
 static WINAPI INT tt_EngMultiByteToWideChar(UINT cp, WCHAR *dst, INT dst_bytes, const char *src, INT src_bytes)
 {
+    if (!src || src_bytes < -1 || dst_bytes < 0) return -1;
+    if (dst_bytes > 0 && (!dst || dst_bytes < (INT)sizeof(WCHAR))) return -1;
     static void *s_mb;
     auto fn = eng_fn<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>(&s_mb, "kernel32", "MultiByteToWideChar");
     if (!fn) return -1;
-    return fn(cp, 0, src, src_bytes, dst, dst_bytes / (INT)sizeof(WCHAR));
+    int n = fn(cp, 0, src, src_bytes, dst_bytes ? dst : nullptr, dst_bytes / (INT)sizeof(WCHAR));
+    if (n <= 0 || n > INT_MAX / (INT)sizeof(WCHAR)) return -1;
+    return n * (INT)sizeof(WCHAR);
 }
 
 static WINAPI INT tt_EngWideCharToMultiByte(UINT cp, const WCHAR *src, INT src_bytes, char *dst, INT dst_bytes)
 {
+    if (!src || src_bytes < -1 || dst_bytes < 0) return -1;
+    if (dst_bytes > 0 && !dst) return -1;
+    INT src_wchars = (src_bytes == -1) ? -1 : src_bytes / (INT)sizeof(WCHAR);
+    if (src_wchars == 0) return -1;
     static void *s_wc;
     auto fn = eng_fn<int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *)>(&s_wc, "kernel32", "WideCharToMultiByte");
     if (!fn) return -1;
-    return fn(cp, 0, src, src_bytes / (INT)sizeof(WCHAR), dst, dst_bytes, nullptr, nullptr);
+    int n = fn(cp, 0, src, src_wchars, dst_bytes ? dst : nullptr, dst_bytes, nullptr, nullptr);
+    return n > 0 ? n : -1;
 }
 
 static WINAPI void tt_EngQueryLocalTime(void *ptf)
@@ -3267,7 +3280,6 @@ static WINAPI HANDLE tt_EngCreateBitmap(SIZE sizl, LONG lWidth, ULONG iFormat, D
     if (total == 0 || total > 64u * 1024u * 1024u) return nullptr;
     auto *s = new (std::nothrow) EngSurfObj{};
     if (!s) return nullptr;
-    s->hsurf = eng_alloc_handle();
     s->cx = sizl.cx; s->cy = sizl.cy; s->cjBits = (ULONG)total;
     LONG stride = (LONG)stride64;
     s->lDelta = (fl & 1u /* BMF_TOPDOWN */) ? stride : -stride;
@@ -3281,9 +3293,17 @@ static WINAPI HANDLE tt_EngCreateBitmap(SIZE sizl, LONG lWidth, ULONG iFormat, D
         owns = true;
     }
     s->pvScan0 = (s->lDelta >= 0) ? s->pvBits : ((BYTE *)s->pvBits + total - (size_t)abs_stride);
-    tt::ScopedLock l(g_eng_lock);
-    g_eng_surfs[s->hsurf] = { s, owns };
-    return s->hsurf;
+    HANDLE h = nullptr;
+    {
+        tt::ScopedLock l(g_eng_lock);
+        h = eng_alloc_handle_locked();
+        if (h) { s->hsurf = h; g_eng_surfs[h] = { s, owns }; }
+    }
+    if (!h) {
+        if (owns && s->pvBits) tt_heap_free(s->pvBits);
+        delete s;
+    }
+    return h;
 }
 
 static WINAPI HANDLE tt_EngCreateDeviceBitmap(void *dhsurf, SIZE sizl, ULONG iFormat)
@@ -3291,11 +3311,15 @@ static WINAPI HANDLE tt_EngCreateDeviceBitmap(void *dhsurf, SIZE sizl, ULONG iFo
     auto *s = new (std::nothrow) EngSurfObj{};
     if (!s) return nullptr;
     s->dhsurf = dhsurf;
-    s->hsurf = eng_alloc_handle();
     s->cx = sizl.cx; s->cy = sizl.cy; s->iBitmapFormat = iFormat; s->iType = 3 /* STYPE_DEVBITMAP */;
-    tt::ScopedLock l(g_eng_lock);
-    g_eng_surfs[s->hsurf] = { s, false };
-    return s->hsurf;
+    HANDLE h = nullptr;
+    {
+        tt::ScopedLock l(g_eng_lock);
+        h = eng_alloc_handle_locked();
+        if (h) { s->hsurf = h; g_eng_surfs[h] = { s, false }; }
+    }
+    if (!h) delete s;
+    return h;
 }
 
 static WINAPI HANDLE tt_EngCreateDeviceSurface(void *dhsurf, SIZE sizl, ULONG iFormat)
@@ -3303,11 +3327,15 @@ static WINAPI HANDLE tt_EngCreateDeviceSurface(void *dhsurf, SIZE sizl, ULONG iF
     auto *s = new (std::nothrow) EngSurfObj{};
     if (!s) return nullptr;
     s->dhsurf = dhsurf;
-    s->hsurf = eng_alloc_handle();
     s->cx = sizl.cx; s->cy = sizl.cy; s->iBitmapFormat = iFormat; s->iType = 1 /* STYPE_DEVICE */;
-    tt::ScopedLock l(g_eng_lock);
-    g_eng_surfs[s->hsurf] = { s, false };
-    return s->hsurf;
+    HANDLE h = nullptr;
+    {
+        tt::ScopedLock l(g_eng_lock);
+        h = eng_alloc_handle_locked();
+        if (h) { s->hsurf = h; g_eng_surfs[h] = { s, false }; }
+    }
+    if (!h) delete s;
+    return h;
 }
 
 static WINAPI void *tt_EngLockSurface(HANDLE hsurf)
@@ -3381,9 +3409,13 @@ static WINAPI HANDLE tt_EngCreatePalette(ULONG iMode, ULONG cColors, const ULONG
     p->cColors = cColors;
     if (cColors && cColors <= 65536u && pulColors && tt_mem_readable(pulColors, (size_t)cColors * sizeof(ULONG)))
         p->colors.assign(pulColors, pulColors + cColors);
-    HANDLE h = eng_alloc_handle();
-    tt::ScopedLock l(g_eng_lock);
-    g_eng_pals[h] = p;
+    HANDLE h = nullptr;
+    {
+        tt::ScopedLock l(g_eng_lock);
+        h = eng_alloc_handle_locked();
+        if (h) g_eng_pals[h] = p;
+    }
+    if (!h) delete p;
     return h;
 }
 static WINAPI BOOL tt_EngDeletePalette(HANDLE hpal)
@@ -3623,11 +3655,13 @@ static WINAPI HANDLE tt_DdCreateFullscreenSprite(HDC hdc, COLORREF crKey, HANDLE
     if (phdcSprite && tt_mem_writable(phdcSprite, sizeof(HDC))) *phdcSprite = nullptr;
     if (!hdc) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     (void)crKey;
-    HANDLE h = eng_alloc_handle();
+    HANDLE h = nullptr;
     {
         tt::ScopedLock l(g_eng_lock);
-        g_dd_sprites[h] = { hdc, nullptr, 0 };
+        h = eng_alloc_handle_locked();
+        if (h) g_dd_sprites[h] = { hdc, nullptr, 0 };
     }
+    if (!h) return nullptr;
     if (phSprite && tt_mem_writable(phSprite, sizeof(HANDLE))) *phSprite = h;
     if (phdcSprite && tt_mem_writable(phdcSprite, sizeof(HDC))) *phdcSprite = hdc;
     return h;

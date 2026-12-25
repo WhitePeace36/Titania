@@ -10,8 +10,10 @@
 #include "titania.h"
 #include "user.h"
 #include "util/endian.h"
+#include "util/guest_array.h"
 #include "util/k32_alloc.h"
 #include "util/sent_text.h"
+#include "util/try_alloc.h"
 #include "util/win_id.h"
 #include <fcntl.h>
 #include <pthread.h>
@@ -434,8 +436,8 @@ struct w32_icon_cache_entry {
 static std::unordered_map<uintptr_t, w32_icon_cache_entry> w32_icon_meta;
 
 struct w32_dib_brush_info {
-    std::vector<BYTE> info_bytes;
-    std::vector<BYTE> bits_bytes;
+    tt::TryBuf info_bytes;
+    tt::TryBuf bits_bytes;
     UINT usage;
 };
 static std::unordered_map<uintptr_t, w32_dib_brush_info> w32_dib_brushes;
@@ -480,23 +482,28 @@ static WINAPI HANDLE tt_NtGdiAddFontMemResourceEx(void *ptr, DWORD size, void *d
     return fn ? fn(ptr, size, dv, count) : nullptr;
 }
 
+static constexpr ULONG W32_MAX_FONT_PATH_CHARS = 65536u;
+static constexpr UINT  W32_MAX_DIB_BRUSH_BYTES = 64u << 20;
+
 static WINAPI INT tt_NtGdiAddFontResourceW(const WCHAR *str, ULONG size, ULONG files, DWORD flags, DWORD tid, void *dv)
 {
     (void)files; (void)tid;
-    if (!str || !size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    size_t bytes = 0;
-    if (!w32_mul_ok(size, sizeof(WCHAR), &bytes) || !w32_probe_r(str, bytes)) {
+    if (!str || !size || size > W32_MAX_FONT_PATH_CHARS) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    tt::guest_array<WCHAR, 512> path((size_t)size + 1u);
+    if (!path.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    if (!w32_probe_r(str, (size_t)size * sizeof(WCHAR)) || !path.read(str, size)) {
         tt_set_last_error(ERROR_NOACCESS);
         return 0;
     }
-    std::u16string path((const char16_t *)str, size);
-    while (!path.empty() && path.back() == 0) path.pop_back();
+    size_t len = size;
+    while (len && path.p[len - 1] == 0) len--;
+    path.p[len] = 0;
     if (flags) {
         W32_FN(INT, "gdi32", AddFontResourceExW, const WCHAR *, DWORD, void *);
-        return fn ? fn((const WCHAR *)path.c_str(), flags, dv) : 0;
+        return fn ? fn(path.p, flags, dv) : 0;
     }
     W32_FN(INT, "gdi32", AddFontResourceW, const WCHAR *);
-    return fn ? fn((const WCHAR *)path.c_str()) : 0;
+    return fn ? fn(path.p) : 0;
 }
 
 static WINAPI BOOL tt_NtGdiAlphaBlend(HDC hdc_dst, int x_dst, int y_dst, int width_dst, int height_dst,
@@ -609,16 +616,23 @@ static WINAPI BOOL tt_NtGdiDeleteClientObj(HGDIOBJ obj)
 static WINAPI HANDLE tt_NtGdiCreateDIBBrush(const void *data, UINT coloruse, UINT size, BOOL is_8x8, BOOL pen, const void *client)
 {
     (void)is_8x8; (void)pen; (void)client;
-    if (!data || size < 12 || !w32_probe_r(data, size)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (!data || size < 12) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (size > W32_MAX_DIB_BRUSH_BYTES) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    if (!w32_probe_r(data, size)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    tt::guest_array<BYTE, 4096> snap(size);
+    if (!snap.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    if (!snap.read(data, size)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    size_t info_sz = w32_packed_dib_info_size(snap.p, size, coloruse);
+    w32_dib_brush_info bi{};
+    if (!bi.info_bytes.append(snap.p, info_sz) ||
+        (info_sz < size && !bi.bits_bytes.append(snap.p + info_sz, size - info_sz))) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    bi.usage = coloruse;
     W32_FN(HANDLE, "gdi32", CreateDIBPatternBrushPt, const void *, UINT);
-    HANDLE h = fn ? fn(data, coloruse) : nullptr;
+    HANDLE h = fn ? fn(snap.p, coloruse) : nullptr;
     if (h) {
-        const BYTE *raw = (const BYTE *)data;
-        size_t info_sz = w32_packed_dib_info_size(raw, size, coloruse);
-        w32_dib_brush_info bi{};
-        bi.info_bytes.assign(raw, raw + info_sz);
-        if (info_sz < size) bi.bits_bytes.assign(raw + info_sz, raw + size);
-        bi.usage = coloruse;
         pthread_mutex_lock(&w32_state_lock);
         w32_dib_brushes[(uintptr_t)h] = std::move(bi);
         __atomic_store_n(&w32_dib_brush_count, w32_dib_brushes.size(), __ATOMIC_RELEASE);
@@ -1205,12 +1219,19 @@ static WINAPI BOOL tt_NtGdiIcmBrushInfo(HDC hdc, HANDLE handle, void *info, void
     if (!fn || fn(handle) != W32_OBJ_BRUSH) return FALSE;
     if (mode != 0 /* IcmQueryBrush */) return FALSE;
     w32_dib_brush_info entry{};
-    bool found = false;
+    bool found = false, oom = false;
     pthread_mutex_lock(&w32_state_lock);
     auto it = w32_dib_brushes.find((uintptr_t)handle);
-    if (it != w32_dib_brushes.end()) { entry = it->second; found = true; }
+    if (it != w32_dib_brushes.end()) {
+        found = true;
+        entry.usage = it->second.usage;
+        if (!entry.info_bytes.append(it->second.info_bytes.data(), it->second.info_bytes.size()) ||
+            !entry.bits_bytes.append(it->second.bits_bytes.data(), it->second.bits_bytes.size()))
+            oom = true;
+    }
     pthread_mutex_unlock(&w32_state_lock);
-    if (!found || entry.info_bytes.empty()) return FALSE;
+    if (oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (!found || !entry.info_bytes.size()) return FALSE;
     if (!w32_probe_w(info, entry.info_bytes.size())) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     memcpy(info, entry.info_bytes.data(), entry.info_bytes.size());
     if (usage) *usage = entry.usage;
@@ -1456,23 +1477,45 @@ static WINAPI BOOL tt_NtGdiPolyDraw(HDC hdc, const W32_POINT *points, const BYTE
 
 static WINAPI ULONG tt_NtGdiPolyPolyDraw(HDC hdc, const W32_POINT *points, const ULONG *counts, DWORD count, UINT function)
 {
-    if (!points || !counts || !count) return 0;
+    if (!points || !counts || !count || function < 1 || function > 6) return 0;
     size_t cb = 0;
     if (!w32_mul_ok(count, sizeof(ULONG), &cb) || !w32_probe_r(counts, cb)) return 0;
-    size_t total_pts = 0;
     if (function == 3 || function == 4 || function == 5) {
-        total_pts = counts[0];
-    } else if (function == 1 || function == 2 || function == 6) {
-        bool signed_counts = (function == 1 || function == 6);
-        if (signed_counts && (INT)count < 0) return 0;
-        for (DWORD i = 0; i < count; i++) {
-            ULONG c = counts[i];
-            if (signed_counts && (INT)c < 0) return 0;
-            if (c > SIZE_MAX - total_pts) return 0;
-            total_pts += c;
+        ULONG c0 = 0;
+        if (!w32_read_val(counts, &c0)) return 0;
+        size_t pb = 0;
+        if (!w32_mul_ok(c0, sizeof(W32_POINT), &pb) || !w32_probe_r(points, pb)) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return 0;
         }
-    } else {
-        return 0;
+        switch (function) {
+        case 3: { /* NtGdiPolyBezier */
+            W32_FN(BOOL, "gdi32", PolyBezier, HDC, const W32_POINT *, DWORD);
+            return fn ? (ULONG)fn(hdc, points, c0) : 0;
+        }
+        case 4: { /* NtGdiPolyBezierTo */
+            W32_FN(BOOL, "gdi32", PolyBezierTo, HDC, const W32_POINT *, DWORD);
+            return fn ? (ULONG)fn(hdc, points, c0) : 0;
+        }
+        default: { /* 5: NtGdiPolylineTo */
+            W32_FN(BOOL, "gdi32", PolylineTo, HDC, const W32_POINT *, DWORD);
+            return fn ? (ULONG)fn(hdc, points, c0) : 0;
+        }
+        }
+    }
+    bool signed_counts = (function == 1 || function == 6);
+    if (signed_counts && (INT)count < 0) return 0;
+    if (count > (1u << 22)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    /* Snapshot guest counts[] once so a racing thread cannot grow vertex counts after probing points[] */
+    tt::guest_array<ULONG, 64> snap(count);
+    if (!snap.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    if (!snap.read(counts, count)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    size_t total_pts = 0;
+    for (DWORD i = 0; i < count; i++) {
+        ULONG c = snap.p[i];
+        if (signed_counts && (INT)c < 0) return 0;
+        if (c > SIZE_MAX - total_pts) return 0;
+        total_pts += c;
     }
     size_t pb = 0;
     if (!w32_mul_ok(total_pts, sizeof(W32_POINT), &pb) || !w32_probe_r(points, pb)) {
@@ -1482,30 +1525,16 @@ static WINAPI ULONG tt_NtGdiPolyPolyDraw(HDC hdc, const W32_POINT *points, const
     switch (function) {
     case 1: { /* NtGdiPolyPolygon */
         W32_FN(BOOL, "gdi32", PolyPolygon, HDC, const W32_POINT *, const INT *, INT);
-        return fn ? (ULONG)fn(hdc, points, (const INT *)counts, (INT)count) : 0;
+        return fn ? (ULONG)fn(hdc, points, (const INT *)snap.p, (INT)count) : 0;
     }
     case 2: { /* NtGdiPolyPolyline */
         W32_FN(BOOL, "gdi32", PolyPolyline, HDC, const W32_POINT *, const DWORD *, DWORD);
-        return fn ? (ULONG)fn(hdc, points, counts, count) : 0;
+        return fn ? (ULONG)fn(hdc, points, snap.p, count) : 0;
     }
-    case 3: { /* NtGdiPolyBezier */
-        W32_FN(BOOL, "gdi32", PolyBezier, HDC, const W32_POINT *, DWORD);
-        return fn ? (ULONG)fn(hdc, points, counts[0]) : 0;
-    }
-    case 4: { /* NtGdiPolyBezierTo */
-        W32_FN(BOOL, "gdi32", PolyBezierTo, HDC, const W32_POINT *, DWORD);
-        return fn ? (ULONG)fn(hdc, points, counts[0]) : 0;
-    }
-    case 5: { /* NtGdiPolylineTo */
-        W32_FN(BOOL, "gdi32", PolylineTo, HDC, const W32_POINT *, DWORD);
-        return fn ? (ULONG)fn(hdc, points, counts[0]) : 0;
-    }
-    case 6: { /* NtGdiPolyPolygonRgn */
+    default: { /* 6: NtGdiPolyPolygonRgn */
         W32_FN(HANDLE, "gdi32", CreatePolyPolygonRgn, const W32_POINT *, const INT *, INT, INT);
-        return fn ? (ULONG)(uintptr_t)fn(points, (const INT *)counts, (INT)count, (INT)(uintptr_t)hdc) : 0;
+        return fn ? (ULONG)(uintptr_t)fn(points, (const INT *)snap.p, (INT)count, (INT)(uintptr_t)hdc) : 0;
     }
-    default:
-        return 0;
     }
 }
 
@@ -1518,17 +1547,22 @@ static WINAPI BOOL tt_NtGdiRectangle(HDC hdc, INT left, INT top, INT right, INT 
 static WINAPI BOOL tt_NtGdiRemoveFontResourceW(const WCHAR *str, ULONG size, ULONG files, DWORD flags, DWORD tid, void *dv)
 {
     (void)files; (void)tid;
-    if (!str || !size) return FALSE;
-    size_t bytes = 0;
-    if (!w32_mul_ok(size, sizeof(WCHAR), &bytes) || !w32_probe_r(str, bytes)) return FALSE;
-    std::u16string path((const char16_t *)str, size);
-    while (!path.empty() && path.back() == 0) path.pop_back();
+    if (!str || !size || size > W32_MAX_FONT_PATH_CHARS) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt::guest_array<WCHAR, 512> path((size_t)size + 1u);
+    if (!path.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (!w32_probe_r(str, (size_t)size * sizeof(WCHAR)) || !path.read(str, size)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    size_t len = size;
+    while (len && path.p[len - 1] == 0) len--;
+    path.p[len] = 0;
     if (flags) {
         W32_FN(BOOL, "gdi32", RemoveFontResourceExW, const WCHAR *, DWORD, void *);
-        return fn ? fn((const WCHAR *)path.c_str(), flags, dv) : FALSE;
+        return fn ? fn(path.p, flags, dv) : FALSE;
     }
     W32_FN(BOOL, "gdi32", RemoveFontResourceW, const WCHAR *);
-    return fn ? fn((const WCHAR *)path.c_str()) : FALSE;
+    return fn ? fn(path.p) : FALSE;
 }
 
 static WINAPI BOOL tt_NtGdiResetDC(HDC hdc, const void *devmode, BOOL *banding, void *driver_info, void *dev)
@@ -2799,26 +2833,37 @@ static WINAPI ULONG tt_NtUserGetAtomName(WORD atom, UNICODE_STRING *name)
 static WINAPI WORD tt_NtUserGetClassInfoEx(HINSTANCE instance, UNICODE_STRING *name, W32_WNDCLASSEXW *wc,
     void **menu_name, BOOL ansi)
 {
-    if (!wc || !w32_probe_w(wc, sizeof(*wc))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    W32_WNDCLASSEXW local_wc{};
+    if (!wc || !w32_read_val(wc, &local_wc) || !w32_probe_w(wc, sizeof(*wc))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     if (menu_name && !w32_probe_w(menu_name, sizeof(*menu_name))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     std::u16string nbuf;
     const WCHAR *nw = nullptr;
     bool is_atom = false;
     if (!w32_probe_us(name, true, nbuf, &nw, &is_atom)) return 0;
-    const WCHAR *orig_cls = wc->lpszClassName;
+    const WCHAR *orig_cls = local_wc.lpszClassName;
     if (menu_name) *menu_name = nullptr;
     tt_class c;
     if (ansi) {
         tt::A8 na(is_atom ? nullptr : nw);
         const char *na_p = is_atom ? (const char *)nw : na.c_str();
         W32_FN(BOOL, "user32", GetClassInfoExA, HINSTANCE, const char *, W32_WNDCLASSEXA *);
-        if (!fn || !fn(instance, na_p, (W32_WNDCLASSEXA *)wc)) return 0;
-        wc->lpszClassName = orig_cls;
+        if (!fn || !fn(instance, na_p, (W32_WNDCLASSEXA *)&local_wc)) return 0;
+        local_wc.lpszClassName = orig_cls;
+        if (!tt_poke_copy(wc, &local_wc, sizeof(local_wc)) ||
+            (menu_name && !tt_poke(menu_name, (void *)local_wc.lpszMenuName))) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return 0;
+        }
         return tt_user32::find_class_of(na_p, instance, false, &c) ? c.atom : (is_atom ? (WORD)(uintptr_t)nw : 0);
     }
     W32_FN(BOOL, "user32", GetClassInfoExW, HINSTANCE, const WCHAR *, W32_WNDCLASSEXW *);
-    if (!fn || !fn(instance, nw, wc)) return 0;
-    wc->lpszClassName = orig_cls;
+    if (!fn || !fn(instance, nw, &local_wc)) return 0;
+    local_wc.lpszClassName = orig_cls;
+    if (!tt_poke_copy(wc, &local_wc, sizeof(local_wc)) ||
+        (menu_name && !tt_poke(menu_name, (void *)local_wc.lpszMenuName))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return 0;
+    }
     return tt_user32::find_class_of(nw, instance, true, &c) ? c.atom : (is_atom ? (WORD)(uintptr_t)nw : 0);
 }
 
@@ -3136,13 +3181,19 @@ static WINAPI int tt_NtUserGetWindowRgnEx(HWND hwnd, HANDLE hrgn, UINT unk)
 static WINAPI NTSTATUS tt_NtUserInitializeClientPfnArrays(const uint64_t *client_procsA,
     const uint64_t *client_procsW, const uint64_t *client_workers, HINSTANCE user_module)
 {
-    if (client_procsA && !w32_probe_r(client_procsA, sizeof(w32_client_pfn_a))) return W32_ST_ACCESS_VIOLATION;
-    if (client_procsW && !w32_probe_r(client_procsW, sizeof(w32_client_pfn_w))) return W32_ST_ACCESS_VIOLATION;
-    if (client_workers && !w32_probe_r(client_workers, sizeof(w32_client_workers))) return W32_ST_ACCESS_VIOLATION;
+    uint64_t a[17], w[17], wk[11];
+    static_assert(sizeof(a) == sizeof(w32_client_pfn_a) && sizeof(w) == sizeof(w32_client_pfn_w) &&
+                  sizeof(wk) == sizeof(w32_client_workers), "client PFN array size mismatch");
+    if (client_procsA && (!w32_probe_r(client_procsA, sizeof(a)) || !tt_peek_copy(a, client_procsA, sizeof(a))))
+        return W32_ST_ACCESS_VIOLATION;
+    if (client_procsW && (!w32_probe_r(client_procsW, sizeof(w)) || !tt_peek_copy(w, client_procsW, sizeof(w))))
+        return W32_ST_ACCESS_VIOLATION;
+    if (client_workers && (!w32_probe_r(client_workers, sizeof(wk)) || !tt_peek_copy(wk, client_workers, sizeof(wk))))
+        return W32_ST_ACCESS_VIOLATION;
     pthread_mutex_lock(&w32_state_lock);
-    if (client_procsA) memcpy(w32_client_pfn_a, client_procsA, sizeof(w32_client_pfn_a));
-    if (client_procsW) memcpy(w32_client_pfn_w, client_procsW, sizeof(w32_client_pfn_w));
-    if (client_workers) memcpy(w32_client_workers, client_workers, sizeof(w32_client_workers));
+    if (client_procsA) memcpy(w32_client_pfn_a, a, sizeof(w32_client_pfn_a));
+    if (client_procsW) memcpy(w32_client_pfn_w, w, sizeof(w32_client_pfn_w));
+    if (client_workers) memcpy(w32_client_workers, wk, sizeof(w32_client_workers));
     w32_client_user_mod = user_module;
     pthread_mutex_unlock(&w32_state_lock);
     return W32_ST_SUCCESS;

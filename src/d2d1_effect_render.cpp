@@ -906,7 +906,11 @@ HRESULT effect_snapshot(Effect *e, Device *dev, Effect **out, int *depth)
         Node &n = g.nodes[k];
         if (n.list) *depth = std::max(*depth, n.list->depth);
         if (!n.e) continue;
-        copy[k] = new Effect(*n.e);
+        copy[k] = new (std::nothrow) Effect(*n.e);
+        if (!copy[k]) {
+            for (Effect *c : copy) if (c) c->Release();
+            return E_OUTOFMEMORY;
+        }
         for (size_t i = 0; i < n.in.size(); i++) {
             const Node &c = g.nodes[n.in[i]];
             ID2D1Image *img = c.e ? &copy[n.in[i]]->output : c.bmp ? (ID2D1Image *)c.bmp : c.list;
@@ -1013,42 +1017,54 @@ HRESULT effect_dirty(const EffectHost &h, Effect *e, std::vector<D2D1_RECT_F> *o
 
 /* ---- the pool ---- */
 enum : size_t { POOL_BYTES = 128u << 20, POOL_COUNT = 24 };
-static size_t bytes_of(const EffectPool::Tex &t) { return (size_t)t.b->w * t.b->h * (t.deep ? 8 : 4); }
+static size_t tex_bytes(UINT32 w, UINT32 h, bool deep)
+{
+    uint64_t n = (uint64_t)w * (uint64_t)h * (deep ? 8u : 4u);
+    return n > SIZE_MAX ? SIZE_MAX : (size_t)n;
+}
+static size_t bytes_of(const EffectPool::Tex &t) { return tex_bytes(t.b->w, t.b->h, t.deep); }
 void Device::fx_charge(double fetches, size_t bytes)
 {
-    if (fx_work + fetches > WORK_PER_SUBMIT || fx_bytes + bytes > MAX_PENDING) {
+    if (fx_work + fetches > WORK_PER_SUBMIT || (uint64_t)fx_bytes + (uint64_t)bytes > MAX_PENDING) {
         submit();
         OwnCtxLock cl(this);
         d3d::flush(ctx);   /* a submission of its own on the GPU, not one with what comes next */
     }
     fx_work += fetches;
-    fx_bytes += bytes;
+    uint64_t sum = (uint64_t)fx_bytes + (uint64_t)bytes;
+    fx_bytes = sum > SIZE_MAX ? SIZE_MAX : (size_t)sum;
 }
 Bitmap *EffectPool::take(Device *dev, UINT32 w, UINT32 h, bool deep, HRESULT *hr)
 {
     for (size_t i = free.size(); i-- > 0;)
         if (free[i].b->w == w && free[i].b->h == h && free[i].deep == deep) {
             Bitmap *b = free[i].b;
-            bytes -= bytes_of(free[i]);
+            size_t bsz = bytes_of(free[i]);
+            bytes = (bytes >= bsz) ? (bytes - bsz) : 0;
             free.erase(free.begin() + i);
             return b;
         }
     Bitmap *b = nullptr;
     D2D1_PIXEL_FORMAT pf = { deep ? (UINT32)FMT_RGBA16F : (UINT32)DXGI_FORMAT_B8G8R8A8_UNORM_, D2D1_ALPHA_MODE_PREMULTIPLIED };
-    dev->fx_charge(0, (size_t)w * h * (deep ? 8 : 4));   /* textures the pool gives up stay alive until a submit */
+    dev->fx_charge(0, tex_bytes(w, h, deep));   /* textures the pool gives up stay alive until a submit */
     *hr = bitmap_create(dev, { w, h }, nullptr, 0, pf, 96, 96, D2D1_BITMAP_OPTIONS_TARGET, &b);
     return SUCCEEDED(*hr) ? b : nullptr;
 }
 void EffectPool::give(Bitmap *b, bool deep)
 {
     free.push_back({ b, deep, frame });   /* recorded commands keep what they use: it can be used again at once */
-    bytes += bytes_of(free.back());
+    size_t bsz = bytes_of(free.back());
+    bytes = (bsz > SIZE_MAX - bytes) ? SIZE_MAX : bytes + bsz;
     trim(POOL_BYTES, POOL_COUNT);
 }
 void EffectPool::trim(size_t budget, size_t count)
 {
     size_t n = 0;
-    while (n < free.size() && (bytes > budget || free.size() - n > count)) { bytes -= bytes_of(free[n]); free[n++].b->Release(); }
+    while (n < free.size() && (bytes > budget || free.size() - n > count)) {
+        size_t bsz = bytes_of(free[n]);
+        bytes = (bytes >= bsz) ? (bytes - bsz) : 0;
+        free[n++].b->Release();
+    }
     free.erase(free.begin(), free.begin() + n);
 }
 void EffectPool::end_frame()

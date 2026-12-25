@@ -23,15 +23,16 @@ struct RgnApi {
     DWORD (WINAPI *GetRegionData)(HANDLE, DWORD, void *);
     HANDLE (WINAPI *ExtCreateRegion)(const void *, DWORD, const void *);
 };
-/* lazily, the gdi() pattern (gdiplus_draw.cpp): -fno-threadsafe-statics */
 RgnApi rgn_api_v;
-bool rgn_api_ready;
-const RgnApi &rgn_api()
+pthread_once_t rgn_api_once = PTHREAD_ONCE_INIT;
+void init_rgn_api()
 {
-    if (__atomic_load_n(&rgn_api_ready, __ATOMIC_ACQUIRE)) return rgn_api_v;
     rgn_api_v.GetRegionData = (DWORD (WINAPI *)(HANDLE, DWORD, void *))gp_api("gdi32", "GetRegionData");
     rgn_api_v.ExtCreateRegion = (HANDLE (WINAPI *)(const void *, DWORD, const void *))gp_api("gdi32", "ExtCreateRegion");
-    __atomic_store_n(&rgn_api_ready, true, __ATOMIC_RELEASE);
+}
+const RgnApi &rgn_api()
+{
+    pthread_once(&rgn_api_once, init_rgn_api);
     return rgn_api_v;
 }
 

@@ -13218,3 +13218,8 @@ src/msctf.cpp                        ^test_h12_w2b_msctf_1440\b
 tests/test_h12_w2b_msctf_1440.c      ^test_h12_w2b_msctf_1440\b
 src/uiautomation.cpp                 ^test_h12_w2c_uia_1440\b
 tests/test_h12_w2c_uia_1440.c        ^test_h12_w2c_uia_1440\b
+src/win32u_ext.cpp                   ^test_h12_w2d_w32u_gdi_1440\b
+src/gdi_ddi_local_ext.cpp            ^test_h12_w2d_w32u_gdi_1440\b
+src/gdiplus_region.cpp               ^test_h12_w2d_w32u_gdi_1440\b
+src/d2d1_effect_render.cpp           ^test_h12_w2d_w32u_gdi_1440\b
+tests/test_h12_w2d_w32u_gdi_1440.c   ^test_h12_w2d_w32u_gdi_1440\b
