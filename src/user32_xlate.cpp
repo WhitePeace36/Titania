@@ -954,9 +954,9 @@ void tt_user32::process_sent(struct tt_msgq *q)
      * sender waited for good). A longjmp out of the procedure answers 0. */
     __atomic_store_n(&q->last_pump_100ns, tt_awake_fast_100ns(), __ATOMIC_RELEASE);
     if (!__atomic_load_n(&q->sent, __ATOMIC_ACQUIRE)) return;   /* fast path: PeekMessage polls this */
+    tt_undo_left();   /* drain stale guest-calling UnwindUndo entries before KernelCallback / tt::NoSuspend */
     tt::KernelCallback kernel;
     while (__atomic_load_n(&q->sent, __ATOMIC_ACQUIRE)) {
-        tt_undo_left();   /* drain stale guest-calling UnwindUndo entries before entering tt::NoSuspend */
         tt::NoSuspend taken;   /* until the message is in a frame: terminated in between, the thread would leave the sender waiting */
         msgq_lock(q);
         tt_sent *s = q->sent;
@@ -972,7 +972,10 @@ void tt_user32::process_sent(struct tt_msgq *q)
             SENDASYNCPROC_ cb = s->cb; HWND sh = s->hwnd; UINT sm = s->msg; ULONG_PTR cd = s->cb_data; LRESULT sr = s->result;
             free(s);
             taken.leave();
-            if (cb) cb(sh, sm, cd, sr);
+            if (cb) {
+                cb(sh, sm, cd, sr);
+                tt_undo_left_below();   /* drain stale entries left by cb() while preserving same-frame kernel */
+            }
             continue;
         }
         if (s->kind == SENT_WINEVENT) {

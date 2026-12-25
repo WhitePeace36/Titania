@@ -45,10 +45,16 @@ extern "C" __attribute__((visibility("hidden"))) void tt_undo_take(unsigned i, b
 extern "C" WINAPI __attribute__((visibility("hidden"))) void tt_undo_left_slow(uintptr_t sp);
 /* Ends what jumps out of callbacks left on this stack, below the function that asks: for one that waits until calls into
  * the program are over (bug: it waited for its own thread's), or that refuses while one is in progress (bug: it refused
- * from then on). Not under a lock that an undo takes. */
+ * from then on). Not under a lock that an undo takes, and must run before any same-frame UnwindUndo/KernelCallback
+ * (CFA drains same-depth sibling calls too; use tt_undo_left_below() when this frame already holds an entry). */
 static inline __attribute__((always_inline)) void tt_undo_left(void)
 {
     if (__builtin_expect(tt_undos.top != tt_undos.e, 0)) tt_undo_left_slow((uintptr_t)__builtin_dwarf_cfa());
+}
+/* Same as tt_undo_left(), when the calling frame already holds a live UnwindUndo/KernelCallback (preserves e.frame == live). */
+static inline __attribute__((always_inline)) void tt_undo_left_below(void)
+{
+    if (__builtin_expect(tt_undos.top != tt_undos.e, 0)) tt_undo_left_slow((uintptr_t)__builtin_frame_address(0));
 }
 #if !TT_64
 extern "C" __attribute__((cdecl, visibility("hidden"))) int tt_undo_record_handler(void *, void *, void *, void *);   /* seh32.cpp */

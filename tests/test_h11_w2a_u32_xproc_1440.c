@@ -30,6 +30,9 @@ enum {
     M_CB_NESTED = WM_APP + 4,
     M_DO_NESTED = WM_APP + 5,
     M_START_PINGS = WM_APP + 6,
+    M_BOOM = WM_APP + 7,
+    M_SEND_BOOM = WM_APP + 8,
+    M_REPLY_READY = WM_APP + 9,
 };
 
 /* ================================================================== child process */
@@ -687,8 +690,229 @@ static void test_r1_stale_undo_sent_winevent(HWND hMain)
     DestroyWindow(hEdit);
 }
 
+/* ================================================================== R2: process_sent KernelCallback + SENT_REPLY tt_undo_left_below */
+struct cbexc_worker_ctx {
+    HWND hTarget;
+    HWND hResp;
+    HANDLE hReady;
+    HANDLE hQueued;
+    int mode; /* 0 = signal hQueued + SendMessageW(M_BOOM), 1 = signal hQueued only */
+};
+
+static LRESULT CALLBACK cbexc_resp_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    struct cbexc_worker_ctx *c = (struct cbexc_worker_ctx *)GetWindowLongPtrW(h, GWLP_USERDATA);
+    if (m == M_PING) {
+        PostMessageW(h, c && c->mode == 0 ? M_SEND_BOOM : M_REPLY_READY, 0, 0);
+        return 7;
+    }
+    if (m == M_SEND_BOOM && c) {
+        SetEvent(c->hQueued);
+        SendMessageW(c->hTarget, M_BOOM, 0, 0);
+        return 0;
+    }
+    if (m == M_REPLY_READY && c) {
+        SetEvent(c->hQueued);
+        return 0;
+    }
+    if (m == WM_DESTROY) { PostQuitMessage(0); return 0; }
+    return DefWindowProcW(h, m, w, l);
+}
+
+static DWORD WINAPI cbexc_worker_thread(LPVOID arg)
+{
+    struct cbexc_worker_ctx *c = (struct cbexc_worker_ctx *)arg;
+    WNDCLASSW wc = { 0 };
+    wc.lpfnWndProc = cbexc_resp_proc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"H11W2ARespCls";
+    RegisterClassW(&wc);
+    c->hResp = CreateWindowExW(0, wc.lpszClassName, L"Resp", WS_OVERLAPPEDWINDOW,
+                               0, 0, 60, 40, NULL, NULL, wc.hInstance, NULL);
+    if (c->hResp) SetWindowLongPtrW(c->hResp, GWLP_USERDATA, (LONG_PTR)c);
+    SetEvent(c->hReady);
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    return 0;
+}
+
+static LRESULT CALLBACK cbexc_boom_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == M_BOOM) RaiseException(0xE0001234u, 0, 0, NULL);
+    return DefWindowProcW(h, m, w, l);
+}
+
+static void CALLBACK cbexc_nop_reply(HWND h, UINT m, ULONG_PTR d, LRESULT r)
+{
+    (void)h; (void)m; (void)d; (void)r;
+}
+
+static int run_child_cbexc(void)
+{
+    WNDCLASSW wc = { 0 };
+    wc.lpfnWndProc = cbexc_boom_proc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"H11W2ABoomCls";
+    RegisterClassW(&wc);
+    HWND hW = CreateWindowExW(0, wc.lpszClassName, L"Boom", WS_OVERLAPPEDWINDOW,
+                              0, 0, 60, 40, NULL, NULL, wc.hInstance, NULL);
+    if (!hW) return 2;
+
+    struct cbexc_worker_ctx c = { hW, NULL, CreateEventA(NULL, TRUE, FALSE, NULL), CreateEventA(NULL, TRUE, FALSE, NULL), 0 };
+    HANDLE ht = CreateThread(NULL, 0, cbexc_worker_thread, &c, 0, NULL);
+    WaitForSingleObject(c.hReady, 2000);
+    if (!c.hResp) return 3;
+
+    /* Queue SENT_REPLY followed by cross-thread SendMessageW(M_BOOM) into our q->sent, then pump.
+     * KernelCallback must stay intact across process_sent entry and SENT_REPLY so the unhandled
+     * exception exits with STATUS_FATAL_USER_CALLBACK_EXCEPTION (0xC000041D), not 0xE0001234. */
+    SendMessageCallbackW(c.hResp, M_PING, 0, 0, cbexc_nop_reply, 0);
+    WaitForSingleObject(c.hQueued, 2000);
+    Sleep(15);
+    ULONGLONG t0 = GetTickCount64();
+    while (GetTickCount64() - t0 < 2000) {
+        MSG msg;
+        PeekMessageW(&msg, NULL, 0, 0, PM_NOREMOVE);
+        Sleep(1);
+    }
+    PostMessageW(c.hResp, WM_CLOSE, 0, 0);
+    WaitForSingleObject(ht, 1000);
+    CloseHandle(ht);
+    CloseHandle(c.hReady);
+    CloseHandle(c.hQueued);
+    return 4;
+}
+
+static void *g_r2_pole;
+static volatile int g_r2_reply_ran;
+static volatile int g_r2_reply_jumped;
+
+static void CALLBACK r2_reply_leave_stale_cb(HWND h, UINT m, ULONG_PTR d, LRESULT r)
+{
+    (void)h; (void)m; (void)d; (void)r;
+    g_r2_reply_ran++;
+    struct my_reobject reo;
+    memset(&reo, 0, sizeof reo);
+    reo.cbStruct = sizeof reo;
+    reo.cp = -1;
+    if (__builtin_setjmp(g_raw_jb) == 0) {
+        call_insert_deep(g_r2_pole, &reo);
+    } else {
+        g_r2_reply_jumped = 1;
+    }
+}
+
+static void test_r2_sent_reply_and_kernel_cb(HWND hMain)
+{
+    /* Part A: process_sent preserves KernelCallback (both on entry and after SENT_REPLY). */
+    char exe[MAX_PATH], cmd[1024];
+    GetModuleFileNameA(NULL, exe, MAX_PATH);
+    snprintf(cmd, sizeof cmd, "\"%s\" --child-cbexc", exe);
+    STARTUPINFOA si = { sizeof si };
+    PROCESS_INFORMATION pi = { 0 };
+    BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    CHECK(ok, "R2-A: CreateProcessA(--child-cbexc) failed");
+    if (ok) {
+        DWORD w = WaitForSingleObject(pi.hProcess, 4000);
+        DWORD ec = 0;
+        GetExitCodeProcess(pi.hProcess, &ec);
+        if (w != WAIT_OBJECT_0) { TerminateProcess(pi.hProcess, 1); WaitForSingleObject(pi.hProcess, 1000); }
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+        CHECK(w == WAIT_OBJECT_0 && ec == 0xC000041Du,
+              "R2-A: cross-thread SendMessageW exception exit=0x%08lx (expected 0xC000041D, wait=%lu)",
+              (unsigned long)ec, (unsigned long)w);
+    }
+
+    /* Part B: SENT_REPLY leaving a stale UnwindUndo drains at tt_nosuspend==0 before next SENT_WINEVENT. */
+    HMODULE hRe = LoadLibraryA("msftedit.dll");
+    CHECK(hRe != NULL, "R2-B: LoadLibraryA(msftedit.dll) failed");
+    if (!hRe) return;
+    HWND hEdit = CreateWindowExW(0, L"RICHEDIT50W", L"", WS_CHILD, 0, 0, 100, 40,
+                                 hMain, NULL, GetModuleHandleW(NULL), NULL);
+    if (!hEdit) { CHECK(0, "R2-B: CreateWindowExW(RICHEDIT50W) failed"); return; }
+    void *pOle = NULL;
+    SendMessageW(hEdit, WM_USER + 60, 0, (LPARAM)&pOle);
+    if (!pOle) { CHECK(0, "R2-B: EM_GETOLEINTERFACE failed"); DestroyWindow(hEdit); return; }
+    struct mock_re_cb cb = { g_cb_vtbl };
+    SendMessageW(hEdit, WM_USER + 70, 0, (LPARAM)&cb);
+    g_r2_pole = pOle;
+
+    struct cbexc_worker_ctx c = { hMain, NULL, CreateEventA(NULL, TRUE, FALSE, NULL), CreateEventA(NULL, TRUE, FALSE, NULL), 1 };
+    HANDLE ht = CreateThread(NULL, 0, cbexc_worker_thread, &c, 0, NULL);
+    WaitForSingleObject(c.hReady, 2000);
+    CHECK(c.hResp != NULL, "R2-B: responder window failed");
+
+    if (c.hResp) {
+        g_cb_release_arm = 0;
+        g_cb_release_hits = 0;
+        g_r1_probe_go = 0;
+        g_r1_susp_done = 0;
+        g_r1_susp_in_cb = 0;
+        g_r2_reply_ran = 0;
+        g_r2_reply_jumped = 0;
+        g_r1_main_handle = NULL;
+        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(),
+                        GetCurrentProcess(), &g_r1_main_handle,
+                        THREAD_SUSPEND_RESUME, FALSE, 0);
+        HANDLE hp = g_r1_main_handle ? CreateThread(NULL, 0, r1_suspend_probe, g_r1_main_handle, 0, NULL) : NULL;
+
+        g_wev_hits = 0;
+        g_wev_mode = 0;
+        HWINEVENTHOOK ho = SetWinEventHook(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE,
+                                           NULL, wev_proc, GetCurrentProcessId(), GetCurrentThreadId(),
+                                           WINEVENT_OUTOFCONTEXT);
+        /* Queue SENT_REPLY first, wait until worker has queued it onto our q->sent, then queue SENT_WINEVENT behind it. */
+        SendMessageCallbackW(c.hResp, M_PING, 0, 0, r2_reply_leave_stale_cb, 0);
+        CHECK(WaitForSingleObject(c.hQueued, 2000) == WAIT_OBJECT_0, "R2-B: SENT_REPLY not queued");
+        NotifyWinEvent(EVENT_OBJECT_NAMECHANGE, hMain, OBJID_WINDOW, CHILDID_SELF);
+
+        volatile int unwound = 0;
+        if (setjmp(g_r1_jb) == 0) {
+            MSG msg;
+            PeekMessageW(&msg, NULL, 0, 0, PM_NOREMOVE);
+        } else {
+            unwound = 1;
+        }
+        CHECK(g_r2_reply_ran == 1 && g_r2_reply_jumped == 1,
+              "R2-B: SENT_REPLY callback did not run/jump (ran=%d jumped=%d)", g_r2_reply_ran, g_r2_reply_jumped);
+        CHECK(unwound == 1 && g_cb_release_hits == 1,
+              "R2-B: stale cb_undo after SENT_REPLY did not drain & unwind (unwound=%d hits=%d)", unwound, g_cb_release_hits);
+        CHECK(g_r1_susp_in_cb == 1,
+              "R2-B: SuspendThread blocked inside stale cb_undo after SENT_REPLY (drained under tt::NoSuspend!)");
+
+        InterlockedExchange(&g_r1_probe_go, 1);
+        if (hp) {
+            if (WaitForSingleObject(hp, 500) != WAIT_OBJECT_0) TerminateThread(hp, 1);
+            CloseHandle(hp);
+        }
+        if (g_r1_main_handle) { CloseHandle(g_r1_main_handle); g_r1_main_handle = NULL; }
+
+        MSG msg2;
+        PeekMessageW(&msg2, NULL, 0, 0, PM_NOREMOVE);
+        UnhookWinEvent(ho);
+        CHECK(g_wev_hits == 1, "R2-B: SENT_WINEVENT lost after SENT_REPLY stale undo unwind (wev=%d)", g_wev_hits);
+
+        PostMessageW(c.hResp, WM_CLOSE, 0, 0);
+    }
+    if (ht) { WaitForSingleObject(ht, 2000); CloseHandle(ht); }
+    CloseHandle(c.hReady);
+    CloseHandle(c.hQueued);
+
+    g_cb_release_arm = 0;
+    SendMessageW(hEdit, WM_USER + 70, 0, 0);
+    void **vtbl = *(void ***)pOle;
+    ((pRelease_t)vtbl[2])(pOle);
+    DestroyWindow(hEdit);
+}
+
 int main(int argc, char **argv)
 {
+    if (argc >= 2 && !strcmp(argv[1], "--child-cbexc"))
+        return run_child_cbexc();
     if (argc >= 4 && !strcmp(argv[1], "--child"))
         return run_child(argv[2], argv[3]);
 
@@ -724,6 +948,7 @@ int main(int argc, char **argv)
         test_h11u13_endtask_wake(hParent);
         test_h11u9_winevent_unwind(hParent);
         test_r1_stale_undo_sent_winevent(hParent);
+        test_r2_sent_reply_and_kernel_cb(hParent);
     }
     if (hChild && hParent) {
         test_h11u2_xwatch_eintr(hChild);
