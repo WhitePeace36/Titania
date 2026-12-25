@@ -94,6 +94,8 @@ extern "C" {
 uintptr_t tt_syscall_stack_lower(uintptr_t below, uintptr_t *lowered_out);
 void tt_syscall_stack_restore(uintptr_t prev, uintptr_t expected);
 extern __attribute__((visibility("hidden"))) __thread uintptr_t tt_wow64_last_ebp __attribute__((tls_model("initial-exec")));
+extern __attribute__((visibility("hidden"))) __thread uintptr_t tt_sys_stack_lo __attribute__((tls_model("local-exec")));
+extern __attribute__((visibility("hidden"))) __thread uintptr_t tt_sys_stack_top __attribute__((tls_model("local-exec")));
 }
 #endif
 struct tt_cross_park {
@@ -195,7 +197,7 @@ static void fiber_reclaim_parked_slow(tt_thread *t, uintptr_t cur_sp)
         tt_syscall_stack_unwind(cur_sp);
     }
 }
-extern "C" void tt_fiber_reclaim_parked(tt_thread *t)
+extern "C" __attribute__((noinline, cold)) void tt_fiber_reclaim_parked(tt_thread *t)
 {
     if (!t) return;
     uintptr_t cur_sp = (uintptr_t)__builtin_frame_address(0);
@@ -204,6 +206,70 @@ extern "C" void tt_fiber_reclaim_parked(tt_thread *t)
     if (__builtin_expect(__atomic_load_n(&cross_park_pending, __ATOMIC_ACQUIRE) != 0, 0))
         fiber_reclaim_parked_slow(t, cur_sp);
 }
+static inline bool fiber_park_pending(void)
+{
+    return (__atomic_load_n(&held_park_pending, __ATOMIC_ACQUIRE) |
+            __atomic_load_n(&cross_park_pending, __ATOMIC_ACQUIRE)) != 0;
+}
+#ifndef __x86_64__
+struct tt_sys_park_state {
+    uint64_t owner_serial;
+    uintptr_t cur_sp;
+    uintptr_t owner_sys_lo, owner_sys_hi;
+    uintptr_t prev_sys_cur, lowered_sys_cur;
+};
+static __attribute__((noinline, cold)) bool fiber_park_sys32_before(
+    tt_sys_park_state *park, tt_thread *t, tt_fiber *from, tt_fiber *to, uintptr_t cur_sp)
+{
+    uint64_t owner_serial = t->serial;
+    bool on_sys = tt_syscall_on_stack(cur_sp);
+    bool parked_sys = on_sys || tt_syscall_on_stack(from->wow64_last_ebp);
+    if (parked_sys) {
+        park->owner_serial = owner_serial;
+        park->cur_sp = cur_sp;
+        park->owner_sys_lo = 0;
+        park->owner_sys_hi = 0;
+        park->prev_sys_cur = 0;
+        park->lowered_sys_cur = 0;
+        tt_syscall_stack_bounds(&park->owner_sys_lo, &park->owner_sys_hi);
+        if (on_sys) park->prev_sys_cur = tt_syscall_stack_lower(cur_sp - 512u, &park->lowered_sys_cur);
+        from->parked_sys_owner = owner_serial;
+        tt_syscall_fiber_park(1);
+    }
+    if (__builtin_expect(__atomic_load_n(&held_park_pending, __ATOMIC_ACQUIRE) != 0, 0)) {
+        pthread_mutex_lock(&conv_fiber_lock);
+        for (auto &h : held_parks) {
+            if (h.fiber == from) h.holder_serial = 0;
+            else if (h.fiber == to) h.holder_serial = owner_serial;
+        }
+        pthread_mutex_unlock(&conv_fiber_lock);
+    }
+    return parked_sys;
+}
+static __attribute__((noinline, cold)) void fiber_park_sys32_after(
+    const tt_sys_park_state *park, tt_fiber *from, bool parked_sys)
+{
+    tt_thread *resumed = tt_current();
+    if (parked_sys) {
+        from->parked_sys_owner = 0;
+        if (resumed->serial == park->owner_serial) {
+            tt_syscall_fiber_park(-1);
+            if (park->prev_sys_cur) tt_syscall_stack_restore(park->prev_sys_cur, park->lowered_sys_cur);
+            tt_syscall_stack_unwind(park->cur_sp);
+            if (__builtin_expect(fiber_park_pending(), 0))
+                tt_fiber_reclaim_parked(resumed);
+        } else {
+            pthread_mutex_lock(&conv_fiber_lock);
+            held_parks.push_back({ park->owner_serial, resumed->serial, from,
+                                   park->owner_sys_lo, park->owner_sys_hi, 0, 0, 1, 0 });
+            __atomic_store_n(&held_park_pending, (uint32_t)held_parks.size(), __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&conv_fiber_lock);
+        }
+    } else if (__builtin_expect(fiber_park_pending(), 0)) {
+        tt_fiber_reclaim_parked(resumed);
+    }
+}
+#endif
 
 /* tt_fibers we allocated: a guest buffer that merely carries FIBER_MAGIC never reaches free() */
 static pthread_mutex_t live_fibers_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -647,13 +713,11 @@ static WINAPI __attribute__((no_stack_protector)) void tt_SwitchToFiber(void *ta
     tt_thread *t = tt_current();
     from->seh_state = tt_seh_fiber_swap(to->seh_state);
     to->seh_state = NULL;
-    tt_fiber_reclaim_parked(t);       /* before swapping per-fiber host records so held/reclaim sees from's live frames */
-#ifndef __x86_64__   /* each fiber has its own SEH chain and WOW64 host-frame link */
+    if (__builtin_expect(fiber_park_pending(), 0))
+        tt_fiber_reclaim_parked(t);       /* before swapping per-fiber host records so held/reclaim sees from's live frames */
+#ifndef __x86_64__   /* each fiber has its own SEH chain */
     from->seh = TEB_FIELD(void *, TEB_ExceptionList);
     TEB_FIELD(void *, TEB_ExceptionList) = to->seh;
-    from->wow64_last_ebp = tt_wow64_last_ebp;
-    tt_wow64_last_ebp = to->wow64_last_ebp;
-    to->wow64_last_ebp = 0;
 #endif
     from->cxx_eh_state = tt_cxx_eh_fiber_swap(to->cxx_eh_state);   /* and its own C++ EH TLS */
     to->cxx_eh_state = NULL;
@@ -664,6 +728,11 @@ static WINAPI __attribute__((no_stack_protector)) void tt_SwitchToFiber(void *ta
     from->ntb_host_rec = tt_ntb_host_rec;
     tt_ntb_host_rec = to->ntb_host_rec;
     to->ntb_host_rec = NULL;
+#else
+    uintptr_t prev_w64 = tt_wow64_last_ebp;   /* per-fiber WOW64 host-frame link */
+    from->wow64_last_ebp = prev_w64;
+    tt_wow64_last_ebp = to->wow64_last_ebp;
+    to->wow64_last_ebp = 0;
 #endif
 #ifdef __x86_64__
     /* H-1: if switching away while running on SYSSTACK or NTB host bridge stack, keep watermarks
@@ -706,25 +775,13 @@ static WINAPI __attribute__((no_stack_protector)) void tt_SwitchToFiber(void *ta
         pthread_mutex_unlock(&conv_fiber_lock);
     }
 #else
-    uint64_t owner_serial = t->serial;
     uintptr_t cur_sp = (uintptr_t)__builtin_frame_address(0);
-    uintptr_t owner_sys_lo = 0, owner_sys_hi = 0, prev_sys_cur = 0, lowered_sys_cur = 0;
-    bool on_sys = tt_syscall_on_stack(cur_sp);
-    bool parked_sys = on_sys || tt_syscall_on_stack(from->wow64_last_ebp);
-    if (parked_sys) {
-        tt_syscall_stack_bounds(&owner_sys_lo, &owner_sys_hi);
-        if (on_sys) prev_sys_cur = tt_syscall_stack_lower(cur_sp - 512u, &lowered_sys_cur);
-        from->parked_sys_owner = owner_serial;
-        tt_syscall_fiber_park(1);
-    }
-    if (__builtin_expect(__atomic_load_n(&held_park_pending, __ATOMIC_ACQUIRE) != 0, 0)) {
-        pthread_mutex_lock(&conv_fiber_lock);
-        for (auto &h : held_parks) {
-            if (h.fiber == from) h.holder_serial = 0;
-            else if (h.fiber == to) h.holder_serial = owner_serial;
-        }
-        pthread_mutex_unlock(&conv_fiber_lock);
-    }
+    uintptr_t sys_lo = tt_sys_stack_lo, sys_top = tt_sys_stack_top;
+    tt_sys_park_state park;
+    bool parked_sys = false;
+    if (__builtin_expect((cur_sp - sys_lo) <= (sys_top - sys_lo) ||
+                         (prev_w64 | __atomic_load_n(&held_park_pending, __ATOMIC_ACQUIRE)) != 0, 0))
+        parked_sys = fiber_park_sys32_before(&park, t, from, to, cur_sp);
 #endif
     /* the stack last, after every call but tt_fiber_switch itself (bug: tt_seh_fiber_swap, whose frame is larger than what
      * was touched above, reached the guard with the other fiber's bounds in the TEB: a fatal host fault) */
@@ -742,8 +799,8 @@ static WINAPI __attribute__((no_stack_protector)) void tt_SwitchToFiber(void *ta
     TEB_FIELD(tt_fiber *, TEB_FiberData) = to;
     from->runner = nullptr; to->runner = t;
     tt_fiber_switch(&from->rsp, to->rsp, (from->flags & 1u) ? from->fx : nullptr, (to->flags & 1u) ? to->fx : nullptr);
-    from->parked_sys_owner = 0;
 #ifdef __x86_64__
+    from->parked_sys_owner = 0;
     tt_thread *resumed = tt_current();
     if (resumed->serial == owner_serial) {
         if (has_ntb_frames && tt_ntb_fiber_parked > 0) tt_ntb_fiber_parked--;
@@ -756,7 +813,8 @@ static WINAPI __attribute__((no_stack_protector)) void tt_SwitchToFiber(void *ta
             if (tt_sys_stack_cur == lowered_sys_cur) tt_sys_stack_cur = prev_sys_cur;
             tt_syscall_stack_unwind(cur_sp);
         }
-        tt_fiber_reclaim_parked(resumed);
+        if (__builtin_expect(fiber_park_pending(), 0))
+            tt_fiber_reclaim_parked(resumed);
     } else if (parked_sys || has_ntb_frames) {
         /* Migrated to another thread while still holding frames on owner's host stack: keep owner's
          * park count & watermark held until this fiber actually leaves owner's stack (or exits/deletes). */
@@ -768,21 +826,8 @@ static WINAPI __attribute__((no_stack_protector)) void tt_SwitchToFiber(void *ta
         pthread_mutex_unlock(&conv_fiber_lock);
     }
 #else
-    tt_thread *resumed = tt_current();
-    if (resumed->serial == owner_serial) {
-        if (parked_sys) {
-            tt_syscall_fiber_park(-1);
-            if (prev_sys_cur) tt_syscall_stack_restore(prev_sys_cur, lowered_sys_cur);
-            tt_syscall_stack_unwind(cur_sp);
-        }
-        tt_fiber_reclaim_parked(resumed);
-    } else if (parked_sys) {
-        pthread_mutex_lock(&conv_fiber_lock);
-        held_parks.push_back({ owner_serial, resumed->serial, from,
-                               owner_sys_lo, owner_sys_hi, 0, 0, 1, 0 });
-        __atomic_store_n(&held_park_pending, (uint32_t)held_parks.size(), __ATOMIC_RELEASE);
-        pthread_mutex_unlock(&conv_fiber_lock);
-    }
+    if (__builtin_expect(parked_sys || fiber_park_pending(), 0))
+        fiber_park_sys32_after(&park, from, parked_sys);
 #endif
 }
 /* for the stop handler's walk to the program's last frame (process.cpp): code that moves the thread to another
