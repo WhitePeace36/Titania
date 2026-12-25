@@ -20,6 +20,7 @@ extern void tt_rt_throw(int what, const char *msg);   /* src/msvcrt_cxx.cpp */
 #include <string.h>
 #include <unordered_map>
 #include "util/measured_copy.h"
+#include "util/unwind_undo.h"
 
 extern "C" unsigned char tt_crt_mbctype[257];
 
@@ -1363,19 +1364,30 @@ struct ExcPtrSlot {
     void *ctrl;
 };
 static void ep_addref(ExcPtrObj *o) { if (o) __atomic_add_fetch(&o->refs, 1, __ATOMIC_RELAXED); }
+static void ep_free_unconstructed(void *p)
+{
+    auto *o = (ExcPtrObj *)p;
+    if (o->obj_copy) tt_heap_free(o->obj_copy);
+    delete o;
+}
 static void ep_release(ExcPtrObj *o)
 {
     if (!o) return;
     if (__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0) {
         if (o->obj_copy) {
 #ifdef __x86_64__
-            if (o->dtor_addr) ((void (WINAPI *)(void *))o->dtor_addr)(o->obj_copy);
+            if (o->dtor_addr) {
+                tt::UnwindUndo undo(o, ep_free_unconstructed);
+                ((void (WINAPI *)(void *))o->dtor_addr)(o->obj_copy);
+                undo.end();
+            }
 #endif
             tt_heap_free(o->obj_copy);
         }
         delete o;
     }
 }
+static void ep_release_undo(void *p) { ep_release((ExcPtrObj *)p); }
 } // namespace
 
 static CDECL void tt___ExceptionPtrCreate(void *p)
@@ -1443,6 +1455,7 @@ static CDECL void tt___ExceptionPtrCopyException(void *dst, const void *obj, con
     memcpy(&old_s, dst, sizeof old_s);
     auto *o = new (std::nothrow) ExcPtrObj();
     if (o) {
+        tt::UnwindUndo undo(o, ep_free_unconstructed);
         o->code = 0xE06D7363u;
         o->flags = 1u;
 #ifdef __x86_64__
@@ -1504,9 +1517,13 @@ static CDECL void tt___ExceptionPtrCopyException(void *dst, const void *obj, con
         o->params[0] = 0x19930520u;
         o->params[1] = (ULONG_PTR)(o->obj_copy ? o->obj_copy : obj);
         o->params[2] = (ULONG_PTR)ti;
+        ExcPtrSlot ns{ o, o };
+        memcpy(dst, &ns, sizeof ns);
+        undo.end();
+    } else {
+        ExcPtrSlot ns{ nullptr, nullptr };
+        memcpy(dst, &ns, sizeof ns);
     }
-    ExcPtrSlot ns{ o, o };
-    memcpy(dst, &ns, sizeof ns);
     ep_release(old_s.ptr);
 }
 static CDECL void __attribute__((noreturn)) tt___ExceptionPtrRethrow(const void *p)
@@ -1515,24 +1532,46 @@ static CDECL void __attribute__((noreturn)) tt___ExceptionPtrRethrow(const void 
     if (p && tt_mem_readable(p, sizeof s)) memcpy(&s, p, sizeof s);
     auto re = (void (WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *))tt_builtin_lookup("kernel32", "RaiseException");
     if (re && s.ptr) {
+        ep_addref(s.ptr);
+        DWORD code, flags, nparams;
         ULONG_PTR params[4];
-        memcpy(params, s.ptr->params, sizeof params);
         alignas(16) uint8_t rethrow_buf[4096];
-        if (s.ptr->obj_copy && s.ptr->obj_size > 0 && s.ptr->obj_size <= sizeof rethrow_buf) {
-            memset(rethrow_buf, 0, s.ptr->obj_size);
+        bool need_obj_alive = false;
+        {
+            tt::UnwindUndo undo(s.ptr, ep_release_undo);
+            code = s.ptr->code;
+            flags = s.ptr->flags;
+            nparams = s.ptr->nparams;
+            memcpy(params, s.ptr->params, sizeof params);
+            if (s.ptr->obj_copy && s.ptr->obj_size > 0) {
+                if (s.ptr->obj_size <= sizeof rethrow_buf) {
+                    memset(rethrow_buf, 0, s.ptr->obj_size);
 #ifdef __x86_64__
-            if (s.ptr->copy_addr) {
-                if (s.ptr->copy_vb) ((void (WINAPI *)(void *, const void *, int))s.ptr->copy_addr)(rethrow_buf, s.ptr->obj_copy, 1);
-                else ((void (WINAPI *)(void *, const void *))s.ptr->copy_addr)(rethrow_buf, s.ptr->obj_copy);
-            } else {
-                memcpy(rethrow_buf, s.ptr->obj_copy, s.ptr->obj_size);
-            }
+                    if (s.ptr->copy_addr) {
+                        if (s.ptr->copy_vb) ((void (WINAPI *)(void *, const void *, int))s.ptr->copy_addr)(rethrow_buf, s.ptr->obj_copy, 1);
+                        else ((void (WINAPI *)(void *, const void *))s.ptr->copy_addr)(rethrow_buf, s.ptr->obj_copy);
+                    } else {
+                        memcpy(rethrow_buf, s.ptr->obj_copy, s.ptr->obj_size);
+                    }
 #else
-            memcpy(rethrow_buf, s.ptr->obj_copy, s.ptr->obj_size);
+                    memcpy(rethrow_buf, s.ptr->obj_copy, s.ptr->obj_size);
 #endif
-            params[1] = (ULONG_PTR)rethrow_buf;
+                    params[1] = (ULONG_PTR)rethrow_buf;
+                } else {
+                    need_obj_alive = true;
+                }
+            }
+            undo.end();
         }
-        re(s.ptr->code, s.ptr->flags, s.ptr->nparams, params);
+        if (need_obj_alive) {
+            tt::UnwindUndo hold(s.ptr, ep_release_undo);
+            re(code, flags, nparams, params);
+            hold.end();
+            ep_release(s.ptr);
+        } else {
+            ep_release(s.ptr);
+            re(code, flags, nparams, params);
+        }
     }
     if (re) re(0xE06D7363u, 1u, 0, nullptr);
     tt_exit_process(3);

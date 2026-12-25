@@ -13147,3 +13147,12 @@ src/kernel32_p3_ext.cpp              ^test_h11_sibs_a_1440\b
 src/ole32_propset.cpp                ^test_h11_sibs_a_1440\b
 src/oleaut32_ext.cpp                 ^test_h11_sibs_a_1440\b
 tests/test_h11_sibs_a_1440.c         ^test_h11_sibs_a_1440\b
+# test_h11_w2f_msvcrt_p2_1440: Hunt-11 Wave 2F CRT P2/P3 (H11C-9/10/15/16/17/18)
+src/msvcrt_eh32.cpp                  ^test_h11_w2f_msvcrt_p2_1440\b
+src/crt_legacy.cpp                   ^test_h11_w2f_msvcrt_p2_1440\b
+src/msvcrt_extra.cpp                 ^test_h11_w2f_msvcrt_p2_1440\b
+src/msvcrt.cpp                       ^test_h11_w2f_msvcrt_p2_1440\b
+src/msvcrt_str.cpp                   ^test_h11_w2f_msvcrt_p2_1440\b
+src/crt_o.cpp                        ^test_h11_w2f_msvcrt_p2_1440\b
+src/msvcrt_scanf.cpp                 ^test_h11_w2f_msvcrt_p2_1440\b
+tests/test_h11_w2f_msvcrt_p2_1440.c  ^test_h11_w2f_msvcrt_p2_1440\b

@@ -222,7 +222,8 @@ static void *callback_body[std::size(callback)];
 template <size_t K> static CDECL uintptr_t call_back(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d, uintptr_t e, uintptr_t f)
 {
     const auto body = (uintptr_t (CDECL *)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t))__atomic_load_n(&callback_body[K], __ATOMIC_ACQUIRE);
-    if (!a || !b || !c || !d || (K > 1 && !e)) return body(a, b, c, d, e, f);
+    /* bsearch (K == 6) permits key == NULL and passes it to cmp; bsearch_s (K == 7) refuses key == NULL under _o_ */
+    if ((K != 6 && !a) || !b || !c || !d || (K > 1 && !e)) return body(a, b, c, d, e, f);
     tt_crt_o_pause pause;
     return body(a, b, c, d, e, f);
 }

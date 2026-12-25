@@ -1801,7 +1801,7 @@ TT_EXPORTS("ucrtbase", ucrt_str_end,
     /* the "_o_" names: no recording, so the handler and never the end; but for the calls of sweep368 */
     { "_o_strtok_s", (void *)tt_strtok_s<CRT_SHARED> }, { "_o_wcstok_s", (void *)tt_wcstok_s<CRT_SHARED> }, { "_o_strerror_s", (void *)ucrt_strerror_s<CRT_SHARED> },
     { "_o_wcstombs", (void *)ucrt_wcstombs<CRT_SHARED> }, { "_o_mbstowcs", (void *)mbstowcs_<CRT_SHARED, true> }, { "_o_mbsrtowcs", (void *)ucrt_mbsrtowcs<CRT_SHARED> },
-    { "_o__wcsicmp", (void *)tt_crt::tt__wcsicmp }, { "_o_qsort_s", (void *)ucrt_qsort_s<CRT_SHARED> }, { "_o_bsearch", (void *)tt_bsearch },
+    { "_o__wcsicmp", (void *)wcsicmp_<CRT_SHARED> }, { "_o_qsort_s", (void *)ucrt_qsort_s<CRT_SHARED> }, { "_o_bsearch", (void *)bsearch_<CRT_SHARED> },
     { "_o_strtoul", (void *)strtou_o<ULONG, uint32_t, char> }, { "_o__strtoi64", (void *)strtoi64_<CRT_SHARED> },
     { "_o__strtoui64", (void *)strtou_o<uint64_t, uint64_t, char> }, { "_o_wcstol", (void *)wcstol_<CRT_SHARED> }, { "_o_wcstoul", (void *)strtou_o<ULONG, uint32_t, WCHAR> },
     { "_o__wcstoi64", (void *)wcstoi64_<CRT_SHARED> }, { "_o_atoi", (void *)ato_o<int, int32_t, char> }, { "_o_atol", (void *)ato_o<int, int32_t, char> },

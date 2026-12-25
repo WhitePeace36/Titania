@@ -23,7 +23,7 @@
 #include <string>
 #include "util/measured_copy.h"
 
-namespace tt_crt { const char *crt_strerror(int e, bool ucrt = false); WCHAR *env_dup_for(const WCHAR *name, bool wide); }   /* msvcrt.cpp, msvcrt_str.cpp */
+namespace tt_crt { const char *crt_strerror(int e, bool ucrt = false); WCHAR *env_dup_for(const WCHAR *name, bool wide); int crt_seh_filter(unsigned code, void *ep, bool fallback_unhandled); }   /* msvcrt.cpp, msvcrt_str.cpp */
 using tt_crt::crt_strerror;
 namespace {
 template <class F> F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
@@ -841,8 +841,9 @@ template <crt_dll D> static CDECL void *lfind_(const void *key, const void *base
 }
 TT_SEH_PASS_API(void *, tt__lsearch, (const void *key, void *base, unsigned *num, unsigned width, int (CDECL *cmp)(const void *, const void *)))
 {
+    if (!key || !base || !num || !width || !cmp) return invalid(EINVAL_), nullptr;
     void *r = TT_SEH_PASS_BODY(tt__lfind)(key, base, num, width, cmp);
-    if (r || !num || !base || !key) return r;
+    if (r) return r;
     char *e = (char *)base + (size_t)*num * width;
     memcpy(e, key, width);
     (*num)++;
@@ -1018,17 +1019,7 @@ static CDECL WCHAR *tt___dcrt_get_wide_environment_from_os(void)
  * unhandled-exception filter */
 static CDECL int tt__XcptFilter(DWORD code, void *ptrs)
 {
-    int sig = code == 0xC0000005 ? 11 : code == 0xC000001D || code == 0xC0000096 ? 4
-            : (code >= 0xC000008D && code <= 0xC0000093) || code == 0xC00002B4 || code == 0xC00002B5 ? 8 : 0;
-    if (!sig) return k32<LONG (WINAPI *)(void *)>("UnhandledExceptionFilter")(ptrs);
-    typedef void (CDECL *handler_t)(int, int);
-    CRT(signal, handler_t (CDECL *)(int, handler_t));
-    handler_t h = signal_(sig, nullptr);
-    if (!h) return 0;                                                    /* SIG_DFL: EXCEPTION_CONTINUE_SEARCH */
-    if (h == (handler_t)1) { signal_(sig, h); return -1; }               /* SIG_IGN: EXCEPTION_CONTINUE_EXECUTION */
-    int fpe = sig == 8 ? (int)(code - 0xC000008D + 0x82) : 0;            /* _FPE_DENORMAL... */
-    h(sig, fpe);
-    return -1;
+    return tt_crt::crt_seh_filter(code, ptrs, true);
 }
 #ifdef __x86_64__
 #define THISCALL

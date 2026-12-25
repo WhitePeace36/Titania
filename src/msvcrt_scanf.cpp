@@ -161,7 +161,7 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt, voi
         int size = 0;                                      /* 0 int, 1 short, 2 char, 3 long(32), 4 64-bit, 5 ptr-size, 6 long double */
         int text_w = 0;                                    /* 0: by specifier, 1: narrow, 2: wide */
         for (;;) {
-            if (*f >= '0' && *f <= '9') { width = width * 10 + (size_t)(*f++ - '0'); continue; }
+            if (*f >= '0' && *f <= '9') { size_t d = (size_t)(*f++ - '0'); width = width > (SIZE_MAX - d) / 10 ? SIZE_MAX - 1 : width * 10 + d; continue; }
             if (*f == 'h') { f++; if (*f == 'h') { size = (opt & SCANF_MSVCRT) ? 0 : 2; f++; } else { size = 1; text_w = 1; } }
             else if (*f == 'l') { f++; if (*f == 'l') { size = 4; f++; } else { size = 3; text_w = 2; } }
             else if (*f == 'L') { size = 6; f++; }
@@ -222,7 +222,6 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt, voi
             };
             if (sizeof(C) == 1 && wide_store && !suppress && !(opt & SCANF_MSVCRT)) collect(std::true_type()); else collect(std::false_type());
             if (token.empty()) return c == EOF_ ? at_eof_failure() : assigned;
-            if (is_c && token.size() < width && c == EOF_ && !token.size()) return at_eof_failure();
             conversions++;
             if (suppress) continue;
             void *dst = ap.ptr();

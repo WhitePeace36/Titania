@@ -748,14 +748,20 @@ static int seh_fpe_subcode(unsigned code)
     default:          return 0x81; /* _FPE_INVALID */
     }
 }
-static CDECL int tt__seh_filter_exe(unsigned code, void *ep)
+namespace tt_crt {
+int crt_seh_filter(unsigned code, void *ep, bool fallback_unhandled)
 {
-    if (!ep || !tt_mem_readable(ep, 2 * sizeof(void *))) return 0; /* EXCEPTION_CONTINUE_SEARCH */
-    struct { const DWORD *ExceptionRecord; void *ContextRecord; } ptrs;
-    memcpy(&ptrs, ep, sizeof ptrs);
     unsigned exc_code = code;
-    if (ptrs.ExceptionRecord && tt_mem_readable(ptrs.ExceptionRecord, sizeof(DWORD)))
-        memcpy(&exc_code, ptrs.ExceptionRecord, sizeof(DWORD));
+    if (ep && tt_mem_readable(ep, 2 * sizeof(void *))) {
+        struct { const DWORD *ExceptionRecord; void *ContextRecord; } ptrs;
+        memcpy(&ptrs, ep, sizeof ptrs);
+        DWORD rec_code = 0;
+        if (ptrs.ExceptionRecord && tt_mem_readable(ptrs.ExceptionRecord, sizeof(DWORD)))
+            memcpy(&rec_code, ptrs.ExceptionRecord, sizeof(DWORD));
+        if (rec_code) exc_code = rec_code;
+    } else if (!fallback_unhandled) {
+        return 0; /* EXCEPTION_CONTINUE_SEARCH */
+    }
     int sig = 0;
     switch (exc_code) {   /* the signal table: a C++ exception is not in it, it goes on to the unhandled-exception
                            * filter, whose terminate() ends the process (bug: EXECUTE_HANDLER, _exit(0xE06D7363)) */
@@ -772,7 +778,7 @@ static CDECL int tt__seh_filter_exe(unsigned code, void *ep)
         sig = 8; /* SIGFPE */
         break;
     default:
-        return 0; /* EXCEPTION_CONTINUE_SEARCH */
+        return fallback_unhandled ? (int)((LONG (WINAPI *)(void *))tt_builtin_lookup("kernel32", "UnhandledExceptionFilter"))(ep) : 0;
     }
     void *h = claim_sig_handler(sig);
     if (!h) return 0; /* SIG_DFL -> EXCEPTION_CONTINUE_SEARCH */
@@ -790,6 +796,11 @@ static CDECL int tt__seh_filter_exe(unsigned code, void *ep)
     }
     crt_xcpt_info_ptr = old_ep;
     return -1; /* EXCEPTION_CONTINUE_EXECUTION */
+}
+}
+static CDECL int tt__seh_filter_exe(unsigned code, void *ep)
+{
+    return tt_crt::crt_seh_filter(code, ep, false);
 }
 static CDECL int tt__seh_filter_dll(unsigned code, void *ep)
 {
