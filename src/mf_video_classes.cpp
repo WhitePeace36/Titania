@@ -19,6 +19,7 @@
 #include "mf.h"
 #include "mf_ffmpeg.h"
 #include "mf_d3d.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/file_save.h"
 #include "mf_ext.h"
@@ -1083,22 +1084,30 @@ public:
     {
         if (!flags || !tt_mem_writable(flags, sizeof(*flags))) return E_POINTER;
         if (id != 0) return MF_E_INVALIDSTREAMNUMBER;
-        tt::ScopedLock l(lock_);
-        if (!in_type_ || !out_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
-        *flags = pending_sample_ ? 0 : 1u /* MFT_INPUT_STATUS_ACCEPT_DATA */;
+        DWORD f;
+        {
+            tt::ScopedLock l(lock_);
+            if (!in_type_ || !out_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
+            f = pending_sample_ ? 0 : 1u /* MFT_INPUT_STATUS_ACCEPT_DATA */;
+        }
+        if (!tt_poke(flags, f)) return E_POINTER;
         return S_OK;
     }
 
     HRESULT WINAPI GetOutputStatus(DWORD *flags) override
     {
         if (!flags || !tt_mem_writable(flags, sizeof(*flags))) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (!in_type_ || !out_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
-        *flags = (pending_sample_
+        DWORD f;
+        {
+            tt::ScopedLock l(lock_);
+            if (!in_type_ || !out_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
+            f = (pending_sample_
 #ifdef TT_HAVE_FFMPEG
-                  || !encoded_q_.empty()
+                 || !encoded_q_.empty()
 #endif
-                  ) ? 1u /* MFT_OUTPUT_STATUS_SAMPLE_READY */ : 0;
+                 ) ? 1u /* MFT_OUTPUT_STATUS_SAMPLE_READY */ : 0;
+        }
+        if (!tt_poke(flags, f)) return E_POINTER;
         return S_OK;
     }
 

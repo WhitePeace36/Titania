@@ -12718,3 +12718,12 @@ src/util/handle_rights.h             ^test_h9_w2a_handle_aba_1440\b
 src/vulkan.cpp                       ^test_h9_w2a_handle_aba_1440\b
 src/wnf.cpp                          ^test_h9_w2a_handle_aba_1440\b
 tests/test_h9_w2a_handle_aba_1440.c  ^test_h9_w2a_handle_aba_1440\b
+# test_h9_w4a2_mf_com_1440: H9C-9 Part 2 (MF/DShow off-lock guest reads/writes)
+src/mfplat.cpp                       ^test_h9_w4a2_mf_com_1440\b
+src/mfsession.cpp                    ^test_h9_w4a2_mf_com_1440\b
+src/mfbuffer.cpp                     ^test_h9_w4a2_mf_com_1440\b
+src/mf_ext.cpp                       ^test_h9_w4a2_mf_com_1440\b
+src/mf_video_classes.cpp             ^test_h9_w4a2_mf_com_1440\b
+src/mf_dxva_ifaces.cpp               ^test_h9_w4a2_mf_com_1440\b
+src/dshow_classes.cpp                ^test_h9_w4a2_mf_com_1440\b
+tests/test_h9_w4a2_mf_com_1440.c     ^test_h9_w4a2_mf_com_1440\b

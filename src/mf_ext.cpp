@@ -26,6 +26,7 @@
 #include "mf_ext.h"
 #include "istream.h"
 #include "com_server.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/random.h"
 #include "util/oleaut_decl.h"
@@ -2062,11 +2063,12 @@ public:
         size_t len = 0;
         if (!path) return E_INVALIDARG;
         if (!tt_safe_wcsnlen(path, 32767, &len) || len >= 32767) return E_INVALIDARG;
+        std::vector<WCHAR> tmp(len + 1, 0);
+        if (len && !tt_peek_copy(tmp.data(), path, len * sizeof(WCHAR))) return E_POINTER;
         GuestObjRef<IMFActivate_> *old_bs = nullptr;
         {
             tt::ScopedLock l(cfg_lock_);
-            path_.assign(path, path + len);
-            path_.push_back(0);
+            path_.swap(tmp);
             old_bs = bs_activate_;
             bs_activate_ = nullptr;
         }
@@ -2666,8 +2668,9 @@ public:
     HRESULT WINAPI LoggedOnUser(BOOL *out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        *out = logged_on_ && !have_user_;
+        BOOL v;
+        { tt::ScopedLock l(lock_); v = logged_on_ && !have_user_; }
+        if (!tt_poke(out, v)) return E_POINTER;
         return S_OK;
     }
     void set_logged_on(bool v) { tt::ScopedLock l(lock_); logged_on_ = v; }

@@ -23,6 +23,7 @@
 #include "mf_dxva_ifaces.h"
 #include "rtworkq.h"
 #include "wasapi_com.h"
+#include "util/guest_copy.h"
 #include "util/clock_sync.h"
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
@@ -307,17 +308,35 @@ public:
         return S_OK;
     }
     HRESULT WINAPI GetNodeType(DWORD *type) override { if (!type) return E_POINTER; *type = type_; return S_OK; }
-    HRESULT WINAPI GetTopoNodeID(ULONGLONG *id) override { if (!id || !tt_mem_writable(id, sizeof(*id))) return E_POINTER; tt::ScopedLock l(lock_); *id = id_; return S_OK; }
+    HRESULT WINAPI GetTopoNodeID(ULONGLONG *id) override
+    {
+        if (!id || !tt_mem_writable(id, sizeof(*id))) return E_POINTER;
+        ULONGLONG v;
+        { tt::ScopedLock l(lock_); v = id_; }
+        if (!tt_poke_copy(id, &v, sizeof(v))) return E_POINTER;
+        return S_OK;
+    }
     HRESULT WINAPI SetTopoNodeID(ULONGLONG id) override { tt::ScopedLock l(lock_); id_ = id; return S_OK; }
     /* preferred types count as streams, like on Windows (except a tee's single input) */
     HRESULT WINAPI GetInputCount(DWORD *n) override
     {
         if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        *n = (DWORD)std::max(inputs_.size(), type_ == MF_TOPOLOGY_TEE_NODE ? 0 : in_pref_.size());
+        DWORD cnt;
+        {
+            tt::ScopedLock l(lock_);
+            cnt = (DWORD)std::max(inputs_.size(), type_ == MF_TOPOLOGY_TEE_NODE ? 0 : in_pref_.size());
+        }
+        if (!tt_poke(n, cnt)) return E_POINTER;
         return S_OK;
     }
-    HRESULT WINAPI GetOutputCount(DWORD *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; tt::ScopedLock l(lock_); *n = (DWORD)std::max(outputs_.size(), out_pref_.size()); return S_OK; }
+    HRESULT WINAPI GetOutputCount(DWORD *n) override
+    {
+        if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
+        DWORD cnt;
+        { tt::ScopedLock l(lock_); cnt = (DWORD)std::max(outputs_.size(), out_pref_.size()); }
+        if (!tt_poke(n, cnt)) return E_POINTER;
+        return S_OK;
+    }
     HRESULT WINAPI ConnectOutput(DWORD out, IMFTopologyNode_ *down, DWORD in) override
     {
         if (!down) return E_POINTER;
@@ -524,7 +543,14 @@ public:
         }
         return qi(*piid, out, { &IID_IMFAttributes, &IID_IMFTopology, &IID_TtTopology });
     }
-    HRESULT WINAPI GetTopologyID(ULONGLONG *id) override { if (!id || !tt_mem_writable(id, sizeof(*id))) return E_POINTER; tt::ScopedLock l(lock_); *id = id_; return S_OK; }
+    HRESULT WINAPI GetTopologyID(ULONGLONG *id) override
+    {
+        if (!id || !tt_mem_writable(id, sizeof(*id))) return E_POINTER;
+        ULONGLONG v;
+        { tt::ScopedLock l(lock_); v = id_; }
+        if (!tt_poke_copy(id, &v, sizeof(v))) return E_POINTER;
+        return S_OK;
+    }
     HRESULT WINAPI AddNode(IMFTopologyNode_ *node) override
     {
         if (!node) return E_POINTER;
@@ -557,15 +583,26 @@ public:
         drop->Release();
         return S_OK;
     }
-    HRESULT WINAPI GetNodeCount(WORD *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; tt::ScopedLock l(lock_); *n = (WORD)nodes_.size(); return S_OK; }
+    HRESULT WINAPI GetNodeCount(WORD *n) override
+    {
+        if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
+        WORD cnt;
+        { tt::ScopedLock l(lock_); cnt = (WORD)nodes_.size(); }
+        if (!tt_poke_copy(n, &cnt, sizeof(cnt))) return E_POINTER;
+        return S_OK;
+    }
     HRESULT WINAPI GetNode(WORD i, IMFTopologyNode_ **node) override
     {
         if (!node || !tt_mem_writable(node, sizeof(*node))) return E_POINTER;
         *node = nullptr;
-        tt::ScopedLock l(lock_);
-        if (i >= nodes_.size()) return MF_E_INVALIDINDEX;
-        nodes_[i]->grab_ref();
-        *node = nodes_[i];
+        Node *n = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (i >= nodes_.size()) return MF_E_INVALIDINDEX;
+            n = nodes_[i];
+            n->grab_ref();
+        }
+        if (!tt_poke(node, static_cast<IMFTopologyNode_ *>(n))) { n->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI Clear() override
@@ -630,13 +667,16 @@ public:
     }
     HRESULT WINAPI GetNodeByID(ULONGLONG id, IMFTopologyNode_ **node) override
     {
-        if (!node) return E_POINTER;
+        if (!node || !tt_mem_writable(node, sizeof(*node))) return E_POINTER;
         *node = nullptr;
-        tt::ScopedLock l(lock_);
-        Node *n = by_id(id);
-        if (!n) return MF_E_NOT_FOUND;
-        n->grab_ref();
-        *node = n;
+        Node *n = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            n = by_id(id);
+            if (!n) return MF_E_NOT_FOUND;
+            n->grab_ref();
+        }
+        if (!tt_poke(node, static_cast<IMFTopologyNode_ *>(n))) { n->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT collect(DWORD type, IMFCollection_ **out)
@@ -4607,12 +4647,16 @@ public:
     }
     HRESULT WINAPI GetClock(IMFClock_ **clock) override
     {
-        if (!clock) return E_POINTER;
+        if (!clock || !tt_mem_writable(clock, sizeof(*clock))) return E_POINTER;
         *clock = nullptr;
-        tt::ScopedLock l(lock_);
-        if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
-        clock_->grab_ref();
-        *clock = clock_;
+        PresentationClock *clk = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
+            clk = clock_;
+            clk->grab_ref();
+        }
+        if (!tt_poke(clock, static_cast<IMFClock_ *>(clk))) { clk->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetSessionCapabilities(DWORD *caps) override
@@ -4636,13 +4680,17 @@ public:
     }
     HRESULT WINAPI GetFullTopology(DWORD flags, ULONGLONG id, IMFTopology_ **topo) override
     {
-        if (!topo) return E_POINTER;
+        if (!topo || !tt_mem_writable(topo, sizeof(*topo))) return E_POINTER;
         *topo = nullptr;
-        tt::ScopedLock l(lock_);
-        if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
-        if (!topo_ || (!(flags & 1 /* MFSESSION_GETFULLTOPOLOGY_CURRENT */) && topo_->id_ != id)) return MF_E_NOT_FOUND;
-        topo_->grab_ref();
-        *topo = topo_;
+        Topology *t = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
+            if (!topo_ || (!(flags & 1 /* MFSESSION_GETFULLTOPOLOGY_CURRENT */) && topo_->id_ != id)) return MF_E_NOT_FOUND;
+            t = topo_;
+            t->grab_ref();
+        }
+        if (!tt_poke(topo, static_cast<IMFTopology_ *>(t))) { t->Release(); return E_POINTER; }
         return S_OK;
     }
 };
@@ -4794,12 +4842,16 @@ public:
     HRESULT WINAPI GetRate(BOOL *thin, float *rate) override
     {
         if (!rate || !tt_mem_writable(rate, sizeof(*rate))) return E_POINTER;
-        if (thin) {
-            if (!tt_mem_writable(thin, sizeof(*thin))) return E_POINTER;
+        if (thin && !tt_mem_writable(thin, sizeof(*thin))) return E_POINTER;
+        BOOL th = FALSE;
+        float r = 0.0f;
+        {
+            tt::ScopedLock l(s->lock_);
+            th = s->thin_;
+            r = s->rate_;
         }
-        tt::ScopedLock l(s->lock_);
-        if (thin) *thin = s->thin_;
-        *rate = s->rate_;
+        if (thin && !tt_poke(thin, th)) return E_POINTER;
+        if (!tt_poke_copy(rate, &r, sizeof(r))) return E_POINTER;
         return S_OK;
     }
 };
@@ -5098,17 +5150,26 @@ public:
     HRESULT WINAPI GetCharacteristics(DWORD *caps) override
     {
         if (!tt_probe_write_obj(caps)) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (shutdown_) return MF_E_SHUTDOWN;
-        *caps = 0x1u /* MFMEDIASOURCE_IS_LIVE */;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+        }
+        if (!tt_poke(caps, (DWORD)0x1u /* MFMEDIASOURCE_IS_LIVE */)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI CreatePresentationDescriptor(IMFPresentationDescriptor_ **out) override
     {
         if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (shutdown_) return MF_E_SHUTDOWN;
-        return pd_ ? pd_->Clone(out) : E_UNEXPECTED_;
+        *out = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+        }
+        if (!pd_) return E_UNEXPECTED_;
+        IMFPresentationDescriptor_ *clone = nullptr;
+        HRESULT hr = pd_->Clone(&clone);
+        if (hr >= 0 && !tt_poke(out, clone)) { if (clone) clone->Release(); return E_POINTER; }
+        return hr;
     }
     HRESULT WINAPI Start(IMFPresentationDescriptor_ *pd, const GUID *fmt, const PROPVARIANT *pos) override;
     HRESULT WINAPI Stop() override;
@@ -5795,18 +5856,24 @@ public:
     {
         if (id) return MF_E_INVALIDSTREAMNUMBER;
         if (!info || !tt_mem_writable(info, sizeof(*info))) return E_POINTER;
-        memset(info, 0, sizeof *info);
-        tt::ScopedLock l(lock_);
-        info->cbSize = in_size_;
+        MFT_INPUT_STREAM_INFO_ out{};
+        {
+            tt::ScopedLock l(lock_);
+            out.cbSize = in_size_;
+        }
+        if (!tt_poke_copy(info, &out, sizeof(out))) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GetOutputStreamInfo(DWORD id, MFT_OUTPUT_STREAM_INFO_ *info) override
     {
         if (id) return MF_E_INVALIDSTREAMNUMBER;
         if (!info || !tt_mem_writable(info, sizeof(*info))) return E_POINTER;
-        memset(info, 0, sizeof *info);
-        tt::ScopedLock l(lock_);
-        info->cbSize = out_size_ ? out_size_ : in_size_;
+        MFT_OUTPUT_STREAM_INFO_ out{};
+        {
+            tt::ScopedLock l(lock_);
+            out.cbSize = out_size_ ? out_size_ : in_size_;
+        }
+        if (!tt_poke_copy(info, &out, sizeof(out))) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GetAttributes(IMFAttributes_ **out) override
@@ -5952,17 +6019,25 @@ public:
     {
         if (id) return MF_E_INVALIDSTREAMNUMBER;
         if (!flags || !tt_mem_writable(flags, sizeof(*flags))) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (!in_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
-        *flags = sample_ ? 0 : 1 /* MFT_INPUT_STATUS_ACCEPT_DATA */;
+        DWORD f;
+        {
+            tt::ScopedLock l(lock_);
+            if (!in_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
+            f = sample_ ? 0 : 1 /* MFT_INPUT_STATUS_ACCEPT_DATA */;
+        }
+        if (!tt_poke(flags, f)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GetOutputStatus(DWORD *flags) override
     {
         if (!flags || !tt_mem_writable(flags, sizeof(*flags))) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (!out_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
-        *flags = sample_ ? 1 /* MFT_OUTPUT_STATUS_SAMPLE_READY */ : 0;
+        DWORD f;
+        {
+            tt::ScopedLock l(lock_);
+            if (!out_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
+            f = sample_ ? 1 /* MFT_OUTPUT_STATUS_SAMPLE_READY */ : 0;
+        }
+        if (!tt_poke(flags, f)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI SetOutputBounds(LONGLONG lower, LONGLONG upper) override
@@ -6003,20 +6078,21 @@ public:
     {
         if (!bufs || !status || !tt_mem_writable(bufs, sizeof(*bufs)) || !tt_mem_writable(status, sizeof(*status))) return E_POINTER;
         if (n != 1) return E_INVALIDARG;
-        if (bufs[0].dwStreamID != 0) return MF_E_INVALIDSTREAMNUMBER;
-        *status = 0;
-        bufs[0].dwStatus = 0;
-        bufs[0].pEvents = nullptr;
+        MFT_OUTPUT_DATA_BUFFER_ in_buf{};
+        if (!tt_peek_copy(&in_buf, bufs, sizeof(in_buf))) return E_POINTER;
+        if (in_buf.dwStreamID != 0) return MF_E_INVALIDSTREAMNUMBER;
+        if (!tt_poke(status, (DWORD)0) || !tt_poke(&bufs[0].dwStatus, (DWORD)0) || !tt_poke(&bufs[0].pEvents, (IMFCollection_ *)nullptr))
+            return E_POINTER;
+        IMFSample_ *dst = in_buf.pSample;
         IMFSample_ *in_sample = nullptr;
         {
             tt::ScopedLock l(lock_);
             if (!in_type_ || !out_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
             if (!sample_) return MF_E_TRANSFORM_NEED_MORE_INPUT;
-            if (!bufs[0].pSample) return E_INVALIDARG;
+            if (!dst) return E_INVALIDARG;
             in_sample = sample_;
             sample_ = nullptr;
         }
-        IMFSample_ *dst = bufs[0].pSample;
         HRESULT hr = S_OK;
         if (dst != in_sample) {
             in_sample->CopyAllItems(dst);
@@ -6675,10 +6751,13 @@ public:
     HRESULT WINAPI GetCharacteristics(DWORD *caps) override
     {
         if (!caps || !tt_mem_writable(caps, sizeof(*caps))) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (shutdown_) return MF_E_SHUTDOWN;
-        *caps = 0x2 /* MFMEDIASOURCE_CAN_SEEK */ | 0x4 /* MFMEDIASOURCE_CAN_PAUSE */ |
-                0x10 /* MFMEDIASOURCE_HAS_MULTIPLE_PRESENTATIONS */ | 0x20 /* CAN_SKIPFORWARD */ | 0x40 /* CAN_SKIPBACKWARD */;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+        }
+        DWORD v = 0x2 /* MFMEDIASOURCE_CAN_SEEK */ | 0x4 /* MFMEDIASOURCE_CAN_PAUSE */ |
+                  0x10 /* MFMEDIASOURCE_HAS_MULTIPLE_PRESENTATIONS */ | 0x20 /* CAN_SKIPFORWARD */ | 0x40 /* CAN_SKIPBACKWARD */;
+        if (!tt_poke(caps, v)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI CreatePresentationDescriptor(IMFPresentationDescriptor_ **out) override

@@ -12,6 +12,7 @@
 #include "rtworkq.h"
 #include "istream.h"
 #include "util/com_alloc.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include <pthread.h>
@@ -358,10 +359,14 @@ public:
     HRESULT get_desired(LONGLONG *time, LONGLONG *duration)
     {
         if (!time || !duration || !tt_mem_writable(time, sizeof(*time)) || !tt_mem_writable(duration, sizeof(*duration))) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (!has_desired_) return (HRESULT)0xC00D36D6u /* MF_E_NOT_AVAILABLE */;
-        *time = desired_time_;
-        *duration = desired_duration_;
+        LONGLONG t = 0, d = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if (!has_desired_) return (HRESULT)0xC00D36D6u /* MF_E_NOT_AVAILABLE */;
+            t = desired_time_;
+            d = desired_duration_;
+        }
+        if (!tt_poke_copy(time, &t, sizeof(t)) || !tt_poke_copy(duration, &d, sizeof(d))) return E_POINTER;
         return S_OK;
     }
     void set_desired(LONGLONG time, LONGLONG duration)
@@ -390,7 +395,15 @@ public:
     HRESULT WINAPI SetSampleTime(LONGLONG t) override { time_ = t; has_time_ = true; return S_OK; }
     HRESULT WINAPI GetSampleDuration(LONGLONG *d) override { if (!d) return E_INVALIDARG; if (!has_duration_) return MF_E_NO_SAMPLE_DURATION; *d = duration_; return S_OK; }
     HRESULT WINAPI SetSampleDuration(LONGLONG d) override { duration_ = d; has_duration_ = true; return S_OK; }
-    HRESULT WINAPI GetBufferCount(DWORD *n) override { if (!n) return E_INVALIDARG; if (!tt_mem_writable(n, sizeof(*n))) return E_POINTER; tt::ScopedLock l(lock_); *n = (DWORD)buffers_.size(); return S_OK; }
+    HRESULT WINAPI GetBufferCount(DWORD *n) override
+    {
+        if (!n) return E_INVALIDARG;
+        if (!tt_mem_writable(n, sizeof(*n))) return E_POINTER;
+        DWORD cnt;
+        { tt::ScopedLock l(lock_); cnt = (DWORD)buffers_.size(); }
+        if (!tt_poke(n, cnt)) return E_POINTER;
+        return S_OK;
+    }
     HRESULT WINAPI GetBufferByIndex(DWORD i, IMFMediaBuffer_ **out) override
     {
         if (!out) return E_INVALIDARG;
@@ -631,14 +644,34 @@ ULONG WINAPI Sample::Release()
 }
 HRESULT Sample::set_allocator(IMFAsyncCallback_ *cb, tt::IUnknown *state)
 {
-    tt::ScopedLock l(lock_);
-    if (tracked_result_) return MF_E_NOTACCEPTING;
-    if (!cb) return E_INVALIDARG;
-    HRESULT hr = tt_rtwq_create_async_result(static_cast<IMFSample_ *>(this), cb, state, &tracked_result_);
-    if (hr < 0) return hr;
-    tracked_refs_ = 1 + (state == static_cast<tt::IUnknown *>(&tracked_iface_) ||
-                         state == static_cast<tt::IUnknown *>(&desired_iface_) ||
-                         state == static_cast<tt::IUnknown *>(static_cast<IMFSample_ *>(this)));
+    {
+        tt::ScopedLock l(lock_);
+        if (tracked_result_) return MF_E_NOTACCEPTING;
+    }
+    if (!cb || !tt_probe_com_iface(cb, 5, true)) return E_INVALIDARG;
+    if (state && !tt_probe_com_iface(state, 3, true)) return E_INVALIDARG;
+    IMFAsyncResult_ *ar = nullptr;
+    HRESULT hr;
+    {
+        tt::AppCall app;
+        hr = tt_rtwq_create_async_result(static_cast<IMFSample_ *>(this), cb, state, &ar);
+    }
+    if (hr < 0 || !ar) return hr < 0 ? hr : E_OUTOFMEMORY;
+    bool installed = false;
+    {
+        tt::ScopedLock l(lock_);
+        if (!tracked_result_) {
+            tracked_result_ = ar;
+            tracked_refs_ = 1 + (state == static_cast<tt::IUnknown *>(&tracked_iface_) ||
+                                 state == static_cast<tt::IUnknown *>(&desired_iface_) ||
+                                 state == static_cast<tt::IUnknown *>(static_cast<IMFSample_ *>(this)));
+            installed = true;
+        }
+    }
+    if (!installed) {
+        { tt::AppCall app; ar->Release(); }
+        return MF_E_NOTACCEPTING;
+    }
     return S_OK;
 }
 HRESULT WINAPI TrackedIface::QueryInterface(const GUID &iid, void **out) { return s->QueryInterface(iid, out); }
@@ -828,18 +861,25 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFMediaEventQueue }); }
     HRESULT WINAPI GetEvent(DWORD flags, IMFMediaEvent_ **ev) override
     {
-        if (!ev) return E_POINTER;
+        if (!ev || !tt_mem_writable(ev, sizeof(*ev))) return E_POINTER;
         *ev = nullptr;
-        tt::ScopedLock l(m_);
-        if (shutdown_) return MF_E_SHUTDOWN;
-        if (waiting_ || in_flight_) return MF_E_MULTIPLE_SUBSCRIBERS_;
-        while (events_.empty()) {
-            if (flags & 1 /* MF_EVENT_FLAG_NO_WAIT */) return MF_E_NO_EVENTS_AVAILABLE;
-            pthread_cond_wait(&c_, &m_);
+        IMFMediaEvent_ *res = nullptr;
+        {
+            tt::ScopedLock l(m_);
             if (shutdown_) return MF_E_SHUTDOWN;
+            if (waiting_ || in_flight_) return MF_E_MULTIPLE_SUBSCRIBERS_;
+            while (events_.empty()) {
+                if (flags & 1 /* MF_EVENT_FLAG_NO_WAIT */) return MF_E_NO_EVENTS_AVAILABLE;
+                pthread_cond_wait(&c_, &m_);
+                if (shutdown_) return MF_E_SHUTDOWN;
+            }
+            res = events_.front();
+            events_.pop_front();
         }
-        *ev = events_.front();
-        events_.pop_front();
+        if (!tt_poke(ev, res)) {
+            if (res) { tt::AppCall app; res->Release(); }
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI BeginGetEvent(IMFAsyncCallback_ *cb, tt::IUnknown *state) override
@@ -890,28 +930,43 @@ public:
     }
     HRESULT WINAPI EndGetEvent(IMFAsyncResult_ *result, IMFMediaEvent_ **ev) override
     {
-        if (!result || !ev) return E_POINTER;
+        if (!result || !ev || !tt_mem_writable(ev, sizeof(*ev))) return E_POINTER;
         *ev = nullptr;
+        IMFMediaEvent_ *res = nullptr;
+        bool found = false;
         {
             tt::ScopedLock l(m_);
             for (auto it = completed_.begin(); it != completed_.end(); ++it) {
                 if (it->first == result) {
-                    *ev = it->second;
+                    res = it->second;
                     completed_.erase(it);
                     if (in_flight_ == result) {
                         in_flight_ = nullptr;
                         in_flight_cb_ = nullptr;
                         in_flight_state_ = nullptr;
                     }
-                    return S_OK;
+                    found = true;
+                    break;
                 }
             }
-            if (shutdown_) return MF_E_SHUTDOWN;
+            if (!found && shutdown_) return MF_E_SHUTDOWN;
+        }
+        if (found) {
+            if (!tt_poke(ev, res)) {
+                if (res) { tt::AppCall app; res->Release(); }
+                return E_POINTER;
+            }
+            return S_OK;
         }
         tt::IUnknown *o = nullptr;
         if (result->GetObject(&o) < 0 || !o) return E_FAIL;
-        HRESULT hr = o->QueryInterface(IID_IMFMediaEvent, (void **)ev);
+        IMFMediaEvent_ *qi_ev = nullptr;
+        HRESULT hr = o->QueryInterface(IID_IMFMediaEvent, (void **)&qi_ev);
         o->Release();
+        if (hr >= 0 && !tt_poke(ev, qi_ev)) {
+            if (qi_ev) { tt::AppCall app; qi_ev->Release(); }
+            return E_POINTER;
+        }
         return hr;
     }
     HRESULT WINAPI QueueEvent(IMFMediaEvent_ *ev) override
@@ -1024,7 +1079,14 @@ class Collection final : public tt::Com<Collection, IMFCollection_> {
 public:
     ~Collection() { for (auto *u : items_) if (u) u->unpin(); pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFCollection }); }
-    HRESULT WINAPI GetElementCount(DWORD *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; tt::ScopedLock l(lock_); *n = (DWORD)items_.size(); return S_OK; }
+    HRESULT WINAPI GetElementCount(DWORD *n) override
+    {
+        if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
+        DWORD cnt;
+        { tt::ScopedLock l(lock_); cnt = (DWORD)items_.size(); }
+        if (!tt_poke(n, cnt)) return E_POINTER;
+        return S_OK;
+    }
     HRESULT WINAPI GetElement(DWORD i, tt::IUnknown **out) override
     {
         if (!out) return E_POINTER;
@@ -1892,53 +1954,59 @@ public:
     HRESULT WINAPI GetCount(DWORD *cProps) override
     {
         if (!cProps || !tt_mem_writable(cProps, sizeof(DWORD))) return E_INVALIDARG;
-        pthread_mutex_lock(&mu_);
-        *cProps = (DWORD)items_.size();
-        pthread_mutex_unlock(&mu_);
+        DWORD cnt;
+        { tt::ScopedLock l(mu_); cnt = (DWORD)items_.size(); }
+        if (!tt_poke(cProps, cnt)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GetAt(DWORD iProp, PROPERTYKEY *pkey) override
     {
         if (!pkey || !tt_mem_writable(pkey, sizeof(PROPERTYKEY))) return E_INVALIDARG;
-        pthread_mutex_lock(&mu_);
-        if (iProp >= items_.size()) { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
-        *pkey = items_[iProp].key;
-        pthread_mutex_unlock(&mu_);
+        PROPERTYKEY k{};
+        {
+            tt::ScopedLock l(mu_);
+            if (iProp >= items_.size()) return E_INVALIDARG;
+            k = items_[iProp].key;
+        }
+        if (!tt_poke_copy(pkey, &k, sizeof(k))) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GetValue(const PROPERTYKEY *key, PROPVARIANT *pv) override
     {
         if (!pv || !tt_mem_writable(pv, sizeof(PROPVARIANT))) return E_INVALIDARG;
-        memset(pv, 0, sizeof(*pv));
-        if (!key || !tt_mem_readable(key, sizeof(PROPERTYKEY))) return S_FALSE;
+        if (!tt_poke_zero(pv, sizeof(*pv))) return E_POINTER;
+        PROPERTYKEY k{};
+        if (!key || !tt_peek_copy(&k, key, sizeof(k))) return S_FALSE;
         std::shared_ptr<Holder> snap;
-        pthread_mutex_lock(&mu_);
-        for (const auto &e : items_) {
-            if (e.key == *key) { snap = e.val; break; }
+        {
+            tt::ScopedLock l(mu_);
+            for (const auto &e : items_) {
+                if (e.key == k) { snap = e.val; break; }
+            }
         }
-        pthread_mutex_unlock(&mu_);
         return snap ? copy_pv(pv, &snap->val) : S_FALSE;
     }
     HRESULT WINAPI SetValue(const PROPERTYKEY *key, const PROPVARIANT *pv) override
     {
-        if (!key || !tt_mem_readable(key, sizeof(PROPERTYKEY)) || !pv || !tt_mem_readable(pv, sizeof(PROPVARIANT)))
+        PROPERTYKEY k{};
+        if (!key || !tt_peek_copy(&k, key, sizeof(k)) || !pv || !tt_mem_readable(pv, sizeof(PROPVARIANT)))
             return E_INVALIDARG;
         auto holder = std::make_shared<Holder>();
         HRESULT hr = copy_pv(&holder->val, pv);
         if (hr < 0) return hr;
         std::shared_ptr<Holder> old;
-        pthread_mutex_lock(&mu_);
-        for (auto &e : items_) {
-            if (e.key == *key) {
-                old = std::move(e.val);
-                e.val = std::move(holder);
-                pthread_mutex_unlock(&mu_);
-                return S_OK;
+        {
+            tt::ScopedLock l(mu_);
+            for (auto &e : items_) {
+                if (e.key == k) {
+                    old = std::move(e.val);
+                    e.val = std::move(holder);
+                    return S_OK;
+                }
             }
+            if (items_.size() >= 4096) return E_OUTOFMEMORY;
+            items_.push_back({ k, std::move(holder) });
         }
-        if (items_.size() >= 4096) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
-        items_.push_back({ *key, std::move(holder) });
-        pthread_mutex_unlock(&mu_);
         return S_OK;
     }
     HRESULT WINAPI Commit() override { return E_NOTIMPL; }

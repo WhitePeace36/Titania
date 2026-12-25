@@ -10,6 +10,7 @@
 #include "mf_attr.h"
 #include "mf_dxva_ifaces.h"
 #include "util/call_refs.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/unwind_lock.h"
 #include <deque>
@@ -180,15 +181,26 @@ public:
         if (!scan0 || !pitch || !tt_mem_writable(scan0, sizeof(*scan0)) || !tt_mem_writable(pitch, sizeof(*pitch))) return E_POINTER;
         if (start && !tt_mem_writable(start, sizeof(*start))) return E_POINTER;
         if (len && !tt_mem_writable(len, sizeof(*len))) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (linear_locks_) return MF_E_UNEXPECTED;
-        if (!locks_) lock_flags_ = flags;
-        else if (lock_flags_ == LOCK_WRITE && flags != LOCK_WRITE) return HRESULT_ERROR_WAS_LOCKED;   /* the first lock's flags count */
-        locks_++;
-        *scan0 = scanline0();
-        *pitch = bottom_up_ ? -(LONG)pitch_ : (LONG)pitch_;
-        if (start) *start = data_;
-        if (len) *len = max_;
+        BYTE *s0 = nullptr;
+        LONG p = 0;
+        BYTE *st = nullptr;
+        DWORD mx = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if (linear_locks_) return MF_E_UNEXPECTED;
+            if (!locks_) lock_flags_ = flags;
+            else if (lock_flags_ == LOCK_WRITE && flags != LOCK_WRITE) return HRESULT_ERROR_WAS_LOCKED;   /* the first lock's flags count */
+            locks_++;
+            s0 = scanline0();
+            p = bottom_up_ ? -(LONG)pitch_ : (LONG)pitch_;
+            st = data_;
+            mx = max_;
+        }
+        if (!tt_poke(scan0, s0) || !tt_poke(pitch, p) ||
+            (start && !tt_poke(start, st)) || (len && !tt_poke(len, mx))) {
+            unlock2d();
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT unlock2d()
@@ -216,19 +228,26 @@ public:
         if (!data || !tt_mem_writable(data, sizeof(*data))) return E_POINTER;
         if (max && !tt_mem_writable(max, sizeof(*max))) return E_POINTER;
         if (cur && !tt_mem_writable(cur, sizeof(*cur))) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (!linear_locks_) {
-            if (locks_) return MF_E_INVALIDREQUEST;   /* locked with Lock2D */
-            if (!contiguous()) {
-                linear_ = (BYTE *)malloc(plane_size_ ? plane_size_ : 1);
-                if (!linear_) return E_OUTOFMEMORY;
-                copy_image(linear_, width_, data_, pitch_);
+        BYTE *d = nullptr;
+        DWORD ps = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if (!linear_locks_) {
+                if (locks_) return MF_E_INVALIDREQUEST;   /* locked with Lock2D */
+                if (!contiguous()) {
+                    linear_ = (BYTE *)malloc(plane_size_ ? plane_size_ : 1);
+                    if (!linear_) return E_OUTOFMEMORY;
+                    copy_image(linear_, width_, data_, pitch_);
+                }
             }
+            linear_locks_++;
+            d = linear_ ? linear_ : data_;
+            ps = plane_size_;
         }
-        linear_locks_++;
-        *data = linear_ ? linear_ : data_;
-        if (max) *max = plane_size_;
-        if (cur) *cur = plane_size_;
+        if (!tt_poke(data, d) || (max && !tt_poke(max, ps)) || (cur && !tt_poke(cur, ps))) {
+            Unlock();
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI Unlock() override
@@ -262,10 +281,21 @@ HRESULT WINAPI TwoD::Unlock2D() { return b->unlock2d(); }
 HRESULT WINAPI TwoD::GetScanline0AndPitch(BYTE **scan0, LONG *pitch)
 {
     if (!scan0 || !pitch || !tt_mem_writable(scan0, sizeof(*scan0)) || !tt_mem_writable(pitch, sizeof(*pitch))) return E_POINTER;
-    tt::ScopedLock l(b->lock_);
-    if (!b->locks_) { *scan0 = nullptr; *pitch = 0; return HRESULT_ERROR_WAS_UNLOCKED; }
-    *scan0 = b->scanline0();
-    *pitch = b->bottom_up_ ? -(LONG)b->pitch_ : (LONG)b->pitch_;
+    *scan0 = nullptr;
+    *pitch = 0;
+    BYTE *s0 = nullptr;
+    LONG p = 0;
+    bool locked = false;
+    {
+        tt::ScopedLock l(b->lock_);
+        if (b->locks_) {
+            locked = true;
+            s0 = b->scanline0();
+            p = b->bottom_up_ ? -(LONG)b->pitch_ : (LONG)b->pitch_;
+        }
+    }
+    if (!locked) return HRESULT_ERROR_WAS_UNLOCKED;
+    if (!tt_poke(scan0, s0) || !tt_poke(pitch, p)) return E_POINTER;
     return S_OK;
 }
 HRESULT WINAPI TwoD::IsContiguousFormat(BOOL *contiguous) { if (!contiguous) return E_POINTER; *contiguous = FALSE; return S_OK; }
@@ -867,7 +897,7 @@ public:
         return init(initial, max, attrs, type);
     }
     /* the sample is the application's until its last Release: then it returns to the free list */
-    HRESULT track_and_issue_locked(IMFSample_ *s, IMFSample_ **out)
+    HRESULT track_and_issue_locked(IMFSample_ *s)
     {
         IMFTrackedSample_ *t = nullptr;
         s->QueryInterface(IID_IMFTrackedSample, (void **)&t);
@@ -875,13 +905,12 @@ public:
         t->Release();
         if (hr < 0) { free_.push_front(s); return hr; }
         used_.push_back(s);
-        *out = s;   /* the free list's reference */
         return S_OK;
     }
     HRESULT WINAPI AllocateSample(IMFSample_ **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        if (!tt_poke(out, (IMFSample_ *)nullptr)) return E_POINTER;
         for (;;) {
             IMFDXGIDeviceManager_ *m; IDirect3DDeviceManager9_buf *m9; HANDLE h; void *dev;
             HRESULT hr = lock_all([&] { return type_ && free_.empty() && cold_; }, [&] { return cfg_.d3d12; }, &m, &m9, &h, &dev);
@@ -891,8 +920,9 @@ public:
             if (!free_.empty()) {
                 s = free_.front();
                 free_.pop_front();
-                hr = track_and_issue_locked(s, out);
+                hr = track_and_issue_locked(s);
                 unlock_all(m, m9, h, dev);
+                if (hr >= 0 && !tt_poke(out, s)) { s->Release(); return E_POINTER; }
                 return hr;
             }
             if (!cold_) { unlock_all(m, m9, h, dev); return MF_E_SAMPLEALLOCATOR_EMPTY; }
@@ -912,7 +942,7 @@ public:
                     stale = true;
                     retry = (init_gen_ != gen);
                 } else {
-                    hr = track_and_issue_locked(s, out);
+                    hr = track_and_issue_locked(s);
                 }
             }
             unlock_device(m, m9, h, dev);
@@ -923,6 +953,7 @@ public:
                 if (retry) continue;
                 return MF_E_NOT_INITIALIZED;
             }
+            if (hr >= 0 && !tt_poke(out, s)) { s->Release(); return E_POINTER; }
             return hr;
         }
     }
@@ -952,8 +983,9 @@ HRESULT WINAPI AllocCallback::GetFreeSampleCount(LONG *n)
 {
     if (!n) return a->ex_ ? E_POINTER : S_OK;
     if (!tt_mem_writable(n, sizeof(*n))) return E_POINTER;
-    tt::ScopedLock l(a->lock_);
-    *n = (LONG)a->free_.size();
+    LONG cnt;
+    { tt::ScopedLock l(a->lock_); cnt = (LONG)a->free_.size(); }
+    if (!tt_poke(n, cnt)) return E_POINTER;
     return S_OK;
 }
 HRESULT WINAPI Tracking::QueryInterface(const GUID &iid, void **out)
@@ -1207,10 +1239,21 @@ HRESULT WINAPI D3D9TwoD::Unlock2D() { return b->unlock2d(); }
 HRESULT WINAPI D3D9TwoD::GetScanline0AndPitch(BYTE **scan0, LONG *pitch)
 {
     if (!scan0 || !pitch || !tt_mem_writable(scan0, sizeof(*scan0)) || !tt_mem_writable(pitch, sizeof(*pitch))) return E_POINTER;
-    tt::ScopedLock l(b->lock_);
-    if (!b->locks_ || b->linear_) { *scan0 = nullptr; *pitch = 0; return HRESULT_ERROR_WAS_UNLOCKED; }
-    *scan0 = (BYTE *)b->rect_.pBits;
-    *pitch = (LONG)b->rect_.Pitch;
+    *scan0 = nullptr;
+    *pitch = 0;
+    BYTE *s0 = nullptr;
+    LONG p = 0;
+    bool locked = false;
+    {
+        tt::ScopedLock l(b->lock_);
+        if (b->locks_ && !b->linear_) {
+            locked = true;
+            s0 = (BYTE *)b->rect_.pBits;
+            p = (LONG)b->rect_.Pitch;
+        }
+    }
+    if (!locked) return HRESULT_ERROR_WAS_UNLOCKED;
+    if (!tt_poke(scan0, s0) || !tt_poke(pitch, p)) return E_POINTER;
     return S_OK;
 }
 HRESULT WINAPI D3D9TwoD::GetContiguousLength(DWORD *len) { if (!len) return E_POINTER; *len = b->plane_size_; return S_OK; }
