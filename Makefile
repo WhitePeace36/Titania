@@ -353,8 +353,8 @@ $(BUILD)/gl_thunks.inc: gen/gen_opengl.py $(GL_H) $(GLEXT_H) | $(BUILD)
 	python3 gen/gen_opengl.py $(GL_H) $(GLEXT_H) $@
 $(BUILD)/opengl.o: $(BUILD)/gl_thunks.inc
 
-# protocol XML comes from wayland-protocols, or third_party/protocols for the optional KDE one
-proto_xml = $(firstword $(wildcard $(WLPROTO)/*/*/$(1).xml third_party/protocols/$(1).xml))
+# protocol XML: prefer vendored third_party/protocols (e.g. color-management-v1 v2 on older wayland-protocols), else system wayland-protocols
+proto_xml = $(firstword $(wildcard third_party/protocols/$(1).xml $(WLPROTO)/*/*/$(1).xml))
 $(BUILD)/proto/kde-output-order-v1-client-protocol.h $(BUILD)/proto/kde-output-order-v1-protocol.c: third_party/protocols/kde-output-order-v1.xml
 $(BUILD)/proto/wlr-layer-shell-unstable-v1-client-protocol.h $(BUILD)/proto/wlr-layer-shell-unstable-v1-protocol.c: third_party/protocols/wlr-layer-shell-unstable-v1.xml
 $(BUILD)/proto/%-client-protocol.h: | $(BUILD)/proto

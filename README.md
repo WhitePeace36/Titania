@@ -86,7 +86,17 @@ sudo make install              # into /usr/local (PREFIX=... for another place)
 sudo make uninstall            # removes exactly what was installed
 ```
 
-On Arch Linux, `packaging/arch/PKGBUILD` makes a package.
+**Distribution packages** (build any target independently; output goes to `build/pkg/` or `--out DIR`):
+
+```sh
+make pkg-arch                  # Arch (.pkg.tar.zst): native makepkg (packaging/arch/PKGBUILD)
+make pkg-fedora                # Fedora (.rpm): native rpmbuild on Fedora, or via podman elsewhere
+make pkg-debian                # Debian (.deb): native dpkg-buildpackage on Debian/Ubuntu, or via podman elsewhere
+```
+
+Each target invokes `sh packaging/build-pkg.sh <arch|fedora|debian> [options]`. For fast local rebuilds from your working tree, pass `PKG_FLAGS="--local --reuse-deps"` (or `--local --reuse-deps[=DIR] --out DIR`; Fedora and Debian keep per-distro dependency caches under `build/pkg/<distro>-deps`).
+
+Installed packages register `/usr/bin/titania`, a zero-duplication system-wide Steam compatibility tool at `/usr/share/steam/compatibilitytools.d/Titania` (restart Steam and select *Titania*; for Flatpak Steam, symlink it into `~/.var/app/com.valvesoftware.Steam/data/Steam/compatibilitytools.d/`), and desktop MIME registration for `.exe`/`.msi`/`.lnk`/`.bat` ("Open With Titania").
 
 **Only the runtime**, without `deps/`: `make` builds the 64-bit one (`build/titania`), `make all32` the 32-bit one (`build32/titania`). Without DXVK and
 VKD3D-Proton, Direct3D games need an installed Proton to take them from.

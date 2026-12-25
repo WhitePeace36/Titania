@@ -1,0 +1,5 @@
+titania (0-1) unstable; urgency=medium
+
+  * Initial Debian packaging.
+
+ -- Titania Developers <timon2201@gmail.com>  Fri, 25 Dec 2026 15:00:00 +0100

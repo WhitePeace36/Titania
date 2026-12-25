@@ -1,0 +1,67 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: Titania
+Source: https://github.com/WhitePeace36/Titania
+
+Files: *
+Copyright: Titania Developers
+License: GPL-2
+ On Debian systems, the complete text of the GNU General Public License
+ version 2 can be found in /usr/share/common-licenses/GPL-2 and in
+ /usr/share/doc/titania/licenses/LICENSE.
+
+Files: third_party/glu/*
+Copyright: Silicon Graphics, Inc.
+License: SGI-B-2.0
+ Full text in /usr/share/doc/titania/licenses/glu-LICENSE.
+
+Files: usr/lib/titania/dxvk/* usr/lib/titania/d7vk/*
+Copyright: DXVK and d7vk contributors
+License: Zlib
+ Full texts in /usr/share/doc/titania/licenses/dxvk-LICENSE and
+ /usr/share/doc/titania/licenses/d7vk-LICENSE.
+
+Files: usr/lib/titania/vkd3d-proton/* usr/lib/titania/vkd3d/*
+Copyright: VKD3D-Proton, Wine vkd3d, and Khronos SPIRV-Headers contributors
+License: LGPL-2.1+ and MIT
+ Full texts in /usr/share/common-licenses/LGPL-2.1,
+ /usr/share/doc/titania/licenses/vkd3d-LICENSE, and
+ /usr/share/doc/titania/licenses/vkd3d-SPIRV-Headers-LICENSE.
+
+Files: usr/lib/titania/ffmpeg/*
+Copyright: FFmpeg and x264 developers
+License: GPL-2+ and LGPL-2.1+
+ Full texts in /usr/share/doc/titania/licenses/ffmpeg-COPYING.GPLv2,
+ /usr/share/doc/titania/licenses/ffmpeg-COPYING.LGPLv2.1,
+ /usr/share/doc/titania/licenses/ffmpeg-LICENSE.md, and
+ /usr/share/doc/titania/licenses/x264-COPYING.
+
+Files: usr/lib/titania/dxvk-nvapi/*
+Copyright: dxvk-nvapi contributors
+License: MIT
+ Full text in /usr/share/doc/titania/licenses/dxvk-nvapi-LICENSE.
+
+Files: usr/lib/titania/lsteamclient/*
+Copyright: Valve Corporation and Wine contributors
+License: Steamworks-SDK and LGPL-2.1+
+ Full text in /usr/share/doc/titania/licenses/lsteamclient-LICENSE.
+
+Files: usr/lib/titania/x86_64/titania usr/lib/titania/i386/titania
+Copyright: Titania Developers, OpenSSL Project, libxkbcommon contributors
+License: GPL-2 and Apache-2.0 and MIT
+ OpenSSL and libxkbcommon are linked statically into the runtimes.
+ Full texts in /usr/share/doc/titania/licenses/openssl-LICENSE and
+ /usr/share/doc/titania/licenses/xkbcommon-LICENSE.
+
+Files: usr/lib/titania/lib/*
+Copyright: Unicode Consortium, libxml2, libxslt, and libjpeg-turbo contributors
+License: Unicode-3.0 and MIT and BSD-3-Clause and IJG and Zlib
+ Full texts in /usr/share/doc/titania/licenses/icu-LICENSE,
+ /usr/share/doc/titania/licenses/libxml2-LICENSE,
+ /usr/share/doc/titania/licenses/libxslt-LICENSE,
+ /usr/share/doc/titania/licenses/libjpeg-turbo-LICENSE, and
+ /usr/share/doc/titania/licenses/libjpeg-turbo-ijg-LICENSE.
+
+Files: usr/lib/titania/fonts/*
+Copyright: Red Hat, Inc. and Liberation Fonts contributors
+License: OFL-1.1
+ Full text in /usr/share/doc/titania/licenses/fonts-LICENSE.

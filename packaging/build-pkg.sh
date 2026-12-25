@@ -199,8 +199,71 @@ build_fedora() {
 }
 
 build_debian() {
-    [ -f "$top/packaging/debian/rules" ] || die "debian packaging recipe (packaging/debian/rules) not yet present"
-    die "debian builder not yet wired"
+    debdir=$top/packaging/debian
+    cfile=$debdir/Containerfile
+    [ -f "$debdir/rules" ] && [ -f "$debdir/control" ] || die "debian packaging recipe ($debdir) not found"
+
+    stage=$top/build/pkg/debian
+    rm -rf "$stage" 2>/dev/null || { command -v podman >/dev/null 2>&1 && podman unshare rm -rf "$stage"; }
+    mkdir -p "$stage"
+
+    if [ "$local_mode" = 1 ]; then
+        ver=$(printf '0.r%s.%s' "$(git -C "$top" rev-list --count HEAD)" "$(git -C "$top" rev-parse --short=7 HEAD)")
+        src=$stage/titania-$ver
+        stage_local_tree "$src"
+    else
+        git clone --quiet https://github.com/WhitePeace36/Titania.git "$stage/clone"
+        ver=$(printf '0.r%s.%s' "$(git -C "$stage/clone" rev-list --count HEAD)" "$(git -C "$stage/clone" rev-parse --short=7 HEAD)")
+        src=$stage/titania-$ver
+        mkdir -p "$src"
+        git -C "$stage/clone" archive HEAD | tar -C "$src" -xf -
+        rm -rf "$stage/clone"
+    fi
+
+    mkdir -p "$src/debian"
+    (cd "$debdir" && tar --exclude=Containerfile -cf - .) | tar -C "$src/debian" -xf -
+    chmod 755 "$src/debian/rules"
+    sed "1s/^titania ([^)]*)/titania (${ver}-1)/" "$debdir/changelog" >"$src/debian/changelog"
+
+    if [ "$reuse_deps" = 1 ]; then
+        if [ -n "$deps_dir" ]; then
+            deps_dir=$(resolve_path "$deps_dir")
+        else
+            deps_dir=$top/build/pkg/debian-deps
+        fi
+        mkdir -p "$deps_dir"
+        deps_dir=$(CDPATH= cd -- "$deps_dir" && pwd -P)
+    fi
+
+    if command -v dpkg-buildpackage >/dev/null 2>&1 && [ -r /etc/os-release ] && grep -qE '^(ID|ID_LIKE)=.*(debian|ubuntu)' /etc/os-release; then
+        (cd "$src" && \
+            DEB_BUILD_OPTIONS="parallel=$jobs" \
+            TITANIA_LOCAL_DEPS="${deps_dir:-}" \
+            dpkg-buildpackage -b -uc -us)
+    else
+        command -v podman >/dev/null 2>&1 || die "neither native Debian dpkg-buildpackage nor podman found"
+        [ -f "$cfile" ] || die "debian Containerfile ($cfile) not found"
+        image=titania-pkg-debian
+        podman build -t "$image" -f "$cfile" "$debdir"
+        vol_opt=
+        if command -v selinuxenabled >/dev/null 2>&1 && selinuxenabled 2>/dev/null; then
+            vol_opt=:Z
+        fi
+        set -- podman run --rm \
+            -v "$stage:/work${vol_opt}" \
+            -w "/work/titania-$ver" \
+            -e "DEB_BUILD_OPTIONS=parallel=$jobs"
+        [ -n "$deps_dir" ] && set -- "$@" -v "$deps_dir:/work/deps${vol_opt}" -e "TITANIA_LOCAL_DEPS=/work/deps"
+        set -- "$@" "$image" dpkg-buildpackage -b -uc -us
+        "$@"
+    fi
+
+    debfile=$stage/titania_${ver}-1_amd64.deb
+    [ -f "$debfile" ] || die "expected .deb not found at $debfile"
+    pkgfile=$out_dir/$(basename "$debfile")
+    command cp -f "$debfile" "$pkgfile"
+    size=$(du -h "$pkgfile" | cut -f1)
+    echo "built $pkgfile ($size)"
 }
 
 case $distro in

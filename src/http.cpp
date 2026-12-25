@@ -21,7 +21,7 @@ unsigned tt_tls_get_trust_ders(std::vector<std::string> &roots, std::vector<std:
 #include <dlfcn.h>
 #include <unordered_map>
 #include <poll.h>
-#include <netinet/tcp.h>
+#include <linux/tcp.h>   /* glibc <= 2.41 <netinet/tcp.h> omits tcpi_bytes_acked */
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>

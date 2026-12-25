@@ -1,0 +1,92 @@
+#!/usr/bin/make -f
+include /usr/share/dpkg/pkg-info.mk
+
+ifneq (,$(filter parallel=%,$(DEB_BUILD_OPTIONS)))
+JOBS := $(patsubst parallel=%,%,$(filter parallel=%,$(DEB_BUILD_OPTIONS)))
+else
+JOBS := $(shell nproc 2>/dev/null || echo 1)
+endif
+
+DEPS_DIR := $(if $(TITANIA_LOCAL_DEPS),$(TITANIA_LOCAL_DEPS),$(CURDIR)/debian/titania-deps)
+# Clear distro hardening flags: Titania builds with its own flags (ms_abi / Windows stack signal handlers)
+UNENV := env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS
+
+%:
+	dh $@
+
+override_dh_auto_clean:
+	rm -rf build build32 debian/titania-deps
+
+override_dh_auto_build:
+	if [ ! -d "$(DEPS_DIR)" ] || [ -w "$(DEPS_DIR)" ]; then \
+		$(UNENV) JOBS=$(JOBS) sh packaging/deps.sh "$(DEPS_DIR)"; \
+	fi
+	$(UNENV) $(MAKE) -j$(JOBS) runtime DEPS="$(DEPS_DIR)"
+	$(UNENV) $(MAKE) -j$(JOBS) all32 DEPS="$(DEPS_DIR)"
+	# Verify both runtimes linked the bundled static libxkbcommon/OpenSSL rather than the host's
+	set -e; for f in build/titania build32/titania; do \
+		host=$$(readelf -d "$$f" | sed -n 's/.*(NEEDED).*\[\(lib\(xkbcommon\|ssl\|crypto\)\.so[^]]*\)\].*/\1/p' | tr '\n' ' '); \
+		if [ -n "$$host" ]; then \
+			echo "debian/rules: $$f unexpectedly links host $${host% }" >&2; \
+			exit 1; \
+		fi; \
+	done
+
+override_dh_auto_test:
+
+override_dh_auto_install:
+	# Strip debug info before install.sh creates wine64-preloader/wine-preloader hardlinks
+	set -e; for f in build/titania build/ntdll.so build32/titania build32/ntdll.so; do \
+		strip --strip-debug "$$f"; \
+	done
+	$(UNENV) $(MAKE) DESTDIR="$(CURDIR)/debian/titania" PREFIX=/usr LIBDIR=/usr/lib DEPS="$(DEPS_DIR)" install
+	rm -f "$(CURDIR)/debian/titania/usr/lib/titania/install-manifest"
+	desktop-file-validate "$(CURDIR)/debian/titania/usr/share/applications/titania.desktop"
+	# System-wide Steam compatibility tool (symlinks to /usr/lib/titania: zero duplication)
+	sh packaging/steam/build.sh link \
+		"$(CURDIR)/debian/titania/usr/share/steam/compatibilitytools.d/Titania" \
+		/usr/lib/titania "$(DEB_VERSION_UPSTREAM)"
+	# Ship Titania and all bundled component license texts
+	set -e; \
+	ldir="$(CURDIR)/debian/titania/usr/share/doc/titania/licenses"; \
+	install -Dm644 LICENSE "$$ldir/LICENSE"; \
+	if [ -f "$(DEPS_DIR)/dxvk/LICENSE" ]; then \
+		install -Dm644 "$(DEPS_DIR)/dxvk/LICENSE" "$$ldir/dxvk-LICENSE"; \
+	elif [ -f "$(DEPS_DIR)/.work/dxvk/LICENSE" ]; then \
+		install -Dm644 "$(DEPS_DIR)/.work/dxvk/LICENSE" "$$ldir/dxvk-LICENSE"; \
+	else \
+		echo "debian/rules: missing dxvk LICENSE in $(DEPS_DIR)" >&2; \
+		exit 1; \
+	fi; \
+	install -Dm644 "$(DEPS_DIR)/dxvk-nvapi/LICENSE" "$$ldir/dxvk-nvapi-LICENSE"; \
+	install -Dm644 "$(DEPS_DIR)/d7vk/LICENSE" "$$ldir/d7vk-LICENSE"; \
+	install -Dm644 "$(DEPS_DIR)/lsteamclient/LICENSE" "$$ldir/lsteamclient-LICENSE"; \
+	install -Dm644 third_party/glu/LICENSE "$$ldir/glu-LICENSE"; \
+	install -Dm644 "$(DEPS_DIR)/openssl/LICENSE.txt" "$$ldir/openssl-LICENSE"; \
+	install -Dm644 "$(DEPS_DIR)/xkbcommon/LICENSE" "$$ldir/xkbcommon-LICENSE"; \
+	install -Dm644 "$(DEPS_DIR)/lib/LICENSE.icu" "$$ldir/icu-LICENSE"; \
+	install -Dm644 "$(DEPS_DIR)/lib/LICENSE.libxml2" "$$ldir/libxml2-LICENSE"; \
+	install -Dm644 "$(DEPS_DIR)/lib/LICENSE.libxslt" "$$ldir/libxslt-LICENSE"; \
+	install -Dm644 "$(DEPS_DIR)/lib/LICENSE.libjpeg-turbo" "$$ldir/libjpeg-turbo-LICENSE"; \
+	install -Dm644 "$(DEPS_DIR)/lib/LICENSE.libjpeg-turbo.ijg" "$$ldir/libjpeg-turbo-ijg-LICENSE"; \
+	install -Dm644 "$(DEPS_DIR)/fonts/LICENSE" "$$ldir/fonts-LICENSE"; \
+	install -Dm644 "$(DEPS_DIR)/vkd3d/x64/LICENSE" "$$ldir/vkd3d-LICENSE"; \
+	install -Dm644 "$(DEPS_DIR)/vkd3d/x64/LICENSE.SPIRV-Headers" "$$ldir/vkd3d-SPIRV-Headers-LICENSE"; \
+	install -Dm644 "$(DEPS_DIR)/ffmpeg/x86_64/COPYING.GPLv2" "$$ldir/ffmpeg-COPYING.GPLv2"; \
+	install -Dm644 "$(DEPS_DIR)/ffmpeg/x86_64/COPYING.LGPLv2.1" "$$ldir/ffmpeg-COPYING.LGPLv2.1"; \
+	install -Dm644 "$(DEPS_DIR)/ffmpeg/x86_64/COPYING.x264" "$$ldir/x264-COPYING"; \
+	install -Dm644 "$(DEPS_DIR)/ffmpeg/x86_64/LICENSE.md" "$$ldir/ffmpeg-LICENSE.md"
+
+override_dh_dwz:
+
+# Stripping runs pre-install above so wine*-preloader hardlinks stay intact and PE DLLs stay untouched.
+override_dh_strip:
+
+# Private bundled libraries under /usr/lib/titania/ must not be exported as system shlibs.
+override_dh_makeshlibs:
+
+# Runtime amd64 + i386 dependencies are declared explicitly in debian/control; skip bundled /usr/lib/titania/.
+override_dh_shlibdeps:
+
+override_dh_compress:
+	dh_compress -Xlicenses/
