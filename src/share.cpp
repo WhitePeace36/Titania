@@ -85,6 +85,7 @@ struct handle_tag {
     const tt_object *o;
     uint64_t obj_id;    /* 0 unless DELETE_ON_CLOSE or shared across processes */
     uint64_t link_id;   /* 0 on 1-link fast path without link record */
+    bool shared;        /* exported or adopted across processes */
 };
 struct entry {
     dev_t dev;
@@ -758,7 +759,7 @@ handle_tag *tag_find(entry *e, const tt_object *o)
 handle_tag &tag_get(entry *e, const tt_object *o)
 {
     if (handle_tag *t = tag_find(e, o)) return *t;
-    e->tags.push_back({ o, 0, 0 });
+    e->tags.push_back({ o, 0, 0, false });
     return e->tags.back();
 }
 handle_tag tag_pop(entry *e, const tt_object *o)
@@ -770,7 +771,7 @@ handle_tag tag_pop(entry *e, const tt_object *o)
         e->tags.pop_back();
         return t;
     }
-    return { o, 0, 0 };
+    return { o, 0, 0, false };
 }
 void promote_to_lnk(entry *e, tt_object *o, uint64_t link_id)
 {
@@ -1129,6 +1130,7 @@ uint64_t tt_share_export(tt_object *o)
     entry_lock(e);
     guard(e);
     handle_tag &t = tag_get(e, o);
+    t.shared = true;
     if (!t.obj_id) {
         t.obj_id = alloc_id();
         id_in(OBJ_DEV, t.obj_id);
@@ -1184,6 +1186,7 @@ void tt_share_adopt_ex(tt_object *o, uint8_t acc, uint8_t deny, uint64_t obj_id)
         register_open(e, o, acc, deny, plain1);
         if (want_lnk) {
             handle_tag &t = tag_get(e, o);
+            t.shared = true;
             if (obj_id) { t.obj_id = obj_id; id_in(OBJ_DEV, obj_id); }
             std::string name;
             if (tt_fd_path(o->u.file.fd, &name)) {
@@ -1270,7 +1273,7 @@ void tt_share_close(tt_object *o)
             if (tag.obj_id) {
                 if (!obj_more) {
                     if (doc_read(e->dev, e->ino, tag.obj_id, &dr)) {
-                        asks_doc = true;
+                        asks_doc = tag.shared || o->u.file.delete_on_close;
                         doc_drop(e->dev, e->ino, tag.obj_id);
                     }
                 } else if (!id_held_here(OBJ_DEV, tag.obj_id)) {
@@ -1322,7 +1325,8 @@ void tt_share_close(tt_object *o)
                     const bool held_here_n = (lid && id_held_here(LNK_DEV, lid)) || (e->cnt[B_PLAIN1] > excl_p1);
                     if (!held_here_n) { lr.pid = 0; lr.start = 0; lnk_write(e->dev, e->ino, lr); }
                 }
-            } else if (have_lnk && !(lr.pend & PEND_MASK) && !name_open) {
+            } else if (have_lnk && !(lr.pend & PEND_MASK) &&
+                       (!name_open || (!(lr.pend & LNK_PRELINK) && !id_held(LNK_DEV, lr.link_id)))) {
                 lnk_drop(e->dev, e->ino, name);
             }
             if (had_plain1 && !plain1_held(e, 1) && (any_pending() || any_prelink())) {
@@ -1707,6 +1711,10 @@ void tt_share_settle(bool own)
                 if (!t.obj_id) continue;
                 if (id_held(OBJ_DEV, t.obj_id)) {
                     doc_clear_owner(e->dev, e->ino, t.obj_id, me, ms);
+                    continue;
+                }
+                if (!t.shared && !t.o->u.file.delete_on_close) {
+                    doc_drop(e->dev, e->ino, t.obj_id);
                     continue;
                 }
                 doc_rec dr;

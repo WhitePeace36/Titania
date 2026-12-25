@@ -218,8 +218,9 @@ static void test_share_and_xproc(const WCHAR *dir)
     DeleteFileW(f2);
 }
 
-/* 2b. Regression for review #1: stale delete_pending=1 left on disk by SIGKILLed process
- * must be cleared in ensure_guarded_locked() even after solo startup resets h->del_pending=0. */
+/* 2b. Regression for review #1 + PC-1/Win11 26100 parity (own-tests/table.tsv:12564-12565):
+ * TerminateProcess on the sole FileDispositionInfo(TRUE) holder deletes fa; recreating fa
+ * in a fresh solo child must not inherit stale delete_pending even after unrelated fb sets h->del_pending=1. */
 static void test_stale_delpend_after_crash(const WCHAR *dir)
 {
     DWORD pid = GetCurrentProcessId();
@@ -255,8 +256,8 @@ static void test_stale_delpend_after_crash(const WCHAR *dir)
         CloseHandle(pi.hProcess);
     }
 
-    /* Fresh solo child in the same XDG_RUNTIME_DIR resets h->del_pending=0, opens fa,
-     * marks unrelated fb delete-pending, then verifies fa is NOT ACCESS_DENIED and NOT deleted on close. */
+    /* Fresh solo child in the same XDG_RUNTIME_DIR verifies fa was settled/deleted by PC-1/Win11,
+     * recreates fa, marks unrelated fb delete-pending, and verifies fa is NOT ACCESS_DENIED and NOT deleted on close. */
     swprintf(cmd, MAX_PATH * 3, L"\"%s\" --child-verify-stale \"%s\" \"%s\"", exe, fa, fb);
     memset(&pi, 0, sizeof pi);
     ok = CreateProcessW(exe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
@@ -459,10 +460,17 @@ int main(void)
         WCHAR fa[MAX_PATH], fb[MAX_PATH];
         const WCHAR *rest = parse_quoted_arg(arg + 21, fa, MAX_PATH);
         parse_quoted_arg(rest, fb, MAX_PATH);
-        /* Open fa first while h->del_pending==0 (must clear stale delete_pending=1 on disk). */
+        /* Win11 26100 & PC-1: TerminateProcess on the sole FileDispositionInfo(TRUE) holder deletes fa. */
+        SetLastError(0);
         HANDLE ha = CreateFileW(fa, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                 NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (ha == INVALID_HANDLE_VALUE) return 20;
+        if (ha != INVALID_HANDLE_VALUE) { CloseHandle(ha); return 20; }
+        if (GetLastError() != ERROR_FILE_NOT_FOUND) return 25;
+        /* Recreate fa at the same path; stale delete_pending must NOT linger on fa or leak from unrelated fb. */
+        if (!write_small(fa, "keep-me-alive", FILE_ATTRIBUTE_NORMAL)) return 26;
+        ha = CreateFileW(fa, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (ha == INVALID_HANDLE_VALUE) return 27;
         /* Mark unrelated fb delete-pending so h->del_pending becomes 1. */
         HANDLE hb = CreateFileW(fb, GENERIC_READ | DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                 NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -471,7 +479,7 @@ int main(void)
         if (!SetFileInformationByHandle(hb, FileDispositionInfo, &fdi, sizeof fdi)) {
             CloseHandle(hb); CloseHandle(ha); return 22;
         }
-        /* Innocent fa must NOT appear delete-pending and must NOT be deleted when ha closes! */
+        /* Recreated fa must NOT appear delete-pending and must NOT be deleted when ha closes! */
         if (GetFileAttributesW(fa) == INVALID_FILE_ATTRIBUTES) {
             CloseHandle(hb); CloseHandle(ha); return 23;
         }

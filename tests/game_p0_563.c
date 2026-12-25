@@ -141,21 +141,24 @@ static void test_exact_lengths(HMODULE nt)
     };
     for (size_t i = 0; i < sizeof(proc_cases) / sizeof(proc_cases[0]); i++) {
         ULONG sz = proc_cases[i].sz;
-        /* a wrong length leaves ReturnLength alone (golden p7.ntinfo.qip.c26/c29.valid_wlen: rl=UNCHANGED) */
+        /* a wrong length leaves ReturnLength alone except ProcessLeapSecondInformation (97), which writes 8
+         * (Win11 26100 own-tests/table.tsv:4189-4190; golden p7.ntinfo.qip.c26/c29.valid_wlen: rl=UNCHANGED) */
+        ULONG miss = proc_cases[i].cls == 97 ? 8u : 0u;
         ret = 0;
-        CHECK(pNtQIP((HANDLE)(INT_PTR)-1, proc_cases[i].cls, buf, sz - 1, &ret) == ST_INFO_LENGTH_MISMATCH && ret == 0, proc_cases[i].name);
+        CHECK(pNtQIP((HANDLE)(INT_PTR)-1, proc_cases[i].cls, buf, sz - 1, &ret) == ST_INFO_LENGTH_MISMATCH && ret == miss, proc_cases[i].name);
         ret = 0;
-        CHECK(pNtQIP((HANDLE)(INT_PTR)-1, proc_cases[i].cls, buf, sz + 4, &ret) == ST_INFO_LENGTH_MISMATCH && ret == 0, proc_cases[i].name);
+        CHECK(pNtQIP((HANDLE)(INT_PTR)-1, proc_cases[i].cls, buf, sz + 4, &ret) == ST_INFO_LENGTH_MISMATCH && ret == miss, proc_cases[i].name);
         ret = 0;
         CHECK(pNtQIP((HANDLE)(INT_PTR)-1, proc_cases[i].cls, buf, sz, &ret) == ST_SUCCESS && ret == sz, proc_cases[i].name);
     }
 
     /* ProcessBasicInformation (0) remains compatible with exact and extended sizes */
     ULONG pbi_sz = sizeof(void *) == 8 ? 48 : 24;
+    ULONG pebi_sz = sizeof(void *) == 8 ? 64 : 32;
     CHECK(pNtQIP((HANDLE)(INT_PTR)-1, 0, buf, pbi_sz, &ret) == ST_SUCCESS && ret == pbi_sz, "ProcessBasicInformation exact");
-    /* PROCESS_EXTENDED_BASIC_INFORMATION: 64 bytes on x64, 32 on x86; any other length is STATUS_INFO_LENGTH_MISMATCH
-     * (Windows: Wine ntdll info.c test_query_process_basic) */
-    CHECK(pNtQIP((HANDLE)(INT_PTR)-1, 0, buf, sizeof(void *) == 8 ? 64 : 32, &ret) == ST_SUCCESS && ret == pbi_sz, "ProcessBasicInformation extended");
+    /* PROCESS_EXTENDED_BASIC_INFORMATION: 64 bytes on x64, 32 on x86, ReturnLength == pebi_sz
+     * (Win11 26100 own-tests/table.tsv:4191) */
+    CHECK(pNtQIP((HANDLE)(INT_PTR)-1, 0, buf, pebi_sz, &ret) == ST_SUCCESS && ret == pebi_sz, "ProcessBasicInformation extended");
 
     /* NtQueryObject(ObjectBasicInformation=0): exact 56 */
     HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);

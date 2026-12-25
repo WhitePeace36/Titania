@@ -150,10 +150,11 @@ int main(void)
         CHECK(h == INVALID_HANDLE_VALUE, "CreateToolhelp32Snapshot = %p", h); EXPECT_ERR("CreateToolhelp32Snapshot", ERROR_NOT_ENOUGH_MEMORY);
 
         if (imp) {
+            HANDLE const failed_out = (HANDLE)(ULONG_PTR)(sizeof(void *) == 8 ? 0x1234 : 0);   /* Win11 26100 sweep192 q1440.token.OpenThreadToken.* */
             HANDLE t = (HANDLE)0x1234;
             SetLastError(0xdead);
             BOOL ok = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &t);
-            CHECK(!ok && t == NULL, "OpenThreadToken = %d, %p", ok, t); EXPECT_ERR("OpenThreadToken", ERROR_NOT_ENOUGH_MEMORY);
+            CHECK(!ok && t == failed_out, "OpenThreadToken = %d, %p", ok, t); EXPECT_ERR("OpenThreadToken", ERROR_NOT_ENOUGH_MEMORY);
         }
         if (have_linked) {
             linked = NULL;
