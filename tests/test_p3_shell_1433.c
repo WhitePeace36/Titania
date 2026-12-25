@@ -268,21 +268,22 @@ static void test_link_extra_data(void)
 
 static void test_printers_ordinals(void)
 {
-    LPITEMIDLIST (WINAPI *pGetPidl)(LPCITEMIDLIST, LPCWSTR) = (void *)ord(hShell32, 211);
+    /* Win11 26100 (tests/conformance/windows-26100-i386-pops.tsv): shell32 #211 pops 16 bytes (4 stdcall args). */
+    LPITEMIDLIST (WINAPI *pGetPidl)(LPCITEMIDLIST, LPCWSTR, ULONG_PTR, ULONG_PTR) = (void *)ord(hShell32, 211);
     LONG (WINAPI *pAddPages)(const void *, void *) = (void *)ord(hShell32, 212);
     CHECK(pGetPidl && pAddPages);
     if (!pGetPidl || !pAddPages) return;
 
-    CHECK(pGetPidl((LPCITEMIDLIST)(ULONG_PTR)16, NULL) == NULL);
-    CHECK(pGetPidl(NULL, (LPCWSTR)(ULONG_PTR)16) == NULL);
+    CHECK(pGetPidl((LPCITEMIDLIST)(ULONG_PTR)16, NULL, 0, 0) == NULL);
+    CHECK(pGetPidl(NULL, (LPCWSTR)(ULONG_PTR)16, 0, 0) == NULL);
 
-    LPITEMIDLIST root = pGetPidl(NULL, NULL);
+    LPITEMIDLIST root = pGetPidl(NULL, NULL, 0, 0);
     CHECK(root != NULL);
-    LPITEMIDLIST child = pGetPidl(NULL, L"TitaniaPrinter");
+    LPITEMIDLIST child = pGetPidl(NULL, L"TitaniaPrinter", 0, 0);
     CHECK(child != NULL);
     if (root && child) {
         CHECK(ILGetSize(child) > ILGetSize(root));
-        LPITEMIDLIST cloned = pGetPidl(root, NULL);
+        LPITEMIDLIST cloned = pGetPidl(root, NULL, 0, 0);
         CHECK(cloned != NULL && ILIsEqual(root, cloned));
         if (cloned) ILFree(cloned);
     }
@@ -410,7 +411,20 @@ static void test_existing_ordinals_and_win11_absent(void)
     for (unsigned i = 0; i < sizeof win11_absent / sizeof *win11_absent; i++)
         CHECK(!GetProcAddress(hShell32, win11_absent[i]));
 
-    static const int absent_ords[] = { 139, 199, 207, 208, 647, 1217 };
+    /* Win11 26100 (run13/q1440_exports_{x64,x86}.tsv): #139/#199/#207/#208 are present named exports; #647/#1217 are absent. */
+    static const struct { int ord; const char *name; } present_named_ords[] = {
+        { 139, "PrintersGetCommand_RunDLLA" },
+        { 199, "RealShellExecuteA" },
+        { 207, "RealShellExecuteExA" },
+        { 208, "RealShellExecuteExW" },
+    };
+    for (unsigned i = 0; i < sizeof present_named_ords / sizeof *present_named_ords; i++) {
+        FARPROC by_ord = ord(hShell32, present_named_ords[i].ord);
+        FARPROC by_name = GetProcAddress(hShell32, present_named_ords[i].name);
+        CHECK(by_ord != NULL && by_ord == by_name);
+    }
+
+    static const int absent_ords[] = { 647, 1217 };
     for (unsigned i = 0; i < sizeof absent_ords / sizeof *absent_ords; i++)
         CHECK(!ord(hShell32, absent_ords[i]));
 }
@@ -426,8 +440,8 @@ static void test_i386_arity(void)
     CHECK(abi32_esp_drift(ord(hShell32, 187), z, 4, 0, &eax) == 0 && eax == 0);  /* ILGetPseudoNameW @16 */
     CHECK(abi32_esp_drift(ord(hShell32, 197), z, 1, 0, NULL) == 0);              /* SHGlobalDefect @4 */
     CHECK(abi32_esp_drift(ord(hShell32, 206), z, 2, 0, &eax) == 0 && eax == 0);  /* Link_AddExtraDataSection @8 */
-    unsigned a211[2] = { 16, 0 };
-    CHECK(abi32_esp_drift(ord(hShell32, 211), a211, 2, 0, &eax) == 0 && eax == 0); /* Printers_GetPidl @8 */
+    unsigned a211[4] = { 16, 0, 0, 0 };
+    CHECK(abi32_esp_drift(ord(hShell32, 211), a211, 4, 0, &eax) == 0 && eax == 0); /* Printers_GetPidl @16 (Win11 26100 pops.tsv) */
     CHECK(abi32_esp_drift(ord(hShell32, 212), z, 2, 0, &eax) == 0 && eax == 0);  /* Printers_AddPrinterPropPages @8 */
     CHECK(abi32_esp_drift(ord(hShell32, 643), z, 4, 0, NULL) == 0);              /* SHChangeNotifyReceive @16 */
     CHECK(abi32_esp_drift(ord(hShell32, 646), z, 2, 0, &eax) == 0 && eax == 0);  /* SHChangeRegistrationReceive @8 */

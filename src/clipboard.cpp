@@ -43,6 +43,7 @@
 #include <string>
 #include <time.h>
 #include <vector>
+bool tt_global_is_handle_table(const void *p); /* kernel32_heap.cpp */
 #include <strings.h>
 #include <sys/file.h>
 #include <sys/mman.h>
@@ -645,6 +646,7 @@ struct ShmClipHdr {
 static_assert(sizeof(ShmClipHdr) == 120, "32/64 SHM clipboard header ABI");
 struct ShmClipItem { uint32_t fmt, kind, len; };
 uint32_t local_shm_seq;
+uint32_t last_notified_shm_seq;
 uint64_t local_pub_gen;
 constexpr const char *CLIP_SHM_NAME = "clipboard2";   /* 2: never shorter than its header */
 const ShmClipHdr *clip_shm_page;   /* the file's header, for a look at seq without its lock */
@@ -803,6 +805,8 @@ void advance_local_shm_seq(uint32_t seq, bool sync_clip_seq = false)
 {
     if (seq && (!local_shm_seq || (int32_t)(seq - local_shm_seq) > 0))
         local_shm_seq = seq;
+    if (seq && (!last_notified_shm_seq || (int32_t)(seq - last_notified_shm_seq) > 0))
+        last_notified_shm_seq = seq;
     if (sync_clip_seq && seq && (!clip_seq || (int32_t)(seq - clip_seq) > 0))
         clip_seq = seq;
 }
@@ -1262,9 +1266,21 @@ void sync_shm_clip(bool allow_open = false, bool force_reload = false)
     tt_window *ow = clip_owner ? tt_window_get(clip_owner) : nullptr;
     clip_owner_thread = ow ? ow->thread : nullptr;
     clip_synth_ready = (hdr.flags & CLIP_SHM_F_SYNTH) != 0;
+    bool notify_local = !force_reload && !clip_open_tid && !clip_listeners.empty() &&
+        (!last_notified_shm_seq || (int32_t)(hdr.seq - last_notified_shm_seq) > 0);
+    std::vector<HWND> local_l;
+    if (notify_local) {
+        last_notified_shm_seq = hdr.seq;
+        local_l = clip_listeners;
+    }
     local_shm_seq = hdr.seq;
     clip_seq = hdr.seq;
     if (clip_synth_ready && !had_synth_slot) add_synth_slots();
+    if (notify_local) {
+        pthread_mutex_unlock(&clip_lock);
+        for (HWND h : local_l) if (tt_window_get(h)) tt_post_native(h, 0x031D /* WM_CLIPBOARDUPDATE */, 0, 0);
+        pthread_mutex_lock(&clip_lock);
+    }
 }
 
 /* The bridge: processes without a Wayland window (CEF/CoherentUI hosts, headless workers) never get the
@@ -2545,39 +2561,50 @@ static WINAPI HANDLE tt_SetClipboardData(UINT fmt, HANDLE h)
         tt_set_last_error(0);
         void *p = tt_GlobalLock(h);
         if (!p) {
-            if (is_text(fmt)) tt_set_last_error(ERROR_NOACCESS);
-            return nullptr;
-        }
-        SIZE_T sz = tt_GlobalSize(h);
-        if (is_text(fmt)) {
-            if (!sz && tt_get_last_error() == ERROR_INVALID_HANDLE) {
-                tt_GlobalUnlock(h);
-                tt_set_last_error(ERROR_NOACCESS);
-                return nullptr;
-            }
-            if (fmt == CF_UNICODETEXT) {
-                if (sz < sizeof(WCHAR)) {
-                    tt_GlobalUnlock(h);
-                    return nullptr;
-                }
-                char *tail = (char *)p + (sz - sizeof(WCHAR));
-                if (!tt_mem_writable(tail, sizeof(WCHAR))) {
-                    tt_GlobalUnlock(h);
-                    tt_set_last_error(ERROR_NOACCESS);
-                    return nullptr;
-                }
-                tail[0] = 0; tail[1] = 0;
-            } else if (sz) {
-                char *tail = (char *)p + (sz - 1);
-                if (!tt_mem_writable(tail, 1)) {
+            if (is_text(fmt)) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
+            /* Win11 26100 (wave_999): accept committed PAGE_NOACCESS/PAGE_GUARD GMEM_FIXED blocks
+             * for non-text formats; CloseClipboard's fault-safe reader skips unreadable pages cleanly. */
+            struct MBI_ { void *Base, *AllocBase; DWORD AllocProt; SIZE_T RegionSize; DWORD State, Protect, Type; } mbi{};
+            static_assert(sizeof(mbi) == (TT_64 ? 48 : 28), "MEMORY_BASIC_INFORMATION layout");
+            bool noaccess_fixed = !tt_global_is_handle_table(h) && (uintptr_t)h >= 0x10000 &&
+                !((uintptr_t)h & (2 * sizeof(void *) - 1)) &&
+                k32<SIZE_T (WINAPI *)(const void *, void *, SIZE_T)>("VirtualQuery")(h, &mbi, sizeof mbi) >= sizeof mbi &&
+                mbi.State == 0x1000 /* MEM_COMMIT */ &&
+                ((mbi.Protect & 0xFFu) == 0x01 /* PAGE_NOACCESS */ || (mbi.Protect & 0x100u /* PAGE_GUARD */));
+            if (!noaccess_fixed) return nullptr;
+            tt_set_last_error(0);
+        } else {
+            SIZE_T sz = tt_GlobalSize(h);
+            if (is_text(fmt)) {
+                if (!sz && tt_get_last_error() == ERROR_INVALID_HANDLE) {
                     tt_GlobalUnlock(h);
                     tt_set_last_error(ERROR_NOACCESS);
                     return nullptr;
                 }
-                *tail = 0;
+                if (fmt == CF_UNICODETEXT) {
+                    if (sz < sizeof(WCHAR)) {
+                        tt_GlobalUnlock(h);
+                        return nullptr;
+                    }
+                    char *tail = (char *)p + (sz - sizeof(WCHAR));
+                    if (!tt_mem_writable(tail, sizeof(WCHAR))) {
+                        tt_GlobalUnlock(h);
+                        tt_set_last_error(ERROR_NOACCESS);
+                        return nullptr;
+                    }
+                    tail[0] = 0; tail[1] = 0;
+                } else if (sz) {
+                    char *tail = (char *)p + (sz - 1);
+                    if (!tt_mem_writable(tail, 1)) {
+                        tt_GlobalUnlock(h);
+                        tt_set_last_error(ERROR_NOACCESS);
+                        return nullptr;
+                    }
+                    *tail = 0;
+                }
             }
+            tt_GlobalUnlock(h);
         }
-        tt_GlobalUnlock(h);
     }
     if (xproc_open || (xproc_render && !__atomic_load_n(&clip_open_tid, __ATOMIC_ACQUIRE))) {
         uint32_t nseq = 0;
@@ -2783,17 +2810,26 @@ static WINAPI HWND tt_GetOpenClipboardWindow(void)
 static WINAPI BOOL tt_AddClipboardFormatListener(HWND h)
 {
     if (!is_valid_wnd(h)) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
+    bool was_empty = false;
     {
         tt::ScopedLock l(clip_lock);
         for (HWND x : clip_listeners) if (x == h) { tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */); return FALSE; }
+        was_empty = clip_listeners.empty();
         clip_listeners.push_back(h);
     }
     uint32_t h32 = hwnd32(h);
+    uint32_t cur_shm_seq = 0;
     shm_update_hdr([&](ShmClipHdr &hdr) {
+        cur_shm_seq = hdr.seq;
         shm_prune_dead_listeners(hdr);
         for (uint32_t i = 0; i < hdr.listener_cnt; i++) if (hdr.listeners[i] == h32) return;
         if (hdr.listener_cnt < CLIP_SHM_MAX_LISTENERS) hdr.listeners[hdr.listener_cnt++] = h32;
     });
+    if (was_empty && cur_shm_seq) {
+        tt::ScopedLock l(clip_lock);
+        if (!last_notified_shm_seq || (int32_t)(cur_shm_seq - last_notified_shm_seq) > 0)
+            last_notified_shm_seq = cur_shm_seq;
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_RemoveClipboardFormatListener(HWND h)

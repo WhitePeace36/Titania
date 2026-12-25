@@ -158,18 +158,24 @@ static void test_group1_ordinals_uxtheme(void)
         FreeLibrary(prof);
     }
 
-    /* gdi32full.dll ordinals #1000..#1013 */
+    /* gdi32full.dll ordinals #1000..#1013 (Win11 26100 x86 pops: #1000 @20, #1005 @0, #1010 @4, #1013 @4) */
     HMODULE g32f = LoadLibraryA("gdi32full.dll");
     CHECK(g32f != NULL, "LoadLibrary(gdi32full.dll)");
     if (g32f) {
-        typedef DWORD (WINAPI *ord_w32_t)(void);
-        const WORD ords[] = { 1000, 1005, 1010, 1013 };
+        typedef DWORD (WINAPI *ord_w32_0_t)(void);
+        typedef DWORD (WINAPI *ord_w32_1_t)(ULONG_PTR);
+        typedef DWORD (WINAPI *ord_w32_5_t)(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR);
+        const struct { WORD ord; unsigned nargs; } ords[] = {
+            { 1000, 5 }, { 1005, 0 }, { 1010, 1 }, { 1013, 1 },
+        };
         for (size_t i = 0; i < sizeof(ords) / sizeof(ords[0]); i++) {
-            ord_w32_t fn = (ord_w32_t)gpa_ord(g32f, ords[i]);
-            CHECK(fn != NULL, "gdi32full #%u missing", ords[i]);
+            void *fn = gpa_ord(g32f, ords[i].ord);
+            CHECK(fn != NULL, "gdi32full #%u missing", ords[i].ord);
             if (fn) {
-                DWORD r = fn();
-                CHECK(r == 0 || r == ERROR_CALL_NOT_IMPLEMENTED, "gdi32full #%u -> %lu", ords[i], (unsigned long)r);
+                DWORD r = ords[i].nargs == 5 ? ((ord_w32_5_t)fn)(0, 0, 0, 0, 0)
+                        : ords[i].nargs == 1 ? ((ord_w32_1_t)fn)(0)
+                                             : ((ord_w32_0_t)fn)();
+                CHECK(r == 0 || r == ERROR_CALL_NOT_IMPLEMENTED, "gdi32full #%u -> %lu", ords[i].ord, (unsigned long)r);
             }
         }
         FreeLibrary(g32f);

@@ -1390,7 +1390,14 @@ void draw_owner(HWND owner, HDC dc, menu *m, const item &i, const RECT &r, bool 
     if (i.state & 2) dis.itemState |= 4;                 /* ODS_DISABLED */
     if (i.state & MF_CHECKED_) dis.itemState |= 8;       /* ODS_CHECKED */
     if (i.state & MFS_DEFAULT_) dis.itemState |= 0x20;   /* ODS_DEFAULT */
-    if (owner) guarded_send(owner, 0x002B /* WM_DRAWITEM */, 0, (LPARAM)&dis);
+    if (owner) {
+        /* Catch WM_DRAWITEM exceptions so TrackPopupMenuEx unwinds cur/menu_trackers cleanly (wave_999),
+         * while WM_INITMENUPOPUP and other menu notifications keep tt::KernelCallback (CBK-1). */
+        struct Arg { HWND h; LPARAM lp; } a = { owner, (LPARAM)&dis };
+        DWORD code = 0;
+        if (!tt_seh_guard([](void *p) { Arg *x = (Arg *)p; send(x->h, 0x002B /* WM_DRAWITEM */, 0, x->lp); }, &a, nullptr, nullptr, &code))
+            menu_mark_aborted();
+    }
 }
 /* text in an item: grey when disabled (embossed when not selected), highlight colors when selected */
 void draw_text(gdi &g, const std::u16string &s, RECT r, UINT fmt, bool sel, bool gray)

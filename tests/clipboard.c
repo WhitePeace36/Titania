@@ -331,6 +331,22 @@ static void test_local(void)
     CHECK(r && GlobalSize(r) >= 8 && !memcmp(GlobalLock(r), "raw\0data", 8));
     if (r) GlobalUnlock(r);
     CHECK(CloseClipboard());
+    /* custom format validation: reject unmapped pointer & discarded moveable handle, accept PAGE_NOACCESS GMEM_FIXED */
+    {
+        HGLOBAL h_disc = GlobalAlloc(GMEM_MOVEABLE, 16);
+        h_disc = GlobalReAlloc(h_disc, 0, GMEM_MOVEABLE);
+        HGLOBAL h_na = GlobalAlloc(GMEM_FIXED, 4096);
+        DWORD oldp = 0;
+        CHECK(h_disc && h_na && VirtualProtect(h_na, 4096, PAGE_NOACCESS, &oldp));
+        CHECK(OpenClipboard(w) && EmptyClipboard());
+        CHECK(SetClipboardData(cf, (HANDLE)(ULONG_PTR)0xdead0000) == NULL);
+        CHECK(SetClipboardData(cf, h_disc) == NULL);
+        CHECK(SetClipboardData(cf, h_na) == h_na);
+        CHECK(CloseClipboard());
+        CHECK(VirtualProtect(h_na, 4096, PAGE_READWRITE, &oldp));
+        CHECK(OpenClipboard(w) && EmptyClipboard() && CloseClipboard());
+        GlobalFree(h_disc);
+    }
     CHECK(RemoveClipboardFormatListener(w) && !RemoveClipboardFormatListener(w));
     DestroyWindow(w2); DestroyWindow(w);
 }
@@ -448,11 +464,13 @@ static int serve(int ms)
 }
 static int read_other(void)
 {
-    HWND w = make_window(L"clip read", TRUE);
+    HWND w = make_window(L"clip read", FALSE);
     AddClipboardFormatListener(w);
+    ShowWindow(w, SW_SHOW);
     wait_focus(w);
     DWORD end = GetTickCount() + 5000;
     while ((int)(end - GetTickCount()) > 0 && !IsClipboardFormatAvailable(CF_HDROP)) { pump(); Sleep(20); }
+    pump();
     CHECK(clip_updates >= 1);
     CHECK(IsClipboardFormatAvailable(CF_UNICODETEXT) && IsClipboardFormatAvailable(CF_DIB) && IsClipboardFormatAvailable(CF_HDROP));
     UINT cf = RegisterClipboardFormatW(L"Titania Cross");

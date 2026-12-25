@@ -804,7 +804,11 @@ static WINAPI NTSTATUS_ tt_NtSetWnfProcessNotificationEvent(HANDLE h)
 }
 
 /* test hook (TITANIA_TEST_HOOKS=1, test_small_batch1_1440.exe wnf): what a process does with the session's table first */
-static WINAPI void tt_TitaniaWnfAdoptTest(void *pg, DWORD cookie) { adopt_page((page *)pg, cookie); }
+static WINAPI void tt_TitaniaWnfAdoptTest(void *pg, DWORD cookie)
+{
+    if (!pg) return;
+    adopt_page((page *)pg, cookie);
+}
 
 TT_EXPORTS("ntdll", wnf, TT_X(TitaniaWnfAdoptTest),
            TT_X(NtQueryWnfStateData), { "ZwQueryWnfStateData", (void *)tt_NtQueryWnfStateData },

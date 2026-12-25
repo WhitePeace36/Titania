@@ -16,6 +16,7 @@
  *  addr     NotifyAddrChange reports a change that comes right after it returned
  */
 #define COBJMACROS
+#include <stddef.h>
 #include <winsock2.h>
 #include <windows.h>
 #include <aclapi.h>
@@ -379,7 +380,9 @@ static void part_mailslot(void)
 /* ---- wnf (needs TITANIA_TEST_HOOKS=1) */
 typedef void (WINAPI *wnf_adopt_t)(void *table, DWORD cookie);
 static wnf_adopt_t g_adopt;
-static struct { DWORD magic, seq; volatile DWORD cookie; DWORD pad; volatile ULONG64 fg; } g_table __attribute__((aligned(64)));
+struct wnf_table_test { DWORD magic, seq; volatile DWORD cookie; DWORD pad; volatile ULONG64 fg, fg_win; };
+_Static_assert(sizeof(struct wnf_table_test) == 32 && offsetof(struct wnf_table_test, fg) == 16 && offsetof(struct wnf_table_test, fg_win) == 24, "wnf page layout");
+static struct wnf_table_test g_table __attribute__((aligned(64)));
 static volatile LONG g_round, g_done, g_stale;
 static DWORD WINAPI adopter(void *p)
 {
@@ -387,7 +390,7 @@ static DWORD WINAPI adopter(void *p)
     for (LONG r = 1; r <= 200000; r++) {
         while (g_round != r) YieldProcessor();
         g_adopt(&g_table, 7);
-        if (g_table.cookie != 7 || (DWORD)g_table.fg) InterlockedIncrement(&g_stale);
+        if (g_table.cookie != 7 || (DWORD)g_table.fg || g_table.fg_win) InterlockedIncrement(&g_stale);
         InterlockedIncrement(&g_done);
     }
     return 0;
@@ -400,7 +403,7 @@ static void part_wnf(void)
     HANDLE t[2];
     for (int i = 0; i < 2; i++) t[i] = CreateThread(NULL, 0, adopter, NULL, 0, NULL);
     for (LONG r = 1; r <= 200000; r++) {   /* the table of an earlier session: its foreground process means nobody here */
-        g_table.cookie = 5; g_table.fg = 0x100001234ull; g_done = 0;
+        g_table.cookie = 5; g_table.fg = 0x100001234ull; g_table.fg_win = 0x567800000001ull; g_done = 0;
         InterlockedExchange(&g_round, r);
         while (g_done != 2) YieldProcessor();
     }
