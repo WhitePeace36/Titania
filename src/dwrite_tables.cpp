@@ -397,9 +397,12 @@ HRESULT dwrite_run_advances(const DWRITE_GLYPH_RUN_ *run, int measuring, FLOAT p
     { tt::AppCall app; hr = run->fontFace->QueryInterface(IID_IDWriteFontFace1, &p); }
     if (FAILED(hr) || !p) return FAILED(hr) ? hr : E_NOINTERFACE;
     auto *face = static_cast<IDWriteFontFace1 *>(p);
+    if (!tt_probe_com_slots(face, { 18, measuring ? (size_t)24 : (size_t)23 })) {
+        if (tt_probe_com_iface(face, 3, true)) { tt::AppCall app; face->Release(); }
+        return E_INVALIDARG;
+    }
     tt::CallRefs refs;
     refs.hold(face, [](void *x) { tt::AppCall app; ((tt::IUnknown *)x)->Release(); });
-    if (!tt_probe_com_slots(face, { 18, measuring ? (size_t)24 : (size_t)23 })) return E_INVALIDARG;
     std::vector<INT32> units(run->glyphCount);
     {
         tt::AppCall app;

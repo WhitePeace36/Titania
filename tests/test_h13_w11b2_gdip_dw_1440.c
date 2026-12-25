@@ -309,15 +309,21 @@ static void test_h13v6_gdiplus_encode(HMODULE gp)
 
 typedef HRESULT (WINAPI *pDWriteCreateFactory)(DWRITE_FACTORY_TYPE, REFIID, IUnknown **);
 
-/* Custom IDWriteFontFace1 returning designUnitsPerEm = 0, and optionally raising SEH */
+/* Custom IDWriteFontFace1 returning designUnitsPerEm = 0, optionally raising SEH, or returning bogus QI ptr */
 typedef struct {
     IDWriteFontFace1 iface;
     LONG refs;
     int raise_adv;
+    int bogus_qi;
 } MockFontFace1;
 
 static HRESULT STDMETHODCALLTYPE mff1_qi(IDWriteFontFace1 *i, REFIID riid, void **out)
 {
+    MockFontFace1 *self = (MockFontFace1 *)i;
+    if (self->bogus_qi && IsEqualIID(riid, &IID_IDWriteFontFace1)) {
+        *out = g_noaccess;
+        return S_OK;
+    }
     if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IDWriteFontFace) || IsEqualIID(riid, &IID_IDWriteFontFace1)) {
         IDWriteFontFace1_AddRef(i);
         *out = i;
@@ -377,17 +383,51 @@ static IDWriteFontFace1Vtbl g_mff1_vtbl = {
     mff1_getgdiga, mff1_kern, mff1_haskern, mff1_recmode1, mff1_vert, mff1_hasvert
 };
 
-/* Custom IDWriteFontFile returning huge num_faces in Analyze */
+/* Custom IDWriteFontFileLoader / IDWriteFontFile / IDWriteFontFaceReference / IDWriteFontSet for H13V-12 review regression tests */
+typedef struct {
+    IDWriteFontFileLoader iface;
+    LONG refs;
+    int raise_create;
+} MockLoader;
+
+static HRESULT STDMETHODCALLTYPE mldr_qi(IDWriteFontFileLoader *i, REFIID r, void **o) { (void)i; (void)r; *o = NULL; return E_NOINTERFACE; }
+static ULONG STDMETHODCALLTYPE mldr_ar(IDWriteFontFileLoader *i) { return (ULONG)InterlockedIncrement(&((MockLoader *)i)->refs); }
+static ULONG STDMETHODCALLTYPE mldr_rl(IDWriteFontFileLoader *i) { return (ULONG)InterlockedDecrement(&((MockLoader *)i)->refs); }
+static HRESULT STDMETHODCALLTYPE mldr_cs(IDWriteFontFileLoader *i, const void *k, UINT32 s, IDWriteFontFileStream **out)
+{
+    MockLoader *self = (MockLoader *)i;
+    (void)k; (void)s; *out = NULL;
+    if (self->raise_create) RaiseException(EXC_TEST, 0, 0, NULL);
+    return E_FAIL;
+}
+static IDWriteFontFileLoaderVtbl g_mldr_vtbl = { mldr_qi, mldr_ar, mldr_rl, mldr_cs };
+
 typedef struct {
     IDWriteFontFile iface;
     LONG refs;
+    MockLoader *loader;
+    int bad_key;
 } MockFontFile;
 
 static HRESULT STDMETHODCALLTYPE mfile_qi(IDWriteFontFile *i, REFIID riid, void **out) { (void)i; (void)riid; *out = NULL; return E_NOINTERFACE; }
 static ULONG STDMETHODCALLTYPE mfile_addref(IDWriteFontFile *i) { return (ULONG)InterlockedIncrement(&((MockFontFile *)i)->refs); }
 static ULONG STDMETHODCALLTYPE mfile_release(IDWriteFontFile *i) { return (ULONG)InterlockedDecrement(&((MockFontFile *)i)->refs); }
-static HRESULT STDMETHODCALLTYPE mfile_getkey(IDWriteFontFile *i, const void **k, UINT32 *s) { (void)i; *k = NULL; *s = 0; return E_FAIL; }
-static HRESULT STDMETHODCALLTYPE mfile_getldr(IDWriteFontFile *i, IDWriteFontFileLoader **l) { (void)i; *l = NULL; return E_FAIL; }
+static HRESULT STDMETHODCALLTYPE mfile_getkey(IDWriteFontFile *i, const void **k, UINT32 *s)
+{
+    MockFontFile *self = (MockFontFile *)i;
+    if (self->bad_key) { *k = g_noaccess; *s = 32; return S_OK; }
+    static const char key[] = "k";
+    *k = key; *s = 1;
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE mfile_getldr(IDWriteFontFile *i, IDWriteFontFileLoader **l)
+{
+    MockFontFile *self = (MockFontFile *)i;
+    if (!self->loader) { *l = NULL; return E_FAIL; }
+    IDWriteFontFileLoader_AddRef(&self->loader->iface);
+    *l = &self->loader->iface;
+    return S_OK;
+}
 static HRESULT STDMETHODCALLTYPE mfile_analyze(IDWriteFontFile *i, WINBOOL *sup, DWRITE_FONT_FILE_TYPE *ft, DWRITE_FONT_FACE_TYPE *fct, UINT32 *nf)
 {
     (void)i;
@@ -398,6 +438,79 @@ static HRESULT STDMETHODCALLTYPE mfile_analyze(IDWriteFontFile *i, WINBOOL *sup,
     return S_OK;
 }
 static IDWriteFontFileVtbl g_mfile_vtbl = { mfile_qi, mfile_addref, mfile_release, mfile_getkey, mfile_getldr, mfile_analyze };
+
+typedef struct {
+    IDWriteFontFaceReference iface;
+    LONG refs;
+    MockFontFile *file;
+    int raise_idx;
+} MockFaceRef;
+
+static HRESULT STDMETHODCALLTYPE mref_qi(IDWriteFontFaceReference *i, REFIID r, void **o) { (void)i; (void)r; *o = NULL; return E_NOINTERFACE; }
+static ULONG STDMETHODCALLTYPE mref_ar(IDWriteFontFaceReference *i) { return (ULONG)InterlockedIncrement(&((MockFaceRef *)i)->refs); }
+static ULONG STDMETHODCALLTYPE mref_rl(IDWriteFontFaceReference *i) { return (ULONG)InterlockedDecrement(&((MockFaceRef *)i)->refs); }
+static HRESULT STDMETHODCALLTYPE mref_cff(IDWriteFontFaceReference *i, IDWriteFontFace3 **o) { (void)i; *o = NULL; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE mref_cffs(IDWriteFontFaceReference *i, DWRITE_FONT_SIMULATIONS s, IDWriteFontFace3 **o) { (void)i; (void)s; *o = NULL; return E_NOTIMPL; }
+static WINBOOL STDMETHODCALLTYPE mref_eq(IDWriteFontFaceReference *i, IDWriteFontFaceReference *o) { (void)i; (void)o; return FALSE; }
+static UINT32 STDMETHODCALLTYPE mref_idx(IDWriteFontFaceReference *i)
+{
+    MockFaceRef *self = (MockFaceRef *)i;
+    if (self->raise_idx) RaiseException(EXC_TEST, 0, 0, NULL);
+    return 0;
+}
+static DWRITE_FONT_SIMULATIONS STDMETHODCALLTYPE mref_sims(IDWriteFontFaceReference *i) { (void)i; return DWRITE_FONT_SIMULATIONS_NONE; }
+static HRESULT STDMETHODCALLTYPE mref_gfile(IDWriteFontFaceReference *i, IDWriteFontFile **o)
+{
+    MockFaceRef *self = (MockFaceRef *)i;
+    if (!self->file) { *o = NULL; return E_FAIL; }
+    IDWriteFontFile_AddRef(&self->file->iface);
+    *o = &self->file->iface;
+    return S_OK;
+}
+static UINT64 STDMETHODCALLTYPE mref_lfs(IDWriteFontFaceReference *i) { (void)i; return 0; }
+static UINT64 STDMETHODCALLTYPE mref_fs(IDWriteFontFaceReference *i) { (void)i; return 0; }
+static HRESULT STDMETHODCALLTYPE mref_ft(IDWriteFontFaceReference *i, FILETIME *t) { (void)i; (void)t; return E_NOTIMPL; }
+static DWRITE_LOCALITY STDMETHODCALLTYPE mref_loc(IDWriteFontFaceReference *i) { (void)i; return DWRITE_LOCALITY_LOCAL; }
+static HRESULT STDMETHODCALLTYPE mref_e1(IDWriteFontFaceReference *i) { (void)i; return S_OK; }
+static HRESULT STDMETHODCALLTYPE mref_e2(IDWriteFontFaceReference *i, const WCHAR *c, UINT32 n) { (void)i; (void)c; (void)n; return S_OK; }
+static HRESULT STDMETHODCALLTYPE mref_e3(IDWriteFontFaceReference *i, const UINT16 *g, UINT32 n) { (void)i; (void)g; (void)n; return S_OK; }
+static HRESULT STDMETHODCALLTYPE mref_e4(IDWriteFontFaceReference *i, UINT64 o, UINT64 s) { (void)i; (void)o; (void)s; return S_OK; }
+static IDWriteFontFaceReferenceVtbl g_mref_vtbl = {
+    mref_qi, mref_ar, mref_rl, mref_cff, mref_cffs, mref_eq, mref_idx, mref_sims,
+    mref_gfile, mref_lfs, mref_fs, mref_ft, mref_loc, mref_e1, mref_e2, mref_e3, mref_e4
+};
+
+typedef struct {
+    IDWriteFontSet iface;
+    LONG refs;
+    MockFaceRef *ref0;
+    MockFaceRef *ref1;
+} MockFontSet;
+
+static HRESULT STDMETHODCALLTYPE mfs_qi(IDWriteFontSet *i, REFIID r, void **o) { (void)i; (void)r; *o = NULL; return E_NOINTERFACE; }
+static ULONG STDMETHODCALLTYPE mfs_ar(IDWriteFontSet *i) { return (ULONG)InterlockedIncrement(&((MockFontSet *)i)->refs); }
+static ULONG STDMETHODCALLTYPE mfs_rl(IDWriteFontSet *i) { return (ULONG)InterlockedDecrement(&((MockFontSet *)i)->refs); }
+static UINT32 STDMETHODCALLTYPE mfs_cnt(IDWriteFontSet *i) { (void)i; return 2; }
+static HRESULT STDMETHODCALLTYPE mfs_getref(IDWriteFontSet *i, UINT32 idx, IDWriteFontFaceReference **o)
+{
+    MockFontSet *self = (MockFontSet *)i;
+    MockFaceRef *r = idx == 0 ? self->ref0 : self->ref1;
+    IDWriteFontFaceReference_AddRef(&r->iface);
+    *o = &r->iface;
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE mfs_findref(IDWriteFontSet *i, IDWriteFontFaceReference *r, UINT32 *idx, WINBOOL *e) { (void)i; (void)r; (void)idx; (void)e; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE mfs_findface(IDWriteFontSet *i, IDWriteFontFace *f, UINT32 *idx, WINBOOL *e) { (void)i; (void)f; (void)idx; (void)e; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE mfs_gpv0(IDWriteFontSet *i, DWRITE_FONT_PROPERTY_ID id, IDWriteStringList **v) { (void)i; (void)id; *v = NULL; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE mfs_gpv1(IDWriteFontSet *i, DWRITE_FONT_PROPERTY_ID id, const WCHAR *l, IDWriteStringList **v) { (void)i; (void)id; (void)l; *v = NULL; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE mfs_gpv2(IDWriteFontSet *i, UINT32 idx, DWRITE_FONT_PROPERTY_ID id, WINBOOL *e, IDWriteLocalizedStrings **v) { (void)i; (void)idx; (void)id; *e = FALSE; *v = NULL; return S_OK; }
+static HRESULT STDMETHODCALLTYPE mfs_goc(IDWriteFontSet *i, const DWRITE_FONT_PROPERTY *p, UINT32 *c) { (void)i; (void)p; *c = 0; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE mfs_gmf0(IDWriteFontSet *i, const WCHAR *f, DWRITE_FONT_WEIGHT w, DWRITE_FONT_STRETCH s, DWRITE_FONT_STYLE sl, IDWriteFontSet **o) { (void)i; (void)f; (void)w; (void)s; (void)sl; *o = NULL; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE mfs_gmf1(IDWriteFontSet *i, const DWRITE_FONT_PROPERTY *p, UINT32 n, IDWriteFontSet **o) { (void)i; (void)p; (void)n; *o = NULL; return E_NOTIMPL; }
+static IDWriteFontSetVtbl g_mfs_vtbl = {
+    mfs_qi, mfs_ar, mfs_rl, mfs_cnt, mfs_getref, mfs_findref, mfs_findface,
+    mfs_gpv0, mfs_gpv1, mfs_gpv2, mfs_goc, mfs_gmf0, mfs_gmf1
+};
 
 /* Custom IDWriteTextAnalysisSource for FontFallback tests */
 typedef struct {
@@ -556,7 +669,6 @@ static void test_h13v12_dwrite(void)
                 IDWriteFontFaceReference_Release(ref);
             }
         }
-        IDWriteFontSet_Release(fs);
     }
 
     /* 2. FontSetBuilder2: CreateFontSet readonly, AddFontFile(path) noaccess, AddFontFile(custom_file) huge num_faces */
@@ -574,15 +686,114 @@ static void test_h13v12_dwrite(void)
              * IDWriteFontSetBuilder2: 8 AddFont, 9 AddFontFile(const WCHAR*) */
             typedef HRESULT (WINAPI *fn_add_file_obj)(void *, IDWriteFontFile *);
             typedef HRESULT (WINAPI *fn_add_file_path)(void *, const WCHAR *);
-            MockFontFile mf = { { &g_mfile_vtbl }, 1 };
+            MockFontFile mf = { { &g_mfile_vtbl }, 1, NULL, 0 };
             hr = ((fn_add_file_obj)vt[7])(b2, &mf.iface);
             CHECK(hr == E_OUTOFMEMORY, "Builder1::AddFontFile huge num_faces hr=%#lx", hr);
             hr = ((fn_add_file_path)vt[9])(b2, (const WCHAR *)g_noaccess);
             CHECK(hr == E_INVALIDARG, "Builder2::AddFontFile bad path hr=%#lx", hr);
+
+            /* Review finding 2: AddFontFaceReference(3) & FindFontFaceReference & multi-item AddFontSet SEH unwind must release held file/ref */
+            typedef HRESULT (WINAPI *fn_add_ref_props)(void *, IDWriteFontFaceReference *, const DWRITE_FONT_PROPERTY *, UINT32);
+            MockFontFile mf_u = { { &g_mfile_vtbl }, 1, NULL, 0 };
+            MockFaceRef mref_raise = { { &g_mref_vtbl }, 1, &mf_u, 1 };
+            DWRITE_FONT_PROPERTY ok_prop = { DWRITE_FONT_PROPERTY_ID_WEIGHT, L"400", NULL };
+            LONG bh = g_veh_hits;
+            if (!setjmp(g_jmp)) {
+                g_veh_armed = 1;
+                ((fn_add_ref_props)vt[3])(b2, &mref_raise.iface, &ok_prop, 1);
+                g_veh_armed = 0;
+                CHECK(0, "AddFontFaceReference SEH did not unwind");
+            }
+            CHECK(g_veh_hits == bh + 1 && mf_u.refs == 1, "AddFontFaceReference SEH unwind file refs=%ld", mf_u.refs);
+
+            if (fs) {
+                UINT32 fi = 0; WINBOOL fex = FALSE;
+                bh = g_veh_hits;
+                if (!setjmp(g_jmp)) {
+                    g_veh_armed = 1;
+                    IDWriteFontSet_FindFontFaceReference(fs, &mref_raise.iface, &fi, &fex);
+                    g_veh_armed = 0;
+                    CHECK(0, "FindFontFaceReference SEH did not unwind");
+                }
+                CHECK(g_veh_hits == bh + 1 && mf_u.refs == 1, "FindFontFaceReference SEH unwind file refs=%ld", mf_u.refs);
+            }
+
+            MockFontFile mf0 = { { &g_mfile_vtbl }, 1, NULL, 0 };
+            MockFontFile mf1 = { { &g_mfile_vtbl }, 1, NULL, 0 };
+            MockFaceRef mr0 = { { &g_mref_vtbl }, 1, &mf0, 0 };
+            MockFaceRef mr1 = { { &g_mref_vtbl }, 1, &mf1, 1 };
+            MockFontSet mfs = { { &g_mfs_vtbl }, 1, &mr0, &mr1 };
+            bh = g_veh_hits;
+            if (!setjmp(g_jmp)) {
+                g_veh_armed = 1;
+                IDWriteFontSetBuilder_AddFontSet(b, &mfs.iface);
+                g_veh_armed = 0;
+                CHECK(0, "AddFontSet SEH did not unwind");
+            }
+            CHECK(g_veh_hits == bh + 1 && mr0.refs == 1 && mf0.refs == 1 && mr1.refs == 1 && mf1.refs == 1,
+                  "AddFontSet SEH unwind refs=(%ld,%ld,%ld,%ld)", mr0.refs, mf0.refs, mr1.refs, mf1.refs);
+
+            /* Review finding 3: FontFaceReference::GetFileSize SEH unwind releases loader & file; GetFirstFontResources bad key safe */
+            typedef HRESULT (WINAPI *fn_create_fref_file)(void *, IDWriteFontFile *, UINT32, int, IDWriteFontFaceReference **);
+            void **f3_vt = *(void ***)f3;
+            MockLoader mldr = { { &g_mldr_vtbl }, 1, 1 };
+            MockFontFile mf_sz = { { &g_mfile_vtbl }, 1, &mldr, 0 };
+            IDWriteFontFaceReference *fref = NULL;
+            if (SUCCEEDED(((fn_create_fref_file)f3_vt[33])(f3, &mf_sz.iface, 0, DWRITE_FONT_SIMULATIONS_NONE, &fref)) && fref) {
+                bh = g_veh_hits;
+                if (!setjmp(g_jmp)) {
+                    g_veh_armed = 1;
+                    IDWriteFontFaceReference_GetFileSize(fref);
+                    g_veh_armed = 0;
+                    CHECK(0, "GetFileSize SEH did not unwind");
+                }
+                CHECK(g_veh_hits == bh + 1 && mldr.refs == 1 && mf_sz.refs == 2,
+                      "GetFileSize SEH unwind ldr=%ld file=%ld", mldr.refs, mf_sz.refs);
+                IDWriteFontFaceReference_Release(fref);
+                CHECK(mf_sz.refs == 1, "GetFileSize ref release file=%ld", mf_sz.refs);
+            }
+
+            MockLoader mldr_ok = { { &g_mldr_vtbl }, 1, 0 };
+            MockFontFile mf_badk = { { &g_mfile_vtbl }, 1, &mldr_ok, 1 };
+            IDWriteFontSetBuilder *b_rk = NULL;
+            if (SUCCEEDED(IDWriteFactory3_CreateFontSetBuilder(f3, &b_rk)) && b_rk) {
+                void *b_rk2 = NULL;
+                if (SUCCEEDED(IUnknown_QueryInterface((IUnknown *)b_rk, &IID_FSB2, &b_rk2)) && b_rk2) {
+                    typedef HRESULT (WINAPI *fn_add_font)(void *, IDWriteFontFile *, UINT32, int, const void *, UINT32, const void *, UINT32, const DWRITE_FONT_PROPERTY *, UINT32);
+                    void **vt_rk = *(void ***)b_rk2;
+                    DWRITE_FONT_PROPERTY rk_props[3] = {
+                        { DWRITE_FONT_PROPERTY_ID_WEIGHT, L"400", NULL },
+                        { DWRITE_FONT_PROPERTY_ID_STRETCH, L"5", NULL },
+                        { DWRITE_FONT_PROPERTY_ID_STYLE, L"0", NULL }
+                    };
+                    hr = ((fn_add_font)vt_rk[8])(b_rk2, &mf_badk.iface, 0, 0, NULL, 0, NULL, 0, rk_props, 3);
+                    CHECK(SUCCEEDED(hr), "Builder2::AddFont bad-key file hr=%#lx", hr);
+                    IDWriteFontSet *fs_rk = NULL;
+                    if (SUCCEEDED(IDWriteFontSetBuilder_CreateFontSet(b_rk, &fs_rk)) && fs_rk) {
+                        static const GUID IID_FS1_L = { 0x7e9fda85, 0x6c92, 0x4053, { 0xbc, 0x47, 0x7a, 0xe3, 0x53, 0x0d, 0xb4, 0xd3 } };
+                        void *fs_rk1 = NULL;
+                        if (SUCCEEDED(IUnknown_QueryInterface((IUnknown *)fs_rk, &IID_FS1_L, &fs_rk1)) && fs_rk1) {
+                            typedef HRESULT (WINAPI *fn_first)(void *, void **);
+                            void **vtf = *(void ***)fs_rk1;
+                            void *first_fs = NULL;
+                            /* IDWriteFontSet1 slot 14: GetFirstFontResources */
+                            hr = ((fn_first)vtf[14])(fs_rk1, &first_fs);
+                            CHECK(SUCCEEDED(hr) && first_fs != NULL && mldr_ok.refs == 1,
+                                  "GetFirstFontResources bad key hr=%#lx ldr=%ld", hr, mldr_ok.refs);
+                            if (first_fs) IUnknown_Release((IUnknown *)first_fs);
+                            IUnknown_Release((IUnknown *)fs_rk1);
+                        }
+                        IDWriteFontSet_Release(fs_rk);
+                    }
+                    IUnknown_Release((IUnknown *)b_rk2);
+                }
+                IDWriteFontSetBuilder_Release(b_rk);
+            }
             IUnknown_Release((IUnknown *)b2);
         }
         IDWriteFontSetBuilder_Release(b);
     }
+    if (fs) IDWriteFontSet_Release(fs);
 
     /* 3. dwrite_tables: dwrite_run_advances designUnitsPerEm == 0 & SEH unwind */
     static const GUID IID_F4 = { 0x4b0b5bd3, 0x0797, 0x4549, { 0x8a, 0xc5, 0xfe, 0x91, 0x5c, 0xc5, 0x38, 0x56 } };
@@ -593,7 +804,7 @@ static void test_h13v12_dwrite(void)
         void **vt = *(void ***)f4;
         typedef struct { FLOAT x, y; } PT2F;
         typedef HRESULT (WINAPI *fn_compute_origins)(void *, const DWRITE_GLYPH_RUN *, PT2F, PT2F *);
-        MockFontFace1 ff1 = { { &g_mff1_vtbl }, 1, 0 };
+        MockFontFace1 ff1 = { { &g_mff1_vtbl }, 1, 0, 0 };
         UINT16 glyphs[2] = { 1, 2 };
         DWRITE_GLYPH_RUN run = { 0 };
         run.fontFace = (IDWriteFontFace *)&ff1.iface;
@@ -604,6 +815,12 @@ static void test_h13v12_dwrite(void)
         hr = ((fn_compute_origins)vt[41])(f4, &run, orig, out_pts);
         CHECK(FAILED(hr), "ComputeGlyphOrigins designUnitsPerEm==0 must fail, got hr=%#lx", hr);
         CHECK(ff1.refs == 1, "ComputeGlyphOrigins designUnitsPerEm==0 refs=%ld", ff1.refs);
+
+        /* Review finding 1: QI(IDWriteFontFace1) returning S_OK + g_noaccess must return E_INVALIDARG without crashing on Release */
+        ff1.bogus_qi = 1;
+        hr = ((fn_compute_origins)vt[41])(f4, &run, orig, out_pts);
+        CHECK(hr == E_INVALIDARG, "ComputeGlyphOrigins bogus QI ptr hr=%#lx", hr);
+        ff1.bogus_qi = 0;
 
         /* SEH inside GetDesignGlyphAdvances must release face1 ref */
         ff1.raise_adv = 1;
@@ -639,7 +856,7 @@ static void test_h13v12_dwrite(void)
         if (mfont) { IDWriteFont_Release(mfont); mfont = NULL; }
 
         /* SEH during GetTextAtPosition after base font/face opened -> must release base font/face! */
-        MockFontFace1 base_face = { { &g_mff1_vtbl }, 1, 0 };
+        MockFontFace1 base_face = { { &g_mff1_vtbl }, 1, 0, 0 };
         MockFont base_font = { { &g_mfont_vtbl }, 1, &base_face };
         MockFamily base_fam = { { &g_mfam_vtbl }, 1, &base_font };
         MockColl base_coll = { { &g_mcoll_vtbl }, 1, &base_fam };

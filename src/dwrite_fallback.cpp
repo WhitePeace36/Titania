@@ -355,14 +355,14 @@ struct FallbackBuilder final : tt::Com<FallbackBuilder, IDWriteFontFallbackBuild
         if (!m.ranges) return E_OUTOFMEMORY;
         memcpy(m.ranges.get(), ranges, rcb);   /* one that ends before it starts covers nothing */
         m.range_count = range_count;
+        if (locale) m.locale.assign((const char16_t *)locale, loc_len);
+        if (base_family) m.base_family.assign((const char16_t *)base_family, base_len);
+        m.scale = scale;
         if (coll) {
             if (!tt_probe_com_slots(coll, { 4, 5 })) return E_INVALIDARG;
             { tt::AppCall app; coll->AddRef(); }
             m.coll = tt::ComPtr<IDWriteFontCollection>(coll);
         }
-        if (locale) m.locale.assign((const char16_t *)locale, loc_len);
-        if (base_family) m.base_family.assign((const char16_t *)base_family, base_len);
-        m.scale = scale;
         bool full = false;
         {
             tt::ScopedLock l(lock);
