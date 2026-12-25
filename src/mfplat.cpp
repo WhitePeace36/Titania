@@ -12,6 +12,7 @@
 #include "rtworkq.h"
 #include "istream.h"
 #include "util/com_alloc.h"
+#include "util/guest_probe.h"
 #include "util/guid.h"
 #include <pthread.h>
 #include <deque>
@@ -843,9 +844,8 @@ public:
     }
     HRESULT WINAPI BeginGetEvent(IMFAsyncCallback_ *cb, tt::IUnknown *state) override
     {
-        if (!cb) return E_INVALIDARG;
-        IMFAsyncResult_ *r = nullptr;
-        IMFMediaEvent_ *ov = nullptr;
+        if (!cb || !tt_probe_com_iface(cb, 5, true)) return E_INVALIDARG;
+        if (state && !tt_probe_com_iface(state, 3, true)) return E_INVALIDARG;
         {
             tt::ScopedLock l(m_);
             if (shutdown_) return MF_E_SHUTDOWN;
@@ -855,18 +855,38 @@ public:
                 if (cur_cb == cb) return cur_st == state ? MF_S_MULTIPLE_BEGIN_ : MF_E_MULTIPLE_BEGIN;
                 return MF_E_MULTIPLE_SUBSCRIBERS_;
             }
-            HRESULT hr = tt_rtwq_create_async_result(nullptr, cb, state, &waiting_);
-            if (hr < 0 || !waiting_) {
-                waiting_ = nullptr;
-                return hr < 0 ? hr : E_OUTOFMEMORY;
-            }
-            waiting_cb_ = cb;
-            waiting_state_ = state;
-            r = complete_locked(&ov);
         }
-        if (ov) ov->Release();
+        IMFAsyncResult_ *ar = nullptr;
+        HRESULT hr;
+        {
+            tt::AppCall app;
+            hr = tt_rtwq_create_async_result(nullptr, cb, state, &ar);
+        }
+        if (hr < 0 || !ar) return hr < 0 ? hr : E_OUTOFMEMORY;
+        IMFAsyncResult_ *r = nullptr;
+        IMFMediaEvent_ *ov = nullptr;
+        HRESULT ret = S_OK;
+        {
+            tt::ScopedLock l(m_);
+            if (shutdown_) {
+                ret = MF_E_SHUTDOWN;
+            } else if (waiting_ || in_flight_) {
+                IMFAsyncCallback_ *cur_cb = waiting_ ? waiting_cb_ : in_flight_cb_;
+                tt::IUnknown *cur_st = waiting_ ? waiting_state_ : in_flight_state_;
+                if (cur_cb == cb) ret = cur_st == state ? MF_S_MULTIPLE_BEGIN_ : MF_E_MULTIPLE_BEGIN;
+                else ret = MF_E_MULTIPLE_SUBSCRIBERS_;
+            } else {
+                waiting_ = ar;
+                ar = nullptr;
+                waiting_cb_ = cb;
+                waiting_state_ = state;
+                r = complete_locked(&ov);
+            }
+        }
+        if (ar) { tt::AppCall app; ar->Release(); }
+        if (ov) { tt::AppCall app; ov->Release(); }
         if (r) tt_rtwq_invoke_callback_take(r);
-        return S_OK;
+        return ret;
     }
     HRESULT WINAPI EndGetEvent(IMFAsyncResult_ *result, IMFMediaEvent_ **ev) override
     {

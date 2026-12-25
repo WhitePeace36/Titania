@@ -20,6 +20,7 @@
 #include "util/filetime.h"
 #include "util/guest_probe.h"
 #include "util/try_alloc.h"
+#include "util/unwind_undo.h"
 #include <pthread.h>
 #include <time.h>
 #include <deque>
@@ -32,6 +33,7 @@
 using namespace tt_mfattr;
 using tt_mfx::ActivateBase;
 using tt_mfx::ObjRef;
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 
 namespace {
 inline QWORD ms_to_100ns_u(QWORD ms) { return ms > ~0ull / 10000 ? ~0ull : ms * 10000; }
@@ -3064,16 +3066,31 @@ class AsfSink final : public tt::Com<AsfSink, IMFFinalizableMediaSink_> {
         started_ = true;
         return S_OK;
     }
+    static void unwind_writing(void *p)
+    {
+        if (!p) return;
+        auto *self = (AsfSink *)p;
+        tt::ScopedLock l(self->lock_);
+        self->out_.clear();
+        self->writing_ = false;
+        if (self->write_hr_ >= 0) self->write_hr_ = E_FAIL;
+        pthread_cond_broadcast(&self->idle_);
+    }
     /* writes out_ in order; one thread at a time writes, the byte stream is called unlocked */
     void drain()
     {
         IMFByteStream_ *bs = bs_;   /* immutable for the lifetime of AsfSink */
         if (!bs) return;
-        bs->AddRef();   /* guest AddRef strictly outside lock_ */
+        { tt::AppCall app; bs->AddRef(); }   /* guest AddRef strictly outside lock_ */
+        tt::UnwindUndo bs_undo((void *)bs, [](void *p) {
+            if (p && !tt_unwind_ending) { tt::AppCall app; ((IMFByteStream_ *)p)->Release(); }
+        });
+        tt::UnwindUndo write_undo((void *)nullptr, unwind_writing, /*at_end=*/true);
         {
             tt::ScopedLock l(lock_);
-            if (writing_) { l.unlock(); bs->Release(); return; }
+            if (writing_) { l.unlock(); bs_undo.end(); { tt::AppCall app; bs->Release(); } return; }
             writing_ = true;
+            write_undo.held(this);
         }
         for (;;) {
             std::vector<uint8_t> chunk;
@@ -3082,18 +3099,21 @@ class AsfSink final : public tt::Com<AsfSink, IMFFinalizableMediaSink_> {
                 if (out_.empty() || write_hr_ < 0) {
                     out_.clear();
                     writing_ = false;
+                    write_undo.end();
                     pthread_cond_broadcast(&idle_);
                     break;
                 }
                 chunk = std::move(out_.front());
                 out_.pop_front();
             }
-            HRESULT hr = write_all(bs, chunk.data(), chunk.size());
+            HRESULT hr;
+            { tt::AppCall app; hr = write_all(bs, chunk.data(), chunk.size()); }
             tt::ScopedLock l(lock_);
             if (hr < 0) write_hr_ = hr;
             else written_ += chunk.size();
         }
-        bs->Release();
+        bs_undo.end();
+        { tt::AppCall app; bs->Release(); }
     }
     void take_packets_locked() { while (!mux_.ready.empty()) { out_.push_back(std::move(mux_.ready.front().bytes)); mux_.ready.pop_front(); } }
 public:
@@ -3261,6 +3281,7 @@ public:
             tt::ScopedLock l(lock_);
             if (shut_) return MF_E_SHUTDOWN;
             shut_ = true;
+            pthread_cond_broadcast(&idle_);
             streams = streams_;   /* AsfSink still owns them until ~AsfSink */
             clock = clock_;
             clock_ = nullptr;
@@ -3292,7 +3313,8 @@ public:
         QWORD wr = 0;
         {
             tt::ScopedLock l(lock_);
-            while (writing_ || (!out_.empty() && write_hr_ >= 0)) pthread_cond_wait(&idle_, &lock_);
+            while ((writing_ || (!out_.empty() && write_hr_ >= 0)) && !shut_ && !tt_process_only_exiter())
+                pthread_cond_wait(&idle_, &lock_);
             is_shut = shut_;
             hlen = header_len_;
             wr = written_;
@@ -3302,12 +3324,12 @@ public:
             std::vector<uint8_t> header;
             hr = ci_->build_header(&header);
             if (hr >= 0 && header.size() != hlen) hr = E_UNEXPECTED_;
-            if (hr >= 0) hr = bs_->SetCurrentPosition(base_);
-            if (hr >= 0) hr = write_all(bs_, header.data(), header.size());
+            if (hr >= 0) { tt::AppCall app; hr = bs_->SetCurrentPosition(base_); }
+            if (hr >= 0) { tt::AppCall app; hr = write_all(bs_, header.data(), header.size()); }
             uint64_t end_pos = 0;
             if (hr >= 0 && !tt::checked_add(base_, wr, &end_pos)) hr = MF_E_ASF_INVALIDDATA_;
-            if (hr >= 0) hr = bs_->SetCurrentPosition(end_pos);
-            if (hr >= 0) bs_->Flush();
+            if (hr >= 0) { tt::AppCall app; hr = bs_->SetCurrentPosition(end_pos); }
+            if (hr >= 0) { tt::AppCall app; bs_->Flush(); }
         }
         if (!cb) return hr;
         IMFAsyncResult_ *r = nullptr;

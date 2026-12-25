@@ -12539,3 +12539,11 @@ src/winsqlite3.cpp                   ^test_h9_w2e_richedit_sql_cfb_1440\b
 src/cfb.cpp                          ^test_h9_w2e_richedit_sql_cfb_1440\b
 src/msi_rollback.cpp                 ^test_h9_w2e_richedit_sql_cfb_1440\b
 tests/test_h9_w2e_richedit_sql_cfb_1440.c ^test_h9_w2e_richedit_sql_cfb_1440\b
+# test_h9_w2d_mf_deadlocks_1440: H9C-4, H9C-5, H9C-6, H9C-8, H9C-11
+src/mfsession.cpp                    ^test_h9_w2d_mf_deadlocks_1440\b
+src/mfplat.cpp                       ^test_h9_w2d_mf_deadlocks_1440\b
+src/mfplay.cpp                       ^test_h9_w2d_mf_deadlocks_1440\b
+src/mf_ext_asf.cpp                   ^test_h9_w2d_mf_deadlocks_1440\b
+src/mfwriter.cpp                     ^test_h9_w2d_mf_deadlocks_1440\b
+src/mfreader.cpp                     ^test_h9_w2d_mf_deadlocks_1440\b
+tests/test_h9_w2d_mf_deadlocks_1440.c ^test_h9_w2d_mf_deadlocks_1440\b

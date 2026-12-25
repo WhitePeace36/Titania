@@ -22,6 +22,7 @@
 #include "com_server.h"
 #include "util/call_refs.h"
 #include "util/endian.h"
+#include "util/unwind_undo.h"
 #include <climits>
 #include <cmath>
 #include <cstring>
@@ -540,6 +541,16 @@ public:
         if (sq) sq.get()->Shutdown();
         return S_OK;
     }
+    static void unwind_io(void *p)
+    {
+        if (!p) return;
+        auto *self = (WaveMediaSource *)p;
+        tt::ScopedLock l(self->lock_);
+        if (self->io_depth_ > 0 && --self->io_depth_ == 0) {
+            self->io_busy_ = false;
+            pthread_cond_broadcast(&self->io_cv_);
+        }
+    }
     HRESULT read_next_sample(tt::IUnknown *token)
     {
         constexpr QWORD MAX_WAVE_SAMPLE_BYTES = 1024u * 1024u;
@@ -552,11 +563,13 @@ public:
         bool at_eos = false;
         bool own_io = false;
         pthread_t self = pthread_self();
+        tt::CallRefs refs;
+        tt::UnwindUndo io_undo((void *)nullptr, unwind_io, /*at_end=*/true);
         {
             tt::ScopedLock l(lock_);
-            while (io_busy_ && !shutdown_ && !pthread_equal(io_owner_, self))
+            while (io_busy_ && !shutdown_ && !pthread_equal(io_owner_, self) && !tt_process_only_exiter())
                 pthread_cond_wait(&io_cv_, &lock_);
-            if (shutdown_) return MF_E_SHUTDOWN;
+            if (shutdown_ || (io_busy_ && !pthread_equal(io_owner_, self))) return MF_E_SHUTDOWN;
             if (!started_) return MF_E_MEDIA_SOURCE_WRONGSTATE;
             if (cursor_ >= data_size_) {
                 at_eos = !eos_sent_;
@@ -585,6 +598,7 @@ public:
                         io_busy_ = true;
                         io_owner_ = self;
                         io_depth_++;
+                        io_undo.held(this);
                         own_io = true;
                     }
                 }
@@ -592,25 +606,35 @@ public:
                 if (st) AddRef();
             }
         }
+        if (st) refs.hold(st);
+        IMFByteStream_ *raw_bs = bs.export_ref();
+        bs.reset();
+        if (raw_bs) refs.hold(raw_bs, [](void *p) { tt::AppCall app; ((IMFByteStream_ *)p)->Release(); });
         bool send_eos = false;
         ULONG usable = 0;
-        if (!bs) {
+        if (!raw_bs) {
             send_eos = at_eos;
         } else {
             ULONG got = 0;
             hr = tt_mf_create_memory_buffer((DWORD)to_read, &buf);
+            if (hr >= 0 && buf) refs.hold(buf);
             if (hr >= 0) hr = tt_mf_create_sample(&smp);
+            if (hr >= 0 && smp) refs.hold(smp);
             if (hr >= 0) {
                 BYTE *dst = nullptr;
                 hr = buf->Lock(&dst, nullptr, nullptr);
                 if (hr >= 0) {
-                    if (bs.get()->SetCurrentPosition(off) < 0) {
-                        hr = E_FAIL;
-                    } else {
-                        hr = bs.get()->Read(dst, (ULONG)to_read, &got);
-                        if (hr >= 0 && got > (ULONG)to_read) hr = E_FAIL;
+                    refs.locked(buf);
+                    {
+                        tt::AppCall app;
+                        if (raw_bs->SetCurrentPosition(off) < 0) {
+                            hr = E_FAIL;
+                        } else {
+                            hr = raw_bs->Read(dst, (ULONG)to_read, &got);
+                            if (hr >= 0 && got > (ULONG)to_read) hr = E_FAIL;
+                        }
                     }
-                    buf->Unlock();
+                    refs.undo(buf);
                 }
             }
             if (hr >= 0) usable = (block_align_ > 1) ? (got - (got % block_align_)) : got;
@@ -625,9 +649,12 @@ public:
                         cursor_ = cur_pos + usable;
                     }
                 }
-                if (own_io && --io_depth_ == 0) {
-                    io_busy_ = false;
-                    pthread_cond_broadcast(&io_cv_);
+                if (own_io) {
+                    if (io_depth_ > 0 && --io_depth_ == 0) {
+                        io_busy_ = false;
+                        pthread_cond_broadcast(&io_cv_);
+                    }
+                    io_undo.end();
                 }
             }
         }
@@ -648,9 +675,6 @@ public:
             }
         }
         bs.reset();
-        if (buf) buf->Release();
-        if (smp) smp->Release();
-        if (st) st->Release();
         return hr;
     }
 };

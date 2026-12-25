@@ -22,6 +22,8 @@
 #include "mf_d3d.h"
 #include "util/com_box.h"
 #include "util/guid.h"
+#include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
 #include <pthread.h>
 #include <dlfcn.h>
 #include <deque>
@@ -934,20 +936,58 @@ public:
     }
 
     /* ---------------------------------------------------------------- the worker */
-    static void worker_thunk(void *p) { Writer *w = (Writer *)p; w->worker(); w->unref(); }
+    static void unwind_worker(void *p)
+    {
+        if (!p) return;
+        auto *w = (Writer *)p;
+        pthread_mutex_lock(&w->lock_);
+        if (w->error_ >= 0) w->error_ = E_FAIL;
+        if (w->state_ == FINALIZING) {
+            w->final_hr_ = E_FAIL;
+            w->state_ = FINALIZED;
+        }
+        w->exited_ = true;
+        pthread_cond_broadcast(&w->cond_);
+        pthread_mutex_unlock(&w->lock_);
+    }
+    static void unwind_worker_ref(void *p)
+    {
+        if (p && !tt_unwind_ending) ((Writer *)p)->unref();
+    }
+    static void worker_thunk(void *p)
+    {
+        Writer *w = (Writer *)p;
+        tt::UnwindUndo ref_undo((void *)w, unwind_worker_ref);
+        w->worker();
+        ref_undo.end();
+        w->unref();
+    }
     void worker()
     {
+        tt::UnwindUndo worker_undo((void *)this, unwind_worker, /*at_end=*/true);
         pthread_mutex_lock(&lock_);
         worker_tid_ = pthread_self();
         worker_tid_set_ = true;
         pthread_mutex_unlock(&lock_);
         for (;;) {
             pthread_mutex_lock(&lock_);
-            while (ops_.empty() && !quit_) pthread_cond_wait(&cond_, &lock_);
-            if (quit_) { exited_ = true; pthread_cond_broadcast(&cond_); pthread_mutex_unlock(&lock_); return; }
+            while (ops_.empty() && !quit_ && !tt_process_only_exiter()) pthread_cond_wait(&cond_, &lock_);
+            if (quit_ || ops_.empty()) {
+                exited_ = true;
+                worker_undo.end();
+                pthread_cond_broadcast(&cond_);
+                pthread_mutex_unlock(&lock_);
+                return;
+            }
             Op op = ops_.front();
             ops_.pop_front();
-            if (op.kind == OP_QUIT) { exited_ = true; pthread_cond_broadcast(&cond_); pthread_mutex_unlock(&lock_); return; }
+            if (op.kind == OP_QUIT) {
+                exited_ = true;
+                worker_undo.end();
+                pthread_cond_broadcast(&cond_);
+                pthread_mutex_unlock(&lock_);
+                return;
+            }
             Stream *s = op.kind == OP_FINALIZE || op.kind == OP_FLUSH ? nullptr : stream(op.stream);
             if (op.kind == OP_SAMPLE && s) {
                 s->queued--;
@@ -958,20 +998,26 @@ public:
             pthread_mutex_unlock(&lock_);
             HRESULT hr = S_OK;
             switch (op.kind) {
-            case OP_SAMPLE:
-                if (err >= 0 && s) hr = process_sample(s, op.sample);
-                op.sample->Release();
+            case OP_SAMPLE: {
+                tt::UnwindUndo smp_undo((void *)op.sample, [](void *sp) {
+                    if (sp && !tt_unwind_ending) { tt::AppCall app; ((IMFSample_ *)sp)->Release(); }
+                });
+                if (err >= 0 && s) { tt::AppCall app; hr = process_sample(s, op.sample); }
+                smp_undo.end();
+                { tt::AppCall app; op.sample->Release(); }
                 break;
+            }
             case OP_TICK:
                 if (s && s->mode == Stream::ENCODE && !s->video) s->resync = true;   /* a gap: the next sample's time counts */
                 if (s && s->sink && (hr = deliver(s, true)) >= 0 && !is_quit()) {
                     PROPVARIANT v = {}; v.vt = VT_I8; v.hVal = op.time;
+                    tt::AppCall app;
                     s->sink->PlaceMarker(MFSTREAMSINK_MARKER_TICK, &v, nullptr);
                 }
                 break;
             case OP_MARKER:
                 if (s && s->sink) hr = deliver(s, true);
-                if (callback_ && !is_quit()) callback_->OnMarker(op.stream, op.ctx);
+                if (callback_ && !is_quit()) { tt::AppCall app; callback_->OnMarker(op.stream, op.ctx); }
                 break;
             case OP_FLUSH:
                 for (DWORD i = 0; i < streams_.size(); i++)
@@ -979,7 +1025,10 @@ public:
                 break;
             case OP_ENDSEG:
                 if (s && s->sink) {
-                    if ((hr = deliver(s, true)) >= 0 && !is_quit()) s->sink->PlaceMarker(MFSTREAMSINK_MARKER_ENDOFSEGMENT, nullptr, nullptr);
+                    if ((hr = deliver(s, true)) >= 0 && !is_quit()) {
+                        tt::AppCall app;
+                        s->sink->PlaceMarker(MFSTREAMSINK_MARKER_ENDOFSEGMENT, nullptr, nullptr);
+                    }
                 }
                 break;
             case OP_FINALIZE: {
@@ -991,10 +1040,11 @@ public:
                 for (auto &o : ops_) if (o.sample) { drop.push_back(o.sample); o.sample = nullptr; }
                 ops_.clear();
                 exited_ = true;   /* worker_thunk's internal ref keeps the writer alive until after OnFinalize */
+                worker_undo.end();
                 pthread_cond_broadcast(&cond_);
                 pthread_mutex_unlock(&lock_);
-                for (auto *sp : drop) sp->Release();
-                if (callback_) callback_->OnFinalize(hr);
+                for (auto *sp : drop) { tt::AppCall app; sp->Release(); }
+                if (callback_) { tt::AppCall app; callback_->OnFinalize(hr); }
                 return;
             }
             default: break;
@@ -1004,7 +1054,7 @@ public:
                 bool first = !quit_ && error_ >= 0;
                 if (first) error_ = hr;
                 pthread_mutex_unlock(&lock_);
-                if (first && callback2_) callback2_->OnStreamError(op.stream, hr);
+                if (first && callback2_) { tt::AppCall app; callback2_->OnStreamError(op.stream, hr); }
             }
         }
     }
@@ -1321,10 +1371,14 @@ public:
                 pthread_mutex_unlock(&lock_);
                 LONGLONG t = 0;
                 DWORD n = 0;
-                smp->GetSampleTime(&t);
-                smp->GetTotalLength(&n);
-                HRESULT hr = s->sink->ProcessSample(smp);
-                smp->Release();
+                HRESULT hr;
+                {
+                    tt::AppCall app;
+                    smp->GetSampleTime(&t);
+                    smp->GetTotalLength(&n);
+                    hr = s->sink->ProcessSample(smp);
+                    smp->Release();
+                }
                 if (hr < 0) return hr;
                 processed(s, t, n);
                 pthread_mutex_lock(&lock_);
@@ -1332,7 +1386,7 @@ public:
             /* without requests: wait unless enough is queued to throttle the application anyway */
             if (quit_ || s->out.empty() || (!all && s->out.size() < THROTTLE)) break;
             if (!s->sink) break;
-            if (!all) { pthread_cond_wait(&cond_, &lock_); continue; }
+            if (!all) { if (tt_process_only_exiter()) break; pthread_cond_wait(&cond_, &lock_); continue; }
             if (!until.tv_sec) { clock_gettime(CLOCK_MONOTONIC, &until); until.tv_sec += 10; }   /* a sink that stopped requesting */
             if (pthread_cond_clockwait(&cond_, &lock_, CLOCK_MONOTONIC, &until)) break;
         }
@@ -1370,7 +1424,7 @@ public:
         /* a media sink: end the segment of each stream, wait for the sink to answer, finalize it */
         for (auto *s : streams_) {
             { tt::ScopedLock l(lock_); s->marker_seen = false; }
-            s->sink->PlaceMarker(MFSTREAMSINK_MARKER_ENDOFSEGMENT, nullptr, nullptr);
+            { tt::AppCall app; s->sink->PlaceMarker(MFSTREAMSINK_MARKER_ENDOFSEGMENT, nullptr, nullptr); }
         }
         pthread_mutex_lock(&lock_);
         struct timespec until;
@@ -1379,22 +1433,27 @@ public:
         for (;;) {
             bool all = true;
             for (auto *s : streams_) all = all && s->marker_seen;
-            if (all || pthread_cond_clockwait(&cond_, &lock_, CLOCK_MONOTONIC, &until)) break;
+            if (all || quit_ || tt_process_only_exiter() || pthread_cond_clockwait(&cond_, &lock_, CLOCK_MONOTONIC, &until)) break;
         }
         pthread_mutex_unlock(&lock_);
         IMFFinalizableMediaSink_ *fin = nullptr;
-        if (sink_->QueryInterface(IID_IMFFinalizableMediaSink, (void **)&fin) >= 0 && fin) {
+        HRESULT qhr;
+        { tt::AppCall app; qhr = sink_->QueryInterface(IID_IMFFinalizableMediaSink, (void **)&fin); }
+        if (qhr >= 0 && fin) {
             FinalizeWait *wait = new FinalizeWait;
-            HRESULT r = fin->BeginFinalize(wait, nullptr);
+            HRESULT r;
+            { tt::AppCall app; r = fin->BeginFinalize(wait, nullptr); }
             if (r >= 0) {
                 pthread_mutex_lock(&wait->lock_);
-                while (!wait->result_) pthread_cond_wait(&wait->cond_, &wait->lock_);
+                while (!wait->result_ && !tt_process_only_exiter()) pthread_cond_wait(&wait->cond_, &wait->lock_);
+                IMFAsyncResult_ *res = wait->result_;
                 pthread_mutex_unlock(&wait->lock_);
-                r = fin->EndFinalize(wait->result_);
+                if (res) { tt::AppCall app; r = fin->EndFinalize(res); }
+                else r = (HRESULT)0x80004004u /* E_ABORT */;
             }
             if (r < 0 && hr >= 0) hr = r;
             wait->Release();
-            fin->Release();
+            { tt::AppCall app; fin->Release(); }
         }
         if (clock_) clock_->Stop();
         return hr;
@@ -1655,8 +1714,10 @@ public:
                 s->stats.llLastTimestampReceived = t;
                 s->stats.qwNumSamplesReceived++;
                 /* never on the worker (WriteSample from OnMarker): it would wait for itself */
-                while (throttle_ && !on_worker() && s->queued >= THROTTLE && state_ == WRITING && error_ >= 0) pthread_cond_wait(&cond_, &lock_);
-                if (state_ != WRITING) hr = MF_E_INVALIDREQUEST;
+                while (throttle_ && !on_worker() && s->queued >= THROTTLE && state_ == WRITING && error_ >= 0 && !quit_ && !exited_ && !tt_process_only_exiter())
+                    pthread_cond_wait(&cond_, &lock_);
+                if (state_ != WRITING || quit_ || exited_) hr = error_ < 0 ? error_ : MF_E_INVALIDREQUEST;
+                else if (error_ < 0) hr = error_;
                 else {
                     s->queued++;
                     s->stats.dwByteCountQueued += len;
@@ -1726,12 +1787,17 @@ public:
     HRESULT WINAPI DoFinalize() override
     {
         pthread_mutex_lock(&lock_);
-        if (state_ != WRITING) { pthread_mutex_unlock(&lock_); return MF_E_INVALIDREQUEST; }
+        if (state_ != WRITING || quit_ || exited_) {
+            HRESULT hr = (error_ < 0 && (quit_ || exited_)) ? error_ : MF_E_INVALIDREQUEST;
+            pthread_mutex_unlock(&lock_);
+            return hr;
+        }
         state_ = FINALIZING;
         enqueue(Op{ OP_FINALIZE, 0, nullptr, 0, nullptr });
         if (callback_) { pthread_mutex_unlock(&lock_); return S_OK; }   /* OnFinalize tells the result */
-        while (state_ != FINALIZED) pthread_cond_wait(&cond_, &lock_);
-        HRESULT hr = final_hr_;
+        while (state_ != FINALIZED && !exited_ && !quit_ && !tt_process_only_exiter())
+            pthread_cond_wait(&cond_, &lock_);
+        HRESULT hr = (state_ == FINALIZED) ? final_hr_ : (error_ < 0 ? error_ : (HRESULT)0x80004004u /* E_ABORT */);
         pthread_mutex_unlock(&lock_);
         return hr;
     }

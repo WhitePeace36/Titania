@@ -480,6 +480,7 @@ public:
         return false;
     }
     void grab_ref() { AddRef(); }
+    pthread_mutex_t &mutex() { return lock_; }
     Topology()
     {
         self = this;
@@ -640,10 +641,21 @@ public:
     }
     HRESULT collect(DWORD type, IMFCollection_ **out)
     {
-        if (!out) return E_POINTER;
-        tt_mf_create_collection(out);
-        tt::ScopedLock l(lock_);
-        for (auto *n : nodes_) if (n->type_ == type) (*out)->AddElement(static_cast<IMFTopologyNode_ *>(n));
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        IMFCollection_ *col = nullptr;
+        HRESULT hr = tt_mf_create_collection(&col);
+        if (hr < 0 || !col) return hr < 0 ? hr : E_OUTOFMEMORY;
+        std::vector<Node *> snap;
+        {
+            tt::ScopedLock l(lock_);
+            for (auto *n : nodes_) if (n->type_ == type) { n->grab_ref(); snap.push_back(n); }
+        }
+        for (auto *n : snap) {
+            col->AddElement(static_cast<IMFTopologyNode_ *>(n));
+            n->Release();
+        }
+        *out = col;
         return S_OK;
     }
     HRESULT WINAPI GetSourceNodeCollection(IMFCollection_ **out) override { return collect(MF_TOPOLOGY_SOURCESTREAM_NODE, out); }
@@ -3136,7 +3148,13 @@ public:
     /* builds the branches of a resolved topology */
     HRESULT build(Topology *t)
     {
-        for (auto *n : t->nodes_) {
+        struct RelNodes { std::vector<Node *> v; ~RelNodes() { for (auto *x : v) x->Release(); } } snap;
+        {
+            tt::ScopedLock tl(t->mutex());
+            snap.v = t->nodes_;
+            for (auto *x : snap.v) x->grab_ref();
+        }
+        for (auto *n : snap.v) {
             if (n->type_ != MF_TOPOLOGY_SOURCESTREAM_NODE) continue;
             Node *cur = n;
             Branch b;
@@ -3767,10 +3785,25 @@ public:
         if (kick) tt_mf_queue_work(run_drain, this);
         return S_OK;
     }
+    static void unwind_drain(void *p)
+    {
+        if (!p) return;
+        auto *self = (Session *)p;
+        tt::ScopedLock lk(self->lock_);
+        self->draining_ = false;
+        self->drain_tid_set_ = false;
+        pthread_cond_broadcast(&self->drain_cond_);
+    }
+    static void unwind_drain_ref(void *p)
+    {
+        if (p && !tt_unwind_ending) ((Session *)p)->Release();
+    }
     static void run_drain(void *p)
     {
         Session *s = (Session *)p;
+        tt::UnwindUndo ref_undo((void *)s, unwind_drain_ref);
         s->drain();
+        ref_undo.end();
         s->Release();
     }
     void finish_shutdown_unlocked()
@@ -3782,7 +3815,7 @@ public:
         }
         if (exec_state_ == STARTED || exec_state_ == PAUSED) {
             clock_->Stop();
-            for (const auto &s : sources_) s.get()->Stop();
+            for (const auto &s : sources_) { tt::AppCall app; s.get()->Stop(); }
         }
         shutdown_sinks();
         exec_state_ = SHUTDOWN;
@@ -3790,6 +3823,7 @@ public:
     /* serializes all event/command/shutdown execution via draining_ strictly outside lock_ */
     void drain()
     {
+        tt::UnwindUndo drain_undo((void *)this, unwind_drain, /*at_end=*/true);
         {
             tt::ScopedLock lk(lock_);
             drain_tid_ = pthread_self();
@@ -3806,6 +3840,7 @@ public:
                     if (!do_shutdown) {
                         draining_ = false;
                         drain_tid_set_ = false;
+                        drain_undo.end();
                         pthread_cond_broadcast(&drain_cond_);
                         return;
                     }
@@ -3820,6 +3855,7 @@ public:
                 } else {
                     draining_ = false;
                     drain_tid_set_ = false;
+                    drain_undo.end();
                     pthread_cond_broadcast(&drain_cond_);
                     return;
                 }
@@ -3835,10 +3871,11 @@ public:
                     leftover_cmd.swap(commands_);
                     draining_ = false;
                     drain_tid_set_ = false;
+                    drain_undo.end();
                     pthread_cond_broadcast(&drain_cond_);
                 }
-                for (auto &x : leftover_ev) { if (x.e) x.e->Release(); x.l->Release(); }
-                for (auto &x : leftover_cmd) { if (x.topo) x.topo->Release(); prop_clear(&x.pos); }
+                for (auto &x : leftover_ev) { if (x.e) { tt::AppCall app; x.e->Release(); } x.l->Release(); }
+                for (auto &x : leftover_cmd) { if (x.topo) { tt::AppCall app; x.topo->Release(); } prop_clear(&x.pos); }
                 return;
             }
             if (have_ev) {
@@ -3846,12 +3883,12 @@ public:
                     if (!ev.l->is_stale_or_discarded(ev.ev_gen)) handle_listener_shutdown(ev.l);
                 } else if (ev.e) {
                     handle_event(ev.l, ev.ev_gen, ev.e);
-                    ev.e->Release();
+                    { tt::AppCall app; ev.e->Release(); }
                 }
                 ev.l->Release();
             } else if (have_cmd) {
                 execute(cmd);
-                if (cmd.topo) cmd.topo->Release();
+                if (cmd.topo) { tt::AppCall app; cmd.topo->Release(); }
                 prop_clear(&cmd.pos);
             }
         }
@@ -4113,8 +4150,8 @@ public:
             session_event(MESessionPaused, status);
         } else if (p == P_STOP) {
             for (auto &b : branches_) {
-                for (auto *t : b.transforms) t->ProcessMessage(0 /* COMMAND_FLUSH */, 0);
-                b.sink->Flush();
+                for (auto *t : b.transforms) { tt::AppCall app; t->ProcessMessage(0 /* COMMAND_FLUSH */, 0); }
+                { tt::AppCall app; b.sink->Flush(); }
                 b.reset();
                 b.sink_requests = 0;
             }
@@ -4433,7 +4470,13 @@ public:
         Topology *t = Topology::from(topo);
         if (!t) return E_INVALIDARG;
         AutoRel<Topology> t_guard{ t };
-        for (auto *n : t->nodes_) {   /* source nodes are checked at once */
+        struct RelNodes { std::vector<Node *> v; ~RelNodes() { for (auto *x : v) x->Release(); } } snap;
+        {
+            tt::ScopedLock tl(t->mutex());
+            snap.v = t->nodes_;
+            for (auto *x : snap.v) x->grab_ref();
+        }
+        for (auto *n : snap.v) {   /* source nodes are checked at once */
             if (n->type_ != MF_TOPOLOGY_SOURCESTREAM_NODE) continue;
             tt::IUnknown *u = nullptr;
             IMFPresentationDescriptor_ *pd = nullptr;
@@ -4512,16 +4555,19 @@ public:
         PresentationClock *clk = nullptr;
         bool run_here = false;
         bool wait_drain = false;
+        tt::UnwindUndo clk_undo((void *)nullptr, [](void *p) { if (p && !tt_unwind_ending) ((PresentationClock *)p)->Release(); });
+        tt::UnwindUndo drain_undo((void *)nullptr, unwind_drain, /*at_end=*/true);
         {
             tt::ScopedLock l(lock_);
             if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
             state_ = SHUTDOWN;
             shutdown_requested_ = true;
-            if (clock_) { clk = clock_; clk->grab_ref(); }
+            if (clock_) { clk = clock_; clk->grab_ref(); clk_undo.held(clk); }
             if (!draining_) {
                 draining_ = true;
                 drain_tid_ = pthread_self();
                 drain_tid_set_ = true;
+                drain_undo.held(this);
                 run_here = true;
             } else if (!(drain_tid_set_ && pthread_equal(drain_tid_, pthread_self()))) {
                 wait_drain = true;
@@ -4539,14 +4585,16 @@ public:
                 leftover_cmd.swap(commands_);
                 draining_ = false;
                 drain_tid_set_ = false;
+                drain_undo.end();
                 pthread_cond_broadcast(&drain_cond_);
             }
-            for (auto &x : leftover_ev) { if (x.e) x.e->Release(); x.l->Release(); }
-            for (auto &x : leftover_cmd) { if (x.topo) x.topo->Release(); prop_clear(&x.pos); }
+            for (auto &x : leftover_ev) { if (x.e) { tt::AppCall app; x.e->Release(); } x.l->Release(); }
+            for (auto &x : leftover_cmd) { if (x.topo) { tt::AppCall app; x.topo->Release(); } prop_clear(&x.pos); }
         } else if (wait_drain) {
             tt::ScopedLock l(lock_);
             while (!shutdown_done_ && draining_ && !tt_process_only_exiter()) pthread_cond_wait(&drain_cond_, &lock_);
         }
+        clk_undo.end();
         if (clk) { clk->shutdown(); clk->Release(); }
         return S_OK;
     }
@@ -6007,9 +6055,9 @@ class StandardQualityManager final : public tt::Com<StandardQualityManager, IMFQ
 
     static void unwind_clock_sync(void *p)
     {
+        if (!p) return;
         auto *self = (StandardQualityManager *)p;
         tt::ScopedLock l(self->lock_);
-        if (!self->clock_syncing_ || !pthread_equal(self->clock_sync_owner_, pthread_self())) return;
         self->clock_syncing_ = false;
         pthread_cond_broadcast(&self->clock_sync_cv_);
     }
@@ -6018,47 +6066,48 @@ class StandardQualityManager final : public tt::Com<StandardQualityManager, IMFQ
         pthread_t me = pthread_self();
         std::vector<IMFPresentationClock_ *> rel;
         bool entered = false;
+        tt::UnwindUndo sync_undo((void *)nullptr, unwind_clock_sync, /*at_end=*/true);
         {
             tt::ScopedLock l(lock_);
-            while (clock_syncing_) {
+            while (clock_syncing_ && !tt_process_only_exiter()) {
                 if (pthread_equal(clock_sync_owner_, me)) return;
                 pthread_cond_wait(&clock_sync_cv_, &lock_);
             }
+            if (clock_syncing_) return;
             if (sink_clock_ == clock_) {
                 rel.swap(deferred_releases_);
             } else {
                 clock_syncing_ = true;
                 clock_sync_owner_ = me;
+                sync_undo.held(this);
                 entered = true;
             }
         }
         if (!entered) {
-            for (auto *c : rel) if (c) c->Release();
+            for (auto *c : rel) if (c) { tt::AppCall app; c->Release(); }
             return;
         }
-        {
-            tt_unwind_entry on_unwind(this, unwind_clock_sync);
-            for (;;) {
-                IMFPresentationClock_ *detach = nullptr, *attach = nullptr;
-                {
-                    tt::ScopedLock l(lock_);
-                    if (sink_clock_ == clock_) {
-                        clock_syncing_ = false;
-                        rel.swap(deferred_releases_);
-                        pthread_cond_broadcast(&clock_sync_cv_);
-                        break;
-                    }
-                    if (sink_clock_) {
-                        detach = sink_clock_;
-                        sink_clock_ = nullptr;
-                    } else {
-                        attach = clock_;
-                        sink_clock_ = attach;
-                    }
+        for (;;) {
+            IMFPresentationClock_ *detach = nullptr, *attach = nullptr;
+            {
+                tt::ScopedLock l(lock_);
+                if (sink_clock_ == clock_) {
+                    clock_syncing_ = false;
+                    sync_undo.end();
+                    rel.swap(deferred_releases_);
+                    pthread_cond_broadcast(&clock_sync_cv_);
+                    break;
                 }
-                if (detach) { tt::AppCall app; detach->RemoveClockStateSink(&sink_); }
-                else if (attach) { tt::AppCall app; attach->AddClockStateSink(&sink_); }
+                if (sink_clock_) {
+                    detach = sink_clock_;
+                    sink_clock_ = nullptr;
+                } else {
+                    attach = clock_;
+                    sink_clock_ = attach;
+                }
             }
+            if (detach) { tt::AppCall app; detach->RemoveClockStateSink(&sink_); }
+            else if (attach) { tt::AppCall app; attach->AddClockStateSink(&sink_); }
         }
         for (auto *c : rel) if (c) { tt::AppCall app; c->Release(); }
     }
@@ -6155,7 +6204,7 @@ public:
             }
         }
         sync_clock_sink();
-        if (old_topo) old_topo->Release();
+        if (old_topo) { tt::AppCall app; old_topo->Release(); }
         return S_OK;
     }
 };
