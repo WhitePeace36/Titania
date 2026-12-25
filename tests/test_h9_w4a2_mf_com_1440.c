@@ -17,6 +17,9 @@
 #include <windows.h>
 #include <objbase.h>
 #include <oleauto.h>
+#include <ddraw.h>
+#include <amstream.h>
+#include <dshow.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mferror.h>
@@ -679,6 +682,171 @@ static void test_dshow_classes(void)
     }
 }
 
+/* ================================================================ 7. Review #1365: AMDirectDrawStream::SetFormat & AMStreamPin::ConnectionMediaType */
+
+typedef struct {
+    IUnknown iface;
+    LONG refs;
+    IDirectDrawMediaStream *ddms;
+    LONG in_reenter;
+    LONG reenter_calls;
+    LONG reenter_ok;
+    HRESULT last_hr;
+} ReentrantMtUnk;
+
+static HRESULT WINAPI rmt_qi(IUnknown *self, REFIID iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualGUID(iid, &IID_IUnknown)) { *out = self; IUnknown_AddRef(self); return S_OK; }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI rmt_ar(IUnknown *self)
+{
+    ReentrantMtUnk *u = (ReentrantMtUnk *)self;
+    LONG r = InterlockedIncrement(&u->refs);
+    if (u->ddms && InterlockedCompareExchange(&u->in_reenter, 1, 0) == 0) {
+        DDSURFACEDESC cur;
+        memset(&cur, 0, sizeof(cur));
+        cur.dwSize = sizeof(cur);
+        HRESULT hr = IDirectDrawMediaStream_GetFormat(u->ddms, &cur, NULL, NULL, NULL);
+        u->last_hr = hr;
+        InterlockedIncrement(&u->reenter_calls);
+        if (hr == S_OK || hr == MS_E_NOSTREAM) InterlockedIncrement(&u->reenter_ok);
+        InterlockedExchange(&u->in_reenter, 0);
+    }
+    return (ULONG)r;
+}
+static ULONG WINAPI rmt_rl(IUnknown *self) { return (ULONG)InterlockedDecrement(&((ReentrantMtUnk *)self)->refs); }
+static IUnknownVtbl g_rmt_vtbl = { rmt_qi, rmt_ar, rmt_rl };
+
+typedef struct {
+    IPin iface;
+    LONG refs;
+    LONG connect_null_calls;
+    LONG connect_restore_calls;
+} DummyUpPin;
+
+static HRESULT WINAPI dup_qi(IPin *self, REFIID iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IPin)) { *out = self; IPin_AddRef(self); return S_OK; }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI dup_ar(IPin *self) { return (ULONG)InterlockedIncrement(&((DummyUpPin *)self)->refs); }
+static ULONG WINAPI dup_rl(IPin *self) { return (ULONG)InterlockedDecrement(&((DummyUpPin *)self)->refs); }
+static HRESULT WINAPI dup_connect(IPin *self, IPin *recv, const AM_MEDIA_TYPE *pmt)
+{
+    DummyUpPin *p = (DummyUpPin *)self;
+    if (!pmt) {
+        InterlockedIncrement(&p->connect_null_calls);
+        return E_FAIL; /* force SetFormat rollback reconnect with old_mt */
+    }
+    InterlockedIncrement(&p->connect_restore_calls);
+    return IPin_ReceiveConnection(recv, self, pmt);
+}
+static HRESULT WINAPI dup_recv_conn(IPin *s, IPin *c, const AM_MEDIA_TYPE *m) { (void)s; (void)c; (void)m; return E_NOTIMPL; }
+static HRESULT WINAPI dup_disc(IPin *s) { (void)s; return S_OK; }
+static HRESULT WINAPI dup_conn_to(IPin *s, IPin **p) { (void)s; if (p) *p = NULL; return VFW_E_NOT_CONNECTED; }
+static HRESULT WINAPI dup_conn_mt(IPin *s, AM_MEDIA_TYPE *m) { (void)s; (void)m; return E_NOTIMPL; }
+static HRESULT WINAPI dup_qpin(IPin *s, PIN_INFO *i) { (void)s; (void)i; return E_NOTIMPL; }
+static HRESULT WINAPI dup_qdir(IPin *s, PIN_DIRECTION *d) { (void)s; if (d) *d = PINDIR_OUTPUT; return S_OK; }
+static HRESULT WINAPI dup_qid(IPin *s, LPWSTR *id) { (void)s; (void)id; return E_NOTIMPL; }
+static HRESULT WINAPI dup_qacc(IPin *s, const AM_MEDIA_TYPE *m) { (void)s; (void)m; return S_OK; }
+static HRESULT WINAPI dup_enum(IPin *s, IEnumMediaTypes **e) { (void)s; (void)e; return E_NOTIMPL; }
+static HRESULT WINAPI dup_qic(IPin *s, IPin **p, ULONG *n) { (void)s; (void)p; (void)n; return E_NOTIMPL; }
+static HRESULT WINAPI dup_eos(IPin *s) { (void)s; return S_OK; }
+static HRESULT WINAPI dup_bflush(IPin *s) { (void)s; return S_OK; }
+static HRESULT WINAPI dup_eflush(IPin *s) { (void)s; return S_OK; }
+static HRESULT WINAPI dup_nseg(IPin *s, REFERENCE_TIME a, REFERENCE_TIME b, double r) { (void)s; (void)a; (void)b; (void)r; return S_OK; }
+static IPinVtbl g_dup_vtbl = {
+    dup_qi, dup_ar, dup_rl, dup_connect, dup_recv_conn, dup_disc, dup_conn_to, dup_conn_mt,
+    dup_qpin, dup_qdir, dup_qid, dup_qacc, dup_enum, dup_qic, dup_eos, dup_bflush, dup_eflush, dup_nseg
+};
+
+static void test_amddraw_stream_punk_and_setformat(void)
+{
+    IDirectDrawMediaStream *ddms = NULL;
+    HRESULT hr = CoCreateInstance(&CLSID_AMDirectDrawStream, NULL, CLSCTX_INPROC_SERVER,
+                                  &IID_IDirectDrawMediaStream, (void **)&ddms);
+    CHECK(hr == S_OK && ddms != NULL, "CoCreateInstance(AMDirectDrawStream) hr=0x%lx", (unsigned long)hr);
+    if (!ddms) return;
+
+    IPin *pin = NULL;
+    hr = IDirectDrawMediaStream_QueryInterface(ddms, &IID_IPin, (void **)&pin);
+    CHECK(hr == S_OK && pin != NULL, "QI(IPin) on AMDirectDrawStream hr=0x%lx", (unsigned long)hr);
+    if (pin) {
+        ReentrantMtUnk runk = { { &g_rmt_vtbl }, 1, ddms, 0, 0, 0, E_FAIL };
+        DummyUpPin up = { { &g_dup_vtbl }, 1, 0, 0 };
+
+        VIDEOINFOHEADER vih;
+        memset(&vih, 0, sizeof(vih));
+        vih.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        vih.bmiHeader.biWidth = 16;
+        vih.bmiHeader.biHeight = -16;
+        vih.bmiHeader.biPlanes = 1;
+        vih.bmiHeader.biBitCount = 32;
+        vih.bmiHeader.biSizeImage = 16 * 16 * 4;
+
+        AM_MEDIA_TYPE mt;
+        memset(&mt, 0, sizeof(mt));
+        mt.majortype = MEDIATYPE_Video;
+        mt.subtype = MEDIASUBTYPE_RGB32;
+        mt.bFixedSizeSamples = TRUE;
+        mt.lSampleSize = vih.bmiHeader.biSizeImage;
+        mt.formattype = FORMAT_VideoInfo;
+        mt.pUnk = &runk.iface;
+        mt.cbFormat = sizeof(vih);
+        mt.pbFormat = (BYTE *)&vih;
+
+        hr = IPin_ReceiveConnection(pin, &up.iface, &mt);
+        CHECK(hr == S_OK, "AMStreamPin::ReceiveConnection hr=0x%lx", (unsigned long)hr);
+        CHECK(runk.refs == 2, "ReceiveConnection pUnk refs=%ld (want 2)", (long)runk.refs);
+
+        /* Review finding #2: ConnectionMediaType preserves pUnk & rejects bad mt off-lock */
+        CHECK(IPin_ConnectionMediaType(pin, (AM_MEDIA_TYPE *)g_noaccess) == E_POINTER, "ConnectionMediaType(NOACCESS)");
+        AM_MEDIA_TYPE got;
+        memset(&got, 0, sizeof(got));
+        LONG before_re = runk.reenter_ok;
+        hr = IPin_ConnectionMediaType(pin, &got);
+        CHECK(hr == S_OK, "ConnectionMediaType(valid) hr=0x%lx", (unsigned long)hr);
+        CHECK(got.pUnk == &runk.iface, "ConnectionMediaType dropped pUnk (%p vs %p)", (void *)got.pUnk, (void *)&runk.iface);
+        CHECK(runk.reenter_ok > before_re && runk.last_hr == S_OK,
+              "ConnectionMediaType pUnk->AddRef did not re-enter off-lock (last_hr=0x%lx)", (unsigned long)runk.last_hr);
+        if (got.pUnk) IUnknown_Release(got.pUnk);
+        if (got.pbFormat) CoTaskMemFree(got.pbFormat);
+
+        /* Review finding #1: SetFormat reconnect path must NOT call safe_mt_copy / pUnk->AddRef under lock_ */
+        DDSURFACEDESC nsd;
+        memset(&nsd, 0, sizeof(nsd));
+        nsd.dwSize = sizeof(nsd);
+        nsd.dwFlags = DDSD_WIDTH | DDSD_HEIGHT;
+        nsd.dwWidth = 32;
+        nsd.dwHeight = 32;
+        LONG before_set_re = runk.reenter_ok;
+        hr = IDirectDrawMediaStream_SetFormat(ddms, &nsd, NULL);
+        CHECK(hr == (HRESULT)0x88760250u /* DDERR_INVALIDSURFACETYPE */, "SetFormat reconnect rollback hr=0x%lx", (unsigned long)hr);
+        CHECK(up.connect_null_calls == 1 && up.connect_restore_calls == 1,
+              "SetFormat reconnect calls null=%ld restore=%ld", (long)up.connect_null_calls, (long)up.connect_restore_calls);
+        CHECK(runk.reenter_ok > before_set_re && runk.last_hr == MS_E_NOSTREAM,
+              "SetFormat restore pUnk->AddRef did not re-enter cleanly off-lock (last_hr=0x%lx)", (unsigned long)runk.last_hr);
+
+        /* Verify pUnk still preserved after reconnect rollback */
+        memset(&got, 0, sizeof(got));
+        hr = IPin_ConnectionMediaType(pin, &got);
+        CHECK(hr == S_OK && got.pUnk == &runk.iface, "ConnectionMediaType after SetFormat rollback hr=0x%lx pUnk=%p",
+              (unsigned long)hr, (void *)got.pUnk);
+        if (got.pUnk) IUnknown_Release(got.pUnk);
+        if (got.pbFormat) CoTaskMemFree(got.pbFormat);
+
+        IPin_Disconnect(pin);
+        CHECK(runk.refs == 1, "Disconnect leaked pUnk ref (refs=%ld)", (long)runk.refs);
+        IPin_Release(pin);
+    }
+    IDirectDrawMediaStream_Release(ddms);
+}
+
 int main(void)
 {
     g_noaccess = (BYTE *)VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
@@ -715,6 +883,7 @@ int main(void)
         test_mfbuffer();
         test_mf_ext_and_video_classes();
         test_dshow_classes();
+        test_amddraw_stream_punk_and_setformat();
 
         if (pMFShutdown) pMFShutdown();
     }

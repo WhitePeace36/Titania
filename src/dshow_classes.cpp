@@ -8678,7 +8678,7 @@ public:
     std::shared_ptr<IPin_> peer_;
     std::shared_ptr<IMemAllocator_> alloc_;
     IMemAllocator_ *stream_alloc_ = nullptr;
-    AM_MEDIA_TYPE mt_{};
+    std::shared_ptr<AM_MEDIA_TYPE> mt_;
     WAVEFORMATEX_DS *audio_fmt_ = nullptr;
     bool *audio_has_fmt_ = nullptr;
     bool has_ddraw_ = false;
@@ -8729,7 +8729,7 @@ public:
         for (auto &r : recvs_) r.s->Release();
         peer_.reset();
         alloc_.reset();
-        ds::mt_free(&mt_);
+        mt_.reset();
         pthread_cond_destroy(&cv_);
     }
     bool is_audio() const { return major_ == MEDIATYPE_Audio; }
@@ -8759,8 +8759,9 @@ public:
     }
     REFERENCE_TIME audio_time_locked(const Recv &r) const
     {
-        const WAVEFORMATEX_DS *f = (const WAVEFORMATEX_DS *)mt_.pbFormat;
-        if (!f || mt_.cbFormat < sizeof(*f) || !f->nAvgBytesPerSec) return r.start;
+        if (!mt_) return r.start;
+        const WAVEFORMATEX_DS *f = (const WAVEFORMATEX_DS *)mt_->pbFormat;
+        if (!f || mt_->cbFormat < sizeof(*f) || !f->nAvgBytesPerSec) return r.start;
         return r.start + (REFERENCE_TIME)(((uint64_t)r.pos * 10000000u + f->nAvgBytesPerSec / 2) / f->nAvgBytesPerSec);
     }
     /* lock_ held: copies received audio into the queued samples; `rel` gets the used-up media samples */
@@ -8960,8 +8961,8 @@ public:
             return S_OK;
         }
         pthread_mutex_lock(lock_);
-        bool conn = (bool)peer_;
-        GUID sub = conn ? mt_.subtype : (has_ddraw_ ? MEDIASUBTYPE_RGB32 : MEDIASUBTYPE_RGB8);
+        bool conn = (bool)peer_ && (bool)mt_;
+        GUID sub = conn ? mt_->subtype : (has_ddraw_ ? MEDIASUBTYPE_RGB32 : MEDIASUBTYPE_RGB8);
         LONG pw = pref_w_ > 0 ? pref_w_ : 100;
         LONG ph = pref_h_ > 0 ? pref_h_ : 100;
         pthread_mutex_unlock(lock_);
@@ -9040,16 +9041,26 @@ public:
             }
             mip->Release();
         }
+        auto *mt_box = new (std::nothrow) AM_MEDIA_TYPE(mt);
+        if (!mt_box) {
+            recv->Disconnect();
+            safe_mt_free(&mt);
+            return E_OUTOFMEMORY;
+        }
+        std::shared_ptr<AM_MEDIA_TYPE> next_mt(mt_box, [](AM_MEDIA_TYPE *x) {
+            if (x) { safe_mt_free(x); delete x; }
+        });
         std::shared_ptr<IPin_> next_peer = make_com_shared(recv);
+        std::shared_ptr<AM_MEDIA_TYPE> old_mt;
         pthread_mutex_lock(lock_);
         if (peer_) {
             pthread_mutex_unlock(lock_);
             recv->Disconnect();
-            ds::mt_free(&mt);
             return VFW_E_ALREADY_CONNECTED;
         }
         peer_.swap(next_peer);
-        mt_ = mt;
+        old_mt.swap(mt_);
+        mt_.swap(next_mt);
         pthread_mutex_unlock(lock_);
         return S_OK;
     }
@@ -9083,16 +9094,16 @@ public:
         } else if (mt->majortype != major_) {
             return VFW_E_TYPE_NOT_ACCEPTED;
         }
-        AM_MEDIA_TYPE copy{};
-        HRESULT chr = safe_mt_copy(&copy, mt);
-        if (chr < 0) return chr;
+        HRESULT chr = S_OK;
+        std::shared_ptr<AM_MEDIA_TYPE> next_mt = make_mt_shared(mt, &chr);
+        if (chr < 0 || !next_mt) return chr < 0 ? chr : E_OUTOFMEMORY;
         LONG new_w = 0, new_h = 0;
         bool bottom_up_video = false;
         STREAM_TIME_ new_ft = 0;
         bool has_new_ft = false;
-        if (major_ == MEDIATYPE_Video && mt->formattype == FORMAT_VideoInfo &&
-            mt->pbFormat && mt->cbFormat >= sizeof(VIDEOINFOHEADER_) && tt_mem_readable(mt->pbFormat, sizeof(VIDEOINFOHEADER_))) {
-            const VIDEOINFOHEADER_ *vih = (const VIDEOINFOHEADER_ *)mt->pbFormat;
+        if (major_ == MEDIATYPE_Video && next_mt->formattype == FORMAT_VideoInfo &&
+            next_mt->pbFormat && next_mt->cbFormat >= sizeof(VIDEOINFOHEADER_)) {
+            const VIDEOINFOHEADER_ *vih = (const VIDEOINFOHEADER_ *)next_mt->pbFormat;
             if (vih->bmiHeader.biWidth > 0 && vih->bmiHeader.biHeight != 0 && vih->bmiHeader.biHeight != INT32_MIN) {
                 new_w = vih->bmiHeader.biWidth;
                 new_h = vih->bmiHeader.biHeight < 0 ? -vih->bmiHeader.biHeight : vih->bmiHeader.biHeight;
@@ -9102,16 +9113,17 @@ public:
             has_new_ft = true;
         }
         std::shared_ptr<IPin_> next_peer = make_com_shared(conn);
+        std::shared_ptr<AM_MEDIA_TYPE> old_mt;
         pthread_mutex_lock(lock_);
         if (peer_) {
             pthread_mutex_unlock(lock_);
-            ds::mt_free(&copy);
             return VFW_E_ALREADY_CONNECTED;
         }
         peer_.swap(next_peer);
-        mt_ = copy;
-        if (major_ == MEDIATYPE_Audio && audio_fmt_ && copy.pbFormat && copy.cbFormat >= sizeof(WAVEFORMATEX_DS)) {
-            *audio_fmt_ = *(const WAVEFORMATEX_DS *)copy.pbFormat;
+        old_mt.swap(mt_);
+        mt_.swap(next_mt);
+        if (major_ == MEDIATYPE_Audio && audio_fmt_ && mt_->pbFormat && mt_->cbFormat >= sizeof(WAVEFORMATEX_DS)) {
+            *audio_fmt_ = *(const WAVEFORMATEX_DS *)mt_->pbFormat;
         }
         if (new_w > 0 && new_h > 0) { pref_w_ = new_w; pref_h_ = new_h; }
         if (has_new_ft && frame_time_) *frame_time_ = new_ft;
@@ -9125,15 +9137,14 @@ public:
     HRESULT WINAPI Disconnect() override
     {
         std::shared_ptr<IPin_> old_peer;
-        AM_MEDIA_TYPE old_mt{};
+        std::shared_ptr<AM_MEDIA_TYPE> old_mt;
         pthread_mutex_lock(lock_);
         old_peer.swap(peer_);
-        old_mt = mt_;
-        memset(&mt_, 0, sizeof(mt_));
+        old_mt.swap(mt_);
         using_stream_alloc_ = false;
         if (audio_has_fmt_) *audio_has_fmt_ = false;
         pthread_mutex_unlock(lock_);
-        ds::mt_free(&old_mt);
+        old_mt.reset();
         if (!old_peer) return S_FALSE;
         old_peer.reset();
         return S_OK;
@@ -9152,26 +9163,18 @@ public:
     HRESULT WINAPI ConnectionMediaType(AM_MEDIA_TYPE *mt) override
     {
         if (!mt || !tt_mem_writable(mt, sizeof(*mt))) return E_POINTER;
-        if (!tt_poke_zero(mt, sizeof(*mt))) return E_POINTER;
-        AM_MEDIA_TYPE snap{};
-        std::vector<BYTE> fmt_buf;
+        memset(mt, 0, sizeof(*mt));
+        std::shared_ptr<AM_MEDIA_TYPE> snap;
         {
             tt::ScopedLock l(*lock_);
-            if (!peer_) return VFW_E_NOT_CONNECTED;
+            if (!peer_ || !mt_) return VFW_E_NOT_CONNECTED;
             snap = mt_;
-            snap.pUnk = nullptr;
-            if (mt_.pbFormat && mt_.cbFormat)
-                fmt_buf.assign(mt_.pbFormat, mt_.pbFormat + mt_.cbFormat);
-            snap.pbFormat = nullptr;
         }
-        AM_MEDIA_TYPE tmp = snap;
-        if (!fmt_buf.empty()) {
-            tmp.pbFormat = (BYTE *)ds::co_alloc(fmt_buf.size());
-            if (!tmp.pbFormat) return E_OUTOFMEMORY;
-            memcpy(tmp.pbFormat, fmt_buf.data(), fmt_buf.size());
-        }
+        AM_MEDIA_TYPE tmp{};
+        HRESULT hr = safe_mt_copy(&tmp, snap.get());
+        if (hr < 0) return hr;
         if (!tt_poke_copy(mt, &tmp, sizeof(tmp))) {
-            ds::mt_free(&tmp);
+            safe_mt_free(&tmp);
             return E_POINTER;
         }
         return S_OK;
@@ -9367,7 +9370,7 @@ HRESULT AMStreamPin::receive_video(IMediaSample_ *ms)
     bool delivered = false;
     std::shared_ptr<IPin_> peer_snap;
     pthread_mutex_lock(lock_);
-    const BITMAPINFOHEADER_ *bih = ds::mt_bih(&mt_);
+    const BITMAPINFOHEADER_ *bih = mt_ ? ds::mt_bih(mt_.get()) : nullptr;
     LONG w = bih ? bih->biWidth : 0, h = bih ? bih->biHeight : 0, bpp = bih ? bih->biBitCount : 0;
     bool top_down = h < 0;
     if (h < 0) h = h == INT32_MIN ? 0 : -h;
@@ -10271,8 +10274,8 @@ public:
         if (has_fmt_ && (fmt_.dwFlags & 0x1000u) && fmt_.pf.dwFlags) {
             pf = fmt_.pf;
             ddpf_validate_and_subtype(pf, &sub);
-        } else if (pin_.peer_) {
-            sub = pin_.mt_.subtype;
+        } else if (pin_.peer_ && pin_.mt_) {
+            sub = pin_.mt_->subtype;
             subtype_to_ddpf(sub, &pf);
         } else if (pin_.has_ddraw_) {
             sub = MEDIASUBTYPE_RGB32;
@@ -10668,7 +10671,7 @@ public:
         bool saved_has_pf_c = false, saved_has_dim_c = false;
         GUID saved_pf_c = GUID_NULL_;
         LONG saved_dw = 0, saved_dh = 0;
-        AM_MEDIA_TYPE old_mt{};
+        std::shared_ptr<AM_MEDIA_TYPE> old_mt;
         pthread_mutex_lock(&lock_);
         saved_fmt = fmt_;
         saved_has_fmt = has_fmt_;
@@ -10678,7 +10681,7 @@ public:
         saved_has_dim_c = pin_.has_dim_constraint_;
         saved_dw = pin_.dim_constraint_w_;
         saved_dh = pin_.dim_constraint_h_;
-        safe_mt_copy(&old_mt, &pin_.mt_);
+        old_mt = pin_.mt_;
         if (next_fmt.dwFlags & (0x4u | 0x2u)) {
             pin_.has_dim_constraint_ = true;
             pin_.dim_constraint_w_ = (LONG)next_fmt.dwWidth;
@@ -10698,7 +10701,7 @@ public:
         pin_.Disconnect();
         HRESULT chr = peer_snap->Connect(&pin_, nullptr);
         if (chr >= 0) {
-            ds::mt_free(&old_mt);
+            old_mt.reset();
             pthread_mutex_lock(&lock_);
             if (next_fmt.dwFlags & (0x4u | 0x2u)) {
                 fmt_.dwWidth = next_fmt.dwWidth;
@@ -10728,8 +10731,7 @@ public:
         pin_.dim_constraint_w_ = saved_dw;
         pin_.dim_constraint_h_ = saved_dh;
         pthread_mutex_unlock(&lock_);
-        peer_snap->Connect(&pin_, &old_mt);
-        ds::mt_free(&old_mt);
+        if (old_mt) peer_snap->Connect(&pin_, old_mt.get());
         return (HRESULT)0x88760250u; /* DDERR_INVALIDSURFACETYPE */
     }
     HRESULT WINAPI GetDirectDraw(tt::IUnknown **ppDD) override
