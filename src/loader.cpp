@@ -1708,39 +1708,80 @@ static inline bool is_builtin_thunk_head(const uint8_t *b)
     return false;
 }
 bool tt_ntdll_patched = false;
-/* the program made ntdll or kernelbase writable (to hook them): kernel32's stubs go through their thunks from now on,
- * as Windows' do always (k32_tail_thunk); until then they keep the direct jump of the runtime's function */
-static bool k32_chain_on = false, k32_chain_done = false;
-static void k32_chain_built(void);
+/* Once the program (or a remote injector) makes a lower DLL writable, upper DLLs that share host functions with it
+ * chain through its in-image thunks (dll_tail_thunk), matching Windows 11; until then direct jumps stay (0 overhead). */
+enum : uint32_t {
+    CHAIN_NTDLL      = 1u << 0,
+    CHAIN_KERNELBASE = 1u << 1,
+    CHAIN_SECHOST    = 1u << 2,
+    CHAIN_KERNEL32   = 1u << 3,
+    CHAIN_COMBASE    = 1u << 4,
+    CHAIN_GDI32FULL  = 1u << 5,
+    CHAIN_SSPICLI    = 1u << 6,
+    CHAIN_ALL        = (1u << 7) - 1u,
+};
+static constexpr struct { const char *dll; uint32_t bit; } chain_lowers[] = {
+    { "ntdll",      CHAIN_NTDLL },
+    { "kernelbase", CHAIN_KERNELBASE },
+    { "sechost",    CHAIN_SECHOST },
+    { "kernel32",   CHAIN_KERNEL32 },
+    { "combase",    CHAIN_COMBASE },
+    { "gdi32full",  CHAIN_GDI32FULL },
+    { "sspicli",    CHAIN_SSPICLI },
+};
+/* Strict acyclic DAG (upper -> lower): every edge decreases rank so lazy_dir_ensure and thunk walks never cycle. */
+static constexpr struct { const char *upper, *lower; uint32_t trigger; } chain_pairs[] = {
+    { "kernel32", "kernelbase", CHAIN_NTDLL | CHAIN_KERNELBASE },
+    { "advapi32", "sechost",    CHAIN_SECHOST | CHAIN_KERNELBASE },
+    { "advapi32", "kernelbase", CHAIN_KERNELBASE },
+    { "advapi32", "sspicli",    CHAIN_SSPICLI },
+    { "sechost",  "kernelbase", CHAIN_KERNELBASE },
+    { "psapi",    "kernelbase", CHAIN_KERNELBASE },
+    { "shlwapi",  "kernelbase", CHAIN_KERNELBASE },
+    { "version",  "kernelbase", CHAIN_KERNELBASE },
+    { "wtsapi32", "kernel32",   CHAIN_KERNEL32 | CHAIN_KERNELBASE },
+    { "wtsapi32", "kernelbase", CHAIN_KERNELBASE },
+    { "ole32",    "combase",    CHAIN_COMBASE },
+    { "gdi32",    "gdi32full",  CHAIN_GDI32FULL },
+    { "secur32",  "sspicli",    CHAIN_SSPICLI },
+    { "security", "sspicli",    CHAIN_SSPICLI },
+};
+static struct { uintptr_t lo, hi; } chain_lower_ranges[sizeof chain_lowers / sizeof chain_lowers[0]];
+static uint32_t chain_on = 0, chain_done = 0;
+static bool dll_has_chain(const char *lname, uint32_t mask)
+{
+    for (const auto &p : chain_pairs)
+        if ((p.trigger & mask) && !strcmp(p.upper, lname)) return true;
+    return false;
+}
+static void chain_built(uint32_t todo, uint32_t active);
 void tt_note_ntdll_write(const void *addr, size_t size)
 {
-    if (__builtin_expect(__atomic_load_n(&tt_ntdll_patched, __ATOMIC_RELAXED) && __atomic_load_n(&k32_chain_done, __ATOMIC_ACQUIRE), 0)) return;
+    const uint32_t done = __atomic_load_n(&chain_done, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(done == CHAIN_ALL, 0)) return;
     if (!addr || !size) return;
     uintptr_t a = (uintptr_t)addr, e = a + size;
     if (e < a) e = ~(uintptr_t)0;
-    auto in = [a, e](const char *dll) {
-        return tt::with_module_by_name(dll, [&](tt_module *m) {
-            if (!m || !m->builtin || !m->base || !m->size) return false;
-            uintptr_t lo = (uintptr_t)m->base, hi = lo + m->size;
-            return a < hi && e > lo;
-        });
-    };
-    const bool done = __atomic_load_n(&k32_chain_done, __ATOMIC_ACQUIRE);
-    bool nt = in("ntdll");
-    if (nt) __atomic_store_n(&tt_ntdll_patched, true, __ATOMIC_RELEASE);
-    if (!done && (nt || in("kernelbase"))) {
-        /* every writer returns only once kernel32 is chained: its hook goes in right after */
-        static pthread_mutex_t chain_lock = PTHREAD_MUTEX_INITIALIZER;
-        tt_nosuspend_enter();
-        pthread_mutex_lock(&chain_lock);
-        if (!__atomic_load_n(&k32_chain_done, __ATOMIC_ACQUIRE)) {
-            __atomic_store_n(&k32_chain_on, true, __ATOMIC_SEQ_CST);
-            k32_chain_built();
-            __atomic_store_n(&k32_chain_done, true, __ATOMIC_RELEASE);
-        }
-        pthread_mutex_unlock(&chain_lock);
-        tt_nosuspend_leave();
+    uint32_t hit = 0;
+    for (size_t i = 0; i < sizeof chain_lowers / sizeof chain_lowers[0]; i++) {
+        uintptr_t lo = __atomic_load_n(&chain_lower_ranges[i].lo, __ATOMIC_ACQUIRE);
+        if (lo && a < chain_lower_ranges[i].hi && e > lo) hit |= chain_lowers[i].bit;
     }
+    if (!hit) return;
+    if (hit & CHAIN_NTDLL) __atomic_store_n(&tt_ntdll_patched, true, __ATOMIC_RELEASE);
+    if (!(hit & ~done)) return;
+    /* every writer returns only once affected upper DLLs are chained: its hook goes in right after */
+    static pthread_mutex_t chain_lock = PTHREAD_MUTEX_INITIALIZER;
+    tt_nosuspend_enter();
+    pthread_mutex_lock(&chain_lock);
+    uint32_t todo = hit & ~__atomic_load_n(&chain_done, __ATOMIC_ACQUIRE);
+    if (todo) {
+        uint32_t active = __atomic_or_fetch(&chain_on, todo, __ATOMIC_SEQ_CST);
+        chain_built(todo, active);
+        __atomic_or_fetch(&chain_done, todo, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&chain_lock);
+    tt_nosuspend_leave();
 }
 static void *builtin_export_in_image(void **slot, const char *dll, const char *name)
 {
@@ -2980,8 +3021,38 @@ static const base_eat_named *base_eat_find_named(const base_eat_dll *pre, const 
     }
     return nullptr;
 }
-/* Async-signal-safe: base DLL lname's in-image export address of nt_name (nullptr if lname is not loaded yet, e.g.
- * gen_base_eat). want: only an export thunk whose function is want (the host function kernel32 shares with it). */
+/* Recover the underlying host function pointer from a .data table slot (unwrapping relay wrappers and already-chained
+ * lower-DLL in-image thunks, even if the lower thunk's .text was already inline-patched). Async-signal-safe without relay. */
+static const void *slot_host_fn(const void *p, bool relay)
+{
+    for (int hop = 0; p && hop < 4; hop++) {
+        if (relay) {
+            const char *dll = nullptr;
+            void *real = nullptr;
+            if (relay_lookup(p, &dll, &real) && real) p = real;
+        }
+        const void *next = nullptr;
+        const uintptr_t addr = (uintptr_t)p;
+        for (int i = 0, ldc = __atomic_load_n(&lazy_dir_count, __ATOMIC_ACQUIRE); i < ldc; i++) {
+            lazy_dir &d = lazy_dirs[i];
+            const uintptr_t base = (uintptr_t)d.base;
+            if (addr < base + d.layout.thunk_rva || addr >= base + d.layout.thunk_end) continue;
+            const uintptr_t off = addr - (base + d.layout.thunk_rva);
+            if (off % LAZY_THUNK) break;
+            const size_t ti = off / LAZY_THUNK;
+            if (ti * sizeof(void *) + sizeof(void *) <= d.layout.table_span) {
+                if (__atomic_load_n(&d.state, __ATOMIC_ACQUIRE) != 2) lazy_dir_ensure(d, relay);
+                next = __atomic_load_n((void *const *)(const void *)(d.table + ti * sizeof(void *)), __ATOMIC_ACQUIRE);
+            }
+            break;
+        }
+        if (!next || next == p) break;
+        p = next;
+    }
+    return p;
+}
+/* Async-signal-safe: builtin DLL lname's in-image export address of nt_name (nullptr if lname is not loaded yet, e.g.
+ * gen_base_eat). want: only an export thunk whose host function is want (shared with the upper DLL). */
 static void *base_in_image_thunk(const char *lname, const char *nt_name, bool relay, const void *want = nullptr)
 {
     lazy_dir *nt = nullptr;
@@ -3027,13 +3098,9 @@ static void *base_in_image_thunk(const char *lname, const char *nt_name, bool re
             if (f >= nt->layout.dir_rva && f < nt->layout.dir_end) return nullptr;
             if (f >= nt->layout.table_rva && f < nt->layout.table_rva + nt->layout.table_span) return nullptr;
             if (!thunk_ok(f)) return nullptr;
-            if (want) {   /* the thunk's function: its slot (the relay's wrapper under TITANIA_RELAY=1) */
-                const void *t = nullptr;
-                memcpy(&t, nt->table + (f - nt->layout.thunk_rva) / LAZY_THUNK * sizeof(void *), sizeof t);
-                const char *dll = nullptr;
-                void *real = nullptr;
-                if (relay && relay_lookup(t, &dll, &real) && real) t = real;
-                if (t != want) return nullptr;
+            if (want) {   /* the thunk's host function (unwrapping relay wrappers and lower chains) */
+                const void *t = __atomic_load_n((void *const *)(const void *)(nt->table + (f - nt->layout.thunk_rva) / LAZY_THUNK * sizeof(void *)), __ATOMIC_ACQUIRE);
+                if (slot_host_fn(t, relay) != want) return nullptr;
             }
             return nt->base + f;
         }
@@ -3041,13 +3108,19 @@ static void *base_in_image_thunk(const char *lname, const char *nt_name, bool re
     }
     return nullptr;
 }
-/* kernel32's .data slot of en (host function fn) once k32_chain_on: the in-image thunk Windows' kernel32 stub tail-jumps
- * into (an ntdll pass-through above, or kernelbase's export of the same function), so inline hooks there fire for
- * kernel32's callers too. nullptr: fn itself (no such export, or that DLL is not loaded yet). */
-static void *k32_tail_thunk(const char *en, const void *fn, bool relay)
+/* upper's .data slot of en (host function fn) once an edge in chain_pairs[] is active: the lower DLL's in-image thunk
+ * so inline hooks there fire through upper's exports too. nullptr: keep fn directly. */
+static void *dll_tail_thunk(const char *upper, const char *en, const void *fn, bool relay, uint32_t active)
 {
-    if (const char *nt_name = k32_ntdll_tail_target(en)) return base_in_image_thunk("ntdll", nt_name, relay);
-    return base_in_image_thunk("kernelbase", en, relay, fn);
+    if (!strcmp(upper, "kernel32")) {
+        if (const char *nt_name = k32_ntdll_tail_target(en)) return base_in_image_thunk("ntdll", nt_name, relay);
+    }
+    for (const auto &p : chain_pairs) {
+        if ((p.trigger & active) && !strcmp(p.upper, upper)) {
+            if (void *to = base_in_image_thunk(p.lower, en, relay, fn)) return to;
+        }
+    }
+    return nullptr;
 }
 /* Fill .rdata export directory (at L.dir_rva), .text export thunks (at L.thunk_rva), x64 .pdata (at L.pdata_rva),
  * i386 .reloc (at L.reloc_rva), and .data function table (at L.table_rva). Any output buffer may be null (for
@@ -3085,7 +3158,9 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
     const uint32_t num_funcs = pre ? pre->num_funcs : plan.num_funcs;
     const size_t plan_strings = pre ? (size_t)pre->strings : plan.strings;
     const bool is_base = is_base_dll(lname);
-    const bool is_ntdll = !strcmp(lname, "ntdll"), is_user32 = !strcmp(lname, "user32"), is_kernel32 = !strcmp(lname, "kernel32");
+    const bool is_ntdll = !strcmp(lname, "ntdll"), is_user32 = !strcmp(lname, "user32");
+    const uint32_t active_chain = __atomic_load_n(&chain_on, __ATOMIC_ACQUIRE);
+    const bool do_chain = active_chain && dll_has_chain(lname, active_chain);
     const char *dll_stem = eat_dll_stem(lname);
     char label[104];   /* the relay's "kernel32.dll!Name" */
     if (!join_str(label, sizeof label, dll_stem, lname_has_ext(dll_stem) ? "" : ".dll")) label[0] = 0;
@@ -3233,7 +3308,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             } else if (table) {
                 /* TITANIA_RELAY=1 (built at load by builtin_module): a program that walks the directory by hand (a
                  * protector resolving kernel32 and ntdll itself) calls through the relay as GetProcAddress's do */
-                void *to = is_kernel32 && en && __atomic_load_n(&k32_chain_on, __ATOMIC_ACQUIRE) ? k32_tail_thunk(en, fn, relay) : nullptr;
+                void *to = do_chain && en ? dll_tail_thunk(lname, en, fn, relay, active_chain) : nullptr;
                 if (!to) to = relay && relayed ? relay_wrap(fn, label, en, relay_ord) : fn;
                 memcpy(table + PTR * ti, &to, PTR);
             }
@@ -3878,13 +3953,13 @@ static void lazy_dir_build(lazy_dir &d, bool relay = false)
         if (L.reloc_span != 0) mprotect(d.base + L.reloc_rva, L.reloc_span, PROT_READ);
     }
 }
-static void k32_chain_table(lazy_dir &k, bool relay);
-/* d is built, its state not 2 yet: when k32_chain_on came meanwhile, chain what emit_thunk did not */
-static void k32_chain_late(lazy_dir &d)
+static void chain_table(lazy_dir &d, bool relay, uint32_t active);
+/* d is built, its state not 2 yet: when chain_on gained bits meanwhile, chain what emit_thunk did not */
+static void chain_late(lazy_dir &d)
 {
-    if (strcmp(d.lname, "kernel32")) return;
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* against tt_note_ntdll_write: its flag, then this state */
-    if (__builtin_expect(__atomic_load_n(&k32_chain_on, __ATOMIC_RELAXED), 0)) k32_chain_table(d, relay_enabled());
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* against tt_note_ntdll_write: its bits, then this state */
+    uint32_t active = __atomic_load_n(&chain_on, __ATOMIC_RELAXED);
+    if (__builtin_expect(active && dll_has_chain(d.lname, active), 0)) chain_table(d, relay_enabled(), active);
 }
 static void lazy_dir_ensure(lazy_dir &d, bool relay)
 {
@@ -3894,7 +3969,7 @@ static void lazy_dir_ensure(lazy_dir &d, bool relay)
     tt_nosuspend_enter();   /* before the exchange: no suspend between winning it and building (re-check N6) */
     if (__atomic_compare_exchange_n(&d.state, &zero, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         lazy_dir_build(d, relay);
-        k32_chain_late(d);
+        chain_late(d);
         __atomic_store_n(&d.state, 2, __ATOMIC_RELEASE);
         __atomic_sub_fetch(&lazy_unbuilt_count, 1, __ATOMIC_ACQ_REL);
         syscall(SYS_futex, &d.state, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
@@ -4842,9 +4917,9 @@ static const void *thunk_target_once(const void *p)
 }
 extern "C" const void *tt_builtin_thunk_target(const void *p)
 {
-    /* kernel32 -> kernelbase / ntdll in-image pass-through thunks (k32_tail_thunk): follow at most 3 hops while each
+    /* upper -> lower in-image pass-through thunks (dll_tail_thunk): follow at most 4 hops while each
      * thunk is unpatched; a patched one is the answer itself */
-    for (int hop = 0; p && hop < 3; hop++) {
+    for (int hop = 0; p && hop < 4; hop++) {
         const void *t = thunk_target_once(p);
         if (t == p || tt_code_is_titania(t)) return t;
         p = t;
@@ -5217,7 +5292,7 @@ void tt_builtin_file_back_base_dlls(void)
                         }
                     }
                     if (!ok) lazy_dir_build(*ld, false);
-                    k32_chain_late(*ld);
+                    chain_late(*ld);
                     __atomic_store_n(&ld->state, 2, __ATOMIC_RELEASE);
                     __atomic_sub_fetch(&lazy_unbuilt_count, 1, __ATOMIC_ACQ_REL);
                     syscall(SYS_futex, &ld->state, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
@@ -5765,49 +5840,52 @@ extern "C" bool tt_manual_builtin_fault(void *ucv, uintptr_t pc)
 }
 #endif
 
-/* kernel32's slot (export en) through k32_tail_thunk, from the runtime's function in it */
-static void k32_chain_slot(void **slot, const char *en, bool relay)
+/* upper's slot (export en) through dll_tail_thunk, from the runtime's host function behind it */
+static void chain_slot(const char *upper, void **slot, const char *en, bool relay, uint32_t active)
 {
-    void *cur = __atomic_load_n(slot, __ATOMIC_ACQUIRE), *real = nullptr;
-    const char *dll = nullptr;
-    if (relay && relay_lookup(cur, &dll, &real) && real) cur = real;
-    if (void *to = k32_tail_thunk(en, cur, relay)) __atomic_store_n(slot, to, __ATOMIC_RELEASE);
+    void *cur = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    const void *fn = slot_host_fn(cur, relay);
+    if (void *to = dll_tail_thunk(upper, en, fn, relay, active); to && to != cur)
+        __atomic_store_n(slot, to, __ATOMIC_RELEASE);
 }
-/* every export slot of kernel32's built table k (async-signal-safe without relay: k32_chain_late) */
-static void k32_chain_table(lazy_dir &k, bool relay)
+/* every export slot of upper's built table d (async-signal-safe without relay: chain_late) */
+static void chain_table(lazy_dir &d, bool relay, uint32_t active)
 {
-    const builtin_layout &L = k.layout;
-    const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)(const void *)(k.base + L.dir_rva);
-    const DWORD *funcs = (const DWORD *)(const void *)(k.base + ed->AddressOfFunctions);
-    const DWORD *names = (const DWORD *)(const void *)(k.base + ed->AddressOfNames);
-    const WORD *ords = (const WORD *)(const void *)(k.base + ed->AddressOfNameOrdinals);
+    const builtin_layout &L = d.layout;
+    const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)(const void *)(d.base + L.dir_rva);
+    const DWORD *funcs = (const DWORD *)(const void *)(d.base + ed->AddressOfFunctions);
+    const DWORD *names = (const DWORD *)(const void *)(d.base + ed->AddressOfNames);
+    const WORD *ords = (const WORD *)(const void *)(d.base + ed->AddressOfNameOrdinals);
     for (DWORD i = 0; i < ed->NumberOfNames; i++) {
         if (ords[i] >= ed->NumberOfFunctions) continue;
         DWORD f = funcs[ords[i]];
         if (f < L.thunk_rva || f >= L.thunk_end || (f - L.thunk_rva) % LAZY_THUNK) continue;
         size_t ti = (f - L.thunk_rva) / LAZY_THUNK;
         if (ti * sizeof(void *) + sizeof(void *) <= L.table_span)
-            k32_chain_slot((void **)(void *)(k.table + ti * sizeof(void *)), (const char *)(k.base + names[i]), relay);
+            chain_slot(d.lname, (void **)(void *)(d.table + ti * sizeof(void *)), (const char *)(d.base + names[i]), relay, active);
     }
 }
-/* k32_chain_on was just set: kernel32's GetProcAddress body (x86-64), and its table when it is built (TITANIA_RELAY=1
- * builds it at load; one being built is waited for), go through kernelbase's and ntdll's in-image thunks now
- * (k32_tail_thunk); an unbuilt table gets them at its build (emit_thunk, k32_chain_late) */
-static void k32_chain_built(void)
+/* chain_on just gained todo: update kernel32's x64 GetProcAddress body (when ntdll/kernelbase) and every built upper
+ * DLL whose trigger overlaps todo (one being built is waited for); unbuilt tables chain at build (emit_thunk/chain_late). */
+static void chain_built(uint32_t todo, uint32_t active)
 {
     /* test hook: a second writer meanwhile (it must wait for the chaining, not hook a slot not yet chained) */
-    if (getenv("TITANIA_TEST_HOOKS") && getenv("TITANIA_TEST_SLOW_K32_CHAIN")) usleep(300000);
+    if ((todo & (CHAIN_NTDLL | CHAIN_KERNELBASE)) && getenv("TITANIA_TEST_HOOKS") && getenv("TITANIA_TEST_SLOW_K32_CHAIN"))
+        usleep(300000);
     const bool relay = relay_enabled();
-    lazy_dir *k = nullptr;
-    for (int i = 0, ldc = __atomic_load_n(&lazy_dir_count, __ATOMIC_ACQUIRE); i < ldc && !k; i++)
-        if (!strcmp(lazy_dirs[i].lname, "kernel32")) k = &lazy_dirs[i];
-    if (!k) return;
 #ifdef __x86_64__
-    if (uint8_t *ptrs = __atomic_load_n(&k32_body_ptrs, __ATOMIC_ACQUIRE)) k32_chain_slot((void **)(void *)ptrs, "GetProcAddress", relay);
+    if (todo & (CHAIN_NTDLL | CHAIN_KERNELBASE)) {
+        if (uint8_t *ptrs = __atomic_load_n(&k32_body_ptrs, __ATOMIC_ACQUIRE))
+            chain_slot("kernel32", (void **)(void *)ptrs, "GetProcAddress", relay, active);
+    }
 #endif
-    int st = __atomic_load_n(&k->state, __ATOMIC_SEQ_CST);
-    if (st == 1) { lazy_dir_ensure(*k, relay); st = 2; }   /* its builder may have passed emit_thunk already */
-    if (st == 2) k32_chain_table(*k, relay);
+    for (int i = 0, ldc = __atomic_load_n(&lazy_dir_count, __ATOMIC_ACQUIRE); i < ldc; i++) {
+        lazy_dir &d = lazy_dirs[i];
+        if (!dll_has_chain(d.lname, todo)) continue;
+        int st = __atomic_load_n(&d.state, __ATOMIC_SEQ_CST);
+        if (st == 1) { lazy_dir_ensure(d, relay); st = 2; }   /* its builder may have passed emit_thunk already */
+        if (st == 2) chain_table(d, relay, active);
+    }
 }
 
 /* A builtin module gets a small fake image (valid MZ/PE headers; the base DLLs an export
@@ -6137,6 +6215,14 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             __atomic_add_fetch(&lazy_unbuilt_count, 1, __ATOMIC_RELEASE);
         }
         __atomic_store_n(&lazy_dir_count, lazy_dir_count + 1, __ATOMIC_RELEASE);
+        for (size_t i = 0; i < sizeof chain_lowers / sizeof chain_lowers[0]; i++) {
+            if (!strcmp(lname_noext, chain_lowers[i].dll)) {
+                chain_lower_ranges[i].hi = (uintptr_t)m->base + L.size;
+                __atomic_store_n(&chain_lower_ranges[i].lo, (uintptr_t)m->base, __ATOMIC_RELEASE);
+                break;
+            }
+        }
+        if (relay_enabled()) chain_late(d);
     } else {
         uint8_t hdr_disk[0x1000];
         memcpy(hdr_disk, m->base, sizeof hdr_disk);

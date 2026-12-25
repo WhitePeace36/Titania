@@ -12353,3 +12353,8 @@ tests/test_h8_w4c_ldr_ntdll_fs_1440.c ^test_h8_w4c_ldr_ntdll_fs_1440\b
 # test_h8_w4d_audiokeep_1440: H8-C-4-SIB-AUDIOKEEP AudioStandIn::open_again skips DLL_THREAD_ATTACH
 src/util/audio_keep.h                ^test_h8_w4d_audiokeep_1440\b
 tests/test_h8_w4d_audiokeep_1440.c   ^test_h8_w4d_audiokeep_1440\b
+# test_hook_bypass_p2_1440: HOOK-BYPASS-REMOTE-1 & HOOK-BYPASS-P2-1
+src/loader.cpp                       ^test_hook_bypass_p2_1440\b
+src/kernel32_ext.cpp                 ^test_hook_bypass_p2_1440\b
+src/hbroker.cpp                      ^test_hook_bypass_p2_1440\b
+tests/test_hook_bypass_p2_1440.c     ^test_hook_bypass_p2_1440\b

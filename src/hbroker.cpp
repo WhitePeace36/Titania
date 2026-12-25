@@ -114,6 +114,7 @@ struct hb_apc { uint64_t fn, a[3]; uint32_t user, pad; };
 static_assert(sizeof(hb_apc) == 40, "one layout for 32- and 64-bit processes");
 /* HB_VM: m.handle the call (TT_VM_*), m.access the runtime's machine, m.flags 4 (PINFO): connect fast; the request and the answer in m.path */
 constexpr uint32_t VM_TOKEN = 0x100;   /* beside the TT_VM_* calls: a descriptor of the process's token (security_access.cpp) */
+constexpr uint32_t VM_NOTE_WRITE = 0x101;   /* remote write to an already-writable MEM_IMAGE page: materialize & activate hook chaining */
 struct hb_vm { uint64_t addr, size, hi; uint32_t type, prot, old, err, il, ntst; tt_vm_mbi mbi; };
 struct hb_vm_map { uint64_t sec_size, offset, commit; uint32_t sec_prot, alloc_type, view_prot, access; };
 static_assert(sizeof(hb_vm_map) == 40 && sizeof(hb_vm) + sizeof(hb_vm_map) <= 1024, "one layout for 32- and 64-bit processes");
@@ -387,7 +388,7 @@ bool put_off_reason(int c)
     if ((!starting && !busy) || recv(c, h, sizeof h, MSG_PEEK | MSG_DONTWAIT) != (ssize_t)sizeof h) return false;
     if (starting && ((h[0] == HB_VM && h[1] == TT_VM_CREATE_THREAD) || (h[0] == HB_DEBUG && (h[1] == HD_ATTACH || h[1] == HD_BREAK)))) return true;
     if (starting && now_ms() < start_waits_until &&
-        ((h[0] == HB_VM && (h[1] == TT_VM_ALLOC || h[1] == TT_VM_FREE || h[1] == TT_VM_PROTECT || h[1] == TT_VM_MAP_VIEW || h[1] == TT_VM_UNMAP_VIEW)) ||
+        ((h[0] == HB_VM && (h[1] == TT_VM_ALLOC || h[1] == TT_VM_FREE || h[1] == TT_VM_PROTECT || h[1] == TT_VM_MAP_VIEW || h[1] == TT_VM_UNMAP_VIEW || h[1] == VM_NOTE_WRITE)) ||
          (h[0] == HB_TTHREAD && (h[1] == TT_MT_SUSPEND || h[1] == TT_MT_GETCTX || h[1] == TT_MT_SETCTX || h[1] == TTX_SUSPEND_ALL || h[1] == TTX_APC)))) return true;
     if (!busy || (h[0] != HB_THREAD && (h[0] != HB_TTHREAD || h[1] == TTX_THREAD_GET || h[1] == TTX_THREAD_SET))) return false;
     ucred cr = {}; socklen_t cl = sizeof cr;
@@ -918,6 +919,13 @@ int serve(int c, bool need_pidfd)
             a.ntst = (uint32_t)st;
             err = tt_protect_nt_to_win(st);
             a.old = old;
+            break;
+        }
+        case VM_NOTE_WRITE: {
+            if (q.size) {
+                tt_lazy_export_dir(addr, (size_t)q.size);
+                tt_note_ntdll_write(addr, (size_t)q.size);
+            }
             break;
         }
         case TT_VM_QUERY: {
@@ -2368,6 +2376,10 @@ tt_object *tt_hbroker_process_token(pid_t pid)
     struct stat st;
     if (call(pid, m, -1, &r, &fd) || fd < 0 || fstat(fd, &st)) { if (fd >= 0) close(fd); return NULL; }
     return tt_token_import_fd(fd, (uint32_t)std::min<off_t>(st.st_size, UINT32_MAX));   /* (takes fd) */
+}
+DWORD tt_hbroker_note_write(pid_t pid, uint64_t addr, uint64_t size)
+{
+    return tt_hbroker_vm(pid, (int)VM_NOTE_WRITE, addr, size, 0, 0, 0, NULL, NULL);
 }
 /* a process setting in process pid (TT_VM_PINFO) */
 LONG tt_hbroker_pinfo(pid_t pid, bool set, int cls, uint8_t d[24], bool *reached)

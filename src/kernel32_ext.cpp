@@ -3359,14 +3359,17 @@ static bool writable_prot(DWORD state, DWORD prot)
 /* how much of [a, a + n) in process pid lies in writable pages (writable_prot): what a write may put there, as
  * /proc/<pid>/mem would write through any protection (topic 179: PAGE_READONLY pages after writable ones were written).
  * *noanswer: the process's broker did not answer at all */
-static size_t remote_writable(pid_t pid, uintptr_t a, size_t n, bool *noanswer, uintptr_t *span_end)
+extern DWORD tt_hbroker_note_write(pid_t pid, uint64_t addr, uint64_t size);   /* hbroker.cpp */
+static size_t remote_writable(pid_t pid, uintptr_t a, size_t n, bool *noanswer, uintptr_t *span_end, bool *is_image)
 {
     uintptr_t at = a & ~(uintptr_t)0xFFF, end = a + n;
     *noanswer = false;
+    *is_image = false;
     while (at < end) {
         tt_vm_mbi v;
         if (DWORD e = tt_hbroker_vm(pid, TT_VM_QUERY, at, 0, 0, 0, 0, NULL, &v)) { *noanswer = at == (a & ~(uintptr_t)0xFFF) && tt_hb_vm_noanswer; (void)e; break; }
         if (!v.size || !writable_prot(v.state, v.protect)) break;
+        if (v.type == 0x1000000 /* MEM_IMAGE */) *is_image = true;
         at = (uintptr_t)(v.base + v.size);
     }
     *span_end = at;   /* the writable run found, from a's page (the cache keeps it whole) */
@@ -3689,12 +3692,15 @@ static DWORD remote_write(tt_object *o, tt_wpm_cache *c, pid_t pid, int pidfd, u
         return nobroker_write(pid, pidfd, memfd, a, buf, n, done, unprotect, tmax);
     };
     if (tt_proc_stopped(pid)) return nb_write();
-    bool noanswer = false;
+    bool noanswer = false, is_image = false;
     uintptr_t span = 0;
-    size_t ok = remote_writable(pid, a, n, &noanswer, &span);
+    size_t ok = remote_writable(pid, a, n, &noanswer, &span, &is_image);
     if (noanswer) return nb_write();
     if (ok) {
-        if (c->gen) {
+        if (is_image) {
+            /* materialize any unbuilt lazy_dir and activate target hook chaining before the bytes land */
+            tt_hbroker_note_write(pid, a, ok);
+        } else if (c->gen) {
             pthread_mutex_lock(&c->lock);
             if (c->at_gen == g) { int i = c->nr < 8 ? c->nr++ : (c->next++ & 7); c->r[i].lo = a & ~(uintptr_t)0xFFF; c->r[i].hi = span; }
             pthread_mutex_unlock(&c->lock);
