@@ -30,6 +30,7 @@ extern ssize_t tt_pipe_raw_read(int fd, void *buf, size_t n, bool *rest);
 #include "nls.h"
 #include "util/stdcall_takes.h"
 #include "util/ascii.h"
+#include "util/byte_lock.h"
 #include "util/exit_code.h"
 #include "util/completing.h"
 #include "util/dos_attrib.h"
@@ -2041,55 +2042,20 @@ static std::unordered_map<mailslot_file_id, mailslot_core *, mailslot_file_id_ha
 static std::unordered_map<tt_object *, mailslot_handle *> g_mailslot_objs;
 static uint32_t g_mailslot_count = 0;
 
-static void mailslot_ofd_lk(int fd, int cmd, short type, off_t byte)
-{
-    if (fd < 0) return;
-    struct flock f = {};
-    f.l_type = type; f.l_whence = SEEK_SET; f.l_start = byte; f.l_len = 1;
-    int r;
-    if (cmd == F_OFD_SETLKW) {
-        tt_nosuspend_enter();
-        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        do r = fcntl(fd, cmd, &f); while (r < 0 && errno == EINTR);
-        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
-        tt_nosuspend_leave();
-    } else {
-        do r = fcntl(fd, cmd, &f); while (r < 0 && errno == EINTR);
-    }
-}
-
-static bool mailslot_ofd_try(int fd, short type, off_t byte)
-{
-    if (fd < 0) return false;
-    struct flock f = {};
-    f.l_type = type; f.l_whence = SEEK_SET; f.l_start = byte; f.l_len = 1;
-    int r;
-    do r = fcntl(fd, F_OFD_SETLK, &f); while (r < 0 && errno == EINTR);
-    return r == 0;
-}
-
-static bool mailslot_server_alive_fd(int io_fd)
-{
-    if (io_fd < 0) return false;
-    struct flock f = {};
-    f.l_type = F_WRLCK; f.l_whence = SEEK_SET; f.l_start = 1; f.l_len = 1;
-    int r;
-    do r = fcntl(io_fd, F_OFD_GETLK, &f); while (r < 0 && errno == EINTR);
-    return r == 0 && f.l_type != F_UNLCK;
-}
+static bool mailslot_server_alive_fd(int io_fd) { return io_fd >= 0 && tt_byte_held(io_fd, 1); }
 
 static void mailslot_file_lock(mailslot_core *c)
 {
     if (c->io_fd >= 0) {
         tt_nosuspend_enter();
-        mailslot_ofd_lk(c->io_fd, F_OFD_SETLKW, F_WRLCK, 0);
+        tt_byte_lock_wait(c->io_fd, 0, F_WRLCK);
     }
 }
 
 static void mailslot_file_unlock(mailslot_core *c)
 {
     if (c->io_fd >= 0) {
-        mailslot_ofd_lk(c->io_fd, F_OFD_SETLK, F_UNLCK, 0);
+        tt_byte_lock(c->io_fd, 0, F_UNLCK);
         tt_nosuspend_leave();
     }
 }
@@ -2106,11 +2072,24 @@ static std::string mailslot_shm_path(const std::string &key)
 {
     char dir[PATH_MAX];
     if (!tt_shared_run_dir("titania-mailslots", dir, sizeof dir)) return {};
-    uint64_t h = TT_FNV1A_64_OFFSET;
-    for (unsigned char ch : key) { h ^= (unsigned char)tt_ascii_tolower(ch); h *= TT_FNV1A_64_PRIME; }
+    uint64_t h = tt_fnv1a_64(key.data(), key.size());
     char b[32];
     snprintf(b, sizeof b, "/%016llx", (unsigned long long)h);
     return std::string(dir) + b;
+}
+
+static NTSTATUS mailslot_errno_to_nt(int e)
+{
+    switch (e) {
+    case ENOENT: return (NTSTATUS)0xC0000034u; /* STATUS_OBJECT_NAME_NOT_FOUND */
+    case ENOTDIR: return (NTSTATUS)0xC000003Au; /* STATUS_OBJECT_PATH_NOT_FOUND */
+    case EACCES: case EPERM: case EROFS: case EISDIR: case ELOOP: return (NTSTATUS)0xC0000022u; /* STATUS_ACCESS_DENIED */
+    case ENOSPC: case EDQUOT: case EFBIG: return (NTSTATUS)0xC000007Fu; /* STATUS_DISK_FULL */
+    case EMFILE: case ENFILE: case ENOLCK: case EAGAIN: return (NTSTATUS)0xC000009Au; /* STATUS_INSUFFICIENT_RESOURCES */
+    case EIO: return (NTSTATUS)0xC0000185u; /* STATUS_IO_DEVICE_ERROR */
+    case ENOMEM: case 0: return (NTSTATUS)0xC0000017u; /* STATUS_NO_MEMORY */
+    default: return (NTSTATUS)0xC000009Au; /* STATUS_INSUFFICIENT_RESOURCES */
+    }
 }
 
 static void mailslot_core_ref(mailslot_core *c)
@@ -2155,7 +2134,7 @@ static DWORD nt_timeout_to_ms(int64_t to)
 
 static bool mailslot_extract_key(const std::string &raw, bool allow_nt, std::string &out)
 {
-    std::string low = to_lower_ascii(raw);
+    std::string low = tt_name_fold(raw.data(), raw.size());
     for (char &c : low) if (c == '/') c = '\\';
     const char *prefixes_win[] = { "\\\\.\\mailslot\\", "\\\\?\\mailslot\\" };
     const char *prefixes_nt[] = { "\\??\\mailslot\\", "\\device\\mailslot\\", "\\dosdevices\\mailslot\\" };
@@ -2666,10 +2645,12 @@ static HANDLE create_mailslot_common(const std::string &key, DWORD max_msg_size,
         else tt_set_last_nt_error(st);
         return INVALID_HANDLE_VALUE;
     }
+    errno = 0;
     std::string shm_path = mailslot_shm_path(key);
     if (shm_path.empty()) {
-        if (nt_err) *nt_err = (NTSTATUS)0xC0000017;
-        else tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        int e = errno ? errno : EACCES;
+        if (nt_err) *nt_err = mailslot_errno_to_nt(e);
+        else tt_set_last_error(tt_errno_to_win(e));
         return INVALID_HANDLE_VALUE;
     }
 
@@ -2678,21 +2659,28 @@ static HANDLE create_mailslot_common(const std::string &key, DWORD max_msg_size,
     mailslot_file_id id = { 0, 0 };
     bool dup = false;
     bool ok_init = false;
+    int init_errno = 0;
     for (int tries = 0; tries < 16; tries++) {
-        io_fd = open(shm_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-        if (io_fd < 0) break;
+        do { io_fd = open(shm_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600); }
+        while (io_fd < 0 && errno == EINTR);
+        if (io_fd < 0) { init_errno = errno; break; }
         tt_nosuspend_enter();
-        mailslot_ofd_lk(io_fd, F_OFD_SETLKW, F_WRLCK, 0);
+        if (!tt_byte_lock_wait(io_fd, 0, F_WRLCK)) {
+            init_errno = errno;
+            tt_nosuspend_leave();
+            close(io_fd); io_fd = -1;
+            break;
+        }
         struct stat fst = {}, pst = {};
         if (fstat(io_fd, &fst) != 0 || stat(shm_path.c_str(), &pst) != 0 ||
             fst.st_dev != pst.st_dev || fst.st_ino != pst.st_ino) {
-            mailslot_ofd_lk(io_fd, F_OFD_SETLK, F_UNLCK, 0);
+            tt_byte_lock(io_fd, 0, F_UNLCK);
             tt_nosuspend_leave();
             close(io_fd); io_fd = -1;
             continue;
         }
         if (mailslot_server_alive_fd(io_fd)) {
-            mailslot_ofd_lk(io_fd, F_OFD_SETLK, F_UNLCK, 0);
+            tt_byte_lock(io_fd, 0, F_UNLCK);
             tt_nosuspend_leave();
             close(io_fd); io_fd = -1;
             dup = true;
@@ -2701,29 +2689,32 @@ static HANDLE create_mailslot_common(const std::string &key, DWORD max_msg_size,
         if (fst.st_size > 0) {
             /* Stale file left by a crashed server: unlink so old clients keep getting EOF on the old inode */
             unlink(shm_path.c_str());
-            mailslot_ofd_lk(io_fd, F_OFD_SETLK, F_UNLCK, 0);
+            tt_byte_lock(io_fd, 0, F_UNLCK);
             tt_nosuspend_leave();
             close(io_fd); io_fd = -1;
             continue;
         }
         if (!tt_fd_fill(io_fd, 4096)) {
+            init_errno = errno ? errno : ENOSPC;
             unlink(shm_path.c_str());
-            mailslot_ofd_lk(io_fd, F_OFD_SETLK, F_UNLCK, 0);
+            tt_byte_lock(io_fd, 0, F_UNLCK);
             tt_nosuspend_leave();
             close(io_fd); io_fd = -1;
             break;
         }
         if (!own_sd.empty() && !tt_pwrite_all(io_fd, own_sd.data(), own_sd.size(), MAILSLOT_SD_OFF)) {
+            init_errno = errno ? errno : EIO;
             unlink(shm_path.c_str());
-            mailslot_ofd_lk(io_fd, F_OFD_SETLK, F_UNLCK, 0);
+            tt_byte_lock(io_fd, 0, F_UNLCK);
             tt_nosuspend_leave();
             close(io_fd); io_fd = -1;
             break;
         }
         void *m = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, io_fd, 0);
         if (m == MAP_FAILED) {
+            init_errno = errno ? errno : ENOMEM;
             unlink(shm_path.c_str());
-            mailslot_ofd_lk(io_fd, F_OFD_SETLK, F_UNLCK, 0);
+            tt_byte_lock(io_fd, 0, F_UNLCK);
             tt_nosuspend_leave();
             close(io_fd); io_fd = -1;
             break;
@@ -2746,21 +2737,24 @@ static HANDLE create_mailslot_common(const std::string &key, DWORD max_msg_size,
         if (klen) memcpy(hdr->key_buf, key.data(), klen);
         hdr->sd_len = (uint32_t)own_sd.size();
 
-        srv_lock_fd = open(shm_path.c_str(), O_RDWR | O_CLOEXEC);
+        errno = 0;
+        do { srv_lock_fd = open(shm_path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW); }
+        while (srv_lock_fd < 0 && errno == EINTR);
         struct stat sst = {};
         if (srv_lock_fd < 0 || fstat(srv_lock_fd, &sst) != 0 ||
             sst.st_dev != fst.st_dev || sst.st_ino != fst.st_ino ||
-            !mailslot_ofd_try(srv_lock_fd, F_RDLCK, 1)) {
+            !tt_byte_lock(srv_lock_fd, 1, F_RDLCK)) {
+            init_errno = errno;
             if (srv_lock_fd >= 0) { close(srv_lock_fd); srv_lock_fd = -1; }
             munmap(hdr, 4096); hdr = nullptr;
             unlink(shm_path.c_str());
-            mailslot_ofd_lk(io_fd, F_OFD_SETLK, F_UNLCK, 0);
+            tt_byte_lock(io_fd, 0, F_UNLCK);
             tt_nosuspend_leave();
             close(io_fd); io_fd = -1;
             break;
         }
         id = { fst.st_dev, fst.st_ino };
-        mailslot_ofd_lk(io_fd, F_OFD_SETLK, F_UNLCK, 0);
+        tt_byte_lock(io_fd, 0, F_UNLCK);
         tt_nosuspend_leave();
         ok_init = true;
         break;
@@ -2772,8 +2766,8 @@ static HANDLE create_mailslot_common(const std::string &key, DWORD max_msg_size,
         return INVALID_HANDLE_VALUE;
     }
     if (!ok_init) {
-        if (nt_err) *nt_err = (NTSTATUS)0xC0000017; /* STATUS_NO_MEMORY */
-        else tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        if (nt_err) *nt_err = mailslot_errno_to_nt(init_errno);
+        else tt_set_last_error(init_errno ? tt_errno_to_win(init_errno) : ERROR_NOT_ENOUGH_MEMORY);
         return INVALID_HANDLE_VALUE;
     }
 
@@ -2927,18 +2921,30 @@ HANDLE tt_mailslot_open_client(const char *subname, DWORD acc, DWORD share, DWOR
         tt_set_last_error(0);
         return h;
     }
-    std::string key = to_lower_ascii(subname);
+    std::string key = tt_name_fold(subname, strlen(subname));
     for (char &ch : key) if (ch == '/') ch = '\\';
+    errno = 0;
     std::string shm_path = mailslot_shm_path(key);
-    int fd = shm_path.empty() ? -1 : open(shm_path.c_str(), O_RDWR | O_CLOEXEC);
+    int fd = -1;
+    if (!shm_path.empty()) {
+        do { fd = open(shm_path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW); }
+        while (fd < 0 && errno == EINTR);
+    }
     if (fd < 0) {
+        DWORD err = errno ? tt_errno_to_win(errno) : ERROR_FILE_NOT_FOUND;
         if (__builtin_expect(tt_debug >= 2, 0))
-            TT_TRACE("mailslot client open '%s' miss -> err=%u\n", subname, (unsigned)ERROR_FILE_NOT_FOUND);
-        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+            TT_TRACE("mailslot client open '%s' miss -> err=%u\n", subname, (unsigned)err);
+        tt_set_last_error(err);
         return INVALID_HANDLE_VALUE;
     }
     tt_nosuspend_enter();
-    mailslot_ofd_lk(fd, F_OFD_SETLKW, F_WRLCK, 0);
+    if (!tt_byte_lock_wait(fd, 0, F_WRLCK)) {
+        int e = errno;
+        tt_nosuspend_leave();
+        close(fd);
+        tt_set_last_error(tt_errno_to_win(e));
+        return INVALID_HANDLE_VALUE;
+    }
     struct stat fst = {};
     bool ok = (fstat(fd, &fst) == 0 && S_ISREG(fst.st_mode) && fst.st_size >= 4096 && mailslot_server_alive_fd(fd));
     mailslot_shm_hdr *hdr = nullptr;
@@ -2959,7 +2965,7 @@ HANDLE tt_mailslot_open_client(const char *subname, DWORD acc, DWORD share, DWOR
             }
         }
     }
-    mailslot_ofd_lk(fd, F_OFD_SETLK, F_UNLCK, 0);
+    tt_byte_lock(fd, 0, F_UNLCK);
     tt_nosuspend_leave();
     if (!ok) {
         close(fd);

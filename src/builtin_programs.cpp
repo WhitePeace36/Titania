@@ -29,6 +29,7 @@
 #include "util/ctime_proof.h"
 #include "util/endian.h"
 #include "util/fd_io.h"
+#include "util/flock_ns.h"
 #include "util/pe_view.h"
 #include "util/stale_temp.h"
 #include <errno.h>
@@ -1034,26 +1035,19 @@ bool stamp_matches(const char *stamp, const char *key)
 /* Serializes concurrent 32-bit and 64-bit prefix stub/image installs on the same prefix so
  * neither process can race place_new/rename over system32/. */
 struct PrefixInstallLock {
-    int fd = -1;
+    tt::ScopedFlockFd lk;
     explicit PrefixInstallLock(const char *prefix)
     {
         char lp[4200];
         int wn = snprintf(lp, sizeof lp, "%s/.titania-images.lock", prefix);
         if (wn <= 0 || wn >= (int)sizeof lp) return;
-        fd = open(lp, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0644);
+        int fd;
+        do { fd = open(lp, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0644); } while (fd < 0 && errno == EINTR);
         if (fd >= 0) {
-            while (flock(fd, LOCK_EX) < 0 && errno == EINTR) {}
+            lk.reset(fd);
+            lk.lock(LOCK_EX);
         }
     }
-    ~PrefixInstallLock()
-    {
-        if (fd >= 0) {
-            flock(fd, LOCK_UN);
-            close(fd);
-        }
-    }
-    PrefixInstallLock(const PrefixInstallLock &) = delete;
-    PrefixInstallLock &operator=(const PrefixInstallLock &) = delete;
 };
 } // namespace
 

@@ -1,6 +1,7 @@
 /* user32_input.cpp: key state, keyboard layouts, the cursor, LoadImage and bitmaps (split from user32.cpp) */
 #include "user32_internal.h"
 #include "util/rwlock.h"
+#include "util/byte_lock.h"
 #include "util/win_id.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -791,36 +792,18 @@ static void shm_inp_init_once(void)
      * non-blocking F_WRLCK succeeds iff no other live process holds u32input2 open in this
      * prefix, letting us clear stale cursor/ClipCursor state from dead sessions before
      * downgrading to a persistent F_RDLCK for the process's lifetime. */
-    struct flock fl = {};
-    fl.l_whence = SEEK_SET;
-    fl.l_type = F_WRLCK;
-    int wr;
-    do wr = fcntl(fd, F_OFD_SETLK, &fl); while (wr < 0 && errno == EINTR);
-    if (wr == 0) {
+    if (tt_byte_lock(fd, 0, F_WRLCK)) {
         memset((char *)t + sizeof(uint64_t), 0, sizeof(shm_input_state) - sizeof(uint64_t));
         __atomic_store_n(&t->cookie, cookie, __ATOMIC_RELEASE);
-        fl.l_type = F_RDLCK;
-        int dr;
-        do dr = fcntl(fd, F_OFD_SETLK, &fl); while (dr < 0 && errno == EINTR);
-        if (dr != 0) {
-            fl.l_type = F_UNLCK;
-            do dr = fcntl(fd, F_OFD_SETLK, &fl); while (dr < 0 && errno == EINTR);
+        if (!tt_byte_lock(fd, 0, F_RDLCK)) {
+            tt_byte_lock(fd, 0, F_UNLCK);
             munmap(p, sizeof(shm_input_state));
             close(fd);
             __atomic_store_n(&shm_inp_ptr, &shm_inp_fallback, __ATOMIC_RELEASE);
             return;
         }
     } else if (errno == EAGAIN || errno == EACCES) {
-        fl.l_type = F_RDLCK;
-        int rr;
-        tt_nosuspend_enter();
-        tt_ns_blocked++;
-        __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        do rr = fcntl(fd, F_OFD_SETLKW, &fl); while (rr < 0 && errno == EINTR);
-        __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        tt_ns_blocked--;
-        tt_nosuspend_leave();
-        if (rr != 0 || __atomic_load_n(&t->cookie, __ATOMIC_ACQUIRE) != cookie) {
+        if (!tt_byte_lock_wait(fd, 0, F_RDLCK) || __atomic_load_n(&t->cookie, __ATOMIC_ACQUIRE) != cookie) {
             munmap(p, sizeof(shm_input_state));
             close(fd);
             __atomic_store_n(&shm_inp_ptr, &shm_inp_fallback, __ATOMIC_RELEASE);

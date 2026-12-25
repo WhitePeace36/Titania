@@ -1738,7 +1738,13 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
         } else {
             std::string win = id == 7 ? std::string(tt::AU((const char *)para, tt_file_cp()).c_str()) : w2u((const WCHAR *)para);
             s->path = unix_of(win);
-            if (flags & OPEN_DELETE) { *err = unlink(s->path.c_str()) ? ERROR_FILE_NOT_FOUND : 0; store_release(s); return nullptr; }
+            if (flags & OPEN_DELETE) {
+                extern DWORD tt_path_error(const char *unix_path, int e);
+                *err = s->path.empty() ? ERROR_PATH_NOT_FOUND
+                     : (unlink(s->path.c_str()) ? tt_path_error(s->path.c_str(), errno) : 0);
+                store_release(s);
+                return nullptr;
+            }
             s->path = follow_link(std::move(s->path));
             typedef HANDLE (WINAPI *cfw_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
             auto cfw = api<cfw_t>("kernel32", "CreateFileW");

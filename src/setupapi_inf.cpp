@@ -4315,8 +4315,9 @@ BOOL setup_log_error_impl(const ustr *msg, DWORD severity)
     static const char *const kSev[] = { "Information", "Warning", "Error", "FatalError" };
     std::string line = std::string("[") + kSev[severity] + "] " + u8(*msg) + "\r\n";
     bool ok = safe_write_all_fd(fd, line.data(), line.size());
-    close(fd);
-    if (!ok) { set_error(ERR_INVALID_DATA); return FALSE; }
+    int we = ok ? 0 : errno;
+    if (close(fd) != 0 && ok && errno != EINTR) { ok = false; we = errno; }
+    if (!ok) { set_error(we ? tt_errno_to_win(we) : ERR_INVALID_DATA); return FALSE; }
     set_error(0);
     return TRUE;
 }

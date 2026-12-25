@@ -25,6 +25,7 @@
 #include "util/wow64_mirror.h"
 #include "util/runtime_exe.h"
 #include "util/ascii.h"
+#include "nls.h"
 #include "nt_io.h"
 #include "console_session.h"
 #include "proclist.h"
@@ -4739,26 +4740,11 @@ std::string job_shm_path(const char *name)
         for (const char *p = tt_prefix; *p; p++) { h ^= (unsigned char)*p; h *= TT_FNV1A_64_PRIME; }
         h ^= 0xFFu; h *= TT_FNV1A_64_PRIME;
     }
-    for (const char *p = name; *p; p++) { h ^= (unsigned char)tt_ascii_tolower((unsigned char)*p); h *= TT_FNV1A_64_PRIME; }
+    std::string folded = tt_name_fold(name, strlen(name));
+    h = tt_fnv1a_64_update(h, folded.data(), folded.size());
     char buf[40];
     snprintf(buf, sizeof buf, "/%016llx.job", (unsigned long long)h);
     return dir + buf;
-}
-bool job_ofd_lk(int fd, int cmd, short type, off_t off)
-{
-    struct flock fl = {};
-    fl.l_type = type; fl.l_whence = SEEK_SET; fl.l_start = off; fl.l_len = 1;
-    int r;
-    if (cmd == F_OFD_SETLKW) {
-        tt_nosuspend_enter();
-        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        do { r = fcntl(fd, cmd, &fl); } while (r < 0 && errno == EINTR);
-        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
-        tt_nosuspend_leave();
-    } else {
-        do { r = fcntl(fd, cmd, &fl); } while (r < 0 && errno == EINTR);
-    }
-    return r == 0;
 }
 NTSTATUS job_shm_errno_to_nt(int e, bool create)
 {
@@ -4784,7 +4770,7 @@ NTSTATUS job_shm_open(const char *name, bool create, bool openif, const std::vec
     } while (fd < 0 && errno == EINTR);
     if (fd < 0) return job_shm_errno_to_nt(errno, create);
     tt_nosuspend_enter();
-    if (!job_ofd_lk(fd, F_OFD_SETLKW, F_WRLCK, 1)) {
+    if (!tt_byte_lock_wait(fd, 1, F_WRLCK)) {
         int e = errno;
         tt_nosuspend_leave();
         close(fd);
@@ -4796,7 +4782,7 @@ NTSTATUS job_shm_open(const char *name, bool create, bool openif, const std::vec
         void unlock() {
             if (held) {
                 held = false;
-                job_ofd_lk(fd, F_OFD_SETLK, F_UNLCK, 1);
+                tt_byte_lock(fd, 1, F_UNLCK);
                 tt_nosuspend_leave();
             }
         }
@@ -4842,7 +4828,7 @@ NTSTATUS job_shm_open(const char *name, bool create, bool openif, const std::vec
     const std::string pipe = path + ".life";
     if (!alive) { unlink(pipe.c_str()); (void)!mkfifo(pipe.c_str(), 0600); }
     do { *life = open(pipe.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW); } while (*life < 0 && errno == EINTR);   /* (write only waits for a reader) */
-    if ((*life < 0 && errno != ENOENT) || !job_ofd_lk(fd, F_OFD_SETLK, F_RDLCK, 0)) {
+    if ((*life < 0 && errno != ENOENT) || !tt_byte_lock(fd, 0, F_RDLCK)) {
         if (*life >= 0) { close(*life); *life = -1; }
         munmap(m, sizeof(job_shm));
         ofd_guard.unlock();

@@ -12431,3 +12431,14 @@ src/kernel32.cpp                        ^test_h8_w4b_pipe_vdso_1440\b
 src/syscall.cpp                         ^test_h8_w4b_pipe_vdso_1440\b
 src/util/vdso.h                         ^test_h8_w4b_pipe_vdso_1440\b
 tests/test_h8_w4b_pipe_vdso_1440.c      ^test_h8_w4b_pipe_vdso_1440\b
+
+# test_h8_w5b_bytelock_errno_1440: Hunt-8 Wave 5B (H8I-3, H8U-13)
+src/util/byte_lock.h                 ^test_h8_w5b_bytelock_errno_1440\b
+src/crypt32.cpp                      ^test_h8_w5b_bytelock_errno_1440\b
+src/setupapi_inf.cpp                 ^test_h8_w5b_bytelock_errno_1440\b
+src/kernel32_p3_ext.cpp              ^test_h8_w5b_bytelock_errno_1440\b
+src/spawn.cpp                        ^test_h8_w5b_bytelock_errno_1440\b
+src/pipe.cpp                         ^test_h8_w5b_bytelock_errno_1440\b
+src/user32_input.cpp                 ^test_h8_w5b_bytelock_errno_1440\b
+src/builtin_programs.cpp             ^test_h8_w5b_bytelock_errno_1440\b
+tests/test_h8_w5b_bytelock_errno_1440.c ^test_h8_w5b_bytelock_errno_1440\b

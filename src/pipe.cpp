@@ -24,6 +24,7 @@
 #include "titania.h"
 #include "util/sa_copy.h"
 #include "util/ascii.h"
+#include "util/byte_lock.h"
 #include "util/endian.h"
 #include "util/fd_io.h"
 #include "util/fd_pass.h"
@@ -562,20 +563,7 @@ bool fill_addr(sockaddr_un &a, const std::string &path)
 }
 bool lk(int fd, int cmd, short type, int byte)
 {
-    struct flock f = {};
-    f.l_type = type; f.l_whence = SEEK_SET; f.l_start = byte; f.l_len = 1;
-    int r;
-    if (cmd == F_OFD_SETLKW) {
-        /* Nest nosuspend (>= 2) so post-syscall rax == 0 cannot park holding the OFD lock. */
-        tt_nosuspend_enter();
-        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        do r = fcntl(fd, cmd, &f); while (r < 0 && errno == EINTR);
-        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
-        tt_nosuspend_leave();
-    } else {
-        do r = fcntl(fd, cmd, &f); while (r < 0 && errno == EINTR);
-    }
-    return r == 0;
+    return cmd == F_OFD_SETLKW ? tt_byte_lock_wait(fd, byte, type) : tt_byte_lock(fd, byte, type);
 }
 bool slot_alive(ns *n, int i)
 {
