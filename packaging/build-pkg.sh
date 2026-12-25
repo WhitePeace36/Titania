@@ -147,7 +147,7 @@ copy_build_artifacts() {
     _dst=$2
     [ -d "$_src" ] || return 0
     mkdir -p "$_dst"
-    find "$_src" -maxdepth 1 -mindepth 1 \( \
+    find "$_src/" -maxdepth 1 -mindepth 1 \( \
         -type f \( -name '*.o' -o -name '*.d' -o -name '*.inc' -o -name '*.S' -o -name '*.hint' \
                    -o -name '.deps-mode' -o -name 'titania' -o -name 'ntdll.so' \
                    -o -name 'wine64-preloader' -o -name 'wine-preloader' \) \
@@ -163,16 +163,25 @@ build_dir_usable() {
     esac
 }
 
-# Seed dst_root/{build,build32} from a single coherent source per arch (cache or native local build).
+# Seed dst_root/{build,build32} from a single coherent source per arch matching deps_dir.
 seed_build_dir() {
     _dst_root=$1
     _cache_root=$2
     _use_local=$3
+    _cache_ok=0
+    if [ -f "$_cache_root/.deps-dir" ] && [ "$(cat "$_cache_root/.deps-dir" 2>/dev/null)" = "$deps_dir" ]; then
+        _cache_ok=1
+    fi
+    if [ "$_use_local" = 1 ]; then
+        if [ ! -d "$top/deps" ] || [ "$deps_dir" != "$(CDPATH= cd -- "$top/deps" && pwd -P)" ]; then
+            _use_local=0
+        fi
+    fi
     for _b in build build32; do
         _c=$_cache_root/$_b
         _l=$top/$_b
         _pick=
-        if build_dir_usable "$_c"; then
+        if [ "$_cache_ok" = 1 ] && build_dir_usable "$_c"; then
             _pick=$_c
         fi
         if [ "$_use_local" = 1 ] && build_dir_usable "$_l"; then
@@ -203,6 +212,7 @@ save_build_cache() {
         fi
     done
     if [ -d "$_tmp" ]; then
+        printf '%s\n' "$deps_dir" >"$_tmp/.deps-dir"
         rm_tree "$_cache_root"
         command mv -f "$_tmp" "$_cache_root"
     fi
@@ -243,7 +253,7 @@ build_arch() {
     fi
 
     stage_local_tree "$stage/src/titania"
-    if [ "$clean_build" = 0 ]; then seed_build_dir "$stage/src/titania" "$build_cache" 1; fi
+    if [ "$clean_build" = 0 ] && [ "$clean_deps" = 0 ]; then seed_build_dir "$stage/src/titania" "$build_cache" 1; fi
     pkgver=$(local_version "")
     (cd "$stage" && \
         TITANIA_LOCAL_DEPS="$deps_dir" \
@@ -289,7 +299,7 @@ build_fedora() {
     else
         resolve_cached_deps "$top/build/pkg/fedora-deps"
     fi
-    if [ "$clean_build" = 0 ]; then seed_build_dir "$work_cache" "$build_cache" "$native_fedora"; fi
+    if [ "$clean_build" = 0 ] && [ "$clean_deps" = 0 ]; then seed_build_dir "$work_cache" "$build_cache" "$native_fedora"; fi
 
     if [ "$native_fedora" = 1 ]; then
         rpmbuild -bb \
@@ -359,7 +369,7 @@ build_debian() {
     else
         resolve_cached_deps "$top/build/pkg/debian-deps"
     fi
-    if [ "$clean_build" = 0 ]; then seed_build_dir "$src" "$build_cache" "$native_debian"; fi
+    if [ "$clean_build" = 0 ] && [ "$clean_deps" = 0 ]; then seed_build_dir "$src" "$build_cache" "$native_debian"; fi
 
     if [ "$native_debian" = 1 ]; then
         (cd "$src" && \
