@@ -10,6 +10,7 @@
 #include "titania.h"
 #include "com.h"
 #include "util/gdeflate.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/live_com.h"
 #include "util/str_conv.h"
@@ -1120,27 +1121,37 @@ public:
         if (numResults == 0) return S_OK;
         if (!tt_probe_read_array(results, numResults, sizeof(*results))) return E_POINTER;
 
-        std::vector<DSTORAGE_CUSTOM_DECOMPRESSION_RESULT> snap(numResults);
-        memcpy(snap.data(), results, (size_t)numResults * sizeof(*results));
-
-        for (const auto &res : snap) {
-            Job *j = nullptr;
+        DSTORAGE_CUSTOM_DECOMPRESSION_RESULT chunk[256];
+        for (UINT32 off = 0; off < numResults; ) {
+            UINT32 take = std::min<UINT32>(numResults - off, (UINT32)(sizeof(chunk) / sizeof(chunk[0])));
+            if (!tt_peek_copy(chunk, results + off, (size_t)take * sizeof(*results))) return E_POINTER;
+            off += take;
+            bool any_inflight = false;
             {
                 tt::ScopedLock l(lock_);
-                auto it = inflight_.find(res.Id);
-                if (it != inflight_.end()) {
-                    j = it->second;
-                    inflight_.erase(it);
-                    /* done before lock_ goes: this thread may be terminated or suspended right there, and wake_waiters no longer
-                     * finds the request (bug: Close waited for ever) */
-                    tt::ScopedLock jl(j->mu);
-                    j->hr = res.Result;
-                    j->done = true;
-                    pthread_cond_signal(&j->cv);
-                }
+                any_inflight = !inflight_.empty();
             }
-            if (int ms = __atomic_load_n(&tt_ds_result_pause_ms, __ATOMIC_RELAXED)) usleep((useconds_t)ms * 1000u);
-            if (j) j->release();
+            if (!any_inflight) continue;
+            for (UINT32 i = 0; i < take; ++i) {
+                const auto &res = chunk[i];
+                Job *j = nullptr;
+                {
+                    tt::ScopedLock l(lock_);
+                    auto it = inflight_.find(res.Id);
+                    if (it != inflight_.end()) {
+                        j = it->second;
+                        inflight_.erase(it);
+                        /* done before lock_ goes: this thread may be terminated or suspended right there, and wake_waiters no longer
+                         * finds the request (bug: Close waited for ever) */
+                        tt::ScopedLock jl(j->mu);
+                        j->hr = res.Result;
+                        j->done = true;
+                        pthread_cond_signal(&j->cv);
+                    }
+                }
+                if (int ms = __atomic_load_n(&tt_ds_result_pause_ms, __ATOMIC_RELAXED)) usleep((useconds_t)ms * 1000u);
+                if (j) j->release();
+            }
         }
         return S_OK;
     }

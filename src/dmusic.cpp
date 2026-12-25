@@ -27,6 +27,7 @@
 #include "titania.h"
 #include "util/ascii.h"
 #include "util/endian.h"
+#include "util/fd_io.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/call_refs.h"
@@ -7858,25 +7859,9 @@ class DirectMusicLoaderObj final : public DMComBase<DirectMusicLoaderObj, IDirec
         std::string utf8 = tt_u16_to_utf8(candidate);
         char *unix_path = tt_win_to_unix(utf8.c_str());
         if (!unix_path) return false;
-        int fd = open(unix_path, O_RDONLY | O_CLOEXEC);
+        bool ok = tt_read_regular_file(unix_path, out, 32u * 1024u * 1024u);
         free(unix_path);
-        if (fd < 0) return false;
-        struct stat st = {};
-        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > 32u * 1024u * 1024u) {
-            close(fd);
-            return false;
-        }
-        out.resize((size_t)st.st_size);
-        size_t got = 0;
-        while (got < out.size()) {
-            ssize_t r = read(fd, out.data() + got, out.size() - got);
-            if (r < 0 && errno == EINTR) continue;
-            if (r <= 0) break;
-            got += (size_t)r;
-        }
-        close(fd);
-        out.resize(got);
-        return true;
+        return ok;
     }
 
 public:

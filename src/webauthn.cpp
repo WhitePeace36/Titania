@@ -16,6 +16,7 @@
 #include "com.h"
 #include "util/ascii.h"
 #include "util/endian.h"
+#include "util/fd_io.h"
 #include "util/flock_ns.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
@@ -529,8 +530,17 @@ struct vault_lock {
     bool locked = false;
     explicit vault_lock(const std::string &path)
     {
-        fd = open((path + ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
-        if (fd >= 0 && tt_flock_lock_ns_for(fd, LOCK_EX, 1000) == 0) locked = true;
+        do { fd = open((path + ".lock").c_str(), O_RDWR | O_CREAT | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW, 0600); }
+        while (fd < 0 && errno == EINTR);
+        if (fd >= 0) {
+            struct stat st = {};
+            if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+                close(fd);
+                fd = -1;
+            } else if (tt_flock_lock_ns_for(fd, LOCK_EX, 1000) == 0) {
+                locked = true;
+            }
+        }
     }
     ~vault_lock()
     {
@@ -546,22 +556,9 @@ static const BYTE kVaultMagic[4] = { 'T', 'T', 'W', 'A' };
 bool vault_load(const std::string &path, std::vector<stored_cred> &out)
 {
     out.clear();
-    int fd;
-    do { fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW); } while (fd < 0 && errno == EINTR);
-    if (fd < 0) return errno == ENOENT;
-    struct stat st = {};
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > (16ll << 20)) { close(fd); return false; }
     std::vector<BYTE> enc;
-    BYTE buf[16384];
-    ssize_t k;
-    for (;;) {
-        k = read(fd, buf, sizeof buf);
-        if (k < 0 && errno == EINTR) continue;
-        if (k <= 0) break;
-        enc.insert(enc.end(), buf, buf + k);
-    }
-    close(fd);
-    if (k < 0) return false;
+    if (!tt_read_regular_file(path.c_str(), enc, 16u << 20, /*nofollow=*/true))
+        return errno == ENOENT;
     if (enc.empty()) return true;
     if (enc.size() < 32 || memcmp(enc.data(), kVaultMagic, 4) != 0) return false;
     std::vector<BYTE> plain;

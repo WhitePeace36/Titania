@@ -13900,3 +13900,13 @@ src/ntdll_crt.cpp                    ^test_sib_nonlaa_core_1440\b
 src/dxva2.cpp                        ^test_sib_nonlaa_core_1440\b
 src/dwrite.cpp                       ^test_sib_nonlaa_core_1440\b
 tests/test_sib_nonlaa_core_1440.c    ^test_sib_nonlaa_core_1440\b
+# test_sib_io_fifo_1440: SIB-IO-1/2/3/9, SIB-ACP-2, LT-C1-04, LT-C2-04/07, SIB-OOM-3/4
+src/avifil32.cpp                     ^test_sib_io_fifo_1440\b
+src/dmusic.cpp                       ^test_sib_io_fifo_1440\b
+src/esent.cpp                        ^test_sib_io_fifo_1440\b
+src/mscms.cpp                        ^test_sib_io_fifo_1440\b
+src/webauthn.cpp                     ^test_sib_io_fifo_1440\b
+src/wer.cpp                          ^test_sib_io_fifo_1440\b
+src/directml.cpp                     ^test_sib_io_fifo_1440\b
+src/dstorage.cpp                     ^test_sib_io_fifo_1440\b
+tests/test_sib_io_fifo_1440.c        ^test_sib_io_fifo_1440\b

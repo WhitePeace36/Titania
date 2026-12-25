@@ -9,8 +9,10 @@
  */
 #include "titania.h"
 #include "util/endian.h"
+#include "util/fd_io.h"
 #include "util/file_save.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include "com.h"
 #include <sys/stat.h>
@@ -347,18 +349,7 @@ std::string basename_win(const std::string &s)
 
 bool read_file_raw(const char *path, std::vector<BYTE> &out)
 {
-    FILE *f = fopen(path, "rbe");
-    if (!f) return false;
-    fseek(f, 0, SEEK_END);
-    long n = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    bool ok = n > 128 && n <= 64 * 1024 * 1024;
-    if (ok) {
-        out.resize((size_t)n);
-        ok = fread(out.data(), 1, (size_t)n, f) == (size_t)n;
-    }
-    fclose(f);
-    return ok;
+    return tt_read_regular_file(path, out, 64u * 1024u * 1024u) && out.size() > 128;
 }
 
 bool write_file_raw(const char *path, const std::vector<BYTE> &data)
@@ -537,13 +528,11 @@ char *srgb_path(bool create_dirs = true)
     struct stat st;
     bool need_write = (stat(p.c_str(), &st) != 0);
     bool upgrade_v4 = false;
-    if (!need_write && st.st_size >= 12) {
-        int fd = open(p.c_str(), O_RDONLY | O_CLOEXEC);
+    if (!need_write && S_ISREG(st.st_mode) && st.st_size >= 12) {
+        int fd = tt_open_regular_ro(p.c_str());
         if (fd >= 0) {
             BYTE hdr[12] = {};
-            ssize_t nr;
-            do { nr = read(fd, hdr, sizeof hdr); } while (nr < 0 && errno == EINTR);
-            if (nr == (ssize_t)sizeof hdr && memcmp(hdr + 4, "lcms", 4) == 0 && hdr[8] >= 4) {
+            if (tt_read_all_fd(fd, hdr, sizeof hdr) && memcmp(hdr + 4, "lcms", 4) == 0 && hdr[8] >= 4) {
                 need_write = true;
                 upgrade_v4 = true;
             }
@@ -1436,13 +1425,19 @@ static WINAPI HANDLE tt_OpenColorProfileW(const PROFILE_ *pr, DWORD access, DWOR
 
 static WINAPI HANDLE tt_OpenColorProfileA(const PROFILE_ *pr, DWORD access, DWORD share, DWORD create)
 {
-    if (!pr || !tt_mem_readable(pr, sizeof(*pr))) {
+    PROFILE_ pcopy{};
+    if (!pr || !tt_peek_copy(&pcopy, pr, sizeof(pcopy))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
-    if (pr->dwType != PROFILE_FILENAME_) return tt_OpenColorProfileW(pr, access, share, create);
-    if (!pr->pProfileData) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    WCHAR *w = tt_acp2w((const char *)pr->pProfileData, -1);
+    if (pcopy.dwType != PROFILE_FILENAME_) return tt_OpenColorProfileW(&pcopy, access, share, create);
+    if (!pcopy.pProfileData) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    std::string aname;
+    if (!tt_read_guest_astr((const char *)pcopy.pProfileData, aname, 32768)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    WCHAR *w = tt_acp2w(aname.c_str(), (int)aname.size());
     if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     PROFILE_ p2 = { PROFILE_FILENAME_, w, (DWORD)(tt_wcslen(w) + 1) * 2 };
     HANDLE h = tt_OpenColorProfileW(&p2, access, share, create);
@@ -2054,7 +2049,8 @@ static WINAPI BOOL tt_DisassociateColorProfileFromDeviceA(LPCSTR machine, LPCSTR
 static WINAPI BOOL tt_EnumColorProfilesW(LPCWSTR machine, ENUMTYPEW_ *record, BYTE *buf, DWORD *size, DWORD *number)
 {
     if (machine) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
-    if (!record || !tt_mem_readable(record, sizeof(*record)) || record->dwSize != sizeof(*record) ||
+    ENUMTYPEW_ wrec{};
+    if (!record || !tt_peek_copy(&wrec, record, sizeof(wrec)) || wrec.dwSize != sizeof(wrec) ||
         !size || !tt_mem_writable(size, sizeof(*size))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -2063,7 +2059,17 @@ static WINAPI BOOL tt_EnumColorProfilesW(LPCWSTR machine, ENUMTYPEW_ *record, BY
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    std::vector<std::string> found = collect_matching_profiles(*record);
+    std::u16string wdev;
+    if ((wrec.dwFields & ET_DEVICENAME_) && wrec.pDeviceName) {
+        if (!tt_read_guest_wstr(wrec.pDeviceName, wdev, 32768)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        wrec.pDeviceName = (const WCHAR *)wdev.c_str();
+    } else {
+        wrec.pDeviceName = nullptr;
+    }
+    std::vector<std::string> found = collect_matching_profiles(wrec);
     std::vector<WCHAR> multi;
     for (const auto &fn : found) {
         WCHAR *w = tt_a2w(fn.c_str(), -1, 65001);
@@ -2088,7 +2094,8 @@ static WINAPI BOOL tt_EnumColorProfilesW(LPCWSTR machine, ENUMTYPEW_ *record, BY
 
 static WINAPI BOOL tt_EnumColorProfilesA(LPCSTR machine, ENUMTYPEA_ *record, BYTE *buf, DWORD *size, DWORD *number)
 {
-    if (!record || !tt_mem_readable(record, sizeof(*record)) || record->dwSize != sizeof(*record) ||
+    ENUMTYPEA_ arec{};
+    if (!record || !tt_peek_copy(&arec, record, sizeof(arec)) || arec.dwSize != sizeof(arec) ||
         !size || !tt_mem_writable(size, sizeof(*size))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -2098,10 +2105,24 @@ static WINAPI BOOL tt_EnumColorProfilesA(LPCSTR machine, ENUMTYPEA_ *record, BYT
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    ENUMTYPEW_ wrec;
-    memcpy(&wrec, record, sizeof(wrec));
-    WCHAR *wdev = (record->dwFields & ET_DEVICENAME_) && record->pDeviceName ? tt_acp2w(record->pDeviceName, -1) : nullptr;
-    wrec.pDeviceName = wdev;
+    ENUMTYPEW_ wrec{};
+    static_assert(sizeof(ENUMTYPEW_) == sizeof(ENUMTYPEA_));
+    memcpy(&wrec, &arec, sizeof(wrec));
+    wrec.pDeviceName = nullptr;
+    WCHAR *wdev = nullptr;
+    if ((arec.dwFields & ET_DEVICENAME_) && arec.pDeviceName) {
+        std::string adev;
+        if (!tt_read_guest_astr(arec.pDeviceName, adev, 32768)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        wdev = tt_acp2w(adev.c_str(), (int)adev.size());
+        if (!wdev) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        wrec.pDeviceName = wdev;
+    }
     std::vector<std::string> found = collect_matching_profiles(wrec);
     free(wdev);
     std::vector<char> multi;

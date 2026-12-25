@@ -1457,12 +1457,15 @@ public:
         return ret;
     }
 
+    static constexpr UINT32 kMaxOperatorCount = 65536u;
+
     HRESULT WINAPI Reset(UINT32 operatorCount, IDMLCompiledOperator *const *operators) override
     {
         if (operatorCount > 0 && (!operators || !tt_probe_read_array(operators, operatorCount, sizeof(void *))))
             return E_INVALIDARG;
+        if (operatorCount > kMaxOperatorCount) return E_OUTOFMEMORY;
         std::vector<tt::ComPtr<DmlCompiledOperator>> next;
-        next.reserve(operatorCount);
+        next.reserve(std::min<UINT32>(operatorCount, 256u));
         for (UINT32 i = 0; i < operatorCount; ++i) {
             IDMLCompiledOperator *raw = nullptr;
             memcpy(&raw, operators + i, sizeof(raw));
@@ -1497,12 +1500,14 @@ class DmlBindingTable final : public tt::LiveCom<DmlBindingTable, IDMLBindingTab
     BoundSlot                temp_;
     BoundSlot                persistent_;
 
+    static constexpr UINT32 kMaxBindingCount = 65536u;
+
     static void parse_bindings(UINT32 count, const DML_BINDING_DESC *descs, std::vector<BoundSlot> &out)
     {
         out.clear();
-        if (count == 0 || !descs || !tt_probe_read_array(descs, count, sizeof(DML_BINDING_DESC)))
+        if (count == 0 || count > kMaxBindingCount || !descs || !tt_probe_read_array(descs, count, sizeof(DML_BINDING_DESC)))
             return;
-        out.reserve(count);
+        out.reserve(std::min<UINT32>(count, 256u));
         for (UINT32 i = 0; i < count; ++i) {
             DML_BINDING_DESC d = {};
             memcpy(&d, descs + i, sizeof(d));

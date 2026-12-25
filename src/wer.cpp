@@ -7,6 +7,7 @@
  */
 #include "titania.h"
 #include "util/dir_rm.h"
+#include "util/fd_io.h"
 #include "util/guid.h"
 #include "util/locked_copy.h"
 #include <algorithm>
@@ -392,17 +393,8 @@ bool read_report_key(const WCHAR *key, std::string &out)
 /* Report.wer: "Key=Value" lines, UTF-16LE with a BOM (Windows writes it so) or UTF-8; keys lowercased */
 bool parse_report_wer(const std::string &path, std::unordered_map<std::string, std::u16string> &kv)
 {
-    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) return false;
     std::string raw;
-    char buf[8192];
-    for (;;) {
-        ssize_t r = read(fd, buf, sizeof buf);
-        if (r < 0 && errno == EINTR) continue;
-        if (r <= 0 || raw.size() >= (4u << 20)) break;
-        raw.append(buf, (size_t)r);
-    }
-    close(fd);
+    if (!tt_read_regular_file(path.c_str(), raw, 4u << 20, /*nofollow=*/true)) return false;
     std::u16string text;
     if (raw.size() >= 2 && (unsigned char)raw[0] == 0xFF && (unsigned char)raw[1] == 0xFE) {
         for (size_t i = 2; i + 1 < raw.size(); i += 2)

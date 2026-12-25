@@ -8,7 +8,9 @@
  */
 #include "titania.h"
 #include "rpc_server_flag.h"
+#include "util/code_ptr.h"
 #include "util/completing.h"
+#include "util/fd_io.h"
 #include "util/flock_ns.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
@@ -561,8 +563,10 @@ static int open_null() { return open("/dev/null", O_RDWR | O_CLOEXEC); }
     for (int tries = 0;; tries++) {
         do fd = open(path.c_str(), (op == LOCK_SH ? O_RDONLY : O_RDWR) | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
         while (fd < 0 && errno == EINTR);
-        if (fd < 0 && errno != ENOENT && op != LOCK_SH)   /* (a write-protected file can be locked too) */
-            fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+        if (fd < 0 && errno != ENOENT && op != LOCK_SH) { /* (a write-protected file can be locked too) */
+            do fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+            while (fd < 0 && errno == EINTR);
+        }
         if (fd < 0) return errno == ENOENT || errno == ENOTDIR ? JET_errFileNotFound : jet_err_from_errno(errno);
         if (on_smb(fd)) {
             close(fd);
@@ -583,7 +587,8 @@ static int open_null() { return open("/dev/null", O_RDWR | O_CLOEXEC); }
 static void db_file_unlock(int &fd)
 {
     if (fd < 0) return;
-    flock(fd, LOCK_UN);   /* also for a child that is between fork and exec */
+    int r;
+    do { r = flock(fd, LOCK_UN); } while (r < 0 && errno == EINTR); /* also for a child that is between fork and exec */
     close(fd);
     fd = -1;
 }
@@ -615,7 +620,7 @@ static void db_io_release(const std::shared_ptr<DbIoState> &io)
     int fd = -1;
     for (int tries = 0; fd < 0 && tries < 16; tries++) {
         tmp = path + ".tt-tmp." + std::to_string(getpid()) + "." + std::to_string(seq.fetch_add(1));
-        fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+        do { fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666); } while (fd < 0 && errno == EINTR);
         if (fd < 0 && errno != EEXIST) return jet_err_from_errno(errno);
     }
     if (fd < 0) return JET_errDiskIO;
@@ -626,7 +631,11 @@ static void db_io_release(const std::shared_ptr<DbIoState> &io)
         else if (n < 0 && errno == EINTR) continue;
         else err = n < 0 ? errno : EIO;
     }
-    if (!err && fdatasync(fd) != 0) err = errno;
+    if (!err) {
+        int r;
+        do { r = fdatasync(fd); } while (r < 0 && errno == EINTR);
+        if (r != 0) err = errno;
+    }
     if (held && !on_smb(fd)) {
         (void)tt_flock_eintr_blocked(fd, LOCK_EX | LOCK_NB);   /* before others can see it by its name */
     } else {
@@ -660,9 +669,14 @@ static void db_io_release(const std::shared_ptr<DbIoState> &io)
     }
     /* make the rename itself durable; failure here leaves a consistent file either way */
     size_t slash = path.rfind('/');
-    int dfd = open(slash == std::string::npos ? "." : slash == 0 ? "/" : path.substr(0, slash).c_str(),
-                   O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dfd >= 0) { fsync(dfd); close(dfd); }
+    int dfd;
+    do { dfd = open(slash == std::string::npos ? "." : slash == 0 ? "/" : path.substr(0, slash).c_str(),
+                    O_RDONLY | O_DIRECTORY | O_CLOEXEC); } while (dfd < 0 && errno == EINTR);
+    if (dfd >= 0) {
+        int r;
+        do { r = fsync(dfd); } while (r < 0 && errno == EINTR);
+        close(dfd);
+    }
     return JET_errSuccess;
 }
 
@@ -3335,8 +3349,9 @@ static WINAPI LONG tt_JetGetDatabaseInfoA(ULONG_PTR sesid, ULONG dbid, void *pvR
     }
     memset(pvResult, 0, cbMax);
     if (infoLevel == 0 /* JET_DbInfoFilename */) {
-        if (db_path.size() + 1 > cbMax) return JET_errBufferTooSmall;
-        memcpy(pvResult, db_path.c_str(), db_path.size() + 1);
+        std::string acp = tt_u16_to_acp(tt_utf8_to_u16(db_path));
+        if (acp.size() + 1 > cbMax) return JET_errBufferTooSmall;
+        memcpy(pvResult, acp.c_str(), acp.size() + 1);
     } else if (cbMax >= sizeof(ULONG)) {
         ULONG val = (infoLevel == 10 /* JET_DbInfoPageSize */) ? 8192u : 1u;
         memcpy(pvResult, &val, sizeof(ULONG));
@@ -3872,8 +3887,9 @@ static WINAPI LONG tt_JetGetCurrentIndexA(ULONG_PTR sesid, ULONG_PTR tableid, ch
         if (cit == g_cursors.end() || cit->second->sesid != sesid) return JET_errInvalidTableId;
         idx_name = cit->second->current_index;
     }
-    if (idx_name.size() + 1 > cbMax) return JET_errBufferTooSmall;
-    memcpy(szIndexName, idx_name.c_str(), idx_name.size() + 1);
+    std::string acp = tt_u16_to_acp(tt_utf8_to_u16(idx_name));
+    if (acp.size() + 1 > cbMax) return JET_errBufferTooSmall;
+    memcpy(szIndexName, acp.c_str(), acp.size() + 1);
     return JET_errSuccess;
 }
 
@@ -4658,8 +4674,9 @@ static WINAPI LONG tt_JetGetTableInfoA(ULONG_PTR sesid, ULONG_PTR tableid, void 
     }
     memset(pvResult, 0, cbMax);
     if (infoLevel == 1) {
-        if (tname.size() + 1 > cbMax) return JET_errBufferTooSmall;
-        memcpy(pvResult, tname.c_str(), tname.size() + 1);
+        std::string acp = tt_u16_to_acp(tt_utf8_to_u16(tname));
+        if (acp.size() + 1 > cbMax) return JET_errBufferTooSmall;
+        memcpy(pvResult, acp.c_str(), acp.size() + 1);
     } else if (infoLevel == 2 && cbMax >= sizeof(ULONG)) {
         memcpy(pvResult, &dbid, sizeof(ULONG));
     }
@@ -4790,30 +4807,24 @@ static bool read_guest_wstr_ese(const WCHAR *ws, std::string &out)
 
 static bool copy_host_file_atomic(const std::string &src_path, const std::string &dst_path, LONG &out_err)
 {
-    int fd = open(src_path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        out_err = (errno == ENOENT) ? JET_errFileNotFound : jet_err_from_errno(errno);
-        return false;
-    }
     struct stat st{};
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-        int e = errno;
-        close(fd);
-        out_err = S_ISDIR(st.st_mode) ? JET_errInvalidParameter : jet_err_from_errno(e);
+    int fd = tt_open_regular_ro(src_path.c_str(), &st);
+    if (fd < 0) {
+        if (errno == ENOENT) out_err = JET_errFileNotFound;
+        else if (errno == EISDIR) out_err = JET_errInvalidParameter;
+        else out_err = jet_err_from_errno(errno);
         return false;
     }
-    if ((uint64_t)st.st_size > (uint64_t)kMaxDbFileBytes) {
+    if (st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)kMaxDbFileBytes) {
         close(fd);
         out_err = JET_errOutOfMemory;
         return false;
     }
     std::vector<BYTE> data((size_t)st.st_size);
-    size_t off = 0;
-    while (off < data.size()) {
-        ssize_t n = read(fd, data.data() + off, data.size() - off);
-        if (n > 0) off += (size_t)n;
-        else if (n < 0 && errno == EINTR) continue;
-        else { close(fd); out_err = JET_errDiskIO; return false; }
+    if (!tt_read_all_fd(fd, data.data(), data.size())) {
+        close(fd);
+        out_err = JET_errDiskIO;
+        return false;
     }
     close(fd);
     out_err = write_file_atomic(dst_path, data);
@@ -5021,7 +5032,7 @@ static LONG jet_backup_impl(ULONG_PTR inst_h, bool allow_default, const WCHAR *s
 {
     (void)grbit;
     if (!allow_default && inst_h == 0) return JET_errInvalidParameter;
-    if (pfnStatus && !tt_mem_readable((const void *)pfnStatus, 1))
+    if (pfnStatus && !tt_code_callable((const void *)pfnStatus))
         return JET_errInvalidParameter;
     std::string bpath_utf8;
     if (!szBackupPath || !read_guest_wstr_ese(szBackupPath, bpath_utf8) || bpath_utf8.empty())
@@ -5243,11 +5254,12 @@ static LONG jet_open_file_impl(ULONG_PTR inst_h, bool check_inst, const WCHAR *s
     if (!up) return JET_errFileNotFound;
     std::string upath(up);
     free(up);
-    int fd = open(upath.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return errno == ENOENT ? JET_errFileNotFound : jet_err_from_errno(errno);
     struct stat st{};
-    if (fstat(fd, &st) != 0) { close(fd); return JET_errDiskIO; }
-    uint64_t fsz = (uint64_t)st.st_size;
+    int fd = tt_open_regular_ro(upath.c_str(), &st);
+    if (fd < 0) return errno == ENOENT ? JET_errFileNotFound : jet_err_from_errno(errno);
+    int fl = fcntl(fd, F_GETFL);
+    if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+    uint64_t fsz = st.st_size > 0 ? (uint64_t)st.st_size : 0;
     ULONG_PTR h = 0;
     {
         tt::ScopedLock lk(g_ese_lock);
@@ -5335,7 +5347,7 @@ static WINAPI LONG tt_JetCloseFile(ULONG_PTR hf) { return tt_JetCloseFileInstanc
 
 static LONG jet_restore_impl(ULONG_PTR inst_h, bool check_inst, const WCHAR *szSrc, const WCHAR *szDest, void *pfn)
 {
-    if (pfn && !tt_mem_readable((const void *)pfn, 1)) return JET_errInvalidParameter;
+    if (pfn && !tt_code_callable((const void *)pfn)) return JET_errInvalidParameter;
     std::string src_s, dst_s;
     if (!szSrc || !read_guest_wstr_ese(szSrc, src_s) || src_s.empty()) return JET_errInvalidParameter;
     if (szDest && !read_guest_wstr_ese(szDest, dst_s)) return JET_errInvalidParameter;
@@ -5352,7 +5364,8 @@ static LONG jet_restore_impl(ULONG_PTR inst_h, bool check_inst, const WCHAR *szS
     std::string src_dir(usrc);
     free(usrc);
     src_dir = strip_trailing_slashes_ese(src_dir);
-    int sdfd = open(src_dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int sdfd;
+    do { sdfd = open(src_dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (sdfd < 0 && errno == EINTR);
     if (sdfd < 0)
         return JET_errNoBackupDirectory;
     if (szDest && !dst_s.empty()) {
@@ -5627,7 +5640,7 @@ static WINAPI LONG tt_JetSnapshotStop(ULONG_PTR inst_h, ULONG grbit)
 static WINAPI LONG tt_JetCompactW(ULONG_PTR sesid, const WCHAR *szSrc, const WCHAR *szDst, void *pfn, void *pConv, ULONG grbit)
 {
     (void)pConv; (void)grbit;
-    if (pfn && !tt_mem_readable((const void *)pfn, 1)) return JET_errInvalidParameter;
+    if (pfn && !tt_code_callable((const void *)pfn)) return JET_errInvalidParameter;
     std::string src_s, dst_s;
     if (!szSrc || !szDst || !read_guest_wstr_ese(szSrc, src_s) || !read_guest_wstr_ese(szDst, dst_s) ||
         src_s.empty() || dst_s.empty()) return JET_errInvalidParameter;
@@ -5668,7 +5681,7 @@ static WINAPI LONG tt_JetCompactA(ULONG_PTR sesid, const char *szSrc, const char
 static WINAPI LONG tt_JetDefragment3W(ULONG_PTR sesid, ULONG dbid, const WCHAR *szTable, ULONG *pcPasses, ULONG *pcSec, ULONG csecMax, void *pfn, ULONG grbit)
 {
     (void)csecMax; (void)grbit;
-    if (pfn && !tt_mem_readable((const void *)pfn, 1)) return JET_errInvalidParameter;
+    if (pfn && !tt_code_callable((const void *)pfn)) return JET_errInvalidParameter;
     std::string tbl_s;
     if (szTable && !read_guest_wstr_ese(szTable, tbl_s)) return JET_errInvalidParameter;
     if (pcPasses && !tt_mem_writable(pcPasses, sizeof(ULONG))) return JET_errInvalidParameter;
@@ -5777,7 +5790,7 @@ static WINAPI LONG tt_JetDBUtilitiesA(void *pdbutil) { return tt_JetDBUtilitiesW
 static WINAPI LONG tt_JetDatabaseScan(ULONG_PTR sesid, ULONG dbid, ULONG *pcsecMax, ULONG csecSleep, void *pfn, ULONG grbit)
 {
     (void)csecSleep; (void)grbit;
-    if (pfn && !tt_mem_readable((const void *)pfn, 1)) return JET_errInvalidParameter;
+    if (pfn && !tt_code_callable((const void *)pfn)) return JET_errInvalidParameter;
     if (pcsecMax && !tt_mem_writable(pcsecMax, sizeof(ULONG))) return JET_errInvalidParameter;
     ULONG rows_checked = 0;
     {
