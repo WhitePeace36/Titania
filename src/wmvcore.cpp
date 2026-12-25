@@ -30,6 +30,8 @@
 #include "util/fd_sync.h"
 #include "util/file_save.h"
 #include "util/file_url.h"
+#include "util/locked_copy.h"
+#include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <errno.h>
@@ -591,6 +593,29 @@ template <class N> HRESULT copy_wstr(const std::string &s, WCHAR *buf, N *len)
     return S_OK;
 }
 
+static int wmv_ftruncate_eintr(int fd, off_t len)
+{
+    int r;
+    do { r = ftruncate(fd, len); } while (r < 0 && errno == EINTR);
+    return r;
+}
+
+static int wmv_open_regular_out(const char *path, int flags, mode_t mode)
+{
+    bool trunc = (flags & O_TRUNC) != 0;
+    int oflags = (flags & ~O_TRUNC) | O_NONBLOCK | O_CLOEXEC;
+    int fd;
+    do { fd = ::open(path, oflags, mode); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return -1;
+    struct stat st{};
+    if (fstat(fd, &st) != 0) { int e = errno; ::close(fd); errno = e; return -1; }
+    if (!S_ISREG(st.st_mode)) { ::close(fd); errno = S_ISDIR(st.st_mode) ? EISDIR : EINVAL; return -1; }
+    int fl = fcntl(fd, F_GETFL);
+    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+    if (trunc && wmv_ftruncate_eintr(fd, 0) != 0) { int e = errno; ::close(fd); errno = e; return -1; }
+    return fd;
+}
+
 /* ================================================================== media types */
 
 struct MediaType {
@@ -999,8 +1024,10 @@ public:
     {
         asf_rates = {};
         if (path && *path) {
-            int fd = ::open(path, O_RDONLY | O_CLOEXEC);
-            if (fd >= 0) {
+            int fd = tt_open_regular_ro(path);
+            if (fd < 0) {
+                if (errno == EISDIR || errno == EINVAL) return NS_E_UNRECOGNIZED_STREAM_TYPE;
+            } else {
                 std::vector<BYTE> buf(65536);
                 ssize_t r;
                 do { r = ::read(fd, buf.data(), buf.size()); } while (r < 0 && errno == EINTR);
@@ -1148,18 +1175,11 @@ public:
         s.type_hr = hr < 0 ? (s.video ? NS_E_VIDEO_CODEC_NOT_INSTALLED : NS_E_AUDIO_CODEC_NOT_INSTALLED) : S_OK;
         return s.type_hr;
     }
-    HRESULT set_output(DWORD o, IWMOutputMediaProps_ *props)
+    HRESULT set_output_type(DWORD o, const MediaType &t)
     {
         WmStream *s = by_output(o);
-        if (!s || !props) return E_INVALIDARG;
-        DWORD size = 0;
-        HRESULT hr = props->GetMediaType(nullptr, &size);
-        if (hr < 0) return hr;
-        if (size < sizeof(WM_MEDIA_TYPE_) || size > (1u << 20)) return E_INVALIDARG;
-        std::vector<uint64_t> buf((size + 7) / 8);
-        if ((hr = props->GetMediaType((WM_MEDIA_TYPE_ *)buf.data(), &size)) < 0) return hr;
-        MediaType t;
-        t.set(*(WM_MEDIA_TYPE_ *)buf.data());
+        if (!s) return E_INVALIDARG;
+        HRESULT hr;
         if ((hr = check_output(*s, t, async)) < 0) return hr;
         MediaType old = s->output;
         s->output = t;
@@ -1314,9 +1334,9 @@ public:
         IMFMediaBuffer_ *mb = nullptr;
         if (r.smp->ConvertToContiguousBuffer(&mb) < 0 || !mb) return E_FAIL;
         if (!f.rgb && !a) {   /* no copy */
-            Buffer *b = new Buffer(mb);
+            Buffer *b = new (std::nothrow) Buffer(mb);
             mb->Release();
-            if (!b->ok()) { b->Release(); return E_OUTOFMEMORY; }
+            if (!b || !b->ok()) { if (b) b->Release(); return E_OUTOFMEMORY; }
             *out = b;
             return S_OK;
         }
@@ -1329,7 +1349,7 @@ public:
         INSSBuffer_ *b = nullptr;
         HRESULT hr;
         if (a) hr = a->fn(a->ctx, f, r, size, &b);
-        else { Buffer *own = new Buffer(size); hr = own->ok() ? S_OK : E_OUTOFMEMORY; b = own; }
+        else { Buffer *own = new (std::nothrow) Buffer(size); hr = (own && own->ok()) ? S_OK : E_OUTOFMEMORY; b = own; }
         if (b) refs.hold(b, [](void *p) { tt::com_release_safe(static_cast<INSSBuffer_ *>(p)); });
         BYTE *dst = nullptr; DWORD cap = 0;
         if (hr >= 0) {
@@ -1361,41 +1381,70 @@ public:
         return hr;
     }
 
-    /* ---- output settings ---- */
+    /* ---- output settings (takes lock internally; never touches guest memory under lock) ---- */
     HRESULT get_setting(DWORD o, const WCHAR *name, int *type, BYTE *value, WORD *len)
     {
-        if (!is_open()) return E_UNEXPECTED_;
-        WmStream *s = by_output(o);
-        if (!s || !name || !type || !len) return E_INVALIDARG;
-        tt::U8 n(name);
-        for (size_t k = 0; k < NSETTINGS; k++) {
-            const SettingDef &d = setting_defs[k];
-            if (strcmp(d.name, n.c_str())) continue;
+        if (!name || !type || !len) {
+            tt::ScopedLock l(lock);
+            return is_open() ? E_INVALIDARG : E_UNEXPECTED_;
+        }
+        if (!tt_mem_writable(type, sizeof(*type)) || !tt_mem_writable(len, sizeof(*len))) return E_POINTER;
+        size_t nlen = 0;
+        if (!tt_safe_cwcsnlen(name, 256, &nlen)) return E_POINTER;
+        WORD cap = *len;
+        asm volatile("" : "+r"(cap));
+        if (value && cap && !tt_mem_writable(value, cap)) return E_POINTER;
+        std::string key = tt::U8(name).c_str();
+        int dtype = 0;
+        WORD sz = 0;
+        DWORD val = 0;
+        {
+            tt::ScopedLock l(lock);
+            if (!is_open()) return E_UNEXPECTED_;
+            WmStream *s = by_output(o);
+            if (!s) return E_INVALIDARG;
+            size_t found = NSETTINGS;
+            for (size_t k = 0; k < NSETTINGS; k++) {
+                if (!strcmp(setting_defs[k].name, key.c_str())) { found = k; break; }
+            }
+            if (found == NSETTINGS) return E_INVALIDARG;
+            const SettingDef &d = setting_defs[found];
             HRESULT ahr = setting_access_hr(s->video ? d.get_v : d.get_a, async);
             if (ahr < 0) return ahr;
-            WORD sz = setting_size(d.type);
-            if (value && *len < sz) { *len = sz; return ASF_E_BUFFERTOOSMALL; }
-            *type = d.type;
-            *len = sz;
-            if (value) { if (sz == 2) { WORD w = (WORD)s->settings[k]; memcpy(value, &w, 2); } else memcpy(value, &s->settings[k], 4); }
-            return S_OK;
+            dtype = d.type;
+            sz = setting_size(d.type);
+            val = s->settings[found];
         }
-        return E_INVALIDARG;
+        if (value && cap < sz) { *len = sz; return ASF_E_BUFFERTOOSMALL; }
+        *type = dtype;
+        *len = sz;
+        if (value) { if (sz == 2) { WORD w = (WORD)val; memcpy(value, &w, 2); } else memcpy(value, &val, 4); }
+        return S_OK;
     }
     HRESULT set_setting(DWORD o, const WCHAR *name, int type, const BYTE *value, WORD len)
     {
+        if (!name || !value) {
+            tt::ScopedLock l(lock);
+            return is_open() ? E_INVALIDARG : E_UNEXPECTED_;
+        }
+        size_t nlen = 0;
+        if (!tt_safe_cwcsnlen(name, 256, &nlen)) return E_POINTER;
+        if (len && !tt_mem_readable(value, len)) return E_POINTER;
+        std::string key = tt::U8(name).c_str();
+        DWORD v4 = 0; WORD v2 = 0;
+        if (len >= 2) memcpy(&v2, value, 2);
+        if (len >= 4) memcpy(&v4, value, 4);
+        tt::ScopedLock l(lock);
         if (!is_open()) return E_UNEXPECTED_;
         WmStream *s = by_output(o);
-        if (!s || !name || !value) return E_INVALIDARG;
-        tt::U8 n(name);
+        if (!s) return E_INVALIDARG;
         for (size_t k = 0; k < NSETTINGS; k++) {
             const SettingDef &d = setting_defs[k];
-            if (strcmp(d.name, n.c_str())) continue;
+            if (strcmp(d.name, key.c_str())) continue;
             HRESULT ahr = setting_access_hr(s->video ? d.set_v : d.set_a, async);
             if (ahr < 0) return ahr;
             if (type != d.type || len < setting_size(d.type)) return E_INVALIDARG;
-            if (len == 2 || d.type == T_WORD) { WORD w; memcpy(&w, value, 2); s->settings[k] = w; }
-            else memcpy(&s->settings[k], value, 4);
+            s->settings[k] = (len == 2 || d.type == T_WORD) ? (DWORD)v2 : v4;
             return S_OK;
         }
         return E_INVALIDARG;
@@ -1658,11 +1707,13 @@ public:
     {
         if (!count || !tt_mem_writable(count, sizeof(*count))) return E_INVALIDARG;
         WORD cap = *count;
+        asm volatile("" : "+r"(cap));
         if (arr && cap && !tt_mem_writable(arr, (size_t)cap * sizeof(WORD))) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (arr && cap < streams_.size()) { *count = (WORD)streams_.size(); return ASF_E_BUFFERTOOSMALL; }
-        *count = (WORD)streams_.size();
-        if (arr && !streams_.empty()) memcpy(arr, streams_.data(), streams_.size() * sizeof(WORD));
+        std::vector<WORD> snap;
+        { tt::ScopedLock l(lock_); snap = streams_; }
+        if (arr && cap < snap.size()) { *count = (WORD)snap.size(); return ASF_E_BUFFERTOOSMALL; }
+        *count = (WORD)snap.size();
+        if (arr && !snap.empty()) memcpy(arr, snap.data(), snap.size() * sizeof(WORD));
         return S_OK;
     }
     HRESULT WINAPI AddStream(WORD num) override
@@ -1683,8 +1734,7 @@ public:
     HRESULT WINAPI GetType(GUID *t) override
     {
         if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        *t = type_;
+        *t = tt::locked_copy(lock_, type_);
         return S_OK;
     }
     HRESULT WINAPI SetType(const GUID &t) override
@@ -1710,11 +1760,13 @@ public:
     {
         if (!count || !tt_mem_writable(count, sizeof(*count))) return E_INVALIDARG;
         WORD cap = *count;
+        asm volatile("" : "+r"(cap));
         if (arr && cap && !tt_mem_writable(arr, (size_t)cap * sizeof(WORD))) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (arr && cap < streams_.size()) { *count = (WORD)streams_.size(); return ASF_E_BUFFERTOOSMALL; }
-        *count = (WORD)streams_.size();
-        if (arr && !streams_.empty()) memcpy(arr, streams_.data(), streams_.size() * sizeof(WORD));
+        std::vector<WORD> snap;
+        { tt::ScopedLock l(lock_); snap = streams_; }
+        if (arr && cap < snap.size()) { *count = (WORD)snap.size(); return ASF_E_BUFFERTOOSMALL; }
+        *count = (WORD)snap.size();
+        if (arr && !snap.empty()) memcpy(arr, snap.data(), snap.size() * sizeof(WORD));
         return S_OK;
     }
     HRESULT WINAPI AddStream(WORD num) override
@@ -1735,8 +1787,7 @@ public:
     HRESULT WINAPI GetType(GUID *t) override
     {
         if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        *t = type_;
+        *t = tt::locked_copy(lock_, type_);
         return S_OK;
     }
     HRESULT WINAPI SetType(const GUID &t) override
@@ -1751,8 +1802,9 @@ public:
     HRESULT WINAPI GetBandwidth(DWORD *br, DWORD *buf) override
     {
         if (!br || !buf || !tt_mem_writable(br, sizeof(*br)) || !tt_mem_writable(buf, sizeof(*buf))) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        *br = bitrate_; *buf = buffer_;
+        DWORD br_v = 0, buf_v = 0;
+        { tt::ScopedLock l(lock_); br_v = bitrate_; buf_v = buffer_; }
+        *br = br_v; *buf = buf_v;
         return S_OK;
     }
     HRESULT WINAPI SetBandwidth(DWORD br, DWORD buf) override
@@ -1773,11 +1825,13 @@ public:
     {
         if (!count || !tt_mem_writable(count, sizeof(*count))) return E_INVALIDARG;
         WORD cap = *count;
+        asm volatile("" : "+r"(cap));
         if (arr && cap && !tt_mem_writable(arr, (size_t)cap * sizeof(*arr))) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (arr && cap < recs_.size()) { *count = (WORD)recs_.size(); return ASF_E_BUFFERTOOSMALL; }
-        *count = (WORD)recs_.size();
-        if (arr && !recs_.empty()) memcpy(arr, recs_.data(), recs_.size() * sizeof(*arr));
+        std::vector<WM_STREAM_PRIORITY_RECORD_> snap;
+        { tt::ScopedLock l(lock_); snap = recs_; }
+        if (arr && cap < snap.size()) { *count = (WORD)snap.size(); return ASF_E_BUFFERTOOSMALL; }
+        *count = (WORD)snap.size();
+        if (arr && !snap.empty()) memcpy(arr, snap.data(), snap.size() * sizeof(*arr));
         return S_OK;
     }
     HRESULT WINAPI SetPriorityRecords(WM_STREAM_PRIORITY_RECORD_ *arr, WORD count) override
@@ -1838,7 +1892,7 @@ public:
         tt::ScopedLock l(plock_);
         version_ = ver; storage_fmt_ = sf; name_ = name; desc_ = desc;
     }
-    HRESULT get_version(int *v) { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; tt::ScopedLock l(plock_); *v = version_; return S_OK; }
+    HRESULT get_version(int *v) { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; *v = tt::locked_copy(plock_, version_); return S_OK; }
     HRESULT get_name(WCHAR *name, DWORD *len)
     {
         if (!len || !tt_mem_writable(len, sizeof(*len))) return E_INVALIDARG;
@@ -1897,14 +1951,24 @@ public:
         { tt::ScopedLock l(plock_); rem = removed_core_streams_; }
         DWORD core_idx = 0;
         if (c_) {
-            tt::ScopedLock l(c_->lock);
-            for (const auto &s : c_->streams) {
-                if (std::find(rem.begin(), rem.end(), s.number) != rem.end()) continue;
-                if (core_idx == i) {
-                    *config = new (std::nothrow) StreamConfig(s);
-                    return *config ? S_OK : E_OUTOFMEMORY;
+            StreamConfig *sc = nullptr;
+            bool matched = false;
+            {
+                tt::ScopedLock l(c_->lock);
+                for (const auto &s : c_->streams) {
+                    if (std::find(rem.begin(), rem.end(), s.number) != rem.end()) continue;
+                    if (core_idx == i) {
+                        sc = new (std::nothrow) StreamConfig(s);
+                        matched = true;
+                        break;
+                    }
+                    core_idx++;
                 }
-                core_idx++;
+            }
+            if (matched) {
+                if (!sc) return E_OUTOFMEMORY;
+                *config = sc;
+                return S_OK;
             }
         }
         DWORD ei = i - core_idx;
@@ -1939,11 +2003,20 @@ public:
         }
         if (*config) return S_OK;
         if (c_ && !core_removed) {
-            tt::ScopedLock l(c_->lock);
-            WmStream *s = c_->by_number(n);
-            if (s) {
-                *config = new (std::nothrow) StreamConfig(*s);
-                return *config ? S_OK : E_OUTOFMEMORY;
+            StreamConfig *sc = nullptr;
+            bool matched = false;
+            {
+                tt::ScopedLock l(c_->lock);
+                WmStream *s = c_->by_number(n);
+                if (s) {
+                    sc = new (std::nothrow) StreamConfig(*s);
+                    matched = true;
+                }
+            }
+            if (matched) {
+                if (!sc) return E_OUTOFMEMORY;
+                *config = sc;
+                return S_OK;
             }
         }
         return NS_E_NO_STREAM;
@@ -2019,7 +2092,7 @@ public:
         *c = new (std::nothrow) StreamConfig(g);
         return *c ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT get_mutex_count(DWORD *n) { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_INVALIDARG; tt::ScopedLock l(plock_); *n = (DWORD)mutexes_.size(); return S_OK; }
+    HRESULT get_mutex_count(DWORD *n) { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_INVALIDARG; DWORD c = 0; { tt::ScopedLock l(plock_); c = (DWORD)mutexes_.size(); } *n = c; return S_OK; }
     HRESULT get_mutex(DWORD i, tt::IUnknown **me)
     {
         if (!me || !tt_mem_writable(me, sizeof(*me))) return E_INVALIDARG;
@@ -2057,10 +2130,10 @@ public:
         *me = new (std::nothrow) MutualExclusionObj;
         return *me ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT get_profile_id(GUID *id) { if (!id || !tt_mem_writable(id, sizeof(*id))) return E_INVALIDARG; tt::ScopedLock l(plock_); *id = id_; return S_OK; }
-    HRESULT get_storage_format(int *f) { if (!f || !tt_mem_writable(f, sizeof(*f))) return E_INVALIDARG; tt::ScopedLock l(plock_); *f = storage_fmt_; return S_OK; }
+    HRESULT get_profile_id(GUID *id) { if (!id || !tt_mem_writable(id, sizeof(*id))) return E_INVALIDARG; *id = tt::locked_copy(plock_, id_); return S_OK; }
+    HRESULT get_storage_format(int *f) { if (!f || !tt_mem_writable(f, sizeof(*f))) return E_INVALIDARG; *f = tt::locked_copy(plock_, storage_fmt_); return S_OK; }
     HRESULT set_storage_format(int f) { if (f != 0 && f != 1) return E_INVALIDARG; tt::ScopedLock l(plock_); storage_fmt_ = f; return S_OK; }
-    HRESULT get_bw_count(DWORD *n) { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_INVALIDARG; tt::ScopedLock l(plock_); *n = (DWORD)bw_shares_.size(); return S_OK; }
+    HRESULT get_bw_count(DWORD *n) { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_INVALIDARG; DWORD c = 0; { tt::ScopedLock l(plock_); c = (DWORD)bw_shares_.size(); } *n = c; return S_OK; }
     HRESULT get_bw(DWORD i, tt::IUnknown **bs)
     {
         if (!bs || !tt_mem_writable(bs, sizeof(*bs))) return E_INVALIDARG;
@@ -2277,11 +2350,13 @@ public:
     {
         if (!count) return E_INVALIDARG;
         if (!tt_mem_writable(count, sizeof(*count))) return E_POINTER;
-        tt::ScopedLock l(c_->lock);
-        if (!open_ok()) return NS_E_INVALID_REQUEST;
-        if (stream && !always_open_ && !c_->by_number(stream)) return E_INVALIDARG;
         WORD n = 0;
-        for (const auto &a : c_->attrs) if (a.stream == stream) n++;
+        {
+            tt::ScopedLock l(c_->lock);
+            if (!open_ok()) return NS_E_INVALID_REQUEST;
+            if (stream && !always_open_ && !c_->by_number(stream)) return E_INVALIDARG;
+            for (const auto &a : c_->attrs) if (a.stream == stream) n++;
+        }
         *count = n;
         return S_OK;
     }
@@ -2294,14 +2369,18 @@ public:
         asm volatile("" : "+r"(stream_val), "+r"(ncap), "+r"(vcap));
         if (name && ncap && !tt_mem_writable(name, (size_t)ncap * sizeof(WCHAR))) return E_POINTER;
         if (value && vcap && !tt_mem_writable(value, vcap)) return E_POINTER;
-        tt::ScopedLock l(c_->lock);
-        if (!open_ok()) return NS_E_INVALID_REQUEST;
-        const Attr *a = nth_stream_attr(stream_val, index);
-        if (!a) return E_INVALIDARG;
-        HRESULT hr = copy_wstr(a->name, name, &ncap);
+        Attr snap;
+        {
+            tt::ScopedLock l(c_->lock);
+            if (!open_ok()) return NS_E_INVALID_REQUEST;
+            const Attr *a = nth_stream_attr(stream_val, index);
+            if (!a) return E_INVALIDARG;
+            snap = *a;
+        }
+        HRESULT hr = copy_wstr(snap.name, name, &ncap);
         *name_len = ncap;
         if (hr < 0) return hr;
-        hr = value_out(*a, type, value, &vcap);
+        hr = value_out(snap, type, value, &vcap);
         *len = vcap;
         return hr;
     }
@@ -2315,11 +2394,15 @@ public:
         asm volatile("" : "+r"(stream_val), "+r"(vcap));
         if (value && vcap && !tt_mem_writable(value, vcap)) return E_POINTER;
         std::string key = tt::U8(name).c_str();
-        tt::ScopedLock l(c_->lock);
-        if (!open_ok()) return NS_E_INVALID_REQUEST;
-        const Attr *a = c_->find_attr(key.c_str(), stream_val);
-        if (!a) return ASF_E_NOTFOUND;
-        HRESULT hr = value_out(*a, type, value, &vcap);
+        Attr snap;
+        {
+            tt::ScopedLock l(c_->lock);
+            if (!open_ok()) return NS_E_INVALID_REQUEST;
+            const Attr *a = c_->find_attr(key.c_str(), stream_val);
+            if (!a) return ASF_E_NOTFOUND;
+            snap = *a;
+        }
+        HRESULT hr = value_out(snap, type, value, &vcap);
         *len = vcap;
         return hr;
     }
@@ -2345,9 +2428,13 @@ public:
     {
         if (!count) return E_INVALIDARG;
         if (!tt_mem_writable(count, sizeof(*count))) return E_POINTER;
-        tt::ScopedLock l(c_->lock);
-        if (!open_ok()) return NS_E_INVALID_REQUEST;
-        *count = (WORD)c_->markers.size();
+        WORD n = 0;
+        {
+            tt::ScopedLock l(c_->lock);
+            if (!open_ok()) return NS_E_INVALID_REQUEST;
+            n = (WORD)c_->markers.size();
+        }
+        *count = n;
         return S_OK;
     }
     HRESULT WINAPI GetMarker(WORD index, WCHAR *name, WORD *name_len, QWORD *time) override
@@ -2357,12 +2444,16 @@ public:
         WORD ncap = *name_len;
         asm volatile("" : "+r"(ncap));
         if (name && ncap && !tt_mem_writable(name, (size_t)ncap * sizeof(WCHAR))) return E_POINTER;
-        tt::ScopedLock l(c_->lock);
-        if (!open_ok()) return NS_E_INVALID_REQUEST;
-        if (index >= c_->markers.size()) return E_INVALIDARG;
-        HRESULT hr = copy_wstr(c_->markers[index].name, name, &ncap);
+        Marker m;
+        {
+            tt::ScopedLock l(c_->lock);
+            if (!open_ok()) return NS_E_INVALID_REQUEST;
+            if (index >= c_->markers.size()) return E_INVALIDARG;
+            m = c_->markers[index];
+        }
+        HRESULT hr = copy_wstr(m.name, name, &ncap);
         *name_len = ncap;
-        if (hr >= 0) *time = c_->markers[index].time;
+        if (hr >= 0) *time = m.time;
         return hr;
     }
     HRESULT WINAPI AddMarker(const WCHAR *name, QWORD time) override
@@ -2388,9 +2479,13 @@ public:
     {
         if (!count) return E_INVALIDARG;
         if (!tt_mem_writable(count, sizeof(*count))) return E_POINTER;
-        tt::ScopedLock l(c_->lock);
-        if (!open_ok()) return NS_E_INVALID_REQUEST;
-        *count = (WORD)c_->scripts.size();
+        WORD n = 0;
+        {
+            tt::ScopedLock l(c_->lock);
+            if (!open_ok()) return NS_E_INVALID_REQUEST;
+            n = (WORD)c_->scripts.size();
+        }
+        *count = n;
         return S_OK;
     }
     HRESULT WINAPI GetScript(WORD index, WCHAR *type, WORD *type_len, WCHAR *cmd, WORD *cmd_len, QWORD *time) override
@@ -2402,10 +2497,13 @@ public:
         asm volatile("" : "+r"(tcap), "+r"(ccap));
         if (type && tcap && !tt_mem_writable(type, (size_t)tcap * sizeof(WCHAR))) return E_POINTER;
         if (cmd && ccap && !tt_mem_writable(cmd, (size_t)ccap * sizeof(WCHAR))) return E_POINTER;
-        tt::ScopedLock l(c_->lock);
-        if (!open_ok()) return NS_E_INVALID_REQUEST;
-        if (index >= c_->scripts.size()) return E_INVALIDARG;
-        const Script &sc = c_->scripts[index];
+        Script sc;
+        {
+            tt::ScopedLock l(c_->lock);
+            if (!open_ok()) return NS_E_INVALID_REQUEST;
+            if (index >= c_->scripts.size()) return E_INVALIDARG;
+            sc = c_->scripts[index];
+        }
         HRESULT hr = copy_wstr(sc.type, type, &tcap);
         *type_len = tcap;
         if (hr < 0) return hr;
@@ -2437,9 +2535,13 @@ public:
     {
         if (!count) return E_INVALIDARG;
         if (!tt_mem_writable(count, sizeof(*count))) return E_POINTER;
-        tt::ScopedLock l(c_->lock);
-        if (!open_ok()) return NS_E_INVALID_REQUEST;
-        *count = (DWORD)(c_->streams.size() + c_->extra_codecs.size());
+        DWORD n = 0;
+        {
+            tt::ScopedLock l(c_->lock);
+            if (!open_ok()) return NS_E_INVALID_REQUEST;
+            n = (DWORD)(c_->streams.size() + c_->extra_codecs.size());
+        }
+        *count = n;
         return S_OK;
     }
     HRESULT WINAPI GetCodecInfo(DWORD index, WORD *name_len, WCHAR *name, WORD *desc_len, WCHAR *desc, int *type, WORD *info_len, BYTE *info) override
@@ -2452,41 +2554,37 @@ public:
         if (name && ncap && !tt_mem_writable(name, (size_t)ncap * sizeof(WCHAR))) return E_POINTER;
         if (desc && dcap && !tt_mem_writable(desc, (size_t)dcap * sizeof(WCHAR))) return E_POINTER;
         if (info && icap && !tt_mem_writable(info, icap)) return E_POINTER;
-        tt::ScopedLock l(c_->lock);
-        if (!open_ok()) return NS_E_INVALID_REQUEST;
-        if (index >= c_->streams.size()) {
-            size_t ei = index - c_->streams.size();
-            if (ei >= c_->extra_codecs.size()) return E_INVALIDARG;
-            const CodecInfo &ci = c_->extra_codecs[ei];
-            HRESULT hr = copy_wstr(ci.name, name, &ncap);
-            *name_len = ncap;
-            if (hr < 0) return hr;
-            hr = copy_wstr(ci.desc, desc, &dcap);
-            *desc_len = dcap;
-            if (hr < 0) return hr;
-            WORD n = (WORD)ci.info.size();
-            if (info && icap < n) { *info_len = n; return ASF_E_BUFFERTOOSMALL; }
-            *type = ci.type;
-            *info_len = n;
-            if (info && n) memcpy(info, ci.info.data(), n);
-            return S_OK;
+        CodecInfo ci;
+        {
+            tt::ScopedLock l(c_->lock);
+            if (!open_ok()) return NS_E_INVALID_REQUEST;
+            if (index >= c_->streams.size()) {
+                size_t ei = index - c_->streams.size();
+                if (ei >= c_->extra_codecs.size()) return E_INVALIDARG;
+                ci = c_->extra_codecs[ei];
+            } else {
+                const WmStream &s = c_->streams[index];
+                ci.name = s.codec_name.empty() ? std::string("Unknown") : s.codec_name;
+                ci.desc = s.video ? std::to_string(s.width) + "x" + std::to_string(s.height)
+                                  : std::to_string(s.bitrate / 1000) + " kbps, " + std::to_string(s.rate / 1000) + " kHz, " +
+                                    (s.channels == 1 ? "mono" : s.channels == 2 ? "stereo" : std::to_string(s.channels) + " channels");
+                ci.type = s.video ? 1 /* WMT_CODECINFO_VIDEO */ : 0 /* WMT_CODECINFO_AUDIO */;
+                WORD n = s.video ? 4 : 2;
+                DWORD id = s.video ? s.native.format<VIDEOINFOHEADER_>()->bmiHeader.biCompression : s.native.format<WAVEFORMATEX_>()->wFormatTag;
+                ci.info.assign((const BYTE *)&id, (const BYTE *)&id + n);
+            }
         }
-        const WmStream &s = c_->streams[index];
-        std::string d = s.video ? std::to_string(s.width) + "x" + std::to_string(s.height)
-                                : std::to_string(s.bitrate / 1000) + " kbps, " + std::to_string(s.rate / 1000) + " kHz, " + (s.channels == 1 ? "mono" : s.channels == 2 ? "stereo" : std::to_string(s.channels) + " channels");
-        HRESULT hr = copy_wstr(s.codec_name.empty() ? std::string("Unknown") : s.codec_name, name, &ncap);
+        HRESULT hr = copy_wstr(ci.name, name, &ncap);
         *name_len = ncap;
         if (hr < 0) return hr;
-        hr = copy_wstr(d, desc, &dcap);
+        hr = copy_wstr(ci.desc, desc, &dcap);
         *desc_len = dcap;
         if (hr < 0) return hr;
-        /* the codec's identifier: the video FOURCC, the audio format tag */
-        WORD n = s.video ? 4 : 2;
-        DWORD id = s.video ? s.native.format<VIDEOINFOHEADER_>()->bmiHeader.biCompression : s.native.format<WAVEFORMATEX_>()->wFormatTag;
+        WORD n = (WORD)ci.info.size();
         if (info && icap < n) { *info_len = n; return ASF_E_BUFFERTOOSMALL; }
-        *type = s.video ? 1 /* WMT_CODECINFO_VIDEO */ : 0 /* WMT_CODECINFO_AUDIO */;
+        *type = ci.type;
         *info_len = n;
-        if (info) memcpy(info, &id, n);
+        if (info && n) memcpy(info, ci.info.data(), n);
         return S_OK;
     }
     HRESULT WINAPI GetAttributeCountEx(WORD stream, WORD *count) override { return GetAttributeCount(stream, count); }
@@ -2505,16 +2603,18 @@ public:
             if (!tt_safe_cwcsnlen(name, 4096, &nlen)) return E_POINTER;
             n = tt::U8(name).c_str();
         }
-        tt::ScopedLock l(c_->lock);
-        if (!open_ok()) return NS_E_INVALID_REQUEST;
-        if (stream && !always_open_ && !c_->by_number(stream)) return E_INVALIDARG;
         std::vector<WORD> found;
-        WORD sidx = 0;
-        for (size_t i = 0; i < c_->attrs.size(); i++) {
-            if (c_->attrs[i].stream != stream) continue;
-            if ((!name || c_->attrs[i].name == n) && (!lang || c_->attrs[i].lang == lang_val))
-                found.push_back(sidx);
-            sidx++;
+        {
+            tt::ScopedLock l(c_->lock);
+            if (!open_ok()) return NS_E_INVALID_REQUEST;
+            if (stream && !always_open_ && !c_->by_number(stream)) return E_INVALIDARG;
+            WORD sidx = 0;
+            for (size_t i = 0; i < c_->attrs.size(); i++) {
+                if (c_->attrs[i].stream != stream) continue;
+                if ((!name || c_->attrs[i].name == n) && (!lang || c_->attrs[i].lang == lang_val))
+                    found.push_back(sidx);
+                sidx++;
+            }
         }
         if (indices && icap < found.size()) { *count = (WORD)found.size(); return ASF_E_BUFFERTOOSMALL; }
         *count = (WORD)found.size();
@@ -2531,15 +2631,19 @@ public:
         asm volatile("" : "+r"(ncap), "+r"(vcap));
         if (name && ncap && !tt_mem_writable(name, (size_t)ncap * sizeof(WCHAR))) return E_POINTER;
         if (value && vcap && !tt_mem_writable(value, vcap)) return E_POINTER;
-        tt::ScopedLock l(c_->lock);
-        if (!open_ok()) return NS_E_INVALID_REQUEST;
-        const Attr *a = nth_stream_attr(stream, index);
-        if (!a) return E_INVALIDARG;
-        HRESULT hr = copy_wstr(a->name, name, &ncap);
+        Attr snap;
+        {
+            tt::ScopedLock l(c_->lock);
+            if (!open_ok()) return NS_E_INVALID_REQUEST;
+            const Attr *a = nth_stream_attr(stream, index);
+            if (!a) return E_INVALIDARG;
+            snap = *a;
+        }
+        HRESULT hr = copy_wstr(snap.name, name, &ncap);
         *name_len = ncap;
         if (hr < 0) return hr;
-        if (lang) *lang = a->lang;
-        hr = value_out(*a, type, value, &vcap);
+        if (lang) *lang = snap.lang;
+        hr = value_out(snap, type, value, &vcap);
         *len = vcap;
         return hr;
     }
@@ -2566,11 +2670,13 @@ public:
         if (len && (!value || !tt_mem_readable(value, len))) return E_INVALIDARG;
         std::string key = tt::U8(name).c_str();
         std::vector<BYTE> data(value ? value : (const BYTE *)"", (value ? value : (const BYTE *)"") + len);
-        tt::ScopedLock l(c_->lock);
-        if (!open_ok()) return NS_E_INVALID_REQUEST;
         WORD idx = 0;
-        for (const auto &a : c_->attrs) if (a.stream == stream) idx++;
-        c_->attrs.push_back({ stream, lang, std::move(key), type, std::move(data) });
+        {
+            tt::ScopedLock l(c_->lock);
+            if (!open_ok()) return NS_E_INVALID_REQUEST;
+            for (const auto &a : c_->attrs) if (a.stream == stream) idx++;
+            c_->attrs.push_back({ stream, lang, std::move(key), type, std::move(data) });
+        }
         if (index) *index = idx;
         return S_OK;
     }
@@ -2604,55 +2710,100 @@ struct ReaderCommon {
     {
         if (!count) return E_INVALIDARG;
         if (!tt_mem_writable(count, sizeof(*count))) return E_POINTER;
-        tt::ScopedLock l(c.lock);
-        if (!c.is_open()) return NS_E_INVALID_REQUEST;
-        *count = (DWORD)c.outputs.size();
+        DWORD n = 0;
+        {
+            tt::ScopedLock l(c.lock);
+            if (!c.is_open()) return NS_E_INVALID_REQUEST;
+            n = (DWORD)c.outputs.size();
+        }
+        *count = n;
         return S_OK;
     }
     static HRESULT get_props(WmCore &c, DWORD o, IWMOutputMediaProps_ **props)
     {
         if (!props || !tt_mem_writable(props, sizeof(*props))) return E_POINTER;
-        tt::ScopedLock l(c.lock);
-        WmStream *s = c.by_output(o);
-        if (!s) return c.is_open() ? E_INVALIDARG : NS_E_INVALID_REQUEST;
-        *props = new OutputProps(s->output, s->number);
+        MediaType mt;
+        WORD num = 0;
+        {
+            tt::ScopedLock l(c.lock);
+            WmStream *s = c.by_output(o);
+            if (!s) return c.is_open() ? E_INVALIDARG : NS_E_INVALID_REQUEST;
+            mt = s->output;
+            num = s->number;
+        }
+        auto *p = new (std::nothrow) OutputProps(mt, num);
+        if (!p) return E_OUTOFMEMORY;
+        *props = p;
         return S_OK;
     }
     static HRESULT set_props(WmCore &c, DWORD o, IWMOutputMediaProps_ *props)
     {
+        {
+            tt::ScopedLock l(c.lock);
+            if (!c.is_open()) return NS_E_INVALID_REQUEST;
+            if (!c.by_output(o)) return E_INVALIDARG;
+        }
+        if (!props || !tt_probe_com_iface(props, 6, true)) return E_INVALIDARG;
+        DWORD size = 0;
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = props->GetMediaType(nullptr, &size); }
+        if (hr < 0) return hr;
+        if (size < sizeof(WM_MEDIA_TYPE_) || size > (1u << 20)) return E_INVALIDARG;
+        std::vector<uint64_t> buf((size + 7) / 8, 0);
+        { tt::AppCall app; hr = props->GetMediaType((WM_MEDIA_TYPE_ *)buf.data(), &size); }
+        if (hr < 0) return hr;
+        const WM_MEDIA_TYPE_ *m = (const WM_MEDIA_TYPE_ *)buf.data();
+        if (m->cbFormat > (1u << 20) || (m->cbFormat && (!m->pbFormat || !tt_mem_readable(m->pbFormat, m->cbFormat))))
+            return E_INVALIDARG;
+        MediaType t;
+        t.set(*m);
         tt::ScopedLock l(c.lock);
         if (!c.is_open()) return NS_E_INVALID_REQUEST;
-        return c.set_output(o, props);
+        return c.set_output_type(o, t);
     }
     static HRESULT format_count(WmCore &c, DWORD o, DWORD *count)
     {
         if (!count) return E_INVALIDARG;
         if (!tt_mem_writable(count, sizeof(*count))) return E_POINTER;
-        tt::ScopedLock l(c.lock);
-        WmStream *s = c.by_output(o);
-        if (!s) return c.is_open() ? E_INVALIDARG : NS_E_INVALID_REQUEST;
-        *count = c.format_count(*s);
+        DWORD n = 0;
+        {
+            tt::ScopedLock l(c.lock);
+            WmStream *s = c.by_output(o);
+            if (!s) return c.is_open() ? E_INVALIDARG : NS_E_INVALID_REQUEST;
+            n = c.format_count(*s);
+        }
+        *count = n;
         return S_OK;
     }
     static HRESULT get_format(WmCore &c, DWORD o, DWORD i, IWMOutputMediaProps_ **props)
     {
         if (!props || !tt_mem_writable(props, sizeof(*props))) return E_POINTER;
-        tt::ScopedLock l(c.lock);
-        WmStream *s = c.by_output(o);
-        if (!s) return c.is_open() ? E_INVALIDARG : NS_E_INVALID_REQUEST;
-        if (i >= c.format_count(*s)) return NS_E_INVALID_OUTPUT_FORMAT;
         MediaType t;
-        c.format_at(*s, i, &t);
-        *props = new OutputProps(t, s->number);
+        WORD num = 0;
+        {
+            tt::ScopedLock l(c.lock);
+            WmStream *s = c.by_output(o);
+            if (!s) return c.is_open() ? E_INVALIDARG : NS_E_INVALID_REQUEST;
+            if (i >= c.format_count(*s)) return NS_E_INVALID_OUTPUT_FORMAT;
+            c.format_at(*s, i, &t);
+            num = s->number;
+        }
+        auto *p = new (std::nothrow) OutputProps(t, num);
+        if (!p) return E_OUTOFMEMORY;
+        *props = p;
         return S_OK;
     }
     static HRESULT get_selected(WmCore &c, WORD n, int *sel)
     {
         if (!sel || !tt_mem_writable(sel, sizeof(*sel))) return E_POINTER;
-        tt::ScopedLock l(c.lock);
-        WmStream *s = c.by_number(n);
-        if (!s) return E_INVALIDARG;
-        *sel = s->selection;
+        int v = 0;
+        {
+            tt::ScopedLock l(c.lock);
+            WmStream *s = c.by_number(n);
+            if (!s) return E_INVALIDARG;
+            v = s->selection;
+        }
+        *sel = v;
         return S_OK;
     }
     static HRESULT set_selected(WmCore &c, WORD count, WORD *nums, int *sels)
@@ -2660,9 +2811,15 @@ struct ReaderCommon {
         if (count && (!nums || !sels || !tt_mem_readable(nums, (size_t)count * sizeof(*nums)) ||
                       !tt_mem_readable(sels, (size_t)count * sizeof(*sels))))
             return E_INVALIDARG;
+        std::vector<WORD> nsnap;
+        std::vector<int> ssnap;
+        if (count) {
+            nsnap.assign(nums, nums + count);
+            ssnap.assign(sels, sels + count);
+        }
         tt::ScopedLock l(c.lock);
         if (!c.is_open()) return NS_E_INVALID_REQUEST;
-        return c.select(count, nums, sels);
+        return c.select(count, count ? nsnap.data() : nullptr, count ? ssnap.data() : nullptr);
     }
     static HRESULT set_compressed(WmCore &c, WORD n, BOOL compressed)
     {
@@ -2684,30 +2841,42 @@ struct ReaderCommon {
     {
         if (!compressed) return E_INVALIDARG;
         if (!tt_mem_writable(compressed, sizeof(*compressed))) return E_POINTER;
-        tt::ScopedLock l(c.lock);
-        WmStream *s = c.by_number(n);
-        if (!s) return E_INVALIDARG;
-        *compressed = s->compressed;
+        BOOL v = FALSE;
+        {
+            tt::ScopedLock l(c.lock);
+            WmStream *s = c.by_number(n);
+            if (!s) return E_INVALIDARG;
+            v = s->compressed;
+        }
+        *compressed = v;
         return S_OK;
     }
     static HRESULT max_output(WmCore &c, DWORD o, DWORD *max)
     {
         if (!max) return E_INVALIDARG;
         if (!tt_mem_writable(max, sizeof(*max))) return E_POINTER;
-        tt::ScopedLock l(c.lock);
-        WmStream *s = c.by_output(o);
-        if (!s) return E_INVALIDARG;
-        *max = c.max_output_size(*s);
+        DWORD v = 0;
+        {
+            tt::ScopedLock l(c.lock);
+            WmStream *s = c.by_output(o);
+            if (!s) return E_INVALIDARG;
+            v = c.max_output_size(*s);
+        }
+        *max = v;
         return S_OK;
     }
     static HRESULT max_stream(WmCore &c, WORD n, DWORD *max)
     {
         if (!max) return E_INVALIDARG;
         if (!tt_mem_writable(max, sizeof(*max))) return E_POINTER;
-        tt::ScopedLock l(c.lock);
-        WmStream *s = c.by_number(n);
-        if (!s) return E_INVALIDARG;
-        *max = s->max_stream_size;
+        DWORD v = 0;
+        {
+            tt::ScopedLock l(c.lock);
+            WmStream *s = c.by_number(n);
+            if (!s) return E_INVALIDARG;
+            v = s->max_stream_size;
+        }
+        *max = v;
         return S_OK;
     }
 };
@@ -2732,14 +2901,16 @@ public:
     HRESULT WINAPI GetLanguageCount(WORD *n) override
     {
         if (!n || !tt_mem_writable(n, sizeof(*n))) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
-        *n = (WORD)langs_.size();
+        WORD cnt = 0;
+        { tt::ScopedLock l(lock_); cnt = (WORD)langs_.size(); }
+        *n = cnt;
         return S_OK;
     }
     HRESULT WINAPI GetLanguageDetails(WORD idx, WCHAR *lang, WORD *len) override
     {
         if (!len || !tt_mem_writable(len, sizeof(*len))) return E_INVALIDARG;
         WORD cap = *len;
+        asm volatile("" : "+r"(cap));
         if (lang && cap && !tt_mem_writable(lang, (size_t)cap * sizeof(WCHAR))) return E_POINTER;
         std::string s;
         {
@@ -2758,12 +2929,18 @@ public:
         size_t n = 0;
         if (!tt_safe_cwcsnlen(lang, 256, &n) || n == 0) return E_INVALIDARG;
         std::string s = tt::U8(lang).c_str();
-        tt::ScopedLock l(lock_);
-        for (size_t i = 0; i < langs_.size(); i++) {
-            if (ieq(langs_[i], s)) { if (idx) *idx = (WORD)i; return S_OK; }
+        WORD pos = 0;
+        {
+            tt::ScopedLock l(lock_);
+            bool found = false;
+            for (size_t i = 0; i < langs_.size(); i++) {
+                if (ieq(langs_[i], s)) { pos = (WORD)i; found = true; break; }
+            }
+            if (!found) {
+                pos = (WORD)langs_.size();
+                langs_.push_back(std::move(s));
+            }
         }
-        WORD pos = (WORD)langs_.size();
-        langs_.push_back(std::move(s));
         if (idx) *idx = pos;
         return S_OK;
     }
@@ -2932,17 +3109,20 @@ public:
         *cookie = 0;
         if (!ev) return E_INVALIDARG;
         LONGLONG due = sat_add(base, off);
+        DWORD_PTR c = 0;
         if (due <= now_100ns()) {
             signal_handle(ev, false);
-            tt::ScopedLock l(lock_);
-            *cookie = next_cookie_++;
+            { tt::ScopedLock l(lock_); c = next_cookie_++; }
+            *cookie = c;
             return S_OK;
         }
-        tt::ScopedLock l(lock_);
-        if (!ensure_thread_locked()) return E_OUTOFMEMORY;
-        DWORD_PTR c = next_cookie_++;
-        items_.push_back({ c, due, 0, ev, false });
-        pthread_cond_broadcast(&cv_);
+        {
+            tt::ScopedLock l(lock_);
+            if (!ensure_thread_locked()) return E_OUTOFMEMORY;
+            c = next_cookie_++;
+            items_.push_back({ c, due, 0, ev, false });
+            pthread_cond_broadcast(&cv_);
+        }
         *cookie = c;
         return S_OK;
     }
@@ -2951,11 +3131,14 @@ public:
         if (!cookie || !tt_mem_writable(cookie, sizeof(*cookie))) return E_POINTER;
         *cookie = 0;
         if (!sem || period <= 0) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
-        if (!ensure_thread_locked()) return E_OUTOFMEMORY;
-        DWORD_PTR c = next_cookie_++;
-        items_.push_back({ c, start, period, sem, true });
-        pthread_cond_broadcast(&cv_);
+        DWORD_PTR c = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if (!ensure_thread_locked()) return E_OUTOFMEMORY;
+            c = next_cookie_++;
+            items_.push_back({ c, start, period, sem, true });
+            pthread_cond_broadcast(&cv_);
+        }
         *cookie = c;
         return S_OK;
     }
@@ -3005,9 +3188,12 @@ public:
     HRESULT WINAPI SetTimer(QWORD when, void *param, DWORD *id) override
     {
         if (!id || !tt_mem_writable(id, sizeof(*id))) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        DWORD tid = next_id_++;
-        timers_.push_back({ tid, when, param });
+        DWORD tid = 0;
+        {
+            tt::ScopedLock l(lock_);
+            tid = next_id_++;
+            timers_.push_back({ tid, when, param });
+        }
         *id = tid;
         return S_OK;
     }
@@ -3088,7 +3274,7 @@ class NetConfigStub final : public TearOff<IWMReaderNetworkConfig2_> {
 public:
     using TearOff::TearOff;
     ~NetConfigStub() { pthread_mutex_destroy(&lock_); }
-    HRESULT WINAPI GetBufferingTime(QWORD *t) override { if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER; tt::ScopedLock l(lock_); *t = buf_time_; return S_OK; }
+    HRESULT WINAPI GetBufferingTime(QWORD *t) override { if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER; *t = tt::locked_copy(lock_, buf_time_); return S_OK; }
     HRESULT WINAPI SetBufferingTime(QWORD t) override { tt::ScopedLock l(lock_); buf_time_ = t; return S_OK; }
     HRESULT WINAPI GetUDPPortRanges(void *arr, DWORD *n) override
     {
@@ -3100,10 +3286,11 @@ public:
             if (!tt::checked_mul<size_t>(cap, sizeof(WM_PORT_NUMBER_RANGE_), &bytes) || !tt_mem_writable(arr, bytes))
                 return E_POINTER;
         }
-        tt::ScopedLock l(lock_);
-        if (arr && cap < udp_ranges_.size()) { *n = (DWORD)udp_ranges_.size(); return ASF_E_BUFFERTOOSMALL; }
-        *n = (DWORD)udp_ranges_.size();
-        if (arr && !udp_ranges_.empty()) memcpy(arr, udp_ranges_.data(), udp_ranges_.size() * sizeof(WM_PORT_NUMBER_RANGE_));
+        std::vector<WM_PORT_NUMBER_RANGE_> snap;
+        { tt::ScopedLock l(lock_); snap = udp_ranges_; }
+        if (arr && cap < snap.size()) { *n = (DWORD)snap.size(); return ASF_E_BUFFERTOOSMALL; }
+        *n = (DWORD)snap.size();
+        if (arr && !snap.empty()) memcpy(arr, snap.data(), snap.size() * sizeof(WM_PORT_NUMBER_RANGE_));
         return S_OK;
     }
     HRESULT WINAPI SetUDPPortRanges(void *arr, DWORD n) override
@@ -3122,9 +3309,9 @@ public:
         if (!proto || !setting || !tt_mem_writable(setting, sizeof(*setting))) return E_INVALIDARG;
         size_t len = 0; if (!tt_safe_cwcsnlen(proto, 64, &len) || !len) return E_INVALIDARG;
         std::string p = lower_proto(proto);
-        tt::ScopedLock l(lock_);
-        const ProxyCfg *c = find_proxy(p);
-        *setting = c ? c->setting : 0;
+        int val = 0;
+        { tt::ScopedLock l(lock_); const ProxyCfg *c = find_proxy(p); val = c ? c->setting : 0; }
+        *setting = val;
         return S_OK;
     }
     HRESULT WINAPI SetProxySettings(const WCHAR *proto, int setting) override
@@ -3159,9 +3346,9 @@ public:
         if (!proto || !port || !tt_mem_writable(port, sizeof(*port))) return E_INVALIDARG;
         size_t plen = 0; if (!tt_safe_cwcsnlen(proto, 64, &plen) || !plen) return E_INVALIDARG;
         std::string p = lower_proto(proto);
-        tt::ScopedLock l(lock_);
-        const ProxyCfg *c = find_proxy(p);
-        *port = c ? c->port : 0;
+        DWORD val = 0;
+        { tt::ScopedLock l(lock_); const ProxyCfg *c = find_proxy(p); val = c ? c->port : 0; }
+        *port = val;
         return S_OK;
     }
     HRESULT WINAPI SetProxyPort(const WCHAR *proto, DWORD port) override
@@ -3196,9 +3383,9 @@ public:
         if (!proto || !bypass || !tt_mem_writable(bypass, sizeof(*bypass))) return E_INVALIDARG;
         size_t plen = 0; if (!tt_safe_cwcsnlen(proto, 64, &plen) || !plen) return E_INVALIDARG;
         std::string p = lower_proto(proto);
-        tt::ScopedLock l(lock_);
-        const ProxyCfg *c = find_proxy(p);
-        *bypass = c ? c->bypass_local : FALSE;
+        BOOL val = FALSE;
+        { tt::ScopedLock l(lock_); const ProxyCfg *c = find_proxy(p); val = c ? c->bypass_local : FALSE; }
+        *bypass = val;
         return S_OK;
     }
     HRESULT WINAPI SetProxyBypassForLocal(const WCHAR *proto, BOOL bypass) override
@@ -3213,8 +3400,7 @@ public:
     HRESULT WINAPI GetForceRerunAutoProxyDetection(BOOL *v) override
     {
         if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        *v = force_rerun_auto_proxy_;
+        *v = tt::locked_copy(lock_, force_rerun_auto_proxy_);
         return S_OK;
     }
     HRESULT WINAPI SetForceRerunAutoProxyDetection(BOOL v) override
@@ -3223,16 +3409,16 @@ public:
         force_rerun_auto_proxy_ = v ? TRUE : FALSE;
         return S_OK;
     }
-    HRESULT WINAPI GetEnableMulticast(BOOL *m) override { if (!m || !tt_mem_writable(m, sizeof(*m))) return E_POINTER; tt::ScopedLock l(lock_); *m = multicast_; return S_OK; }
+    HRESULT WINAPI GetEnableMulticast(BOOL *m) override { if (!m || !tt_mem_writable(m, sizeof(*m))) return E_POINTER; *m = tt::locked_copy(lock_, multicast_); return S_OK; }
     HRESULT WINAPI SetEnableMulticast(BOOL m) override { tt::ScopedLock l(lock_); multicast_ = m ? TRUE : FALSE; return S_OK; }
-    HRESULT WINAPI GetEnableHTTP(BOOL *e) override { if (!e || !tt_mem_writable(e, sizeof(*e))) return E_POINTER; tt::ScopedLock l(lock_); *e = http_; return S_OK; }
+    HRESULT WINAPI GetEnableHTTP(BOOL *e) override { if (!e || !tt_mem_writable(e, sizeof(*e))) return E_POINTER; *e = tt::locked_copy(lock_, http_); return S_OK; }
     HRESULT WINAPI SetEnableHTTP(BOOL e) override { tt::ScopedLock l(lock_); http_ = e ? TRUE : FALSE; return S_OK; }
-    HRESULT WINAPI GetEnableUDP(BOOL *e) override { if (!e || !tt_mem_writable(e, sizeof(*e))) return E_POINTER; tt::ScopedLock l(lock_); *e = udp_; return S_OK; }
+    HRESULT WINAPI GetEnableUDP(BOOL *e) override { if (!e || !tt_mem_writable(e, sizeof(*e))) return E_POINTER; *e = tt::locked_copy(lock_, udp_); return S_OK; }
     HRESULT WINAPI SetEnableUDP(BOOL e) override { tt::ScopedLock l(lock_); udp_ = e ? TRUE : FALSE; return S_OK; }
-    HRESULT WINAPI GetEnableTCP(BOOL *e) override { if (!e || !tt_mem_writable(e, sizeof(*e))) return E_POINTER; tt::ScopedLock l(lock_); *e = tcp_; return S_OK; }
+    HRESULT WINAPI GetEnableTCP(BOOL *e) override { if (!e || !tt_mem_writable(e, sizeof(*e))) return E_POINTER; *e = tt::locked_copy(lock_, tcp_); return S_OK; }
     HRESULT WINAPI SetEnableTCP(BOOL e) override { tt::ScopedLock l(lock_); tcp_ = e ? TRUE : FALSE; return S_OK; }
     HRESULT WINAPI ResetProtocolRollover() override { return S_OK; }
-    HRESULT WINAPI GetConnectionBandwidth(DWORD *b) override { if (!b || !tt_mem_writable(b, sizeof(*b))) return E_POINTER; tt::ScopedLock l(lock_); *b = bandwidth_; return S_OK; }
+    HRESULT WINAPI GetConnectionBandwidth(DWORD *b) override { if (!b || !tt_mem_writable(b, sizeof(*b))) return E_POINTER; *b = tt::locked_copy(lock_, bandwidth_); return S_OK; }
     HRESULT WINAPI SetConnectionBandwidth(DWORD b) override { tt::ScopedLock l(lock_); bandwidth_ = b; return S_OK; }
     HRESULT WINAPI GetNumProtocolsSupported(DWORD *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; *n = 2; return S_OK; }
     HRESULT WINAPI GetSupportedProtocolName(DWORD i, WCHAR *name, DWORD *len) override
@@ -3258,19 +3444,19 @@ public:
         { tt::ScopedLock l(lock_); if (i >= log_urls_.size()) return E_INVALIDARG; s = log_urls_[i]; }
         return copy_wstr(s, u, len);
     }
-    HRESULT WINAPI GetLoggingUrlCount(DWORD *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; tt::ScopedLock l(lock_); *n = (DWORD)log_urls_.size(); return S_OK; }
+    HRESULT WINAPI GetLoggingUrlCount(DWORD *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; DWORD c = 0; { tt::ScopedLock l(lock_); c = (DWORD)log_urls_.size(); } *n = c; return S_OK; }
     HRESULT WINAPI ResetLoggingUrlList() override { tt::ScopedLock l(lock_); log_urls_.clear(); return S_OK; }
-    HRESULT WINAPI GetEnableContentCaching(BOOL *e) override { if (!e || !tt_mem_writable(e, sizeof(*e))) return E_POINTER; tt::ScopedLock l(lock_); *e = content_cache_; return S_OK; }
+    HRESULT WINAPI GetEnableContentCaching(BOOL *e) override { if (!e || !tt_mem_writable(e, sizeof(*e))) return E_POINTER; *e = tt::locked_copy(lock_, content_cache_); return S_OK; }
     HRESULT WINAPI SetEnableContentCaching(BOOL e) override { tt::ScopedLock l(lock_); content_cache_ = e ? TRUE : FALSE; return S_OK; }
-    HRESULT WINAPI GetEnableFastCache(BOOL *e) override { if (!e || !tt_mem_writable(e, sizeof(*e))) return E_POINTER; tt::ScopedLock l(lock_); *e = fast_cache_; return S_OK; }
+    HRESULT WINAPI GetEnableFastCache(BOOL *e) override { if (!e || !tt_mem_writable(e, sizeof(*e))) return E_POINTER; *e = tt::locked_copy(lock_, fast_cache_); return S_OK; }
     HRESULT WINAPI SetEnableFastCache(BOOL e) override { tt::ScopedLock l(lock_); fast_cache_ = e ? TRUE : FALSE; return S_OK; }
-    HRESULT WINAPI GetAcceleratedStreamingDuration(QWORD *d) override { if (!d || !tt_mem_writable(d, sizeof(*d))) return E_POINTER; tt::ScopedLock l(lock_); *d = accel_dur_; return S_OK; }
+    HRESULT WINAPI GetAcceleratedStreamingDuration(QWORD *d) override { if (!d || !tt_mem_writable(d, sizeof(*d))) return E_POINTER; *d = tt::locked_copy(lock_, accel_dur_); return S_OK; }
     HRESULT WINAPI SetAcceleratedStreamingDuration(QWORD d) override { tt::ScopedLock l(lock_); accel_dur_ = d; return S_OK; }
-    HRESULT WINAPI GetAutoReconnectLimit(DWORD *l) override { if (!l || !tt_mem_writable(l, sizeof(*l))) return E_POINTER; tt::ScopedLock lk(lock_); *l = reconnect_limit_; return S_OK; }
+    HRESULT WINAPI GetAutoReconnectLimit(DWORD *l) override { if (!l || !tt_mem_writable(l, sizeof(*l))) return E_POINTER; *l = tt::locked_copy(lock_, reconnect_limit_); return S_OK; }
     HRESULT WINAPI SetAutoReconnectLimit(DWORD l) override { tt::ScopedLock lk(lock_); reconnect_limit_ = l; return S_OK; }
-    HRESULT WINAPI GetEnableResends(BOOL *e) override { if (!e || !tt_mem_writable(e, sizeof(*e))) return E_POINTER; tt::ScopedLock l(lock_); *e = resends_; return S_OK; }
+    HRESULT WINAPI GetEnableResends(BOOL *e) override { if (!e || !tt_mem_writable(e, sizeof(*e))) return E_POINTER; *e = tt::locked_copy(lock_, resends_); return S_OK; }
     HRESULT WINAPI SetEnableResends(BOOL e) override { tt::ScopedLock l(lock_); resends_ = e ? TRUE : FALSE; return S_OK; }
-    HRESULT WINAPI GetEnableThinning(BOOL *e) override { if (!e || !tt_mem_writable(e, sizeof(*e))) return E_POINTER; tt::ScopedLock l(lock_); *e = thinning_; return S_OK; }
+    HRESULT WINAPI GetEnableThinning(BOOL *e) override { if (!e || !tt_mem_writable(e, sizeof(*e))) return E_POINTER; *e = tt::locked_copy(lock_, thinning_); return S_OK; }
     HRESULT WINAPI SetEnableThinning(BOOL e) override { tt::ScopedLock l(lock_); thinning_ = e ? TRUE : FALSE; return S_OK; }
     HRESULT WINAPI GetMaxNetPacketSize(DWORD *s) override { if (!s || !tt_mem_writable(s, sizeof(*s))) return E_POINTER; *s = 65535; return S_OK; }
 };
@@ -3294,12 +3480,14 @@ class SyncReader final : public tt::Com<SyncReader, IWMSyncReader2_> {
     }
     HRESULT open(const WCHAR *path, IStream_ *stm)
     {
-        tt::UnwindLock l(core_.lock);
-        if (core_.is_open()) return E_UNEXPECTED_;
         std::string url_s;
         if (path) {
+            size_t plen = 0;
+            if (!tt_safe_cwcsnlen(path, 32767, &plen)) return E_POINTER;
             if (char *u = tt_mf_unix_url(path)) { url_s = u; free(u); }
         }
+        tt::UnwindLock l(core_.lock);
+        if (core_.is_open()) return E_UNEXPECTED_;
         tt::AppCall app;
         return core_.open(path ? url_s.c_str() : nullptr, stm, true);
     }
@@ -3347,17 +3535,20 @@ public:
     HRESULT WINAPI SetRangeByFrameEx(WORD stream, QWORD frame, LONGLONG frames, QWORD *start) override
     {
         if (start && !tt_mem_writable(start, sizeof(*start))) return E_POINTER;
-        tt::UnwindLock l(core_.lock);
-        if (!core_.is_open()) return NS_E_INVALID_REQUEST;
-        WmStream *s = core_.by_number(stream);
-        /* frames count from 1 at the stream's first timestamp; times come from the frame rate */
-        if (!s || !s->video || !frame || frames < 0) return E_INVALIDARG;
-        if (!s->frame_dur) return NS_E_INVALID_REQUEST;
-        if (frame - 1 > (QWORD)((INT64_MAX - s->start_ts) / s->frame_dur)) return E_INVALIDARG;
-        if (frames > INT64_MAX / s->frame_dur) frames = 0;   /* to the end */
-        LONGLONG t = s->start_ts + (LONGLONG)(frame - 1) * s->frame_dur;
-        HRESULT hr;
-        { tt::AppCall app; hr = core_.seek(t, frames * s->frame_dur); }
+        LONGLONG t = 0;
+        HRESULT hr = S_OK;
+        {
+            tt::UnwindLock l(core_.lock);
+            if (!core_.is_open()) return NS_E_INVALID_REQUEST;
+            WmStream *s = core_.by_number(stream);
+            /* frames count from 1 at the stream's first timestamp; times come from the frame rate */
+            if (!s || !s->video || !frame || frames < 0) return E_INVALIDARG;
+            if (!s->frame_dur) return NS_E_INVALID_REQUEST;
+            if (frame - 1 > (QWORD)((INT64_MAX - s->start_ts) / s->frame_dur)) return E_INVALIDARG;
+            if (frames > INT64_MAX / s->frame_dur) frames = 0;   /* to the end */
+            t = s->start_ts + (LONGLONG)(frame - 1) * s->frame_dur;
+            { tt::AppCall app; hr = core_.seek(t, frames * s->frame_dur); }
+        }
         if (hr >= 0 && start) *start = (QWORD)t;
         return hr;
     }
@@ -3406,6 +3597,8 @@ public:
         RawSample r;
         OutFmt f = {};
         AllocBox *app_box = nullptr;
+        HRESULT read_hr = S_OK;
+        bool set_sout = false;
         {
             tt::UnwindLock l(core_.lock);
             if (!core_.is_open()) return NS_E_INVALID_REQUEST;
@@ -3413,16 +3606,18 @@ public:
             if (stream) {
                 if (!(want = core_.by_number(stream))) return E_INVALIDARG;
                 if (want->selection == WMT_OFF) return NS_E_INVALID_REQUEST;
-                if (stream_out) *stream_out = stream;
+                set_sout = true;
             }
-            HRESULT hr;
-            { tt::AppCall app; hr = core_.read(want, &r); }
-            if (hr < 0) return hr;
-            core_.alloc_locked = true;
-            f = WmCore::out_fmt(*r.s);
-            app_box = f.compressed ? r.s->alloc_stream : r.s->alloc_output;
-            if (app_box) app_box->retain();
+            { tt::AppCall app; read_hr = core_.read(want, &r); }
+            if (read_hr >= 0) {
+                core_.alloc_locked = true;
+                f = WmCore::out_fmt(*r.s);
+                app_box = f.compressed ? r.s->alloc_stream : r.s->alloc_output;
+                if (app_box) app_box->retain();
+            }
         }
+        if (set_sout && stream_out) *stream_out = stream;
+        if (read_hr < 0) return read_hr;
         IWMReaderAllocatorEx_ *app = app_box ? app_box->p : nullptr;
         Allocator a{ alloc, app };
         HRESULT hr = WmCore::make_buffer(r, f, app ? &a : nullptr, sample);
@@ -3440,12 +3635,10 @@ public:
     HRESULT WINAPI GetReadStreamSamples(WORD n, BOOL *c) override { return ReaderCommon::get_compressed(core_, n, c); }
     HRESULT WINAPI GetOutputSetting(DWORD o, const WCHAR *name, int *type, BYTE *value, WORD *len) override
     {
-        tt::ScopedLock l(core_.lock);
         return core_.get_setting(o, name, type, value, len);
     }
     HRESULT WINAPI SetOutputSetting(DWORD o, const WCHAR *name, int type, const BYTE *value, WORD len) override
     {
-        tt::ScopedLock l(core_.lock);
         return core_.set_setting(o, name, type, value, len);
     }
     HRESULT WINAPI GetOutputCount(DWORD *count) override { return ReaderCommon::output_count(core_, count); }
@@ -3457,20 +3650,28 @@ public:
     {
         if (!o) return E_INVALIDARG;
         if (!tt_mem_writable(o, sizeof(*o))) return E_POINTER;
-        tt::ScopedLock l(core_.lock);
-        WmStream *s = core_.by_number(n);
-        if (!s) return E_INVALIDARG;
-        *o = s->out_num;
+        DWORD out_n = 0;
+        {
+            tt::ScopedLock l(core_.lock);
+            WmStream *s = core_.by_number(n);
+            if (!s) return E_INVALIDARG;
+            out_n = s->out_num;
+        }
+        *o = out_n;
         return S_OK;
     }
     HRESULT WINAPI GetStreamNumberForOutput(DWORD o, WORD *n) override
     {
         if (!n) return E_INVALIDARG;
         if (!tt_mem_writable(n, sizeof(*n))) return E_POINTER;
-        tt::ScopedLock l(core_.lock);
-        WmStream *s = core_.by_output(o);
-        if (!s) return E_INVALIDARG;
-        *n = s->number;
+        WORD s_n = 0;
+        {
+            tt::ScopedLock l(core_.lock);
+            WmStream *s = core_.by_output(o);
+            if (!s) return E_INVALIDARG;
+            s_n = s->number;
+        }
+        *n = s_n;
         return S_OK;
     }
     HRESULT WINAPI GetMaxOutputSampleSize(DWORD o, DWORD *max) override { return ReaderCommon::max_output(core_, o, max); }
@@ -3976,7 +4177,7 @@ struct AsyncState {
 __thread AsyncState *AsyncState::tl_state;
 
 class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
-    AsyncState *st_ = new AsyncState;
+    AsyncState *st_;
     class Advanced final : public TearOff<IWMReaderAdvanced6_> {
         AsyncState *s_;
         BOOL manual_ = 0, sel_callbacks_ = 0, log_ = 0;
@@ -3994,8 +4195,7 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
         {
             if (!user) return E_INVALIDARG;
             if (!tt_mem_writable(user, sizeof(*user))) return E_POINTER;
-            tt::ScopedLock l(s_->lock);
-            *user = s_->user_clock;
+            *user = tt::locked_copy(s_->lock, s_->user_clock);
             return S_OK;
         }
         HRESULT WINAPI DeliverTime(QWORD t) override
@@ -4033,10 +4233,14 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
         {
             if (!a) return E_INVALIDARG;
             if (!tt_mem_writable(a, sizeof(*a))) return E_POINTER;
-            tt::ScopedLock l(s_->core.lock);
-            WmStream *s = s_->core.by_output(o);
-            if (!s) return E_INVALIDARG;
-            *a = s->cb_alloc_output;
+            BOOL v = FALSE;
+            {
+                tt::ScopedLock l(s_->core.lock);
+                WmStream *s = s_->core.by_output(o);
+                if (!s) return E_INVALIDARG;
+                v = s->cb_alloc_output;
+            }
+            *a = v;
             return S_OK;
         }
         HRESULT WINAPI SetAllocateForStream(WORD n, BOOL a) override
@@ -4054,10 +4258,14 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
         {
             if (!a) return E_INVALIDARG;
             if (!tt_mem_writable(a, sizeof(*a))) return E_POINTER;
-            tt::ScopedLock l(s_->core.lock);
-            WmStream *s = s_->core.by_number(n);
-            if (!s) return E_INVALIDARG;
-            *a = s->cb_alloc_stream;
+            BOOL v = FALSE;
+            {
+                tt::ScopedLock l(s_->core.lock);
+                WmStream *s = s_->core.by_number(n);
+                if (!s) return E_INVALIDARG;
+                v = s->cb_alloc_stream;
+            }
+            *a = v;
             return S_OK;
         }
         HRESULT WINAPI GetStatistics(void *p) override
@@ -4103,10 +4311,10 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
             if (src_path.empty()) return NS_E_INVALID_REQUEST;
             char *dst_path = tt_mf_unix_url(path);
             if (!dst_path) return E_INVALIDARG;
-            int in_fd = ::open(src_path.c_str(), O_RDONLY | O_CLOEXEC);
-            if (in_fd < 0) { free(dst_path); return (HRESULT)0x80070002; }
             struct stat in_st{}, dst_st{};
-            if (fstat(in_fd, &in_st) == 0 && stat(dst_path, &dst_st) == 0 &&
+            int in_fd = tt_open_regular_ro(src_path.c_str(), &in_st);
+            if (in_fd < 0) { free(dst_path); return (HRESULT)0x80070002; }
+            if (stat(dst_path, &dst_st) == 0 &&
                 in_st.st_dev == dst_st.st_dev && in_st.st_ino == dst_st.st_ino) {
                 free(dst_path);
                 ::close(in_fd);
@@ -4114,14 +4322,14 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
                 return S_OK;
             }
             if (DWORD e = tt_save_share_check(dst_path)) { free(dst_path); ::close(in_fd); return (HRESULT)(0x80070000u | e); }   /* (inferred) */
-            int out_fd = ::open(dst_path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+            int out_fd = wmv_open_regular_out(dst_path, O_WRONLY | O_CREAT, 0644);
             free(dst_path);
             if (out_fd < 0) { ::close(in_fd); return E_FAIL; }
             BYTE buf[16384];
             HRESULT hr = S_OK;
             /* the space first: a full disk leaves the file that is there */
             if (fstat(out_fd, &dst_st) || tt_file_grow(out_fd, (uint64_t)dst_st.st_size, (uint64_t)in_st.st_size)) {
-                if (ftruncate(out_fd, dst_st.st_size) != 0) {}
+                if (wmv_ftruncate_eintr(out_fd, dst_st.st_size) != 0) {}
                 hr = E_FAIL;
             }
             uint64_t total = 0;
@@ -4139,7 +4347,7 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
                 }
                 total += (uint64_t)r;
             }
-            if (hr >= 0 && ftruncate(out_fd, (off_t)total) != 0) hr = E_FAIL;
+            if (hr >= 0 && wmv_ftruncate_eintr(out_fd, (off_t)total) != 0) hr = E_FAIL;
             if (tt_fd_close_error(out_fd) && hr >= 0) hr = E_FAIL;
             ::close(out_fd);
             ::close(in_fd);
@@ -4161,12 +4369,10 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
         HRESULT start(QWORD t, QWORD dur, float rate, void *ctx);
         HRESULT WINAPI GetOutputSetting(DWORD o, const WCHAR *name, int *type, BYTE *value, WORD *len) override
         {
-            tt::ScopedLock l(s_->core.lock);
             return s_->core.get_setting(o, name, type, value, len);
         }
         HRESULT WINAPI SetOutputSetting(DWORD o, const WCHAR *name, int type, const BYTE *value, WORD len) override
         {
-            tt::ScopedLock l(s_->core.lock);
             return s_->core.set_setting(o, name, type, value, len);
         }
         HRESULT WINAPI Preroll(QWORD, QWORD, float) override { return S_OK; }
@@ -4214,8 +4420,12 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
         HRESULT WINAPI CanSaveFileAs(BOOL *b) override
         {
             if (!b || !tt_mem_writable(b, sizeof(*b))) return E_POINTER;
-            tt::ScopedLock l(s_->lock);
-            *b = (!s_->open_path.empty() && s_->thread && !s_->closing) ? TRUE : FALSE;
+            BOOL can = FALSE;
+            {
+                tt::ScopedLock l(s_->lock);
+                can = (!s_->open_path.empty() && s_->thread && !s_->closing) ? TRUE : FALSE;
+            }
+            *b = can;
             return S_OK;
         }
         HRESULT WINAPI CancelSaveFileAs() override { __atomic_store_n(&save_pct_, 0u, __ATOMIC_RELEASE); return S_OK; }
@@ -4273,6 +4483,7 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
         s->io_worker.stop();
     }
 public:
+    explicit AsyncReader(AsyncState *st) : st_(st) {}
     HRESULT open(const WCHAR *url, IStream_ *stm, IWMReaderCallback_ *cb, void *ctx)
     {
         if ((!url && !stm) || !cb) return E_INVALIDARG;
@@ -4693,9 +4904,11 @@ public:
     HRESULT WINAPI Open(const WCHAR *path) override
     {
         if (!path) return E_INVALIDARG;
-        tt::UnwindLock l(core_.lock);
-        if (core_.is_open()) return NS_E_INVALID_REQUEST;
+        size_t plen = 0;
+        if (!tt_safe_cwcsnlen(path, 32767, &plen)) return E_POINTER;
         char *u = tt_mf_unix_url(path);
+        tt::UnwindLock l(core_.lock);
+        if (core_.is_open()) { free(u); return NS_E_INVALID_REQUEST; }
         HRESULT hr = core_.open(u, nullptr, false);
         free(u);
         return hr;
@@ -4990,6 +5203,12 @@ class Writer final : public tt::Com<Writer, IWMWriter_> {
             if (hr < 0) return hr;
         }
         if (len && (!buf || !tt_mem_readable(buf, len))) return E_POINTER;
+#ifdef TT_HAVE_FFMPEG
+        tt::TryBuf snap;
+        if (len) {
+            if (len > 64u * 1024u * 1024u || !snap.append(buf, len)) return E_OUTOFMEMORY;
+        }
+#endif
         {
             tt::ScopedLock l(core_.lock);
             if (!writing_) return NS_E_INVALID_REQUEST;
@@ -4998,7 +5217,7 @@ class Writer final : public tt::Com<Writer, IWMWriter_> {
             if (ts > last_ts_) last_ts_ = ts;
         }
 #ifdef TT_HAVE_FFMPEG
-        return write_mux_sample(input_idx, stream_num, ts, flags, buf, len);
+        return write_mux_sample(input_idx, stream_num, ts, flags, len ? (const BYTE *)snap.data() : nullptr, len);
 #else
         (void)input_idx; (void)stream_num; (void)flags;
         return S_OK;
@@ -5048,8 +5267,9 @@ class Writer final : public tt::Com<Writer, IWMWriter_> {
         HRESULT WINAPI GetSinkCount(DWORD *pc) override
         {
             if (!pc || !tt_mem_writable(pc, sizeof(*pc))) return E_POINTER;
-            tt::ScopedLock l(w_->core_.lock);
-            *pc = (DWORD)w_->sinks_.size();
+            DWORD n = 0;
+            { tt::ScopedLock l(w_->core_.lock); n = (DWORD)w_->sinks_.size(); }
+            *pc = n;
             return S_OK;
         }
         static void sink_reader_host_undo(void *p)
@@ -5134,8 +5354,8 @@ class Writer final : public tt::Com<Writer, IWMWriter_> {
             return w_->record_and_write(0, snum, ts, flags, s);
         }
         HRESULT WINAPI SetLiveSource(BOOL f) override { tt::ScopedLock l(w_->core_.lock); w_->live_ = f != 0; return S_OK; }
-        HRESULT WINAPI IsRealTime(BOOL *f) override { if (!f || !tt_mem_writable(f, sizeof(*f))) return E_POINTER; tt::ScopedLock l(w_->core_.lock); *f = w_->live_; return S_OK; }
-        HRESULT WINAPI GetWriterTime(QWORD *t) override { if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER; tt::ScopedLock l(w_->core_.lock); *t = w_->last_ts_; return S_OK; }
+        HRESULT WINAPI IsRealTime(BOOL *f) override { if (!f || !tt_mem_writable(f, sizeof(*f))) return E_POINTER; *f = tt::locked_copy(w_->core_.lock, w_->live_); return S_OK; }
+        HRESULT WINAPI GetWriterTime(QWORD *t) override { if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER; *t = tt::locked_copy(w_->core_.lock, w_->last_ts_); return S_OK; }
         HRESULT WINAPI GetStatistics(WORD, void *st) override
         {
             if (!st || !tt_mem_writable(st, sizeof(WM_WRITER_STATISTICS_))) return E_POINTER;
@@ -5156,25 +5376,33 @@ class Writer final : public tt::Com<Writer, IWMWriter_> {
             return S_OK;
         }
         HRESULT WINAPI SetSyncTolerance(DWORD ms) override { tt::ScopedLock l(w_->core_.lock); w_->sync_tol_ = ms; return S_OK; }
-        HRESULT WINAPI GetSyncTolerance(DWORD *ms) override { if (!ms || !tt_mem_writable(ms, sizeof(*ms))) return E_POINTER; tt::ScopedLock l(w_->core_.lock); *ms = w_->sync_tol_; return S_OK; }
+        HRESULT WINAPI GetSyncTolerance(DWORD *ms) override { if (!ms || !tt_mem_writable(ms, sizeof(*ms))) return E_POINTER; *ms = tt::locked_copy(w_->core_.lock, w_->sync_tol_); return S_OK; }
         HRESULT WINAPI GetInputSetting(DWORD input, const WCHAR *name, int *type, BYTE *val, WORD *len) override
         {
             if (!name || !type || !len) return E_INVALIDARG;
             if (!tt_mem_writable(type, sizeof(*type)) || !tt_mem_writable(len, sizeof(*len))) return E_POINTER;
             size_t nl = 0; if (!tt_safe_cwcsnlen(name, 256, &nl) || !nl) return E_INVALIDARG;
             WORD cap = *len;
+            asm volatile("" : "+r"(cap));
             if (val && cap && !tt_mem_writable(val, cap)) return E_POINTER;
             std::string key = tt::U8(name).c_str();
-            tt::ScopedLock l(w_->core_.lock);
-            for (const auto &is : w_->input_settings_) {
-                if (is.input != input || is.name != key) continue;
-                if (val && cap < is.val.size()) { *len = (WORD)is.val.size(); return ASF_E_BUFFERTOOSMALL; }
-                *type = is.type;
-                *len = (WORD)is.val.size();
-                if (val && !is.val.empty()) memcpy(val, is.val.data(), is.val.size());
-                return S_OK;
+            InputSetting snap{};
+            bool found = false;
+            {
+                tt::ScopedLock l(w_->core_.lock);
+                for (const auto &is : w_->input_settings_) {
+                    if (is.input != input || is.name != key) continue;
+                    snap = is;
+                    found = true;
+                    break;
+                }
             }
-            return ASF_E_NOTFOUND;
+            if (!found) return ASF_E_NOTFOUND;
+            if (val && cap < snap.val.size()) { *len = (WORD)snap.val.size(); return ASF_E_BUFFERTOOSMALL; }
+            *type = snap.type;
+            *len = (WORD)snap.val.size();
+            if (val && !snap.val.empty()) memcpy(val, snap.val.data(), snap.val.size());
+            return S_OK;
         }
         HRESULT WINAPI SetInputSetting(DWORD input, const WCHAR *name, int type, const BYTE *val, WORD len) override
         {
@@ -5308,8 +5536,9 @@ public:
         if (!fn) return E_INVALIDARG;
         size_t len = 0;
         if (!tt_safe_cwcsnlen(fn, 32767, &len) || !len) return E_INVALIDARG;
+        std::u16string path(fn, fn + len);
         tt::ScopedLock l(core_.lock);
-        output_path_.assign(fn, fn + len);
+        output_path_ = std::move(path);
         return S_OK;
     }
     static void unpin_prof_unwind(void *p) { if (p) static_cast<tt::ComBoxNode<IWMProfile_> *>(p)->unpin(); }
@@ -5477,7 +5706,7 @@ public:
         if (!out_path.empty()) {
             char *upath = tt_mf_unix_url((const WCHAR *)out_path.c_str());
             if (!upath) { cancel_start(); return E_INVALIDARG; }
-            int fd = open(upath, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+            int fd = wmv_open_regular_out(upath, O_RDWR | O_CREAT | O_TRUNC, 0666);
             int saved = errno;
             free(upath);
             if (fd < 0) { cancel_start(); return (HRESULT)(0x80070000u | tt_errno_to_win(saved)); }
@@ -5719,7 +5948,7 @@ public:
         if (!tt_safe_cwcsnlen(fn, 32767, &len) || !len) return E_INVALIDARG;
         char *u = tt_mf_unix_url(fn);
         if (!u) return E_INVALIDARG;
-        int fd = open(u, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+        int fd = wmv_open_regular_out(u, O_WRONLY | O_CREAT | O_TRUNC, 0666);
         int saved = errno;
         free(u);
         if (fd < 0) return (HRESULT)(0x80070000u | tt_errno_to_win(saved));
@@ -5757,9 +5986,9 @@ public:
     HRESULT WINAPI OnDataUnit(INSSBuffer_ *u) override { return u ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI OnEndWriting() override { return S_OK; }
     HRESULT WINAPI SetMaximumClients(DWORD m) override { tt::ScopedLock l(lock_); max_clients_ = m; return S_OK; }
-    HRESULT WINAPI GetMaximumClients(DWORD *m) override { if (!m || !tt_mem_writable(m, sizeof(*m))) return E_POINTER; tt::ScopedLock l(lock_); *m = max_clients_; return S_OK; }
+    HRESULT WINAPI GetMaximumClients(DWORD *m) override { if (!m || !tt_mem_writable(m, sizeof(*m))) return E_POINTER; *m = tt::locked_copy(lock_, max_clients_); return S_OK; }
     HRESULT WINAPI SetNetworkProtocol(int p) override { tt::ScopedLock l(lock_); proto_ = p; return S_OK; }
-    HRESULT WINAPI GetNetworkProtocol(int *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; tt::ScopedLock l(lock_); *p = proto_; return S_OK; }
+    HRESULT WINAPI GetNetworkProtocol(int *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = tt::locked_copy(lock_, proto_); return S_OK; }
     HRESULT WINAPI GetHostURL(WCHAR *url, DWORD *len) override
     {
         std::string u;
@@ -5843,8 +6072,11 @@ static WINAPI HRESULT tt_WMCreateSyncReaderPriv(IWMSyncReader_ **out) { return t
 static WINAPI HRESULT tt_WMCreateReader(tt::IUnknown *, DWORD, IWMReader_ **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = new (std::nothrow) AsyncReader;
-    if (!*out) return E_OUTOFMEMORY;
+    AsyncState *st = new (std::nothrow) AsyncState;
+    if (!st) return E_OUTOFMEMORY;
+    AsyncReader *r = new (std::nothrow) AsyncReader(st);
+    if (!r) { st->unref(); return E_OUTOFMEMORY; }
+    *out = r;
     tt_set_last_error(ERROR_SUCCESS);
     return S_OK;
 }

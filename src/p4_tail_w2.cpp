@@ -406,8 +406,12 @@ static void ntprint_parse_inf_drivers(const std::u16string &inf_w, std::vector<N
     bool ok = tt_read_regular_file(upath, content, 4u * 1024u * 1024u);
     free(upath);
     if (!ok) return;
+    bool is_utf8 = content.size() >= 3 &&
+                   (unsigned char)content[0] == 0xEF &&
+                   (unsigned char)content[1] == 0xBB &&
+                   (unsigned char)content[2] == 0xBF;
     std::string section;
-    size_t pos = 0, len = content.size();
+    size_t pos = is_utf8 ? 3 : 0, len = content.size();
     while (pos < len && dst.size() < NTPRINT_MAX_ENTRIES) {
         size_t nl = content.find('\n', pos);
         size_t end = (nl == std::string::npos) ? len : nl;
@@ -429,8 +433,9 @@ static void ntprint_parse_inf_drivers(const std::u16string &inf_w, std::vector<N
             const char *q = strchr(p + 1, '"');
             if (q && q < eq && q > p + 1) {
                 NtPrintDriverEntry e;
-                e.model = tt_utf8_to_u16(std::string(p + 1, (size_t)(q - (p + 1))));
-                e.manufacturer = tt_utf8_to_u16(section);
+                std::string mraw(p + 1, (size_t)(q - (p + 1)));
+                e.model = is_utf8 ? tt_utf8_to_u16(mraw) : tt_acp_to_u16(mraw);
+                e.manufacturer = is_utf8 ? tt_utf8_to_u16(section) : tt_acp_to_u16(section);
                 e.inf_path = inf_w;
                 e.driver_file = u"unidrv.dll";
                 e.data_file = u"oem.gpd";

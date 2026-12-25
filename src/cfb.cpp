@@ -194,30 +194,41 @@ HRESULT File::open(Backing *b, bool wr)
     uint64_t ndifat = nfat > 109 ? ((uint64_t)(nfat - 109) + (per - 2)) / (per - 1) : 0;
     if (ndifat > file_secs) return STG_E_DOCFILECORRUPT;
     /* check FAT + metadata memory budget upfront before walking DIFAT/FAT sectors */
+    constexpr uint64_t kMaxCfbMem = sizeof(size_t) == 4 ? (64ull << 20) : (256ull << 20);
     uint64_t fat_bytes = (uint64_t)nfat << shift;
     uint64_t fat_meta = (uint64_t)nfat * 8 + ndifat * 32;
-    if (fat_bytes > (1ull << 30) || fat_meta > (1ull << 30) || !can_alloc(fat_bytes + fat_meta))
+    if (fat_bytes > kMaxCfbMem || fat_meta > kMaxCfbMem || !can_alloc(fat_bytes + fat_meta))
         return STG_E_INSUFFICIENTMEMORY;
     std::vector<uint8_t> sec(ss);
+    std::vector<uint32_t>().swap(fat);
     fat_secs.clear(); difat_secs.clear();
     fat_secs.reserve(nfat);
     difat_secs.reserve((size_t)ndifat);
-    std::unordered_set<uint32_t> difat_seen;
     for (int i = 0; i < 109 && fat_secs.size() < nfat; i++) fat_secs.push_back(rd32(h + 0x4C + i * 4));
-    for (uint32_t d = difat_start; fat_secs.size() < nfat;) {
-        if (d >= file_secs || difat_secs.size() >= ndifat) return STG_E_DOCFILECORRUPT;
-        if (!difat_seen.insert(d).second) return STG_E_DOCFILECORRUPT;
-        difat_secs.push_back(d);
-        if ((hr = read_full(b, sec_off(d), sec.data(), ss)) < 0) return hr;
-        for (uint32_t i = 0; i + 1 < per && fat_secs.size() < nfat; i++) fat_secs.push_back(rd32(&sec[i * 4]));
-        d = rd32(&sec[(per - 1) * 4]);
-    }
     {
-        std::vector<uint32_t> s = fat_secs;
-        std::sort(s.begin(), s.end());
-        for (size_t i = 0; i < s.size(); i++) if (s[i] >= file_secs || (i && s[i] == s[i - 1])) return STG_E_DOCFILECORRUPT;
+        std::unordered_set<uint32_t> difat_seen;
+        for (uint32_t d = difat_start; fat_secs.size() < nfat;) {
+            if (d >= file_secs || difat_secs.size() >= ndifat) return STG_E_DOCFILECORRUPT;
+            if (!difat_seen.insert(d).second) return STG_E_DOCFILECORRUPT;
+            difat_secs.push_back(d);
+            if ((hr = read_full(b, sec_off(d), sec.data(), ss)) < 0) return hr;
+            for (uint32_t i = 0; i + 1 < per && fat_secs.size() < nfat; i++) fat_secs.push_back(rd32(&sec[i * 4]));
+            d = rd32(&sec[(per - 1) * 4]);
+        }
     }
-    /* the FAT in memory is as large as its sectors (i386: nfat * per must not wrap) */
+    if (!fat_secs.empty()) {
+        uint32_t *s = (uint32_t *)malloc(fat_secs.size() * sizeof(uint32_t));
+        if (!s) return STG_E_INSUFFICIENTMEMORY;
+        memcpy(s, fat_secs.data(), fat_secs.size() * sizeof(uint32_t));
+        std::sort(s, s + fat_secs.size());
+        bool bad = false;
+        for (size_t i = 0; i < fat_secs.size(); i++)
+            if (s[i] >= file_secs || (i && s[i] == s[i - 1])) { bad = true; break; }
+        free(s);
+        if (bad) return STG_E_DOCFILECORRUPT;
+    }
+    /* the FAT in memory is as large as its sectors (re-check after backing reads) */
+    if (!can_alloc(fat_bytes)) return STG_E_INSUFFICIENTMEMORY;
     fat.assign((size_t)nfat * per, FREESECT);
     for (size_t k = 0; k < fat_secs.size(); k++) {
         if ((hr = read_full(b, sec_off(fat_secs[k]), sec.data(), ss)) < 0) return hr;
@@ -226,7 +237,7 @@ HRESULT File::open(Backing *b, bool wr)
     /* directory */
     uint32_t epp = ss / 128;
     uint64_t dir_entry_cost = (uint64_t)epp * (sizeof(Entry) + 16);
-    uint64_t max_dir_secs = (1ull << 30) / dir_entry_cost;
+    uint64_t max_dir_secs = kMaxCfbMem / dir_entry_cost;
     if ((hr = follow_chain(fat, dir_start, dir_secs, file_secs, true, max_dir_secs)) < 0) return hr;
     if (dir_secs.empty()) return STG_E_DOCFILECORRUPT;
     if (!can_alloc((uint64_t)dir_secs.size() * dir_entry_cost)) return STG_E_INSUFFICIENTMEMORY;
@@ -281,8 +292,9 @@ HRESULT File::open(Backing *b, bool wr)
     free_entries.clear();
     for (size_t i = dir.size(); i-- > 1;) if (dir[i].type == T_EMPTY) free_entries.push_back((uint32_t)i);
     /* mini FAT and mini stream */
-    uint64_t max_mf_secs = (1ull << 30) >> shift;
+    uint64_t max_mf_secs = kMaxCfbMem >> shift;
     if ((hr = follow_chain(fat, mf_start, minifat_secs, file_secs, true, max_mf_secs)) < 0) return hr;
+    std::vector<uint32_t>().swap(minifat);
     if (!can_alloc((uint64_t)minifat_secs.size() << shift)) return STG_E_INSUFFICIENTMEMORY;
     minifat.assign(minifat_secs.size() * per, FREESECT);
     for (size_t k = 0; k < minifat_secs.size(); k++) {
@@ -312,10 +324,13 @@ HRESULT File::open(Backing *b, bool wr)
  * allocation never hands out a sector something still uses and flush() can trim the file */
 HRESULT File::check_writable()
 {
-    std::vector<uint8_t> owner(fat.size());
-    auto claim = [&](uint32_t s) { if (s >= owner.size() || owner[s] || fat[s] == FREESECT) return false; owner[s] = 1; return true; };
-    for (uint32_t s : fat_secs) if (s >= fat.size() || fat[s] != FATSECT || !claim(s)) return STG_E_DOCFILECORRUPT;
-    for (uint32_t s : difat_secs) if (s >= fat.size() || fat[s] != DIFSECT || !claim(s)) return STG_E_DOCFILECORRUPT;
+    size_t n = fat.size();
+    uint8_t *raw = (uint8_t *)calloc(n ? n : 1, 1);
+    if (!raw) return STG_E_INSUFFICIENTMEMORY;
+    struct FreeGuard { uint8_t *p; ~FreeGuard() { free(p); } } guard{ raw };
+    auto claim = [&](uint32_t s) { if (s >= n || raw[s] || fat[s] == FREESECT) return false; raw[s] = 1; return true; };
+    for (uint32_t s : fat_secs) if (s >= n || fat[s] != FATSECT || !claim(s)) return STG_E_DOCFILECORRUPT;
+    for (uint32_t s : difat_secs) if (s >= n || fat[s] != DIFSECT || !claim(s)) return STG_E_DOCFILECORRUPT;
     for (uint32_t s : dir_secs) if (!claim(s)) return STG_E_DOCFILECORRUPT;
     for (uint32_t s : minifat_secs) if (!claim(s)) return STG_E_DOCFILECORRUPT;
     std::vector<uint8_t> mini_owner(minifat.size());

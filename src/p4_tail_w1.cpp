@@ -15,6 +15,7 @@
 #include "titania.h"
 #include "com.h"
 #include "util/ascii.h"
+#include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/fnv1a.h"
@@ -635,9 +636,10 @@ static WINAPI HANDLE tt_RouterLogRegisterA(LPCSTR lpszSource)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
+    std::string u8 = tt_u16_to_utf8(tt_acp_to_u16(src));
     tt::ScopedLock lk(g_rt_mu);
     uintptr_t h = g_next_rlog_id++;
-    g_rlog_clients[h] = { src, 0 };
+    g_rlog_clients[h] = { std::move(u8), 0 };
     return (HANDLE)h;
 }
 
@@ -649,9 +651,10 @@ static WINAPI HANDLE tt_RouterLogRegisterW(LPCWSTR lpszSource)
         return nullptr;
     }
     std::string src = tt_u16_to_utf8(w);
+    std::string u8 = tt_u16_to_utf8(tt_acp_to_u16(src));
     tt::ScopedLock lk(g_rt_mu);
     uintptr_t h = g_next_rlog_id++;
-    g_rlog_clients[h] = { src, 0 };
+    g_rlog_clients[h] = { std::move(u8), 0 };
     return (HANDLE)h;
 }
 
@@ -874,7 +877,7 @@ static WINAPI DWORD rt_work_trampoline(PVOID param)
 
 static WINAPI DWORD tt_QueueWorkItem(RT_WORKERFUNCTION_ functionptr, PVOID context, BOOL serviceinalertablethread)
 {
-    if (!functionptr || !tt_mem_readable((const void *)functionptr, 1)) return ERROR_INVALID_PARAMETER;
+    if (!functionptr || !tt_code_callable((const void *)functionptr)) return ERROR_INVALID_PARAMETER;
     typedef BOOL (WINAPI *quwi_t)(DWORD (WINAPI *)(PVOID), PVOID, ULONG);
     auto fn = p4_api<quwi_t>("kernel32", "QueueUserWorkItem");
     if (!fn) return ERROR_NOT_ENOUGH_MEMORY;
@@ -892,7 +895,7 @@ static WINAPI DWORD tt_QueueWorkItem(RT_WORKERFUNCTION_ functionptr, PVOID conte
 static WINAPI DWORD tt_SetIoCompletionProc(HANDLE FileHandle, RT_IO_COMPLETION_ CompletionProc)
 {
     if (!FileHandle || FileHandle == INVALID_HANDLE_VALUE || !CompletionProc ||
-        !tt_mem_readable((const void *)CompletionProc, 1))
+        !tt_code_callable((const void *)CompletionProc))
         return ERROR_INVALID_PARAMETER;
     typedef BOOL (WINAPI *bind_io_t)(HANDLE, RT_IO_COMPLETION_, ULONG);
     auto fn = p4_api<bind_io_t>("kernel32", "BindIoCompletionCallback");

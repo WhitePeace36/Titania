@@ -342,7 +342,10 @@ static UINT wt_copy_raw(const void *src, size_t bytes, LPVOID out)
 
 static bool wt_read_str_a(LPCSTR s, std::string &out)
 {
-    return tt_read_guest_astr(s, out, 4096, true);
+    std::string raw;
+    if (!tt_read_guest_astr(s, raw, 4096, true)) { out.clear(); return false; }
+    out = tt_u16_to_utf8(tt_acp_to_u16(raw));
+    return true;
 }
 
 static bool wt_read_str_w(LPCWSTR s, std::string &out)

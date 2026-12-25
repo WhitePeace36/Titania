@@ -94,6 +94,16 @@ static inline Fn w4_api(const char *dll, const char *name)
     return (Fn)tt_builtin_lookup(dll, name);
 }
 
+static inline std::string w4_acp_to_u8(const std::string &s)
+{
+    return tt_u16_to_utf8(tt_acp_to_u16(s));
+}
+
+static inline std::string w4_u8_to_acp(const std::string &s)
+{
+    return tt_u16_to_acp(tt_utf8_to_u16(s));
+}
+
 static bool w4_read_astr(LPCSTR s, std::string &out, size_t max_len = 32768)
 {
     return tt_read_guest_astr(s, out, max_len, false);
@@ -2829,11 +2839,14 @@ static std::string atm_dc_menu_name(HDC hDC)
             return it->second.menu_name;
     }
     if (hDC) {
-        typedef int (WINAPI *gtfa_t)(HDC, int, LPSTR);
-        auto gtfa = w4_api<gtfa_t>("gdi32", "GetTextFaceA");
-        if (gtfa) {
-            char face[128] = {0};
-            if (gtfa(hDC, (int)sizeof(face), face) > 0 && face[0]) return std::string(face);
+        typedef int (WINAPI *gtfw_t)(HDC, int, LPWSTR);
+        auto gtfw = w4_api<gtfw_t>("gdi32", "GetTextFaceW");
+        if (gtfw) {
+            WCHAR face[128] = {0};
+            if (gtfw(hDC, 128, face) > 0 && face[0]) {
+                face[127] = 0;
+                return tt_u16_to_utf8(reinterpret_cast<const char16_t *>(face));
+            }
         }
     }
     return {};
@@ -2910,6 +2923,20 @@ static int atm_make_pfm_impl(const std::string &afm, const std::string &pfm, con
     return !e ? ATM_NOERR_ : e == 112 /* ERROR_DISK_FULL */ ? ATM_BADPARM_ : ATM_INVALIDFONT_;
 }
 
+static int atm_font_status_u8(const std::string &menu, int nStyle, const std::string &pfm, const std::string &pfb)
+{
+    if (menu.empty() && pfm.empty() && pfb.empty()) return ATM_BADPARM_;
+    tt::ScopedLock lk(g_atm_mu);
+    for (const auto &e : g_atm_fonts) {
+        if ((!menu.empty() && tt_ascii_strcasecmp(e.menu_name.c_str(), menu.c_str()) == 0) ||
+            (!pfm.empty() && tt_ascii_strcasecmp(e.pfm_path.c_str(), pfm.c_str()) == 0) ||
+            (!pfb.empty() && tt_ascii_strcasecmp(e.pfb_path.c_str(), pfb.c_str()) == 0)) {
+            if (nStyle < 0 || e.style == nStyle) return 1; /* ATM_FONTSTATUS_LOADED */
+        }
+    }
+    return 0; /* ATM_FONTSTATUS_NOTLOADED */
+}
+
 } // namespace tt_p4_tail_w4
 
 extern "C" {
@@ -2919,7 +2946,7 @@ static WINAPI int tt_ATMAddFontA(LPCSTR lpMetricsFile, LPCSTR lpFontFile, int nF
     std::string pfm, pfb;
     if (lpMetricsFile && !w4_read_astr(lpMetricsFile, pfm, 4096)) return ATM_BADPARM_;
     if (lpFontFile && !w4_read_astr(lpFontFile, pfb, 4096)) return ATM_BADPARM_;
-    return atm_add_font_impl(pfm, pfb, {}, nFlag, 0, false);
+    return atm_add_font_impl(w4_acp_to_u8(pfm), w4_acp_to_u8(pfb), {}, nFlag, 0, false);
 }
 
 static WINAPI int tt_ATMAddFont(LPCSTR lpMetricsFile, LPCSTR lpFontFile, int nFlag)
@@ -2941,7 +2968,8 @@ static WINAPI int tt_ATMAddFontExA(LPCSTR lpMetricsFile, LPCSTR lpFontFile, LPCS
     if (lpMetricsFile && !w4_read_astr(lpMetricsFile, pfm, 4096)) return ATM_BADPARM_;
     if (lpFontFile && !w4_read_astr(lpFontFile, pfb, 4096)) return ATM_BADPARM_;
     if (lpMMFile && !w4_read_astr(lpMMFile, mm, 4096)) return ATM_BADPARM_;
-    return atm_add_font_impl(pfm, pfb, mm, nFlag, dwFlags, !mm.empty());
+    std::string mm8 = w4_acp_to_u8(mm);
+    return atm_add_font_impl(w4_acp_to_u8(pfm), w4_acp_to_u8(pfb), mm8, nFlag, dwFlags, !mm8.empty());
 }
 
 static WINAPI int tt_ATMAddFontEx(LPCSTR lpMetricsFile, LPCSTR lpFontFile, LPCSTR lpMMFile, int nFlag, DWORD dwFlags)
@@ -2963,7 +2991,7 @@ static WINAPI int tt_ATMRemoveFontA(LPCSTR lpMenuName, int nStyle)
 {
     std::string menu;
     if (!w4_read_astr(lpMenuName, menu, 4096)) return ATM_BADPARM_;
-    return atm_remove_font_impl(menu, nStyle);
+    return atm_remove_font_impl(w4_acp_to_u8(menu), nStyle);
 }
 
 static WINAPI int tt_ATMRemoveFont(LPCSTR lpMenuName, int nStyle)
@@ -2986,7 +3014,7 @@ static WINAPI int tt_ATMInstallSubstFontA(LPCSTR lpMenuName, int nStyle, LPCSTR 
         !w4_read_astr(lpSubstMenuName, sub, 512) || sub.empty())
         return ATM_BADPARM_;
     tt::ScopedLock lk(g_atm_mu);
-    g_atm_substs[menu] = sub;
+    g_atm_substs[w4_acp_to_u8(menu)] = w4_acp_to_u8(sub);
     return ATM_NOERR_;
 }
 
@@ -3008,7 +3036,7 @@ static WINAPI int tt_ATMRemoveSubstFontA(LPCSTR lpMenuName, int nStyle)
     std::string menu;
     if (!w4_read_astr(lpMenuName, menu, 512) || menu.empty()) return ATM_BADPARM_;
     tt::ScopedLock lk(g_atm_mu);
-    return g_atm_substs.erase(menu) ? ATM_NOERR_ : ATM_INVALIDFONT_;
+    return g_atm_substs.erase(w4_acp_to_u8(menu)) ? ATM_NOERR_ : ATM_INVALIDFONT_;
 }
 
 static WINAPI int tt_ATMRemoveSubstFontW(LPCWSTR lpMenuName, int nStyle)
@@ -3097,7 +3125,7 @@ static WINAPI int tt_ATMGetBuildStrW(LPWSTR lpBuf, int nBufSize)
 
 static int atm_enum_fonts_impl(void *lpEnumFunc, LPARAM lParam, bool wide, bool mm_only)
 {
-    if (!lpEnumFunc || !tt_mem_readable(lpEnumFunc, 1)) return ATM_BADPARM_;
+    if (!lpEnumFunc || !tt_code_callable(lpEnumFunc)) return ATM_BADPARM_;
     std::vector<AtmFontEntry_> snap;
     {
         tt::ScopedLock lk(g_atm_mu);
@@ -3115,8 +3143,9 @@ static int atm_enum_fonts_impl(void *lpEnumFunc, LPARAM lParam, bool wide, bool 
             cont = ((cb_w_t)lpEnumFunc)((LPCWSTR)w.c_str(), e.style, lParam);
         } else {
             typedef int (WINAPI *cb_a_t)(LPCSTR, int, LPARAM);
+            std::string a = w4_u8_to_acp(e.menu_name);
             tt::AppCall app;
-            cont = ((cb_a_t)lpEnumFunc)(e.menu_name.c_str(), e.style, lParam);
+            cont = ((cb_a_t)lpEnumFunc)(a.c_str(), e.style, lParam);
         }
         count++;
         if (cont == 0) break;
@@ -3159,7 +3188,7 @@ static WINAPI int tt_ATMFontAvailableA(LPCSTR lpMenuName, int nStyle, int nItali
     (void)nItalic; (void)nWeight; (void)nPitchAndFamily;
     std::string menu;
     if (!w4_read_astr(lpMenuName, menu, 512) || menu.empty()) return ATM_BADPARM_;
-    return atm_font_exists(menu, nStyle) ? ATM_NOERR_ : ATM_INVALIDFONT_;
+    return atm_font_exists(w4_acp_to_u8(menu), nStyle) ? ATM_NOERR_ : ATM_INVALIDFONT_;
 }
 
 static WINAPI int tt_ATMFontAvailable(LPCSTR lpMenuName, int nStyle, int nItalic, int nWeight, int nPitchAndFamily)
@@ -3181,16 +3210,7 @@ static WINAPI int tt_ATMFontStatusA(LPCSTR lpMenuName, int nStyle, LPCSTR lpMetr
     if (lpMenuName && !w4_read_astr(lpMenuName, menu, 512)) return ATM_BADPARM_;
     if (lpMetricsFile && !w4_read_astr(lpMetricsFile, pfm, 4096)) return ATM_BADPARM_;
     if (lpFontFile && !w4_read_astr(lpFontFile, pfb, 4096)) return ATM_BADPARM_;
-    if (menu.empty() && pfm.empty() && pfb.empty()) return ATM_BADPARM_;
-    tt::ScopedLock lk(g_atm_mu);
-    for (const auto &e : g_atm_fonts) {
-        if ((!menu.empty() && tt_ascii_strcasecmp(e.menu_name.c_str(), menu.c_str()) == 0) ||
-            (!pfm.empty() && tt_ascii_strcasecmp(e.pfm_path.c_str(), pfm.c_str()) == 0) ||
-            (!pfb.empty() && tt_ascii_strcasecmp(e.pfb_path.c_str(), pfb.c_str()) == 0)) {
-            if (nStyle < 0 || e.style == nStyle) return 1; /* ATM_FONTSTATUS_LOADED */
-        }
-    }
-    return 0; /* ATM_FONTSTATUS_NOTLOADED */
+    return atm_font_status_u8(w4_acp_to_u8(menu), nStyle, w4_acp_to_u8(pfm), w4_acp_to_u8(pfb));
 }
 
 static WINAPI int tt_ATMFontStatus(LPCSTR lpMenuName, int nStyle, LPCSTR lpMetricsFile, LPCSTR lpFontFile)
@@ -3204,11 +3224,7 @@ static WINAPI int tt_ATMFontStatusW(LPCWSTR lpMenuName, int nStyle, LPCWSTR lpMe
     if (lpMenuName && !w4_read_wstr(lpMenuName, wm, 512)) return ATM_BADPARM_;
     if (lpMetricsFile && !w4_read_wstr(lpMetricsFile, wpfm, 4096)) return ATM_BADPARM_;
     if (lpFontFile && !w4_read_wstr(lpFontFile, wpfb, 4096)) return ATM_BADPARM_;
-    std::string m = tt_u16_to_utf8(wm), pfm = tt_u16_to_utf8(wpfm), pfb = tt_u16_to_utf8(wpfb);
-    if (m.empty() && pfm.empty() && pfb.empty()) return ATM_BADPARM_;
-    return tt_ATMFontStatusA(m.empty() ? nullptr : m.c_str(), nStyle,
-                             pfm.empty() ? nullptr : pfm.c_str(),
-                             pfb.empty() ? nullptr : pfb.c_str());
+    return atm_font_status_u8(tt_u16_to_utf8(wm), nStyle, tt_u16_to_utf8(wpfm), tt_u16_to_utf8(wpfb));
 }
 
 static WINAPI int tt_ATMFontSelected(HDC hDC)
@@ -3230,11 +3246,14 @@ static WINAPI HGDIOBJ tt_ATMSelectObject(HDC hDC, HGDIOBJ hObj, DWORD dwFlags)
         if (sel) prev = sel(hDC, hObj);
     }
     std::string face;
-    typedef int (WINAPI *gtfa_t)(HDC, int, LPSTR);
-    auto gtfa = w4_api<gtfa_t>("gdi32", "GetTextFaceA");
-    if (gtfa) {
-        char buf[128] = {0};
-        if (gtfa(hDC, (int)sizeof(buf), buf) > 0 && buf[0]) face = buf;
+    typedef int (WINAPI *gtfw_t)(HDC, int, LPWSTR);
+    auto gtfw = w4_api<gtfw_t>("gdi32", "GetTextFaceW");
+    if (gtfw) {
+        WCHAR buf[128] = {0};
+        if (gtfw(hDC, 128, buf) > 0 && buf[0]) {
+            buf[127] = 0;
+            face = tt_u16_to_utf8(reinterpret_cast<const char16_t *>(buf));
+        }
     }
     tt::ScopedLock lk(g_atm_mu);
     AtmDcState_ &st = g_atm_dcs[(uintptr_t)hDC];
@@ -3291,12 +3310,13 @@ static WINAPI int tt_ATMGetFontPathsA(LPCSTR lpMenuName, int nStyle, LPSTR lpMet
 {
     std::string menu;
     if (!w4_read_astr(lpMenuName, menu, 512) || menu.empty()) return ATM_BADPARM_;
+    std::string menu8 = w4_acp_to_u8(menu);
     std::string pfm, pfb;
     bool found = false;
     {
         tt::ScopedLock lk(g_atm_mu);
         for (const auto &e : g_atm_fonts) {
-            if (tt_ascii_strcasecmp(e.menu_name.c_str(), menu.c_str()) == 0 && (nStyle < 0 || e.style == nStyle)) {
+            if (tt_ascii_strcasecmp(e.menu_name.c_str(), menu8.c_str()) == 0 && (nStyle < 0 || e.style == nStyle)) {
                 pfm = e.pfm_path;
                 pfb = e.pfb_path;
                 found = true;
@@ -3305,8 +3325,8 @@ static WINAPI int tt_ATMGetFontPathsA(LPCSTR lpMenuName, int nStyle, LPSTR lpMet
         }
     }
     if (!found) return ATM_INVALIDFONT_;
-    if (lpMetricsPath && (cchMetrics <= 0 || !w4_copy_out_a(pfm, lpMetricsPath, (size_t)cchMetrics))) return ATM_BADPARM_;
-    if (lpFontPath && (cchFont <= 0 || !w4_copy_out_a(pfb, lpFontPath, (size_t)cchFont))) return ATM_BADPARM_;
+    if (lpMetricsPath && (cchMetrics <= 0 || !w4_copy_out_a(w4_u8_to_acp(pfm), lpMetricsPath, (size_t)cchMetrics))) return ATM_BADPARM_;
+    if (lpFontPath && (cchFont <= 0 || !w4_copy_out_a(w4_u8_to_acp(pfb), lpFontPath, (size_t)cchFont))) return ATM_BADPARM_;
     return ATM_NOERR_;
 }
 
@@ -3381,7 +3401,7 @@ static WINAPI int tt_ATMGetMenuNameA(HDC hDC, LPSTR lpMenuName, int nBufSize)
     if (!hDC || nBufSize <= 0 || !tt_mem_writable(lpMenuName, (size_t)nBufSize)) return ATM_BADPARM_;
     std::string name = atm_dc_menu_name(hDC);
     if (name.empty()) return ATM_INVALIDFONT_;
-    return w4_copy_out_a(name, lpMenuName, (size_t)nBufSize) ? ATM_NOERR_ : ATM_BADPARM_;
+    return w4_copy_out_a(w4_u8_to_acp(name), lpMenuName, (size_t)nBufSize) ? ATM_NOERR_ : ATM_BADPARM_;
 }
 
 static WINAPI int tt_ATMGetMenuName(HDC hDC, LPSTR lpMenuName, int nBufSize)
@@ -3428,10 +3448,10 @@ static WINAPI int tt_ATMGetOutlineA(HDC hDC, UINT uChar, const void *lpMatrix, v
 {
     if (!hDC) return ATM_BADPARM_;
     if (lpMatrix && !tt_mem_readable(lpMatrix, 16u)) return ATM_BADPARM_;
-    if (lpMoveTo && !tt_mem_readable(lpMoveTo, 1)) return ATM_BADPARM_;
-    if (lpLineTo && !tt_mem_readable(lpLineTo, 1)) return ATM_BADPARM_;
-    if (lpCurveTo && !tt_mem_readable(lpCurveTo, 1)) return ATM_BADPARM_;
-    if (lpClosePath && !tt_mem_readable(lpClosePath, 1)) return ATM_BADPARM_;
+    if (lpMoveTo && !tt_code_callable(lpMoveTo)) return ATM_BADPARM_;
+    if (lpLineTo && !tt_code_callable(lpLineTo)) return ATM_BADPARM_;
+    if (lpCurveTo && !tt_code_callable(lpCurveTo)) return ATM_BADPARM_;
+    if (lpClosePath && !tt_code_callable(lpClosePath)) return ATM_BADPARM_;
     if (uChar >= 0x21u && uChar < 0xFFFEu) {
         struct AtmPt_ { int32_t x, y; };
         typedef BOOL (WINAPI *pt_cb_t)(const AtmPt_ *, void *);
@@ -3471,7 +3491,7 @@ static WINAPI int tt_ATMGetPostScriptNameA(HDC hDC, LPSTR lpPsName, int nBufSize
     if (!hDC || nBufSize <= 0 || !tt_mem_writable(lpPsName, (size_t)nBufSize)) return ATM_BADPARM_;
     std::string menu = atm_dc_menu_name(hDC);
     if (menu.empty()) return ATM_INVALIDFONT_;
-    return w4_copy_out_a(atm_make_ps_name(menu), lpPsName, (size_t)nBufSize) ? ATM_NOERR_ : ATM_BADPARM_;
+    return w4_copy_out_a(w4_u8_to_acp(atm_make_ps_name(menu)), lpPsName, (size_t)nBufSize) ? ATM_NOERR_ : ATM_BADPARM_;
 }
 
 static WINAPI int tt_ATMGetPostScriptName(HDC hDC, LPSTR lpPsName, int nBufSize)
@@ -3495,8 +3515,7 @@ static WINAPI int tt_ATMMakePFMA(LPCSTR lpAfmFile, LPCSTR lpPfmFile, LPCSTR lpPf
     std::string afm, pfm, pfb;
     if (!w4_read_astr(lpAfmFile, afm, 4096) || !w4_read_astr(lpPfmFile, pfm, 4096)) return ATM_BADPARM_;
     if (lpPfbFile && !w4_read_astr(lpPfbFile, pfb, 4096)) return ATM_BADPARM_;
-    auto u8 = [](const std::string &s) { return tt_u16_to_utf8(tt_acp_to_u16(s)); };
-    return atm_make_pfm_impl(u8(afm), u8(pfm), u8(pfb));
+    return atm_make_pfm_impl(w4_acp_to_u8(afm), w4_acp_to_u8(pfm), w4_acp_to_u8(pfb));
 }
 
 static WINAPI int tt_ATMMakePFM(LPCSTR lpAfmFile, LPCSTR lpPfmFile, LPCSTR lpPfbFile, int nFlag)
@@ -4811,7 +4830,11 @@ static BOOL ess_encode_impl(BYTE tag_id, const void *pvStructInfo, DWORD dwFlags
         bool custom_alloc = false;
         if (pPara && tt_mem_readable(pPara, sizeof(para))) {
             memcpy(&para, pPara, sizeof(para));
-            if (para.pfnAlloc && tt_mem_readable((const void *)para.pfnAlloc, 1)) {
+            if (para.pfnAlloc) {
+                if (!tt_code_callable((const void *)para.pfnAlloc)) {
+                    tt_set_last_error(ERROR_INVALID_PARAMETER);
+                    return FALSE;
+                }
                 custom_alloc = true;
                 tt::AppCall app;
                 buf = para.pfnAlloc(total);
@@ -4871,7 +4894,11 @@ static BOOL ess_decode_impl(BYTE expected_tag, const BYTE *pbEncoded, DWORD cbEn
         bool custom_alloc = false;
         if (pPara && tt_mem_readable(pPara, sizeof(para))) {
             memcpy(&para, pPara, sizeof(para));
-            if (para.pfnAlloc && tt_mem_readable((const void *)para.pfnAlloc, 1)) {
+            if (para.pfnAlloc) {
+                if (!tt_code_callable((const void *)para.pfnAlloc)) {
+                    tt_set_last_error(ERROR_INVALID_PARAMETER);
+                    return FALSE;
+                }
                 custom_alloc = true;
                 tt::AppCall app;
                 buf = para.pfnAlloc(plen);
@@ -5056,11 +5083,11 @@ static WINAPI HRESULT tt_MimeOleDecodeHeader(HANDLE hCharset, LPCSTR pszData, MI
     std::string dec = mime_decode_rfc2047(raw, &used);
     WORD want_vt = pDecoded->vt;
     if (want_vt == 31 /* VT_LPWSTR */) {
-        pDecoded->pwszVal = w4_co_strdup_w(tt_utf8_to_u16(dec.c_str(), dec.size()));
+        pDecoded->pwszVal = w4_co_strdup_w(used ? tt_utf8_to_u16(dec.c_str(), dec.size()) : tt_acp_to_u16(dec));
         if (!pDecoded->pwszVal) return E_OUTOFMEMORY;
     } else {
         pDecoded->vt = 30 /* VT_LPSTR */;
-        pDecoded->pszVal = w4_co_strdup_a(dec);
+        pDecoded->pszVal = w4_co_strdup_a(used ? w4_u8_to_acp(dec) : dec);
         if (!pDecoded->pszVal) return E_OUTOFMEMORY;
     }
     if (pRfc1522Info) {
@@ -5079,7 +5106,9 @@ static WINAPI HRESULT tt_MimeOleEncodeHeader(HANDLE hCharset, const MIME_PV_W4_ 
     memcpy(&pv, pData, sizeof(pv));
     std::string utf8;
     if (pv.vt == 30 /* VT_LPSTR */) {
-        if (!w4_read_astr(pv.pszVal, utf8, 65536)) return E_INVALIDARG;
+        std::string raw_a;
+        if (!w4_read_astr(pv.pszVal, raw_a, 65536)) return E_INVALIDARG;
+        utf8 = w4_acp_to_u8(raw_a);
     } else if (pv.vt == 31 /* VT_LPWSTR */ || pv.vt == 8 /* VT_BSTR */) {
         std::u16string ws;
         if (!w4_read_wstr(pv.pwszVal, ws, 65536)) return E_INVALIDARG;
@@ -5553,26 +5582,41 @@ static WINAPI HRESULT tt_MimeOleGetFileInfo(LPSTR pszFilePath, LPSTR *ppszCntTyp
 static WINAPI HRESULT tt_MimeOleGetFileInfoW(LPWSTR pszFilePath, LPSTR *ppszCntType, LPSTR *ppszSubType,
                                              LPSTR *ppszCntDesc, LPWSTR *ppszFileName, LPSTR *ppszExtension)
 {
+    if (ppszCntType && !tt_probe_out_ptr((void **)ppszCntType)) return E_POINTER;
+    if (ppszSubType && !tt_probe_out_ptr((void **)ppszSubType)) return E_POINTER;
+    if (ppszCntDesc && !tt_probe_out_ptr((void **)ppszCntDesc)) return E_POINTER;
     if (ppszFileName && !tt_probe_out_ptr((void **)ppszFileName)) return E_POINTER;
+    if (ppszExtension && !tt_probe_out_ptr((void **)ppszExtension)) return E_POINTER;
     std::u16string wp;
     if (!w4_read_wstr(pszFilePath, wp, 4096) || wp.empty()) return E_INVALIDARG;
-    std::string ap = tt_u16_to_utf8(wp);
-    LPSTR fname_a = nullptr;
-    HRESULT hr = tt_MimeOleGetFileInfo((LPSTR)ap.c_str(), ppszCntType, ppszSubType, ppszCntDesc,
-                                       ppszFileName ? &fname_a : nullptr, ppszExtension);
-    if (SUCCEEDED(hr) && ppszFileName && fname_a) {
-        LPWSTR fname_w = w4_co_strdup_w(tt_utf8_to_u16(fname_a, strlen(fname_a)));
-        tt_CoTaskMemFree(fname_a);
-        if (!fname_w) {
-            if (ppszCntType && *ppszCntType) { tt_CoTaskMemFree(*ppszCntType); *ppszCntType = nullptr; }
-            if (ppszSubType && *ppszSubType) { tt_CoTaskMemFree(*ppszSubType); *ppszSubType = nullptr; }
-            if (ppszCntDesc && *ppszCntDesc) { tt_CoTaskMemFree(*ppszCntDesc); *ppszCntDesc = nullptr; }
-            if (ppszExtension && *ppszExtension) { tt_CoTaskMemFree(*ppszExtension); *ppszExtension = nullptr; }
-            return E_OUTOFMEMORY;
-        }
-        *ppszFileName = fname_w;
+    size_t sl = wp.find_last_of(u"\\/");
+    std::u16string wbase = (sl == std::u16string::npos) ? wp : wp.substr(sl + 1u);
+    size_t dot = wbase.find_last_of(u'.');
+    std::string ext = (dot == std::u16string::npos) ? std::string() : tt_u16_to_acp(wbase.substr(dot));
+    std::string ct = mime_ct_for_ext(ext);
+    size_t slash = ct.find('/');
+    std::string pri = (slash == std::string::npos) ? ct : ct.substr(0, slash);
+    std::string sub = (slash == std::string::npos) ? std::string("octet-stream") : ct.substr(slash + 1u);
+    LPSTR o_pri = ppszCntType ? w4_co_strdup_a(pri) : nullptr;
+    LPSTR o_sub = ppszSubType ? w4_co_strdup_a(sub) : nullptr;
+    LPSTR o_desc = ppszCntDesc ? w4_co_strdup_a(ct) : nullptr;
+    LPWSTR o_fn = ppszFileName ? w4_co_strdup_w(wbase) : nullptr;
+    LPSTR o_ext = ppszExtension ? w4_co_strdup_a(ext) : nullptr;
+    if ((ppszCntType && !o_pri) || (ppszSubType && !o_sub) || (ppszCntDesc && !o_desc) ||
+        (ppszFileName && !o_fn) || (ppszExtension && !o_ext)) {
+        if (o_pri) tt_CoTaskMemFree(o_pri);
+        if (o_sub) tt_CoTaskMemFree(o_sub);
+        if (o_desc) tt_CoTaskMemFree(o_desc);
+        if (o_fn) tt_CoTaskMemFree(o_fn);
+        if (o_ext) tt_CoTaskMemFree(o_ext);
+        return E_OUTOFMEMORY;
     }
-    return hr;
+    if (ppszCntType) *ppszCntType = o_pri;
+    if (ppszSubType) *ppszSubType = o_sub;
+    if (ppszCntDesc) *ppszCntDesc = o_desc;
+    if (ppszFileName) *ppszFileName = o_fn;
+    if (ppszExtension) *ppszExtension = o_ext;
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_MimeOleParseMhtmlUrl(LPSTR pszUrl, LPSTR *ppszRootUrl, LPSTR *ppszBodyUrl)

@@ -9,6 +9,7 @@
  *   5. odbcbcp.dll  (28 exports): SQL Server ODBC Bulk Copy Program (BCP) & server enum.
  */
 #include "titania.h"
+#include "util/code_ptr.h"
 #include "util/file_save.h"
 #include "util/fnv1a.h"
 #include "util/guest_probe.h"
@@ -376,7 +377,7 @@ static WINAPI void *tt_ConstructPartialMsgVA(DWORD dwSeverity, const char *pszFo
         snprintf(buf, sizeof(buf), "%s", fmt.c_str());
     }
     buf[sizeof(buf) - 1] = '\0';
-    return wds_alloc_partial_msg(dwSeverity, std::string(buf));
+    return wds_alloc_partial_msg(dwSeverity, tt_u16_to_utf8(tt_acp_to_u16(buf)));
 }
 
 static WINAPI void *tt_ConstructPartialMsgVW(DWORD dwSeverity, const WCHAR *pwszFormat, void *vaList)
@@ -410,7 +411,7 @@ static CDECL void *tt_ConstructPartialMsgIfA(BOOL bCond, DWORD dwSeverity, const
     tt_dbg_vsnprintf(buf, sizeof(buf), fmt.c_str(), (const void *)ap);
     tt_va_end(ap);
     buf[sizeof(buf) - 1] = '\0';
-    return wds_alloc_partial_msg(dwSeverity, std::string(buf));
+    return wds_alloc_partial_msg(dwSeverity, tt_u16_to_utf8(tt_acp_to_u16(buf)));
 }
 
 static CDECL void *tt_ConstructPartialMsgIfW(BOOL bCond, DWORD dwSeverity, const WCHAR *pwszFormat, ...)
@@ -1064,13 +1065,9 @@ static WINAPI HRESULT tt_WdsLogUnRegStockProviders(void)
     return S_OK;
 }
 
-static WINAPI BOOL tt_WdsSetLogMessageA(void *pPartialMsg, DWORD dwSeverity, const char *pszModule,
-                                        const char *pszFunc, DWORD dwLine, const char *pszFile, void *pvIP)
+static BOOL wds_set_log_message_u8(void *pPartialMsg, DWORD dwSeverity, const std::string &mod,
+                                   const std::string &fn, DWORD dwLine, const std::string &file, void *pvIP)
 {
-    std::string mod, fn, file;
-    if (pszModule && !read_cstr(pszModule, 256, &mod)) return FALSE;
-    if (pszFunc && !read_cstr(pszFunc, 256, &fn)) return FALSE;
-    if (pszFile && !read_cstr(pszFile, 512, &file)) return FALSE;
     WdsPartialMsg *m = nullptr;
     std::string msg;
     {
@@ -1091,6 +1088,19 @@ static WINAPI BOOL tt_WdsSetLogMessageA(void *pPartialMsg, DWORD dwSeverity, con
     return TRUE;
 }
 
+static WINAPI BOOL tt_WdsSetLogMessageA(void *pPartialMsg, DWORD dwSeverity, const char *pszModule,
+                                        const char *pszFunc, DWORD dwLine, const char *pszFile, void *pvIP)
+{
+    std::string mod, fn, file;
+    if (pszModule && !read_cstr(pszModule, 256, &mod)) return FALSE;
+    if (pszFunc && !read_cstr(pszFunc, 256, &fn)) return FALSE;
+    if (pszFile && !read_cstr(pszFile, 512, &file)) return FALSE;
+    return wds_set_log_message_u8(pPartialMsg, dwSeverity,
+                                  tt_u16_to_utf8(tt_acp_to_u16(mod)),
+                                  tt_u16_to_utf8(tt_acp_to_u16(fn)),
+                                  dwLine, tt_u16_to_utf8(tt_acp_to_u16(file)), pvIP);
+}
+
 static WINAPI BOOL tt_WdsSetLogMessageW(void *pPartialMsg, DWORD dwSeverity, const WCHAR *pwszModule,
                                         const WCHAR *pwszFunc, DWORD dwLine, const WCHAR *pwszFile, void *pvIP)
 {
@@ -1098,11 +1108,9 @@ static WINAPI BOOL tt_WdsSetLogMessageW(void *pPartialMsg, DWORD dwSeverity, con
     if (pwszModule && !read_wstr(pwszModule, 256, &mod)) return FALSE;
     if (pwszFunc && !read_wstr(pwszFunc, 256, &fn)) return FALSE;
     if (pwszFile && !read_wstr(pwszFile, 512, &file)) return FALSE;
-    std::string mod8 = tt_u16_to_utf8(mod), fn8 = tt_u16_to_utf8(fn), file8 = tt_u16_to_utf8(file);
-    return tt_WdsSetLogMessageA(pPartialMsg, dwSeverity,
-                                pwszModule ? mod8.c_str() : nullptr,
-                                pwszFunc ? fn8.c_str() : nullptr,
-                                dwLine, pwszFile ? file8.c_str() : nullptr, pvIP);
+    return wds_set_log_message_u8(pPartialMsg, dwSeverity,
+                                  tt_u16_to_utf8(mod), tt_u16_to_utf8(fn),
+                                  dwLine, tt_u16_to_utf8(file), pvIP);
 }
 
 static WINAPI BOOL tt_WdsSetupLogMessageA(void *pPartialMsg, DWORD dwSeverity, const char *pszModule,
@@ -1677,7 +1685,7 @@ static WINAPI ULONG_PTR tt_WdsSubscribeEx(DWORD dwGroup, const WCHAR *pwszEvent,
                                           void *pfnCallback, void *pvCtx)
 {
     std::u16string ev;
-    if (!read_wstr(pwszEvent, 512, &ev) || ev.empty() || !pfnCallback || !tt_mem_readable(pfnCallback, 1)) {
+    if (!read_wstr(pwszEvent, 512, &ev) || ev.empty() || !pfnCallback || !tt_code_callable(pfnCallback)) {
         tt_set_last_error(kErrInvalidParameter);
         return 0;
     }
@@ -1957,7 +1965,7 @@ static void wds_iter_cleanup(void *p)
 static BOOL wds_iterate_queue_common(bool offline, DWORD dwGroup, const WCHAR *pwszFilter,
                                      void *pfnIter, void *pvCtx)
 {
-    if (!pfnIter || !tt_mem_readable(pfnIter, 1)) {
+    if (!pfnIter || !tt_code_callable(pfnIter)) {
         tt_set_last_error(kErrInvalidParameter);
         return FALSE;
     }
@@ -3163,7 +3171,7 @@ static bool fe_write_all_fd(int fd, const BYTE *p, size_t len)
 
 static WINAPI DWORD tt_EfsClientReadFileRaw(fe_export_cb_t pfnExport, void *pvCbCtx, void *pvCtx)
 {
-    if (!pfnExport || !tt_mem_readable(reinterpret_cast<const void *>(pfnExport), 1) || !pvCtx)
+    if (!pfnExport || !tt_code_callable(reinterpret_cast<const void *>(pfnExport)) || !pvCtx)
         return kErrInvalidParameter;
     int fd = -1;
     bool wrong_mode = false;
@@ -3205,7 +3213,7 @@ static WINAPI DWORD tt_EfsClientReadFileRaw(fe_export_cb_t pfnExport, void *pvCb
 static DWORD fe_write_raw_common(fe_import_cb_t pfnImport, void *pvCbCtx, void *pvCtx,
                                  const void *pvHdr, ULONG cbHdr)
 {
-    if (!pfnImport || !tt_mem_readable(reinterpret_cast<const void *>(pfnImport), 1) || !pvCtx)
+    if (!pfnImport || !tt_code_callable(reinterpret_cast<const void *>(pfnImport)) || !pvCtx)
         return kErrInvalidParameter;
     if (cbHdr > (4u << 20) || (cbHdr > 0 && (!pvHdr || !tt_mem_readable(pvHdr, cbHdr))))
         return kErrInvalidParameter;

@@ -13962,3 +13962,13 @@ src/rtworkq.cpp                      ^test_bbit_mft_sibs_1440\b
 src/urlmon.cpp                       ^test_bbit_mft_sibs_1440\b
 src/mfsource.cpp                     ^test_bbit_mft_sibs_1440\b
 tests/test_bbit_mft_sibs_1440.c      ^test_bbit_mft_sibs_1440\b
+# test_sib_wmv_p4_1440: wmvcore LT-C3-01/SIB-IO-5/SIB-OOM-6, p4/p3/wintab32 ACP & NX, cfb OOM, shobj EINTR
+src/wmvcore.cpp                      ^test_sib_wmv_p4_1440\b
+src/p4_tail_w4.cpp                   ^test_sib_wmv_p4_1440\b
+src/p4_tail_w2.cpp                   ^test_sib_wmv_p4_1440\b
+src/p4_tail_w1.cpp                   ^test_sib_wmv_p4_1440\b
+src/p3_nobuiltin_a.cpp               ^test_sib_wmv_p4_1440\b
+src/wintab32.cpp                     ^test_sib_wmv_p4_1440\b
+src/cfb.cpp                          ^test_sib_wmv_p4_1440\b
+src/shobj.cpp                        ^test_sib_wmv_p4_1440\b
+tests/test_sib_wmv_p4_1440.c         ^test_sib_wmv_p4_1440\b
