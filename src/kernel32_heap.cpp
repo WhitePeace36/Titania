@@ -1688,7 +1688,7 @@ static TT_AI size_t lfh_slab_sig(const lfh_slab *s) { return (size_t)0x4C4648534
 static TT_AI lfh_slab *lfh_slab_of(const void *p) { return (lfh_slab *)((uintptr_t)p & ~(uintptr_t)(LFH_SLAB_SIZE - 1)); }
 static inline uint8_t *lfh_slot_user(const lfh_slab *s, uint32_t idx) { return (uint8_t *)s + LFH_SLAB_HDR + (size_t)idx * s->stride + LFH_SLOT_HDR; }
 
-static constexpr uint32_t lfh_class_cap(unsigned ci)
+static TT_AI constexpr uint32_t lfh_class_cap(unsigned ci)
 {
     if (ci < 16u) return (ci + 1u) << 4;
     unsigned g = (ci - 16u) >> 3;
@@ -1732,7 +1732,7 @@ static TT_AI uint32_t lfh_slot_idx(const lfh_slab *s, const void *p)   /* (also 
 }
 /* slots in a magazine, of which a thread holds two per class: at first, and once the thread has had to come back often
  * enough. (Each slot can keep a 64 KiB slab from going back to the system, so there are not many however small they are) */
-static constexpr uint32_t lfh_mag_min(unsigned ci) { uint32_t n = 32768u / lfh_class_cap(ci), m = ci < 4u ? 16u : 8u; return n < m ? n : m; }
+static TT_AI constexpr uint32_t lfh_mag_min(unsigned ci) { uint32_t n = 32768u / lfh_class_cap(ci), m = ci < 4u ? 16u : ci < 32u ? 8u : 4u; return n < m ? n : m; }
 static constexpr uint32_t lfh_mag_max(unsigned ci) { uint32_t n = 32768u / lfh_recip_tbl.e[ci].stride, m = lfh_mag_min(ci); return n > 256u ? 256u : n > m ? n : m; }
 
 static inline void lfh_avail_push(lfh_class *c, lfh_slab *s)
@@ -1800,7 +1800,7 @@ struct lfh_tcache {
     xheap *heap;
 };
 /* m is the class's magazine in use. The word before its first slot is NULL: that is how lfh_tc_pop finds it empty */
-static inline void lfh_tc_use(lfh_tcache *tc, unsigned ci, lfh_mag *m)
+static TT_AI void lfh_tc_use(lfh_tcache *tc, unsigned ci, lfh_mag *m)
 {
     static_assert(offsetof(lfh_mag, slot) == offsetof(lfh_mag, next) + sizeof m->next);
     if (m->next) m->next = NULL;   /* (lfh_mag_none is all threads': not written) */
@@ -1809,7 +1809,7 @@ static inline void lfh_tc_use(lfh_tcache *tc, unsigned ci, lfh_mag *m)
     tc->end[ci] = m->slot + m->cap;
 }
 /* the magazine in use with its n, which is not kept up to date; lfh_tc_use after a change to it */
-static inline lfh_mag *lfh_tc_mag(lfh_tcache *tc, unsigned ci)
+static TT_AI lfh_mag *lfh_tc_mag(lfh_tcache *tc, unsigned ci)
 {
     lfh_mag *m = tc->mag[ci];
     uint32_t n = (uint32_t)(tc->top[ci] - m->slot);
@@ -2573,20 +2573,22 @@ static WINAPI __attribute__((noinline)) void *lfh_alloc_one(xheap *h, unsigned c
 static TT_AI void *lfh_alloc_slow_here(lfh_tcache *tc, xheap *h, unsigned ci, size_t n, bool zero)
 {
     if (tc) {
-        lfh_mag *m = tc->spare[ci], *e = lfh_tc_mag(tc, ci);
-        if (e->cap > 16) e->cap = lfh_mag_min(ci);   /* what is freed next may be from anywhere */
-        if (m->n) {
+        lfh_mag *m = tc->spare[ci];
+        if (__builtin_expect(m->n != 0, 0)) {
+            lfh_mag *e = lfh_tc_mag(tc, ci);
+            if (e->cap > 16) e->cap = lfh_mag_min(ci);   /* what is freed next may be from anywhere */
             void *p = m->slot[--m->n];
             tc->spare[ci] = e;
             lfh_tc_use(tc, ci, m);
             return lfh_hand_out(p, n, zero);
         }
-        lfh_tc_use(tc, ci, e);
         uint8_t *p = tc->fresh[ci];
-        if (p != tc->fresh_end[ci]) {
+        if (__builtin_expect(p != tc->fresh_end[ci], 1)) {
             tc->fresh[ci] = p + lfh_recip_tbl.e[ci].stride;
             return lfh_hand_out(p, n, zero && lfh_slab_of(p)->dirty);
         }
+        lfh_mag *e = lfh_tc_mag(tc, ci);
+        if (e->cap > 16) { e->cap = lfh_mag_min(ci); lfh_tc_use(tc, ci, e); }
     }
     return lfh_alloc_refill(tc, h, ci, n, zero);
 }
@@ -2662,16 +2664,6 @@ static TT_AI void *lfh_alloc_next(xheap *ph, size_t n, bool zero)
     return lfh_alloc_slow_here(tc, ph, ci, n, zero);
 }
 static uint32_t g_heap_user_info_count = 0;
-/* 1: freed into thread cache, 0: not handled (unclaimed), -1: claimed, magazine full (hand to lfh_free_slow) */
-static TT_AI int lfh_free_quick(void *p, const lfh_slab *s)
-{
-    const xheap *h = s->heap;
-    if (__builtin_expect(!h->is_process || word_set(&h->owner) || word_set(&g_heap_user_info_count), 0)) return 0;
-    lfh_tcache *tc = lfh_tc_p;
-    if (__builtin_expect(!tc || !lfh_claim(p), 0)) return 0;
-    __atomic_signal_fence(__ATOMIC_ACQ_REL);
-    return __builtin_expect(lfh_tc_push_claimed(tc, s->cls, p), 1) ? 1 : -1;
-}
 static inline void *lfh_alloc_raw(xheap *h, size_t n, bool zero) { return h->is_process ? lfh_alloc_process(h, n, zero) : lfh_alloc_private(h, n, zero); }
 
 /* The magazine in use is full, or (claimed false) a HeapLock is held: the block is still live, and goes to its slab */
@@ -3307,13 +3299,24 @@ static TT_FAR_FN uintptr_t ms_heap_free_full(uintptr_t p, uintptr_t claimed)
     }
     return heap_free_status<true>((void *)p);
 }
-WINAPI TT_NOSP void tt_heap_free_ms(void *p)
+static TT_AI void heap_free_ms_body(void *p)
 {
     if (!p) return;
-    lfh_slab *s = lfh_live_slab(p);
-    int q = __builtin_expect(s != NULL, 1) ? lfh_free_quick(p, s) : 0;
-    if (__builtin_expect(q <= 0, 0)) (void)TT_COLD_CALL(ms_heap_free_full, p, (uintptr_t)(q < 0));
+    uintptr_t claimed = 0;
+    if (lfh_slab *s = lfh_live_slab(p); __builtin_expect(s != NULL, 1)) {
+        const xheap *h = s->heap;
+        lfh_tcache *tc;
+        if (__builtin_expect(h->is_process && !word_set(&h->owner) && !word_set(&g_heap_user_info_count)
+                             && (tc = lfh_tc_p) != NULL && lfh_claim(p), 1)) {
+            __atomic_signal_fence(__ATOMIC_ACQ_REL);
+            if (__builtin_expect(lfh_tc_push_claimed(tc, s->cls, p), 1)) return;
+            claimed = 1;
+        }
+    }
+    (void)TT_COLD_CALL(ms_heap_free_full, p, claimed);
 }
+WINAPI TT_NOSP void tt_heap_free_ms(void *p) { heap_free_ms_body(p); }
+CDECL TT_NOSP void tt_heap_free_cdecl(void *p) { heap_free_ms_body(p); }
 void tt_heap_free(void *p) { heap_free_status(p); }
 /* the block's size; (size_t)-1 for a pointer that is no block */
 size_t tt_heap_size(const void *p)
@@ -3637,9 +3640,14 @@ static WINAPI TT_NOSP BOOL tt_HeapFree(HANDLE h, DWORD f, void *p)
     if (!(f & 1 /* HEAP_NO_SERIALIZE */)) h = NULL;   /* (it differs only while someone has the lock) */
     if (TT_64 || !h) {   /* (i386 has no register to keep h) */
         if (__builtin_expect((s = lfh_live_slab(p)) != NULL, 1)) {
-            int q = lfh_free_quick(p, s);
-            if (__builtin_expect(q > 0, 1)) return TRUE;
-            if (q < 0) p = (void *)((uintptr_t)p | 1u);
+            const xheap *xh = s->heap;
+            lfh_tcache *tc;
+            if (__builtin_expect(xh->is_process && !word_set(&xh->owner) && !word_set(&g_heap_user_info_count)
+                                 && (tc = lfh_tc_p) != NULL && lfh_claim(p), 1)) {
+                __atomic_signal_fence(__ATOMIC_ACQ_REL);
+                if (__builtin_expect(lfh_tc_push_claimed(tc, s->cls, p), 1)) return TRUE;
+                p = (void *)((uintptr_t)p | 1u);
+            }
         }
     }
     return (BOOL)TT_FAR_PICK(s, heap_free_slot, heap_free_full, h, p);

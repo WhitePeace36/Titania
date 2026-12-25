@@ -835,6 +835,7 @@ static __attribute__((noinline)) CDECL void *alloc_failed(void *old, size_t n, b
 }
 extern WINAPI void *tt_heap_alloc_ms(size_t n, bool zero);
 extern WINAPI void tt_heap_free_ms(void *p);
+extern CDECL void tt_heap_free_cdecl(void *p);
 extern WINAPI void *tt_heap_realloc_ms(void *p, size_t n, bool zero_new);
 extern WINAPI size_t tt_heap_size_ms(const void *p);
 static WINAPI __attribute__((noinline, cold)) void *alloc_failed_ms(void *old, size_t n, bool zero)
@@ -864,7 +865,6 @@ static CDECL __attribute__((no_stack_protector)) void *tt_realloc(void *p, size_
     void *q = tt_heap_realloc_ms(p, n, false);
     return __builtin_expect(q != NULL, 1) ? q : alloc_failed_ms(p, n, false);
 }
-static CDECL __attribute__((no_stack_protector)) void tt_free(void *p) { tt_heap_free_ms(p); }
 /* NULL (sweep324 p3._msize, p3._expand) */
 template <crt_dll D> static CDECL __attribute__((noinline, cold)) size_t heap_null_ms(void) { if (D == CRT_SHARED) return tt_heap_size_ms(NULL); crt_refuse<D>(); return (size_t)-1; }
 template <crt_dll D> static CDECL __attribute__((no_stack_protector)) size_t tt__msize(void *p) { return __builtin_expect(!p, 0) ? heap_null_ms<D>() : tt_heap_size_ms(p); }
@@ -886,8 +886,6 @@ static WINAPI __attribute__((noinline, cold)) void *new_failed_ms(size_t n)
     }
 }
 static CDECL __attribute__((no_stack_protector)) void *tt__malloc_base(size_t n) { return tt_malloc(n); }
-/* _free_base is free: the block is the Titania heap's (bug: host free() on it aborted in glibc, audit 9.2) */
-static CDECL __attribute__((no_stack_protector)) void tt__free_base(void *p) { tt_heap_free_ms(p); }
 static CDECL __attribute__((no_stack_protector)) void *tt__calloc_base(size_t a, size_t b) { return tt_calloc(a, b); }
 static CDECL __attribute__((no_stack_protector)) void *tt__realloc_base(void *p, size_t n) { return tt_realloc(p, n); }
 static CDECL int tt__heapchk(void) { return -2; /* _HEAPOK */ }
@@ -1597,13 +1595,14 @@ template <crt_dll D> static CDECL WCHAR *tt__wfullpath(WCHAR *buf, const WCHAR *
  * "size needed" read as success); now NULL with ERANGE, as _wfullpath */
 template <crt_dll D> static CDECL char *tt__fullpath(char *b, const char *p, size_t n)
 {
-    WCHAR *wp = p ? crt_path_to_w(p) : NULL, *w = tt__wfullpath<D>(NULL, wp, 0);
+    constexpr bool ucrt = D != CRT_MSVCRT;
+    WCHAR *wp = p ? crt_path_to_w(p, ucrt) : NULL, *w = tt__wfullpath<D>(NULL, wp, 0);
     free(wp);
     if (!w) return NULL;
-    int need = crt_w_to_path(w, NULL, 0);
+    int need = crt_w_to_path(w, NULL, 0, ucrt);
     if (!b) { b = (char *)tt_heap_alloc((size_t)need, false); n = (size_t)need; }   /* freed with free() */
     else if (n < (size_t)need) { tt_heap_free(w); errno = n || D != CRT_MSVCRT ? ERANGE : EINVAL; return NULL; }
-    if (b) crt_w_to_path(w, b, need);
+    if (b) crt_w_to_path(w, b, need, ucrt);
     tt_heap_free(w);
     return b;
 }
@@ -1671,8 +1670,8 @@ TT_EXPORTS("msvcrt", crt, TT_X(_set_new_handler), TT_X(_query_new_handler),
     TT_X(__intrinsic_abnormal_termination),
 #endif
     TT_X(malloc), TT_X(calloc), TT_X(realloc),
-    TT_X(free), TT_MSVCRT(_msize), TT_X(_recalloc), TT_MSVCRT(_expand),
-    TT_X(_malloc_base), TT_X(_free_base), TT_X(_calloc_base), TT_X(_realloc_base), TT_X(_callnewh), TT_X(_query_new_mode),
+    { "free", (void *)tt_heap_free_cdecl }, TT_MSVCRT(_msize), TT_X(_recalloc), TT_MSVCRT(_expand),
+    TT_X(_malloc_base), { "_free_base", (void *)tt_heap_free_cdecl }, TT_X(_calloc_base), TT_X(_realloc_base), TT_X(_callnewh), TT_X(_query_new_mode),
     TT_X(_heapchk), TT_X(_resetstkoflw), TT_X(memcpy), TT_X(memmove), TT_X(memset), TT_X(memcmp), TT_X(memchr), { "_memicmp", (void *)memicmp_<false> },
     { "_pctype", (void *)&ctype_ptr }, TT_X(asctime), TT_MSVCRT(asctime_s), TT_X(_wasctime), TT_MSVCRT(_wasctime_s), TT_MSVCRT(_ctime64), TT_MSVCRT(_ctime32),
     { "ctime", TT_64 ? (void *)tt__ctime64<CRT_MSVCRT> : (void *)tt__ctime32<CRT_MSVCRT> }, TT_MSVCRT(_wctime64), TT_MSVCRT(_wctime32),
@@ -1821,7 +1820,7 @@ static void expand_wildcards(std::vector<WCHAR *> &out, WCHAR *arg)
 enum find_layout { F32, F32I64, F64I32, F64 };
 struct find_fields { unsigned attrib; int64_t tc, ta, tw; uint64_t size; const WCHAR *name; };
 /* write one entry into the caller's struct; wide selects the name type */
-static void find_store(void *out, find_layout L, bool wide, const find_fields &f)
+static void find_store(void *out, find_layout L, bool wide, const find_fields &f, bool ucrt)
 {
     uint8_t *p = (uint8_t *)out;
     tt_wr32_le(p, f.attrib);
@@ -1834,13 +1833,13 @@ static void find_store(void *out, find_layout L, bool wide, const find_fields &f
     }
     if (wide) { size_t n = tt_wcslen(f.name); if (n > 259) n = 259; memcpy(p + name_off, f.name, n * 2); tt_wr16_le(p + name_off + n * 2, 0); }
     else {
-        int n = crt_w_to_path(f.name, (char *)(p + name_off), 260);
+        int n = crt_w_to_path(f.name, (char *)(p + name_off), 260, ucrt);
         if (n <= 0) {
-            int need = crt_w_to_path(f.name, NULL, 0);
+            int need = crt_w_to_path(f.name, NULL, 0, ucrt);
             if (need > 0) {
                 char *tmp = (char *)malloc((size_t)need);
                 if (tmp) {
-                    int got = crt_w_to_path(f.name, tmp, need);
+                    int got = crt_w_to_path(f.name, tmp, need, ucrt);
                     size_t copy_n = got > 0 ? (size_t)(got - 1) : 0;
                     if (copy_n > 259) copy_n = 259;
                     memcpy(p + name_off, tmp, copy_n);
@@ -1855,7 +1854,7 @@ static void find_store(void *out, find_layout L, bool wide, const find_fields &f
 /* false: a time without a time_t (1890, 1969, 3005) is -1 and leaves EINVAL beside the entry (Win11 26100, sweep327 stat.*) */
 extern time_t tt_time_sat(int64_t s);   /* file.cpp */
 /* asked: _findfirst64 and _findnext64, a time without a time_t is -1 and EINVAL (sweep341) */
-static bool find_fill(void *out, find_layout L, bool wide, const crt_wfd &w, bool asked)
+static bool find_fill(void *out, find_layout L, bool wide, const crt_wfd &w, bool asked, bool ucrt)
 {
     find_fields f;
     f.attrib = w.dwFileAttributes & 0x37;    /* _A_RDONLY|HIDDEN|SYSTEM|SUBDIR|ARCH */
@@ -1870,7 +1869,7 @@ static bool find_fill(void *out, find_layout L, bool wide, const crt_wfd &w, boo
     f.tc = time(w.ftC); f.ta = time(w.ftA); f.tw = time(w.ftW);
     f.size = ((uint64_t)w.nFileSizeHigh << 32) | w.nFileSizeLow;
     f.name = w.cFileName;
-    find_store(out, L, wide, f);
+    find_store(out, L, wide, f, ucrt);
     return ok;
 }
 /* the errno Microsoft documents for them (bug: ENOENT for everything); one that finds leaves it alone */
@@ -1893,7 +1892,7 @@ template <crt_dll D> static intptr_t find_first(const WCHAR *spec, void *out, fi
     crt_wfd w;
     HANDLE h = ff(spec, &w);
     if (h == (HANDLE)(LONG_PTR)-1) return find_failed();
-    errno = find_fill(out, L, wide, w, asked) ? saved : EINVAL;
+    errno = find_fill(out, L, wide, w, asked, D != CRT_MSVCRT) ? saved : EINVAL;
     return (intptr_t)h;
 }
 template <crt_dll D> static int find_next(intptr_t h, void *out, find_layout L, bool wide)
@@ -1906,7 +1905,7 @@ template <crt_dll D> static int find_next(intptr_t h, void *out, find_layout L, 
     if (h == -1) { if (asked) return find_refused<D>(); errno = ENOENT; return -1; }
     if (!fn((HANDLE)h, &w)) { if (out) return find_failed(); errno = ENOENT; return -1; }
     if (!out) return find_refused<CRT_SHARED>();
-    errno = find_fill(out, L, wide, w, asked) ? saved : EINVAL;
+    errno = find_fill(out, L, wide, w, asked, D != CRT_MSVCRT) ? saved : EINVAL;
     return 0;
 }
 template <crt_dll D> static CDECL int tt__findclose(intptr_t h)
@@ -1916,7 +1915,7 @@ template <crt_dll D> static CDECL int tt__findclose(intptr_t h)
     return 0;
 }
 #define FIND_PAIR(suffix, layout)                                                                                         \
-    template <crt_dll D> static CDECL intptr_t tt__findfirst##suffix(const char *s, void *o) { WCHAR *w = s ? crt_path_to_w(s) : NULL; intptr_t r = find_first<D>(w, o, layout, false); free(w); return r; } \
+    template <crt_dll D> static CDECL intptr_t tt__findfirst##suffix(const char *s, void *o) { WCHAR *w = s ? crt_path_to_w(s, D != CRT_MSVCRT) : NULL; intptr_t r = find_first<D>(w, o, layout, false); free(w); return r; } \
     template <crt_dll D> static CDECL int tt__findnext##suffix(intptr_t h, void *o) { return find_next<D>(h, o, layout, false); }               \
     template <crt_dll D> static CDECL intptr_t tt__wfindfirst##suffix(const WCHAR *s, void *o) { return find_first<D>(s, o, layout, true); }    \
     template <crt_dll D> static CDECL int tt__wfindnext##suffix(intptr_t h, void *o) { return find_next<D>(h, o, layout, true); }

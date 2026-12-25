@@ -9,6 +9,7 @@
 #include <winioctl.h>
 #include <shellapi.h>
 #include <setupapi.h>
+#include <errno.h>
 #include <io.h>
 #include <stdio.h>
 #include <string.h>
@@ -100,10 +101,18 @@ static void is_created(const char *dir, const char *leaf, ULONGLONG want, DWORD 
     static const int lists[] = { 1, 2, 3, 37, 38, 60 };
     for (int i = 0; i < 6; i++) { CHECK(!NT(list_t, NtQueryDirectoryFile)(d, NULL, NULL, NULL, &io, q, sizeof q, lists[i], TRUE, &us, TRUE), "class %d", lists[i]); IS("NtQueryDirectoryFile", q[1]); }
     CloseHandle(d);
-    want = want / 10000000 - 11644473600ULL;
+    /* Win11 26100 (run21/p38_sweep327 q1440.stat.{msvcrt,ucrtbase}.{1890.create,1969.all}): pre-1970 times give -1 + EINVAL */
+    const int pre1970 = want < FT(0);
+    want = pre1970 ? (ULONGLONG)-1LL : want / 10000000 - 11644473600ULL;
+    errno = 0;
     CHECK(!_stat64(p, &s), "%s", p); IS("_stat64", s.st_ctime);
+    if (pre1970) CHECK(errno == EINVAL, "%s, _stat64 errno=%d", p, errno);
     int fd = _open_osfhandle((intptr_t)f, 0);
-    if (!(attributes & FILE_ATTRIBUTE_DIRECTORY)) { CHECK(!_fstat64(fd, &s), "%s", p); IS("_fstat64", s.st_ctime); }
+    if (!(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        errno = 0;
+        CHECK(!_fstat64(fd, &s), "%s", p); IS("_fstat64", s.st_ctime);
+        if (pre1970) CHECK(errno == EINVAL, "%s, _fstat64 errno=%d", p, errno);
+    }
     _close(fd);
 }
 static void dates(void)
