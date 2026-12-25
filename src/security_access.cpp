@@ -3,6 +3,7 @@
 #include "util/sa_copy.h"
 #include "nls.h"
 #include "util/fd_io.h"
+#include "util/try_alloc.h"
 #include "util/wow64_out.h"
 #include <errno.h>
 #include <sys/mman.h>
@@ -66,6 +67,36 @@ static bool ace_type_applies(const BYTE *ace, const GUID *const *types, int ntyp
     *sid = ace + 8;
     return true;
 }
+template <size_t N> struct sid_sbo {
+    sid_buf sbo[N];
+    std::vector<sid_buf> heap;
+    size_t n = 0;
+    bool empty() const { return n == 0; }
+    size_t size() const { return n; }
+    const sid_buf *data() const { return n <= N ? sbo : heap.data(); }
+    const sid_buf *begin() const { return data(); }
+    const sid_buf *end() const { return data() + n; }
+    const sid_buf &operator[](size_t i) const { return data()[i]; }
+    void assign_sids(const std::vector<sid_buf> &src)
+    {
+        n = src.size();
+        if (n <= N) {
+            for (size_t i = 0; i < n; i++) sbo[i] = src[i];
+        } else {
+            heap = src;
+        }
+    }
+    void assign_caps(const std::vector<group_def> &src)
+    {
+        n = src.size();
+        if (n <= N) {
+            for (size_t i = 0; i < n; i++) sbo[i] = src[i].sid;
+        } else {
+            heap.reserve(n);
+            for (const group_def &c : src) heap.push_back(c.sid);
+        }
+    }
+};
 /* consistent snapshot of mutable token state taken once under tk->lock for access_check */
 struct token_snap {
     DWORD kind = 0;
@@ -75,7 +106,8 @@ struct token_snap {
     sid_buf user, pkg_sid;
     int ngroups = 0;
     group_def groups[MAX_GROUPS];
-    std::vector<sid_buf> restrict_sids, cap_sids;
+    sid_sbo<4> restrict_sids;
+    sid_sbo<8> cap_sids;
 };
 static token_snap snap_token(const token *tk)
 {
@@ -94,13 +126,12 @@ static token_snap snap_token(const token *tk)
     /* a service is checked as LocalSystem, at System level (recorded: RUN14 question 133); its token names the user */
     static_assert(MAX_GROUPS >= 16, "room for one more than the 10 base_groups() gives");
     if (sys) { s.groups[s.ngroups++] = { make_sid(5, { 18 }), 7 }; s.il = 16384; }
-    if (tk->nrestrict) s.restrict_sids = tk->restrict_sids;
+    if (tk->nrestrict) s.restrict_sids.assign_sids(tk->restrict_sids);
     s.write_restricted = tk->write_restricted;
     s.appcontainer = tk->appcontainer;
     if (tk->appcontainer) {
         s.pkg_sid = tk->pkg_sid;
-        s.cap_sids.reserve(tk->caps.size());
-        for (const group_def &c : tk->caps) s.cap_sids.push_back(c.sid);
+        s.cap_sids.assign_caps(tk->caps);
     }
     return s;
 }
@@ -469,6 +500,7 @@ static DWORD nt_to_win(NTSTATUS_S st)
     case 0xC0000022: return ERROR_ACCESS_DENIED;
     case 0xC0000061: return 1314;  /* ERROR_PRIVILEGE_NOT_HELD */
     case 0xC000000D: return ERROR_INVALID_PARAMETER;
+    case 0xC000009A: return 1450;  /* ERROR_NO_SYSTEM_RESOURCES */
     default: return 317;
     }
 }
@@ -513,23 +545,28 @@ static WINAPI NTSTATUS_S tt_NtAccessCheckByType(SD_ *sd, void *self, HANDLE toke
 
 /* one result per element of the type list; an ACE for an element applies to the elements below it */
 static NTSTATUS_S check_result_list(const SD_ *sd, const void *self, HANDLE token_h, DWORD desired, const OBJECT_TYPE_LIST_ *list, ULONG nlist,
-                                    const GENERIC_MAPPING_ *map, void *privs, ULONG *privlen, std::vector<DWORD> &g_out, std::vector<NTSTATUS_S> &s_out)
+                                    const GENERIC_MAPPING_ *map, void *privs, ULONG *privlen, tt::TryBuf &g_out, tt::TryBuf &s_out)
 {
+    constexpr ULONG MAX_OTL_LIST = 65536u;
     NTSTATUS pst = 0;
     size_t list_bytes = 0;
     if (!tt::checked_mul((size_t)nlist, sizeof(OBJECT_TYPE_LIST_), &list_bytes)) return (NTSTATUS_S)0xC0000005;
     sid_buf self_sid;
     if (!self_copy(self, self_sid, &pst)) return (NTSTATUS_S)pst;
     if (!tt_probe_read_range(list, list_bytes, &pst)) return (NTSTATUS_S)pst;
-    std::vector<OBJECT_TYPE_LIST_> lcopy(nlist);
-    memcpy(lcopy.data(), list, list_bytes);
-    std::vector<GUID> guids(nlist);
+    if (nlist > MAX_OTL_LIST) return (NTSTATUS_S)0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
+    tt::TryBuf lcopy_buf, guids_buf;
+    if (!lcopy_buf.append(list, list_bytes)) return (NTSTATUS_S)0xC000009A;
+    const OBJECT_TYPE_LIST_ *lcopy = (const OBJECT_TYPE_LIST_ *)lcopy_buf.data();
     for (ULONG i = 0; i < nlist; i++) {
+        GUID g = {};
         if (lcopy[i].ObjectType) {
             if (!tt_probe_read_range(lcopy[i].ObjectType, 16, &pst)) return (NTSTATUS_S)pst;
-            memcpy(&guids[i], lcopy[i].ObjectType, 16);
+            memcpy(&g, lcopy[i].ObjectType, 16);
         }
+        if (!guids_buf.append(&g, sizeof g)) return (NTSTATUS_S)0xC000009A;
     }
+    const GUID *guids = (const GUID *)guids_buf.data();
     token *tk = nullptr;
     GENERIC_MAPPING_ lmap = {};
     DWORD plen = 0;
@@ -544,8 +581,6 @@ static NTSTATUS_S check_result_list(const SD_ *sd, const void *self, HANDLE toke
             return (NTSTATUS_S)0xC000000D;
     }
     ac_out priv_res = {};
-    g_out.resize(nlist);
-    s_out.resize(nlist);
     for (ULONG i = 0; i < nlist; i++) {
         const GUID *types[5];
         int n = 0;
@@ -558,8 +593,9 @@ static NTSTATUS_S check_result_list(const SD_ *sd, const void *self, HANDLE toke
         ac_out r = {};
         access_check(v, tk, desired, &lmap, self, types, n, r);
         if (i == 0) priv_res = r;
-        g_out[i] = r.status ? 0u : r.granted;
-        s_out[i] = r.status;
+        DWORD gr = r.status ? 0u : r.granted;
+        if (!g_out.append(&gr, sizeof gr) || !s_out.append(&r.status, sizeof r.status))
+            return (NTSTATUS_S)0xC000009A;
     }
     return put_privs(priv_res, (DWORD *)privs, plen, privlen) ? 0 : (NTSTATUS_S)0xC0000023;
 }
@@ -574,8 +610,7 @@ NTSTATUS_S tt_sec::nt_access_check_result_list(const SD_ *sd, const void *self, 
         return (NTSTATUS_S)0xC0000005;
     if (!tt_probe_write_range(granted_list, out_bytes, &pst)) return (NTSTATUS_S)pst;
     if (!tt_probe_write_range(status_list, out_bytes, &pst)) return (NTSTATUS_S)pst;
-    std::vector<DWORD> g_out;
-    std::vector<NTSTATUS_S> s_out;
+    tt::TryBuf g_out, s_out;
     if (NTSTATUS_S st = check_result_list(sd, self, token_h, desired, list, nlist, map, privs, privlen, g_out, s_out)) return st;
     memcpy(granted_list, g_out.data(), out_bytes);
     memcpy(status_list, s_out.data(), out_bytes);
@@ -586,11 +621,16 @@ static WINAPI BOOL tt_AccessCheckByTypeResultList(SD_ *sd, void *self, HANDLE to
                                                   const GENERIC_MAPPING_ *map, void *privs, DWORD *privlen, DWORD *granted, DWORD *status)
 {
     if (!list || !nlist) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::vector<DWORD> g;
-    std::vector<NTSTATUS_S> s;
-    if (NTSTATUS_S st = check_result_list(sd, self, token, desired, list, nlist, map, privs, privlen, g, s)) { tt_set_last_error(nt_to_win(st)); return FALSE; }
+    size_t out_bytes = 0;
+    if (!tt::checked_mul((size_t)nlist, sizeof(DWORD), &out_bytes)) { tt_set_last_error(998); return FALSE; }
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(granted, out_bytes, &pst)) { tt_set_last_error(nt_to_win((NTSTATUS_S)pst)); return FALSE; }
+    if (!tt_probe_write_range(status, out_bytes, &pst)) { tt_set_last_error(nt_to_win((NTSTATUS_S)pst)); return FALSE; }
+    tt::TryBuf g_buf, s_buf;
+    if (NTSTATUS_S st = check_result_list(sd, self, token, desired, list, nlist, map, privs, privlen, g_buf, s_buf)) { tt_set_last_error(nt_to_win(st)); return FALSE; }
+    const DWORD *g = (const DWORD *)g_buf.data();
+    const NTSTATUS_S *s = (const NTSTATUS_S *)s_buf.data();
     if (s[0]) tt_set_last_error(nt_to_win(s[0]));
-    if (!granted || !status) { tt_set_last_error(998); return FALSE; }
     for (DWORD i = 0; i < nlist; i++) {
         granted[i] = g[i];
         status[i] = s[i] ? nt_to_win(s[i]) : 0;

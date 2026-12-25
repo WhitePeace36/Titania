@@ -12302,3 +12302,10 @@ src/seh32.cpp                          ^test_h8_w1b_sync_iocp_xmm_1440\b
 src/user32_misc.cpp                    ^test_h8_w1b_sync_iocp_xmm_1440\b
 src/user32_geom.cpp                    ^test_h8_w1b_sync_iocp_xmm_1440\b
 tests/test_h8_w1b_sync_iocp_xmm_1440.c ^test_h8_w1b_sync_iocp_xmm_1440\b
+# test_h8_w2b_rpc_sec_1440: Hunt-8 Wave 2B (H8-J-1, H8P-11, H8-H-1, H8P-6, H8P-3, H8HP-12)
+src/rpcrt4_ext.cpp                   ^test_h8_w2b_rpc_sec_1440\b
+src/rpc_rt.cpp                       ^test_h8_w2b_rpc_sec_1440\b
+src/kernelbase_appmodel_ext.cpp      ^test_h8_w2b_rpc_sec_1440\b
+src/orpc.cpp                         ^test_h8_w2b_rpc_sec_1440\b
+src/security_access.cpp              ^test_h8_w2b_rpc_sec_1440\b
+tests/test_h8_w2b_rpc_sec_1440.c     ^test_h8_w2b_rpc_sec_1440\b

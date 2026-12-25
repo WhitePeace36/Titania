@@ -11,7 +11,9 @@
  *  - Low-level I_Rpc* transport/memory/async/status/window/UUID helpers
  */
 #include "ndr.h"
+#include "util/guest_copy.h"
 #include "util/guid.h"
+#include "util/unwind_undo.h"
 #include <arpa/inet.h>
 #include <atomic>
 #include <errno.h>
@@ -40,6 +42,7 @@ extern DWORD tt_rpc_async_recv(tt_rpc_async_conn *conn, int cancel_rd, uint8_t *
 extern void tt_rpc_async_conn_close(tt_rpc_async_conn *conn);
 extern void tt_rpc_set_dont_serialize_ctx(void);
 extern LONG tt_rpc_sctx_lock(void *binding, void *user_ctx, bool exclusive);
+extern bool tt_process_is_shutting_down(void);
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 
 namespace {
@@ -144,6 +147,7 @@ struct AsyncCall {
     HANDLE apc_thread = nullptr;
     void *ndr_state = nullptr;
     bool worker_done = false;
+    bool completing = false;
     bool notifying = false;
     pthread_t notify_tid = {};
     bool cancelled = false;
@@ -178,6 +182,16 @@ void async_call_unref(AsyncCall *ac)
 DWORD WINAPI async_recv_worker(void *p)
 {
     AsyncCall *ac = (AsyncCall *)p;
+    tt::UnwindUndo notify_undo(nullptr, [](void *arg) {
+        AsyncCall *c = (AsyncCall *)arg;
+        if (!c) return;
+        {
+            tt::ScopedLock l(c->lock);
+            c->notifying = false;
+            pthread_cond_broadcast(&c->cv);
+        }
+        async_call_unref(c);
+    }, true);
     uint8_t *rbuf = nullptr;
     uint32_t rlen = 0;
     DWORD fault = 0;
@@ -200,23 +214,30 @@ DWORD WINAPI async_recv_worker(void *p)
             ac->reply_len = rlen;
         }
         final_st = ac->wire_st ? ac->wire_st : ac->fault;
-        ac->worker_done = true;
-        ac->notifying = true;
-        ac->notify_tid = pthread_self();
+        ac->completing = true;
         as = ac->as;
         ntype = ac->notif_type;
         nu = ac->notif_u;
         apc_th = ac->apc_thread;
     }
-    /* Write guest RPC_ASYNC_STATE off-lock under probe while ac->notifying fences CompleteCall */
-    if (as && tt_mem_writable(as, sizeof(*as))) {
-        as->Event = 0; /* RpcCallComplete */
-        as->Reserved[1] = (LONG_PTR)final_st;
+    /* Write guest RPC_ASYNC_STATE via fault-safe tt_poke BEFORE publishing worker_done */
+    if (as) {
+        tt_poke(&as->Event, 0); /* RpcCallComplete */
+        tt_poke(&as->Reserved[1], (LONG_PTR)final_st);
+    }
+    {
+        tt::ScopedLock l(ac->lock);
+        ac->worker_done = true;
+        ac->notifying = true;
+        ac->notify_tid = pthread_self();
+        notify_undo.held(ac);
+        pthread_cond_broadcast(&ac->cv);
     }
     async_notify_snap(as, ntype, nu, 0, apc_th);
     {
         tt::ScopedLock l(ac->lock);
         ac->notifying = false;
+        notify_undo.end();
         pthread_cond_broadcast(&ac->cv);
     }
     async_call_unref(ac);
@@ -468,9 +489,11 @@ DWORD tt_rpc_async_dispatch(void *as_raw, const MIDL_STUB_DESC_ *desc, const uin
 
 static AsyncCall *async_find_ref(RPC_ASYNC_STATE_ *as)
 {
+    void *rt = nullptr;
+    if (!as || !tt_peek_ptr(&as->RuntimeInfo, &rt) || !rt) return nullptr;
     tt::ScopedLock l(g_rpc_ext_lock);
     auto it = g_async_calls.find(as);
-    if (it == g_async_calls.end() || it->second != as->RuntimeInfo) return nullptr;
+    if (it == g_async_calls.end() || it->second != rt) return nullptr;
     AsyncCall *ac = it->second;
     { tt::ScopedLock al(ac->lock); ac->refs++; }
     return ac;
@@ -519,11 +542,12 @@ static WINAPI LONG tt_RpcAsyncCompleteCall(RPC_ASYNC_STATE_ *as, void *reply)
                 if (!ac->abort_cancel) {
                     pending = true;
                 } else {
-                    while (!ac->worker_done) pthread_cond_wait(&ac->cv, &ac->lock);
+                    while (!ac->worker_done && !tt_process_is_shutting_down()) pthread_cond_wait(&ac->cv, &ac->lock);
+                    if (!ac->worker_done) pending = true;
                 }
             }
             if (!pending) {
-                while (ac->notifying && !pthread_equal(ac->notify_tid, self))
+                while (ac->notifying && !pthread_equal(ac->notify_tid, self) && !tt_process_is_shutting_down())
                     pthread_cond_wait(&ac->cv, &ac->lock);
             }
         }
@@ -580,7 +604,7 @@ static WINAPI LONG tt_RpcAsyncAbortCall(RPC_ASYNC_STATE_ *as, ULONG code)
     if (AsyncCall *ac = async_find_ref(as)) {
         {
             tt::ScopedLock l(ac->lock);
-            if (!ac->worker_done) {
+            if (!ac->worker_done && !ac->completing) {
                 ac->cancelled = true;
                 ac->abort_cancel = true;
                 ac->cancel_code = err;
@@ -601,7 +625,7 @@ static WINAPI LONG tt_RpcAsyncCancelCall(RPC_ASYNC_STATE_ *as, BOOL abort_call)
     if (AsyncCall *ac = async_find_ref(as)) {
         {
             tt::ScopedLock l(ac->lock);
-            if (!ac->worker_done) {
+            if (!ac->worker_done && !ac->completing) {
                 ac->cancelled = true;
                 if (abort_call) {
                     ac->abort_cancel = true;
@@ -2320,25 +2344,36 @@ static WINAPI void tt_NdrPipePush(char *state, void *buf, ULONG cnt)
 static WINAPI void tt_NdrPipeSendReceive(void *sm_v, void *pipes)
 {
     if (!sm_v || !tt_mem_writable(sm_v, sizeof(MIDL_STUB_MESSAGE_))) return;
-    MIDL_STUB_MESSAGE_ *sm = (MIDL_STUB_MESSAGE_ *)sm_v;
-    if (sm->RpcMsg && sm->RpcMsg->Handle && tt_rpc_server_is_valid_binding(sm->RpcMsg->Handle) == 0) {
-        auto fn = api<unsigned char *(WINAPI *)(void *, unsigned char *)>("rpcrt4", "NdrSendReceive");
-        if (fn) fn(sm_v, sm->Buffer);
-        return;
-    }
-    if (!pipes || !sm->BufferStart || !sm->Buffer || sm->Buffer < sm->BufferStart) return;
-    size_t len = (size_t)(sm->Buffer - sm->BufferStart);
-    if (len == 0 || len > (16u << 20) || !tt_mem_readable(sm->BufferStart, len)) return;
-    std::vector<uint8_t> payload(sm->BufferStart, sm->Buffer);
-    tt::ScopedLock l(g_rpc_ext_lock);
-    auto it = g_ndr_pipes.find(pipes);
-    if (it != g_ndr_pipes.end()) {
-        g_ndr_pipes_lru.splice(g_ndr_pipes_lru.begin(), g_ndr_pipes_lru, it->second.lru_it);
-        if (it->second.data.size() + payload.size() <= (16u << 20)) {
-            it->second.data.insert(it->second.data.end(), payload.begin(), payload.end());
-            sm->Buffer = sm->BufferStart;
+    MIDL_STUB_MESSAGE_ snap;
+    if (!tt_peek_copy(&snap, sm_v, sizeof(snap))) return;
+    if (snap.RpcMsg) {
+        if (!tt_mem_readable(snap.RpcMsg, sizeof(*snap.RpcMsg))) return;
+        void *handle = nullptr;
+        if (!tt_peek_ptr(&snap.RpcMsg->Handle, &handle)) return;
+        if (handle && tt_rpc_server_is_valid_binding(handle) == 0) {
+            auto fn = api<unsigned char *(WINAPI *)(void *, unsigned char *)>("rpcrt4", "NdrSendReceive");
+            if (fn) fn(sm_v, snap.Buffer);
+            return;
         }
     }
+    if (!pipes || !snap.BufferStart || !snap.Buffer || snap.Buffer < snap.BufferStart) return;
+    size_t len = (size_t)(snap.Buffer - snap.BufferStart);
+    if (len == 0 || len > (16u << 20) || !tt_mem_readable(snap.BufferStart, len)) return;
+    std::vector<uint8_t> payload(len);
+    if (!tt_peek_copy(payload.data(), snap.BufferStart, len)) return;
+    bool reset_buf = false;
+    {
+        tt::ScopedLock l(g_rpc_ext_lock);
+        auto it = g_ndr_pipes.find(pipes);
+        if (it != g_ndr_pipes.end()) {
+            g_ndr_pipes_lru.splice(g_ndr_pipes_lru.begin(), g_ndr_pipes_lru, it->second.lru_it);
+            if (it->second.data.size() + payload.size() <= (16u << 20)) {
+                it->second.data.insert(it->second.data.end(), payload.begin(), payload.end());
+                reset_buf = true;
+            }
+        }
+    }
+    if (reset_buf) tt_poke(&((MIDL_STUB_MESSAGE_ *)sm_v)->Buffer, snap.BufferStart);
 }
 static WINAPI unsigned char *tt_NdrServerInitialize(RPC_MESSAGE_ *msg, void *sm, const void *desc)
 {

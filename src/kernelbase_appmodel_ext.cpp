@@ -15,6 +15,7 @@
 #include "titania.h"
 #include "util/ascii.h"
 #include "util/filetime.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/reg_list.h"
 #include "util/reg_root.h"
@@ -801,23 +802,40 @@ static LONG open_package_info_impl(const WCHAR *packageFullName, UINT32 reserved
     std::u16string path;
     if (!reg_get_installed_path(full, path)) return ERROR_NOT_FOUND_KB2;
 
-    tt::ScopedLock lk(g_pkg_mu);
-    if (!g_pkg_slots) {
-        g_pkg_slots = new (std::nothrow) PkgInfoRecord[MAX_PKG_HANDLES]();
-        if (!g_pkg_slots) return (LONG)ERROR_OUTOFMEMORY_KB2;
-    }
-    for (uint32_t i = 0; i < MAX_PKG_HANDLES; i++) {
-        if (!g_pkg_slots[i].in_use) {
-            g_pkg_slots[i].in_use = true;
-            if (g_pkg_slots[i].gen == 0 || g_pkg_slots[i].gen > 0xFFFu) g_pkg_slots[i].gen = 1;
-            g_pkg_slots[i].full_name = std::move(full);
-            g_pkg_slots[i].path      = std::move(path);
-            g_pkg_slots[i].parsed    = std::move(parsed);
-            *packageInfoReference = encode_pkg_handle(i, g_pkg_slots[i].gen, PKGH_INFO);
-            return ERROR_SUCCESS;
+    void *handle_out = nullptr;
+    uint32_t slot = 0, gen = 0;
+    {
+        tt::ScopedLock lk(g_pkg_mu);
+        if (!g_pkg_slots) {
+            g_pkg_slots = new (std::nothrow) PkgInfoRecord[MAX_PKG_HANDLES]();
+            if (!g_pkg_slots) return (LONG)ERROR_OUTOFMEMORY_KB2;
+        }
+        for (uint32_t i = 0; i < MAX_PKG_HANDLES; i++) {
+            if (!g_pkg_slots[i].in_use) {
+                g_pkg_slots[i].in_use = true;
+                if (g_pkg_slots[i].gen == 0 || g_pkg_slots[i].gen > 0xFFFu) g_pkg_slots[i].gen = 1;
+                g_pkg_slots[i].full_name = std::move(full);
+                g_pkg_slots[i].path      = std::move(path);
+                g_pkg_slots[i].parsed    = std::move(parsed);
+                slot = i;
+                gen = g_pkg_slots[i].gen;
+                handle_out = encode_pkg_handle(i, gen, PKGH_INFO);
+                break;
+            }
         }
     }
-    return (LONG)ERROR_OUTOFMEMORY_KB2;
+    if (!handle_out) return (LONG)ERROR_OUTOFMEMORY_KB2;
+    if (!tt_poke(packageInfoReference, handle_out)) {
+        tt::ScopedLock lk(g_pkg_mu);
+        if (g_pkg_slots && g_pkg_slots[slot].in_use && g_pkg_slots[slot].gen == gen) {
+            g_pkg_slots[slot].in_use = false;
+            g_pkg_slots[slot].gen = (gen >= 0xFFFu) ? 1u : (gen + 1u);
+            g_pkg_slots[slot].full_name.clear();
+            g_pkg_slots[slot].path.clear();
+        }
+        return ERROR_NOACCESS;
+    }
+    return ERROR_SUCCESS;
 }
 
 /* ============================================================================
@@ -2225,12 +2243,16 @@ static LONG pkg_ctx_from_ref(void *pkgInfoRef, UINT32 index, void *reserved, voi
     uint32_t slot = 0, gen = 0;
     if (!decode_pkg_handle(pkgInfoRef, PKGH_INFO, &slot, &gen))
         return ERROR_INVALID_PARAMETER;
-    tt::ScopedLock lk(g_pkg_mu);
-    if (!g_pkg_slots) return ERROR_INVALID_PARAMETER;
-    const PkgInfoRecord &rec = g_pkg_slots[slot];
-    if (!rec.in_use || rec.gen != gen) return ERROR_INVALID_PARAMETER;
-    if (index > 0) return ERROR_NO_MORE_ITEMS_KB2;
-    *out = encode_pkg_handle(slot, gen, kind);
+    void *h = nullptr;
+    {
+        tt::ScopedLock lk(g_pkg_mu);
+        if (!g_pkg_slots) return ERROR_INVALID_PARAMETER;
+        const PkgInfoRecord &rec = g_pkg_slots[slot];
+        if (!rec.in_use || rec.gen != gen) return ERROR_INVALID_PARAMETER;
+        if (index > 0) return ERROR_NO_MORE_ITEMS_KB2;
+        h = encode_pkg_handle(slot, gen, kind);
+    }
+    if (!tt_poke(out, h)) return ERROR_NOACCESS;
     return ERROR_SUCCESS;
 }
 
@@ -2428,9 +2450,13 @@ static WINAPI LONG tt_GetPackageStatus(const WCHAR *packageFullName, UINT32 *pac
     if (!parse_full_name(full, parsed)) return ERROR_INVALID_PARAMETER;
 
     std::u16string key = to_lower_ascii(full);
-    tt::ScopedLock lk(g_status_mu);
-    auto it = g_pkg_status_machine.find(key);
-    *packageStatus = (it != g_pkg_status_machine.end()) ? it->second : 0u;
+    UINT32 st = 0;
+    {
+        tt::ScopedLock lk(g_status_mu);
+        auto it = g_pkg_status_machine.find(key);
+        if (it != g_pkg_status_machine.end()) st = it->second;
+    }
+    if (!tt_poke(packageStatus, st)) return ERROR_NOACCESS;
     return ERROR_SUCCESS;
 }
 
@@ -2450,9 +2476,13 @@ static WINAPI LONG tt_GetPackageStatusForUser(void *userSid, const WCHAR *packag
     if (!parse_full_name(full, parsed)) return ERROR_INVALID_PARAMETER;
 
     std::string k = user_status_key(usid, to_lower_ascii(full));
-    tt::ScopedLock lk(g_status_mu);
-    auto it = g_pkg_status_user.find(k);
-    *packageStatus = (it != g_pkg_status_user.end()) ? it->second : 0u;
+    UINT32 st = 0;
+    {
+        tt::ScopedLock lk(g_status_mu);
+        auto it = g_pkg_status_user.find(k);
+        if (it != g_pkg_status_user.end()) st = it->second;
+    }
+    if (!tt_poke(packageStatus, st)) return ERROR_NOACCESS;
     return ERROR_SUCCESS;
 }
 
@@ -2473,13 +2503,15 @@ static WINAPI LONG tt_GetEffectivePackageStatusForUser(void *userSid, const WCHA
 
     std::u16string mkey = to_lower_ascii(full);
     std::string ukey = user_status_key(usid, mkey);
-    tt::ScopedLock lk(g_status_mu);
     UINT32 ms = 0, us = 0;
-    auto mit = g_pkg_status_machine.find(mkey);
-    if (mit != g_pkg_status_machine.end()) ms = mit->second;
-    auto uit = g_pkg_status_user.find(ukey);
-    if (uit != g_pkg_status_user.end()) us = uit->second;
-    *packageStatus = ms | us;
+    {
+        tt::ScopedLock lk(g_status_mu);
+        auto mit = g_pkg_status_machine.find(mkey);
+        if (mit != g_pkg_status_machine.end()) ms = mit->second;
+        auto uit = g_pkg_status_user.find(ukey);
+        if (uit != g_pkg_status_user.end()) us = uit->second;
+    }
+    if (!tt_poke(packageStatus, ms | us)) return ERROR_NOACCESS;
     return ERROR_SUCCESS;
 }
 

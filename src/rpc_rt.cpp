@@ -19,6 +19,7 @@
  *    a binding without an endpoint resolves to a live registrant (or the interface's well-known endpoint).
  */
 #include "ndr.h"
+#include "util/guest_copy.h"
 #include "util/rwlock.h"
 #include "util/random.h"
 #include "util/fnv1a.h"
@@ -1357,10 +1358,17 @@ void tt_rpc_sctx_done(NDR_SCONTEXT_ *h)
 void tt_rpc_sctx_marshal(NDR_SCONTEXT_ *h, uint8_t *wire, void (WINAPI *rundown)(void *))
 {
     if (!wire || !tt_mem_writable(wire, 20)) return;
-    memset(wire, 0, 20);
+    if (!tt_poke_zero(wire, 20)) return;
     if (!h) return;
     SCtx *s = (SCtx *)h;
     ServerCall *call = t_call;
+    GUID fresh_uuid = {};
+    if (call) {
+        typedef LONG (WINAPI *uc_t)(GUID *);
+        if (auto uc = fn<uc_t>("rpcrt4", "UuidCreate")) uc(&fresh_uuid);
+    }
+    GUID out_uuid = {};
+    bool have_uuid = false;
     bool del = false;
     {
         tt::ScopedLock l(srv_lock);
@@ -1385,20 +1393,22 @@ void tt_rpc_sctx_marshal(NDR_SCONTEXT_ *h, uint8_t *wire, void (WINAPI *rundown)
                 if (!call) {
                     del = sctx_drop_hold_locked(s, hold);
                 } else {
-                    typedef LONG (WINAPI *uc_t)(GUID *);
-                    fn<uc_t>("rpcrt4", "UuidCreate")(&s->uuid);
+                    s->uuid = fresh_uuid;
                     s->rundown = rundown;
                     s->registered = true;
                     call->assoc->ctxs[guid_text(s->uuid)] = s;
-                    memcpy(wire + 4, &s->uuid, 16);
+                    out_uuid = s->uuid;
+                    have_uuid = true;
                     del = sctx_drop_hold_locked(s, hold);
                 }
             } else {
-                memcpy(wire + 4, &s->uuid, 16);
+                out_uuid = s->uuid;
+                have_uuid = true;
                 del = sctx_drop_hold_locked(s, hold);
             }
         }
     }
+    if (have_uuid) tt_poke_copy(wire + 4, &out_uuid, 16);
     if (del) delete s;
 }
 DWORD tt_rpc_auto_binding(const RPC_INTERFACE_ *itf, void **out)

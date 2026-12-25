@@ -36,6 +36,7 @@
 #include "util/random.h"
 #include "util/run_dir.h"
 #include "util/sent_messages.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <dirent.h>
 #include <fcntl.h>
@@ -285,8 +286,8 @@ static_assert(sizeof(Hdr) == 48, "wire header");
 
 struct Conn {
     int fd = -1;
-    std::vector<uint8_t> buf;
-    size_t have = 0, used = 0;   /* bytes in buf, bytes of the last message handed out */
+    tt::TryBuf buf;
+    size_t used = 0;   /* bytes of the last message handed out */
 };
 bool send_all(int fd, const uint8_t *p, size_t n)
 {
@@ -308,23 +309,30 @@ void msg_start(Wr &w) { w.b.clear(); w.b.resize(sizeof(Hdr)); }
 /* the next message: its header and payload (valid until the next read) */
 bool read_msg(Conn &c, Hdr *h, Rd *r)
 {
-    if (c.used) { memmove(c.buf.data(), c.buf.data() + c.used, c.have - c.used); c.have -= c.used; c.used = 0; }
-    if (c.buf.size() > (1u << 20) && c.have <= 65536) { c.buf.resize(65536); c.buf.shrink_to_fit(); }   /* after one large message */
-    if (c.buf.size() < 65536) c.buf.resize(65536);
+    if (c.used) {
+        bool big = c.used > (1u << 20);
+        c.buf.drop_front(c.used);
+        c.used = 0;
+        if (big && c.buf.size() <= 65536) {   /* after one large message */
+            tt::TryBuf small;
+            if (small.append(c.buf.data(), c.buf.size())) c.buf = std::move(small);
+        }
+    }
+    uint8_t tmp[16384];
     for (;;) {
-        if (c.have >= sizeof(Hdr)) {
+        if (c.buf.size() >= sizeof(Hdr)) {
             memcpy(h, c.buf.data(), sizeof *h);
             if (h->len < sizeof(Hdr) || h->len > (512u << 20)) return false;
-            if (c.have >= h->len) break;
-            if (c.buf.size() < h->len) c.buf.resize(h->len);
+            if (c.buf.size() >= h->len) break;
         }
-        ssize_t k = recv(c.fd, c.buf.data() + c.have, c.buf.size() - c.have, 0);
+        ssize_t k = recv(c.fd, tmp, sizeof tmp, 0);
         if (k < 0 && errno == EINTR) continue;
         if (k <= 0) return false;
-        c.have += (size_t)k;
+        if (!c.buf.append(tmp, (size_t)k)) return false;
     }
     c.used = h->len;
-    r->p = c.buf.data() + sizeof(Hdr); r->e = c.buf.data() + h->len; r->err = S_OK;
+    const uint8_t *base = (const uint8_t *)c.buf.data();
+    r->p = base + sizeof(Hdr); r->e = base + h->len; r->err = S_OK;
     return true;
 }
 
@@ -1015,7 +1023,7 @@ HRESULT rpc(DWORD pid, Wr &w, uint32_t type, uint64_t oid, const GUID &iid, uint
     c->busy = true;
     if (!send_msg(c->c.fd, w, type, oid, iid, method, aux, 0)) { conn_drop(c); return RPC_S_SERVER_UNAVAILABLE_; }
     Apt *a = sta_for_wait();   /* bug (SCM-1): one that had exported nothing handled no sent messages */
-    if (a && c->c.have == c->c.used) {
+    if (a && c->c.buf.size() == c->c.used) {
         /* Windows' modal loop: incoming COM calls and messages other threads send to this thread's windows
          * run while it waits (bug, review 103 F10: a SendMessage to the waiting STA deadlocked). A sent
          * message wakes the apartment's eventfd too (tt_thread_wake). */
