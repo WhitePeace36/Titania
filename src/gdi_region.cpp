@@ -638,6 +638,56 @@ std::unordered_map<HWND, gdi_surface_entry> surfaces;
 std::unordered_map<HWND, HDC> own_dcs;          /* CS_OWNDC windows keep their DC until DestroyWindow */
 std::unordered_map<unsigned, HDC> class_dcs;    /* CS_CLASSDC classes share a DC (keyed by tt_class::serial) that survives DestroyWindow */
 }
+/* Off-lock window-surface draw synchronization (PIC-1a): futex words live in static storage so a
+ * concurrent gdi_window_destroyed() can delete gdi_bitmap right after draw_inflight hits 0 without UAF. */
+alignas(64) static uint32_t g_surface_draw_seq[64];
+static inline uint32_t *surface_draw_futex(const gdi_bitmap *b)
+{
+    uintptr_t k = (uintptr_t)b;
+    return &g_surface_draw_seq[((k >> 6) ^ (k >> 12)) & 63u];
+}
+WINAPI __attribute__((noinline, cold)) void tt_gdi::gdi_surface_draw_wait(gdi_bitmap *b)
+{
+    for (int i = 0; i < 256; i++) {
+        if ((__atomic_load_n(&b->draw_inflight, __ATOMIC_ACQUIRE) & ~SURFACE_DRAW_WAITED) == 0u) {
+            __atomic_store_n(&b->draw_inflight, 0u, __ATOMIC_RELAXED);
+            return;
+        }
+        __builtin_ia32_pause();
+    }
+    uint32_t *fw = surface_draw_futex(b);
+    tt_nosuspend_enter();   /* nested (>= 2) under gdi_lock so suspend_handler never parks us holding gdi_lock */
+    for (;;) {
+        uint32_t seq = __atomic_load_n(fw, __ATOMIC_ACQUIRE);
+        uint32_t v = __atomic_fetch_or(&b->draw_inflight, SURFACE_DRAW_WAITED, __ATOMIC_SEQ_CST);
+        if ((v & ~SURFACE_DRAW_WAITED) == 0u) break;
+        tt_ns_blocked++;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_futex_wait(fw, seq, nullptr);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_ns_blocked--;
+    }
+    __atomic_store_n(&b->draw_inflight, 0u, __ATOMIC_RELAXED);
+    tt_nosuspend_leave();
+}
+std::shared_ptr<uint8_t> tt_gdi::gdi_surface_pin_draw(gdi_bitmap *b)
+{
+    gdi_surface_entry *e = b ? b->surface_entry : nullptr;
+    if (!e || !e->backing) return nullptr;
+    tt_nosuspend_enter();   /* stays >= 1 across gdi_unlock_all() so SuspendThread cannot freeze draw_inflight > 0 */
+    __atomic_fetch_add(&b->draw_inflight, 1u, __ATOMIC_ACQ_REL);
+    return e->backing;
+}
+void tt_gdi::gdi_surface_unpin_draw(gdi_bitmap *b, std::shared_ptr<uint8_t> backing)
+{
+    uint32_t *fw = surface_draw_futex(b);
+    backing.reset();
+    if (__builtin_expect(__atomic_fetch_sub(&b->draw_inflight, 1u, __ATOMIC_SEQ_CST) == (SURFACE_DRAW_WAITED | 1u), 0)) {
+        __atomic_fetch_add(fw, 1u, __ATOMIC_SEQ_CST);
+        tt_futex_wake(fw, INT_MAX);
+    }
+    tt_nosuspend_leave();
+}
 static tt_window *toplevel_of(tt_window *w)
 {
     for (int i = 0; w && i < 64; i++) {
@@ -673,6 +723,7 @@ static gdi_bitmap *window_surface(tt_window *top, bool create, bool exact)
             int stride; size_t n;
             uint8_t *m = bitmap_size(cw, ch, 32, &stride, &n) ? (uint8_t *)calloc(1, n) : nullptr;
             if (!m) return b;   /* too big: keep the old surface (drawing is clipped to it) */
+            gdi_surface_wait_idle(b);
             for (int y = 0; y < std::min(ch, b->h); y++) memcpy(m + (long)y * stride, b->top + (long)y * b->pitch, (size_t)std::min(cw, b->w) * 4);
             e.backing.reset(m, free);
             b->mem = b->top = m; b->w = cw; b->h = ch; b->stride = b->pitch = stride;
@@ -712,6 +763,11 @@ extern "C++" void tt_gdi_class_destroyed(unsigned serial)
 void gdi_window_destroyed(tt_window *w)
 {
     gdi_guard g;
+    if (auto it = surfaces.find(w->hwnd); it != surfaces.end())
+        gdi_surface_wait_idle(it->second.bmp);
+    if (tt_window *top = toplevel_of(w); top && top->hwnd != w->hwnd)
+        if (auto it = surfaces.find(top->hwnd); it != surfaces.end())
+            gdi_surface_wait_idle(it->second.bmp);
     if (auto it = own_dcs.find(w->hwnd); it != own_dcs.end()) {
         if (gdi_dc *dc = gdi_get_dc(it->second)) dc_free(dc);
         own_dcs.erase(it);
@@ -763,6 +819,7 @@ static bool place_window_dc(gdi_dc *dc, DWORD flags)
     if (!w) return false;
     tt_window *top = toplevel_of(w);
     dc->surface = window_surface(top, true, (flags & DCX_ULW_SIZE_) && w == top);
+    gdi_surface_wait_idle(dc->surface);
     RECT sr; tt_window_surface_rect(top, &sr);
     LONG cx, cy; tt_window_client_origin(w, &cx, &cy);   /* screen coordinates, through every ancestor */
     int cw, ch; client_size(w, &cw, &ch);
@@ -861,6 +918,7 @@ static void collect_surface_locked(gdi_surface_entry &e, std::vector<pending_pre
     tt_window *top = tt_window_get(e.top);
     if (!top) return;
     gdi_bitmap *b = e.bmp;
+    gdi_surface_wait_idle(b);
     e.seq++;
     out.push_back({ top->hwnd, top->wl, e.backing, (const uint32_t *)b->top, b->w, b->h, b->pitch / 4, e.pending, true, e.seq,
                     (top->exstyle & 0x280000u /* WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP */) || (top->ulw_flags & 0xC0 /* W_F_SHEET | W_F_BLUR */) });
@@ -911,6 +969,7 @@ void tt_gdi_embed_reflush(HWND e)
         if (auto it = surfaces.find(e); it != surfaces.end() && it->second.drawn) {
             gdi_surface_entry &x = it->second;
             gdi_bitmap *b = x.bmp;
+            gdi_surface_wait_idle(b);
             job = { e, NULL, x.backing, (const uint32_t *)b->top, b->w, b->h, b->pitch / 4, {}, false };
             found = true;
         }
@@ -928,6 +987,7 @@ void tt_gdi_window_glass(HWND h, bool see_through)
         if (it == surfaces.end()) return;
         gdi_surface_entry &e = it->second;
         gdi_bitmap *b = e.bmp;
+        gdi_surface_wait_idle(b);
         if (!e.drawn) { std::fill_n((uint32_t *)b->top, (size_t)b->w * b->h, see_through ? 0u : 0xFFFFFFu); return; }   /* (as window_surface) */
         e.pending = { 0, 0, b->w, b->h };
         if (!e.has_pending) { e.has_pending = true; e.since = mono_ms(); }
@@ -1052,6 +1112,8 @@ static WINAPI __attribute__((noinline)) HDC window_dc(HWND hwnd, bool whole, DWO
 extern "C" void tt_gdi_window_resized(HWND hwnd)
 {
     gdi_guard g;
+    if (auto it = surfaces.find(hwnd); it != surfaces.end())
+        gdi_surface_wait_idle(it->second.bmp);
     /* Re-place active window DCs on resize: keeps the surface valid, preserves explicit BeginPaint
      * update clip (dce.c:417), and lets full-client BeginPaint expand to the new client rect (dce.c:428). */
     for (gdi_dc *dc = win_dc_head; dc; dc = dc->win_dc_next)
@@ -1160,7 +1222,7 @@ static WINAPI TT_NOSP HWND tt_WindowFromDC(HDC h)
     HWND w = nullptr;
     {
         gdi_guard_ms g;
-        gdi_dc *dc = gdi_get_dc_locked(h);
+        gdi_dc *dc = gdi_get_dc_nowait(h);
         if (dc) { desktop = dc->desktop; w = dc->kind == 1 ? dc->hwnd : nullptr; }
     }
     return __builtin_expect(desktop, 0) ? window_from_dc_desktop() : w;

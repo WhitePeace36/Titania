@@ -68,6 +68,7 @@ struct gdi_bitmap : gdi_obj {
     struct gdi_dc *in_dc = nullptr;   /* a bitmap is selected into one memory DC at a time */
     bool window_surface = false;
     struct gdi_surface_entry *surface_entry = nullptr;   /* O(1) back-pointer into gdi_region.cpp surfaces map */
+    uint32_t draw_inflight = 0;   /* active off-lock draws on this window surface; bit 31 = waiter present */
     std::vector<uint32_t> inv_key; std::vector<uint8_t> inv_idx;   /* gdi_pal_index's cache */
     uint32_t pal_id = 0;                    /* changes with the colour table; 0 for temporary views */
     uint32_t map_src = 0, map_dst = 0; uint8_t idx_map[256] = {};   /* paletted blits: the last index map into this bitmap */

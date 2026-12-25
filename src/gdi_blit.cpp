@@ -5,7 +5,22 @@
 
 static inline bool dc_no_draw(const gdi_dc *dc) { return dc->kind == 3 || dc->kind == 4 || (dc->kind == 6 && dc->print && !dc->print->in_page); }
 
-static BOOL fill_region_dev(gdi_dc *dc, const pixman_region32_t *dev_rgn, gdi_paint *p)
+/* Test-only mid-copy pause hook (TITANIA_TEST_HOOKS=1 + TITANIA_TEST_GDI_BLIT_PAUSE_MS=<ms>): zero cost when unset. */
+static __attribute__((noinline, cold)) void blit_test_pause_slow(int ms)
+{
+    struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
+    nanosleep(&ts, nullptr);
+}
+static inline int blit_test_pause_ms(void)
+{
+    static const int ms = []() __attribute__((noinline, cold)) {
+        const char *h = getenv("TITANIA_TEST_HOOKS"), *e = getenv("TITANIA_TEST_GDI_BLIT_PAUSE_MS");
+        return (h && strcmp(h, "1") == 0 && e) ? atoi(e) : 0;
+    }();
+    return ms;
+}
+
+static BOOL fill_region_dev(gdi_dc *dc, const pixman_region32_t *dev_rgn, gdi_paint *p, bool allow_unlock = false)
 {
     if (!dc->surface || dc_no_draw(dc)) return TRUE;
     pixman_region32_t clip, r;
@@ -20,17 +35,46 @@ static BOOL fill_region_dev(gdi_dc *dc, const pixman_region32_t *dev_rgn, gdi_pa
     bool overwrite = n == 1 && p->solid && p->rop2 == 13;
     gdi_view v;
     if (!n || !gdi_begin(dc, &v, &ch, overwrite)) { pixman_region32_fini(&clip); return TRUE; }
+    gdi_bitmap *db = dc->surface;
+    HDC dst_h = dc->handle;
+    bool win_unlock = allow_unlock && p->solid && (tt_gdi_lock_depth() == 1) &&
+                      dc->kind == 1 && db->window_surface && db->surface_entry && db->argb();
+    if (win_unlock) {
+        std::shared_ptr<uint8_t> win_backing = gdi_surface_pin_draw(db);
+        if (win_backing) {
+            int pms = blit_test_pause_ms();
+            bool pause_mid = __builtin_expect(pms > 0, 0) && (int64_t)(ch.right - ch.left) * (ch.bottom - ch.top) >= 65536;
+            {
+                gdi_unlock_scope unlock(true);
+                for (int i = 0; i < n; i++) {
+                    if (__builtin_expect(pause_mid && b[i].y2 - b[i].y1 >= 2, 0)) {
+                        int ym = b[i].y1 + (b[i].y2 - b[i].y1) / 2;
+                        gdi_paint_box(&v, &clip, p, b[i].x1, b[i].y1, b[i].x2, ym);
+                        blit_test_pause_slow(pms);
+                        pause_mid = false;
+                        gdi_paint_box(&v, &clip, p, b[i].x1, ym, b[i].x2, b[i].y2);
+                    } else {
+                        gdi_paint_box(&v, &clip, p, b[i].x1, b[i].y1, b[i].x2, b[i].y2);
+                    }
+                }
+                gdi_surface_unpin_draw(db, std::move(win_backing));
+            }
+            pixman_region32_fini(&clip);
+            if (gdi_dc *dc_now = gdi_get_dc_nowait(dst_h); dc_now && dc_now->surface == db) gdi_touched(dc_now, &ch);
+            return TRUE;
+        }
+    }
     for (int i = 0; i < n; i++) gdi_paint_box(&v, &clip, p, b[i].x1, b[i].y1, b[i].x2, b[i].y2);
     pixman_region32_fini(&clip);
     gdi_end(dc, &ch);
     return TRUE;
 }
-static BOOL fill_rect_with(gdi_dc *dc, const RECT *lr, gdi_paint *p)
+static BOOL fill_rect_with(gdi_dc *dc, const RECT *lr, gdi_paint *p, bool allow_unlock = false)
 {
     RECT d = gdi_rect_to_dev(dc, lr);
     if (d.right <= d.left || d.bottom <= d.top) return TRUE;
     pixman_region32_t r; pixman_region32_init_rect(&r, d.left, d.top, (unsigned)(d.right - d.left), (unsigned)(d.bottom - d.top));
-    BOOL ok = fill_region_dev(dc, &r, p);
+    BOOL ok = fill_region_dev(dc, &r, p, allow_unlock);
     pixman_region32_fini(&r);
     return ok;
 }
@@ -88,7 +132,7 @@ WINAPI int tt_gdi::tt_FillRect(HDC h, const RECT *r, HGDIOBJ hb)
     }
     gdi_paint p;
     if (!paint_for_brush(dc, hb, &p)) return 1;
-    fill_rect_with(dc, &rc, &p);
+    fill_rect_with(dc, &rc, &p, true);
     return 1;
 }
 WINAPI int tt_gdi::tt_FrameRect(HDC h, const RECT *r, HGDIOBJ hb)
@@ -119,7 +163,7 @@ static WINAPI BOOL tt_InvertRect(HDC h, const RECT *r)
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (dc->mf) { tt_mf_patblt(dc, rc.left, rc.top, wrap_sub(rc.right, rc.left), wrap_sub(rc.bottom, rc.top), 0x00550009 /* DSTINVERT */); return TRUE; }
     gdi_paint p; p.color = 0; p.rop2 = 6;   /* R2_NOT */
-    return fill_rect_with(dc, &rc, &p);
+    return fill_rect_with(dc, &rc, &p, true);
 }
 static WINAPI BOOL tt_DrawFocusRect(HDC h, const RECT *r)
 {
@@ -480,22 +524,31 @@ BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, d
     /* BLACKNESS / WHITENESS write raw all-0s / all-1s bits (including unused X/A bits in 16/32bpp and raw indices in <=8bpp) */
     if (!src && !has_pat && (r3 == 0x00 || r3 == 0xFF)) {
         uint8_t byte_val = r3 == 0xFF ? 0xFFu : 0x00u;
+        uint8_t *db_top = db->top; int db_pitch = db->pitch, db_bpp = db->bpp; bool db_kmt = db->kmt;
+        bool win_unlock = !can_unlock && !db_kmt && (tt_gdi_lock_depth() == 1) &&
+                          dc->kind == 1 && db->window_surface && db->surface_entry;
+        bool do_unlock = can_unlock || win_unlock;
         blit_pin pin;
         if (can_unlock) pin.pin(db, nullptr, nullptr);
         {
-            gdi_unlock_scope unlock(can_unlock);
+            std::shared_ptr<uint8_t> win_backing;
+            if (win_unlock) {
+                win_backing = gdi_surface_pin_draw(db);
+                if (!win_backing) { win_unlock = false; do_unlock = false; }
+            }
+            gdi_unlock_scope unlock(do_unlock);
             for (int i = 0; i < n; i++) {
                 int x0 = std::max<int>(area.left, bx[i].x1), y0 = std::max<int>(area.top, bx[i].y1), x1 = std::min<int>(area.right, bx[i].x2), y1 = std::min<int>(area.bottom, bx[i].y2);
                 if (x0 >= x1) continue;
                 for (int yy = y0; yy < y1; yy++) {
-                    uint8_t *drow = db->top + (long)yy * db->pitch;
-                    if (db->bpp >= 8) {
-                        size_t bpp_bytes = (size_t)(db->bpp / 8);
+                    uint8_t *drow = db_top + (long)yy * db_pitch;
+                    if (db_bpp >= 8) {
+                        size_t bpp_bytes = (size_t)(db_bpp / 8);
                         size_t len = (size_t)(x1 - x0) * bpp_bytes;
-                        if (!db->kmt) memset(drow + (size_t)x0 * bpp_bytes, byte_val, len);
+                        if (!db_kmt) memset(drow + (size_t)x0 * bpp_bytes, byte_val, len);
                         else { blit_row.assign((len + 3) / 4, byte_val * 0x01010101u); tt_poke_copy(drow + (size_t)x0 * bpp_bytes, blit_row.data(), len); }
-                    } else if (db->bpp == 4) {
-                        if (!db->kmt) {
+                    } else if (db_bpp == 4) {
+                        if (!db_kmt) {
                             for (int xx = x0; xx < x1; xx++) { uint8_t m = xx & 1 ? 0x0F : 0xF0; drow[xx / 2] = (uint8_t)((drow[xx / 2] & ~m) | (byte_val ? m : 0)); }
                         } else {
                             size_t b0 = (size_t)x0 / 2, blen = (size_t)(x1 - 1) / 2 - b0 + 1;
@@ -507,7 +560,7 @@ BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, d
                             }
                         }
                     } else {
-                        if (!db->kmt) {
+                        if (!db_kmt) {
                             for (int xx = x0; xx < x1; xx++) { uint8_t m = (uint8_t)(0x80 >> (xx & 7)); if (byte_val) drow[xx / 8] |= m; else drow[xx / 8] &= (uint8_t)~m; }
                         } else {
                             size_t b0 = (size_t)x0 / 8, blen = (size_t)(x1 - 1) / 8 - b0 + 1;
@@ -521,9 +574,10 @@ BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, d
                     }
                 }
             }
+            if (win_unlock) gdi_surface_unpin_draw(db, std::move(win_backing));
         }
         pixman_region32_fini(&clip);
-        if (can_unlock) { if (gdi_dc *dc_now = gdi_get_dc(dst_h); dc_now && dc_now->surface == db) gdi_touched(dc_now, &area); }
+        if (do_unlock) { if (gdi_dc *dc_now = gdi_get_dc_nowait(dst_h); dc_now && dc_now->surface == db) gdi_touched(dc_now, &area); }
         else gdi_touched(dc, &area);
         return TRUE;
     }
@@ -578,17 +632,30 @@ BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, d
         && ((db->bgra32() && src->b->bgra32()) || !memcmp(db->masks, src->b->masks, sizeof db->masks))) {
         bool guest = db->kmt || src->b->kmt;
         const uint8_t *sb_top = src->b->top; int sb_pitch = src->b->pitch;
+        uint8_t *db_top = db->top; int db_pitch = db->pitch;
+        bool win_unlock = !can_unlock && !same && !guest && (tt_gdi_lock_depth() == 1) &&
+                          dc->kind == 1 && db->window_surface && db->surface_entry &&
+                          mem_bitmap_pinnable(src->b) && !src->b->view;
+        bool do_unlock = can_unlock || win_unlock;
         blit_pin pin;
         if (can_unlock) pin.pin(db, src->b, nullptr);
+        else if (win_unlock) pin.pin(nullptr, src->b, nullptr);
         {
-            gdi_unlock_scope unlock(can_unlock);
+            std::shared_ptr<uint8_t> win_backing;
+            if (win_unlock) {
+                win_backing = gdi_surface_pin_draw(db);
+                if (!win_backing) { win_unlock = false; do_unlock = false; }
+            }
+            int pms = win_unlock ? blit_test_pause_ms() : 0;
+            bool pause_mid = __builtin_expect(pms > 0, 0) && (int64_t)(area.right - area.left) * (area.bottom - area.top) >= 65536;
+            gdi_unlock_scope unlock(do_unlock);
             for (int i = 0; i < n; i++) {
                 int x0 = std::max<int>(area.left, bx[i].x1), y0 = std::max<int>(area.top, bx[i].y1), x1 = std::min<int>(area.right, bx[i].x2), y1 = std::min<int>(area.bottom, bx[i].y2);
                 if (x0 >= x1 || y0 >= y1) continue;
                 size_t len = (size_t)(x1 - x0) * 4;
-                uint8_t *to = db->top + (long)y0 * db->pitch + (long)x0 * 4;
+                uint8_t *to = db_top + (long)y0 * db_pitch + (long)x0 * 4;
                 const uint8_t *from = sb_top + (long)(syi + y0 - oy) * sb_pitch + (long)(sxi + x0 - ox) * 4;
-                ptrdiff_t to_step = db->pitch, from_step = sb_pitch, rows = y1 - y0;
+                ptrdiff_t to_step = db_pitch, from_step = sb_pitch, rows = y1 - y0;
                 bool guarded = guest;
                 if (own) {
                     /* the bits of a DIB section stay readable and writable: no guard for lines inside them (memmove is faster) */
@@ -599,14 +666,17 @@ BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, d
                         to_step = -to_step; from_step = -from_step;
                     }
                 }
-                for (; rows > 0; rows--, to += to_step, from += from_step) {
+                ptrdiff_t mid = __builtin_expect(pause_mid, 0) ? rows / 2 : -1;
+                for (ptrdiff_t r = 0; r < rows; r++, to += to_step, from += from_step) {
+                    if (__builtin_expect(r == mid, 0)) { blit_test_pause_slow(pms); pause_mid = false; }
                     if (guarded) tt_copy_short(to, from, len);
                     else memmove(to, from, len);
                 }
             }
+            if (win_unlock) gdi_surface_unpin_draw(db, std::move(win_backing));
         }
         pixman_region32_fini(&clip);
-        if (can_unlock) { if (gdi_dc *dc_now = gdi_get_dc(dst_h); dc_now && dc_now->surface == db) gdi_touched(dc_now, &area); }
+        if (do_unlock) { if (gdi_dc *dc_now = gdi_get_dc_nowait(dst_h); dc_now && dc_now->surface == db) gdi_touched(dc_now, &area); }
         else gdi_touched(dc, &area);
         return TRUE;
     }

@@ -20,7 +20,7 @@ static inline RECT rect_arg(const RECT *r)
 #include <limits.h>
 #include <sys/mman.h>
 #include <algorithm>
-#include <limits.h>
+#include <memory>
 
 /* ---- printer DCs: the page is a 32 bpp bitmap of the whole sheet at the printer's resolution, made by
  * StartPage and handed to the job (winspool.cpp) by EndPage; between pages drawing lands nowhere.
@@ -242,7 +242,16 @@ struct gdi_shared_guard_ms : gdi_shared_hold_ms {
     gdi_shared_guard_ms(const gdi_shared_guard_ms &) = delete;
     gdi_shared_guard_ms &operator=(const gdi_shared_guard_ms &) = delete;
 };
-static inline __attribute__((always_inline)) gdi_obj *gdi_get_locked(HGDIOBJ h, int type = 0)
+static constexpr uint32_t SURFACE_DRAW_WAITED = 1u << 31;
+WINAPI __attribute__((noinline, cold)) void gdi_surface_draw_wait(gdi_bitmap *b);
+static inline __attribute__((always_inline)) void gdi_surface_wait_idle(gdi_bitmap *b)
+{
+    if (__builtin_expect(b && __atomic_load_n(&b->draw_inflight, __ATOMIC_ACQUIRE) != 0u, 0))
+        gdi_surface_draw_wait(b);
+}
+std::shared_ptr<uint8_t> gdi_surface_pin_draw(gdi_bitmap *b);
+void gdi_surface_unpin_draw(gdi_bitmap *b, std::shared_ptr<uint8_t> backing);
+static inline __attribute__((always_inline)) gdi_obj *gdi_get_locked_raw(HGDIOBJ h, int type = 0)
 {
     /* Windows GDI handles are 32-bit values; upper 32 bits on x64 are ignored (Wine gdi32:gdiobj). */
     uint32_t v = (uint32_t)(uintptr_t)h, i = v & 0xFFFFu;
@@ -250,7 +259,19 @@ static inline __attribute__((always_inline)) gdi_obj *gdi_get_locked(HGDIOBJ h, 
     if (!o || o->handle != (HGDIOBJ)(uintptr_t)v) return nullptr;
     return gdi_type_matches(type, o->type) ? o : nullptr;
 }
+static inline __attribute__((always_inline)) gdi_obj *gdi_get_locked(HGDIOBJ h, int type = 0)
+{
+    gdi_obj *o = gdi_get_locked_raw(h, type);
+    if (__builtin_expect(o && o->type == G_DC, 0)) {
+        gdi_dc *dc = static_cast<gdi_dc *>(o);
+        if (__builtin_expect(dc->kind == 1 && dc->surface &&
+            __atomic_load_n(&dc->surface->draw_inflight, __ATOMIC_ACQUIRE) != 0u, 0))
+            gdi_surface_draw_wait(dc->surface);
+    }
+    return o;
+}
 static inline gdi_dc *gdi_get_dc_locked(HDC h) { return static_cast<gdi_dc *>(gdi_get_locked(h, G_DC)); }
+static inline gdi_dc *gdi_get_dc_nowait(HDC h) { return static_cast<gdi_dc *>(gdi_get_locked_raw(h, G_DC)); }
 } // namespace tt_gdi
 extern "C" int tt_gdi_lock_depth(void);
 namespace tt_gdi {

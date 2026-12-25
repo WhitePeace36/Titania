@@ -12733,3 +12733,8 @@ src/display.cpp                      ^test_fix_t3_va_vk_1440\b
 src/process.cpp                      ^test_fix_t3_va_vk_1440\b
 src/kernel32_vm.cpp                  ^test_fix_t3_va_vk_1440\b
 tests/test_fix_t3_va_vk_1440.c       ^test_fix_t3_va_vk_1440\b
+src/gdi.h                            ^test_pic1a_gdi_blit_1440\b
+src/gdi_internal.h                   ^test_pic1a_gdi_blit_1440\b
+src/gdi_blit.cpp                     ^test_pic1a_gdi_blit_1440\b
+src/gdi_region.cpp                   ^test_pic1a_gdi_blit_1440\b
+tests/test_pic1a_gdi_blit_1440.c     ^test_pic1a_gdi_blit_1440\b
