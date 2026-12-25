@@ -132,6 +132,22 @@ static HANDLE push_cc6_actctx(char *path_out, ULONG_PTR *cookie_out)
 /* ==================================================================
  * H13O-5: Sparse LVS_OWNERDATA state storage (100M items)
  * ================================================================== */
+static WNDPROC g_orig_parent_proc;
+static HWND g_shrink_lv;
+static int g_shrink_fired;
+static LRESULT CALLBACK shrink_parent_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_NOTIFY && g_shrink_lv) {
+        const NMLISTVIEW *nm = (const NMLISTVIEW *)lp;
+        if (nm && nm->hdr.hwndFrom == g_shrink_lv && nm->hdr.code == LVN_ITEMCHANGED &&
+            nm->iItem == 0 && (nm->uOldState & LVIS_FOCUSED) && !(nm->uNewState & LVIS_FOCUSED)) {
+            g_shrink_fired++;
+            SendMessageW(g_shrink_lv, LVM_SETITEMCOUNT, 5, 0);
+        }
+    }
+    return CallWindowProcW(g_orig_parent_proc, h, m, wp, lp);
+}
+
 static void test_h13o5_ownerdata_sparse(HWND parent)
 {
     const int N = 100000000;
@@ -220,16 +236,78 @@ static void test_h13o5_ownerdata_sparse(HWND parent)
     CHECK(SendMessageW(lv2, LVM_GETITEMSTATE, 5, LVIS_SELECTED) == LVIS_SELECTED, "index 5 selected again after delete");
     CHECK(SendMessageW(lv2, LVM_GETITEMSTATE, 6, LVIS_SELECTED) == 0, "index 6 unselected after delete");
 
-    /* Grow after bulk select-all on small list keeps old selected and new unselected */
+    /* Grow after bulk select-all on large (>65536) list keeps old selected and new unselected (R1 #1) */
     HWND lv3 = lvs[2];
-    CHECK(SendMessageW(lv3, LVM_SETITEMCOUNT, 5, 0) != 0, "lv3 count 5");
+    CHECK(SendMessageW(lv3, LVM_SETITEMCOUNT, 100000, 0) != 0, "lv3 count 100k");
     li.stateMask = LVIS_SELECTED;
     li.state = LVIS_SELECTED;
     SendMessageW(lv3, LVM_SETITEMSTATE, (WPARAM)-1, (LPARAM)&li);
-    CHECK(SendMessageW(lv3, LVM_SETITEMCOUNT, 100, 0) != 0, "lv3 grow 5->100");
-    CHECK(SendMessageW(lv3, LVM_GETSELECTEDCOUNT, 0, 0) == 5, "lv3 only original 5 selected after grow");
-    CHECK(SendMessageW(lv3, LVM_GETITEMSTATE, 4, LVIS_SELECTED) == LVIS_SELECTED, "lv3 item 4 selected");
-    CHECK(SendMessageW(lv3, LVM_GETITEMSTATE, 5, LVIS_SELECTED) == 0, "lv3 new item 5 unselected");
+    CHECK(SendMessageW(lv3, LVM_SETITEMCOUNT, 200000, 0) != 0, "lv3 grow 100k->200k");
+    CHECK(SendMessageW(lv3, LVM_GETSELECTEDCOUNT, 0, 0) == 100000, "lv3 only original 100k selected after grow");
+    CHECK(SendMessageW(lv3, LVM_GETITEMSTATE, 99999, LVIS_SELECTED) == LVIS_SELECTED, "lv3 item 99999 selected");
+    CHECK(SendMessageW(lv3, LVM_GETITEMSTATE, 100000, LVIS_SELECTED) == 0, "lv3 new item 100000 unselected");
+    CHECK(SendMessageW(lv3, LVM_GETITEMSTATE, 199999, LVIS_SELECTED) == 0, "lv3 new item 199999 unselected");
+
+    /* VK_SPACE checkbox toggle after select-all + deselecting one row leaves unselected row untouched (R1 #2) */
+    HWND lv4 = lvs[3];
+    CHECK(SendMessageW(lv4, LVM_SETITEMCOUNT, 10, 0) != 0, "lv4 count 10");
+    SendMessageW(lv4, LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_CHECKBOXES, LVS_EX_CHECKBOXES);
+    li.stateMask = LVIS_SELECTED; li.state = LVIS_SELECTED;
+    SendMessageW(lv4, LVM_SETITEMSTATE, (WPARAM)-1, (LPARAM)&li);
+    li.state = 0;
+    SendMessageW(lv4, LVM_SETITEMSTATE, 5, (LPARAM)&li);
+    li.stateMask = LVIS_FOCUSED; li.state = LVIS_FOCUSED;
+    SendMessageW(lv4, LVM_SETITEMSTATE, 0, (LPARAM)&li);
+    SendMessageW(lv4, WM_KEYDOWN, VK_SPACE, 0);
+    CHECK(SendMessageW(lv4, LVM_GETITEMSTATE, 0, LVIS_STATEIMAGEMASK) == 0x2000u, "VK_SPACE checked selected row 0");
+    CHECK(SendMessageW(lv4, LVM_GETITEMSTATE, 4, LVIS_STATEIMAGEMASK) == 0x2000u, "VK_SPACE checked selected row 4");
+    CHECK(SendMessageW(lv4, LVM_GETITEMSTATE, 5, LVIS_STATEIMAGEMASK) == 0x1000u, "VK_SPACE left deselected row 5 unchecked");
+
+    /* Large non-full range selection (Shift+End from item 1 on 100M items) stays O(1) without OOM (R1 #3) */
+    CHECK(SendMessageW(lv, LVM_SETITEMCOUNT, (WPARAM)N, 0) != 0, "lv 100M for range select");
+    li.stateMask = LVIS_SELECTED; li.state = 0;
+    SendMessageW(lv, LVM_SETITEMSTATE, (WPARAM)-1, (LPARAM)&li);
+    li.stateMask = LVIS_FOCUSED | LVIS_SELECTED; li.state = LVIS_FOCUSED | LVIS_SELECTED;
+    SendMessageW(lv, LVM_SETITEMSTATE, 1, (LPARAM)&li);
+    SendMessageW(lv, LVM_SETSELECTIONMARK, 0, 1);
+    {
+        BYTE ks[256];
+        GetKeyboardState(ks);
+        BYTE saved_shift = ks[VK_SHIFT];
+        ks[VK_SHIFT] = 0x80;
+        SetKeyboardState(ks);
+        SendMessageW(lv, WM_KEYDOWN, VK_END, 0);
+        ks[VK_SHIFT] = saved_shift;
+        SetKeyboardState(ks);
+    }
+    CHECK(SendMessageW(lv, LVM_GETSELECTEDCOUNT, 0, 0) == N - 1, "Shift+End 1..99999999 selected count == 99999999");
+    CHECK(SendMessageW(lv, LVM_GETITEMSTATE, 0, LVIS_SELECTED) == 0, "Shift+End left item 0 unselected");
+    CHECK(SendMessageW(lv, LVM_GETITEMSTATE, 1, LVIS_SELECTED) == LVIS_SELECTED, "Shift+End selected item 1");
+    CHECK(SendMessageW(lv, LVM_GETITEMSTATE, (WPARAM)(N - 1), LVIS_SELECTED) == LVIS_SELECTED, "Shift+End selected item 99999999");
+
+    /* Reentrant LVS_SINGLESEL focus-change handler shrinking od_count below i (R1 #4) */
+    HWND lvs_ss = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | LVS_REPORT | LVS_OWNERDATA,
+                                  0, 0, 200, 120, parent, (HMENU)109, NULL, NULL);
+    if (lvs_ss) {
+        SendMessageW(lvs_ss, LVM_SETITEMCOUNT, 200, 0);
+        li.stateMask = LVIS_SELECTED; li.state = LVIS_SELECTED;
+        SendMessageW(lvs_ss, LVM_SETITEMSTATE, (WPARAM)-1, (LPARAM)&li);
+        li.stateMask = LVIS_FOCUSED; li.state = LVIS_FOCUSED;
+        SendMessageW(lvs_ss, LVM_SETITEMSTATE, 0, (LPARAM)&li);
+        /* Switch to LVS_SINGLESEL while 200 items are selected, then focus+select item 150 while handler shrinks count to 5 */
+        SetWindowLongW(lvs_ss, GWL_STYLE, GetWindowLongW(lvs_ss, GWL_STYLE) | LVS_SINGLESEL);
+        g_shrink_lv = lvs_ss;
+        g_shrink_fired = 0;
+        g_orig_parent_proc = (WNDPROC)SetWindowLongPtrW(parent, GWLP_WNDPROC, (LONG_PTR)shrink_parent_proc);
+        li.stateMask = LVIS_FOCUSED | LVIS_SELECTED; li.state = LVIS_FOCUSED | LVIS_SELECTED;
+        SendMessageW(lvs_ss, LVM_SETITEMSTATE, 150, (LPARAM)&li);
+        SetWindowLongPtrW(parent, GWLP_WNDPROC, (LONG_PTR)g_orig_parent_proc);
+        g_shrink_lv = NULL;
+        CHECK(g_shrink_fired == 1, "reentrant LVS_SINGLESEL shrink fired (%d)", g_shrink_fired);
+        CHECK(SendMessageW(lvs_ss, LVM_GETITEMCOUNT, 0, 0) == 5, "reentrant shrink count == 5");
+        CHECK(SendMessageW(lvs_ss, LVM_GETITEMSTATE, 150, LVIS_SELECTED) == 0, "out-of-range item 150 state == 0");
+        DestroyWindow(lvs_ss);
+    }
 
     for (int i = 0; i < 4; i++) DestroyWindow(lvs[i]);
 }
