@@ -10,6 +10,7 @@
 #include "wic.h"
 #include "util/com_alloc.h"
 #include "util/dib.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/fd_io.h"
 #include "com_server.h"
@@ -619,6 +620,7 @@ public:
         HRESULT hr = wic_read_source(src, wic_pf_find(GUID_WICPixelFormat32bppBGRA), px, w, h, stride);
         if (FAILED(hr)) return hr;
         std::vector<WICColor> c = wic_median_cut(px.p, stride, w, h, n, transparent);
+        if (c.empty()) return E_OUTOFMEMORY;
         tt::ScopedLock l(lock);
         colors = std::move(c); type = WICBitmapPaletteTypeCustom;
         return S_OK;
@@ -988,7 +990,16 @@ HRESULT wic_create_bitmap_mem(UINT w, UINT h, const GUID &fmt, UINT stride, cons
     Bitmap *b;
     HRESULT hr = new_bitmap(w, h, fmt, &b);
     if (FAILED(hr)) return hr;
-    if (data) for (UINT y = 0; y < h; y++) memcpy(b->data + (size_t)y * b->stride, data + (size_t)y * stride, std::min<size_t>(wic_row_bytes(b->pf->bpp, w), size - (size_t)y * stride));
+    if (data) {
+        size_t rb = wic_row_bytes(b->pf->bpp, w);
+        for (UINT y = 0; y < h; y++) {
+            size_t copy = std::min<size_t>(rb, size - (size_t)y * stride);
+            if (!tt_peek_copy(b->data + (size_t)y * b->stride, data + (size_t)y * stride, copy)) {
+                b->Release();
+                return E_INVALIDARG;
+            }
+        }
+    }
     *out = b;
     return S_OK;
 }
@@ -1092,7 +1103,10 @@ public:
                 wic_buf px; UINT w, h, st;
                 HRESULT hr = wic_read_source(s, wic_pf_find(GUID_WICPixelFormat32bppBGRA), px, w, h, st);
                 if (FAILED(hr)) res = hr;
-                else local_dpal = wic_median_cut(px.p, st, w, h, 1u << std::min<UINT>(8, b->bpp), threshold > 0);
+                else {
+                    local_dpal = wic_median_cut(px.p, st, w, h, 1u << std::min<UINT>(8, b->bpp), threshold > 0);
+                    if (local_dpal.empty()) res = E_OUTOFMEMORY;
+                }
             } else {
                 bool ok; local_dpal = wic_predefined_palette(pal_type, threshold > 0, &ok);
                 if (!ok || local_dpal.size() > (1u << b->bpp)) res = E_INVALIDARG;
@@ -1163,7 +1177,12 @@ static inline void copy_bits(const BYTE *s, UINT sx, BYTE *d, UINT dx, UINT bpp)
 
 /* ===================================================================== scaler */
 namespace {
-struct Taps { std::vector<int> start, count; std::vector<float> w; };
+struct Taps {
+    wic_buf start_buf, count_buf, off_buf, w_buf;
+    int *start = nullptr, *count = nullptr;
+    size_t *off = nullptr;
+    float *w = nullptr;
+};
 static float cubic(float x)
 {
     x = fabsf(x);
@@ -1171,39 +1190,73 @@ static float cubic(float x)
     if (x < 2) return -0.5f * x * x * x + 2.5f * x * x - 4 * x + 2;
     return 0;
 }
-static Taps make_taps(UINT sn, UINT dn, DWORD mode)
+static bool make_taps(UINT sn, UINT dn, DWORD mode, Taps &t)
 {
-    Taps t;
+    constexpr uint64_t MAX_TAPS = 16u * 1024u * 1024u;   /* 64 MiB of float weights */
+    if (!sn || !dn || sn > (UINT)INT_MAX || dn > MAX_TAPS) return false;
+    size_t sb = 0, cb = 0, ob = 0;
+    if (!wic_alloc_size(dn, sizeof(int), 1, &sb) || !wic_alloc_size(dn, sizeof(int), 1, &cb) ||
+        !wic_alloc_size(dn, sizeof(size_t), 1, &ob) ||
+        !t.start_buf.alloc(sb) || !t.count_buf.alloc(cb) || !t.off_buf.alloc(ob))
+        return false;
+    t.start = (int *)(void *)t.start_buf.p;
+    t.count = (int *)(void *)t.count_buf.p;
+    t.off = (size_t *)(void *)t.off_buf.p;
     double scale = (double)sn / dn;
-    std::vector<float> tmp;
+    double support = mode == WICBitmapInterpolationModeHighQualityCubic ? std::max(1.0, scale) : 1.0;
+    uint64_t total = 0;
     for (UINT i = 0; i < dn; i++) {
         double c = (i + 0.5) * scale - 0.5;
-        int lo, hi;
-        tmp.clear();
+        int64_t lo, hi;
         if (mode == WICBitmapInterpolationModeFant) {
-            double a = i * scale, b = (i + 1) * scale;
-            lo = (int)floor(a); hi = (int)ceil(b) - 1;
+            lo = (int64_t)floor(i * scale);
+            hi = (int64_t)ceil((i + 1) * scale) - 1;
             if (hi < lo) hi = lo;
-            for (int k = lo; k <= hi; k++) tmp.push_back((float)(std::min<double>(b, k + 1) - std::max<double>(a, k)));
         } else if (mode == WICBitmapInterpolationModeLinear) {
-            lo = (int)floor(c); hi = lo + 1;
-            float f = (float)(c - lo);
-            tmp.push_back(1 - f); tmp.push_back(f);
+            lo = (int64_t)floor(c); hi = lo + 1;
         } else {
-            double support = mode == WICBitmapInterpolationModeHighQualityCubic ? std::max(1.0, scale) : 1.0;
-            lo = (int)floor(c - 2 * support) + 1; hi = (int)floor(c + 2 * support);
-            for (int k = lo; k <= hi; k++) tmp.push_back(cubic((float)((k - c) / support)));
+            lo = (int64_t)floor(c - 2.0 * support) + 1;
+            hi = (int64_t)floor(c + 2.0 * support);
         }
-        /* clamp taps to the edges, folding weights onto the border pixels */
-        std::vector<float> wv; int s0 = std::max(0, std::min(lo, (int)sn - 1)), s1 = std::max(0, std::min(hi, (int)sn - 1));
-        wv.assign(s1 - s0 + 1, 0.0f);
-        for (int k = lo; k <= hi; k++) wv[std::max(0, std::min(k, (int)sn - 1)) - s0] += tmp[k - lo];
-        float sum = 0; for (float v : wv) sum += v;
-        if (sum != 0) for (float &v : wv) v /= sum;
-        t.start.push_back(s0); t.count.push_back((int)wv.size());
-        t.w.insert(t.w.end(), wv.begin(), wv.end());
+        int s0 = (int)std::clamp<int64_t>(lo, 0, (int64_t)sn - 1);
+        int s1 = (int)std::clamp<int64_t>(hi, 0, (int64_t)sn - 1);
+        int cnt = s1 - s0 + 1;
+        if (cnt <= 0 || __builtin_add_overflow(total, (uint64_t)cnt, &total) || total > MAX_TAPS) return false;
+        t.start[i] = s0;
+        t.count[i] = cnt;
+        t.off[i] = (size_t)(total - (uint64_t)cnt);
     }
-    return t;
+    size_t wb = 0;
+    if (!wic_alloc_size(total, sizeof(float), 1, &wb) || !t.w_buf.alloc(wb)) return false;
+    t.w = (float *)(void *)t.w_buf.p;
+    for (UINT i = 0; i < dn; i++) {
+        double c = (i + 0.5) * scale - 0.5;
+        int64_t lo, hi;
+        double a = 0, b = 0;
+        if (mode == WICBitmapInterpolationModeFant) {
+            a = i * scale; b = (i + 1) * scale;
+            lo = (int64_t)floor(a); hi = (int64_t)ceil(b) - 1;
+            if (hi < lo) hi = lo;
+        } else if (mode == WICBitmapInterpolationModeLinear) {
+            lo = (int64_t)floor(c); hi = lo + 1;
+        } else {
+            lo = (int64_t)floor(c - 2.0 * support) + 1;
+            hi = (int64_t)floor(c + 2.0 * support);
+        }
+        int s0 = t.start[i], cnt = t.count[i];
+        float *wv = t.w + t.off[i];
+        for (int64_t k = lo; k <= hi; k++) {
+            float wt;
+            if (mode == WICBitmapInterpolationModeFant) wt = (float)(std::min<double>(b, (double)(k + 1)) - std::max<double>(a, (double)k));
+            else if (mode == WICBitmapInterpolationModeLinear) wt = (k == lo) ? (float)(1.0 - (c - (double)lo)) : (float)(c - (double)lo);
+            else wt = cubic((float)(((double)k - c) / support));
+            wv[(int)std::clamp<int64_t>(k, 0, (int64_t)sn - 1) - s0] += wt;
+        }
+        float sum = 0;
+        for (int j = 0; j < cnt; j++) sum += wv[j];
+        if (sum != 0) for (int j = 0; j < cnt; j++) wv[j] /= sum;
+    }
+    return true;
 }
 
 class Scaler final : public tt::Com<Scaler, IWICBitmapScaler_> {
@@ -1297,14 +1350,14 @@ public:
     {
         uint64_t ostride64 = 0;
         size_t obytes = 0;
-        if (!tt_dib_stride(w, pf->bpp, &ostride64) || ostride64 > 0xffffffffull || !wic_alloc_size(ostride64, h, 1, &obytes) || obytes > 0x7fffffff || !dst_out.alloc(obytes))
+        if (!tt_dib_stride(w, pf->bpp, &ostride64) || ostride64 > 0xffffffffull || !wic_alloc_size(ostride64, h, 1, &obytes) || obytes > 0x7fffffff)
             return E_OUTOFMEMORY;
         dst_stride = (UINT)ostride64;
         int elem, ch, alpha;
         if (mode == WICBitmapInterpolationModeNearestNeighbor || !layout(pf->id, elem, ch, alpha)) {
             size_t xs_bytes = 0;
             wic_buf xs_buf;
-            if (!wic_alloc_size(w, sizeof(UINT), 1, &xs_bytes) || !xs_buf.alloc(xs_bytes)) return E_OUTOFMEMORY;
+            if (!wic_alloc_size(w, sizeof(UINT), 1, &xs_bytes) || !dst_out.alloc(obytes) || !xs_buf.alloc(xs_bytes)) return E_OUTOFMEMORY;
             UINT *xs = (UINT *)(void *)xs_buf.p;
             /* the last source pixel that starts inside the destination pixel: ceil((x + 1) * sw / w) - 1 (Win11 26100) */
             for (UINT x = 0; x < w; x++) xs[x] = (UINT)((((uint64_t)x + 1) * sc.w - 1) / w);
@@ -1322,44 +1375,43 @@ public:
             !wic_alloc_size(sc.w, (uint64_t)ch, sizeof(float), &srow_bytes) ||
             !wic_alloc_size(w, (uint64_t)ch, sizeof(float), &acc_bytes))
             return E_OUTOFMEMORY;
+        Taps tx, ty;
+        if (!make_taps(sc.w, w, mode, tx) || !make_taps(sc.h, h, mode, ty)) return E_OUTOFMEMORY;
         wic_buf hrow_buf, srow_buf, acc_buf;
-        if (!hrow_buf.alloc(hrow_bytes) || !srow_buf.alloc(srow_bytes) || !acc_buf.alloc(acc_bytes)) return E_OUTOFMEMORY;
+        if (!dst_out.alloc(obytes) || !hrow_buf.alloc(hrow_bytes) || !srow_buf.alloc(srow_bytes) || !acc_buf.alloc(acc_bytes)) return E_OUTOFMEMORY;
         float *hrow = (float *)(void *)hrow_buf.p, *srow = (float *)(void *)srow_buf.p, *acc = (float *)(void *)acc_buf.p;
         size_t acc_len = (size_t)w * ch;
-        Taps tx = make_taps(sc.w, w, mode), ty = make_taps(sc.h, h, mode);
-        std::vector<int> xoff(w); { int o = 0; for (UINT x = 0; x < w; x++) { xoff[x] = o; o += tx.count[x]; } }
-        auto rd = [&](const BYTE *p, int i) -> float {
+        auto rd = [&](const BYTE *p, size_t i) -> float {
             return elem == 1 ? p[i] : elem == 2 ? (float)((const uint16_t *)(const void *)p)[i] : ((const float *)(const void *)p)[i];
         };
         /* horizontal pass for every source row into floats (alpha-weighted for straight alpha) */
         for (UINT y = 0; y < sc.h; y++) {
             const BYTE *s = sc.px.p + (size_t)y * sc.stride;
             for (UINT x = 0; x < sc.w; x++) {
-                float a = alpha >= 0 ? rd(s, x * ch + alpha) : 1;
-                for (int c = 0; c < ch; c++) { float v = rd(s, x * ch + c); srow[x * ch + c] = (alpha >= 0 && c != alpha) ? v * a : v; }
+                float a = alpha >= 0 ? rd(s, (size_t)x * ch + alpha) : 1;
+                for (int c = 0; c < ch; c++) { float v = rd(s, (size_t)x * ch + c); srow[(size_t)x * ch + c] = (alpha >= 0 && c != alpha) ? v * a : v; }
             }
             float *o = &hrow[(size_t)y * w * ch];
             for (UINT x = 0; x < w; x++) {
-                const float *wt = tx.w.data() + xoff[x]; int s0 = tx.start[x], n = tx.count[x];
-                for (int c = 0; c < ch; c++) { float a0 = 0; for (int k = 0; k < n; k++) a0 += wt[k] * srow[(s0 + k) * ch + c]; o[x * ch + c] = a0; }
+                const float *wt = tx.w + tx.off[x]; int s0 = tx.start[x], n = tx.count[x];
+                for (int c = 0; c < ch; c++) { float a0 = 0; for (int k = 0; k < n; k++) a0 += wt[k] * srow[(size_t)(s0 + k) * ch + c]; o[(size_t)x * ch + c] = a0; }
             }
         }
         float mx = elem == 1 ? 255.0f : elem == 2 ? 65535.0f : 0;
-        int yo = 0;
         for (UINT y = 0; y < h; y++) {
-            int s0 = ty.start[y], n = ty.count[y]; const float *wt = ty.w.data() + yo; yo += n;
+            int s0 = ty.start[y], n = ty.count[y]; const float *wt = ty.w + ty.off[y];
             std::fill(acc, acc + acc_len, 0.0f);
             for (int k = 0; k < n; k++) { const float *r = &hrow[(size_t)(s0 + k) * w * ch]; for (size_t i = 0; i < acc_len; i++) acc[i] += wt[k] * r[i]; }
             BYTE *d = dst_out.p + (size_t)y * dst_stride;
             for (UINT x = 0; x < w; x++) {
-                float a = alpha >= 0 ? acc[x * ch + alpha] : 1;
+                float a = alpha >= 0 ? acc[(size_t)x * ch + alpha] : 1;
                 for (int c = 0; c < ch; c++) {
-                    float v = acc[x * ch + c];
+                    float v = acc[(size_t)x * ch + c];
                     if (alpha >= 0 && c != alpha) v = a > 0 ? v / a : 0;
-                    if (elem == 4) ((float *)(void *)d)[x * ch + c] = v;
+                    if (elem == 4) ((float *)(void *)d)[(size_t)x * ch + c] = v;
                     else {
                         v = std::clamp(v + 0.5f, 0.0f, mx);
-                        if (elem == 1) d[x * ch + c] = (BYTE)v; else ((uint16_t *)(void *)d)[x * ch + c] = (uint16_t)v;
+                        if (elem == 1) d[(size_t)x * ch + c] = (BYTE)v; else ((uint16_t *)(void *)d)[(size_t)x * ch + c] = (uint16_t)v;
                     }
                 }
             }
@@ -1966,15 +2018,19 @@ public:
     }
     HRESULT WINAPI CreateBitmapFromMemory(UINT w, UINT h, const GUID *fmt, UINT stride, UINT size, BYTE *buf, IWICBitmap_ **b) override
     {
-        if (!fmt || !buf || !b) return E_INVALIDARG;
+        if (!fmt || !buf || !b || !tt_mem_readable(fmt, sizeof(*fmt)) || !tt_mem_writable(b, sizeof(*b))) return E_INVALIDARG;
         *b = nullptr;
-        const wic_pf *pf = wic_pf_find(*fmt);
+        GUID fg{};
+        memcpy(&fg, fmt, sizeof(fg));
+        const wic_pf *pf = wic_pf_find(fg);
         if (!pf || !pf->bpp) return WINCODEC_ERR_COMPONENTNOTFOUND;
         if (!w || !h) return E_INVALIDARG;
         uint64_t rb = ((uint64_t)pf->bpp * w + 7) / 8;
         if (stride < rb) return E_INVALIDARG;
         if (size < rb || (h > 1 && (uint64_t)stride > (size - rb) / (h - 1))) return WINCODEC_ERR_INSUFFICIENTBUFFER;
-        return wic_create_bitmap_mem(w, h, *fmt, stride, buf, size, b);
+        uint64_t span = (uint64_t)stride * (h - 1) + rb;
+        if (span > SIZE_MAX || !tt_mem_readable(buf, (size_t)span)) return E_INVALIDARG;
+        return wic_create_bitmap_mem(w, h, fg, stride, buf, size, b);
     }
     HRESULT WINAPI CreateBitmapFromHBITMAP(HANDLE hbm, HANDLE hpal, DWORD opt, IWICBitmap_ **b) override
     {

@@ -12,7 +12,9 @@
 #include "util/com_alloc.h"
 #include "util/dib.h"
 #include "util/endian.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/try_alloc.h"
 #include "nls.h"
 #include "oleauto.h"
 #include <png.h>
@@ -1252,8 +1254,8 @@ struct EncKind {
     const wic_bag_prop *props; UINT nprops;
     bool has_meta;
     const GUID *(*negotiate)(const GUID &want, IPropertyBag2_ *bag);
-    HRESULT (*write)(std::vector<BYTE> &out, EncFrame &f);
-    HRESULT (*write_multi)(std::vector<BYTE> &out, const std::vector<std::shared_ptr<EncFrame>> &frames, const std::vector<WICColor> &global_pal) = nullptr;
+    HRESULT (*write)(tt::TryBuf &out, EncFrame &f);
+    HRESULT (*write_multi)(tt::TryBuf &out, const std::vector<std::shared_ptr<EncFrame>> &frames, const std::vector<WICColor> &global_pal) = nullptr;
     bool meta_before_init = false;
 };
 
@@ -1378,13 +1380,20 @@ public:
         uint64_t st64 = 0;
         if (rb64 > UINT32_MAX || !tt_dib_stride(f->w, f->pf->bpp, &st64) || st64 > UINT32_MAX) return E_OUTOFMEMORY;
         UINT rb = (UINT)rb64;
-        if (lines && (stride < rb || (uint64_t)stride * (lines - 1) + rb > size)) return E_INVALIDARG;
+        if (lines) {
+            uint64_t need = (uint64_t)stride * (lines - 1) + rb;
+            if (stride < rb || need > size) return E_INVALIDARG;
+            if (need > SIZE_MAX || !tt_mem_readable(px, (size_t)need)) return E_INVALIDARG;
+        }
         if (!f->px.p) {
             size_t bytes = 0;
             if (!wic_alloc_size(st64, f->h, 1, &bytes) || bytes > 0x7fffffffu || !f->px.alloc(bytes)) return E_OUTOFMEMORY;
             f->stride = (UINT)st64;
         }
-        for (UINT y = 0; y < lines; y++) memcpy(f->px.p + (size_t)(f->lines + y) * f->stride, px + (size_t)y * stride, rb);
+        for (UINT y = 0; y < lines; y++) {
+            if (!tt_peek_copy(f->px.p + (size_t)(f->lines + y) * f->stride, px + (size_t)y * stride, rb))
+                return E_INVALIDARG;
+        }
         f->lines += lines;
         return S_OK;
     }
@@ -1420,7 +1429,9 @@ public:
             if ((f->pf->flags & PF_INDEXED) && !f->has_pal) {
                 wic_buf bgra; UINT bw, bh, bst;
                 if (FAILED(hr = wic_read_source(s, wic_pf_find(GUID_WICPixelFormat32bppBGRA), bgra, bw, bh, bst, nullptr, &r))) return hr;
-                f->pal = wic_median_cut(bgra.p, bst, bw, bh, 1u << f->pf->bpp, false); f->has_pal = true;
+                f->pal = wic_median_cut(bgra.p, bst, bw, bh, 1u << f->pf->bpp, false);
+                if (f->pal.empty()) return E_OUTOFMEMORY;
+                f->has_pal = true;
             }
             IWICFormatConverter_ *c; wic_create_converter(&c);
             IWICPalette_ *p = nullptr;
@@ -1626,10 +1637,10 @@ public:
             committed = true;
             return S_OK;
         }
-        std::vector<BYTE> out;
+        tt::TryBuf out;
         HRESULT hr = kind->write_multi ? kind->write_multi(out, frames, global_pal) : kind->write(out, *frames[0]);
         if (FAILED(hr)) return hr;
-        if (FAILED(hr = wic_stream_write(stream, out.data(), out.size()))) return hr;
+        if (FAILED(hr = wic_stream_write(stream, (const BYTE *)out.data(), out.size()))) return hr;
         if (*codec->container == GUID_ContainerFormatBmp) { uint64_t np = 0; tt::AppCall app; stream->Seek(0, 0, &np); }
         committed = true;
         return S_OK;
@@ -1857,26 +1868,28 @@ static const GUID *png_negotiate(const GUID &g, IPropertyBag2_ *)
     if (pf && !(pf->flags & PF_ALPHA)) return &GUID_WICPixelFormat24bppBGR;
     return &GUID_WICPixelFormat32bppBGRA;
 }
+struct png_io { tt::TryBuf *out; volatile bool oom; };
 static void png_write_vec(png_structp png, png_bytep d, png_size_t n)
 {
-    std::vector<BYTE> *v = (std::vector<BYTE> *)png_get_io_ptr(png);
-    v->insert(v->end(), d, d + n);
+    png_io *io = (png_io *)png_get_io_ptr(png);
+    if (!io->out->append(d, n)) { io->oom = true; png_error(png, "oom"); }
 }
 static void png_flush_nop(png_structp) {}
 struct png_job {
-    std::vector<BYTE> *out; UINT w, h; int depth, ct, interlace, filter; bool bgr, swap;
+    tt::TryBuf *out; UINT w, h; int depth, ct, interlace, filter; bool bgr, swap;
     png_bytep *rows; png_color *plte; int nplte; BYTE *trns; int ntrns; png_text *texts; int ntexts; png_uint_32 ppmx, ppmy;
     int srgb_intent; png_fixed_point gamma_fixed;
 };
 /* libpng's longjmp lands here: no C++ objects with destructors live in this frame */
 __attribute__((noinline)) static HRESULT png_write_job(const png_job *j)
 {
+    png_io io = { j->out, false };
     png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, png_err_cb, png_warn_cb);
     if (!png) return E_OUTOFMEMORY;
     png_infop info = png_create_info_struct(png);
     if (!info) { png_destroy_write_struct(&png, nullptr); return E_OUTOFMEMORY; }
-    if (setjmp(png_jmpbuf(png))) { png_destroy_write_struct(&png, &info); return WINCODEC_ERR_STREAMWRITE; }
-    png_set_write_fn(png, j->out, png_write_vec, png_flush_nop);
+    if (setjmp(png_jmpbuf(png))) { png_destroy_write_struct(&png, &info); return io.oom ? E_OUTOFMEMORY : WINCODEC_ERR_STREAMWRITE; }
+    png_set_write_fn(png, &io, png_write_vec, png_flush_nop);
     png_set_IHDR(png, info, j->w, j->h, j->depth, j->ct, j->interlace, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
     png_set_sRGB(png, info, j->srgb_intent);
     png_set_gAMA_fixed(png, info, j->gamma_fixed);
@@ -1903,8 +1916,9 @@ static inline uint32_t dpi_scale_u32(double d, double factor)
     if (scaled >= (double)UINT32_MAX) return UINT32_MAX;
     return (uint32_t)scaled;
 }
-static HRESULT png_write(std::vector<BYTE> &out, EncFrame &f)
+static HRESULT png_write(tt::TryBuf &out, EncFrame &f)
 {
+    if (f.w > 0x7fffffffu || f.h > 0x7fffffffu) return WINCODEC_ERR_IMAGESIZEOUTOFRANGE;
     int ct, depth; bool bgr = false, swap = false;
     const GUID &g = *f.pf->guid;
     if (g == GUID_WICPixelFormat24bppBGR) { ct = PNG_COLOR_TYPE_RGB; depth = 8; bgr = true; }
@@ -1913,7 +1927,11 @@ static HRESULT png_write(std::vector<BYTE> &out, EncFrame &f)
     else if (g == GUID_WICPixelFormat64bppRGBA) { ct = PNG_COLOR_TYPE_RGBA; depth = 16; swap = true; }
     else if (f.pf->flags & PF_INDEXED) { ct = PNG_COLOR_TYPE_PALETTE; depth = f.pf->bpp; }
     else { ct = PNG_COLOR_TYPE_GRAY; depth = f.pf->bpp; swap = depth == 16; }
-    std::vector<png_bytep> rows(f.h);
+    size_t rows_bytes = 0;
+    wic_buf rows_buf;
+    if (!wic_alloc_size(f.h, sizeof(png_bytep), 1, &rows_bytes) || !rows_buf.alloc(rows_bytes))
+        return E_OUTOFMEMORY;
+    png_bytep *rows = (png_bytep *)(void *)rows_buf.p;
     for (UINT y = 0; y < f.h; y++) rows[y] = f.px.p + (size_t)y * f.stride;
     std::vector<png_color> plte; std::vector<BYTE> trns;
     std::vector<png_text> texts; std::vector<std::string> strs;
@@ -1960,7 +1978,7 @@ static HRESULT png_write(std::vector<BYTE> &out, EncFrame &f)
     }
     int interlace = bag_num(f.bag, "InterlaceOption", 0) ? PNG_INTERLACE_ADAM7 : PNG_INTERLACE_NONE;
     int filter = (int)bag_num(f.bag, "FilterOption", 0);
-    png_job job = { &out, f.w, f.h, depth, ct, interlace, filter, bgr, swap, rows.data(), plte.data(), (int)plte.size(), trns.data(), (int)trns.size(),
+    png_job job = { &out, f.w, f.h, depth, ct, interlace, filter, bgr, swap, rows, plte.data(), (int)plte.size(), trns.data(), (int)trns.size(),
                     texts.data(), (int)texts.size(), (png_uint_32)dpi_scale_u32(f.dx, 1.0 / 0.0254), (png_uint_32)dpi_scale_u32(f.dy, 1.0 / 0.0254),
                     srgb_intent, gamma_fixed };
     return png_write_job(&job);
@@ -1982,9 +2000,10 @@ static const GUID *bmp_negotiate(const GUID &g, IPropertyBag2_ *bag)
     const wic_pf *pf = wic_pf_find(g);
     return pf && (pf->flags & PF_ALPHA) ? &GUID_WICPixelFormat32bppBGR : &GUID_WICPixelFormat24bppBGR;
 }
-static void put16(std::vector<BYTE> &v, uint16_t x) { v.push_back((BYTE)x); v.push_back((BYTE)(x >> 8)); }
-static void put32(std::vector<BYTE> &v, uint32_t x) { for (int i = 0; i < 4; i++) v.push_back((BYTE)(x >> (8 * i))); }
-static HRESULT bmp_write(std::vector<BYTE> &out, EncFrame &f)
+static inline bool put8(tt::TryBuf &v, BYTE b) { return v.append(&b, 1); }
+static inline bool put16(tt::TryBuf &v, uint16_t x) { BYTE b[2] = { (BYTE)x, (BYTE)(x >> 8) }; return v.append(b, 2); }
+static inline bool put32(tt::TryBuf &v, uint32_t x) { BYTE b[4] = { (BYTE)x, (BYTE)(x >> 8), (BYTE)(x >> 16), (BYTE)(x >> 24) }; return v.append(b, 4); }
+static HRESULT bmp_write(tt::TryBuf &out, EncFrame &f)
 {
     UINT bpp = f.pf->bpp;
     bool v5 = (*f.pf->guid == GUID_WICPixelFormat32bppBGRA || *f.pf->guid == GUID_WICPixelFormat32bppPBGRA) &&
@@ -1999,25 +2018,27 @@ static HRESULT bmp_write(std::vector<BYTE> &out, EncFrame &f)
     if (f.w > 0x7fffffffu || !tt_dib_size(f.w, f.h, bpp, &rstride, &img_bytes, 0xffffffffull - off))
         return WINCODEC_ERR_IMAGESIZEOUTOFRANGE;
     uint64_t total = off + img_bytes;
-    out.reserve((size_t)total);
-    out.push_back('B'); out.push_back('M'); put32(out, (uint32_t)total); put32(out, 0); put32(out, (uint32_t)off);
-    put32(out, hsize); put32(out, f.w); put32(out, f.h); put16(out, 1); put16(out, (uint16_t)bpp);
-    put32(out, v5 || bf ? 3 : 0); put32(out, (uint32_t)(rstride * f.h));
-    put32(out, dpi_scale_u32(f.dx, 1.0 / 0.0254)); put32(out, dpi_scale_u32(f.dy, 1.0 / 0.0254));
-    put32(out, ncol); put32(out, ncol);
-    if (v5) {
-        put32(out, 0xff0000); put32(out, 0xff00); put32(out, 0xff); put32(out, 0xff000000u);
-        put32(out, 0x73524742);   /* LCS_sRGB */
-        for (int i = 0; i < 12; i++) put32(out, 0);   /* endpoints, gamma */
-        put32(out, 4 /* LCS_GM_IMAGES */); put32(out, 0); put32(out, 0); put32(out, 0);
+    if (total > WIC_ALLOC_MAX) return E_OUTOFMEMORY;
+    bool ok = out.append("BM", 2) && put32(out, (uint32_t)total) && put32(out, 0) && put32(out, (uint32_t)off) &&
+              put32(out, hsize) && put32(out, f.w) && put32(out, f.h) && put16(out, 1) && put16(out, (uint16_t)bpp) &&
+              put32(out, v5 || bf ? 3 : 0) && put32(out, (uint32_t)(rstride * f.h)) &&
+              put32(out, dpi_scale_u32(f.dx, 1.0 / 0.0254)) && put32(out, dpi_scale_u32(f.dy, 1.0 / 0.0254)) &&
+              put32(out, ncol) && put32(out, ncol);
+    if (ok && v5) {
+        ok = put32(out, 0xff0000) && put32(out, 0xff00) && put32(out, 0xff) && put32(out, 0xff000000u) &&
+             put32(out, 0x73524742);   /* LCS_sRGB */
+        for (int i = 0; ok && i < 12; i++) ok = put32(out, 0);   /* endpoints, gamma */
+        ok = ok && put32(out, 4 /* LCS_GM_IMAGES */) && put32(out, 0) && put32(out, 0) && put32(out, 0);
     }
-    if (bf) { put32(out, 0xf800); put32(out, 0x7e0); put32(out, 0x1f); }
-    for (UINT i = 0; i < ncol; i++) put32(out, f.pal[i] & 0xffffff);
+    if (ok && bf) ok = put32(out, 0xf800) && put32(out, 0x7e0) && put32(out, 0x1f);
+    for (UINT i = 0; ok && i < ncol; i++) ok = put32(out, f.pal[i] & 0xffffff);
+    if (!ok) return E_OUTOFMEMORY;
     UINT rb = wic_row_bytes(bpp, f.w);
+    static const BYTE zeros[4] = {};
     for (UINT y = 0; y < f.h; y++) {
         const BYTE *r = f.px.p + (size_t)(f.h - 1 - y) * f.stride;
-        out.insert(out.end(), r, r + rb);
-        for (UINT k = rb; k < rstride; k++) out.push_back(0);
+        if (!out.append(r, rb) || (rstride > rb && !out.append(zeros, (size_t)(rstride - rb))))
+            return E_OUTOFMEMORY;
     }
     return S_OK;
 }
@@ -2040,7 +2061,7 @@ static const GUID *jpeg_negotiate(const GUID &g, IPropertyBag2_ *)
     if (pf && (pf->flags & PF_GRAY)) return &GUID_WICPixelFormat8bppGray;
     return &GUID_WICPixelFormat24bppBGR;
 }
-static HRESULT jpeg_write(std::vector<BYTE> &out, EncFrame &f)
+static HRESULT jpeg_write(tt::TryBuf &out, EncFrame &f)
 {
     if (!tj_load()) return WINCODEC_ERR_COMPONENTNOTFOUND;
     int pf = *f.pf->guid == GUID_WICPixelFormat8bppGray ? TJPF_GRAY : *f.pf->guid == GUID_WICPixelFormat32bppCMYK ? TJPF_CMYK : TJPF_BGR;
@@ -2054,96 +2075,95 @@ static HRESULT jpeg_write(std::vector<BYTE> &out, EncFrame &f)
     int r = tj.compress2(h, f.px.p, (int)f.w, (int)f.stride, (int)f.h, pf, &buf, &len, sub, q, 0);
     tj.destroy(h);
     if (r) { if (buf) tj.tjfree(buf); return WINCODEC_ERR_STREAMWRITE; }
-    out.assign(buf, buf + len);
-    tj.tjfree(buf);
     /* JFIF density: TurboJPEG writes an aspect ratio, Windows the resolution in dpi */
-    if (out.size() > 20 && out[2] == 0xff && out[3] == 0xe0 && !memcmp(&out[6], "JFIF\0", 5)) {
+    if (len > 20 && buf[2] == 0xff && buf[3] == 0xe0 && !memcmp(buf + 6, "JFIF\0", 5)) {
         uint16_t x = (uint16_t)std::clamp(f.dx + 0.5, 1.0, 65535.0), y = (uint16_t)std::clamp(f.dy + 0.5, 1.0, 65535.0);
-        out[13] = 1; out[14] = (BYTE)(x >> 8); out[15] = (BYTE)x; out[16] = (BYTE)(y >> 8); out[17] = (BYTE)y;
+        buf[13] = 1; buf[14] = (BYTE)(x >> 8); buf[15] = (BYTE)x; buf[16] = (BYTE)(y >> 8); buf[17] = (BYTE)y;
     }
-    return S_OK;
+    bool ok = out.append(buf, len);
+    tj.tjfree(buf);
+    return ok ? S_OK : E_OUTOFMEMORY;
 }
 static const EncKind jpeg_kind = { jpeg_props, 6, true, jpeg_negotiate, jpeg_write };
 
 /* ---- GIF encoder (GIF89a with clear-code LZW) ---- */
 static const GUID *gif_negotiate(const GUID &, IPropertyBag2_ *) { return &GUID_WICPixelFormat8bppIndexed; }
-static void gif_lzw_encode(std::vector<BYTE> &out, const BYTE *px, UINT w, UINT h, UINT stride)
+static bool gif_lzw_encode(tt::TryBuf &out, const BYTE *px, UINT w, UINT h, UINT stride)
 {
     const int min_code = 8;
     const uint32_t clear_code = 256, eoi_code = 257;
-    out.push_back((BYTE)min_code);
-    std::vector<BYTE> sub;
-    sub.reserve(256);
+    if (!put8(out, (BYTE)min_code)) return false;
+    BYTE sub[256];
+    size_t sub_n = 0;
     uint32_t bitbuf = 0;
     int bitcnt = 0;
+    bool ok = true;
     auto flush_sub = [&]() {
-        if (sub.empty()) return;
-        out.push_back((BYTE)sub.size());
-        out.insert(out.end(), sub.begin(), sub.end());
-        sub.clear();
+        if (!sub_n || !ok) return;
+        if (!put8(out, (BYTE)sub_n) || !out.append(sub, sub_n)) { ok = false; return; }
+        sub_n = 0;
     };
     auto emit9 = [&](uint32_t code) {
+        if (!ok) return;
         bitbuf |= (code & 0x1ffu) << bitcnt;
         bitcnt += 9;
         while (bitcnt >= 8) {
-            sub.push_back((BYTE)(bitbuf & 0xffu));
+            sub[sub_n++] = (BYTE)(bitbuf & 0xffu);
             bitbuf >>= 8;
             bitcnt -= 8;
-            if (sub.size() == 255) flush_sub();
+            if (sub_n == 255) flush_sub();
         }
     };
     emit9(clear_code);
     int run = 0;
-    for (UINT y = 0; y < h; y++) {
+    for (UINT y = 0; ok && y < h; y++) {
         const BYTE *row = px + (size_t)y * stride;
-        for (UINT x = 0; x < w; x++) {
+        for (UINT x = 0; ok && x < w; x++) {
             emit9(row[x]);
             if (++run == 252) { emit9(clear_code); run = 0; }
         }
     }
     emit9(eoi_code);
-    if (bitcnt > 0) sub.push_back((BYTE)(bitbuf & 0xffu));
+    if (ok && bitcnt > 0) sub[sub_n++] = (BYTE)(bitbuf & 0xffu);
     flush_sub();
-    out.push_back(0);   /* block terminator */
+    return ok && put8(out, 0);   /* block terminator */
 }
-static HRESULT gif_write_multi(std::vector<BYTE> &out, const std::vector<std::shared_ptr<EncFrame>> &frames, const std::vector<WICColor> &global_pal)
+static HRESULT gif_write_multi(tt::TryBuf &out, const std::vector<std::shared_ptr<EncFrame>> &frames, const std::vector<WICColor> &global_pal)
 {
     if (frames.empty()) return WINCODEC_ERR_FRAMEMISSING;
     const EncFrame &f0 = *frames[0];
     if (f0.w > 0xffff || f0.h > 0xffff) return WINCODEC_ERR_IMAGESIZEOUTOFRANGE;
     const std::vector<WICColor> &gpal = !global_pal.empty() ? global_pal : f0.pal;
-    out.insert(out.end(), { 'G', 'I', 'F', '8', '9', 'a' });
-    put16(out, (uint16_t)f0.w);
-    put16(out, (uint16_t)f0.h);
-    out.push_back(0xf7);   /* global color table flag=1, color res=7, sort=0, size=7 (256 entries) */
-    out.push_back(0);      /* background color index */
-    out.push_back(0);      /* pixel aspect ratio */
+    if (!out.append("GIF89a", 6) || !put16(out, (uint16_t)f0.w) || !put16(out, (uint16_t)f0.h) ||
+        !put8(out, 0xf7) || !put8(out, 0) || !put8(out, 0))
+        return E_OUTOFMEMORY;
+    BYTE ct[256 * 3];
     for (UINT i = 0; i < 256; i++) {
         WICColor c = i < gpal.size() ? gpal[i] : (0xff000000u | (i << 16) | (i << 8) | i);
-        out.push_back((BYTE)(c >> 16));
-        out.push_back((BYTE)(c >> 8));
-        out.push_back((BYTE)c);
+        ct[i * 3 + 0] = (BYTE)(c >> 16);
+        ct[i * 3 + 1] = (BYTE)(c >> 8);
+        ct[i * 3 + 2] = (BYTE)c;
     }
+    if (!out.append(ct, sizeof(ct))) return E_OUTOFMEMORY;
     for (size_t fi = 0; fi < frames.size(); fi++) {
         const EncFrame &fr = *frames[fi];
         if (fr.w > 0xffff || fr.h > 0xffff) return WINCODEC_ERR_IMAGESIZEOUTOFRANGE;
         bool use_lct = !fr.pal.empty() && fr.pal != gpal;
-        out.push_back(0x2c);
-        put16(out, 0); put16(out, 0);
-        put16(out, (uint16_t)fr.w); put16(out, (uint16_t)fr.h);
-        out.push_back(use_lct ? 0x87 : 0x00);
+        if (!put8(out, 0x2c) || !put16(out, 0) || !put16(out, 0) ||
+            !put16(out, (uint16_t)fr.w) || !put16(out, (uint16_t)fr.h) || !put8(out, use_lct ? 0x87 : 0x00))
+            return E_OUTOFMEMORY;
         if (use_lct) {
             for (UINT i = 0; i < 256; i++) {
                 WICColor c = i < fr.pal.size() ? fr.pal[i] : 0xff000000u;
-                out.push_back((BYTE)(c >> 16));
-                out.push_back((BYTE)(c >> 8));
-                out.push_back((BYTE)c);
+                ct[i * 3 + 0] = (BYTE)(c >> 16);
+                ct[i * 3 + 1] = (BYTE)(c >> 8);
+                ct[i * 3 + 2] = (BYTE)c;
             }
+            if (!out.append(ct, sizeof(ct))) return E_OUTOFMEMORY;
         }
-        gif_lzw_encode(out, fr.px.p, fr.w, fr.h, fr.stride);
+        if (!gif_lzw_encode(out, fr.px.p, fr.w, fr.h, fr.stride)) return E_OUTOFMEMORY;
     }
-    out.push_back(0x3b);   /* GIF trailer */
-    return S_OK;
+    return put8(out, 0x3b) ? S_OK : E_OUTOFMEMORY;   /* GIF trailer */
 }
 static const EncKind gif_kind = { nullptr, 0, true, gif_negotiate, nullptr, gif_write_multi };
 
@@ -2164,16 +2184,18 @@ static const GUID *tiff_negotiate(const GUID &g, IPropertyBag2_ *)
     const wic_pf *pf = wic_pf_find(g);
     return pf && (pf->flags & PF_ALPHA) ? &GUID_WICPixelFormat32bppBGRA : &GUID_WICPixelFormat24bppBGR;
 }
-static HRESULT tiff_write_multi(std::vector<BYTE> &out, const std::vector<std::shared_ptr<EncFrame>> &frames, const std::vector<WICColor> &)
+static HRESULT tiff_write_multi(tt::TryBuf &out, const std::vector<std::shared_ptr<EncFrame>> &frames, const std::vector<WICColor> &)
 {
     if (frames.empty()) return WINCODEC_ERR_FRAMEMISSING;
     auto patch32 = [&](size_t off, uint32_t v) {
-        out[off] = (BYTE)v; out[off + 1] = (BYTE)(v >> 8);
-        out[off + 2] = (BYTE)(v >> 16); out[off + 3] = (BYTE)(v >> 24);
+        BYTE *p = (BYTE *)const_cast<char *>(out.data()) + off;
+        p[0] = (BYTE)v; p[1] = (BYTE)(v >> 8);
+        p[2] = (BYTE)(v >> 16); p[3] = (BYTE)(v >> 24);
     };
-    out.insert(out.end(), { 'I', 'I', 42, 0 });
+    const BYTE hdr[4] = { 'I', 'I', 42, 0 };
+    if (!out.append(hdr, 4)) return E_OUTOFMEMORY;
     size_t prev_next_off = out.size();
-    put32(out, 0);
+    if (!put32(out, 0)) return E_OUTOFMEMORY;
     for (const auto &fp : frames) {
         const EncFrame &f = *fp;
         const GUID &g = *f.pf->guid;
@@ -2197,36 +2219,50 @@ static HRESULT tiff_write_multi(std::vector<BYTE> &out, const std::vector<std::s
 
         UINT rb = wic_row_bytes(f.pf->bpp, f.w);
         uint64_t strip_bytes64 = (uint64_t)rb * f.h;
-        if (strip_bytes64 > 0x7fffffffull || out.size() + strip_bytes64 + 4096 > 0xffffffffull)
+        if (strip_bytes64 > 0x7fffffffull || (uint64_t)out.size() + strip_bytes64 + 4096ull > 0xffffffffull)
             return WINCODEC_ERR_IMAGESIZEOUTOFRANGE;
+        if ((uint64_t)out.size() + strip_bytes64 > WIC_ALLOC_MAX)
+            return E_OUTOFMEMORY;
         uint32_t strip_off = (uint32_t)out.size();
         uint32_t strip_bytes = (uint32_t)strip_bytes64;
         if (swap_bgr) {
-            out.reserve(out.size() + strip_bytes);
+            BYTE chunk[4096];
+            UINT per = spp == 3 ? (UINT)(sizeof(chunk) / 3) : (UINT)(sizeof(chunk) / 4);
             for (UINT y = 0; y < f.h; y++) {
                 const BYTE *r = f.px.p + (size_t)y * f.stride;
-                if (spp == 3) {
-                    for (UINT x = 0; x < f.w; x++) { out.push_back(r[3 * x + 2]); out.push_back(r[3 * x + 1]); out.push_back(r[3 * x]); }
-                } else {
-                    for (UINT x = 0; x < f.w; x++) { out.push_back(r[4 * x + 2]); out.push_back(r[4 * x + 1]); out.push_back(r[4 * x]); out.push_back(r[4 * x + 3]); }
+                for (UINT x0 = 0; x0 < f.w; ) {
+                    UINT n = std::min(per, f.w - x0);
+                    if (spp == 3) {
+                        for (UINT i = 0; i < n; i++) {
+                            const BYTE *p = r + (size_t)(x0 + i) * 3u;
+                            chunk[i * 3u + 0] = p[2]; chunk[i * 3u + 1] = p[1]; chunk[i * 3u + 2] = p[0];
+                        }
+                        if (!out.append(chunk, (size_t)n * 3u)) return E_OUTOFMEMORY;
+                    } else {
+                        for (UINT i = 0; i < n; i++) {
+                            const BYTE *p = r + (size_t)(x0 + i) * 4u;
+                            chunk[i * 4u + 0] = p[2]; chunk[i * 4u + 1] = p[1]; chunk[i * 4u + 2] = p[0]; chunk[i * 4u + 3] = p[3];
+                        }
+                        if (!out.append(chunk, (size_t)n * 4u)) return E_OUTOFMEMORY;
+                    }
+                    x0 += n;
                 }
             }
         } else {
-            out.reserve(out.size() + strip_bytes);
             for (UINT y = 0; y < f.h; y++) {
                 const BYTE *r = f.px.p + (size_t)y * f.stride;
-                out.insert(out.end(), r, r + rb);
+                if (!out.append(r, rb)) return E_OUTOFMEMORY;
             }
         }
-        if (out.size() & 1) out.push_back(0);
+        if ((out.size() & 1) && !put8(out, 0)) return E_OUTOFMEMORY;
         uint32_t xres_off = (uint32_t)out.size();
-        put32(out, dpi_scale_u32(f.dx, 1000.0)); put32(out, 1000);
+        if (!put32(out, dpi_scale_u32(f.dx, 1000.0)) || !put32(out, 1000)) return E_OUTOFMEMORY;
         uint32_t yres_off = (uint32_t)out.size();
-        put32(out, dpi_scale_u32(f.dy, 1000.0)); put32(out, 1000);
+        if (!put32(out, dpi_scale_u32(f.dy, 1000.0)) || !put32(out, 1000)) return E_OUTOFMEMORY;
         uint32_t bps_off = 0;
         if (spp > 2) {
             bps_off = (uint32_t)out.size();
-            for (uint16_t k = 0; k < spp; k++) put16(out, bps);
+            for (uint16_t k = 0; k < spp; k++) if (!put16(out, bps)) return E_OUTOFMEMORY;
         }
         uint32_t cmap_off = 0;
         uint32_t cmap_cnt = 0;
@@ -2238,7 +2274,7 @@ static HRESULT tiff_write_multi(std::vector<BYTE> &out, const std::vector<std::s
                 int sh = ch == 0 ? 16 : ch == 1 ? 8 : 0;
                 for (UINT k = 0; k < nc; k++) {
                     BYTE v = k < f.pal.size() ? (BYTE)(f.pal[k] >> sh) : 0;
-                    put16(out, (uint16_t)v * 257u);
+                    if (!put16(out, (uint16_t)v * 257u)) return E_OUTOFMEMORY;
                 }
             }
         }
@@ -2264,18 +2300,19 @@ static HRESULT tiff_write_multi(std::vector<BYTE> &out, const std::vector<std::s
         if (f.meta) {
             std::vector<std::pair<std::u16string, PROPVARIANT>> items;
             wic_query_writer_items(f.meta, items);
+            bool meta_oom = false;
             auto emit_bytes = [&](uint16_t tid, uint16_t ttype, uint32_t cnt, const BYTE *src, size_t nbytes) {
-                if (tags.size() >= 0xFFFF) return;
+                if (meta_oom || tags.size() >= 0xFFFF) return;
                 for (auto &ex : tags) if (ex.id == tid) return;
                 uint32_t val = 0;
                 if (nbytes <= 4) {
                     for (size_t k = 0; k < nbytes; k++) val |= (uint32_t)src[k] << (8 * k);
                 } else {
-                    if (out.size() & 1) out.push_back(0);
+                    if ((out.size() & 1) && !put8(out, 0)) { meta_oom = true; return; }
                     uint64_t ifd_headroom = (uint64_t)(tags.size() + 2) * 12ull + 16ull;
                     if ((uint64_t)out.size() + (uint64_t)nbytes + ifd_headroom > 0xffffffffull) return;
                     val = (uint32_t)out.size();
-                    out.insert(out.end(), src, src + nbytes);
+                    if (!out.append(src, nbytes)) { meta_oom = true; return; }
                 }
                 tags.push_back({ tid, ttype, cnt, val });
             };
@@ -2321,15 +2358,19 @@ static HRESULT tiff_write_multi(std::vector<BYTE> &out, const std::vector<std::s
                 }
                 wic_pv_clear(&it.second);
             }
+            if (meta_oom) return E_OUTOFMEMORY;
         }
         std::sort(tags.begin(), tags.end(), [](const Tag &a, const Tag &b) { return a.id < b.id; });
-        if (out.size() & 1) out.push_back(0);
+        if ((out.size() & 1) && !put8(out, 0)) return E_OUTOFMEMORY;
         uint32_t ifd_off = (uint32_t)out.size();
         patch32(prev_next_off, ifd_off);
-        put16(out, (uint16_t)tags.size());
-        for (const auto &t : tags) { put16(out, t.id); put16(out, t.type); put32(out, t.count); put32(out, t.val); }
+        if (!put16(out, (uint16_t)tags.size())) return E_OUTOFMEMORY;
+        for (const auto &t : tags) {
+            if (!put16(out, t.id) || !put16(out, t.type) || !put32(out, t.count) || !put32(out, t.val))
+                return E_OUTOFMEMORY;
+        }
         prev_next_off = out.size();
-        put32(out, 0);
+        if (!put32(out, 0)) return E_OUTOFMEMORY;
     }
     return S_OK;
 }
@@ -2343,7 +2384,7 @@ static const GUID *wmp_negotiate(const GUID &g, IPropertyBag2_ *)
     for (const GUID *d : direct) if (*d == g) return d;
     return &GUID_WICPixelFormat24bppBGR;
 }
-static HRESULT wmp_write(std::vector<BYTE> &, EncFrame &) { return WINCODEC_ERR_UNSUPPORTEDOPERATION; }
+static HRESULT wmp_write(tt::TryBuf &, EncFrame &) { return WINCODEC_ERR_UNSUPPORTEDOPERATION; }
 static const EncKind wmp_kind = { nullptr, 0, true, wmp_negotiate, wmp_write, nullptr, true };
 
 /* ---- DDS (BC1/BC2/BC3) encoder ---- */

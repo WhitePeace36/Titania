@@ -2,6 +2,7 @@
 #include "wayland_internal.h"
 #include "user_focus.h"
 #include "gamma.h"
+#include <new>
 
 /* ------------------------------------------------------------------ shm background buffer */
 
@@ -834,6 +835,17 @@ static void gdi_buf_release(void *d, struct wl_buffer *b)
     if (drain_pend_unlock(g->owner, g)) flush();
 }
 static const struct wl_buffer_listener gdi_buf_listener = { gdi_buf_release };
+/* wl_shm pools and strides are signed 32-bit; compute w*h*4 in 64-bit so i386 size_t cannot wrap */
+static bool gdi_buf_bytes(int w, int h, size_t *out)
+{
+    if (w <= 0 || h <= 0) return false;
+    uint64_t stride = (uint64_t)w * 4u;
+    if (stride > (uint64_t)INT32_MAX) return false;
+    uint64_t total = stride * (uint64_t)h;
+    if (total > (uint64_t)INT32_MAX || total > (uint64_t)SIZE_MAX) return false;
+    *out = (size_t)total;
+    return true;
+}
 /* a GDI buffer's memory: a memfd, filled (no SIGBUS on a full tmpfs) and mapped; no lock needed. NULL: failed */
 static void *gdi_mem_create(size_t size, int *fd_out)
 {
@@ -848,8 +860,10 @@ static void *gdi_mem_create(size_t size, int *fd_out)
 static bool gdi_buf_wrap(tt_wl_window::gdi_buf *g, int fd, void *px, int w, int h, bool alpha);
 static bool gdi_buf_create(tt_wl_window::gdi_buf *g, int w, int h, bool alpha)
 {
+    size_t size = 0;
+    if (!gdi_buf_bytes(w, h, &size)) return false;
     int fd = -1;
-    void *px = gdi_mem_create((size_t)w * h * 4, &fd);
+    void *px = gdi_mem_create(size, &fd);
     return px && gdi_buf_wrap(g, fd, px, w, h, alpha);
 }
 /* (lock held, and held again on return) g remade at w x h with the lock dropped for the memfd, its fill (33 MB
@@ -857,13 +871,14 @@ static bool gdi_buf_create(tt_wl_window::gdi_buf *g, int w, int h, bool alpha)
  * `writing` meanwhile, so nothing takes or frees it. false: failed, or its window went meanwhile (retired). */
 static bool gdi_buf_remake_locked(tt_wl_window::gdi_buf *g, int w, int h, bool alpha)
 {
+    size_t size = 0;
+    if (!gdi_buf_bytes(w, h, &size)) return false;
     void *old_px = NULL;
     size_t old_sz = 0;
     gdi_buf_detach_locked(g, &old_px, &old_sz);
     g->writing = true;
     tt_wl_unlock();
     if (old_px) munmap(old_px, old_sz);
-    size_t size = (size_t)w * h * 4;
     int fd = -1;
     void *px = gdi_mem_create(size, &fd);
     tt_wl_lock();
@@ -874,9 +889,10 @@ static bool gdi_buf_remake_locked(tt_wl_window::gdi_buf *g, int w, int h, bool a
 /* (lock held) g's wl_buffer on the memory of gdi_mem_create; takes fd and px either way */
 static bool gdi_buf_wrap(tt_wl_window::gdi_buf *g, int fd, void *px, int w, int h, bool alpha)
 {
-    size_t size = (size_t)w * h * 4;
+    size_t size = 0;
+    if (!gdi_buf_bytes(w, h, &size)) { close(fd); return false; }
     struct wl_shm_pool *pool = wl_shm_create_pool(wl.shm, fd, (int32_t)size);
-    struct wl_buffer *buf = pool ? wl_shm_pool_create_buffer(pool, 0, w, h, w * 4, alpha ? WL_SHM_FORMAT_ARGB8888 : WL_SHM_FORMAT_XRGB8888) : NULL;
+    struct wl_buffer *buf = pool ? wl_shm_pool_create_buffer(pool, 0, w, h, (int32_t)((uint32_t)w * 4u), alpha ? WL_SHM_FORMAT_ARGB8888 : WL_SHM_FORMAT_XRGB8888) : NULL;
     if (pool) { wl_shm_pool_destroy(pool); wl_mark_flush(); }
     close(fd);
     if (!buf) { munmap(px, size); return false; }
@@ -1221,7 +1237,8 @@ static int pick_free_gdi_locked(struct tt_wl_window *ww, int w, int h, bool want
 }
 void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, int h, long pitch, const RECT *damage, uint64_t seq)
 {
-    if (!ww || !wl.ok || !wl.shm || w <= 0 || h <= 0) return;
+    size_t buf_bytes = 0;
+    if (!ww || !wl.ok || !wl.shm || !gdi_buf_bytes(w, h, &buf_bytes)) return;
     if (seq && seq < __atomic_load_n(&ww->gdi_min_seq, __ATOMIC_ACQUIRE)) return;
     tt_wl_lock();
     uint64_t min_seq = __atomic_load_n(&ww->gdi_min_seq, __ATOMIC_ACQUIRE);
@@ -1319,7 +1336,6 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
     }
     /* All three buffers are with the compositor: copy & compose into a pooled staging buffer outside tt_wl_lock(). */
     tt_wl_unlock();
-    size_t buf_bytes = (size_t)w * (size_t)h * 4;
     uint32_t *buf = pend_alloc(buf_bytes);
     if (!buf) return;
     tt_wl_window::gdi_rect_list full_list = {};
@@ -1612,22 +1628,34 @@ static void apply_icon(struct tt_wl_window *ww)
         icon_release(ww->icon, ww->icon_bufs); ww->icon = NULL; ww->icon_bufs = NULL;
         if (!sent) return;   /* nothing changed on the toplevel: no commit */
     } else {
-        size_t total = 0;
-        for (const tt_wl_icon_image &i : *imgs) total += (size_t)i.size * i.size * 4;
+        uint64_t total64 = 0;
+        for (const tt_wl_icon_image &i : *imgs) {
+            size_t ibytes = 0;
+            if (!gdi_buf_bytes(i.size, i.size, &ibytes) || i.px.size() < ibytes / 4u) return;
+            total64 += ibytes;
+            if (total64 > (uint64_t)INT32_MAX) return;
+        }
+        size_t total = (size_t)total64;
         int fd = memfd_create("titania-icon", MFD_CLOEXEC);
-        void *map = fd >= 0 && total > 0 && total <= INT32_MAX && tt_fd_fill(fd, total) ? mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+        void *map = fd >= 0 && total > 0 && tt_fd_fill(fd, total) ? mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
         if (map == MAP_FAILED) { if (fd >= 0) close(fd); return; }
         struct wl_shm_pool *pool = wl_shm_create_pool(wl.shm, fd, (int32_t)total);
-        struct xdg_toplevel_icon_v1 *icon = xdg_toplevel_icon_manager_v1_create_icon(ti_icon.mgr);
-        std::vector<struct wl_buffer *> *bufs = new std::vector<struct wl_buffer *>;
+        struct xdg_toplevel_icon_v1 *icon = pool ? xdg_toplevel_icon_manager_v1_create_icon(ti_icon.mgr) : NULL;
+        std::vector<struct wl_buffer *> *bufs = icon ? new (std::nothrow) std::vector<struct wl_buffer *> : NULL;
+        if (!bufs) {
+            if (icon) xdg_toplevel_icon_v1_destroy(icon);
+            if (pool) wl_shm_pool_destroy(pool);
+            munmap(map, total);
+            close(fd);
+            return;
+        }
         size_t off = 0;
         for (const tt_wl_icon_image &i : *imgs) {
-            size_t n = (size_t)i.size * i.size;
-            memcpy((char *)map + off, i.px.data(), n * 4);
-            struct wl_buffer *b = wl_shm_pool_create_buffer(pool, (int32_t)off, i.size, i.size, i.size * 4, WL_SHM_FORMAT_ARGB8888);
-            xdg_toplevel_icon_v1_add_buffer(icon, b, 1);
-            bufs->push_back(b);
-            off += n * 4;
+            size_t ibytes = (size_t)i.size * (size_t)i.size * 4u;
+            memcpy((char *)map + off, i.px.data(), ibytes);
+            struct wl_buffer *b = wl_shm_pool_create_buffer(pool, (int32_t)off, i.size, i.size, (int32_t)((uint32_t)i.size * 4u), WL_SHM_FORMAT_ARGB8888);
+            if (b) { xdg_toplevel_icon_v1_add_buffer(icon, b, 1); bufs->push_back(b); }
+            off += ibytes;
         }
         wl_shm_pool_destroy(pool);
         munmap(map, total);

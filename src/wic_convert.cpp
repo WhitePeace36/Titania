@@ -621,51 +621,76 @@ void wic_convert(const wic_pf *s, const BYTE *src, size_t ss, const wic_pf *d, B
         }
         return;
     }
-    std::vector<px> row(w);
+    constexpr UINT STRIP = 256;   /* multiple of 8 pixels -> byte-aligned offsets for 1/2/4-bpp formats, zero heap alloc */
+    px row[STRIP];
     bool gray8_lut = did == PFI_G8 && !(s->flags & PF_GRAY) && !(s->id == PFI_A8);
-    std::vector<BYTE> g8;
     for (UINT y = 0; y < h; y++) {
-        load_row(s, src + y * ss, w, row.data(), spal, nspal);
-        transform_row(s, d, row.data(), w);
-        if (gray8_lut) { BYTE *o = dst + y * ds; for (UINT x = 0; x < w; x++) o[x] = y_to_gray8(row[x].r); continue; }
-        store_row(d, row.data(), w, dst + y * ds, dpal, ndpal, thr);
+        const BYTE *srow = src + y * ss;
+        BYTE *drow = dst + y * ds;
+        for (UINT x0 = 0; x0 < w; ) {
+            UINT n = std::min(STRIP, w - x0);
+            const BYTE *sp = srow + (size_t)(((uint64_t)x0 * s->bpp) / 8u);
+            BYTE *dp = drow + (size_t)(((uint64_t)x0 * d->bpp) / 8u);
+            load_row(s, sp, n, row, spal, nspal);
+            transform_row(s, d, row, n);
+            if (gray8_lut) { for (UINT x = 0; x < n; x++) dp[x] = y_to_gray8(row[x].r); }
+            else store_row(d, row, n, dp, dpal, ndpal, thr);
+            x0 += n;
+        }
     }
 }
 
 /* ---- median cut ---- */
-namespace {
-struct box { std::vector<uint32_t> px; };
-}
 std::vector<WICColor> wic_median_cut(const BYTE *bgra, size_t stride, UINT w, UINT h, UINT count, bool transparent)
 {
     std::vector<WICColor> out;
+    if (!count) return out;
     UINT want = transparent ? count - 1 : count;
-    std::vector<std::vector<uint32_t>> boxes(1);
-    for (UINT y = 0; y < h; y++)
-        for (UINT x = 0; x < w; x++) { uint32_t v; memcpy(&v, bgra + y * stride + 4 * x, 4); boxes[0].push_back(v | 0xff000000u); }
-    if (boxes[0].empty()) { out.assign(count, 0xff000000u); if (transparent) out[count - 1] = 0; return out; }
-    while (boxes.size() < want) {
-        /* split the box with the largest channel range */
-        int best = -1, bch = 0, brange = 0;
-        for (size_t i = 0; i < boxes.size(); i++) {
-            if (boxes[i].size() < 2) continue;
-            int mn[3] = { 255, 255, 255 }, mx[3] = { 0, 0, 0 };
-            for (uint32_t v : boxes[i]) for (int c = 0; c < 3; c++) { int k = (v >> (8 * c)) & 255; mn[c] = std::min(mn[c], k); mx[c] = std::max(mx[c], k); }
-            for (int c = 0; c < 3; c++) if (mx[c] - mn[c] > brange) { brange = mx[c] - mn[c]; bch = c; best = (int)i; }
-        }
-        if (best < 0) break;
-        std::vector<uint32_t> &b = boxes[best];
-        int sh = 8 * bch;
-        std::sort(b.begin(), b.end(), [sh](uint32_t a, uint32_t c) { return ((a >> sh) & 255) < ((c >> sh) & 255); });
-        std::vector<uint32_t> hi(b.begin() + b.size() / 2, b.end());
-        b.resize(b.size() / 2);
-        boxes.push_back(std::move(hi));
+    if (!w || !h) { out.assign(count, 0xff000000u); if (transparent) out[count - 1] = 0; return out; }
+    constexpr size_t MAX_MC_BYTES = 256u << 20;   /* 64M pixels max */
+    size_t nbytes = 0;
+    wic_buf px_buf;
+    if (!wic_alloc_size(w, h, sizeof(uint32_t), &nbytes) || nbytes > MAX_MC_BYTES || !px_buf.alloc(nbytes))
+        return out;   /* empty signals E_OUTOFMEMORY to callers */
+    uint32_t *px = (uint32_t *)(void *)px_buf.p;
+    size_t total = (size_t)w * (size_t)h;
+    for (UINT y = 0; y < h; y++) {
+        const BYTE *row = bgra + (size_t)y * stride;
+        uint32_t *dst_row = px + (size_t)y * w;
+        for (UINT x = 0; x < w; x++) { uint32_t v; memcpy(&v, row + (size_t)x * 4u, 4); dst_row[x] = v | 0xff000000u; }
     }
-    for (auto &b : boxes) {
-        uint64_t s[3] = { 0, 0, 0 };
-        for (uint32_t v : b) for (int c = 0; c < 3; c++) s[c] += (v >> (8 * c)) & 255;
-        size_t n = b.size();
-        out.push_back(0xff000000u | (uint32_t)((s[2] + n / 2) / n) << 16 | (uint32_t)((s[1] + n / 2) / n) << 8 | (uint32_t)((s[0] + n / 2) / n));
+    if (want) {
+        std::vector<std::pair<size_t, size_t>> boxes;
+        boxes.push_back({ 0, total });
+        while (boxes.size() < want) {
+            /* split the box with the largest channel range in place */
+            int best = -1, bch = 0, brange = 0;
+            for (size_t i = 0; i < boxes.size(); i++) {
+                size_t off = boxes[i].first, len = boxes[i].second;
+                if (len < 2) continue;
+                int mn[3] = { 255, 255, 255 }, mx[3] = { 0, 0, 0 };
+                for (size_t j = 0; j < len; j++) {
+                    uint32_t v = px[off + j];
+                    for (int c = 0; c < 3; c++) { int k = (v >> (8 * c)) & 255; mn[c] = std::min(mn[c], k); mx[c] = std::max(mx[c], k); }
+                }
+                for (int c = 0; c < 3; c++) if (mx[c] - mn[c] > brange) { brange = mx[c] - mn[c]; bch = c; best = (int)i; }
+            }
+            if (best < 0) break;
+            size_t off = boxes[best].first, len = boxes[best].second, mid = len / 2;
+            int sh = 8 * bch;
+            std::sort(px + off, px + off + len, [sh](uint32_t a, uint32_t c) { return ((a >> sh) & 255) < ((c >> sh) & 255); });
+            boxes[best].second = mid;
+            boxes.push_back({ off + mid, len - mid });
+        }
+        for (const auto &b : boxes) {
+            uint64_t s[3] = { 0, 0, 0 };
+            size_t off = b.first, n = b.second;
+            for (size_t j = 0; j < n; j++) {
+                uint32_t v = px[off + j];
+                for (int c = 0; c < 3; c++) s[c] += (v >> (8 * c)) & 255;
+            }
+            out.push_back(0xff000000u | (uint32_t)((s[2] + n / 2) / n) << 16 | (uint32_t)((s[1] + n / 2) / n) << 8 | (uint32_t)((s[0] + n / 2) / n));
+        }
     }
     if (transparent) out.push_back(0);
     return out;

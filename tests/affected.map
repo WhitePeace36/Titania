@@ -12857,3 +12857,11 @@ tests/test_p2_rwp29a_i386_wait_ctx_1440.c ^test_p2_rwp29a_i386_wait_ctx_1440\b
 # test_deadlock_wasapi_cap_1440: DEADLOCK-WASAPI-CAP-SPIN packet-aligned capture GetCurrentPadding
 src/audio.cpp                        ^test_deadlock_wasapi_cap_1440\b
 tests/test_deadlock_wasapi_cap_1440.c ^test_deadlock_wasapi_cap_1440\b
+# test_h10_w1a_gfx_1440: Hunt-10 Wave 1A (H10G-1/2/3/4/5/10)
+src/wayland_surface.cpp              ^test_h10_w1a_gfx_1440\b
+src/opengl.cpp                       ^test_h10_w1a_gfx_1440\b
+src/gdiplus_image.cpp                ^test_h10_w1a_gfx_1440\b
+src/wic.cpp                          ^test_h10_w1a_gfx_1440\b
+src/wic_codecs.cpp                   ^test_h10_w1a_gfx_1440\b
+src/wic_convert.cpp                  ^test_h10_w1a_gfx_1440\b
+tests/test_h10_w1a_gfx_1440.c        ^test_h10_w1a_gfx_1440\b

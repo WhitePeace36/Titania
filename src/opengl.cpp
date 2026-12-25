@@ -4046,6 +4046,10 @@ static BOOL use_font_bitmaps_gdi(HDC dc, DWORD first, DWORD count, DWORD base)
 }
 static BOOL use_font_bitmaps(HDC dc, DWORD first, DWORD count, DWORD base)
 {
+    if (!dc) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
     if (!cur_ctx || cur_ctx->is_core || cur_ctx->api == EGL_OPENGL_ES_API || !p_glNewList) {
         tt_set_last_error(ERROR_INVALID_OPERATION_);
         return FALSE;
@@ -4070,7 +4074,11 @@ static BOOL use_font_bitmaps(HDC dc, DWORD first, DWORD count, DWORD base)
     p_glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
     p_glPixelStorei(GL_UNPACK_LSB_FIRST, 0);
     p_glPixelStorei(GL_UNPACK_SWAP_BYTES, 0);
+    uint8_t *buf = nullptr, *flip = nullptr;
+    size_t buf_cap = 0, flip_cap = 0;
     auto restore_unpack = [&]() {
+        free(buf);
+        free(flip);
         p_glPixelStorei(GL_UNPACK_ALIGNMENT, align);
         p_glPixelStorei(GL_UNPACK_ROW_LENGTH, rl);
         p_glPixelStorei(GL_UNPACK_SKIP_PIXELS, sp);
@@ -4079,7 +4087,6 @@ static BOOL use_font_bitmaps(HDC dc, DWORD first, DWORD count, DWORD base)
         p_glPixelStorei(GL_UNPACK_SWAP_BYTES, swap);
         if (pbo && bind_buf) bind_buf(GL_PIXEL_UNPACK_BUFFER, (GLuint)pbo);
     };
-    std::vector<uint8_t> buf, flip;
     for (DWORD i = 0; i < count; i++) {
         GLYPHMETRICS_ gm = {};
         DWORD n = tt_gdi_glyph_outline(dc, first + i, 1 /* GGO_BITMAP */, &gm, 0, nullptr, mat);
@@ -4088,18 +4095,48 @@ static BOOL use_font_bitmaps(HDC dc, DWORD first, DWORD count, DWORD base)
             restore_unpack();
             return ok;
         }
-        buf.assign(n ? n : 4, 0);
-        if (n) tt_gdi_glyph_outline(dc, first + i, 1, &gm, n, buf.data(), mat);
-        p_glNewList(base + i, GL_COMPILE);
-        if (!n) p_glBitmap(0, 0, 0, 0, gm.gmCellIncX, gm.gmCellIncY, nullptr);
-        else {   /* GDI rows go down, glBitmap rows go up */
-            size_t pitch = ((gm.gmBlackBoxX + 31) / 32) * 4;
-            flip.resize(pitch * gm.gmBlackBoxY);
-            for (UINT y = 0; y < gm.gmBlackBoxY; y++) memcpy(&flip[y * pitch], &buf[(gm.gmBlackBoxY - 1 - y) * pitch], pitch);
-            p_glBitmap((GLsizei)gm.gmBlackBoxX, (GLsizei)gm.gmBlackBoxY, (GLfloat)-gm.gmptGlyphOrigin.x,
-                       (GLfloat)((int)gm.gmBlackBoxY - gm.gmptGlyphOrigin.y), gm.gmCellIncX, gm.gmCellIncY, flip.data());
+        DWORD n2 = 0;
+        if (n) {
+            if (n > buf_cap) {
+                uint8_t *p = (uint8_t *)realloc(buf, n);
+                if (!p) { restore_unpack(); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                buf = p; buf_cap = n;
+            }
+            memset(buf, 0, n);
+            n2 = tt_gdi_glyph_outline(dc, first + i, 1, &gm, n, buf, mat);
+            if (n2 == 0xFFFFFFFF || n2 > n) {
+                restore_unpack();
+                return FALSE;
+            }
         }
-        p_glEndList();
+        if (!n2) {
+            p_glNewList(base + i, GL_COMPILE);
+            p_glBitmap(0, 0, 0, 0, gm.gmCellIncX, gm.gmCellIncY, nullptr);
+            p_glEndList();
+        } else {   /* GDI rows go down, glBitmap rows go up */
+            uint64_t pitch64 = (((uint64_t)gm.gmBlackBoxX + 31u) / 32u) * 4u;
+            size_t pitch = (size_t)pitch64, need = 0;
+            if (pitch64 > SIZE_MAX || !tt::checked_mul(pitch, (size_t)gm.gmBlackBoxY, &need) || need > n2) {
+                restore_unpack();
+                return FALSE;
+            }
+            if (!need) {
+                p_glNewList(base + i, GL_COMPILE);
+                p_glBitmap(0, 0, 0, 0, gm.gmCellIncX, gm.gmCellIncY, nullptr);
+                p_glEndList();
+                continue;
+            }
+            if (need > flip_cap) {
+                uint8_t *p = (uint8_t *)realloc(flip, need);
+                if (!p) { restore_unpack(); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                flip = p; flip_cap = need;
+            }
+            for (UINT y = 0; y < gm.gmBlackBoxY; y++) memcpy(flip + (size_t)y * pitch, buf + (size_t)(gm.gmBlackBoxY - 1 - y) * pitch, pitch);
+            p_glNewList(base + i, GL_COMPILE);
+            p_glBitmap((GLsizei)gm.gmBlackBoxX, (GLsizei)gm.gmBlackBoxY, (GLfloat)-gm.gmptGlyphOrigin.x,
+                       (GLfloat)((int)gm.gmBlackBoxY - gm.gmptGlyphOrigin.y), gm.gmCellIncX, gm.gmCellIncY, flip);
+            p_glEndList();
+        }
     }
     restore_unpack();
     return TRUE;

@@ -9,8 +9,10 @@
  * GIF FrameDelay (one per frame), comment, LoopCount, GlobalPalette, IndexBackground and IndexTransparent of frame 0.
  */
 #include "gdiplus_draw.h"
+#include "util/com_slots.h"
 #include "util/dib.h"
 #include "util/endian.h"
+#include "util/guest_copy.h"
 #include <new>
 
 namespace {
@@ -696,15 +698,22 @@ TT_GUID(IID_IDirectDrawSurface7_, 0x06675a80, 0x3b9b, 0x11d2, 0xb9, 0x2f, 0x00, 
 static WINAPI GpStatus tt_GdipCreateBitmapFromDirectDrawSurface(tt::IUnknown *surf, GpBitmap **out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!out) return InvalidParameter;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
     *out = nullptr;
-    if (!surf) return InvalidParameter;
+    if (!tt_probe_com_iface(surf, 3, true)) return InvalidParameter;
     GpIDDS7_ *s = nullptr;
-    if (surf->QueryInterface(IID_IDirectDrawSurface7_, (void **)&s) != S_OK || !s) return InvalidParameter;
+    HRESULT hr;
+    { tt::AppCall app; hr = surf->QueryInterface(IID_IDirectDrawSurface7_, (void **)&s); }
+    if (hr != S_OK || !s) return InvalidParameter;
+    if (!tt_probe_com_slots(s, { 25, 32 }, true)) {
+        if (tt_probe_com_iface(s, 3, true)) { tt::AppCall app; s->Release(); }
+        return InvalidParameter;
+    }
     GpDDSD2_ d{};
     d.dwSize = sizeof d;
     GpStatus st = InvalidParameter;
-    if (s->Lock(nullptr, &d, 1 /* DDLOCK_WAIT */ | 0x800 /* DDLOCK_READONLY */, nullptr) == S_OK) {
+    { tt::AppCall app; hr = s->Lock(nullptr, &d, 1 /* DDLOCK_WAIT */ | 0x800 /* DDLOCK_READONLY */, nullptr); }
+    if (hr == S_OK) {
         const GpDDPF_ &p = d.ddpf;
         PixelFormat fmt = 0;
         if (p.dwFlags & 0x40 /* DDPF_RGB */) {
@@ -714,18 +723,42 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromDirectDrawSurface(tt::IUnknown *su
             else if (p.dwRGBBitCount == 16 && p.dwRBitMask == 0xf800) fmt = PF_16bppRGB565;
             else if (p.dwRGBBitCount == 16 && p.dwRBitMask == 0x7c00) fmt = alpha ? PF_16bppARGB1555 : PF_16bppRGB555;
         }
-        if (fmt && d.dwWidth && d.dwHeight && d.dwWidth <= 0x7fffffff && d.dwHeight <= 0x7fffffff) {
-            GpBitmap *b = nullptr;
-            st = gp_bitmap_new(d.dwWidth, d.dwHeight, fmt, &b);
-            if (st == Ok) {
-                size_t row = wic_row_bytes(b->pf->bpp, b->w);
-                for (UINT y = 0; y < b->h; y++) memcpy(b->bits + (size_t)y * b->stride, (const BYTE *)d.lpSurface + (intptr_t)y * d.lPitch, row);
-                *out = b;
+        if (fmt && d.dwWidth && d.dwHeight && d.dwWidth <= 0x7fffffff && d.dwHeight <= 0x7fffffff && d.lpSurface) {
+            uint64_t row64 = ((uint64_t)p.dwRGBBitCount * d.dwWidth + 7u) / 8u;
+            uint64_t ap = d.lPitch >= 0 ? (uint64_t)(uint32_t)d.lPitch : (uint64_t)(-(int64_t)d.lPitch);
+            uint64_t rows_m1 = (uint64_t)d.dwHeight - 1u, off = 0, span = 0;
+            uintptr_t base = (uintptr_t)d.lpSurface, lo = 0;
+            bool span_ok = row64 <= SIZE_MAX && (d.dwHeight == 1 || ap >= row64) &&
+                           tt::checked_mul(rows_m1, ap, &off) &&
+                           !__builtin_add_overflow(off, row64, &span) && span <= SIZE_MAX;
+            if (span_ok) {
+                if (d.lPitch >= 0) {
+                    span_ok = (uint64_t)base <= (uint64_t)UINTPTR_MAX - span;
+                    lo = base;
+                } else {
+                    span_ok = off <= (uint64_t)base && (uint64_t)base <= (uint64_t)UINTPTR_MAX - row64;
+                    lo = base - (uintptr_t)off;
+                }
+            }
+            if (span_ok && tt_mem_readable((const void *)lo, (size_t)span)) {
+                GpBitmap *b = nullptr;
+                st = gp_bitmap_new(d.dwWidth, d.dwHeight, fmt, &b);
+                if (st == Ok) {
+                    size_t row = wic_row_bytes(b->pf->bpp, b->w);
+                    bool ok = true;
+                    for (UINT y = 0; y < b->h; y++) {
+                        uintptr_t step = (uintptr_t)y * (uintptr_t)ap;
+                        const void *src_row = (const void *)(d.lPitch >= 0 ? (base + step) : (base - step));
+                        if (!tt_peek_copy(b->bits + (size_t)y * b->stride, src_row, row)) { ok = false; break; }
+                    }
+                    if (ok) *out = b;
+                    else { delete b; st = InvalidParameter; }
+                }
             }
         }
-        s->Unlock(nullptr);
+        { tt::AppCall app; s->Unlock(nullptr); }
     }
-    s->Release();
+    { tt::AppCall app; s->Release(); }
     return st;
 }
 
