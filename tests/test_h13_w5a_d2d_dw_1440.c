@@ -426,6 +426,14 @@ typedef struct {
     int metrics_calls, metrics_ok;
     int dgm_calls, dgm_ok;
     int outline_calls, outline_ok;
+    /* R1-1 / R1-2 / R1-3 hooks */
+    ID2D1DeviceContext *detach_dc;
+    ID2D1CommandList *release_cl;
+    int null_addref_in_outline;
+    ID2D1DeviceContext *reenter_dc;
+    ID2D1SolidColorBrush *reenter_brush;
+    void *reenter_tr1;
+    int reenter_done;
 } CustomFontFace;
 
 static HRESULT STDMETHODCALLTYPE cff_qi(CustomFontFace *f, REFIID iid, void **out)
@@ -438,6 +446,14 @@ static ULONG STDMETHODCALLTYPE cff_addref(CustomFontFace *f)
 {
     f->addref_calls++;
     if (f->mt && check_mt_unlocked(f->mt)) f->addref_ok++;
+    if (f->detach_dc) {
+        ID2D1DeviceContext *dc = f->detach_dc;
+        ID2D1CommandList *cl = f->release_cl;
+        f->detach_dc = NULL;
+        f->release_cl = NULL;
+        ID2D1DeviceContext_SetTarget(dc, NULL);
+        if (cl) IUnknown_Release((IUnknown *)cl);
+    }
     return (ULONG)InterlockedIncrement(&f->refs);
 }
 static ULONG STDMETHODCALLTYPE cff_release(CustomFontFace *f)
@@ -472,6 +488,26 @@ static HRESULT STDMETHODCALLTYPE cff_outline(CustomFontFace *f, FLOAT em, const 
     (void)em; (void)g; (void)adv; (void)off; (void)n; (void)sw; (void)rtl;
     f->outline_calls++;
     if (f->mt && check_mt_unlocked(f->mt)) f->outline_ok++;
+    if (f->null_addref_in_outline) {
+        f->null_addref_in_outline = 0;
+        f->vtbl[1] = NULL;
+    }
+    if (f->reenter_dc && !f->reenter_done) {
+        f->reenter_done = 1;
+        UINT16 g2 = 2;
+        DWRITE_GLYPH_RUN r2 = { (IDWriteFontFace *)f, 16.0f, 1, &g2, NULL, NULL, FALSE, 0 };
+        D2D1_POINT_2F p20 = { 20.0f, 20.0f };
+        ID2D1RenderTarget_DrawGlyphRun((ID2D1RenderTarget *)f->reenter_dc, p20,
+                                       &r2, (ID2D1Brush *)f->reenter_brush, DWRITE_MEASURING_MODE_NATURAL);
+    }
+    if (f->reenter_tr1 && !f->reenter_done) {
+        f->reenter_done = 1;
+        typedef HRESULT (WINAPI *pDrawGlyphRun1)(void *, void *, FLOAT, FLOAT, UINT32, DWRITE_MEASURING_MODE,
+                                                 const DWRITE_GLYPH_RUN *, const DWRITE_GLYPH_RUN_DESCRIPTION *, IUnknown *);
+        UINT16 g2 = 2;
+        DWRITE_GLYPH_RUN r2 = { (IDWriteFontFace *)f, 300.0f, 1, &g2, NULL, NULL, FALSE, 0 };
+        ((pDrawGlyphRun1)SLOT(f->reenter_tr1, 10))(f->reenter_tr1, NULL, 5.0f, 5.0f, 2, DWRITE_MEASURING_MODE_NATURAL, &r2, NULL, NULL);
+    }
     if (sink) {
         D2D1_POINT_2F p0 = { 0.0f, 0.0f };
         D2D1_POINT_2F pts[2] = { { 10.0f, 0.0f }, { 10.0f, 10.0f } };
@@ -586,6 +622,55 @@ static void test_h13u3(ID2D1DeviceContext *dc, ID2D1Bitmap1 *bmp, ID2D1SolidColo
         REL(cl2);
     }
 
+    /* 3e. R1-1: CommandList::glyphs UAF + detached-list guard across FUnlock */
+    ID2D1CommandList *cl_uaf = NULL;
+    if (SUCCEEDED(ID2D1DeviceContext_CreateCommandList(dc, &cl_uaf)) && cl_uaf) {
+        static CustomFontFace ff_uaf;
+        memset(&ff_uaf, 0, sizeof(ff_uaf));
+        ff_uaf.vtbl = g_cff_vtbl;
+        ff_uaf.refs = 1;
+        ff_uaf.detach_dc = dc;
+        ff_uaf.release_cl = cl_uaf;
+        DWRITE_GLYPH_RUN urun = { (IDWriteFontFace *)&ff_uaf, 16.0f, 1, gi, NULL, NULL, FALSE, 0 };
+        ID2D1DeviceContext_SetTarget(dc, (ID2D1Image *)cl_uaf);
+        DC_BEGIN(dc);
+        DC_DRAW_GLYPH_RUN1(dc, org, &urun, NULL, (ID2D1Brush *)brush, DWRITE_MEASURING_MODE_NATURAL);
+        hr = DC_END(dc);
+        CHECK(hr == D2DERR_WRONG_STATE_VAL && ff_uaf.refs == 1,
+              "H13U-3 R1-1 CommandList::glyphs UAF on detach+release: hr=%#lx refs=%ld",
+              (unsigned long)hr, (long)ff_uaf.refs);
+        ID2D1DeviceContext_SetTarget(dc, (ID2D1Image *)bmp);
+    }
+
+    /* 3f. R1-2: glyph_slot unchecked com_addref_safe failure + re-entrant duplicate-face convergence */
+    static void *mut_vtbl[18];
+    memcpy(mut_vtbl, g_cff_vtbl, sizeof(mut_vtbl));
+    static CustomFontFace ff_bad_ar;
+    memset(&ff_bad_ar, 0, sizeof(ff_bad_ar));
+    ff_bad_ar.vtbl = mut_vtbl;
+    ff_bad_ar.refs = 1;
+    ff_bad_ar.null_addref_in_outline = 1;
+    DWRITE_GLYPH_RUN bad_ar_run = { (IDWriteFontFace *)&ff_bad_ar, 16.0f, 1, gi, NULL, NULL, FALSE, 0 };
+    DC_BEGIN(dc);
+    ID2D1RenderTarget_DrawGlyphRun((ID2D1RenderTarget *)dc, org, &bad_ar_run, (ID2D1Brush *)brush, DWRITE_MEASURING_MODE_NATURAL);
+    hr = DC_END(dc);
+    CHECK(hr == E_INVALIDARG && ff_bad_ar.refs == 1,
+          "H13U-3 R1-2 glyph_slot com_addref_safe failure: hr=%#lx refs=%ld", (unsigned long)hr, (long)ff_bad_ar.refs);
+
+    static CustomFontFace ff_dup;
+    memset(&ff_dup, 0, sizeof(ff_dup));
+    ff_dup.vtbl = g_cff_vtbl;
+    ff_dup.refs = 1;
+    ff_dup.reenter_dc = dc;
+    ff_dup.reenter_brush = brush;
+    DWRITE_GLYPH_RUN dup_run = { (IDWriteFontFace *)&ff_dup, 16.0f, 1, gi, NULL, NULL, FALSE, 0 };
+    DC_BEGIN(dc);
+    ID2D1RenderTarget_DrawGlyphRun((ID2D1RenderTarget *)dc, org, &dup_run, (ID2D1Brush *)brush, DWRITE_MEASURING_MODE_NATURAL);
+    hr = DC_END(dc);
+    CHECK(hr == S_OK && ff_dup.reenter_done == 1 && ff_dup.refs == 2,
+          "H13U-3 R1-2 glyph_slot re-entrant dup face ref balance: hr=%#lx done=%d refs=%ld",
+          (unsigned long)hr, ff_dup.reenter_done, (long)ff_dup.refs);
+
     ff.mt = NULL;
     if (freg3) VirtualFree(freg3, 0, MEM_RELEASE);
 }
@@ -622,6 +707,7 @@ typedef struct {
     int draw_calls, draw_ok;
     HRESULT bad_inl_hr;
     int throw_on_draw;
+    CustomFontFace *reenter_vert_ff;
 } CustomLayout;
 
 static HRESULT STDMETHODCALLTYPE cl_qi(CustomLayout *l, REFIID iid, void **out)
@@ -634,6 +720,21 @@ static HRESULT STDMETHODCALLTYPE cl_draw(CustomLayout *l, void *ctx, IDWriteText
     l->draw_calls++;
     if (l->mt && check_mt_unlocked(l->mt)) l->draw_ok++;
     if (l->throw_on_draw) RaiseException(TEST_SEH_CODE, 0, 0, NULL);
+    if (l->reenter_vert_ff) {
+        void *tr1 = NULL;
+        if (SUCCEEDED(IUnknown_QueryInterface((IUnknown *)r, &IID_IDWriteTextRenderer1_L, &tr1)) && tr1) {
+            typedef HRESULT (WINAPI *pDrawGlyphRun1)(void *, void *, FLOAT, FLOAT, UINT32, DWRITE_MEASURING_MODE,
+                                                     const DWRITE_GLYPH_RUN *, const DWRITE_GLYPH_RUN_DESCRIPTION *, IUnknown *);
+            l->reenter_vert_ff->reenter_tr1 = tr1;
+            l->reenter_vert_ff->reenter_done = 0;
+            UINT16 g1 = 1;
+            DWRITE_GLYPH_RUN r1 = { (IDWriteFontFace *)l->reenter_vert_ff, 300.0f, 1, &g1, NULL, NULL, FALSE, 0 };
+            ((pDrawGlyphRun1)SLOT(tr1, 10))(tr1, ctx, x, y, 1, DWRITE_MEASURING_MODE_NATURAL, &r1, NULL, NULL);
+            l->reenter_vert_ff->reenter_tr1 = NULL;
+            IUnknown_Release((IUnknown *)tr1);
+        }
+        return S_OK;
+    }
     if (l->bad_inl)
         l->bad_inl_hr = IDWriteTextRenderer_DrawInlineObject(r, ctx, x, y, l->bad_inl, FALSE, FALSE, NULL);
     if (l->good_inl)
@@ -703,6 +804,28 @@ static void test_h13u4(ID2D1DeviceContext *dc, ID2D1Bitmap1 *bmp, ID2D1SolidColo
     hr = DC_END(dc);
     CHECK(hr == S_OK, "H13U-4 EndDraw after SEH unwind: hr=%#lx", (unsigned long)hr);
 
+    /* 4e. R1-3: Re-entrant vertical TextRenderer::turned preserves outer rt->xf */
+    static CustomFontFace ff_vert;
+    memset(&ff_vert, 0, sizeof(ff_vert));
+    ff_vert.vtbl = g_cff_vtbl;
+    ff_vert.refs = 1;
+    CustomLayout vlay = { g_cl_vtbl, 1, NULL, NULL, NULL, 0, 0, S_OK, 0, &ff_vert };
+    D2D1_MATRIX_3X2_F orig_xf = { { { 2.0f, 0.0f, 0.0f, 3.0f, 7.0f, 11.0f } } };
+    D2D1_MATRIX_3X2_F id_xf   = { { { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f } } };
+    D2D1_MATRIX_3X2_F after_xf = {};
+    ID2D1RenderTarget_SetTransform((ID2D1RenderTarget *)dc, &orig_xf);
+    DC_BEGIN(dc);
+    ID2D1RenderTarget_DrawTextLayout((ID2D1RenderTarget *)dc, p5,
+                                     (IDWriteTextLayout *)&vlay, (ID2D1Brush *)brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+    ID2D1RenderTarget_GetTransform((ID2D1RenderTarget *)dc, &after_xf);
+    hr = DC_END(dc);
+    ID2D1RenderTarget_SetTransform((ID2D1RenderTarget *)dc, &id_xf);
+    CHECK(hr == S_OK && ff_vert.reenter_done == 1 &&
+          memcmp(&after_xf, &orig_xf, sizeof(orig_xf)) == 0,
+          "H13U-4 R1-3 re-entrant vertical turned preserves xf: hr=%#lx reenter=%d xf=(%f,%f,%f,%f,%f,%f)",
+          (unsigned long)hr, ff_vert.reenter_done,
+          after_xf._11, after_xf._12, after_xf._21, after_xf._22, after_xf._31, after_xf._32);
+
     if (lreg10) VirtualFree(lreg10, 0, MEM_RELEASE);
     if (ireg3) VirtualFree(ireg3, 0, MEM_RELEASE);
 }
@@ -756,6 +879,29 @@ static void test_h13u5(ID2D1Factory1 *f1)
         ID2D1HwndRenderTarget_BeginDraw(hrt);
         hr = ID2D1HwndRenderTarget_EndDraw(hrt, NULL, NULL);
         CHECK(hr == S_OK, "H13U-5 BeginDraw/EndDraw after Resize (not wedged): hr=%#lx", (unsigned long)hr);
+
+        /* 5c. R1-4: Mid-frame PushAxisAlignedClip + PushLayer + Resize keeps layer/clip state valid */
+        ID2D1Layer *layer = NULL;
+        hr = ID2D1RenderTarget_CreateLayer((ID2D1RenderTarget *)hrt, NULL, &layer);
+        CHECK(hr == S_OK && layer != NULL, "H13U-5 R1-4 CreateLayer: hr=%#lx", (unsigned long)hr);
+        if (layer) {
+            D2D1_RECT_F clip_r = { 0.0f, 0.0f, 16.0f, 16.0f };
+            D2D1_LAYER_PARAMETERS lp = {};
+            lp.contentBounds = clip_r;
+            lp.maskTransform = (D2D1_MATRIX_3X2_F){ { { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f } } };
+            lp.opacity = 1.0f;
+            ID2D1HwndRenderTarget_BeginDraw(hrt);
+            ID2D1RenderTarget_PushAxisAlignedClip((ID2D1RenderTarget *)hrt, &clip_r, D2D1_ANTIALIAS_MODE_ALIASED);
+            ID2D1RenderTarget_PushLayer((ID2D1RenderTarget *)hrt, &lp, layer);
+            /* Failing Resize (> MAX_BITMAP) leaves clip/layer intact; Pop + EndDraw succeeds */
+            hr = ID2D1HwndRenderTarget_Resize(hrt, &huge);
+            CHECK(FAILED(hr), "H13U-5 R1-4 Resize(>MAX_BITMAP) with pushed layer: hr=%#lx", (unsigned long)hr);
+            ID2D1RenderTarget_PopLayer((ID2D1RenderTarget *)hrt);
+            ID2D1RenderTarget_PopAxisAlignedClip((ID2D1RenderTarget *)hrt);
+            hr = ID2D1HwndRenderTarget_EndDraw(hrt, NULL, NULL);
+            CHECK(hr == S_OK, "H13U-5 R1-4 EndDraw after PopLayer/PopClip: hr=%#lx", (unsigned long)hr);
+            REL(layer);
+        }
         REL(hrt);
     }
     DestroyWindow(hwnd);

@@ -637,7 +637,7 @@ struct RT {
         if (!ps) { set_error(E_OUTOFMEMORY); return false; }
         IDWriteFontFace *face = (IDWriteFontFace *)k.face;
         bool had_face = std::find(dev->faces.begin(), dev->faces.end(), (tt::IUnknown *)face) != dev->faces.end();
-        bool took_ref = false;
+        bool took_ref = false, addref_failed = false;
         HRESULT hr = S_OK;
         Mask mk;
         bool have_mask = false, too_big = false;
@@ -655,12 +655,11 @@ struct RT {
                     if (mk.w > 512 || mk.h > 512) too_big = true;
                     else have_mask = true;
                 }
-                if (!too_big && !had_face && tt::com_addref_safe(face)) {
-                    took_ref = true;
-                    crefs.hold(face, [](void *x) { tt::com_release_safe((IDWriteFontFace *)x); });
+                if (!too_big && !had_face) {
+                    if (tt::com_addref_safe(face)) took_ref = true;
+                    else addref_failed = true;
                 }
             }
-            if (took_ref) crefs.give(face);
         }
         auto drop_ref = [&]() {
             if (took_ref) {
@@ -670,16 +669,25 @@ struct RT {
             }
         };
         if (FAILED(hr)) { drop_ref(); set_error(hr); return false; }
+        if (addref_failed) { set_error(E_INVALIDARG); return false; }
         if (too_big) { drop_ref(); return false; }
-        if (auto it2 = dev->glyph_slots.find(k); it2 != dev->glyph_slots.end()) { drop_ref(); *out = it2->second; return true; }
-        if (dev->glyph_slots.size() >= 65536) { drop_ref(); *reset = true; return false; }   /* empty glyphs take no atlas space */
-        if (std::find(dev->faces.begin(), dev->faces.end(), (tt::IUnknown *)face) == dev->faces.end()) {
-            if (!took_ref) {
-                FUnlock u(factory);
-                if (tt::com_addref_safe(face)) took_ref = true;
-            }
+        /* Converge face-pinning BEFORE touching atlas shelf/C_UPDATE so no unlock can occur between C_UPDATE and emplace. */
+        for (;;) {
             if (auto it2 = dev->glyph_slots.find(k); it2 != dev->glyph_slots.end()) { drop_ref(); *out = it2->second; return true; }
-            if (dev->glyph_slots.size() >= 65536) { drop_ref(); *reset = true; return false; }
+            if (dev->glyph_slots.size() >= 65536) { drop_ref(); *reset = true; return false; }   /* empty glyphs take no atlas space */
+            bool in_faces = std::find(dev->faces.begin(), dev->faces.end(), (tt::IUnknown *)face) != dev->faces.end();
+            if (in_faces && took_ref) {
+                drop_ref();
+                continue;
+            }
+            if (!in_faces && !took_ref) {
+                bool ok_ar;
+                { FUnlock u(factory); ok_ar = tt::com_addref_safe(face); }
+                if (!ok_ar) { set_error(E_INVALIDARG); return false; }
+                took_ref = true;
+                continue;
+            }
+            break;
         }
         GlyphSlot sl = {};
         if (have_mask) {
@@ -699,12 +707,8 @@ struct RT {
             dev->shelf_h = std::max(dev->shelf_h, mk.h + 1);
         }
         if (took_ref) {
-            if (std::find(dev->faces.begin(), dev->faces.end(), (tt::IUnknown *)face) == dev->faces.end()) {
-                dev->faces.push_back(face);
-                took_ref = false;
-            } else {
-                drop_ref();
-            }
+            dev->faces.push_back(face);
+            took_ref = false;
         }
         dev->glyph_slots.emplace(k, sl);
         *out = sl;
@@ -1319,7 +1323,7 @@ struct TextRenderer final : tt::Com<TextRenderer, IDWriteTextRenderer1> {
     RT *rt;
     ID2D1Brush *brush;
     UINT32 options;
-    Mat saved_xf = IDENTITY;
+    std::vector<Mat> saved_xfs;
     TextRenderer(RT *r, ID2D1Brush *b, UINT32 o) : rt(r), brush(b), options(o) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     { return qi(iid, out, { &IID_IDWritePixelSnapping_, &IID_IDWriteTextRenderer_, &IID_IDWriteTextRenderer1_ }); }
@@ -1406,17 +1410,23 @@ struct TextRenderer final : tt::Com<TextRenderer, IDWriteTextRenderer1> {
         static const Mat rot[4] = { { 1, 0, 0, 1, 0, 0 }, { 0, 1, -1, 0, 0, 0 }, { -1, 0, 0, -1, 0, 0 }, { 0, -1, 1, 0, 0, 0 } };
         if (angle > 3) return E_INVALIDARG;
         FLock l(rt->factory);
-        Mat m = rot[(angle + (sideways ? 1 : 0)) & 3];
-        saved_xf = rt->xf;
+        Mat m = rot[(angle + (sideways ? 1 : 0)) & 3], saved = rt->xf;
+        saved_xfs.push_back(saved);
         m._31 = x - (m._11 * x + m._21 * y); m._32 = y - (m._12 * x + m._22 * y);
-        rt->xf = mul(m, saved_xf);
+        rt->xf = mul(m, saved);
         tt::UnwindUndo xf_undo(this, [](void *p) {
             auto *tr = static_cast<TextRenderer *>(p);
             FLock fl(tr->rt->factory);
-            tr->rt->xf = tr->saved_xf;
+            if (!tr->saved_xfs.empty()) {
+                tr->rt->xf = tr->saved_xfs.back();
+                tr->saved_xfs.pop_back();
+            }
         });
         HRESULT hr = draw();
-        rt->xf = saved_xf;
+        if (!saved_xfs.empty()) {
+            rt->xf = saved_xfs.back();
+            saved_xfs.pop_back();
+        }
         return hr;
     }
     HRESULT WINAPI DrawGlyphRun(void *ctx, FLOAT x, FLOAT y, UINT32 angle, UINT32 measuring, const DWRITE_GLYPH_RUN *run,
@@ -3516,7 +3526,20 @@ struct HwndRTObj final : Com<HwndRTObj, RTFront<ID2D1HwndRenderTarget>> {
         if (!size || !tt_peek_copy(&sz, size, sizeof sz)) return E_INVALIDARG;
         D2D1_SIZE_U px = { std::max(sz.width, 1u), std::max(sz.height, 1u) };
         if (px.width > MAX_BITMAP || px.height > MAX_BITMAP) return D2DERR_EXCEEDS_MAX_BITMAP_SIZE;
+        tt::CallRefs self_ref;
+        this->AddRef();
+        self_ref.hold(static_cast<ID2D1HwndRenderTarget *>(this));
         FLock l(core.factory);
+        auto abort_frame = [&]() {
+            while (!core.clips.empty()) {
+                ClipEntry e = std::move(core.clips.back());
+                core.clips.pop_back();
+                if (e.layer) core.unwind_layer(e, false);
+            }
+            core.set_target(nullptr);
+            core.effects_end_frame();
+            core.drawing = false;
+        };
         if (core.gdi_dc) core.gdi_free();
         if (core.drawing) core.leave();
         D2D1_PIXEL_FORMAT pf = core.target ? core.target->pf : core.pf;
@@ -3524,7 +3547,7 @@ struct HwndRTObj final : Com<HwndRTObj, RTFront<ID2D1HwndRenderTarget>> {
         d3d::release(core.staging);
         core.staging = nullptr;
         void *sc = core.swapchain;
-        if (!sc) { core.drawing = false; return E_FAIL; }
+        if (!sc) { abort_frame(); return E_FAIL; }
         d3d::addref(sc);
         HRESULT hr;
         {
@@ -3532,11 +3555,11 @@ struct HwndRTObj final : Com<HwndRTObj, RTFront<ID2D1HwndRenderTarget>> {
             hr = d3d::sc_resize(sc, px.width, px.height);
             d3d::release(sc);
         }
-        if (FAILED(hr)) { core.drawing = false; return hr; }
+        if (FAILED(hr)) { abort_frame(); return hr; }
         Bitmap *b = nullptr;
         UINT32 bopts = D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW | (core.gdi_compat ? (UINT32)D2D1_BITMAP_OPTIONS_GDI_COMPATIBLE : 0u);
         if (FAILED(hr = bitmap_create(core.dev, px, nullptr, 0, { pf.format, D2D1_ALPHA_MODE_PREMULTIPLIED }, core.dpix, core.dpiy, bopts, &b))) {
-            core.drawing = false;
+            abort_frame();
             return hr;
         }
         b->pf = pf;

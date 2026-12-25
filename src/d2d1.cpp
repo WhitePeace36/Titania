@@ -156,7 +156,7 @@ Factory::~Factory()
 {
     custom_effects_destroy(custom_effects);
     for (tt::IUnknown *p : effect_props) d3d::release(p);
-    for (tt::IUnknown *p : dropped_faces) p->Release();
+    for (tt::IUnknown *p : dropped_faces) tt::com_release_safe(p);
     internal_d3d_detach(d3d_slot, false);
     d3d_slot = nullptr;
     pthread_mutex_destroy(&lock);

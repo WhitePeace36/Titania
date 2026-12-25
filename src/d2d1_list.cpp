@@ -165,6 +165,12 @@ HRESULT CommandList::glyphs(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, c
         if (ok && loc) ((WCHAR *)k->desc.localeName)[loc - 1] = 0;
     }
     if (!ok) { free(raw); return E_INVALIDARG; }
+    AddRef();
+    tt::CallRefs self_ref;
+    self_ref.hold(static_cast<ID2D1CommandList *>(this), [](void *p) {
+        FUnlock u(t_flock_factory);
+        static_cast<ID2D1CommandList *>(p)->Release();
+    });
     {
         FUnlock u(dev->factory);
         tt::CallRefs crefs;
@@ -173,7 +179,7 @@ HRESULT CommandList::glyphs(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, c
         crefs.give(raw);
     }
     void *br = nullptr;
-    HRESULT hr = closed ? D2DERR_WRONG_STATE : brush(b, &br);
+    HRESULT hr = (closed || !attached) ? D2DERR_WRONG_STATE : brush(b, &br);
     if (FAILED(hr)) {
         free(raw);
         FUnlock u(dev->factory);
