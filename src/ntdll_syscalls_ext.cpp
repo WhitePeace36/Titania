@@ -1879,6 +1879,14 @@ NTSTATUS nt_scatter_gather(HANDLE file_h, HANDLE event, void *apc, void *apc_ctx
     size_t done_iov = 0, skip = 0;
     int64_t total = 0;   /* len reaches 4 GiB - 1: a 32-bit ssize_t (i386) would go negative past 2 GiB */
     int last_err = 0;
+    auto scatter_err_status = [](int e) -> NTSTATUS {
+        if (tt_errno_to_win(e) == 112 /* ERROR_DISK_FULL */) return ST_DISK_FULL;
+        if (e == EIO) return (NTSTATUS)0xC0000185u;   /* STATUS_IO_DEVICE_ERROR */
+        if (e == EFAULT) return ST_ACCESS_VIOLATION;
+        if (e == EBADF) return ST_INVALID_HANDLE;
+        if (e == ENOMEM) return ST_NO_MEMORY;
+        return ST_UNSUCCESSFUL;
+    };
     while (done_iov < pages) {
         struct iovec part[64];
         int c = 0;
@@ -1899,7 +1907,7 @@ NTSTATUS nt_scatter_gather(HANDLE file_h, HANDLE event, void *apc, void *apc_ctx
         if (k < 0) {
             last_err = errno;
             if (total) break;
-            return errno == ENOSPC ? ST_DISK_FULL : ST_UNSUCCESSFUL;
+            return scatter_err_status(last_err);
         }
         if (k == 0) break;
         total += k;
@@ -1908,7 +1916,7 @@ NTSTATUS nt_scatter_gather(HANDLE file_h, HANDLE event, void *apc, void *apc_ctx
         skip = left;
     }
     if (is_write && total < (int64_t)len)
-        return (!last_err || last_err == ENOSPC || last_err == EAGAIN) ? ST_DISK_FULL : ST_UNSUCCESSFUL;
+        return (!last_err || last_err == EAGAIN) ? ST_DISK_FULL : scatter_err_status(last_err);
 
     NTSTATUS done_st = (!is_write && total == 0 && len > 0) ? ST_END_OF_FILE : ST_OK;
     tt_object *port = (!apc && apc_ctx) ? __atomic_load_n(&f->port, __ATOMIC_ACQUIRE) : nullptr;

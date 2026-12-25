@@ -12763,3 +12763,8 @@ src/webservices_channel.cpp          ^test_p2_sh_ws_zm_snu3_1440\b
 src/urlmon.cpp                       ^test_p2_sh_ws_zm_snu3_1440\b
 src/qmgr.cpp                         ^test_p2_sh_ws_zm_snu3_1440\b
 tests/test_p2_sh_ws_zm_snu3_1440.c   ^test_p2_sh_ws_zm_snu3_1440\b
+src/iocp.cpp                         ^test_p2_ef_eg_errors_1440\b
+src/ntdll_syscalls_ext.cpp           ^test_p2_ef_eg_errors_1440\b
+src/spawn.cpp                        ^test_p2_ef_eg_errors_1440\b
+tests/test_p2_ef_eg_errors_1440.c    ^test_p2_ef_eg_errors_1440\b
+tests/ef_eg_faults.c                 ^test_p2_ef_eg_errors_1440\b

@@ -1799,7 +1799,17 @@ void tt_cancel_finishing(bool begin)
 }
 namespace {
 
-DWORD errno_status(int e) { return e == EPIPE || e == ECONNRESET ? ST_PIPE_BROKEN : e == EAGAIN ? ST_PENDING : 0xC0000185; /* STATUS_IO_DEVICE_ERROR */ }
+DWORD errno_status(int e)
+{
+    if (e == EPIPE || e == ECONNRESET) return ST_PIPE_BROKEN;
+    if (e == EAGAIN) return ST_PENDING;
+    if (tt_errno_to_win(e) == 112 /* ERROR_DISK_FULL */) return 0xC000007F;   /* STATUS_DISK_FULL */
+    if (e == EFAULT) return 0xC0000005;   /* STATUS_ACCESS_VIOLATION */
+    if (e == EBADF) return 0xC0000008;    /* STATUS_INVALID_HANDLE */
+    if (e == ENOMEM) return 0xC0000017;   /* STATUS_NO_MEMORY */
+    if (e == ECANCELED) return ST_CANCELLED;
+    return 0xC0000185;                    /* STATUS_IO_DEVICE_ERROR */
+}
 /* one transfer attempt on a ready fd: true when it finished (status/bytes set) */
 bool transfer(int fd, pending *p, DWORD *status, DWORD *bytes, bool *need_cow = nullptr)
 {

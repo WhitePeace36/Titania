@@ -2040,7 +2040,7 @@ DWORD program_error(const std::string &unix_path, int *subsys)
     *subsys = ss;
     return !tt_loader::pe_image_ok(f, (size_t)size) ? 193 : ss < 2 ? 129 /* ERROR_CHILD_NOT_COMPLETE: not for Win32 */ : 0;
 }
-bool exists_file(const ws &win, std::string &unix_out, bool *path_missing = nullptr, bool *is_dir = nullptr)
+bool exists_file(const ws &win, std::string &unix_out, bool *path_missing = nullptr, bool *is_dir = nullptr, DWORD *other_err = nullptr)
 {
     char *u = tt_w2u((const WCHAR *)win.c_str(), -1), *x = tt_win_to_unix(u); free(u);
     if (!x) return false;
@@ -2048,15 +2048,21 @@ bool exists_file(const ws &win, std::string &unix_out, bool *path_missing = null
     if (ok) unix_out = x;
     else if (!sr && S_ISDIR(st.st_mode)) {
         if (is_dir) *is_dir = true;
-    } else if (sr && path_missing) {
-        if (errno == ENOTDIR) *path_missing = true;
-        else if (errno == ENOENT) {
-            const char *sl = strrchr(x, '/');
-            if (sl && sl != x) {
-                std::string dir(x, (size_t)(sl - x));
-                struct stat dst;
-                if (stat(dir.c_str(), &dst) && (errno == ENOENT || errno == ENOTDIR)) *path_missing = true;
+    } else if (sr) {
+        const int e = errno;
+        if (e == ENOTDIR) {
+            if (path_missing) *path_missing = true;
+        } else if (e == ENOENT) {
+            if (path_missing) {
+                const char *sl = strrchr(x, '/');
+                if (sl && sl != x) {
+                    std::string dir(x, (size_t)(sl - x));
+                    struct stat dst;
+                    if (stat(dir.c_str(), &dst) && (errno == ENOENT || errno == ENOTDIR)) *path_missing = true;
+                }
             }
+        } else if (other_err && !*other_err) {
+            *other_err = tt_errno_to_win(e);
         }
     }
     free(x);
@@ -2064,18 +2070,19 @@ bool exists_file(const ws &win, std::string &unix_out, bool *path_missing = null
 }
 /* CreateProcess's search: the parent's image directory, the current directory, system32, the Windows
  * directory, then PATH; ".exe" is appended when the name has no extension */
-bool find_exe(ws name, std::string &unix_out, bool *path_missing = nullptr, bool *is_dir = nullptr)
+bool find_exe(ws name, std::string &unix_out, bool *path_missing = nullptr, bool *is_dir = nullptr, DWORD *other_err = nullptr)
 {
     if (path_missing) *path_missing = false;
     if (is_dir) *is_dir = false;
+    if (other_err) *other_err = 0;
     if (name.empty()) return false;
     size_t slash = name.find_last_of(u"\\/");
     bool has_dir = slash != ws::npos || (name.size() > 1 && name[1] == u':');
     bool no_ext = name.find(u'.', slash == ws::npos ? 0 : slash) == ws::npos;
     if (has_dir) {
-        if (exists_file(name, unix_out, path_missing, is_dir)) return true;
+        if (exists_file(name, unix_out, path_missing, is_dir, other_err)) return true;
         if (is_dir && *is_dir) return false;
-        if (no_ext) return exists_file(name + u".exe", unix_out, path_missing, is_dir);
+        if (no_ext) return exists_file(name + u".exe", unix_out, path_missing, is_dir, other_err);
         return false;
     }
     if (no_ext) name += u".exe";
@@ -2095,19 +2102,24 @@ bool find_exe(ws name, std::string &unix_out, bool *path_missing = nullptr, bool
 }
 /* the program from the command line: a quoted first token, or the shortest space-separated
  * prefix that names a file ("C:\Program Files\x.exe a" tries "C:\Program" first) */
-bool program_from_cmdline(const ws &cmd, std::string &unix_out, bool *is_dir)
+bool program_from_cmdline(const ws &cmd, std::string &unix_out, bool *is_dir, DWORD *other_err = nullptr)
 {
+    if (other_err) *other_err = 0;
     size_t i = 0; while (i < cmd.size() && (cmd[i] == u' ' || cmd[i] == u'\t')) i++;
     if (i < cmd.size() && cmd[i] == u'"') {
         size_t e = cmd.find(u'"', i + 1);
         ws tok = cmd.substr(i + 1, e == ws::npos ? ws::npos : e - i - 1);
         while (!tok.empty() && tok.back() == u' ') tok.pop_back();
         /* (first past a folder of that name: its .exe; a name without a folder is not looked for twice, PCR-5) */
-        return find_exe(tok, unix_out) || (tok.find_first_of(u"\\/:") != ws::npos && find_exe(tok, unix_out, nullptr, is_dir));
+        if (find_exe(tok, unix_out, nullptr, nullptr, other_err)) return true;
+        return tok.find_first_of(u"\\/:") != ws::npos && find_exe(tok, unix_out, nullptr, is_dir, other_err);
     }
     for (size_t e = i; ; ) {
+        const bool first = (e == i);
         e = cmd.find_first_of(u" \t", e);
-        if (find_exe(cmd.substr(i, e == ws::npos ? ws::npos : e - i), unix_out)) return true;
+        DWORD pe = 0;
+        if (find_exe(cmd.substr(i, e == ws::npos ? ws::npos : e - i), unix_out, nullptr, nullptr, &pe)) return true;
+        if (pe && (first || pe != 206 /* ERROR_FILENAME_EXCED_RANGE */) && other_err && !*other_err) *other_err = pe;
         if (e == ws::npos) return false;
         while (e < cmd.size() && (cmd[e] == u' ' || cmd[e] == u'\t')) e++;
     }
@@ -3015,7 +3027,13 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     close_inh_fds();
     close(end_pipe[1]); end_pipe[1] = -1;   /* only the child holds it */
     if (page_fd >= 0) close(page_fd);
-    if (r) { discard_inh_sds(); close(mfd); close_end_pipe(); munmap(sh, size); return r == ENOENT ? ERROR_FILE_NOT_FOUND : ERROR_ACCESS_DENIED; }
+    if (r) {
+        discard_inh_sds(); close(mfd); close_end_pipe(); munmap(sh, size);
+        if (r == EAGAIN) return 1450;  /* ERROR_NO_SYSTEM_RESOURCES */
+        if (r == E2BIG) return 206;    /* ERROR_FILENAME_EXCED_RANGE (CRT spawn_errno -> E2BIG) */
+        if (r == ENOEXEC) return 193;  /* ERROR_BAD_EXE_FORMAT */
+        return tt_errno_to_win(r);
+    }
     TT_TRACE("CreateProcess: pid %d %s\n", pid, opt.exe.c_str());
     int pfd = pidfd_open(pid);
     if (pfd < 0) {   /* no way to wait for it, and a pid alone may be another's later */
@@ -3180,10 +3198,15 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
         opt.cwd = x; free(x);
     }
     bool path_missing = false, is_dir = false;
-    if (app ? !find_exe(W(app), opt.exe, &path_missing, &is_dir) : !program_from_cmdline(opt.cmd, opt.exe, &is_dir)) {
-        tt_set_last_nt_error(is_dir ? (NTSTATUS)0xC00000BA /* STATUS_FILE_IS_A_DIRECTORY */ :
-                             path_missing ? (NTSTATUS)0xC000003A /* STATUS_OBJECT_PATH_NOT_FOUND */ :
-                             (NTSTATUS)0xC0000034 /* STATUS_OBJECT_NAME_NOT_FOUND */);
+    DWORD find_err = 0;
+    if (app ? !find_exe(W(app), opt.exe, &path_missing, &is_dir, &find_err) : !program_from_cmdline(opt.cmd, opt.exe, &is_dir, &find_err)) {
+        if (is_dir) tt_set_last_nt_error((NTSTATUS)0xC00000BA /* STATUS_FILE_IS_A_DIRECTORY */);
+        else if (find_err == ERROR_ACCESS_DENIED) tt_set_last_nt_error((NTSTATUS)0xC0000022 /* STATUS_ACCESS_DENIED */);
+        else if (find_err == 206 /* ERROR_FILENAME_EXCED_RANGE */) tt_set_last_nt_error((NTSTATUS)0xC0000106 /* STATUS_NAME_TOO_LONG */);
+        else if (find_err == 1921 /* ERROR_CANT_RESOLVE_FILENAME */) tt_set_last_nt_error((NTSTATUS)0xC0000280 /* STATUS_REPARSE_POINT_NOT_RESOLVED */);
+        else if (find_err) tt_set_last_error(find_err);
+        else tt_set_last_nt_error(path_missing ? (NTSTATUS)0xC000003A /* STATUS_OBJECT_PATH_NOT_FOUND */ :
+                                  (NTSTATUS)0xC0000034 /* STATUS_OBJECT_NAME_NOT_FOUND */);
         return FALSE;
     }
     /* a batch file runs in the command processor, as on Windows: cmd.exe /c "<command line>" */
@@ -6635,6 +6658,8 @@ NTSTATUS read_pp_env(const void *env, SIZE_T env_size, ws &out)
     return UP_SUCCESS;
 }
 
+NTSTATUS win32_err_to_up_status(DWORD e);
+
 NTSTATUS read_pe_image_info(const std::string &unix_path, SECTION_IMAGE_INFORMATION_ &sii,
                             USHORT prohibited_chars, bool has_req_machine, ULONG_PTR req_machine,
                             ULONG &fail_state, USHORT &fail_dll_chars)
@@ -6645,7 +6670,8 @@ NTSTATUS read_pe_image_info(const std::string &unix_path, SECTION_IMAGE_INFORMAT
 
     int fd = open(unix_path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) {
-        if (errno == ENOENT) {
+        const int e = errno;
+        if (e == ENOENT) {
             size_t sl = unix_path.find_last_of('/');
             if (sl != std::string::npos && sl > 0) {
                 struct stat pst;
@@ -6653,12 +6679,11 @@ NTSTATUS read_pe_image_info(const std::string &unix_path, SECTION_IMAGE_INFORMAT
             }
             return UP_OBJECT_NAME_NOT_FOUND;
         }
-        if (errno == ENOTDIR) return UP_OBJECT_PATH_NOT_FOUND;
-        if (errno == EACCES) return UP_ACCESS_DENIED;
-        return UP_OBJECT_NAME_NOT_FOUND;
+        if (e == ENOTDIR) return UP_OBJECT_PATH_NOT_FOUND;
+        return win32_err_to_up_status(tt_errno_to_win(e));
     }
     struct stat st;
-    if (fstat(fd, &st) != 0) { close(fd); return UP_OBJECT_NAME_NOT_FOUND; }
+    if (fstat(fd, &st) != 0) { const int e = errno; close(fd); return win32_err_to_up_status(tt_errno_to_win(e)); }
     if (S_ISDIR(st.st_mode)) { close(fd); return UP_FILE_IS_A_DIRECTORY; }
     if (!S_ISREG(st.st_mode)) { close(fd); return UP_ACCESS_DENIED; }
 
@@ -6735,6 +6760,8 @@ NTSTATUS win32_err_to_up_status(DWORD e)
     case 193 /* ERROR_BAD_EXE_FORMAT */: return UP_INVALID_IMAGE_FORMAT;
     case 206 /* ERROR_FILENAME_EXCED_RANGE */: return (NTSTATUS)0xC0000106u /* STATUS_NAME_TOO_LONG */;
     case 267 /* ERROR_DIRECTORY */: return UP_NOT_A_DIRECTORY;
+    case 1450 /* ERROR_NO_SYSTEM_RESOURCES */: return (NTSTATUS)0xC000009Au /* STATUS_INSUFFICIENT_RESOURCES */;
+    case 1921 /* ERROR_CANT_RESOLVE_FILENAME */: return (NTSTATUS)0xC0000280u /* STATUS_REPARSE_POINT_NOT_RESOLVED */;
     default: return UP_UNSUCCESSFUL;
     }
 }
