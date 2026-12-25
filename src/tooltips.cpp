@@ -702,12 +702,14 @@ LRESULT WINAPI tooltip_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0400 + 35: {   /* TTM_GETTITLE */
         TTGETTITLE_ *g = (TTGETTITLE_ *)lp;
         if (!g || !tt_mem_writable(g, sizeof(*g))) return 0;
+        TTGETTITLE_ snap = {};
+        memcpy(&snap, g, sizeof(snap));
         g->uTitleBitmap = t->title_icon;
-        if (g->pszTitle && g->cch) {
-            UINT cch = g->cch > (UINT)INT_MAX ? (UINT)INT_MAX : g->cch;
+        if (snap.pszTitle && snap.cch) {
+            UINT cch = snap.cch > (UINT)INT_MAX ? (UINT)INT_MAX : snap.cch;
             size_t need = (std::min<size_t>(t->title.size(), (size_t)(cch - 1)) + 1) * sizeof(WCHAR);
-            if (tt_mem_writable(g->pszTitle, need))
-                text_out(t->title, g->pszTitle, (int)cch, false);
+            if (tt_mem_writable(snap.pszTitle, need))
+                text_out(t->title, snap.pszTitle, (int)cch, false);
         }
         return 0;
     }

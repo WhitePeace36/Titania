@@ -25,6 +25,7 @@
 #include "util/code_ptr.h"
 #include "util/k32_alloc.h"
 #include "util/unwind_undo.h"
+#include <new>
 #include <unordered_set>
 
 using namespace tt_ui;
@@ -86,10 +87,12 @@ int auto_answer(UINT type)
 }
 
 struct box {
-    const MSGBOXPARAMSW_ *p;
+    MSGBOXPARAMSW_ snap = {};
+    const MSGBOXPARAMSW_ *p = &snap;
+    HWND hwnd = nullptr;
     std::u16string text, caption;
-    button b[5]; int nb;
-    DWORD timeout;
+    button b[5]; int nb = 0;
+    DWORD timeout = 0;
     std::vector<HWND> disabled;   /* MB_TASKMODAL: the thread's windows disabled while the box is up */
     bool has_cancel() const { for (int i = 0; i < nb; i++) if (b[i].id == IDCANCEL_) return true; return false; }
 };
@@ -110,6 +113,24 @@ std::u16string res_string(HINSTANCE inst, LPCWSTR s)
 
 static const WCHAR *const BOX_PROP = (const WCHAR *)u"MsgBoxData", *OLDPROC_PROP = (const WCHAR *)u"MsgBoxOldProc";
 box *box_of(HWND h) { UI("user32", GetPropW, HANDLE (WINAPI *)(HWND, LPCWSTR)); return (box *)GetPropW_(h, BOX_PROP); }
+void cleanup_box(void *p)
+{
+    box *m = (box *)p;
+    if (!m) return;
+    unpending_box(m);
+    if (m->hwnd) {
+        UI("user32", RemovePropW, HANDLE (WINAPI *)(HWND, LPCWSTR));
+        if (RemovePropW_) RemovePropW_(m->hwnd, BOX_PROP);
+        m->hwnd = nullptr;
+    }
+    std::vector<HWND> d;
+    d.swap(m->disabled);
+    delete m;
+    if (!d.empty()) {
+        UI("user32", EnableWindow, BOOL (WINAPI *)(HWND, BOOL));
+        for (HWND w : d) EnableWindow_(w, TRUE);
+    }
+}
 
 /* Windows' text form of a message box (Ctrl+C) */
 void copy_text(HWND dlg)
@@ -236,6 +257,7 @@ INT_PTR WINAPI box_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         UI("user32", LoadIconW, HICON (WINAPI *)(HINSTANCE, LPCWSTR));
         UI("user32", SetTimer, UINT_PTR (WINAPI *)(HWND, UINT_PTR, UINT, void *));
         SetPropW_(h, BOX_PROP, (HANDLE)m);
+        m->hwnd = h;
         DWORD type = m->p->dwStyle;
         if (HWND icon = GetDlgItem_(h, ID_ICON)) {
             static const WORD idi[] = { 0, 32513 /* IDI_HAND */, 32514 /* IDI_QUESTION */, 32515 /* IDI_EXCLAMATION */, 32516 /* IDI_ASTERISK */ };
@@ -294,9 +316,15 @@ INT_PTR WINAPI box_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_COPY_:
         copy_text(h);
         return TRUE;
-    case 0x0002 /* WM_DESTROY */:   /* destroyed some other way (WM_QUIT, the owner going) */
-        reenable(box_of(h));
+    case 0x0002 /* WM_DESTROY */: {   /* destroyed some other way (WM_QUIT, the owner going) */
+        if (box *m = box_of(h)) {
+            UI("user32", RemovePropW, HANDLE (WINAPI *)(HWND, LPCWSTR));
+            if (RemovePropW_) RemovePropW_(h, BOX_PROP);
+            m->hwnd = nullptr;
+            reenable(m);
+        }
         return FALSE;
+    }
     }
     return FALSE;
 }
@@ -328,22 +356,26 @@ BOOL WINAPI collect_enabled(HWND h, LPARAM l)
 int show_box(const MSGBOXPARAMSW_ *p, DWORD timeout)
 {
     if (!p || !tt_mem_readable(p, sizeof(*p))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    MSGBOXPARAMSW_ snap = *p;
-    p = &snap;
-    box m;
-    m.p = p; m.timeout = timeout;
-    m.nb = buttons_of(p->dwStyle, m.b);
-    if (!m.nb) { tt_set_last_error(1438 /* ERROR_INVALID_MSGBOX_STYLE */); return 0; }
+    box *m = new (std::nothrow) box();
+    if (!m) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    m->snap = *p;
+    m->p = &m->snap;
+    m->timeout = timeout;
+    p = m->p;
+    tt::UnwindUndo u_box(m, cleanup_box);
+    struct box_done { box *m; tt::UnwindUndo &u; ~box_done() { u.end(); cleanup_box(m); } } done{ m, u_box };
+    m->nb = buttons_of(p->dwStyle, m->b);
+    if (!m->nb) { tt_set_last_error(1438 /* ERROR_INVALID_MSGBOX_STYLE */); return 0; }
     if (p->hwndOwner && !tt_window_get(p->hwndOwner)) {
         UI("user32", IsWindow, BOOL (WINAPI *)(HWND));
         if (!IsWindow_(p->hwndOwner)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     }
-    m.text = res_string(p->hInstance, p->lpszText);
-    m.caption = (uintptr_t)p->lpszCaption >> 16 || !p->lpszCaption ? std::u16string(p->lpszCaption ? (const char16_t *)p->lpszCaption : u"Error")
+    m->text = res_string(p->hInstance, p->lpszText);
+    m->caption = (uintptr_t)p->lpszCaption >> 16 || !p->lpszCaption ? std::u16string(p->lpszCaption ? (const char16_t *)p->lpszCaption : u"Error")
                                                                   : res_string(p->hInstance, p->lpszCaption);
-    if (m.caption.empty() && p->lpszCaption && !((uintptr_t)p->lpszCaption >> 16)) m.caption = u"Error";
+    if (m->caption.empty() && p->lpszCaption && !((uintptr_t)p->lpszCaption >> 16)) m->caption = u"Error";
     {
-        std::u16string a = m.caption, b = m.text;
+        std::u16string a = m->caption, b = m->text;
         char *c = tt_w2u((const WCHAR *)a.c_str(), -1), *t = tt_w2u((const WCHAR *)b.c_str(), -1);
         tt_wine_dbg_flush();   /* a program's err: text that explains the box comes first */
         tt_log("MessageBox [%s]: %s\n", c, t);
@@ -383,29 +415,25 @@ int show_box(const MSGBOXPARAMSW_ *p, DWORD timeout)
     if ((type & MB_TOPMOST_) || sysmodal) ex |= 0x8 /* WS_EX_TOPMOST */;
     t.push_back(1); t.push_back(0xFFFF); t.push_back(0); t.push_back(0);   /* DLGTEMPLATEEX version 1, help ID */
     t.push_back((WORD)ex); t.push_back((WORD)(ex >> 16)); t.push_back((WORD)style); t.push_back((WORD)(style >> 16));
-    t.push_back((WORD)((icon ? 1 : 0) + 1 + m.nb)); t.push_back(0); t.push_back(0); t.push_back(100); t.push_back(50);
+    t.push_back((WORD)((icon ? 1 : 0) + 1 + m->nb)); t.push_back(0); t.push_back(0); t.push_back(100); t.push_back(50);
     t.push_back(0); t.push_back(0);   /* no menu, the dialog class */
-    put_w(t, m.caption.c_str());
+    put_w(t, m->caption.c_str());
     t.push_back(8); t.push_back(400 /* FW_NORMAL */); t.push_back(0x0100 /* not italic, DEFAULT_CHARSET */); put_w(t, u"MS Shell Dlg");
     if (icon) put_item(t, 0x3 /* SS_ICON */, ID_ICON, 0x82, u"");
-    put_item(t, 0x80 /* SS_NOPREFIX */ | 0x2000 /* SS_EDITCONTROL */, ID_TEXT, 0x82, m.text.c_str());
-    for (int i = 0; i < m.nb; i++) put_item(t, 0x10000 /* WS_TABSTOP */ | (i == 0 ? 0x20000u /* WS_GROUP */ : 0u), (WORD)m.b[i].id, 0x80, m.b[i].text);
+    put_item(t, 0x80 /* SS_NOPREFIX */ | 0x2000 /* SS_EDITCONTROL */, ID_TEXT, 0x82, m->text.c_str());
+    for (int i = 0; i < m->nb; i++) put_item(t, 0x10000 /* WS_TABSTOP */ | (i == 0 ? 0x20000u /* WS_GROUP */ : 0u), (WORD)m->b[i].id, 0x80, m->b[i].text);
 
     /* MB_TASKMODAL without an owner: every enabled top-level window of the thread is disabled meanwhile */
     if ((type & MB_MODEMASK_) == MB_TASKMODAL_ && !p->hwndOwner) {
         UI("user32", EnumThreadWindows, BOOL (WINAPI *)(DWORD, BOOL (WINAPI *)(HWND, LPARAM), LPARAM));
         UI("kernel32", GetCurrentThreadId, DWORD (WINAPI *)(void));
-        EnumThreadWindows_(GetCurrentThreadId_(), collect_enabled, (LPARAM)&m.disabled);
+        EnumThreadWindows_(GetCurrentThreadId_(), collect_enabled, (LPARAM)&m->disabled);
         UI("user32", EnableWindow, BOOL (WINAPI *)(HWND, BOOL));
-        for (HWND h : m.disabled) EnableWindow_(h, FALSE);
+        for (HWND h : m->disabled) EnableWindow_(h, FALSE);
     }
     UI("user32", DialogBoxIndirectParamW, INT_PTR (WINAPI *)(HINSTANCE, const void *, HWND, void *, LPARAM));
-    tt::UnwindUndo u_box(&m, unpending_box);
-    { tt::ScopedLock l(g_pending_boxes_lock); g_pending_boxes.insert(&m); }
-    INT_PTR r = DialogBoxIndirectParamW_(nullptr, t.data(), p->hwndOwner, (void *)box_proc, (LPARAM)&m);
-    u_box.end();
-    unpending_box(&m);
-    reenable(&m);   /* the box never came up (a CBT hook refused it) */
+    { tt::ScopedLock l(g_pending_boxes_lock); g_pending_boxes.insert(m); }
+    INT_PTR r = DialogBoxIndirectParamW_(nullptr, t.data(), p->hwndOwner, (void *)box_proc, (LPARAM)m);
     return r < 0 ? 0 : (int)r;   /* not created (a CBT hook refused it): 0 */
 }
 
@@ -434,9 +462,9 @@ static WINAPI int tt_MessageBoxIndirectA(const MSGBOXPARAMSW_ *p)
     if (!p || !tt_mem_readable(p, sizeof(*p))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     MSGBOXPARAMSW_ w = *p;
     std::u16string t, c, i;
-    w.lpszText = wide_or_id((const char *)p->lpszText, t);
-    w.lpszCaption = wide_or_id((const char *)p->lpszCaption, c);
-    w.lpszIcon = wide_or_id((const char *)p->lpszIcon, i);
+    w.lpszText = wide_or_id((const char *)w.lpszText, t);
+    w.lpszCaption = wide_or_id((const char *)w.lpszCaption, c);
+    w.lpszIcon = wide_or_id((const char *)w.lpszIcon, i);
     return show_box(&w, 0);
 }
 static int box_w(HWND h, LPCWSTR text, LPCWSTR caption, UINT type, WORD lang, DWORD timeout)

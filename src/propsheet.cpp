@@ -339,13 +339,14 @@ void cleanup_dead_sheet(sheet *s)
 {
     std::vector<sheet_page> pages;
     pages.swap(s->pages);
-    for (sheet_page &sp : pages) if (sp.own) destroy_page(sp.pg.get());
-    if (s->header_bmp && !(s->flags & PSH_USEHBMHEADER)) {
-        UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE));
-        DeleteObject_(s->header_bmp);
-        s->header_bmp = nullptr;
-    }
+    HANDLE bmp = (s->header_bmp && !(s->flags & PSH_USEHBMHEADER)) ? s->header_bmp : nullptr;
+    s->header_bmp = nullptr;
     delete s;
+    if (bmp) {
+        UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE));
+        DeleteObject_(bmp);
+    }
+    for (sheet_page &sp : pages) if (sp.own) destroy_page(sp.pg.get());
 }
 void undo_propsheet_busy(void *p)
 {
@@ -1167,8 +1168,8 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
     if (tmpl_buf && heap && HeapFree_) HeapFree_(heap, 0, tmpl_buf);
     if (!h || s->dead) {
         u_owner.end();
-        u_sheet.end();
         if (owner) enable(owner, true);
+        u_sheet.end();
         cleanup_dead_sheet(s);
         return -1;
     }
@@ -1176,9 +1177,9 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
         UI("user32", DestroyWindow, BOOL (WINAPI *)(HWND));
         INT_PTR ret = s->result;
         u_owner.end();
-        u_sheet.end();
         if (owner) enable(owner, true);
         DestroyWindow_(h);
+        u_sheet.end();
         delete s;
         return ret;
     }
@@ -1206,9 +1207,9 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
     if (r == 0) PostQuitMessage_((int)msg.wParam);
     INT_PTR ret = r < 0 ? -1 : s->result;
     u_owner.end();
-    u_sheet.end();
     if (owner) enable(owner, true);
     DestroyWindow_(h);
+    u_sheet.end();
     delete s;
     return ret;
 }

@@ -151,6 +151,43 @@ static void do_modal_propsheet(void *p)
     PropertySheetW((const PROPSHEETHEADERW *)p);
 }
 
+static volatile LONG g_owner_raise_on_enable;
+static LRESULT CALLBACK raise_on_enable_wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_ENABLE && wp == TRUE && InterlockedExchange(&g_owner_raise_on_enable, 0))
+        RaiseException(0xE0001443u, 0, 0, NULL);
+    return DefWindowProcW(h, m, wp, lp);
+}
+
+static volatile LONG g_release_raise_once;
+static UINT CALLBACK release_raising_page_cb(HWND hwnd, UINT msg, LPPROPSHEETPAGEW psp)
+{
+    (void)hwnd; (void)psp;
+    if (msg == PSPCB_RELEASE && InterlockedExchange(&g_release_raise_once, 0))
+        RaiseException(0xE0001444u, 0, 0, NULL);
+    return 1;
+}
+
+static void CALLBACK close_modal_sheet_timer(HWND h, UINT m, UINT_PTR id, DWORD t)
+{
+    (void)h; (void)m; (void)t;
+    HWND d = FindWindowW(L"#32770", L"H13V-8 Modal Exit SEH");
+    if (!d) return;
+    KillTimer(NULL, id);
+    PostMessageW(d, PSM_PRESSBUTTON, PSBTN_OK, 0);
+}
+
+static LRESULT CALLBACK cbt_reject_dialog(int code, WPARAM wp, LPARAM lp)
+{
+    (void)lp;
+    if (code == HCBT_CREATEWND) {
+        WCHAR cls[32] = { 0 };
+        if (GetClassNameW((HWND)wp, cls, 32) && !wcscmp(cls, L"#32770"))
+            return 1;   /* refuse dialog creation -> property_sheet takes cleanup_dead_sheet path */
+    }
+    return CallNextHookEx(NULL, code, wp, lp);
+}
+
 /* ==== 1. H13V-8: propsheet.cpp ==== */
 static void test_propsheet(void *noaccess, void *ro_page, void *rw_data)
 {
@@ -270,6 +307,67 @@ static void test_propsheet(void *noaccess, void *ro_page, void *rw_data)
               "H13V-8 modal PSCB_INITIALIZED SEH caught=%d code=0x%lx", caught, (unsigned long)sn.code);
         CHECK(IsWindowEnabled(hOwner), "H13V-8 modal owner re-enabled after SEH unwind");
         DestroyWindow(hOwner);
+    }
+
+    /* 1f. R1 review F2: modal exit SEH in owner WM_ENABLE(TRUE) keeps u_sheet armed; surviving HWND tears down cleanly */
+    {
+        WNDCLASSW wc;
+        memset(&wc, 0, sizeof wc);
+        wc.lpfnWndProc = raise_on_enable_wndproc;
+        wc.hInstance = GetModuleHandleW(NULL);
+        wc.lpszClassName = L"H13V8EnableRaiseOwner";
+        RegisterClassW(&wc);
+        HWND hOwn2 = CreateWindowExW(0, wc.lpszClassName, L"Own2", WS_OVERLAPPEDWINDOW,
+                                     0, 0, 100, 100, NULL, NULL, wc.hInstance, NULL);
+        CHECK(hOwn2 != NULL, "H13V-8 F2 owner created");
+        if (hOwn2) {
+            g_owner_raise_on_enable = 1;
+            memset(&hdr, 0, sizeof hdr);
+            hdr.dwSize = sizeof hdr;
+            hdr.dwFlags = PSH_PROPSHEETPAGE;
+            hdr.hwndParent = hOwn2;
+            hdr.pszCaption = L"H13V-8 Modal Exit SEH";
+            hdr.nPages = 1;
+            hdr.ppsp = &pages[0];
+            UINT_PTR tid = SetTimer(NULL, 0, 20, close_modal_sheet_timer);
+            struct seh_node sn = { 0, 0 };
+            int caught = seh_call(do_modal_propsheet, &hdr, &sn);
+            if (tid) KillTimer(NULL, tid);
+            CHECK(caught == 1 && sn.code == 0xE0001443u,
+                  "H13V-8 F2 WM_ENABLE SEH caught=%d code=0x%lx", caught, (unsigned long)sn.code);
+            HWND surv = FindWindowW(L"#32770", L"H13V-8 Modal Exit SEH");
+            if (surv) {
+                DestroyWindow(surv);
+                CHECK(!IsWindow(surv), "H13V-8 F2 surviving modal sheet destroyed cleanly");
+            }
+            DestroyWindow(hOwn2);
+        }
+        UnregisterClassW(wc.lpszClassName, wc.hInstance);
+    }
+
+    /* 1g. R1 review F2: cleanup_dead_sheet SEH in PSPCB_RELEASE (when dialog creation is refused)
+     * deletes s & header_bmp BEFORE destroy_page runs, with u_sheet ended cleanly. */
+    {
+        PROPSHEETPAGEW rel_pg;
+        memset(&rel_pg, 0, sizeof rel_pg);
+        rel_pg.dwSize = sizeof rel_pg;
+        rel_pg.dwFlags = PSP_DLGINDIRECT | PSP_USECALLBACK;
+        rel_pg.pResource = (LPCDLGTEMPLATEW)g_page_tmpl;
+        rel_pg.pfnDlgProc = dummy_dlgproc;
+        rel_pg.pfnCallback = release_raising_page_cb;
+        g_release_raise_once = 1;
+        memset(&hdr, 0, sizeof hdr);
+        hdr.dwSize = sizeof hdr;
+        hdr.dwFlags = PSH_PROPSHEETPAGE;
+        hdr.pszCaption = L"H13V-8 CBT Reject";
+        hdr.nPages = 1;
+        hdr.ppsp = &rel_pg;
+        HHOOK hh = SetWindowsHookExW(WH_CBT, cbt_reject_dialog, NULL, GetCurrentThreadId());
+        struct seh_node sn = { 0, 0 };
+        int caught = seh_call(do_modal_propsheet, &hdr, &sn);
+        if (hh) UnhookWindowsHookEx(hh);
+        CHECK(caught == 1 && sn.code == 0xE0001444u,
+              "H13V-8 F2 cleanup_dead_sheet PSPCB_RELEASE SEH caught=%d code=0x%lx", caught, (unsigned long)sn.code);
     }
     (void)ro_page;
 }
@@ -471,6 +569,27 @@ static void CALLBACK msgbox_drive_timer(HWND h, UINT m, UINT_PTR id, DWORD t)
     SendMessageW(d, WM_COMMAND, MAKEWPARAM(IDOK, BN_CLICKED), (LPARAM)GetDlgItem(d, IDOK));
 }
 
+static void CALLBACK raising_msgbox_help_cb(LPHELPINFO hi)
+{
+    (void)hi;
+    RaiseException(0xE0001442u, 0, 0, NULL);
+}
+
+static void CALLBACK msgbox_seh_timer(HWND h, UINT m, UINT_PTR id, DWORD t)
+{
+    (void)h; (void)m; (void)t;
+    HWND d = FindWindowW(L"#32770", L"H13V-23 MsgBox SEH");
+    if (!d) return;
+    KillTimer(NULL, id);
+    /* Post WM_COMMAND so it runs outside WM_TIMER's DispatchMessageW exception swallow guard */
+    PostMessageW(d, WM_COMMAND, MAKEWPARAM(IDHELP, BN_CLICKED), (LPARAM)GetDlgItem(d, IDHELP));
+}
+
+static void do_msgbox_indirect(void *p)
+{
+    MessageBoxIndirectW((const MSGBOXPARAMSW *)p);
+}
+
 static void test_msgbox(void *noaccess, void *rw_data)
 {
     /* Unreadable MSGBOXPARAMSW* must return 0 cleanly */
@@ -494,6 +613,33 @@ static void test_msgbox(void *noaccess, void *rw_data)
     CHECK(g_mb_timer_ran == 1 && ans == IDOK,
           "H13V-23 MessageBoxIndirectW non-exec lpfnMsgBoxCallback (ran=%ld ans=%d)",
           (long)g_mb_timer_ran, ans);
+
+    /* R1 review F1: SEH unwind from lpfnMsgBoxCallback with MB_TASKMODAL must detach BOX_PROP,
+     * re-enable disabled thread windows, and allow clean DestroyWindow of any surviving #32770. */
+    HWND hTaskWin = CreateWindowExW(0, L"STATIC", L"H13V-23 TaskWin", WS_OVERLAPPEDWINDOW,
+                                    0, 0, 100, 100, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    CHECK(hTaskWin != NULL && IsWindowEnabled(hTaskWin), "H13V-23 F1 task window created enabled");
+    if (hTaskWin) {
+        memset(&p, 0, sizeof p);
+        p.cbSize = sizeof p;
+        p.lpszText = L"Help SEH test";
+        p.lpszCaption = L"H13V-23 MsgBox SEH";
+        p.dwStyle = MB_OK | MB_HELP | MB_TASKMODAL;
+        p.lpfnMsgBoxCallback = raising_msgbox_help_cb;
+        tid = SetTimer(NULL, 0, 20, msgbox_seh_timer);
+        struct seh_node sn = { 0, 0 };
+        int caught = seh_call(do_msgbox_indirect, &p, &sn);
+        if (tid) KillTimer(NULL, tid);
+        CHECK(caught == 1 && sn.code == 0xE0001442u,
+              "H13V-23 F1 msgbox help SEH caught=%d code=0x%lx", caught, (unsigned long)sn.code);
+        CHECK(IsWindowEnabled(hTaskWin), "H13V-23 F1 MB_TASKMODAL window re-enabled after SEH unwind");
+        HWND surv = FindWindowW(L"#32770", L"H13V-23 MsgBox SEH");
+        if (surv) {
+            DestroyWindow(surv);
+            CHECK(!IsWindow(surv), "H13V-23 F1 surviving msgbox destroyed cleanly (no BOX_PROP UAF)");
+        }
+        DestroyWindow(hTaskWin);
+    }
 }
 
 /* ==== 5. H13V-25: statusbar.cpp, tab.cpp, tooltips.cpp ==== */
