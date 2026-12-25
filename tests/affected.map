@@ -12977,3 +12977,6 @@ src/dwrite_analysis.cpp              ^test_h10_w3d_dw_d2d_1440\b
 src/d2d1_target.cpp                  ^test_h10_w3d_dw_d2d_1440\b
 src/d2d1_effect.cpp                  ^test_h10_w3d_dw_d2d_1440\b
 tests/test_h10_w3d_dw_d2d_1440.c     ^test_h10_w3d_dw_d2d_1440\b
+# test_tl_mfclock_1440: T-L-MFCLOCK PresentationClock non-system time source exact condvar wait
+src/mfsession.cpp                    ^test_tl_mfclock_1440\b
+tests/test_tl_mfclock_1440.c         ^test_tl_mfclock_1440\b

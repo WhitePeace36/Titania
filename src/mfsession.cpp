@@ -29,6 +29,7 @@
 #include "util/clock_sync.h"
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
+#include "util/known_wait.h"
 #include "util/oleaut_decl.h"
 #include "util/str_conv.h"
 #include "util/unwind_undo.h"
@@ -2071,6 +2072,8 @@ class PresentationClock final : public tt::Com<PresentationClock, IClock> {
     pthread_t poll_tid_{};
     LONGLONG last_start_offset_ = 0;
     uint64_t next_timer_order_ = 0;
+    uint64_t poll_gen_ = 0;
+    uint64_t poll_epoch_ = 0;
     float rate_ = 1.0f;
     LONG app_refs_ = 1, int_refs_ = 1;
     class Rate;
@@ -2078,6 +2081,11 @@ class PresentationClock final : public tt::Com<PresentationClock, IClock> {
     class Timer;
     friend class Timer;
     friend struct ClockTimerRelay;
+    bool has_active_poll_work_locked() const
+    {
+        return !shutdown_ && state_ == MFCLOCK_STATE_RUNNING && source_ && !is_sys_source_ &&
+               (rate_ > 0.0f || rate_ < 0.0f) && !timers_.empty();
+    }
     void reschedule_timers();
     void stop_timers(bool clear_list);
     void untrack_timer(ClockTimerKey *k);
@@ -2192,15 +2200,19 @@ public:
         ComRef<IMFPresentationTimeSource_> next, old;
         if (!ComRef<IMFPresentationTimeSource_>::retain(src, next)) return E_OUTOFMEMORY;
         bool need_poll = false;
+        bool stop_old = false;
         {
             tt::ScopedLock l(lock_);
             old.swap(source_);
             source_.swap(next);
             is_sys_source_ = is_sys;
-            need_poll = !shutdown_ && state_ == MFCLOCK_STATE_RUNNING && !is_sys_source_;
+            poll_epoch_++;
+            poll_gen_++;
+            need_poll = has_active_poll_work_locked();
+            stop_old = poll_running_ && (!need_poll || old.get() != src);
         }
+        if (stop_old) stop_poll();
         if (need_poll) start_poll();
-        else stop_poll();
         reschedule_timers();
         return S_OK;
     }
@@ -2263,7 +2275,6 @@ public:
     HRESULT start_impl(LONGLONG offset, std::vector<ComRef<IMFClockStateSink_>> *ok_out)
     {
         DWORD was;
-        bool need_poll = false;
         LONGLONG eff_off = 0;
         {
             tt::ScopedLock l(lock_);
@@ -2274,12 +2285,13 @@ public:
             stopped_ = false;
             eff_off = (offset == PRESENTATION_CURRENT_POSITION && was != MFCLOCK_STATE_PAUSED) ? 0 : offset;
             if (offset != PRESENTATION_CURRENT_POSITION) last_start_offset_ = offset;
-            need_poll = !shutdown_ && !is_sys_source_;
+            poll_epoch_++;
+            poll_gen_++;
         }
         LONGLONG sys = system_time();
         if (was == MFCLOCK_STATE_PAUSED && offset == PRESENTATION_CURRENT_POSITION) notify(RESTART, sys, 0, 0, ok_out);
         else notify(START, sys, eff_off, 0, ok_out);
-        if (need_poll) start_poll();
+        start_poll();
         reschedule_timers();
         return S_OK;
     }
@@ -2314,8 +2326,15 @@ public:
     }
     HRESULT set_rate(float rate)
     {
-        { tt::ScopedLock l(lock_); if (!source_) return MF_E_CLOCK_NO_TIME_SOURCE; rate_ = rate; }
+        {
+            tt::ScopedLock l(lock_);
+            if (!source_) return MF_E_CLOCK_NO_TIME_SOURCE;
+            rate_ = rate;
+            poll_epoch_++;
+            poll_gen_++;
+        }
         notify(RATE, system_time(), 0, rate);
+        start_poll();
         reschedule_timers();
         return S_OK;
     }
@@ -2469,7 +2488,12 @@ void PresentationClock::untrack_timer(ClockTimerKey *k)
     {
         tt::ScopedLock l(lock_);
         for (auto it = timers_.begin(); it != timers_.end(); ++it) {
-            if (*it == k) { drop = *it; timers_.erase(it); break; }
+            if (*it == k) {
+                drop = *it;
+                timers_.erase(it);
+                if (poll_running_) { poll_gen_++; pthread_cond_broadcast(&poll_cond_); }
+                break;
+            }
         }
     }
     if (drop) drop->Release();
@@ -2500,8 +2524,12 @@ void PresentationClock::stop_timers(bool clear_list)
 void PresentationClock::start_poll()
 {
     tt::ScopedLock l(lock_);
-    if (shutdown_ || state_ != MFCLOCK_STATE_RUNNING || is_sys_source_ || !source_) return;
+    if (!has_active_poll_work_locked()) {
+        if (poll_running_) { poll_gen_++; pthread_cond_broadcast(&poll_cond_); }
+        return;
+    }
     poll_stop_ = false;
+    poll_gen_++;
     if (poll_running_) { pthread_cond_broadcast(&poll_cond_); return; }
     poll_running_ = true;
     ref();
@@ -2521,42 +2549,56 @@ void PresentationClock::stop_poll()
 void PresentationClock::poll_proc(void *arg)
 {
     PresentationClock *c = static_cast<PresentationClock *>(arg);
-    constexpr int64_t TICK_NS = 15625000LL;   /* 15.625 ms Windows periodic clock tick */
-    struct timespec next_ts;
-    clock_gettime(CLOCK_MONOTONIC, &next_ts);
+    tt_own_thread own;
+    constexpr int64_t MIN_WAIT_NS = 1000000LL;        /* 1 ms floor against stalled custom clocks / huge rates */
+    constexpr int64_t MAX_WAIT_NS = 3600000000000LL;  /* 1 h cap so tv_sec never overflows 32-bit time_t on i386 */
     pthread_mutex_lock(&c->lock_);
     c->poll_tid_ = pthread_self();
     c->has_poll_tid_ = true;
     while (!c->poll_stop_ && !c->shutdown_ && c->state_ == MFCLOCK_STATE_RUNNING && c->source_ && !c->is_sys_source_) {
-        next_ts.tv_nsec += TICK_NS;
-        if (next_ts.tv_nsec >= 1000000000LL) { next_ts.tv_sec++; next_ts.tv_nsec -= 1000000000LL; }
-        struct timespec cur_ts;
-        clock_gettime(CLOCK_MONOTONIC, &cur_ts);
-        if (next_ts.tv_sec < cur_ts.tv_sec || (next_ts.tv_sec == cur_ts.tv_sec && next_ts.tv_nsec < cur_ts.tv_nsec)) {
-            next_ts = cur_ts;
-            next_ts.tv_nsec += TICK_NS;
-            if (next_ts.tv_nsec >= 1000000000LL) { next_ts.tv_sec++; next_ts.tv_nsec -= 1000000000LL; }
+        std::vector<ClockTimerKey *> to_release;
+        for (auto it = c->timers_.begin(); it != c->timers_.end(); ) {
+            ClockTimerKey *k = *it;
+            if (__atomic_load_n(&k->cancelled, __ATOMIC_ACQUIRE) || __atomic_load_n(&k->fired, __ATOMIC_ACQUIRE)) {
+                it = c->timers_.erase(it);
+                to_release.push_back(k);
+            } else {
+                ++it;
+            }
         }
-        for (;;) {
-            int rc = pthread_cond_clockwait(&c->poll_cond_, &c->lock_, CLOCK_MONOTONIC, &next_ts);
-            if (rc == ETIMEDOUT || c->poll_stop_ || c->shutdown_ || c->state_ != MFCLOCK_STATE_RUNNING) break;
+        if (!to_release.empty()) {
+            pthread_mutex_unlock(&c->lock_);
+            { tt_program_call prog; for (ClockTimerKey *k : to_release) k->Release(); }
+            pthread_mutex_lock(&c->lock_);
+            continue;
         }
-        if (c->poll_stop_ || c->shutdown_ || c->state_ != MFCLOCK_STATE_RUNNING || !c->source_ || c->is_sys_source_) break;
+        if (c->timers_.empty() || !(c->rate_ > 0.0f || c->rate_ < 0.0f)) {
+            /* Park indefinitely while idle or at rate 0: zero polling wakeups. */
+            pthread_cond_wait(&c->poll_cond_, &c->lock_);
+            continue;
+        }
         ComRef<IMFPresentationTimeSource_> src = c->source_;
         float rate = c->rate_;
+        uint64_t epoch = c->poll_epoch_;
+        uint64_t gen = c->poll_gen_;
         pthread_mutex_unlock(&c->lock_);
 
         LONGLONG now = 0, sys = 0;
         HRESULT hr;
-        { tt::AppCall app; hr = src.get()->GetCorrelatedTime(0, &now, &sys); }
-        src.reset();
+        { tt_program_call prog; tt::AppCall app; hr = src.get()->GetCorrelatedTime(0, &now, &sys); }
+        { tt_program_call prog; src.reset(); }
 
         std::vector<ClockTimerKey *> due;
-        std::vector<ClockTimerKey *> to_release;
         LONGLONG fwd_lim = (now <= INT64_MAX - 50000LL) ? (now + 50000LL) : INT64_MAX;
         LONGLONG rev_lim = (now >= INT64_MIN + 50000LL) ? (now - 50000LL) : INT64_MIN;
+        bool has_pending = false;
+        uint64_t min_rem_hns = UINT64_MAX;
+
         pthread_mutex_lock(&c->lock_);
-        if (hr >= 0 && !c->poll_stop_ && !c->shutdown_ && c->state_ == MFCLOCK_STATE_RUNNING) {
+        if (c->poll_stop_ || c->shutdown_ || c->state_ != MFCLOCK_STATE_RUNNING || !c->source_ || c->is_sys_source_)
+            break;
+        if (c->poll_epoch_ != epoch) continue;
+        if (hr >= 0) {
             for (auto it = c->timers_.begin(); it != c->timers_.end(); ) {
                 ClockTimerKey *k = *it;
                 if (__atomic_load_n(&k->cancelled, __ATOMIC_ACQUIRE) || __atomic_load_n(&k->fired, __ATOMIC_ACQUIRE)) {
@@ -2572,32 +2614,66 @@ void PresentationClock::poll_proc(void *arg)
                     it = c->timers_.erase(it);
                     continue;
                 }
+                if (!k->relative) {
+                    uint64_t rem = (rate > 0.0f)
+                        ? ((uint64_t)k->target - (uint64_t)now)
+                        : ((uint64_t)now - (uint64_t)k->target);
+                    if (!has_pending || rem < min_rem_hns) {
+                        min_rem_hns = rem;
+                        has_pending = true;
+                    }
+                }
                 ++it;
             }
         }
-        pthread_mutex_unlock(&c->lock_);
-        for (ClockTimerKey *k : to_release) k->Release();
-
-        if (!due.empty()) {
-            std::sort(due.begin(), due.end(), [rate](ClockTimerKey *a, ClockTimerKey *b) {
-                if (a->target != b->target) return rate < 0.0f ? (a->target > b->target) : (a->target < b->target);
-                return a->order < b->order;
-            });
-            for (ClockTimerKey *k : due) {
-                if (!__atomic_load_n(&k->cancelled, __ATOMIC_ACQUIRE)) {
-                    ComRef<IMFAsyncCallback_> cb = k->cb;
-                    if (cb) {
-                        IMFAsyncResult_ *res = nullptr;
-                        if (tt_mf_create_async_result(nullptr, cb.get(), k->state.get(), &res) >= 0 && res) {
-                            { tt::AppCall app; cb.get()->Invoke(res); }
-                            res->Release();
+        if (!to_release.empty() || !due.empty()) {
+            pthread_mutex_unlock(&c->lock_);
+            { tt_program_call prog; for (ClockTimerKey *k : to_release) k->Release(); }
+            if (!due.empty()) {
+                std::sort(due.begin(), due.end(), [rate](ClockTimerKey *a, ClockTimerKey *b) {
+                    if (a->target != b->target) return rate < 0.0f ? (a->target > b->target) : (a->target < b->target);
+                    return a->order < b->order;
+                });
+                for (ClockTimerKey *k : due) {
+                    if (!__atomic_load_n(&k->cancelled, __ATOMIC_ACQUIRE)) {
+                        ComRef<IMFAsyncCallback_> cb = k->cb;
+                        if (cb) {
+                            IMFAsyncResult_ *res = nullptr;
+                            if (tt_mf_create_async_result(nullptr, cb.get(), k->state.get(), &res) >= 0 && res) {
+                                { tt_program_call prog; tt::AppCall app; cb.get()->Invoke(res); }
+                                { tt_program_call prog; res->Release(); }
+                            }
                         }
+                        { tt_program_call prog; cb.reset(); }
                     }
+                    { tt_program_call prog; k->Release(); }
                 }
-                k->Release();
             }
+            pthread_mutex_lock(&c->lock_);
+            continue;
         }
-        pthread_mutex_lock(&c->lock_);
+        if (c->poll_gen_ != gen || (hr >= 0 && !has_pending)) continue;
+
+        int64_t wait_ns = 15625000LL;
+        if (hr >= 0 && has_pending) {
+            double abs_rate = rate > 0.0f ? (double)rate : -(double)rate;
+            double d = ((double)min_rem_hns * 100.0) / abs_rate;
+            if (!(d >= (double)MIN_WAIT_NS)) wait_ns = MIN_WAIT_NS;
+            else if (d >= (double)MAX_WAIT_NS) wait_ns = MAX_WAIT_NS;
+            else wait_ns = (int64_t)d;
+        }
+        struct timespec deadline;
+        clock_gettime(CLOCK_MONOTONIC, &deadline);
+        int64_t total_nsec = (int64_t)deadline.tv_nsec + (wait_ns % 1000000000LL);
+        deadline.tv_sec += (time_t)(wait_ns / 1000000000LL) + (time_t)(total_nsec / 1000000000LL);
+        deadline.tv_nsec = (long)(total_nsec % 1000000000LL);
+        for (;;) {
+            int rc = pthread_cond_clockwait(&c->poll_cond_, &c->lock_, CLOCK_MONOTONIC, &deadline);
+            if (rc == ETIMEDOUT || rc == EINVAL || c->poll_stop_ || c->shutdown_ ||
+                c->state_ != MFCLOCK_STATE_RUNNING || !c->source_ || c->is_sys_source_ ||
+                c->poll_gen_ != gen)
+                break;
+        }
     }
     /* the reference first: stop_poll waits for poll_running_, and after it the program's last Release has to be the end
      * of the clock and of what it holds of the program (the time source can be on the program's stack) */
@@ -2606,7 +2682,7 @@ void PresentationClock::poll_proc(void *arg)
     c->poll_running_ = false;
     pthread_cond_broadcast(&c->poll_cond_);
     pthread_mutex_unlock(&c->lock_);
-    if (last) delete c;
+    if (last) { tt_program_call prog; delete c; }
 }
 void PresentationClock::reschedule_timers()
 {
@@ -2696,6 +2772,7 @@ public:
         bool is_sys = true;
         DWORD st = MFCLOCK_STATE_INVALID;
         float rate = 1.0f;
+        bool need_poll = false;
         {
             tt::ScopedLock l(c->lock_);
             has_src = (bool)c->source_ && !c->shutdown_;
@@ -2706,8 +2783,11 @@ public:
             if (has_src && !k->relative && (st == MFCLOCK_STATE_RUNNING || st == MFCLOCK_STATE_PAUSED)) {
                 k->grab_ref();
                 c->timers_.push_back(k);
+                c->poll_gen_++;
+                need_poll = c->has_active_poll_work_locked();
             }
         }
+        if (need_poll) c->start_poll();
         if (has_src && ((st == MFCLOCK_STATE_RUNNING && rate > 0.0f && is_sys) || k->relative)) {
             LONGLONG delay_ms = 0;
             if (k->relative) {
