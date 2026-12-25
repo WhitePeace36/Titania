@@ -2359,20 +2359,23 @@ static WINAPI BOOL tt_OpenClipboard(HWND h)
                 size_t sz = global_size(e.data);
                 bool mov = (p != e.data);
                 if (mov || sz == 0) {
-                    std::string bytes;
+                    void *buf = nullptr;
                     bool ok = true;
-                    if (sz && sz <= 64u * 1024u * 1024u) {
-                        bytes.resize(sz);
-                        ok = safe_read_guest(&bytes[0], p, sz);
+                    if (sz > 64u * 1024u * 1024u) {
+                        ok = false;   /* preserve >64 MiB handle intact instead of wiping to 0 bytes */
+                    } else if (sz) {
+                        buf = malloc(sz);
+                        ok = buf && safe_read_guest(buf, p, sz);
                     }
                     global_unlock(e.data);
                     if (ok) {
-                        HANDLE fixed = global_from_fixed(bytes.data(), bytes.size());
+                        HANDLE fixed = global_from_fixed(buf, sz);
                         if (fixed) {
                             global_free(e.data);
                             e.data = fixed;
                         }
                     }
+                    free(buf);
                 } else {
                     global_unlock(e.data);
                 }

@@ -184,13 +184,14 @@ static WINAPI int tt_CopyAcceleratorTableW(HANDLE h, ACCEL_ *out, int n)
 static WINAPI int tt_TranslateAcceleratorW(HWND h, HANDLE ha, MSG *m)
 {
     if (!m || !h) return 0;
-    bool key = m->message == WM_KEYDOWN_ || m->message == WM_SYSKEYDOWN_;
-    bool chr = m->message == WM_CHAR_ || m->message == WM_SYSCHAR_;
+    UINT msg = m->message;
+    bool key = msg == WM_KEYDOWN_ || msg == WM_SYSKEYDOWN_;
+    bool chr = msg == WM_CHAR_ || msg == WM_SYSCHAR_;
     if (!key && !chr) return 0;
+    WORD wp = (WORD)m->wParam;
     typedef SHORT (WINAPI *gks_t)(int);
     static gks_t gks = u32<gks_t>("GetKeyState");
     BYTE mods = (BYTE)(((gks(0x10) & 0x8000) ? 0x04 : 0) | ((gks(0x11) & 0x8000) ? 0x08 : 0) | ((gks(0x12) & 0x8000) ? 0x10 : 0));   /* FSHIFT FCONTROL FALT */
-    WORD wp = (WORD)m->wParam;
     int cmd = -1;
     {   /* the command is picked under the lock, sent without it */
         tt::ScopedLock l(accel_lock);
@@ -199,7 +200,7 @@ static WINAPI int tt_TranslateAcceleratorW(HWND h, HANDLE ha, MSG *m)
         for (const ACCEL_ &e : a->e) {
             bool virt = e.fVirt & 0x01;   /* FVIRTKEY */
             if ((virt && key && e.key == wp && (e.fVirt & 0x1C) == mods) ||
-                (!virt && chr && e.key == wp && (((e.fVirt & 0x10) != 0) == (m->message == WM_SYSCHAR_)))) { cmd = e.cmd; break; }
+                (!virt && chr && e.key == wp && (((e.fVirt & 0x10) != 0) == (msg == WM_SYSCHAR_)))) { cmd = e.cmd; break; }
         }
     }
     if (cmd < 0) return 0;

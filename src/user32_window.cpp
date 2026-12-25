@@ -1845,7 +1845,14 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
         how = DESTROY_CALL;
     }
     const bool messages = how != DESTROY_THREAD_END && how != DESTROY_QUIET;
+    if (w->destroying && how != DESTROY_THREAD_END) tt_undo_left();
     if (w->destroying && how != DESTROY_THREAD_END) return TRUE;   /* reached again through an owner cycle (A owns B owns A): recursed forever */
+    tt::UnwindUndo on_destroying((void *)h, [](void *p) {
+        if (tt_window *dw = tt_window_get((HWND)p); dw && !__atomic_load_n(&dw->destroyed, __ATOMIC_ACQUIRE)) {
+            dw->destroying = false;
+            __atomic_store_n(&dw->ncdestroying, false, __ATOMIC_RELEASE);
+        }
+    });
     w->destroying = true;
     if (how == DESTROY_CALL && !w->destroy_sent /* else it goes with its parent */ && hooked(WH_CBT_) && call_hooks(WH_CBT_, HCBT_DESTROYWND_, (WPARAM)h, 0)) { w->destroying = false; return FALSE; }
     if (how == DESTROY_CALL && !w->destroy_sent && tt_is_child(w) && !(w->exstyle & 0x00000004u /* WS_EX_NOPARENTNOTIFY */) && any_window(w->parent)) {
@@ -1970,6 +1977,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     /* Set before the focus, active and pointer window are looked at below (focus_event, pointer_motion). The first one
      * takes the window apart: a thread that ends and one that destroys the parent may both get here. */
     if (__atomic_exchange_n(&w->destroyed, true, __ATOMIC_SEQ_CST)) return TRUE;
+    on_destroying.end();
     __atomic_sub_fetch(&win_live_count, 1, __ATOMIC_RELEASE);
     tt_clear_real_class(h);
     tt_dialog_forget(h);
@@ -2023,17 +2031,22 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
             __atomic_compare_exchange_n(&tq->active_hwnd, &exp, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
         }
     }
-    if (__atomic_load_n(&active_hwnd, __ATOMIC_RELAXED) == h) {
-        __atomic_store_n(&active_hwnd, (HWND)NULL, __ATOMIC_RELAXED);
-        clip_cursor_reset();
-        pthread_mutex_lock(&input_state_lock);
-        lock_from_warp = false;
-        pthread_mutex_unlock(&input_state_lock);
-        tt_wnf_foreground(false);
-        tt_dinput_foreground_lost();
-        update_pointer_mode();
+    {
+        HWND expected = h;
+        if (__atomic_compare_exchange_n(&active_hwnd, &expected, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            clip_cursor_reset();
+            pthread_mutex_lock(&input_state_lock);
+            lock_from_warp = false;
+            pthread_mutex_unlock(&input_state_lock);
+            tt_wnf_foreground(false);
+            tt_dinput_foreground_lost();
+            update_pointer_mode();
+        }
     }
-    if (wl_focus_hwnd == h) __atomic_store_n(&wl_focus_hwnd, (HWND)NULL, __ATOMIC_RELAXED);   /* the compositor focuses another surface next */
+    {
+        HWND expected = h;
+        __atomic_compare_exchange_n(&wl_focus_hwnd, &expected, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);   /* the compositor focuses another surface next */
+    }
     {
         HWND expected = h;
         __atomic_compare_exchange_n(&capture_hwnd, &expected, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);

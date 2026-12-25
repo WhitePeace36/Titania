@@ -13409,3 +13409,9 @@ src/d2d1_target.cpp                  ^test_h13_w5a_d2d_dw_1440\b
 src/dwrite.cpp                       ^test_h13_w5a_d2d_dw_1440\b
 src/dwrite_layout.cpp                ^test_h13_w5a_d2d_dw_1440\b
 tests/test_h13_w5a_d2d_dw_1440.c     ^test_h13_w5a_d2d_dw_1440\b
+src/menu.cpp                         ^test_h13_w5b_menu_u32_1440\b
+src/user32_window.cpp                ^test_h13_w5b_menu_u32_1440\b
+src/user32_ext.cpp                   ^test_h13_w5b_menu_u32_1440\b
+src/clipboard.cpp                    ^test_h13_w5b_menu_u32_1440\b
+src/user32_xproc.cpp                 ^test_h13_w5b_menu_u32_1440\b
+tests/test_h13_w5b_menu_u32_1440.c   ^test_h13_w5b_menu_u32_1440\b

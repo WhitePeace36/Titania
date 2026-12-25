@@ -1038,12 +1038,14 @@ static bool xm_send_one_peer(pid_t pid, const tt_xm_hdr &req, const void *payloa
             std::vector<uint8_t> dummy;
             if (tt_thread_has_teb()) {
                 /* Pump mq->sent while waiting so a peer calling back into our LL hook never deadlocks 300 ms */
-                bool prev_in = in_send_input;
-                ULONG_PTR prev_ex = injected_extra;
+                tt::UnwindUndo on_fd((void *)(intptr_t)(fd + 1), [](void *p) { tt_xm_release((int)(intptr_t)p - 1, false); }, true);
+                bool prev_in = false;
+                ULONG_PTR prev_ex = 0;
+                tt::UnwindUndo on_in([&] { return (void *)(uintptr_t)(prev_in = in_send_input); }, [](void *p) { in_send_input = p != nullptr; });
+                tt::UnwindUndo on_ex([&] { return (void *)(prev_ex = injected_extra); }, [](void *p) { injected_extra = (ULONG_PTR)p; });
                 in_send_input = false;
                 injected_extra = 0;
                 tt_set_last_error(0);
-                tt::UnwindUndo on_fd((void *)(intptr_t)(fd + 1), [](void *p) { tt_xm_release((int)(intptr_t)p - 1, false); }, true);
                 bool rd = xm_wait_reply(fd, 0, (UINT)timeout_ms, &rep, &dummy);
                 DWORD werr = tt_get_last_error();
                 in_send_input = prev_in;
@@ -1639,6 +1641,7 @@ static bool xwatch_add(int fd, tt_sent *reply, pid_t pid)
         if (!ok) { if (xwatch_efd >= 0) close(xwatch_efd); xwatch_efd = -1; pthread_mutex_unlock(&xwatch_lock); return false; }
         xwatches = new std::vector<xwatch>;
     }
+    if (reply && reply->cb) tt_thread_pin(reply->sender);   /* pin only after watcher exists and a callback will queue back */
     bool dup = false;
     if (!reply) for (const xwatch &x : *xwatches) if (!x.reply && x.pid == pid) dup = true;
     if (!dup) xwatches->push_back({ fd, reply, pid });
@@ -1678,7 +1681,6 @@ BOOL tt_user32::xproc_callback(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t fro
     tt_sent *s = (tt_sent *)calloc(1, sizeof *s);
     if (!s || !tt_xm_write(fd, &req, NULL, 0)) { free(s); close(fd); tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     s->hwnd = h; s->msg = m; s->kind = SENT_REPLY; s->cb = cb; s->cb_data = data; s->sender = tt_ensure_thread();
-    tt_thread_pin(s->sender);   /* the watcher queues the reply to it whenever it comes (as send_async does) */
     if (!xwatch_add(fd, s, 0)) { free(s); close(fd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     return TRUE;
 }
