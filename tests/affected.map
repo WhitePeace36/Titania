@@ -12727,3 +12727,9 @@ src/mf_video_classes.cpp             ^test_h9_w4a2_mf_com_1440\b
 src/mf_dxva_ifaces.cpp               ^test_h9_w4a2_mf_com_1440\b
 src/dshow_classes.cpp                ^test_h9_w4a2_mf_com_1440\b
 tests/test_h9_w4a2_mf_com_1440.c     ^test_h9_w4a2_mf_com_1440\b
+# test_fix_t3_va_vk_1440: Tier 3 #7 (parent_shown desktop reparent), #9/#10/#11 (out-of-process --vk-gpu-names + ICD RTLD_NODELETE pin)
+src/user32_window.cpp                ^test_fix_t3_va_vk_1440\b
+src/display.cpp                      ^test_fix_t3_va_vk_1440\b
+src/process.cpp                      ^test_fix_t3_va_vk_1440\b
+src/kernel32_vm.cpp                  ^test_fix_t3_va_vk_1440\b
+tests/test_fix_t3_va_vk_1440.c       ^test_fix_t3_va_vk_1440\b

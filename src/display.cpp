@@ -11,14 +11,20 @@
 #include "util/drm_ioctl.h"
 #include "util/fnv1a.h"
 #include "util/gpu_name.h"
+#include "util/poll_eintr.h"
 #include <vulkan/vulkan.h>
 #include <ctype.h>
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
+#include <signal.h>
+#include <spawn.h>
 #include <sys/ioctl.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include <drm/drm.h>
 #include <drm/drm_mode.h>
@@ -952,6 +958,99 @@ static void probe_vk_gpu_names(std::vector<vk_gpu_name_rec> &out)
     });
 }
 
+static constexpr uint32_t VK_GPU_PIPE_MAGIC = 0x54564B4Eu;
+struct vk_gpu_pipe_hdr {
+    uint32_t magic;
+    uint32_t count;
+};
+static_assert(sizeof(vk_gpu_pipe_hdr) == 8, "fixed-width pipe header");
+
+/* Runs in a short-lived child (`titania --vk-gpu-names`) before tt_address_space_init/reg_init
+ * so probing Vulkan ICDs never pulls libLLVM below 2 GiB on i386 or unmaps preloaded ICDs. */
+int tt_vk_gpu_names_main(void)
+{
+    int out_fd = fcntl(1, F_DUPFD_CLOEXEC, 3);
+    if (out_fd < 0) _exit(1);
+    int devnull = open("/dev/null", O_WRONLY | O_CLOEXEC);
+    if (devnull >= 0) {
+        dup2(devnull, 1);
+        close(devnull);
+    }
+    std::vector<vk_gpu_name_rec> recs;
+    probe_vk_gpu_names(recs);
+    if (recs.size() > 32) recs.resize(32);
+    vk_gpu_pipe_hdr hdr = { VK_GPU_PIPE_MAGIC, (uint32_t)recs.size() };
+    bool ok = tt_write_all_fd(out_fd, &hdr, sizeof hdr) &&
+              (recs.empty() || tt_write_all_fd(out_fd, recs.data(), recs.size() * sizeof(vk_gpu_name_rec)));
+    close(out_fd);
+    _exit(ok ? 0 : 1);
+}
+
+static void probe_vk_gpu_names_child(std::vector<vk_gpu_name_rec> &out)
+{
+    out.clear();
+    extern char **environ;
+    std::vector<char *> env;
+    for (char **e = environ; e && *e; e++)
+        if (strncmp(*e, "WAYLAND_DISPLAY=", 16) && strncmp(*e, "WAYLAND_SOCKET=", 15) &&
+            strncmp(*e, "NODEVICE_SELECT=", 16) && strncmp(*e, "LD_PRELOAD=", 11))
+            env.push_back(*e);
+    char nods[] = "NODEVICE_SELECT=1", nowl[] = "WAYLAND_DISPLAY=titania-none";
+    env.push_back(nods); env.push_back(nowl); env.push_back(nullptr);
+    char a0[] = "titania", a1[] = "--vk-gpu-names";
+    char *argv[] = { a0, a1, nullptr };
+    int fd[2];
+    if (pipe2(fd, O_CLOEXEC)) return;
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, fd[1], 1);
+    pid_t pid = -1;
+    if (!posix_spawn(&pid, "/proc/self/exe", &fa, nullptr, argv, env.data())) {
+        close(fd[1]); fd[1] = -1;
+        uint8_t buf[sizeof(vk_gpu_pipe_hdr) + 32 * sizeof(vk_gpu_name_rec) + 1];
+        size_t n = 0;
+        bool eof = false;
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        uint64_t dl_ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec + 10000000000ull;
+        while (n < sizeof buf) {
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+            if (now_ns >= dl_ns) break;
+            uint64_t rem_ms = (dl_ns - now_ns + 999999ull) / 1000000ull;
+            int wait_ms = rem_ms > (uint64_t)INT_MAX ? INT_MAX : (int)rem_ms;
+            tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            int pr = tt_poll_fd_eintr(fd[0], POLLIN, wait_ms);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
+            if (pr <= 0) break;
+            ssize_t r;
+            tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            do { r = read(fd[0], buf + n, sizeof buf - n); } while (r < 0 && errno == EINTR);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
+            if (r == 0) { eof = true; break; }
+            if (r < 0) break;
+            n += (size_t)r;
+        }
+        if (!eof) kill(pid, SIGKILL);
+        tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
+        if (eof && n >= sizeof(vk_gpu_pipe_hdr)) {
+            vk_gpu_pipe_hdr hdr;
+            memcpy(&hdr, buf, sizeof hdr);
+            if (hdr.magic == VK_GPU_PIPE_MAGIC && hdr.count <= 32 &&
+                n == sizeof hdr + (size_t)hdr.count * sizeof(vk_gpu_name_rec)) {
+                out.resize(hdr.count);
+                if (hdr.count) memcpy(out.data(), buf + sizeof hdr, (size_t)hdr.count * sizeof(vk_gpu_name_rec));
+                for (auto &r : out) r.name[sizeof r.name - 1] = 0;
+            }
+        }
+    }
+    posix_spawn_file_actions_destroy(&fa);
+    close(fd[0]);
+    if (fd[1] >= 0) close(fd[1]);
+}
+
 extern const char *tt_rt_dir(void);   /* hbroker.cpp */
 
 static const std::vector<vk_gpu_name_rec> &vk_gpu_names_cached(void)
@@ -985,7 +1084,7 @@ static const std::vector<vk_gpu_name_rec> &vk_gpu_names_cached(void)
         }
     }
     if (!hit) {
-        probe_vk_gpu_names(*list);
+        probe_vk_gpu_names_child(*list);
         if (have_bid && !list->empty() && list->size() <= 32) {
             vk_gpu_cache_hdr hdr = {};
             memcpy(hdr.boot, bid, 36);

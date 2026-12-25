@@ -1032,6 +1032,7 @@ bool tt_user32::shown_on_screen(const tt_window *w)
  * late: "hidden" may be over, so it is asked then */
 bool tt_user32::parent_shown(const tt_window *w)
 {
+    if (!w->parent || w->parent == HWND_FROM_INDEX(DESKTOP_INDEX)) return !w->message_only;
     if (const tt_window *p = tt_window_get(w->parent)) return shown_on_screen(p);
     tt_xwin_info xi;
     return tt_xembed_parent_shown(w->hwnd) > 0 || (foreign(w->parent, &xi) && xi.visible);

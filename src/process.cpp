@@ -3986,6 +3986,10 @@ int main(int argc, char **argv)
             if (n >= 0) printf("%d\n", n);
             return n < 0;
         }
+        else if (!strcmp(argv[ai], "--vk-gpu-names")) {
+            extern int tt_vk_gpu_names_main(void);
+            return tt_vk_gpu_names_main();
+        }
         else if (!strcmp(argv[ai], "--resolve")) {
             /* stdin: "dll!name" lines; stdout: the ones no builtin table resolves (gen/wine_gap.py) */
             tt_win32u_init();

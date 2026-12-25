@@ -8712,6 +8712,22 @@ static void preload_host_libraries(void)
     if (!vk) return;
     typedef int (*enum_t)(const char *, uint32_t *, void *);
     if (enum_t e = (enum_t)dlsym(vk, "vkEnumerateInstanceExtensionProperties")) { uint32_t n = 0; e(NULL, &n, NULL); }   /* loads the drivers */
+    /* Pin every DSO mapped above 2 GiB (Vulkan loader, ICDs, deps) with RTLD_NODELETE so a later
+     * vkDestroyInstance() / dlclose() never unmaps them out of high VA and forces re-dlopen below 2 GiB. */
+    std::vector<std::string> high_dsos;
+    dl_iterate_phdr([](struct dl_phdr_info *info, size_t, void *ctx) -> int {
+        if (!info->dlpi_name || !strchr(info->dlpi_name, '/')) return 0;
+        uintptr_t base = (uintptr_t)info->dlpi_addr;
+        if (!base) {
+            for (ElfW(Half) i = 0; i < info->dlpi_phnum; i++)
+                if (info->dlpi_phdr[i].p_type == PT_LOAD) { base = (uintptr_t)info->dlpi_phdr[i].p_vaddr; break; }
+        }
+        if (base >= 0x7FFF0000u)
+            ((std::vector<std::string> *)ctx)->emplace_back(info->dlpi_name);
+        return 0;
+    }, &high_dsos);
+    for (const auto &name : high_dsos)
+        if (void *h = dlopen(name.c_str(), RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE)) dlclose(h);
 }
 /* the program's import table names a graphics DLL (read from the file: nothing is mapped yet) */
 static bool imports_graphics(int fd)
