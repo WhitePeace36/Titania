@@ -28,6 +28,7 @@
 #include "rpc_server_flag.h"
 #include "com_server.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
 #include "util/guest_probe.h"
 #include "util/memory_fault.h"
 #include <pthread.h>
@@ -331,9 +332,10 @@ static WINAPI HRESULT tt_CoRegisterClassObject(const GUID *clsid, tt::IUnknown *
     if (!(ctx & 0x7u) || (ctx & ~0x3Fu) || (flags & ~0x1Fu) || ((flags & 3u) == 3u)) return E_INVALIDARG;
     if (!cookie || !obj || !clsid) return E_INVALIDARG;
     if (!tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_writable(cookie, sizeof(DWORD))) return E_INVALIDARG;
+    if (!tt_probe_com_iface(obj, 3, true)) return E_INVALIDARG;
     *cookie = 0;
     if (flags & REGCLS_MULTIPLEUSE) ctx |= CLSCTX_INPROC_SERVER;   /* MULTIPLEUSE implies in-process use */
-    obj->AddRef();
+    { tt::AppCall app; obj->AddRef(); }
     DWORD k = 0;
     bool publish = false;
     {
@@ -1873,11 +1875,14 @@ static WINAPI HRESULT tt_RegisterActiveObject(tt::IUnknown *obj, const GUID *cls
 {
     if (!obj || !clsid || !reg) return E_INVALIDARG;
     if (tt_com_apartment() < 0) return CO_E_NOTINITIALIZED;
+    if (!tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_writable(reg, sizeof(DWORD)) || !tt_probe_com_iface(obj, 3, true)) return E_INVALIDARG;
     *reg = 0;
     tt::IUnknown *u = nullptr;   /* the object's identity is registered, as Windows does */
-    if (obj->QueryInterface(IID_IUnknown, (void **)&u) < 0 || !u) return E_NOINTERFACE;
+    HRESULT qhr;
+    { tt::AppCall app; qhr = obj->QueryInterface(IID_IUnknown, (void **)&u); }
+    if (qhr < 0 || !u || !tt_probe_com_iface(u, 3, true)) return E_NOINTERFACE;
     HRESULT hr = rot_register(flags & 1 /* ACTIVEOBJECT_WEAK */ ? 0 : 1, u, nullptr, active_comp(*clsid), nullptr, reg);
-    u->Release();
+    tt::com_release_safe(u);
     return hr == MK_S_MONIKERALREADYREGISTERED ? S_OK : hr;
 }
 static WINAPI HRESULT tt_RevokeActiveObject(DWORD reg, void *reserved)
@@ -1943,14 +1948,15 @@ public:
     ~BindCtx()
     {
         ReleaseBoundObjects();
-        for (param &p : params_) { tt_heap_free(p.key); p.obj->Release(); }
+        for (param &p : params_) { tt_heap_free(p.key); tt::com_release_safe(p.obj); }
         pthread_mutex_destroy(&lock_);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IBindCtx }); }
     HRESULT WINAPI RegisterObjectBound(tt::IUnknown *obj) override
     {
         if (!obj) return S_OK;
-        obj->AddRef();
+        if (!tt_probe_com_iface(obj, 3, true)) return E_INVALIDARG;
+        { tt::AppCall app; obj->AddRef(); }
         pthread_mutex_lock(&lock_); bound_.push_back(obj); pthread_mutex_unlock(&lock_);
         return S_OK;
     }
@@ -1959,7 +1965,7 @@ public:
         if (!obj) return E_INVALIDARG;
         pthread_mutex_lock(&lock_);
         for (size_t i = 0; i < bound_.size(); i++)
-            if (bound_[i] == obj) { bound_.erase(bound_.begin() + (long)i); pthread_mutex_unlock(&lock_); obj->Release(); return S_OK; }
+            if (bound_[i] == obj) { bound_.erase(bound_.begin() + (long)i); pthread_mutex_unlock(&lock_); tt::com_release_safe(obj); return S_OK; }
         pthread_mutex_unlock(&lock_);
         return MK_E_NOTBOUND;
     }
@@ -1968,7 +1974,7 @@ public:
         pthread_mutex_lock(&lock_);
         std::vector<tt::IUnknown *> v; v.swap(bound_);
         pthread_mutex_unlock(&lock_);
-        for (tt::IUnknown *o : v) o->Release();
+        for (tt::IUnknown *o : v) tt::com_release_safe(o);
         return S_OK;
     }
     HRESULT WINAPI SetBindOptions(BIND_OPTS3 *o) override
@@ -2006,13 +2012,14 @@ public:
     HRESULT WINAPI RegisterObjectParam(WCHAR *key, tt::IUnknown *obj) override
     {
         if (!key || !obj) return E_INVALIDARG;
+        if (!tt_probe_com_iface(obj, 3, true)) return E_INVALIDARG;
         size_t klen = 0;
         if (!tt_safe_wcsnlen(key, 65536, &klen) || klen >= 65536) return E_INVALIDARG;
         WCHAR *dup = (WCHAR *)tt_heap_alloc((klen + 1) * sizeof(WCHAR), false);
         if (!dup) return E_OUTOFMEMORY;
         if (klen) memcpy(dup, key, klen * sizeof(WCHAR));
         dup[klen] = 0;
-        obj->AddRef();
+        { tt::AppCall app; obj->AddRef(); }
         pthread_mutex_lock(&lock_);
         long i = find_param(dup);
         tt::IUnknown *old = nullptr;
@@ -2031,7 +2038,7 @@ public:
         }
         pthread_mutex_unlock(&lock_);
         if (dup) tt_heap_free(dup);
-        if (old) old->Release();
+        if (old) tt::com_release_safe(old);
         return S_OK;
     }
     HRESULT WINAPI GetObjectParam(WCHAR *key, tt::IUnknown **out) override
@@ -2049,7 +2056,7 @@ public:
         uint64_t id = params_[(size_t)i].id;
         params_[(size_t)i].in_use++;
         pthread_mutex_unlock(&lock_);
-        obj->AddRef();
+        tt::com_addref_safe(obj);
         WCHAR *drop_key = nullptr;
         tt::IUnknown *drop_obj = nullptr;
         pthread_mutex_lock(&lock_);
@@ -2064,7 +2071,7 @@ public:
         }
         pthread_mutex_unlock(&lock_);
         if (drop_key) tt_heap_free(drop_key);
-        if (drop_obj) drop_obj->Release();
+        if (drop_obj) tt::com_release_safe(drop_obj);
         *out = obj;
         return S_OK;
     }
@@ -2093,7 +2100,7 @@ public:
         }
         pthread_mutex_unlock(&lock_);
         if (drop_key) tt_heap_free(drop_key);
-        if (drop_obj) drop_obj->Release();
+        if (drop_obj) tt::com_release_safe(drop_obj);
         return S_OK;
     }
 private:

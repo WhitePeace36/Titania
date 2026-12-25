@@ -235,8 +235,8 @@ struct LockBytesBacking final : cfb::Backing {
     HRESULT acquire_lock()
     {
         STATSTG st = {};
-        if (lb->Stat(&st, STATFLAG_NONAME) >= 0 && (st.grfLocksSupported & 2u /* LOCK_EXCLUSIVE */)) {
-            HRESULT hr = lb->LockRegion(0x7FFFFF80ULL, 1, 2);
+        if (call([&] { return lb->Stat(&st, STATFLAG_NONAME); }) >= 0 && (st.grfLocksSupported & 2u /* LOCK_EXCLUSIVE */)) {
+            HRESULT hr = call([&] { return lb->LockRegion(0x7FFFFF80ULL, 1, 2); });
             if (hr < 0) return hr;
             locked = true;
         }
@@ -606,10 +606,12 @@ public:
         if (wr && !tt_mem_writable(wr, sizeof(*wr))) return cfb::STG_E_INVALIDPOINTER;
         if (rd) *rd = 0;
         if (wr) *wr = 0;
-        if (!dst) return cfb::STG_E_INVALIDPOINTER;
+        if (!dst || !tt_probe_com_iface(dst, 6, true)) return cfb::STG_E_INVALIDPOINTER;
         tt::CallRefs refs; AddRef(); refs.hold(this);
         uint64_t dpos;   /* Win11 asks the destination for its position first: a reverted one fails the copy */
-        if (HRESULT dh = dst->Seek(0, 1 /* STREAM_SEEK_CUR */, &dpos); dh < 0) return dh;
+        HRESULT dh;
+        { tt::AppCall app; dh = dst->Seek(0, 1 /* STREAM_SEEK_CUR */, &dpos); }
+        if (dh < 0) return dh;
         if (*(void **)dst == *(void **)static_cast<IStream *>(this)) {   /* one of ours: this stream or a clone? */
             const Stream *to = static_cast<Stream *>(dst);
             if (to == this) return copy_onto_itself(n, rd, wr);
@@ -622,7 +624,7 @@ public:
             ULONG got = 0, put = 0;
             if ((hr = Read(buf.data(), (ULONG)std::min<uint64_t>(n, buf.size()), &got)) < 0 || !got) break;
             total_r += got;
-            hr = dst->Write(buf.data(), got, &put);
+            { tt::AppCall app; hr = dst->Write(buf.data(), got, &put); }
             total_w += put;
             if (hr < 0) break;
             n -= got;
@@ -1759,16 +1761,17 @@ static WINAPI HRESULT tt_StgOpenStorage(const WCHAR *name, IStorage *priority, D
     if (!out || !tt_mem_writable(out, sizeof(*out))) return cfb::STG_E_INVALIDPOINTER;
     *out = nullptr;
     if (name) { size_t nlen = 0; if (!tt_safe_cwcsnlen(name, 32768, &nlen)) return cfb::STG_E_INVALIDPOINTER; }
-    if (priority && !tt_mem_readable(priority, sizeof(void *))) return cfb::STG_E_INVALIDPOINTER;
+    if (priority && !tt_probe_com_iface(priority, 18, true)) return cfb::STG_E_INVALIDPOINTER;
     if (reserved) return cfb::STG_E_INVALIDPARAMETER;
     if (!priority) return open_docfile(name, mode, exclude, out);
     /* the file of an earlier STGM_PRIORITY open, which is closed by this */
     STATSTG st = {};
-    HRESULT hr = priority->Stat(&st, 0 /* STATFLAG_DEFAULT */);
+    HRESULT hr;
+    { tt::AppCall app; hr = priority->Stat(&st, 0 /* STATFLAG_DEFAULT */); }
     if (hr < 0) return hr;
     ustr path = wstr(st.pwcsName ? st.pwcsName : name);
     tt_CoTaskMemFree(st.pwcsName);
-    priority->Release();
+    { tt::AppCall app; priority->Release(); }
     return open_docfile((const WCHAR *)path.c_str(), mode, exclude, out);
 }
 
@@ -1836,22 +1839,25 @@ static WINAPI HRESULT tt_StgIsStorageFile(const WCHAR *name)
 
 static WINAPI HRESULT tt_StgIsStorageILockBytes(ILockBytes *lb)
 {
-    if (!lb) return cfb::STG_E_INVALIDPOINTER;
+    if (!lb || !tt_probe_com_iface(lb, 10, true)) return cfb::STG_E_INVALIDPOINTER;
     uint8_t sig[8] = {};
     ULONG got = 0;
     static const uint8_t SIG[8] = { 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1 };
     STATSTG st = {};
-    if (lb->Stat(&st, STATFLAG_NONAME) >= 0 && st.cbSize < 8) return S_FALSE;   /* no Read past the program's end */
-    HRESULT hr = lb->ReadAt(0, sig, 8, &got);
+    HRESULT shr;
+    { tt::AppCall app; shr = lb->Stat(&st, STATFLAG_NONAME); }
+    if (shr >= 0 && st.cbSize < 8) return S_FALSE;   /* no Read past the program's end */
+    HRESULT hr;
+    { tt::AppCall app; hr = lb->ReadAt(0, sig, 8, &got); }
     if (hr < 0) return hr;
     return got == 8 && !memcmp(sig, SIG, 8) ? S_OK : S_FALSE;
 }
 
 static WINAPI HRESULT tt_StgCreateDocfileOnILockBytes(ILockBytes *lb, DWORD mode, DWORD reserved, IStorage **out)
 {
-    if (!out) return cfb::STG_E_INVALIDPOINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return cfb::STG_E_INVALIDPOINTER;
     *out = nullptr;
-    if (!lb) return cfb::STG_E_INVALIDPOINTER;
+    if (!lb || !tt_probe_com_iface(lb, 10, true)) return cfb::STG_E_INVALIDPOINTER;
     if (reserved) return cfb::STG_E_INVALIDPARAMETER;
     /* Win11 26100 creates a read-only root on an ILockBytes (the header is written; the root denies writes) */
     HRESULT hr = check_create_mode(access(mode) == STGM_READ ? mode | STGM_READWRITE : mode);
@@ -1873,9 +1879,9 @@ static WINAPI HRESULT tt_StgCreateDocfileOnILockBytes(ILockBytes *lb, DWORD mode
 static WINAPI HRESULT tt_StgOpenStorageOnILockBytes(ILockBytes *lb, IStorage *priority, DWORD mode, SNB exclude, DWORD reserved, IStorage **out)
 {
     (void)priority;
-    if (!out) return cfb::STG_E_INVALIDPOINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return cfb::STG_E_INVALIDPOINTER;
     *out = nullptr;
-    if (!lb) return cfb::STG_E_INVALIDPOINTER;
+    if (!lb || !tt_probe_com_iface(lb, 10, true)) return cfb::STG_E_INVALIDPOINTER;
     if (reserved) return cfb::STG_E_INVALIDPARAMETER;
     HRESULT hr = check_open_mode(mode);
     if (hr < 0) return hr;

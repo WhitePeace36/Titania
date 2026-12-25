@@ -18,6 +18,7 @@
 #include "mf_ffmpeg.h"
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
 #include "util/dib.h"
 #include "util/file_url.h"
 #include "util/locked_copy.h"
@@ -59,14 +60,16 @@ public:
     {
         if (mt && !tt_mem_readable(mt, sizeof(*mt))) return E_POINTER;
         if (mt && !(mt->majortype == GUID_NULL_) && mt->subtype == GUID_NULL_ && !(mt->formattype == GUID_NULL_)) {
-            if (!receiver || !tt_mem_readable(receiver, sizeof(void *))) return E_POINTER;
+            if (!receiver || !tt_probe_com_iface(receiver, 10, true)) return E_POINTER;
             {
                 tt::ScopedLock l(filter_->lock_);
                 if (peer_) return VFW_E_ALREADY_CONNECTED;
                 if (filter_->state_ != State_Stopped) return VFW_E_NOT_STOPPED;
             }
             PIN_DIRECTION d;
-            if (receiver->QueryDirection(&d) >= 0 && d != PINDIR_INPUT) return VFW_E_INVALID_DIRECTION;
+            HRESULT qhr;
+            { tt::AppCall app; qhr = receiver->QueryDirection(&d); }
+            if (qhr >= 0 && d != PINDIR_INPUT) return VFW_E_INVALID_DIRECTION;
             /* Complete type (non-NULL major & format): try directly instead of wildcard enumeration (filesource.c:1387). */
             return try_connect(receiver, mt);
         }
@@ -153,7 +156,7 @@ public:
     AsyncReaderFilter() : BaseFilter(CLSID_AsyncReader) {}
     ~AsyncReaderFilter()
     {
-        for (auto &d : done_) d.first->Release();
+        for (auto &d : done_) tt::com_release_safe(d.first);
         if (file_) w32.CloseHandle(file_);
         if (path_) tt_CoTaskMemFree(path_);
         mt_free(&type_);
@@ -314,9 +317,14 @@ HRESULT AsyncReader::RequestAllocator(IMemAllocator_ *preferred, ALLOCATOR_PROPE
 {
     if (!props || !actual) return E_POINTER;
     *actual = nullptr;
+    if (preferred && !tt_probe_com_iface(preferred, 4, true)) return E_INVALIDARG;
     ALLOCATOR_PROPERTIES req = *props, got;
     if (req.cbAlign < 1) req.cbAlign = 1;
-    if (preferred && preferred->SetProperties(&req, &got) >= 0) { preferred->AddRef(); *actual = preferred; return S_OK; }
+    if (preferred) {
+        HRESULT phr;
+        { tt::AppCall app; phr = preferred->SetProperties(&req, &got); }
+        if (phr >= 0) { { tt::AppCall app; preferred->AddRef(); } *actual = preferred; return S_OK; }
+    }
     IMemAllocator_ *a;
     HRESULT hr = create_mem_allocator(&a);
     if (hr < 0) return hr;
@@ -328,14 +336,19 @@ HRESULT AsyncReader::RequestAllocator(IMemAllocator_ *preferred, ALLOCATOR_PROPE
 static HRESULT sample_range(IMediaSample_ *s, LONGLONG *pos, LONG *len)
 {
     REFERENCE_TIME st, en;
-    if (s->GetTime(&st, &en) < 0) return VFW_E_SAMPLE_TIME_NOT_SET_;
+    HRESULT ghr;
+    { tt::AppCall app; ghr = s->GetTime(&st, &en); }
+    if (ghr < 0) return VFW_E_SAMPLE_TIME_NOT_SET_;
     *pos = st / 10000000; *len = (LONG)((en - st) / 10000000);
-    if (*len > s->GetSize() || *len < 0) return VFW_E_BUFFER_OVERFLOW;
+    LONG sz;
+    { tt::AppCall app; sz = s->GetSize(); }
+    if (*len > sz || *len < 0) return VFW_E_BUFFER_OVERFLOW;
     return S_OK;
 }
 HRESULT AsyncReader::Request(IMediaSample_ *s, DWORD_PTR user)
 {
     if (!s) return E_POINTER;
+    if (!tt_probe_com_iface(s, 13, true)) return E_INVALIDARG;
     AsyncReaderFilter *f = (AsyncReaderFilter *)pin_->filter_;
     LONGLONG pos; LONG len, got = 0;
     HRESULT hr = sample_range(s, &pos, &len);
@@ -345,12 +358,12 @@ HRESULT AsyncReader::Request(IMediaSample_ *s, DWORD_PTR user)
         if (f->flushing_) return VFW_E_WRONG_STATE;
     }
     if (pos >= f->file_size()) return (HRESULT)0x80070026 /* HRESULT_FROM_WIN32(ERROR_HANDLE_EOF) */;
-    BYTE *p;
-    s->GetPointer(&p);
+    BYTE *p = nullptr;
+    { tt::AppCall app; hr = s->GetPointer(&p); }
+    if (hr < 0 || (len && !p)) return hr < 0 ? hr : E_POINTER;
     hr = f->read(pos, len, p, &got);
     if (hr < 0) return hr;
-    s->SetActualDataLength(got);
-    s->AddRef();
+    { tt::AppCall app; s->SetActualDataLength(got); s->AddRef(); }
     tt::ScopedLock l(f->io_lock_);
     f->done_.push_back({ s, user });
     pthread_cond_broadcast(&f->io_cond_);
@@ -380,18 +393,20 @@ HRESULT AsyncReader::WaitForNext(DWORD timeout, IMediaSample_ **s, DWORD_PTR *us
 HRESULT AsyncReader::SyncReadAligned(IMediaSample_ *s)
 {
     if (!s) return E_POINTER;
+    if (!tt_probe_com_iface(s, 13, true)) return E_INVALIDARG;
     LONGLONG pos; LONG len, got = 0;
     HRESULT hr = sample_range(s, &pos, &len);
     if (hr < 0) return hr;
     AsyncReaderFilter *f = (AsyncReaderFilter *)pin_->filter_;
     if (pos >= f->file_size()) {
-        s->SetActualDataLength(0);
+        { tt::AppCall app; s->SetActualDataLength(0); }
         return S_OK;
     }
-    BYTE *p;
-    s->GetPointer(&p);
+    BYTE *p = nullptr;
+    { tt::AppCall app; hr = s->GetPointer(&p); }
+    if (hr < 0 || (len && !p)) return hr < 0 ? hr : E_POINTER;
     hr = f->read(pos, len, p, &got);
-    if (hr >= 0) s->SetActualDataLength(got);
+    if (hr >= 0) { tt::AppCall app; s->SetActualDataLength(got); }
     return hr;
 }
 HRESULT AsyncReader::SyncRead(LONGLONG pos, LONG len, BYTE *buf)
@@ -466,7 +481,7 @@ HRESULT FileSource::GetCurFile(WCHAR **file, AM_MEDIA_TYPE *mt)
             if (!type_snap.pbFormat) { tt_CoTaskMemFree(dup); *file = nullptr; return E_OUTOFMEMORY; }
             memcpy(type_snap.pbFormat, fmt_bytes.data(), fmt_bytes.size());
         }
-        if (unk) { unk->AddRef(); type_snap.pUnk = unk; }
+        if (unk && tt::com_addref_safe(unk)) type_snap.pUnk = unk;
         *mt = type_snap;
     }
     *file = dup;
@@ -490,11 +505,14 @@ HRESULT create_async_reader(const GUID &iid, void **out)
 }
 HRESULT async_reader_load(IBaseFilter_ *f, const WCHAR *file)
 {
+    if (!f || !tt_probe_com_iface(f, 3, true)) return E_INVALIDARG;
     IFileSourceFilter_ *fs = nullptr;
-    HRESULT hr = f->QueryInterface(IID_IFileSourceFilter, (void **)&fs);
-    if (hr < 0) return hr;
-    hr = fs->Load(file, nullptr);
-    fs->Release();
+    HRESULT hr;
+    { tt::AppCall app; hr = f->QueryInterface(IID_IFileSourceFilter, (void **)&fs); }
+    if (hr < 0 || !fs) return hr < 0 ? hr : E_NOINTERFACE;
+    if (!tt_probe_com_iface(fs, 4, true)) { tt::com_release_safe(fs); return E_INVALIDARG; }
+    { tt::AppCall app; hr = fs->Load(file, nullptr); }
+    tt::com_release_safe(fs);
     return hr;
 }
 

@@ -27,6 +27,7 @@
 #include "mf_attr.h"
 #include "mf_dxva_ifaces.h"
 #include "util/call_refs.h"
+#include "util/com_box.h"
 #include "util/guest_probe.h"
 #include "util/overread.h"
 #include "wasapi_com.h"
@@ -477,7 +478,7 @@ public:
         NotifyRef *n;
         { tt::ScopedLock l(lock_); if (shutdown_ || !notify_) return; n = notify_; n->grab(); }
         refs.hold(n, [](void *p) { ((NotifyRef *)p)->drop(); });
-        n->ptr->EventNotify(ev, p1, p2);
+        { tt::AppCall app; n->ptr->EventNotify(ev, p1, p2); }
     }
     static void worker_main(void *p) { ((Engine *)p)->worker(); }
     void worker()
@@ -1349,12 +1350,18 @@ public:
     {
         { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; }
         if (!elements) return E_POINTER;
-        DWORD n = elements->GetLength();
+        if (!tt_probe_com_iface(elements, 6, true)) return E_INVALIDARG;
+        DWORD n;
+        { tt::AppCall app; n = elements->GetLength(); }
         for (DWORD i = 0; i < n; i++) {
             BSTR url = nullptr, type = nullptr;
-            if (elements->GetURL(i, &url) < 0 || !url) continue;
+            HRESULT uhr;
+            { tt::AppCall app; uhr = elements->GetURL(i, &url); }
+            if (uhr < 0 || !url) continue;
             DWORD can = 1;
-            if (elements->GetType(i, &type) >= 0 && type && *type) CanPlayType(type, &can);
+            HRESULT thr;
+            { tt::AppCall app; thr = elements->GetType(i, &type); }
+            if (thr >= 0 && type && *type) CanPlayType(type, &can);
             if (type) tt_SysFreeString(type);
             if (can) { HRESULT hr = SetSource(url); tt_SysFreeString(url); return hr; }
             tt_SysFreeString(url);
@@ -1370,9 +1377,10 @@ public:
     {
         tt_mf_ifaces::ComRef<IMFByteStream_> *next = nullptr;
         if (bs) {
-            bs->AddRef();
+            if (!tt_probe_com_iface(bs, 3, true)) return E_INVALIDARG;
+            { tt::AppCall app; bs->AddRef(); }
             next = new (std::nothrow) tt_mf_ifaces::ComRef<IMFByteStream_>(bs, false);
-            if (!next) { bs->Release(); return E_OUTOFMEMORY; }
+            if (!next) { tt::com_release_safe(bs); return E_OUTOFMEMORY; }
         }
         std::u16string url_copy = url ? std::u16string((const char16_t *)url) : std::u16string();
         tt_mf_ifaces::ComRef<IMFByteStream_> *drop = nullptr;
@@ -2129,23 +2137,28 @@ public:
             dxgi = dxgi_ != nullptr;
         }
         if (!surface) return E_POINTER;
+        if (!tt_probe_com_iface(surface, 3, true)) return E_INVALIDARG;
         /* the program's rectangles, read here: under xfer_lock_ a bad pointer would end the process */
         MFVideoNormalizedRect_ src_c;
         RECT dst_c;
         MFARGB_ border_c;
-        if (src) { src_c = *src; src = &src_c; }
-        if (dst) { dst_c = *dst; dst = &dst_c; }
-        if (border) { border_c = *border; border = &border_c; }
+        if (src) { if (!tt_mem_readable(src, sizeof(*src))) return E_POINTER; src_c = *src; src = &src_c; }
+        if (dst) { if (!tt_mem_readable(dst, sizeof(*dst))) return E_POINTER; dst_c = *dst; dst = &dst_c; }
+        if (border) { if (!tt_mem_readable(border, sizeof(*border))) return E_POINTER; border_c = *border; border = &border_c; }
         void *tex = nullptr;
-        if (surface->QueryInterface(IID_ID3D11Texture2D, &tex) >= 0) {
+        HRESULT qhr;
+        { tt::AppCall app; qhr = surface->QueryInterface(IID_ID3D11Texture2D, &tex); }
+        if (qhr >= 0 && tex) {
             HRESULT hr = to_texture(tex, src, dst, border);
-            tt_d3d::unk(tex)->Release();
+            tt::com_release_safe(tt_d3d::unk(tex));
             return hr;
         }
         IWICBitmap_ *bmp = nullptr;
-        if (dxgi || surface->QueryInterface(IID_IWICBitmap, (void **)&bmp) < 0) return E_NOINTERFACE;   /* no WIC with a DXGI manager, as Windows */
+        if (dxgi) return E_NOINTERFACE;   /* no WIC with a DXGI manager, as Windows */
+        { tt::AppCall app; qhr = surface->QueryInterface(IID_IWICBitmap, (void **)&bmp); }
+        if (qhr < 0 || !bmp) return E_NOINTERFACE;
         HRESULT hr = to_wic(bmp, src, dst, border);
-        bmp->Release();
+        tt::com_release_safe(bmp);
         return hr;
     }
 
@@ -2333,11 +2346,11 @@ public:
     HRESULT insert_effect(std::vector<EffectEntry> &list, tt::IUnknown *effect, BOOL optional)
     {
         if (!effect) return E_POINTER;
-        if (!tt_probe_com_iface(effect)) return E_INVALIDARG;
+        if (!tt_probe_com_iface(effect, 3, true)) return E_INVALIDARG;
         { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; }
-        effect->AddRef();
+        { tt::AppCall app; effect->AddRef(); }
         auto *ref = new (std::nothrow) tt_mf_ifaces::ComRef<tt::IUnknown>(effect, false);
-        if (!ref) { effect->Release(); return E_OUTOFMEMORY; }
+        if (!ref) { tt::com_release_safe(effect); return E_OUTOFMEMORY; }
         bool raced = false;
         {
             tt::ScopedLock l(lock_);
@@ -2491,30 +2504,41 @@ public:
     }
     HRESULT WINAPI CreateInstance(DWORD flags, IMFAttributes_ *attrs, IMFMediaEngine_ **out) override
     {
-        if (!attrs || !out) return E_POINTER;
+        if (!attrs || !out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
+        if (!tt_probe_com_iface(attrs, 18, true)) return E_INVALIDARG;
         IMFMediaEngineNotify_ *cb = nullptr;
-        HRESULT hr = attrs->GetUnknown(MF_MEDIA_ENGINE_CALLBACK, IID_IMFMediaEngineNotify, (void **)&cb);
+        HRESULT hr;
+        { tt::AppCall app; hr = attrs->GetUnknown(MF_MEDIA_ENGINE_CALLBACK, IID_IMFMediaEngineNotify, (void **)&cb); }
         if (hr < 0) return hr;   /* MF_E_ATTRIBUTENOTFOUND */
+        if (!cb || !tt_probe_com_iface(cb, 4, true)) { tt::com_release_safe(cb); return E_INVALIDARG; }
         Engine *e = new (std::nothrow) Engine;
-        if (!e) { if (cb) cb->Release(); return E_OUTOFMEMORY; }
+        if (!e) { tt::com_release_safe(cb); return E_OUTOFMEMORY; }
         e->notify_ = Engine::hold_notify(cb);
         e->flags_ = flags;
         e->real_time_ = flags & CREATE_REAL_TIME;
         e->muted_ = flags & CREATE_FORCEMUTE;
         ULONGLONG hwnd = 0;
         UINT fmt = 0;
-        attrs->GetUnknown(MF_MEDIA_ENGINE_DXGI_MANAGER, IID_IMFDXGIDeviceManager, (void **)&e->dxgi_);
+        {
+            tt::AppCall app;
+            attrs->GetUnknown(MF_MEDIA_ENGINE_DXGI_MANAGER, IID_IMFDXGIDeviceManager, (void **)&e->dxgi_);
+        }
         tt_mf_ifaces::IMFMediaEngineExtension_ *ext_raw = nullptr;
-        if (attrs->GetUnknown(tt_mf_ifaces::MF_MEDIA_ENGINE_EXTENSION_, tt_mf_ifaces::IID_IMFMediaEngineExtension, (void **)&ext_raw) >= 0 && ext_raw) {
+        HRESULT ehr;
+        { tt::AppCall app; ehr = attrs->GetUnknown(tt_mf_ifaces::MF_MEDIA_ENGINE_EXTENSION_, tt_mf_ifaces::IID_IMFMediaEngineExtension, (void **)&ext_raw); }
+        if (ehr >= 0 && ext_raw) {
             if (tt_probe_com_iface(ext_raw, 3, true)) {
                 auto *er = new (std::nothrow) tt_mf_ifaces::ComRef<tt_mf_ifaces::IMFMediaEngineExtension_>(ext_raw, false);
                 if (er) e->ext_ = er;
                 else { tt::AppCall app; ext_raw->Release(); }
             }
         }
-        attrs->GetUINT32(MF_MEDIA_ENGINE_AUDIO_CATEGORY, &e->category_);
-        attrs->GetUINT32(MF_MEDIA_ENGINE_AUDIO_ENDPOINT_ROLE, &e->role_);
+        {
+            tt::AppCall app;
+            attrs->GetUINT32(MF_MEDIA_ENGINE_AUDIO_CATEGORY, &e->category_);
+            attrs->GetUINT32(MF_MEDIA_ENGINE_AUDIO_ENDPOINT_ROLE, &e->role_);
+        }
         static pthread_mutex_t sid_lock = PTHREAD_MUTEX_INITIALIZER;
         static GUID proc_session_id = {};
         static bool proc_session_init = false;
@@ -2541,8 +2565,14 @@ public:
                 en->Release();
             }
         }
-        if (attrs->GetUINT64(MF_MEDIA_ENGINE_PLAYBACK_HWND, &hwnd) >= 0 && hwnd) { e->mode_ = MODE_RENDERING; e->hwnd_ = (HWND)(uintptr_t)hwnd; }
-        else if (attrs->GetUINT32(MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, &fmt) >= 0) { e->mode_ = MODE_FRAME_SERVER; e->out_format_ = fmt; }
+        HRESULT hhr, fhr;
+        {
+            tt::AppCall app;
+            hhr = attrs->GetUINT64(MF_MEDIA_ENGINE_PLAYBACK_HWND, &hwnd);
+            fhr = (hhr >= 0 && hwnd) ? E_FAIL : attrs->GetUINT32(MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, &fmt);
+        }
+        if (hhr >= 0 && hwnd) { e->mode_ = MODE_RENDERING; e->hwnd_ = (HWND)(uintptr_t)hwnd; }
+        else if (fhr >= 0) { e->mode_ = MODE_FRAME_SERVER; e->out_format_ = fmt; }
         if (flags & CREATE_AUDIOONLY) e->mode_ = MODE_AUDIO;
         e->ref();   /* the worker's */
         if (!tt_mf_thread(Engine::worker_main, e)) {

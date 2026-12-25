@@ -21,6 +21,7 @@
 #include "mf_attr.h"
 #include "com_server.h"
 #include "util/call_refs.h"
+#include "util/com_box.h"
 #include "util/endian.h"
 #include "util/unwind_undo.h"
 #include <climits>
@@ -249,7 +250,8 @@ static HRESULT bs_read_exact(IMFByteStream_ *bs, uint8_t *buf, ULONG len)
     ULONG off = 0;
     while (off < len) {
         ULONG got = 0;
-        HRESULT hr = bs->Read(buf + off, len - off, &got);
+        HRESULT hr;
+        { tt::AppCall app; hr = bs->Read(buf + off, len - off, &got); }
         if (hr < 0) return hr;
         if (!got) return MF_E_END_OF_STREAM_mfp;
         if (got > len - off) return E_FAIL;
@@ -284,7 +286,7 @@ template <class T> struct ComBox {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
             T *p = ptr;
             delete this;
-            if (p) p->Release();
+            tt::com_release_safe(p);
         }
     }
 };
@@ -319,7 +321,7 @@ public:
         out.reset();
         if (!p) return true;
         ComBox<T> *b = new (std::nothrow) ComBox<T>(p);
-        if (!b) { p->Release(); return false; }
+        if (!b) { tt::com_release_safe(p); return false; }
         out.b_ = b;
         return true;
     }
@@ -329,7 +331,7 @@ public:
         if (!p) return true;
         ComBox<T> *b = new (std::nothrow) ComBox<T>(p);
         if (!b) return false;
-        p->AddRef();
+        { tt::AppCall app; p->AddRef(); }
         out.b_ = b;
         return true;
     }
@@ -337,7 +339,7 @@ public:
     T *get() const { return b_ ? b_->ptr : nullptr; }
     explicit operator bool() const { return b_ && b_->ptr; }
     void reset() { if (b_) { ComBox<T> *t = b_; b_ = nullptr; t->drop(); } }
-    T *export_ref() const { T *p = get(); if (p) p->AddRef(); return p; }
+    T *export_ref() const { T *p = get(); if (p) { tt::AppCall app; p->AddRef(); } return p; }
 };
 
 class WaveMediaSource;
@@ -1027,7 +1029,7 @@ public:
         { tt::ScopedLock l(lock_); }   /* the worker is out of its unlock */
         for (auto &c : cmds_) release_cmd(c);
         cmds_.clear();
-        for (auto &e : effects_) if (e.effect) e.effect->Release();
+        for (auto &e : effects_) tt::com_release_safe(e.effect);
         effects_.clear();
         if (current_item_) { current_item_->Release(); current_item_ = nullptr; }
         props_.reset();
@@ -1136,7 +1138,7 @@ public:
             cb = new CbRef(callback_);
             refs.hold(cb, [](void *p) { delete (CbRef *)p; });
         }
-        cb->get()->OnMediaPlayerEvent(&q.ev.header);
+        { tt::AppCall app; cb->get()->OnMediaPlayerEvent(&q.ev.header); }
     }
     static void delivered(void *self)
     {
@@ -2169,6 +2171,7 @@ public:
     {
         if (ppMediaItem) *ppMediaItem = nullptr;
         if (!pIUnknownObj) return E_POINTER;
+        if (!tt_probe_com_iface(pIUnknownObj, 3, true)) return E_INVALIDARG;
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
@@ -2185,7 +2188,7 @@ public:
         Cmd c;
         c.kind = C_CREATE_OBJ;
         c.obj = pIUnknownObj;
-        c.obj->AddRef();
+        { tt::AppCall app; c.obj->AddRef(); }
         c.user_data = dwUserData;
         return queue_cmd(std::move(c)) ? S_OK : MF_E_SHUTDOWN;
     }
@@ -2476,7 +2479,8 @@ public:
     HRESULT WINAPI InsertEffect(tt::IUnknown *pEffect, BOOL fOptional) override
     {
         if (!pEffect) return E_POINTER;
-        pEffect->AddRef();   /* outside lock_ (L1) */
+        if (!tt_probe_com_iface(pEffect, 3, true)) return E_INVALIDARG;
+        { tt::AppCall app; pEffect->AddRef(); }   /* outside lock_ (L1) */
         bool ok = false;
         {
             tt::ScopedLock l(lock_);
@@ -2485,7 +2489,7 @@ public:
                 ok = true;
             }
         }
-        if (!ok) { pEffect->Release(); return MF_E_SHUTDOWN; }
+        if (!ok) { tt::com_release_safe(pEffect); return MF_E_SHUTDOWN; }
         return S_OK;
     }
     HRESULT WINAPI RemoveEffect(tt::IUnknown *pEffect) override
@@ -2504,7 +2508,7 @@ public:
             }
         }
         if (!drop) return MF_E_NOT_FOUND;
-        drop->Release();
+        tt::com_release_safe(drop);
         return S_OK;
     }
     HRESULT WINAPI RemoveAllEffects() override
@@ -2986,6 +2990,7 @@ HRESULT WINAPI MediaItem::GetCharacteristics(DWORD *pCharacteristics)
 HRESULT WINAPI MediaItem::SetStreamSink(DWORD dwStreamIndex, tt::IUnknown *pMediaSink)
 {
     if (player_->is_shutdown()) return MF_E_SHUTDOWN;
+    if (pMediaSink && !tt_probe_com_iface(pMediaSink, 3, true)) return E_INVALIDARG;
     ComRef<tt::IUnknown> next, old;
     if (!ComRef<tt::IUnknown>::retain(pMediaSink, next)) return E_OUTOFMEMORY;
     HRESULT hr = S_OK;
@@ -3041,6 +3046,7 @@ static WINAPI HRESULT tt_MFPCreateMediaPlayer(const WCHAR *pwszURL, BOOL fStartP
     if (creationOptions & ~MFP_OPTION_MASK_) return E_INVALIDARG;
     if (!ppMediaPlayer) return E_POINTER;
     if (fStartPlayback && !pwszURL) return E_INVALIDARG;
+    if (pCallback && !tt_probe_com_iface(pCallback, 4, true)) return E_INVALIDARG;
 
     auto startup = mfapi<HRESULT (WINAPI *)(ULONG, DWORD)>("mfplat", "MFStartup");
     HRESULT hr = startup ? startup(0x00020070u /* MF_VERSION */, 0) : S_OK;

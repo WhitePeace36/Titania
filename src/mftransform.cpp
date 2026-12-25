@@ -2353,10 +2353,11 @@ public:
     static HRESULT snapshot_type(IMFMediaType_ *user, tt::CallRefs &refs, IMFMediaType_ **type)
     {
         if (!user) return S_OK;
+        if (!tt_probe_com_iface(user, 33, true)) return E_INVALIDARG;
         HRESULT hr = tt_mf_create_media_type(type);
         if (hr < 0) return hr;
         refs.hold(*type);
-        user->CopyAllItems(*type);
+        { tt::AppCall app; user->CopyAllItems(*type); }
         return S_OK;
     }
     HRESULT WINAPI SetInputType(DWORD id, IMFMediaType_ *user_type, DWORD flags) override
@@ -2367,7 +2368,7 @@ public:
         HRESULT chr = snapshot_type(user_type, refs, &type);
         if (chr < 0) return chr;
         bool keep_user = is_videoproc() && type && !(flags & MFT_SET_TYPE_TEST_ONLY);
-        if (keep_user) { user_type->AddRef(); refs.hold(user_type); }
+        if (keep_user) { { tt::AppCall app; user_type->AddRef(); } refs.hold(user_type); }
         HRESULT res = S_OK;
         {
             UnwindLock l(lock_);
@@ -2567,7 +2568,7 @@ public:
         HRESULT chr = snapshot_type(user_type, refs, &type);
         if (chr < 0) return chr;
         bool keep_user = is_h264dec() && type && !(flags & MFT_SET_TYPE_TEST_ONLY);
-        if (keep_user) { user_type->AddRef(); refs.hold(user_type); }
+        if (keep_user) { { tt::AppCall app; user_type->AddRef(); } refs.hold(user_type); }
         HRESULT res = S_OK;
         {
             UnwindLock l(lock_);
@@ -2920,8 +2921,9 @@ public:
         (void)flags;
         if (!sample) return E_POINTER;
         if (id) return MF_E_INVALIDSTREAMNUMBER;
+        if (!tt_probe_com_iface(sample, 42, true)) return E_INVALIDARG;
         tt::CallRefs refs;
-        sample->AddRef();
+        { tt::AppCall app; sample->AddRef(); }
         refs.hold(sample);
         IMFMediaBuffer_ *b = nullptr;
         HRESULT hr = S_OK;
@@ -2940,8 +2942,10 @@ public:
                     else {
                         HRESULT chr;
                         { tt::AppCall app; chr = sample->ConvertToContiguousBuffer(&b); }
-                        if (chr < 0) hr = E_INVALIDARG;
-                        else {
+                        if (chr < 0 || !b || !tt_probe_com_iface(b, 6, true)) {
+                            tt::com_release_safe(b);
+                            hr = E_INVALIDARG;
+                        } else {
                             refs.hold(b);
                             DWORD len = 0;
                             { tt::AppCall app; b->GetCurrentLength(&len); }
@@ -2956,8 +2960,10 @@ public:
                 } else {
                     HRESULT chr;
                     { tt::AppCall app; chr = sample->ConvertToContiguousBuffer(&b); }
-                    if (chr < 0) hr = E_INVALIDARG;
-                    else {
+                    if (chr < 0 || !b || !tt_probe_com_iface(b, 6, true)) {
+                        tt::com_release_safe(b);
+                        hr = E_INVALIDARG;
+                    } else {
                         refs.hold(b);
                         BYTE *p = nullptr; DWORD len = 0;
                         HRESULT lhr;
@@ -4125,13 +4131,15 @@ public:
     {
         if (idx) return (HRESULT)0x80040201;
         if (!buf) return E_POINTER;
+        if (!tt_probe_com_iface(buf, 6, true)) return E_INVALIDARG;
         if (t_->is_mp3dec()) {
             tt::ScopedLock l(mp3_lock_);
             if (mp3_in_buf_ || mp3_frame_idx_ < mp3_frames_.size())
                 return (HRESULT)0x80040204;
         }
         BYTE *p = nullptr; DWORD len = 0;
-        HRESULT hr = buf->GetBufferAndLength(&p, &len);
+        HRESULT hr;
+        { tt::AppCall app; hr = buf->GetBufferAndLength(&p, &len); }
         if (hr < 0) return hr;
         if (len && (!p || !tt_mem_readable(p, len))) return E_INVALIDARG;
         IMFSample_ *smp = nullptr;
@@ -4155,7 +4163,7 @@ public:
         hr = t_->ProcessInput(0, smp, 0);
         smp->Release();
         if (hr >= 0 && t_->is_mp3dec()) {
-            buf->AddRef();
+            { tt::AppCall app; buf->AddRef(); }
             IMediaBuffer_ *old_buf = nullptr;
             {
                 tt::ScopedLock l(mp3_lock_);
@@ -4163,7 +4171,7 @@ public:
                 mp3_in_buf_ = buf;
                 if (flags & 2) mp3_pts_ = ts;
             }
-            if (old_buf) old_buf->Release();
+            tt::com_release_safe(old_buf);
         }
         if (hr == MF_E_TRANSFORM_TYPE_NOT_SET) return (HRESULT)0x80040203;
         if (hr == MF_E_NOTACCEPTING) return (HRESULT)0x80040204;
@@ -4209,8 +4217,11 @@ public:
                 return S_OK;
             }
             if (!has_data) return S_FALSE;
+            if (!tt_probe_com_iface(bufs[0].pBuffer, 6, true)) return E_INVALIDARG;
             BYTE *dst = nullptr; DWORD cur = 0, maxl = 0;
-            if (bufs[0].pBuffer->GetMaxLength(&maxl) < 0 || bufs[0].pBuffer->GetBufferAndLength(&dst, &cur) < 0 || !dst) return E_INVALIDARG;
+            HRESULT mhr, bhr = E_FAIL;
+            { tt::AppCall app; mhr = bufs[0].pBuffer->GetMaxLength(&maxl); if (mhr >= 0) bhr = bufs[0].pBuffer->GetBufferAndLength(&dst, &cur); }
+            if (mhr < 0 || bhr < 0 || !dst) return E_INVALIDARG;
             UINT32 out_sr = 48000, out_ba = 1;
             {
                 tt::ScopedLock l(t_->lock_);
@@ -4274,22 +4285,26 @@ public:
                     mp3_pts_ += dur;
                 }
             }
-            if (drop) drop->Release();
+            tt::com_release_safe(drop);
             if (!writable) return E_INVALIDARG;
             if (copied == 0) {
                 bufs[0].dwStatus = more ? (1u /* O_SYNCPOINT */ | 0x01000000u /* O_INCOMPLETE */) : 0u;
                 return S_FALSE;
             }
             memcpy(dst + cur, out_bytes.data(), copied);
-            bufs[0].pBuffer->SetLength(cur + copied);
+            { tt::AppCall app; bufs[0].pBuffer->SetLength(cur + copied); }
             bufs[0].rtTimestamp = pts;
             bufs[0].rtTimelength = dur;
             bufs[0].dwStatus = 1u /* O_SYNCPOINT */ | 2u /* O_TIME */ | 4u /* O_TIMELENGTH */ | (more ? 0x01000000u : 0u);
             return S_OK;
         }
         if (!bufs[0].pBuffer) return S_FALSE;
+        if (!tt_probe_com_iface(bufs[0].pBuffer, 6, true)) return E_INVALIDARG;
         BYTE *dst = nullptr; DWORD cur = 0, maxl = 0;
-        if (bufs[0].pBuffer->GetMaxLength(&maxl) < 0 || bufs[0].pBuffer->GetBufferAndLength(&dst, &cur) < 0 || !dst) return E_INVALIDARG;
+        {
+            tt::AppCall app;
+            if (bufs[0].pBuffer->GetMaxLength(&maxl) < 0 || bufs[0].pBuffer->GetBufferAndLength(&dst, &cur) < 0 || !dst) return E_INVALIDARG;
+        }
         if (cur >= maxl) return S_FALSE;
         MFT_OUTPUT_DATA_BUFFER_ ob = {};
         if (t_->is_wmadec()) {
@@ -4313,7 +4328,7 @@ public:
                 DWORD avail = maxl - cur;
                 DWORD cp = slen < avail ? slen : avail;
                 if (cp) memcpy(dst + cur, sp, cp);
-                bufs[0].pBuffer->SetLength(cur + cp);
+                { tt::AppCall app; bufs[0].pBuffer->SetLength(cur + cp); }
                 if (slen > avail) bufs[0].dwStatus |= 0x01000000u; /* DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE */
                 sb->Unlock();
             }
@@ -5094,7 +5109,7 @@ static HRESULT register_local(tt::IUnknown *factory, const GUID &clsid, const GU
     if (factory) {
         c.factory = new (std::nothrow) MftBox(factory);
         if (!c.factory) return E_OUTOFMEMORY;
-        factory->AddRef();
+        { tt::AppCall app; factory->AddRef(); }
     }
     tt::ScopedLock l(local_lock);
     local_mfts.push_back(c);
@@ -5120,7 +5135,8 @@ template <class F> static HRESULT unregister_local(F match)
 static WINAPI HRESULT tt_MFTRegisterLocal(tt::IUnknown *factory, const GUID *category, const WCHAR *name, UINT32 flags, UINT32 nin,
                                           const MFT_REGISTER_TYPE_INFO_ *in, UINT32 nout, const MFT_REGISTER_TYPE_INFO_ *out)
 {
-    if (!factory || !tt_mem_readable(factory, sizeof(void *))) return E_POINTER;
+    if (!factory) return E_POINTER;
+    if (!tt_probe_com_iface(factory, 3, true)) return E_INVALIDARG;
     if (!category || !tt_mem_readable(category, sizeof(*category))) return E_INVALIDARG;
     return register_local(factory, GUID{}, *category, name, flags, nin, in, nout, out);
 }

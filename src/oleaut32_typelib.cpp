@@ -23,6 +23,8 @@
 #include "util/guid.h"
 #include "util/reg_list.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
+#include "util/guest_probe.h"
 #include <pthread.h>
 #include <sys/stat.h>
 #include <deque>
@@ -2293,19 +2295,26 @@ const char *platform(int syskind) { return syskind == SYS_WIN64 ? "win64" : sysk
 /* the automation interfaces of a library: (IID, name, dispinterface?) */
 template <class F> void each_oa_interface(ITypeLib *tl, F f)
 {
-    for (UINT i = 0, n = tl->GetTypeInfoCount(); i < n; i++) {
+    UINT n;
+    { tt::AppCall app; n = tl->GetTypeInfoCount(); }
+    for (UINT i = 0; i < n; i++) {
         ITypeInfo *ti = nullptr; TYPEATTR *a = nullptr;
-        if (tl->GetTypeInfo(i, &ti) < 0) continue;
-        if (ti->GetTypeAttr(&a) >= 0) {
+        HRESULT hr;
+        { tt::AppCall app; hr = tl->GetTypeInfo(i, &ti); }
+        if (hr < 0 || !ti) continue;
+        if (!tt_probe_com_iface(ti, 20, true)) { tt::com_release_safe(ti); continue; }
+        HRESULT ahr;
+        { tt::AppCall app; ahr = ti->GetTypeAttr(&a); }
+        if (ahr >= 0 && a) {
             if ((a->typekind == TKIND_INTERFACE && (a->wTypeFlags & TYPEFLAG_FOLEAUTOMATION)) || a->typekind == TKIND_DISPATCH) {
                 BSTR nm = nullptr;
-                ti->GetDocumentation(MEMBERID_NIL, &nm, nullptr, nullptr, nullptr);
+                { tt::AppCall app; ti->GetDocumentation(MEMBERID_NIL, &nm, nullptr, nullptr, nullptr); }
                 f(a->guid, nm, a->typekind == TKIND_DISPATCH && !(a->wTypeFlags & TYPEFLAG_FDUAL));
                 tt_SysFreeString(nm);
             }
-            ti->ReleaseTypeAttr(a);
+            { tt::AppCall app; ti->ReleaseTypeAttr(a); }
         }
-        ti->Release();
+        tt::com_release_safe(ti);
     }
 }
 } // namespace
@@ -2315,18 +2324,19 @@ template <class F> void each_oa_interface(ITypeLib *tl, F f)
  * (PSOAInterface; PSDispatch for a dispinterface) and TypeLib = the library and its version */
 HRESULT register_typelib(ITypeLib *tl, const WCHAR *path, const WCHAR *helpdir, bool user)
 {
-    if (!tl || !path) return E_INVALIDARG;
+    if (!tl || !path || !tt_probe_com_iface(tl, 13, true)) return E_INVALIDARG;
     TLIBATTR *a = nullptr;
-    HRESULT hr = tl->GetLibAttr(&a);
-    if (hr < 0) return hr;
+    HRESULT hr;
+    { tt::AppCall app; hr = tl->GetLibAttr(&a); }
+    if (hr < 0 || !a) return hr < 0 ? hr : E_FAIL;
     const char *plat = platform(a->syskind);
-    if (!plat) { tl->ReleaseTLibAttr(a); return TYPE_E_REGISTRYACCESS; }
+    if (!plat) { { tt::AppCall app; tl->ReleaseTLibAttr(a); } return TYPE_E_REGISTRYACCESS; }
     Reg r(user);
     char lib[40], ver[16], key[200];
     gstr(a->guid, lib);
     snprintf(ver, sizeof ver, "%x.%x", a->wMajorVerNum, a->wMinorVerNum);
     BSTR name = nullptr, doc = nullptr;
-    tl->GetDocumentation(-1, &name, &doc, nullptr, nullptr);
+    { tt::AppCall app; tl->GetDocumentation(-1, &name, &doc, nullptr, nullptr); }
     bool ok = true;
     snprintf(key, sizeof key, "TypeLib\\%s\\%s", lib, ver);
     ok &= r.set(key, nullptr, doc && *doc ? doc : name);
@@ -2361,7 +2371,7 @@ HRESULT register_typelib(ITypeLib *tl, const WCHAR *path, const WCHAR *helpdir, 
             ok &= ri.set(key, version_w, tt::U16(ver).c_str());
         });
     }
-    tl->ReleaseTLibAttr(a);
+    { tt::AppCall app; tl->ReleaseTLibAttr(a); }
     return ok ? S_OK : TYPE_E_REGISTRYACCESS;
 }
 
@@ -2584,12 +2594,14 @@ static WINAPI void tt_ClearCustData(CUSTDATA *c)
 }
 static WINAPI HRESULT tt_DispGetIDsOfNames(ITypeInfo *ti, WCHAR **names, UINT n, DISPID *ids)
 {
-    if (!ti) return E_INVALIDARG;
+    if (!ti || !tt_probe_com_iface(ti, 11, true)) return E_INVALIDARG;
+    tt::AppCall app;
     return ti->GetIDsOfNames(names, n, ids);
 }
 static WINAPI HRESULT tt_DispInvoke(void *self, ITypeInfo *ti, DISPID id, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *argerr)
 {
-    if (!ti) return E_INVALIDARG;
+    if (!ti || !tt_probe_com_iface(ti, 12, true)) return E_INVALIDARG;
+    tt::AppCall app;
     return ti->Invoke(self, id, flags, dp, res, ei, argerr);
 }
 /* argument `pos` (a named argument with that DISPID first, else the positional one) as vt */
@@ -2614,8 +2626,8 @@ static WINAPI HRESULT tt_DispGetParam(DISPPARAMS *dp, UINT pos, VARTYPE vt, VARI
 class StdDispatch final : public tt::AggCom<StdDispatch, IDispatch> {
 public:
     void *self; ITypeInfo *ti;
-    StdDispatch(tt::IUnknown *o, void *s, ITypeInfo *t) : self(s), ti(t) { set_outer(o); ti->AddRef(); }
-    ~StdDispatch() { ti->Release(); }
+    StdDispatch(tt::IUnknown *o, void *s, ITypeInfo *t) : self(s), ti(t) { set_outer(o); tt::AppCall app; ti->AddRef(); }
+    ~StdDispatch() { tt::com_release_safe(ti); }
     HRESULT inner_qi(const GUID &iid, void **out)
     {
         if (!out) return E_POINTER;
@@ -2631,7 +2643,7 @@ public:
         if (!out) return E_INVALIDARG;
         *out = nullptr;
         if (i) return DISP_E_BADINDEX;
-        ti->AddRef(); *out = ti;
+        { tt::AppCall app; ti->AddRef(); } *out = ti;
         return S_OK;
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &iid, WCHAR **names, UINT n, LCID, DISPID *ids) override
@@ -2639,6 +2651,7 @@ public:
         static const GUID null_iid{};
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID)) || !(*piid == null_iid)) return DISP_E_UNKNOWNINTERFACE;
+        tt::AppCall app;
         return ti->GetIDsOfNames(names, n, ids);
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &iid, LCID, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *argerr) override
@@ -2646,13 +2659,14 @@ public:
         static const GUID null_iid{};
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID)) || !(*piid == null_iid)) return DISP_E_UNKNOWNINTERFACE;
+        tt::AppCall app;
         return ti->Invoke(self, id, flags, dp, res, ei, argerr);
     }
 };
 /* *out: the object's own (inner) IUnknown; its IDispatch calls ptinfo->Invoke on pvThis */
 static WINAPI HRESULT tt_CreateStdDispatch(tt::IUnknown *outer, void *self, ITypeInfo *ti, tt::IUnknown **out)
 {
-    if (!self || !ti || !out) return E_INVALIDARG;   /* *out is left alone */
+    if (!self || !ti || !out || !tt_probe_com_iface(ti, 12, true) || (outer && !tt_probe_com_iface(outer, 3, true)) || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;   /* *out is left alone */
     StdDispatch *d = new (std::nothrow) StdDispatch(outer, self, ti);
     if (!d) { *out = nullptr; return E_OUTOFMEMORY; }
     /* Win11 always returns the separate inner IUnknown (distinct from IDispatch), even when outer == NULL. */
@@ -2736,24 +2750,20 @@ public:
     {
         return qi(iid, out, { &IID_IRpcStubBuffer_oa });
     }
-    static bool probe_iunk(const void *p)
-    {
-        if (!p || !tt_mem_readable(p, sizeof(void *))) return false;
-        const void *vt = *reinterpret_cast<const void *const *>(p);
-        return vt && tt_mem_readable(vt, 3 * sizeof(void *));
-    }
+    static bool probe_iunk(const void *p) { return tt_probe_com_iface(p, 3, true); }
     HRESULT WINAPI Connect(tt::IUnknown *server) override
     {
         std::shared_ptr<tt::IUnknown> next;
         if (server) {
             if (!probe_iunk(server)) return E_INVALIDARG;
             void *obj = nullptr;
-            HRESULT hr = server->QueryInterface(iid_, &obj);
+            HRESULT hr;
+            { tt::AppCall app; hr = server->QueryInterface(iid_, &obj); }
             if (hr >= 0 && obj && probe_iunk(obj)) {
-                next = std::shared_ptr<tt::IUnknown>(static_cast<tt::IUnknown *>(obj), [](tt::IUnknown *p) { p->Release(); });
+                next = std::shared_ptr<tt::IUnknown>(static_cast<tt::IUnknown *>(obj), [](tt::IUnknown *p) { tt::com_release_safe(p); });
             } else {
-                server->AddRef();
-                next = std::shared_ptr<tt::IUnknown>(server, [](tt::IUnknown *p) { p->Release(); });
+                { tt::AppCall app; server->AddRef(); }
+                next = std::shared_ptr<tt::IUnknown>(server, [](tt::IUnknown *p) { tt::com_release_safe(p); });
             }
         }
         std::shared_ptr<tt::IUnknown> old;
@@ -2794,13 +2804,13 @@ public:
         pthread_mutex_lock(&mu_);
         keep = server_;
         pthread_mutex_unlock(&mu_);
-        if (keep) keep->AddRef();
+        if (keep) tt::com_addref_safe(keep.get());
         *ppv = keep.get();
         return keep ? S_OK : E_NOINTERFACE;
     }
     void WINAPI DebugServerRelease(void *pv) override
     {
-        if (probe_iunk(pv)) static_cast<tt::IUnknown *>(pv)->Release();
+        tt::com_release_safe(static_cast<tt::IUnknown *>(pv));
     }
 };
 

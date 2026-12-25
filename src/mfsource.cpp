@@ -16,6 +16,7 @@
 #include "mf_dxva_ifaces.h"
 #include "util/fd_io.h"
 #include "util/file_url.h"
+#include "util/com_box.h"
 #include "util/guest_probe.h"
 #include "util/locked_copy.h"
 #include "util/call_refs.h"
@@ -151,6 +152,7 @@ public:
     {
         if (closest) *closest = nullptr;
         if (!type) return E_POINTER;
+        if (!tt_probe_com_iface(type, 33, true)) return E_INVALIDARG;
         std::vector<ComRef<IMFMediaType_>> snap;
         { tt::ScopedLock l(lock_); snap = types_; }
         for (const auto &t : snap) {
@@ -176,6 +178,7 @@ public:
     HRESULT WINAPI SetCurrentMediaType(IMFMediaType_ *type) override
     {
         if (!type) return E_POINTER;
+        if (!tt_probe_com_iface(type, 3, true)) return E_INVALIDARG;
         ComRef<IMFMediaType_> next, old;
         if (!ComRef<IMFMediaType_>::retain(type, next)) return E_OUTOFMEMORY;
         {
@@ -2012,7 +2015,7 @@ public:
     HRESULT WINAPI Start(IMFPresentationDescriptor_ *pd, const GUID *format, const PROPVARIANT *pos) override
     {
         static const GUID null = {};
-        if (!pd) return E_INVALIDARG;
+        if (!pd || !tt_probe_com_iface(pd, 35, true)) return E_INVALIDARG;
         if (format) {
             if (!tt_mem_readable(format, sizeof(*format))) return E_POINTER;
             if (!guid_eq(*format, null)) return MF_E_UNSUPPORTED_TIME_FORMAT;
@@ -2050,6 +2053,7 @@ public:
                     HRESULT ghr;
                     { tt::AppCall app; ghr = pd->GetStreamDescriptorByIndex(i, &sel, &sd); }
                     if (ghr < 0 || !sd) continue;
+                    if (!tt_probe_com_iface(sd, 34, true)) { tt::com_release_safe(sd); continue; }
                     refs.hold(sd);
                     DWORD id = 0;
                     { tt::AppCall app; sd->GetStreamIdentifier(&id); }
@@ -2443,7 +2447,11 @@ HRESULT WINAPI SourceStream::RequestSample(tt::IUnknown *token)
 {
     MediaSource *src = acquire_source();
     if (!src) return MF_E_SHUTDOWN;
-    if (token) token->AddRef();
+    if (token) {
+        if (!tt_probe_com_iface(token, 3, true)) { src->Release(); return E_INVALIDARG; }
+        tt::AppCall app;
+        token->AddRef();
+    }
     bool pushed = false;
     HRESULT hr = S_OK;
     {
@@ -2457,7 +2465,7 @@ HRESULT WINAPI SourceStream::RequestSample(tt::IUnknown *token)
             src->kick();
         }
     }
-    if (token && !pushed) token->Release();
+    if (token && !pushed) tt::com_release_safe(token);
     src->Release();
     return hr;
 }
@@ -2475,8 +2483,11 @@ static HRESULT create_source(const char *url, IMFByteStream_ *bs, IMFMediaSource
 bool tt_mf_source_origin(tt::IUnknown *source, char **url, IMFByteStream_ **bs)
 {
     *url = nullptr; *bs = nullptr;
+    if (!source || !tt_probe_com_iface(source, 3, true)) return false;
     IOrigin *o = nullptr;
-    if (source->QueryInterface(IID_TtMediaSource, (void **)&o) < 0) return false;
+    HRESULT qhr;
+    { tt::AppCall app; qhr = source->QueryInterface(IID_TtMediaSource, (void **)&o); }
+    if (qhr < 0 || !o) return false;
     MediaSource *src = o->self;
     ComRef<IMFByteStream_> snap_bs;
     std::string snap_url;
@@ -2542,7 +2553,7 @@ class SyncResolveCallback final : public tt::Com<SyncResolveCallback, IMFAsyncCa
 public:
     ~SyncResolveCallback()
     {
-        if (res_) res_->Release();
+        tt::com_release_safe(res_);
         pthread_cond_destroy(&c_);
         pthread_mutex_destroy(&m_);
     }
@@ -2550,7 +2561,11 @@ public:
     HRESULT WINAPI GetParameters(DWORD *flags, DWORD *queue) override { (void)flags; (void)queue; return E_NOTIMPL; }
     HRESULT WINAPI Invoke(IMFAsyncResult_ *r) override
     {
-        if (r) r->AddRef();
+        if (r) {
+            if (!tt_probe_com_iface(r, 3, true)) return E_INVALIDARG;
+            tt::AppCall app;
+            r->AddRef();
+        }
         IMFAsyncResult_ *prev = nullptr;
         {
             tt::ScopedLock l(m_);
@@ -2559,7 +2574,7 @@ public:
             done_ = true;
             pthread_cond_broadcast(&c_);
         }
-        if (prev) prev->Release();
+        tt::com_release_safe(prev);
         return S_OK;
     }
     IMFAsyncResult_ *wait()

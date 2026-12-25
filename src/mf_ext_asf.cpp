@@ -17,6 +17,7 @@
  * locks; every length read from ASF data or a program buffer is bounds-checked (tt::ByteReader).
  */
 #include "mf_ext.h"
+#include "util/com_box.h"
 #include "util/filetime.h"
 #include "util/guest_probe.h"
 #include "util/try_alloc.h"
@@ -248,9 +249,10 @@ HRESULT clone_type(IMFMediaType_ *src, IMFMediaType_ **out)
 {
     *out = nullptr;
     if (!src) return S_OK;
+    if (!tt_probe_com_iface(src, 33, true)) return E_INVALIDARG;
     IMFMediaType_ *t = nullptr;
     HRESULT hr = tt_mf_create_media_type(&t);
-    if (hr >= 0) hr = src->CopyAllItems(t);
+    if (hr >= 0) { tt::AppCall app; hr = src->CopyAllItems(t); }
     if (hr < 0) { if (t) t->Release(); return hr; }
     *out = t;
     return S_OK;
@@ -479,19 +481,27 @@ HRESULT copy_stream_config(IMFASFStreamConfig_ *src, StreamConfig **out)
         ours->Release();
         return *out ? S_OK : E_OUTOFMEMORY;
     }
+    if (!tt_probe_com_iface(src, 40, true)) return E_INVALIDARG;
     StreamConfig *c = new StreamConfig;
-    HRESULT hr = src->CopyAllItems(c);
-    c->set_number_unchecked(src->GetStreamNumber());
+    HRESULT hr;
+    { tt::AppCall app; hr = src->CopyAllItems(c); }
+    WORD snum;
+    { tt::AppCall app; snum = src->GetStreamNumber(); }
+    c->set_number_unchecked(snum);
     IMFMediaType_ *t = nullptr;
-    if (hr >= 0 && src->GetMediaType(&t) >= 0 && t) { hr = c->SetMediaType(t); t->Release(); }
+    HRESULT ghr = E_FAIL;
+    if (hr >= 0) { tt::AppCall app; ghr = src->GetMediaType(&t); }
+    if (hr >= 0 && ghr >= 0 && t) { hr = c->SetMediaType(t); tt::com_release_safe(t); }
     WORD n = 0;
-    if (hr >= 0 && src->GetPayloadExtensionCount(&n) < 0) n = 0;
+    HRESULT chr = E_FAIL;
+    if (hr >= 0) { tt::AppCall app; chr = src->GetPayloadExtensionCount(&n); }
+    if (hr >= 0 && chr < 0) n = 0;
     for (WORD i = 0; i < n && hr >= 0; i++) {
         PayloadExt e = {};
         DWORD cb = 0;
-        hr = src->GetPayloadExtension(i, &e.id, &e.data_size, nullptr, &cb);
+        { tt::AppCall app; hr = src->GetPayloadExtension(i, &e.id, &e.data_size, nullptr, &cb); }
         if (hr >= 0 && cb > 0xFFFF) hr = E_INVALIDARG;
-        if (hr >= 0 && cb) { e.info.resize(cb); hr = src->GetPayloadExtension(i, &e.id, &e.data_size, e.info.data(), &cb); }
+        if (hr >= 0 && cb) { e.info.resize(cb); tt::AppCall app; hr = src->GetPayloadExtension(i, &e.id, &e.data_size, e.info.data(), &cb); }
         if (hr >= 0) c->add_ext(std::move(e));
     }
     if (hr < 0) { c->Release(); return hr; }
@@ -659,21 +669,22 @@ public:
 HRESULT copy_mutex(IMFASFMutualExclusion_ *src, MutualExclusion **out)
 {
     *out = nullptr;
-    if (!src) return E_INVALIDARG;
+    if (!src || !tt_probe_com_iface(src, 7, true)) return E_INVALIDARG;
     MutualExclusion *m = new (std::nothrow) MutualExclusion;
     if (!m) return E_OUTOFMEMORY;
     GUID t = {};
     DWORD n = 0;
-    HRESULT hr = src->GetType(&t);
+    HRESULT hr;
+    { tt::AppCall app; hr = src->GetType(&t); }
     if (hr >= 0) hr = m->SetType(t);
-    if (hr >= 0) hr = src->GetRecordCount(&n);
+    if (hr >= 0) { tt::AppCall app; hr = src->GetRecordCount(&n); }
     for (DWORD r = 0; r < n && hr >= 0; r++) {
         DWORD rec, cnt = 0;
         hr = m->AddRecord(&rec);
-        if (hr >= 0) hr = src->GetStreamsForRecord(r, nullptr, &cnt);
+        if (hr >= 0) { tt::AppCall app; hr = src->GetStreamsForRecord(r, nullptr, &cnt); }
         if (hr >= 0 && cnt > MAX_STREAM_NUMBER) hr = E_INVALIDARG;
         WORD nums[MAX_STREAM_NUMBER];
-        if (hr >= 0 && cnt) hr = src->GetStreamsForRecord(r, nums, &cnt);
+        if (hr >= 0 && cnt) { tt::AppCall app; hr = src->GetStreamsForRecord(r, nums, &cnt); }
         for (DWORD i = 0; i < cnt && i < MAX_STREAM_NUMBER && hr >= 0; i++) hr = m->AddStreamForRecord(rec, nums[i]);
     }
     if (hr < 0) { m->Release(); return hr; }
@@ -683,15 +694,16 @@ HRESULT copy_mutex(IMFASFMutualExclusion_ *src, MutualExclusion **out)
 HRESULT copy_prio(IMFASFStreamPrioritization_ *src, StreamPrioritization **out)
 {
     *out = nullptr;
-    if (!src) return E_INVALIDARG;
+    if (!src || !tt_probe_com_iface(src, 5, true)) return E_INVALIDARG;
     StreamPrioritization *p = new (std::nothrow) StreamPrioritization;
     if (!p) return E_OUTOFMEMORY;
     DWORD n = 0;
-    HRESULT hr = src->GetStreamCount(&n);
+    HRESULT hr;
+    { tt::AppCall app; hr = src->GetStreamCount(&n); }
     if (hr >= 0 && n > 0xFFFF) hr = E_INVALIDARG;
     for (DWORD i = 0; i < n && hr >= 0; i++) {
         WORD num = 0, flags = 0;
-        hr = src->GetStream(i, &num, &flags);
+        { tt::AppCall app; hr = src->GetStream(i, &num, &flags); }
         if (hr >= 0) hr = p->AddStream(num, flags);
     }
     if (hr < 0) { p->Release(); return hr; }
@@ -950,29 +962,34 @@ void release_all(std::vector<StreamConfig *> &v) { for (StreamConfig *s : v) s->
 HRESULT copy_profile(IMFASFProfile_ *src, Profile **out)
 {
     *out = nullptr;
-    if (!src) return E_INVALIDARG;
+    if (!src || !tt_probe_com_iface(src, 45, true)) return E_INVALIDARG;
     Profile *p = new Profile;
-    HRESULT hr = src->CopyAllItems(p);
+    HRESULT hr;
+    { tt::AppCall app; hr = src->CopyAllItems(p); }
     DWORD n = 0;
-    if (hr >= 0) hr = src->GetStreamCount(&n);
+    if (hr >= 0) { tt::AppCall app; hr = src->GetStreamCount(&n); }
     if (hr >= 0 && n > MAX_STREAM_NUMBER) hr = E_INVALIDARG;
     for (DWORD i = 0; i < n && hr >= 0; i++) {
         IMFASFStreamConfig_ *s = nullptr;
-        hr = src->GetStream(i, nullptr, &s);
+        { tt::AppCall app; hr = src->GetStream(i, nullptr, &s); }
         if (hr >= 0 && !s) hr = E_UNEXPECTED_;
         if (hr >= 0) hr = p->SetStream(s);
-        if (s) s->Release();
+        tt::com_release_safe(s);
     }
-    if (hr >= 0 && src->GetMutualExclusionCount(&n) >= 0) {
+    HRESULT mhr = E_FAIL;
+    if (hr >= 0) { tt::AppCall app; mhr = src->GetMutualExclusionCount(&n); }
+    if (hr >= 0 && mhr >= 0) {
         for (DWORD i = 0; i < n && i < 1024 && hr >= 0; i++) {
             IMFASFMutualExclusion_ *m = nullptr;
-            hr = src->GetMutualExclusion(i, &m);
+            { tt::AppCall app; hr = src->GetMutualExclusion(i, &m); }
             if (hr >= 0 && m) hr = p->AddMutualExclusion(m);
-            if (m) m->Release();
+            tt::com_release_safe(m);
         }
     }
     IMFASFStreamPrioritization_ *prio = nullptr;
-    if (hr >= 0 && src->GetStreamPrioritization(&prio) >= 0 && prio) { hr = p->AddStreamPrioritization(prio); prio->Release(); }
+    HRESULT phr = E_FAIL;
+    if (hr >= 0) { tt::AppCall app; phr = src->GetStreamPrioritization(&prio); }
+    if (hr >= 0 && phr >= 0 && prio) { hr = p->AddStreamPrioritization(prio); tt::com_release_safe(prio); }
     if (hr < 0) { p->Release(); return hr; }
     *out = p;
     return S_OK;
@@ -1467,15 +1484,17 @@ public:
     HRESULT WINAPI GetHeaderSize(IMFMediaBuffer_ *buf, QWORD *size) override
     {
         if (!buf || !size) return E_POINTER;
+        if (!tt_probe_com_iface(buf, 5, true)) return E_INVALIDARG;
         BYTE *data = nullptr;
         DWORD max = 0, cur = 0;
-        HRESULT hr = buf->Lock(&data, &max, &cur);
+        HRESULT hr;
+        { tt::AppCall app; hr = buf->Lock(&data, &max, &cur); }
         if (hr < 0) return hr;
-        if (cur < 24 || !data || !tt_mem_readable(data, 24)) { buf->Unlock(); return MF_E_ASF_PARSINGINCOMPLETE_; }
+        if (cur < 24 || !data || !tt_mem_readable(data, 24)) { { tt::AppCall app; buf->Unlock(); } return MF_E_ASF_PARSINGINCOMPLETE_; }
         GUID g; uint64_t hsize;
         memcpy(&g, data, 16);
         memcpy(&hsize, data + 16, 8);
-        buf->Unlock();
+        { tt::AppCall app; buf->Unlock(); }
         if (!guid_eq(g, ASF_Header_Object) || hsize < HEADER_OBJECT_FIXED || hsize > MAX_HEADER_BYTES) return MF_E_ASF_INVALIDDATA_;
         *size = hsize + DATA_OBJECT_HEADER;
         return S_OK;
@@ -1483,21 +1502,23 @@ public:
     HRESULT WINAPI ParseHeader(IMFMediaBuffer_ *buf, QWORD offset) override
     {
         if (!buf) return E_POINTER;
-        if (offset) return E_INVALIDARG;   /* Titania parses whole header sections */
+        if (offset || !tt_probe_com_iface(buf, 5, true)) return E_INVALIDARG;   /* Titania parses whole header sections */
         BYTE *data = nullptr;
         DWORD max = 0, cur = 0;
-        HRESULT hr = buf->Lock(&data, &max, &cur);
+        HRESULT hr;
+        { tt::AppCall app; hr = buf->Lock(&data, &max, &cur); }
         if (hr < 0) return hr;
         std::vector<uint8_t> copy;
         size_t take = cur < MAX_HEADER_BYTES + DATA_OBJECT_HEADER ? (size_t)cur : MAX_HEADER_BYTES + DATA_OBJECT_HEADER;
         if (take && data && tt_mem_readable(data, take)) copy.assign(data, data + take);   /* parse a private copy, unlocked */
-        buf->Unlock();
+        { tt::AppCall app; buf->Unlock(); }
         if (copy.empty()) return MF_E_ASF_PARSINGINCOMPLETE_;
         return parse_header(copy.data(), copy.size());
     }
     HRESULT WINAPI GenerateHeader(IMFMediaBuffer_ *buf, DWORD *size) override
     {
         if (!size) return E_POINTER;
+        if (buf && !tt_probe_com_iface(buf, 7, true)) return E_INVALIDARG;
         std::vector<uint8_t> h;
         HRESULT hr = build_header(&h);
         if (hr < 0) return hr;
@@ -1506,13 +1527,16 @@ public:
         if (!buf) return S_OK;
         BYTE *data = nullptr;
         DWORD max = 0, cur = 0;
-        hr = buf->Lock(&data, &max, &cur);
+        { tt::AppCall app; hr = buf->Lock(&data, &max, &cur); }
         if (hr < 0) return hr;
-        if (max < h.size()) { buf->Unlock(); return MF_E_BUFFERTOOSMALL; }
-        if (!data || !tt_mem_writable(data, h.size())) { buf->Unlock(); return E_INVALIDARG; }
+        if (max < h.size()) { { tt::AppCall app; buf->Unlock(); } return MF_E_BUFFERTOOSMALL; }
+        if (!data || !tt_mem_writable(data, h.size())) { { tt::AppCall app; buf->Unlock(); } return E_INVALIDARG; }
         memcpy(data, h.data(), h.size());
-        buf->Unlock();
-        return buf->SetCurrentLength((DWORD)h.size());
+        {
+            tt::AppCall app;
+            buf->Unlock();
+            return buf->SetCurrentLength((DWORD)h.size());
+        }
     }
     HRESULT WINAPI GetProfile(IMFASFProfile_ **out) override
     {
@@ -2569,8 +2593,10 @@ public:
     HRESULT WINAPI GetCompletedIndex(IMFMediaBuffer_ *buf, QWORD offset) override
     {
         if (!buf) return E_POINTER;
+        if (!tt_probe_com_iface(buf, 8, true)) return E_INVALIDARG;
         DWORD want = 0;
-        HRESULT hr = buf->GetMaxLength(&want);
+        HRESULT hr;
+        { tt::AppCall app; hr = buf->GetMaxLength(&want); }
         if (hr < 0) return hr;
         std::vector<uint8_t> part;
         {
@@ -2583,13 +2609,16 @@ public:
         }
         BYTE *data = nullptr;
         DWORD max = 0, cur = 0;
-        hr = buf->Lock(&data, &max, &cur);
+        { tt::AppCall app; hr = buf->Lock(&data, &max, &cur); }
         if (hr < 0) return hr;
         DWORD n = part.size() < max ? (DWORD)part.size() : max;
-        if (n && (!data || !tt_mem_writable(data, n))) { buf->Unlock(); return E_INVALIDARG; }
+        if (n && (!data || !tt_mem_writable(data, n))) { { tt::AppCall app; buf->Unlock(); } return E_INVALIDARG; }
         if (n) memcpy(data, part.data(), n);
-        buf->Unlock();
-        return buf->SetCurrentLength(n);
+        {
+            tt::AppCall app;
+            buf->Unlock();
+            return buf->SetCurrentLength(n);
+        }
     }
 };
 
@@ -2917,9 +2946,13 @@ public:
     {
         if (closest) *closest = nullptr;
         if (!type) return E_POINTER;
+        if (!tt_probe_com_iface(type, 11, true)) return E_INVALIDARG;
         GUID major = {}, sub = {};
-        type->GetGUID(MF_MT_MAJOR_TYPE, &major);
-        type->GetGUID(MF_MT_SUBTYPE, &sub);
+        {
+            tt::AppCall app;
+            type->GetGUID(MF_MT_MAJOR_TYPE, &major);
+            type->GetGUID(MF_MT_SUBTYPE, &sub);
+        }
         tt::ScopedLock l(lock_);
         return guid_eq(major, major_) && guid_eq(sub, sub_) ? S_OK : MF_E_INVALIDMEDIATYPE;
     }
@@ -3222,9 +3255,10 @@ public:
     {
         ObjRef<IMFPresentationClock_> *next = nullptr;
         if (clock) {
-            clock->AddRef();   /* guest AddRef strictly outside lock_ */
+            if (!tt_probe_com_iface(clock, 13, true)) return E_INVALIDARG;
+            { tt::AppCall app; clock->AddRef(); }   /* guest AddRef strictly outside lock_ */
             next = new (std::nothrow) ObjRef<IMFPresentationClock_>(clock);
-            if (!next) { clock->Release(); return E_OUTOFMEMORY; }
+            if (!next) { tt::com_release_safe(clock); return E_OUTOFMEMORY; }
             next->grab();      /* local ref across AddClockStateSink */
         }
         ObjRef<IMFPresentationClock_> *old = nullptr;
@@ -3238,9 +3272,10 @@ public:
             old = clock_;
             clock_ = next;
         }
-        if (old) { old->ptr->RemoveClockStateSink(&clock_sink_); old->drop(); }
+        if (old) { { tt::AppCall app; old->ptr->RemoveClockStateSink(&clock_sink_); } old->drop(); }
         if (!next) return S_OK;
-        HRESULT hr = next->ptr->AddClockStateSink(&clock_sink_);
+        HRESULT hr;
+        { tt::AppCall app; hr = next->ptr->AddClockStateSink(&clock_sink_); }
         bool undo = false;
         ObjRef<IMFPresentationClock_> *clear_ref = nullptr;
         {
@@ -3251,7 +3286,7 @@ public:
                 undo = true;   /* concurrent Shutdown or SetPresentationClock raced ahead */
             }
         }
-        if (undo) next->ptr->RemoveClockStateSink(&clock_sink_);
+        if (undo) { tt::AppCall app; next->ptr->RemoveClockStateSink(&clock_sink_); }
         if (clear_ref) clear_ref->drop();
         next->drop();
         return hr;
@@ -3268,7 +3303,7 @@ public:
             c = clock_;
             c->grab();   /* atomic grab, zero guest calls under lock_ */
         }
-        c->ptr->AddRef();
+        { tt::AppCall app; c->ptr->AddRef(); }
         *out = c->ptr;
         c->drop();
         return S_OK;
@@ -3287,7 +3322,7 @@ public:
             clock_ = nullptr;
         }
         for (AsfStreamSink *s : streams) s->shutdown();
-        if (clock) { clock->ptr->RemoveClockStateSink(&clock_sink_); clock->drop(); }
+        if (clock) { { tt::AppCall app; clock->ptr->RemoveClockStateSink(&clock_sink_); } clock->drop(); }
         return S_OK;
     }
     HRESULT WINAPI BeginFinalize(IMFAsyncCallback_ *cb, tt::IUnknown *state) override
@@ -3342,7 +3377,12 @@ public:
         r->Release();
         return hr2;
     }
-    HRESULT WINAPI EndFinalize(IMFAsyncResult_ *r) override { return r ? r->GetStatus() : E_INVALIDARG; }
+    HRESULT WINAPI EndFinalize(IMFAsyncResult_ *r) override
+    {
+        if (!r || !tt_probe_com_iface(r, 5, true)) return E_INVALIDARG;
+        tt::AppCall app;
+        return r->GetStatus();
+    }
 
     /* a stream sink's sample: multiplexed, its packets queued and written in order */
     HRESULT write_sample(WORD number, IMFSample_ *sample)
@@ -3429,9 +3469,11 @@ HRESULT WINAPI AsfStreamSink::ProcessSample(IMFSample_ *sample)
 HRESULT create_asf_sink(IMFByteStream_ *bs, bool streaming, AsfSink **out)
 {
     *out = nullptr;
-    if (!bs) return E_INVALIDARG;
+    if (!bs || !tt_probe_com_iface(bs, 17, true)) return E_INVALIDARG;
     QWORD base = 0;
-    if (bs->GetCurrentPosition(&base) < 0) base = 0;
+    HRESULT ghr;
+    { tt::AppCall app; ghr = bs->GetCurrentPosition(&base); }
+    if (ghr < 0) base = 0;
     AsfSink *s = new AsfSink(bs, base, streaming);
     if (streaming) s->mark_broadcast();
     *out = s;
@@ -3448,18 +3490,19 @@ public:
     AsfSinkActivate(std::vector<WCHAR> path, IMFActivate_ *bsa, Profile *profile, bool streaming)
         : path_(std::move(path)), bs_activate_(bsa), profile_(profile), streaming_(streaming)
     {
-        if (bs_activate_) bs_activate_->AddRef();
+        if (bs_activate_) { tt::AppCall app; bs_activate_->AddRef(); }
     }
-    ~AsfSinkActivate() { if (bs_activate_) bs_activate_->Release(); if (profile_) profile_->Release(); }
+    ~AsfSinkActivate() { tt::com_release_safe(bs_activate_); if (profile_) profile_->Release(); }
     HRESULT create(tt::IUnknown **out)
     {
         IMFByteStream_ *bs = nullptr;
-        HRESULT hr = bs_activate_ ? bs_activate_->ActivateObject(IID_IMFByteStream, (void **)&bs)
-                                  : tt_mf_create_file(3 /* MF_ACCESSMODE_READWRITE */, 4 /* MF_OPENMODE_DELETE_IF_EXIST */, path_.data(), &bs);
+        HRESULT hr;
+        if (bs_activate_) { tt::AppCall app; hr = bs_activate_->ActivateObject(IID_IMFByteStream, (void **)&bs); }
+        else hr = tt_mf_create_file(3 /* MF_ACCESSMODE_READWRITE */, 4 /* MF_OPENMODE_DELETE_IF_EXIST */, path_.data(), &bs);
         if (hr >= 0 && !bs) hr = E_UNEXPECTED_;
         AsfSink *sink = nullptr;
         if (hr >= 0) hr = create_asf_sink(bs, streaming_, &sink);
-        if (bs) bs->Release();
+        tt::com_release_safe(bs);
         if (hr < 0) return hr;
         if (profile_) {
             Profile *copy = profile_->clone();
@@ -3475,11 +3518,13 @@ public:
 HRESULT profile_of(IMFASFContentInfo_ *ci, Profile **out)
 {
     *out = nullptr;
-    if (!ci) return E_INVALIDARG;
+    if (!ci || !tt_probe_com_iface(ci, 7, true)) return E_INVALIDARG;
     IMFASFProfile_ *p = nullptr;
-    if (ci->GetProfile(&p) < 0 || !p) return S_OK;
+    HRESULT ghr;
+    { tt::AppCall app; ghr = ci->GetProfile(&p); }
+    if (ghr < 0 || !p) return S_OK;
     HRESULT hr = copy_profile(p, out);
-    p->Release();
+    tt::com_release_safe(p);
     return hr;
 }
 }   /* namespace */
@@ -3535,11 +3580,13 @@ static WINAPI HRESULT tt_MFCreateASFProfileFromPresentationDescriptor(IMFPresent
 {
     if (!pd || !out) return E_INVALIDARG;
     *out = nullptr;
+    if (!tt_probe_com_iface(pd, 35, true)) return E_INVALIDARG;
     Profile *p = new (std::nothrow) Profile;
     if (!p) return E_OUTOFMEMORY;
-    HRESULT hr = pd->CopyAllItems(p);
+    HRESULT hr;
+    { tt::AppCall app; hr = pd->CopyAllItems(p); }
     DWORD n = 0;
-    if (hr >= 0) hr = pd->GetStreamDescriptorCount(&n);
+    if (hr >= 0) { tt::AppCall app; hr = pd->GetStreamDescriptorCount(&n); }
     if (hr >= 0 && n > MAX_STREAM_NUMBER) hr = MF_E_INVALIDSTREAMNUMBER;
     bool used[MAX_STREAM_NUMBER + 1] = {};
     for (DWORD i = 0; i < n && hr >= 0; i++) {
@@ -3548,12 +3595,15 @@ static WINAPI HRESULT tt_MFCreateASFProfileFromPresentationDescriptor(IMFPresent
         IMFMediaTypeHandler_ *h = nullptr;
         IMFMediaType_ *t = nullptr;
         DWORD id = 0;
-        hr = pd->GetStreamDescriptorByIndex(i, &sel, &sd);
-        if (hr >= 0 && !sd) hr = E_UNEXPECTED_;
-        if (hr >= 0) hr = sd->GetStreamIdentifier(&id);
-        if (hr >= 0) hr = sd->GetMediaTypeHandler(&h);
-        if (hr >= 0 && !h) hr = E_UNEXPECTED_;
-        if (hr >= 0 && (h->GetCurrentMediaType(&t) < 0 || !t)) hr = h->GetMediaTypeByIndex(0, &t);
+        { tt::AppCall app; hr = pd->GetStreamDescriptorByIndex(i, &sel, &sd); }
+        if (hr >= 0 && (!sd || !tt_probe_com_iface(sd, 35, true))) hr = E_UNEXPECTED_;
+        if (hr >= 0) { tt::AppCall app; hr = sd->GetStreamIdentifier(&id); }
+        if (hr >= 0) { tt::AppCall app; hr = sd->GetMediaTypeHandler(&h); }
+        if (hr >= 0 && (!h || !tt_probe_com_iface(h, 8, true))) hr = E_UNEXPECTED_;
+        if (hr >= 0) {
+            tt::AppCall app;
+            if (h->GetCurrentMediaType(&t) < 0 || !t) hr = h->GetMediaTypeByIndex(0, &t);
+        }
         if (hr >= 0 && !t) hr = MF_E_INVALIDMEDIATYPE;
         WORD num = 0;
         if (hr >= 0) {
@@ -3568,16 +3618,16 @@ static WINAPI HRESULT tt_MFCreateASFProfileFromPresentationDescriptor(IMFPresent
             if (!c) {
                 hr = E_OUTOFMEMORY;
             } else {
-                hr = sd->CopyAllItems(c);
+                { tt::AppCall app; hr = sd->CopyAllItems(c); }
                 if (hr >= 0) hr = c->SetMediaType(t);
                 c->set_number_unchecked(num);
                 if (hr >= 0) { c->publish(); hr = p->add_stream(c); c = nullptr; }
             }
         }
         if (c) c->Release();
-        if (t) t->Release();
-        if (h) h->Release();
-        if (sd) sd->Release();
+        tt::com_release_safe(t);
+        tt::com_release_safe(h);
+        tt::com_release_safe(sd);
     }
     if (hr < 0) { p->Release(); return hr; }
     *out = p;
@@ -3620,7 +3670,7 @@ static WINAPI HRESULT tt_MFCreateASFIndexer(IMFASFIndexer_ **out)
 }
 static WINAPI HRESULT tt_MFCreateASFIndexerByteStream(IMFByteStream_ *content, QWORD index_offset, IMFByteStream_ **out)
 {
-    if (!content || !out) return E_INVALIDARG;
+    if (!content || !out || !tt_probe_com_iface(content, 10, true)) return E_INVALIDARG;
     IndexerByteStream *ibs = new (std::nothrow) IndexerByteStream(content, index_offset);
     if (!ibs) { *out = nullptr; return E_OUTOFMEMORY; }
     *out = ibs;
@@ -3677,6 +3727,7 @@ static WINAPI HRESULT tt_MFCreateASFStreamingMediaSinkActivate(IMFActivate_ *bs_
 {
     if (!bs_activate || !ci || !out) return E_INVALIDARG;
     *out = nullptr;
+    if (!tt_probe_com_iface(bs_activate, 34, true)) return E_INVALIDARG;
     Profile *p = nullptr;
     HRESULT hr = profile_of(ci, &p);
     if (hr < 0) return hr;

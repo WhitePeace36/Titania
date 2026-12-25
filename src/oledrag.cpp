@@ -147,7 +147,7 @@ IDropTarget_ *target_of(HWND h, HWND *found)
         if (box) {
             DropRef ref(box);
             IDropTarget_ *t = box->p;
-            t->AddRef();
+            if (!tt::com_addref_safe(t)) return nullptr;
             if (found) *found = h;
             return t;
         }
@@ -184,18 +184,28 @@ std::vector<UINT> formats_of(IDataObject_ *d)
 {
     std::vector<UINT> out;
     IEnumFORMATETC_ *en = nullptr;
-    if (SUCCEEDED(d->EnumFormatEtc(1 /* DATADIR_GET */, &en)) && en) {
+    HRESULT ehr;
+    { tt::AppCall app; ehr = d->EnumFormatEtc(1 /* DATADIR_GET */, &en); }
+    if (SUCCEEDED(ehr) && en && tt_probe_com_iface(en, 6, true)) {
         tt::CallRefs refs;
         refs.hold(en);
         FORMATETC_ f;
         int n = 0;
-        for (; n < 256 && en->Next(1, &f, nullptr) == S_OK; n++) {
+        for (; n < 256; n++) {
+            HRESULT nhr;
+            { tt::AppCall app; nhr = en->Next(1, &f, nullptr); }
+            if (nhr != S_OK) break;
             if (f.ptd) tt_CoTaskMemFree(f.ptd);
             if (f.tymed & TYMED_HGLOBAL) out.push_back(f.cfFormat);
         }
-        if (n > 0 && SUCCEEDED(en->Reset())) {
+        HRESULT rhr = E_FAIL;
+        if (n > 0) { tt::AppCall app; rhr = en->Reset(); }
+        if (n > 0 && SUCCEEDED(rhr)) {
             out.clear();
-            for (int k = 0; k < 256 && en->Next(1, &f, nullptr) == S_OK; k++) {
+            for (int k = 0; k < 256; k++) {
+                HRESULT nhr;
+                { tt::AppCall app; nhr = en->Next(1, &f, nullptr); }
+                if (nhr != S_OK) break;
                 if (f.ptd) tt_CoTaskMemFree(f.ptd);
                 if (f.tymed & TYMED_HGLOBAL) out.push_back(f.cfFormat);
             }
@@ -203,11 +213,19 @@ std::vector<UINT> formats_of(IDataObject_ *d)
         refs.undo(en);
         if (n > 0) {
             FORMATETC_ q = { 1 /* CF_TEXT */, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+            tt::AppCall app;
             d->QueryGetData(&q);
         }
+    } else if (en) {
+        tt::com_release_safe(en);
     }
     if (out.empty())
-        for (UINT c : { 13u, 1u, 15u, 8u }) { FORMATETC_ f = { (WORD)c, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL }; if (d->QueryGetData(&f) == S_OK) out.push_back(c); }
+        for (UINT c : { 13u, 1u, 15u, 8u }) {
+            FORMATETC_ f = { (WORD)c, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+            HRESULT qhr;
+            { tt::AppCall app; qhr = d->QueryGetData(&f); }
+            if (qhr == S_OK) out.push_back(c);
+        }
     return out;
 }
 std::string global_bytes(HANDLE h)
@@ -238,7 +256,9 @@ bool data_bytes(IDataObject_ *d, UINT fmt, std::string &out)
 {
     FORMATETC_ f = { (WORD)fmt, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
     STGMEDIUM_ m = {};
-    if (FAILED(d->GetData(&f, &m)) || m.tymed != TYMED_HGLOBAL) return false;
+    HRESULT ghr;
+    { tt::AppCall app; ghr = d->GetData(&f, &m); }
+    if (FAILED(ghr) || m.tymed != TYMED_HGLOBAL) return false;
     out = global_bytes(m.hGlobal);
     api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&m);
     return true;
@@ -435,7 +455,7 @@ void forget_current(bool leave, uint64_t only_id = 0)
     if (old) {
         tt::CallRefs refs;
         refs.hold(old, unpin);
-        if (leave && old->t) old->t->DragLeave();
+        if (leave && old->t && tt_probe_com_iface(old->t, 7, true)) { tt::AppCall app; old->t->DragLeave(); }
     }
 }
 /* the event is over: a drop nobody answered (its target did not come back, its thread ended) took nothing */
@@ -476,7 +496,7 @@ void on_dnd(void *p)
     if (entered_new) {   /* entered a (new) target */
         if (old) {
             refs.hold(old, unpin);
-            if (same_id && old->t) old->t->DragLeave();
+            if (same_id && old->t && tt_probe_com_iface(old->t, 7, true)) { tt::AppCall app; old->t->DragLeave(); }
             refs.undo(old);
         }
         if (t) {
@@ -491,7 +511,7 @@ void on_dnd(void *p)
                 if (src.active && src.tid == current_tid()) src_data = src.data;
             }
             IDataObject_ *data = nullptr;
-            if (src_data) { src_data->AddRef(); data = src_data; }
+            if (src_data && tt::com_addref_safe(src_data)) { data = src_data; }
             else data = new OfferData(e->id, e->mimes);
             IncomingRefs *nr = new IncomingRefs(t, data);
             refs.give(t);
@@ -507,7 +527,9 @@ void on_dnd(void *p)
             }
             if (prev) prev->unpin();
             DWORD eff = allowed;
-            if (FAILED(nr->t->DragEnter(nr->data, keys, pt, &eff))) eff = 0;
+            HRESULT ehr = E_INVALIDARG;
+            if (tt_probe_com_iface(nr->t, 7, true)) { tt::AppCall app; ehr = nr->t->DragEnter(nr->data, keys, pt, &eff); }
+            if (FAILED(ehr)) eff = 0;
             DWORD masked = eff & allowed;
             {
                 tt::ScopedLock l(drop_lock);
@@ -525,7 +547,9 @@ void on_dnd(void *p)
     } else if (over) {   /* over the same target */
         refs.hold(over, unpin);
         DWORD eff = over_allowed;
-        if (FAILED(over->t->DragOver(keys, pt, &eff))) eff = 0;
+        HRESULT ohr = E_INVALIDARG;
+        if (tt_probe_com_iface(over->t, 7, true)) { tt::AppCall app; ohr = over->t->DragOver(keys, pt, &eff); }
+        if (FAILED(ohr)) eff = 0;
         DWORD masked = eff & over_allowed;
         bool changed = false;
         std::string fb_mime;
@@ -557,9 +581,12 @@ void on_dnd(void *p)
         DWORD eff = 0;
         if (can_drop) {
             eff = drop_allowed;
-            if (FAILED(drop_obj->t->Drop(drop_obj->data, keys & ~MK_LBUTTON, pt, &eff))) eff = 0;
+            HRESULT dhr = E_INVALIDARG;
+            if (tt_probe_com_iface(drop_obj->t, 7, true)) { tt::AppCall app; dhr = drop_obj->t->Drop(drop_obj->data, keys & ~MK_LBUTTON, pt, &eff); }
+            if (FAILED(dhr)) eff = 0;
             eff &= drop_allowed;
-        } else if (do_leave && drop_obj && drop_obj->t) {
+        } else if (do_leave && drop_obj && drop_obj->t && tt_probe_com_iface(drop_obj->t, 7, true)) {
+            tt::AppCall app;
             drop_obj->t->DragLeave();
         }
         if (drop_obj) refs.undo(drop_obj);
@@ -602,11 +629,12 @@ HRESULT local_drag(IDataObject_ *data, IDropSource_ *source, DWORD ok, DWORD *ef
     bool first = true;
     for (;;) {
         DWORD keys = key_state();
-        HRESULT q = source->QueryContinueDrag(escape, keys);
+        HRESULT q;
+        { tt::AppCall app; q = source->QueryContinueDrag(escape, keys); }
         POINT p = {}; gcp(&p);
         POINTL_ pl = { p.x, p.y };
         if (q == DRAGDROP_S_CANCEL || FAILED(q)) {
-            if (cur) cur->DragLeave();
+            if (cur && tt_probe_com_iface(cur, 7, true)) { tt::AppCall app; cur->DragLeave(); }
             eff = 0;
             result = FAILED(q) ? q : DRAGDROP_S_CANCEL;
             break;
@@ -615,37 +643,47 @@ HRESULT local_drag(IDataObject_ *data, IDropSource_ *source, DWORD ok, DWORD *ef
         IDropTarget_ *t = under ? target_of(under, &th) : nullptr;
         if (th != cur_hwnd) {
             if (t) refs.hold(t);
-            if (cur) { cur->DragLeave(); refs.undo(cur); }
+            if (cur) { if (tt_probe_com_iface(cur, 7, true)) { tt::AppCall app; cur->DragLeave(); } refs.undo(cur); }
             cur = t; cur_hwnd = th; t = nullptr;
             eff = 0;
-            if (cur) { DWORD e = ok; if (FAILED(cur->DragEnter(data, keys, pl, &e))) e = 0; eff = e & ok; }
-            if (source->GiveFeedback(eff) == DRAGDROP_S_USEDEFAULTCURSORS) set_cursor_for(eff);
+            if (cur && tt_probe_com_iface(cur, 7, true)) { DWORD e = ok; HRESULT ehr; { tt::AppCall app; ehr = cur->DragEnter(data, keys, pl, &e); } if (FAILED(ehr)) e = 0; eff = e & ok; }
+            HRESULT fb;
+            { tt::AppCall app; fb = source->GiveFeedback(eff); }
+            if (fb == DRAGDROP_S_USEDEFAULTCURSORS) set_cursor_for(eff);
             if (q == S_OK && cur && first) {
                 DWORD e = ok;
-                if (FAILED(cur->DragOver(keys, pl, &e))) e = 0;
+                HRESULT ohr = E_INVALIDARG;
+                if (tt_probe_com_iface(cur, 7, true)) { tt::AppCall app; ohr = cur->DragOver(keys, pl, &e); }
+                if (FAILED(ohr)) e = 0;
                 eff = e & ok;
-                if (source->GiveFeedback(eff) == DRAGDROP_S_USEDEFAULTCURSORS) set_cursor_for(eff);
+                { tt::AppCall app; fb = source->GiveFeedback(eff); }
+                if (fb == DRAGDROP_S_USEDEFAULTCURSORS) set_cursor_for(eff);
             }
         } else {
-            if (t) t->Release();
+            if (t) tt::com_release_safe(t);
             if (q != DRAGDROP_S_DROP) {
-                if (cur) {
+                if (cur && tt_probe_com_iface(cur, 7, true)) {
                     DWORD e = ok;
-                    if (FAILED(cur->DragOver(keys, pl, &e))) e = 0;
+                    HRESULT ohr;
+                    { tt::AppCall app; ohr = cur->DragOver(keys, pl, &e); }
+                    if (FAILED(ohr)) e = 0;
                     eff = e & ok;
                 }
-                if (source->GiveFeedback(eff) == DRAGDROP_S_USEDEFAULTCURSORS) set_cursor_for(eff);
+                HRESULT fb;
+                { tt::AppCall app; fb = source->GiveFeedback(eff); }
+                if (fb == DRAGDROP_S_USEDEFAULTCURSORS) set_cursor_for(eff);
             }
         }
         first = false;
         if (q == DRAGDROP_S_DROP) {
-            if (cur && eff) {
+            if (cur && eff && tt_probe_com_iface(cur, 7, true)) {
                 DWORD e = ok;
-                HRESULT dhr = cur->Drop(data, keys, pl, &e);
+                HRESULT dhr;
+                { tt::AppCall app; dhr = cur->Drop(data, keys, pl, &e); }
                 eff = e;
                 result = FAILED(dhr) ? dhr : DRAGDROP_S_DROP;
             } else {
-                if (cur) cur->DragLeave();
+                if (cur && tt_probe_com_iface(cur, 7, true)) { tt::AppCall app; cur->DragLeave(); }
                 eff = 0;
                 result = DRAGDROP_S_DROP;
             }
@@ -723,9 +761,10 @@ HRESULT wayland_drag(IDropSource_ *source, DWORD ok, DWORD *effect)
             dm(&m);
         }
         if (gaks(0x1B) < 0) escape = true;
-        if (src.cancelled) { source->QueryContinueDrag(FALSE, key_state() & ~MK_LBUTTON); break; }   /* nobody took it */
+        if (src.cancelled) { { tt::AppCall app; source->QueryContinueDrag(FALSE, key_state() & ~MK_LBUTTON); } break; }   /* nobody took it */
         if (src.dropped || src.finished) {   /* released over a target: the source decides, as on Windows */
-            HRESULT q = source->QueryContinueDrag(FALSE, key_state() & ~MK_LBUTTON);
+            HRESULT q;
+            { tt::AppCall app; q = source->QueryContinueDrag(FALSE, key_state() & ~MK_LBUTTON); }
             if (q == DRAGDROP_S_CANCEL || FAILED(q)) break;
             /* the target reads the data now: serve it until dnd_finished (or a cancel) */
             for (int k = 0; k < 1000 && !src.finished && !src.cancelled; k++) {
@@ -736,10 +775,16 @@ HRESULT wayland_drag(IDropSource_ *source, DWORD ok, DWORD *effect)
             if (eff && src.finished && !src.cancelled) { result = DRAGDROP_S_DROP; *effect = eff; }
             break;
         }
-        HRESULT q = source->QueryContinueDrag(escape, key_state() | MK_LBUTTON);   /* the compositor holds the button */
+        HRESULT q;
+        { tt::AppCall app; q = source->QueryContinueDrag(escape, key_state() | MK_LBUTTON); }   /* the compositor holds the button */
         if (q == DRAGDROP_S_CANCEL || FAILED(q)) break;
         DWORD fb = effect_of_action(src.action) & ok;
-        if (fb != last_fb) { last_fb = fb; if (source->GiveFeedback(fb) == DRAGDROP_S_USEDEFAULTCURSORS) set_cursor_for(fb); }
+        if (fb != last_fb) {
+            last_fb = fb;
+            HRESULT fhr;
+            { tt::AppCall app; fhr = source->GiveFeedback(fb); }
+            if (fhr == DRAGDROP_S_USEDEFAULTCURSORS) set_cursor_for(fb);
+        }
         mw(0, nullptr, FALSE, 20, 0x04FF);
     }
     return result;
@@ -799,13 +844,14 @@ static WINAPI HRESULT tt_RegisterDragDrop(HWND h, tt::IUnknown *target)
     if (!tt_window_get(h)) return DRAGDROP_E_INVALIDHWND;
     if (!tt_ole_dragdrop_ready()) return E_OUTOFMEMORY;   /* CoInitialize is not enough, as on Windows */
     if (tt_com_apartment() < 0) return (HRESULT)0x800401F0 /* CO_E_NOTINITIALIZED */;
+    if (!tt_probe_com_iface(target, 3, true)) return E_INVALIDARG;
     {
         tt::ScopedLock l(drop_lock);
         for (auto &d : drop_targets) if (d.first == h) return DRAGDROP_E_ALREADYREGISTERED;
     }
-    target->AddRef();
+    { tt::AppCall app; target->AddRef(); }
     DropBox *box = new (std::nothrow) DropBox((IDropTarget_ *)target);
-    if (!box) { target->Release(); return E_OUTOFMEMORY; }
+    if (!box) { tt::com_release_safe(target); return E_OUTOFMEMORY; }
     bool dup = false;
     {
         tt::ScopedLock l(drop_lock);
@@ -833,7 +879,8 @@ static WINAPI HRESULT tt_RevokeDragDrop(HWND h)
 static WINAPI HRESULT tt_DoDragDrop(IDataObject_ *data, IDropSource_ *source, DWORD ok, DWORD *effect)
 {
     if (!tt_ole_initialized()) return (HRESULT)0x800401F0 /* CO_E_NOTINITIALIZED */;
-    if (!data || !source || !effect) return E_INVALIDARG;
+    if (!data || !source || !effect || !tt_mem_writable(effect, sizeof(*effect))) return E_INVALIDARG;
+    if (!tt_probe_com_iface(data, 9, true) || !tt_probe_com_iface(source, 5, true)) return E_INVALIDARG;
     *effect = 0;
     {
         tt::ScopedLock l(drop_lock);
@@ -850,7 +897,7 @@ static WINAPI HRESULT tt_DoDragDrop(IDataObject_ *data, IDropSource_ *source, DW
         tt::ScopedLock l(drop_lock);
         for (size_t i = 0; i < drag_images.size(); i++) if (drag_images[i].data == data) { img = std::move(drag_images[i]); img.data = nullptr; gone = forget_image_locked(i); break; }
     }
-    if (gone) gone->Release();
+    if (gone) tt::com_release_safe(gone);
     tt_drag_icon icon = { img.w, img.h, (int)img.hot.x, (int)img.hot.y, img.px.empty() ? nullptr : img.px.data() };
     if (!mimes.empty() && tt_wl_drag_start(mimes, actions_of_effect(ok), src_callback, icon.px ? &icon : nullptr)) { src.wayland = true; return wayland_drag(source, ok, effect); }
     return local_drag(data, source, ok, effect);
@@ -936,12 +983,13 @@ struct DragHelper final : tt::Com<DragHelper, IDragSourceHelper2_> {
     /* the image goes with the data object to its DoDragDrop; the bitmap is ours (deleted) on success */
     HRESULT WINAPI InitializeFromBitmap(SHDRAGIMAGE_ *img, IDataObject_ *data) override
     {
-        if (!img || !data) return E_INVALIDARG;
+        if (!img || !data || !tt_mem_readable(img, sizeof(*img)) || !tt_probe_com_iface(data, 3, true)) return E_INVALIDARG;
         drag_image d = {};
         if (!bitmap_pixels(img->bmp, img->key, &d.w, &d.h, d.px)) return E_FAIL;
         d.hot = img->offset;
         fit_drag_image(d);
-        data->AddRef(); d.data = data;
+        { tt::AppCall app; data->AddRef(); }
+        d.data = data;
         IDataObject_ *gone[2] = {};
         {
             tt::ScopedLock l(drop_lock);
@@ -949,14 +997,14 @@ struct DragHelper final : tt::Com<DragHelper, IDragSourceHelper2_> {
             if (drag_images.size() >= 8) gone[1] = forget_image_locked(0);   /* images never dragged: the oldest goes */
             drag_images.push_back(std::move(d));
         }
-        for (IDataObject_ *g : gone) if (g) g->Release();
+        for (IDataObject_ *g : gone) if (g) tt::com_release_safe(g);
         api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject")(img->bmp);
         return S_OK;
     }
     /* the window draws its own image: DI_GETDRAGIMAGE ("ShellGetDragImage") */
     HRESULT WINAPI InitializeFromWindow(HWND h, POINT *pt, IDataObject_ *data) override
     {
-        if (!data) return E_INVALIDARG;
+        if (!data || !tt_probe_com_iface(data, 3, true)) return E_INVALIDARG;
         if (!h || !tt_window_get(h)) return E_FAIL;
         UINT msg = api<UINT (WINAPI *)(const WCHAR *)>("user32", "RegisterWindowMessageW")((const WCHAR *)u"ShellGetDragImage");
         SHDRAGIMAGE_ img = {};
