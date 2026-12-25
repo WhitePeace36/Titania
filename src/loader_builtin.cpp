@@ -1465,9 +1465,14 @@ static void *builtin_lookup_uncached(const char *dll, const char *lname, const c
  * Win11 rejects names with file extensions (".dll", ".fake") in IsApiSetImplemented and PresenceEx. */
 static WINAPI BOOL tt_IsApiSetImplemented(const char *name)
 {
-    if (!name || strchr(name, '.')) return FALSE;
+    size_t len = 0;
+    if (!name || !tt_safe_cstrnlen(name, 256, &len)) return FALSE;
+    char copy[256];
+    memcpy(copy, name, len);
+    copy[len] = 0;
+    if (memchr(copy, '.', len)) return FALSE;
     char lname[128];
-    base_name_lower(name, lname, sizeof lname, false);
+    base_name_lower(copy, lname, sizeof lname, false);
     if ((strncmp(lname, "api-", 4) && strncmp(lname, "ext-", 4)) || !contract_suffix(lname)) return FALSE;
     return apiset_resolve_host(lname) != nullptr;
 }

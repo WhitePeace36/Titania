@@ -961,7 +961,7 @@ static inline bool region_can_merge(const region &a, const region &b)
 {
     return a.base + a.size == b.base && a.alloc_base == b.alloc_base &&
            a.prot == b.prot && a.type == b.type && a.alloc_prot == b.alloc_prot &&
-           a.state == b.state && a.flags == b.flags;
+           a.state == b.state && a.flags == b.flags && a.awe_gen == b.awe_gen;
 }
 static region_node *region_merge_prev(region_node *n)
 {
@@ -1008,18 +1008,18 @@ static void region_set(uint8_t *a, size_t len, DWORD prot, DWORD state, uint16_t
         }
         if (rb < a && re > end) {
             rput(n->r.size, (size_t)(a - rb));
-            region_insert((region){ a, r.alloc_base, (size_t)(end - a), prot, r.type, r.alloc_prot, ns, nf });
-            region_insert((region){ end, r.alloc_base, (size_t)(re - end), r.prot, r.type, r.alloc_prot, r.state, r.flags });
+            region_insert((region){ a, r.alloc_base, (size_t)(end - a), prot, r.type, r.alloc_prot, ns, nf, r.awe_gen });
+            region_insert((region){ end, r.alloc_base, (size_t)(re - end), r.prot, r.type, r.alloc_prot, r.state, r.flags, r.awe_gen });
             return;
         } else if (rb < a) {
             rput(n->r.size, (size_t)(a - rb));
-            last_mod = region_merge_prev(region_insert((region){ a, r.alloc_base, (size_t)(re - a), prot, r.type, r.alloc_prot, ns, nf }));
+            last_mod = region_merge_prev(region_insert((region){ a, r.alloc_base, (size_t)(re - a), prot, r.type, r.alloc_prot, ns, nf, r.awe_gen }));
         } else if (re > end) {
             rput(n->r.size, (size_t)(end - rb));
             rput(n->r.prot, prot);
             rput(n->r.state, ns);
             rput(n->r.flags, nf);
-            region_insert((region){ end, r.alloc_base, (size_t)(re - end), r.prot, r.type, r.alloc_prot, r.state, r.flags });
+            region_insert((region){ end, r.alloc_base, (size_t)(re - end), r.prot, r.type, r.alloc_prot, r.state, r.flags, r.awe_gen });
             region_merge_prev(n);
             return;
         } else {
@@ -2575,7 +2575,7 @@ static void region_carve(uint8_t *a, size_t len)
         uint8_t *rb = r.base, *re = r.base + r.size;
         if (rb < a && re > end) {
             rput(n->r.size, (size_t)(a - rb));
-            region_insert((region){ end, r.alloc_base, (size_t)(re - end), r.prot, r.type, r.alloc_prot, r.state, r.flags });
+            region_insert((region){ end, r.alloc_base, (size_t)(re - end), r.prot, r.type, r.alloc_prot, r.state, r.flags, r.awe_gen });
             break;
         } else if (rb < a) {
             rput(n->r.size, (size_t)(a - rb));

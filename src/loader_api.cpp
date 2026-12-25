@@ -2728,17 +2728,18 @@ static WINAPI HANDLE tt_LoadResource(HMODULE h, HANDLE res)
     uint8_t *base = res_image(h, &size);
     if (!base) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return NULL; }
     if (!pe_readable_range(res, sizeof(RES_DATA))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return NULL; }
-    const RES_DATA *d = (const RES_DATA *)res;
+    RES_DATA ent = {};
+    memcpy(&ent, res, sizeof ent);
     bool raw_file = (((uintptr_t)h & 3u) == 1u);
     if ((uintptr_t)res < (uintptr_t)base || (uintptr_t)res - (uintptr_t)base >= size) {
         HMODULE real_h = h ? h : (tt_main_module ? (HMODULE)tt_main_module->base : NULL);
         uint8_t *ab = nullptr; size_t asz = 0; bool araw = false;
         if (tt_alt_res_find_entry(real_h, res, &ab, &asz, &araw)) { base = ab; size = asz; raw_file = araw; }
     }
-    size_t data_off = d->OffsetToData;
+    size_t data_off = ent.OffsetToData;
     if (raw_file) {
-        if (!res_rva_to_off(base, size, d->OffsetToData, d->Size, &data_off)) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return NULL; }
-    } else if (!rva_in(size, d->OffsetToData, d->Size)) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return NULL; }
+        if (!res_rva_to_off(base, size, ent.OffsetToData, ent.Size, &data_off)) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return NULL; }
+    } else if (!rva_in(size, ent.OffsetToData, ent.Size)) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return NULL; }
     return base + data_off;
 }
 
@@ -2814,14 +2815,32 @@ static WINAPI BOOL tt_EnumResourceLanguagesW(HMODULE h, LPCWSTR type, LPCWSTR na
     tt_set_last_error(0);   /* Windows 26100 clears LastError here (oracle p13.res.enum_langs), not in Types/Names */
     return TRUE;
 }
-/* the ANSI variants pass UTF-8 strings */
-namespace { struct enum_a_ctx { void *fn; LONG_PTR p; }; }
-static char *res_id_a(LPCWSTR id) { return (uintptr_t)id >> 16 ? tt_w2acp(id, -1) : (char *)id; }
-static void res_id_a_free(LPCWSTR id, char *s) { if ((uintptr_t)id >> 16) free(s); }
+/* the ANSI variants pass UTF-8 strings; active temp allocations are tracked on enum_a_ctx so SEH unwinds in enum_guarded cannot leak them */
+namespace { struct enum_a_ctx { void *fn; LONG_PTR p; char *a1; char *a2; }; }
+static char *res_id_a(LPCWSTR id, char **owned)
+{
+    if (!((uintptr_t)id >> 16)) return (char *)id;
+    char *s = tt_w2acp(id, -1);
+    *owned = s;
+    return s;
+}
+static void res_id_a_drop(char **owned) { free(*owned); *owned = nullptr; }
 static WINAPI BOOL types_a_thunk(HMODULE h, LPWSTR t, LONG_PTR p)
-{ enum_a_ctx *c = (enum_a_ctx *)p; char *a = res_id_a(t); BOOL r = ((BOOL (WINAPI *)(HMODULE, LPSTR, LONG_PTR))c->fn)(h, a, c->p); res_id_a_free(t, a); return r; }
+{
+    enum_a_ctx *c = (enum_a_ctx *)p;
+    char *a = res_id_a(t, &c->a1);
+    BOOL r = ((BOOL (WINAPI *)(HMODULE, LPSTR, LONG_PTR))c->fn)(h, a, c->p);
+    res_id_a_drop(&c->a1);
+    return r;
+}
 static WINAPI BOOL names_a_thunk(HMODULE h, LPCWSTR t, LPWSTR n, LONG_PTR p)
-{ enum_a_ctx *c = (enum_a_ctx *)p; char *ta = res_id_a(t), *na = res_id_a(n); BOOL r = ((BOOL (WINAPI *)(HMODULE, LPCSTR, LPSTR, LONG_PTR))c->fn)(h, ta, na, c->p); res_id_a_free(t, ta); res_id_a_free(n, na); return r; }
+{
+    enum_a_ctx *c = (enum_a_ctx *)p;
+    char *ta = res_id_a(t, &c->a1), *na = res_id_a(n, &c->a2);
+    BOOL r = ((BOOL (WINAPI *)(HMODULE, LPCSTR, LPSTR, LONG_PTR))c->fn)(h, ta, na, c->p);
+    res_id_a_drop(&c->a1); res_id_a_drop(&c->a2);
+    return r;
+}
 static WCHAR *res_id_w(LPCSTR id, bool *faulted)
 {
     if (!((uintptr_t)id >> 16)) return (WCHAR *)id;
@@ -2829,13 +2848,23 @@ static WCHAR *res_id_w(LPCSTR id, bool *faulted)
     return tt_acp2w(id, -1);
 }
 static void res_id_w_free(LPCSTR id, WCHAR *s) { if ((uintptr_t)id >> 16) free(s); }
-static WINAPI BOOL tt_EnumResourceTypesA(HMODULE h, void *fn, LONG_PTR p) { enum_a_ctx c = { fn, p }; return tt_EnumResourceTypesW(h, types_a_thunk, (LONG_PTR)&c); }
+static WINAPI BOOL tt_EnumResourceTypesA(HMODULE h, void *fn, LONG_PTR p)
+{
+    enum_a_ctx c = { fn, p, nullptr, nullptr };
+    BOOL r = tt_EnumResourceTypesW(h, fn ? types_a_thunk : nullptr, (LONG_PTR)&c);
+    res_id_a_drop(&c.a1);
+    return r;
+}
 static WINAPI BOOL tt_EnumResourceNamesA(HMODULE h, LPCSTR type, void *fn, LONG_PTR p)
 {
     bool faulted = false;
-    enum_a_ctx c = { fn, p }; WCHAR *t = res_id_w(type, &faulted);
+    enum_a_ctx c = { fn, p, nullptr, nullptr }; WCHAR *t = res_id_w(type, &faulted);
     if (faulted) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    BOOL r = tt_EnumResourceNamesW(h, t, names_a_thunk, (LONG_PTR)&c); res_id_w_free(type, t); return r;
+    if (((uintptr_t)type >> 16) && !t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    BOOL r = tt_EnumResourceNamesW(h, t, fn ? names_a_thunk : nullptr, (LONG_PTR)&c);
+    res_id_a_drop(&c.a1); res_id_a_drop(&c.a2);
+    res_id_w_free(type, t);
+    return r;
 }
 /* the Ex variants: flags RESOURCE_ENUM_LN (1) / RESOURCE_ENUM_MUI (2) / RESOURCE_ENUM_VALIDATE (8),
  * a language filter (0 = every language); builtin modules have no MUI satellites, so a MUI-only
@@ -2858,17 +2887,21 @@ static WINAPI BOOL tt_EnumResourceLanguagesExW(HMODULE h, LPCWSTR type, LPCWSTR 
 }
 static WINAPI BOOL langs_a_thunk(HMODULE h, LPCWSTR t, LPCWSTR n, WORD l, LONG_PTR p)
 {
-    enum_a_ctx *c = (enum_a_ctx *)p; char *ta = res_id_a(t), *na = res_id_a(n);
+    enum_a_ctx *c = (enum_a_ctx *)p; char *ta = res_id_a(t, &c->a1), *na = res_id_a(n, &c->a2);
     BOOL r = ((BOOL (WINAPI *)(HMODULE, LPCSTR, LPCSTR, WORD, LONG_PTR))c->fn)(h, ta, na, l, c->p);
-    res_id_a_free(t, ta); res_id_a_free(n, na); return r;
+    res_id_a_drop(&c->a1); res_id_a_drop(&c->a2); return r;
 }
 static WINAPI BOOL tt_EnumResourceLanguagesExA(HMODULE h, LPCSTR type, LPCSTR name, void *fn, LONG_PTR p, DWORD flags, WORD lang)
 {
     bool faulted = false;
-    enum_a_ctx c = { fn, p }; WCHAR *t = res_id_w(type, &faulted), *n = res_id_w(name, &faulted);
+    enum_a_ctx c = { fn, p, nullptr, nullptr }; WCHAR *t = res_id_w(type, &faulted), *n = res_id_w(name, &faulted);
     if (faulted) { res_id_w_free(type, t); res_id_w_free(name, n); tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if ((((uintptr_t)type >> 16) && !t) || (((uintptr_t)name >> 16) && !n)) {
+        res_id_w_free(type, t); res_id_w_free(name, n); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
+    }
     BOOL r = tt_EnumResourceLanguagesExW(h, t, n, fn ? langs_a_thunk : nullptr, (LONG_PTR)&c, flags, lang);
     DWORD e = tt_get_last_error();
+    res_id_a_drop(&c.a1); res_id_a_drop(&c.a2);
     res_id_w_free(type, t); res_id_w_free(name, n);
     tt_set_last_error(e);
     return r;
@@ -2883,7 +2916,8 @@ static WINAPI DWORD tt_SizeofResource(HMODULE h, HANDLE res)
     uint8_t *base = res_image(h, &img_size);
     if (!base) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return 0; }
     if (!pe_readable_range(res, sizeof(RES_DATA))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
-    const RES_DATA *d = (const RES_DATA *)res;
+    RES_DATA ent = {};
+    memcpy(&ent, res, sizeof ent);
     bool raw_file = (((uintptr_t)h & 3u) == 1u);
     if ((uintptr_t)res < (uintptr_t)base || (uintptr_t)res - (uintptr_t)base >= img_size) {
         HMODULE real_h = h ? h : (tt_main_module ? (HMODULE)tt_main_module->base : NULL);
@@ -2891,9 +2925,9 @@ static WINAPI DWORD tt_SizeofResource(HMODULE h, HANDLE res)
         if (tt_alt_res_find_entry(real_h, res, &ab, &asz, &araw)) { base = ab; img_size = asz; raw_file = araw; }
     }
     if (raw_file) {
-        if (!res_rva_to_off(base, img_size, d->OffsetToData, d->Size, nullptr)) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return 0; }
-    } else if (!rva_in(img_size, d->OffsetToData, d->Size)) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return 0; }
-    return d->Size;
+        if (!res_rva_to_off(base, img_size, ent.OffsetToData, ent.Size, nullptr)) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return 0; }
+    } else if (!rva_in(img_size, ent.OffsetToData, ent.Size)) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return 0; }
+    return ent.Size;
 }
 static WINAPI BOOL tt_FreeResource(HANDLE h)
 {

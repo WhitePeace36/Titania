@@ -19,9 +19,9 @@ bool tt_loader::export_dir_ok(const uint8_t *base, size_t size, const IMAGE_DATA
 {
     if (!rva_in(size, dd->VirtualAddress, sizeof(IMAGE_EXPORT_DIRECTORY))) return false;
     const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)(base + dd->VirtualAddress);
-    return rva_in(size, ed->AddressOfFunctions, (uint64_t)ed->NumberOfFunctions * 4) &&
-           rva_in(size, ed->AddressOfNames, (uint64_t)ed->NumberOfNames * 4) &&
-           rva_in(size, ed->AddressOfNameOrdinals, (uint64_t)ed->NumberOfNames * 2);
+    return (!ed->NumberOfFunctions || rva_in(size, ed->AddressOfFunctions, (uint64_t)ed->NumberOfFunctions * 4)) &&
+           (!ed->NumberOfNames || (rva_in(size, ed->AddressOfNames, (uint64_t)ed->NumberOfNames * 4) &&
+                                   rva_in(size, ed->AddressOfNameOrdinals, (uint64_t)ed->NumberOfNames * 2)));
 }
 
 /* A protection may have closed the pages of its DLL's header or export tables, or written over them, and the loader reads them
@@ -46,15 +46,17 @@ static inline __attribute__((always_inline)) bool read_export_dir(const tt_modul
         !tt_peek_u32(&oh->DataDirectory[DIR_EXPORT].Size, &d->size)) return export_unreadable(true), false;
     if (!n || !d->size) d->at = 0;
     if (!d->at || d->at + (uint64_t)sizeof(IMAGE_EXPORT_DIRECTORY) > size) return true;
+    if ((uint64_t)d->size > size - d->at) d->size = (uint32_t)(size - d->at);
     const IMAGE_EXPORT_DIRECTORY *p = (const IMAGE_EXPORT_DIRECTORY *)(const void *)(base + d->at);
     /* one table after the other: few values at a time, this is on the way of every GetProcAddress */
     auto inside = [size](uint32_t at, uint64_t len) { return at + len <= size; };   /* (a sum of 32 and 34 bits) */
-    if (!tt_peek_u32(&p->NumberOfNames, &n) || !tt_peek_u32(&p->AddressOfNames, &d->names) || (names && !tt_peek_u32(&p->AddressOfNameOrdinals, &d->ords)))
+    if (!tt_peek_u32(&p->NumberOfNames, &n) || (n && !tt_peek_u32(&p->AddressOfNames, &d->names)) ||
+        (names && n && !tt_peek_u32(&p->AddressOfNameOrdinals, &d->ords)))
         return export_unreadable(false), false;
-    if (!inside(d->names, (uint64_t)n * 4) || (names && !inside(d->ords, (uint64_t)n * 2))) return true;
+    if (n && (!inside(d->names, (uint64_t)n * 4) || (names && !inside(d->ords, (uint64_t)n * 2)))) return true;
     uint32_t nf;
     if (!tt_peek_u32(&p->NumberOfFunctions, &nf) || !tt_peek_u32(&p->AddressOfFunctions, &d->funcs)) return export_unreadable(false), false;
-    if (!inside(d->funcs, (uint64_t)nf * 4)) return true;
+    if (nf && !inside(d->funcs, (uint64_t)nf * 4)) return true;
     if (!tt_peek_u32(&p->Base, &d->base)) return export_unreadable(false), false;
     d->nnames = n;
     d->nfuncs = nf;
@@ -94,14 +96,15 @@ static inline __attribute__((always_inline)) int export_at(const tt_module *m, c
     if (idx >= d.nfuncs) return 0;
     if (!tt_peek_u32(m->base + d.funcs + (size_t)idx * 4, &v)) return export_unreadable(false);
     *f = v;
-    *forwarder = v - d.at < d.size;
+    *forwarder = v >= d.at && v - d.at < d.size;
     return v != 0;
 }
 int tt_loader::native_export_ord(const tt_module *m, WORD ordinal, uint32_t *f, bool *forwarder)
 {
     export_dir d;
     if (!read_export_dir(m, &d, false)) return -1;
-    return export_at(m, d, ordinal - d.base, f, forwarder);
+    if ((uint32_t)ordinal < d.base) return 0;
+    return export_at(m, d, (uint32_t)ordinal - d.base, f, forwarder);
 }
 int tt_loader::native_export(const tt_module *m, const char *name, int hint, uint32_t *f, bool *forwarder)
 {
@@ -336,6 +339,8 @@ static const char *image_cache_dir(void)
         mkdir(d, 0700);
         strncat(d, "/images", sizeof d - strlen(d) - 1);
         mkdir(d, 0700);
+        struct statvfs vs;
+        if (statvfs(d, &vs) || (vs.f_flag & ST_NOEXEC)) return NULL;
         return strdup(d);
     }();
     return dir;
@@ -423,17 +428,17 @@ static void *image_cache_keep(void *arg)
     return NULL;
 }
 
-/* map the image at base from its cache entry (creating it); false: copy as before */
-static bool image_cache_map(const char *path, int src, const struct stat *st, const uint8_t *file, uint8_t *base, size_t size,
-                            size_t hdr, const img_sec *secs, int nsec)
+/* map the image at base from its cache entry (creating it); 1: mapped, 0: copy as before, -1: base lost */
+static int image_cache_map(const char *path, int src, const struct stat *st, const uint8_t *file, uint8_t *base, size_t size,
+                           size_t hdr, const img_sec *secs, int nsec)
 {
     const char *e = getenv("TITANIA_IMAGE_CACHE");
-    if (e && !strcmp(e, "0")) return false;
+    if (e && !strcmp(e, "0")) return 0;
     const char *mn = getenv("TITANIA_IMAGE_CACHE_MIN");
     size_t min = mn ? (size_t)strtoull(mn, NULL, 0) : (size_t)1 << 20;
-    if (size < min) return false;
+    if (size < min) return 0;
     const char *dir = image_cache_dir();
-    if (!dir) return false;
+    if (!dir) return 0;
     char real[4096];
     if (!realpath(path, real)) snprintf(real, sizeof real, "%s", path);
     uint64_t h = TT_FNV1A_64_OFFSET;
@@ -449,7 +454,7 @@ static bool image_cache_map(const char *path, int src, const struct stat *st, co
     const uint64_t kept_hash = h;
     if (!kept) {
         char boot[37];
-        if (!tt_ctime_proof(src, *st) || !tt_boot_id(boot)) return false;
+        if (!tt_ctime_proof(src, *st) || !tt_boot_id(boot)) return 0;
         mix(boot, sizeof boot);
         snprintf(name, sizeof name, "%s/%016llx.new", dir, (unsigned long long)h);
         fd = image_cache_open(name, size);
@@ -459,7 +464,7 @@ static bool image_cache_map(const char *path, int src, const struct stat *st, co
         int t = open(dir, O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
         char tmpname[4300] = "";
         if (t < 0) { snprintf(tmpname, sizeof tmpname, "%s/.tmp-XXXXXX", dir); t = mkostemp(tmpname, O_CLOEXEC); }
-        if (t < 0) return false;
+        if (t < 0) return 0;
         bool ok = ftruncate(t, (off_t)size) == 0;
         size_t fsize = (size_t)st->st_size;
         if (ok && hdr) {
@@ -483,13 +488,15 @@ static bool image_cache_map(const char *path, int src, const struct stat *st, co
         if (!ok) {
             if (tmpname[0]) unlink(tmpname);
             close(t);
-            return false;
+            return 0;
         }
         fd = t;   /* the same contents, whichever name won */
         const char *cm = getenv("TITANIA_IMAGE_CACHE_MB");
         image_cache_trim(dir, (cm ? strtoull(cm, NULL, 0) : 4096ull) << 20);
         TT_TRACE("image cache: %s laid out as %s\n", path, name);
     }
+    struct statvfs vs;
+    if (fstatvfs(fd, &vs) || (vs.f_flag & ST_NOEXEC)) { close(fd); return 0; }
     if (!kept)
         if (img_job *job = (img_job *)malloc(sizeof *job)) {
             *job = { dir, h, kept_hash };
@@ -498,9 +505,24 @@ static bool image_cache_map(const char *path, int src, const struct stat *st, co
             if (pthread_create(&t, &a, image_cache_keep, job)) free(job);
             pthread_attr_destroy(&a);
         }
-    void *m = mmap(base, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, 0);
+    static const bool test_mapfail = [] {
+        const char *th = getenv("TITANIA_TEST_HOOKS"), *tf = getenv("TITANIA_TEST_IMGCACHE_MAPFAIL");
+        return th && !strcmp(th, "1") && tf && !strcmp(tf, "1");
+    }();
+    void *m;
+    if (__builtin_expect(test_mapfail, 0)) { munmap(base, size); m = MAP_FAILED; }
+    else m = mmap(base, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, 0);
     close(fd);
-    return m == base;
+    if (m != base) {   /* failed MAP_FIXED may have unmapped [base, base+size): restore anonymous RW before caller memcpy */
+        if (m != MAP_FAILED) munmap(m, size);
+        void *a = mmap(base, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        if (a != base) {
+            if (a != MAP_FAILED) munmap(a, size);
+            return -1;
+        }
+        return 0;
+    }
+    return 1;
 }
 
 /* the part of a PE file the loader reads: up to the end of the headers or of the last section's raw data,
@@ -785,7 +807,9 @@ tt_module *tt_loader::map_pe(const char *path, DWORD *err)
         if (len) secs.push_back({ sec[i].VirtualAddress, off, len });
     }
     size_t hdr_len = std::min<size_t>(oh->SizeOfHeaders, (size_t)st.st_size);   /* the rest of SizeOfHeaders: zeros */
-    if (!image_cache_map(path, fd, &st, file, base, size, hdr_len, secs.data(), (int)secs.size())) {
+    int cached = image_cache_map(path, fd, &st, file, base, size, hdr_len, secs.data(), (int)secs.size());
+    if (cached < 0) { tt_vm_unmap(base, size); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
+    if (!cached) {
         memcpy(base, file, hdr_len);
         for (const img_sec &x : secs) memcpy(base + x.va, file + x.off, x.len);
     }
