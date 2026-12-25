@@ -3814,7 +3814,6 @@ static HRESULT dp4_receive_impl(DP4Obj *s, DWORD *pFrom, DWORD *pTo, DWORD flags
         want_to = *pTo;
     }
     DWORD have = *psz;
-    if (buf && have > 0 && !tt_mem_writable(buf, have)) return E_POINTER;
     DP4Obj::Msg msg_copy{};
     DWORD need = 0;
     bool too_small = false;
@@ -3841,7 +3840,13 @@ static HRESULT dp4_receive_impl(DP4Obj *s, DWORD *pFrom, DWORD *pTo, DWORD flags
     }
     *psz = need;
     if (too_small) return DPERR_BUFFERTOOSMALL_;
-    if (need > 0 && !tt_mem_writable(buf, need)) return E_POINTER;
+    if (need > 0 && !tt_mem_writable(buf, need)) {
+        if (!peek_only) {
+            tt::ScopedLock l(s->mtx);
+            s->inbox.insert(s->inbox.begin(), std::move(msg_copy));
+        }
+        return E_POINTER;
+    }
     if (pFrom && tt_mem_writable(pFrom, 4)) *pFrom = msg_copy.from;
     if (pTo && tt_mem_writable(pTo, 4)) *pTo = msg_copy.to;
     if (need > 0) dp4_msg_serialize_into(msg_copy, ansi, buf);

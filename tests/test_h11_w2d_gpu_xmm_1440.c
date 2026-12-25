@@ -332,6 +332,45 @@ static DWORD WINAPI kmt_signal_thread(void *arg)
     return 0;
 }
 
+struct kmt_rw_stress_arg {
+    kmt_fn pQAI, pScan, pWait, pCreSync, pDesSync;
+    UINT hAd, hDev, hSync;
+    volatile LONG stop;
+    volatile LONG ops;
+};
+static DWORD WINAPI kmt_rw_reader_thread(void *arg)
+{
+    struct kmt_rw_stress_arg *a = (struct kmt_rw_stress_arg *)arg;
+    while (!a->stop) {
+        DWORD atype = 0;
+        KMT_QUERYADAPTERINFO_ qai = { a->hAd, 15, &atype, sizeof(atype) };
+        a->pQAI(&qai);
+        KMT_GETSCANLINE_ sl = { a->hAd, 0, FALSE, 0 };
+        a->pScan(&sl);
+        UINT64 wv = 1;
+        KMT_WAIT_CPU_ wc = { a->hDev, 1, &a->hSync, &wv, NULL, 0 };
+        a->pWait(&wc);
+        InterlockedIncrement(&a->ops);
+    }
+    return 0;
+}
+static DWORD WINAPI kmt_rw_writer_thread(void *arg)
+{
+    struct kmt_rw_stress_arg *a = (struct kmt_rw_stress_arg *)arg;
+    while (!a->stop) {
+        KMT_CREATESYNC2_ cs;
+        memset(&cs, 0, sizeof(cs));
+        cs.hDevice = a->hDev; cs.Info.Type = 5;
+        cs.Info.MonitoredFence.InitialFenceValue = 1;
+        if (a->pCreSync(&cs) == 0 && cs.hSyncObject) {
+            KMT_DESTROYSYNC_ ds = { cs.hSyncObject };
+            a->pDesSync(&ds);
+        }
+        InterlockedIncrement(&a->ops);
+    }
+    return 0;
+}
+
 static XMM_TEST_FN void test_d3dkmt(void)
 {
     HMODULE gdi = LoadLibraryA("gdi32.dll");
@@ -473,6 +512,27 @@ static XMM_TEST_FN void test_d3dkmt(void)
     vb2.hAdapter = hAd; vb2.hDevice = hDev; vb2.VidPnSourceId = 0; vb2.NumObjects = 0;
     XMM_CHECK("D3DKMTWaitForVerticalBlankEvent2", st = pVbl2(&vb2));
     CHECK(st == 0, "WaitForVerticalBlankEvent2 st=%#lx", (unsigned long)st);
+
+    /* KmtFastRwLock concurrent reader + writer stress (would deadlock on first contention before fix) */
+    {
+        KMT_CREATESYNC2_ cs;
+        memset(&cs, 0, sizeof(cs));
+        cs.hDevice = hDev; cs.Info.Type = 5; cs.Info.MonitoredFence.InitialFenceValue = 1;
+        if (pCreSync(&cs) == 0 && cs.hSyncObject) {
+            struct kmt_rw_stress_arg rw = { pQAI, pScan, pWait, pCreSync, pDesSync, hAd, hDev, cs.hSyncObject, 0, 0 };
+            HANDLE r1 = CreateThread(NULL, 0, kmt_rw_reader_thread, &rw, 0, NULL);
+            HANDLE r2 = CreateThread(NULL, 0, kmt_rw_reader_thread, &rw, 0, NULL);
+            HANDLE w1 = CreateThread(NULL, 0, kmt_rw_writer_thread, &rw, 0, NULL);
+            Sleep(120);
+            InterlockedExchange(&rw.stop, 1);
+            HANDLE hs[3] = { r1, r2, w1 };
+            DWORD wr = WaitForMultipleObjects(3, hs, TRUE, 3000);
+            CHECK(wr == WAIT_OBJECT_0 && rw.ops > 10, "KmtFastRwLock rw stress wr=%lu ops=%ld", (unsigned long)wr, (long)rw.ops);
+            CloseHandle(r1); CloseHandle(r2); CloseHandle(w1);
+            KMT_DESTROYSYNC_ ds = { cs.hSyncObject };
+            pDesSync(&ds);
+        }
+    }
 
     if (hDev) { KMT_DESTROYDEVICE_ dd = { hDev }; pDesDev(&dd); }
     for (ULONG i = 0; i < ea.NumAdapters; i++) {
@@ -693,6 +753,93 @@ static void test_dplay(void)
             HRESULT hr = pEnumA(dp_enum_cb, NULL);
             CHECK(hr == S_OK && g_dp_enum_hits >= 1, "H11G-10 DirectPlayEnumerateA hr=%#lx hits=%d", (unsigned long)hr, g_dp_enum_hits);
         }
+        /* dp4_receive_impl regression: bad buf on uninitialized/empty inbox + page-end buf with oversized *psz */
+        pfn_DllGetClassObject pGCO4 = (pfn_DllGetClassObject)GetProcAddress(dpx, "DllGetClassObject");
+        static const GUID kCLSID_DP  = { 0xd1eb6d20, 0x8923, 0x11d0, { 0x9d,0x97,0x00,0xa0,0xc9,0x0a,0x43,0xcb } };
+        static const GUID kIID_DP4A  = { 0x0ab1c531, 0x4745, 0x11d1, { 0xa7,0xa1,0x00,0x00,0xf8,0x03,0xab,0xfc } };
+        static const GUID kSP_TCPIP  = { 0x36e95ee0, 0x8577, 0x11cf, { 0x96,0x0c,0x00,0x80,0xc7,0x53,0x4e,0x82 } };
+        typedef struct DP4A_ DP4A_;
+        typedef struct {
+            void *qi, *addref;
+            ULONG   (WINAPI *Release)(DP4A_ *);
+            void *addp2g, *close_fn, *cregrp;
+            HRESULT (WINAPI *CreatePlayer)(DP4A_ *, DWORD *, void *, HANDLE, void *, DWORD, DWORD);
+            void *delfg, *desg, *desp, *engp, *eng, *enp, *ens, *gcaps, *ggd, *ggn, *gmc, *gpa, *gpc, *gpd, *gpn, *gsd;
+            HRESULT (WINAPI *Initialize)(DP4A_ *, const GUID *);
+            HRESULT (WINAPI *Open)(DP4A_ *, const void *, DWORD);
+            HRESULT (WINAPI *Receive)(DP4A_ *, DWORD *, DWORD *, DWORD, void *, DWORD *);
+            HRESULT (WINAPI *Send)(DP4A_ *, DWORD, DWORD, DWORD, void *, DWORD);
+        } DP4AVtbl_;
+        struct DP4A_ { const DP4AVtbl_ *lpVtbl; };
+        IClassFactory *cf4 = NULL;
+        DP4A_ *dp4 = NULL;
+        if (pGCO4 && pGCO4(&kCLSID_DP, &IID_IClassFactory, (void **)&cf4) == S_OK && cf4) {
+            IClassFactory_CreateInstance(cf4, NULL, &kIID_DP4A, (void **)&dp4);
+            IClassFactory_Release(cf4);
+        }
+        CHECK(dp4 != NULL, "IDirectPlay4A created");
+        if (dp4) {
+            DWORD from = 0, to = 0, sz = 4096;
+            const HRESULT DPERR_UNINIT = (HRESULT)0x88770140u;
+            const HRESULT DPERR_NOMSG  = (HRESULT)0x887700BEu;
+            /* Uninitialized + bad buf must return DPERR_UNINITIALIZED, not E_POINTER */
+            HRESULT hr = dp4->lpVtbl->Receive(dp4, &from, &to, 0, (void *)(uintptr_t)0x1000, &sz);
+            CHECK(hr == DPERR_UNINIT, "dp4 Receive uninit+badbuf hr=%#lx", (unsigned long)hr);
+
+            hr = dp4->lpVtbl->Initialize(dp4, &kSP_TCPIP);
+            CHECK(hr == S_OK, "dp4 Initialize hr=%#lx", (unsigned long)hr);
+            /* Empty inbox + bad buf must return DPERR_NOMESSAGES, not E_POINTER */
+            hr = dp4->lpVtbl->Receive(dp4, &from, &to, 0, (void *)(uintptr_t)0x1000, &sz);
+            CHECK(hr == DPERR_NOMSG, "dp4 Receive empty+badbuf hr=%#lx", (unsigned long)hr);
+
+            /* Open session + create player + send self message */
+            typedef struct {
+                DWORD dwSize, dwFlags;
+                GUID guidInstance, guidApplication;
+                DWORD dwMaxPlayers, dwCurrentPlayers;
+                void *lpszSessionNameA, *lpszPasswordA;
+                DWORD dwReserved1, dwReserved2, dwUser1, dwUser2, dwUser3, dwUser4;
+            } DPSDESC2_;
+            DPSDESC2_ sd;
+            memset(&sd, 0, sizeof(sd));
+            sd.dwSize = sizeof(sd);
+            sd.guidApplication = kCLSID_DP;
+            sd.dwMaxPlayers = 4;
+            hr = dp4->lpVtbl->Open(dp4, &sd, 2 /* DPOPEN_CREATE */);
+            CHECK(hr == S_OK, "dp4 Open hr=%#lx", (unsigned long)hr);
+            DWORD pid1 = 0, pid2 = 0;
+            hr = dp4->lpVtbl->CreatePlayer(dp4, &pid1, NULL, NULL, NULL, 0, 0);
+            CHECK(hr == S_OK && pid1 != 0, "dp4 CreatePlayer1 hr=%#lx pid=%lu", (unsigned long)hr, (unsigned long)pid1);
+            hr = dp4->lpVtbl->CreatePlayer(dp4, &pid2, NULL, NULL, NULL, 0, 0);
+            CHECK(hr == S_OK && pid2 != 0 && pid2 != pid1, "dp4 CreatePlayer2 hr=%#lx pid=%lu", (unsigned long)hr, (unsigned long)pid2);
+            /* Drain any system messages so our test payload is at front */
+            BYTE drain[512];
+            for (int k = 0; k < 16; k++) { DWORD dsz = sizeof(drain); if (dp4->lpVtbl->Receive(dp4, &from, &to, 0, drain, &dsz) != S_OK) break; }
+
+            char payload[16] = "DP4_PAGE_END_OK";
+            hr = dp4->lpVtbl->Send(dp4, pid1, pid2, 0, payload, 16);
+            CHECK(hr == S_OK, "dp4 Send pid1->pid2 hr=%#lx", (unsigned long)hr);
+
+            /* 2-page buffer: page 0 RW, page 1 PAGE_NOACCESS; buf = page0 + 4096 - 64 with *psz = 4096 */
+            BYTE *twopg = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (twopg) {
+                DWORD oldp = 0;
+                VirtualProtect(twopg + 4096, 4096, PAGE_NOACCESS, &oldp);
+                /* First: Receive into PAGE_NOACCESS must return E_POINTER and NOT lose the message */
+                sz = 4096;
+                hr = dp4->lpVtbl->Receive(dp4, &from, &to, 0, twopg + 4096, &sz);
+                CHECK(hr == E_POINTER && sz == 16, "dp4 Receive unwritable hr=%#lx sz=%lu", (unsigned long)hr, (unsigned long)sz);
+                /* Next: Receive into page-end buf (64 bytes valid) with oversized *psz=4096 must succeed! */
+                BYTE *endbuf = twopg + 4096 - 64;
+                memset(endbuf, 0, 64);
+                sz = 4096;
+                hr = dp4->lpVtbl->Receive(dp4, &from, &to, 0, endbuf, &sz);
+                CHECK(hr == S_OK && sz == 16 && memcmp(endbuf, payload, 16) == 0,
+                      "dp4 Receive page-end oversized *psz hr=%#lx sz=%lu", (unsigned long)hr, (unsigned long)sz);
+                VirtualFree(twopg, 0, MEM_RELEASE);
+            }
+            dp4->lpVtbl->Release(dp4);
+        }
     }
 }
 
@@ -771,7 +918,69 @@ static void test_d3drm(void)
         D3DRMGROUPINDEX gid = 0;
         hr = IDirect3DRMMesh_AddGroup(mesh, 0x7FFFFFFFu, 0, 3, NULL, &gid);
         CHECK(hr == E_OUTOFMEMORY, "H11G-11 AddGroup(0x7FFFFFFF) hr=%#lx (want E_OUTOFMEMORY)", (unsigned long)hr);
+        /* In-cap AddGroup + SetVertices/GetVertices round-trip via TryVec */
+        unsigned fd[3] = { 0, 1, 2 };
+        hr = IDirect3DRMMesh_AddGroup(mesh, 3, 1, 3, fd, &gid);
+        CHECK(hr == D3DRM_OK && gid == 0, "H11G-11 AddGroup valid hr=%#lx gid=%ld", (unsigned long)hr, (long)gid);
         IDirect3DRMMesh_Release(mesh);
+    }
+
+    /* H11G-11 R1 review #4/#5: TryVec SetVertices/SetNormals growth + off-lock PAGE_NOACCESS race on Frame3::GetSceneFogMethod & RegisterClient */
+    static const GUID kIID_DRM3 = { 0x4516ec83, 0x8f20, 0x11d0, { 0x9b, 0x6d, 0x00, 0x00, 0xc0, 0x78, 0x1b, 0xc3 } };
+    static const GUID kIID_MB3  = { 0x4516ec82, 0x8f20, 0x11d0, { 0x9b, 0x6d, 0x00, 0x00, 0xc0, 0x78, 0x1b, 0xc3 } };
+    static const GUID kIID_FR3  = { 0xff6b7f70, 0xa40e, 0x11d1, { 0x91, 0xf9, 0x00, 0x00, 0xf8, 0x75, 0x8e, 0x66 } };
+    IDirect3DRM3 *drm3 = NULL;
+    if (IDirect3DRM_QueryInterface(drm, &kIID_DRM3, (void **)&drm3) == D3DRM_OK && drm3) {
+        IDirect3DRMMeshBuilder3 *mb3 = NULL;
+        if (IDirect3DRM3_CreateMeshBuilder(drm3, &mb3) == D3DRM_OK && mb3) {
+            D3DVECTOR v_in[4] = { {1,2,3}, {4,5,6}, {7,8,9}, {10,11,12} }, v_out[4];
+            CHECK(IDirect3DRMMeshBuilder3_ReserveSpace(mb3, 16, 16, 4) == D3DRM_OK, "MB3 ReserveSpace(16)");
+            CHECK(IDirect3DRMMeshBuilder3_SetVertices(mb3, 0, 4, v_in) == D3DRM_OK, "MB3 SetVertices(0..4)");
+            /* Growth past reserved capacity (16 -> 64) and overwrite inside capacity */
+            CHECK(IDirect3DRMMeshBuilder3_SetVertices(mb3, 60, 4, v_in) == D3DRM_OK, "MB3 SetVertices(60..64) grow");
+            CHECK(IDirect3DRMMeshBuilder3_SetVertices(mb3, 2, 2, v_in) == D3DRM_OK, "MB3 SetVertices(2..4) in-cap");
+            DWORD cnt = 4;
+            memset(v_out, 0, sizeof(v_out));
+            CHECK(IDirect3DRMMeshBuilder3_GetVertices(mb3, 60, &cnt, v_out) == D3DRM_OK && cnt == 4 && v_out[3].z == 12.0f,
+                  "MB3 GetVertices(60) cnt=%lu z=%f", (unsigned long)cnt, v_out[3].z);
+            CHECK(IDirect3DRMMeshBuilder3_SetNormals(mb3, 32, 4, v_in) == D3DRM_OK, "MB3 SetNormals(32..36)");
+            cnt = 4;
+            memset(v_out, 0, sizeof(v_out));
+            CHECK(IDirect3DRMMeshBuilder3_GetNormals(mb3, 32, &cnt, v_out) == D3DRM_OK && cnt == 4 && v_out[0].x == 1.0f,
+                  "MB3 GetNormals(32) cnt=%lu", (unsigned long)cnt);
+            IDirect3DRMMeshBuilder3_Release(mb3);
+        }
+
+        IDirect3DRMFrame3 *fr3 = NULL;
+        if (IDirect3DRM3_CreateFrame(drm3, NULL, &fr3) == D3DRM_OK && fr3) {
+            IDirect3DRMFrame3_SetSceneFogMethod(fr3, 2);
+            DWORD *page = (DWORD *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (page) {
+                struct prot_race_arg ra = { page, 0 };
+                HANDLE th = CreateThread(NULL, 0, prot_race_thread, &ra, 0, NULL);
+                DWORD t0 = GetTickCount();
+                while ((DWORD)(GetTickCount() - t0) < 80) {
+                    if (setjmp(t_jb) == 0) {
+                        t_in_try = 1;
+                        IDirect3DRMFrame3_GetSceneFogMethod(fr3, page);
+                        IDirect3DRM3_RegisterClient(drm3, &kIID_MB3, page);
+                        t_in_try = 0;
+                    }
+                }
+                InterlockedExchange(&ra.stop, 1);
+                WaitForSingleObject(th, 2000);
+                CloseHandle(th);
+                VirtualFree(page, 0, MEM_RELEASE);
+            }
+            DWORD fm = 0, cid = 0;
+            CHECK(IDirect3DRMFrame3_GetSceneFogMethod(fr3, &fm) == D3DRM_OK && fm == 2,
+                  "H11G-11 GetSceneFogMethod after race=%lu", (unsigned long)fm);
+            CHECK(IDirect3DRM3_RegisterClient(drm3, &kIID_FR3, &cid) == D3DRM_OK && cid != 0,
+                  "H11G-11 RegisterClient after race cid=%lu", (unsigned long)cid);
+            IDirect3DRM3_UnregisterClient(drm3, &kIID_FR3);
+            IDirect3DRMFrame3_Release(fr3);
+        }
+        IDirect3DRM3_Release(drm3);
     }
 
     IDirect3DRM_Release(drm);

@@ -1512,7 +1512,7 @@ struct KmtFastRwLock {
         tt_nosuspend_enter();
         for (;;) {
             uint32_t cur = __atomic_load_n(&w, __ATOMIC_RELAXED);
-            if (cur == 0) {
+            if ((cur & ~0x40000000u) == 0) {
                 if (__atomic_compare_exchange_n(&w, &cur, 0x80000000u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
                 continue;
             }
@@ -4380,10 +4380,10 @@ static WINAPI TT_NOSP NTSTATUS tt_D3DKMTSignalSynchronizationObjectFromCpu(void 
                             if (__builtin_expect(val < cur, 0)) return KMT_STATUS_INVALID_PARAMETER;
                         }
                         if (val == cur) __atomic_thread_fence(__ATOMIC_SEQ_CST);
-                        uint32_t w = __atomic_load_n(&st->wait_entering, __ATOMIC_SEQ_CST) |
-                                     __atomic_load_n(&st->sync_waiters, __ATOMIC_RELAXED) |
-                                     __atomic_load_n(&st->async_waiters_n, __ATOMIC_RELAXED) |
-                                     (__atomic_load_n(fs->wake_seq, __ATOMIC_SEQ_CST) & 1u);
+                        uint32_t w = __atomic_load_n(&st->wait_entering, __ATOMIC_SEQ_CST);
+                        w |= __atomic_load_n(&st->async_waiters_n, __ATOMIC_ACQUIRE);
+                        w |= __atomic_load_n(&st->sync_waiters, __ATOMIC_SEQ_CST);
+                        w |= (__atomic_load_n(fs->wake_seq, __ATOMIC_SEQ_CST) & 1u);
                         if (__builtin_expect(w == 0, 1)) return KMT_STATUS_SUCCESS;
                         need_wake = true;
                     }
@@ -4478,15 +4478,28 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_wait_sync_slow(const 
     };
     if (async_ev) {
         bool met = false;
-        __atomic_add_fetch(&st->wait_entering, 1u, __ATOMIC_SEQ_CST);
+        struct WaitEnterGuard : tt_unwind_entry {
+            uint32_t *cnt;
+            static void drop(void *p) { if (p) __atomic_sub_fetch((uint32_t *)p, 1u, __ATOMIC_RELEASE); }
+            explicit WaitEnterGuard(uint32_t *c) : tt_unwind_entry(nullptr, drop), cnt(c) {
+                tt_nosuspend_enter();
+                __atomic_add_fetch(cnt, 1u, __ATOMIC_SEQ_CST);
+                if (at < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) tt_unwind_locks.e[at].obj = cnt;
+                tt_nosuspend_leave();
+            }
+            ~WaitEnterGuard() {
+                tt_nosuspend_enter();
+                if (at < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) tt_unwind_locks.e[at].obj = nullptr;
+                __atomic_sub_fetch(cnt, 1u, __ATOMIC_RELEASE);
+                tt_nosuspend_leave();
+            }
+        };
         {
+            WaitEnterGuard eg(&st->wait_entering);
             tt::ScopedLock l(st->sync_lock);
             met = kmt_sync_condition_met(objs, targets, count, wait_any);
             if (!met) {
-                if (is_dead()) {
-                    __atomic_sub_fetch(&st->wait_entering, 1u, __ATOMIC_RELEASE);
-                    return KMT_STATUS_INVALID_HANDLE;
-                }
+                if (is_dead()) return KMT_STATUS_INVALID_HANDLE;
                 kmt_async_waiter w;
                 w.objs.reserve(count);
                 for (size_t i = 0; i < count; i++) w.objs.push_back(objs[i]);
@@ -4498,7 +4511,6 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_wait_sync_slow(const 
                 kmt_fence_watch_need_locked(st, objs, count);
             }
         }
-        __atomic_sub_fetch(&st->wait_entering, 1u, __ATOMIC_RELEASE);
         if (met) tt_event_set(async_ev.get());
         return KMT_STATUS_SUCCESS;
     }
