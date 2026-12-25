@@ -854,61 +854,96 @@ HRESULT WINAPI PathKeyList::SetKey2(LPCWSTR name, ULONG flags, ULONG cim_type, V
     if (flags != 0 || !val || !tt_mem_readable(val, sizeof(VARIANT))) return WBEM_E_INVALID_PARAMETER;
     path_key k;
     if (name && !tt_read_guest_wstr(name, k.name)) return WBEM_E_INVALID_PARAMETER;
-    VARIANT deref; tt_VariantInit(&deref);
-    if (val->vt & VT_BYREF) {
-        if (FAILED(variant_copy_ind(&deref, val))) return WBEM_E_INVALID_PARAMETER;
-        val = &deref;
-    }
-    switch (val->vt) {
-    case VT_BSTR:
-        k.cim = cim_type ? cim_type : (ULONG)CIM_STRING;
-        if (val->bstrVal && !tt_read_guest_wstr(val->bstrVal, k.str_val)) {
-            tt_VariantClear(&deref);
+    VARIANT snap;
+    memcpy(&snap, val, sizeof snap);
+    for (int depth = 0; snap.vt == (VT_VARIANT | VT_BYREF); depth++) {
+        if (depth >= 8 || !snap.pvarVal || !tt_mem_readable(snap.pvarVal, sizeof(VARIANT)))
             return WBEM_E_INVALID_PARAMETER;
-        }
+        memcpy(&snap, snap.pvarVal, sizeof snap);
+    }
+    VARTYPE base_vt = snap.vt & ~VT_BYREF;
+    bool byref = (snap.vt & VT_BYREF) != 0;
+    if (byref && !snap.byref) return WBEM_E_INVALID_PARAMETER;
+    auto read_byref = [&](auto *dst) -> bool {
+        if (!tt_mem_readable(snap.byref, sizeof(*dst))) return false;
+        memcpy(dst, snap.byref, sizeof(*dst));
+        return true;
+    };
+    switch (base_vt) {
+    case VT_BSTR: {
+        BSTR bs = snap.bstrVal;
+        if (byref && !read_byref(&bs)) return WBEM_E_INVALID_PARAMETER;
+        k.cim = cim_type ? cim_type : (ULONG)CIM_STRING;
+        if (bs && !tt_read_guest_wstr(bs, k.str_val)) return WBEM_E_INVALID_PARAMETER;
         k.quoted = true;
         break;
-    case VT_BOOL:
+    }
+    case VT_BOOL: {
+        VARIANT_BOOL bv = snap.boolVal;
+        if (byref && !read_byref(&bv)) return WBEM_E_INVALID_PARAMETER;
         k.cim = cim_type ? cim_type : (ULONG)CIM_BOOLEAN;
-        k.num_val = val->boolVal ? 1 : 0;
+        k.num_val = bv ? 1 : 0;
         break;
-    case VT_I1:
+    }
+    case VT_I1: {
+        int8_t v = (int8_t)snap.cVal;
+        if (byref && !read_byref(&v)) return WBEM_E_INVALID_PARAMETER;
         k.cim = cim_type ? cim_type : (ULONG)CIM_SINT8;
-        k.num_val = (ULONGLONG)(LONGLONG)val->cVal;
+        k.num_val = (ULONGLONG)(LONGLONG)v;
         break;
-    case VT_UI1:
+    }
+    case VT_UI1: {
+        BYTE v = snap.bVal;
+        if (byref && !read_byref(&v)) return WBEM_E_INVALID_PARAMETER;
         k.cim = cim_type ? cim_type : (ULONG)CIM_UINT8;
-        k.num_val = val->bVal;
+        k.num_val = v;
         break;
-    case VT_I2:
+    }
+    case VT_I2: {
+        SHORT v = snap.iVal;
+        if (byref && !read_byref(&v)) return WBEM_E_INVALID_PARAMETER;
         k.cim = cim_type ? cim_type : (ULONG)CIM_SINT16;
-        k.num_val = (ULONGLONG)(LONGLONG)val->iVal;
+        k.num_val = (ULONGLONG)(LONGLONG)v;
         break;
-    case VT_UI2:
+    }
+    case VT_UI2: {
+        USHORT v = snap.uiVal;
+        if (byref && !read_byref(&v)) return WBEM_E_INVALID_PARAMETER;
         k.cim = cim_type ? cim_type : (ULONG)CIM_UINT16;
-        k.num_val = val->uiVal;
+        k.num_val = v;
         break;
-    case VT_I4: case VT_INT:
+    }
+    case VT_I4: case VT_INT: {
+        LONG v = snap.lVal;
+        if (byref && !read_byref(&v)) return WBEM_E_INVALID_PARAMETER;
         k.cim = cim_type ? cim_type : (ULONG)CIM_SINT32;
-        k.num_val = (ULONGLONG)(LONGLONG)val->lVal;
+        k.num_val = (ULONGLONG)(LONGLONG)v;
         break;
-    case VT_UI4: case VT_UINT:
+    }
+    case VT_UI4: case VT_UINT: {
+        ULONG v = snap.ulVal;
+        if (byref && !read_byref(&v)) return WBEM_E_INVALID_PARAMETER;
         k.cim = cim_type ? cim_type : (ULONG)CIM_UINT32;
-        k.num_val = val->ulVal;
+        k.num_val = v;
         break;
-    case VT_I8:
+    }
+    case VT_I8: {
+        LONGLONG v = snap.llVal;
+        if (byref && !read_byref(&v)) return WBEM_E_INVALID_PARAMETER;
         k.cim = cim_type ? cim_type : (ULONG)CIM_SINT64;
-        k.num_val = (ULONGLONG)val->llVal;
+        k.num_val = (ULONGLONG)v;
         break;
-    case VT_UI8:
+    }
+    case VT_UI8: {
+        ULONGLONG v = snap.ullVal;
+        if (byref && !read_byref(&v)) return WBEM_E_INVALID_PARAMETER;
         k.cim = cim_type ? cim_type : (ULONG)CIM_UINT64;
-        k.num_val = val->ullVal;
+        k.num_val = v;
         break;
+    }
     default:
-        tt_VariantClear(&deref);
         return WBEM_E_INVALID_PARAMETER;
     }
-    tt_VariantClear(&deref);
     lock();
     auto *ks = keys_locked();
     if (!ks) { unlock(); return WBEM_E_FAILED; }

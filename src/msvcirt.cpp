@@ -374,11 +374,6 @@ static IRT_MEMBER void istream_isfx(istream *self);
 static IRT_MEMBER int istream_getint(istream *self, char *str);
 static IRT_MEMBER int istream_getdouble(istream *self, char *str, int count);
 
-static inline bool irt_code_callable(const void *p)
-{
-    return p && (tt_code_is_titania(p) || tt_code_executable(p));
-}
-
 static inline crt_cs *sb_cs(streambuf *s) { return (s && s->do_lock < 0) ? &s->lock : nullptr; }
 static inline crt_cs *ios_cs(ios *s) { return (s && s->do_lock < 0) ? &s->lock : nullptr; }
 static inline crt_cs *ios_buf_cs(ios *s) { return (s && s->sb && s->sb->do_lock < 0) ? &s->sb->lock : nullptr; }
@@ -486,7 +481,7 @@ static inline const void *resolve_sb_slot(streambuf *sb, size_t slot)
         return vtbl[slot];
     if (!tt_mem_readable(vtbl + slot, sizeof(void *))) return nullptr;
     const void *fn = vtbl[slot];
-    return irt_code_callable(fn) ? fn : nullptr;
+    return tt_code_callable(fn) ? fn : nullptr;
 }
 
 /* Virtual dispatch helpers on streambuf (dispatch through guest-visible vtable) */
@@ -1430,7 +1425,7 @@ static IRT_MEMBER void strstreambuf_dtor(strstreambuf *self)
         char *buf = self->base.base;
         self->base.base = self->base.ebuf = nullptr;
         if (self->f_free) {
-            if (irt_code_callable((const void *)self->f_free)) {
+            if (tt_code_callable((const void *)self->f_free)) {
                 if (tt_code_is_titania((const void *)self->f_free)) self->f_free(buf);
                 else { tt::AppCall ac; self->f_free(buf); }
             }
@@ -1484,7 +1479,7 @@ static IRT_MEMBER int strstreambuf_doallocate(strstreambuf *self)
     LONG new_size = (LONG)(prev_size + inc);
     char *new_buffer = nullptr;
     if (self->f_alloc) {
-        if (!irt_code_callable((const void *)self->f_alloc)) return IRT_EOF;
+        if (!tt_code_callable((const void *)self->f_alloc)) return IRT_EOF;
         if (tt_code_is_titania((const void *)self->f_alloc)) new_buffer = (char *)self->f_alloc(new_size);
         else { tt::AppCall ac; new_buffer = (char *)self->f_alloc(new_size); }
     } else {
@@ -1514,7 +1509,7 @@ static IRT_MEMBER int strstreambuf_doallocate(strstreambuf *self)
     streambuf_setb(&self->base, new_buffer, new_buffer + new_size, 0);
     if (had_prev) {
         if (self->f_free) {
-            if (irt_code_callable((const void *)self->f_free)) {
+            if (tt_code_callable((const void *)self->f_free)) {
                 if (tt_code_is_titania((const void *)self->f_free)) self->f_free(prev_buffer);
                 else { tt::AppCall ac; self->f_free(prev_buffer); }
             }
@@ -2504,7 +2499,7 @@ static IRT_MEMBER ostream *ostream_print_streambuf(ostream *self, streambuf *sb)
 
 static IRT_MEMBER ostream *ostream_print_manip(ostream *self, ostream *(CDECL *func)(ostream *))
 {
-    if (!self || !func || !irt_code_callable((const void *)func)) return self;
+    if (!self || !func || !tt_code_callable((const void *)func)) return self;
     if (tt_code_is_titania((const void *)func)) return func(self);
     tt::AppCall ac;
     return func(self);
@@ -2512,7 +2507,7 @@ static IRT_MEMBER ostream *ostream_print_manip(ostream *self, ostream *(CDECL *f
 
 static IRT_MEMBER ostream *ostream_print_ios_manip(ostream *self, ios *(CDECL *func)(ios *))
 {
-    if (self && func && irt_code_callable((const void *)func)) {
+    if (self && func && tt_code_callable((const void *)func)) {
         if (tt_code_is_titania((const void *)func)) func(ostream_get_ios(self));
         else { tt::AppCall ac; func(ostream_get_ios(self)); }
     }
@@ -3359,7 +3354,7 @@ static IRT_MEMBER istream *istream_read_streambuf(istream *self, streambuf *sb)
 
 static IRT_MEMBER istream *istream_read_manip(istream *self, istream *(CDECL *func)(istream *))
 {
-    if (!self || !func || !irt_code_callable((const void *)func)) return self;
+    if (!self || !func || !tt_code_callable((const void *)func)) return self;
     if (tt_code_is_titania((const void *)func)) return func(self);
     tt::AppCall ac;
     return func(self);
@@ -3367,7 +3362,7 @@ static IRT_MEMBER istream *istream_read_manip(istream *self, istream *(CDECL *fu
 
 static IRT_MEMBER istream *istream_read_ios_manip(istream *self, ios *(CDECL *func)(ios *))
 {
-    if (self && func && irt_code_callable((const void *)func)) {
+    if (self && func && tt_code_callable((const void *)func)) {
         if (tt_code_is_titania((const void *)func)) func(istream_get_ios(self));
         else { tt::AppCall ac; func(istream_get_ios(self)); }
     }
@@ -3882,7 +3877,7 @@ static CDECL void tt_irt_dummy_export(void) {}
 
 static CDECL void ios_sync_with_stdio(void)
 {
-    ios_lockc();
+    ScopedCsLock lk(&ios_static_lock);
     if (!ios_sunk_with_stdio) {
         ios_sunk_with_stdio++;
         stdiobuf *nb;
@@ -3925,7 +3920,6 @@ static CDECL void ios_sync_with_stdio(void)
         g_clog.vbase.delbuf = 1;
         ios_setf(&g_clog.vbase, FLAGS_stdio);
     }
-    ios_unlockc();
 }
 
 static CDECL void tt_irt_mtlock(crt_cs *crit)

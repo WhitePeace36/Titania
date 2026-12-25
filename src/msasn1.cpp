@@ -379,11 +379,6 @@ struct ModuleImpl {
 };
 static_assert(offsetof(ModuleImpl, pub) == 0, "ModuleImpl::pub must be at offset 0");
 
-static inline bool asn1_code_callable(const void *p)
-{
-    return p && (tt_code_is_titania(p) || tt_code_executable(p));
-}
-
 struct EncoderImpl {
     ASN1encoding_s pub;
     ASN1encoding_t parent;
@@ -1382,7 +1377,7 @@ static WINAPI ASN1error_e tt_ASN1_Encode(
     }
     if (lookup_err != ASN1_SUCCESS_) return enc_set_err(pEncoderInfo, lookup_err);
     if (!pDataStruct || !tt_mem_readable(pDataStruct, 1)) return enc_set_err(pEncoderInfo, ASN1_ERR_BADARGS_);
-    if (!asn1_code_callable(ber_fn ? (const void *)ber_fn : (const void *)per_fn))
+    if (!tt_code_callable(ber_fn ? (const void *)ber_fn : (const void *)per_fn))
         return enc_set_err(pEncoderInfo, ASN1_ERR_BADPDU_);
 
     pEncoderInfo->err = ASN1_SUCCESS_;
@@ -1545,7 +1540,7 @@ static WINAPI void tt_ASN1_FreeDecoded(ASN1decoding_t pDecoderInfo, void *pDataS
             }
         }
     }
-    if (free_fn && asn1_code_callable((const void *)free_fn)) {
+    if (free_fn && tt_code_callable((const void *)free_fn)) {
         tt::UnwindUndo undo_data(pDataStruct, tracked_free);
         tt::AppCall ac;
         free_fn(pDataStruct);
@@ -1589,7 +1584,7 @@ static WINAPI ASN1error_e tt_ASN1_Decode(
         }
     }
     if (lookup_err != ASN1_SUCCESS_) return dec_set_err(pDecoderInfo, lookup_err);
-    if (!asn1_code_callable(ber_fn ? (const void *)ber_fn : (const void *)per_fn))
+    if (!tt_code_callable(ber_fn ? (const void *)ber_fn : (const void *)per_fn))
         return dec_set_err(pDecoderInfo, ASN1_ERR_BADPDU_);
 
     auto *impl = (DecoderImpl *)pDecoderInfo;
@@ -4412,7 +4407,7 @@ static WINAPI int tt_ASN1PEREncSimpleChoice(ASN1encoding_t enc, ASN1uint32_t cho
     if (fns) {
         if (!tt_mem_readable(fns + choice, sizeof(ASN1PerEncFun_t))) { enc->err = ASN1_ERR_BADARGS_; return 0; }
         fn = fns[choice];
-        if (fn && !asn1_code_callable((const void *)fn)) { enc->err = ASN1_ERR_BADARGS_; return 0; }
+        if (fn && !tt_code_callable((const void *)fn)) { enc->err = ASN1_ERR_BADARGS_; return 0; }
     }
     if (!per_enc_length(enc, choice)) return 0;
     if (fn) {
@@ -4437,7 +4432,7 @@ static WINAPI int tt_ASN1PEREncComplexChoice(ASN1encoding_t enc, ASN1uint32_t ch
 static WINAPI int tt_ASN1PEREncSeqOf_NoSize(ASN1encoding_t enc, ASN1uint32_t count, void *items, ASN1uint32_t item_size, ASN1PerEncFun_t fn)
 {
     if (!valid_enc(enc)) return 0;
-    if (count > 0 && (!items || !fn || !asn1_code_callable((const void *)fn))) { enc->err = ASN1_ERR_BADARGS_; return 0; }
+    if (count > 0 && (!items || !fn || !tt_code_callable((const void *)fn))) { enc->err = ASN1_ERR_BADARGS_; return 0; }
     size_t total = 0;
     if (count > 0 && (!tt::checked_mul<size_t>(count, item_size ? item_size : 1u, &total) || total > MAX_ASN1_BUF)) {
         enc->err = ASN1_ERR_OVERFLOW_; return 0;
@@ -4916,7 +4911,7 @@ static WINAPI int tt_ASN1PERDecSimpleChoice(ASN1decoding_t dec, ASN1uint32_t *ch
         if (!tt_mem_readable(fns + ch, sizeof(ASN1PerDecFun_t))) { dec->err = ASN1_ERR_BADARGS_; return 0; }
         ASN1PerDecFun_t fn = fns[ch];
         if (fn) {
-            if (!asn1_code_callable((const void *)fn)) { dec->err = ASN1_ERR_BADARGS_; return 0; }
+            if (!tt_code_callable((const void *)fn)) { dec->err = ASN1_ERR_BADARGS_; return 0; }
             tt::AppCall ac;
             return fn(dec, data);
         }
@@ -4946,7 +4941,7 @@ static WINAPI int tt_ASN1PERDecSeqOf_NoSize(ASN1decoding_t dec, ASN1uint32_t *co
     ASN1uint32_t n = 0;
     if (!per_dec_length(dec, &n)) return 0;
     if (n && fn) {
-        if (!asn1_code_callable((const void *)fn)) { dec->err = ASN1_ERR_BADARGS_; return 0; }
+        if (!tt_code_callable((const void *)fn)) { dec->err = ASN1_ERR_BADARGS_; return 0; }
         if (!per_dec_has_bits(dec, n)) return 0;
     }
     size_t total = 0;
@@ -4982,7 +4977,7 @@ static WINAPI void tt_ASN1PERFreeSeqOf(void *items, ASN1uint32_t count, ASN1uint
 {
     if (!items) return;
     size_t total = 0;
-    if (free_fn && asn1_code_callable((const void *)free_fn) && count > 0 &&
+    if (free_fn && tt_code_callable((const void *)free_fn) && count > 0 &&
         tt::checked_mul<size_t>(count, item_size ? item_size : 1u, &total) && total <= MAX_ASN1_BUF) {
         tt::UnwindUndo undo_items(items, tracked_free);
         for (ASN1uint32_t i = 0; i < count; i++) {

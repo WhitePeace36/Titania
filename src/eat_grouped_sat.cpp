@@ -4242,7 +4242,7 @@ static CDECL ULONG tt_MergeFontPackage(const unsigned char *merge_buf, const ULO
     constexpr ULONG FS_ERR_GENERIC_ = 1000;
     constexpr ULONG FS_ERR_MEM_     = 1005;
     if (!dest_buf || !dest_sz || !written || !alloc_fn || !realloc_fn || !free_fn ||
-        !(tt_code_is_titania(alloc_fn) || tt_code_executable(alloc_fn)) ||
+        !tt_code_callable(alloc_fn) ||
         !tt_mem_writable(dest_buf, sizeof(*dest_buf)) ||
         !tt_mem_writable(dest_sz, sizeof(*dest_sz)) ||
         !tt_mem_writable(written, sizeof(*written)))
@@ -4307,7 +4307,7 @@ static WINAPI BOOL tt_SetupColorMatchingA(colormatchsetup_a *cms)
     void *apply_cb = ((cms->dwFlags & 0x00000100u /* CMS_USEAPPLYCALLBACK */) && cms->lpfnApplyCallback)
                      ? cms->lpfnApplyCallback : nullptr;
     LPARAM apply_lparam = cms->lParamApplyCallback;
-    if (apply_cb && !(tt_code_is_titania(apply_cb) || tt_code_executable(apply_cb))) {
+    if (apply_cb && !tt_code_callable(apply_cb)) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }

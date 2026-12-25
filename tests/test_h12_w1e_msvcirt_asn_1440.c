@@ -493,6 +493,21 @@ static int IRT_CALL mock_overflow_unwind(struct sb_l *self, int c)
     longjmp(g_irt_jmp, 2);
 }
 
+static void *IRT_CALL mock_vdtor_unwind(struct sb_l *self, unsigned flags)
+{
+    (void)self; (void)flags;
+    longjmp(g_irt_jmp, 3);
+}
+
+static DWORD WINAPI lockc_probe_thread(LPVOID param)
+{
+    void (__cdecl *p_lockc)(void) = ((void (__cdecl **)(void))param)[0];
+    void (__cdecl *p_unlockc)(void) = ((void (__cdecl **)(void))param)[1];
+    p_lockc();
+    p_unlockc();
+    return 43;
+}
+
 static DWORD WINAPI lock_probe_thread(LPVOID param)
 {
     CRITICAL_SECTION *cs = (CRITICAL_SECTION *)param;
@@ -635,6 +650,49 @@ static void test_msvcirt_h12s4_h12s8(void)
         p_sb_dtor(&sb);
     }
 
+    /* 3b2. Review R1 #2: ios::sync_with_stdio must release ios_static_lock on vdtor longjmp */
+    {
+        void (__cdecl *p_sync)(void) = (void *)GetProcAddress(h, "?sync_with_stdio@ios@@SAXXZ");
+        void (__cdecl *p_lockc)(void) = (void *)GetProcAddress(h, "?lockc@ios@@KAXXZ");
+        void (__cdecl *p_unlockc)(void) = (void *)GetProcAddress(h, "?unlockc@ios@@KAXXZ");
+        struct istream_l *p_cin = (struct istream_l *)GetProcAddress(h, "?cin@@3Vistream_withassign@@A");
+        if (p_sync && p_lockc && p_unlockc && p_cin) {
+            struct sb_l sb;
+            const void *vt[11];
+            p_sb_ctor(&sb);
+            memcpy(vt, sb.vtable, sizeof vt);
+            vt[0] = (const void *)mock_vdtor_unwind;
+            sb.vtable = vt;
+
+            struct ios_l *cin_ios = (struct ios_l *)((char *)p_cin + p_cin->vbtable[1]);
+            struct sb_l *orig_sb = cin_ios->sb;
+            int orig_delbuf = cin_ios->delbuf;
+            cin_ios->sb = &sb;
+            cin_ios->delbuf = 1;
+
+            int jumped = 0;
+            if (setjmp(g_irt_jmp) == 0) {
+                p_sync();
+            } else {
+                jumped = 3;
+            }
+            cin_ios->sb = orig_sb;
+            cin_ios->delbuf = orig_delbuf;
+            CHECK(jumped == 3, "ios::sync_with_stdio vdtor longjmp");
+
+            void (__cdecl *fns[2])(void) = { p_lockc, p_unlockc };
+            HANDLE th = CreateThread(NULL, 0, lockc_probe_thread, fns, 0, NULL);
+            CHECK(th != NULL, "CreateThread lockc probe");
+            if (th) {
+                DWORD w = WaitForSingleObject(th, 1500);
+                CHECK(w == WAIT_OBJECT_0, "R1 #2 ios_static_lock released after sync_with_stdio unwind (wait=%lu)", (unsigned long)w);
+                if (w != WAIT_OBJECT_0) TerminateThread(th, 1);
+                CloseHandle(th);
+            }
+            p_sb_dtor(&sb);
+        }
+    }
+
     /* 3c. H12S-4: NX vtable slot / manipulator / strstreambuf f_alloc rejected cleanly */
     {
         uint8_t *nx = (uint8_t *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -756,6 +814,16 @@ static void test_wmiutils_h12s9_h12s11(void)
             DWORD dv = 7;
             VARIANT v; VariantInit(&v); v.vt = VT_I4; v.lVal = 5;
             VARIANT bad_bstr; VariantInit(&bad_bstr); bad_bstr.vt = VT_BSTR; bad_bstr.bstrVal = (BSTR)bad;
+            VARIANT bad_vref; VariantInit(&bad_vref); bad_vref.vt = VT_VARIANT | VT_BYREF; bad_vref.pvarVal = (VARIANT *)bad;
+            BSTR bad_bs_ptr = (BSTR)bad;
+            VARIANT bad_bref; VariantInit(&bad_bref); bad_bref.vt = VT_BSTR | VT_BYREF; bad_bref.pbstrVal = &bad_bs_ptr;
+            VARIANT bad_bref2; VariantInit(&bad_bref2); bad_bref2.vt = VT_BSTR | VT_BYREF; bad_bref2.pbstrVal = (BSTR *)bad;
+            VARIANT bad_i4ref; VariantInit(&bad_i4ref); bad_i4ref.vt = VT_I4 | VT_BYREF; bad_i4ref.plVal = (LONG *)bad;
+            IUnknown *bad_unk = (IUnknown *)bad;
+            VARIANT bad_uref; VariantInit(&bad_uref); bad_uref.vt = VT_UNKNOWN | VT_BYREF; bad_uref.ppunkVal = &bad_unk;
+            LONG good_i4 = 123;
+            VARIANT ok_i4ref; VariantInit(&ok_i4ref); ok_i4ref.vt = VT_I4 | VT_BYREF; ok_i4ref.plVal = &good_i4;
+            VARIANT ok_vref; VariantInit(&ok_vref); ok_vref.vt = VT_VARIANT | VT_BYREF; ok_vref.pvarVal = &ok_i4ref;
 
             NO_AV_HR("SetKey bad name",      IWbemPathKeyList_SetKey(kl, (LPCWSTR)bad, 0, CIM_UINT32, &dv), WBEM_E_INVALID_PARAMETER);
             NO_AV_HR("SetKey bad str val",   IWbemPathKeyList_SetKey(kl, L"K", 0, CIM_STRING, bad), WBEM_E_INVALID_PARAMETER);
@@ -763,6 +831,12 @@ static void test_wmiutils_h12s9_h12s11(void)
             NO_AV_HR("SetKey2 bad var",      IWbemPathKeyList_SetKey2(kl, L"K", 0, 0, (VARIANT *)bad), WBEM_E_INVALID_PARAMETER);
             NO_AV_HR("SetKey2 bad name",     IWbemPathKeyList_SetKey2(kl, (LPCWSTR)bad, 0, 0, &v), WBEM_E_INVALID_PARAMETER);
             NO_AV_HR("SetKey2 bad bstr",     IWbemPathKeyList_SetKey2(kl, L"K", 0, 0, &bad_bstr), WBEM_E_INVALID_PARAMETER);
+            NO_AV_HR("SetKey2 bad VT_VARIANT|BYREF", IWbemPathKeyList_SetKey2(kl, L"K", 0, 0, &bad_vref), WBEM_E_INVALID_PARAMETER);
+            NO_AV_HR("SetKey2 bad BSTR|BYREF inner", IWbemPathKeyList_SetKey2(kl, L"K", 0, 0, &bad_bref), WBEM_E_INVALID_PARAMETER);
+            NO_AV_HR("SetKey2 bad BSTR|BYREF ptr",   IWbemPathKeyList_SetKey2(kl, L"K", 0, 0, &bad_bref2), WBEM_E_INVALID_PARAMETER);
+            NO_AV_HR("SetKey2 bad I4|BYREF ptr",     IWbemPathKeyList_SetKey2(kl, L"K", 0, 0, &bad_i4ref), WBEM_E_INVALID_PARAMETER);
+            NO_AV_HR("SetKey2 bad UNK|BYREF",        IWbemPathKeyList_SetKey2(kl, L"K", 0, 0, &bad_uref), WBEM_E_INVALID_PARAMETER);
+            CHECK(IWbemPathKeyList_SetKey2(kl, L"KRef", 0, 0, &ok_vref) == S_OK, "SetKey2 nested valid VT_VARIANT|BYREF->VT_I4|BYREF");
             NO_AV_HR("GetKey bad name_len",  IWbemPathKeyList_GetKey(kl, 0, 0, (ULONG *)bad, NULL, NULL, NULL, NULL), WBEM_E_INVALID_PARAMETER);
             NO_AV_HR("GetKey bad val_len",   IWbemPathKeyList_GetKey(kl, 0, 0, NULL, NULL, (ULONG *)bad, NULL, NULL), WBEM_E_INVALID_PARAMETER);
             len = 64;
