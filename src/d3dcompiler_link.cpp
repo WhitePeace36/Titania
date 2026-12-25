@@ -7,12 +7,14 @@
  *   - D3DReflectLibrary (ID3D11LibraryReflection, ID3D11FunctionReflection, ID3D11FunctionParameterReflection).
  */
 #include "d3dcompiler_int.h"
+#include "util/com_box.h"
 #include "util/endian.h"
 #include "util/guest_array.h"
 #include "util/guest_probe.h"
 #include "util/live_com.h"
 #include "util/try_alloc.h"
 #include "com.h"
+#include <pthread.h>
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -2038,6 +2040,18 @@ struct ModuleData {
     std::vector<parsed_func> lib_funcs;
 };
 
+struct SlotBindings {
+    std::unordered_map<UINT, cb_rebind> cb_map;
+    std::unordered_map<UINT, slot_rebind> srv_map;
+    std::unordered_map<UINT, slot_rebind> samp_map;
+    std::unordered_map<UINT, slot_rebind> uav_map;
+    std::unordered_map<UINT, slot_rebind> srv_as_uav_map;
+    bool empty() const
+    {
+        return cb_map.empty() && srv_map.empty() && samp_map.empty() && uav_map.empty() && srv_as_uav_map.empty();
+    }
+};
+
 struct ModuleInstance final : tt::LiveCom<ModuleInstance, ID3D11ModuleInstance_> {
     std::shared_ptr<ModuleData> mod; /* null if created by FunctionLinkingGraph */
     std::string ns;
@@ -2047,12 +2061,16 @@ struct ModuleInstance final : tt::LiveCom<ModuleInstance, ID3D11ModuleInstance_>
     bool flg_has_out = false;
     std::string flg_pos_field;
     std::string flg_hlsl_body;       /* HLSL code with %ENTRY% and %CLIP_*% placeholders */
-    /* Slot rebindings */
-    std::unordered_map<UINT, cb_rebind> cb_map;
-    std::unordered_map<UINT, slot_rebind> srv_map;
-    std::unordered_map<UINT, slot_rebind> samp_map;
-    std::unordered_map<UINT, slot_rebind> uav_map;
-    std::unordered_map<UINT, slot_rebind> srv_as_uav_map;
+    /* Slot rebindings (guarded by bind_lock for concurrent Bind* vs Linker::Link) */
+    mutable pthread_mutex_t bind_lock = PTHREAD_MUTEX_INITIALIZER;
+    SlotBindings binds;
+    ~ModuleInstance() { pthread_mutex_destroy(&bind_lock); }
+
+    SlotBindings snapshot_bindings() const
+    {
+        tt::ScopedLock lk(bind_lock);
+        return binds;
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -2106,16 +2124,23 @@ struct ModuleInstance final : tt::LiveCom<ModuleInstance, ID3D11ModuleInstance_>
     HRESULT WINAPI BindConstantBuffer(UINT src_slot, UINT dst_slot, UINT dst_offset) override
     {
         if (src_slot >= 14 || dst_slot >= 14 || dst_offset >= 65536u || (dst_offset & 15u) != 0) return E_FAIL;
-        cb_map[src_slot] = { dst_slot, dst_offset };
+        {
+            tt::ScopedLock lk(bind_lock);
+            binds.cb_map[src_slot] = { dst_slot, dst_offset };
+        }
         return has_slot(src_slot, 0) ? S_OK : S_FALSE;
     }
     HRESULT WINAPI BindConstantBufferByName(const char *name, UINT dst_slot, UINT dst_offset) override
     {
-        if (!name) return E_INVALIDARG;
+        std::string ncopy;
+        if (!name || !tt_read_guest_astr(name, ncopy, 4096)) return E_INVALIDARG;
         if (dst_slot >= 14 || dst_offset >= 65536u || (dst_offset & 15u) != 0) return E_FAIL;
         UINT src = 0;
-        if (!find_slot_by_name(name, 0, src)) return S_FALSE;
-        cb_map[src] = { dst_slot, dst_offset };
+        if (!find_slot_by_name(ncopy.c_str(), 0, src)) return S_FALSE;
+        {
+            tt::ScopedLock lk(bind_lock);
+            binds.cb_map[src] = { dst_slot, dst_offset };
+        }
         return S_OK;
     }
     HRESULT bind_range(std::unordered_map<UINT, slot_rebind> &map, int kind, UINT max_src_slots, UINT max_dst_slots,
@@ -2125,39 +2150,46 @@ struct ModuleInstance final : tt::LiveCom<ModuleInstance, ID3D11ModuleInstance_>
             dst_slot >= max_dst_slots || count > max_dst_slots - dst_slot)
             return E_FAIL;
         bool any = false;
-        for (UINT i = 0; i < count; i++) {
-            map[src_slot + i] = { dst_slot + i };
-            if (has_slot(src_slot + i, kind)) any = true;
+        {
+            tt::ScopedLock lk(bind_lock);
+            for (UINT i = 0; i < count; i++) {
+                map[src_slot + i] = { dst_slot + i };
+                if (has_slot(src_slot + i, kind)) any = true;
+            }
         }
         return any ? S_OK : S_FALSE;
     }
     HRESULT bind_range_by_name(std::unordered_map<UINT, slot_rebind> &map, int kind, UINT max_src_slots, UINT max_dst_slots,
                                const char *name, UINT dst_slot, UINT count)
     {
-        if (!name) return E_INVALIDARG;
+        std::string ncopy;
+        if (!name || !tt_read_guest_astr(name, ncopy, 4096)) return E_INVALIDARG;
         if (count == 0 || dst_slot >= max_dst_slots || count > max_dst_slots - dst_slot) return E_FAIL;
         UINT src = 0;
-        if (!find_slot_by_name(name, kind, src)) return S_FALSE;
+        if (!find_slot_by_name(ncopy.c_str(), kind, src)) return S_FALSE;
         if (src >= max_src_slots || count > max_src_slots - src) return E_FAIL;
-        for (UINT i = 0; i < count; i++) map[src + i] = { dst_slot + i };
+        {
+            tt::ScopedLock lk(bind_lock);
+            for (UINT i = 0; i < count; i++) map[src + i] = { dst_slot + i };
+        }
         return S_OK;
     }
     HRESULT WINAPI BindResource(UINT src_slot, UINT dst_slot, UINT count) override
-    { return bind_range(srv_map, 1, 128, 128, src_slot, dst_slot, count); }
+    { return bind_range(binds.srv_map, 1, 128, 128, src_slot, dst_slot, count); }
     HRESULT WINAPI BindResourceByName(const char *name, UINT dst_slot, UINT count) override
-    { return bind_range_by_name(srv_map, 1, 128, 128, name, dst_slot, count); }
+    { return bind_range_by_name(binds.srv_map, 1, 128, 128, name, dst_slot, count); }
     HRESULT WINAPI BindSampler(UINT src_slot, UINT dst_slot, UINT count) override
-    { return bind_range(samp_map, 2, 16, 16, src_slot, dst_slot, count); }
+    { return bind_range(binds.samp_map, 2, 16, 16, src_slot, dst_slot, count); }
     HRESULT WINAPI BindSamplerByName(const char *name, UINT dst_slot, UINT count) override
-    { return bind_range_by_name(samp_map, 2, 16, 16, name, dst_slot, count); }
+    { return bind_range_by_name(binds.samp_map, 2, 16, 16, name, dst_slot, count); }
     HRESULT WINAPI BindUnorderedAccessView(UINT src_slot, UINT dst_slot, UINT count) override
-    { return bind_range(uav_map, 3, 64, 64, src_slot, dst_slot, count); }
+    { return bind_range(binds.uav_map, 3, 64, 64, src_slot, dst_slot, count); }
     HRESULT WINAPI BindUnorderedAccessViewByName(const char *name, UINT dst_slot, UINT count) override
-    { return bind_range_by_name(uav_map, 3, 64, 64, name, dst_slot, count); }
+    { return bind_range_by_name(binds.uav_map, 3, 64, 64, name, dst_slot, count); }
     HRESULT WINAPI BindResourceAsUnorderedAccessView(UINT src_slot, UINT dst_slot, UINT count) override
-    { return bind_range(srv_as_uav_map, 1, 128, 64, src_slot, dst_slot, count); }
+    { return bind_range(binds.srv_as_uav_map, 1, 128, 64, src_slot, dst_slot, count); }
     HRESULT WINAPI BindResourceAsUnorderedAccessViewByName(const char *name, UINT dst_slot, UINT count) override
-    { return bind_range_by_name(srv_as_uav_map, 1, 128, 64, name, dst_slot, count); }
+    { return bind_range_by_name(binds.srv_as_uav_map, 1, 128, 64, name, dst_slot, count); }
 };
 
 struct Module final : tt::LiveCom<Module, ID3D11Module_> {
@@ -2168,12 +2200,14 @@ struct Module final : tt::LiveCom<Module, ID3D11Module_> {
     }
     HRESULT WINAPI CreateInstance(const char *ns, ID3D11ModuleInstance_ **out) override
     {
-        if (!out) return E_INVALIDARG;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
         *out = nullptr;
+        std::string ns_copy;
+        if (ns && !tt_read_guest_astr(ns, ns_copy, 4096)) return E_INVALIDARG;
         auto *inst = new (std::nothrow) ModuleInstance();
         if (!inst) return E_OUTOFMEMORY;
         inst->mod = data;
-        if (ns) inst->ns = ns;
+        inst->ns = std::move(ns_copy);
         inst->publish();
         *out = static_cast<ID3D11ModuleInstance_ *>(inst);
         return S_OK;
@@ -2182,7 +2216,7 @@ struct Module final : tt::LiveCom<Module, ID3D11Module_> {
 
 /* ---- Patch SHDR/SHEX resource operands and RDEF BindPoints according to ModuleInstance bindings ---- */
 bool patch_sm4_operand(uint32_t *dw, uint32_t &p, uint32_t end, uint32_t &inst_tok, bool has_ext_inst_tok,
-                       const ModuleInstance &inst, int depth, std::string &err)
+                       const SlotBindings &inst, int depth, std::string &err)
 {
     if (depth > 4 || p >= end) { err = "error: malformed shader operand\n"; return false; }
     uint32_t op_pos = p;
@@ -2287,7 +2321,7 @@ bool patch_sm4_operand(uint32_t *dw, uint32_t &p, uint32_t end, uint32_t &inst_t
     return true;
 }
 
-bool patch_shdr_bindings(std::vector<unsigned char> &shdr_buf, const ModuleInstance &inst, std::string &err)
+bool patch_shdr_bindings(std::vector<unsigned char> &shdr_buf, const SlotBindings &inst, std::string &err)
 {
     if (shdr_buf.size() < 8) { err = "error: truncated SHDR/SHEX chunk\n"; return false; }
     uint32_t total_dw = rd32(shdr_buf.data() + 4);
@@ -2386,7 +2420,7 @@ bool patch_shdr_bindings(std::vector<unsigned char> &shdr_buf, const ModuleInsta
     return true;
 }
 
-void patch_rdef_bindings(std::vector<unsigned char> &rdef_buf, const ModuleInstance &inst)
+void patch_rdef_bindings(std::vector<unsigned char> &rdef_buf, const SlotBindings &inst)
 {
     parsed_rdef r{};
     if (!parse_rdef_chunk(rdef_buf.data(), rdef_buf.size(), r)) return;
@@ -2419,7 +2453,7 @@ void patch_rdef_bindings(std::vector<unsigned char> &rdef_buf, const ModuleInsta
     }
 }
 
-HRESULT patch_dxbc_bindings(const void *src_bytes, size_t src_len, const ModuleInstance &mi, ID3DBlob_ **shader, ID3DBlob_ **messages)
+HRESULT patch_dxbc_bindings(const void *src_bytes, size_t src_len, const SlotBindings &mi, ID3DBlob_ **shader, ID3DBlob_ **messages)
 {
     auto set_msg = [&](const char *s, size_t n) {
         if (!messages) return;
@@ -2479,18 +2513,17 @@ int target_shader_stage(const char *target)
 }
 
 struct Linker final : tt::Com<Linker, ID3D11Linker_> {
-    std::vector<ID3D11ModuleInstance_ *> libs;
+    std::vector<tt::ComPtr<ModuleInstance>> libs;
     struct clip_plane { UINT slot, entry; };
     std::vector<clip_plane> clip_planes;
-    ~Linker() { for (auto *l : libs) l->Release(); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID3D11Linker_ }); }
 
     HRESULT WINAPI UseLibrary(ID3D11ModuleInstance_ *instance) override
     {
-        if (!instance) return E_INVALIDARG;
-        instance->AddRef();
-        libs.push_back(instance);
+        auto mi = ModuleInstance::acquire(instance);
+        if (!mi) return E_INVALIDARG;
+        libs.push_back(std::move(mi));
         return S_OK;
     }
     HRESULT WINAPI AddClipPlaneFromCBuffer(UINT slot, UINT entry) override
@@ -2502,10 +2535,21 @@ struct Linker final : tt::Com<Linker, ID3D11Linker_> {
     HRESULT WINAPI Link(ID3D11ModuleInstance_ *entry_inst, const char *entry_name, const char *target_name,
                         UINT flags, ID3DBlob_ **shader, ID3DBlob_ **messages) override
     {
-        if (shader) *shader = nullptr;
-        if (messages) *messages = nullptr;
-        if (!entry_inst || !entry_name || !entry_name[0] || !target_name || !target_name[0] || !shader)
+        if (shader) {
+            if (!tt_mem_writable(shader, sizeof(*shader))) return E_INVALIDARG;
+            *shader = nullptr;
+        }
+        if (messages) {
+            if (!tt_mem_writable(messages, sizeof(*messages))) return E_INVALIDARG;
+            *messages = nullptr;
+        }
+        std::string entry_copy, target_copy;
+        if (!entry_inst || !shader ||
+            !entry_name || !tt_read_guest_astr(entry_name, entry_copy, 4096) || entry_copy.empty() ||
+            !target_name || !tt_read_guest_astr(target_name, target_copy, 256) || target_copy.empty())
             return E_INVALIDARG;
+        entry_name = entry_copy.c_str();
+        target_name = target_copy.c_str();
 
         int want_stage = target_shader_stage(target_name);
         if (want_stage < 0) {
@@ -2520,8 +2564,8 @@ struct Linker final : tt::Com<Linker, ID3D11Linker_> {
             return E_INVALIDARG;
         }
 
-        bool has_rebinds = !mi->cb_map.empty() || !mi->srv_map.empty() || !mi->samp_map.empty() ||
-                           !mi->uav_map.empty() || !mi->srv_as_uav_map.empty();
+        SlotBindings binds = mi->snapshot_bindings();
+        bool has_rebinds = !binds.empty();
 
         if (mi->is_flg) {
             if (mi->flg_has_calls) {
@@ -2597,7 +2641,7 @@ struct Linker final : tt::Com<Linker, ID3D11Linker_> {
                 new_blob(e, strlen(e) + 1, messages);
             }
             if (hr != S_OK || !has_rebinds) return hr;
-            hr = patch_dxbc_bindings(compiled->GetBufferPointer(), compiled->GetBufferSize(), *mi.get(), shader, messages);
+            hr = patch_dxbc_bindings(compiled->GetBufferPointer(), compiled->GetBufferSize(), binds, shader, messages);
             compiled->Release();
             return hr;
         }
@@ -2653,7 +2697,7 @@ struct Linker final : tt::Com<Linker, ID3D11Linker_> {
         if (!has_rebinds) return new_blob(src_bytes, src_len, shader);
 
         /* Rebuild DXBC with patched RDEF and SHDR/SHEX chunks and freshly computed MD5 checksum */
-        return patch_dxbc_bindings(src_bytes, src_len, *mi.get(), shader, messages);
+        return patch_dxbc_bindings(src_bytes, src_len, binds, shader, messages);
     }
 };
 
@@ -2675,8 +2719,7 @@ struct FlgNodeData {
     bool has_return = true;
     FlgParam ret_param{};
     std::string ns, func_name;
-    ID3D11Module_ *module = nullptr;
-    ~FlgNodeData() { if (module) module->Release(); }
+    tt::ComBox<ID3D11Module_> module;
 };
 
 struct LinkingNode final : tt::LiveCom<LinkingNode, ID3D11LinkingNode_> {
@@ -2825,18 +2868,23 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
 
     HRESULT WINAPI CallFunction(const char *ns, ID3D11Module_ *mod, const char *fn_name, ID3D11LinkingNode_ **out_node) override
     {
-        if (!out_node) return fail(E_INVALIDARG, "error: output call node pointer is NULL\n");
+        if (!out_node || !tt_mem_writable(out_node, sizeof(*out_node))) return fail(E_INVALIDARG, "error: output call node pointer is NULL\n");
         *out_node = nullptr;
-        if (!mod || !fn_name || !fn_name[0]) return fail(E_INVALIDARG, "error: invalid module or function name\n");
+        std::string ns_copy, fn_copy;
+        if (!mod || !fn_name || !tt_read_guest_astr(fn_name, fn_copy, 4096) || fn_copy.empty())
+            return fail(E_INVALIDARG, "error: invalid module or function name\n");
+        if (ns && !tt_read_guest_astr(ns, ns_copy, 4096))
+            return fail(E_INVALIDARG, "error: invalid namespace\n");
+        auto mod_box = tt::ComBox<ID3D11Module_>::retain(mod);
+        if (!mod_box) return fail(E_INVALIDARG, "error: invalid module interface\n");
 
         auto nd = std::make_shared<FlgNodeData>();
         nd->graph_id = id;
         nd->node_id = next_node_id++;
         nd->kind = FlgNodeKind::Call;
-        if (ns) nd->ns = ns;
-        nd->func_name = fn_name;
-        mod->AddRef();
-        nd->module = mod;
+        nd->ns = std::move(ns_copy);
+        nd->func_name = fn_copy;
+        nd->module = std::move(mod_box);
 
         /* If the module is one of ours with library reflection data, inspect the function signature */
         if (auto m = Module::acquire(mod)) {
@@ -2844,7 +2892,7 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
             bool found_fn = false;
             if (is_lib) {
                 for (const auto &f : m->data->lib_funcs) {
-                    if (f.name == fn_name) {
+                    if (f.name == fn_copy) {
                         found_fn = true;
                         nd->has_sig = true;
                         nd->has_return = f.has_return;
@@ -3193,7 +3241,7 @@ static WINAPI HRESULT tt_D3DLoadModule(const void *data, SIZE_T size, ID3D11Modu
 
 static WINAPI HRESULT tt_D3DCreateLinker(ID3D11Linker_ **linker)
 {
-    if (!linker) return E_INVALIDARG;
+    if (!linker || !tt_mem_writable(linker, sizeof(*linker))) return E_INVALIDARG;
     *linker = nullptr;
     auto *l = new (std::nothrow) Linker();
     if (!l) return E_OUTOFMEMORY;
@@ -3203,7 +3251,7 @@ static WINAPI HRESULT tt_D3DCreateLinker(ID3D11Linker_ **linker)
 
 static WINAPI HRESULT tt_D3DCreateFunctionLinkingGraph(UINT flags, ID3D11FunctionLinkingGraph_ **graph)
 {
-    if (flags != 0 || !graph) return E_INVALIDARG;
+    if (flags != 0 || !graph || !tt_mem_writable(graph, sizeof(*graph))) return E_INVALIDARG;
     *graph = nullptr;
     auto *g = new (std::nothrow) FunctionLinkingGraph();
     if (!g) return E_OUTOFMEMORY;

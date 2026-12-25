@@ -28,8 +28,12 @@
  * Return codes are numbered as the game's AGS version numbers them (5.4.1 inserted NO_AMD_DRIVER_INSTALLED).
  */
 #include "amd_gpu.h"
+#include "util/com_box.h"
+#include "util/com_slots.h"
 #include "util/pe_view.h"
+#include "util/unwind_undo.h"
 #include <algorithm>
+#include <new>
 #include <pthread.h>
 #include <vector>
 
@@ -183,10 +187,12 @@ struct AGSContext {
     std::vector<void *> displays;
     unsigned dx11_ext;          /* DXVK's extensions of the last device (AGS 6 bit layout), guarded by ags_ctx_lock */
     /* before 5.3 the extension calls name no device context: the immediate context of the device AGS created
-     * (5.1, 5.2) or was given (agsDriverExtensionsDX11_Init, 4.x and 5.0); no reference held (the device owns it) */
+     * (5.1, 5.2) or was given (agsDriverExtensionsDX11_Init, 4.x and 5.0). DX11_Init adopts GetImmediateContext's
+     * reference in dx11_ctx_node so the context stays alive until DX11_DeInit/destroy. */
     tt::IUnknown *dx11_dev, *dx11_ctx;
+    tt::ComBoxNode<tt::IUnknown> *dx11_ctx_node;
 };
-static_assert(offsetof(AGSContext, ver) == 0 && sizeof(Ver) == 4, "AGSContext::ver for the entry thunks");
+static_assert(offsetof(AGSContext, ver) == 0 && sizeof(Ver) == 4 && alignof(AGSContext) >= 2, "AGSContext::ver for the entry thunks");
 
 namespace {
 
@@ -328,10 +334,146 @@ void set_displays(AGSContext *c, int i, int n, void *arr)
 /* the interface version of a context; without one (a NULL context) the version the game's AGS last initialised
  * with (one AGS DLL per process), else the newest */
 int ags_last_ver = (int)V630;
-pthread_mutex_t ags_ctx_lock = PTHREAD_MUTEX_INITIALIZER;
+uint32_t ags_lock_word = 0;   /* 0 unlocked, 1 locked, 2 contended (suspend-safe futex lock, 0-spill ms_abi fast path) */
+uintptr_t ags_sole_tag = 0;   /* 0: none, 1: >1 live ctxs, else (uintptr_t)c | (c->ver < V530 ? 1u : 0u) */
 std::vector<AGSContext *> ags_live_ctxs;
 void destroy(AGSContext *c);
-Ver last_ver(void) { return (Ver)__atomic_load_n(&ags_last_ver, __ATOMIC_ACQUIRE); }
+inline Ver last_ver(void) { return (Ver)__atomic_load_n(&ags_last_ver, __ATOMIC_ACQUIRE); }
+
+TT_COLD_FN static uintptr_t ags_lock_slow(uintptr_t, uintptr_t)
+{
+    uint32_t st = 1;
+    if (__atomic_compare_exchange_n(&ags_lock_word, &st, 2u, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED) || st == 2u) {
+        for (;;) {
+            if (__atomic_exchange_n(&ags_lock_word, 2u, __ATOMIC_ACQUIRE) == 0u) return 0;
+            tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_futex_wait(&ags_lock_word, 2u, nullptr);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+        }
+    }
+    /* st was 0 */
+    if (__atomic_exchange_n(&ags_lock_word, 2u, __ATOMIC_ACQUIRE) == 0u) return 0;
+    for (;;) {
+        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_futex_wait(&ags_lock_word, 2u, nullptr);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+        if (__atomic_exchange_n(&ags_lock_word, 2u, __ATOMIC_ACQUIRE) == 0u) return 0;
+    }
+}
+TT_COLD_FN static uintptr_t ags_unlock_slow(uintptr_t, uintptr_t)
+{
+    tt_futex_wake(&ags_lock_word, 1);
+    return 0;
+}
+TT_COLD_FN static uintptr_t ags_ns_leave_slow(uintptr_t, uintptr_t)
+{
+    tt_nosuspend_leave_slow();
+    return 0;
+}
+TT_COLD_FN static uintptr_t ags_app_pending_cold(uintptr_t region, uintptr_t)
+{
+    tt_app_call_pending(region != 0);
+    return 0;
+}
+
+static inline __attribute__((always_inline)) void ags_lock_fast()
+{
+    tt_nosuspend_enter();
+    uint32_t expected = 0;
+    if (__builtin_expect(!__atomic_compare_exchange_n(&ags_lock_word, &expected, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 0))
+        TT_COLD_CALL(ags_lock_slow, 0, 0);
+}
+static inline __attribute__((always_inline)) void ags_unlock_fast()
+{
+    if (__builtin_expect(__atomic_exchange_n(&ags_lock_word, 0u, __ATOMIC_RELEASE) != 1u, 0))
+        TT_COLD_CALL(ags_unlock_slow, 0, 0);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    if (__builtin_expect(--tt_nosuspend == 0 && tt_suspend_pending, 0))
+        TT_COLD_CALL(ags_ns_leave_slow, 0, 0);
+}
+struct AgsLock {
+    AgsLock() { ags_lock_fast(); }
+    ~AgsLock() { ags_unlock_fast(); }
+    AgsLock(const AgsLock &) = delete;
+    AgsLock &operator=(const AgsLock &) = delete;
+};
+
+/* Hot ms_abi equivalent of tt::AppCall: zero SysV calls on the fast path so XMM6-15 never spill */
+class AgsAppCall {
+    int saved_;
+#ifdef __x86_64__
+    uintptr_t sys_prev_ = 0;
+#endif
+public:
+    __attribute__((always_inline)) AgsAppCall() : saved_(tt_nosuspend)
+    {
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_nosuspend = 0; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(tt_suspend_pending != 0, 0)) TT_COLD_CALL(ags_app_pending_cold, saved_ != 0, 0);
+#ifdef __x86_64__
+        uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
+        uintptr_t lo = tt_sys_stack_lo, top = tt_sys_stack_top;
+        if (__builtin_expect(lo && sp >= lo && sp <= top, 0)) {
+            sys_prev_ = tt_sys_stack_cur;
+            uintptr_t nxt = (sp - 512u) & ~(uintptr_t)15u;
+            if (nxt >= lo && nxt < sys_prev_) tt_sys_stack_cur = nxt;
+        }
+#endif
+    }
+    __attribute__((always_inline)) ~AgsAppCall()
+    {
+#ifdef __x86_64__
+        if (__builtin_expect(sys_prev_ != 0, 0)) tt_sys_stack_cur = sys_prev_;
+#endif
+        tt_nosuspend = saved_; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    }
+    AgsAppCall(const AgsAppCall &) = delete;
+    AgsAppCall &operator=(const AgsAppCall &) = delete;
+};
+
+/* Zero-syscall, zero-SysV-call COM vtable slot probe for hot ms_abi draw paths */
+static inline __attribute__((always_inline)) bool ags_com_slot_ok(const void *obj, size_t slot)
+{
+    if (!obj) return false;
+    void *vtbl = nullptr;
+    if (!tt_peek_ptr(obj, &vtbl) || !vtbl) return false;
+    void *fn = nullptr;
+    if (!tt_peek_ptr((const uint8_t *)vtbl + slot * sizeof(void *), &fn) || !fn) return false;
+    uint8_t b = 0;
+    return tt_peek_u8(fn, &b);
+}
+
+static void ags_com_release_undo(void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
+static void ags_node_release_undo(void *p) { if (p) static_cast<tt::ComBoxNode<tt::IUnknown> *>(p)->release(); }
+TT_COLD_FN static uintptr_t ags_node_release_cold(uintptr_t p, uintptr_t)
+{
+    if (p) reinterpret_cast<tt::ComBoxNode<tt::IUnknown> *>(p)->release();
+    return 0;
+}
+
+static void update_sole_tag_locked()
+{
+    uintptr_t tag = 0;
+    if (ags_live_ctxs.size() == 1) {
+        AGSContext *c = ags_live_ctxs[0];
+        tag = (uintptr_t)c | (c->ver < V530 ? (uintptr_t)1u : (uintptr_t)0u);
+    } else if (ags_live_ctxs.size() > 1) {
+        tag = 1u;
+    }
+    __atomic_store_n(&ags_sole_tag, tag, __ATOMIC_RELEASE);
+}
+
+static void ctx_release_raw(AGSContext *c)
+{
+    if (!c) return;
+    AGSContext *doomed = nullptr;
+    {
+        AgsLock l;
+        if (--c->refs == 0) doomed = c;
+    }
+    if (doomed) destroy(doomed);
+}
+static void ctx_ref_undo(void *p) { ctx_release_raw(static_cast<AGSContext *>(p)); }
+
 struct CtxRef {
     AGSContext *p = nullptr;
     CtxRef() = default;
@@ -339,16 +481,7 @@ struct CtxRef {
     CtxRef(const CtxRef &) = delete;
     CtxRef &operator=(const CtxRef &) = delete;
     CtxRef(CtxRef &&o) noexcept : p(o.p) { o.p = nullptr; }
-    ~CtxRef()
-    {
-        if (!p) return;
-        AGSContext *doomed = nullptr;
-        {
-            tt::ScopedLock l(ags_ctx_lock);
-            if (--p->refs == 0) doomed = p;
-        }
-        if (doomed) destroy(doomed);
-    }
+    ~CtxRef() { ctx_release_raw(p); }
     explicit operator bool() const { return p != nullptr; }
     AGSContext *operator->() const { return p; }
     AGSContext *get() const { return p; }
@@ -356,7 +489,7 @@ struct CtxRef {
 CtxRef ctx_acquire(AGSContext *c)
 {
     if (!c) return CtxRef();
-    tt::ScopedLock l(ags_ctx_lock);
+    AgsLock l;
     if (std::find(ags_live_ctxs.begin(), ags_live_ctxs.end(), c) == ags_live_ctxs.end()) return CtxRef();
     c->refs++;
     return CtxRef(c);
@@ -365,10 +498,11 @@ bool ctx_unregister(AGSContext *c, AGSContext **doomed_out)
 {
     *doomed_out = nullptr;
     if (!c) return false;
-    tt::ScopedLock l(ags_ctx_lock);
+    AgsLock l;
     auto it = std::find(ags_live_ctxs.begin(), ags_live_ctxs.end(), c);
     if (it == ags_live_ctxs.end()) return false;
     ags_live_ctxs.erase(it);
+    update_sole_tag_locked();
     if (--c->refs == 0) *doomed_out = c;
     return true;
 }
@@ -392,12 +526,13 @@ CtxRef create(Ver v, unsigned pub, int *err)
     const tt_gpu *g;
     int n = tt_gpu_list(&g);
     if (!tt_gpu_amd_count()) { *err = rc(v, NO_AMD_DRIVER); return CtxRef(); }
-    AGSContext *c = new AGSContext();
+    tt_gpu_display disp[16];
+    int nd = tt_gpu_displays(disp, 16, v != V403);   /* before allocations so DXGI SEH unwind leaks nothing */
+    AGSContext *c = new (std::nothrow) AGSContext();
+    if (!c) { *err = rc(v, OUT_OF_MEMORY); return CtxRef(); }
     c->ver = v; c->refs = 2; c->pub = pub; c->ndev = n;
     c->devices = calloc((size_t)n, dev_size(v));
     if (!c->devices) { destroy(c); *err = rc(v, OUT_OF_MEMORY); return CtxRef(); }
-    tt_gpu_display disp[16];
-    int nd = tt_gpu_displays(disp, 16, v != V403);
     int adl = 0;   /* ADL adapter indices: the first AMD GPU has one per monitor (at least one), the others one */
     bool first_amd = true;
     for (int i = 0; i < n; i++) {
@@ -414,16 +549,20 @@ CtxRef create(Ver v, unsigned pub, int *err)
     }
     *err = 0;
     {
-        tt::ScopedLock l(ags_ctx_lock);
+        AgsLock l;
         ags_live_ctxs.push_back(c);
+        update_sole_tag_locked();
     }
     return CtxRef(c);
 }
 void destroy(AGSContext *c)
 {
+    tt::ComBoxNode<tt::IUnknown> *node = c->dx11_ctx_node;
+    c->dx11_ctx_node = nullptr;
     for (void *p : c->displays) free(p);
     free(c->devices);
     delete c;
+    if (node) node->release();
 }
 
 /* ---- D3D */
@@ -438,14 +577,22 @@ enum { X11_UAV_OVERLAP = 1 << 2, X11_DEPTH_BOUNDS = 1 << 3, X11_MDI = 1 << 4, X1
 /* the DXVK extensions of a device (AGS 6 bit layout) */
 unsigned dx11_extensions(tt::IUnknown *dev)
 {
+    if (!tt_probe_com_slots(dev, { 0 }, false)) return 0;
     ID3D11VkExtDevice *ext = nullptr;
-    if (dev->QueryInterface(IID_ID3D11VkExtDevice, (void **)&ext) < 0 || !ext) return 0;
+    HRESULT hr = E_FAIL;
+    { tt::AppCall app; hr = dev->QueryInterface(IID_ID3D11VkExtDevice, (void **)&ext); }
+    if (hr < 0 || !ext) return 0;
+    tt::UnwindUndo ext_undo(ext, ags_com_release_undo);
     unsigned r = 0;
-    if (ext->GetExtensionSupport(D3D11_VK_EXT_BARRIER_CONTROL)) r |= X11_UAV_OVERLAP | X11_UAV_OVERLAP_DEFERRED;
-    if (ext->GetExtensionSupport(D3D11_VK_EXT_DEPTH_BOUNDS)) r |= X11_DEPTH_BOUNDS | X11_DEPTH_BOUNDS_DEFERRED;
-    if (ext->GetExtensionSupport(D3D11_VK_EXT_MULTI_DRAW_INDIRECT)) r |= X11_MDI | X11_MDI_DEFERRED;
-    if (ext->GetExtensionSupport(D3D11_VK_EXT_MULTI_DRAW_INDIRECT_COUNT)) r |= X11_MDI_COUNT;
-    ext->Release();
+    if (tt_probe_com_slots(ext, { 3 }, false)) {
+        tt::AppCall app;
+        if (ext->GetExtensionSupport(D3D11_VK_EXT_BARRIER_CONTROL)) r |= X11_UAV_OVERLAP | X11_UAV_OVERLAP_DEFERRED;
+        if (ext->GetExtensionSupport(D3D11_VK_EXT_DEPTH_BOUNDS)) r |= X11_DEPTH_BOUNDS | X11_DEPTH_BOUNDS_DEFERRED;
+        if (ext->GetExtensionSupport(D3D11_VK_EXT_MULTI_DRAW_INDIRECT)) r |= X11_MDI | X11_MDI_DEFERRED;
+        if (ext->GetExtensionSupport(D3D11_VK_EXT_MULTI_DRAW_INDIRECT_COUNT)) r |= X11_MDI_COUNT;
+    }
+    ext_undo.end();
+    tt::com_release_safe(ext);
     return r;
 }
 /* the AGS 4/5 enum numbering of the same bits; the deferred-context bits exist from 5.3 on (the calls before
@@ -458,13 +605,6 @@ unsigned dx11_bits_v5(Ver v, unsigned x)
     if (x & X11_UAV_OVERLAP_DEFERRED) r |= 1u << 22;
     if (x & X11_DEPTH_BOUNDS_DEFERRED) r |= 1u << 23;
     return r;
-}
-
-ID3D11VkExtContext *ext_context(AGSContext *c, tt::IUnknown *dc)
-{
-    if (!c || !dc) return nullptr;
-    ID3D11VkExtContext *e = nullptr;
-    return dc->QueryInterface(IID_ID3D11VkExtContext, (void **)&e) >= 0 ? e : nullptr;
 }
 
 }   // namespace
@@ -615,6 +755,7 @@ static CDECL int tt_agsSetDisplayMode(AGSContext *c, int device, int display, co
 {
     CtxRef r = ctx_acquire(c);
     if (!r || !settings || device < 0 || device >= r->ndev) return rc(vc(r), INVALID_ARGS);
+    tt::UnwindUndo r_undo(r.get(), ctx_ref_undo);
     int nd = 0;
     uint8_t *p = (uint8_t *)r->devices + dev_size(r->ver) * (size_t)device;
     switch (r->ver) {
@@ -672,6 +813,7 @@ static CDECL int tt_agsDriverExtensionsDX11_CreateDevice(AGSContext *c, const DX
     if (!cr || !cp || !ret || !tt_mem_readable(cp, sizeof(*cp))) return rc(vc(cr), INVALID_ARGS);
     size_t rs = cr->ver < V520 ? sizeof(DX11Ret511) : sizeof(DX11Ret520);
     if (!tt_mem_writable(ret, rs)) return rc(cr->ver, INVALID_ARGS);
+    tt::UnwindUndo cr_undo(cr.get(), ctx_ref_undo);
     DX11Create cpv;
     memcpy(&cpv, cp, sizeof cpv);
     memset(ret, 0, rs);
@@ -680,17 +822,28 @@ static CDECL int tt_agsDriverExtensionsDX11_CreateDevice(AGSContext *c, const DX
     if (!create || !create_sc) return rc(cr->ver, MISSING_DLL);
     tt::IUnknown *dev = nullptr, *ctx = nullptr, *sc = nullptr;
     int level = 0;
-    HRESULT hr = cpv.pSwapChainDesc
-        ? create_sc(cpv.pAdapter, cpv.DriverType, cpv.Software, cpv.Flags, cpv.pFeatureLevels, cpv.FeatureLevels, cpv.SDKVersion,
-                    cpv.pSwapChainDesc, &sc, &dev, &level, &ctx)
-        : create(cpv.pAdapter, cpv.DriverType, cpv.Software, cpv.Flags, cpv.pFeatureLevels, cpv.FeatureLevels, cpv.SDKVersion, &dev, &level, &ctx);
-    if (hr < 0 || !dev) return rc(cr->ver, DX_FAILURE);
-    unsigned ext_bits = dx11_extensions(dev);
+    HRESULT hr = E_FAIL;
     {
-        tt::ScopedLock l(ags_ctx_lock);
+        tt::AppCall app;
+        hr = cpv.pSwapChainDesc
+            ? create_sc(cpv.pAdapter, cpv.DriverType, cpv.Software, cpv.Flags, cpv.pFeatureLevels, cpv.FeatureLevels, cpv.SDKVersion,
+                        cpv.pSwapChainDesc, &sc, &dev, &level, &ctx)
+            : create(cpv.pAdapter, cpv.DriverType, cpv.Software, cpv.Flags, cpv.pFeatureLevels, cpv.FeatureLevels, cpv.SDKVersion, &dev, &level, &ctx);
+    }
+    if (hr < 0 || !dev) return rc(cr->ver, DX_FAILURE);
+    tt::UnwindUndo dev_undo(dev, ags_com_release_undo);
+    tt::UnwindUndo ctx_undo(ctx, ags_com_release_undo);
+    tt::UnwindUndo sc_undo(sc, ags_com_release_undo);
+    unsigned ext_bits = dx11_extensions(dev);
+    tt::ComBoxNode<tt::IUnknown> *old_node = nullptr;
+    {
+        AgsLock l;
+        old_node = cr->dx11_ctx_node;
+        cr->dx11_ctx_node = nullptr;
         cr->dx11_ext = ext_bits;
         cr->dx11_dev = dev; cr->dx11_ctx = ctx;   /* the context the 5.1/5.2 extension calls act on */
     }
+    if (old_node) old_node->release();
     if (cr->ver < V520) {
         DX11Ret511 r = {};
         r.pDevice = dev; r.FeatureLevel = level; r.pImmediateContext = ctx; r.pSwapChain = sc; r.extensionsSupported = dx11_bits_v5(cr->ver, ext_bits);
@@ -702,12 +855,22 @@ static CDECL int tt_agsDriverExtensionsDX11_CreateDevice(AGSContext *c, const DX
         r.crossfireGPUCount = 1;
         memcpy(ret, &r, sizeof r);
     }
+    sc_undo.end(); ctx_undo.end(); dev_undo.end();
     return 0;
 }
 static void forget_device(AGSContext *c, tt::IUnknown *dev)
 {
-    tt::ScopedLock l(ags_ctx_lock);
-    if (dev && dev == c->dx11_dev) { c->dx11_dev = c->dx11_ctx = nullptr; c->dx11_ext = 0; }
+    tt::ComBoxNode<tt::IUnknown> *old_node = nullptr;
+    {
+        AgsLock l;
+        if (dev && dev == c->dx11_dev) {
+            old_node = c->dx11_ctx_node;
+            c->dx11_ctx_node = nullptr;
+            c->dx11_dev = c->dx11_ctx = nullptr;
+            c->dx11_ext = 0;
+        }
+    }
+    if (old_node) old_node->release();
 }
 /* 5.1: (context, device, references); 5.2 on also the immediate context and its references */
 static CDECL int tt_agsDriverExtensionsDX11_DestroyDevice(AGSContext *c, tt::IUnknown *dev, unsigned *dev_refs, tt::IUnknown *ctx, unsigned *ctx_refs)
@@ -716,9 +879,20 @@ static CDECL int tt_agsDriverExtensionsDX11_DestroyDevice(AGSContext *c, tt::IUn
     if (!cr) return rc(last_ver(), INVALID_ARGS);
     if (dev_refs && !tt_mem_writable(dev_refs, sizeof(*dev_refs))) return rc(cr->ver, INVALID_ARGS);
     if (cr->ver >= V520 && ctx_refs && !tt_mem_writable(ctx_refs, sizeof(*ctx_refs))) return rc(cr->ver, INVALID_ARGS);
+    if (dev && !tt_probe_com_slots(dev, { 2 }, false)) return rc(cr->ver, INVALID_ARGS);
+    if (cr->ver >= V520 && ctx && !tt_probe_com_slots(ctx, { 2 }, false)) return rc(cr->ver, INVALID_ARGS);
+    tt::UnwindUndo cr_undo(cr.get(), ctx_ref_undo);
     forget_device(cr.get(), dev);
-    if (cr->ver >= V520 && ctx) { ULONG r = ctx->Release(); if (ctx_refs) { unsigned ur = (unsigned)r; memcpy(ctx_refs, &ur, sizeof ur); } }
-    if (dev) { ULONG r = dev->Release(); if (dev_refs) { unsigned ur = (unsigned)r; memcpy(dev_refs, &ur, sizeof ur); } }
+    if (cr->ver >= V520 && ctx) {
+        ULONG r = 0;
+        { tt::AppCall app; r = ctx->Release(); }
+        if (ctx_refs) { unsigned ur = (unsigned)r; memcpy(ctx_refs, &ur, sizeof ur); }
+    }
+    if (dev) {
+        ULONG r = 0;
+        { tt::AppCall app; r = dev->Release(); }
+        if (dev_refs) { unsigned ur = (unsigned)r; memcpy(dev_refs, &ur, sizeof ur); }
+    }
     return 0;
 }
 /* 4.x, 5.0: the extensions of a device the game created; the calls then act on its immediate context */
@@ -727,23 +901,36 @@ static CDECL int tt_agsDriverExtensionsDX11_Init(AGSContext *c, tt::IUnknown *de
     (void)uav_slot;   /* shader intrinsics: not offered */
     CtxRef cr = ctx_acquire(c);
     if (!cr || !ext || !tt_mem_writable(ext, sizeof(*ext))) return rc(vc(cr), INVALID_ARGS);
+    if (dev && !tt_probe_com_slots(dev, { 40 }, false)) return rc(cr->ver, INVALID_ARGS);
+    tt::UnwindUndo cr_undo(cr.get(), ctx_ref_undo);
     unsigned zero = 0;
     memcpy(ext, &zero, sizeof zero);
+    tt::ComBoxNode<tt::IUnknown> *old_node = nullptr;
     {
-        tt::ScopedLock l(ags_ctx_lock);
+        AgsLock l;
+        old_node = cr->dx11_ctx_node;
+        cr->dx11_ctx_node = nullptr;
         cr->dx11_dev = cr->dx11_ctx = nullptr; cr->dx11_ext = 0;
     }
+    if (old_node) old_node->release();
     if (!dev) return 0;
     tt::IUnknown *ctx = nullptr;
-    ((ID3D11Device *)dev)->GetImmediateContext(&ctx);
+    { tt::AppCall app; ((ID3D11Device *)dev)->GetImmediateContext(&ctx); }
     if (!ctx) return 0;
-    ctx->Release();   /* the device keeps it alive */
+    auto *node = tt::ComBoxNode<tt::IUnknown>::adopt(ctx);
+    if (!node) return rc(cr->ver, OUT_OF_MEMORY);
+    tt::UnwindUndo node_undo(node, ags_node_release_undo);
     unsigned ext_bits = dx11_extensions(dev);
+    tt::ComBoxNode<tt::IUnknown> *prev = nullptr;
     {
-        tt::ScopedLock l(ags_ctx_lock);
+        AgsLock l;
+        prev = cr->dx11_ctx_node;
+        cr->dx11_ctx_node = node;
         cr->dx11_dev = dev; cr->dx11_ctx = ctx;
         cr->dx11_ext = ext_bits;
     }
+    node_undo.end();
+    if (prev) prev->release();
     unsigned bits = dx11_bits_v5(cr->ver, ext_bits);
     memcpy(ext, &bits, sizeof bits);
     return 0;
@@ -753,22 +940,38 @@ static CDECL int tt_agsDriverExtensionsDX11_DeInit(AGSContext *c)
 {
     CtxRef cr = ctx_acquire(c);
     if (!cr) return rc(last_ver(), INVALID_ARGS);
-    tt::ScopedLock l(ags_ctx_lock);
-    cr->dx11_dev = cr->dx11_ctx = nullptr; cr->dx11_ext = 0;
+    tt::UnwindUndo cr_undo(cr.get(), ctx_ref_undo);
+    tt::ComBoxNode<tt::IUnknown> *old_node = nullptr;
+    {
+        AgsLock l;
+        old_node = cr->dx11_ctx_node;
+        cr->dx11_ctx_node = nullptr;
+        cr->dx11_dev = cr->dx11_ctx = nullptr; cr->dx11_ext = 0;
+    }
+    if (old_node) old_node->release();
     return 0;
 }
 
 /* The extension calls: from 5.3 on (context, device context, ...), before (context, ...) on the immediate context.
  * One export serves both: its entry thunk asks tt_ags_is_old(c) (AGS_HIDDEN: ms_abi on x64 so the compiler preserves
- * Windows callee-saved rdi/rsi/xmm6-15, cdecl on i386; checks the live context registry without dereferencing invalid
- * pointers) and jumps to the matching function with all arguments untouched. */
-#define AGS_HIDDEN extern "C" __attribute__((visibility("hidden"), used)) CDECL
+ * Windows callee-saved rdi/rsi/xmm6-15, cdecl on i386; lock-free atomic check on sole context, zero XMM spills)
+ * and jumps to the matching function with all arguments untouched. */
+#define AGS_HIDDEN extern "C" __attribute__((visibility("hidden"), used, no_stack_protector)) CDECL
+TT_COLD_FN static uintptr_t ags_is_old_slow(uintptr_t cp, uintptr_t)
+{
+    const AGSContext *c = reinterpret_cast<const AGSContext *>(cp);
+    AgsLock l;
+    if (std::find(ags_live_ctxs.begin(), ags_live_ctxs.end(), c) == ags_live_ctxs.end()) return 0;
+    return c->ver < V530 ? 1u : 0u;
+}
 AGS_HIDDEN int tt_ags_is_old(const AGSContext *c)
 {
     if (!c) return 0;
-    tt::ScopedLock l(ags_ctx_lock);
-    if (std::find(ags_live_ctxs.begin(), ags_live_ctxs.end(), c) == ags_live_ctxs.end()) return 0;
-    return c->ver < V530 ? 1 : 0;
+    uintptr_t tag = __atomic_load_n(&ags_sole_tag, __ATOMIC_ACQUIRE);
+    if (__builtin_expect((tag & ~(uintptr_t)1u) == (uintptr_t)c, 1))
+        return (int)(tag & 1u);
+    if (!tag) return 0;
+    return (int)TT_COLD_CALL(ags_is_old_slow, c, 0);
 }
 #ifdef __x86_64__
 #define AGS_ENTRY(name) \
@@ -822,99 +1025,232 @@ AGS_HIDDEN int tt_ags_is_old(const AGSContext *c)
         "jmp tt_ags_" #name "_new" ::: "memory"); }
 #endif
 
-static void snap_dx11(AGSContext *c, unsigned *ext, tt::IUnknown **ctx)
+TT_COLD_FN static uintptr_t ags_find_live_locked_cold(uintptr_t cp, uintptr_t)
 {
-    tt::ScopedLock l(ags_ctx_lock);
-    *ext = c->dx11_ext;
-    if (ctx) *ctx = c->dx11_ctx;
+    const AGSContext *c = reinterpret_cast<const AGSContext *>(cp);
+    return std::find(ags_live_ctxs.begin(), ags_live_ctxs.end(), c) != ags_live_ctxs.end() ? 1u : 0u;
 }
-static int depth_bounds(AGSContext *c, tt::IUnknown *dc, bool use_imm, bool enabled, float min, float max)
+TT_COLD_FN static uintptr_t ags_rc_cold(uintptr_t v, uintptr_t r) { return (uintptr_t)rc((Ver)v, (Rc)r); }
+
+struct HotSnap {
+    Ver ver;
+    unsigned ext;
+    tt::IUnknown *imm;
+    tt::ComBoxNode<tt::IUnknown> *node;
+};
+static inline __attribute__((always_inline)) bool ags_hot_snap(AGSContext *c, bool use_imm, HotSnap *out)
 {
-    CtxRef cr = ctx_acquire(c);
-    if (!cr) return rc(last_ver(), INVALID_ARGS);
-    unsigned ext = 0; tt::IUnknown *imm = nullptr;
-    snap_dx11(cr.get(), &ext, use_imm ? &imm : nullptr);
-    if (use_imm) dc = imm;
-    ID3D11VkExtContext *e = (ext & X11_DEPTH_BOUNDS) ? ext_context(cr.get(), dc) : nullptr;
-    if (!e) return rc(cr->ver, EXT_NOT_SUPPORTED);
-    e->SetDepthBoundsTest(enabled, min, max);
-    e->Release();
-    return 0;
+    if (!c) return false;
+    ags_lock_fast();
+    uintptr_t tag = __atomic_load_n(&ags_sole_tag, __ATOMIC_RELAXED);
+    bool live = (__builtin_expect((tag & ~(uintptr_t)1u) == (uintptr_t)c, 1))
+        || (tag != 0 && TT_COLD_CALL(ags_find_live_locked_cold, c, 0) != 0);
+    if (__builtin_expect(live, 1)) {
+        out->ver = c->ver;
+        out->ext = c->dx11_ext;
+        if (use_imm) {
+            out->imm = c->dx11_ctx;
+            out->node = c->dx11_ctx_node;
+            if (out->node) out->node->pin();
+        } else {
+            out->imm = nullptr;
+            out->node = nullptr;
+        }
+    }
+    ags_unlock_fast();
+    return live;
 }
-AGS_HIDDEN int tt_ags_depth_new(AGSContext *c, tt::IUnknown *dc, bool enabled, float min, float max) { return depth_bounds(c, dc, false, enabled, min, max); }
-AGS_HIDDEN int tt_ags_depth_old(AGSContext *c, bool enabled, float min, float max) { return depth_bounds(c, nullptr, true, enabled, min, max); }
+static inline __attribute__((always_inline)) ID3D11VkExtContext *ags_ext_ctx_hot(tt::IUnknown *dc, size_t need_slot)
+{
+    if (!ags_com_slot_ok(dc, 0)) return nullptr;
+    ID3D11VkExtContext *e = nullptr;
+    HRESULT hr;
+    { AgsAppCall app; hr = dc->QueryInterface(IID_ID3D11VkExtContext, (void **)&e); }
+    if (hr < 0 || !e) return nullptr;
+    if (!ags_com_slot_ok(e, need_slot)) {
+        if (ags_com_slot_ok(e, 2)) { AgsAppCall app; e->Release(); }
+        return nullptr;
+    }
+    return e;
+}
+
+template <bool USE_IMM>
+static inline __attribute__((always_inline)) int depth_bounds_hot(AGSContext *c, tt::IUnknown *dc, bool enabled, float min, float max)
+{
+    uint32_t min_bits, max_bits;
+    memcpy(&min_bits, &min, 4);
+    memcpy(&max_bits, &max, 4);
+    __asm__("" : "+r"(min_bits), "+r"(max_bits));   /* keep float bits in GP regs across QI so XMM6-7 never spill */
+    HotSnap s{};
+    if (!ags_hot_snap(c, USE_IMM, &s)) return (int)TT_COLD_CALL(ags_rc_cold, (uintptr_t)last_ver(), INVALID_ARGS);
+    int res = 0;
+    if constexpr (USE_IMM) {
+        {
+            tt::UnwindUndo node_undo(s.node, ags_node_release_undo);
+            dc = s.imm;
+            ID3D11VkExtContext *e = (s.ext & X11_DEPTH_BOUNDS) ? ags_ext_ctx_hot(dc, 7) : nullptr;
+            if (!e) {
+                res = (int)TT_COLD_CALL(ags_rc_cold, (uintptr_t)s.ver, EXT_NOT_SUPPORTED);
+            } else {
+                float fmin, fmax;
+                memcpy(&fmin, &min_bits, 4);
+                memcpy(&fmax, &max_bits, 4);
+                { tt::UnwindUndo rel_e(e, ags_com_release_undo); AgsAppCall app; e->SetDepthBoundsTest(enabled, fmin, fmax); }
+                if (ags_com_slot_ok(e, 2)) { AgsAppCall app; e->Release(); }
+            }
+        }
+        if (s.node) TT_COLD_CALL(ags_node_release_cold, s.node, 0);
+        return res;
+    } else {
+        ID3D11VkExtContext *e = (s.ext & X11_DEPTH_BOUNDS) ? ags_ext_ctx_hot(dc, 7) : nullptr;
+        if (!e) return (int)TT_COLD_CALL(ags_rc_cold, (uintptr_t)s.ver, EXT_NOT_SUPPORTED);
+        float fmin, fmax;
+        memcpy(&fmin, &min_bits, 4);
+        memcpy(&fmax, &max_bits, 4);
+        { tt::UnwindUndo rel_e(e, ags_com_release_undo); AgsAppCall app; e->SetDepthBoundsTest(enabled, fmin, fmax); }
+        if (ags_com_slot_ok(e, 2)) { AgsAppCall app; e->Release(); }
+        return 0;
+    }
+}
+AGS_HIDDEN int tt_ags_depth_new(AGSContext *c, tt::IUnknown *dc, bool enabled, float min, float max) { return depth_bounds_hot<false>(c, dc, enabled, min, max); }
+AGS_HIDDEN int tt_ags_depth_old(AGSContext *c, bool enabled, float min, float max) { return depth_bounds_hot<true>(c, nullptr, enabled, min, max); }
 AGS_ENTRY(depth)
 
-static int uav_overlap(AGSContext *c, tt::IUnknown *dc, bool use_imm, bool on)
+template <bool USE_IMM>
+static inline __attribute__((always_inline)) int uav_overlap_hot(AGSContext *c, tt::IUnknown *dc, bool on)
 {
-    CtxRef cr = ctx_acquire(c);
-    if (!cr) return rc(last_ver(), INVALID_ARGS);
-    unsigned ext = 0; tt::IUnknown *imm = nullptr;
-    snap_dx11(cr.get(), &ext, use_imm ? &imm : nullptr);
-    if (use_imm) dc = imm;
-    ID3D11VkExtContext *e = (ext & X11_UAV_OVERLAP) ? ext_context(cr.get(), dc) : nullptr;
-    if (!e) return rc(cr->ver, EXT_NOT_SUPPORTED);
-    e->SetBarrierControl(on ? 1u /* D3D11_VK_BARRIER_CONTROL_IGNORE_WRITE_AFTER_WRITE */ : 0u);
-    e->Release();
-    return 0;
+    HotSnap s{};
+    if (!ags_hot_snap(c, USE_IMM, &s)) return (int)TT_COLD_CALL(ags_rc_cold, (uintptr_t)last_ver(), INVALID_ARGS);
+    int res = 0;
+    if constexpr (USE_IMM) {
+        {
+            tt::UnwindUndo node_undo(s.node, ags_node_release_undo);
+            dc = s.imm;
+            ID3D11VkExtContext *e = (s.ext & X11_UAV_OVERLAP) ? ags_ext_ctx_hot(dc, 8) : nullptr;
+            if (!e) {
+                res = (int)TT_COLD_CALL(ags_rc_cold, (uintptr_t)s.ver, EXT_NOT_SUPPORTED);
+            } else {
+                { tt::UnwindUndo rel_e(e, ags_com_release_undo); AgsAppCall app; e->SetBarrierControl(on ? 1u : 0u); }
+                if (ags_com_slot_ok(e, 2)) { AgsAppCall app; e->Release(); }
+            }
+        }
+        if (s.node) TT_COLD_CALL(ags_node_release_cold, s.node, 0);
+        return res;
+    } else {
+        ID3D11VkExtContext *e = (s.ext & X11_UAV_OVERLAP) ? ags_ext_ctx_hot(dc, 8) : nullptr;
+        if (!e) return (int)TT_COLD_CALL(ags_rc_cold, (uintptr_t)s.ver, EXT_NOT_SUPPORTED);
+        { tt::UnwindUndo rel_e(e, ags_com_release_undo); AgsAppCall app; e->SetBarrierControl(on ? 1u /* D3D11_VK_BARRIER_CONTROL_IGNORE_WRITE_AFTER_WRITE */ : 0u); }
+        if (ags_com_slot_ok(e, 2)) { AgsAppCall app; e->Release(); }
+        return 0;
+    }
 }
-AGS_HIDDEN int tt_ags_uavbegin_new(AGSContext *c, tt::IUnknown *dc) { return uav_overlap(c, dc, false, true); }
-AGS_HIDDEN int tt_ags_uavbegin_old(AGSContext *c) { return uav_overlap(c, nullptr, true, true); }
-AGS_HIDDEN int tt_ags_uavend_new(AGSContext *c, tt::IUnknown *dc) { return uav_overlap(c, dc, false, false); }
-AGS_HIDDEN int tt_ags_uavend_old(AGSContext *c) { return uav_overlap(c, nullptr, true, false); }
+AGS_HIDDEN int tt_ags_uavbegin_new(AGSContext *c, tt::IUnknown *dc) { return uav_overlap_hot<false>(c, dc, true); }
+AGS_HIDDEN int tt_ags_uavbegin_old(AGSContext *c) { return uav_overlap_hot<true>(c, nullptr, true); }
+AGS_HIDDEN int tt_ags_uavend_new(AGSContext *c, tt::IUnknown *dc) { return uav_overlap_hot<false>(c, dc, false); }
+AGS_HIDDEN int tt_ags_uavend_old(AGSContext *c) { return uav_overlap_hot<true>(c, nullptr, false); }
 AGS_ENTRY(uavbegin)
 AGS_ENTRY(uavend)
 
-static int mdi(AGSContext *c, tt::IUnknown *dc, bool use_imm, bool indexed, unsigned n, tt::IUnknown *args, unsigned off, unsigned stride)
+template <bool USE_IMM>
+static inline __attribute__((always_inline)) int mdi_hot(AGSContext *c, tt::IUnknown *dc, bool indexed, unsigned n, tt::IUnknown *args, unsigned off, unsigned stride)
 {
-    CtxRef cr = ctx_acquire(c);
-    if (!cr) return rc(last_ver(), INVALID_ARGS);
-    unsigned ext = 0; tt::IUnknown *imm = nullptr;
-    snap_dx11(cr.get(), &ext, use_imm ? &imm : nullptr);
-    if (use_imm) dc = imm;
-    ID3D11VkExtContext *e = (ext & X11_MDI) ? ext_context(cr.get(), dc) : nullptr;
-    if (!e) return rc(cr->ver, EXT_NOT_SUPPORTED);
-    if (indexed) e->MultiDrawIndexedIndirect(n, args, off, stride);
-    else e->MultiDrawIndirect(n, args, off, stride);
-    e->Release();
-    return 0;
+    HotSnap s{};
+    if (!ags_hot_snap(c, USE_IMM, &s)) return (int)TT_COLD_CALL(ags_rc_cold, (uintptr_t)last_ver(), INVALID_ARGS);
+    int res = 0;
+    if constexpr (USE_IMM) {
+        {
+            tt::UnwindUndo node_undo(s.node, ags_node_release_undo);
+            dc = s.imm;
+            ID3D11VkExtContext *e = (s.ext & X11_MDI) ? ags_ext_ctx_hot(dc, indexed ? 4u : 3u) : nullptr;
+            if (!e) {
+                res = (int)TT_COLD_CALL(ags_rc_cold, (uintptr_t)s.ver, EXT_NOT_SUPPORTED);
+            } else {
+                {
+                    tt::UnwindUndo rel_e(e, ags_com_release_undo);
+                    AgsAppCall app;
+                    if (indexed) e->MultiDrawIndexedIndirect(n, args, off, stride);
+                    else e->MultiDrawIndirect(n, args, off, stride);
+                }
+                if (ags_com_slot_ok(e, 2)) { AgsAppCall app; e->Release(); }
+            }
+        }
+        if (s.node) TT_COLD_CALL(ags_node_release_cold, s.node, 0);
+        return res;
+    } else {
+        ID3D11VkExtContext *e = (s.ext & X11_MDI) ? ags_ext_ctx_hot(dc, indexed ? 4u : 3u) : nullptr;
+        if (!e) return (int)TT_COLD_CALL(ags_rc_cold, (uintptr_t)s.ver, EXT_NOT_SUPPORTED);
+        {
+            tt::UnwindUndo rel_e(e, ags_com_release_undo);
+            AgsAppCall app;
+            if (indexed) e->MultiDrawIndexedIndirect(n, args, off, stride);
+            else e->MultiDrawIndirect(n, args, off, stride);
+        }
+        if (ags_com_slot_ok(e, 2)) { AgsAppCall app; e->Release(); }
+        return 0;
+    }
 }
-AGS_HIDDEN int tt_ags_mdi_new(AGSContext *c, tt::IUnknown *dc, unsigned n, tt::IUnknown *args, unsigned off, unsigned stride) { return mdi(c, dc, false, false, n, args, off, stride); }
-AGS_HIDDEN int tt_ags_mdi_old(AGSContext *c, unsigned n, tt::IUnknown *args, unsigned off, unsigned stride) { return mdi(c, nullptr, true, false, n, args, off, stride); }
-AGS_HIDDEN int tt_ags_mdii_new(AGSContext *c, tt::IUnknown *dc, unsigned n, tt::IUnknown *args, unsigned off, unsigned stride) { return mdi(c, dc, false, true, n, args, off, stride); }
-AGS_HIDDEN int tt_ags_mdii_old(AGSContext *c, unsigned n, tt::IUnknown *args, unsigned off, unsigned stride) { return mdi(c, nullptr, true, true, n, args, off, stride); }
+AGS_HIDDEN int tt_ags_mdi_new(AGSContext *c, tt::IUnknown *dc, unsigned n, tt::IUnknown *args, unsigned off, unsigned stride) { return mdi_hot<false>(c, dc, false, n, args, off, stride); }
+AGS_HIDDEN int tt_ags_mdi_old(AGSContext *c, unsigned n, tt::IUnknown *args, unsigned off, unsigned stride) { return mdi_hot<true>(c, nullptr, false, n, args, off, stride); }
+AGS_HIDDEN int tt_ags_mdii_new(AGSContext *c, tt::IUnknown *dc, unsigned n, tt::IUnknown *args, unsigned off, unsigned stride) { return mdi_hot<false>(c, dc, true, n, args, off, stride); }
+AGS_HIDDEN int tt_ags_mdii_old(AGSContext *c, unsigned n, tt::IUnknown *args, unsigned off, unsigned stride) { return mdi_hot<true>(c, nullptr, true, n, args, off, stride); }
 AGS_ENTRY(mdi)
 AGS_ENTRY(mdii)
 
 /* the most draws the argument buffer holds from off on: AGS's count variants have no maximum of their own. A draw
  * needs its argument block (D3D11_DRAW_INSTANCED_INDIRECT_ARGS 16 bytes, ..._INDEXED_... 20), not a whole stride
  * (bug: (size - off) / stride dropped the last draw of a buffer that ends right after its arguments). */
-static uint32_t max_draws(tt::IUnknown *args, unsigned off, unsigned stride, unsigned arg_size)
+static inline __attribute__((always_inline)) uint32_t max_draws_hot(tt::IUnknown *args, unsigned off, unsigned stride, unsigned arg_size)
 {
-    if (!args || !stride) return 0;
+    if (!stride || !ags_com_slot_ok(args, 10)) return 0;
     UINT desc[6] = {};
-    ((ID3D11Buffer *)args)->GetDesc(desc);   /* the game passes an ID3D11Buffer */
+    { AgsAppCall app; ((ID3D11Buffer *)args)->GetDesc(desc); }   /* the game passes an ID3D11Buffer */
     if (desc[0] < off || desc[0] - off < arg_size) return 0;
     return (desc[0] - off - arg_size) / stride + 1;
 }
-static int mdi_count(AGSContext *c, tt::IUnknown *dc, bool use_imm, bool indexed, tt::IUnknown *count, unsigned count_off, tt::IUnknown *args, unsigned off, unsigned stride)
+template <bool USE_IMM>
+static inline __attribute__((always_inline)) int mdi_count_hot(AGSContext *c, tt::IUnknown *dc, bool indexed, tt::IUnknown *count, unsigned count_off, tt::IUnknown *args, unsigned off, unsigned stride)
 {
-    CtxRef cr = ctx_acquire(c);
-    if (!cr) return rc(last_ver(), INVALID_ARGS);
-    unsigned ext = 0; tt::IUnknown *imm = nullptr;
-    snap_dx11(cr.get(), &ext, use_imm ? &imm : nullptr);
-    if (use_imm) dc = imm;
-    ID3D11VkExtContext *e = (ext & X11_MDI_COUNT) ? ext_context(cr.get(), dc) : nullptr;
-    if (!e) return rc(cr->ver, EXT_NOT_SUPPORTED);
-    if (indexed) e->MultiDrawIndexedIndirectCount(max_draws(args, off, stride, 20), count, count_off, args, off, stride);
-    else e->MultiDrawIndirectCount(max_draws(args, off, stride, 16), count, count_off, args, off, stride);
-    e->Release();
-    return 0;
+    HotSnap s{};
+    if (!ags_hot_snap(c, USE_IMM, &s)) return (int)TT_COLD_CALL(ags_rc_cold, (uintptr_t)last_ver(), INVALID_ARGS);
+    int res = 0;
+    if constexpr (USE_IMM) {
+        {
+            tt::UnwindUndo node_undo(s.node, ags_node_release_undo);
+            dc = s.imm;
+            ID3D11VkExtContext *e = (s.ext & X11_MDI_COUNT) ? ags_ext_ctx_hot(dc, indexed ? 6u : 5u) : nullptr;
+            if (!e) {
+                res = (int)TT_COLD_CALL(ags_rc_cold, (uintptr_t)s.ver, EXT_NOT_SUPPORTED);
+            } else {
+                {
+                    tt::UnwindUndo rel_e(e, ags_com_release_undo);
+                    uint32_t md = max_draws_hot(args, off, stride, indexed ? 20u : 16u);
+                    AgsAppCall app;
+                    if (indexed) e->MultiDrawIndexedIndirectCount(md, count, count_off, args, off, stride);
+                    else e->MultiDrawIndirectCount(md, count, count_off, args, off, stride);
+                }
+                if (ags_com_slot_ok(e, 2)) { AgsAppCall app; e->Release(); }
+            }
+        }
+        if (s.node) TT_COLD_CALL(ags_node_release_cold, s.node, 0);
+        return res;
+    } else {
+        ID3D11VkExtContext *e = (s.ext & X11_MDI_COUNT) ? ags_ext_ctx_hot(dc, indexed ? 6u : 5u) : nullptr;
+        if (!e) return (int)TT_COLD_CALL(ags_rc_cold, (uintptr_t)s.ver, EXT_NOT_SUPPORTED);
+        {
+            tt::UnwindUndo rel_e(e, ags_com_release_undo);
+            uint32_t md = max_draws_hot(args, off, stride, indexed ? 20u : 16u);
+            AgsAppCall app;
+            if (indexed) e->MultiDrawIndexedIndirectCount(md, count, count_off, args, off, stride);
+            else e->MultiDrawIndirectCount(md, count, count_off, args, off, stride);
+        }
+        if (ags_com_slot_ok(e, 2)) { AgsAppCall app; e->Release(); }
+        return 0;
+    }
 }
-AGS_HIDDEN int tt_ags_mdic_new(AGSContext *c, tt::IUnknown *dc, tt::IUnknown *count, unsigned coff, tt::IUnknown *args, unsigned off, unsigned stride) { return mdi_count(c, dc, false, false, count, coff, args, off, stride); }
-AGS_HIDDEN int tt_ags_mdic_old(AGSContext *c, tt::IUnknown *count, unsigned coff, tt::IUnknown *args, unsigned off, unsigned stride) { return mdi_count(c, nullptr, true, false, count, coff, args, off, stride); }
-AGS_HIDDEN int tt_ags_mdiic_new(AGSContext *c, tt::IUnknown *dc, tt::IUnknown *count, unsigned coff, tt::IUnknown *args, unsigned off, unsigned stride) { return mdi_count(c, dc, false, true, count, coff, args, off, stride); }
-AGS_HIDDEN int tt_ags_mdiic_old(AGSContext *c, tt::IUnknown *count, unsigned coff, tt::IUnknown *args, unsigned off, unsigned stride) { return mdi_count(c, nullptr, true, true, count, coff, args, off, stride); }
+AGS_HIDDEN int tt_ags_mdic_new(AGSContext *c, tt::IUnknown *dc, tt::IUnknown *count, unsigned coff, tt::IUnknown *args, unsigned off, unsigned stride) { return mdi_count_hot<false>(c, dc, false, count, coff, args, off, stride); }
+AGS_HIDDEN int tt_ags_mdic_old(AGSContext *c, tt::IUnknown *count, unsigned coff, tt::IUnknown *args, unsigned off, unsigned stride) { return mdi_count_hot<true>(c, nullptr, false, count, coff, args, off, stride); }
+AGS_HIDDEN int tt_ags_mdiic_new(AGSContext *c, tt::IUnknown *dc, tt::IUnknown *count, unsigned coff, tt::IUnknown *args, unsigned off, unsigned stride) { return mdi_count_hot<false>(c, dc, true, count, coff, args, off, stride); }
+AGS_HIDDEN int tt_ags_mdiic_old(AGSContext *c, tt::IUnknown *count, unsigned coff, tt::IUnknown *args, unsigned off, unsigned stride) { return mdi_count_hot<true>(c, nullptr, true, count, coff, args, off, stride); }
 AGS_ENTRY(mdic)
 AGS_ENTRY(mdiic)
 #undef AGS_ENTRY
@@ -968,12 +1304,23 @@ static CDECL int ags_dx11_create_not_supported(AGSContext *c, const void *, cons
 /* D3D12 through VKD3D-Proton */
 static unsigned dx12_extensions(Ver v, tt::IUnknown *dev, unsigned uav_slot, bool slot_given)
 {
+    if (!tt_probe_com_slots(dev, { 0 }, false)) return 0;
     ID3D12DeviceExt3 *ext = nullptr;
-    if (dev->QueryInterface(IID_ID3D12DeviceExt3, (void **)&ext) < 0 || !ext) return 0;
+    HRESULT hr = E_FAIL;
+    { tt::AppCall app; hr = dev->QueryInterface(IID_ID3D12DeviceExt3, (void **)&ext); }
+    if (hr < 0 || !ext) return 0;
+    tt::UnwindUndo ext_undo(ext, ags_com_release_undo);
     unsigned bits = 0;   /* AGS 6 bitfield = VKD3D-Proton's D3D12_AGS_EXTENSION numbering */
-    for (unsigned i = 0; i < 13; i++) if (ext->SupportsAGSExtension(i)) bits |= 1u << i;
-    if ((bits & 1u << 4 /* UAV_BIND_SLOT */) && slot_given) ext->SetAGSUAVSlot(uav_slot);
-    ext->Release();
+    if (tt_probe_com_slots(ext, { 16 }, false)) {
+        tt::AppCall app;
+        for (unsigned i = 0; i < 13; i++) if (ext->SupportsAGSExtension(i)) bits |= 1u << i;
+    }
+    if ((bits & 1u << 4 /* UAV_BIND_SLOT */) && slot_given && tt_probe_com_slots(ext, { 17 }, false)) {
+        tt::AppCall app;
+        ext->SetAGSUAVSlot(uav_slot);
+    }
+    ext_undo.end();
+    tt::com_release_safe(ext);
     if (v >= V600) return bits;
     /* AGS 5 numbering: intrinsics16 = bits 0-7, intrinsics17 = 8-9, user markers 10, app registration 11, UAV bind slot 12,
      * intrinsics19 = draw index 13 + atomic U64 14 (5.4.0 on), base vertex 15, base instance 16, wave size 17 (5.4.2) */
@@ -1005,6 +1352,7 @@ static CDECL int tt_agsDriverExtensionsDX12_CreateDevice(AGSContext *c, const DX
         if (!tt_mem_readable(ep, esz)) return rc(cr->ver, INVALID_ARGS);
         if (slot) memcpy(&uav_slot, &ep->uavSlot, sizeof uav_slot);
     }
+    tt::UnwindUndo cr_undo(cr.get(), ctx_ref_undo);
     DX12Create cpv;
     memcpy(&cpv, cp, sizeof cpv);
     DX12Ret out = {};
@@ -1012,10 +1360,14 @@ static CDECL int tt_agsDriverExtensionsDX12_CreateDevice(AGSContext *c, const DX
     auto create = (d3d12_create_t)tt_amd_native_proc("d3d12.dll", "D3D12CreateDevice");
     if (!create) return rc(cr->ver, MISSING_DLL);
     void *dev = nullptr;
-    if (create(cpv.pAdapter, cpv.FeatureLevel, cpv.iid, &dev) < 0 || !dev) return rc(cr->ver, DX_FAILURE);
+    HRESULT hr = E_FAIL;
+    { tt::AppCall app; hr = create(cpv.pAdapter, cpv.FeatureLevel, cpv.iid, &dev); }
+    if (hr < 0 || !dev) return rc(cr->ver, DX_FAILURE);
+    tt::UnwindUndo dev_undo(dev, ags_com_release_undo);
     out.pDevice = (tt::IUnknown *)dev;
     out.extensionsSupported = dx12_extensions(cr->ver, out.pDevice, uav_slot, slot);
     memcpy(ret, &out, sizeof out);
+    dev_undo.end();
     return 0;
 }
 static CDECL int tt_agsDriverExtensionsDX12_DestroyDevice(AGSContext *c, tt::IUnknown *dev, unsigned *refs)
@@ -1023,7 +1375,13 @@ static CDECL int tt_agsDriverExtensionsDX12_DestroyDevice(AGSContext *c, tt::IUn
     CtxRef cr = ctx_acquire(c);
     if (!cr) return rc(last_ver(), INVALID_ARGS);
     if (refs && !tt_mem_writable(refs, sizeof(*refs))) return rc(cr->ver, INVALID_ARGS);
-    if (dev) { ULONG r = dev->Release(); if (refs) { unsigned ur = (unsigned)r; memcpy(refs, &ur, sizeof ur); } }
+    if (dev && !tt_probe_com_slots(dev, { 2 }, false)) return rc(cr->ver, INVALID_ARGS);
+    tt::UnwindUndo cr_undo(cr.get(), ctx_ref_undo);
+    if (dev) {
+        ULONG r = 0;
+        { tt::AppCall app; r = dev->Release(); }
+        if (refs) { unsigned ur = (unsigned)r; memcpy(refs, &ur, sizeof ur); }
+    }
     return 0;
 }
 /* 4.x - 5.1: extensions of a device the game created */
@@ -1031,6 +1389,8 @@ static CDECL int tt_agsDriverExtensionsDX12_Init(AGSContext *c, tt::IUnknown *de
 {
     CtxRef cr = ctx_acquire(c);
     if (!cr || !ext || !tt_mem_writable(ext, sizeof(*ext))) return rc(vc(cr), INVALID_ARGS);
+    if (dev && !tt_probe_com_slots(dev, { 0 }, false)) return rc(cr->ver, INVALID_ARGS);
+    tt::UnwindUndo cr_undo(cr.get(), ctx_ref_undo);
     unsigned bits = dev ? dx12_extensions(cr->ver, dev, 0, false) : 0;
     memcpy(ext, &bits, sizeof bits);
     return 0;

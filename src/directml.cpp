@@ -19,6 +19,7 @@
 #include "util/com_box.h"
 #include "util/guest_probe.h"
 #include "util/live_com.h"
+#include "util/unwind_undo.h"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -920,7 +921,9 @@ static bool parse_operator_desc(const DML_OPERATOR_DESC *desc, OperatorSpec *spe
         memcpy(&c, d, sizeof(c));
         TensorInfo in, out;
         if (!parse_tensor_desc(c.InputTensor, &in) || !parse_tensor_desc(c.OutputTensor, &out)) return false;
+        if (c.ChannelCount > 65536u) return false;
         if (c.ChannelCount > 0 && c.Bias) {
+            if (in.sizes.size() >= 2 && c.ChannelCount > in.sizes[1]) return false;
             if (!tt_probe_read_array(c.Bias, c.ChannelCount, sizeof(float))) return false;
             spec->channel_bias.resize(c.ChannelCount);
             memcpy(spec->channel_bias.data(), c.Bias, c.ChannelCount * sizeof(float));
@@ -1096,13 +1099,13 @@ static bool map_binding(const tt::ComBox<tt::IUnknown> &res, UINT64 offset, UINT
 static void unmap_binding(MappedBinding &mb, bool wrote)
 {
     if (!mb.mapped || !mb.res) return;
+    mb.mapped = false;
     tt::IUnknown *r = mb.res.get();
     if (tt_probe_com_iface(r, 10, true)) {
         auto fn_unmap = (void (WINAPI *)(tt::IUnknown *, UINT32, const D3D12_RANGE *))com_vslot(r, 9);
         D3D12_RANGE range = { wrote ? (SIZE_T)mb.offset : 0, wrote ? (SIZE_T)(mb.offset + mb.size) : 0 };
         { tt::AppCall app; fn_unmap(r, 0, &range); }
     }
-    mb.mapped = false;
     mb.res.reset();
 }
 
@@ -1655,6 +1658,24 @@ public:
     HRESULT WINAPI SetName(const WCHAR *name) override { return pdata_.set_name(name); }
     HRESULT WINAPI GetDevice(const GUID &riid, void **ppv) override;
 
+    struct DispatchState {
+        tt::ComPtr<DmlBindingTable>     bt;
+        tt::ComPtr<DmlCompiledOperator> co;
+        std::vector<BoundSlot>          ins, outs;
+        std::vector<MappedBinding>      m_ins, m_outs;
+        bool                            executed = false;
+    };
+    static void dispatch_cleanup(void *p)
+    {
+        auto *st = static_cast<DispatchState *>(p);
+        if (!st) return;
+        for (size_t i = st->m_outs.size(); i--;)
+            unmap_binding(st->m_outs[i], st->executed);
+        for (size_t i = st->m_ins.size(); i--;)
+            unmap_binding(st->m_ins[i], false);
+        delete st;
+    }
+
     void WINAPI RecordDispatch(tt::IUnknown *commandList, IDMLDispatchable *dispatchable,
                                IDMLBindingTable *bindings) override
     {
@@ -1669,24 +1690,29 @@ public:
         auto co = DmlCompiledOperator::acquire(dispatchable);
         if (!co) return;
 
-        std::vector<BoundSlot> ins, outs;
-        bt->snapshot(ins, outs);
+        auto *st = new (std::nothrow) DispatchState();
+        if (!st) return;
+        st->bt = std::move(bt);
+        st->co = std::move(co);
+        tt::UnwindUndo guard(st, dispatch_cleanup);
 
-        std::vector<MappedBinding> m_ins(ins.size());
-        std::vector<MappedBinding> m_outs(outs.size());
-        for (size_t i = 0; i < ins.size(); ++i) {
-            if (ins[i].res && ins[i].size > 0)
-                map_binding(ins[i].res, ins[i].offset, ins[i].size, false, &m_ins[i]);
+        st->bt->snapshot(st->ins, st->outs);
+        st->m_ins.resize(st->ins.size());
+        st->m_outs.resize(st->outs.size());
+        for (size_t i = 0; i < st->ins.size(); ++i) {
+            if (st->ins[i].res && st->ins[i].size > 0)
+                map_binding(st->ins[i].res, st->ins[i].offset, st->ins[i].size, false, &st->m_ins[i]);
         }
-        for (size_t i = 0; i < outs.size(); ++i) {
-            if (outs[i].res && outs[i].size > 0)
-                map_binding(outs[i].res, outs[i].offset, outs[i].size, true, &m_outs[i]);
+        for (size_t i = 0; i < st->outs.size(); ++i) {
+            if (st->outs[i].res && st->outs[i].size > 0)
+                map_binding(st->outs[i].res, st->outs[i].offset, st->outs[i].size, true, &st->m_outs[i]);
         }
 
-        execute_operator_cpu(co->spec(), m_ins, m_outs);
+        execute_operator_cpu(st->co->spec(), st->m_ins, st->m_outs);
+        st->executed = true;
 
-        for (auto &mb : m_outs) unmap_binding(mb, true);
-        for (auto &mb : m_ins)  unmap_binding(mb, false);
+        guard.end();
+        dispatch_cleanup(st);
     }
 };
 

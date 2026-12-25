@@ -20,11 +20,14 @@
  */
 #include "amd_gpu.h"
 #include "display.h"
+#include "util/com_box.h"
+#include "util/com_slots.h"
 #include "util/drm_ioctl.h"
 #include "util/fnv1a.h"
 #include "util/gpu_name.h"
 #include "util/guid.h"
 #include "util/poll_eintr.h"
+#include "util/unwind_undo.h"
 #include <vulkan/vulkan.h>
 #include <dirent.h>
 #include <dlfcn.h>
@@ -511,6 +514,8 @@ static int drm_vrr_capable(const char *connector)
     return r;
 }
 
+static void amd_com_release_undo(void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
+
 int tt_gpu_displays(tt_gpu_display *out, int max, bool with_dxgi)
 {
     int n = 0;
@@ -547,37 +552,58 @@ int tt_gpu_displays(tt_gpu_display *out, int max, bool with_dxgi)
     if (!with_dxgi || !n) return n;
     auto cf = (create_factory1_t)tt_amd_native_proc("dxgi.dll", "CreateDXGIFactory1");
     IDXGIFactory1 *f = nullptr;
-    if (!cf || cf(IID_IDXGIFactory1_amd, (void **)&f) < 0 || !f) return n;
-    IDXGIAdapter1 *a = nullptr;
-    for (UINT ai = 0; f->EnumAdapters1(ai, &a) >= 0 && a; ai++) {
-        tt::IUnknown *o = nullptr;
-        for (UINT oi = 0; a->EnumOutputs(oi, &o) >= 0 && o; oi++) {
-            IDXGIOutput6 *o6 = nullptr;
-            DXGI_OUTPUT_DESC1 desc;
-            if (o->QueryInterface(IID_IDXGIOutput6_amd, (void **)&o6) >= 0 && o6) {
-                if (o6->GetDesc1(&desc) >= 0) {
-                    char dev[32] = "";
-                    for (int k = 0; k < 31 && desc.DeviceName[k]; k++) dev[k] = (char)desc.DeviceName[k];
-                    for (int k = 0; k < n; k++) {
-                        if (strcasecmp(out[k].gdi, dev)) continue;
-                        tt_gpu_display &d = out[k];
-                        d.hdr10 = desc.ColorSpace == 12 /* DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 */;
-                        d.red[0] = desc.RedPrimary[0]; d.red[1] = desc.RedPrimary[1];
-                        d.green[0] = desc.GreenPrimary[0]; d.green[1] = desc.GreenPrimary[1];
-                        d.blue[0] = desc.BluePrimary[0]; d.blue[1] = desc.BluePrimary[1];
-                        d.white[0] = desc.WhitePoint[0]; d.white[1] = desc.WhitePoint[1];
-                        d.min_lum = desc.MinLuminance; d.max_lum = desc.MaxLuminance; d.max_full_frame_lum = desc.MaxFullFrameLuminance;
+    HRESULT hr = E_FAIL;
+    if (cf) { tt::AppCall app; hr = cf(IID_IDXGIFactory1_amd, (void **)&f); }
+    if (hr < 0 || !f) return n;
+    tt::UnwindUndo f_undo(f, amd_com_release_undo);
+    if (tt_probe_com_slots(f, { 12 }, false)) {
+        for (UINT ai = 0;; ai++) {
+            IDXGIAdapter1 *a = nullptr;
+            { tt::AppCall app; hr = f->EnumAdapters1(ai, &a); }
+            if (hr < 0 || !a) break;
+            tt::UnwindUndo a_undo(a, amd_com_release_undo);
+            if (tt_probe_com_slots(a, { 7 }, false)) {
+                for (UINT oi = 0;; oi++) {
+                    tt::IUnknown *o = nullptr;
+                    { tt::AppCall app; hr = a->EnumOutputs(oi, &o); }
+                    if (hr < 0 || !o) break;
+                    tt::UnwindUndo o_undo(o, amd_com_release_undo);
+                    if (tt_probe_com_slots(o, { 0 }, false)) {
+                        IDXGIOutput6 *o6 = nullptr;
+                        { tt::AppCall app; hr = o->QueryInterface(IID_IDXGIOutput6_amd, (void **)&o6); }
+                        if (hr >= 0 && o6) {
+                            tt::UnwindUndo o6_undo(o6, amd_com_release_undo);
+                            DXGI_OUTPUT_DESC1 desc{};
+                            HRESULT dhr = E_FAIL;
+                            if (tt_probe_com_slots(o6, { 27 }, false)) { tt::AppCall app; dhr = o6->GetDesc1(&desc); }
+                            if (dhr >= 0) {
+                                char dev[32] = "";
+                                for (int k = 0; k < 31 && desc.DeviceName[k]; k++) dev[k] = (char)desc.DeviceName[k];
+                                for (int k = 0; k < n; k++) {
+                                    if (strcasecmp(out[k].gdi, dev)) continue;
+                                    tt_gpu_display &d = out[k];
+                                    d.hdr10 = desc.ColorSpace == 12 /* DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 */;
+                                    d.red[0] = desc.RedPrimary[0]; d.red[1] = desc.RedPrimary[1];
+                                    d.green[0] = desc.GreenPrimary[0]; d.green[1] = desc.GreenPrimary[1];
+                                    d.blue[0] = desc.BluePrimary[0]; d.blue[1] = desc.BluePrimary[1];
+                                    d.white[0] = desc.WhitePoint[0]; d.white[1] = desc.WhitePoint[1];
+                                    d.min_lum = desc.MinLuminance; d.max_lum = desc.MaxLuminance; d.max_full_frame_lum = desc.MaxFullFrameLuminance;
+                                }
+                            }
+                            o6_undo.end();
+                            tt::com_release_safe(o6);
+                        }
                     }
+                    o_undo.end();
+                    tt::com_release_safe(o);
                 }
-                o6->Release();
             }
-            o->Release();
-            o = nullptr;
+            a_undo.end();
+            tt::com_release_safe(a);
         }
-        a->Release();
-        a = nullptr;
     }
-    f->Release();
+    f_undo.end();
+    tt::com_release_safe(f);
     return n;
 }
 
@@ -585,14 +611,26 @@ bool tt_amd_set_hdr(UINT colour_space, const DXGI_HDR_METADATA_HDR10 &md)
 {
     auto cf = (create_factory1_t)tt_amd_native_proc("dxgi.dll", "CreateDXGIFactory1");
     tt::IUnknown *f = nullptr;
-    IDXGIVkInteropFactory1 *interop = nullptr;
     bool ok = false;
-    if (cf && cf(IID_IDXGIFactory1_amd, (void **)&f) >= 0 && f) {
-        if (f->QueryInterface(IID_IDXGIVkInteropFactory1, (void **)&interop) >= 0 && interop) {
-            ok = interop->SetGlobalHDRState(colour_space, &md) >= 0;
-            interop->Release();
+    HRESULT hr = E_FAIL;
+    if (cf) { tt::AppCall app; hr = cf(IID_IDXGIFactory1_amd, (void **)&f); }
+    if (hr >= 0 && f) {
+        tt::UnwindUndo f_undo(f, amd_com_release_undo);
+        if (tt_probe_com_slots(f, { 0 }, false)) {
+            IDXGIVkInteropFactory1 *interop = nullptr;
+            { tt::AppCall app; hr = f->QueryInterface(IID_IDXGIVkInteropFactory1, (void **)&interop); }
+            if (hr >= 0 && interop) {
+                tt::UnwindUndo i_undo(interop, amd_com_release_undo);
+                if (tt_probe_com_slots(interop, { 5 }, false)) {
+                    tt::AppCall app;
+                    ok = interop->SetGlobalHDRState(colour_space, &md) >= 0;
+                }
+                i_undo.end();
+                tt::com_release_safe(interop);
+            }
         }
-        f->Release();
+        f_undo.end();
+        tt::com_release_safe(f);
     }
     return ok;
 }
@@ -638,6 +676,7 @@ struct FfxApi final : tt::Com<FfxApi, IAmdExtFfxApi> {
             return E_NOINTERFACE;
         }
         if (!once_ok++) tt_log("amdxc64: FidelityFX upscaler provided by amdxcffx64.dll (FSR 4)\n");
+        tt::AppCall app;
         return fn(data, size);
     }
 };
@@ -688,15 +727,14 @@ static bool device_wmma_fp8(tt::IUnknown *dev)
     HRESULT hr;
     { tt::AppCall app; hr = dev->QueryInterface(IID_ID3D12DeviceExt3, (void **)&ext); }
     if (hr < 0 || !ext) return false;
+    tt::UnwindUndo ext_undo(ext, amd_com_release_undo);
     bool r = false;
     if (tt::com_outer_slot_ok(ext, 16)) {
         tt::AppCall app;
         r = ext->SupportsAGSExtension(TT_D3D12_AGS_EXTENSION_WMMA_FP8) != 0;
     }
-    if (tt::com_outer_slot_ok(ext, 2)) {
-        tt::AppCall app;
-        ext->Release();
-    }
+    ext_undo.end();
+    tt::com_release_safe(ext);
     return r;
 }
 
