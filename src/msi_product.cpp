@@ -3454,19 +3454,33 @@ static UINT determine_applicable(const ustr &pkg, DWORD n, std::vector<ustr> dat
 }
 static WINAPI UINT tt_MsiDetermineApplicablePatchesW(const WCHAR *pkg, DWORD n, PATCHSEQ_ *info)
 {
-    if (!pkg || !*pkg || !n || !info) return ERROR_INVALID_PARAMETER;
+    ustr pw;
+    if (!pkg || !n || n > 65536 || !info || !probe_wstr(pkg, pw) || pw.empty()) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(info, (size_t)n * sizeof(*info))) return ERROR_INVALID_PARAMETER;
     std::vector<ustr> d; std::vector<int> t; std::vector<DWORD> o(n); std::vector<UINT> st(n);
-    for (DWORD i = 0; i < n; i++) { if (!info[i].data) return ERROR_INVALID_PARAMETER; d.push_back(wz(info[i].data)); t.push_back(info[i].type); }
-    UINT r = determine_applicable(wz(pkg), n, d, t, o.data(), st.data());
+    d.reserve(n); t.reserve(n);
+    for (DWORD i = 0; i < n; i++) {
+        ustr dw;
+        if (!probe_wstr(info[i].data, dw)) return ERROR_INVALID_PARAMETER;
+        d.push_back(std::move(dw)); t.push_back(info[i].type);
+    }
+    UINT r = determine_applicable(pw, n, d, t, o.data(), st.data());
     if (!r) for (DWORD i = 0; i < n; i++) { info[i].order = o[i]; info[i].status = st[i]; }
     return r;
 }
 static WINAPI UINT tt_MsiDetermineApplicablePatchesA(const char *pkg, DWORD n, PATCHSEQA_ *info)
 {
-    if (!pkg || !*pkg || !n || !info) return ERROR_INVALID_PARAMETER;
+    std::string pa;
+    if (!pkg || !n || n > 65536 || !info || !probe_astr(pkg, pa) || pa.empty()) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(info, (size_t)n * sizeof(*info))) return ERROR_INVALID_PARAMETER;
     std::vector<ustr> d; std::vector<int> t; std::vector<DWORD> o(n); std::vector<UINT> st(n);
-    for (DWORD i = 0; i < n; i++) { if (!info[i].data) return ERROR_INVALID_PARAMETER; d.push_back(ansi_to_u16(info[i].data)); t.push_back(info[i].type); }
-    UINT r = determine_applicable(ansi_to_u16(pkg), n, d, t, o.data(), st.data());
+    d.reserve(n); t.reserve(n);
+    for (DWORD i = 0; i < n; i++) {
+        std::string da;
+        if (!probe_astr(info[i].data, da)) return ERROR_INVALID_PARAMETER;
+        d.push_back(ansi_to_u16(da.c_str())); t.push_back(info[i].type);
+    }
+    UINT r = determine_applicable(ansi_to_u16(pa.c_str()), n, d, t, o.data(), st.data());
     if (!r) for (DWORD i = 0; i < n; i++) { info[i].order = o[i]; info[i].status = st[i]; }
     return r;
 }
@@ -4110,7 +4124,12 @@ static UINT get_patch_file_list_impl(const ustr &product, const ustr &patches_st
     DWORD *arr = (DWORD *)tt_LocalAlloc(0 /* LMEM_FIXED */, bytes);
     if (!arr) return 14 /* ERROR_OUTOFMEMORY */;
     for (size_t i = 0; i < files.size(); i++) {
-        Ptr<Record> rec(new Record(1));
+        Ptr<Record> rec(new (std::nothrow) Record(1));
+        if (!rec) {
+            for (size_t j = 0; j < i; j++) handle_close(arr[j]);
+            tt_LocalFree(arr);
+            return 14 /* ERROR_OUTOFMEMORY */;
+        }
         rec->f[1] = Field::of(files[i]);
         arr[i] = handle_new(rec.get());
     }
@@ -4555,12 +4574,14 @@ static bool lookup_msi_string(DWORD handle, UINT id, ustr &out)
             package_release(p);
         }
         if (db && db->has_table(u"Error")) {
-            Ptr<Record> prm(new Record(1));
-            prm->f[1] = Field::of((int)id);
-            std::vector<Ptr<Record>> rows;
-            if (!db->run(u"SELECT `Message` FROM `Error` WHERE `Error` = ?", prm.get(), &rows) && !rows.empty()) {
-                out = rows[0]->str(1);
-                return !out.empty();
+            Ptr<Record> prm(new (std::nothrow) Record(1));
+            if (prm) {
+                prm->f[1] = Field::of((int)id);
+                std::vector<Ptr<Record>> rows;
+                if (!db->run(u"SELECT `Message` FROM `Error` WHERE `Error` = ?", prm.get(), &rows) && !rows.empty()) {
+                    out = rows[0]->str(1);
+                    return !out.empty();
+                }
             }
         }
     }
@@ -4711,7 +4732,8 @@ static UINT advertise_product_impl(const ustr &pkg_path, uintptr_t script_arg, c
 
     auto read_prop = [&](const ustr &name) -> ustr {
         if (!db->has_table(u"Property")) return ustr();
-        Ptr<Record> prm(new Record(1));
+        Ptr<Record> prm(new (std::nothrow) Record(1));
+        if (!prm) return ustr();
         prm->f[1] = Field::of(name);
         std::vector<Ptr<Record>> rows;
         if (db->run(u"SELECT `Value` FROM `Property` WHERE `Property` = ?", prm.get(), &rows) || rows.empty())

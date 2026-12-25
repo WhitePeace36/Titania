@@ -3,6 +3,7 @@
  * Handles are small integers in a process-wide table; each refers to a reference-counted object.
  */
 #include "msi.h"
+#include "util/guest_copy.h"
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -578,31 +579,40 @@ static WINAPI UINT tt_MsiRecordReadStream(DWORD h, UINT i, char *buf, DWORD *len
     if (!r) return ERROR_INVALID_HANDLE;
     if (!r->in(i)) return ERROR_INVALID_PARAMETER;
     DWORD req = buf ? *len : 0;
+    size_t probed = (buf && req && tt_mem_writable(buf, req)) ? req : 0;
     std::shared_ptr<Blob> blob;
     size_t pos = 0, n = 0;
     DWORD out_len = 0;
     UINT rc = ERROR_SUCCESS;
-    {
-        tt::ScopedLock l(r->lock);
-        Field &f = r->f[i];
-        if (f.null()) { out_len = 0; rc = ERROR_SUCCESS; }   /* Windows: an empty field reads as nothing */
-        else if (f.k == Field::STORAGE) { out_len = 0; rc = E_INVALID_DATA; }   /* _Storages.Data is a storage, not a readable stream */
-        else if (f.k != Field::STREAM || !f.blob) return 1804;      /* ERROR_INVALID_DATATYPE */
-        else if (__atomic_load_n(&f.blob->deleted, __ATOMIC_ACQUIRE)) { out_len = 0; rc = ERROR_SUCCESS; }
-        else {
-            blob = f.blob;
-            size_t total = blob->data.size();
+    for (;;) {
+        size_t need = 0;
+        {
+            tt::ScopedLock l(r->lock);
+            Field &f = r->f[i];
+            if (f.null()) { out_len = 0; rc = ERROR_SUCCESS; break; }   /* Windows: an empty field reads as nothing */
+            if (f.k == Field::STORAGE) { out_len = 0; rc = E_INVALID_DATA; break; }   /* _Storages.Data is a storage, not a readable stream */
+            if (f.k != Field::STREAM || !f.blob) return 1804;      /* ERROR_INVALID_DATATYPE */
+            if (__atomic_load_n(&f.blob->deleted, __ATOMIC_ACQUIRE)) { out_len = 0; rc = ERROR_SUCCESS; break; }
+            size_t total = f.blob->data.size();
             pos = std::min(total, f.rpos);
             if (!buf) {
                 out_len = (DWORD)(total - pos);
+                break;
+            }
+            n = std::min<size_t>(req, total - pos);
+            if (n > probed) {
+                need = n;
             } else {
-                n = std::min<size_t>(req, total - pos);
+                blob = f.blob;
                 f.rpos = pos + n;
                 out_len = (DWORD)n;
+                break;
             }
         }
+        if (!tt_mem_writable(buf, need)) return ERROR_INVALID_PARAMETER;
+        probed = need;
     }
-    if (buf && n) memcpy(buf, blob->data.data() + pos, n);
+    if (buf && n && !tt_poke_copy(buf, blob->data.data() + pos, n)) return ERROR_INVALID_PARAMETER;
     *len = out_len;
     return rc;
 }

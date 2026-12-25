@@ -6782,6 +6782,7 @@ print("TEST_H13_W8D_TTY OK")
 '
 run "test_h13_w9a1_svc_1440 (Hunt-13 Wave 9A-1: H13D-2/3/4 services, H13D-5/6/12/13 dbghelp, H13D-8/15 setupapi_inf, H13D-14 wintrust_cat, H13D-18 nothrow)" "TEST_H13_W9A1_SVC_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h13_w9a1_svc_1440.exe
 run "test_h13_w9a2_gdi_1440 (Hunt-13 Wave 9A-2: H13D-1 GCP A/W nGlyphs=0+probes, H13D-7 CMpegVideoCodec frame cap, H13D-9 NtUserRegisterClassExWOW ANSI probes, H13D-10 quartz unwind, H13D-11 msctf unwind, H13D-16 NtGdiMakeFontDir cap, H13D-17 count/alloc caps, H13D-18 nothrow ctors, H13D-19 FileWriter/MediaDet unwind)" "TEST_H13_W9A2_GDI_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h13_w9a2_gdi_1440.exe
+run "test_h13_w9b1_msi_p0_1440 (Hunt-13 Wave 9B-1: H13W-1 run_script_ca SEH unwind UAF/leaks/probes, H13W-2 send_ui_raw shift UB/AppCall & act_selfreg SEH, H13W-6 ApplicablePatches probes/cap, H13W-7 RecordReadStream buf probe/rpos, H13W-14/15/16)" "TEST_H13_W9B1_MSI_P0_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h13_w9b1_msi_p0_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

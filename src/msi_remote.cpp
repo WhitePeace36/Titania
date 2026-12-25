@@ -14,6 +14,7 @@
 #include "msi.h"
 #include "com_server.h"
 #include <algorithm>
+#include <new>
 #include <poll.h>
 #include <unordered_set>
 extern __thread bool tt_spawn_no_job;   /* spawn.cpp */
@@ -75,7 +76,8 @@ struct Wire {
     {
         uint32_t n = gu();
         if (n == ~0u || bad || n > 65535) return Ptr<Record>();
-        Ptr<Record> r(new Record(n));
+        Ptr<Record> r(new (std::nothrow) Record(n));
+        if (!r) { bad = true; return Ptr<Record>(); }
         r->host = gu();
         for (Field &f : r->f) {
             uint32_t k = gu();
@@ -207,8 +209,8 @@ DWORD remote_of(DWORD h, ObjType kind)
 static DWORD new_remote(DWORD host, ObjType kind)
 {
     if (!host) return 0;
-    Ptr<Remote> r(new Remote(host, kind, true));
-    return handle_new(r.get());
+    Ptr<Remote> r(new (std::nothrow) Remote(host, kind, true));
+    return r ? handle_new(r.get()) : 0;
 }
 static DWORD new_record(const Ptr<Record> &r) { return r ? handle_new(r.get()) : 0; }
 
@@ -467,17 +469,21 @@ int ca_server_main(void *rd, void *wr)
         if (!h) done.u(DONE_NO_DLL).u(k32<DWORD (WINAPI *)(void)>("GetLastError")());
         else if (!fn) done.u(DONE_NO_EXPORT).u(0);
         else {
-            Ptr<Remote> session(new Remote(hinst, O_PACKAGE, false));
-            DWORD hs = handle_new(session.get());
-            session = Ptr<Remote>();
-            struct CaCall { UINT (WINAPI *fn)(DWORD); DWORD hs; UINT r; };
-            CaCall cc = { (UINT (WINAPI *)(DWORD))fn, hs, E_INSTALL_FAILURE };
-            DWORD ex = 0;
-            UINT r = tt_seh_guard([](void *a) { CaCall *c = (CaCall *)a; c->r = c->fn(c->hs); }, &cc, nullptr, nullptr, &ex)
-                ? cc.r : E_INSTALL_FAILURE;
-            /* what the action leaves open is closed now, as Windows closes a custom action's handles */
-            handle_close_all();
-            done.u(DONE_RAN).u(r);
+            Ptr<Remote> session(new (std::nothrow) Remote(hinst, O_PACKAGE, false));
+            if (!session) {
+                done.u(DONE_RAN).u(14 /* ERROR_OUTOFMEMORY */);
+            } else {
+                DWORD hs = handle_new(session.get());
+                session = Ptr<Remote>();
+                struct CaCall { UINT (WINAPI *fn)(DWORD); DWORD hs; UINT r; };
+                CaCall cc = { (UINT (WINAPI *)(DWORD))fn, hs, E_INSTALL_FAILURE };
+                DWORD ex = 0;
+                UINT r = tt_seh_guard([](void *a) { CaCall *c = (CaCall *)a; c->r = c->fn(c->hs); }, &cc, nullptr, nullptr, &ex)
+                    ? cc.r : E_INSTALL_FAILURE;
+                /* what the action leaves open is closed now, as Windows closes a custom action's handles */
+                handle_close_all();
+                done.u(DONE_RAN).u(r);
+            }
         }
         if (h) k32<BOOL (WINAPI *)(void *)>("FreeLibrary")(h);
         tt::ScopedLock l(srv_lock);

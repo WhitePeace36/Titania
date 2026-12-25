@@ -13572,3 +13572,10 @@ src/msctf.cpp                        ^test_h13_w9a2_gdi_1440\b
 src/dshow_classes.cpp                ^test_h13_w9a2_gdi_1440\b
 src/quartz.cpp                       ^test_h13_w9a2_gdi_1440\b
 tests/test_h13_w9a2_gdi_1440.c       ^test_h13_w9a2_gdi_1440\b
+# test_h13_w9b1_msi_p0_1440: Hunt-13 Wave 9B-1 (H13W-1, H13W-2, H13W-6, H13W-7, H13W-14/15/16 MSI)
+src/msi_package.cpp                  ^test_h13_w9b1_msi_p0_1440\b
+src/msi_product.cpp                  ^test_h13_w9b1_msi_p0_1440\b
+src/msi_api.cpp                      ^test_h13_w9b1_msi_p0_1440\b
+src/msi_remote.cpp                   ^test_h13_w9b1_msi_p0_1440\b
+src/msi_rollback.cpp                 ^test_h13_w9b1_msi_p0_1440\b
+tests/test_h13_w9b1_msi_p0_1440.c    ^test_h13_w9b1_msi_p0_1440\b

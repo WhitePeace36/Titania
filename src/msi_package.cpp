@@ -18,6 +18,7 @@
 #include "util/oleaut_decl.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/call_refs.h"
 #include "util/unwind_undo.h"
 #include "cab.h"
 #include "com_server.h"
@@ -480,24 +481,33 @@ static inline Ptr<Record> make_rec(int n) { return Ptr<Record>(new (std::nothrow
 
 static int send_ui_raw(int type, Record *rec, const ustr &text = ustr())
 {
-    int kind = type & 0xFF000000;
     void *h, *ctx, *rh, *rctx; DWORD filter, rfilter; bool ansi;
     {
         tt::ScopedLock l(ui_lock);
         h = ui.handler; ctx = ui.context; filter = ui.filter; ansi = ui.handler_ansi;
         rh = ui.rec_handler; rctx = ui.rec_context; rfilter = ui.rec_filter;
     }
-    DWORD bit = 1u << (kind >> 24);
+    unsigned idx = (unsigned)type >> 24;
+    DWORD bit = idx < 32 ? (1u << idx) : 0;
     if (rh && (rfilter & bit)) {
         DWORD hr = rec ? handle_new(rec) : 0;
-        int r = ((int (WINAPI *)(void *, UINT, DWORD))rh)(rctx, (UINT)type, hr);
+        tt::UnwindUndo hr_undo((void *)(uintptr_t)hr, [](void *h_id) {
+            if (DWORD h_ = (DWORD)(uintptr_t)h_id) handle_close(h_);
+        }, /*at_end=*/true);
+        int r;
+        { tt::AppCall app; r = ((int (WINAPI *)(void *, UINT, DWORD))rh)(rctx, (UINT)type, hr); }
+        hr_undo.end();
         if (hr) handle_close(hr);
         if (r) return r;
     }
     if (h && (filter & bit)) {
         int r;
-        if (ansi) { std::string a = u16_to_ansi(text); r = ((int (WINAPI *)(void *, UINT, const char *))h)(ctx, (UINT)type, a.c_str()); }
-        else r = ((int (WINAPI *)(void *, UINT, const WCHAR *))h)(ctx, (UINT)type, wc(text));
+        if (ansi) {
+            std::string a = u16_to_ansi(text);
+            { tt::AppCall app; r = ((int (WINAPI *)(void *, UINT, const char *))h)(ctx, (UINT)type, a.c_str()); }
+        } else {
+            { tt::AppCall app; r = ((int (WINAPI *)(void *, UINT, const WCHAR *))h)(ctx, (UINT)type, wc(text)); }
+        }
         if (r) return r;
     }
     return 0;
@@ -3801,18 +3811,29 @@ static UINT custom_action(Package *p, const ustr &action, bool &handled);
  * redirection off; custom actions, which run in msiexec processes of their package's architecture on
  * Windows, see the process's normal redirection. */
 struct Wow64Redir {
-    DWORD saved;
-    explicit Wow64Redir(bool off) : saved(tt_wow64_fsredir_off) { tt_wow64_fsredir_off = off; }
-    ~Wow64Redir() { tt_wow64_fsredir_off = saved; }
+    DWORD saved = 0;
+    tt::UnwindUndo undo;
+    __attribute__((always_inline)) explicit Wow64Redir(bool off)
+        : undo([&] { return (void *)(uintptr_t)(saved = tt_wow64_fsredir_off); },
+               [](void *up) { tt_wow64_fsredir_off = (DWORD)(uintptr_t)up; })
+    { tt_wow64_fsredir_off = off; }
+    __attribute__((always_inline)) ~Wow64Redir() { undo.back(); tt_wow64_fsredir_off = saved; }
 };
 /* the state the thread had when the outermost action started: custom actions get that one back (a
  * caller that turned redirection off before MsiInstallProduct keeps it off in its custom actions) */
 static __thread int action_depth;
 static __thread bool caller_redir_off;
 struct ActionRedir {
-    DWORD saved;
-    ActionRedir() : saved(tt_wow64_fsredir_off) { if (!action_depth++) caller_redir_off = saved; tt_wow64_fsredir_off = true; }
-    ~ActionRedir() { action_depth--; tt_wow64_fsredir_off = saved; }
+    DWORD saved = 0;
+    int saved_depth = 0;
+    tt::UnwindUndo undo_redir, undo_depth;
+    __attribute__((always_inline)) ActionRedir()
+        : undo_redir([&] { return (void *)(uintptr_t)(saved = tt_wow64_fsredir_off); },
+                     [](void *up) { tt_wow64_fsredir_off = (DWORD)(uintptr_t)up; }),
+          undo_depth([&] { return (void *)(uintptr_t)(saved_depth = action_depth); },
+                     [](void *up) { action_depth = (int)(uintptr_t)up; })
+    { if (!action_depth++) caller_redir_off = saved; tt_wow64_fsredir_off = true; }
+    __attribute__((always_inline)) ~ActionRedir() { undo_depth.back(); undo_redir.back(); action_depth = saved_depth; tt_wow64_fsredir_off = saved; }
 };
 static bool custom_redir_off() { return action_depth ? caller_redir_off : tt_wow64_fsredir_off; }
 
@@ -3875,29 +3896,45 @@ struct MsiScriptSession : IDispatch {
         *ppv = nullptr;
         const GUID *iid = tt_refiid_ptr(riid);
         if (!iid || !tt_mem_readable(iid, sizeof(GUID))) return E_INVALIDARG;
-        if (*iid == IID_IUnknown || *iid == MSI_IID_IDispatch) { *ppv = static_cast<IDispatch *>(this); AddRef(); return S_OK; }
+        if (*iid == IID_IUnknown || *iid == MSI_IID_IDispatch) { AddRef(); *ppv = static_cast<IDispatch *>(this); return S_OK; }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)refs.fetch_add(1) + 1; }
     ULONG WINAPI Release() override { ULONG r = (ULONG)refs.fetch_sub(1) - 1; if (!r) delete this; return r; }
-    HRESULT WINAPI GetTypeInfoCount(UINT *pct) override { if (pct) *pct = 0; return S_OK; }
-    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **pp) override { if (pp) *pp = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *pct) override {
+        if (pct) { if (!tt_mem_writable(pct, sizeof(*pct))) return E_POINTER; *pct = 0; }
+        return S_OK;
+    }
+    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **pp) override {
+        if (pp) { if (!tt_mem_writable(pp, sizeof(*pp))) return E_POINTER; *pp = nullptr; }
+        return E_NOTIMPL;
+    }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, LCID, DISPID *ids) override {
-        if (!names || !ids || !cNames || !names[0]) return E_INVALIDARG;
+        if (!names || !ids || !cNames) return E_INVALIDARG;
+        size_t n_bytes = 0, id_bytes = 0;
+        if (!tt::checked_mul((size_t)cNames, sizeof(WCHAR *), &n_bytes) || !tt_mem_readable(names, n_bytes)) return E_INVALIDARG;
+        if (!tt::checked_mul((size_t)cNames, sizeof(DISPID), &id_bytes) || !tt_mem_writable(ids, id_bytes)) return E_POINTER;
+        ustr n;
+        if (!probe_wstr(names[0], n)) return E_INVALIDARG;
         static const struct { const char16_t *n; DISPID id; } map[] = {
             { u"Property", 1 }, { u"FeatureRequestState", 2 }, { u"FeatureCurrentState", 3 },
             { u"ComponentRequestState", 4 }, { u"ComponentCurrentState", 5 }, { u"DoAction", 6 },
             { u"EvaluateCondition", 7 }, { u"TargetPath", 8 }, { u"Language", 9 },
         };
         for (UINT i = 0; i < cNames; i++) ids[i] = -1;
-        ustr n = wz(names[0]);
         for (const auto &m : map) if (ieq(n, m.n)) { ids[0] = m.id; return S_OK; }
         return DISP_E_UNKNOWNNAME;
     }
     static bool var_to_ustr(const VARIANT &v, ustr &out, int depth = 0) {
         if (depth >= 8) return false;
-        if (v.vt == VT_BSTR) { out = v.bstrVal ? wz(v.bstrVal) : ustr(); return true; }
-        if (v.vt == (VT_VARIANT | VT_BYREF) && v.pvarVal) return var_to_ustr(*v.pvarVal, out, depth + 1);
+        if (v.vt == VT_BSTR) {
+            if (!v.bstrVal) { out.clear(); return true; }
+            return probe_wstr(v.bstrVal, out);
+        }
+        if (v.vt == (VT_VARIANT | VT_BYREF)) {
+            if (!v.pvarVal || !tt_mem_readable(v.pvarVal, sizeof(VARIANT))) return false;
+            return var_to_ustr(*v.pvarVal, out, depth + 1);
+        }
         if (v.vt == VT_EMPTY || v.vt == VT_NULL) { out.clear(); return true; }
         VARIANT tmp = {};
         auto vc = api<HRESULT (WINAPI *)(VARIANT *, const VARIANT *, USHORT, VARTYPE)>("oleaut32", "VariantChangeType");
@@ -3912,7 +3949,10 @@ struct MsiScriptSession : IDispatch {
         if (depth >= 8) return false;
         if (v.vt == VT_I4) { out = (int)v.lVal; return true; }
         if (v.vt == VT_I2) { out = (int)v.iVal; return true; }
-        if (v.vt == (VT_VARIANT | VT_BYREF) && v.pvarVal) return var_to_i4(*v.pvarVal, out, depth + 1);
+        if (v.vt == (VT_VARIANT | VT_BYREF)) {
+            if (!v.pvarVal || !tt_mem_readable(v.pvarVal, sizeof(VARIANT))) return false;
+            return var_to_i4(*v.pvarVal, out, depth + 1);
+        }
         VARIANT tmp = {};
         auto vc = api<HRESULT (WINAPI *)(VARIANT *, const VARIANT *, USHORT, VARTYPE)>("oleaut32", "VariantChangeType");
         if (vc && vc(&tmp, &v, 0, VT_I4) >= 0) { out = (int)tmp.lVal; return true; }
@@ -3923,19 +3963,26 @@ struct MsiScriptSession : IDispatch {
         constexpr HRESULT E_BADPARAM = (HRESULT)0x8002000Eu;
         constexpr HRESULT E_EXC = (HRESULT)0x80020009u;
         bool is_put = (flags & (4u /* DISPATCH_PROPERTYPUT */ | 8u /* DISPATCH_PROPERTYPUTREF */)) != 0;
-        if (dp && dp->cArgs && !dp->rgvarg) return E_INVALIDARG;
-        UINT argc = (dp && dp->rgvarg) ? dp->cArgs : 0;
+        if (dp && !tt_mem_readable(dp, sizeof(DISPPARAMS))) return E_INVALIDARG;
+        if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
+        UINT argc = dp ? dp->cArgs : 0;
+        const VARIANT *args = dp ? dp->rgvarg : nullptr;
+        if (argc) {
+            size_t abytes = 0;
+            if (!args || !tt::checked_mul((size_t)argc, sizeof(VARIANT), &abytes) || !tt_mem_readable(args, abytes))
+                return E_INVALIDARG;
+        }
         switch (id) {
         case 1: { /* Property(name) */
             if (is_put && argc >= 2) {
                 ustr k, v;
-                if (!var_to_ustr(dp->rgvarg[1], k) || !var_to_ustr(dp->rgvarg[0], v)) return DISP_E_TYPEMISMATCH;
+                if (!var_to_ustr(args[1], k) || !var_to_ustr(args[0], v)) return DISP_E_TYPEMISMATCH;
                 p->set_prop(k, v);
                 return S_OK;
             }
             if (!is_put && argc >= 1) {
                 ustr k;
-                if (!var_to_ustr(dp->rgvarg[0], k)) return DISP_E_TYPEMISMATCH;
+                if (!var_to_ustr(args[0], k)) return DISP_E_TYPEMISMATCH;
                 if (res) { res->vt = VT_BSTR; res->bstrVal = tt_SysAllocString(wc(p->prop(k))); }
                 return S_OK;
             }
@@ -3946,14 +3993,14 @@ struct MsiScriptSession : IDispatch {
             bool is_req  = (id == 2 || id == 4);
             if (is_put && is_req && argc >= 2) {
                 ustr k; int st = 0;
-                if (!var_to_ustr(dp->rgvarg[1], k) || !var_to_i4(dp->rgvarg[0], st)) return DISP_E_TYPEMISMATCH;
+                if (!var_to_ustr(args[1], k) || !var_to_i4(args[0], st)) return DISP_E_TYPEMISMATCH;
                 auto fn = api<UINT (WINAPI *)(DWORD, const WCHAR *, int)>("msi", is_feat ? "MsiSetFeatureStateW" : "MsiSetComponentStateW");
                 UINT r = fn ? fn(hpkg, wc(k), st) : E_FUNCTION_FAILED;
                 return r == ERROR_SUCCESS ? S_OK : E_EXC;
             }
             if (!is_put && argc >= 1) {
                 ustr k;
-                if (!var_to_ustr(dp->rgvarg[0], k)) return DISP_E_TYPEMISMATCH;
+                if (!var_to_ustr(args[0], k)) return DISP_E_TYPEMISMATCH;
                 int inst = IS_UNKNOWN, act = IS_UNKNOWN;
                 auto fn = api<UINT (WINAPI *)(DWORD, const WCHAR *, int *, int *)>("msi", is_feat ? "MsiGetFeatureStateW" : "MsiGetComponentStateW");
                 UINT r = fn ? fn(hpkg, wc(k), &inst, &act) : E_FUNCTION_FAILED;
@@ -3966,7 +4013,7 @@ struct MsiScriptSession : IDispatch {
         case 6: { /* DoAction */
             if (argc < 1) return E_BADPARAM;
             ustr a;
-            if (!var_to_ustr(dp->rgvarg[0], a)) return DISP_E_TYPEMISMATCH;
+            if (!var_to_ustr(args[0], a)) return DISP_E_TYPEMISMATCH;
             UINT r = p->do_action(a);
             int msi_rc = r == ERROR_SUCCESS ? 1 : r == E_INSTALL_USEREXIT ? 2 : r == E_INSTALL_FAILURE ? 3 : r == E_INSTALL_SUSPEND ? 4 : 0;
             if (res) { res->vt = VT_I4; res->lVal = msi_rc; }
@@ -3975,20 +4022,20 @@ struct MsiScriptSession : IDispatch {
         case 7: { /* EvaluateCondition */
             if (argc < 1) return E_BADPARAM;
             ustr c;
-            if (!var_to_ustr(dp->rgvarg[0], c)) return DISP_E_TYPEMISMATCH;
+            if (!var_to_ustr(args[0], c)) return DISP_E_TYPEMISMATCH;
             if (res) { res->vt = VT_I4; res->lVal = p->eval_condition(c); }
             return S_OK;
         }
         case 8: { /* TargetPath */
             if (is_put && argc >= 2) {
                 ustr k, v;
-                if (!var_to_ustr(dp->rgvarg[1], k) || !var_to_ustr(dp->rgvarg[0], v)) return DISP_E_TYPEMISMATCH;
+                if (!var_to_ustr(args[1], k) || !var_to_ustr(args[0], v)) return DISP_E_TYPEMISMATCH;
                 auto fn = api<UINT (WINAPI *)(DWORD, const WCHAR *, const WCHAR *)>("msi", "MsiSetTargetPathW");
                 return (fn && fn(hpkg, wc(k), wc(v)) == ERROR_SUCCESS) ? S_OK : E_EXC;
             }
             if (!is_put && argc >= 1) {
                 ustr k;
-                if (!var_to_ustr(dp->rgvarg[0], k)) return DISP_E_TYPEMISMATCH;
+                if (!var_to_ustr(args[0], k)) return DISP_E_TYPEMISMATCH;
                 if (res) { res->vt = VT_BSTR; res->bstrVal = tt_SysAllocString(wc(p->target_path(k))); }
                 return S_OK;
             }
@@ -4015,23 +4062,31 @@ struct MsiScriptHostSite : MsiActiveScriptSite {
         *ppv = nullptr;
         const GUID *iid = tt_refiid_ptr(riid);
         if (!iid || !tt_mem_readable(iid, sizeof(GUID))) return E_INVALIDARG;
-        if (*iid == IID_IUnknown || *iid == MSI_IID_ActiveScriptSite) { *ppv = static_cast<MsiActiveScriptSite *>(this); AddRef(); return S_OK; }
+        if (*iid == IID_IUnknown || *iid == MSI_IID_ActiveScriptSite) { AddRef(); *ppv = static_cast<MsiActiveScriptSite *>(this); return S_OK; }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)refs.fetch_add(1) + 1; }
     ULONG WINAPI Release() override { ULONG r = (ULONG)refs.fetch_sub(1) - 1; if (!r) delete this; return r; }
-    HRESULT WINAPI GetLCID(LCID *plcid) override { if (plcid) *plcid = 0x0409; return S_OK; }
+    HRESULT WINAPI GetLCID(LCID *plcid) override {
+        if (plcid) { if (!tt_mem_writable(plcid, sizeof(*plcid))) return E_POINTER; *plcid = 0x0409; }
+        return S_OK;
+    }
     HRESULT WINAPI GetItemInfo(const WCHAR *name, DWORD mask, IUnknown **ppunk, ITypeInfo **ppti) override {
-        if (ppti) *ppti = nullptr;
-        if (ppunk) *ppunk = nullptr;
-        if (name && ieq(wz(name), u"Session") && (mask & 1 /* SCRIPTINFO_IUNKNOWN */) && ppunk && sess) {
-            *ppunk = static_cast<IDispatch *>(sess);
+        if (ppti) { if (!tt_mem_writable(ppti, sizeof(*ppti))) return E_POINTER; *ppti = nullptr; }
+        if (ppunk) { if (!tt_mem_writable(ppunk, sizeof(*ppunk))) return E_POINTER; *ppunk = nullptr; }
+        ustr nm;
+        if (name && !probe_wstr(name, nm)) return E_INVALIDARG;
+        if (name && ieq(nm, u"Session") && (mask & 1 /* SCRIPTINFO_IUNKNOWN */) && ppunk && sess) {
             sess->AddRef();
+            *ppunk = static_cast<IDispatch *>(sess);
             return S_OK;
         }
         return (HRESULT)0x8002802Bu /* TYPE_E_ELEMENTNOTFOUND */;
     }
-    HRESULT WINAPI GetDocVersionString(BSTR *pbstr) override { if (pbstr) *pbstr = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetDocVersionString(BSTR *pbstr) override {
+        if (pbstr) { if (!tt_mem_writable(pbstr, sizeof(*pbstr))) return E_POINTER; *pbstr = nullptr; }
+        return E_NOTIMPL;
+    }
     HRESULT WINAPI OnScriptTerminate(const VARIANT *, const EXCEPINFO *) override { return S_OK; }
     HRESULT WINAPI OnStateChange(LONG) override { return S_OK; }
     HRESULT WINAPI OnScriptError(IUnknown *) override { had_error = true; return S_OK; }
@@ -4091,27 +4146,50 @@ static UINT run_script_ca(Package *p, int base, const ustr &source, const ustr &
         entry = target;
     }
     if (code.empty()) return ignore ? ERROR_SUCCESS : E_INSTALL_FAILURE;
-    tt_com_mta_hold mta;
+    tt_undo_left();
+    tt_com_mta_usage(1);
+    tt::UnwindUndo mta_undo((void *)1, [](void *) { tt_com_mta_usage(-1); }, /*at_end=*/true);
+    struct MtaDrop { tt::UnwindUndo &u; ~MtaDrop() { u.end(); tt_com_mta_usage(-1); } } mta_drop{ mta_undo };
     auto cci = api<HRESULT (WINAPI *)(const GUID *, IUnknown *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance");
     if (!cci) return ignore ? ERROR_SUCCESS : E_INSTALL_FAILURE;
+    tt::CallRefs com_refs;
     MsiActiveScript *as = nullptr;
     HRESULT hr;
     { tt::AppCall app; hr = cci(is_vbs ? &MSI_CLSID_VBScript : &MSI_CLSID_JScript, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &MSI_IID_ActiveScript, (void **)&as); }
     if (hr < 0 || !as) return ignore ? ERROR_SUCCESS : E_INSTALL_FAILURE;
-    if (!tt_probe_com_slots(as, { 3, 5, 7, 8 })) { tt::com_release_safe(as); return ignore ? ERROR_SUCCESS : E_INSTALL_FAILURE; }
+    com_refs.hold(as, [](void *x) { tt::com_release_safe(static_cast<MsiActiveScript *>(x)); });
+    if (!tt_probe_com_slots(as, { 3, 5, 7, 8 })) return ignore ? ERROR_SUCCESS : E_INSTALL_FAILURE;
     MsiActiveScriptParse *asp = nullptr;
     { tt::AppCall app; hr = as->QueryInterface(MSI_IID_ActiveScriptParse, (void **)&asp); }
-    if (hr < 0 || !asp || !tt_probe_com_slots(asp, { 3, 5 })) {
-        tt::com_release_safe(asp);
-        tt::com_release_safe(as);
-        return ignore ? ERROR_SUCCESS : E_INSTALL_FAILURE;
-    }
+    if (hr < 0 || !asp) return ignore ? ERROR_SUCCESS : E_INSTALL_FAILURE;
+    com_refs.hold(asp, [](void *x) { tt::com_release_safe(static_cast<MsiActiveScriptParse *>(x)); });
+    if (!tt_probe_com_slots(asp, { 3, 5 })) return ignore ? ERROR_SUCCESS : E_INSTALL_FAILURE;
     DWORD hi = handle_new(p);
+    tt::UnwindUndo hi_undo((void *)(uintptr_t)hi, [](void *h_id) { handle_close((DWORD)(uintptr_t)h_id); }, /*at_end=*/true);
+    struct HiDrop { DWORD h; tt::UnwindUndo &u; ~HiDrop() { u.end(); handle_close(h); } } hi_drop{ hi, hi_undo };
     MsiScriptSession *sess = new (std::nothrow) MsiScriptSession(p, hi);
+    tt::UnwindUndo sess_undo(sess, [](void *x) {
+        if (auto *s = static_cast<MsiScriptSession *>(x)) { s->p = nullptr; s->hpkg = 0; s->Release(); }
+    }, /*at_end=*/true);
+    struct SessDrop {
+        MsiScriptSession *s; tt::UnwindUndo &u;
+        ~SessDrop() { u.end(); if (s) { s->p = nullptr; s->hpkg = 0; s->Release(); } }
+    } sess_drop{ sess, sess_undo };
     MsiScriptHostSite *site = sess ? new (std::nothrow) MsiScriptHostSite(sess) : nullptr;
+    tt::UnwindUndo site_undo(site, [](void *x) {
+        if (auto *st = static_cast<MsiScriptHostSite *>(x)) st->Release();
+    }, /*at_end=*/true);
+    struct SiteDrop {
+        MsiScriptHostSite *st; tt::UnwindUndo &u;
+        ~SiteDrop() { u.end(); if (st) st->Release(); }
+    } site_drop{ site, site_undo };
     UINT ret = E_INSTALL_FAILURE;
     if (sess && site) {
-        tt_undo_left();
+        tt::CallRefs active_refs;
+        active_refs.hold(as, [](void *x) {
+            auto *a = static_cast<MsiActiveScript *>(x);
+            if (tt_probe_com_slots(a, { 7 }, false)) { tt::AppCall app; a->Close(); }
+        });
         int saved_ca_depth = 0;
         tt::UnwindUndo ca_undo(
             [&] { return (void *)(uintptr_t)(saved_ca_depth = ca_depth); },
@@ -4142,6 +4220,7 @@ static UINT run_script_ca(Package *p, int base, const ustr &source, const ustr &
                 HRESULT ghr = E_FAIL;
                 if (tt_probe_com_slots(as, { 10 })) { tt::AppCall app; ghr = as->GetScriptDispatch(nullptr, &disp); }
                 if (ghr >= 0 && disp) {
+                    active_refs.hold(disp, [](void *x) { tt::com_release_safe(static_cast<IDispatch *>(x)); });
                     if (tt_probe_com_slots(disp, { 5, 6 })) {
                         WCHAR *nm = (WCHAR *)wc(entry);
                         DISPID did = -1;
@@ -4166,18 +4245,11 @@ static UINT run_script_ca(Package *p, int base, const ustr &source, const ustr &
                             }
                         } else ret = E_INSTALL_FAILURE;
                     } else ret = E_INSTALL_FAILURE;
-                    tt::com_release_safe(disp);
+                    active_refs.undo(disp);
                 } else ret = E_INSTALL_FAILURE;
             }
         }
     }
-    if (tt_probe_com_slots(as, { 7 }, false)) { tt::AppCall app; as->Close(); }
-    if (sess) { sess->p = nullptr; sess->hpkg = 0; }
-    tt::com_release_safe(asp);
-    tt::com_release_safe(as);
-    if (site) site->Release();
-    if (sess) sess->Release();
-    handle_close(hi);
     return ignore ? ERROR_SUCCESS : ret;
 }
 
@@ -4840,7 +4912,10 @@ static UINT act_selfreg(Package *p, bool unreg)
             HMODULE hm = k32<HMODULE (WINAPI *)(const WCHAR *)>("LoadLibraryW")(wc(target));
             if (hm) {
                 auto fn = (HRESULT (WINAPI *)())k32<void *(WINAPI *)(HMODULE, const char *)>("GetProcAddress")(hm, unreg ? "DllUnregisterServer" : "DllRegisterServer");
-                if (fn) fn();
+                if (fn) {
+                    DWORD ex = 0;
+                    tt_seh_guard([](void *a) { tt::AppCall app; ((HRESULT (WINAPI *)())a)(); }, (void *)fn, nullptr, nullptr, &ex);
+                }
                 k32<BOOL (WINAPI *)(HMODULE)>("FreeLibrary")(hm);
             }
             return (UINT)ERROR_SUCCESS;
@@ -4945,6 +5020,9 @@ static UINT act_odbc(Package *p, bool remove)
 UINT Package::do_action(const ustr &a)
 {
     ActionRedir redir;
+    tt::UnwindUndo mw_undo(
+        [] { return (void *)(uintptr_t)machine_writes; },
+        [](void *up) { machine_writes = (int)(uintptr_t)up; });
     MachineWrites machine_(per_machine());
     static const char *const nothing[] = {
         "FileCost", "InstallValidate", "AllocateRegistrySpace", "ResolveSource", "IsolateComponents",
@@ -4957,6 +5035,9 @@ UINT Package::do_action(const ustr &a)
         "LaunchConditions_", "MsiProcessDrivers", "MsiRemoveDrivers", "ScheduleReboot_", "Rollback", "RollbackCleanup", "ForceReboot_", "SelfRegModules_",
         "RemoveDuplicateFiles_", "InstallExecuteAgain_", "SxsInstallCA", nullptr };
     ustr pc;
+    tt::UnwindUndo journal_undo(
+        [] { return (void *)journal; },
+        [](void *up) { journal = (Journal *)up; });
     JournalScope journal_(rb_off ? nullptr : &rb);
     if (a == u"Rollback") {   /* the sequence failed or was cancelled: undo what it did, newest first */
         script.clear();
@@ -5422,7 +5503,8 @@ UINT package_create(Database *db, const ustr &path, const ustr &cmdline, Ptr<Pac
         tt::ScopedLock l(db->lock);
         if (!db->pkg_props_cb && db->has_table(u"_Property")) return E_INSTALL_PACKAGE_INVALID;
     }
-    Ptr<Package> p(new Package());
+    Ptr<Package> p(new (std::nothrow) Package());
+    if (!p) return 14 /* ERROR_OUTOFMEMORY */;
     p->db = ref(db);
     {
         tt::ScopedLock l(db->lock);
@@ -5649,7 +5731,8 @@ static UINT install_package_run(const ustr &path, const ustr &cmdline)
     send_ui_raw(0x0C000000 /* INSTALLMESSAGE_INITIALIZE */, nullptr);
     bool ui_owned = true;
     struct TermGuard { bool &owned; ~TermGuard() { if (owned) send_ui_terminate(); } } term_guard{ ui_owned };
-    Ptr<Database> db(new Database());
+    Ptr<Database> db(new (std::nothrow) Database());
+    if (!db) { log_error(14 /* ERROR_OUTOFMEMORY */, path); return 14 /* ERROR_OUTOFMEMORY */; }
     /* the run's end gives the package file free, also when a custom action left a handle of the database open */
     struct FileGuard { Ptr<Database> &db; ~FileGuard() { db->close_files(); } } file_guard{ db };
     ustr full = full_path(path);
@@ -5796,15 +5879,18 @@ static UINT open_package(const ustr &path, DWORD *ph, bool ignore_machine)
             return E_INSTALL_PACKAGE_INVALID;
         full.clear();
     } else if (path.empty()) {
-        db = Ptr<Database>(new Database());
+        db = Ptr<Database>(new (std::nothrow) Database());
+        if (!db) return 14 /* ERROR_OUTOFMEMORY */;
         db->read_only = false;
         db->memory_only = true;
         db->suminfo_unreadable = true;
         db->strings.assign(1, ustr());
-        db->suminfo = std::make_shared<SummaryInfo>();
+        db->suminfo = std::shared_ptr<SummaryInfo>(new (std::nothrow) SummaryInfo());
+        if (!db->suminfo) return 14 /* ERROR_OUTOFMEMORY */;
         full.clear();
     } else {
-        db = Ptr<Database>(new Database());
+        db = Ptr<Database>(new (std::nothrow) Database());
+        if (!db) return 14 /* ERROR_OUTOFMEMORY */;
         full = full_path(path);
         UINT r = db->open(full, 0, ustr());
         if (r) {
