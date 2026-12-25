@@ -76,12 +76,16 @@ static WINAPI NTSTATUS tt_LdrAddRefDll(ULONG flags, HMODULE h)
     HMODULE out;
     return gmh(4 /* FROM_ADDRESS */ | (flags & 1 ? 1 /* PIN */ : 0), h, &out) ? ST_SUCCESS : ST_DLL_NOT_FOUND;
 }
-namespace tt_loader { void *module_base_by_addr(const void *addr); void release_snapshot(const std::vector<tt_module *> &snap, unsigned rel0); extern unsigned module_releases; extern int refs_unsettled; }   /* loader.cpp, loader_api.cpp */
-static WINAPI NTSTATUS tt_LdrFindEntryForAddress(const void *addr, LDR_DATA_TABLE_ENTRY **out)
+namespace tt_loader {
+void *module_base_by_addr(const void *addr);
+void release_snapshot(const std::vector<tt_module *> &snap, unsigned rel0);
+NTSTATUS ldr_find_resource_dir(HMODULE h, const ULONG_PTR *path, ULONG level, void **out);
+NTSTATUS ldr_access_resource(HMODULE h, const void *entry, void **ptr, ULONG *size);
+extern unsigned module_releases;
+extern int refs_unsettled;
+}   /* loader.cpp, loader_api.cpp */
+static NTSTATUS ldr_find_entry_for_address_internal(const void *addr, LDR_DATA_TABLE_ENTRY **out)
 {
-    NTSTATUS pst = 0;
-    if (!out || !tt_probe_write_range(out, sizeof *out, &pst))
-        return out ? pst : ST_ACCESS_VIOLATION;
     /* Resolve outside ModListRead: module_base_by_addr may take relay_lock for TITANIA_RELAY trampolines. */
     void *base = tt_loader::module_base_by_addr(addr);
     if (!base) return ST_DLL_NOT_FOUND;
@@ -91,6 +95,13 @@ static WINAPI NTSTATUS tt_LdrFindEntryForAddress(const void *addr, LDR_DATA_TABL
     if (!ldr) return ST_DLL_NOT_FOUND;
     *out = ldr;
     return ST_SUCCESS;
+}
+static WINAPI NTSTATUS tt_LdrFindEntryForAddress(const void *addr, LDR_DATA_TABLE_ENTRY **out)
+{
+    NTSTATUS pst = 0;
+    if (!out || !tt_probe_write_range(out, sizeof *out, &pst))
+        return out ? pst : ST_ACCESS_VIOLATION;
+    return ldr_find_entry_for_address_internal(addr, out);
 }
 /* callback(entry, context, &stop) for each module in load order, the loader lock held (Windows) */
 extern uint8_t *tt_current_peb(void);
@@ -961,21 +972,12 @@ void res_enum_walk(const tt_pe_res_ctx &rv, uint32_t dir_off, ULONG depth, const
 
 } // namespace
 
-static WINAPI NTSTATUS tt_LdrFindResourceEx_U(ULONG flags, HMODULE h, const ULONG_PTR *path, ULONG level, void **entry)
+static NTSTATUS ldr_find_resource_ex_internal(ULONG flags, HMODULE h, const ULONG_PTR *local_path, ULONG level, void **entry)
 {
-    NTSTATUS pst = 0;
-    if (!entry) return ST_ACCESS_VIOLATION;
-    if (!tt_probe_write_range(entry, sizeof(void *), &pst)) return pst;
     if (!h) return ST_RESOURCE_DATA_NOT_FOUND;
     bool want_dir = (flags & 0x00000002u) != 0;
     bool exact_lang = (flags & 0x00000004u) != 0;
     if (level > 3 || (want_dir && level == 3)) return ST_INVALID_PARAMETER;
-    ULONG_PTR local_path[3] = {};
-    if (level > 0) {
-        if (!path || !tt_probe_read_range(path, (size_t)level * sizeof(ULONG_PTR), &pst))
-            return path ? pst : ST_ACCESS_VIOLATION;
-        memcpy(local_path, path, (size_t)level * sizeof(ULONG_PTR));
-    }
     tt_pe_res_ctx rv;
     if (!tt_res_root(h, &rv)) return ST_RESOURCE_DATA_NOT_FOUND;
     void *found = nullptr;
@@ -983,6 +985,23 @@ static WINAPI NTSTATUS tt_LdrFindResourceEx_U(ULONG flags, HMODULE h, const ULON
                                    (WORD)(local_path[2] & 0xFFFFu), level, want_dir, exact_lang, &found);
     if (!st) *entry = found;
     return st;
+}
+
+static WINAPI NTSTATUS tt_LdrFindResourceEx_U(ULONG flags, HMODULE h, const ULONG_PTR *path, ULONG level, void **entry)
+{
+    NTSTATUS pst = 0;
+    if (!entry) return ST_ACCESS_VIOLATION;
+    if (!tt_probe_write_range(entry, sizeof(void *), &pst)) return pst;
+    if (!h) return ST_RESOURCE_DATA_NOT_FOUND;
+    bool want_dir = (flags & 0x00000002u) != 0;
+    if (level > 3 || (want_dir && level == 3)) return ST_INVALID_PARAMETER;
+    ULONG_PTR local_path[3] = {};
+    if (level > 0) {
+        if (!path || !tt_probe_read_range(path, (size_t)level * sizeof(ULONG_PTR), &pst))
+            return path ? pst : ST_ACCESS_VIOLATION;
+        memcpy(local_path, path, (size_t)level * sizeof(ULONG_PTR));
+    }
+    return ldr_find_resource_ex_internal(flags, h, local_path, level, entry);
 }
 
 static WINAPI NTSTATUS tt_LdrEnumResources(HMODULE h, const ULONG_PTR *path, ULONG level, ULONG *count, LDR_ENUM_RESOURCE_ENTRY_ *entries)
@@ -1945,7 +1964,7 @@ static WINAPI NTSTATUS tt_LdrGetDllHandleByMapping(void *base_addr, HMODULE *dll
     *dll_handle = nullptr;
     if (!base_addr) return ST_DLL_NOT_FOUND;
     LDR_DATA_TABLE_ENTRY *ent = nullptr;
-    NTSTATUS st = tt_LdrFindEntryForAddress(base_addr, &ent);
+    NTSTATUS st = ldr_find_entry_for_address_internal(base_addr, &ent);
     if (st) return st;
     if (ent && ent->DllBase && ent->DllBase == base_addr) {
         *dll_handle = (HMODULE)ent->DllBase;
@@ -1994,7 +2013,7 @@ static WINAPI NTSTATUS tt_LdrHotPatchNotify(ULONG flags, void *info)
 static WINAPI BOOLEAN tt_LdrIsModuleSxsRedirected(HMODULE dll_handle)
 {
     LDR_DATA_TABLE_ENTRY *ent = nullptr;
-    if (!dll_handle || tt_LdrFindEntryForAddress(dll_handle, &ent) != ST_SUCCESS || !ent || ent->DllBase != (void *)dll_handle)
+    if (!dll_handle || ldr_find_entry_for_address_internal(dll_handle, &ent) != ST_SUCCESS || !ent || ent->DllBase != (void *)dll_handle)
         return FALSE;
     return (__atomic_load_n(&ent->Flags, __ATOMIC_ACQUIRE) & 0x10000000u /* LDRP_REDIRECTED */) ? TRUE : FALSE;
 }
@@ -2179,13 +2198,11 @@ static WINAPI NTSTATUS tt_LdrResFindResource(HMODULE dll, ULONG_PTR type, ULONG_
     if (!dll) return ST_INVALID_PARAMETER;
     ULONG_PTR path[3] = { type, name, lang };
     void *entry = nullptr;
-    NTSTATUS st = tt_LdrFindResourceEx_U(flags, dll, path, 3, &entry);
+    NTSTATUS st = ldr_find_resource_ex_internal(flags, dll, path, 3, &entry);
     if (st) return st;
-    API(acc, "ntdll", LdrAccessResource, WINAPI NTSTATUS (*LdrAccessResource_t)(HMODULE, const void *, void **, ULONG *));
-    if (!acc) return ST_NOT_SUPPORTED;
     void *ptr = nullptr;
     ULONG len = 0;
-    st = acc(dll, entry, &ptr, &len);
+    st = tt_loader::ldr_access_resource(dll, entry, &ptr, &len);
     if (st) return st;
     if (res_buf) *res_buf = ptr;
     if (res_len) *res_len = len;
@@ -2205,10 +2222,8 @@ static WINAPI NTSTATUS tt_LdrResFindResourceDirectory(HMODULE dll, ULONG_PTR typ
     if (!dll) return ST_INVALID_PARAMETER;
     ULONG_PTR path[2] = { type, name };
     ULONG level = name ? 2u : (type ? 1u : 0u);
-    API(find_dir, "ntdll", LdrFindResourceDirectory_U, WINAPI NTSTATUS (*LdrFindResourceDirectory_U_t)(HMODULE, const ULONG_PTR *, ULONG, void **));
-    if (!find_dir) return ST_NOT_SUPPORTED;
     void *dir = nullptr;
-    NTSTATUS st = find_dir(dll, path, level, &dir);
+    NTSTATUS st = tt_loader::ldr_find_resource_dir(dll, path, level, &dir);
     if (st) return st;
     if (res_dir) *res_dir = dir;
     return ST_SUCCESS;
@@ -2226,14 +2241,15 @@ static WINAPI NTSTATUS tt_LdrResSearchResource(HMODULE dll, const ULONG_PTR *pat
     if (res_len) *res_len = 0;
     if (culture_len) *culture_len = 0;
     if (!dll || !path || level == 0 || level > 3) return ST_INVALID_PARAMETER;
+    ULONG_PTR local_path[3] = {};
+    if (!tt_probe_read_range(path, (size_t)level * sizeof(ULONG_PTR), &pst)) return pst;
+    memcpy(local_path, path, (size_t)level * sizeof(ULONG_PTR));
     void *entry = nullptr;
-    NTSTATUS st = tt_LdrFindResourceEx_U(flags, dll, path, level, &entry);
+    NTSTATUS st = ldr_find_resource_ex_internal(flags, dll, local_path, level, &entry);
     if (st) return st;
-    API(acc, "ntdll", LdrAccessResource, WINAPI NTSTATUS (*LdrAccessResource_t)(HMODULE, const void *, void **, ULONG *));
-    if (!acc) return ST_NOT_SUPPORTED;
     void *ptr = nullptr;
     ULONG len = 0;
-    st = acc(dll, entry, &ptr, &len);
+    st = tt_loader::ldr_access_resource(dll, entry, &ptr, &len);
     if (st) return st;
     if (res_buf) *res_buf = ptr;
     if (res_len) *res_len = len;
@@ -2259,11 +2275,9 @@ static WINAPI BOOLEAN tt_LdrRscIsTypeExist(HMODULE dll, ULONG_PTR type, ULONG fl
 {
     (void)flags; (void)reserved;
     if (!dll) return FALSE;
-    API(find_dir, "ntdll", LdrFindResourceDirectory_U, WINAPI NTSTATUS (*LdrFindResourceDirectory_U_t)(HMODULE, const ULONG_PTR *, ULONG, void **));
-    if (!find_dir) return FALSE;
     ULONG_PTR path[1] = { type };
     void *dir = nullptr;
-    return find_dir(dll, path, 1, &dir) == ST_SUCCESS ? TRUE : FALSE;
+    return tt_loader::ldr_find_resource_dir(dll, path, 1, &dir) == ST_SUCCESS ? TRUE : FALSE;
 }
 
 static WINAPI NTSTATUS tt_LdrpResGetMappingSize(HMODULE dll, SIZE_T *size, ULONG flags, BOOLEAN is_datafile)

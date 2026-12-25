@@ -4623,7 +4623,8 @@ static void base_eat_dump(const char *out_path)
         fprintf(stderr, "gen_base_eat: blob size %zu exceeds BASE_EAT_CAP %u\n", blob.size(), BASE_EAT_CAP);
         _exit(1);
     }
-    int fd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    int fd;
+    do { fd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); } while (fd < 0 && errno == EINTR);
     if (fd < 0 || !tt_write_all_fd(fd, blob.data(), blob.size())) {
         fprintf(stderr, "gen_base_eat: write %s failed: %s\n", out_path, strerror(errno));
         if (fd >= 0) close(fd);
@@ -5380,10 +5381,10 @@ void tt_builtin_file_back_base_dlls(void)
             char rel[64];
             snprintf(rel, sizeof rel, "drive_c/windows/system32/%s.dll", n);
             if (*tt_prefix_path(path, sizeof path, NULL, rel)) {
-                fd = open(path, O_RDONLY | O_CLOEXEC);
+                fd = tt_open_regular_ro(path, &st);
                 /* the file holds the whole image (.data's sentinels last, Topic 525); only [0, map_len) is compared and mapped,
                  * .data stays this module's filled table */
-                if (fd >= 0 && (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (size_t)st.st_size != L.size)) {
+                if (fd >= 0 && (size_t)st.st_size != L.size) {
                     close(fd);
                     fd = -1;
                 }
@@ -6874,10 +6875,8 @@ const char *tt_loader_swap_explicit_path(const char *p) { const char *old = expl
  * 64-bit process loads it */
 static bool other_arch_image(const char *path)
 {
-    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    int fd = tt_open_regular_ro(path);
     if (fd < 0) return false;
-    struct stat st;
-    if (fstat(fd, &st) || !S_ISREG(st.st_mode)) { close(fd); return false; }
     uint8_t h[4096];
     ssize_t n = tt_pread_some(fd, h, sizeof h, 0);
     close(fd);
@@ -7056,10 +7055,12 @@ static bool search_order(const char *name, char *out, size_t outsz, bool system,
                     dirs.push_back(std::move(e));
                 }
                 pthread_mutex_lock(&path_cache_lk);
-                if (!g_path_cache) g_path_cache = new path_dir_cache();
-                g_path_cache->raw = raw_key;
-                g_path_cache->prefix = pfx;
-                g_path_cache->dirs = dirs;
+                if (!g_path_cache) g_path_cache = new (std::nothrow) path_dir_cache();
+                if (g_path_cache) {
+                    g_path_cache->raw = raw_key;
+                    g_path_cache->prefix = pfx;
+                    g_path_cache->dirs = dirs;
+                }
                 pthread_mutex_unlock(&path_cache_lk);
             }
         }
@@ -7154,7 +7155,7 @@ bool tt_loader_lock_held(void) { return loader_lock_depth() > 0; }   /* src/redi
  * read from the file */
 static void file_scan(const char *path, std::vector<std::string> &imports, std::string &manifest)
 {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_regular_ro(path);
     if (fd < 0) return;
     auto rd = [&](uint64_t off, void *b, size_t n) { return tt_pread_all(fd, b, n, off); };
     uint8_t h[4096];
@@ -8156,7 +8157,9 @@ static bool relay_alloc_slot(size_t slot_size, relay_slot *out)
         if (fd < 0 && errno == EINVAL) fd = memfd_create("titania-relay", MFD_CLOEXEC);
         void *x = MAP_FAILED;
         /* Reserve 1 MiB virtual pool with ftruncate; commit pages lazily via tt_fd_fill below. */
-        if (fd >= 0 && ftruncate(fd, (off_t)cap) == 0) x = tt_vm_mmap_user(cap, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+        int ft = -1;
+        if (fd >= 0) { do { ft = ftruncate(fd, (off_t)cap); } while (ft < 0 && errno == EINTR); }
+        if (fd >= 0 && ft == 0) x = tt_vm_mmap_user(cap, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
         if (x == MAP_FAILED) { if (fd >= 0) close(fd); relay_no_memfd = true; }
         else {
             if (relay_pool_fd >= 0) close(relay_pool_fd);   /* full pool stays mapped RX: its trampolines are live */
@@ -9524,7 +9527,7 @@ bool tt_loader::steam_redirect(tt_module *m, const char *path)
     if (m->ldr) __atomic_store_n(&m->ldr->EntryPoint, (PVOID)NULL, __ATOMIC_RELEASE);
     m->steam_redirected = true;
     if (is32) {                                            /* the header shows the preferred base from the file */
-        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        int fd = tt_open_regular_ro(path);
         IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)m->base;
         PE_ULONG_PTR *ib = &nt_headers(m->base)->OptionalHeader.ImageBase;
         if (fd >= 0) { (void)pread_eintr(fd, ib, sizeof *ib, (off_t)((uint8_t *)ib - m->base)); close(fd); }

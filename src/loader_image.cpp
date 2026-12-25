@@ -404,9 +404,10 @@ int tt_image_cache_clean(void)
 
 static int image_cache_open(const char *name, size_t size)
 {
-    int fd = open(name, O_RDONLY | O_CLOEXEC);
+    int fd;
+    do { fd = open(name, O_RDONLY | O_NONBLOCK | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     struct stat st;
-    if (fd >= 0 && (fstat(fd, &st) || (size_t)st.st_size != size)) { close(fd); fd = -1; unlink(name); }
+    if (fd >= 0 && (fstat(fd, &st) || !S_ISREG(st.st_mode) || (size_t)st.st_size != size)) { close(fd); fd = -1; unlink(name); }
     return fd;
 }
 
@@ -420,7 +421,7 @@ static void *image_cache_keep(void *arg)
     snprintf(fresh, sizeof fresh, "%s/%016llx.new", j.dir, (unsigned long long)j.fresh);
     snprintf(kept, sizeof kept, "%s/%016llx.img", j.dir, (unsigned long long)j.kept);
     sleep(1);   /* not beside the program's own start; a program that ends sooner leaves it to the next one */
-    int fd = open(fresh, O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_regular_ro(fresh);
     if (fd < 0) return NULL;   /* another process was first */
     if (tt_fd_sync(fd, true)) unlink(fresh);
     else rename(fresh, kept);
@@ -461,11 +462,14 @@ static int image_cache_map(const char *path, int src, const struct stat *st, con
     }
     if (fd < 0) {
         /* lay the image out: headers at 0, every section at its address, holes read as zeros */
-        int t = open(dir, O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+        int t;
+        do { t = open(dir, O_TMPFILE | O_RDWR | O_CLOEXEC, 0600); } while (t < 0 && errno == EINTR);
         char tmpname[4300] = "";
         if (t < 0) { snprintf(tmpname, sizeof tmpname, "%s/.tmp-XXXXXX", dir); t = mkostemp(tmpname, O_CLOEXEC); }
         if (t < 0) return 0;
-        bool ok = ftruncate(t, (off_t)size) == 0;
+        int ft;
+        do { ft = ftruncate(t, (off_t)size); } while (ft < 0 && errno == EINTR);
+        bool ok = ft == 0;
         size_t fsize = (size_t)st->st_size;
         if (ok && hdr) {
             size_t hlen = hdr < fsize ? hdr : fsize;
@@ -738,11 +742,19 @@ static DWORD map_errno(int e) { return e == ENOENT || e == ENOTDIR ? (DWORD)ERRO
 tt_module *tt_loader::map_pe(const char *path, DWORD *err)
 {
     image_status = 0;
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd;
+    do { fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd < 0) { *err = map_errno(errno); return NULL; }
     if (!::tt_share_image_can_map(path)) { close(fd); *err = 32 /* ERROR_SHARING_VIOLATION */; return NULL; }
-    struct stat st; fstat(fd, &st);
-    if (S_ISDIR(st.st_mode)) { close(fd); *err = ERROR_ACCESS_DENIED; return NULL; }
+    struct stat st;
+    if (fstat(fd, &st) != 0) { *err = map_errno(errno); close(fd); return NULL; }
+    if (!S_ISREG(st.st_mode)) {
+        close(fd);
+        if (S_ISDIR(st.st_mode)) { *err = ERROR_ACCESS_DENIED; return NULL; }
+        *err = 193; /* ERROR_BAD_EXE_FORMAT */
+        image_status = (NTSTATUS)0xC0000130;
+        return NULL;
+    }
     /* only the headers and the sections' raw data are mapped, not data appended after them (an installer's
      * payload: Inno Setup's 1.6 GiB 4Classic setup did not fit a 32-bit process's free address space and its
      * load failed with ERROR_MOD_NOT_FOUND); st.st_size is that length from here on */

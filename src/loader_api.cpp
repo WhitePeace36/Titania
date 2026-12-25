@@ -10,7 +10,9 @@
 #include "util/pe_res.h"
 #include "util/traced.h"
 #include "util/guest_copy.h"
+#include "util/guest_array.h"
 #include "util/guest_raise.h"
+#include "util/fd_io.h"
 #include "util/handle_rights.h"
 #include "util/share_map.h"
 #include <new>
@@ -318,7 +320,8 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
         tt_set_last_error(e);
         return NULL;
     }
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd;
+    do { fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
 #ifndef __x86_64__
         HMODULE w64 = load_wow64_system32_datafile(path, flags);
@@ -333,8 +336,13 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
     free(path);
     struct stat st;
     bool stat_ok = !fstat(fd, &st);
-    tt_map_hold map_mark(stat_ok && S_ISREG(st.st_mode) ? tt_share_map(st.st_dev, st.st_ino) : nullptr);
-    if (stat_ok) stat_ok = !fstat(fd, &st);   /* re-read size after tt_share_map waited for any in-flight cut */
+    if (!stat_ok || !S_ISREG(st.st_mode)) {
+        close(fd);
+        tt_set_last_error(stat_ok && S_ISDIR(st.st_mode) ? ERROR_ACCESS_DENIED : ERROR_BAD_EXE_FORMAT);
+        return NULL;
+    }
+    tt_map_hold map_mark(tt_share_map(st.st_dev, st.st_ino));
+    stat_ok = !fstat(fd, &st);   /* re-read size after tt_share_map waited for any in-flight cut */
     bool empty = stat_ok && !st.st_size;
     uint8_t *file = (!stat_ok || st.st_size < 0x40) ? (uint8_t *)MAP_FAILED : (uint8_t *)tt_vm_mmap_user((size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
     /* an empty file cannot be mapped: ERROR_FILE_INVALID (Windows' NtCreateSection), not a bad format */
@@ -1460,9 +1468,8 @@ static bool manual_pe_validate(HMODULE h, const uint8_t **nt_out, size_t *size_o
 extern bool tt_test_hooks;   /* loader_builtin.cpp */
 static __attribute__((noinline, cold)) void test_exports_close(const uint8_t *p)
 {
-    typedef BOOL (WINAPI *vp_t)(void *, SIZE_T, DWORD, DWORD *);
     DWORD old;
-    if (getenv("TITANIA_TEST_EXPORTS_CLOSE")) ((vp_t)tt_builtin_lookup("kernel32", "VirtualProtect"))((void *)p, 1, 1 /* PAGE_NOACCESS */, &old);
+    if (getenv("TITANIA_TEST_EXPORTS_CLOSE")) tt_virtual_protect((void *)p, 1, 1 /* PAGE_NOACCESS */, &old);
 }
 
 /* Fault-safe export resolution from a manually-mapped PE base (with possible section gaps).
@@ -1669,14 +1676,27 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
         }
         return mp;
     }
-    if (!native_done && by_name && !tt_safe_cstrnlen(name, 32768, nullptr)) {
+    size_t name_len = 0;
+    if (!native_done && by_name && !tt_safe_cstrnlen(name, 32768, &name_len)) {
         tt_set_last_nt_error((NTSTATUS)0xC0000005);   /* STATUS_ACCESS_VIOLATION */
         return NULL;
+    }
+    /* Snapshot guest `name` off-lock so concurrent VirtualProtect/VirtualFree cannot fault under gpa_lock/tt_loader_lock. */
+    tt::guest_array<char, 256> name_snap((!native_done && by_name) ? name_len + 1 : 1);
+    const char *safe_name = name;
+    if (!native_done && by_name) {
+        if (!name_snap.p) { tt_set_last_nt_error((NTSTATUS)0xC0000017); return NULL; }
+        if (!tt_peek_copy(name_snap.p, name, name_len + 1)) {
+            tt_set_last_nt_error((NTSTATUS)0xC0000005);   /* STATUS_ACCESS_VIOLATION */
+            return NULL;
+        }
+        name_snap.p[name_len] = '\0';
+        safe_name = name_snap.p;
     }
     if (native_done) {
         /* resolved lock-free above */
     } else if (perm) {
-        p = by_name ? tt_get_proc_address(perm, name, 0) : tt_get_proc_address(perm, NULL, (WORD)(uintptr_t)name);
+        p = by_name ? tt_get_proc_address(perm, safe_name, 0) : tt_get_proc_address(perm, NULL, (WORD)(uintptr_t)name);
         if (perm->builtin && (HMODULE)perm->base == h) {
             gpa_last = perm;
             pthread_mutex_lock(&gpa_lock);
@@ -1685,13 +1705,13 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
             if (!x) { /* out of memory: return p uncached */ }
             else if (!by_name) { if ((uintptr_t)name < GPA_ORDS) __atomic_store_n(&x->ords[(uintptr_t)name], p ? p : GPA_NOTFOUND, __ATOMIC_RELEASE); }
             else if (x->nnames < GPA_NAMES * 3 / 4) {
-                uint32_t hh = gpa_hash(name);
+                uint32_t hh = gpa_hash(safe_name);
                 unsigned i = hh;
-                while (x->names[i & (GPA_NAMES - 1)]) { if (x->names[i & (GPA_NAMES - 1)]->h == hh && !strcmp(x->names[i & (GPA_NAMES - 1)]->name, name)) break; i++; }
-                size_t l = strlen(name);
+                while (x->names[i & (GPA_NAMES - 1)]) { if (x->names[i & (GPA_NAMES - 1)]->h == hh && !strcmp(x->names[i & (GPA_NAMES - 1)]->name, safe_name)) break; i++; }
+                size_t l = strlen(safe_name);
                 gpa_name *e;   /* out of memory: return p unmemoized */
                 if (!x->names[i & (GPA_NAMES - 1)] && (e = (gpa_name *)malloc(sizeof *e + l))) {
-                    e->h = hh; e->fn = p ? p : GPA_NOTFOUND; memcpy(e->name, name, l + 1);
+                    e->h = hh; e->fn = p ? p : GPA_NOTFOUND; memcpy(e->name, safe_name, l + 1);
                     __atomic_store_n(&x->names[i & (GPA_NAMES - 1)], e, __ATOMIC_RELEASE);
                     x->nnames++;
                 }
@@ -1702,13 +1722,26 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
         tt::ScopedLock l(tt_loader_lock);
         tt_module *m = tt::find_module_by_addr_locked(h);
         if (!m || m->base != (uint8_t *)h || (m->builtin && m->refcount <= 0)) { tt_set_last_nt_error((NTSTATUS)0xC0000135); return NULL; }
-        p = by_name ? tt_get_proc_address(m, name, 0) : tt_get_proc_address(m, NULL, (WORD)(uintptr_t)name);
+        p = by_name ? tt_get_proc_address(m, safe_name, 0) : tt_get_proc_address(m, NULL, (WORD)(uintptr_t)name);
     }
     if (!p) {
         if (__builtin_expect(tt_debug, 0)) {
             const char *null_h = h ? "" : "NULL = ";   /* a NULL handle is the main module: say which the program passed */
             const tt::module_loc m = tt::locate_module_by_addr(h ? (void *)h : perm ? perm->base : NULL);
-            if (by_name) TT_TRACE("GetProcAddress(%s%s, %s) -> NULL\n", null_h, m.name, name);
+            if (by_name) {
+                char tr[128];
+                const char *tn = !native_done ? safe_name : tr;
+                if (native_done) {
+                    size_t i = 0;
+                    for (; i + 1 < sizeof tr; i++) {
+                        uint8_t ch = 0;
+                        if (!tt_peek_u8((const uint8_t *)name + i, &ch) || !ch) break;
+                        tr[i] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '?';
+                    }
+                    tr[i] = '\0';
+                }
+                TT_TRACE("GetProcAddress(%s%s, %s) -> NULL\n", null_h, m.name, tn);
+            }
             else TT_TRACE("GetProcAddress(%s%s, #%u) -> NULL\n", null_h, m.name, (unsigned)(uintptr_t)name);
         }
         if (tt_fwd_loop_err) { tt_fwd_loop_err = false; tt_set_last_nt_error((NTSTATUS)0xC000007B /* STATUS_INVALID_IMAGE_FORMAT -> ERROR_BAD_EXE_FORMAT */); }
@@ -2050,17 +2083,13 @@ static pthread_mutex_t delay_iat_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool write_delay_thunk(void **thunk, void *val)
 {
     tt::ScopedLock l(delay_iat_lock);
-    if (tt_mem_writable(thunk, sizeof(*thunk))) {
-        __atomic_store_n(thunk, val, __ATOMIC_RELEASE);
-        return true;
-    }
-    typedef BOOL (WINAPI *vp_t)(void *, SIZE_T, DWORD, DWORD *);
-    auto vp = (vp_t)tt_builtin_lookup("kernel32", "VirtualProtect");
+    if (tt_mem_writable(thunk, sizeof(*thunk)))
+        return tt_poke<true>(thunk, val);
     DWORD old_prot = 0, tmp = 0;
-    if (!vp || !vp(thunk, sizeof(*thunk), 0x04 /* PAGE_READWRITE */, &old_prot)) return false;
-    __atomic_store_n(thunk, val, __ATOMIC_RELEASE);
-    vp(thunk, sizeof(*thunk), old_prot, &tmp);
-    return true;
+    if (tt_virtual_protect(thunk, sizeof(*thunk), 0x04 /* PAGE_READWRITE */, &old_prot) != 0) return false;
+    bool ok = tt_poke<true>(thunk, val);
+    tt_virtual_protect(thunk, sizeof(*thunk), old_prot, &tmp);
+    return ok;
 }
 /* As recorded (RUN23 GG 1): a hook is asked once, with reason 4 for a missing DLL too, and gives the result; nothing is written, so
  * the next call asks again; NULL without a hook. The last error stays the program's. */
@@ -2646,19 +2675,10 @@ static WINAPI HANDLE tt_FindResourceExW(HMODULE h, LPCWSTR type, LPCWSTR name, W
 /* LDR_RESOURCE_INFO { Type, Name, Language } (ULONG_PTR, ULONG_PTR, ULONG). A NULL module has no
  * resources here (Wine: STATUS_RESOURCE_DATA_NOT_FOUND). */
 struct LDR_RESOURCE_INFO_ { ULONG_PTR Type, Name; ULONG Language; };
-static NTSTATUS ldr_find(HMODULE h, const LDR_RESOURCE_INFO_ *info, ULONG level, bool dir, void **out)
+static NTSTATUS ldr_find_impl(HMODULE h, LPCWSTR type, LPCWSTR name, WORD lang, ULONG level, bool dir, void **out)
 {
-    NTSTATUS pst = 0;
-    if (!out || !tt_probe_write_range(out, sizeof *out, &pst))
-        return out ? pst : (NTSTATUS)0xC0000005;
     if (!h) return RES_DATA_NOT_FOUND;
     if (level > 3 || (dir && level == 3)) return (NTSTATUS)0xC000000D;
-    size_t need = level == 1 ? sizeof(ULONG_PTR) : level == 2 ? 2 * sizeof(ULONG_PTR) : sizeof(LDR_RESOURCE_INFO_);
-    if (level && (!info || !tt_probe_read_range(info, need, &pst)))
-        return info ? pst : (NTSTATUS)0xC0000005;
-    LPCWSTR type = level ? (LPCWSTR)info->Type : NULL;
-    LPCWSTR name = level > 1 ? (LPCWSTR)info->Name : NULL;
-    WORD lang = level > 2 ? (WORD)info->Language : 0;
     res_ctx c;
     bool have = res_root(h, &c);
     NTSTATUS st = res_locate(have ? &c : NULL, type, name, lang, level, dir, out);
@@ -2677,6 +2697,21 @@ static NTSTATUS ldr_find(HMODULE h, const LDR_RESOURCE_INFO_ *info, ULONG level,
     }
     return st;
 }
+static NTSTATUS ldr_find(HMODULE h, const LDR_RESOURCE_INFO_ *info, ULONG level, bool dir, void **out)
+{
+    NTSTATUS pst = 0;
+    if (!out || !tt_probe_write_range(out, sizeof *out, &pst))
+        return out ? pst : (NTSTATUS)0xC0000005;
+    if (!h) return RES_DATA_NOT_FOUND;
+    if (level > 3 || (dir && level == 3)) return (NTSTATUS)0xC000000D;
+    size_t need = level == 1 ? sizeof(ULONG_PTR) : level == 2 ? 2 * sizeof(ULONG_PTR) : sizeof(LDR_RESOURCE_INFO_);
+    if (level && (!info || !tt_probe_read_range(info, need, &pst)))
+        return info ? pst : (NTSTATUS)0xC0000005;
+    LPCWSTR type = level ? (LPCWSTR)info->Type : NULL;
+    LPCWSTR name = level > 1 ? (LPCWSTR)info->Name : NULL;
+    WORD lang = level > 2 ? (WORD)info->Language : 0;
+    return ldr_find_impl(h, type, name, lang, level, dir, out);
+}
 static WINAPI NTSTATUS tt_LdrFindResource_U(HMODULE h, const LDR_RESOURCE_INFO_ *info, ULONG level, void **entry)
 {
     NTSTATUS st = ldr_find(h, info, level, false, entry);
@@ -2691,14 +2726,19 @@ static WINAPI NTSTATUS tt_LdrFindResource_U(HMODULE h, const LDR_RESOURCE_INFO_ 
     return st;
 }
 static WINAPI NTSTATUS tt_LdrFindResourceDirectory_U(HMODULE h, const LDR_RESOURCE_INFO_ *info, ULONG level, void **dir) { return ldr_find(h, info, level, true, dir); }
-static WINAPI NTSTATUS tt_LdrAccessResource(HMODULE h, const RES_DATA *entry, void **ptr, ULONG *size)
+namespace tt_loader {
+NTSTATUS ldr_find_resource_dir(HMODULE h, const ULONG_PTR *path, ULONG level, void **out)
 {
-    NTSTATUS pst = 0;
-    if (!entry || !tt_probe_read_range(entry, sizeof *entry, &pst)) return entry ? pst : (NTSTATUS)0xC0000005;
-    if (ptr && !tt_probe_write_range(ptr, sizeof *ptr, &pst)) return pst;
-    if (size && !tt_probe_write_range(size, sizeof *size, &pst)) return pst;
+    if (!out) return (NTSTATUS)0xC0000005;
+    LPCWSTR type = level ? (LPCWSTR)path[0] : NULL;
+    LPCWSTR name = level > 1 ? (LPCWSTR)path[1] : NULL;
+    return ldr_find_impl(h, type, name, 0, level, true, out);
+}
+NTSTATUS ldr_access_resource(HMODULE h, const void *entry_p, void **ptr, ULONG *size)
+{
+    const RES_DATA *entry = (const RES_DATA *)entry_p;
     RES_DATA ent = {};
-    memcpy(&ent, entry, sizeof ent);
+    if (!entry || !tt_peek_copy(&ent, entry, sizeof ent)) return (NTSTATUS)0xC0000005;
     size_t img_size = 0;
     uint8_t *base = h ? res_image(h, &img_size) : NULL;
     if (!base) return RES_DATA_NOT_FOUND;
@@ -2714,6 +2754,15 @@ static WINAPI NTSTATUS tt_LdrAccessResource(HMODULE h, const RES_DATA *entry, vo
     if (ptr) *ptr = base + data_off;
     if (size) *size = ent.Size;
     return 0;
+}
+}   // namespace tt_loader
+static WINAPI NTSTATUS tt_LdrAccessResource(HMODULE h, const RES_DATA *entry, void **ptr, ULONG *size)
+{
+    NTSTATUS pst = 0;
+    if (!entry || !tt_probe_read_range(entry, sizeof *entry, &pst)) return entry ? pst : (NTSTATUS)0xC0000005;
+    if (ptr && !tt_probe_write_range(ptr, sizeof *ptr, &pst)) return pst;
+    if (size && !tt_probe_write_range(size, sizeof *size, &pst)) return pst;
+    return tt_loader::ldr_access_resource(h, entry, ptr, size);
 }
 static WINAPI HANDLE tt_FindResourceExA(HMODULE h, LPCSTR type, LPCSTR name, WORD lang)
 {

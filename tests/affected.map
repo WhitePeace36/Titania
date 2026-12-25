@@ -3083,6 +3083,12 @@ src/wer.cpp               ^wave_1066_sweep85_86_core\b
 tests/wave_1074_audit40_runtime_oom.c ^wave_1074_audit40_runtime_oom\b
 src/amd_gpu.cpp           ^wave_1074_audit40_runtime_oom\b
 src/loader_api.cpp        ^wave_1074_audit40_runtime_oom\b
+src/loader_api.cpp        ^test_sib_loader_vk_1440\b
+src/loader_image.cpp      ^test_sib_loader_vk_1440\b
+src/loader.cpp            ^test_sib_loader_vk_1440\b
+src/ntdll_ldr.cpp         ^test_sib_loader_vk_1440\b
+src/vulkan.cpp            ^test_sib_loader_vk_1440\b
+
 src/loader_builtin.cpp    ^wave_1074_audit40_runtime_oom\b
 src/loader_image.cpp      ^(exelib|wave_1074_audit40_runtime_oom)\b
 src/process_env.cpp       ^(files|process|wave_1074_audit40_runtime_oom)\b
