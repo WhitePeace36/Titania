@@ -29,6 +29,7 @@
 #include "util/handle_rights.h"
 #include "util/sd_tail.h"
 #include "nt_internal.h"
+#include "nt_due.h"
 #include "util/fd_io.h"
 #include "util/fd_sync.h"
 #include "util/host_move.h"
@@ -1930,6 +1931,7 @@ static WINAPI NTSTATUS tt_NtGetNotificationResourceManager(HANDLE rm_handle, voi
             if (!r->nq.empty() || r->closed) break;
             if (rc == ETIMEDOUT) {
                 pthread_mutex_unlock(&r->nq_mu);
+                if (tv > 0) tt_kuser_reach(tv);
                 write_opt_retlen(ret_len, 0);
                 return ST_TIMEOUT;
             }

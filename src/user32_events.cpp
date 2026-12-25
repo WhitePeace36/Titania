@@ -950,9 +950,15 @@ void tt_user_on_popup_configure(tt_window *w, int x, int y, int width, int heigh
 void tt_user_on_popup_done(tt_window *w) { queue_post(w->thread, w->hwnd, 0x001F /* WM_CANCELMODE */, 0, 0); }
 bool tt_window_popups_free(HWND owner)   /* menus may leave the owner's surface (xdg_popup) */
 {
+    static int xdg_popup_cached;   /* 0 = unset, 1 = disabled, 2 = enabled */
+    int xp = __atomic_load_n(&xdg_popup_cached, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!xp, 0)) {
+        const char *env = getenv("TITANIA_XDG_POPUP");
+        xp = (env && env[0] == '0') ? 1 : 2;
+        __atomic_store_n(&xdg_popup_cached, xp, __ATOMIC_RELEASE);
+    }
     tt_window *o = tt_window_get(tt_GetAncestor(owner, 2 /* GA_ROOT */));
-    const char *env = getenv("TITANIA_XDG_POPUP");
-    return o && o->visible && o->wl && !(env && env[0] == '0');
+    return o && o->visible && o->wl && xp == 2;
 }
 /* a combo box's drop-down list: an xdg_popup (with a grab) of the owner's toplevel while it is open,
  * else a child of the owner. The window keeps its contents; the caller hides it first and places it

@@ -12442,3 +12442,13 @@ src/pipe.cpp                         ^test_h8_w5b_bytelock_errno_1440\b
 src/user32_input.cpp                 ^test_h8_w5b_bytelock_errno_1440\b
 src/builtin_programs.cpp             ^test_h8_w5b_bytelock_errno_1440\b
 tests/test_h8_w5b_bytelock_errno_1440.c ^test_h8_w5b_bytelock_errno_1440\b
+
+# test_h8_w4a_scm_rights_1440: Hunt-8 Wave 4A (H8U-9 SCM_RIGHTS fd_pass unification, H8E-2-P4-KTM kuser_reach)
+src/util/fd_pass.h                   ^test_h8_w4a_scm_rights_1440\b
+src/ws2_32_sock.cpp                  ^test_h8_w4a_scm_rights_1440\b
+src/d3dkmt.cpp                       ^test_h8_w4a_scm_rights_1440\b
+src/debugapi.cpp                     ^test_h8_w4a_scm_rights_1440\b
+src/hbroker.cpp                      ^test_h8_w4a_scm_rights_1440\b
+src/xwindow.cpp                      ^test_h8_w4a_scm_rights_1440\b
+src/ntdll_ktm_syscalls.cpp           ^test_h8_w4a_scm_rights_1440\b
+tests/test_h8_w4a_scm_rights_1440.c  ^test_h8_w4a_scm_rights_1440\b

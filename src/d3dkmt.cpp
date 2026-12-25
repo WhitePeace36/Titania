@@ -10,6 +10,7 @@
 #include "util/clock_sync.h"
 #include "util/display_guid.h"
 #include "util/fd_io.h"
+#include "util/fd_pass.h"
 #include "util/filetime.h"
 #include "nt_due.h"
 #include "util/flock_ns.h"
@@ -5882,25 +5883,8 @@ bool tt_kmt_nt_bundle_export(tt_object *o, int *fd_out, uint32_t *flags_out)
     if (res_km_shm_fd >= 0) fds[nfds++] = res_km_shm_fd;
     if (fence_shm_fd >= 0)  fds[nfds++] = fence_shm_fd;
 
-    char cbuf[CMSG_SPACE(sizeof fds)] = {};
     struct iovec iov = { &hdr, sizeof hdr };
-    struct msghdr m = {};
-    m.msg_iov = &iov;
-    m.msg_iovlen = 1;
-    if (nfds > 0) {
-        m.msg_control = cbuf;
-        m.msg_controllen = CMSG_SPACE((size_t)nfds * sizeof(int));
-        struct cmsghdr *c = CMSG_FIRSTHDR(&m);
-        c->cmsg_level = SOL_SOCKET;
-        c->cmsg_type = SCM_RIGHTS;
-        c->cmsg_len = CMSG_LEN((size_t)nfds * sizeof(int));
-        memcpy(CMSG_DATA(c), fds, (size_t)nfds * sizeof(int));
-    }
-
-    ssize_t r;
-    do {
-        r = sendmsg(sv[0], &m, MSG_NOSIGNAL);
-    } while (r < 0 && errno == EINTR);
+    ssize_t r = tt_send_fds(sv[0], &iov, 1, fds, nfds, MSG_NOSIGNAL);
     int send_err = r < 0 ? errno : 0;
     close(sv[0]);
     if (blob_fd >= 0) close(blob_fd);
@@ -5920,34 +5904,11 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
     if (bundle_fd < 0) return nullptr;
 
     kmt_wire_hdr hdr = {};
-    alignas(struct cmsghdr) char cbuf[CMSG_SPACE(7 * sizeof(int))] = {};
     struct iovec iov = { &hdr, sizeof hdr };
-    struct msghdr m = {};
-    m.msg_iov = &iov;
-    m.msg_iovlen = 1;
-    m.msg_control = cbuf;
-    m.msg_controllen = sizeof cbuf;
-
-    ssize_t r;
-    do {
-        r = recvmsg(bundle_fd, &m, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
-    } while (r < 0 && errno == EINTR);
-    close(bundle_fd);
-
     int rx_fds[7] = { -1, -1, -1, -1, -1, -1, -1 };
     int rx_n = 0;
-    bool fd_overflow = false;
-    for (struct cmsghdr *c = (r >= 0 ? CMSG_FIRSTHDR(&m) : nullptr); c; c = CMSG_NXTHDR(&m, c)) {
-        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS && c->cmsg_len >= CMSG_LEN(0)) {
-            size_t n = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-            for (size_t i = 0; i < n; i++) {
-                int f = -1;
-                memcpy(&f, CMSG_DATA(c) + i * sizeof(int), sizeof f);
-                if (rx_n < 7) rx_fds[rx_n++] = f;
-                else { if (f >= 0) close(f); fd_overflow = true; }
-            }
-        }
-    }
+    ssize_t r = tt_recv_fds(bundle_fd, &iov, 1, rx_fds, 7, &rx_n, MSG_DONTWAIT | MSG_TRUNC);
+    close(bundle_fd);
 
     auto close_rx = [&]() {
         for (int i = 0; i < rx_n; i++) {
@@ -5955,7 +5916,7 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
         }
     };
 
-    if (r != (ssize_t)sizeof hdr || (m.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) || fd_overflow) {
+    if (r != (ssize_t)sizeof hdr) {
         close_rx();
         return nullptr;
     }

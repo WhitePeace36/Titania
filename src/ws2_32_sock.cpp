@@ -3,6 +3,7 @@
 #include "util/poll_eintr.h"
 #include "util/known_wait.h"
 #include "util/fd_io.h"
+#include "util/fd_pass.h"
 #include "util/runtime_exe.h"
 #include <linux/icmp.h>
 #include <linux/sockios.h>
@@ -487,15 +488,11 @@ static int64_t snd_mono_ms()
 /* one rest from the channel; false: the process has ended */
 static bool snd_rest_take(int chan, std::vector<snd_rest> &v, int64_t until)
 {
-    alignas(cmsghdr) char c[CMSG_SPACE(2 * sizeof(int))]; snd_rest_msg d; iovec io = { &d, sizeof d };
-    msghdr m = {}; m.msg_iov = &io; m.msg_iovlen = 1; m.msg_control = c; m.msg_controllen = sizeof c;
-    ssize_t r;
-    do r = recvmsg(chan, &m, MSG_CMSG_CLOEXEC | MSG_DONTWAIT); while (r < 0 && errno == EINTR);
-    if (r <= 0) return r < 0 && errno == EAGAIN;
-    int fd[2] = { -1, -1 };
-    if (cmsghdr *h = CMSG_FIRSTHDR(&m); h && h->cmsg_level == SOL_SOCKET && h->cmsg_type == SCM_RIGHTS)
-        memcpy(fd, CMSG_DATA(h), std::min(sizeof fd, (size_t)h->cmsg_len - CMSG_LEN(0)));
-    void *p = r == (ssize_t)sizeof d && !(m.msg_flags & MSG_CTRUNC) && fd[1] >= 0 ? mmap(nullptr, (size_t)d.len, PROT_READ, MAP_PRIVATE, fd[1], 0) : MAP_FAILED;
+    snd_rest_msg d; iovec io = { &d, sizeof d };
+    int fd[2] = { -1, -1 }, n = 0;
+    const ssize_t r = tt_recv_fds(chan, &io, 1, fd, 2, &n, MSG_DONTWAIT | MSG_TRUNC);
+    if (r <= 0) return r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EMFILE);
+    void *p = r == (ssize_t)sizeof d && n == 2 && d.len <= SIZE_MAX ? mmap(nullptr, (size_t)d.len, PROT_READ, MAP_PRIVATE, fd[1], 0) : MAP_FAILED;
     if (fd[1] >= 0) close(fd[1]);
     if (p != MAP_FAILED) v.push_back({ fd[0], (uint8_t *)p, (size_t)d.len, 0, { d.onoff, d.seconds }, until, INT_MAX, true });
     else if (fd[0] >= 0) close(fd[0]);   /* (still {1, 0}: a reset) */
@@ -573,9 +570,6 @@ static bool snd_rest_give(const snd_rest &r)
     bool ok = fd[1] >= 0 && tt_write_all_fd(fd[1], r.buf + r.off, r.len - r.off);
     if (ok) {
         snd_rest_msg d = { r.len - r.off, r.lg.l_onoff, r.lg.l_linger }; iovec io = { &d, sizeof d };
-        alignas(cmsghdr) char c[CMSG_SPACE(sizeof fd)] = {};
-        msghdr m = {}; m.msg_iov = &io; m.msg_iovlen = 1; m.msg_control = c; m.msg_controllen = sizeof c;
-        cmsghdr *h = CMSG_FIRSTHDR(&m); h->cmsg_level = SOL_SOCKET; h->cmsg_type = SCM_RIGHTS; h->cmsg_len = CMSG_LEN(sizeof fd); memcpy(CMSG_DATA(h), fd, sizeof fd);
         ok = false;
         const int64_t until = snd_mono_ms() + 2000;
         for (int ended = 0; !ok && ended < 2; ) {   /* (once more when somebody ended it) */
@@ -583,8 +577,7 @@ static bool snd_rest_give(const snd_rest &r)
             {
                 tt::ScopedLock l(lock);
                 if (chan < 0 && (chan = snd_rest_helper()) < 0) break;
-                ssize_t k;
-                do k = sendmsg(chan, &m, MSG_NOSIGNAL | MSG_DONTWAIT); while (k < 0 && errno == EINTR);
+                const ssize_t k = tt_send_fds(chan, &io, 1, fd, 2, MSG_NOSIGNAL | MSG_DONTWAIT);
                 ok = k == (ssize_t)sizeof d;
                 if (ok) break;
                 if (errno == EPIPE || errno == ECONNRESET) { close(chan); chan = -1; ended++; continue; }
@@ -592,7 +585,7 @@ static bool snd_rest_give(const snd_rest &r)
             }
             /* full: the helper still starts (bug: the rest was lost with the process). Waits without the lock, on a descriptor of its own */
             const int64_t left = until - snd_mono_ms();
-            if (left > 0) poll(&full, 1, (int)left);
+            if (left > 0) tt_poll_eintr(&full, 1, (int)left);
             close(full.fd);
             if (left <= 0) break;
         }

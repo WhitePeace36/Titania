@@ -948,7 +948,6 @@ static void *wrap_gl_win32_get(const char *name, void *p)
 extern "C" void tt_nostop_refresh(void);
 static void gl_init()
 {
-    /* (Mesa's allow_glsl_extension_directive_midshader: set by main() before any thread, process.cpp) */
     name_for_drivers();
     void *egl = dlopen("libEGL.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!egl) { TT_FIXME("OpenGL: libEGL.so.1 not found (%s)\n", dlerror()); return; }

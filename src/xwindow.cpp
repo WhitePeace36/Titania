@@ -21,6 +21,7 @@
 #include "xwindow.h"
 #include "util/flock_ns.h"
 #include "util/poll_eintr.h"
+#include "util/fd_pass.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -591,16 +592,7 @@ int tt_xm_send(int fd, const tt_xm_hdr *h, const void *data, size_t n, bool nonb
         while (done < n) { ssize_t k = write(mfd, (const char *)data + done, n - done); if (k < 0 && errno == EINTR) continue; if (k <= 0) { close(mfd); return 0; } done += (size_t)k; }
         x.flags |= XMF_MEMFD;
     } else v[1].iov_len = n;
-    msghdr m = {}; m.msg_iov = v; m.msg_iovlen = 2;
-    char ctl[CMSG_SPACE(sizeof(int))] = {};
-    if (mfd >= 0) {
-        m.msg_control = ctl; m.msg_controllen = sizeof ctl;
-        cmsghdr *c = CMSG_FIRSTHDR(&m);
-        c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(sizeof(int));
-        memcpy(CMSG_DATA(c), &mfd, sizeof mfd);
-    }
-    ssize_t r;
-    do r = sendmsg(fd, &m, MSG_NOSIGNAL | (nonblock ? MSG_DONTWAIT : 0)); while (r < 0 && errno == EINTR);
+    const ssize_t r = tt_send_fds(fd, v, 2, &mfd, mfd >= 0 ? 1 : 0, MSG_NOSIGNAL | (nonblock ? MSG_DONTWAIT : 0));
     int e = errno;
     if (mfd >= 0) close(mfd);
     if (r < 0 && (e == EAGAIN || e == EWOULDBLOCK)) return -1;
@@ -616,26 +608,10 @@ bool tt_xm_read(int fd, tt_xm_hdr *h, std::vector<uint8_t> *out)
     out->clear();
     if (!buf) return false;
     iovec v = { buf, cap };
-    msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1;
-    union { cmsghdr align; char buf[CMSG_SPACE(sizeof(int))]; } ctl = {};
-    m.msg_control = ctl.buf; m.msg_controllen = sizeof ctl.buf;
-    ssize_t r;
-    do r = recvmsg(fd, &m, MSG_CMSG_CLOEXEC); while (r < 0 && errno == EINTR);
-    int mfd = -1;
-    bool ctrunc = (m.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) != 0;
-    if (r >= 0) for (cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c))
-        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS && c->cmsg_len >= CMSG_LEN(sizeof(int))) {
-            size_t nfd = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-            for (size_t i = 0; i < nfd; i++) {
-                int f = -1; memcpy(&f, CMSG_DATA(c) + i * sizeof(int), sizeof f);
-                if (f >= 0) {
-                    if (mfd < 0 && !ctrunc) mfd = f;
-                    else close(f);
-                }
-            }
-        }
+    int mfd = -1, nfd = 0;
+    const ssize_t r = tt_recv_fds(fd, &v, 1, &mfd, 1, &nfd, MSG_TRUNC);
     bool ok = false;
-    if (r >= (ssize_t)sizeof *h && !ctrunc) {
+    if (r >= (ssize_t)sizeof *h && (size_t)r <= cap) {
         memcpy(h, buf, sizeof *h);
         if (h->flags & XMF_MEMFD) {
             /* the size is checked before anything is allocated: a sparse memfd of gigabytes costs the sender
@@ -832,17 +808,7 @@ int tt_xm_live_connections(void) { tt::ScopedLock l(xm_peer_lock); return xm_liv
 bool tt_xp_send(int sock, const void *msg, size_t n, int fd)
 {
     iovec v = { (void *)msg, n };
-    msghdr h = {}; h.msg_iov = &v; h.msg_iovlen = 1;
-    union { cmsghdr align; char buf[CMSG_SPACE(sizeof(int))]; } ctl = {};
-    if (fd >= 0) {
-        h.msg_control = ctl.buf; h.msg_controllen = sizeof ctl.buf;
-        cmsghdr *c = CMSG_FIRSTHDR(&h);
-        c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(sizeof(int));
-        memcpy(CMSG_DATA(c), &fd, sizeof fd);
-    }
-    ssize_t r;
-    do r = sendmsg(sock, &h, MSG_NOSIGNAL); while (r < 0 && errno == EINTR);
-    return r == (ssize_t)n;
+    return tt_send_fds(sock, &v, 1, &fd, fd >= 0 ? 1 : 0, MSG_NOSIGNAL) == (ssize_t)n;
 }
 ssize_t tt_xp_recv(int sock, void *msg, size_t n, int *fd, int timeout_ms)
 {
@@ -852,30 +818,14 @@ ssize_t tt_xp_recv(int sock, void *msg, size_t n, int *fd, int timeout_ms)
     if (k == 0) return 0;
     if (k < 0) return -1;
     iovec v = { msg, n };
-    msghdr h = {}; h.msg_iov = &v; h.msg_iovlen = 1;
-    union { cmsghdr align; char buf[CMSG_SPACE(sizeof(int))]; } ctl = {};
-    h.msg_control = ctl.buf; h.msg_controllen = sizeof ctl.buf;
-    ssize_t r;
-    do r = recvmsg(sock, &h, MSG_CMSG_CLOEXEC); while (r < 0 && errno == EINTR);
-    if (r < 0) return -1;
-    bool ctrunc = (h.msg_flags & MSG_CTRUNC) != 0;
-    int got_fd = -1;
-    for (cmsghdr *c = CMSG_FIRSTHDR(&h); c; c = CMSG_NXTHDR(&h, c))
-        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS && c->cmsg_len >= CMSG_LEN(sizeof(int))) {
-            size_t nfd = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-            for (size_t i = 0; i < nfd; i++) {
-                int f = -1; memcpy(&f, CMSG_DATA(c) + i * sizeof(int), sizeof f);
-                if (f >= 0) {
-                    if (got_fd < 0 && !ctrunc && r > 0 && fd) got_fd = f;
-                    else close(f);
-                }
-            }
-        }
-    if (r == 0 || ctrunc) {
+    int got_fd = -1, nfd = 0;
+    const ssize_t r = tt_recv_fds(sock, &v, 1, &got_fd, 1, &nfd, 0);
+    if (r <= 0) {
         if (got_fd >= 0) close(got_fd);
         return -1;
     }
     if (fd) *fd = got_fd;
+    else if (got_fd >= 0) close(got_fd);
     return r;
 }
 
@@ -1013,16 +963,7 @@ void flush_out(channel *c)
         const tt_xp_msg &m = c->outq.front();
         int fd = carries_fd(m) && !c->outfds.empty() ? c->outfds.front() : -1;
         iovec v = { (void *)&m, sizeof m };
-        msghdr h = {}; h.msg_iov = &v; h.msg_iovlen = 1;
-        char cm[CMSG_SPACE(sizeof(int))] = {};
-        if (fd >= 0) {
-            h.msg_control = cm; h.msg_controllen = sizeof cm;
-            cmsghdr *ch = CMSG_FIRSTHDR(&h);
-            ch->cmsg_level = SOL_SOCKET; ch->cmsg_type = SCM_RIGHTS; ch->cmsg_len = CMSG_LEN(sizeof(int));
-            memcpy(CMSG_DATA(ch), &fd, sizeof fd);
-        }
-        if (sendmsg(c->sock, &h, MSG_DONTWAIT | MSG_NOSIGNAL) < 0) {
-            if (errno == EINTR) continue;
+        if (tt_send_fds(c->sock, &v, 1, &fd, fd >= 0 ? 1 : 0, MSG_DONTWAIT | MSG_NOSIGNAL) < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) { c->send_full++; return; }
             if (errno == EPIPE || errno == ECONNRESET || errno == ENOTCONN) outq_clear(c);   /* the presenter is gone */
             return;   /* anything else (no memory for it now): again later, nothing is dropped */
@@ -1864,19 +1805,12 @@ int tt_xm_test_packet(pid_t pid, const tt_xm_hdr *hdr, const void *data, size_t 
     tt_xm_hdr x = *hdr;
     int mfd = -1;
     iovec v[2] = { { &x, sizeof x }, { (void *)data, memfd_size ? 0 : n } };
-    msghdr m = {}; m.msg_iov = v; m.msg_iovlen = 2;
-    char ctl[CMSG_SPACE(sizeof(int))] = {};
     if (memfd_size) {
         mfd = memfd_create("titania-xmtest", MFD_CLOEXEC);
         if (mfd < 0 || !tt_fd_fill(mfd, memfd_size)) { if (mfd >= 0) close(mfd); close(fd); return -1; }
         x.flags |= XMF_MEMFD; x.len = (uint32_t)memfd_size;
-        m.msg_control = ctl; m.msg_controllen = sizeof ctl;
-        cmsghdr *c = CMSG_FIRSTHDR(&m);
-        c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(sizeof(int));
-        memcpy(CMSG_DATA(c), &mfd, sizeof mfd);
     } else x.len = (uint32_t)n;
-    ssize_t r;
-    do { r = sendmsg(fd, &m, MSG_NOSIGNAL); } while (r < 0 && errno == EINTR);
+    const ssize_t r = tt_send_fds(fd, v, 2, &mfd, mfd >= 0 ? 1 : 0, MSG_NOSIGNAL);
     if (mfd >= 0) close(mfd);
     int res = 0;
     if (r > 0 && poll_in_eintr(fd, timeout_ms) > 0 && tt_xm_read(fd, rep, out)) res = 1;

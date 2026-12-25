@@ -50,6 +50,7 @@
 #include "util/rwlock.h"
 #include "util/filetime.h"
 #include "util/poll_eintr.h"
+#include "util/fd_pass.h"
 #include "util/sig_entry.h"
 #include "util/tls_pointer.h"
 #include "remote_thread.h"
@@ -173,22 +174,19 @@ static_assert(sizeof(dbg_msg) == 1256, "dbg_msg: one layout for both runtimes");
 bool send_rec(int fd, const dbg_msg &m, int pass_fd = -1, bool nowait = false)
 {
     iovec v = { (void *)&m, sizeof m };
+    const int flags = MSG_NOSIGNAL | (nowait ? MSG_DONTWAIT : 0);
+    if (m.op != DBGM_ORIGIN)
+        return tt_send_fds(fd, &v, 1, &pass_fd, pass_fd >= 0 ? 1 : 0, flags) == (ssize_t)sizeof m;
+    /* who sends it: checked by the kernel */
     msghdr h = {}; h.msg_iov = &v; h.msg_iovlen = 1;
     alignas(cmsghdr) char ctl[CMSG_SPACE(sizeof(ucred))] = {};
-    if (m.op == DBGM_ORIGIN) {   /* who sends it: checked by the kernel */
-        const ucred me = { getpid(), geteuid(), getegid() };
-        h.msg_control = ctl; h.msg_controllen = sizeof ctl;
-        cmsghdr *c = CMSG_FIRSTHDR(&h);
-        c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_CREDENTIALS; c->cmsg_len = CMSG_LEN(sizeof me);
-        memcpy(CMSG_DATA(c), &me, sizeof me);
-    } else if (pass_fd >= 0) {
-        h.msg_control = ctl; h.msg_controllen = CMSG_SPACE(sizeof(int));
-        cmsghdr *c = CMSG_FIRSTHDR(&h);
-        c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(sizeof(int));
-        memcpy(CMSG_DATA(c), &pass_fd, sizeof pass_fd);
-    }
+    const ucred me = { getpid(), geteuid(), getegid() };
+    h.msg_control = ctl; h.msg_controllen = sizeof ctl;
+    cmsghdr *c = CMSG_FIRSTHDR(&h);
+    c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_CREDENTIALS; c->cmsg_len = CMSG_LEN(sizeof me);
+    memcpy(CMSG_DATA(c), &me, sizeof me);
     ssize_t r;
-    do r = sendmsg(fd, &h, MSG_NOSIGNAL | (nowait ? MSG_DONTWAIT : 0)); while (r < 0 && errno == EINTR);
+    do r = sendmsg(fd, &h, flags); while (r < 0 && errno == EINTR);
     return r == (ssize_t)sizeof m;
 }
 /* one record: 1, 0 at the end (the other side closed), -1 on an error; *fd: a descriptor that came with it; *from: the process
@@ -197,39 +195,26 @@ int recv_rec(int fd, dbg_msg *m, int *got_fd, int flags = 0, pid_t *from = nullp
 {
     *got_fd = -1;
     iovec v = { m, sizeof *m };
-    msghdr h = {}; h.msg_iov = &v; h.msg_iovlen = 1;
-    alignas(cmsghdr) char ctl[CMSG_SPACE(4 * sizeof(int))] = {};
-    h.msg_control = ctl; h.msg_controllen = sizeof ctl;
+    tt_fd_cred cred;
+    int nfd = 0;
     ssize_t r;
     /* a peer that closed with records of ours unread makes the next recv ECONNRESET (Linux) though what it sent first is
      * still queued: read on (bug: DebugActiveProcessStop's DETACH was lost, the debuggee took it for a dead debugger) */
     for (bool reset = false;;) {
-        h.msg_controllen = sizeof ctl;
-        h.msg_flags = 0;
-        r = recvmsg(fd, &h, MSG_CMSG_CLOEXEC | flags);
-        if (r >= 0 || (errno != EINTR && (errno != ECONNRESET || reset))) break;
-        reset |= errno == ECONNRESET;
+        r = tt_recv_fds(fd, &v, 1, got_fd, 1, &nfd, flags | MSG_TRUNC, from ? &cred : nullptr);
+        if (r >= 0 || errno != ECONNRESET || reset) break;
+        reset = true;
     }
-    int saved_errno = (r < 0) ? errno : 0;
-    bool ctrunc = (h.msg_flags & MSG_CTRUNC) != 0;
-    for (cmsghdr *c = r >= 0 ? CMSG_FIRSTHDR(&h) : NULL; c; c = CMSG_NXTHDR(&h, c)) {
-        if (ucred u; from && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_CREDENTIALS && c->cmsg_len >= CMSG_LEN(sizeof u)) {
-            memcpy(&u, CMSG_DATA(c), sizeof u);
-            *from = u.pid;
-        }
-        if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
-        if (c->cmsg_len < CMSG_LEN(0)) continue;
-        size_t n = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-        for (size_t k = 0; k < n; k++) {
-            int f = -1;
-            memcpy(&f, CMSG_DATA(c) + k * sizeof(int), sizeof f);
-            if (!ctrunc && *got_fd < 0) *got_fd = f;
-            else if (f >= 0) close(f);
-        }
-    }
+    const int saved_errno = r < 0 ? errno : 0;
+    if (from && cred.pidfd >= 0) close(cred.pidfd);
     if (r == 0) { if (*got_fd >= 0) { close(*got_fd); *got_fd = -1; } return 0; }
-    if (r < 0) { if (*got_fd >= 0) { close(*got_fd); *got_fd = -1; } errno = saved_errno; return saved_errno == EAGAIN || saved_errno == EWOULDBLOCK ? -2 : -1; }
-    if (ctrunc || r != (ssize_t)sizeof *m) { if (*got_fd >= 0) close(*got_fd); *got_fd = -1; return -1; }
+    if (r < 0) {
+        if (*got_fd >= 0) { close(*got_fd); *got_fd = -1; }
+        errno = saved_errno;
+        return saved_errno == EAGAIN || saved_errno == EWOULDBLOCK ? -2 : -1;
+    }
+    if (r != (ssize_t)sizeof *m) { if (*got_fd >= 0) { close(*got_fd); *got_fd = -1; } return -1; }
+    if (from) *from = cred.pid;
     m->path[sizeof m->path - 1] = 0;
     return 1;
 }

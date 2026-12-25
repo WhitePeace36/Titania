@@ -27,6 +27,7 @@
 #include "remote_thread.h"
 #include "util/exit_code.h"
 #include "util/poll_eintr.h"
+#include "util/fd_pass.h"
 #include "util/runtime_exe.h"
 #include "util/proc_id.h"
 extern bool tt_vm_page_is_private(const void *va);
@@ -186,20 +187,12 @@ uint64_t now_ms() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint
 bool send_msg(int s, const hb_msg &m, int fd, const void *extra = NULL, size_t extra_len = 0, int timeout_ms = 5000)
 {
     iovec v[2] = { { (void *)&m, sizeof m }, { (void *)extra, extra_len } };
-    msghdr h = {}; h.msg_iov = v; h.msg_iovlen = (extra && extra_len) ? 2 : 1;
-    char ctl[CMSG_SPACE(sizeof(int))] = {};
-    if (fd >= 0) {
-        h.msg_control = ctl; h.msg_controllen = sizeof ctl;
-        cmsghdr *c = CMSG_FIRSTHDR(&h);
-        c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(sizeof(int));
-        memcpy(CMSG_DATA(c), &fd, sizeof fd);
-    }
+    const size_t iovn = (extra && extra_len) ? 2 : 1;
     const ssize_t want = (ssize_t)(sizeof m + ((extra && extra_len) ? extra_len : 0));
     bool have_until = false;
     uint64_t until = 0;
     for (;;) {
-        ssize_t r;
-        do r = sendmsg(s, &h, MSG_NOSIGNAL | MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+        const ssize_t r = tt_send_fds(s, v, iovn, &fd, fd >= 0 ? 1 : 0, MSG_NOSIGNAL | MSG_DONTWAIT);
         if (r >= 0) return r == want;
         if (errno != EAGAIN && errno != EWOULDBLOCK) return false;
         const uint64_t now = now_ms();
@@ -240,8 +233,9 @@ bool send_buf_timed(int s, const void *buf, size_t len, int timeout_ms)
 #define SCM_PIDFD 0x04
 #endif
 /* one request; *sender / *sender_pidfd (when asked for): the process that sent it, as the kernel stamped it (SO_PASSCRED,
- * SO_PASSPIDFD on the socket), 0 / -1 when not given. Descriptors beyond the first SCM_RIGHTS one are closed. extra:
- * the rest of the same record (HB_THREAD's CONTEXT), *extra_got bytes of it (a longer record is cut, as SEQPACKET does). */
+ * SO_PASSPIDFD on the socket), 0 / -1 when not given. Multiple SCM_RIGHTS descriptors or MSG_CTRUNC fail the receive and close
+ * all received descriptors. extra: the rest of the same record (HB_THREAD's CONTEXT), *extra_got bytes of it (a longer record is
+ * cut, as SEQPACKET does). */
 bool recv_msg(int s, hb_msg *m, int *fd, pid_t *sender = NULL, uid_t *sender_uid = NULL, int *sender_pidfd = NULL, int flags = 0,
               void *extra = NULL, size_t extra_len = 0, size_t *extra_got = NULL)
 {
@@ -251,32 +245,21 @@ bool recv_msg(int s, hb_msg *m, int *fd, pid_t *sender = NULL, uid_t *sender_uid
     if (sender_pidfd) *sender_pidfd = -1;
     if (extra_got) *extra_got = 0;
     iovec v[2] = { { m, sizeof *m }, { extra, extra_len } };
-    msghdr h = {}; h.msg_iov = v; h.msg_iovlen = extra ? 2 : 1;
-    alignas(cmsghdr) char ctl[CMSG_SPACE(4 * sizeof(int)) + CMSG_SPACE(sizeof(ucred)) + CMSG_SPACE(sizeof(int))];
-    h.msg_control = ctl; h.msg_controllen = sizeof ctl;
-    ssize_t r;
-    do r = recvmsg(s, &h, MSG_CMSG_CLOEXEC | flags); while (r < 0 && errno == EINTR);
-    int pfd = -1;
-    for (cmsghdr *c = r >= 0 ? CMSG_FIRSTHDR(&h) : NULL; c; c = CMSG_NXTHDR(&h, c)) {
-        if (c->cmsg_level != SOL_SOCKET) continue;
-        if (c->cmsg_type == SCM_RIGHTS && c->cmsg_len >= CMSG_LEN(0)) {
-            size_t n = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-            for (size_t k = 0; k < n; k++) {
-                int f; memcpy(&f, CMSG_DATA(c) + k * sizeof(int), sizeof f);
-                if (*fd < 0) *fd = f; else close(f);
-            }
-        } else if (c->cmsg_type == SCM_CREDENTIALS && c->cmsg_len >= CMSG_LEN(sizeof(ucred))) {
-            ucred u; memcpy(&u, CMSG_DATA(c), sizeof u);
-            if (sender) *sender = u.pid;
-            if (sender_uid) *sender_uid = u.uid;
-        } else if (c->cmsg_type == SCM_PIDFD && c->cmsg_len >= CMSG_LEN(sizeof(int))) {
-            int f; memcpy(&f, CMSG_DATA(c), sizeof f);
-            if (pfd >= 0) close(pfd);
-            pfd = f;
-        }
+    tt_fd_cred cred;
+    int nfd = 0;
+    const bool want_cred = sender || sender_uid || sender_pidfd;
+    const ssize_t r = tt_recv_fds(s, v, extra ? 2 : 1, fd, 1, &nfd, flags, want_cred ? &cred : nullptr);
+    if (r < (ssize_t)sizeof *m) {
+        const int e = errno;
+        if (*fd >= 0) { close(*fd); *fd = -1; }
+        if (want_cred && cred.pidfd >= 0) close(cred.pidfd);
+        errno = e;
+        return false;
     }
-    if (r < (ssize_t)sizeof *m || (h.msg_flags & MSG_CTRUNC)) { if (*fd >= 0) close(*fd); *fd = -1; if (pfd >= 0) close(pfd); return false; }
-    if (sender_pidfd) *sender_pidfd = pfd; else if (pfd >= 0) close(pfd);
+    if (sender) *sender = cred.pid;
+    if (sender_uid) *sender_uid = cred.uid;
+    if (sender_pidfd) *sender_pidfd = cred.pidfd;
+    else if (want_cred && cred.pidfd >= 0) close(cred.pidfd);
     if (extra_got) *extra_got = (size_t)r - sizeof *m;
     m->path[sizeof m->path - 1] = 0;
     return true;
