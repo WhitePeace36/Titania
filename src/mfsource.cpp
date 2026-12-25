@@ -17,6 +17,7 @@
 #include "util/fd_io.h"
 #include "util/fd_sync.h"
 #include "util/file_url.h"
+#include "util/code_ptr.h"
 #include "util/com_box.h"
 #include "util/guest_probe.h"
 #include "util/locked_copy.h"
@@ -63,7 +64,7 @@ inline bool probe_com_slot(const void *obj, size_t slot)
     memcpy(&vtbl, obj, sizeof(void *));
     const void *fn = nullptr;
     memcpy(&fn, static_cast<const uint8_t *>(vtbl) + slot * sizeof(void *), sizeof(void *));
-    return fn && tt_mem_readable(fn, 1);
+    return tt_code_callable(fn);
 }
 
 inline bool probe_activate(const void *act)
@@ -1232,30 +1233,18 @@ public:
     WrapPropStore wrap_propstore_{ this };
     bool closed_ = false;
 
-    explicit ByteStreamWrapper(IMFByteStream_ *s) : stream_(s)
-    {
-        tt::AppCall app;
-        stream_->AddRef();
-        if (stream_->QueryInterface(IID_IMFAttributes, (void **)&attrs_) < 0 || !tt_probe_com_iface(attrs_, 33, true)) {
-            if (attrs_ && tt_probe_com_iface(attrs_, 3, true)) attrs_->Release();
-            attrs_ = nullptr;
-        }
-        if (stream_->QueryInterface(IID_IMFMediaEventGenerator, (void **)&events_) < 0 || !tt_probe_com_iface(events_, 7, true)) {
-            if (events_ && tt_probe_com_iface(events_, 3, true)) events_->Release();
-            events_ = nullptr;
-        }
-        if (stream_->QueryInterface(IID_IPropertyStore_mf, (void **)&propstore_) < 0 || !tt_probe_com_iface(propstore_, 8, true)) {
-            if (propstore_ && tt_probe_com_iface(propstore_, 3, true)) propstore_->Release();
-            propstore_ = nullptr;
-        }
-    }
+    ByteStreamWrapper(IMFByteStream_ *s, IMFAttributes_ *a, IMFMediaEventGenerator_ *e, IPropertyStore_bs *p)
+        : stream_(s), attrs_(a), events_(e), propstore_(p) {}
     ~ByteStreamWrapper()
     {
-        tt::AppCall app;
-        if (attrs_) attrs_->Release();
-        if (events_) events_->Release();
-        if (propstore_) propstore_->Release();
-        stream_->Release();
+        auto *a = attrs_; attrs_ = nullptr;
+        auto *e = events_; events_ = nullptr;
+        auto *p = propstore_; propstore_ = nullptr;
+        auto *s = stream_; stream_ = nullptr;
+        if (a) tt::com_release_safe(a);
+        if (e) tt::com_release_safe(e);
+        if (p) tt::com_release_safe(p);
+        if (s) tt::com_release_safe(s);
     }
     bool is_closed() const { return __atomic_load_n(&closed_, __ATOMIC_ACQUIRE); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -1338,13 +1327,37 @@ HRESULT WINAPI WrapPropStore::SetValue(const PROPERTYKEY *key, const PROPVARIANT
 HRESULT WINAPI WrapPropStore::Commit() { tt::AppCall app; return w_->propstore_->Commit(); }
 }   /* namespace */
 
+template <class T>
+static T *wrapper_qi_opt(IMFByteStream_ *stream, const GUID &iid, size_t slots, tt::CallRefs &refs)
+{
+    T *p = nullptr;
+    HRESULT qhr;
+    { tt::AppCall app; qhr = stream->QueryInterface(iid, (void **)&p); }
+    if (qhr < 0 || !p || !tt_probe_com_iface(p, slots, true)) {
+        if (qhr >= 0 && p) tt::com_release_safe(p);
+        return nullptr;
+    }
+    refs.hold(p);
+    return p;
+}
+
 static WINAPI HRESULT tt_MFCreateMFByteStreamWrapper(IMFByteStream_ *stream, IMFByteStream_ **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (!tt_probe_com_iface(stream, 18, true)) return E_INVALIDARG;
-    ByteStreamWrapper *w = new (std::nothrow) ByteStreamWrapper(stream);
+    tt::CallRefs refs;
+    { tt::AppCall app; stream->AddRef(); }
+    refs.hold(stream);
+    IMFAttributes_ *attrs = wrapper_qi_opt<IMFAttributes_>(stream, IID_IMFAttributes, 33, refs);
+    IMFMediaEventGenerator_ *events = wrapper_qi_opt<IMFMediaEventGenerator_>(stream, IID_IMFMediaEventGenerator, 7, refs);
+    IPropertyStore_bs *propstore = wrapper_qi_opt<IPropertyStore_bs>(stream, IID_IPropertyStore_mf, 8, refs);
+    ByteStreamWrapper *w = new (std::nothrow) ByteStreamWrapper(stream, attrs, events, propstore);
     if (!w) return E_OUTOFMEMORY;
+    if (propstore) refs.give(propstore);
+    if (events) refs.give(events);
+    if (attrs) refs.give(attrs);
+    refs.give(stream);
     *out = w;
     return S_OK;
 }
@@ -1641,13 +1654,14 @@ public:
         {
             constexpr size_t kMaxProbe = 65536;
             if (url && url[0]) {
-                int fd = ::open(url, O_RDONLY | O_CLOEXEC);
+                int fd = tt_open_regular_ro(url);
                 if (fd >= 0) {
                     hdr_buf.resize(kMaxProbe);
-                    ssize_t r;
-                    do { r = ::read(fd, hdr_buf.data(), kMaxProbe); } while (r < 0 && errno == EINTR);
+                    ssize_t r = tt_read_some_fd(fd, hdr_buf.data(), kMaxProbe);
                     ::close(fd);
                     hdr_buf.resize(r > 0 ? (size_t)r : 0);
+                } else if (errno == EINVAL || errno == EISDIR) {
+                    return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
                 }
             } else if (bs) {
                 DWORD bscaps = 0;
@@ -2506,7 +2520,8 @@ HRESULT WINAPI SourceStream::RequestSample(tt::IUnknown *token)
 
 static HRESULT create_source(const char *url, IMFByteStream_ *bs, IMFMediaSource_ **out)
 {
-    MediaSource *src = new MediaSource;
+    MediaSource *src = new (std::nothrow) MediaSource;
+    if (!src) return E_OUTOFMEMORY;
     HRESULT hr = src->open(url, bs);
     if (hr < 0) { src->Shutdown(); src->Release(); return hr; }
     for (auto *s : src->streams_) s->source = src;
@@ -2991,7 +3006,7 @@ HRESULT resolve_url(const WCHAR *url, DWORD flags, tt::IUnknown *props, DWORD *t
                 if (s < 0) continue;
                 int cr = connect(s, p->ai_addr, p->ai_addrlen);
                 if (cr == 0) { sock = s; break; }
-                if (errno == EINPROGRESS) {
+                if (errno == EINPROGRESS || errno == EINTR) {
                     if (tt_poll_fd_eintr(s, POLLOUT, rem) > 0) {
                         int err = 0; socklen_t el = sizeof(err);
                         if (getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &el) == 0 && err == 0) { sock = s; break; }

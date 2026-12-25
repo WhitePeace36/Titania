@@ -677,13 +677,35 @@ void run_mt(void *p)
     unref_queue(q);
 }
 
+static bool rtwq_test_fail_handover(void)
+{
+    static const bool on = getenv("TITANIA_TEST_HOOKS") && getenv("TITANIA_TEST_RTWQ_FAIL_HANDOVER");
+    return on;
+}
+
 void drain_queue(void *p)
 {
     UserQueue *q = (UserQueue *)p;
-    /* a callback ended the thread: another one runs the other items, with this one's reference */
-    tt::UnwindUndo ended(q, [](void *o) { if (!tt_process_is_terminating()) queue_work(drain_queue, o); }, true);
+    /* a callback ended the thread or unwound: another worker runs the other items with this one's reference;
+     * on handover failure (OOM or process exit), clear draining and drop the reference cleanly */
+    tt::UnwindUndo guest_ended(q, [](void *o) {
+        UserQueue *uq = (UserQueue *)o;
+        if (tt_process_is_terminating() || rtwq_test_fail_handover() || !queue_work(drain_queue, o)) {
+            { tt::ScopedLock l(uq->m); uq->draining = false; if (uq->dead) pthread_cond_broadcast(&uq->idle); }
+            unref_queue(uq);
+        }
+    });
+    tt::UnwindUndo host_ended(q, [](void *o) {
+        if (!tt_unwind_ending) return;
+        UserQueue *uq = (UserQueue *)o;
+        if (tt_process_is_terminating() || rtwq_test_fail_handover() || !queue_work(drain_queue, o)) {
+            { tt::ScopedLock l(uq->m); uq->draining = false; if (uq->dead) pthread_cond_broadcast(&uq->idle); }
+            unref_queue_host_only(uq);
+        }
+    }, true);
     while (call_item(q, nullptr)) {}
-    ended.end();
+    host_ended.end();
+    guest_ended.end();
     unref_queue(q);
 }
 
@@ -691,7 +713,17 @@ bool start_window_thread(UserQueue *q);
 void window_queue(void *p)
 {
     UserQueue *q = (UserQueue *)p;
-    tt::UnwindUndo ended(q, [](void *o) { if (!tt_process_is_terminating()) start_window_thread((UserQueue *)o); }, true);   /* (as drain_queue) */
+    tt::UnwindUndo guest_ended(q, [](void *o) {
+        UserQueue *uq = (UserQueue *)o;
+        if (tt_process_is_terminating() || rtwq_test_fail_handover() || !start_window_thread(uq))
+            unref_queue(uq);
+    });
+    tt::UnwindUndo host_ended(q, [](void *o) {
+        if (!tt_unwind_ending) return;
+        UserQueue *uq = (UserQueue *)o;
+        if (tt_process_is_terminating() || rtwq_test_fail_handover() || !start_window_thread(uq))
+            unref_queue_host_only(uq);
+    }, true);
     const Win32 &w = w32();
     alignas(8) unsigned char msg[64];   /* MSG */
     w.PeekMessageW(msg, nullptr, 0, 0, 0);
@@ -704,7 +736,8 @@ void window_queue(void *p)
         w.MsgWaitForMultipleObjectsEx(1, &q->wake, 0xFFFFFFFF, 0x04FF /* QS_ALLINPUT */, 4 /* MWMO_INPUTAVAILABLE */);
         while (w.PeekMessageW(msg, nullptr, 0, 0, 1 /* PM_REMOVE */)) { w.TranslateMessage(msg); w.DispatchMessageW(msg); }
     }
-    ended.end();
+    host_ended.end();
+    guest_ended.end();
     unref_queue(q);
 }
 WINAPI DWORD window_thread(void *q) { window_queue(q); return 0; }

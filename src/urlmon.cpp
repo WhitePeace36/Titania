@@ -44,6 +44,7 @@
 #include "util/k32_alloc.h"
 #include "util/reg_list.h"
 #include "util/token_serial.h"
+#include "util/try_alloc.h"
 #include <deque>
 extern HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 uint64_t tt_reg_generation(void);   /* src/registry.cpp: moves with every write to the registry */
@@ -4634,7 +4635,7 @@ public:
 
 class ZoneManager final : public tt::Com<ZoneManager, IInternetZoneManagerEx2_> {
     struct ActionPol { DWORD action; DWORD policy; };
-    struct CustomPol { GUID key; std::vector<BYTE> data; };
+    struct CustomPol { GUID key; tt::TryBuf data; };
     struct ZoneData {
         ZONEATTRIBUTES_ attr;
         std::vector<ActionPol> actions;
@@ -4737,18 +4738,24 @@ public:
         if (dwZone > URLZONE_UNTRUSTED_) return E_INVALIDARG_;
 
         GUID k;
-        memcpy(&k, guidKey, sizeof k);
-        std::vector<BYTE> found;
+        if (!tt_peek_copy(&k, guidKey, sizeof k)) return E_POINTER;
+        tt::TryBuf found;
         bool ok = false;
+        bool oom = false;
         pthread_mutex_lock(&lock_);
         for (const auto &c : zones_[dwZone].custom) {
-            if (c.key == k) { found = c.data; ok = true; break; }
+            if (c.key == k) {
+                if (c.data.size() && !found.append(c.data.data(), c.data.size())) oom = true;
+                ok = true;
+                break;
+            }
         }
         pthread_mutex_unlock(&lock_);
+        if (oom) return E_OUTOFMEMORY_;
         if (!ok) return E_NOTFOUND;
         BYTE *buf = (BYTE *)tt_CoTaskMemAlloc(found.size() ? found.size() : 1);
         if (!buf) return E_OUTOFMEMORY_;
-        if (!found.empty()) memcpy(buf, found.data(), found.size());
+        if (found.size()) memcpy(buf, found.data(), found.size());
         *ppPolicy = buf;
         DWORD sz = (DWORD)found.size();
         memcpy(pcbPolicy, &sz, sizeof sz);
@@ -4759,12 +4766,25 @@ public:
     {
         (void)urlZoneReg;
         if (dwZone > URLZONE_UNTRUSTED_ || !guidKey || (cbPolicy && !pPolicy)) return E_INVALIDARG_;
-        if (!tt_mem_readable(guidKey, sizeof(GUID)) || (cbPolicy && !tt_mem_readable(pPolicy, cbPolicy)))
+        if (!tt_mem_readable(guidKey, sizeof(GUID)) || (cbPolicy && !tt_mem_readable(pPolicy, 1)))
             return E_POINTER;
+        constexpr DWORD kMaxCustomPolicyBytes = 16u * 1024u * 1024u;
+        if (cbPolicy > kMaxCustomPolicyBytes) return E_OUTOFMEMORY_;
+        if (cbPolicy && !tt_mem_readable(pPolicy, cbPolicy)) return E_POINTER;
         GUID k;
-        memcpy(&k, guidKey, sizeof k);
-        std::vector<BYTE> data(cbPolicy);
-        if (cbPolicy) memcpy(data.data(), pPolicy, cbPolicy);
+        if (!tt_peek_copy(&k, guidKey, sizeof k)) return E_POINTER;
+        tt::TryBuf data;
+        if (cbPolicy) {
+            /* Stage in 64 KiB fault-safe chunks to avoid double-allocating 16 MiB and survive concurrent unmaps */
+            BYTE chunk[65536];
+            DWORD off = 0;
+            while (off < cbPolicy) {
+                DWORD n = cbPolicy - off < sizeof(chunk) ? cbPolicy - off : (DWORD)sizeof(chunk);
+                if (!tt_peek_copy(chunk, pPolicy + off, n)) return E_POINTER;
+                if (!data.append(chunk, n)) return E_OUTOFMEMORY_;
+                off += n;
+            }
+        }
         pthread_mutex_lock(&lock_);
         bool updated = false;
         for (auto &c : zones_[dwZone].custom) {
@@ -6636,11 +6656,7 @@ public:
 
     HRESULT WINAPI Next(ULONG celt, FORMATETC_ *rgelt, ULONG *pceltFetched) override
     {
-        if (pceltFetched) {
-            if (!tt_mem_writable(pceltFetched, sizeof(ULONG))) return E_POINTER;
-            ULONG z = 0;
-            memcpy(pceltFetched, &z, sizeof z);
-        }
+        if (pceltFetched && !tt_poke(pceltFetched, (ULONG)0)) return E_POINTER;
         if (celt == 0) return S_OK;
         if (!rgelt) return E_INVALIDARG_;
         size_t bytes = 0;
@@ -6651,11 +6667,14 @@ public:
         size_t rem = items_.size() - pos_;
         ULONG n = (ULONG)((size_t)celt < rem ? (size_t)celt : rem);
         if (n) {
-            memcpy(rgelt, items_.data() + pos_, (size_t)n * sizeof(FORMATETC_));
+            if (!tt_poke_copy(rgelt, items_.data() + pos_, (size_t)n * sizeof(FORMATETC_))) {
+                pthread_mutex_unlock(&lock_);
+                return E_POINTER;
+            }
             pos_ += n;
         }
         pthread_mutex_unlock(&lock_);
-        if (pceltFetched) memcpy(pceltFetched, &n, sizeof n);
+        if (pceltFetched && !tt_poke(pceltFetched, n)) return E_POINTER;
         return n == celt ? S_OK : S_FALSE;
     }
 

@@ -657,10 +657,15 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                 if (pool) tt_mf_texture_pool_pin(pool);
             }
             if (pool) {
-                UINT bind = is_h264dec() ? D3D11_BIND_DECODER_ : (D3D11_BIND_SHADER_RESOURCE_ | D3D11_BIND_RENDER_TARGET_);
-                { tt::AppCall app; hr = tt_mf_texture_pool_buffer(pool, d3d_dev, (UINT)w, (UINT)h, fmt, bind, sp, row_bytes, &dxgi_buf); }
-                if (hr < 0 && bind != 0) {
-                    { tt::AppCall app; hr = tt_mf_texture_pool_buffer(pool, d3d_dev, (UINT)w, (UINT)h, fmt, 0, sp, row_bytes, &dxgi_buf); }
+                const UINT binds[3] = {
+                    is_h264dec() ? (D3D11_BIND_DECODER_ | D3D11_BIND_SHADER_RESOURCE_)
+                                 : (D3D11_BIND_SHADER_RESOURCE_ | D3D11_BIND_RENDER_TARGET_),
+                    D3D11_BIND_SHADER_RESOURCE_,
+                    0u,
+                };
+                for (UINT b : binds) {
+                    { tt::AppCall app; hr = tt_mf_texture_pool_buffer(pool, d3d_dev, (UINT)w, (UINT)h, fmt, b, sp, row_bytes, &dxgi_buf); }
+                    if (hr >= 0) break;
                 }
                 tt_mf_texture_pool_unpin(pool);
             }

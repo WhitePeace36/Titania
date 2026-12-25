@@ -774,59 +774,100 @@ extern "C" bool tt_gdi_is_own_dc(HDC h)
     gdi_dc *dc = gdi_get_dc(h);
     return dc && dc->owner_kind != 0;
 }
+struct pending_present {
+    HWND hwnd;
+    struct tt_wl_window *wl;
+    std::shared_ptr<uint8_t> backing;
+    const uint32_t *px;
+    int w, h;
+    long pitch;
+    RECT damage;
+    bool has_damage;
+    uint64_t seq;
+    bool layers;   /* what shows depends on where the children are: tt_layered_compose first */
+};
+static void collect_present_locked(gdi_dc *dc, std::vector<pending_present> &out);
+static void dispatch_presents(const std::vector<pending_present> &jobs);
+static void refresh_held_dirty_locked(void);
 void gdi_window_destroyed(tt_window *w);
 extern "C++" void tt_gdi_window_destroyed(tt_window *w) { gdi_window_destroyed(w); }
 extern "C++" void tt_gdi_class_destroyed(unsigned serial)
 {
     gdi_guard g;
     if (auto it = class_dcs.find(serial); it != class_dcs.end()) {
-        if (gdi_dc *dc = gdi_get_dc(it->second)) dc_free(dc);
+        if (gdi_dc *dc = gdi_get_dc(it->second)) {
+            bool was_dirty = dc->has_dirty;
+            dc->has_dirty = false;
+            dc_free(dc);
+            if (was_dirty) refresh_held_dirty_locked();
+        }
         class_dcs.erase(it);
     }
 }
 void gdi_window_destroyed(tt_window *w)
 {
-    gdi_guard g;
-    if (auto it = surfaces.find(w->hwnd); it != surfaces.end())
-        gdi_surface_wait_idle(it->second.bmp);
-    if (tt_window *top = toplevel_of(w); top && top->hwnd != w->hwnd)
-        if (auto it = surfaces.find(top->hwnd); it != surfaces.end())
+    std::vector<pending_present> jobs;
+    {
+        gdi_guard g;
+        if (auto it = surfaces.find(w->hwnd); it != surfaces.end())
             gdi_surface_wait_idle(it->second.bmp);
-    if (auto it = own_dcs.find(w->hwnd); it != own_dcs.end()) {
-        if (gdi_dc *dc = gdi_get_dc(it->second)) dc_free(dc);
-        own_dcs.erase(it);
-    }
-    for (const auto &e : class_dcs) if (gdi_dc *dc = gdi_get_dc(e.second); dc && dc->hwnd == w->hwnd) {
-        dc->hwnd = nullptr; dc->surface = default_bitmap; dc->in_paint = false;
-        dc->dcex_rgn = nullptr; dc->dcex_flags = 0;
-        if (dc->paint_rgn) { pixman_region32_fini(dc->paint_rgn); delete dc->paint_rgn; dc->paint_rgn = nullptr; }
-        if (dc->visrgn) { pixman_region32_fini(dc->visrgn); delete dc->visrgn; dc->visrgn = nullptr; }
-    }
-    /* free same-thread cache DCs belonging to the destroyed window (Windows invalidates active cache DCs on DestroyWindow);
-     * detach cross-thread racing DCs so concurrent GetClipBox sees NULLREGION instead of ERROR */
-    pthread_t cur_thr = pthread_self();
-    std::vector<gdi_dc *> dead_cache;
-    for (gdi_dc *dc = win_dc_head; dc; dc = dc->win_dc_next) {
-        if (dc->hwnd == w->hwnd) {
-            if (pthread_equal(dc->owner_thread, cur_thr)) dead_cache.push_back(dc);
-            else {
-                dc->hwnd = nullptr; dc->surface = default_bitmap; dc->in_paint = false;
-                if (dc->paint_rgn) { pixman_region32_fini(dc->paint_rgn); delete dc->paint_rgn; dc->paint_rgn = nullptr; }
-                if (dc->visrgn) pixman_region32_clear(dc->visrgn);
+        if (tt_window *top = toplevel_of(w); top && top->hwnd != w->hwnd)
+            if (auto it = surfaces.find(top->hwnd); it != surfaces.end())
+                gdi_surface_wait_idle(it->second.bmp);
+        bool any_dirty = false;
+        auto flush_or_clear_dirty = [&](gdi_dc *dc) {
+            if (!dc->has_dirty) return;
+            any_dirty = true;
+            if (dc->surface && dc->surface->window_surface &&
+                dc->surface->surface_entry && dc->surface->surface_entry->top != w->hwnd) {
+                if (tt_window *top_w = tt_window_get(dc->surface->surface_entry->top); top_w && !top_w->destroyed)
+                    collect_present_locked(dc, jobs);
+            }
+            dc->has_dirty = false;
+        };
+        if (auto it = own_dcs.find(w->hwnd); it != own_dcs.end()) {
+            if (gdi_dc *dc = gdi_get_dc(it->second)) {
+                flush_or_clear_dirty(dc);
+                dc_free(dc);
+            }
+            own_dcs.erase(it);
+        }
+        for (const auto &e : class_dcs) if (gdi_dc *dc = gdi_get_dc(e.second); dc && dc->hwnd == w->hwnd) {
+            flush_or_clear_dirty(dc);
+            dc->hwnd = nullptr; dc->surface = default_bitmap; dc->in_paint = false;
+            dc->dcex_rgn = nullptr; dc->dcex_flags = 0;
+            if (dc->paint_rgn) { pixman_region32_fini(dc->paint_rgn); delete dc->paint_rgn; dc->paint_rgn = nullptr; }
+            if (dc->visrgn) { pixman_region32_fini(dc->visrgn); delete dc->visrgn; dc->visrgn = nullptr; }
+        }
+        /* free same-thread cache DCs belonging to the destroyed window (Windows invalidates active cache DCs on DestroyWindow);
+         * detach cross-thread racing DCs so concurrent GetClipBox sees NULLREGION instead of ERROR */
+        pthread_t cur_thr = pthread_self();
+        std::vector<gdi_dc *> dead_cache;
+        for (gdi_dc *dc = win_dc_head; dc; dc = dc->win_dc_next) {
+            if (dc->hwnd == w->hwnd) {
+                flush_or_clear_dirty(dc);
+                if (pthread_equal(dc->owner_thread, cur_thr)) dead_cache.push_back(dc);
+                else {
+                    dc->hwnd = nullptr; dc->surface = default_bitmap; dc->in_paint = false;
+                    if (dc->paint_rgn) { pixman_region32_fini(dc->paint_rgn); delete dc->paint_rgn; dc->paint_rgn = nullptr; }
+                    if (dc->visrgn) pixman_region32_clear(dc->visrgn);
+                }
             }
         }
+        for (gdi_dc *dc : dead_cache) dc_free(dc);
+        if (any_dirty) refresh_held_dirty_locked();
+        if (auto it = surfaces.find(w->hwnd); it != surfaces.end()) {
+            /* a DC another thread got before the window went (GetDCEx, not yet released) draws into nothing from now
+             * on (bug: it kept the freed surface; GetClipBox read it, tests/repaint.c's update race under make asan) */
+            gdi_bitmap *bmp = it->second.bmp;
+            for (gdi_dc *dc = win_dc_head; dc; dc = dc->win_dc_next)
+                if (dc->surface == bmp) dc->surface = default_bitmap;
+            bmp->surface_entry = nullptr;
+            delete bmp;
+            surfaces.erase(it);
+        }
     }
-    for (gdi_dc *dc : dead_cache) dc_free(dc);
-    if (auto it = surfaces.find(w->hwnd); it != surfaces.end()) {
-        /* a DC another thread got before the window went (GetDCEx, not yet released) draws into nothing from now
-         * on (bug: it kept the freed surface; GetClipBox read it, tests/repaint.c's update race under make asan) */
-        gdi_bitmap *bmp = it->second.bmp;
-        for (gdi_dc *dc = win_dc_head; dc; dc = dc->win_dc_next)
-            if (dc->surface == bmp) dc->surface = default_bitmap;
-        bmp->surface_entry = nullptr;
-        delete bmp;
-        surfaces.erase(it);
-    }
+    if (!jobs.empty()) dispatch_presents(jobs);
 }
 /* point a window DC at the window's place in its toplevel's surface, clipped as Windows clips it:
  * inside the ancestors' client areas, without the children (DCX_CLIPCHILDREN) and the siblings above
@@ -927,18 +968,6 @@ static bool place_window_dc(gdi_dc *dc, DWORD flags)
  * they paint again. A batch that runs longer than a frame presents anyway. */
 static __thread int defer_depth;
 static uint64_t mono_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000; }
-struct pending_present {
-    HWND hwnd;
-    struct tt_wl_window *wl;
-    std::shared_ptr<uint8_t> backing;
-    const uint32_t *px;
-    int w, h;
-    long pitch;
-    RECT damage;
-    bool has_damage;
-    uint64_t seq;
-    bool layers;   /* what shows depends on where the children are: tt_layered_compose first */
-};
 static void collect_surface_locked(gdi_surface_entry &e, std::vector<pending_present> &out)
 {
     if (!e.has_pending) return;
@@ -1078,66 +1107,78 @@ static WINAPI __attribute__((noinline)) HDC window_dc(HWND hwnd, bool whole, DWO
 {
     auto get_desktop = TT_BUILTIN_FN("user32", GetDesktopWindow, HWND);
     HWND desk = get_desktop ? get_desktop() : nullptr;
-    gdi_guard g;
-    if (!hwnd || (desk && hwnd == desk)) {
-        HDC h = screen_dc(2);
-        if (gdi_dc *dc = gdi_get_dc(h)) dc->desktop = true;
-        return h;
-    }
-    tt_window *w = tt_window_get(hwnd);
-    if (!w) {
-        if (tt_xwin_owner(hwnd, nullptr)) {
+    std::vector<pending_present> jobs;
+    HDC ret = nullptr;
+    {
+        gdi_guard g;
+        if (!hwnd || (desk && hwnd == desk)) {
+            HDC h = screen_dc(2);
+            if (gdi_dc *dc = gdi_get_dc(h)) dc->desktop = true;
+            return h;
+        }
+        tt_window *w = tt_window_get(hwnd);
+        if (!w) {
+            if (tt_xwin_owner(hwnd, nullptr)) {
+                gdi_dc *dc = new_dc(1);
+                if (!dc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+                dc->hwnd = hwnd; dc->whole_window = whole;
+                dc->owner_thread = pthread_self();
+                return (HDC)gdi_add(dc);
+            }
+            tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+            return nullptr;
+        }
+        bool is_own = !whole && w->cls && (w->cls->style & 0x20);   /* CS_OWNDC */
+        bool is_cls = !whole && !is_own && w->cls && (w->cls->style & 0x40);   /* CS_CLASSDC */
+        bool rtl = (w->exstyle & 0x400000u /* WS_EX_LAYOUTRTL */) != 0;
+        if (is_own) {
+            if (auto it = own_dcs.find(hwnd); it != own_dcs.end()) {
+                if (gdi_dc *dc = gdi_get_dc(it->second)) {
+                    if (!(flags & DCX_LOCKWINDOWUPDATE_)) dc->dcex_flags &= ~DCX_LOCKWINDOWUPDATE_;
+                    if (rtl) dc->s.layout |= 1 /* LAYOUT_RTL */;
+                    if (!dc->in_paint) place_window_dc(dc, flags);
+                    return it->second;
+                }
+            }
+        }
+        if (is_cls) {
+            if (auto it = class_dcs.find(w->cls->serial); it != class_dcs.end()) {
+                if (gdi_dc *dc = gdi_get_dc(it->second)) {
+                    if (dc->hwnd != hwnd) {
+                        bool was_dirty = dc->has_dirty;
+                        collect_present_locked(dc, jobs);
+                        dc->has_dirty = false;
+                        if (was_dirty) refresh_held_dirty_locked();
+                        dc->dcex_rgn = nullptr; dc->dcex_flags = 0; dc->in_paint = false;
+                        if (dc->paint_rgn) { pixman_region32_fini(dc->paint_rgn); delete dc->paint_rgn; dc->paint_rgn = nullptr; }
+                    }
+                    if (!(flags & DCX_LOCKWINDOWUPDATE_)) dc->dcex_flags &= ~DCX_LOCKWINDOWUPDATE_;
+                    dc->hwnd = hwnd; dc->whole_window = false;
+                    if (rtl) dc->s.layout |= 1 /* LAYOUT_RTL */;
+                    if (!dc->in_paint) place_window_dc(dc, flags);
+                    ret = it->second;
+                }
+            }
+        }
+        if (!ret) {
             gdi_dc *dc = new_dc(1);
             if (!dc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
             dc->hwnd = hwnd; dc->whole_window = whole;
             dc->owner_thread = pthread_self();
-            return (HDC)gdi_add(dc);
-        }
-        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
-        return nullptr;
-    }
-    bool is_own = !whole && w->cls && (w->cls->style & 0x20);   /* CS_OWNDC */
-    bool is_cls = !whole && !is_own && w->cls && (w->cls->style & 0x40);   /* CS_CLASSDC */
-    bool rtl = (w->exstyle & 0x400000u /* WS_EX_LAYOUTRTL */) != 0;
-    if (is_own) {
-        if (auto it = own_dcs.find(hwnd); it != own_dcs.end()) {
-            if (gdi_dc *dc = gdi_get_dc(it->second)) {
-                if (!(flags & DCX_LOCKWINDOWUPDATE_)) dc->dcex_flags &= ~DCX_LOCKWINDOWUPDATE_;
-                if (rtl) dc->s.layout |= 1 /* LAYOUT_RTL */;
-                if (!dc->in_paint) place_window_dc(dc, flags);
-                return it->second;
+            dc->owner_kind = is_own ? 1 : is_cls ? 2 : 0;
+            dc->dcex_flags = flags & DCX_ULW_;
+            if (rtl) dc->s.layout |= 1 /* LAYOUT_RTL */;
+            place_window_dc(dc, flags);
+            HDC h = (HDC)gdi_add(dc);
+            if (h) {
+                if (is_own) own_dcs[hwnd] = h;
+                else if (is_cls) class_dcs[w->cls->serial] = h;
             }
+            ret = h;
         }
     }
-    if (is_cls) {
-        if (auto it = class_dcs.find(w->cls->serial); it != class_dcs.end()) {
-            if (gdi_dc *dc = gdi_get_dc(it->second)) {
-                if (dc->hwnd != hwnd) {
-                    dc->dcex_rgn = nullptr; dc->dcex_flags = 0; dc->in_paint = false;
-                    if (dc->paint_rgn) { pixman_region32_fini(dc->paint_rgn); delete dc->paint_rgn; dc->paint_rgn = nullptr; }
-                }
-                if (!(flags & DCX_LOCKWINDOWUPDATE_)) dc->dcex_flags &= ~DCX_LOCKWINDOWUPDATE_;
-                dc->hwnd = hwnd; dc->whole_window = false;
-                if (rtl) dc->s.layout |= 1 /* LAYOUT_RTL */;
-                if (!dc->in_paint) place_window_dc(dc, flags);
-                return it->second;
-            }
-        }
-    }
-    gdi_dc *dc = new_dc(1);
-    if (!dc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-    dc->hwnd = hwnd; dc->whole_window = whole;
-    dc->owner_thread = pthread_self();
-    dc->owner_kind = is_own ? 1 : is_cls ? 2 : 0;
-    dc->dcex_flags = flags & DCX_ULW_;
-    if (rtl) dc->s.layout |= 1 /* LAYOUT_RTL */;
-    place_window_dc(dc, flags);
-    HDC h = (HDC)gdi_add(dc);
-    if (h) {
-        if (is_own) own_dcs[hwnd] = h;
-        else if (is_cls) class_dcs[w->cls->serial] = h;
-    }
-    return h;
+    if (!jobs.empty()) dispatch_presents(jobs);
+    return ret;
 }
 extern "C" void tt_gdi_window_resized(HWND hwnd)
 {

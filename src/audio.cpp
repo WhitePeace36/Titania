@@ -45,6 +45,7 @@ extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/fnv1a.h"
+#include "util/guest_copy.h"
 #include "util/guid.h"
 #include "util/random.h"
 #include "util/win_id.h"
@@ -1772,13 +1773,14 @@ public:
         *min = MIN_PERIOD; *max = 20000000;
         return S_OK;
     }
-    static bool probe_waveformat(const WAVEFORMATEX *wf)
+    static bool probe_waveformat(const WAVEFORMATEX *wf, WAVEFORMATEXTENSIBLE *out)
     {
-        if (!wf || !tt_mem_readable(wf, sizeof(WAVEFORMATEX))) return false;
-        WAVEFORMATEX h = {};
-        memcpy(&h, wf, sizeof(h));
-        if (h.wFormatTag == 0xFFFE && h.cbSize >= 22)
-            return tt_mem_readable(wf, sizeof(WAVEFORMATEXTENSIBLE));
+        memset(out, 0, sizeof(*out));
+        if (!wf || !tt_peek_copy(&out->Format, wf, sizeof(WAVEFORMATEX))) return false;
+        if (out->Format.wFormatTag == 0xFFFE && out->Format.cbSize >= 22)
+            return tt_peek_copy((BYTE *)out + sizeof(WAVEFORMATEX),
+                                (const BYTE *)wf + sizeof(WAVEFORMATEX),
+                                sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX));
         return true;
     }
     static void shared_period_bounds(DWORD rate, UINT32 *def, UINT32 *fund, UINT32 *min, UINT32 *max)
@@ -1790,15 +1792,19 @@ public:
     }
     HRESULT WINAPI GetSharedModeEnginePeriod(const WAVEFORMATEX *wf, UINT32 *def, UINT32 *fund, UINT32 *min, UINT32 *max) override
     {
-        if (!probe_waveformat(wf) ||
+        WAVEFORMATEXTENSIBLE wx;
+        if (!probe_waveformat(wf, &wx) ||
             !def || !fund || !min || !max ||
             !tt_mem_writable(def, sizeof(*def)) || !tt_mem_writable(fund, sizeof(*fund)) ||
             !tt_mem_writable(min, sizeof(*min)) || !tt_mem_writable(max, sizeof(*max)))
             return E_POINTER;
-        if (HRESULT hr = validate_format(wf)) return hr;
+        if (HRESULT hr = validate_format(&wx.Format)) return hr;
         Format f;
-        if (!parse_format(wf, &f)) return AUDCLNT_E_UNSUPPORTED_FORMAT;
-        shared_period_bounds(wf->nSamplesPerSec, def, fund, min, max);
+        if (!parse_format(&wx.Format, &f)) return AUDCLNT_E_UNSUPPORTED_FORMAT;
+        UINT32 o_def, o_fund, o_min, o_max;
+        shared_period_bounds(f.rate, &o_def, &o_fund, &o_min, &o_max);
+        if (!tt_poke(def, o_def) || !tt_poke(fund, o_fund) || !tt_poke(min, o_min) || !tt_poke(max, o_max))
+            return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GetCurrentSharedModeEnginePeriod(WAVEFORMATEX **wf, UINT32 *period) override
@@ -1822,16 +1828,17 @@ public:
     }
     HRESULT WINAPI InitializeSharedAudioStream(DWORD flags, UINT32 period, const WAVEFORMATEX *wf, const GUID *session) override
     {
-        if (!probe_waveformat(wf)) return E_POINTER;
+        WAVEFORMATEXTENSIBLE wx;
+        if (!probe_waveformat(wf, &wx)) return E_POINTER;
         if (!period) return E_INVALIDARG;
-        if (HRESULT hr = validate_format(wf)) return hr;
+        if (HRESULT hr = validate_format(&wx.Format)) return hr;
         UINT32 pdef = 0, pfund = 1, pmin = 0, pmax = 0;
-        shared_period_bounds(wf->nSamplesPerSec, &pdef, &pfund, &pmin, &pmax);
+        shared_period_bounds(wx.Format.nSamplesPerSec, &pdef, &pfund, &pmin, &pmax);
         if (period < pmin || period > pmax || (pfund && (period % pfund) != 0))
             return AUDCLNT_E_INVALID_DEVICE_PERIOD;
-        REFERENCE_TIME p = (REFERENCE_TIME)((UINT64)period * 10000000 / wf->nSamplesPerSec);
+        REFERENCE_TIME p = (REFERENCE_TIME)((UINT64)period * 10000000 / wx.Format.nSamplesPerSec);
         if (p < MIN_PERIOD) p = MIN_PERIOD;
-        return init(AUDCLNT_SHAREMODE_SHARED, flags, 0, p, wf, session, true);
+        return init(AUDCLNT_SHAREMODE_SHARED, flags, 0, p, &wx.Format, session, true);
     }
 
     /* ---- render (IAudioRenderClient) */

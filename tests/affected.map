@@ -13954,3 +13954,11 @@ src/winhttp.cpp                      ^test_newworld_http_1440\b
 src/wininet.cpp                      ^test_newworld_http_1440\b
 src/http.cpp                         ^test_newworld_http_1440\b
 tests/test_newworld_http_1440.c      ^test_newworld_http_1440\b
+# test_bbit_mft_sibs_1440: BattleBit P1 MF D3D11 SRV + SIB-PRES-4 + LT-C1-02 + SIB-BA-28 + LT-C3-03/SIB-OOM-3 + SIB-IO-4/SIB-COM-8
+src/mftransform.cpp                  ^test_bbit_mft_sibs_1440\b
+src/gdi_region.cpp                   ^test_bbit_mft_sibs_1440\b
+src/audio.cpp                        ^test_bbit_mft_sibs_1440\b
+src/rtworkq.cpp                      ^test_bbit_mft_sibs_1440\b
+src/urlmon.cpp                       ^test_bbit_mft_sibs_1440\b
+src/mfsource.cpp                     ^test_bbit_mft_sibs_1440\b
+tests/test_bbit_mft_sibs_1440.c      ^test_bbit_mft_sibs_1440\b
