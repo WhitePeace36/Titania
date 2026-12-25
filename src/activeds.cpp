@@ -469,13 +469,27 @@ TT_GUID(IID_IADsOpenDSObject, 0xddf2891e, 0x0f9c, 0x11d0, 0x8a, 0xd4, 0x00, 0xc0
 typedef HRESULT (WINAPI *qi_t)(void *, const GUID *, void **);
 typedef ULONG (WINAPI *rel_t)(void *);
 void **vtbl(void *o) { return *(void ***)o; }
-HRESULT com_qi(void *o, const GUID &iid, void **out) { return ((qi_t)vtbl(o)[0])(o, &iid, out); }
-ULONG com_release(void *o) { return ((rel_t)vtbl(o)[2])(o); }
+HRESULT com_qi(void *o, const GUID &iid, void **out) { tt::AppCall app; return ((qi_t)vtbl(o)[0])(o, &iid, out); }
+ULONG com_release(void *o) { tt::AppCall app; return ((rel_t)vtbl(o)[2])(o); }
 
-/* the last ADSI error of this thread (ADsSetLastError / ADsGetLastError): allocated by the first ADsSetLastError of a
- * thread (static TLS is scarce), kept for the thread's life */
+/* the last ADSI error of this thread (ADsSetLastError / ADsGetLastError): allocated on demand and freed at thread exit */
 struct LastError { DWORD err; WCHAR text[256], provider[64]; };
-__thread LastError *last_error;
+pthread_key_t last_error_key;
+pthread_once_t last_error_once = PTHREAD_ONCE_INIT;
+bool last_error_key_ok = false;
+void last_error_key_init() { last_error_key_ok = (pthread_key_create(&last_error_key, free) == 0); }
+LastError *last_error_get(bool create)
+{
+    pthread_once(&last_error_once, last_error_key_init);
+    if (!last_error_key_ok) return nullptr;
+    auto *p = static_cast<LastError *>(pthread_getspecific(last_error_key));
+    if (!p && create) {
+        p = static_cast<LastError *>(calloc(1, sizeof(LastError)));
+        if (!p) return nullptr;
+        if (pthread_setspecific(last_error_key, p) != 0) { free(p); return nullptr; }
+    }
+    return p;
+}
 
 void copy_trunc(WCHAR *dst, size_t n, const WCHAR *src)
 {
@@ -534,19 +548,21 @@ static WINAPI BOOL tt_ReallocADsStr(WCHAR **pp, const WCHAR *s)
 
 static WINAPI void tt_ADsSetLastError(DWORD err, const WCHAR *text, const WCHAR *provider)
 {
-    if (!last_error && !(last_error = (LastError *)calloc(1, sizeof(LastError)))) return;
-    last_error->err = err;
-    copy_trunc(last_error->text, 256, text);
-    copy_trunc(last_error->provider, 64, provider);
+    LastError *le = last_error_get(true);
+    if (!le) return;
+    le->err = err;
+    copy_trunc(le->text, 256, text);
+    copy_trunc(le->provider, 64, provider);
 }
 static WINAPI HRESULT tt_ADsGetLastError(DWORD *err, WCHAR *text, DWORD text_len, WCHAR *provider, DWORD provider_len)
 {
     if (!err && !text && !provider) return E_POINTER;
     if (!err || (text_len && !text) || (provider_len && !provider)) return E_ADS_BAD_PARAMETER;
     static const WCHAR none[1] = { 0 };
-    *err = last_error ? last_error->err : 0;
-    if (text) copy_trunc(text, text_len, last_error ? last_error->text : none);
-    if (provider) copy_trunc(provider, provider_len, last_error ? last_error->provider : none);
+    LastError *le = last_error_get(false);
+    *err = le ? le->err : 0;
+    if (text) copy_trunc(text, text_len, le ? le->text : none);
+    if (provider) copy_trunc(provider, provider_len, le ? le->provider : none);
     return S_OK;
 }
 
@@ -877,29 +893,21 @@ static WINAPI HRESULT tt_ConvertSecurityDescriptorToSecDes(const WCHAR *server, 
     void *qi_obj = nullptr;
     tt_activeds::ADsSecurityDescriptorObj *sd_impl = tt_activeds::pin_tracked_ads_sd(secdes_obj);
     if (!sd_impl && tt_probe_com_iface(secdes_obj, 3, true)) {
-        HRESULT qhr = E_FAIL;
-        {
-            tt::AppCall app;
-            qhr = com_qi(secdes_obj, tt_activeds::IID_IADsSecurityDescriptor_, &qi_obj);
-        }
+        HRESULT qhr = com_qi(secdes_obj, tt_activeds::IID_IADsSecurityDescriptor_, &qi_obj);
         if (qhr == S_OK && qi_obj) {
             sd_impl = tt_activeds::pin_tracked_ads_sd(qi_obj);
         }
     }
     if (!sd_impl) {
-        if (qi_obj && tt_activeds::probe_com_vtable(qi_obj)) {
-            tt::AppCall app;
+        if (qi_obj && tt_activeds::probe_com_vtable(qi_obj))
             com_release(qi_obj);
-        }
         return E_ADS_BAD_PARAMETER;
     }
 
     std::vector<BYTE> bytes = sd_impl->export_sd(info);
     sd_impl->Release();
-    if (qi_obj && tt_activeds::probe_com_vtable(qi_obj)) {
-        tt::AppCall app;
+    if (qi_obj && tt_activeds::probe_com_vtable(qi_obj))
         com_release(qi_obj);
-    }
     if (bytes.empty()) return E_FAIL;
     BYTE *mem = (BYTE *)tt_AllocADsMem((DWORD)bytes.size());
     if (!mem) return E_OUTOFMEMORY;
@@ -961,7 +969,11 @@ static WINAPI HRESULT tt_ADsBuildEnumerator(void *container, void **out)
     if (!container || !out) return E_ADS_BAD_PARAMETER;
     *out = nullptr;
     void *unk = nullptr;
-    HRESULT hr = ((HRESULT (WINAPI *)(void *, void **))vtbl(container)[8])(container, &unk);
+    HRESULT hr;
+    {
+        tt::AppCall app;
+        hr = ((HRESULT (WINAPI *)(void *, void **))vtbl(container)[8])(container, &unk);
+    }
     if (hr != S_OK) return hr;
     if (!unk) return E_FAIL;
     hr = com_qi(unk, IID_IEnumVARIANT, out);
@@ -978,6 +990,7 @@ static WINAPI HRESULT tt_ADsFreeEnumerator(void *e)
 static WINAPI HRESULT tt_ADsEnumerateNext(void *e, ULONG n, VARIANT_ *vars, ULONG *fetched)
 {
     if (!e || (n && !vars)) return E_ADS_BAD_PARAMETER;
+    tt::AppCall app;
     return ((HRESULT (WINAPI *)(void *, ULONG, VARIANT_ *, ULONG *))vtbl(e)[3])(e, n, vars, fetched);
 }
 
@@ -1025,7 +1038,10 @@ static WINAPI HRESULT tt_ADsOpenObject(const WCHAR *path, const WCHAR *user, con
     BSTR_ bp = tt_SysAllocString(path), bu = user ? tt_SysAllocString(user) : nullptr, bw = password ? tt_SysAllocString(password) : nullptr;
     void *disp = nullptr;
     /* IADsOpenDSObject::OpenDSObject (slot 7, after IDispatch) */
-    hr = ((HRESULT (WINAPI *)(void *, BSTR_, BSTR_, BSTR_, LONG, void **))vtbl(opener)[7])(opener, bp, bu, bw, (LONG)flags, &disp);
+    {
+        tt::AppCall app;
+        hr = ((HRESULT (WINAPI *)(void *, BSTR_, BSTR_, BSTR_, LONG, void **))vtbl(opener)[7])(opener, bp, bu, bw, (LONG)flags, &disp);
+    }
     tt_SysFreeString(bp); tt_SysFreeString(bu); tt_SysFreeString(bw);
     com_release(opener);
     if (hr != S_OK) return hr;

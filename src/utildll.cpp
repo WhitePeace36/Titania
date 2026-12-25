@@ -109,9 +109,9 @@ static DWORD util_reg_read_str(HKEY root, const WCHAR *subkey, const WCHAR *valN
     DWORD type = 0, cb = (DWORD)bytes;
     err = rq(hk, valName, nullptr, &type, (BYTE *)buf, &cb);
     rc(hk);
-    if (err == 0 && (type == 1u || type == 2u)) {
-        *cchBuf = cb / sizeof(WCHAR);
-        return ERROR_SUCCESS;
+    if ((err == 0 || err == ERROR_MORE_DATA) && (type == 1u || type == 2u)) {
+        *cchBuf = cb / sizeof(WCHAR) + (cb % sizeof(WCHAR) != 0);
+        return (DWORD)err;
     }
     return err ? (DWORD)err : ERROR_FILE_NOT_FOUND;
 }

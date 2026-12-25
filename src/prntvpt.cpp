@@ -111,7 +111,11 @@ bool read_stream_all(IStream_pt *stm, std::string &out)
     uint8_t buf[4096];
     for (;;) {
         ULONG got = 0;
-        HRESULT hr = stm->Read(buf, sizeof buf, &got);
+        HRESULT hr;
+        {
+            tt::AppCall app;
+            hr = stm->Read(buf, sizeof buf, &got);
+        }
         if (hr < 0) return false;
         if (got == 0) break;
         if (got > sizeof buf || got > MAX_PT_BYTES - raw.size()) return false;
@@ -129,7 +133,11 @@ bool write_stream_all(IStream_pt *stm, const std::string &data)
     while (off < data.size()) {
         size_t rem = data.size() - off;
         ULONG written = 0;
-        HRESULT hr = stm->Write(data.data() + off, (ULONG)rem, &written);
+        HRESULT hr;
+        {
+            tt::AppCall app;
+            hr = stm->Write(data.data() + off, (ULONG)rem, &written);
+        }
         if (hr < 0 || written == 0 || written > rem) return false;
         off += written;
     }
@@ -657,7 +665,7 @@ static WINAPI HRESULT tt_PTMergeAndValidatePrintTicket(void *provider, IStream_p
         if (!read_stream_all(delta_ticket, dxml)) return E_FAIL;
         if (!dxml.empty() && !apply_print_ticket_xml(dxml, dm, scope)) {
             set_bstr_err(err, u"Invalid delta PrintTicket XML");
-            return HR_E_PRINTTICKET_FORMAT;
+            return HR_E_DELTA_PRINTTICKET_FORMAT;
         }
     }
     std::string out_xml = build_print_ticket_xml(dm, scope);

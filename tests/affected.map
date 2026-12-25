@@ -13187,3 +13187,10 @@ src/pdh.cpp                          ^test_h12_w1c_snmp_dns_1440\b
 src/fwpuclnt.cpp                     ^test_h12_w1c_snmp_dns_1440\b
 src/iphlpapi.cpp                     ^test_h12_w1c_snmp_dns_1440\b
 tests/test_h12_w1c_snmp_dns_1440.c   ^test_h12_w1c_snmp_dns_1440\b
+# test_h12_w1d_prnt_ads_1440: Hunt-12 Wave 1D (H12N-17, H12N-18, H12N-19, H12N-20)
+src/prntvpt.cpp                      ^test_h12_w1d_prnt_ads_1440\b
+src/difxapi.cpp                      ^test_h12_w1d_prnt_ads_1440\b
+src/activeds.cpp                     ^test_h12_w1d_prnt_ads_1440\b
+src/wevtapi.cpp                      ^test_h12_w1d_prnt_ads_1440\b
+src/utildll.cpp                      ^test_h12_w1d_prnt_ads_1440\b
+tests/test_h12_w1d_prnt_ads_1440.c   ^test_h12_w1d_prnt_ads_1440\b

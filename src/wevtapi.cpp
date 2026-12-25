@@ -2183,6 +2183,46 @@ static WINAPI HANDLE tt_EvtOpenChannelEnum(HANDLE session, DWORD flags)
     return h;
 }
 
+static BOOL evt_next_enum_item(EvtObj *obj, DWORD buf_size, WCHAR *buf, DWORD *buf_used)
+{
+    std::u16string cur;
+    size_t idx = 0;
+    bool claimed = false;
+    pthread_mutex_lock(&obj->lock);
+    if (obj->cancelled) {
+        pthread_mutex_unlock(&obj->lock);
+        *buf_used = 0;
+        tt_set_last_error(ERROR_CANCELLED);
+        return FALSE;
+    }
+    if (obj->cursor >= obj->items.size()) {
+        pthread_mutex_unlock(&obj->lock);
+        *buf_used = 0;
+        tt_set_last_error(ERROR_NO_MORE_ITEMS);
+        return FALSE;
+    }
+    idx = obj->cursor;
+    cur = obj->items[idx];
+    if (cur.size() < (size_t)UINT32_MAX && buf_size >= (DWORD)(cur.size() + 1)) {
+        obj->cursor = idx + 1;
+        claimed = true;
+    }
+    pthread_mutex_unlock(&obj->lock);
+
+    DWORD err = 0;
+    if (!write_guest_wstr_chars(cur, buf_size, buf, buf_used, &err)) {
+        if (claimed) {
+            pthread_mutex_lock(&obj->lock);
+            if (obj->cursor == idx + 1) obj->cursor = idx;
+            pthread_mutex_unlock(&obj->lock);
+        }
+        tt_set_last_error(err);
+        return FALSE;
+    }
+    tt_set_last_error(ERROR_SUCCESS);   /* Windows 26100 clears it (oracle p13.scm.evt.next) */
+    return TRUE;
+}
+
 static WINAPI BOOL tt_EvtNextChannelPath(HANDLE channel_enum, DWORD buf_size, WCHAR *buf, DWORD *buf_used)
 {
     if (!buf_used || (buf_size > 0 && !buf)) {
@@ -2198,31 +2238,7 @@ static WINAPI BOOL tt_EvtNextChannelPath(HANDLE channel_enum, DWORD buf_size, WC
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
-    std::u16string cur;
-    pthread_mutex_lock(&obj->lock);
-    if (obj->cancelled) {
-        pthread_mutex_unlock(&obj->lock);
-        *buf_used = 0;
-        tt_set_last_error(ERROR_CANCELLED);
-        return FALSE;
-    }
-    if (obj->cursor >= obj->items.size()) {
-        pthread_mutex_unlock(&obj->lock);
-        *buf_used = 0;
-        tt_set_last_error(ERROR_NO_MORE_ITEMS);
-        return FALSE;
-    }
-    cur = obj->items[obj->cursor];
-    DWORD err = 0;
-    if (!write_guest_wstr_chars(cur, buf_size, buf, buf_used, &err)) {
-        pthread_mutex_unlock(&obj->lock);
-        tt_set_last_error(err);
-        return FALSE;
-    }
-    obj->cursor++;
-    pthread_mutex_unlock(&obj->lock);
-    tt_set_last_error(ERROR_SUCCESS);   /* Windows 26100 clears it (oracle p13.scm.evt.next) */
-    return TRUE;
+    return evt_next_enum_item(obj.get(), buf_size, buf, buf_used);
 }
 
 static WINAPI HANDLE tt_EvtOpenChannelConfig(HANDLE session, const WCHAR *channel_path, DWORD flags)
@@ -3452,30 +3468,7 @@ static WINAPI BOOL tt_EvtNextPublisherId(HANDLE pub_enum, DWORD buf_size, WCHAR 
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
-    pthread_mutex_lock(&obj->lock);
-    if (obj->cancelled) {
-        pthread_mutex_unlock(&obj->lock);
-        *buf_used = 0;
-        tt_set_last_error(ERROR_CANCELLED);
-        return FALSE;
-    }
-    if (obj->cursor >= obj->items.size()) {
-        pthread_mutex_unlock(&obj->lock);
-        *buf_used = 0;
-        tt_set_last_error(ERROR_NO_MORE_ITEMS);
-        return FALSE;
-    }
-    std::u16string cur = obj->items[obj->cursor];
-    DWORD err = 0;
-    if (!write_guest_wstr_chars(cur, buf_size, buf, buf_used, &err)) {
-        pthread_mutex_unlock(&obj->lock);
-        tt_set_last_error(err);
-        return FALSE;
-    }
-    obj->cursor++;
-    pthread_mutex_unlock(&obj->lock);
-    tt_set_last_error(ERROR_SUCCESS);
-    return TRUE;
+    return evt_next_enum_item(obj.get(), buf_size, buf, buf_used);
 }
 
 static WINAPI HANDLE tt_EvtOpenPublisherMetadata(HANDLE session, const WCHAR *publisher_id,
@@ -3607,8 +3600,9 @@ static WINAPI BOOL tt_EvtGetObjectArraySize(HANDLE object_array, DWORD *size_out
         return FALSE;
     }
     pthread_mutex_lock(&obj->lock);
-    *size_out = (DWORD)obj->items.size();
+    DWORD sz = (DWORD)obj->items.size();
     pthread_mutex_unlock(&obj->lock);
+    *size_out = sz;
     return TRUE;
 }
 

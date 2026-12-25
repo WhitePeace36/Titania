@@ -108,19 +108,25 @@ void emit_log(DWORD event_type, DWORD err_code, const ustr &msg)
     }
     if (!st.fn || st.kind == LogKind::None) return;
     switch (st.kind) {
-    case LogKind::ApiW:
+    case LogKind::ApiW: {
+        tt::AppCall app;
         ((difxapi_log_w_t)st.fn)(event_type, err_code, wc(msg), st.ctx);
         break;
-    case LogKind::StdW:
+    }
+    case LogKind::StdW: {
+        tt::AppCall app;
         ((difx_log_w_t)st.fn)(event_type, err_code, wc(msg), st.ctx);
         break;
+    }
     case LogKind::ApiA: {
         std::string a = u16_to_ansi(msg);
+        tt::AppCall app;
         ((difxapi_log_a_t)st.fn)(event_type, err_code, a.c_str(), st.ctx);
         break;
     }
     case LogKind::StdA: {
         std::string a = u16_to_ansi(msg);
+        tt::AppCall app;
         ((difx_log_a_t)st.fn)(event_type, err_code, a.c_str(), st.ctx);
         break;
     }
