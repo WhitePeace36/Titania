@@ -15867,7 +15867,6 @@ public:
     HRESULT WINAPI GetTimelineNoRef(void **tl) override
     {
         if (!tl || !tt_mem_writable(tl, sizeof(*tl))) return E_POINTER;
-    *tl = nullptr;
         pthread_mutex_lock(&lock_);
         void *p = timeline_;
         pthread_mutex_unlock(&lock_);

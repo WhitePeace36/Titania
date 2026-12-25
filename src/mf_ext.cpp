@@ -3579,7 +3579,7 @@ public:
         HANDLE drop = nullptr;
         {
             tt::ScopedLock l(lock_);
-            closed_ = true;
+            __atomic_store_n(&closed_, true, __ATOMIC_RELEASE);
             drop = h_;
             h_ = nullptr;
         }

@@ -434,12 +434,15 @@ struct SinkPin {
     IMemAllocator *alloc;
     IBaseFilter *splitter;
     IMediaSeeking *seeking;
+    IPin *spl_out;
     HANDLE ev_in_receive;
     HANDLE ev_decommit;
     HANDLE ev_query_ok;
     volatile LONG armed;
     volatile LONG flush_query_ok;
     volatile LONG newseg_query_ok;
+    volatile LONG stop_in_newseg;
+    volatile HRESULT disconnect_during_stop_hr;
 };
 
 static HRESULT WINAPI sp_QI(IPin *p, REFIID riid, void **out)
@@ -528,6 +531,8 @@ static HRESULT WINAPI sp_NewSegment(IPin *p, REFERENCE_TIME a, REFERENCE_TIME b,
     double rate = 0.0;
     if (s->seeking && IMediaSeeking_GetRate(s->seeking, &rate) == S_OK && rate > 0.0)
         InterlockedExchange(&s->newseg_query_ok, 1);
+    if (InterlockedCompareExchange(&s->stop_in_newseg, 0, 1) == 1 && s->splitter)
+        IBaseFilter_Stop(s->splitter);
     return S_OK;
 }
 
@@ -570,6 +575,10 @@ static HRESULT WINAPI sm_Receive(IMemInputPin *m, IMediaSample *smp)
             if (fi.pGraph) IUnknown_Release((IUnknown *)fi.pGraph);
             HRESULT hr2 = IMediaSeeking_GetStopPosition(s->seeking, &sp);
             HRESULT hr3 = IMediaSeeking_GetRate(s->seeking, &rt);
+            /* Review pin #1: while Stop() is still draining/joining worker threads,
+             * Splitter must NOT yet publish State_Stopped, so Disconnect() must fail with VFW_E_NOT_STOPPED. */
+            if (s->spl_out)
+                s->disconnect_during_stop_hr = IPin_Disconnect(s->spl_out);
             if (hr1 == S_OK && hr2 == S_OK && hr3 == S_OK)
                 SetEvent(s->ev_query_ok);
         }
@@ -686,6 +695,7 @@ static void test_h9c10(void)
     sink->alloc = &ha->iface;
     sink->splitter = spl;
     sink->seeking = seek;
+    sink->spl_out = spl_out;
     sink->ev_in_receive = CreateEventW(NULL, TRUE, FALSE, NULL);
     sink->ev_decommit = ha->ev_decommit;
     sink->ev_query_ok = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -708,6 +718,22 @@ static void test_h9c10(void)
     CHECK(hr == S_OK, "Splitter Stop hr=%08lx", (unsigned long)hr);
     CHECK(WaitForSingleObject(sink->ev_query_ok, 1000) == WAIT_OBJECT_0,
           "Receive queried QueryFilterInfo/GetStopPosition/GetRate during Stop()");
+    CHECK(sink->disconnect_during_stop_hr == (HRESULT)0x80040224L /* VFW_E_NOT_STOPPED */,
+          "Disconnect() during active Stop() drain = %08lx, want VFW_E_NOT_STOPPED",
+          (unsigned long)sink->disconnect_during_stop_hr);
+
+    /* Review pin #2: re-entrant Stop() inside NewSegment during Run() from State_Stopped
+     * must keep State_Stopped (Run() must not overwrite it to State_Running). */
+    g_wd_stage = "h9c10_run_reentrant_stop";
+    sink->armed = 0;
+    sink->stop_in_newseg = 1;
+    hr = IBaseFilter_Run(spl, 0);
+    CHECK(hr == S_OK, "Splitter Run (with re-entrant Stop in NewSegment) hr=%08lx", (unsigned long)hr);
+    {
+        FILTER_STATE st = State_Running;
+        CHECK(IBaseFilter_GetState(spl, 0, &st) == S_OK && st == State_Stopped,
+              "Splitter state after re-entrant Stop in Run->NewSegment = %d, want State_Stopped(0)", (int)st);
+    }
 
     /* Also test SetPositions -> restart() -> BeginFlush querying GetStopPosition off-lock */
     g_wd_stage = "h9c10_setpositions";

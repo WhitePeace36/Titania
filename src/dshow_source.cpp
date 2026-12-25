@@ -22,6 +22,7 @@
 #include "util/file_url.h"
 #include "util/locked_copy.h"
 #include "util/unwind_lock.h"
+#include <algorithm>
 #include <deque>
 
 namespace ds {
@@ -686,7 +687,7 @@ public:
     pthread_mutex_t state_lock_;
     pthread_mutex_t q_lock_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t q_cond_ = PTHREAD_COND_INITIALIZER;
-    bool quit_ = false, streaming_ = false, stopping_ = false;
+    bool quit_ = false, streaming_ = false, stopping_ = false, stop_pending_ = false;
     uint32_t stop_gen_ = 0;
     HANDLE demux_ = nullptr;
     std::vector<SplitOut *> streams_;       /* the pins being streamed (connected, decoder open) */
@@ -795,6 +796,8 @@ public:
             dead_.push_back(o);   /* the application may still hold the pin */
         }
         outs_.clear();
+        streams_.clear();
+        stop_gen_++;
         pins_.resize(1);
         close();
     }
@@ -850,7 +853,7 @@ public:
         }
     }
     /* starts delivering from start_ (state_lock_ held; lock_ dropped across downstream NewSegment) */
-    void start_streaming(uint32_t gen)
+    void start_streaming(uint32_t gen, bool set_paused = false)
     {
         tt::CallRefs refs;
         std::vector<SplitOut *> streams_snap, dead_snap;
@@ -858,9 +861,12 @@ public:
         double seg_rate = 1.0;
         {
             tt::ScopedLock l(lock_);
-            if (streaming_ || !fmt_ || stop_gen_ != gen) return;
-            std::vector<SplitOut *> act = active();
-            if (act.empty()) return;
+            if (streaming_ || stop_gen_ != gen || stop_pending_) return;
+            std::vector<SplitOut *> act = fmt_ ? active() : std::vector<SplitOut *>{};
+            if (act.empty()) {
+                if (set_paused) { state_ = State_Paused; cond_broadcast(); }
+                return;
+            }
             LONGLONG target = start_ + t0_;
             av.av_seek_frame(fmt_, -1, target / 10, AVSEEK_FLAG_BACKWARD);
             streams_.clear();
@@ -902,7 +908,18 @@ public:
         }
         {
             tt::ScopedLock l(lock_);
-            if (streaming_ || !fmt_ || stop_gen_ != gen) return;
+            if (streaming_ || !fmt_ || stop_gen_ != gen || stop_pending_) return;
+            /* Drop pins disconnected during unlocked NewSegment while still State_Stopped. */
+            streams_.erase(std::remove_if(streams_.begin(), streams_.end(),
+                                          [](SplitOut *o) { return !o->peer_; }), streams_.end());
+            dead_snap.erase(std::remove_if(dead_snap.begin(), dead_snap.end(),
+                                           [](SplitOut *o) { return !o->peer_; }), dead_snap.end());
+            /* Publish State_Paused BEFORE spawning threads so Disconnect() cannot race live workers. */
+            if (set_paused) {
+                state_ = State_Paused;
+                cond_broadcast();
+            }
+            if (streams_.empty() && dead_snap.empty()) return;
             streaming_ = true;
             if (!streams_.empty()) demux_ = thread_start(demux, this);
             for (auto *o : streams_) o->thread_ = thread_start(SplitOut::thread, o);
@@ -940,6 +957,11 @@ public:
                 o->q_.clear();
             }
             streaming_ = stopping_ = false;
+            if (stop_pending_) {
+                state_ = State_Stopped;
+                stop_pending_ = false;
+                cond_broadcast();
+            }
         }
     }
     /* Override Stop/Pause/Run directly so lock_ is never held across Decommit/Commit,
@@ -951,14 +973,23 @@ public:
         std::vector<IMemAllocator_ *> allocs;
         {
             tt::ScopedLock l(lock_);
+            stop_gen_++;   /* cancel any in-flight Pause/Run transition (e.g. re-entrant Stop in Commit/NewSegment) */
             if (state_ == State_Stopped && !streaming_) return S_OK;
-            state_ = State_Stopped;
-            stop_gen_++;
-            cond_broadcast();
+            /* Defer state_ = State_Stopped until workers are joined so concurrent Disconnect()
+             * returns VFW_E_NOT_STOPPED instead of tearing down fmt_/dec_/alloc_ under live threads. */
+            stop_pending_ = true;
         }
         snap_allocs(refs, allocs);
         for (auto *a : allocs) { tt::AppCall app; a->Decommit(); }
         stop_streaming();
+        {
+            tt::ScopedLock l(lock_);
+            if (!stopping_ && stop_pending_) {
+                state_ = State_Stopped;
+                stop_pending_ = false;
+                cond_broadcast();
+            }
+        }
         return S_OK;
     }
     HRESULT WINAPI Pause() override
@@ -977,11 +1008,15 @@ public:
         if (from_stop) {
             snap_allocs(refs, allocs);
             for (auto *a : allocs) { tt::AppCall app; a->Commit(); }
-            start_streaming(gen);
-        }
-        {
+            start_streaming(gen, true);
+            bool cancelled = false;
+            { tt::ScopedLock l(lock_); cancelled = (stop_gen_ != gen || stop_pending_); }
+            if (cancelled) {
+                for (auto *a : allocs) { tt::AppCall app; a->Decommit(); }
+            }
+        } else {
             tt::ScopedLock l(lock_);
-            if (stop_gen_ == gen) {
+            if (stop_gen_ == gen && !stop_pending_) {
                 state_ = State_Paused;
                 cond_broadcast();
             }
@@ -992,9 +1027,11 @@ public:
     {
         tt::UnwindLock sl(state_lock_);
         bool from_stop = false;
+        uint32_t gen = 0;
         {
             tt::ScopedLock l(lock_);
             from_stop = (state_ == State_Stopped);
+            gen = stop_gen_;
         }
         if (from_stop) {
             HRESULT hr = Pause();
@@ -1002,6 +1039,7 @@ public:
         }
         {
             tt::ScopedLock l(lock_);
+            if (stop_gen_ != gen || stop_pending_) return S_OK;
             BaseFilter::start_ = start;
             if (state_ == State_Running) return S_OK;
             state_ = State_Running;
@@ -1032,7 +1070,7 @@ public:
         bool resume = false;
         {
             tt::ScopedLock l(lock_);
-            resume = (state_ != State_Stopped && stop_gen_ == gen);
+            resume = (state_ != State_Stopped && stop_gen_ == gen && !stop_pending_);
         }
         if (resume) start_streaming(gen);   /* a message handled in the join can have stopped the filter */
     }
