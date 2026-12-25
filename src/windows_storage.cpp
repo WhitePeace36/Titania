@@ -1080,10 +1080,10 @@ struct RandomAccessStreamRefObj final : IRandomAccessStreamReference_ {
             return E_FAIL;
         }
         auto *wrapped = RasWithContentTypeObj::create(opened, content_type);
-        refs.undo(opened);
         if (!wrapped) return E_OUTOFMEMORY;
+        refs.hold(wrapped);
+        refs.undo(opened);
         *op = new (std::nothrow) CompletedOpenReadOp(wrapped);
-        wrapped->Release();
         return *op ? S_OK : E_OUTOFMEMORY;
     }
 };

@@ -4279,7 +4279,8 @@ class PropSetStoreAdapter final : public IPropertyStore_ {
         if (ehr < 0 || !enum_sets) return keys;
         refs.hold(enum_sets, release_safe);
         if (!tt_probe_com_iface(enum_sets, 4, true)) return keys;
-        for (size_t set_n = 0; set_n < kMaxEnumSets && keys.size() < kMaxEnumKeys; set_n++) {
+        size_t total_props = 0;
+        for (size_t set_n = 0; set_n < kMaxEnumSets && total_props < kMaxEnumKeys && keys.size() < kMaxEnumKeys; set_n++) {
             STATPROPSETSTG_ps set_st = {};
             ULONG got = 0;
             HRESULT nhr;
@@ -4297,7 +4298,7 @@ class PropSetStoreAdapter final : public IPropertyStore_ {
                     if (pehr >= 0 && enum_props) {
                         refs.hold(enum_props, release_safe);
                         if (tt_probe_com_iface(enum_props, 4, true)) {
-                            for (size_t prop_n = 0; prop_n < kMaxEnumKeys && keys.size() < kMaxEnumKeys; prop_n++) {
+                            for (; total_props < kMaxEnumKeys && keys.size() < kMaxEnumKeys; total_props++) {
                                 STATPROPSTG_ps prop_st = {};
                                 ULONG pgot = 0;
                                 HRESULT pnhr;

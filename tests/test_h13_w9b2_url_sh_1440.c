@@ -332,6 +332,7 @@ typedef struct H4Obj {
     volatile int av_on_marshal;
     volatile int av_on_nomarshal_qi;
     volatile int av_on_release;
+    IAgileReference_t *release_aref_in_marshal;
 } H4Obj;
 
 static HRESULT STDMETHODCALLTYPE h4_qi(IMarshal *s, REFIID riid, void **out)
@@ -359,6 +360,11 @@ static HRESULT STDMETHODCALLTYPE h4_get_unmarshal_cls(IMarshal *s, REFIID riid, 
 {
     H4Obj *o = (H4Obj *)s;
     (void)riid; (void)pv; (void)ctx; (void)pvctx; (void)flags; (void)clsid;
+    if (o->release_aref_in_marshal) {
+        IAgileReference_t *ar = o->release_aref_in_marshal;
+        o->release_aref_in_marshal = NULL;
+        ar->lpVtbl->Release(ar);
+    }
     if (o->av_on_marshal) {
         o->av_on_marshal = 0;
         trigger_guest_av();
@@ -379,6 +385,8 @@ typedef struct H4ThreadArg {
     IAgileReference_t *aref;
     int expect_unwind;
     HRESULT hr;
+    HANDLE ready_ev;
+    HANDLE done_ev;
 } H4ThreadArg;
 
 static DWORD WINAPI h4_resolve_thread(LPVOID param)
@@ -403,6 +411,10 @@ static DWORD WINAPI h4_resolve_thread(LPVOID param)
     }
     if (out) IUnknown_Release((IUnknown *)out);
     TlsSetValue(g_veh_tls, NULL);
+    if (a->ready_ev && a->done_ev) {
+        SetEvent(a->ready_ev);
+        WaitForSingleObject(a->done_ev, 3000);
+    }
     CoUninitialize();
     return 0;
 }
@@ -419,12 +431,12 @@ static void test_h13w4_agileref_deadlock_and_leaks(void)
 
     /* Case A: AGILEREFERENCE_DELAYEDMARSHAL Resolve SEH unwind must NOT leave marshaling=true (deadlock) */
     {
-        H4Obj obj = { &g_h4_vtbl, 1, 1, 0, 0 };
+        H4Obj obj = { &g_h4_vtbl, 1, 1, 0, 0, NULL };
         IAgileReference_t *aref = NULL;
         CHECKHR(fnRo(1 /* AGILEREFERENCE_DELAYEDMARSHAL */, &IID_IUnknown, (IUnknown *)&obj, (void **)&aref), S_OK);
         CHECK(aref != NULL);
         if (aref) {
-            H4ThreadArg a1 = { aref, 1, 0 };
+            H4ThreadArg a1 = { aref, 1, 0, NULL, NULL };
             HANDLE t1 = CreateThread(NULL, 0, h4_resolve_thread, &a1, 0, NULL);
             CHECK(t1 != NULL);
             if (t1) {
@@ -433,7 +445,7 @@ static void test_h13w4_agileref_deadlock_and_leaks(void)
                 CloseHandle(t1);
             }
             /* Second thread resolves: without fix, deadlocks permanently on marshaling == true */
-            H4ThreadArg a2 = { aref, 0, 0 };
+            H4ThreadArg a2 = { aref, 0, 0, NULL, NULL };
             HANDLE t2 = CreateThread(NULL, 0, h4_resolve_thread, &a2, 0, NULL);
             CHECK(t2 != NULL);
             if (t2) {
@@ -454,9 +466,41 @@ static void test_h13w4_agileref_deadlock_and_leaks(void)
         }
     }
 
+    /* Case A2 (R1-1): IMarshal releases last external ref on aref before unwinding; obj->Release() also unwinds.
+     * Verify clean unwind (AgileRef::Release runs outside at_end/tt_nosuspend) and thread remains suspendable! */
+    {
+        H4Obj obj = { &g_h4_vtbl, 1, 1, 0, 0, NULL };
+        IAgileReference_t *aref = NULL;
+        CHECKHR(fnRo(1, &IID_IUnknown, (IUnknown *)&obj, (void **)&aref), S_OK);
+        CHECK(aref != NULL);
+        if (aref) {
+            obj.release_aref_in_marshal = aref;
+            HANDLE ready = CreateEventW(NULL, TRUE, FALSE, NULL);
+            HANDLE done = CreateEventW(NULL, TRUE, FALSE, NULL);
+            H4ThreadArg a = { aref, 1, 0, ready, done };
+            HANDLE th = CreateThread(NULL, 0, h4_resolve_thread, &a, 0, NULL);
+            CHECK(th != NULL);
+            if (th) {
+                CHECK(WaitForSingleObject(ready, 3000) == WAIT_OBJECT_0);
+                CHECK(a.hr == (HRESULT)0x8000FFFF);
+                /* Thread must remain suspendable (tt_nosuspend == 0) */
+                DWORD sc = SuspendThread(th);
+                CHECK(sc != (DWORD)-1);
+                if (sc != (DWORD)-1) CHECK(ResumeThread(th) != (DWORD)-1);
+                SetEvent(done);
+                CHECK(WaitForSingleObject(th, 3000) == WAIT_OBJECT_0);
+                CloseHandle(th);
+            }
+            CloseHandle(ready);
+            CloseHandle(done);
+            /* External ref was released in GetUnmarshalClass, and Resolve's CallRefs dropped the final AgileRef ref */
+            CHECK(obj.release_aref_in_marshal == NULL);
+        }
+    }
+
     /* Case B: RoGetAgileReference SEH unwind in QI(INoMarshal) must NOT leak obj */
     {
-        H4Obj obj = { &g_h4_vtbl, 1, 0, 1, 0 };
+        H4Obj obj = { &g_h4_vtbl, 1, 0, 1, 0, NULL };
         IAgileReference_t *aref = NULL;
         VehFrame vf;
         memset(&vf, 0, sizeof(vf));
@@ -473,7 +517,7 @@ static void test_h13w4_agileref_deadlock_and_leaks(void)
 
     /* Case C: AgileRef::Release SEH unwind in obj->Release() must not crash and must free AgileRef/ctx */
     {
-        H4Obj obj = { &g_h4_vtbl, 1, 0, 0, 0 };
+        H4Obj obj = { &g_h4_vtbl, 1, 0, 0, 0, NULL };
         IAgileReference_t *aref = NULL;
         CHECKHR(fnRo(1, &IID_IUnknown, (IUnknown *)&obj, (void **)&aref), S_OK);
         if (aref) {
@@ -865,6 +909,8 @@ typedef struct H11Ras {
     H11Out *out_obj;
     H11Close *close_obj;
     int av_on_out_qi;
+    int arm_av_on_rel_after_close_qi;
+    int av_on_rel;
 } H11Ras;
 
 static HRESULT STDMETHODCALLTYPE h11_sub_qi(void *s, REFIID r, void **o) { (void)s;(void)r; *o = NULL; return E_NOINTERFACE; }
@@ -895,12 +941,19 @@ static HRESULT STDMETHODCALLTYPE h11_ras_qi(void *s, REFIID r, void **o)
         if (ras->out_obj) { InterlockedIncrement(&ras->out_obj->refs); *o = ras->out_obj; return S_OK; }
     }
     if (IsEqualIID(r, &MY_IID_IClosable) && ras->close_obj) {
+        if (ras->arm_av_on_rel_after_close_qi) { ras->arm_av_on_rel_after_close_qi = 0; ras->av_on_rel = 1; }
         InterlockedIncrement(&ras->close_obj->refs); *o = ras->close_obj; return S_OK;
     }
     return E_NOINTERFACE;
 }
 static ULONG STDMETHODCALLTYPE h11_ras_ar(void *s) { return (ULONG)InterlockedIncrement(&((H11Ras *)s)->refs); }
-static ULONG STDMETHODCALLTYPE h11_ras_rel(void *s) { return (ULONG)InterlockedDecrement(&((H11Ras *)s)->refs); }
+static ULONG STDMETHODCALLTYPE h11_ras_rel(void *s)
+{
+    H11Ras *ras = (H11Ras *)s;
+    ULONG r = (ULONG)InterlockedDecrement(&ras->refs);
+    if (ras->av_on_rel) { ras->av_on_rel = 0; trigger_guest_av(); }
+    return r;
+}
 static HRESULT STDMETHODCALLTYPE h11_ras_clone(void *s, void **o) { (void)s; *o = NULL; return E_NOTIMPL; }
 
 /* Sparse RAS: get_Size, Seek, etc. intentionally NULL */
@@ -973,7 +1026,7 @@ static void test_h13w11_windows_storage_ras(void)
         H11In in_obj = { &g_h11_in_vtbl, 1 };
         H11Out out_obj = { &g_h11_out_vtbl, 1 };
         H11Close cl_obj = { &g_h11_cl_vtbl, 1 };
-        H11Ras ras = { &g_h11_ras_vtbl, 1, &in_obj, &out_obj, &cl_obj, 1 };
+        H11Ras ras = { &g_h11_ras_vtbl, 1, &in_obj, &out_obj, &cl_obj, 1, 0, 0 };
 
         IRefObj_t *ref = NULL;
         CHECKHR(stat->lpVtbl->CreateFromStream(stat, &ras, (void **)&ref), S_OK);
@@ -999,12 +1052,43 @@ static void test_h13w11_windows_storage_ras(void)
         CHECK(in_obj.refs == 1);
     }
 
+    /* Case A2 (R1-3): SEH unwind in opened->Release() after RasWithContentTypeObj::create succeeds must NOT leak wrapped */
+    {
+        H11In in_obj = { &g_h11_in_vtbl, 1 };
+        H11Out out_obj = { &g_h11_out_vtbl, 1 };
+        H11Close cl_obj = { &g_h11_cl_vtbl, 1 };
+        H11Ras ras = { &g_h11_ras_vtbl, 1, &in_obj, &out_obj, &cl_obj, 0, 1, 0 };
+
+        IRefObj_t *ref = NULL;
+        CHECKHR(stat->lpVtbl->CreateFromStream(stat, &ras, (void **)&ref), S_OK);
+        if (ref) {
+            LONG pre_ras_refs = ras.refs;
+            IOpObj_t *op = NULL;
+            VehFrame vf;
+            memset(&vf, 0, sizeof(vf));
+            TlsSetValue(g_veh_tls, &vf);
+            if (setjmp(vf.jb) == 0) {
+                vf.armed = 1;
+                ref->lpVtbl->OpenReadAsync(ref, (void **)&op);
+                vf.armed = 0;
+                CHECK(0 && "H13W-11 Case A2 expected unwind in opened->Release()");
+            }
+            TlsSetValue(g_veh_tls, NULL);
+            CHECK(in_obj.refs == 1);
+            CHECK(out_obj.refs == 1);
+            CHECK(cl_obj.refs == 1);
+            CHECK(ras.refs == pre_ras_refs);
+            ref->lpVtbl->Rel(ref);
+        }
+        CHECK(ras.refs == 1);
+    }
+
     /* Case B: Sparse tear-offs with NULL method slots return FAILED(hr) instead of crashing */
     {
         H11In in_obj = { &g_h11_in_vtbl, 1 };
         H11Out out_obj = { &g_h11_out_vtbl, 1 };
         H11Close cl_obj = { &g_h11_cl_vtbl, 1 };
-        H11Ras ras = { &g_h11_ras_vtbl, 1, &in_obj, &out_obj, &cl_obj, 0 };
+        H11Ras ras = { &g_h11_ras_vtbl, 1, &in_obj, &out_obj, &cl_obj, 0, 0, 0 };
 
         IRefObj_t *ref = NULL;
         CHECKHR(stat->lpVtbl->CreateFromStream(stat, &ras, (void **)&ref), S_OK);
@@ -1063,6 +1147,7 @@ typedef struct H12EnumProps {
     const IEnumSTATPROPSTGVtbl *lpVtbl;
     LONG refs;
     int av_on_next;
+    PROPID propid_val;
 } H12EnumProps;
 
 static HRESULT STDMETHODCALLTYPE h12ep_qi(IEnumSTATPROPSTG *s, REFIID r, void **o) { (void)s;(void)r;*o=NULL; return E_NOINTERFACE; }
@@ -1074,7 +1159,7 @@ static HRESULT STDMETHODCALLTYPE h12ep_next(IEnumSTATPROPSTG *s, ULONG celt, STA
     (void)celt;
     if (e->av_on_next) trigger_guest_av();
     memset(rg, 0, sizeof(*rg));
-    rg->propid = 2;
+    rg->propid = e->propid_val;
     rg->vt = VT_UI4;
     if (fetched) *fetched = 1;
     return S_OK; /* Intentionally infinite unless capped! */
@@ -1203,7 +1288,7 @@ static void test_h13w12_propsys_factory_and_adapter(void)
     if (hProp) FreeLibrary(hProp);
 
     /* Case B: PropSetStoreAdapter infinite enumerator cap + SEH unwind leak */
-    H12EnumProps ep = { &g_h12ep_vtbl, 1, 0 };
+    H12EnumProps ep = { &g_h12ep_vtbl, 1, 0, 2 };
     H12PropStg ps = { &g_h12ps_vtbl, 1, &ep };
     H12EnumSets es = { &g_h12es_vtbl, 1 };
     H12Pss pss = { &g_h12pss_vtbl, 1, &es, &ps };
@@ -1219,6 +1304,16 @@ static void test_h13w12_propsys_factory_and_adapter(void)
         CHECK(es.refs == 1);
         CHECK(ps.refs == 1);
         CHECK(ep.refs == 1);
+
+        /* 1b (R1-2): Infinite sets + infinite props with propid=0 must hit global total_props cap (not 65536*65536) */
+        ep.propid_val = 0;
+        cnt = 99;
+        CHECKHR(IPropertyStore_GetCount(store, &cnt), S_OK);
+        CHECK(cnt == 0);
+        CHECK(es.refs == 1);
+        CHECK(ps.refs == 1);
+        CHECK(ep.refs == 1);
+        ep.propid_val = 2;
 
         /* 2. SEH unwind inside enum_props->Next must release enum_props, pstg, and enum_sets */
         ep.av_on_next = 1;

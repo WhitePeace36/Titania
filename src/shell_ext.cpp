@@ -2525,12 +2525,9 @@ struct AgileRef final : IAgileReference_ {
     {
         auto *self = static_cast<AgileRef *>(p);
         if (!self) return;
-        {
-            tt::ScopedLock l(self->mu);
-            self->marshaling = false;
-            pthread_cond_broadcast(&self->cv);
-        }
-        if (!tt_unwind_ending) self->Release();
+        tt::ScopedLock l(self->mu);
+        self->marshaling = false;
+        pthread_cond_broadcast(&self->cv);
     }
 
     ULONG WINAPI Release() override
@@ -2581,6 +2578,9 @@ struct AgileRef final : IAgileReference_ {
         tt_undo_left();
         IStream_ *clone = nullptr;
         bool need_marshal = false;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         tt::UnwindUndo marshal_undo(nullptr, unwind_marshaling, /*at_end=*/true);
         {
             tt::ScopedLock l(mu);
@@ -2588,7 +2588,6 @@ struct AgileRef final : IAgileReference_ {
             if (!stream) {
                 if (!obj) return (HRESULT)0x8000FFFF;
                 marshaling = true;
-                AddRef();
                 marshal_undo.held(this);
                 need_marshal = true;
             } else {
@@ -2596,6 +2595,7 @@ struct AgileRef final : IAgileReference_ {
                 if (chr < 0) return chr;
             }
         }
+        if (clone) refs.hold(clone);
         if (need_marshal) {
             AgileMarshalCtxArg marg = { origin_iid, obj, nullptr };
             HRESULT mhr = origin_ctx
@@ -2613,15 +2613,10 @@ struct AgileRef final : IAgileReference_ {
                 marshal_undo.end();
                 pthread_cond_broadcast(&cv);
             }
+            if (clone) refs.hold(clone);
             if (drop_extra) agile_release_stream(drop_extra);
-            Release();
-            if (mhr < 0 || !clone) {
-                if (clone) clone->Release();
-                return mhr < 0 ? mhr : E_OUTOFMEMORY;
-            }
+            if (mhr < 0 || !clone) return mhr < 0 ? mhr : E_OUTOFMEMORY;
         }
-        tt::CallRefs refs;
-        refs.hold(clone);
         clone->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
         auto cu = agile_ole32<HRESULT (WINAPI *)(IStream_ *, const GUID &, void **)>("CoUnmarshalInterface");
         return cu ? cu(clone, local_iid, out) : (HRESULT)0x8000FFFF;
