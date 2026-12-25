@@ -2392,8 +2392,9 @@ struct ChannelIoScope {
     ChannelCall &operator*() const { return *call; }
 private:
     static void left(void *p) {
+        if (!p) return;
         std::unique_ptr<ChannelCall> c((ChannelCall *)p);
-        if (c) c->end(true);
+        c->end(true);
     }
 };
 

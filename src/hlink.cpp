@@ -496,7 +496,8 @@ class HlinkAsyncBSC final : public tt::Com<HlinkAsyncBSC, IBindStatusCallback_hl
     }
 
 public:
-    HlinkAsyncBSC(StdHlink *hl, IHlinkBrowseContext_hl *bc, IBindStatusCallback_hl *inner,
+    HlinkAsyncBSC(StdHlink *hl, tt::ComBoxNode<IHlinkBrowseContext_hl> *bc,
+                  tt::ComBoxNode<IBindStatusCallback_hl> *inner,
                   tt::ComBoxNode<IHlinkSite_hl> *site, DWORD site_data,
                   DWORD grf, std::u16string loc, bool has_loc, uint32_t nav_seq);
     ~HlinkAsyncBSC();
@@ -996,6 +997,8 @@ public:
     {
         tt_undo_left();
         tt::CallRefs refs;
+        AddRef();
+        refs.hold(this, [](void *p) { static_cast<StdHlink *>(p)->Release(); });
         pthread_mutex_lock(&lock_);
         if (async_nav_) {
             pthread_mutex_unlock(&lock_);
@@ -1065,33 +1068,52 @@ public:
                 bc = pibc;
             }
             if (bc) {
+                /* Retain guest COM refs before claiming async_nav_ or constructing HlinkAsyncBSC so
+                 * guest SEH in AddRef() cannot leak an earlier node or the wrapper allocation. */
+                tt::ComBoxNode<IHlinkBrowseContext_hl> *bc_node = pihlbc ? tt::ComBoxNode<IHlinkBrowseContext_hl>::retain(pihlbc) : nullptr;
+                hold_node_hl(refs, bc_node);
+                tt::ComBoxNode<IBindStatusCallback_hl> *in_node = pibsc ? tt::ComBoxNode<IBindStatusCallback_hl>::retain(pibsc) : nullptr;
+                hold_node_hl(refs, in_node);
+
                 struct NavSeqState { StdHlink *hl; uint32_t seq; };
                 auto *nav_st = new (std::nothrow) NavSeqState{ this, 0 };
                 if (!nav_st) return E_OUTOFMEMORY_;
+                /* Register nav_undo before claiming async_nav_ under lock_ (no TerminateThread wedge window). */
+                tt::UnwindUndo nav_undo((void *)nullptr, [](void *p) {
+                    if (!p) return;
+                    auto *s = static_cast<NavSeqState *>(p);
+                    s->hl->clear_async_nav(s->seq);
+                    delete s;
+                }, true);
                 /* claimed here, under lock_, where it is checked (M2: a concurrent or reentrant Navigate passed the
                  * first check while this one was in guest code) */
                 pthread_mutex_lock(&lock_);
                 bool busy = async_nav_;
                 uint32_t seq = busy ? 0 : ++nav_seq_;
-                if (!busy) { async_nav_ = true; nav_st->seq = seq; }
+                if (!busy) {
+                    async_nav_ = true;
+                    nav_st->seq = seq;
+                    nav_undo.held(nav_st);
+                }
                 pthread_mutex_unlock(&lock_);
                 if (busy) {
                     delete nav_st;
                     return (HRESULT)0x8000FFFF; /* E_UNEXPECTED */
                 }
-                tt::UnwindUndo nav_undo(nav_st, [](void *p) {
-                    auto *s = static_cast<NavSeqState *>(p);
-                    s->hl->clear_async_nav(s->seq);
-                    delete s;
-                }, true);
-                HlinkAsyncBSC *wrapper = new (std::nothrow) HlinkAsyncBSC(this, pihlbc, pibsc, site, sd, grfHLNF, loc, hl, seq);
+                HlinkAsyncBSC *wrapper = new (std::nothrow) HlinkAsyncBSC(this, bc_node, in_node, site, sd, grfHLNF, loc, hl, seq);
+                if (wrapper) {
+                    if (bc_node) refs.give(bc_node);
+                    if (in_node) refs.give(in_node);
+                }
                 struct WrapperHold { HlinkAsyncBSC *w; ttcom::IBindCtx *bc; bool revoke; };
                 auto *wh = wrapper ? new (std::nothrow) WrapperHold{ wrapper, bc, !own_bc } : nullptr;
                 if (!wrapper || !wh) {
                     delete wh;
                     if (wrapper) wrapper->Release();
-                    clear_async_nav(seq);
+                    pthread_mutex_lock(&lock_);
+                    if (nav_seq_ == seq) async_nav_ = false;
                     nav_undo.end();
+                    pthread_mutex_unlock(&lock_);
                     delete nav_st;
                     return E_OUTOFMEMORY_;
                 }
@@ -1158,7 +1180,9 @@ public:
                     }
                 }
                 if (hr == (HRESULT)0x000401E8 /* MK_S_ASYNCHRONOUS */) {
+                    pthread_mutex_lock(&lock_);
                     nav_undo.end();
+                    pthread_mutex_unlock(&lock_);
                     delete nav_st;
                     refs.give(wh);
                     delete wh;
@@ -1176,8 +1200,10 @@ public:
                 refs.give(wh);
                 delete wh;
                 wrapper->Release();
-                clear_async_nav(seq);
+                pthread_mutex_lock(&lock_);
+                if (nav_seq_ == seq) async_nav_ = false;
                 nav_undo.end();
+                pthread_mutex_unlock(&lock_);
                 delete nav_st;
 
                 if (SUCCEEDED(hr) && bound && !obj_done) {
@@ -1200,12 +1226,11 @@ public:
 StdHlinkPersist::StdHlinkPersist(StdHlink *owner) : owner_(owner) { owner_->AddRef(); }
 StdHlinkPersist::~StdHlinkPersist() { owner_->Release(); }
 
-HlinkAsyncBSC::HlinkAsyncBSC(StdHlink *hl, IHlinkBrowseContext_hl *bc, IBindStatusCallback_hl *inner,
+HlinkAsyncBSC::HlinkAsyncBSC(StdHlink *hl, tt::ComBoxNode<IHlinkBrowseContext_hl> *bc,
+                             tt::ComBoxNode<IBindStatusCallback_hl> *inner,
                              tt::ComBoxNode<IHlinkSite_hl> *site, DWORD site_data,
                              DWORD grf, std::u16string loc, bool has_loc, uint32_t nav_seq)
-    : hlink_(hl),
-      bc_ctx_(bc ? tt::ComBoxNode<IHlinkBrowseContext_hl>::retain(bc) : nullptr),
-      inner_(inner ? tt::ComBoxNode<IBindStatusCallback_hl>::retain(inner) : nullptr),
+    : hlink_(hl), bc_ctx_(bc), inner_(inner),
       site_(site), site_data_(site_data), grf_(grf),
       loc_(std::move(loc)), has_loc_(has_loc), active_(true), nav_seq_(nav_seq)
 {
@@ -1215,6 +1240,7 @@ HlinkAsyncBSC::HlinkAsyncBSC(StdHlink *hl, IHlinkBrowseContext_hl *bc, IBindStat
 
 void HlinkAsyncBSC::detach(bool *start_handled, bool *obj_handled, bool *stop_handled)
 {
+    tt::CallRefs refs;
     StdHlink *hl = nullptr;
     tt::ComBoxNode<IHlinkBrowseContext_hl> *bc = nullptr;
     tt::ComBoxNode<IBindStatusCallback_hl> *in = nullptr;
@@ -1233,11 +1259,11 @@ void HlinkAsyncBSC::detach(bool *start_handled, bool *obj_handled, bool *stop_ha
         if (stop_handled) *stop_handled = stop_handled_;
         pthread_mutex_unlock(&cb_lock_);
     }
+    if (hl) refs.hold(hl, [](void *p) { static_cast<StdHlink *>(p)->Release(); });
+    hold_node_hl(refs, bc);
+    hold_node_hl(refs, in);
+    hold_node_hl(refs, site);
     if (was_active && hl) hl->clear_async_nav(nav_seq_);
-    if (bc) bc->release();
-    if (in) in->release();
-    if (site) site->release();
-    if (hl) hl->Release();
 }
 
 HlinkAsyncBSC::~HlinkAsyncBSC()

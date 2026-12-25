@@ -209,6 +209,73 @@ static void *g_sparse_persist_vtbl[8] = {
     (void *)sp_get_clsid, NULL, NULL, (void *)sp_save, NULL
 };
 
+/* Review-pinned mocks for H13Q-2 Findings #1, #2, #3 */
+typedef struct {
+    const void *lpVtbl;
+    LONG refs;
+    int throw_on_addref;
+    int throw_on_release;
+    T_IHlink *release_hlink_in_getbindinfo;
+    int getbindinfo_calls;
+} MockBSC;
+
+static HRESULT WINAPI mbsc_qi(void *s, REFIID r, void **o) { (void)s; (void)r; if (o) *o = NULL; return E_NOINTERFACE; }
+static ULONG WINAPI mbsc_addref(void *s)
+{
+    MockBSC *b = (MockBSC *)s;
+    if (b->throw_on_addref) RaiseException(0xE0130001u, 0, 0, NULL);
+    return (ULONG)InterlockedIncrement(&b->refs);
+}
+static ULONG WINAPI mbsc_release(void *s)
+{
+    MockBSC *b = (MockBSC *)s;
+    LONG r = InterlockedDecrement(&b->refs);
+    if (b->throw_on_release) RaiseException(0xE0130001u, 0, 0, NULL);
+    return (ULONG)r;
+}
+static HRESULT WINAPI mbsc_ok0(void *s) { (void)s; return S_OK; }
+static HRESULT WINAPI mbsc_ok1(void *s, DWORD a) { (void)s; (void)a; return S_OK; }
+static HRESULT WINAPI mbsc_ok2(void *s, DWORD a, void *b) { (void)s; (void)a; (void)b; return S_OK; }
+static HRESULT WINAPI mbsc_prog(void *s, ULONG a, ULONG b, ULONG c, LPCWSTR d)
+{ (void)s; (void)a; (void)b; (void)c; (void)d; return S_OK; }
+static HRESULT WINAPI mbsc_getbindinfo(void *s, DWORD *bf, void *bi)
+{
+    MockBSC *b = (MockBSC *)s;
+    (void)bi;
+    b->getbindinfo_calls++;
+    if (bf) *bf = 0;
+    if (b->release_hlink_in_getbindinfo) {
+        T_IHlink *h = b->release_hlink_in_getbindinfo;
+        b->release_hlink_in_getbindinfo = NULL;
+        h->lpVtbl->Release(h);
+    }
+    return S_OK;
+}
+static HRESULT WINAPI mbsc_data(void *s, DWORD a, DWORD b, void *c, void *d)
+{ (void)s; (void)a; (void)b; (void)c; (void)d; return S_OK; }
+static HRESULT WINAPI mbsc_obj(void *s, REFIID r, IUnknown *u) { (void)s; (void)r; (void)u; return S_OK; }
+
+static void *g_mock_bsc_vtbl[11] = {
+    (void *)mbsc_qi, (void *)mbsc_addref, (void *)mbsc_release,
+    (void *)mbsc_ok2, (void *)mbsc_ok1, (void *)mbsc_ok1, (void *)mbsc_prog,
+    (void *)mbsc_ok2, (void *)mbsc_getbindinfo, (void *)mbsc_data, (void *)mbsc_obj
+};
+
+typedef struct {
+    const void *lpVtbl;
+    LONG refs;
+} MockBrowseCtx;
+
+static HRESULT WINAPI mbc_qi(void *s, REFIID r, void **o) { (void)s; (void)r; if (o) *o = NULL; return E_NOINTERFACE; }
+static ULONG WINAPI mbc_addref(void *s) { return (ULONG)InterlockedIncrement(&((MockBrowseCtx *)s)->refs); }
+static ULONG WINAPI mbc_release(void *s) { return (ULONG)InterlockedDecrement(&((MockBrowseCtx *)s)->refs); }
+static HRESULT WINAPI mbc_getobj(void *s, void *mk, BOOL b, IUnknown **out)
+{ (void)s; (void)mk; (void)b; if (out) *out = NULL; return MK_E_UNAVAILABLE; }
+
+static void *g_mock_bc_vtbl[5] = {
+    (void *)mbc_qi, (void *)mbc_addref, (void *)mbc_release, NULL, (void *)mbc_getobj
+};
+
 static void test_h13q2_hlink(void)
 {
     HMODULE hmod = LoadLibraryA("hlink.dll");
@@ -288,6 +355,84 @@ static void test_h13q2_hlink(void)
     }
     CHECK(caught_save == 1, "OleSaveToStreamEx SEH caught=%d", caught_save);
     CHECK(sp.refs == 1, "OleSaveToStreamEx SEH unwind leaked ps: refs=%ld (want 1)", sp.refs);
+
+    /* (d) Review Finding #1: callback releases caller's last ref to StdHlink during Navigate (no UAF) */
+    {
+        MockMoniker ok_mk = { g_full_mk_vtbl, 1, 0, 0 };
+        MockSite s = { g_good_site_vtbl, 1, 0 };
+        T_IHlink *hl2 = NULL;
+        hr = fnCreate(&ok_mk, NULL, NULL, &s, 9, NULL, &T_IID_IHlink, (void **)&hl2);
+        CHECK(SUCCEEDED(hr) && hl2 != NULL, "HlinkCreateFromMoniker self-pin hr=0x%08lx", (unsigned long)hr);
+        if (hl2) {
+            MockBSC bsc = { g_mock_bsc_vtbl, 1, 0, 0, hl2, 0 };
+            hr = hl2->lpVtbl->Navigate(hl2, 0, NULL, (IBindStatusCallback *)&bsc, NULL);
+            CHECK(hr == S_OK && bsc.getbindinfo_calls == 1 && s.complete_calls == 1,
+                  "Navigate self-release-in-callback hr=0x%08lx gbi=%d comp=%d",
+                  (unsigned long)hr, bsc.getbindinfo_calls, s.complete_calls);
+            CHECK(bsc.refs == 1 && ok_mk.refs == 1 && s.refs == 1,
+                  "Navigate self-release refs: bsc=%ld mk=%ld site=%ld (want 1,1,1)",
+                  bsc.refs, ok_mk.refs, s.refs);
+        }
+    }
+
+    /* (e) Review Finding #2: SEH in pibsc->Release() during HlinkAsyncBSC::detach() leaks 0 refs on bc/site/mk */
+    {
+        MockMoniker ok_mk = { g_full_mk_vtbl, 1, 0, 0 };
+        MockSite s = { g_good_site_vtbl, 1, 0 };
+        MockBrowseCtx bc = { g_mock_bc_vtbl, 1 };
+        MockBSC bsc = { g_mock_bsc_vtbl, 1, 0, 1, NULL, 0 };
+        T_IHlink *hl2 = NULL;
+        hr = fnCreate(&ok_mk, NULL, NULL, &s, 11, NULL, &T_IID_IHlink, (void **)&hl2);
+        CHECK(SUCCEEDED(hr) && hl2 != NULL, "HlinkCreateFromMoniker detach-SEH");
+        if (hl2) {
+            int caught = 0;
+            if (setjmp(g_veh_jmp) == 0) {
+                g_veh_armed = 1;
+                (void)hl2->lpVtbl->Navigate(hl2, 0, NULL, (IBindStatusCallback *)&bsc, &bc);
+                g_veh_armed = 0;
+            } else {
+                caught = 1;
+            }
+            CHECK(caught == 1, "detach Release SEH caught=%d", caught);
+            /* Second Navigate without throwing must succeed (async_nav_ not wedged) */
+            bsc.throw_on_release = 0;
+            hr = hl2->lpVtbl->Navigate(hl2, 0, NULL, (IBindStatusCallback *)&bsc, &bc);
+            CHECK(hr == S_OK, "second Navigate after detach SEH hr=0x%08lx", (unsigned long)hr);
+            hl2->lpVtbl->Release(hl2);
+        }
+        CHECK(bc.refs == 1 && bsc.refs == 1 && ok_mk.refs == 1 && s.refs == 1,
+              "detach SEH ref leaks: bc=%ld bsc=%ld mk=%ld site=%ld (want 1,1,1,1)",
+              bc.refs, bsc.refs, ok_mk.refs, s.refs);
+    }
+
+    /* (f) Review Finding #3: SEH in pibsc->AddRef() when retaining HlinkAsyncBSC inputs leaks 0 refs on bc */
+    {
+        MockMoniker ok_mk = { g_full_mk_vtbl, 1, 0, 0 };
+        MockSite s = { g_good_site_vtbl, 1, 0 };
+        MockBrowseCtx bc = { g_mock_bc_vtbl, 1 };
+        MockBSC bsc = { g_mock_bsc_vtbl, 1, 1, 0, NULL, 0 };
+        T_IHlink *hl2 = NULL;
+        hr = fnCreate(&ok_mk, NULL, NULL, &s, 12, NULL, &T_IID_IHlink, (void **)&hl2);
+        CHECK(SUCCEEDED(hr) && hl2 != NULL, "HlinkCreateFromMoniker retain-SEH");
+        if (hl2) {
+            int caught = 0;
+            if (setjmp(g_veh_jmp) == 0) {
+                g_veh_armed = 1;
+                (void)hl2->lpVtbl->Navigate(hl2, 0, NULL, (IBindStatusCallback *)&bsc, &bc);
+                g_veh_armed = 0;
+            } else {
+                caught = 1;
+            }
+            CHECK(caught == 1, "AddRef SEH caught=%d", caught);
+            bsc.throw_on_addref = 0;
+            hr = hl2->lpVtbl->Navigate(hl2, 0, NULL, (IBindStatusCallback *)&bsc, &bc);
+            CHECK(hr == S_OK, "second Navigate after AddRef SEH hr=0x%08lx", (unsigned long)hr);
+            hl2->lpVtbl->Release(hl2);
+        }
+        CHECK(bc.refs == 1 && bsc.refs == 1 && ok_mk.refs == 1 && s.refs == 1,
+              "AddRef SEH ref leaks: bc=%ld bsc=%ld mk=%ld site=%ld (want 1,1,1,1)",
+              bc.refs, bsc.refs, ok_mk.refs, s.refs);
+    }
 }
 
 /* =========================================================================
