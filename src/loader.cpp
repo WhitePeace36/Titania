@@ -1879,9 +1879,18 @@ static WINAPI __attribute__((noinline, cold)) int check_ntdll_stub_ms(const void
     return tt_syscall_stub_unchanged(fn, name) ? 1 : 2;
 }
 #endif
+#ifndef __x86_64__
+extern "C" {
+extern __attribute__((visibility("hidden"))) __thread uintptr_t tt_sys_stack_lo __attribute__((tls_model("local-exec")));
+extern __attribute__((visibility("hidden"))) __thread uintptr_t tt_sys_stack_top __attribute__((tls_model("local-exec")));
+}
+#endif
 __attribute__((noinline, no_stack_protector)) WINAPI void *tt_ntdll_hooked_slow(void **slot, const char *name)
 {
     if (!tt_thread_has_teb_ms()) return nullptr;
+    /* Never run guest ntdll hooks on the hidden host syscall stack (SYSSTACK / SUD); inline TLS check keeps 0 XMM spills. */
+    uintptr_t sp = (uintptr_t)__builtin_frame_address(0), slo = tt_sys_stack_lo, stop = tt_sys_stack_top;
+    if (slo && stop > slo && sp >= slo && sp <= stop) return nullptr;
     void *fn = tt_ntdll_export_in_image(slot, name);
     if (!fn) return nullptr;
 #ifdef __x86_64__

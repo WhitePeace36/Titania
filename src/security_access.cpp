@@ -345,14 +345,18 @@ static void access_check(const sd_view &sd, const token *tk, DWORD desired, cons
  * q1440.check.AccessCheck.*). SD_ACL: AccessCheckByType, recorded for a bad DACL only (sweep182, q1440.ace.*).
  * Open question: the other access checks, which keep their old order and answer */
 enum sd_rule { SD_OLD, SD_ACL, SD_LAST };
-static NTSTATUS_S access_check_args(const SD_ *sd, sd_snap &v, HANDLE token_h, DWORD desired, const GENERIC_MAPPING_ *map, void *privs, DWORD *privlen, token **tk, GENERIC_MAPPING_ *map_out, DWORD *plen_out, sd_rule rule = SD_OLD)
+static NTSTATUS_S access_check_args(const SD_ *sd, sd_snap &v, HANDLE token_h, DWORD desired, const GENERIC_MAPPING_ *map, void *privs, DWORD *privlen, token **tk, GENERIC_MAPPING_ *map_out, DWORD *plen_out, sd_rule rule = SD_OLD, bool probe_privs = true)
 {
     *tk = nullptr;
     NTSTATUS pst = 0;
-    if (!tt_probe_write_range(privlen, sizeof(DWORD), &pst)) return (NTSTATUS_S)pst;
     DWORD plen = 0;
-    tt_read_once(plen, privlen);
-    if (plen && !tt_probe_write_range(privs, plen, &pst)) return (NTSTATUS_S)pst;
+    if (probe_privs) {
+        if (!tt_probe_write_range(privlen, sizeof(DWORD), &pst)) return (NTSTATUS_S)pst;
+        tt_read_once(plen, privlen);
+        if (plen && !tt_probe_write_range(privs, plen, &pst)) return (NTSTATUS_S)pst;
+    } else {
+        plen = *privlen;
+    }
     if (!tt_probe_read_range(map, sizeof *map, &pst)) return (NTSTATUS_S)pst;
     memcpy(map_out, map, sizeof *map_out);
     if (rule == SD_LAST && !TT_64 && sd && !tt_probe_read_range(sd, sizeof(SD_), &pst)) return (NTSTATUS_S)pst;   /* WOW64 reads the header first */
@@ -394,7 +398,7 @@ static bool self_copy(const void *&self, sid_buf &copy, NTSTATUS *st)
     return true;
 }
 static NTSTATUS_S nt_access_check(const SD_ *sd, HANDLE token_h, DWORD desired, const GENERIC_MAPPING_ *map, const void *self,
-                                  const OBJECT_TYPE_LIST_ *list, DWORD nlist, void *privs, DWORD *privlen, DWORD *granted, NTSTATUS_S *status, bool probe_out, sd_rule rule = SD_OLD)
+                                  const OBJECT_TYPE_LIST_ *list, DWORD nlist, void *privs, DWORD *privlen, DWORD *granted, NTSTATUS_S *status, bool probe_out, sd_rule rule = SD_OLD, bool probe_privs = true)
 {
     NTSTATUS pst = 0;
     if (probe_out) {
@@ -421,7 +425,7 @@ static NTSTATUS_S nt_access_check(const SD_ *sd, HANDLE token_h, DWORD desired, 
     GENERIC_MAPPING_ lmap;
     DWORD plen = 0;
     sd_snap v;
-    NTSTATUS_S st = access_check_args(sd, v, token_h, desired, map, privs, privlen, &tk, &lmap, &plen, rule);
+    NTSTATUS_S st = access_check_args(sd, v, token_h, desired, map, privs, privlen, &tk, &lmap, &plen, rule, probe_privs);
     struct Unref { token *k; ~Unref() { token_unref(k); } } u = { tk };
     if (st) return st;
     if (!list_ok) return (NTSTATUS_S)0xC000000D;   /* STATUS_INVALID_PARAMETER */
@@ -546,7 +550,7 @@ static WINAPI NTSTATUS_S tt_NtAccessCheckByType(SD_ *sd, void *self, HANDLE toke
 
 /* one result per element of the type list; an ACE for an element applies to the elements below it */
 static NTSTATUS_S check_result_list(const SD_ *sd, const void *self, HANDLE token_h, DWORD desired, const OBJECT_TYPE_LIST_ *list, ULONG nlist,
-                                    const GENERIC_MAPPING_ *map, void *privs, ULONG *privlen, tt::TryBuf &g_out, tt::TryBuf &s_out)
+                                    const GENERIC_MAPPING_ *map, void *privs, ULONG *privlen, tt::TryBuf &g_out, tt::TryBuf &s_out, bool probe_privs = true)
 {
     constexpr ULONG MAX_OTL_LIST = 65536u;
     NTSTATUS pst = 0;
@@ -572,7 +576,7 @@ static NTSTATUS_S check_result_list(const SD_ *sd, const void *self, HANDLE toke
     GENERIC_MAPPING_ lmap = {};
     DWORD plen = 0;
     sd_snap v;
-    NTSTATUS_S st = access_check_args(sd, v, token_h, desired, map, privs, privlen, &tk, &lmap, &plen);
+    NTSTATUS_S st = access_check_args(sd, v, token_h, desired, map, privs, privlen, &tk, &lmap, &plen, SD_OLD, probe_privs);
     struct Unref { token *k; ~Unref() { token_unref(k); } } u = { tk };
     if (st) return st;
     if (lcopy[0].Level != 0 || !lcopy[0].ObjectType) return (NTSTATUS_S)0xC000000D;
@@ -600,9 +604,9 @@ static NTSTATUS_S check_result_list(const SD_ *sd, const void *self, HANDLE toke
     }
     return put_privs(priv_res, (DWORD *)privs, plen, privlen) ? 0 : (NTSTATUS_S)0xC0000023;
 }
-NTSTATUS_S tt_sec::nt_access_check_result_list(const SD_ *sd, const void *self, HANDLE token_h, DWORD desired,
-                                               const OBJECT_TYPE_LIST_ *list, ULONG nlist, const GENERIC_MAPPING_ *map,
-                                               void *privs, ULONG *privlen, DWORD *granted_list, NTSTATUS_S *status_list)
+static NTSTATUS_S nt_access_check_result_list_impl(const SD_ *sd, const void *self, HANDLE token_h, DWORD desired,
+                                                   const OBJECT_TYPE_LIST_ *list, ULONG nlist, const GENERIC_MAPPING_ *map,
+                                                   void *privs, ULONG *privlen, DWORD *granted_list, NTSTATUS_S *status_list, bool probe_privs)
 {
     NTSTATUS pst = 0;
     if (!nlist) return (NTSTATUS_S)0xC000000D; /* STATUS_INVALID_PARAMETER */
@@ -612,10 +616,24 @@ NTSTATUS_S tt_sec::nt_access_check_result_list(const SD_ *sd, const void *self, 
     if (!tt_probe_write_range(granted_list, out_bytes, &pst)) return (NTSTATUS_S)pst;
     if (!tt_probe_write_range(status_list, out_bytes, &pst)) return (NTSTATUS_S)pst;
     tt::TryBuf g_out, s_out;
-    if (NTSTATUS_S st = check_result_list(sd, self, token_h, desired, list, nlist, map, privs, privlen, g_out, s_out)) return st;
+    if (NTSTATUS_S st = check_result_list(sd, self, token_h, desired, list, nlist, map, privs, privlen, g_out, s_out, probe_privs)) return st;
     memcpy(granted_list, g_out.data(), out_bytes);
     memcpy(status_list, s_out.data(), out_bytes);
     return 0;
+}
+NTSTATUS_S tt_sec::nt_access_check_result_list(const SD_ *sd, const void *self, HANDLE token_h, DWORD desired,
+                                               const OBJECT_TYPE_LIST_ *list, ULONG nlist, const GENERIC_MAPPING_ *map,
+                                               void *privs, ULONG *privlen, DWORD *granted_list, NTSTATUS_S *status_list)
+{
+    return nt_access_check_result_list_impl(sd, self, token_h, desired, list, nlist, map, privs, privlen, granted_list, status_list, true);
+}
+namespace tt_sec {
+NTSTATUS_S nt_access_check_result_list_host_privs(const SD_ *sd, const void *self, HANDLE token_h, DWORD desired,
+                                                  const OBJECT_TYPE_LIST_ *list, ULONG nlist, const GENERIC_MAPPING_ *map,
+                                                  void *privs, ULONG *privlen, DWORD *granted_list, NTSTATUS_S *status_list)
+{
+    return nt_access_check_result_list_impl(sd, self, token_h, desired, list, nlist, map, privs, privlen, granted_list, status_list, false);
+}
 }
 /* the last error is AccessCheckByType's: the root's */
 static WINAPI BOOL tt_AccessCheckByTypeResultList(SD_ *sd, void *self, HANDLE token, DWORD desired, OBJECT_TYPE_LIST_ *list, DWORD nlist,
@@ -1959,7 +1977,7 @@ static WINAPI NTSTATUS_S tt_NtAccessCheckAndAuditAlarm(const UNICODE_STRING *sub
     BYTE priv_buf[64] = {};
     DWORD priv_len = sizeof priv_buf;
     NTSTATUS_S st = nt_access_check(sd, (HANDLE)(LONG_PTR)-5 /* NtCurrentThreadToken */, desired, map, nullptr, nullptr, 0,
-                                    priv_buf, &priv_len, granted, access_status, true);
+                                    priv_buf, &priv_len, granted, access_status, true, SD_OLD, false);
     if (st == 0) *on_close = FALSE;
     return st;
 }
@@ -1983,7 +2001,7 @@ static WINAPI NTSTATUS_S tt_NtAccessCheckByTypeAndAuditAlarm(const UNICODE_STRIN
     BYTE priv_buf[64] = {};
     DWORD priv_len = sizeof priv_buf;
     NTSTATUS_S st = nt_access_check(sd, (HANDLE)(LONG_PTR)-5, desired, map, self_sid, list, nlist,
-                                    priv_buf, &priv_len, granted, access_status, true);
+                                    priv_buf, &priv_len, granted, access_status, true, SD_OLD, false);
     if (st == 0) *on_close = FALSE;
     return st;
 }

@@ -170,6 +170,12 @@ static WINAPI NTSTATUS_S tt_NtAccessCheckByTypeResultList(SD_ *sd, void *self_si
                                        privs, privlen, granted_list, status_list);
 }
 
+namespace tt_sec {
+NTSTATUS_S nt_access_check_result_list_host_privs(const SD_ *sd, const void *self, HANDLE token_h, DWORD desired,
+                                                  const OBJECT_TYPE_LIST_ *list, ULONG nlist, const GENERIC_MAPPING_ *map,
+                                                  void *privs, ULONG *privlen, DWORD *granted_list, NTSTATUS_S *status_list);
+}
+
 /* ---- 2. NtAccessCheckByTypeResultListAndAuditAlarm (0x0065, 16 args) ---- */
 static WINAPI NTSTATUS_S tt_NtAccessCheckByTypeResultListAndAuditAlarm(const UNICODE_STRING *subsystem, HANDLE handle_id,
                                                                        const UNICODE_STRING *type_name, const UNICODE_STRING *obj_name,
@@ -187,9 +193,9 @@ static WINAPI NTSTATUS_S tt_NtAccessCheckByTypeResultListAndAuditAlarm(const UNI
     if (!tt_probe_write_range(on_close, sizeof(BOOLEAN), &pst)) return (NTSTATUS_S)pst;
     BYTE priv_buf[64] = {};
     ULONG priv_len = sizeof priv_buf;
-    NTSTATUS_S st = nt_access_check_result_list(sd, self_sid, (HANDLE)(LONG_PTR)-5 /* NtCurrentThreadToken */,
-                                                desired, list, nlist, map, priv_buf, &priv_len,
-                                                granted_list, status_list);
+    NTSTATUS_S st = nt_access_check_result_list_host_privs(sd, self_sid, (HANDLE)(LONG_PTR)-5 /* NtCurrentThreadToken */,
+                                                           desired, list, nlist, map, priv_buf, &priv_len,
+                                                           granted_list, status_list);
     if (st == (NTSTATUS_S)0xC000007C /* STATUS_NO_TOKEN */) return ST_NO_IMPERSONATION_TOK;
     if (st == ST_OK) {
         BOOLEAN no_close = FALSE;
@@ -216,8 +222,8 @@ static WINAPI NTSTATUS_S tt_NtAccessCheckByTypeResultListAndAuditAlarmByHandle(c
     if (!tt_probe_write_range(on_close, sizeof(BOOLEAN), &pst)) return (NTSTATUS_S)pst;
     BYTE priv_buf[64] = {};
     ULONG priv_len = sizeof priv_buf;
-    NTSTATUS_S st = nt_access_check_result_list(sd, self_sid, client_token, desired, list, nlist, map,
-                                                priv_buf, &priv_len, granted_list, status_list);
+    NTSTATUS_S st = nt_access_check_result_list_host_privs(sd, self_sid, client_token, desired, list, nlist, map,
+                                                           priv_buf, &priv_len, granted_list, status_list);
     if (st == ST_OK) {
         BOOLEAN no_close = FALSE;
         memcpy(on_close, &no_close, sizeof no_close);

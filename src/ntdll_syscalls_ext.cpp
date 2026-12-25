@@ -3341,14 +3341,18 @@ static WINAPI NTSTATUS tt_NtWow64QueryInformationProcess64(HANDLE h, ULONG cls, 
  * /proc/<pid>/mem, which takes 64-bit offsets where process_vm_readv of a 32-bit process cannot) */
 static NTSTATUS read_mem64(HANDLE h, ULONG64 addr, void *buf, ULONG64 n, ULONG64 *got)
 {
+    extern bool tt_vm_hidden_overlaps(const void *p, size_t n);   /* kernel32_vm.cpp */
     if (addr <= 0x100000000ull && n <= 0x100000000ull - addr) {
-        typedef NTSTATUS (WINAPI *rvm_t)(HANDLE, const void *, void *, SIZE_T, SIZE_T *);
         if (n == 0x100000000ull) return ST_ACCESS_VIOLATION;   /* no 32-bit buffer holds it */
         SIZE_T d = 0;
         static void *s_hk;
-        void *hk = tt_ntdll_hooked(&s_hk, "NtReadVirtualMemory");   /* a program's hook on it */
-        NTSTATUS st = hk ? tt_hooked_nt(hk, h, (const void *)(uintptr_t)addr, buf, (SIZE_T)n, &d)
-                         : ((rvm_t)tt_builtin_lookup("ntdll", "NtReadVirtualMemory"))(h, (const void *)(uintptr_t)addr, buf, (SIZE_T)n, &d);
+        NTSTATUS st;
+        if (void *hk = tt_ntdll_hooked(&s_hk, "NtReadVirtualMemory")) {
+            st = tt_hooked_nt(hk, h, (const void *)(uintptr_t)addr, buf, (SIZE_T)n, &d);
+        } else {
+            extern NTSTATUS tt_nt_read_virtual_memory_guest_buf(HANDLE, const void *, void *, SIZE_T, SIZE_T *);
+            st = tt_nt_read_virtual_memory_guest_buf(h, (const void *)(uintptr_t)addr, buf, (SIZE_T)n, &d);
+        }
         *got = d;
         return st;
     }
@@ -3357,7 +3361,7 @@ static NTSTATUS read_mem64(HANDLE h, ULONG64 addr, void *buf, ULONG64 n, ULONG64
     if (addr >= 0x800000000000ull || n > 0xFFFFFFFFull || n > 0x800000000000ull - addr) return ST_ACCESS_VIOLATION;   /* past user space / any 32-bit buffer */
     NTSTATUS st = 0;
     if (!n) return ST_OK;
-    if (!probe_wr(buf, (size_t)n, &st)) return st;
+    if (tt_vm_hidden_overlaps(buf, (size_t)n) || !probe_wr(buf, (size_t)n, &st)) return st ? st : ST_ACCESS_VIOLATION;
     if (!pid) return (NTSTATUS)0x8000000D;   /* STATUS_PARTIAL_COPY: nothing of ours is mapped there */
     char path[32];
     snprintf(path, sizeof path, "/proc/%d/mem", (int)pid);
@@ -3377,8 +3381,10 @@ static NTSTATUS read_mem64(HANDLE h, ULONG64 addr, void *buf, ULONG64 n, ULONG64
 }
 static WINAPI NTSTATUS tt_NtWow64ReadVirtualMemory64(HANDLE h, ULONG64 addr, void *buf, ULONG64 n, ULONG64 *done)
 {
+    extern bool tt_vm_hidden_overlaps(const void *p, size_t n);   /* kernel32_vm.cpp */
     NTSTATUS st = 0;
-    if (done && !probe_wr(done, sizeof *done, &st)) return st;
+    if (done && (tt_vm_hidden_overlaps(done, sizeof *done) || !probe_wr(done, sizeof *done, &st)))
+        return st ? st : ST_ACCESS_VIOLATION;
     ULONG64 got = 0;
     st = read_mem64(h, addr, buf, n, &got);
     if (done) memcpy(done, &got, sizeof got);
@@ -3386,14 +3392,18 @@ static WINAPI NTSTATUS tt_NtWow64ReadVirtualMemory64(HANDLE h, ULONG64 addr, voi
 }
 static NTSTATUS write_mem64(HANDLE h, ULONG64 addr, const void *buf, ULONG64 n, ULONG64 *written)
 {
+    extern bool tt_vm_hidden_overlaps(const void *p, size_t n);   /* kernel32_vm.cpp */
     if (addr <= 0x100000000ull && n <= 0x100000000ull - addr) {
-        typedef NTSTATUS (WINAPI *wvm_t)(HANDLE, void *, const void *, SIZE_T, SIZE_T *);
         if (n == 0x100000000ull) return ST_ACCESS_VIOLATION;
         SIZE_T d = 0;
         static void *s_hk;
-        void *hk = tt_ntdll_hooked(&s_hk, "NtWriteVirtualMemory");
-        NTSTATUS st = hk ? tt_hooked_nt(hk, h, (void *)(uintptr_t)addr, buf, (SIZE_T)n, &d)
-                         : ((wvm_t)tt_builtin_lookup("ntdll", "NtWriteVirtualMemory"))(h, (void *)(uintptr_t)addr, buf, (SIZE_T)n, &d);
+        NTSTATUS st;
+        if (void *hk = tt_ntdll_hooked(&s_hk, "NtWriteVirtualMemory")) {
+            st = tt_hooked_nt(hk, h, (void *)(uintptr_t)addr, buf, (SIZE_T)n, &d);
+        } else {
+            extern NTSTATUS tt_nt_write_virtual_memory_guest_buf(HANDLE, void *, const void *, SIZE_T, SIZE_T *);
+            st = tt_nt_write_virtual_memory_guest_buf(h, (void *)(uintptr_t)addr, buf, (SIZE_T)n, &d);
+        }
         *written = d;
         return st;
     }
@@ -3402,7 +3412,7 @@ static NTSTATUS write_mem64(HANDLE h, ULONG64 addr, const void *buf, ULONG64 n, 
     if (addr >= 0x800000000000ull || n > 0xFFFFFFFFull || n > 0x800000000000ull - addr) return ST_ACCESS_VIOLATION;
     NTSTATUS st = 0;
     if (!n) return ST_OK;
-    if (!probe_rd(buf, (size_t)n, &st)) return st;
+    if (tt_vm_hidden_overlaps(buf, (size_t)n) || !probe_rd(buf, (size_t)n, &st)) return st ? st : ST_ACCESS_VIOLATION;
     if (!pid) return (NTSTATUS)0x8000000D;   /* STATUS_PARTIAL_COPY */
     char path[32];
     snprintf(path, sizeof path, "/proc/%d/mem", (int)pid);
@@ -3422,8 +3432,10 @@ static NTSTATUS write_mem64(HANDLE h, ULONG64 addr, const void *buf, ULONG64 n, 
 }
 static WINAPI NTSTATUS tt_NtWow64WriteVirtualMemory64(HANDLE h, ULONG64 addr, const void *buf, ULONG64 n, ULONG64 *done)
 {
+    extern bool tt_vm_hidden_overlaps(const void *p, size_t n);   /* kernel32_vm.cpp */
     NTSTATUS st = 0;
-    if (done && !probe_wr(done, sizeof *done, &st)) return st;
+    if (done && (tt_vm_hidden_overlaps(done, sizeof *done) || !probe_wr(done, sizeof *done, &st)))
+        return st ? st : ST_ACCESS_VIOLATION;
     ULONG64 put = 0;
     st = write_mem64(h, addr, buf, n, &put);
     if (done) memcpy(done, &put, sizeof put);

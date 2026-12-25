@@ -9079,14 +9079,14 @@ static inline bool vm_range_in_user(const void *p, SIZE_T n)
     if (n && (a + n - 1 < a || a + n - 1 > umax)) return false;
     return true;
 }
-static NTSTATUS_ nt_read_virtual_memory_impl(HANDLE h, const void *addr, void *buf, SIZE_T n, SIZE_T *done, bool probe_guest)
+static NTSTATUS_ nt_read_virtual_memory_impl(HANDLE h, const void *addr, void *buf, SIZE_T n, SIZE_T *done, bool probe_buf, bool probe_done)
 {
     extern bool tt_vm_hidden_overlaps(const void *p, size_t n);   /* kernel32_vm.cpp */
     NTSTATUS pst = 0;
-    if (probe_guest && done && (tt_vm_hidden_overlaps(done, sizeof(SIZE_T)) || !tt_probe_write_range(done, sizeof(SIZE_T), &pst)))
+    if (probe_done && done && (tt_vm_hidden_overlaps(done, sizeof(SIZE_T)) || !tt_probe_write_range(done, sizeof(SIZE_T), &pst)))
         return pst ? (NTSTATUS_)pst : ST_ACCESS_VIOLATION;
     if ((TT_64 ? !vm_range_in_user(addr, n) : (n && (uintptr_t)addr + n - 1 < (uintptr_t)addr)) ||
-        (probe_guest && !vm_range_in_user(buf, n))) return ST_ACCESS_VIOLATION;
+        (probe_buf && !vm_range_in_user(buf, n))) return ST_ACCESS_VIOLATION;
     if (done) { SIZE_T z = 0; memcpy(done, &z, sizeof z); }
     if (!n) return ST_SUCCESS;
     {
@@ -9094,14 +9094,14 @@ static NTSTATUS_ nt_read_virtual_memory_impl(HANDLE h, const void *addr, void *b
         if (NTSTATUS_ st = tt_nt_ref_rights(h, TT_OBJ_PROCESS, r, &rights)) return st;
         if (!tt_rights_any(rights, 0x10 /* PROCESS_VM_READ */)) return ST_ACCESS_DENIED;
     }
-    if (probe_guest && !tt_probe_write_range(buf, n, &pst)) {
+    if (probe_buf && !tt_probe_write_range(buf, n, &pst)) {
         if (pst == (NTSTATUS)0x80000001 /* STATUS_GUARD_PAGE_VIOLATION */) return (NTSTATUS_)pst;
         if (!buf) return (NTSTATUS_)0x8000000D;   /* STATUS_PARTIAL_COPY: NULL user destination buffer */
     }
     extern BOOL tt_vm_read(HANDLE p, const void *addr, void *buf, SIZE_T n, SIZE_T *done, bool probe_buf);   /* kernel32_ext.cpp */
     DWORD saved = tt_get_last_error();
     SIZE_T local_done = 0;
-    BOOL ok = tt_vm_read(h, addr, buf, n, &local_done, probe_guest);
+    BOOL ok = tt_vm_read(h, addr, buf, n, &local_done, probe_buf);
     DWORD e = tt_get_last_error();
     tt_set_last_error(saved);
     if (ok) {
@@ -9116,17 +9116,17 @@ static NTSTATUS_ nt_read_virtual_memory_impl(HANDLE h, const void *addr, void *b
 }
 static WINAPI NTSTATUS_ tt_NtReadVirtualMemory(HANDLE h, const void *addr, void *buf, SIZE_T n, SIZE_T *done)
 {
-    return nt_read_virtual_memory_impl(h, addr, buf, n, done, true);
+    return nt_read_virtual_memory_impl(h, addr, buf, n, done, true, true);
 }
 /* no protection changes (WriteProcessMemory's are its own): a page it cannot write is STATUS_PARTIAL_COPY with what was
  * written (topic 179: it was WriteProcessMemory, which writes PAGE_EXECUTE_READ pages and ACCESS_DENIED for everything else) */
-static WINAPI NTSTATUS_ tt_NtWriteVirtualMemory(HANDLE h, void *addr, const void *buf, SIZE_T n, SIZE_T *done)
+static NTSTATUS_ nt_write_virtual_memory_impl(HANDLE h, void *addr, const void *buf, SIZE_T n, SIZE_T *done, bool probe_buf, bool probe_done)
 {
     extern bool tt_vm_hidden_overlaps(const void *p, size_t n);   /* kernel32_vm.cpp */
     NTSTATUS pst = 0;
-    if (done && (tt_vm_hidden_overlaps(done, sizeof(SIZE_T)) || !tt_probe_write_range(done, sizeof(SIZE_T), &pst)))
+    if (probe_done && done && (tt_vm_hidden_overlaps(done, sizeof(SIZE_T)) || !tt_probe_write_range(done, sizeof(SIZE_T), &pst)))
         return pst ? (NTSTATUS_)pst : ST_ACCESS_VIOLATION;
-    if (!vm_range_in_user(addr, n) || !vm_range_in_user(buf, n)) return ST_ACCESS_VIOLATION;
+    if (!vm_range_in_user(addr, n) || (probe_buf && !vm_range_in_user(buf, n))) return ST_ACCESS_VIOLATION;
     if (done) { SIZE_T z = 0; memcpy(done, &z, sizeof z); }
     if (!n) return ST_SUCCESS;
     {
@@ -9134,7 +9134,7 @@ static WINAPI NTSTATUS_ tt_NtWriteVirtualMemory(HANDLE h, void *addr, const void
         if (NTSTATUS_ st = tt_nt_ref_rights(h, TT_OBJ_PROCESS, r, &rights)) return st;
         if (!tt_rights_any(rights, 0x20 /* PROCESS_VM_WRITE */)) return ST_ACCESS_DENIED;
     }
-    if (!tt_probe_read_range(buf, n, &pst)) {
+    if (probe_buf && !tt_probe_read_range(buf, n, &pst)) {
         if (pst == (NTSTATUS)0x80000001 /* STATUS_GUARD_PAGE_VIOLATION */) return (NTSTATUS_)pst;
         return (NTSTATUS_)0x8000000D;   /* STATUS_PARTIAL_COPY: unreadable user source buffer */
     }
@@ -9149,6 +9149,10 @@ static WINAPI NTSTATUS_ tt_NtWriteVirtualMemory(HANDLE h, void *addr, const void
     case ERROR_INVALID_HANDLE: return ST_INVALID_HANDLE;
     default: return ST_ACCESS_DENIED;
     }
+}
+static WINAPI NTSTATUS_ tt_NtWriteVirtualMemory(HANDLE h, void *addr, const void *buf, SIZE_T n, SIZE_T *done)
+{
+    return nt_write_virtual_memory_impl(h, addr, buf, n, done, true, true);
 }
 
 TT_EXPORTS("ntdll", ntdll_section, TT_X(NtQuerySection), { "ZwQuerySection", (void *)tt_NtQuerySection },
@@ -10427,7 +10431,11 @@ NTSTATUS tt_nt_set_info_thread_internal(HANDLE ht, int cls, const void *buf, ULO
 NTSTATUS tt_nt_query_license_value_internal(const void *name_us, ULONG *type, void *data, ULONG data_len, ULONG *ret_len)
 { return (NTSTATUS)nt_query_license_value_impl((const UNICODE_STRING *)name_us, type, data, data_len, ret_len, false); }
 NTSTATUS tt_nt_read_virtual_memory_internal(HANDLE hp, const void *addr, void *buf, SIZE_T len, SIZE_T *done)
-{ return (NTSTATUS)nt_read_virtual_memory_impl(hp, addr, buf, len, done, false); }
+{ return (NTSTATUS)nt_read_virtual_memory_impl(hp, addr, buf, len, done, false, false); }
+NTSTATUS tt_nt_read_virtual_memory_guest_buf(HANDLE hp, const void *addr, void *buf, SIZE_T len, SIZE_T *done)
+{ return (NTSTATUS)nt_read_virtual_memory_impl(hp, addr, buf, len, done, true, false); }
+NTSTATUS tt_nt_write_virtual_memory_guest_buf(HANDLE hp, void *addr, const void *buf, SIZE_T len, SIZE_T *done)
+{ return (NTSTATUS)nt_write_virtual_memory_impl(hp, addr, buf, len, done, true, false); }
 NTSTATUS tt_nt_create_key_internal(HANDLE *out, DWORD access, const void *oa, ULONG title, const void *cls, ULONG opts, ULONG *disp, bool probe_oa, bool parents)
 { return (NTSTATUS)nt_create_key_impl(out, access, (const OBJECT_ATTRIBUTES_ *)oa, title, (const UNICODE_STRING *)cls, opts, disp, false, probe_oa, parents); }
 NTSTATUS tt_nt_open_key_ex_internal(HANDLE *out, DWORD access, const void *oa, ULONG opts, bool probe_oa)

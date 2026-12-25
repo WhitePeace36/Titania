@@ -645,6 +645,199 @@ static void test_fault_watermark_and_arg_guard(void)
 }
 #endif
 
+/* ---- 8. SYSSTACK nested-probe parity: NtWow64{Read,Write}VirtualMemory64 & NtAccessCheck*AuditAlarm* ---- */
+#ifndef _WIN64
+static volatile LONG g_hook_rvm_hits, g_hook_wvm_hits, g_hook_gnsi_hits;
+static LONG WINAPI hook_rvm_stub(HANDLE h, const void *a, void *b, SIZE_T n, SIZE_T *d)
+{ (void)h; (void)a; (void)b; (void)n; (void)d; InterlockedIncrement(&g_hook_rvm_hits); return (LONG)0xC0000001L; }
+static LONG WINAPI hook_wvm_stub(HANDLE h, void *a, const void *b, SIZE_T n, SIZE_T *d)
+{ (void)h; (void)a; (void)b; (void)n; (void)d; InterlockedIncrement(&g_hook_wvm_hits); return (LONG)0xC0000001L; }
+static LONG WINAPI hook_gnsi_stub(ULONG cls, void *b, ULONG len, ULONG *ret)
+{ (void)cls; (void)b; (void)len; (void)ret; InterlockedIncrement(&g_hook_gnsi_hits); return (LONG)0xC0000001L; }
+
+static int install_jmp32(void *target, void *dest, BYTE saved[5])
+{
+    DWORD oldp = 0;
+    if (!VirtualProtect(target, 5, PAGE_EXECUTE_READWRITE, &oldp)) return 0;
+    memcpy(saved, target, 5);
+    BYTE patch[5];
+    patch[0] = 0xE9;
+    INT32 rel = (INT32)((UINT_PTR)dest - ((UINT_PTR)target + 5));
+    memcpy(patch + 1, &rel, 4);
+    memcpy(target, patch, 5);
+    VirtualProtect(target, 5, oldp, &oldp);
+    FlushInstructionCache(GetCurrentProcess(), target, 5);
+    return 1;
+}
+
+static void restore_jmp32(void *target, const BYTE saved[5])
+{
+    DWORD oldp = 0;
+    if (!VirtualProtect(target, 5, PAGE_EXECUTE_READWRITE, &oldp)) return;
+    memcpy(target, saved, 5);
+    VirtualProtect(target, 5, oldp, &oldp);
+    FlushInstructionCache(GetCurrentProcess(), target, 5);
+}
+#endif
+
+static void test_sysstack_nested_probes(void)
+{
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+#ifdef _WIN64
+    const ULONG_PTR bad_ptr = (ULONG_PTR)0xFFFF800000000000ULL;
+#else
+    const ULONG_PTR bad_ptr = (ULONG_PTR)0x80010000u;
+    typedef LONG (WINAPI *rvm64_fn)(HANDLE, ULONGLONG, void *, ULONGLONG, ULONGLONG *);
+    typedef LONG (WINAPI *wvm64_fn)(HANDLE, ULONGLONG, const void *, ULONGLONG, ULONGLONG *);
+    typedef LONG (WINAPI *gnsi64_fn)(ULONG, void *, ULONG, ULONG *);
+    typedef LONG (WINAPI *rvm_fn)(HANDLE, const void *, void *, SIZE_T, SIZE_T *);
+    typedef LONG (WINAPI *wvm_fn)(HANDLE, void *, const void *, SIZE_T, SIZE_T *);
+    rvm64_fn  pRvm64  = (rvm64_fn)(void *)GetProcAddress(nt, "NtWow64ReadVirtualMemory64");
+    wvm64_fn  pWvm64  = (wvm64_fn)(void *)GetProcAddress(nt, "NtWow64WriteVirtualMemory64");
+    gnsi64_fn pGnsi64 = (gnsi64_fn)(void *)GetProcAddress(nt, "NtWow64GetNativeSystemInformation");
+    rvm_fn    pRvm    = (rvm_fn)(void *)GetProcAddress(nt, "NtReadVirtualMemory");
+    wvm_fn    pWvm    = (wvm_fn)(void *)GetProcAddress(nt, "NtWriteVirtualMemory");
+    void     *pGnsi   = (void *)GetProcAddress(nt, "RtlGetNativeSystemInformation");
+    CHECK(pRvm64 && pWvm64 && pGnsi64 && pRvm && pWvm && pGnsi, "missing VM/GNSI syscalls");
+    if (pRvm64 && pWvm64) {
+        char src[16] = "sysstack-probe!";
+        char dst[16] = "xxxxxxxxxxxxxxx";
+        char out[16] = { 0 };
+        ULONGLONG got64 = 0, put64 = 0;
+        LONG st = pWvm64(GetCurrentProcess(), (ULONGLONG)(ULONG_PTR)dst, src, sizeof src, &put64);
+        CHECK(st == 0 && put64 == sizeof src && memcmp(dst, src, sizeof src) == 0,
+              "NtWow64WriteVirtualMemory64 st=0x%08lx put=%llu", (unsigned long)st, (unsigned long long)put64);
+        st = pRvm64(GetCurrentProcess(), (ULONGLONG)(ULONG_PTR)dst, out, sizeof out, &got64);
+        CHECK(st == 0 && got64 == sizeof out && memcmp(out, src, sizeof out) == 0,
+              "NtWow64ReadVirtualMemory64 st=0x%08lx got=%llu", (unsigned long)st, (unsigned long long)got64);
+        /* NULL done pointer must also succeed */
+        memset(out, 0, sizeof out);
+        st = pRvm64(GetCurrentProcess(), (ULONGLONG)(ULONG_PTR)dst, out, sizeof out, NULL);
+        CHECK(st == 0 && memcmp(out, src, sizeof out) == 0,
+              "NtWow64ReadVirtualMemory64(NULL done) st=0x%08lx", (unsigned long)st);
+        /* Security: guest-supplied out-of-user/hidden pointers must still fail STATUS_ACCESS_VIOLATION */
+        st = pRvm64(GetCurrentProcess(), (ULONGLONG)(ULONG_PTR)dst, out, 4, (ULONGLONG *)bad_ptr);
+        CHECK(st == (LONG)0xC0000005L, "NtWow64RVM64 bad done st=0x%08lx", (unsigned long)st);
+        st = pWvm64(GetCurrentProcess(), (ULONGLONG)(ULONG_PTR)dst, src, 4, (ULONGLONG *)bad_ptr);
+        CHECK(st == (LONG)0xC0000005L, "NtWow64WVM64 bad done st=0x%08lx", (unsigned long)st);
+        st = pRvm64(GetCurrentProcess(), (ULONGLONG)(ULONG_PTR)dst, (void *)bad_ptr, 4, &got64);
+        CHECK(st == (LONG)0xC0000005L, "NtWow64RVM64 bad buf st=0x%08lx", (unsigned long)st);
+        st = pWvm64(GetCurrentProcess(), (ULONGLONG)(ULONG_PTR)dst, (const void *)bad_ptr, 4, &put64);
+        CHECK(st == (LONG)0xC0000005L, "NtWow64WVM64 bad buf st=0x%08lx", (unsigned long)st);
+        st = pRvm(GetCurrentProcess(), dst, out, 4, (SIZE_T *)bad_ptr);
+        CHECK(st == (LONG)0xC0000005L, "NtRVM bad done st=0x%08lx", (unsigned long)st);
+        st = pWvm(GetCurrentProcess(), dst, src, 4, (SIZE_T *)bad_ptr);
+        CHECK(st == (LONG)0xC0000005L, "NtWVM bad done st=0x%08lx", (unsigned long)st);
+
+        /* Security: hooking 32-bit ntdll exports must NEVER run guest hook code on hidden SYSSTACK
+         * when NtWow64{Read,Write}VirtualMemory64 / NtWow64GetNativeSystemInformation execute. */
+        if (pGnsi64 && pRvm && pWvm && pGnsi) {
+            BYTE sav_r[5], sav_w[5], sav_g[5];
+            g_hook_rvm_hits = g_hook_wvm_hits = g_hook_gnsi_hits = 0;
+            int ok_r = install_jmp32((void *)pRvm, (void *)hook_rvm_stub, sav_r);
+            int ok_w = install_jmp32((void *)pWvm, (void *)hook_wvm_stub, sav_w);
+            int ok_g = install_jmp32(pGnsi, (void *)hook_gnsi_stub, sav_g);
+            CHECK(ok_r && ok_w && ok_g, "install ntdll detours");
+            if (ok_r && ok_w && ok_g) {
+                char src2[16] = "no-hook-on-sys!";
+                char out2[16] = { 0 };
+                BYTE sbi[44] = { 0 };
+                ULONG sbi_ret = 0;
+                got64 = put64 = 0;
+                st = pWvm64(GetCurrentProcess(), (ULONGLONG)(ULONG_PTR)dst, src2, sizeof src2, &put64);
+                CHECK(st == 0 && put64 == sizeof src2 && memcmp(dst, src2, sizeof src2) == 0 && g_hook_wvm_hits == 0,
+                      "hooked NtWow64WVM64 st=0x%08lx hits=%ld", (unsigned long)st, g_hook_wvm_hits);
+                st = pRvm64(GetCurrentProcess(), (ULONGLONG)(ULONG_PTR)dst, out2, sizeof out2, &got64);
+                CHECK(st == 0 && got64 == sizeof out2 && memcmp(out2, src2, sizeof out2) == 0 && g_hook_rvm_hits == 0,
+                      "hooked NtWow64RVM64 st=0x%08lx hits=%ld", (unsigned long)st, g_hook_rvm_hits);
+                st = pGnsi64(0 /* SystemBasicInformation */, sbi, sizeof sbi, &sbi_ret);
+                CHECK(st == 0 && sbi_ret == sizeof sbi && g_hook_gnsi_hits == 0,
+                      "hooked NtWow64GetNativeSystemInformation st=0x%08lx ret=%lu hits=%ld",
+                      (unsigned long)st, (unsigned long)sbi_ret, g_hook_gnsi_hits);
+            }
+            if (ok_g) restore_jmp32(pGnsi, sav_g);
+            if (ok_w) restore_jmp32((void *)pWvm, sav_w);
+            if (ok_r) restore_jmp32((void *)pRvm, sav_r);
+        }
+    }
+#endif
+
+    typedef LONG (WINAPI *ac_fn)(PSECURITY_DESCRIPTOR, HANDLE, ACCESS_MASK, PGENERIC_MAPPING,
+                                 PPRIVILEGE_SET, PULONG, PACCESS_MASK, PLONG);
+    typedef LONG (WINAPI *acaa_fn)(PUNICODE_STRING, HANDLE, PUNICODE_STRING, PUNICODE_STRING,
+                                   PSECURITY_DESCRIPTOR, ACCESS_MASK, PGENERIC_MAPPING,
+                                   BOOLEAN, PACCESS_MASK, PLONG, PBOOLEAN);
+    typedef LONG (WINAPI *acbtaa_fn)(PUNICODE_STRING, HANDLE, PUNICODE_STRING, PUNICODE_STRING,
+                                     PSECURITY_DESCRIPTOR, PSID, ACCESS_MASK, ULONG, ULONG,
+                                     POBJECT_TYPE_LIST, ULONG, PGENERIC_MAPPING, BOOLEAN,
+                                     PACCESS_MASK, PLONG, PBOOLEAN);
+    typedef LONG (WINAPI *acbtrlaa_fn)(PUNICODE_STRING, HANDLE, PUNICODE_STRING, PUNICODE_STRING,
+                                       PSECURITY_DESCRIPTOR, PSID, ACCESS_MASK, ULONG, ULONG,
+                                       POBJECT_TYPE_LIST, ULONG, PGENERIC_MAPPING, BOOLEAN,
+                                       PACCESS_MASK, PLONG, PBOOLEAN);
+    typedef LONG (WINAPI *acbtrlaah_fn)(PUNICODE_STRING, HANDLE, HANDLE, PUNICODE_STRING, PUNICODE_STRING,
+                                        PSECURITY_DESCRIPTOR, PSID, ACCESS_MASK, ULONG, ULONG,
+                                        POBJECT_TYPE_LIST, ULONG, PGENERIC_MAPPING, BOOLEAN,
+                                        PACCESS_MASK, PLONG, PBOOLEAN);
+    ac_fn       pAC       = (ac_fn)(void *)GetProcAddress(nt, "NtAccessCheck");
+    acaa_fn     pACAA     = (acaa_fn)(void *)GetProcAddress(nt, "NtAccessCheckAndAuditAlarm");
+    acbtaa_fn   pACBTAA   = (acbtaa_fn)(void *)GetProcAddress(nt, "NtAccessCheckByTypeAndAuditAlarm");
+    acbtrlaa_fn pACBTRL   = (acbtrlaa_fn)(void *)GetProcAddress(nt, "NtAccessCheckByTypeResultListAndAuditAlarm");
+    acbtrlaah_fn pACBTRLH = (acbtrlaah_fn)(void *)GetProcAddress(nt, "NtAccessCheckByTypeResultListAndAuditAlarmByHandle");
+    CHECK(pAC && pACAA && pACBTAA && pACBTRL && pACBTRLH, "missing NtAccessCheck* syscalls");
+
+    BYTE world_sid[12] = { 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0 }; /* S-1-1-0 Everyone */
+    SECURITY_DESCRIPTOR sd;
+    CHECK(InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION), "InitSD");
+    CHECK(SetSecurityDescriptorOwner(&sd, world_sid, FALSE), "SetSDOwner");
+    CHECK(SetSecurityDescriptorGroup(&sd, world_sid, FALSE), "SetSDGroup");
+    CHECK(SetSecurityDescriptorDacl(&sd, TRUE, NULL, FALSE), "SetSDDacl");
+
+    GENERIC_MAPPING gm = { 0x1, 0x2, 0x4, 0x7 };
+    GUID obj_guid = { 0x12345678u, 0x1234u, 0x5678u, { 1, 2, 3, 4, 5, 6, 7, 8 } };
+    OBJECT_TYPE_LIST otl = { 0, 0, &obj_guid };
+
+    CHECK(ImpersonateSelf(SecurityImpersonation), "ImpersonateSelf: %lu", GetLastError());
+    HANDLE htok = NULL;
+    CHECK(OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &htok) && htok != NULL,
+          "OpenThreadToken: %lu", GetLastError());
+
+    ACCESS_MASK granted = 0;
+    LONG acc_st = -1;
+    BOOLEAN on_close = TRUE;
+    LONG st = pACAA(NULL, NULL, NULL, NULL, &sd, 0x1, &gm, FALSE, &granted, &acc_st, &on_close);
+    CHECK(st == 0 && acc_st == 0 && granted == 0x1 && !on_close,
+          "NtAccessCheckAndAuditAlarm st=0x%08lx acc=0x%08lx gr=0x%lx oc=%u",
+          (unsigned long)st, (unsigned long)acc_st, (unsigned long)granted, (unsigned)on_close);
+
+    granted = 0; acc_st = -1; on_close = TRUE;
+    st = pACBTAA(NULL, NULL, NULL, NULL, &sd, NULL, 0x1, 0, 0, &otl, 1, &gm, FALSE, &granted, &acc_st, &on_close);
+    CHECK(st == 0 && acc_st == 0 && granted == 0x1 && !on_close,
+          "NtAccessCheckByTypeAndAuditAlarm st=0x%08lx acc=0x%08lx gr=0x%lx oc=%u",
+          (unsigned long)st, (unsigned long)acc_st, (unsigned long)granted, (unsigned)on_close);
+
+    granted = 0; acc_st = -1; on_close = TRUE;
+    st = pACBTRL(NULL, NULL, NULL, NULL, &sd, NULL, 0x1, 0, 0, &otl, 1, &gm, FALSE, &granted, &acc_st, &on_close);
+    CHECK(st == 0 && acc_st == 0 && granted == 0x1 && !on_close,
+          "NtAccessCheckByTypeResultListAndAuditAlarm st=0x%08lx acc=0x%08lx gr=0x%lx oc=%u",
+          (unsigned long)st, (unsigned long)acc_st, (unsigned long)granted, (unsigned)on_close);
+
+    granted = 0; acc_st = -1; on_close = TRUE;
+    st = pACBTRLH(NULL, NULL, htok, NULL, NULL, &sd, NULL, 0x1, 0, 0, &otl, 1, &gm, FALSE, &granted, &acc_st, &on_close);
+    CHECK(st == 0 && acc_st == 0 && granted == 0x1 && !on_close,
+          "NtAccessCheckByTypeResultListAndAuditAlarmByHandle st=0x%08lx acc=0x%08lx gr=0x%lx oc=%u",
+          (unsigned long)st, (unsigned long)acc_st, (unsigned long)granted, (unsigned)on_close);
+
+    /* Security negative checks: bad guest pointers still fail STATUS_ACCESS_VIOLATION */
+    st = pACAA(NULL, NULL, NULL, NULL, &sd, 0x1, &gm, FALSE, &granted, &acc_st, (PBOOLEAN)bad_ptr);
+    CHECK(st == (LONG)0xC0000005L, "NtAccessCheckAndAuditAlarm bad on_close st=0x%08lx", (unsigned long)st);
+    st = pAC(&sd, htok, 0x1, &gm, (PPRIVILEGE_SET)bad_ptr, (PULONG)bad_ptr, &granted, &acc_st);
+    CHECK(st == (LONG)0xC0000005L, "NtAccessCheck bad privlen st=0x%08lx", (unsigned long)st);
+
+    if (htok) CloseHandle(htok);
+    RevertToSelf();
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -686,6 +879,7 @@ int main(void)
 #ifndef _WIN64
     test_fault_watermark_and_arg_guard();
 #endif
+    test_sysstack_nested_probes();
 
     CloseHandle(g_ev); CloseHandle(g_port); CloseHandle(g_landed_ev);
     CloseHandle(g_apc_ev1); CloseHandle(g_apc_ev2); CloseHandle(g_apc_done_ev);

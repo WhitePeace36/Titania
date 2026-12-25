@@ -12848,4 +12848,9 @@ src/instrcb.cpp                      ^test_p2_rwp29a_i386_wait_ctx_1440\b
 src/seh32.cpp                        ^test_p2_rwp29a_i386_wait_ctx_1440\b
 src/sync.cpp                         ^test_p2_rwp29a_i386_wait_ctx_1440\b
 src/fiber.cpp                        ^test_p2_rwp29a_i386_wait_ctx_1440\b
+src/ntdll.cpp                        ^test_p2_rwp29a_i386_wait_ctx_1440\b
+src/ntdll_syscalls_ext.cpp           ^test_p2_rwp29a_i386_wait_ctx_1440\b
+src/security_access.cpp              ^test_p2_rwp29a_i386_wait_ctx_1440\b
+src/ntdll_sec_syscalls.cpp           ^test_p2_rwp29a_i386_wait_ctx_1440\b
+src/loader.cpp                       ^test_p2_rwp29a_i386_wait_ctx_1440\b
 tests/test_p2_rwp29a_i386_wait_ctx_1440.c ^test_p2_rwp29a_i386_wait_ctx_1440\b
