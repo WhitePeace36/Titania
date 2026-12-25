@@ -2441,10 +2441,24 @@ static HRESULT agile_marshal_to_stream(const GUID &iid, tt::IUnknown *obj, IStre
     IStream_ *s = nullptr;
     HRESULT hr = cs(nullptr, TRUE, &s);
     if (hr < 0 || !s) return hr < 0 ? hr : E_OUTOFMEMORY;
+    tt::CallRefs refs;
+    refs.hold(s);
     hr = cm(s, iid, obj, 3 /* MSHCTX_INPROC */, nullptr, 1 /* MSHLFLAGS_TABLESTRONG */);
-    if (hr < 0) { s->Release(); return hr; }
+    if (hr < 0) return hr;
+    refs.give(s);
     *out_st = s;
     return S_OK;
+}
+
+static void agile_release_stream(void *p)
+{
+    auto *st = static_cast<IStream_ *>(p);
+    if (!st) return;
+    tt::CallRefs refs;
+    refs.hold(st);
+    st->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
+    auto crmd = agile_ole32<HRESULT (WINAPI *)(IStream_ *)>("CoReleaseMarshalData");
+    if (crmd) crmd(st);
 }
 
 struct AgileMarshalCtxArg {
@@ -2469,16 +2483,9 @@ static HRESULT WINAPI agile_release_ctx_cb(void *p)
     tt::IUnknown *o = a->obj;
     a->stream = nullptr;
     a->obj = nullptr;
-    if (st) {
-        st->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
-        auto crmd = agile_ole32<HRESULT (WINAPI *)(IStream_ *)>("CoReleaseMarshalData");
-        if (crmd) crmd(st);
-        st->Release();
-    }
-    if (o) {
-        tt::AppCall app;
-        o->Release();
-    }
+    tt::CallRefs refs;
+    if (o) refs.hold(o, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
+    if (st) agile_release_stream(st);
     return S_OK;
 }
 
@@ -2514,23 +2521,37 @@ struct AgileRef final : IAgileReference_ {
         return (HRESULT)0x80004002;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    static void unwind_marshaling(void *p)
+    {
+        auto *self = static_cast<AgileRef *>(p);
+        if (!self) return;
+        {
+            tt::ScopedLock l(self->mu);
+            self->marshaling = false;
+            pthread_cond_broadcast(&self->cv);
+        }
+        if (!tt_unwind_ending) self->Release();
+    }
+
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
         if (!r) {
             AgileReleaseCtxArg arg = { stream, obj };
+            IContextCallback_s *ctx = origin_ctx;
+            bool agile = is_agile;
             stream = nullptr;
             obj = nullptr;
-            IContextCallback_s *ctx = origin_ctx;
             origin_ctx = nullptr;
-            if ((arg.stream || arg.obj) && ctx && !is_agile) {
+            delete this;
+            tt::CallRefs refs;
+            if (ctx) refs.hold(ctx, [](void *p) { tt::com_release_safe(static_cast<IContextCallback_s *>(p)); });
+            if ((arg.stream || arg.obj) && ctx && !agile) {
                 HRESULT chr = ctx->ContextCallback(agile_release_ctx_cb, &arg, &IID_IContextCallback_s, 5, nullptr);
                 if (chr < 0 && (arg.stream || arg.obj)) agile_release_ctx_cb(&arg);
             } else if (arg.stream || arg.obj) {
                 agile_release_ctx_cb(&arg);
             }
-            if (ctx) ctx->Release();
-            delete this;
         }
         return (ULONG)r;
     }
@@ -2544,6 +2565,7 @@ struct AgileRef final : IAgileReference_ {
         long cur_apt = tt_com_apartment();
         if (cur_apt < 0) return (HRESULT)0x800401F0; /* CO_E_NOTINITIALIZED */
         if (is_agile) {
+            if (!obj || !tt_probe_com_slots(obj, { 0 }, false)) return E_FAIL;
             tt::AppCall app;
             return obj->QueryInterface(local_iid, out);
         }
@@ -2551,18 +2573,23 @@ struct AgileRef final : IAgileReference_ {
         DWORD cur_tid = tt_current() ? tt_current()->tid : 0;
         if (options == 1 /* AGILEREFERENCE_DELAYEDMARSHAL */ && cur_tid == origin_tid && cur_apt == origin_apt && obj) {
             /* Origin thread/apartment: return directly without waiting on cross-thread marshaling (avoids STA deadlock). */
+            if (!tt_probe_com_slots(obj, { 0 }, false)) return E_FAIL;
             tt::AppCall app;
             return obj->QueryInterface(local_iid, out);
         }
 
+        tt_undo_left();
         IStream_ *clone = nullptr;
         bool need_marshal = false;
+        tt::UnwindUndo marshal_undo(nullptr, unwind_marshaling, /*at_end=*/true);
         {
             tt::ScopedLock l(mu);
             while (marshaling) pthread_cond_wait(&cv, &mu);
             if (!stream) {
                 if (!obj) return (HRESULT)0x8000FFFF;
                 marshaling = true;
+                AddRef();
+                marshal_undo.held(this);
                 need_marshal = true;
             } else {
                 HRESULT chr = stream->Clone(&clone);
@@ -2574,22 +2601,30 @@ struct AgileRef final : IAgileReference_ {
             HRESULT mhr = origin_ctx
                 ? origin_ctx->ContextCallback(agile_marshal_ctx_cb, &marg, &IID_IContextCallback_s, 5, nullptr)
                 : agile_marshal_to_stream(origin_iid, obj, &marg.stream);
+            IStream_ *drop_extra = nullptr;
             {
                 tt::ScopedLock l(mu);
                 if (mhr >= 0 && marg.stream) {
-                    stream = marg.stream;
+                    if (!stream) stream = marg.stream;
+                    else drop_extra = marg.stream;
                     mhr = stream->Clone(&clone);
                 }
                 marshaling = false;
+                marshal_undo.end();
                 pthread_cond_broadcast(&cv);
             }
-            if (mhr < 0 || !clone) return mhr < 0 ? mhr : E_OUTOFMEMORY;
+            if (drop_extra) agile_release_stream(drop_extra);
+            Release();
+            if (mhr < 0 || !clone) {
+                if (clone) clone->Release();
+                return mhr < 0 ? mhr : E_OUTOFMEMORY;
+            }
         }
+        tt::CallRefs refs;
+        refs.hold(clone);
         clone->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
         auto cu = agile_ole32<HRESULT (WINAPI *)(IStream_ *, const GUID &, void **)>("CoUnmarshalInterface");
-        HRESULT hr = cu ? cu(clone, local_iid, out) : (HRESULT)0x8000FFFF;
-        clone->Release();
-        return hr;
+        return cu ? cu(clone, local_iid, out) : (HRESULT)0x8000FFFF;
     }
 };
 }
@@ -2602,6 +2637,7 @@ static WINAPI HRESULT tt_RoGetAgileReference(int options, const GUID *iid, tt::I
     long apt = tt_com_apartment();
     if (apt < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
     if (options != 0 /* AGILEREFERENCE_DEFAULT */ && options != 1 /* AGILEREFERENCE_DELAYEDMARSHAL */) return E_INVALIDARG_;
+    tt::CallRefs refs;
     void *probe = nullptr;
     HRESULT qhr;
     {
@@ -2610,6 +2646,7 @@ static WINAPI HRESULT tt_RoGetAgileReference(int options, const GUID *iid, tt::I
     }
     if (qhr < 0 || !probe || !tt_probe_com_iface(probe, 3, true)) return (HRESULT)0x80004002;   /* E_NOINTERFACE */
     tt::IUnknown *obj = (tt::IUnknown *)probe;
+    refs.hold(obj, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
     void *no_marshal = nullptr;
     HRESULT nm_hr;
     {
@@ -2617,14 +2654,7 @@ static WINAPI HRESULT tt_RoGetAgileReference(int options, const GUID *iid, tt::I
         nm_hr = unk->QueryInterface(IID_INoMarshal_s, &no_marshal);
     }
     if (nm_hr >= 0 && no_marshal) {
-        if (tt_probe_com_iface(no_marshal, 3, true)) {
-            tt::AppCall app;
-            ((tt::IUnknown *)no_marshal)->Release();
-        }
-        {
-            tt::AppCall app;
-            obj->Release();
-        }
+        tt::com_release_safe(static_cast<tt::IUnknown *>(no_marshal));
         return (HRESULT)0x80004021;   /* CO_E_NOT_SUPPORTED */
     }
     bool is_agile = false;
@@ -2636,10 +2666,7 @@ static WINAPI HRESULT tt_RoGetAgileReference(int options, const GUID *iid, tt::I
     }
     if (ag_hr >= 0 && agile_p) {
         is_agile = true;
-        if (tt_probe_com_iface(agile_p, 3, true)) {
-            tt::AppCall app;
-            ((tt::IUnknown *)agile_p)->Release();
-        }
+        tt::com_release_safe(static_cast<tt::IUnknown *>(agile_p));
     }
     IContextCallback_s *ctx = nullptr;
     IStream_ *stream = nullptr;
@@ -2647,27 +2674,21 @@ static WINAPI HRESULT tt_RoGetAgileReference(int options, const GUID *iid, tt::I
     if (!is_agile) {
         auto cgoc = agile_ole32<HRESULT (WINAPI *)(const GUID *, void **)>("CoGetObjectContext");
         if (cgoc) cgoc(&IID_IContextCallback_s, (void **)&ctx);
+        if (ctx) refs.hold(ctx, [](void *p) { tt::com_release_safe(static_cast<IContextCallback_s *>(p)); });
         if (options == 0 /* AGILEREFERENCE_DEFAULT */) {
             HRESULT mhr = agile_marshal_to_stream(local_iid, obj, &stream);
-            {
-                tt::AppCall app;
-                obj->Release();
-            }
-            if (mhr < 0 || !stream) {
-                if (ctx) ctx->Release();
-                return mhr < 0 ? mhr : E_OUTOFMEMORY;
-            }
+            if (stream) refs.hold(stream, agile_release_stream);
+            refs.undo(obj);
+            if (mhr < 0 || !stream) return mhr < 0 ? mhr : E_OUTOFMEMORY;
             held_obj = nullptr;
         }
     }
     DWORD tid = tt_current() ? tt_current()->tid : 0;
     AgileRef *ref = new (std::nothrow) AgileRef(held_obj, stream, ctx, local_iid, apt, tid, is_agile, options);
-    if (!ref) {
-        AgileReleaseCtxArg arg = { stream, held_obj };
-        agile_release_ctx_cb(&arg);
-        if (ctx) ctx->Release();
-        return (HRESULT)0x8007000E;
-    }
+    if (!ref) return (HRESULT)0x8007000E;
+    if (held_obj) refs.give(held_obj);
+    if (stream) refs.give(stream);
+    if (ctx) refs.give(ctx);
     *out = static_cast<IAgileReference_ *>(ref);
     return 0;
 }
@@ -5199,23 +5220,23 @@ public:
         GUID g = {};
         memcpy(&g, piid, sizeof(GUID));
         if (g == IID_IUnknown || g == IID_IDispatch_acc || g == IID_IAccessible_acc) {
-            *out = static_cast<IAccessible_acc *>(this);
             AddRef();
+            *out = static_cast<IAccessible_acc *>(this);
             return S_OK;
         }
         if (g == IID_IOleWindow_acc) {
-            *out = static_cast<IOleWindow_acc *>(&ole_win_);
             AddRef();
+            *out = static_cast<IOleWindow_acc *>(&ole_win_);
             return S_OK;
         }
         if (g == IID_IEnumVARIANT_acc) {
-            *out = static_cast<IEnumVARIANT_acc *>(&enum_var_);
             AddRef();
+            *out = static_cast<IEnumVARIANT_acc *>(&enum_var_);
             return S_OK;
         }
         if (g == IID_IServiceProvider_acc) {
-            *out = static_cast<IServiceProvider_acc *>(&svc_prov_);
             AddRef();
+            *out = static_cast<IServiceProvider_acc *>(&svc_prov_);
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -5739,13 +5760,13 @@ public:
         GUID g = {};
         memcpy(&g, piid, sizeof(GUID));
         if (g == IID_IUnknown || g == IID_IDispatch_acc || g == IID_IAccessible_acc) {
-            *out = static_cast<IAccessible_acc *>(this);
             AddRef();
+            *out = static_cast<IAccessible_acc *>(this);
             return S_OK;
         }
         if (g == IID_IServiceProvider_acc) {
-            *out = static_cast<IServiceProvider_acc *>(&svc_prov_);
             AddRef();
+            *out = static_cast<IServiceProvider_acc *>(&svc_prov_);
             return S_OK;
         }
         if (!inner_ || !tt_probe_com_slots(inner_, { 0 }, false)) return E_NOINTERFACE;

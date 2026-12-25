@@ -822,43 +822,43 @@ public:
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG_;
         GUID g = *piid;
         if (g == IID_IUnknown || g == IID_IPersistSerializedPropStorage_ || g == IID_IPersistSerializedPropStorage2) {
-            *out = static_cast<IPersistSerializedPropStorage2 *>(&serialized_iface_);
             AddRef();
+            *out = static_cast<IPersistSerializedPropStorage2 *>(&serialized_iface_);
             return S_OK;
         }
         if (g == IID_IPropertyStore_ || g == IID_IPropertyStoreCache_) {
-            *out = static_cast<IPropertyStoreCache_ *>(this);
             AddRef();
+            *out = static_cast<IPropertyStoreCache_ *>(this);
             return S_OK;
         }
         if (g == IID_INamedPropertyStore_) {
-            *out = static_cast<INamedPropertyStore_ *>(&named_iface_);
             AddRef();
+            *out = static_cast<INamedPropertyStore_ *>(&named_iface_);
             return S_OK;
         }
         if (g == IID_IPersistStream_ps) {
-            *out = static_cast<IPersistStream_ps *>(&persist_stream_iface_);
             AddRef();
+            *out = static_cast<IPersistStream_ps *>(&persist_stream_iface_);
             return S_OK;
         }
         if (g == IID_IPropertyStoreCapabilities) {
-            *out = static_cast<IPropertyStoreCapabilities *>(&caps_iface_);
             AddRef();
+            *out = static_cast<IPropertyStoreCapabilities *>(&caps_iface_);
             return S_OK;
         }
         if (g == IID_IInitializeWithFile) {
-            *out = static_cast<IInitializeWithFile *>(&init_file_iface_);
             AddRef();
+            *out = static_cast<IInitializeWithFile *>(&init_file_iface_);
             return S_OK;
         }
         if (g == IID_IInitializeWithStream) {
-            *out = static_cast<IInitializeWithStream *>(&init_stream_iface_);
             AddRef();
+            *out = static_cast<IInitializeWithStream *>(&init_stream_iface_);
             return S_OK;
         }
         if (g == IID_IPropertyStoreFactory || g == IID_IDelayedPropertyStoreFactory) {
-            *out = static_cast<IDelayedPropertyStoreFactory *>(&factory_iface_);
             AddRef();
+            *out = static_cast<IDelayedPropertyStoreFactory *>(&factory_iface_);
             return S_OK;
         }
         return tt_com_qi_ftm(static_cast<IPersistSerializedPropStorage2 *>(&serialized_iface_), g, out, true);
@@ -1588,7 +1588,7 @@ public:
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER_;
         GUID g = read_guid(piid);
-        if (g == IID_IUnknown || g == IID_IClassFactory_ps) { *out = static_cast<IClassFactory_ps *>(this); AddRef(); return S_OK; }
+        if (g == IID_IUnknown || g == IID_IClassFactory_ps) { AddRef(); *out = static_cast<IClassFactory_ps *>(this); return S_OK; }
         return E_NOINTERFACE_;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -1600,13 +1600,14 @@ public:
     }
     HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID *riid, void **out) override
     {
-        if (!out) return E_POINTER_;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER_;
         *out = nullptr;
         if (outer) return CLASS_E_NOAGGREGATION_;
-        if (!riid) return E_INVALIDARG_;
+        if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
+        GUID g = read_guid(riid);
         MemoryPropertyStore *s = new (std::nothrow) MemoryPropertyStore();
         if (!s) return E_OUTOFMEMORY_;
-        HRESULT hr = s->QueryInterface(*riid, out);
+        HRESULT hr = s->QueryInterface(g, out);
         s->Release();
         return hr;
     }
@@ -3341,8 +3342,8 @@ public:
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG_;
         if (*piid == IID_IUnknown || *piid == IID_IPropertyEnumType || *piid == IID_IPropertyEnumType2) {
-            *out = static_cast<IPropertyEnumType2 *>(this);
             AddRef();
+            *out = static_cast<IPropertyEnumType2 *>(this);
             return S_OK;
         }
         return E_NOINTERFACE_;
@@ -3457,8 +3458,8 @@ public:
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG_;
         if (*piid == IID_IUnknown || *piid == IID_IPropertyEnumTypeList) {
-            *out = static_cast<IPropertyEnumTypeList *>(this);
             AddRef();
+            *out = static_cast<IPropertyEnumTypeList *>(this);
             return S_OK;
         }
         return E_NOINTERFACE_;
@@ -3601,23 +3602,23 @@ public:
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG_;
         GUID g = *piid;
         if (g == IID_IUnknown || g == IID_IPropertyDescription_ || g == IID_IPropertyDescription2_) {
-            *out = static_cast<IPropertyDescription2_ *>(this);
             AddRef();
+            *out = static_cast<IPropertyDescription2_ *>(this);
             return S_OK;
         }
         if (g == IID_IPropertyDescriptionSearchInfo) {
-            *out = static_cast<IPropertyDescriptionSearchInfo *>(&search_info_);
             AddRef();
+            *out = static_cast<IPropertyDescriptionSearchInfo *>(&search_info_);
             return S_OK;
         }
         if (g == IID_IPropertyDescriptionAliasInfo) {
-            *out = static_cast<IPropertyDescriptionAliasInfo *>(&alias_info_);
             AddRef();
+            *out = static_cast<IPropertyDescriptionAliasInfo *>(&alias_info_);
             return S_OK;
         }
         if (g == IID_IPropertyDescriptionRelatedPropertyInfo) {
-            *out = static_cast<IPropertyDescriptionRelatedPropertyInfo *>(&related_info_);
             AddRef();
+            *out = static_cast<IPropertyDescriptionRelatedPropertyInfo *>(&related_info_);
             return S_OK;
         }
         return E_NOINTERFACE_;
@@ -3890,8 +3891,8 @@ public:
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER_;
         GUID g = read_guid(piid);
         if (g == IID_IUnknown || g == IID_IPropertyDescriptionList_) {
-            *out = static_cast<IPropertyDescriptionList_ *>(this);
             AddRef();
+            *out = static_cast<IPropertyDescriptionList_ *>(this);
             return S_OK;
         }
         return E_NOINTERFACE_;
@@ -4121,23 +4122,23 @@ public:
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG_;
         GUID g = *piid;
         if (g == IID_IUnknown || g == IID_IPropertySystem_) {
-            *out = static_cast<IPropertySystem_ *>(this);
             AddRef();
+            *out = static_cast<IPropertySystem_ *>(this);
             return S_OK;
         }
         if (g == IID_IPropertySystemChangeNotify) {
-            *out = static_cast<IPropertySystemChangeNotify *>(&change_notify_);
             AddRef();
+            *out = static_cast<IPropertySystemChangeNotify *>(&change_notify_);
             return S_OK;
         }
         if (g == IID_ICreateObject) {
-            *out = static_cast<ICreateObject *>(&create_object_);
             AddRef();
+            *out = static_cast<ICreateObject *>(&create_object_);
             return S_OK;
         }
         if (g == IID_IPropertyStoreFactory || g == IID_IDelayedPropertyStoreFactory) {
-            *out = static_cast<IDelayedPropertyStoreFactory *>(&store_factory_);
             AddRef();
+            *out = static_cast<IDelayedPropertyStoreFactory *>(&store_factory_);
             return S_OK;
         }
         return tt_com_qi_ftm(this, g, out);
@@ -4225,7 +4226,7 @@ public:
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER_;
         GUID g = read_guid(piid);
-        if (g == IID_IUnknown || g == IID_IClassFactory_ps) { *out = static_cast<IClassFactory_ps *>(this); AddRef(); return S_OK; }
+        if (g == IID_IUnknown || g == IID_IClassFactory_ps) { AddRef(); *out = static_cast<IClassFactory_ps *>(this); return S_OK; }
         return E_NOINTERFACE_;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -4237,13 +4238,14 @@ public:
     }
     HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID *riid, void **out) override
     {
-        if (!out) return E_POINTER_;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER_;
         *out = nullptr;
         if (outer) return CLASS_E_NOAGGREGATION_;
-        if (!riid) return E_INVALIDARG_;
+        if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
+        GUID g = read_guid(riid);
         PropertySystemImpl *ps = new (std::nothrow) PropertySystemImpl();
         if (!ps) return E_OUTOFMEMORY_;
-        HRESULT hr = ps->QueryInterface(*riid, out);
+        HRESULT hr = ps->QueryInterface(g, out);
         ps->Release();
         return hr;
     }
@@ -4252,14 +4254,14 @@ public:
 
 /* IPropertyStore adapter over an IPropertySetStorage (strictly unlocked COM calls) */
 class PropSetStoreAdapter final : public IPropertyStore_ {
+    static constexpr size_t kMaxEnumSets = 65536;
+    static constexpr size_t kMaxEnumKeys = 65536;
+
     LONG refs_ = 1;
     IPropertySetStorage_ps *pss_;
     DWORD mode_;
 
-    static void release_safe(tt::IUnknown *p)
-    {
-        if (tt_probe_com_iface(p, 3, true)) { tt::AppCall app; p->Release(); }
-    }
+    static void release_safe(void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
 
     ~PropSetStoreAdapter()
     {
@@ -4270,17 +4272,16 @@ class PropSetStoreAdapter final : public IPropertyStore_ {
     {
         std::vector<PROPERTYKEY> keys;
         if (!tt_probe_com_iface(pss_, 7, true)) return keys;
+        tt::CallRefs refs;
         IEnumSTATPROPSETSTG_ps *enum_sets = nullptr;
         HRESULT ehr;
         { tt::AppCall app; ehr = pss_->Enum(&enum_sets); }
         if (ehr < 0 || !enum_sets) return keys;
-        if (!tt_probe_com_iface(enum_sets, 4, true)) {
-            release_safe(enum_sets);
-            return keys;
-        }
-        STATPROPSETSTG_ps set_st = {};
-        ULONG got = 0;
-        for (;;) {
+        refs.hold(enum_sets, release_safe);
+        if (!tt_probe_com_iface(enum_sets, 4, true)) return keys;
+        for (size_t set_n = 0; set_n < kMaxEnumSets && keys.size() < kMaxEnumKeys; set_n++) {
+            STATPROPSETSTG_ps set_st = {};
+            ULONG got = 0;
             HRESULT nhr;
             { tt::AppCall app; nhr = enum_sets->Next(1, &set_st, &got); }
             if (nhr != S_OK || got != 1) break;
@@ -4288,15 +4289,17 @@ class PropSetStoreAdapter final : public IPropertyStore_ {
             HRESULT ohr;
             { tt::AppCall app; ohr = pss_->Open(set_st.fmtid, 0x10 /* STGM_READ | STGM_SHARE_EXCLUSIVE */, &pstg); }
             if (ohr >= 0 && pstg) {
+                refs.hold(pstg, release_safe);
                 if (tt_probe_com_iface(pstg, 12, true)) {
                     IEnumSTATPROPSTG_ps *enum_props = nullptr;
                     HRESULT pehr;
                     { tt::AppCall app; pehr = pstg->Enum(&enum_props); }
                     if (pehr >= 0 && enum_props) {
+                        refs.hold(enum_props, release_safe);
                         if (tt_probe_com_iface(enum_props, 4, true)) {
-                            STATPROPSTG_ps prop_st = {};
-                            ULONG pgot = 0;
-                            for (;;) {
+                            for (size_t prop_n = 0; prop_n < kMaxEnumKeys && keys.size() < kMaxEnumKeys; prop_n++) {
+                                STATPROPSTG_ps prop_st = {};
+                                ULONG pgot = 0;
                                 HRESULT pnhr;
                                 { tt::AppCall app; pnhr = enum_props->Next(1, &prop_st, &pgot); }
                                 if (pnhr != S_OK || pgot != 1) break;
@@ -4309,21 +4312,18 @@ class PropSetStoreAdapter final : public IPropertyStore_ {
                                 }
                             }
                         }
-                        release_safe(enum_props);
+                        refs.undo(enum_props);
                     }
                 }
-                release_safe(pstg);
+                refs.undo(pstg);
             }
         }
-        release_safe(enum_sets);
         return keys;
     }
 
 public:
-    PropSetStoreAdapter(IPropertySetStorage_ps *pss, DWORD mode) : pss_(pss), mode_(mode)
-    {
-        if (pss_) { tt::AppCall app; pss_->AddRef(); }
-    }
+    /* Adopts caller's ref on pss so no guest COM call runs inside new. */
+    PropSetStoreAdapter(IPropertySetStorage_ps *pss, DWORD mode) : pss_(pss), mode_(mode) {}
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -4333,8 +4333,8 @@ public:
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER_;
         GUID g = read_guid(piid);
         if (g == IID_IUnknown || g == IID_IPropertyStore_) {
-            *out = static_cast<IPropertyStore_ *>(this);
             AddRef();
+            *out = static_cast<IPropertyStore_ *>(this);
             return S_OK;
         }
         return E_NOINTERFACE_;
@@ -4376,12 +4376,13 @@ public:
         { tt::AppCall app; hr = pss_->Open(k.fmtid, 0x10 /* STGM_READ | STGM_SHARE_EXCLUSIVE */, &pstg); }
         if (hr == STG_E_FILENOTFOUND_) return S_OK;
         if (hr < 0 || !pstg) return hr < 0 ? hr : E_FAIL_;
-        if (!tt_probe_com_iface(pstg, 4, true)) { release_safe(pstg); return E_FAIL_; }
+        tt::CallRefs refs;
+        refs.hold(pstg, release_safe);
+        if (!tt_probe_com_iface(pstg, 4, true)) return E_FAIL_;
         PROPSPEC_ps spec = {};
         spec.ulKind = 1; /* PRSPEC_PROPID */
         spec.propid = k.pid;
         { tt::AppCall app; hr = pstg->ReadMultiple(1, &spec, pv); }
-        release_safe(pstg);
         return (hr == S_FALSE) ? S_OK : hr;
     }
     HRESULT WINAPI SetValue(const PROPERTYKEY *key, const PROPVARIANT *pv) override
@@ -4398,7 +4399,9 @@ public:
             { tt::AppCall app; hr = pss_->Create(k.fmtid, nullptr, 0, open_mode, &pstg); }
         }
         if (hr < 0 || !pstg) return hr < 0 ? hr : E_FAIL_;
-        if (!tt_probe_com_iface(pstg, 10, true)) { release_safe(pstg); return E_FAIL_; }
+        tt::CallRefs refs;
+        refs.hold(pstg, release_safe);
+        if (!tt_probe_com_iface(pstg, 10, true)) return E_FAIL_;
         PROPSPEC_ps spec = {};
         spec.ulKind = 1; /* PRSPEC_PROPID */
         spec.propid = k.pid;
@@ -4410,7 +4413,6 @@ public:
             HRESULT saved = pstg->Commit(0);
             if (saved < 0) hr = saved;
         }
-        release_safe(pstg);
         return hr;
     }
     HRESULT WINAPI Commit() override { return S_OK; }
@@ -4423,18 +4425,18 @@ static WINAPI HRESULT tt_PSCreatePropertyStoreFromPropertySetStorage(tt::IUnknow
     if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
     *ppv = nullptr;
     if (!tt_probe_com_iface(ppss, 3, true) || !riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG_;
+    GUID target = read_guid(riid);
     IPropertySetStorage_ps *pss = nullptr;
     HRESULT hr;
     { tt::AppCall app; hr = ppss->QueryInterface(IID_IPropertySetStorage_ps, (void **)&pss); }
     if (hr < 0 || !pss) return hr < 0 ? hr : E_NOINTERFACE_;
     if (!tt_probe_com_iface(pss, 7, true)) {
-        if (tt_probe_com_iface(pss, 3, true)) { tt::AppCall app; pss->Release(); }
+        tt::com_release_safe(pss);
         return E_INVALIDARG_;
     }
     PropSetStoreAdapter *store = new (std::nothrow) PropSetStoreAdapter(pss, grfMode);
-    { tt::AppCall app; pss->Release(); }
-    if (!store) return E_OUTOFMEMORY_;
-    hr = store->QueryInterface(*riid, ppv);
+    if (!store) { tt::com_release_safe(pss); return E_OUTOFMEMORY_; }
+    hr = store->QueryInterface(target, ppv);
     store->Release();
     return hr;
 }
@@ -4585,8 +4587,8 @@ public:
         const GUID *piid = tt_refiid_ptr(riid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *ppv = nullptr; return E_POINTER_; }
         if (*piid == IID_IUnknown || *piid == IID_IObjectWithPropertyKey_ps || *piid == IID_IPropertyChange_ps) {
-            *ppv = static_cast<IPropertyChange_ps *>(this);
             AddRef();
+            *ppv = static_cast<IPropertyChange_ps *>(this);
             return S_OK;
         }
         *ppv = nullptr;
@@ -4644,8 +4646,8 @@ public:
         const GUID *piid = tt_refiid_ptr(riid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *ppv = nullptr; return E_POINTER_; }
         if (*piid == IID_IUnknown || *piid == IID_IPropertyChangeArray_ps) {
-            *ppv = static_cast<IPropertyChangeArray_ps *>(this);
             AddRef();
+            *ppv = static_cast<IPropertyChangeArray_ps *>(this);
             return S_OK;
         }
         *ppv = nullptr;

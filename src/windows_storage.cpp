@@ -16,6 +16,7 @@
 #include "util/guest_raise.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/call_refs.h"
 #include "util/unwind_undo.h"
 #include "util/win_dir_rm.h"
 #include "util/win_path.h"
@@ -275,15 +276,15 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
         HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return p->GetIids(c, i); }
         HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return p->GetRuntimeClassName(n); }
         HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
-        HRESULT WINAPI get_Size(uint64_t *v) override { if (!p->inner) return E_FAIL; tt::AppCall app; return p->inner->get_Size(v); }
-        HRESULT WINAPI put_Size(uint64_t v) override { if (!p->inner) return E_FAIL; tt::AppCall app; return p->inner->put_Size(v); }
-        HRESULT WINAPI GetInputStreamAt(uint64_t pos, tt::IInspectable **s) override { if (!p->inner) return E_FAIL; tt::AppCall app; return p->inner->GetInputStreamAt(pos, s); }
-        HRESULT WINAPI GetOutputStreamAt(uint64_t pos, tt::IInspectable **s) override { if (!p->inner) return E_FAIL; tt::AppCall app; return p->inner->GetOutputStreamAt(pos, s); }
-        HRESULT WINAPI get_Position(uint64_t *v) override { if (!p->inner) return E_FAIL; tt::AppCall app; return p->inner->get_Position(v); }
-        HRESULT WINAPI Seek(uint64_t pos) override { if (!p->inner) return E_FAIL; tt::AppCall app; return p->inner->Seek(pos); }
-        HRESULT WINAPI CloneStream(IRandomAccessStream_ **s) override { if (!p->inner) return E_FAIL; tt::AppCall app; return p->inner->CloneStream(s); }
-        HRESULT WINAPI get_CanRead(uint8_t *v) override { if (!p->inner) return E_FAIL; tt::AppCall app; return p->inner->get_CanRead(v); }
-        HRESULT WINAPI get_CanWrite(uint8_t *v) override { if (!p->inner) return E_FAIL; tt::AppCall app; return p->inner->get_CanWrite(v); }
+        HRESULT WINAPI get_Size(uint64_t *v) override { if (!p->inner || !tt_probe_com_slots(p->inner, { 6 }, false)) return E_FAIL; tt::AppCall app; return p->inner->get_Size(v); }
+        HRESULT WINAPI put_Size(uint64_t v) override { if (!p->inner || !tt_probe_com_slots(p->inner, { 7 }, false)) return E_FAIL; tt::AppCall app; return p->inner->put_Size(v); }
+        HRESULT WINAPI GetInputStreamAt(uint64_t pos, tt::IInspectable **s) override { if (!p->inner || !tt_probe_com_slots(p->inner, { 8 }, false)) return E_FAIL; tt::AppCall app; return p->inner->GetInputStreamAt(pos, s); }
+        HRESULT WINAPI GetOutputStreamAt(uint64_t pos, tt::IInspectable **s) override { if (!p->inner || !tt_probe_com_slots(p->inner, { 9 }, false)) return E_FAIL; tt::AppCall app; return p->inner->GetOutputStreamAt(pos, s); }
+        HRESULT WINAPI get_Position(uint64_t *v) override { if (!p->inner || !tt_probe_com_slots(p->inner, { 10 }, false)) return E_FAIL; tt::AppCall app; return p->inner->get_Position(v); }
+        HRESULT WINAPI Seek(uint64_t pos) override { if (!p->inner || !tt_probe_com_slots(p->inner, { 11 }, false)) return E_FAIL; tt::AppCall app; return p->inner->Seek(pos); }
+        HRESULT WINAPI CloneStream(IRandomAccessStream_ **s) override { if (!p->inner || !tt_probe_com_slots(p->inner, { 12 }, false)) return E_FAIL; tt::AppCall app; return p->inner->CloneStream(s); }
+        HRESULT WINAPI get_CanRead(uint8_t *v) override { if (!p->inner || !tt_probe_com_slots(p->inner, { 13 }, false)) return E_FAIL; tt::AppCall app; return p->inner->get_CanRead(v); }
+        HRESULT WINAPI get_CanWrite(uint8_t *v) override { if (!p->inner || !tt_probe_com_slots(p->inner, { 14 }, false)) return E_FAIL; tt::AppCall app; return p->inner->get_CanWrite(v); }
     };
     struct InputTearOff final : IInputStream_ {
         RasWithContentTypeObj *p;
@@ -297,6 +298,7 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
         HRESULT WINAPI ReadAsync(tt::IInspectable *buf, uint32_t count, uint32_t opts, tt::IInspectable **op) override
         {
             if (!p->inner_in) return E_NOINTERFACE;
+            if (!tt_probe_com_slots(p->inner_in, { 6 }, false)) return E_FAIL;
             tt::AppCall app;
             return p->inner_in->ReadAsync(buf, count, opts, op);
         }
@@ -313,12 +315,14 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
         HRESULT WINAPI WriteAsync(tt::IInspectable *buf, tt::IInspectable **op) override
         {
             if (!p->inner_out) return E_NOINTERFACE;
+            if (!tt_probe_com_slots(p->inner_out, { 6 }, false)) return E_FAIL;
             tt::AppCall app;
             return p->inner_out->WriteAsync(buf, op);
         }
         HRESULT WINAPI FlushAsync(tt::IInspectable **op) override
         {
             if (!p->inner_out) return E_NOINTERFACE;
+            if (!tt_probe_com_slots(p->inner_out, { 7 }, false)) return E_FAIL;
             tt::AppCall app;
             return p->inner_out->FlushAsync(op);
         }
@@ -335,6 +339,7 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
         HRESULT WINAPI Close() override
         {
             if (!p->inner_close) return S_OK;
+            if (!tt_probe_com_slots(p->inner_close, { 6 }, false)) return E_FAIL;
             tt::AppCall app;
             return p->inner_close->Close();
         }
@@ -352,20 +357,63 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
     OutputTearOff out_iface;
     ClosableTearOff close_iface;
 
-    RasWithContentTypeObj(IRandomAccessStream_ *ras, std::u16string ct)
-        : inner(ras), content_type(std::move(ct)),
-          ct_iface(this), ras_iface(this), in_iface(this), out_iface(this), close_iface(this)
+    /* Adopts already-acquired refs so no guest COM call runs inside new (no SEH unwind leak). */
+    RasWithContentTypeObj(IRandomAccessStream_ *ras, IInputStream_ *in, IOutputStream_ *out, IClosable_ *cl, std::u16string ct)
+        : inner(ras), inner_in(in), inner_out(out), inner_close(cl), content_type(std::move(ct)),
+          ct_iface(this), ras_iface(this), in_iface(this), out_iface(this), close_iface(this) {}
+
+    static RasWithContentTypeObj *create(IRandomAccessStream_ *ras, std::u16string ct)
     {
-        if (inner) {
-            tt::AppCall app;
-            inner->AddRef();
-            void *p = nullptr;
-            if (SUCCEEDED(inner->QueryInterface(IID_IInputStream, &p))) inner_in = static_cast<IInputStream_ *>(p);
-            p = nullptr;
-            if (SUCCEEDED(inner->QueryInterface(IID_IOutputStream, &p))) inner_out = static_cast<IOutputStream_ *>(p);
-            p = nullptr;
-            if (SUCCEEDED(inner->QueryInterface(IID_IClosable, &p))) inner_close = static_cast<IClosable_ *>(p);
+        tt::CallRefs refs;
+        IRandomAccessStream_ *inner_ref = nullptr;
+        IInputStream_ *in = nullptr;
+        IOutputStream_ *out = nullptr;
+        IClosable_ *cl = nullptr;
+        if (ras) {
+            if (!tt::com_addref_safe(ras)) return nullptr;
+            inner_ref = ras;
+            refs.hold(inner_ref, [](void *x) { tt::com_release_safe(static_cast<IRandomAccessStream_ *>(x)); });
+            if (tt_probe_com_slots(ras, { 0 }, false)) {
+                void *p = nullptr;
+                HRESULT hr;
+                { tt::AppCall app; hr = ras->QueryInterface(IID_IInputStream, &p); }
+                if (SUCCEEDED(hr) && p) {
+                    if (tt_probe_com_slots(p, { 2 }, false)) {
+                        in = static_cast<IInputStream_ *>(p);
+                        refs.hold(in, [](void *x) { tt::com_release_safe(static_cast<IInputStream_ *>(x)); });
+                    } else {
+                        tt::com_release_safe(static_cast<tt::IUnknown *>(p));
+                    }
+                }
+                p = nullptr;
+                { tt::AppCall app; hr = ras->QueryInterface(IID_IOutputStream, &p); }
+                if (SUCCEEDED(hr) && p) {
+                    if (tt_probe_com_slots(p, { 2 }, false)) {
+                        out = static_cast<IOutputStream_ *>(p);
+                        refs.hold(out, [](void *x) { tt::com_release_safe(static_cast<IOutputStream_ *>(x)); });
+                    } else {
+                        tt::com_release_safe(static_cast<tt::IUnknown *>(p));
+                    }
+                }
+                p = nullptr;
+                { tt::AppCall app; hr = ras->QueryInterface(IID_IClosable, &p); }
+                if (SUCCEEDED(hr) && p) {
+                    if (tt_probe_com_slots(p, { 2 }, false)) {
+                        cl = static_cast<IClosable_ *>(p);
+                        refs.hold(cl, [](void *x) { tt::com_release_safe(static_cast<IClosable_ *>(x)); });
+                    } else {
+                        tt::com_release_safe(static_cast<tt::IUnknown *>(p));
+                    }
+                }
+            }
         }
+        auto *obj = new (std::nothrow) RasWithContentTypeObj(inner_ref, in, out, cl, std::move(ct));
+        if (!obj) return nullptr;
+        if (cl) refs.give(cl);
+        if (out) refs.give(out);
+        if (in) refs.give(in);
+        if (inner_ref) refs.give(inner_ref);
+        return obj;
     }
     ~RasWithContentTypeObj()
     {
@@ -951,14 +999,12 @@ struct RandomAccessStreamRefObj final : IRandomAccessStreamReference_ {
     std::u16string content_type;
     HRESULT deferred_err = S_OK;
 
+    /* Adopts caller's ref on s */
     RandomAccessStreamRefObj(IRandomAccessStream_ *s, std::u16string ct)
-        : stream(s), content_type(std::move(ct))
-    {
-        if (stream) { tt::AppCall app; stream->AddRef(); }
-    }
+        : stream(s), content_type(std::move(ct)) {}
     RandomAccessStreamRefObj(std::u16string path, std::u16string ct, HRESULT err = S_OK)
         : file_path(std::move(path)), content_type(std::move(ct)), deferred_err(err) {}
-    ~RandomAccessStreamRefObj() { if (stream) { tt::AppCall app; stream->Release(); } }
+    ~RandomAccessStreamRefObj() { tt::com_release_safe(stream); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1003,14 +1049,19 @@ struct RandomAccessStreamRefObj final : IRandomAccessStreamReference_ {
             *op = new (std::nothrow) CompletedOpenReadOp(nullptr, deferred_err);
             return *op ? S_OK : E_OUTOFMEMORY;
         }
+        tt::CallRefs refs;
         IRandomAccessStream_ *opened = nullptr;
         if (stream) {
             HRESULT hr = E_FAIL;
-            { tt::AppCall app; hr = stream->CloneStream(&opened); }
-            if (FAILED(hr) || !opened) {
-                opened = stream;
-                { tt::AppCall app; opened->AddRef(); }
+            if (tt_probe_com_slots(stream, { 12 }, false)) {
+                tt::AppCall app;
+                hr = stream->CloneStream(&opened);
             }
+            if (FAILED(hr) || !opened) {
+                if (!tt::com_addref_safe(stream)) return E_FAIL;
+                opened = stream;
+            }
+            refs.hold(opened, [](void *x) { tt::com_release_safe(static_cast<IRandomAccessStream_ *>(x)); });
         } else if (!file_path.empty()) {
             auto create_on_file = (HRESULT (WINAPI *)(const WCHAR *, DWORD, const GUID *, void **))
                 tt_builtin_lookup("shcore", "CreateRandomAccessStreamOnFile");
@@ -1024,11 +1075,12 @@ struct RandomAccessStreamRefObj final : IRandomAccessStreamReference_ {
                 *op = new (std::nothrow) CompletedOpenReadOp(nullptr, FAILED(hr) ? hr : E_FAIL);
                 return *op ? S_OK : E_OUTOFMEMORY;
             }
+            refs.hold(opened, [](void *x) { tt::com_release_safe(static_cast<IRandomAccessStream_ *>(x)); });
         } else {
             return E_FAIL;
         }
-        auto *wrapped = new (std::nothrow) RasWithContentTypeObj(opened, content_type);
-        { tt::AppCall app; opened->Release(); }
+        auto *wrapped = RasWithContentTypeObj::create(opened, content_type);
+        refs.undo(opened);
         if (!wrapped) return E_OUTOFMEMORY;
         *op = new (std::nothrow) CompletedOpenReadOp(wrapped);
         wrapped->Release();
@@ -1178,8 +1230,7 @@ struct RasRefFactory final : tt::IActivationFactory {
             if (FAILED(hr)) return hr;
             if (!ras) return E_NOINTERFACE;
             auto *obj = new (std::nothrow) RandomAccessStreamRefObj(ras, u"application/octet-stream");
-            { tt::AppCall app; ras->Release(); }
-            if (!obj) return E_OUTOFMEMORY;
+            if (!obj) { tt::com_release_safe(ras); return E_OUTOFMEMORY; }
             if (!tt_poke_copy(out, &obj, sizeof(obj))) {
                 obj->Release();
                 tt_raise_guest_fault(true);

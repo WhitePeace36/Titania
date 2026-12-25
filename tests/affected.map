@@ -13579,3 +13579,9 @@ src/msi_api.cpp                      ^test_h13_w9b1_msi_p0_1440\b
 src/msi_remote.cpp                   ^test_h13_w9b1_msi_p0_1440\b
 src/msi_rollback.cpp                 ^test_h13_w9b1_msi_p0_1440\b
 tests/test_h13_w9b1_msi_p0_1440.c    ^test_h13_w9b1_msi_p0_1440\b
+# test_h13_w9b2_url_sh_1440: Hunt-13 Wave 9B-2 (H13W-3, H13W-4, H13W-8, H13W-11, H13W-12, H13W-14, H13W-15)
+src/urlmon.cpp                       ^test_h13_w9b2_url_sh_1440\b
+src/shell_ext.cpp                    ^test_h13_w9b2_url_sh_1440\b
+src/windows_storage.cpp              ^test_h13_w9b2_url_sh_1440\b
+src/propsys.cpp                      ^test_h13_w9b2_url_sh_1440\b
+tests/test_h13_w9b2_url_sh_1440.c    ^test_h13_w9b2_url_sh_1440\b
