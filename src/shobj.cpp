@@ -417,7 +417,7 @@ void ns_release(int fd, const char *path)
  * (owner_alive) and, if not, takes over the very word it saw (compare-and-swap, so of two lockers only one does).
  * The state words are each whole then; a change the dead owner had begun may be half done, as with the robust
  * mutex before. The tid is cached per thread (a fork child's thread forgets the parent's). */
-constexpr uint32_t TT_PAGE_WAITERS = 0x80000000u, TT_PAGE_TID = 0x3FFFFFFFu;
+constexpr uint32_t TT_PAGE_WAITERS = 0x80000000u, TT_PAGE_LATE = 0x40000000u, TT_PAGE_TID = 0x3FFFFFFFu;
 static __thread uint32_t page_tid;
 static uint32_t page_pid;
 static bool page_test_hooks;   /* TITANIA_TEST_HOOKS=1, read by tt_shobj_named */
@@ -499,27 +499,39 @@ static __attribute__((noinline)) void page_lock_slow(tt_shared_page *pg, uint32_
 {
     uint32_t *w = &pg->lock;
     for (int i = 0; i < 64; i++) {   /* holds are short: a little spin before sleeping */
+        uint32_t cur = __atomic_load_n(w, __ATOMIC_RELAXED);
+        if (cur & (TT_PAGE_WAITERS | TT_PAGE_LATE)) break;   /* don't spin-steal ahead of queued sleepers */
+        if (!cur && __atomic_compare_exchange_n(w, &cur, tid, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
         __builtin_ia32_pause();
-        uint32_t v = 0;
-        if (!__atomic_load_n(w, __ATOMIC_RELAXED) && __atomic_compare_exchange_n(w, &v, tid, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
     }
-    uint32_t suspect = 0, waits = 0;   /* the word being timed; >=50 ms probes in a row that saw it */
-    int64_t next_check_ns = 0;
+    uint32_t suspect = 0, waits = 0;   /* the owner tid (or handoff word) being timed; >=50 ms probes in a row */
+    int64_t next_check_ns = 0, wait_start_ns = 0;
+    bool slept = false;
     for (;;) {
         uint32_t v = __atomic_load_n(w, __ATOMIC_RELAXED);
-        if (!v) {   /* (others may sleep: keep the waiters bit) */
-            if (__atomic_compare_exchange_n(w, &v, tid | TT_PAGE_WAITERS, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
-            continue;
-        }
-        if (!(v & TT_PAGE_WAITERS)) {
-            if (!__atomic_compare_exchange_n(w, &v, v | TT_PAGE_WAITERS, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) continue;
-            v |= TT_PAGE_WAITERS;
+        if (!(v & TT_PAGE_TID)) {   /* unlocked: 0, or WAITERS|LATE handoff reserved for a woken sleeper */
+            if (slept || !(v & TT_PAGE_LATE)) {
+                /* (others may sleep: keep the waiters bit; clear LATE once claimed) */
+                if (__atomic_compare_exchange_n(w, &v, tid | TT_PAGE_WAITERS, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+                continue;
+            }
         }
         int64_t now = shobj_mono_ns();
-        if (suspect != v) {
-            suspect = v;
+        if (!wait_start_ns) wait_start_ns = now;
+        if (v & TT_PAGE_TID) {
+            /* arm LATE only after a sleeper has genuinely been starved (>= 1 ms) to avoid 16-thread convoys */
+            uint32_t want = TT_PAGE_WAITERS | (slept && now - wait_start_ns >= 1000000LL ? TT_PAGE_LATE : 0u);
+            if ((v & want) != want) {
+                if (!__atomic_compare_exchange_n(w, &v, v | want, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) continue;
+                v |= want;
+            }
+        }
+        uint32_t key = (v & TT_PAGE_TID) ? (v & TT_PAGE_TID) : v;
+        if (suspect != key) {
+            suspect = key;
             waits = 0;
-            next_check_ns = now + 50000000LL;
+            /* bound handoff wait to 100 us so a woken sleeper preempted/killed before claiming never stalls others */
+            next_check_ns = now + ((v & TT_PAGE_TID) ? 50000000LL : 100000LL);
         }
         if (now < next_check_ns) {
             struct timespec abs = { (time_t)(next_check_ns / 1000000000LL), (long)(next_check_ns % 1000000000LL) };
@@ -532,10 +544,12 @@ static __attribute__((noinline)) void page_lock_slow(tt_shared_page *pg, uint32_
             long fr = syscall(nr, w, FUTEX_WAIT_BITSET, v, &abs, NULL, FUTEX_BITSET_MATCH_ANY);
             int ferr = errno;
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
-            if (fr == 0 || (ferr != ETIMEDOUT && ferr != EINTR)) continue;
+            if (fr == 0) { slept = true; continue; }
+            if (ferr != ETIMEDOUT && ferr != EINTR) continue;
             if (ferr == EINTR && shobj_mono_ns() < next_check_ns) continue;
         }
         if (__atomic_load_n(w, __ATOMIC_RELAXED) != v) continue;
+        if (!(v & TT_PAGE_TID)) { slept = true; continue; }
         waits++;
         next_check_ns = shobj_mono_ns() + 50000000LL;
         bool held_long = waits >= 3;
@@ -551,12 +565,16 @@ static __attribute__((noinline)) void page_lock_slow(tt_shared_page *pg, uint32_
  * reported and left to its holder (with TITANIA_TEST_HOOKS=1 the process exits 97, so a test sees it) */
 static __attribute__((noinline)) void page_unlock_slow(uint32_t *w, uint32_t seen)
 {
-    if ((seen & TT_PAGE_TID) != my_tid()) {
-        tt_log("shobj: page lock %p taken from thread %u by %u\n", (void *)w, my_tid(), seen & TT_PAGE_TID);
-        if (page_test_hooks) _exit(97);
-        return;
+    uint32_t tid = my_tid();
+    for (;;) {
+        if ((seen & TT_PAGE_TID) != tid) {
+            tt_log("shobj: page lock %p taken from thread %u by %u\n", (void *)w, tid, seen & TT_PAGE_TID);
+            if (page_test_hooks) _exit(97);
+            return;
+        }
+        uint32_t next = (seen & TT_PAGE_LATE) ? (TT_PAGE_WAITERS | TT_PAGE_LATE) : 0u;
+        if (__atomic_compare_exchange_n(w, &seen, next, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) break;
     }
-    __atomic_store_n(w, 0, __ATOMIC_RELEASE);
     syscall(SYS_futex, w, FUTEX_WAKE, 1, NULL, NULL, 0);
 }
 static __attribute__((noinline)) void page_die(int ms) { usleep((useconds_t)ms * 1000); _exit(3); }

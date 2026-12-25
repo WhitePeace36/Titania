@@ -12411,3 +12411,14 @@ src/misc.cpp                         ^test_h8_w5c_tz_tp_guid_1440\b
 src/orpc_types.cpp                   ^test_h8_w5c_tz_tp_guid_1440\b
 src/mssign32.cpp                     ^test_h8_w5c_tz_tp_guid_1440\b
 tests/test_h8_w5c_tz_tp_guid_1440.c  ^test_h8_w5c_tz_tp_guid_1440\b
+
+# test_h8_w4a_fair_clk_conpty_1440: Hunt-8 Wave 4A (H8LP-8, H8LP-12, H8P-19, H8E-2, H8S-2, H8-C-7)
+src/shobj.cpp                        ^test_h8_w4a_fair_clk_conpty_1440\b
+src/d3dkmt.cpp                       ^test_h8_w4a_fair_clk_conpty_1440\b
+src/registry.cpp                     ^test_h8_w4a_fair_clk_conpty_1440\b
+src/debugapi.cpp                     ^test_h8_w4a_fair_clk_conpty_1440\b
+src/kernel32_p3_ext.cpp              ^test_h8_w4a_fair_clk_conpty_1440\b
+src/safe_util.cpp                    ^test_h8_w4a_fair_clk_conpty_1440\b
+src/services.cpp                     ^test_h8_w4a_fair_clk_conpty_1440\b
+src/dstorage.cpp                     ^test_h8_w4a_fair_clk_conpty_1440\b
+tests/test_h8_w4a_fair_clk_conpty_1440.c ^test_h8_w4a_fair_clk_conpty_1440\b

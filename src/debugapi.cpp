@@ -40,6 +40,7 @@
  * enters a builtin function ends there: the program runs on to the next breakpoint).
  */
 #include "titania.h"
+#include "nt_due.h"
 #include "util/named_object.h"
 #include "util/nosuspend.h"
 #include "util/sa_copy.h"
@@ -2433,20 +2434,8 @@ static WINAPI NTSTATUS tt_NtWaitForDebugEvent(HANDLE dbg_handle, BOOLEAN alertab
         if (!tt_probe_read_i64((const LONGLONG *)timeout_ptr, &to, &pst)) return pst;
         has_timeout = true;
         uint64_t now = tt_monotonic_100ns();
-        if (to == 0) {
-            end_100ns = now;
-        } else if (to < 0) {
-            uint64_t rel = (uint64_t)(-(to + 1)) + 1;
-            end_100ns = rel > UINT64_MAX - now ? UINT64_MAX : now + rel;
-        } else {
-            uint64_t ft = tt_now_ft100();
-            if ((uint64_t)to <= ft) {
-                end_100ns = now;
-            } else {
-                uint64_t delta = (uint64_t)to - ft;
-                end_100ns = delta > UINT64_MAX - now ? UINT64_MAX : now + delta;
-            }
-        }
+        uint64_t rel = to <= 0 ? tt_due_100ns(to, 0) : tt_kuser_until_100ns((uint64_t)to);
+        end_100ns = rel > UINT64_MAX - now ? UINT64_MAX : now + rel;
     }
     tt::Ref dr;
     debug_object *d = nullptr;
@@ -2454,6 +2443,7 @@ static WINAPI NTSTATUS tt_NtWaitForDebugEvent(HANDLE dbg_handle, BOOLEAN alertab
 
     DBGUI_WAIT_STATE_CHANGE_ out = {};
     NTSTATUS st = wait_dbg_obj(dr.get(), d, end_100ns, has_timeout, alertable != 0, nullptr, false, &out);
+    if (st == DBG_ST_TIMEOUT && has_timeout && to > 0) tt_kuser_reach(to);
     if (st == DBG_ST_SUCCESS) memcpy(state, &out, sizeof out);
     return st;
 }

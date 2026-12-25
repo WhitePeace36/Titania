@@ -328,8 +328,57 @@ struct RegRwLock {
         uint32_t state = 0;
     };
     pthread_mutex_t wr_mu = PTHREAD_MUTEX_INITIALIZER;
+    uint32_t late_readers = 0, late_from = 0, late_end = 0, late_len = 0;
     Stripe stripes[N_STRIPES];
 
+    static constexpr uint32_t LATE_US = 100, OPEN_FACTOR = 8;
+    static uint32_t rw_us()
+    {
+        struct timespec t;
+        clock_gettime(CLOCK_MONOTONIC, &t);
+        return (uint32_t)t.tv_sec * 1000000u + (uint32_t)t.tv_nsec / 1000u;
+    }
+    bool is_late_reader(uint32_t since) const
+    {
+        uint32_t end = __atomic_load_n(&late_end, __ATOMIC_ACQUIRE), now = rw_us();
+        return now - since >= LATE_US && (__atomic_load_n(&late_readers, __ATOMIC_RELAXED) != 0u ||
+               now - end >= OPEN_FACTOR * __atomic_load_n(&late_len, __ATOMIC_RELAXED));
+    }
+    void late_reader_enter()
+    {
+        /* depth >= 2 inside rdlock()'s no-suspend region so Suspend/TerminateThread never strands late_readers */
+        tt_nosuspend_enter();
+        tt_ns_blocked++;
+        if (__atomic_fetch_add(&late_readers, 1u, __ATOMIC_SEQ_CST) == 0u)
+            __atomic_store_n(&late_from, rw_us(), __ATOMIC_RELAXED);
+    }
+    void late_reader_leave()
+    {
+        if (__atomic_fetch_sub(&late_readers, 1u, __ATOMIC_SEQ_CST) == 1u) {
+            uint32_t now = rw_us();
+            __atomic_store_n(&late_len, (uint32_t)std::clamp((int32_t)(now - __atomic_load_n(&late_from, __ATOMIC_RELAXED)), 0, 10000), __ATOMIC_RELAXED);
+            __atomic_store_n(&late_end, now, __ATOMIC_RELEASE);
+            futex_wake_all(&late_readers);
+        }
+        tt_ns_blocked--;
+        tt_nosuspend_leave();
+    }
+    [[gnu::noinline]] void let_late_readers()
+    {
+        for (int i = 0; i < 200; i++) {
+            if (__atomic_load_n(&late_readers, __ATOMIC_ACQUIRE) == 0u) return;
+            __builtin_ia32_pause();
+        }
+        uint32_t v;
+        while ((v = __atomic_load_n(&late_readers, __ATOMIC_ACQUIRE)) != 0u) {
+            tt_nosuspend_enter();
+            tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            long r = syscall(SYS_futex, &late_readers, FUTEX_WAIT_PRIVATE, v, nullptr, nullptr, 0);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+            tt_nosuspend_leave();
+            if (r == 0) break;   /* one wake-up lets this writer proceed (matching gdi_let_late_first) */
+        }
+    }
     [[gnu::noinline]] static void futex_wait_ns(uint32_t *st, uint32_t expected)
     {
         tt_nosuspend_enter();
@@ -344,13 +393,19 @@ struct RegRwLock {
     }
     [[gnu::noinline]] void rdlock_slow(uint32_t *st)
     {
+        uint32_t since = 0;
+        bool late = false;
         for (;;) {
             uint32_t v = __atomic_load_n(st, __ATOMIC_RELAXED);
             if ((v & WRITER_BIT) == 0) {
-                if (__atomic_compare_exchange_n(st, &v, v + 1, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+                if (__atomic_compare_exchange_n(st, &v, v + 1, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                    if (late) late_reader_leave();
                     return;
+                }
                 continue;
             }
+            if (!since) since = (rw_us() - 1u) | 1u;
+            else if (!late && is_late_reader(since)) { late_reader_enter(); late = true; }
             if (!(v & WAITER_BIT)) {
                 if (!__atomic_compare_exchange_n(st, &v, v | WAITER_BIT, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
                     continue;
@@ -381,6 +436,8 @@ struct RegRwLock {
     }
     [[gnu::noinline]] void wrlock()
     {
+        if (__builtin_expect(__atomic_load_n(&late_readers, __ATOMIC_ACQUIRE) != 0u, 0))
+            let_late_readers();
         pthread_mutex_lock(&wr_mu);
         for (uint32_t i = 0; i < N_STRIPES; i++) {
             uint32_t *st = &stripes[i].state;
@@ -400,6 +457,8 @@ struct RegRwLock {
     }
     [[gnu::noinline]] bool trywrlock()
     {
+        if (__builtin_expect(__atomic_load_n(&late_readers, __ATOMIC_ACQUIRE) != 0u, 0))
+            return false;
         if (pthread_mutex_trylock(&wr_mu) != 0) return false;
         for (uint32_t i = 0; i < N_STRIPES; i++) {
             uint32_t *st = &stripes[i].state;
@@ -5478,17 +5537,29 @@ struct EnumCache {
         std::vector<const T *> items;
         uint64_t stamp = 0;
     };
-    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    Slot slots[16];
-    uint64_t clock = 0;
+    struct alignas(64) Shard {
+        pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+        Slot ways[2];
+        uint64_t clock = 0;
+    };
+    Shard shards[16];
 
     const T *at(const TrackedMap<T> &a, const TrackedMap<T> *b, size_t idx, size_t *count = nullptr)
     {
         if (b == &a) b = nullptr;
-        tt::ScopedLock ecl(mu);
+        /* fast path: probing index 0 without count (e.g. checking if a key is empty) avoids locking or building a vector */
+        if (!count && idx == 0 && (!std::is_same_v<T, Value> || a.size() + (b ? b->size() : 0) <= 1)) {
+            if (!b) return a.empty() ? nullptr : &a.begin()->second;
+            if (a.empty()) return b->empty() ? nullptr : &b->begin()->second;
+            if (b->empty()) return &a.begin()->second;
+            return a.begin()->first <= b->begin()->first ? &a.begin()->second : &b->begin()->second;
+        }
         uint64_t ida = a.id, idb = b ? b->id : 0, ga = a.gen, gb = b ? b->gen : 0;
-        Slot *hit = nullptr, *victim = &slots[0], *before = nullptr;
-        for (auto &s : slots) {
+        uint64_t h = ida ^ (idb * 0x9E3779B97F4A7C15ULL);
+        Shard &sh = shards[(h ^ (h >> 4)) & 15u];
+        tt::ScopedLock ecl(sh.mu);
+        Slot *hit = nullptr, *victim = &sh.ways[0], *before = nullptr;
+        for (auto &s : sh.ways) {
             if (s.ida == ida && s.idb == idb && s.ga == ga && s.gb == gb) { hit = &s; break; }
             if (!b && s.ida == ida && !s.idb && s.ga + 1 == ga && a.gone_gen == ga) before = &s;
             if (s.stamp < victim->stamp) victim = &s;
@@ -5499,13 +5570,6 @@ struct EnumCache {
             if (it != before->items.end()) { before->items.erase(it); before->ga = ga; hit = before; }
         }
         if (!hit) {
-            /* fast path: probing index 0 without count (e.g. checking if a key is empty) avoids building a vector */
-            if (!count && idx == 0 && (!std::is_same_v<T, Value> || a.size() + (b ? b->size() : 0) <= 1)) {
-                if (!b) return a.empty() ? nullptr : &a.begin()->second;
-                if (a.empty()) return b->empty() ? nullptr : &b->begin()->second;
-                if (b->empty()) return &a.begin()->second;
-                return a.begin()->first <= b->begin()->first ? &a.begin()->second : &b->begin()->second;
-            }
             hit = victim;
             hit->ida = ida; hit->idb = idb; hit->ga = ga; hit->gb = gb;
             hit->items.clear();
@@ -5525,7 +5589,7 @@ struct EnumCache {
                 }
             }
         }
-        hit->stamp = ++clock;
+        hit->stamp = ++sh.clock;
         if (count) *count = hit->items.size();
         return idx < hit->items.size() ? hit->items[idx] : nullptr;
     }
@@ -5595,11 +5659,15 @@ LONG set_value(HANDLE h, const char16_t *name, DWORD type, const BYTE *data, DWO
     /* the program's data is read before the lock is taken (copy_user says why) */
     Value v; v.name = name ? name_of(name) : u16(); v.type = type;
     if (v.name.size() > 16383) return ERROR_INVALID_PARAMETER;
-    /* the containers below end the process when there is no room: a large value's two copies and its text for the log (two characters a
-     * byte, in a string that grows by doubling) are tried first. shortcut: another thread can take the room meanwhile; fail-able buffers if that is ever seen */
-    if (!TT_64 && len >= 1u << 20) {
-        const size_t n = std::min<size_t>(len, SIZE_MAX / 8);
-        void *volatile room[] = { malloc(4 * n), malloc(2 * n), malloc(n), malloc(n) };   /* (volatile: the compiler leaves them out else) */
+    /* the containers below end the process when there is no room: cap above what a Windows hive can hold (512 MiB;
+     * regf big-data < 1 GiB) and pre-flight the 8x value+log amplification on both x64 and i386. shortcut: another thread
+     * can take the room meanwhile; fail-able buffers if that is ever seen */
+    if (len >= 1u << 20) {
+        constexpr size_t REG_MAX_VAL = 512u << 20;
+        const size_t raw = ansi && is_string_type(type) && (size_t)len <= SIZE_MAX / 2 ? (size_t)len * 2 : (size_t)len;
+        if (len > REG_MAX_VAL || raw > REG_MAX_VAL || raw > SIZE_MAX / 8)
+            return ERROR_NO_SYSTEM_RESOURCES;
+        void *volatile room[] = { malloc(4 * raw), malloc(2 * raw), malloc(raw), malloc(raw) };   /* (volatile: the compiler leaves them out else) */
         const bool ok = room[0] && room[1] && room[2] && room[3];
         for (void *q : room) free(q);
         if (!ok) return ERROR_NO_SYSTEM_RESOURCES;
@@ -5631,7 +5699,7 @@ LONG set_value_sz(HANDLE h, const char16_t *name, DWORD type, const BYTE *data, 
 {
     if (!mem_in(data, len)) return ERROR_NOACCESS;
     size_t unit = ansi ? 1 : 2;
-    if (is_string_type(type) && len >= unit && len % unit == 0) {
+    if (is_string_type(type) && len >= unit && len <= UINT32_MAX - (DWORD)unit && len % unit == 0) {
         uint16_t last = 0, next = 1;
         memcpy(&last, data + len - unit, unit);
         if (last && mem_in(data + len, unit)) { next = 0; memcpy(&next, data + len, unit); }

@@ -7,6 +7,7 @@
  */
 #include "titania.h"
 #include "util/filetime.h"
+#include "nt_due.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -213,11 +214,7 @@ static uint64_t nt_timeout_rel_100ns(const int64_t *timeout)
 {
     int64_t v = 0;
     memcpy(&v, timeout, sizeof v);
-    if (v == 0) return 0;
-    if (v < 0) return 0ull - static_cast<uint64_t>(v);   /* unsigned negation: safe for INT64_MIN */
-    uint64_t now = tt_now_ft100();
-    uint64_t abs = static_cast<uint64_t>(v);
-    return abs > now ? abs - now : 0ull;
+    return v <= 0 ? tt_due_100ns(v, 0) : tt_kuser_until_100ns(static_cast<uint64_t>(v));
 }
 
 int64_t tt_nt_timeout_to_rel_ns(const int64_t *timeout)
@@ -232,9 +229,5 @@ int64_t tt_nt_timeout_to_rel_ns(const int64_t *timeout)
 DWORD tt_nt_timeout_to_ms(const int64_t *timeout)
 {
     if (!timeout) return INFINITE;
-    uint64_t rel_100ns = nt_timeout_rel_100ns(timeout);
-    if (rel_100ns == 0) return 0;
-    constexpr uint64_t MAX_FINITE_100NS = static_cast<uint64_t>(INFINITE - 1u) * 10000ull;
-    if (rel_100ns > MAX_FINITE_100NS) return INFINITE;
-    return static_cast<DWORD>((rel_100ns + 9999ull) / 10000ull);
+    return tt_due_ms(nt_timeout_rel_100ns(timeout), INFINITE - 1u);
 }

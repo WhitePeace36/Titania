@@ -3087,7 +3087,7 @@ static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_c
         struct timespec dl = {};
         bool has_dl = false;
         if (!inf) {
-            uint64_t mag_100ns = tt_due_100ns(to, to > 0 ? tt_now_ft100() : 0ull);
+            uint64_t mag_100ns = to > 0 ? tt_kuser_until_100ns((uint64_t)to) : tt_due_100ns(to, 0ull);
             if (mag_100ns == 0) {
                 /* Already expired */
                 inf = false;
@@ -3163,6 +3163,7 @@ static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_c
     /* ReadFile without a time limit leaves STATUS_PENDING; after a limit its status stands there (sweep387 q1440.slot.timeout_0, _200;
      * shortcut: Windows says 997 and lets it run out later, we wait in the call: OVA-6) */
     if (win32_ov && !apc) tt_poke((ULONG_PTR *)win32_ov, (ULONG_PTR)(final_to ? 0xC00000B5u : 0x103u));
+    if (to > 0) tt_kuser_reach(to);
     return (NTSTATUS)0xC00000B5; /* STATUS_IO_TIMEOUT */
 }
 
@@ -3985,15 +3986,28 @@ static bool pcon_pidfd_alive(int pfd)
     return r == 0;
 }
 
+static void pcon_prune_dead_locked(PseudoConsoleObj *pc)
+{
+    size_t dst = 0;
+    for (size_t i = 0; i < pc->children.size(); i++) {
+        if (pcon_pidfd_alive(pc->children[i].pidfd)) {
+            pc->children[dst++] = pc->children[i];
+        } else if (pc->children[i].pidfd >= 0) {
+            close(pc->children[i].pidfd);
+        }
+    }
+    pc->children.resize(dst);
+}
+
 static void pcon_fetch_shm(PseudoConsoleObj *pc)
 {
     std::vector<PconChild> live;
     {
         tt::ScopedLock lk(pc->mu);
         if (pc->con_shm && pcon_pidfd_alive(pc->con_shm_pidfd)) return;
+        pcon_prune_dead_locked(pc);
         for (size_t i = pc->children.size(); i--; ) {
             const PconChild &ch = pc->children[i];
-            if (!pcon_pidfd_alive(ch.pidfd)) continue;
             int d = fcntl(ch.pidfd, F_DUPFD_CLOEXEC, 3);
             if (d >= 0) live.push_back({ ch.pid, d });
         }
@@ -4061,6 +4075,7 @@ static void pcon_signal_attached(PseudoConsoleObj *pc, int sig)
     std::vector<uint32_t> extra_pids;
     {
         tt::ScopedLock lk(pc->mu);
+        pcon_prune_dead_locked(pc);
         for (const PconChild &ch : pc->children) {
             int d = ch.pidfd >= 0 ? fcntl(ch.pidfd, F_DUPFD_CLOEXEC, 3) : -1;
             if (d >= 0) snap.push_back({ ch.pid, d });
@@ -4345,6 +4360,7 @@ void tt_pseudoconsole_attach_child(void *hpcon, pid_t child_pid, int child_pidfd
     if (dup_pfd < 0) return;
     {
         tt::ScopedLock cl(pc->mu);
+        pcon_prune_dead_locked(pc);
         pc->children.push_back({ child_pid, dup_pfd });
     }
     if (!pc->pump_started && pc->in_fd >= 0 && pc->child_in_w >= 0 && pc->stop_efd >= 0) {

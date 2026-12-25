@@ -15,6 +15,7 @@
 #include "util/str_conv.h"
 #include "util/file_stamp.h"
 #include "util/filetime.h"
+#include "util/io_threads.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/io_uring.h>
@@ -31,6 +32,7 @@
 #include <vector>
 
 HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
+extern bool tt_process_is_shutting_down(void);
 
 int tt_ds_result_pause_ms;   /* test hook: TitaniaRegionTest op 65 */
 
@@ -1578,6 +1580,7 @@ class DsQueue final : public tt::Com<DsQueue, IDStorageQueue2> {
     bool counted_ = false;
     bool worker_started_ = false;
     bool worker_done_ = false;
+    pid_t closer_tid_ = 0;
 
     pthread_mutex_t err_lock_ = PTHREAD_MUTEX_INITIALIZER;
     DSTORAGE_ERROR_RECORD err_rec_ = {};
@@ -2077,7 +2080,6 @@ public:
     void WINAPI Close() override
     {
         std::deque<Cmd> leftover;
-        HANDLE th = nullptr;
         bool dec_global = false;
         bool cleanup_here = false;
         {
@@ -2090,30 +2092,45 @@ public:
                 counted_ = false;
                 pthread_cond_broadcast(&cv_);
             }
-            th = worker_thread_;
-            worker_thread_ = nullptr;
-            if (!th) {
-                if (worker_started_) {
-                    while (!worker_done_) pthread_cond_wait(&cv_, &lock_);
-                } else if (dec_global) {
-                    cleanup_here = true;
-                }
-            }
+            if (!worker_started_ && dec_global) cleanup_here = true;
         }
         if (custom_q_) custom_q_->wake_waiters();
-        for (auto &c : leftover) release_cmd_refs(c);
-        if (th) {
-            if (k32().WaitForSingleObject) k32().WaitForSingleObject(th, INFINITE);
-            if (k32().CloseHandle) k32().CloseHandle(th);
-            tt::ScopedLock l(lock_);
-            worker_done_ = true;
-            pthread_cond_broadcast(&cv_);
-        }
-        if (cleanup_here) uploader_.cleanup();
         if (dec_global) {
             tt::ScopedLock gl(gstate().lock);
             if (gstate().active_queues > 0) gstate().active_queues--;
         }
+        for (auto &c : leftover) release_cmd_refs(c);
+
+        const pid_t me = (pid_t)syscall(SYS_gettid);
+        HANDLE th = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            while (worker_started_ && !worker_done_ && !tt_process_is_shutting_down()) {
+                if (!closer_tid_ || tt_thread_tid_stopped(closer_tid_, false)) {
+                    closer_tid_ = me;
+                    th = worker_thread_;
+                    break;
+                }
+                tt_cond_wait_look(&cv_, &lock_);
+            }
+        }
+        if (th) {
+            if (k32().WaitForSingleObject && !tt_process_is_shutting_down())
+                k32().WaitForSingleObject(th, INFINITE);
+            HANDLE close_th = nullptr;
+            {
+                tt::ScopedLock l(lock_);
+                if (closer_tid_ == me) {
+                    close_th = worker_thread_;
+                    worker_thread_ = nullptr;
+                    worker_done_ = true;
+                    closer_tid_ = 0;
+                    pthread_cond_broadcast(&cv_);
+                }
+            }
+            if (close_th && k32().CloseHandle) k32().CloseHandle(close_th);
+        }
+        if (cleanup_here) uploader_.cleanup();
     }
 
     HANDLE WINAPI GetErrorEvent() override

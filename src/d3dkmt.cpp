@@ -11,6 +11,7 @@
 #include "util/display_guid.h"
 #include "util/fd_io.h"
 #include "util/filetime.h"
+#include "nt_due.h"
 #include "util/flock_ns.h"
 #include "util/fnv1a.h"
 #include "util/rwlock.h"
@@ -928,6 +929,7 @@ static constexpr uint32_t KMT_KM_SHM_VERSION  = 1u;
 static constexpr size_t   KMT_KM_SHM_SIZE     = 4096u;
 static constexpr uint32_t KMT_KM_INLINE_MAX   = 3968u;
 static constexpr uint32_t KMT_KM_LOCK_WAITERS = 0x80000000u;
+static constexpr uint32_t KMT_KM_LOCK_LATE    = 0x40000000u;
 static constexpr uint32_t KMT_KM_LOCK_TIDMASK = 0x3FFFFFFFu;
 
 /* Architecture-independent (identical layout on x64 and i386) shared state page for kmt_mutex_obj,
@@ -1074,36 +1076,45 @@ static __attribute__((noinline)) void kmt_shm_lock_slow(kmt_mutex_shm *shm, uint
 {
     uint32_t *w = &shm->lock_futex;
     for (int i = 0; i < 64; i++) {
-        __builtin_ia32_pause();
-        uint32_t v = 0;
-        if (!__atomic_load_n(w, __ATOMIC_RELAXED) &&
-            __atomic_compare_exchange_n(w, &v, tid, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        uint32_t cur = __atomic_load_n(w, __ATOMIC_RELAXED);
+        if (cur & (KMT_KM_LOCK_WAITERS | KMT_KM_LOCK_LATE)) break;
+        if (!cur &&
+            __atomic_compare_exchange_n(w, &cur, tid, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
             kmt_shm_publish_owner(shm, tid, pid, start);
             return;
         }
+        __builtin_ia32_pause();
     }
     uint32_t suspect = 0;
     unsigned waits = 0;
-    int64_t next_check_ns = 0;
+    int64_t next_check_ns = 0, wait_start_ns = 0;
+    bool slept = false;
     for (;;) {
         uint32_t v = __atomic_load_n(w, __ATOMIC_RELAXED);
-        if (!v) {
-            if (__atomic_compare_exchange_n(w, &v, tid | KMT_KM_LOCK_WAITERS, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-                kmt_shm_publish_owner(shm, tid, pid, start);
-                return;
-            }
-            continue;
-        }
-        if (!(v & KMT_KM_LOCK_WAITERS)) {
-            if (!__atomic_compare_exchange_n(w, &v, v | KMT_KM_LOCK_WAITERS, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        if (!(v & KMT_KM_LOCK_TIDMASK)) {
+            if (slept || !(v & KMT_KM_LOCK_LATE)) {
+                if (__atomic_compare_exchange_n(w, &v, tid | KMT_KM_LOCK_WAITERS, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                    kmt_shm_publish_owner(shm, tid, pid, start);
+                    return;
+                }
                 continue;
-            v |= KMT_KM_LOCK_WAITERS;
+            }
         }
         int64_t now = kmt_mono_ns();
-        if (suspect != v) {
-            suspect = v;
+        if (!wait_start_ns) wait_start_ns = now;
+        if (v & KMT_KM_LOCK_TIDMASK) {
+            uint32_t want = KMT_KM_LOCK_WAITERS | (slept && now - wait_start_ns >= 1000000LL ? KMT_KM_LOCK_LATE : 0u);
+            if ((v & want) != want) {
+                if (!__atomic_compare_exchange_n(w, &v, v | want, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+                    continue;
+                v |= want;
+            }
+        }
+        uint32_t key = (v & KMT_KM_LOCK_TIDMASK) ? (v & KMT_KM_LOCK_TIDMASK) : v;
+        if (suspect != key) {
+            suspect = key;
             waits = 0;
-            next_check_ns = now + 50000000LL;
+            next_check_ns = now + ((v & KMT_KM_LOCK_TIDMASK) ? 50000000LL : 100000LL);
         }
         if (now < next_check_ns) {
             struct timespec abs_ts = { (time_t)(next_check_ns / 1000000000LL), (long)(next_check_ns % 1000000000LL) };
@@ -1111,10 +1122,12 @@ static __attribute__((noinline)) void kmt_shm_lock_slow(kmt_mutex_shm *shm, uint
             long fr = kmt_futex_wait_abs_mono(w, v, &abs_ts);
             int ferr = errno;
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
-            if (fr == 0 || (ferr != ETIMEDOUT && ferr != EINTR)) continue;
+            if (fr == 0) { slept = true; continue; }
+            if (ferr != ETIMEDOUT && ferr != EINTR) continue;
             if (ferr == EINTR && kmt_mono_ns() < next_check_ns) continue;
         }
         if (__atomic_load_n(w, __ATOMIC_ACQUIRE) != v) continue;
+        if (!(v & KMT_KM_LOCK_TIDMASK)) { slept = true; continue; }
         waits++;
         next_check_ns = kmt_mono_ns() + 50000000LL;
         if (waits < 2) continue;
@@ -1170,9 +1183,12 @@ static inline void kmt_shm_unlock(kmt_mutex_shm *shm)
         tt_nosuspend_leave();
         return;
     }
-    if ((v & KMT_KM_LOCK_TIDMASK) == tid) {
-        __atomic_store_n(&shm->lock_futex, 0u, __ATOMIC_RELEASE);
-        kmt_futex_wake(&shm->lock_futex, 1);
+    while ((v & KMT_KM_LOCK_TIDMASK) == tid) {
+        uint32_t next = (v & KMT_KM_LOCK_LATE) ? (KMT_KM_LOCK_WAITERS | KMT_KM_LOCK_LATE) : 0u;
+        if (__atomic_compare_exchange_n(&shm->lock_futex, &v, next, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            kmt_futex_wake(&shm->lock_futex, 1);
+            break;
+        }
     }
     tt_nosuspend_leave();
 }
@@ -3199,21 +3215,15 @@ static bool kmt_compute_deadline(LONGLONG timeout_100ns, struct timespec *out_ts
         *immediate = true;
         return true;
     }
-    int64_t rel_ns = 0;
-    if (timeout_100ns < 0) {
-        uint64_t ticks = (uint64_t)(-(timeout_100ns + 1)) + 1u;
-        if (ticks >= (uint64_t)INT64_MAX / 100u) return false;
-        rel_ns = (int64_t)(ticks * 100u);
-    } else {
-        int64_t now_ft = (int64_t)tt_now_ft100();
-        if (timeout_100ns <= now_ft) {
-            *immediate = true;
-            return true;
-        }
-        uint64_t diff_ticks = (uint64_t)(timeout_100ns - now_ft);
-        if (diff_ticks >= (uint64_t)INT64_MAX / 100u) return false;
-        rel_ns = (int64_t)(diff_ticks * 100u);
+    uint64_t ticks = timeout_100ns < 0
+        ? tt_due_100ns(timeout_100ns, 0)
+        : tt_kuser_until_100ns((uint64_t)timeout_100ns);
+    if (ticks == 0) {
+        *immediate = true;
+        return true;
     }
+    if (ticks >= (uint64_t)INT64_MAX / 100u) return false;
+    int64_t rel_ns = (int64_t)(ticks * 100u);
     struct timespec mono;
     clock_gettime(CLOCK_MONOTONIC, &mono);
     int64_t sec_add = rel_ns / 1000000000LL;
@@ -4503,6 +4513,8 @@ static NTSTATUS kmt_acquire_mutex_impl(UINT hKeyedMutex, UINT64 key, const LONGL
     NTSTATUS result = kmt_acquire_mutex_shm(obj, local_alive, hKeyedMutex, key,
                                             timed, immediate, deadline,
                                             &fence_out, has_priv ? &data_copy : nullptr);
+    if (result == KMT_STATUS_TIMEOUT && has_timeout && timeout_val > 0)
+        tt_kuser_reach(timeout_val);
 
     if (result == KMT_STATUS_SUCCESS) *out_fence = fence_out;
     else if (result == KMT_STATUS_TIMEOUT || result == KMT_STATUS_ABANDONED_WAIT_0) *out_fence = 0;

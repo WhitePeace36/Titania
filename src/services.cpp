@@ -25,6 +25,7 @@
 #include "util/flock_ns.h"
 #include "util/poll_eintr.h"
 #include "util/k32_alloc.h"
+#include "util/io_threads.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/eventfd.h>
@@ -2268,6 +2269,7 @@ static DWORD start_host(int g, int fd, bool *failed)
     reap_later(child);
     return (DWORD)child;
 }
+extern bool tt_process_is_shutting_down(void);
 /* host g's pid, started when none runs; wait: up to 1 s for another process's start */
 static DWORD host_pid(int g, bool wait)
 {
@@ -2276,20 +2278,22 @@ static DWORD host_pid(int g, bool wait)
     static pthread_cond_t cv[2] = { PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER };
     static DWORD pid[NBUILTIN + 1];
     static uint64_t start[NBUILTIN + 1], retry_at[NBUILTIN + 1];
-    static bool starting[NBUILTIN + 1], failed[2];   /* services.exe's, svchost.exe's */
+    static pid_t starter[NBUILTIN + 1];
+    static bool failed[2];   /* services.exe's, svchost.exe's */
     const int i = g + 1, b = g >= 0;
+    const pid_t me = (pid_t)syscall(SYS_gettid);
     {
         tt::ScopedLock l(mu[b]);
         for (;;) {
             if (pid[i] && start[i] && tt_proc_start((pid_t)pid[i]) == start[i]) return pid[i];
             /* (no retry from a process whose start failed: no program to run) */
-            if (failed[b] || !tt_prefix) return 0;
+            if (failed[b] || !tt_prefix || tt_process_is_shutting_down()) return 0;
             /* a lookup that found no host (its pid file never validated) is not repeated for 5 s: each one waits up to 1 s, and
              * EnumServicesStatusEx asks once per service (rev-829) */
             if (tt_monotonic_100ns() < retry_at[i]) return 0;
-            if (!starting[i]) { starting[i] = true; break; }
+            if (!starter[i] || tt_thread_tid_stopped(starter[i], false)) { starter[i] = me; break; }
             if (!wait) return 0;
-            pthread_cond_wait(&cv[b], &mu[b]);
+            tt_cond_wait_look(&cv[b], &mu[b]);
         }
     }
     DWORD got = 0;
@@ -2311,9 +2315,11 @@ static DWORD host_pid(int g, bool wait)
     {
         tt::ScopedLock l(mu[b]);
         if (local_failed) failed[b] = true;
-        pid[i] = got; start[i] = st;
-        if (!got && wait) retry_at[i] = tt_monotonic_100ns() + 5 * 10000000ull;   /* (no wait: a lost start race is no failed lookup) */
-        starting[i] = false;
+        if (got || starter[i] == me) {
+            pid[i] = got; start[i] = st;
+            if (!got && wait) retry_at[i] = tt_monotonic_100ns() + 5 * 10000000ull;   /* (no wait: a lost start race is no failed lookup) */
+        }
+        if (starter[i] == me) starter[i] = 0;
         pthread_cond_broadcast(&cv[b]);
     }
     return got;
