@@ -623,31 +623,29 @@ static bool stage_reconcile_one(int dirfd, const char *dir_path, const std::stri
     return true;
 }
 
-/* Shared helper for steam.cpp: stage src into dirfd/dst_name tracked in <prefix>/<manifest_rel>. */
-bool tt_stage_file_at(int dirfd, const char *dst_name, const char *src, const char *manifest_rel,
-                      bool (*is_legacy_link)(const char *tgt, int dirfd, const char *ename, void *ctx))
-{
-    if (!tt_prefix || !*tt_prefix || dirfd < 0 || !dst_name || !manifest_rel) return false;
-    StageLock lk(tt_prefix);
-    std::string mp = std::string(tt_prefix) + "/" + manifest_rel;
-    std::vector<StageRec> recs = read_manifest(mp);
-    bool dirty = false;
-    bool ok = stage_reconcile_one(dirfd, NULL, mp, recs, dirty, dst_name, src, false, is_legacy_link, NULL, NULL, NULL);
-    if (dirty) stage_done(dirfd, mp, recs);
-    return ok;
-}
-
-/* Shared helper for steam.cpp & loader.cpp: true if unix_path matches a Titania-staged file in manifest_rel. */
+/* Shared helper for steam.cpp & loader.cpp: true if unix_path matches a Titania-staged file in manifest_rel.
+ * Lock-free fast path (write_manifest replaces atomically via rename); falls back to StageLock only on concurrent swap. */
 bool tt_stage_is_owned(const char *unix_path, const char *dst_name, const char *manifest_rel)
 {
     if (!tt_prefix || !*tt_prefix || !unix_path || !dst_name || !manifest_rel) return false;
     struct stat st;
     if (lstat(unix_path, &st) || !S_ISREG(st.st_mode)) return false;
-    StageLock lk(tt_prefix);
     std::string mp = std::string(tt_prefix) + "/" + manifest_rel;
-    for (const StageRec &r : read_manifest(mp))
-        if (!strcasecmp(r.name.c_str(), dst_name) && rec_matches_dst(r, st)) return true;
-    return false;
+    auto match = [&](const struct stat &cur) {
+        for (const StageRec &r : read_manifest(mp))
+            if (!strcasecmp(r.name.c_str(), dst_name) && rec_matches_dst(r, cur)) return true;
+        return false;
+    };
+    if (match(st)) return true;
+    struct stat st2;
+    if (!lstat(unix_path, &st2) && S_ISREG(st2.st_mode) &&
+        st.st_dev == st2.st_dev && st.st_ino == st2.st_ino && st.st_size == st2.st_size &&
+        st.st_mtim.tv_sec == st2.st_mtim.tv_sec && st.st_mtim.tv_nsec == st2.st_mtim.tv_nsec &&
+        st.st_ctim.tv_sec == st2.st_ctim.tv_sec && st.st_ctim.tv_nsec == st2.st_ctim.tv_nsec)
+        return false;
+    StageLock lk(tt_prefix);
+    if (lstat(unix_path, &st) || !S_ISREG(st.st_mode)) return false;
+    return match(st);
 }
 
 static const char *proton_manifest_name(void) { return TT_64 ? ".titania-proton-dlls-64" : ".titania-proton-dlls-32"; }
@@ -667,11 +665,9 @@ static const char *stage_boot_id(void)
     static const bool ok = tt_boot_id(id);
     return ok ? id : "";
 }
-static StageStatSig stage_stat_sig(const char *p, bool use_lstat)
+static StageStatSig stage_stat_sig_from(const struct stat &st)
 {
     StageStatSig s;
-    struct stat st;
-    if (!p || !*p || (use_lstat ? lstat(p, &st) : stat(p, &st)) != 0) return s;
     s.ok = true;
     s.dev = (unsigned long long)st.st_dev;
     s.ino = (unsigned long long)st.st_ino;
@@ -681,6 +677,24 @@ static StageStatSig stage_stat_sig(const char *p, bool use_lstat)
     s.csec = (long long)st.st_ctim.tv_sec;
     s.cnsec = (long long)st.st_ctim.tv_nsec;
     return s;
+}
+static StageStatSig stage_stat_sig(const char *p, bool use_lstat)
+{
+    struct stat st;
+    if (!p || !*p || (use_lstat ? lstat(p, &st) : stat(p, &st)) != 0) return {};
+    return stage_stat_sig_from(st);
+}
+static StageStatSig stage_stat_sig_fd(int fd)
+{
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) != 0) return {};
+    return stage_stat_sig_from(st);
+}
+static StageStatSig stage_stat_sig_at(int dirfd, const char *name, bool use_lstat)
+{
+    struct stat st;
+    if (dirfd < 0 || !name || !*name || fstatat(dirfd, name, &st, use_lstat ? AT_SYMLINK_NOFOLLOW : 0) != 0) return {};
+    return stage_stat_sig_from(st);
 }
 static bool stage_sig_eq(const StageStatSig &a, const StageStatSig &b)
 {
@@ -725,6 +739,119 @@ static uint64_t stage_hash_str(uint64_t h, const char *s)
 {
     if (s && *s) h = tt_fnv1a_64_update(h, s, strlen(s));
     return (h ^ 0xFFu) * TT_FNV1A_64_PRIME;
+}
+struct tt_stage_item { const char *dst_name; const char *src; };
+static uint64_t stage_files_cfg_hash(const tt_stage_item *items, size_t count, const char *manifest_rel, const char *src_dir)
+{
+    uint64_t h = TT_FNV1A_64_OFFSET;
+    h = stage_hash_str(h, manifest_rel);
+    h = stage_hash_str(h, src_dir);
+    for (size_t i = 0; i < count; i++) {
+        h = stage_hash_str(h, items[i].dst_name);
+        h = stage_hash_str(h, items[i].src);
+    }
+    return h;
+}
+static bool stage_files_stamp_valid(int dirfd, const std::string &mp, const std::string &sp, uint64_t want_cfg)
+{
+    const char *boot = stage_boot_id();
+    if (!*boot) return false;
+    std::string text;
+    if (!tt_read_regular_file(sp.c_str(), text, 16384) || text.empty()) return false;
+    const StageStatSig dir_now = stage_stat_sig_fd(dirfd);
+    const StageStatSig mp_now = stage_stat_sig(mp.c_str(), false);
+    if (!dir_now.ok) return false;
+    char *cur = text.data();
+    bool got_hdr = false, got_end = false;
+    while (*cur) {
+        char *nl = strchr(cur, '\n');
+        if (!nl) return false;
+        *nl = 0;
+        char *line = cur;
+        cur = nl + 1;
+        if (!strcmp(line, "END")) { got_end = true; break; }
+        char *f[6];
+        int nf = 0;
+        for (char *p = line; ; ) {
+            if (nf >= 6) return false;
+            f[nf++] = p;
+            char *t = strchr(p, '\t');
+            if (!t) break;
+            *t = 0;
+            p = t + 1;
+        }
+        if (!got_hdr) {
+            if (nf != 5 || strcmp(f[0], "v1") || strcmp(f[1], boot)) return false;
+            unsigned long long cfg = 0;
+            if (sscanf(f[2], "%llx", &cfg) != 1 || cfg != want_cfg) return false;
+            StageStatSig s_dir, s_mp;
+            if (!stage_sig_parse(f[3], s_dir) || !stage_sig_parse(f[4], s_mp)) return false;
+            if (!stage_sig_eq(s_dir, dir_now) || !stage_sig_eq(s_mp, mp_now)) return false;
+            got_hdr = true;
+        } else if (nf == 3 && !strcmp(f[0], "D")) {
+            StageStatSig s_d;
+            if (!stage_sig_parse(f[2], s_d) || !stage_sig_eq(s_d, stage_stat_sig(f[1], false))) return false;
+        } else if (nf == 5 && !strcmp(f[0], "F")) {
+            StageStatSig s_dst, s_src;
+            if (!stage_sig_parse(f[2], s_dst) || !stage_sig_parse(f[4], s_src)) return false;
+            if (!stage_sig_eq(s_dst, stage_stat_sig_at(dirfd, f[1], true))) return false;
+            if (!stage_sig_eq(s_src, stage_stat_sig(f[3], false))) return false;
+        } else {
+            return false;
+        }
+    }
+    return got_hdr && got_end;
+}
+static void stage_files_stamp_write(int dirfd, const std::string &mp, const std::string &sp, uint64_t cfg,
+                                    const char *src_dir, const tt_stage_item *items,
+                                    const std::vector<std::string> &actuals, size_t count)
+{
+    const char *boot = stage_boot_id();
+    if (!*boot) return;
+    if (src_dir && strpbrk(src_dir, "\t\n\r")) { unlink(sp.c_str()); return; }
+    char hdr[512];
+    snprintf(hdr, sizeof hdr, "v1\t%s\t%llx\t%s\t%s\n", boot, (unsigned long long)cfg,
+             stage_sig_fmt(stage_stat_sig_fd(dirfd)).c_str(),
+             stage_sig_fmt(stage_stat_sig(mp.c_str(), false)).c_str());
+    std::string body = hdr;
+    if (src_dir && *src_dir)
+        body += std::string("D\t") + src_dir + "\t" + stage_sig_fmt(stage_stat_sig(src_dir, false)) + "\n";
+    for (size_t i = 0; i < count; i++) {
+        if (!items[i].dst_name) continue;
+        std::string nm = !actuals[i].empty() ? actuals[i] : find_entry_ci(dirfd, items[i].dst_name);
+        const char *src = items[i].src ? items[i].src : "";
+        if (nm.find_first_of("\t\n\r") != std::string::npos || strpbrk(src, "\t\n\r")) { unlink(sp.c_str()); return; }
+        body += "F\t" + nm + "\t" + stage_sig_fmt(stage_stat_sig_at(dirfd, nm.c_str(), true)) +
+                "\t" + src + "\t" + stage_sig_fmt(stage_stat_sig(src, false)) + "\n";
+    }
+    body += "END\n";
+    stage_stamp_write_file(sp, body);
+}
+/* Shared batched helper for steam.cpp: stage items[] into dirfd under a single StageLock, gated by a lock-free stamp. */
+void tt_stage_files_at(int dirfd, const tt_stage_item *items, size_t count,
+                       const char *manifest_rel, const char *stamp_rel, const char *src_dir,
+                       bool (*is_legacy_link)(const char *tgt, int dirfd, const char *ename, void *ctx))
+{
+    if (!tt_prefix || !*tt_prefix || dirfd < 0 || !items || !count || !manifest_rel) return;
+    std::string mp = std::string(tt_prefix) + "/" + manifest_rel;
+    std::string sp = (stamp_rel && *stamp_rel) ? std::string(tt_prefix) + "/" + stamp_rel : "";
+    const uint64_t cfg = sp.empty() ? 0 : stage_files_cfg_hash(items, count, manifest_rel, src_dir);
+    if (!sp.empty() && stage_files_stamp_valid(dirfd, mp, sp, cfg)) return;
+    StageLock lk(tt_prefix);
+    if (!sp.empty() && stage_files_stamp_valid(dirfd, mp, sp, cfg)) return;
+    std::vector<StageRec> recs = read_manifest(mp);
+    bool dirty = false, copy_fail = false;
+    std::vector<std::string> actuals(count);
+    for (size_t i = 0; i < count; i++) {
+        if (!items[i].dst_name) continue;
+        stage_reconcile_one(dirfd, NULL, mp, recs, dirty, items[i].dst_name, items[i].src, false,
+                            is_legacy_link, NULL, &actuals[i], NULL, &copy_fail);
+    }
+    if (dirty) stage_done(dirfd, mp, recs);
+    if (!sp.empty()) {
+        if (!copy_fail) stage_files_stamp_write(dirfd, mp, sp, cfg, src_dir, items, actuals, count);
+        else unlink(sp.c_str());
+    }
 }
 static uint64_t proton_cfg_hash(void)
 {

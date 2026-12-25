@@ -688,9 +688,27 @@ public:
     FILTER_STATE state_ = State_Stopped;   /* written under lock_ (set_state), read without it by notify() */
     /* IMediaControl::Run while a filter is still cueing: the graph is running, its filters stay paused until the
      * worker sees every filter cued and runs them (Windows) */
-    bool run_pending_ = false, async_quit_ = false;
+    bool run_pending_ = false, async_quit_ = false, async_dead_ = false;
     bool worker_starting_ = false;        /* async_run_main is in start_filters() */
     bool worker_ref_ = false;             /* and holds a reference of the graph (Release) */
+    bool worker_ref_abandoned_ = false;   /* worker_ref_ left by a dead worker; dropped on next Release() */
+    std::vector<FilterBox *> worker_boxes_;     /* active async_run_main snapshot (deferred on unwind/exit) */
+    std::vector<FilterBox *> abandoned_boxes_;  /* boxes left by a dead worker; drained on app thread */
+    struct AsyncGate {
+        pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+        Graph *g = nullptr;
+        bool cleaned = false;
+        int refs = 2;   /* 1 held by Graph::async_gate_, 1 held by async_run_main */
+        explicit AsyncGate(Graph *graph) : g(graph) {}
+        void drop()
+        {
+            if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+                pthread_mutex_destroy(&mu);
+                delete this;
+            }
+        }
+    };
+    AsyncGate *async_gate_ = nullptr;     /* protected by lock_; lock order: lock_ -> gate->mu -> async_lock_ */
     unsigned run_gen_ = 0;           /* the run that counts: a start whose number is older has been cancelled */
     FILTER_STATE want_ = State_Stopped;   /* what the last Run, Pause or Stop asked for */
     struct Changer { pthread_t thread; enum Kind { Change, Start, Stop } kind; };
@@ -746,8 +764,28 @@ public:
     static bool in_sent_message() { return (tt_user_in_send_message_ex(nullptr) & 9u /* ISMEX_SEND | ISMEX_REPLIED */) == 1u; }
     /* A filter's Run on the worker can be sending the message whose handler releases the graph. The graph cannot go
      * before that Run is back, which waits for the handler: the worker takes the reference over. */
+    void drain_abandoned_boxes()
+    {
+        std::vector<FilterBox *> drop;
+        {
+            tt::ScopedLock al(async_lock_);
+            drop.swap(abandoned_boxes_);
+        }
+        for (auto *b : drop) b->unpin();
+    }
     ULONG WINAPI Release() override
     {
+        if (__builtin_expect(__atomic_load_n(&worker_ref_abandoned_, __ATOMIC_ACQUIRE), 0)) {
+            bool drop = false;
+            {
+                tt::ScopedLock al(async_lock_);
+                if (worker_ref_abandoned_) {
+                    __atomic_store_n(&worker_ref_abandoned_, false, __ATOMIC_RELEASE);
+                    drop = true;
+                }
+            }
+            if (drop) inner_release();   /* caller holds >= 1 ref, so this never reaches 0 */
+        }
         if (outer() || !in_sent_message()) return AggCom::Release();
         bool worker;
         {
@@ -773,6 +811,7 @@ public:
     {
         inner_addref();   /* a filter's AddRef and Release on the graph from here on do not reach 0 again (bug: it was deleted twice) */
         HANDLE t;
+        AsyncGate *gate = nullptr;
         cancel_run(State_Stopped);
         wait_starts();
         {
@@ -784,8 +823,22 @@ public:
             }
             t = async_thread_;
             async_thread_ = nullptr;
+            gate = async_gate_;
+            async_gate_ = nullptr;
         }
         thread_join(t);
+        if (gate) {
+            {
+                tt::ScopedLock gl(gate->mu);
+                if (gate->g && !gate->cleaned) {
+                    gate->cleaned = true;
+                    cleanup_dead_worker_locked();
+                }
+                gate->g = nullptr;
+            }
+            gate->drop();
+        }
+        drain_abandoned_boxes();
         if (state_ != State_Stopped) { stop_filters(); set_state(State_Stopped); }
         { tt::ScopedLock el(ev_lock_); pthread_cond_broadcast(&ev_cond_); }
         /* break connections on both sides first: external filters may hold refs on our pins */
@@ -2279,21 +2332,48 @@ public:
     HRESULT run_filters(REFERENCE_TIME start, unsigned gen)
     {
         HRESULT ret = S_OK;
+        std::vector<FilterBox *> fs = snapshot_ordered_boxes();
+        bool on_worker = false;
+        size_t base = 0;
         {
-            BoxList fs{ snapshot_ordered_boxes() };
-            for (auto *b : fs.v) {
-                if (start_cancelled(gen, nullptr)) return S_OK;
-                HRESULT hr = b->f->Run(start);
-                if (start_cancelled(gen, b->f)) return S_OK;
-                if (hr < 0) {
-                    stop_filters();
-                    tt::CallLock l(&lock_);
-                    set_state(State_Stopped);
-                    return hr;
-                }
-                if (hr == S_FALSE) ret = S_FALSE;
+            tt::ScopedLock al(async_lock_);
+            on_worker = async_tid_set_ && pthread_equal(pthread_self(), async_tid_);
+            if (on_worker) {
+                base = worker_boxes_.size();
+                worker_boxes_.insert(worker_boxes_.end(), fs.begin(), fs.end());
             }
         }
+        tt::CallRefs app_refs;
+        if (!on_worker) {
+            for (auto *b : fs) app_refs.hold(b, [](void *bp) { static_cast<FilterBox *>(bp)->unpin(); });
+        }
+        auto drop_worker = [&] {
+            if (!on_worker) return;
+            for (;;) {
+                FilterBox *b = nullptr;
+                {
+                    tt::ScopedLock al(async_lock_);
+                    if (worker_boxes_.size() <= base) break;
+                    b = worker_boxes_.back();
+                    worker_boxes_.pop_back();
+                }
+                b->unpin();
+            }
+        };
+        for (auto *b : fs) {
+            if (start_cancelled(gen, nullptr)) { drop_worker(); return S_OK; }
+            HRESULT hr = b->f->Run(start);
+            if (start_cancelled(gen, b->f)) { drop_worker(); return S_OK; }
+            if (hr < 0) {
+                drop_worker();
+                stop_filters();
+                tt::CallLock l(&lock_);
+                set_state(State_Stopped);
+                return hr;
+            }
+            if (hr == S_FALSE) ret = S_FALSE;
+        }
+        drop_worker();
         return ret;
     }
     /* every filter has cued after a pause; VFW_S_CANT_CUE (a live source) means run now */
@@ -2308,20 +2388,67 @@ public:
         }
         return !waiting;
     }
+    void cleanup_dead_worker_locked()
+    {
+        tt::ScopedLock al(async_lock_);
+        const bool ref = worker_ref_;
+        worker_starting_ = false;
+        worker_ref_ = false;
+        run_pending_ = false;
+        async_dead_ = true;
+        if (ref) __atomic_store_n(&worker_ref_abandoned_, true, __ATOMIC_RELEASE);
+        abandoned_boxes_.insert(abandoned_boxes_.end(), worker_boxes_.begin(), worker_boxes_.end());
+        worker_boxes_.clear();
+        if (async_tid_set_) {
+            for (size_t i = changers_.size(); i--;)
+                if (pthread_equal(changers_[i].thread, async_tid_))
+                    changers_.erase(changers_.begin() + (long)i);
+        }
+        pthread_cond_broadcast(&async_cond_);
+    }
+    /* Runs on SEH unwind, ExitThread, or TerminateThread (at_end=true): NEVER calls guest COM or inner_release(). */
+    static void worker_gate_undo(void *p)
+    {
+        auto *gate = static_cast<AsyncGate *>(p);
+        if (!gate) return;
+        {
+            tt::ScopedLock gl(gate->mu);
+            if (gate->g && !gate->cleaned) {
+                gate->cleaned = true;
+                gate->g->cleanup_dead_worker_locked();
+            }
+            gate->g = nullptr;
+        }
+        gate->drop();
+    }
     static void async_run_main(void *p)
     {
-        Graph *g = static_cast<Graph *>(p);
+        auto *gate = static_cast<AsyncGate *>(p);
+        tt::UnwindUndo worker_undo(gate, worker_gate_undo, /*at_end=*/true);
+        Graph *g = nullptr;
         {
-            tt::ScopedLock al(g->async_lock_);
-            g->async_tid_ = pthread_self();
-            g->async_tid_set_ = true;
+            tt::ScopedLock gl(gate->mu);
+            g = gate->g;
+            if (g) {
+                tt::ScopedLock al(g->async_lock_);
+                g->async_tid_ = pthread_self();
+                g->async_tid_set_ = true;
+            }
+        }
+        if (!g) {
+            worker_undo.end();
+            gate->drop();
+            return;
         }
         for (;;) {
             unsigned gen;
             {
                 tt::ScopedLock al(g->async_lock_);
                 while (!g->async_quit_ && !g->run_pending_) pthread_cond_wait(&g->async_cond_, &g->async_lock_);
-                if (g->async_quit_) return;
+                if (g->async_quit_) {
+                    worker_undo.end();
+                    break;
+                }
                 gen = g->run_gen_;
             }
             std::vector<FilterBox *> boxes;
@@ -2332,7 +2459,12 @@ public:
             }
             /* GetState can block until a renderer gets its sample: not under the graph lock */
             std::vector<IBaseFilter_ *> fs;
+            fs.reserve(boxes.size());
             for (auto *b : boxes) fs.push_back(b->f);
+            {
+                tt::ScopedLock al(g->async_lock_);
+                g->worker_boxes_.swap(boxes);
+            }
             bool cued = all_cued(fs, 10), ref = false;
             if (cued) {
                 /* after another thread's seek or IMediaFilter::Run (bug: in the middle of it, so a filter was told to run
@@ -2350,9 +2482,22 @@ public:
                     g->worker_starting_ = false;
                 }
             }
-            for (auto *b : boxes) b->unpin();
+            for (;;) {
+                FilterBox *b = nullptr;
+                {
+                    tt::ScopedLock al(g->async_lock_);
+                    if (g->worker_boxes_.empty()) break;
+                    b = g->worker_boxes_.back();
+                    g->worker_boxes_.pop_back();
+                }
+                b->unpin();
+            }
             if (ref) {
-                if (!g->inner_release()) return;   /* the graph is gone */
+                if (!g->inner_release()) {
+                    worker_undo.end();
+                    gate->drop();
+                    return;   /* the graph is gone (~Graph detached gate->g = nullptr) */
+                }
                 tt::ScopedLock al(g->async_lock_);
                 g->worker_ref_ = false;
                 pthread_cond_broadcast(&g->async_cond_);
@@ -2363,15 +2508,56 @@ public:
                     cond_wait_ms(&g->async_cond_, &g->async_lock_, 10);
             }
         }
+        {
+            tt::ScopedLock gl(gate->mu);
+            gate->cleaned = true;
+            gate->g = nullptr;
+        }
+        gate->drop();
     }
     HRESULT schedule_run(unsigned gen)
     {
+        drain_abandoned_boxes();
         bool have_thread = false;
+        HANDLE dead = nullptr;
+        AsyncGate *old_gate = nullptr;
         {
             tt::CallLock l(&lock_);
-            if (!async_thread_) async_thread_ = thread_start(async_run_main, this);
+            bool dead_flag;
+            { tt::ScopedLock al(async_lock_); dead_flag = async_dead_; }
+            if (async_thread_ && (dead_flag || w32.WaitForSingleObject(async_thread_, 0) == 0)) {
+                dead = async_thread_;
+                async_thread_ = nullptr;
+                old_gate = async_gate_;
+                async_gate_ = nullptr;
+                if (old_gate) {
+                    tt::ScopedLock gl(old_gate->mu);
+                    if (old_gate->g && !old_gate->cleaned) {
+                        old_gate->cleaned = true;
+                        cleanup_dead_worker_locked();
+                    }
+                    old_gate->g = nullptr;
+                }
+            }
+            if (!async_thread_) {
+                { tt::ScopedLock al(async_lock_); async_dead_ = false; }
+                AsyncGate *gate = new (std::nothrow) AsyncGate(this);
+                if (gate) {
+                    async_thread_ = thread_start(async_run_main, gate);
+                    if (async_thread_) {
+                        async_gate_ = gate;
+                    } else {
+                        gate->g = nullptr;
+                        gate->drop();
+                        gate->drop();
+                    }
+                }
+            }
             have_thread = (async_thread_ != nullptr);
         }
+        if (old_gate) old_gate->drop();
+        if (dead) w32.CloseHandle(dead);
+        drain_abandoned_boxes();
         if (!have_thread) return start_filters(default_start(), gen);   /* no worker: run at once */
         {
             tt::ScopedLock al(async_lock_);

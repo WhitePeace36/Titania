@@ -56,8 +56,10 @@ extern const char *tt_prefix_run_dir(void);   /* orpc.cpp */
 bool tt_steam_game(const char *unix_exe);
 uint64_t tt_proc_start(pid_t pid);   /* hbroker.cpp */
 bool tt_proc_alive(pid_t pid, uint64_t start);
-bool tt_stage_file_at(int dirfd, const char *dst_name, const char *src, const char *manifest_rel,
-                      bool (*is_legacy_link)(const char *tgt, int dirfd, const char *ename, void *ctx));   /* proton.cpp */
+struct tt_stage_item { const char *dst_name; const char *src; };
+void tt_stage_files_at(int dirfd, const tt_stage_item *items, size_t count,
+                       const char *manifest_rel, const char *stamp_rel, const char *src_dir,
+                       bool (*is_legacy_link)(const char *tgt, int dirfd, const char *ename, void *ctx));   /* proton.cpp */
 bool tt_stage_is_owned(const char *unix_path, const char *dst_name, const char *manifest_rel);
 
 namespace {
@@ -290,29 +292,34 @@ void steam_bridge_setup_impl(const char *unix_exe, bool force)
         close(dfd);
         dfd = n;
     }
-    struct Link { const char *src, *dst; };
-    static const Link links[] = {
-        { "steamclient.dll", "steamclient.dll" },
-        { "steamclient64.dll", "steamclient64.dll" },
-        { "GameOverlayRenderer.dll", "GameOverlayRenderer.dll" },
-        { "GameOverlayRenderer64.dll", "GameOverlayRenderer64.dll" },
-        { "Steam.dll", "Steam.dll" },
-        { "SteamService.exe", "steam.exe" },
-    };
-    auto is_steam_legacy_link = [](const char *tgt, int dirfd, const char *ename, void *) -> bool {
-        struct stat tst;
-        if (fstatat(dirfd, ename, &tst, 0)) return true;   /* dangling link Steam's move left behind */
-        return strstr(tgt, "/legacycompat/") != NULL;
-    };
-    for (const Link &l : links) {
-        if (dfd < 0) break;
-        if (win_steam && !strcmp(l.dst, "steam.exe")) continue;
-        std::string src = root + "/legacycompat/" + l.src;
-        struct stat st;
-        if (stat(src.c_str(), &st) || !S_ISREG(st.st_mode)) continue;
-        tt_stage_file_at(dfd, l.dst, src.c_str(), ".titania-steam-files", is_steam_legacy_link);
+    if (dfd >= 0) {
+        struct Link { const char *src, *dst; };
+        static const Link links[] = {
+            { "steamclient.dll", "steamclient.dll" },
+            { "steamclient64.dll", "steamclient64.dll" },
+            { "GameOverlayRenderer.dll", "GameOverlayRenderer.dll" },
+            { "GameOverlayRenderer64.dll", "GameOverlayRenderer64.dll" },
+            { "Steam.dll", "Steam.dll" },
+            { "SteamService.exe", "steam.exe" },
+        };
+        auto is_steam_legacy_link = [](const char *tgt, int dirfd, const char *ename, void *) -> bool {
+            struct stat tst;
+            if (fstatat(dirfd, ename, &tst, 0)) return true;   /* dangling link Steam's move left behind */
+            return strstr(tgt, "/legacycompat/") != NULL;
+        };
+        std::string ldir = root + "/legacycompat";
+        std::string srcs[sizeof links / sizeof links[0]];
+        tt_stage_item items[sizeof links / sizeof links[0]];
+        size_t n = 0;
+        for (const Link &l : links) {
+            if (win_steam && !strcmp(l.dst, "steam.exe")) continue;
+            srcs[n] = ldir + "/" + l.src;
+            items[n] = { l.dst, srcs[n].c_str() };
+            n++;
+        }
+        tt_stage_files_at(dfd, items, n, ".titania-steam-files", ".titania-steam-stamp", ldir.c_str(), is_steam_legacy_link);
+        close(dfd);
     }
-    if (dfd >= 0) close(dfd);
     const DWORD appid = parse_steam_appid();
     const char *wdir = "C:\\Program Files (x86)\\Steam";
     if (HANDLE k = create_key(HKCU_, "Software\\Valve\\Steam")) {

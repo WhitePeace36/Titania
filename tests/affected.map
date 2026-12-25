@@ -12956,3 +12956,11 @@ src/oleaut32_typelib.cpp             ^test_h10_w2e_msi_1440\b
 src/msi_package.cpp                  ^test_h10_w2e_msi_1440\b
 src/msi_product.cpp                  ^test_h10_w2e_msi_1440\b
 tests/test_h10_w2e_msi_1440.c        ^test_h10_w2e_msi_1440\b
+# test_h10_w3a_sys_1440: Hunt-10 Wave 3A (H10M-6, H10M-8, H10M-9)
+src/quartz.cpp                       ^test_h10_w3a_sys_1440\b
+src/dshow_source.cpp                 ^test_h10_w3a_sys_1440\b
+src/dshow_render.cpp                 ^test_h10_w3a_sys_1440\b
+src/steam.cpp                        ^test_h10_w3a_sys_1440\b
+src/proton.cpp                       ^test_h10_w3a_sys_1440\b
+src/xusb.cpp                         ^test_h10_w3a_sys_1440\b
+tests/test_h10_w3a_sys_1440.c        ^test_h10_w3a_sys_1440\b

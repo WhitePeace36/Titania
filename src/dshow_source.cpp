@@ -945,29 +945,65 @@ public:
             for (auto *o : dead_snap) o->thread_ = thread_start(SplitOut::thread, o);
         }
     }
-    void stop_streaming()
+    static void stop_streaming_undo(void *p)
     {
-        HANDLE demux_h = nullptr;
-        std::vector<HANDLE> pin_threads;
+        auto *s = static_cast<Splitter *>(p);
+        if (!s) return;
+        tt::ScopedLock l(s->lock_);
+        s->stopping_ = false;
+        bool any = s->demux_ != nullptr;
+        for (auto *o : s->outs_) if (o->thread_) any = true;
+        if (!any) {
+            for (auto *o : s->outs_) {
+                for (auto *pkt : o->q_) av.av_packet_free(&pkt);
+                o->q_.clear();
+            }
+            s->streaming_ = false;
+            if (s->stop_pending_) {
+                s->state_ = State_Stopped;
+                s->stop_pending_ = false;
+                s->cond_broadcast();
+            }
+        }
+    }
+    static void stop_pending_undo(void *p)
+    {
+        auto *s = static_cast<Splitter *>(p);
+        if (!s) return;
+        tt::ScopedLock l(s->lock_);
+        s->stop_pending_ = false;
+        s->cond_broadcast();
+    }
+    /* noinline: keep Stop()'s pending_undo and stop_streaming()'s undo in distinct i386 fs:0 frames */
+    [[gnu::noinline]] void stop_streaming()
+    {
+        tt::UnwindUndo undo(nullptr, stop_streaming_undo, /*at_end=*/true);
         {
             tt::ScopedLock l(lock_);
             if (!streaming_ || stopping_) return;
             stopping_ = true;   /* the joins handle sent messages: the program can call Stop, Run or a seek again */
+            undo.held(this);
             pthread_mutex_lock(&q_lock_);
             quit_ = true;
             pthread_cond_broadcast(&q_cond_);
             pthread_mutex_unlock(&q_lock_);
-            demux_h = demux_;
-            demux_ = nullptr;
-            for (auto *o : outs_) {
-                if (o->thread_) {
-                    pin_threads.push_back(o->thread_);
-                    o->thread_ = nullptr;
+        }
+        /* Clear each handle only after thread_join returns so SEH unwind inside message pumping never leaks live threads. */
+        for (;;) {
+            HANDLE h = nullptr;
+            {
+                tt::ScopedLock l(lock_);
+                if (demux_) h = demux_;
+                else {
+                    for (auto *o : outs_) if (o->thread_) { h = o->thread_; break; }
                 }
             }
+            if (!h) break;
+            thread_join(h);
+            tt::ScopedLock l(lock_);
+            if (demux_ == h) demux_ = nullptr;
+            else for (auto *o : outs_) if (o->thread_ == h) { o->thread_ = nullptr; break; }
         }
-        thread_join(demux_h);
-        for (HANDLE h : pin_threads) thread_join(h);
         {
             tt::ScopedLock l(lock_);
             for (auto *o : outs_) {
@@ -980,6 +1016,7 @@ public:
                 stop_pending_ = false;
                 cond_broadcast();
             }
+            undo.end();
         }
     }
     /* Override Stop/Pause/Run directly so lock_ is never held across Decommit/Commit,
@@ -989,13 +1026,17 @@ public:
         tt::UnwindLock sl(state_lock_);
         tt::CallRefs refs;
         std::vector<IMemAllocator_ *> allocs;
+        tt::UnwindUndo pending_undo(nullptr, stop_pending_undo, /*at_end=*/true);
         {
             tt::ScopedLock l(lock_);
             stop_gen_++;   /* cancel any in-flight Pause/Run transition (e.g. re-entrant Stop in Commit/NewSegment) */
             if (state_ == State_Stopped && !streaming_) return S_OK;
             /* Defer state_ = State_Stopped until workers are joined so concurrent Disconnect()
              * returns VFW_E_NOT_STOPPED instead of tearing down fmt_/dec_/alloc_ under live threads. */
-            stop_pending_ = true;
+            if (!stop_pending_) {
+                stop_pending_ = true;
+                pending_undo.held(this);
+            }
         }
         snap_allocs(refs, allocs);
         for (auto *a : allocs) { tt::AppCall app; a->Decommit(); }
@@ -1007,6 +1048,7 @@ public:
                 stop_pending_ = false;
                 cond_broadcast();
             }
+            pending_undo.end();
         }
         return S_OK;
     }

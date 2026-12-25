@@ -25,6 +25,7 @@
 #include "util/unwind_lock.h"
 
 extern bool tt_process_in_exit_process(void);
+extern bool tt_process_only_exiter(void);
 #include <atomic>
 #include <deque>
 #include <dlfcn.h>
@@ -505,13 +506,22 @@ static bool g_ui_starting = false;
 static HWND g_quartz_ui_hwnd = nullptr;
 static DWORD g_quartz_ui_tid = 0;
 struct QuartzUiInit { HANDLE ready; };
+static void ui_starting_undo(void *p)
+{
+    if (!p) return;
+    tt::ScopedLock l(g_ui_lock);
+    g_ui_starting = false;
+    pthread_cond_broadcast(&g_ui_cv);
+}
 static void quartz_ui_thread_proc(void *arg)
 {
     auto *init = (QuartzUiInit *)arg;
+    tt::UnwindUndo init_undo(init, [](void *p) { delete (QuartzUiInit *)p; }, /*at_end=*/true);
     pthread_once(&class_once, register_class);
     HWND h = w32.CreateWindowExW(0, DSW("VideoRenderer"), DSW(""), 0, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr);
     __atomic_store_n(&g_quartz_ui_tid, w32.GetCurrentThreadId(), __ATOMIC_RELEASE);
     __atomic_store_n(&g_quartz_ui_hwnd, h, __ATOMIC_RELEASE);
+    init_undo.end();
     if (init) {
         if (init->ready) w32.SetEvent(init->ready);
         delete init;
@@ -527,27 +537,35 @@ static HWND ensure_quartz_ui_thread()
 {
     HWND h = __atomic_load_n(&g_quartz_ui_hwnd, __ATOMIC_ACQUIRE);
     if (h && w32.IsWindow(h)) return h;
-    pthread_mutex_lock(&g_ui_lock);
-    for (;;) {
-        h = __atomic_load_n(&g_quartz_ui_hwnd, __ATOMIC_ACQUIRE);
-        if (h && w32.IsWindow(h)) {
-            pthread_mutex_unlock(&g_ui_lock);
-            return h;
+    tt::UnwindUndo start_undo(nullptr, ui_starting_undo, /*at_end=*/true);
+    {
+        tt::ScopedLock l(g_ui_lock);
+        for (;;) {
+            h = __atomic_load_n(&g_quartz_ui_hwnd, __ATOMIC_ACQUIRE);
+            if (h && w32.IsWindow(h)) return h;
+            if (tt_process_only_exiter()) return nullptr;
+            if (!g_ui_starting) {
+                g_ui_starting = true;
+                start_undo.held((void *)1);
+                break;
+            }
+            cond_wait_ms(&g_ui_cv, &g_ui_lock, 50);
         }
-        if (!g_ui_starting) {
-            g_ui_starting = true;
-            break;
-        }
-        pthread_cond_wait(&g_ui_cv, &g_ui_lock);
     }
-    pthread_mutex_unlock(&g_ui_lock);
+    typedef DWORD (WINAPI *wfmo_t)(DWORD, const HANDLE *, BOOL, DWORD);
+    static const wfmo_t wfmo = (wfmo_t)tt_builtin_lookup("kernel32", "WaitForMultipleObjects");
     HANDLE ev = w32.CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (ev) {
         auto *init = new (std::nothrow) QuartzUiInit{ ev };
         if (init) {
             HANDLE th = thread_start(quartz_ui_thread_proc, init);
             if (th) {
-                w32.WaitForSingleObject(ev, 0xFFFFFFFFu /* INFINITE */);
+                if (wfmo) {
+                    HANDLE hs[2] = { ev, th };
+                    wfmo(2, hs, FALSE, 0xFFFFFFFFu /* INFINITE */);
+                } else {
+                    w32.WaitForSingleObject(ev, 0xFFFFFFFFu /* INFINITE */);
+                }
                 w32.CloseHandle(th);
             } else {
                 delete init;
@@ -555,10 +573,12 @@ static HWND ensure_quartz_ui_thread()
         }
         w32.CloseHandle(ev);
     }
-    pthread_mutex_lock(&g_ui_lock);
-    g_ui_starting = false;
-    pthread_cond_broadcast(&g_ui_cv);
-    pthread_mutex_unlock(&g_ui_lock);
+    {
+        tt::ScopedLock l(g_ui_lock);
+        g_ui_starting = false;
+        start_undo.end();
+        pthread_cond_broadcast(&g_ui_cv);
+    }
     HWND out = __atomic_load_n(&g_quartz_ui_hwnd, __ATOMIC_ACQUIRE);
     return (out && w32.IsWindow(out)) ? out : nullptr;
 }

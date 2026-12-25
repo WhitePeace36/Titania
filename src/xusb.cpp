@@ -425,25 +425,35 @@ pend:   /* xs.lock held */
     }
     {
         OVL *o = (OVL *)ov;
+        void *hev = nullptr;
+        /* Fault-safe guest OVERLAPPED/IO_STATUS_BLOCK access under xs.lock (H10M-9): concurrent unmap/protect must not fault under lock. */
+        if (!nt && !tt_is_nt_req(ov) && !tt_peek_ptr(&o->hEvent, &hev)) {
+            pthread_mutex_unlock(&xs.lock);
+            return fail(998 /* ERROR_NOACCESS */);
+        }
+        if (!tt_poke(&o->InternalHigh, (ULONG_PTR)0) || !tt_poke<true>(&o->Internal, (ULONG_PTR)ST_PENDING)) {
+            pthread_mutex_unlock(&xs.lock);
+            return fail(998 /* ERROR_NOACCESS */);
+        }
         Wait w = code == IOCTL_XUSB_WAIT_FOR_INPUT ? W_INPUT : code == IOCTL_XUSB_WAIT_GUIDE_BUTTON ? W_GUIDE : W_EVENT;
         tt_xusbh::pend p = { ov, out, out_len, w == W_EVENT ? (WORD)0x0103 : ver, w, tt_issuer(), nt != nullptr, {}, nullptr, false };
         if (nt) {   /* its event is reset as the request pends; it keeps references to the event and the APC's thread */
             p.nt = *nt;
             if (p.nt.ev) { tt_event_reset(p.nt.ev); __atomic_add_fetch(&p.nt.ev->refs, 1, __ATOMIC_ACQ_REL); }
             if (p.nt.apc && tt_thread_has_teb() && (p.thread = tt_current()->handle_obj)) __atomic_add_fetch(&p.thread->refs, 1, __ATOMIC_ACQ_REL);
-        } else tt_overlapped_start(ov);   /* its event is reset, as for any operation that pends */
+        } else if (HANDLE evh = (HANDLE)((uintptr_t)hev & ~(uintptr_t)1)) {
+            tt::Ref e = tt::handle(evh, TT_OBJ_EVENT);
+            if (e) tt_event_reset(e.get());
+        }
         {
-            void *hev = nullptr;
             bool evless = !(__atomic_load_n(&h->obj->port_flags, __ATOMIC_ACQUIRE) & 2u /* FILE_SKIP_SET_EVENT_ON_HANDLE */) &&
-                          (nt ? !nt->ev : (!tt_is_nt_req(ov) && (!tt_peek_ptr(&o->hEvent, &hev) || !((uintptr_t)hev & ~(uintptr_t)1))));
+                          (nt ? !nt->ev : (!tt_is_nt_req(ov) && !((uintptr_t)hev & ~(uintptr_t)1)));
             if (evless) {
                 __atomic_and_fetch(&h->obj->port_flags, (uint8_t)~0x20u, __ATOMIC_RELEASE);
                 __atomic_add_fetch(&h->obj->nt_busy, 1u, __ATOMIC_ACQ_REL);
                 p.busy = true;
             }
         }
-        o->InternalHigh = 0;
-        __atomic_store_n(&o->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
         h->pending.push_back(p);
         if (!xs.worker) {
             pthread_t t;
@@ -459,7 +469,7 @@ pend:   /* xs.lock held */
                     if (p.nt.ev) tt_object_release(p.nt.ev);
                     if (p.thread) tt_object_release(p.thread);
                 }
-                __atomic_store_n(&o->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
+                tt_poke<true>(&o->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */);
                 tt_ov_wake_if_needed(ov);
                 return fail(ERROR_NOT_ENOUGH_MEMORY);
             }

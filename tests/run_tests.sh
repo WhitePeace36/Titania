@@ -6593,6 +6593,54 @@ run "test_h10_w2e_msi_1440 (H10S-4/6: oleaut32/msi COM vtable probing, AppCall, 
 if bwrap --dev-bind / / true 2>/dev/null; then
     run "test_h10_w2e_msi_1440 icon_enospc (H10S-8: register_product atomic icon write on full tmpfs keeps old icon intact and leaves no partial file)" "TEST_H10_W2E_MSI_1440 ICON_ENOSPC OK" sh -c 'P=$(mktemp -d) || exit 1; trap "command rm -rf \"\$P\"" EXIT; export TITANIA_PREFIX="$P/pfx" WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1; mkdir -p "$P/pfx/drive_c/windows/Installer/{14402E08-1440-4000-8000-000000000008}"; bwrap --dev-bind / / --size 8192 --tmpfs "$P/pfx/drive_c/windows/Installer/{14402E08-1440-4000-8000-000000000008}" ../titania test_h10_w2e_msi_1440.exe icon_enospc'
 else skip "test_h10_w2e_msi_1440 icon_enospc" "bwrap is missing or cannot make a namespace here"; fi
+run "test_h10_w3a_sys_1440 (H10M-6: DirectShow async_run_main worker_starting_/worker_ref_, Splitter stop_pending_/stopping_ unwind, ensure_quartz_ui_thread g_ui_starting + {ev, th} wait)" "TEST_H10_W3A_SYS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h10_w3a_sys_1440.exe
+run "test_h10_w3a_sys_1440 steam_stamp (H10M-8: Steam bridge batched staging + lock-free StageStatSig stamp skips StageLock on warm start, invalidates on update/repoint/delete/win_steam)" "TEST_H10_W3A_SYS_1440 STEAM_STAMP OK" sh -c '
+set -e
+T=$(mktemp -d) || exit 1
+trap "../titania --kill-prefix \"\$T/p\" >/dev/null 2>&1 || :; command rm -rf \"\$T\" || :" EXIT
+P=$T/p; S1=$T/steam1/legacycompat; S2=$T/steam2/legacycompat; SD="$P/drive_c/Program Files (x86)/Steam"
+mkdir -p "$P/drive_c/windows/system32" "$P/drive_c/windows/SysWOW64" "$S1" "$S2"
+for f in steamclient.dll steamclient64.dll GameOverlayRenderer.dll GameOverlayRenderer64.dll Steam.dll SteamService.exe; do
+    printf "V1_%s" "$f" >"$S1/$f"
+    printf "V2_%s" "$f" >"$S2/$f"
+done
+ln -s "$T/steam1" "$T/steamlink"
+run_s() { env -u TITANIA_DLL_PATH WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_NO_AUTOSTART_SERVICES=1 TITANIA_BUNDLED=0 TITANIA_VCREDIST=0 TITANIA_NVNGX_DIR=0 TITANIA_PROTON=0 TITANIA_PREFIX="$P" STEAM_COMPAT_CLIENT_INSTALL_PATH="$T/steamlink" SteamAppId=480 "$@"; }
+lock_test() {
+    command rm -f "$T/.lk"
+    python3 -I -c "import fcntl,os,sys,time; fd=os.open(sys.argv[1],os.O_RDWR|os.O_CREAT,0o644); fcntl.flock(fd,fcntl.LOCK_EX); open(sys.argv[2],\"w\").close(); time.sleep(6)" "$P/.titania-stage.lock" "$T/.lk" &
+    LP=$!; i=0; while [ ! -f "$T/.lk" ] && [ $i -lt 100 ]; do sleep 0.02; i=$((i+1)); done
+    rc=0; run_s timeout -k 1 2 ../titania test_h10_w3a_sys_1440.exe --noop >/dev/null 2>&1 || rc=$?
+    kill $LP 2>/dev/null || :; wait $LP 2>/dev/null || :
+    return $rc
+}
+# 1. Cold start stages all 6 files + manifest + stamp
+run_s ../titania test_h10_w3a_sys_1440.exe --noop >/dev/null
+[ -f "$P/.titania-steam-files" ] && [ -f "$P/.titania-steam-stamp" ] || { echo "FAIL steam manifest/stamp missing"; exit 1; }
+[ "$(cat "$SD/steamclient64.dll")" = "V1_steamclient64.dll" ] && [ "$(cat "$SD/steam.exe")" = "V1_SteamService.exe" ] || { echo "FAIL initial stage content"; exit 1; }
+# 2. Warm start MUST NOT block on StageLock (0 flock(LOCK_EX))
+lock_test || { echo "FAIL warm start blocked on StageLock"; exit 1; }
+# 3. Source file update invalidates stamp & updates staged copy
+printf "V1B_steamclient64.dll_upd" >"$S1/steamclient64.dll"
+run_s ../titania test_h10_w3a_sys_1440.exe --noop >/dev/null
+[ "$(cat "$SD/steamclient64.dll")" = "V1B_steamclient64.dll_upd" ] || { echo "FAIL source update missed"; exit 1; }
+# 4. Symlink repoint invalidates stamp & updates all staged files
+ln -sfn "$T/steam2" "$T/steamlink"
+run_s ../titania test_h10_w3a_sys_1440.exe --noop >/dev/null
+[ "$(cat "$SD/steamclient64.dll")" = "V2_steamclient64.dll" ] && [ "$(cat "$SD/steam.exe")" = "V2_SteamService.exe" ] || { echo "FAIL symlink repoint missed"; exit 1; }
+# 5. Deleted staged file invalidates stamp & restores it
+command rm -f "$SD/Steam.dll"
+run_s ../titania test_h10_w3a_sys_1440.exe --noop >/dev/null
+[ "$(cat "$SD/Steam.dll")" = "V2_Steam.dll" ] || { echo "FAIL deleted file not restored"; exit 1; }
+lock_test || { echo "FAIL post-restore warm start blocked on StageLock"; exit 1; }
+# 6. User-owned Windows steam.exe preserved and warm start still skips StageLock
+printf "REAL_WIN_STEAM_EXE" >"$SD/steam.exe"
+run_s ../titania test_h10_w3a_sys_1440.exe --noop >/dev/null
+[ "$(cat "$SD/steam.exe")" = "REAL_WIN_STEAM_EXE" ] || { echo "FAIL user-owned steam.exe clobbered"; exit 1; }
+lock_test || { echo "FAIL win_steam warm start blocked on StageLock"; exit 1; }
+echo "TEST_H10_W3A_SYS_1440 STEAM_STAMP OK"
+'
+run "test_h10_w3a_sys_1440 xusb (H10M-9: fault-safe OVERLAPPED writes under xs.lock on PAGE_READONLY/PAGE_NOACCESS without deadlock)" "TEST_H10_W3A_SYS_1440 XUSB OK" sh -c 'D=$(mktemp -d) || exit 1; trap "kill \$P 2>/dev/null; command rm -rf \"\$D\"" EXIT; : >"$D/log"; python3 -I ../../tests/fake_xusb.py "$D" 30 >"$D/log" 2>&1 & P=$!; i=0; until grep -q "FAKE XUSB READY" "$D/log" || [ $i -ge 200 ]; do sleep 0.05; i=$((i+1)); done; : >"$D/ready"; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_INPUT_DIR="$D/input" TITANIA_HID_ROOT="$D/hid" prlimit --core=1 ../titania test_h10_w3a_sys_1440.exe --xusb; R=$?; kill $P 2>/dev/null; wait $P 2>/dev/null; exit $R'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
