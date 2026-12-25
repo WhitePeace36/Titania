@@ -4723,7 +4723,10 @@ constexpr LONG wer_invalidarg = (LONG)0x80070057, wer_not_found = (LONG)0x800704
 LONG wer_add(std::vector<wer_entry> *&list, size_t max, wer_entry e, bool (*same)(const wer_entry &, const wer_entry &))
 {
     tt::ScopedLock l(wer_lock);
-    if (!list) list = new std::vector<wer_entry>;
+    if (!list) {
+        list = new (std::nothrow) std::vector<wer_entry>;
+        if (!list) return (LONG)0x8007000E /* E_OUTOFMEMORY */;
+    }
     for (auto &x : *list) if (same(x, e)) return 0;   /* already registered: S_OK (Windows' error here is undocumented) */
     if (list->size() >= max) return wer_full;
     list->push_back(std::move(e));

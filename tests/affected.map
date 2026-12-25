@@ -13373,3 +13373,11 @@ tests/test_h13_w2a_audio_1440.c      ^test_h13_w2a_audio_1440\b
 src/threadpool.cpp                   ^test_h13_w3a_tp_fiber_1440\b
 src/fiber.cpp                        ^test_h13_w3a_tp_fiber_1440\b
 tests/test_h13_w3a_tp_fiber_1440.c   ^test_h13_w3a_tp_fiber_1440\b
+# test_h13_w3d_ntdll_k32_1440: Hunt-13 Wave 3D (H13C-8/12/14/15/16)
+src/ntdll.cpp                        ^test_h13_w3d_ntdll_k32_1440\b
+src/ntdll_ldr.cpp                    ^test_h13_w3d_ntdll_k32_1440\b
+src/ntdll_thread.cpp                 ^test_h13_w3d_ntdll_k32_1440\b
+src/process.cpp                      ^test_h13_w3d_ntdll_k32_1440\b
+src/debugapi.cpp                     ^test_h13_w3d_ntdll_k32_1440\b
+src/kernel32_ext.cpp                 ^test_h13_w3d_ntdll_k32_1440\b
+tests/test_h13_w3d_ntdll_k32_1440.c  ^test_h13_w3d_ntdll_k32_1440\b

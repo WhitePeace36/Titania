@@ -26,6 +26,11 @@
 #include <vector>
 
 extern HANDLE tt_rthread_open_access(DWORD pid, DWORD tid, DWORD access);
+extern HANDLE tt_thread_create_nt(SIZE_T commit, SIZE_T reserve, ULONG zero_bits,
+                                  DWORD (WINAPI *start)(void *), void *arg, DWORD flags,
+                                  DWORD *tid, DWORD *err, NTSTATUS *nt_err,
+                                  const void *sa, bool inherit, DWORD handle_access,
+                                  bool hide_dbg, uint16_t teb_bits, void **teb_out);
 extern tt_object *tt_thread_object_by_id(DWORD tid);
 extern bool tt_open_process_mic(pid_t pid, DWORD *rights, bool max);
 extern "C" WINAPI bool tt_thread_has_teb_ms(void);
@@ -205,40 +210,21 @@ NTSTATUS create_thread(HANDLE *out, HANDLE process, void *start, void *arg, bool
     if (nt_flags & 0x02u /* THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH */) teb_bits |= TEB_STF_SKIP_THREAD_ATTACH;
     if (nt_flags & 0x10u /* THREAD_CREATE_FLAGS_LOADER_WORKER */)      teb_bits |= TEB_STF_LOADER_WORKER;
     if (nt_flags & 0x20u /* THREAD_CREATE_FLAGS_SKIP_LOADER_INIT */)   teb_bits |= TEB_STF_SKIP_LOADER_INIT;
-    bool need_pre_resume = hide_dbg || teb_bits != 0 || sa;
-    DWORD local_ct_flags = ct_flags | (need_pre_resume ? 4u /* CREATE_SUSPENDED */ : 0u);
-    /* Start suspended when HIDE_FROM_DEBUGGER or SameTebFlags bits must be applied before the thread runs.
-     * Pass NULL for tid when the caller did not ask for CLIENT_ID so CreateThread(..., NULL) does not
-     * stall on the child thread's startup futex before returning (matches Windows; ReactOS kernel32:Pipes). */
+    /* Pass SD, inherit flag, tracked access, hide_dbg, and SameTebFlags directly into tt_thread_create_nt
+     * so handle publication is atomic with SD/inherit/access. Pass NULL for tid when caller did not ask
+     * for CLIENT_ID so CreateThread(..., NULL) without SD does not stall on the child's startup futex. */
+    DWORD local_ct_flags = (suspended ? 4u /* CREATE_SUSPENDED */ : 0u) |
+                           (max_stack ? 0x10000u /* STACK_SIZE_PARAM_IS_A_RESERVATION */ : 0u);
     NTSTATUS nt_err = 0;
-    HANDLE h = tt_thread_create_ex(stack, max_stack, zero_bits, (DWORD (WINAPI *)(void *))start, arg, local_ct_flags, cid_out ? &tid : NULL, &err, &nt_err);
+    HANDLE h = tt_thread_create_nt(stack, max_stack, zero_bits, (DWORD (WINAPI *)(void *))start, arg, local_ct_flags,
+                                   cid_out ? &tid : NULL, &err, &nt_err,
+                                   sa, inherit, track_access ? tt_thread_rights(access) : 0u, hide_dbg, teb_bits, teb_out);
     if (!h) {
         if (nt_err) return nt_err;
         return err == ERROR_NOT_ENOUGH_MEMORY ? ST_NO_MEMORY :
                err == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED :
                err == ERROR_INVALID_PARAMETER ? ST_INVALID_PARAMETER : ST_NO_MEMORY;
     }
-    if (need_pre_resume || teb_out) {
-        tt::Ref r = tt::handle(h, TT_OBJ_THREAD);
-        if (r && r->u.thread.t) {
-            if (sa) tt_object_created(r.get(), sa);
-            if (hide_dbg) __atomic_store_n(&r->u.thread.t->dbg_hidden, true, __ATOMIC_RELEASE);
-            if (teb_bits && r->u.thread.t->teb) {
-                uint16_t *sf = (uint16_t *)(r->u.thread.t->teb + TEB_SameTebFlags);
-                __atomic_fetch_or(sf, teb_bits, __ATOMIC_RELEASE);
-            }
-            if (teb_out) *teb_out = r->u.thread.t->teb;
-        } else if (teb_out) {
-            *teb_out = NULL;
-        }
-    }
-    if (need_pre_resume && !suspended) {
-        KeepLastError keep;
-        API(rt, "kernel32", ResumeThread, DWORD (WINAPI *ResumeThread_t)(HANDLE));
-        rt(h);
-    }
-    if (inherit) tt_handle_set_flags(h, 1, 1);
-    if (track_access) tt_handle_set_access(h, tt_thread_rights(access));
     if (cid_out) { cid_out->UniqueProcess = (HANDLE)(ULONG_PTR)tt_win_id(tt_self_pid()); cid_out->UniqueThread = (HANDLE)(ULONG_PTR)tt_win_id(tid); }
     *out = h;
     return ST_SUCCESS;

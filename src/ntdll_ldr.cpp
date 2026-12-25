@@ -17,6 +17,7 @@
 #include "console_session.h"
 #include "util/endian.h"
 #include "util/fd_io.h"
+#include "util/guest_array.h"
 #include "util/guest_copy.h"
 #include "util/host_name.h"
 #include "util/pe_view.h"
@@ -577,6 +578,7 @@ static WINAPI NTSTATUS tt_LdrQueryImageFileExecutionOptions(const UNICODE_STRING
     size_t bs = k.find_last_of(u'\\');
     std::u16string path = u"\\Registry\\Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\" +
                           (bs == std::u16string::npos ? k : k.substr(bs + 1));
+    if (path.size() >= 0x7FFFu) return (NTSTATUS)0xC0000106u;   /* STATUS_NAME_TOO_LONG */
     UNICODE_STRING ps = {}; ps.Length = ps.MaximumLength = (USHORT)(path.size() * 2); ps.Buffer = (WCHAR *)path.c_str();
     OA oa = { sizeof oa, NULL, &ps, 0x40 /* OBJ_CASE_INSENSITIVE */, NULL, NULL };
     HANDLE hk = NULL;
@@ -2010,6 +2012,7 @@ static WINAPI NTSTATUS tt_LdrOpenImageFileOptionsKey(const UNICODE_STRING *sub_k
     std::u16string leaf = (sl != std::u16string::npos) ? sub.substr(sl + 1) : sub;
     if (leaf.empty()) return ST_INVALID_PARAMETER;
     std::u16string full = u"\\Registry\\Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\" + leaf;
+    if (full.size() >= 0x7FFFu) return (NTSTATUS)0xC0000106u;   /* STATUS_NAME_TOO_LONG */
     UNICODE_STRING us = {};
     us.Length = (USHORT)(full.size() * 2);
     us.MaximumLength = (USHORT)((full.size() + 1) * 2);
@@ -2090,11 +2093,27 @@ static WINAPI NTSTATUS tt_LdrQueryOptionalDelayLoadedAPI(HMODULE parent, const c
 {
     (void)parent; (void)flags;
     if (!dll_name || !proc_name) return ST_INVALID_PARAMETER;
+    size_t dlen = 0, plen = 0;
+    if (!tt_safe_cstrnlen(dll_name, 4096, &dlen)) return ST_ACCESS_VIOLATION;
+    const bool by_ord = (uintptr_t)proc_name < 0x10000u;
+    if (!by_ord && !tt_safe_cstrnlen(proc_name, 4096, &plen)) return ST_ACCESS_VIOLATION;
+    tt::guest_array<char, 256> dbuf(dlen + 1);
+    if (!dbuf.p) return ST_NO_MEMORY;
+    if (!dbuf.read(dll_name, dlen)) return ST_ACCESS_VIOLATION;
+    dbuf.p[dlen] = 0;
+    tt::guest_array<char, 256> pbuf(by_ord ? 1 : plen + 1);
+    const char *proc_arg = proc_name;
+    if (!by_ord) {
+        if (!pbuf.p) return ST_NO_MEMORY;
+        if (!pbuf.read(proc_name, plen)) return ST_ACCESS_VIOLATION;
+        pbuf.p[plen] = 0;
+        proc_arg = pbuf.p;
+    }
     API(gmh, "kernel32", GetModuleHandleA, WINAPI HMODULE (*GetModuleHandleA_t)(const char *));
     API(gpa, "kernel32", GetProcAddress, WINAPI void *(*GetProcAddress_t)(HMODULE, const char *));
     if (gmh && gpa) {
-        if (HMODULE m = gmh(dll_name)) {
-            if (gpa(m, proc_name)) return ST_SUCCESS;
+        if (HMODULE m = gmh(dbuf.p)) {
+            if (gpa(m, proc_arg)) return ST_SUCCESS;
         }
     }
     return ST_PROCEDURE_NOT_FOUND_;

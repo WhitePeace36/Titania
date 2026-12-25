@@ -3442,11 +3442,13 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
                     if (!w32 && tt_is_main_thread(t)) w32 = (tt_main_module && tt_main_module->entry) ? tt_main_module->entry : fallback_start;
                     void *sb = __atomic_load_n(&t->stack_base, __ATOMIC_ACQUIRE);
                     void *sl = __atomic_load_n(&t->stack_limit, __ATOMIC_ACQUIRE);
-                    if ((!sb || !sl) && t->teb && tt_mem_readable(t->teb + TEB_StackBase, 2 * sizeof(void *))) {
-                        if (!sb) sb = *(void **)(t->teb + TEB_StackBase);
-                        if (!sl) sl = *(void **)(t->teb + TEB_StackLimit);
+                    uint8_t *teb = __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
+                    if (teb) {
+                        void *v = nullptr;
+                        if (!sb && tt_peek_ptr(teb + TEB_StackBase, &v)) sb = v;
+                        if (!sl && tt_peek_ptr(teb + TEB_StackLimit, &v)) sl = v;
                     }
-                    void *teb_rep = (TT_64 || !t->teb) ? (void *)t->teb : (void *)(t->teb - 0x2000u);   /* WoW64 reports TEB64 */
+                    void *teb_rep = (TT_64 || !teb) ? (void *)teb : (void *)(teb - 0x2000u);   /* WoW64 reports TEB64 */
                     self_p.threads.push_back({ (DWORD)t->tid, fallback_start, w32, teb_rep, sb, sl, ct, tt_thread_get_nt_priority(t) });
                 }
             }
@@ -8438,6 +8440,7 @@ static WINAPI NTSTATUS_ tt_NtQueryMultipleValueKey(HANDLE k, KEY_VALUE_ENTRY_ *l
     if (NTSTATUS_ st = key_ref(k)) return st;
     if (!len) return ST_INVALID_PARAMETER;
     if (count && !list) return ST_INVALID_PARAMETER;
+    if (count > 65536u) return (NTSTATUS_)0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
     std::vector<std::u16string> names(count);
     for (ULONG i = 0; i < count; i++) {
         UNICODE_STRING *vn = NULL;
@@ -8449,15 +8452,19 @@ static WINAPI NTSTATUS_ tt_NtQueryMultipleValueKey(HANDLE k, KEY_VALUE_ENTRY_ *l
     std::vector<DWORD> types;
     std::vector<std::vector<uint8_t>> data;
     if (LONG e = tt_reg_query_values(k, names, &types, &data)) return reg_status(e);
-    ULONG total = 0;
+    uint64_t total = 0;
     for (ULONG i = 0; i < count; i++) {
-        ULONG size = (ULONG)data[i].size();
-        list[i].Type = types[i]; list[i].DataLength = size; list[i].DataOffset = total;
-        if (buf && total <= room && size <= room - total && size) memcpy((BYTE *)buf + total, data[i].data(), size);
+        uint64_t size = data[i].size();
+        list[i].Type = types[i];
+        list[i].DataLength = size <= UINT32_MAX ? (ULONG)size : UINT32_MAX;
+        list[i].DataOffset = total <= UINT32_MAX ? (ULONG)total : UINT32_MAX;
+        if (buf && total <= room && size <= (uint64_t)room - total && size)
+            memcpy((BYTE *)buf + (size_t)total, data[i].data(), (size_t)size);
         total += size;
     }
-    if (ret) memcpy(ret, &total, sizeof total);
-    memcpy(len, &total, sizeof total);
+    ULONG out_total = total <= UINT32_MAX ? (ULONG)total : UINT32_MAX;
+    if (ret) memcpy(ret, &out_total, sizeof out_total);
+    memcpy(len, &out_total, sizeof out_total);
     return total > room || (!buf && total) ? ST_BUFFER_TOO_SMALL : ST_SUCCESS;
 }
 /* hive files: NtLoadKey links one below \Registry\Machine or \Registry\User, NtUnloadKey removes it */

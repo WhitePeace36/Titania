@@ -2936,8 +2936,12 @@ void tt_suspended_peb_restore(void)
 /* as pthread_create, but without start_mask: the thread sets its processors itself (apply_pending), and its creator, often a pinned
  * render or job thread, pays nothing for it (bug: two system calls more, twice the time) */
 static int start_trampoline(pthread_t *th, const pthread_attr_t *a, tt_thread *t) { touch_stack(1); Sud32AllowGuard sud_allow; return next_pthread_create(th, a, thread_trampoline, t); }
-/* err: the error goes there, not to the TEB (a native thread: the debug port's, the handle broker's; review 157 L5) */
-HANDLE tt_thread_create_ex(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bits, DWORD (WINAPI *start)(void *), void *arg, DWORD flags, DWORD *tid, DWORD *err, NTSTATUS *nt_err)
+/* err: the error goes there, not to the TEB (a native thread: the debug port's, the handle broker's; review 157 L5).
+ * sa/inherit/handle_access/hide_dbg/teb_bits: applied atomically before handle publication so no concurrent
+ * observer can see a live thread handle with default SD, missing OBJ_INHERIT, or unrestricted rights. */
+HANDLE tt_thread_create_nt(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bits, DWORD (WINAPI *start)(void *), void *arg,
+                           DWORD flags, DWORD *tid, DWORD *err, NTSTATUS *nt_err, const void *sa, bool inherit,
+                           DWORD handle_access, bool hide_dbg, uint16_t teb_bits, void **teb_out)
 {
     auto fail = [err, nt_err](DWORD e, NTSTATUS nst = 0) {
         if (nt_err) *nt_err = nst;
@@ -2966,12 +2970,16 @@ HANDLE tt_thread_create_ex(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bit
         if (void *svc = tt_ntdll_svc_thread_start()) t->win32_start = svc;
     }
     t->arg = arg;
+    if (hide_dbg) __atomic_store_n(&t->dbg_hidden, true, __ATOMIC_RELEASE);
+    if (teb_bits && t->teb) __atomic_fetch_or((uint16_t *)(t->teb + TEB_SameTebFlags), teb_bits, __ATOMIC_RELEASE);
     { extern void tt_actctx_thread_prepare(const tt_thread *t); tt_actctx_thread_prepare(t); }
     /* a Linux thread inherits its creator's affinity: one Titania pinned is undone when this one starts */
     tt_thread *const cur = tt_thread_has_teb() ? tt_current() : nullptr;
     const bool inherited = cur && __atomic_load_n(&cur->affinity_applied, __ATOMIC_RELAXED);
     t->affinity_applied = inherited;
-    t->suspended = (flags & 4) != 0;   /* CREATE_SUSPENDED */
+    const bool caller_suspended = (flags & 4) != 0;   /* CREATE_SUSPENDED */
+    const bool hold_for_sd = (sa != nullptr) && !caller_suspended;
+    t->suspended = caller_suspended || hold_for_sd;
     t->resume_futex = t->suspended ? START_SUSPENDED : START_GO;
     tt_object *o = tt_thread_object_new(t);
     if (!o) {
@@ -2981,13 +2989,18 @@ HANDLE tt_thread_create_ex(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bit
         return fail(ERROR_NOT_ENOUGH_MEMORY);
     }
     t->handle_obj = o;
-    HANDLE h = tt_handle_alloc(o);          /* handle holds a reference */
-    if (!h) {   /* the handle table is full */
-        TT_TRACE("CreateThread: handle table full\n");
-        tt_object_release(o); tt_object_release(o);   /* the creator's and the thread's own reference */
-        thread_free_memory(t); tt_thread_unref(t);
-        tt_nosuspend_leave();
-        return fail(ERROR_NOT_ENOUGH_MEMORY);
+    extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
+    const uint8_t hflags = inherit ? 1u : 0u;
+    HANDLE h = NULL;
+    if (!sa) {
+        h = tt_handle_alloc_flags_access(o, hflags, handle_access);   /* handle holds a reference */
+        if (!h) {   /* the handle table is full */
+            TT_TRACE("CreateThread: handle table full\n");
+            tt_object_release(o); tt_object_release(o);   /* the creator's and the thread's own reference */
+            thread_free_memory(t); tt_thread_unref(t);
+            tt_nosuspend_leave();
+            return fail(ERROR_NOT_ENOUGH_MEMORY);
+        }
     }
     tt_thread_list_add(t);
     if (__builtin_expect(create_delay_ms, 0)) {   /* the test hook (TitaniaRegionTest op 21): listed, not started yet */
@@ -3079,17 +3092,59 @@ HANDLE tt_thread_create_ex(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bit
         tt_futex_wake((uint32_t *)&t->tid, INT32_MAX);
         if (t->counted) __atomic_sub_fetch(&live_threads, 1, __ATOMIC_ACQ_REL);
         thread_list_remove(t);
-        tt_handle_close_if(h, o);
+        if (h) tt_handle_close_if(h, o);
+        else tt_object_release(o);
         tt_object_release(o);   /* the reference the thread would have held */
         thread_free_memory(t); tt_thread_unref(t);
         tt_nosuspend_leave();
         return fail(r == EINVAL ? ERROR_INVALID_PARAMETER : ERROR_NOT_ENOUGH_MEMORY, stack_ntst);
     }
     if (cur && !inherited) thread_started(t, cur);
-    if (!(flags & 4 /* CREATE_SUSPENDED */)) tt_suspended_peb_restore();
+    if (!t->suspended) tt_suspended_peb_restore();
+    void *t_teb = t->teb;
     tt_nosuspend_leave();
-    if (tid) *tid = tt_thread_id(t);
+    if (sa) {
+        /* Attach SD after tid is bound (own_thr_put waits on tt_thread_id) and BEFORE publishing h in the handle table. */
+        tt_object_created(o, sa);
+        DWORD bound_tid = tid ? tt_thread_id(t) : 0;
+        __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);   /* pin o across publication + internal resume */
+        h = tt_handle_alloc_flags_access(o, hflags, handle_access);
+        if (!h) {
+            pthread_mutex_lock(&suspend_lock);
+            if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
+                t->suspended = 0;
+                __atomic_store_n(&t->resume_futex, START_KILLED, __ATOMIC_RELEASE);
+                tt_futex_wake(&t->resume_futex, 1);
+            }
+            pthread_mutex_unlock(&suspend_lock);
+            tt_object_release(o);   /* pin */
+            tt_object_release(o);   /* creator's ref */
+            return fail(ERROR_NOT_ENOUGH_MEMORY);
+        }
+        if (hold_for_sd) {
+            extern void tt_dr_ran(tt_thread *t);
+            pthread_mutex_lock(&suspend_lock);
+            if (t->suspended && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
+                tt_suspended_peb_restore();
+                t->suspended = 0;
+                if (t->dr7) tt_dr_ran(t);
+                uint32_t st = START_SUSPENDED;
+                __atomic_compare_exchange_n(&t->resume_futex, &st, START_GO, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+                tt_futex_wake(&t->resume_futex, 1);
+            }
+            pthread_mutex_unlock(&suspend_lock);
+        }
+        tt_object_release(o);   /* pin */
+        if (tid) *tid = bound_tid;
+    } else if (tid) {
+        *tid = tt_thread_id(t);
+    }
+    if (teb_out) *teb_out = t_teb;
     return h;
+}
+HANDLE tt_thread_create_ex(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bits, DWORD (WINAPI *start)(void *), void *arg, DWORD flags, DWORD *tid, DWORD *err, NTSTATUS *nt_err)
+{
+    return tt_thread_create_nt(commit_req, reserve_req, zero_bits, start, arg, flags, tid, err, nt_err, nullptr, false, 0, false, 0, nullptr);
 }
 HANDLE tt_thread_create_internal(SIZE_T stack, DWORD (WINAPI *start)(void *), void *arg, DWORD flags, DWORD *tid, DWORD *err)
 {

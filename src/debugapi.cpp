@@ -62,6 +62,7 @@
 #include "util/known_wait.h"
 #include "util/win_id.h"
 #include "util/wow64_out.h"
+#include <new>
 struct SD_;
 namespace tt_sec { bool probe_sd_read(const SD_ *sd, NTSTATUS *status); }
 #include <dirent.h>
@@ -1526,7 +1527,8 @@ target *find_target_locked(debug_object *d, DWORD pid)
 }
 target *add_target_locked(debug_object *d, DWORD pid, int fd, HANDLE hproc, bool only_this = false)
 {
-    target *t = new target();
+    target *t = new (std::nothrow) target();
+    if (!t) return NULL;
     t->pid = pid; t->fd = fd; t->hproc = hproc; t->only_this = only_this;
     if (hproc) {
         tt::Ref pr = tt::handle(hproc, TT_OBJ_PROCESS);
@@ -1946,7 +1948,12 @@ NTSTATUS wait_dbg_obj(tt_object *obj, debug_object *d, uint64_t end_100ns, bool 
                 tt_set_last_error(saved);
                 if (!hp) { close(fd); continue; }
                 int fl = fcntl(fd, F_GETFD); if (fl >= 0) fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
-                add_target_locked(d, (DWORD)m.a[0], fd, hp);
+                if (!add_target_locked(d, (DWORD)m.a[0], fd, hp)) {
+                    dbg_msg dm = {}; dm.op = DBGM_DETACH;
+                    send_rec(fd, dm, -1, true);
+                    close(fd);
+                    tt_handle_close(hp);
+                }
                 continue;
             }
             if (m.op != DBGM_EVENT || m.code < 1 || m.code > 8) { if (fd >= 0) close(fd); continue; }
@@ -2333,6 +2340,14 @@ static WINAPI NTSTATUS tt_NtDebugActiveProcess(HANDLE process, HANDLE dbg_handle
 
     pthread_mutex_lock(&d->mu);
     target *t = add_target_locked(d, pid, sv[0], hp, true);
+    if (!t) {
+        pthread_mutex_unlock(&d->mu);
+        dbg_msg dm = {}; dm.op = DBGM_DETACH;
+        send_rec(sv[0], dm, -1, true);
+        for (const queued_ev &q : init_q) if (q.fd >= 0) close(q.fd);
+        close(sv[0]); if (hp_obj) tt_handle_close_if(hp, hp_obj.get());
+        return DBG_ST_NO_MEM;
+    }
     t->is_attach = true;
 #if TT_64
     t->wow64_mods_queued = wow64_attach_mods;
@@ -2767,8 +2782,15 @@ static bool dbg_created_impl(DWORD pid, HANDLE hproc, DWORD flags, HANDLE explic
     if (err) { close(sv[0]); if (own) tt_handle_close_if(own, proc_ref.get()); tt_set_last_error(err); return false; }
     if (attach) {
         pthread_mutex_lock(&d->mu);
-        add_target_locked(d, pid, sv[0], own, explicit_dbg ? only_this : (flags & 2) != 0);
+        target *t = add_target_locked(d, pid, sv[0], own, explicit_dbg ? only_this : (flags & 2) != 0);
         pthread_mutex_unlock(&d->mu);
+        if (!t) {
+            dbg_msg dm = {}; dm.op = DBGM_DETACH;
+            send_rec(sv[0], dm, -1, true);
+            close(sv[0]); if (own) tt_handle_close_if(own, proc_ref.get());
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return false;
+        }
         return true;
     }
     /* inherited: our debugger gets the other end through our port */
