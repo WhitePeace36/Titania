@@ -3851,7 +3851,7 @@ static bool region_overlaps_locked(uintptr_t lo, uintptr_t hi)
 /* (tests) how often a move was tried, in how many steps moved pages were freed, and the most address space taken beyond a range;
  * 3/4/ptr (>=0x10000): per-test userspace instruction counter via perf_event_open (tests/test_thread_cost_1440.c, SUD32-safe) */
 static unsigned vm_away_count[3];
-static int test_perf_fd = -1;
+static __thread int test_perf_fd = -1;
 DWORD tt_test_vm_away(uintptr_t which)
 {
     const char *h = getenv("TITANIA_TEST_HOOKS");

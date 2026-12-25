@@ -1168,7 +1168,7 @@ static uint8_t *teb_slot_alloc(void)
             }
         }
         bool full_limit = (ai < 0 && teb_arena_n >= TEB_MAX_ARENAS);
-        bool first_arena = (teb_arena_n == 0);
+        int seen = teb_arena_n;
         pthread_mutex_unlock(&teb_arena_lock);
         if (ai >= 0) {
             DWORD err = 0;
@@ -1185,14 +1185,15 @@ static uint8_t *teb_slot_alloc(void)
         static constexpr size_t try_sizes[] = { 4u << 20, 2u << 20, 1u << 20 };
         uint8_t *base = NULL;
         size_t got_sz = 0;
-        for (size_t idx = first_arena ? 0 : 1; idx < 3; idx++) {
+        for (size_t idx = seen == 0 ? 0 : 1; idx < 3; idx++) {
             DWORD err = 0;
             base = (uint8_t *)tt_virtual_alloc(NULL, try_sizes[idx], 0x2000u /* MEM_RESERVE */ | 0x100000u /* MEM_TOP_DOWN */, 0x04u /* PAGE_READWRITE */, &err);
             if (base) { got_sz = try_sizes[idx]; break; }
         }
         if (!base) return NULL;
         pthread_mutex_lock(&teb_arena_lock);
-        bool keep = teb_arena_n < TEB_MAX_ARENAS;
+        bool keep = (teb_arena_n == seen && teb_arena_n < TEB_MAX_ARENAS);
+        bool retry = (teb_arena_n > seen);
         if (keep) {
             bool prim = (teb_arena_n == 0);
             size_t pref = prim ? TEB_ARENA_PREF0 : TEB_ARENA_PREFN;
@@ -1204,7 +1205,11 @@ static uint8_t *teb_slot_alloc(void)
             a.base = base; a.size = got_sz; a.first_off = pref; a.slots = slots; a.is_primary = prim;
         }
         pthread_mutex_unlock(&teb_arena_lock);
-        if (!keep) { tt_virtual_free(base, 0, 0x8000u /* MEM_RELEASE */); return NULL; }
+        if (!keep) {
+            tt_virtual_free(base, 0, 0x8000u /* MEM_RELEASE */);
+            if (retry) continue;
+            return NULL;
+        }
     }
 }
 

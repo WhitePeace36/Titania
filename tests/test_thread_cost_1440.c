@@ -112,6 +112,77 @@ static void until_it_fails(void)
     all_end(1);
 }
 
+#ifndef _WIN64
+/* Regression test for review #1032: concurrent CreateThread burst crossing primary i386 TEB arena
+ * boundary (223 slots) must grow by exactly one overflow arena with zero duplicate arenas or failures. */
+enum { BURST_BASE = 210, BURST_CREATORS = 8, BURST_EACH = 4, BURST_TOTAL = BURST_CREATORS * BURST_EACH };
+static HANDLE burst_go, burst_handles[BURST_TOTAL];
+static void *volatile burst_tebs[BURST_TOTAL];
+static volatile LONG burst_ready, burst_recorded;
+static DWORD WINAPI record_teb(void *p)
+{
+    void *volatile *slot = (void *volatile *)p;
+    *slot = (void *)NtCurrentTeb();
+    InterlockedIncrement(&burst_recorded);
+    WaitForSingleObject(go, INFINITE);
+    return 0;
+}
+static DWORD WINAPI burst_creator(void *p)
+{
+    int id = (int)(ULONG_PTR)p;
+    InterlockedIncrement(&burst_ready);
+    WaitForSingleObject(burst_go, INFINITE);
+    for (int j = 0; j < BURST_EACH; j++) {
+        int idx = id * BURST_EACH + j;
+        burst_handles[idx] = start(record_teb, (void *)&burst_tebs[idx], 0);
+    }
+    return 0;
+}
+static void teb_arena_burst(void)
+{
+    int have = 0;
+    fill(&have, BURST_BASE);
+    burst_go = CreateEventA(NULL, TRUE, FALSE, NULL);
+    burst_ready = 0; burst_recorded = 0;
+    memset(burst_handles, 0, sizeof burst_handles);
+    memset((void *)burst_tebs, 0, sizeof burst_tebs);
+    HANDLE creators[BURST_CREATORS];
+    for (int i = 0; i < BURST_CREATORS; i++) {
+        creators[i] = start(burst_creator, (void *)(ULONG_PTR)i, 0);
+        CHECK(creators[i], "burst creator %d", i);
+    }
+    for (int spin = 0; spin < 500 && burst_ready < BURST_CREATORS; spin++) Sleep(1);
+    CHECK(burst_ready == BURST_CREATORS, "burst ready %ld", (long)burst_ready);
+    SetEvent(burst_go);
+    CHECK(WaitForMultipleObjects(BURST_CREATORS, creators, TRUE, 5000) == WAIT_OBJECT_0, "burst creators");
+    for (int i = 0; i < BURST_CREATORS; i++) if (creators[i]) CloseHandle(creators[i]);
+    CloseHandle(burst_go);
+    for (int spin = 0; spin < 500 && burst_recorded < BURST_TOTAL; spin++) Sleep(1);
+    CHECK(burst_recorded == BURST_TOTAL, "burst recorded %ld/%d", (long)burst_recorded, BURST_TOTAL);
+    void *arenas[16];
+    int n_arenas = 0;
+    MEMORY_BASIC_INFORMATION m;
+    if (VirtualQuery(NtCurrentTeb(), &m, sizeof m) == sizeof m) arenas[n_arenas++] = m.AllocationBase;
+    for (int i = 0; i < BURST_TOTAL; i++) {
+        CHECK(burst_handles[i] != NULL && burst_tebs[i] != NULL, "burst thread %d", i);
+        if (!burst_tebs[i]) continue;
+        memset(&m, 0, sizeof m);
+        CHECK(VirtualQuery(burst_tebs[i], &m, sizeof m) == sizeof m && m.State == MEM_COMMIT &&
+              (ULONG_PTR)m.AllocationBase < (ULONG_PTR)burst_tebs[i] - 0x10000u,
+              "burst teb %d base=%p alloc=%p", i, burst_tebs[i], m.AllocationBase);
+        int seen = 0;
+        for (int a = 0; a < n_arenas; a++) if (arenas[a] == m.AllocationBase) seen = 1;
+        if (!seen && n_arenas < 16) arenas[n_arenas++] = m.AllocationBase;
+        memset(&m, 0, sizeof m);
+        CHECK(VirtualQuery((BYTE *)burst_tebs[i] - 0x1000u, &m, sizeof m) == sizeof m && m.State == MEM_COMMIT,
+              "burst teb64 %d", i);
+    }
+    CHECK(n_arenas == 2, "concurrent arena growth created %d arenas (expected 2)", n_arenas);
+    for (int i = 0; i < BURST_TOTAL; i++) h[have++] = burst_handles[i];
+    all_end(have);
+}
+#endif
+
 /* ---- exit codes, asked by another process */
 static DWORD WINAPI gives(void *p) { WaitForSingleObject(go, INFINITE); return (DWORD)(ULONG_PTR)p; }
 static int child(void)
@@ -172,6 +243,9 @@ int main(int argc, char **argv)
     if (!hook) return 1;
     counter_open();
     codes_of_another_process();
+#ifndef _WIN64
+    teb_arena_burst();
+#endif
     many();
     if (sizeof(void *) == 4) until_it_fails();
     if (counter >= 0 && seh_hook) seh_hook(NULL, (void *)4, 0x7E570008);
