@@ -313,6 +313,7 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
         "tt_GetHandleInformation",          # H9A-12-REST
         "tt_CancelWaitableTimer",           # H9A-12-REST
         "timer_cancel_ms",                  # H9A-12-REST
+        "tt_DuplicateHandle",               # H13K-1
     ),
     "rtl_sync.o": (
         "tt_RtlInitBarrier",
@@ -358,6 +359,12 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
         "tt_RtlEncodeRemotePointer",        # H9A-12-REST
         "tt_RtlDecodeRemotePointer",        # H9A-12-REST
     ),
+    "ntdll_vm.o": (                         # H13K-12
+        "tt_NtAllocateVirtualMemory",
+        "tt_NtAllocateVirtualMemoryEx",
+        "tt_VirtualAlloc2",
+        "tt_VirtualAlloc2FromApp",
+    ),
     "ws2_32_sock.o": (
         "tt_WSAGetOverlappedResult",
     ),
@@ -390,6 +397,27 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
         "tt_HeapFree",
         "tt_HeapReAlloc",
         "tt_HeapSize",
+    ),
+    "kernel32_vm.o": (              # H13K-12
+        "tt_k32::tt_VirtualAlloc",
+        "tt_VirtualAllocEx",
+        "tt_k32::tt_VirtualFree",
+        "tt_VirtualFreeEx",
+        "tt_VirtualProtect",
+        "tt_VirtualProtectEx",
+        "tt_virtual_commit_fast_ms",
+        "region_set_single_locked",
+    ),
+    "nls.o": (                      # H13E-18
+        "tt_GetUserDefaultLCID",
+        "tt_GetSystemDefaultLCID",
+        "tt_GetUserDefaultLangID",
+        "tt_GetSystemDefaultLangID",
+        "tt_GetThreadLocale",
+        "tt_SetThreadLocale",
+        "tt_thread_acp",
+        "tt_GetStringTypeW",
+        "tt_GetStringTypeExW",
     ),
     "user32_geom.o": (
         "tt_GetWindowRect",
@@ -424,6 +452,7 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
     ),
     "xinput.o": (                   # H9A-13
         "tt_XInputGetCapabilities",
+        "tt_XInputGetKeystroke",    # H13A-9
     ),
     "audio.o": (                    # H10M-7
         "AudioClient::GetCurrentPadding",
@@ -441,6 +470,8 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
         "AudioClient::position",
         "AudioClient::heard_frames",
         "MockAudioStream::heard",
+        "SpatialAudioStream::EndUpdatingAudioObjects",  # H13A-10
+        "spatial_static_pos",                           # H13A-10
     ),
     "audio_pw.o": (                 # H10M-7
         "PwStream::heard",
@@ -467,6 +498,187 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
         "tt_ds::Buffer::play_cursor_locked",
         "tt_ds::Buffer::stop_locked",
         "tt_ds::Device::lag",
+    ),
+    "dsound_ds.o": (                # H13A-10
+        "tt_ds::Listener3D::CommitDeferredSettings",
+        "tt_ds::Listener3D::SetAllParameters",
+        "tt_ds::Listener3D::SetDistanceFactor",
+        "tt_ds::Listener3D::SetDopplerFactor",
+        "tt_ds::Listener3D::SetOrientation",
+        "tt_ds::Listener3D::SetPosition",
+        "tt_ds::Listener3D::SetRolloffFactor",
+        "tt_ds::Listener3D::SetVelocity",
+        "tt_ds::Buffer3D::SetAllParameters",
+        "tt_ds::Buffer3D::SetConeAngles",
+        "tt_ds::Buffer3D::SetConeOrientation",
+        "tt_ds::Buffer3D::SetConeOutsideVolume",
+        "tt_ds::Buffer3D::SetMaxDistance",
+        "tt_ds::Buffer3D::SetMinDistance",
+        "tt_ds::Buffer3D::SetMode",
+        "tt_ds::Buffer3D::SetPosition",
+        "tt_ds::Buffer3D::SetVelocity",
+    ),
+    "dsound_fx.o": (                # H13X-14
+        "tt_ds::DmoObject::GetInputStatus",
+        "tt_ds::DmoParams::GetParam",
+        "tt_ds::DmoParams::SetParam",
+        "tt_ds::FxObj<tt_ds::CompressorCore, tt_ds::DSFXCompressor>::GetAllParameters",
+        "tt_ds::FxObj<tt_ds::CompressorCore, tt_ds::DSFXCompressor>::SetAllParameters",
+        "tt_ds::FxObj<tt_ds::DistortionCore, tt_ds::DSFXDistortion>::GetAllParameters",
+        "tt_ds::FxObj<tt_ds::DistortionCore, tt_ds::DSFXDistortion>::SetAllParameters",
+        "tt_ds::FxObj<tt_ds::EchoCore, tt_ds::DSFXEcho>::GetAllParameters",
+        "tt_ds::FxObj<tt_ds::EchoCore, tt_ds::DSFXEcho>::SetAllParameters",
+        "tt_ds::FxObj<tt_ds::GargleCore, tt_ds::DSFXGargle>::GetAllParameters",
+        "tt_ds::FxObj<tt_ds::GargleCore, tt_ds::DSFXGargle>::SetAllParameters",
+        "tt_ds::FxObj<tt_ds::ModCore<false>, tt_ds::DSFXChorus>::GetAllParameters",
+        "tt_ds::FxObj<tt_ds::ModCore<false>, tt_ds::DSFXChorus>::SetAllParameters",
+        "tt_ds::FxObj<tt_ds::ModCore<true>, tt_ds::DSFXChorus>::GetAllParameters",
+        "tt_ds::FxObj<tt_ds::ModCore<true>, tt_ds::DSFXChorus>::SetAllParameters",
+        "tt_ds::FxObj<tt_ds::ParamEqCore, tt_ds::DSFXParamEq>::GetAllParameters",
+        "tt_ds::FxObj<tt_ds::ParamEqCore, tt_ds::DSFXParamEq>::SetAllParameters",
+        "tt_ds::FxObj<tt_ds::WavesCore, tt_ds::DSFXWavesReverb>::GetAllParameters",
+        "tt_ds::FxObj<tt_ds::WavesCore, tt_ds::DSFXWavesReverb>::SetAllParameters",
+        "tt_ds::I3DL2Obj::GetAllParameters",
+        "tt_ds::I3DL2Obj::GetPreset",
+        "tt_ds::I3DL2Obj::GetQuality",
+        "tt_ds::I3DL2Obj::SetAllParameters",
+        "tt_ds::I3DL2Obj::SetPreset",
+        "tt_ds::I3DL2Obj::SetQuality",
+    ),
+    "xaudio2_voice.o": (            # H11G-7
+        "tt_xa2::SourceVoice::GetState",
+        "tt_xa2::SourceVoiceT<tt_xa2::IXAudio2SourceVoice>::Discontinuity",
+        "tt_xa2::SourceVoiceT<tt_xa2::IXAudio2SourceVoice>::GetFrequencyRatio",
+        "tt_xa2::SourceVoiceT<tt_xa2::IXAudio2SourceVoice>::SetFrequencyRatio",
+        "tt_xa2::SourceVoiceT<tt_xa2::IXAudio2SourceVoice>::SubmitSourceBuffer",
+        "tt_xa2::SourceVoiceT<tt_xa2::IXAudio2SourceVoice>::Stop",
+        "tt_xa2::SourceVoiceT<tt_xa2::IXAudio2SourceVoice>::Start",
+        "tt_xa2::SourceVoiceT<tt_xa2::IXAudio2SourceVoice>::ExitLoop",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2SourceVoice>::GetOutputMatrix",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2SourceVoice>::SetOutputMatrix",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2SourceVoice>::GetChannelVolumes",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2SourceVoice>::SetChannelVolumes",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2SourceVoice>::GetFilterParameters",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2SourceVoice>::SetFilterParameters",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2SourceVoice>::GetOutputFilterParameters",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2SourceVoice>::SetOutputFilterParameters",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2SourceVoice>::GetVolume",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2SourceVoice>::SetVolume",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2SubmixVoice>::GetOutputMatrix",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2SubmixVoice>::SetOutputMatrix",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2SubmixVoice>::GetChannelVolumes",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2SubmixVoice>::SetChannelVolumes",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2SubmixVoice>::GetFilterParameters",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2SubmixVoice>::SetFilterParameters",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2SubmixVoice>::GetOutputFilterParameters",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2SubmixVoice>::SetOutputFilterParameters",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2SubmixVoice>::GetVolume",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2SubmixVoice>::SetVolume",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2MasteringVoice>::GetOutputMatrix",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2MasteringVoice>::SetOutputMatrix",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2MasteringVoice>::GetChannelVolumes",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2MasteringVoice>::SetChannelVolumes",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2MasteringVoice>::GetFilterParameters",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2MasteringVoice>::SetFilterParameters",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2MasteringVoice>::GetOutputFilterParameters",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2MasteringVoice>::SetOutputFilterParameters",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2MasteringVoice>::GetVolume",
+        "tt_xa2::VoiceImpl<tt_xa2::IXAudio2MasteringVoice>::SetVolume",
+    ),
+    "xaudio2_fx.o": (               # H13A-2 / H13A-15
+        "tt_xa2::VolumeMeter::Process",
+        "tt_xa2::Reverb::Process",
+        "tt_xa2::FxXapo<tt_xa2::FXEq, tt_xa2::FXEQ_PARAMETERS>::Process",
+        "tt_xa2::FxXapo<tt_xa2::FXEcho, tt_xa2::FXECHO_PARAMETERS>::Process",
+        "tt_xa2::FxXapo<tt_xa2::FXLimiter, tt_xa2::FXMASTERINGLIMITER_PARAMETERS>::Process",
+        "tt_xa2::FxXapo<tt_xa2::FXReverbFx, tt_xa2::FXREVERB_PARAMETERS>::Process",
+    ),
+    "xaudio2_hrtf.o": (             # H13A-8
+        "tt_xa2::HrtfApo::Process",
+    ),
+    "rtworkq.o": (                  # H13M-14
+        "tt_RtwqGetPlatform",
+        "tt_RtwqCreateAsyncResult",
+        "tt_RtwqPutWorkItem",
+        "tt_RtwqInvokeCallback",
+        "tt_RtwqLockWorkQueue",
+        "tt_RtwqUnlockWorkQueue",
+        "tt_rtworkq::AsyncResult::AddRef",
+        "tt_rtworkq::AsyncResult::Release",
+        "tt_rtworkq::AsyncResult::GetStatus",
+        "tt_rtworkq::AsyncResult::SetStatus",
+        "tt_rtworkq::AsyncResult::GetStateNoAddRef",
+    ),
+    "d3dkmt.o": (                   # H11G-7
+        "tt_D3DKMTGetScanLine",
+        "tt_D3DKMTQueryAdapterInfo",
+        "tt_D3DKMTWaitForVerticalBlankEvent",
+        "tt_D3DKMTWaitForVerticalBlankEvent2",
+        "tt_D3DKMTSignalSynchronizationObjectFromCpu",
+        "tt_D3DKMTWaitForSynchronizationObjectFromCpu",
+    ),
+    "vblank.o": (                   # H11G-7
+        "tt_vblank_scanline_ms",
+    ),
+    "ddraw.o": (                    # H13X-13
+        "SurfIface::AddRef",
+        "SurfIface::Release",
+        "SurfIface::Lock",
+        "SurfIface::Unlock",
+        "SurfIface::Blt",
+        "SurfIface::BltFast",
+        "do_blt",
+        "SurfIface::GetSurfaceDesc",
+        "SurfIface::GetCaps",
+        "SurfIface::GetPixelFormat",
+        "SurfIface::GetFlipStatus",
+        "SurfIface::GetBltStatus",
+        "SurfIface::ReleaseDC",
+        "Tex1Iface::AddRef",
+        "Tex1Iface::Release",
+        "Tex2Iface::AddRef",
+        "Tex2Iface::Release",
+        "Palette::AddRef",
+        "Palette::Release",
+        "Palette::GetCaps",
+        "Device7::AddRef",
+        "Device7::Release",
+        "Device7::BeginScene",
+        "Device7::EndScene",
+        "Device7::SetViewport",
+        "Device7::GetViewport",
+        "Device7::SetMaterial",
+        "Device7::GetMaterial",
+        "Device7::SetTexture",
+        "Device7::GetTexture",
+        "tt_AcquireDDThreadLock",
+        "tt_ReleaseDDThreadLock",
+        "tt_DDInternalLock",
+        "tt_DDInternalUnlock",
+    ),
+    "amd_ags.o": (                  # H13X-14
+        "tt_ags_is_old",
+        "tt_ags_depth_entry",
+        "tt_ags_depth_new",
+        "tt_ags_depth_old",
+        "tt_ags_uavbegin_entry",
+        "tt_ags_uavbegin_new",
+        "tt_ags_uavbegin_old",
+        "tt_ags_uavend_entry",
+        "tt_ags_uavend_new",
+        "tt_ags_uavend_old",
+        "tt_ags_mdi_entry",
+        "tt_ags_mdi_new",
+        "tt_ags_mdi_old",
+        "tt_ags_mdii_entry",
+        "tt_ags_mdii_new",
+        "tt_ags_mdii_old",
+        "tt_ags_mdic_entry",
+        "tt_ags_mdic_new",
+        "tt_ags_mdic_old",
+        "tt_ags_mdiic_entry",
+        "tt_ags_mdiic_new",
+        "tt_ags_mdiic_old",
     ),
     "hid.o": (                      # H10M-7
         "tt_HidP_GetCaps",
@@ -570,6 +782,92 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
         "tt_m_fmax",
         "tt_m_fmaxf",
     ),
+    "msvcrt_fenv.o": (              # H13E-17
+        "int tt__controlfp_s<(crt_dll)0>",
+        "int tt__controlfp_s<(crt_dll)1>",
+        "int tt__controlfp_s<(crt_dll)2>",
+        "tt__clearfp",
+        "tt__control87",
+        "tt__controlfp",
+        "tt__fpreset",
+        "tt__set_controlfp",
+        "tt__statusfp",
+        "tt_feclearexcept",
+        "tt_fegetround",
+        "tt_feraiseexcept",
+        "tt_fesetround",
+        "tt_fetestexcept",
+        "ucrt_fegetenv",
+        "ucrt_fegetexceptflag",
+        "ucrt_feholdexcept",
+        "ucrt_fesetenv",
+        "ucrt_fesetexceptflag",
+        "ucrt_feupdateenv",
+    ),
+    "msvcrt_str.o": (
+        "tt_strlen",
+        "tt_strnlen",
+        "tt_strchr",
+        "tt_strrchr",
+        "tt_strcmp",
+        "tt_strncmp",
+        "tt_crt_wcslen",
+        "tt_wcsnlen",
+        "tt_wcscmp",
+        "tt_wcsncmp",
+        "tt_wcschr",
+        "tt_wcsrchr",
+        "tt__wcsicmp",
+        "tt__wcsnicmp",
+        "ucrt_strncmp",
+        # H13E-19
+        "end_atoi",
+        "end_atoi64",
+        "end_strtol",
+        "end_strtoul",
+        "int tt__stricmp<(crt_dll)0, false>",
+        "int tt__stricmp<(crt_dll)0, true>",
+        "int tt__stricmp<(crt_dll)1, false>",
+        "int tt__stricmp<(crt_dll)2, true>",
+        "int tt__stricmp_l<(crt_dll)0, false>",
+        "int tt__stricmp_l<(crt_dll)0, true>",
+        "int tt__strnicmp<(crt_dll)0, false>",
+        "int tt__strnicmp<(crt_dll)0, true>",
+        "int tt__strnicmp<(crt_dll)1, false>",
+        "int tt__strnicmp<(crt_dll)2, true>",
+        "int tt__strnicmp_l<(crt_dll)0, false>",
+        "int tt__strnicmp_l<(crt_dll)0, true>",
+        "long strtoi64_<(crt_dll)0>",
+        "long strtoi64_<(crt_dll)1>",
+        "long strtoi64_<(crt_dll)2>",
+        "msvcrt_strtol",
+        "msvcrt_strtoul",
+        "tt__atoi64",
+        "tt_crt::tt__strtoi64",
+        "tt_crt::tt__strtoui64",
+        "tt_crt::tt__wcstoi64",
+        "tt_crt::tt__wcstoui64",
+        "tt_crt::tt_atoll",
+        "tt_crt::tt_strtol",
+        "tt_crt::tt_strtoul",
+        "tt_crt::tt_wcstol",
+        "tt_crt::tt_wcstoul",
+        "tt_crt::ucrt_atoi",
+        "tt_crt::ucrt_strtoul",
+        "tt_crt::ucrt_strtoul_l",
+        "tt_crt::ucrt_strtoull",
+        "tt_crt::ucrt_strtoull_l",
+        "tt_strtoll",
+        "tt_strtoull",
+        "unsigned long strtoui64_<(crt_dll)1>",
+        "unsigned long strtoui64_<(crt_dll)2>",
+    ),
+}
+
+# Of these, the ones that must look at 16 bytes at a time (util/page_scan.h): their code has a pmovmskb. One character
+# per step cost 4 to 5 times the instructions (HOT-5).
+VECTOR_ENFORCED: Dict[str, Tuple[str, ...]] = {
+    "msvcrt.o": ("tt_memcmp", "tt_memchr"),
     "msvcrt_str.o": (
         "tt_strlen",
         "tt_strnlen",
@@ -587,13 +885,6 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
         "tt__wcsnicmp",
         "ucrt_strncmp",
     ),
-}
-
-# Of these, the ones that must look at 16 bytes at a time (util/page_scan.h): their code has a pmovmskb. One character
-# per step cost 4 to 5 times the instructions (HOT-5).
-VECTOR_ENFORCED: Dict[str, Tuple[str, ...]] = {
-    "msvcrt.o": ("tt_memcmp", "tt_memchr"),
-    "msvcrt_str.o": XMM_ENFORCED["msvcrt_str.o"],
 }
 # check 1 goes through XMM_ENFORCED: a name that is only here would pass unseen
 assert all(set(names) <= set(XMM_ENFORCED.get(obj, ())) for obj, names in VECTOR_ENFORCED.items()), "VECTOR_ENFORCED has names XMM_ENFORCED does not"
@@ -848,12 +1139,20 @@ def _is_elf64_x86_64(path: str) -> bool:
 
 
 def _canonical_sym_name(demangled: str) -> str:
-    # Strip leading `(anonymous namespace)::` so `find("(")` finds the parameter list, not the namespace
+    # Strip leading `(anonymous namespace)::` and ignore `(...)` inside `<...>` template args
+    # (e.g. `int tt__controlfp_s<(crt_dll)0>(...)`) so we cut at the parameter list `(`.
     s = demangled.strip()
     if s.startswith("(anonymous namespace)::"):
         s = s[len("(anonymous namespace)::"):]
-    p = s.find("(")
-    return s[:p].strip() if p >= 0 else s
+    depth = 0
+    for i, ch in enumerate(s):
+        if ch == "<":
+            depth += 1
+        elif ch == ">" and depth > 0:
+            depth -= 1
+        elif ch == "(" and depth == 0:
+            return s[:i].strip()
+    return s
 
 
 def check_xmm_and_canary(obj_dir: str, explicit_obj: bool, allow_missing: bool = False) -> Tuple[List[Finding], List[str]]:
@@ -6902,6 +7201,13 @@ def run_self_test() -> int:
                 )
             else:
                 print(f"  [SKIP] check 1 vector compile failed: {p.stderr.strip()}")
+
+            expect(
+                _canonical_sym_name("int tt__controlfp_s<(crt_dll)0>(unsigned int*, unsigned int, unsigned int)")
+                == "int tt__controlfp_s<(crt_dll)0>"
+                and _canonical_sym_name("(anonymous namespace)::SurfIface::Lock(RECT*)") == "SurfIface::Lock",
+                "check 1 _canonical_sym_name preserves template cast args and strips anonymous namespace",
+            )
 
             # Check 44: one clock with libgcc's division and without rdtsc, one as it should be; the updater's lock on the flag's line
             clk_dir = os.path.join(tmp, "clk")
