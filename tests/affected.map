@@ -13785,3 +13785,15 @@ src/mfsource.cpp                     ^test_battlebit_mp4_1440\b
 src/mf_ffmpeg.h                      ^test_battlebit_mp4_1440\b
 src/mfreader.cpp                     ^test_battlebit_mp4_1440\b
 tests/test_battlebit_mp4_1440.c      ^test_battlebit_mp4_1440\b
+# test_h13_w11b2_gdip_dw_1440: Hunt-13 Wave 11B-2 (H13V-5, H13V-6, H13V-12, H13V-15, H13V-21, H13V-24, H13V-27)
+src/gdiplus_text.cpp                 ^test_h13_w11b2_gdip_dw_1440\b
+src/gdiplus.cpp                      ^test_h13_w11b2_gdip_dw_1440\b
+src/gdiplus_image.cpp                ^test_h13_w11b2_gdip_dw_1440\b
+src/gdiplus_brush.cpp                ^test_h13_w11b2_gdip_dw_1440\b
+src/dwrite_fontset.cpp               ^test_h13_w11b2_gdip_dw_1440\b
+src/dwrite_tables.cpp                ^test_h13_w11b2_gdip_dw_1440\b
+src/dwrite_fallback.cpp              ^test_h13_w11b2_gdip_dw_1440\b
+src/gdi_misc.cpp                     ^test_h13_w11b2_gdip_dw_1440\b
+src/gdi_ext.cpp                      ^test_h13_w11b2_gdip_dw_1440\b
+src/d2d1_geom.cpp                    ^test_h13_w11b2_gdip_dw_1440\b
+tests/test_h13_w11b2_gdip_dw_1440.c  ^test_h13_w11b2_gdip_dw_1440\b

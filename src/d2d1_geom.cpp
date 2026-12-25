@@ -817,7 +817,8 @@ struct StrokeStyle final : Com<StrokeStyle, ID2D1StrokeStyle1> {
     }
     void WINAPI GetDashes(FLOAT *d, UINT32 n) override
     {
-        if (!d) return;
+        size_t cb = 0;
+        if (!d || !n || !tt::checked_mul((size_t)n, sizeof(FLOAT), &cb) || !tt_mem_writable(d, cb)) return;
         static const FLOAT d_dash[2] = { 2.0f, 2.0f };
         static const FLOAT d_dot[2] = { 0.0f, 2.0f };
         static const FLOAT d_dashdot[4] = { 2.0f, 2.0f, 0.0f, 2.0f };
@@ -921,6 +922,14 @@ void emit_loops(const std::vector<Poly> &loops, ID2D1SimplifiedGeometrySink *sin
 }
 namespace {
 
+static inline bool read_xf(const D2D1_MATRIX_3X2_F *xf, Mat *out)
+{
+    if (!xf) { *out = IDENTITY; return true; }
+    if (!tt_mem_readable(xf, sizeof(*xf))) return false;
+    memcpy(out, xf, sizeof(*out));
+    return true;
+}
+
 /* the ID2D1Geometry methods, shared by every geometry class */
 template <class D, class I> struct Geom : Com<D, I> {
     GeometryImpl core;
@@ -946,9 +955,10 @@ template <class D, class I> struct Geom : Com<D, I> {
     {
         core.sync();
         if (!core.is_ready()) return D2DERR_WRONG_STATE;
-        if (!bounds) return E_INVALIDARG;
+        Mat m;
+        if (!bounds || !tt_mem_writable(bounds, sizeof(*bounds)) || !read_xf(xf, &m)) return E_INVALIDARG;
         std::vector<Poly> polys;
-        flatten(core.path, xf ? *xf : IDENTITY, 0.05f, polys, false);
+        flatten(core.path, m, 0.05f, polys, false);
         poly_bounds(polys, bounds);
         return S_OK;
     }
@@ -956,9 +966,10 @@ template <class D, class I> struct Geom : Com<D, I> {
     {
         core.sync();
         if (!core.is_ready()) return D2DERR_WRONG_STATE;
+        Mat m;
+        if (!read_xf(xf, &m)) return E_INVALIDARG;
         StrokeProps sp;
         if (style && !stroke_props_of(style, &sp)) return E_INVALIDARG;
-        Mat m = xf ? *xf : IDENTITY;
         float sc = max_scale(m);
         if (!(tol > 0)) tol = 0.25f;
         std::vector<Poly> lines;
@@ -974,7 +985,7 @@ template <class D, class I> struct Geom : Com<D, I> {
     }
     HRESULT WINAPI GetWidenedBounds(FLOAT width, ID2D1StrokeStyle *style, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, D2D1_RECT_F *bounds) override
     {
-        if (!bounds) return E_INVALIDARG;
+        if (!bounds || !tt_mem_writable(bounds, sizeof(*bounds))) return E_INVALIDARG;
         std::vector<Poly> polys;
         HRESULT hr = widened(width, style, xf, tol, polys);
         if (FAILED(hr)) return hr;
@@ -984,7 +995,7 @@ template <class D, class I> struct Geom : Com<D, I> {
     virtual float stroke_hit_tol(float tol) const { return tol > 0 ? tol : 0.25f; }
     HRESULT WINAPI StrokeContainsPoint(D2D1_POINT_2F p, FLOAT width, ID2D1StrokeStyle *style, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, BOOL *contains) override
     {
-        if (!contains) return E_INVALIDARG;
+        if (!contains || !tt_mem_writable(contains, sizeof(*contains))) return E_INVALIDARG;
         *contains = FALSE;
         std::vector<Poly> polys;
         HRESULT hr = widened(width, style, xf, tol, polys);
@@ -996,9 +1007,10 @@ template <class D, class I> struct Geom : Com<D, I> {
     {
         core.sync();
         if (!core.is_ready()) return D2DERR_WRONG_STATE;
-        if (!contains) return E_INVALIDARG;
+        Mat m;
+        if (!contains || !tt_mem_writable(contains, sizeof(*contains)) || !read_xf(xf, &m)) return E_INVALIDARG;
         std::vector<Poly> polys;
-        flatten(core.path, xf ? *xf : IDENTITY, tol > 0 ? tol : 0.25f, polys, false);
+        flatten(core.path, m, tol > 0 ? tol : 0.25f, polys, false);
         *contains = polys_contain(polys, core.path.fill_mode == D2D1_FILL_MODE_WINDING, { p.x, p.y }, tol > 0 ? tol : 0.25f);
         return S_OK;
     }
@@ -1010,19 +1022,22 @@ template <class D, class I> struct Geom : Com<D, I> {
     /* the other geometry of a call: it must be one of this factory's, and closed */
     HRESULT other_area(ID2D1Geometry *g, const D2D1_MATRIX_3X2_F *xf, float tol, Filled &out)
     {
+        Mat m;
+        if (!read_xf(xf, &m)) return E_INVALIDARG;
         GeometryImpl *gi = geometry_impl(g);
         if (!gi) return E_INVALIDARG;
         HRESULT hr = gi->factory != core.factory ? D2DERR_WRONG_FACTORY : !gi->is_ready() ? D2DERR_WRONG_STATE : S_OK;
-        if (hr == S_OK) area(*gi, xf, tol, out);
+        if (hr == S_OK) area(*gi, &m, tol, out);
         geometry_release(gi);
         return hr;
     }
     HRESULT WINAPI CompareWithGeometry(ID2D1Geometry *g, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, UINT32 *rel) override
     {
         core.sync();
-        if (rel) *rel = D2D1_GEOMETRY_RELATION_UNKNOWN;
+        bool rel_ok = rel && tt_mem_writable(rel, sizeof(*rel));
+        if (rel_ok) *rel = D2D1_GEOMETRY_RELATION_UNKNOWN;
         if (!core.is_ready()) return D2DERR_WRONG_STATE;
-        if (!rel) return E_INVALIDARG;
+        if (!rel_ok) return E_INVALIDARG;
         Filled a, b;
         HRESULT hr = other_area(g, xf, tol, b);
         if (FAILED(hr)) return hr;
@@ -1033,18 +1048,20 @@ template <class D, class I> struct Geom : Com<D, I> {
     {
         core.sync();
         if (!core.is_ready()) return D2DERR_WRONG_STATE;
-        if (!sink || option > 1 || !tt_probe_com_iface(sink, 10, true)) return E_INVALIDARG;
-        emit_path(core.path, xf, option == D2D1_GEOMETRY_SIMPLIFICATION_OPTION_LINES, tol, sink);
+        Mat m;
+        if (!sink || option > 1 || !read_xf(xf, &m) || !tt_probe_com_iface(sink, 10, true)) return E_INVALIDARG;
+        emit_path(core.path, &m, option == D2D1_GEOMETRY_SIMPLIFICATION_OPTION_LINES, tol, sink);
         return S_OK;
     }
     HRESULT WINAPI Tessellate(const D2D1_MATRIX_3X2_F *xf, FLOAT tol, ID2D1TessellationSink *sink) override
     {
         core.sync();
         if (!core.is_ready()) return D2DERR_WRONG_STATE;
-        if (!sink || !tt_probe_com_iface(sink, 5, true)) return E_INVALIDARG;
+        Mat m;
+        if (!sink || !read_xf(xf, &m) || !tt_probe_com_iface(sink, 5, true)) return E_INVALIDARG;
         Filled a;
         std::vector<D2D1_TRIANGLE> t;
-        area(core, xf, tol, a);
+        area(core, &m, tol, a);
         HRESULT hr = tessellate(a, t);
         if (FAILED(hr)) return hr;
         if (!t.empty()) { tt::AppCall ac; sink->AddTriangles(t.data(), (UINT32)t.size()); }
@@ -1070,10 +1087,11 @@ template <class D, class I> struct Geom : Com<D, I> {
     {
         core.sync();
         if (!core.is_ready()) return D2DERR_WRONG_STATE;
-        if (!sink || !tt_probe_com_iface(sink, 10, true)) return E_INVALIDARG;
+        Mat m;
+        if (!sink || !read_xf(xf, &m) || !tt_probe_com_iface(sink, 10, true)) return E_INVALIDARG;
         Filled a;
         std::vector<Poly> loops;
-        area(core, xf, tol, a);
+        area(core, &m, tol, a);
         HRESULT hr = combine(a, nullptr, D2D1_COMBINE_MODE_UNION, loops);
         if (FAILED(hr)) return hr;
         emit_loops(loops, sink);
@@ -1083,10 +1101,11 @@ template <class D, class I> struct Geom : Com<D, I> {
     {
         core.sync();
         if (!core.is_ready()) return D2DERR_WRONG_STATE;
-        if (!area) return E_INVALIDARG;
+        Mat m;
+        if (!area || !tt_mem_writable(area, sizeof(*area)) || !read_xf(xf, &m)) return E_INVALIDARG;
         Filled a;
         std::vector<Poly> loops;
-        this->area(core, xf, tol, a, true);   /* Windows' area: the Simplify flattening */
+        this->area(core, &m, tol, a, true);   /* Windows' area: the Simplify flattening */
         /* the fill mode decides what holes and overlaps count; the loops' signed areas add up to the filled area */
         if (!core.simple) {
             HRESULT hr = combine(a, nullptr, D2D1_COMBINE_MODE_UNION, loops);
@@ -1102,9 +1121,10 @@ template <class D, class I> struct Geom : Com<D, I> {
     {
         core.sync();
         if (!core.is_ready()) return D2DERR_WRONG_STATE;
-        if (!length) return E_INVALIDARG;
+        Mat m;
+        if (!length || !tt_mem_writable(length, sizeof(*length)) || !read_xf(xf, &m)) return E_INVALIDARG;
         std::vector<Poly> polys;
-        flatten(core.path, xf ? *xf : IDENTITY, tol > 0 ? tol : 0.25f, polys, true);
+        flatten(core.path, m, tol > 0 ? tol : 0.25f, polys, true);
         float L = 0;
         for (const Poly &p : polys) {
             for (size_t i = 1; i < p.p.size(); i++) L += len(p.p[i] - p.p[i - 1]);
@@ -1117,9 +1137,12 @@ template <class D, class I> struct Geom : Com<D, I> {
     {
         core.sync();
         if (!core.is_ready()) return D2DERR_WRONG_STATE;
-        if (!point && !tangent) return E_INVALIDARG;
+        Mat m;
+        if ((!point && !tangent) || (point && !tt_mem_writable(point, sizeof(*point))) ||
+            (tangent && !tt_mem_writable(tangent, sizeof(*tangent))) || !read_xf(xf, &m))
+            return E_INVALIDARG;
         std::vector<Poly> polys;
-        flatten(core.path, xf ? *xf : IDENTITY, tol > 0 ? tol : 0.25f, polys, true);
+        flatten(core.path, m, tol > 0 ? tol : 0.25f, polys, true);
         float left = fmaxf(length, 0);
         Pt last = { 0, 0 }, dir = { 1, 0 };
         bool any = false;
@@ -1537,9 +1560,16 @@ HRESULT create_transformed_geometry(Factory *f, ID2D1Geometry *src, const D2D1_M
 }
 
 struct PathSink { Sink *s; };
-PathSink *path_sink_create() { auto *p = new PathSink; p->s = new Sink(); return p; }
-ID2D1SimplifiedGeometrySink *path_sink_iface(PathSink *s) { return s->s; }
+PathSink *path_sink_create()
+{
+    auto *p = new (std::nothrow) PathSink;
+    if (!p) return nullptr;
+    p->s = new (std::nothrow) Sink();
+    if (!p->s) { delete p; return nullptr; }
+    return p;
+}
+ID2D1SimplifiedGeometrySink *path_sink_iface(PathSink *s) { return s ? s->s : nullptr; }
 Path &path_sink_path(PathSink *s) { return *s->s->path; }
-void path_sink_release(PathSink *s) { s->s->Release(); delete s; }
+void path_sink_release(PathSink *s) { if (!s) return; s->s->Release(); delete s; }
 
 } // namespace d2d

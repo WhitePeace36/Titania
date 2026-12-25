@@ -274,7 +274,7 @@ bool gp_family_release(GpFontFamily *f)   /* false: not a family object */
 
 static WINAPI GpStatus tt_GdipNewInstalledFontCollection(GpFontCollection **out)
 {
-    if (!out) return InvalidParameter;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
     if (!gp_initialized()) return GdiplusNotInitialized;
     *out = installed();
     return Ok;
@@ -296,21 +296,23 @@ static WINAPI GpStatus tt_GdipDeletePrivateFontCollection(GpFontCollection **c)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
     if (!c || !tt_mem_writable(c, sizeof(*c))) return InvalidParameter;
-    if (*c && !(*c)->installed) {
-        const Gdi &g = gdi();
-        for (HANDLE h : (*c)->mem) g.RemoveFontMemResourceEx(h);
-        for (auto &f : (*c)->files) g.RemoveFontResourceExW((const WCHAR *)f.c_str(), 0x10 /* FR_PRIVATE */, nullptr);
-        {
-            tt::ScopedLock lk(family_mu);
-            auto &live = live_private();
-            live.erase(std::remove(live.begin(), live.end(), *c), live.end());
-            for (auto &[name, f] : (*c)->objs) {   /* families still handed out outlive their collection */
-                if (!f->refs) { gp_obj_unreg(f, GP_KIND_FAMILY); delete f; }
-                else { f->owner = nullptr; f->coll = nullptr; }
-            }
+    GpFontCollection *col = *c;
+    if (!col) return InvalidParameter;
+    {
+        tt::ScopedLock lk(family_mu);
+        auto &live = live_private();
+        auto it = std::find(live.begin(), live.end(), col);
+        if (it == live.end()) return InvalidParameter;
+        live.erase(it);
+        for (auto &[name, f] : col->objs) {   /* families still handed out outlive their collection */
+            if (!f->refs) { gp_obj_unreg(f, GP_KIND_FAMILY); delete f; }
+            else { f->owner = nullptr; f->coll = nullptr; }
         }
-        delete *c;
     }
+    const Gdi &g = gdi();
+    for (HANDLE h : col->mem) g.RemoveFontMemResourceEx(h);
+    for (auto &f : col->files) g.RemoveFontResourceExW((const WCHAR *)f.c_str(), 0x10 /* FR_PRIVATE */, nullptr);
+    delete col;
     *c = nullptr;
     return Ok;
 }
@@ -346,7 +348,7 @@ static WINAPI GpStatus tt_GdipPrivateAddFontFile(GpFontCollection *c, const WCHA
 }
 static WINAPI GpStatus tt_GdipPrivateAddMemoryFont(GpFontCollection *c, const void *mem, INT len)
 {
-    if (!c || !mem || len <= 0 || c->installed) return InvalidParameter;
+    if (!c || !mem || len <= 0 || c->installed || !tt_mem_readable(mem, (size_t)len)) return InvalidParameter;
     std::vector<std::u16string> names;
     if (!font_families((const BYTE *)mem, (size_t)len, names)) return FileNotFound;
     DWORD n = 0;
@@ -367,9 +369,11 @@ static WINAPI GpStatus tt_GdipGetFontCollectionFamilyCount(GpFontCollection *c, 
 }
 static WINAPI GpStatus tt_GdipGetFontCollectionFamilyList(GpFontCollection *c, INT want, GpFontFamily **list, INT *found)
 {
-    if (!c || !list || !found || want < 0) return InvalidParameter;
+    if (!c || !list || !found || want < 0 || !tt_mem_writable(found, sizeof(*found))) return InvalidParameter;
     if (c->installed) {
         INT n = std::min(want, (INT)c->listed.size());
+        size_t cb = 0, probe_n = (size_t)(n > 0 ? n : (want > 0 ? 1 : 0));
+        if (probe_n && (!tt::checked_mul(probe_n, sizeof(*list), &cb) || !tt_mem_writable(list, cb))) return InvalidParameter;
         for (INT i = 0; i < n; i++) list[i] = &c->listed[(size_t)i];
         *found = n;
         return Ok;
@@ -380,6 +384,8 @@ static WINAPI GpStatus tt_GdipGetFontCollectionFamilyList(GpFontCollection *c, I
         for (auto &e : c->families) { if ((INT)names.size() >= want) break; names.push_back(e.second); }
     }
     INT n = (INT)names.size();
+    size_t cb = 0, probe_n = (size_t)(n > 0 ? n : (want > 0 ? 1 : 0));
+    if (probe_n && (!tt::checked_mul(probe_n, sizeof(*list), &cb) || !tt_mem_writable(list, cb))) return InvalidParameter;
     for (INT i = 0; i < n; i++) {
         WCHAR name[32] = {};
         for (size_t k = 0; k < 31 && k < names[i].size(); k++) name[k] = names[i][k];

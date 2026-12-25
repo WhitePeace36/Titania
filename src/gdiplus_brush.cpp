@@ -152,7 +152,8 @@ static GpStatus new_path_gradient(const GpPath &p, ARGB center, INT wrap, GpBrus
     auto poly = std::make_shared<std::vector<GpPointF>>();
     for (const Poly &f : figs) poly->insert(poly->end(), f.begin(), f.end());
     if (p.pts.size() < 2 || poly->size() < 2) return OutOfMemory;   /* Windows */
-    GpBrush *b = new GpBrush();
+    GpBrush *b = new (std::nothrow) GpBrush();
+    if (!b) return OutOfMemory;
     b->type = BrushTypePathGradient; b->color = center; b->wrap = wrap;
     b->pg_poly = poly; b->pg_points = (INT)p.pts.size();
     double sx = 0, sy = 0;

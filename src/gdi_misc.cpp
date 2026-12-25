@@ -1,6 +1,7 @@
 /* gdi_misc.cpp: palette and brush odds and ends, DIB colour tables, bounds, metafiles, printing, system colours, the exports (split from gdi.cpp) */
 #include "gdi_internal.h"
 #include "gamma.h"
+#include "util/code_ptr.h"
 #include "util/guest_raise.h"
 #include <unordered_map>
 
@@ -54,13 +55,13 @@ static WINAPI int tt_EnumObjects(HDC h, int type, int (WINAPI *proc)(void *, LPA
     static const COLORREF colors[16] = { 0x000000, 0xFFFFFF, 0x0000FF, 0x00FF00, 0xFF0000, 0x00FFFF, 0xFF00FF, 0xFFFF00,
                                          0x000080, 0x008000, 0x008080, 0x800000, 0x800080, 0x808000, 0x808080, 0xC0C0C0 };
     if (type != 1 && type != 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    if (!gdi_get_dc(h) || !proc) return 0;
+    if (!gdi_get_dc(h) || !tt_code_callable((const void *)proc)) return 0;
     int ret = 0;
     if (type == 1 /* OBJ_PEN */) {
-        for (COLORREF c : colors) { LOGPEN_ lp = { 0, { 1, 0 }, c }; if (!(ret = proc(&lp, l))) break; }
+        for (COLORREF c : colors) { LOGPEN_ lp = { 0, { 1, 0 }, c }; tt::AppCall app; if (!(ret = proc(&lp, l))) break; }
     } else if (type == 2 /* OBJ_BRUSH */) {
-        for (COLORREF c : colors) { LOGBRUSH_ lb = { 0, c, 0 }; if (!(ret = proc(&lb, l))) return 0; }
-        for (int i = 0; i <= 5; i++) { LOGBRUSH_ lb = { 2, 0, (ULONG_PTR)i }; if (!(ret = proc(&lb, l))) break; }
+        for (COLORREF c : colors) { LOGBRUSH_ lb = { 0, c, 0 }; tt::AppCall app; if (!(ret = proc(&lb, l))) return 0; }
+        for (int i = 0; i <= 5; i++) { LOGBRUSH_ lb = { 2, 0, (ULONG_PTR)i }; tt::AppCall app; if (!(ret = proc(&lb, l))) break; }
     }
     return ret;
 }
@@ -798,12 +799,12 @@ static WINAPI BOOL tt_GetColorAdjustment(HDC h, void *ca)
 }
 static WINAPI BOOL tt_SetColorAdjustment(HDC h, const void *ca)
 {
-    if (ca && !tt_mem_readable(ca, 24)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    const int16_t *v = (const int16_t *)ca;
+    int16_t v[12];
+    if (ca && !tt_peek_copy(v, ca, sizeof v)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     auto in = [](int x, int lo, int hi) { return x >= lo && x <= hi; };
-    bool ok = v && v[0] == 24 && !((uint16_t)v[1] & ~3u) && in(v[2], 0, 8);
+    bool ok = ca && v[0] == 24 && !((uint16_t)v[1] & ~3u) && in(v[2], 0, 8);
     for (int i = 3; ok && i < 6; i++) ok = in((uint16_t)v[i], 2500, 65000);
     ok = ok && in(v[6], 0, 4000) && in(v[7], 6000, 10000);
     for (int i = 8; ok && i < 12; i++) ok = in(v[i], -100, 100);

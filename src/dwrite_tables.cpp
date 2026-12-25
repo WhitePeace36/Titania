@@ -10,6 +10,8 @@
  * COLR version 1 glyphs, which Windows reports through IDWriteFactory4 and later.
  */
 #include "dwrite.h"
+#include "util/call_refs.h"
+#include "util/com_slots.h"
 #include "util/read_once.h"
 #include FT_TRUETYPE_TABLES_H
 #include FT_TRUETYPE_IDS_H
@@ -389,15 +391,25 @@ HRESULT dwrite_palette_entries(FaceData *d, UINT32 palette, UINT32 first, UINT32
 HRESULT dwrite_run_advances(const DWRITE_GLYPH_RUN_ *run, int measuring, FLOAT ppd, const DWRITE_MATRIX_ *t, std::vector<FLOAT> &adv)
 {
     if (run->glyphCount > DWRITE_MAX_GLYPHS) return E_OUTOFMEMORY;
+    if (!tt_probe_com_iface(run->fontFace, 3, true)) return E_INVALIDARG;
     void *p = nullptr;
-    HRESULT hr = run->fontFace->QueryInterface(IID_IDWriteFontFace1, &p);
-    if (hr) return hr;
-    tt::ComPtr<IDWriteFontFace1> face(static_cast<IDWriteFontFace1 *>(p));
+    HRESULT hr;
+    { tt::AppCall app; hr = run->fontFace->QueryInterface(IID_IDWriteFontFace1, &p); }
+    if (FAILED(hr) || !p) return FAILED(hr) ? hr : E_NOINTERFACE;
+    auto *face = static_cast<IDWriteFontFace1 *>(p);
+    tt::CallRefs refs;
+    refs.hold(face, [](void *x) { tt::AppCall app; ((tt::IUnknown *)x)->Release(); });
+    if (!tt_probe_com_slots(face, { 18, measuring ? (size_t)24 : (size_t)23 })) return E_INVALIDARG;
     std::vector<INT32> units(run->glyphCount);
-    hr = measuring ? face->GetGdiCompatibleGlyphAdvances(run->fontEmSize, ppd, t, measuring == 2, run->isSideways, run->glyphCount, run->glyphIndices, units.data())
-                   : face->GetDesignGlyphAdvances(run->glyphCount, run->glyphIndices, units.data(), run->isSideways);
-    if (hr) return hr;
-    DWRITE_FONT_METRICS1_ m; face->GetMetrics(&m);
+    {
+        tt::AppCall app;
+        hr = measuring ? face->GetGdiCompatibleGlyphAdvances(run->fontEmSize, ppd, t, measuring == 2, run->isSideways, run->glyphCount, run->glyphIndices, units.data())
+                       : face->GetDesignGlyphAdvances(run->glyphCount, run->glyphIndices, units.data(), run->isSideways);
+    }
+    if (FAILED(hr)) return hr;
+    DWRITE_FONT_METRICS1_ m = {};
+    { tt::AppCall app; face->GetMetrics(&m); }
+    if (!m.base.designUnitsPerEm) return E_FAIL;
     adv.resize(run->glyphCount);
     for (UINT32 i = 0; i < run->glyphCount; i++) adv[i] = units[i] * run->fontEmSize / m.base.designUnitsPerEm;
     return S_OK;
@@ -616,14 +628,18 @@ struct PaintReader final : tt::Com<PaintReader, IDWritePaintReader> {
 HRESULT dwrite_translate_color_run1(FLOAT x, FLOAT y, const DWRITE_GLYPH_RUN_ *app_run, DWRITE_GLYPH_IMAGE_FORMATS_ desired_formats,
     DWRITE_PAINT_FEATURE_LEVEL_ feature_level, int measuring, const DWRITE_MATRIX_ *t, UINT32 palette, IDWriteColorGlyphRunEnumerator1 **out)
 {
-    if (!out) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = nullptr;
-    if (!app_run) return E_INVALIDARG;
+    if (!app_run || !tt_mem_readable(app_run, sizeof(*app_run))) return E_INVALIDARG;
     DWRITE_GLYPH_RUN_ own;
     tt_read_once(own, app_run);
     const DWRITE_GLYPH_RUN_ *run = &own;
     if (!run->fontFace || (run->glyphCount && !run->glyphIndices) || measuring < 0 || measuring > 2) return E_INVALIDARG;
     if (run->glyphCount > DWRITE_MAX_GLYPHS) return E_OUTOFMEMORY;
+    size_t cb = 0;
+    if (run->glyphCount && (!tt::checked_mul((size_t)run->glyphCount, sizeof(UINT16), &cb) || !tt_mem_readable(run->glyphIndices, cb))) return E_INVALIDARG;
+    if (run->glyphCount && run->glyphAdvances && (!tt::checked_mul((size_t)run->glyphCount, sizeof(FLOAT), &cb) || !tt_mem_readable(run->glyphAdvances, cb))) return E_INVALIDARG;
+    if (run->glyphCount && run->glyphOffsets && (!tt::checked_mul((size_t)run->glyphCount, sizeof(DWRITE_GLYPH_OFFSET_), &cb) || !tt_mem_readable(run->glyphOffsets, cb))) return E_INVALIDARG;
     if (!(desired_formats & (DWRITE_GLYPH_IMAGE_FORMATS_COLR_ | DWRITE_GLYPH_IMAGE_FORMATS_COLR_PAINT_TREE_)))
         return DWRITE_E_NOCOLOR;
     std::shared_ptr<FaceData> d = dwrite_face_data(run->fontFace, nullptr);
@@ -671,7 +687,9 @@ HRESULT dwrite_translate_color_run1(FLOAT x, FLOAT y, const DWRITE_GLYPH_RUN_ *a
     FLOAT pen = 0;
     for (FLOAT a : r->adv) { r->pen.push_back(pen); pen += run->bidiLevel & 1 ? -a : a; }
     r->x = x; r->y = y;
-    run->fontFace->AddRef(); r->face = tt::ComPtr<IDWriteFontFace>(run->fontFace);
+    if (!tt_probe_com_iface(run->fontFace, 3, true)) return E_INVALIDARG;
+    { tt::AppCall app; run->fontFace->AddRef(); }
+    r->face = tt::ComPtr<IDWriteFontFace>(run->fontFace);
     r->AddRef(); *out = r.get();
     return S_OK;
 }

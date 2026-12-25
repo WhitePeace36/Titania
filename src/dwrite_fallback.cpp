@@ -11,6 +11,9 @@
  * those to no font). Text nobody shows is mapped to no font, as on Windows.
  */
 #include "dwrite.h"
+#include "util/call_refs.h"
+#include "util/com_slots.h"
+#include "util/guest_probe.h"
 #include "util/read_once.h"
 #include <algorithm>
 #define U_SHOW_CPLUSPLUS_API 0
@@ -52,15 +55,33 @@ struct Mapping {
 /* shared, so that copying the list under the builder's lock calls nothing of the program's collections */
 typedef std::vector<std::shared_ptr<const Mapping>> Mappings;
 
-tt::ComPtr<IDWriteFont> family_font(IDWriteFontCollection *c, const WCHAR *family, int weight, int style, int stretch)
+static void com_release_app(void *p) { tt::AppCall app; ((tt::IUnknown *)p)->Release(); }
+
+IDWriteFont *family_font(IDWriteFontCollection *c, const WCHAR *family, int weight, int style, int stretch, tt::CallRefs &refs)
 {
     UINT32 i = 0; BOOL exists = FALSE;
     IDWriteFontFamily *fam = nullptr; IDWriteFont *font = nullptr;
     if (!c) c = dwrite_system_collection();
-    if (c->FindFamilyName(family, &i, &exists) || !exists || c->GetFontFamily(i, &fam) || !fam) return {};
-    if (fam->GetFirstMatchingFont(weight, stretch, style, &font)) font = nullptr;
-    fam->Release();
-    return tt::ComPtr<IDWriteFont>(font);
+    else if (!tt_probe_com_slots(c, { 4, 5 })) return nullptr;
+    HRESULT hr;
+    { tt::AppCall app; hr = c->FindFamilyName(family, &i, &exists); }
+    if (FAILED(hr) || !exists) return nullptr;
+    { tt::AppCall app; hr = c->GetFontFamily(i, &fam); }
+    if (FAILED(hr) || !fam) return nullptr;
+    if (!tt_probe_com_slots(fam, { 7 })) {
+        if (tt_probe_com_iface(fam, 3, true)) com_release_app(fam);
+        return nullptr;
+    }
+    refs.hold(fam, com_release_app);
+    { tt::AppCall app; hr = fam->GetFirstMatchingFont(weight, stretch, style, &font); }
+    refs.undo(fam);
+    if (FAILED(hr) || !font) return nullptr;
+    if (!tt_probe_com_slots(font, { 13 })) {
+        if (tt_probe_com_iface(font, 3, true)) com_release_app(font);
+        return nullptr;
+    }
+    refs.hold(font, com_release_app);
+    return font;
 }
 
 /* a grapheme cluster: the characters a font must have for it */
@@ -79,24 +100,34 @@ struct ClusterText {
         }
     }
 };
-/* a font and its face, made once per MapCharacters call; both null: the family is not there or does not open */
+/* a font and its face, owned by the MapCharacters CallRefs; both null: the family is not there or does not open */
 struct OpenFont {
-    tt::ComPtr<IDWriteFont> font;
-    tt::ComPtr<IDWriteFontFace> face;
+    IDWriteFont *font = nullptr;
+    IDWriteFontFace *face = nullptr;
     OpenFont() = default;
-    explicit OpenFont(tt::ComPtr<IDWriteFont> f)
+    OpenFont(IDWriteFont *f, tt::CallRefs &refs)
     {
+        if (!f || !tt_probe_com_slots(f, { 13 })) return;
         IDWriteFontFace *p = nullptr;
-        if (!f || f->CreateFontFace(&p) || !p) return;
-        face = tt::ComPtr<IDWriteFontFace>(p);
-        font = std::move(f);
+        HRESULT hr;
+        { tt::AppCall app; hr = f->CreateFontFace(&p); }
+        if (FAILED(hr) || !p) return;
+        if (!tt_probe_com_slots(p, { 11 })) {
+            if (tt_probe_com_iface(p, 3, true)) com_release_app(p);
+            return;
+        }
+        refs.hold(p, com_release_app);
+        face = p;
+        font = f;
     }
 };
 bool shows(const OpenFont &f, const ClusterText &c, bool whole)
 {
     if (!f.face) return false;
     std::vector<UINT16> glyphs(whole ? c.cps.size() : 1);
-    return !f.face->GetGlyphIndices(c.cps.data(), (UINT32)glyphs.size(), glyphs.data()) && std::find(glyphs.begin(), glyphs.end(), 0) == glyphs.end();
+    HRESULT hr;
+    { tt::AppCall app; hr = f.face->GetGlyphIndices(c.cps.data(), (UINT32)glyphs.size(), glyphs.data()); }
+    return !hr && std::find(glyphs.begin(), glyphs.end(), 0) == glyphs.end();
 }
 
 /* which font a cluster goes to: the base font, family b of mapping a, or the system font a */
@@ -128,14 +159,21 @@ struct Mapper {
     const Mappings &maps;
     ws base_family, locale;
     int weight, style, stretch;
+    tt::CallRefs &refs;
     OpenFont base;
     std::vector<std::pair<Choice, OpenFont>> opened;   /* mapped and system fonts */
 
     const OpenFont &open(const Choice &c)   /* MAPPED or SYSTEM; valid until the next call */
     {
         for (auto &o : opened) if (o.first == c) return o.second;
-        opened.emplace_back(c, OpenFont(c.kind == Choice::SYSTEM ? tt::ComPtr<IDWriteFont>(dwrite_system_font(c.a, weight, style))
-            : family_font(maps[c.a]->coll.get(), (const WCHAR *)maps[c.a]->families[c.b].c_str(), weight, style, stretch)));
+        IDWriteFont *f = nullptr;
+        if (c.kind == Choice::SYSTEM) {
+            f = dwrite_system_font(c.a, weight, style);
+            if (f) refs.hold(f, com_release_app);
+        } else {
+            f = family_font(maps[c.a]->coll.get(), (const WCHAR *)maps[c.a]->families[c.b].c_str(), weight, style, stretch, refs);
+        }
+        opened.emplace_back(c, OpenFont(f, refs));
         return opened.back().second;
     }
     /* whole: fonts with every character of the cluster, else the ones with its first */
@@ -167,16 +205,24 @@ struct Mapper {
 HRESULT WINAPI FontFallback::MapCharacters(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len, IDWriteFontCollection *base_coll, const WCHAR *base_family,
     int weight, int style, int stretch, UINT32 *mapped_len, IDWriteFont **mapped_font, FLOAT *scale)
 {
+    if (mapped_len && !tt_mem_writable(mapped_len, sizeof(*mapped_len))) return E_INVALIDARG;
+    if (mapped_font && !tt_mem_writable(mapped_font, sizeof(*mapped_font))) return E_INVALIDARG;
+    if (scale && !tt_mem_writable(scale, sizeof(*scale))) return E_INVALIDARG;
     if (mapped_len) *mapped_len = 0;
     if (mapped_font) *mapped_font = nullptr;
     if (scale) *scale = 1;
-    if (!src || !mapped_len || !mapped_font || !scale) return E_INVALIDARG;
+    if (!src || !mapped_len || !mapped_font || !scale || !tt_probe_com_slots(src, { 3, 6 })) return E_INVALIDARG;
+    ws base_fam;
+    if (base_family && !tt_read_guest_wstr(base_family, base_fam, 4096)) return E_INVALIDARG;
     if (!len) return S_OK;
 
-    Mapper m{ maps, W(base_family), {}, weight, style, stretch, {}, {} };
+    tt::CallRefs refs;
+    Mapper m{ maps, std::move(base_fam), {}, weight, style, stretch, refs, {}, {} };
     const WCHAR *l = nullptr; UINT32 ln = 0;
-    if (!src->GetLocaleName(pos, &ln, &l)) m.locale = W(l);
-    if (!m.base_family.empty()) m.base = OpenFont(family_font(base_coll, base_family, weight, style, stretch));
+    HRESULT lhr;
+    { tt::AppCall app; lhr = src->GetLocaleName(pos, &ln, &l); }
+    if (!lhr && l) tt_read_guest_wstr(l, m.locale, 256);
+    if (!m.base_family.empty()) m.base = OpenFont(family_font(base_coll, (const WCHAR *)m.base_family.c_str(), weight, style, stretch, refs), refs);
 
     /* Read in growing pieces: most runs are short. A piece ends with a whole cluster and the next one starts after
      * it, so the result is the same as for the text in one piece. Only a cluster that does not fit makes a piece
@@ -209,7 +255,9 @@ HRESULT WINAPI FontFallback::MapCharacters(IDWriteTextAnalysisSource *src, UINT3
                 else if (!(now == run)) { done = true; break; }
             } else if (first && m.base.face) {
                 UINT16 g = 0;
-                if (c.control || (c.ignorable && !m.base.face->GetGlyphIndices(&c.ignorable, 1, &g) && g)) run = { Choice::BASE };
+                HRESULT ghr = S_OK;
+                if (!c.control && c.ignorable) { tt::AppCall app; ghr = m.base.face->GetGlyphIndices(&c.ignorable, 1, &g); }
+                if (c.control || (c.ignorable && !ghr && g)) run = { Choice::BASE };
             }
             first = false;
             at = end;
@@ -219,20 +267,27 @@ HRESULT WINAPI FontFallback::MapCharacters(IDWriteTextAnalysisSource *src, UINT3
         if (!cut) done = true;
     }
     if (!start) return E_INVALIDARG;   /* the source has no such position */
-    *mapped_len = start;
+    IDWriteFont *chosen = nullptr;
+    FLOAT out_scale = 1;
     switch (run.kind) {
     case Choice::NONE: break;
-    case Choice::BASE: *mapped_font = m.base.font.get(); break;
-    case Choice::MAPPED: *scale = maps[run.a]->scale; [[fallthrough]];
-    case Choice::SYSTEM: *mapped_font = m.open(run).font.get(); break;
+    case Choice::BASE: chosen = m.base.font; break;
+    case Choice::MAPPED: out_scale = maps[run.a]->scale; [[fallthrough]];
+    case Choice::SYSTEM: chosen = m.open(run).font; break;
     }
-    if (*mapped_font) (*mapped_font)->AddRef();
+    if (chosen) { tt::AppCall app; chosen->AddRef(); }
+    *mapped_len = start;
+    *scale = out_scale;
+    *mapped_font = chosen;
     return S_OK;
 }
 
 HRESULT WINAPI FontFallback::MapCharacters(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len, IDWriteFontCollection *base_coll, const WCHAR *family_name,
     const DWRITE_FONT_AXIS_VALUE_ *axis_values, UINT32 num_values, UINT32 *mapped_len, FLOAT *scale, IDWriteFontFace5 **fontface)
 {
+    if (mapped_len && !tt_mem_writable(mapped_len, sizeof(*mapped_len))) return E_INVALIDARG;
+    if (scale && !tt_mem_writable(scale, sizeof(*scale))) return E_INVALIDARG;
+    if (fontface && !tt_mem_writable(fontface, sizeof(*fontface))) return E_INVALIDARG;
     if (mapped_len) *mapped_len = 0;
     if (scale) *scale = 1.0f;
     if (fontface) *fontface = nullptr;
@@ -243,16 +298,19 @@ HRESULT WINAPI FontFallback::MapCharacters(IDWriteTextAnalysisSource *src, UINT3
         return E_INVALIDARG;
     int weight = 400, stretch = 5, style = 0;
     dwrite_axes_to_wss(axis_values, num_values, &weight, &stretch, &style);
+    tt::CallRefs refs;
     IDWriteFont *font = nullptr;
     HRESULT hr = MapCharacters(src, pos, len, base_coll, family_name, weight, style, stretch, mapped_len, &font, scale);
     if (FAILED(hr) || !font) return hr;
+    refs.hold(font, com_release_app);
+    if (!tt_probe_com_slots(font, { 13 })) return E_INVALIDARG;
     IDWriteFontFace *face = nullptr;
-    hr = font->CreateFontFace(&face);
-    font->Release();
+    { tt::AppCall app; hr = font->CreateFontFace(&face); }
     if (FAILED(hr) || !face) return hr ? hr : E_FAIL;
+    if (!tt_probe_com_iface(face, 3, true)) return E_INVALIDARG;
+    refs.hold(face, com_release_app);
     void *p = nullptr;
-    hr = face->QueryInterface(IID_IDWriteFontFace5, &p);
-    face->Release();
+    { tt::AppCall app; hr = face->QueryInterface(IID_IDWriteFontFace5, &p); }
     if (FAILED(hr)) return hr;
     *fontface = static_cast<IDWriteFontFace5 *>(p);
     return S_OK;
@@ -297,7 +355,11 @@ struct FallbackBuilder final : tt::Com<FallbackBuilder, IDWriteFontFallbackBuild
         if (!m.ranges) return E_OUTOFMEMORY;
         memcpy(m.ranges.get(), ranges, rcb);   /* one that ends before it starts covers nothing */
         m.range_count = range_count;
-        if (coll) { coll->AddRef(); m.coll = tt::ComPtr<IDWriteFontCollection>(coll); }
+        if (coll) {
+            if (!tt_probe_com_slots(coll, { 4, 5 })) return E_INVALIDARG;
+            { tt::AppCall app; coll->AddRef(); }
+            m.coll = tt::ComPtr<IDWriteFontCollection>(coll);
+        }
         if (locale) m.locale.assign((const char16_t *)locale, loc_len);
         if (base_family) m.base_family.assign((const char16_t *)base_family, base_len);
         m.scale = scale;

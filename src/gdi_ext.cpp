@@ -13,7 +13,9 @@
 #include <unordered_map>
 #include <vector>
 #include "util/close_error.h"
+#include "util/code_ptr.h"
 #include "util/lru_map.h"
+#include "util/unwind_undo.h"
 
 namespace {
 
@@ -368,34 +370,53 @@ static WINAPI BOOL tt_SetICMProfileA(HDC hdc, LPSTR lpFileName)
 
 static WINAPI int tt_EnumICMProfilesW(HDC hdc, ICMENUMPROCW_ proc, LPARAM param)
 {
-    if (!valid_dc(hdc) || !proc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
-    std::u16string prof;
+    if (!valid_dc(hdc) || !tt_code_callable((const void *)proc)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
+    WCHAR *buf = nullptr;
     {
-        tt::ScopedLock l(gdi_ext_lock);
-        auto it = dc_icm_profile.find(norm_dc(hdc));
-        if (it != dc_icm_profile.end()) prof = it->second;
+        std::u16string prof;
+        {
+            tt::ScopedLock l(gdi_ext_lock);
+            auto it = dc_icm_profile.find(norm_dc(hdc));
+            if (it != dc_icm_profile.end()) prof = it->second;
+        }
+        if (prof.empty()) return -1;
+        buf = (WCHAR *)malloc((prof.size() + 1) * sizeof(WCHAR));
+        if (!buf) return -1;
+        memcpy(buf, prof.data(), prof.size() * sizeof(WCHAR));
+        buf[prof.size()] = 0;
     }
-    if (prof.empty()) return -1;
-    std::vector<WCHAR> buf(prof.size() + 1);
-    memcpy(buf.data(), prof.data(), prof.size() * sizeof(WCHAR));
-    buf[prof.size()] = 0;
-    return proc(buf.data(), param);
+    tt::UnwindUndo u_buf(buf, free);
+    int r;
+    { tt::AppCall app; r = proc(buf, param); }
+    u_buf.end();
+    free(buf);
+    return r;
 }
 
 static WINAPI int tt_EnumICMProfilesA(HDC hdc, ICMENUMPROCA_ proc, LPARAM param)
 {
-    if (!valid_dc(hdc) || !proc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
-    std::u16string prof;
+    if (!valid_dc(hdc) || !tt_code_callable((const void *)proc)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
+    char *buf = nullptr;
     {
-        tt::ScopedLock l(gdi_ext_lock);
-        auto it = dc_icm_profile.find(norm_dc(hdc));
-        if (it != dc_icm_profile.end()) prof = it->second;
+        std::u16string prof;
+        {
+            tt::ScopedLock l(gdi_ext_lock);
+            auto it = dc_icm_profile.find(norm_dc(hdc));
+            if (it != dc_icm_profile.end()) prof = it->second;
+        }
+        if (prof.empty()) return -1;
+        std::string a = u16_to_acp(prof);
+        buf = (char *)malloc(a.size() + 1);
+        if (!buf) return -1;
+        memcpy(buf, a.data(), a.size());
+        buf[a.size()] = 0;
     }
-    if (prof.empty()) return -1;
-    std::string a = u16_to_acp(prof);
-    std::vector<char> buf(a.begin(), a.end());
-    buf.push_back(0);
-    return proc(buf.data(), param);
+    tt::UnwindUndo u_buf(buf, free);
+    int r;
+    { tt::AppCall app; r = proc(buf, param); }
+    u_buf.end();
+    free(buf);
+    return r;
 }
 
 static WINAPI BOOL tt_UpdateICMRegKeyW(DWORD reserved, LPWSTR lpszCMID, LPWSTR lpszFileName, UINT command)

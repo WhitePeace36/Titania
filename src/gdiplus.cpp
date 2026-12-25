@@ -9,8 +9,10 @@
  * never with a fake success.
  */
 #include "gdiplus.h"
+#include "util/call_refs.h"
 #include "util/dib.h"
 #include "util/guest_probe.h"
+#include "util/read_once.h"
 #include "util/rwlock.h"
 #include <limits.h>
 #include <math.h>
@@ -1233,12 +1235,17 @@ enum { EncValMultiFrame = 18, EncValFlush = 20, EncValFrameDimTime = 21, EncValF
 ULONG find_save_flag(const EncoderParameters_ *params)
 {
     if (!params || !tt_mem_readable(params, sizeof(UINT))) return 0;
-    UINT cnt = params->Count;
+    UINT cnt = 0;
+    tt_read_once(cnt, &params->Count);
     if (cnt == 0 || cnt > 1024 || !tt_mem_readable(params->Parameter, (size_t)cnt * sizeof(EncoderParameter_))) return 0;
     for (UINT i = 0; i < cnt; i++) {
-        const EncoderParameter_ &p = params->Parameter[i];
-        if (p.Guid == EncoderSaveFlag && p.NumberOfValues >= 1 && p.Type == 4 && p.Value && tt_mem_readable(p.Value, sizeof(ULONG)))
-            return *(const ULONG *)p.Value;
+        EncoderParameter_ p;
+        tt_read_once(p, &params->Parameter[i]);
+        if (p.Guid == EncoderSaveFlag && p.NumberOfValues >= 1 && p.Type == 4 && p.Value && tt_mem_readable(p.Value, sizeof(ULONG))) {
+            ULONG v = 0;
+            tt_read_once(v, (const ULONG *)p.Value);
+            return v;
+        }
     }
     return 0;
 }
@@ -1257,17 +1264,23 @@ HRESULT encode_one_frame(GpBitmap *b, IWICBitmapEncoder_ *e, const GUID &contain
     else if (container == GUID_ContainerFormatGif) want = wic_pf_find(GUID_WICPixelFormat8bppIndexed);
     else if (is_indexed(b->fmt)) want = b->pf;
     else want = wic_pf_find(alpha ? GUID_WICPixelFormat32bppBGRA : GUID_WICPixelFormat24bppBGR);
+    tt::CallRefs refs;
     IWICBitmapFrameEncode_ *fr = nullptr;
     IPropertyBag2_ *bag = nullptr;
     HRESULT hr = e->CreateNewFrame(&fr, &bag);
+    if (fr) refs.hold(fr);
+    if (bag) refs.hold(bag);
     if (SUCCEEDED(hr) && bag && params && container == GUID_ContainerFormatJpeg && tt_mem_readable(params, sizeof(UINT))) {
-        UINT count = params->Count;
+        UINT count = 0;
+        tt_read_once(count, &params->Count);
         if (count <= 1024 && tt_mem_readable(params->Parameter, (size_t)count * sizeof(EncoderParameter_)))
             for (UINT i = 0; i < count; i++) {
-                EncoderParameter_ p = params->Parameter[i];
+                EncoderParameter_ p;
+                tt_read_once(p, &params->Parameter[i]);
                 if (p.Guid != EncoderQuality || p.NumberOfValues < 1 || p.Type != 4 /* EncoderParameterValueTypeLong */ ||
                     !p.Value || !tt_mem_readable(p.Value, sizeof(ULONG))) continue;
-                ULONG q = *(const ULONG *)p.Value;
+                ULONG q = 0;
+                tt_read_once(q, (const ULONG *)p.Value);
                 PROPBAG2_ pb = {};
                 static const char16_t quality[] = u"ImageQuality";
                 pb.pstrName = (WCHAR *)quality;
@@ -1302,44 +1315,53 @@ HRESULT encode_one_frame(GpBitmap *b, IWICBitmapEncoder_ *e, const GUID &contain
         if (p) { wic_palette_set(p, epal, nepal, WICBitmapPaletteTypeCustom); hr = fr->SetPalette(p); p->Release(); }
     }
     uint64_t stride = 0, n64 = 0;
-    wic_buf px;
+    BYTE *px = nullptr;
     if (SUCCEEDED(hr) && (!tt_dib_stride(b->w, want->bpp, &stride) || stride > 0x7fffffff)) hr = E_INVALIDARG;
-    if (SUCCEEDED(hr) && (!tt_dib_bytes(stride, b->h, &n64, 0x7fffffff) || !px.alloc((size_t)n64))) hr = E_OUTOFMEMORY;
+    if (SUCCEEDED(hr)) {
+        if (!tt_dib_bytes(stride, b->h, &n64, 0x7fffffff)) hr = E_OUTOFMEMORY;
+        else if (!(px = (BYTE *)calloc(1, n64 ? (size_t)n64 : 1))) hr = E_OUTOFMEMORY;
+        else refs.hold(px, free);
+    }
     size_t n = (size_t)n64;
     if (SUCCEEDED(hr)) {
-        GpStatus st = gp_bitmap_read(b, GpRect{ 0, 0, (INT)b->w, (INT)b->h }, want, px.p, (INT)stride, epal, nepal);
+        GpStatus st = gp_bitmap_read(b, GpRect{ 0, 0, (INT)b->w, (INT)b->h }, want, px, (INT)stride, epal, nepal);
         if (st != Ok) hr = st == OutOfMemory ? E_OUTOFMEMORY : WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
     }
-    if (SUCCEEDED(hr)) hr = fr->WritePixels(b->h, (UINT)stride, (UINT)n, px.p);
+    enc_pal.clear();
+    enc_pal.shrink_to_fit();
+    if (SUCCEEDED(hr)) hr = fr->WritePixels(b->h, (UINT)stride, (UINT)n, px);
     if (SUCCEEDED(hr)) hr = fr->Commit();
-    if (bag) bag->Release();
-    if (fr) fr->Release();
     return hr;
 }
 
 GpStatus encode(GpBitmap *b, IStream_ *s, const GUID *clsid, const EncoderParameters_ *params)
 {
-    if (!tt_probe_com_iface(s, 14, true)) return InvalidParameter;
+    if (!clsid || !tt_mem_readable(clsid, sizeof(*clsid)) || !tt_probe_com_iface(s, 14, true)) return InvalidParameter;
+    GUID clsid_snap;
+    memcpy(&clsid_snap, clsid, sizeof(clsid_snap));
     close_enc(b);
     const gp_codec *codec = nullptr;
-    for (const gp_codec &c : codecs) if (c.clsid == *clsid && (codec_flags(c) & 1)) codec = &c;
+    for (const gp_codec &c : codecs) if (c.clsid == clsid_snap && (codec_flags(c) & 1)) codec = &c;
     if (!codec) return UnknownImageFormat;
     if (b->locked) return WrongState;
     if (b->fmt == PF_16bppGrayScale) return GenericError;   /* Win11: 16bppGrayScale cannot be encoded */
     IWICImagingFactory2_ *f = factory();
     if (!f) return OutOfMemory;
+    tt::CallRefs refs;
     IWICBitmapEncoder_ *e = nullptr;
     HRESULT hr = f->CreateEncoder(codec->container, nullptr, &e);
+    if (e) refs.hold(e);
     if (SUCCEEDED(hr)) hr = e->Initialize(s, WICBitmapNoCache);
     if (SUCCEEDED(hr)) hr = encode_one_frame(b, e, *codec->container, params);
     bool multi = find_save_flag(params) == EncValMultiFrame &&
                  (*codec->container == GUID_ContainerFormatTiff || *codec->container == GUID_ContainerFormatGif);
     if (SUCCEEDED(hr) && multi) {
-        b->enc = e; b->enc_stream = s; { tt::AppCall app; s->AddRef(); } b->enc_container = *codec->container;
+        { tt::AppCall app; s->AddRef(); }
+        refs.give(e);
+        b->enc = e; b->enc_stream = s; b->enc_container = *codec->container;
         return Ok;
     }
     if (SUCCEEDED(hr)) hr = e->Commit();
-    if (e) e->Release();
     return gp_status(hr);
 }
 }
@@ -1366,7 +1388,7 @@ static WINAPI GpStatus tt_GdipSaveImageToStream(GpImage *img, IStream_ *s, const
 }
 static WINAPI GpStatus tt_GdipSaveImageToFile(GpImage *img, const WCHAR *name, const GUID *clsid, const EncoderParameters_ *params)
 {
-    if (!img || !name || !clsid) return InvalidParameter;
+    if (!img || !name || !clsid || !tt_mem_readable(clsid, sizeof(*clsid))) return InvalidParameter;
     close_enc((GpBitmap *)img);
     /* the file first, as Windows: a path that cannot be created is Win32Error whatever the encoder (oracle
      * p14.gfx.gdip.save_bogus_encoder); an unknown encoder is then UnknownImageFormat from encode() */

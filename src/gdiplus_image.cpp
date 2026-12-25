@@ -9,6 +9,7 @@
  * GIF FrameDelay (one per frame), comment, LoopCount, GlobalPalette, IndexBackground and IndexTransparent of frame 0.
  */
 #include "gdiplus_draw.h"
+#include "util/call_refs.h"
 #include "util/com_slots.h"
 #include "util/dib.h"
 #include "util/endian.h"
@@ -701,6 +702,7 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromDirectDrawSurface(tt::IUnknown *su
     if (!out || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
     *out = nullptr;
     if (!tt_probe_com_iface(surf, 3, true)) return InvalidParameter;
+    tt::CallRefs refs;
     GpIDDS7_ *s = nullptr;
     HRESULT hr;
     { tt::AppCall app; hr = surf->QueryInterface(IID_IDirectDrawSurface7_, (void **)&s); }
@@ -709,11 +711,14 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromDirectDrawSurface(tt::IUnknown *su
         if (tt_probe_com_iface(s, 3, true)) { tt::AppCall app; s->Release(); }
         return InvalidParameter;
     }
+    refs.hold(s, [](void *p) { tt::AppCall app; ((GpIDDS7_ *)p)->Release(); });
     GpDDSD2_ d{};
     d.dwSize = sizeof d;
     GpStatus st = InvalidParameter;
     { tt::AppCall app; hr = s->Lock(nullptr, &d, 1 /* DDLOCK_WAIT */ | 0x800 /* DDLOCK_READONLY */, nullptr); }
     if (hr == S_OK) {
+        refs.hold(s, [](void *p) { tt::AppCall app; ((GpIDDS7_ *)p)->Unlock(nullptr); });
+        GpBitmap *b = nullptr;
         const GpDDPF_ &p = d.ddpf;
         PixelFormat fmt = 0;
         if (p.dwFlags & 0x40 /* DDPF_RGB */) {
@@ -741,9 +746,9 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromDirectDrawSurface(tt::IUnknown *su
                 }
             }
             if (span_ok && tt_mem_readable((const void *)lo, (size_t)span)) {
-                GpBitmap *b = nullptr;
                 st = gp_bitmap_new(d.dwWidth, d.dwHeight, fmt, &b);
                 if (st == Ok) {
+                    refs.hold(b, [](void *q) { delete (GpBitmap *)q; });
                     size_t row = wic_row_bytes(b->pf->bpp, b->w);
                     bool ok = true;
                     for (UINT y = 0; y < b->h; y++) {
@@ -751,14 +756,16 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromDirectDrawSurface(tt::IUnknown *su
                         const void *src_row = (const void *)(d.lPitch >= 0 ? (base + step) : (base - step));
                         if (!tt_peek_copy(b->bits + (size_t)y * b->stride, src_row, row)) { ok = false; break; }
                     }
-                    if (ok) *out = b;
-                    else { delete b; st = InvalidParameter; }
+                    if (!ok) { refs.undo(b); b = nullptr; st = InvalidParameter; }
                 }
             }
         }
-        { tt::AppCall app; s->Unlock(nullptr); }
+        refs.undo(s);   /* Unlock */
+        if (b) {
+            if (tt_poke_copy(out, &b, sizeof(b))) refs.give(b);
+            else { refs.undo(b); st = InvalidParameter; }
+        }
     }
-    { tt::AppCall app; s->Release(); }
     return st;
 }
 
