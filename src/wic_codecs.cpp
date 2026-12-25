@@ -10,6 +10,8 @@
  */
 #include "wic.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
+#include "util/com_slots.h"
 #include "util/dib.h"
 #include "util/endian.h"
 #include "util/guest_copy.h"
@@ -29,6 +31,7 @@
 #include <unordered_set>
 
 void *tt_bundled_dlopen(const char *soname, int flags);   /* proton.cpp: Titania's own lib/<arch>/<soname>, else the host's */
+HRESULT wic_create_metadata_writer_from_reader_budgeted(IWICMetadataReader_ *r, const GUID *vendor, size_t *budget, IWICMetadataWriter_ **out);
 
 static inline uint16_t le16(const BYTE *p) { return tt_rd16_le(p); }
 static inline uint32_t le32(const BYTE *p) { return tt_rd32_le(p); }
@@ -1247,8 +1250,9 @@ struct EncFrame {
     IWICMetadataQueryWriter_ *meta = nullptr;
     bool initialized = false, committed = false, unexpected_size = false;
     std::vector<IWICMetadataWriter_ *> meta_writers;
-    ~EncFrame() { for (auto *w : meta_writers) w->Release(); if (bag) { tt::AppCall app; bag->Release(); } if (meta) meta->Release(); }
+    ~EncFrame() { for (auto *w : meta_writers) tt::com_release_safe(w); if (bag) tt::com_release_safe(bag); if (meta) meta->Release(); }
 };
+constexpr UINT kMaxMetaBlocks = 65536u;
 
 struct EncKind {
     const wic_bag_prop *props; UINT nprops;
@@ -1263,13 +1267,13 @@ class BlockWriterEnum final : public tt::Com<BlockWriterEnum, IEnumUnknown_> {
 public:
     std::vector<tt::IUnknown *> items;
     size_t pos = 0;
-    ~BlockWriterEnum() { for (auto *u : items) u->Release(); }
+    ~BlockWriterEnum() { for (auto *u : items) tt::com_release_safe(u); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IEnumUnknown_ }); }
     HRESULT WINAPI Next(ULONG n, tt::IUnknown **out, ULONG *fetched) override
     {
         if (!out || (n > 1 && !fetched)) return E_INVALIDARG;
         ULONG k = 0;
-        for (; k < n && pos < items.size(); k++, pos++) { items[pos]->AddRef(); out[k] = items[pos]; }
+        for (; k < n && pos < items.size(); k++, pos++) { { tt::AppCall app; items[pos]->AddRef(); } out[k] = items[pos]; }
         if (fetched) *fetched = k;
         return k == n ? S_OK : S_FALSE;
     }
@@ -1287,7 +1291,7 @@ public:
         *out = nullptr;
         BlockWriterEnum *e = new (std::nothrow) BlockWriterEnum();
         if (!e) return E_OUTOFMEMORY;
-        for (auto *u : items) { u->AddRef(); e->items.push_back(u); }
+        for (auto *u : items) { { tt::AppCall app; u->AddRef(); } e->items.push_back(u); }
         e->pos = 0;
         *out = e;
         return S_OK;
@@ -1783,7 +1787,7 @@ HRESULT WINAPI FrameEncodeBlockWriter::GetReaderByIndex(UINT i, IWICMetadataRead
     if (!r) return E_INVALIDARG;
     *r = nullptr;
     if (i >= fe->f->meta_writers.size()) return E_INVALIDARG;
-    fe->f->meta_writers[i]->AddRef();
+    { tt::AppCall app; fe->f->meta_writers[i]->AddRef(); }
     *r = fe->f->meta_writers[i];
     return S_OK;
 }
@@ -1794,28 +1798,45 @@ HRESULT WINAPI FrameEncodeBlockWriter::GetEnumerator(IEnumUnknown_ **e)
     BlockWriterEnum *en = new (std::nothrow) BlockWriterEnum();
     if (!en) return E_OUTOFMEMORY;
     en->items.reserve(fe->f->meta_writers.size());
-    for (auto *w : fe->f->meta_writers) { w->AddRef(); en->items.push_back(w); }
+    for (auto *w : fe->f->meta_writers) { { tt::AppCall app; w->AddRef(); } en->items.push_back(w); }
     *e = en;
     return S_OK;
 }
 HRESULT WINAPI FrameEncodeBlockWriter::InitializeFromBlockReader(IWICMetadataBlockReader_ *r)
 {
-    if (!r) return E_INVALIDARG;
+    if (!tt_probe_com_slots(r, { 3, 4, 5 })) return E_INVALIDARG;
     UINT n = 0;
-    HRESULT hr = r->GetCount(&n);
+    HRESULT hr;
+    { tt::AppCall app; hr = r->GetCount(&n); }
     if (FAILED(hr)) return hr;
+    if (n > kMaxMetaBlocks) return E_OUTOFMEMORY;
     std::vector<IWICMetadataWriter_ *> next;
     next.reserve(std::min<UINT>(n, 256u));
+    size_t budget = kMaxMetaBlocks;
     for (UINT i = 0; i < n; i++) {
+        if (budget == 0) {
+            for (auto *w : next) tt::com_release_safe(w);
+            return E_OUTOFMEMORY;
+        }
+        budget--;
         IWICMetadataReader_ *mr = nullptr;
-        if (SUCCEEDED(r->GetReaderByIndex(i, &mr)) && mr) {
+        HRESULT rhr;
+        { tt::AppCall app; rhr = r->GetReaderByIndex(i, &mr); }
+        if (SUCCEEDED(rhr) && mr) {
             IWICMetadataWriter_ *mw = nullptr;
-            if (SUCCEEDED(wic_create_metadata_writer_from_reader(mr, nullptr, &mw)) && mw) next.push_back(mw);
-            mr->Release();
+            HRESULT whr = wic_create_metadata_writer_from_reader_budgeted(mr, nullptr, &budget, &mw);
+            tt::com_release_safe(mr);
+            if (whr == E_OUTOFMEMORY) {
+                if (mw) mw->Release();
+                for (auto *w : next) tt::com_release_safe(w);
+                return E_OUTOFMEMORY;
+            }
+            if (SUCCEEDED(whr) && mw) next.push_back(mw);
         }
     }
-    for (auto *w : fe->f->meta_writers) w->Release();
+    std::vector<IWICMetadataWriter_ *> old = std::move(fe->f->meta_writers);
     fe->f->meta_writers = std::move(next);
+    for (auto *w : old) tt::com_release_safe(w);
     return S_OK;
 }
 HRESULT WINAPI FrameEncodeBlockWriter::GetWriterByIndex(UINT i, IWICMetadataWriter_ **w)
@@ -1823,24 +1844,25 @@ HRESULT WINAPI FrameEncodeBlockWriter::GetWriterByIndex(UINT i, IWICMetadataWrit
     if (!w) return E_INVALIDARG;
     *w = nullptr;
     if (i >= fe->f->meta_writers.size()) return E_INVALIDARG;
-    fe->f->meta_writers[i]->AddRef();
+    { tt::AppCall app; fe->f->meta_writers[i]->AddRef(); }
     *w = fe->f->meta_writers[i];
     return S_OK;
 }
 HRESULT WINAPI FrameEncodeBlockWriter::AddWriter(IWICMetadataWriter_ *w)
 {
-    if (!w) return E_INVALIDARG;
-    w->AddRef();
+    if (!tt_probe_com_slots(w, { 3, 5, 6, 7, 9, 11 })) return E_INVALIDARG;
+    if (fe->f->meta_writers.size() >= kMaxMetaBlocks) return E_OUTOFMEMORY;
+    { tt::AppCall app; w->AddRef(); }
     fe->f->meta_writers.push_back(w);
     return S_OK;
 }
 HRESULT WINAPI FrameEncodeBlockWriter::SetWriterByIndex(UINT i, IWICMetadataWriter_ *w)
 {
-    if (!w || i >= fe->f->meta_writers.size()) return E_INVALIDARG;
-    w->AddRef();
+    if (!tt_probe_com_slots(w, { 3, 5, 6, 7, 9, 11 }) || i >= fe->f->meta_writers.size()) return E_INVALIDARG;
+    { tt::AppCall app; w->AddRef(); }
     IWICMetadataWriter_ *old = fe->f->meta_writers[i];
     fe->f->meta_writers[i] = w;
-    old->Release();
+    tt::com_release_safe(old);
     return S_OK;
 }
 HRESULT WINAPI FrameEncodeBlockWriter::RemoveWriterByIndex(UINT i)
@@ -1848,7 +1870,7 @@ HRESULT WINAPI FrameEncodeBlockWriter::RemoveWriterByIndex(UINT i)
     if (i >= fe->f->meta_writers.size()) return E_INVALIDARG;
     IWICMetadataWriter_ *old = fe->f->meta_writers[i];
     fe->f->meta_writers.erase(fe->f->meta_writers.begin() + i);
-    old->Release();
+    tt::com_release_safe(old);
     return S_OK;
 }
 

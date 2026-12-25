@@ -5785,10 +5785,11 @@ public:
         if (!ees) { *out_Dst = alloc_bstr(src); return S_OK; }
         DWORD need = ees(reinterpret_cast<const WCHAR *>(src.c_str()), nullptr, 0);
         if (need == 0) { *out_Dst = tt_SysAllocStringLen(nullptr, 0); return S_OK; }
-        std::vector<WCHAR> buf(need);
-        DWORD got = ees(reinterpret_cast<const WCHAR *>(src.c_str()), buf.data(), need);
+        std::unique_ptr<WCHAR[]> buf(new (std::nothrow) WCHAR[need]);
+        if (!buf) return E_OUTOFMEMORY;
+        DWORD got = ees(reinterpret_cast<const WCHAR *>(src.c_str()), buf.get(), need);
         UINT len = (got > 0 && got <= need) ? (UINT)(got - 1) : 0;
-        *out_Dst = tt_SysAllocStringLen(buf.data(), len);
+        *out_Dst = tt_SysAllocStringLen(buf.get(), len);
         return *out_Dst ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI RegRead(BSTR Name, VARIANT *out_Value) override
@@ -5815,56 +5816,60 @@ public:
         err = rquery(hkey, vname, nullptr, &type, nullptr, &cb);
         if (err != 0) { rclose(hkey); return (HRESULT)(0x80070000u | (err & 0xFFFFu)); }
 
-        std::vector<BYTE> data(cb ? cb : 2, 0);
-        err = rquery(hkey, vname, nullptr, &type, data.data(), &cb);
+        std::unique_ptr<BYTE[]> data;
+        for (int tries = 0; tries < 8; tries++) {
+            size_t alloc_cb = cb ? (size_t)cb : 2u;
+            data.reset(new (std::nothrow) BYTE[alloc_cb]());
+            if (!data) { rclose(hkey); return E_OUTOFMEMORY; }
+            DWORD rcb = cb;
+            err = rquery(hkey, vname, nullptr, &type, data.get(), &rcb);
+            cb = rcb;
+            if (err != 234 /* ERROR_MORE_DATA */) break;
+        }
         rclose(hkey);
         if (err != 0) return (HRESULT)(0x80070000u | (err & 0xFFFFu));
 
         if (type == 1 /* REG_SZ */ || type == 2 /* REG_EXPAND_SZ */) {
             size_t chars = cb / 2;
-            const WCHAR *ws = reinterpret_cast<const WCHAR *>(data.data());
+            const WCHAR *ws = reinterpret_cast<const WCHAR *>(data.get());
             size_t len = 0;
             while (len < chars && ws[len] != 0) len++;
-            std::u16string s(reinterpret_cast<const char16_t *>(ws), len);
+            BSTR raw = tt_SysAllocStringLen(ws, (UINT)len);
+            if (!raw) return E_OUTOFMEMORY;
             if (type == 2) {
                 BSTR expanded = nullptr;
-                BSTR raw = alloc_bstr(s);
-                if (raw && ExpandEnvironmentStrings(raw, &expanded) >= 0 && expanded) {
+                if (ExpandEnvironmentStrings(raw, &expanded) >= 0 && expanded) {
                     tt_SysFreeString(raw);
                     tt_VariantInit(out_Value);
                     out_Value->vt = VT_BSTR;
                     out_Value->bstrVal = expanded;
                     return S_OK;
                 }
-                if (raw) tt_SysFreeString(raw);
             }
-            BSTR b = alloc_bstr(s);
-            if (!b) return E_OUTOFMEMORY;
             tt_VariantInit(out_Value);
             out_Value->vt = VT_BSTR;
-            out_Value->bstrVal = b;
+            out_Value->bstrVal = raw;
             return S_OK;
         }
         if (type == 4 /* REG_DWORD */ && cb >= 4) {
             DWORD dv = 0;
-            memcpy(&dv, data.data(), 4);
+            memcpy(&dv, data.get(), 4);
             tt_VariantInit(out_Value);
             out_Value->vt = VT_I4;
             out_Value->lVal = (LONG)dv;
             return S_OK;
         }
         if (type == 3 /* REG_BINARY */) {
-            std::vector<VARIANT> bytes;
-            bytes.reserve(cb);
-            for (DWORD i = 0; i < cb; i++) {
-                VARIANT b;
-                tt_VariantInit(&b);
-                b.vt = VT_UI1;
-                b.bVal = data[i];
-                bytes.push_back(b);
-            }
-            SAFEARRAY *sa = make_variant_safearray(bytes);
+            auto sacv = lookup_fn<SAFEARRAY *(WINAPI *)(VARTYPE, LONG, ULONG)>("oleaut32", "SafeArrayCreateVector");
+            if (!sacv) return E_FAIL;
+            SAFEARRAY *sa = sacv(VT_VARIANT, 0, cb);
             if (!sa) return E_OUTOFMEMORY;
+            VARIANT *dst = static_cast<VARIANT *>(sa->pvData);
+            for (DWORD i = 0; i < cb; i++) {
+                tt_VariantInit(&dst[i]);
+                dst[i].vt = VT_UI1;
+                dst[i].bVal = data[i];
+            }
             tt_VariantInit(out_Value);
             out_Value->vt = VT_ARRAY | VT_VARIANT;
             out_Value->parray = sa;
@@ -5872,27 +5877,34 @@ public:
         }
         if (type == 7 /* REG_MULTI_SZ */) {
             size_t chars = cb / 2;
-            const WCHAR *ws = reinterpret_cast<const WCHAR *>(data.data());
-            std::vector<VARIANT> strs;
-            size_t pos = 0;
-            while (pos < chars && ws[pos] != 0) {
+            const WCHAR *ws = reinterpret_cast<const WCHAR *>(data.get());
+            size_t count = 0;
+            for (size_t pos = 0; pos < chars && ws[pos] != 0; ) {
+                while (pos < chars && ws[pos] != 0) pos++;
+                count++;
+                if (pos < chars) pos++;
+            }
+            auto sacv = lookup_fn<SAFEARRAY *(WINAPI *)(VARTYPE, LONG, ULONG)>("oleaut32", "SafeArrayCreateVector");
+            auto sad  = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayDestroy");
+            if (!sacv) return E_FAIL;
+            SAFEARRAY *sa = sacv(VT_VARIANT, 0, (ULONG)count);
+            if (!sa) return E_OUTOFMEMORY;
+            VARIANT *dst = static_cast<VARIANT *>(sa->pvData);
+            size_t idx = 0;
+            for (size_t pos = 0; pos < chars && ws[pos] != 0; ) {
                 size_t start = pos;
                 while (pos < chars && ws[pos] != 0) pos++;
                 BSTR bs = tt_SysAllocStringLen(ws + start, (UINT)(pos - start));
                 if (!bs) {
-                    for (auto &sv : strs) tt_VariantClear(&sv);
+                    if (sad) sad(sa);
                     return E_OUTOFMEMORY;
                 }
-                VARIANT sv;
-                tt_VariantInit(&sv);
-                sv.vt = VT_BSTR;
-                sv.bstrVal = bs;
-                strs.push_back(sv);
+                tt_VariantInit(&dst[idx]);
+                dst[idx].vt = VT_BSTR;
+                dst[idx].bstrVal = bs;
+                idx++;
                 if (pos < chars) pos++;
             }
-            SAFEARRAY *sa = make_variant_safearray(strs);
-            for (auto &sv : strs) tt_VariantClear(&sv);
-            if (!sa) return E_OUTOFMEMORY;
             tt_VariantInit(out_Value);
             out_Value->vt = VT_ARRAY | VT_VARIANT;
             out_Value->parray = sa;

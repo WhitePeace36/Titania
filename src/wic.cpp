@@ -9,6 +9,7 @@
  */
 #include "wic.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
 #include "util/dib.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -1281,12 +1282,14 @@ public:
         HRESULT WINAPI unknown1(void **o) override { if (o) *o = nullptr; return E_NOTIMPL; }
         HRESULT WINAPI Initialize(IMILBitmapSource_ *s, UINT nw, UINT nh, DWORD m) override
         {
-            if (!s) return E_INVALIDARG;
+            if (!tt_probe_com_iface(s, 3, true)) return E_INVALIDARG;
             IWICBitmapSource_ *ws = nullptr;
-            HRESULT hr = s->QueryInterface(IID_IWICBitmapSource, (void **)&ws);
+            HRESULT hr;
+            { tt::AppCall app; hr = s->QueryInterface(IID_IWICBitmapSource, (void **)&ws); }
             if (FAILED(hr) || !ws) return FAILED(hr) ? hr : E_NOINTERFACE;
+            if (!tt_probe_com_iface(ws, 8, true)) { tt::com_release_safe(ws); return E_INVALIDARG; }
             hr = outer->Initialize(ws, nw, nh, m);
-            ws->Release();
+            tt::com_release_safe(ws);
             return hr;
         }
     };
