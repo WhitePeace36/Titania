@@ -3515,6 +3515,7 @@ static void *win_main_thread(void *p)
     tt_proclist_register();
     { extern void tt_anticheat_process_start(void); tt_anticheat_process_start(); }   /* EOS Easy Anti-Cheat's pid record, after the process list entry it leads to (anticheat.cpp) */
     { extern void tt_anticheat_image_ready(bool mapped); tt_anticheat_image_ready(true); }   /* and the process's name: the original thread gives it (anticheat.cpp) */
+    if (!getenv("TITANIA_SERVICE_LOCKFD")) { extern void tt_fonts_dir_sync(void); tt_fonts_dir_sync(); }   /* after TEB/PEB/EAC dlopen, before Landlock & guest code */
     if (!steam_launcher && !uri_cli_mode) { extern void tt_services_process_start(void); tt_services_process_start(); }   /* the always-running services' svchost.exe, before any program code (services.cpp); not for steam.exe, Steam's launcher, not a program */
     if (!steam_launcher && !uri_cli_mode) { extern void tt_steam_bridge_setup(const char *unix_exe); tt_steam_bridge_setup(exe_path); }   /* src/steam.cpp: before any DllMain or entry point */
     /* Apply Linux Landlock containment before CREATE_SUSPENDED resume or any guest code (DllMain/TLS/EP/remote threads). */

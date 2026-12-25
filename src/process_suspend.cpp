@@ -51,6 +51,13 @@ static unsigned nostop_slot;
 static pthread_mutex_t nostop_refresh_lock = PTHREAD_MUTEX_INITIALIZER;
 static pc_range memcalls[16], libc_text[4], ldso_text[4];
 static int nlibc_text, nldso_text;
+static uintptr_t libc_base;
+static const ElfW(Dyn) *libc_dyn;
+static const ElfW(Sym) *libc_syms;   /* its .dynsym */
+static const char *libc_strtab;
+static const uint32_t *libc_gnu;
+static const uint16_t *libc_versym;
+static uint32_t nlibc_syms;
 #ifdef __x86_64__
 static pc_range self_text[4];
 static int nself_text;
@@ -86,6 +93,14 @@ static int nostop_collect(struct dl_phdr_info *info, size_t, void *arg)
     bool take = false;
     for (const char *l : libs) if (!strncmp(b, l, strlen(l))) { take = true; break; }
     if (!take) return 0;
+    if (ctx->collect_libc && !libc_dyn && !strncmp(b, "libc.so", 7)) {
+        for (int i = 0; i < info->dlpi_phnum; i++)
+            if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) {
+                libc_base = info->dlpi_addr;
+                libc_dyn = (const ElfW(Dyn) *)(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
+                break;
+            }
+    }
     for (int i = 0; i < info->dlpi_phnum && t->n < (int)(sizeof t->r / sizeof t->r[0]); i++) {
         const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
         if (ph->p_type != PT_LOAD || !(ph->p_flags & PF_X)) continue;
@@ -112,14 +127,59 @@ static void nostop_publish(bool collect_libc)
     pthread_mutex_unlock(&nostop_refresh_lock);
 }
 extern "C" void tt_nostop_refresh(void) { nostop_publish(false); }
-/* a function of libc itself (the executable defines some of these names too: its munmap is a debugging wrapper) */
-static void *libc_handle;
-static uintptr_t libc_base;
-static const ElfW(Sym) *libc_syms;   /* its .dynsym */
-static uint32_t nlibc_syms;
+static inline bool in_ranges(const pc_range *r, int n, uintptr_t pc);
+/* a function of libc itself (the executable defines some of these names too: its munmap is a debugging wrapper).
+ * Resolved from libc's own PT_DYNAMIC + DT_GNU_HASH collected by dl_iterate_phdr — never dlopen("libc.so.6")
+ * during early startup while the original thread has %gs == 0 (EOS EAC hooks dlopen and reads TEB->PEB->Ldr). */
+static const ElfW(Sym) *libc_dynsym_find(const char *name)
+{
+    if (!libc_syms || !libc_strtab || !libc_gnu || !libc_gnu[0]) return NULL;
+    uint32_t nbuckets = libc_gnu[0], symoffset = libc_gnu[1], bloom_size = libc_gnu[2];
+    const uint32_t *buckets = (const uint32_t *)((const ElfW(Addr) *)(libc_gnu + 4) + bloom_size);
+    const uint32_t *chain = buckets + nbuckets;
+    uint32_t h = 5381;
+    for (const unsigned char *p = (const unsigned char *)name; *p; p++) h = (h << 5) + h + *p;
+    uint32_t k = buckets[h % nbuckets];
+    if (k < symoffset) return NULL;
+    for (; k < nlibc_syms; k++) {
+        uint32_t ch = chain[k - symoffset];
+        if ((ch | 1u) == (h | 1u)) {
+            const ElfW(Sym) *s = &libc_syms[k];
+            if (s->st_shndx != SHN_UNDEF && !strcmp(libc_strtab + s->st_name, name) &&
+                (!libc_versym || !(libc_versym[k] & 0x8000u)))
+                return s;
+        }
+        if (ch & 1u) break;
+    }
+    return NULL;
+}
+static void *libc_sym_addr(const char *name)
+{
+    if (libc_syms && libc_strtab && libc_gnu) {
+        const ElfW(Sym) *s = libc_dynsym_find(name);
+        if (!s) return NULL;
+        int type = ELF64_ST_TYPE(s->st_info);
+        if (type == STT_FUNC && s->st_value) return (void *)(libc_base + s->st_value);
+        if (type == STT_GNU_IFUNC && s->st_value) {
+            void *a = dlsym(RTLD_NEXT, name);
+            if (a && in_ranges(libc_text, nlibc_text, (uintptr_t)a)) return a;
+            uintptr_t res = libc_base + s->st_value;
+            if (in_ranges(libc_text, nlibc_text, res)) return ((void *(*)(void))res)();
+            return NULL;
+        }
+        return NULL;
+    }
+    return dlsym(RTLD_NEXT, name);
+}
 static bool sym_range(const char *name, pc_range *r)
 {
-    void *a = dlsym(libc_handle ? libc_handle : RTLD_DEFAULT, name);
+    if (const ElfW(Sym) *s = libc_dynsym_find(name)) {
+        if (ELF64_ST_TYPE(s->st_info) == STT_FUNC && s->st_value && s->st_size) {
+            r->lo = libc_base + s->st_value; r->hi = r->lo + s->st_size;
+            return true;
+        }
+    }
+    void *a = libc_sym_addr(name);
     /* (dladdr1 below goes through all symbols too, by hash chains: 140,000 instructions for each name at every program start) */
     if (a) for (const ElfW(Sym) *s = libc_syms, *e = s + nlibc_syms; s < e; s++)
         if (libc_base + s->st_value == (uintptr_t)a && s->st_size && s->st_shndx != SHN_UNDEF && ELF64_ST_TYPE(s->st_info) == STT_FUNC) {
@@ -131,7 +191,6 @@ static bool sym_range(const char *name, pc_range *r)
     r->lo = (uintptr_t)a; r->hi = r->lo + sym->st_size;
     return true;
 }
-static inline bool in_ranges(const pc_range *r, int n, uintptr_t pc);
 /* suspend_at_return's table: the functions (by the start of their unwind entry) whose return is a place to stop */
 static uintptr_t ret_adm[128];
 static int nret_adm;
@@ -285,18 +344,20 @@ static bool unwinder_lock_free(void)
     return gcc_verdef_max >= 13;
 }
 static _Unwind_Reason_Code unwind_first(struct _Unwind_Context *, void *) { return _URC_END_OF_STACK; }
-/* libc_syms: the .dynsym of libc_handle, counted through the GNU hash table */
+/* libc_syms: libc's .dynsym/.dynstr/.gnu.hash/.gnu.version from PT_DYNAMIC (collected by nostop_collect) */
 static void libc_syms_init(void)
 {
-    struct link_map *lm = NULL;
-    if (!libc_handle || dlinfo(libc_handle, RTLD_DI_LINKMAP, &lm) || !lm || !lm->l_ld) return;
-    const ElfW(Sym) *symtab = NULL; const uint32_t *gnu = NULL;
-    for (const ElfW(Dyn) *d = lm->l_ld; d->d_tag != DT_NULL; d++) {
-        uintptr_t v = d->d_un.d_ptr; if (v < lm->l_addr) v += lm->l_addr;
+    if (!libc_dyn) return;
+    const ElfW(Sym) *symtab = NULL; const char *strtab = NULL;
+    const uint32_t *gnu = NULL; const uint16_t *versym = NULL;
+    for (const ElfW(Dyn) *d = libc_dyn; d->d_tag != DT_NULL; d++) {
+        uintptr_t v = d->d_un.d_ptr; if (v && v < libc_base) v += libc_base;
         if (d->d_tag == DT_SYMTAB) symtab = (const ElfW(Sym) *)v;
+        if (d->d_tag == DT_STRTAB) strtab = (const char *)v;
         if (d->d_tag == DT_GNU_HASH) gnu = (const uint32_t *)v;
+        if (d->d_tag == DT_VERSYM) versym = (const uint16_t *)v;
     }
-    if (!symtab || !gnu) return;
+    if (!symtab || !gnu || !gnu[0]) return;
     uint32_t nbuckets = gnu[0], symoffset = gnu[1], bloom_size = gnu[2], nsyms = 0;
     const uint32_t *buckets = (const uint32_t *)((const ElfW(Addr) *)(gnu + 4) + bloom_size), *chain = buckets + nbuckets;
     for (uint32_t i = 0; i < nbuckets; i++) {
@@ -305,7 +366,7 @@ static void libc_syms_init(void)
         while (!(chain[k - symoffset] & 1)) k++;
         if (k + 1 > nsyms) nsyms = k + 1;
     }
-    libc_base = lm->l_addr; libc_syms = symtab; nlibc_syms = nsyms;
+    libc_syms = symtab; libc_strtab = strtab; libc_gnu = gnu; libc_versym = versym; nlibc_syms = nsyms;
 }
 static void nostop_init(void)
 {
@@ -313,7 +374,6 @@ static void nostop_init(void)
     nostop_publish(true);
     uintptr_t vlen = 0;
     if (tt_vdso_exec_range(&vdso_lo, &vlen)) vdso_hi = vdso_lo + vlen;
-    libc_handle = (dlopen)("libc.so.6", RTLD_LAZY | RTLD_NOLOAD);
     libc_syms_init();
 #ifndef __x86_64__
     vsyscall_stub = (uintptr_t)getauxval(AT_SYSINFO);
@@ -363,7 +423,7 @@ static void nostop_init(void)
                            "malloc_usable_size", "memset", "memcpy", "memmove", "mempcpy", "memcmp", "bcmp", "memchr", "memrchr",
                            "strlen", "strnlen", "strcmp", "strncmp", "strcpy", "strncpy", "strcat", "strchr", "strrchr", "strstr",
                            "strdup", "wcslen", "wmemset", "wmemcpy", "wmemmove", "wcscmp", "wcscpy", "wcschr" }) {
-        void *a = dlsym(libc_handle, name);
+        void *a = libc_sym_addr(name);
         if (a && in_ranges(libc_text, nlibc_text, (uintptr_t)a)) ret_admit((uintptr_t)a, 2);
     }
     /* libgcc before 14 sets up its register sizes (pthread_once) on the first unwind: not inside a stop handler that

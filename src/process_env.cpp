@@ -2145,7 +2145,7 @@ static void ssl_ca_bundle_init(const char *prefix)
     close(dfd);
 }
 
-static void prefix_init(void)
+static void prefix_init(bool sync_fonts = true)
 {
     char buf[PATH_MAX];
     if (!tt_prefix) {   /* normally finalized in main() before tt_hbroker_start() */
@@ -2212,8 +2212,10 @@ static void prefix_init(void)
     extern void tt_mscms_ensure_srgb_profile(void);   /* C:\windows\system32\spool\drivers\color\sRGB Color Space Profile.icm (src/mscms.cpp) */
     tt_mscms_ensure_srgb_profile();
     ssl_ca_bundle_init(tt_prefix);
-    extern void tt_fonts_dir_sync(void);
-    tt_fonts_dir_sync();
+    if (sync_fonts) {
+        extern void tt_fonts_dir_sync(void);
+        tt_fonts_dir_sync();
+    }
     extern void tt_builtin_programs_install(const char *prefix);
     tt_builtin_programs_install(tt_prefix);
     extern void tt_vcredist_prefix_hook(const char *prefix, bool fresh);   /* src/redist.cpp */
@@ -2225,7 +2227,7 @@ void tt_prefix_init_for(const char *canon_prefix)
     if (!canon_prefix || !*canon_prefix) return;
     char *saved = tt_prefix;
     tt_prefix = strdup(canon_prefix);
-    prefix_init();
+    prefix_init(true);
     free(tt_prefix);
     tt_prefix = saved;
 }
@@ -2815,7 +2817,7 @@ static bool host_only_var(const char *e)
 }
 void tt_init_environment(int argc, char **argv, const char *exe_unix)
 {
-    prefix_init();
+    prefix_init(false);   /* tt_fonts_dir_sync deferred to win_main_thread after TEB/PEB/EAC dlopen (avoids pre-TEB libfontconfig dlopen) */
     { extern void tt_kuser_init(void); tt_kuser_init(); }   /* KUSER_SHARED_DATA at 0x7FFE0000 */
     { extern void tt_wl_take_startup_token(void); tt_wl_take_startup_token(); }   /* the launcher's focus permission, used once */
     tt_dll_path = getenv("TITANIA_DLL_PATH");

@@ -365,13 +365,23 @@ if [ $X = x64 ]; then
     ck "EOS game with TITANIA_EAC=0: x64 base DLLs remain file-backed" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
     rm -f "$T/dlhook.log"
     out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere LD_PRELOAD="$FIX/dlopen_hook.so" TT_DLHOOK_LOG="$T/dlhook.log" -- anticheat.exe comm | tr -d '\r')
-    ck "EOS game: original thread dlopens kernel32.so and kernelbase.so with TEB, PEB->Ldr, file-backed maps and hookable GetProcAddress" 'printf "%s" "$out" | grep -q "^COMM anticheat.exe$" && grep -q "^DLHOOK kernel32.so orig=1 teb=1 ldr=1 maps=1 pro=1$" "$T/dlhook.log" && grep -q "^DLHOOK kernelbase.so orig=1 teb=1 ldr=1 maps=1 pro=1$" "$T/dlhook.log"'
+    ck "EOS game: original thread makes no pre-TEB dlopen and dlopens kernel32.so and kernelbase.so with TEB, PEB->Ldr, file-backed maps and hookable GetProcAddress" 'printf "%s" "$out" | grep -q "^COMM anticheat.exe$" && ! grep -q "^EARLY_DLOPEN " "$T/dlhook.log" && [ "$(head -n 1 "$T/dlhook.log")" = "DLHOOK kernel32.so orig=1 teb=1 ldr=1 maps=1 pro=1" ] && grep -q "^DLHOOK kernelbase.so orig=1 teb=1 ldr=1 maps=1 pro=1$" "$T/dlhook.log"'
+    rm -f "$T/dlhook.log"
+    out=$(run "$EMPTY" TITANIA_PREFIX="$T/prefix-fresh-dl" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere LD_PRELOAD="$FIX/dlopen_hook.so" TT_DLHOOK_LOG="$T/dlhook.log" -- anticheat.exe comm | tr -d '\r')
+    ck "EOS game on fresh prefix: zero pre-TEB dlopen on original thread and Fonts still synced" 'printf "%s" "$out" | grep -q "^COMM anticheat.exe$" && ! grep -q "^EARLY_DLOPEN " "$T/dlhook.log" && [ "$(head -n 1 "$T/dlhook.log")" = "DLHOOK kernel32.so orig=1 teb=1 ldr=1 maps=1 pro=1" ] && grep -q "^DLHOOK kernelbase.so orig=1 teb=1 ldr=1 maps=1 pro=1$" "$T/dlhook.log" && [ -d "$T/prefix-fresh-dl/drive_c/windows/Fonts" ]'
     rm -f "$T/dlhook.log"
     out=$(run "$EMPTY" LD_PRELOAD="$FIX/dlopen_hook.so" TT_DLHOOK_LOG="$T/dlhook.log" -- anticheat.exe comm | tr -d '\r')
-    ck "ordinary process: no unixlib dlopen on the original thread" 'printf "%s" "$out" | grep -q "^COMM titania$" && [ ! -s "$T/dlhook.log" ]'
+    ck "ordinary process: no dlopen on the original thread" 'printf "%s" "$out" | grep -q "^COMM titania$" && [ ! -s "$T/dlhook.log" ]'
     rm -f "$T/dlhook.log"
     out=$(run "$EMPTY" TITANIA_EAC=0 EAC_LAUNCHERDIR=/nowhere LD_PRELOAD="$FIX/dlopen_hook.so" TT_DLHOOK_LOG="$T/dlhook.log" -- anticheat.exe comm | tr -d '\r')
-    ck "EOS game with TITANIA_EAC=0: no unixlib dlopen on the original thread" 'printf "%s" "$out" | grep -q "^COMM titania$" && [ ! -s "$T/dlhook.log" ]'
+    ck "EOS game with TITANIA_EAC=0: no dlopen on the original thread" 'printf "%s" "$out" | grep -q "^COMM titania$" && [ ! -s "$T/dlhook.log" ]'
+else
+    rm -f "$T/dlhook.log"
+    out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere LD_PRELOAD="$FIX/dlopen_hook.so" TT_DLHOOK_LOG="$T/dlhook.log" -- anticheat.exe comm | tr -d '\r')
+    ck "EOS game (i386): no dlopen on the original thread" 'printf "%s" "$out" | grep -q "^COMM anticheat.exe$" && [ ! -s "$T/dlhook.log" ]'
+    rm -f "$T/dlhook.log"
+    out=$(run "$EMPTY" TITANIA_PREFIX="$T/prefix-fresh-dl" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere LD_PRELOAD="$FIX/dlopen_hook.so" TT_DLHOOK_LOG="$T/dlhook.log" -- anticheat.exe comm | tr -d '\r')
+    ck "EOS game on fresh prefix (i386): no dlopen on original thread and Fonts still synced" 'printf "%s" "$out" | grep -q "^COMM anticheat.exe$" && [ ! -s "$T/dlhook.log" ] && [ -d "$T/prefix-fresh-dl/drive_c/windows/Fonts" ]'
 fi
 
 # 14. Wine's command line: EOS Easy Anti-Cheat starts its game as "<dir>/wine64-preloader <dir>/wine64 Z:\...\game.exe"

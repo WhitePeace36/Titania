@@ -4,10 +4,11 @@
  *           __wine_unix_call_funcs and dlopens the game's library next to the path it is given.
  *   ROLE 3  the BattlEye bridge's Linux half: like the real one it loads the client library from the directory
  *           PROTON_BATTLEYE_RUNTIME names in the Linux environment and uses ntdll.so's __wine_dbg_output.
- *   ROLE 4  LD_PRELOAD dlopen interceptor (x86-64) standing in for EOS EAC's hooked dlopen: checks that an EOS
- *           game's original thread calls dlopen for x86_64-unix/{kernel32,kernelbase}.so with %gs = TEB,
- *           PEB->Ldr holding kernel32.dll and kernelbase.dll, /proc/self/maps backing kernel32.dll's export dir
- *           and GetProcAddress code, and a >=14-byte position-independent prologue at GetProcAddress. */
+ *   ROLE 4  LD_PRELOAD dlopen interceptor standing in for EOS EAC's hooked dlopen: checks that an EOS game's
+ *           original thread makes no dlopen before x86_64-unix/{kernel32,kernelbase}.so (none with %gs == 0),
+ *           and calls those two with %gs = TEB, PEB->Ldr holding kernel32.dll and kernelbase.dll, /proc/self/maps
+ *           backing kernel32.dll's export dir and GetProcAddress code, and a >=14-byte position-independent
+ *           prologue at GetProcAddress (and on i386, no early dlopen on the original thread). */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <stdlib.h>
@@ -16,13 +17,13 @@
 #if ROLE == 1
 int fake_eac_client(void) { return 77; }
 #elif ROLE == 4
-#if defined(__x86_64__)
-#include <asm/prctl.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#if defined(__x86_64__)
+#include <asm/prctl.h>
 
 static int w16_ieq(const uint16_t *w, unsigned bytes, const char *s)
 {
@@ -64,18 +65,22 @@ static uint8_t *find_export_gpa(uint8_t *base)
         if (!strcmp((const char *)base + names[i], "GetProcAddress")) return base + funcs[ords[i]];
     return NULL;
 }
+#endif
 void *dlopen(const char *path, int flags)
 {
     static void *(*real_dlopen)(const char *, int);
     if (!real_dlopen) real_dlopen = (void *(*)(const char *, int))dlsym(RTLD_NEXT, "dlopen");
     const char *logp = getenv("TT_DLHOOK_LOG");
-    if (logp && path) {
+    if (logp) {
+        int orig = syscall(SYS_gettid) == getpid();
+#if defined(__x86_64__)
         const char *tag = NULL;
-        size_t pl = strlen(path);
-        if (pl >= 24 && !strcmp(path + pl - 24, "/x86_64-unix/kernel32.so")) tag = "kernel32.so";
-        else if (pl >= 26 && !strcmp(path + pl - 26, "/x86_64-unix/kernelbase.so")) tag = "kernelbase.so";
+        if (path) {
+            size_t pl = strlen(path);
+            if (pl >= 24 && !strcmp(path + pl - 24, "/x86_64-unix/kernel32.so")) tag = "kernel32.so";
+            else if (pl >= 26 && !strcmp(path + pl - 26, "/x86_64-unix/kernelbase.so")) tag = "kernelbase.so";
+        }
         if (tag) {
-            int orig = syscall(SYS_gettid) == getpid();
             unsigned long gs = 0;
             int teb_ok = 0, ldr_ok = 0, maps_ok = 0, pro_ok = 0;
             uint8_t *k32 = NULL, *kb = NULL;
@@ -128,14 +133,44 @@ void *dlopen(const char *path, int flags)
                 char line[160];
                 int n = snprintf(line, sizeof line, "DLHOOK %s orig=%d teb=%d ldr=%d maps=%d pro=%d\n",
                                  tag, orig, teb_ok, ldr_ok, maps_ok, pro_ok);
-                if (n > 0 && write(fd, line, (size_t)n) < 0) {}
+                if (n > 0) {
+                    size_t wlen = (size_t)n < sizeof line ? (size_t)n : sizeof line - 1;
+                    if (write(fd, line, wlen) < 0) {}
+                }
+                close(fd);
+            }
+        } else if (orig) {
+            unsigned long gs = 0;
+            int gs_ok = syscall(SYS_arch_prctl, ARCH_GET_GS, &gs) == 0;
+            int fd = open(logp, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+            if (fd >= 0) {
+                char line[256];
+                int n = snprintf(line, sizeof line, "EARLY_DLOPEN orig=1 gs=%lx gs_ok=%d path=%s\n",
+                                 gs, gs_ok, path ? path : "(null)");
+                if (n > 0) {
+                    size_t wlen = (size_t)n < sizeof line ? (size_t)n : sizeof line - 1;
+                    if (write(fd, line, wlen) < 0) {}
+                }
                 close(fd);
             }
         }
+#else
+        if (orig) {
+            int fd = open(logp, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+            if (fd >= 0) {
+                char line[256];
+                int n = snprintf(line, sizeof line, "EARLY_DLOPEN orig=1 path=%s\n", path ? path : "(null)");
+                if (n > 0) {
+                    size_t wlen = (size_t)n < sizeof line ? (size_t)n : sizeof line - 1;
+                    if (write(fd, line, wlen) < 0) {}
+                }
+                close(fd);
+            }
+        }
+#endif
     }
     return real_dlopen ? real_dlopen(path, flags) : NULL;
 }
-#endif
 #else
 #ifndef CLIENT_SO
 #define CLIENT_SO "easyanticheat_x64.so"
