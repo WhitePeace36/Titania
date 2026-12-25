@@ -13223,3 +13223,13 @@ src/gdi_ddi_local_ext.cpp            ^test_h12_w2d_w32u_gdi_1440\b
 src/gdiplus_region.cpp               ^test_h12_w2d_w32u_gdi_1440\b
 src/d2d1_effect_render.cpp           ^test_h12_w2d_w32u_gdi_1440\b
 tests/test_h12_w2d_w32u_gdi_1440.c   ^test_h12_w2d_w32u_gdi_1440\b
+# test_h12_w2e_ui_ctrl_1440: Hunt-12 Wave 2E (H12G-1,2,3,5,16,17,18,23,24,26)
+src/syslink.cpp                      ^test_h12_w2e_ui_ctrl_1440\b
+src/pathcch.cpp                      ^test_h12_w2e_ui_ctrl_1440\b
+src/trackbar.cpp                     ^test_h12_w2e_ui_ctrl_1440\b
+src/hhctrl.cpp                       ^test_h12_w2e_ui_ctrl_1440\b
+src/shfileinfo.cpp                   ^test_h12_w2e_ui_ctrl_1440\b
+src/nonclient.cpp                    ^test_h12_w2e_ui_ctrl_1440\b
+src/monthcal.cpp                     ^test_h12_w2e_ui_ctrl_1440\b
+src/msgbox.cpp                       ^test_h12_w2e_ui_ctrl_1440\b
+tests/test_h12_w2e_ui_ctrl_1440.c    ^test_h12_w2e_ui_ctrl_1440\b

@@ -415,16 +415,29 @@ static WINAPI HRESULT tt_PathCchStripToRoot(WCHAR *path, size_t cch)
 static WINAPI HRESULT tt_PathCchStripPrefix(WCHAR *path, size_t cch)
 {
     if (!path || !cch || cch > MAX_CCH) return E_INVALIDARG;
-    if (is_prefixed_unc(path)) {                                /* \\?\UNC\server -> \\server */
-        if (cch <= 2) return E_INVALIDARG;
-        size_t tail = wnlen(path + 8, cch - 2);
-        if (tail == cch - 2) return E_INVALIDARG;
+    size_t avail = 0;
+    if (!tt_safe_wcsnlen(path, cch, &avail)) return E_INVALIDARG;
+    bool nul = avail < cch;
+    if (!nul && path[0] == '\\') {
+        /* Win11 checks cch against the stripped output; safely peek up to 7 mapped WCHARs past cch
+         * without faulting on tight guard-page buffers. */
+        size_t extra = 0;
+        if (tt_safe_wcsnlen(path + cch, 7, &extra)) {
+            avail += extra;
+            nul = extra < 7;
+        }
+    }
+    if (tt_win_path_is_prefixed_unc(path, avail)) {             /* \\?\UNC\server -> \\server */
+        if (!nul || cch <= 2) return E_INVALIDARG;
+        size_t tail = avail - 8;
+        if (tail >= cch - 2) return E_INVALIDARG;
         for (size_t i = 0; i <= tail; i++) path[2 + i] = path[8 + i];
         return S_OK;
     }
-    if (is_prefixed_disk(path)) {                               /* \\?\C:\x -> C:\x */
-        size_t tail = wnlen(path + 4, cch);
-        if (tail == cch) return E_INVALIDARG;
+    if (tt_win_path_is_prefixed_disk(path, avail)) {            /* \\?\C:\x -> C:\x */
+        if (!nul) return E_INVALIDARG;
+        size_t tail = avail - 4;
+        if (tail >= cch) return E_INVALIDARG;
         for (size_t i = 0; i <= tail; i++) path[i] = path[4 + i];
         return S_OK;
     }

@@ -45,15 +45,19 @@ void notify_scroll(trackbar *t, WPARAM code)
     HWND p = notify_target(t->hwnd);
     if (p) send(p, (tb_style(t) & TBS_VERT) ? 0x0115 : 0x0114, code, (LPARAM)t->hwnd);
 }
-void update_page(trackbar *t) { if (t->user_page) return; t->page = (t->hi - t->lo) / 5; if (!t->page) t->page = 1; }
+void update_page(trackbar *t) { if (t->user_page) return; t->page = (LONG)(((int64_t)t->hi - (int64_t)t->lo) / 5); if (!t->page) t->page = 1; }
+constexpr uint64_t MAX_AUTO_TICS = 65536;
 void recalc_tics(trackbar *t)
 {
     t->tics.clear();
-    if (!t->freq || t->hi < t->lo) return;
-    unsigned n = (unsigned)(t->hi - t->lo) / t->freq;
-    if (n && (t->hi - t->lo) % t->freq == 0) n--;   /* the last tic is the end mark */
-    LONG tic = t->lo + (LONG)t->freq;
-    for (unsigned i = 0; i < n; i++, tic += (LONG)t->freq) t->tics.push_back((DWORD)tic);
+    if (!t->freq || t->hi <= t->lo) return;
+    uint64_t span = (uint64_t)((int64_t)t->hi - (int64_t)t->lo);
+    uint64_t n = span / t->freq;
+    if (n && span % t->freq == 0) n--;   /* the last tic is the end mark */
+    if (n > MAX_AUTO_TICS) n = MAX_AUTO_TICS;
+    t->tics.reserve((size_t)n);
+    int64_t tic = (int64_t)t->lo + (int64_t)t->freq;
+    for (uint64_t i = 0; i < n; i++, tic += (int64_t)t->freq) t->tics.push_back((DWORD)(LONG)tic);
 }
 void calc_channel(trackbar *t)
 {
@@ -71,16 +75,16 @@ void calc_channel(trackbar *t)
 void calc_thumb(trackbar *t, LONG pos, RECT *r)
 {
     DWORD st = tb_style(t);
-    int range = t->hi - t->lo; if (!range) range = 1;
+    int64_t range = (int64_t)t->hi - (int64_t)t->lo; if (!range) range = 1;
     int tw = ((int)t->thumb_len / 2) | 1;
     int side = ((st & (TBS_BOTH | TBS_TOP)) && !(st & TBS_NOTICKS)) ? 10 : 2;
     if (st & TBS_VERT) {
         int hgt = t->channel.bottom - t->channel.top - tw;
         r->left = side; r->right = side + (int)t->thumb_len;
-        r->top = t->channel.top + (int)((long long)hgt * (pos - t->lo) / range); r->bottom = r->top + tw;
+        r->top = t->channel.top + (int)((int64_t)hgt * ((int64_t)pos - (int64_t)t->lo) / range); r->bottom = r->top + tw;
     } else {
         int wid = t->channel.right - t->channel.left - tw;
-        r->left = t->channel.left + (int)((long long)wid * (pos - t->lo) / range); r->right = r->left + tw;
+        r->left = t->channel.left + (int)((int64_t)wid * ((int64_t)pos - (int64_t)t->lo) / range); r->right = r->left + tw;
         r->top = side; r->bottom = side + (int)t->thumb_len;
     }
 }
@@ -115,7 +119,7 @@ void clamp_sel_hi(trackbar *t) { if (t->sel_valid && (tb_style(t) & TBS_ENABLESE
 LONG place_to_pos(trackbar *t, int place)
 {
     bool vert = tb_style(t) & TBS_VERT;
-    double range = t->hi - t->lo;
+    double range = (double)t->hi - (double)t->lo;
     double off = vert ? (t->thumb.bottom - t->thumb.top) / 2 : (t->thumb.right - t->thumb.left) / 2;
     double width = vert ? t->channel.bottom - t->channel.top - off * 2 - 1 : t->channel.right - t->channel.left - off * 2 - 1;
     double p = width > 0 ? range * (place - (vert ? t->channel.top : t->channel.left) - off) / width : 0;
@@ -126,10 +130,10 @@ LONG place_to_pos(trackbar *t, int place)
 int tic_place(trackbar *t, LONG tic)
 {
     bool vert = tb_style(t) & TBS_VERT;
-    LONG range = t->hi - t->lo; if (range <= 0) range = 1;
+    int64_t range = (int64_t)t->hi - (int64_t)t->lo; if (range <= 0) range = 1;
     int off = vert ? (t->thumb.bottom - t->thumb.top) / 2 : (t->thumb.right - t->thumb.left) / 2;
     int width = vert ? t->channel.bottom - t->channel.top - off * 2 : t->channel.right - t->channel.left - off * 2;
-    return (vert ? t->channel.top : t->channel.left) + off + (int)((long long)width * (tic - t->lo) / range);
+    return (vert ? t->channel.top : t->channel.left) + off + (int)((int64_t)width * ((int64_t)tic - (int64_t)t->lo) / range);
 }
 
 void paint(trackbar *t, HDC dc)
@@ -161,8 +165,7 @@ void paint(trackbar *t, HDC dc)
     }
     if (!(st & TBS_NOTICKS)) {
         DWORD fgc = syscolor(COLOR_BTNTEXT);
-        auto tick = [&](LONG v, int len) {
-            int at = tic_place(t, v);
+        auto tick_at = [&](int at, int len) {
             bool before = (st & TBS_TOP) || (st & TBS_BOTH), after = !(st & TBS_TOP) || (st & TBS_BOTH);
             if (vert) {
                 if (after) g.line(t->thumb.right + 1, at, t->thumb.right + 1 + len, at + 1, fgc);
@@ -172,8 +175,14 @@ void paint(trackbar *t, HDC dc)
                 if (before) g.line(at, t->thumb.top - 1 - len, at + 1, t->thumb.top - 1, fgc);
             }
         };
-        tick(t->lo, 4); tick(t->hi, 4);
-        for (DWORD v : t->tics) tick((LONG)v, 3);
+        tick_at(tic_place(t, t->lo), 4); tick_at(tic_place(t, t->hi), 4);
+        int last_at = (int)0x80000000;
+        for (DWORD v : t->tics) {
+            int at = tic_place(t, (LONG)v);
+            if (at == last_at) continue;
+            last_at = at;
+            tick_at(at, 3);
+        }
     }
     if (!(st & TBS_NOTHUMB)) {
         g.fill(t->thumb, sysbrush(t->dragging ? COLOR_BTNHIGHLIGHT : COLOR_BTNFACE));
@@ -186,7 +195,10 @@ bool line_or_page(trackbar *t, LONG delta, int code)
 {
     LONG o = t->pos;
     if ((delta < 0 && t->pos == t->lo) || (delta > 0 && t->pos == t->hi)) return false;
-    t->pos += delta; clamp(t);
+    int64_t np = (int64_t)t->pos + (int64_t)delta;
+    if (np > t->hi) np = t->hi;
+    if (np < t->lo) np = t->lo;
+    t->pos = (LONG)np;
     notify_scroll(t, (WPARAM)code);
     if (t->dead) return false;
     if (o != t->pos) redraw(t);
@@ -377,7 +389,8 @@ LRESULT WINAPI trackbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         bool ch = lo != t->lo || hi != t->hi;
         t->lo = lo; t->hi = hi; clamp(t); clamp_sel_lo(t); clamp_sel_hi(t); update_page(t);
         if (ch && (tb_style(t) & TBS_AUTOTICKS)) recalc_tics(t);
-        if (wp) { update_thumb(t); paint_now(h); }
+        update_thumb(t);
+        if (wp) paint_now(h);
         return 0;
     }
     case 0x0400 + 7: {   /* TBM_SETRANGEMIN */
@@ -385,7 +398,8 @@ LRESULT WINAPI trackbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         t->lo = (LONG)lp; clamp(t); clamp_sel_lo(t);   /* above the max too: 165 in 103..50 rests at 103 (Win11 26100) */
         update_page(t);
         if (ch && (tb_style(t) & TBS_AUTOTICKS)) recalc_tics(t);
-        if (wp) { update_thumb(t); paint_now(h); }
+        update_thumb(t);
+        if (wp) paint_now(h);
         return 0;
     }
     case 0x0400 + 8: {   /* TBM_SETRANGEMAX */
@@ -395,7 +409,8 @@ LRESULT WINAPI trackbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         clamp_sel_hi(t);
         update_page(t);
         if (ch && (tb_style(t) & TBS_AUTOTICKS)) recalc_tics(t);
-        if (wp) { update_thumb(t); paint_now(h); }
+        update_thumb(t);
+        if (wp) paint_now(h);
         return 0;
     }
     case 0x0400 + 9: t->tics.clear(); if (wp) paint_now(h); return 0;   /* TBM_CLEARTICS */

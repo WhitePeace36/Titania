@@ -682,7 +682,7 @@ LRESULT WINAPI monthcal_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case 0x100F: {   /* MCM_SETFIRSTDAYOFWEEK */
         LRESULT old = (LRESULT)UI_MAKELONG((WORD)m->first_dow, m->first_dow_custom ? 1 : 0);
         int d = (int)lp;
-        if (d == -1) { m->first_dow = locale_first_dow(); m->first_dow_custom = false; }
+        if (d < 0) { m->first_dow = locale_first_dow(); m->first_dow_custom = false; }
         else if (d >= 7) { m->first_dow = 6; m->first_dow_custom = true; }
         else { m->first_dow = d; m->first_dow_custom = true; }
         invalidate(h);

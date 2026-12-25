@@ -275,6 +275,7 @@ std::u16string safe_a_to_u16(const char *a, size_t max_chars = 4096)
     if (!tt_safe_strnlen(a, 1, max_chars, &n) || n == 0) return {};
     std::string tmp(a, n);
     tt::AU u(tmp.c_str());
+    if (!u.c_str()) return {};
     tt::U16 w(u.c_str());
     return w.c_str() ? std::u16string((const char16_t *)w.c_str()) : std::u16string();
 }
@@ -346,35 +347,42 @@ void close_all_windows_unlocked(std::vector<HANDLE> &to_destroy)
     }
 }
 
-void apply_wintype_w(HelpWinState *st, const HhWinType<WCHAR> &in, bool do_sync = true)
+struct WinTypeSnap {
+    HhWinType<WCHAR> wt = {};
+    std::u16string s_type, s_caption, s_toc, s_index, s_file, s_home;
+    std::u16string s_jump1, s_jump2, s_url1, s_url2, s_custom;
+    bool has_type = false, has_caption = false, has_toc = false, has_index = false, has_file = false, has_home = false;
+    bool has_jump1 = false, has_jump2 = false, has_url1 = false, has_url2 = false, has_custom = false;
+};
+
+void apply_wintype_snap(HelpWinState *st, const WinTypeSnap &in)
 {
-    DWORD m = in.fsValidMembers;
+    DWORD m = in.wt.fsValidMembers;
     st->wt_w.fsValidMembers |= m;
-    if (m & HHWIN_PARAM_PROPERTIES)    st->wt_w.fsWinProperties = in.fsWinProperties;
-    if (m & HHWIN_PARAM_STYLES)        st->wt_w.dwStyles = in.dwStyles;
-    if (m & HHWIN_PARAM_EXSTYLES)      st->wt_w.dwExStyles = in.dwExStyles;
-    if (m & HHWIN_PARAM_RECT)          st->wt_w.rcWindowPos = in.rcWindowPos;
-    if (m & HHWIN_PARAM_NAV_WIDTH)     st->wt_w.iNavWidth = in.iNavWidth;
-    if (m & HHWIN_PARAM_SHOWSTATE)     st->wt_w.nShowState = in.nShowState;
-    if (m & HHWIN_PARAM_TB_FLAGS)      st->wt_w.fsToolBarFlags = in.fsToolBarFlags;
-    if (m & HHWIN_PARAM_EXPANSION)     st->wt_w.fNotExpanded = in.fNotExpanded;
-    if (m & HHWIN_PARAM_TABPOS)        st->wt_w.tabpos = in.tabpos;
-    if (m & HHWIN_PARAM_TABORDER)      memcpy(st->wt_w.tabOrder, in.tabOrder, sizeof st->wt_w.tabOrder);
-    if (m & HHWIN_PARAM_HISTORY_COUNT) st->wt_w.cHistory = in.cHistory;
-    if (m & HHWIN_PARAM_CUR_TAB)       st->wt_w.curNavType = in.curNavType;
-    if (in.idNotify) st->wt_w.idNotify = in.idNotify;
-    if (in.pszType) { auto v = safe_copy_w(in.pszType); if (!v.empty()) st->s_type = std::move(v); }
-    if (in.pszCaption) st->s_caption = safe_copy_w(in.pszCaption);
-    if (in.pszToc) st->s_toc = safe_copy_w(in.pszToc);
-    if (in.pszIndex) st->s_index = safe_copy_w(in.pszIndex);
-    if (in.pszFile) st->s_file = safe_copy_w(in.pszFile);
-    if (in.pszHome) st->s_home = safe_copy_w(in.pszHome);
-    if (in.pszJump1) st->s_jump1 = safe_copy_w(in.pszJump1);
-    if (in.pszJump2) st->s_jump2 = safe_copy_w(in.pszJump2);
-    if (in.pszUrlJump1) st->s_url1 = safe_copy_w(in.pszUrlJump1);
-    if (in.pszUrlJump2) st->s_url2 = safe_copy_w(in.pszUrlJump2);
-    if (in.pszCustomTabs) st->s_custom = safe_copy_w(in.pszCustomTabs);
-    if (do_sync) st->sync_views();
+    if (m & HHWIN_PARAM_PROPERTIES)    st->wt_w.fsWinProperties = in.wt.fsWinProperties;
+    if (m & HHWIN_PARAM_STYLES)        st->wt_w.dwStyles = in.wt.dwStyles;
+    if (m & HHWIN_PARAM_EXSTYLES)      st->wt_w.dwExStyles = in.wt.dwExStyles;
+    if (m & HHWIN_PARAM_RECT)          st->wt_w.rcWindowPos = in.wt.rcWindowPos;
+    if (m & HHWIN_PARAM_NAV_WIDTH)     st->wt_w.iNavWidth = in.wt.iNavWidth;
+    if (m & HHWIN_PARAM_SHOWSTATE)     st->wt_w.nShowState = in.wt.nShowState;
+    if (m & HHWIN_PARAM_TB_FLAGS)      st->wt_w.fsToolBarFlags = in.wt.fsToolBarFlags;
+    if (m & HHWIN_PARAM_EXPANSION)     st->wt_w.fNotExpanded = in.wt.fNotExpanded;
+    if (m & HHWIN_PARAM_TABPOS)        st->wt_w.tabpos = in.wt.tabpos;
+    if (m & HHWIN_PARAM_TABORDER)      memcpy(st->wt_w.tabOrder, in.wt.tabOrder, sizeof st->wt_w.tabOrder);
+    if (m & HHWIN_PARAM_HISTORY_COUNT) st->wt_w.cHistory = in.wt.cHistory;
+    if (m & HHWIN_PARAM_CUR_TAB)       st->wt_w.curNavType = in.wt.curNavType;
+    if (in.wt.idNotify) st->wt_w.idNotify = in.wt.idNotify;
+    if (in.has_type && !in.s_type.empty()) st->s_type = in.s_type;
+    if (in.has_caption) st->s_caption = in.s_caption;
+    if (in.has_toc) st->s_toc = in.s_toc;
+    if (in.has_index) st->s_index = in.s_index;
+    if (in.has_file) st->s_file = in.s_file;
+    if (in.has_home) st->s_home = in.s_home;
+    if (in.has_jump1) st->s_jump1 = in.s_jump1;
+    if (in.has_jump2) st->s_jump2 = in.s_jump2;
+    if (in.has_url1) st->s_url1 = in.s_url1;
+    if (in.has_url2) st->s_url2 = in.s_url2;
+    if (in.has_custom) st->s_custom = in.s_custom;
 }
 
 HANDLE html_help_core(HANDLE caller, const std::string &raw_file, UINT cmd, DWORD_PTR data, bool ansi_caller)
@@ -426,85 +434,105 @@ HANDLE html_help_core(HANDLE caller, const std::string &raw_file, UINT cmd, DWOR
         }
         std::string file, topic, win;
         parse_hh_spec(raw_file, file, topic, win);
+        /* Snapshot guest struct and strings before taking g_hh_mu. */
+        WinTypeSnap snap;
         if (ansi_caller) {
             const auto *inA = (const HhWinType<char> *)data;
-            if (!tt_mem_readable(inA, sizeof *inA) || inA->cbStruct != (int)sizeof *inA) {
+            HhWinType<char> a = {};
+            if (!tt_mem_readable(inA, sizeof a)) {
                 pthread_mutex_lock(&g_hh_mu);
                 set_hh_error_locked((HRESULT)0x80070057u, u"Invalid HH_WINTYPEA");
                 pthread_mutex_unlock(&g_hh_mu);
                 return nullptr;
             }
-            std::u16string wtype = safe_a_to_u16(inA->pszType);
-            if (win.empty() && !wtype.empty()) {
-                char *u = tt_w2u((const WCHAR *)wtype.c_str(), (int)wtype.size());
+            memcpy(&a, inA, sizeof a);
+            if (a.cbStruct != (int)sizeof a) {
+                pthread_mutex_lock(&g_hh_mu);
+                set_hh_error_locked((HRESULT)0x80070057u, u"Invalid HH_WINTYPEA");
+                pthread_mutex_unlock(&g_hh_mu);
+                return nullptr;
+            }
+            snap.wt.cbStruct = (int)sizeof snap.wt;
+            snap.wt.fUniCodeStrings = TRUE;
+            snap.wt.fsValidMembers = a.fsValidMembers;
+            snap.wt.fsWinProperties = a.fsWinProperties;
+            snap.wt.dwStyles = a.dwStyles;
+            snap.wt.dwExStyles = a.dwExStyles;
+            snap.wt.rcWindowPos = a.rcWindowPos;
+            snap.wt.nShowState = a.nShowState;
+            snap.wt.iNavWidth = a.iNavWidth;
+            snap.wt.fsToolBarFlags = a.fsToolBarFlags;
+            snap.wt.fNotExpanded = a.fNotExpanded;
+            snap.wt.curNavType = a.curNavType;
+            snap.wt.tabpos = a.tabpos;
+            snap.wt.idNotify = a.idNotify;
+            memcpy(snap.wt.tabOrder, a.tabOrder, sizeof snap.wt.tabOrder);
+            snap.wt.cHistory = a.cHistory;
+            if (a.pszType)       { snap.has_type = true;    snap.s_type    = safe_a_to_u16(a.pszType); }
+            if (a.pszCaption)    { snap.has_caption = true; snap.s_caption = safe_a_to_u16(a.pszCaption); }
+            if (a.pszToc)        { snap.has_toc = true;     snap.s_toc     = safe_a_to_u16(a.pszToc); }
+            if (a.pszIndex)      { snap.has_index = true;   snap.s_index   = safe_a_to_u16(a.pszIndex); }
+            if (a.pszFile)       { snap.has_file = true;    snap.s_file    = safe_a_to_u16(a.pszFile); }
+            if (a.pszHome)       { snap.has_home = true;    snap.s_home    = safe_a_to_u16(a.pszHome); }
+            if (a.pszJump1)      { snap.has_jump1 = true;   snap.s_jump1   = safe_a_to_u16(a.pszJump1); }
+            if (a.pszJump2)      { snap.has_jump2 = true;   snap.s_jump2   = safe_a_to_u16(a.pszJump2); }
+            if (a.pszUrlJump1)   { snap.has_url1 = true;    snap.s_url1    = safe_a_to_u16(a.pszUrlJump1); }
+            if (a.pszUrlJump2)   { snap.has_url2 = true;    snap.s_url2    = safe_a_to_u16(a.pszUrlJump2); }
+            if (a.pszCustomTabs) { snap.has_custom = true;  snap.s_custom  = safe_a_to_u16(a.pszCustomTabs); }
+            if (win.empty() && !snap.s_type.empty()) {
+                char *u = tt_w2u((const WCHAR *)snap.s_type.c_str(), (int)snap.s_type.size());
                 if (u) { win = u; free(u); }
             }
-            if (win.empty()) win = "Main";
-            std::string key = to_lower_ascii(win);
-            pthread_mutex_lock(&g_hh_mu);
-            if (!g_hh_wins) g_hh_wins = new std::map<std::string, HelpWinState *>();
-            HelpWinState *&st = (*g_hh_wins)[key];
-            if (!st) { st = new HelpWinState; st->key = key; }
-            if (!file.empty()) st->file = file;
-            st->caller = caller;
-            HhWinType<WCHAR> tmpW = {};
-            tmpW.cbStruct = (int)sizeof tmpW;
-            tmpW.fUniCodeStrings = TRUE;
-            tmpW.fsValidMembers = inA->fsValidMembers;
-            tmpW.fsWinProperties = inA->fsWinProperties;
-            tmpW.dwStyles = inA->dwStyles;
-            tmpW.dwExStyles = inA->dwExStyles;
-            tmpW.rcWindowPos = inA->rcWindowPos;
-            tmpW.nShowState = inA->nShowState;
-            tmpW.iNavWidth = inA->iNavWidth;
-            tmpW.fsToolBarFlags = inA->fsToolBarFlags;
-            tmpW.fNotExpanded = inA->fNotExpanded;
-            tmpW.curNavType = inA->curNavType;
-            tmpW.tabpos = inA->tabpos;
-            tmpW.idNotify = inA->idNotify;
-            memcpy(tmpW.tabOrder, inA->tabOrder, sizeof tmpW.tabOrder);
-            tmpW.cHistory = inA->cHistory;
-            apply_wintype_w(st, tmpW, false);
-            if (!wtype.empty()) st->s_type = wtype;
-            else { tt::U16 u16(win.c_str()); if (u16.c_str()) st->s_type = (const char16_t *)u16.c_str(); }
-            if (inA->pszCaption) st->s_caption = safe_a_to_u16(inA->pszCaption);
-            if (inA->pszToc) st->s_toc = safe_a_to_u16(inA->pszToc);
-            if (inA->pszIndex) st->s_index = safe_a_to_u16(inA->pszIndex);
-            if (inA->pszFile) st->s_file = safe_a_to_u16(inA->pszFile);
-            if (inA->pszHome) st->s_home = safe_a_to_u16(inA->pszHome);
-            if (inA->pszJump1) st->s_jump1 = safe_a_to_u16(inA->pszJump1);
-            if (inA->pszJump2) st->s_jump2 = safe_a_to_u16(inA->pszJump2);
-            if (inA->pszUrlJump1) st->s_url1 = safe_a_to_u16(inA->pszUrlJump1);
-            if (inA->pszUrlJump2) st->s_url2 = safe_a_to_u16(inA->pszUrlJump2);
-            if (inA->pszCustomTabs) st->s_custom = safe_a_to_u16(inA->pszCustomTabs);
-            st->sync_views();
-            set_hh_error_locked(0, nullptr);
-            pthread_mutex_unlock(&g_hh_mu);
-            return nullptr;
         } else {
             const auto *inW = (const HhWinType<WCHAR> *)data;
-            if (!tt_mem_readable(inW, sizeof *inW) || inW->cbStruct != (int)sizeof *inW) {
+            if (!tt_mem_readable(inW, sizeof snap.wt)) {
                 pthread_mutex_lock(&g_hh_mu);
                 set_hh_error_locked((HRESULT)0x80070057u, u"Invalid HH_WINTYPEW");
                 pthread_mutex_unlock(&g_hh_mu);
                 return nullptr;
             }
-            if (win.empty() && inW->pszType) win = w_to_u8(inW->pszType);
-            if (win.empty()) win = "Main";
-            std::string key = to_lower_ascii(win);
-            pthread_mutex_lock(&g_hh_mu);
-            if (!g_hh_wins) g_hh_wins = new std::map<std::string, HelpWinState *>();
-            HelpWinState *&st = (*g_hh_wins)[key];
-            if (!st) { st = new HelpWinState; st->key = key; }
-            if (!file.empty()) st->file = file;
-            st->caller = caller;
-            apply_wintype_w(st, *inW, false);
-            if (st->s_type.empty()) { tt::U16 u16(win.c_str()); if (u16.c_str()) st->s_type = (const char16_t *)u16.c_str(); }
-            st->sync_views();
-            set_hh_error_locked(0, nullptr);
-            pthread_mutex_unlock(&g_hh_mu);
-            return nullptr;
+            memcpy(&snap.wt, inW, sizeof snap.wt);
+            if (snap.wt.cbStruct != (int)sizeof snap.wt) {
+                pthread_mutex_lock(&g_hh_mu);
+                set_hh_error_locked((HRESULT)0x80070057u, u"Invalid HH_WINTYPEW");
+                pthread_mutex_unlock(&g_hh_mu);
+                return nullptr;
+            }
+            if (snap.wt.pszType)       { snap.has_type = true;    snap.s_type    = safe_copy_w(snap.wt.pszType); }
+            if (snap.wt.pszCaption)    { snap.has_caption = true; snap.s_caption = safe_copy_w(snap.wt.pszCaption); }
+            if (snap.wt.pszToc)        { snap.has_toc = true;     snap.s_toc     = safe_copy_w(snap.wt.pszToc); }
+            if (snap.wt.pszIndex)      { snap.has_index = true;   snap.s_index   = safe_copy_w(snap.wt.pszIndex); }
+            if (snap.wt.pszFile)       { snap.has_file = true;    snap.s_file    = safe_copy_w(snap.wt.pszFile); }
+            if (snap.wt.pszHome)       { snap.has_home = true;    snap.s_home    = safe_copy_w(snap.wt.pszHome); }
+            if (snap.wt.pszJump1)      { snap.has_jump1 = true;   snap.s_jump1   = safe_copy_w(snap.wt.pszJump1); }
+            if (snap.wt.pszJump2)      { snap.has_jump2 = true;   snap.s_jump2   = safe_copy_w(snap.wt.pszJump2); }
+            if (snap.wt.pszUrlJump1)   { snap.has_url1 = true;    snap.s_url1    = safe_copy_w(snap.wt.pszUrlJump1); }
+            if (snap.wt.pszUrlJump2)   { snap.has_url2 = true;    snap.s_url2    = safe_copy_w(snap.wt.pszUrlJump2); }
+            if (snap.wt.pszCustomTabs) { snap.has_custom = true;  snap.s_custom  = safe_copy_w(snap.wt.pszCustomTabs); }
+            if (win.empty() && !snap.s_type.empty()) {
+                char *u = tt_w2u((const WCHAR *)snap.s_type.c_str(), (int)snap.s_type.size());
+                if (u) { win = u; free(u); }
+            }
         }
+        if (win.empty()) win = "Main";
+        std::string key = to_lower_ascii(win);
+        std::u16string fallback_type;
+        if (snap.s_type.empty()) {
+            tt::U16 u16(win.c_str());
+            if (u16.c_str()) fallback_type = (const char16_t *)u16.c_str();
+        }
+        pthread_mutex_lock(&g_hh_mu);
+        if (!g_hh_wins) g_hh_wins = new std::map<std::string, HelpWinState *>();
+        HelpWinState *&st = (*g_hh_wins)[key];
+        if (!st) { st = new HelpWinState; st->key = key; }
+        if (!file.empty()) st->file = file;
+        st->caller = caller;
+        apply_wintype_snap(st, snap);
+        if (st->s_type.empty() && !fallback_type.empty()) st->s_type = fallback_type;
+        st->sync_views();
+        set_hh_error_locked(0, nullptr);
+        pthread_mutex_unlock(&g_hh_mu);
+        return nullptr;
     }
     case HH_GET_WIN_TYPE: {
         if (!data || !tt_mem_writable((void *)data, sizeof(void *))) {
@@ -532,10 +560,11 @@ HANDLE html_help_core(HANDLE caller, const std::string &raw_file, UINT cmd, DWOR
             return (HANDLE)(intptr_t)-1;
         }
         HelpWinState *st = it->second;
-        *(void **)data = ansi_caller ? (void *)&st->wt_a : (void *)&st->wt_w;
+        void *wt_ptr = ansi_caller ? (void *)&st->wt_a : (void *)&st->wt_w;
         HANDLE hwnd = st->hwnd;
         set_hh_error_locked(0, nullptr);
         pthread_mutex_unlock(&g_hh_mu);
+        *(void **)data = wt_ptr;
         return hwnd;
     }
     case HH_GET_WIN_HANDLE: {
@@ -550,11 +579,11 @@ HANDLE html_help_core(HANDLE caller, const std::string &raw_file, UINT cmd, DWOR
         HANDLE hwnd = nullptr;
         if (g_hh_wins) {
             auto it = g_hh_wins->find(key);
-            if (it != g_hh_wins->end() && is_live_hwnd(it->second->hwnd)) hwnd = it->second->hwnd;
+            if (it != g_hh_wins->end()) hwnd = it->second->hwnd;
         }
         set_hh_error_locked(0, nullptr);
         pthread_mutex_unlock(&g_hh_mu);
-        return hwnd;
+        return (hwnd && is_live_hwnd(hwnd)) ? hwnd : nullptr;
     }
     case HH_DISPLAY_TOPIC:
     case HH_DISPLAY_TOC:
@@ -609,18 +638,31 @@ HANDLE html_help_core(HANDLE caller, const std::string &raw_file, UINT cmd, DWOR
         if (st->wt_w.fsValidMembers & HHWIN_PARAM_RECT) { rc = st->wt_w.rcWindowPos; have_rect = true; }
         pthread_mutex_unlock(&g_hh_mu);
 
-        HANDLE hwnd = (existing_hwnd && is_live_hwnd(existing_hwnd))
-                          ? existing_hwnd
-                          : create_help_hwnd(caller, caption, have_rect ? &rc : nullptr);
+        bool created = !(existing_hwnd && is_live_hwnd(existing_hwnd));
+        HANDLE hwnd = created ? create_help_hwnd(caller, caption, have_rect ? &rc : nullptr) : existing_hwnd;
+        HANDLE dup_to_destroy = nullptr;
 
         pthread_mutex_lock(&g_hh_mu);
         if (g_hh_wins && g_hh_wins->count(key)) {
             HelpWinState *s2 = (*g_hh_wins)[key];
-            s2->hwnd = hwnd;
-            s2->sync_hwnds();
+            if (created) {
+                if (s2->hwnd && s2->hwnd != existing_hwnd) {
+                    dup_to_destroy = hwnd;
+                    hwnd = s2->hwnd;
+                } else {
+                    s2->hwnd = hwnd;
+                    s2->sync_hwnds();
+                }
+            } else if (s2->hwnd) {
+                hwnd = s2->hwnd;
+            }
+        } else if (created) {
+            dup_to_destroy = hwnd;
+            hwnd = nullptr;
         }
         set_hh_error_locked(hwnd ? 0 : (HRESULT)0x80004005u, hwnd ? nullptr : u"Failed to create help window");
         pthread_mutex_unlock(&g_hh_mu);
+        if (dup_to_destroy) destroy_help_hwnd(dup_to_destroy);
         return hwnd;
     }
     case HH_GET_LAST_ERROR: {
@@ -672,7 +714,7 @@ static WINAPI HANDLE tt_HtmlHelpA(HANDLE caller, const char *file, UINT cmd, DWO
         if (tt_safe_strnlen(file, 1, 8192, &n) && n) {
             std::string tmp(file, n);
             tt::AU u(tmp.c_str());
-            f = u.c_str();
+            if (u.c_str()) f = u.c_str();
         }
     }
     return html_help_core(caller, f, cmd, data, true);

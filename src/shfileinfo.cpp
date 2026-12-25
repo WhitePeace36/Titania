@@ -217,30 +217,75 @@ void icon_location(const item &it, ustr *file, int *index, LoadedMod *mod)
 struct syslist { void *small = nullptr, *large = nullptr; std::unordered_map<ustr, int> key_map; };
 syslist sys;
 pthread_mutex_t sys_lock = PTHREAD_MUTEX_INITIALIZER;
-int sys_index(const ustr &file, int index, LoadedMod *mod, UINT res = 32512 /* IDI_APPLICATION */)   /* res: when there is no file */
+pthread_once_t sys_init_once = PTHREAD_ONCE_INIT;
+void init_syslists()
 {
     FN("comctl32", ImageList_Create, void *(WINAPI *)(int, int, UINT, int, int));
+    FN("comctl32", ImageList_Destroy, BOOL (WINAPI *)(void *));
+    FN("comctl32", HIMAGELIST_QueryInterface, HRESULT (WINAPI *)(void *, const GUID *, void **));
+    if (!ImageList_Create_) return;
+    void *sm = ImageList_Create_(16, 16, 0x20 | 0x1 /* ILC_COLOR32 | ILC_MASK */, 0, 16);
+    void *lg = ImageList_Create_(32, 32, 0x20 | 0x1, 0, 16);
+    if (!sm || !lg) {
+        if (sm && ImageList_Destroy_) ImageList_Destroy_(sm);
+        if (lg && ImageList_Destroy_) ImageList_Destroy_(lg);
+        return;
+    }
+    /* Pin once at creation so an accidental caller ImageList_Destroy cannot free the system lists. */
+    if (HIMAGELIST_QueryInterface_) {
+        static const GUID kIUnk = { 0x00000000, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+        void *unk = nullptr;
+        HIMAGELIST_QueryInterface_(sm, &kIUnk, &unk);
+        unk = nullptr;
+        HIMAGELIST_QueryInterface_(lg, &kIUnk, &unk);
+    }
+    tt::ScopedLock l(sys_lock);
+    sys.small = sm;
+    sys.large = lg;
+}
+int sys_index(const ustr &file, int index, LoadedMod *mod, UINT res = 32512 /* IDI_APPLICATION */)   /* res: when there is no file */
+{
+    pthread_once(&sys_init_once, init_syslists);
     FN("comctl32", ImageList_ReplaceIcon, int (WINAPI *)(void *, int, HANDLE));
+    FN("comctl32", ImageList_Remove, BOOL (WINAPI *)(void *, int));
     FN("user32", DestroyIcon, BOOL (WINAPI *)(HANDLE));
     FN("user32", LoadIconW, HANDLE (WINAPI *)(HMODULE, const WCHAR *));
     char b[16]; snprintf(b, sizeof b, ",%d", index);
     ustr key = file.empty() ? U(std::to_string(res).c_str()) : lower(file) + U(b);
-    tt::ScopedLock l(sys_lock);
-    if (!sys.small && ImageList_Create_) {
-        sys.small = ImageList_Create_(16, 16, 0x20 | 0x1 /* ILC_COLOR32 | ILC_MASK */, 0, 16);
-        sys.large = ImageList_Create_(32, 32, 0x20 | 0x1, 0, 16);
+    {
+        tt::ScopedLock l(sys_lock);
+        if (!sys.small || !sys.large) return -1;
+        auto it = sys.key_map.find(key);
+        if (it != sys.key_map.end()) return it->second;
     }
-    if (!sys.small || !sys.large) return -1;
-    auto it = sys.key_map.find(key);
-    if (it != sys.key_map.end()) return it->second;
+    /* Load icons off sys_lock to avoid lock-order inversion with loader/GDI/user locks. */
     HANDLE s = file.empty() ? nullptr : load_icon_mod(file, index, 16, mod);
     HANDLE g = file.empty() ? nullptr : load_icon_mod(file, index, 32, mod);
-    HANDLE stock = LoadIconW_(nullptr, (const WCHAR *)(uintptr_t)res);
-    int i = ImageList_ReplaceIcon_(sys.small, -1, s ? s : stock);
-    ImageList_ReplaceIcon_(sys.large, -1, g ? g : stock);
-    if (s) DestroyIcon_(s);
-    if (g) DestroyIcon_(g);
-    if (i >= 0) sys.key_map.emplace(std::move(key), i);
+    HANDLE stock = (!s || !g) && LoadIconW_ ? LoadIconW_(nullptr, (const WCHAR *)(uintptr_t)res) : nullptr;
+    int i = -1;
+    {
+        tt::ScopedLock l(sys_lock);
+        if (sys.small && sys.large) {
+            auto it = sys.key_map.find(key);
+            if (it != sys.key_map.end()) {
+                i = it->second;
+            } else if (ImageList_ReplaceIcon_) {
+                int is = ImageList_ReplaceIcon_(sys.small, -1, s ? s : stock);
+                if (is >= 0) {
+                    int il = ImageList_ReplaceIcon_(sys.large, -1, g ? g : stock);
+                    if (il == is) {
+                        sys.key_map.emplace(std::move(key), is);
+                        i = is;
+                    } else {
+                        if (il >= 0 && ImageList_Remove_) ImageList_Remove_(sys.large, il);
+                        if (ImageList_Remove_) ImageList_Remove_(sys.small, is);
+                    }
+                }
+            }
+        }
+    }
+    if (s && DestroyIcon_) DestroyIcon_(s);
+    if (g && DestroyIcon_) DestroyIcon_(g);
     return i;
 }
 /* SHGFI_EXETYPE: 'PE' with the subsystem version for GUI programs, 0 in the high word for console ones */
@@ -322,12 +367,10 @@ static WINAPI DWORD_PTR tt_SHGetFileInfoW(const WCHAR *path, DWORD attrs, SHFILE
     if (flags & SHGFI_SYSICONINDEX) {
         int i = sys_index(ifile, iidx, &mod);
         if (have_info) info->iIcon = i;
-        void *himl = large ? sys.large : sys.small;
-        if (himl) {
-            FN("comctl32", HIMAGELIST_QueryInterface, HRESULT (WINAPI *)(void *, const GUID *, void **));
-            static const GUID kIUnk = { 0x00000000, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
-            void *unk = nullptr;
-            if (HIMAGELIST_QueryInterface_) HIMAGELIST_QueryInterface_(himl, &kIUnk, &unk);
+        void *himl = nullptr;
+        {
+            tt::ScopedLock l(sys_lock);
+            himl = large ? sys.large : sys.small;
         }
         ret = (DWORD_PTR)himl;
     }
@@ -431,7 +474,10 @@ static WINAPI UINT tt_ExtractIconExW(const WCHAR *file, int index, HANDLE *large
     FN("user32", DestroyIcon, BOOL (WINAPI *)(HANDLE));
     UINT got = 0;
     for (UINT i = 0; i < n; i++) {
-        int k = index < 0 ? index : index + (int)i;
+        int k = index;
+        if (index >= 0) {
+            if (i > (uint32_t)INT32_MAX || !tt::checked_add<int>(index, (int)i, &k)) break;
+        }
         HANDLE l = large ? load_icon_mod(f, k, cl, &mod) : nullptr, s = small ? load_icon_mod(f, k, cs, &mod) : nullptr;
         if ((large && !l) || (small && !s)) {
             if (l) DestroyIcon_(l);

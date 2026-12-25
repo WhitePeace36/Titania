@@ -187,7 +187,7 @@ LRESULT tt_nc_mouse(HWND h, UINT m, WPARAM wp, LPARAM lp)
                 }
                 if (msg.message == 0x0205 /* WM_RBUTTONUP */ || msg.message == 0x00A5 /* WM_NCRBUTTONUP */) {
                     POINT pt = msg.pt;
-                    LPARAM spt = (LPARAM)(((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF));
+                    LPARAM spt = (LPARAM)(uint32_t)(((uint32_t)(uint16_t)pt.y << 16) | (uint32_t)(uint16_t)pt.x);
                     LRESULT ht = tt_nc_hittest(h, pt);
                     if (ht == HTCAPTION || ht == HTSYSMENU) { fire_ctx = true; up_lp = spt; }
                     break;

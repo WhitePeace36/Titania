@@ -123,10 +123,14 @@ void copy_text(HWND dlg)
     if (!OpenClipboard_(dlg)) return;
     EmptyClipboard_();
     HANDLE g = tt_GlobalAlloc(2 /* GMEM_MOVEABLE */, (s.size() + 1) * 2);
-    if (void *p = g ? tt_GlobalLock(g) : nullptr) {
-        memcpy(p, s.c_str(), (s.size() + 1) * 2);
-        tt_GlobalUnlock(g);
-        if (!SetClipboardData_(13 /* CF_UNICODETEXT */, g)) tt_GlobalFree(g);
+    if (g) {
+        if (void *p = tt_GlobalLock(g)) {
+            memcpy(p, s.c_str(), (s.size() + 1) * 2);
+            tt_GlobalUnlock(g);
+            if (!SetClipboardData_(13 /* CF_UNICODETEXT */, g)) tt_GlobalFree(g);
+        } else {
+            tt_GlobalFree(g);
+        }
     }
     CloseClipboard_();
 }

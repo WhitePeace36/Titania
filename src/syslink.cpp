@@ -139,7 +139,7 @@ int layout(syslink *s, HDC dc, int w, bool draw, int *max_x_out = nullptr)
     for (const run &r : s->runs) {
         size_t i = 0;
         while (i < r.text.size()) {
-            if (r.text[i] == u'\n' || (r.text[i] == u'\r' && i + 1 < r.text.size() && r.text[i + 1] == u'\n')) { emit(false); i += r.text[i] == u'\r' ? 2 : 1; continue; }
+            if (r.text[i] == u'\n' || r.text[i] == u'\r') { emit(false); i += (r.text[i] == u'\r' && i + 1 < r.text.size() && r.text[i + 1] == u'\n') ? 2 : 1; continue; }
             size_t ws_start = i;
             bool space = false;
             while (i < r.text.size() && (r.text[i] == u' ' || r.text[i] == u'\t')) { space = true; i++; }
@@ -230,7 +230,9 @@ int find(syslink *s, const LITEM_ *it)
     if (!it) return -1;
     if (it->mask & LIF_ITEMINDEX) return it->iLink >= 0 && it->iLink < (int)s->links.size() ? it->iLink : -1;
     if (it->mask & LIF_ITEMID) {
-        std::u16string id((const char16_t *)it->szID);
+        size_t n = 0;
+        if (!tt_safe_wcsnlen(it->szID, MAX_LINKID_TEXT, &n)) return -1;
+        std::u16string id((const char16_t *)it->szID, n);
         for (size_t i = 0; i < s->links.size(); i++) if (s->links[i].id == id) return (int)i;
     }
     return -1;
@@ -377,8 +379,14 @@ LRESULT WINAPI syslink_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             if (st & LIS_FOCUSED) s->focus = i; else if (s->focus == i) s->focus = -1;
             l.state = st & ~(UINT)LIS_FOCUSED;
         }
-        if ((it->mask & LIF_ITEMID) && (it->mask & LIF_ITEMINDEX)) l.id = (const char16_t *)it->szID;
-        if (it->mask & LIF_URL) l.url = (const char16_t *)it->szUrl;
+        if ((it->mask & LIF_ITEMID) && (it->mask & LIF_ITEMINDEX)) {
+            size_t n = 0;
+            if (tt_safe_wcsnlen(it->szID, MAX_LINKID_TEXT, &n)) l.id.assign((const char16_t *)it->szID, n);
+        }
+        if (it->mask & LIF_URL) {
+            size_t n = 0;
+            if (tt_safe_wcsnlen(it->szUrl, L_MAX_URL_LENGTH, &n)) l.url.assign((const char16_t *)it->szUrl, n);
+        }
         invalidate(h);
         return TRUE;
     }
