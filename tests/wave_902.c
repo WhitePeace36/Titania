@@ -12,6 +12,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <mmsystem.h>
+#include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -19,6 +20,21 @@
 static int g_fails;
 #define CHECK(cond, msg) do { \
     if (!(cond)) { printf("FAIL [L%d]: %s\n", __LINE__, (msg)); g_fails++; } \
+} while (0)
+
+static jmp_buf w902_jb;
+static volatile LONG w902_armed;
+static LONG CALLBACK w902_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || !w902_armed) return EXCEPTION_CONTINUE_SEARCH;
+    w902_armed = 0;
+    longjmp(w902_jb, 1);
+}
+#define W902_EXPECT_AV(call, msg) do { \
+    int av_ = 0; \
+    if (!setjmp(w902_jb)) { w902_armed = 1; (void)(call); } else av_ = 1; \
+    w902_armed = 0; \
+    CHECK(av_ == 1, msg); \
 } while (0)
 
 #ifndef MCI_TEST
@@ -233,13 +249,18 @@ static void test_mci_avi_frames_and_step(const WCHAR *avi_path)
     sp.dwTimeFormat = MCI_FORMAT_FRAMES;
     CHECK(mciSendCommandW(id, MCI_SET, MCI_SET_TIME_FORMAT, (DWORD_PTR)&sp) == 0, "AVIVideo set time format frames");
 
-    /* Hostile/NULL parameter-block checks */
-    CHECK(mciSendCommandW(id, MCI_WHERE, MCI_DGV_WHERE_SOURCE, 0) == MCIERR_NULL_PARAMETER_BLOCK, "MCI_WHERE NULL");
-    CHECK(mciSendCommandW(id, MCI_PUT, MCI_DGV_PUT_DESTINATION, 0) == MCIERR_NULL_PARAMETER_BLOCK, "MCI_PUT NULL");
-    CHECK(mciSendCommandW(id, MCI_WINDOW, MCI_DGV_WINDOW_HWND, 0) == MCIERR_NULL_PARAMETER_BLOCK, "MCI_WINDOW NULL");
-    CHECK(mciSendCommandW(id, MCI_STEP, MCI_DGV_STEP_FRAMES, 0) == MCIERR_NULL_PARAMETER_BLOCK, "MCI_STEP NULL");
-    CHECK(mciSendCommandW(id, MCI_WHERE, MCI_DGV_WHERE_SOURCE, (DWORD_PTR)0xDEAD0001u) == MCIERR_NULL_PARAMETER_BLOCK,
-          "MCI_WHERE unmapped ptr safe");
+    /* Hostile/NULL parameter-block checks (recorded Win11 26100 own-tests wave_902.c:237-241:
+     * MCI_WHERE/WINDOW/STEP NULL/unmapped raise C0000005 in mciavi32; MCI_PUT DEST without RECT NULL -> 0) */
+    {
+        PVOID vh = AddVectoredExceptionHandler(1, w902_veh);
+        W902_EXPECT_AV(mciSendCommandW(id, MCI_WHERE, MCI_DGV_WHERE_SOURCE, 0), "MCI_WHERE NULL raises C0000005");
+        CHECK(mciSendCommandW(id, MCI_PUT, MCI_DGV_PUT_DESTINATION, 0) == 0, "MCI_PUT NULL (no RECT) -> 0");
+        W902_EXPECT_AV(mciSendCommandW(id, MCI_WINDOW, MCI_DGV_WINDOW_HWND, 0), "MCI_WINDOW NULL raises C0000005");
+        W902_EXPECT_AV(mciSendCommandW(id, MCI_STEP, MCI_DGV_STEP_FRAMES, 0), "MCI_STEP NULL raises C0000005");
+        W902_EXPECT_AV(mciSendCommandW(id, MCI_WHERE, MCI_DGV_WHERE_SOURCE, (DWORD_PTR)0xDEAD0001u),
+                       "MCI_WHERE unmapped ptr raises C0000005");
+        if (vh) RemoveVectoredExceptionHandler(vh);
+    }
 
     CHECK(mciSendCommandW(id, MCI_CLOSE, 0, 0) == 0, "MCI_CLOSE AVIVideo");
 }

@@ -29,6 +29,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <signal.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -139,7 +140,10 @@ struct tt_comm {
     pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t c;
     pthread_t th; bool th_started = false, stop = false;
+    pthread_t modem_th; pthread_cond_t modem_cv;
+    bool modem_started = false, modem_stop = false, modem_exited = false, modem_wait_ok = true, modem_want = false;
     bool gone = false;       /* the device hung up and all it sent is read: nothing more comes from it (engine only) */
+    bool hup = false;        /* POLLHUP seen while the input ring was full; stop polling fd until space opens */
     std::vector<uint8_t> ring; size_t head = 0, count = 0;
     DWORD out_queue = 0;
     COMMTIMEOUTS_ to = {};
@@ -264,6 +268,7 @@ void poll_status(tt_comm *c)
 uint64_t service(tt_comm *c)
 {
     pull(c);
+    if (c->hup && c->count < c->ring.size()) c->gone = true;
     poll_status(c);
     uint64_t now = now_ms(), next = 0;
     auto later = [&](uint64_t t) { if (t && (!next || t < next)) next = t; };
@@ -274,7 +279,7 @@ uint64_t service(tt_comm *c)
         bool fault = false;
         size_t got = ring_take(c, op->buf + op->done, op->n - op->done, &fault);
         if (fault) { op->done = 0; c->reads.pop_front(); finish(c, op, 0xC0000005u /* STATUS_ACCESS_VIOLATION */); continue; }
-        if (got) { op->done += (DWORD)got; op->last_byte = now; pull(c); }
+        if (got) { op->done += (DWORD)got; op->last_byte = now; pull(c); if (c->hup && c->count < c->ring.size()) c->gone = true; }
         bool end = op->done == op->n;
         DWORD st = 0;
         if (!end && op->queued_ends && !op->started && op->done) end = true;
@@ -337,6 +342,36 @@ void drain_overlapped(tt_comm *c)
     }
 }
 
+void *modem_watcher(void *arg)
+{
+    tt_comm *c = (tt_comm *)arg;
+    sigset_t m; sigemptyset(&m); sigaddset(&m, SIG_IOWAKE);
+    pthread_sigmask(SIG_UNBLOCK, &m, nullptr);
+    pthread_mutex_lock(&c->m);
+    while (!c->modem_stop) {
+        while (!c->modem_stop && !c->modem_want)
+            pthread_cond_wait(&c->modem_cv, &c->m);
+        if (c->modem_stop) break;
+        int fd = c->fd;
+        pthread_mutex_unlock(&c->m);
+        int r = ioctl(fd, TIOCMIWAIT, TIOCM_CTS | TIOCM_DSR | TIOCM_CD | TIOCM_RNG);
+        int err = errno;
+        pthread_mutex_lock(&c->m);
+        if (c->modem_stop) break;
+        if (r == 0) {
+            wake_engine(c);
+        } else if (err != EINTR) {
+            c->modem_wait_ok = false;
+            wake_engine(c);
+            break;
+        }
+    }
+    c->modem_exited = true;
+    pthread_cond_broadcast(&c->modem_cv);
+    pthread_mutex_unlock(&c->m);
+    return NULL;
+}
+
 void *engine(void *arg)
 {
     tt_comm *c = (tt_comm *)arg;
@@ -345,26 +380,47 @@ void *engine(void *arg)
         uint64_t next = service(c);
         if (!c->done_ovl.empty()) { complete_overlapped(c); continue; }
         int timeout = -1;
-        bool watch = !c->gone && ((c->lines && (c->mask & (EV_CTS | EV_DSR | EV_RLSD | EV_RING))) || (c->have_ic && c->mask) || c->tx_pending);
+        const DWORD line_ev = c->mask & (EV_CTS | EV_DSR | EV_RLSD | EV_RING);
+        const bool need_lines = !c->gone && c->lines && (line_ev & ~c->history) != 0;
+        if (need_lines && c->modem_wait_ok && !c->modem_started) {
+            tt_iowake_prepare();
+            c->modem_want = true;
+            pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 64 << 10);
+            c->modem_started = pthread_create(&c->modem_th, &a, modem_watcher, c) == 0;
+            pthread_attr_destroy(&a);
+            if (!c->modem_started) c->modem_wait_ok = false;
+        } else if (c->modem_started && c->modem_want != need_lines) {
+            c->modem_want = need_lines;
+            pthread_cond_broadcast(&c->modem_cv);
+            if (!need_lines && !c->modem_exited) pthread_kill(c->modem_th, SIG_IOWAKE);
+        }
+        const DWORD ic_ev = c->mask & (EV_BREAK | EV_ERR);
+        const bool need_ic = !c->gone && c->have_ic && (((ic_ev & ~c->history) != 0) || (c->kept.fAbortOnError && (!c->reads.empty() || !c->writes.empty())));
+        const bool need_tx = !c->gone && c->tx_pending && (c->mask & EV_TXEMPTY) && !(c->history & EV_TXEMPTY);
+        const bool watch = (need_lines && !c->modem_wait_ok) || need_ic || need_tx;
         if (next) {
             uint64_t now = now_ms();
             if (next <= now) timeout = 0;
             else { uint64_t rem = next - now; timeout = rem > (uint64_t)INT_MAX ? INT_MAX : (int)rem; }
         }
-        if (watch && (timeout < 0 || timeout > 10)) timeout = 10;   /* lines and counters have no readiness to poll for */
-        struct pollfd pf[2] = { { c->wake, POLLIN, 0 }, { c->gone ? -1 : c->fd, 0, 0 } };
-        if (c->count < c->ring.size()) pf[1].events |= POLLIN;
-        if (!c->writes.empty()) pf[1].events |= POLLOUT;
+        if (watch && (timeout < 0 || timeout > 10)) timeout = 10;   /* error counters and TX drain have no poll readiness */
+        const bool poll_dev = !c->gone && !(c->hup && c->count >= c->ring.size());
+        struct pollfd pf[2] = { { c->wake, POLLIN, 0 }, { poll_dev ? c->fd : -1, 0, 0 } };
+        if (poll_dev && c->count < c->ring.size()) pf[1].events |= POLLIN;
+        if (poll_dev && !c->writes.empty()) pf[1].events |= POLLOUT;
         pthread_mutex_unlock(&c->m);
         int r = poll(pf, 2, timeout);
         if (r < 0 && errno == EINTR) { pthread_mutex_lock(&c->m); continue; }
         if (r > 0 && pf[0].revents) { uint64_t v; while (read(c->wake, &v, 8) < 0 && errno == EINTR) {} }
-        /* (also a device that hung up while its last data does not fit into the queue) */
-        if (r > 0 && (pf[1].revents & (POLLHUP | POLLERR | POLLNVAL)) && !(pf[1].revents & POLLIN)) usleep(10000);
         pthread_mutex_lock(&c->m);
-        /* a hung-up device (USB adapter unplugged) never comes back and stays readable with nothing to read: it is not polled
-         * any more (bug: this thread ran without a pause until the port was closed) */
-        if (r > 0 && (pf[1].revents & POLLHUP)) { pull(c); c->gone = c->count < c->ring.size(); }
+        if (r > 0 && (pf[1].revents & (POLLERR | POLLNVAL))) c->gone = true;
+        /* a hung-up device (USB adapter unplugged) never comes back: drain into the ring and stop polling
+         * once drained or while the ring is full (wake_engine re-checks when a read/purge makes room) */
+        if (r > 0 && (pf[1].revents & POLLHUP)) {
+            pull(c);
+            if (c->count < c->ring.size()) c->gone = true;
+            else c->hup = true;
+        }
     }
     pthread_mutex_unlock(&c->m);
     return NULL;
@@ -488,6 +544,8 @@ BOOL submit(tt_comm *c, comm_op *op, DWORD *out, OVL *ov, bool overlapped)
     } else c->wait = op;
     op->ov = overlapped ? ov : nullptr;
     service(c);
+    const bool rearm_watch = op->kind == OP_WAIT && op->finished &&
+        (c->mask & (EV_CTS | EV_DSR | EV_RLSD | EV_RING | EV_BREAK | EV_ERR | EV_TXEMPTY)) != 0;
     if (overlapped) {
         bool fin = op->finished;
         if (fin) {   /* finished at once: completes through the OVERLAPPED like any other */
@@ -528,6 +586,7 @@ BOOL submit(tt_comm *c, comm_op *op, DWORD *out, OVL *ov, bool overlapped)
             tt_set_last_error(ERROR_IO_PENDING);
             return FALSE;
         }
+        if (rearm_watch) wake_engine(c);
         DWORD st = op->status, n = op->done;
         comm_apc_t apc = op->apc;
         tt_thread *apc_th = op->apc_th;
@@ -538,7 +597,7 @@ BOOL submit(tt_comm *c, comm_op *op, DWORD *out, OVL *ov, bool overlapped)
         else tt_overlapped_complete(o, ov, st, n, true);
         return TRUE;
     }
-    if (!op->finished) wake_engine(c);
+    if (!op->finished || rearm_watch) wake_engine(c);
     while (!op->finished) pthread_cond_wait(&c->c, &c->m);
     if (!c->done_ovl.empty()) complete_overlapped(c);
     pthread_mutex_unlock(&c->m);
@@ -587,6 +646,7 @@ HANDLE tt_comm_open(const char *wpath, DWORD access, DWORD flags)
     if (!c) { tt_object_release(o); comm_ioctl(fd, TIOCNXCL); close(fd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     c->fd = fd;
     pthread_cond_init(&c->c, NULL);
+    pthread_cond_init(&c->modem_cv, NULL);
     c->ring.resize(DEFAULT_RXQUEUE);
     c->kept.fBinary = 1; c->kept.fDtrControl = 1; c->kept.fRtsControl = 1; c->kept.fTXContinueOnXoff = 1;
     c->kept.XonLim = 2048; c->kept.XoffLim = 512;
@@ -627,6 +687,21 @@ void tt_comm_release(tt_object *o)
         wake_engine(c);
         pthread_join(c->th, NULL);
     }
+    if (c->modem_started) {
+        pthread_mutex_lock(&c->m);
+        c->modem_stop = true;
+        pthread_cond_broadcast(&c->modem_cv);
+        while (!c->modem_exited) {
+            pthread_kill(c->modem_th, SIG_IOWAKE);
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            ts.tv_nsec += 5000000;
+            if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+            pthread_cond_clockwait(&c->modem_cv, &c->m, CLOCK_MONOTONIC, &ts);
+        }
+        pthread_mutex_unlock(&c->m);
+        pthread_join(c->modem_th, NULL);
+    }
     {
         pthread_mutex_lock(&c->m);
         for (auto *v : { &c->reads, &c->writes }) {
@@ -639,6 +714,7 @@ void tt_comm_release(tt_object *o)
     }
     if (c->wake >= 0) close(c->wake);
     comm_ioctl(c->fd, TIOCNXCL);   /* the flag belongs to the tty, which outlives this open when others hold it */
+    pthread_cond_destroy(&c->modem_cv);
     pthread_cond_destroy(&c->c);
     pthread_mutex_destroy(&c->m);
     delete c;
@@ -868,14 +944,19 @@ static WINAPI BOOL tt_SetupComm(HANDLE h, DWORD in, DWORD out)
     tt::Ref r; tt_comm *c = comm_of(h, r);
     if (!c) return FALSE;
     if (in > MAX_QUEUE || out > MAX_QUEUE) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    tt::ScopedLock l(c->m);
-    if (in > c->ring.size()) {   /* the queue only grows; its contents stay */
-        std::vector<uint8_t> n(in);
-        size_t k = c->count;
-        ring_take(c, n.data(), k);
-        c->ring.swap(n); c->head = 0; c->count = k;
+    bool grew = false;
+    {
+        tt::ScopedLock l(c->m);
+        if (in > c->ring.size()) {   /* the queue only grows; its contents stay */
+            std::vector<uint8_t> n(in);
+            size_t k = c->count;
+            ring_take(c, n.data(), k);
+            c->ring.swap(n); c->head = 0; c->count = k;
+            grew = true;
+        }
+        c->out_queue = out;
     }
-    c->out_queue = out;
+    if (grew) wake_engine(c);
     return TRUE;
 }
 
@@ -907,12 +988,15 @@ static WINAPI BOOL tt_PurgeComm(HANDLE h, DWORD flags)
     tt::Ref r; tt_comm *c = comm_of(h, r);
     if (!c) return FALSE;
     if (!flags || (flags & ~0xFu)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    tt::ScopedLock l(c->m);
-    cancel_ops(c, nullptr, nullptr, ((flags & 1) ? 1 << OP_WRITE : 0) | ((flags & 2) ? 1 << OP_READ : 0));
-    if (flags & 4) tcflush(c->fd, TCOFLUSH);
-    if (flags & 8) { tcflush(c->fd, TCIFLUSH); c->head = c->count = 0; c->rx80 = false; }
-    drain_overlapped(c);
-    pthread_cond_broadcast(&c->c);
+    {
+        tt::ScopedLock l(c->m);
+        cancel_ops(c, nullptr, nullptr, ((flags & 1) ? 1 << OP_WRITE : 0) | ((flags & 2) ? 1 << OP_READ : 0));
+        if (flags & 4) tcflush(c->fd, TCOFLUSH);
+        if (flags & 8) { tcflush(c->fd, TCIFLUSH); c->head = c->count = 0; c->rx80 = false; }
+        drain_overlapped(c);
+        pthread_cond_broadcast(&c->c);
+    }
+    if (flags & 8) wake_engine(c);
     return TRUE;
 }
 
@@ -1002,6 +1086,10 @@ static WINAPI BOOL tt_SetCommMask(HANDLE h, DWORD mask)
     c->mask = mask; c->history &= mask;   /* events the new mask still asks for stay */
     c->mstat = modem_bits(c);
     if (c->have_ic) comm_ioctl(c->fd, TIOCGICOUNT, &c->ic);
+    if (c->tx_pending && c->writes.empty()) {
+        int q = 0;
+        if (comm_ioctl(c->fd, TIOCOUTQ, &q) < 0 || q <= 0) c->tx_pending = false;
+    }
     drain_overlapped(c);
     pthread_mutex_unlock(&c->m);
     wake_engine(c);

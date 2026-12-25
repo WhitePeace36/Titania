@@ -1749,8 +1749,8 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
     case MCI_WHERE: {
         if (d->devtype != MCI_DEVTYPE_DIGITAL_VIDEO) return MCIERR_UNRECOGNIZED_COMMAND;
         DGV_RECT_PARMS *p = (DGV_RECT_PARMS *)param;
-        if (!p || !tt_mem_writable(p, sizeof(*p))) return MCIERR_NULL_PARAMETER_BLOCK;
         if (flags & MCI_DGV_WHERE_DESTINATION) {
+            *(volatile LONG *)&p->rc.left = p->rc.left;
             if (d->has_dest_rc) {
                 p->rc = d->dest_rc;
             } else if (HWND vh = d->ext_hwnd ? d->ext_hwnd : d->video_hwnd) {
@@ -1766,6 +1766,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
             break;
         }
         if (flags & MCI_DGV_WHERE_WINDOW) {
+            *(volatile LONG *)&p->rc.left = p->rc.left;
             if (HWND vh = d->ext_hwnd ? d->ext_hwnd : d->video_hwnd) {
                 RECT rc = { 0, 0, d->video_w, d->video_h };
                 if (cx.lk) pthread_mutex_unlock(cx.lk);
@@ -1787,9 +1788,9 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
     case MCI_PUT: {
         if (d->devtype != MCI_DEVTYPE_DIGITAL_VIDEO) return MCIERR_UNRECOGNIZED_COMMAND;
         const DGV_RECT_PARMS *p = (const DGV_RECT_PARMS *)param;
-        if (!p || !tt_mem_readable(p, sizeof(*p))) return MCIERR_NULL_PARAMETER_BLOCK;
+        RECT req_rc = (flags & MCI_DGV_RECT) ? p->rc : RECT{ 0, 0, d->video_w, d->video_h };
         if (flags & MCI_DGV_PUT_DESTINATION) {
-            d->dest_rc = (flags & MCI_DGV_RECT) ? p->rc : RECT{ 0, 0, d->video_w, d->video_h };
+            d->dest_rc = req_rc;
             d->has_dest_rc = true;
 #ifdef TT_HAVE_FFMPEG
             if (d->video_surf) {
@@ -1815,7 +1816,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
             break;
         }
         if (flags & MCI_DGV_PUT_SOURCE) {
-            d->src_rc = (flags & MCI_DGV_RECT) ? p->rc : RECT{ 0, 0, d->video_w, d->video_h };
+            d->src_rc = req_rc;
 #ifdef TT_HAVE_FFMPEG
             if (d->video_surf) {
                 {
@@ -1838,7 +1839,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
         if (flags & MCI_DGV_PUT_WINDOW) {
             if (flags & MCI_DGV_RECT) {
                 if (HWND vh = d->ext_hwnd ? d->ext_hwnd : d->video_hwnd) {
-                    RECT rc = p->rc;
+                    RECT rc = req_rc;
                     if (cx.lk) pthread_mutex_unlock(cx.lk);
                     if (auto mw = api<BOOL (WINAPI *)(HWND, int, int, int, int, BOOL)>("user32", "MoveWindow"))
                         mw(vh, rc.left, rc.top, rc.right, rc.bottom, TRUE);
@@ -1853,9 +1854,11 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
     case MCI_WINDOW: {
         if (d->devtype != MCI_DEVTYPE_DIGITAL_VIDEO) return MCIERR_UNRECOGNIZED_COMMAND;
         const DGV_WINDOW_PARMS *p = (const DGV_WINDOW_PARMS *)param;
-        if (!p || !tt_mem_readable(p, sizeof(*p))) return MCIERR_NULL_PARAMETER_BLOCK;
+        HWND req_hwnd = (flags & MCI_DGV_WINDOW_HWND) ? p->hWnd : nullptr;
+        int req_show = (flags & MCI_DGV_WINDOW_STATE) ? (int)p->nCmdShow : 0;
+        const void *req_txt = (flags & MCI_DGV_WINDOW_TEXT) ? p->lpstrText : nullptr;
         if (flags & MCI_DGV_WINDOW_HWND) {
-            HWND target = p->hWnd;
+            HWND target = req_hwnd;
             if (target) {
                 if (cx.lk) pthread_mutex_unlock(cx.lk);
                 BOOL valid = api<BOOL (WINAPI *)(HWND)>("user32", "IsWindow")(target);
@@ -1951,7 +1954,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
         }
         if (flags & MCI_DGV_WINDOW_STATE) {
             HWND cur = d->ext_hwnd ? d->ext_hwnd : d->video_hwnd;
-            int cmd_show = (int)p->nCmdShow;
+            int cmd_show = req_show;
             d->video_shown = cmd_show != 0;
             if (cur) {
                 if (cx.lk) pthread_mutex_unlock(cx.lk);
@@ -1963,11 +1966,11 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
         }
         if (flags & MCI_DGV_WINDOW_TEXT) {
             HWND cur = d->ext_hwnd ? d->ext_hwnd : d->video_hwnd;
-            if (cur && p->lpstrText) {
-                bool ok_txt = cx.wide ? tt_safe_cwcsnlen((const WCHAR *)p->lpstrText, 4096, nullptr)
-                                      : tt_safe_cstrnlen((const char *)p->lpstrText, 4096, nullptr);
+            if (cur && req_txt) {
+                bool ok_txt = cx.wide ? tt_safe_cwcsnlen((const WCHAR *)req_txt, 4096, nullptr)
+                                      : tt_safe_cstrnlen((const char *)req_txt, 4096, nullptr);
                 if (!ok_txt) return MCIERR_NULL_PARAMETER_BLOCK;
-                const void *txt = p->lpstrText;
+                const void *txt = req_txt;
                 if (cx.lk) pthread_mutex_unlock(cx.lk);
                 if (cx.wide) api<BOOL (WINAPI *)(HWND, const WCHAR *)>("user32", "SetWindowTextW")(cur, (const WCHAR *)txt);
                 else api<BOOL (WINAPI *)(HWND, const char *)>("user32", "SetWindowTextA")(cur, (const char *)txt);
@@ -1982,7 +1985,6 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
         if (d->devtype != MCI_DEVTYPE_DIGITAL_VIDEO) return MCIERR_UNRECOGNIZED_COMMAND;
         if (needs_media) return MCIERR_UNSUPPORTED_FUNCTION;
         const DGV_STEP_PARMS *p = (const DGV_STEP_PARMS *)param;
-        if ((flags & MCI_DGV_STEP_FRAMES) && (!p || !tt_mem_readable(p, sizeof(*p)))) return MCIERR_NULL_PARAMETER_BLOCK;
         DWORD n = (flags & MCI_DGV_STEP_FRAMES) ? p->dwFrames : 1;
         double fps = d->video_fps > 0 ? d->video_fps : 30.0;
         double max_fr_d = d->length() * fps / 1000.0 + 0.5;
@@ -2048,8 +2050,11 @@ MCIERROR send_command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, bool wide
             if (flags & MCI_OPEN_TYPE_ID) { const char *n = devtype_name((WORD)(DWORD_PTR)p->lpstrDeviceType); if ((WORD)(DWORD_PTR)p->lpstrDeviceType == MCI_DEVTYPE_DIGITAL_VIDEO) n = "avivideo"; if (!n) return MCIERR_INVALID_DEVICE_NAME; type = n; }
             else { if (!p->lpstrDeviceType) return MCIERR_NULL_PARAMETER_BLOCK; type = s(p->lpstrDeviceType); }
         }
-        if (flags & MCI_OPEN_ELEMENT) { if (flags & MCI_OPEN_ELEMENT_ID) return MCIERR_UNSUPPORTED_FUNCTION; elem = s(p->lpstrElementName); }
         if (flags & MCI_OPEN_ALIAS) { if (!p->lpstrAlias) return MCIERR_NULL_PARAMETER_BLOCK; alias = s(p->lpstrAlias); }
+        if ((flags & MCI_OPEN_ELEMENT) && !ieq(type, "cdaudio")) {   /* Win11 (sweep121): cdaudio returns 266 without reading element */
+            if (flags & MCI_OPEN_ELEMENT_ID) return MCIERR_UNSUPPORTED_FUNCTION;
+            elem = s(p->lpstrElementName);
+        }
         Device *d = nullptr;
         MCIERROR r = do_open(flags, p, type, elem, alias, &d, &cmd_lock);
         if (!r && (flags & MCI_NOTIFY)) post_notify((HWND)p->dwCallback, MCI_NOTIFY_SUCCESSFUL, d->id);
@@ -2661,8 +2666,16 @@ static UINT device_id(const str &name)
     Device *d = by_alias(name);
     return d ? d->id : 0;
 }
-static WINAPI UINT tt_mciGetDeviceIDW(const WCHAR *name) { return device_id(from_w(name)); }
-static WINAPI UINT tt_mciGetDeviceIDA(const char *name) { return device_id(from_a(name)); }
+static WINAPI UINT tt_mciGetDeviceIDW(const WCHAR *name)
+{
+    if (!name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    return device_id(from_w(name));
+}
+static WINAPI UINT tt_mciGetDeviceIDA(const char *name)
+{
+    if (!name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    return device_id(from_a(name));
+}
 static WINAPI UINT tt_mciGetDeviceIDFromElementIDW(DWORD elem, const WCHAR *type)
 {
     size_t len = 0;

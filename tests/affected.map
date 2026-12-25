@@ -12813,3 +12813,9 @@ tests/test_h9_w5a2_com_probe_1440.c ^test_h9_w5a2_com_probe_1440\b
 # test_p2_heap_prot_1440: HEAP-PROT-2 heap page-protection fault safety
 src/kernel32_heap.cpp                ^test_p2_heap_prot_1440\b
 tests/test_p2_heap_prot_1440.c       ^test_p2_heap_prot_1440\b
+# test_p2_mm1_tl_1440: MM-1 winmm_wave/winmm_mci bad-pointer parity + T-L steam/comm idle polling
+src/winmm_wave.cpp                   ^test_p2_mm1_tl_1440 mm1\b
+src/winmm_mci.cpp                    ^test_p2_mm1_tl_1440 mm1\b
+src/steam.cpp                        ^test_p2_mm1_tl_1440 tl_steam\b
+src/comm.cpp                         ^test_p2_mm1_tl_1440 tl_comm\b
+tests/test_p2_mm1_tl_1440.c          ^test_p2_mm1_tl_1440\b

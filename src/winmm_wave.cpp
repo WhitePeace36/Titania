@@ -699,10 +699,12 @@ static WINAPI UINT tt_waveOutGetNumDevs(void) { return num_devs(eRender_); }
 static WINAPI MMRESULT tt_waveOutGetDevCapsW(UINT_PTR id, WAVEOUTCAPSW_ *caps, UINT size)
 {
     if (!size) return MMSYSERR_NOERROR;
-    UINT copy_sz = size < sizeof(WAVEOUTCAPSW_) ? size : sizeof(WAVEOUTCAPSW_);
-    if (!caps || !tt_mem_writable(caps, copy_sz)) return MMSYSERR_INVALPARAM;
     { WaveOutUse u((HANDLE)id); if (wave_out *w = u.get()) id = w->dev; }               /* a handle stands for its device */
-    if ((UINT)id != WAVE_MAPPER && (UINT)id >= num_devs(eRender_)) return MMSYSERR_BADDEVICEID;
+    if (!caps) return MMSYSERR_INVALPARAM;
+    UINT n = num_devs(eRender_);
+    if ((UINT)id == WAVE_MAPPER ? !n : (UINT)id >= n) return MMSYSERR_BADDEVICEID;
+    UINT copy_sz = size < sizeof(WAVEOUTCAPSW_) ? size : sizeof(WAVEOUTCAPSW_);
+    if (!tt_mem_writable(caps, copy_sz)) return MMSYSERR_INVALPARAM;
     WAVEOUTCAPSW_ c = {};
     c.wMid = 0xFF; c.wPid = 0xFFFF;                                                    /* MM_UNMAPPED / MM_PID_UNMAPPED */
     c.vDriverVersion = 0x0100;
@@ -717,11 +719,12 @@ static WINAPI MMRESULT tt_waveOutGetDevCapsW(UINT_PTR id, WAVEOUTCAPSW_ *caps, U
 static WINAPI MMRESULT tt_waveOutGetDevCapsA(UINT_PTR id, WAVEOUTCAPSA_ *caps, UINT size)
 {
     if (!size) return MMSYSERR_NOERROR;
-    UINT copy_sz = size < sizeof(WAVEOUTCAPSA_) ? size : sizeof(WAVEOUTCAPSA_);
-    if (!caps || !tt_mem_writable(caps, copy_sz)) return MMSYSERR_INVALPARAM;
+    if (!caps) return MMSYSERR_INVALPARAM;
     WAVEOUTCAPSW_ w;
     MMRESULT r = tt_waveOutGetDevCapsW(id, &w, sizeof w);
     if (r) return r;
+    UINT copy_sz = size < sizeof(WAVEOUTCAPSA_) ? size : sizeof(WAVEOUTCAPSA_);
+    if (!tt_mem_writable(caps, copy_sz)) return MMSYSERR_INVALPARAM;
     WAVEOUTCAPSA_ a = {};
     a.wMid = w.wMid; a.wPid = w.wPid; a.vDriverVersion = w.vDriverVersion;
     tt_utf16_to_acp(w.szPname, -1, a.szPname, 32);
@@ -1309,8 +1312,12 @@ static WINAPI MMRESULT tt_waveInOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ *
     if ((flags & 0x10) && id != WAVE_MAPPER) return MMSYSERR_INVALFLAG;
     if (type != CALLBACK_NULL && type != CALLBACK_WINDOW && type != CALLBACK_THREAD && type != CALLBACK_FUNCTION && type != CALLBACK_EVENT)
         return MMSYSERR_INVALFLAG;
-    if (!out && !(flags & WAVE_FORMAT_QUERY)) return MMSYSERR_INVALPARAM;
-    if (!(flags & WAVE_FORMAT_QUERY) && !tt_mem_writable(out, sizeof(*out))) return MMSYSERR_INVALPARAM;
+    if (!(flags & WAVE_FORMAT_QUERY)) {
+        if (!out) return MMSYSERR_INVALPARAM;
+        tt_guest_touch(out, sizeof(*out));
+    }
+    if (!fmt) return MMSYSERR_INVALPARAM;
+    tt_guest_need(fmt, 16);
     if (out && !(flags & WAVE_FORMAT_QUERY)) *out = nullptr;   /* cleared on failure (bug: left as it was) */
     UINT n = num_devs(eCapture_);
     std::vector<BYTE> fmt_buf;
@@ -1410,8 +1417,10 @@ static WINAPI MMRESULT tt_waveInClose(HANDLE h)
 }
 static WINAPI MMRESULT tt_waveInPrepareHeader(HANDLE h, WAVEHDR_ *hdr, UINT size)
 {
+    if (!hdr || size < sizeof(WAVEHDR_)) return MMSYSERR_INVALPARAM;
+    tt_guest_touch(hdr, sizeof(WAVEHDR_));
     WaveInUse u(h);
-    if (MMRESULT r = in_check_hdr(u.get(), hdr, size)) return r;
+    if (!u.get()) return MMSYSERR_INVALHANDLE;
     return prepare(hdr);
 }
 static WINAPI MMRESULT tt_waveInUnprepareHeader(HANDLE h, WAVEHDR_ *hdr, UINT size)
@@ -2168,13 +2177,14 @@ static WINAPI UINT tt_mixerGetNumDevs(void) { return mixer_count(nullptr); }
 static WINAPI MMRESULT tt_mixerGetDevCapsW(UINT_PTR id, MIXERCAPSW_ *caps, UINT size)
 {
     if (!size) return MMSYSERR_NOERROR;
-    UINT copy_sz = size < sizeof(MIXERCAPSW_) ? size : sizeof(MIXERCAPSW_);
-    if (!caps || !tt_mem_writable(caps, copy_sz)) return MMSYSERR_INVALPARAM;
+    if (!caps) return MMSYSERR_INVALPARAM;
     UINT nout, n = mixer_count(&nout), m;
     if (id < n) m = (UINT)id;
     else if (mixer_handle_id((HANDLE)id, &m)) {}   /* a handle stands for its device */
     else return MMSYSERR_BADDEVICEID;
     if (m >= n) return MMSYSERR_NODRIVER;
+    UINT copy_sz = size < sizeof(MIXERCAPSW_) ? size : sizeof(MIXERCAPSW_);
+    if (!tt_mem_writable(caps, copy_sz)) return MMSYSERR_INVALPARAM;
     MIXERCAPSW_ c = {};
     c.wMid = 0xFF; c.wPid = 0xFFFF;   /* as waveOut/waveIn: MM_UNMAPPED / MM_PID_UNMAPPED */
     c.vDriverVersion = 0x0100;
@@ -2186,10 +2196,11 @@ static WINAPI MMRESULT tt_mixerGetDevCapsW(UINT_PTR id, MIXERCAPSW_ *caps, UINT 
 static WINAPI MMRESULT tt_mixerGetDevCapsA(UINT_PTR id, MIXERCAPSA_ *caps, UINT size)
 {
     if (!size) return MMSYSERR_NOERROR;
-    UINT copy_sz = size < sizeof(MIXERCAPSA_) ? size : sizeof(MIXERCAPSA_);
-    if (!caps || !tt_mem_writable(caps, copy_sz)) return MMSYSERR_INVALPARAM;
+    if (!caps) return MMSYSERR_INVALPARAM;
     MIXERCAPSW_ w;
     if (MMRESULT r = tt_mixerGetDevCapsW(id, &w, sizeof w)) return r;
+    UINT copy_sz = size < sizeof(MIXERCAPSA_) ? size : sizeof(MIXERCAPSA_);
+    if (!tt_mem_writable(caps, copy_sz)) return MMSYSERR_INVALPARAM;
     MIXERCAPSA_ a = {};
     a.wMid = w.wMid; a.wPid = w.wPid; a.vDriverVersion = w.vDriverVersion;
     w_to_a(a.szPname, w.szPname, 32);
@@ -2216,7 +2227,8 @@ HANDLE widen_handle(UINT id, DWORD flags)
 static WINAPI MMRESULT tt_mixerOpen(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_PTR inst, DWORD flags)
 {
     (void)inst;   /* only function callbacks would get it, and mixers have none */
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return MMSYSERR_INVALPARAM;
+    if (!out) return MMSYSERR_INVALPARAM;
+    tt_guest_touch(out, sizeof(*out));
     DWORD type = flags & CALLBACK_TYPEMASK;
     if (flags & ~(CALLBACK_TYPEMASK | MIXER_OBJECTF_HANDLE | MIXER_OBJECTF_TYPEMASK)) return MMSYSERR_INVALFLAG;
     if (type == CALLBACK_FUNCTION) return MMSYSERR_INVALFLAG;   /* mixers have no callback function (Windows 2000 on) */
@@ -2285,7 +2297,8 @@ static WINAPI MMRESULT tt_mixerClose(HANDLE h)
 }
 static WINAPI MMRESULT tt_mixerGetID(HANDLE obj, UINT *id, DWORD flags)
 {
-    if (!id || !tt_mem_writable(id, sizeof(*id))) return MMSYSERR_INVALPARAM;
+    if (!id) return MMSYSERR_INVALPARAM;
+    tt_guest_touch(id, sizeof(*id));
     if (flags & ~(MIXER_OBJECTF_HANDLE | MIXER_OBJECTF_TYPEMASK)) return MMSYSERR_INVALFLAG;
     UINT m;
     MMRESULT r = mixer_id(obj, flags, &m);
@@ -2359,7 +2372,9 @@ static WINAPI MMRESULT tt_mixerGetLineInfoW(HANDLE obj, MIXERLINEW_ *l, DWORD fl
     if (flags & ~(0xF | MIXER_OBJECTF_HANDLE | MIXER_OBJECTF_TYPEMASK)) return MMSYSERR_INVALFLAG;
     DWORD query = flags & 0xF;
     if (query > 4) return MMSYSERR_INVALFLAG;
-    if (!l || !tt_mem_writable(l, sizeof *l) || l->cbStruct < sizeof *l) return MMSYSERR_INVALPARAM;
+    if (!l) return MMSYSERR_INVALPARAM;
+    tt_guest_touch(l, sizeof *l);
+    if (l->cbStruct < sizeof *l) return MMSYSERR_INVALPARAM;
     UINT m, nout;
     if (MMRESULT r = mixer_id(obj, flags & ~0xFu, &m)) return r;
     mixer_count(&nout);
@@ -2395,7 +2410,9 @@ static WINAPI MMRESULT tt_mixerGetLineInfoW(HANDLE obj, MIXERLINEW_ *l, DWORD fl
 static WINAPI MMRESULT tt_mixerGetLineInfoA(HANDLE obj, MIXERLINEA_ *a, DWORD flags)
 {
     if ((flags & ~(0xF | MIXER_OBJECTF_HANDLE | MIXER_OBJECTF_TYPEMASK)) || (flags & 0xF) > 4) return MMSYSERR_INVALFLAG;
-    if (!a || !tt_mem_writable(a, sizeof *a) || a->cbStruct != sizeof *a) return MMSYSERR_INVALPARAM;
+    if (!a) return MMSYSERR_INVALPARAM;
+    tt_guest_touch(a, sizeof *a);
+    if (a->cbStruct != sizeof *a) return MMSYSERR_INVALPARAM;
     MIXERLINEW_ w = {};
     w.cbStruct = sizeof w;
     w.dwDestination = a->dwDestination; w.dwSource = a->dwSource; w.dwLineID = a->dwLineID; w.dwComponentType = a->dwComponentType;
@@ -2416,7 +2433,9 @@ static WINAPI MMRESULT tt_mixerGetLineControlsW(HANDLE obj, MIXERLINECONTROLSW_ 
     if (flags & ~(0xF | MIXER_OBJECTF_HANDLE | MIXER_OBJECTF_TYPEMASK)) return MMSYSERR_INVALFLAG;
     DWORD query = flags & 0xF;
     if (query > 2) return MMSYSERR_INVALFLAG;
-    if (!lc || !tt_mem_writable(lc, sizeof *lc) || lc->cbStruct < sizeof *lc || !lc->pamxctrl || lc->cbmxctrl < sizeof(MIXERCONTROLW_)) return MMSYSERR_INVALPARAM;
+    if (!lc) return MMSYSERR_INVALPARAM;
+    tt_guest_touch(lc, sizeof *lc);
+    if (lc->cbStruct < sizeof *lc || !lc->pamxctrl || lc->cbmxctrl < sizeof(MIXERCONTROLW_)) return MMSYSERR_INVALPARAM;
     UINT m;
     if (MMRESULT r = mixer_id(obj, flags & ~0xFu, &m)) return r;
     switch (query) {
@@ -2447,7 +2466,9 @@ static WINAPI MMRESULT tt_mixerGetLineControlsW(HANDLE obj, MIXERLINECONTROLSW_ 
 static WINAPI MMRESULT tt_mixerGetLineControlsA(HANDLE obj, MIXERLINECONTROLSA_ *a, DWORD flags)
 {
     if ((flags & ~(0xF | MIXER_OBJECTF_HANDLE | MIXER_OBJECTF_TYPEMASK)) || (flags & 0xF) > 2) return MMSYSERR_INVALFLAG;
-    if (!a || !tt_mem_writable(a, sizeof *a) || a->cbStruct != sizeof *a || a->cbmxctrl != sizeof(MIXERCONTROLA_) || !a->pamxctrl) return MMSYSERR_INVALPARAM;
+    if (!a) return MMSYSERR_INVALPARAM;
+    tt_guest_touch(a, sizeof *a);
+    if (a->cbStruct != sizeof *a || a->cbmxctrl != sizeof(MIXERCONTROLA_) || !a->pamxctrl) return MMSYSERR_INVALPARAM;
     /* ONEBYTYPE and ONEBYID answer one control whatever cControls says (Wine: a game relies on it) */
     DWORD query = flags & 0xF;
     DWORD n = query == 1 || query == 2 ? 1 : a->cControls;
@@ -2477,7 +2498,8 @@ namespace {
 MMRESULT check_details(HANDLE obj, const MIXERCONTROLDETAILS_ *d, DWORD flags, UINT *m, bool write_details, MIXERCONTROLDETAILS_ *snap)
 {
     if (flags & ~(0xF | MIXER_OBJECTF_HANDLE | MIXER_OBJECTF_TYPEMASK)) return MMSYSERR_INVALFLAG;
-    if (!d || !tt_mem_readable(d, sizeof *d)) return MMSYSERR_INVALPARAM;
+    if (!d) return MMSYSERR_INVALPARAM;
+    tt_guest_need(d, sizeof *d);
     MIXERCONTROLDETAILS_ s;
     memcpy(&s, d, sizeof s);
     asm volatile("" : "+m"(s));   /* prevent GCC from reloading fields from live guest *d */
@@ -2522,7 +2544,9 @@ static WINAPI MMRESULT tt_mixerGetControlDetailsW(HANDLE obj, MIXERCONTROLDETAIL
 static WINAPI MMRESULT tt_mixerGetControlDetailsA(HANDLE obj, MIXERCONTROLDETAILS_ *d, DWORD flags)
 {
     if (flags & ~(0xF | MIXER_OBJECTF_HANDLE | MIXER_OBJECTF_TYPEMASK)) return MMSYSERR_INVALFLAG;
-    if (!d || !tt_mem_readable(d, sizeof *d) || d->cbStruct != sizeof *d) return MMSYSERR_INVALPARAM;
+    if (!d) return MMSYSERR_INVALPARAM;
+    tt_guest_need(d, sizeof *d);
+    if (d->cbStruct != sizeof *d) return MMSYSERR_INVALPARAM;
     return tt_mixerGetControlDetailsW(obj, d, flags);   /* values carry no strings */
 }
 static WINAPI MMRESULT tt_mixerSetControlDetails(HANDLE obj, MIXERCONTROLDETAILS_ *d, DWORD flags)

@@ -31,20 +31,27 @@
 #include "titania.h"
 #include "nls.h"
 #include "proclist.h"
+#include "util/poll_eintr.h"
+#include "util/runtime_exe.h"
 #include "util/task_children.h"
 #include "util/win_id.h"
 #include <fcntl.h>
+#include <poll.h>
 #include <unistd.h>
 #include <signal.h>
 #include <pthread.h>
+#include <sys/inotify.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <dirent.h>
 #include <errno.h>
 #include <limits.h>
 #include <string>
 #include <vector>
+
+extern const char *tt_prefix_run_dir(void);   /* orpc.cpp */
 
 bool tt_steam_game(const char *unix_exe);
 uint64_t tt_proc_start(pid_t pid);   /* hbroker.cpp */
@@ -386,11 +393,12 @@ void append_win_arg(std::string &out, const char *arg)
  * closed). Orphans of any of its threads count, so every task's list is read; an empty read (a racing fork or exit)
  * is never "only hosts". *until_exit: a program of the prefix is among them: nothing changes before a child ends (a
  * child that the process list does not know yet may still become a host). */
-static bool only_service_hosts_left(bool *until_exit)
+static bool only_service_hosts_left(bool *until_exit, std::vector<pid_t> *pending)
 {
     *until_exit = false;
+    if (pending) pending->clear();
     std::string kids;   /* (bug: a child was overlooked when a thread of ours ended meanwhile, the launcher could end while the game ran) */
-    if (!tt_task_children(kids)) return false;
+    if (!tt_task_children(kids)) { *until_exit = true; return false; }
     bool any = false, other = false;
     for (size_t at = 0; (at = kids.find(':', at)) != std::string::npos; ) {
         const char *p = kids.c_str() + ++at;
@@ -403,11 +411,65 @@ static bool only_service_hosts_left(bool *until_exit)
                 tt_procinfo pi;
                 bool known = c > 0 && tt_procinfo_of((DWORD)c, pi);
                 if (!known || pi.session != 0) other = true;
-                if (known && pi.session != 0) *until_exit = true;
+                if ((known && pi.session != 0) ||
+                    (!known && (c <= 0 || tt_pid_is_runtime_exe((pid_t)c) != 1))) {
+                    *until_exit = true;
+                } else if (!known && pending) {
+                    pending->push_back((pid_t)c);
+                }
             }
         }
     }
+    if (!any) *until_exit = true;   /* racing child exit between waitid(WNOHANG) and /proc scan: blocking waitid reaps immediately */
     return any && !other;
+}
+
+/* Event-driven wait for Titania runtime children that have not yet published to tt_proclist:
+ * blocks with timeout = -1 on inotify(procs/) + pidfd_open(all pending) so unknown children wake
+ * 0 times while still waking immediately whenever a late-starting session-0 service publishes or
+ * any child exits. Falls back to a 150 ms wait only if inotify or pidfd_open cannot track all. */
+static void wait_pending_runtime(const std::vector<pid_t> &pending)
+{
+    std::vector<struct pollfd> pf;
+    int ifd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (ifd >= 0) {
+        const char *base = tt_prefix_run_dir();
+        if (base && *base) {
+            std::string pdir = std::string(base) + "/procs";
+            if (inotify_add_watch(ifd, pdir.c_str(), IN_MOVED_TO | IN_CREATE) >= 0) pf.push_back({ ifd, POLLIN, 0 });
+            else { close(ifd); ifd = -1; }
+        } else { close(ifd); ifd = -1; }
+    }
+    std::vector<int> pidfds;
+    bool all_tracked = (ifd >= 0) && !pending.empty();
+#ifdef SYS_pidfd_open
+    for (pid_t pid : pending) {
+        int fd = (int)syscall(SYS_pidfd_open, pid, 0);
+        if (fd >= 0) {
+            pidfds.push_back(fd);
+            pf.push_back({ fd, POLLIN, 0 });
+        } else if (errno == ESRCH) {
+            for (int f : pidfds) close(f);
+            if (ifd >= 0) close(ifd);
+            return;
+        } else {
+            all_tracked = false;
+        }
+    }
+#else
+    all_tracked = false;
+#endif
+    /* Close the registration race between only_service_hosts_left() and arming inotify/pidfd */
+    bool changed = false;
+    for (pid_t pid : pending) {
+        tt_procinfo pi;
+        if (getsid(pid) == pid || tt_procinfo_of((DWORD)pid, pi)) { changed = true; break; }
+    }
+    if (!changed) {
+        tt_poll_eintr(pf.empty() ? nullptr : pf.data(), (nfds_t)pf.size(), all_tracked ? -1 : 150);
+    }
+    for (int f : pidfds) close(f);
+    if (ifd >= 0) close(ifd);
 }
 
 char steam_children_path[64];
@@ -585,6 +647,7 @@ int tt_steam_launcher_main(int argc, char **argv)
 
     signal(SIGCHLD, SIG_DFL);   /* ignored (as whoever started us may leave it), waitpid sleeps until the last child ends, a host too */
     unsigned reaped = 0;
+    std::vector<pid_t> pending;
     for (bool until_exit = false;;) {
         siginfo_t end = {};
         const int w = waitid(P_ALL, 0, &end, WEXITED | WNOWAIT | (until_exit ? 0 : WNOHANG));
@@ -598,8 +661,8 @@ int tt_steam_launcher_main(int argc, char **argv)
             continue;
         }
         if (w < 0 && errno == EINTR) continue;
-        if (w < 0 || only_service_hosts_left(&until_exit)) break;
-        if (!until_exit) usleep(100000);
+        if (w < 0 || only_service_hosts_left(&until_exit, &pending)) break;
+        if (!until_exit) wait_pending_runtime(pending);
     }
     TT_TRACE("steam: launcher descendants finished (reaped=%u)\n", reaped);
 
