@@ -74,6 +74,8 @@ typedef struct {
 static volatile LONG g_ime_destroy_count = 0;
 static volatile LONG g_escape_mode = 0;       /* 0=normal, 1=longjmp, 2=unload+longjmp, 3=wait_for_terminate */
 static volatile LONG g_select_false_jmp = 0;
+static volatile LONG g_notify_destroy_jmp = 0;
+static volatile LONG g_setcomp_destroy_jmp = 0;
 static HKL g_escape_hkl = NULL;
 static HANDLE g_escape_entered = NULL;
 static HANDLE g_escape_gate = NULL;
@@ -83,10 +85,12 @@ BOOL WINAPI h11_ImeInquire(H11_IMEINFO *info, WCHAR *cls, DWORD flags) __asm__(E
 BOOL WINAPI h11_ImeDestroy(UINT force) __asm__(EXP_SYM("ImeDestroy"));
 LRESULT WINAPI h11_ImeEscape(HIMC himc, UINT esc, void *data) __asm__(EXP_SYM("ImeEscape"));
 BOOL WINAPI h11_ImeSelect(HIMC himc, BOOL sel) __asm__(EXP_SYM("ImeSelect"));
+BOOL WINAPI h11_NotifyIME(HIMC himc, DWORD action, DWORD index, DWORD value) __asm__(EXP_SYM("NotifyIME"));
+BOOL WINAPI h11_ImeSetCompositionString(HIMC himc, DWORD index, const void *comp, DWORD clen, const void *read, DWORD rlen) __asm__(EXP_SYM("ImeSetCompositionString"));
 
 __asm__(
     ".section .drectve\n"
-    ".ascii \" -export:ImeInquire -export:ImeDestroy -export:ImeEscape -export:ImeSelect\"\n"
+    ".ascii \" -export:ImeInquire -export:ImeDestroy -export:ImeEscape -export:ImeSelect -export:NotifyIME -export:ImeSetCompositionString\"\n"
     ".text\n"
 );
 
@@ -127,6 +131,28 @@ BOOL WINAPI h11_ImeSelect(HIMC himc, BOOL sel)
     (void)himc;
     if (!sel && g_select_false_jmp) {
         longjmp(g_ime_jmp, 3);
+    }
+    return TRUE;
+}
+
+BOOL WINAPI h11_NotifyIME(HIMC himc, DWORD action, DWORD index, DWORD value)
+{
+    (void)action; (void)index; (void)value;
+    if (g_notify_destroy_jmp) {
+        g_notify_destroy_jmp = 0;
+        ImmDestroyContext(himc);
+        longjmp(g_ime_jmp, 4);
+    }
+    return TRUE;
+}
+
+BOOL WINAPI h11_ImeSetCompositionString(HIMC himc, DWORD index, const void *comp, DWORD clen, const void *read, DWORD rlen)
+{
+    (void)index; (void)comp; (void)clen; (void)read; (void)rlen;
+    if (g_setcomp_destroy_jmp) {
+        g_setcomp_destroy_jmp = 0;
+        ImmDestroyContext(himc);
+        longjmp(g_ime_jmp, 5);
     }
     return TRUE;
 }
@@ -531,6 +557,41 @@ static void test_h11u7_imm_unwind(void)
         probe = ImmCreateContext();
         if (probe) ImmDestroyContext(probe);
         CHECK(GlobalSize(hcomp_dest) == 0, "H11U-7c ImmDestroyContext leaked imc::refs (hCompStr size=%lu)", (unsigned long)GlobalSize(hcomp_dest));
+
+        /* 7d: ImmNotifyIME -> NotifyIME calls ImmDestroyContext + longjmp -> must not leak imc_ref */
+        HIMC c_notify = ImmCreateContext();
+        CHECK(c_notify != NULL, "H11U-7d ImmCreateContext");
+        ic = pLockIMC(c_notify);
+        HIMCC hcomp_notify = ic ? ic->hCompStr : NULL;
+        if (ic) pUnlockIMC(c_notify);
+        CHECK(hcomp_notify && GlobalSize(hcomp_notify) > 0, "H11U-7d hCompStr alive");
+        g_notify_destroy_jmp = 1;
+        if (setjmp(g_ime_jmp) == 0) {
+            ImmNotifyIME(c_notify, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+            CHECK(0, "H11U-7d NotifyIME did not longjmp");
+        }
+        g_notify_destroy_jmp = 0;
+        probe = ImmCreateContext();
+        if (probe) ImmDestroyContext(probe);
+        CHECK(GlobalSize(hcomp_notify) == 0, "H11U-7d ImmNotifyIME leaked imc_ref (hCompStr size=%lu)", (unsigned long)GlobalSize(hcomp_notify));
+
+        /* 7e: ImmSetCompositionStringW -> ImeSetCompositionString calls ImmDestroyContext + longjmp -> must not leak imc_ref */
+        HIMC c_setcomp = ImmCreateContext();
+        CHECK(c_setcomp != NULL, "H11U-7e ImmCreateContext");
+        ic = pLockIMC(c_setcomp);
+        HIMCC hcomp_setcomp = ic ? ic->hCompStr : NULL;
+        if (ic) pUnlockIMC(c_setcomp);
+        CHECK(hcomp_setcomp && GlobalSize(hcomp_setcomp) > 0, "H11U-7e hCompStr alive");
+        g_setcomp_destroy_jmp = 1;
+        if (setjmp(g_ime_jmp) == 0) {
+            ImmSetCompositionStringW(c_setcomp, SCS_SETSTR, L"a", 2, NULL, 0);
+            CHECK(0, "H11U-7e ImeSetCompositionString did not longjmp");
+        }
+        g_setcomp_destroy_jmp = 0;
+        probe = ImmCreateContext();
+        if (probe) ImmDestroyContext(probe);
+        CHECK(GlobalSize(hcomp_setcomp) == 0, "H11U-7e ImmSetCompositionStringW leaked imc_ref (hCompStr size=%lu)", (unsigned long)GlobalSize(hcomp_setcomp));
+
         pActLayout(prev_hkl);
 
         /* 7a-3: UnloadKeyboardLayout called INSIDE ImeEscape before longjmp -> next IMM call drains deferred unload */

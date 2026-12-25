@@ -551,8 +551,10 @@ void apply(void *p)
         bool open = false;
         if (c) { tt::ScopedLock l(imm_lock); open = c->ic.fOpen != 0; }
         if (!c || !open) {   /* no IME here: committed text arrives as characters */
+            c.reset();
             for (char16_t ch : e->commit) { WCHAR wc = ch; tt_post_chars(h, 0x0102 /* WM_CHAR */, &wc, 1, 1); }   /* an ANSI window: its ANSI bytes (bug: UTF-16 codes) */
         } else {
+            imc_unwind_guard c_guard(c);
             bool had_result = !e->commit.empty();
             {
                 tt::ScopedLock l(imm_lock);
@@ -772,10 +774,12 @@ void tt_imm_focus_changed(HWND old_focus, HWND new_focus)
     if (old_focus && tt_window_get(old_focus) && !thread_disabled(hwnd_tid(old_focus)) && !thread_disabled(current_tid())) {
         imc_ref oc = window_ctx(old_focus);
         if (oc) {
+            imc_unwind_guard oc_guard(oc);
             tt_ImmSetActiveContext(old_focus, oc.get(), FALSE);
         }
     }
     imc_ref c = new_focus ? window_ctx(new_focus) : imc_ref();
+    imc_unwind_guard c_guard(c);
     if (tt_window *w = new_focus ? tt_window_get(new_focus) : nullptr) tt_imm_window_active(w);
     if (new_focus && tt_window_get(new_focus)) {
         {
@@ -978,6 +982,7 @@ UINT tt_imm_associate_context_ex(HWND h, void *himc, DWORD flags, bool notify)
         if (focus_changed) update_ui_himc_locked(hwnd_tid(f), focus_new);
         imm_sync_hwnd_state_locked();
     }
+    target_ref.reset();
     if (focus_changed) sync_ui_himc(hwnd_tid(f));
     if (focus_changed && notify) {
         if (focus_old) tt_ImmSetActiveContext(f, focus_old, FALSE);
@@ -1133,6 +1138,7 @@ static WINAPI BOOL tt_ImmSetOpenStatus(void *himc, BOOL open)
 {
     imc_ref c = ctx_of(himc);
     if (!c) { tt_set_last_error(6 /* ERROR_INVALID_HANDLE */); return FALSE; }
+    imc_unwind_guard c_guard(c);
     if (c->tid != current_tid()) return FALSE;
     bool open_changed = false, opt_changed = false, was_composing = false;
     {
@@ -1178,6 +1184,7 @@ static WINAPI BOOL tt_ImmSetConversionStatus(void *himc, DWORD conv, DWORD sent)
 {
     imc_ref c = ctx_of(himc);
     if (!c) { tt_set_last_error(6 /* ERROR_INVALID_HANDLE */); return FALSE; }
+    imc_unwind_guard c_guard(c);
     if (c->tid != current_tid()) return FALSE;
     bool conv_changed, sent_changed;
     DWORD old_conv, old_sent;
@@ -1350,6 +1357,7 @@ static BOOL set_comp(void *himc, DWORD index, const void *comp, DWORD clen, cons
 {
     imc_ref c = ctx_of(himc);
     if (!c) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    imc_unwind_guard c_guard(c);
     if (c->tid != current_tid()) return FALSE;
     if (index != SCS_SETSTR && index != SCS_CHANGEATTR && index != SCS_CHANGECLAUSE &&
         index != 0x00010000u /* SCS_SETRECONVERTSTRING */ && index != 0x00020000u /* SCS_QUERYRECONVERTSTRING */) {
@@ -1385,6 +1393,7 @@ static WINAPI BOOL tt_ImmNotifyIME(void *himc, DWORD action, DWORD index, DWORD 
     if (!himc) { tt_set_last_error(0); return FALSE; }
     imc_ref c = ctx_of(himc);
     if (!c) return FALSE;
+    imc_unwind_guard c_guard(c);
     if (notify_active_ime(himc, action, index, value) != -1) return TRUE;
     if (action != NI_COMPOSITIONSTR) return action == 0x10 /* NI_OPENCANDIDATE */ || action == 0x11 || action == 0x12 || action == 0x13 ? TRUE : FALSE;
     HWND h = owner_of(c.get());
@@ -1420,6 +1429,7 @@ static WINAPI BOOL tt_ImmSetCompositionWindow(void *himc, const COMPOSITIONFORM_
 {
     imc_ref c = ctx_of(himc);
     if (!c) { tt_set_last_error(6 /* ERROR_INVALID_HANDLE */); return FALSE; }
+    imc_unwind_guard c_guard(c);
     if (c->tid != current_tid()) return FALSE;
     if (!cf || !tt_mem_readable(cf, sizeof(COMPOSITIONFORM_))) { tt_set_last_error(87); return FALSE; }
     const COMPOSITIONFORM_ in = *cf;
@@ -1454,6 +1464,7 @@ static WINAPI BOOL tt_ImmSetCandidateWindow(void *himc, const CANDIDATEFORM_ *ca
     if (in.dwIndex > 3) return FALSE;
     imc_ref c = ctx_of(himc);
     if (!c) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    imc_unwind_guard c_guard(c);
     if (c->tid != current_tid()) return FALSE;
     {
         tt::ScopedLock l(imm_lock);
@@ -1858,15 +1869,28 @@ static void drain_deferred_imm()
 {
     if (__builtin_expect(!has_deferred_imm.load(std::memory_order_acquire), 1)) return;
     std::vector<imc *> imcs;
-    std::vector<std::pair<DWORD, HINSTANCE>> mods;
     {
         tt::ScopedLock l(imm_lock);
         imcs.swap(deferred_del_imcs);
-        mods.swap(deferred_unload_imes);
-        has_deferred_imm.store(false, std::memory_order_release);
+        if (deferred_unload_imes.empty())
+            has_deferred_imm.store(false, std::memory_order_release);
     }
     for (imc *d : imcs) delete_imc(d);
-    for (auto &[kl, m] : mods) {
+    for (;;) {
+        DWORD kl = 0;
+        HINSTANCE m = nullptr;
+        {
+            tt::ScopedLock l(imm_lock);
+            if (deferred_unload_imes.empty()) {
+                if (deferred_del_imcs.empty())
+                    has_deferred_imm.store(false, std::memory_order_release);
+                break;
+            }
+            auto item = deferred_unload_imes.back();
+            deferred_unload_imes.pop_back();
+            kl = item.first;
+            m = item.second;
+        }
         ime_mod_guard::detach_ui_windows_for_hkl(kl);
         ime_mod_guard::unload_mod(m);
     }
@@ -2683,6 +2707,7 @@ static WINAPI BOOL tt_ImmSetCompositionFontW(void *himc, const LOGFONTW_ *lplf)
 {
     imc_ref c = ctx_of(himc);
     if (!c) { tt_set_last_error(6 /* ERROR_INVALID_HANDLE */); return FALSE; }
+    imc_unwind_guard c_guard(c);
     if (c->tid != current_tid()) return FALSE;
     if (!lplf || !tt_mem_readable(lplf, sizeof(LOGFONTW_))) return FALSE;
     bool ime_u = active_ime_is_unicode();
@@ -2702,6 +2727,7 @@ static WINAPI BOOL tt_ImmSetCompositionFontA(void *himc, const LOGFONTA_ *lplf)
 {
     imc_ref c = ctx_of(himc);
     if (!c) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    imc_unwind_guard c_guard(c);
     if (c->tid != current_tid()) return FALSE;
     if (!lplf || !tt_mem_readable(lplf, sizeof(LOGFONTA_))) return FALSE;
     bool ime_u = active_ime_is_unicode();
@@ -2838,6 +2864,7 @@ static WINAPI BOOL tt_ImmSetStatusWindowPos(void *himc, const POINT *lpptPos)
 {
     imc_ref c = ctx_of(himc);
     if (!c) { tt_set_last_error(6 /* ERROR_INVALID_HANDLE */); return FALSE; }
+    imc_unwind_guard c_guard(c);
     if (c->tid != current_tid()) return FALSE;
     if (!lpptPos || !tt_mem_readable(lpptPos, sizeof(POINT))) return FALSE;
     const POINT in = *lpptPos;
@@ -3033,6 +3060,7 @@ static WINAPI LRESULT tt_ImmRequestMessageW(void *himc, WPARAM wParam, LPARAM lP
     if (c->tid != current_tid()) return 0;
     if (!valid_imr_request(wParam, lParam)) return 0;
     HWND h = ic_hwnd_of(c.get());
+    c.reset();
     return h ? send(h, WM_IME_REQUEST, wParam, lParam) : 0;
 }
 static WINAPI LRESULT tt_ImmRequestMessageA(void *himc, WPARAM wParam, LPARAM lParam)
@@ -3042,6 +3070,7 @@ static WINAPI LRESULT tt_ImmRequestMessageA(void *himc, WPARAM wParam, LPARAM lP
     if (c->tid != current_tid()) return 0;
     if (!valid_imr_request(wParam, lParam)) return 0;
     HWND h = ic_hwnd_of(c.get());
+    c.reset();
     return h ? api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "SendMessageA")(h, WM_IME_REQUEST, wParam, lParam) : 0;
 }
 
@@ -3050,6 +3079,7 @@ static WINAPI BOOL tt_ImmSimulateHotKey(HWND hWnd, DWORD dwHotKeyID)
     if (!tt_window_get(hWnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     imc_ref c = window_ctx(hWnd);
     if (!c) return FALSE;
+    imc_unwind_guard c_guard(c);
     switch (dwHotKeyID) {
     case 0x10 /* IME_CHOTKEY_IME_NONIME_TOGGLE */:
     case 0x30 /* IME_JHOTKEY_CLOSE_OPEN */:
@@ -3571,6 +3601,7 @@ static WINAPI BOOL tt_ImmGenerateMessage(void *himc)
         hmsg = c->ic.hMsgBuf;
         hwnd = c->ic.hWnd;
     }
+    c.reset();
     if (!n || !hmsg || !hwnd || !tt_window_get(hwnd)) return TRUE;
     std::vector<TRANSMSG_> msgs;
     if (void *p = tt_ImmLockIMCC(hmsg)) {
@@ -4111,6 +4142,7 @@ static WINAPI LRESULT tt_ImmSystemHandler(void *himc, WPARAM wParam, LPARAM lPar
 {
     imc_ref c = ctx_of(himc);
     if (!c) return 0;
+    c.reset();
     if (wParam == 0x1Bu /* IMS_SETOPENSTATUS */) {
         tt_ImmSetOpenStatus(himc, lParam != 0);
         return 1;
@@ -4182,6 +4214,7 @@ static WINAPI LONG tt_CtfImmNotify(void *himc, DWORD dw1, DWORD dw2)
 {
     imc_ref c = ctx_of(himc);
     if (!c) return (LONG)0x80070057u; /* E_INVALIDARG */
+    c.reset();
     if (dw1 == NI_COMPOSITIONSTR)
         return tt_ImmNotifyIME(himc, dw1, dw2, 0) ? 0 : (LONG)0x80004005u;
     return 0;
