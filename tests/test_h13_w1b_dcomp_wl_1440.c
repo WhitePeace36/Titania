@@ -361,6 +361,8 @@ typedef struct MockD12CL {
     volatile LONG overlap_cl;
     volatile LONG reset_count;
     DWORD delay_ms;
+    HANDLE entered_ev;
+    HANDLE release_ev;
 } MockD12CL;
 
 typedef struct MockD12Heap {
@@ -487,6 +489,8 @@ static HRESULT WINAPI md12_cl_reset(void *s, void *alloc, void *pso)
     InterlockedIncrement(&cl->reset_count);
     if (InterlockedIncrement(&cl->in_record) > 1)
         InterlockedExchange(&cl->overlap_cl, 1);
+    if (cl->entered_ev) SetEvent(cl->entered_ev);
+    if (cl->release_ev) WaitForSingleObject(cl->release_ev, 5000);
     if (cl->delay_ms) Sleep(cl->delay_ms);
     return S_OK;
 }
@@ -787,7 +791,7 @@ static void test_h13g3_offlock_resize(void *real_fac, pfn_Fac_CreateComp create_
 
     /* --- Part B: D3D12 d12_resize --- */
     MockD12Fence fn = { md12_fn_vt, 1, 0 };
-    MockD12CL cl = { md12_cl_vt, 1, 0, 0, 0, 0 };
+    MockD12CL cl = { md12_cl_vt, 1, 0, 0, 0, 0, NULL, NULL };
     MockD12Heap dh = { md12_dh_vt, 1 };
     MockD12Dev d12dev = { md12_dev_vt, 1, &fn, &cl, &dh, NULL, 0, 0, 0, 0, 0, { 0 }, 0 };
     MockD12Queue q = { md12_q_vt, 1, &d12dev };
@@ -878,7 +882,7 @@ static void test_h13g2_d12_present_lock(pfn_Fac_CreateComp create_comp)
     MockFac mfac = { mfac_vt_storage, 1, &wsc, 0 };
 
     MockD12Fence fn = { md12_fn_vt, 1, 0 };
-    MockD12CL cl = { md12_cl_vt, 1, 0, 0, 0, 20 };
+    MockD12CL cl = { md12_cl_vt, 1, 0, 0, 0, 20, NULL, NULL };
     MockD12Heap dh = { md12_dh_vt, 1 };
     MockD12Dev d12dev = { md12_dev_vt, 1, &fn, &cl, &dh, NULL, 0, 0, 0, 0, 0, { 0 }, 0 };
     MockD12Queue q = { md12_q_vt, 1, &d12dev };
@@ -929,6 +933,30 @@ static void test_h13g2_d12_present_lock(pfn_Fac_CreateComp create_comp)
             CHECK(b1.errs == 0 && b2.errs == 0);
             CHECK(cl.overlap_cl == 0);
             CHECK(wsc.overlap_win == 0);
+
+            /* Round 3 (R1 review finding): DXGI_PRESENT_DO_NOT_WAIT (flags=8) must return
+             * DXGI_ERROR_WAS_STILL_DRAWING (0x887A000A) immediately while another thread holds d12_present. */
+            HANDLE entered = CreateEventW(NULL, TRUE, FALSE, NULL);
+            HANDLE release = CreateEventW(NULL, TRUE, FALSE, NULL);
+            cl.delay_ms = 0;
+            wsc.delay_ms = 0;
+            cl.entered_ev = entered;
+            cl.release_ev = release;
+            HANDLE go3 = CreateEventW(NULL, TRUE, FALSE, NULL);
+            D12RaceArg c1 = { sc, go3, 0, 1, 0 };
+            HANDLE t5 = CreateThread(NULL, 0, d12_race_worker, &c1, 0, NULL);
+            SetEvent(go3);
+            CHECK(WaitForSingleObject(entered, 5000) == WAIT_OBJECT_0);
+            DWORD t0_dnw = GetTickCount();
+            CHECK_HR(call_sc_present(sc, 0, 8 /* DXGI_PRESENT_DO_NOT_WAIT */), (HRESULT)0x887A000Au);
+            CHECK(GetTickCount() - t0_dnw < 500);
+            SetEvent(release);
+            WaitForSingleObject(t5, 5000);
+            CHECK(c1.errs == 0);
+            CHECK(cl.overlap_cl == 0);
+            cl.entered_ev = NULL;
+            cl.release_ev = NULL;
+            CloseHandle(t5); CloseHandle(go3); CloseHandle(entered); CloseHandle(release);
         }
     }
     call_rel(vis);

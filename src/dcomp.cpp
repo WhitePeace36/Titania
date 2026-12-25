@@ -641,6 +641,25 @@ struct D12 {
     void *win = NULL; HWND hwnd = NULL; UINT ww = 0, wh = 0, wfmt = 0; bool wblend = false, warned = false;   /* wfmt/wblend: win's format & alpha */
     uint32_t sent_cs_gen = 0, sent_hdr_gen = 0;
 };
+struct D12Lock {
+    pthread_mutex_t *m = NULL;
+    tt::CallEntry entry;
+    __attribute__((always_inline)) D12Lock(pthread_mutex_t &x, bool trylock) : entry(tt::unlock_held)
+    {
+        if (trylock) {
+            tt::NoStop s;
+            if (!pthread_mutex_trylock(&x)) { m = &x; entry.held(&x); }
+            else entry.pop();
+        } else {
+            entry.lock(&x, &x, false);
+            m = &x;
+        }
+    }
+    ~D12Lock() { if (m) entry.unlock(m); }
+    bool locked() const { return m != NULL; }
+    D12Lock(const D12Lock &) = delete;
+    D12Lock &operator=(const D12Lock &) = delete;
+};
 void d12_free(D12 *d);
 /* a swapchain of ours on a window goes: the surface this thread makes next is not ours (vulkan.cpp) */
 void rel_chain(void *chain) { rel(chain); tt_vk_blend_next(NULL); }
@@ -3164,7 +3183,8 @@ bool resized(Target *t)
 HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
 {
     D12 *d = sc->d12;
-    tt::UnwindLock pl(d->present_lock);
+    D12Lock pl(d->present_lock, (flags & 8 /* DXGI_PRESENT_DO_NOT_WAIT */) != 0);
+    if (!pl.locked()) return DXGI_ERROR_WAS_STILL_DRAWING_;
     void *src = NULL, *win = NULL;
     UINT slot = 0, cw = 0, ch = 0, src_w = 0, src_h = 0, ww = 0, wh = 0, wfmt = 0;
     SwapDesc1 sd = {};

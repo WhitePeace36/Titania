@@ -341,7 +341,8 @@ bool tt_wl_present_buffer(tt_window *w, struct wl_buffer *b, int bw, int bh, voi
             on = false;
         } else {
             if (sync && !ww->syncobj) ww->syncobj = wp_linux_drm_syncobj_manager_v1_get_surface(wl.syncobj_mgr, ww->vk_surface);
-            if (sync && !ww->syncobj) {
+            struct wl_callback *cb = (!sync || ww->syncobj) && frame_done ? wl_surface_frame(wl_cb_wrap(ww->vk_surface)) : NULL;
+            if ((sync && !ww->syncobj) || (frame_done && !cb)) {
                 on = false;
             } else {
                 before_attach(ww->vk_surface, &ww->remote_opaque, b);
@@ -354,10 +355,7 @@ bool tt_wl_present_buffer(tt_window *w, struct wl_buffer *b, int bw, int bh, voi
                 }
                 wl_surface_attach(ww->vk_surface, b, 0, 0);
                 wl_surface_damage_buffer(ww->vk_surface, 0, 0, bw, bh);
-                if (frame_done) {
-                    struct wl_callback *cb = wl_surface_frame(wl_cb_wrap(ww->vk_surface));
-                    if (cb) wl_callback_add_listener(cb, &remote_frame_listener, new remote_frame{ frame_done, data });
-                }
+                if (cb) wl_callback_add_listener(cb, &remote_frame_listener, new remote_frame{ frame_done, data });
                 if (f && f->shown && wl.presentation) {
                     struct wp_presentation_feedback *pfb = wp_presentation_feedback(wl_cb_wrap(wl.presentation), ww->vk_surface);
                     if (pfb) {
