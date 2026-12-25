@@ -29,6 +29,7 @@
 #include "util/crc32.h"
 #include "util/drive_links.h"
 #include "util/display_guid.h"
+#include "util/gpu_name.h"
 #include "util/fd_io.h"
 #include "util/fd_sync.h"
 #include "util/filetime.h"
@@ -48,6 +49,7 @@
 #include "skeleton.h"
 extern const char tt_amd_driver_version[];     /* src/amd_gpu.cpp */
 extern const char tt_amd_software_version[];   /* src/amd_gpu.cpp */
+extern bool tt_drm_card_reachable(const std::string &card, const std::string &dev_dir, long ven);   /* src/display.cpp */
 #include "nls.h"
 #include "timezones.h"
 #include <algorithm>
@@ -465,6 +467,7 @@ struct Registry {
     uint64_t *gen = nullptr;
     int gen_fd = -1;                     /* REGSP-1: open LOCK_SH while this user process lives */
     bool gen_shut = false;               /* registry.gen could not be opened for now (map_gen): other processes may have it */
+    bool zone_gen_tried = false;         /* tt_reg_zone_page already attempted lazy map_gen */
     struct Hive {
         uint64_t seen_gen = 0;           /* gen[] when this process last caught up */
         int lock_fd = -1, ex_depth = 0, sh_depth = 0;
@@ -2936,23 +2939,6 @@ void seed_volatile(Key *m)
             while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
             return s;
         };
-        auto card_reachable = [&](const std::string &card, const std::string &dev_dir, uint16_t ven) -> bool {
-            if (dr && *dr) return true;   /* synthetic TITANIA_DRM_ROOT: no /dev/dri nodes */
-            if (!access(("/dev/dri/" + card).c_str(), R_OK | W_OK)) return true;
-            if (ven == 0x10DE && !access("/dev/nvidiactl", R_OK | W_OK)) return true;
-            bool ok = false;
-            if (DIR *d = opendir((dev_dir + "/drm").c_str())) {
-                while (dirent *e = readdir(d)) {
-                    if (!strncmp(e->d_name, "renderD", 7) &&
-                        !access((std::string("/dev/dri/") + e->d_name).c_str(), R_OK | W_OK)) {
-                        ok = true;
-                        break;
-                    }
-                }
-                closedir(d);
-            }
-            return ok;
-        };
         std::vector<std::string> seen_real;
         for (const auto &c : cards) {
             std::string dev = droot + "/" + c + "/device";
@@ -2961,7 +2947,7 @@ void seed_volatile(Key *m)
             unsigned long cls = cls_s.empty() ? 0x030000UL : strtoul(cls_s.c_str(), nullptr, 16);
             if ((cls >> 16) != 0x03) continue;
             uint16_t ven = (uint16_t)strtoul(ven_s.c_str(), nullptr, 16);
-            if (!card_reachable(c, dev, ven)) continue;
+            if (!tt_drm_card_reachable(c, dev, ven)) continue;
             char real[PATH_MAX] = {};
             const char *rp = realpath(dev.c_str(), real);
             std::string key = rp ? rp : dev;
@@ -2983,7 +2969,13 @@ void seed_volatile(Key *m)
                 tt_display_driver_of(da), 2ULL << 30, ven
             };
             char vn[128] = {}, dn[128] = {};
-            tt_pci_names(ven, did, vn, sizeof vn, dn, sizeof dn);
+            if (reg.no_seed || is_service_host()) {
+                tt_pci_ids_names(ven, did, vn, sizeof vn, dn, sizeof dn);
+            } else {
+                uint32_t bdom = 0, bbus = 0, bslot = 0, bfunc = 0;
+                bool have_bdf = tt_parse_pci_bdf(dev, rp, bdom, bbus, bslot, bfunc);
+                tt_display_gpu_name(true, have_bdf, bdom, bbus, bslot, bfunc, ven, did, vn, sizeof vn, dn, sizeof dn);
+            }
             if (dn[0]) { ve.desc = dn; ve.chip = dn; }
             if (ven == 0x1002) ve.svc = "amdkmdag";
             else if (ven == 0x10DE) ve.svc = "nvlddmkm";
@@ -3000,9 +2992,13 @@ void seed_volatile(Key *m)
             tt_display_adapter da = {};
             da.pci = false; da.ven = TT_DISPLAY_FALLBACK_VEN; da.dev = TT_DISPLAY_FALLBACK_DEV;
             std::string match_id = tt_ascii_lower_str(tt_display_adapter_hwid(da));
+            char vn[128] = {}, dn[128] = {};
+            if (!reg.no_seed && !is_service_host())
+                tt_display_gpu_name(false, false, 0, 0, 0, 0, 0, 0, vn, sizeof vn, dn, sizeof dn);
+            std::string desc = dn[0] ? dn : "Microsoft Basic Display Adapter";
             r.videos.push_back({
                 tt_display_video_guid_str(TT_DISPLAY_FALLBACK_HASH, TT_DISPLAY_FALLBACK_VEN, TT_DISPLAY_FALLBACK_DEV, 0, 0, 0),
-                "Microsoft Basic Display Adapter", "Microsoft Basic Display Adapter",
+                desc, desc,
                 "Hardware Version 0.0", "BasicDisplay", std::move(match_id),
                 tt_display_driver_of(da), 2ULL << 30, da.ven
             });
@@ -3958,7 +3954,7 @@ void ensure_loaded()
         fclose(b);
     }
     /* titania --check-prefix never watches nor writes: no registry.gen (it would be created or extended) */
-    if (!reg.no_seed) map_gen();
+    if (!reg.no_seed && !reg.gen) map_gen();
     for (int h = 0; h < 2; h++) {
         hive_lock(h, false);
         uint64_t g = reg.gen ? __atomic_load_n(&reg.gen[h], __ATOMIC_ACQUIRE) : 0;
@@ -7114,6 +7110,13 @@ uint64_t tt_reg_generation(void)
 tt_zone_page *tt_reg_zone_page(void)
 {
     uint64_t *p = __atomic_load_n(&reg.gen, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!p, 0) && tt_prefix && *tt_prefix &&
+        !__atomic_load_n(&reg.zone_gen_tried, __ATOMIC_ACQUIRE)) {
+        RegLock l;
+        if (!reg.gen && !reg.no_seed) map_gen();
+        __atomic_store_n(&reg.zone_gen_tried, true, __ATOMIC_RELEASE);
+        p = __atomic_load_n(&reg.gen, __ATOMIC_ACQUIRE);
+    }
     return p ? (tt_zone_page *)((uint8_t *)p + TT_ZONE_PAGE_AT) : nullptr;
 }
 

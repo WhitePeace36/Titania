@@ -105,9 +105,18 @@ static int views(void)
             CHECK(reg(a) == 0);
         }
         CHECK(delete_in_view(import, root[i], key[i], gone, file) == 0);
+        if (import && i == 2) {
+            /* TDR-7 (RUN29): [-HKEY_LOCAL_MACHINE\Software] in .reg import protects the hive root;
+             * verify TitaniaView survives it, then verify [-HKEY_LOCAL_MACHINE\Software\TitaniaView]
+             * deletes only the requested view while leaving the other view intact. */
+            snprintf(a, sizeof a, "query \"%s\\%s\\TitaniaView\\sub\" /v V /reg:%d", root[i], key[i], gone);
+            snprintf(text, sizeof text, "    V    REG_SZ    %d\r\n", gone);
+            CHECK(reg(a) == 0 && strstr(out, text));
+            CHECK(delete_in_view(1, root[i], "Software\\TitaniaView", gone, file) == 0);
+        }
         snprintf(a, sizeof a, "query \"%s\\%s\\TitaniaView\" /reg:%d", root[i], key[i], gone);
         CHECK(reg(a) == 1);
-        if (i == 2 && v) { CHECK(reg("query HKLM\\System /reg:64") == 0); continue; }   /* the 64-bit Software holds the 32-bit one */
+        if (!import && i == 2 && v) { CHECK(reg("query HKLM\\System /reg:64") == 0); continue; }   /* the 64-bit Software holds the 32-bit one */
         snprintf(a, sizeof a, "query \"%s\\%s\\TitaniaView\\sub\" /v V /reg:%d", root[i], key[i], kept);
         snprintf(text, sizeof text, "    V    REG_SZ    %d\r\n", kept);
         CHECK(reg(a) == 0 && strstr(out, text));

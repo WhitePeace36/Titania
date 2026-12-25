@@ -24,6 +24,7 @@
 #include "util/random.h"
 #include "util/rwlock.h"
 #include "util/flock_ns.h"
+#include "util/nosuspend.h"
 #include "util/time64.h"
 #include "util/walk_module.h"
 #include "util/win_id.h"
@@ -744,6 +745,28 @@ static bool same_zone(const TIME_ZONE_INFORMATION &a, const TIME_ZONE_INFORMATIO
     return a.Bias == b.Bias && a.StandardBias == b.StandardBias && a.DaylightBias == b.DaylightBias && !memcmp(&a.StandardDate, &b.StandardDate, sizeof a.StandardDate)
         && !memcmp(&a.DaylightDate, &b.DaylightDate, sizeof a.DaylightDate) && wcs_eq(a.StandardName, b.StandardName) && wcs_eq(a.DaylightName, b.DaylightName);
 }
+/* F_OFD_SETLK on TT_ZONE_PAGE_AT serializes concurrent tt_zone_set writers independently of REGSP-1's flock(LOCK_SH). */
+static bool zone_page_lock_for(int fd, unsigned ms)
+{
+    struct flock fl = {};
+    fl.l_type = F_WRLCK;
+    fl.l_whence = SEEK_SET;
+    fl.l_start = TT_ZONE_PAGE_AT;
+    fl.l_len = 1;
+    const uint64_t end = tt_host_monotonic_100ns() + (uint64_t)ms * 10000u;
+    for (;;) {
+        if (fcntl(fd, F_OFD_SETLK, &fl) == 0) return true;
+        if (errno == EINTR) continue;
+        if (errno != EAGAIN && errno != EACCES) return false;
+        if (tt_host_monotonic_100ns() >= end) return false;
+        struct timespec ts = { 0, 1000000 };
+        tt_nosuspend_enter();
+        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        nanosleep(&ts, nullptr);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+        tt_nosuspend_leave();
+    }
+}
 /* timezones.h. The PC's own zone set again: the zone follows the PC's from then on */
 void tt_zone_set(uint32_t kind, const void *zone)
 {
@@ -757,14 +780,22 @@ void tt_zone_set(uint32_t kind, const void *zone)
     const bool own = same_zone(d.tz, host) && (kind == 1 || (!d.DynamicDaylightTimeDisabled && wcs_eq(d.TimeZoneKeyName, key)));
     z.kind = own ? 0 : kind; z.boot = tt_system_cookie();
     tt_zone_page *p = tt_reg_zone_page(); char path[PATH_MAX];
-    tt::ScopedFlockFd f(p && (size_t)snprintf(path, sizeof path, "%s/registry.gen", tt_prefix) < sizeof path ? open(path, O_RDWR | O_CLOEXEC) : -1);
-    if (!f.lock_for(LOCK_EX, 1000)) {
-        const uint32_t n = __atomic_load_n(&p->changes, __ATOMIC_ACQUIRE) + 1;
-        memcpy(&p->slot[n & 1], &z, sizeof z);
-        __atomic_store_n(&p->changes, n, __ATOMIC_RELEASE);
-        f.close();
-        tt_zone_look();
-    } else zone_apply(z);   /* a prefix that cannot be written: for this process only */
+    int fd = -1;
+    if (p && (size_t)snprintf(path, sizeof path, "%s/registry.gen", tt_prefix) < sizeof path)
+        do { fd = open(path, O_RDWR | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+    bool shared_ok = false;
+    if (fd >= 0) {
+        tt::NoSuspend ns;
+        if (zone_page_lock_for(fd, 1000)) {
+            const uint32_t n = __atomic_load_n(&p->changes, __ATOMIC_ACQUIRE) + 1;
+            memcpy(&p->slot[n & 1], &z, sizeof z);
+            __atomic_store_n(&p->changes, n, __ATOMIC_RELEASE);
+            shared_ok = true;
+        }
+        close(fd);
+    }
+    if (shared_ok) tt_zone_look();
+    else zone_apply(z);   /* a prefix that cannot be written: for this process only */
     tt_kuser_zone_changed();
 }
 static WINAPI DWORD tt_GetTimeZoneInformation(TIME_ZONE_INFORMATION *tz)

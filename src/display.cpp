@@ -685,7 +685,7 @@ uint64_t tt_display_adapter_vram_used(const tt_display_adapter &a)
  * --dev /dev) is invisible to Vulkan, so it is no adapter here either: DXGI, D3DKMT and DXCore must
  * name the adapter whose LUID the Vulkan devices carry (vulkan.cpp fix_device_luid), else vkd3d-proton
  * finds no device for the DXCore adapter. NVIDIA's driver also works through /dev/nvidia*. */
-static bool drm_card_reachable(const std::string &card, const std::string &dev_dir, long ven)
+bool tt_drm_card_reachable(const std::string &card, const std::string &dev_dir, long ven)
 {
     if (drm_root_override()) return true;   /* synthetic sysfs: no device nodes */
     if (!access(("/dev/dri/" + card).c_str(), R_OK | W_OK)) return true;
@@ -952,6 +952,8 @@ static void probe_vk_gpu_names(std::vector<vk_gpu_name_rec> &out)
     });
 }
 
+extern const char *tt_rt_dir(void);   /* hbroker.cpp */
+
 static const std::vector<vk_gpu_name_rec> &vk_gpu_names_cached(void)
 {
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -963,9 +965,26 @@ static const std::vector<vk_gpu_name_rec> &vk_gpu_names_cached(void)
     char bid[37] = {};
     bool have_bid = tt_boot_id(bid);
     uint64_t eh = vk_gpu_env_hash();
+    const char *cache_name = TT_64 ? "vk-gpu-names-64" : "vk-gpu-names-32";
+    const char *rt = tt_rt_dir();
+    const std::string rt_path = (rt && *rt) ? (std::string(rt) + "/" + cache_name) : std::string();
     std::vector<uint8_t> raw;
     bool hit = false;
-    if (have_bid && tt_cache_read("vk-gpu-names", 1, raw) && raw.size() >= sizeof(tt_cache_head) + sizeof(vk_gpu_cache_hdr)) {
+    auto read_cache = [&]() -> bool {
+        if (!rt_path.empty()) {
+            tt_cache_head h;
+            if (tt_read_regular_file(rt_path.c_str(), raw, 64u << 10) && raw.size() >= sizeof h) {
+                memcpy(&h, raw.data(), sizeof h);
+                const size_t n = raw.size() - sizeof h;
+                if (!memcmp(h.magic, TT_CACHE_MAGIC, sizeof h.magic) && h.version == 1 && h.size == n &&
+                    h.crc == tt_crc32(raw.data() + sizeof h, n)) return true;
+            }
+            raw.clear();
+            return false;
+        }
+        return tt_cache_read(cache_name, 1, raw);
+    };
+    if (have_bid && read_cache() && raw.size() >= sizeof(tt_cache_head) + sizeof(vk_gpu_cache_hdr)) {
         const uint8_t *body = raw.data() + sizeof(tt_cache_head);
         size_t blen = raw.size() - sizeof(tt_cache_head);
         vk_gpu_cache_hdr hdr;
@@ -987,7 +1006,15 @@ static const std::vector<vk_gpu_name_rec> &vk_gpu_names_cached(void)
             hdr.env_hash = eh;
             std::string buf((const char *)&hdr, sizeof hdr);
             if (!list->empty()) buf.append((const char *)list->data(), list->size() * sizeof(vk_gpu_name_rec));
-            tt_cache_write("vk-gpu-names", 1, buf);
+            if (!rt_path.empty()) {
+                tt_cache_head h = { {}, 1, tt_crc32(buf.data(), buf.size()), buf.size() };
+                memcpy(h.magic, TT_CACHE_MAGIC, sizeof h.magic);
+                std::string all((const char *)&h, sizeof h);
+                all.append(buf);
+                tt_write_file_atomic(rt_path.c_str(), all.data(), all.size(), 0600, false);
+            } else {
+                tt_cache_write(cache_name, 1, buf);
+            }
         }
     }
     __atomic_store_n(&cached, list, __ATOMIC_RELEASE);
@@ -1109,7 +1136,7 @@ static void scan_adapters(std::vector<tt_display_adapter> &out)
         if (ven < 0) continue;
         long cls = read_hex(dev + "/class", 0x030000);
         if (((uint32_t)cls >> 16) != 0x03) continue;
-        if (!drm_card_reachable(c, dev, ven)) continue;
+        if (!tt_drm_card_reachable(c, dev, ven)) continue;
         char real[PATH_MAX] = { 0 };
         const char *rp = realpath(dev.c_str(), real);
         std::string key = rp ? rp : dev;

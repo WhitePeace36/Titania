@@ -48,8 +48,11 @@ static void test_execute_flags(void)
           "ProcessExecuteFlags st=%#lx ef=%#lx want=%#lx",
           (unsigned long)st, (unsigned long)ef, (unsigned long)want_ef);
     DWORD depf = 0; BOOL perm = FALSE;
-    CHECK(GetProcessDEPPolicy(GetCurrentProcess(), &depf, &perm) && depf == PROCESS_DEP_ENABLE && perm == TRUE,
-          "GetProcessDEPPolicy depf=%#lx perm=%d", (unsigned long)depf, perm);
+    /* Win11 26100 i386 /NXCOMPAT binaries report PROCESS_DEP_ENABLE | PROCESS_DEP_DISABLE_ATL_THUNK_EMULATION (3)
+     * (recorded: run28/p66_sweep441_win26100_x86.tsv:58-77 "dep=3,1", own-tests/classified.tsv:21599, tests/threads.c:894). */
+    const DWORD want_depf = sizeof(void *) == 8 ? PROCESS_DEP_ENABLE : (PROCESS_DEP_ENABLE | PROCESS_DEP_DISABLE_ATL_THUNK_EMULATION);
+    CHECK(GetProcessDEPPolicy(GetCurrentProcess(), &depf, &perm) && depf == want_depf && perm == TRUE,
+          "GetProcessDEPPolicy depf=%#lx want=%#lx perm=%d", (unsigned long)depf, (unsigned long)want_depf, perm);
 }
 
 /* ---------------- 2. OleCreateLinkFromData(Ex) vs OleCreateFromData ---------------- */

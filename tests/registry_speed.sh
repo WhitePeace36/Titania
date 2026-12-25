@@ -18,7 +18,11 @@ if [ "$3" = deletes ] || [ "$3" = roots ]; then new "$3" "Z:$T/f/hive"; printf '
 if [ "$3" = log ]; then
     # the services of the prefix would write defaults meanwhile
     step prep "Z:$T/f"; "$R" --kill-prefix "$TITANIA_PREFIX" >/dev/null 2>&1
-    what="another process writes one value and ends"; serve 8; serve 9; ask 8 "gm Old" 1; ask 8 "gu Old" 1; ask 9 vm 0; ask 8 "gm Old" 1
+    what="another process writes one value and ends"; serve 8; serve 9; ask 8 "gm Old" 1; ask 8 "gu Old" 1; ask 9 vm 0
+    # REGSP-1 defers small HKLM exit compactions while peer user processes live; pad system.reg.log past 64 KB
+    # and advance serve 8 past the pad so new write m Ended triggers real compaction and serve 8 proves follow().
+    pad=$(printf '%0500d' 0); j=0; while [ $j -lt 135 ]; do ask 9 "sm P${j}_$pad" 0; j=$((j + 1)); done
+    ask 8 "gm Old" 1
     was=$(rchar $pid8) ino=$(stat -c %i "$S")
     ask 9 "sm Tail" 0; new write m Ended; ask 9 "sm Behind" 0
     ask 8 "gm Ended" 1; now=$(rchar $pid8); size=$(stat -c %s "$S")
@@ -27,7 +31,7 @@ if [ "$3" = log ]; then
     [ $((now - was)) -lt $((size / 2)) ] || fail=1
     ask 8 "gm Tail" 1; ask 8 "gm Behind" 1; ask 8 "gm Old" 1
     # not the next files after those it has: all of it
-    new write m Twice1; new write m Twice2; ask 8 "gm Twice1" 1; ask 8 "gm Twice2" 1; ask 8 "sm Mine" 0; ask 9 "gm Mine" 1; ask 9 "gm Twice1" 1
+    new write m Twice1; step grow m; new write m Twice2; step grow m; ask 8 "gm Twice1" 1; ask 8 "gm Twice2" 1; ask 8 "sm Mine" 0; ask 9 "gm Mine" 1; ask 9 "gm Twice1" 1
     # a snapshot somebody else (Lutris) wrote is read
     what="a changed user.reg"; new write u First; ask 8 "gu First" 1
     sed 's/^"Old"=dword:.*/&\n"Edited"=dword:00000001/' "$U" >"$U.n" && mv "$U.n" "$U"; new write u Second; ask 8 "gu Second" 1; ask 8 "gu Edited" 1

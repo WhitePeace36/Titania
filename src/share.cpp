@@ -2114,24 +2114,28 @@ NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG f
             if (es && have_csrc) {
                 if (one_file && !same) {
                     lnk_unlink_drop(es, canon_src);
-                } else if (canon_path_of(newp, &canon_dst) && canon_dst != canon_src) {
-                    struct statx ax; uint64_t ab = 0, post_ctime = 0;
-                    const bool have_post = file_statx(AT_FDCWD, canon_dst.c_str(), 0, &ax, &ab, &post_ctime);
+                } else {
                     lnk_rec lr;
-                    if (lnk_read(es->dev, es->ino, canon_src, &lr)) {
-                        const bool unt = have_pre && have_post && lr.changed && pre_ctime == lr.changed;
-                        lr.path = canon_dst;
-                        lr.changed = unt ? post_ctime : 0;
-                        lnk_write(es->dev, es->ino, lr);   /* write dst before dropping src so hint counts never dip */
-                        lnk_drop(es->dev, es->ino, canon_src);
-                    }
-                    for (uint64_t oid : doc_ids_of(es->dev, es->ino)) {
-                        doc_rec dr;
-                        if (!doc_read(es->dev, es->ino, oid, &dr) || dr.path != canon_src) continue;
-                        const bool unt = have_pre && have_post && dr.changed && pre_ctime == dr.changed;
-                        dr.path = canon_dst;
-                        dr.changed = unt ? post_ctime : 0;   /* MPY-1: never stamp an externally edited file as untouched */
-                        doc_write(es->dev, es->ino, dr, true);
+                    const bool have_lnk = lnk_read(es->dev, es->ino, canon_src, &lr);
+                    std::vector<uint64_t> doc_ids = doc_ids_of(es->dev, es->ino);
+                    if ((have_lnk || !doc_ids.empty()) && canon_path_of(newp, &canon_dst) && canon_dst != canon_src) {
+                        struct statx ax; uint64_t ab = 0, post_ctime = 0;
+                        const bool have_post = file_statx(AT_FDCWD, canon_dst.c_str(), 0, &ax, &ab, &post_ctime);
+                        if (have_lnk) {
+                            const bool unt = have_pre && have_post && lr.changed && pre_ctime == lr.changed;
+                            lr.path = canon_dst;
+                            lr.changed = unt ? post_ctime : 0;
+                            lnk_write(es->dev, es->ino, lr);   /* write dst before dropping src so hint counts never dip */
+                            lnk_drop(es->dev, es->ino, canon_src);
+                        }
+                        for (uint64_t oid : doc_ids) {
+                            doc_rec dr;
+                            if (!doc_read(es->dev, es->ino, oid, &dr) || dr.path != canon_src) continue;
+                            const bool unt = have_pre && have_post && dr.changed && pre_ctime == dr.changed;
+                            dr.path = canon_dst;
+                            dr.changed = unt ? post_ctime : 0;   /* MPY-1: never stamp an externally edited file as untouched */
+                            doc_write(es->dev, es->ino, dr, true);
+                        }
                     }
                 }
             }

@@ -63,6 +63,8 @@ static bool env_on(const char *n)
 }
 static bool amd_hidden(void) { return env_on("PROTON_HIDE_AMD_GPU") || env_on("WINE_HIDE_AMD_GPU"); }
 
+extern bool tt_drm_card_reachable(const std::string &card, const std::string &dev_dir, long ven);   /* display.cpp */
+
 bool tt_amd_gpu_installed(void)
 {
     static int state;   /* 0 unknown, 1 yes, -1 no (a benign race: every thread computes the same) */
@@ -74,13 +76,14 @@ bool tt_amd_gpu_installed(void)
             if (!root || !*root) root = "/sys/class/drm";
             if (DIR *d = opendir(root)) {
                 while (dirent *e = readdir(d)) {
-                    if (strncmp(e->d_name, "card", 4) || strchr(e->d_name, '-')) continue;
-                    char p[PATH_MAX]; snprintf(p, sizeof p, "%s/%s/device/vendor", root, e->d_name);
-                    FILE *f = fopen(p, "re");
+                    if (strncmp(e->d_name, "card", 4) || !e->d_name[4] || strchr(e->d_name, '-')) continue;
+                    std::string dev_dir = std::string(root) + "/" + e->d_name + "/device";
+                    FILE *f = fopen((dev_dir + "/vendor").c_str(), "re");
                     if (!f) continue;
                     unsigned v = 0; if (fscanf(f, "%x", &v) != 1) v = 0;
                     fclose(f);
-                    if (v == 0x1002) { s = 1; break; }
+                    /* Require an accessible DRM/render node (matches display.cpp & Vulkan in bwrap sandboxes). */
+                    if (v == 0x1002 && tt_drm_card_reachable(e->d_name, dev_dir, 0x1002)) { s = 1; break; }
                 }
                 closedir(d);
             }
