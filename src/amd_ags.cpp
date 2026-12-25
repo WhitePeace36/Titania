@@ -342,23 +342,12 @@ inline Ver last_ver(void) { return (Ver)__atomic_load_n(&ags_last_ver, __ATOMIC_
 
 TT_COLD_FN static uintptr_t ags_lock_slow(uintptr_t, uintptr_t)
 {
-    uint32_t st = 1;
-    if (__atomic_compare_exchange_n(&ags_lock_word, &st, 2u, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED) || st == 2u) {
-        for (;;) {
-            if (__atomic_exchange_n(&ags_lock_word, 2u, __ATOMIC_ACQUIRE) == 0u) return 0;
-            tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            tt_futex_wait(&ags_lock_word, 2u, nullptr);
-            __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
-        }
-    }
-    /* st was 0 */
-    if (__atomic_exchange_n(&ags_lock_word, 2u, __ATOMIC_ACQUIRE) == 0u) return 0;
-    for (;;) {
+    while (__atomic_exchange_n(&ags_lock_word, 2u, __ATOMIC_ACQUIRE) != 0u) {
         tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
         tt_futex_wait(&ags_lock_word, 2u, nullptr);
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
-        if (__atomic_exchange_n(&ags_lock_word, 2u, __ATOMIC_ACQUIRE) == 0u) return 0;
     }
+    return 0;
 }
 TT_COLD_FN static uintptr_t ags_unlock_slow(uintptr_t, uintptr_t)
 {
@@ -817,6 +806,15 @@ static CDECL int tt_agsDriverExtensionsDX11_CreateDevice(AGSContext *c, const DX
     DX11Create cpv;
     memcpy(&cpv, cp, sizeof cpv);
     memset(ret, 0, rs);
+    tt::ComBoxNode<tt::IUnknown> *prev_node = nullptr;
+    {
+        AgsLock l;
+        prev_node = cr->dx11_ctx_node;
+        cr->dx11_ctx_node = nullptr;
+        cr->dx11_dev = cr->dx11_ctx = nullptr;
+        cr->dx11_ext = 0;
+    }
+    if (prev_node) prev_node->release();
     auto create = (d3d11_create_t)tt_amd_native_proc("d3d11.dll", "D3D11CreateDevice");
     auto create_sc = (d3d11_create_sc_t)tt_amd_native_proc("d3d11.dll", "D3D11CreateDeviceAndSwapChain");
     if (!create || !create_sc) return rc(cr->ver, MISSING_DLL);
@@ -835,15 +833,14 @@ static CDECL int tt_agsDriverExtensionsDX11_CreateDevice(AGSContext *c, const DX
     tt::UnwindUndo ctx_undo(ctx, ags_com_release_undo);
     tt::UnwindUndo sc_undo(sc, ags_com_release_undo);
     unsigned ext_bits = dx11_extensions(dev);
-    tt::ComBoxNode<tt::IUnknown> *old_node = nullptr;
+    tt::ComBoxNode<tt::IUnknown> *race_node = nullptr;
     {
         AgsLock l;
-        old_node = cr->dx11_ctx_node;
+        race_node = cr->dx11_ctx_node;
         cr->dx11_ctx_node = nullptr;
         cr->dx11_ext = ext_bits;
         cr->dx11_dev = dev; cr->dx11_ctx = ctx;   /* the context the 5.1/5.2 extension calls act on */
     }
-    if (old_node) old_node->release();
     if (cr->ver < V520) {
         DX11Ret511 r = {};
         r.pDevice = dev; r.FeatureLevel = level; r.pImmediateContext = ctx; r.pSwapChain = sc; r.extensionsSupported = dx11_bits_v5(cr->ver, ext_bits);
@@ -856,6 +853,7 @@ static CDECL int tt_agsDriverExtensionsDX11_CreateDevice(AGSContext *c, const DX
         memcpy(ret, &r, sizeof r);
     }
     sc_undo.end(); ctx_undo.end(); dev_undo.end();
+    if (race_node) race_node->release();
     return 0;
 }
 static void forget_device(AGSContext *c, tt::IUnknown *dev)

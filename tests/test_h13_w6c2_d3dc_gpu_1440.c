@@ -550,15 +550,20 @@ static void test_h13x7(HMODULE d47, const void *dxbc, SIZE_T dxbc_len)
 static const GUID IID_ID3D11VkExtDevice_  = { 0x8a6e3c42, 0xf74c, 0x45b7, { 0x82, 0x65, 0xa2, 0x31, 0xb6, 0x77, 0xca, 0x17 } };
 static const GUID IID_ID3D11VkExtContext_ = { 0xfd0bca13, 0x5cb6, 0x4c3a, { 0x98, 0x7e, 0x47, 0x50, 0xde, 0x2c, 0xa7, 0x91 } };
 
-typedef struct { void **vt; LONG refs; int throw_qi; int throw_depth; } AgsMock;
+typedef struct { void **vt; LONG refs; int throw_qi; int throw_depth; int throw_rel; } AgsMock;
 static void *g_ags_dev_vt[41], *g_ags_ctx_vt[3], *g_ags_extdev_vt[4], *g_ags_extctx_vt[9];
-static AgsMock g_ags_dev = { g_ags_dev_vt, 1, 0, 0 };
-static AgsMock g_ags_ctx = { g_ags_ctx_vt, 1, 0, 0 };
-static AgsMock g_ags_extdev = { g_ags_extdev_vt, 1, 0, 0 };
-static AgsMock g_ags_extctx = { g_ags_extctx_vt, 1, 0, 0 };
+static AgsMock g_ags_dev = { g_ags_dev_vt, 1, 0, 0, 0 };
+static AgsMock g_ags_ctx = { g_ags_ctx_vt, 1, 0, 0, 0 };
+static AgsMock g_ags_extdev = { g_ags_extdev_vt, 1, 0, 0, 0 };
+static AgsMock g_ags_extctx = { g_ags_extctx_vt, 1, 0, 0, 0 };
 
 static ULONG STDMETHODCALLTYPE ags_mk_ar(AgsMock *m) { return (ULONG)InterlockedIncrement(&m->refs); }
-static ULONG STDMETHODCALLTYPE ags_mk_rl(AgsMock *m) { return (ULONG)InterlockedDecrement(&m->refs); }
+static ULONG STDMETHODCALLTYPE ags_mk_rl(AgsMock *m)
+{
+    ULONG r = (ULONG)InterlockedDecrement(&m->refs);
+    if (m->throw_rel) RaiseException(0xE0003344u, 0, 0, NULL);
+    return r;
+}
 static HRESULT STDMETHODCALLTYPE ags_dev_qi(AgsMock *m, REFIID r, void **p)
 {
     (void)m;
@@ -590,6 +595,7 @@ typedef int (__cdecl *pfn_agsDeInit)(void *);
 typedef int (__cdecl *pfn_agsGetTotalGPUCount)(void *, int *);
 typedef int (__cdecl *pfn_agsDX11Init)(void *, void *, unsigned, unsigned *);
 typedef int (__cdecl *pfn_agsDX11DeInit)(void *);
+typedef int (__cdecl *pfn_agsDX11Create)(void *, const void *, const void *, void *);
 typedef int (__cdecl *pfn_agsDX11Destroy)(void *, void *, unsigned *, void *, unsigned *);
 typedef int (__cdecl *pfn_agsDX12Destroy)(void *, void *, unsigned *);
 typedef int (__cdecl *pfn_agsDX11DepthNew)(void *, void *, int, float, float);
@@ -598,6 +604,7 @@ struct ags_call_args {
     int kind;
     void *ctx, *arg1;
     pfn_agsDX11Init fInit;
+    pfn_agsDX11Create fCreate;
     pfn_agsDX11Destroy fD11;
     pfn_agsDX12Destroy fD12;
     pfn_agsDX11DepthNew fDepth;
@@ -611,6 +618,11 @@ static void call_ags_case(void *p)
     else if (a->kind == 1) a->r = a->fD11(a->ctx, a->arg1, &a->out_u, NULL, NULL);
     else if (a->kind == 2) a->r = a->fD12(a->ctx, a->arg1, &a->out_u);
     else if (a->kind == 3) a->r = a->fDepth(a->ctx, a->arg1, 1, 0.2f, 0.8f);
+    else if (a->kind == 4) {
+        unsigned char cp[64], ret[64];
+        memset(cp, 0, sizeof cp); memset(ret, 0, sizeof ret);
+        a->r = a->fCreate(a->ctx, cp, NULL, ret);
+    }
 }
 
 static void test_h13x8_ags(void)
@@ -628,10 +640,11 @@ static void test_h13x8_ags(void)
     pfn_agsGetTotalGPUCount fCount = (pfn_agsGetTotalGPUCount)GetProcAddress(h, "agsGetTotalGPUCount");
     pfn_agsDX11Init fD11Init = (pfn_agsDX11Init)GetProcAddress(h, "agsDriverExtensionsDX11_Init");
     pfn_agsDX11DeInit fD11DeInit = (pfn_agsDX11DeInit)GetProcAddress(h, "agsDriverExtensionsDX11_DeInit");
+    pfn_agsDX11Create fD11Create = (pfn_agsDX11Create)GetProcAddress(h, "agsDriverExtensionsDX11_CreateDevice");
     pfn_agsDX11Destroy fD11Destroy = (pfn_agsDX11Destroy)GetProcAddress(h, "agsDriverExtensionsDX11_DestroyDevice");
     pfn_agsDX12Destroy fD12Destroy = (pfn_agsDX12Destroy)GetProcAddress(h, "agsDriverExtensionsDX12_DestroyDevice");
     pfn_agsDX11DepthNew fDepth = (pfn_agsDX11DepthNew)GetProcAddress(h, "agsDriverExtensionsDX11_SetDepthBounds");
-    CHECK(fInit && fDeInit && fCount && fD11Init && fD11DeInit && fD11Destroy && fD12Destroy && fDepth, "H13X-8: AGS exports");
+    CHECK(fInit && fDeInit && fCount && fD11Init && fD11DeInit && fD11Create && fD11Destroy && fD12Destroy && fDepth, "H13X-8: AGS exports");
     if (!fInit || !fDeInit) return;
 
     void *ctx = NULL;
@@ -653,7 +666,7 @@ static void test_h13x8_ags(void)
     for (int i = 3; i < 9; i++) g_ags_extctx_vt[i] = (void *)ags_extctx_noop;
     g_ags_extctx_vt[7] = (void *)ags_extctx_depth;
 
-    struct ags_call_args a = { 0, ctx, (void *)(uintptr_t)0x1000, fD11Init, fD11Destroy, fD12Destroy, fDepth, 0, 0 };
+    struct ags_call_args a = { 0, ctx, (void *)(uintptr_t)0x1000, fD11Init, fD11Create, fD11Destroy, fD12Destroy, fDepth, 0, 0 };
     struct seh_node sn = { 0, 0 };
 
     /* Bogus COM pointers must return error codes without AV */
@@ -704,6 +717,19 @@ static void test_h13x8_ags(void)
     CHECK(fD11DeInit(ctx) == 0 && g_ags_ctx.refs == 1,
           "H13X-8: DX11_DeInit released dx11_ctx (refs=%ld, expected 1)", (long)g_ags_ctx.refs);
 
+    /* R1-2: DX11_CreateDevice detaches & releases prior dx11_ctx_node BEFORE creating a new device */
+    ext = 0;
+    CHECK(fD11Init(ctx, &g_ags_dev, 7, &ext) == 0 && g_ags_ctx.refs == 2, "H13X-8 R1-2: re-init dx11_ctx");
+    g_ags_ctx.throw_rel = 1;
+    a.kind = 4; sn.asked = 0; sn.code = 0;
+    caught = seh_call(call_ags_case, &a, &sn);
+    g_ags_ctx.throw_rel = 0;
+    CHECK(caught == 1 && sn.code == 0xE0003344u && g_ags_ctx.refs == 1,
+          "H13X-8 R1-2: CreateDevice detached old_node before create caught=%d code=0x%lx refs=%ld",
+          caught, (unsigned long)sn.code, (long)g_ags_ctx.refs);
+    CHECK(fDepth(ctx, &g_ags_ctx, 1, 0.2f, 0.8f) == 7 /* EXT_NOT_SUPPORTED */,
+          "H13X-8 R1-2: dx11 state cleanly cleared after old_node SEH");
+
     CHECK(fDeInit(ctx) == 0, "H13X-8: agsDeInit");
     int cnt = 0;
     CHECK(fCount(ctx, &cnt) == 2 /* INVALID_ARGS */, "H13X-8: context unregistered after agsDeInit");
@@ -715,8 +741,8 @@ static const GUID IID_IAmdExtFfxApi_   = { 0xb58d6601, 0x7401, 0x4234, { 0x81, 0
 static const GUID IID_ID3D12DeviceExt3_ = { 0x3aefa75c, 0xc9f3, 0x4b7f, { 0xa1, 0x80, 0x5d, 0xf6, 0x95, 0xd0, 0x83, 0xbf } };
 
 static void *g_d12_dev_vt[3], *g_d12_ext3_vt[18];
-static AgsMock g_d12_dev = { g_d12_dev_vt, 1, 0, 0 };
-static AgsMock g_d12_ext3 = { g_d12_ext3_vt, 1, 0, 0 };
+static AgsMock g_d12_dev = { g_d12_dev_vt, 1, 0, 0, 0 };
+static AgsMock g_d12_ext3 = { g_d12_ext3_vt, 1, 0, 0, 0 };
 
 static HRESULT STDMETHODCALLTYPE d12_dev_qi(AgsMock *m, REFIID r, void **p)
 {
@@ -825,6 +851,7 @@ typedef struct {
     LONG refs;
     int map_cnt, unmap_cnt;
     int throw_on_map;
+    int throw_on_unmap;
     float data[4];
 } DmlMockRes;
 
@@ -851,6 +878,7 @@ static void STDMETHODCALLTYPE dml_res_unmap(DmlMockRes *r, UINT32 sub, const D3D
 {
     (void)sub; (void)rng;
     r->unmap_cnt++;
+    if (r->throw_on_unmap) RaiseException(0xE0005679u, 0, 0, NULL);
 }
 static void STDMETHODCALLTYPE dml_res_pad(void) {}
 
@@ -917,9 +945,9 @@ static void test_h13x17_directml(void)
     CHECK(dev->lpVtbl->CreateCommandRecorder(dev, &IID_IDMLCommandRecorder_, (void **)&rec) == S_OK && rec, "H13X-17: CreateCommandRecorder");
 
     if (cop && bt && rec) {
-        DmlMockRes r0 = { g_dml_res_vt, 1, 0, 0, 0, { 1, 2, 3, 4 } };
-        DmlMockRes r1 = { g_dml_res_vt, 1, 0, 0, 1, { 5, 6, 7, 8 } };
-        DmlMockRes ro = { g_dml_res_vt, 1, 0, 0, 0, { 0, 0, 0, 0 } };
+        DmlMockRes r0 = { g_dml_res_vt, 1, 0, 0, 0, 0, { 1, 2, 3, 4 } };
+        DmlMockRes r1 = { g_dml_res_vt, 1, 0, 0, 1, 0, { 5, 6, 7, 8 } };
+        DmlMockRes ro = { g_dml_res_vt, 1, 0, 0, 0, 0, { 0, 0, 0, 0 } };
         DML_BUFFER_BINDING_ bb_in[2] = { { &r0, 0, 16 }, { &r1, 0, 16 } };
         DML_BINDING_DESC_ bd_in[2] = { { 1, &bb_in[0] }, { 1, &bb_in[1] } };
         DML_BUFFER_BINDING_ bb_out = { &ro, 0, 16 };
@@ -940,6 +968,22 @@ static void test_h13x17_directml(void)
               "H13X-17: r0 refcount leaked on SEH (%ld vs %ld)", (long)r0.refs, (long)r0_refs_before);
         CHECK(r1.refs == r1_refs_before,
               "H13X-17: r1 refcount leaked on SEH (%ld vs %ld)", (long)r1.refs, (long)r1_refs_before);
+
+        /* R1-1: SEH inside ro->Unmap() during normal cleanup must still unmap r0/r1 and free DispatchState */
+        r0.map_cnt = r0.unmap_cnt = 0;
+        r1.map_cnt = r1.unmap_cnt = 0; r1.throw_on_map = 0;
+        ro.map_cnt = ro.unmap_cnt = 0; ro.throw_on_unmap = 1;
+        LONG ro_refs_before = ro.refs;
+        sn.asked = 0; sn.code = 0;
+        caught = seh_call(call_rec_disp, &ra, &sn);
+        CHECK(caught == 1 && sn.code == 0xE0005679u,
+              "H13X-17 R1-1: Unmap SEH caught=%d code=0x%lx", caught, (unsigned long)sn.code);
+        CHECK(r0.map_cnt == 1 && r0.unmap_cnt == 1 && r1.map_cnt == 1 && r1.unmap_cnt == 1 && ro.map_cnt == 1 && ro.unmap_cnt == 1,
+              "H13X-17 R1-1: unmap counts r0=%d/%d r1=%d/%d ro=%d/%d",
+              r0.map_cnt, r0.unmap_cnt, r1.map_cnt, r1.unmap_cnt, ro.map_cnt, ro.unmap_cnt);
+        CHECK(r0.refs == r0_refs_before && r1.refs == r1_refs_before && ro.refs == ro_refs_before,
+              "H13X-17 R1-1: refcounts balanced r0=%ld/%ld r1=%ld/%ld ro=%ld/%ld",
+              (long)r0.refs, (long)r0_refs_before, (long)r1.refs, (long)r1_refs_before, (long)ro.refs, (long)ro_refs_before);
     }
 
     if (rec) rec->lpVtbl->Release(rec);

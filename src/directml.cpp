@@ -1669,10 +1669,12 @@ public:
     {
         auto *st = static_cast<DispatchState *>(p);
         if (!st) return;
+        tt::UnwindUndo re_guard(st, dispatch_cleanup);
         for (size_t i = st->m_outs.size(); i--;)
             unmap_binding(st->m_outs[i], st->executed);
         for (size_t i = st->m_ins.size(); i--;)
             unmap_binding(st->m_ins[i], false);
+        re_guard.end();
         delete st;
     }
 
