@@ -14656,10 +14656,13 @@ public:
 
 class HolographicFrameImpl final : public IHolographicFrame_ {
     LONG refs_ = 1;
-    int64_t target_time_ = 0;
+    alignas(8) int64_t target_time_ = 0;
     ~HolographicFrameImpl() = default;
 public:
-    HolographicFrameImpl() : target_time_((int64_t)tt_now_ft100()) {}
+    HolographicFrameImpl() : target_time_((int64_t)tt_now_ft100())
+    {
+        static_assert(alignof(HolographicFrameImpl) >= 8, "HolographicFrameImpl must be 8-byte aligned for 64-bit atomics");
+    }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
@@ -16997,7 +17000,7 @@ class ObservableStringMapImpl final : public IMap_S_<typename Traits::Val> {
     LONG refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::map<std::u16string, Stored> items_;
-    uint64_t version_ = 0;
+    alignas(8) uint64_t version_ = 0;
     int64_t next_tok_ = 1;
     std::vector<std::pair<int64_t, ComRefBox<IMapChangedEventHandler_Raw_> *>> handlers_;
 
@@ -17263,7 +17266,11 @@ class ObservableStringMapImpl final : public IMap_S_<typename Traits::Val> {
         pthread_mutex_destroy(&mu_);
     }
 public:
-    ObservableStringMapImpl() { ps_.outer = this; obs_.outer = this; iter_.outer = this; }
+    ObservableStringMapImpl()
+    {
+        static_assert(alignof(ObservableStringMapImpl) >= 8, "ObservableStringMapImpl must be 8-byte aligned for 64-bit atomics");
+        ps_.outer = this; obs_.outer = this; iter_.outer = this;
+    }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;

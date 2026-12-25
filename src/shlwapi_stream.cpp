@@ -13,6 +13,7 @@
 #include "util/guest_probe.h"
 #include "util/call_refs.h"
 #include "util/try_alloc.h"
+#include <new>
 #include <vector>
 
 using namespace shl;
@@ -196,7 +197,12 @@ HRESULT create_on_file(const WCHAR *file, DWORD mode, DWORD attrs, BOOL create, 
     HANDLE h = K32(CreateFileW, HANDLE, const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)(
         file, access, share, nullptr, disp, fl, nullptr);
     if (h == INVALID_HANDLE_VALUE) return hr_last();
-    *out = new FileStream(h, mode, file);
+    auto *s = new (std::nothrow) FileStream(h, mode, file);
+    if (!s) {
+        K32(CloseHandle, BOOL, HANDLE)(h);
+        return E_OUTOFMEMORY;
+    }
+    *out = s;
     return S_OK;
 }
 } // namespace

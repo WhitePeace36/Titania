@@ -18,6 +18,7 @@
 #include "orpc.h"
 #include "util/com_box.h"
 #include "util/guest_probe.h"
+#include "util/unwind_undo.h"
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <pthread.h>
@@ -645,7 +646,7 @@ public:
         HRESULT WINAPI First(IIterator_Obj **v) override { if (!out_ok(v)) return E_POINTER; *v = new (std::nothrow) ObjIterator(o_); return *v ? S_OK : E_OUTOFMEMORY; }
     } iterable{ this };
     explicit ObjView(const ViewIids *i) : ids(i) {}
-    ~ObjView() { for (auto *p : items) { tt::AppCall app; p->Release(); } }
+    ~ObjView() { for (auto *p : items) tt::com_release_safe(p); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
@@ -682,17 +683,21 @@ public:
             tt::AppCall app;
             if (item->QueryInterface(IID_IUnknown, (void **)&target) < 0) target = nullptr;
         }
-        for (UINT32 k = 0; k < items.size(); k++) {
-            IUnknown *cur = nullptr;
-            HRESULT qhr;
-            { tt::AppCall app; qhr = items[k]->QueryInterface(IID_IUnknown, (void **)&cur); }
-            if (qhr == S_OK) {
-                bool eq = (cur == target);
-                { tt::AppCall app; cur->Release(); }
-                if (eq) { *idx = k; *found = 1; break; }
+        {
+            tt::UnwindUndo undo_target(target, [](void *p) { tt::com_release_safe(static_cast<IUnknown *>(p)); });
+            for (UINT32 k = 0; k < items.size(); k++) {
+                IUnknown *cur = nullptr;
+                HRESULT qhr;
+                { tt::AppCall app; qhr = items[k]->QueryInterface(IID_IUnknown, (void **)&cur); }
+                if (qhr == S_OK && cur) {
+                    bool eq = (cur == target);
+                    tt::com_release_safe(cur);
+                    if (eq) { *idx = k; *found = 1; break; }
+                }
             }
+            undo_target.end();
         }
-        if (target && tt_probe_com_iface(target, 3, true)) { tt::AppCall app; target->Release(); }
+        tt::com_release_safe(target);
         return S_OK;
     }
     HRESULT WINAPI GetMany(UINT32 start, UINT32 cap, IInspectable **out, UINT32 *n) override
@@ -2009,32 +2014,37 @@ class NetworkInformationFactory final : public tt::IActivationFactory {
             { tt::AppCall app; hr = endpoints->First(&it); }
             if (hr < 0) return hr;
             if (it && !tt_probe_com_iface(it, 9, true)) {
-                if (tt_probe_com_iface(it, 3, true)) { tt::AppCall app; it->Release(); }
+                tt::com_release_safe(it);
                 return E_INVALIDARG;
             }
             ObjView *view = new (std::nothrow) ObjView(&vv_ep);
-            if (!view) { if (it) { tt::AppCall app; it->Release(); } return E_OUTOFMEMORY; }
+            if (!view) { tt::com_release_safe(it); return E_OUTOFMEMORY; }
             if (it) {
-                BYTE has = 0;
-                for (;;) {
-                    { tt::AppCall app; hr = it->get_HasCurrent(&has); }
-                    if (hr < 0) { { tt::AppCall app; it->Release(); } view->Release(); return hr; }
-                    if (!has) break;
-                    IInspectable *cur = nullptr;
-                    { tt::AppCall app; hr = it->get_Current(&cur); }
-                    if (hr < 0) { { tt::AppCall app; it->Release(); } view->Release(); return hr; }
-                    if (cur) {
-                        if (!tt_probe_com_iface(cur, 3, true)) {
-                            { tt::AppCall app; it->Release(); }
-                            view->Release();
-                            return E_INVALIDARG;
+                static constexpr size_t kMaxEndpointPairs = 65536;
+                tt::UnwindUndo undo_view(view, [](void *p) { static_cast<ObjView *>(p)->Release(); });
+                hr = S_OK;
+                {
+                    tt::UnwindUndo undo_it(it, [](void *p) { tt::com_release_safe(static_cast<IIterator_Obj *>(p)); });
+                    BYTE has = 0;
+                    for (size_t iters = 0;; iters++) {
+                        { tt::AppCall app; hr = it->get_HasCurrent(&has); }
+                        if (hr < 0 || !has) break;
+                        if (iters >= kMaxEndpointPairs) { hr = E_OUTOFMEMORY; break; }
+                        IInspectable *cur = nullptr;
+                        { tt::AppCall app; hr = it->get_Current(&cur); }
+                        if (hr < 0) break;
+                        if (cur) {
+                            if (!tt_probe_com_iface(cur, 3, true)) { hr = E_INVALIDARG; break; }
+                            view->items.push_back(cur);
                         }
-                        view->items.push_back(cur);
+                        { tt::AppCall app; hr = it->MoveNext(&has); }
+                        if (hr < 0) break;
                     }
-                    { tt::AppCall app; hr = it->MoveNext(&has); }
-                    if (hr < 0) { { tt::AppCall app; it->Release(); } view->Release(); return hr; }
+                    undo_it.end();
                 }
-                { tt::AppCall app; it->Release(); }
+                tt::com_release_safe(it);
+                undo_view.end();
+                if (hr < 0) { view->Release(); return hr; }
             }
             *value = view;
             return S_OK;

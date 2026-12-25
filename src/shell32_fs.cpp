@@ -10,7 +10,9 @@
 #include "util/guid.h"
 #include "util/url_pct.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/unwind_undo.h"
 #include "util/readdir.h"
 #include "util/trash.h"
 
@@ -236,18 +238,29 @@ public:
     {
         if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
         *ppv = nullptr;
+        GUID iid;
+        if (!tt_probe_guid_ref(riid, &iid)) return E_POINTER;
         if (pmkToLeft) {
-            if (!tt_mem_readable(pmkToLeft, sizeof(void *))) return E_INVALIDARG;
+            if (!tt_probe_com_slots(pmkToLeft, { 8 })) return E_INVALIDARG;
             IClassActivator_fs *act = nullptr;
-            HRESULT hr = pmkToLeft->BindToObject(pbc, nullptr, IID_IClassActivator_fs, (void **)&act);
+            HRESULT hr;
+            { tt::AppCall app; hr = pmkToLeft->BindToObject(pbc, nullptr, IID_IClassActivator_fs, (void **)&act); }
             if (hr < 0) return hr;
             if (!act) return E_FAIL;
-            hr = act->GetClassObject(clsid_, 23 /* CLSCTX_ALL */, 0, riid, ppv);
-            act->Release();
+            if (!tt_probe_com_slots(act, { 2, 3 })) {
+                tt::com_release_safe(act);
+                return E_FAIL;
+            }
+            {
+                tt::UnwindUndo undo_act(act, [](void *x) { tt::com_release_safe(static_cast<IClassActivator_fs *>(x)); });
+                { tt::AppCall app; hr = act->GetClassObject(clsid_, 23 /* CLSCTX_ALL */, 0, iid, ppv); }
+                undo_act.end();
+            }
+            tt::com_release_safe(act);
             return hr;
         }
         auto fn = TT_BUILTIN_FN("ole32", CoGetClassObject, HRESULT, const GUID *, DWORD, void *, const GUID *, void **);
-        return fn ? fn(&clsid_, 23 /* CLSCTX_ALL */, nullptr, &riid, ppv) : E_FAIL;
+        return fn ? fn(&clsid_, 23 /* CLSCTX_ALL */, nullptr, &iid, ppv) : E_FAIL;
     }
     HRESULT WINAPI BindToStorage(void *, IMoniker_fs *, const GUID &, void **ppv) override
     {
@@ -1329,63 +1342,79 @@ static WINAPI HRESULT tt_SHPropStgCreate(IPropertySetStorage_s32 *psstg, const G
                                          DWORD grfFlags, DWORD grfMode, DWORD dwDisposition,
                                          IPropertyStorage_s32 **ppstg, UINT *puCodePage)
 {
-    if (!psstg || !fmtid || !ppstg || !tt_mem_readable(psstg, sizeof(void *)) ||
+    if (!psstg || !fmtid || !ppstg || !tt_probe_com_slots(psstg, { 3, 4, 5 }) ||
         !tt_mem_readable(fmtid, sizeof(GUID)) || !tt_mem_writable(ppstg, sizeof(*ppstg)))
         return E_INVALIDARG;
     *ppstg = nullptr;
+    if (pclsid && !tt_mem_readable(pclsid, sizeof(GUID))) return E_INVALIDARG;
     if (puCodePage && !tt_mem_writable(puCodePage, sizeof(*puCodePage))) return E_INVALIDARG;
     if (dwDisposition < 1 || dwDisposition > 4) return E_INVALIDARG;
 
-    HRESULT hr = psstg->Open(*fmtid, grfMode, ppstg);
+    GUID fid = *fmtid;
+    IPropertyStorage_s32 *stg = nullptr;
+    HRESULT hr;
+    { tt::AppCall app; hr = psstg->Open(fid, grfMode, &stg); }
     switch (dwDisposition) {
     case 1 /* CREATE_NEW */:
-        if (hr >= 0 && *ppstg) {
-            (*ppstg)->Release();
-            *ppstg = nullptr;
+        if (hr >= 0 && stg) {
+            tt::com_release_safe(stg);
             return (HRESULT)0x80030050 /* STG_E_FILEALREADYEXISTS */;
         }
-        hr = psstg->Create(*fmtid, pclsid, grfFlags, grfMode, ppstg);
+        { tt::AppCall app; hr = psstg->Create(fid, pclsid, grfFlags, grfMode, &stg); }
         break;
     case 2 /* CREATE_ALWAYS */:
-        if (hr >= 0 && *ppstg) {
-            (*ppstg)->Release();
-            *ppstg = nullptr;
-            hr = psstg->Delete(*fmtid);
+        if (hr >= 0 && stg) {
+            tt::com_release_safe(stg);
+            stg = nullptr;
+            { tt::AppCall app; hr = psstg->Delete(fid); }
             if (hr < 0) return hr;
             hr = E_FAIL;
         }
         /* fallthrough */
     case 4 /* OPEN_ALWAYS */:
-        if (hr < 0)
-            hr = psstg->Create(*fmtid, pclsid, grfFlags, grfMode, ppstg);
+        if (hr < 0) { tt::AppCall app; hr = psstg->Create(fid, pclsid, grfFlags, grfMode, &stg); }
         break;
     case 3 /* OPEN_EXISTING */:
         break;
     }
 
-    if (hr >= 0 && *ppstg && puCodePage) {
+    if (hr >= 0 && stg && puCodePage) {
+        if (!tt_probe_com_slots(stg, { 3 })) {
+            tt::com_release_safe(stg);
+            return E_INVALIDARG;
+        }
         PROPSPEC_s32 spec = { 1 /* PRSPEC_PROPID */, { 1 /* PID_CODEPAGE */ } };
         PROPVARIANT pv = {};
-        if ((*ppstg)->ReadMultiple(1, &spec, &pv) == S_OK && pv.vt == VT_I2)
+        HRESULT rhr;
+        {
+            tt::UnwindUndo undo_stg(stg, [](void *x) { tt::com_release_safe(static_cast<IPropertyStorage_s32 *>(x)); });
+            { tt::AppCall app; rhr = stg->ReadMultiple(1, &spec, &pv); }
+            undo_stg.end();
+        }
+        if (rhr == S_OK && pv.vt == VT_I2)
             *puCodePage = (UINT)(USHORT)pv.boolVal;
         else
             *puCodePage = 1200; /* CP_WINUNICODE */
         clear_propvar_fs(&pv);
     }
+    *ppstg = stg;
     return hr;
 }
 
 static WINAPI HRESULT tt_SHPropStgReadMultiple(IPropertyStorage_s32 *pps, UINT uCodePage, ULONG cpspec,
                                                const PROPSPEC_s32 *rgpspec, PROPVARIANT *rgvar)
 {
-    if (!pps || !tt_mem_readable(pps, sizeof(void *)) || (cpspec > 0 && (!rgpspec || !rgvar))) return E_INVALIDARG;
+    if (!pps || !tt_probe_com_slots(pps, { 3, 14 }) || (cpspec > 0 && (!rgpspec || !rgvar))) return E_INVALIDARG;
     STATPROPSETSTG_s32 st = {};
-    HRESULT hr = pps->Stat(&st);
+    HRESULT hr;
+    { tt::AppCall app; hr = pps->Stat(&st); }
     if (hr < 0) return hr;
     if (!uCodePage) {
         PROPSPEC_s32 spec = { 1 /* PRSPEC_PROPID */, { 1 /* PID_CODEPAGE */ } };
         PROPVARIANT pv = {};
-        if (pps->ReadMultiple(1, &spec, &pv) == S_OK && pv.vt == VT_I2)
+        HRESULT rhr;
+        { tt::AppCall app; rhr = pps->ReadMultiple(1, &spec, &pv); }
+        if (rhr == S_OK && pv.vt == VT_I2)
             uCodePage = (UINT)(USHORT)pv.boolVal;
         else
             uCodePage = 1200;
@@ -1396,27 +1425,34 @@ static WINAPI HRESULT tt_SHPropStgReadMultiple(IPropertyStorage_s32 *pps, UINT u
         if (tt::checked_mul((size_t)cpspec, sizeof(PROPVARIANT), &vbytes) && tt_mem_writable(rgvar, vbytes))
             memset(rgvar, 0, vbytes);
     }
-    return pps->ReadMultiple(cpspec, rgpspec, rgvar);
+    { tt::AppCall app; hr = pps->ReadMultiple(cpspec, rgpspec, rgvar); }
+    return hr;
 }
 
 static WINAPI HRESULT tt_SHPropStgWriteMultiple(IPropertyStorage_s32 *pps, UINT *puCodePage, ULONG cpspec,
                                                 const PROPSPEC_s32 *rgpspec, const PROPVARIANT *rgvar, ULONG propidNameFirst)
 {
-    if (!pps || !tt_mem_readable(pps, sizeof(void *)) || (cpspec > 0 && (!rgpspec || !rgvar))) return E_INVALIDARG;
+    if (!pps || !tt_probe_com_slots(pps, { 4, 14 }) || (cpspec > 0 && (!rgpspec || !rgvar))) return E_INVALIDARG;
     if (puCodePage && !tt_mem_writable(puCodePage, sizeof(*puCodePage))) return E_INVALIDARG;
+    bool need_cp = !puCodePage || !*puCodePage;
+    if (need_cp && !tt_probe_com_slots(pps, { 3 })) return E_INVALIDARG;
     STATPROPSETSTG_s32 st = {};
-    HRESULT hr = pps->Stat(&st);
+    HRESULT hr;
+    { tt::AppCall app; hr = pps->Stat(&st); }
     if (hr < 0) return hr;
-    if (!puCodePage || !*puCodePage) {
+    if (need_cp) {
         PROPSPEC_s32 spec = { 1 /* PRSPEC_PROPID */, { 1 /* PID_CODEPAGE */ } };
         PROPVARIANT pv = {};
         UINT cp = 1200;
-        if (pps->ReadMultiple(1, &spec, &pv) == S_OK && pv.vt == VT_I2)
+        HRESULT rhr;
+        { tt::AppCall app; rhr = pps->ReadMultiple(1, &spec, &pv); }
+        if (rhr == S_OK && pv.vt == VT_I2)
             cp = (UINT)(USHORT)pv.boolVal;
         clear_propvar_fs(&pv);
         if (puCodePage) *puCodePage = cp;
     }
-    return pps->WriteMultiple(cpspec, rgpspec, rgvar, propidNameFirst);
+    { tt::AppCall app; hr = pps->WriteMultiple(cpspec, rgpspec, rgvar, propidNameFirst); }
+    return hr;
 }
 
 /* ------------------------------------------------------------------ COM / OLE helpers */

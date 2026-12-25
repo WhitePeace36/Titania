@@ -10,6 +10,8 @@
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/guest_copy.h"
+#include "util/unwind_undo.h"
 
 #include <string.h>
 #include <wctype.h>
@@ -335,8 +337,34 @@ size_t pidl_size(const void *pidl, size_t max)
 }
 Pidl pidl_copy(const void *pidl)
 {
-    size_t n = pidl_size(pidl);
-    return n ? Pidl((const uint8_t *)pidl, (const uint8_t *)pidl + n) : Pidl();
+    const uint8_t *p = (const uint8_t *)pidl;
+    if (!p) return Pidl();
+    Pidl out;
+    uintptr_t ok = 0;
+    auto readable = [&ok](const uint8_t *a, size_t n) {
+        uintptr_t end = (uintptr_t)a + n;
+        if (end <= ok && end >= (uintptr_t)a) return true;
+        if (!can_read(a, n)) return false;
+        ok = ((end - 1) | 4095) + 1;
+        return true;
+    };
+    for (size_t off = 0; off + 2 <= 65536;) {
+        uint16_t cb = 0;
+        if (!readable(p + off, 2) || !tt_peek_copy(&cb, p + off, 2)) return Pidl();
+        if (!cb) {
+            out.push_back(0);
+            out.push_back(0);
+            return out;
+        }
+        if (cb < 2 || off + cb + 2 > 65536 || !readable(p + off, cb)) return Pidl();
+        size_t at = out.size();
+        out.resize(at + cb);
+        if (!tt_peek_copy(&out[at], p + off, cb)) return Pidl();
+        /* Stamp validated cb so concurrent guest writes cannot corrupt snapshot item framing. */
+        memcpy(&out[at], &cb, 2);
+        off += cb;
+    }
+    return Pidl();
 }
 void *pidl_dup(const Pidl &p)
 {
@@ -503,27 +531,31 @@ static void step(Loc &l, const Item &it)
     }
     l.kind = Ns::Invalid;
 }
-Loc walk(Loc l, const void *pidl)
+static Loc walk_buf(Loc l, const uint8_t *p, size_t n)
 {
-    size_t n = pidl_size(pidl);
-    if (!n) l.kind = Ns::Invalid;
-    const uint8_t *p = (const uint8_t *)pidl;
+    if (n < 2) { l.kind = Ns::Invalid; return l; }
     for (size_t off = 0; off + 2 < n && l.kind != Ns::Invalid;) {
         uint16_t cb;
         memcpy(&cb, p + off, 2);
+        if (cb < 2 || cb > n - off) { l.kind = Ns::Invalid; break; }
         step(l, decode(p + off));
         off += cb;
     }
     return l;
 }
-
-static const uint8_t *last_item(const void *pidl)
+Loc walk(Loc l, const void *pidl)
 {
-    const uint8_t *p = (const uint8_t *)pidl, *last = nullptr;
-    size_t n = pidl_size(pidl);
+    Pidl snap = pidl_copy(pidl);
+    return walk_buf(std::move(l), snap.data(), snap.size());
+}
+
+static const uint8_t *last_item_buf(const uint8_t *p, size_t n)
+{
+    const uint8_t *last = nullptr;
     for (size_t off = 0; off + 2 < n;) {
         uint16_t cb;
         memcpy(&cb, p + off, 2);
+        if (cb < 2 || cb > n - off) return nullptr;
         last = p + off;
         off += cb;
     }
@@ -532,7 +564,8 @@ static const uint8_t *last_item(const void *pidl)
 
 wstr last_name(const Loc &l, const void *pidl, DWORD shgdn)
 {
-    const uint8_t *last = last_item(pidl);
+    Pidl snap = pidl_copy(pidl);
+    const uint8_t *last = last_item_buf(snap.data(), snap.size());
     Item it = last ? decode(last) : Item();
     if ((shgdn & (SHGDN_FORPARSING | 0x4000 /* SHGDN_FORADDRESSBAR */)) == (SHGDN_FORPARSING | 0x4000) && it.type == Item::Reg)
         shgdn = SHGDN_INFOLDER;
@@ -663,21 +696,30 @@ static bool bind_find_data(void *pbc, WIN32_FIND_DATAW_s32 &fd)
     { tt::AppCall app; ghr = bc->GetObjectParam(W(u"File System Bind Data"), &u); }
     if (ghr < 0 || !u) return false;
     IFileSystemBindData_s32 *d = nullptr;
-    if (tt_probe_com_slots(u, { 0 }, false)) {
-        tt::AppCall app;
-        u->QueryInterface(IID_IFileSystemBindData_, (void **)&d);
+    {
+        tt::UnwindUndo undo_u(u, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
+        if (tt_probe_com_slots(u, { 0 }, false)) {
+            tt::AppCall app;
+            u->QueryInterface(IID_IFileSystemBindData_, (void **)&d);
+        }
+        undo_u.end();
     }
-    tt::com_release_safe(u);
-    if (!d || !tt_probe_com_slots(d, { 4 }, false)) {
+    {
+        tt::UnwindUndo undo_d(d, [](void *x) { tt::com_release_safe(static_cast<IFileSystemBindData_s32 *>(x)); });
+        tt::com_release_safe(u);
+        if (!d || !tt_probe_com_slots(d, { 4 }, false)) {
+            undo_d.end();
+            tt::com_release_safe(d);
+            return false;
+        }
+        memset(&fd, 0, sizeof fd);
+        HRESULT fhr;
+        { tt::AppCall app; fhr = d->GetFindData(&fd); }
+        undo_d.end();
         tt::com_release_safe(d);
-        return false;
+        if (fhr < 0) memset(&fd, 0, sizeof fd);   /* that the object is there is enough */
+        return true;
     }
-    memset(&fd, 0, sizeof fd);
-    HRESULT fhr;
-    { tt::AppCall app; fhr = d->GetFindData(&fd); }
-    tt::com_release_safe(d);
-    if (fhr < 0) memset(&fd, 0, sizeof fd);   /* that the object is there is enough */
-    return true;
 }
 
 /* an absolute Windows path -> its list; the file must exist unless the bind context describes it */
@@ -714,6 +756,7 @@ static Pidl below(const Pidl &abs, const wstr &dir)
     while (off + 2 < n) {
         uint16_t cb;
         memcpy(&cb, &abs[off], 2);
+        if (cb < 2 || cb > n - off) break;
         step(l, decode(&abs[off]));
         off += cb;
         if (dir.empty() ? l.kind == Ns::Computer : l.kind == Ns::Fs && !icmp(l.path, dir))
@@ -1134,25 +1177,38 @@ public:
     {
         if (!out || !can_write(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
-        size_t n = pidl_size(pidl);
+        GUID iid;
+        if (!tt_probe_guid_ref(riid, &iid)) return E_POINTER;
+        Pidl snap = pidl_copy(pidl);
+        size_t n = snap.size();
         if (n <= 2) return E_INVALIDARG;
         /* a namespace extension on the way: the rest is its business */
         Loc l = loc();
-        const uint8_t *p = (const uint8_t *)pidl;
+        const uint8_t *p = snap.data();
         for (size_t off = 0; off + 2 < n && l.kind != Ns::Invalid;) {
             uint16_t cb;
             memcpy(&cb, p + off, 2);
+            if (cb < 2 || cb > n - off) { l.kind = Ns::Invalid; break; }
             step(l, decode(p + off));
             off += cb;
             if (l.kind != Ns::Virtual || find_virtual(l.guid)) continue;
             Pidl at(p, p + off);
             put_end(at);
             at = pidl_concat(abs(), at.data());
-            if (off + 2 >= n) return bind_registered(l.guid, at, riid, out);
+            if (off + 2 >= n) return bind_registered(l.guid, at, iid, out);
             IShellFolder_s32 *ext = nullptr;
             HRESULT hr = bind_registered(l.guid, at, IID_IShellFolder_s32, (void **)&ext);
             if (hr < 0 || !ext) return hr < 0 ? hr : E_FAIL;
-            { tt::AppCall app; hr = ext->BindToObject(p + off, pbc, riid, out); ext->Release(); }
+            if (!tt_probe_com_slots(ext, { 2, 5 })) {
+                tt::com_release_safe(ext);
+                return E_FAIL;
+            }
+            {
+                tt::UnwindUndo undo_ext(ext, [](void *x) { tt::com_release_safe(static_cast<IShellFolder_s32 *>(x)); });
+                { tt::AppCall app; hr = ext->BindToObject(p + off, pbc, iid, out); }
+                undo_ext.end();
+            }
+            tt::com_release_safe(ext);
             return hr;
         }
         if (l.kind == Ns::Invalid) return E_INVALIDARG;
@@ -1163,13 +1219,13 @@ public:
                 (l.path.size() > 4 && !icmp(l.path.substr(l.path.size() - 4), W(u".htm")))) {
                 is_docobj = true;
             } else {
-                return riid == IID_IUnknown ? E_NOTIMPL : E_FAIL;
+                return iid == IID_IUnknown ? E_NOTIMPL : E_FAIL;
             }
         }
-        Pidl full = pidl_concat(abs(), pidl);
+        Pidl full = pidl_concat(abs(), snap.data());
         auto *f = new (std::nothrow) ShellFolderImpl(std::move(full), is_docobj);
         if (!f) return E_OUTOFMEMORY;
-        HRESULT hr = f->QueryInterface(riid, out);
+        HRESULT hr = f->QueryInterface(iid, out);
         f->Release();
         return hr;
     }
@@ -1180,18 +1236,19 @@ public:
 
     HRESULT WINAPI CompareIDs(LPARAM lparam, const void *a, const void *b) override
     {
-        size_t na = pidl_size(a), nb = pidl_size(b);
-        if (!na || !nb) return E_INVALIDARG;
+        Pidl sa = pidl_copy(a), sb = pidl_copy(b);
+        if (sa.empty() || sb.empty()) return E_INVALIDARG;
         if ((lparam & 0xFFFF) >= (LPARAM)(sizeof columns / sizeof *columns) && !(lparam & 0x10000000)) return E_INVALIDARG;
-        const uint8_t *x = (const uint8_t *)a, *y = (const uint8_t *)b;
+        size_t ox = 0, oy = 0;
         int r = 0;
-        for (;;) {
+        while (ox + 2 <= sa.size() && oy + 2 <= sb.size()) {
             uint16_t cx, cy;
-            memcpy(&cx, x, 2); memcpy(&cy, y, 2);
+            memcpy(&cx, &sa[ox], 2); memcpy(&cy, &sb[oy], 2);
             /* the Desktop (an empty list in the desktop folder) sorts after every other item */
-            if (!cx || !cy) { r = (cx ? 1 : cy ? -1 : 0) * (x == a && abs().size() == 2 ? -1 : 1); break; }
-            if ((r = item_compare(x, y)) != 0) break;
-            x += cx; y += cy;
+            if (!cx || !cy) { r = (cx ? 1 : cy ? -1 : 0) * (ox == 0 && abs().size() == 2 ? -1 : 1); break; }
+            if (cx < 2 || cx > sa.size() - ox || cy < 2 || cy > sb.size() - oy) break;
+            if ((r = item_compare(&sa[ox], &sb[oy])) != 0) break;
+            ox += cx; oy += cy;
         }
         return (HRESULT)(USHORT)(r < 0 ? -1 : r > 0);
     }
@@ -1200,12 +1257,14 @@ public:
     {
         if (!out || !can_write(out, sizeof(*out))) return E_INVALIDARG;
         *out = nullptr;
-        if (riid == IID_IShellView_) {
+        GUID iid;
+        if (!tt_probe_guid_ref(riid, &iid)) return E_POINTER;
+        if (iid == IID_IShellView_) {
             struct { UINT size; IShellFolder_s32 *psf; void *outer, *cb; } c = { sizeof c, this, nullptr, nullptr };
             auto fn = TT_BUILTIN_FN("shell32", SHCreateShellFolderView, HRESULT, const void *, void **);
             return fn ? fn(&c, out) : E_FAIL;
         }
-        if (is_menu(riid)) return context_menu(hwnd, 0, nullptr, riid, out);
+        if (is_menu(iid)) return context_menu(hwnd, 0, nullptr, iid, out);
         return E_NOINTERFACE;
     }
 
@@ -1216,19 +1275,20 @@ public:
         DWORD want = *inout, all = ~0u;
         if (!n) all = loc().kind == Ns::Computer ? attributes(loc(), want) & want & ~SFGAO_CANLINK : attributes(loc(), want) & want;
         for (UINT i = 0; i < n; i++) {
-            Loc l = child(pidls[i]);
-            if (l.kind == Ns::Invalid || (loc().kind == Ns::Computer && pidl_size(pidls[i]) <= 2)) return E_INVALIDARG;
+            Pidl snap = pidl_copy(pidls[i]);
+            Loc l = walk_buf(loc(), snap.data(), snap.size());
+            if (l.kind == Ns::Invalid || (loc().kind == Ns::Computer && snap.size() <= 2)) return E_INVALIDARG;
             if ((want & SFGAO_VALIDATE) && l.kind == Ns::Fs && file_attrs(l.path) == NO_ATTRS) return HR_FILE_NOT_FOUND;
             if (loc().kind == Ns::Virtual && loc().guid == CLSID_ControlPanel_ && l.kind == Ns::Fs) {
                 all &= (!l.file && (want & SFGAO_VALIDATE)) ? SFGAO_VALIDATE : want & SFGAO_CANLINK;
                 continue;
             }
             /* Multi-level PIDL: IShellFolder::GetAttributesOf inspects the first child item on Windows */
-            bool simple = last_item(pidls[i]) == pidls[i];
+            bool simple = last_item_buf(snap.data(), snap.size()) == snap.data();
             Loc attr_loc = l;
-            if (!simple && pidl_size(pidls[i]) > 2) {
+            if (!simple && snap.size() > 2) {
                 attr_loc = loc();
-                step(attr_loc, decode((const uint8_t *)pidls[i]));
+                step(attr_loc, decode(snap.data()));
             }
             all &= n > 1 ? attributes(attr_loc, want) : simple ? answer(l, want) : attributes(attr_loc, want) & want;
         }
@@ -1245,18 +1305,20 @@ public:
     {
         if (!out || !can_write(out, sizeof(*out))) return E_INVALIDARG;
         *out = nullptr;
-        if (n ? !valid_array(n, pidls) : !is_menu(riid)) return E_INVALIDARG;
-        if (is_menu(riid)) return context_menu(hwnd, n, pidls, riid, out);
-        if (riid == IID_IDataObject_s32) {
+        GUID iid;
+        if (!tt_probe_guid_ref(riid, &iid)) return E_POINTER;
+        if (n ? !valid_array(n, pidls) : !is_menu(iid)) return E_INVALIDARG;
+        if (is_menu(iid)) return context_menu(hwnd, n, pidls, iid, out);
+        if (iid == IID_IDataObject_s32) {
             auto fn = TT_BUILTIN_FN("shell32", SHCreateDataObject, HRESULT, const void *, UINT, const void **, tt::IUnknown *, const GUID *, void **);
-            return fn ? fn(abs().data(), n, pidls, nullptr, &riid, out) : E_FAIL;
+            return fn ? fn(abs().data(), n, pidls, nullptr, &iid, out) : E_FAIL;
         }
-        if ((riid == IID_IExtractIconW_sf || riid == IID_IExtractIconA_sf) && n == 1) {
+        if ((iid == IID_IExtractIconW_sf || iid == IID_IExtractIconA_sf) && n == 1) {
             Loc l = child(pidls[0]);
             wstr path;
             if (!l.fs_path(path)) path = W(u"shell32.dll");
             auto fn = TT_BUILTIN_FN("shell32", SHCreateFileExtractIconW, HRESULT, const WCHAR *, DWORD, const GUID *, void **);
-            return fn ? fn(path.c_str(), (l.kind == Ns::Fs && !l.file) ? 0x10u : 0x80u, &riid, out) : E_FAIL;
+            return fn ? fn(path.c_str(), (l.kind == Ns::Fs && !l.file) ? 0x10u : 0x80u, &iid, out) : E_FAIL;
         }
         return E_NOINTERFACE;
     }
@@ -1264,23 +1326,24 @@ public:
     HRESULT WINAPI GetDisplayNameOf(const void *pidl, DWORD flags, STRRET_s32 *out) override
     {
         if (!out || !can_write(out, sizeof(*out))) return E_INVALIDARG;
-        size_t n = pidl_size(pidl);
-        if (!n) return E_INVALIDARG;
-        Loc l = child(pidl);
+        Pidl snap = pidl_copy(pidl);
+        if (snap.empty()) return E_INVALIDARG;
+        Loc l = walk_buf(loc(), snap.data(), snap.size());
         if (l.kind == Ns::Invalid) return E_INVALIDARG;
         /* more than one item: for filesystem items, the name that leads there from here is the whole path */
-        if (l.kind == Ns::Fs && n > 2 && last_item(pidl) != pidl && (flags & SHGDN_FORPARSING)) flags &= ~SHGDN_INFOLDER;
-        wstr s = last_name(l, n > 2 ? pidl : abs().data(), flags);
+        if (l.kind == Ns::Fs && snap.size() > 2 && last_item_buf(snap.data(), snap.size()) != snap.data() && (flags & SHGDN_FORPARSING)) flags &= ~SHGDN_INFOLDER;
+        wstr s = last_name(l, snap.size() > 2 ? snap.data() : abs().data(), flags);
         return dup_text(s, out) ? S_OK : E_OUTOFMEMORY;
     }
 
     HRESULT WINAPI SetNameOf(HWND, const void *pidl, const WCHAR *name, DWORD, void **out) override
     {
         if (out && can_write(out, sizeof(*out))) *out = nullptr;
-        size_t len = 0, n = pidl_size(pidl);
-        if (n <= 2 || !name || !tt_safe_wcsnlen(name, 256, &len) || !len || len > 255) return E_INVALIDARG;
+        size_t len = 0;
+        Pidl snap = pidl_copy(pidl);
+        if (snap.size() <= 2 || !name || !tt_safe_wcsnlen(name, 256, &len) || !len || len > 255) return E_INVALIDARG;
         wstr nn(name, len);
-        Loc l = child(pidl);
+        Loc l = walk_buf(loc(), snap.data(), snap.size());
         /* only a file or folder by its own name: the Documents item's path is the folder of the user's data */
         if (l.kind != Ns::Fs || !l.file) return E_FAIL;
         bool control = false;
@@ -1298,8 +1361,9 @@ public:
         }
         if (out && can_write(out, sizeof(*out))) {
             /* same parent, new last item */
-            const uint8_t *p = (const uint8_t *)pidl;
-            Pidl r(p, last_item(pidl)), leaf = pidl_for_path(to), f = last_of(leaf);
+            const uint8_t *sb = snap.data();
+            const uint8_t *last = last_item_buf(sb, snap.size());
+            Pidl r(sb, last ? last : sb), leaf = pidl_for_path(to), f = last_of(leaf);
             if (f.empty()) return S_OK;
             r.insert(r.end(), f.begin(), f.end());
             if (!(*out = pidl_dup(r))) return E_OUTOFMEMORY;
@@ -1335,10 +1399,10 @@ public:
         d->width = columns[i].width;
         wstr s = W(columns[i].title);
         if (pidl) {
-            size_t n = pidl_size(pidl);
-            Loc l = n > 2 ? child(pidl) : Loc{ .kind = Ns::Invalid };
+            Pidl snap = pidl_copy(pidl);
+            Loc l = snap.size() > 2 ? walk_buf(loc(), snap.data(), snap.size()) : Loc{ .kind = Ns::Invalid };
             if (l.kind == Ns::Invalid) return E_INVALIDARG;
-            s = detail(l, pidl, i);
+            s = detail(l, snap.data(), i);
         }
         return dup_text(s, &d->str) ? S_OK : E_OUTOFMEMORY;
     }
@@ -1363,7 +1427,7 @@ private:
     static bool is_menu(const GUID &riid) { return riid == IID_IContextMenu_ || riid == IID_IContextMenu2_ || riid == IID_IContextMenu3_; }
     static Pidl last_of(const Pidl &p)
     {
-        const uint8_t *l = last_item(p.data());
+        const uint8_t *l = last_item_buf(p.data(), p.size());
         return l ? Pidl(l, p.data() + p.size()) : Pidl();
     }
     HRESULT context_menu(HWND hwnd, UINT n, const void **pidls, const GUID &riid, void **out)
@@ -1380,9 +1444,17 @@ private:
         IPersistFolder_s32 *pf = nullptr;
         HRESULT hr = create ? create(&clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &IID_IPersistFolder_s32, (void **)&pf) : E_FAIL;
         if (hr < 0 || !pf) return hr < 0 ? hr : E_FAIL;
-        { tt::AppCall app; hr = pf->Initialize(full.data()); }
-        if (hr >= 0) { tt::AppCall app; hr = pf->QueryInterface(riid, out); }
-        { tt::AppCall app; pf->Release(); }
+        if (!tt_probe_com_slots(pf, { 0, 2, 4 })) {
+            tt::com_release_safe(pf);
+            return E_FAIL;
+        }
+        {
+            tt::UnwindUndo undo_pf(pf, [](void *x) { tt::com_release_safe(static_cast<IPersistFolder_s32 *>(x)); });
+            { tt::AppCall app; hr = pf->Initialize(full.data()); }
+            if (hr >= 0) { tt::AppCall app; hr = pf->QueryInterface(riid, out); }
+            undo_pf.end();
+        }
+        tt::com_release_safe(pf);
         return hr;
     }
     wstr detail(const Loc &l, const void *pidl, UINT i) const
@@ -1415,8 +1487,9 @@ private:
 
 HRESULT WINAPI ShellFolderImpl::GetDetailsEx(const void *pidl, const PROPERTYKEY *key, void *pv)
 {
-    if (!pidl_size(pidl) || !key || !pv || !can_read(key, 20) || !can_write(pv, sizeof(void *) == 8 ? 24 : 16 /* VARIANT */)) return E_INVALIDARG;
-    Pidl full = pidl_concat(abs(), pidl);
+    Pidl snap = pidl_copy(pidl);
+    if (snap.empty() || !key || !pv || !can_read(key, 20) || !can_write(pv, sizeof(void *) == 8 ? 24 : 16 /* VARIANT */)) return E_INVALIDARG;
+    Pidl full = pidl_concat(abs(), snap.data());
     auto make = TT_BUILTIN_FN("shell32", SHCreateItemFromIDList, HRESULT, const void *, const GUID *, void **);
     auto conv = TT_BUILTIN_FN("propsys", PropVariantToVariant, HRESULT, const PROPVARIANT *, void *);
     auto clear = TT_BUILTIN_FN("ole32", PropVariantClear, HRESULT, PROPVARIANT *);
@@ -1424,10 +1497,14 @@ HRESULT WINAPI ShellFolderImpl::GetDetailsEx(const void *pidl, const PROPERTYKEY
     HRESULT hr = make && conv && clear ? make(full.data(), &IID_IShellItem2_s32, (void **)&item) : E_FAIL;
     if (hr < 0 || !item) return hr < 0 ? hr : E_FAIL;
     PROPVARIANT v = {};
-    { tt::AppCall app; hr = item->GetProperty(key, &v); }
+    {
+        tt::UnwindUndo undo_item(item, [](void *x) { tt::com_release_safe(static_cast<IShellItem2_s32 *>(x)); });
+        { tt::AppCall app; hr = item->GetProperty(key, &v); }
+        undo_item.end();
+    }
     if (hr >= 0) hr = conv(&v, pv);
     clear(&v);
-    { tt::AppCall app; item->Release(); }
+    tt::com_release_safe(item);
     return hr;
 }
 

@@ -5,6 +5,7 @@
  */
 #include "winrt.h"
 #include "util/unwind_undo.h"
+#include "util/code_ptr.h"
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
@@ -223,7 +224,7 @@ static WINAPI HRESULT tt_RoRegisterActivationFactories(HSTRING *ids, get_factory
     std::vector<get_factory_t> fn_copy(n);
     names.reserve(n);
     for (uint32_t i = 0; i < n; i++) {
-        if (!ids[i] || !fns[i] || !tt_mem_readable((const void *)fns[i], 1)) return E_INVALIDARG;
+        if (!ids[i] || !fns[i] || !tt_code_callable((const void *)fns[i])) return E_INVALIDARG;
         uint32_t slen = 0;
         const WCHAR *sbuf = tt_hstring_buffer(ids[i], &slen);
         if (!sbuf || !slen) return E_INVALIDARG;
@@ -724,7 +725,7 @@ HRESULT type_sig(SigCtx &c, std::string &out)
     for (auto &f : fundamentals) if (name == f.name) { out = f.sig; return S_OK; }
     if (!c.loc || !tt_mem_readable(c.loc, sizeof(*c.loc)) || !c.loc->vt ||
         !tt_mem_readable(c.loc->vt, sizeof(*c.loc->vt)) || !c.loc->vt->Locate ||
-        !tt_mem_readable((const void *)c.loc->vt->Locate, 1))
+        !tt_code_callable((const void *)c.loc->vt->Locate))
         return E_INVALIDARG;
     RoBuilder b; b.vt = &rb_vtbl;
     PendingDefault pd, *saved;

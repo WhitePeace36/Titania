@@ -13541,3 +13541,12 @@ src/oleaut32.cpp                     ^test_h13_w8b_ole_aut_1440\b
 src/oleaut32_ext.cpp                 ^test_h13_w8b_ole_aut_1440\b
 src/oleaut32_typelib.cpp             ^test_h13_w8b_ole_aut_1440\b
 tests/test_h13_w8b_ole_aut_1440.c    ^test_h13_w8b_ole_aut_1440\b
+# test_h13_w8c_sh_wrt_1440: Hunt-13 Wave 8C (H13O-2, H13O-6, H13O-9, H13O-15, H13O-16, H13O-17, H13O-18)
+src/shell32_folder.cpp               ^test_h13_w8c_sh_wrt_1440\b
+src/shell32_fs.cpp                   ^test_h13_w8c_sh_wrt_1440\b
+src/shell32_menu.cpp                 ^test_h13_w8c_sh_wrt_1440\b
+src/shlwapi_stream.cpp               ^test_h13_w8c_sh_wrt_1440\b
+src/winrt.cpp                        ^test_h13_w8c_sh_wrt_1440\b
+src/winrt_net.cpp                    ^test_h13_w8c_sh_wrt_1440\b
+src/winrt_classes_ext.cpp            ^test_h13_w8c_sh_wrt_1440\b
+tests/test_h13_w8c_sh_wrt_1440.c     ^test_h13_w8c_sh_wrt_1440\b
