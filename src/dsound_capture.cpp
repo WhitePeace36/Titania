@@ -91,37 +91,39 @@ public:
         bool rests = true;   /* until Start, the last Release or the end of the device */
         for (tt_own_thread own;;) {
             if (k32().WaitForMultipleObjects(2, hs, FALSE, keep.active() ? 10 : rests ? INFINITE : 100) == 0) break;
-            bool need_stop = false, lost = false;
+            bool lost = false;
             HANDLE hs_out[64];
             unsigned n_out = 0;
-            pthread_mutex_lock(&lock);
-            for (;;) {
-                BYTE *d = nullptr;
-                UINT32 n = 0;
-                DWORD f = 0;
-                HRESULT hr = cap->GetBuffer(&d, &n, &f, nullptr, nullptr);
-                lost = hr == tt::AUDIO_DEVICE_LOST;
-                if (hr != S_OK || !n) break;
-                if (capturing) store(d, n * block, f & 0x2 /* AUDCLNT_BUFFERFLAGS_SILENT */);
-                cap->ReleaseBuffer(n);
-                /* Non-looping capture ended: stop WASAPI after ReleaseBuffer so Reset() sees no pending packet */
-                if (!capturing && running) { need_stop = true; break; }
-            }
-            if (!need_stop) n_out = take_pend_locked(hs_out);
-            rests = !running;
-            pthread_mutex_unlock(&lock);
-            if (need_stop) {
+            {
+                /* Serialize capture drain against Stop()'s Reset() in ctrl_lock -> lock order (H13A-5) */
                 tt::ScopedLock cl_guard(ctrl_lock);
-                IAudioClient_ *cl = nullptr;
+                IAudioClient_ *cl_stop = nullptr;
                 {
                     tt::ScopedLock l(lock);
-                    if (!capturing && running) cl = client;
+                    for (;;) {
+                        BYTE *d = nullptr;
+                        UINT32 n = 0;
+                        DWORD f = 0;
+                        HRESULT hr = cap->GetBuffer(&d, &n, &f, nullptr, nullptr);
+                        lost = hr == tt::AUDIO_DEVICE_LOST;
+                        if (hr != S_OK || !n) break;
+                        if (capturing) store(d, n * block, f & 0x2 /* AUDCLNT_BUFFERFLAGS_SILENT */);
+                        cap->ReleaseBuffer(n);
+                        /* Non-looping capture ended: stop WASAPI after ReleaseBuffer so Reset() sees no pending packet */
+                        if (!capturing && running) { cl_stop = client; break; }
+                    }
+                    if (!cl_stop) {
+                        n_out = take_pend_locked(hs_out);
+                        rests = !running;
+                    }
                 }
-                if (cl) { cl->Stop(); cl->Reset(); }
-                {
+                if (cl_stop) {
+                    cl_stop->Stop();
+                    cl_stop->Reset();
                     tt::ScopedLock l(lock);
-                    if (cl) running = false;
+                    running = false;
                     n_out = take_pend_locked(hs_out);
+                    rests = !running;
                 }
             }
             for (unsigned i = 0; i < n_out; i++) k32().SetEvent(hs_out[i]);

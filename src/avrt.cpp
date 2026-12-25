@@ -16,6 +16,9 @@
  */
 #include "titania.h"
 #include "util/reg_internal.h"
+#include "util/guest_raise.h"
+#include "util/random.h"
+#include "util/unwind_undo.h"
 #include "com.h"
 #include "mmcss.h"
 #include <errno.h>
@@ -144,9 +147,13 @@ std::u16string lower(const WCHAR *s)
 
 HANDLE set_characteristics(const WCHAR *name, const Task &t, DWORD *index)
 {
-    DWORD idx = *index;   /* the program's memory: read and written without mm_lock */
+    DWORD idx = 0;
+    tt_guest_read(&idx, index, sizeof(idx));   /* the program's memory: read and written without mm_lock */
     bool fresh = !idx;
-    Entry *e = new Entry;
+    /* verify *index writability before inserting into handles so RO faults raise C0000005 (SNDT-5) with zero leaks (H13A-14) */
+    if (fresh) tt_guest_touch(index, sizeof(*index));
+    Entry *e = new (std::nothrow) Entry;
+    if (!e) { tt_set_last_error(ERR_OUTOFMEMORY); return nullptr; }
     e->tid = gettid_();
     e->task = t;
     e->key = lower(name);
@@ -220,7 +227,9 @@ static WINAPI HANDLE tt_AvSetMmThreadCharacteristicsA(LPCSTR name, DWORD *index)
     if (!name) return tt_AvSetMmThreadCharacteristicsW(nullptr, index);
     WCHAR *w = to_wide(name);
     if (!w) { tt_set_last_error(ERR_OUTOFMEMORY); return nullptr; }
+    tt::UnwindUndo w_undo(w, free);
     HANDLE h = tt_AvSetMmThreadCharacteristicsW(w, index);
+    w_undo.end();
     free(w);
     return h;
 }
@@ -238,7 +247,9 @@ static WINAPI HANDLE tt_AvSetMmMaxThreadCharacteristicsA(LPCSTR first, LPCSTR se
 {
     WCHAR *a = first ? to_wide(first) : nullptr, *b = second ? to_wide(second) : nullptr;
     if ((first && !a) || (second && !b)) { free(a); free(b); tt_set_last_error(ERR_OUTOFMEMORY); return nullptr; }
+    tt::UnwindUndo a_undo(a, free), b_undo(b, free);
     HANDLE h = tt_AvSetMmMaxThreadCharacteristicsW(a, b, index);
+    b_undo.end(); a_undo.end();
     free(a); free(b);
     return h;
 }
@@ -445,7 +456,7 @@ BOOL to_create(HANDLE * ctx, const int64_t * period, GUID *id, const int64_t * t
         to_init();
         if (g_id == null_guid) {
             do {
-                if (syscall(SYS_getrandom, &g_id, sizeof g_id, 0) != (long)sizeof g_id) { tt_set_last_error(ERR_OUTOFMEMORY); return FALSE; }
+                if (!tt_getrandom_full(&g_id, sizeof g_id, 0)) { tt_set_last_error(ERR_OUTOFMEMORY); return FALSE; }
                 g_id.d3 = (uint16_t)((g_id.d3 & 0x0FFF) | 0x4000);   /* a version 4 GUID */
                 g_id.d4[0] = (uint8_t)((g_id.d4[0] & 0x3F) | 0x80);
             } while (to_group(g_id));
@@ -494,7 +505,9 @@ static WINAPI BOOL tt_AvRtCreateThreadOrderingGroupExA(HANDLE * ctx, const int64
 {
     WCHAR *w = task ? to_wide(task) : nullptr;
     if (task && !w) { tt_set_last_error(ERR_OUTOFMEMORY); return FALSE; }
+    tt::UnwindUndo w_undo(w, free);
     BOOL r = to_create(ctx, period, id, timeout, w);
+    w_undo.end();
     free(w);
     return r;
 }

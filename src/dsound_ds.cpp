@@ -42,7 +42,7 @@ template <class F> HRESULT Buffer3D::set(DWORD apply, F f)
     Buffer *b = o_;
     DsGuard l(b->dev->lock);
     f(b->pend3d);
-    if (apply == DS3D_IMMEDIATE) { f(b->cur3d); b->recalc(); }
+    if (apply == DS3D_IMMEDIATE) { f(b->cur3d); b->stale3d = true; }
     else b->dirty3d = true;
     return DS_OK_;
 }
@@ -72,7 +72,7 @@ HRESULT WINAPI Buffer3D::GetMode(DWORD *m) { if (!m || !tt_mem_writable(m, sizeo
 HRESULT WINAPI Buffer3D::GetPosition(D3DVECTOR *v) { if (!v || !tt_mem_writable(v, sizeof(*v))) return DSERR_INVALIDPARAM; GET3D(*v = B.vPosition); return DS_OK_; }
 HRESULT WINAPI Buffer3D::GetVelocity(D3DVECTOR *v) { if (!v || !tt_mem_writable(v, sizeof(*v))) return DSERR_INVALIDPARAM; GET3D(*v = B.vVelocity); return DS_OK_; }
 #undef GET3D
-bool params3d_ok(const DS3DBUFFER &p)
+static inline bool params3d_ok(const DS3DBUFFER &p)
 {
     return p.dwInsideConeAngle <= 360 && p.dwOutsideConeAngle <= 360 && p.dwInsideConeAngle <= p.dwOutsideConeAngle &&
            p.lConeOutsideVolume >= DSBVOLUME_MIN && p.lConeOutsideVolume <= DSBVOLUME_MAX && p.flMinDistance > 0 &&
@@ -134,8 +134,10 @@ template <class F> HRESULT Listener3D::set(DWORD apply, F f)
     Device *d = o_->dev;
     DsGuard l(d->lock);
     f(d->lis.pend);
-    if (apply == DS3D_IMMEDIATE) { f(d->lis.cur); d->recalc_3d_all(); }
-    else d->lis.dirty = true;
+    if (apply == DS3D_IMMEDIATE) {
+        f(d->lis.cur);
+        for (Buffer *b : d->buffers) if (b->flags & DSBCAPS_CTRL3D) b->stale3d = true;
+    } else d->lis.dirty = true;
     return DS_OK_;
 }
 #define GETL(expr) do { DS3DLISTENER L; { DsGuard l(o_->dev->lock); L = o_->dev->lis.pend; } expr; } while (0)
@@ -157,12 +159,18 @@ HRESULT WINAPI Listener3D::GetPosition(D3DVECTOR *v) { if (!v || !tt_mem_writabl
 HRESULT WINAPI Listener3D::GetRolloffFactor(float *f) { if (!f || !tt_mem_writable(f, sizeof(*f))) return DSERR_INVALIDPARAM; GETL(*f = L.flRolloffFactor); return DS_OK_; }
 HRESULT WINAPI Listener3D::GetVelocity(D3DVECTOR *v) { if (!v || !tt_mem_writable(v, sizeof(*v))) return DSERR_INVALIDPARAM; GETL(*v = L.vVelocity); return DS_OK_; }
 #undef GETL
-bool orient_ok(const D3DVECTOR &f, const D3DVECTOR &t)
+static inline bool orient_ok(const D3DVECTOR &f, const D3DVECTOR &t)
 {
-    V3 a = v3(f), b = v3(t);
-    return vec_ok(a.x, a.y, a.z) && vec_ok(b.x, b.y, b.z) && len(a) > 0 && len(b) > 0 && len(cross(a, b)) > 1e-6f * len(a) * len(b);
+    if (!vec_ok(f.x, f.y, f.z) || !vec_ok(t.x, t.y, t.z)) return false;
+    double da = (double)f.x * f.x + (double)f.y * f.y + (double)f.z * f.z;
+    double db = (double)t.x * t.x + (double)t.y * t.y + (double)t.z * t.z;
+    if (!(da > 0.0 && db > 0.0)) return false;
+    double cx = (double)f.y * t.z - (double)f.z * t.y;
+    double cy = (double)f.z * t.x - (double)f.x * t.z;
+    double cz = (double)f.x * t.y - (double)f.y * t.x;
+    return cx * cx + cy * cy + cz * cz > 1e-12 * da * db;
 }
-bool listener_ok(const DS3DLISTENER &l)
+static inline bool listener_ok(const DS3DLISTENER &l)
 {
     return l.flDistanceFactor > 0 && l.flRolloffFactor >= 0 && l.flRolloffFactor <= 10 && l.flDopplerFactor >= 0 && l.flDopplerFactor <= 10 &&
            vec_ok(l.vPosition.x, l.vPosition.y, l.vPosition.z) && vec_ok(l.vVelocity.x, l.vVelocity.y, l.vVelocity.z) &&
@@ -184,7 +192,7 @@ HRESULT WINAPI Listener3D::SetDopplerFactor(float f, DWORD apply)
     if (!(f >= 0 && f <= 10)) return DSERR_INVALIDPARAM;
     return set(apply, [&](DS3DLISTENER &l) { l.flDopplerFactor = f; });
 }
-HRESULT WINAPI Listener3D::SetOrientation(float xf, float yf, float zf, float xt, float yt, float zt, DWORD apply)
+HRESULT WINAPI TT_NOSP Listener3D::SetOrientation(float xf, float yf, float zf, float xt, float yt, float zt, DWORD apply)
 {
     D3DVECTOR f = { xf, yf, zf }, t = { xt, yt, zt };
     if (!orient_ok(f, t)) return DSERR_INVALIDPARAM;
@@ -213,7 +221,7 @@ HRESULT WINAPI Listener3D::CommitDeferredSettings()
     if (all) { d->lis.cur = d->lis.pend; d->lis.dirty = false; }
     for (Buffer *b : d->buffers) {
         if (!(b->flags & DSBCAPS_CTRL3D)) continue;
-        if (b->dirty3d) { b->cur3d = b->pend3d; b->dirty3d = false; b->recalc(); }
+        if (b->dirty3d) { b->cur3d = b->pend3d; b->dirty3d = false; b->stale3d = true; }
         else if (all) b->stale3d = true;
     }
     return DS_OK_;

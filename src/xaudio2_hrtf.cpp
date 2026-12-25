@@ -6,6 +6,10 @@
 #include "util/com_alloc.h"
 #include <new>
 
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+
 namespace tt_xa2 {
 
 struct HrtfPosition { float x, y, z; };
@@ -54,7 +58,7 @@ private:
     bool locked_ = false, primed_ = false;
     float ring_[RING] = {};
     unsigned wpos_ = 0;
-    Ear ear_[2];
+    Ear ear_[2], target_[2];
     std::vector<float> comb_[COMBS];
     unsigned comb_len_[COMBS] = {}, comb_pos_[COMBS] = {};
     float comb_lp_[COMBS] = {};
@@ -135,7 +139,7 @@ public:
     {
         tt::ScopedLock l(lock_);
         f(pending_);
-        dirty_ = true;
+        __atomic_store_n(&dirty_, true, __ATOMIC_RELEASE);
         return S_OK;
     }
 
@@ -192,9 +196,10 @@ public:
         {   /* not real time: the current parameters and the room for this rate, before the first Process */
             tt::ScopedLock l(lock_);
             cur_ = pending_;
-            dirty_ = false;
+            __atomic_store_n(&dirty_, false, __ATOMIC_RELEASE);
         }
         tune_room(cur_.env);
+        targets(cur_, target_);
         locked_ = true;
         Reset();
         return S_OK;
@@ -210,26 +215,25 @@ public:
     }
     UINT32 WINAPI CalcInputFrames(UINT32 n) override { return n; }
     UINT32 WINAPI CalcOutputFrames(UINT32 n) override { return n; }
-    void WINAPI Process(UINT32, const XAPO_PROCESS_BUFFER_PARAMETERS *in, UINT32, XAPO_PROCESS_BUFFER_PARAMETERS *out, BOOL enabled) override
+    WINAPI __attribute__((noinline, cold)) void sync_params_slow()
     {
-        if (!in || !out || !out->pBuffer) return;
-        UINT32 n = in->ValidFrameCount;
-        const float *s = in->BufferFlags == 1 /* XAPO_BUFFER_VALID */ ? (const float *)in->pBuffer : nullptr;
-        float *o = (float *)out->pBuffer;
-        out->ValidFrameCount = n;
-        out->BufferFlags = 1;
-        if (!enabled || !locked_) {   /* the dry source on both ears */
-            for (UINT32 i = 0; i < n; i++) o[2 * i] = o[2 * i + 1] = s ? s[i] : 0.0f;
-            return;
-        }
-        if (pthread_mutex_trylock(&lock_) == 0) {   /* never wait for the app here: a busy lock keeps the last parameters */
-            bool changed = dirty_;
-            if (changed) { cur_ = pending_; dirty_ = false; }
+        /* never wait for the app on the RT audio thread: a busy lock keeps the last parameters */
+        if (pthread_mutex_trylock(&lock_) == 0) {
+            bool changed = __atomic_load_n(&dirty_, __ATOMIC_RELAXED);
+            if (changed) {
+                cur_ = pending_;
+                __atomic_store_n(&dirty_, false, __ATOMIC_RELEASE);
+            }
             pthread_mutex_unlock(&lock_);
-            if (changed) tune_room(cur_.env);
+            if (changed) {
+                tune_room(cur_.env);
+                targets(cur_, target_);
+            }
         }
-        Ear t[2];
-        targets(cur_, t);
+    }
+    WINAPI TT_NOSP __attribute__((noinline)) void render_frames(const float *s, float *o, UINT32 n)
+    {
+        const Ear *t = target_;
         if (!primed_) { for (int e = 0; e < 2; e++) { ear_[e].delay = t[e].delay; ear_[e].gain = t[e].gain; } primed_ = true; }
         static const float fb[4] = { 0.55f, 0.7f, 0.8f, 0 }, wet[4] = { 0.10f, 0.16f, 0.22f, 0 };
         float rfb = fb[cur_.env], rwet = wet[cur_.env] * 0.5f;
@@ -256,7 +260,9 @@ public:
                 float l = 0, r = 0;
                 for (int c = 0; c < COMBS; c++) {
                     if (comb_pos_[c] >= comb_[c].size()) comb_pos_[c] = 0;
-                    float &cell = comb_[c][comb_pos_[c]], y = cell;
+                    float *cb = comb_[c].data();
+                    if (!cb) continue;
+                    float &cell = cb[comb_pos_[c]], y = cell;
                     comb_lp_[c] = y * 0.7f + comb_lp_[c] * 0.3f;   /* damping */
                     float w = room_in + comb_lp_[c] * rfb;
                     cell = fabsf(w) < 1e-15f ? 0.0f : w;   /* no denormals while the tail dies away */
@@ -270,6 +276,21 @@ public:
         /* denormal guard for the filters and combs during silence */
         for (Ear &e : ear_) { if (fabsf(e.y1) < 1e-20f) e.y1 = 0; }
         for (int c = 0; c < COMBS; c++) if (fabsf(comb_lp_[c]) < 1e-20f) comb_lp_[c] = 0;
+    }
+    void WINAPI TT_NOSP Process(UINT32, const XAPO_PROCESS_BUFFER_PARAMETERS *in, UINT32, XAPO_PROCESS_BUFFER_PARAMETERS *out, BOOL enabled) override
+    {
+        if (!in || !out || !out->pBuffer) return;
+        UINT32 n = in->ValidFrameCount;
+        const float *s = in->BufferFlags == 1 /* XAPO_BUFFER_VALID */ ? (const float *)in->pBuffer : nullptr;
+        float *o = (float *)out->pBuffer;
+        out->ValidFrameCount = n;
+        out->BufferFlags = 1;
+        if (!enabled || !locked_) {   /* the dry source on both ears */
+            for (UINT32 i = 0; i < n; i++) o[2 * i] = o[2 * i + 1] = s ? s[i] : 0.0f;
+            return;
+        }
+        if (__builtin_expect(__atomic_load_n(&dirty_, __ATOMIC_ACQUIRE), 0)) sync_params_slow();
+        render_frames(s, o, n);
     }
 };
 

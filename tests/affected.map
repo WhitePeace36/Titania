@@ -13360,3 +13360,12 @@ src/mfdxgi.cpp                       ^test_h13_w1c_gl_mfdxgi_1440\b
 src/mf_d3d.h                         ^test_h13_w1c_gl_mfdxgi_1440\b
 src/opengl.cpp                       ^test_h13_w1c_gl_mfdxgi_1440\b
 tests/test_h13_w1c_gl_mfdxgi_1440.c  ^test_h13_w1c_gl_mfdxgi_1440\b
+# test_h13_w2a_audio_1440: Hunt-13 Wave 2A Audio (H13A-2/5/8/10/11/12/14/15)
+src/xaudio2_fx.cpp                   ^test_h13_w2a_audio_1440\b
+src/xaudio2_hrtf.cpp                 ^test_h13_w2a_audio_1440\b
+src/dsound_capture.cpp               ^test_h13_w2a_audio_1440\b
+src/dsound_ds.cpp                    ^test_h13_w2a_audio_1440\b
+src/audio.cpp                        ^test_h13_w2a_audio_1440\b
+src/mmdevapi.cpp                     ^test_h13_w2a_audio_1440\b
+src/avrt.cpp                         ^test_h13_w2a_audio_1440\b
+tests/test_h13_w2a_audio_1440.c      ^test_h13_w2a_audio_1440\b

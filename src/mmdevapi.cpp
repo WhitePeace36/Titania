@@ -20,6 +20,8 @@
 #include "util/stdcall_takes.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/guest_copy.h"
+#include "util/unwind_undo.h"
 #include "winrt.h"
 #include "winmm_int.h"
 #include <string>
@@ -137,7 +139,7 @@ public:
     tt::IUnknown *iface = nullptr;
     int done = 0;   /* set (release) once result and iface are final */
 
-    AsyncOp(const WCHAR *p, const GUID &i, IActivateAudioInterfaceCompletionHandler *h) : path((const char16_t *)p), iid(i), handler(h) { h->AddRef(); }
+    AsyncOp(std::u16string p, const GUID &i, IActivateAudioInterfaceCompletionHandler *h) : path(std::move(p)), iid(i), handler(h) { h->AddRef(); }
     ~AsyncOp()
     {
         if (iface) iface->Release();
@@ -211,10 +213,13 @@ static WINAPI HRESULT tt_ActivateAudioInterfaceAsync(const WCHAR *path, const GU
     if (!tt_mem_readable(path, sizeof(WCHAR)) || !tt_mem_readable(iid, sizeof(GUID)) ||
         !tt_mem_readable(handler, sizeof(void *)))
         return E_POINTER;
+    std::u16string path_copy;
     size_t plen = 0;
     while (plen < 4096) {
-        if (!tt_mem_readable(path + plen, sizeof(WCHAR))) return E_POINTER;
-        if (!path[plen]) break;
+        WCHAR ch = 0;
+        if (!tt_peek_copy(&ch, path + plen, sizeof(ch))) return E_POINTER;
+        if (!ch) break;
+        path_copy.push_back((char16_t)ch);
         plen++;
     }
     if (plen == 4096) return E_INVALIDARG;
@@ -222,7 +227,7 @@ static WINAPI HRESULT tt_ActivateAudioInterfaceAsync(const WCHAR *path, const GU
     memcpy(&vtbl, handler, sizeof(vtbl));
     if (!vtbl || !tt_mem_readable(vtbl, sizeof(void *) * 4)) return E_POINTER;
     if (params && !tt_mem_readable(params, sizeof(PROPVARIANT))) return E_POINTER;
-    AsyncOp *op = new (std::nothrow) AsyncOp(path, *iid, handler);
+    AsyncOp *op = new (std::nothrow) AsyncOp(std::move(path_copy), *iid, handler);
     if (!op) return E_OUTOFMEMORY;
     if (params) {
         /* the activation runs later: keep a copy of the parameters (a blob, such as
@@ -470,11 +475,12 @@ static WINAPI DWORD tt_modMessage(UINT dev, UINT msg, DWORD_PTR user, DWORD_PTR 
         return api<UINT (WINAPI *)(UINT_PTR, void *, UINT)>("winmm", "midiOutGetDevCapsW")(dev, (void *)p1, (UINT)p2);
     case MODM_OPEN: {
         const MidiOpenDesc *d = (const MidiOpenDesc *)p1;
-        if (!user || !d) return MMSYSERR_INVALPARAM_;
+        if (!user || !d || !tt_mem_writable((void *)user, sizeof(DWORD_PTR)) || !tt_mem_readable(d, sizeof(*d)))
+            return MMSYSERR_INVALPARAM_;
         if (dev >= api<UINT (WINAPI *)(void)>("winmm", "midiOutGetNumDevs")()) return MMSYSERR_BADDEVICEID_;
         DrvMidi *m = new (std::nothrow) DrvMidi;
         if (!m) return MMSYSERR_NOMEM_;
-        m->desc = *d;
+        memcpy(&m->desc, d, sizeof(m->desc));
         m->flags = (DWORD)p2;
         /* stored before winmm's MOM_OPEN arrives: the program may send from its callback */
         *(DWORD_PTR *)user = (DWORD_PTR)m;
@@ -632,8 +638,33 @@ public:
             for (EvBox *b : hs) b->unpin();
             return E_OUTOFMEMORY;
         }
-        for (EvBox *b : hs) { { tt::AppCall app; b->p->Invoke(nullptr, args); } b->unpin(); }
-        args->Release();
+        struct Dispatch {
+            std::vector<EvBox *> hs;
+            size_t next = 0;
+            ChangedArgs *args = nullptr;
+            ~Dispatch()
+            {
+                for (size_t i = next; i < hs.size(); i++) hs[i]->unpin();
+                if (args) args->Release();
+            }
+        };
+        Dispatch *d = new (std::nothrow) Dispatch{ std::move(hs), 0, args };
+        if (!d) {
+            for (EvBox *b : hs) b->unpin();
+            args->Release();
+            return E_OUTOFMEMORY;
+        }
+        tt::UnwindUndo undo(d, [](void *p) { delete static_cast<Dispatch *>(p); });
+        while (d->next < d->hs.size()) {
+            EvBox *b = d->hs[d->next];
+            { tt::AppCall app; b->p->Invoke(nullptr, d->args); }
+            d->next++;
+            b->unpin();
+        }
+        d->args->Release();
+        d->args = nullptr;
+        undo.end();
+        delete d;
         return S_OK;
     }
     HRESULT WINAPI OnPropertyValueChanged(const WCHAR *, const PROPERTYKEY) override { return S_OK; }
