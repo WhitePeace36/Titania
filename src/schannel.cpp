@@ -2842,7 +2842,7 @@ __attribute__((noinline)) SECURITY_STATUS other_message(SecHandle h, bool seal, 
     if (!ntlm_done_check(h, &is_ntlm)) return SEC_E_INVALID_HANDLE;
     if (!d) raise_null_desc(d);
     if (!tt_mem_readable(d, sizeof(SecBufferDesc))) return SEC_E_INVALID_TOKEN;
-    ctx_ref c = get_ctx(&h);
+    ctx_ref c(ctx_table.get(h));
     if (!c || !c->ntlm) return SEC_E_INVALID_HANDLE;
     SecBufSnap s;
     if (!snap_bufdesc(d, s, false, true)) return SEC_E_INVALID_TOKEN;
@@ -3765,7 +3765,7 @@ static WINAPI SECURITY_STATUS tt_MakeSignature(SecHandle *h, ULONG fQOP, SecBuff
         if (!ntlm_ok) return SEC_E_INVALID_HANDLE;
         if (!d) raise_null_desc(d);
     }
-    ctx_ref c = get_ctx(h);
+    ctx_ref c(ctx_table.get(hc));
     if (!c) return SEC_E_INVALID_HANDLE;
     SecBufSnap s;
     if (!snap_bufdesc(d, s, false) || s.version != 0) return SEC_E_INVALID_TOKEN;
@@ -3828,7 +3828,7 @@ static WINAPI SECURITY_STATUS tt_VerifySignature(SecHandle *h, SecBufferDesc *d,
         if (!ntlm_ok) return SEC_E_INVALID_HANDLE;
         if (!d) raise_null_desc(d);
     }
-    ctx_ref c = get_ctx(h);
+    ctx_ref c(ctx_table.get(hc));
     if (!c) return SEC_E_INVALID_HANDLE;
     if (pfQOP && !tt_mem_writable(pfQOP, sizeof *pfQOP)) return SEC_E_INVALID_PARAMETER;
     SecBufSnap s;
@@ -5034,44 +5034,76 @@ static WINAPI SECURITY_STATUS tt_SslGetServerIdentity(const BYTE *ClientHello, D
         return SEC_E_INVALID_TOKEN;
     if (ClientHelloSize < 44u) return SEC_E_INCOMPLETE_MESSAGE;
     if (!tt_mem_readable(ClientHello, ClientHelloSize)) return SEC_E_INVALID_TOKEN;
-    /* Parse TLS Handshake Record (0x16) -> ClientHello (0x01) -> SNI extension (0x0000) */
+    /* Snapshot TLS record / ClientHello into local memory so concurrent guest mutations cannot desync bounds. */
+    BYTE hdr[9];
+    if (!tt_peek_copy(hdr, ClientHello, sizeof hdr)) return SEC_E_INVALID_TOKEN;
+    size_t snap_len = 0;
+    if (hdr[0] == 0x16u) {
+        size_t rec_len = ((size_t)hdr[3] << 8) | hdr[4];
+        snap_len = 5u + rec_len;
+    } else if (hdr[0] == 0x01u) {
+        size_t hs_len = ((size_t)hdr[1] << 16) | ((size_t)hdr[2] << 8) | hdr[3];
+        snap_len = 4u + hs_len;
+    } else {
+        return SEC_E_INVALID_TOKEN;
+    }
+    if (snap_len > ClientHelloSize) return SEC_E_INCOMPLETE_MESSAGE;
+    BYTE stack_buf[4096];
+    std::unique_ptr<BYTE[]> heap_buf;
+    BYTE *buf = stack_buf;
+    if (snap_len > sizeof stack_buf) {
+        heap_buf.reset(new (std::nothrow) BYTE[snap_len]);
+        if (!heap_buf) return SEC_E_INSUFFICIENT_MEMORY;
+        buf = heap_buf.get();
+    }
+    if (!tt_peek_copy(buf, ClientHello, snap_len)) return SEC_E_INVALID_TOKEN;
+
+    /* Parse TLS Handshake Record (0x16) -> ClientHello (0x01) -> SNI extension (0x0000) on immutable snapshot */
     size_t pos = 0;
-    if (ClientHello[0] == 0x16u) {
-        size_t rec_len = ((size_t)ClientHello[3] << 8) | ClientHello[4];
-        if (ClientHelloSize < 5u + rec_len) return SEC_E_INCOMPLETE_MESSAGE;
+    size_t limit = snap_len;
+    if (buf[0] == 0x16u) {
+        if (snap_len < 5u) return SEC_E_INCOMPLETE_MESSAGE;
+        size_t rec_len = ((size_t)buf[3] << 8) | buf[4];
+        if (5u + rec_len > snap_len) return SEC_E_INCOMPLETE_MESSAGE;
+        limit = 5u + rec_len;
         pos = 5u;
     }
-    if (pos + 4u > ClientHelloSize || ClientHello[pos] != 0x01u) return SEC_E_INVALID_TOKEN;
-    size_t hs_len = ((size_t)ClientHello[pos + 1] << 16) | ((size_t)ClientHello[pos + 2] << 8) | ClientHello[pos + 3];
+    if (pos + 4u > limit || buf[pos] != 0x01u) return SEC_E_INVALID_TOKEN;
+    size_t hs_len = ((size_t)buf[pos + 1] << 16) | ((size_t)buf[pos + 2] << 8) | buf[pos + 3];
     size_t end = pos + 4u + hs_len;
-    if (end > ClientHelloSize) return SEC_E_INCOMPLETE_MESSAGE;
+    if (end > limit) return SEC_E_INCOMPLETE_MESSAGE;
     pos += 4u + 2u + 32u; /* handshake header + legacy_version + random */
     if (pos >= end) return SEC_E_INVALID_TOKEN;
-    pos += 1u + ClientHello[pos]; /* session_id */
+    pos += 1u + buf[pos]; /* session_id */
     if (pos + 2u > end) return SEC_E_INVALID_TOKEN;
-    pos += 2u + (((size_t)ClientHello[pos] << 8) | ClientHello[pos + 1]); /* cipher_suites */
+    pos += 2u + (((size_t)buf[pos] << 8) | buf[pos + 1]); /* cipher_suites */
     if (pos >= end) return SEC_E_INVALID_TOKEN;
-    pos += 1u + ClientHello[pos]; /* compression_methods */
+    pos += 1u + buf[pos]; /* compression_methods */
     if (pos + 2u > end) return SEC_E_INVALID_TOKEN;
-    size_t ext_len = ((size_t)ClientHello[pos] << 8) | ClientHello[pos + 1];
+    size_t ext_len = ((size_t)buf[pos] << 8) | buf[pos + 1];
     pos += 2u;
     size_t ext_end = pos + ext_len;
     if (ext_end > end) return SEC_E_INVALID_TOKEN;
     while (pos + 4u <= ext_end) {
-        uint16_t etype = (uint16_t)((ClientHello[pos] << 8) | ClientHello[pos + 1]);
-        uint16_t elen  = (uint16_t)((ClientHello[pos + 2] << 8) | ClientHello[pos + 3]);
+        uint16_t etype = (uint16_t)((buf[pos] << 8) | buf[pos + 1]);
+        uint16_t elen  = (uint16_t)((buf[pos + 2] << 8) | buf[pos + 3]);
         pos += 4u;
         if (pos + elen > ext_end) break;
         if (etype == 0x0000u && elen >= 5u) {
-            uint16_t list_len = (uint16_t)((ClientHello[pos] << 8) | ClientHello[pos + 1]);
+            uint16_t list_len = (uint16_t)((buf[pos] << 8) | buf[pos + 1]);
             size_t sp = pos + 2u;
             size_t sp_end = sp + list_len;
-            if (sp_end <= pos + elen && sp + 3u <= sp_end && ClientHello[sp] == 0x00u) {
-                uint16_t nlen = (uint16_t)((ClientHello[sp + 1] << 8) | ClientHello[sp + 2]);
-                if (sp + 3u + nlen <= sp_end) {
-                    *ServerIdentity = (BYTE *)(ClientHello + sp + 3u);
-                    *ServerIdentitySize = nlen;
-                    return SEC_E_OK;
+            if (sp_end <= pos + elen) {
+                while (sp + 3u <= sp_end) {
+                    BYTE ntype = buf[sp];
+                    uint16_t nlen = (uint16_t)((buf[sp + 1] << 8) | buf[sp + 2]);
+                    if (sp + 3u + nlen > sp_end) break;
+                    if (ntype == 0x00u) {
+                        *ServerIdentity = (BYTE *)(ClientHello + sp + 3u);
+                        *ServerIdentitySize = nlen;
+                        return SEC_E_OK;
+                    }
+                    sp += 3u + nlen;
                 }
             }
         }

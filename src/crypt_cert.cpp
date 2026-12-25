@@ -7,6 +7,7 @@
 #include "crypt_int.h"
 #include "nls.h"
 #include "util/ascii.h"
+#include "util/guest_copy.h"
 #include <openssl/rsa.h>
 #include <openssl/ec.h>
 #include <openssl/core_names.h>
@@ -318,11 +319,13 @@ static WINAPI BOOL tt_CertSetEnhancedKeyUsage(const CERT_CONTEXT *c, const USAGE
 }
 static BOOL change_eku(const CERT_CONTEXT *c, const char *oid, bool add)
 {
-    if (!c || !oid) return fail(E_INVALIDARG_);
+    size_t olen = 0;
+    if (!c || !oid || !tt_safe_cstrnlen(oid, 256, &olen) || olen >= 256) return fail(E_INVALIDARG_);
+    std::string oid_s(oid, olen);
     std::vector<std::string> ids; bool present;
     eku_prop(c, ids, &present);
-    auto it = std::find(ids.begin(), ids.end(), oid);
-    if (add) { if (it != ids.end()) return TRUE; ids.push_back(oid); }
+    auto it = std::find(ids.begin(), ids.end(), oid_s);
+    if (add) { if (it != ids.end()) return TRUE; ids.push_back(std::move(oid_s)); }
     else { if (it == ids.end()) return TRUE; ids.erase(it); if (ids.empty()) return tt_CertSetEnhancedKeyUsage(c, nullptr); }
     std::vector<char *> p; for (auto &s : ids) p.push_back((char *)s.c_str());
     USAGE u = { (DWORD)p.size(), p.data() };
@@ -337,16 +340,18 @@ static WINAPI BOOL tt_CertRemoveEnhancedKeyUsageIdentifier(const CERT_CONTEXT *c
 /* CertGetValidUsages: the usages all the certificates allow; -1 when every usage is allowed */
 static WINAPI BOOL tt_CertGetValidUsages(DWORD n, const CERT_CONTEXT **certs, int *count, char **oids, DWORD *len)
 {
-    if (!count || !len) return fail(ERROR_INVALID_PARAMETER);
+    if (!count || !len || !tt_mem_writable(count, sizeof *count) || !tt_mem_writable(len, sizeof *len))
+        return fail(ERROR_INVALID_PARAMETER);
     size_t bytes = 0;
     if (n && (!certs || !tt::checked_mul((size_t)n, sizeof(CERT_CONTEXT *), &bytes) || !tt_mem_readable(certs, bytes))) return fail(ERROR_INVALID_PARAMETER);
     bool all = true;
     std::vector<std::string> set;
     for (DWORD i = 0; i < n; i++) {
+        const CERT_CONTEXT *ci = certs[i];
         DWORD sz = 0;
-        if (!tt_CertGetEnhancedKeyUsage(certs[i], 0, nullptr, &sz)) continue;
+        if (!tt_CertGetEnhancedKeyUsage(ci, 0, nullptr, &sz)) continue;
         std::vector<BYTE> buf(sz);
-        if (!tt_CertGetEnhancedKeyUsage(certs[i], 0, buf.data(), &sz)) continue;
+        if (!tt_CertGetEnhancedKeyUsage(ci, 0, buf.data(), &sz)) continue;
         USAGE *u = (USAGE *)buf.data();
         if (!u->cUsageIdentifier && tt_get_last_error() == E_NOT_FOUND) continue;   /* all usages */
         std::vector<std::string> mine(u->rgpszUsageIdentifier, u->rgpszUsageIdentifier + u->cUsageIdentifier);
@@ -358,7 +363,9 @@ static WINAPI BOOL tt_CertGetValidUsages(DWORD n, const CERT_CONTEXT **certs, in
     for (auto &s : set) need += s.size() + 1;
     *count = (int)set.size();
     if (!oids) { *len = (DWORD)need; return TRUE; }
-    if (*len < need) { *len = (DWORD)need; return fail(ERROR_MORE_DATA); }
+    DWORD cap = *len;
+    if (cap < need) { *len = (DWORD)need; return fail(ERROR_MORE_DATA); }
+    if (need && !tt_mem_writable(oids, need)) return fail(ERROR_INVALID_PARAMETER);
     char *p = (char *)(oids + set.size());
     for (size_t i = 0; i < set.size(); i++) { oids[i] = p; memcpy(p, set[i].c_str(), set[i].size() + 1); p += set[i].size() + 1; }
     *len = (DWORD)need;
@@ -420,10 +427,25 @@ std::vector<WCHAR> get_name(const CERT_CONTEXT *c, DWORD type, DWORD flags, void
         if (out.empty()) out = attr_value(name, "1.2.840.113549.1.9.1");
         break;
     }
-    case 2: { DWORD st = para ? *(DWORD *)para : 1; out = name_to_str(name, st); break; }   /* RDN */
+    case 2: {   /* RDN */
+        DWORD st = 1;
+        if (para && !tt_peek_copy(&st, para, sizeof st)) { tt_set_last_error(E_INVALIDARG_); break; }
+        out = name_to_str(name, st);
+        break;
+    }
     case 3:   /* ATTR: no OID is the e-mail address, then the common, unit and organization names */
-        if (para) out = attr_value(name, (const char *)para);
-        else for (const char *o : { "1.2.840.113549.1.9.1", "2.5.4.3", "2.5.4.11", "2.5.4.10" }) if (out.empty()) out = attr_value(name, o);
+        if (para) {
+            size_t olen = 0;
+            if (!tt_safe_cstrnlen((const char *)para, 256, &olen) || olen >= 256) {
+                tt_set_last_error(E_INVALIDARG_);
+                break;
+            }
+            std::string oid((const char *)para, olen);
+            out = attr_value(name, oid.c_str());
+        } else {
+            for (const char *o : { "1.2.840.113549.1.9.1", "2.5.4.3", "2.5.4.11", "2.5.4.10" })
+                if (out.empty()) out = attr_value(name, o);
+        }
         break;
     case 5: if (!issuer) {                                                                /* FRIENDLY_DISPLAY */
         std::vector<BYTE> v;

@@ -1700,12 +1700,19 @@ static pthread_mutex_t g_live_obj_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<const void *, SWbemObject *> g_live_objs;
 static void *g_obj_vtbl = nullptr;
 
-static bool probe_bstr_copy(BSTR b, std::u16string *out)
+static constexpr size_t MAX_WQL_BSTR_CHARS = 1024u * 1024u;
+
+static bool probe_bstr_copy(BSTR b, std::u16string *out, size_t max_chars = 65536, bool *too_long = nullptr)
 {
     out->clear();
+    if (too_long) *too_long = false;
     if (!b) return true;
     size_t len = 0;
-    if (!tt_safe_cwcsnlen(b, 65536, &len)) return false;
+    if (!tt_safe_wcsnlen(b, max_chars, &len)) return false;
+    if (len >= max_chars) {
+        if (too_long) *too_long = true;
+        return false;
+    }
     out->assign((const char16_t *)b, len);
     return true;
 }
@@ -1775,6 +1782,25 @@ static HRESULT build_refs_wql(BSTR path, BSTR res_cls, BSTR role,
     return *out_bstr ? S_OK : E_OUTOFMEMORY;
 }
 
+static bool invoke_disp_guarded(IDispatch *sink, DISPID id, DISPPARAMS *dp)
+{
+    struct Ctx { IDispatch *sink; DISPID id; DISPPARAMS *dp; } ctx{ sink, id, dp };
+    DWORD ex = 0;
+    return tt_seh_guard([](void *arg) {
+        static const GUID kGuidNull = {};
+        auto *c = (Ctx *)arg;
+        tt::AppCall app;
+        c->sink->Invoke(c->id, kGuidNull, 0, DISPATCH_METHOD_, c->dp, nullptr, nullptr, nullptr);
+    }, &ctx, nullptr, nullptr, &ex);
+}
+
+static void release_disp_guarded(IDispatch *d)
+{
+    if (!d || !tt_probe_com_iface(d, 3, true)) return;
+    DWORD ex = 0;
+    tt_seh_guard([](void *arg) { tt::AppCall app; ((IDispatch *)arg)->Release(); }, d, nullptr, nullptr, &ex);
+}
+
 class SWbemSinkBridge final : public tt::Com<SWbemSinkBridge, IWbemObjectSink> {
     IDispatch *sink_;
     IDispatch *ctx_;
@@ -1789,8 +1815,8 @@ public:
     }
     ~SWbemSinkBridge()
     {
-        if (sink_ && tt_probe_com_iface(sink_, 3, true)) { tt::AppCall app; sink_->Release(); }
-        if (ctx_ && tt_probe_com_iface(ctx_, 3, true)) { tt::AppCall app; ctx_->Release(); }
+        release_disp_guarded(sink_);
+        release_disp_guarded(ctx_);
         if (svc_) svc_->Release();
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWbemObjectSink }); }
@@ -2564,8 +2590,11 @@ public:
         if (!set || !tt_mem_writable(set, sizeof(void *))) return E_POINTER;
         *set = nullptr;
         std::u16string sq, sl;
-        if (!query || !probe_bstr_copy(query, &sq) || !probe_bstr_copy(lang, &sl))
+        bool q_too_long = false;
+        if (!query || (!probe_bstr_copy(query, &sq, MAX_WQL_BSTR_CHARS, &q_too_long) && !q_too_long) ||
+            !probe_bstr_copy(lang, &sl))
             return WBEM_E_INVALID_PARAMETER;
+        if (q_too_long) sq = u" ";
         BSTR q_safe = tt_SysAllocStringLen((const WCHAR *)sq.c_str(), (UINT)sq.size());
         BSTR wql = sl.empty() ? tt_SysAllocString((const WCHAR *)u"WQL")
                               : tt_SysAllocStringLen((const WCHAR *)sl.c_str(), (UINT)sl.size());
@@ -2585,8 +2614,11 @@ public:
     {
         if (!sink || !tt_probe_com_iface(sink, 7, true)) return WBEM_E_INVALID_PARAMETER;
         std::u16string sq, sl;
-        if (!query || !probe_bstr_copy(query, &sq) || !probe_bstr_copy(lang, &sl))
+        bool q_too_long = false;
+        if (!query || (!probe_bstr_copy(query, &sq, MAX_WQL_BSTR_CHARS, &q_too_long) && !q_too_long) ||
+            !probe_bstr_copy(lang, &sl))
             return WBEM_E_INVALID_PARAMETER;
+        if (q_too_long) sq = u" ";
         BSTR q_safe = tt_SysAllocStringLen((const WCHAR *)sq.c_str(), (UINT)sq.size());
         BSTR wql = sl.empty() ? tt_SysAllocString((const WCHAR *)u"WQL")
                               : tt_SysAllocStringLen((const WCHAR *)sl.c_str(), (UINT)sl.size());
@@ -2664,8 +2696,11 @@ public:
     {
         if (!sink || !tt_probe_com_iface(sink, 7, true)) return WBEM_E_INVALID_PARAMETER;
         std::u16string sq, sl;
-        if (!q || !probe_bstr_copy(q, &sq) || !probe_bstr_copy(lang, &sl))
+        bool q_too_long = false;
+        if (!q || (!probe_bstr_copy(q, &sq, MAX_WQL_BSTR_CHARS, &q_too_long) && !q_too_long) ||
+            !probe_bstr_copy(lang, &sl))
             return WBEM_E_INVALID_PARAMETER;
+        if (q_too_long) sq = u" ";
         BSTR q_safe = tt_SysAllocStringLen((const WCHAR *)sq.c_str(), (UINT)sq.size());
         BSTR wql = sl.empty() ? tt_SysAllocString((const WCHAR *)u"WQL")
                               : tt_SysAllocStringLen((const WCHAR *)sl.c_str(), (UINT)sl.size());
@@ -2790,8 +2825,11 @@ HRESULT WINAPI SWbemServices::ExecNotificationQuery(BSTR q, BSTR lang, LONG flag
     if (!es || !tt_mem_writable(es, sizeof(void *))) return E_POINTER;
     *es = nullptr;
     std::u16string sq, sl;
-    if (!q || !probe_bstr_copy(q, &sq) || sq.empty() || !probe_bstr_copy(lang, &sl))
+    bool q_too_long = false;
+    if (!q || (!probe_bstr_copy(q, &sq, MAX_WQL_BSTR_CHARS, &q_too_long) && !q_too_long) ||
+        (!q_too_long && sq.empty()) || !probe_bstr_copy(lang, &sl))
         return WBEM_E_INVALID_PARAMETER;
+    if (q_too_long) sq = u" ";
     BSTR q_safe = tt_SysAllocStringLen((const WCHAR *)sq.c_str(), (UINT)sq.size());
     BSTR wql = sl.empty() ? tt_SysAllocString((const WCHAR *)u"WQL")
                           : tt_SysAllocStringLen((const WCHAR *)sl.c_str(), (UINT)sl.size());
@@ -2814,7 +2852,6 @@ HRESULT WINAPI SWbemSinkBridge::Indicate(LONG count, IWbemClassObject **objs)
     if (!tt_probe_read_array(objs, (size_t)count, sizeof(void *))) return WBEM_E_INVALID_PARAMETER;
     AddRef();
     tt::ComPtr<SWbemSinkBridge> pin(this);
-    static const GUID kGuidNull = {};
     for (LONG i = 0; i < count; i++) {
         if (!objs[i]) continue;
         ISWbemObject *so = SWbemObject::create(objs[i], svc_);
@@ -2825,11 +2862,9 @@ HRESULT WINAPI SWbemSinkBridge::Indicate(LONG count, IWbemClassObject **objs)
         if (ctx_) { args[0].vt = VT_DISPATCH; args[0].pdispVal = ctx_; }
         args[1].vt = VT_DISPATCH; args[1].pdispVal = so;
         DISPPARAMS dp = { args, nullptr, 2, 0 };
-        {
-            tt::AppCall app;
-            sink_->Invoke(1 /* OnObjectReady */, kGuidNull, 0, DISPATCH_METHOD_, &dp, nullptr, nullptr, nullptr);
-        }
+        bool ok = invoke_disp_guarded(sink_, 1 /* OnObjectReady */, &dp);
         so->Release();
+        if (!ok) return WBEM_E_FAILED;
     }
     return S_OK;
 }
@@ -2839,7 +2874,6 @@ HRESULT WINAPI SWbemSinkBridge::SetStatus(LONG flags, HRESULT hr_res, BSTR, IWbe
     if (!sink_ || flags != 0 || !tt_probe_com_iface(sink_, 7, true)) return S_OK;
     AddRef();
     tt::ComPtr<SWbemSinkBridge> pin(this);
-    static const GUID kGuidNull = {};
     ISWbemObject *err_obj = obj_param ? SWbemObject::create(obj_param, svc_) : nullptr;
     VARIANT args[3];
     tt_VariantInit(&args[0]);
@@ -2849,10 +2883,7 @@ HRESULT WINAPI SWbemSinkBridge::SetStatus(LONG flags, HRESULT hr_res, BSTR, IWbe
     if (err_obj) { args[1].vt = VT_DISPATCH; args[1].pdispVal = err_obj; }
     args[2].vt = VT_I4; args[2].lVal = (LONG)hr_res;
     DISPPARAMS dp = { args, nullptr, 3, 0 };
-    {
-        tt::AppCall app;
-        sink_->Invoke(2 /* OnCompleted */, kGuidNull, 0, DISPATCH_METHOD_, &dp, nullptr, nullptr, nullptr);
-    }
+    invoke_disp_guarded(sink_, 2 /* OnCompleted */, &dp);
     if (err_obj) err_obj->Release();
     return S_OK;
 }

@@ -13,6 +13,7 @@
  */
 #include "crypt_int.h"
 #include "util/filetime.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include "util/reg_set.h"
@@ -20,6 +21,7 @@
 #include <wctype.h>
 #include <time.h>
 #include <algorithm>
+#include <memory>
 #include <new>
 
 using namespace cr;
@@ -2157,7 +2159,7 @@ bool run_decoder(const coder *cd, const BYTE *d, size_t n, DWORD flags, BYTE *bu
     if (!cd->dec(c1, t)) { *err = c1.err ? c1.err : E_ASN1_CORRUPT; return false; }
     *need = sz.pos;
     if (!buf) return true;
-    if (cap < sz.pos) return true;
+    if (cap < sz.pos) { *err = ERROR_MORE_DATA; return false; }
     memset(buf, 0, sz.pos);
     packer pk{ buf, cap };
     dctx c2{ pk, flags };
@@ -2264,14 +2266,13 @@ static bool read_encode_para(ENCODE_PARA *para, void *(WINAPI **alloc_fn)(size_t
     *alloc_fn = nullptr;
     *free_fn = nullptr;
     if (!para) return true;
-    if (!tt_mem_readable(para, sizeof(DWORD))) return false;
-    if (para->cbSize >= offsetof(ENCODE_PARA, pfnAlloc) + sizeof(para->pfnAlloc)) {
-        if (!tt_mem_readable(para, offsetof(ENCODE_PARA, pfnAlloc) + sizeof(para->pfnAlloc))) return false;
-        *alloc_fn = para->pfnAlloc;
+    DWORD cb = 0;
+    if (!tt_peek_copy(&cb, &para->cbSize, sizeof cb)) return false;
+    if (cb >= offsetof(ENCODE_PARA, pfnAlloc) + sizeof(para->pfnAlloc)) {
+        if (!tt_peek_copy(alloc_fn, &para->pfnAlloc, sizeof(*alloc_fn))) return false;
     }
-    if (para->cbSize >= offsetof(ENCODE_PARA, pfnFree) + sizeof(para->pfnFree)) {
-        if (!tt_mem_readable(para, offsetof(ENCODE_PARA, pfnFree) + sizeof(para->pfnFree))) return false;
-        *free_fn = para->pfnFree;
+    if (cb >= offsetof(ENCODE_PARA, pfnFree) + sizeof(para->pfnFree)) {
+        if (!tt_peek_copy(free_fn, &para->pfnFree, sizeof(*free_fn))) return false;
     }
     if (*alloc_fn && !tt_mem_readable((const void *)*alloc_fn, 1)) return false;
     if (*free_fn && !tt_mem_readable((const void *)*free_fn, 1)) return false;
@@ -2432,8 +2433,22 @@ static WINAPI BOOL tt_CryptDecodeObjectEx(DWORD enc, const char *type, const BYT
      * first, to look for a signed blob */
     if (!n || (!d && !(cd->id >= 2 && cd->id <= 4))) { if (len) *len = 0; return fail(E_ASN1_EOD); }
     if (!d || !tt_mem_readable(d, n)) { if (len) *len = 0; return fail(E_ACCESS_VIOLATION); }
+    /* Snapshot guest input bytes before pass 1 when NOCOPY is clear so pass 2 cannot diverge on concurrent mutation. */
+    BYTE stack_snap[4096];
+    std::unique_ptr<BYTE[]> heap_snap;
+    const BYTE *src = d;
+    if (!(flags & 1 /* CRYPT_DECODE_NOCOPY_FLAG */)) {
+        BYTE *dst = stack_snap;
+        if (n > sizeof stack_snap) {
+            heap_snap.reset(new (std::nothrow) BYTE[n]);
+            if (!heap_snap) { if (len) *len = 0; return fail(14 /* ERROR_OUTOFMEMORY */); }
+            dst = heap_snap.get();
+        }
+        if (!tt_peek_copy(dst, d, n)) { if (len) *len = 0; return fail(E_ACCESS_VIOLATION); }
+        src = dst;
+    }
     size_t need = 0; DWORD err = 0;
-    if (!run_decoder(cd, d, n, flags, nullptr, 0, &need, &err)) {
+    if (!run_decoder(cd, src, n, flags, nullptr, 0, &need, &err)) {
         if (tt_debug) {
             if ((uintptr_t)type >> 16)
                 TT_TRACE("CryptDecodeObjectEx(%s, enc=%#x, n=%u, flags=%#x): decode failed err=%#x\n",
@@ -2456,24 +2471,32 @@ static WINAPI BOOL tt_CryptDecodeObjectEx(DWORD enc, const char *type, const BYT
         if (alloc_fn) { tt::AppCall app; b = (BYTE *)alloc_fn(need); }
         else b = (BYTE *)tt_local_alloc(need ? need : 1, true);
         if (!b) { if (len) *len = 0; return fail(14 /* ERROR_OUTOFMEMORY */); }
-        if (!run_decoder(cd, d, n, flags, b, need, &need, &err)) {
+        if (alloc_fn && need && !tt_mem_writable(b, need)) { if (len) *len = 0; return fail(E_ACCESS_VIOLATION); }
+        size_t out_need = need;
+        if (!run_decoder(cd, src, n, flags, b, need, &out_need, &err)) {
             if (!alloc_fn) tt_global_free(b); else if (free_fn) { tt::AppCall app; free_fn(b); }
             if (len) *len = 0;
             return fail(err);
         }
         *(BYTE **)out = b;
-        if (len) *len = (DWORD)need;
+        if (len) *len = (DWORD)out_need;
         tt_set_last_error(0);
         return TRUE;
     }
     if (!len) return fail(ERROR_INVALID_PARAMETER);
     if (!tt_mem_writable(len, sizeof *len)) return fail(E_ACCESS_VIOLATION);
+    DWORD cap = 0;
+    if (!tt_peek_copy(&cap, len, sizeof cap)) return fail(E_ACCESS_VIOLATION);
     tt_set_last_error(0);   /* success clears the last error */
     if (!out) { *len = (DWORD)need; return TRUE; }
-    if (*len < need) { *len = (DWORD)need; return fail(ERROR_MORE_DATA); }
+    if (cap < need) { *len = (DWORD)need; return fail(ERROR_MORE_DATA); }
     if (need && !tt_mem_writable(out, need)) return fail(E_ACCESS_VIOLATION);
-    if (!run_decoder(cd, d, n, flags, (BYTE *)out, *len, &need, &err)) { *len = 0; return fail(err); }
-    *len = (DWORD)need;
+    size_t out_need = need;
+    if (!run_decoder(cd, src, n, flags, (BYTE *)out, need, &out_need, &err)) {
+        *len = (err == ERROR_MORE_DATA) ? (DWORD)out_need : 0;
+        return fail(err);
+    }
+    *len = (DWORD)out_need;
     return TRUE;
 }
 static WINAPI BOOL tt_CryptDecodeObject(DWORD enc, const char *type, const BYTE *d, DWORD n, DWORD flags, void *out, DWORD *len)

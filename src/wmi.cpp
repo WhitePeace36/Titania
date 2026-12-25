@@ -594,7 +594,9 @@ static std::vector<dimm> memory_devices()
 {
     std::vector<dimm> r;
     /* a regular udev db file of sane size only: O_NONBLOCK so a FIFO there cannot block the open */
-    int fd = open(tt_fp::host_path("/run/udev/data/+dmi:id").c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    std::string udev_p = tt_fp::host_path("/run/udev/data/+dmi:id");
+    int fd;
+    do { fd = open(udev_p.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
     struct stat st;
     if (fd >= 0 && (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size > (1 << 20))) { close(fd); fd = -1; }
     FILE *f = fd >= 0 ? fdopen(fd, "r") : nullptr;
@@ -4057,6 +4059,49 @@ public:
     }
 };
 
+/* ------------------------------------------------------------------ SEH-guarded async sink helpers */
+
+static bool sink_addref_guarded(IWbemObjectSink *sink)
+{
+    DWORD ex = 0;
+    return tt_seh_guard([](void *arg) { tt::AppCall app; ((IWbemObjectSink *)arg)->AddRef(); },
+                        sink, nullptr, nullptr, &ex);
+}
+static void sink_release_guarded(IWbemObjectSink *sink)
+{
+    DWORD ex = 0;
+    tt_seh_guard([](void *arg) { tt::AppCall app; ((IWbemObjectSink *)arg)->Release(); },
+                 sink, nullptr, nullptr, &ex);
+}
+static bool sink_indicate_guarded(IWbemObjectSink *sink, LONG count, IWbemClassObject **objs)
+{
+    struct Ctx { IWbemObjectSink *s; LONG n; IWbemClassObject **o; } ctx{ sink, count, objs };
+    DWORD ex = 0;
+    return tt_seh_guard([](void *arg) {
+        auto *c = (Ctx *)arg;
+        tt::AppCall app;
+        c->s->Indicate(c->n, c->o);
+    }, &ctx, nullptr, nullptr, &ex);
+}
+static bool sink_set_status_guarded(IWbemObjectSink *sink, LONG flags, HRESULT hr)
+{
+    struct Ctx { IWbemObjectSink *s; LONG f; HRESULT hr; } ctx{ sink, flags, hr };
+    DWORD ex = 0;
+    return tt_seh_guard([](void *arg) {
+        auto *c = (Ctx *)arg;
+        tt::AppCall app;
+        c->s->SetStatus(c->f, c->hr, nullptr, nullptr);
+    }, &ctx, nullptr, nullptr, &ex);
+}
+static HRESULT deliver_status_async(IWbemObjectSink *sink, HRESULT hr)
+{
+    if (!sink || !tt_probe_com_iface(sink, 5, true)) return WBEM_E_INVALID_PARAMETER;
+    if (!sink_addref_guarded(sink)) return S_OK;
+    sink_set_status_guarded(sink, WBEM_STATUS_COMPLETE, hr);
+    sink_release_guarded(sink);
+    return S_OK;
+}
+
 /* ------------------------------------------------------------------ IEnumWbemClassObject */
 
 class Enumerator final : public tt::Com<Enumerator, IEnumWbemClassObject> {
@@ -4071,7 +4116,7 @@ public:
     ~Enumerator() { pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
@@ -4088,7 +4133,8 @@ public:
     HRESULT WINAPI Next(LONG timeout, ULONG count, IWbemClassObject **objs, ULONG *returned) override
     {
         (void)timeout;
-        if (!objs || !returned) return WBEM_E_INVALID_PARAMETER;
+        if (!objs || !returned || !tt_mem_writable(returned, sizeof(*returned))) return WBEM_E_INVALID_PARAMETER;
+        if (count && !tt_mem_writable(objs, sizeof(IWbemClassObject *))) return WBEM_E_INVALID_PARAMETER;
         if (err_ != S_OK) { *returned = 0; return err_; }
         pthread_mutex_lock(&lock_);
         size_t start = pos_;
@@ -4096,6 +4142,16 @@ public:
         size_t take = count < left ? (size_t)count : left;
         pos_ += take;
         pthread_mutex_unlock(&lock_);
+        if (take) {
+            size_t arr_bytes = 0;
+            if (!tt::checked_mul(take, sizeof(IWbemClassObject *), &arr_bytes) || !tt_mem_writable(objs, arr_bytes)) {
+                pthread_mutex_lock(&lock_);
+                if (pos_ == start + take) pos_ = start;
+                pthread_mutex_unlock(&lock_);
+                *returned = 0;
+                return WBEM_E_INVALID_PARAMETER;
+            }
+        }
         ULONG n = 0;
         for (size_t i = 0; i < take; i++) {
             auto *co = new (std::nothrow) ClassObject(objs_[start + i]);
@@ -4116,10 +4172,10 @@ public:
     {
         if (!sink || !tt_probe_com_iface(sink, 5, true)) return WBEM_E_INVALID_PARAMETER;
         com_hold<Enumerator> self(this);
-        { tt::AppCall app; sink->AddRef(); }
+        if (!sink_addref_guarded(sink)) return S_OK;
         if (err_ != S_OK) {
-            { tt::AppCall app; sink->SetStatus(WBEM_STATUS_COMPLETE, err_, nullptr, nullptr); }
-            { tt::AppCall app; sink->Release(); }
+            sink_set_status_guarded(sink, WBEM_STATUS_COMPLETE, err_);
+            sink_release_guarded(sink);
             return S_OK;
         }
         size_t start = 0, take = 0;
@@ -4132,6 +4188,7 @@ public:
             pthread_mutex_unlock(&lock_);
         }
         ULONG n = 0;
+        bool ind_ok = true;
         if (take > 0) {
             std::vector<IWbemClassObject *> batch;
             batch.reserve(take);
@@ -4142,25 +4199,25 @@ public:
                     pthread_mutex_lock(&lock_);
                     if (pos_ == start + take) pos_ = start;
                     pthread_mutex_unlock(&lock_);
-                    { tt::AppCall app; sink->Release(); }
+                    sink_release_guarded(sink);
                     return WBEM_E_OUT_OF_MEMORY;
                 }
                 batch.push_back(co);
                 n++;
             }
             if (!batch.empty()) {
-                { tt::AppCall app; sink->Indicate((LONG)batch.size(), batch.data()); }
+                ind_ok = sink_indicate_guarded(sink, (LONG)batch.size(), batch.data());
                 for (IWbemClassObject *o : batch) o->Release();
             }
         }
         HRESULT done_hr = (n == count) ? S_OK : WBEM_S_FALSE;
-        { tt::AppCall app; sink->SetStatus(WBEM_STATUS_COMPLETE, done_hr, nullptr, nullptr); }
-        { tt::AppCall app; sink->Release(); }
+        if (ind_ok) sink_set_status_guarded(sink, WBEM_STATUS_COMPLETE, done_hr);
+        sink_release_guarded(sink);
         return S_OK;
     }
     HRESULT WINAPI Clone(IEnumWbemClassObject **e) override
     {
-        if (!e) return WBEM_E_INVALID_PARAMETER;
+        if (!e || !tt_mem_writable(e, sizeof(*e))) return WBEM_E_INVALID_PARAMETER;
         *e = nullptr;
         Enumerator *c = err_ != S_OK ? new (std::nothrow) Enumerator(err_) : new (std::nothrow) Enumerator(objs_);
         if (!c) return WBEM_E_OUT_OF_MEMORY;
@@ -4521,7 +4578,7 @@ class Services final : public tt::Com<Services, IWbemServices> {
     {
         if (!sink || !tt_probe_com_iface(sink, 5, true)) return;
         com_hold<Services> self(this);
-        { tt::AppCall app; sink->AddRef(); }
+        if (!sink_addref_guarded(sink)) return;
         auto op = std::make_shared<async_op>(async_op{ sink, false });
         pthread_mutex_lock(&async_lock_);
         active_ops_.push_back(op);
@@ -4586,14 +4643,14 @@ public:
         rem.swap(notif_sinks_);
         pthread_mutex_unlock(&async_lock_);
         for (IWbemObjectSink *s : rem) {
-            if (tt_probe_com_iface(s, 3, true)) { tt::AppCall app; s->Release(); }
+            if (tt_probe_com_iface(s, 3, true)) sink_release_guarded(s);
         }
         pthread_mutex_destroy(&async_lock_);
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
@@ -4602,10 +4659,13 @@ public:
     }
     HRESULT WINAPI OpenNamespace(BSTR ns, LONG flags, IWbemContext *, IWbemServices **out, IWbemCallResult **res) override
     {
+        if (res && !tt_mem_writable(res, sizeof(*res))) return WBEM_E_INVALID_PARAMETER;
+        if (out && !tt_mem_writable(out, sizeof(*out))) return WBEM_E_INVALID_PARAMETER;
         if (res) *res = nullptr;
         if (out) *out = nullptr;
         bool semisync = (flags & WBEM_FLAG_RETURN_IMMEDIATELY) != 0 && res != nullptr;
-        if ((!semisync && !out) || !ns || !*ns) return WBEM_E_INVALID_PARAMETER;
+        size_t nlen = 0;
+        if ((!semisync && !out) || !ns || !tt_safe_cwcsnlen(ns, 4096, &nlen) || !nlen) return WBEM_E_INVALID_PARAMETER;
         std::string n = u8(ns);
         for (char &c : n) if (c == '/') c = '\\';
         while (!n.empty() && n.front() == '\\') n.erase(n.begin());
@@ -4617,17 +4677,19 @@ public:
         bool c2 = ieq(full, "root\\cimv2");
         if (!valid_namespace(full)) {
             if (semisync) {
-                *res = new (std::nothrow) CallResult(WBEM_E_INVALID_NAMESPACE, nullptr, nullptr);
-                return *res ? S_OK : WBEM_E_OUT_OF_MEMORY;
+                CallResult *cr = new (std::nothrow) CallResult(WBEM_E_INVALID_NAMESPACE, nullptr, nullptr);
+                *res = cr;
+                return cr ? S_OK : WBEM_E_OUT_OF_MEMORY;
             }
             return WBEM_E_INVALID_NAMESPACE;
         }
         Services *s = new (std::nothrow) Services(c2, c2 ? "ROOT\\CIMV2" : full);
         if (!s) return WBEM_E_OUT_OF_MEMORY;
         if (semisync) {
-            *res = new (std::nothrow) CallResult(S_OK, nullptr, s);
+            CallResult *cr = new (std::nothrow) CallResult(S_OK, nullptr, s);
             s->Release();
-            if (!*res) return WBEM_E_OUT_OF_MEMORY;
+            *res = cr;
+            if (!cr) return WBEM_E_OUT_OF_MEMORY;
         } else {
             *out = s;
         }
@@ -4645,21 +4707,30 @@ public:
         }
         pthread_mutex_unlock(&async_lock_);
         for (IWbemObjectSink *s : to_rel) {
-            if (tt_probe_com_iface(s, 3, true)) { tt::AppCall app; s->Release(); }
+            if (tt_probe_com_iface(s, 3, true)) sink_release_guarded(s);
         }
         return S_OK;
     }
-    HRESULT WINAPI QueryObjectSink(LONG, IWbemObjectSink **s) override { if (s) *s = nullptr; return WBEM_E_NOT_SUPPORTED; }
+    HRESULT WINAPI QueryObjectSink(LONG, IWbemObjectSink **s) override
+    {
+        if (s && !tt_mem_writable(s, sizeof(*s))) return WBEM_E_INVALID_PARAMETER;
+        if (s) *s = nullptr;
+        return WBEM_E_NOT_SUPPORTED;
+    }
     HRESULT WINAPI GetObject(BSTR path, LONG flags, IWbemContext *, IWbemClassObject **obj, IWbemCallResult **res) override
     {
+        if (res && !tt_mem_writable(res, sizeof(*res))) return WBEM_E_INVALID_PARAMETER;
+        if (obj && !tt_mem_writable(obj, sizeof(*obj))) return WBEM_E_INVALID_PARAMETER;
         if (res) *res = nullptr;
         if (obj) *obj = nullptr;
         bool semisync = (flags & WBEM_FLAG_RETURN_IMMEDIATELY) != 0 && res != nullptr;
         if (!semisync && !obj) return WBEM_E_INVALID_PARAMETER;
+        size_t plen = 0;
+        if (path && !tt_safe_cwcsnlen(path, 4096, &plen)) return WBEM_E_INVALID_PARAMETER;
         tt_set_last_error(0);
         ClassObject *co = nullptr;
         HRESULT hr;
-        if (!path || !*path) {
+        if (!path || !plen) {
             object blank;
             blank.genus = WBEM_GENUS_CLASS;
             co = new (std::nothrow) ClassObject(std::move(blank));
@@ -4668,9 +4739,10 @@ public:
             hr = resolve_object_path(path, &co);
         }
         if (semisync) {
-            *res = new (std::nothrow) CallResult(hr, co, nullptr, (SUCCEEDED(hr) && path) ? u16(u8(path)) : std::u16string{});
+            CallResult *cr = new (std::nothrow) CallResult(hr, co, nullptr, (SUCCEEDED(hr) && path) ? u16(u8(path)) : std::u16string{});
             if (co) co->Release();
-            return *res ? S_OK : WBEM_E_OUT_OF_MEMORY;
+            *res = cr;
+            return cr ? S_OK : WBEM_E_OUT_OF_MEMORY;
         }
         if (hr == S_OK && obj) *obj = co;
         else if (co) co->Release();
@@ -4678,11 +4750,13 @@ public:
     }
     HRESULT WINAPI GetObjectAsync(BSTR path, LONG flags, IWbemContext *, IWbemObjectSink *sink) override
     {
+        size_t plen = 0;
         if (!sink || !tt_probe_com_iface(sink, 5, true)) return WBEM_E_INVALID_PARAMETER;
+        if (path && !tt_safe_cwcsnlen(path, 4096, &plen)) return WBEM_E_INVALID_PARAMETER;
         com_hold<Services> self(this);
         ClassObject *co = nullptr;
         HRESULT hr;
-        if (!path || !*path) {
+        if (!path || !plen) {
             object blank;
             blank.genus = WBEM_GENUS_CLASS;
             co = new (std::nothrow) ClassObject(std::move(blank));
@@ -4690,7 +4764,7 @@ public:
         } else {
             hr = resolve_object_path(path, &co);
         }
-        { tt::AppCall app; sink->AddRef(); }
+        if (!sink_addref_guarded(sink)) { if (co) co->Release(); return S_OK; }
         auto op = std::make_shared<async_op>(async_op{ sink, false });
         pthread_mutex_lock(&async_lock_);
         active_ops_.push_back(op);
@@ -4744,93 +4818,83 @@ public:
     }
     HRESULT WINAPI PutClass(IWbemClassObject *, LONG flags, IWbemContext *, IWbemCallResult **res) override
     {
+        if (res && !tt_mem_writable(res, sizeof(*res))) return WBEM_E_INVALID_PARAMETER;
         if (res && (flags & WBEM_FLAG_RETURN_IMMEDIATELY)) {
-            *res = new (std::nothrow) CallResult(WBEM_E_ACCESS_DENIED, nullptr, nullptr);
-            return *res ? S_OK : WBEM_E_OUT_OF_MEMORY;
+            CallResult *cr = new (std::nothrow) CallResult(WBEM_E_ACCESS_DENIED, nullptr, nullptr);
+            *res = cr;
+            return cr ? S_OK : WBEM_E_OUT_OF_MEMORY;
         }
         if (res) *res = nullptr;
         return WBEM_E_ACCESS_DENIED;
     }
     HRESULT WINAPI PutClassAsync(IWbemClassObject *, LONG, IWbemContext *, IWbemObjectSink *sink) override
     {
-        if (!sink || !tt_probe_com_iface(sink, 5, true)) return WBEM_E_INVALID_PARAMETER;
-        { tt::AppCall app; sink->AddRef(); }
-        { tt::AppCall app; sink->SetStatus(WBEM_STATUS_COMPLETE, WBEM_E_ACCESS_DENIED, nullptr, nullptr); }
-        { tt::AppCall app; sink->Release(); }
-        return S_OK;
+        return deliver_status_async(sink, WBEM_E_ACCESS_DENIED);
     }
     HRESULT WINAPI DeleteClass(BSTR, LONG flags, IWbemContext *, IWbemCallResult **res) override
     {
+        if (res && !tt_mem_writable(res, sizeof(*res))) return WBEM_E_INVALID_PARAMETER;
         if (res && (flags & WBEM_FLAG_RETURN_IMMEDIATELY)) {
-            *res = new (std::nothrow) CallResult(WBEM_E_ACCESS_DENIED, nullptr, nullptr);
-            return *res ? S_OK : WBEM_E_OUT_OF_MEMORY;
+            CallResult *cr = new (std::nothrow) CallResult(WBEM_E_ACCESS_DENIED, nullptr, nullptr);
+            *res = cr;
+            return cr ? S_OK : WBEM_E_OUT_OF_MEMORY;
         }
         if (res) *res = nullptr;
         return WBEM_E_ACCESS_DENIED;
     }
     HRESULT WINAPI DeleteClassAsync(BSTR, LONG, IWbemContext *, IWbemObjectSink *sink) override
     {
-        if (!sink || !tt_probe_com_iface(sink, 5, true)) return WBEM_E_INVALID_PARAMETER;
-        { tt::AppCall app; sink->AddRef(); }
-        { tt::AppCall app; sink->SetStatus(WBEM_STATUS_COMPLETE, WBEM_E_ACCESS_DENIED, nullptr, nullptr); }
-        { tt::AppCall app; sink->Release(); }
-        return S_OK;
+        return deliver_status_async(sink, WBEM_E_ACCESS_DENIED);
     }
     HRESULT WINAPI CreateClassEnum(BSTR, LONG flags, IWbemContext *, IEnumWbemClassObject **e) override
     {
-        if (!e) return WBEM_E_INVALID_PARAMETER;
+        if (!e || !tt_mem_writable(e, sizeof(*e))) return WBEM_E_INVALID_PARAMETER;
         *e = nullptr;
         if (flags & WBEM_FLAG_RETURN_IMMEDIATELY) {
-            *e = new (std::nothrow) Enumerator(WBEM_E_NOT_SUPPORTED);
-            return *e ? S_OK : WBEM_E_OUT_OF_MEMORY;
+            Enumerator *en = new (std::nothrow) Enumerator(WBEM_E_NOT_SUPPORTED);
+            *e = en;
+            return en ? S_OK : WBEM_E_OUT_OF_MEMORY;
         }
         return E_NOTIMPL;
     }
     HRESULT WINAPI CreateClassEnumAsync(BSTR, LONG, IWbemContext *, IWbemObjectSink *sink) override
     {
-        if (!sink || !tt_probe_com_iface(sink, 5, true)) return WBEM_E_INVALID_PARAMETER;
-        { tt::AppCall app; sink->AddRef(); }
-        { tt::AppCall app; sink->SetStatus(WBEM_STATUS_COMPLETE, WBEM_E_NOT_SUPPORTED, nullptr, nullptr); }
-        { tt::AppCall app; sink->Release(); }
-        return S_OK;
+        return deliver_status_async(sink, WBEM_E_NOT_SUPPORTED);
     }
     HRESULT WINAPI PutInstance(IWbemClassObject *, LONG flags, IWbemContext *, IWbemCallResult **res) override
     {
+        if (res && !tt_mem_writable(res, sizeof(*res))) return WBEM_E_INVALID_PARAMETER;
         if (res && (flags & WBEM_FLAG_RETURN_IMMEDIATELY)) {
-            *res = new (std::nothrow) CallResult(WBEM_E_ACCESS_DENIED, nullptr, nullptr);
-            return *res ? S_OK : WBEM_E_OUT_OF_MEMORY;
+            CallResult *cr = new (std::nothrow) CallResult(WBEM_E_ACCESS_DENIED, nullptr, nullptr);
+            *res = cr;
+            return cr ? S_OK : WBEM_E_OUT_OF_MEMORY;
         }
         if (res) *res = nullptr;
         return WBEM_E_ACCESS_DENIED;
     }
     HRESULT WINAPI PutInstanceAsync(IWbemClassObject *, LONG, IWbemContext *, IWbemObjectSink *sink) override
     {
-        if (!sink || !tt_probe_com_iface(sink, 5, true)) return WBEM_E_INVALID_PARAMETER;
-        { tt::AppCall app; sink->AddRef(); }
-        { tt::AppCall app; sink->SetStatus(WBEM_STATUS_COMPLETE, WBEM_E_ACCESS_DENIED, nullptr, nullptr); }
-        { tt::AppCall app; sink->Release(); }
-        return S_OK;
+        return deliver_status_async(sink, WBEM_E_ACCESS_DENIED);
     }
     HRESULT WINAPI DeleteInstance(BSTR, LONG flags, IWbemContext *, IWbemCallResult **res) override
     {
+        if (res && !tt_mem_writable(res, sizeof(*res))) return WBEM_E_INVALID_PARAMETER;
         if (res && (flags & WBEM_FLAG_RETURN_IMMEDIATELY)) {
-            *res = new (std::nothrow) CallResult(WBEM_E_ACCESS_DENIED, nullptr, nullptr);
-            return *res ? S_OK : WBEM_E_OUT_OF_MEMORY;
+            CallResult *cr = new (std::nothrow) CallResult(WBEM_E_ACCESS_DENIED, nullptr, nullptr);
+            *res = cr;
+            return cr ? S_OK : WBEM_E_OUT_OF_MEMORY;
         }
         if (res) *res = nullptr;
         return WBEM_E_ACCESS_DENIED;
     }
     HRESULT WINAPI DeleteInstanceAsync(BSTR, LONG, IWbemContext *, IWbemObjectSink *sink) override
     {
-        if (!sink || !tt_probe_com_iface(sink, 5, true)) return WBEM_E_INVALID_PARAMETER;
-        { tt::AppCall app; sink->AddRef(); }
-        { tt::AppCall app; sink->SetStatus(WBEM_STATUS_COMPLETE, WBEM_E_ACCESS_DENIED, nullptr, nullptr); }
-        { tt::AppCall app; sink->Release(); }
-        return S_OK;
+        return deliver_status_async(sink, WBEM_E_ACCESS_DENIED);
     }
     HRESULT WINAPI CreateInstanceEnum(BSTR cls, LONG flags, IWbemContext *, IEnumWbemClassObject **e) override
     {
-        if (!e || !cls) return WBEM_E_INVALID_PARAMETER;
+        size_t clen = 0;
+        if (!e || !tt_mem_writable(e, sizeof(*e)) || !cls || !tt_safe_cwcsnlen(cls, 4096, &clen)) return WBEM_E_INVALID_PARAMETER;
         *e = nullptr;
         query q; q.cls = u8(cls);
         TT_TRACE("wmi: instances of %s\n", q.cls.c_str());
@@ -4838,7 +4902,8 @@ public:
     }
     HRESULT WINAPI CreateInstanceEnumAsync(BSTR cls, LONG flags, IWbemContext *, IWbemObjectSink *sink) override
     {
-        if (!sink || !tt_probe_com_iface(sink, 5, true) || !cls) return WBEM_E_INVALID_PARAMETER;
+        size_t clen = 0;
+        if (!sink || !tt_probe_com_iface(sink, 5, true) || !cls || !tt_safe_cwcsnlen(cls, 4096, &clen)) return WBEM_E_INVALID_PARAMETER;
         query q; q.cls = u8(cls);
         TT_TRACE("wmi: instances async of %s\n", q.cls.c_str());
         std::vector<object> objs;
@@ -4846,20 +4911,42 @@ public:
         deliver_async(sink, flags, hr, std::move(objs));
         return S_OK;
     }
+    /* Probe WQL query text: distinguish bad pointers (WBEM_E_INVALID_PARAMETER) from overlong queries (WBEM_E_INVALID_QUERY). */
+    static constexpr size_t MAX_WQL_CHARS = 1024u * 1024u;
+    enum class WqlProbe { Ok, BadPtr, Empty, TooLong };
+    static WqlProbe probe_wql_text(BSTR text, std::string &utf8_out)
+    {
+        utf8_out.clear();
+        if (!text) return WqlProbe::BadPtr;
+        size_t tlen = 0;
+        if (!tt_safe_wcsnlen(text, MAX_WQL_CHARS, &tlen)) return WqlProbe::BadPtr;
+        if (tlen == 0) return WqlProbe::Empty;
+        if (tlen >= MAX_WQL_CHARS) return WqlProbe::TooLong;
+        std::u16string snap(tlen, u'\0');
+        memcpy(&snap[0], text, tlen * sizeof(WCHAR));
+        utf8_out = tt_u16_to_utf8(snap);
+        return WqlProbe::Ok;
+    }
     HRESULT WINAPI ExecQuery(BSTR lang, BSTR text, LONG flags, IWbemContext *, IEnumWbemClassObject **e) override
     {
-        if (!e || !lang || !*lang || !text || !*text) return WBEM_E_INVALID_PARAMETER;
+        std::u16string lang_u16;
+        if (!e || !tt_mem_writable(e, sizeof(*e)) ||
+            !lang || !tt_read_guest_wstr(lang, lang_u16, 4096) || lang_u16.empty())
+            return WBEM_E_INVALID_PARAMETER;
+        std::string t;
+        WqlProbe tp = probe_wql_text(text, t);
+        if (tp == WqlProbe::BadPtr || tp == WqlProbe::Empty) return WBEM_E_INVALID_PARAMETER;
         tt_set_last_error(0);
         *e = nullptr;
-        if (!ieq(u8(lang), "WQL")) return WBEM_E_INVALID_QUERY_TYPE;
-        std::string t = u8(text);
-        TT_TRACE("wmi: %s\n", t.c_str());
-        query q = parse_wql(t);
+        if (!ieq(tt_u16_to_utf8(lang_u16), "WQL")) return WBEM_E_INVALID_QUERY_TYPE;
+        if (tp == WqlProbe::Ok) TT_TRACE("wmi: %s\n", t.c_str());
+        query q = (tp == WqlProbe::Ok) ? parse_wql(t) : query{};
         if (!q.ok) {
             TT_TRACE("wmi: cannot parse query\n");
             if (flags & WBEM_FLAG_RETURN_IMMEDIATELY) {
-                *e = new (std::nothrow) Enumerator(WBEM_E_INVALID_QUERY);
-                return *e ? S_OK : WBEM_E_OUT_OF_MEMORY;
+                Enumerator *en = new (std::nothrow) Enumerator(WBEM_E_INVALID_QUERY);
+                *e = en;
+                return en ? S_OK : WBEM_E_OUT_OF_MEMORY;
             }
             return WBEM_E_INVALID_QUERY;
         }
@@ -4867,26 +4954,37 @@ public:
     }
     HRESULT WINAPI ExecQueryAsync(BSTR lang, BSTR text, LONG flags, IWbemContext *, IWbemObjectSink *sink) override
     {
-        if (!sink || !tt_probe_com_iface(sink, 5, true) || !text) return WBEM_E_INVALID_PARAMETER;
-        if (lang && !ieq(u8(lang), "WQL")) return WBEM_E_INVALID_QUERY_TYPE;
-        std::string t = u8(text);
-        TT_TRACE("wmi: async %s\n", t.c_str());
-        query q = parse_wql(t);
+        std::u16string lang_u16;
+        if (!sink || !tt_probe_com_iface(sink, 5, true)) return WBEM_E_INVALID_PARAMETER;
+        if (lang && !tt_read_guest_wstr(lang, lang_u16, 4096)) return WBEM_E_INVALID_PARAMETER;
+        std::string t;
+        WqlProbe tp = probe_wql_text(text, t);
+        if (tp == WqlProbe::BadPtr) return WBEM_E_INVALID_PARAMETER;
+        if (lang && !ieq(tt_u16_to_utf8(lang_u16), "WQL")) return WBEM_E_INVALID_QUERY_TYPE;
+        if (tp == WqlProbe::Ok) TT_TRACE("wmi: async %s\n", t.c_str());
+        query q = (tp == WqlProbe::Ok) ? parse_wql(t) : query{};
         std::vector<object> objs;
         HRESULT hr = q.ok ? run_objects(q, objs) : WBEM_E_INVALID_QUERY;
         deliver_async(sink, flags, hr, std::move(objs));
         return S_OK;
     }
-    HRESULT WINAPI ExecNotificationQuery(BSTR, BSTR, LONG, IWbemContext *, IEnumWbemClassObject **e) override { if (e) *e = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI ExecNotificationQuery(BSTR, BSTR, LONG, IWbemContext *, IEnumWbemClassObject **e) override
+    {
+        if (e && !tt_mem_writable(e, sizeof(*e))) return WBEM_E_INVALID_PARAMETER;
+        if (e) *e = nullptr;
+        return E_NOTIMPL;
+    }
     HRESULT WINAPI ExecNotificationQueryAsync(BSTR lang, BSTR text, LONG, IWbemContext *, IWbemObjectSink *sink) override
     {
-        std::u16string lang_u16, text_u16;
+        std::u16string lang_u16;
         if (!sink || !tt_probe_com_iface(sink, 5, true) ||
-            !lang || !tt_read_guest_wstr(lang, lang_u16) || lang_u16.empty() ||
-            !text || !tt_read_guest_wstr(text, text_u16) || text_u16.empty())
+            !lang || !tt_read_guest_wstr(lang, lang_u16, 4096) || lang_u16.empty())
             return WBEM_E_INVALID_PARAMETER;
+        std::string t;
+        WqlProbe tp = probe_wql_text(text, t);
+        if (tp == WqlProbe::BadPtr || tp == WqlProbe::Empty) return WBEM_E_INVALID_PARAMETER;
         if (!ieq(tt_u16_to_utf8(lang_u16), "WQL")) return WBEM_E_INVALID_QUERY_TYPE;
-        if (!parse_wql(tt_u16_to_utf8(text_u16)).ok) return WBEM_E_INVALID_QUERY;
+        if (tp != WqlProbe::Ok || !parse_wql(t).ok) return WBEM_E_INVALID_QUERY;
         { tt::AppCall app; sink->AddRef(); }
         pthread_mutex_lock(&async_lock_);
         notif_sinks_.push_back(sink);
@@ -5592,6 +5690,8 @@ public:
     }
     HRESULT WINAPI ExecMethod(BSTR path, BSTR method, LONG flags, IWbemContext *ctx, IWbemClassObject *in_params, IWbemClassObject **out, IWbemCallResult **res) override
     {
+        if (out && !tt_mem_writable(out, sizeof(*out))) return WBEM_E_INVALID_PARAMETER;
+        if (res && !tt_mem_writable(res, sizeof(*res))) return WBEM_E_INVALID_PARAMETER;
         if (out) *out = nullptr;
         if (res) *res = nullptr;
         size_t plen = 0, mlen = 0;
@@ -5601,9 +5701,10 @@ public:
         HRESULT hr = exec_method_impl(path, method, ctx, in_params, &co);
         bool semisync = (flags & WBEM_FLAG_RETURN_IMMEDIATELY) != 0 && res != nullptr;
         if (semisync) {
-            *res = new (std::nothrow) CallResult(hr, co, nullptr);
+            CallResult *cr = new (std::nothrow) CallResult(hr, co, nullptr);
             if (co) co->Release();
-            return *res ? S_OK : WBEM_E_OUT_OF_MEMORY;
+            *res = cr;
+            return cr ? S_OK : WBEM_E_OUT_OF_MEMORY;
         }
         if (SUCCEEDED(hr) && out) *out = co;
         else if (co) co->Release();
@@ -5616,16 +5717,18 @@ public:
             !tt_safe_cwcsnlen(path, 4096, &plen) || !tt_safe_cwcsnlen(method, 4096, &mlen) || !plen || !mlen)
             return WBEM_E_INVALID_PARAMETER;
         if (in_params && !tt_probe_com_iface(in_params, 5, true)) return WBEM_E_INVALID_PARAMETER;
+        com_hold<Services> self(this);
         ClassObject *co = nullptr;
         HRESULT hr = exec_method_impl(path, method, ctx, in_params, &co);
-        { tt::AppCall app; sink->AddRef(); }
+        if (!sink_addref_guarded(sink)) { if (co) co->Release(); return S_OK; }
+        bool ind_ok = true;
         if (SUCCEEDED(hr) && co) {
             IWbemClassObject *obj = co;
-            { tt::AppCall app; sink->Indicate(1, &obj); }
+            ind_ok = sink_indicate_guarded(sink, 1, &obj);
         }
         if (co) co->Release();
-        { tt::AppCall app; sink->SetStatus(WBEM_STATUS_COMPLETE, hr, nullptr, nullptr); }
-        { tt::AppCall app; sink->Release(); }
+        if (ind_ok) sink_set_status_guarded(sink, WBEM_STATUS_COMPLETE, hr);
+        sink_release_guarded(sink);
         return S_OK;
     }
 };
@@ -6515,8 +6618,13 @@ static bool acpi_table(DWORD id, std::vector<unsigned char> &t, bool allow_synth
     for (int i = 0; i < 4; i++)
         if (char c = name[i]; !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == ' ')) { tt_set_last_error(1168 /* ERROR_NOT_FOUND */); return false; }
     std::string path = std::string("/sys/firmware/acpi/tables/") + name;
-    int fd = open(tt_fp::host_path(path.c_str()).c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0 && errno == ENOENT) fd = open(tt_fp::host_path((path + "1").c_str()).c_str(), O_RDONLY | O_CLOEXEC);   /* several of a kind: SSDT1..SSDTn, no bare SSDT */
+    std::string p0 = tt_fp::host_path(path.c_str());
+    int fd;
+    do { fd = open(p0.c_str(), O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+    if (fd < 0 && errno == ENOENT) {
+        std::string p1 = tt_fp::host_path((path + "1").c_str());
+        do { fd = open(p1.c_str(), O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);   /* several of a kind: SSDT1..SSDTn, no bare SSDT */
+    }
     if (fd < 0) {
         if (allow_synth && id == 0x54445358u /* XSDT */ && (errno == EACCES || errno == EPERM || errno == ENOENT)) {
             acpi_synth_xsdt(t);

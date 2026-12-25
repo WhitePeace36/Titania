@@ -13205,3 +13205,10 @@ src/shell_ext.cpp                    ^test_h12_w1f_shell_prop_1440\b
 src/propsys.cpp                      ^test_h12_w1f_shell_prop_1440\b
 src/windows_storage.cpp              ^test_h12_w1f_shell_prop_1440\b
 tests/test_h12_w1f_shell_prop_1440.c ^test_h12_w1f_shell_prop_1440\b
+# test_h11_w2e_wmi_cert_1440: H11S-8, H11S-11, H11S-12 (crypt_asn1), H11S-13 (wmi), H11S-14
+src/wmi.cpp                                ^test_h11_w2e_wmi_cert_1440\b
+src/wbemdisp.cpp                           ^test_h11_w2e_wmi_cert_1440\b
+src/crypt_cert.cpp                         ^test_h11_w2e_wmi_cert_1440\b
+src/crypt_asn1.cpp                         ^test_h11_w2e_wmi_cert_1440\b
+src/schannel.cpp                           ^test_h11_w2e_wmi_cert_1440\b
+tests/test_h11_w2e_wmi_cert_1440.c         ^test_h11_w2e_wmi_cert_1440\b
