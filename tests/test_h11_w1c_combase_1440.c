@@ -117,8 +117,7 @@ typedef HRESULT (WINAPI *fn_InternalReleaseMarshalObjRef)(OBJREF_T *);
 typedef HRESULT (WINAPI *fn_CoPushServiceDomain)(IUnknown *);
 typedef HRESULT (WINAPI *fn_CoPopServiceDomain)(IUnknown **);
 typedef HRESULT (WINAPI *fn_CoCreateObjectInContext)(IUnknown *, IUnknown *, const GUID *, void **);
-typedef HRESULT (WINAPI *fn_CoEnableCallCancellation)(void *);
-typedef HRESULT (WINAPI *fn_CoDisableCallCancellation)(void *);
+typedef HRESULT (WINAPI *fn_CoSetCancelObject)(IUnknown *);
 typedef HRESULT (WINAPI *fn_CoGetCancelObject)(DWORD, const GUID *, void **);
 
 static const GUID kIID_IUnknown =
@@ -163,6 +162,8 @@ static fn_InternalReleaseMarshalObjRef pInternalReleaseMarshalObjRef;
 static fn_CoPushServiceDomain          pCoPushServiceDomain;
 static fn_CoPopServiceDomain           pCoPopServiceDomain;
 static fn_CoCreateObjectInContext      pCoCreateObjectInContext;
+static fn_CoSetCancelObject            pCoSetCancelObject;
+static fn_CoGetCancelObject            pCoGetCancelObject;
 
 static HSTRING_ mk_hstr(const WCHAR *s)
 {
@@ -197,6 +198,14 @@ static void test_h11w_6(void)
     hs = (HSTRING_)(uintptr_t)0xdead;
     CHECK(pWinPromote(forged, &hs) == E_INVALIDARG && hs == NULL,
           "H11W-6: WindowsPromoteStringBuffer rejects OOB d[len] into NOACCESS");
+
+    /* Forged h->buf != d (NOACCESS) with valid len and NUL terminator at d[len] */
+    forged->len = 2;
+    forged->buf = (const WCHAR *)g_noaccess;
+    ((WCHAR *)((char *)forged + offsetof(FakeHstr, refs) + sizeof(int)))[2] = 0;
+    hs = (HSTRING_)(uintptr_t)0xdead;
+    CHECK(pWinPromote(forged, &hs) == E_INVALIDARG && hs == NULL,
+          "H11W-6: WindowsPromoteStringBuffer rejects forged h->buf != d");
 
     /* Unwritable out pointer */
     CHECK(pWinPromote(NULL, (HSTRING_ *)g_noaccess) == E_POINTER,
@@ -975,6 +984,32 @@ static void test_h11w_14(void)
         CloseHandle(ev_done);
         (*(ThreadPoolStaticsVtbl **)tp)->Release(tp);
     }
+
+    /* 5c. CoGetCancelObject (acquire_top_cancel_obj) must unpin in_use on AddRef longjmp */
+    if (pCoSetCancelObject && pCoGetCancelObject) {
+        TestUnk cancel_obj;
+        memset(&cancel_obj, 0, sizeof(cancel_obj));
+        cancel_obj.lpVtbl = &g_tu_vtbl;
+        cancel_obj.refs = 1;
+        cancel_obj.jb = &jb;
+
+        hr = pCoSetCancelObject((IUnknown *)&cancel_obj);
+        CHECK(hr == S_OK && cancel_obj.refs == 2, "H11W-14: CoSetCancelObject stored cancel_obj");
+
+        cancel_obj.jump_on_addref = 1;
+        jumped = 0;
+        if (setjmp(jb) == 0) {
+            void *co = NULL;
+            pCoGetCancelObject(0, &kIID_IUnknown, &co);
+        } else {
+            jumped = 1;
+        }
+        CHECK(jumped == 1, "H11W-14: longjmp out of CoGetCancelObject AddRef");
+
+        hr = pCoSetCancelObject(NULL);
+        CHECK(hr == S_OK && cancel_obj.refs == 1,
+              "H11W-14: CoSetCancelObject(NULL) released cancel_obj after AddRef unwind");
+    }
 }
 
 int main(int argc, char **argv)
@@ -1016,6 +1051,8 @@ int main(int argc, char **argv)
     pCoPushServiceDomain          = (fn_CoPushServiceDomain)GetProcAddress(cb, "CoPushServiceDomain");
     pCoPopServiceDomain           = (fn_CoPopServiceDomain)GetProcAddress(cb, "CoPopServiceDomain");
     pCoCreateObjectInContext      = (fn_CoCreateObjectInContext)GetProcAddress(cb, "CoCreateObjectInContext");
+    pCoSetCancelObject            = (fn_CoSetCancelObject)GetProcAddress(cb, "CoSetCancelObject");
+    pCoGetCancelObject            = (fn_CoGetCancelObject)GetProcAddress(cb, "CoGetCancelObject");
 
     HRESULT rhr = pRoInit(1 /* RO_INIT_MULTITHREADED */);
     CHECK(SUCCEEDED(rhr), "RoInitialize(MTA)");

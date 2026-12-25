@@ -49,8 +49,10 @@ constexpr uint32_t HSTR_FLAG_REF = 1u;
 constexpr uint32_t HSTR_FLAG_BUFFER = 0x80000000u;
 constexpr uint32_t HSTRING_MAX_CHARS_ = 0x7FFFFFF0u / sizeof(WCHAR);
 
-bool probe_hstring_valid(HSTRING h, bool need_ref_write)
+bool probe_hstring_valid(HSTRING h, bool need_ref_write, const WCHAR **buf_out = nullptr, uint32_t *len_out = nullptr)
 {
+    if (buf_out) *buf_out = nullptr;
+    if (len_out) *len_out = 0;
     if (!h) return true;
     NTSTATUS st = 0;
     hstr_ hdr{};
@@ -61,6 +63,8 @@ bool probe_hstring_valid(HSTRING h, bool need_ref_write)
     if (need_ref_write && !(hdr.flags & HSTR_FLAG_REF)) {
         if (!tt_probe_write_range((char *)h + offsetof(hstr_, refs), sizeof(int), &st)) return false;
     }
+    if (buf_out) *buf_out = hdr.buf;
+    if (len_out) *len_out = hdr.len;
     return true;
 }
 
@@ -252,18 +256,15 @@ WINAPI ULONG tt_hstring_user_size(ULONG *flags, ULONG start, HSTRING *ph, bool w
         raise_rpc(ndr::RPC_X_NULL_REF_POINTER);
         return start;
     }
-    if (h && !probe_hstring_valid(h, false)) {
+    uint32_t len = 0;
+    if (h && !probe_hstring_valid(h, false, nullptr, &len)) {
         raise_rpc(ndr::RPC_X_BAD_STUB_DATA);
         return start;
     }
     DWORD err = 0;
     ULONG sz = align_len_checked(start, 7, &err);
-    uint32_t len = 0;
     if (ctx == 3 /* MSHCTX_INPROC */) sz = add_len_checked(sz, 2ull * hstr_ptr_size(wide), &err);
-    else {
-        if (h) api<const WCHAR *(WINAPI *)(HSTRING, uint32_t *)>("combase", "WindowsGetStringRawBuffer")(h, &len);
-        sz = add_len_checked(sz, 8ull + (uint64_t)len * 2ull, &err);
-    }
+    else sz = add_len_checked(sz, 8ull + (uint64_t)len * 2ull, &err);
     if (err) raise_rpc(err);
     return sz;
 }
@@ -285,7 +286,9 @@ WINAPI unsigned char *tt_hstring_user_marshal(ULONG *flags, unsigned char *buf, 
         return buf;
     }
     bool inproc = (ctx == 3 /* MSHCTX_INPROC */);
-    if (h && !probe_hstring_valid(h, inproc)) {
+    const WCHAR *s = nullptr;
+    uint32_t len = 0;
+    if (h && !probe_hstring_valid(h, inproc, &s, &len)) {
         raise_rpc(ndr::RPC_X_BAD_STUB_DATA);
         return buf;
     }
@@ -309,9 +312,7 @@ WINAPI unsigned char *tt_hstring_user_marshal(ULONG *flags, unsigned char *buf, 
         memcpy(base + ptr, &raw, ptr);
         return base + 2 * ptr;
     }
-    uint32_t len = 0;
-    const WCHAR *s = h ? api<const WCHAR *(WINAPI *)(HSTRING, uint32_t *)>("combase", "WindowsGetStringRawBuffer")(h, &len) : nullptr;
-    if (len > HSTRING_MAX_CHARS_ || !tt_probe_write_range(base, 8u + (size_t)len * 2u, &st)) {
+    if (!tt_probe_write_range(base, 8u + (size_t)len * 2u, &st)) {
         raise_rpc(ndr::RPC_X_BAD_STUB_DATA);
         return nullptr;
     }
@@ -427,8 +428,9 @@ static WINAPI HRESULT tt_WindowsPromoteStringBuffer(void *buf_handle, HSTRING *o
     hstr_ *h = (hstr_ *)buf_handle;
     uint32_t flags = h->flags;
     uint32_t len = h->len;
-    if (flags != HSTR_FLAG_BUFFER || len > HSTRING_MAX_CHARS_) return E_INVALIDARG;
+    const WCHAR *buf = h->buf;
     WCHAR *d = (WCHAR *)((char *)h + offsetof(hstr_, refs) + sizeof(int));
+    if (flags != HSTR_FLAG_BUFFER || len > HSTRING_MAX_CHARS_ || buf != d) return E_INVALIDARG;
     if (!tt_probe_read_range(d, ((size_t)len + 1) * sizeof(WCHAR), &st)) return E_INVALIDARG;
     if (d[len]) return E_INVALIDARG;   /* the program wrote over the terminator; the buffer stays the caller's */
     if (len == 0) {
@@ -438,6 +440,8 @@ static WINAPI HRESULT tt_WindowsPromoteStringBuffer(void *buf_handle, HSTRING *o
         return S_OK;
     }
     h->flags = 0;
+    h->len = len;
+    h->buf = d;
     h->refs = 1;
     *out = (HSTRING)h;
     return S_OK;
@@ -460,9 +464,9 @@ static WINAPI HRESULT tt_WindowsSubstring(HSTRING s, uint32_t start, HSTRING *ou
     NTSTATUS st = 0;
     if (!out || !tt_probe_write_range(out, sizeof(*out), &st)) return E_INVALIDARG;
     *out = nullptr;
-    if (s && !probe_hstring_valid(s, false)) return E_INVALIDARG;
+    const WCHAR *p = nullptr;
     uint32_t len = 0;
-    const WCHAR *p = s ? api<const WCHAR *(WINAPI *)(HSTRING, uint32_t *)>("combase", "WindowsGetStringRawBuffer")(s, &len) : nullptr;
+    if (s && !probe_hstring_valid(s, false, &p, &len)) return E_INVALIDARG;
     if (start > len) return E_BOUNDS_;
     if (start == len) return S_OK;
     return api<HRESULT (WINAPI *)(const WCHAR *, uint32_t, HSTRING *)>("combase", "WindowsCreateString")(p + start, len - start, out);
@@ -473,9 +477,9 @@ static WINAPI HRESULT tt_WindowsSubstringWithSpecifiedLength(HSTRING s, uint32_t
     NTSTATUS st = 0;
     if (!out || !tt_probe_write_range(out, sizeof(*out), &st)) return E_INVALIDARG;
     *out = nullptr;
-    if (s && !probe_hstring_valid(s, false)) return E_INVALIDARG;
+    const WCHAR *p = nullptr;
     uint32_t len = 0;
-    const WCHAR *p = s ? api<const WCHAR *(WINAPI *)(HSTRING, uint32_t *)>("combase", "WindowsGetStringRawBuffer")(s, &len) : nullptr;
+    if (s && !probe_hstring_valid(s, false, &p, &len)) return E_INVALIDARG;
     if (start > len || sub_len > len - start) return E_BOUNDS_;
     if (!sub_len) return S_OK;
     return api<HRESULT (WINAPI *)(const WCHAR *, uint32_t, HSTRING *)>("combase", "WindowsCreateString")(p + start, sub_len, out);
@@ -486,10 +490,10 @@ static WINAPI HRESULT tt_WindowsTrimStringStart(HSTRING s, HSTRING trim, HSTRING
     NTSTATUS st = 0;
     if (!out || !tt_probe_write_range(out, sizeof(*out), &st)) return E_INVALIDARG;
     *out = nullptr;
-    if ((s && !probe_hstring_valid(s, true)) || (trim && !probe_hstring_valid(trim, false))) return E_INVALIDARG;
+    const WCHAR *sp = nullptr, *tp = nullptr;
     uint32_t slen = 0, tlen = 0;
-    const WCHAR *sp = s ? api<const WCHAR *(WINAPI *)(HSTRING, uint32_t *)>("combase", "WindowsGetStringRawBuffer")(s, &slen) : nullptr;
-    const WCHAR *tp = trim ? api<const WCHAR *(WINAPI *)(HSTRING, uint32_t *)>("combase", "WindowsGetStringRawBuffer")(trim, &tlen) : nullptr;
+    if ((s && !probe_hstring_valid(s, true, &sp, &slen)) || (trim && !probe_hstring_valid(trim, false, &tp, &tlen)))
+        return E_INVALIDARG;
     if (!tlen) return E_INVALIDARG;
     if (!slen) return S_OK;
     uint32_t pos = 0;
@@ -504,10 +508,10 @@ static WINAPI HRESULT tt_WindowsTrimStringEnd(HSTRING s, HSTRING trim, HSTRING *
     NTSTATUS st = 0;
     if (!out || !tt_probe_write_range(out, sizeof(*out), &st)) return E_INVALIDARG;
     *out = nullptr;
-    if ((s && !probe_hstring_valid(s, true)) || (trim && !probe_hstring_valid(trim, false))) return E_INVALIDARG;
+    const WCHAR *sp = nullptr, *tp = nullptr;
     uint32_t slen = 0, tlen = 0;
-    const WCHAR *sp = s ? api<const WCHAR *(WINAPI *)(HSTRING, uint32_t *)>("combase", "WindowsGetStringRawBuffer")(s, &slen) : nullptr;
-    const WCHAR *tp = trim ? api<const WCHAR *(WINAPI *)(HSTRING, uint32_t *)>("combase", "WindowsGetStringRawBuffer")(trim, &tlen) : nullptr;
+    if ((s && !probe_hstring_valid(s, true, &sp, &slen)) || (trim && !probe_hstring_valid(trim, false, &tp, &tlen)))
+        return E_INVALIDARG;
     if (!tlen) return E_INVALIDARG;
     if (!slen) return S_OK;
     uint32_t end = slen;

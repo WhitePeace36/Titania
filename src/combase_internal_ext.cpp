@@ -786,7 +786,7 @@ static void prune_dead_dde_locked(void)
     for (size_t i = 0; i < g_dde_cache.size(); ) {
         auto &e = g_dde_cache[i];
         if (e.win_dde && window_dead(e.win_dde)) e.win_dde = nullptr;
-        if (e.in_use == 0 && (e.removed || (!e.win_dde && !e.punk))) {
+        if (e.in_use == 0 && !e.punk && (e.removed || !e.win_dde)) {
             g_dde_cache.erase(g_dde_cache.begin() + (long)i);
         } else {
             i++;
@@ -1203,16 +1203,22 @@ static WINAPI BOOL tt_InternalCCGetClassInformationFromKey(DDECLASSINFO_ *lpDdeI
         refs.hold((void *)(uintptr_t)key, drain_removed_dde);
         bool alive = probe_com_obj(punk, 3);
         if (alive) { tt::AppCall app; punk->AddRef(); }
+        tt::IUnknown *drop = nullptr;
         {
             tt::ScopedLock l(g_state_lock);
             for (size_t i = 0; i < g_dde_cache.size(); i++) {
                 if (g_dde_cache[i].key != key) continue;
                 if (g_dde_cache[i].in_use > 0) g_dde_cache[i].in_use--;
+                if (g_dde_cache[i].in_use == 0 && g_dde_cache[i].removed) {
+                    drop = g_dde_cache[i].punk;
+                    g_dde_cache.erase(g_dde_cache.begin() + (long)i);
+                }
                 break;
             }
             dde_undo.end();
         }
-        refs.undo((void *)(uintptr_t)key);
+        refs.give((void *)(uintptr_t)key);
+        if (drop) tt_com_safe_release(drop);
         if (!alive) punk = nullptr;
     }
 
@@ -1268,16 +1274,22 @@ static WINAPI BOOL tt_InternalCCGetClassInformationForDde(const GUID *rclsid, DD
             refs.hold((void *)(uintptr_t)key, drain_removed_dde);
             bool alive = probe_com_obj(punk, 3);
             if (alive) { tt::AppCall app; punk->AddRef(); }
+            tt::IUnknown *drop = nullptr;
             {
                 tt::ScopedLock l(g_state_lock);
                 for (size_t i = 0; i < g_dde_cache.size(); i++) {
                     if (g_dde_cache[i].key != key) continue;
                     if (g_dde_cache[i].in_use > 0) g_dde_cache[i].in_use--;
+                    if (g_dde_cache[i].in_use == 0 && g_dde_cache[i].removed) {
+                        drop = g_dde_cache[i].punk;
+                        g_dde_cache.erase(g_dde_cache.begin() + (long)i);
+                    }
                     break;
                 }
                 dde_undo.end();
             }
-            refs.undo((void *)(uintptr_t)key);
+            refs.give((void *)(uintptr_t)key);
+            if (drop) tt_com_safe_release(drop);
             if (!alive) punk = nullptr;
         }
         DDECLASSINFO_ out = in;
