@@ -46,6 +46,7 @@ static const GUID kIID_IRowPosition   = { 0x0C733A94, 0x2A1C, 0x11CE, { 0xAD,0xE
 static const GUID kCLSID_MSDAInit     = { 0x2206CDB0, 0x19C1, 0x11D1, { 0x89,0xE0,0x00,0xC0,0x4F,0xD7,0xA8,0x29 } };
 static const GUID kIID_IDataInitialize = { 0x2206CCB1, 0x19C1, 0x11D1, { 0x89,0xE0,0x00,0xC0,0x4F,0xD7,0xA8,0x29 } };
 static const GUID kIID_IDBProperties  = { 0x0C733A8A, 0x2A1C, 0x11CE, { 0xAD,0xE5,0x00,0xAA,0x00,0x44,0x77,0x3D } };
+static const GUID kIID_IRowsetInfo    = { 0x0C733A55, 0x2A1C, 0x11CE, { 0xAD,0xE5,0x00,0xAA,0x00,0x44,0x77,0x3D } };
 
 static const GUID kCLSID_MimeBody     = { 0xFD853CDB, 0x7F86, 0x11D0, { 0x82,0x52,0x00,0xC0,0x4F,0xD8,0x5A,0xB4 } };
 static const GUID kIID_IMimeBody      = { 0xC558834C, 0x7F86, 0x11D0, { 0x82,0x52,0x00,0xC0,0x4F,0xD8,0x5A,0xB4 } };
@@ -183,6 +184,9 @@ static FakeObj g_bad_idbprops = { g_bad_idbprops_vtbl };
 static void *g_bad_iacc_vtbl[7] = { (void *)su_qi, (void *)su_addref, (void *)su_release, NULL, NULL, NULL, NULL };
 static FakeObj g_bad_iacc = { g_bad_iacc_vtbl };
 
+static void *g_bad_ri_vtbl[6] = { (void *)su_qi, (void *)su_addref, (void *)su_release, NULL, NULL, NULL };
+static FakeObj g_bad_ri = { g_bad_ri_vtbl };
+
 static HRESULT WINAPI bp_qi(void *self, const GUID *iid, void **out) {
     BadProviderUnk *bp = (BadProviderUnk *)self;
     if (!out) return E_POINTER;
@@ -197,6 +201,10 @@ static HRESULT WINAPI bp_qi(void *self, const GUID *iid, void **out) {
     }
     if (bp->bad_slot == 1 && IsEqualGUID(iid, &kIID_IAccessor)) {
         *out = &g_bad_iacc;
+        return S_OK;
+    }
+    if (bp->bad_slot == 2 && IsEqualGUID(iid, &kIID_IRowsetInfo)) {
+        *out = &g_bad_ri;
         return S_OK;
     }
     *out = NULL;
@@ -495,6 +503,10 @@ static void test_h11o_4_com_probes(void)
                     acc->v->Release(acc);
                 }
             }
+            /* Review R1 regression: put_Rowset -> attach_rowset with provider returning bad IRowsetInfo (null slot 3) */
+            BadProviderUnk bp_ri = { g_bp_vtbl, 1, 2 };
+            hr = rc->v->put_Rowset(rc, &bp_ri);
+            CHECK(SUCCEEDED(hr), "put_Rowset(bad IRowsetInfo) should not crash, hr=0x%08lx", (unsigned long)hr);
             rc->v->Release(rc);
         }
     }
@@ -738,6 +750,23 @@ typedef struct {
     volatile LONG stop;
 } ProtRaceCtx;
 
+static void *g_veh_race_page = NULL;
+static LONG CALLBACK race_page_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep && ep->ExceptionRecord &&
+        ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
+        g_veh_race_page) {
+        uintptr_t addr = (uintptr_t)ep->ExceptionRecord->ExceptionInformation[1];
+        uintptr_t base = (uintptr_t)g_veh_race_page;
+        if (addr >= base && addr < base + 4096) {
+            DWORD oldp = 0;
+            VirtualProtect(g_veh_race_page, 4096, PAGE_READWRITE, &oldp);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 static DWORD WINAPI prot_toggle_thread(LPVOID arg)
 {
     ProtRaceCtx *c = (ProtRaceCtx *)arg;
@@ -800,7 +829,7 @@ static void test_h11o_7_sat_offlock(void)
 
     IStream_Release(vs);
 
-    /* IMimeMessage::GetSizeMax / GetMessageSize / GetBody sanity */
+    /* IMimeMessage::GetSizeMax / GetMessageSize / GetBody / CountBodies off-lock race */
     typedef struct {
         HRESULT (WINAPI *QI)(void *, const GUID *, void **);
         ULONG   (WINAPI *AddRef)(void *);
@@ -813,8 +842,10 @@ static void test_h11o_7_sat_offlock(void)
         HRESULT (WINAPI *InitNew)(void *);
         void *GetMessageSource;
         HRESULT (WINAPI *GetMessageSize)(void *, ULONG *, DWORD);
-        void *tree_mid[7];
+        void *tree_mid[8]; /* LoadOffsetTable..InsertBody */
         HRESULT (WINAPI *GetBody)(void *, DWORD, HANDLE, HANDLE *);
+        void *tree_post[2]; /* DeleteBody, MoveBody */
+        HRESULT (WINAPI *CountBodies)(void *, HANDLE, BYTE, ULONG *);
     } IMimeMsgV;
     typedef struct { IMimeMsgV *v; } IMimeMsgObj;
     IMimeMsgObj *msg = NULL;
@@ -825,9 +856,29 @@ static void test_h11o_7_sat_offlock(void)
         ULARGE_INTEGER szm = { 0 };
         ULONG msz = 99;
         HANDLE hroot = NULL;
+        ULONG nb = 0;
         CHECK(SUCCEEDED(msg->v->GetSizeMax(msg, &szm)) && szm.QuadPart == 0, "GetSizeMax failed");
         CHECK(SUCCEEDED(msg->v->GetMessageSize(msg, &msz, 0)) && msz == 0, "GetMessageSize failed");
         CHECK(SUCCEEDED(msg->v->GetBody(msg, 0 /* IBL_ROOT */, NULL, &hroot)) && hroot != NULL, "GetBody(ROOT) failed");
+        CHECK(SUCCEEDED(msg->v->CountBodies(msg, hroot, 1, &nb)) && nb == 1, "CountBodies expected 1 got %lu", (unsigned long)nb);
+
+        /* Review R1 regression: race CountBodies out-param write against VirtualProtect(PAGE_NOACCESS) */
+        void *cpage = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(cpage != NULL, "VirtualAlloc cpage failed");
+        if (cpage) {
+            g_veh_race_page = cpage;
+            PVOID vh = AddVectoredExceptionHandler(1, race_page_veh);
+            ProtRaceCtx crc = { cpage, 0 };
+            HANDLE cth = CreateThread(NULL, 0, prot_toggle_thread, &crc, 0, NULL);
+            for (int i = 0; i < 400; i++) {
+                msg->v->CountBodies(msg, hroot, 1, (ULONG *)cpage);
+            }
+            InterlockedExchange(&crc.stop, 1);
+            if (cth) { WaitForSingleObject(cth, 2000); CloseHandle(cth); }
+            if (vh) RemoveVectoredExceptionHandler(vh);
+            g_veh_race_page = NULL;
+            VirtualFree(cpage, 0, MEM_RELEASE);
+        }
         msg->v->Release(msg);
     }
 }

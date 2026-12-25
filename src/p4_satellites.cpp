@@ -3367,8 +3367,9 @@ struct MimeMessageImpl final : IMimeMessage_sat {
     HRESULT WINAPI CountBodies(HANDLE hBody, BYTE, ULONG *pc) override {
         if (!pc || !tt_mem_writable(pc, sizeof(ULONG))) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
-        *pc = (hBody == (HANDLE)(intptr_t)-1 || (!bodies_.empty() && hBody == bodies_[0]->handle_)) ? (ULONG)bodies_.size() : (find_body_locked(hBody) ? 1u : 0u);
+        ULONG n = (hBody == (HANDLE)(intptr_t)-1 || (!bodies_.empty() && hBody == bodies_[0]->handle_)) ? (ULONG)bodies_.size() : (find_body_locked(hBody) ? 1u : 0u);
         pthread_mutex_unlock(&mu_);
+        *pc = n;
         return S_OK;
     }
     HRESULT WINAPI FindFirst(void *pFind, HANDLE *ph) override {

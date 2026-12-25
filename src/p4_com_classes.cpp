@@ -3975,7 +3975,7 @@ class SingleCPCTearOff final : public IConnectionPointContainer_ {
                 hr = pUnkSink->QueryInterface(cpc_->iid_, (void **)&sink);
             }
             if (hr < 0 || !sink || !tt_probe_com_slots(sink, {})) {
-                tt::com_release_safe(sink);
+                if (hr >= 0 && sink) tt::com_release_safe(sink);
                 *pdwCookie = 0;
                 return CONNECT_E_CANNOTCONNECT_;
             }
@@ -5468,16 +5468,16 @@ class ADORecordsetObj final : public _Recordset_ {
     static void release_one_accessor(IUnknown *raw, ULONG_PTR hacc)
     {
         if (!raw || !hacc) return;
-        IAccessor_ *acc = nullptr;
-        if (raw->QueryInterface(IID_IAccessor_, (void **)&acc) == S_OK && acc) {
-            acc->ReleaseAccessor(hacc, nullptr);
-            acc->Release();
+        if (IAccessor_ *acc = qi_guest<IAccessor_>(raw, IID_IAccessor_, {6})) {
+            { tt::AppCall app; acc->ReleaseAccessor(hacc, nullptr); }
+            tt::com_release_safe(acc);
         }
     }
 
     static void release_old_row_with_addref(IRowset_ *rs, ULONG_PTR hrow)
     {
-        if (!rs || !hrow) return;
+        if (!rs || !hrow || !tt_probe_com_slots(rs, {3, 6})) return;
+        tt::AppCall app;
         rs->AddRefRows(1, &hrow, nullptr, nullptr);
         rs->ReleaseRows(1, &hrow, nullptr, nullptr, nullptr);
         rs->ReleaseRows(1, &hrow, nullptr, nullptr, nullptr);
@@ -5491,10 +5491,9 @@ class ADORecordsetObj final : public _Recordset_ {
     {
         if (!raw || !raw->ptr) return;
         if (had_hrow && hrow) {
-            IRowset_ *rs = nullptr;
-            if (raw->ptr->QueryInterface(IID_IRowset_, (void **)&rs) == S_OK && rs) {
-                rs->ReleaseRows(1, &hrow, nullptr, nullptr, nullptr);
-                rs->Release();
+            if (IRowset_ *rs = qi_guest<IRowset_>(raw->ptr, IID_IRowset_, {6})) {
+                { tt::AppCall app; rs->ReleaseRows(1, &hrow, nullptr, nullptr, nullptr); }
+                tt::com_release_safe(rs);
             }
         }
         if (bm_acc) release_one_accessor(raw->ptr, bm_acc);
@@ -5502,10 +5501,9 @@ class ADORecordsetObj final : public _Recordset_ {
         for (auto &kv : waccs) release_one_accessor(raw->ptr, kv.second);
         if (seek_acc) release_one_accessor(raw->ptr, seek_acc);
         if (ch) {
-            IChapteredRowset_ *cr = nullptr;
-            if (raw->ptr->QueryInterface(IID_IChapteredRowset_, (void **)&cr) == S_OK && cr) {
-                cr->ReleaseChapter(ch, nullptr);
-                cr->Release();
+            if (IChapteredRowset_ *cr = qi_guest<IChapteredRowset_>(raw->ptr, IID_IChapteredRowset_, {4})) {
+                { tt::AppCall app; cr->ReleaseChapter(ch, nullptr); }
+                tt::com_release_safe(cr);
             }
         }
     }
@@ -5530,12 +5528,13 @@ class ADORecordsetObj final : public _Recordset_ {
     void load_columns_from_raw(IUnknown *raw)
     {
         if (!raw) return;
-        IColumnsInfo_ *ci = nullptr;
-        if (raw->QueryInterface(IID_IColumnsInfo_, (void **)&ci) == S_OK && ci) {
+        if (IColumnsInfo_ *ci = qi_guest<IColumnsInfo_>(raw, IID_IColumnsInfo_, {3})) {
             ULONG_PTR ncols = 0;
             DBCOLUMNINFO_ *cinfo = nullptr;
             WCHAR *sbuf = nullptr;
-            if (ci->GetColumnInfo(&ncols, &cinfo, &sbuf) == S_OK && cinfo) {
+            HRESULT chr;
+            { tt::AppCall app; chr = ci->GetColumnInfo(&ncols, &cinfo, &sbuf); }
+            if (chr == S_OK && cinfo) {
                 if (ADOFieldsObj *f = ensure_fields()) {
                     f->replace_from_columns(cinfo, ncols, this);
                     f->Release();
@@ -5543,18 +5542,19 @@ class ADORecordsetObj final : public _Recordset_ {
                 tt_CoTaskMemFree(cinfo);
                 if (sbuf) tt_CoTaskMemFree(sbuf);
             }
-            ci->Release();
+            tt::com_release_safe(ci);
         }
     }
 
     bool read_row_bm(IUnknown *raw, ULONG_PTR hrow, ULONG_PTR bm_acc, int32_t *out_bm)
     {
         if (!raw || !hrow || !bm_acc) return false;
-        IRowset_ *rs = nullptr;
-        if (raw->QueryInterface(IID_IRowset_, (void **)&rs) != S_OK || !rs) return false;
+        IRowset_ *rs = qi_guest<IRowset_>(raw, IID_IRowset_, {4});
+        if (!rs) return false;
         BmRowBuf_ bbuf{};
-        HRESULT hr = rs->GetData(hrow, bm_acc, &bbuf);
-        rs->Release();
+        HRESULT hr;
+        { tt::AppCall app; hr = rs->GetData(hrow, bm_acc, &bbuf); }
+        tt::com_release_safe(rs);
         if (hr < 0) return false;
         *out_bm = bbuf.val;
         return true;
@@ -5570,8 +5570,8 @@ class ADORecordsetObj final : public _Recordset_ {
             return h;
         }
         pthread_mutex_unlock(&mu_);
-        IAccessor_ *ia = nullptr;
-        if (raw->QueryInterface(IID_IAccessor_, (void **)&ia) != S_OK || !ia) return 0;
+        IAccessor_ *ia = qi_guest<IAccessor_>(raw, IID_IAccessor_, {4});
+        if (!ia) return 0;
         DBBINDING_ b{};
         b.iOrdinal = ord;
         b.obValue = offsetof(VarRowBuf_, val);
@@ -5582,8 +5582,9 @@ class ADORecordsetObj final : public _Recordset_ {
         b.cbMaxLen = sizeof(VARIANT);
         b.wType = VT_VARIANT;
         ULONG_PTR hacc = 0;
-        HRESULT hr = ia->CreateAccessor(2 /* DBACCESSOR_ROWDATA */, 1, &b, 0, &hacc, nullptr);
-        ia->Release();
+        HRESULT hr;
+        { tt::AppCall app; hr = ia->CreateAccessor(2 /* DBACCESSOR_ROWDATA */, 1, &b, 0, &hacc, nullptr); }
+        tt::com_release_safe(ia);
         if (hr < 0 || !hacc) return 0;
         ULONG_PTR drop = 0;
         pthread_mutex_lock(&mu_);
@@ -5605,8 +5606,8 @@ class ADORecordsetObj final : public _Recordset_ {
             return h;
         }
         pthread_mutex_unlock(&mu_);
-        IAccessor_ *ia = nullptr;
-        if (raw->QueryInterface(IID_IAccessor_, (void **)&ia) != S_OK || !ia) return 0;
+        IAccessor_ *ia = qi_guest<IAccessor_>(raw, IID_IAccessor_, {4});
+        if (!ia) return 0;
         DBBINDING_ b{};
         b.iOrdinal = ord;
         b.obValue = 0;
@@ -5615,8 +5616,9 @@ class ADORecordsetObj final : public _Recordset_ {
         b.cbMaxLen = sizeof(VARIANT);
         b.wType = VT_VARIANT;
         ULONG_PTR hacc = 0;
-        HRESULT hr = ia->CreateAccessor(2 /* DBACCESSOR_ROWDATA */, 1, &b, 0, &hacc, nullptr);
-        ia->Release();
+        HRESULT hr;
+        { tt::AppCall app; hr = ia->CreateAccessor(2 /* DBACCESSOR_ROWDATA */, 1, &b, 0, &hacc, nullptr); }
+        tt::com_release_safe(ia);
         if (hr < 0 || !hacc) return 0;
         ULONG_PTR drop = 0;
         pthread_mutex_lock(&mu_);
@@ -5647,17 +5649,15 @@ class ADORecordsetObj final : public _Recordset_ {
             ULONG_PTR *ph = &hslot;
             HRESULT hr = E_FAIL;
             if (exact) {
-                IRowsetLocate_ *loc = nullptr;
-                if (raw->ptr->QueryInterface(IID_IRowsetLocate_, (void **)&loc) == S_OK && loc) {
+                if (IRowsetLocate_ *loc = qi_guest<IRowsetLocate_>(raw->ptr, IID_IRowsetLocate_, {9})) {
                     BYTE first_bm = 1 /* DBBMK_FIRST */;
-                    hr = loc->GetRowsAt(0, ch, 1, &first_bm, 0, 1, &got, &ph);
-                    loc->Release();
+                    { tt::AppCall app; hr = loc->GetRowsAt(0, ch, 1, &first_bm, 0, 1, &got, &ph); }
+                    tt::com_release_safe(loc);
                 }
             } else {
-                IRowset_ *rs = nullptr;
-                if (raw->ptr->QueryInterface(IID_IRowset_, (void **)&rs) == S_OK && rs) {
-                    hr = rs->GetNextRows(ch, 0, 1, &got, &ph);
-                    rs->Release();
+                if (IRowset_ *rs = qi_guest<IRowset_>(raw->ptr, IID_IRowset_, {5})) {
+                    { tt::AppCall app; hr = rs->GetNextRows(ch, 0, 1, &got, &ph); }
+                    tt::com_release_safe(rs);
                 }
             }
             pthread_mutex_lock(&mu_);
@@ -5694,26 +5694,24 @@ class ADORecordsetObj final : public _Recordset_ {
         bool has_nfind = false;
         bool loaded_cols = false;
         if (raw) {
-            raw->AddRef();
+            if (!tt_probe_com_slots(raw, {})) return E_INVALIDARG;
+            { tt::AppCall app; raw->AddRef(); }
             new_raw = adopt_com(raw);
             auto *wrap = new (std::nothrow) ADORowsetWrapperObj(raw);
             if (!wrap) return E_OUTOFMEMORY;
             new_wrap = adopt_com(static_cast<IUnknown *>(wrap));
 
-            IUnknown *es = nullptr;
-            if (raw->QueryInterface(IID_IRowsetExactScroll_, (void **)&es) == S_OK && es) {
+            if (IUnknown *es = qi_guest<IUnknown>(raw, IID_IRowsetExactScroll_)) {
                 is_exact = true;
-                es->Release();
+                tt::com_release_safe(es);
             }
-            IUnknown *rf = nullptr;
-            if (raw->QueryInterface(IID_IRowsetFind_, (void **)&rf) == S_OK && rf) {
+            if (IUnknown *rf = qi_guest<IUnknown>(raw, IID_IRowsetFind_)) {
                 has_nfind = true;
-                rf->Release();
+                tt::com_release_safe(rf);
             }
 
             /* Query the exact OLE DB rowset property sets like msado15. */
-            IRowsetInfo_ *ri = nullptr;
-            if (raw->QueryInterface(IID_IRowsetInfo_, (void **)&ri) == S_OK && ri) {
+            if (IRowsetInfo_ *ri = qi_guest<IRowsetInfo_>(raw, IID_IRowsetInfo_, {3})) {
                 static DWORD kRowsetPropIds[17] = {
                     0x0058 /* OTHERUPDATEDELETE */, 0x0057 /* OTHERINSERT */, 0x0013 /* CANHOLDROWS */,
                     0x0015 /* CANSCROLLBACKWARDS */, 0x0075 /* UPDATABILITY */, 0x0082 /* IRowsetLocate */,
@@ -5732,7 +5730,8 @@ class ADORecordsetObj final : public _Recordset_ {
                 idsets[1].guidPropertySet = DBPROPSET_PROVIDERROWSET_;
                 ULONG nsets = 0;
                 DBPROPSET_ *sets = nullptr;
-                HRESULT phr = ri->GetProperties(2, idsets, &nsets, &sets);
+                HRESULT phr;
+                { tt::AppCall app; phr = ri->GetProperties(2, idsets, &nsets, &sets); }
                 if (phr >= 0 && sets) {
                     for (ULONG i = 0; i < nsets; i++) {
                         if (!sets[i].rgProperties) continue;
@@ -5772,13 +5771,12 @@ class ADORecordsetObj final : public _Recordset_ {
                     }
                     tt_CoTaskMemFree(sets);
                 }
-                ri->Release();
+                tt::com_release_safe(ri);
             }
 
             if (from_put_rowset) {
-                IUnknown *async_st = nullptr;
-                if (raw->QueryInterface(IID_IDBAsynchStatus_, (void **)&async_st) == S_OK && async_st)
-                    async_st->Release();
+                if (IUnknown *async_st = qi_guest<IUnknown>(raw, IID_IDBAsynchStatus_))
+                    tt::com_release_safe(async_st);
             }
 
             /* Eagerly query columns & bookmark accessor for exact-scroll or OpenRowset; on put_Rowset
@@ -5895,12 +5893,12 @@ public:
         ULONG_PTR ord = f->col_ordinal();
         ULONG_PTR acc = get_or_create_read_acc(raw->ptr, ord, nfind);
         if (!acc) return E_FAIL;
-        IRowset_ *rs = nullptr;
-        if (raw->ptr->QueryInterface(IID_IRowset_, (void **)&rs) != S_OK || !rs) return E_NOINTERFACE;
+        IRowset_ *rs = qi_guest<IRowset_>(raw->ptr, IID_IRowset_, {4});
+        if (!rs) return E_NOINTERFACE;
         VarRowBuf_ vbuf{};
         tt_VariantInit(&vbuf.val);
-        hr = rs->GetData(hrow, acc, &vbuf);
-        rs->Release();
+        { tt::AppCall app; hr = rs->GetData(hrow, acc, &vbuf); }
+        tt::com_release_safe(rs);
         if (hr >= 0) *v = vbuf.val;
         else tt_VariantClear(&vbuf.val);
         return hr;
@@ -5949,10 +5947,10 @@ public:
         ULONG_PTR ord = f->col_ordinal();
         ULONG_PTR acc = get_or_create_write_acc(raw->ptr, ord);
         if (!acc) return E_FAIL;
-        IRowsetUpdate_ *upd = nullptr;
-        if (raw->ptr->QueryInterface(IID_IRowsetUpdate_, (void **)&upd) != S_OK || !upd) return E_NOINTERFACE;
-        hr = upd->SetData(hrow, acc, &v);
-        upd->Release();
+        IRowsetUpdate_ *upd = qi_guest<IRowsetUpdate_>(raw->ptr, IID_IRowsetUpdate_, {4});
+        if (!upd) return E_NOINTERFACE;
+        { tt::AppCall app; hr = upd->SetData(hrow, acc, &v); }
+        tt::com_release_safe(upd);
         return hr;
     }
 
@@ -5993,9 +5991,9 @@ public:
     HRESULT WINAPI put_AbsolutePosition(ADO_LONGPTR_) override { return S_OK; }
     HRESULT WINAPI putref_ActiveConnection(IDispatch *c) override
     {
-        if (c && !tt_probe_com_iface(c, 7)) return E_INVALIDARG;
+        if (c && !tt_probe_com_slots(c, {})) return E_INVALIDARG;
         VARIANT v; tt_VariantInit(&v);
-        if (c) { c->AddRef(); v.vt = VT_DISPATCH; v.pdispVal = c; }
+        if (c) { { tt::AppCall app; c->AddRef(); } v.vt = VT_DISPATCH; v.pdispVal = c; }
         VarBox nb = adopt_var(v), old;
         pthread_mutex_lock(&mu_); old = std::move(active_conn_); active_conn_ = std::move(nb); pthread_mutex_unlock(&mu_);
         return S_OK;
@@ -6082,15 +6080,16 @@ public:
         VARIANT iv; tt_VariantInit(&iv);
         if (tt_VariantChangeType(&iv, &bm, 0, VT_I4) < 0) return AD_ERR_INVALIDARG_;
         int32_t want_bm = iv.lVal;
-        IRowsetLocate_ *loc = nullptr;
-        if (raw->ptr->QueryInterface(IID_IRowsetLocate_, (void **)&loc) != S_OK || !loc) return E_NOINTERFACE;
+        IRowsetLocate_ *loc = qi_guest<IRowsetLocate_>(raw->ptr, IID_IRowsetLocate_, {9});
+        if (!loc) return E_NOINTERFACE;
         if (had_hr && old_hr) {
             release_old_row_with_addref(loc, old_hr);
         }
         ULONG_PTR got = 0, hslot = 0;
         ULONG_PTR *ph = &hslot;
-        HRESULT hr = loc->GetRowsAt(0, ch, sizeof(want_bm), (const BYTE *)&want_bm, 0, 1, &got, &ph);
-        loc->Release();
+        HRESULT hr;
+        { tt::AppCall app; hr = loc->GetRowsAt(0, ch, sizeof(want_bm), (const BYTE *)&want_bm, 0, 1, &got, &ph); }
+        tt::com_release_safe(loc);
         if (hr < 0 || got == 0) {
             pthread_mutex_lock(&mu_);
             cur_hrow_ = 0;
@@ -6157,11 +6156,11 @@ public:
         pthread_mutex_unlock(&mu_);
         if (!has_raw) { *c = cnt; return S_OK; }
         if (!exact) { *c = -1; return S_OK; }
-        IRowsetExactScroll_ *es = nullptr;
-        if (raw->ptr->QueryInterface(IID_IRowsetExactScroll_, (void **)&es) == S_OK && es) {
+        if (IRowsetExactScroll_ *es = qi_guest<IRowsetExactScroll_>(raw->ptr, IID_IRowsetExactScroll_, {14})) {
             ULONG_PTR total = 0;
-            HRESULT hr = es->GetExactPosition(ch, 0, nullptr, nullptr, &total);
-            es->Release();
+            HRESULT hr;
+            { tt::AppCall app; hr = es->GetExactPosition(ch, 0, nullptr, nullptr, &total); }
+            tt::com_release_safe(es);
             if (hr >= 0) { *c = (ADO_LONGPTR_)total; return S_OK; }
         }
         *c = -1;
@@ -6169,9 +6168,9 @@ public:
     }
     HRESULT WINAPI putref_Source(IDispatch *s) override
     {
-        if (s && !tt_probe_com_iface(s, 7)) return E_INVALIDARG;
+        if (s && !tt_probe_com_slots(s, {})) return E_INVALIDARG;
         VARIANT v; tt_VariantInit(&v);
-        if (s) { s->AddRef(); v.vt = VT_DISPATCH; v.pdispVal = s; }
+        if (s) { { tt::AppCall app; s->AddRef(); } v.vt = VT_DISPATCH; v.pdispVal = s; }
         VarBox nb = adopt_var(v), old;
         pthread_mutex_lock(&mu_); old = std::move(source_); source_ = std::move(nb); pthread_mutex_unlock(&mu_);
         return S_OK;
@@ -6214,25 +6213,24 @@ public:
         }
         pthread_mutex_unlock(&mu_);
 
-        IAccessor_ *ia = nullptr;
-        IRowsetUpdate_ *upd = nullptr;
-        if (raw->ptr->QueryInterface(IID_IAccessor_, (void **)&ia) != S_OK || !ia) return E_NOINTERFACE;
-        if (raw->ptr->QueryInterface(IID_IRowsetUpdate_, (void **)&upd) != S_OK || !upd) { ia->Release(); return E_NOINTERFACE; }
+        IAccessor_ *ia = qi_guest<IAccessor_>(raw->ptr, IID_IAccessor_, {3, 4, 6});
+        if (!ia) return E_NOINTERFACE;
+        IRowsetUpdate_ *upd = qi_guest<IRowsetUpdate_>(raw->ptr, IID_IRowsetUpdate_, {5});
+        if (!upd) { tt::com_release_safe(ia); return E_NOINTERFACE; }
         ULONG_PTR hacc = 0;
-        HRESULT hr = ia->CreateAccessor(2 /* DBACCESSOR_ROWDATA */, 0, nullptr, 0, &hacc, nullptr);
+        HRESULT hr;
+        { tt::AppCall app; hr = ia->CreateAccessor(2 /* DBACCESSOR_ROWDATA */, 0, nullptr, 0, &hacc, nullptr); }
         if (hr >= 0) {
             DWORD rc = 0;
-            ia->AddRefAccessor(hacc, &rc);
+            { tt::AppCall app; ia->AddRefAccessor(hacc, &rc); }
             ULONG_PTR new_hrow = 0;
-            hr = upd->InsertRow(ch, hacc, nullptr, &new_hrow);
-            ia->ReleaseAccessor(hacc, &rc);
-            ia->ReleaseAccessor(hacc, &rc);
+            { tt::AppCall app; hr = upd->InsertRow(ch, hacc, nullptr, &new_hrow); }
+            { tt::AppCall app; ia->ReleaseAccessor(hacc, &rc); ia->ReleaseAccessor(hacc, &rc); }
             if (hr >= 0) {
                 if (had_hr && old_hr) {
-                    IRowset_ *rs = nullptr;
-                    if (raw->ptr->QueryInterface(IID_IRowset_, (void **)&rs) == S_OK && rs) {
-                        rs->ReleaseRows(1, &old_hr, nullptr, nullptr, nullptr);
-                        rs->Release();
+                    if (IRowset_ *rs = qi_guest<IRowset_>(raw->ptr, IID_IRowset_, {6})) {
+                        { tt::AppCall app; rs->ReleaseRows(1, &old_hr, nullptr, nullptr, nullptr); }
+                        tt::com_release_safe(rs);
                     }
                 }
                 int32_t new_bm = 0;
@@ -6247,8 +6245,8 @@ public:
                 pthread_mutex_unlock(&mu_);
             }
         }
-        upd->Release();
-        ia->Release();
+        tt::com_release_safe(upd);
+        tt::com_release_safe(ia);
         return hr;
     }
     HRESULT WINAPI CancelUpdate() override
@@ -6264,22 +6262,22 @@ public:
         if (!has_raw) return S_OK;
         if (!had_row || !hrow) return AD_ERR_NOCURRENTREC_;
 
-        IRowsetUpdate_ *upd = nullptr;
-        if (raw->ptr->QueryInterface(IID_IRowsetUpdate_, (void **)&upd) != S_OK || !upd) return E_NOINTERFACE;
+        IRowsetUpdate_ *upd = qi_guest<IRowsetUpdate_>(raw->ptr, IID_IRowsetUpdate_, {8, 9});
+        if (!upd) return E_NOINTERFACE;
         DWORD rstatus = 0;
-        upd->GetRowStatus(ch, 1, &hrow, &rstatus);
+        { tt::AppCall app; upd->GetRowStatus(ch, 1, &hrow, &rstatus); }
         ULONG_PTR undone_cnt = 0;
         ULONG_PTR *undone = nullptr;
         DWORD *ust = nullptr;
-        HRESULT hr = upd->Undo(ch, 1, &hrow, &undone_cnt, &undone, &ust);
+        HRESULT hr;
+        { tt::AppCall app; hr = upd->Undo(ch, 1, &hrow, &undone_cnt, &undone, &ust); }
         if (undone) tt_CoTaskMemFree(undone);
         if (ust) tt_CoTaskMemFree(ust);
-        upd->Release();
+        tt::com_release_safe(upd);
 
-        IRowset_ *rs = nullptr;
-        if (raw->ptr->QueryInterface(IID_IRowset_, (void **)&rs) == S_OK && rs) {
+        if (IRowset_ *rs = qi_guest<IRowset_>(raw->ptr, IID_IRowset_, {3, 6})) {
             release_old_row_with_addref(rs, hrow);
-            rs->Release();
+            tt::com_release_safe(rs);
         }
         pthread_mutex_lock(&mu_);
         cur_hrow_ = 0;
@@ -6353,8 +6351,8 @@ public:
         ULONG_PTR ch = filter_chapter_;
         pthread_mutex_unlock(&mu_);
 
-        IRowset_ *rs = nullptr;
-        if (raw->ptr->QueryInterface(IID_IRowset_, (void **)&rs) != S_OK || !rs) return E_NOINTERFACE;
+        IRowset_ *rs = qi_guest<IRowset_>(raw->ptr, IID_IRowset_, exact ? std::initializer_list<size_t>{3, 6} : std::initializer_list<size_t>{3, 5, 6});
+        if (!rs) return E_NOINTERFACE;
         if (had_hr && old_hr && !was_eof) {
             release_old_row_with_addref(rs, old_hr);
         }
@@ -6362,16 +6360,15 @@ public:
         ULONG_PTR *ph = &hslot;
         HRESULT hr = E_FAIL;
         if (exact) {
-            IRowsetLocate_ *loc = nullptr;
-            if (raw->ptr->QueryInterface(IID_IRowsetLocate_, (void **)&loc) == S_OK && loc) {
+            if (IRowsetLocate_ *loc = qi_guest<IRowsetLocate_>(raw->ptr, IID_IRowsetLocate_, {9})) {
                 int32_t use_bm = bm ? bm : 1;
-                hr = loc->GetRowsAt(0, ch, sizeof(use_bm), (const BYTE *)&use_bm, 1, 1, &got, &ph);
-                loc->Release();
+                { tt::AppCall app; hr = loc->GetRowsAt(0, ch, sizeof(use_bm), (const BYTE *)&use_bm, 1, 1, &got, &ph); }
+                tt::com_release_safe(loc);
             }
         } else {
-            hr = rs->GetNextRows(ch, 0, 1, &got, &ph);
+            { tt::AppCall app; hr = rs->GetNextRows(ch, 0, 1, &got, &ph); }
         }
-        rs->Release();
+        tt::com_release_safe(rs);
         if (was_eof) return AD_ERR_NOCURRENTREC_;
         if (hr >= 0 && got > 0) {
             int32_t new_bm = bm + 1;
@@ -6413,8 +6410,8 @@ public:
         ULONG_PTR ch = filter_chapter_;
         pthread_mutex_unlock(&mu_);
 
-        IRowset_ *rs = nullptr;
-        if (raw->ptr->QueryInterface(IID_IRowset_, (void **)&rs) != S_OK || !rs) return E_NOINTERFACE;
+        IRowset_ *rs = qi_guest<IRowset_>(raw->ptr, IID_IRowset_, exact ? std::initializer_list<size_t>{3, 6} : std::initializer_list<size_t>{3, 5, 6});
+        if (!rs) return E_NOINTERFACE;
         if (had_hr && old_hr) {
             release_old_row_with_addref(rs, old_hr);
         }
@@ -6422,16 +6419,15 @@ public:
         ULONG_PTR *ph = &hslot;
         HRESULT hr = E_FAIL;
         if (exact) {
-            IRowsetLocate_ *loc = nullptr;
-            if (raw->ptr->QueryInterface(IID_IRowsetLocate_, (void **)&loc) == S_OK && loc) {
+            if (IRowsetLocate_ *loc = qi_guest<IRowsetLocate_>(raw->ptr, IID_IRowsetLocate_, {9})) {
                 int32_t use_bm = bm ? bm : 1;
-                hr = loc->GetRowsAt(0, ch, sizeof(use_bm), (const BYTE *)&use_bm, -1, -1, &got, &ph);
-                loc->Release();
+                { tt::AppCall app; hr = loc->GetRowsAt(0, ch, sizeof(use_bm), (const BYTE *)&use_bm, -1, -1, &got, &ph); }
+                tt::com_release_safe(loc);
             }
         } else {
-            hr = rs->GetNextRows(ch, -1, -1, &got, &ph);
+            { tt::AppCall app; hr = rs->GetNextRows(ch, -1, -1, &got, &ph); }
         }
-        rs->Release();
+        tt::com_release_safe(rs);
         if (hr >= 0 && got > 0) {
             int32_t new_bm = bm > 1 ? bm - 1 : 1;
             if (exact && bm_acc) read_row_bm(raw->ptr, ph[0], bm_acc, &new_bm);
@@ -6470,30 +6466,28 @@ public:
         ULONG_PTR ch = filter_chapter_;
         pthread_mutex_unlock(&mu_);
 
-        IRowset_ *rs = nullptr;
-        if (raw->ptr->QueryInterface(IID_IRowset_, (void **)&rs) != S_OK || !rs) return E_NOINTERFACE;
+        IRowset_ *rs = qi_guest<IRowset_>(raw->ptr, IID_IRowset_, exact ? std::initializer_list<size_t>{3, 6} : std::initializer_list<size_t>{5, 6, 7});
+        if (!rs) return E_NOINTERFACE;
         if (had_hr && old_hr) {
             if (exact) release_old_row_with_addref(rs, old_hr);
-            else rs->ReleaseRows(1, &old_hr, nullptr, nullptr, nullptr);
+            else { tt::AppCall app; rs->ReleaseRows(1, &old_hr, nullptr, nullptr, nullptr); }
         } else if (!exact) {
             ULONG_PTR zero_hr = 0;
-            rs->ReleaseRows(1, &zero_hr, nullptr, nullptr, nullptr);
+            { tt::AppCall app; rs->ReleaseRows(1, &zero_hr, nullptr, nullptr, nullptr); }
         }
         ULONG_PTR got = 0, hslot = 0;
         ULONG_PTR *ph = &hslot;
         HRESULT hr = E_FAIL;
         if (exact) {
-            IRowsetLocate_ *loc = nullptr;
-            if (raw->ptr->QueryInterface(IID_IRowsetLocate_, (void **)&loc) == S_OK && loc) {
+            if (IRowsetLocate_ *loc = qi_guest<IRowsetLocate_>(raw->ptr, IID_IRowsetLocate_, {9})) {
                 BYTE first_bm = 1 /* DBBMK_FIRST */;
-                hr = loc->GetRowsAt(0, ch, 1, &first_bm, 0, 1, &got, &ph);
-                loc->Release();
+                { tt::AppCall app; hr = loc->GetRowsAt(0, ch, 1, &first_bm, 0, 1, &got, &ph); }
+                tt::com_release_safe(loc);
             }
         } else {
-            rs->RestartPosition(ch);
-            hr = rs->GetNextRows(ch, 0, 1, &got, &ph);
+            { tt::AppCall app; rs->RestartPosition(ch); hr = rs->GetNextRows(ch, 0, 1, &got, &ph); }
         }
-        rs->Release();
+        tt::com_release_safe(rs);
         if (hr >= 0 && got > 0) {
             int32_t new_bm = 1;
             if (exact && bm_acc) read_row_bm(raw->ptr, ph[0], bm_acc, &new_bm);
@@ -6547,22 +6541,21 @@ public:
         else if (ac && ac->v.vt == VT_UNKNOWN && ac->v.punkVal) conn_unk = ac->v.punkVal;
         else if (ac && ac->v.vt == VT_DISPATCH && ac->v.pdispVal) conn_unk = ac->v.pdispVal;
         else if (ac && ac->v.vt == VT_BSTR && ac->v.bstrVal) has_conn_str = true;
-        if (conn_unk && !tt_probe_com_iface(conn_unk)) return E_INVALIDARG;
+        if (conn_unk && !tt_probe_com_slots(conn_unk, {})) return E_INVALIDARG;
 
         LONG nfields = 0;
         if (flds && flds->ptr) flds->ptr->get_Count(&nfields);
         if (!conn_unk && !has_conn_str && nfields == 0) return AD_ERR_INVALIDCONN_;
 
         if (conn_unk && !tbl.empty()) {
-            ADOConnectionConstruction15_ *cc = nullptr;
-            if (conn_unk->QueryInterface(IID_ADOConnectionConstruction15_, (void **)&cc) == S_OK && cc) {
+            if (ADOConnectionConstruction15_ *cc = qi_guest<ADOConnectionConstruction15_>(conn_unk, IID_ADOConnectionConstruction15_, {4})) {
                 IUnknown *sess = nullptr;
-                if (cc->get_Session(&sess) == S_OK && sess) {
-                    IUnknown *cmd_cre = nullptr;
-                    if (sess->QueryInterface(IID_IDBCreateCommand_, (void **)&cmd_cre) == S_OK && cmd_cre)
-                        cmd_cre->Release();
-                    IOpenRowset_ *orst = nullptr;
-                    if (sess->QueryInterface(IID_IOpenRowset_, (void **)&orst) == S_OK && orst) {
+                HRESULT shr;
+                { tt::AppCall app; shr = cc->get_Session(&sess); }
+                if (shr == S_OK && sess && tt_probe_com_slots(sess, {})) {
+                    if (IUnknown *cmd_cre = qi_guest<IUnknown>(sess, IID_IDBCreateCommand_))
+                        tt::com_release_safe(cmd_cre);
+                    if (IOpenRowset_ *orst = qi_guest<IOpenRowset_>(sess, IID_IOpenRowset_, {3})) {
                         DBID_ table_id{};
                         table_id.eKind = 2 /* DBKIND_NAME */;
                         table_id.uName.pwszName = (WCHAR *)tbl.c_str();
@@ -6615,16 +6608,19 @@ public:
                         psets[1].guidPropertySet = DBPROPSET_PROVIDERROWSET_;
 
                         IUnknown *raw_rs = nullptr;
-                        HRESULT ohr = orst->OpenRowset(nullptr, &table_id, nullptr, IID_IUnknown, 2, psets, &raw_rs);
-                        orst->Release();
+                        HRESULT ohr;
+                        { tt::AppCall app; ohr = orst->OpenRowset(nullptr, &table_id, nullptr, IID_IUnknown, 2, psets, &raw_rs); }
+                        tt::com_release_safe(orst);
                         if (ohr >= 0 && raw_rs) {
                             attach_rowset(raw_rs, false);
-                            raw_rs->Release();
+                            tt::com_release_safe(raw_rs);
                         }
                     }
-                    sess->Release();
+                    tt::com_release_safe(sess);
+                } else if (shr == S_OK && sess) {
+                    tt::com_release_safe(sess);
                 }
-                cc->Release();
+                tt::com_release_safe(cc);
             }
         }
 
@@ -6682,10 +6678,10 @@ public:
         }
         if (!ord) return AD_ERR_ITEMNOTFOUND_;
 
-        IAccessor_ *ia = nullptr;
-        IRowsetUpdate_ *upd = nullptr;
-        if (raw->ptr->QueryInterface(IID_IAccessor_, (void **)&ia) != S_OK || !ia) return E_NOINTERFACE;
-        if (raw->ptr->QueryInterface(IID_IRowsetUpdate_, (void **)&upd) != S_OK || !upd) { ia->Release(); return E_NOINTERFACE; }
+        IAccessor_ *ia = qi_guest<IAccessor_>(raw->ptr, IID_IAccessor_, {3, 4, 6});
+        if (!ia) return E_NOINTERFACE;
+        IRowsetUpdate_ *upd = qi_guest<IRowsetUpdate_>(raw->ptr, IID_IRowsetUpdate_, {4});
+        if (!upd) { tt::com_release_safe(ia); return E_NOINTERFACE; }
         DBBINDING_ b{};
         b.iOrdinal = ord;
         b.obValue = 0;
@@ -6694,16 +6690,16 @@ public:
         b.cbMaxLen = sizeof(VARIANT);
         b.wType = VT_VARIANT;
         ULONG_PTR hacc = 0;
-        HRESULT hr = ia->CreateAccessor(2 /* DBACCESSOR_ROWDATA */, 1, &b, 0, &hacc, nullptr);
+        HRESULT hr;
+        { tt::AppCall app; hr = ia->CreateAccessor(2 /* DBACCESSOR_ROWDATA */, 1, &b, 0, &hacc, nullptr); }
         if (hr >= 0) {
             DWORD rc = 0;
-            ia->AddRefAccessor(hacc, &rc);
-            hr = upd->SetData(hrow, hacc, &val_arg);
-            ia->ReleaseAccessor(hacc, &rc);
-            ia->ReleaseAccessor(hacc, &rc);
+            { tt::AppCall app; ia->AddRefAccessor(hacc, &rc); }
+            { tt::AppCall app; hr = upd->SetData(hrow, hacc, &val_arg); }
+            { tt::AppCall app; ia->ReleaseAccessor(hacc, &rc); ia->ReleaseAccessor(hacc, &rc); }
         }
-        upd->Release();
-        ia->Release();
+        tt::com_release_safe(upd);
+        tt::com_release_safe(ia);
         return hr;
     }
     HRESULT WINAPI get_AbsolutePage(ADO_LONGPTR_ *p) override { if (!p || !tt_mem_writable(p, sizeof(ADO_LONGPTR_))) return E_POINTER; *p = -1; return S_OK; }
@@ -6759,58 +6755,55 @@ public:
                     return AD_ERR_ITEMNOTFOUND_;
                 }
                 if (has_raw) {
-                    IRowset_ *rs = nullptr;
-                    if (raw->ptr->QueryInterface(IID_IRowset_, (void **)&rs) == S_OK && rs) {
+                    if (IRowset_ *rs = qi_guest<IRowset_>(raw->ptr, IID_IRowset_, exact ? std::initializer_list<size_t>{3, 6} : std::initializer_list<size_t>{3, 5, 6, 7})) {
                         if (had_hr && old_hrow) {
                             release_old_row_with_addref(rs, old_hrow);
                         }
                         ULONG_PTR wacc = get_or_create_write_acc(raw->ptr, ord);
-                        IAccessor_ *ia = nullptr;
-                        if (wacc && raw->ptr->QueryInterface(IID_IAccessor_, (void **)&ia) == S_OK && ia) {
+                        if (IAccessor_ *ia = wacc ? qi_guest<IAccessor_>(raw->ptr, IID_IAccessor_, {3, 6}) : nullptr) {
                             DWORD rc = 0;
-                            ia->AddRefAccessor(wacc, &rc);
-                            IRowsetView_ *rv = nullptr;
+                            { tt::AppCall app; ia->AddRefAccessor(wacc, &rc); }
                             ULONG_PTR new_ch = 0;
-                            if (raw->ptr->QueryInterface(IID_IRowsetView_, (void **)&rv) == S_OK && rv) {
+                            if (IRowsetView_ *rv = qi_guest<IRowsetView_>(raw->ptr, IID_IRowsetView_, {3})) {
                                 IViewChapter_ *vc = nullptr;
-                                if (rv->CreateView(nullptr, IID_IViewChapter_, (IUnknown **)&vc) == S_OK && vc) {
-                                    IViewFilter_ *vf = nullptr;
-                                    if (vc->QueryInterface(IID_IViewFilter_, (void **)&vf) == S_OK && vf) {
+                                HRESULT cvhr;
+                                { tt::AppCall app; cvhr = rv->CreateView(nullptr, IID_IViewChapter_, (IUnknown **)&vc); }
+                                if (cvhr == S_OK && vc && tt_probe_com_slots(vc, {4})) {
+                                    if (IViewFilter_ *vf = qi_guest<IViewFilter_>(vc, IID_IViewFilter_, {5})) {
                                         VARIANT fv; tt_VariantInit(&fv);
                                         fv.vt = VT_BSTR; fv.bstrVal = alloc_bstr(val);
-                                        vf->SetFilter(wacc, 1, &op, &fv);
+                                        { tt::AppCall app; vf->SetFilter(wacc, 1, &op, &fv); }
                                         tt_VariantClear(&fv);
-                                        vf->Release();
+                                        tt::com_release_safe(vf);
                                     }
-                                    vc->OpenViewChapter(0, &new_ch);
-                                    vc->Release();
+                                    { tt::AppCall app; vc->OpenViewChapter(0, &new_ch); }
+                                    tt::com_release_safe(vc);
+                                } else if (cvhr == S_OK && vc) {
+                                    tt::com_release_safe(vc);
                                 }
-                                rv->Release();
+                                tt::com_release_safe(rv);
                             }
-                            ia->ReleaseAccessor(wacc, &rc);
-                            ia->Release();
+                            { tt::AppCall app; ia->ReleaseAccessor(wacc, &rc); }
+                            tt::com_release_safe(ia);
                             ULONG_PTR got = 0, hslot = 0;
                             ULONG_PTR *ph = &hslot;
                             HRESULT fhr = E_FAIL;
                             if (exact) {
-                                IRowsetLocate_ *loc = nullptr;
-                                if (raw->ptr->QueryInterface(IID_IRowsetLocate_, (void **)&loc) == S_OK && loc) {
+                                if (IRowsetLocate_ *loc = qi_guest<IRowsetLocate_>(raw->ptr, IID_IRowsetLocate_, {9})) {
                                     BYTE first_bm = 1;
-                                    fhr = loc->GetRowsAt(0, new_ch, 1, &first_bm, 0, 1, &got, &ph);
-                                    loc->Release();
+                                    { tt::AppCall app; fhr = loc->GetRowsAt(0, new_ch, 1, &first_bm, 0, 1, &got, &ph); }
+                                    tt::com_release_safe(loc);
                                 }
                             } else {
-                                rs->RestartPosition(new_ch);
-                                fhr = rs->GetNextRows(new_ch, 0, 1, &got, &ph);
+                                { tt::AppCall app; rs->RestartPosition(new_ch); fhr = rs->GetNextRows(new_ch, 0, 1, &got, &ph); }
                             }
                             int32_t new_bm = 1;
                             if (fhr >= 0 && got > 0 && exact && bm_acc)
                                 read_row_bm(raw->ptr, ph[0], bm_acc, &new_bm);
                             if (old_ch && old_ch != new_ch) {
-                                IChapteredRowset_ *cr = nullptr;
-                                if (raw->ptr->QueryInterface(IID_IChapteredRowset_, (void **)&cr) == S_OK && cr) {
-                                    cr->ReleaseChapter(old_ch, nullptr);
-                                    cr->Release();
+                                if (IChapteredRowset_ *cr = qi_guest<IChapteredRowset_>(raw->ptr, IID_IChapteredRowset_, {4})) {
+                                    { tt::AppCall app; cr->ReleaseChapter(old_ch, nullptr); }
+                                    tt::com_release_safe(cr);
                                 }
                             }
                             pthread_mutex_lock(&mu_);
@@ -6822,14 +6815,13 @@ public:
                             cur_eof_ = !has_cur_row_;
                             pthread_mutex_unlock(&mu_);
                         }
-                        rs->Release();
+                        tt::com_release_safe(rs);
                     }
                 }
             }
         } else if (has_raw && st != 0 && ((cp.vt == VT_BSTR && (!cp.bstrVal || !cp.bstrVal[0])) || (cp.vt == VT_I4 && cp.lVal == 0))) {
             /* Clear filter chapter */
-            IRowset_ *rs = nullptr;
-            if (raw->ptr->QueryInterface(IID_IRowset_, (void **)&rs) == S_OK && rs) {
+            if (IRowset_ *rs = qi_guest<IRowset_>(raw->ptr, IID_IRowset_, exact ? std::initializer_list<size_t>{3, 6} : std::initializer_list<size_t>{3, 5, 6, 7})) {
                 if (had_hr && old_hrow) {
                     release_old_row_with_addref(rs, old_hrow);
                 }
@@ -6837,25 +6829,22 @@ public:
                 ULONG_PTR *ph = &hslot;
                 HRESULT fhr = E_FAIL;
                 if (exact) {
-                    IRowsetLocate_ *loc = nullptr;
-                    if (raw->ptr->QueryInterface(IID_IRowsetLocate_, (void **)&loc) == S_OK && loc) {
+                    if (IRowsetLocate_ *loc = qi_guest<IRowsetLocate_>(raw->ptr, IID_IRowsetLocate_, {9})) {
                         BYTE first_bm = 1;
-                        fhr = loc->GetRowsAt(0, 0, 1, &first_bm, 0, 1, &got, &ph);
-                        loc->Release();
+                        { tt::AppCall app; fhr = loc->GetRowsAt(0, 0, 1, &first_bm, 0, 1, &got, &ph); }
+                        tt::com_release_safe(loc);
                     }
                 } else {
-                    rs->RestartPosition(0);
-                    fhr = rs->GetNextRows(0, 0, 1, &got, &ph);
+                    { tt::AppCall app; rs->RestartPosition(0); fhr = rs->GetNextRows(0, 0, 1, &got, &ph); }
                 }
                 int32_t new_bm = 1;
                 if (fhr >= 0 && got > 0 && exact && bm_acc)
                     read_row_bm(raw->ptr, ph[0], bm_acc, &new_bm);
-                rs->Release();
+                tt::com_release_safe(rs);
                 if (old_ch) {
-                    IChapteredRowset_ *cr = nullptr;
-                    if (raw->ptr->QueryInterface(IID_IChapteredRowset_, (void **)&cr) == S_OK && cr) {
-                        cr->ReleaseChapter(old_ch, nullptr);
-                        cr->Release();
+                    if (IChapteredRowset_ *cr = qi_guest<IChapteredRowset_>(raw->ptr, IID_IChapteredRowset_, {4})) {
+                        { tt::AppCall app; cr->ReleaseChapter(old_ch, nullptr); }
+                        tt::com_release_safe(cr);
                     }
                 }
                 pthread_mutex_lock(&mu_);
@@ -6961,15 +6950,15 @@ public:
 
         ULONG_PTR wacc = get_or_create_write_acc(raw->ptr, ord);
         if (!wacc) return E_FAIL;
-        IAccessor_ *ia = nullptr;
-        IRowset_ *rs = nullptr;
-        IRowsetFind_ *rf = nullptr;
-        if (raw->ptr->QueryInterface(IID_IAccessor_, (void **)&ia) != S_OK || !ia) return E_NOINTERFACE;
-        if (raw->ptr->QueryInterface(IID_IRowset_, (void **)&rs) != S_OK || !rs) { ia->Release(); return E_NOINTERFACE; }
-        if (raw->ptr->QueryInterface(IID_IRowsetFind_, (void **)&rf) != S_OK || !rf) { rs->Release(); ia->Release(); return E_NOINTERFACE; }
+        IAccessor_ *ia = qi_guest<IAccessor_>(raw->ptr, IID_IAccessor_, {3, 6});
+        if (!ia) return E_NOINTERFACE;
+        IRowset_ *rs = qi_guest<IRowset_>(raw->ptr, IID_IRowset_, {3, 6});
+        if (!rs) { tt::com_release_safe(ia); return E_NOINTERFACE; }
+        IRowsetFind_ *rf = qi_guest<IRowsetFind_>(raw->ptr, IID_IRowsetFind_, {3});
+        if (!rf) { tt::com_release_safe(rs); tt::com_release_safe(ia); return E_NOINTERFACE; }
 
         DWORD rc = 0;
-        ia->AddRefAccessor(wacc, &rc);
+        { tt::AppCall app; ia->AddRefAccessor(wacc, &rc); }
         if (had_hr && hrow) {
             release_old_row_with_addref(rs, hrow);
         }
@@ -6977,9 +6966,13 @@ public:
         fv.vt = VT_BSTR; fv.bstrVal = alloc_bstr(val);
         ULONG_PTR got = 0, hslot = 0;
         ULONG_PTR *ph = &hslot;
-        HRESULT hr = rf->FindNextRow(ch, wacc, &fv, op,
-                                     exact ? sizeof(bm) : 0, exact ? (const BYTE *)&bm : nullptr,
-                                     exact ? 0 : -1, 1, &got, &ph);
+        HRESULT hr;
+        {
+            tt::AppCall app;
+            hr = rf->FindNextRow(ch, wacc, &fv, op,
+                                 exact ? sizeof(bm) : 0, exact ? (const BYTE *)&bm : nullptr,
+                                 exact ? 0 : -1, 1, &got, &ph);
+        }
         tt_VariantClear(&fv);
         if (hr >= 0 && got > 0) {
             int32_t new_bm = bm;
@@ -6998,10 +6991,10 @@ public:
             cur_eof_ = true;
             pthread_mutex_unlock(&mu_);
         }
-        ia->ReleaseAccessor(wacc, &rc);
-        rf->Release();
-        rs->Release();
-        ia->Release();
+        { tt::AppCall app; ia->ReleaseAccessor(wacc, &rc); }
+        tt::com_release_safe(rf);
+        tt::com_release_safe(rs);
+        tt::com_release_safe(ia);
         return hr >= 0 ? S_OK : hr;
     }
     HRESULT WINAPI Cancel() override { return S_OK; }
@@ -7009,14 +7002,14 @@ public:
     {
         if (!ds || !tt_mem_writable(ds, sizeof(IUnknown *))) return E_POINTER;
         pthread_mutex_lock(&mu_); ComBox<IUnknown> b = data_src_; pthread_mutex_unlock(&mu_);
-        if (b && b->ptr) b->ptr->AddRef();
+        if (b && b->ptr) tt::com_addref_safe(b->ptr);
         *ds = b ? b->ptr : nullptr;
         return S_OK;
     }
     HRESULT WINAPI putref_DataSource(IUnknown *ds) override
     {
-        if (ds && !tt_probe_com_iface(ds)) return E_INVALIDARG;
-        if (ds) ds->AddRef();
+        if (ds && !tt_probe_com_slots(ds, {})) return E_INVALIDARG;
+        if (ds) { tt::AppCall app; ds->AddRef(); }
         ComBox<IUnknown> nb = adopt_com(ds), old;
         pthread_mutex_lock(&mu_); old = std::move(data_src_); data_src_ = std::move(nb); pthread_mutex_unlock(&mu_);
         return S_OK;
@@ -7027,7 +7020,7 @@ public:
         if (!cmd || !tt_mem_writable(cmd, sizeof(void *))) return E_POINTER;
         pthread_mutex_lock(&mu_); VarBox b = source_; pthread_mutex_unlock(&mu_);
         if (b && b->v.vt == VT_DISPATCH && b->v.pdispVal) {
-            b->v.pdispVal->AddRef();
+            tt::com_addref_safe(b->v.pdispVal);
             *cmd = b->v.pdispVal;
             return S_OK;
         }
@@ -7064,13 +7057,14 @@ public:
         pthread_mutex_unlock(&mu_);
         if (!has_raw) return S_OK;
 
-        IRowsetCurrentIndex_ *ci = nullptr;
-        if (raw->ptr->QueryInterface(IID_IRowsetCurrentIndex_, (void **)&ci) != S_OK || !ci) return E_NOINTERFACE;
+        IRowsetCurrentIndex_ *ci = qi_guest<IRowsetCurrentIndex_>(raw->ptr, IID_IRowsetCurrentIndex_, {3, 4});
+        if (!ci) return E_NOINTERFACE;
         ULONG_PTR nkeys = 0;
         DBINDEXCOLUMNDESC_ *descs = nullptr;
         ULONG nps = 0;
         DBPROPSET_ *ps = nullptr;
-        HRESULT hr = ci->GetIndexInfo(&nkeys, &descs, &nps, &ps);
+        HRESULT hr;
+        { tt::AppCall app; hr = ci->GetIndexInfo(&nkeys, &descs, &nps, &ps); }
         ULONG_PTR ord = 1;
         if (hr >= 0 && descs) {
             if (nkeys > 0 && descs[0].pColumnID && descs[0].pColumnID->eKind == 2 /* DBKIND_NAME */ && descs[0].pColumnID->uName.pwszName) {
@@ -7096,10 +7090,10 @@ public:
             }
             tt_CoTaskMemFree(ps);
         }
-        if (hr < 0) { ci->Release(); return hr; }
+        if (hr < 0) { tt::com_release_safe(ci); return hr; }
 
-        IAccessor_ *ia = nullptr;
-        if (raw->ptr->QueryInterface(IID_IAccessor_, (void **)&ia) != S_OK || !ia) { ci->Release(); return E_NOINTERFACE; }
+        IAccessor_ *ia = qi_guest<IAccessor_>(raw->ptr, IID_IAccessor_, {4});
+        if (!ia) { tt::com_release_safe(ci); return E_NOINTERFACE; }
         DBBINDING_ b{};
         b.iOrdinal = ord;
         b.obValue = 0;
@@ -7108,9 +7102,9 @@ public:
         b.cbMaxLen = sizeof(VARIANT);
         b.wType = VT_VARIANT;
         ULONG_PTR hacc = 0;
-        hr = ia->CreateAccessor(2 /* DBACCESSOR_ROWDATA */, 1, &b, 0, &hacc, nullptr);
-        ia->Release();
-        if (hr < 0) { ci->Release(); return hr; }
+        { tt::AppCall app; hr = ia->CreateAccessor(2 /* DBACCESSOR_ROWDATA */, 1, &b, 0, &hacc, nullptr); }
+        tt::com_release_safe(ia);
+        if (hr < 0) { tt::com_release_safe(ci); return hr; }
         ULONG_PTR old_seek = 0;
         pthread_mutex_lock(&mu_);
         old_seek = seek_acc_;
@@ -7118,23 +7112,22 @@ public:
         pthread_mutex_unlock(&mu_);
         if (old_seek) release_one_accessor(raw->ptr, old_seek);
 
-        hr = ci->Seek(hacc, 1, &key_vals, (DWORD)seek_opt);
-        ci->Release();
+        { tt::AppCall app; hr = ci->Seek(hacc, 1, &key_vals, (DWORD)seek_opt); }
+        tt::com_release_safe(ci);
         if (hr < 0) return hr;
 
-        IRowset_ *rs = nullptr;
-        if (raw->ptr->QueryInterface(IID_IRowset_, (void **)&rs) == S_OK && rs) {
+        if (IRowset_ *rs = qi_guest<IRowset_>(raw->ptr, IID_IRowset_, {3, 5, 6})) {
             if (had_hr && old_hr) {
                 release_old_row_with_addref(rs, old_hr);
             } else {
                 ULONG_PTR z = 0;
-                rs->AddRefRows(1, &z, nullptr, nullptr);
-                rs->ReleaseRows(1, &z, nullptr, nullptr, nullptr);
+                { tt::AppCall app; rs->AddRefRows(1, &z, nullptr, nullptr); rs->ReleaseRows(1, &z, nullptr, nullptr, nullptr); }
             }
             ULONG_PTR got = 0, hslot = 0;
             ULONG_PTR *ph = &hslot;
-            HRESULT ghr = rs->GetNextRows(ch, 0, 1, &got, &ph);
-            rs->Release();
+            HRESULT ghr;
+            { tt::AppCall app; ghr = rs->GetNextRows(ch, 0, 1, &got, &ph); }
+            tt::com_release_safe(rs);
             if (ghr >= 0 && got > 0) {
                 int32_t new_bm = 1;
                 if (exact && bm_acc) read_row_bm(raw->ptr, ph[0], bm_acc, &new_bm);
@@ -7171,37 +7164,33 @@ public:
         pthread_mutex_unlock(&mu_);
         if (!has_raw) return S_OK;
 
-        IRowsetCurrentIndex_ *ci = nullptr;
-        if (raw->ptr->QueryInterface(IID_IRowsetCurrentIndex_, (void **)&ci) == S_OK && ci) {
+        if (IRowsetCurrentIndex_ *ci = qi_guest<IRowsetCurrentIndex_>(raw->ptr, IID_IRowsetCurrentIndex_, {7})) {
             DBID_ id{};
             id.eKind = 2 /* DBKIND_NAME */;
             id.uName.pwszName = (WCHAR *)u.c_str();
-            HRESULT hr = ci->SetIndex(&id);
-            ci->Release();
+            HRESULT hr;
+            { tt::AppCall app; hr = ci->SetIndex(&id); }
+            tt::com_release_safe(ci);
             if (hr < 0) return hr;
             if (had_hr && old_hr) {
-                IRowset_ *rs = nullptr;
-                if (raw->ptr->QueryInterface(IID_IRowset_, (void **)&rs) == S_OK && rs) {
-                    rs->ReleaseRows(1, &old_hr, nullptr, nullptr, nullptr);
-                    rs->Release();
+                if (IRowset_ *rs = qi_guest<IRowset_>(raw->ptr, IID_IRowset_, {6})) {
+                    { tt::AppCall app; rs->ReleaseRows(1, &old_hr, nullptr, nullptr, nullptr); }
+                    tt::com_release_safe(rs);
                 }
             }
             ULONG_PTR got = 0, hslot = 0;
             ULONG_PTR *ph = &hslot;
             HRESULT fhr = E_FAIL;
             if (exact) {
-                IRowsetLocate_ *loc = nullptr;
-                if (raw->ptr->QueryInterface(IID_IRowsetLocate_, (void **)&loc) == S_OK && loc) {
+                if (IRowsetLocate_ *loc = qi_guest<IRowsetLocate_>(raw->ptr, IID_IRowsetLocate_, {9})) {
                     BYTE first_bm = 1;
-                    fhr = loc->GetRowsAt(0, ch, 1, &first_bm, 0, 1, &got, &ph);
-                    loc->Release();
+                    { tt::AppCall app; fhr = loc->GetRowsAt(0, ch, 1, &first_bm, 0, 1, &got, &ph); }
+                    tt::com_release_safe(loc);
                 }
             } else {
-                IRowset_ *rs = nullptr;
-                if (raw->ptr->QueryInterface(IID_IRowset_, (void **)&rs) == S_OK && rs) {
-                    rs->RestartPosition(ch);
-                    fhr = rs->GetNextRows(ch, 0, 1, &got, &ph);
-                    rs->Release();
+                if (IRowset_ *rs = qi_guest<IRowset_>(raw->ptr, IID_IRowset_, {5, 7})) {
+                    { tt::AppCall app; rs->RestartPosition(ch); fhr = rs->GetNextRows(ch, 0, 1, &got, &ph); }
+                    tt::com_release_safe(rs);
                 }
             }
             if (fhr >= 0 && got > 0) {
@@ -7234,11 +7223,11 @@ public:
         std::u16string u = index_;
         pthread_mutex_unlock(&mu_);
         if (has_raw) {
-            IRowsetCurrentIndex_ *ci = nullptr;
-            if (raw->ptr->QueryInterface(IID_IRowsetCurrentIndex_, (void **)&ci) == S_OK && ci) {
+            if (IRowsetCurrentIndex_ *ci = qi_guest<IRowsetCurrentIndex_>(raw->ptr, IID_IRowsetCurrentIndex_, {6})) {
                 DBID_ *id = nullptr;
-                HRESULT hr = ci->GetIndex(&id);
-                ci->Release();
+                HRESULT hr;
+                { tt::AppCall app; hr = ci->GetIndex(&id); }
+                tt::com_release_safe(ci);
                 if (hr >= 0 && id) {
                     std::u16string got;
                     if (id->eKind == 2 && id->uName.pwszName) {
