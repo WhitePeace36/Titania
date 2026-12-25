@@ -12772,3 +12772,7 @@ src/security.cpp                     ^test_p2_sd207_sec_1440\b
 src/security_objects.cpp             ^test_p2_sd207_sec_1440\b
 src/security_sd.cpp                  ^test_p2_sd207_sec_1440\b
 tests/test_p2_sd207_sec_1440.c       ^test_p2_sd207_sec_1440\b
+# test_p2_6b_wl_commit_1440: P2 6b multi-threaded Wayland surface commit scaling & i386 copy/pend pool
+src/wayland_surface.cpp              ^test_p2_6b_wl_commit_1440\b
+src/gdi_dc.cpp                       ^test_p2_6b_wl_commit_1440\b
+tests/test_p2_6b_wl_commit_1440.c    ^test_p2_6b_wl_commit_1440\b

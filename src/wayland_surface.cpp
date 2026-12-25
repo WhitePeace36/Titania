@@ -9,6 +9,19 @@ static struct wl_buffer *solid_buffer(uint32_t argb, int w, int h)
 {
     /* window sizes are not capped from above; 16384 per side keeps stride * h (1 GiB at most) in wl_shm's int32 */
     if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return NULL;
+    if (w == 1 && h == 1) {
+        /* 1x1 viewport background: pwrite avoids mmap/munmap TLB shootdowns while holding tt_wl_lock(). */
+        int fd = memfd_create("titania-bg", MFD_CLOEXEC);
+        if (fd < 0) return NULL;
+        ssize_t wr;
+        do { wr = pwrite(fd, &argb, 4, 0); } while (wr < 0 && errno == EINTR);
+        if (wr != 4) { close(fd); return NULL; }
+        struct wl_shm_pool *pool = wl_shm_create_pool(wl.shm, fd, 4);
+        struct wl_buffer *b = pool ? wl_shm_pool_create_buffer(pool, 0, 1, 1, 4, argb >> 24 == 0xFF ? WL_SHM_FORMAT_XRGB8888 : WL_SHM_FORMAT_ARGB8888) : NULL;
+        if (pool) wl_shm_pool_destroy(pool);
+        close(fd);
+        return b;
+    }
     int stride = w * 4;
     size_t size = (size_t)stride * (size_t)h;
     int fd = memfd_create("titania-bg", MFD_CLOEXEC);
@@ -74,9 +87,88 @@ void tt_wl::buf_retire(struct tt_wl_buf *mb)
     }
 }
 
+static inline void fast_px_copy(void *dst, const void *src, size_t nbytes)
+{
+#ifdef __i386__
+    /* GCC -m32 expands memcpy() inline to rep movsb, which is ~2x slower than glibc's
+     * SIMD memmove() IFUNC on large (>256 KiB) surface copies. */
+    memmove(dst, src, nbytes);
+#else
+    memcpy(dst, src, nbytes);
+#endif
+}
 static void apply_alpha_modifier(struct tt_wl_window *ww);
 static int pick_free_gdi_locked(struct tt_wl_window *ww, int w, int h, bool want_alpha, bool may_unlock = false);
 static bool drain_pend_unlock(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g);
+
+/* Reusable malloc()-backed staging pool for ww->pend so bursts that outpace wl_buffer.release
+ * avoid cross-thread mmap/munmap TLB shootdowns (especially on i386) and never call free() under tt_wl_lock().
+ * Pointers remain plain malloc() allocations so external destroy paths (free(ww->pend)) work unchanged. */
+static constexpr size_t PEND_POOL_MAX_BYTES = 4u * 1024u * 1024u;
+static constexpr int PEND_POOL_SLOTS = 16;
+struct pend_pool_entry { uint32_t *px; size_t bytes; };
+static pthread_mutex_t pend_pool_mu = PTHREAD_MUTEX_INITIALIZER;
+static pend_pool_entry pend_pool[PEND_POOL_SLOTS];
+static int pend_pool_n;
+struct pend_tls_slot {
+    uint32_t *px = nullptr;
+    size_t bytes = 0;
+    ~pend_tls_slot() { free(px); }
+};
+static thread_local pend_tls_slot g_pend_tls;
+
+static uint32_t *pend_alloc(size_t bytes)
+{
+    if (!bytes) return nullptr;
+    if (g_pend_tls.px && g_pend_tls.bytes == bytes) {
+        uint32_t *p = g_pend_tls.px;
+        g_pend_tls.px = nullptr;
+        g_pend_tls.bytes = 0;
+        return p;
+    }
+    uint32_t *hit = nullptr, *evict = nullptr;
+    if (bytes <= PEND_POOL_MAX_BYTES) {
+        tt::ScopedLock l(pend_pool_mu);
+        for (int i = pend_pool_n - 1; i >= 0; i--) {
+            if (pend_pool[i].bytes == bytes) {
+                hit = pend_pool[i].px;
+                pend_pool[i] = pend_pool[--pend_pool_n];
+                break;
+            }
+        }
+        if (!hit && pend_pool_n == PEND_POOL_SLOTS)
+            evict = pend_pool[--pend_pool_n].px;
+    }
+    if (evict) free(evict);
+    return hit ? hit : (uint32_t *)malloc(bytes);
+}
+static void pend_free(uint32_t *px, size_t bytes)
+{
+    if (!px) return;
+    if (!bytes || bytes > PEND_POOL_MAX_BYTES) { free(px); return; }
+    if (!g_pend_tls.px) {
+        g_pend_tls.px = px;
+        g_pend_tls.bytes = bytes;
+        return;
+    }
+    if (g_pend_tls.bytes != bytes) {
+        uint32_t *old_px = g_pend_tls.px;
+        size_t old_bytes = g_pend_tls.bytes;
+        g_pend_tls.px = px;
+        g_pend_tls.bytes = bytes;
+        px = old_px;
+        bytes = old_bytes;
+    }
+    bool stored = false;
+    {
+        tt::ScopedLock l(pend_pool_mu);
+        if (pend_pool_n < PEND_POOL_SLOTS) {
+            pend_pool[pend_pool_n++] = { px, bytes };
+            stored = true;
+        }
+    }
+    if (!stored) free(px);
+}
 static void send_full_damage(struct wl_surface *s)
 {
     if (wl_surface_get_version(s) >= 4) wl_surface_damage_buffer(s, 0, 0, INT32_MAX, INT32_MAX);
@@ -116,7 +208,7 @@ void tt_wl::prepare_background_locked(struct tt_wl_window *ww)
         uint32_t *dst_px = ng->px;
         size_t bytes = (size_t)gw * (size_t)gh * 4;
         tt_wl_unlock();
-        memcpy(dst_px, src_px, bytes);
+        fast_px_copy(dst_px, src_px, bytes);
         tt_wl_lock();
         g->writing = false;
         ng->writing = false;
@@ -226,7 +318,7 @@ static void attach_background_buf(struct tt_wl_window *ww)
             apply_alpha_modifier(ww);
             g->busy++;
             wl_surface_attach(ww->surface, g->b, 0, 0);
-            ww->attached_buf = g->b;
+            __atomic_store_n(&ww->attached_buf, g->b, __ATOMIC_RELEASE);
             ww->attached_surf_w = ww->surf_w;
             ww->attached_surf_h = ww->surf_h;
             ww->attached_compose_gen = g->compose_gen;
@@ -247,7 +339,7 @@ static void attach_background_buf(struct tt_wl_window *ww)
             return;
         }
         if (ww->bg && (!same || ww->bg->busy > 0)) {
-            if (attached) ww->attached_buf = NULL;
+            if (attached) __atomic_store_n(&ww->attached_buf, (struct wl_buffer *)NULL, __ATOMIC_RELEASE);
             buf_retire(ww->bg);
             ww->bg = NULL;
         }
@@ -256,19 +348,19 @@ static void attach_background_buf(struct tt_wl_window *ww)
         ww->bg_fill = fill;
         ww->bg->busy++;
         wl_surface_attach(ww->surface, ww->bg->b, 0, 0);
-        ww->attached_buf = ww->bg->b;
+        __atomic_store_n(&ww->attached_buf, ww->bg->b, __ATOMIC_RELEASE);
         ww->attached_surf_w = ww->surf_w;
         ww->attached_surf_h = ww->surf_h;
         wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
     } else {
-        if (ww->bg && ww->attached_buf == ww->bg->b) ww->attached_buf = NULL;
+        if (ww->bg && ww->attached_buf == ww->bg->b) __atomic_store_n(&ww->attached_buf, (struct wl_buffer *)NULL, __ATOMIC_RELEASE);
         buf_retire(ww->bg);
         ww->bg = buf_wrap(solid_buffer(fill, ww->surf_w, ww->surf_h));
         if (!ww->bg) return;
         ww->bg_fill = fill;
         ww->bg->busy++;
         wl_surface_attach(ww->surface, ww->bg->b, 0, 0);
-        ww->attached_buf = ww->bg->b;
+        __atomic_store_n(&ww->attached_buf, ww->bg->b, __ATOMIC_RELEASE);
         ww->attached_surf_w = ww->surf_w;
         ww->attached_surf_h = ww->surf_h;
     }
@@ -282,14 +374,24 @@ void tt_wl::attach_background(struct tt_wl_window *ww)
 
 /* GDI window content: copied into one of three shm buffers (a free one: the compositor releases
  * them) and committed with its damage */
+static void gdi_buf_detach_locked(tt_wl_window::gdi_buf *g, void **px_out, size_t *size_out)
+{
+    if (g->owner && g->b && g->owner->attached_buf == g->b)
+        __atomic_store_n(&g->owner->attached_buf, (struct wl_buffer *)NULL, __ATOMIC_RELEASE);
+    if (g->b) wl_buffer_destroy(g->b);
+    *px_out = g->px;
+    *size_out = g->size;
+    __atomic_store_n(&g->b, (struct wl_buffer *)NULL, __ATOMIC_RELEASE);
+    g->px = NULL; g->w = 0; g->h = 0; g->size = 0; g->busy = 0;
+    g->alpha = false; g->writing = false; g->retired = false; g->valid = false;
+    g->compose_gen = 0; g->dirty = {};
+}
 void tt_wl::gdi_buf_free(tt_wl_window::gdi_buf *g)
 {
-    if (g->owner && g->b && g->owner->attached_buf == g->b) g->owner->attached_buf = NULL;
-    if (g->b) wl_buffer_destroy(g->b);
-    if (g->px) munmap(g->px, g->size);
-    struct tt_wl_window *owner = g->owner;
-    memset(g, 0, sizeof *g);
-    g->owner = owner;
+    void *px = NULL;
+    size_t sz = 0;
+    gdi_buf_detach_locked(g, &px, &sz);
+    if (px) munmap(px, sz);
 }
 static bool gdi_buf_create(tt_wl_window::gdi_buf *g, int w, int h, bool alpha);
 static bool gdi_buf_remake_locked(tt_wl_window::gdi_buf *g, int w, int h, bool alpha);
@@ -470,9 +572,13 @@ static void compose_rect_snap(const compose_snap &s, uint32_t *px, int w, int h,
 }
 static void copy_rect_rows(uint32_t *dst, const uint32_t *src, int w, long src_pitch, int x1, int y1, int x2, int y2)
 {
+    if (x1 == 0 && x2 == w && src_pitch == (long)w) {
+        fast_px_copy(dst + (size_t)y1 * (size_t)w, src + (size_t)y1 * (size_t)w, (size_t)(y2 - y1) * (size_t)w * 4);
+        return;
+    }
     size_t nbytes = (size_t)(x2 - x1) * 4;
     for (int y = y1; y < y2; y++)
-        memcpy(dst + (size_t)y * w + x1, src + (long)y * src_pitch + x1, nbytes);
+        fast_px_copy(dst + (size_t)y * w + x1, src + (long)y * src_pitch + x1, nbytes);
 }
 /* the program's gamma ramp on what goes to the compositor (gamma.h); alpha: the colours are premultiplied */
 extern unsigned tt_gamma_gen;   /* gdi_misc.cpp: bumped under gamma_lock with RELEASE */
@@ -519,7 +625,7 @@ static void copy_and_compose_rects(uint32_t *dst, const uint32_t *src, int w, in
 static void copy_composed_rects(uint32_t *dst, const uint32_t *src, int w, int h, const tt_wl_window::gdi_rect_list &list)
 {
     if (list.full) {
-        memcpy(dst, src, (size_t)w * (size_t)h * 4);
+        fast_px_copy(dst, src, (size_t)w * (size_t)h * 4);
         return;
     }
     for (int i = 0; i < list.count; i++) {
@@ -583,11 +689,11 @@ static void gdi_commit(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g, const 
     declare_opaque(ww, g->alpha);
     apply_alpha_modifier(ww);
     wl_surface_attach(ww->surface, g->b, 0, 0);
-    ww->attached_buf = g->b;
+    __atomic_store_n(&ww->attached_buf, g->b, __ATOMIC_RELEASE);
     ww->attached_surf_w = ww->surf_w;
     ww->attached_surf_h = ww->surf_h;
     ww->attached_compose_gen = g->compose_gen;
-    if (ww->viewport) wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
+    if (ww->viewport && !prev_gdi) wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
     RECT rec_dmg = { 0, 0, g->w, g->h };
     /* wl_surface_damage_buffer takes buffer coordinates [0, g->w] x [0, g->h] regardless of viewport scaling;
      * force full damage on first attach, bg->gdi switch, resize, alpha/compose change, or viewport resize. */
@@ -632,10 +738,16 @@ static void gdi_commit(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g, const 
 static bool drain_pend_unlock(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g)
 {
     bool need_flush = false;
+    uint32_t *drop_pend = NULL;
+    size_t drop_pend_bytes = 0;
+    void *unmap_px = NULL;
+    size_t unmap_sz = 0;
     while (ww && ww->pend && g->busy == 0 && !g->writing && !g->retired) {
         uint64_t min_seq = __atomic_load_n(&ww->gdi_min_seq, __ATOMIC_ACQUIRE);
         if ((ww->pend_seq && ww->pend_seq < min_seq) || (ww->pend_seq && ww->pend_seq <= ww->gdi_committed_seq)) {
-            free(ww->pend); ww->pend = NULL; ww->pend_composed = false; ww->pend_seq = 0;
+            drop_pend = ww->pend;
+            drop_pend_bytes = (size_t)ww->pend_w * (size_t)ww->pend_h * 4;
+            ww->pend = NULL; ww->pend_composed = false; ww->pend_seq = 0;
             break;
         }
         int slot = (int)(g - ww->gdi);
@@ -647,6 +759,7 @@ static bool drain_pend_unlock(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g)
         if (!g->b) break;
         uint32_t *pend_px = ww->pend;
         int pw = ww->pend_w, ph = ww->pend_h;
+        size_t pend_bytes = (size_t)pw * (size_t)ph * 4;
         bool pcomposed = ww->pend_composed;
         uint32_t pcgen = ww->pend_compose_gen;
         uint64_t pseq = ww->pend_seq;
@@ -669,12 +782,16 @@ static bool drain_pend_unlock(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g)
         tt_wl_unlock();
         if (pcomposed) copy_composed_rects(dst_px, pend_px, pw, ph, copy_list);
         else copy_and_compose_rects(dst_px, pend_px, pw, ph, pw, cs, copy_list);
-        free(pend_px);
+        pend_free(pend_px, pend_bytes);
         tt_wl_lock();
         g->writing = false;
         if (g->retired) {
-            if (g->busy == 0) { gdi_buf_free(g); need_flush = true; }
+            if (g->busy == 0) {
+                gdi_buf_detach_locked(g, &unmap_px, &unmap_sz);
+                need_flush = true;
+            }
             tt_wl_unlock();
+            if (unmap_px) munmap(unmap_px, unmap_sz);
             return need_flush;
         }
         min_seq = __atomic_load_n(&ww->gdi_min_seq, __ATOMIC_ACQUIRE);
@@ -695,6 +812,7 @@ static bool drain_pend_unlock(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g)
         }
     }
     tt_wl_unlock();
+    if (drop_pend) pend_free(drop_pend, drop_pend_bytes);
     return need_flush;
 }
 static void gdi_buf_release(void *d, struct wl_buffer *b)
@@ -705,13 +823,15 @@ static void gdi_buf_release(void *d, struct wl_buffer *b)
     if (g->busy > 0) g->busy--;
     if (g->busy > 0 || g->writing) { tt_wl_unlock(); return; }
     if (g->retired) {
-        gdi_buf_free(g);
+        void *unmap_px = NULL;
+        size_t unmap_sz = 0;
+        gdi_buf_detach_locked(g, &unmap_px, &unmap_sz);
         tt_wl_unlock();
+        if (unmap_px) munmap(unmap_px, unmap_sz);
         flush();
         return;
     }
-    bool sent = drain_pend_unlock(g->owner, g);
-    if (sent) flush();
+    if (drain_pend_unlock(g->owner, g)) flush();
 }
 static const struct wl_buffer_listener gdi_buf_listener = { gdi_buf_release };
 /* a GDI buffer's memory: a memfd, filled (no SIGBUS on a full tmpfs) and mapped; no lock needed. NULL: failed */
@@ -737,9 +857,12 @@ static bool gdi_buf_create(tt_wl_window::gdi_buf *g, int w, int h, bool alpha)
  * `writing` meanwhile, so nothing takes or frees it. false: failed, or its window went meanwhile (retired). */
 static bool gdi_buf_remake_locked(tt_wl_window::gdi_buf *g, int w, int h, bool alpha)
 {
-    gdi_buf_free(g);
+    void *old_px = NULL;
+    size_t old_sz = 0;
+    gdi_buf_detach_locked(g, &old_px, &old_sz);
     g->writing = true;
     tt_wl_unlock();
+    if (old_px) munmap(old_px, old_sz);
     size_t size = (size_t)w * h * 4;
     int fd = -1;
     void *px = gdi_mem_create(size, &fd);
@@ -753,10 +876,11 @@ static bool gdi_buf_wrap(tt_wl_window::gdi_buf *g, int fd, void *px, int w, int 
 {
     size_t size = (size_t)w * h * 4;
     struct wl_shm_pool *pool = wl_shm_create_pool(wl.shm, fd, (int32_t)size);
-    g->b = pool ? wl_shm_pool_create_buffer(pool, 0, w, h, w * 4, alpha ? WL_SHM_FORMAT_ARGB8888 : WL_SHM_FORMAT_XRGB8888) : NULL;
+    struct wl_buffer *buf = pool ? wl_shm_pool_create_buffer(pool, 0, w, h, w * 4, alpha ? WL_SHM_FORMAT_ARGB8888 : WL_SHM_FORMAT_XRGB8888) : NULL;
     if (pool) { wl_shm_pool_destroy(pool); wl_mark_flush(); }
     close(fd);
-    if (!g->b) { munmap(px, size); return false; }
+    if (!buf) { munmap(px, size); return false; }
+    __atomic_store_n(&g->b, buf, __ATOMIC_RELEASE);
     g->px = (uint32_t *)px; g->w = w; g->h = h; g->size = size; g->busy = 0; g->alpha = alpha; g->writing = false; g->retired = false;
     g->valid = false; g->compose_gen = 0; g->dirty.count = 0; g->dirty.full = true;
     wl_buffer_add_listener(g->b, &gdi_buf_listener, g);
@@ -847,7 +971,14 @@ void tt_wl_set_alpha(struct tt_wl_window *ww, bool on)
 {
     if (!ww) return;
     tt_wl_lock();
-    if (ww->alpha != on) { ww->alpha = ww->composes = on; ww->compose_gen++; }
+    if (ww->alpha != on) {
+        uint32_t g = ww->compose_gen;
+        __atomic_store_n(&ww->compose_gen, g + 1u, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        __atomic_store_n(&ww->alpha, on, __ATOMIC_RELAXED);
+        __atomic_store_n(&ww->composes, on, __ATOMIC_RELAXED);
+        __atomic_store_n(&ww->compose_gen, g + 2u, __ATOMIC_RELEASE);
+    }
     tt_wl_unlock();
 }
 /* the next frame is copied as a whole */
@@ -855,7 +986,7 @@ void tt_wl_recompose(struct tt_wl_window *ww)
 {
     if (!ww) return;
     tt_wl_lock();
-    ww->compose_gen++;
+    __atomic_store_n(&ww->compose_gen, ww->compose_gen + 2u, __ATOMIC_RELEASE);
     tt_wl_unlock();
 }
 extern int tt_window_glass_info(const tt_window *w, uint32_t *frame_rgb);   /* user32_ext.cpp */
@@ -877,17 +1008,23 @@ void tt_wl_set_glass(struct tt_wl_window *ww, const pixman_region32_t *solid)
     glass = ww->win ? tt_window_glass_info(ww->win, &frame_rgb) : 0;
     if (glass) __atomic_store_n(&wl_glass_seen, 1, __ATOMIC_RELEASE);
     bool on = glass && solid && pixman_region32_not_empty((pixman_region32_t *)solid);
-    if (ww->c_solid_on != on || (on && !pixman_region32_equal(&ww->c_solid, (pixman_region32_t *)solid))) {
-        if (ww->c_solid_on) pixman_region32_fini(&ww->c_solid);
-        ww->c_solid_on = on;
-        if (on) { pixman_region32_init(&ww->c_solid); pixman_region32_copy(&ww->c_solid, (pixman_region32_t *)solid); }
-        ww->compose_gen++;
-    }
-    if (ww->c_glass != (uint8_t)glass || (glass == 2 && ww->c_frame != frame_rgb)) {
-        if (ww->c_glass != (uint8_t)glass) glass_changed = true;
-        ww->c_glass = (uint8_t)glass;
-        ww->c_frame = frame_rgb;
-        ww->compose_gen++;
+    bool solid_chg = (ww->c_solid_on != on) || (on && !pixman_region32_equal(&ww->c_solid, (pixman_region32_t *)solid));
+    bool glass_chg = ww->c_glass != (uint8_t)glass || (glass == 2 && ww->c_frame != frame_rgb);
+    if (solid_chg || glass_chg) {
+        uint32_t g = ww->compose_gen;
+        __atomic_store_n(&ww->compose_gen, g + 1u, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        if (solid_chg) {
+            if (ww->c_solid_on) pixman_region32_fini(&ww->c_solid);
+            ww->c_solid_on = on;
+            if (on) { pixman_region32_init(&ww->c_solid); pixman_region32_copy(&ww->c_solid, (pixman_region32_t *)solid); }
+        }
+        if (glass_chg) {
+            if (ww->c_glass != (uint8_t)glass) glass_changed = true;
+            __atomic_store_n(&ww->c_glass, (uint8_t)glass, __ATOMIC_RELAXED);
+            ww->c_frame = frame_rgb;
+        }
+        __atomic_store_n(&ww->compose_gen, g + 2u, __ATOMIC_RELEASE);
     }
     tt_wl_unlock();
     if (glass) tt_dcomp_hook_glass_d3d();
@@ -898,29 +1035,71 @@ void tt_wl_set_glass(struct tt_wl_window *ww, const pixman_region32_t *solid)
 void tt_wl_set_compose(struct tt_wl_window *ww, int const_alpha, uint32_t key, const pixman_region32_t *clip, bool pixel_alpha)
 {
     if (!ww) return;
-    tt_wl_lock();
     int new_ca = const_alpha < 0 ? 0 : const_alpha > 255 ? 255 : const_alpha;
     bool new_key_on = key != ~0u;
     uint32_t new_key = ((key & 0xFF) << 16) | (key & 0xFF00) | ((key >> 16) & 0xFF);
+    if (!clip) {
+        /* Even/odd seqlock no-op fast path for steady-state UpdateLayeredWindow frames (avoids global tt_wl_lock()):
+         * safe when compose_gen is even & unchanged, a GDI buffer stays attached (so bg cannot be attached,
+         * verified against gdi[match_i].b after the acquire fence to preclude pointer ABA), and all fields match. */
+        uint32_t g1 = __atomic_load_n(&ww->compose_gen, __ATOMIC_ACQUIRE);
+        if ((g1 & 1u) == 0u) {
+            struct wl_buffer *ab = __atomic_load_n(&ww->attached_buf, __ATOMIC_ACQUIRE);
+            if (ab) {
+                int match_i = -1;
+                for (int i = 0; i < 3; i++) {
+                    if (__atomic_load_n(&ww->gdi[i].b, __ATOMIC_RELAXED) == ab) { match_i = i; break; }
+                }
+                if (match_i >= 0) {
+                    bool cur_clip = __atomic_load_n(&ww->c_clip_on, __ATOMIC_RELAXED);
+                    uint8_t cur_glass = __atomic_load_n(&ww->c_glass, __ATOMIC_RELAXED);
+                    uint8_t want_pixels = pixel_alpha ? 1 : (new_key_on && cur_glass == 1) ? 0 : cur_glass;
+                    bool want_alpha = want_pixels == 1 || new_key_on || (new_ca < 255 && !wl.alpha_mgr);
+                    bool match = !cur_clip &&
+                        __atomic_load_n(&ww->c_alpha, __ATOMIC_RELAXED) == new_ca &&
+                        __atomic_load_n(&ww->c_key_on, __ATOMIC_RELAXED) == new_key_on &&
+                        (!new_key_on || __atomic_load_n(&ww->c_key, __ATOMIC_RELAXED) == new_key) &&
+                        __atomic_load_n(&ww->c_pixel_alpha, __ATOMIC_RELAXED) == want_pixels &&
+                        __atomic_load_n(&ww->alpha, __ATOMIC_RELAXED) == want_alpha &&
+                        __atomic_load_n(&ww->composes, __ATOMIC_RELAXED) == (want_alpha || want_pixels == 2);
+                    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                    if (match &&
+                        __atomic_load_n(&ww->gdi[match_i].b, __ATOMIC_RELAXED) == ab &&
+                        __atomic_load_n(&ww->attached_buf, __ATOMIC_RELAXED) == ab &&
+                        __atomic_load_n(&ww->compose_gen, __ATOMIC_RELAXED) == g1)
+                        return;
+                }
+            }
+        }
+    }
+    tt_wl_lock();
     bool new_clip_on = clip != nullptr;
     bool clip_changed = (ww->c_clip_on != new_clip_on) ||
         (new_clip_on && !pixman_region32_equal(&ww->c_clip, (pixman_region32_t *)clip));
     uint8_t pixels = pixel_alpha ? 1 : (new_key_on && ww->c_glass == 1) ? 0 : ww->c_glass;
     bool new_alpha = pixels == 1 || new_key_on || new_clip_on || (new_ca < 255 && !wl.alpha_mgr);
-    bool px_changed = (ww->alpha != new_alpha) || (ww->c_key_on != new_key_on) ||
+    bool new_composes = new_alpha || pixels == 2;
+    bool px_changed = (ww->alpha != new_alpha) || (ww->composes != new_composes) || (ww->c_key_on != new_key_on) ||
         (new_key_on && ww->c_key != new_key) || clip_changed || (ww->c_pixel_alpha != pixels) ||
         (!wl.alpha_mgr && ww->c_alpha != new_ca);
     bool ca_changed = ww->c_alpha != new_ca;
-    ww->c_alpha = new_ca;
-    ww->c_key_on = new_key_on;
-    ww->c_key = new_key;
-    if (ww->c_clip_on) pixman_region32_fini(&ww->c_clip);
-    ww->c_clip_on = new_clip_on;
-    if (clip) { pixman_region32_init(&ww->c_clip); pixman_region32_copy(&ww->c_clip, (pixman_region32_t *)clip); }
-    ww->c_pixel_alpha = pixels;
-    ww->alpha = new_alpha;
-    ww->composes = new_alpha || pixels == 2;
-    if (px_changed) ww->compose_gen++;
+    if (px_changed) {
+        uint32_t g = ww->compose_gen;
+        __atomic_store_n(&ww->compose_gen, g + 1u, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        __atomic_store_n(&ww->c_alpha, new_ca, __ATOMIC_RELAXED);
+        __atomic_store_n(&ww->c_key_on, new_key_on, __ATOMIC_RELAXED);
+        __atomic_store_n(&ww->c_key, new_key, __ATOMIC_RELAXED);
+        if (ww->c_clip_on) pixman_region32_fini(&ww->c_clip);
+        __atomic_store_n(&ww->c_clip_on, new_clip_on, __ATOMIC_RELAXED);
+        if (clip) { pixman_region32_init(&ww->c_clip); pixman_region32_copy(&ww->c_clip, (pixman_region32_t *)clip); }
+        __atomic_store_n(&ww->c_pixel_alpha, pixels, __ATOMIC_RELAXED);
+        __atomic_store_n(&ww->alpha, new_alpha, __ATOMIC_RELAXED);
+        __atomic_store_n(&ww->composes, new_composes, __ATOMIC_RELAXED);
+        __atomic_store_n(&ww->compose_gen, g + 2u, __ATOMIC_RELEASE);
+    } else if (ca_changed) {
+        __atomic_store_n(&ww->c_alpha, new_ca, __ATOMIC_RELEASE);
+    }
     /* nothing drawn yet: no frame will bring the new state, the background follows it now */
     bool bg = ww->surface && ww->configured && ww->shown && ww->bg && ww->attached_buf == ww->bg->b && (ca_changed || ww->bg_fill != background_fill(ww));
     if (bg) { attach_background(ww); wl_surface_commit(ww->surface); }
@@ -969,6 +1148,7 @@ void tt_wl::send_input_region(struct tt_wl_window *ww)
 void tt_wl_set_input_region(struct tt_wl_window *ww, const pixman_region32_t *rgn)
 {
     if (!ww || !wl.ok) return;
+    if (!rgn && !__atomic_load_n(&ww->in_on, __ATOMIC_ACQUIRE)) return;
     tt_wl_lock();
     bool new_on = rgn != nullptr;
     if (ww->in_on == new_on && (!new_on || pixman_region32_equal(&ww->in_rgn, (pixman_region32_t *)rgn))) {
@@ -976,7 +1156,7 @@ void tt_wl_set_input_region(struct tt_wl_window *ww, const pixman_region32_t *rg
         return;
     }
     if (ww->in_on) pixman_region32_fini(&ww->in_rgn);
-    ww->in_on = new_on;
+    __atomic_store_n(&ww->in_on, new_on, __ATOMIC_RELEASE);
     if (rgn) { pixman_region32_init(&ww->in_rgn); pixman_region32_copy(&ww->in_rgn, (pixman_region32_t *)rgn); }
     bool sent = ww->surface && !ww->popup;
     send_input_region(ww);
@@ -1053,8 +1233,11 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
     bool want_alpha = ww->alpha;
     int pick = pick_free_gdi_locked(ww, w, h, want_alpha, true);   /* (later checks run after it: it may drop the lock) */
     if (!ww->surface && !ww->win) {   /* destroyed while the lock was dropped: the new buffer goes with it */
-        if (pick >= 0) gdi_buf_free(&ww->gdi[pick]);
+        void *unmap_px = NULL;
+        size_t unmap_sz = 0;
+        if (pick >= 0) gdi_buf_detach_locked(&ww->gdi[pick], &unmap_px, &unmap_sz);
         tt_wl_unlock();
+        if (unmap_px) munmap(unmap_px, unmap_sz);
         if (pick >= 0) flush();
         return;
     }
@@ -1064,12 +1247,16 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
     bool has_dmg = (seq != 0) && (damage != NULL) && (my_seq == expected_seq);
     RECT dmg = has_dmg ? rect_clamp(*damage, w, h) : RECT{ 0, 0, w, h };
     if (pick >= 0) {
+        uint32_t *old_pend = NULL;
+        size_t old_pend_bytes = 0;
         if (ww->pend && my_seq >= ww->pend_seq) {   /* this frame replaces a held one, whose damage was never sent */
             if (ww->pend_full || !has_dmg || ww->pend_w != w || ww->pend_h != h || ww->pend_alpha != want_alpha || ww->pend_compose_gen != cs.gen)
                 has_dmg = false;
             else
                 dmg = rect_merge_nonempty(dmg, rect_clamp(ww->pend_damage, w, h));
-            free(ww->pend); ww->pend = NULL; ww->pend_composed = false; ww->pend_seq = 0;
+            old_pend = ww->pend;
+            old_pend_bytes = (size_t)ww->pend_w * (size_t)ww->pend_h * 4;
+            ww->pend = NULL; ww->pend_composed = false; ww->pend_seq = 0;
         }
         tt_wl_window::gdi_buf *g = &ww->gdi[pick];
         tt_wl_window::gdi_rect_list copy_list = {};
@@ -1083,14 +1270,18 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
         g->retired = false;
         uint32_t *dst_px = g->px;
         tt_wl_unlock();
+        if (old_pend) pend_free(old_pend, old_pend_bytes);
         /* Copy and compose only the dirty rectangles outside tt_wl_lock(). */
         copy_and_compose_rects(dst_px, px, w, h, pitch, cs, copy_list);
         tt_wl_lock();
         g->writing = false;
         if (g->retired) {
+            void *unmap_px = NULL;
+            size_t unmap_sz = 0;
             bool freed = false;
-            if (g->busy == 0) { gdi_buf_free(g); freed = true; }
+            if (g->busy == 0) { gdi_buf_detach_locked(g, &unmap_px, &unmap_sz); freed = true; }
             tt_wl_unlock();
+            if (unmap_px) munmap(unmap_px, unmap_sz);
             if (freed) flush();
             return;
         }
@@ -1126,9 +1317,10 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
         tt_wl_unlock();
         return;
     }
-    /* All three buffers are with the compositor: copy & compose into a detached buffer outside tt_wl_lock(). */
+    /* All three buffers are with the compositor: copy & compose into a pooled staging buffer outside tt_wl_lock(). */
     tt_wl_unlock();
-    uint32_t *buf = (uint32_t *)malloc((size_t)w * h * 4);
+    size_t buf_bytes = (size_t)w * (size_t)h * 4;
+    uint32_t *buf = pend_alloc(buf_bytes);
     if (!buf) return;
     tt_wl_window::gdi_rect_list full_list = {};
     full_list.full = true;
@@ -1137,15 +1329,18 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
     min_seq = __atomic_load_n(&ww->gdi_min_seq, __ATOMIC_ACQUIRE);
     if ((!ww->surface && !ww->win) || my_seq < min_seq || my_seq <= ww->gdi_committed_seq || (ww->pend && my_seq <= ww->pend_seq)) {
         tt_wl_unlock();
-        free(buf);
+        pend_free(buf, buf_bytes);
         return;
     }
     /* Re-check for a free buffer (unlocking for memfd/fill/mmap if needed) so ww->pend is never stranded. */
     pick = pick_free_gdi_locked(ww, w, h, want_alpha, true);
     if (!ww->surface && !ww->win) {
-        if (pick >= 0) gdi_buf_free(&ww->gdi[pick]);
+        void *unmap_px = NULL;
+        size_t unmap_sz = 0;
+        if (pick >= 0) gdi_buf_detach_locked(&ww->gdi[pick], &unmap_px, &unmap_sz);
         tt_wl_unlock();
-        free(buf);
+        pend_free(buf, buf_bytes);
+        if (unmap_px) munmap(unmap_px, unmap_sz);
         if (pick >= 0) flush();
         return;
     }
@@ -1156,17 +1351,21 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
         } else {
             tt_wl_unlock();
         }
-        free(buf);
+        pend_free(buf, buf_bytes);
         return;
     }
     expected_seq = (ww->pend && ww->pend_seq > ww->gdi_committed_seq) ? ww->pend_seq + 1 : ww->gdi_committed_seq + 1;
     if (has_dmg && my_seq != expected_seq) has_dmg = false;
+    uint32_t *old_pend = NULL;
+    size_t old_pend_bytes = 0;
     if (ww->pend) {
         if (ww->pend_full || !has_dmg || ww->pend_w != w || ww->pend_h != h || ww->pend_alpha != want_alpha || ww->pend_compose_gen != cs.gen)
             has_dmg = false;
         else
             dmg = rect_merge_nonempty(dmg, rect_clamp(ww->pend_damage, w, h));
-        free(ww->pend); ww->pend = NULL; ww->pend_composed = false; ww->pend_seq = 0;
+        old_pend = ww->pend;
+        old_pend_bytes = (size_t)ww->pend_w * (size_t)ww->pend_h * 4;
+        ww->pend = NULL; ww->pend_composed = false; ww->pend_seq = 0;
     }
     if (pick >= 0) {
         tt_wl_window::gdi_buf *g = &ww->gdi[pick];
@@ -1181,14 +1380,18 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
         g->retired = false;
         uint32_t *dst_px = g->px;
         tt_wl_unlock();
+        if (old_pend) pend_free(old_pend, old_pend_bytes);
         copy_composed_rects(dst_px, buf, w, h, copy_list);
-        free(buf);
+        pend_free(buf, buf_bytes);
         tt_wl_lock();
         g->writing = false;
         if (g->retired) {
+            void *unmap_px = NULL;
+            size_t unmap_sz = 0;
             bool freed = false;
-            if (g->busy == 0) { gdi_buf_free(g); freed = true; }
+            if (g->busy == 0) { gdi_buf_detach_locked(g, &unmap_px, &unmap_sz); freed = true; }
             tt_wl_unlock();
+            if (unmap_px) munmap(unmap_px, unmap_sz);
             if (freed) flush();
             return;
         }
@@ -1227,6 +1430,7 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
     ww->pend_full = !has_dmg;
     if (has_dmg) ww->pend_damage = dmg;
     tt_wl_unlock();
+    if (old_pend) pend_free(old_pend, old_pend_bytes);
 }
 
 /* Vulkan subsurface: scale the app-sized swapchain to the on-screen size when they differ

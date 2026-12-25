@@ -73,6 +73,8 @@ struct dc_tls_pool {
     struct entry { gdi_dc *dc; uint32_t slot; int stripe; };
     entry items[2] = {};
     int n = 0;
+    gdi_dc *win_dcs[2] = {};
+    int nwin = 0;
     bool pop_with_slot(gdi_dc **out_dc, uint32_t *out_slot, int *out_stripe)
     {
         for (int i = n - 1; i >= 0; i--) {
@@ -116,13 +118,18 @@ struct dc_tls_pool {
     }
     void drain()
     {
-        if (!n) return;
+        if (!n && !nwin) return;
         gdi_lock_hold g;
         for (int i = 0; i < n; i++) {
             if (items[i].slot != 0u) gdi_return_cached_slot_locked(items[i].slot, items[i].stripe);
             delete items[i].dc;
         }
         n = 0;
+        for (int i = 0; i < nwin; i++) {
+            if (win_dcs[i]->visrgn) { pixman_region32_fini(win_dcs[i]->visrgn); delete win_dcs[i]->visrgn; }
+            delete win_dcs[i];
+        }
+        nwin = 0;
     }
     ~dc_tls_pool() { drain(); }
 };
@@ -154,12 +161,59 @@ static void set_vis(gdi_dc *dc)
 {
     if (dc->kind == 0) dc->vis = { 0, 0, dc->surface ? dc->surface->w : 1, dc->surface ? dc->surface->h : 1 };
 }
+/* Per-thread recycled kind==1 window DCs (in g_dc_pool): keeps dc->visrgn allocated and L1-hot
+ * on the owning thread without cross-core cache-line migration or heap alloc/free under gdi_lock. */
+static void reset_windc_in_place(gdi_dc *dc)
+{
+    dc->type = G_DC;
+    dc->stock = false;
+    dc->selected = 0;
+    dc->doomed = false;
+    dc->fast_mu = 0;
+    dc->handle = nullptr;
+    dc->kind = 1;
+    dc->hwnd = nullptr;
+    dc->whole_window = false;
+    dc->desktop = false;
+    dc->monitor = 0;
+    dc->surface = nullptr;
+    dc->origin = {};
+    dc->vis = {};
+    state_init(dc->s);
+    dc->path.open = dc->path.closed = dc->path.widened = dc->path.use_fig_start = false;
+    dc->path.new_fig = true;
+    dc->path.fx = dc->path.fy = 0;
+    dc->bounds = {};
+    dc->track_bounds = false;
+    dc->dirty = {};
+    dc->has_dirty = false;
+    dc->dcex_rgn = nullptr;
+    dc->dcex_flags = 0;
+    dc->owner_thread = 0;
+    dc->in_paint = false;
+    dc->paint_rgn = nullptr;
+    dc->mf = nullptr;
+    dc->print = nullptr;
+    dc->playing = 0;
+    static const int16_t def_cadj[12] = { 24, 0, 0, 10000, 10000, 10000, 0, 10000, 0, 0, 0, 0 };
+    memcpy(dc->color_adj, def_cadj, sizeof def_cadj);
+    dc->owner_kind = 0;
+}
+
 gdi_dc *tt_gdi::new_dc(int kind)
 {
-    gdi_dc *dc = new gdi_dc();
-    dc->type = kind == 0 ? G_MEMDC : kind == 4 ? G_ENHMETADC : kind == 5 ? G_METADC : G_DC;
-    dc->kind = kind;
-    state_init(dc->s);
+    gdi_dc *dc = nullptr;
+    if (kind == 1 && dc_pool_used && g_dc_pool.nwin > 0) {
+        dc = g_dc_pool.win_dcs[--g_dc_pool.nwin];
+        dc->win_dc_next = nullptr;
+        dc->win_dc_prev = nullptr;
+        reset_windc_in_place(dc);
+    } else {
+        dc = new gdi_dc();
+        dc->type = kind == 0 ? G_MEMDC : kind == 4 ? G_ENHMETADC : kind == 5 ? G_METADC : G_DC;
+        dc->kind = kind;
+        state_init(dc->s);
+    }
     if (kind == 1) {
         dc->win_dc_next = win_dc_head;
         if (win_dc_head) win_dc_head->win_dc_prev = dc;
@@ -483,7 +537,7 @@ static inline __attribute__((always_inline)) uint32_t dc_get_state_fast(HDC h, i
     return dc_get_state_slow(h, field, def, reject_metadc);
 }
 
-static void dc_detach_locked(gdi_dc *dc, gdi_late_bits *late)
+static void dc_detach_locked(gdi_dc *dc, gdi_late_bits *late, bool keep_visrgn = false)
 {
     if (dc->in_win_dcs) {
         if (dc->win_dc_prev) dc->win_dc_prev->win_dc_next = dc->win_dc_next;
@@ -500,7 +554,10 @@ static void dc_detach_locked(gdi_dc *dc, gdi_late_bits *late)
         for (gdi_dcstate &s : dc->saved) state_release(s);
         dc->saved.clear();
     }
-    if (dc->visrgn) { pixman_region32_fini(dc->visrgn); delete dc->visrgn; dc->visrgn = nullptr; }
+    if (dc->visrgn) {
+        if (keep_visrgn) pixman_region32_clear(dc->visrgn);
+        else { pixman_region32_fini(dc->visrgn); delete dc->visrgn; dc->visrgn = nullptr; }
+    }
     if (dc->paint_rgn) { pixman_region32_fini(dc->paint_rgn); delete dc->paint_rgn; dc->paint_rgn = nullptr; }
     if (dc->dcex_rgn) { if (gdi_obj *o = gdi_get_locked(dc->dcex_rgn)) destroy(o); dc->dcex_rgn = nullptr; dc->dcex_flags = 0; }
     if (dc->kind == 0 && dc->surface && dc->surface != default_bitmap) { dc->surface->in_dc = nullptr; deselect(dc->surface, late); }
@@ -518,7 +575,15 @@ static void dc_detach_locked(gdi_dc *dc, gdi_late_bits *late)
 }
 void tt_gdi::dc_free(gdi_dc *dc, gdi_late_bits *late)
 {
-    dc_detach_locked(dc, late);
+    bool recycle = dc->kind == 1 && g_dc_pool.nwin < 2 &&
+                   !dc->mf && !dc->print && dc->saved.capacity() == 0 &&
+                   dc->path.x.capacity() == 0 && dc->path.y.capacity() == 0 && dc->path.type.capacity() == 0;
+    dc_detach_locked(dc, late, recycle);
+    if (recycle) {
+        g_dc_pool.win_dcs[g_dc_pool.nwin++] = dc;
+        dc_pool_used = true;
+        return;
+    }
     delete dc;
 }
 /* for metafile.cpp: recording DCs (kind 4 enhanced, 5 Windows metafile) draw nowhere */
