@@ -7,6 +7,7 @@
  */
 #include "crypt_int.h"
 #include "http.h"
+#include "util/fd_io.h"
 #include "util/file_url.h"
 #include "util/filetime.h"
 #include "util/guest_probe.h"
@@ -332,10 +333,10 @@ bool cache_read(const std::string &url, const FT *resync, size_t max_bytes, std:
 {
     std::string p = cache_path_for_url(url);
     if (p.empty()) return false;
-    int fd = open(p.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) return false;
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > max_bytes) {
+    int fd = tt_open_regular_ro(p.c_str(), &st, true);
+    if (fd < 0) return false;
+    if (st.st_size < 0 || (uint64_t)st.st_size > max_bytes) {
         close(fd);
         return false;
     }
@@ -452,7 +453,8 @@ bool fetch_file_url(const std::string &url, size_t max_bytes, std::vector<BYTE> 
     }
     char *u = tt_win_to_unix(dec.c_str());
     if (!u) { err_out = ERROR_FILE_NOT_FOUND_; return false; }
-    int fd = open(u, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    int fd;
+    do { fd = open(u, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     free(u);
     if (fd < 0) { err_out = ERROR_FILE_NOT_FOUND_; return false; }
     bool ok = read_all_fd(fd, out, max_bytes);
@@ -474,13 +476,14 @@ bool fetch_http_url(const std::string &url, DWORD timeout_ms, size_t max_bytes, 
     r.total_ms = t;
     if (!tt_http_start(&r)) { err_out = ERROR_INTERNET_CANNOT_CONNECT_; return false; }
     if (!tt_http_wait_headers(&r)) {
-        tt_http_err e = r.err;
+        tt_http_err e = tt_http_get_err(&r);
         tt_http_stop(&r);
         err_out = (e == TT_HTTP_TIMEOUT) ? ERROR_INTERNET_TIMEOUT_ : ERROR_INTERNET_CANNOT_CONNECT_;
         return false;
     }
-    if (http_status) *http_status = (DWORD)r.status;
-    if (r.status != 200) {
+    long st = tt_http_status(&r);
+    if (http_status) *http_status = (DWORD)st;
+    if (st != 200) {
         tt_http_stop(&r);
         err_out = ERROR_FILE_NOT_FOUND_;
         return false;
@@ -496,7 +499,7 @@ bool fetch_http_url(const std::string &url, DWORD timeout_ms, size_t max_bytes, 
     }
     if (ok && got < 0) {
         ok = false;
-        err_out = (r.err == TT_HTTP_TIMEOUT) ? ERROR_INTERNET_TIMEOUT_ : ERROR_INTERNET_CANNOT_CONNECT_;
+        err_out = (tt_http_get_err(&r) == TT_HTTP_TIMEOUT) ? ERROR_INTERNET_TIMEOUT_ : ERROR_INTERNET_CANNOT_CONNECT_;
     }
     tt_http_stop(&r);
     return ok;
@@ -876,7 +879,7 @@ bool post_http_ocsp(const std::string &url, const std::vector<BYTE> &req_der, DW
         tt_http_stop(&r);
         return false;
     }
-    if (r.status != 200) {
+    if (tt_http_status(&r) != 200) {
         tt_http_stop(&r);
         return false;
     }
@@ -1635,7 +1638,8 @@ static WINAPI void tt_CryptnetWlxLogoffEvent(void *pInfo)
     tls_cancel = {};
     std::string dir = key_dir("CryptnetUrlCache", false);
     if (dir.empty()) return;
-    int dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int dfd;
+    do { dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (dfd < 0 && errno == EINTR);
     if (dfd < 0) return;
     DIR *dp = fdopendir(dfd);
     if (!dp) { close(dfd); return; }

@@ -222,7 +222,10 @@ struct hasher {
     hasher *clone() const
     {
         hasher *h = new hasher(); h->type = type; h->is_md2 = is_md2; h->md2 = md2; h->done = done; memcpy(h->value, value, sizeof value); h->vlen = vlen;
-        if (md) { h->md = EVP_MD_CTX_new(); EVP_MD_CTX_copy_ex(h->md, md); }
+        if (md) {
+            h->md = EVP_MD_CTX_new();
+            if (h->md && EVP_MD_CTX_copy_ex(h->md, md) != 1) { EVP_MD_CTX_free(h->md); h->md = nullptr; }
+        }
         if (mac) h->mac = EVP_MAC_CTX_dup(mac);
         return h;
     }
@@ -2780,13 +2783,9 @@ static WINAPI BOOL tt_CheckSignatureInFile(const char *file)
     auto check_unix_file = [](const char *upath, bool &found_out) -> bool {
         found_out = false;
         if (!upath) return false;
-        int fd = open(upath, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-        if (fd < 0) return false;
         struct stat st{};
-        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-            close(fd);
-            return false;
-        }
+        int fd = tt_open_regular_ro(upath, &st);
+        if (fd < 0) return false;
         found_out = true;
         if (st.st_size < 2) {
             close(fd);

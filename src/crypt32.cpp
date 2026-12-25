@@ -25,6 +25,7 @@
 #include "util/close_error.h"
 #include "util/reg_list.h"
 #include "util/rwlock.h"
+#include "util/try_alloc.h"
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/err.h>
@@ -902,7 +903,7 @@ HANDLE reg_child(HANDLE k, const char *name, bool create, DWORD *err = nullptr, 
 std::string hex_upper(const BYTE *d, size_t n) { static const char hx[] = "0123456789ABCDEF"; std::string s; for (size_t i = 0; i < n; i++) { s += hx[d[i] >> 4]; s += hx[d[i] & 15]; } return s; }
 void set_prop_raw(cprops *p, DWORD id, const BYTE *d, size_t n);
 DWORD save_err(int e);
-bool read_unix(const std::string &path, std::vector<BYTE> &out, bool regular_only = false);
+bool read_unix(const std::string &path, tt::TryBuf &out, bool regular_only = false);
 [[nodiscard]] DWORD write_unix(const std::string &path, const std::vector<BYTE> &d, bool readonly_too = false);
 std::string unix_of(const std::string &win);
 /* CurrentUser\My keeps its certificates as files, each the serialized element the registry would hold under its
@@ -1018,7 +1019,7 @@ void reg_load(store *s)   /* a store that nobody else sees yet */
         if (!dir && errno != ENOENT) failed(save_err(errno));
         if (dir) {
             while (dirent *e = readdir(dir)) {
-                std::vector<BYTE> blob;
+                tt::TryBuf blob;
                 /* regular files only: a FIFO must not hang the open, nor a link pull in a file from elsewhere */
                 if (!is_sha1_name(e->d_name)) continue;
                 errno = 0;
@@ -1026,7 +1027,7 @@ void reg_load(store *s)   /* a store that nobody else sees yet */
                     if (errno && errno != ENOENT && errno != ELOOP && errno != ENXIO) failed(save_err(errno));
                     continue;
                 }
-                if (!load_element(s, CT_CERT, blob.data(), blob.size(), e->d_name)) failed(ERROR_INVALID_DATA);
+                if (!load_element(s, CT_CERT, (const BYTE *)blob.data(), blob.size(), e->d_name)) failed(ERROR_INVALID_DATA);
                 std::string u = e->d_name;
                 for (char &ch : u) ch = (char)tt_ascii_toupper((unsigned char)ch);
                 from_files.push_back(u);
@@ -1212,17 +1213,17 @@ bool load_pkcs7(store *s, const BYTE *d, size_t n, DWORD *err)
     return true;
 }
 /* a file's content: serialized store, PKCS#7 (DER or base64/PEM) or certificates (DER or PEM) */
-bool load_any(store *s, const std::vector<BYTE> &f, int *fmt, DWORD *err)
+bool load_any(store *s, const BYTE *data, size_t len, int *fmt, DWORD *err)
 {
-    if (f.empty()) { *fmt = 0; return true; }
-    if (f.size() >= 8 && !memcmp(f.data(), file_magic, 8)) { *fmt = 0; return load_serialized(s, f.data(), f.size(), err); }
+    if (!len) { *fmt = 0; return true; }
+    if (len >= 8 && !memcmp(data, file_magic, 8)) { *fmt = 0; return load_serialized(s, data, len, err); }
     DWORD e2;
-    if (load_pkcs7(s, f.data(), f.size(), &e2)) { *fmt = 1; return true; }
-    if (cdata *cd = data_from_der(CT_CERT, f.data(), f.size(), &e2)) { std::vector<prop> none; add_loaded(s, cd, none); *fmt = 0; return true; }
+    if (load_pkcs7(s, data, len, &e2)) { *fmt = 1; return true; }
+    if (cdata *cd = data_from_der(CT_CERT, data, len, &e2)) { std::vector<prop> none; add_loaded(s, cd, none); *fmt = 0; return true; }
     /* PEM / base64 */
-    BIO *b = BIO_new_mem_buf(f.data(), (int)f.size());
+    BIO *b = BIO_new_mem_buf(data, (int)len);
     X509 *x; bool any = false;
-    while ((x = PEM_read_bio_X509(b, NULL, NULL, NULL))) {
+    while (b && (x = PEM_read_bio_X509(b, NULL, NULL, NULL))) {
         unsigned char *der = NULL; int l = i2d_X509(x, &der);
         if (l > 0) if (cdata *cd = data_from_der(CT_CERT, der, (size_t)l, &e2)) { std::vector<prop> none; add_loaded(s, cd, none); any = true; }
         OPENSSL_free(der); X509_free(x);
@@ -1241,23 +1242,23 @@ bool load_any(store *s, const std::vector<BYTE> &f, int *fmt, DWORD *err)
     auto s2ba = api<s2ba_t>("crypt32", "CryptStringToBinaryA");
     auto s2bw = api<s2bw_t>("crypt32", "CryptStringToBinaryW");
     if (s2ba) {
-        size_t slen = f.size();
-        while (slen > 0 && f[slen - 1] == 0) slen--;
+        size_t slen = len;
+        while (slen > 0 && data[slen - 1] == 0) slen--;
         bool has_nul = false;
-        for (size_t i = 0; i < slen; i++) if (f[i] == 0) { has_nul = true; break; }
+        for (size_t i = 0; i < slen; i++) if (data[i] == 0) { has_nul = true; break; }
         DWORD need = 0;
-        if (slen && !has_nul && s2ba((const char *)f.data(), (DWORD)slen, 6, nullptr, &need, nullptr, nullptr) && need) {
+        if (slen && !has_nul && s2ba((const char *)data, (DWORD)slen, 6, nullptr, &need, nullptr, nullptr) && need) {
             std::vector<BYTE> dec(need);
-            if (s2ba((const char *)f.data(), (DWORD)slen, 6, dec.data(), &need, nullptr, nullptr)) {
+            if (s2ba((const char *)data, (DWORD)slen, 6, dec.data(), &need, nullptr, nullptr)) {
                 dec.resize(need);
                 if (try_b64(dec)) return true;
             }
         }
     }
-    if (s2bw && f.size() >= 4 && !(f.size() & 1u)) {
-        size_t wlen = f.size() / 2;
+    if (s2bw && len >= 4 && !(len & 1u)) {
+        size_t wlen = len / 2;
         std::vector<WCHAR> wbuf(wlen);
-        memcpy(wbuf.data(), f.data(), wlen * sizeof(WCHAR));
+        memcpy(wbuf.data(), data, wlen * sizeof(WCHAR));
         while (wlen > 0 && wbuf[wlen - 1] == 0) wlen--;
         DWORD need = 0;
         if (wlen && s2bw(wbuf.data(), (DWORD)wlen, 6, nullptr, &need, nullptr, nullptr) && need) {
@@ -1297,61 +1298,84 @@ std::vector<BYTE> store_serialized(store *s)
 }
 
 /* ================================================================== file stores */
-/* regular_only: no symlink, FIFO or device (a program-controlled directory) */
-bool read_unix(const std::string &path, std::vector<BYTE> &out, bool regular_only)
+constexpr size_t MAX_STORE_FILE_BYTES = 64u << 20;   /* 64 MiB fallible cap (no OOM abort under -fno-exceptions) */
+
+/* regular_only: no symlink; O_NONBLOCK + S_ISREG always prevents FIFO/device hangs */
+bool read_unix(const std::string &path, tt::TryBuf &out, bool regular_only)
 {
-    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | (regular_only ? O_NOFOLLOW | O_NONBLOCK : 0));
+    out = tt::TryBuf{};
+    int flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK | (regular_only ? O_NOFOLLOW : 0);
+    int fd;
+    do { fd = open(path.c_str(), flags); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return false;
     struct stat st;
-    if (fstat(fd, &st) || st.st_size > (1 << 30) || (regular_only && !S_ISREG(st.st_mode))) { close(fd); return false; }
-    out.resize((size_t)st.st_size);
-    size_t got = 0;
-    while (got < out.size()) {
-        ssize_t r = read(fd, out.data() + got, out.size() - got);
-        if (r < 0) { if (errno == EINTR) continue; close(fd); return false; }   /* (not a shorter store, which a save would make true) */
+    if (fstat(fd, &st) != 0) { int e = errno; close(fd); errno = e; return false; }
+    if (!S_ISREG(st.st_mode)) { close(fd); errno = ENXIO; return false; }
+    if (st.st_size < 0 || (uint64_t)st.st_size > MAX_STORE_FILE_BYTES) { close(fd); errno = EFBIG; return false; }
+    { int fl = fcntl(fd, F_GETFL); if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK); }
+    BYTE buf[16384];
+    for (;;) {
+        ssize_t r = read(fd, buf, sizeof buf);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            int e = errno;
+            close(fd);
+            out = tt::TryBuf{};
+            errno = e;
+            return false;   /* (not a shorter store, which a save would make true) */
+        }
         if (r == 0) break;
-        got += (size_t)r;
+        if ((size_t)r > MAX_STORE_FILE_BYTES - out.size() || !out.append(buf, (size_t)r)) {
+            close(fd);
+            out = tt::TryBuf{};
+            errno = ENOMEM;
+            return false;
+        }
     }
-    close(fd); out.resize(got);
+    close(fd);
     return true;
 }
 typedef BOOL (WINAPI *rw_t)(HANDLE, void *, DWORD, DWORD *, void *);
 typedef DWORD (WINAPI *seek_t)(HANDLE, LONG, LONG *, DWORD);
 typedef BOOL (WINAPI *handle_t)(HANDLE);
 /* from the file pointer to the end; 0 or the error */
-[[nodiscard]] DWORD read_handle(HANDLE h, std::vector<BYTE> &out)
+[[nodiscard]] DWORD read_handle(HANDLE h, tt::TryBuf &out)
 {
-    out.clear();
-    std::vector<BYTE> buf(65536); DWORD got;
+    out = tt::TryBuf{};
+    BYTE buf[16384];
+    DWORD got = 0;
     for (;;) {
-        if (!api<rw_t>("kernel32", "ReadFile")(h, buf.data(), (DWORD)buf.size(), &got, nullptr)) {
+        if (!api<rw_t>("kernel32", "ReadFile")(h, buf, sizeof buf, &got, nullptr)) {
             DWORD e = tt_get_last_error();
             return e == 38 /* ERROR_HANDLE_EOF */ || e == 109 /* ERROR_BROKEN_PIPE */ ? 0 : e;
         }
         if (!got) return 0;
-        out.insert(out.end(), buf.data(), buf.data() + got);
+        if ((size_t)got > MAX_STORE_FILE_BYTES - out.size() || !out.append(buf, got)) {
+            out = tt::TryBuf{};
+            return ERROR_NOT_ENOUGH_MEMORY;
+        }
     }
 }
 /* rewrite: in place of the whole old content, which is put back when the new does not fit (its room is still there) */
 [[nodiscard]] DWORD write_handle(HANDLE h, const std::vector<BYTE> &d, bool rewrite)
 {
-    auto put = [h](const std::vector<BYTE> &b) -> DWORD {
+    auto put = [h](const void *p, size_t n) -> DWORD {
         DWORD done = 0;
-        if (!api<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile")(h, b.data(), (DWORD)b.size(), &done, nullptr)) return tt_get_last_error();
-        return done == b.size() ? 0 : 112 /* ERROR_DISK_FULL */;
+        if (!api<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile")(h, p, (DWORD)n, &done, nullptr)) return tt_get_last_error();
+        return done == n ? 0 : 112 /* ERROR_DISK_FULL */;
     };
-    if (!rewrite) { const DWORD e = put(d); return e ? e : tt_handle_close_error(h); }
+    if (!rewrite) { const DWORD e = put(d.data(), d.size()); return e ? e : tt_handle_close_error(h); }
     auto start = [h] { api<seek_t>("kernel32", "SetFilePointer")(h, 0, nullptr, 0); };
     auto cut = [h]() -> DWORD { return api<handle_t>("kernel32", "SetEndOfFile")(h) ? 0 : tt_get_last_error(); };
-    std::vector<BYTE> old;
+    tt::TryBuf old;
     start();
     DWORD err = read_handle(h, old);
     if (err) return err;
     start();
-    err = put(d);
+    err = put(d.data(), d.size());
     if (!err) err = tt_handle_close_error(h);
     if (!err) err = cut();
-    if (err) { start(); if (!put(old)) (void)cut(); }
+    if (err) { start(); if (!put(old.data(), old.size())) (void)cut(); }
     return err;
 }
 /* the error of a write to the host: a quota is a full disk too (112: recorded for CERT_STORE_CTRL_COMMIT) */
@@ -1422,10 +1446,10 @@ store *host_root_store()
     const char *paths[] = { getenv("SSL_CERT_FILE"), "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem", "/etc/ca-certificates/extracted/tls-ca-bundle.pem" };
     for (const char *path : paths) {
         if (!path) continue;
-        std::vector<BYTE> f;
-        if (!read_unix(path, f) || f.empty()) continue;
+        tt::TryBuf f;
+        if (!read_unix(path, f) || !f.size()) continue;
         int fmt; DWORD err;
-        load_any(s, f, &fmt, &err);
+        load_any(s, (const BYTE *)f.data(), f.size(), &fmt, &err);
         break;
     }
     /* Microsoft's own roots, which every Windows has there and no Linux CA bundle does: chains of
@@ -1433,9 +1457,8 @@ store *host_root_store()
      * that (the VC++ 2010 setup engine walks its cabinet's chain to the root and fails on a partial
      * one; bug: without these the chain stopped at the intermediate certificate). */
     for (const char *pem : MS_WINDOWS_ROOTS) {
-        std::vector<BYTE> f(pem, pem + strlen(pem));
         int fmt; DWORD err;
-        load_any(s, f, &fmt, &err);
+        load_any(s, (const BYTE *)pem, strlen(pem), &fmt, &err);
     }
     __atomic_store_n(&host_roots, s, __ATOMIC_RELEASE);
     return s;
@@ -1728,7 +1751,7 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
         store *s = new store(); s->kind = SK_FILE; s->flags = flags;
         s->readonly = (id != 3) && (flags & OPEN_READONLY); s->commit = flags & OPEN_FILE_COMMIT;
         if ((flags & OPEN_READONLY) && s->commit) { store_release(s); *err = E_INVALIDARG_; return nullptr; }
-        std::vector<BYTE> f;
+        tt::TryBuf f;
         if (id == 3) {
             HANDLE dup = nullptr, self = (HANDLE)(intptr_t)-1;
             tt_duplicate_handle_internal(self, (HANDLE)para, self, &dup, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */);
@@ -1789,9 +1812,9 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
             if (dot != std::string::npos && (!tt_ascii_strcasecmp(win.c_str() + dot, ".p7c") || !tt_ascii_strcasecmp(win.c_str() + dot, ".spc") || !tt_ascii_strcasecmp(win.c_str() + dot, ".p7b"))) s->file_fmt = 1;
         }
         int fmt = s->file_fmt;
-        bool ok = load_any(s, f, &fmt, err);
+        bool ok = load_any(s, (const BYTE *)f.data(), f.size(), &fmt, err);
         if (!ok) { store_release(s); if (*err == E_NO_MATCH) *err = E_FILE_ERROR; return nullptr; }
-        if (!f.empty()) s->file_fmt = fmt;
+        if (f.size()) s->file_fmt = fmt;
         s->access = s->readonly ? 0 : 1;
         return s;
     }

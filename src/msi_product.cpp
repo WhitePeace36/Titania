@@ -12,6 +12,7 @@
 #include "msi.h"
 #include "fingerprint.h"
 #include "lnk.h"
+#include "util/close_error.h"
 #include "util/file_save.h"
 #include "util/file_url.h"
 #include "util/guid.h"
@@ -466,7 +467,8 @@ static ustr fetch_url(const ustr &base, const ustr &name, bool &downloaded)
                     off += (size_t)w;
                 }
             }
-            if (close(fd) != 0) ok = false;
+            if (ok && tt_fd_close_error(fd) != 0) ok = false;
+            close(fd);
             if (ok) { out = file_w; downloaded = true; } else delete_file_w(file_w);
         }
     }
@@ -2524,28 +2526,55 @@ static WINAPI UINT tt_MsiGetFileHashW(const WCHAR *path, DWORD opts, MSIFILEHASH
     if (pw.empty()) return ERROR_PATH_NOT_FOUND;
     std::string u = unix_path(pw);
     int fd = -1;
+    int open_err = ENOENT;
     if (!u.empty()) {
         do { fd = open(u.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
-        struct stat st;
-        if (fd >= 0 && (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))) { close(fd); fd = -1; }
-        if (fd >= 0) { int fl = fcntl(fd, F_GETFL); if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK); }
+        if (fd < 0) open_err = errno;
+        else {
+            struct stat st;
+            if (fstat(fd, &st) != 0) { open_err = errno; close(fd); fd = -1; }
+            else if (!S_ISREG(st.st_mode)) { open_err = S_ISDIR(st.st_mode) ? EISDIR : EINVAL; close(fd); fd = -1; }
+            else { int fl = fcntl(fd, F_GETFL); if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK); }
+        }
     }
-    if (fd < 0) return ERROR_FILE_NOT_FOUND;
+    if (fd < 0) {
+        if (open_err == ENOENT) return ERROR_FILE_NOT_FOUND;
+        if (open_err == ENOTDIR) return ERROR_PATH_NOT_FOUND;
+        if (open_err == EACCES || open_err == EISDIR) return ERROR_ACCESS_DENIED;
+        return tt_errno_to_win(open_err);
+    }
     EVP_MD_CTX *c = EVP_MD_CTX_new();
-    EVP_DigestInit_ex(c, EVP_md5(), nullptr);
+    if (!c) { close(fd); return 14 /* ERROR_OUTOFMEMORY */; }
+    if (EVP_DigestInit_ex(c, EVP_md5(), nullptr) != 1) {
+        EVP_MD_CTX_free(c); close(fd); return 14 /* ERROR_OUTOFMEMORY */;
+    }
     std::vector<uint8_t> b(65536);
     ssize_t n;
     uint64_t total = 0;
+    int read_err = 0;
     for (;;) {
         n = read(fd, b.data(), b.size());
-        if (n < 0) { if (errno == EINTR) continue; break; }
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            read_err = errno;
+            break;
+        }
         if (n == 0) break;
         total += (uint64_t)n;
-        EVP_DigestUpdate(c, b.data(), (size_t)n);
+        if (EVP_DigestUpdate(c, b.data(), (size_t)n) != 1) {
+            EVP_MD_CTX_free(c); close(fd); return 14 /* ERROR_OUTOFMEMORY */;
+        }
     }
     close(fd);
+    if (read_err) {
+        EVP_MD_CTX_free(c);
+        return tt_errno_to_win(read_err);
+    }
     unsigned char md[16]; unsigned ml = 0;
-    EVP_DigestFinal_ex(c, md, &ml);
+    if (EVP_DigestFinal_ex(c, md, &ml) != 1) {
+        EVP_MD_CTX_free(c);
+        return 14 /* ERROR_OUTOFMEMORY */;
+    }
     EVP_MD_CTX_free(c);
     if (total == 0) memset(h->data, 0, 16);
     else memcpy(h->data, md, 16);

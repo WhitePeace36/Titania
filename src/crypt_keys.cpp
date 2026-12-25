@@ -10,10 +10,6 @@
 #include <openssl/pkcs12.h>
 #include <openssl/rand.h>
 #include <openssl/ec.h>
-#if OPENSSL_VERSION_NUMBER >= 0x30000000L
-#include <openssl/provider.h>
-#endif
-#include <pthread.h>
 #include <algorithm>
 
 using namespace cr;
@@ -168,6 +164,7 @@ bool sign_data(EVP_PKEY *k, const char *alg_oid, const BYTE *d, size_t n, std::v
     const EVP_MD *md = md_of_oid(alg_oid);
     if (!md) { *err = NTE_BAD_ALGID_; return false; }
     EVP_MD_CTX *c = EVP_MD_CTX_new();
+    if (!c) { *err = 8 /* ERROR_NOT_ENOUGH_MEMORY */; return false; }
     size_t sl = 0;
     bool ok = EVP_DigestSignInit(c, NULL, md, NULL, k) == 1 && EVP_DigestSign(c, NULL, &sl, d, n) == 1;
     if (ok) { out.resize(sl); ok = EVP_DigestSign(c, out.data(), &sl, d, n) == 1; out.resize(sl); }
@@ -407,15 +404,6 @@ static WINAPI const CERT_CONTEXT *tt_CertCreateSelfSignCertificate(ULONG_PTR h, 
 
 /* ================================================================== PKCS#12 */
 namespace {
-static pthread_once_t pfx_prov_once = PTHREAD_ONCE_INIT;
-static void load_pfx_providers(void)
-{
-#if OPENSSL_VERSION_NUMBER >= 0x30000000L
-    /* Windows/legacy PKCS#12 blobs use pbeWithSHA1And40BitRC2-CBC, which OpenSSL 3 moves to the legacy provider. */
-    OSSL_PROVIDER_load(nullptr, "default");
-    OSSL_PROVIDER_load(nullptr, "legacy");
-#endif
-}
 bool pfx_parse(const BLOB *b, const WCHAR *pw, PKCS12 **out)
 {
     if (!b || !tt_mem_readable(b, sizeof *b)) return false;
@@ -424,10 +412,18 @@ bool pfx_parse(const BLOB *b, const WCHAR *pw, PKCS12 **out)
     if (!bl.pbData || !bl.cbData || bl.cbData > (64u << 20)) return false;
     if (!tt_mem_readable(bl.pbData, bl.cbData)) return false;
     if (pw && !tt_safe_cwcsnlen(pw, 32768, nullptr)) return false;
-    pthread_once(&pfx_prov_once, load_pfx_providers);
     const unsigned char *p = bl.pbData;
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+    /* Bind PKCS12 to the isolated legacy libctx so legacy RC2/3DES/SHA1 PFX blobs work without
+     * polluting the process-wide default OSSL_LIB_CTX. */
+    OSSL_LIB_CTX *lctx = cr::legacy_libctx();
+    PKCS12 *p12 = lctx ? PKCS12_init_ex(NID_pkcs7_data, lctx, nullptr) : nullptr;
+    if (lctx && !p12) return false;
+    if (!d2i_PKCS12(&p12, &p, (long)bl.cbData)) { PKCS12_free(p12); return false; }
+#else
     PKCS12 *p12 = d2i_PKCS12(NULL, &p, (long)bl.cbData);
     if (!p12) return false;
+#endif
     *out = p12;
     return true;
 }

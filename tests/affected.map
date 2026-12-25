@@ -12547,3 +12547,16 @@ src/mf_ext_asf.cpp                   ^test_h9_w2d_mf_deadlocks_1440\b
 src/mfwriter.cpp                     ^test_h9_w2d_mf_deadlocks_1440\b
 src/mfreader.cpp                     ^test_h9_w2d_mf_deadlocks_1440\b
 tests/test_h9_w2d_mf_deadlocks_1440.c ^test_h9_w2d_mf_deadlocks_1440\b
+# test_h9_w3d_crypt_msi_1440: H9H-7, H9H-9, H9H-10, H9H-11, H9H-12, H9H-16
+src/crypt_chain.cpp                  ^test_h9_w3d_crypt_msi_1440\b
+src/cryptnet.cpp                     ^test_h9_w3d_crypt_msi_1440\b
+src/crypt_keys.cpp                   ^test_h9_w3d_crypt_msi_1440\b
+src/setupapi_inf.cpp                 ^test_h9_w3d_crypt_msi_1440\b
+src/msi_product.cpp                  ^test_h9_w3d_crypt_msi_1440\b
+src/crypt_cert.cpp                   ^test_h9_w3d_crypt_msi_1440\b
+src/crypt_msg.cpp                    ^test_h9_w3d_crypt_msi_1440\b
+src/crypt32.cpp                      ^test_h9_w3d_crypt_msi_1440\b
+src/msi_api.cpp                      ^test_h9_w3d_crypt_msi_1440\b
+src/crypto.cpp                       ^test_h9_w3d_crypt_msi_1440\b
+src/msi_package.cpp                  ^test_h9_w3d_crypt_msi_1440\b
+tests/test_h9_w3d_crypt_msi_1440.c   ^test_h9_w3d_crypt_msi_1440\b

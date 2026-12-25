@@ -529,14 +529,18 @@ bool read_file(const ustr &win, std::string &out, DWORD &err)
 {
     char *u = tt_win_to_unix(u8(win).c_str());
     if (!u) { err = ERR_PATH_NOT_FOUND; return false; }
-    int fd = open(u, O_RDONLY | O_CLOEXEC);
+    /* only a regular file, and a bounded one (Z:\dev\zero or a FIFO must not block or grow without end) */
+    struct stat st;
+    int fd = tt_open_regular_ro(u, &st);
     int e = errno;
     free(u);
-    if (fd < 0) { err = e == ENOENT ? ERR_FILE_NOT_FOUND : tt_errno_to_win(e); return false; }
-    /* only a regular file, and a bounded one (Z:\dev\zero or a FIFO must not grow without end) */
-    struct stat st;
-    if (fstat(fd, &st) || !S_ISREG(st.st_mode)) { close(fd); err = 5 /* ERROR_ACCESS_DENIED */; return false; }
-    if (st.st_size > (off_t)MAX_INF_SIZE) { close(fd); err = ERR_NOT_ENOUGH_MEMORY; return false; }
+    if (fd < 0) {
+        err = e == ENOENT ? ERR_FILE_NOT_FOUND
+            : (e == EISDIR || e == EINVAL) ? 5 /* ERROR_ACCESS_DENIED */
+            : tt_errno_to_win(e);
+        return false;
+    }
+    if (st.st_size < 0 || (uint64_t)st.st_size > MAX_INF_SIZE) { close(fd); err = ERR_NOT_ENOUGH_MEMORY; return false; }
     std::vector<char> b(65536); ssize_t r;
     out.clear();
     for (;;) {
@@ -2711,9 +2715,10 @@ BOOL iterate_cabinet(const ustr &cabw, file_cb cb, void *ctx)
 {
     if (cabw.empty()) { set_error(ERR_NOT_ENOUGH_MEMORY); return FALSE; }
     char *u = tt_win_to_unix(u8(cabw).c_str());
-    int fd = u ? open(u, O_RDONLY | O_CLOEXEC) : -1;
+    int fd = u ? tt_open_regular_ro(u) : -1;
+    int e = errno;
     free(u);
-    if (fd < 0) { set_error(ERR_FILE_NOT_FOUND); return FALSE; }
+    if (fd < 0) { set_error(u && (e == EISDIR || e == EINVAL) ? ERR_INVALID_DATA : ERR_FILE_NOT_FOUND); return FALSE; }
     tt_cab cab;
     tt_cab_from_fd(cab, fd);
     if (!cab.open()) { close(fd); set_error(ERR_INVALID_DATA); return FALSE; }
@@ -4433,12 +4438,11 @@ void fl_load_from_disk(FileLog *fl)
 {
     char *u = tt_win_to_unix(u8(fl->path).c_str());
     if (!u) return;
-    int fd;
-    do { fd = open(u, O_RDONLY | O_CLOEXEC | O_NOFOLLOW); } while (fd < 0 && errno == EINTR);
+    struct stat st;
+    int fd = tt_open_regular_ro(u, &st, true);
     free(u);
     if (fd < 0) return;
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > (off_t)(8u << 20)) { close(fd); return; }
+    if (st.st_size < 0 || st.st_size > (off_t)(8u << 20)) { close(fd); return; }
     std::string data;
     char buf[16384];
     ssize_t r;
@@ -4725,19 +4729,16 @@ bool probe_compression_info(const ustr &src_in, ustr &actual_out, DWORD &src_sz,
     }
 
     int fd = -1;
+    struct stat st{};
     ustr chosen;
     for (const ustr &c : cands) {
         char *u = tt_win_to_unix(u8(c).c_str());
         if (!u) continue;
-        int f;
-        do { f = open(u, O_RDONLY | O_CLOEXEC | O_NOFOLLOW); } while (f < 0 && errno == EINTR);
+        int f = tt_open_regular_ro(u, &st, true);
         free(u);
         if (f >= 0) { fd = f; chosen = c; break; }
     }
     if (fd < 0) { err_out = ERR_FILE_NOT_FOUND; return false; }
-
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); err_out = ERR_FILE_NOT_FOUND; return false; }
     uint64_t fsz = (st.st_size >= 0) ? (uint64_t)st.st_size : 0;
     src_sz = (fsz > 0xFFFFFFFFu) ? 0xFFFFFFFFu : (DWORD)fsz;
     dst_sz = src_sz;
@@ -7056,7 +7057,7 @@ WINAPI LONG tt_DriverStoreFindDriverPackageA(const char *inf_path, void *unk1, v
 [[nodiscard]] static DWORD extract_one_from_cab(const ustr &cab_path, const ustr &want_name, const ustr &dst_file)
 {
     char *u = tt_win_to_unix(u8(cab_path).c_str());
-    int fd = u ? open(u, O_RDONLY | O_CLOEXEC) : -1;
+    int fd = u ? tt_open_regular_ro(u) : -1;
     free(u);
     if (fd < 0) return 0;
     tt_cab cab;

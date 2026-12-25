@@ -11,6 +11,7 @@
  * custom actions the script reached.
  */
 #include "msi.h"
+#include "util/close_error.h"
 #include "util/file_save.h"
 #include "util/pe_view.h"
 #include "util/reg_list.h"
@@ -190,17 +191,19 @@ static bool make_dirs(const ustr &win)
     }
     std::string root_u = unix_path(root_w);
     if (root_u.empty()) return false;
-    int cur = open(root_u.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int cur;
+    do { cur = open(root_u.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); } while (cur < 0 && errno == EINTR);
     if (cur < 0) return false;
     ustr cur_w = root_w;
     for (const ustr &seg_w : comps) {
         std::string seg = u8(seg_w);
         if (seg.empty()) { close(cur); return false; }
-        int nxt = openat(cur, seg.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int nxt;
+        do { nxt = openat(cur, seg.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (nxt < 0 && errno == EINTR);
         if (nxt < 0 && errno == ENOENT) {
             std::string match = find_ci_entry_fd(cur, seg);
             if (!match.empty()) {
-                nxt = openat(cur, match.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                do { nxt = openat(cur, match.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (nxt < 0 && errno == EINTR);
             } else {
                 if (mkdirat(cur, seg.c_str(), 0755) == 0) {
                     ustr next_w = cur_w.size() == 3 ? (cur_w + seg_w) : (cur_w + u"\\" + seg_w);
@@ -209,7 +212,7 @@ static bool make_dirs(const ustr &win)
                     close(cur);
                     return false;
                 }
-                nxt = openat(cur, seg.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                do { nxt = openat(cur, seg.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (nxt < 0 && errno == EINTR);
             }
         }
         close(cur);
@@ -1438,7 +1441,8 @@ static bool write_whole(const std::string &path, const uint8_t *d, size_t n)
 {
     std::string tmp = path + ".tt-msi";
     unlink(tmp.c_str());
-    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    int fd;
+    do { fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return false;
     size_t done = 0;
     while (done < n) {
@@ -1448,7 +1452,10 @@ static bool write_whole(const std::string &path, const uint8_t *d, size_t n)
         done += (size_t)w;
     }
     int werr = errno;
-    if (close(fd) != 0 && done == n) { done = 0; werr = errno; }
+    if (done == n) {
+        if (int ce = tt_fd_close_error(fd)) { done = 0; werr = ce; }
+    }
+    close(fd);
     if (done != n || rename(tmp.c_str(), path.c_str())) {
         int e = done != n ? werr : errno;
         unlink(tmp.c_str());
@@ -1653,7 +1660,8 @@ static UINT install_medium(Package *p, const InstallJob &job, const std::vector<
         if (rfd < 0) return false;
         std::string tmp = dst + ".tt-msi";
         unlink(tmp.c_str());
-        int wfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+        int wfd;
+        do { wfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644); } while (wfd < 0 && errno == EINTR);
         if (wfd < 0) { int e = errno; close(rfd); errno = e; return false; }
         std::vector<uint8_t> chunk(65536);
         bool ok_cp = true;
@@ -1672,7 +1680,10 @@ static UINT install_medium(Package *p, const InstallJob &job, const std::vector<
             if (!ok_cp) break;
         }
         close(rfd);
-        if (close(wfd) != 0 && ok_cp) { err = errno; ok_cp = false; }
+        if (ok_cp) {
+            if (int ce = tt_fd_close_error(wfd)) { err = ce; ok_cp = false; }
+        }
+        close(wfd);
         if (!ok_cp || rename(tmp.c_str(), dst.c_str())) {
             int e = ok_cp ? errno : err;
             unlink(tmp.c_str());
@@ -1699,7 +1710,8 @@ static UINT install_medium(Package *p, const InstallJob &job, const std::vector<
             if (u.empty()) { p->log("cannot write %s: invalid path", u8(f0.target).c_str()); return false; }
             std::string tmp = u + ".tt-msi." + std::to_string(idx);
             unlink(tmp.c_str());
-            int wfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+            int wfd;
+            do { wfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644); } while (wfd < 0 && errno == EINTR);
             if (wfd < 0) { p->log("cannot write %s: %s", u.c_str(), strerror(errno)); return false; }
             auto ins = active.try_emplace(idx);
             ins.first->second.fd = wfd;
@@ -1718,7 +1730,9 @@ static UINT install_medium(Package *p, const InstallJob &job, const std::vector<
         ao.written += n;
         if (!last) return true;
         int cfd = ao.fd; ao.fd = -1;
-        if (close(cfd) != 0) { p->log("cannot write %s: %s", ao.dst.c_str(), strerror(errno)); return false; }
+        int ce = tt_fd_close_error(cfd);
+        close(cfd);
+        if (ce) { p->log("cannot write %s: %s", ao.dst.c_str(), strerror(ce)); return false; }
         const File &f0 = p->files[targets[idx][0]];
         std::string copy_src = ao.dst;
         if (target_in_use(f0.target)) {

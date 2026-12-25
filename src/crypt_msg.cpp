@@ -3,7 +3,9 @@
  * (WinVerifyTrust), base64/hex strings (CryptBinaryToString, CryptStringToBinary), DPAPI.
  */
 #include "crypt_int.h"
+#include "util/close_error.h"
 #include "util/fd_io.h"
+#include "util/fd_sync.h"
 #include "util/guid.h"
 #include "util/base64.h"
 #include "util/random.h"
@@ -519,14 +521,14 @@ bool dpapi_key(unsigned char key[32], bool reload = false)
                 snprintf(suf, sizeof suf, ".tmp.%02x%02x%02x%02x%02x%02x%02x%02x",
                          rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5], rnd[6], rnd[7]);
                 tmp = path + suf;
-                tfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+                do { tfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600); } while (tfd < 0 && errno == EINTR);
                 if (tfd < 0 && errno != EEXIST) break;
             }
             bool linked = false;
             int link_err = 0;
             if (tfd >= 0) {
-                bool wok = write_full_fd(tfd, cand, sizeof cand) && (fsync(tfd) == 0 || errno == EINVAL || errno == EROFS);
-                if (close(tfd) != 0) wok = false;
+                bool wok = write_full_fd(tfd, cand, sizeof cand) && tt_fd_sync(tfd, true) == 0 && tt_fd_close_error(tfd) == 0;
+                close(tfd);
                 if (wok) {
                     if (link(tmp.c_str(), path.c_str()) == 0) linked = true;
                     else link_err = errno;
@@ -539,10 +541,11 @@ bool dpapi_key(unsigned char key[32], bool reload = false)
             } else if (link_err == EEXIST) {
                 have = read_dpapi_key_file(path, k);
             } else if (link_err == EPERM || link_err == EOPNOTSUPP || link_err == ENOSYS || link_err == EXDEV) {
-                int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+                int fd;
+                do { fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600); } while (fd < 0 && errno == EINTR);
                 if (fd >= 0) {
-                    bool wok = write_full_fd(fd, cand, sizeof cand) && (fsync(fd) == 0 || errno == EINVAL || errno == EROFS);
-                    if (close(fd) != 0) wok = false;
+                    bool wok = write_full_fd(fd, cand, sizeof cand) && tt_fd_sync(fd, true) == 0 && tt_fd_close_error(fd) == 0;
+                    close(fd);
                     if (wok) { memcpy(k, cand, 32); have = true; }
                     else unlink(path.c_str());
                 } else if (errno == EEXIST) {
@@ -596,7 +599,7 @@ bool dpapi_seal(const BYTE *in, size_t n, std::vector<BYTE> &out, const BYTE *aa
     out.resize(28 + n);
     if (!fill_random(out.data(), 12)) { OPENSSL_cleanse(key, 32); return false; }
     EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new(); int l = 0, la = 0;
-    bool ok = EVP_EncryptInit_ex(c, EVP_aes_256_gcm(), NULL, key, out.data()) && (!naad || EVP_EncryptUpdate(c, NULL, &la, aad, (int)naad)) &&
+    bool ok = c && EVP_EncryptInit_ex(c, EVP_aes_256_gcm(), NULL, key, out.data()) && (!naad || EVP_EncryptUpdate(c, NULL, &la, aad, (int)naad)) &&
               (!n || EVP_EncryptUpdate(c, out.data() + 28, &l, in, (int)n)) &&
               EVP_EncryptFinal_ex(c, out.data() + 28 + l, &l) && EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_GCM_GET_TAG, 16, out.data() + 12);
     EVP_CIPHER_CTX_free(c); OPENSSL_cleanse(key, 32);
@@ -608,7 +611,7 @@ bool dpapi_open(const BYTE *in, size_t n, std::vector<BYTE> &out, const BYTE *aa
     if (n < 28 || !dpapi_key(key)) return false;
     out.resize(n - 28);
     EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new(); int l = 0, l2 = 0, la = 0;
-    bool ok = EVP_DecryptInit_ex(c, EVP_aes_256_gcm(), NULL, key, in) && (!naad || EVP_DecryptUpdate(c, NULL, &la, aad, (int)naad)) &&
+    bool ok = c && EVP_DecryptInit_ex(c, EVP_aes_256_gcm(), NULL, key, in) && (!naad || EVP_DecryptUpdate(c, NULL, &la, aad, (int)naad)) &&
               (n == 28 || EVP_DecryptUpdate(c, out.data(), &l, in + 28, (int)(n - 28))) &&
               EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_GCM_SET_TAG, 16, (void *)(in + 12)) && EVP_DecryptFinal_ex(c, out.data() + l, &l2);
     EVP_CIPHER_CTX_free(c); OPENSSL_cleanse(key, 32);
@@ -1651,19 +1654,20 @@ DWORD hklm_dword(const char16_t *key, const char16_t *name)
 }
 pthread_mutex_t verdict_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<verdict_entry> *verdicts;
-void verdict_key(const std::vector<unsigned char> &sig, DWORD flags, unsigned char key[32])
+bool verdict_key(const std::vector<unsigned char> &sig, DWORD flags, unsigned char key[32])
 {
     EVP_MD_CTX *c = EVP_MD_CTX_new();
+    if (!c) return false;
     unsigned l = 0;
-    EVP_DigestInit_ex(c, EVP_sha256(), NULL);
-    EVP_DigestUpdate(c, sig.data(), sig.size());
-    EVP_DigestUpdate(c, &flags, sizeof flags);
-    /* the policy values the verdict depends on */
     DWORD pol[2] = { hklm_dword(u"Software\\Microsoft\\Cryptography\\OID\\EncodingType 0\\CertDllCreateCertificateChainEngine\\Config\\Default", u"WeakMd5AllFlags"),
                      hklm_dword(u"Software\\Policies\\Microsoft\\SystemCertificates\\AuthRoot", u"DisableRootAutoUpdate") };
-    EVP_DigestUpdate(c, pol, sizeof pol);
-    EVP_DigestFinal_ex(c, key, &l);
+    bool ok = EVP_DigestInit_ex(c, EVP_sha256(), NULL) == 1 &&
+              EVP_DigestUpdate(c, sig.data(), sig.size()) == 1 &&
+              EVP_DigestUpdate(c, &flags, sizeof flags) == 1 &&
+              EVP_DigestUpdate(c, pol, sizeof pol) == 1 &&
+              EVP_DigestFinal_ex(c, key, &l) == 1;
     EVP_MD_CTX_free(c);
+    return ok;
 }
 /* g: the trust generation from before the verdict was looked for */
 bool verdict_cached(const unsigned char key[32], unsigned g, uint64_t *ts_out)
@@ -1758,31 +1762,34 @@ LONG verify_pe_sig(Bytes f, const std::vector<unsigned char> &sig, const std::st
      * root update (crypt_chain.cpp), so honest third-party signatures anchor as they do on Windows. */
     if (!r && root_store && !hash_only) {
         unsigned char key[32];
-        verdict_key(sig, chain_flags | (lifetime_signing ? 0x800u : 0u), key);
+        bool have_key = verdict_key(sig, chain_flags | (lifetime_signing ? 0x800u : 0u), key);
         uint64_t ts = 0;
         unsigned gen = trust_generation();
-        if (verdict_cached(key, gen, &ts)) {
+        if (have_key && verdict_cached(key, gen, &ts)) {
             if (verified_ts) *verified_ts = ts;
         } else {
             ts = (lifetime_signing || signer_has_lifetime_eku(signer)) ? 0 : timestamp_ft(m->p7, chain_flags);
             if (verified_ts) *verified_ts = ts;
             r = chain_verdict(signer, m->p7->d.sign->cert, m->p7->d.sign->crl, "1.3.6.1.5.5.7.3.3",
                               ts, chain_flags, lifetime_signing);
-            if (!r) verdict_remember(key, gen, ts);
+            if (!r && have_key) verdict_remember(key, gen, ts);
         }
     }
     if (!r && signer && __builtin_expect(tt_debug, 0)) {
         X509_STORE *trust = X509_STORE_new();
-        void *root = system_store_open("Root");
-        for (const CERT_CONTEXT *c : store_certs(root)) { if (X509 *x = cert_x509(c)) X509_STORE_add_cert(trust, x); cert_free(c); }
-        store_close(root);
-        X509_STORE_CTX *ctx = X509_STORE_CTX_new();
-        X509_STORE_CTX_init(ctx, trust, signer, m->p7->d.sign->cert);
-        X509_STORE_CTX_set_purpose(ctx, X509_PURPOSE_ANY);
-        X509_VERIFY_PARAM_set_flags(X509_STORE_CTX_get0_param(ctx), X509_V_FLAG_NO_CHECK_TIME);
-        int ok = X509_verify_cert(ctx);
-        char sub[256]; X509_NAME_oneline(X509_get_subject_name(signer), sub, sizeof sub);
-        TT_TRACE("WinVerifyTrust(%s): signed by %s, chain %s\n", name.c_str(), sub, ok == 1 ? "trusted" : X509_verify_cert_error_string(X509_STORE_CTX_get_error(ctx)));
+        X509_STORE_CTX *ctx = trust ? X509_STORE_CTX_new() : nullptr;
+        if (trust && ctx) {
+            void *root = system_store_open("Root");
+            for (const CERT_CONTEXT *c : store_certs(root)) { if (X509 *x = cert_x509(c)) X509_STORE_add_cert(trust, x); cert_free(c); }
+            store_close(root);
+            if (X509_STORE_CTX_init(ctx, trust, signer, m->p7->d.sign->cert) == 1) {
+                X509_STORE_CTX_set_purpose(ctx, X509_PURPOSE_ANY);
+                X509_VERIFY_PARAM_set_flags(X509_STORE_CTX_get0_param(ctx), X509_V_FLAG_NO_CHECK_TIME);
+                int ok = X509_verify_cert(ctx);
+                char sub[256]; X509_NAME_oneline(X509_get_subject_name(signer), sub, sizeof sub);
+                TT_TRACE("WinVerifyTrust(%s): signed by %s, chain %s\n", name.c_str(), sub, ok == 1 ? "trusted" : X509_verify_cert_error_string(X509_STORE_CTX_get_error(ctx)));
+            }
+        }
         X509_STORE_CTX_free(ctx); X509_STORE_free(trust);
     }
     if (r) TT_TRACE("WinVerifyTrust(%s): %#x\n", name.c_str(), (unsigned)(DWORD)r);
@@ -1846,12 +1853,21 @@ LONG tt_authenticode_check_file(const char *unix_path, const unsigned char *cons
         : nullptr;
     if (!signer) { PKCS7_free(m->p7); delete m; return (LONG)0x800B0100; }
     X509_STORE *trust = X509_STORE_new();
+    X509_STORE_CTX *ctx = trust ? X509_STORE_CTX_new() : nullptr;
+    if (!trust || !ctx) {
+        X509_STORE_CTX_free(ctx); X509_STORE_free(trust);
+        PKCS7_free(m->p7); delete m;
+        return (LONG)0x8007000E; /* E_OUTOFMEMORY */
+    }
     for (int i = 0; i < nroots; i++) {
         const unsigned char *p = roots[i];
         if (X509 *x = d2i_X509(NULL, &p, (long)root_lens[i])) { X509_STORE_add_cert(trust, x); X509_free(x); }
     }
-    X509_STORE_CTX *ctx = X509_STORE_CTX_new();
-    X509_STORE_CTX_init(ctx, trust, signer, m->p7->d.sign->cert);
+    if (X509_STORE_CTX_init(ctx, trust, signer, m->p7->d.sign->cert) != 1) {
+        X509_STORE_CTX_free(ctx); X509_STORE_free(trust);
+        PKCS7_free(m->p7); delete m;
+        return (LONG)0x8007000E; /* E_OUTOFMEMORY */
+    }
     X509_STORE_CTX_set_purpose(ctx, X509_PURPOSE_ANY);
     X509_VERIFY_PARAM_set_flags(X509_STORE_CTX_get0_param(ctx), X509_V_FLAG_NO_CHECK_TIME);
     int ok = X509_verify_cert(ctx);

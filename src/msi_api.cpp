@@ -614,11 +614,13 @@ static UINT record_set_stream(DWORD h, UINT i, const char *upath, bool reset)
         return ERROR_SUCCESS;
     }
     constexpr size_t MAX_STREAM_BYTES = 512u << 20;
-    int fd = upath ? open(upath, O_RDONLY | O_CLOEXEC | O_NONBLOCK) : -1;
+    int fd = -1;
+    if (upath) do { fd = open(upath, O_RDONLY | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return ERROR_FILE_NOT_FOUND;
     struct stat st{};
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return ERROR_INVALID_DATA; }
     if (st.st_size < 0 || (uint64_t)st.st_size > MAX_STREAM_BYTES) { close(fd); return 14 /* ERROR_OUTOFMEMORY */; }
+    { int fl = fcntl(fd, F_GETFL); if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK); }
     auto b = std::make_shared<Blob>();
     std::vector<char> buf(65536);
     ssize_t n;

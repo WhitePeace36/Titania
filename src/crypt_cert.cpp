@@ -559,6 +559,7 @@ bool verify_signed(const BYTE *d, size_t n, EVP_PKEY *key, DWORD *err)
     } else if (o == "1.3.101.112") md = nullptr;   /* Ed25519: no separate digest */
     else if (!md) { *err = NTE_BAD_ALGID_; return false; }
     EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    if (!ctx) { *err = 8 /* ERROR_NOT_ENOUGH_MEMORY */; return false; }
     EVP_PKEY_CTX *pctx = nullptr;
     bool ok = EVP_DigestVerifyInit(ctx, &pctx, md, NULL, key) == 1;
     if (ok && pss) ok = EVP_PKEY_CTX_set_rsa_padding(pctx, RSA_PKCS1_PSS_PADDING) == 1 && EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, saltlen) == 1;

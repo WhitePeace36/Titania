@@ -502,23 +502,25 @@ fetch_result fetch_root_file(const std::string &url0, uint64_t deadline, std::ve
             r.connect_ms = r.recv_ms = r.total_ms = (long)(deadline - now);
             if (!tt_http_start(&r)) return FETCH_FAILED;
             if (!tt_http_wait_headers(&r)) {
-                tt_http_err e = r.err;
+                tt_http_err e = tt_http_get_err(&r);
                 tt_http_stop(&r);
                 return e == TT_HTTP_RESOLVE || e == TT_HTTP_CONNECT || e == TT_HTTP_TIMEOUT ? FETCH_UNREACHABLE : FETCH_FAILED;
             }
-            if (r.status == 301 || r.status == 302 || r.status == 303 || r.status == 307 || r.status == 308) {
-                std::string loc;
-                for (auto &h : r.resp) if (!strcasecmp(h.first.c_str(), "Location")) loc = h.second;
+            long st = tt_http_status(&r);
+            if (st == 301 || st == 302 || st == 303 || st == 307 || st == 308) {
+                std::string loc, v;
+                DWORD idx = 0;
+                while (!tt_http_query(&r, 33 /* Location */, "", &idx, v)) loc = v;
                 tt_http_stop(&r);
                 if (!loc.empty() && loc[0] == '/') loc = origin + loc;
                 if (url_host(loc) != origin || hop == 2) return FETCH_FAILED;
                 url = loc;
                 continue;
             }
-            bool ok = r.status == 200;
+            bool ok = st == 200;
             char buf[4096]; long got = 0;
             while (ok && (got = tt_http_read(&r, buf, sizeof buf, false)) > 0) { out.insert(out.end(), buf, buf + got); if (out.size() > MAX) ok = false; }
-            bool timed_out = got < 0 && r.err == TT_HTTP_TIMEOUT;
+            bool timed_out = got < 0 && tt_http_get_err(&r) == TT_HTTP_TIMEOUT;
             tt_http_stop(&r);
             if (ok && got == 0) return FETCH_OK;
             return timed_out ? FETCH_UNREACHABLE : FETCH_FAILED;
