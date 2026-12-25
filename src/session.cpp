@@ -6,6 +6,8 @@
 #include "titania.h"
 #include "util/filetime.h"
 #include "util/clock_sync.h"
+#include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/random.h"
 #include "util/win_id.h"
 #include "proclist.h"
@@ -2489,10 +2491,25 @@ static WINAPI HRESULT tt_WindowsConcatString(hstr *a, hstr *b, hstr **out)
     uint32_t la = a ? a->len : 0, lb = b ? b->len : 0;
     *out = nullptr;
     if (!la || !lb) return tt_WindowsDuplicateString(la ? a : lb ? b : nullptr, out);   /* one side empty: the other string itself, as Windows */
-    std::vector<WCHAR> t(la + lb);
-    if (la) memcpy(t.data(), a->buf, la * 2);
-    if (lb) memcpy(t.data() + la, b->buf, lb * 2);
-    return make_hstring(t.data(), la + lb, out);
+    uint64_t total = (uint64_t)la + lb;
+    if (total > 0x7FFFFFF0u / sizeof(WCHAR)) return (HRESULT)0x8007000E;
+    const WCHAR *pa = a->buf, *pb = b->buf;
+    NTSTATUS pst;
+    if (!pa || !pb ||
+        !tt_probe_read_range(pa, (size_t)la * sizeof(WCHAR), &pst) ||
+        !tt_probe_read_range(pb, (size_t)lb * sizeof(WCHAR), &pst))
+        return (HRESULT)0x80004003;   /* E_POINTER */
+    hstr *h = (hstr *)tt_heap_alloc(offsetof(hstr, refs) + sizeof(int) + ((size_t)total + 1) * sizeof(WCHAR), false);
+    if (!h) return (HRESULT)0x8007000E;
+    WCHAR *d = (WCHAR *)((char *)h + offsetof(hstr, refs) + sizeof(int));
+    if (!tt_peek_copy(d, pa, (size_t)la * sizeof(WCHAR)) || !tt_peek_copy(d + la, pb, (size_t)lb * sizeof(WCHAR))) {
+        tt_heap_free(h);
+        return (HRESULT)0x80004003;
+    }
+    d[total] = 0;
+    h->flags = 0; h->len = (uint32_t)total; h->reserved[0] = h->reserved[1] = 0; h->buf = d; h->refs = 1;
+    *out = h;
+    return 0;
 }
 
 /* Windows Error Reporting restart registration: nothing restarts programs here, but the registration

@@ -13710,3 +13710,10 @@ src/marshal.cpp                      ^test_h13_final_mf_mar_1440\b
 src/oleaut32.cpp                     ^test_h13_final_mf_mar_1440\b
 src/com_runtime.cpp                  ^test_h13_final_mf_mar_1440\b
 tests/test_h13_final_mf_mar_1440.c   ^test_h13_final_mf_mar_1440\b
+# test_h13_w10a1_ses_mf_1440: Hunt-13 Wave 10A-1 (H13P-1, H13P-2, H13P-3, H13P-4, H13P-11, H13P-12, H13P-13, H13P-17, H13P-19)
+src/session.cpp                      ^test_h13_w10a1_ses_mf_1440\b
+src/mfplat.cpp                       ^test_h13_w10a1_ses_mf_1440\b
+src/coremessaging.cpp                ^test_h13_w10a1_ses_mf_1440\b
+src/mfwriter.cpp                     ^test_h13_w10a1_ses_mf_1440\b
+src/mfsinks.cpp                      ^test_h13_w10a1_ses_mf_1440\b
+tests/test_h13_w10a1_ses_mf_1440.c   ^test_h13_w10a1_ses_mf_1440\b

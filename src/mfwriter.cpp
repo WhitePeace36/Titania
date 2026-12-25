@@ -20,6 +20,7 @@
  */
 #include "mf_ffmpeg.h"
 #include "mf_d3d.h"
+#include "util/call_refs.h"
 #include "util/com_box.h"
 #include "util/guid.h"
 #include "util/unwind_lock.h"
@@ -475,7 +476,10 @@ struct SinkEncoderMft final : tt::Com<SinkEncoderMft, IMFTransform_> {
         bufs[0].dwStatus = 0;
         bufs[0].pEvents = nullptr;
         if (out_sample) {
+            tt::CallRefs refs;
+            refs.hold(src, [](void *p) { tt::com_release_safe(static_cast<IMFSample_ *>(p)); });
             auto restore_src = [&]() {
+                refs.give(src);
                 bool kept = false;
                 {
                     tt::ScopedLock l(lock_);
@@ -500,8 +504,9 @@ struct SinkEncoderMft final : tt::Com<SinkEncoderMft, IMFTransform_> {
                 restore_src();
                 return E_INVALIDARG;
             }
+            refs.hold(dst, [](void *p) { tt::com_release_safe(static_cast<IMFMediaBuffer_ *>(p)); });
             { tt::AppCall app; hr = src->CopyToBuffer(dst); }
-            tt::com_release_safe(dst);
+            refs.undo(dst);
             if (hr < 0) {
                 restore_src();
                 return hr;
@@ -513,7 +518,6 @@ struct SinkEncoderMft final : tt::Com<SinkEncoderMft, IMFTransform_> {
                 if (src->GetSampleDuration(&dur) >= 0) out_sample->SetSampleDuration(dur);
                 if (src->GetSampleFlags(&sf) >= 0) out_sample->SetSampleFlags(sf);
             }
-            tt::com_release_safe(src);
         } else {
             bufs[0].pSample = src;
         }
@@ -1474,20 +1478,25 @@ public:
         HRESULT qhr;
         { tt::AppCall app; qhr = sink_->QueryInterface(IID_IMFFinalizableMediaSink, (void **)&fin); }
         if (qhr >= 0 && fin) {
-            FinalizeWait *wait = new FinalizeWait;
-            HRESULT r;
-            { tt::AppCall app; r = fin->BeginFinalize(wait, nullptr); }
-            if (r >= 0) {
-                pthread_mutex_lock(&wait->lock_);
-                while (!wait->result_ && !tt_process_only_exiter()) pthread_cond_wait(&wait->cond_, &wait->lock_);
-                IMFAsyncResult_ *res = wait->result_;
-                pthread_mutex_unlock(&wait->lock_);
-                if (res) { tt::AppCall app; r = fin->EndFinalize(res); }
-                else r = (HRESULT)0x80004004u /* E_ABORT */;
+            tt::CallRefs refs;
+            refs.hold(fin, [](void *p) { tt::com_release_safe(static_cast<IMFFinalizableMediaSink_ *>(p)); });
+            FinalizeWait *wait = new (std::nothrow) FinalizeWait;
+            if (!wait) {
+                if (hr >= 0) hr = E_OUTOFMEMORY;
+            } else {
+                refs.hold(wait);
+                HRESULT r;
+                { tt::AppCall app; r = fin->BeginFinalize(wait, nullptr); }
+                if (r >= 0) {
+                    pthread_mutex_lock(&wait->lock_);
+                    while (!wait->result_ && !tt_process_only_exiter()) pthread_cond_wait(&wait->cond_, &wait->lock_);
+                    IMFAsyncResult_ *res = wait->result_;
+                    pthread_mutex_unlock(&wait->lock_);
+                    if (res) { tt::AppCall app; r = fin->EndFinalize(res); }
+                    else r = (HRESULT)0x80004004u /* E_ABORT */;
+                }
+                if (r < 0 && hr >= 0) hr = r;
             }
-            if (r < 0 && hr >= 0) hr = r;
-            wait->Release();
-            { tt::AppCall app; fin->Release(); }
         }
         if (clock_) clock_->Stop();
         return hr;
@@ -1738,7 +1747,8 @@ public:
                     if (tt_probe_com_iface(h, 8, true)) { tt::AppCall app; h->SetCurrentMediaType(s->target); }
                     tt::com_release_safe(h);
                 }
-                s->events = new SinkEvents(this, s->sink, i);
+                s->events = new (std::nothrow) SinkEvents(this, s->sink, i);
+                if (!s->events) return E_OUTOFMEMORY;
                 s->events->AddRef();   /* one for the pending request, one for the writer */
                 HRESULT bhr;
                 { tt::AppCall app; bhr = s->sink->BeginGetEvent(s->events, nullptr); }
@@ -2260,7 +2270,10 @@ static HRESULT create_writer(const WCHAR *url, IMFByteStream_ *bs, IMFMediaSink_
 {
     if (!tt_mf_started()) return MF_E_PLATFORM_NOT_INITIALIZED;
     if (!tt_av_load()) return MF_E_TOPO_CODEC_NOT_FOUND;
-    Writer *w = new Writer;
+    Writer *w = new (std::nothrow) Writer;
+    if (!w) return E_OUTOFMEMORY;
+    tt::CallRefs refs;
+    refs.hold(w);
     w->read_attributes(attrs);
     HRESULT hr;
     if (sink) hr = w->open_sink(sink);
@@ -2270,20 +2283,20 @@ static HRESULT create_writer(const WCHAR *url, IMFByteStream_ *bs, IMFMediaSink_
         if (attrs) { tt::AppCall app; ghr = attrs->GetGUID(MF_TRANSCODE_CONTAINERTYPE, &container); }
         const GUID *c = ghr >= 0 ? &container : url ? extension_container(url) : nullptr;
         const char *muxer = c ? container_muxer(*c) : nullptr;
-        if (!muxer) { w->Release(); return E_INVALIDARG; }
+        if (!muxer) return E_INVALIDARG;
         /* an FFmpeg built without that muxer (32-bit distribution builds lack mp4/wav): no writer, and no
          * empty file left behind */
         if (!av.av_guess_format(muxer, nullptr, nullptr)) {
             tt_log("mfwriter: this FFmpeg has no '%s' muxer\n", muxer);
-            w->Release();
             return MF_E_TOPO_CODEC_NOT_FOUND;
         }
         bool own = !bs;
-        if (own && (hr = tt_mf_create_file(MF_ACCESSMODE_READWRITE, MF_OPENMODE_DELETE_IF_EXIST, url, &bs)) < 0) { w->Release(); return hr; }
+        if (own && (hr = tt_mf_create_file(MF_ACCESSMODE_READWRITE, MF_OPENMODE_DELETE_IF_EXIST, url, &bs)) < 0) return hr;
         if (!own) { tt::AppCall app; bs->AddRef(); }
         hr = w->open_file(muxer, *c, bs, own);
     }
-    if (hr < 0) { w->Release(); return hr; }
+    if (hr < 0) return hr;
+    refs.give(w);
     *out = w;
     return S_OK;
 }

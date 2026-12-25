@@ -8,7 +8,10 @@
  *    and RegisterAppConstrainedChangeNotification / UnregisterAppConstrainedChangeNotification.
  */
 #include "winrt.h"
+#include "util/call_refs.h"
 #include "util/com_box.h"
+#include "util/guest_copy.h"
+#include "util/unwind_undo.h"
 #include <new>
 #include <pthread.h>
 #include <stdint.h>
@@ -427,9 +430,9 @@ public:
         if (handler && !tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
         AsyncHandlerNode *node = nullptr;
         if (handler) {
-            node = new (std::nothrow) AsyncHandlerNode{ 1, handler };
-            if (!node) return E_OUTOFMEMORY;
             { tt::AppCall app; handler->AddRef(); }
+            node = new (std::nothrow) AsyncHandlerNode{ 1, handler };
+            if (!node) { tt::com_release_safe(handler); return E_OUTOFMEMORY; }
         }
         AsyncHandlerNode *to_invoke = nullptr;
         pthread_mutex_lock(&lock_);
@@ -454,10 +457,11 @@ public:
         }
         pthread_mutex_unlock(&lock_);
         if (to_invoke) {
+            tt::CallRefs refs;
             AddRef();
+            refs.hold(this);
+            refs.hold(to_invoke, [](void *p) { static_cast<AsyncHandlerNode *>(p)->release(); });
             { tt::AppCall app; to_invoke->handler->Invoke(this, ASYNC_COMPLETED_); }
-            to_invoke->release();
-            Release();
         }
         return S_OK;
     }
@@ -474,10 +478,13 @@ public:
         node = handler_node_;
         if (node) node->addref();
         pthread_mutex_unlock(&lock_);
-        IAsyncActionCompletedHandler_CM *h = node ? node->handler : nullptr;
-        if (h) { tt::AppCall app; h->AddRef(); }
-        if (node) node->release();
-        *handler = h;
+        if (node) {
+            tt::CallRefs refs;
+            refs.hold(node, [](void *p) { static_cast<AsyncHandlerNode *>(p)->release(); });
+            IAsyncActionCompletedHandler_CM *h = node->handler;
+            if (h) { tt::AppCall app; h->AddRef(); }
+            *handler = h;
+        }
         return S_OK;
     }
     HRESULT WINAPI GetResults() override
@@ -557,10 +564,11 @@ public:
         }
         pthread_mutex_unlock(&lock_);
         if (to_invoke) {
+            tt::CallRefs refs;
             AddRef();
+            refs.hold(this);
+            refs.hold(to_invoke, [](void *p) { static_cast<AsyncHandlerNode *>(p)->release(); });
             { tt::AppCall app; to_invoke->handler->Invoke(this, ASYNC_COMPLETED_); }
-            to_invoke->release();
-            Release();
         }
     }
 };
@@ -733,9 +741,9 @@ public:
         EventRegistrationToken zero = { 0 };
         memcpy(token, &zero, sizeof(zero));
         if (!handler || !tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
-        HandlerNode *node = new (std::nothrow) HandlerNode{ 0, handler, 1 };
-        if (!node) return E_OUTOFMEMORY;
         { tt::AppCall app; handler->AddRef(); }
+        HandlerNode *node = new (std::nothrow) HandlerNode{ 0, handler, 1 };
+        if (!node) { tt::com_release_safe(handler); return E_OUTOFMEMORY; }
         pthread_mutex_lock(&lock_);
         int64_t tok = next_tok_++;
         node->token = tok;
@@ -905,16 +913,27 @@ public:
         }
         pthread_mutex_unlock(&lock_);
         if (target) {
+            tt::CallRefs refs;
+            refs.hold(target);
             target->fire_on_dispatcher_thread();
-            target->Release();
         }
     }
 
     void drain_work_items(size_t max_items = 0)
     {
+        tt::CallRefs refs;
         AddRef();
+        refs.hold(this);
+        tt::UnwindUndo drain_undo((void *)nullptr, [](void *p) {
+            if (!p) return;
+            auto *q = static_cast<DispatcherQueueImpl *>(p);
+            pthread_mutex_lock(&q->lock_);
+            q->draining_--;
+            pthread_mutex_unlock(&q->lock_);
+        }, /*at_end=*/true);
         pthread_mutex_lock(&lock_);
         draining_++;
+        drain_undo.held(this);
         pthread_mutex_unlock(&lock_);
 
         size_t done = 0;
@@ -933,59 +952,106 @@ public:
             IDispatcherQueueHandler_ *cb = pop_next_locked();
             pthread_mutex_unlock(&lock_);
             if (!cb) break;
+            refs.hold(cb, [](void *p) { tt::com_release_safe(static_cast<IDispatcherQueueHandler_ *>(p)); });
             if (tt_probe_com_iface(cb, 4, true)) { tt::AppCall app; cb->Invoke(); }
-            tt::com_release_safe(cb);
+            refs.undo(cb);
             done++;
         }
 
         pthread_mutex_lock(&lock_);
         draining_--;
+        drain_undo.end();
         pthread_mutex_unlock(&lock_);
-        Release();
     }
 
     void perform_shutdown_on_thread()
     {
         /* Keep `this` alive across all guest ShutdownStarting / ShutdownCompleted callbacks (H1). */
+        tt::CallRefs refs;
         AddRef();
+        refs.hold(this);
 
         /* Re-entrancy guard (H2): only one caller transitions into ShutdownStarting -> ShutDown. */
-        std::vector<HandlerNode *> starting;
         pthread_mutex_lock(&lock_);
         if (state_ >= QState::ShutdownStarting) {
             pthread_mutex_unlock(&lock_);
-            Release();
             return;
         }
         state_ = QState::ShutdownStarting;
         pthread_mutex_unlock(&lock_);
 
+        tt::UnwindUndo fin_undo((void *)this, [](void *p) {
+            if (!p || tt_unwind_ending) return;
+            auto *q = static_cast<DispatcherQueueImpl *>(p);
+            bool defer = false;
+            bool post_pinned = false;
+            HWND h = nullptr;
+            pthread_mutex_lock(&q->lock_);
+            q->starting_dispatching_ = false;
+            if (q->state_ == QState::ShutdownStarting) {
+                if (q->pending_deferrals_ > 0 && q->msg_hwnd_ != nullptr) {
+                    q->awaiting_deferrals_ = true;
+                    defer = true;
+                } else if (q->msg_hwnd_ != nullptr && !q->defer_finish_msg_ref_) {
+                    q->defer_finish_msg_ref_ = true;
+                    q->try_addref();
+                    h = q->msg_hwnd_;
+                    post_pinned = true;
+                }
+            } else {
+                defer = true;
+            }
+            pthread_mutex_unlock(&q->lock_);
+            if (defer) return;
+            if (post_pinned) {
+                if (!cm_post_message(h, WM_DQ_SHUTDOWN_, 0, 2)) {
+                    q->consume_defer_finish_msg_ref();
+                    q->finish_shutdown_on_thread();
+                }
+            } else {
+                q->finish_shutdown_on_thread();
+            }
+        });
+
         /* 1. Drain any already-enqueued items before ShutdownStarting (strictly unlocked). */
         drain_work_items();
 
         /* 2. Fire ShutdownStarting handlers (TryEnqueue stays accepted per Windows semantics, M1). */
-        pthread_mutex_lock(&lock_);
-        for (auto *n : on_starting_) {
-            if (n) { n->addref(); starting.push_back(n); }
-        }
-        pthread_mutex_unlock(&lock_);
-
-        if (!starting.empty()) {
-            ShutdownStartingArgs *args = new (std::nothrow) ShutdownStartingArgs(this);
-            if (args) {
+        {
+            tt::CallRefs srefs;
+            auto *starting = new (std::nothrow) std::vector<HandlerNode *>();
+            if (starting) {
+                srefs.hold(starting, [](void *p) {
+                    auto *v = static_cast<std::vector<HandlerNode *> *>(p);
+                    for (auto *n : *v) if (n) n->release();
+                    delete v;
+                });
                 pthread_mutex_lock(&lock_);
-                starting_dispatching_ = true;
-                pthread_mutex_unlock(&lock_);
-                for (auto *n : starting) {
-                    if (tt_probe_com_iface(n->handler, 4, true)) { tt::AppCall app; n->handler->Invoke(this, args); }
-                    n->release();
+                for (auto *n : on_starting_) {
+                    if (n) { n->addref(); starting->push_back(n); }
                 }
-                pthread_mutex_lock(&lock_);
-                starting_dispatching_ = false;
                 pthread_mutex_unlock(&lock_);
-                args->Release();
-            } else {
-                for (auto *n : starting) n->release();
+            }
+
+            if (starting && !starting->empty()) {
+                ShutdownStartingArgs *args = new (std::nothrow) ShutdownStartingArgs(this);
+                if (args) {
+                    srefs.hold(args);
+                    pthread_mutex_lock(&lock_);
+                    starting_dispatching_ = true;
+                    pthread_mutex_unlock(&lock_);
+                    for (auto *&n : *starting) {
+                        HandlerNode *cur = n;
+                        n = nullptr;
+                        if (!cur) continue;
+                        srefs.hold(cur, [](void *p) { static_cast<HandlerNode *>(p)->release(); });
+                        if (tt_probe_com_iface(cur->handler, 4, true)) { tt::AppCall app; cur->handler->Invoke(this, args); }
+                        srefs.undo(cur);
+                    }
+                    pthread_mutex_lock(&lock_);
+                    starting_dispatching_ = false;
+                    pthread_mutex_unlock(&lock_);
+                }
             }
         }
 
@@ -998,13 +1064,13 @@ public:
         if (pending_deferrals_ > 0 && msg_hwnd_ != nullptr) {
             awaiting_deferrals_ = true;
             pthread_mutex_unlock(&lock_);
-            Release();
+            fin_undo.end();
             return;
         }
         pthread_mutex_unlock(&lock_);
 
+        fin_undo.end();
         finish_shutdown_on_thread();
-        Release();
     }
 
     bool add_shutdown_deferral()
@@ -1064,76 +1130,148 @@ public:
 
     void finish_shutdown_on_thread()
     {
+        tt::CallRefs refs;
         AddRef();
+        refs.hold(this);
+
         /* 3. Stop accepting new work items, stop active timers, and tear down message window. */
-        std::vector<DispatcherQueueTimerImpl *> active_timers;
-        std::vector<HandlerNode *> completed;
-        HWND hwnd_to_destroy = nullptr;
-        DWORD tid_to_remove = 0;
-        bool is_dedicated = false;
+        struct FinishState {
+            DispatcherQueueImpl *q;
+            std::vector<DispatcherQueueTimerImpl *> active_timers;
+            std::vector<HandlerNode *> completed;
+            std::vector<ShutdownAsyncAction *> actions;
+            HWND hwnd_to_destroy = nullptr;
+            DWORD tid_to_remove = 0;
+            bool is_dedicated = false;
+            bool timers_cleaned = false;
+            bool quit_posted = false;
+            void cleanup_timers_and_hwnd()
+            {
+                if (timers_cleaned) return;
+                timers_cleaned = true;
+                for (auto *t : active_timers) {
+                    if (hwnd_to_destroy) cm_kill_timer(hwnd_to_destroy, t->timer_id());
+                    t->stop_on_shutdown();
+                    t->Release();
+                }
+                active_timers.clear();
+                pthread_mutex_lock(&g_dq_table_lock);
+                for (auto it = g_hwnd_queues.begin(); it != g_hwnd_queues.end();) {
+                    if (it->second == q) it = g_hwnd_queues.erase(it);
+                    else ++it;
+                }
+                for (auto it = g_tid_queues.begin(); it != g_tid_queues.end();) {
+                    if (it->second == q && it->first == tid_to_remove) it = g_tid_queues.erase(it);
+                    else ++it;
+                }
+                pthread_mutex_unlock(&g_dq_table_lock);
+                if (hwnd_to_destroy) {
+                    if (tid_to_remove && cm_current_tid() == tid_to_remove) cm_destroy_window(hwnd_to_destroy);
+                    else cm_post_message(hwnd_to_destroy, WM_DQ_DESTROY_, 0, 0);
+                    hwnd_to_destroy = nullptr;
+                }
+            }
+            void finalize_state_and_post()
+            {
+                std::vector<ShutdownAsyncAction *> extra;
+                pthread_mutex_lock(&q->lock_);
+                q->state_ = QState::ShutDown;
+                extra.swap(q->shutdown_actions_);
+                pthread_mutex_unlock(&q->lock_);
+                for (auto *a : extra) actions.push_back(a);
+                if (is_dedicated && !quit_posted) { quit_posted = true; cm_post_quit(0); }
+                q->consume_shutdown_msg_ref();
+                q->consume_defer_finish_msg_ref();
+            }
+            void run_pending_actions(bool invoke_handlers)
+            {
+                while (!actions.empty()) {
+                    ShutdownAsyncAction *a = actions.back();
+                    actions.pop_back();
+                    if (!a) continue;
+                    tt::CallRefs arefs;
+                    arefs.hold(a);
+                    if (invoke_handlers) a->mark_completed();
+                }
+            }
+        };
+
+        FinishState *fs = new (std::nothrow) FinishState{ this, {}, {}, {}, nullptr, 0, false, false, false };
         pthread_mutex_lock(&lock_);
         if (state_ >= QState::ShuttingDown) {
             pthread_mutex_unlock(&lock_);
-            Release();
+            delete fs;
             return;
         }
         state_ = QState::ShuttingDown;
-        hwnd_to_destroy = msg_hwnd_;
+        HWND hwnd_to_destroy = msg_hwnd_;
         msg_hwnd_ = nullptr;
-        tid_to_remove = owner_tid_;
-        is_dedicated = dedicated_;
-        for (auto *t : timers_) { if (t->try_addref()) active_timers.push_back(t); }
-        for (auto *n : on_completed_) {
-            if (n) { n->addref(); completed.push_back(n); }
+        DWORD tid_to_remove = owner_tid_;
+        bool is_dedicated = dedicated_;
+        if (fs) {
+            fs->hwnd_to_destroy = hwnd_to_destroy;
+            fs->tid_to_remove = tid_to_remove;
+            fs->is_dedicated = is_dedicated;
+            for (auto *t : timers_) { if (t->try_addref()) fs->active_timers.push_back(t); }
+            for (auto *n : on_completed_) {
+                if (n) { n->addref(); fs->completed.push_back(n); }
+            }
         }
         pthread_mutex_unlock(&lock_);
+        if (!fs) {
+            pthread_mutex_lock(&lock_);
+            state_ = QState::ShutDown;
+            pthread_mutex_unlock(&lock_);
+            if (is_dedicated) cm_post_quit(0);
+            consume_shutdown_msg_ref();
+            consume_defer_finish_msg_ref();
+            return;
+        }
+
+        /* Outer guarantee: even if a Completed action handler itself unwinds, state/WM_QUIT/refs finish cleanly. */
+        refs.hold(fs, [](void *p) {
+            auto *s = static_cast<FinishState *>(p);
+            s->cleanup_timers_and_hwnd();
+            for (auto *n : s->completed) if (n) n->release();
+            s->completed.clear();
+            s->finalize_state_and_post();
+            s->run_pending_actions(false);
+            delete s;
+        });
+        /* Inner guarantee on SEH unwind during drain_work_items/ShutdownCompleted: still complete ShutdownQueueAsync actions. */
+        tt::UnwindUndo complete_undo((void *)fs, [](void *p) {
+            if (!p || tt_unwind_ending) return;
+            auto *s = static_cast<FinishState *>(p);
+            s->cleanup_timers_and_hwnd();
+            s->finalize_state_and_post();
+            s->run_pending_actions(true);
+        });
 
         /* Drain any item that raced in just before state_ flipped to ShuttingDown. */
         drain_work_items();
-
-        for (auto *t : active_timers) {
-            if (hwnd_to_destroy) cm_kill_timer(hwnd_to_destroy, t->timer_id());
-            t->stop_on_shutdown();
-            t->Release();
-        }
-
-        pthread_mutex_lock(&g_dq_table_lock);
-        for (auto it = g_hwnd_queues.begin(); it != g_hwnd_queues.end();) {
-            if (it->second == this) it = g_hwnd_queues.erase(it);
-            else ++it;
-        }
-        for (auto it = g_tid_queues.begin(); it != g_tid_queues.end();) {
-            if (it->second == this && it->first == tid_to_remove) it = g_tid_queues.erase(it);
-            else ++it;
-        }
-        pthread_mutex_unlock(&g_dq_table_lock);
-
-        if (hwnd_to_destroy) {
-            if (tid_to_remove && cm_current_tid() == tid_to_remove) cm_destroy_window(hwnd_to_destroy);
-            else cm_post_message(hwnd_to_destroy, WM_DQ_DESTROY_, 0, 0);
-        }
+        fs->cleanup_timers_and_hwnd();
 
         /* 4. Fire ShutdownCompleted handlers & complete all pending ShutdownQueueAsync actions (unlocked). */
-        for (auto *n : completed) {
-            if (tt_probe_com_iface(n->handler, 4, true)) { tt::AppCall app; n->handler->Invoke(this, nullptr); }
-            n->release();
+        for (auto *&n : fs->completed) {
+            HandlerNode *cur = n;
+            n = nullptr;
+            if (!cur) continue;
+            refs.hold(cur, [](void *p) { static_cast<HandlerNode *>(p)->release(); });
+            if (tt_probe_com_iface(cur->handler, 4, true)) { tt::AppCall app; cur->handler->Invoke(this, nullptr); }
+            refs.undo(cur);
         }
 
-        std::vector<ShutdownAsyncAction *> actions;
-        pthread_mutex_lock(&lock_);
-        state_ = QState::ShutDown;
-        actions.swap(shutdown_actions_);
-        pthread_mutex_unlock(&lock_);
-
-        for (auto *a : actions) {
-            if (!a) continue;
-            a->mark_completed();
-            a->Release();
+        complete_undo.end();
+        fs->finalize_state_and_post();
+        /* Preserve FIFO completion order on normal path */
+        for (auto *&a : fs->actions) {
+            ShutdownAsyncAction *cur = a;
+            a = nullptr;
+            if (!cur) continue;
+            refs.hold(cur);
+            cur->mark_completed();
+            refs.undo(cur);
         }
-        if (is_dedicated) cm_post_quit(0);
-        consume_shutdown_msg_ref();
-        consume_defer_finish_msg_ref();
-        Release();
     }
 
     void consume_shutdown_msg_ref()
@@ -1157,7 +1295,8 @@ public:
         if (state_ == QState::ShutDown) {
             pthread_mutex_unlock(&lock_);
             if (out_action) {
-                act = new ShutdownAsyncAction(true);
+                act = new (std::nothrow) ShutdownAsyncAction(true);
+                if (!act) return E_OUTOFMEMORY;
                 *out_action = act;
             }
             return S_OK;
@@ -1309,9 +1448,9 @@ public:
         EventRegistrationToken zero = { 0 };
         memcpy(token, &zero, sizeof(zero));
         if (!handler || !tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
-        HandlerNode *node = new (std::nothrow) HandlerNode{ 0, handler, 1 };
-        if (!node) return E_OUTOFMEMORY;
         { tt::AppCall app; handler->AddRef(); }
+        HandlerNode *node = new (std::nothrow) HandlerNode{ 0, handler, 1 };
+        if (!node) { tt::com_release_safe(handler); return E_OUTOFMEMORY; }
         pthread_mutex_lock(&lock_);
         int64_t tok = next_tok_++;
         node->token = tok;
@@ -1338,9 +1477,9 @@ public:
         EventRegistrationToken zero = { 0 };
         memcpy(token, &zero, sizeof(zero));
         if (!handler || !tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
-        HandlerNode *node = new (std::nothrow) HandlerNode{ 0, handler, 1 };
-        if (!node) return E_OUTOFMEMORY;
         { tt::AppCall app; handler->AddRef(); }
+        HandlerNode *node = new (std::nothrow) HandlerNode{ 0, handler, 1 };
+        if (!node) { tt::com_release_safe(handler); return E_OUTOFMEMORY; }
         pthread_mutex_lock(&lock_);
         int64_t tok = next_tok_++;
         node->token = tok;
@@ -1422,13 +1561,20 @@ void DispatcherQueueTimerImpl::stop_on_shutdown()
 
 void DispatcherQueueTimerImpl::fire_on_dispatcher_thread()
 {
+    tt::CallRefs refs;
     AddRef();
-    std::vector<HandlerNode *> handlers;
+    refs.hold(this);
+    auto *handlers = new (std::nothrow) std::vector<HandlerNode *>();
+    if (!handlers) return;
+    refs.hold(handlers, [](void *p) {
+        auto *v = static_cast<std::vector<HandlerNode *> *>(p);
+        for (auto *n : *v) if (n) n->release();
+        delete v;
+    });
     bool one_shot = false;
     pthread_mutex_lock(&lock_);
     if (!running_) {
         pthread_mutex_unlock(&lock_);
-        Release();
         return;
     }
     if (!repeating_) {
@@ -1436,7 +1582,7 @@ void DispatcherQueueTimerImpl::fire_on_dispatcher_thread()
         one_shot = true;
     }
     for (auto *n : ticks_) {
-        if (n) { n->addref(); handlers.push_back(n); }
+        if (n) { n->addref(); handlers->push_back(n); }
     }
     pthread_mutex_unlock(&lock_);
 
@@ -1444,11 +1590,14 @@ void DispatcherQueueTimerImpl::fire_on_dispatcher_thread()
         HWND h = queue_->msg_hwnd();
         if (h) cm_kill_timer(h, timer_id_);
     }
-    for (auto *n : handlers) {
-        if (tt_probe_com_iface(n->handler, 4, true)) { tt::AppCall app; n->handler->Invoke(this, nullptr); }
-        n->release();
+    for (auto *&n : *handlers) {
+        HandlerNode *cur = n;
+        n = nullptr;
+        if (!cur) continue;
+        refs.hold(cur, [](void *p) { static_cast<HandlerNode *>(p)->release(); });
+        if (tt_probe_com_iface(cur->handler, 4, true)) { tt::AppCall app; cur->handler->Invoke(this, nullptr); }
+        refs.undo(cur);
     }
-    Release();
 }
 
 /* ---- ShutdownDeferralObj & ShutdownStartingArgs deferred bodies */
@@ -1511,19 +1660,20 @@ LRESULT WINAPI dq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         pthread_mutex_unlock(&g_dq_table_lock);
         if (q) {
+            tt::CallRefs refs;
+            refs.hold(q);
             if (msg == WM_DQ_WAKE_) q->drain_work_items(64);
             else if (msg == WM_DQ_SHUTDOWN_) {
                 if (lp == 2) {
+                    refs.hold(q, [](void *p) { static_cast<DispatcherQueueImpl *>(p)->consume_defer_finish_msg_ref(); });
                     q->finish_shutdown_on_thread();
-                    q->consume_defer_finish_msg_ref();
                 } else {
+                    refs.hold(q, [](void *p) { static_cast<DispatcherQueueImpl *>(p)->consume_shutdown_msg_ref(); });
                     q->perform_shutdown_on_thread();
-                    q->consume_shutdown_msg_ref();
                 }
             }
             else if (msg == WM_DQ_TIMER_CTL_) q->handle_timer_ctl((UINT_PTR)wp, lp);
             else if (msg == WM_TIMER_) q->handle_wm_timer((UINT_PTR)wp);
-            q->Release();
             return 0;
         }
         if (msg == WM_DQ_SHUTDOWN_) {
@@ -1757,10 +1907,12 @@ HRESULT create_dq_controller_impl(DispatcherQueueOptions_ options, IDispatcherQu
 
         HWND hwnd = create_dq_message_window();
         if (!hwnd) return E_FAIL;
-        DispatcherQueueImpl *q = new DispatcherQueueImpl(false);
+        DispatcherQueueImpl *q = new (std::nothrow) DispatcherQueueImpl(false);
+        if (!q) { cm_destroy_window(hwnd); return E_OUTOFMEMORY; }
         q->attach_thread(tid, hwnd);
-        DispatcherQueueControllerImpl *ctrl = new DispatcherQueueControllerImpl(q, nullptr);
+        DispatcherQueueControllerImpl *ctrl = new (std::nothrow) DispatcherQueueControllerImpl(q, nullptr);
         q->Release();
+        if (!ctrl) return E_OUTOFMEMORY;
         *out = ctrl;
         return S_OK;
     }
@@ -1775,7 +1927,8 @@ HRESULT create_dq_controller_impl(DispatcherQueueOptions_ options, IDispatcherQu
     HANDLE ev = cm_api<ce_t>("kernel32", "CreateEventW")(nullptr, TRUE, FALSE, nullptr);
     if (!ev) return E_OUTOFMEMORY;
 
-    DispatcherQueueImpl *q = new DispatcherQueueImpl(true);
+    DispatcherQueueImpl *q = new (std::nothrow) DispatcherQueueImpl(true);
+    if (!q) { cm_api<ch_t>("kernel32", "CloseHandle")(ev); return E_OUTOFMEMORY; }
     q->AddRef();   /* worker thread owns a reference */
     DedicatedStartCtx ctx = { q, options.apartmentType, ev, E_FAIL };
 
@@ -1800,7 +1953,15 @@ HRESULT create_dq_controller_impl(DispatcherQueueOptions_ options, IDispatcherQu
         return ctx.hr;
     }
 
-    DispatcherQueueControllerImpl *ctrl = new DispatcherQueueControllerImpl(q, th);
+    DispatcherQueueControllerImpl *ctrl = new (std::nothrow) DispatcherQueueControllerImpl(q, th);
+    if (!ctrl) {
+        q->request_shutdown(nullptr);
+        if (!tt_process_only_exiter())
+            cm_api<wfso_t>("kernel32", "WaitForSingleObject")(th, 5000);
+        cm_api<ch_t>("kernel32", "CloseHandle")(th);
+        q->Release();
+        return E_OUTOFMEMORY;
+    }
     q->Release();
     *out = ctrl;
     return S_OK;
@@ -2022,7 +2183,9 @@ uintptr_t g_appconstrain_next = 0x41430001u;
 /* CoreMessaging shared Msg* buffer pool */
 struct MsgSharedBuf {
     std::atomic<LONG> refs { 1 };
-    std::vector<BYTE> data;
+    tt::Malloc<BYTE> data;
+    size_t size = 0;
+    MsgSharedBuf(BYTE *p, size_t n) : data(p), size(n) {}
 };
 pthread_mutex_t g_msg_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<MsgSharedBuf *> g_msg_bufs;
@@ -2212,11 +2375,14 @@ static WINAPI HRESULT tt_MsgBlobCreateShared(const void *data, DWORD size, void 
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
-    if (size && (!data || !tt_mem_readable(data, size))) return E_INVALIDARG;
     if (size > 64u * 1024u * 1024u) return E_OUTOFMEMORY;
-    auto *b = new (std::nothrow) MsgSharedBuf();
+    if (size && (!data || !tt_mem_readable(data, size))) return E_INVALIDARG;
+    tt::Malloc<BYTE> buf(size ? (BYTE *)malloc(size) : nullptr);
+    if (size && !buf) return E_OUTOFMEMORY;
+    if (size && !tt_peek_copy(buf.get(), data, size)) return E_INVALIDARG;
+    auto *b = new (std::nothrow) MsgSharedBuf(buf.get(), size);
     if (!b) return E_OUTOFMEMORY;
-    if (size) b->data.assign((const BYTE *)data, (const BYTE *)data + size);
+    buf.release();
     pthread_mutex_lock(&g_msg_lock);
     g_msg_bufs.push_back(b);
     pthread_mutex_unlock(&g_msg_lock);
@@ -2275,10 +2441,13 @@ static WINAPI HRESULT tt_MsgStringCreateShared(const WCHAR *str, DWORD cch, void
     if (cch > 32u * 1024u * 1024u) return E_OUTOFMEMORY;
     size_t bytes = (size_t)cch * sizeof(WCHAR);
     if (bytes && (!str || !tt_mem_readable(str, bytes))) return E_INVALIDARG;
-    auto *b = new (std::nothrow) MsgSharedBuf();
+    tt::Malloc<BYTE> buf((BYTE *)malloc(bytes + sizeof(WCHAR)));
+    if (!buf) return E_OUTOFMEMORY;
+    if (bytes && !tt_peek_copy(buf.get(), str, bytes)) return E_INVALIDARG;
+    memset(buf.get() + bytes, 0, sizeof(WCHAR));
+    auto *b = new (std::nothrow) MsgSharedBuf(buf.get(), bytes + sizeof(WCHAR));
     if (!b) return E_OUTOFMEMORY;
-    b->data.resize(bytes + sizeof(WCHAR), 0);
-    if (bytes) memcpy(b->data.data(), str, bytes);
+    buf.release();
     pthread_mutex_lock(&g_msg_lock);
     g_msg_bufs.push_back(b);
     pthread_mutex_unlock(&g_msg_lock);

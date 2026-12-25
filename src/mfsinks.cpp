@@ -16,6 +16,7 @@
 #include "util/audio_keep.h"
 #include "util/clock_sync.h"
 #include "util/endian.h"
+#include "util/call_refs.h"
 #include "util/com_box.h"
 #include "util/guest_probe.h"
 #include "util/unwind_undo.h"
@@ -798,19 +799,27 @@ public:
             tt::com_release_safe(ts);
             if (thr < 0 || !ts) return MF_E_CLOCK_NO_TIME_SOURCE;
         }
-        ComRef<IMFPresentationClock_> next, old;
-        if (!ComRef<IMFPresentationClock_>::retain(clock, next)) return E_OUTOFMEMORY;
-        ComRef<IMFTimer_> next_t, old_t;
-        ComRef<tt::IUnknown> old_k;
+        tt::CallRefs refs;
+        IMFTimer_ *raw_t = nullptr;
         if (clock && (r_->use_clock_timer() || r_->is_grabber())) {
-            IMFTimer_ *raw_t = nullptr;
             HRESULT qhr;
             { tt::AppCall app; qhr = clock->QueryInterface(IID_IMFTimer_, (void **)&raw_t); }
             if (qhr >= 0 && raw_t) {
-                if (tt_probe_com_iface(raw_t, 5, true)) ComRef<IMFTimer_>::adopt(raw_t, next_t);
-                else tt::com_release_safe(raw_t);
+                if (tt_probe_com_iface(raw_t, 5, true))
+                    refs.hold(raw_t, [](void *p) { tt::com_release_safe(static_cast<IMFTimer_ *>(p)); });
+                else { tt::com_release_safe(raw_t); raw_t = nullptr; }
+            } else {
+                raw_t = nullptr;
             }
         }
+        ComRef<IMFPresentationClock_> next, old;
+        if (!ComRef<IMFPresentationClock_>::retain(clock, next)) return E_OUTOFMEMORY;
+        ComRef<IMFTimer_> next_t, old_t;
+        if (raw_t) {
+            refs.give(raw_t);
+            ComRef<IMFTimer_>::adopt(raw_t, next_t);
+        }
+        ComRef<tt::IUnknown> old_k;
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
@@ -823,10 +832,16 @@ public:
             timer_gen_++;
             wake();   /* without a timer the presenter's */
         }
-        if (old_t && old_k) { tt::AppCall app; old_t.get()->CancelTimer(old_k.get()); }
-        old_k.reset();
-        old_t.reset();
-        if (old) { { tt::AppCall app; old.get()->RemoveClockStateSink(&clock_sink_); } old.reset(); }
+        auto *old_box = old.take_box();
+        auto *old_t_box = old_t.take_box();
+        auto *old_k_box = old_k.take_box();
+        if (old_box) refs.hold(old_box, [](void *p) { static_cast<ComBox<IMFPresentationClock_> *>(p)->drop(); });
+        if (old_t_box) refs.hold(old_t_box, [](void *p) { static_cast<ComBox<IMFTimer_> *>(p)->drop(); });
+        if (old_k_box) refs.hold(old_k_box, [](void *p) { static_cast<ComBox<tt::IUnknown> *>(p)->drop(); });
+        if (old_t_box && old_k_box) { tt::AppCall app; old_t_box->ptr->CancelTimer(old_k_box->ptr); }
+        if (old_k_box) refs.undo(old_k_box);
+        if (old_t_box) refs.undo(old_t_box);
+        if (old_box) { { tt::AppCall app; old_box->ptr->RemoveClockStateSink(&clock_sink_); } refs.undo(old_box); }
         if (clock) { tt::AppCall app; clock->AddClockStateSink(&clock_sink_); }
         r_->clock_set(clock);
         return S_OK;
@@ -1827,7 +1842,10 @@ HRESULT create_grabber(IMFAttributes_ *attrs, IMFMediaSink_ **out)
     ComRef<IMFSampleGrabberSinkCallback_> cb = act->grabber_cb_;
     if (!t || !cb || !tt_probe_com_iface(t.get(), 3, true) || !tt_probe_com_iface(cb.get(), 3, true))
         return E_UNEXPECTED_;
-    Sink *s = new Sink(new Grabber(t.get(), cb.get(), attrs));
+    Grabber *g = new (std::nothrow) Grabber(t.get(), cb.get(), attrs);
+    if (!g) return E_OUTOFMEMORY;
+    Sink *s = new (std::nothrow) Sink(g);
+    if (!s) { delete g; return E_OUTOFMEMORY; }
     s->current_ = t;
     *out = s;
     return S_OK;
@@ -2471,12 +2489,16 @@ HRESULT AudioRenderer::service(const GUID &service, const GUID &iid, void **out)
     }
     if (service == MR_POLICY_VOLUME_SERVICE) {
         if (iid != IID_IMFSimpleAudioVolume) return E_NOINTERFACE;
-        *out = static_cast<IMFSimpleAudioVolume_ *>(new AudioVolume(sink, this));
+        AudioVolume *v = new (std::nothrow) AudioVolume(sink, this);
+        if (!v) return E_OUTOFMEMORY;
+        *out = static_cast<IMFSimpleAudioVolume_ *>(v);
         return S_OK;
     }
     if (service == MR_STREAM_VOLUME_SERVICE) {
         if (iid != IID_IMFAudioStreamVolume) return E_NOINTERFACE;
-        *out = static_cast<IMFAudioStreamVolume_ *>(new StreamVolume(sink, this));
+        StreamVolume *v = new (std::nothrow) StreamVolume(sink, this);
+        if (!v) return E_OUTOFMEMORY;
+        *out = static_cast<IMFAudioStreamVolume_ *>(v);
         return S_OK;
     }
     return MF_E_UNSUPPORTED_SERVICE;
@@ -2484,10 +2506,13 @@ HRESULT AudioRenderer::service(const GUID &service, const GUID &iid, void **out)
 
 HRESULT create_audio_renderer(IMFAttributes_ *attrs, IMFMediaSink_ **out)
 {
-    AudioRenderer *r = new AudioRenderer;
+    AudioRenderer *r = new (std::nothrow) AudioRenderer;
+    if (!r) return E_OUTOFMEMORY;
     HRESULT hr = r->open(attrs);
     if (hr < 0) { delete r; return hr; }
-    *out = new Sink(r);
+    Sink *s = new (std::nothrow) Sink(r);
+    if (!s) { delete r; return E_OUTOFMEMORY; }
+    *out = s;
     return S_OK;
 }
 }   /* namespace */
@@ -2772,7 +2797,9 @@ HRESULT VideoRenderer::service(const GUID &service, const GUID &iid, void **out)
     *out = nullptr;
     if (service != MR_VIDEO_RENDER_SERVICE) return MF_E_UNSUPPORTED_SERVICE;
     if (iid != IID_IMFVideoDisplayControl) return E_NOINTERFACE;
-    *out = static_cast<IMFVideoDisplayControl_ *>(new DisplayControl(sink, this));
+    DisplayControl *dc = new (std::nothrow) DisplayControl(sink, this);
+    if (!dc) return E_OUTOFMEMORY;
+    *out = static_cast<IMFVideoDisplayControl_ *>(dc);
     return S_OK;
 }
 
@@ -2780,7 +2807,11 @@ HRESULT create_video_renderer(IMFAttributes_ *attrs, IMFMediaSink_ **out)
 {
     ULONGLONG hwnd = 0;
     if (attrs) attrs->GetUINT64(MF_ACTIVATE_VIDEO_WINDOW, &hwnd);
-    *out = new Sink(new VideoRenderer((HWND)(ULONG_PTR)hwnd));
+    VideoRenderer *vr = new (std::nothrow) VideoRenderer((HWND)(ULONG_PTR)hwnd);
+    if (!vr) return E_OUTOFMEMORY;
+    Sink *s = new (std::nothrow) Sink(vr);
+    if (!s) { delete vr; return E_OUTOFMEMORY; }
+    *out = s;
     return S_OK;
 }
 }   /* namespace */
@@ -3102,10 +3133,14 @@ public:
         if (!initial || !tt_probe_com_iface(initial, 33, true)) return out;
         IMFMediaType_ *mt = nullptr;
         if (tt_mf_create_media_type(&mt) >= 0 && mt) {
+            tt::CallRefs refs;
+            refs.hold(mt);
             HRESULT chr;
             { tt::AppCall app; chr = initial->CopyAllItems(mt); }
-            if (chr >= 0) ComRef<IMFMediaType_>::adopt(mt, out);
-            else mt->Release();
+            if (chr >= 0) {
+                refs.give(mt);
+                ComRef<IMFMediaType_>::adopt(mt, out);
+            }
         }
         return out;
     }
@@ -3253,11 +3288,14 @@ public:
         pthread_mutex_destroy(&lock_);
     }
 
-    void add_fixed_stream(const GUID &major, IMFMediaType_ *initial, DWORD id)
+    bool add_fixed_stream(const GUID &major, IMFMediaType_ *initial, DWORD id)
     {
         ComRef<IMFMediaType_> cloned = ArchiveStreamSink::clone_mt_unlocked(initial);
         size_t idx = streams_.size();
-        streams_.push_back(new ArchiveStreamSink(this, idx, id, major, std::move(cloned)));
+        ArchiveStreamSink *st = new (std::nothrow) ArchiveStreamSink(this, idx, id, major, std::move(cloned));
+        if (!st) return false;
+        streams_.push_back(st);
+        return true;
     }
 
 #ifdef TT_HAVE_FFMPEG
@@ -4345,9 +4383,13 @@ HRESULT tt_mfx_create_av_sink(ArchiveKind kind, IMFByteStream_ *bs, IMFMediaType
     HRESULT chr;
     { tt::AppCall app; chr = bs->GetCapabilities(&bscaps); }
     if (chr < 0 || !(bscaps & 2u /* MFBYTESTREAM_IS_WRITABLE */)) return E_INVALIDARG;
-    ArchiveMediaSink *sink = new ArchiveMediaSink(kind, bs);
-    if (video) sink->add_fixed_stream(MFMediaType_Video, video, 1);
-    if (audio) sink->add_fixed_stream(MFMediaType_Audio, audio, 2);
+    ArchiveMediaSink *sink = new (std::nothrow) ArchiveMediaSink(kind, bs);
+    if (!sink) return E_OUTOFMEMORY;
+    tt::CallRefs refs;
+    refs.hold(sink);
+    if (video && !sink->add_fixed_stream(MFMediaType_Video, video, 1)) return E_OUTOFMEMORY;
+    if (audio && !sink->add_fixed_stream(MFMediaType_Audio, audio, 2)) return E_OUTOFMEMORY;
+    refs.give(sink);
     *out = sink;
     return S_OK;
 }
@@ -4362,8 +4404,12 @@ static HRESULT create_audio_archive_sink(ArchiveKind kind, IMFByteStream_ *bs, I
     if (!tt_probe_com_iface(bs, 17, true)) return E_INVALIDARG;
     if (audio && !tt_probe_com_iface(audio, 11, true)) return E_INVALIDARG;
     if (audio && !archive_type_supported(kind, MFMediaType_Audio, audio)) return MF_E_INVALIDMEDIATYPE;
-    ArchiveMediaSink *sink = new ArchiveMediaSink(kind, bs);
-    sink->add_fixed_stream(MFMediaType_Audio, audio, kind == ARCHIVE_WAVE ? 1 : 0);
+    ArchiveMediaSink *sink = new (std::nothrow) ArchiveMediaSink(kind, bs);
+    if (!sink) return E_OUTOFMEMORY;
+    tt::CallRefs refs;
+    refs.hold(sink);
+    if (!sink->add_fixed_stream(MFMediaType_Audio, audio, kind == ARCHIVE_WAVE ? 1 : 0)) return E_OUTOFMEMORY;
+    refs.give(sink);
     *out = sink;
     return S_OK;
 }

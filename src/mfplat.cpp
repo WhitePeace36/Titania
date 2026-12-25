@@ -11,6 +11,7 @@
 #include "mf_d3d.h"
 #include "rtworkq.h"
 #include "istream.h"
+#include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
@@ -438,7 +439,14 @@ public:
         if (out) *out = nullptr;
         if (surface_sample_) return E_NOTIMPL;
         for (;;) {
-            std::vector<tt_mfattr::UnkBox *> snap;
+            tt::CallRefs refs;
+            auto *snap = new (std::nothrow) std::vector<tt_mfattr::UnkBox *>();
+            if (!snap) return E_OUTOFMEMORY;
+            refs.hold(snap, [](void *p) {
+                auto *v = static_cast<std::vector<tt_mfattr::UnkBox *> *>(p);
+                for (auto *b : *v) if (b) b->unpin();
+                delete v;
+            });
             uint64_t gen = 0;
             {
                 tt::ScopedLock l(lock_);
@@ -446,58 +454,63 @@ public:
                 if (buffers_.size() == 1) {
                     tt_mfattr::UnkBox *b = buffers_[0];
                     if (b) b->pin();
-                    snap.push_back(b);
+                    snap->push_back(b);
                 } else {
                     gen = buf_gen_;
-                    snap.reserve(buffers_.size());
-                    for (auto *b : buffers_) { if (b) b->pin(); snap.push_back(b); }
+                    snap->reserve(buffers_.size());
+                    for (auto *b : buffers_) { if (b) b->pin(); snap->push_back(b); }
                 }
             }
-            struct UnpinVec { std::vector<tt_mfattr::UnkBox *> &v; ~UnpinVec() { for (auto *b : v) if (b) b->unpin(); } } sg{ snap };
-            if (snap.size() == 1) {
-                if (out && snap[0] && snap[0]->p) {
-                    auto *mb = static_cast<IMFMediaBuffer_ *>(snap[0]->p);
+            if (snap->size() == 1) {
+                if (out && (*snap)[0] && (*snap)[0]->p) {
+                    auto *mb = static_cast<IMFMediaBuffer_ *>((*snap)[0]->p);
                     if (tt::com_addref_safe(mb)) *out = mb;
                 }
                 return S_OK;
             }
             /* Copy outside lock_ so guest IMFMediaBuffer::GetCurrentLength/Lock/Unlock never run under lock_. */
-            DWORD total = 0;
-            for (auto *b : snap) {
+            uint64_t total64 = 0;
+            for (auto *b : *snap) {
                 DWORD n = 0;
                 if (b && b->p && tt_probe_com_iface(b->p, 6, true)) {
                     tt::AppCall app;
                     static_cast<IMFMediaBuffer_ *>(b->p)->GetCurrentLength(&n);
                 }
-                total += n;
+                total64 += n;
+                if (total64 > UINT32_MAX) return E_OUTOFMEMORY;
             }
-            uint64_t need = (uint64_t)total + 16;
+            DWORD total = (DWORD)total64;
+            uint64_t need = total64 + 16;
             if (need > SIZE_MAX) return E_OUTOFMEMORY;
             uint8_t *raw = (uint8_t *)calloc(1, (size_t)need);
             if (!raw) return E_OUTOFMEMORY;
             IMFMediaBuffer_ *nb = new (std::nothrow) MemoryBuffer(raw, total, 15);
             if (!nb) { free(raw); return E_OUTOFMEMORY; }
+            refs.hold(nb);
             BYTE *dst_p = nullptr; DWORD dst_max = 0;
             HRESULT hr = nb->Lock(&dst_p, &dst_max, nullptr);
             if (hr >= 0) {
+                refs.locked(nb);
                 DWORD off = 0;
-                for (auto *b : snap) {
+                for (auto *b : *snap) {
                     if (!b || !b->p) continue;
                     auto *sb = static_cast<IMFMediaBuffer_ *>(b->p);
                     if (!tt_probe_com_iface(sb, 6, true)) { hr = E_INVALIDARG; break; }
                     BYTE *p = nullptr; DWORD n = 0;
                     { tt::AppCall app; hr = sb->Lock(&p, nullptr, &n); }
                     if (hr < 0) break;
-                    if (n > dst_max - off) { { tt::AppCall app; sb->Unlock(); } hr = MF_E_BUFFERTOOSMALL; break; }
-                    if (n && (!p || !dst_p)) { { tt::AppCall app; sb->Unlock(); } hr = E_UNEXPECTED_; break; }
-                    if (n) memcpy(dst_p + off, p, n);
-                    { tt::AppCall app; sb->Unlock(); }
+                    refs.hold(sb, [](void *x) { tt::AppCall app; static_cast<IMFMediaBuffer_ *>(x)->Unlock(); });
+                    if (n > dst_max - off) { refs.undo(sb); hr = MF_E_BUFFERTOOSMALL; break; }
+                    if (n && (!p || !dst_p)) { refs.undo(sb); hr = E_UNEXPECTED_; break; }
+                    if (n && !tt_peek_copy(dst_p + off, p, n)) { refs.undo(sb); hr = E_INVALIDARG; break; }
+                    refs.undo(sb);
                     off += n;
                 }
-                nb->Unlock();
+                refs.undo(nb);
                 if (hr >= 0) hr = nb->SetCurrentLength(off);
             }
-            if (hr < 0) { nb->Release(); return hr; }
+            if (hr < 0) return hr;
+            refs.give(nb);
             tt_mfattr::UnkBox *nbox = tt_mfattr::UnkBox::adopt(nb);
             if (!nbox) return E_OUTOFMEMORY;
             std::vector<tt_mfattr::UnkBox *> drop;
@@ -523,13 +536,13 @@ public:
                     }
                 }
             }
+            if (out && ret_box) refs.hold(ret_box, [](void *x) { static_cast<tt_mfattr::UnkBox *>(x)->unpin(); });
             for (auto *x : drop) if (x) x->unpin();
             if (retry) continue;
             if (hr >= 0 && out && ret_box && ret_box->p) {
                 auto *mb = static_cast<IMFMediaBuffer_ *>(ret_box->p);
                 if (tt::com_addref_safe(mb)) *out = mb;
             }
-            if (out && ret_box) ret_box->unpin();
             return hr;
         }
     }
@@ -571,65 +584,82 @@ public:
     HRESULT WINAPI GetTotalLength(DWORD *len) override
     {
         if (!len) return E_INVALIDARG;
-        std::vector<tt_mfattr::UnkBox *> snap;
+        tt::CallRefs refs;
+        auto *snap = new (std::nothrow) std::vector<tt_mfattr::UnkBox *>();
+        if (!snap) return E_OUTOFMEMORY;
+        refs.hold(snap, [](void *p) {
+            auto *v = static_cast<std::vector<tt_mfattr::UnkBox *> *>(p);
+            for (auto *b : *v) if (b) b->unpin();
+            delete v;
+        });
         {
             tt::ScopedLock l(lock_);
-            snap.reserve(buffers_.size());
-            for (auto *b : buffers_) { if (b) b->pin(); snap.push_back(b); }
+            snap->reserve(buffers_.size());
+            for (auto *b : buffers_) { if (b) b->pin(); snap->push_back(b); }
         }
-        DWORD t = 0;
-        for (auto *b : snap) {
+        uint64_t t = 0;
+        for (auto *b : *snap) {
             DWORD n = 0;
             if (b && b->p && tt_probe_com_iface(b->p, 6, true)) {
                 tt::AppCall app;
                 static_cast<IMFMediaBuffer_ *>(b->p)->GetCurrentLength(&n);
             }
             t += n;
-            if (b) b->unpin();
+            if (t > UINT32_MAX) return (HRESULT)0x80070216;   /* HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW) */
         }
-        *len = t;
+        *len = (DWORD)t;
         return S_OK;
     }
     HRESULT WINAPI CopyToBuffer(IMFMediaBuffer_ *dst) override
     {
         if (surface_sample_) return E_NOTIMPL;
         if (!dst || !tt_probe_com_iface(dst, 7, true)) return E_INVALIDARG;
-        std::vector<tt_mfattr::UnkBox *> snap;
+        tt::CallRefs refs;
+        auto *snap = new (std::nothrow) std::vector<tt_mfattr::UnkBox *>();
+        if (!snap) return E_OUTOFMEMORY;
+        refs.hold(snap, [](void *p) {
+            auto *v = static_cast<std::vector<tt_mfattr::UnkBox *> *>(p);
+            for (auto *b : *v) if (b) b->unpin();
+            delete v;
+        });
         {
             tt::ScopedLock l(lock_);
-            snap.reserve(buffers_.size());
-            for (auto *b : buffers_) { if (b) b->pin(); snap.push_back(b); }
+            snap->reserve(buffers_.size());
+            for (auto *b : buffers_) { if (b) b->pin(); snap->push_back(b); }
         }
-        struct UnpinVec { std::vector<tt_mfattr::UnkBox *> &v; ~UnpinVec() { for (auto *b : v) if (b) b->unpin(); } } sg{ snap };
-        DWORD total = 0, max = 0;
-        for (auto *b : snap) {
+        uint64_t total64 = 0;
+        DWORD max = 0;
+        for (auto *b : *snap) {
             DWORD n = 0;
             if (b && b->p && tt_probe_com_iface(b->p, 6, true)) {
                 tt::AppCall app;
                 static_cast<IMFMediaBuffer_ *>(b->p)->GetCurrentLength(&n);
             }
-            total += n;
+            total64 += n;
+            if (total64 > UINT32_MAX) return MF_E_BUFFERTOOSMALL;
         }
         BYTE *out = nullptr;
         HRESULT hr;
         { tt::AppCall app; hr = dst->Lock(&out, &max, nullptr); }
         if (hr < 0) return hr;
-        if (total > max) { { tt::AppCall app; dst->Unlock(); } return MF_E_BUFFERTOOSMALL; }
+        refs.hold(dst, [](void *x) { tt::AppCall app; static_cast<IMFMediaBuffer_ *>(x)->Unlock(); });
+        if (total64 > (uint64_t)max) return MF_E_BUFFERTOOSMALL;
         DWORD off = 0;
-        for (auto *b : snap) {
+        for (auto *b : *snap) {
             if (!b || !b->p) continue;
             auto *sb = static_cast<IMFMediaBuffer_ *>(b->p);
-            if (!tt_probe_com_iface(sb, 6, true)) { { tt::AppCall app; dst->Unlock(); } return E_INVALIDARG; }
+            if (!tt_probe_com_iface(sb, 6, true)) return E_INVALIDARG;
             BYTE *p = nullptr; DWORD n = 0;
             { tt::AppCall app; hr = sb->Lock(&p, nullptr, &n); }
-            if (hr < 0) { { tt::AppCall app; dst->Unlock(); } return hr; }
-            if (n > max - off) { { tt::AppCall app; sb->Unlock(); dst->Unlock(); } return MF_E_BUFFERTOOSMALL; }
-            if (n && (!p || !out)) { { tt::AppCall app; sb->Unlock(); dst->Unlock(); } return E_UNEXPECTED_; }
-            if (n) memcpy(out + off, p, n);
-            { tt::AppCall app; sb->Unlock(); }
+            if (hr < 0) return hr;
+            refs.hold(sb, [](void *x) { tt::AppCall app; static_cast<IMFMediaBuffer_ *>(x)->Unlock(); });
+            if (n > max - off) return MF_E_BUFFERTOOSMALL;
+            if (n && (!p || !out)) return E_UNEXPECTED_;
+            if (n && !tt_poke_copy(out + off, p, n)) return E_INVALIDARG;
+            refs.undo(sb);
             off += n;
         }
-        { tt::AppCall app; dst->Unlock(); }
+        refs.undo(dst);
         { tt::AppCall app; return dst->SetCurrentLength(off); }
     }
 };
@@ -717,10 +747,12 @@ static HRESULT create_memory_buffer(DWORD max, DWORD align, IMFMediaBuffer_ **ou
     if (need > SIZE_MAX) return E_OUTOFMEMORY;
     uint8_t *raw = (uint8_t *)calloc(1, (size_t)need);
     if (!raw) return E_OUTOFMEMORY;
-    *out = new MemoryBuffer(raw, max, align);
+    MemoryBuffer *mb = new (std::nothrow) MemoryBuffer(raw, max, align);
+    if (!mb) { free(raw); return E_OUTOFMEMORY; }
+    *out = mb;
     return S_OK;
 }
-HRESULT tt_mf_create_media_type(IMFMediaType_ **out) { if (!out) return E_POINTER; *out = new MediaType; return S_OK; }
+HRESULT tt_mf_create_media_type(IMFMediaType_ **out) { if (!out) return E_POINTER; *out = new (std::nothrow) MediaType; return *out ? S_OK : E_OUTOFMEMORY; }
 HRESULT tt_mf_create_sample(IMFSample_ **out) { if (!out) return E_POINTER; *out = new (std::nothrow) Sample; return *out ? S_OK : E_OUTOFMEMORY; }
 HRESULT tt_mf_create_memory_buffer(DWORD max, IMFMediaBuffer_ **out) { return create_memory_buffer(max, 15, out); }
 
@@ -737,9 +769,9 @@ static WINAPI HRESULT tt_MFCreateTrackedSample(IMFTrackedSample_ **out)
     *out = &s->tracked_iface_;
     return S_OK;
 }
-HRESULT tt_mf_create_tracked_sample(IMFSample_ **out) { if (!out) return E_POINTER; Sample *s = new Sample; s->tracked_ = true; *out = s; return S_OK; }
-HRESULT tt_mf_create_video_sample(IMFSample_ **out) { if (!out) return E_POINTER; Sample *s = new Sample; s->tracked_ = true; s->desired_ = true; *out = s; return S_OK; }
-HRESULT tt_mf_create_surface_video_sample(IMFSample_ **out) { if (!out) return E_POINTER; Sample *s = new Sample; s->tracked_ = true; s->desired_ = true; s->surface_sample_ = true; *out = s; return S_OK; }
+HRESULT tt_mf_create_tracked_sample(IMFSample_ **out) { if (!out) return E_POINTER; Sample *s = new (std::nothrow) Sample; if (!s) { *out = nullptr; return E_OUTOFMEMORY; } s->tracked_ = true; *out = s; return S_OK; }
+HRESULT tt_mf_create_video_sample(IMFSample_ **out) { if (!out) return E_POINTER; Sample *s = new (std::nothrow) Sample; if (!s) { *out = nullptr; return E_OUTOFMEMORY; } s->tracked_ = true; s->desired_ = true; *out = s; return S_OK; }
+HRESULT tt_mf_create_surface_video_sample(IMFSample_ **out) { if (!out) return E_POINTER; Sample *s = new (std::nothrow) Sample; if (!s) { *out = nullptr; return E_OUTOFMEMORY; } s->tracked_ = true; s->desired_ = true; s->surface_sample_ = true; *out = s; return S_OK; }
 static WINAPI HRESULT tt_MFCreateAlignedMemoryBuffer(DWORD max, DWORD align, IMFMediaBuffer_ **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -1062,7 +1094,8 @@ public:
 HRESULT tt_mf_create_media_event(MediaEventType type, const GUID &ext, HRESULT status, const PROPVARIANT *value, IMFMediaEvent_ **out)
 {
     if (!out) return E_INVALIDARG;
-    MediaEvent *e = new MediaEvent;
+    MediaEvent *e = new (std::nothrow) MediaEvent;
+    if (!e) { *out = nullptr; return E_OUTOFMEMORY; }
     e->type = type; e->ext = ext; e->status = status;
     if (value && value->vt && prop_copy(&e->value, value) < 0) memset(&e->value, 0, sizeof e->value);
     *out = e;
@@ -1189,7 +1222,7 @@ public:
     }
 };
 }
-HRESULT tt_mf_create_collection(IMFCollection_ **out) { if (!out) return E_POINTER; *out = new Collection; return S_OK; }
+HRESULT tt_mf_create_collection(IMFCollection_ **out) { if (!out) return E_POINTER; *out = new (std::nothrow) Collection; return *out ? S_OK : E_OUTOFMEMORY; }
 static WINAPI HRESULT tt_MFCreateCollection(IMFCollection_ **out) { return tt_mf_create_collection(out); }
 
 /* ================================================================== audio formats */
@@ -1566,18 +1599,33 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
     if (options & ~MF_ATTR_SER_UNKNOWN_BYREF) return E_INVALIDARG;
     if (!tt_probe_com_iface(attr, 32, true) || !tt_probe_com_iface(stm, 5, true)) return E_INVALIDARG;
 
+    struct SerItem { GUID key; uint32_t vt; std::vector<BYTE> data; tt::ComPtr<tt::IUnknown> unk; };
+    struct SerState {
+        std::vector<SerItem> items;
+        std::vector<tt::ComPtr<tt::IUnknown>> deferred_release;
+        bool marshaled_live = false;
+        ~SerState()
+        {
+            if (marshaled_live)
+                for (const auto &it : items) if (it.vt == VT_UNKNOWN && !it.data.empty()) release_marshaled_unk(it.data);
+        }
+    };
+    tt::CallRefs refs;
+    SerState *st = new (std::nothrow) SerState;
+    if (!st) return E_OUTOFMEMORY;
+    refs.hold(st, [](void *p) { delete static_cast<SerState *>(p); });
+
     HRESULT hr;
     { tt::AppCall app; hr = attr->LockStore(); }
     if (hr < 0) return hr;
+    refs.hold(attr, [](void *p) { tt::AppCall app; static_cast<IMFAttributes_ *>(p)->UnlockStore(); });
+
     UINT total = 0;
     { tt::AppCall app; hr = attr->GetCount(&total); }
-    if (hr < 0) { { tt::AppCall app; attr->UnlockStore(); } return hr; }
-    if (total > MF_ATTR_SER_MAX_ITEMS) { { tt::AppCall app; attr->UnlockStore(); } return E_FAIL; }
+    if (hr < 0) return hr;
+    if (total > MF_ATTR_SER_MAX_ITEMS) return E_FAIL;
 
-    struct SerItem { GUID key; uint32_t vt; std::vector<BYTE> data; tt::ComPtr<tt::IUnknown> unk; };
-    std::vector<SerItem> items;
-    std::vector<tt::ComPtr<tt::IUnknown>> deferred_release;
-    items.reserve(total);
+    st->items.reserve(total);
     for (UINT i = 0; i < total && hr >= 0; i++) {
         GUID key = {};
         PROPVARIANT pv = {};
@@ -1600,20 +1648,31 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
             it.data.resize(8);
             memcpy(it.data.data(), &pv.dblVal, 8);
             break;
-        case VT_CLSID:
+        case VT_CLSID: {
             if (!pv.puuid) { keep = false; break; }
+            GUID g = {};
+            if (!tt_peek_copy(&g, pv.puuid, 16)) { hr = E_INVALIDARG; keep = false; break; }
             it.data.resize(16);
-            memcpy(it.data.data(), pv.puuid, 16);
+            memcpy(it.data.data(), &g, 16);
             break;
+        }
         case VT_LPWSTR: {
-            const WCHAR *ws = pv.pwszVal ? pv.pwszVal : (const WCHAR *)u"";
-            size_t wlen = tt_wcslen(ws);
-            if (wlen >= MF_ATTR_SER_MAX_BYTES / sizeof(WCHAR)) { hr = E_INVALIDARG; keep = false; break; }
+            size_t max_w = MF_ATTR_SER_MAX_BYTES / sizeof(WCHAR);
+            size_t wlen = 0;
+            if (pv.pwszVal) {
+                if (!tt_safe_cwcsnlen(pv.pwszVal, max_w, &wlen) || wlen >= max_w) {
+                    hr = E_INVALIDARG; keep = false; break;
+                }
+            }
             size_t cb = (wlen + 1) * sizeof(WCHAR);
             uint32_t cb32 = (uint32_t)cb;
             it.data.resize(size_t(4) + cb);
             memcpy(it.data.data(), &cb32, 4);
-            memcpy(it.data.data() + 4, ws, cb);
+            if (wlen && !tt_peek_copy(it.data.data() + 4, pv.pwszVal, wlen * sizeof(WCHAR))) {
+                hr = E_INVALIDARG; keep = false; break;
+            }
+            WCHAR nul = 0;
+            memcpy(it.data.data() + 4 + wlen * sizeof(WCHAR), &nul, sizeof(WCHAR));
             break;
         }
         case VT_VECTOR | VT_UI1: {
@@ -1624,7 +1683,9 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
             size_t cb = cb32;
             it.data.resize(size_t(4) + cb);
             memcpy(it.data.data(), &cb32, 4);
-            if (cb) memcpy(it.data.data() + 4, pv.blob.pBlobData, cb);
+            if (cb && !tt_peek_copy(it.data.data() + 4, pv.blob.pBlobData, cb)) {
+                hr = E_INVALIDARG; keep = false; break;
+            }
             break;
         }
         case VT_UNKNOWN:
@@ -1634,7 +1695,7 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
                 pv.vt = VT_EMPTY;
                 pv.punkVal = nullptr;
                 if (options & MF_ATTR_SER_UNKNOWN_BYREF) it.unk = tt::ComPtr<tt::IUnknown>(u);
-                else { deferred_release.emplace_back(u); keep = false; }
+                else { st->deferred_release.emplace_back(u); keep = false; }
             } else {
                 keep = false;
             }
@@ -1643,20 +1704,22 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
             keep = false;
             break;
         }
-        tt_PropVariantClear(&pv);
-        if (keep) items.push_back(std::move(it));
+        if (hr >= 0) tt_PropVariantClear(&pv);
+        if (keep) st->items.push_back(std::move(it));
     }
-    { tt::AppCall app; attr->UnlockStore(); }
-    deferred_release.clear();
+    refs.undo(attr);
+    st->deferred_release.clear();
     if (hr < 0) return hr;
 
     /* Marshal VT_UNKNOWN via standard COM marshaling (never raw pointer bytes). */
-    for (auto &it : items) {
+    st->marshaled_live = true;
+    for (auto &it : st->items) {
         if (it.vt != VT_UNKNOWN) continue;
         static const co_marshal_t co_marshal = (co_marshal_t)tt_builtin_lookup("ole32", "CoMarshalInterface");
         if (!co_marshal) { hr = E_FAIL; break; }
         IStream_ *ms = tt_create_memory_stream();
         if (!ms) { hr = E_OUTOFMEMORY; break; }
+        refs.hold(ms);
         hr = co_marshal(ms, IID_IUnknown, it.unk.get(), 3 /* MSHCTX_INPROC */, nullptr, 0 /* MSHLFLAGS_NORMAL */);
         if (hr >= 0) {
             uint64_t end = 0;
@@ -1676,22 +1739,20 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
                 }
             }
         }
-        ms->Release();
+        refs.undo(ms);
         if (hr < 0) break;
     }
 
     if (hr >= 0) {
-        uint32_t hdr[2] = { MF_ATTR_STREAM_MAGIC, (uint32_t)items.size() };
+        uint32_t hdr[2] = { MF_ATTR_STREAM_MAGIC, (uint32_t)st->items.size() };
         hr = stm_write_all(stm, hdr, sizeof hdr);
-        for (size_t i = 0; i < items.size() && hr >= 0; i++) {
-            const auto &it = items[i];
+        for (size_t i = 0; i < st->items.size() && hr >= 0; i++) {
+            const auto &it = st->items[i];
             hr = stm_write_all(stm, &it.key, sizeof(GUID));
             if (hr >= 0) hr = stm_write_all(stm, &it.vt, sizeof(it.vt));
             if (hr >= 0 && !it.data.empty()) hr = stm_write_all(stm, it.data.data(), (ULONG)it.data.size());
         }
-    }
-    if (hr < 0) {
-        for (const auto &it : items) if (it.vt == VT_UNKNOWN && !it.data.empty()) release_marshaled_unk(it.data);
+        if (hr >= 0) st->marshaled_live = false;
     }
     return hr;
 }
@@ -1720,8 +1781,11 @@ static WINAPI HRESULT tt_MFDeserializeAttributesFromStream(IMFAttributes_ *attr,
         std::vector<BYTE> blob;
         tt::ComPtr<tt::IUnknown> unk;
     };
-    std::vector<DeserItem> items;
-    items.reserve(hdr[1]);
+    tt::CallRefs refs;
+    auto *items = new (std::nothrow) std::vector<DeserItem>();
+    if (!items) return E_OUTOFMEMORY;
+    refs.hold(items, [](void *p) { delete static_cast<std::vector<DeserItem> *>(p); });
+    items->reserve(hdr[1]);
     for (uint32_t i = 0; i < hdr[1] && hr >= 0; i++) {
         DeserItem it;
         hr = stm_read_all(stm, &it.key, sizeof it.key);
@@ -1773,13 +1837,14 @@ static WINAPI HRESULT tt_MFDeserializeAttributesFromStream(IMFAttributes_ *attr,
             if (!co_unmarshal) { hr = E_FAIL; break; }
             IStream_ *ms = tt_create_memory_stream();
             if (!ms) { hr = E_OUTOFMEMORY; break; }
+            refs.hold(ms);
             hr = stm_write_all(ms, mb.data(), cb);
             tt::IUnknown *u = nullptr;
             if (hr >= 0) {
                 ms->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
                 hr = co_unmarshal(ms, IID_IUnknown, (void **)&u);
             }
-            ms->Release();
+            refs.undo(ms);
             if (hr >= 0) it.unk = tt::ComPtr<tt::IUnknown>(u);
             break;
         }
@@ -1787,16 +1852,17 @@ static WINAPI HRESULT tt_MFDeserializeAttributesFromStream(IMFAttributes_ *attr,
             hr = E_FAIL;
             break;
         }
-        if (hr >= 0) items.push_back(std::move(it));
+        if (hr >= 0) items->push_back(std::move(it));
     }
     if (hr < 0) return hr;
 
     { tt::AppCall app; hr = attr->LockStore(); }
     if (hr < 0) return hr;
+    refs.hold(attr, [](void *p) { tt::AppCall app; static_cast<IMFAttributes_ *>(p)->UnlockStore(); });
     {
         tt::AppCall app;
         attr->DeleteAllItems();
-        for (const auto &it : items) {
+        for (const auto &it : *items) {
             switch (it.vt) {
             case VT_UI4: hr = attr->SetUINT32(it.key, it.u32); break;
             case VT_UI8: hr = attr->SetUINT64(it.key, it.u64); break;
@@ -1808,8 +1874,8 @@ static WINAPI HRESULT tt_MFDeserializeAttributesFromStream(IMFAttributes_ *attr,
             }
             if (hr < 0) break;
         }
-        attr->UnlockStore();
     }
+    refs.undo(attr);
     return hr;
 }
 
@@ -2367,17 +2433,19 @@ public:
         if (!hEvent || hEvent == INVALID_HANDLE_VALUE) return E_INVALIDARG;
         UINT64 val;
         { tt::ScopedLock l(lock_); val = release_val_; }
+        tt::CallRefs refs;
         AddRef();
-        HRESULT hr = d3d12_fence_set_event(release_fence_, val, hEvent);
-        Release();
-        return hr;
+        refs.hold(this);
+        return d3d12_fence_set_event(release_fence_, val, hEvent);
     }
     HRESULT WINAPI Reset() override
     {
+        tt::CallRefs refs;
         AddRef();
+        refs.hold(this);
         UINT64 rcomp = d3d12_fence_completed(ready_fence_);
         UINT64 relcomp = d3d12_fence_completed(release_fence_);
-        if (rcomp == ~(UINT64)0 || relcomp == ~(UINT64)0) { Release(); return (HRESULT)0x887A0005; }   /* DXGI_ERROR_DEVICE_REMOVED */
+        if (rcomp == ~(UINT64)0 || relcomp == ~(UINT64)0) return (HRESULT)0x887A0005;   /* DXGI_ERROR_DEVICE_REMOVED */
         {
             tt::ScopedLock l(lock_);
             if (ready_enqueued_ || rcomp >= ready_val_) {
@@ -2387,7 +2455,6 @@ public:
             if (relcomp > release_val_) release_val_ = relcomp;
             if (relcomp > release_next_) release_next_ = relcomp;
         }
-        Release();
         return S_OK;
     }
 };
@@ -2401,13 +2468,14 @@ HRESULT WINAPI D3D12SyncCommands::EnqueueResourceReady(void *producer_queue)
     if (!tt_probe_com_slots(producer_queue, { 14 }, false)) return E_INVALIDARG;
     UINT64 val;
     { tt::ScopedLock l(o_->lock_); val = o_->ready_val_; }
+    tt::CallRefs refs;
     o_->AddRef();
+    refs.hold(o_);
     HRESULT hr = d3d12_queue_signal(producer_queue, o_->ready_fence_, val);
     if (hr >= 0) {
         tt::ScopedLock l(o_->lock_);
         if (o_->ready_val_ == val) o_->ready_enqueued_ = true;
     }
-    o_->Release();
     return hr;
 }
 HRESULT WINAPI D3D12SyncCommands::EnqueueResourceReadyWait(void *consumer_queue)
@@ -2416,20 +2484,20 @@ HRESULT WINAPI D3D12SyncCommands::EnqueueResourceReadyWait(void *consumer_queue)
     if (!tt_probe_com_slots(consumer_queue, { 15 }, false)) return E_INVALIDARG;
     UINT64 val;
     { tt::ScopedLock l(o_->lock_); val = o_->ready_val_; }
+    tt::CallRefs refs;
     o_->AddRef();
-    HRESULT hr = d3d12_queue_wait(consumer_queue, o_->ready_fence_, val);
-    o_->Release();
-    return hr;
+    refs.hold(o_);
+    return d3d12_queue_wait(consumer_queue, o_->ready_fence_, val);
 }
 HRESULT WINAPI D3D12SyncCommands::SignalEventOnResourceReady(HANDLE hEvent)
 {
     if (!hEvent || hEvent == INVALID_HANDLE_VALUE) return E_INVALIDARG;
     UINT64 val;
     { tt::ScopedLock l(o_->lock_); val = o_->ready_val_; }
+    tt::CallRefs refs;
     o_->AddRef();
-    HRESULT hr = d3d12_fence_set_event(o_->ready_fence_, val, hEvent);
-    o_->Release();
-    return hr;
+    refs.hold(o_);
+    return d3d12_fence_set_event(o_->ready_fence_, val, hEvent);
 }
 HRESULT WINAPI D3D12SyncCommands::EnqueueResourceRelease(void *consumer_queue)
 {
@@ -2437,50 +2505,52 @@ HRESULT WINAPI D3D12SyncCommands::EnqueueResourceRelease(void *consumer_queue)
     if (!tt_probe_com_slots(consumer_queue, { 14 }, false)) return E_INVALIDARG;
     UINT64 next;
     { tt::ScopedLock l(o_->lock_); next = ++o_->release_next_; }
+    tt::CallRefs refs;
     o_->AddRef();
+    refs.hold(o_);
     HRESULT hr = d3d12_queue_signal(consumer_queue, o_->release_fence_, next);
     if (hr >= 0) {
         tt::ScopedLock l(o_->lock_);
         if (next > o_->release_val_) o_->release_val_ = next;
     }
-    o_->Release();
     return hr;
 }
 }   /* namespace */
 
 static WINAPI HRESULT tt_MFCreateD3D12SynchronizationObject(tt::IUnknown *device, const GUID *riid, void **out)
 {
+    if (out && !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     if (out) *out = nullptr;
     if (!device) return E_INVALIDARG;
-    if (!out || !riid) return E_POINTER;
+    if (!out || !riid || !tt_mem_readable(riid, sizeof(GUID))) return E_POINTER;
+    GUID iid = {};
+    if (!tt_peek_copy(&iid, riid, sizeof(iid))) return E_POINTER;
     if (!tt_probe_com_iface(device, 3, true)) return E_INVALIDARG;
+    tt::CallRefs refs;
     void *d3d12_dev = nullptr;
     HRESULT hr;
     { tt::AppCall app; hr = device->QueryInterface(IID_ID3D12Device, &d3d12_dev); }
     if (hr < 0 || !d3d12_dev) return hr < 0 ? hr : E_NOINTERFACE;
-    if (!tt_probe_com_slots(d3d12_dev, { 36 }, false)) {
-        tt::com_release_safe(tt_d3d::unk(d3d12_dev));
-        return E_INVALIDARG;
-    }
+    refs.hold(d3d12_dev, [](void *p) { tt::com_release_safe(tt_d3d::unk(p)); });
+    if (!tt_probe_com_slots(d3d12_dev, { 36 }, false)) return E_INVALIDARG;
     void *ready_fence = nullptr, *release_fence = nullptr;
     hr = d3d12_create_fence(d3d12_dev, 0, 0, &ready_fence);
-    if (hr >= 0) hr = d3d12_create_fence(d3d12_dev, 0, 0, &release_fence);
+    if (ready_fence) refs.hold(ready_fence, [](void *p) { tt::com_release_safe(tt_d3d::unk(p)); });
+    if (hr >= 0) {
+        hr = d3d12_create_fence(d3d12_dev, 0, 0, &release_fence);
+        if (release_fence) refs.hold(release_fence, [](void *p) { tt::com_release_safe(tt_d3d::unk(p)); });
+    }
     if (hr < 0 || !ready_fence || !release_fence ||
         !tt_probe_com_slots(ready_fence, { 8, 9 }, false) ||
         !tt_probe_com_slots(release_fence, { 8, 9 }, false)) {
-        if (ready_fence) tt::com_release_safe(tt_d3d::unk(ready_fence));
-        if (release_fence) tt::com_release_safe(tt_d3d::unk(release_fence));
-        tt::com_release_safe(tt_d3d::unk(d3d12_dev));
         return hr < 0 ? hr : E_FAIL;
     }
     D3D12SyncObject *obj = new (std::nothrow) D3D12SyncObject(d3d12_dev, ready_fence, release_fence);
-    if (!obj) {
-        tt::com_release_safe(tt_d3d::unk(ready_fence));
-        tt::com_release_safe(tt_d3d::unk(release_fence));
-        tt::com_release_safe(tt_d3d::unk(d3d12_dev));
-        return E_OUTOFMEMORY;
-    }
-    hr = obj->QueryInterface(*riid, out);
+    if (!obj) return E_OUTOFMEMORY;
+    refs.give(release_fence);
+    refs.give(ready_fence);
+    refs.give(d3d12_dev);
+    hr = obj->QueryInterface(iid, out);
     obj->Release();
     return hr;
 }
