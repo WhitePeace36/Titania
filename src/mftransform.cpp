@@ -2960,7 +2960,7 @@ public:
                 } else {
                     HRESULT chr;
                     { tt::AppCall app; chr = sample->ConvertToContiguousBuffer(&b); }
-                    if (chr < 0 || !b || !tt_probe_com_iface(b, 6, true)) {
+                    if (chr < 0 || !b || !tt_probe_com_iface(b, 5, true)) {
                         tt::com_release_safe(b);
                         hr = E_INVALIDARG;
                     } else {
@@ -3025,6 +3025,7 @@ public:
         if (bufs[0].dwStreamID) return MF_E_INVALIDSTREAMNUMBER;
         bufs[0].dwStatus = 0;
         IMFSample_ *dst = bufs[0].pSample;
+        if (dst && !tt_probe_com_iface(dst, 42, true)) return E_INVALIDARG;
         tt::CallRefs refs;
         HRESULT res = S_OK;
         if (info_->video) {
@@ -3042,11 +3043,16 @@ public:
             BYTE *dst_scan0 = nullptr, *dst_2d_start = nullptr; LONG dst_pitch = 0; DWORD dst_2d_cap = 0;
             bool dst_2d_has_bounds = false;
             bool use_2d_dst = false;
-            if (dst && (is_videoproc() || is_h264dec() || is_wmvdec()) && dst->GetBufferByIndex(0, &dst_buf) >= 0 && dst_buf) {
-                refs.hold(dst_buf);
-                if (lock_2d_buf(dst_buf, 3 /* LOCK_READWRITE */, refs, &dst_2d, &dst_scan0, &dst_pitch, &dst_2d_has_bounds, &dst_2d_start, &dst_2d_cap)) {
-                    if (dst_scan0 && dst_pitch != 0) use_2d_dst = true;
-                    else refs.undo(dst_2d);
+            if (dst && (is_videoproc() || is_h264dec() || is_wmvdec())) {
+                HRESULT ghr;
+                { tt::AppCall app; ghr = dst->GetBufferByIndex(0, &dst_buf); }
+                if (ghr >= 0 && dst_buf) {
+                    if (!tt_probe_com_iface(dst_buf, 5, true)) { tt::com_release_safe(dst_buf); return E_INVALIDARG; }
+                    refs.hold(dst_buf);
+                    if (lock_2d_buf(dst_buf, 3 /* LOCK_READWRITE */, refs, &dst_2d, &dst_scan0, &dst_pitch, &dst_2d_has_bounds, &dst_2d_start, &dst_2d_cap)) {
+                        if (dst_scan0 && dst_pitch != 0) use_2d_dst = true;
+                        else refs.undo(dst_2d);
+                    }
                 }
             }
             IMFSample_ *s = nullptr;
@@ -4780,7 +4786,8 @@ public:
             }
         }
         if (existing) {
-            HRESULT hr = static_cast<IMFTransform_ *>(existing->p)->QueryInterface(iid, out);
+            HRESULT hr = E_NOINTERFACE;
+            if (tt_probe_com_iface(existing->p, 3, true)) { tt::AppCall app; hr = static_cast<IMFTransform_ *>(existing->p)->QueryInterface(iid, out); }
             existing->unpin();
             return hr;
         }
@@ -4788,11 +4795,13 @@ public:
         HRESULT hr;
         if (factory) {
             IClassFactory_mft *cf = nullptr;
-            hr = factory->p->QueryInterface(IID_IClassFactory, (void **)&cf);
+            if (tt_probe_com_iface(factory->p, 3, true)) { tt::AppCall app; hr = factory->p->QueryInterface(IID_IClassFactory, (void **)&cf); }
+            else hr = E_NOINTERFACE;
             factory->unpin();
             if (hr >= 0 && cf) {
-                hr = cf->CreateInstance(nullptr, IID_IMFTransform, (void **)&created);
-                cf->Release();
+                if (tt_probe_com_iface(cf, 4, true)) { tt::AppCall app; hr = cf->CreateInstance(nullptr, IID_IMFTransform, (void **)&created); }
+                else hr = E_INVALIDARG;
+                tt::com_release_safe(cf);
             } else if (hr >= 0) {
                 hr = E_NOINTERFACE;
             }
@@ -4801,8 +4810,9 @@ public:
             if (hr < 0) hr = tt_co_create_inproc(clsid, IID_IMFTransform, (void **)&created);   /* an application's MFT registered in the registry */
         }
         if (hr < 0 || !created) return hr < 0 ? hr : E_FAIL;
+        if (!tt_probe_com_iface(created, 3, true)) { tt::com_release_safe(created); return E_INVALIDARG; }
         MftBox *nb = new (std::nothrow) MftBox(created);
-        if (!nb) { created->Release(); return E_OUTOFMEMORY; }
+        if (!nb) { tt::com_release_safe(created); return E_OUTOFMEMORY; }
         MftBox *use = nullptr, *discard = nullptr;
         {
             tt::ScopedLock l(lock_);
@@ -4810,7 +4820,7 @@ public:
             else { use = object_; use->pin(); discard = nb; }
         }
         if (discard) discard->unpin();
-        hr = static_cast<IMFTransform_ *>(use->p)->QueryInterface(iid, out);
+        { tt::AppCall app; hr = static_cast<IMFTransform_ *>(use->p)->QueryInterface(iid, out); }
         use->unpin();
         return hr;
     }
@@ -4820,7 +4830,12 @@ public:
         { tt::ScopedLock l(lock_); obj = object_; object_ = nullptr; }
         if (obj) {
             IMFShutdown_ *sd = nullptr;
-            if (obj->p->QueryInterface(IID_IMFShutdown, (void **)&sd) >= 0 && sd) { sd->Shutdown(); sd->Release(); }
+            HRESULT qhr = E_NOINTERFACE;
+            if (tt_probe_com_iface(obj->p, 3, true)) { tt::AppCall app; qhr = obj->p->QueryInterface(IID_IMFShutdown, (void **)&sd); }
+            if (qhr >= 0 && sd) {
+                if (tt_probe_com_iface(sd, 4, true)) { tt::AppCall app; sd->Shutdown(); }
+                tt::com_release_safe(sd);
+            }
             obj->unpin();
         }
         return S_OK;

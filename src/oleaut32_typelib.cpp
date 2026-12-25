@@ -1849,11 +1849,16 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
     }
     if (id >= 0 && (f->flags & 1 /* FUNCFLAG_FRESTRICTED */)) return DISP_E_MEMBERNOTFOUND;
     if (ti->kind == TKIND_DISPATCH || f->funckind == FUNC_DISPATCH) {   /* a dispinterface: through the object's IDispatch */
+        if (!inst || !tt_probe_com_iface(inst, 3, true)) return DISP_E_MEMBERNOTFOUND;
         IDispatch *d = nullptr;
-        if (((tt::IUnknown *)inst)->QueryInterface(IID_IDispatch_, (void **)&d) < 0 || !d) return DISP_E_MEMBERNOTFOUND;
+        HRESULT qhr;
+        { tt::AppCall app; qhr = ((tt::IUnknown *)inst)->QueryInterface(IID_IDispatch_, (void **)&d); }
+        if (qhr < 0 || !d) return DISP_E_MEMBERNOTFOUND;
+        if (!tt_probe_com_iface(d, 7, true)) { tt::com_release_safe(d); return E_INVALIDARG; }
         static const GUID null_iid{};
-        HRESULT hr = d->Invoke(id, null_iid, 0, wflags, dp, res, ei, argerr);
-        d->Release();
+        HRESULT hr;
+        { tt::AppCall app; hr = d->Invoke(id, null_iid, 0, wflags, dp, res, ei, argerr); }
+        tt::com_release_safe(d);
         return hr;
     }
     if (ti->kind != TKIND_INTERFACE || (f->funckind != FUNC_PUREVIRTUAL && f->funckind != FUNC_VIRTUAL)) return DISP_E_MEMBERNOTFOUND;
@@ -1883,14 +1888,25 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
             HRESULT ghr = invoke(inst, id, INVOKE_PROPERTYGET, &empty_dp, &obj, ei, nullptr);
             if (ghr < 0) { tt_VariantClear(&obj); return ghr; }
             IDispatch *sub = nullptr;
-            if (obj.vt == VT_DISPATCH && obj.pdispVal) { sub = obj.pdispVal; sub->AddRef(); }
-            else if (obj.vt == VT_UNKNOWN && obj.punkVal) obj.punkVal->QueryInterface(IID_IDispatch_, (void **)&sub);
+            if (obj.vt == VT_DISPATCH && obj.pdispVal) {
+                if (tt_probe_com_iface(obj.pdispVal, 7, true)) {
+                    sub = obj.pdispVal;
+                    { tt::AppCall app; sub->AddRef(); }
+                }
+            } else if (obj.vt == VT_UNKNOWN && obj.punkVal) {
+                if (tt_probe_com_iface(obj.punkVal, 3, true)) {
+                    tt::AppCall app;
+                    obj.punkVal->QueryInterface(IID_IDispatch_, (void **)&sub);
+                }
+            }
             tt_VariantClear(&obj);
             if (!sub) return DISP_E_NOTACOLLECTION;
+            if (!tt_probe_com_iface(sub, 7, true)) { tt::com_release_safe(sub); return E_INVALIDARG; }
             static const GUID null_iid{};
             LCID call_lcid = ti->lib && ti->lib->L.lcid ? ti->lib->L.lcid : 0;
-            HRESULT dhr = sub->Invoke(0 /* DISPID_VALUE */, null_iid, call_lcid, wflags, dp, res, ei, argerr);
-            sub->Release();
+            HRESULT dhr;
+            { tt::AppCall app; dhr = sub->Invoke(0 /* DISPID_VALUE */, null_iid, call_lcid, wflags, dp, res, ei, argerr); }
+            tt::com_release_safe(sub);
             return dhr;
         }
         return DISP_E_BADPARAMCOUNT;

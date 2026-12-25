@@ -157,7 +157,10 @@ public:
         { tt::ScopedLock l(lock_); snap = types_; }
         for (const auto &t : snap) {
             DWORD f = 0;
-            if (t.get()->IsEqual(type, &f) >= 0 && (f & 7) == 7) return S_OK;   /* major type, subtype and format data */
+            if (!tt_probe_com_iface(t.get(), 36, true)) continue;
+            HRESULT ehr;
+            { tt::AppCall app; ehr = t.get()->IsEqual(type, &f); }
+            if (ehr >= 0 && (f & 7) == 7) return S_OK;   /* major type, subtype and format data */
         }
         return MF_E_INVALIDMEDIATYPE;
     }
@@ -178,7 +181,7 @@ public:
     HRESULT WINAPI SetCurrentMediaType(IMFMediaType_ *type) override
     {
         if (!type) return E_POINTER;
-        if (!tt_probe_com_iface(type, 3, true)) return E_INVALIDARG;
+        if (!tt_probe_com_iface(type, 11, true)) return E_INVALIDARG;
         ComRef<IMFMediaType_> next, old;
         if (!ComRef<IMFMediaType_>::retain(type, next)) return E_OUTOFMEMORY;
         {
@@ -210,6 +213,8 @@ public:
             snap = current_ ? current_ : (types_.empty() ? ComRef<IMFMediaType_>() : types_[0]);
         }
         if (!snap) return MF_E_ATTRIBUTENOTFOUND;
+        if (!tt_probe_com_iface(snap.get(), 11, true)) return E_INVALIDARG;
+        tt::AppCall app;
         return snap.get()->GetGUID(MF_MT_MAJOR_TYPE, major);
     }
 };
@@ -290,7 +295,7 @@ HRESULT tt_mf_create_stream_descriptor(DWORD id, DWORD n, IMFMediaType_ **types,
     size_t arr_bytes = 0;
     if (!tt::checked_mul((size_t)n, sizeof(void *), &arr_bytes) || !tt_mem_readable(types, arr_bytes))
         return E_INVALIDARG;
-    for (DWORD i = 0; i < n; i++) if (!tt_probe_com_iface(types[i], 3, true)) return E_INVALIDARG;
+    for (DWORD i = 0; i < n; i++) if (!tt_probe_com_iface(types[i], 11, true)) return E_INVALIDARG;
     *out = new StreamDescriptor(id, n, types);
     return S_OK;
 }

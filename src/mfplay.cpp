@@ -715,8 +715,11 @@ HRESULT try_open_wave_source(IMFByteStream_ *bs, IMFMediaSource_ **out)
     if (!bs || !out) return E_INVALIDARG;
     *out = nullptr;
     QWORD len = 0;
-    if (bs->GetLength(&len) < 0 || len < 44) return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
-    if (bs->SetCurrentPosition(0) < 0) return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+    HRESULT bhr;
+    { tt::AppCall app; bhr = bs->GetLength(&len); }
+    if (bhr < 0 || len < 44) return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+    { tt::AppCall app; bhr = bs->SetCurrentPosition(0); }
+    if (bhr < 0) return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
     uint8_t riff[12];
     if (bs_read_exact(bs, riff, 12) < 0) return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
     if (memcmp(riff, "RIFF", 4) || memcmp(riff + 8, "WAVE", 4)) return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
@@ -727,7 +730,8 @@ HRESULT try_open_wave_source(IMFByteStream_ *bs, IMFMediaSource_ **out)
     QWORD data_off = 0, data_size = 0;
     QWORD pos = 12;
     while (len >= 8 && pos <= len - 8) {
-        if (bs->SetCurrentPosition(pos) < 0) break;
+        { tt::AppCall app; bhr = bs->SetCurrentPosition(pos); }
+        if (bhr < 0) break;
         uint8_t chdr[8];
         if (bs_read_exact(bs, chdr, 8) < 0) break;
         DWORD csz = read_le32(chdr + 4);
@@ -1061,7 +1065,7 @@ public:
 
     static void release_cmd(Cmd &c)
     {
-        if (c.obj) { c.obj->Release(); c.obj = nullptr; }
+        if (c.obj) { tt::com_release_safe(c.obj); c.obj = nullptr; }
         if (c.item) { c.item->Release(); c.item = nullptr; }
         if (c.ev) { c.ev->Release(); c.ev = nullptr; }
     }
@@ -1209,12 +1213,25 @@ public:
         *out_src = nullptr;
         if (obj) {
             /* 1. Already an IMFMediaSource */
-            if (obj->QueryInterface(IID_IMFMediaSource, (void **)out_src) >= 0 && *out_src)
+            HRESULT qhr;
+            { tt::AppCall app; qhr = obj->QueryInterface(IID_IMFMediaSource, (void **)out_src); }
+            if (qhr >= 0 && *out_src) {
+                if (!tt_probe_com_iface(*out_src, 13, true)) {
+                    tt::com_release_safe(*out_src);
+                    *out_src = nullptr;
+                    return E_INVALIDARG;
+                }
                 return S_OK;
+            }
             /* 2. IMFByteStream via IMFSourceResolver */
             IMFByteStream_ *bs = nullptr;
-            if (obj->QueryInterface(IID_IMFByteStream, (void **)&bs) < 0 || !bs)
+            { tt::AppCall app; qhr = obj->QueryInterface(IID_IMFByteStream, (void **)&bs); }
+            if (qhr < 0 || !bs)
                 return E_INVALIDARG;
+            if (!tt_probe_com_iface(bs, 10, true)) {
+                tt::com_release_safe(bs);
+                return E_INVALIDARG;
+            }
             IMFSourceResolver_ *res = nullptr;
             HRESULT hr = mfapi<HRESULT (WINAPI *)(IMFSourceResolver_ **)>("mfplat", "MFCreateSourceResolver")(&res);
             if (hr >= 0 && res) {
@@ -1223,15 +1240,24 @@ public:
                 hr = res->CreateObjectFromByteStream(bs, nullptr, 1u /* MF_RESOLUTION_MEDIASOURCE */, nullptr, &type, &unk);
                 res->Release();
                 if (hr >= 0 && unk) {
-                    hr = unk->QueryInterface(IID_IMFMediaSource, (void **)out_src);
-                    unk->Release();
+                    if (tt_probe_com_iface(unk, 3, true)) {
+                        { tt::AppCall app; hr = unk->QueryInterface(IID_IMFMediaSource, (void **)out_src); }
+                    } else {
+                        hr = E_INVALIDARG;
+                    }
+                    tt::com_release_safe(unk);
+                    if (hr >= 0 && *out_src && !tt_probe_com_iface(*out_src, 13, true)) {
+                        tt::com_release_safe(*out_src);
+                        *out_src = nullptr;
+                        hr = E_INVALIDARG;
+                    }
                 }
             }
             if (hr == MF_E_UNSUPPORTED_BYTESTREAM_TYPE) {
                 HRESULT whr = try_open_wave_source(bs, out_src);
                 if (whr >= 0) hr = S_OK;
             }
-            bs->Release();
+            tt::com_release_safe(bs);
             return hr;
         }
 
@@ -1266,15 +1292,16 @@ public:
         HRESULT hr = resolve_source(url, obj, &src);
         if (hr < 0 || !src) return hr < 0 ? hr : E_FAIL;
         IMFPresentationDescriptor_ *pd = nullptr;
-        hr = src->CreatePresentationDescriptor(&pd);
-        if (hr < 0 || !pd) {
-            src->Shutdown();
-            src->Release();
-            return hr < 0 ? hr : E_FAIL;
+        { tt::AppCall app; hr = src->CreatePresentationDescriptor(&pd); }
+        if (hr < 0 || !pd || !tt_probe_com_iface(pd, 35, true)) {
+            if (pd) tt::com_release_safe(pd);
+            { tt::AppCall app; src->Shutdown(); }
+            tt::com_release_safe(src);
+            return hr < 0 ? hr : (pd ? E_INVALIDARG : E_FAIL);
         }
         *out = new MediaItem(this, url, obj, src, pd, user_data);
-        pd->Release();
-        src->Release();
+        tt::com_release_safe(pd);
+        tt::com_release_safe(src);
         return S_OK;
     }
 
@@ -1316,7 +1343,7 @@ public:
         clk.reset();
         if (s) { s.get()->Shutdown(); s.reset(); }
         if (old_item) old_item->Release();
-        for (auto &e : old_effects) if (e.effect) e.effect->Release();
+        for (auto &e : old_effects) if (e.effect) tt::com_release_safe(e.effect);
     }
 
     void apply_audio_controls()
@@ -1422,10 +1449,16 @@ public:
             tt::IUnknown *sink_obj = nullptr;
             if (i < custom_sinks.size() && custom_sinks[i]) {
                 IMFMediaSink_ *ms = nullptr;
-                if (custom_sinks[i].get()->QueryInterface(IID_IMFMediaSink, (void **)&ms) >= 0 && ms) {
-                    IMFStreamSink_ *ss = nullptr;
-                    if (ms->GetStreamSinkByIndex(0, &ss) >= 0 && ss) sink_obj = ss;
-                    ms->Release();
+                HRESULT qhr;
+                { tt::AppCall app; qhr = custom_sinks[i].get()->QueryInterface(IID_IMFMediaSink, (void **)&ms); }
+                if (qhr >= 0 && ms) {
+                    if (tt_probe_com_iface(ms, 8, true)) {
+                        IMFStreamSink_ *ss = nullptr;
+                        HRESULT shr;
+                        { tt::AppCall app; shr = ms->GetStreamSinkByIndex(0, &ss); }
+                        if (shr >= 0 && ss) sink_obj = ss;
+                    }
+                    tt::com_release_safe(ms);
                 }
                 if (!sink_obj) sink_obj = custom_sinks[i].export_ref();
             } else if (guid_eq(major, MFMediaType_Audio) && !got_audio) {
@@ -2519,7 +2552,7 @@ public:
             if (shutdown_) return MF_E_SHUTDOWN;
             drop.swap(effects_);
         }
-        for (auto &e : drop) if (e.effect) e.effect->Release();
+        for (auto &e : drop) if (e.effect) tt::com_release_safe(e.effect);
         return S_OK;
     }
     HRESULT WINAPI Shutdown() override
@@ -2672,43 +2705,64 @@ MediaItem::MediaItem(MediaPlayer *p, const WCHAR *url, tt::IUnknown *orig_obj, I
     ComRef<IMFPresentationDescriptor_>::retain(pd, pd_);
 
     DWORD caps = 0;
-    if (source_ && source_.get()->GetCharacteristics(&caps) >= 0)
-        characteristics_ = caps & (MFP_MEDIAITEM_IS_LIVE_ | MFP_MEDIAITEM_CAN_SEEK_ | MFP_MEDIAITEM_CAN_PAUSE_ | MFP_MEDIAITEM_HAS_SLOW_SEEK_);
+    if (source_) {
+        HRESULT chr;
+        { tt::AppCall app; chr = source_.get()->GetCharacteristics(&caps); }
+        if (chr >= 0)
+            characteristics_ = caps & (MFP_MEDIAITEM_IS_LIVE_ | MFP_MEDIAITEM_CAN_SEEK_ | MFP_MEDIAITEM_CAN_PAUSE_ | MFP_MEDIAITEM_HAS_SLOW_SEEK_);
+    }
 
     ULONGLONG dur = 0;
-    if (pd_ && pd_.get()->GetUINT64(MF_PD_DURATION, &dur) >= 0) {
-        duration_ = (LONGLONG)dur;
+    if (pd_) {
+        HRESULT dhr;
+        { tt::AppCall app; dhr = pd_.get()->GetUINT64(MF_PD_DURATION, &dur); }
+        if (dhr >= 0) duration_ = (LONGLONG)dur;
     }
 
     DWORD n = 0;
-    if (pd_ && pd_.get()->GetStreamDescriptorCount(&n) >= 0) {
+    HRESULT nhr = E_FAIL;
+    if (pd_) { tt::AppCall app; nhr = pd_.get()->GetStreamDescriptorCount(&n); }
+    if (pd_ && nhr >= 0) {
         stream_sinks_.resize(n);
         for (DWORD i = 0; i < n; i++) {
             BOOL sel = FALSE;
             IMFStreamDescriptor_ *sd = nullptr;
-            if (pd_.get()->GetStreamDescriptorByIndex(i, &sel, &sd) < 0 || !sd) continue;
+            HRESULT shr;
+            { tt::AppCall app; shr = pd_.get()->GetStreamDescriptorByIndex(i, &sel, &sd); }
+            if (shr < 0 || !sd) continue;
+            if (!tt_probe_com_iface(sd, 35, true)) { tt::com_release_safe(sd); continue; }
             IMFMediaTypeHandler_ *th = nullptr;
-            if (sd->GetMediaTypeHandler(&th) >= 0 && th) {
-                GUID major = {};
-                if (th->GetMajorType(&major) >= 0 && guid_eq(major, MFMediaType_Video) && !vw_) {
-                    IMFMediaType_ *mt = nullptr;
-                    if (th->GetCurrentMediaType(&mt) < 0) th->GetMediaTypeByIndex(0, &mt);
-                    if (mt) {
-                        ULONGLONG fs = 0, par = 0;
-                        if (mt->GetUINT64(MF_MT_FRAME_SIZE, &fs) >= 0) {
-                            vw_ = (UINT)(fs >> 32);
-                            vh_ = (UINT)fs;
+            { tt::AppCall app; shr = sd->GetMediaTypeHandler(&th); }
+            if (shr >= 0 && th) {
+                if (tt_probe_com_iface(th, 9, true)) {
+                    GUID major = {};
+                    { tt::AppCall app; shr = th->GetMajorType(&major); }
+                    if (shr >= 0 && guid_eq(major, MFMediaType_Video) && !vw_) {
+                        IMFMediaType_ *mt = nullptr;
+                        { tt::AppCall app; shr = th->GetCurrentMediaType(&mt); }
+                        if (shr < 0) { tt::AppCall app; th->GetMediaTypeByIndex(0, &mt); }
+                        if (mt) {
+                            if (tt_probe_com_iface(mt, 11, true)) {
+                                ULONGLONG fs = 0, par = 0;
+                                HRESULT fhr, phr;
+                                { tt::AppCall app; fhr = mt->GetUINT64(MF_MT_FRAME_SIZE, &fs); }
+                                if (fhr >= 0) {
+                                    vw_ = (UINT)(fs >> 32);
+                                    vh_ = (UINT)fs;
+                                }
+                                { tt::AppCall app; phr = mt->GetUINT64(MF_MT_PIXEL_ASPECT_RATIO, &par); }
+                                if (phr >= 0 && (UINT)par && (UINT)(par >> 32)) {
+                                    par_n_ = (UINT)(par >> 32);
+                                    par_d_ = (UINT)par;
+                                }
+                            }
+                            tt::com_release_safe(mt);
                         }
-                        if (mt->GetUINT64(MF_MT_PIXEL_ASPECT_RATIO, &par) >= 0 && (UINT)par && (UINT)(par >> 32)) {
-                            par_n_ = (UINT)(par >> 32);
-                            par_d_ = (UINT)par;
-                        }
-                        mt->Release();
                     }
                 }
-                th->Release();
+                tt::com_release_safe(th);
             }
-            sd->Release();
+            tt::com_release_safe(sd);
         }
     }
     tt::ScopedLock l(media_item_live_lock);
@@ -2726,12 +2780,14 @@ MediaItem::~MediaItem()
         bool caller_source = false;
         if (orig_obj_) {
             IMFMediaSource_ *ms = nullptr;
-            if (orig_obj_.get()->QueryInterface(IID_IMFMediaSource, (void **)&ms) >= 0 && ms) {
+            HRESULT qhr;
+            { tt::AppCall app; qhr = orig_obj_.get()->QueryInterface(IID_IMFMediaSource, (void **)&ms); }
+            if (qhr >= 0 && ms) {
                 caller_source = (ms == source_.get());
-                ms->Release();
+                tt::com_release_safe(ms);
             }
         }
-        if (!caller_source) source_.get()->Shutdown();
+        if (!caller_source) { tt::AppCall app; source_.get()->Shutdown(); }
         source_.reset();
     }
     orig_obj_.reset();

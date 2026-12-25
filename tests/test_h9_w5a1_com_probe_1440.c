@@ -369,9 +369,14 @@ static void test_mf(HMODULE ole32)
     typedef HRESULT (WINAPI *pMFShutdown)(void);
     ((pMFStartup)GetProcAddress(mfplat, "MFStartup"))(0x00020070u, 0);
 
-    GuardedIface trunc3, trunc2;
+    GuardedIface trunc3, trunc2, trunc9, trunc10, trunc12, trunc16, trunc42;
     init_guarded(&trunc3, 3, -1);
     init_guarded(&trunc2, 2, -1);
+    init_guarded(&trunc9, 9, -1);
+    init_guarded(&trunc10, 10, -1);
+    init_guarded(&trunc12, 12, -1);
+    init_guarded(&trunc16, 16, -1);
+    init_guarded(&trunc42, 42, -1);
 
     /* 1. mf_ext_asf.cpp */
     typedef HRESULT (WINAPI *pCreateCI)(void **);
@@ -424,10 +429,41 @@ static void test_mf(HMODULE ole32)
         if (SUCCEEDED(VT(sink, 7, FnGetSS)(sink, 0, &ss)) && ss) {
             hr = VT(ss, 10, FnProcSmp)(ss, &trunc3.obj);
             CHECK(hr == E_INVALIDARG, "StreamSink::ProcessSample(trunc3) hr=0x%08lx", (unsigned long)hr);
+            /* Pin H9C-12 review #2: 42-slot IMFSample lacks slot 45 GetTotalLength */
+            hr = VT(ss, 10, FnProcSmp)(ss, &trunc42.obj);
+            CHECK(hr == E_INVALIDARG, "StreamSink::ProcessSample(trunc42) hr=0x%08lx", (unsigned long)hr);
             rel(ss);
         }
         VT(sink, 11, FnShut)(sink);
         rel(sink);
+    }
+    typedef HRESULT (WINAPI *pCreateMP4)(void *, void *, void *, void **);
+    pCreateMP4 fn_mp4 = (pCreateMP4)GetProcAddress(mf, "MFCreateMPEG4MediaSink");
+    if (fn_mp4) {
+        void *ms = NULL;
+        HRESULT hr = fn_mp4(&trunc16.obj, NULL, NULL, &ms);
+        CHECK(hr == E_INVALIDARG && ms == NULL, "MFCreateMPEG4MediaSink(bs=trunc16) hr=0x%08lx", (unsigned long)hr);
+        hr = fn_mp4(&trunc16.obj, &trunc10.obj, NULL, &ms);
+        CHECK(hr == E_INVALIDARG && ms == NULL, "MFCreateMPEG4MediaSink(video=trunc10) hr=0x%08lx", (unsigned long)hr);
+    }
+
+    /* 2b. mfreader.cpp: 12-slot IMFMediaSource lacks slot 12 Shutdown (review #1) */
+    typedef HRESULT (WINAPI *pCreateSRFromMS)(void *, void *, void **);
+    pCreateSRFromMS fn_srms = (pCreateSRFromMS)GetProcAddress(mfrw, "MFCreateSourceReaderFromMediaSource");
+    if (fn_srms) {
+        void *sr = NULL;
+        HRESULT hr = fn_srms(&trunc12.obj, NULL, &sr);
+        CHECK(hr == E_INVALIDARG && sr == NULL, "MFCreateSourceReaderFromMediaSource(trunc12) hr=0x%08lx", (unsigned long)hr);
+    }
+
+    /* 2c. mfsource.cpp: MFCreateStreamDescriptor with 10-slot IMFMediaType (review #4b) */
+    typedef HRESULT (WINAPI *pCreateSD)(DWORD, DWORD, void **, void **);
+    pCreateSD fn_sd = (pCreateSD)GetProcAddress(mfplat, "MFCreateStreamDescriptor");
+    if (fn_sd) {
+        void *mt_arr[1] = { &trunc10.obj };
+        void *sd = NULL;
+        HRESULT hr = fn_sd(0, 1, mt_arr, &sd);
+        CHECK(hr == E_INVALIDARG && sd == NULL, "MFCreateStreamDescriptor(trunc10) hr=0x%08lx", (unsigned long)hr);
     }
 
     /* 3. mfwriter.cpp */
@@ -437,6 +473,15 @@ static void test_mf(HMODULE ole32)
         void *w = NULL;
         HRESULT hr = fn_sw(L"C:\\test_1440.mp4", NULL, &trunc3.obj, &w);
         CHECK(hr == E_INVALIDARG, "MFCreateSinkWriterFromURL(attrs=trunc3) hr=0x%08lx", (unsigned long)hr);
+        hr = fn_sw(NULL, &trunc16.obj, NULL, &w);
+        CHECK(hr == E_INVALIDARG, "MFCreateSinkWriterFromURL(bs=trunc16) hr=0x%08lx", (unsigned long)hr);
+    }
+    typedef HRESULT (WINAPI *pCreateSWMS)(void *, void *, void **);
+    pCreateSWMS fn_swms = (pCreateSWMS)GetProcAddress(mfrw, "MFCreateSinkWriterFromMediaSink");
+    if (fn_swms) {
+        void *w = NULL;
+        HRESULT hr = fn_swms(&trunc9.obj, NULL, &w);
+        CHECK(hr == E_INVALIDARG && w == NULL, "MFCreateSinkWriterFromMediaSink(trunc9) hr=0x%08lx", (unsigned long)hr);
     }
 
     /* 4. mftransform.cpp */
@@ -499,6 +544,11 @@ static void test_mf(HMODULE ole32)
     }
 
     ((pMFShutdown)GetProcAddress(mfplat, "MFShutdown"))();
+    free_guarded(&trunc42);
+    free_guarded(&trunc16);
+    free_guarded(&trunc12);
+    free_guarded(&trunc10);
+    free_guarded(&trunc9);
     free_guarded(&trunc3);
     free_guarded(&trunc2);
 }

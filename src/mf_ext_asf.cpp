@@ -1778,20 +1778,22 @@ struct MuxSample {
 /* the bytes of a sample's buffers (ConvertToContiguousBuffer) */
 HRESULT sample_bytes(IMFSample_ *s, std::vector<uint8_t> *out, size_t max)
 {
+    if (!s || !tt_probe_com_iface(s, 42, true)) return E_INVALIDARG;
     IMFMediaBuffer_ *b = nullptr;
-    HRESULT hr = s->ConvertToContiguousBuffer(&b);
+    HRESULT hr;
+    { tt::AppCall app; hr = s->ConvertToContiguousBuffer(&b); }
     if (hr < 0) return hr;
-    if (!b) return E_UNEXPECTED_;
+    if (!b || !tt_probe_com_iface(b, 5, true)) { tt::com_release_safe(b); return E_UNEXPECTED_; }
     BYTE *data = nullptr;
     DWORD maxlen = 0, cur = 0;
-    hr = b->Lock(&data, &maxlen, &cur);
+    { tt::AppCall app; hr = b->Lock(&data, &maxlen, &cur); }
     if (hr >= 0) {
         if (cur > max) hr = MF_E_BUFFERTOOSMALL;
         else if (cur && (!data || !tt_mem_readable(data, cur))) hr = E_INVALIDARG;
         else out->assign(data, data + cur);
-        b->Unlock();
+        { tt::AppCall app; b->Unlock(); }
     }
-    b->Release();
+    tt::com_release_safe(b);
     return hr;
 }
 /* the replicated-data extension bytes of the stream's payload extensions (a sample blob attribute keyed by
@@ -1805,22 +1807,33 @@ size_t ext_bytes_len(const std::vector<PayloadExt> &exts)
 HRESULT extract_sample(IMFSample_ *s, WORD stream, LONGLONG adjust, const std::vector<PayloadExt> &exts, bool audio, MuxSample *out)
 {
     if (!s) return E_POINTER;
+    if (!tt_probe_com_iface(s, 42, true)) return E_INVALIDARG;
     LONGLONG t = 0;
-    if (s->GetSampleTime(&t) < 0) return MF_E_NO_SAMPLE_TIMESTAMP;
+    HRESULT thr;
+    { tt::AppCall app; thr = s->GetSampleTime(&t); }
+    if (thr < 0) return MF_E_NO_SAMPLE_TIMESTAMP;
     out->stream = stream;
     out->time = t + adjust;
-    if (s->GetSampleDuration(&out->duration) < 0) out->duration = 0;
+    HRESULT dhr;
+    { tt::AppCall app; dhr = s->GetSampleDuration(&out->duration); }
+    if (dhr < 0) out->duration = 0;
     UINT clean = 0;
-    out->key = audio || (s->GetUINT32(MFSampleExtension_CleanPoint, &clean) >= 0 && clean);
+    HRESULT chr = E_FAIL;
+    if (!audio) { tt::AppCall app; chr = s->GetUINT32(MFSampleExtension_CleanPoint, &clean); }
+    out->key = audio || (chr >= 0 && clean);
     HRESULT hr = sample_bytes(s, &out->data, 64u << 20);
     if (hr < 0) return hr;
     Out o;
     for (const PayloadExt &e : exts) {
         UINT size = 0;
         std::vector<uint8_t> blob;
-        if (s->GetBlobSize(e.id, &size) >= 0 && size && size <= 0xFFFF) {
+        HRESULT bshr;
+        { tt::AppCall app; bshr = s->GetBlobSize(e.id, &size); }
+        if (bshr >= 0 && size && size <= 0xFFFF) {
             blob.resize(size);
-            if (s->GetBlob(e.id, blob.data(), size, &size) < 0) blob.clear();
+            HRESULT bhr;
+            { tt::AppCall app; bhr = s->GetBlob(e.id, blob.data(), size, &size); }
+            if (bhr < 0) blob.clear();
             else blob.resize(size);
         }
         if (e.data_size == 0xFFFF) { o.u16((uint16_t)blob.size()); o.bytes(blob.data(), blob.size()); }
@@ -2386,14 +2399,16 @@ public:
     {
         if (!bss) return E_POINTER;
         if (n != 1 || !tt_mem_readable(bss, sizeof *bss) || !bss[0]) return E_INVALIDARG;
+        IMFByteStream_ *bs = bss[0];
+        if (!tt_probe_com_iface(bs, 10, true)) return E_INVALIDARG;
         {
             tt::ScopedLock l(lock_);
             if (!init_) return MF_E_NOT_INITIALIZED;
         }
-        IMFByteStream_ *bs = bss[0];
         QWORD len = 0, pos = 0;
-        HRESULT hr = bs->GetLength(&len);
-        if (hr >= 0) hr = bs->GetCurrentPosition(&pos);
+        HRESULT hr;
+        { tt::AppCall app; hr = bs->GetLength(&len); }
+        if (hr >= 0) { tt::AppCall app; hr = bs->GetCurrentPosition(&pos); }
         if (hr < 0) return hr;
         if (pos > len || len - pos > (64u << 20)) return MF_E_ASF_INVALIDDATA_;
         std::vector<uint8_t> data((size_t)(len - pos));
@@ -2401,7 +2416,7 @@ public:
         while (hr >= 0 && got < data.size()) {   /* the index objects, read unlocked */
             ULONG n_read = 0;
             ULONG want = (ULONG)(data.size() - got);
-            hr = bs->Read(data.data() + got, want, &n_read);
+            { tt::AppCall app; hr = bs->Read(data.data() + got, want, &n_read); }
             if (hr >= 0 && (!n_read || n_read > want)) break;
             got += n_read;
         }
@@ -2796,15 +2811,16 @@ class IndexerByteStream final : public tt::Com<IndexerByteStream, IMFByteStream_
     IMFByteStream_ *inner_;
     QWORD base_, pos_ = 0;
 public:
-    IndexerByteStream(IMFByteStream_ *inner, QWORD base) : inner_(inner), base_(base) { inner_->AddRef(); }
-    ~IndexerByteStream() { inner_->Release(); pthread_mutex_destroy(&lock_); }
+    IndexerByteStream(IMFByteStream_ *inner, QWORD base) : inner_(inner), base_(base) { tt::AppCall app; inner_->AddRef(); }
+    ~IndexerByteStream() { tt::com_release_safe(inner_); pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFByteStream }); }
     HRESULT WINAPI GetCapabilities(DWORD *caps) override { if (!caps) return E_POINTER; *caps = 1 | 2; /* readable, seekable */ return S_OK; }
     HRESULT WINAPI GetLength(QWORD *len) override
     {
         if (!len) return E_POINTER;
         QWORD l = 0;
-        HRESULT hr = inner_->GetLength(&l);
+        HRESULT hr;
+        { tt::AppCall app; hr = inner_->GetLength(&l); }
         if (hr < 0) return hr;
         *len = l > base_ ? l - base_ : 0;
         return S_OK;
@@ -2845,8 +2861,8 @@ public:
         uint64_t abs_pos = 0;
         if (!tt::checked_add(base_, p, &abs_pos)) return E_INVALIDARG;
         ULONG read_n = 0;
-        HRESULT hr = inner_->SetCurrentPosition(abs_pos);   /* the underlying stream, unlocked */
-        if (hr >= 0) hr = inner_->Read(buf, n, &read_n);
+        HRESULT hr;
+        { tt::AppCall app; hr = inner_->SetCurrentPosition(abs_pos); if (hr >= 0) hr = inner_->Read(buf, n, &read_n); }
         if (hr < 0) return hr;
         *got = read_n;
         tt::ScopedLock l(lock_);
@@ -3155,7 +3171,7 @@ public:
         ci_->publish();
         clock_sink_.owner = this;
         ci_tearoff_.owner = this;
-        bs_->AddRef();
+        { tt::AppCall app; bs_->AddRef(); }
         tt::ScopedLock l(content_info_live_lock);
         live_content_infos[static_cast<IMFASFContentInfo_ *>(&ci_tearoff_)] = ci_;
     }
@@ -3167,7 +3183,7 @@ public:
         }
         for (AsfStreamSink *s : streams_) delete s;
         if (clock_) clock_->drop();
-        if (bs_) bs_->Release();
+        tt::com_release_safe(bs_);
         ci_->Release();
         pthread_cond_destroy(&idle_);
         pthread_mutex_destroy(&lock_);

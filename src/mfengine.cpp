@@ -452,8 +452,7 @@ public:
         ext_ = nullptr;
         drop_notify(notify_);   /* null after Shutdown; set when the worker could not be started */
         notify_ = nullptr;
-        if (dxgi_) dxgi_->Release();
-        dxgi_ = nullptr;
+        if (dxgi_) { tt::com_release_safe(dxgi_); dxgi_ = nullptr; }
         if (bytes_) bytes_->drop();
         bytes_ = nullptr;
     }
@@ -1923,8 +1922,11 @@ public:
 #endif
     HRESULT to_texture(void *tex, const MFVideoNormalizedRect_ *src, const RECT *dst, const MFARGB_ *border)
     {
+        if (!tt_probe_com_iface(tex, 11, false) || !tt_probe_com_iface(tex, 3, true)) return E_INVALIDARG;
+        void *get_desc_fn = (*(void ***)tex)[10];
+        if (!get_desc_fn || !tt_mem_readable(get_desc_fn, 1)) return E_INVALIDARG;
         D3D11_TEXTURE2D_DESC_ d;
-        tt_d3d::tex_desc(tex, &d);
+        { tt::AppCall app; tt_d3d::tex_desc(tex, &d); }
         bool rgba;
         switch (d.Format) {
         case DXGI_B8G8R8A8_UNORM_: case DXGI_B8G8R8X8_UNORM_: case DXGI_B8G8R8A8_TYPELESS_: case DXGI_B8G8R8A8_SRGB_:
@@ -2099,9 +2101,11 @@ public:
     }
     HRESULT to_wic(IWICBitmap_ *bmp, const MFVideoNormalizedRect_ *src, const RECT *dst, const MFARGB_ *border)
     {
+        if (!tt_probe_com_iface(bmp, 9, true)) return E_INVALIDARG;
         UINT w = 0, h = 0; GUID fmt = {};
-        HRESULT hr = bmp->GetSize(&w, &h);
-        if (hr >= 0) hr = bmp->GetPixelFormat(&fmt);
+        HRESULT hr;
+        { tt::AppCall app; hr = bmp->GetSize(&w, &h); }
+        if (hr >= 0) { tt::AppCall app; hr = bmp->GetPixelFormat(&fmt); }
         if (hr < 0) return hr;
         bool rgba;
         if (fmt == GUID_WICPixelFormat32bppBGR || fmt == GUID_WICPixelFormat32bppBGRA || fmt == GUID_WICPixelFormat32bppPBGRA) rgba = false;
@@ -2116,14 +2120,15 @@ public:
         }
         WICRect rc = { 0, 0, (INT)w, (INT)h };
         IWICBitmapLock_ *lk = nullptr;
-        hr = bmp->Lock(&rc, WICBitmapLockWrite, &lk);
-        if (hr < 0) return hr;
+        { tt::AppCall app; hr = bmp->Lock(&rc, WICBitmapLockWrite, &lk); }
+        if (hr < 0 || !lk) { give_back(img_, pic); return hr < 0 ? hr : E_FAIL; }
+        if (!tt_probe_com_iface(lk, 6, true)) { tt::com_release_safe(lk); give_back(img_, pic); return E_INVALIDARG; }
         UINT stride = 0, size = 0; BYTE *p = nullptr;
-        hr = lk->GetStride(&stride);
-        if (hr >= 0) hr = lk->GetDataPointer(&size, &p);
-        if (hr >= 0 && (stride < w * 4 || (size_t)size < (size_t)stride * (h - 1) + w * 4)) hr = E_FAIL;
+        { tt::AppCall app; hr = lk->GetStride(&stride); }
+        if (hr >= 0) { tt::AppCall app; hr = lk->GetDataPointer(&size, &p); }
+        if (hr >= 0 && (!p || stride < w * 4 || (h > 0 && ((size_t)size < (size_t)stride * (h - 1) + w * 4 || !tt_mem_writable(p, (size_t)stride * (h - 1) + w * 4))))) hr = E_FAIL;
         if (hr >= 0) for (UINT y = 0; y < h; y++) memcpy(p + (size_t)y * stride, pic.data() + (size_t)y * w * 4, (size_t)w * 4);
-        lk->Release();
+        tt::com_release_safe(lk);
         give_back(img_, pic);
         return hr;
     }
@@ -2524,6 +2529,7 @@ public:
             tt::AppCall app;
             attrs->GetUnknown(MF_MEDIA_ENGINE_DXGI_MANAGER, IID_IMFDXGIDeviceManager, (void **)&e->dxgi_);
         }
+        if (e->dxgi_ && !tt_probe_com_iface(e->dxgi_, 3, true)) e->dxgi_ = nullptr;
         tt_mf_ifaces::IMFMediaEngineExtension_ *ext_raw = nullptr;
         HRESULT ehr;
         { tt::AppCall app; ehr = attrs->GetUnknown(tt_mf_ifaces::MF_MEDIA_ENGINE_EXTENSION_, tt_mf_ifaces::IID_IMFMediaEngineExtension, (void **)&ext_raw); }

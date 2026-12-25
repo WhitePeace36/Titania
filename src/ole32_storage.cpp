@@ -19,6 +19,7 @@
  */
 #include "ole32_storage.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
 #include "util/guest_probe.h"
 #include "util/call_refs.h"
 #include "util/stream_copy.h"
@@ -1055,8 +1056,9 @@ public:
             }
         }
         HRESULT hr;
-        if ((hr = dst->SetClass(c)) < 0) return hr;
-        dst->SetStateBits(state, ~0u);
+        { tt::AppCall app; hr = dst->SetClass(c); }
+        if (hr < 0) return hr;
+        { tt::AppCall app; dst->SetStateBits(state, ~0u); }
         for (const ChildSnap &ch : children) {
             if ((hr = copy_one_foreign(sc, t, ch.node, ch.gen, ch.info, dst, (const WCHAR *)ch.info.name.c_str(), Over::merge, depth, no_stg, no_stm)) < 0)
                 return hr;
@@ -1207,8 +1209,14 @@ public:
         constexpr DWORD RW_EX = STGM_READWRITE | STGM_SHARE_EXCLUSIVE;
         if (in.type == cfb::T_STREAM) {
             IStream *s = nullptr;
-            if ((hr = dst->CreateStream(as, (over != Over::no ? STGM_CREATE : 0u) | RW_EX, 0, 0, &s)) < 0) return hr;
+            { tt::AppCall app; hr = dst->CreateStream(as, (over != Over::no ? STGM_CREATE : 0u) | RW_EX, 0, 0, &s); }
+            if (hr < 0) return hr;
             if (!s) return cfb::STG_E_INVALIDPOINTER;
+            if (!tt_probe_com_iface(s, 5, true)) {
+                tt::com_release_safe(s);
+                { tt::AppCall app; dst->DestroyElement(as); }
+                return cfb::STG_E_INVALIDPOINTER;
+            }
             std::vector<uint8_t> buf(65536);
             for (uint64_t off = 0;;) {
                 size_t got = 0;
@@ -1219,29 +1227,35 @@ public:
                 }
                 if (hr < 0 || !got) break;
                 ULONG w = 0;
-                if ((hr = s->Write(buf.data(), (ULONG)got, &w)) < 0) break;
+                { tt::AppCall app; hr = s->Write(buf.data(), (ULONG)got, &w); }
+                if (hr < 0) break;
                 if (w < got) { hr = cfb::STG_E_WRITEFAULT; break; }   /* a move destroys the source after S_OK */
                 off += got;
             }
-            s->Release();
-            if (hr < 0) dst->DestroyElement(as);   /* a cut element does not stay (Win11 26100) */
+            tt::com_release_safe(s);
+            if (hr < 0) { tt::AppCall app; dst->DestroyElement(as); }   /* a cut element does not stay (Win11 26100) */
             return hr < 0 ? hr : S_OK;
         }
         IStorage *sub = nullptr;
         bool made = true;
-        hr = dst->CreateStorage(as, (over == Over::replace ? STGM_CREATE : 0u) | RW_EX, 0, 0, &sub);
+        { tt::AppCall app; hr = dst->CreateStorage(as, (over == Over::replace ? STGM_CREATE : 0u) | RW_EX, 0, 0, &sub); }
         if (over == Over::merge && hr == cfb::STG_E_FILEALREADYEXISTS) {
             /* documented: a storage that is there is not removed, it keeps what the source does not have */
-            hr = dst->OpenStorage(as, nullptr, RW_EX, nullptr, 0, &sub);
+            { tt::AppCall app; hr = dst->OpenStorage(as, nullptr, RW_EX, nullptr, 0, &sub); }
             made = hr == cfb::STG_E_FILENOTFOUND;   /* a stream */
-            if (made) hr = dst->CreateStorage(as, STGM_CREATE | RW_EX, 0, 0, &sub);
+            if (made) { tt::AppCall app; hr = dst->CreateStorage(as, STGM_CREATE | RW_EX, 0, 0, &sub); }
         }
         if (hr < 0) return hr;
         if (!sub) return cfb::STG_E_INVALIDPOINTER;
+        if (!tt_probe_com_iface(sub, 17, true)) {
+            tt::com_release_safe(sub);
+            if (made) { tt::AppCall app; dst->DestroyElement(as); }
+            return cfb::STG_E_INVALIDPOINTER;
+        }
         static const std::vector<ustr> no_skip;
         hr = copy_foreign(sc, t, n, n_gen, sub, no_stg, no_stm, no_skip, depth + 1);
-        sub->Release();
-        if (hr < 0 && made) dst->DestroyElement(as);
+        tt::com_release_safe(sub);
+        if (hr < 0 && made) { tt::AppCall app; dst->DestroyElement(as); }
         return hr;
     }
     HRESULT WINAPI Commit(DWORD flags) override

@@ -1110,7 +1110,7 @@ HRESULT WINAPI StreamSink::GetMediaTypeHandler(IMFMediaTypeHandler_ **out)
 HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
 {
     if (!sample) return E_POINTER;
-    if (!tt_probe_com_iface(sample, 42, true)) return E_INVALIDARG;
+    if (!tt_probe_com_iface(sample, 46, true)) return E_INVALIDARG;
     { tt::AppCall app; sample->AddRef(); }
     LONGLONG sample_dur = 0;
     HRESULT dhr;
@@ -2013,7 +2013,7 @@ public:
     {
         LONGLONG t = 0, d = 0;
         DWORD len = 0;
-        s->GetSampleTime(&t); s->GetSampleDuration(&d); s->GetTotalLength(&len);
+        { tt::AppCall app; s->GetSampleTime(&t); s->GetSampleDuration(&d); s->GetTotalLength(&len); }
         tt::ScopedLock l(lock_);
         if (shut_down_ || !client_) return DROP;
         if (clock_rate_ == 0.0f) { *wait = 5; return WAIT; }
@@ -2700,25 +2700,34 @@ TT_GUID(MFVideoFormat_H263_s, 0x33363248, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa
 
 UINT archive_u32(IMFAttributes_ *a, const GUID &k, UINT def)
 {
+    if (!a) return def;
     UINT v = 0;
-    return a && a->GetUINT32(k, &v) >= 0 ? v : def;
+    HRESULT hr;
+    { tt::AppCall app; hr = a->GetUINT32(k, &v); }
+    return hr >= 0 ? v : def;
 }
 
 bool archive_wave_params(IMFMediaType_ *t, WORD *out_tag, WORD *out_ch, DWORD *out_rate,
                          DWORD *out_avg_bps, WORD *out_block_align, WORD *out_bits)
 {
-    if (!t) return false;
+    if (!t || !tt_probe_com_iface(t, 11, true)) return false;
     GUID major = {}, sub = {};
-    if (t->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || !guid_eq(major, MFMediaType_Audio)) return false;
-    if (t->GetGUID(MF_MT_SUBTYPE, &sub) < 0) return false;
+    HRESULT ghr;
+    { tt::AppCall app; ghr = t->GetGUID(MF_MT_MAJOR_TYPE, &major); }
+    if (ghr < 0 || !guid_eq(major, MFMediaType_Audio)) return false;
+    { tt::AppCall app; ghr = t->GetGUID(MF_MT_SUBTYPE, &sub); }
+    if (ghr < 0) return false;
     WORD tag = 0;
     if (guid_eq(sub, MFAudioFormat_PCM)) tag = 1;           /* WAVE_FORMAT_PCM */
     else if (guid_eq(sub, MFAudioFormat_Float)) tag = 3;    /* WAVE_FORMAT_IEEE_FLOAT */
     else return false;
     UINT ch = 0, rate = 0, bits = 0;
-    if (t->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch) < 0 || !ch || ch > 64) return false;
-    if (t->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate) < 0 || !rate || rate > (UINT)INT_MAX) return false;
-    if (t->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bits) < 0) return false;
+    { tt::AppCall app; ghr = t->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch); }
+    if (ghr < 0 || !ch || ch > 64) return false;
+    { tt::AppCall app; ghr = t->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate); }
+    if (ghr < 0 || !rate || rate > (UINT)INT_MAX) return false;
+    { tt::AppCall app; ghr = t->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bits); }
+    if (ghr < 0) return false;
     if (tag == 1) {
         if (bits != 8 && bits != 16 && bits != 24 && bits != 32) return false;
     } else {
@@ -2750,7 +2759,8 @@ HRESULT archive_bs_write_all(IMFByteStream_ *bs, const BYTE *buf, ULONG len)
     ULONG off = 0;
     while (off < len) {
         ULONG done = 0;
-        HRESULT hr = bs->Write(buf + off, len - off, &done);
+        HRESULT hr;
+        { tt::AppCall app; hr = bs->Write(buf + off, len - off, &done); }
         if (hr < 0) return hr;
         if (!done || done > len - off) return E_FAIL;
         off += done;
@@ -2808,20 +2818,24 @@ bool archive_audio_subtype_ok(ArchiveKind kind, const GUID &sub)
 
 bool archive_type_supported(ArchiveKind kind, const GUID &stream_major, IMFMediaType_ *t)
 {
-    if (!t) return false;
+    if (!t || !tt_probe_com_iface(t, 11, true)) return false;
     if (kind == ARCHIVE_WAVE) {
         return guid_eq(stream_major, MFMediaType_Audio) &&
                archive_wave_params(t, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
     }
     GUID major = {}, sub = {};
-    if (t->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || !guid_eq(major, stream_major)) return false;
-    if (t->GetGUID(MF_MT_SUBTYPE, &sub) < 0) return false;
+    HRESULT ghr;
+    { tt::AppCall app; ghr = t->GetGUID(MF_MT_MAJOR_TYPE, &major); }
+    if (ghr < 0 || !guid_eq(major, stream_major)) return false;
+    { tt::AppCall app; ghr = t->GetGUID(MF_MT_SUBTYPE, &sub); }
+    if (ghr < 0) return false;
     if (guid_eq(major, MFMediaType_Video)) {
         if (!archive_video_subtype_ok(kind, sub)) return false;
         /* Win11 (RUN18 part J, p19_sweep220): MPEG-4 family rejects bare H.264 / video without frame size. */
         if (archive_is_mp4_family(kind)) {
             UINT64 fs = 0;
-            if (t->GetUINT64(MF_MT_FRAME_SIZE, &fs) < 0 || !(fs >> 32) || !(fs & 0xFFFFFFFFu)) return false;
+            { tt::AppCall app; ghr = t->GetUINT64(MF_MT_FRAME_SIZE, &fs); }
+            if (ghr < 0 || !(fs >> 32) || !(fs & 0xFFFFFFFFu)) return false;
         }
         return true;
     }
@@ -2868,7 +2882,9 @@ int archive_io_write(void *opaque, const uint8_t *buf, int n)
 {
     if (n <= 0) return 0;
     ULONG done = 0;
-    if (((IMFByteStream_ *)opaque)->Write(buf, (ULONG)n, &done) < 0 || done != (ULONG)n) return AVERROR(EIO);
+    HRESULT hr;
+    { tt::AppCall app; hr = ((IMFByteStream_ *)opaque)->Write(buf, (ULONG)n, &done); }
+    if (hr < 0 || done != (ULONG)n) return AVERROR(EIO);
     return n;
 }
 
@@ -2876,21 +2892,27 @@ int64_t archive_io_seek(void *opaque, int64_t off, int whence)
 {
     IMFByteStream_ *b = (IMFByteStream_ *)opaque;
     QWORD len = 0, pos = 0;
+    HRESULT hr;
     if (whence & AVSEEK_SIZE) {
-        if (b->GetLength(&len) < 0 || len > (QWORD)INT64_MAX) return -1;
+        { tt::AppCall app; hr = b->GetLength(&len); }
+        if (hr < 0 || len > (QWORD)INT64_MAX) return -1;
         return (int64_t)len;
     }
     whence &= ~AVSEEK_FORCE;
     if (whence == SEEK_CUR) {
-        if (b->GetCurrentPosition(&pos) < 0 || pos > (QWORD)INT64_MAX) return -1;
+        { tt::AppCall app; hr = b->GetCurrentPosition(&pos); }
+        if (hr < 0 || pos > (QWORD)INT64_MAX) return -1;
         if (__builtin_add_overflow(off, (int64_t)pos, &off)) return -1;
     } else if (whence == SEEK_END) {
-        if (b->GetLength(&len) < 0 || len > (QWORD)INT64_MAX) return -1;
+        { tt::AppCall app; hr = b->GetLength(&len); }
+        if (hr < 0 || len > (QWORD)INT64_MAX) return -1;
         if (__builtin_add_overflow(off, (int64_t)len, &off)) return -1;
     } else if (whence != SEEK_SET) {
         return -1;
     }
-    if (off < 0 || b->SetCurrentPosition((QWORD)off) < 0) return -1;
+    if (off < 0) return -1;
+    { tt::AppCall app; hr = b->SetCurrentPosition((QWORD)off); }
+    if (hr < 0) return -1;
     return off;
 }
 
@@ -3154,7 +3176,9 @@ public:
             return MF_E_INVALIDMEDIATYPE;
 
         QWORD pos = 0;
-        if (bs->GetCurrentPosition(&pos) < 0) pos = 0;
+        HRESULT phr;
+        { tt::AppCall app; phr = bs->GetCurrentPosition(&pos); }
+        if (phr < 0) pos = 0;
         wav_base_pos_ = pos;
 
         uint8_t hdr[64] = {};
@@ -3213,30 +3237,32 @@ public:
         uint32_t data_sz = (uint32_t)wav_data_bytes_;
         uint32_t riff_sz = (wav_header_size_ - 8u) + data_sz + pad;
         DWORD caps = 0;
-        HRESULT cap_hr = bs->GetCapabilities(&caps);
+        HRESULT cap_hr;
+        { tt::AppCall app; cap_hr = bs->GetCapabilities(&caps); }
         bool explicit_seek = (cap_hr >= 0) && ((caps & 4u /* MFBYTESTREAM_IS_SEEKABLE */) != 0);
         bool seekable = (cap_hr < 0) || !caps || explicit_seek;
         if (seekable) {
             uint8_t le[4];
             archive_put_le32(le, riff_sz);
-            HRESULT shr = bs->SetCurrentPosition(wav_base_pos_ + 4);
+            HRESULT shr;
+            { tt::AppCall app; shr = bs->SetCurrentPosition(wav_base_pos_ + 4); }
             if (shr >= 0) hr = archive_bs_write_all(bs, le, 4);
             else if (explicit_seek) hr = shr;
             if (hr >= 0 && wav_fact_off_) {
                 uint32_t samples = wav_block_align_ ? (uint32_t)(wav_data_bytes_ / wav_block_align_) : 0u;
                 archive_put_le32(le, samples);
-                shr = bs->SetCurrentPosition(wav_base_pos_ + wav_fact_off_);
+                { tt::AppCall app; shr = bs->SetCurrentPosition(wav_base_pos_ + wav_fact_off_); }
                 if (shr >= 0) hr = archive_bs_write_all(bs, le, 4);
                 else if (explicit_seek) hr = shr;
             }
             if (hr >= 0) {
                 archive_put_le32(le, data_sz);
-                shr = bs->SetCurrentPosition(wav_base_pos_ + wav_data_size_off_);
+                { tt::AppCall app; shr = bs->SetCurrentPosition(wav_base_pos_ + wav_data_size_off_); }
                 if (shr >= 0) hr = archive_bs_write_all(bs, le, 4);
                 else if (explicit_seek) hr = shr;
             }
             if (hr >= 0) {
-                shr = bs->SetCurrentPosition(wav_base_pos_ + wav_header_size_ + wav_data_bytes_ + pad);
+                { tt::AppCall app; shr = bs->SetCurrentPosition(wav_base_pos_ + wav_header_size_ + wav_data_bytes_ + pad); }
                 if (shr < 0 && explicit_seek) hr = shr;
             }
         }
@@ -3397,7 +3423,9 @@ public:
         io = av.avio_alloc_context(buf, 65536, 1, bs, nullptr, (decltype(AVIOContext::write_packet))archive_io_write, archive_io_seek);
         if (!io) { av.av_free(buf); av.avformat_free_context(fmt); return E_OUTOFMEMORY; }
         DWORD bscaps = 0;
-        if (bs->GetCapabilities(&bscaps) >= 0 && bscaps && !(bscaps & 4u /* MFBYTESTREAM_IS_SEEKABLE */))
+        HRESULT bchr;
+        { tt::AppCall app; bchr = bs->GetCapabilities(&bscaps); }
+        if (bchr >= 0 && bscaps && !(bscaps & 4u /* MFBYTESTREAM_IS_SEEKABLE */))
             io->seekable = 0;
         fmt->pb = io;
         fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
@@ -4191,8 +4219,11 @@ HRESULT tt_mfx_create_av_sink(ArchiveKind kind, IMFByteStream_ *bs, IMFMediaType
     /* Win11 (RUN18 part J, p19_sweep220): every refusal leaves *out untouched; types checked before stream
      * writability; non-writable (memory) byte streams fail with E_INVALIDARG; NULL,NULL on writable stream succeeds. */
     if (!bs) return E_POINTER;
+    if (video && !tt_probe_com_iface(video, 11, true)) return E_INVALIDARG;
+    if (audio && !tt_probe_com_iface(audio, 11, true)) return E_INVALIDARG;
     if (video && !archive_type_supported(kind, MFMediaType_Video, video)) return MF_E_INVALIDMEDIATYPE;
     if (audio && !archive_type_supported(kind, MFMediaType_Audio, audio)) return MF_E_INVALIDMEDIATYPE;
+    if (!tt_probe_com_iface(bs, 17, true)) return E_INVALIDARG;
     DWORD bscaps = 0;
     HRESULT chr;
     { tt::AppCall app; chr = bs->GetCapabilities(&bscaps); }
@@ -4211,6 +4242,8 @@ static HRESULT create_audio_archive_sink(ArchiveKind kind, IMFByteStream_ *bs, I
     *out = nullptr;
     if (!bs && kind == ARCHIVE_MP3) tt_raise_av();   /* Win11: the stream is used unchecked */
     if (!bs || (audio_required && !audio)) return kind == ARCHIVE_ADTS ? E_INVALIDARG : E_POINTER;
+    if (!tt_probe_com_iface(bs, 17, true)) return E_INVALIDARG;
+    if (audio && !tt_probe_com_iface(audio, 11, true)) return E_INVALIDARG;
     if (audio && !archive_type_supported(kind, MFMediaType_Audio, audio)) return MF_E_INVALIDMEDIATYPE;
     ArchiveMediaSink *sink = new ArchiveMediaSink(kind, bs);
     sink->add_fixed_stream(MFMediaType_Audio, audio, kind == ARCHIVE_WAVE ? 1 : 0);

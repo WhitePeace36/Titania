@@ -674,15 +674,15 @@ public:
 
     ~Writer()
     {
-        for (auto &op : ops_) if (op.sample) op.sample->Release();
+        for (auto &op : ops_) tt::com_release_safe(op.sample);
         for (auto *s : streams_) { if (s->events) { s->events->detach(); s->events->Release(); } delete s; }
         if (fmt_) av.avformat_free_context(fmt_);
         if (io_) { av.av_free(io_->buffer); av.avio_context_free(&io_); }
-        if (bs_) { if (own_bs_) bs_->Close(); bs_->Release(); }
+        if (bs_) { if (own_bs_) { tt::AppCall app; bs_->Close(); } tt::com_release_safe(bs_); }
         if (clock_) { clock_->Stop(); clock_->Release(); }
-        if (sink_) sink_->Release();
-        if (callback2_) callback2_->Release();
-        if (callback_) callback_->Release();
+        tt::com_release_safe(sink_);
+        tt::com_release_safe(callback2_);
+        tt::com_release_safe(callback_);
         pthread_cond_destroy(&cond_);
         pthread_mutex_destroy(&lock_);
     }
@@ -746,7 +746,7 @@ public:
             HRESULT ghr;
             { tt::AppCall app; ghr = sink->GetStreamSinkByIndex(i, &ss); }
             if (ghr < 0 || !ss) continue;
-            if (!tt_probe_com_iface(ss, 12, true)) { tt::com_release_safe(ss); continue; }
+            if (!tt_probe_com_iface(ss, 13, true)) { tt::com_release_safe(ss); continue; }
             Stream *s = new (std::nothrow) Stream;
             if (!s) { tt::com_release_safe(ss); return E_OUTOFMEMORY; }
             s->sink = ss;
@@ -757,19 +757,27 @@ public:
             IMFMediaTypeHandler_ *h = nullptr;
             HRESULT hhr;
             { tt::AppCall app; hhr = ss->GetMediaTypeHandler(&h); }
+            IMFMediaType_ *raw_target = nullptr;
             if (hhr >= 0 && h) {   /* the current type, else the first it takes */
                 if (tt_probe_com_iface(h, 8, true)) {
                     tt::AppCall app;
-                    if (h->GetCurrentMediaType(&s->target) < 0 && h->GetMediaTypeByIndex(0, &s->target) >= 0 && s->target)
-                        h->SetCurrentMediaType(s->target);
+                    if (h->GetCurrentMediaType(&raw_target) < 0 && h->GetMediaTypeByIndex(0, &raw_target) >= 0 && raw_target)
+                        h->SetCurrentMediaType(raw_target);
                 }
                 tt::com_release_safe(h);
             }
+            if (raw_target) {
+                if (tt_probe_com_iface(raw_target, 33, true)) {
+                    IMFMediaType_ *cloned = nullptr;
+                    if (tt_mf_create_media_type(&cloned) >= 0 && cloned) {
+                        { tt::AppCall app; raw_target->CopyAllItems(cloned); }
+                        s->target = cloned;
+                    }
+                }
+                tt::com_release_safe(raw_target);
+            }
             GUID major;
-            if (s->target && !tt_probe_com_iface(s->target, 11, true)) { tt::com_release_safe(s->target); s->target = nullptr; }
-            HRESULT mhr = E_FAIL;
-            if (s->target) { tt::AppCall app; mhr = s->target->GetGUID(MF_MT_MAJOR_TYPE, &major); }
-            s->video = s->target && mhr >= 0 && tt_guid_eq(major, MFMediaType_Video);
+            s->video = s->target && s->target->GetGUID(MF_MT_MAJOR_TYPE, &major) >= 0 && tt_guid_eq(major, MFMediaType_Video);
             streams_.push_back(s);
         }
         return S_OK;
@@ -1294,7 +1302,7 @@ public:
         std::deque<IMFSample_ *> out;
         { tt::ScopedLock l(lock_); out.swap(s->out); }
         for (auto *x : out) x->Release();
-        if (s->sink) s->sink->Flush();
+        if (s->sink) { tt::AppCall app; s->sink->Flush(); }
         tt::ScopedLock l(lock_);   /* against PlaceEncodingParameters */
         if (s->mode != Stream::ENCODE || !s->input) return;
         int64_t vpts = s->last_vpts, end = s->next_apts != AV_NOPTS_VALUE ? s->next_apts : s->apts_floor;
@@ -1444,7 +1452,7 @@ public:
         }
         if (fmt_) {
             if (av.av_write_trailer(fmt_) < 0 && hr >= 0) hr = E_FAIL;
-            if (bs_) { own_bs_ ? bs_->Close() : bs_->Flush(); own_bs_ = false; }
+            if (bs_) { { tt::AppCall app; own_bs_ ? bs_->Close() : bs_->Flush(); } own_bs_ = false; }
             return hr;
         }
         /* a media sink: end the segment of each stream, wait for the sink to answer, finalize it */
@@ -1544,6 +1552,7 @@ public:
             HRESULT hr;
             { tt::AppCall app; hr = sink_->AddStreamSink(stream_id, target, &ss); }
             if (hr < 0) { target->Release(); return hr; }
+            if (!ss || !tt_probe_com_iface(ss, 13, true)) { tt::com_release_safe(ss); target->Release(); return E_INVALIDARG; }
         }
         Stream *s = new (std::nothrow) Stream;
         if (!s) {
@@ -1713,16 +1722,26 @@ public:
             source_t create_source = (source_t)tt_builtin_lookup("mfplat", "MFCreateSystemTimeSource");
             IMFPresentationTimeSource_ *ts = nullptr;
             if (!create_clock || (hr = create_clock(&clock_)) < 0) return hr < 0 ? hr : E_FAIL;
-            if (sink_->QueryInterface(IID_IMFPresentationTimeSource, (void **)&ts) < 0 && create_source) create_source(&ts);
-            if (ts) { clock_->SetTimeSource(ts); ts->Release(); }
-            if ((hr = sink_->SetPresentationClock(clock_)) < 0) return hr;
+            HRESULT qhr;
+            { tt::AppCall app; qhr = sink_->QueryInterface(IID_IMFPresentationTimeSource, (void **)&ts); }
+            if ((qhr < 0 || !ts) && create_source) create_source(&ts);
+            if (ts) { clock_->SetTimeSource(ts); tt::com_release_safe(ts); }
+            { tt::AppCall app; hr = sink_->SetPresentationClock(clock_); }
+            if (hr < 0) return hr;
             for (DWORD i = 0; i < streams_.size(); i++) {
                 Stream *s = streams_[i];
                 IMFMediaTypeHandler_ *h = nullptr;
-                if (s->target && s->sink->GetMediaTypeHandler(&h) >= 0) { h->SetCurrentMediaType(s->target); h->Release(); }
+                HRESULT hhr = E_FAIL;
+                if (s->target) { tt::AppCall app; hhr = s->sink->GetMediaTypeHandler(&h); }
+                if (s->target && hhr >= 0 && h) {
+                    if (tt_probe_com_iface(h, 8, true)) { tt::AppCall app; h->SetCurrentMediaType(s->target); }
+                    tt::com_release_safe(h);
+                }
                 s->events = new SinkEvents(this, s->sink, i);
                 s->events->AddRef();   /* one for the pending request, one for the writer */
-                if (s->sink->BeginGetEvent(s->events, nullptr) < 0) s->events->Release();
+                HRESULT bhr;
+                { tt::AppCall app; bhr = s->sink->BeginGetEvent(s->events, nullptr); }
+                if (bhr < 0) s->events->Release();
             }
             if ((hr = clock_->Start(0)) < 0) return hr;
         }
@@ -2036,15 +2055,19 @@ HRESULT WINAPI EncoderConfig::PlaceEncodingParameters(DWORD index, IMFAttributes
 HRESULT WINAPI SinkEvents::Invoke(IMFAsyncResult_ *r)
 {
     IMFMediaEvent_ *ev = nullptr;
-    if (sink_->EndGetEvent(r, &ev) < 0 || !ev) { Release(); return S_OK; }
+    HRESULT ehr;
+    { tt::AppCall app; ehr = sink_->EndGetEvent(r, &ev); }
+    if (ehr < 0 || !ev) { Release(); return S_OK; }
     MediaEventType type = 0;
-    ev->GetType(&type);
-    ev->Release();
+    if (tt_probe_com_iface(ev, 34, true)) { tt::AppCall app; ev->GetType(&type); }
+    tt::com_release_safe(ev);
     pthread_mutex_lock(&lock_);
     bool alive = w_ != nullptr;
     if (alive) w_->on_sink_event(index_, type);
     pthread_mutex_unlock(&lock_);
-    if (!alive || sink_->BeginGetEvent(this, nullptr) < 0) Release();   /* the pending request's reference */
+    HRESULT bhr = E_FAIL;
+    if (alive) { tt::AppCall app; bhr = sink_->BeginGetEvent(this, nullptr); }
+    if (!alive || bhr < 0) Release();   /* the pending request's reference */
     return S_OK;
 }
 HRESULT WINAPI FileMediaSink::QueryInterface(const GUID &iid, void **out)
@@ -2275,7 +2298,7 @@ static WINAPI HRESULT tt_MFCreateSinkWriterFromURL(const WCHAR *url, IMFByteStre
     if (!out) return E_INVALIDARG;
     *out = nullptr;
     if (!url && !bs) return E_INVALIDARG;
-    if (bs && !tt_probe_com_iface(bs, 18, true)) return E_INVALIDARG;
+    if (bs && !tt_probe_com_iface(bs, 17, true)) return E_INVALIDARG;
     if (attrs && !tt_probe_com_iface(attrs, 18, true)) return E_INVALIDARG;
     GUID container;
     HRESULT ghr = E_FAIL;
