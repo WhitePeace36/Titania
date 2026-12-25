@@ -133,8 +133,11 @@ void WINAPI apc3_thunk(ULONG_PTR p)
     if (a.flags & 0x00010000u /* QUEUE_USER_APC_CALLBACK_DATA_CONTEXT */) {
         struct { ULONG_PTR Parameter; CONTEXT *ContextRecord; ULONG_PTR Reserved0, Reserved1; } cbd = {};
         alignas(16) CONTEXT cap = {};
+        static void *s_cap = nullptr;
         typedef void (WINAPI *cap_t)(CONTEXT *);
-        if (auto pCap = (cap_t)tt_builtin_lookup("ntdll", "RtlCaptureContext")) pCap(&cap);
+        auto pCap = (cap_t)tt_ntdll_hooked(&s_cap, "RtlCaptureContext");
+        if (!pCap) pCap = (cap_t)tt_builtin_lookup("ntdll", "RtlCaptureContext");
+        if (pCap) pCap(&cap);
         cbd.Parameter = a.a2;
         cbd.ContextRecord = &cap;
         a.fn(a.a1, (ULONG_PTR)&cbd, a.a3);
@@ -924,14 +927,19 @@ __asm__(".pushsection .text\n"
         "    .cfi_adjust_cfa_offset 4\n"
         "    pushl %ebp\n"
         "    .cfi_adjust_cfa_offset 4\n"
+        "    .cfi_offset %ebp, -12\n"
         "    pushl %edi\n"
         "    .cfi_adjust_cfa_offset 4\n"
+        "    .cfi_offset %edi, -16\n"
         "    pushl %esi\n"
         "    .cfi_adjust_cfa_offset 4\n"
+        "    .cfi_offset %esi, -20\n"
         "    pushl %ebx\n"
         "    .cfi_adjust_cfa_offset 4\n"
+        "    .cfi_offset %ebx, -24\n"
         "    movl %esp, %eax\n"           /* regs: [ebx, esi, edi, ebp, eflags, ret_eip, h, ctx] */
         "    movl %esp, %ebp\n"
+        "    .cfi_def_cfa_register %ebp\n"
         "    andl $-16, %esp\n"
         "    subl $4, %esp\n"
         "    pushl %eax\n"                /* arg3: regs */
@@ -939,11 +947,21 @@ __asm__(".pushsection .text\n"
         "    pushl 24(%eax)\n"            /* arg1: h */
         "    call tt_nt_get_context_entry32\n"
         "    movl %ebp, %esp\n"
+        "    .cfi_def_cfa %esp, 24\n"
         "    popl %ebx\n"
+        "    .cfi_adjust_cfa_offset -4\n"
+        "    .cfi_restore %ebx\n"
         "    popl %esi\n"
+        "    .cfi_adjust_cfa_offset -4\n"
+        "    .cfi_restore %esi\n"
         "    popl %edi\n"
+        "    .cfi_adjust_cfa_offset -4\n"
+        "    .cfi_restore %edi\n"
         "    popl %ebp\n"
+        "    .cfi_adjust_cfa_offset -4\n"
+        "    .cfi_restore %ebp\n"
         "    addl $4, %esp\n"
+        "    .cfi_adjust_cfa_offset -4\n"
         "    ret $8\n"
         "    .cfi_endproc\n"
         ".size tt_NtGetContextThread, .-tt_NtGetContextThread\n"

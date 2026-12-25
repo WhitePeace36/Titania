@@ -10,7 +10,9 @@
 #include "util/res_lang.h"
 #include "util/traced.h"
 #include "util/guest_raise.h"
+#include "util/share_map.h"
 #include <new>
+#include <utility>
 
 /* ------------------------------------------------------------------ kernel32 module exports */
 
@@ -181,13 +183,16 @@ static WINAPI HMODULE tt_LoadLibraryW(LPCWSTR name) { char *s = tt_w2u(name, -1)
  * their RVAs) for resource access only: no relocations, imports, TLS or entry point. The handle is the
  * base with bit 0 (datafile) or bit 1 (image resource) set, as on Windows. */
 #define ERROR_BAD_EXE_FORMAT 193
-namespace { struct datafile { uint8_t *base; size_t size; size_t map_size; bool imgres; bool exclusive; datafile *next; }; }
+namespace { struct datafile { uint8_t *base; size_t size; size_t map_size; bool imgres; bool exclusive; datafile *next; tt_share *img_mark = nullptr; }; }
 extern bool tt_share_datafile_add_fd(const void *key, int fd);
 extern void tt_share_datafile_remove(const void *key);
+extern tt_share *tt_share_image_hold(dev_t dev, ino_t ino);
+extern void tt_share_image_drop(tt_share *s);
 static datafile *datafiles;
 static pthread_mutex_t datafile_lock = PTHREAD_MUTEX_INITIALIZER;
 extern "C" { void tt_tls_unregister_module(tt_module *m); }
 extern void tt_memory_register_flags(void *base, size_t size, DWORD prot, DWORD type, void *alloc_base, uint8_t flags);
+extern void tt_memory_register_file_view(void *base, size_t size, DWORD prot, tt_share *mark);
 extern void tt_memory_unregister_unmap(void *base, size_t size);
 extern void tt_image_view_meta_record_fd(int fd, void *base, size_t size);
 extern void tt_image_view_meta_forget(const void *base);
@@ -325,7 +330,10 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
     }
     free(path);
     struct stat st;
-    bool stat_ok = !fstat(fd, &st), empty = stat_ok && !st.st_size;
+    bool stat_ok = !fstat(fd, &st);
+    tt_map_hold map_mark(stat_ok && S_ISREG(st.st_mode) ? tt_share_map(st.st_dev, st.st_ino) : nullptr);
+    if (stat_ok) stat_ok = !fstat(fd, &st);   /* re-read size after tt_share_map waited for any in-flight cut */
+    bool empty = stat_ok && !st.st_size;
     uint8_t *file = (!stat_ok || st.st_size < 0x40) ? (uint8_t *)MAP_FAILED : (uint8_t *)tt_vm_mmap_user((size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
     /* an empty file cannot be mapped: ERROR_FILE_INVALID (Windows' NtCreateSection), not a bad format */
     if (file == MAP_FAILED) { close(fd); tt_set_last_error(empty && !(flags & 0x20) ? 1006 /* ERROR_FILE_INVALID */ : ERROR_BAD_EXE_FORMAT); return NULL; }
@@ -355,8 +363,8 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
             tt_set_last_error(32 /* ERROR_SHARING_VIOLATION */);
             return NULL;
         }
-        tt_memory_register_flags(file, map_size, 0x02 /* PAGE_READONLY */, 0x40000 /* MEM_MAPPED */, file, 32 /* file-backed */);
-        datafile *d = new datafile{ file, fsize, map_size, false, excl, nullptr };
+        tt_memory_register_file_view(file, map_size, 0x02 /* PAGE_READONLY */, std::exchange(map_mark.s, nullptr));
+        datafile *d = new datafile{ file, fsize, map_size, false, excl, nullptr, nullptr };
         pthread_mutex_lock(&datafile_lock); d->next = datafiles; datafiles = d; pthread_mutex_unlock(&datafile_lock);
         close(fd);
         tt_set_last_error(0);
@@ -390,10 +398,11 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
                 tt_vm_unmap(img, map_size);
                 tt_set_last_error(32 /* ERROR_SHARING_VIOLATION */);
             } else {
+                tt_share *im = S_ISREG(st.st_mode) ? tt_share_image_hold(st.st_dev, st.st_ino) : nullptr;
                 mprotect(img, map_size, PROT_READ);
                 tt_memory_register_flags(img, map_size, 0x02 /* PAGE_READONLY */, 0x1000000 /* MEM_IMAGE */, img, 8);
                 tt_image_view_meta_record_fd(fd, img, map_size);
-                datafile *d = new datafile{ img, size_image, map_size, true, excl, nullptr };
+                datafile *d = new datafile{ img, size_image, map_size, true, excl, nullptr, im };
                 pthread_mutex_lock(&datafile_lock); d->next = datafiles; datafiles = d; pthread_mutex_unlock(&datafile_lock);
                 r = (HMODULE)((uintptr_t)img | 2);
                 tt_set_last_error(0);
@@ -419,6 +428,7 @@ static bool free_datafile(HMODULE h)
     if (d->imgres) tt_image_view_meta_forget(d->base);
     tt_alt_res_unload(h);   /* before the address is free for another module */
     tt_memory_unregister_unmap(d->base, d->map_size);
+    if (d->img_mark) tt_share_image_drop(d->img_mark);
     delete d;
     return true;
 }

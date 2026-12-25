@@ -295,13 +295,24 @@ static bool hidden_publish_one_locked(int l, hidden_span e, bool add)
     __atomic_store_n(&hidden_seq, q + 2, __ATOMIC_RELEASE);
     return true;
 }
-void tt_vm_hide_range(const void *base, size_t size)
+uintptr_t tt_vm_hid_below2g = 0x7FFE0000u;
+uintptr_t tt_vm_hid_above2g = ~(uintptr_t)0;
+static void vm_hide_range_impl(const void *base, size_t size, bool accessible)
 {
     if (!base || !size) return;
     uintptr_t lo = (uintptr_t)base & ~(uintptr_t)0xFFF;
     uintptr_t hi = ((uintptr_t)base + size + 0xFFF) & ~(uintptr_t)0xFFF;
     if (hi <= lo) return;
     pthread_mutex_lock(&hidden_lock);
+    if (accessible) {
+        if (lo < __atomic_load_n(&tt_vm_hid_below2g, __ATOMIC_RELAXED))
+            __atomic_store_n(&tt_vm_hid_below2g, lo, __ATOMIC_RELEASE);
+        if (hi > 0x7FFF0000u) {
+            uintptr_t a = lo > 0x7FFF0000u ? lo : 0x7FFF0000u;
+            if (a < __atomic_load_n(&tt_vm_hid_above2g, __ATOMIC_RELAXED))
+                __atomic_store_n(&tt_vm_hid_above2g, a, __ATOMIC_RELEASE);
+        }
+    }
     if (hidden_nraw < HIDDEN_MAX) {
         int l = 0, r = hidden_nraw;
         while (l < r) {
@@ -317,6 +328,7 @@ void tt_vm_hide_range(const void *base, size_t size)
     pthread_mutex_unlock(&hidden_lock);
     vm_changed();
 }
+void tt_vm_hide_range(const void *base, size_t size) { vm_hide_range_impl(base, size, true); }
 void tt_vm_unhide_range(const void *base, size_t size)
 {
     if (!base || !size) return;
@@ -371,10 +383,11 @@ static bool hidden_range_at(uintptr_t a, uintptr_t *hi_out)
     if (hit && hi_out) *hi_out = hhi;
     return hit;
 }
-static bool hidden_range_overlaps(uintptr_t qlo, uintptr_t qhi)
+bool tt_vm_hidden_first(uintptr_t qlo, uintptr_t qhi, uintptr_t *hit_lo_out)
 {
     if (qhi <= qlo || __atomic_load_n(&hidden_nspans, __ATOMIC_ACQUIRE) <= 0) return false;
     bool hit = false;
+    uintptr_t hlo = 0;
     auto probe = [&]() {
         hit = false;
         int n = __atomic_load_n(&hidden_nspans, __ATOMIC_RELAXED);
@@ -389,14 +402,37 @@ static bool hidden_range_overlaps(uintptr_t qlo, uintptr_t qhi)
             if (__atomic_load_n(&hidden_spans[m].hi, __ATOMIC_RELAXED) <= qlo) lo = m + 1;
             else hi = m;
         }
-        if (lo < n && __atomic_load_n(&hidden_spans[lo].lo, __ATOMIC_RELAXED) < qhi) hit = true;
+        if (lo < n) {
+            uintptr_t slo = __atomic_load_n(&hidden_spans[lo].lo, __ATOMIC_RELAXED);
+            if (slo < qhi) { hit = true; hlo = slo > qlo ? slo : qlo; }
+        }
     };
     if (!hidden_read(probe)) {
         pthread_mutex_lock(&hidden_lock);
         probe();
         pthread_mutex_unlock(&hidden_lock);
     }
+    if (hit && hit_lo_out) *hit_lo_out = hlo;
     return hit;
+}
+static bool hidden_range_overlaps(uintptr_t qlo, uintptr_t qhi) { return tt_vm_hidden_first(qlo, qhi, nullptr); }
+bool tt_vm_hidden_overlaps(const void *p, size_t n)
+{
+    if (!n) return false;
+    uintptr_t lo = (uintptr_t)p, hi = lo + n;
+    if (hi <= lo) hi = ~(uintptr_t)0;
+    if constexpr (TT_64) {
+        if (__builtin_expect(lo >= 0x7FFF0000u && hi <= __atomic_load_n(&tt_vm_hid_above2g, __ATOMIC_ACQUIRE), 1))
+            return false;
+        if (__builtin_expect(hi <= __atomic_load_n(&tt_vm_hid_below2g, __ATOMIC_ACQUIRE), 1))
+            return false;
+    } else {
+        if (__builtin_expect(hi <= __atomic_load_n(&tt_vm_hid_below2g, __ATOMIC_ACQUIRE), 1))
+            return false;
+        if (__builtin_expect(lo >= 0x7FFF0000u && hi <= __atomic_load_n(&tt_vm_hid_above2g, __ATOMIC_ACQUIRE), 1))
+            return false;
+    }
+    return tt_vm_hidden_first(lo, hi, nullptr);
 }
 static void hidden_clip_vma(uintptr_t page, uintptr_t *lo, uintptr_t *hi)
 {
@@ -8184,6 +8220,48 @@ static WINAPI SIZE_T tt_GetLargePageMinimum(void)
  * file views, and what host libraries (Vulkan drivers: mapped buffers the program sees) map. What ld.so loaded
  * before stays where it is. Large-address-aware programs keep all 4 GiB. */
 bool tt_kuser_reserved;   /* 0x7FFE0000 is ours to map over (kuser.cpp) */
+/* the initial thread's stack grows on demand, and only into free address space: let it grow now */
+__attribute__((noinline)) static void grow_initial_stack(size_t n)
+{
+    volatile char *p = (volatile char *)alloca(n);
+    for (size_t o = n; o >= 4096; o -= 4096) p[o - 1] = 0;
+    uintptr_t a = ((uintptr_t)p + 0xFFF) & ~(uintptr_t)0xFFF, e = ((uintptr_t)p + n) & ~(uintptr_t)0xFFF;
+    if (e > a) madvise((void *)a, e - a, MADV_DONTNEED);   /* the address space stays the stack's, the memory goes back */
+}
+/* Hide the initial Linux [stack] (MLI-1) without allocating memory. */
+static void hide_initial_host_stack(void)
+{
+    int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    static char sbuf[8192];
+    size_t carry = 0;
+    bool discard = false;
+    uintptr_t slo = 0, shi = 0;
+    for (;;) {
+        ssize_t r = read(fd, sbuf + carry, sizeof sbuf - 1 - carry);
+        if (r < 0) { if (errno == EINTR) continue; break; }
+        if (r == 0) break;
+        size_t len = carry + (size_t)r;
+        sbuf[len] = 0;
+        char *p = sbuf, *nl;
+        while ((nl = strchr(p, '\n')) != NULL) {
+            *nl = 0;
+            if (!discard && strstr(p, "[stack]")) {
+                char *end = NULL;
+                uintptr_t lo = strtoul(p, &end, 16);
+                uintptr_t hi = (end && *end == '-') ? strtoul(end + 1, NULL, 16) : 0;
+                if (hi > lo) { slo = lo; shi = hi; }
+            }
+            discard = false;
+            p = nl + 1;
+        }
+        size_t rem = len - (size_t)(p - sbuf);
+        if (rem == sizeof sbuf - 1) { discard = true; carry = 0; }
+        else { memmove(sbuf, p, rem); carry = rem; }
+    }
+    close(fd);
+    if (shi > slo) tt_vm_hide_range((void *)slo, shi - slo);
+}
 #ifdef __x86_64__
 uintptr_t tt_max_app_address(void) { return (uintptr_t)0x7FFFFFFEFFFFull; }
 void tt_vm_seal_above_user_limit(void) {}
@@ -8215,14 +8293,6 @@ void *tt_vm_mmap_user(size_t size, int prot, int flags, int fd, off_t off)
     return p;
 }
 static bool beyond_user_space(const void *a) { return (uintptr_t)a > tt_max_app_address(); }   /* the host has nothing of the program's up there */
-/* the initial thread's stack grows on demand, and only into free address space: let it grow now */
-__attribute__((noinline)) static void grow_initial_stack(size_t n)
-{
-    volatile char *p = (volatile char *)alloca(n);
-    for (size_t o = n; o >= 4096; o -= 4096) p[o - 1] = 0;
-    uintptr_t a = ((uintptr_t)p + 0xFFF) & ~(uintptr_t)0xFFF, e = ((uintptr_t)p + n) & ~(uintptr_t)0xFFF;
-    if (e > a) madvise((void *)a, e - a, MADV_DONTNEED);   /* the address space stays the stack's, the memory goes back */
-}
 /* The heap glibc made before the pools existed lies after the executable (0x55.., above 8 TB) and can no
  * longer grow (the reservation follows it), but its free memory would still be handed out: use it up. What
  * the runtime frees into it later is caught where the heap hands out blocks (heap_low_retry). */
@@ -8250,9 +8320,9 @@ static bool exe_flags(const char *exe, uint16_t *file, uint16_t *dll)
 void tt_address_space_init(const char *exe, char **argv)
 {
     const char *mode = getenv("TITANIA_VM_LAYOUT");
-    if (mode && !strcmp(mode, "legacy")) return;
+    if (mode && !strcmp(mode, "legacy")) { hide_initial_host_stack(); return; }
     struct rlimit rl;
-    if (!getrlimit(RLIMIT_AS, &rl) && rl.rlim_cur != RLIM_INFINITY) return;   /* reservations count against the limit */
+    if (!getrlimit(RLIMIT_AS, &rl) && rl.rlim_cur != RLIM_INFINITY) { hide_initial_host_stack(); return; }   /* reservations count against the limit */
     uintptr_t min_addr = 0x10000;
     int fd = open("/proc/sys/vm/mmap_min_addr", O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
@@ -8319,7 +8389,7 @@ void tt_address_space_init(const char *exe, char **argv)
             if (full_kuser && ok) tt_kuser_reserved = true;
         }
     };
-    uintptr_t cur = 0;
+    uintptr_t cur = 0, stack_lo = 0, stack_hi = 0;
     for (char *l = buf, *nl; (nl = strchr(l, '\n')); l = nl + 1) {
         *nl = 0;
         char *end; uintptr_t lo = strtoul(l, &end, 16), hi = *end == '-' ? strtoul(end + 1, NULL, 16) : 0;
@@ -8335,11 +8405,14 @@ void tt_address_space_init(const char *exe, char **argv)
         }
         /* below the initial stack: room to grow that is smaller than the kernel's stack guard gap, so that
          * nothing else is ever mapped into it */
-        uintptr_t stop = strstr(l, "[stack]") && lo > cur + 0x80000 ? lo - 0x80000 : lo;
+        bool is_stack = strstr(l, "[stack]") != NULL;
+        uintptr_t stop = is_stack && lo > cur + 0x80000 ? lo - 0x80000 : lo;
+        if (is_stack && hi > stop) { stack_lo = stop; stack_hi = hi; }
         if (lo > cur) gap(cur, stop);
         cur = hi;
     }
     gap(cur, (uintptr_t)0x7FFFFFFFF000ull);
+    if (stack_hi > stack_lo) tt_vm_hide_range((void *)stack_lo, stack_hi - stack_lo);
     /* The layout stands on one assumption: the kernel puts what it places itself (malloc, thread stacks, host
      * libraries) into the window left free. Checked, not assumed. Bug: with the kernel's bottom-up layout
      * (setarch -L / ADDR_COMPAT_LAYOUT, vm.legacy_va_layout=1: the search starts at 42 TB, above the window) and
@@ -8367,10 +8440,10 @@ void tt_address_space_init(const char *exe, char **argv)
         uintptr_t a = resv[i].a, e = resv[i].e;
         if (resv[i].in_pool) {
             uintptr_t pa = up64k(a), pe = e & ~(uintptr_t)0xFFFF;
-            if (a < pa) tt_vm_hide_range((void *)a, pa - a);
-            if (pe < e) tt_vm_hide_range((void *)pe, e - pe);
+            if (a < pa) vm_hide_range_impl((void *)a, pa - a, false);
+            if (pe < e) vm_hide_range_impl((void *)pe, e - pe, false);
         } else {
-            tt_vm_hide_range((void *)a, e - a);
+            vm_hide_range_impl((void *)a, e - a, false);
         }
     }
     uint64_t total = 0;
@@ -8574,6 +8647,14 @@ void tt_address_space_init(const char *exe, char **argv)
             s.reserved = true;
     }
     { extern void tt_host_reserve_init(void); tt_host_reserve_init(); }   /* host_reserve.cpp */
+    {
+        struct rlimit sl;
+        size_t room = 0x20000;
+        if (!getrlimit(RLIMIT_STACK, &sl) && sl.rlim_cur != RLIM_INFINITY && sl.rlim_cur / 2 < room)
+            room = (size_t)(sl.rlim_cur / 2) & ~(size_t)0xFFF;
+        if (room >= 0x10000) grow_initial_stack(room);
+    }
+    hide_initial_host_stack();
     if (laa) { user_limit = 0xFFFEFFFFu; return; }
     /* mappings now start right below 0x7FFF0000: keep the 64 KiB of KUSER_SHARED_DATA (0x7FFE0000: one page of
      * data, the rest reserved, as on Windows) for tt_kuser_init. Bug while writing this: the first malloc arena

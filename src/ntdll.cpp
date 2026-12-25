@@ -9042,8 +9042,10 @@ static inline bool vm_range_in_user(const void *p, SIZE_T n)
 }
 static NTSTATUS_ nt_read_virtual_memory_impl(HANDLE h, const void *addr, void *buf, SIZE_T n, SIZE_T *done, bool probe_guest)
 {
+    extern bool tt_vm_hidden_overlaps(const void *p, size_t n);   /* kernel32_vm.cpp */
     NTSTATUS pst = 0;
-    if (probe_guest && done && !tt_probe_write_range(done, sizeof(SIZE_T), &pst)) return (NTSTATUS_)pst;
+    if (probe_guest && done && (tt_vm_hidden_overlaps(done, sizeof(SIZE_T)) || !tt_probe_write_range(done, sizeof(SIZE_T), &pst)))
+        return pst ? (NTSTATUS_)pst : ST_ACCESS_VIOLATION;
     if ((TT_64 ? !vm_range_in_user(addr, n) : (n && (uintptr_t)addr + n - 1 < (uintptr_t)addr)) ||
         (probe_guest && !vm_range_in_user(buf, n))) return ST_ACCESS_VIOLATION;
     if (done) { SIZE_T z = 0; memcpy(done, &z, sizeof z); }
@@ -9057,11 +9059,10 @@ static NTSTATUS_ nt_read_virtual_memory_impl(HANDLE h, const void *addr, void *b
         if (pst == (NTSTATUS)0x80000001 /* STATUS_GUARD_PAGE_VIOLATION */) return (NTSTATUS_)pst;
         if (!buf) return (NTSTATUS_)0x8000000D;   /* STATUS_PARTIAL_COPY: NULL user destination buffer */
     }
-    typedef BOOL (WINAPI *rpm_t)(HANDLE, const void *, void *, SIZE_T, SIZE_T *);
-    static void *rpm_slot_; rpm_t const rpm = (rpm_t)tt_cached_builtin(&rpm_slot_, "kernel32", "ReadProcessMemory");
+    extern BOOL tt_vm_read(HANDLE p, const void *addr, void *buf, SIZE_T n, SIZE_T *done, bool probe_buf);   /* kernel32_ext.cpp */
     DWORD saved = tt_get_last_error();
     SIZE_T local_done = 0;
-    BOOL ok = rpm(h, addr, buf, n, &local_done);
+    BOOL ok = tt_vm_read(h, addr, buf, n, &local_done, probe_guest);
     DWORD e = tt_get_last_error();
     tt_set_last_error(saved);
     if (ok) {
@@ -9082,8 +9083,10 @@ static WINAPI NTSTATUS_ tt_NtReadVirtualMemory(HANDLE h, const void *addr, void 
  * written (topic 179: it was WriteProcessMemory, which writes PAGE_EXECUTE_READ pages and ACCESS_DENIED for everything else) */
 static WINAPI NTSTATUS_ tt_NtWriteVirtualMemory(HANDLE h, void *addr, const void *buf, SIZE_T n, SIZE_T *done)
 {
+    extern bool tt_vm_hidden_overlaps(const void *p, size_t n);   /* kernel32_vm.cpp */
     NTSTATUS pst = 0;
-    if (done && !tt_probe_write_range(done, sizeof(SIZE_T), &pst)) return (NTSTATUS_)pst;
+    if (done && (tt_vm_hidden_overlaps(done, sizeof(SIZE_T)) || !tt_probe_write_range(done, sizeof(SIZE_T), &pst)))
+        return pst ? (NTSTATUS_)pst : ST_ACCESS_VIOLATION;
     if (!vm_range_in_user(addr, n) || !vm_range_in_user(buf, n)) return ST_ACCESS_VIOLATION;
     if (done) { SIZE_T z = 0; memcpy(done, &z, sizeof z); }
     if (!n) return ST_SUCCESS;

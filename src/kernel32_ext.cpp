@@ -3129,11 +3129,39 @@ static WINAPI BOOL tt_K32GetWsChangesEx(HANDLE p, PSAPI_WS_WATCH_INFORMATION_EX_
  * and PROCESS_VM_OPERATION; review 145 F3), 0 for ours; *pidfd: its pidfd (-1: none), to know the pid is still its */
 static bool still_there(int pidfd) { pollfd x = { pidfd, POLLIN, 0 }; return pidfd < 0 || poll(&x, 1, 0) == 0; }   /* (readable: it ended, its pid may be another's) */
 extern NTSTATUS tt_vm_target_nt(HANDLE p, DWORD need, pid_t *pid);   /* kernel32_vm.cpp */
-static bool remote_touch(HANDLE p, pid_t pid, uintptr_t a, size_t n);
-extern bool tt_kuser_page(void);   /* kuser.cpp */
-static WINAPI BOOL tt_ReadProcessMemory(HANDLE p, const void *addr, void *buf, SIZE_T n, SIZE_T *done)
+extern uintptr_t tt_vm_hid_below2g, tt_vm_hid_above2g;   /* kernel32_vm.cpp */
+extern bool tt_vm_hidden_first(uintptr_t qlo, uintptr_t qhi, uintptr_t *hit_lo_out);
+static inline bool local_hidden_first(uintptr_t lo, size_t n, uintptr_t *hit_lo)
 {
-    if (done && !tt_mem_writable(done, sizeof(*done))) { tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
+    if (!n) return false;
+    uintptr_t hi = lo + n;
+    if (hi <= lo) hi = ~(uintptr_t)0;
+    if constexpr (TT_64) {
+        if (__builtin_expect(lo >= 0x7FFF0000u && hi <= __atomic_load_n(&tt_vm_hid_above2g, __ATOMIC_ACQUIRE), 1))
+            return false;
+        if (__builtin_expect(hi <= __atomic_load_n(&tt_vm_hid_below2g, __ATOMIC_ACQUIRE), 1))
+            return false;
+    } else {
+        if (__builtin_expect(hi <= __atomic_load_n(&tt_vm_hid_below2g, __ATOMIC_ACQUIRE), 1))
+            return false;
+        if (__builtin_expect(lo >= 0x7FFF0000u && hi <= __atomic_load_n(&tt_vm_hid_above2g, __ATOMIC_ACQUIRE), 1))
+            return false;
+    }
+    return tt_vm_hidden_first(lo, hi, hit_lo);
+}
+struct tt_wpm_cache;
+static tt_wpm_cache *wpm_cache(tt_object *o);
+static bool remote_read_limits(tt_object *o, pid_t pid, uint64_t *tmax_out, uint64_t *slo_out, uint64_t *shi_out);
+static bool remote_touch(HANDLE p, pid_t pid, uintptr_t a, size_t n);
+struct vm_region { DWORD state, protect, type; uintptr_t end; };
+static bool query_region(pid_t pid, uintptr_t a, vm_region &g);
+extern bool tt_kuser_page(void);   /* kuser.cpp */
+static BOOL vm_read_impl(HANDLE p, const void *addr, void *buf, SIZE_T n, SIZE_T *done, bool probe_done, bool probe_buf)
+{
+    if (probe_done && done && (local_hidden_first((uintptr_t)done, sizeof(*done), nullptr) || !tt_mem_writable(done, sizeof(*done)))) {
+        tt_set_last_nt_error((NTSTATUS)0xC0000005);
+        return FALSE;
+    }
     if (done) *done = 0;   /* also when the handle or its rights fail (NtReadVirtualMemory, Win11) */
     pid_t pid = 0; int pidfd = -1;
     NTSTATUS st = p == (HANDLE)(LONG_PTR)-1 ? 0 : tt_vm_target_nt(p, 0x10 /* PROCESS_VM_READ */, &pid);
@@ -3150,7 +3178,7 @@ static WINAPI BOOL tt_ReadProcessMemory(HANDLE p, const void *addr, void *buf, S
     auto past = [&](const void *at) { return (uintptr_t)at > max || n > max - (uintptr_t)at + 1; };
     /* Recorded on Windows 11 26100 (sweep111, q1440.vm.*.ReadProcessMemory.*): a 64-bit process gets ERROR_NOACCESS for a range beyond user
      * space, also for no bytes; everything else that cannot be read or written is ERROR_PARTIAL_COPY */
-    if (TT_64 && !pid && (past(addr) || past(buf))) { tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
+    if (TT_64 && !pid && (past(addr) || (probe_buf && past(buf)))) { tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
     if (!n) { if (done) *done = 0; return TRUE; }
     if (!buf || (TT_64 && n > ~(uintptr_t)0 - (uintptr_t)buf)) {
         if (done) *done = 0;
@@ -3159,7 +3187,7 @@ static WINAPI BOOL tt_ReadProcessMemory(HANDLE p, const void *addr, void *buf, S
     }
     /* from KUSER_SHARED_DATA over the end of its page: what is there (the same rows) */
     if (!pid && (uintptr_t)addr >= 0x7FFE0000u && (uintptr_t)addr < 0x7FFE1000u && n > 0x7FFE1000u - (uintptr_t)addr) {
-        if (tt_ReadProcessMemory(p, addr, buf, 0x7FFE1000u - (uintptr_t)addr, done)) tt_set_last_nt_error((NTSTATUS)0x8000000D);
+        if (vm_read_impl(p, addr, buf, 0x7FFE1000u - (uintptr_t)addr, done, false, probe_buf)) tt_set_last_nt_error((NTSTATUS)0x8000000D);
         return FALSE;
     }
     if (n > ~(uintptr_t)0 - (uintptr_t)addr) {
@@ -3167,10 +3195,19 @@ static WINAPI BOOL tt_ReadProcessMemory(HANDLE p, const void *addr, void *buf, S
         tt_set_last_nt_error((NTSTATUS)0x8000000D);
         return FALSE;
     }
-    if (!TT_64 && __builtin_expect(past(buf), 0)) {   /* above a 32-bit program's limit lies the runtime's own memory, its stack too: as if nothing were there */
+    if (!TT_64 && probe_buf && __builtin_expect(past(buf), 0)) {   /* above a 32-bit program's limit lies the runtime's own memory, its stack too: as if nothing were there */
         if ((uintptr_t)buf > max) buf = nullptr;
         else {
-            if (tt_ReadProcessMemory(p, addr, buf, max - (uintptr_t)buf + 1, done)) tt_set_last_nt_error((NTSTATUS)0x8000000D);
+            if (vm_read_impl(p, addr, buf, max - (uintptr_t)buf + 1, done, false, probe_buf)) tt_set_last_nt_error((NTSTATUS)0x8000000D);
+            return FALSE;
+        }
+    }
+    /* MLI-1: reject reads into local hidden runtime ranges (host [stack], SYSSTACK/ALTSTACK, internal slabs) */
+    if (probe_buf && buf) {
+        uintptr_t hlo = 0;
+        if (__builtin_expect(local_hidden_first((uintptr_t)buf, n, &hlo), 0)) {
+            if (hlo <= (uintptr_t)buf) { if (done) *done = 0; tt_set_last_nt_error((NTSTATUS)0x8000000D); return FALSE; }
+            if (vm_read_impl(p, addr, buf, hlo - (uintptr_t)buf, done, false, false)) tt_set_last_nt_error((NTSTATUS)0x8000000D);
             return FALSE;
         }
     }
@@ -3178,6 +3215,7 @@ static WINAPI BOOL tt_ReadProcessMemory(HANDLE p, const void *addr, void *buf, S
      * running clock (kuser.cpp tt_kuser_stop) */
     if (pid && (uintptr_t)addr >= 0x7FFE0000u && (uintptr_t)addr + n <= 0x7FFE1000u && tt_kuser_page() && still_there(pidfd)) pid = 0;
     bool self = !pid;
+    bool skip_pvm = false;
     if (self) {
         /* Win11 MmCopyVirtualMemory validates the entire source range before copying: a span crossing
          * into PAGE_NOACCESS / PAGE_GUARD / uncommitted memory returns ERROR_PARTIAL_COPY with *done = 0. */
@@ -3205,10 +3243,61 @@ static WINAPI BOOL tt_ReadProcessMemory(HANDLE p, const void *addr, void *buf, S
             cur = next;
         }
         pid = (pid_t)tt_self_pid();
-    } else if (!still_there(pidfd)) { if (done) *done = 0; tt_set_last_nt_error((NTSTATUS)0x8000000D); return FALSE; }
-    struct iovec l = { buf, n }, r = { (void *)addr, n };
-    ssize_t got = process_vm_readv(pid, &l, 1, &r, 1, 0);
-    if (got < 0 || (SIZE_T)got != n) {
+    } else {
+        if (!still_there(pidfd)) { if (done) *done = 0; tt_set_last_nt_error((NTSTATUS)0x8000000D); return FALSE; }
+        /* MLI-2: clamp cross-process reads against target user limit and target hidden host ranges */
+        tt::Ref proc_obj = p != (HANDLE)(LONG_PTR)-1 ? tt::handle(p, TT_OBJ_PROCESS) : tt::Ref();
+        uint64_t tmax = 0, tslo = 0, tshi = 0;
+        if (proc_obj && remote_read_limits(proc_obj.get(), pid, &tmax, &tslo, &tshi)) {
+            uint64_t a64 = (uint64_t)(uintptr_t)addr, e64 = a64 + (uint64_t)n;
+            if (tmax && a64 > tmax) {
+#ifdef __x86_64__
+                if (a64 >= UINT64_C(0x100000000) && tmax <= 0xFFFFFFFFull) {
+                    skip_pvm = true;
+                } else
+#endif
+                {
+                    if (done) *done = 0;
+                    tt_set_last_nt_error((NTSTATUS)0x8000000D);
+                    return FALSE;
+                }
+            } else {
+                if (tmax && e64 - 1 > tmax) {
+                    if (vm_read_impl(p, addr, buf, (SIZE_T)(tmax - a64 + 1), done, false, probe_buf)) tt_set_last_nt_error((NTSTATUS)0x8000000D);
+                    return FALSE;
+                }
+                if (tshi > tslo && a64 < tshi && e64 > tslo) {
+                    if (a64 >= tslo) { if (done) *done = 0; tt_set_last_nt_error((NTSTATUS)0x8000000D); return FALSE; }
+                    if (vm_read_impl(p, addr, buf, (SIZE_T)(tslo - a64), done, false, probe_buf)) tt_set_last_nt_error((NTSTATUS)0x8000000D);
+                    return FALSE;
+                }
+#ifdef __x86_64__
+                if (tmax > 0xFFFFFFFFull && a64 < UINT64_C(0x80000000000) && e64 > UINT64_C(0x60000000000)) {
+                    uint64_t wlo = a64 > UINT64_C(0x60000000000) ? a64 : UINT64_C(0x60000000000);
+                    uint64_t whi = e64 < UINT64_C(0x80000000000) ? e64 : UINT64_C(0x80000000000);
+                    uint64_t cur = wlo & ~UINT64_C(0xFFF);
+                    while (cur < whi) {
+                        vm_region rg = {};
+                        if (!query_region(pid, (uintptr_t)cur, rg) || rg.state != 0x1000 /* MEM_COMMIT */ || rg.end <= cur) {
+                            if (cur <= a64) { if (done) *done = 0; tt_set_last_nt_error((NTSTATUS)0x8000000D); return FALSE; }
+                            if (vm_read_impl(p, addr, buf, (SIZE_T)(cur - a64), done, false, probe_buf)) tt_set_last_nt_error((NTSTATUS)0x8000000D);
+                            return FALSE;
+                        }
+                        cur = rg.end;
+                    }
+                }
+#endif
+            }
+        }
+    }
+    ssize_t got = -1;
+    if (skip_pvm) {
+        errno = EFAULT;
+    } else {
+        struct iovec l = { buf, n }, r = { (void *)addr, n };
+        got = process_vm_readv(pid, &l, 1, &r, 1, 0);
+    }
+    if (!skip_pvm && (got < 0 || (SIZE_T)got != n)) {
         int saved_errno = errno;
         extern bool tt_vm_ws_materialize(const void *addr, size_t len);   /* kernel32_vm.cpp */
         extern bool tt_vm_cow_materialize(void *addr, size_t len);        /* kernel32_vm.cpp */
@@ -3235,6 +3324,12 @@ static WINAPI BOOL tt_ReadProcessMemory(HANDLE p, const void *addr, void *buf, S
         ssize_t sgot = 0;
         int serr = 0;
         if (wow64_host_rpm(p, pid, addr, buf, n, &sgot, &serr)) {
+            if (sgot < 0 && serr == EFAULT) {
+                extern bool tt_vm_ws_materialize(const void *addr, size_t len);
+                extern bool tt_vm_cow_materialize(void *addr, size_t len);
+                if (tt_vm_ws_materialize(buf, n) | tt_vm_cow_materialize(buf, n))
+                    wow64_host_rpm(p, pid, addr, buf, n, &sgot, &serr);
+            }
             got = sgot;
             if (sgot < 0) errno = serr;
         }
@@ -3248,6 +3343,14 @@ static WINAPI BOOL tt_ReadProcessMemory(HANDLE p, const void *addr, void *buf, S
     if (done) *done = got > 0 ? (SIZE_T)got : 0;
     if (got < 0 || (SIZE_T)got != n) { tt_set_last_nt_error((NTSTATUS)0x8000000D); return FALSE; }
     return TRUE;
+}
+BOOL tt_vm_read(HANDLE p, const void *addr, void *buf, SIZE_T n, SIZE_T *done, bool probe_buf)
+{
+    return vm_read_impl(p, addr, buf, n, done, false, probe_buf);
+}
+static WINAPI BOOL tt_ReadProcessMemory(HANDLE p, const void *addr, void *buf, SIZE_T n, SIZE_T *done)
+{
+    return vm_read_impl(p, addr, buf, n, done, true, true);
 }
 /* pages a write may put bytes into as they are: committed, PAGE_READWRITE, PAGE_WRITECOPY, PAGE_EXECUTE_READWRITE or
  * PAGE_EXECUTE_WRITECOPY, no guard page */
@@ -3286,6 +3389,9 @@ struct tt_wpm_cache {
     int nr, next;
     uintptr_t none_lo, none_hi;   /* nothing to read there at generation none_gen: reads fail without asking (remote_touch) */
     uint64_t none_gen;
+    uint64_t target_max;       /* cached target lpMaximumApplicationAddress (MLI-2) */
+    uint64_t target_stack_lo, target_stack_hi;   /* cached target Linux [stack] range (MLI-2) */
+    bool target_limits_done;
 };
 void tt_wpm_cache_free(tt_wpm_cache *c)
 {
@@ -3322,6 +3428,66 @@ tt_proc_page *tt_proc_page_of(tt_object *o, int pid)
     tt_proc_page *p = (tt_proc_page *)(uintptr_t)c->gen;
     return p && p->version == TT_PROC_PAGE_VERSION ? p : NULL;
 }
+static bool remote_read_limits(tt_object *o, pid_t pid, uint64_t *tmax_out, uint64_t *slo_out, uint64_t *shi_out)
+{
+    tt_wpm_cache *c = wpm_cache(o);
+    if (!c) return false;
+    if (__builtin_expect(__atomic_load_n(&c->target_limits_done, __ATOMIC_ACQUIRE), 1)) {
+        *tmax_out = c->target_max; *slo_out = c->target_stack_lo; *shi_out = c->target_stack_hi;
+        return true;
+    }
+    uint64_t tmax = 0, slo = 0, shi = 0;
+    bool has_above_4g = false, has_high_seal = false;
+    {
+        char mp[48]; snprintf(mp, sizeof mp, "/proc/%d/maps", (int)pid);
+        if (FILE *f = fopen(mp, "re")) {
+            char line[4096 + 128];
+            while (fgets(line, sizeof line, f)) {
+                unsigned long long lo, hi; char perms[5];
+                if (sscanf(line, "%llx-%llx %4s", &lo, &hi, perms) != 3) continue;
+                if (hi > UINT64_C(0x100000000)) has_above_4g = true;
+                if (lo <= 0x7FFF0000ull && hi > 0x7FFF0000ull && perms[0] == '-' && perms[1] == '-' && perms[2] == '-') has_high_seal = true;
+                if (strstr(line, "[stack]") && hi > lo) { slo = lo; shi = hi; }
+            }
+            fclose(f);
+        }
+    }
+    tt_proc_page *pg = tt_proc_page_of(o, pid);
+    if (pg && pg->bits == 64) {
+        tmax = UINT64_C(0x7FFFFFFEFFFF);
+    } else if (!tt_proc_stopped(pid)) {
+        tt_vm_mbi v = {};
+        DWORD e = tt_hbroker_vm(pid, TT_VM_QUERY, 0x7FFF0000u, 0, 0, 0, 0, NULL, &v);
+        if (e == ERROR_INVALID_PARAMETER && !tt_hb_vm_noanswer) {
+            tmax = 0x7FFEFFFFu;
+        } else if (e == 0) {
+            if (pg && pg->bits == 32) {
+                tmax = 0xFFFEFFFFu;
+            } else {
+                tt_vm_mbi v64 = {};
+                DWORD e64 = tt_hbroker_vm(pid, TT_VM_QUERY, UINT64_C(0x100000000), 0, 0, 0, 0, NULL, &v64);
+                tmax = (e64 == 0) ? UINT64_C(0x7FFFFFFEFFFF) : 0xFFFEFFFFu;
+            }
+        }
+    }
+    if (!tmax) {
+        if (has_above_4g) tmax = UINT64_C(0x7FFFFFFEFFFF);
+        else tmax = has_high_seal ? 0x7FFEFFFFu : 0xFFFEFFFFu;
+    }
+    {
+        tt::ScopedLock l(c->lock);
+        if (!c->target_limits_done) {
+            c->target_max = tmax;
+            c->target_stack_lo = slo;
+            c->target_stack_hi = shi;
+            __atomic_store_n(&c->target_limits_done, true, __ATOMIC_RELEASE);
+        } else {
+            tmax = c->target_max; slo = c->target_stack_lo; shi = c->target_stack_hi;
+        }
+    }
+    *tmax_out = tmax; *slo_out = slo; *shi_out = shi;
+    return true;
+}
 /* A read of [a, a + n) in process pid failed at a: memory that Titania only fills or opens when the process touches it (a
  * builtin DLL's export directory, a page that was PAGE_NOACCESS) is there on Windows. true: it is now, read again. */
 static bool remote_touch(HANDLE p, pid_t pid, uintptr_t a, size_t n)
@@ -3357,7 +3523,6 @@ extern bool tt_vm_guard_consume(const void *addr);   /* kernel32.cpp */
 /* the region of process pid (0: ours) at a: its state, protection, type and end; false: none (beyond user space). Ours
  * through the runtime's own query, not the VirtualQuery export (on Windows kernelbase calls NtQueryVirtualMemory: a hook
  * on VirtualQuery never sees WriteProcessMemory; review 179 L3) */
-struct vm_region { DWORD state, protect, type; uintptr_t end; };
 static bool query_region(pid_t pid, uintptr_t a, vm_region &g)
 {
     if (pid) {
@@ -3458,18 +3623,21 @@ bool tt_proc_stopped(pid_t pid)
  * from the Linux one the runtime gave it (win_to_prot: writable only for RW, WC, ERW, EWC; executable and not writable for
  * EXECUTE(_READ); guard pages and uncommitted memory have none) in /proc/<pid>/maps. 1: writable, *wr: how much of
  * [a, a + n) lies in writable mappings; 2: EXECUTE(_READ), *wr: how much lies in its mapping; 0: anything else */
-static int maps_class(pid_t pid, uintptr_t a, size_t n, size_t *wr)
+static int maps_class(pid_t pid, uintptr_t a, size_t n, size_t *wr, uint64_t tmax = 0)
 {
+    *wr = 0;
+    if (tmax && (uint64_t)a > tmax) return 0;
     char p[48]; snprintf(p, sizeof p, "/proc/%d/maps", (int)pid);
     FILE *f = fopen(p, "re");
-    *wr = 0;
     if (!f) return 0;
     char line[4096 + 128];
     uintptr_t at = a, end = a + n < a ? UINTPTR_MAX : a + n;
+    if (tmax && tmax < UINTPTR_MAX && end > (uintptr_t)(tmax + 1)) end = (uintptr_t)(tmax + 1);
     int cls = 0;
     while (fgets(line, sizeof line, f)) {
         unsigned long long lo, hi; char perms[5];
         if (sscanf(line, "%llx-%llx %4s", &lo, &hi, perms) != 3 || lo > UINTPTR_MAX) continue;
+        if (strstr(line, "[stack]") || strstr(line, "[heap]") || strstr(line, "[vdso]") || strstr(line, "[vvar")) continue;
         uintptr_t h = hi > UINTPTR_MAX ? UINTPTR_MAX : (uintptr_t)hi;
         if (!cls) {
             if (h <= a) continue;
@@ -3481,16 +3649,16 @@ static int maps_class(pid_t pid, uintptr_t a, size_t n, size_t *wr)
         if (at >= end) break;
     }
     fclose(f);
-    if (cls) *wr = at >= end ? n : (size_t)(at - a);
+    if (cls) *wr = at >= end ? (size_t)(end - a) : (size_t)(at - a);
     return cls;
 }
 /* the write to a process without an answering broker: through the cache's /proc/<pid>/mem, by maps_class. A PAGE_EXECUTE(_READ)
  * first page is written to the end of its mapping: the outcome of Windows' protect, write and restore (review 168 P1: a
  * suspend-patch-resume of code waited for the broker's timeout, then could not write it) */
-static DWORD nobroker_write(pid_t pid, int pidfd, int memfd, uintptr_t a, const void *buf, size_t n, SIZE_T *done, bool unprotect)
+static DWORD nobroker_write(pid_t pid, int pidfd, int memfd, uintptr_t a, const void *buf, size_t n, SIZE_T *done, bool unprotect, uint64_t tmax = 0)
 {
     size_t wr = 0;
-    int cls = maps_class(pid, a, n, &wr);
+    int cls = maps_class(pid, a, n, &wr, tmax);
     if (!still_there(pidfd)) return ERROR_ACCESS_DENIED;   /* (the maps were that process's) */
     if (cls == 1 || (cls == 2 && unprotect)) return mem_write(memfd, a, buf, wr, n, done);
     if (unprotect) return ERROR_NOACCESS;
@@ -3500,7 +3668,7 @@ static DWORD nobroker_write(pid_t pid, int pidfd, int memfd, uintptr_t a, const 
 /* another process's write through the cache's /proc/<pid>/mem, opened once and then checked against the pidfd: it holds that
  * process's memory from then on, which a pid named at each call would not (review 145 (d)). The writable ranges come from
  * and go to the cache: the common case, a writable range written before, takes no broker round trip */
-static DWORD remote_write(tt_wpm_cache *c, pid_t pid, int pidfd, uintptr_t a, const void *buf, size_t n, SIZE_T *done, bool unprotect)
+static DWORD remote_write(tt_object *o, tt_wpm_cache *c, pid_t pid, int pidfd, uintptr_t a, const void *buf, size_t n, SIZE_T *done, bool unprotect)
 {
     pthread_mutex_lock(&c->lock);
     if (c->memfd < 0) {
@@ -3518,11 +3686,16 @@ static DWORD remote_write(tt_wpm_cache *c, pid_t pid, int pidfd, uintptr_t a, co
     int memfd = c->memfd;
     pthread_mutex_unlock(&c->lock);
     if (cached) return mem_write(memfd, a, buf, n, n, done);
-    if (tt_proc_stopped(pid)) return nobroker_write(pid, pidfd, memfd, a, buf, n, done, unprotect);
+    auto nb_write = [&]() {
+        uint64_t tmax = 0, slo = 0, shi = 0;
+        if (o) remote_read_limits(o, pid, &tmax, &slo, &shi);
+        return nobroker_write(pid, pidfd, memfd, a, buf, n, done, unprotect, tmax);
+    };
+    if (tt_proc_stopped(pid)) return nb_write();
     bool noanswer = false;
     uintptr_t span = 0;
     size_t ok = remote_writable(pid, a, n, &noanswer, &span);
-    if (noanswer) return nobroker_write(pid, pidfd, memfd, a, buf, n, done, unprotect);
+    if (noanswer) return nb_write();
     if (ok) {
         if (c->gen) {
             pthread_mutex_lock(&c->lock);
@@ -3533,7 +3706,7 @@ static DWORD remote_write(tt_wpm_cache *c, pid_t pid, int pidfd, uintptr_t a, co
     }
     if (!unprotect) { if (done) *done = 0; return n ? ERROR_PARTIAL_COPY : 0; }
     vm_region r;
-    if (!query_region(pid, a, r)) return tt_hb_vm_noanswer ? nobroker_write(pid, pidfd, memfd, a, buf, n, done, unprotect) : ERROR_INVALID_PARAMETER;
+    if (!query_region(pid, a, r)) return tt_hb_vm_noanswer ? nb_write() : ERROR_INVALID_PARAMETER;
     if (r.state != 0x1000 /* MEM_COMMIT */) return ERROR_NOACCESS;
     switch (r.protect & 0xFF) {
     case 0x04: case 0x08: case 0x40: case 0x80:   /* writable: 0 bytes, a guard page, or changed meanwhile */
@@ -3600,12 +3773,19 @@ static DWORD tt_vm_write_impl(HANDLE p, void *addr, const void *buf, SIZE_T n, S
         if (nt_out) *nt_out = (NTSTATUS)0xC0000005;
         return ERROR_NOACCESS;
     }
+    if (n) {
+        uintptr_t bhlo = 0;
+        if (__builtin_expect(local_hidden_first((uintptr_t)buf, n, &bhlo), 0)) {
+            if (pid) { if (done) *done = 0; return ERROR_PARTIAL_COPY; }
+            buf = nullptr;   /* same as past(buf): fails cleanly with exact Win11 precedence */
+        }
+    }
     if (pid && p != (HANDLE)(LONG_PTR)-1) {
         tt::Ref o = tt::handle(p, TT_OBJ_PROCESS);
         if (o) pidfd = o->u.process.pidfd;
         tt_wpm_cache *c = o ? wpm_cache(o.get()) : NULL;
         if (!c) return ERROR_NOT_ENOUGH_MEMORY;
-        return remote_write(c, pid, pidfd, a, buf, n, done, unprotect);
+        return remote_write(o.get(), c, pid, pidfd, a, buf, n, done, unprotect);
     }
     if (!TT_64 && n) {   /* above a 32-bit program's limit lies the runtime's own memory, its stack too (sweep111, q1440.vm.*.WriteProcessMemory.*) */
         extern uintptr_t tt_max_app_address(void);
@@ -3616,6 +3796,18 @@ static DWORD tt_vm_write_impl(HANDLE p, void *addr, const void *buf, SIZE_T n, S
             vm_region g;
             if (!unprotect) { if (done) *done = 0; return ERROR_PARTIAL_COPY; }
             return query_region(0, a, g) ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER;
+        }
+    }
+    if (n) {
+        /* MLI-1: reject writes targeting local hidden runtime ranges (host [stack], SYSSTACK/ALTSTACK, internal slabs) */
+        uintptr_t ahlo = 0;
+        if (__builtin_expect(local_hidden_first(a, n, &ahlo), 0)) {
+            if (ahlo > a) {
+                DWORD e = tt_vm_write_impl(p, addr, buf, ahlo - a, done, unprotect, nt_out);
+                return e ? e : ERROR_PARTIAL_COPY;
+            }
+            if (!unprotect) { if (done) *done = 0; return ERROR_PARTIAL_COPY; }
+            return ERROR_NOACCESS;
         }
     }
     if (!unprotect && n >= 512 && (a >> 12) != ((a + n - 1) >> 12)) {
@@ -3693,7 +3885,7 @@ DWORD tt_vm_write(HANDLE p, void *addr, const void *buf, SIZE_T n, SIZE_T *done,
 }
 static WINAPI BOOL tt_WriteProcessMemory(HANDLE p, void *addr, const void *buf, SIZE_T n, SIZE_T *done)
 {
-    if (done && !tt_mem_writable(done, sizeof(*done))) { tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
+    if (done && (local_hidden_first((uintptr_t)done, sizeof(*done), nullptr) || !tt_mem_writable(done, sizeof(*done)))) { tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
     NTSTATUS st = 0;
     if (DWORD e = tt_vm_write_impl(p, addr, buf, n, done, true, &st)) {
         if (!st) {

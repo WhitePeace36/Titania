@@ -2365,3 +2365,29 @@ void tt_share_datafile_remove(const void *key)
     count_out(e, DATAFILE_BYTES);
     release(e);
 }
+/* SEC_IMAGE sections/views and LOAD_LIBRARY_AS_IMAGE_RESOURCE holds (VWC-1): hold IMAGE_BYTES (deny write,
+ * block delete) and B_MAPPED (block truncate) cross-process without polluting loaded-module `images`. */
+tt_share *tt_share_image_hold(dev_t dev, ino_t ino)
+{
+    tt::KeepErrno keep_errno;
+    entry *e = attach(dev, ino);
+    if (!e) return nullptr;
+    count_in(e, IMAGE_BYTES);
+    entry_ref(e);
+    unguard(e);
+    if (!e->maps++) lock_wait(e, B_MAPPED, F_RDLCK);
+    leave(e);
+    return (tt_share *)e;
+}
+void tt_share_image_drop(tt_share *s)
+{
+    if (!s) return;
+    tt::KeepErrno keep_errno;
+    entry *e = (entry *)s;
+    entry_lock(e);
+    guard(e);
+    count_out(e, IMAGE_BYTES);
+    unguard(e);
+    if (!--e->maps) lk(e->fd, F_OFD_SETLK, F_UNLCK, e->at + B_MAPPED);
+    leave(e);
+}

@@ -12209,3 +12209,11 @@ src/ws2_32.cpp                       ^test_crt_tp_pipe_1440\b
 src/iocp.cpp                         ^test_crt_tp_pipe_1440\b
 src/ntdll.cpp                        ^test_crt_tp_pipe_1440\b
 tests/test_crt_tp_pipe_1440.c        ^test_crt_tp_pipe_1440\b
+src/ntdll_thread.cpp    ^test_mem_isolation_1440\b
+src/ntdll.cpp           ^test_mem_isolation_1440\b
+src/kernel32_vm.cpp     ^test_mem_isolation_1440\b
+src/kernel32_ext.cpp    ^test_mem_isolation_1440\b
+src/file_map.cpp        ^test_mem_isolation_1440\b
+src/loader_api.cpp      ^test_mem_isolation_1440\b
+src/share.cpp           ^test_mem_isolation_1440\b
+tests/test_mem_isolation_1440.c ^test_mem_isolation_1440\b

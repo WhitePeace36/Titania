@@ -33,6 +33,15 @@ void tt_vm_unmap(void *addr, size_t size);
 uintptr_t tt_vm_find(size_t size, uintptr_t lo, uintptr_t hi, size_t align, bool top_down);   /* kernel32_vm.cpp */
 int tt_builtin_image_view_fill(uint8_t *base, size_t size);   /* loader.cpp */
 const void *tt_share_image_by_stat(const struct stat &st);   /* share.cpp */
+tt_share *tt_share_image_hold(dev_t dev, ino_t ino);         /* share.cpp */
+void tt_share_image_drop(tt_share *s);                       /* share.cpp */
+struct tt_img_hold {
+    tt_share *s;
+    explicit tt_img_hold(tt_share *s_ = nullptr) : s(s_) { tt_nosuspend_enter(); }
+    ~tt_img_hold() { if (s) tt_share_image_drop(s); tt_nosuspend_leave(); }
+    tt_img_hold(const tt_img_hold &) = delete;
+    tt_img_hold &operator=(const tt_img_hold &) = delete;
+};
 void tt_memory_register_flags(void *base, size_t size, DWORD prot, DWORD type, void *alloc_base, uint8_t flags);   /* kernel32_vm.cpp */
 void tt_memory_register_file_view(void *base, size_t size, DWORD prot, tt_share *mark);
 #ifndef MFD_NOEXEC_SEAL
@@ -104,7 +113,7 @@ DWORD win_prot_of_rwx(uint8_t m)
     if (m & 2u) return 0x08;
     return (m & 1u) ? 0x02 : 0x01;
 }
-struct image_view_info { size_t size; bool dbg_reported; };
+struct image_view_info { size_t size; bool dbg_reported; tt_share *mark; };
 std::map<uintptr_t, image_view_info> image_views;
 size_t image_views_n;
 pthread_mutex_t image_views_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -197,6 +206,8 @@ static uint64_t loaded_module_base(int fd, const pe_layout &l, const std::vector
 
 void *map_image_view(int fd, tt_object *sec_obj, void *want, uint64_t off, SIZE_T req_len, uintptr_t hi_limit, bool no_exec, DWORD *err)
 {
+    struct stat vst;
+    tt_img_hold vmark(fd >= 0 && !fstat(fd, &vst) && S_ISREG(vst.st_mode) ? tt_share_image_hold(vst.st_dev, vst.st_ino) : nullptr);
     pe_layout l; std::vector<uint8_t> hdr;
     if (!pe_layout_of(fd, &l, hdr)) { *err = 193; return NULL; }
     size_t img_size = ((size_t)l.image_size + 0xFFF) & ~(size_t)0xFFF;
@@ -379,7 +390,7 @@ void *map_image_view(int fd, tt_object *sec_obj, void *want, uint64_t off, SIZE_
         tt_memory_set_alloc_prot(base, 0x02 /* PAGE_READONLY */);
     }
     tt::ScopedLock lk(image_views_lock);
-    image_views[(uintptr_t)base] = { view_sz, false };
+    image_views[(uintptr_t)base] = { view_sz, false, std::exchange(vmark.s, nullptr) };
     __atomic_store_n(&image_views_n, image_views.size(), __ATOMIC_RELEASE);
     return base;
 }
@@ -391,7 +402,7 @@ void image_view_mark_dbg(void *base)
 }
 /* the base and extent of a SEC_IMAGE view containing p (or starting at p when exact_base is true),
  * removed atomically from the map */
-bool image_view_take(const void *p, bool exact_base, void **base_out, size_t *size_out, bool *dbg_out = nullptr)
+bool image_view_take(const void *p, bool exact_base, void **base_out, size_t *size_out, bool *dbg_out = nullptr, tt_share **mark_out = nullptr)
 {
     if (!__atomic_load_n(&image_views_n, __ATOMIC_ACQUIRE)) return false;
     tt::ScopedLock lk(image_views_lock);
@@ -403,6 +414,7 @@ bool image_view_take(const void *p, bool exact_base, void **base_out, size_t *si
         *base_out = (void *)it->first;
         *size_out = it->second.size;
         if (dbg_out) *dbg_out = it->second.dbg_reported;
+        if (mark_out) *mark_out = it->second.mark;
         image_views.erase(it);
         __atomic_store_n(&image_views_n, image_views.size(), __ATOMIC_RELEASE);
         return true;
@@ -414,6 +426,7 @@ bool image_view_take(const void *p, bool exact_base, void **base_out, size_t *si
     *base_out = (void *)it->first;
     *size_out = it->second.size;
     if (dbg_out) *dbg_out = it->second.dbg_reported;
+    if (mark_out) *mark_out = it->second.mark;
     image_views.erase(it);
     __atomic_store_n(&image_views_n, image_views.size(), __ATOMIC_RELEASE);
     return true;
@@ -482,7 +495,7 @@ struct fm_dev_ino_hash {
     }
 };
 static std::unordered_map<fm_dev_ino, std::vector<file_map_rec>, fm_dev_ino_hash> file_map_by_ino;
-struct fm_file { fm_dev_ino key; tt_share *mark; };   /* mark: every process sees that the file has a section (not SEC_IMAGE) */
+struct fm_file { fm_dev_ino key; tt_share *mark; bool is_image; };   /* mark: cross-process share hold (SEC_FILE: B_MAPPED; SEC_IMAGE: IMAGE_BYTES + B_MAPPED) */
 static std::unordered_map<tt_object *, fm_file> file_map_by_obj;
 static uint32_t file_map_count = 0;
 
@@ -493,11 +506,13 @@ static void file_map_track(tt_object *o, int fd, DWORD prot, const struct stat *
     if (known) st = *known;
     if (!o || fd < 0 || (!known && fstat(fd, &st)) || !S_ISREG(st.st_mode)) return;
     fm_dev_ino key{ st.st_dev, st.st_ino };
-    tt_map_hold mark(!data_file(prot) ? nullptr : early ? std::exchange(*early, nullptr) : tt_share_map(st.st_dev, st.st_ino));
+    const bool img = (prot & 0x1000000u /* SEC_IMAGE */) != 0;
+    tt_map_hold dmark(!data_file(prot) ? nullptr : early ? std::exchange(*early, nullptr) : tt_share_map(st.st_dev, st.st_ino));
+    tt_img_hold imark(img ? tt_share_image_hold(st.st_dev, st.st_ino) : nullptr);
     tt::ScopedWrLock l(file_map_lock);
     if (file_map_by_obj.count(o)) return;
     file_map_by_ino[key].push_back({ o, st.st_dev, st.st_ino, prot });
-    file_map_by_obj[o] = { key, mark.s }; mark.s = nullptr;
+    file_map_by_obj[o] = { key, img ? std::exchange(imark.s, nullptr) : std::exchange(dmark.s, nullptr), img };
     __atomic_add_fetch(&file_map_count, 1u, __ATOMIC_RELEASE);
 }
 void tt_file_map_track(tt_object *o, int fd, DWORD prot) { file_map_track(o, fd, prot); }
@@ -509,11 +524,13 @@ void tt_file_map_untrack(tt_object *o)
             __atomic_sub_fetch(&sec_reloc_base_count, 1u, __ATOMIC_RELEASE);
     }
     if (!__atomic_load_n(&file_map_count, __ATOMIC_ACQUIRE)) return;
-    tt_map_hold mark;
+    tt_map_hold dmark;
+    tt_img_hold imark;
     tt::ScopedWrLock l(file_map_lock);
     auto oit = file_map_by_obj.find(o);
     if (oit == file_map_by_obj.end()) return;
-    mark.s = oit->second.mark;
+    if (oit->second.is_image) imark.s = oit->second.mark;
+    else dmark.s = oit->second.mark;
     auto bit = file_map_by_ino.find(oit->second.key);
     if (bit != file_map_by_ino.end()) {
         auto &v = bit->second;
@@ -1056,16 +1073,19 @@ bool tt_unmap_view_local(const void *p, bool exact_base)
     void *base = NULL;
     size_t n = 0;
     bool dbg_rep = false;
-    if (image_view_take(p, exact_base, &base, &n, &dbg_rep)) {   /* a SEC_IMAGE view */
-        if (dbg_rep && __builtin_expect(tt_dbg_on, 0)) {
-            extern bool tt_dbg_sec_image(void *base, int fd, bool load);
-            tt_dbg_sec_image(base, -1, false);
+    {
+        tt_img_hold vmark;
+        if (image_view_take(p, exact_base, &base, &n, &dbg_rep, &vmark.s)) {   /* a SEC_IMAGE view */
+            if (dbg_rep && __builtin_expect(tt_dbg_on, 0)) {
+                extern bool tt_dbg_sec_image(void *base, int fd, bool load);
+                tt_dbg_sec_image(base, -1, false);
+            }
+            extern void tt_image_view_meta_forget(const void *base);
+            extern void tt_memory_unregister_unmap(void *base, size_t size);
+            tt_image_view_meta_forget(base);   /* before unmap so VA reuse on another thread never races */
+            tt_memory_unregister_unmap(base, n);
+            return true;
         }
-        extern void tt_image_view_meta_forget(const void *base);
-        extern void tt_memory_unregister_unmap(void *base, size_t size);
-        tt_image_view_meta_forget(base);   /* before unmap so VA reuse on another thread never races */
-        tt_memory_unregister_unmap(base, n);
-        return true;
     }
     extern bool tt_memory_claim_view(const void *p, bool exact_base, void **base_out, size_t *size_out, bool *is_image_out);
     bool is_image = false;
@@ -1132,6 +1152,7 @@ HANDLE tt_section_from_pe_fd(int fd, DWORD access, bool inherit)
     o->u.mapping.fd = fd;
     o->u.mapping.size = l.image_size;
     o->u.mapping.prot = 0x20 /* PAGE_EXECUTE_READ */ | 0x1000000 /* SEC_IMAGE */;
+    file_map_track(o, fd, o->u.mapping.prot);
     HANDLE h = tt_handle_alloc_access(o, access);
     if (!h) { tt_object_release(o); return NULL; }
     if (inherit) tt_handle_set_flags(h, 1, 1);
