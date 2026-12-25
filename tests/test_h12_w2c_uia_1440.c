@@ -127,6 +127,11 @@ typedef HRESULT (WINAPI *FnUiaGetRuntimeId)(void *, SAFEARRAY **);
 typedef HRESULT (WINAPI *FnUiaGetPropertyValue)(void *, int, VARIANT *);
 typedef HRESULT (WINAPI *FnUiaGetPatternProvider)(void *, int, void **);
 typedef HRESULT (WINAPI *FnUiaSetFocus)(void *);
+typedef SAFEARRAY *(WINAPI *FnUiaProviderCallback)(HWND, int);
+typedef void    (WINAPI *FnUiaRegisterProviderCallback)(FnUiaProviderCallback);
+typedef HRESULT (WINAPI *FnUiaRaiseAutomationEvent)(void *, int);
+typedef void    (WINAPI *FnIgnoreLeaks)(void);
+typedef BOOL    (WINAPI *FnPostTestCheckForLeaks)(void);
 
 static FnUiaReturnRawElementProvider pUiaReturnRawElementProvider;
 static FnUiaHostProviderFromHwnd pUiaHostProviderFromHwnd;
@@ -138,6 +143,10 @@ static FnUiaGetRuntimeId pUiaGetRuntimeId;
 static FnUiaGetPropertyValue pUiaGetPropertyValue;
 static FnUiaGetPatternProvider pUiaGetPatternProvider;
 static FnUiaSetFocus pUiaSetFocus;
+static FnUiaRegisterProviderCallback pUiaRegisterProviderCallback;
+static FnUiaRaiseAutomationEvent pUiaRaiseAutomationEvent;
+static FnIgnoreLeaks pIgnoreLeaks;
+static FnPostTestCheckForLeaks pPostTestCheckForLeaks;
 
 /* ================================================================== H12G-8: uia_win_event_proc SEH unwind */
 
@@ -192,10 +201,14 @@ static HRESULT STDMETHODCALLTYPE h8_prov_qi(void *s, const GUID *iid, void **out
 }
 static HRESULT STDMETHODCALLTYPE h8_prov_opts(void *s, int *ret) { (void)s; *ret = 2 /* ServerSideProvider */; return S_OK; }
 static HRESULT STDMETHODCALLTYPE h8_prov_pat(void *s, int pid, void **ret) { (void)s; (void)pid; *ret = NULL; return S_OK; }
+static HWND g_h8_native_hwnd = NULL;
 static HRESULT STDMETHODCALLTYPE h8_prov_prop(void *s, int pid, VARIANT *ret)
 {
     (void)s; VariantInit(ret);
     if (pid == 30008 /* HasKeyboardFocus */) { ret->vt = VT_BOOL; ret->boolVal = VARIANT_TRUE; }
+    else if (pid == 30020 /* NativeWindowHandle */ && g_h8_native_hwnd) {
+        ret->vt = VT_I4; ret->lVal = (LONG)(intptr_t)g_h8_native_hwnd;
+    }
     return S_OK;
 }
 static HRESULT STDMETHODCALLTYPE h8_prov_host(void *s, void **ret) { (void)s; *ret = NULL; return S_OK; }
@@ -295,6 +308,92 @@ static void test_h12g_8_winevent_unwind(void *uia, HWND hwnd)
     CHECK(g_h8_prov.refs == 1, "1C: prov refcount after unwind = %ld (expected 1)", g_h8_prov.refs);
 
     g_wnd_provider = NULL;
+}
+
+/* Review-1 regression: nc_p->Release() unwinding after UiaNode creation in dispatch_uia_event
+ * (and during sa_destroy in invoke_provider_callback) must not leak UiaNode or provider refs */
+static volatile int g_raise_on_nc_rel_num = 0;
+static volatile int g_nc_rel_seen = 0;
+static MockBase g_nc_prov;
+static ULONG STDMETHODCALLTYPE nc_prov_rel(void *s)
+{
+    LONG r = InterlockedDecrement(&((MockBase *)s)->refs);
+    int n = ++g_nc_rel_seen;
+    if (g_raise_on_nc_rel_num > 0 && n == g_raise_on_nc_rel_num) {
+        g_raise_on_nc_rel_num = 0;
+        RaiseException(0xE000120Au, 0, 0, NULL);
+    }
+    return (ULONG)r;
+}
+static HRESULT STDMETHODCALLTYPE nc_prov_qi(void *s, const GUID *iid, void **out)
+{
+    if (IsEqualGUID(iid, &kIID_IUnknown) || IsEqualGUID(iid, &kIID_IRawElementProviderSimple)) {
+        base_addref(s); *out = s; return S_OK;
+    }
+    *out = NULL; return E_NOINTERFACE;
+}
+static const void *g_nc_prov_vtbl[7] = {
+    (void *)nc_prov_qi, (void *)base_addref, (void *)nc_prov_rel,
+    (void *)h8_prov_opts, (void *)h8_prov_pat, (void *)h8_prov_prop, (void *)h8_prov_host
+};
+static SAFEARRAY *WINAPI nc_provider_cb(HWND hwnd, int ptype)
+{
+    (void)hwnd;
+    if (ptype != 2 /* ProviderType_NonClientArea */) return NULL;
+    SAFEARRAY *sa = SafeArrayCreateVector(VT_UNKNOWN, 0, 1);
+    if (!sa) return NULL;
+    LONG idx = 0;
+    SafeArrayPutElement(sa, &idx, &g_nc_prov);
+    return sa;
+}
+static void call_raise_ev(void *arg)
+{
+    pUiaRaiseAutomationEvent(arg, 20005 /* EVT_AutomationFocusChanged */);
+}
+
+static void test_h12g_8_dispatch_nc_release_unwind(void *uia, HWND hwnd)
+{
+    typedef HRESULT (STDMETHODCALLTYPE *FnAddFocus)(void *, void *, void *);
+    typedef HRESULT (STDMETHODCALLTYPE *FnRemFocus)(void *, void *);
+
+    g_nc_prov.vtbl = g_nc_prov_vtbl; g_nc_prov.refs = 1;
+    g_h8_prov.vtbl = g_h8_prov_vtbl; g_h8_prov.refs = 1;
+    g_h8_fh.refs   = 1;
+    g_h8_native_hwnd = hwnd;
+
+    pIgnoreLeaks();
+    HRESULT hr = VT(uia, 39, FnAddFocus)(uia, NULL, &g_h8_fh);
+    CHECK(hr == S_OK, "1D: AddFocusChangedEventHandler hr=0x%lx", (unsigned long)hr);
+
+    pUiaRegisterProviderCallback(nc_provider_cb);
+
+    /* 1D-a: 3rd Release() is dispatch_uia_event's post-UiaNode com_release_safe(nc_p) */
+    g_nc_rel_seen = 0;
+    g_raise_on_nc_rel_num = 3;
+    struct seh_ctx sc = { 0 };
+    int caught = seh_call(call_raise_ev, &g_h8_prov, &sc);
+    CHECK(caught == 1 && sc.code == 0xE000120Au,
+          "1D-a: expected SEH 0xE000120A from post-UiaNode nc_p->Release(), got caught=%d code=0x%lx", caught, (unsigned long)sc.code);
+    CHECK(g_nc_prov.refs == 1, "1D-a: nc_prov refs after unwind = %ld (expected 1; >1 means UiaNode leaked!)", g_nc_prov.refs);
+    CHECK(g_h8_prov.refs == 1, "1D-a: prov refs after unwind = %ld (expected 1)", g_h8_prov.refs);
+
+    /* 1D-b: 2nd Release() is invoke_provider_callback's sa_destroy(sa) */
+    g_nc_rel_seen = 0;
+    g_raise_on_nc_rel_num = 2;
+    sc.code = 0;
+    caught = seh_call(call_raise_ev, &g_h8_prov, &sc);
+    CHECK(caught == 1 && sc.code == 0xE000120Au,
+          "1D-b: expected SEH 0xE000120A from sa_destroy Release(), got caught=%d code=0x%lx", caught, (unsigned long)sc.code);
+    CHECK(g_nc_prov.refs == 1, "1D-b: nc_prov refs after sa_destroy unwind = %ld (expected 1)", g_nc_prov.refs);
+    CHECK(g_h8_prov.refs == 1, "1D-b: prov refs after sa_destroy unwind = %ld (expected 1)", g_h8_prov.refs);
+
+    pUiaRegisterProviderCallback(NULL);
+    g_h8_native_hwnd = NULL;
+
+    hr = VT(uia, 40, FnRemFocus)(uia, &g_h8_fh);
+    CHECK(hr == S_OK, "1D: RemoveFocusChangedEventHandler hr=0x%lx", (unsigned long)hr);
+    CHECK(g_h8_fh.refs == 1, "1D: focus handler refs after unwind = %ld (expected 1)", g_h8_fh.refs);
+    CHECK(pPostTestCheckForLeaks() == TRUE, "1D: PostTestCheckForLeaks() detected leaked UiaNode!");
 }
 
 /* ================================================================== H12G-12: QueryInterface, COM slot probes, sparse mocks */
@@ -761,9 +860,14 @@ int main(void)
     pUiaGetPropertyValue         = (FnUiaGetPropertyValue)GetProcAddress(hUia, "UiaGetPropertyValue");
     pUiaGetPatternProvider       = (FnUiaGetPatternProvider)GetProcAddress(hUia, "UiaGetPatternProvider");
     pUiaSetFocus                 = (FnUiaSetFocus)GetProcAddress(hUia, "UiaSetFocus");
+    pUiaRegisterProviderCallback = (FnUiaRegisterProviderCallback)GetProcAddress(hUia, "UiaRegisterProviderCallback");
+    pUiaRaiseAutomationEvent     = (FnUiaRaiseAutomationEvent)GetProcAddress(hUia, "UiaRaiseAutomationEvent");
+    pIgnoreLeaks                 = (FnIgnoreLeaks)GetProcAddress(hUia, "IgnoreLeaksInCurrentlyTrackedMemory");
+    pPostTestCheckForLeaks       = (FnPostTestCheckForLeaks)GetProcAddress(hUia, "PostTestCheckForLeaks");
     CHECK(pUiaReturnRawElementProvider && pUiaHostProviderFromHwnd && pUiaProviderFromIAccessible &&
           pUiaNodeFromProvider && pUiaNodeRelease && pUiaDisconnectProvider &&
-          pUiaGetRuntimeId && pUiaGetPropertyValue && pUiaGetPatternProvider && pUiaSetFocus,
+          pUiaGetRuntimeId && pUiaGetPropertyValue && pUiaGetPatternProvider && pUiaSetFocus &&
+          pUiaRegisterProviderCallback && pUiaRaiseAutomationEvent && pIgnoreLeaks && pPostTestCheckForLeaks,
           "Missing uiautomationcore exports");
 
     HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
@@ -784,6 +888,7 @@ int main(void)
 
     if (uia && hwnd) {
         test_h12g_8_winevent_unwind(uia, hwnd);
+        test_h12g_8_dispatch_nc_release_unwind(uia, hwnd);
         test_h12g_12_probes_and_sparse(uia, hwnd);
     }
 

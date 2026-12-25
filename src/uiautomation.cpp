@@ -1236,22 +1236,30 @@ IRawElementProviderSimple_ *invoke_provider_callback(HWND hwnd, int prov_type)
     { tt::AppCall app; sa = cb(hwnd, prov_type); }
     if (!sa) return nullptr;
     IRawElementProviderSimple_ *res = nullptr;
-    if (tt_mem_readable(sa, sizeof(SAFEARRAY)) && sa->cDims == 1 &&
-        (sa->fFeatures & (0x0200u /* FADF_UNKNOWN */ | 0x0400u /* FADF_DISPATCH */)) &&
-        sa->rgsabound[0].cElements > 0) {
-        tt::IUnknown *unk = nullptr;
-        LONG idx = sa->rgsabound[0].lLbound;
-        if (sa_get_elem(sa, &idx, &unk) == S_OK && tt_probe_com_iface(unk, 3, true)) {
-            HRESULT qhr = E_NOINTERFACE;
-            { tt::AppCall app; qhr = unk->QueryInterface(IID_IRawElementProviderSimple_, (void **)&res); }
-            if (qhr != S_OK || !tt_probe_com_iface(res, 7, true)) {
-                if (qhr == S_OK) tt::com_release_safe(res);
-                res = nullptr;
+    {
+        tt::UnwindUndo res_undo(nullptr, uia_unwind_release);
+        if (tt_mem_readable(sa, sizeof(SAFEARRAY)) && sa->cDims == 1 &&
+            (sa->fFeatures & (0x0200u /* FADF_UNKNOWN */ | 0x0400u /* FADF_DISPATCH */)) &&
+            sa->rgsabound[0].cElements > 0) {
+            tt::IUnknown *unk = nullptr;
+            LONG idx = sa->rgsabound[0].lLbound;
+            if (sa_get_elem(sa, &idx, &unk) == S_OK && tt_probe_com_iface(unk, 3, true)) {
+                tt::UnwindUndo unk_undo(unk, uia_unwind_release);
+                HRESULT qhr = E_NOINTERFACE;
+                { tt::AppCall app; qhr = unk->QueryInterface(IID_IRawElementProviderSimple_, (void **)&res); }
+                if (qhr != S_OK || !tt_probe_com_iface(res, 7, true)) {
+                    if (qhr == S_OK) tt::com_release_safe(res);
+                    res = nullptr;
+                } else {
+                    res_undo.held(res);
+                }
+                unk_undo.end();
+                tt::com_release_safe(unk);
             }
-            tt::com_release_safe(unk);
         }
+        sa_destroy(sa);
+        res_undo.end();
     }
-    sa_destroy(sa);
     return res;
 }
 
@@ -3094,11 +3102,11 @@ void dispatch_uia_event(IRawElementProviderSimple_ *provider, int event_id, int 
             IRawElementProviderSimple_ *nc_p = invoke_provider_callback(prov_hwnd, 2 /* ProviderType_NonClientArea */);
             tt::UnwindUndo nc_undo(nc_p, uia_unwind_release);
             UiaNode *sn = new (std::nothrow) UiaNode(provider, prov_hwnd, nc_p, hw_p, false);
+            ds->sender_node = static_cast<void *>(sn);
             nc_undo.end();
             tt::com_release_safe(nc_p);
             hw_undo.end();
             tt::com_release_safe(hw_p);
-            ds->sender_node = static_cast<void *>(sn);
         } else {
             tt_UiaNodeFromProvider(provider, &ds->sender_node);
         }
@@ -3332,106 +3340,108 @@ static WINAPI void uia_win_event_proc(HANDLE, DWORD ev, HWND hwnd, LONG obj, LON
 
     tt::UnwindUndo hook_undo(&in_hook, [](void *p) { *static_cast<bool *>(p) = false; });
     in_hook = true;
-    tt::UnwindUndo subs_undo(subs, uia_release_subs);
+    {
+        tt::UnwindUndo subs_undo(subs, uia_release_subs);
 
-    HWND desk = get_desktop_hwnd();
-    if (ev == 0x8002u /* EVENT_OBJECT_SHOW */ && obj == 0 /* OBJID_WINDOW */ && child == 0) {
-        if (hwnd == desk || is_window_visible(hwnd)) {
-            for (UiaEventSub *s : *subs) {
-                if (s->com_focus_handler) {
-                    if (hwnd == desk) advise_hwnd_providers_added(hwnd, s->event_id, s->prop_ids);
-                } else if (hwnd_in_com_sub_scope(hwnd, s, desk)) {
-                    advise_hwnd_providers_added(hwnd, s->event_id, s->prop_ids);
+        HWND desk = get_desktop_hwnd();
+        if (ev == 0x8002u /* EVENT_OBJECT_SHOW */ && obj == 0 /* OBJID_WINDOW */ && child == 0) {
+            if (hwnd == desk || is_window_visible(hwnd)) {
+                for (UiaEventSub *s : *subs) {
+                    if (s->com_focus_handler) {
+                        if (hwnd == desk) advise_hwnd_providers_added(hwnd, s->event_id, s->prop_ids);
+                    } else if (hwnd_in_com_sub_scope(hwnd, s, desk)) {
+                        advise_hwnd_providers_added(hwnd, s->event_id, s->prop_ids);
+                    }
                 }
             }
-        }
-    } else if (ev == 0x8005u /* EVENT_OBJECT_FOCUS */ && obj == -4 /* OBJID_CLIENT */) {
-        bool has_focus = false;
-        bool any_first = false;
-        for (UiaEventSub *s : *subs) {
-            if (!s->com_focus_handler) continue;
-            has_focus = true;
-            pthread_mutex_lock(&g_uia_lock);
-            if (s->advised_focus_hwnds.insert(hwnd).second) any_first = true;
-            pthread_mutex_unlock(&g_uia_lock);
-        }
-        if (has_focus) {
-            IRawElementProviderSimple_ *srv = query_hwnd_server_provider(hwnd);
-            if (srv) {
-                tt::UnwindUndo srv_undo(srv, uia_unwind_release);
-                if (any_first) {
-                    advise_provider_event_added(srv, EVT_AutomationFocusChanged, {});
-                    if (tt_probe_com_slots(srv, {0})) {
-                        IRawElementProviderFragmentRoot_ *froot = nullptr;
-                        HRESULT qhr = E_NOINTERFACE;
-                        { tt::AppCall app; qhr = srv->QueryInterface(IID_IRawElementProviderFragmentRoot_, (void **)&froot); }
-                        if (qhr == S_OK && froot) {
-                            tt::UnwindUndo froot_undo(froot, uia_unwind_release);
-                            if (tt_probe_com_slots(froot, {4})) {
-                                IRawElementProviderFragment_ *ffrag = nullptr;
-                                HRESULT ghr = E_FAIL;
-                                { tt::AppCall app; ghr = froot->GetFocus(&ffrag); }
-                                if (ghr == S_OK && ffrag) {
-                                    tt::UnwindUndo ffrag_undo(ffrag, uia_unwind_release);
-                                    if (tt_probe_com_slots(ffrag, {0})) {
-                                        IRawElementProviderSimple_ *fsimple = nullptr;
-                                        HRESULT sqhr = E_NOINTERFACE;
-                                        { tt::AppCall app; sqhr = ffrag->QueryInterface(IID_IRawElementProviderSimple_, (void **)&fsimple); }
-                                        if (sqhr == S_OK && fsimple) {
-                                            tt::UnwindUndo fsimple_undo(fsimple, uia_unwind_release);
-                                            if (fsimple != srv) {
-                                                UiaEventArgs_ fargs = { EvArgs_Simple, EVT_AutomationFocusChanged };
-                                                dispatch_uia_event(fsimple, EVT_AutomationFocusChanged, 0, &fargs, nullptr, 0, nullptr, 0);
+        } else if (ev == 0x8005u /* EVENT_OBJECT_FOCUS */ && obj == -4 /* OBJID_CLIENT */) {
+            bool has_focus = false;
+            bool any_first = false;
+            for (UiaEventSub *s : *subs) {
+                if (!s->com_focus_handler) continue;
+                has_focus = true;
+                pthread_mutex_lock(&g_uia_lock);
+                if (s->advised_focus_hwnds.insert(hwnd).second) any_first = true;
+                pthread_mutex_unlock(&g_uia_lock);
+            }
+            if (has_focus) {
+                IRawElementProviderSimple_ *srv = query_hwnd_server_provider(hwnd);
+                if (srv) {
+                    tt::UnwindUndo srv_undo(srv, uia_unwind_release);
+                    if (any_first) {
+                        advise_provider_event_added(srv, EVT_AutomationFocusChanged, {});
+                        if (tt_probe_com_slots(srv, {0})) {
+                            IRawElementProviderFragmentRoot_ *froot = nullptr;
+                            HRESULT qhr = E_NOINTERFACE;
+                            { tt::AppCall app; qhr = srv->QueryInterface(IID_IRawElementProviderFragmentRoot_, (void **)&froot); }
+                            if (qhr == S_OK && froot) {
+                                tt::UnwindUndo froot_undo(froot, uia_unwind_release);
+                                if (tt_probe_com_slots(froot, {4})) {
+                                    IRawElementProviderFragment_ *ffrag = nullptr;
+                                    HRESULT ghr = E_FAIL;
+                                    { tt::AppCall app; ghr = froot->GetFocus(&ffrag); }
+                                    if (ghr == S_OK && ffrag) {
+                                        tt::UnwindUndo ffrag_undo(ffrag, uia_unwind_release);
+                                        if (tt_probe_com_slots(ffrag, {0})) {
+                                            IRawElementProviderSimple_ *fsimple = nullptr;
+                                            HRESULT sqhr = E_NOINTERFACE;
+                                            { tt::AppCall app; sqhr = ffrag->QueryInterface(IID_IRawElementProviderSimple_, (void **)&fsimple); }
+                                            if (sqhr == S_OK && fsimple) {
+                                                tt::UnwindUndo fsimple_undo(fsimple, uia_unwind_release);
+                                                if (fsimple != srv) {
+                                                    UiaEventArgs_ fargs = { EvArgs_Simple, EVT_AutomationFocusChanged };
+                                                    dispatch_uia_event(fsimple, EVT_AutomationFocusChanged, 0, &fargs, nullptr, 0, nullptr, 0);
+                                                }
+                                                fsimple_undo.end();
+                                                tt::com_release_safe(fsimple);
                                             }
-                                            fsimple_undo.end();
-                                            tt::com_release_safe(fsimple);
                                         }
+                                        ffrag_undo.end();
+                                        tt::com_release_safe(ffrag);
                                     }
-                                    ffrag_undo.end();
-                                    tt::com_release_safe(ffrag);
                                 }
+                                froot_undo.end();
+                                tt::com_release_safe(froot);
                             }
-                            froot_undo.end();
-                            tt::com_release_safe(froot);
                         }
                     }
-                }
-                VARIANT kv = {};
-                tt_VariantInit(&kv);
-                HRESULT khr = E_FAIL;
-                if (tt_probe_com_slots(srv, {5})) { tt::AppCall app; khr = srv->GetPropertyValue(PROP_HasKeyboardFocus, &kv); }
-                bool has_kf = !(khr == S_OK && kv.vt == VT_BOOL && kv.boolVal == 0);
-                tt_VariantClear(&kv);
-                if (has_kf) {
-                    UiaEventArgs_ fargs = { EvArgs_Simple, EVT_AutomationFocusChanged };
-                    dispatch_uia_event(srv, EVT_AutomationFocusChanged, 0, &fargs, nullptr, 0, nullptr, 0);
-                }
-                srv_undo.end();
-                tt::com_release_safe(srv);
-            } else {
-                typedef HRESULT (WINAPI *aofw_t)(HWND, DWORD, const GUID *, void **);
-                static void *s_aofw_;
-                auto pAofw = (aofw_t)tt_cached_builtin(&s_aofw_, "oleacc", "AccessibleObjectFromWindow");
-                IAccessible_uia_ *acc = nullptr;
-                if (pAofw && pAofw(hwnd, (DWORD)-4 /* OBJID_CLIENT */, &IID_IAccessible_, (void **)&acc) == S_OK && acc) {
-                    tt::UnwindUndo acc_undo(acc, uia_unwind_release);
-                    IRawElementProviderSimple_ *msaa = nullptr;
-                    if (tt_UiaProviderFromIAccessible(acc, 0, 0, &msaa) == S_OK && msaa) {
-                        tt::UnwindUndo msaa_undo(msaa, uia_unwind_release);
+                    VARIANT kv = {};
+                    tt_VariantInit(&kv);
+                    HRESULT khr = E_FAIL;
+                    if (tt_probe_com_slots(srv, {5})) { tt::AppCall app; khr = srv->GetPropertyValue(PROP_HasKeyboardFocus, &kv); }
+                    bool has_kf = !(khr == S_OK && kv.vt == VT_BOOL && kv.boolVal == 0);
+                    tt_VariantClear(&kv);
+                    if (has_kf) {
                         UiaEventArgs_ fargs = { EvArgs_Simple, EVT_AutomationFocusChanged };
-                        dispatch_uia_event(msaa, EVT_AutomationFocusChanged, 0, &fargs, nullptr, 0, nullptr, 0);
-                        msaa_undo.end();
-                        tt::com_release_safe(msaa);
+                        dispatch_uia_event(srv, EVT_AutomationFocusChanged, 0, &fargs, nullptr, 0, nullptr, 0);
                     }
-                    acc_undo.end();
-                    tt::com_release_safe(acc);
+                    srv_undo.end();
+                    tt::com_release_safe(srv);
+                } else {
+                    typedef HRESULT (WINAPI *aofw_t)(HWND, DWORD, const GUID *, void **);
+                    static void *s_aofw_;
+                    auto pAofw = (aofw_t)tt_cached_builtin(&s_aofw_, "oleacc", "AccessibleObjectFromWindow");
+                    IAccessible_uia_ *acc = nullptr;
+                    if (pAofw && pAofw(hwnd, (DWORD)-4 /* OBJID_CLIENT */, &IID_IAccessible_, (void **)&acc) == S_OK && acc) {
+                        tt::UnwindUndo acc_undo(acc, uia_unwind_release);
+                        IRawElementProviderSimple_ *msaa = nullptr;
+                        if (tt_UiaProviderFromIAccessible(acc, 0, 0, &msaa) == S_OK && msaa) {
+                            tt::UnwindUndo msaa_undo(msaa, uia_unwind_release);
+                            UiaEventArgs_ fargs = { EvArgs_Simple, EVT_AutomationFocusChanged };
+                            dispatch_uia_event(msaa, EVT_AutomationFocusChanged, 0, &fargs, nullptr, 0, nullptr, 0);
+                            msaa_undo.end();
+                            tt::com_release_safe(msaa);
+                        }
+                        acc_undo.end();
+                        tt::com_release_safe(acc);
+                    }
                 }
             }
         }
-    }
 
-    subs_undo.end();
-    uia_release_subs(subs);
+        subs_undo.end();
+        uia_release_subs(subs);
+    }
     hook_undo.back();
     in_hook = false;
 }
@@ -4463,7 +4473,7 @@ static IRawElementProviderSimple_ *uia_extract_raw_prov(IUIAutomationElement_ *e
     bool disc = false;
     snapshot_node_provider(n, &p, &h, &disc);
     n->Release();
-    if (disc) { if (p) p->Release(); return nullptr; }
+    if (disc) { tt::com_release_safe(p); return nullptr; }
     return p;
 }
 
