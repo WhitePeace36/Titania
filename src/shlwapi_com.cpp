@@ -667,7 +667,6 @@ static WINAPI HRESULT tt_SHPropertyBag_ReadStream(IUnknown *bag, const WCHAR *na
         hr = v.punkVal->QueryInterface(IID_IStream_, out);
     } else {
         hr = E_FAIL;
-        if (v.punkVal && !tt_probe_com_slots(v.punkVal, {2}, false)) v.vt = VT_EMPTY;
     }
     tt_VariantClear(&v);
     return hr;

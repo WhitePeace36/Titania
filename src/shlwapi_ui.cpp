@@ -11,6 +11,7 @@
 #include "util/guid.h"
 #include "util/com_slots.h"
 #include "util/com_box.h"
+#include "util/call_refs.h"
 #include <memory>
 #include <new>
 #include <vector>
@@ -555,13 +556,14 @@ static WINAPI DWORD tt_SHGetObjectCompatFlags(IUnknown *obj, const GUID *clsid)
         HRESULT qhr;
         { tt::AppCall app; qhr = obj->QueryInterface(IID_IPersist_, &p); }
         if (qhr < 0 || !p) return 0;
+        tt::CallRefs refs;
+        refs.hold(p, [](void *x) { tt::com_release_safe((IUnknown *)x); });
         HRESULT hr = E_FAIL;
         if (tt_probe_com_slots(p, {3}, false)) {
             typedef HRESULT (WINAPI *get_t)(void *, GUID *);
             tt::AppCall app;
             hr = (*(get_t **)p)[3](p, &g);   /* IPersist::GetClassID */
         }
-        tt::com_release_safe((IUnknown *)p);
         if (hr < 0) return 0;
         clsid = &g;
     } else {

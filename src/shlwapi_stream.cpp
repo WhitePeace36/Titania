@@ -344,7 +344,29 @@ bool db_used_safe(DBH *l, size_t *out)
         p += sz;
     }
 }
-bool db_matches(DBH *p, DWORD sig) { return p->sig == sig || (p->sig == DB_CONTAINER && p[1].sig == sig); }
+bool db_read_hdr(const BYTE *base, size_t off, size_t used, DWORD *outer_sz, DWORD *item_sig, size_t *it_off, DWORD *it_sz)
+{
+    size_t rem = used - off;
+    if (rem < sizeof(DBH) || !tt_mem_readable(base + off, sizeof(DBH))) return false;
+    DBH hdr{};
+    memcpy(&hdr, base + off, sizeof(hdr));
+    if (hdr.size < sizeof(DBH) || hdr.size > rem || !tt_mem_readable(base + off, hdr.size)) return false;
+    *outer_sz = hdr.size;
+    if (hdr.sig == DB_CONTAINER) {
+        if (hdr.size < 2 * sizeof(DBH)) return false;
+        DBH inner{};
+        memcpy(&inner, base + off + sizeof(DBH), sizeof(inner));
+        if (inner.size < sizeof(DBH) || inner.size > hdr.size - sizeof(DBH)) return false;
+        *it_off = off + sizeof(DBH);
+        *it_sz = inner.size;
+        *item_sig = inner.sig;
+    } else {
+        *it_off = off;
+        *it_sz = hdr.size;
+        *item_sig = hdr.sig;
+    }
+    return true;
+}
 } // namespace
 
 static WINAPI BOOL tt_SHAddDataBlock(DBH **list, const DBH *item)
@@ -379,10 +401,12 @@ static WINAPI DBH *tt_SHFindDataBlock(DBH *list, DWORD sig)
 {
     size_t used = 0;
     if (!list || !db_used_safe(list, &used)) return nullptr;
+    const BYTE *base = (const BYTE *)list;
     for (size_t off = 0; off < used; ) {
-        DBH *p = (DBH *)((BYTE *)list + off);
-        DWORD sz = p->size;
-        if (db_matches(p, sig)) return p->sig == DB_CONTAINER ? p + 1 : p;
+        DWORD sz = 0, item_sig = 0, it_sz = 0;
+        size_t it_off = 0;
+        if (!db_read_hdr(base, off, used, &sz, &item_sig, &it_off, &it_sz)) return nullptr;
+        if (item_sig == sig) return (DBH *)(base + it_off);
         off += sz;
     }
     return nullptr;
@@ -394,12 +418,14 @@ static WINAPI BOOL tt_SHRemoveDataBlock(DBH **list, DWORD sig)
     DBH *cur = *list;
     size_t used = 0;
     if (!cur || !db_used_safe(cur, &used) || !tt_mem_writable(cur, used + 4)) return FALSE;
+    BYTE *base = (BYTE *)cur;
     for (size_t off = 0; off < used; ) {
-        DBH *p = (DBH *)((BYTE *)cur + off);
-        DWORD gone = p->size;
-        if (db_matches(p, sig)) {
+        DWORD gone = 0, item_sig = 0, it_sz = 0;
+        size_t it_off = 0;
+        if (!db_read_hdr(base, off, used, &gone, &item_sig, &it_off, &it_sz)) return FALSE;
+        if (item_sig == sig) {
             size_t tail = used + 4 - (off + gone);
-            memmove((BYTE *)cur + off, (BYTE *)cur + off + gone, tail);
+            memmove(base + off, base + off + gone, tail);
             if (used - gone == 0) { tt_LocalFree(cur); *list = nullptr; return TRUE; }
             if (DBH *l = (DBH *)tt_LocalReAlloc(cur, used - gone + 4, 0x42)) *list = l;
             return TRUE;
@@ -416,18 +442,19 @@ static WINAPI HRESULT tt_SHWriteDataBlockList(IStream_ *s, DBH *list)
     size_t used = 0;
     if (list && !db_used_safe(list, &used)) return E_INVALIDARG;
     ULONG put_ = 0;
-    if (list)
+    if (list) {
+        const BYTE *base = (const BYTE *)list;
         for (size_t off = 0; off < used; ) {
-            DBH *p = (DBH *)((BYTE *)list + off);
-            DWORD outer_sz = p->size;
-            DBH *it = p->sig == DB_CONTAINER ? p + 1 : p;
-            DWORD it_sz = it->size;
+            DWORD outer_sz = 0, item_sig = 0, it_sz = 0;
+            size_t it_off = 0;
+            if (!db_read_hdr(base, off, used, &outer_sz, &item_sig, &it_off, &it_sz)) return E_INVALIDARG;
             HRESULT hr;
-            { tt::AppCall app; hr = s->Write(it, it_sz, &put_); }
+            { tt::AppCall app; hr = s->Write(base + it_off, it_sz, &put_); }
             if (FAILED(hr)) return hr;
             if (put_ != it_sz) return E_FAIL;
             off += outer_sz;
         }
+    }
     DWORD zero = 0;
     HRESULT hr;
     { tt::AppCall app; hr = s->Write(&zero, sizeof zero, &put_); }

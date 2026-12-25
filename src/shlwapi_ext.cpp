@@ -385,8 +385,9 @@ struct WrapperStream final : IStream_ {
             if (!tt_mem_writable(pcbWritten, sizeof(ULONG)) || !tt_poke(pcbWritten, (ULONG)0))
                 return STG_E_INVALIDPOINTER_;
         }
+        if (cb && !pv) return STG_E_INVALIDPOINTER_;
         if (cb > 0x10000000u) return E_OUTOFMEMORY;
-        if (cb && (!pv || !tt_mem_readable(pv, cb))) return STG_E_INVALIDPOINTER_;
+        if (cb && !tt_mem_readable(pv, cb)) return STG_E_INVALIDPOINTER_;
         tt::guest_array<BYTE, 4096> tmp(cb);
         if (cb) {
             if (!tmp.p) return E_OUTOFMEMORY;
@@ -683,6 +684,9 @@ struct PropertyBag final : IPropertyBag_ {
         wstr name;
         if (!read_guest_wstr(pszPropName, 4096, name) || name.empty()) return E_INVALIDARG;
         if (!can_write()) return E_ACCESSDENIED_;
+        tt::CallRefs self_ref;
+        AddRef();
+        self_ref.hold(this);   /* guest VariantCopy/ChangeType callbacks may drop caller's last ref */
         if (reg_key) {
             LONG rc = 0;
             if (in.vt == VT_EMPTY || in.vt == VT_NULL) {

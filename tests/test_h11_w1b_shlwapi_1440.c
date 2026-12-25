@@ -81,6 +81,7 @@ static void test_h11w1_wrapper_stream(HMODULE shl)
     CHECK(IStream_Read(stm, (void *)0x1234, 16, &cnt) == STG_E_INVALIDPOINTER, "Read bad pv");
     CHECK(IStream_Read(stm, init, 16, (ULONG *)0x1234) == STG_E_INVALIDPOINTER, "Read bad pcbRead");
     CHECK(IStream_Write(stm, (void *)0x1234, 16, &cnt) == STG_E_INVALIDPOINTER, "Write bad pv");
+    CHECK(IStream_Write(stm, NULL, 0x20000000u, &cnt) == STG_E_INVALIDPOINTER, "Write NULL huge cb");
     CHECK(IStream_Write(stm, init, 16, (ULONG *)0x1234) == STG_E_INVALIDPOINTER, "Write bad pcbWritten");
     CHECK(IStream_Seek(stm, li, STREAM_SEEK_SET, (ULARGE_INTEGER *)0x1234) == STG_E_INVALIDPOINTER, "Seek bad out");
 
@@ -179,6 +180,40 @@ static ULONG WINAPI re_release(IUnknown *self)
 
 static IUnknownVtbl g_re_vtbl = { re_qi, re_addref, re_release };
 
+typedef struct DropBagObj {
+    IUnknown iface;
+    LONG refs;
+    IPropertyBag *bag_to_release;
+    int dropped;
+} DropBagObj;
+
+static HRESULT WINAPI db_qi(IUnknown *self, REFIID riid, void **ppv)
+{
+    if (!ppv) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown)) { *ppv = self; InterlockedIncrement(&((DropBagObj *)self)->refs); return S_OK; }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI db_addref(IUnknown *self)
+{
+    DropBagObj *o = (DropBagObj *)self;
+    LONG r = InterlockedIncrement(&o->refs);
+    if (o->bag_to_release && !o->dropped) {
+        o->dropped = 1;
+        IPropertyBag_Release(o->bag_to_release);
+        o->bag_to_release = NULL;
+    }
+    return (ULONG)r;
+}
+
+static ULONG WINAPI db_release(IUnknown *self)
+{
+    return (ULONG)InterlockedDecrement(&((DropBagObj *)self)->refs);
+}
+
+static IUnknownVtbl g_db_vtbl = { db_qi, db_addref, db_release };
+
 static void test_h11w2_property_bag(HMODULE shl)
 {
     typedef HRESULT (WINAPI *pfn_mem_bag)(DWORD, REFIID, void **);
@@ -243,6 +278,22 @@ static void test_h11w2_property_bag(HMODULE shl)
     }
 
     IPropertyBag_Release(bag);
+
+    /* Review #1 regression: AddRef drops caller's last ref to PropertyBag during Write (must not UAF this) */
+    IPropertyBag *bag2 = NULL;
+    hr = fnBag(STGM_READWRITE, &IID_IPropertyBag, (void **)&bag2);
+    CHECK(hr == S_OK && bag2 != NULL, "create bag2 hr=0x%lx", (unsigned long)hr);
+    if (bag2) {
+        DropBagObj dobj = { { &g_db_vtbl }, 1, bag2, 0 };
+        VARIANT dv;
+        VariantInit(&dv);
+        dv.vt = VT_UNKNOWN;
+        dv.punkVal = &dobj.iface;
+        hr = IPropertyBag_Write(bag2, L"DropSelf", &dv);
+        /* Write pinned this across VariantCopy, then self_ref released bag2 -> ~PropertyBag cleared dobj ref */
+        CHECK(hr == S_OK && dobj.dropped == 1 && dobj.refs == 1,
+              "Write self-drop hr=0x%lx dropped=%d refs=%ld", (unsigned long)hr, dobj.dropped, dobj.refs);
+    }
 }
 
 /* ================================================================== H11W-3 & H11W-4: COM probes */
@@ -458,6 +509,31 @@ static void test_h11w3_and_h11w4_com_probes(HMODULE shl)
 /* ================================================================== H11W-5: Data-block lists */
 typedef struct { DWORD size, sig; } DBH_t;
 
+typedef struct {
+    IStream iface;
+    DBH_t *block2;
+    int mode; /* 1: zero block2->size; 2: corrupt block2 to DB_CONTAINER size=8 */
+    int calls;
+} MutatingStream;
+
+static HRESULT WINAPI ms_qi(IStream *self, REFIID riid, void **ppv) { (void)self; (void)riid; *ppv = NULL; return E_NOINTERFACE; }
+static ULONG WINAPI ms_ar(IStream *self) { (void)self; return 1; }
+static ULONG WINAPI ms_rel(IStream *self) { (void)self; return 1; }
+static HRESULT WINAPI ms_read(IStream *self, void *pv, ULONG cb, ULONG *pcb) { (void)self; (void)pv; (void)cb; (void)pcb; return E_NOTIMPL; }
+static HRESULT WINAPI ms_write(IStream *self, const void *pv, ULONG cb, ULONG *pcbWritten)
+{
+    MutatingStream *m = (MutatingStream *)self;
+    (void)pv;
+    m->calls++;
+    if (m->calls == 1 && m->block2) {
+        if (m->mode == 1) m->block2->size = 0;
+        else if (m->mode == 2) { m->block2->size = 8; m->block2->sig = ~0u; }
+    }
+    if (pcbWritten) *pcbWritten = cb;
+    return S_OK;
+}
+static IStreamVtbl g_ms_vtbl = { ms_qi, ms_ar, ms_rel, ms_read, ms_write, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
+
 static void test_h11w5_data_blocks(HMODULE shl)
 {
     typedef BOOL (WINAPI *pfn_add)(DBH_t **, const DBH_t *);
@@ -535,6 +611,24 @@ static void test_h11w5_data_blocks(HMODULE shl)
     CHECK(fnFind(valid, 0x55555555u) == NULL && fnFind(valid, 0x66666666u) != NULL, "remaining item");
     CHECK(fnRem(&valid, 0x66666666u) == TRUE && valid == NULL, "SHRemoveDataBlock last frees");
     fnFree(valid);
+
+    /* Review #2 regression: SHWriteDataBlockList TOCTOU when guest s->Write mutates next block */
+    {
+        BYTE mut_buf[28] = { 0 };
+        DBH_t *b1 = (DBH_t *)(mut_buf + 0);
+        DBH_t *b2 = (DBH_t *)(mut_buf + 12);
+        b1->size = 12; b1->sig = 0x11111111u;
+        b2->size = 12; b2->sig = 0x22222222u;
+        *(DWORD *)(mut_buf + 24) = 0;
+        MutatingStream ms1 = { { &g_ms_vtbl }, b2, 1, 0 };
+        CHECK(fnWrite(&ms1.iface, b1) == E_INVALIDARG && ms1.calls == 1,
+              "SHWriteDataBlockList TOCTOU zero-size block2 calls=%d", ms1.calls);
+
+        b2->size = 12; b2->sig = 0x22222222u;
+        MutatingStream ms2 = { { &g_ms_vtbl }, b2, 2, 0 };
+        CHECK(fnWrite(&ms2.iface, b1) == E_INVALIDARG && ms2.calls == 1,
+              "SHWriteDataBlockList TOCTOU bad-container block2 calls=%d", ms2.calls);
+    }
 
     VirtualFree(page, 0, MEM_RELEASE);
 }

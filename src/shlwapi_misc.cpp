@@ -386,13 +386,8 @@ static WINAPI void tt_SetProcessReference(IUnknown *obj)
     if (!prev || prev == obj) return;
     uint32_t own = tt_pin_count(&g_process_ref);
     g_pref_waiters++;
-    while (g_pref_readers > own && !tt_process_only_exiter()) {
-        tt_nosuspend_enter();
-        tt_ns_blocked++;
+    while (g_pref_readers > own && !tt_process_only_exiter())
         pthread_cond_wait(&g_pref_cv, &g_pref_mu);
-        tt_ns_blocked--;
-        tt_nosuspend_leave();
-    }
     g_pref_waiters--;
 }
 static WINAPI HRESULT tt_GetProcessReference(IUnknown **out)
