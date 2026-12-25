@@ -29,6 +29,7 @@
  * Fonts are untrusted: every read is bounds checked and the work is bounded.
  */
 #include "dwrite.h"
+#include "util/guest_array.h"
 #include "util/read_once.h"
 #include <math.h>
 #include <algorithm>
@@ -574,9 +575,11 @@ HRESULT WINAPI DWriteTextAnalyzer2::AnalyzeVerticalGlyphOrientation(IDWriteTextA
 {
     if (!src || !sink) return E_INVALIDARG;
     if (!len) return S_OK;
-    std::u16string t = dwrite_fetch_text(src, pos, len);
-    const UChar *text = (const UChar *)t.data();
-    UINT32 n = (UINT32)t.size();
+    tt::TryBuf tb;
+    HRESULT fhr = dwrite_fetch_text(src, pos, len, tb);
+    if (FAILED(fhr)) return fhr;
+    const UChar *text = (const UChar *)tb.data();
+    UINT32 n = (UINT32)(tb.size() / sizeof(char16_t));
     struct Orient { int angle; UINT8 level; bool side, rtl; bool operator==(const Orient &) const = default; };
     Orient last = {};   /* the previous character's: a combining mark keeps it, so it is shaped with its base */
     for (UINT32 i = 0; i < n;) {
@@ -835,11 +838,17 @@ HRESULT WINAPI DWriteTextAnalyzer2::CheckTypographicFeature(IDWriteFontFace *fac
     if (!face || !si || (glyph_count && (!glyphs || !applies))) return E_INVALIDARG;
     if (!glyph_count) return S_OK;
     if (glyph_count > DWRITE_MAX_GLYPHS) return E_OUTOFMEMORY;
+    size_t gcb = 0;
+    if (!tt::checked_mul((size_t)glyph_count, sizeof(UINT16), &gcb) ||
+        !tt_mem_readable(glyphs, gcb) || !tt_mem_writable(applies, glyph_count))
+        return E_INVALIDARG;
     memset(applies, 0, glyph_count);
     UINT32 st[5], lt[4], want = __builtin_bswap32(feature);
     unsigned ns = script_tags(si, st), nl = language_tags(locale, lt);
-    std::vector<UINT32> pending(glyph_count);   /* glyphs the feature is not known to apply to */
-    for (UINT32 g = 0; g < glyph_count; g++) pending[g] = g;
+    tt::guest_array<UINT32, 256> pending(glyph_count);   /* glyphs the feature is not known to apply to */
+    if (!pending.p) return E_OUTOFMEMORY;
+    size_t pending_n = glyph_count;
+    for (UINT32 g = 0; g < glyph_count; g++) pending.p[g] = g;
     /* coverage searches and lookup references: a crafted font can repeat features, lookups and subtables; legitimate
      * fonts need far less, so the work stays linear in the input */
     size_t budget = ((size_t)1 << 22) + 64 * (size_t)glyph_count;
@@ -850,27 +859,27 @@ HRESULT WINAPI DWriteTextAnalyzer2::CheckTypographicFeature(IDWriteFontFace *fac
         if (size_t list = t.at(0, 8)) seen_lookup.resize(t.u16(list));
         if (size_t list = t.feature_list()) seen_feature.resize(t.u16(list));
         t.features(t.langsys(st, ns, lt, nl), [&](uint32_t index) {
-            if (pending.empty() || !budget || !want || index >= seen_feature.size() || seen_feature[index] || t.feature_tag(index) != want)
+            if (!pending_n || !budget || !want || index >= seen_feature.size() || seen_feature[index] || t.feature_tag(index) != want)
                 return;
             seen_feature[index] = true;
             size_t ft = t.at(t.feature_list(), t.feature_list() + 2 + 6 * (size_t)index + 4);
-            for (uint32_t k = 0, c = ft ? t.u16(ft + 2) : 0; k < c && !pending.empty() && budget; k++) {
+            for (uint32_t k = 0, c = ft ? t.u16(ft + 2) : 0; k < c && pending_n && budget; k++) {
                 budget--;
                 uint32_t lookup = t.u16(ft + 4 + 2 * (size_t)k);
                 if (lookup >= seen_lookup.size() || seen_lookup[lookup]) continue;
                 seen_lookup[lookup] = true;
                 t.lookup_coverages(lookup, gsub, [&](size_t cov) {
-                    size_t cost = std::max<size_t>(pending.size(), 1);
+                    size_t cost = std::max<size_t>(pending_n, 1);
                     if (budget < cost) { budget = 0; return false; }
                     budget -= cost;
-                    for (size_t i = 0; i < pending.size();)   /* matched glyphs leave the list */
-                        if (t.covers(cov, glyphs[pending[i]])) { applies[pending[i]] = 1; pending[i] = pending.back(); pending.pop_back(); }
+                    for (size_t i = 0; i < pending_n;)   /* matched glyphs leave the list */
+                        if (t.covers(cov, glyphs[pending.p[i]])) { applies[pending.p[i]] = 1; pending.p[i] = pending.p[--pending_n]; }
                         else i++;
-                    return !pending.empty();
+                    return pending_n != 0;
                 });
             }
         });
     }
-    if (!budget) TT_TRACE("dwrite: CheckTypographicFeature: work limit reached, %zu glyphs unchecked\n", pending.size());
+    if (!budget) TT_TRACE("dwrite: CheckTypographicFeature: work limit reached, %zu glyphs unchecked\n", pending_n);
     return S_OK;
 }

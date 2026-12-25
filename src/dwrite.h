@@ -11,6 +11,7 @@
 #include "titania.h"
 #include "com.h"
 #include "util/live_com.h"
+#include "util/try_alloc.h"
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include <memory>
@@ -1013,8 +1014,9 @@ struct DWriteTextAnalyzer2 : IDWriteTextAnalyzer {
 /* the face behind one of our IDWriteFontFace objects (null for faces the program implements) */
 std::shared_ptr<FaceData> dwrite_face_data(IDWriteFontFace *face, int *sims);
 HRESULT dwrite_create_text_analyzer(void **out);
-/* [pos, pos + len) of the source's text; shorter when the source has less */
-std::u16string dwrite_fetch_text(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len);
+/* [pos, pos + len) of the source's text into out; shorter when the source has less */
+constexpr UINT32 DWRITE_MAX_TEXT = 8u << 20;   /* 8M UTF-16 code units = 16 MiB (fits int32_t for ICU) */
+HRESULT dwrite_fetch_text(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len, tt::TryBuf &out);
 
 /* src/dwrite_tables.cpp. Selects the charmap for Unicode lookups; true: it is a symbol font's. Under the face's lock. */
 bool dwrite_select_charmap(FT_Face f);
@@ -1034,7 +1036,7 @@ void dwrite_recommended_mode(FaceData *d, double ppem, bool aliased_threshold, i
 BOOL dwrite_is_color_font(FaceData *d);
 void dwrite_palette_size(FaceData *d, UINT32 *palettes, UINT32 *entries);
 HRESULT dwrite_palette_entries(FaceData *d, UINT32 palette, UINT32 first, UINT32 n, DWRITE_COLOR_F_ *entries);
-constexpr UINT32 DWRITE_MAX_GLYPHS = 1u << 24;   /* in one run; more is E_OUTOFMEMORY (a failed vector allocation is abort()) */
+constexpr UINT32 DWRITE_MAX_GLYPHS = 1u << 20;   /* in one run; more is E_OUTOFMEMORY (a failed vector allocation is abort()) */
 /* the font's advances for a run that has none, in the measuring mode */
 HRESULT dwrite_run_advances(const DWRITE_GLYPH_RUN_ *run, int measuring, FLOAT ppd, const DWRITE_MATRIX_ *t, std::vector<FLOAT> &adv);
 HRESULT dwrite_translate_color_run(FLOAT x, FLOAT y, const DWRITE_GLYPH_RUN_ *run, int measuring, const DWRITE_MATRIX_ *t, UINT32 palette, IDWriteColorGlyphRunEnumerator **out);

@@ -27,6 +27,8 @@
  * IDWriteTextAnalyzer1/2: src/dwrite_analysis.cpp.
  */
 #include "dwrite.h"
+#include "util/guest_array.h"
+#include "util/read_once.h"
 #include FT_TRUETYPE_TABLES_H
 #include <dlfcn.h>
 #include <math.h>
@@ -105,15 +107,26 @@ hb_font_t *hb_font_of(FaceData *d)
 /* ================================================================== text from the source */
 
 } // namespace
-std::u16string dwrite_fetch_text(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len)
+HRESULT dwrite_fetch_text(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len, tt::TryBuf &out)
 {
-    ws t;
-    while (t.size() < len) {
+    out.drop_front(out.size());
+    size_t fetched = 0;
+    while (fetched < len) {
+        if (fetched >= DWRITE_MAX_TEXT) return E_OUTOFMEMORY;
+        UINT32 cur_pos;
+        if (__builtin_add_overflow(pos, (UINT32)fetched, &cur_pos)) break;
         const WCHAR *p = NULL; UINT32 n = 0;
-        if (src->GetTextAtPosition(pos + (UINT32)t.size(), &p, &n) || !p || !n) break;
-        t.append((const char16_t *)p, std::min<size_t>(n, len - t.size()));
+        HRESULT hr;
+        { tt::CallOut app; hr = src->GetTextAtPosition(cur_pos, &p, &n); }
+        if (FAILED(hr) || !p || !n) break;
+        size_t take = std::min<size_t>(n, (size_t)len - fetched);
+        if (take > DWRITE_MAX_TEXT - fetched) return E_OUTOFMEMORY;
+        size_t cb = take * sizeof(char16_t);
+        if (!tt_mem_readable(p, cb)) return E_INVALIDARG;
+        if (!out.append(p, cb)) return E_OUTOFMEMORY;
+        fetched += take;
     }
-    return t;
+    return S_OK;
 }
 namespace {
 std::string locale_at(IDWriteTextAnalysisSource *src, UINT32 pos)
@@ -184,9 +197,9 @@ std::vector<ScriptRun> script_runs(const char16_t *s, UINT32 n)
 /* ================================================================== bidi */
 
 /* explicit embedding levels (DirectWrite UBA 5.2 X1-X8: LRE/RLE/LRO/RLO take the new pushed level; PDF takes the popped level) */
-void explicit_levels(const char16_t *s, UINT32 n, UBiDiLevel para, std::vector<UINT8> &out)
+void explicit_levels(const char16_t *s, UINT32 n, UBiDiLevel para, UINT8 *out)
 {
-    out.assign(n, para);
+    memset(out, para, n);
     UBiDiLevel stack[128]; int depth = 0;
     stack[0] = para;
     int overflow_embeddings = 0;
@@ -279,9 +292,12 @@ struct Shaped {
     std::vector<uint8_t> mark, unsafe; /* GDEF mark class; HarfBuzz unsafe-to-break */
     bool positioned = false;           /* adv/dx/dy hold GPOS results (sideways: adv is GPOS' change of the vertical advance) */
 };
+constexpr UINT32 DWRITE_MAX_FEATURE_RANGES = 65536;
+constexpr UINT32 DWRITE_MAX_FEATURES_TOTAL = 65536;
+struct ShapeFeat { UINT32 tag, param, start, end; };
 struct ShapeArgs {
     const char16_t *text; UINT32 len; bool rtl; int script; std::string lang;
-    const DWRITE_TYPOGRAPHIC_FEATURES_ *const *features; const UINT32 *feature_lens; UINT32 feature_ranges;
+    const ShapeFeat *feats; size_t feat_count; uint64_t feat_hash;
     bool sideways;
 };
 
@@ -306,16 +322,13 @@ bool hb_shape_run(FaceData *d, const ShapeArgs &a, Shaped &out)
     else if (a.script < 0 || a.script >= USCRIPT_CODE_LIMIT) hb.buffer_set_script(b, HB_SCRIPT_UNKNOWN);
     if (!a.lang.empty()) hb.buffer_set_language(b, hb.language_from_string(a.lang.c_str(), -1));
     hb.buffer_guess_segment_properties(b);
-    std::vector<hb_feature_t> feats;
-    UINT32 start = 0;
-    for (UINT32 r = 0; r < a.feature_ranges; r++) {
-        UINT32 end = start + a.feature_lens[r];
-        if (const DWRITE_TYPOGRAPHIC_FEATURES_ *f = a.features[r])
-            for (UINT32 k = 0; k < f->featureCount; k++)
-                feats.push_back({ tag_ot(f->features[k].nameTag), f->features[k].parameter, start, std::min(end, a.len) });
-        start = end;
+    tt::guest_array<hb_feature_t, 32> feats(a.feat_count);
+    if (a.feat_count && !feats.p) { hb.buffer_destroy(b); return false; }
+    for (size_t k = 0; k < a.feat_count; k++) {
+        const ShapeFeat &sf = a.feats[k];
+        feats.p[k] = { tag_ot(sf.tag), sf.param, sf.start, sf.end };
     }
-    hb.shape(font, b, feats.data(), (unsigned)feats.size());
+    hb.shape(font, b, a.feat_count ? feats.p : nullptr, (unsigned)a.feat_count);
     unsigned n = 0;
     hb_glyph_info_t *gi = hb.buffer_get_glyph_infos(b, &n);
     hb_glyph_position_t *gp = hb.buffer_get_glyph_positions(b, NULL);
@@ -511,11 +524,7 @@ uint64_t shape_key(const ShapeArgs &a)
     for (UINT32 i = 0; i < a.len; i++) mix(a.text[i]);
     mix(a.len); mix(a.rtl); mix((uint64_t)a.script); mix(a.sideways);
     for (char c : a.lang) mix((uint8_t)c);
-    for (UINT32 r = 0; r < a.feature_ranges; r++) {
-        mix(a.feature_lens[r] | 1ull << 40);
-        if (const DWRITE_TYPOGRAPHIC_FEATURES_ *f = a.features[r])
-            for (UINT32 k = 0; k < f->featureCount; k++) mix((uint64_t)f->features[k].nameTag << 32 | f->features[k].parameter);
-    }
+    mix(a.feat_hash);
     return h;
 }
 /* the digits GetGlyphs substituted, by its cache key: GetGlyphPlacements gets the text as given and no
@@ -563,12 +572,50 @@ HRESULT shape(IDWriteFontFace *face, const ShapeArgs &a, Shaped &out, std::share
     return simple_shape(face, a, out);
 }
 
-bool feature_args_ok(const DWRITE_TYPOGRAPHIC_FEATURES_ **features, const UINT32 *lens, UINT32 ranges)
+HRESULT snapshot_features(const DWRITE_TYPOGRAPHIC_FEATURES_ *const *features, const UINT32 *lens, UINT32 ranges,
+    UINT32 text_len, tt::TryBuf &out_feats, uint64_t *feat_hash)
 {
-    if (!ranges) return true;
-    if (!features || !lens) return false;
-    for (UINT32 r = 0; r < ranges; r++) if (features[r] && features[r]->featureCount && !features[r]->features) return false;
-    return true;
+    uint64_t h = TT_FNV1A_64_OFFSET;
+    auto mix = [&](uint64_t v) { h ^= v; h *= TT_FNV1A_64_PRIME; };
+    if (!ranges) { *feat_hash = h; return S_OK; }
+    if (!features || !lens) return E_INVALIDARG;
+    if (ranges > DWRITE_MAX_FEATURE_RANGES) return E_OUTOFMEMORY;
+    size_t fcb = 0, lcb = 0;
+    if (!tt::checked_mul((size_t)ranges, sizeof *features, &fcb) || !tt_mem_readable(features, fcb) ||
+        !tt::checked_mul((size_t)ranges, sizeof *lens, &lcb) || !tt_mem_readable(lens, lcb))
+        return E_INVALIDARG;
+    UINT32 start = 0, total = 0;
+    for (UINT32 r = 0; r < ranges; r++) {
+        UINT32 rlen = 0;
+        tt_read_once(rlen, lens + r);
+        mix((uint64_t)rlen | (1ull << 40));
+        UINT32 end = rlen > text_len - start ? text_len : start + rlen;
+        const DWRITE_TYPOGRAPHIC_FEATURES_ *fp = nullptr;
+        tt_read_once(fp, features + r);
+        if (fp) {
+            if (!tt_mem_readable(fp, sizeof *fp)) return E_INVALIDARG;
+            DWRITE_TYPOGRAPHIC_FEATURES_ tf;
+            tt_read_once(tf, fp);
+            if (tf.featureCount) {
+                if (tf.featureCount > DWRITE_MAX_FEATURES_TOTAL - total) return E_OUTOFMEMORY;
+                size_t arr_cb = 0;
+                if (!tf.features || !tt::checked_mul((size_t)tf.featureCount, sizeof(DWRITE_FONT_FEATURE_), &arr_cb) ||
+                    !tt_mem_readable(tf.features, arr_cb))
+                    return E_INVALIDARG;
+                for (UINT32 k = 0; k < tf.featureCount; k++) {
+                    DWRITE_FONT_FEATURE_ ff;
+                    tt_read_once(ff, tf.features + k);
+                    mix(((uint64_t)ff.nameTag << 32) | ff.parameter);
+                    ShapeFeat sf = { ff.nameTag, ff.parameter, start, end };
+                    if (!out_feats.append(&sf, sizeof sf)) return E_OUTOFMEMORY;
+                }
+                total += tf.featureCount;
+            }
+        }
+        start = end;
+    }
+    *feat_hash = h;
+    return S_OK;
 }
 
 /* the native zero that replaces ASCII digits in a run of this script, 0 for none */
@@ -612,10 +659,14 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
     {
         if (!src || !sink) return E_INVALIDARG;
         if (!len) return S_OK;
-        ws t = dwrite_fetch_text(src, pos, len);
-        for (const ScriptRun &r : script_runs(t.data(), (UINT32)t.size())) {
+        tt::TryBuf tb;
+        HRESULT hr = dwrite_fetch_text(src, pos, len, tb);
+        if (FAILED(hr)) return hr;
+        const char16_t *t = (const char16_t *)tb.data();
+        UINT32 n = (UINT32)(tb.size() / sizeof(char16_t));
+        for (const ScriptRun &r : script_runs(t, n)) {
             DWRITE_SCRIPT_ANALYSIS_ sa = { (UINT16)r.script, r.novisual ? 1 : 0 };
-            HRESULT hr = sink->SetScriptAnalysis(pos + r.start, r.len, &sa);
+            hr = sink->SetScriptAnalysis(pos + r.start, r.len, &sa);
             if (FAILED(hr)) return hr;
         }
         return S_OK;
@@ -625,21 +676,27 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
     {
         if (!src || !sink) return E_INVALIDARG;
         if (!len) return S_OK;
-        ws t = dwrite_fetch_text(src, pos, len);
-        UINT32 n = (UINT32)t.size();
+        tt::TryBuf tb;
+        HRESULT hr = dwrite_fetch_text(src, pos, len, tb);
+        if (FAILED(hr)) return hr;
+        const char16_t *t = (const char16_t *)tb.data();
+        UINT32 n = (UINT32)(tb.size() / sizeof(char16_t));
         if (!n) return S_OK;
         /* RIGHT_TO_LEFT and BOTTOM_TO_TOP (1, 3) give an RTL paragraph (Win11 26100: explicit 1, Latin resolved 2) */
         UBiDiLevel para = src->GetParagraphReadingDirection() & 1;
-        std::vector<UINT8> expl, res(n, para);
-        explicit_levels(t.data(), n, para, expl);
+        tt::guest_array<UINT8, 256> expl(n), res(n);
+        tt::guest_array<char16_t, 256> bt(n);
+        if (!expl.p || !res.p || !bt.p) return E_OUTOFMEMORY;
+        memset(res.p, para, n);
+        explicit_levels(t, n, para, expl.p);
         UErrorCode err = U_ZERO_ERROR;
         /* DirectWrite AnalyzeBidi uses UBA 5.2 (no UBA 6.3 isolates); neutralize LRI/RLI/FSI/PDI for ICU. */
-        ws bt = t;
-        for (char16_t &ch : bt) if (ch >= 0x2066 && ch <= 0x2069) ch = 0x200B;
+        memcpy(bt.p, t, (size_t)n * sizeof(char16_t));
+        for (UINT32 i = 0; i < n; i++) if (bt.p[i] >= 0x2066 && bt.p[i] <= 0x2069) bt.p[i] = 0x200B;
         UBiDi *bidi = ubidi_openSized((int32_t)n, 0, &err);
-        if (U_SUCCESS(err)) ubidi_setPara(bidi, (const UChar *)bt.data(), (int32_t)n, para, NULL, &err);
+        if (U_SUCCESS(err)) ubidi_setPara(bidi, (const UChar *)bt.p, (int32_t)n, para, NULL, &err);
         const UBiDiLevel *lv = U_SUCCESS(err) ? ubidi_getLevels(bidi, &err) : NULL;
-        if (U_SUCCESS(err) && lv) memcpy(res.data(), lv, n);
+        if (U_SUCCESS(err) && lv) memcpy(res.p, lv, n);
         if (bidi) ubidi_close(bidi);
         if (U_FAILURE(err)) return E_FAIL;
         /* DirectWrite resolves leading boundary-neutral chars (ZWNJ, LRE/PDF) to paragraph level rather than following run. */
@@ -647,27 +704,27 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
             UCharDirection d = u_charDirection((UChar32)t[i]);
             if (d == U_BOUNDARY_NEUTRAL || d == U_LEFT_TO_RIGHT_EMBEDDING || d == U_RIGHT_TO_LEFT_EMBEDDING ||
                 d == U_LEFT_TO_RIGHT_OVERRIDE || d == U_RIGHT_TO_LEFT_OVERRIDE || d == U_POP_DIRECTIONAL_FORMAT) {
-                res[i] = para;
+                res.p[i] = para;
             } else break;
         }
         /* ICU's all-LTR fast path leaves res==0 inside even explicit embeddings (e.g. LRE "ab" PDF). */
         for (UINT32 i = 0; i < n; i++) {
-            if (expl[i] > para && res[i] < expl[i]) {
+            if (expl.p[i] > para && res.p[i] < expl.p[i]) {
                 UCharDirection d = u_charDirection((UChar32)t[i]);
                 if (d != U_LEFT_TO_RIGHT_EMBEDDING && d != U_RIGHT_TO_LEFT_EMBEDDING &&
                     d != U_LEFT_TO_RIGHT_OVERRIDE && d != U_RIGHT_TO_LEFT_OVERRIDE) {
                     if (d == U_POP_DIRECTIONAL_FORMAT) {
-                        if (i > 0 && res[i - 1] >= expl[i]) res[i] = expl[i];
-                    } else if (!(expl[i] & 1)) {
-                        res[i] = expl[i];
+                        if (i > 0 && res.p[i - 1] >= expl.p[i]) res.p[i] = expl.p[i];
+                    } else if (!(expl.p[i] & 1)) {
+                        res.p[i] = expl.p[i];
                     }
                 }
             }
         }
         for (UINT32 i = 0; i < n;) {
             UINT32 j = i + 1;
-            while (j < n && expl[j] == expl[i] && res[j] == res[i]) j++;
-            HRESULT hr = sink->SetBidiLevel(pos + i, j - i, expl[i], res[i]);
+            while (j < n && expl.p[j] == expl.p[i] && res.p[j] == res.p[i]) j++;
+            hr = sink->SetBidiLevel(pos + i, j - i, expl.p[i], res.p[i]);
             if (FAILED(hr)) return hr;
             i = j;
         }
@@ -679,12 +736,16 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
         if (!src || !sink) return E_INVALIDARG;
         if (!len) return S_OK;
         /* Windows reports only the ASCII digit runs whose digits the substitution replaces (as GetGlyphs would) */
-        ws t = dwrite_fetch_text(src, pos, len);
-        for (const ScriptRun &r : script_runs(t.data(), (UINT32)t.size())) {
+        tt::TryBuf tb;
+        HRESULT hr = dwrite_fetch_text(src, pos, len, tb);
+        if (FAILED(hr)) return hr;
+        const char16_t *t = (const char16_t *)tb.data();
+        UINT32 tn = (UINT32)(tb.size() / sizeof(char16_t));
+        for (const ScriptRun &r : script_runs(t, tn)) {
             for (UINT32 i = r.start, end = r.start + r.len; i < end;) {
                 if (t[i] < u'0' || t[i] > u'9') { i++; continue; }
                 UINT32 n = 0; IDWriteNumberSubstitution *s = NULL;
-                HRESULT hr = src->GetNumberSubstitution(pos + i, &n, &s);
+                hr = src->GetNumberSubstitution(pos + i, &n, &s);
                 if (FAILED(hr)) return hr;
                 UINT32 j = i + 1;
                 while (j < end && j - i < n && t[j] >= u'0' && t[j] <= u'9') j++;
@@ -701,46 +762,50 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
     {
         if (!src || !sink) return E_INVALIDARG;
         if (!len) return S_OK;
-        ws t = dwrite_fetch_text(src, pos, len);
-        UINT32 n = (UINT32)t.size();
+        tt::TryBuf tb;
+        HRESULT hr = dwrite_fetch_text(src, pos, len, tb);
+        if (FAILED(hr)) return hr;
+        const char16_t *t = (const char16_t *)tb.data();
+        UINT32 n = (UINT32)(tb.size() / sizeof(char16_t));
         if (!n) return S_OK;
-        std::vector<DWRITE_LINE_BREAKPOINT_> bp(n);
+        tt::guest_array<DWRITE_LINE_BREAKPOINT_, 256> bp(n);
+        if (!bp.p) return E_OUTOFMEMORY;
         for (UINT32 i = 0; i < n; i++) {
             UChar32 c = t[i];
             if (U16_IS_LEAD(t[i]) && i + 1 < n && U16_IS_TRAIL(t[i + 1])) c = U16_GET_SUPPLEMENTARY(t[i], t[i + 1]);
             else if (U16_IS_TRAIL(t[i]) && i && U16_IS_LEAD(t[i - 1])) c = U16_GET_SUPPLEMENTARY(t[i - 1], t[i]);
-            bp[i] = {};
-            bp[i].breakConditionBefore = DWRITE_BREAK_MAY_NOT;   /* the first character too, as on Windows */
-            bp[i].breakConditionAfter = DWRITE_BREAK_MAY_NOT;
-            bp[i].isWhitespace = u_hasBinaryProperty(c, UCHAR_WHITE_SPACE);   /* no-break spaces too (Win11) */
-            bp[i].isSoftHyphen = c == 0xAD;
+            bp.p[i] = {};
+            bp.p[i].breakConditionBefore = DWRITE_BREAK_MAY_NOT;   /* the first character too, as on Windows */
+            bp.p[i].breakConditionAfter = DWRITE_BREAK_MAY_NOT;
+            bp.p[i].isWhitespace = u_hasBinaryProperty(c, UCHAR_WHITE_SPACE);   /* no-break spaces too (Win11) */
+            bp.p[i].isSoftHyphen = c == 0xAD;
         }
         std::string loc = icu_locale(locale_at(src, pos));
         UErrorCode err = U_ZERO_ERROR;
-        UBreakIterator *bi = ubrk_open(UBRK_LINE, loc.c_str(), (const UChar *)t.data(), (int32_t)n, &err);
+        UBreakIterator *bi = ubrk_open(UBRK_LINE, loc.c_str(), (const UChar *)t, (int32_t)n, &err);
         if (U_FAILURE(err)) return E_FAIL;
         for (int32_t b = ubrk_next(bi); b != UBRK_DONE; b = ubrk_next(bi)) {
             int cond = ubrk_getRuleStatus(bi) >= UBRK_LINE_HARD ? DWRITE_BREAK_MUST : DWRITE_BREAK_CAN;
-            bp[b - 1].breakConditionAfter = cond;
-            if ((UINT32)b < n) bp[b].breakConditionBefore = cond;
+            bp.p[b - 1].breakConditionAfter = cond;
+            if ((UINT32)b < n) bp.p[b].breakConditionBefore = cond;
         }
         ubrk_close(bi);
         /* Win11 DirectWrite uses pre-Unicode-13 LB30: (AL | HL | NU) x OP including East Asian OP (e.g. U+300C). */
         for (UINT32 i = 0; i + 1 < n; i++) {
-            if (bp[i].breakConditionAfter != DWRITE_BREAK_CAN) continue;
+            if (bp.p[i].breakConditionAfter != DWRITE_BREAK_CAN) continue;
             int lb0 = u_getIntPropertyValue((UChar32)t[i], UCHAR_LINE_BREAK);
             int lb1 = u_getIntPropertyValue((UChar32)t[i + 1], UCHAR_LINE_BREAK);
             if ((lb0 == U_LB_ALPHABETIC || lb0 == U_LB_HEBREW_LETTER || lb0 == U_LB_NUMERIC) && lb1 == U_LB_OPEN_PUNCTUATION) {
-                bp[i].breakConditionAfter = DWRITE_BREAK_MAY_NOT;
-                bp[i + 1].breakConditionBefore = DWRITE_BREAK_MAY_NOT;
+                bp.p[i].breakConditionAfter = DWRITE_BREAK_MAY_NOT;
+                bp.p[i + 1].breakConditionBefore = DWRITE_BREAK_MAY_NOT;
             }
         }
         /* Windows: an edge of the range with more text beyond it has no condition of its own */
-        if (pos) bp[0].breakConditionBefore = DWRITE_BREAK_NEUTRAL;
+        if (pos) bp.p[0].breakConditionBefore = DWRITE_BREAK_NEUTRAL;
         const WCHAR *more = NULL; UINT32 more_n = 0;
         if (n == len && pos + n > pos && !FAILED(src->GetTextAtPosition(pos + n, &more, &more_n)) && more && more_n)
-            bp[n - 1].breakConditionAfter = DWRITE_BREAK_NEUTRAL;
-        return sink->SetLineBreakpoints(pos, n, bp.data());
+            bp.p[n - 1].breakConditionAfter = DWRITE_BREAK_NEUTRAL;
+        return sink->SetLineBreakpoints(pos, n, bp.p);
     }
 
     HRESULT WINAPI GetGlyphs(const WCHAR *text, UINT32 len, IDWriteFontFace *face, BOOL sideways, BOOL rtl, const DWRITE_SCRIPT_ANALYSIS_ *sa,
@@ -748,12 +813,23 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
         UINT32 feature_ranges, UINT32 max_glyphs, UINT16 *clusters, DWRITE_SHAPING_TEXT_PROPERTIES_ *text_props, UINT16 *glyphs,
         DWRITE_SHAPING_GLYPH_PROPERTIES_ *glyph_props, UINT32 *glyph_count) override
     {
-        if (!text || !len || !face || !sa || !clusters || !text_props || !glyphs || !glyph_props || !glyph_count ||
-            !feature_args_ok(features, feature_lens, feature_ranges))
+        if (!text || !len || !face || !sa || !clusters || !text_props || !glyphs || !glyph_props || !glyph_count)
+            return E_INVALIDARG;
+        if (len > DWRITE_MAX_TEXT) return E_OUTOFMEMORY;
+        tt::TryBuf feat_buf;
+        uint64_t feat_hash = 0;
+        if (HRESULT fhr = snapshot_features(features, feature_lens, feature_ranges, len, feat_buf, &feat_hash))
+            return fhr;
+        size_t tcb = 0, clcb = 0, tpcb = 0;
+        if (!tt_mem_readable(sa, sizeof *sa) || !tt_mem_writable(glyph_count, sizeof *glyph_count) ||
+            !tt::checked_mul((size_t)len, sizeof(WCHAR), &tcb) || !tt_mem_readable(text, tcb) ||
+            !tt::checked_mul((size_t)len, sizeof(UINT16), &clcb) || !tt_mem_writable(clusters, clcb) ||
+            !tt::checked_mul((size_t)len, sizeof(DWRITE_SHAPING_TEXT_PROPERTIES_), &tpcb) || !tt_mem_writable(text_props, tpcb))
             return E_INVALIDARG;
         ws t;
         if (!dwrite_copy_text(t, text, len)) return E_OUTOFMEMORY;
-        ShapeArgs a = { t.data(), len, rtl != 0, sa->script, utf8(locale), features, feature_lens, feature_ranges, sideways != 0 };
+        ShapeArgs a = { t.data(), len, rtl != 0, sa->script, utf8(locale),
+            (const ShapeFeat *)feat_buf.data(), feat_buf.size() / sizeof(ShapeFeat), feat_hash, sideways != 0 };
         uint64_t key = shape_key(a);   /* of the text as given: GetGlyphPlacements gets that text */
         char16_t zero = substitute_digits(t, subst, sa->script);
         std::shared_ptr<Shaped> sp = std::make_shared<Shaped>();
@@ -769,6 +845,12 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
         UINT32 n = (UINT32)s.glyphs.size();
         if (n > max_glyphs) return E_NOT_SUFFICIENT_BUFFER_;
         if (n > 0xFFFF) return E_INVALIDARG;   /* the cluster map holds 16-bit glyph indices */
+        if (n) {
+            size_t gcb = 0, gpcb = 0;
+            if (!tt::checked_mul((size_t)n, sizeof(UINT16), &gcb) || !tt_mem_writable(glyphs, gcb) ||
+                !tt::checked_mul((size_t)n, sizeof(DWRITE_SHAPING_GLYPH_PROPERTIES_), &gpcb) || !tt_mem_writable(glyph_props, gpcb))
+                return E_INVALIDARG;
+        }
         if (d && s.positioned) {
             cache_put(d, key, sp, zero);   /* shared: s stays ours while other threads evict it */
         }
@@ -798,13 +880,18 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
             if (jt == U_JT_RIGHT_JOINING) return 1;
             return 0;
         };
+        UINT32 c1 = len;
         for (UINT32 g = 0; g < n; g++) {
             DWRITE_SHAPING_GLYPH_PROPERTIES_ &p = glyph_props[g];
             p = {};
             bool start = !g || s.cluster[g] != s.cluster[g - 1];
-            UINT32 c0 = s.cluster[g], c1 = len;
-            for (UINT32 k = g + 1; k < n; k++) if (s.cluster[k] != c0) { c1 = s.cluster[k]; break; }
-            UChar32 ch; UINT32 i = c0; U16_NEXT(t.data(), i, len, ch);
+            UINT32 c0 = s.cluster[g];
+            if (start) {
+                c1 = len;
+                for (UINT32 k = g + 1; k < n; k++) if (s.cluster[k] != c0) { c1 = s.cluster[k]; break; }
+            }
+            UChar32 ch = 0; UINT32 i = c0;
+            if (i < len) U16_NEXT(t.data(), i, len, ch);
             bool single = i >= c1;
             p.isClusterStart = start;
             p.isDiacritic = s.mark[g];
@@ -838,15 +925,18 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
 
     /* placements in design units (advances along the run, offsets) */
     HRESULT place(const WCHAR *text, UINT32 len, const UINT16 *glyphs, const DWRITE_SHAPING_GLYPH_PROPERTIES_ *props, UINT32 n, IDWriteFontFace *face,
-        BOOL sideways, BOOL rtl, const DWRITE_SCRIPT_ANALYSIS_ *sa, const WCHAR *locale, const DWRITE_TYPOGRAPHIC_FEATURES_ **features, const UINT32 *feature_lens,
-        UINT32 feature_ranges, std::vector<int32_t> &adv, std::vector<int32_t> &dx, std::vector<int32_t> &dy, UINT32 *upem)
+        BOOL sideways, BOOL rtl, const DWRITE_SCRIPT_ANALYSIS_ *sa, const WCHAR *locale, const ShapeFeat *feats, size_t feat_count, uint64_t feat_hash,
+        tt::guest_array<int32_t, 256> &adv, tt::guest_array<int32_t, 256> &dx, tt::guest_array<int32_t, 256> &dy, UINT32 *upem)
     {
         if (n > DWRITE_MAX_GLYPHS) return E_OUTOFMEMORY;
         DWRITE_FONT_METRICS_ fm; { tt::CallOut app; face->GetMetrics(&fm); }
         *upem = fm.designUnitsPerEm ? fm.designUnitsPerEm : 2048;
-        if (!n) { adv.clear(); dx.clear(); dy.clear(); return S_OK; }
-        adv.assign(n, 0); dx.assign(n, 0); dy.assign(n, 0);
-        ShapeArgs a = { (const char16_t *)text, len, rtl != 0, sa->script, utf8(locale), features, feature_lens, feature_ranges, sideways != 0 };
+        if (!n) return S_OK;
+        if (!adv.p || !dx.p || !dy.p) return E_OUTOFMEMORY;
+        memset(adv.p, 0, (size_t)n * sizeof(int32_t));
+        memset(dx.p, 0, (size_t)n * sizeof(int32_t));
+        memset(dy.p, 0, (size_t)n * sizeof(int32_t));
+        ShapeArgs a = { (const char16_t *)text, len, rtl != 0, sa->script, utf8(locale), feats, feat_count, feat_hash, sideways != 0 };
         std::shared_ptr<const Shaped> hit;
         Shaped s;
         const Shaped *use = nullptr;
@@ -865,15 +955,21 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
             if (!use && have_hb() && hb_shape_run(d.get(), a, s) && s.glyphs.size() == n && std::equal(glyphs, glyphs + n, s.glyphs.begin())) use = &s;
 #endif
         }
-        if (use && use->positioned) {
-            adv = use->adv; dx = use->dx; dy = use->dy;
+        if (use && use->positioned && use->adv.size() == n && use->dx.size() == n && use->dy.size() == n) {
+            memcpy(adv.p, use->adv.data(), (size_t)n * sizeof(int32_t));
+            memcpy(dx.p, use->dx.data(), (size_t)n * sizeof(int32_t));
+            memcpy(dy.p, use->dy.data(), (size_t)n * sizeof(int32_t));
         }
         if (!(use && use->positioned) || sideways) {   /* sideways: the vertical advance, plus GPOS' change of it */
-            std::vector<DWRITE_GLYPH_METRICS_> gm(n);
-            { tt::CallOut app; if (HRESULT hr = face->GetDesignGlyphMetrics(glyphs, n, gm.data(), sideways)) return hr; }
-            for (UINT32 g = 0; g < n; g++) adv[g] += (int32_t)(sideways ? gm[g].advanceHeight : gm[g].advanceWidth);
+            constexpr UINT32 CHUNK = 256;
+            DWRITE_GLYPH_METRICS_ gm[CHUNK];
+            for (UINT32 off = 0; off < n; off += CHUNK) {
+                UINT32 k = std::min(CHUNK, n - off);
+                { tt::CallOut app; if (HRESULT hr = face->GetDesignGlyphMetrics(glyphs + off, k, gm, sideways)) return hr; }
+                for (UINT32 i = 0; i < k; i++) adv.p[off + i] += (int32_t)(sideways ? gm[i].advanceHeight : gm[i].advanceWidth);
+            }
         }
-        for (UINT32 g = 0; g < n; g++) if (props[g].isZeroWidthSpace) adv[g] = 0;
+        for (UINT32 g = 0; g < n; g++) if (props[g].isZeroWidthSpace) adv.p[g] = 0;
         return S_OK;
     }
 
@@ -883,15 +979,30 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
         const UINT32 *feature_lens, UINT32 feature_ranges, FLOAT *advances, DWRITE_GLYPH_OFFSET_ *offsets) override
     {
         (void)clusters; (void)text_props;
-        if (!text || !glyphs || !glyph_props || !face || !sa || !advances || !offsets || !feature_args_ok(features, feature_lens, feature_ranges))
+        if (!text || !glyphs || !glyph_props || !face || !sa || !advances || !offsets)
             return E_INVALIDARG;
-        std::vector<int32_t> adv, dx, dy; UINT32 upem;
-        HRESULT hr = place(text, len, glyphs, glyph_props, glyph_count, face, sideways, rtl, sa, locale, features, feature_lens, feature_ranges, adv, dx, dy, &upem);
+        if (glyph_count > DWRITE_MAX_GLYPHS || len > DWRITE_MAX_TEXT) return E_OUTOFMEMORY;
+        tt::TryBuf feat_buf;
+        uint64_t feat_hash = 0;
+        if (HRESULT fhr = snapshot_features(features, feature_lens, feature_ranges, len, feat_buf, &feat_hash))
+            return fhr;
+        size_t tcb = 0, gcb = 0, gpcb = 0, acb = 0, ocb = 0;
+        if (!tt_mem_readable(sa, sizeof *sa) ||
+            (len && (!tt::checked_mul((size_t)len, sizeof(WCHAR), &tcb) || !tt_mem_readable(text, tcb))) ||
+            (glyph_count && (!tt::checked_mul((size_t)glyph_count, sizeof(UINT16), &gcb) || !tt_mem_readable(glyphs, gcb) ||
+                             !tt::checked_mul((size_t)glyph_count, sizeof(DWRITE_SHAPING_GLYPH_PROPERTIES_), &gpcb) || !tt_mem_readable(glyph_props, gpcb) ||
+                             !tt::checked_mul((size_t)glyph_count, sizeof(FLOAT), &acb) || !tt_mem_writable(advances, acb) ||
+                             !tt::checked_mul((size_t)glyph_count, sizeof(DWRITE_GLYPH_OFFSET_), &ocb) || !tt_mem_writable(offsets, ocb))))
+            return E_INVALIDARG;
+        tt::guest_array<int32_t, 256> adv(glyph_count), dx(glyph_count), dy(glyph_count);
+        UINT32 upem = 2048;
+        HRESULT hr = place(text, len, glyphs, glyph_props, glyph_count, face, sideways, rtl, sa, locale,
+            (const ShapeFeat *)feat_buf.data(), feat_buf.size() / sizeof(ShapeFeat), feat_hash, adv, dx, dy, &upem);
         if (hr) return hr;
         FLOAT scale = em / upem;
         for (UINT32 g = 0; g < glyph_count; g++) {
-            advances[g] = adv[g] * scale;
-            offsets[g] = { dx[g] * scale, dy[g] * scale };
+            advances[g] = adv.p[g] * scale;
+            offsets[g] = { dx.p[g] * scale, dy.p[g] * scale };
         }
         return S_OK;
     }
@@ -903,24 +1014,40 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
         FLOAT *advances, DWRITE_GLYPH_OFFSET_ *offsets) override
     {
         (void)clusters; (void)text_props;
-        if (!text || !glyphs || !glyph_props || !face || !sa || !advances || !offsets || !feature_args_ok(features, feature_lens, feature_ranges))
+        if (!text || !glyphs || !glyph_props || !face || !sa || !advances || !offsets)
             return E_INVALIDARG;
-        std::vector<int32_t> adv, dx, dy; UINT32 upem;
-        HRESULT hr = place(text, len, glyphs, glyph_props, glyph_count, face, sideways, rtl, sa, locale, features, feature_lens, feature_ranges, adv, dx, dy, &upem);
+        if (glyph_count > DWRITE_MAX_GLYPHS || len > DWRITE_MAX_TEXT) return E_OUTOFMEMORY;
+        tt::TryBuf feat_buf;
+        uint64_t feat_hash = 0;
+        if (HRESULT fhr = snapshot_features(features, feature_lens, feature_ranges, len, feat_buf, &feat_hash))
+            return fhr;
+        size_t tcb = 0, gcb = 0, gpcb = 0, acb = 0, ocb = 0;
+        if (!tt_mem_readable(sa, sizeof *sa) ||
+            (transform && !tt_mem_readable(transform, sizeof *transform)) ||
+            (len && (!tt::checked_mul((size_t)len, sizeof(WCHAR), &tcb) || !tt_mem_readable(text, tcb))) ||
+            (glyph_count && (!tt::checked_mul((size_t)glyph_count, sizeof(UINT16), &gcb) || !tt_mem_readable(glyphs, gcb) ||
+                             !tt::checked_mul((size_t)glyph_count, sizeof(DWRITE_SHAPING_GLYPH_PROPERTIES_), &gpcb) || !tt_mem_readable(glyph_props, gpcb) ||
+                             !tt::checked_mul((size_t)glyph_count, sizeof(FLOAT), &acb) || !tt_mem_writable(advances, acb) ||
+                             !tt::checked_mul((size_t)glyph_count, sizeof(DWRITE_GLYPH_OFFSET_), &ocb) || !tt_mem_writable(offsets, ocb))))
+            return E_INVALIDARG;
+        tt::guest_array<int32_t, 256> adv(glyph_count), dx(glyph_count), dy(glyph_count);
+        UINT32 upem = 2048;
+        HRESULT hr = place(text, len, glyphs, glyph_props, glyph_count, face, sideways, rtl, sa, locale,
+            (const ShapeFeat *)feat_buf.data(), feat_buf.size() / sizeof(ShapeFeat), feat_hash, adv, dx, dy, &upem);
         if (hr) return hr;
         /* device pixels per DIP along the baseline */
         double s = ppd;
         if (transform) { double m = sqrt((double)transform->m11 * transform->m11 + (double)transform->m12 * transform->m12); if (m > 0) s *= m; }
         if (!(s > 0) || !(em > 0)) {   /* degenerate: the ideal placements */
-            for (UINT32 g = 0; g < glyph_count; g++) { advances[g] = adv[g] * em / upem; offsets[g] = { dx[g] * em / upem, dy[g] * em / upem }; }
+            for (UINT32 g = 0; g < glyph_count; g++) { advances[g] = adv.p[g] * em / upem; offsets[g] = { dx.p[g] * em / upem, dy.p[g] * em / upem }; }
             return S_OK;
         }
         /* GDI classic: whole-pixel ppem, every advance rounded; natural: the advances at the exact size rounded */
         double ppem = natural ? em * s : std::max(1.0, floor(em * s + 0.5));
         for (UINT32 g = 0; g < glyph_count; g++) {
-            double px = floor(adv[g] * ppem / upem + 0.5);
+            double px = floor(adv.p[g] * ppem / upem + 0.5);
             advances[g] = (FLOAT)(px / s);
-            offsets[g] = { (FLOAT)(floor(dx[g] * ppem / upem + 0.5) / s), (FLOAT)(floor(dy[g] * ppem / upem + 0.5) / s) };
+            offsets[g] = { (FLOAT)(floor(dx.p[g] * ppem / upem + 0.5) / s), (FLOAT)(floor(dy.p[g] * ppem / upem + 0.5) / s) };
         }
         return S_OK;
     }

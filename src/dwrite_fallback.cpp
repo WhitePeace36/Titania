@@ -11,6 +11,7 @@
  * those to no font). Text nobody shows is mapped to no font, as on Windows.
  */
 #include "dwrite.h"
+#include "util/read_once.h"
 #include <algorithm>
 #define U_SHOW_CPLUSPLUS_API 0
 #define U_HIDE_OBSOLETE_UTF_OLD_H 1
@@ -36,14 +37,15 @@ bool locale_fits(const ws &mapping, const ws &text)
 
 struct Mapping {
     bool system = false;              /* the system fallback; the rest is unused then */
-    std::vector<DWRITE_UNICODE_RANGE_> ranges;
+    std::unique_ptr<DWRITE_UNICODE_RANGE_[]> ranges;
+    UINT32 range_count = 0;
     std::vector<ws> families;
     tt::ComPtr<IDWriteFontCollection> coll;   /* null: the system collection */
     ws locale, base_family;           /* empty: any */
     FLOAT scale = 1;
     bool covers(UINT32 cp) const
     {
-        for (const DWRITE_UNICODE_RANGE_ &r : ranges) if (cp >= r.first && cp <= r.last) return true;
+        for (UINT32 i = 0; i < range_count; i++) if (cp >= ranges[i].first && cp <= ranges[i].last) return true;
         return false;
     }
 };
@@ -185,18 +187,22 @@ HRESULT WINAPI FontFallback::MapCharacters(IDWriteTextAnalysisSource *src, UINT3
     bool first = true, done = false;
     for (UINT32 piece = 64; !done;) {
         UINT32 want = std::min(len - start, piece);
-        ws text = dwrite_fetch_text(src, pos + start, want);
-        bool cut = text.size() == want && want < len - start;
-        if (cut && U16_IS_LEAD(text.back())) text.pop_back();   /* half a character would end the cluster before it */
-        if (text.empty()) break;
-        UBreakIterator *bi = dwrite_char_breaks((const WCHAR *)text.data(), (UINT32)text.size());
+        tt::TryBuf tb;
+        HRESULT fhr = dwrite_fetch_text(src, pos + start, want, tb);
+        if (FAILED(fhr)) return fhr;
+        const char16_t *tdata = (const char16_t *)tb.data();
+        UINT32 tlen = (UINT32)(tb.size() / sizeof(char16_t));
+        bool cut = tlen == want && want < len - start;
+        if (cut && tlen && U16_IS_LEAD(tdata[tlen - 1])) tlen--;   /* half a character would end the cluster before it */
+        if (!tlen) break;
+        UBreakIterator *bi = dwrite_char_breaks((const WCHAR *)tdata, tlen);
         std::vector<int32_t> ends;   /* kept: the program's collections may use the thread's iterator too */
         if (bi) for (int32_t b = ubrk_next(bi); b != UBRK_DONE; b = ubrk_next(bi)) ends.push_back(b);
-        if (ends.empty()) ends.push_back((int32_t)text.size());
+        if (ends.empty()) ends.push_back((int32_t)tlen);
         if (cut && (ends.size() > 1 || piece < MAX_CLUSTER)) ends.pop_back();   /* the last cluster may go on after the piece */
         int32_t at = 0;
         for (int32_t end : ends) {
-            ClusterText c(text.data() + at, end - at);
+            ClusterText c(tdata + at, end - at);
             if (!c.cps.empty()) {
                 Choice now = m.choose(c, true);
                 if (first) run = now;
@@ -254,6 +260,7 @@ HRESULT WINAPI FontFallback::MapCharacters(IDWriteTextAnalysisSource *src, UINT3
 
 struct FallbackBuilder final : tt::Com<FallbackBuilder, IDWriteFontFallbackBuilder> {
     Mappings maps;
+    size_t total_ranges = 0;
     tt::ComPtr<tt::IUnknown> owner_factory;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     explicit FallbackBuilder(tt::IUnknown *owner = nullptr)
@@ -264,27 +271,61 @@ struct FallbackBuilder final : tt::Com<FallbackBuilder, IDWriteFontFallbackBuild
     HRESULT WINAPI AddMapping(const DWRITE_UNICODE_RANGE_ *ranges, UINT32 range_count, const WCHAR **families, UINT32 family_count,
         IDWriteFontCollection *coll, const WCHAR *locale, const WCHAR *base_family, FLOAT scale) override
     {
+        constexpr UINT32 MAX_RANGES = 0x110000;   /* more than there are Unicode code points */
+        constexpr UINT32 MAX_FAMILIES = 4096;
+        constexpr size_t MAX_NAME_CHARS = 4096;
         if (!ranges || !range_count || !families || !family_count || !(scale >= 0)) return E_INVALIDARG;
-        if (range_count > 0x110000) return E_OUTOFMEMORY;   /* more than there are characters */
+        if (range_count > MAX_RANGES || family_count > MAX_FAMILIES) return E_OUTOFMEMORY;
+        size_t rcb = 0, fcb = 0;
+        if (!tt::checked_mul((size_t)range_count, sizeof *ranges, &rcb) || !tt_mem_readable(ranges, rcb) ||
+            !tt::checked_mul((size_t)family_count, sizeof *families, &fcb) || !tt_mem_readable(families, fcb))
+            return E_INVALIDARG;
+        size_t loc_len = 0, base_len = 0;
+        if (locale && !tt_safe_cwcsnlen(locale, MAX_NAME_CHARS, &loc_len)) return E_INVALIDARG;
+        if (base_family && !tt_safe_cwcsnlen(base_family, MAX_NAME_CHARS, &base_len)) return E_INVALIDARG;
         auto added = std::make_shared<Mapping>();
         Mapping &m = *added;
+        m.families.reserve(family_count);
         for (UINT32 i = 0; i < family_count; i++) {
-            if (!families[i]) return E_INVALIDARG;
-            m.families.push_back(W(families[i]));
+            const WCHAR *fam = nullptr;
+            tt_read_once(fam, families + i);
+            size_t flen = 0;
+            if (!fam || !tt_safe_cwcsnlen(fam, MAX_NAME_CHARS, &flen)) return E_INVALIDARG;
+            m.families.emplace_back((const char16_t *)fam, flen);
         }
-        m.ranges.assign(ranges, ranges + range_count);   /* one that ends before it starts covers nothing */
+        m.ranges.reset(new (std::nothrow) DWRITE_UNICODE_RANGE_[range_count]);
+        if (!m.ranges) return E_OUTOFMEMORY;
+        memcpy(m.ranges.get(), ranges, rcb);   /* one that ends before it starts covers nothing */
+        m.range_count = range_count;
         if (coll) { coll->AddRef(); m.coll = tt::ComPtr<IDWriteFontCollection>(coll); }
-        m.locale = W(locale); m.base_family = W(base_family); m.scale = scale;
-        tt::ScopedLock l(lock);
-        maps.push_back(std::move(added));
-        return S_OK;
+        if (locale) m.locale.assign((const char16_t *)locale, loc_len);
+        if (base_family) m.base_family.assign((const char16_t *)base_family, base_len);
+        m.scale = scale;
+        bool full = false;
+        {
+            tt::ScopedLock l(lock);
+            if (range_count > MAX_RANGES - total_ranges) full = true;
+            else {
+                total_ranges += range_count;
+                maps.push_back(std::move(added));
+            }
+        }
+        return full ? E_OUTOFMEMORY : S_OK;
     }
     HRESULT WINAPI AddMappings(IDWriteFontFallback *fallback) override
     {
+        constexpr size_t MAX_RANGES = 0x110000;
         auto fb = FontFallback::live().acquire(fallback);
         if (!fb) return E_INVALIDARG;
         const Mappings &add = fb->maps;
+        size_t add_ranges = 0;
+        for (const auto &mp : add) {
+            if (mp->range_count > MAX_RANGES - add_ranges) return E_OUTOFMEMORY;
+            add_ranges += mp->range_count;
+        }
         tt::ScopedLock l(lock);
+        if (add_ranges > MAX_RANGES - total_ranges) return E_OUTOFMEMORY;
+        total_ranges += add_ranges;
         maps.insert(maps.end(), add.begin(), add.end());
         return S_OK;
     }

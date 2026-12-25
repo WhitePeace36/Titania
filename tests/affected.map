@@ -12575,3 +12575,10 @@ src/explorer.cpp                            ^test_h9_w1c_startup_loader_1440\b
 src/services.cpp                            ^test_h9_w1c_startup_loader_1440\b
 src/taskschd_engine.cpp                     ^test_h9_w1c_startup_loader_1440\b
 tests/test_h9_w1c_startup_loader_1440.c     ^test_h9_w1c_startup_loader_1440\b
+# test_h9_w2c_dwrite_1440: H9G-4, H9G-5, H9G-9, H9G-18, H9G-19
+src/dwrite.h                         ^test_h9_w2c_dwrite_1440\b
+src/dwrite.cpp                       ^test_h9_w2c_dwrite_1440\b
+src/dwrite_text.cpp                  ^test_h9_w2c_dwrite_1440\b
+src/dwrite_analysis.cpp              ^test_h9_w2c_dwrite_1440\b
+src/dwrite_fallback.cpp              ^test_h9_w2c_dwrite_1440\b
+tests/test_h9_w2c_dwrite_1440.c      ^test_h9_w2c_dwrite_1440\b
