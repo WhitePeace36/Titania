@@ -12663,3 +12663,11 @@ src/winmm_midi.cpp                   ^test_fix_t3_act_midi_1440\b
 src/frame_trace.cpp                  ^test_fix_t3_act_midi_1440\b
 src/devenum.cpp                      ^test_fix_t3_act_midi_1440\b
 tests/test_fix_t3_act_midi_1440.c    ^test_fix_t3_act_midi_1440\b
+src/kernel32.cpp                     ^test_thd1_prace2_1440\b
+src/util/random.h                    ^test_thd1_prace2_1440\b
+src/cmd_exe.cpp                      ^test_thd1_prace2_1440\b
+src/regedit.cpp                      ^test_thd1_prace2_1440\b
+src/xps.cpp                          ^test_thd1_prace2_1440\b
+src/process_env.cpp                  ^test_thd1_prace2_1440\b
+src/prefix_tools.cpp                 ^test_thd1_prace2_1440\b
+tests/test_thd1_prace2_1440.c        ^test_thd1_prace2_1440\b

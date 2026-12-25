@@ -187,7 +187,7 @@ void rm_tree_path(const std::string &path)
 
 /* ------------------------------------------------------------------ CoW reflink clone */
 
-bool copy_fd_fallback(int sfd, int dfd, off_t size)
+[[gnu::noinline]] bool copy_fd_fallback(int sfd, int dfd, off_t size)
 {
     off_t rem = size;
     bool use_cfr = (rem > 0);
@@ -209,7 +209,7 @@ bool copy_fd_fallback(int sfd, int dfd, off_t size)
         rem -= n;
     }
     if (use_cfr) return true;
-    char buf[65536];
+    char buf[8192];
     for (;;) {
         ssize_t r;
         do r = read(sfd, buf, sizeof buf); while (r < 0 && errno == EINTR);

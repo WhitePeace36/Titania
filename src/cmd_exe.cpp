@@ -1501,7 +1501,7 @@ DWORD read_all(const ws &path, std::string &data)
 {
     HANDLE h = CreateFileW_()(W(path), 0x80000000, 3, nullptr, 3, 0, nullptr);
     if (h == BAD) return GetLastError_()();
-    char buf[65536]; DWORD n = 0, e = 0;
+    char buf[8192]; DWORD n = 0, e = 0;
     for (;;) {
         if (!read_in(h, buf, sizeof buf, &n)) { e = GetLastError_()(); break; }
         if (!n) break;
@@ -2710,6 +2710,7 @@ int for_f(Node *n, IO io)
     if (!set.empty() && set[0] == cq && set.back() == cq && set.size() >= 2) {
         ws subcmd = u"\"" + self_path + u"\" /c " + set.substr(1, set.size() - 2);
         std::string data;
+        char buf[8192]; DWORD got;
         bool ran_inproc = false;
         if (inproc_depth < 32) {
             ws tpath;
@@ -2718,7 +2719,6 @@ int for_f(Node *n, IO io)
                 IO cio = { io.in, th, io.err };
                 cmd_run_inproc(subcmd, cio);
                 SetFilePointer_()(th, 0, nullptr, 0);
-                char buf[65536]; DWORD got;
                 while (ReadFile_()(th, buf, sizeof buf, &got, nullptr) && got) data.append(buf, got);
                 CloseHandle_()(th);
                 DeleteFileW_()(W(tpath));
@@ -2733,7 +2733,6 @@ int for_f(Node *n, IO io)
             IO cio = { io.in, wr, io.err };
             HANDLE p = spawn(W(self_path), subcmd, cio);
             CloseHandle_()(wr);
-            char buf[65536]; DWORD got;
             while (ReadFile_()(rd, buf, sizeof buf, &got, nullptr) && got) data.append(buf, got);
             CloseHandle_()(rd);
             if (p) wait_exit(p);

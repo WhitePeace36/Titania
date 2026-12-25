@@ -3452,7 +3452,7 @@ static bool pfr_copy_replace(const char *usrc, const char *udst, bool replace)
     do dfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     while (dfd < 0 && errno == EINTR);
     if (dfd < 0) { close(sfd); return false; }
-    char buf[65536];
+    char buf[8192];
     int err = 0;
     for (;;) {
         ssize_t r;

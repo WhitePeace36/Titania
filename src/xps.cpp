@@ -329,7 +329,7 @@ struct XpsPrintJobStreamObj final : tt::Com<XpsPrintJobStreamObj, IXpsPrintJobSt
         } else {
             auto wf = XPS_API("kernel32", WriteFile, BOOL, HANDLE, const void *, DWORD, DWORD *, void *);
             auto wp = XPS_API("winspool.drv", WritePrinter, BOOL, HANDLE, void *, DWORD, DWORD *);
-            BYTE chunk[65536];
+            BYTE chunk[8192];
             ULONG off = 0;
             do {
                 ULONG n = std::min<ULONG>(cb - off, (ULONG)sizeof(chunk));

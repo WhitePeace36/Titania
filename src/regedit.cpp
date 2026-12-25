@@ -89,7 +89,7 @@ bool read_text_file(const ws &path, ws &text, bool *unicode, UINT cp)
     HANDLE f = CreateFileW_()(W(path), 0x80000000 /* GENERIC_READ */, 3, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
     if (f == (HANDLE)(LONG_PTR)-1) return false;
     std::string b;
-    char buf[65536]; DWORD n;
+    char buf[8192]; DWORD n;
     while (ReadFile_()(f, buf, sizeof buf, &n, nullptr) && n) b.append(buf, n);
     CloseHandle_()(f);
     if (unicode) *unicode = false;

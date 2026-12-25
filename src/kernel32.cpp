@@ -2056,23 +2056,9 @@ static WINAPI BOOL tt_GetProcessDEPPolicy(HANDLE h, DWORD *flags, BOOL *permanen
 }
 static WINAPI int tt_GetSystemDEPPolicy(void) { return 1; }       /* AlwaysOn */
 
-/* bcrypt / advapi32 RNG used by CRTs and DXVK's hashing seeds. getrandom until all n bytes are there: a request over
- * 32 MiB returns short and a signal can interrupt a large one (bug: either failed the call). A bad buffer: FALSE */
-static bool fill_random(void *buf, size_t n)
-{
-    extern bool tt_vm_cow_materialize(void *addr, size_t len);   /* kernel32_vm.cpp */
-    bool cow_tried = false;
-    for (uint8_t *p = (uint8_t *)buf; n;) {
-        long r = syscall(SYS_getrandom, p, n, 0);
-        if (r > 0) { p += r; n -= (size_t)r; cow_tried = false; }
-        else if (r < 0 && errno == EINTR) continue;
-        else if (r < 0 && errno == EFAULT && !cow_tried && tt_vm_cow_materialize(p, n)) { cow_tried = true; continue; }
-        else return false;
-    }
-    return true;
-}
-static WINAPI BOOLEAN tt_SystemFunction036(void *buf, ULONG n) { return fill_random(buf, n); }
-static WINAPI BOOL tt_ProcessPrng(BYTE *buf, SIZE_T n) { return fill_random(buf, n); }
+/* bcrypt / advapi32 RNG used by CRTs and DXVK's hashing seeds. A bad buffer: FALSE */
+static WINAPI BOOLEAN tt_SystemFunction036(void *buf, ULONG n) { return tt_getrandom_full(buf, n) ? TRUE : FALSE; }
+static WINAPI BOOL tt_ProcessPrng(BYTE *buf, SIZE_T n) { return tt_getrandom_full(buf, n) ? TRUE : FALSE; }
 
 TT_NT_BRIDGE(SetErrorMode)
 TT_NT_BRIDGE(GetErrorMode)
