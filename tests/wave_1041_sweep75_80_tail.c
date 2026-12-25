@@ -131,10 +131,10 @@ static void test_http(void)
     create_url(L"https", INTERNET_SCHEME_HTTPS, 443, L"u", L"p", ICU_REJECT_USERPWD, L"https://h/x");
     create_url(L"http", INTERNET_SCHEME_HTTP, 80, L"u", NULL, ICU_REJECT_USERPWD, L"http://h/x");
     create_url(L"https", INTERNET_SCHEME_HTTPS, 443, L"u", L"p", 0, L"https://u:p@h/x");
-    create_url(L"ftp", INTERNET_SCHEME_FTP, 21, L"u", L"p", ICU_REJECT_USERPWD, L"ftp://u:p@h/x");
+    create_url(L"ftp", INTERNET_SCHEME_FTP, 21, L"u", L"p", ICU_REJECT_USERPWD, L"ftp://u:p@h:21/x");   /* Win11 26100 (wave_1041:134) */
     create_url(L"http", INTERNET_SCHEME_HTTP, 0, NULL, NULL, 0, L"http://h:0/x");
     create_url(L"ftp", INTERNET_SCHEME_FTP, 0, NULL, NULL, 0, L"ftp://h/x");
-    create_url(NULL, INTERNET_SCHEME_FTP, 0, NULL, NULL, 0, L"http://h:0/x");   /* no scheme string: "http", h:0 for any nScheme */
+    create_url(NULL, INTERNET_SCHEME_FTP, 0, NULL, NULL, 0, L"ftp://h/x");   /* Win11 26100 (sweep162 nScheme_3, wave_1041:137) */
     {
         URL_COMPONENTS u; memset(&u, 0, sizeof u);
         u.dwStructSize = sizeof u; u.lpszScheme = (WCHAR *)L"https"; u.nScheme = INTERNET_SCHEME_HTTPS;

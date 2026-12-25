@@ -176,7 +176,8 @@ static void test_url_crack_nonascii(void)
     uc.dwStructSize = sizeof uc;
     uc.lpszHostName = host; uc.dwHostNameLength = 64;
     SetLastError(0);
-    CHECK(!fnInetW(url_bad_scheme, 0, 0, &uc), "InternetCrackUrlW non-ASCII scheme fails cleanly");
+    CHECK(fnInetW(url_bad_scheme, 0, 0, &uc) && uc.nScheme == -1 && !wcscmp(host, L"host"),
+          "InternetCrackUrlW non-ASCII scheme -> UNKNOWN (Win11 26100, wave_884:179)");
 
     /* WinHttpCrackUrl with ICU_DECODE */
     memset(&uc, 0, sizeof uc);
@@ -207,7 +208,8 @@ static void test_url_crack_nonascii(void)
     memset(&uca, 0, sizeof uca);
     uca.dwStructSize = sizeof uca;
     uca.lpszHostName = hostA; uca.dwHostNameLength = 64;
-    CHECK(!fnInetA("\xFF://host", 0, 0, &uca), "InternetCrackUrlA negative char scheme fails cleanly");
+    CHECK(fnInetA("\xFF://host", 0, 0, &uca) && uca.nScheme == -1 && !strcmp(hostA, "host"),
+          "InternetCrackUrlA non-ASCII scheme -> UNKNOWN (Win11 26100, wave_884:210)");
 }
 
 /* ---- 3. CryptEncrypt OAEP underflow & rsa_from_pubkeyblob bitlen wrap ---- */

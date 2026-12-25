@@ -1035,11 +1035,11 @@ static void reset_autoproxy_tests(void)
     CHECK(pReset(c, WINHTTP_RESET_STATE) == ERROR_WINHTTP_INCORRECT_HANDLE_TYPE, "reset connect handle type");
     CHECK(pReset(r, WINHTTP_RESET_STATE) == ERROR_WINHTTP_INCORRECT_HANDLE_TYPE, "reset request handle type");
 
-    /* Invalid flags */
-    CHECK(pReset(s, 0) == ERROR_INVALID_PARAMETER, "reset flags=0");
-    CHECK(pReset(s, 0x80000000u) == ERROR_INVALID_PARAMETER, "reset unknown high bit");
-    CHECK(pReset(s, 0x00100000u) == ERROR_INVALID_PARAMETER, "reset unknown high bit 2");
-    CHECK(pReset(s, 0x00000100u) == ERROR_INVALID_PARAMETER, "reset unknown low bit");
+    /* 0 and unknown flags are accepted (Win11 26100, winhttp:1038-1041) */
+    CHECK(pReset(s, 0) == ERROR_SUCCESS, "reset flags=0");
+    CHECK(pReset(s, 0x80000000u) == ERROR_SUCCESS, "reset unknown high bit");
+    CHECK(pReset(s, 0x00100000u) == ERROR_SUCCESS, "reset unknown high bit 2");
+    CHECK(pReset(s, 0x00000100u) == ERROR_SUCCESS, "reset unknown low bit");
 
     /* Valid flag combinations */
     CHECK(pReset(s, WINHTTP_RESET_STATE) == ERROR_SUCCESS, "reset STATE");
@@ -1055,12 +1055,12 @@ static void reset_autoproxy_tests(void)
                     WINHTTP_RESET_DISCARD_RESOLVERS | WINHTTP_RESET_NOTIFY_NETWORK_ALIVE) == ERROR_SUCCESS,
           "reset combined flags");
 
-    /* L3: WinHttpSetOption(WINHTTP_OPTION_PROXY) rejects short buffer */
+    /* L3: WinHttpSetOption(WINHTTP_OPTION_PROXY) rejects short buffer with ERROR_INSUFFICIENT_BUFFER (Win11 26100, winhttp:1061) */
     {
         DWORD tiny = 0;
         SetLastError(0);
         CHECK(!WinHttpSetOption(s, WINHTTP_OPTION_PROXY, &tiny, sizeof tiny) &&
-              GetLastError() == ERROR_INVALID_PARAMETER, "WinHttpSetOption PROXY short len");
+              GetLastError() == ERROR_INSUFFICIENT_BUFFER, "WinHttpSetOption PROXY short len");
     }
 
     /* Session remains usable after reset */

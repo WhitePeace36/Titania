@@ -12776,3 +12776,7 @@ tests/test_p2_sd207_sec_1440.c       ^test_p2_sd207_sec_1440\b
 src/wayland_surface.cpp              ^test_p2_6b_wl_commit_1440\b
 src/gdi_dc.cpp                       ^test_p2_6b_wl_commit_1440\b
 tests/test_p2_6b_wl_commit_1440.c    ^test_p2_6b_wl_commit_1440\b
+# test_p2_wh1_own8_1440: WH-1 callback nesting depth + OWN-8 WinHTTP/WinINet Win11 parity
+src/winhttp.cpp                      ^test_p2_wh1_own8_1440\b
+src/wininet.cpp                      ^test_p2_wh1_own8_1440\b
+tests/test_p2_wh1_own8_1440.c        ^test_p2_wh1_own8_1440\b

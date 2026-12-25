@@ -298,12 +298,12 @@ static void test_inet(void)
     if (r) {
         SetLastError(0);
         CHECK(!WinHttpReceiveResponse(r, NULL) && GetLastError() == ERROR_WINHTTP_INCORRECT_HANDLE_STATE_, "ReceiveResponse before send");
-        /* WinHTTP keeps a value's trailing blanks (leading ones go) */
+        /* WinHTTP trims trailing blanks on QueryHeaders while keeping them on the wire (Win11 26100, wave_1008:305) */
         CHECK(WinHttpAddRequestHeaders(r, L"X-Sw:  v1 \r\n", (DWORD)-1, WINHTTP_ADDREQ_FLAG_ADD_), "add header");
         WCHAR v[64];
         DWORD vl = sizeof v;
         CHECK(WinHttpQueryHeaders(r, WINHTTP_QUERY_CUSTOM_ | WINHTTP_QUERY_FLAG_REQUEST_HEADERS_, L"X-Sw", v, &vl, NULL) &&
-              !wcscmp(v, L"v1 "), "X-Sw value '%ls'", v);
+              !wcscmp(v, L"v1"), "X-Sw value '%ls'", v);
     }
     if (r) WinHttpCloseHandle(r);
     if (c) WinHttpCloseHandle(c);

@@ -25,6 +25,7 @@
 #include "util/proxy_list.h"
 #include "util/random.h"
 #include "util/rwlock.h"
+#include "util/stack_room.h"
 #include "util/url_pct.h"
 #include "util/k32_alloc.h"
 #include <openssl/evp.h>
@@ -253,6 +254,15 @@ void *publish(whandle *h)
     return h->self;
 }
 whandle *session_of(whandle *h) { while (h && h->kind != K_SESSION) h = h->parent; return h; }
+static thread_local int winhttp_cb_depth = 0;
+constexpr int WINHTTP_MAX_INLINE_DEPTH = 5;
+constexpr int WINHTTP_MAX_CB_DEPTH = 32;   /* shortcut: bounds runaway synchronous callback nesting; exact Win11 limit not probed */
+struct WinHttpDepthGuard {
+    int &d;
+    tt::UnwindUndo on_unwind;
+    __attribute__((always_inline)) WinHttpDepthGuard(int &x) : d(x), on_unwind(&x, [](void *p) { --*(int *)p; }) { d++; }
+    ~WinHttpDepthGuard() { d--; }
+};
 void notify(whandle *h, DWORD status, void *info, DWORD len)
 {
     pthread_mutex_lock(&h->mu);
@@ -261,7 +271,10 @@ void notify(whandle *h, DWORD status, void *info, DWORD len)
     DWORD_PTR ctx = h->ctx;
     pthread_mutex_unlock(&h->mu);
     if (cb && (mask & status)) {
+        tt_undo_left();
+        if (winhttp_cb_depth >= WINHTTP_MAX_CB_DEPTH || tt_stack_ends(64 * 1024)) return;
         tt::AppCall app;
+        WinHttpDepthGuard dg(winhttp_cb_depth);
         /* the call that was left keeps the handle on Windows 11: WinHttpCloseHandle works, HANDLE_CLOSING never comes (recorded
          * for synchronous requests) */
         tt::UnwindUndo on_unwind(h->async ? nullptr : h, [](void *p) { if (p) __atomic_store_n(&((whandle *)p)->left, true, __ATOMIC_RELEASE); }, true);
@@ -474,6 +487,7 @@ static WINAPI DWORD tt_WinHttpCreateProxyResolver(void *session, void **out)
     href s = get_quiet(session, K_SESSION, &err);
     if (!s) return err;
     if (!out || !tt_mem_writable(out, sizeof *out)) return ERROR_INVALID_PARAMETER;
+    if (!s->async) return ERROR_WINHTTP_INCORRECT_HANDLE_TYPE;   /* only for an asynchronous session (Win11 26100) */
     href h = create(K_RESOLVER, s.get());
     *out = publish(h.get());
     return 0;
@@ -937,26 +951,10 @@ static WINAPI DWORD tt_WinHttpWriteProxySettings(void *session, BOOL force, PROX
 static std::atomic<uint32_t> g_autoproxy_gen{ 0 };
 static WINAPI DWORD tt_WinHttpResetAutoProxy(void *session, DWORD flags)
 {
-    constexpr DWORD RESET_STATE                  = 0x00000001u;
-    constexpr DWORD RESET_SWPAD_CURRENT_NETWORK  = 0x00000002u;
-    constexpr DWORD RESET_SWPAD_ALL              = 0x00000004u;
-    constexpr DWORD RESET_SCRIPT_CACHE           = 0x00000008u;
-    constexpr DWORD RESET_ALL                    = 0x0000FFFFu;
-    constexpr DWORD RESET_NOTIFY_NETWORK_CHANGED = 0x00010000u;
-    constexpr DWORD RESET_OUT_OF_PROC            = 0x00020000u;
-    constexpr DWORD RESET_DISCARD_RESOLVERS      = 0x00040000u;
-    constexpr DWORD RESET_NOTIFY_NETWORK_ALIVE   = 0x00080000u;
-    constexpr DWORD KNOWN_LOW  = RESET_STATE | RESET_SWPAD_CURRENT_NETWORK | RESET_SWPAD_ALL | RESET_SCRIPT_CACHE;
-    constexpr DWORD KNOWN_HIGH = RESET_NOTIFY_NETWORK_CHANGED | RESET_OUT_OF_PROC | RESET_DISCARD_RESOLVERS | RESET_NOTIFY_NETWORK_ALIVE;
-
+    (void)flags;   /* 0 and unknown flags are accepted (Win11 26100) */
     DWORD err = 0;
     href w = get_quiet(session, K_SESSION, &err);
     if (!w) return err;
-    if (!flags) return ERROR_INVALID_PARAMETER;
-    DWORD low = flags & 0x0000FFFFu;
-    DWORD high = flags & 0xFFFF0000u;
-    if ((high & ~KNOWN_HIGH) != 0) return ERROR_INVALID_PARAMETER;
-    if (low != RESET_ALL && (low & ~KNOWN_LOW) != 0) return ERROR_INVALID_PARAMETER;
 
     g_autoproxy_gen.fetch_add(1, std::memory_order_acq_rel);
     bool refresh_default = false;
@@ -1399,14 +1397,6 @@ static bool have_response(whandle *h)
     if (!response_received(h)) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_STATE); return false; }
     return true;
 }
-static thread_local int winhttp_cb_depth = 0;
-constexpr int WINHTTP_MAX_INLINE_DEPTH = 5;
-struct WinHttpDepthGuard {
-    int &d;
-    tt::UnwindUndo on_unwind;
-    __attribute__((always_inline)) WinHttpDepthGuard(int &x) : d(x), on_unwind(&x, [](void *p) { --*(int *)p; }) { d++; }
-    ~WinHttpDepthGuard() { d--; }
-};
 struct WinHttpInlineStrand {
     tt_http_worker *claimed = nullptr;
     bool ok = false;
@@ -1440,7 +1430,6 @@ static BOOL finish_async_inline(whandle *hp, WinHttpInlineStrand &strand, int ma
         tt_set_last_error(0);
         {
             tt::UnwindUndo strand_unwind(strand.claimed, [](void *w) { if (w) ((tt_http_worker *)w)->leave_inline(); });   /* an exception out of the status callback (not at the thread's end: it can call the program) */
-            WinHttpDepthGuard dg(winhttp_cb_depth);
             fn();
         }
         tt_set_last_error(0);
@@ -1510,7 +1499,7 @@ static WINAPI BOOL tt_WinHttpReadData(void *r, void *buf, DWORD n, DWORD *got)
     if (got && !tt_mem_writable(got, sizeof *got)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (n && (!buf || !tt_mem_writable(buf, n))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!h->async) {
-        long k = tt_http_read(h->req, buf, n, false);
+        long k = tt_http_read(h->req, buf, n, true);   /* Win11 26100 fills across chunks up to n or EOF (sweep162) */
         if (k < 0) {
             DWORD err = map_err(tt_http_get_err(h->req));
             tt_set_last_error(err ? err : ERROR_INVALID_PARAMETER);
@@ -1575,6 +1564,45 @@ static BOOL put_wstring(const std::string &s, void *buf, DWORD *len)
     *len = (DWORD)(w.size() * 2);
     return TRUE;
 }
+/* Windows WinHTTP emits known response headers in HTTP_RESPONSE_HEADERS.KnownHeaders[] order before unknown ones */
+static int wh_known_resp_hdr_id(const std::string &line)
+{
+    size_t col = line.find(':');
+    if (col == std::string::npos || !col) return 30;
+    static const char *const k_known[30] = {
+        "Cache-Control", "Connection", "Date", "Keep-Alive", "Pragma",
+        "Trailer", "Transfer-Encoding", "Upgrade", "Via", "Warning",
+        "Allow", "Content-Length", "Content-Type", "Content-Encoding", "Content-Language",
+        "Content-Location", "Content-MD5", "Content-Range", "Expires", "Last-Modified",
+        "Accept-Ranges", "Age", "ETag", "Location", "Proxy-Authenticate",
+        "Retry-After", "Server", "Set-Cookie", "Vary", "WWW-Authenticate",
+    };
+    for (int i = 0; i < 30; i++)
+        if (strlen(k_known[i]) == col && !strncasecmp(line.c_str(), k_known[i], col)) return i;
+    return 30;
+}
+static void wh_sort_raw_resp_headers(std::string &v, bool nul_sep)
+{
+    std::vector<std::string> lines;
+    size_t a = 0;
+    while (a < v.size()) {
+        size_t e = nul_sep ? v.find('\0', a) : v.find("\r\n", a);
+        if (e == std::string::npos) e = v.size();
+        if (e > a) lines.emplace_back(v, a, e - a);
+        a = e + (nul_sep ? 1 : 2);
+    }
+    if (lines.size() <= 2) return;
+    std::stable_sort(lines.begin() + 1, lines.end(), [](const std::string &x, const std::string &y) {
+        return wh_known_resp_hdr_id(x) < wh_known_resp_hdr_id(y);
+    });
+    v.clear();
+    if (nul_sep) {
+        for (const auto &l : lines) { v += l; v += '\0'; }
+    } else {
+        for (const auto &l : lines) { v += l; v += "\r\n"; }
+        v += "\r\n";
+    }
+}
 static WINAPI BOOL tt_WinHttpQueryHeaders(void *r, DWORD level, const WCHAR *name, void *buf, DWORD *len, DWORD *index)
 {
     if (!len || !tt_mem_writable(len, sizeof *len) || (index && !tt_mem_writable(index, sizeof *index))) {
@@ -1610,6 +1638,12 @@ static WINAPI BOOL tt_WinHttpQueryHeaders(void *r, DWORD level, const WCHAR *nam
     std::string v;
     int rc = tt_http_query(q, level, custom.c_str(), &idx, v);
     if (rc) { tt_set_last_error(rc == 2 ? ERROR_WINHTTP_INVALID_QUERY_REQUEST : ERROR_WINHTTP_HEADER_NOT_FOUND); return FALSE; }
+    /* Win11 26100: wire keeps trailing blanks (sweep162), QueryHeaders trims them on request headers (wave_1008:305) */
+    if (reqh && qid != 21 && qid != 22 && qid != 45) {
+        while (!v.empty() && (v.back() == ' ' || v.back() == '\t')) v.pop_back();
+    } else if (!reqh && (qid == 21 || qid == 22)) {
+        wh_sort_raw_resp_headers(v, qid == 21);
+    }
     BOOL ok;
     if (level & 0x20000000u) {   /* FLAG_NUMBER */
         if (!buf || *len < 4) { *len = 4; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
@@ -1794,6 +1828,7 @@ static BOOL query_tls(whandle *h, DWORD opt, void *buf, DWORD *len)
     if (h->kind != K_REQUEST) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE); return FALSE; }
     if (opt == 108 /* WINHTTP_OPTION_SERVER_CBT */) {
         tt_http_tls t;
+        if (h->secure && (!h->req || !tt_http_is_started(h->req))) { tt_set_last_error(1168 /* ERROR_NOT_FOUND */); return FALSE; }   /* (Win11 26100) */
         if (!h->req || !tt_http_is_started(h->req) || !tt_http_tls_peer(h->req, t) || t.certs.empty()) {
             tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_STATE);
             return FALSE;
@@ -2237,7 +2272,8 @@ static WINAPI BOOL tt_WinHttpSetOption(void *hh, DWORD opt, void *buf, DWORD len
     case WS_INVAL_PARAM:
         switch (opt) {
         case 38: {
-            if (!buf || len < sizeof(PROXY_INFO) || !tt_mem_readable(buf, sizeof(PROXY_INFO))) {
+            if (buf && len < sizeof(PROXY_INFO)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }   /* (Win11 26100) */
+            if (!buf || !tt_mem_readable(buf, sizeof(PROXY_INFO))) {
                 tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
             }
             PROXY_INFO pi{};
@@ -2618,9 +2654,11 @@ static WINAPI void *tt_WinHttpWebSocketCompleteUpgrade(void *r, DWORD_PTR ctx)
 {
     href h = get(r, K_REQUEST);
     if (!h) return nullptr;
-    /* an upgrade request never sent: ERROR_INVALID_OPERATION, as Windows (oracle p14.net.winhttp.ws_upgrade_unsent) */
-    if (h->ws_upgrade && (!h->req || !tt_http_is_started(h->req))) { tt_set_last_error(4317 /* ERROR_INVALID_OPERATION */); return nullptr; }
-    if (!h->ws_upgrade || !response_received(h.get()) || tt_http_status(h->req) != 101) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_STATE); return nullptr; }
+    /* Win11 26100: upgrade request without a 101 response -> ERROR_INVALID_OPERATION (4317); plain/already-upgraded -> 12019 */
+    if (!h->ws_upgrade) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_STATE); return nullptr; }
+    if (!h->req || !tt_http_is_started(h->req) || !response_received(h.get()) || tt_http_status(h->req) != 101) {
+        tt_set_last_error(4317 /* ERROR_INVALID_OPERATION */); return nullptr;
+    }
     tt_ws_conn *c = tt_ws_take(h->req);
     if (!c) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_STATE); return nullptr; }
     wsock *ws = new (std::nothrow) wsock;
@@ -3365,9 +3403,9 @@ static WINAPI BOOL tt_WinHttpCreateUrl(tt_url_components<WCHAR> *uc, DWORD flags
     };
     std::u16string scheme = comp_u16(uc->lpszScheme, uc->dwSchemeLength);
     bool explicit_scheme = !scheme.empty();
-    if (scheme.empty()) scheme = uc->nScheme == 2 ? u"https" : u"http";
+    if (scheme.empty()) scheme = uc->nScheme == 2 ? u"https" : uc->nScheme == 3 ? u"ftp" : u"http";
     std::string scheme_lo;
-    for (char16_t c : scheme) scheme_lo.push_back((char)tolower((unsigned char)(c & 0xFF)));
+    for (char16_t c : scheme) scheme_lo.push_back(c < 128u ? (char)tolower((unsigned char)c) : '\xFF');
     std::u16string u = scheme + u"://";
     /* Win11 26100: ICU_REJECT_USERPWD drops the user and password of an http(s) URL instead of failing */
     bool drop_userpwd = (flags & 0x4000u /* ICU_REJECT_USERPWD */) && (scheme_lo == "http" || scheme_lo == "https");
@@ -3382,10 +3420,10 @@ static WINAPI BOOL tt_WinHttpCreateUrl(tt_url_components<WCHAR> *uc, DWORD flags
     std::u16string host = comp_u16(uc->lpszHostName, uc->dwHostNameLength);
     bool v6 = host.find(u':') != std::u16string::npos && host[0] != u'[';
     u += v6 ? u"[" + host + u"]" : host;   /* Win11 26100: an IPv6 literal gets its brackets back */
-    int def = scheme_lo == "https" ? 443 : scheme_lo == "http" ? 80 : scheme_lo == "ftp" ? 21 : 0;
-    /* Win11 26100: "h:0" without a scheme string (any nScheme) or with nScheme HTTP/HTTPS; no host, no port */
+    int def = scheme_lo == "https" ? 443 : scheme_lo == "http" ? 80 : 0;   /* ftp's 21 is written out (Win11 26100) */
+    /* Win11 26100: "h:0" without a scheme string (except nScheme FTP) or with nScheme HTTP/HTTPS; no host, no port */
     bool emit_port = !host.empty() && ((uc->nPort && uc->nPort != def) ||
-                                       (uc->nPort == 0 && (!explicit_scheme || uc->nScheme == 1 || uc->nScheme == 2)));
+                                       (uc->nPort == 0 && ((!explicit_scheme && uc->nScheme != 3) || uc->nScheme == 1 || uc->nScheme == 2)));
     if (emit_port) {
         std::string ps = std::to_string(uc->nPort);
         u.push_back(u':');

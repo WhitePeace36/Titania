@@ -468,7 +468,7 @@ static void test_winhttp_cbt_errors(void)
         sz = 0;
         SetLastError(0);
         CHECK(!WinHttpQueryOption(req, WINHTTP_OPTION_SERVER_CBT, NULL, &sz) &&
-              GetLastError() == ERROR_WINHTTP_INCORRECT_HANDLE_STATE,
+              GetLastError() == ERROR_NOT_FOUND,   /* Win11 26100 (sys_net_misc_617:467) */
               "SERVER_CBT before send err=%lu", GetLastError());
         WinHttpCloseHandle(req);
     }

@@ -192,7 +192,7 @@ static void sync_tests(void)
     HINTERNET rr = upgrade(L"/refuse", &code);
     CHECK(code == 400, "refused status %lu", code);
     SetLastError(0xdeadbeef);
-    CHECK(!WinHttpWebSocketCompleteUpgrade(rr, 0) && GetLastError() == ERROR_WINHTTP_INCORRECT_HANDLE_STATE, "upgrade of a 400");
+    CHECK(!WinHttpWebSocketCompleteUpgrade(rr, 0) && GetLastError() == ERROR_INVALID_OPERATION, "upgrade of a 400");   /* Win11 26100 (winhttpws:195) */
     WinHttpCloseHandle(rr);
 
     scenario = 0;

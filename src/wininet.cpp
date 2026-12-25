@@ -39,7 +39,6 @@
 #include <map>
 #include <net/if.h>
 #include <netdb.h>
-#include <openssl/evp.h>
 #include <poll.h>
 #include <set>
 #include <sys/eventfd.h>
@@ -2870,8 +2869,7 @@ template <class C> static BOOL set_option(void *hh, DWORD opt, void *buf, DWORD 
     } break;
     default: TT_TRACE("InternetSetOption(%p, %u, %u bytes): no effect\n", hh, opt, len); break;   /* (84, the client certificate: CLR-20) */
     case 41: {
-        if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        if (!len) { tt_set_last_error(ERROR_INTERNET_BAD_OPTION_LENGTH); return FALSE; }
+        if (!buf || !len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         /* Win11 26100 reads the NUL-terminated string even when len < strlen (wininet:http:3275 passes len=1). */
         std::string ag;
         bool ok = sizeof(C) == 1 ? safe_a8((const char *)buf, ag) : safe_u8((const WCHAR *)buf, ag);
@@ -3071,11 +3069,30 @@ template <class C> static DWORD crack_url_impl(const C *url, DWORD n, DWORD flag
           !uc->dwPasswordLength && !uc->dwUrlPathLength && !uc->dwExtraInfoLength)))
         return ERROR_INVALID_PARAMETER;
     tt_url_parts p;
-    if (!tt_url_split(url, n, p)) return winhttp ? 12006 : ERROR_INTERNET_UNRECOGNIZED_SCHEME;
+    if (!tt_url_split(url, n, p)) {
+        if (winhttp) return 12006;
+        /* Win11 26100: InternetCrackUrl accepts non-ASCII characters in the scheme as INTERNET_SCHEME_UNKNOWN */
+        size_t i = 0;
+        while (i < n) {
+            uint32_t ch = (uint32_t)(typename std::make_unsigned<C>::type)url[i];
+            if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+                ch == '+' || ch == '-' || ch == '.' || ch >= 0x80u) i++;
+            else break;
+        }
+        if (!i || i >= n || url[i] != ':') return ERROR_INTERNET_UNRECOGNIZED_SCHEME;
+        std::vector<C> tmp;
+        tmp.reserve(n - i + 1);
+        tmp.push_back((C)'x');
+        tmp.insert(tmp.end(), url + i, url + n);
+        if (!tt_url_split(tmp.data(), tmp.size(), p)) return ERROR_INTERNET_UNRECOGNIZED_SCHEME;
+        const size_t shift = i - 1;
+        p.scheme[0] = 0; p.scheme[1] = i;
+        for (size_t *f : { p.user, p.pass, p.host, p.port, p.path, p.extra }) { f[0] += shift; f[1] += shift; }
+    }
     std::string scheme;
     for (size_t i = p.scheme[0]; i < p.scheme[1]; i++) {
         uint32_t uc = (uint32_t)(typename std::make_unsigned<C>::type)url[i];
-        scheme += uc < 128u ? (char)tt_ascii_tolower(uc) : (char)url[i];
+        scheme += uc < 128u ? (char)tt_ascii_tolower(uc) : '\xFF';
     }
     int sid = scheme_id(scheme, winhttp);
     if (winhttp && !sid) return 12006;   /* ERROR_WINHTTP_UNRECOGNIZED_SCHEME */
@@ -3399,9 +3416,9 @@ static WINAPI BOOL tt_InternetGetCookieExA(const char *u, const char *n, char *d
     if (!u || !safe_a8(u, su) || (n && !safe_a8(n, sn))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return get_cookie(false, su, n ? &sn : nullptr, d, len, f);
 }
-/* InternetGetCookieEx filters by lpszCookieName; InternetGetCookie ignores it (Win11 26100). */
+/* Win11 26100: InternetGetCookieExA/W and InternetGetCookieW filter by lpszCookieName; InternetGetCookieA ignores it. */
 static WINAPI BOOL tt_InternetGetCookieW(const WCHAR *u, const WCHAR *n, WCHAR *d, DWORD *len)
-{ (void)n; return tt_InternetGetCookieExW(u, nullptr, d, len, 0, nullptr); }
+{ return tt_InternetGetCookieExW(u, n, d, len, 0, nullptr); }
 static WINAPI BOOL tt_InternetGetCookieA(const char *u, const char *n, char *d, DWORD *len)
 { (void)n; return tt_InternetGetCookieExA(u, nullptr, d, len, 0, nullptr); }
 
@@ -3453,17 +3470,18 @@ static WINAPI DWORD tt_InternetErrorDlg(HANDLE w, HANDLE r, DWORD e, DWORD f, vo
 {
     (void)d;
     enum : DWORD { FILTER_FOR_ERRORS = 0x1, CHANGE_OPTIONS = 0x2, NO_UI = 0x8, CANCELLED = 1223 };
-    if (!w && !(f & NO_UI)) { tt_set_last_error(0); return 6; }   /* ERROR_INVALID_HANDLE: a dialog needs an owner */
+    auto ret = [](DWORD rc) { tt_set_last_error(0); return rc; };   /* Win11 26100: clears LastError (sweep162) */
+    if (!w && !(f & NO_UI)) return ret(6);   /* ERROR_INVALID_HANDLE: a dialog needs an owner */
     href h;
     if (r) {
         h = get(r);
-        if (!h) { tt_set_last_error(0); return 6; }
-        if (h->kind != K_REQUEST) return 0;   /* Windows (Wine's tests, run on Windows) */
+        if (!h) return ret(6);
+        if (h->kind != K_REQUEST) return ret(0);   /* Windows (Wine's tests, run on Windows) */
     }
     if (w && !(f & NO_UI)) {
         using is_win_t = BOOL (WINAPI *)(HANDLE);
         auto is_win = (is_win_t)tt_builtin_lookup("user32", "IsWindow");
-        if (is_win && !is_win(w)) { tt_set_last_error(0); return 6; }
+        if (is_win && !is_win(w)) return ret(6);
     }
     typedef int (WINAPI *mbox_t)(HANDLE, const WCHAR *, const WCHAR *, UINT);
     auto ask = [w](const char16_t *text, UINT type) {
@@ -3473,39 +3491,39 @@ static WINAPI DWORD tt_InternetErrorDlg(HANDLE w, HANDLE r, DWORD e, DWORD f, vo
     };
     switch (e) {
     case 0: case ERR(14):   /* ERROR_INTERNET_INCORRECT_PASSWORD */
-        if (!e && !(f & FILTER_FOR_ERRORS)) return 0;
-        if (!h) return ERROR_INVALID_PARAMETER;
-        if (h->req && tt_http_is_started(h->req)) {
+        if (!e && !(f & FILTER_FOR_ERRORS)) return ret((f & NO_UI) ? (DWORD)CANCELLED : 0u);   /* (Win11 26100, sweep162) */
+        if (!h) return ret(ERROR_INVALID_PARAMETER);
+        if (!(f & NO_UI) && h->req && tt_http_is_started(h->req)) {   /* without UI 200/401/407 all return 0 (Win11 26100, sweep162) */
             long st = tt_http_status(h->req);
             if (st == 401 || st == 407) {
                 TT_TRACE("InternetErrorDlg: no credentials dialog, cancelled\n");
-                return CANCELLED;
+                return ret(CANCELLED);
             }
         }
-        return 0;
+        return ret(0);
     case ERR(37): case ERR(38): case ERR(45): case ERR(55): case ERR(57): case ERR(62): case ERR(170): {
         /* CERT_DATE_INVALID, CERT_CN_INVALID, INVALID_CA, SEC_CERT_ERRORS, SEC_CERT_REV_FAILED, SEC_CERT_WEAK_SIGNATURE, SEC_CERT_REVOKED */
-        if (f & NO_UI) return CANCELLED;
-        if (!h) return 6;
-        if (!ask(u"There is a problem with this site's security certificate.\n\nDo you want to proceed?", 0x4 /* MB_YESNO */)) return CANCELLED;
+        if (f & NO_UI) return ret(CANCELLED);
+        if (!h) return ret(6);
+        if (!ask(u"There is a problem with this site's security certificate.\n\nDo you want to proceed?", 0x4 /* MB_YESNO */)) return ret(CANCELLED);
         if (f & CHANGE_OPTIONS) h->sec_flags |= 0x3380;   /* SECURITY_FLAG_IGNORE_REVOCATION/UNKNOWN_CA/WRONG_USAGE/CN_INVALID/DATE_INVALID */
-        return 0;
+        return ret(0);
     }
     case ERR(39): case ERR(40): case ERR(42): case ERR(43):
         /* HTTP_TO_HTTPS_ON_REDIR, HTTPS_TO_HTTP_ON_REDIR, CHG_POST_IS_NON_SECURE, POST_IS_NON_SECURE: a warning to
          * confirm; without UI it passes */
-        if (f & NO_UI) return 0;
-        return ask(u"The connection changes between secure and unsecure.\n\nDo you want to continue?", 0x1 /* MB_OKCANCEL */) ? 0u : (DWORD)CANCELLED;
+        if (f & NO_UI) return ret(0);
+        return ret(ask(u"The connection changes between secure and unsecure.\n\nDo you want to continue?", 0x1 /* MB_OKCANCEL */) ? 0u : (DWORD)CANCELLED);
     case ERR(41): case ERR(52): case ERR(166): case ERR(167): case ERR(168):
         /* MIXED_SECURITY, HTTPS_HTTP_SUBMIT_REDIR, BAD_AUTO_PROXY_SCRIPT, UNABLE_TO_DOWNLOAD_SCRIPT, REDIRECT_NEEDS_CONFIRMATION: without UI the answer is no */
-        if (f & NO_UI) return CANCELLED;
-        return ask(u"The connection changes between secure and unsecure.\n\nDo you want to continue?", 0x1 /* MB_OKCANCEL */) ? 0u : (DWORD)CANCELLED;
+        if (f & NO_UI) return ret(CANCELLED);
+        return ret(ask(u"The connection changes between secure and unsecure.\n\nDo you want to continue?", 0x1 /* MB_OKCANCEL */) ? 0u : (DWORD)CANCELLED);
     case ERR(161):   /* HTTP_COOKIE_NEEDS_CONFIRMATION; shortcut: no cookie dialog, always declined */
-        return ERR(162);
+        return ret(ERR(162));
     case ERR(44): case ERR(53):   /* CLIENT_AUTH_CERT_NEEDED, INSERT_CDROM: about a request; no dialog for them */
-        return h ? (DWORD)CANCELLED : (DWORD)ERROR_INVALID_PARAMETER;
+        return ret(h ? (DWORD)CANCELLED : (DWORD)ERROR_INVALID_PARAMETER);
     default:   /* no dialog for that error (Windows 10, Wine's tests): cancelled, or passed when filtering */
-        return (f & FILTER_FOR_ERRORS) ? 0u : (DWORD)CANCELLED;
+        return ret((f & FILTER_FOR_ERRORS) ? 0u : (DWORD)CANCELLED);
     }
 }
 /* a time the RFC 1123 formatter takes (Win11 26100: month 13 or hour 25 is ERROR_INVALID_PARAMETER) */
@@ -3705,48 +3723,8 @@ static WINAPI BOOL tt_InternetCanonicalizeUrlW(const WCHAR *in, WCHAR *out, DWOR
 }
 
 /* ---- Auth, URL combine, Per-Site Cookies, Dial, Privacy & Request Locks ---- */
-static WINAPI BOOL tt_CreateMD5SSOHash(WCHAR *challenge, WCHAR *realm, WCHAR *target, BYTE *hex_hash)
-{
-    if (!challenge || !hex_hash || !tt_mem_writable(hex_hash, 33)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    size_t clen = 0;
-    if (!tt_safe_wcsnlen(challenge, 32768, &clen)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    std::string input = u8(challenge, (int)clen);
-    tt_wipe_on_exit scrub_input{ input };
-    if (target) {
-        size_t tlen = 0;
-        if (!tt_safe_wcsnlen(target, 4096, &tlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        std::string ts = u8(target, (int)tlen);
-        tt_wipe_on_exit scrub_ts{ ts };
-        input += ts;
-    } else if (realm) {
-        size_t rlen = 0;
-        if (!tt_safe_wcsnlen(realm, 4096, &rlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        std::string rs = u8(realm, (int)rlen);
-        tt_wipe_on_exit scrub_rs{ rs };
-        input += rs;
-    }
-    unsigned char digest[16] = {};
-    unsigned int dlen = 0;
-    if (!EVP_Digest(input.data(), input.size(), digest, &dlen, EVP_md5(), nullptr) || dlen != 16) {
-        explicit_bzero(digest, sizeof digest);
-        tt_set_last_error(ERROR_INTERNET_INTERNAL_ERROR);
-        return FALSE;
-    }
-    static const char hx[] = "0123456789abcdef";
-    for (int i = 0; i < 16; i++) {
-        hex_hash[i * 2] = (BYTE)hx[(digest[i] >> 4) & 0xF];
-        hex_hash[i * 2 + 1] = (BYTE)hx[digest[i] & 0xF];
-    }
-    hex_hash[32] = 0;
-    explicit_bzero(digest, sizeof digest);
-    return TRUE;
-}
+/* the Passport helper: FALSE, buffer and last error untouched (Win11 26100, wininet:1019/1022) */
+static WINAPI BOOL tt_CreateMD5SSOHash(WCHAR *, WCHAR *, WCHAR *, BYTE *) { return FALSE; }
 
 static std::string win_or_host_env(const char *name)
 {
@@ -6734,9 +6712,10 @@ BOOL cache_unlock_file(const std::string &url, DWORD reserved)
             return TRUE;
         }
     }
+    const bool known = it != g_cache_entries->end();   /* an entry nobody locks: nothing to do, no error (Win11 26100) */
     pthread_mutex_unlock(&g_cache_mu);
-    tt_set_last_error(ERROR_FILE_NOT_FOUND);
-    return FALSE;
+    if (!known) tt_set_last_error(ERROR_FILE_NOT_FOUND);
+    return known;
 }
 
 BOOL cache_unlock_stream(HANDLE h, DWORD reserved)

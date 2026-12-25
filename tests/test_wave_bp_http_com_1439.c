@@ -426,15 +426,15 @@ static void test_chunked_buffering(int port)
             WinHttpCloseHandle(req);
         }
 
-        /* Case B: oversized WinHttpReadData(100) stops at chunk boundary (70 then 5 then 0) */
+        /* Case B: oversized sync WinHttpReadData(100) fills across chunks (75 then 0; Win11 26100, sweep162 & test_wave_bp:435) */
         req = WinHttpOpenRequest(con, L"GET", L"/chunked", NULL, NULL, NULL, 0);
         if (req) {
             CHECK(WinHttpSendRequest(req, NULL, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(req, NULL), "chunked #2");
-            char buf[128];
+            char buf[128] = { 0 };
             DWORD got = 0;
-            CHECK(WinHttpReadData(req, buf, 100, &got) && got == 70, "oversized read #1 got=%lu (expected 70)", (unsigned long)got);
-            CHECK(WinHttpReadData(req, buf, 100, &got) && got == 5, "oversized read #2 got=%lu (expected 5)", (unsigned long)got);
-            CHECK(WinHttpReadData(req, buf, 100, &got) && got == 0, "oversized read #3 got=%lu (expected 0)", (unsigned long)got);
+            CHECK(WinHttpReadData(req, buf, 100, &got) && got == 75 && buf[69] == '\n' && memcmp(buf + 70, "BBBB\n", 5) == 0,
+                  "oversized read #1 got=%lu (expected 75)", (unsigned long)got);
+            CHECK(WinHttpReadData(req, buf, 100, &got) && got == 0, "oversized read #2 got=%lu (expected 0)", (unsigned long)got);
             WinHttpCloseHandle(req);
         }
         WinHttpCloseHandle(con);

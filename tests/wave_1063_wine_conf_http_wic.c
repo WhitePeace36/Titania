@@ -346,8 +346,9 @@ static void test_raw_headers(void)
     CHECK(req && WinHttpSendRequest(req, NULL, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(req, NULL));
     WCHAR buf[512];
     DWORD sz = sizeof buf;
+    /* Win11 26100: RAW_HEADERS_CRLF orders known headers (Connection, Content-Length, Server) before unknown ones (wave_1063:308) */
     CHECK(WinHttpQueryHeaders(req, WINHTTP_QUERY_RAW_HEADERS_CRLF, NULL, buf, &sz, NULL) &&
-          !wcscmp(buf, L"HTTP/1.1 200 OK\r\nServer: t\r\nSpaceAfterHdr: bad\r\nTight: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+          !wcscmp(buf, L"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\nServer: t\r\nSpaceAfterHdr: bad\r\nTight: x\r\n\r\n"));
     sz = sizeof buf;
     CHECK(WinHttpQueryHeaders(req, WINHTTP_QUERY_CUSTOM, L"SpaceAfterHdr", buf, &sz, NULL) && !wcscmp(buf, L"bad"));
     WinHttpCloseHandle(req);

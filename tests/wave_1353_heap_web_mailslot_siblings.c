@@ -503,8 +503,8 @@ static void test_sib5d10_wininet_guards_and_tls(int https_port)
     CHECK(!InternetSetOptionW(ses, INTERNET_OPTION_USER_AGENT, NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER,
           "InternetSetOptionW(USER_AGENT, NULL, 0) fails safely with ERROR_INVALID_PARAMETER");
     SetLastError(0);
-    CHECK(!InternetSetOptionA(ses, INTERNET_OPTION_USER_AGENT, "ok", 0) && GetLastError() == ERROR_INTERNET_BAD_OPTION_LENGTH,
-          "InternetSetOptionA(USER_AGENT, 'ok', 0) fails with ERROR_INTERNET_BAD_OPTION_LENGTH");
+    CHECK(!InternetSetOptionA(ses, INTERNET_OPTION_USER_AGENT, "ok", 0) && GetLastError() == ERROR_INVALID_PARAMETER,   /* Win11 26100 (wave_1353:506) */
+          "InternetSetOptionA(USER_AGENT, 'ok', 0) fails with ERROR_INVALID_PARAMETER");
     if (noacc) {
         SetLastError(0);
         CHECK(!InternetSetOptionA(ses, INTERNET_OPTION_USER_AGENT, noacc, 4) && GetLastError() == ERROR_INVALID_PARAMETER,

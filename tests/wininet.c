@@ -465,10 +465,10 @@ static void misc_tests(HINTERNET s)
     HINTERNET au = HttpOpenRequestA(c, "GET", "/auth", NULL, NULL, NULL, INTERNET_FLAG_RELOAD, 0);
     CHECK(ok && au && HttpSendRequestA(ok, NULL, 0, NULL, 0) && HttpSendRequestA(au, NULL, 0, NULL, 0) && status_of(au) == 401, "requests");
     const DWORD no_ui = FLAGS_ERROR_UI_FLAGS_NO_UI;
-    CHECK(InternetErrorDlg(NULL, ok, ERROR_SUCCESS, no_ui, NULL) == ERROR_SUCCESS, "success, no filter");
+    CHECK(InternetErrorDlg(NULL, ok, ERROR_SUCCESS, no_ui, NULL) == ERROR_CANCELLED, "success, no filter");   /* Win11 26100 (sweep162, wininet:468/470/471) */
     CHECK(InternetErrorDlg(NULL, ok, ERROR_SUCCESS, no_ui | FLAGS_ERROR_UI_FILTER_FOR_ERRORS, NULL) == ERROR_SUCCESS, "200 filtered");
-    CHECK(InternetErrorDlg(NULL, au, ERROR_SUCCESS, no_ui | FLAGS_ERROR_UI_FILTER_FOR_ERRORS, NULL) == ERROR_CANCELLED, "401 filtered");
-    CHECK(InternetErrorDlg(NULL, au, ERROR_INTERNET_INCORRECT_PASSWORD, no_ui, NULL) == ERROR_CANCELLED, "401 incorrect password");
+    CHECK(InternetErrorDlg(NULL, au, ERROR_SUCCESS, no_ui | FLAGS_ERROR_UI_FILTER_FOR_ERRORS, NULL) == ERROR_SUCCESS, "401 filtered");
+    CHECK(InternetErrorDlg(NULL, au, ERROR_INTERNET_INCORRECT_PASSWORD, no_ui, NULL) == ERROR_SUCCESS, "401 incorrect password");
     CHECK(InternetErrorDlg(NULL, NULL, ERROR_INTERNET_INCORRECT_PASSWORD, no_ui, NULL) == ERROR_INVALID_PARAMETER, "password without request");
     CHECK(InternetErrorDlg(NULL, ok, ERROR_INTERNET_INVALID_CA, no_ui, NULL) == ERROR_CANCELLED, "cert error without UI");
     CHECK(InternetErrorDlg(NULL, ok, ERROR_INTERNET_HTTP_TO_HTTPS_ON_REDIR, no_ui, NULL) == ERROR_SUCCESS, "redirect warning without UI");
@@ -640,7 +640,7 @@ static void url_cache_tests(void)
         CHECK(UnlockUrlCacheEntryFileW(url1_w, 0), "UnlockFileW #1");
         CHECK(UnlockUrlCacheEntryFileA(url1_a, 0), "UnlockFileA #2");
         SetLastError(0);
-        CHECK(!UnlockUrlCacheEntryFileW(url1_w, 0) && GetLastError() == ERROR_FILE_NOT_FOUND, "UnlockFileW underflow");
+        CHECK(UnlockUrlCacheEntryFileW(url1_w, 0) && GetLastError() == 0, "UnlockFileW without a lock");   /* Win11 26100 (wininet:643) */
     }
 
     /* 5. RetrieveUrlCacheEntryStreamW/A + ReadUrlCacheEntryStream + UnlockUrlCacheEntryStream */
@@ -1014,12 +1014,12 @@ static void url_cache_ext_tests(void)
 /* ---- Topic 419: Auth, URL Combine, Per-Site Cookies, Dial, Privacy, Request Locks ---- */
 static void auth_cookie_dial_tests(HINTERNET s)
 {
-    /* CreateMD5SSOHash: MD5("helloworld") = fc5e038d38a57032085441e7fe7010b0 */
+    /* CreateMD5SSOHash: FALSE, buffer and last error untouched (Win11 26100, wininet:1019/1022) */
     BYTE hash[40] = { 0 };
-    CHECK(CreateMD5SSOHash((PWSTR)L"hello", NULL, (PWSTR)L"world", hash) &&
-          !strcmp((const char *)hash, "fc5e038d38a57032085441e7fe7010b0"),
+    SetLastError(0);
+    CHECK(!CreateMD5SSOHash((PWSTR)L"hello", NULL, (PWSTR)L"world", hash) && !hash[0] && GetLastError() == 0,
           "CreateMD5SSOHash '%s'", (const char *)hash);
-    CHECK(!CreateMD5SSOHash(NULL, NULL, NULL, hash) && GetLastError() == ERROR_INVALID_PARAMETER, "CreateMD5SSOHash NULL");
+    CHECK(!CreateMD5SSOHash(NULL, NULL, NULL, hash) && GetLastError() == 0, "CreateMD5SSOHash NULL");
 
     /* DetectAutoProxyUrl + InternetInitializeAutoProxyDll (1-arg wininet) */
     SetEnvironmentVariableA("TITANIA_WPAD_URL", "http://wpad.local/wpad.dat");

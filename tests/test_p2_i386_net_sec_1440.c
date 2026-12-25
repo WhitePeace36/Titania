@@ -228,6 +228,10 @@ static void test_winhttp_proxy_settings_ex_abi(void)
 
     HINTERNET ses = WinHttpOpen(L"p2-2e", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0);
     HINTERNET res = NULL;
+    /* synchronous session has no proxy resolver (Win11 26100, test_p2_i386_net_sec_1440:231) */
+    CHECK(ses && fn_cr(ses, &res) == ERROR_WINHTTP_INCORRECT_HANDLE_TYPE && !res, "WinHttpCreateProxyResolver sync");
+    if (ses) WinHttpCloseHandle(ses);
+    ses = WinHttpOpen(L"p2-2e", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, WINHTTP_FLAG_ASYNC);
     CHECK(ses && fn_cr(ses, &res) == 0 && res != NULL, "WinHttpCreateProxyResolver");
     if (res) {
         SYSTEM_INFO si;

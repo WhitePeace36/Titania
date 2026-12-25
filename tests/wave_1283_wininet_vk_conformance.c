@@ -125,8 +125,9 @@ static void test_inet_cookies(void)
 
     WCHAR bufw[256];
     len = sizeof bufw / sizeof *bufw;
-    CHECK(InternetGetCookieW(uw, L"A", bufw, &len) && len == all_len && wcsstr(bufw, L"A=1") && wcsstr(bufw, L"C=3"),
-          "GetCookieW('A') ignores name: len=%lu", len);
+    /* Win11 26100: InternetGetCookieW filters by lpszCookieName, unlike A (wave_1283:128) */
+    CHECK(InternetGetCookieW(uw, L"A", bufw, &len) && len == 4 && !wcscmp(bufw, L"A=1"),
+          "GetCookieW('A') filters by name: len=%lu", len);
 
     /* InternetGetCookieExA/W still filters by lpszCookieName */
     len = sizeof bufa;
