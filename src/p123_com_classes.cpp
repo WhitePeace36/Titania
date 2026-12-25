@@ -20,6 +20,8 @@
 #include "util/ascii.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_slots.h"
+#include "util/code_ptr.h"
 #include "util/unwind_undo.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
@@ -1079,19 +1081,24 @@ public:
     {
         if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER;
         *ppEnum = nullptr;
+        SelfPin pin(this);
         auto *c = new (std::nothrow) VariantEnumObj();
         if (!c) return E_OUTOFMEMORY;
-        bool ok = true;
+        size_t pos_snap = 0;
         {
             tt::ScopedLock lk(mu_);
-            c->pos_ = pos_;
-            for (const VARIANT &v : items_) {
-                VARIANT copy;
-                tt_VariantInit(&copy);
-                if (tt_VariantCopy(&copy, &v) < 0) { ok = false; break; }
-                c->items_.push_back(copy);
-            }
+            pos_snap = pos_;
         }
+        c->pos_ = pos_snap;
+        tt::UnwindUndo c_undo(c, [](void *p) { if (p) static_cast<VariantEnumObj *>(p)->Release(); });
+        bool ok = true;
+        for (const VARIANT &v : items_) {
+            VARIANT copy;
+            tt_VariantInit(&copy);
+            if (tt_VariantCopy(&copy, &v) < 0) { ok = false; break; }
+            c->items_.push_back(copy);
+        }
+        c_undo.end();
         if (!ok) { c->Release(); return E_OUTOFMEMORY; }
         *ppEnum = c;
         return S_OK;
@@ -2488,7 +2495,7 @@ public:
             st.default_threads = 0;
             st.proc_threads.clear();
         }
-        if (h && tt_mem_readable((const void *)h, 1)) {
+        if (h && tt_code_callable((const void *)h)) {
             tt::AppCall app;
             for (const auto &kv : to_destroy) {
                 for (DWORD i = 0; i < kv.second; i++) {
@@ -2552,7 +2559,7 @@ public:
             uctx = st.user_ctx;
             h = st.handler;
         }
-        if (h && tt_mem_readable((const void *)h, 1)) {
+        if (h && tt_code_callable((const void *)h)) {
             tt::AppCall app;
             for (const auto &d : deltas) {
                 if (d.new_n > d.old_n) {
@@ -3705,11 +3712,19 @@ class XmlDocumentObj final : public IXMLDocument_ {
                 return E_INVALIDARG;
             }
             IUnknown *stm = nullptr;
-            { tt::AppCall app; hr = mk->BindToStorage(pibc, nullptr, IID_IStream_, reinterpret_cast<void **>(&stm)); }
-            { tt::AppCall app; mk->Release(); }
+            {
+                tt::UnwindUndo mk_undo(mk, [](void *p) { tt::com_release_safe(static_cast<IMonikerBind_p123_ *>(p)); });
+                { tt::AppCall app; hr = mk->BindToStorage(pibc, nullptr, IID_IStream_, reinterpret_cast<void **>(&stm)); }
+                mk_undo.end();
+                tt::com_release_safe(mk);
+            }
             if (hr < 0 || !stm) return hr < 0 ? hr : E_FAIL;
-            hr = o_->load_from_stream(stm);
-            if (tt_probe_com_iface(stm, 3, true)) { tt::AppCall app; stm->Release(); }
+            {
+                tt::UnwindUndo stm_undo(stm, [](void *p) { tt::com_release_safe(static_cast<IUnknown *>(p)); });
+                hr = o_->load_from_stream(stm);
+                stm_undo.end();
+                tt::com_release_safe(stm);
+            }
             if (hr >= 0) o_->set_cur_moniker(pimkName);
             return hr;
         }
@@ -3717,30 +3732,36 @@ class XmlDocumentObj final : public IXMLDocument_ {
         {
             if (pbc && !tt_probe_com_iface(pbc, 3, true)) return E_INVALIDARG;
             SelfPin pin(o_);
-            GuestRef<IUnknown> *held = nullptr;
-            IUnknown *target = pimkName;
-            if (target) {
-                if (!tt_probe_com_iface(target, 3, true)) return E_INVALIDARG;
-            } else {
-                held = o_->grab_cur_moniker();
-                if (!held) return E_UNEXPECTED_;
-                target = held->ptr_;
-            }
             IMonikerBind_p123_ *mk = nullptr;
             HRESULT hr = E_NOINTERFACE;
-            { tt::AppCall app; hr = target->QueryInterface(IID_IMoniker_, reinterpret_cast<void **>(&mk)); }
-            if (held) held->drop();
+            if (pimkName) {
+                if (!tt_probe_com_iface(pimkName, 3, true)) return E_INVALIDARG;
+                { tt::AppCall app; hr = pimkName->QueryInterface(IID_IMoniker_, reinterpret_cast<void **>(&mk)); }
+            } else {
+                GuestRef<IUnknown> *held = o_->grab_cur_moniker();
+                if (!held) return E_UNEXPECTED_;
+                GuestRefPin held_pin(held);
+                { tt::AppCall app; hr = held->ptr_->QueryInterface(IID_IMoniker_, reinterpret_cast<void **>(&mk)); }
+            }
             if (hr < 0 || !mk) return hr < 0 ? hr : E_NOINTERFACE;
             if (!tt_probe_com_iface(mk, 10, true)) {
-                if (tt_probe_com_iface(mk, 3, true)) { tt::AppCall app; mk->Release(); }
+                tt::com_release_safe(mk);
                 return E_INVALIDARG;
             }
             IUnknown *stm = nullptr;
-            { tt::AppCall app; hr = mk->BindToStorage(pbc, nullptr, IID_IStream_, reinterpret_cast<void **>(&stm)); }
-            { tt::AppCall app; mk->Release(); }
+            {
+                tt::UnwindUndo mk_undo(mk, [](void *p) { tt::com_release_safe(static_cast<IMonikerBind_p123_ *>(p)); });
+                { tt::AppCall app; hr = mk->BindToStorage(pbc, nullptr, IID_IStream_, reinterpret_cast<void **>(&stm)); }
+                mk_undo.end();
+                tt::com_release_safe(mk);
+            }
             if (hr < 0 || !stm) return hr < 0 ? hr : E_FAIL;
-            hr = o_->save_to_stream(stm);
-            if (tt_probe_com_iface(stm, 3, true)) { tt::AppCall app; stm->Release(); }
+            {
+                tt::UnwindUndo stm_undo(stm, [](void *p) { tt::com_release_safe(static_cast<IUnknown *>(p)); });
+                hr = o_->save_to_stream(stm);
+                stm_undo.end();
+                tt::com_release_safe(stm);
+            }
             if (hr >= 0 && fRemember && pimkName) o_->set_cur_moniker(pimkName);
             return hr;
         }
@@ -3759,9 +3780,9 @@ class XmlDocumentObj final : public IXMLDocument_ {
             *ppimkName = nullptr;
             GuestRef<IUnknown> *held = o_->grab_cur_moniker();
             if (!held) return E_UNEXPECTED_;
+            GuestRefPin held_pin(held);
             { tt::AppCall app; held->ptr_->AddRef(); }
             *ppimkName = held->ptr_;
-            held->drop();
             return S_OK;
         }
     };
@@ -7272,9 +7293,9 @@ class StdOleLinkObj final : public IOleObject_ {
                 if (b) b->grab();
             }
             if (!b) return MK_E_UNAVAILABLE_;
+            GuestRefPin b_pin(b);
             { tt::AppCall app; b->ptr_->AddRef(); }
             *ppmk = b->ptr_;
-            b->drop();
             return S_OK;
         }
         HRESULT WINAPI SetSourceDisplayName(const WCHAR *pszStatusText) override
@@ -7414,9 +7435,9 @@ public:
         GuestRef<IUnknown> *b = nullptr;
         { tt::ScopedLock lk(mu_); b = site_; if (b) b->grab(); }
         if (b) {
+            GuestRefPin b_pin(b);
             { tt::AppCall app; b->ptr_->AddRef(); }
             *pp = b->ptr_;
-            b->drop();
         }
         return S_OK;
     }
@@ -7432,15 +7453,20 @@ public:
         if (!b) return OLE_E_CANT_GETMONIKER_;
         IOleClientSite_p123_ *cs = nullptr;
         HRESULT hr = E_NOINTERFACE;
-        { tt::AppCall app; hr = b->ptr_->QueryInterface(IID_IOleClientSite_, reinterpret_cast<void **>(&cs)); }
-        b->drop();
+        {
+            GuestRefPin b_pin(b);
+            tt::AppCall app;
+            hr = b->ptr_->QueryInterface(IID_IOleClientSite_, reinterpret_cast<void **>(&cs));
+        }
         if (hr < 0 || !cs) return OLE_E_CANT_GETMONIKER_;
-        if (!tt_probe_com_iface(cs, 5, true)) {
-            if (tt_probe_com_iface(cs, 3, true)) { tt::AppCall app; cs->Release(); }
+        if (!tt_probe_com_slots(cs, {4})) {
+            tt::com_release_safe(cs);
             return OLE_E_CANT_GETMONIKER_;
         }
+        tt::UnwindUndo cs_undo(cs, [](void *p) { tt::com_release_safe(static_cast<IOleClientSite_p123_ *>(p)); });
         { tt::AppCall app; hr = cs->GetMoniker(dwAssign, dwWhichMoniker, pp); }
-        { tt::AppCall app; cs->Release(); }
+        cs_undo.end();
+        tt::com_release_safe(cs);
         return hr;
     }
     HRESULT WINAPI InitFromData(IUnknown *pDataObject, BOOL, DWORD) override
@@ -7502,18 +7528,18 @@ public:
         if (!pAdvSink || !tt_probe_com_iface(pAdvSink, 3, true)) return E_INVALIDARG;
         GuestRef<IOleAdviseHolder_p123_> *h = get_adv_holder(true);
         if (!h) return E_OUTOFMEMORY;
+        GuestRefPin h_pin(h);
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = h->ptr_->Advise(pAdvSink, pdwConnection); }
-        h->drop();
         return hr;
     }
     HRESULT WINAPI Unadvise(DWORD dwConnection) override
     {
         GuestRef<IOleAdviseHolder_p123_> *h = get_adv_holder(false);
         if (!h) return (HRESULT)0x80040004 /* OLE_E_NOCONNECTION */;
+        GuestRefPin h_pin(h);
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = h->ptr_->Unadvise(dwConnection); }
-        h->drop();
         return hr;
     }
     HRESULT WINAPI EnumAdvise(void **pp) override
@@ -7522,9 +7548,9 @@ public:
         *pp = nullptr;
         GuestRef<IOleAdviseHolder_p123_> *h = get_adv_holder(true);
         if (!h) return E_OUTOFMEMORY;
+        GuestRefPin h_pin(h);
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = h->ptr_->EnumAdvise(pp); }
-        h->drop();
         return hr;
     }
     HRESULT WINAPI GetMiscStatus(DWORD, DWORD *pdwStatus) override
@@ -7785,7 +7811,7 @@ public:
             if (it != tracked_.end()) tracked_.erase(it);
             if (value && driver_) { drv = driver_; drv->grab(); }
         }
-        if (drv) { { tt::AppCall app; drv->ptr_->DestroyResource(resid); } drv->drop(); }
+        if (drv) { GuestRefPin drv_pin(drv); tt::AppCall app; drv->ptr_->DestroyResource(resid); }
         return S_OK;
     }
     HRESULT WINAPI UntrackResourceS(WCHAR *resid, BOOL value) override
@@ -7799,7 +7825,7 @@ public:
             if (it != tracked_s_.end()) tracked_s_.erase(it);
             if (value && driver_) { drv = driver_; drv->grab(); }
         }
-        if (drv) { { tt::AppCall app; drv->ptr_->DestroyResourceS(resid); } drv->drop(); }
+        if (drv) { GuestRefPin drv_pin(drv); tt::AppCall app; drv->ptr_->DestroyResourceS(resid); }
         return S_OK;
     }
     HRESULT WINAPI Close() override
@@ -7817,8 +7843,8 @@ public:
             driver_ = nullptr;
         }
         if (drv) {
+            GuestRefPin drv_pin(drv);
             for (DWORD_PTR r : pool) { tt::AppCall app; drv->ptr_->DestroyResource(r); }
-            drv->drop();
         }
         return S_OK;
     }
@@ -7831,9 +7857,9 @@ public:
             if (drv) drv->grab();
         }
         if (!drv) return S_OK;
+        GuestRefPin drv_pin(drv);
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = drv->ptr_->DestroyResource(resid); }
-        drv->drop();
         return hr;
     }
 };
@@ -8034,7 +8060,7 @@ public:
     HRESULT WINAPI IsDirty() override { return S_FALSE; }
     HRESULT WINAPI Load(IUnknown *pStm) override
     {
-        if (!tt_probe_com_iface(pStm, 5, true)) return E_INVALIDARG;
+        if (!tt_probe_com_slots(pStm, {3})) return E_INVALIDARG;
         SelfPin pin(this);
         auto *ss = reinterpret_cast<ISequentialStream_ *>(pStm);
         GUID g = CLSID_NULL_;
@@ -8062,7 +8088,7 @@ public:
     }
     HRESULT WINAPI Save(IUnknown *pStm, BOOL) override
     {
-        if (!tt_probe_com_iface(pStm, 5, true)) return E_INVALIDARG;
+        if (!tt_probe_com_slots(pStm, {4})) return E_INVALIDARG;
         auto *ss = reinterpret_cast<ISequentialStream_ *>(pStm);
         GUID g = CLSID_NULL_;
         std::u16string p;
@@ -9081,9 +9107,9 @@ public:
         GuestRef<IUnknown> *b = nullptr;
         { tt::ScopedLock lk(mu_); b = site_; if (b) b->grab(); }
         if (b) {
+            GuestRefPin b_pin(b);
             { tt::AppCall app; b->ptr_->AddRef(); }
             *pp = b->ptr_;
-            b->drop();
         }
         return S_OK;
     }
@@ -9099,15 +9125,20 @@ public:
         if (!b) return OLE_E_CANT_GETMONIKER_;
         IOleClientSite_p123_ *cs = nullptr;
         HRESULT hr = E_NOINTERFACE;
-        { tt::AppCall app; hr = b->ptr_->QueryInterface(IID_IOleClientSite_, reinterpret_cast<void **>(&cs)); }
-        b->drop();
+        {
+            GuestRefPin b_pin(b);
+            tt::AppCall app;
+            hr = b->ptr_->QueryInterface(IID_IOleClientSite_, reinterpret_cast<void **>(&cs));
+        }
         if (hr < 0 || !cs) return OLE_E_CANT_GETMONIKER_;
-        if (!tt_probe_com_iface(cs, 5, true)) {
-            if (tt_probe_com_iface(cs, 3, true)) { tt::AppCall app; cs->Release(); }
+        if (!tt_probe_com_slots(cs, {4})) {
+            tt::com_release_safe(cs);
             return OLE_E_CANT_GETMONIKER_;
         }
+        tt::UnwindUndo cs_undo(cs, [](void *p) { tt::com_release_safe(static_cast<IOleClientSite_p123_ *>(p)); });
         { tt::AppCall app; hr = cs->GetMoniker(dwAssign, dwWhichMoniker, pp); }
-        { tt::AppCall app; cs->Release(); }
+        cs_undo.end();
+        tt::com_release_safe(cs);
         return hr;
     }
     HRESULT WINAPI InitFromData(IUnknown *pDataObject, BOOL, DWORD) override
@@ -9169,18 +9200,18 @@ public:
         if (!pAdvSink || !tt_probe_com_iface(pAdvSink, 3, true)) return E_INVALIDARG;
         GuestRef<IOleAdviseHolder_p123_> *h = get_adv_holder(true);
         if (!h) return E_OUTOFMEMORY;
+        GuestRefPin h_pin(h);
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = h->ptr_->Advise(pAdvSink, pdwConnection); }
-        h->drop();
         return hr;
     }
     HRESULT WINAPI Unadvise(DWORD dwConnection) override
     {
         GuestRef<IOleAdviseHolder_p123_> *h = get_adv_holder(false);
         if (!h) return (HRESULT)0x80040004 /* OLE_E_NOCONNECTION */;
+        GuestRefPin h_pin(h);
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = h->ptr_->Unadvise(dwConnection); }
-        h->drop();
         return hr;
     }
     HRESULT WINAPI EnumAdvise(void **pp) override
@@ -9189,9 +9220,9 @@ public:
         *pp = nullptr;
         GuestRef<IOleAdviseHolder_p123_> *h = get_adv_holder(true);
         if (!h) return E_OUTOFMEMORY;
+        GuestRefPin h_pin(h);
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = h->ptr_->EnumAdvise(pp); }
-        h->drop();
         return hr;
     }
     HRESULT WINAPI GetMiscStatus(DWORD, DWORD *pdwStatus) override

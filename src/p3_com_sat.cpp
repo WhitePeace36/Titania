@@ -16,6 +16,7 @@
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/unwind_undo.h"
 #include "util/endian.h"
 #include "util/pe_view.h"
 #include "winrt.h"
@@ -2119,51 +2120,66 @@ static WINAPI HRESULT tt_RoGetMetaDataFile(HSTRING name, IMetaDataDispenserEx_ *
     HSTRING chosen = files[0];
     files[0] = nullptr;
     free_hstring_array(files, fcnt);
+    tt::UnwindUndo chosen_undo(chosen, [](void *p) { if (p) tt_hstring_delete((HSTRING)p); });
+    tt::IUnknown *imp_unk = nullptr;
+    tt::UnwindUndo imp_undo(nullptr, [](void *p) { if (p) tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
     if (metaDataImport) {
         uint32_t flen = 0;
         const WCHAR *fbuf = tt_hstring_buffer(chosen, &flen);
         IMetaDataDispenserEx_ *disp = metaDataDispenser;
         bool own_disp = false;
         if (disp && !tt_probe_com_slots(disp, {4})) {
+            chosen_undo.end();
             tt_hstring_delete(chosen);
             return E_POINTER;
         }
+        tt::UnwindUndo disp_undo(nullptr, [](void *p) { if (p) tt::com_release_safe(static_cast<IMetaDataDispenserEx_ *>(p)); });
         if (!disp) {
             auto mdd = sat_api<HRESULT (WINAPI *)(const GUID *, const GUID *, void **)>("rometadata", "MetaDataGetDispenser");
             static const GUID kClsid = { 0xE5CB7A31, 0x7512, 0x11D2, { 0x89, 0xCE, 0x00, 0x80, 0xC7, 0x92, 0xE5, 0xD8 } };
             static const GUID kIid   = { 0x31BCFCE2, 0xDAFB, 0x11D2, { 0x9F, 0x81, 0x00, 0xC0, 0x4F, 0x79, 0xA0, 0xA3 } };
-            if (mdd && mdd(&kClsid, &kIid, (void **)&disp) == S_OK && disp) own_disp = true;
+            if (mdd && mdd(&kClsid, &kIid, (void **)&disp) == S_OK && disp) {
+                own_disp = true;
+                disp_undo.held(disp);
+            }
         }
         if (disp && fbuf) {
             static const GUID kImpIid = { 0x7DAC8207, 0xD3AE, 0x4C75, { 0x9B, 0x67, 0x92, 0x80, 0x1A, 0x49, 0x7D, 0x44 } };
-            tt::IUnknown *unk = nullptr;
-            { tt::AppCall app; hr = disp->OpenScope(fbuf, 0, kImpIid, &unk); }
+            { tt::AppCall app; hr = disp->OpenScope(fbuf, 0, kImpIid, &imp_unk); }
+            disp_undo.end();
             if (own_disp) tt::com_release_safe(disp);
-            if (hr < 0 || !unk) {
+            if (hr < 0 || !imp_unk) {
+                chosen_undo.end();
                 tt_hstring_delete(chosen);
                 return RO_E_METADATA_NAME_NOT_FOUND_;
             }
-            *metaDataImport = static_cast<IMetaDataImport_ *>(unk);
+            imp_undo.held(imp_unk);
         } else {
+            disp_undo.end();
             if (own_disp && disp) tt::com_release_safe(disp);
+            chosen_undo.end();
             tt_hstring_delete(chosen);
             return RO_E_METADATA_NAME_NOT_FOUND_;
         }
     }
-    if (metaDataFilePath) *metaDataFilePath = chosen;
-    else tt_hstring_delete(chosen);
-    if (typeDefToken && metaDataImport && *metaDataImport) {
+    if (typeDefToken && metaDataImport && imp_unk) {
         uint32_t tok = 0;
         HRESULT fhr = E_FAIL;
-        if (tt_probe_com_slots(*metaDataImport, {9})) {
+        auto *imp = static_cast<IMetaDataImport_ *>(imp_unk);
+        if (tt_probe_com_slots(imp, {9})) {
             tt::AppCall app;
-            fhr = (*metaDataImport)->FindTypeDefByName(full.c_str(), 0, &tok);
+            fhr = imp->FindTypeDefByName(full.c_str(), 0, &tok);
         }
         if (fhr == S_OK && tok != 0)
             *typeDefToken = tok;
         else
             *typeDefToken = 0x02000001u; /* mdtTypeDef | 1 fallback for stub scope */
     }
+    imp_undo.end();
+    if (metaDataImport) *metaDataImport = static_cast<IMetaDataImport_ *>(imp_unk);
+    chosen_undo.end();
+    if (metaDataFilePath) *metaDataFilePath = chosen;
+    else tt_hstring_delete(chosen);
     return S_OK;
 }
 
@@ -4576,6 +4592,7 @@ struct RoMetaDataDispenserImpl final : IMetaDataDispenserEx_ {
     HRESULT WINAPI DefineScope(const GUID &, DWORD, const GUID &riid, tt::IUnknown **ppIUnk) override
     {
         if (!ppIUnk) return E_INVALIDARG;
+        if (!tt_mem_writable(ppIUnk, sizeof(*ppIUnk))) return E_POINTER;
         *ppIUnk = nullptr;
         MetaDataImportImpl *m = new (std::nothrow) MetaDataImportImpl();
         if (!m) return E_OUTOFMEMORY;
@@ -4782,11 +4799,13 @@ struct RoMetaDataDispenserImpl final : IMetaDataDispenserEx_ {
     {
         const GUID *popt = tt_refiid_ptr(optionid);
         if (!popt || !tt_mem_readable(popt, sizeof(GUID)) || !value) return E_INVALIDARG;
+        if (!tt_mem_readable(value, sizeof(VARIANT))) return E_POINTER;
         GUID opt_id = *popt;
         RoOptSlot *ns = new (std::nothrow) RoOptSlot();
         if (!ns) return E_OUTOFMEMORY;
+        tt::UnwindUndo ns_undo(ns, [](void *p) { if (p) static_cast<RoOptSlot *>(p)->release(); });
         HRESULT hr = tt_VariantCopy(&ns->val, value);
-        if (hr < 0) { ns->release(); return hr; }
+        if (hr < 0) { ns_undo.end(); ns->release(); return hr; }
         RoOptSlot *old = nullptr;
         {
             tt::ScopedLock l(lock);
@@ -4800,6 +4819,7 @@ struct RoMetaDataDispenserImpl final : IMetaDataDispenserEx_ {
                 }
             }
             if (!found) options.push_back({ opt_id, ns });
+            ns_undo.end();
         }
         if (old) old->release();
         return S_OK;
@@ -4808,6 +4828,7 @@ struct RoMetaDataDispenserImpl final : IMetaDataDispenserEx_ {
     {
         const GUID *popt = tt_refiid_ptr(optionid);
         if (!popt || !tt_mem_readable(popt, sizeof(GUID)) || !pvalue) return E_INVALIDARG;
+        if (!tt_mem_writable(pvalue, sizeof(VARIANT))) return E_POINTER;
         GUID opt_id = *popt;
         tt_VariantInit(pvalue);
         RoOptSlot *slot = nullptr;
@@ -4822,19 +4843,31 @@ struct RoMetaDataDispenserImpl final : IMetaDataDispenserEx_ {
             }
         }
         if (!slot) return E_INVALIDARG;
+        tt::UnwindUndo slot_undo(slot, [](void *p) { if (p) static_cast<RoOptSlot *>(p)->release(); });
         HRESULT hr = tt_VariantCopy(pvalue, &slot->val);
+        slot_undo.end();
         slot->release();
         return hr;
     }
     HRESULT WINAPI OpenScopeOnITypeInfo(ITypeInfo *, DWORD, const GUID &, tt::IUnknown **ppIUnk) override
     {
-        if (ppIUnk) *ppIUnk = nullptr;
+        if (ppIUnk) {
+            if (!tt_mem_writable(ppIUnk, sizeof(*ppIUnk))) return E_POINTER;
+            *ppIUnk = nullptr;
+        }
         return E_NOTIMPL;
     }
     HRESULT WINAPI GetCORSystemDirectory(WCHAR *szBuffer, DWORD cchBuffer, DWORD *pchBuffer) override
     {
         static const WCHAR dir[] = { 'C',':','\\','W','i','n','d','o','w','s','\\','S','y','s','t','e','m','3','2','\\',0 };
         DWORD need = (DWORD)tt_wcslen(dir) + 1;
+        if (pchBuffer && !tt_mem_writable(pchBuffer, sizeof(*pchBuffer))) return E_POINTER;
+        if (szBuffer && cchBuffer >= need) {
+            size_t bytes = 0;
+            if (!tt::checked_mul((size_t)cchBuffer, sizeof(WCHAR), &bytes) ||
+                !tt_mem_writable(szBuffer, (size_t)need * sizeof(WCHAR)))
+                return E_POINTER;
+        }
         if (pchBuffer) *pchBuffer = need;
         if (!szBuffer || cchBuffer < need) return (HRESULT)0x8007007A; /* ERROR_INSUFFICIENT_BUFFER */
         memcpy(szBuffer, dir, need * sizeof(WCHAR));
@@ -4847,11 +4880,16 @@ struct RoMetaDataDispenserImpl final : IMetaDataDispenserEx_ {
 static WINAPI HRESULT tt_MetaDataGetDispenser(const GUID *rclsid, const GUID *riid, void **obj)
 {
     if (!rclsid || !riid || !obj) return E_INVALIDARG;
+    if (!tt_mem_writable(obj, sizeof(*obj))) return E_POINTER;
     *obj = nullptr;
-    if (!(*rclsid == CLSID_CorMetaDataDispenser_)) return (HRESULT)0x80040111; /* CLASS_E_CLASSNOTAVAILABLE */
+    if (!tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID))) return E_POINTER;
+    GUID clsid{}, iid{};
+    memcpy(&clsid, rclsid, sizeof(clsid));
+    memcpy(&iid, riid, sizeof(iid));
+    if (!(clsid == CLSID_CorMetaDataDispenser_)) return (HRESULT)0x80040111; /* CLASS_E_CLASSNOTAVAILABLE */
     RoMetaDataDispenserImpl *d = new (std::nothrow) RoMetaDataDispenserImpl();
     if (!d) return E_OUTOFMEMORY;
-    HRESULT hr = d->QueryInterface(*riid, obj);
+    HRESULT hr = d->QueryInterface(iid, obj);
     d->Release();
     return hr;
 }

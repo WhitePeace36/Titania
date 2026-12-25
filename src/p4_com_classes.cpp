@@ -341,18 +341,79 @@ static inline Fn lookup_fn(const char *dll, const char *name)
 }
 
 template <typename T>
-struct ComHolder {
-    T *ptr;
-    explicit ComHolder(T *p) : ptr(p) {}
-    ~ComHolder() { tt::com_release_safe(ptr); }
+class ComBox {
+    tt::ComBoxNode<T> *h_ = nullptr;
+public:
+    ComBox() = default;
+    ComBox(std::nullptr_t) noexcept {}
+    explicit ComBox(tt::ComBoxNode<T> *h) noexcept : h_(h) {}
+    ComBox(const ComBox &o) noexcept : h_(o.h_) { if (h_) h_->pin(); }
+    ComBox(ComBox &&o) noexcept : h_(o.h_) { o.h_ = nullptr; }
+    ComBox &operator=(const ComBox &o)
+    {
+        if (h_ != o.h_) {
+            tt::ComBoxNode<T> *old = h_;
+            h_ = o.h_;
+            if (h_) h_->pin();
+            if (old) old->release();
+        }
+        return *this;
+    }
+    ComBox &operator=(ComBox &&o) noexcept
+    {
+        if (this != &o) {
+            tt::ComBoxNode<T> *old = h_;
+            h_ = o.h_;
+            o.h_ = nullptr;
+            if (old) old->release();
+        }
+        return *this;
+    }
+    ~ComBox() { reset(); }
+    void reset()
+    {
+        tt::ComBoxNode<T> *old = h_;
+        h_ = nullptr;
+        if (old) old->release();
+    }
+    explicit operator bool() const noexcept { return h_ != nullptr; }
+    bool operator==(std::nullptr_t) const noexcept { return !h_; }
+    bool operator!=(std::nullptr_t) const noexcept { return h_ != nullptr; }
+    bool operator==(const ComBox &o) const noexcept { return h_ == o.h_; }
+    bool operator!=(const ComBox &o) const noexcept { return h_ != o.h_; }
+    tt::ComBoxNode<T> *operator->() const noexcept { return h_; }
+    tt::ComBoxNode<T> *node() const noexcept { return h_; }
+    tt::ComBoxNode<T> *detach() noexcept { auto *r = h_; h_ = nullptr; return r; }
 };
+
 template <typename T>
-using ComBox = std::shared_ptr<ComHolder<T>>;
+struct ComBoxPin {
+    tt::ComBoxNode<T> *h_ = nullptr;
+    tt::UnwindUndo undo_;
+    __attribute__((always_inline)) explicit ComBoxPin(ComBox<T> &&box)
+        : h_(box.detach()),
+          undo_(static_cast<void *>(h_), [](void *p) { if (p) static_cast<tt::ComBoxNode<T> *>(p)->release(); }) {}
+    __attribute__((always_inline)) explicit ComBoxPin(const ComBox<T> &box)
+        : h_(box.node()),
+          undo_(nullptr, [](void *p) { if (p) static_cast<tt::ComBoxNode<T> *>(p)->release(); })
+    {
+        if (h_) { h_->pin(); undo_.held(h_); }
+    }
+    __attribute__((always_inline)) ~ComBoxPin()
+    {
+        undo_.end();
+        if (h_) h_->release();
+    }
+    explicit operator bool() const noexcept { return h_ != nullptr && h_->ptr != nullptr; }
+    T *ptr() const noexcept { return h_ ? h_->ptr : nullptr; }
+    ComBoxPin(const ComBoxPin &) = delete;
+    ComBoxPin &operator=(const ComBoxPin &) = delete;
+};
 
 template <typename T>
 static ComBox<T> adopt_com(T *p)
 {
-    return p ? std::make_shared<ComHolder<T>>(p) : ComBox<T>();
+    return ComBox<T>(tt::ComBoxNode<T>::adopt(p));
 }
 
 template <typename T>
@@ -367,16 +428,71 @@ static T *qi_guest(IUnknown *u, const GUID &iid, std::initializer_list<size_t> s
     return out;
 }
 
-struct VarHolder {
+struct VarBoxNode {
+    LONG refs = 1;
     VARIANT v;
-    explicit VarHolder(VARIANT adopted) : v(adopted) {}
-    ~VarHolder() { tt_VariantClear(&v); }
+    explicit VarBoxNode(VARIANT adopted) : v(adopted) {}
+    void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+    void release()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            VARIANT tmp = v;
+            delete this;
+            tt_VariantClear(&tmp);
+        }
+    }
+    static VarBoxNode *adopt(VARIANT adopted)
+    {
+        auto *n = new (std::nothrow) VarBoxNode(adopted);
+        if (!n) tt_VariantClear(&adopted);
+        return n;
+    }
 };
-using VarBox = std::shared_ptr<VarHolder>;
+
+class VarBox {
+    VarBoxNode *h_ = nullptr;
+public:
+    VarBox() = default;
+    VarBox(std::nullptr_t) noexcept {}
+    explicit VarBox(VarBoxNode *h) noexcept : h_(h) {}
+    VarBox(const VarBox &o) noexcept : h_(o.h_) { if (h_) h_->pin(); }
+    VarBox(VarBox &&o) noexcept : h_(o.h_) { o.h_ = nullptr; }
+    VarBox &operator=(const VarBox &o)
+    {
+        if (h_ != o.h_) {
+            VarBoxNode *old = h_;
+            h_ = o.h_;
+            if (h_) h_->pin();
+            if (old) old->release();
+        }
+        return *this;
+    }
+    VarBox &operator=(VarBox &&o) noexcept
+    {
+        if (this != &o) {
+            VarBoxNode *old = h_;
+            h_ = o.h_;
+            o.h_ = nullptr;
+            if (old) old->release();
+        }
+        return *this;
+    }
+    ~VarBox() { reset(); }
+    void reset()
+    {
+        VarBoxNode *old = h_;
+        h_ = nullptr;
+        if (old) old->release();
+    }
+    explicit operator bool() const noexcept { return h_ != nullptr; }
+    bool operator==(std::nullptr_t) const noexcept { return !h_; }
+    bool operator!=(std::nullptr_t) const noexcept { return h_ != nullptr; }
+    VarBoxNode *operator->() const noexcept { return h_; }
+};
 
 static VarBox adopt_var(VARIANT v)
 {
-    return std::make_shared<VarHolder>(v);
+    return VarBox(VarBoxNode::adopt(v));
 }
 
 static inline bool probe_qi_args(const GUID *p, void **out, HRESULT *fail_hr)
@@ -522,12 +638,25 @@ static HRESULT safe_copy_variant_ind(const VARIANT *src, VARIANT *dst)
         if (!scalar_elem) return DISP_E_BADVARTYPE;
         if (!val.parray) { dst->vt = val.vt; dst->parray = nullptr; return S_OK; }
         if (!tt_mem_readable(val.parray, sizeof(SAFEARRAY))) return E_INVALIDARG;
-        if (val.parray->cDims != 1 || val.parray->cbElements == 0) return E_INVALIDARG;
+        SAFEARRAY sa{};
+        memcpy(&sa, val.parray, sizeof(sa));
+        if (sa.cDims != 1 || sa.cbElements == 0) return E_INVALIDARG;
         size_t bytes = 0;
-        if (!tt::checked_mul((size_t)val.parray->rgsabound[0].cElements, (size_t)val.parray->cbElements, &bytes) ||
+        if (!tt::checked_mul((size_t)sa.rgsabound[0].cElements, (size_t)sa.cbElements, &bytes) ||
             bytes > kMaxStreamBytes) return E_INVALIDARG;
-        if (bytes > 0 && (!val.parray->pvData || !tt_mem_readable(val.parray->pvData, bytes))) return E_INVALIDARG;
-        return tt_VariantCopy(dst, &val);
+        if (bytes > 0 && (!sa.pvData || !tt_mem_readable(sa.pvData, bytes))) return E_INVALIDARG;
+        using fn_create_vec = SAFEARRAY *(WINAPI *)(VARTYPE, LONG, ULONG);
+        using fn_destroy = HRESULT (WINAPI *)(SAFEARRAY *);
+        auto sa_create_vec = lookup_fn<fn_create_vec>("oleaut32", "SafeArrayCreateVector");
+        auto sa_destroy = lookup_fn<fn_destroy>("oleaut32", "SafeArrayDestroy");
+        if (!sa_create_vec || !sa_destroy) return E_FAIL;
+        SAFEARRAY *copy = sa_create_vec(elem, sa.rgsabound[0].lLbound, sa.rgsabound[0].cElements);
+        if (!copy) return E_OUTOFMEMORY;
+        if (copy->cbElements != sa.cbElements) { sa_destroy(copy); return E_INVALIDARG; }
+        if (bytes > 0 && !tt_peek_copy(copy->pvData, sa.pvData, bytes)) { sa_destroy(copy); return E_INVALIDARG; }
+        dst->vt = val.vt;
+        dst->parray = copy;
+        return S_OK;
     }
 
     switch (val.vt) {
@@ -550,16 +679,16 @@ static HRESULT safe_copy_variant_ind(const VARIANT *src, VARIANT *dst)
     }
     case VT_UNKNOWN:
         if (val.punkVal) {
-            if (!tt_probe_com_iface(val.punkVal, 3)) return E_INVALIDARG;
-            val.punkVal->AddRef();
+            if (!tt_probe_com_slots(val.punkVal, {})) return E_INVALIDARG;
+            { tt::AppCall app; val.punkVal->AddRef(); }
         }
         dst->vt = VT_UNKNOWN;
         dst->punkVal = val.punkVal;
         return S_OK;
     case VT_DISPATCH:
         if (val.pdispVal) {
-            if (!tt_probe_com_iface(val.pdispVal, 7)) return E_INVALIDARG;
-            val.pdispVal->AddRef();
+            if (!tt_probe_com_slots(val.pdispVal, {})) return E_INVALIDARG;
+            { tt::AppCall app; val.pdispVal->AddRef(); }
         }
         dst->vt = VT_DISPATCH;
         dst->pdispVal = val.pdispVal;
@@ -2678,9 +2807,10 @@ public:
     }
     HRESULT WINAPI put_ParentWindow(IUnknown *v) override
     {
-        if (v && !tt_probe_com_iface(v)) return E_INVALIDARG;
-        if (v) v->AddRef();
+        if (v && !tt_probe_com_slots(v, {})) return E_INVALIDARG;
+        if (v) { tt::AppCall app; v->AddRef(); }
         ComBox<IUnknown> nb = adopt_com(v), old;
+        if (v && !nb) return E_OUTOFMEMORY;
         pthread_mutex_lock(&mu_); old = std::move(parent_win_); parent_win_ = std::move(nb); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -2688,23 +2818,26 @@ public:
     {
         if (!r || !tt_mem_writable(r, sizeof(IUnknown *))) return E_POINTER;
         pthread_mutex_lock(&mu_); ComBox<IUnknown> b = parent_win_; pthread_mutex_unlock(&mu_);
-        if (b && b->ptr) b->ptr->AddRef();
-        *r = b ? b->ptr : nullptr;
+        ComBoxPin b_pin(std::move(b));
+        if (b_pin) { tt::AppCall app; b_pin.ptr()->AddRef(); }
+        *r = b_pin.ptr();
         return S_OK;
     }
     HRESULT WINAPI get_Updates(IUnknown **r) override
     {
         if (!r || !tt_mem_writable(r, sizeof(IUnknown *))) return E_POINTER;
         pthread_mutex_lock(&mu_); ComBox<IUnknown> b = updates_; pthread_mutex_unlock(&mu_);
-        if (b && b->ptr) b->ptr->AddRef();
-        *r = b ? b->ptr : nullptr;
+        ComBoxPin b_pin(std::move(b));
+        if (b_pin) { tt::AppCall app; b_pin.ptr()->AddRef(); }
+        *r = b_pin.ptr();
         return S_OK;
     }
     HRESULT WINAPI put_Updates(IUnknown *v) override
     {
-        if (v && !tt_probe_com_iface(v)) return E_INVALIDARG;
-        if (v) v->AddRef();
+        if (v && !tt_probe_com_slots(v, {})) return E_INVALIDARG;
+        if (v) { tt::AppCall app; v->AddRef(); }
         ComBox<IUnknown> nb = adopt_com(v), old;
+        if (v && !nb) return E_OUTOFMEMORY;
         pthread_mutex_lock(&mu_); old = std::move(updates_); updates_ = std::move(nb); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -3006,15 +3139,17 @@ public:
     {
         if (!r || !tt_mem_writable(r, sizeof(IUnknown *))) return E_POINTER;
         pthread_mutex_lock(&mu_); ComBox<IUnknown> b = updates_; pthread_mutex_unlock(&mu_);
-        if (b && b->ptr) b->ptr->AddRef();
-        *r = b ? b->ptr : nullptr;
+        ComBoxPin b_pin(std::move(b));
+        if (b_pin) { tt::AppCall app; b_pin.ptr()->AddRef(); }
+        *r = b_pin.ptr();
         return S_OK;
     }
     HRESULT WINAPI put_Updates(IUnknown *v) override
     {
-        if (v && !tt_probe_com_iface(v)) return E_INVALIDARG;
-        if (v) v->AddRef();
+        if (v && !tt_probe_com_slots(v, {})) return E_INVALIDARG;
+        if (v) { tt::AppCall app; v->AddRef(); }
         ComBox<IUnknown> nb = adopt_com(v), old;
+        if (v && !nb) return E_OUTOFMEMORY;
         pthread_mutex_lock(&mu_); old = std::move(updates_); updates_ = std::move(nb); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -3117,15 +3252,17 @@ public:
     {
         if (!r || !tt_mem_writable(r, sizeof(IUnknown *))) return E_POINTER;
         pthread_mutex_lock(&mu_); ComBox<IUnknown> b = proxy_; pthread_mutex_unlock(&mu_);
-        if (b && b->ptr) b->ptr->AddRef();
-        *r = b ? b->ptr : nullptr;
+        ComBoxPin b_pin(std::move(b));
+        if (b_pin) { tt::AppCall app; b_pin.ptr()->AddRef(); }
+        *r = b_pin.ptr();
         return S_OK;
     }
     HRESULT WINAPI put_WebProxy(IUnknown *v) override
     {
-        if (v && !tt_probe_com_iface(v)) return E_INVALIDARG;
-        if (v) v->AddRef();
+        if (v && !tt_probe_com_slots(v, {})) return E_INVALIDARG;
+        if (v) { tt::AppCall app; v->AddRef(); }
         ComBox<IUnknown> nb = adopt_com(v), old;
+        if (v && !nb) return E_OUTOFMEMORY;
         pthread_mutex_lock(&mu_); old = std::move(proxy_); proxy_ = std::move(nb); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -4509,15 +4646,17 @@ public:
     {
         if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER;
         pthread_mutex_lock(&mu_); ComBox<IUnknown> b = fmt_; pthread_mutex_unlock(&mu_);
-        if (b && b->ptr) b->ptr->AddRef();
-        *o = b ? b->ptr : nullptr;
+        ComBoxPin b_pin(std::move(b));
+        if (b_pin) { tt::AppCall app; b_pin.ptr()->AddRef(); }
+        *o = b_pin.ptr();
         return S_OK;
     }
     HRESULT WINAPI putref_DataFormat(IUnknown *f) override
     {
-        if (f && !tt_probe_com_iface(f)) return E_INVALIDARG;
-        if (f) f->AddRef();
+        if (f && !tt_probe_com_slots(f, {})) return E_INVALIDARG;
+        if (f) { tt::AppCall app; f->AddRef(); }
         ComBox<IUnknown> nb = adopt_com(f), old;
+        if (f && !nb) return E_OUTOFMEMORY;
         pthread_mutex_lock(&mu_); old = std::move(fmt_); fmt_ = std::move(nb); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -4770,19 +4909,27 @@ public:
     {
         if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER;
         *o = nullptr;
-        std::vector<ComBox<_Parameter_>> snap;
-        pthread_mutex_lock(&mu_); snap = items_; pthread_mutex_unlock(&mu_);
-        std::vector<VarBox> vars;
-        vars.reserve(snap.size());
-        for (auto &it : snap) {
+        auto *snap = new (std::nothrow) std::vector<ComBox<_Parameter_>>();
+        if (!snap) return E_OUTOFMEMORY;
+        tt::UnwindUndo snap_undo(snap, [](void *p) { delete static_cast<std::vector<ComBox<_Parameter_>> *>(p); });
+        pthread_mutex_lock(&mu_); *snap = items_; pthread_mutex_unlock(&mu_);
+        auto *vars = new (std::nothrow) std::vector<VarBox>();
+        if (!vars) { snap_undo.end(); delete snap; return E_OUTOFMEMORY; }
+        tt::UnwindUndo vars_undo(vars, [](void *p) { delete static_cast<std::vector<VarBox> *>(p); });
+        vars->reserve(snap->size());
+        for (auto &it : *snap) {
             if (!it || !it->ptr) continue;
             VARIANT v; tt_VariantInit(&v);
             v.vt = VT_DISPATCH;
-            it->ptr->AddRef();
+            { tt::AppCall app; it->ptr->AddRef(); }
             v.pdispVal = static_cast<IDispatch *>(it->ptr);
-            vars.push_back(adopt_var(v));
+            VarBox vb = adopt_var(v);
+            if (!vb) { vars_undo.end(); delete vars; snap_undo.end(); delete snap; return E_OUTOFMEMORY; }
+            vars->push_back(std::move(vb));
         }
-        auto *en = new (std::nothrow) SimpleEnumVariantObj(std::move(vars));
+        auto *en = new (std::nothrow) SimpleEnumVariantObj(std::move(*vars));
+        vars_undo.end(); delete vars;
+        snap_undo.end(); delete snap;
         if (!en) return E_OUTOFMEMORY;
         *o = static_cast<IUnknown *>(en);
         return S_OK;
@@ -4790,11 +4937,14 @@ public:
     HRESULT WINAPI Refresh() override { return S_OK; }
     HRESULT WINAPI Append(IDispatch *obj) override
     {
-        if (!obj || !tt_probe_com_iface(obj, 7)) return E_INVALIDARG;
+        if (!obj || !tt_probe_com_slots(obj, {})) return E_INVALIDARG;
         _Parameter_ *p = nullptr;
-        HRESULT hr = obj->QueryInterface(IID__Parameter_, (void **)&p);
+        HRESULT hr;
+        { tt::AppCall app; hr = obj->QueryInterface(IID__Parameter_, (void **)&p); }
         if (hr < 0 || !p) return hr < 0 ? hr : E_INVALIDARG;
+        if (!tt_probe_com_slots(p, {})) { tt::com_release_safe(p); return E_INVALIDARG; }
         ComBox<_Parameter_> box = adopt_com(p);
+        if (!box) return E_OUTOFMEMORY;
         pthread_mutex_lock(&mu_);
         items_.push_back(std::move(box));
         pthread_mutex_unlock(&mu_);
@@ -4821,12 +4971,14 @@ public:
         *o = nullptr;
         LONG idx = 0;
         if (!ado_variant_to_index(&index, &idx)) return AD_ERR_ITEMNOTFOUND_;
+        ComBox<_Parameter_> b;
         pthread_mutex_lock(&mu_);
-        auto snap = items_;
+        if (idx >= 0 && (size_t)idx < items_.size()) b = items_[(size_t)idx];
         pthread_mutex_unlock(&mu_);
-        if (idx >= 0 && (size_t)idx < snap.size() && snap[(size_t)idx] && snap[(size_t)idx]->ptr) {
-            snap[(size_t)idx]->ptr->AddRef();
-            *o = snap[(size_t)idx]->ptr;
+        ComBoxPin b_pin(std::move(b));
+        if (b_pin) {
+            { tt::AppCall app; b_pin.ptr()->AddRef(); }
+            *o = b_pin.ptr();
             return S_OK;
         }
         return AD_ERR_ITEMNOTFOUND_;
@@ -7368,8 +7520,9 @@ class ADOConnectionObj final : public tt::Com<ADOConnectionObj, _Connection_> {
         void unpin()
         {
             if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-                if (p) p->Release();
+                tt::IUnknown *u = p;
                 delete this;
+                tt::com_release_safe(u);
             }
         }
     };
@@ -7390,7 +7543,9 @@ class ADOConnectionObj final : public tt::Com<ADOConnectionObj, _Connection_> {
             if (snap) snap->pin();
             pthread_mutex_unlock(&owner_->mu_);
             if (snap) {
-                if (snap->p) { snap->p->AddRef(); *ppDSO = snap->p; }
+                tt::UnwindUndo su(snap, [](void *p) { static_cast<UnkBox *>(p)->unpin(); });
+                if (snap->p) { { tt::AppCall app; snap->p->AddRef(); } *ppDSO = snap->p; }
+                su.end();
                 snap->unpin();
             }
             return S_OK;
@@ -7405,41 +7560,52 @@ class ADOConnectionObj final : public tt::Com<ADOConnectionObj, _Connection_> {
             if (snap) snap->pin();
             pthread_mutex_unlock(&owner_->mu_);
             if (snap) {
-                if (snap->p) { snap->p->AddRef(); *ppSession = snap->p; }
+                tt::UnwindUndo su(snap, [](void *p) { static_cast<UnkBox *>(p)->unpin(); });
+                if (snap->p) { { tt::AppCall app; snap->p->AddRef(); } *ppSession = snap->p; }
+                su.end();
                 snap->unpin();
             }
             return S_OK;
         }
         HRESULT WINAPI WrapDSOandSession(tt::IUnknown *pDSO, tt::IUnknown *pSession) override
         {
-            if (pDSO && !tt_probe_com_iface(pDSO)) return E_INVALIDARG;
-            if (pSession && !tt_probe_com_iface(pSession)) return E_INVALIDARG;
+            if (pDSO && !tt_probe_com_slots(pDSO, {})) return E_INVALIDARG;
+            if (pSession && !tt_probe_com_slots(pSession, {})) return E_INVALIDARG;
             UnkBox *nd = nullptr, *ns = nullptr;
+            tt::UnwindUndo nd_undo(nullptr, [](void *p) { if (p) static_cast<UnkBox *>(p)->unpin(); });
+            tt::UnwindUndo ns_undo(nullptr, [](void *p) { if (p) static_cast<UnkBox *>(p)->unpin(); });
             if (pDSO) {
+                { tt::AppCall app; pDSO->AddRef(); }
                 nd = new (std::nothrow) UnkBox(pDSO);
-                if (!nd) return E_OUTOFMEMORY;
-                pDSO->AddRef();
+                if (!nd) { tt::com_release_safe(pDSO); return E_OUTOFMEMORY; }
+                nd_undo.held(nd);
             }
             if (pSession) {
+                { tt::AppCall app; pSession->AddRef(); }
                 ns = new (std::nothrow) UnkBox(pSession);
-                if (!ns) { if (nd) nd->unpin(); return E_OUTOFMEMORY; }
-                pSession->AddRef();
+                if (!ns) { tt::com_release_safe(pSession); nd_undo.end(); if (nd) nd->unpin(); return E_OUTOFMEMORY; }
+                ns_undo.held(ns);
             }
             if (pSession) {
                 IUnknown *tmp = nullptr;
-                if (pSession->QueryInterface(IID_ISessionProperties_, (void **)&tmp) == S_OK && tmp) tmp->Release();
+                HRESULT qhr;
+                { tt::AppCall app; qhr = pSession->QueryInterface(IID_ISessionProperties_, (void **)&tmp); }
+                if (qhr == S_OK && tmp) tt::com_release_safe(tmp);
                 tmp = nullptr;
-                if (pSession->QueryInterface(IID_IBindResource_, (void **)&tmp) == S_OK && tmp) tmp->Release();
+                { tt::AppCall app; qhr = pSession->QueryInterface(IID_IBindResource_, (void **)&tmp); }
+                if (qhr == S_OK && tmp) tt::com_release_safe(tmp);
                 tmp = nullptr;
-                if (pSession->QueryInterface(IID_ICreateRow_, (void **)&tmp) == S_OK && tmp) tmp->Release();
+                { tt::AppCall app; qhr = pSession->QueryInterface(IID_ICreateRow_, (void **)&tmp); }
+                if (qhr == S_OK && tmp) tt::com_release_safe(tmp);
             }
             if (pDSO) {
                 LONG timeout = 15;
                 pthread_mutex_lock(&owner_->mu_);
                 timeout = owner_->conn_timeout_;
                 pthread_mutex_unlock(&owner_->mu_);
-                IDBProperties_ *dbp = nullptr;
-                if (pDSO->QueryInterface(IID_IDBProperties_, (void **)&dbp) == S_OK && dbp) {
+                IDBProperties_ *dbp = qi_guest<IDBProperties_>(pDSO, IID_IDBProperties_, {3, 5});
+                if (dbp) {
+                    tt::UnwindUndo dbp_undo(dbp, [](void *p) { tt::com_release_safe(static_cast<IDBProperties_ *>(p)); });
                     DWORD pid = 2 /* DBPROP_MSDS_DBINIT_DATAPROVIDER */;
                     DBPROPIDSET_ idset{};
                     idset.rgPropertyIDs = &pid;
@@ -7447,12 +7613,17 @@ class ADOConnectionObj final : public tt::Com<ADOConnectionObj, _Connection_> {
                     idset.guidPropertySet = DBPROPSET_MSDSDBINIT_;
                     ULONG nsets = 0;
                     DBPROPSET_ *sets = nullptr;
-                    if (dbp->GetProperties(1, &idset, &nsets, (void **)&sets) >= 0 && sets) {
+                    HRESULT ghr;
+                    { tt::AppCall app; ghr = dbp->GetProperties(1, &idset, &nsets, (void **)&sets); }
+                    if (ghr >= 0 && sets && nsets <= 1024 && tt_mem_readable(sets, nsets * sizeof(DBPROPSET_))) {
                         for (ULONG i = 0; i < nsets; i++) {
-                            if (sets[i].rgProperties) {
-                                for (ULONG j = 0; j < sets[i].cProperties; j++)
-                                    tt_VariantClear(&sets[i].rgProperties[j].vValue);
-                                tt_CoTaskMemFree(sets[i].rgProperties);
+                            DBPROPSET_ ps{};
+                            memcpy(&ps, &sets[i], sizeof(ps));
+                            if (ps.rgProperties && ps.cProperties <= 4096 &&
+                                (ps.cProperties == 0 || tt_mem_writable(ps.rgProperties, ps.cProperties * sizeof(DBPROP_)))) {
+                                for (ULONG j = 0; j < ps.cProperties; j++)
+                                    tt_VariantClear(&ps.rgProperties[j].vValue);
+                                tt_CoTaskMemFree(ps.rgProperties);
                             }
                         }
                         tt_CoTaskMemFree(sets);
@@ -7472,12 +7643,15 @@ class ADOConnectionObj final : public tt::Com<ADOConnectionObj, _Connection_> {
                     pset.rgProperties = props;
                     pset.cProperties = 2;
                     pset.guidPropertySet = DBPROPSET_DBINIT_;
-                    dbp->SetProperties(1, &pset);
-                    dbp->Release();
+                    { tt::AppCall app; dbp->SetProperties(1, &pset); }
+                    dbp_undo.end();
+                    tt::com_release_safe(dbp);
                 }
             }
             UnkBox *old_d = nullptr, *old_s = nullptr;
             pthread_mutex_lock(&owner_->mu_);
+            ns_undo.end();
+            nd_undo.end();
             old_d = owner_->dso_;
             old_s = owner_->session_;
             owner_->dso_ = nd;
@@ -7733,14 +7907,16 @@ class ADOCommandObj final : public tt::Com<ADOCommandObj, _Command_> {
         HRESULT WINAPI get_OLEDBCommand(tt::IUnknown **o) override {
             if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER;
             pthread_mutex_lock(&owner->mu_); ComBox<IUnknown> b = owner->oledb_cmd_; pthread_mutex_unlock(&owner->mu_);
-            if (b && b->ptr) b->ptr->AddRef();
-            *o = b ? b->ptr : nullptr;
+            ComBoxPin b_pin(std::move(b));
+            if (b_pin) { tt::AppCall app; b_pin.ptr()->AddRef(); }
+            *o = b_pin.ptr();
             return S_OK;
         }
         HRESULT WINAPI put_OLEDBCommand(tt::IUnknown *p) override {
-            if (p && !tt_probe_com_iface(p)) return E_INVALIDARG;
-            if (p) p->AddRef();
+            if (p && !tt_probe_com_slots(p, {})) return E_INVALIDARG;
+            if (p) { tt::AppCall app; p->AddRef(); }
             ComBox<IUnknown> nb = adopt_com(p), old;
+            if (p && !nb) return E_OUTOFMEMORY;
             pthread_mutex_lock(&owner->mu_); old = std::move(owner->oledb_cmd_); owner->oledb_cmd_ = std::move(nb); pthread_mutex_unlock(&owner->mu_);
             return S_OK;
         }
@@ -7792,15 +7968,17 @@ public:
     {
         if (!o || !tt_mem_writable(o, sizeof(_Connection_ *))) return E_POINTER;
         pthread_mutex_lock(&mu_); ComBox<_Connection_> b = active_conn_; pthread_mutex_unlock(&mu_);
-        if (b && b->ptr) b->ptr->AddRef();
-        *o = b ? b->ptr : nullptr;
+        ComBoxPin b_pin(std::move(b));
+        if (b_pin) { tt::AppCall app; b_pin.ptr()->AddRef(); }
+        *o = b_pin.ptr();
         return S_OK;
     }
     HRESULT WINAPI putref_ActiveConnection(_Connection_ *o) override
     {
-        if (o && !tt_probe_com_iface(o)) return E_INVALIDARG;
-        if (o) o->AddRef();
+        if (o && !tt_probe_com_slots(o, {})) return E_INVALIDARG;
+        if (o) { tt::AppCall app; o->AddRef(); }
         ComBox<_Connection_> nb = adopt_com(o), old;
+        if (o && !nb) return E_OUTOFMEMORY;
         pthread_mutex_lock(&mu_); old = std::move(active_conn_); active_conn_ = std::move(nb); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -7823,10 +8001,16 @@ public:
                 return S_OK;
             }
             _Connection_ *c = nullptr;
-            hr = u->QueryInterface(IID__Connection_, (void **)&c);
-            tt_VariantClear(&owned);
+            {
+                tt::UnwindUndo u_undo(u, [](void *p) { tt::com_release_safe(static_cast<IUnknown *>(p)); });
+                { tt::AppCall app; hr = u->QueryInterface(IID__Connection_, (void **)&c); }
+                u_undo.end();
+                tt_VariantClear(&owned);
+            }
             if (hr < 0 || !c) return hr < 0 ? hr : E_NOINTERFACE;
+            if (!tt_probe_com_slots(c, {})) { tt::com_release_safe(c); return E_INVALIDARG; }
             ComBox<_Connection_> nb = adopt_com(c), old;
+            if (!nb) return E_OUTOFMEMORY;
             pthread_mutex_lock(&mu_); old = std::move(active_conn_); active_conn_ = std::move(nb); pthread_mutex_unlock(&mu_);
             return S_OK;
         }
@@ -7939,9 +8123,10 @@ public:
     HRESULT WINAPI Cancel() override { return S_OK; }
     HRESULT WINAPI putref_CommandStream(IUnknown *s) override
     {
-        if (s && !tt_probe_com_iface(s)) return E_INVALIDARG;
-        if (s) s->AddRef();
+        if (s && !tt_probe_com_slots(s, {})) return E_INVALIDARG;
+        if (s) { tt::AppCall app; s->AddRef(); }
         ComBox<IUnknown> nb = adopt_com(s), old;
+        if (s && !nb) return E_OUTOFMEMORY;
         pthread_mutex_lock(&mu_); old = std::move(cmd_stream_); cmd_stream_ = std::move(nb); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -7950,7 +8135,8 @@ public:
         if (!v || !tt_mem_writable(v, sizeof(VARIANT))) return E_POINTER;
         tt_VariantInit(v);
         pthread_mutex_lock(&mu_); ComBox<IUnknown> b = cmd_stream_; pthread_mutex_unlock(&mu_);
-        if (b && b->ptr) { b->ptr->AddRef(); v->vt = VT_UNKNOWN; v->punkVal = b->ptr; }
+        ComBoxPin b_pin(std::move(b));
+        if (b_pin) { { tt::AppCall app; b_pin.ptr()->AddRef(); } v->vt = VT_UNKNOWN; v->punkVal = b_pin.ptr(); }
         return S_OK;
     }
     HRESULT WINAPI put_Dialect(BSTR s) override { std::u16string u; if (!safe_read_wstr(s, &u, true)) return E_INVALIDARG; pthread_mutex_lock(&mu_); dialect_ = std::move(u); pthread_mutex_unlock(&mu_); return S_OK; }
@@ -8009,10 +8195,11 @@ public:
     }
     HRESULT WINAPI putref_ActiveConnection(_Connection_ *c) override
     {
-        if (c && !tt_probe_com_iface(c, 7)) return E_INVALIDARG;
+        if (c && !tt_probe_com_slots(c, {})) return E_INVALIDARG;
         VARIANT v; tt_VariantInit(&v);
-        if (c) { c->AddRef(); v.vt = VT_DISPATCH; v.pdispVal = c; }
+        if (c) { { tt::AppCall app; c->AddRef(); } v.vt = VT_DISPATCH; v.pdispVal = c; }
         VarBox nb = adopt_var(v), old;
+        if (!nb) return E_OUTOFMEMORY;
         pthread_mutex_lock(&mu_); old = std::move(active_conn_); active_conn_ = std::move(nb); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -8035,10 +8222,11 @@ public:
     }
     HRESULT WINAPI putref_Source(IDispatch *s) override
     {
-        if (s && !tt_probe_com_iface(s, 7)) return E_INVALIDARG;
+        if (s && !tt_probe_com_slots(s, {})) return E_INVALIDARG;
         VARIANT v; tt_VariantInit(&v);
-        if (s) { s->AddRef(); v.vt = VT_DISPATCH; v.pdispVal = s; }
+        if (s) { { tt::AppCall app; s->AddRef(); } v.vt = VT_DISPATCH; v.pdispVal = s; }
         VarBox nb = adopt_var(v), old;
+        if (!nb) return E_OUTOFMEMORY;
         pthread_mutex_lock(&mu_); old = std::move(source_); source_ = std::move(nb); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -8983,6 +9171,7 @@ static HRESULT datainit_get_init_string(IUnknown *pDataSource, BYTE fIncludePass
     std::u16string out = u"Provider=MSDASQL.1";
 
     if (IDBProperties_ *props = qi_guest<IDBProperties_>(pDataSource, IID_IDBProperties_, {3})) {
+        tt::UnwindUndo props_undo(props, [](void *p) { tt::com_release_safe(static_cast<IDBProperties_ *>(p)); });
         ULONG cSets = 0;
         void *rawSets = nullptr;
         HRESULT ghr;
@@ -8991,12 +9180,15 @@ static HRESULT datainit_get_init_string(IUnknown *pDataSource, BYTE fIncludePass
             cSets > 0 && cSets <= 1024 && tt_mem_readable(rawSets, cSets * sizeof(DBPROPSET_))) {
             DBPROPSET_ *sets = (DBPROPSET_ *)rawSets;
             for (ULONG s = 0; s < cSets; s++) {
-                bool valid_props = sets[s].rgProperties && sets[s].cProperties <= 4096 &&
-                                   (sets[s].cProperties == 0 ||
-                                    tt_mem_writable(sets[s].rgProperties, sets[s].cProperties * sizeof(DBPROP_)));
-                if (sets[s].guidPropertySet == DBPROPSET_DBINIT_ && valid_props) {
-                    for (ULONG i = 0; i < sets[s].cProperties; i++) {
-                        const DBPROP_ &dp = sets[s].rgProperties[i];
+                DBPROPSET_ ps{};
+                memcpy(&ps, &sets[s], sizeof(ps));
+                bool valid_props = ps.rgProperties && ps.cProperties <= 4096 &&
+                                   (ps.cProperties == 0 ||
+                                    tt_mem_writable(ps.rgProperties, ps.cProperties * sizeof(DBPROP_)));
+                if (ps.guidPropertySet == DBPROPSET_DBINIT_ && valid_props) {
+                    for (ULONG i = 0; i < ps.cProperties; i++) {
+                        DBPROP_ dp{};
+                        memcpy(&dp, &ps.rgProperties[i], sizeof(dp));
                         DWORD pid = dp.dwPropertyID;
                         if (pid == 0x003C || pid == 0x0040 || pid == 0x0042 ||
                             pid == 0x011C || pid == 0x00F8 || pid == 0x00BA) continue;
@@ -9035,13 +9227,14 @@ static HRESULT datainit_get_init_string(IUnknown *pDataSource, BYTE fIncludePass
                     }
                 }
                 if (valid_props) {
-                    for (ULONG i = 0; i < sets[s].cProperties; i++)
-                        tt_VariantClear(&sets[s].rgProperties[i].vValue);
-                    tt_CoTaskMemFree(sets[s].rgProperties);
+                    for (ULONG i = 0; i < ps.cProperties; i++)
+                        tt_VariantClear(&ps.rgProperties[i].vValue);
+                    tt_CoTaskMemFree(ps.rgProperties);
                 }
             }
             tt_CoTaskMemFree(sets);
         }
+        props_undo.end();
         tt::com_release_safe(props);
     }
 
@@ -10373,8 +10566,8 @@ public:
                 IUnknown *u = nullptr;
                 memcpy(&u, pSrc, sizeof(u));
                 if (u) {
-                    if (!tt_probe_com_iface(u, 3)) return E_INVALIDARG;
-                    u->AddRef();
+                    if (!tt_probe_com_slots(u, {})) return E_INVALIDARG;
+                    { tt::AppCall app; u->AddRef(); }
                 }
                 memcpy(pDst, &u, sizeof(u));
                 if (pcbDstLength) *pcbDstLength = sizeof(IUnknown *);
@@ -10713,38 +10906,48 @@ public:
     {
         if (!pErrorInfo || !tt_mem_readable(pErrorInfo, sizeof(OLEDB_ERRORINFO_))) return E_INVALIDARG;
         if (punkCustomError && !tt_probe_com_slots(punkCustomError, {})) return E_INVALIDARG;
-        std::vector<VarBox> copied_args;
+        auto *copied_args = new (std::nothrow) std::vector<VarBox>();
+        if (!copied_args) return E_OUTOFMEMORY;
+        tt::UnwindUndo args_undo(copied_args, [](void *p) { delete static_cast<std::vector<VarBox> *>(p); });
         std::vector<DISPID> copied_named;
         if (pdispparams) {
-            if (!tt_mem_readable(pdispparams, sizeof(DISPPARAMS))) return E_INVALIDARG;
+            if (!tt_mem_readable(pdispparams, sizeof(DISPPARAMS))) { args_undo.end(); delete copied_args; return E_INVALIDARG; }
             DISPPARAMS dp;
             memcpy(&dp, pdispparams, sizeof dp);
-            if (dp.cArgs > 65536 || dp.cNamedArgs > 65536) return E_INVALIDARG;
+            if (dp.cArgs > 65536 || dp.cNamedArgs > 65536) { args_undo.end(); delete copied_args; return E_INVALIDARG; }
             if (dp.cArgs > 0) {
-                if (!dp.rgvarg || !tt_mem_readable(dp.rgvarg, (size_t)dp.cArgs * sizeof(VARIANT)))
-                    return E_INVALIDARG;
-                copied_args.reserve(dp.cArgs);
+                if (!dp.rgvarg || !tt_mem_readable(dp.rgvarg, (size_t)dp.cArgs * sizeof(VARIANT))) {
+                    args_undo.end(); delete copied_args; return E_INVALIDARG;
+                }
+                copied_args->reserve(dp.cArgs);
                 for (UINT i = 0; i < dp.cArgs; i++) {
                     VARIANT cp;
                     HRESULT hr = safe_copy_variant_ind(&dp.rgvarg[i], &cp);
-                    if (hr < 0) return hr;
-                    copied_args.push_back(adopt_var(cp));
+                    if (hr < 0) { args_undo.end(); delete copied_args; return hr; }
+                    VarBox vb = adopt_var(cp);
+                    if (!vb) { args_undo.end(); delete copied_args; return E_OUTOFMEMORY; }
+                    copied_args->push_back(std::move(vb));
                 }
             }
             if (dp.cNamedArgs > 0) {
                 if (!dp.rgdispidNamedArgs ||
-                    !tt_mem_readable(dp.rgdispidNamedArgs, (size_t)dp.cNamedArgs * sizeof(DISPID)))
-                    return E_INVALIDARG;
+                    !tt_mem_readable(dp.rgdispidNamedArgs, (size_t)dp.cNamedArgs * sizeof(DISPID))) {
+                    args_undo.end(); delete copied_args; return E_INVALIDARG;
+                }
                 copied_named.assign(dp.rgdispidNamedArgs, dp.rgdispidNamedArgs + dp.cNamedArgs);
             }
         }
         if (punkCustomError) { tt::AppCall app; punkCustomError->AddRef(); }
+        ComBox<IUnknown> cust = adopt_com(punkCustomError);
+        if (punkCustomError && !cust) { args_undo.end(); delete copied_args; return E_OUTOFMEMORY; }
         Rec r;
         r.info = *pErrorInfo;
         r.lookup_id = dwLookupID;
         r.dyn_id = dwDynamicErrorID;
-        r.custom = adopt_com(punkCustomError);
-        r.args = std::move(copied_args);
+        r.custom = std::move(cust);
+        r.args = std::move(*copied_args);
+        args_undo.end();
+        delete copied_args;
         r.named_args = std::move(copied_named);
         pthread_mutex_lock(&mu_);
         recs_.push_back(std::move(r));
@@ -11035,7 +11238,8 @@ class MsdasqlObj final : public tt::Com<MsdasqlObj, IDBInitialize_> {
 
             bool any_ok = false, any_err = false;
             for (ULONG s = 0; s < cPropIDSets; s++) {
-                const DBPROPIDSET_ &in = in_sets[s];
+                DBPROPIDSET_ in{};
+                memcpy(&in, &in_sets[s], sizeof(in));
                 out_sets[s].guidPropertySet = in.guidPropertySet;
                 bool is_dbinit = (in.guidPropertySet == DBPROPSET_DBINIT_);
                 if (in.cPropertyIDs == 0) {
@@ -11148,22 +11352,26 @@ class MsdasqlObj final : public tt::Com<MsdasqlObj, IDBInitialize_> {
                 return E_INVALIDARG;
             DBPROPSET_ *sets = (DBPROPSET_ *)rgPropSets;
             for (ULONG s = 0; s < cPropSets; s++) {
-                if (sets[s].cProperties == 0) continue;
-                if (!sets[s].rgProperties || sets[s].cProperties > 4096 ||
-                    !tt_mem_writable(sets[s].rgProperties, sets[s].cProperties * sizeof(DBPROP_)))
+                DBPROPSET_ ps{};
+                memcpy(&ps, &sets[s], sizeof(ps));
+                if (ps.cProperties == 0) continue;
+                if (!ps.rgProperties || ps.cProperties > 4096 ||
+                    !tt_mem_writable(ps.rgProperties, ps.cProperties * sizeof(DBPROP_)))
                     return E_INVALIDARG;
-                if (!(sets[s].guidPropertySet == DBPROPSET_DBINIT_)) continue;
-                for (ULONG i = 0; i < sets[s].cProperties; i++) {
-                    int idx = find_prop_idx(sets[s].rgProperties[i].dwPropertyID);
-                    if (idx < 0) { sets[s].rgProperties[i].dwStatus = 1; continue; }
+                if (!(ps.guidPropertySet == DBPROPSET_DBINIT_)) continue;
+                for (ULONG i = 0; i < ps.cProperties; i++) {
+                    DWORD pid = ps.rgProperties[i].dwPropertyID;
+                    int idx = find_prop_idx(pid);
+                    if (idx < 0) { ps.rgProperties[i].dwStatus = 1; continue; }
                     VARIANT cp;
-                    if (safe_copy_variant_ind(&sets[s].rgProperties[i].vValue, &cp) >= 0) {
+                    if (safe_copy_variant_ind(&ps.rgProperties[i].vValue, &cp) >= 0) {
                         VarBox nb = adopt_var(cp), old;
+                        if (!nb) return E_OUTOFMEMORY;
                         pthread_mutex_lock(&p_->mu_);
                         old = std::move(p_->prop_vals_[idx]);
                         p_->prop_vals_[idx] = std::move(nb);
                         pthread_mutex_unlock(&p_->mu_);
-                        sets[s].rgProperties[i].dwStatus = 0;
+                        ps.rgProperties[i].dwStatus = 0;
                     }
                 }
             }
@@ -12442,10 +12650,11 @@ public:
     HRESULT WINAPI ProcessInput(DWORD idx, IMediaBuffer_ *buf, DWORD flags, REFERENCE_TIME ts, REFERENCE_TIME len) override
     {
         if (idx >= num_in_) return DMO_E_INVALIDSTREAMINDEX_;
-        if (!buf || !tt_probe_com_iface(buf, 6)) return E_POINTER;
+        if (!buf || !tt_probe_com_slots(buf, {5})) return E_POINTER;
         BYTE *ptr = nullptr;
         DWORD cb = 0;
-        HRESULT hr = buf->GetBufferAndLength(&ptr, &cb);
+        HRESULT hr;
+        { tt::AppCall app; hr = buf->GetBufferAndLength(&ptr, &cb); }
         if (hr < 0) return hr;
         if (cb > kMaxStreamBytes) return E_OUTOFMEMORY;
         if (cb > 0 && (!ptr || !tt_mem_readable(ptr, cb))) return E_INVALIDARG;
@@ -12477,15 +12686,16 @@ public:
         }
 
         IMediaBuffer_ *dst_buf = (count > 0) ? out[0].pBuffer : nullptr;
-        if (dst_buf && !tt_probe_com_iface(dst_buf, 6)) return E_POINTER;
+        if (dst_buf && !tt_probe_com_slots(dst_buf, {3, 4, 5})) return E_POINTER;
         if (count > 0 && !dst_buf && !(flags & 0x1u)) return S_FALSE;
 
         BYTE *dst = nullptr;
         DWORD cur = 0, max_len = 0;
         if (dst_buf) {
-            HRESULT hr = dst_buf->GetMaxLength(&max_len);
+            HRESULT hr;
+            { tt::AppCall app; hr = dst_buf->GetMaxLength(&max_len); }
             if (hr < 0) return hr;
-            hr = dst_buf->GetBufferAndLength(&dst, &cur);
+            { tt::AppCall app; hr = dst_buf->GetBufferAndLength(&dst, &cur); }
             if (hr < 0) return hr;
             if (cur > max_len) return E_INVALIDARG;
         }
@@ -12527,7 +12737,8 @@ public:
             if (max_len - cur < aec_frame_bytes) return E_FAIL;
             if (!dst || !tt_mem_writable(dst + cur, aec_frame_bytes)) return E_POINTER;
             memset(dst + cur, 0, aec_frame_bytes);
-            HRESULT hr = dst_buf->SetLength(cur + aec_frame_bytes);
+            HRESULT hr;
+            { tt::AppCall app; hr = dst_buf->SetLength(cur + aec_frame_bytes); }
             if (hr < 0) return hr;
             uint64_t dur = (uint64_t)aec_samples * 10000000ull / aec_rate;
             if (cur > 0) {
@@ -12560,7 +12771,8 @@ public:
             out[0].rtTimelength = len;
             if (dst_buf) {
                 if (!data.empty()) memcpy(dst, data.data(), data.size());
-                HRESULT hr = dst_buf->SetLength((DWORD)data.size());
+                HRESULT hr;
+                { tt::AppCall app; hr = dst_buf->SetLength((DWORD)data.size()); }
                 if (hr < 0) return hr;
             }
         }
@@ -12765,9 +12977,10 @@ public:
     }
     HRESULT WINAPI AddStylusSyncPlugin(ULONG idx, IUnknown *p) override
     {
-        if (!p || !tt_probe_com_iface(p)) return E_INVALIDARG;
-        p->AddRef();
+        if (!p || !tt_probe_com_slots(p, {})) return E_INVALIDARG;
+        { tt::AppCall app; p->AddRef(); }
         ComBox<IUnknown> box = adopt_com(p);
+        if (!box) return E_OUTOFMEMORY;
         pthread_mutex_lock(&mu_);
         if (idx > sync_plugins_.size()) { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
         sync_plugins_.insert(sync_plugins_.begin() + (ptrdiff_t)idx, std::move(box));
@@ -12784,8 +12997,9 @@ public:
         sync_plugins_.erase(sync_plugins_.begin() + (ptrdiff_t)idx);
         pthread_mutex_unlock(&mu_);
         if (pp) {
-            if (removed && removed->ptr) removed->ptr->AddRef();
-            *pp = removed ? removed->ptr : nullptr;
+            ComBoxPin r_pin(std::move(removed));
+            if (r_pin) { tt::AppCall app; r_pin.ptr()->AddRef(); }
+            *pp = r_pin.ptr();
         }
         return S_OK;
     }
@@ -12804,8 +13018,9 @@ public:
         if (idx >= sync_plugins_.size()) { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
         b = sync_plugins_[idx];
         pthread_mutex_unlock(&mu_);
-        if (b && b->ptr) b->ptr->AddRef();
-        *pp = b ? b->ptr : nullptr;
+        ComBoxPin b_pin(std::move(b));
+        if (b_pin) { tt::AppCall app; b_pin.ptr()->AddRef(); }
+        *pp = b_pin.ptr();
         return S_OK;
     }
     HRESULT WINAPI GetStylusSyncPluginCount(ULONG *c) override
@@ -12816,9 +13031,10 @@ public:
     }
     HRESULT WINAPI AddStylusAsyncPlugin(ULONG idx, IUnknown *p) override
     {
-        if (!p || !tt_probe_com_iface(p)) return E_INVALIDARG;
-        p->AddRef();
+        if (!p || !tt_probe_com_slots(p, {})) return E_INVALIDARG;
+        { tt::AppCall app; p->AddRef(); }
         ComBox<IUnknown> box = adopt_com(p);
+        if (!box) return E_OUTOFMEMORY;
         pthread_mutex_lock(&mu_);
         if (idx > async_plugins_.size()) { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
         async_plugins_.insert(async_plugins_.begin() + (ptrdiff_t)idx, std::move(box));
@@ -12835,8 +13051,9 @@ public:
         async_plugins_.erase(async_plugins_.begin() + (ptrdiff_t)idx);
         pthread_mutex_unlock(&mu_);
         if (pp) {
-            if (removed && removed->ptr) removed->ptr->AddRef();
-            *pp = removed ? removed->ptr : nullptr;
+            ComBoxPin r_pin(std::move(removed));
+            if (r_pin) { tt::AppCall app; r_pin.ptr()->AddRef(); }
+            *pp = r_pin.ptr();
         }
         return S_OK;
     }
@@ -12855,8 +13072,9 @@ public:
         if (idx >= async_plugins_.size()) { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
         b = async_plugins_[idx];
         pthread_mutex_unlock(&mu_);
-        if (b && b->ptr) b->ptr->AddRef();
-        *pp = b ? b->ptr : nullptr;
+        ComBoxPin b_pin(std::move(b));
+        if (b_pin) { tt::AppCall app; b_pin.ptr()->AddRef(); }
+        *pp = b_pin.ptr();
         return S_OK;
     }
     HRESULT WINAPI GetStylusAsyncPluginCount(ULONG *c) override
@@ -12869,15 +13087,17 @@ public:
     {
         if (!pp || !tt_mem_writable(pp, sizeof(IRealTimeStylus_ *))) return E_POINTER;
         pthread_mutex_lock(&mu_); ComBox<IRealTimeStylus_> b = child_rts_; pthread_mutex_unlock(&mu_);
-        if (b && b->ptr) b->ptr->AddRef();
-        *pp = b ? b->ptr : nullptr;
+        ComBoxPin b_pin(std::move(b));
+        if (b_pin) { tt::AppCall app; b_pin.ptr()->AddRef(); }
+        *pp = b_pin.ptr();
         return S_OK;
     }
     HRESULT WINAPI putref_ChildRealTimeStylusPlugin(IRealTimeStylus_ *p) override
     {
-        if (p && !tt_probe_com_iface(p)) return E_INVALIDARG;
-        if (p) p->AddRef();
+        if (p && !tt_probe_com_slots(p, {})) return E_INVALIDARG;
+        if (p) { tt::AppCall app; p->AddRef(); }
         ComBox<IRealTimeStylus_> nb = adopt_com(p), old;
+        if (p && !nb) return E_OUTOFMEMORY;
         pthread_mutex_lock(&mu_); old = std::move(child_rts_); child_rts_ = std::move(nb); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -13990,20 +14210,22 @@ static bool sp_token_matches_attribs(ISpObjectToken_ *tok, const std::u16string 
     if (clauses.empty()) return true;
     ISpDataKey_ *attrs = nullptr;
     static const WCHAR kAttrs[] = { 'A','t','t','r','i','b','u','t','e','s',0 };
-    if (tt_probe_com_iface(tok, 10, true)) {
+    if (tt_probe_com_slots(tok, {9})) {
         HRESULT ohr;
         { tt::AppCall app; ohr = tok->OpenKey(kAttrs, &attrs); }
         if (ohr < 0) attrs = nullptr;
-        else if (attrs && !tt_probe_com_iface(attrs, 7, true)) {
-            if (tt_probe_com_iface(attrs, 3, true)) { tt::AppCall app; attrs->Release(); }
+        else if (attrs && !tt_probe_com_slots(attrs, {6})) {
+            tt::com_release_safe(attrs);
             attrs = nullptr;
         }
     }
+    tt::UnwindUndo attrs_undo(attrs, [](void *p) { if (p) tt::com_release_safe(static_cast<ISpDataKey_ *>(p)); });
     bool ok = true;
     for (const auto &c : clauses) {
         if (!sp_match_one_clause(attrs, c)) { ok = false; break; }
     }
-    if (attrs) { tt::AppCall app; attrs->Release(); }
+    attrs_undo.end();
+    tt::com_release_safe(attrs);
     return ok;
 }
 static std::vector<uint8_t> sp_token_opt_score(ISpObjectToken_ *tok, const std::vector<std::u16string> &clauses)
@@ -14012,19 +14234,21 @@ static std::vector<uint8_t> sp_token_opt_score(ISpObjectToken_ *tok, const std::
     if (clauses.empty()) return score;
     ISpDataKey_ *attrs = nullptr;
     static const WCHAR kAttrs[] = { 'A','t','t','r','i','b','u','t','e','s',0 };
-    if (tt_probe_com_iface(tok, 10, true)) {
+    if (tt_probe_com_slots(tok, {9})) {
         HRESULT ohr;
         { tt::AppCall app; ohr = tok->OpenKey(kAttrs, &attrs); }
         if (ohr < 0) attrs = nullptr;
-        else if (attrs && !tt_probe_com_iface(attrs, 7, true)) {
-            if (tt_probe_com_iface(attrs, 3, true)) { tt::AppCall app; attrs->Release(); }
+        else if (attrs && !tt_probe_com_slots(attrs, {6})) {
+            tt::com_release_safe(attrs);
             attrs = nullptr;
         }
     }
+    tt::UnwindUndo attrs_undo(attrs, [](void *p) { if (p) tt::com_release_safe(static_cast<ISpDataKey_ *>(p)); });
     for (size_t i = 0; i < clauses.size(); i++) {
         score[i] = sp_match_one_clause(attrs, clauses[i]) ? 1 : 0;
     }
-    if (attrs) { tt::AppCall app; attrs->Release(); }
+    attrs_undo.end();
+    tt::com_release_safe(attrs);
     return score;
 }
 
@@ -14714,7 +14938,7 @@ public:
         std::vector<ComBox<ISpObjectToken_>> add;
         add.reserve(cTokens);
         for (ULONG i = 0; i < cTokens; i++) {
-            if (!pToken[i] || !tt_probe_com_iface(pToken[i], req.empty() ? 3u : 25u, true)) return E_INVALIDARG;
+            if (!pToken[i] || !(req.empty() ? tt_probe_com_slots(pToken[i], {}) : tt_probe_com_slots(pToken[i], {24}))) return E_INVALIDARG;
             if (!req.empty()) {
                 BOOL match = FALSE;
                 HRESULT mhr;
@@ -14732,7 +14956,7 @@ public:
     HRESULT WINAPI AddTokensFromDataKey(ISpDataKey_ *, const WCHAR *, const WCHAR *) override { return S_OK; }
     HRESULT WINAPI AddTokensFromTokenEnum(IEnumSpObjectTokens_ *e) override
     {
-        if (!e || !tt_probe_com_iface(e, 9, true)) return E_INVALIDARG;
+        if (!e || !tt_probe_com_slots(e, {7, 8})) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
         bool init = initialized_;
         pthread_mutex_unlock(&mu_);
@@ -14777,7 +15001,7 @@ public:
             Ranked r;
             r.tok = b;
             if (b && b->ptr) {
-                if (!first.empty() && tt_probe_com_iface(b->ptr, 17, true)) {
+                if (!first.empty() && tt_probe_com_slots(b->ptr, {16})) {
                     WCHAR *idw = nullptr;
                     HRESULT ihr;
                     { tt::AppCall app; ihr = b->ptr->GetId(&idw); }
@@ -15939,7 +16163,7 @@ public:
     HRESULT WINAPI SetWaveFormatEx(IUnknown *) override { return S_OK; }
 };
 
-class SpStreamObj final : public tt::Com<SpStreamObj, ISpStream_> {
+class SpStreamObj final : public tt::LiveCom<SpStreamObj, ISpStream_> {
     enum class State { Uninitialized, Open, Closed };
     bool is_file_stream_;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
@@ -16033,7 +16257,12 @@ public:
         ComBox<IStream_> bs;
         HRESULT st = snap_open_stream(&bs);
         if (st < 0) return st;
-        if (bs && bs->ptr) { tt::AppCall app; return bs->ptr->Read(pv, cb, pcbRead); }
+        if (bs && bs->ptr) {
+            ComBoxPin bs_pin(std::move(bs));
+            if (!tt_probe_com_slots(bs_pin.ptr(), {3})) return E_INVALIDARG;
+            tt::AppCall app;
+            return bs_pin.ptr()->Read(pv, cb, pcbRead);
+        }
         ULONG got = 0;
         std::vector<uint8_t> tmp;
         pthread_mutex_lock(&mu_);
@@ -16056,7 +16285,12 @@ public:
         ComBox<IStream_> bs;
         HRESULT st = snap_open_stream(&bs);
         if (st < 0) return st;
-        if (bs && bs->ptr) { tt::AppCall app; return bs->ptr->Write(pv, cb, pcbWritten); }
+        if (bs && bs->ptr) {
+            ComBoxPin bs_pin(std::move(bs));
+            if (!tt_probe_com_slots(bs_pin.ptr(), {4})) return E_INVALIDARG;
+            tt::AppCall app;
+            return bs_pin.ptr()->Write(pv, cb, pcbWritten);
+        }
         if (cb > kMaxStreamBytes) return E_OUTOFMEMORY;
         std::vector<uint8_t> tmp;
         if (cb > 0) tmp.assign((const uint8_t *)pv, (const uint8_t *)pv + cb);
@@ -16080,7 +16314,12 @@ public:
         ComBox<IStream_> bs;
         HRESULT st = snap_open_stream(&bs);
         if (st < 0) return st;
-        if (bs && bs->ptr) { tt::AppCall app; return bs->ptr->Seek(move, origin, new_pos); }
+        if (bs && bs->ptr) {
+            ComBoxPin bs_pin(std::move(bs));
+            if (!tt_probe_com_slots(bs_pin.ptr(), {5})) return E_INVALIDARG;
+            tt::AppCall app;
+            return bs_pin.ptr()->Seek(move, origin, new_pos);
+        }
         pthread_mutex_lock(&mu_);
         if (state_ != State::Open) { State s = state_; pthread_mutex_unlock(&mu_); return s == State::Closed ? SPERR_STREAM_CLOSED_ : SPERR_UNINITIALIZED_; }
         int64_t base = 0;
@@ -16103,7 +16342,12 @@ public:
         ComBox<IStream_> bs;
         HRESULT st = snap_open_stream(&bs);
         if (st < 0) return st;
-        if (bs && bs->ptr) { tt::AppCall app; return bs->ptr->SetSize(sz); }
+        if (bs && bs->ptr) {
+            ComBoxPin bs_pin(std::move(bs));
+            if (!tt_probe_com_slots(bs_pin.ptr(), {6})) return E_INVALIDARG;
+            tt::AppCall app;
+            return bs_pin.ptr()->SetSize(sz);
+        }
         if (sz > kMaxStreamBytes) return E_OUTOFMEMORY;
         pthread_mutex_lock(&mu_);
         if (state_ != State::Open) { State s = state_; pthread_mutex_unlock(&mu_); return s == State::Closed ? SPERR_STREAM_CLOSED_ : SPERR_UNINITIALIZED_; }
@@ -16118,15 +16362,27 @@ public:
         ComBox<IStream_> bs;
         HRESULT st = snap_open_stream(&bs);
         if (st < 0) return st;
+        ComBox<IStream_> to;
+        {
+            auto dst_sp = SpStreamObj::acquire(dst);
+            if (!dst_sp && dst && tt_mem_readable(dst, sizeof(void *))) {
+                void *dst_vtbl = nullptr;
+                memcpy(&dst_vtbl, dst, sizeof(void *));
+                if (dst_vtbl == *(void **)static_cast<IStream_ *>(this)) return E_INVALIDARG;
+            }
+            if (dst_sp && bs && bs->ptr) {
+                if (dst_sp->snap_open_stream(&to) >= 0 && to && to->ptr) dst = to->ptr;
+            }
+        }
         if (bs && bs->ptr) {
             /* the stream inside does not know the wrappers around itself: it gets the stream inside the target */
-            ComBox<IStream_> to;
-            if (dst && tt_probe_com_iface(dst, 5, true) && *(void **)dst == *(void **)static_cast<IStream_ *>(this) &&
-                static_cast<SpStreamObj *>(dst)->snap_open_stream(&to) >= 0 && to && to->ptr) dst = to->ptr;
+            ComBoxPin bs_pin(std::move(bs));
+            ComBoxPin to_pin(std::move(to));
+            if (!tt_probe_com_slots(bs_pin.ptr(), {7})) return E_INVALIDARG;
             tt::AppCall app;
-            return bs->ptr->CopyTo(dst, cb, r, w);
+            return bs_pin.ptr()->CopyTo(dst, cb, r, w);
         }
-        if (!dst || !tt_probe_com_iface(dst, 5, true)) return E_INVALIDARG;
+        if (!dst || !tt_probe_com_slots(dst, {4})) return E_INVALIDARG;
         std::vector<uint8_t> chunk;
         pthread_mutex_lock(&mu_);
         if (state_ != State::Open) { State s = state_; pthread_mutex_unlock(&mu_); return s == State::Closed ? SPERR_STREAM_CLOSED_ : SPERR_UNINITIALIZED_; }
@@ -16146,7 +16402,12 @@ public:
         ComBox<IStream_> bs;
         HRESULT st = snap_open_stream(&bs);
         if (st < 0) return st;
-        if (bs && bs->ptr) { tt::AppCall app; return bs->ptr->Commit(fl); }
+        if (bs && bs->ptr) {
+            ComBoxPin bs_pin(std::move(bs));
+            if (!tt_probe_com_slots(bs_pin.ptr(), {8})) return E_INVALIDARG;
+            tt::AppCall app;
+            return bs_pin.ptr()->Commit(fl);
+        }
         return S_OK;
     }
     HRESULT WINAPI Revert() override
@@ -16154,7 +16415,12 @@ public:
         ComBox<IStream_> bs;
         HRESULT st = snap_open_stream(&bs);
         if (st < 0) return st;
-        if (bs && bs->ptr) { tt::AppCall app; return bs->ptr->Revert(); }
+        if (bs && bs->ptr) {
+            ComBoxPin bs_pin(std::move(bs));
+            if (!tt_probe_com_slots(bs_pin.ptr(), {9})) return E_INVALIDARG;
+            tt::AppCall app;
+            return bs_pin.ptr()->Revert();
+        }
         return E_NOTIMPL;
     }
     HRESULT WINAPI LockRegion(ULONGLONG off, ULONGLONG cb, DWORD lt) override
@@ -16162,7 +16428,12 @@ public:
         ComBox<IStream_> bs;
         HRESULT st = snap_open_stream(&bs);
         if (st < 0) return st;
-        if (bs && bs->ptr) { tt::AppCall app; return bs->ptr->LockRegion(off, cb, lt); }
+        if (bs && bs->ptr) {
+            ComBoxPin bs_pin(std::move(bs));
+            if (!tt_probe_com_slots(bs_pin.ptr(), {10})) return E_INVALIDARG;
+            tt::AppCall app;
+            return bs_pin.ptr()->LockRegion(off, cb, lt);
+        }
         return E_NOTIMPL;
     }
     HRESULT WINAPI UnlockRegion(ULONGLONG off, ULONGLONG cb, DWORD lt) override
@@ -16170,7 +16441,12 @@ public:
         ComBox<IStream_> bs;
         HRESULT st = snap_open_stream(&bs);
         if (st < 0) return st;
-        if (bs && bs->ptr) { tt::AppCall app; return bs->ptr->UnlockRegion(off, cb, lt); }
+        if (bs && bs->ptr) {
+            ComBoxPin bs_pin(std::move(bs));
+            if (!tt_probe_com_slots(bs_pin.ptr(), {11})) return E_INVALIDARG;
+            tt::AppCall app;
+            return bs_pin.ptr()->UnlockRegion(off, cb, lt);
+        }
         return E_NOTIMPL;
     }
     HRESULT WINAPI Stat(STATSTG_ *st, DWORD fl) override
@@ -16179,7 +16455,12 @@ public:
         ComBox<IStream_> bs;
         HRESULT shr = snap_open_stream(&bs);
         if (shr < 0) return shr;
-        if (bs && bs->ptr) { tt::AppCall app; return bs->ptr->Stat(st, fl); }
+        if (bs && bs->ptr) {
+            ComBoxPin bs_pin(std::move(bs));
+            if (!tt_probe_com_slots(bs_pin.ptr(), {12})) return E_INVALIDARG;
+            tt::AppCall app;
+            return bs_pin.ptr()->Stat(st, fl);
+        }
         ULONGLONG sz = 0;
         pthread_mutex_lock(&mu_);
         if (state_ != State::Open) { State s = state_; pthread_mutex_unlock(&mu_); return s == State::Closed ? SPERR_STREAM_CLOSED_ : SPERR_UNINITIALIZED_; }
@@ -16228,12 +16509,13 @@ public:
         pthread_mutex_lock(&mu_);
         if (state_ != State::Uninitialized) { pthread_mutex_unlock(&mu_); return SPERR_ALREADY_INITIALIZED_; }
         pthread_mutex_unlock(&mu_);
-        if (!s || !tt_probe_com_iface(s, 14, true)) return E_INVALIDARG;
+        if (!s || !tt_probe_com_slots(s, {})) return E_INVALIDARG;
         if (fid == SPDFID_WaveFormatEx_ && !w) return E_INVALIDARG;
         std::vector<uint8_t> blob;
         if (w && !read_wfx_blob(w, &blob)) return E_INVALIDARG;
         { tt::AppCall app; s->AddRef(); }
         ComBox<IStream_> nb = adopt_com(s), drop;
+        if (!nb) return E_OUTOFMEMORY;
         pthread_mutex_lock(&mu_);
         if (state_ != State::Uninitialized) {
             drop = std::move(nb);
@@ -16253,8 +16535,9 @@ public:
         ComBox<IStream_> b;
         HRESULT st = snap_open_stream(&b);
         if (st < 0) return st;
-        if (b && b->ptr) { tt::AppCall app; b->ptr->AddRef(); }
-        *s = b ? b->ptr : nullptr;
+        ComBoxPin b_pin(std::move(b));
+        if (b_pin) { tt::AppCall app; b_pin.ptr()->AddRef(); }
+        *s = b_pin.ptr();
         return S_OK;
     }
     HRESULT WINAPI BindToFile(const WCHAR *filename, DWORD, const GUID *fmt, const WAVEFORMATEX_ *w, ULONGLONG) override
@@ -16454,9 +16737,10 @@ class SpMMAudioObj final : public tt::Com<SpMMAudioObj, ISpMMSysAudio_> {
         {
             if (!tok || !tt_mem_writable(tok, sizeof(ISpObjectToken_ *))) return E_POINTER;
             pthread_mutex_lock(&p_->mu_); ComBox<ISpObjectToken_> b = p_->token_; pthread_mutex_unlock(&p_->mu_);
-            if (b && b->ptr) { tt::AppCall app; b->ptr->AddRef(); }
-            *tok = b ? b->ptr : nullptr;
-            return b ? S_OK : S_FALSE;
+            ComBoxPin b_pin(std::move(b));
+            if (b_pin) { tt::AppCall app; b_pin.ptr()->AddRef(); }
+            *tok = b_pin.ptr();
+            return b_pin ? S_OK : S_FALSE;
         }
     };
 
@@ -17453,12 +17737,15 @@ class SpVoiceObj final : public ISpVoice_ {
         {
             if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
             if (res) tt_VariantInit(res);
+            DISPPARAMS dpc{};
+            bool has_dp = (dp && tt_mem_readable(dp, sizeof(DISPPARAMS)));
+            if (has_dp) memcpy(&dpc, dp, sizeof(dpc));
             if (id == 5) {
                 if (flags & 0x4u /* DISPATCH_PROPERTYPUT */) {
-                    if (!dp || !tt_mem_readable(dp, sizeof(DISPPARAMS)) || dp->cArgs < 1 || !dp->rgvarg ||
-                        !tt_mem_readable(dp->rgvarg, sizeof(VARIANT))) return DISP_E_BADPARAMCOUNT_;
+                    if (!has_dp || dpc.cArgs < 1 || !dpc.rgvarg ||
+                        !tt_mem_readable(dpc.rgvarg, sizeof(VARIANT))) return DISP_E_BADPARAMCOUNT_;
                     VARIANT v;
-                    HRESULT hr = safe_copy_variant_ind(&dp->rgvarg[0], &v);
+                    HRESULT hr = safe_copy_variant_ind(&dpc.rgvarg[0], &v);
                     if (hr < 0) return hr;
                     LONG r = (v.vt == VT_I4) ? v.lVal : (v.vt == VT_I2 ? v.iVal : 0);
                     bool ok = (v.vt == VT_I4 || v.vt == VT_I2);
@@ -17474,10 +17761,10 @@ class SpVoiceObj final : public ISpVoice_ {
             }
             if (id == 6) {
                 if (flags & 0x4u) {
-                    if (!dp || !tt_mem_readable(dp, sizeof(DISPPARAMS)) || dp->cArgs < 1 || !dp->rgvarg ||
-                        !tt_mem_readable(dp->rgvarg, sizeof(VARIANT))) return DISP_E_BADPARAMCOUNT_;
+                    if (!has_dp || dpc.cArgs < 1 || !dpc.rgvarg ||
+                        !tt_mem_readable(dpc.rgvarg, sizeof(VARIANT))) return DISP_E_BADPARAMCOUNT_;
                     VARIANT v;
-                    HRESULT hr = safe_copy_variant_ind(&dp->rgvarg[0], &v);
+                    HRESULT hr = safe_copy_variant_ind(&dpc.rgvarg[0], &v);
                     if (hr < 0) return hr;
                     LONG vol = (v.vt == VT_I4) ? v.lVal : (v.vt == VT_I2 ? v.iVal : -1);
                     bool ok = (v.vt == VT_I4 || v.vt == VT_I2);
@@ -17503,10 +17790,10 @@ class SpVoiceObj final : public ISpVoice_ {
                 return S_OK;
             }
             if (id == 2 && (flags & 0x8u)) { /* Voice (putref) */
-                if (!dp || !tt_mem_readable(dp, sizeof(DISPPARAMS)) || dp->cArgs < 1 || !dp->rgvarg ||
-                    !tt_mem_readable(dp->rgvarg, sizeof(VARIANT))) return DISP_E_BADPARAMCOUNT_;
+                if (!has_dp || dpc.cArgs < 1 || !dpc.rgvarg ||
+                    !tt_mem_readable(dpc.rgvarg, sizeof(VARIANT))) return DISP_E_BADPARAMCOUNT_;
                 VARIANT v;
-                HRESULT hr = safe_copy_variant_ind(&dp->rgvarg[0], &v);
+                HRESULT hr = safe_copy_variant_ind(&dpc.rgvarg[0], &v);
                 if (hr < 0) return hr;
                 if (v.vt != VT_DISPATCH && v.vt != VT_UNKNOWN) { tt_VariantClear(&v); return DISP_E_TYPEMISMATCH; }
                 hr = putref_Voice(v.punkVal);
@@ -17514,14 +17801,14 @@ class SpVoiceObj final : public ISpVoice_ {
                 return hr;
             }
             if (id == 12 && (flags & 0x1u)) { /* Speak(Text, [Flags]) -- rgvarg is reversed */
-                if (!dp || !tt_mem_readable(dp, sizeof(DISPPARAMS)) || dp->cArgs < 1 || dp->cArgs > 2 || !dp->rgvarg ||
-                    !tt_mem_readable(dp->rgvarg, dp->cArgs * sizeof(VARIANT))) return DISP_E_BADPARAMCOUNT_;
+                if (!has_dp || dpc.cArgs < 1 || dpc.cArgs > 2 || !dpc.rgvarg ||
+                    !tt_mem_readable(dpc.rgvarg, dpc.cArgs * sizeof(VARIANT))) return DISP_E_BADPARAMCOUNT_;
                 VARIANT vt, vf;
-                HRESULT hr = safe_copy_variant_ind(&dp->rgvarg[dp->cArgs - 1], &vt);
+                HRESULT hr = safe_copy_variant_ind(&dpc.rgvarg[dpc.cArgs - 1], &vt);
                 if (hr < 0) return hr;
                 DWORD fl = 0;
-                if (dp->cArgs == 2) {
-                    hr = safe_copy_variant_ind(&dp->rgvarg[0], &vf);
+                if (dpc.cArgs == 2) {
+                    hr = safe_copy_variant_ind(&dpc.rgvarg[0], &vf);
                     if (hr < 0) { tt_VariantClear(&vt); return hr; }
                     if (vf.vt == VT_I4 || vf.vt == VT_UI4) fl = (DWORD)vf.lVal;
                     else if (vf.vt == VT_I2) fl = (DWORD)(LONG)vf.iVal;
@@ -17541,15 +17828,15 @@ class SpVoiceObj final : public ISpVoice_ {
                 BSTR req = nullptr, opt = nullptr;
                 VARIANT vreq, vopt;
                 tt_VariantInit(&vreq); tt_VariantInit(&vopt);
-                if (dp && tt_mem_readable(dp, sizeof(DISPPARAMS)) && dp->cArgs > 0) {
+                if (has_dp && dpc.cArgs > 0) {
                     size_t bytes = 0;
-                    if (!tt::checked_mul((size_t)dp->cArgs, sizeof(VARIANT), &bytes) || !dp->rgvarg ||
-                        !tt_mem_readable(dp->rgvarg, bytes)) return E_POINTER;
-                    if (dp->cArgs >= 2) {
-                        if (safe_copy_variant_ind(&dp->rgvarg[1], &vreq) >= 0 && vreq.vt == VT_BSTR) req = vreq.bstrVal;
-                        if (safe_copy_variant_ind(&dp->rgvarg[0], &vopt) >= 0 && vopt.vt == VT_BSTR) opt = vopt.bstrVal;
+                    if (!tt::checked_mul((size_t)dpc.cArgs, sizeof(VARIANT), &bytes) || !dpc.rgvarg ||
+                        !tt_mem_readable(dpc.rgvarg, bytes)) return E_POINTER;
+                    if (dpc.cArgs >= 2) {
+                        if (safe_copy_variant_ind(&dpc.rgvarg[1], &vreq) >= 0 && vreq.vt == VT_BSTR) req = vreq.bstrVal;
+                        if (safe_copy_variant_ind(&dpc.rgvarg[0], &vopt) >= 0 && vopt.vt == VT_BSTR) opt = vopt.bstrVal;
                     } else {
-                        if (safe_copy_variant_ind(&dp->rgvarg[0], &vreq) >= 0 && vreq.vt == VT_BSTR) req = vreq.bstrVal;
+                        if (safe_copy_variant_ind(&dpc.rgvarg[0], &vreq) >= 0 && vreq.vt == VT_BSTR) req = vreq.bstrVal;
                     }
                 }
                 IUnknown *toks = nullptr;
@@ -17892,19 +18179,22 @@ public:
             HRESULT qhr;
             { tt::AppCall app; qhr = unk->QueryInterface(IID_ISpAudio_, (void **)&aud); }
             if (qhr >= 0 && aud) {
-                if (!tt_probe_com_iface(aud, 15, true)) { if (tt_probe_com_iface(aud, 3, true)) { tt::AppCall app; aud->Release(); } return E_INVALIDARG; }
+                if (!tt_probe_com_slots(aud, {4, 14})) { tt::com_release_safe(aud); return E_INVALIDARG; }
                 nstm = adopt_com(static_cast<ISpStreamFormat_ *>(aud));
+                if (!nstm) return E_OUTOFMEMORY;
                 if (allow_fmt_changes) ok_hr = S_FALSE;
             } else {
                 { tt::AppCall app; qhr = unk->QueryInterface(IID_ISpObjectToken_, (void **)&t); }
                 if (qhr >= 0 && t) {
-                    if (!tt_probe_com_iface(t, 19, true)) { if (tt_probe_com_iface(t, 3, true)) { tt::AppCall app; t->Release(); } return E_INVALIDARG; }
+                    if (!tt_probe_com_slots(t, {})) { tt::com_release_safe(t); return E_INVALIDARG; }
                     ntok = adopt_com(t);
+                    if (!ntok) return E_OUTOFMEMORY;
                 } else {
                     { tt::AppCall app; qhr = unk->QueryInterface(IID_ISpStreamFormat_, (void **)&s); }
                     if (qhr >= 0 && s) {
-                        if (!tt_probe_com_iface(s, 15, true)) { if (tt_probe_com_iface(s, 3, true)) { tt::AppCall app; s->Release(); } return E_INVALIDARG; }
+                        if (!tt_probe_com_slots(s, {4, 14})) { tt::com_release_safe(s); return E_INVALIDARG; }
                         nstm = adopt_com(s);
+                        if (!nstm) return E_OUTOFMEMORY;
                         is_audio = false;
                     } else {
                         return E_INVALIDARG;
@@ -17924,26 +18214,29 @@ public:
     {
         if (!tok || !tt_mem_writable(tok, sizeof(ISpObjectToken_ *))) return E_POINTER;
         pthread_mutex_lock(&mu_); ComBox<ISpObjectToken_> b = out_tok_; pthread_mutex_unlock(&mu_);
-        if (b && b->ptr) { tt::AppCall app; b->ptr->AddRef(); }
-        *tok = b ? b->ptr : nullptr;
-        return b ? S_OK : S_FALSE;
+        ComBoxPin b_pin(std::move(b));
+        if (b_pin) { tt::AppCall app; b_pin.ptr()->AddRef(); }
+        *tok = b_pin.ptr();
+        return b_pin ? S_OK : S_FALSE;
     }
     HRESULT WINAPI GetOutputStream(ISpStreamFormat_ **s) override
     {
         if (!s || !tt_mem_writable(s, sizeof(ISpStreamFormat_ *))) return E_POINTER;
         pthread_mutex_lock(&mu_); ComBox<ISpStreamFormat_> b = out_stream_; pthread_mutex_unlock(&mu_);
-        if (b && b->ptr) { tt::AppCall app; b->ptr->AddRef(); }
-        *s = b ? b->ptr : nullptr;
-        return b ? S_OK : S_FALSE;
+        ComBoxPin b_pin(std::move(b));
+        if (b_pin) { tt::AppCall app; b_pin.ptr()->AddRef(); }
+        *s = b_pin.ptr();
+        return b_pin ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Pause() override { return S_OK; }
     HRESULT WINAPI Resume() override { return S_OK; }
     HRESULT WINAPI SetVoice(ISpObjectToken_ *tok) override
     {
         ensure_mta();
-        if (tok && !tt_probe_com_iface(tok, 19, true)) return E_INVALIDARG;
+        if (tok && !tt_probe_com_slots(tok, {18})) return E_INVALIDARG;
         if (tok) { tt::AppCall app; tok->AddRef(); }
         ComBox<ISpObjectToken_> nb = adopt_com(tok), old;
+        if (tok && !nb) return E_OUTOFMEMORY;
         pthread_mutex_lock(&mu_); old = std::move(voice_tok_); voice_tok_ = std::move(nb); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -17970,14 +18263,16 @@ public:
             if (!nt) nt = sp_create_token_iface(voices_cat, sp_default_voice_id(), true);
             if (!nt) { *tok = nullptr; return E_OUTOFMEMORY; }
             ComBox<ISpObjectToken_> nb = adopt_com(nt);
+            if (!nb) { *tok = nullptr; return E_OUTOFMEMORY; }
             pthread_mutex_lock(&mu_);
             if (!voice_tok_ || !voice_tok_->ptr) voice_tok_ = nb;
             b = voice_tok_;
             pthread_mutex_unlock(&mu_);
         }
-        if (b && b->ptr) { tt::AppCall app; b->ptr->AddRef(); }
-        *tok = b ? b->ptr : nullptr;
-        return b ? S_OK : SPERR_NOT_FOUND_;
+        ComBoxPin b_pin(std::move(b));
+        if (b_pin) { tt::AppCall app; b_pin.ptr()->AddRef(); }
+        *tok = b_pin.ptr();
+        return b_pin ? S_OK : SPERR_NOT_FOUND_;
     }
     HRESULT WINAPI Speak(const WCHAR *pwcs, DWORD dwFlags, ULONG *num) override
     {
@@ -18531,9 +18826,10 @@ public:
     {
         if (!t || !tt_mem_writable(t, sizeof(ISpObjectToken_ *))) return E_POINTER;
         pthread_mutex_lock(&mu_); ComBox<ISpObjectToken_> b = reco_tok_; pthread_mutex_unlock(&mu_);
-        if (b && b->ptr) { tt::AppCall app; b->ptr->AddRef(); }
-        *t = b ? b->ptr : nullptr;
-        return b ? S_OK : S_FALSE;
+        ComBoxPin b_pin(std::move(b));
+        if (b_pin) { tt::AppCall app; b_pin.ptr()->AddRef(); }
+        *t = b_pin.ptr();
+        return b_pin ? S_OK : S_FALSE;
     }
     HRESULT WINAPI SetInput(IUnknown *unk, BOOL) override
     {
@@ -18565,17 +18861,19 @@ public:
     {
         if (!t || !tt_mem_writable(t, sizeof(ISpObjectToken_ *))) return E_POINTER;
         pthread_mutex_lock(&mu_); ComBox<ISpObjectToken_> b = in_tok_; pthread_mutex_unlock(&mu_);
-        if (b && b->ptr) { tt::AppCall app; b->ptr->AddRef(); }
-        *t = b ? b->ptr : nullptr;
-        return b ? S_OK : S_FALSE;
+        ComBoxPin b_pin(std::move(b));
+        if (b_pin) { tt::AppCall app; b_pin.ptr()->AddRef(); }
+        *t = b_pin.ptr();
+        return b_pin ? S_OK : S_FALSE;
     }
     HRESULT WINAPI GetInputStream(ISpStreamFormat_ **s) override
     {
         if (!s || !tt_mem_writable(s, sizeof(ISpStreamFormat_ *))) return E_POINTER;
         pthread_mutex_lock(&mu_); ComBox<ISpStreamFormat_> b = in_stream_; pthread_mutex_unlock(&mu_);
-        if (b && b->ptr) { tt::AppCall app; b->ptr->AddRef(); }
-        *s = b ? b->ptr : nullptr;
-        return b ? S_OK : S_FALSE;
+        ComBoxPin b_pin(std::move(b));
+        if (b_pin) { tt::AppCall app; b_pin.ptr()->AddRef(); }
+        *s = b_pin.ptr();
+        return b_pin ? S_OK : S_FALSE;
     }
     HRESULT WINAPI CreateRecoContext(IUnknown **c) override
     {
@@ -18589,9 +18887,10 @@ public:
     {
         if (!t || !tt_mem_writable(t, sizeof(ISpObjectToken_ *))) return E_POINTER;
         pthread_mutex_lock(&mu_); ComBox<ISpObjectToken_> b = profile_tok_; pthread_mutex_unlock(&mu_);
-        if (b && b->ptr) { tt::AppCall app; b->ptr->AddRef(); }
-        *t = b ? b->ptr : nullptr;
-        return b ? S_OK : S_FALSE;
+        ComBoxPin b_pin(std::move(b));
+        if (b_pin) { tt::AppCall app; b_pin.ptr()->AddRef(); }
+        *t = b_pin.ptr();
+        return b_pin ? S_OK : S_FALSE;
     }
     HRESULT WINAPI SetRecoProfile(ISpObjectToken_ *t) override
     {
@@ -18650,9 +18949,10 @@ class TTSEngineComObj final : public tt::Com<TTSEngineComObj, ISpTTSEngine_> {
         {
             if (!tok || !tt_mem_writable(tok, sizeof(ISpObjectToken_ *))) return E_POINTER;
             pthread_mutex_lock(&p_->mu_); ComBox<ISpObjectToken_> b = p_->token_; pthread_mutex_unlock(&p_->mu_);
-            if (b && b->ptr) { tt::AppCall app; b->ptr->AddRef(); }
-            *tok = b ? b->ptr : nullptr;
-            return b ? S_OK : S_FALSE;
+            ComBoxPin b_pin(std::move(b));
+            if (b_pin) { tt::AppCall app; b_pin.ptr()->AddRef(); }
+            *tok = b_pin.ptr();
+            return b_pin ? S_OK : S_FALSE;
         }
     };
 
@@ -18887,11 +19187,15 @@ static HRESULT dx8_make_sub(IUnknown **r)
     return S_OK;
 }
 
-static void dx8_compute_bbox_pts(const std::vector<Dx8Vec3_> &pts, Dx8Vec3_ *mn, Dx8Vec3_ *mx)
+static void dx8_compute_bbox_strided(const uint8_t *verts, size_t nverts, size_t stride, Dx8Vec3_ *mn, Dx8Vec3_ *mx)
 {
-    if (pts.empty()) { *mn = { 0, 0, 0 }; *mx = { 0, 0, 0 }; return; }
-    Dx8Vec3_ lo = pts[0], hi = pts[0];
-    for (const auto &p : pts) {
+    if (!verts || nverts == 0) { *mn = { 0, 0, 0 }; *mx = { 0, 0, 0 }; return; }
+    Dx8Vec3_ lo{}, hi{};
+    memcpy(&lo, verts, sizeof(Dx8Vec3_));
+    hi = lo;
+    for (size_t i = 1; i < nverts; i++) {
+        Dx8Vec3_ p{};
+        memcpy(&p, verts + i * stride, sizeof(Dx8Vec3_));
         if (p.x < lo.x) lo.x = p.x;
         if (p.y < lo.y) lo.y = p.y;
         if (p.z < lo.z) lo.z = p.z;
@@ -18902,20 +19206,34 @@ static void dx8_compute_bbox_pts(const std::vector<Dx8Vec3_> &pts, Dx8Vec3_ *mn,
     *mn = lo; *mx = hi;
 }
 
-static void dx8_compute_bsphere_pts(const std::vector<Dx8Vec3_> &pts, Dx8Vec3_ *center, float *radius)
+static void dx8_compute_bsphere_strided(const uint8_t *verts, size_t nverts, size_t stride, Dx8Vec3_ *center, float *radius)
 {
-    if (pts.empty()) { *center = { 0, 0, 0 }; *radius = 0.0f; return; }
+    if (!verts || nverts == 0) { *center = { 0, 0, 0 }; *radius = 0.0f; return; }
     Dx8Vec3_ lo{}, hi{};
-    dx8_compute_bbox_pts(pts, &lo, &hi);
+    dx8_compute_bbox_strided(verts, nverts, stride, &lo, &hi);
     Dx8Vec3_ c = { (lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f };
     float max_d2 = 0.0f;
-    for (const auto &p : pts) {
+    for (size_t i = 0; i < nverts; i++) {
+        Dx8Vec3_ p{};
+        memcpy(&p, verts + i * stride, sizeof(Dx8Vec3_));
         float dx = p.x - c.x, dy = p.y - c.y, dz = p.z - c.z;
         float d2 = dx * dx + dy * dy + dz * dz;
         if (d2 > max_d2) max_d2 = d2;
     }
     *center = c;
     *radius = sqrtf(max_d2);
+}
+
+static void dx8_compute_bbox_pts(const std::vector<Dx8Vec3_> &pts, Dx8Vec3_ *mn, Dx8Vec3_ *mx)
+{
+    dx8_compute_bbox_strided(pts.empty() ? nullptr : reinterpret_cast<const uint8_t *>(pts.data()),
+                             pts.size(), sizeof(Dx8Vec3_), mn, mx);
+}
+
+static void dx8_compute_bsphere_pts(const std::vector<Dx8Vec3_> &pts, Dx8Vec3_ *center, float *radius)
+{
+    dx8_compute_bsphere_strided(pts.empty() ? nullptr : reinterpret_cast<const uint8_t *>(pts.data()),
+                                pts.size(), sizeof(Dx8Vec3_), center, radius);
 }
 
 class D3DX8Obj final : public tt::Com<D3DX8Obj, ID3DX8_> {
@@ -19179,10 +19497,8 @@ public:
         if (stride < (LONG)sizeof(Dx8Vec3_)) stride = (LONG)sizeof(Dx8Vec3_);
         size_t total = 0;
         if (!tt::checked_mul((size_t)nverts, (size_t)stride, &total) || !tt_mem_readable(verts, total)) return E_INVALIDARG;
-        std::vector<Dx8Vec3_> pts((size_t)nverts);
-        for (LONG i = 0; i < nverts; i++) memcpy(&pts[(size_t)i], (const uint8_t *)verts + (size_t)i * (size_t)stride, sizeof(Dx8Vec3_));
         Dx8Vec3_ c{}; float r = 0.0f;
-        dx8_compute_bsphere_pts(pts, &c, &r);
+        dx8_compute_bsphere_strided(static_cast<const uint8_t *>(verts), (size_t)nverts, (size_t)stride, &c, &r);
         memcpy(center, &c, sizeof(c));
         *radius = r;
         return S_OK;
@@ -19196,10 +19512,8 @@ public:
         if (stride < (LONG)sizeof(Dx8Vec3_)) stride = (LONG)sizeof(Dx8Vec3_);
         size_t total = 0;
         if (!tt::checked_mul((size_t)nverts, (size_t)stride, &total) || !tt_mem_readable(verts, total)) return E_INVALIDARG;
-        std::vector<Dx8Vec3_> pts((size_t)nverts);
-        for (LONG i = 0; i < nverts; i++) memcpy(&pts[(size_t)i], (const uint8_t *)verts + (size_t)i * (size_t)stride, sizeof(Dx8Vec3_));
         Dx8Vec3_ lo{}, hi{};
-        dx8_compute_bbox_pts(pts, &lo, &hi);
+        dx8_compute_bbox_strided(static_cast<const uint8_t *>(verts), (size_t)nverts, (size_t)stride, &lo, &hi);
         memcpy(pmin, &lo, sizeof(lo));
         memcpy(pmax, &hi, sizeof(hi));
         return S_OK;
@@ -19781,7 +20095,19 @@ static HRESULT create_mmc_ver(const GUID &i, void **o) { return create_com_obj<M
 
 /* sapi (12) */
 static HRESULT create_sp_datakey(const GUID &i, void **o) { return create_com_obj<SpDataKeyObj>(i, o); }
-static HRESULT create_sp_filestream(const GUID &i, void **o) { return create_com_obj<SpStreamObj>(i, o, true); }
+static HRESULT create_sp_stream_live(const GUID &iid, void **out, bool is_file)
+{
+    HRESULT hr = S_OK;
+    const GUID *riid = tt_refiid_ptr(iid);
+    if (!probe_qi_args(riid, out, &hr)) return hr;
+    auto *o = new (std::nothrow) SpStreamObj(is_file);
+    if (!o) return E_OUTOFMEMORY;
+    o->publish();
+    hr = o->QueryInterface(*riid, out);
+    o->Release();
+    return hr;
+}
+static HRESULT create_sp_filestream(const GUID &i, void **o) { return create_sp_stream_live(i, o, true); }
 static HRESULT create_sp_mmaudio_enum(const GUID &i, void **o) { return create_com_obj<SpObjectTokenEnumObj>(i, o, false); }
 static HRESULT create_sp_mmaudio_in(const GUID &i, void **o) { return create_com_obj<SpMMAudioObj>(i, o, true); }
 static HRESULT create_sp_mmaudio_out(const GUID &i, void **o) { return create_com_obj<SpMMAudioObj>(i, o, false); }
@@ -19808,7 +20134,7 @@ static HRESULT create_sp_res_mgr(const GUID &i, void **o)
     return hr;
 }
 static HRESULT create_sp_shared_reco(const GUID &i, void **o) { return create_com_obj<SpSharedRecognizerObj>(i, o); }
-static HRESULT create_sp_stream(const GUID &i, void **o) { return create_com_obj<SpStreamObj>(i, o, false); }
+static HRESULT create_sp_stream(const GUID &i, void **o) { return create_sp_stream_live(i, o, false); }
 static HRESULT create_sp_voice(const GUID &i, void **o) { return create_com_obj<SpVoiceObj>(i, o); }
 
 /* dx8vb (2) */

@@ -13629,3 +13629,8 @@ src/security.cpp                     ^test_h13_w10a3_gdi_sec_1440\b
 src/security_access.cpp              ^test_h13_w10a3_gdi_sec_1440\b
 src/xwindow.cpp                      ^test_h13_w10a3_gdi_sec_1440\b
 tests/test_h13_w10a3_gdi_sec_1440.c  ^test_h13_w10a3_gdi_sec_1440\b
+# test_h13_w10b1_p4com_1440: Hunt-13 Wave 10B-1 (H13Q-1/4/5/6/11/12/13/14/16/18/19)
+src/p4_com_classes.cpp               ^test_h13_w10b1_p4com_1440\b
+src/p123_com_classes.cpp             ^test_h13_w10b1_p4com_1440\b
+src/p3_com_sat.cpp                   ^test_h13_w10b1_p4com_1440\b
+tests/test_h13_w10b1_p4com_1440.c    ^test_h13_w10b1_p4com_1440\b
