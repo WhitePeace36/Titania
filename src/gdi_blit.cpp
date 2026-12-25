@@ -855,6 +855,7 @@ static WINAPI BOOL tt_PatBlt(HDC h, int x, int y, int w, int hh, DWORD rop)
 }
 static WINAPI BOOL tt_StretchBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, int sw, int sh, DWORD rop)
 {
+    gdi_held_present present(hd);
     gdi_guard g; gdi_dc *dc = gdi_get_dc(hd);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (dc->mf) {
@@ -875,7 +876,9 @@ static WINAPI BOOL tt_StretchBlt(HDC hd, int x, int y, int w, int h, HDC hs, int
         double dx0, dy0, dx1, dy1;
         gdi_lp_to_dp(dc, x, y, &dx0, &dy0); gdi_lp_to_dp(dc, (double)x + w, (double)y + h, &dx1, &dy1);
         if (huge_dim(dx1 - dx0) || huge_dim(dy1 - dy0)) return FALSE;   /* Win11 26100: sweep298 huge.StretchBlt.* */
-        return blit(dc, x, y, w, h, nullptr, 0, 0, 0, 0, rop, 0);
+        BOOL r = blit(dc, x, y, w, h, nullptr, 0, 0, 0, 0, rop, 0);
+        if (r) present.arm(gdi_get_dc_locked(hd));
+        return r;
     }
     gdi_dc *sdc = gdi_get_dc(hs);
     src_info si;
@@ -897,7 +900,9 @@ static WINAPI BOOL tt_StretchBlt(HDC hd, int x, int y, int w, int h, HDC hs, int
     /* Win11 26100 (own test gdi.c:452, sweep298 huge.StretchBlt.*): sizes >= 0x7FFFFFF fail with LastError untouched */
     if (huge_dim(dx1 - dx0) || huge_dim(dy1 - dy0) || huge_dim(bx - ax) || huge_dim(by - ay)) return FALSE;
     if (sdc->s.layout & 1 /* LAYOUT_RTL */) { ax += 1.0; bx += 1.0; }
-    return blit(dc, x, y, w, h, &si, ax + si.ox, ay + si.oy, bx - ax, by - ay, rop, dc->s.stretch, true);
+    BOOL r = blit(dc, x, y, w, h, &si, ax + si.ox, ay + si.oy, bx - ax, by - ay, rop, dc->s.stretch, true);
+    if (r) present.arm(gdi_get_dc_locked(hd));
+    return r;
 }
 static bool bitblt_fast_srccopy(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy)
 {
@@ -966,6 +971,7 @@ static bool bitblt_fast_srccopy(HDC hd, int x, int y, int w, int h, HDC hs, int 
 }
 static WINAPI __attribute__((noinline)) BOOL bitblt_slow(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, DWORD rop)
 {
+    gdi_held_present present(hd);
     gdi_guard g; gdi_dc *dc = gdi_get_dc_locked(hd);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (dc->mf) {
@@ -974,7 +980,11 @@ static WINAPI __attribute__((noinline)) BOOL bitblt_slow(HDC hd, int x, int y, i
         tt_mf_blt(dc, x, y, w, h, rop_uses_src(rop) ? hs : nullptr, sx, sy, w, h, rop, false);
         return TRUE;
     }
-    if (!rop_uses_src(rop)) return blit(dc, x, y, w, h, nullptr, 0, 0, 0, 0, rop, 0);
+    if (!rop_uses_src(rop)) {
+        BOOL r = blit(dc, x, y, w, h, nullptr, 0, 0, 0, 0, rop, 0);
+        if (r) present.arm(gdi_get_dc_locked(hd));
+        return r;
+    }
     gdi_dc *sdc = gdi_get_dc_locked(hs);
     src_info si;
     if (!sdc || !source_of(dc, sdc, &si)) return FALSE;
@@ -986,7 +996,9 @@ static WINAPI __attribute__((noinline)) BOOL bitblt_slow(HDC hd, int x, int y, i
     double sdw = (ux < ax) ? -((double)d.right - d.left) : ((double)d.right - d.left);
     double sdh = (uy < ay) ? -((double)d.bottom - d.top) : ((double)d.bottom - d.top);
     if (sdc->s.layout & 1 /* LAYOUT_RTL */) ax += 1.0;
-    return blit(dc, x, y, w, h, &si, ax + si.ox, ay + si.oy, sdw, sdh, rop, 1);
+    BOOL r = blit(dc, x, y, w, h, &si, ax + si.ox, ay + si.oy, sdw, sdh, rop, 1);
+    if (r) present.arm(gdi_get_dc_locked(hd));
+    return r;
 }
 static WINAPI BOOL tt_BitBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, DWORD rop)
 {
@@ -1009,6 +1021,7 @@ static WINAPI BOOL tt_MaskBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx
     }
     if (!mask) return tt_BitBlt(hd, x, y, w, h, hs, sx, sy, rop & 0xFFFFFF);
     struct FreeBuf { uint32_t *p = nullptr; ~FreeBuf() { free(p); } } before, bgres;
+    gdi_held_present present(hd);
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(hd);
     gdi_bitmap *m = static_cast<gdi_bitmap *>(gdi_get(mask, G_BITMAP));
@@ -1091,6 +1104,7 @@ static WINAPI BOOL tt_MaskBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx
     }
     if (can_unlock) blit_finish_unlocked(dst_h, db, dst_argb, v, vrect, area, false);
     else gdi_end(dc, &area);
+    present.arm(gdi_get_dc_locked(hd));
     return TRUE;
 }
 static WINAPI BOOL tt_PlgBlt(HDC hd, const POINT *pts, HDC hs, int sx, int sy, int w, int h, HGDIOBJ mask, int mx, int my)
@@ -1128,6 +1142,7 @@ static inline void src_rect_to_dev(const gdi_dc *sdc, int ox, int oy, int sx, in
 }
 static WINAPI BOOL tt_GdiAlphaBlend(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, int sw, int sh, BLENDFUNCTION_ bf)
 {
+    gdi_held_present present(hd);
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(hd), *sdc = gdi_get_dc(hs);
     if (!dc) {
@@ -1225,10 +1240,12 @@ static WINAPI BOOL tt_GdiAlphaBlend(HDC hd, int x, int y, int w, int h, HDC hs, 
     pixman_region32_fini(&clip);
     if (can_unlock) blit_finish_unlocked(dst_h, db, dst_argb, v, vrect, area, false);
     else gdi_end(dc, &area);
+    present.arm(gdi_get_dc_locked(hd));
     return TRUE;
 }
 static WINAPI BOOL tt_GdiTransparentBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, int sw, int sh, UINT key)
 {
+    gdi_held_present present(hd);
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(hd), *sdc = gdi_get_dc(hs);
     src_info si;
@@ -1279,6 +1296,7 @@ static WINAPI BOOL tt_GdiTransparentBlt(HDC hd, int x, int y, int w, int h, HDC 
     pixman_region32_fini(&clip);
     if (can_unlock) blit_finish_unlocked(dst_h, db, dst_argb, v, vrect, area, false);
     else gdi_end(dc, &area);
+    present.arm(gdi_get_dc_locked(hd));
     return TRUE;
 }
 

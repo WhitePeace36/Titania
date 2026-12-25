@@ -76,6 +76,7 @@ static WINAPI int tt_StretchDIBits(HDC hd, int x, int y, int w, int h, int sx, i
     dib_header info;
     if (bi && !dib_fetch(bi, usage, &info)) { tt_raise_av(false, bi); return 0; }
     if (bi) bi = info.bih();
+    gdi_held_present present(hd);
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(hd);
     if (dc && dc->mf && bi) {
@@ -107,6 +108,7 @@ static WINAPI int tt_StretchDIBits(HDC hd, int x, int y, int w, int h, int sx, i
         if (sh < 0 && top_y < INT_MAX) top_y++;
     }
     blit(dc, x, y, w, h, &si, sx, top_y, sw, sh, rop, dc->s.stretch);
+    present.arm(gdi_get_dc_locked(hd));
     view.top = nullptr;
     free(rle_buf);
     int ah = d.h == INT_MIN ? INT_MAX : abs(d.h);
@@ -119,6 +121,7 @@ static WINAPI int tt_SetDIBitsToDevice(HDC hd, int x, int y, DWORD w, DWORD h, i
     dib_header info;
     if (bi && !dib_fetch(bi, usage, &info)) { tt_raise_av(false, bi); return 0; }
     if (bi) bi = info.bih();
+    gdi_held_present present(hd);
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(hd);
     dib_info d;
@@ -174,6 +177,7 @@ static WINAPI int tt_SetDIBitsToDevice(HDC hd, int x, int y, DWORD w, DWORD h, i
             pixman_region32_fini(&clip);
             if (can_unlock) gdi_end_pinned(db, hd, &need);
             else gdi_end(dc, &need);
+            present.arm(gdi_get_dc_locked(hd));
         }
         free(rle_buf); free(rle_mask);
         return d.h;
@@ -203,6 +207,7 @@ static WINAPI int tt_SetDIBitsToDevice(HDC hd, int x, int y, DWORD w, DWORD h, i
     int ox = (int)rnd(dx0), oy = (int)rnd(dy0);
     if (dc->s.layout & 1 /* LAYOUT_RTL */) ox = ox + 1 - (int)w;
     blit(dc, ox, oy, (int)w, (int)h, &si, sx, top_y, w, h, 0xCC0020, 1, false, true);
+    present.arm(gdi_get_dc_locked(hd));
     view.top = nullptr;
     return (int)lines;
 }

@@ -37,6 +37,7 @@ struct gdi_print {
 };
 
 extern "C" void *tt_gdi_shared_table_init(void);
+extern "C" uint32_t tt_gdi_held_dirty;
 
 namespace tt_gdi {
 typedef struct { UINT lopnStyle; POINT lopnWidth; COLORREF lopnColor; } LOGPEN_;
@@ -143,6 +144,18 @@ struct alignas(64) gdi_slot {
 };
 extern gdi_slot gdi_slots[GDI_MAX_HANDLES];
 extern gdi_dc *win_dc_head;
+void gdi_flush_held_dc(HDC h);
+struct gdi_held_present {
+    HDC h;
+    bool active = false;
+    explicit gdi_held_present(HDC dc) : h(dc) {}
+    void arm(const gdi_dc *dc) {
+        if (dc && dc->has_dirty && !dc->in_paint && dc->surface && dc->surface->window_surface) active = true;
+    }
+    ~gdi_held_present() { if (__builtin_expect(active, 0)) gdi_flush_held_dc(h); }
+    gdi_held_present(const gdi_held_present &) = delete;
+    gdi_held_present &operator=(const gdi_held_present &) = delete;
+};
 extern uint32_t display_bmp_handle;
 bool display_bitmap_stale_invalidate_locked();
 WINAPI void dc_fast_publish(const gdi_dc *dc);

@@ -1001,7 +1001,12 @@ static bool paint_pending(struct tt_msgq *q)
 /* bug: only the next retrieval ended the batch, and the picture of a program that loads for a second after it painted came a second late */
 void tt_user_painted(void)
 {
-    if (paint_batch && !paint_pending(my_queue())) { paint_batch = false; tt_gdi_defer(false); }
+    if (paint_batch && !paint_pending(my_queue())) {
+        paint_batch = false;
+        tt_gdi_defer(false);
+        if (__builtin_expect(__atomic_load_n(&tt_gdi_held_dirty, __ATOMIC_RELAXED) != 0, 0))
+            tt_gdi_flush_held_ms();
+    }
 }
 static bool peek(bool quit_stays, MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove, bool *hw, uint32_t qsmask, LPARAM *extra, uint16_t *in_src, bool *queued)
 {
@@ -1010,7 +1015,12 @@ static bool peek(bool quit_stays, MSG *out, HWND filter, UINT fmin, UINT fmax, b
     if (hw) *hw = hwl;
     if (r && out->message == WM_PAINT) {
         if (remove && !paint_batch) { paint_batch = true; tt_gdi_defer(true); }
-    } else if (paint_batch && (!r || !paint_pending(my_queue()))) { paint_batch = false; tt_gdi_defer(false); }
+    } else if (paint_batch && (!r || !paint_pending(my_queue()))) {
+        paint_batch = false;
+        tt_gdi_defer(false);
+        if (__builtin_expect(__atomic_load_n(&tt_gdi_held_dirty, __ATOMIC_RELAXED) != 0, 0))
+            tt_gdi_flush_held_ms();
+    }
     return r;
 }
 
@@ -1480,6 +1490,8 @@ bool tt_user_take_msg(void *m, HWND h, UINT first, UINT last)
 bool tt_user_quit_pending(void) { return __atomic_load_n(&my_queue()->quit, __ATOMIC_ACQUIRE); }
 WINAPI TT_NOSP BOOL tt_user32::tt_PeekMessageW(MSG *m, HWND h, UINT a, UINT b, UINT flags)
 {
+    if (__builtin_expect(__atomic_load_n(&tt_gdi_held_dirty, __ATOMIC_RELAXED) != 0, 0))
+        tt_gdi_flush_held_ms();
     tt_thread *me = tt_current();
     struct tt_msgq *q = me ? __atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE) : NULL;
     if (__builtin_expect(!h && q && q != &dead_queue && !paint_batch, 1)) {
@@ -1731,6 +1743,8 @@ static WINAPI __attribute__((noinline)) DWORD msg_wait_slow(DWORD n, const HANDL
 static WINAPI TT_NOSP DWORD tt_MsgWaitForMultipleObjectsEx(DWORD n, const HANDLE *hs, DWORD ms, DWORD mask, DWORD flags)
 {
     if (__builtin_expect(n > 63 || (n && !hs) || (flags & ~7u), 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return WAIT_FAILED; }   /* MAXIMUM_WAIT_OBJECTS - 1 */
+    if (__builtin_expect(__atomic_load_n(&tt_gdi_held_dirty, __ATOMIC_RELAXED) != 0, 0))
+        tt_gdi_flush_held_ms();
     tt_thread *me = tt_current();
     struct tt_msgq *q = me ? __atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE) : NULL;
     if (__builtin_expect(n == 0 && ms == 0 && q && q != &dead_queue && !(flags & 3u /* MWMO_WAITALL | MWMO_ALERTABLE */) &&

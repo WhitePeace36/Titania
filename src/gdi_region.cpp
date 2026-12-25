@@ -1181,6 +1181,7 @@ static WINAPI TT_NOSP HDC tt_GetDCEx(HWND h, HGDIOBJ clip, DWORD flags)
         get_dc_ex_apply_clip(h_dc, clip, flags);
     return h_dc;
 }
+static void refresh_held_dirty_locked(void);
 static WINAPI __attribute__((noinline)) int release_dc_impl(HWND hwnd, HDC h)
 {
     (void)hwnd;
@@ -1196,7 +1197,9 @@ static WINAPI __attribute__((noinline)) int release_dc_impl(HWND hwnd, HDC h)
             recorder = dc && dc->type == G_ENHMETADC;
         }
         if (!dc) return 0;
+        bool was_dirty = dc->has_dirty;
         collect_present_locked(dc, jobs);
+        if (was_dirty) refresh_held_dirty_locked();
         if (dc->kind == 1 || dc->kind == 2) {   /* memory DCs are deleted with DeleteDC */
             bool is_own = dc->owner_kind != 0;
             if (is_own) {
@@ -1347,9 +1350,42 @@ static WINAPI BOOL tt_GdiFlush(void)
     {
         gdi_guard g;
         for (gdi_dc *dc = win_dc_head; dc; dc = dc->win_dc_next) collect_present_locked(dc, jobs);
+        __atomic_store_n(&tt_gdi_held_dirty, 0u, __ATOMIC_RELEASE);
     }
     dispatch_presents(jobs);
     return TRUE;
+}
+static void refresh_held_dirty_locked(void)
+{
+    if (!__atomic_load_n(&tt_gdi_held_dirty, __ATOMIC_RELAXED)) return;
+    for (gdi_dc *d = win_dc_head; d; d = d->win_dc_next)
+        if (d->has_dirty && !d->in_paint && d->surface && d->surface->window_surface) return;
+    __atomic_store_n(&tt_gdi_held_dirty, 0u, __ATOMIC_RELEASE);
+}
+void tt_gdi::gdi_flush_held_dc(HDC h)
+{
+    if (defer_depth > 0 || tt_gdi_lock_depth() != 0) return;
+    std::vector<pending_present> jobs;
+    {
+        gdi_guard g;
+        gdi_dc *dc = gdi_get_dc(h);
+        if (!dc || !dc->has_dirty || dc->in_paint) return;
+        collect_present_locked(dc, jobs);
+        refresh_held_dirty_locked();
+    }
+    dispatch_presents(jobs);
+}
+extern "C" WINAPI __attribute__((noinline, cold)) void tt_gdi_flush_held_ms(void)
+{
+    if (defer_depth > 0 || tt_gdi_lock_depth() != 0) return;
+    std::vector<pending_present> jobs;
+    {
+        gdi_guard g;
+        for (gdi_dc *dc = win_dc_head; dc; dc = dc->win_dc_next)
+            if (dc->has_dirty && !dc->in_paint) collect_present_locked(dc, jobs);
+        __atomic_store_n(&tt_gdi_held_dirty, 0u, __ATOMIC_RELEASE);
+    }
+    dispatch_presents(jobs);
 }
 static __thread DWORD gdi_batch_limit = 20;
 static WINAPI DWORD tt_GdiGetBatchLimit(void) { return gdi_batch_limit; }

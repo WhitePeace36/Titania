@@ -11,6 +11,7 @@
 static std::unordered_map<HDC, tt_page_metrics> dc_ref_print_metrics;
 static std::unordered_map<const gdi_dc *, std::vector<gdi_path>> dc_saved_paths;
 gdi_dc *tt_gdi::win_dc_head = nullptr;
+extern "C" uint32_t tt_gdi_held_dirty = 0;
 extern "C" bool tt_gdi_is_own_dc(HDC h);
 RECT tt_user_monitor_rect(int i);   /* user32.cpp */
 #ifndef TT_NOSP
@@ -1511,9 +1512,16 @@ void gdi_mark_dirty(gdi_dc *dc, int x0, int y0, int x1, int y1)
     }
     if (lx0 >= lx1 || ly0 >= ly1) return;
     x0 = (int)lx0; y0 = (int)ly0; x1 = (int)lx1; y1 = (int)ly1;
-    if (!dc->has_dirty) { dc->dirty = { x0, y0, x1, y1 }; dc->has_dirty = true; return; }
+    if (!dc->has_dirty) {
+        dc->dirty = { x0, y0, x1, y1 };
+        dc->has_dirty = true;
+        if (!dc->in_paint) __atomic_store_n(&tt_gdi_held_dirty, 1u, __ATOMIC_RELEASE);
+        return;
+    }
     dc->dirty.left = std::min<LONG>(dc->dirty.left, x0); dc->dirty.top = std::min<LONG>(dc->dirty.top, y0);
     dc->dirty.right = std::max<LONG>(dc->dirty.right, x1); dc->dirty.bottom = std::max<LONG>(dc->dirty.bottom, y1);
+    if (!dc->in_paint && !__atomic_load_n(&tt_gdi_held_dirty, __ATOMIC_RELAXED))
+        __atomic_store_n(&tt_gdi_held_dirty, 1u, __ATOMIC_RELEASE);
 }
 void gdi_clip_region(gdi_dc *dc, pixman_region32_t *out, bool clip_to_surface)
 {

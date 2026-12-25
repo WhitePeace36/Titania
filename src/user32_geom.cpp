@@ -2619,12 +2619,18 @@ bool tt_window_update_region(HWND h, pixman_region32_t *out, bool erase)
 }
 /* SetWindowPos/ShowWindow showing a window: WM_NCPAINT and WM_ERASEBKGND now (the window itself; children paint via WM_PAINT) */
 void tt_user32::erase_now(HWND h) { update_now(tt_window_get(h), RDW_ERASENOW_ | RDW_NOCHILDREN_); }
+static void defer_end_and_flush(void *)
+{
+    tt_gdi_defer(false);
+    if (__builtin_expect(__atomic_load_n(&tt_gdi_held_dirty, __ATOMIC_RELAXED) != 0, 0))
+        tt_gdi_flush_held_ms();
+}
 static void update_now_batched(tt_window *w, UINT f)
 {
-    tt::UnwindUndo on_unwind(nullptr, [](void *) { tt_gdi_defer(false); });   /* a jump out of WM_PAINT: nothing the thread drew later appeared */
+    tt::UnwindUndo on_unwind(nullptr, defer_end_and_flush);   /* a jump out of WM_PAINT: nothing the thread drew later appeared */
     tt_gdi_defer(true);
     update_now(w, f);
-    tt_gdi_defer(false);
+    defer_end_and_flush(nullptr);
 }
 static WINAPI BOOL tt_UpdateWindow(HWND h)
 {

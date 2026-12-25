@@ -13690,3 +13690,13 @@ src/normaliz.cpp                     ^test_h13_w11a3_misc_nt_1440\b
 src/profile.cpp                      ^test_h13_w11a3_misc_nt_1440\b
 src/rtl.cpp                          ^test_h13_w11a3_misc_nt_1440\b
 tests/test_h13_w11a3_misc_nt_1440.c  ^test_h13_w11a3_misc_nt_1440\b
+# test_bodycam_gdi_present_1440: Bodycam P0 held window-DC (GetDC/CS_OWNDC) GDI presentation
+src/gdi_dc.cpp                       ^test_bodycam_gdi_present_1440\b
+src/gdi_blit.cpp                     ^test_bodycam_gdi_present_1440\b
+src/gdi_misc.cpp                     ^test_bodycam_gdi_present_1440\b
+src/gdi_region.cpp                   ^test_bodycam_gdi_present_1440\b
+src/gdi_internal.h                   ^test_bodycam_gdi_present_1440\b
+src/user32_msg.cpp                   ^test_bodycam_gdi_present_1440\b
+src/user32_geom.cpp                  ^test_bodycam_gdi_present_1440\b
+src/user32_internal.h                ^test_bodycam_gdi_present_1440\b
+tests/test_bodycam_gdi_present_1440.c ^test_bodycam_gdi_present_1440\b

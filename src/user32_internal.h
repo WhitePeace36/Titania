@@ -294,6 +294,8 @@ extern pthread_mutex_t tt_wrgn_lock;
 extern void tt_gl_window_destroyed(HWND, bool);
 extern void tt_gdi_window_destroyed(tt_window *);
 extern bool tt_gdi_erase_background(HWND, HDC);
+extern "C" uint32_t tt_gdi_held_dirty;
+extern "C" WINAPI __attribute__((noinline, cold)) void tt_gdi_flush_held_ms(void);
 extern HCURSOR tt_set_cursor_internal(HCURSOR c, bool reapply = false, bool sync_thread = true);
 extern bool tt_vk_window_has_wayland_surface(HWND);
 extern void tt_vk_window_minimized(void);   /* vulkan.cpp: after every change of tt_window::minimized */
