@@ -1,5 +1,6 @@
 #pragma once
 #include "titania.h"
+#include "fd_io.h"
 #include "flock_ns.h"
 #include "guid.h"
 #include <errno.h>
@@ -58,7 +59,8 @@ static inline bool tt_efi_read_var(const char *name, const void *guid16, std::ve
     struct G16_ { uint8_t b[16]; } g16;
     memcpy(&g16, guid16, 16);
     std::string path = std::string(tt_efi_root()) + "/efivars/" + name + "-" + tt_guid_format_a(g16, false, false);
-    int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    int fd;
+    do { fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
         if (errno_out) *errno_out = errno;
         return false;
@@ -109,11 +111,14 @@ inline uint32_t tt_efi_secureboot_read(bool *known)
         0x61, 0xdf, 0xe4, 0x8b, 0xca, 0x93, 0xd2, 0x11,
         0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c
     };
-    if (const char *t = tt_efi_test_root())
-        if (int fd = open((std::string(t) + "/reads").c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600); fd >= 0) {
-            if (write(fd, "r", 1) != 1) { /* the test sees it */ }
+    if (const char *t = tt_efi_test_root()) {
+        int fd;
+        do { fd = open((std::string(t) + "/reads").c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600); } while (fd < 0 && errno == EINTR);
+        if (fd >= 0) {
+            (void)tt_write_all_fd(fd, "r", 1); /* the test sees it */
             close(fd);
         }
+    }
     std::vector<uint8_t> val;
     *known = tt_efi_read_var("SecureBoot", k_efi_global_guid, val, nullptr, 16) && !val.empty();
     return *known && val[0] != 0 ? 1u : 0u;
@@ -125,11 +130,11 @@ inline uint32_t tt_efi_secureboot_shared(void)
 {
     bool known;
     char boot[40] = "", line[64];
-    if (int fd = open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC); fd >= 0) {
-        ssize_t n;
-        do n = read(fd, boot, 36); while (n < 0 && errno == EINTR);
-        close(fd);
-        if (n != 36) boot[0] = 0;
+    int bfd;
+    do { bfd = open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC); } while (bfd < 0 && errno == EINTR);
+    if (bfd >= 0) {
+        if (!tt_read_all_fd(bfd, boot, 36)) boot[0] = 0;
+        close(bfd);
     }
     const char *dir = tt_rt_dir();
     if (!boot[0] || !dir[0]) return tt_efi_secureboot_read(&known);
@@ -142,7 +147,8 @@ inline uint32_t tt_efi_secureboot_shared(void)
     };
     /* O_NONBLOCK: a FIFO there must not stop the start */
     auto open_file = [&](int flags) {
-        int fd = open(path.c_str(), flags | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+        int fd;
+        do { fd = open(path.c_str(), flags | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600); } while (fd < 0 && errno == EINTR);
         struct stat st;
         if (fd >= 0 && (fstat(fd, &st) || !S_ISREG(st.st_mode))) { close(fd); fd = -1; }
         return fd;
@@ -165,7 +171,8 @@ inline uint32_t tt_efi_secureboot_shared(void)
         v = (int)tt_efi_secureboot_read(&known);
         snprintf(line, sizeof line, "%s %d\n", boot, v);
         /* emptied first: a reader sees nothing, zeros or the whole line (tt_fd_fill: a write alone may take a huge page) */
-        if (known && (ftruncate(fd, 0) || !tt_fd_fill(fd, 39) || pwrite(fd, line, 39, 0) != 39) && ftruncate(fd, 0)) { /* read again next time */ }
+        auto trunc0 = [&]() { int r; do { r = ftruncate(fd, 0); } while (r < 0 && errno == EINTR); return r; };
+        if (known && (trunc0() || !tt_fd_fill(fd, 39) || !tt_pwrite_all(fd, line, 39, 0)) && trunc0()) { /* read again next time */ }
     }
     tt_flock_close_ns(fd);
     return (uint32_t)v;

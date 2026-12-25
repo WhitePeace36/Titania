@@ -11,6 +11,7 @@
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/locked_copy.h"
 #include "util/win_path.h"
@@ -3328,8 +3329,10 @@ static WINAPI void tt_SHGetSetSettings(SHELLSTATE_u32 *lpss, DWORD dwMask, BOOL 
 
 static WINAPI HRESULT tt_SHGetSetFolderCustomSettings(SHFOLDERCUSTOMSETTINGS_u32 *pfcs, const WCHAR *pszPath, DWORD dwReadWrite)
 {
-    if (!pfcs || !pszPath || !tt_mem_readable(pfcs, sizeof(DWORD))) return E_INVALIDARG;
-    if (pfcs->dwSize < sizeof(SHFOLDERCUSTOMSETTINGS_u32) || !tt_mem_writable(pfcs, sizeof(SHFOLDERCUSTOMSETTINGS_u32)))
+    if (!pfcs || !pszPath) return E_INVALIDARG;
+    SHFOLDERCUSTOMSETTINGS_u32 fcs = {};
+    if (!tt_peek_copy(&fcs, pfcs, sizeof(fcs)) || fcs.dwSize < sizeof(SHFOLDERCUSTOMSETTINGS_u32) ||
+        !tt_mem_writable(pfcs, sizeof(SHFOLDERCUSTOMSETTINGS_u32)))
         return E_INVALIDARG;
     if (dwReadWrite == 0 || (dwReadWrite & ~0x00000003u) != 0) return E_INVALIDARG;
     wstr dir;
@@ -3343,19 +3346,19 @@ static WINAPI HRESULT tt_SHGetSetFolderCustomSettings(SHFOLDERCUSTOMSETTINGS_u32
     if (!wpps || !gpps) return E_FAIL;
 
     if (dwReadWrite & 0x00000002 /* FCS_FORCEWRITE; FCS_WRITE = FCS_READ|FCS_FORCEWRITE */) {
-        if ((pfcs->dwMask & 0x00000010 /* FCSM_ICONFILE */) && pfcs->pszIconFile) {
+        if ((fcs.dwMask & 0x00000010 /* FCSM_ICONFILE */) && fcs.pszIconFile) {
             wstr icon;
-            if (safe_read_w(pfcs->pszIconFile, icon)) {
+            if (safe_read_w(fcs.pszIconFile, icon)) {
                 char ibuf[32];
-                snprintf(ibuf, sizeof(ibuf), ",%d", pfcs->iIconIndex);
+                snprintf(ibuf, sizeof(ibuf), ",%d", fcs.iIconIndex);
                 wstr val = icon;
                 for (char *c = ibuf; *c; c++) val.push_back((WCHAR)(unsigned char)*c);
                 wpps((const WCHAR *)u".ShellClassInfo", (const WCHAR *)u"IconResource", val.c_str(), ini.c_str());
             }
         }
-        if ((pfcs->dwMask & 0x00000004 /* FCSM_INFOTIP */) && pfcs->pszInfoTip) {
+        if ((fcs.dwMask & 0x00000004 /* FCSM_INFOTIP */) && fcs.pszInfoTip) {
             wstr tip;
-            if (safe_read_w(pfcs->pszInfoTip, tip))
+            if (safe_read_w(fcs.pszInfoTip, tip))
                 wpps((const WCHAR *)u".ShellClassInfo", (const WCHAR *)u"InfoTip", tip.c_str(), ini.c_str());
         }
         return S_OK;
@@ -3363,11 +3366,13 @@ static WINAPI HRESULT tt_SHGetSetFolderCustomSettings(SHFOLDERCUSTOMSETTINGS_u32
 
     /* FCS_READ (0x00000001) */
     size_t icon_bytes = 0, tip_bytes = 0;
-    if ((pfcs->dwMask & 0x00000010) && pfcs->pszIconFile && pfcs->cchIconFile &&
-        tt::checked_mul((size_t)pfcs->cchIconFile, sizeof(WCHAR), &icon_bytes) &&
-        tt_mem_writable(pfcs->pszIconFile, icon_bytes)) {
+    if ((fcs.dwMask & 0x00000010) && fcs.pszIconFile && fcs.cchIconFile &&
+        tt::checked_mul((size_t)fcs.cchIconFile, sizeof(WCHAR), &icon_bytes) &&
+        tt_mem_writable(fcs.pszIconFile, icon_bytes)) {
         WCHAR buf[520] = { 0 };
         DWORD n = gpps((const WCHAR *)u".ShellClassInfo", (const WCHAR *)u"IconResource", (const WCHAR *)u"", buf, 520, ini.c_str());
+        int icon_idx = 0;
+        const WCHAR nul = 0;
         if (n > 0) {
             wstr s(buf, n);
             size_t comma = s.rfind(u',');
@@ -3375,22 +3380,20 @@ static WINAPI HRESULT tt_SHGetSetFolderCustomSettings(SHFOLDERCUSTOMSETTINGS_u32
             if (comma != wstr::npos) {
                 std::string ns;
                 for (size_t i = comma + 1; i < s.size(); i++) ns.push_back((char)s[i]);
-                pfcs->iIconIndex = atoi(ns.c_str());
-            } else {
-                pfcs->iIconIndex = 0;
+                icon_idx = atoi(ns.c_str());
             }
-            size_t cp = file.size() < pfcs->cchIconFile - 1 ? file.size() : pfcs->cchIconFile - 1;
-            memcpy(pfcs->pszIconFile, file.c_str(), cp * sizeof(WCHAR));
-            pfcs->pszIconFile[cp] = 0;
+            size_t cp = file.size() < (size_t)fcs.cchIconFile - 1 ? file.size() : (size_t)fcs.cchIconFile - 1;
+            if (cp) (void)tt_poke_copy(fcs.pszIconFile, file.c_str(), cp * sizeof(WCHAR));
+            (void)tt_poke_copy(fcs.pszIconFile + cp, &nul, sizeof(nul));
         } else {
-            pfcs->pszIconFile[0] = 0;
-            pfcs->iIconIndex = 0;
+            (void)tt_poke_copy(fcs.pszIconFile, &nul, sizeof(nul));
         }
+        (void)tt_poke(&pfcs->iIconIndex, icon_idx);
     }
-    if ((pfcs->dwMask & 0x00000004) && pfcs->pszInfoTip && pfcs->cchInfoTip &&
-        tt::checked_mul((size_t)pfcs->cchInfoTip, sizeof(WCHAR), &tip_bytes) &&
-        tt_mem_writable(pfcs->pszInfoTip, tip_bytes)) {
-        gpps((const WCHAR *)u".ShellClassInfo", (const WCHAR *)u"InfoTip", (const WCHAR *)u"", pfcs->pszInfoTip, pfcs->cchInfoTip, ini.c_str());
+    if ((fcs.dwMask & 0x00000004) && fcs.pszInfoTip && fcs.cchInfoTip &&
+        tt::checked_mul((size_t)fcs.cchInfoTip, sizeof(WCHAR), &tip_bytes) &&
+        tt_mem_writable(fcs.pszInfoTip, tip_bytes)) {
+        gpps((const WCHAR *)u".ShellClassInfo", (const WCHAR *)u"InfoTip", (const WCHAR *)u"", fcs.pszInfoTip, fcs.cchInfoTip, ini.c_str());
     }
     return S_OK;
 }

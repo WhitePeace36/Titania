@@ -140,11 +140,23 @@ static __attribute__((noinline)) int file_dyn_wt_sync(tt_object *o, int fd)
 {
     return file_is_dyn_wt_slow(o) ? tt_fd_sync(fd, true) : 0;
 }
+static inline int open_eintr(const char *path, int of, mode_t mode = 0)
+{
+    int fd;
+    do { fd = open(path, of | O_CLOEXEC, mode); } while (fd < 0 && errno == EINTR);
+    return fd;
+}
+static inline int ftruncate_eintr(int fd, off_t len)
+{
+    int r;
+    do { r = ftruncate(fd, len); } while (r < 0 && errno == EINTR);
+    return r;
+}
 static int open_maybe_dsync(const char *path, int of, mode_t mode)
 {
-    int fd = open(path, of | O_CLOEXEC, mode);
+    int fd = open_eintr(path, of | O_CLOEXEC, mode);
     if (__builtin_expect(fd < 0 && errno == EINVAL && (of & O_DSYNC), 0))
-        fd = open(path, (of & ~O_DSYNC) | O_CLOEXEC, mode);
+        fd = open_eintr(path, (of & ~O_DSYNC) | O_CLOEXEC, mode);
     return fd;
 }
 /* what FileModeInformation shows of the FILE_FLAG_* an object was opened with, whatever it is (a directory, a link, a
@@ -283,7 +295,7 @@ void tt_file_object_destroy(tt_object *o)
                 __atomic_store_n(&std_host_twin[i], (tt_object *)nullptr, __ATOMIC_RELAXED);
                 struct stat a, b;
                 int n = !fstat(o->u.file.fd, &a) && !fstat(i, &b) && a.st_dev == b.st_dev && a.st_ino == b.st_ino
-                        ? open("/dev/null", O_RDWR | O_CLOEXEC) : -1;
+                        ? open_eintr("/dev/null", O_RDWR | O_CLOEXEC) : -1;
                 if (n >= 0) { dup2(n, i); close(n); }
             }
         extern void tt_pipe_release(tt_object *o);
@@ -587,7 +599,7 @@ static HANDLE open_link(const char *up, DWORD rights, DWORD granted, DWORD share
     else if (disp != OPEN_EXISTING && disp != OPEN_ALWAYS) e = disp > TRUNCATE_EXISTING || disp == 0 ? ERROR_INVALID_PARAMETER : ERROR_ACCESS_DENIED;
     else if (dir && !(flags & FILE_FLAG_BACKUP_SEMANTICS)) e = ERROR_ACCESS_DENIED;
     if (e) { tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
-    int fd = open(up, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    int fd = open_eintr(up, O_PATH | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) { tt_set_last_error(tt_path_error(up, errno)); return INVALID_HANDLE_VALUE; }
     struct stat ls;
     if (fstat(fd, &ls) || !S_ISLNK(ls.st_mode)) { close(fd); tt_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }   /* replaced meanwhile */
@@ -797,7 +809,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         return INVALID_HANDLE_VALUE;
     }
     if (!strcasecmp(wpath, "\\\\.\\NUL") || !strcasecmp(wpath, "\\\\?\\NUL")) {
-        int fd = open("/dev/null", O_RDWR | O_CLOEXEC);
+        int fd = open_eintr("/dev/null", O_RDWR | O_CLOEXEC);
         if (fd < 0) { set_file_win_err(tt_errno_to_win(errno)); return INVALID_HANDLE_VALUE; }
         tt_object *o = file_obj(fd, NULL);
         if (!o) { set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017); return INVALID_HANDLE_VALUE; }
@@ -929,7 +941,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
             }
             if (no_new && errno == ENOENT) { free(up); return not_made(base_up); }
             if (errno == ENOENT) {
-                int bfd = open(base_up, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0644);
+                int bfd = open_eintr(base_up, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0644);
                 if (bfd >= 0) {
                     close(bfd);
                     extern void tt_ci_cache_invalidate_dir(const char *unix_path);
@@ -1169,7 +1181,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         if (!(flags & FILE_FLAG_BACKUP_SEMANTICS)) { free(up); set_file_err(ERROR_ACCESS_DENIED, (NTSTATUS)0xC00000BA); return INVALID_HANDLE_VALUE; }
         if (!created_dir && (disp == CREATE_NEW || disp == CREATE_ALWAYS)) { free(up); set_file_err(ERROR_FILE_EXISTS, (NTSTATUS)0xC0000035); return INVALID_HANDLE_VALUE; }
         if (disp == TRUNCATE_EXISTING) { free(up); set_file_err(ERROR_INVALID_PARAMETER, (NTSTATUS)0xC000000D); return INVALID_HANDLE_VALUE; }
-        int fd = open(up, O_RDONLY | O_DIRECTORY | O_CLOEXEC | (of & O_NOFOLLOW));
+        int fd = open_eintr(up, O_RDONLY | O_DIRECTORY | O_CLOEXEC | (of & O_NOFOLLOW));
         if (fd < 0 && (of & O_NOFOLLOW) && (errno == ELOOP || errno == ENOTDIR)) { free(up); set_file_err(4395 /* ERROR_REPARSE_POINT_ENCOUNTERED */, (NTSTATUS)0xC000050B); return INVALID_HANDLE_VALUE; }
         if (fd < 0) { set_file_win_err(tt_errno_to_win(errno)); free(up); return INVALID_HANDLE_VALUE; }
         struct stat dfst{};
@@ -1255,7 +1267,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         }
     }
     if (fd < 0 && errno == EACCES && !rd && !wr && !truncate && !(of & O_CREAT)) {
-        fd = open(up, (of & ~(O_ACCMODE | O_DSYNC)) | O_PATH, 0644);   /* attributes-only access to an unreadable file */
+        fd = open_eintr(up, (of & ~(O_ACCMODE | O_DSYNC)) | O_PATH, 0644);   /* attributes-only access to an unreadable file */
         if (fd >= 0 && max_allow) {
             rights &= ~0x00000117u;
             granted &= ~0x00000117u;
@@ -1510,7 +1522,7 @@ HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWO
             if (as_dir && !(flags & FILE_FLAG_BACKUP_SEMANTICS)) {
                 tt_set_last_error(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE;
             }
-            int fd = open(up, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+            int fd = open_eintr(up, O_PATH | O_NOFOLLOW | O_CLOEXEC);
             if (fd < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
             struct stat ns;
             if (fstat(fd, &ns) || ns.st_dev != dev || ns.st_ino != ino || !S_ISLNK(ns.st_mode)) {
@@ -1532,7 +1544,7 @@ HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWO
         }
     }
     if (S_ISDIR(st.st_mode)) {
-        int fd = open(up, O_RDONLY | O_DIRECTORY | O_CLOEXEC | (follow_root ? 0 : O_NOFOLLOW));
+        int fd = open_eintr(up, O_RDONLY | O_DIRECTORY | O_CLOEXEC | (follow_root ? 0 : O_NOFOLLOW));
         if (fd < 0) {
             tt_set_last_error(errno == ENOENT || errno == ELOOP || errno == ENOTDIR ? ERROR_INVALID_PARAMETER : tt_errno_to_win(errno));
             return INVALID_HANDLE_VALUE;
@@ -1570,7 +1582,7 @@ HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWO
         if (fd >= 0) { rights &= ~0x00000116u; granted &= ~0x00000116u; }
     }
     if (fd < 0 && errno == EACCES && !rd && !wr) {
-        fd = open(up, (of & ~(O_ACCMODE | O_DSYNC)) | O_PATH, 0644);
+        fd = open_eintr(up, (of & ~(O_ACCMODE | O_DSYNC)) | O_PATH, 0644);
         if (fd >= 0 && max_allow) { rights &= ~0x00000117u; granted &= ~0x00000117u; }
     }
     if (fd < 0) {
@@ -1874,6 +1886,7 @@ static ssize_t console_write(int fd, const void *buf, DWORD n)
         for (size_t off = 0; off < u.size();) {
             ssize_t r = write(fd, u.data() + off, u.size() - off);
             if (r < 0) { if (errno == EINTR) continue; return -1; }
+            if (r == 0) { errno = EIO; return -1; }
             off += (size_t)r;
         }
         done += chunk;
@@ -3024,7 +3037,7 @@ static DWORD compressed_size(const char *path, DWORD *hi)
     bool ok = u && !stat(u, &st);
     int64_t n = ok && !S_ISDIR(st.st_mode) ? st.st_size : 0;
     if (ok && S_ISREG(st.st_mode)) {
-        int fd = open(u, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        int fd = open_eintr(u, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         int64_t a = fd >= 0 ? tt_sparse_allocated(fd) : -1;
         if (fd >= 0) close(fd);
         if (a >= 0) n = a;
@@ -3366,7 +3379,7 @@ static WINAPI BOOL tt_SetEndOfFile(HANDLE h)
             return FALSE;
         }
     }
-    if (DWORD e = shorter ? tt_share_cut(fd, st, pos) : ftruncate(fd, pos) ? tt_errno_to_win(errno) : 0) { tt_set_last_error(e); return FALSE; }
+    if (DWORD e = shorter ? tt_share_cut(fd, st, pos) : ftruncate_eintr(fd, pos) ? tt_errno_to_win(errno) : 0) { tt_set_last_error(e); return FALSE; }
     if (have_st) {
         extern void tt_vdl_note_eof(dev_t dev, ino_t ino, LONGLONG prev_size, LONGLONG new_size);
         tt_vdl_note_eof(st.st_dev, st.st_ino, (LONGLONG)st.st_size, (LONGLONG)pos);

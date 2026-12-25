@@ -332,11 +332,17 @@ bool tt_any_stream(const char *base, bool (*fn)(const char *path))
  * left. shortcut: the empty file has another file id and creation time, and another hard link of src keeps the data; NTFS keeps both and changes the file
  * for all its names (RH-34). Without RENAME_EXCHANGE src is missing between two renames (a kill there leaves the data as "to" and the empty file as
  * <src>.wine). */
+static inline int open_eintr(const char *p, int fl, mode_t m = 0)
+{
+    int fd;
+    do { fd = open(p, fl | O_CLOEXEC, m); } while (fd < 0 && errno == EINTR);
+    return fd;
+}
 static int main_to_stream(const char *src, const struct stat &st, const char *to)
 {
-    int in = open(src, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    int in = tt_open_regular_ro(src, nullptr, /*nofollow=*/true);
     if (in < 0) return -1;
-    tt::ScopedFlockFd file(open(to, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
+    tt::ScopedFlockFd file(open_eintr(to, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
     const int out = file.fd();
     int e = out < 0 ? errno : 0;
     struct stat now;
@@ -372,7 +378,7 @@ static int main_to_stream(const char *src, const struct stat &st, const char *to
 static bool clear_stream(const char *to, bool replace)
 {
     extern DWORD tt_share_check(dev_t dev, ino_t ino, DWORD access, DWORD share);   /* share.cpp */
-    tt::ScopedFlockFd f(open(to, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC));
+    tt::ScopedFlockFd f(tt_open_regular_ro(to, nullptr, /*nofollow=*/true));
     struct stat a, b;
     if (f.fd() < 0 || (f.lock(LOCK_EX | LOCK_NB) && errno == EWOULDBLOCK) || fstat(f.fd(), &a) || lstat(to, &b) || a.st_dev != b.st_dev || a.st_ino != b.st_ino) return false;
     const bool left = f.locked() && fgetxattr(f.fd(), LEFT_XATTR, nullptr, 0) >= 0;
@@ -1320,9 +1326,9 @@ static_assert(offsetof(copy2_message, v) == 16 + 2 * sizeof(void *) && sizeof(co
  * deleted), a move is refused; when that hurts, streams need a store outside of the file's name */
 static int new_stream(const char *path, bool move, DWORD *err)
 {
-    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644), e = errno;   /* (tt_ads_sidecar_ours changes errno: bug, DATA LOSS) */
+    int fd = open_eintr(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644), e = errno;   /* (tt_ads_sidecar_ours changes errno: bug, DATA LOSS) */
     if (fd < 0 && e == EEXIST && tt_ads_sidecar_ours(path) && !unlink(path))   /* left by a file that is gone */
-        fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644), e = errno;
+        fd = open_eintr(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644), e = errno;
     if (fd < 0) { *err = (move ? e != EINVAL && e != ENOTSUP : e == ENOSPC || e == EDQUOT || e == EIO) ? tt_errno_to_win(e) : 0; return -1; }
     if (tt_set_mark(fd, "user.titania.ads")) *err = tt_errno_to_win(errno);
     if (!*err && tt_ads_sidecar_ours(path)) return fd;
@@ -1469,7 +1475,7 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_calls call
         int in = st->s->u.file.fd, w = out;
         if (k) {
             if (k == 1 && tt_set_mark(out, TT_STREAMS_XATTR)) { err = tt_errno_to_win(errno); break; }
-            if ((in = open(st->parts[k].from.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC)) < 0) { if (errno == ENOENT && !call.sync) continue; err = tt_errno_to_win(errno); break; }
+            if ((in = tt_open_regular_ro(st->parts[k].from.c_str(), nullptr, /*nofollow=*/true)) < 0) { if (errno == ENOENT && !call.sync) continue; err = tt_errno_to_win(errno); break; }
             if ((w = new_stream((st->ubp + st->parts[k].stream).c_str(), call.sync, &err)) < 0) { close(in); continue; }
             tt_nosuspend_enter(); st->ads_in = in; st->ads_w = w; tt_nosuspend_leave();
         }

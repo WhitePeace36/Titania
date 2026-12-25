@@ -43,6 +43,26 @@
 #include "util/readdir.h"
 #include "util/share_hold.h"
 #include "util/share_map.h"
+#include <new>
+
+static inline int open_eintr(const char *p, int fl, mode_t m = 0)
+{
+    int fd;
+    do { fd = open(p, fl | O_CLOEXEC, m); } while (fd < 0 && errno == EINTR);
+    return fd;
+}
+static inline int openat_eintr(int dfd, const char *p, int fl, mode_t m = 0)
+{
+    int fd;
+    do { fd = openat(dfd, p, fl | O_CLOEXEC, m); } while (fd < 0 && errno == EINTR);
+    return fd;
+}
+static inline int ftruncate_eintr(int fd, off_t len)
+{
+    int r;
+    do { r = ftruncate(fd, len); } while (r < 0 && errno == EINTR);
+    return r;
+}
 #include "util/keep_errno.h"
 #include "util/run_dir.h"
 #include "util/fnv1a.h"
@@ -293,7 +313,7 @@ bool other_schemes(int hint)
         unsigned long long a, b;
         int end = 0;
         if (sscanf(e->d_name, "%llx-%llx%n", &a, &b, &end) != 2 || e->d_name[end]) continue;
-        const int fd = openat(dirfd(d), e->d_name, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+        const int fd = openat_eintr(dirfd(d), e->d_name, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
         r = fd >= 0 && others_range(fd, 0, 0 /* whole file */);
         if (fd >= 0) close(fd);
     }
@@ -310,7 +330,7 @@ void init_lock_dir(void)
         char sub[PATH_MAX + 32];
         if ((size_t)snprintf(sub, sizeof sub, "%s/doc", lock_dir) < sizeof sub) (void)mkdir(sub, 0700);
         if ((size_t)snprintf(sub, sizeof sub, "%s/lnk", lock_dir) < sizeof sub) (void)mkdir(sub, 0700);
-        int fd = open(hp, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+        int fd = open_eintr(hp, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
         if (fd >= 0) {
             struct stat hst;
             if (tt_fd_fill(fd, 4096) && !fstat(fd, &hst) && S_ISREG(hst.st_mode) &&
@@ -362,6 +382,12 @@ int open_lock_file(dev_t dev, ino_t ino)
     snprintf(p, sizeof p, "%s/locks-%llx-%02x", dir_path(), (unsigned long long)dev, (unsigned)((uint64_t)ino % LOCK_FILES));
     return open(p, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 01600);   /* (sticky: kept by those who tidy up runtime directories) */
 }
+int open_lock_file_eintr(dev_t dev, ino_t ino)
+{
+    int fd;
+    do { fd = open_lock_file(dev, ino); } while (fd < 0 && errno == EINTR);
+    return fd;
+}
 off_t lock_place(ino_t ino) { return (off_t)((uint64_t)ino / LOCK_FILES * SLOT); }
 static_assert(sizeof(off_t) == 8 && 2 * SLOT <= LOCK_FILES, "every inode number has a place below 2^63");
 /* this process' descriptor of it, opened by the first who needs it; -1: none can be made */
@@ -371,13 +397,14 @@ int lock_file(dev_t dev, ino_t ino)
     for (;;) {
         for (d = head; d && d->dev != dev; d = d->next) {}
         if (d) break;
-        d = new dev_locks{ dev, head, {} };
+        d = new (std::nothrow) dev_locks{ dev, head, {} };
+        if (!d) return -1;
         if (__atomic_compare_exchange_n(&locks_head, &head, d, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) break;
         delete d;
     }
     int *slot = &d->fd1[(uint64_t)ino % LOCK_FILES], have = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
     if (__builtin_expect(have, 1)) return have - 1;
-    const int fd = open_lock_file(dev, ino);
+    const int fd = open_lock_file_eintr(dev, ino);
     if (fd < 0) return -1;
     if (__atomic_compare_exchange_n(slot, &have, fd + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return fd;
     close(fd);
@@ -460,7 +487,7 @@ bool file_statx(int dirfd, const char *path, int flags, struct statx *x, uint64_
 }
 bool canon_path_of(const char *p, std::string *out)
 {
-    const int f = open(p, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    const int f = open_eintr(p, O_PATH | O_NOFOLLOW | O_CLOEXEC);
     if (f < 0) return false;
     const bool ok = tt_fd_path(f, out);
     close(f);
@@ -470,14 +497,14 @@ bool canon_path_matching(const char *p, dev_t dev, ino_t ino, std::string *out)
 {
     if (!p || !*p) return false;
     struct stat st;
-    int f = open(p, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    int f = open_eintr(p, O_PATH | O_NOFOLLOW | O_CLOEXEC);
     if (f >= 0 && !fstat(f, &st) && st.st_dev == dev && st.st_ino == ino) {
         const bool ok = tt_fd_path(f, out);
         close(f);
         return ok;
     }
     if (f >= 0) close(f);
-    f = open(p, O_PATH | O_CLOEXEC);
+    f = open_eintr(p, O_PATH | O_CLOEXEC);
     if (f < 0) return false;
     const bool ok = !fstat(f, &st) && st.st_dev == dev && st.st_ino == ino && tt_fd_path(f, out);
     close(f);
@@ -492,7 +519,7 @@ bool doc_same(dev_t dev, ino_t ino, const std::string &path, uint64_t birth, uin
     if (leaf == std::string::npos || (!birth && !allow_no_birth)) return false;
     if (check_ctime && !changed) return false;
     const std::string in = leaf ? path.substr(0, leaf) : "/";
-    const int folder = open(in.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+    const int folder = open_eintr(in.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
     if (folder < 0) return false;
     std::string dir;
     struct statx x;
@@ -840,7 +867,10 @@ entry *enter(dev_t dev, ino_t ino)
             shard &sh = shard_for(dev, ino);
             tt::ScopedWrLock wl(sh.mu);
             entry *&slot = sh.entries[{ dev, ino }];
-            if (!slot) slot = new entry{ dev, ino, fd, lock_place(ino), {}, 1, false, PTHREAD_MUTEX_INITIALIZER };
+            if (!slot) {
+                slot = new (std::nothrow) entry{ dev, ino, fd, lock_place(ino), {}, 1, false, PTHREAD_MUTEX_INITIALIZER };
+                if (!slot) { sh.entries.erase({ dev, ino }); return NULL; }
+            }
             entry_ref(slot);
             e = slot;
         }
@@ -1431,7 +1461,7 @@ DWORD tt_share_cut(int fd, const struct stat &st, off_t size)
         lock_wait(e, B_CUT, F_WRLCK);
         mapped = refused(B_MAPPED, 1);
     }
-    const DWORD err = mapped ? 1224 /* ERROR_USER_MAPPED_FILE */ : size >= 0 && ftruncate(fd, size) ? tt_errno_to_win(errno) : 0;
+    const DWORD err = mapped ? 1224 /* ERROR_USER_MAPPED_FILE */ : size >= 0 && ftruncate_eintr(fd, size) ? tt_errno_to_win(errno) : 0;
     if (ask) lk(e->fd, F_OFD_SETLK, F_UNLCK, e->at + B_MAPPED, 2);
     if (e) leave(e);
     return err;
@@ -2248,7 +2278,7 @@ void tt_share_hand_over(std::vector<tt_share_hold> &v, const struct stat &st, ui
     size_t i = 0;
     while (i < v.size() && (v[i].dev != st.st_dev || v[i].ino % LOCK_FILES != st.st_ino % LOCK_FILES)) i++;
     if (i == v.size()) {
-        const int fd = open_lock_file(st.st_dev, st.st_ino);
+        const int fd = open_lock_file_eintr(st.st_dev, st.st_ino);
         if (fd < 0) return;
         v.push_back({ st.st_dev, st.st_ino, fd, 0 });
     }
@@ -2262,7 +2292,7 @@ static void hold_lock_virtual(std::vector<tt_share_hold> &v, dev_t vdev, uint64_
     size_t i = 0;
     while (i < v.size() && (v[i].dev != vdev || v[i].ino % LOCK_FILES != (ino_t)id % LOCK_FILES)) i++;
     if (i == v.size()) {
-        const int fd = open_lock_file(vdev, (ino_t)id);
+        const int fd = open_lock_file_eintr(vdev, (ino_t)id);
         if (fd < 0) return;
         v.push_back({ vdev, (ino_t)id, fd, 0 });
     }

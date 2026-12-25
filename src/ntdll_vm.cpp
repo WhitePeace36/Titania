@@ -959,7 +959,7 @@ static int open_ci_in_dir(const char *dir, const char *name)
 {
     char path[4096];
     if ((size_t)snprintf(path, sizeof path, "%s/%s", dir, name) < sizeof path) {
-        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        int fd = tt_open_regular_ro(path);
         if (fd >= 0) return fd;
     }
     DIR *d = opendir(dir);
@@ -968,7 +968,7 @@ static int open_ci_in_dir(const char *dir, const char *name)
     while (struct dirent *de = readdir(d)) {
         if (tt_name_eq(de->d_name, strlen(de->d_name), name, strlen(name))) {
             if ((size_t)snprintf(path, sizeof path, "%s/%s", dir, de->d_name) < sizeof path)
-                fd = open(path, O_RDONLY | O_CLOEXEC);
+                fd = tt_open_regular_ro(path);
             break;
         }
     }

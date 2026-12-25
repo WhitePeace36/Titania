@@ -13910,3 +13910,15 @@ src/wer.cpp                          ^test_sib_io_fifo_1440\b
 src/directml.cpp                     ^test_sib_io_fifo_1440\b
 src/dstorage.cpp                     ^test_sib_io_fifo_1440\b
 tests/test_sib_io_fifo_1440.c        ^test_sib_io_fifo_1440\b
+# test_sib_io_core_1440: Core I/O EINTR/FIFO/short-write (SIB-IO-9/10/11/12) + shell32_ui LT-C1-01 + winmm_midi LT-C2-05
+src/file.cpp                         ^test_sib_io_core_1440\b
+src/share.cpp                        ^test_sib_io_core_1440\b
+src/file_map.cpp                     ^test_sib_io_core_1440\b
+src/file_path.cpp                    ^test_sib_io_core_1440\b
+src/ntdll_vm.cpp                     ^test_sib_io_core_1440\b
+src/util/secureboot.h                ^test_sib_io_core_1440\b
+src/winmm_midi.cpp                   ^test_sib_io_core_1440\b
+src/anticheat.cpp                    ^test_sib_io_core_1440\b
+src/redist.cpp                       ^test_sib_io_core_1440\b
+src/shell32_ui.cpp                   ^test_sib_io_core_1440\b
+tests/test_sib_io_core_1440.c        ^test_sib_io_core_1440\b

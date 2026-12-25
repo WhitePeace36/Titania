@@ -128,20 +128,16 @@ std::string resolve_rel_ci(const std::string &base_dir, const std::string &rel)
 /* a PE image for this architecture (the runtimes hold both; a wrong one is not a candidate) */
 bool pe_for_this_arch(const std::string &path)
 {
-    int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    int fd = tt_open_regular_ro(path.c_str());
     if (fd < 0) return false;
     uint8_t h[0x40]; uint8_t pe[6];
-    ssize_t r;
-    do { r = pread(fd, h, sizeof h, 0); } while (r < 0 && errno == EINTR);
-    bool ok = r == (ssize_t)sizeof h && h[0] == 'M' && h[1] == 'Z';
+    bool ok = tt_pread_all(fd, h, sizeof h, 0) && h[0] == 'M' && h[1] == 'Z';
     uint32_t off = 0;
     if (ok) memcpy(&off, h + 0x3C, 4);
-    if (ok && off < (1u << 28)) {
-        do { r = pread(fd, pe, sizeof pe, off); } while (r < 0 && errno == EINTR);
-        ok = r == (ssize_t)sizeof pe && !memcmp(pe, "PE\0\0", 4);
-    } else {
+    if (ok && off < (1u << 28))
+        ok = tt_pread_all(fd, pe, sizeof pe, off) && !memcmp(pe, "PE\0\0", 4);
+    else
         ok = false;
-    }
     uint16_t machine = 0;
     if (ok) memcpy(&machine, pe + 4, 2);
     close(fd);
@@ -303,13 +299,15 @@ static void anticheat_notice(const char *what)
     static int said;
     if (__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED) || !tt_prefix) return;
     std::string flag = std::string(tt_prefix) + "/.titania-anticheat-notice";
-    int fd = open(flag.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0644);
+    int fd;
+    do { fd = open(flag.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0644); } while (fd < 0 && errno == EINTR);
     if (fd < 0 && errno == EEXIST) return;
     char msg[640];
     int n = snprintf(msg, sizeof msg, "anticheat: %s bridging is active in this prefix (TITANIA_EAC=0 / TITANIA_BATTLEYE=0 turn it off). "
                      "Titania is not Proton: whether the game's anti-cheat accepts it is the vendor's decision, and online play is "
                      "at your own risk (a kick or ban is possible). Details: " TT_ANTICHEAT_DOC " (said once per prefix)\n", what);
-    if (fd >= 0) { if (n > 0 && write(fd, msg, (size_t)n) < 0) { /* the file's existence is the record */ } close(fd); }
+    size_t len = n > 0 ? ((size_t)n < sizeof msg ? (size_t)n : sizeof msg - 1) : 0;
+    if (fd >= 0) { if (len) (void)tt_write_all_fd(fd, msg, len); close(fd); }
     fprintf(stderr, "titania: %s", msg);
     const char *log = getenv("TITANIA_LOG");
     if (log && *log) tt_log("%s", msg);   /* an empty TITANIA_LOG is stderr, which already has it */
@@ -450,7 +448,8 @@ void tt_anticheat_process_start(void)
      * FIFO would block the open, a hard link would be truncated, a link followed) goes, and the file is made new;
      * another user's file that cannot be removed makes the record fail, not the program (review 102 F4) */
     unlink(path);
-    int fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0644);
+    int fd;
+    do { fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0644); } while (fd < 0 && errno == EINTR);
     if (fd < 0) { tt_log("anticheat: cannot create %s (%s)\n", path, strerror(errno)); return; }
     DWORD pid = tt_win_id(getpid());
     bool ok = tt_write_all_fd(fd, &pid, sizeof pid);
@@ -494,7 +493,8 @@ void tt_anticheat_name_prepare(void)
     eos_on = tt_eac_enabled() && getenv("EAC_LAUNCHERDIR");
     if (!eos_on) return;
     char name[16] = "";
-    int fd = open("/proc/thread-self/comm", O_RDONLY | O_CLOEXEC);
+    int fd;
+    do { fd = open("/proc/thread-self/comm", O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd >= 0) {
         ssize_t n;
         do { n = read(fd, name, sizeof name - 1); } while (n < 0 && errno == EINTR);
@@ -572,7 +572,7 @@ template <class F> F k32(const char *n) { return (F)tt_builtin_lookup("kernel32"
 struct be_startup { DWORD cb; void *r[3]; DWORD d[8]; WORD w[2]; void *r2; HANDLE h[3]; };
 struct be_procinfo { HANDLE process, thread; DWORD pid, tid; };
 typedef BOOL (WINAPI *create_process_t)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, be_startup *, be_procinfo *);
-void be_status(unsigned char code) { if (write(1, &code, 1) < 0) { /* nobody listens */ } }
+void be_status(unsigned char code) { (void)tt_write_all_fd(1, &code, 1); }
 std::u16string widen(const std::string &s) { tt::U16 w(s.c_str()); return std::u16string((const char16_t *)w.c_str()); }
 /* a value of BELauncher.ini: "Key=value" at the start of a line (case-insensitive, skips UTF-8 BOM) */
 bool ini_value(const std::string &text, const char *key, std::string &out)

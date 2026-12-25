@@ -33,7 +33,9 @@
 #include "titania.h"
 #include "util/endian.h"
 #include "com.h"
+#include "util/code_ptr.h"
 #include "util/com_alloc.h"
+#include "util/fd_io.h"
 #include "util/guest_copy.h"
 #include "util/io_threads.h"
 #include "util/known_wait.h"
@@ -283,16 +285,14 @@ DWORD WINAPI render_thread(void *)
     void *mmcss = hr == S_OK ? tt_mmcss_begin("Pro Audio") : nullptr;
     int dump = -1;
     if (const char *path = hr == S_OK ? getenv("TITANIA_MIDI_DUMP") : nullptr) {
-        dump = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        do { dump = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); } while (dump < 0 && errno == EINTR);
         if (dump >= 0) {   /* a WAV header with open-ended sizes: float stereo at the stream's rate */
             uint8_t h[44] = { 'R', 'I', 'F', 'F', 0xFF, 0xFF, 0xFF, 0xFF, 'W', 'A', 'V', 'E', 'f', 'm', 't', ' ', 16, 0, 0, 0, 3, 0, 2, 0 };
             memcpy(h + 24, &g.rate, 4);
             uint32_t avg = g.rate * 8; memcpy(h + 28, &avg, 4);
             h[32] = 8; h[34] = 32;
             memcpy(h + 36, "data\xFF\xFF\xFF\xFF", 8);
-            ssize_t w;
-            do { w = write(dump, h, 44); } while (w < 0 && errno == EINTR);
-            if (w != 44) { close(dump); dump = -1; }
+            if (!tt_write_all_fd(dump, h, 44)) { close(dump); dump = -1; }
         }
     }
     uint32_t vol_cur = g.volume.load();   /* midiOutSetVolume: from here on its events, applied at their frames */
@@ -314,9 +314,7 @@ DWORD WINAPI render_thread(void *)
         if (frames > g.rate * 60.0) frames = g.rate * 60.0;   /* a long idle stop: at most a minute (a debug file) */
         for (uint64_t left = frames > 0 ? (uint64_t)frames : 0; left && dump >= 0;) {
             uint32_t k = left < 512 ? (uint32_t)left : 512;
-            ssize_t w;
-            do { w = write(dump, zero, (size_t)k * 8); } while (w < 0 && errno == EINTR);
-            if (w < 0) { close(dump); dump = -1; }
+            if (!tt_write_all_fd(dump, zero, (size_t)k * 8)) { close(dump); dump = -1; }
             left -= k;
         }
     };
@@ -525,9 +523,7 @@ DWORD WINAPI render_thread(void *)
         }
         if (dump >= 0) {
             if (silent) memset(out, 0, (size_t)room * 8);
-            ssize_t w;
-            do { w = write(dump, out, (size_t)room * 8); } while (w < 0 && errno == EINTR);
-            if (w < 0) { close(dump); dump = -1; }
+            if (!tt_write_all_fd(dump, out, (size_t)room * 8)) { close(dump); dump = -1; }
         }
         ss.render->ReleaseBuffer(room, silent && dump < 0 ? 2 /* AUDCLNT_BUFFERFLAGS_SILENT */ : 0);
         written += room;
@@ -815,7 +811,7 @@ void fire_cb(const CbInfo &c, UINT msg, DWORD_PTR p1, DWORD_PTR p2 = 0)
 {
     switch (c.type) {
     case CALLBACK_FUNCTION:
-        if (c.cb && tt_mem_readable((void *)c.cb, 1)) {
+        if (c.cb && tt_code_callable((const void *)c.cb)) {
             tt::AppCall app;
             ((void (WINAPI *)(HANDLE, UINT, DWORD_PTR, DWORD_PTR, DWORD_PTR))c.cb)(c.h, msg, c.inst, p1, p2);
         }
