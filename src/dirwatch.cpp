@@ -27,6 +27,7 @@
 #include "util/io_closed.h"
 #include "util/apc_hold.h"
 #include "util/fnv1a.h"
+#include "util/guest_copy.h"
 #include "frame_trace.h"
 #include <dirent.h>
 #include <fcntl.h>
@@ -298,9 +299,12 @@ static bool instance_join_locked(tt_dirwatch *w)
     if (inos.size() < OWN_INSTANCES || wake_fd < 0) {
         const int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
         if (fd >= 0) {
-            n = new dw_ino;
-            n->fd = fd; n->id = next_id++;
-            inos[n->id] = n;
+            n = new (std::nothrow) dw_ino;
+            if (!n) close(fd);
+            else {
+                n->fd = fd; n->id = next_id++;
+                inos[n->id] = n;
+            }
         }
     }
     if (!n && wake_fd >= 0)
@@ -1528,7 +1532,10 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
     /* STATUS_DATATYPE_MISALIGNMENT from the buffer probe (Win11 26100) is a warning: an overlapped call succeeds, though
      * nothing was started and it never completes */
     if (len && ((uintptr_t)buf & 3)) {
-        if (ov) { __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING_, __ATOMIC_RELEASE); return TRUE; }
+        if (ov) {
+            if (!tt_poke<true>(&ov->Internal, (ULONG_PTR)ST_PENDING_)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+            return TRUE;
+        }
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
@@ -1544,41 +1551,50 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
     std::vector<dw_completion> comps;
     tt_dirwatch *discard = nullptr;
     catch_up(o.get());
-    pthread_mutex_lock(&dw_lock);
-    tt_dirwatch *w = o->u.file.watch;
-    if (!w) {
-        pthread_mutex_unlock(&dw_lock);
+    if (!__atomic_load_n(&o->u.file.watch, __ATOMIC_ACQUIRE)) {
         std::string root = dir_path(o.get());
         tt_dirwatch *nw = watch_build(root.c_str(), o->u.file.fd, subtree, filter);
         if (!nw) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         pthread_mutex_lock(&dw_lock);
-        w = o->u.file.watch;
-        if (!w) {
+        if (!o->u.file.watch) {
             nw->owner = o.get();
             nw->zero_buf = (len == 0);
             nw->cap = len;
             watch_register_locked(nw);
-            o->u.file.watch = nw;
-            w = nw;
+            __atomic_store_n(&o->u.file.watch, nw, __ATOMIC_RELEASE);
         } else {
             discard = nw;
         }
+        pthread_mutex_unlock(&dw_lock);
     }
+    void *ov_ev = nullptr;
+    if (ov) {
+        if (!tt_peek_ptr(&ov->hEvent, &ov_ev) || !tt_poke<true>(&ov->Internal, (ULONG_PTR)ST_PENDING_)) {
+            if (discard) watch_discard(discard);
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
+        if (!cb) {
+            HANDLE ev = (HANDLE)((uintptr_t)ov_ev & ~(uintptr_t)1);
+            if (ev) {
+                tt::Ref e = tt::handle(ev, TT_OBJ_EVENT);
+                if (e) tt_event_reset(e.get());
+            }
+        }
+    }
+    pthread_mutex_lock(&dw_lock);
+    tt_dirwatch *w = o->u.file.watch;
     dw_req r;
     r.buf = buf; r.len = len; r.zero_buf = (len == 0); r.ov = ov; r.issuer = tt_issuer();
     if (!ov) { r.sync_done = &done; r.sync_bytes = &sbytes; r.sync_status = &sstatus; }
     else {
-        if (!cb) {
-            tt_overlapped_start(ov);
-            if (!ov->hEvent) {
-                if (++w->nt_gen == 0) w->nt_gen = 1;
-                r.nt_gen = w->nt_gen;
-                tt_obj_lock(o.get());
-                __atomic_store_n(&o->nt_busy, r.nt_gen, __ATOMIC_RELEASE);
-                tt_obj_unlock(o.get());
-            }
+        if (!cb && !ov_ev) {
+            if (++w->nt_gen == 0) w->nt_gen = 1;
+            r.nt_gen = w->nt_gen;
+            tt_obj_lock(o.get());
+            __atomic_store_n(&o->nt_busy, r.nt_gen, __ATOMIC_RELEASE);
+            tt_obj_unlock(o.get());
         }
-        __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING_, __ATOMIC_RELEASE);
         tt_object *th = tt_current()->handle_obj;
         if (cb && th) { r.cb = cb; r.thread = th; __atomic_add_fetch(&th->refs, 1, __ATOMIC_ACQ_REL); }
     }
@@ -1593,7 +1609,7 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
     if (ov) return TRUE;   /* pending or already completed: the result arrives through the OVERLAPPED */
     while (!__atomic_load_n(&done, __ATOMIC_ACQUIRE)) tt_wait_syscall(SYS_futex, &done, FUTEX_WAIT_PRIVATE, 0, NULL, NULL, 0);
     if ((LONG)sstatus < 0) { tt_set_last_nt_error(sstatus); return FALSE; }   /* 995, 5 (deleted) */
-    if (ret && tt_mem_writable(ret, sizeof *ret)) *ret = sbytes;
+    if (ret) tt_poke(ret, sbytes);
     return TRUE;
 }
 /* ReadDirectoryChangesExW: only ReadDirectoryNotifyInformation (class 1) */
@@ -1648,7 +1664,7 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
             nw->zero_buf = (len == 0);
             nw->cap = len;
             watch_register_locked(nw);
-            o->u.file.watch = nw;
+            __atomic_store_n(&o->u.file.watch, nw, __ATOMIC_RELEASE);
             w = nw;
         } else {
             discard = nw;

@@ -20,6 +20,7 @@
 #include "util/host_stat.h"
 #include "util/mb_tail.h"
 #include "util/overlapped.h"
+#include "util/read_once.h"
 #include "util/rwlock.h"
 #include "util/sa_copy.h"
 #include "util/share_map.h"
@@ -2102,9 +2103,11 @@ static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov
 }
 static __attribute__((noinline, cold)) void trace_rw_nt_ov(bool write, HANDLE h, const OVERLAPPED *ov, HANDLE hEv, uint64_t off, DWORD len, NTSTATUS st)
 {
-    static uint32_t s_cnt;
-    if (__atomic_load_n(&s_cnt, __ATOMIC_RELAXED) >= 256u) return;
-    if (__atomic_fetch_add(&s_cnt, 1, __ATOMIC_RELAXED) >= 256u) return;
+    static __thread uint32_t s_cnt;
+    if (st == 0 || st == (NTSTATUS)0x103) {
+        if (s_cnt >= 256u) return;
+        s_cnt++;
+    }
     void *in = nullptr, *hi = nullptr;
     if (ov) { tt_peek_ptr(&ov->Internal, &in); tt_peek_ptr(&ov->InternalHigh, &hi); }
     tt_log("rw_nt_ov: %s h=%p ov=%p hEvent=%p off=0x%llx len=%u -> st=0x%x int=0x%lx high=%lu\n",
@@ -2483,9 +2486,17 @@ static BOOL scatter_gather(HANDLE h, FILE_SEGMENT_ELEMENT_ *seg, DWORD n, DWORD 
     if (pages && (__builtin_mul_overflow(pages, sizeof *seg, &seg_bytes) || !tt_probe_read_range(seg, seg_bytes, &pst))) {
         tt_set_last_error(ERROR_NOACCESS); return FALSE;
     }
-    std::vector<struct iovec> iov(pages ? pages : 1);
+    struct iovec sbuf[64];
+    tt::Malloc<struct iovec> hbuf(pages > 64 ? (struct iovec *)malloc(pages * sizeof *sbuf) : nullptr);
+    struct iovec *iov = sbuf;
+    if (pages > 64) {
+        if (!hbuf) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        iov = hbuf.get();
+    }
     for (size_t i = 0; i < pages; i++) {
-        iov[i].iov_base = (void *)(uintptr_t)seg[i].Buffer;
+        uint64_t sb = 0;
+        tt_read_once(sb, &seg[i].Buffer);
+        iov[i].iov_base = (void *)(uintptr_t)sb;
         iov[i].iov_len = i + 1 < pages || !(n % page) ? page : n % page;
         if (!iov[i].iov_base || ((uintptr_t)iov[i].iov_base & (page - 1))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         /* Probe/materialize each segment (triggers CoW on untouched .bss/.data pages before preadv/pwritev). */
@@ -4078,32 +4089,43 @@ static WINAPI BOOL tt_CreatePipe(HANDLE *r, HANDLE *w, const void *sa, DWORD sz)
     }
     extern void tt_pipe_set_anon_size(tt_object *o, DWORD sz);
     if (sz && sz != 4096) { tt_pipe_set_anon_size(ro, sz); tt_pipe_set_anon_size(wo, sz); }
-    HANDLE rh = tt_handle_alloc_sa(ro, sa);
+    if (sa && own.own.sd) {   /* attach SD and run write-end DACL check before publishing handles (sweep164: CreatePipe.DACL_empty -> 5) */
+        tt_object_created(ro, sa);
+        tt_object_created(wo, sa);
+        extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
+        if (DWORD e = tt_object_access_check(wo, 0x00120196u, false, nullptr)) {
+            tt_object_release(ro);
+            tt_object_release(wo);
+            tt_set_last_error(e);
+            return FALSE;
+        }
+    }
+    extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
+    const uint8_t inh = (sa && own.own.inherit) ? 1u : 0u;
+    __atomic_add_fetch(&ro->refs, 1, __ATOMIC_ACQ_REL);
+    tt::Ref ro_pin(ro);
+    HANDLE rh = tt_handle_alloc_flags_access(ro, inh, 0x00120189u);
     if (!rh) {
         tt_object_release(ro);
         tt_object_release(wo);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
-    HANDLE wh = tt_handle_alloc_sa(wo, sa);
+    __atomic_add_fetch(&wo->refs, 1, __ATOMIC_ACQ_REL);
+    tt::Ref wo_pin(wo);
+    HANDLE wh = tt_handle_alloc_flags_access(wo, inh, 0x00120196u);
     if (!wh) {
         tt_handle_close_if(rh, ro);
         tt_object_release(wo);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
-    if (sa && own.own.sd) {   /* the write end is an open of the new pipe: its DACL can refuse the caller (sweep164: CreatePipe.DACL_empty -> 5) */
-        extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
-        if (DWORD e = tt_object_access_check(wo, 0x00120196u, false, nullptr)) {
-            tt_handle_close_if(rh, ro);
-            tt_handle_close_if(wh, wo);
-            tt_set_last_error(e);
-            return FALSE;
-        }
+    if (!tt_poke(r, rh) || !tt_poke(w, wh)) {
+        tt_handle_close_if(rh, ro);
+        tt_handle_close_if(wh, wo);
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
     }
-    *r = rh; *w = wh;
-    tt_handle_set_access(rh, 0x00120189u);
-    tt_handle_set_access(wh, 0x00120196u);
     return TRUE;
 }
 

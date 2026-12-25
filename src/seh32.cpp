@@ -2137,7 +2137,10 @@ static WINAPI void tt_RaiseFailFastException(EXCEPTION_RECORD *r, CONTEXT *c, DW
  * Programs call it directly via ntdll!NtContinue/ZwContinue or through WOW64 syscall 0x43 (syscall.cpp). */
 static __attribute__((noinline, cold)) void trace_veh_ntcontinue32(const CONTEXT *ctx)
 {
-    if (__atomic_fetch_add(&veh_ntcont_n, 1u, __ATOMIC_RELAXED) >= 16u) return;
+    (void)veh_ntcont_n;
+    static __thread uint32_t s_cnt;
+    if (s_cnt >= 16u) return;
+    s_cnt++;
     extern void tt_code_name(const void *pc, char *out, size_t n);
     uintptr_t eip = (uintptr_t)ctx->Eip;
     char nm[96];
@@ -2179,7 +2182,7 @@ static __attribute__((noinline)) NTSTATUS nt_continue_avx512(CONTEXT *ctx, bool 
         else if (test_alert) nt_continue_test_alert();
         else tt_run_apcs();
     }
-    if (__builtin_expect(tt_debug >= 1 && veh_calls.n > 0 && __atomic_load_n(&veh_ntcont_n, __ATOMIC_RELAXED) < 16u, 0))
+    if (__builtin_expect(tt_debug >= 1 && veh_calls.n > 0, 0))
         trace_veh_ntcontinue32(&local_ctx);
     if ((local_ctx.ContextFlags & ~0x00110000u) == 0x10u) { if (tt_dr_need_restore(&local_ctx)) tt_dr_restore(&local_ctx); return 1; }
     restore_context_local(&local_ctx, &local_ctx, nullptr, nullptr, nullptr, caller, live_gp, xs512, rfbm, bv);
@@ -2201,7 +2204,7 @@ static NTSTATUS nt_continue_impl(CONTEXT *ctx, bool test_alert, bool deliver_apc
         else if (test_alert) nt_continue_test_alert();
         else tt_run_apcs();
     }
-    if (__builtin_expect(tt_debug >= 1 && veh_calls.n > 0 && __atomic_load_n(&veh_ntcont_n, __ATOMIC_RELAXED) < 16u, 0))
+    if (__builtin_expect(tt_debug >= 1 && veh_calls.n > 0, 0))
         trace_veh_ntcontinue32(&local_ctx);
     /* The debug registers alone, with either architecture's bit or none: they are applied and the call returns (recorded, q1440.handler.NtContinue) */
     if ((local_ctx.ContextFlags & ~0x00110000u) == 0x10u) { if (tt_dr_need_restore(&local_ctx)) tt_dr_restore(&local_ctx); return 1; }

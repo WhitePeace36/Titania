@@ -13342,3 +13342,12 @@ src/ws2_32_ext.cpp                   ^test_h13_w3b_winsock_1440\b
 src/ws2_32_dns.cpp                   ^test_h13_w3b_winsock_1440\b
 src/ws2_32_internal.h                ^test_h13_w3b_winsock_1440\b
 tests/test_h13_w3b_winsock_1440.c    ^test_h13_w3b_winsock_1440\b
+# test_h13_w3c_file_io_1440: Hunt-13 Wave 3C (H13C-4, H13C-6, H13C-11, H13C-16, H13C-18)
+src/dirwatch.cpp                     ^test_h13_w3c_file_io_1440\b
+src/file.cpp                         ^test_h13_w3c_file_io_1440\b
+src/pipe.cpp                         ^test_h13_w3c_file_io_1440\b
+src/iocp.cpp                         ^test_h13_w3c_file_io_1440\b
+src/nt_io.cpp                        ^test_h13_w3c_file_io_1440\b
+src/seh.cpp                          ^test_h13_w3c_file_io_1440\b
+src/seh32.cpp                        ^test_h13_w3c_file_io_1440\b
+tests/test_h13_w3c_file_io_1440.c    ^test_h13_w3c_file_io_1440\b

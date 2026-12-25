@@ -6020,7 +6020,15 @@ HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
     o->u.file.fd = -1;
     o->u.file.overlapped = (flags & 0x40000000) != 0;
     o->u.file.access = granted;
-    tt_pipe *p = new tt_pipe();
+    tt_pipe *p = new (std::nothrow) tt_pipe();
+    if (!p) {
+        close(s);
+        if (stashed_conn) conn_unref(stashed_conn);
+        ns_release(n);
+        tt_object_release(o);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return INVALID_HANDLE_VALUE;
+    }
     p->n = n; p->slot = slot; p->gen = gen; p->message = message; p->name = name;   /* byte read mode until SetNamedPipeHandleState */
     p->conn = stashed_conn;
     o->u.file.pipe = p;
@@ -7258,14 +7266,15 @@ tt_object *tt_pipe_inherited(int fd, const char *packed, uint32_t flags, bool ov
     f[6] = s;
     tt_object *o = tt_object_new(TT_OBJ_FILE);
     if (!o) return NULL;   /* (tt_object_import closes fd) */
+    tt_pipe *p = new (std::nothrow) tt_pipe();
+    if (!p) { tt_object_release(o); return NULL; }   /* (tt_object_import closes fd) */
     int conn_fd = fd, bundled_inst_fd = -1, bundled_rioc_fd = -1;
     if (flags & 64) {
         bool want_inst = (flags & 512) != 0 || !(flags & 1024);
         bool want_rioc = (flags & 1024) != 0;
-        if (!pipe_inh_unbundle(fd, &conn_fd, &bundled_inst_fd, &bundled_rioc_fd, want_inst, want_rioc)) { tt_object_release(o); return NULL; }
+        if (!pipe_inh_unbundle(fd, &conn_fd, &bundled_inst_fd, &bundled_rioc_fd, want_inst, want_rioc)) { delete p; tt_object_release(o); return NULL; }
     }
     o->u.file.overlapped = overlapped;
-    tt_pipe *p = new tt_pipe();
     p->remote_iocp_fd = bundled_rioc_fd;
     p->message = (flags & 8) != 0; p->server = (flags & 32) != 0; p->name = f[4];
     p->nowait = (flags & 128) != 0; p->alertable = (flags & 256) != 0;

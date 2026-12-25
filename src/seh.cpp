@@ -5513,7 +5513,10 @@ extern WINAPI CONTEXT *tt_instr_ldr_continue(const CONTEXT *ctx, uintptr_t cur_s
 extern "C" __attribute__((visibility("hidden"))) WINAPI NTSTATUS tt_NtContinue(CONTEXT *ctx, BOOLEAN alert);   /* (instrcb.cpp) */
 static __attribute__((noinline, cold)) void trace_veh_ntcontinue(const CONTEXT *ctx)
 {
-    if (__atomic_fetch_add(&veh_ntcont_n, 1u, __ATOMIC_RELAXED) >= 16u) return;
+    (void)veh_ntcont_n;
+    static __thread uint32_t s_cnt;
+    if (s_cnt >= 16u) return;
+    s_cnt++;
     extern void tt_code_name(const void *pc, char *out, size_t n);
     uintptr_t rip = (uintptr_t)ctx->Rip;
     char nm[96];
@@ -5557,7 +5560,7 @@ static __attribute__((noinline)) NTSTATUS nt_continue_avx512(CONTEXT *ctx, bool 
     if (test_alert) nt_continue_test_alert();
     else if (deliver_apc) tt_run_apcs();
     nt_continue_apc_ctx = prev_apc_ctx;
-    if (__builtin_expect(tt_debug >= 1 && veh_calls.n > 0 && __atomic_load_n(&veh_ntcont_n, __ATOMIC_RELAXED) < 16u, 0))
+    if (__builtin_expect(tt_debug >= 1 && veh_calls.n > 0, 0))
         trace_veh_ntcontinue(&local_ctx);
     if ((local_ctx.ContextFlags & ~0x00110000u) == 0x10u) { if (tt_dr_need_restore(&local_ctx)) tt_dr_restore(&local_ctx); return 0; }
     restore_context_local(&local_ctx, &local_ctx, NULL, false, nullptr, caller, caller != nullptr, xs512, rfbm, bv);
@@ -5581,7 +5584,7 @@ static NTSTATUS nt_continue_impl(CONTEXT *ctx, bool test_alert, bool deliver_apc
     if (test_alert) nt_continue_test_alert();
     else if (deliver_apc) tt_run_apcs();
     nt_continue_apc_ctx = prev_apc_ctx;
-    if (__builtin_expect(tt_debug >= 1 && veh_calls.n > 0 && __atomic_load_n(&veh_ntcont_n, __ATOMIC_RELAXED) < 16u, 0))
+    if (__builtin_expect(tt_debug >= 1 && veh_calls.n > 0, 0))
         trace_veh_ntcontinue(&local_ctx);
     /* The debug registers alone, with either architecture's bit or none: they are applied and the call returns (recorded, q1440.handler.NtContinue) */
     if ((local_ctx.ContextFlags & ~0x00110000u) == 0x10u) { if (tt_dr_need_restore(&local_ctx)) tt_dr_restore(&local_ctx); return 0; }

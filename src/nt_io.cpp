@@ -142,9 +142,11 @@ void tt_nt_queue_apc(tt_thread *t, void *fn, void *ctx, void *iosb)
 
 static __attribute__((noinline, cold)) void trace_nt_io_done(const void *iosb, const void *ctx, DWORD status, ULONG_PTR bytes, const void *ev, const void *port)
 {
-    static uint32_t s_cnt;
-    if (__atomic_load_n(&s_cnt, __ATOMIC_RELAXED) >= 256u) return;
-    if (__atomic_fetch_add(&s_cnt, 1, __ATOMIC_RELAXED) >= 256u) return;
+    static __thread uint32_t s_cnt;
+    if (status == 0) {
+        if (s_cnt >= 256u) return;
+        s_cnt++;
+    }
     tt_log("nt_io_done: iosb=%p ctx=%p st=0x%x bytes=%lu ev=%p port=%p\n",
            iosb, ctx, (unsigned)status, (unsigned long)bytes, ev, port);
 }

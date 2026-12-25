@@ -3240,16 +3240,17 @@ static inline __attribute__((always_inline)) BOOL ov_result(HANDLE h, OVERLAPPED
 }
 static WINAPI __attribute__((noinline, cold)) BOOL ov_result_diag(HANDLE h, OVERLAPPED_ *ov, DWORD *n, DWORD ms, BOOL alertable, bool always_wait)
 {
-    static uint32_t s_cnt_wait, s_cnt_poll;
+    if (!ov || !n) return ov_result(h, ov, n, ms, alertable, always_wait);
+    static __thread uint32_t s_cnt_wait, s_cnt_poll;
     uint32_t *cap = ms ? &s_cnt_wait : &s_cnt_poll;
     uint32_t lim = ms ? 256u : 32u;
-    if (!ov || !n || __atomic_load_n(cap, __ATOMIC_RELAXED) >= lim)
-        return ov_result(h, ov, n, ms, alertable, always_wait);
     void *int_in = nullptr, *hev = nullptr;
     tt_peek_ptr(&ov->Internal, &int_in);
     tt_peek_ptr(&ov->hEvent, &hev);
     BOOL ret = ov_result(h, ov, n, ms, alertable, always_wait);
     DWORD gle = tt_get_last_error();
+    bool err = !ret && !(ms == 0 && gle == 996u /* ERROR_IO_INCOMPLETE */);
+    if (!err && *cap >= lim) return ret;
     int type = -1;
     tt::Ref o = tt::handle((HANDLE)((uintptr_t)h & ~(uintptr_t)1), 0);
     if (o) {
@@ -3257,7 +3258,7 @@ static WINAPI __attribute__((noinline, cold)) BOOL ov_result_diag(HANDLE h, OVER
             return ret;
         type = o->type;
     }
-    if (__atomic_fetch_add(cap, 1, __ATOMIC_RELAXED) >= lim) return ret;
+    if (!err) (*cap)++;
     void *int_out = nullptr;
     tt_peek_ptr(&ov->Internal, &int_out);
     uint32_t n_out = 0;
