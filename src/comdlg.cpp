@@ -10,9 +10,11 @@
 #include "nls.h"
 #include "com.h"
 #include "util/com_alloc.h"
+#include "util/guest_probe.h"
 #include "util/host_name.h"
 #include "util/win_path.h"
 #include "util/locked_copy.h"
+#include "util/unwind_undo.h"
 #include "shell32_ns.h"
 #include <map>
 #include <string>
@@ -819,11 +821,14 @@ enum : DWORD { CDERR_DIALOGFAILURE = 0xFFFF, CDERR_STRUCTSIZE = 1, CDERR_INITIAL
 __thread DWORD dlg_error;
 
 struct OfnHeadlessState {
+    LONG refs = 1;
     OFN *ofn = nullptr;
     bool wide = true;
     bool done = false;
     bool ok = false;
     bool destroyed = false;
+    bool ole_inited = false;
+    HWND host = nullptr;
     HWND child = nullptr;
     HWND edit = nullptr;
     HWND cmb1 = nullptr;
@@ -831,28 +836,66 @@ struct OfnHeadlessState {
     int min_w = 400, min_h = 300;
     int last_cw = 0, last_ch = 0;
     wstr folder;
+    void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    void release() { if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) delete this; }
 };
 static uint64_t g_ofn_saved_delta = 0;
+
+static void ofn_headless_unwind(void *p)
+{
+    auto *st = static_cast<OfnHeadlessState *>(p);
+    st->ofn = nullptr;
+    HWND w = st->host;
+    st->host = nullptr;
+    if (w) {
+        if (auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW")) {
+            if (auto *owned = (OfnHeadlessState *)swl(w, -21 /* GWLP_USERDATA */, 0))
+                owned->release();
+        }
+        if (!st->destroyed) {
+            if (auto dw = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "DestroyWindow"))
+                dw(w);
+        }
+    }
+    if (st->ole_inited) {
+        st->ole_inited = false;
+        if (auto ou = (void (WINAPI *)(void))tt_builtin_lookup("ole32", "OleUninitialize"))
+            ou();
+    }
+    st->release();
+}
 
 static comdlg_shell::MinShellBrowser_cd g_min_shell_browser;
 
 static LRESULT WINAPI ofn_headless_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     auto gwl = (LONG_PTR (WINAPI *)(HWND, int))tt_builtin_lookup("user32", "GetWindowLongPtrW");
+    auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW");
     auto def = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "DefWindowProcW");
     auto gdi = (HWND (WINAPI *)(HWND, int))tt_builtin_lookup("user32", "GetDlgItem");
     auto swta = (BOOL (WINAPI *)(HWND, const char *))tt_builtin_lookup("user32", "SetWindowTextA");
     auto swtw = (BOOL (WINAPI *)(HWND, const WCHAR *))tt_builtin_lookup("user32", "SetWindowTextW");
+    if (msg == 0x0082 /* WM_NCDESTROY */ && swl) {
+        if (auto *owned = (OfnHeadlessState *)swl(hwnd, -21 /* GWLP_USERDATA */, 0)) {
+            owned->destroyed = true;
+            if (!owned->done) { owned->done = true; owned->ok = false; }
+            owned->release();
+        }
+        return def ? def(hwnd, msg, wp, lp) : 0;
+    }
     OfnHeadlessState *st = gwl ? (OfnHeadlessState *)gwl(hwnd, -21 /* GWLP_USERDATA */) : nullptr;
     if (st) {
-        if (msg == 0x0024 /* WM_GETMINMAXINFO */ && lp && (st->ofn->Flags & OFN_ENABLESIZING)) {
+        struct Pin { OfnHeadlessState *s; ~Pin() { s->release(); } };
+        st->addref();
+        Pin pin{ st };
+        if (msg == 0x0024 /* WM_GETMINMAXINFO */ && lp && st->ofn && (st->ofn->Flags & OFN_ENABLESIZING)) {
             if (!tt_mem_writable((void *)lp, 10 * sizeof(LONG))) return 0;
             LONG *mmi = (LONG *)lp;
             mmi[6] = st->min_w; /* ptMinTrackSize.x */
             mmi[7] = st->min_h; /* ptMinTrackSize.y */
             return 0;
         }
-        if (msg == 0x0005 /* WM_SIZE */ && (st->ofn->Flags & OFN_ENABLESIZING) && st->last_cw > 0) {
+        if (msg == 0x0005 /* WM_SIZE */ && st->ofn && (st->ofn->Flags & OFN_ENABLESIZING) && st->last_cw > 0) {
             int cw = (int)(short)(lp & 0xFFFFu), ch = (int)(short)((lp >> 16) & 0xFFFFu);
             int dx = cw - st->last_cw, dy = ch - st->last_ch;
             st->last_cw = cw; st->last_ch = ch;
@@ -915,7 +958,7 @@ static LRESULT WINAPI ofn_headless_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARA
             WORD id = (WORD)(wp & 0xFFFFu);
             if (id == 1 /* IDOK */) {
                 bool refused = false;
-                if (st->child) {
+                if (st->child && st->ofn) {
                     auto sm = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", st->wide ? "SendMessageW" : "SendMessageA");
                     if (sm) {
                         struct { HWND from; UINT_PTR id; UINT code; OFN *lpOFN; void *pszFiles; } ofn_nm = { hwnd, 0, (UINT)-606 /* CDN_FILEOK */, st->ofn, nullptr };
@@ -1016,23 +1059,38 @@ BOOL file_dialog_headless(OFN *o, bool save, bool wide, const std::vector<std::p
     auto ole_uninit = (ou_t)tt_builtin_lookup("ole32", "OleUninitialize");
     HRESULT ole_hr = ole_init ? ole_init(nullptr) : E_FAIL;
 
+    auto *st = new (std::nothrow) OfnHeadlessState();
+    if (!st) { if (ole_hr >= 0 && ole_uninit) ole_uninit(); dlg_error = CDERR_DIALOGFAILURE; return FALSE; }
+    st->ofn = o;
+    st->wide = wide;
+    st->ole_inited = (ole_hr >= 0);
+    st->folder = start_dir;
+    while (st->folder.size() > 3 && (st->folder.back() == '\\' || st->folder.back() == '/')) st->folder.pop_back();
+    if (wide) {
+        if (auto rwm = (rwmw_t)tt_builtin_lookup("user32", "RegisterWindowMessageW")) st->msg_fileok = rwm((const WCHAR *)u"commdlg_FileNameOK");
+    } else {
+        if (auto rwm = (rwma_t)tt_builtin_lookup("user32", "RegisterWindowMessageA")) st->msg_fileok = rwm("commdlg_FileNameOK");
+    }
+    tt::UnwindUndo unwind_guard(static_cast<void *>(st), ofn_headless_unwind);
+
     DWORD wstyle = 0x80000000u /* WS_POPUP */ | ((o->Flags & OFN_ENABLESIZING) ? 0x00040000u /* WS_THICKFRAME */ : 0u);
     int init_w = (o->Flags & OFN_ENABLESIZING) ? 420 : 400;
     int init_h = (o->Flags & OFN_ENABLESIZING) ? 320 : 300;
     HWND w = cw(0, cls, str_in(o->lpstrTitle, wide).c_str(), wstyle, 0, 0, init_w, init_h, o->hwndOwner, nullptr, nullptr, nullptr);
-    if (!w) { if (ole_hr >= 0 && ole_uninit) ole_uninit(); dlg_error = CDERR_DIALOGFAILURE; return FALSE; }
-
-    OfnHeadlessState st;
-    st.ofn = o;
-    st.wide = wide;
-    st.folder = start_dir;
-    while (st.folder.size() > 3 && (st.folder.back() == '\\' || st.folder.back() == '/')) st.folder.pop_back();
-    if (wide) {
-        if (auto rwm = (rwmw_t)tt_builtin_lookup("user32", "RegisterWindowMessageW")) st.msg_fileok = rwm((const WCHAR *)u"commdlg_FileNameOK");
-    } else {
-        if (auto rwm = (rwma_t)tt_builtin_lookup("user32", "RegisterWindowMessageA")) st.msg_fileok = rwm("commdlg_FileNameOK");
+    if (!w) {
+        bool do_ole = st->ole_inited;
+        st->ole_inited = false;
+        unwind_guard.end();
+        st->release();
+        if (do_ole && ole_uninit) ole_uninit();
+        dlg_error = CDERR_DIALOGFAILURE;
+        return FALSE;
     }
-    if (swl) swl(w, -21 /* GWLP_USERDATA */, (LONG_PTR)&st);
+    st->host = w;
+    if (swl) {
+        st->addref();
+        swl(w, -21 /* GWLP_USERDATA */, (LONG_PTR)st);
+    }
 
     /* Standard file-name control (cmb13 for Win2000+ struct size, edt1 for OFN_SIZE_400), filter combobox cmb1 (0x470), and ToolbarWindow32. */
     HWND tb = cw(0, (const WCHAR *)u"ToolbarWindow32", (const WCHAR *)u"", 0x50000000u /* WS_CHILD|WS_VISIBLE */, 0, 0, 200, 24, w, (HANDLE)(uintptr_t)0x04A0, nullptr, nullptr);
@@ -1043,9 +1101,9 @@ BOOL file_dialog_headless(OFN *o, bool save, bool wide, const std::vector<std::p
     } else {
         edit = cw(0, (const WCHAR *)u"Edit", initial.c_str(), 0x50000000u /* WS_CHILD|WS_VISIBLE */, 10, 10, 200, 24, w, (HANDLE)(uintptr_t)0x0480, nullptr, nullptr);
     }
-    st.edit = edit;
+    st->edit = edit;
     HWND cmb1 = cw(0, (const WCHAR *)u"ComboBox", (const WCHAR *)u"", 0x50000003u /* WS_CHILD|WS_VISIBLE|CBS_DROPDOWNLIST */, 10, 40, 200, 100, w, (HANDLE)(uintptr_t)0x0470, nullptr, nullptr);
-    st.cmb1 = cmb1;
+    st->cmb1 = cmb1;
     if (cmb1 && smw) {
         for (auto &pr : pairs) smw(cmb1, 0x0143 /* CB_ADDSTRING */, 0, (LPARAM)pr.first.c_str());
         int fi = o->nFilterIndex >= 1 && o->nFilterIndex <= pairs.size() ? (int)o->nFilterIndex - 1 : (!pairs.empty() ? 0 : -1);
@@ -1099,23 +1157,23 @@ BOOL file_dialog_headless(OFN *o, bool save, bool wide, const std::vector<std::p
         auto gwr = (BOOL (WINAPI *)(HWND, RectCd *))tt_builtin_lookup("user32", "GetWindowRect");
         auto gcr = (BOOL (WINAPI *)(HWND, RectCd *))tt_builtin_lookup("user32", "GetClientRect");
         RectCd wrc = {}, crc = {};
-        if (gwr && gwr(w, &wrc)) { st.min_w = wrc.right - wrc.left; st.min_h = wrc.bottom - wrc.top; }
-        if (gcr && gcr(w, &crc)) { st.last_cw = crc.right - crc.left; st.last_ch = crc.bottom - crc.top; }
+        if (gwr && gwr(w, &wrc)) { st->min_w = wrc.right - wrc.left; st->min_h = wrc.bottom - wrc.top; }
+        if (gcr && gcr(w, &crc)) { st->last_cw = crc.right - crc.left; st->last_ch = crc.bottom - crc.top; }
     }
-    st.child = child;
+    st->child = child;
     if (child) {
         struct { HWND from; UINT_PTR id; UINT code; OFN *lpOFN; void *pszFiles; } nm = { w, 0, (UINT)-601 /* CDN_INITDONE */, o, nullptr };
         sm(child, 0x004E /* WM_NOTIFY */, 0, (LPARAM)&nm);
         nm.code = (UINT)-603 /* CDN_FOLDERCHANGE */;
-        if (!st.done) sm(child, 0x004E /* WM_NOTIFY */, 0, (LPARAM)&nm);
+        if (!st->done) sm(child, 0x004E /* WM_NOTIFY */, 0, (LPARAM)&nm);
     }
-    if (!st.done && (o->Flags & OFN_ENABLESIZING)) {
+    if (!st->done && (o->Flags & OFN_ENABLESIZING)) {
         uint64_t packed = __atomic_load_n(&g_ofn_saved_delta, __ATOMIC_RELAXED);
         int sdw = (int)(uint32_t)(packed >> 32);
         int sdh = (int)(uint32_t)(packed & 0xffffffffu);
         if (sdw > 0 || sdh > 0) {
             if (auto swp = (BOOL (WINAPI *)(HWND, HWND, int, int, int, int, UINT))tt_builtin_lookup("user32", "SetWindowPos"))
-                swp(w, nullptr, 0, 0, st.min_w + sdw, st.min_h + sdh, 0x0016 /* SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE */);
+                swp(w, nullptr, 0, 0, st->min_w + sdw, st->min_h + sdh, 0x0016 /* SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE */);
         }
     }
 
@@ -1126,45 +1184,57 @@ BOOL file_dialog_headless(OFN *o, bool save, bool wide, const std::vector<std::p
         while (pm(&msg, nullptr, 0, 0, 1 /* PM_REMOVE */)) {
             if (msg.m == 0x0012 /* WM_QUIT */) {
                 if (pqm) pqm((int)msg.wp);
-                st.done = true; st.ok = false; break;
+                st->done = true; st->ok = false; break;
             }
             if (tm) tm(&msg);
             dm(&msg);
-            if (st.done) break;
+            if (st->done) break;
         }
-        if (st.done) break;
+        if (st->done) break;
         DWORD now_ms = gtc ? gtc() : start_ms + 2000;
-        if (now_ms - start_ms >= 2000) { st.ok = false; break; }
+        if (now_ms - start_ms >= 2000) { st->ok = false; break; }
         if (mwmo) mwmo(0, nullptr, FALSE, 25, 0x04FF /* QS_ALLINPUT */);
     }
 
     wstr chosen_name = initial;
-    if (st.ok && edit && gwtw) {
+    if (st->ok && edit && gwtw) {
         WCHAR buf[1024] = {};
         if (gwtw(edit, buf, 1023) > 0) { buf[1023] = 0; chosen_name = buf; }
     }
-    if (!st.destroyed) {
+    HWND hw = st->host;
+    st->host = nullptr;
+    st->ofn = nullptr;
+    if (hw && !st->destroyed) {
         if (o->Flags & OFN_ENABLESIZING) {
             struct RectCd { LONG left, top, right, bottom; };
             RectCd wrc = {};
-            if (auto gwr = (BOOL (WINAPI *)(HWND, RectCd *))tt_builtin_lookup("user32", "GetWindowRect"); gwr && gwr(w, &wrc)) {
-                int dw0 = (wrc.right - wrc.left) - st.min_w;
-                int dh0 = (wrc.bottom - wrc.top) - st.min_h;
+            if (auto gwr = (BOOL (WINAPI *)(HWND, RectCd *))tt_builtin_lookup("user32", "GetWindowRect"); gwr && gwr(hw, &wrc)) {
+                int dw0 = (wrc.right - wrc.left) - st->min_w;
+                int dh0 = (wrc.bottom - wrc.top) - st->min_h;
                 uint64_t packed = ((uint64_t)(uint32_t)(dw0 > 0 ? dw0 : 0) << 32) | (uint32_t)(dh0 > 0 ? dh0 : 0);
                 __atomic_store_n(&g_ofn_saved_delta, packed, __ATOMIC_RELAXED);
             }
         }
-        if (swl) swl(w, -21 /* GWLP_USERDATA */, 0);
-        dw(w);
+        if (swl) {
+            if (auto *owned = (OfnHeadlessState *)swl(hw, -21 /* GWLP_USERDATA */, 0))
+                owned->release();
+        }
+        dw(hw);
     }
-    if (ole_hr >= 0 && ole_uninit) ole_uninit();
-    if (!st.ok) return FALSE;
+    bool ok = st->ok;
+    wstr st_folder = std::move(st->folder);
+    bool do_ole = st->ole_inited;
+    st->ole_inited = false;
+    unwind_guard.end();
+    st->release();
+    if (do_ole && ole_uninit) ole_uninit();
+    if (!ok) return FALSE;
 
     if (chosen_name.empty()) return FALSE;
     wstr full;
     if (last_sep(chosen_name) != wstr::npos) full = chosen_name;
-    else if (!st.folder.empty()) {
-        full = st.folder;
+    else if (!st_folder.empty()) {
+        full = st_folder;
         if (full.back() != '\\' && full.back() != '/') full.push_back('\\');
         full += chosen_name;
     } else full = chosen_name;
@@ -1388,7 +1458,15 @@ static WINAPI short tt_GetFileTitleA(const char *file, char *buf, WORD n)
 namespace {
 struct BROWSEINFO_ { HWND hwndOwner; const void *pidlRoot; void *pszDisplayName; const void *lpszTitle; UINT ulFlags; void *lpfn; LPARAM lParam; int iImage; };
 enum : UINT { BIF_NEWDIALOGSTYLE_ = 0x40, BFFM_INITIALIZED_ = 1, BFFM_SETSELECTIONA_ = 0x466, BFFM_SETSELECTIONW_ = 0x467, IDD_MAKENEWFOLDER_ = 0x3746 };
+static void browse_free_pidl(void *p)
+{
+    if (!p) return;
+    tt_CoTaskMemFree(p);
+}
+
 struct BrowseDlgState {
+    LONG refs = 1;
+    HWND host = nullptr;
     wstr root_path;
     wstr sel_path;
     void *sel_pidl = nullptr;
@@ -1398,12 +1476,27 @@ struct BrowseDlgState {
     bool done = false;
     bool ok = false;
     bool destroyed = false;
+    ~BrowseDlgState() { browse_free_pidl(sel_pidl); }
+    void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    void release() { if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) delete this; }
 };
 
-static void browse_free_pidl(void *p)
+static void browse_headless_unwind(void *p)
 {
-    if (!p) return;
-    tt_CoTaskMemFree(p);
+    auto *st = static_cast<BrowseDlgState *>(p);
+    HWND w = st->host;
+    st->host = nullptr;
+    if (w) {
+        if (auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW")) {
+            if (auto *owned = (BrowseDlgState *)swl(w, -21 /* GWLP_USERDATA */, 0))
+                owned->release();
+        }
+        if (!st->destroyed) {
+            if (auto dw = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "DestroyWindow"))
+                dw(w);
+        }
+    }
+    st->release();
 }
 
 static void browse_commit_rename(BrowseDlgState *st)
@@ -1433,9 +1526,21 @@ static void browse_commit_rename(BrowseDlgState *st)
 static LRESULT WINAPI browse_dlg_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     auto gwl = (LONG_PTR (WINAPI *)(HWND, int))tt_builtin_lookup("user32", "GetWindowLongPtrW");
+    auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW");
     auto def = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "DefWindowProcW");
+    if (msg == 0x0082 /* WM_NCDESTROY */ && swl) {
+        if (auto *owned = (BrowseDlgState *)swl(hwnd, -21 /* GWLP_USERDATA */, 0)) {
+            owned->destroyed = true;
+            if (!owned->done) { owned->done = true; owned->ok = false; }
+            owned->release();
+        }
+        return def ? def(hwnd, msg, wp, lp) : 0;
+    }
     BrowseDlgState *st = gwl ? (BrowseDlgState *)gwl(hwnd, -21 /* GWLP_USERDATA */) : nullptr;
     if (st) {
+        struct Pin { BrowseDlgState *s; ~Pin() { s->release(); } };
+        st->addref();
+        Pin pin{ st };
         if (msg == BFFM_SETSELECTIONA_ || msg == BFFM_SETSELECTIONW_) {
             if (!lp) return 0;
             if (wp) {
@@ -1531,6 +1636,7 @@ TT_IMAGE_PROCS("shell32", wndproc_browse_shell32, (void *)browse_dlg_wndproc)
 
 void *browse_headless(BROWSEINFO_ *bi, const void *root_pidl, const wstr &root, bool wide)
 {
+    if (!bi || !bi->lpfn || !tt_mem_readable(bi->lpfn, 1)) return nullptr;
     static bool sh32_loaded;
     if (!__atomic_load_n(&sh32_loaded, __ATOMIC_ACQUIRE) && tt_load_library("shell32.dll", nullptr))
         __atomic_store_n(&sh32_loaded, true, __ATOMIC_RELEASE);
@@ -1545,24 +1651,36 @@ void *browse_headless(BROWSEINFO_ *bi, const void *root_pidl, const wstr &root, 
     auto pqm  = (void (WINAPI *)(int))tt_builtin_lookup("user32", "PostQuitMessage");
     if (!cw || !dw || !pm || !dm) return nullptr;
 
-    wstr title = str_in(bi->lpszTitle, wide);
-    HWND w = cw(0, (const WCHAR *)u"Static", title.c_str(), 0x80000000u /* WS_POPUP */, 0, 0, 320, 240, bi->hwndOwner, nullptr, nullptr, nullptr);
-    if (!w) return nullptr;
-    BrowseDlgState st;
-    st.root_path = root;
-    st.sel_path = root;
-    if (root_pidl) st.sel_pidl = tt_ILClone(root_pidl);
-    else if (!root.empty()) st.sel_pidl = pidl_for(root);
+    auto *st = new (std::nothrow) BrowseDlgState();
+    if (!st) return nullptr;
+    st->root_path = root;
+    st->sel_path = root;
+    if (root_pidl) st->sel_pidl = tt_ILClone(root_pidl);
+    else if (!root.empty()) st->sel_pidl = pidl_for(root);
     else {
         BYTE desk[2] = { 0, 0 };
-        st.sel_pidl = tt_ILClone(desk);
+        st->sel_pidl = tt_ILClone(desk);
     }
+    tt::UnwindUndo unwind_guard(static_cast<void *>(st), browse_headless_unwind);
+
+    wstr title = str_in(bi->lpszTitle, wide);
+    HWND w = cw(0, (const WCHAR *)u"Static", title.c_str(), 0x80000000u /* WS_POPUP */, 0, 0, 320, 240, bi->hwndOwner, nullptr, nullptr, nullptr);
+    if (!w) {
+        unwind_guard.end();
+        st->release();
+        return nullptr;
+    }
+    st->host = w;
     if (swl) {
-        swl(w, -21 /* GWLP_USERDATA */, (LONG_PTR)&st);
+        st->addref();
+        swl(w, -21 /* GWLP_USERDATA */, (LONG_PTR)st);
         swl(w, -4 /* GWLP_WNDPROC */, (LONG_PTR)browse_dlg_wndproc);
     }
     typedef int (WINAPI *bff_cb_t)(HWND, UINT, LPARAM, LPARAM);
-    ((bff_cb_t)bi->lpfn)(w, BFFM_INITIALIZED_, 0, bi->lParam);
+    {
+        tt::AppCall app;
+        ((bff_cb_t)bi->lpfn)(w, BFFM_INITIALIZED_, 0, bi->lParam);
+    }
 
     DWORD start_ms = gtc ? gtc() : 0;
     for (;;) {
@@ -1570,29 +1688,42 @@ void *browse_headless(BROWSEINFO_ *bi, const void *root_pidl, const wstr &root, 
         while (pm(&msg, nullptr, 0, 0, 1 /* PM_REMOVE */)) {
             if (msg.m == 0x0012 /* WM_QUIT */) {
                 if (pqm) pqm((int)msg.wp);
-                st.done = true; st.ok = false;
+                st->done = true; st->ok = false;
                 break;
             }
             if (tm) tm(&msg);
             dm(&msg);
-            if (st.done) break;
+            if (st->done) break;
         }
-        if (st.done) break;
+        if (st->done) break;
         DWORD now_ms = gtc ? gtc() : start_ms + 2000;
-        if (now_ms - start_ms >= 2000) { st.ok = false; break; }
+        if (now_ms - start_ms >= 2000) { st->ok = false; break; }
         if (mwmo) mwmo(0, nullptr, FALSE, 25, 0x04FF /* QS_ALLINPUT */);
     }
-    if (!st.destroyed) {
-        if (swl) swl(w, -21 /* GWLP_USERDATA */, 0);
-        dw(w);
+    HWND hw = st->host;
+    st->host = nullptr;
+    if (hw && !st->destroyed) {
+        if (swl) {
+            if (auto *owned = (BrowseDlgState *)swl(hw, -21 /* GWLP_USERDATA */, 0))
+                owned->release();
+        }
+        dw(hw);
     }
-    if (!st.ok) { browse_free_pidl(st.sel_pidl); return nullptr; }
-    void *res = st.sel_pidl;
-    st.sel_pidl = nullptr;
-    if (!res && !st.sel_path.empty()) res = pidl_for(st.sel_path);
+    bool ok = st->ok;
+    void *res = nullptr;
+    wstr sel_path;
+    if (ok) {
+        res = st->sel_pidl;
+        st->sel_pidl = nullptr;
+        sel_path = std::move(st->sel_path);
+    }
+    unwind_guard.end();
+    st->release();
+    if (!ok) return nullptr;
+    if (!res && !sel_path.empty()) res = pidl_for(sel_path);
     if (bi->pszDisplayName) {
-        wstr n = !st.sel_path.empty() ? name_part(st.sel_path) : wstr();
-        if (n.empty()) n = st.sel_path;
+        wstr n = !sel_path.empty() ? name_part(sel_path) : wstr();
+        if (n.empty()) n = sel_path;
         if (n.size() >= 260) n.resize(259);
         str_out(bi->pszDisplayName, 260, n, wide, nullptr);
     }
@@ -1663,14 +1794,60 @@ struct CustomCtrl {
 };
 
 struct HeadlessDlgState {
+    LONG refs = 1;
     bool done = false;
     bool ok = false;
     bool destroyed = false;
     HRESULT hr = HR_CANCELLED;
+    HWND host = nullptr;
     HWND filetype_cb = nullptr;
     void *cmd_ctx = nullptr;
     void (*on_command)(void *, WPARAM, LPARAM) = nullptr;
+    void (*on_unwind_detach)(void *, HeadlessDlgState *) = nullptr;
+    std::vector<IFileDialogEvents_ *> pending_evs;
+    IShellItem_ *pending_item = nullptr;
+    IShellItemFilter *pending_flt = nullptr;
+    void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    void release() { if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) delete this; }
 };
+
+static void headless_dlg_unwind(void *p)
+{
+    auto *st = static_cast<HeadlessDlgState *>(p);
+    if (st->on_unwind_detach && st->cmd_ctx)
+        st->on_unwind_detach(st->cmd_ctx, st);
+    st->cmd_ctx = nullptr;
+    st->on_command = nullptr;
+    st->on_unwind_detach = nullptr;
+    while (!st->pending_evs.empty()) {
+        IFileDialogEvents_ *ev = st->pending_evs.back();
+        st->pending_evs.pop_back();
+        if (ev) { tt::AppCall app; ev->Release(); }
+    }
+    if (IShellItem_ *it = st->pending_item) {
+        st->pending_item = nullptr;
+        tt::AppCall app;
+        it->Release();
+    }
+    if (IShellItemFilter *flt = st->pending_flt) {
+        st->pending_flt = nullptr;
+        tt::AppCall app;
+        flt->Release();
+    }
+    HWND w = st->host;
+    st->host = nullptr;
+    if (w) {
+        if (auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW")) {
+            if (auto *owned = (HeadlessDlgState *)swl(w, -21 /* GWLP_USERDATA */, 0))
+                owned->release();
+        }
+        if (!st->destroyed) {
+            if (auto dw = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "DestroyWindow"))
+                dw(w);
+        }
+    }
+    st->release();
+}
 
 static LRESULT WINAPI float_sink_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -1688,14 +1865,26 @@ TT_IMAGE_PROCS("comdlg32", wndproc_float_sink, (void *)float_sink_wndproc)
 static LRESULT WINAPI headless_dlg_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     auto gwl = (LONG_PTR (WINAPI *)(HWND, int))tt_builtin_lookup("user32", "GetWindowLongPtrW");
+    auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW");
     auto def = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "DefWindowProcW");
+    if (msg == 0x0082 /* WM_NCDESTROY */ && swl) {
+        if (auto *owned = (HeadlessDlgState *)swl(hwnd, -21 /* GWLP_USERDATA */, 0)) {
+            owned->destroyed = true;
+            if (!owned->done) { owned->done = true; owned->ok = false; owned->hr = HR_CANCELLED; }
+            owned->release();
+        }
+        return def ? def(hwnd, msg, wp, lp) : 0;
+    }
     HeadlessDlgState *st = gwl ? (HeadlessDlgState *)gwl(hwnd, -21 /* GWLP_USERDATA */) : nullptr;
     if (st) {
+        struct Pin { HeadlessDlgState *s; ~Pin() { s->release(); } };
+        st->addref();
+        Pin pin{ st };
         if (msg == 0x0111 /* WM_COMMAND */) {
             WORD id = (WORD)(wp & 0xFFFFu);
             if (!lp && id == 1 /* IDOK */) { st->done = true; st->ok = true; st->hr = S_OK; return 0; }
             if (!lp && id == 2 /* IDCANCEL */) { st->done = true; st->ok = false; st->hr = HR_CANCELLED; return 0; }
-            if (st->on_command) { st->on_command(st->cmd_ctx, wp, lp); return 0; }
+            if (st->on_command && st->cmd_ctx) { st->on_command(st->cmd_ctx, wp, lp); return 0; }
         } else if (msg == 0x0010 /* WM_CLOSE */) {
             st->done = true; st->ok = false; st->hr = HR_CANCELLED; return 0;
         } else if (msg == 0x0002 /* WM_DESTROY */) {
@@ -1817,8 +2006,27 @@ protected:
     {
         std::vector<IFileDialogEvents_ *> snap;
         snap.reserve(events_.size());
-        for (auto &e : events_) { e.second->AddRef(); snap.push_back(e.second); }
+        for (auto &e : events_) {
+            if (!tt_probe_com_iface(e.second, 3, true)) continue;
+            { tt::AppCall app; e.second->AddRef(); }
+            snap.push_back(e.second);
+        }
         return snap;
+    }
+
+    static void detach_headless_state(void *ctx, HeadlessDlgState *st)
+    {
+        auto *self = static_cast<DialogBase *>(ctx);
+        for (auto &[cid, c] : self->ctrls_) c.hwnd = nullptr;
+        if (self->active_state_ == st) self->active_state_ = nullptr;
+        if (self->hwnd_ == st->host) self->hwnd_ = nullptr;
+    }
+
+    static void show_unwind(void *p)
+    {
+        auto *self = static_cast<DialogBase *>(p);
+        self->showing_ = false;
+        self->Release();
     }
 
     /* the program's answer: 0 = the dialog asks, 1 = replace, 2 = do not */
@@ -1882,15 +2090,17 @@ protected:
             HRESULT qhr;
             { tt::AppCall app; qhr = ev->QueryInterface(IID_IFileDialogControlEvents, (void **)&ce); }
             if (qhr == S_OK && ce) {
-                if (kind == CtrlKind::PushButton) {
-                    tt::AppCall app; ce->OnButtonClicked(static_cast<IFileDialogCustomize_ *>(self), cid);
-                } else if (kind == CtrlKind::CheckButton) {
-                    tt::AppCall app; ce->OnCheckButtonToggled(static_cast<IFileDialogCustomize_ *>(self), cid, checked);
-                } else if (is_container(kind)) {
-                    { tt::AppCall app; ce->OnControlActivating(static_cast<IFileDialogCustomize_ *>(self), cid); }
-                    if (has_sel) { tt::AppCall app; ce->OnItemSelected(static_cast<IFileDialogCustomize_ *>(self), cid, sel_item); }
+                if (tt_probe_com_iface(ce, 7, true)) {
+                    if (kind == CtrlKind::PushButton) {
+                        tt::AppCall app; ce->OnButtonClicked(static_cast<IFileDialogCustomize_ *>(self), cid);
+                    } else if (kind == CtrlKind::CheckButton) {
+                        tt::AppCall app; ce->OnCheckButtonToggled(static_cast<IFileDialogCustomize_ *>(self), cid, checked);
+                    } else if (is_container(kind)) {
+                        { tt::AppCall app; ce->OnControlActivating(static_cast<IFileDialogCustomize_ *>(self), cid); }
+                        if (has_sel) { tt::AppCall app; ce->OnItemSelected(static_cast<IFileDialogCustomize_ *>(self), cid, sel_item); }
+                    }
                 }
-                { tt::AppCall app; ce->Release(); }
+                if (tt_probe_com_iface(ce, 3, true)) { tt::AppCall app; ce->Release(); }
             }
             { tt::AppCall app; ev->Release(); }
         }
@@ -1937,14 +2147,29 @@ protected:
         auto smw = (sm_t)tt_builtin_lookup("user32", "SendMessageW");
         if (!cw || !dw || !pm || !dm) return E_FAIL;
 
+        auto *st = new (std::nothrow) HeadlessDlgState();
+        if (!st) return E_OUTOFMEMORY;
+        st->cmd_ctx = this;
+        st->on_command = handle_headless_command;
+        st->on_unwind_detach = detach_headless_state;
+        tt::UnwindUndo hl_guard(static_cast<void *>(st), headless_dlg_unwind);
+
         HWND w = cw(0, cls, title_.c_str(), 0x80000000u /* WS_POPUP */, 0, 0, 480, 320, owner, nullptr, nullptr, nullptr);
-        if (!w) return E_FAIL;
-        HeadlessDlgState st;
-        st.cmd_ctx = this;
-        st.on_command = handle_headless_command;
-        if (swl) swl(w, -21 /* GWLP_USERDATA */, (LONG_PTR)&st);
+        if (!w) {
+            st->cmd_ctx = nullptr;
+            st->on_command = nullptr;
+            st->on_unwind_detach = nullptr;
+            hl_guard.end();
+            st->release();
+            return E_FAIL;
+        }
+        st->host = w;
+        if (swl) {
+            st->addref();
+            swl(w, -21 /* GWLP_USERDATA */, (LONG_PTR)st);
+        }
         hwnd_ = w;
-        active_state_ = &st;
+        active_state_ = st;
 
         if (!types_.empty()) {
             if (!type_index_) type_index_ = 1;
@@ -1955,7 +2180,7 @@ protected:
                 int fi = type_index_ >= 1 && type_index_ <= types_.size() ? (int)type_index_ - 1 : 0;
                 smw(cb, 0x014E /* CB_SETCURSEL */, (WPARAM)fi, 0);
             }
-            st.filetype_cb = cb;
+            st->filetype_cb = cb;
         }
 
         if (!ctrls_.empty()) {
@@ -1969,7 +2194,6 @@ protected:
                 auto gdc = (gdc_t)tt_builtin_lookup("user32", "GetDC");
                 auto rdc = (rdc_t)tt_builtin_lookup("user32", "ReleaseDC");
                 auto dtw = (dtw_t)tt_builtin_lookup("user32", "DrawTextW");
-                HDC hdc = gdc ? gdc(sink) : nullptr;
                 auto ew = (BOOL (WINAPI *)(HWND, BOOL))tt_builtin_lookup("user32", "EnableWindow");
                 for (auto &[cid, c] : ctrls_) {
                     c.hwnd = nullptr;
@@ -1981,10 +2205,13 @@ protected:
                         cy += 28;
                     } else if (c.kind == CtrlKind::CheckButton) {
                         int h = 20;
-                        if (hdc && dtw && !c.label.empty()) {
-                            RectCd rc = { 0, 0, 160, 0 };
-                            dtw(hdc, c.label.c_str(), -1, &rc, 0x0410 /* DT_CALCRECT|DT_WORDBREAK */);
-                            if (rc.bottom > h) h = rc.bottom + 4;
+                        if (gdc && rdc && dtw && !c.label.empty()) {
+                            if (HDC hdc = gdc(sink)) {
+                                RectCd rc = { 0, 0, 160, 0 };
+                                dtw(hdc, c.label.c_str(), -1, &rc, 0x0410 /* DT_CALCRECT|DT_WORDBREAK */);
+                                if (rc.bottom > h) h = rc.bottom + 4;
+                                rdc(sink, hdc);
+                            }
                         } else if (c.label.size() > 28) {
                             h = 20 * (int)((c.label.size() + 27) / 28);
                         }
@@ -2020,7 +2247,6 @@ protected:
                     }
                     if (c.hwnd && !(c.state & CDCS_ENABLED) && ew) ew(c.hwnd, FALSE);
                 }
-                if (hdc && rdc) rdc(sink, hdc);
             }
         }
 
@@ -2033,16 +2259,18 @@ protected:
             }
         }
 
-        IShellItem_ *folder_item = nullptr;
-        if (!folder_.empty()) item_out(folder_, IID_IShellItem, (void **)&folder_item);
-        auto evs = snap_events();
-        for (auto *ev : evs) {
-            if (folder_item) { tt::AppCall app; ev->OnFolderChanging(static_cast<IFileDialog_ *>(this), folder_item); }
+        if (!folder_.empty()) item_out(folder_, IID_IShellItem, (void **)&st->pending_item);
+        st->pending_evs = snap_events();
+        for (size_t i = 0; i < st->pending_evs.size(); i++) {
+            IFileDialogEvents_ *ev = st->pending_evs[i];
+            if (st->pending_item) { tt::AppCall app; ev->OnFolderChanging(static_cast<IFileDialog_ *>(this), st->pending_item); }
             { tt::AppCall app; ev->OnFolderChange(static_cast<IFileDialog_ *>(this)); }
             if (!types_.empty()) { tt::AppCall app; ev->OnTypeChange(static_cast<IFileDialog_ *>(this)); }
+            st->pending_evs[i] = nullptr;
             { tt::AppCall app; ev->Release(); }
         }
-        if (folder_item) { tt::AppCall app; folder_item->Release(); }
+        st->pending_evs.clear();
+        if (IShellItem_ *fi = st->pending_item) { st->pending_item = nullptr; tt::AppCall app; fi->Release(); }
 
         auto pqm = (void (WINAPI *)(int))tt_builtin_lookup("user32", "PostQuitMessage");
         DWORD start_ms = gtc ? gtc() : 0;
@@ -2052,15 +2280,15 @@ protected:
             while (pm(&msg, nullptr, 0, 0, 1 /* PM_REMOVE */)) {
                 if (msg.m == 0x0012 /* WM_QUIT */) {
                     if (pqm) pqm((int)msg.wp);
-                    st.done = true; st.ok = false; st.hr = HR_CANCELLED;
+                    st->done = true; st->ok = false; st->hr = HR_CANCELLED;
                     break;
                 }
                 if (tm) tm(&msg);
                 dm(&msg);
-                if (st.done) break;
+                if (st->done) break;
             }
-            if (st.done) {
-                if (st.ok) {
+            if (st->done) {
+                if (st->ok) {
                     if (!type_index_ && !types_.empty()) type_index_ = 1;
                     wstr base_dir = !folder_.empty() ? folder_ : default_folder_;
                     wstr fname = name_;
@@ -2092,9 +2320,9 @@ protected:
                     results_.clear();
                     if (!full.empty()) results_.push_back(full);
                     shown_ok_ = !results_.empty();
-                    /* Clear st.done/st.ok before events so Close() called inside callbacks is preserved. */
-                    st.done = false;
-                    st.ok = false;
+                    /* Clear st->done/st->ok before events so Close() called inside callbacks is preserved. */
+                    st->done = false;
+                    st->ok = false;
                     bool refused = false;
                     if (save_ && (options_ & FOS_OVERWRITEPROMPT) && !full.empty() && gfa && gfa(full.c_str()) != 0xFFFFFFFFu) {
                         refused = ask_overwrite(full) == 2;
@@ -2102,29 +2330,35 @@ protected:
                     if (!refused && item_filter_ && !full.empty()) {
                         IShellItemFilter *flt = item_filter_;
                         { tt::AppCall app; flt->AddRef(); }
-                        IShellItem_ *fi_item = nullptr;
-                        if (item_out(full, IID_IShellItem, (void **)&fi_item) == S_OK && fi_item) {
+                        st->pending_flt = flt;
+                        if (item_out(full, IID_IShellItem, (void **)&st->pending_item) == S_OK && st->pending_item) {
                             HRESULT ihr;
-                            { tt::AppCall app; ihr = flt->IncludeItem(fi_item); }
+                            { tt::AppCall app; ihr = flt->IncludeItem(st->pending_item); }
                             if (ihr == S_FALSE) refused = true;
+                            IShellItem_ *fi_item = st->pending_item;
+                            st->pending_item = nullptr;
                             { tt::AppCall app; fi_item->Release(); }
                         }
+                        st->pending_flt = nullptr;
                         { tt::AppCall app; flt->Release(); }
                     }
                     if (!refused) {
-                        auto ok_evs = snap_events();
-                        for (auto *ev : ok_evs) {
+                        st->pending_evs = snap_events();
+                        for (size_t i = 0; i < st->pending_evs.size(); i++) {
+                            IFileDialogEvents_ *ev = st->pending_evs[i];
                             HRESULT ohr;
                             { tt::AppCall app; ohr = ev->OnFileOk(static_cast<IFileDialog_ *>(this)); }
                             if (ohr == S_FALSE) refused = true;
+                            st->pending_evs[i] = nullptr;
                             { tt::AppCall app; ev->Release(); }
                         }
+                        st->pending_evs.clear();
                     }
                     if (!refused) { out_hr = S_OK; break; }
                     shown_ok_ = false;
-                    if (st.done && !st.ok) { out_hr = st.hr; break; }
+                    if (st->done && !st->ok) { out_hr = st->hr; break; }
                 } else {
-                    out_hr = st.hr;
+                    out_hr = st->hr;
                     break;
                 }
             }
@@ -2132,13 +2366,21 @@ protected:
             if (now_ms - start_ms >= 2000) { out_hr = HR_CANCELLED; break; }
             if (mwmo) mwmo(0, nullptr, FALSE, 25, 0x04FF /* QS_ALLINPUT */);
         }
-        for (auto &[cid, c] : ctrls_) c.hwnd = nullptr;
-        active_state_ = nullptr;
-        hwnd_ = nullptr;
-        if (!st.destroyed) {
-            if (swl) swl(w, -21 /* GWLP_USERDATA */, 0);
-            dw(w);
+        detach_headless_state(this, st);
+        st->cmd_ctx = nullptr;
+        st->on_command = nullptr;
+        st->on_unwind_detach = nullptr;
+        HWND hw = st->host;
+        st->host = nullptr;
+        if (hw && !st->destroyed) {
+            if (swl) {
+                if (auto *owned = (HeadlessDlgState *)swl(hw, -21 /* GWLP_USERDATA */, 0))
+                    owned->release();
+            }
+            dw(hw);
         }
+        hl_guard.end();
+        st->release();
         return out_hr;
     }
 
@@ -2169,6 +2411,7 @@ public:
         if (showing_) return E_UNEXPECTED;
         AddRef(); /* stay alive across re-entrant IFileDialogEvents / message callbacks */
         showing_ = true;
+        tt::UnwindUndo show_guard(static_cast<void *>(this), show_unwind);
         HRESULT ret = E_FAIL;
         for (;;) {
             tt_portal_request req;
@@ -2226,12 +2469,18 @@ public:
             bool refused = false;
             auto evs = snap_events();
             for (auto *ev : evs) {
-                if (ev->OnFileOk(static_cast<IFileDialog_ *>(this)) == S_FALSE) refused = true;
-                ev->Release();
+                HRESULT ohr = S_OK;
+                if (tt_probe_com_iface(ev, 4, true)) {
+                    tt::AppCall app;
+                    ohr = ev->OnFileOk(static_cast<IFileDialog_ *>(this));
+                }
+                if (ohr == S_FALSE) refused = true;
+                { tt::AppCall app; ev->Release(); }
             }
             if (!refused) { ret = S_OK; break; }
             shown_ok_ = false;
         }
+        show_guard.end();
         showing_ = false;
         Release();
         return ret;
@@ -2241,7 +2490,21 @@ public:
         if (!specs) return E_INVALIDARG;
         if (!types_.empty()) return E_UNEXPECTED;
         if (!n) return S_OK;
-        for (UINT i = 0; i < n; i++) types_.push_back({ specs[i].pszName ? specs[i].pszName : (const WCHAR *)u"", specs[i].pszSpec ? specs[i].pszSpec : (const WCHAR *)u"" });
+        if (n > 4096u || !tt_probe_read_array(specs, n, sizeof(COMDLG_FILTERSPEC_)))
+            return E_INVALIDARG;
+        std::vector<std::pair<wstr, wstr>> tmp;
+        tmp.reserve(n);
+        for (UINT i = 0; i < n; i++) {
+            COMDLG_FILTERSPEC_ sp{};
+            memcpy(&sp, &specs[i], sizeof(sp));
+            std::u16string name, spec;
+            if (!tt_read_guest_wstr(sp.pszName, name, 32768, true) ||
+                !tt_read_guest_wstr(sp.pszSpec, spec, 32768, true))
+                return E_INVALIDARG;
+            tmp.emplace_back(wstr((const WCHAR *)name.data(), name.size()),
+                             wstr((const WCHAR *)spec.data(), spec.size()));
+        }
+        types_ = std::move(tmp);
         return S_OK;
     }
     HRESULT WINAPI SetFileTypeIndex(UINT i) override
@@ -2256,6 +2519,8 @@ public:
     HRESULT WINAPI Advise(IFileDialogEvents_ *ev, DWORD *cookie) override
     {
         if (!ev || !cookie) return E_INVALIDARG;
+        if (!tt_probe_write_obj(cookie)) return E_POINTER;
+        if (!tt_probe_com_iface(ev, 10, true)) return E_INVALIDARG;
         DWORD c = next_cookie_++;
         { tt::AppCall app; ev->AddRef(); }
         events_.push_back({ c, ev });
@@ -2355,12 +2620,19 @@ public:
     {
         IShellItemFilter *nf = nullptr;
         if (pFilter) {
+            if (!tt_probe_com_iface(pFilter, 3, true)) return E_INVALIDARG;
             auto *unk = static_cast<tt::IUnknown *>(pFilter);
-            if (unk->QueryInterface(IID_IShellItemFilter, (void **)&nf) < 0 || !nf)
+            HRESULT qhr;
+            { tt::AppCall app; qhr = unk->QueryInterface(IID_IShellItemFilter, (void **)&nf); }
+            if (qhr < 0 || !nf) return E_NOINTERFACE;
+            if (!tt_probe_com_iface(nf, 5, true)) {
+                if (tt_probe_com_iface(nf, 3, true)) { tt::AppCall app; nf->Release(); }
                 return E_NOINTERFACE;
+            }
         }
-        if (item_filter_) item_filter_->Release();
+        IShellItemFilter *old = item_filter_;
         item_filter_ = nf;
+        if (old) { tt::AppCall app; old->Release(); }
         return S_OK;
     }
 

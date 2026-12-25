@@ -21,6 +21,7 @@
 #include "util/com_alloc.h"
 #include "util/guid.h"
 #include "util/guest_probe.h"
+#include "util/locked_copy.h"
 #include "util/oleaut_decl.h"
 #include "util/file_save.h"
 #include <algorithm>
@@ -1351,9 +1352,7 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
         HRESULT WINAPI GetHotkey(WORD *pwHotkey) override
         {
             if (!pwHotkey || !tt_mem_writable(pwHotkey, sizeof(*pwHotkey))) return E_POINTER;
-            pthread_mutex_lock(&owner->lock_);
-            *pwHotkey = owner->data_.hotkey;
-            pthread_mutex_unlock(&owner->lock_);
+            *pwHotkey = tt::locked_copy(owner->lock_, owner->data_.hotkey);
             return S_OK;
         }
         HRESULT WINAPI SetHotkey(WORD wHotkey) override
@@ -1368,9 +1367,7 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
         HRESULT WINAPI GetShowCmd(int *piShowCmd) override
         {
             if (!piShowCmd || !tt_mem_writable(piShowCmd, sizeof(*piShowCmd))) return E_POINTER;
-            pthread_mutex_lock(&owner->lock_);
-            *piShowCmd = owner->data_.show_cmd;
-            pthread_mutex_unlock(&owner->lock_);
+            *piShowCmd = tt::locked_copy(owner->lock_, owner->data_.show_cmd);
             return S_OK;
         }
         HRESULT WINAPI SetShowCmd(int iShowCmd) override

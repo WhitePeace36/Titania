@@ -12913,3 +12913,8 @@ src/dwrite.cpp                       ^test_h10_w2a_d2d_1440\b
 src/d2d1_svg.cpp                     ^test_h10_w2a_d2d_1440\b
 src/d2d1_list.cpp                    ^test_h10_w2a_d2d_1440\b
 src/gdi_region.cpp                   ^test_h10_w2a_d2d_1440\b
+src/p2_launcher_ui_classes.cpp       ^test_h10_w1g_ui_1440\b
+src/comdlg.cpp                       ^test_h10_w1g_ui_1440\b
+src/ieframe_webbrowser.cpp           ^test_h10_w1g_ui_1440\b
+src/shdocvw.cpp                      ^test_h10_w1g_ui_1440\b
+tests/test_h10_w1g_ui_1440.c         ^test_h10_w1g_ui_1440\b

@@ -1217,14 +1217,18 @@ class UIAnimationVariableImpl final : public IUIAnimationVariable_ {
 
     HRESULT set_bound_vec(bool is_lower, const double *bound, UINT cDimension)
     {
+        if (!cDimension || !bound) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        size_t dim = values_.size();
+        pthread_mutex_unlock(&mu_);
+        if ((size_t)cDimension != dim) return E_INVALIDARG;
         size_t bytes = 0;
-        if (!cDimension || !bound || !tt::checked_mul((size_t)cDimension, sizeof(double), &bytes) || !tt_mem_readable(bound, bytes))
+        if (!tt::checked_mul(dim, sizeof(double), &bytes) || !tt_mem_readable(bound, bytes))
             return E_INVALIDARG;
-        std::vector<double> copy(cDimension);
+        std::vector<double> copy(dim);
         memcpy(copy.data(), bound, bytes);
         for (double d : copy) if (std::isnan(d)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
-        if (cDimension != (UINT)values_.size()) { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
         if (is_lower) { lower_bounds_ = std::move(copy); lower_bound_ = lower_bounds_[0]; }
         else { upper_bounds_ = std::move(copy); upper_bound_ = upper_bounds_[0]; }
         pthread_mutex_unlock(&mu_);
@@ -5534,40 +5538,47 @@ public:
         auto gwl = (LONG_PTR (WINAPI *)(HWND, int))tt_builtin_lookup("user32", "GetWindowLongPtrW");
         auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW");
         auto def = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "DefWindowProcW");
-        NameSpaceTreeControlImpl *self = gwl ? (NameSpaceTreeControlImpl *)gwl(hwnd, -21 /* GWLP_USERDATA */) : nullptr;
-        if (msg == 0x004E /* WM_NOTIFY */ && self && lp) {
-            struct NMHDR_ { HWND hwndFrom; UINT_PTR idFrom; UINT code; };
-            struct TVITEMW_n { UINT mask; HANDLE hItem; UINT state, stateMask; WCHAR *pszText; int cchTextMax, iImage, iSelectedImage, cChildren; LPARAM lParam; };
-            struct NMTREEVIEWW_n { NMHDR_ hdr; UINT action; TVITEMW_n itemOld, itemNew; POINT_ ptDrag; };
-            if (!tt_mem_readable((const void *)lp, sizeof(NMHDR_))) return 0;
-            const NMHDR_ *hdr = (const NMHDR_ *)lp;
-            if (hdr->hwndFrom != self->get_tv_hwnd()) return def ? def(hwnd, msg, wp, lp) : 0;
-            if (hdr->code == (UINT)-454 /* TVN_ITEMEXPANDINGW */ ||
-                hdr->code == (UINT)-455 /* TVN_ITEMEXPANDEDW */ ||
-                hdr->code == (UINT)-451 /* TVN_SELCHANGEDW */) {
-                if (!tt_mem_readable((const void *)lp, sizeof(NMTREEVIEWW_n))) return 0;
-                const NMTREEVIEWW_n *nm = (const NMTREEVIEWW_n *)lp;
+        if (msg == 0x004E /* WM_NOTIFY */ && lp) {
+            NameSpaceTreeControlImpl *self = gwl ? (NameSpaceTreeControlImpl *)gwl(hwnd, -21 /* GWLP_USERDATA */) : nullptr;
+            if (self) {
                 self->AddRef();
-                if (hdr->code == (UINT)-454) {
-                    if ((nm->action & 3u) == 2u /* TVE_EXPAND */) self->handle_tv_expanding(nm->itemNew.hItem);
-                } else if (hdr->code == (UINT)-455) {
-                    if ((nm->action & 3u) == 2u /* TVE_EXPAND */) self->handle_tv_expanded(nm->itemNew.hItem);
-                    else if ((nm->action & 3u) == 1u /* TVE_COLLAPSE */) self->handle_tv_collapsed(nm->itemNew.hItem);
-                } else {
-                    self->handle_tv_selchanged(nm->itemNew.hItem);
+                struct NMHDR_ { HWND hwndFrom; UINT_PTR idFrom; UINT code; };
+                struct TVITEMW_n { UINT mask; HANDLE hItem; UINT state, stateMask; WCHAR *pszText; int cchTextMax, iImage, iSelectedImage, cChildren; LPARAM lParam; };
+                struct NMTREEVIEWW_n { NMHDR_ hdr; UINT action; TVITEMW_n itemOld, itemNew; POINT_ ptDrag; };
+                bool call_def = false;
+                if (tt_mem_readable((const void *)lp, sizeof(NMHDR_))) {
+                    const NMHDR_ *hdr = (const NMHDR_ *)lp;
+                    if (hdr->hwndFrom != self->get_tv_hwnd()) {
+                        call_def = true;
+                    } else if (hdr->code == (UINT)-454 /* TVN_ITEMEXPANDINGW */ ||
+                               hdr->code == (UINT)-455 /* TVN_ITEMEXPANDEDW */ ||
+                               hdr->code == (UINT)-451 /* TVN_SELCHANGEDW */) {
+                        if (tt_mem_readable((const void *)lp, sizeof(NMTREEVIEWW_n))) {
+                            const NMTREEVIEWW_n *nm = (const NMTREEVIEWW_n *)lp;
+                            if (hdr->code == (UINT)-454) {
+                                if ((nm->action & 3u) == 2u /* TVE_EXPAND */) self->handle_tv_expanding(nm->itemNew.hItem);
+                            } else if (hdr->code == (UINT)-455) {
+                                if ((nm->action & 3u) == 2u /* TVE_EXPAND */) self->handle_tv_expanded(nm->itemNew.hItem);
+                                else if ((nm->action & 3u) == 1u /* TVE_COLLAPSE */) self->handle_tv_collapsed(nm->itemNew.hItem);
+                            } else {
+                                self->handle_tv_selchanged(nm->itemNew.hItem);
+                            }
+                        }
+                    }
                 }
                 self->Release();
+                return call_def ? (def ? def(hwnd, msg, wp, lp) : 0) : 0;
             }
-            return 0;
         }
-        if (msg == 0x0082 /* WM_NCDESTROY */ && self) {
-            if (swl) swl(hwnd, -21, 0);
-            bool drop_ref = false;
-            pthread_mutex_lock(&self->mu_);
-            if (self->hwnd_host_ == hwnd) { self->hwnd_host_ = nullptr; self->hwnd_tv_ = nullptr; drop_ref = true; }
-            pthread_mutex_unlock(&self->mu_);
-            if (drop_ref) {
-                erase_tv_owner(self);
+        if (msg == 0x0082 /* WM_NCDESTROY */ && swl) {
+            NameSpaceTreeControlImpl *self = (NameSpaceTreeControlImpl *)swl(hwnd, -21 /* GWLP_USERDATA */, 0);
+            if (self) {
+                HWND keep_tv = nullptr;
+                pthread_mutex_lock(&self->mu_);
+                if (self->hwnd_host_ == hwnd) { self->hwnd_host_ = nullptr; self->hwnd_tv_ = nullptr; }
+                else keep_tv = self->hwnd_tv_;
+                pthread_mutex_unlock(&self->mu_);
+                erase_tv_owner(self, keep_tv);
                 self->Release();
             }
         }
@@ -5578,11 +5589,9 @@ private:
     static void destroy_host_hwnd(HWND hw)
     {
         if (!hw) return;
-        auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW");
         auto iw = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "IsWindow");
         auto dw = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "DestroyWindow");
         if (iw && !iw(hw)) return;
-        if (swl) swl(hw, -21 /* GWLP_USERDATA */, 0);
         if (dw) dw(hw);
     }
 
@@ -5970,46 +5979,77 @@ public:
         auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW");
         auto gwl = (LONG_PTR (WINAPI *)(HWND, int))tt_builtin_lookup("user32", "GetWindowLongPtrW");
         auto sm = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "SendMessageW");
-        HWND host = nullptr, tv = nullptr;
+        struct SelfPin { NameSpaceTreeControlImpl *s; ~SelfPin() { s->Release(); } };
+        AddRef();
+        SelfPin pin{ this };
+        HWND host = nullptr, tv = nullptr, old_host = nullptr;
         if (cw) {
             int w = rc.right - rc.left, h = rc.bottom - rc.top;
             DWORD hstyle = 0x40000000u /* WS_CHILD */ | 0x10000000u /* WS_VISIBLE */ | 0x04000000u /* WS_CLIPSIBLINGS */ | 0x02000000u /* WS_CLIPCHILDREN */;
             host = cw(0, host_cls, (const WCHAR *)u"", hstyle, rc.left, rc.top, w, h, hwndParent, nullptr, nullptr, nullptr);
+            if (host && iw && !iw(host)) host = nullptr;
             if (host) {
-                /* Hold the host-window COM ref before publishing `this` in GWLP_USERDATA. */
-                AddRef();
-                if (swl) swl(host, -21 /* GWLP_USERDATA */, (LONG_PTR)this);
+                /* Hold the host-window COM ref before publishing `this` in GWLP_USERDATA, and record
+                 * hwnd_host_ before creating the child treeview so a hook destroying `host` clears it. */
+                if (swl) {
+                    AddRef();
+                    swl(host, -21 /* GWLP_USERDATA */, (LONG_PTR)this);
+                }
+                pthread_mutex_lock(&mu_);
+                old_host = hwnd_host_;
+                parent_ = hwndParent;
+                hwnd_host_ = host;
+                hwnd_tv_ = nullptr;
+                last_caret_hti_ = nullptr;
+                rect_ = rc;
+                style_ = nsctsFlags;
+                pthread_mutex_unlock(&mu_);
+                if (old_host && old_host != host) {
+                    erase_tv_owner(this);
+                    destroy_host_hwnd(old_host);
+                }
                 DWORD tvstyle = hstyle | 0x00010000u /* WS_TABSTOP */ | 0x8000u /* TVS_NOHSCROLL */ | 0x4000u /* TVS_NONEVENHEIGHT */ |
                                 0x0800u /* TVS_INFOTIP */ | 0x0200u /* TVS_TRACKSELECT */ | 0x0008u /* TVS_EDITLABELS */;
                 tv = cw(0, tv_cls, (const WCHAR *)u"", tvstyle, 0, 0, w, h, host, (HANDLE)100, nullptr, nullptr);
                 if (tv) {
-                    if (sm) sm(tv, 0x112C /* TVM_SETEXTENDEDSTYLE */, 0x0415u, 0x0415u);
-                    if (swl) {
-                        void *orig = gwl ? (void *)gwl(tv, -4 /* GWLP_WNDPROC */) : nullptr;
-                        pthread_mutex_lock(&mu_);
-                        orig_tv_proc_ = orig;
-                        pthread_mutex_unlock(&mu_);
-                        pthread_mutex_lock(&tv_map_mu());
-                        tv_map()[tv] = this;
-                        pthread_mutex_unlock(&tv_map_mu());
-                        swl(tv, -4 /* GWLP_WNDPROC */, (LONG_PTR)nstc_tv_wndproc);
+                    bool host_alive = false;
+                    pthread_mutex_lock(&mu_);
+                    host_alive = (hwnd_host_ == host);
+                    if (host_alive) hwnd_tv_ = tv;
+                    pthread_mutex_unlock(&mu_);
+                    if (host_alive) {
+                        if (sm) sm(tv, 0x112C /* TVM_SETEXTENDEDSTYLE */, 0x0415u, 0x0415u);
+                        if (swl) {
+                            void *orig = gwl ? (void *)gwl(tv, -4 /* GWLP_WNDPROC */) : nullptr;
+                            bool still_alive = false;
+                            pthread_mutex_lock(&mu_);
+                            still_alive = (hwnd_host_ == host && hwnd_tv_ == tv);
+                            if (still_alive) orig_tv_proc_ = orig;
+                            pthread_mutex_unlock(&mu_);
+                            if (still_alive) {
+                                pthread_mutex_lock(&tv_map_mu());
+                                tv_map()[tv] = this;
+                                pthread_mutex_unlock(&tv_map_mu());
+                                swl(tv, -4 /* GWLP_WNDPROC */, (LONG_PTR)nstc_tv_wndproc);
+                            }
+                        }
                     }
                 }
+                return S_OK;
             }
         }
         pthread_mutex_lock(&mu_);
-        HWND old_host = hwnd_host_;
+        old_host = hwnd_host_;
         parent_ = hwndParent;
-        hwnd_host_ = host;
-        hwnd_tv_ = tv;
+        hwnd_host_ = nullptr;
+        hwnd_tv_ = nullptr;
         last_caret_hti_ = nullptr;
         rect_ = rc;
         style_ = nsctsFlags;
         pthread_mutex_unlock(&mu_);
-        if (old_host && old_host != host) {
+        if (old_host) {
+            erase_tv_owner(this);
             destroy_host_hwnd(old_host);
-            erase_tv_owner(this, tv);
-            Release();
         }
         return S_OK;
     }
@@ -9076,21 +9116,41 @@ public:
         if (!__atomic_load_n(&sh32_loaded, __ATOMIC_ACQUIRE) && tt_load_library("shell32.dll", nullptr))
             __atomic_store_n(&sh32_loaded, true, __ATOMIC_RELEASE);
         auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", is_u ? "SetWindowLongPtrW" : "SetWindowLongPtrA");
+        bool need_subclass = false;
         pthread_mutex_lock(&g_ac_map_mu);
         auto it = g_ac_map.find(hwndEdit);
         if (it != g_ac_map.end() && it->second != this) {
             orig_proc_ = it->second->orig_proc_;
             edit_unicode_ = it->second->edit_unicode_;
             it->second = this;
-        } else {
-            void *prev = swl ? (void *)swl(hwndEdit, -4 /* GWLP_WNDPROC */, (LONG_PTR)ac_edit_wndproc) : nullptr;
-            if (prev != (void *)ac_edit_wndproc && tt_builtin_thunk_target(prev) != (void *)ac_edit_wndproc) {
-                orig_proc_ = prev;
-                edit_unicode_ = is_u;
-            }
-            g_ac_map[hwndEdit] = this;
+        } else if (it == g_ac_map.end()) {
+            need_subclass = true;
         }
         pthread_mutex_unlock(&g_ac_map_mu);
+        if (need_subclass) {
+            /* Subclass off-lock to avoid AB-BA inversion between g_ac_map_mu and user32 win_lock. */
+            void *prev = swl ? (void *)swl(hwndEdit, -4 /* GWLP_WNDPROC */, (LONG_PTR)ac_edit_wndproc) : nullptr;
+            bool prev_is_orig = (prev != nullptr && prev != (void *)ac_edit_wndproc && tt_builtin_thunk_target(prev) != (void *)ac_edit_wndproc);
+            pthread_mutex_lock(&g_ac_map_mu);
+            auto it2 = g_ac_map.find(hwndEdit);
+            if (it2 != g_ac_map.end() && it2->second != this) {
+                if (it2->second->orig_proc_) {
+                    orig_proc_ = it2->second->orig_proc_;
+                    edit_unicode_ = it2->second->edit_unicode_;
+                } else if (prev_is_orig) {
+                    orig_proc_ = prev;
+                    edit_unicode_ = is_u;
+                }
+                it2->second = this;
+            } else {
+                if (prev_is_orig) {
+                    orig_proc_ = prev;
+                    edit_unicode_ = is_u;
+                }
+                g_ac_map[hwndEdit] = this;
+            }
+            pthread_mutex_unlock(&g_ac_map_mu);
+        }
         return S_OK;
     }
     HRESULT WINAPI Enable(BOOL fEnable) override { pthread_mutex_lock(&mu_); enabled_ = fEnable; pthread_mutex_unlock(&mu_); return S_OK; }
@@ -9705,16 +9765,15 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
 public:
     static LRESULT WINAPI eb_host_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     {
-        auto gwl = (LONG_PTR (WINAPI *)(HWND, int))tt_builtin_lookup("user32", "GetWindowLongPtrW");
         auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW");
         auto def = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "DefWindowProcW");
-        if (msg == 0x0082 /* WM_NCDESTROY */ && gwl) {
-            ExplorerBrowserImpl *self = (ExplorerBrowserImpl *)gwl(hwnd, -21 /* GWLP_USERDATA */);
+        if (msg == 0x0082 /* WM_NCDESTROY */ && swl) {
+            ExplorerBrowserImpl *self = (ExplorerBrowserImpl *)swl(hwnd, -21 /* GWLP_USERDATA */, 0);
             if (self) {
-                if (swl) swl(hwnd, -21, 0);
                 pthread_mutex_lock(&self->mu_);
                 if (self->hwnd_ == hwnd) self->hwnd_ = nullptr;
                 pthread_mutex_unlock(&self->mu_);
+                self->Release();
             }
         }
         return def ? def(hwnd, msg, wp, lp) : 0;
@@ -9724,11 +9783,9 @@ private:
     static void destroy_eb_hwnd(HWND hw)
     {
         if (!hw) return;
-        auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW");
         auto iw = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "IsWindow");
         auto dw = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "DestroyWindow");
         if (iw && !iw(hw)) return;
-        if (swl) swl(hw, -21 /* GWLP_USERDATA */, 0);
         if (dw) dw(hw);
     }
 
@@ -9768,9 +9825,36 @@ private:
         return S_OK;
     }
 
+    void destroy_impl()
+    {
+        std::vector<ComBox *> drop;
+        ComBox *old_view = nullptr;
+        HWND hw = nullptr;
+        pthread_mutex_lock(&mu_);
+        destroyed_ = true;
+        for (auto &kv : sinks_) drop.push_back(kv.second);
+        sinks_.clear();
+        old_view = view_;
+        view_ = nullptr;
+        hw = hwnd_;
+        hwnd_ = nullptr;
+        parent_ = nullptr;
+        focused_ = false;
+        pthread_mutex_unlock(&mu_);
+        if (old_view) {
+            if (old_view->ptr && guest_com_ok(old_view->ptr, 11)) {
+                tt::AppCall app;
+                static_cast<IShellView_p2 *>(old_view->ptr)->DestroyViewWindow();
+            }
+            old_view->unpin();
+        }
+        if (hw) destroy_eb_hwnd(hw);
+        for (auto *b : drop) if (b) b->unpin();
+    }
+
     ~ExplorerBrowserImpl()
     {
-        Destroy();
+        destroy_impl();
         for (auto &kv : toolbars_) if (kv.second) kv.second->unpin();
         if (site_) site_->unpin();
         pthread_mutex_destroy(&mu_);
@@ -9853,13 +9937,20 @@ public:
         typedef HWND (WINAPI *cw_t)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HANDLE, void *);
         auto cw = (cw_t)tt_builtin_lookup("user32", "CreateWindowExW");
         auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW");
+        struct SelfPin { ExplorerBrowserImpl *s; ~SelfPin() { s->Release(); } };
+        AddRef();
+        SelfPin pin{ this };
         HWND hw = nullptr;
         if (cw) {
             int w = in_rc.right - in_rc.left, h = in_rc.bottom - in_rc.top;
             DWORD st = 0x40000000u /* WS_CHILD */ | 0x10000000u /* WS_VISIBLE */ | 0x04000000u | 0x02000000u;
             if (!(opts & 0x00000040 /* EBO_NOBORDER */)) st |= 0x00800000u /* WS_BORDER */;
             hw = cw(0x00010000u /* WS_EX_CONTROLPARENT */, cls, (const WCHAR *)u"", st, in_rc.left, in_rc.top, w, h, hwndParent, nullptr, nullptr, nullptr);
-            if (hw && swl) swl(hw, -21 /* GWLP_USERDATA */, (LONG_PTR)this);
+            if (hw && iw && !iw(hw)) hw = nullptr;
+            if (hw && swl) {
+                AddRef(); /* owned by hw's GWLP_USERDATA until WM_NCDESTROY */
+                swl(hw, -21 /* GWLP_USERDATA */, (LONG_PTR)this);
+            }
         }
         pthread_mutex_lock(&mu_);
         HWND old_hw = hwnd_;
@@ -9873,29 +9964,9 @@ public:
     }
     HRESULT WINAPI Destroy() override
     {
-        std::vector<ComBox *> drop;
-        ComBox *old_view = nullptr;
-        HWND hw = nullptr;
-        pthread_mutex_lock(&mu_);
-        destroyed_ = true;
-        for (auto &kv : sinks_) drop.push_back(kv.second);
-        sinks_.clear();
-        old_view = view_;
-        view_ = nullptr;
-        hw = hwnd_;
-        hwnd_ = nullptr;
-        parent_ = nullptr;
-        focused_ = false;
-        pthread_mutex_unlock(&mu_);
-        if (old_view) {
-            if (old_view->ptr && guest_com_ok(old_view->ptr, 11)) {
-                tt::AppCall app;
-                static_cast<IShellView_p2 *>(old_view->ptr)->DestroyViewWindow();
-            }
-            old_view->unpin();
-        }
-        if (hw) destroy_eb_hwnd(hw);
-        for (auto *b : drop) if (b) b->unpin();
+        AddRef();
+        destroy_impl();
+        Release();
         return S_OK;
     }
     HRESULT WINAPI SetRect(HANDLE *phdwp, RECT_ rc) override

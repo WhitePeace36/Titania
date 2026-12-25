@@ -23,6 +23,7 @@
 #include "util/com_alloc.h"
 #include "util/file_url.h"
 #include "util/guest_probe.h"
+#include "util/locked_copy.h"
 #include "util/disp_table.h"
 #include "util/oleaut_decl.h"
 #include "util/str_conv.h"
@@ -2795,8 +2796,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             HRESULT WINAPI GetRect(RECT_ie *r) override
             {
                 if (!r || !tt_mem_writable(r, sizeof(*r))) return E_POINTER;
-                tt::ScopedLock lk(o->mu_);
-                *r = o->pos_rect_;
+                *r = tt::locked_copy(o->mu_, o->pos_rect_);
                 return S_OK;
             }
             HRESULT WINAPI SetRectComplex(RECT_ie *, RECT_ie *, RECT_ie *, RECT_ie *) override { return E_NOTIMPL; }
@@ -3100,15 +3100,16 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         HRESULT WINAPI GetFrameSrc(LPWSTR *pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
         HRESULT WINAPI GetFramesContainer(IOleContainer_ie **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
         HRESULT WINAPI SetFrameOptions(DWORD f) override { tt::ScopedLock lk(o->mu_); o->frame_options_ = f; return S_OK; }
-        HRESULT WINAPI GetFrameOptions(DWORD *pf) override { if (!pf || !tt_mem_writable(pf, sizeof(*pf))) return E_POINTER; tt::ScopedLock lk(o->mu_); *pf = o->frame_options_; return S_OK; }
+        HRESULT WINAPI GetFrameOptions(DWORD *pf) override { if (!pf || !tt_mem_writable(pf, sizeof(*pf))) return E_POINTER; *pf = tt::locked_copy(o->mu_, o->frame_options_); return S_OK; }
         HRESULT WINAPI SetFrameMargins(DWORD w, DWORD h) override { tt::ScopedLock lk(o->mu_); o->frame_margin_w_ = w; o->frame_margin_h_ = h; return S_OK; }
         HRESULT WINAPI GetFrameMargins(DWORD *pw, DWORD *ph) override
         {
             if (pw && !tt_mem_writable(pw, sizeof(*pw))) return E_POINTER;
             if (ph && !tt_mem_writable(ph, sizeof(*ph))) return E_POINTER;
-            tt::ScopedLock lk(o->mu_);
-            if (pw) *pw = o->frame_margin_w_;
-            if (ph) *ph = o->frame_margin_h_;
+            DWORD w = 0, h = 0;
+            { tt::ScopedLock lk(o->mu_); w = o->frame_margin_w_; h = o->frame_margin_h_; }
+            if (pw) *pw = w;
+            if (ph) *ph = h;
             return S_OK;
         }
         HRESULT WINAPI RemoteNavigate(ULONG, ULONG *) override { return E_NOTIMPL; }
@@ -3212,9 +3213,12 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             if (!pAdvSink || !pdwConnection || !tt_probe_com_iface(pAdvSink, 3, true)) return E_INVALIDARG;
             SelfPin pin(o);
             SharedGuest<IAdviseSink_ie> ref = make_shared_guest(pAdvSink, true);
-            tt::ScopedLock lk(o->mu_);
-            DWORD cookie = o->next_adv_cookie_++;
-            o->ole_advises_.emplace_back(cookie, std::move(ref));
+            DWORD cookie = 0;
+            {
+                tt::ScopedLock lk(o->mu_);
+                cookie = o->next_adv_cookie_++;
+                o->ole_advises_.emplace_back(cookie, std::move(ref));
+            }
             *pdwConnection = cookie;
             return S_OK;
         }
@@ -3256,8 +3260,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         HRESULT WINAPI GetWindow(HWND *phwnd) override
         {
             if (!phwnd || !tt_mem_writable(phwnd, sizeof(*phwnd))) return E_POINTER;
-            tt::ScopedLock lk(o->mu_);
-            *phwnd = o->hwnd_;
+            *phwnd = tt::locked_copy(o->mu_, o->hwnd_);
             return S_OK;
         }
         HRESULT WINAPI ContextSensitiveHelp(BOOL) override { return E_NOTIMPL; }
@@ -3493,9 +3496,12 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                 { tt::AppCall app; hr = pUnkSink->QueryInterface(IID_IPropertyNotifySink_ie, &qi_out); }
                 if (FAILED(hr) || !qi_out) return CONNECT_E_CANNOTCONNECT_ie;
                 SharedGuest<tt::IUnknown> ref = make_shared_guest(static_cast<tt::IUnknown *>(qi_out), false);
-                tt::ScopedLock lk(o->mu_);
-                DWORD c = o->next_cp_cookie_++;
-                o->prop_sinks_.emplace_back(c, std::move(ref));
+                DWORD c = 0;
+                {
+                    tt::ScopedLock lk(o->mu_);
+                    c = o->next_cp_cookie_++;
+                    o->prop_sinks_.emplace_back(c, std::move(ref));
+                }
                 *pdwCookie = c;
                 return S_OK;
             }
@@ -3508,9 +3514,12 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             }
             if (FAILED(hr) || !qi_out) return CONNECT_E_CANNOTCONNECT_ie;
             SharedGuest<IDispatch_ie> ref = make_shared_guest(static_cast<IDispatch_ie *>(qi_out), false);
-            tt::ScopedLock lk(o->mu_);
-            DWORD c = o->next_cp_cookie_++;
-            o->event_sinks_.emplace_back(c, std::move(ref));
+            DWORD c = 0;
+            {
+                tt::ScopedLock lk(o->mu_);
+                c = o->next_cp_cookie_++;
+                o->event_sinks_.emplace_back(c, std::move(ref));
+            }
             *pdwCookie = c;
             return S_OK;
         }
@@ -5071,13 +5080,13 @@ public:
         *p = alloc_bstr(u"HTML Document");
         return *p ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT WINAPI get_Left(LONG *pl) override { if (!pl || !tt_mem_writable(pl, sizeof(*pl))) return E_POINTER; tt::ScopedLock lk(mu_); *pl = left_; return S_OK; }
+    HRESULT WINAPI get_Left(LONG *pl) override { if (!pl || !tt_mem_writable(pl, sizeof(*pl))) return E_POINTER; *pl = tt::locked_copy(mu_, left_); return S_OK; }
     HRESULT WINAPI put_Left(LONG v) override { tt::ScopedLock lk(mu_); left_ = v; return S_OK; }
-    HRESULT WINAPI get_Top(LONG *pl) override { if (!pl || !tt_mem_writable(pl, sizeof(*pl))) return E_POINTER; tt::ScopedLock lk(mu_); *pl = top_; return S_OK; }
+    HRESULT WINAPI get_Top(LONG *pl) override { if (!pl || !tt_mem_writable(pl, sizeof(*pl))) return E_POINTER; *pl = tt::locked_copy(mu_, top_); return S_OK; }
     HRESULT WINAPI put_Top(LONG v) override { tt::ScopedLock lk(mu_); top_ = v; return S_OK; }
-    HRESULT WINAPI get_Width(LONG *pl) override { if (!pl || !tt_mem_writable(pl, sizeof(*pl))) return E_POINTER; tt::ScopedLock lk(mu_); *pl = width_; return S_OK; }
+    HRESULT WINAPI get_Width(LONG *pl) override { if (!pl || !tt_mem_writable(pl, sizeof(*pl))) return E_POINTER; *pl = tt::locked_copy(mu_, width_); return S_OK; }
     HRESULT WINAPI put_Width(LONG v) override { tt::ScopedLock lk(mu_); width_ = v; return S_OK; }
-    HRESULT WINAPI get_Height(LONG *pl) override { if (!pl || !tt_mem_writable(pl, sizeof(*pl))) return E_POINTER; tt::ScopedLock lk(mu_); *pl = height_; return S_OK; }
+    HRESULT WINAPI get_Height(LONG *pl) override { if (!pl || !tt_mem_writable(pl, sizeof(*pl))) return E_POINTER; *pl = tt::locked_copy(mu_, height_); return S_OK; }
     HRESULT WINAPI put_Height(LONG v) override { tt::ScopedLock lk(mu_); height_ = v; return S_OK; }
     HRESULT WINAPI get_LocationName(WCHAR **p) override
     {
@@ -5100,9 +5109,14 @@ public:
     HRESULT WINAPI get_Busy(int16_t *p) override
     {
         if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER;
-        tt::ScopedLock lk(mu_);
-        if (!is_ie_ && !site_ && !has_doc_) return E_FAIL;
-        *p = busy_ ? VARIANT_TRUE_ie : VARIANT_FALSE_ie;
+        bool ok = false, busy = false;
+        {
+            tt::ScopedLock lk(mu_);
+            ok = (is_ie_ || site_ || has_doc_);
+            busy = busy_;
+        }
+        if (!ok) return E_FAIL;
+        *p = busy ? VARIANT_TRUE_ie : VARIANT_FALSE_ie;
         return S_OK;
     }
 
@@ -5161,9 +5175,9 @@ public:
     {
         if (!pHWND || !tt_mem_writable(pHWND, sizeof(*pHWND))) return E_POINTER;
         if (!is_ie_) { *pHWND = 0; return E_FAIL; }
-        tt::ScopedLock lk(mu_);
-        *pHWND = (INT_PTR)hwnd_;
-        return hwnd_ ? S_OK : E_FAIL;
+        HWND h = tt::locked_copy(mu_, hwnd_);
+        *pHWND = (INT_PTR)h;
+        return h ? S_OK : E_FAIL;
     }
     HRESULT WINAPI get_FullName(WCHAR **p) override
     {
@@ -5180,8 +5194,7 @@ public:
     HRESULT WINAPI get_Visible(int16_t *p) override
     {
         if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER;
-        tt::ScopedLock lk(mu_);
-        *p = visible_ ? VARIANT_TRUE_ie : VARIANT_FALSE_ie;
+        *p = tt::locked_copy(mu_, visible_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie;
         return S_OK;
     }
     HRESULT WINAPI put_Visible(int16_t v) override
@@ -5197,15 +5210,15 @@ public:
         fire_bool_event(DISPID_ONVISIBLE_ie, v);
         return S_OK;
     }
-    HRESULT WINAPI get_StatusBar(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; tt::ScopedLock lk(mu_); *p = status_bar_ ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
+    HRESULT WINAPI get_StatusBar(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = tt::locked_copy(mu_, status_bar_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
     HRESULT WINAPI put_StatusBar(int16_t v) override { { tt::ScopedLock lk(mu_); status_bar_ = (v != 0); } fire_bool_event(DISPID_ONSTATUSBAR_ie, v); return S_OK; }
     HRESULT WINAPI get_StatusText(WCHAR **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; std::u16string s; { tt::ScopedLock lk(mu_); s = status_text_; } *p = alloc_bstr(s); return *p ? S_OK : E_OUTOFMEMORY; }
     HRESULT WINAPI put_StatusText(WCHAR *s) override { std::u16string u; if (!read_guest_wstr(s, u)) return E_INVALIDARG; { tt::ScopedLock lk(mu_); status_text_ = u; } fire_bstr_event(DISPID_STATUSTEXTCHANGE_ie, u); return S_OK; }
-    HRESULT WINAPI get_ToolBar(int *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; tt::ScopedLock lk(mu_); *p = tool_bar_; return S_OK; }
+    HRESULT WINAPI get_ToolBar(int *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = tt::locked_copy(mu_, tool_bar_); return S_OK; }
     HRESULT WINAPI put_ToolBar(int v) override { { tt::ScopedLock lk(mu_); tool_bar_ = v ? 1 : 0; } fire_bool_event(DISPID_ONTOOLBAR_ie, v ? VARIANT_TRUE_ie : VARIANT_FALSE_ie); return S_OK; }
-    HRESULT WINAPI get_MenuBar(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; tt::ScopedLock lk(mu_); *p = menu_bar_ ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
+    HRESULT WINAPI get_MenuBar(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = tt::locked_copy(mu_, menu_bar_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
     HRESULT WINAPI put_MenuBar(int16_t v) override { { tt::ScopedLock lk(mu_); menu_bar_ = (v != 0); } fire_bool_event(DISPID_ONMENUBAR_ie, v); return S_OK; }
-    HRESULT WINAPI get_FullScreen(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; tt::ScopedLock lk(mu_); *p = full_screen_ ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
+    HRESULT WINAPI get_FullScreen(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = tt::locked_copy(mu_, full_screen_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
     HRESULT WINAPI put_FullScreen(int16_t v) override { { tt::ScopedLock lk(mu_); full_screen_ = (v != 0); } fire_bool_event(DISPID_ONFULLSCREEN_ie, v); return S_OK; }
 
     /* ---- IWebBrowser2 ---- */
@@ -5255,18 +5268,18 @@ public:
         return OLECMDERR_E_NOTSUPPORTED_ie;
     }
     HRESULT WINAPI ShowBrowserBar(VAR_ie *, VAR_ie *, VAR_ie *) override { return E_NOTIMPL; }
-    HRESULT WINAPI get_ReadyState(int *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; tt::ScopedLock lk(mu_); *p = ready_state_; return S_OK; }
-    HRESULT WINAPI get_Offline(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; tt::ScopedLock lk(mu_); *p = offline_ ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
+    HRESULT WINAPI get_ReadyState(int *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = tt::locked_copy(mu_, ready_state_); return S_OK; }
+    HRESULT WINAPI get_Offline(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = tt::locked_copy(mu_, offline_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
     HRESULT WINAPI put_Offline(int16_t v) override { tt::ScopedLock lk(mu_); offline_ = (v != 0); return S_OK; }
-    HRESULT WINAPI get_Silent(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; tt::ScopedLock lk(mu_); *p = silent_ ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
+    HRESULT WINAPI get_Silent(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = tt::locked_copy(mu_, silent_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
     HRESULT WINAPI put_Silent(int16_t v) override { tt::ScopedLock lk(mu_); silent_ = (v != 0); return S_OK; }
-    HRESULT WINAPI get_RegisterAsBrowser(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; tt::ScopedLock lk(mu_); *p = reg_as_browser_ ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
+    HRESULT WINAPI get_RegisterAsBrowser(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = tt::locked_copy(mu_, reg_as_browser_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
     HRESULT WINAPI put_RegisterAsBrowser(int16_t v) override { tt::ScopedLock lk(mu_); reg_as_browser_ = (v != 0); return S_OK; }
-    HRESULT WINAPI get_RegisterAsDropTarget(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_INVALIDARG; tt::ScopedLock lk(mu_); *p = reg_as_drop_target_ ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
+    HRESULT WINAPI get_RegisterAsDropTarget(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_INVALIDARG; *p = tt::locked_copy(mu_, reg_as_drop_target_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
     HRESULT WINAPI put_RegisterAsDropTarget(int16_t v) override { tt::ScopedLock lk(mu_); reg_as_drop_target_ = (v != 0); return S_OK; }
-    HRESULT WINAPI get_TheaterMode(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; tt::ScopedLock lk(mu_); *p = theater_mode_ ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
+    HRESULT WINAPI get_TheaterMode(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = tt::locked_copy(mu_, theater_mode_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
     HRESULT WINAPI put_TheaterMode(int16_t v) override { { tt::ScopedLock lk(mu_); theater_mode_ = (v != 0); } fire_bool_event(DISPID_ONTHEATERMODE_ie, v); return S_OK; }
-    HRESULT WINAPI get_AddressBar(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; tt::ScopedLock lk(mu_); *p = address_bar_ ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
+    HRESULT WINAPI get_AddressBar(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = tt::locked_copy(mu_, address_bar_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
     HRESULT WINAPI put_AddressBar(int16_t v) override { { tt::ScopedLock lk(mu_); address_bar_ = (v != 0); } fire_bool_event(DISPID_ONADDRESSBAR_ie, v); return S_OK; }
     HRESULT WINAPI get_Resizable(int16_t *) override { return E_NOTIMPL; }
     HRESULT WINAPI put_Resizable(int16_t v) override { fire_bool_event(DISPID_WINDOWSETRESIZABLE_ie, v); return S_OK; }
