@@ -350,11 +350,18 @@ bool tt_host_ctx_caller(const CONTEXT *captured, CONTEXT *out, tt_host_walk_note
 }
 #endif
 #include "titania.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "stack_room.h"
 __thread tt_undo_list tt_undos;   /* tt::UnwindUndo, both arches */
 __thread tt_pin_list tt_pins;
-static void run_at_end(tt_undo_list &l) { while (l.top != l.e) if (auto e = *--l.top; e.at_end) e.undo(e.obj); }   /* the thread ended in a callback */
+static void run_at_end(tt_undo_list &l)
+{
+    const bool prev = tt_unwind_ending;
+    tt_unwind_ending = true;
+    while (l.top != l.e) if (auto e = *--l.top; e.at_end) e.undo(e.obj);
+    tt_unwind_ending = prev;
+}   /* the thread ended in a callback */
 /* TerminateThread (ExitProcess does not come here): t stopped for good, or it is this thread and ends itself, by TerminateThread or as the main
  * thread or on a fiber's stack (bug: it stays parked, its thread_locals are never destroyed, and who waited for the end of its call waited for good). It stopped outside of every no-suspend region: it holds none
  * of the locks an undo takes, and its lists are whole. The undos drop its pins, not this thread's. */
@@ -386,7 +393,7 @@ extern "C" void tt_undo_take(unsigned i, [[maybe_unused]] bool below)
     tt_nosuspend_enter();   /* (ended halfway, the thread would leave an entry twice, or none and what it holds) */
     memmove(&tt_undos.e[i], &tt_undos.e[i + 1], (tt_undos.n() - i - 1) * sizeof e);
     tt_undos.top--;
-    if (!e.at_end) tt_nosuspend_leave();   /* (it may call the program) */
+    if (!e.at_end) tt_nosuspend_leave();   /* (at_end entries are strictly host-only — see unwind_undo.h — so tt_nosuspend keeps pop+undo atomic w.r.t. TerminateThread) */
 #if !TT_64
     tt_undo_unlink(&e, below);
 #endif

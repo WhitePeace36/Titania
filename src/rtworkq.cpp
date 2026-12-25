@@ -22,6 +22,7 @@
 #include "util/random.h"
 #include "util/rwlock.h"
 #include "util/sent_messages.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <pthread.h>
 #include <limits.h>
@@ -576,6 +577,11 @@ void unref_queue(UserQueue *q)
     delete q;
     if (target) tt_rtwq_unlock_work_queue(target);
 }
+void unref_queue_host_only(UserQueue *q)
+{
+    LONG cur = __atomic_load_n(&q->refs, __ATOMIC_ACQUIRE);
+    while (cur > 1 && !__atomic_compare_exchange_n(&q->refs, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+}
 
 UserQueue *find_queue_locked(DWORD id)
 {
@@ -663,8 +669,10 @@ void run_mt(void *p)
     UserQueue *q = it->q;
     IMFAsyncResult_ *r = it->r;
     delete it;
-    tt::UnwindUndo ended(q, [](void *p) { unref_queue((UserQueue *)p); }, true);
+    tt::UnwindUndo ended(q, [](void *p) { unref_queue((UserQueue *)p); });
+    tt::UnwindUndo end_host(q, [](void *p) { if (tt_unwind_ending) unref_queue_host_only((UserQueue *)p); }, true);
     if (!call_item(q, r) && tt_probe_com_slots(r, { 2 }, false)) { tt::AppCall app; r->Release(); }
+    end_host.end();
     ended.end();
     unref_queue(q);
 }
@@ -710,8 +718,28 @@ bool start_window_thread(UserQueue *q)
 
 HRESULT put_result(DWORD queue, IMFAsyncResult_ *r, LONG priority = 0);
 HRESULT dispatch_serial_item(UserQueue *sq, IMFAsyncResult_ *inner, LONG priority, bool release_on_fail);
-/* an item of the serial queue sq is over: the next one's turn. ended: ends with the count, under the lock */
-void serial_done(UserQueue *sq, tt::UnwindUndo *ended)
+/* Advances sq after sq->running was already decremented: pops and dispatches the next queued item,
+ * or clears sq->draining if empty/dead. Must run off tt_nosuspend (may release guest COM on failure). */
+void serial_advance(UserQueue *sq)
+{
+    WorkEntry next = { nullptr, 0 };
+    {
+        tt::ScopedLock l(sq->m);
+        if (sq->dead) {
+            sq->draining = false;
+            pthread_cond_broadcast(&sq->idle);
+        } else if (!sq->items.empty()) {
+            next = sq->items.front();
+            sq->items.pop_front();
+            __atomic_add_fetch(&sq->refs, 1, __ATOMIC_ACQ_REL);
+        } else {
+            sq->draining = false;
+        }
+    }
+    if (next.r) (void)dispatch_serial_item(sq, next.r, next.priority, true);
+}
+/* an item of the serial queue sq is over: the next one's turn. ended guards end with the count, under the lock */
+void serial_done(UserQueue *sq, tt::UnwindUndo *host_ended, tt::UnwindUndo *guest_ended)
 {
     WorkEntry next = { nullptr, 0 };
     {
@@ -727,7 +755,8 @@ void serial_done(UserQueue *sq, tt::UnwindUndo *ended)
         } else {
             sq->draining = false;
         }
-        if (ended) ended->end();
+        if (host_ended) host_ended->end();
+        if (guest_ended) guest_ended->end();
     }
     if (next.r) (void)dispatch_serial_item(sq, next.r, next.priority, true);
 }
@@ -768,17 +797,51 @@ public:
         IMFAsyncResult_ *inner = inner_;
         inner_ = nullptr;
         if (!inner) return S_OK;
-        /* the callback ended the thread: nobody releases this object and its reference to the queue any more */
-        tt::UnwindUndo ended(nullptr, [](void *p) {
+        /* On normal SEH unwind: host_ended drops running (host-only), then guest_ended advances & unrefs off tt_nosuspend.
+         * On TerminateThread (tt_unwind_ending): only host_ended runs, handing advance+unref off to a clean worker thread. */
+        tt::UnwindUndo guest_ended(nullptr, [](void *p) {
             if (!p) return;
-            if (!tt_process_is_terminating()) serial_done((UserQueue *)p, nullptr);
-            unref_queue((UserQueue *)p);
+            UserQueue *sq = (UserQueue *)p;
+            tt::UnwindUndo q_u(sq, [](void *x) { unref_queue((UserQueue *)x); });
+            if (!tt_process_is_terminating()) serial_advance(sq);
+            q_u.end();
+            unref_queue(sq);
+        });
+        tt::UnwindUndo host_ended(nullptr, [](void *p) {
+            if (!p) return;
+            UserQueue *sq = (UserQueue *)p;
+            bool need_worker = false;
+            {
+                tt::ScopedLock l(sq->m);
+                sq->running--;
+                if (sq->dead) {
+                    sq->draining = false;
+                    pthread_cond_broadcast(&sq->idle);
+                } else if (tt_unwind_ending) {
+                    if (!tt_process_is_terminating() && !sq->items.empty()) need_worker = true;
+                    else sq->draining = false;
+                }
+            }
+            if (tt_unwind_ending) {
+                if (need_worker) {
+                    if (!queue_work([](void *o) {
+                        UserQueue *q = (UserQueue *)o;
+                        if (!tt_process_is_terminating()) serial_advance(q);
+                        unref_queue(q);
+                    }, sq)) {
+                        { tt::ScopedLock l(sq->m); sq->draining = false; if (sq->dead) pthread_cond_broadcast(&sq->idle); }
+                        unref_queue_host_only(sq);
+                    }
+                } else {
+                    unref_queue_host_only(sq);
+                }
+            }
         }, true);
         bool dead;
         {
             tt::ScopedLock l(sq_->m);
             dead = sq_->dead;
-            if (!dead) { sq_->running++; ended.held(sq_); }
+            if (!dead) { sq_->running++; guest_ended.held(sq_); host_ended.held(sq_); }
             else { sq_->draining = false; pthread_cond_broadcast(&sq_->idle); }
         }
         if (dead) {
@@ -798,7 +861,7 @@ public:
             active_queues = frame.prev;
         }
         if (mmcss_tok) { mmcss_undo.end(); tt_mmcss_end(mmcss_tok); }
-        serial_done(sq_, &ended);
+        serial_done(sq_, &host_ended, &guest_ended);
         return S_OK;
     }
 };

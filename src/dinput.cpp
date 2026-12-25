@@ -2072,7 +2072,7 @@ public:
         st->list.reserve(v_->effects.size());
         for (Effect *e : v_->effects) if (e->try_addref()) st->list.push_back(e);
         pthread_mutex_unlock(&v_->lock);
-        tt::UnwindUndo undo(st, EffEnumState::drop, true);
+        tt::UnwindUndo undo(st, EffEnumState::drop);
         bool stop = false;
         while (st->idx < st->list.size()) {
             Effect *e = st->list[st->idx];
@@ -2266,7 +2266,7 @@ void Device::release()
     pthread_mutex_unlock(&di_lock);
     if (full_gain) tt_joy_ff_set(d.joy_id, FF_GAIN, 0xFFFF);
     if (excl_mouse) tt_user_dinput_exclusive_mouse(false);
-    if ((was || was_lost) && version >= 0x800) update_raw_input_for(d.kind);
+    if ((was || was_lost) && version >= 0x800) update_raw_input_for(d.kind, false);
     if (notify) tt_object_release(notify);
     delete w; delete a;
     delete this;
@@ -3012,7 +3012,7 @@ public:
             if (!t) { delete v; return (HRESULT)0x8007000E; }
             if (sizeof(C) == 2) v->w = (DeviceT<WCHAR> *)(void *)t; else v->a = (DeviceT<char> *)(void *)t;
             DWORD rem = (DWORD)(matched.size() - 1 - i);
-            tt::UnwindUndo undo(t, [](void *p) { static_cast<DeviceT<C> *>(p)->Release(); }, true);
+            tt::UnwindUndo undo(t, [](void *p) { static_cast<DeviceT<C> *>(p)->Release(); });
             BOOL cont;
             { tt::AppCall app; cont = cb(&inst, t, DIEDBS_MAPPEDPRI1, rem, ctx); }
             undo.end();

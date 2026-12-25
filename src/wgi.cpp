@@ -410,6 +410,14 @@ template <class T> struct WgiBox {
             if (old) { tt::AppCall app; old->Release(); }
         }
     }
+    void release_native()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            T *old = p;
+            delete this;
+            if (old) old->Release();
+        }
+    }
 };
 
 class HeadsetObj final : public tt::Com<HeadsetObj, IHeadset> {
@@ -461,7 +469,7 @@ struct Dev {
     WgiBox<HeadsetObj> *headset = nullptr;   /* null when no controller headset is attached */
     bool motor_made = false;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;   /* vib, motor, headset */
-    ~Dev() { if (motor) motor->release(); if (paired_user) paired_user->Release(); if (headset) headset->release(); pthread_mutex_destroy(&lock); }
+    ~Dev() { if (motor) motor->release_native(); if (paired_user) paired_user->Release(); if (headset) headset->release_native(); pthread_mutex_destroy(&lock); }
     bool is_connected() const { return __atomic_load_n(&connected, __ATOMIC_ACQUIRE); }
     void disconnect() { __atomic_store_n(&connected, false, __ATOMIC_RELEASE); }
     /* the force feedback motor (one per device, so StopAllEffects and the master gain cover every effect);
@@ -1323,7 +1331,7 @@ void erase_creating_locked(void *fid, Dev *d)
 }
 void finish_remove_custom(CustomCtl *cc)
 {
-    tt::UnwindUndo cc_u(cc, [](void *p) { static_cast<CustomCtl *>(p)->release(); }, true);
+    tt::UnwindUndo cc_u(cc, [](void *p) { static_cast<CustomCtl *>(p)->release(); });
     if (cc->sink && tt_probe_com_slots(cc->sink, { 7 }, false)) {
         tt::AppCall app;
         cc->sink->OnInputSuspended(now_us());
@@ -1389,7 +1397,8 @@ void attach_custom_controller(ICustomGameControllerFactory *factory, void *fid, 
     HRESULT qhr = E_NOINTERFACE;
     { tt::AppCall app; qhr = raw_obj->QueryInterface(IID_IGameController, (void **)&gc); }
     if (qhr != S_OK || !gc || !tt_probe_com_slots(gc, { 0, 1, 2 }, false)) {
-        if (gc) { tt::com_release_safe(gc); gc = nullptr; }
+        if (qhr >= 0 && gc) tt::com_release_safe(gc);
+        gc = nullptr;
         if (!tt::com_addref_safe(raw_obj)) {
             raw_u.end();
             tt::com_release_safe(raw_obj);
@@ -1415,7 +1424,7 @@ void attach_custom_controller(ICustomGameControllerFactory *factory, void *fid, 
     HRESULT shr = E_NOINTERFACE;
     { tt::AppCall app; shr = raw_obj->QueryInterface(IID_IGameControllerInputSink, (void **)&sink); }
     if (shr != S_OK || !sink || !tt_probe_com_slots(sink, { 2 }, false)) {
-        if (sink) tt::com_release_safe(sink);
+        if (shr >= 0 && sink) tt::com_release_safe(sink);
         sink = nullptr;
     }
     tt::UnwindUndo sink_u(sink, [](void *p) { if (p && !tt_unwind_ending) tt::com_release_safe(static_cast<IGameControllerInputSink *>(p)); });
@@ -1436,8 +1445,11 @@ void attach_custom_controller(ICustomGameControllerFactory *factory, void *fid, 
     }
     tt::UnwindUndo fac_u(factory, [](void *p) { if (!tt_unwind_ending) tt::com_release_safe(static_cast<ICustomGameControllerFactory *>(p)); });
 
-    CustomCtl *cc = new (std::nothrow) CustomCtl{ 1, dev, factory, fid, prov, gc, gc_id, sink, false, false };
+    struct AddedUndo { CustomCtl *cc; bool remove_now; };
+    AddedUndo *au = new (std::nothrow) AddedUndo{ nullptr, false };
+    CustomCtl *cc = au ? new (std::nothrow) CustomCtl{ 1, dev, factory, fid, prov, gc, gc_id, sink, false, false } : nullptr;
     if (!cc) {
+        delete au;
         fac_u.end();
         tt::com_release_safe(factory);
         sink_u.end();
@@ -1450,9 +1462,11 @@ void attach_custom_controller(ICustomGameControllerFactory *factory, void *fid, 
     }
     dev->addref();
 
-    auto undo_added = [](void *p) {
-        CustomCtl *c = static_cast<CustomCtl *>(p);
-        if (!c) return;
+    auto undo_added_host = [](void *p) {
+        auto *a = static_cast<AddedUndo *>(p);
+        if (!a) return;
+        CustomCtl *c = a->cc;
+        if (!c) { if (tt_unwind_ending) delete a; return; }
         bool remove_now = false;
         {
             tt::ScopedLock l(g_lock);
@@ -1463,12 +1477,22 @@ void attach_custom_controller(ICustomGameControllerFactory *factory, void *fid, 
                     if (custom_ctls[i] == c) { custom_ctls.erase(custom_ctls.begin() + (long)i); break; }
             }
         }
-        if (remove_now) {
-            if (tt_unwind_ending) c->release();
-            else finish_remove_custom(c);
+        if (tt_unwind_ending) {
+            delete a;
+            if (remove_now) c->release();
+        } else {
+            a->remove_now = remove_now;
         }
     };
-    tt::UnwindUndo added_u(nullptr, undo_added, true);
+    auto undo_added_guest = [](void *p) {
+        auto *a = static_cast<AddedUndo *>(p);
+        if (!a) return;
+        CustomCtl *c = a->remove_now ? a->cc : nullptr;
+        delete a;
+        if (c) finish_remove_custom(c);
+    };
+    tt::UnwindUndo remove_u(au, undo_added_guest);
+    tt::UnwindUndo added_u(au, undo_added_host, true);
     bool published = false;
     {
         tt::ScopedLock l(g_lock);
@@ -1479,7 +1503,7 @@ void attach_custom_controller(ICustomGameControllerFactory *factory, void *fid, 
         gc_u.end();
         if (dev_in_ctls_locked(dev)) {
             custom_ctls.push_back(cc);
-            added_u.held(cc);
+            au->cc = cc;
             published = true;
         }
     }
@@ -1487,6 +1511,8 @@ void attach_custom_controller(ICustomGameControllerFactory *factory, void *fid, 
     delete cu;
     if (!published) {
         added_u.end();
+        remove_u.end();
+        delete au;
         cc->release();
         return;
     }
@@ -1508,7 +1534,9 @@ void attach_custom_controller(ICustomGameControllerFactory *factory, void *fid, 
                 if (custom_ctls[i] == cc) { custom_ctls.erase(custom_ctls.begin() + (long)i); break; }
         }
         added_u.end();
+        remove_u.end();
     }
+    delete au;
     if (remove_now) finish_remove_custom(cc);
 }
 
@@ -1536,7 +1564,7 @@ HRESULT register_custom_factory(FactoryRegKind kind, ICustomGameControllerFactor
         auto *m = static_cast<MatchedDevs *>(p);
         for (size_t i = m->next; i < m->devs.size(); i++) m->devs[i]->release();
         delete m;
-    }, true);
+    });
     while (ml->next < ml->devs.size()) {
         Dev *d = ml->devs[ml->next];
         attach_custom_controller(factory, fid, d, kind == REG_XUSB);
@@ -1731,7 +1759,7 @@ HRESULT try_get_factory_controller(ICustomGameControllerFactory *factory, IGameC
     if (!factory || !gc) return E_INVALIDARG;
     Dev *d = dev_from_controller(gc);
     if (!d) return S_OK;
-    tt::UnwindUndo d_u(d, [](void *p) { if (p) static_cast<Dev *>(p)->release(); }, true);
+    tt::UnwindUndo d_u(d, [](void *p) { if (p) static_cast<Dev *>(p)->release(); });
     void *fid = safe_com_identity(factory);
     CustomCtl *hit = nullptr;
     {
@@ -1745,7 +1773,7 @@ HRESULT try_get_factory_controller(ICustomGameControllerFactory *factory, IGameC
         }
     }
     if (hit) {
-        tt::UnwindUndo h_u(hit, [](void *p) { if (p) static_cast<CustomCtl *>(p)->release(); }, true);
+        tt::UnwindUndo h_u(hit, [](void *p) { if (p) static_cast<CustomCtl *>(p)->release(); });
         if (tt::com_addref_safe(hit->gc)) *out = hit->gc;
         h_u.end();
         hit->release();

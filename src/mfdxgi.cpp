@@ -366,17 +366,18 @@ public:
     DWORD lock_flags_ = 0;
     std::vector<std::pair<GUID, std::shared_ptr<tt::IUnknown>>> private_;
 
-    static void finish_map_unwind(void *p)
+    static void finish_map_host_unwind(void *p)
     {
         DxgiBuffer *self = (DxgiBuffer *)p;
         if (!self) return;
-        {
-            tt::ScopedLock l(self->lock_);
-            self->mapping_ = false;
-            self->map_owner_ = 0;
-            pthread_cond_broadcast(&self->map_cv_);
-        }
-        if (!tt_unwind_ending) self->Release();
+        tt::ScopedLock l(self->lock_);
+        self->mapping_ = false;
+        self->map_owner_ = 0;
+        pthread_cond_broadcast(&self->map_cv_);
+    }
+    static void release_map_unwind(void *p)
+    {
+        if (p) static_cast<DxgiBuffer *>(p)->Release();
     }
 
     DxgiBuffer(void *tex, UINT sub) : tex_(tex), sub_(sub) {}
@@ -471,7 +472,8 @@ public:
         BYTE *out_scan0 = nullptr;
         LONG out_pitch = 0;
         DWORD out_len = 0;
-        tt::UnwindUndo map_undo(nullptr, finish_map_unwind, true);
+        tt::UnwindUndo ref_undo(nullptr, release_map_unwind);
+        tt::UnwindUndo map_undo(nullptr, finish_map_host_unwind, true);
         bool need_map = false;
         {
             tt::ScopedLock l(lock_);
@@ -484,6 +486,7 @@ public:
                 mapping_ = true;
                 map_owner_ = self_tid;
                 AddRef();
+                ref_undo.held(this);
                 map_undo.held(this);
                 need_map = true;
             } else {
@@ -516,6 +519,7 @@ public:
                 map_owner_ = 0;
                 pthread_cond_broadcast(&map_cv_);
                 map_undo.end();
+                ref_undo.end();
             }
             Release();
             if (hr < 0) return hr;
@@ -528,7 +532,8 @@ public:
     HRESULT unlock2d()
     {
         pthread_t self_tid = pthread_self();
-        tt::UnwindUndo map_undo(nullptr, finish_map_unwind, true);
+        tt::UnwindUndo ref_undo(nullptr, release_map_unwind);
+        tt::UnwindUndo map_undo(nullptr, finish_map_host_unwind, true);
         bool need_unmap = false;
         DWORD uflags = 0;
         {
@@ -544,6 +549,7 @@ public:
             mapping_ = true;
             map_owner_ = self_tid;
             AddRef();
+            ref_undo.held(this);
             map_undo.held(this);
             need_unmap = true;
         }
@@ -555,6 +561,7 @@ public:
                 map_owner_ = 0;
                 pthread_cond_broadcast(&map_cv_);
                 map_undo.end();
+                ref_undo.end();
             }
             Release();
         }
@@ -581,7 +588,8 @@ public:
         pthread_t self_tid = pthread_self();
         BYTE *out_ptr = nullptr;
         DWORD out_sz = size();
-        tt::UnwindUndo map_undo(nullptr, finish_map_unwind, true);
+        tt::UnwindUndo ref_undo(nullptr, release_map_unwind);
+        tt::UnwindUndo map_undo(nullptr, finish_map_host_unwind, true);
         bool need_map = false;
         {
             tt::ScopedLock l(lock_);
@@ -597,6 +605,7 @@ public:
                 mapping_ = true;
                 map_owner_ = self_tid;
                 AddRef();
+                ref_undo.held(this);
                 map_undo.held(this);
                 need_map = true;
             }
@@ -645,6 +654,7 @@ public:
                 map_owner_ = 0;
                 pthread_cond_broadcast(&map_cv_);
                 map_undo.end();
+                ref_undo.end();
             }
             Release();
             if (hr < 0) return hr;
@@ -657,7 +667,8 @@ public:
     HRESULT WINAPI Unlock() override
     {
         pthread_t self_tid = pthread_self();
-        tt::UnwindUndo map_undo(nullptr, finish_map_unwind, true);
+        tt::UnwindUndo ref_undo(nullptr, release_map_unwind);
+        tt::UnwindUndo map_undo(nullptr, finish_map_host_unwind, true);
         bool need_unmap = false;
         bool was_direct = false;
         {
@@ -674,6 +685,7 @@ public:
             mapping_ = true;
             map_owner_ = self_tid;
             AddRef();
+            ref_undo.held(this);
             map_undo.held(this);
             need_unmap = true;
         }
@@ -696,6 +708,7 @@ public:
                 map_owner_ = 0;
                 pthread_cond_broadcast(&map_cv_);
                 map_undo.end();
+                ref_undo.end();
             }
             Release();
         }

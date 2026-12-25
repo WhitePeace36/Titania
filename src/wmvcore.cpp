@@ -5052,29 +5052,41 @@ class Writer final : public tt::Com<Writer, IWMWriter_> {
             *pc = (DWORD)w_->sinks_.size();
             return S_OK;
         }
-        static void sink_reader_undo(void *p)
+        static void sink_reader_host_undo(void *p)
+        {
+            Writer *w = (Writer *)p;
+            if (!w) return;
+            tt::ScopedLock l(w->core_.lock);
+            if (w->sink_readers_) --w->sink_readers_;
+        }
+        static void sink_retired_drain_undo(void *p)
         {
             Writer *w = (Writer *)p;
             if (!w) return;
             std::vector<tt::IUnknown *> drain;
             {
                 tt::ScopedLock l(w->core_.lock);
-                if (w->sink_readers_ && --w->sink_readers_ == 0 && !tt_unwind_ending)
-                    drain.swap(w->sink_retired_);
+                if (!w->sink_readers_) drain.swap(w->sink_retired_);
             }
-            for (tt::IUnknown *r : drain) if (r) tt::com_release_safe(r);
+            if (!drain.empty()) {
+                tt::CallRefs rels;
+                for (tt::IUnknown *r : drain)
+                    if (r) rels.hold(r, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
+            }
         }
         HRESULT WINAPI GetSink(DWORD idx, tt::IUnknown **pp) override
         {
             if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
             *pp = nullptr;
             tt::IUnknown *s = nullptr;
-            tt::UnwindUndo reader_guard((void *)nullptr, sink_reader_undo, true);
+            tt::UnwindUndo drain_guard((void *)nullptr, sink_retired_drain_undo, /*at_end=*/false);
+            tt::UnwindUndo reader_guard((void *)nullptr, sink_reader_host_undo, /*at_end=*/true);
             {
                 tt::ScopedLock l(w_->core_.lock);
                 if (idx >= w_->sinks_.size()) return E_INVALIDARG;
                 s = w_->sinks_[idx];
                 w_->sink_readers_++;
+                drain_guard.held(w_);
                 reader_guard.held(w_);
             }
             if (s) tt::com_addref_safe(s);
@@ -5082,9 +5094,14 @@ class Writer final : public tt::Com<Writer, IWMWriter_> {
             {
                 tt::ScopedLock l(w_->core_.lock);
                 reader_guard.end();
+                drain_guard.end();
                 if (!--w_->sink_readers_) drain.swap(w_->sink_retired_);
             }
-            for (tt::IUnknown *r : drain) if (r) tt::com_release_safe(r);
+            if (!drain.empty()) {
+                tt::CallRefs rels;
+                for (tt::IUnknown *r : drain)
+                    if (r) rels.hold(r, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
+            }
             *pp = s;
             return S_OK;
         }
@@ -5522,7 +5539,8 @@ public:
     HRESULT WINAPI EndWriting() override
     {
         std::vector<tt::IUnknown *> sink_snap;
-        tt::UnwindUndo reader_guard((void *)nullptr, Advanced::sink_reader_undo, true);
+        tt::UnwindUndo drain_guard((void *)nullptr, Advanced::sink_retired_drain_undo, /*at_end=*/false);
+        tt::UnwindUndo reader_guard((void *)nullptr, Advanced::sink_reader_host_undo, /*at_end=*/true);
         {
             tt::ScopedLock l(core_.lock);
             if (!writing_) return NS_E_INVALID_REQUEST;
@@ -5530,6 +5548,7 @@ public:
             sink_snap = sinks_;
             if (!sink_snap.empty()) {
                 sink_readers_++;
+                drain_guard.held(this);
                 reader_guard.held(this);
             }
         }
@@ -5539,9 +5558,14 @@ public:
             {
                 tt::ScopedLock l(core_.lock);
                 reader_guard.end();
+                drain_guard.end();
                 if (!--sink_readers_) drain.swap(sink_retired_);
             }
-            for (tt::IUnknown *r : drain) if (r) tt::com_release_safe(r);
+            if (!drain.empty()) {
+                tt::CallRefs rels;
+                for (tt::IUnknown *r : drain)
+                    if (r) rels.hold(r, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
+            }
         }
         bool io_err = false;
 #ifdef TT_HAVE_FFMPEG

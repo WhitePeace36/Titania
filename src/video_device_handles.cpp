@@ -20,6 +20,12 @@ template <class Box> static void unpin_dev(Box *b)
         if (!tt_unwind_ending) tt::com_release_safe(p);
     }
 }
+template <class Box> static void unpin_dev_host_only(Box *b)
+{
+    if (!b) return;
+    LONG r = __atomic_load_n(&b->refs, __ATOMIC_ACQUIRE);
+    while (r > 1 && !__atomic_compare_exchange_n(&b->refs, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+}
 
 static DWORD current_tid(void)
 {
@@ -95,7 +101,7 @@ HRESULT VideoDeviceHandles::device(HANDLE h, tt::IUnknown **dev)
 {
     *dev = nullptr;
     DevBox *b = nullptr;
-    tt::UnwindUndo pin_u(nullptr, [](void *p) { if (p) unpin_dev(static_cast<DevBox *>(p)); }, true);
+    tt::UnwindUndo pin_u(nullptr, [](void *p) { if (p) unpin_dev(static_cast<DevBox *>(p)); });
     {
         tt::ScopedLock l(lock_);
         if (!device_) return E_NOT_INITIALIZED;
@@ -130,34 +136,42 @@ HRESULT VideoDeviceHandles::lock(HANDLE h, BOOL block, const GUID &iid, void **o
         uint64_t saved_lock_gen;
         bool newly_locked;
     };
-    auto rollback = [](void *arg) {
+    auto rollback_host = [](void *arg) {
         auto *u = static_cast<LockUndo *>(arg);
         if (!u) return;
-        if (!u->b) { delete u; return; }
-        tt::IUnknown *drop_state = nullptr;
+        if (!u->b) { if (tt_unwind_ending) delete u; return; }
         {
             tt::ScopedLock l(u->self->lock_);
             Slot *s = u->self->handle(u->h);
             if (u->self->device_ == u->b && s && (s->flags & H_OPEN) && s->gen == u->saved_gen) {
                 if (u->newly_locked && s->lock_gen == u->saved_lock_gen) u->self->unlock_handle(s);
-                if (u->saved_state) {
-                    if (!s->state) { s->state = u->saved_state; u->saved_state = nullptr; }
-                    else { drop_state = u->saved_state; u->saved_state = nullptr; }
-                }
-            } else {
-                drop_state = u->saved_state;
-                u->saved_state = nullptr;
+                if (u->saved_state && !s->state) { s->state = u->saved_state; u->saved_state = nullptr; }
             }
         }
+        if (tt_unwind_ending) {
+            DevBox *b = u->b;
+            delete u;
+            unpin_dev_host_only(b);
+        }
+    };
+    auto rollback_guest = [](void *arg) {
+        auto *u = static_cast<LockUndo *>(arg);
+        if (!u) return;
         DevBox *b = u->b;
+        tt::IUnknown *drop_state = u->saved_state;
         delete u;
-        if (!tt_unwind_ending && drop_state) tt::com_release_safe(drop_state);
+        if (drop_state) {
+            tt::UnwindUndo b_u(b, [](void *p) { if (p) unpin_dev(static_cast<DevBox *>(p)); });
+            tt::com_release_safe(drop_state);
+            b_u.end();
+        }
         unpin_dev(b);
     };
     LockUndo *u = new (std::nothrow) LockUndo{ this, h, nullptr, nullptr, 0, 0, false };
     if (!u) return E_OUTOFMEMORY;
     DWORD tid = current_tid();
-    tt::UnwindUndo undo(u, rollback, true);
+    tt::UnwindUndo guest_u(u, rollback_guest);
+    tt::UnwindUndo host_u(u, rollback_host, true);
     HRESULT early = S_OK;
     {
         tt::ScopedLock l(lock_);
@@ -196,21 +210,26 @@ HRESULT VideoDeviceHandles::lock(HANDLE h, BOOL block, const GUID &iid, void **o
             }
         }
     }
-    if (early < 0) { undo.end(); delete u; return early; }
+    if (early < 0) { host_u.end(); guest_u.end(); delete u; return early; }
     /* QueryInterface runs off-lock on the pinned DevBox; roll back lock state on failure or unwind */
     if (!tt_probe_com_slots(u->b->p, { 0 }, false)) {
-        undo.end();
-        rollback(u);
+        host_u.end();
+        guest_u.end();
+        rollback_host(u);
+        rollback_guest(u);
         return E_FAIL;
     }
     HRESULT hr;
     { tt::AppCall app; hr = u->b->p->QueryInterface(iid, out); }
     if (hr < 0) {
-        undo.end();
-        rollback(u);
+        host_u.end();
+        guest_u.end();
+        rollback_host(u);
+        rollback_guest(u);
         return hr;
     }
-    undo.end();
+    host_u.end();
+    guest_u.end();
     DevBox *b = u->b;
     tt::IUnknown *st = u->saved_state;
     delete u;
@@ -256,7 +275,7 @@ void VideoDeviceHandles::reset(tt::IUnknown *dev)
         device_ = nb;
         pthread_cond_broadcast(&unlocked_);
     }
-    tt::UnwindUndo old_u(old, [](void *p) { if (p) unpin_dev(static_cast<DevBox *>(p)); }, true);
+    tt::UnwindUndo old_u(old, [](void *p) { if (p) unpin_dev(static_cast<DevBox *>(p)); });
     if (!states.empty()) {
         struct StatesClean { std::vector<tt::IUnknown *> v; size_t next; };
         auto *sc = new (std::nothrow) StatesClean{ std::move(states), 0 };
@@ -270,7 +289,7 @@ void VideoDeviceHandles::reset(tt::IUnknown *dev)
                     }
                 }
                 delete c;
-            }, true);
+            });
             while (sc->next < sc->v.size()) {
                 tt::IUnknown *u = sc->v[sc->next++];
                 tt::com_release_safe(u);
