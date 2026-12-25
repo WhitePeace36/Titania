@@ -331,21 +331,56 @@ static void test_local(void)
     CHECK(r && GlobalSize(r) >= 8 && !memcmp(GlobalLock(r), "raw\0data", 8));
     if (r) GlobalUnlock(r);
     CHECK(CloseClipboard());
-    /* custom format validation: reject unmapped pointer & discarded moveable handle, accept PAGE_NOACCESS GMEM_FIXED */
+    /* custom format validation: reject unmapped pointer & discarded moveable handle, accept PAGE_NOACCESS & PAGE_GUARD GMEM_FIXED */
     {
         HGLOBAL h_disc = GlobalAlloc(GMEM_MOVEABLE, 16);
         h_disc = GlobalReAlloc(h_disc, 0, GMEM_MOVEABLE);
         HGLOBAL h_na = GlobalAlloc(GMEM_FIXED, 4096);
+        HGLOBAL h_guard = GlobalAlloc(GMEM_FIXED, 4096);
         DWORD oldp = 0;
-        CHECK(h_disc && h_na && VirtualProtect(h_na, 4096, PAGE_NOACCESS, &oldp));
+        CHECK(h_disc && h_na && h_guard);
+        CHECK(VirtualProtect(h_na, 4096, PAGE_NOACCESS, &oldp));
+        CHECK(VirtualProtect(h_guard, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp));
         CHECK(OpenClipboard(w) && EmptyClipboard());
         CHECK(SetClipboardData(cf, (HANDLE)(ULONG_PTR)0xdead0000) == NULL);
         CHECK(SetClipboardData(cf, h_disc) == NULL);
         CHECK(SetClipboardData(cf, h_na) == h_na);
+        CHECK(SetClipboardData(cf + 1, h_guard) == h_guard);
         CHECK(CloseClipboard());
         CHECK(VirtualProtect(h_na, 4096, PAGE_READWRITE, &oldp));
         CHECK(OpenClipboard(w) && EmptyClipboard() && CloseClipboard());
         GlobalFree(h_disc);
+    }
+    /* cross-process CloseClipboard notifies registered listener exactly once even after SHM query */
+    {
+        pump();
+        int before_upd = clip_updates;
+        WCHAR self[MAX_PATH], cmd[MAX_PATH + 32];
+        GetModuleFileNameW(NULL, self, MAX_PATH);
+        _snwprintf(cmd, MAX_PATH + 32, L"\"%ls\" set_once", self);
+        STARTUPINFOW si = { sizeof si };
+        PROCESS_INFORMATION pi = { 0 };
+        CHECK(CreateProcessW(self, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+        if (pi.hProcess) {
+            DWORD wend = GetTickCount() + 4000;
+            DWORD wr = WAIT_TIMEOUT;
+            while ((int)(wend - GetTickCount()) > 0) {
+                wr = MsgWaitForMultipleObjects(1, &pi.hProcess, FALSE, 50, QS_ALLINPUT);
+                pump();
+                if (wr == WAIT_OBJECT_0) break;
+            }
+            CHECK(wr == WAIT_OBJECT_0);
+            DWORD ec = 99;
+            GetExitCodeProcess(pi.hProcess, &ec);
+            CHECK(ec == 0);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        DWORD end = GetTickCount() + 2000;
+        while ((int)(end - GetTickCount()) > 0 && clip_updates <= before_upd) { pump(); Sleep(10); }
+        CHECK(IsClipboardFormatAvailable(CF_TEXT) && GetClipboardSequenceNumber() != 0);
+        pump();
+        CHECK(clip_updates == before_upd + 1);
     }
     CHECK(RemoveClipboardFormatListener(w) && !RemoveClipboardFormatListener(w));
     DestroyWindow(w2); DestroyWindow(w);
@@ -933,11 +968,18 @@ static void test_ole_clipboard(void)
     CHECK(obj.ref == 1 && !IsClipboardFormatAvailable(CF_UNICODETEXT));
     OleUninitialize();
 }
+static int set_once(void)
+{
+    if (!OpenClipboard(NULL) || !EmptyClipboard()) return 1;
+    if (!SetClipboardData(CF_TEXT, global_of("xproc1", 7))) { CloseClipboard(); return 2; }
+    return CloseClipboard() ? 0 : 3;
+}
 int main(int argc, char **argv)
 {
     if (argc > 2 && !strcmp(argv[1], "serve")) return serve(atoi(argv[2]));
     if (argc > 1 && !strcmp(argv[1], "read")) return read_other();
     if (argc > 1 && !strcmp(argv[1], "native")) return native();
+    if (argc > 1 && !strcmp(argv[1], "set_once")) return set_once();
     test_local();
     test_render_all();
     test_empty_other_thread();
