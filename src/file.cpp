@@ -1700,19 +1700,31 @@ static WINAPI HANDLE tt_CreateFile2(LPCWSTR n, DWORD a, DWORD s, DWORD d, CREATE
 }
 
 
-/* file object for a handle; sets ERROR_INVALID_HANDLE + exact LastStatusValue when there is none */
-tt::Ref tt_file::file_handle(HANDLE h, DWORD *rights)
+static __attribute__((noinline, cold)) void file_handle_set_err(HANDLE h)
 {
-    DWORD a = 0;
-    tt::Ref any = tt_ref_rights(h, 0, &a);
+    tt::Ref any = tt::handle(h, 0);
+    set_file_err(ERROR_INVALID_HANDLE, any ? (NTSTATUS)0xC0000024 /* STATUS_OBJECT_TYPE_MISMATCH */
+                                           : (NTSTATUS)0xC0000008 /* STATUS_INVALID_HANDLE */);
+}
+static __attribute__((noinline)) tt::Ref file_handle_rights(HANDLE h, DWORD *rights)
+{
+    tt::Ref any = tt_ref_rights(h, 0, rights);
     if (!any || any->type != TT_OBJ_FILE) {
         set_file_err(ERROR_INVALID_HANDLE, any ? (NTSTATUS)0xC0000024 /* STATUS_OBJECT_TYPE_MISMATCH */
                                                : (NTSTATUS)0xC0000008 /* STATUS_INVALID_HANDLE */);
-        if (rights) *rights = 0;
+        *rights = 0;
         return tt::Ref();
     }
-    if (rights) *rights = a;
     return any;
+}
+/* file object for a handle; sets ERROR_INVALID_HANDLE + exact LastStatusValue when there is none */
+tt::Ref tt_file::file_handle(HANDLE h, DWORD *rights)
+{
+    /* Keep !rights on the lock-free SysV fast path (no ms_abi/stack-canary overhead on GetFileSizeEx). */
+    if (__builtin_expect(rights != nullptr, 0)) return file_handle_rights(h, rights);
+    tt_object *o = tt_handle_get(h, TT_OBJ_FILE);
+    if (__builtin_expect(!o, 0)) file_handle_set_err(h);
+    return tt::Ref(o);
 }
 
 /* Overlapped I/O (iocp.cpp has the details): seekable files transfer at once at the requested
