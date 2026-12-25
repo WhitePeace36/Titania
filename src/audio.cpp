@@ -4168,7 +4168,7 @@ public:
 
 constexpr UINT32 SPATIAL_MAX_DYNAMIC_OBJECTS = 128;
 
-bool spatial_static_pos(UINT32 type, float *x, float *y, float *z)
+bool WINAPI TT_NOSP spatial_static_pos(UINT32 type, float *x, float *y, float *z)
 {
     if (!type || (type & (type - 1u)) != 0 || type == AudioObjectType_Dynamic) return false;
     switch (type) {
@@ -4421,7 +4421,55 @@ class SpatialAudioStream final : public tt::Com<SpatialAudioStream, ISpatialAudi
         for (; i + 4 <= n; i += 4) { _mm_storeu_ps(dst + i, _mm_loadu_ps(src + i)); __asm__ volatile("" : : : "memory"); }
         for (; i < n; i++) { dst[i] = src[i]; __asm__ volatile("" : : : "memory"); }
     }
-    /* Constant-power / spherical-head ILD spatial pan into stereo or multichannel speaker bed (WINAPI: 0 XMM spills in caller) */
+    WINAPI TT_NOSP __attribute__((noinline)) void mix_object_multi(const SpatialAudioObject *obj, UINT32 frames, unsigned ch, DWORD mask, float *dst)
+    {
+        const float *src = obj->buf_.data();
+        float x = obj->pos_[0], y = obj->pos_[1], z = obj->pos_[2];
+        float d = sqrt_s(x * x + y * y + z * z);
+        float dx = 0.0f, dy = 0.0f, dz = -1.0f;
+        if (d > 1e-6f) { dx = x / d; dy = y / d; dz = z / d; }
+        float atten = obj->vol_;
+        if (obj->type_ == AudioObjectType_Dynamic && d > 1.0f) atten /= d;
+        float base_g = atten * (dz > 0.0f ? (1.0f - 0.15f * dz) : 1.0f) * (1.0f - 0.10f * fabsf(dy));
+        /* Multichannel speaker bed: match static speaker directly if present, else cosine-weight speakers */
+        static const UINT32 spk_to_obj[18] = {
+            AudioObjectType_FrontLeft, AudioObjectType_FrontRight, AudioObjectType_FrontCenter, AudioObjectType_LowFrequency,
+            AudioObjectType_BackLeft, AudioObjectType_BackRight, 0, 0, AudioObjectType_BackCenter,
+            AudioObjectType_SideLeft, AudioObjectType_SideRight, 0,
+            AudioObjectType_TopFrontLeft, 0, AudioObjectType_TopFrontRight,
+            AudioObjectType_TopBackLeft, 0, AudioObjectType_TopBackRight
+        };
+        float gains[32];
+        zero_floats(gains, ch < 32 ? ch : 32);
+        float sum2 = 0.0f;
+        unsigned ci = 0;
+        for (int b = 0; b < 18 && ci < ch && ci < 32; b++) {
+            if (!(mask & (1u << b))) continue;
+            if (spk_to_obj[b] == obj->type_) {
+                for (UINT32 i = 0; i < frames; i++) dst[(size_t)i * ch + ci] += src[i] * obj->vol_;
+                return;
+            }
+            float sx = 0, sy = 0, sz = -1;
+            if (spk_to_obj[b] && spk_to_obj[b] != AudioObjectType_LowFrequency && spatial_static_pos(spk_to_obj[b], &sx, &sy, &sz)) {
+                float sl = sqrt_s(sx * sx + sy * sy + sz * sz);
+                if (sl > 1e-6f) { sx /= sl; sy /= sl; sz /= sl; }
+                float dot = dx * sx + dy * sy + dz * sz;
+                if (dot > 0.0f) { gains[ci] = dot; sum2 += dot * dot; }
+            }
+            ci++;
+        }
+        if (sum2 > 1e-6f) {
+            float norm = base_g / sqrt_s(sum2);
+            unsigned nch = ch < 32 ? ch : 32;
+            for (unsigned c = 0; c < nch; c++) gains[c] *= norm;
+            for (UINT32 i = 0; i < frames; i++) {
+                float s = src[i];
+                for (unsigned c = 0; c < nch; c++)
+                    if (gains[c] > 0.0f) dst[(size_t)i * ch + c] += s * gains[c];
+            }
+        }
+    }
+    /* Constant-power / spherical-head ILD spatial pan into stereo or multichannel speaker bed (WINAPI: 0 XMM spills) */
     WINAPI TT_NOSP __attribute__((noinline)) void mix_object(const SpatialAudioObject *obj, UINT32 frames, unsigned ch, DWORD mask, float *dst)
     {
         if (!frames || !ch || obj->vol_ <= 0.0f) return;
@@ -4443,6 +4491,7 @@ class SpatialAudioStream final : public tt::Com<SpatialAudioStream, ISpatialAudi
             }
             return;
         }
+        if (ch > 2) { mix_object_multi(obj, frames, ch, mask, dst); return; }
         float x = obj->pos_[0], y = obj->pos_[1], z = obj->pos_[2];
         float d = sqrt_s(x * x + y * y + z * z);
         float dx = 0.0f, dy = 0.0f, dz = -1.0f;
@@ -4451,67 +4500,24 @@ class SpatialAudioStream final : public tt::Com<SpatialAudioStream, ISpatialAudi
         float atten = obj->vol_;
         if (obj->type_ == AudioObjectType_Dynamic && d > 1.0f) atten /= d;
         /* Subtle elevation & rear head-shadow shading */
-        float rear_shade = dz > 0.0f ? (1.0f - 0.15f * dz) : 1.0f;
-        float elev_shade = 1.0f - 0.10f * fabsf(dy);
-        float base_g = atten * rear_shade * elev_shade;
+        float base_g = atten * (dz > 0.0f ? (1.0f - 0.15f * dz) : 1.0f) * (1.0f - 0.10f * fabsf(dy));
 
         if (ch == 1) {
             for (UINT32 i = 0; i < frames; i++) dst[i] += src[i] * base_g;
             return;
         }
-        if (ch == 2) {
-            /* Constant-power stereo pan from horizontal azimuth + spherical-head ILD (polynomial on [0, pi/2], <1e-7 err) */
-            float pan = dx; /* [-1, +1]: -1 left, +1 right */
-            if (pan < -1.0f) pan = -1.0f;
-            if (pan > 1.0f) pan = 1.0f;
-            double a = (double)(pan + 1.0f) * (M_PI * 0.25), a2 = a * a;
-            double cs = 1.0 + a2 * (-0.5 + a2 * (1.0 / 24.0 + a2 * (-1.0 / 720.0 + a2 * (1.0 / 40320.0 - a2 / 3628800.0))));
-            double sn = a * (1.0 + a2 * (-1.0 / 6.0 + a2 * (1.0 / 120.0 + a2 * (-1.0 / 5040.0 + a2 * (1.0 / 362880.0 - a2 / 39916800.0)))));
-            float gL = (float)cs * base_g;
-            float gR = (float)sn * base_g;
-            for (UINT32 i = 0; i < frames; i++) {
-                float s = src[i];
-                dst[2 * i + 0] += s * gL;
-                dst[2 * i + 1] += s * gR;
-            }
-            return;
-        }
-        /* Multichannel speaker bed: match static speaker directly if present, else cosine-weight speakers */
-        static const UINT32 spk_to_obj[18] = {
-            AudioObjectType_FrontLeft, AudioObjectType_FrontRight, AudioObjectType_FrontCenter, AudioObjectType_LowFrequency,
-            AudioObjectType_BackLeft, AudioObjectType_BackRight, 0, 0, AudioObjectType_BackCenter,
-            AudioObjectType_SideLeft, AudioObjectType_SideRight, 0,
-            AudioObjectType_TopFrontLeft, 0, AudioObjectType_TopFrontRight,
-            AudioObjectType_TopBackLeft, 0, AudioObjectType_TopBackRight
-        };
-        float gains[32] = {};
-        float sum2 = 0.0f;
-        unsigned ci = 0;
-        for (int b = 0; b < 18 && ci < ch; b++) {
-            if (!(mask & (1u << b))) continue;
-            if (spk_to_obj[b] == obj->type_) {
-                gains[ci] = obj->vol_;
-                sum2 = 1.0f;
-                for (UINT32 i = 0; i < frames; i++) dst[(size_t)i * ch + ci] += src[i] * obj->vol_;
-                return;
-            }
-            float sx = 0, sy = 0, sz = -1;
-            if (spk_to_obj[b] && spk_to_obj[b] != AudioObjectType_LowFrequency && spatial_static_pos(spk_to_obj[b], &sx, &sy, &sz)) {
-                float sl = sqrt_s(sx * sx + sy * sy + sz * sz);
-                if (sl > 1e-6f) { sx /= sl; sy /= sl; sz /= sl; }
-                float dot = dx * sx + dy * sy + dz * sz;
-                if (dot > 0.0f) { gains[ci] = dot; sum2 += dot * dot; }
-            }
-            ci++;
-        }
-        if (sum2 > 1e-6f) {
-            float norm = base_g / sqrt_s(sum2);
-            for (unsigned c = 0; c < ch; c++) gains[c] *= norm;
-            for (UINT32 i = 0; i < frames; i++) {
-                float s = src[i];
-                for (unsigned c = 0; c < ch; c++)
-                    if (gains[c] > 0.0f) dst[(size_t)i * ch + c] += s * gains[c];
-            }
+        /* Constant-power stereo pan from horizontal azimuth + spherical-head ILD (polynomial on [0, pi/2], <1e-7 err) */
+        float pan = dx < -1.0f ? -1.0f : dx > 1.0f ? 1.0f : dx;
+        __asm__ volatile("" : "+m"(base_g));
+        double a = (double)(pan + 1.0f) * (M_PI * 0.25), a2 = a * a;
+        __asm__ volatile("" : "+m"(a), "+m"(a2));
+        float gL = (float)(1.0 + a2 * (-0.5 + a2 * (1.0 / 24.0 + a2 * (-1.0 / 720.0 + a2 * (1.0 / 40320.0 - a2 / 3628800.0))))) * base_g;
+        __asm__ volatile("" : "+m"(gL));
+        float gR = (float)(a * (1.0 + a2 * (-1.0 / 6.0 + a2 * (1.0 / 120.0 + a2 * (-1.0 / 5040.0 + a2 * (1.0 / 362880.0 - a2 / 39916800.0)))))) * base_g;
+        for (UINT32 i = 0; i < frames; i++) {
+            float s = src[i];
+            dst[2 * i + 0] += s * gL;
+            dst[2 * i + 1] += s * gR;
         }
     }
     WINAPI __attribute__((noinline, cold)) void grow_mix_buf(size_t samples) { mix_buf_.resize(samples); }

@@ -232,12 +232,14 @@ public:
 class Reverb final : public XapoBase<Reverb> {
     struct Ring {
         std::vector<float> d;
+        float *p = nullptr;
         size_t mask = 0, w = 0, len = 1;
         float store = 0.0f;
         void alloc(size_t max_len)
         {
             size_t cap = next_pow2(max_len + 2);
             d.assign(cap, 0.0f);
+            p = d.data();
             mask = cap - 1;
             w = 0;
             len = max_len ? max_len : 1;
@@ -451,29 +453,29 @@ public:
     }
     bool WINAPI TT_NOSP render(const float *s, float *o, UINT32 n, UINT32 in_ch, UINT32 out_ch, BOOL enabled)
     {
-        if (!locked_ || comb_[0][0].d.empty()) return false;
+        if (!locked_ || !comb_[0][0].p) return false;
         static const float er_w[4] = { 0.45f, 0.30f, 0.18f, 0.12f };
         for (UINT32 i = 0; i < n; i++) {
             float x0 = finite_in(s[i * in_ch]);
             float x1 = in_ch > 1 ? finite_in(s[i * in_ch + 1]) : x0;
             if (rf_[0].active) x0 = rf_[0].step(x0);
             if (rf_[1].active) x1 = rf_[1].step(x1);
-            pre_[0].d[pre_[0].w] = x0;
-            pre_[1].d[pre_[1].w] = x1;
+            pre_[0].p[pre_[0].w] = x0;
+            pre_[1].p[pre_[1].w] = x1;
 
             float er_raw[2];
             for (int side = 0; side < 2; side++) {
                 const Ring &pr = pre_[side];
                 size_t w = pr.w, m = pr.mask;
-                float sum = pr.d[(w - er_tap_[side][0]) & m] * er_w[0]
-                          + pr.d[(w - er_tap_[side][1]) & m] * er_w[1]
-                          + pr.d[(w - er_tap_[side][2]) & m] * er_w[2]
-                          + pr.d[(w - er_tap_[side][3]) & m] * er_w[3];
+                float sum = pr.p[(w - er_tap_[side][0]) & m] * er_w[0]
+                          + pr.p[(w - er_tap_[side][1]) & m] * er_w[1]
+                          + pr.p[(w - er_tap_[side][2]) & m] * er_w[2]
+                          + pr.p[(w - er_tap_[side][3]) & m] * er_w[3];
                 if (early_diff_ > 0.0f) {
                     Ring &ea = early_ap_[side];
-                    float b = ea.d[(ea.w - ea.len) & ea.mask];
+                    float b = ea.p[(ea.w - ea.len) & ea.mask];
                     float v = sum + b * 0.65f;
-                    ea.d[ea.w] = v;
+                    ea.p[ea.w] = v;
                     ea.w = (ea.w + 1) & ea.mask;
                     float ap_y = b - 0.65f * v;
                     sum = sum * (1.0f - early_diff_) + ap_y * early_diff_;
@@ -485,24 +487,24 @@ public:
                 er_raw[1] * er_self_[1] + er_raw[0] * er_cross_[0],
             };
             if (!disable_late_) {
-                float ld0 = pre_[0].d[(pre_[0].w - late_delay_) & pre_[0].mask] * late_in_gain_[0];
-                float ld1 = pre_[1].d[(pre_[1].w - late_delay_) & pre_[1].mask] * late_in_gain_[1];
+                float ld0 = pre_[0].p[(pre_[0].w - late_delay_) & pre_[0].mask] * late_in_gain_[0];
+                float ld1 = pre_[1].p[(pre_[1].w - late_delay_) & pre_[1].mask] * late_in_gain_[1];
                 float mono = (ld0 + ld1) * 0.5f;
                 for (int side = 0; side < 2; side++) {
                     float acc = 0.0f;
                     for (int k = 0; k < 8; k++) {
                         Ring &c = comb_[side][k];
-                        float y = c.d[(c.w - c.len) & c.mask];
+                        float y = c.p[(c.w - c.len) & c.mask];
                         c.store = y * (1.0f - damp_) + c.store * damp_;
-                        c.d[c.w] = mono + c.store * fb_[k];
+                        c.p[c.w] = mono + c.store * fb_[k];
                         c.w = (c.w + 1) & c.mask;
                         acc += y * comb_w_[k & 1];
                     }
                     for (int k = 0; k < 4; k++) {
                         Ring &a = ap_[side][k];
-                        float b = a.d[(a.w - a.len) & a.mask];
+                        float b = a.p[(a.w - a.len) & a.mask];
                         float v = acc + b * late_ap_g_;
-                        a.d[a.w] = v;
+                        a.p[a.w] = v;
                         a.w = (a.w + 1) & a.mask;
                         acc = b - late_ap_g_ * v;
                     }
@@ -515,14 +517,14 @@ public:
             pre_[1].w = (pre_[1].w + 1) & pre_[1].mask;
 
             if (out_ch > 4) {
-                out_d_[0].d[out_d_[0].w] = wet[0];
-                out_d_[1].d[out_d_[1].w] = wet[1];
+                out_d_[0].p[out_d_[0].w] = wet[0];
+                out_d_[1].p[out_d_[1].w] = wet[1];
                 for (UINT32 c = 0; c < out_ch; c++) {
                     float dry = c < in_ch ? s[i * in_ch + c] : 0.0f;
                     if (!enabled) { o[i * out_ch + c] = dry; continue; }
                     size_t dly = (c == 4 || c == 5) ? rear_delay_ : (c == 6 || c == 7) ? side_delay_ : 0;
                     const Ring &od = out_d_[c & 1];
-                    o[i * out_ch + c] = (dry_ != 0.0f ? dry * dry_ : 0.0f) + od.d[(od.w - dly) & od.mask];
+                    o[i * out_ch + c] = (dry_ != 0.0f ? dry * dry_ : 0.0f) + od.p[(od.w - dly) & od.mask];
                 }
                 out_d_[0].w = (out_d_[0].w + 1) & out_d_[0].mask;
                 out_d_[1].w = (out_d_[1].w + 1) & out_d_[1].mask;

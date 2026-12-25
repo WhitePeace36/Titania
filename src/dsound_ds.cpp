@@ -79,10 +79,12 @@ static inline bool params3d_ok(const DS3DBUFFER &p)
            p.flMaxDistance > 0 && p.dwMode <= DS3DMODE_DISABLE && vec_ok(p.vPosition.x, p.vPosition.y, p.vPosition.z) &&
            vec_ok(p.vVelocity.x, p.vVelocity.y, p.vVelocity.z) && vec_ok(p.vConeOrientation.x, p.vConeOrientation.y, p.vConeOrientation.z);
 }
-HRESULT WINAPI Buffer3D::SetAllParameters(const DS3DBUFFER *p, DWORD apply)
+HRESULT WINAPI TT_NOSP Buffer3D::SetAllParameters(const DS3DBUFFER *p, DWORD apply)
 {
-    if (!p || p->dwSize != sizeof(DS3DBUFFER) || !params3d_ok(*p)) return DSERR_INVALIDPARAM;
+    if (!p || p->dwSize != sizeof(DS3DBUFFER)) return DSERR_INVALIDPARAM;
     DS3DBUFFER v = *p;
+    __asm__ volatile("" : "+m"(v));
+    if (!params3d_ok(v)) return DSERR_INVALIDPARAM;
     return set(apply, [&](DS3DBUFFER &b) { b = v; });
 }
 HRESULT WINAPI Buffer3D::SetConeAngles(DWORD in, DWORD out, DWORD apply)
@@ -163,12 +165,20 @@ static inline bool orient_ok(const D3DVECTOR &f, const D3DVECTOR &t)
 {
     if (!vec_ok(f.x, f.y, f.z) || !vec_ok(t.x, t.y, t.z)) return false;
     double da = (double)f.x * f.x + (double)f.y * f.y + (double)f.z * f.z;
+    if (!(da > 0.0)) return false;
     double db = (double)t.x * t.x + (double)t.y * t.y + (double)t.z * t.z;
-    if (!(da > 0.0 && db > 0.0)) return false;
-    double cx = (double)f.y * t.z - (double)f.z * t.y;
-    double cy = (double)f.z * t.x - (double)f.x * t.z;
-    double cz = (double)f.x * t.y - (double)f.y * t.x;
-    return cx * cx + cy * cy + cz * cz > 1e-12 * da * db;
+    if (!(db > 0.0)) return false;
+    double thr = 1e-12 * da * db;
+    __asm__ volatile("" : "+m"(thr));
+    double c = (double)f.y * t.z - (double)f.z * t.y;
+    double c2 = c * c;
+    __asm__ volatile("" : "+m"(c2));
+    c = (double)f.z * t.x - (double)f.x * t.z;
+    c2 += c * c;
+    __asm__ volatile("" : "+m"(c2));
+    c = (double)f.x * t.y - (double)f.y * t.x;
+    c2 += c * c;
+    return c2 > thr;
 }
 static inline bool listener_ok(const DS3DLISTENER &l)
 {
@@ -176,10 +186,12 @@ static inline bool listener_ok(const DS3DLISTENER &l)
            vec_ok(l.vPosition.x, l.vPosition.y, l.vPosition.z) && vec_ok(l.vVelocity.x, l.vVelocity.y, l.vVelocity.z) &&
            orient_ok(l.vOrientFront, l.vOrientTop);
 }
-HRESULT WINAPI Listener3D::SetAllParameters(const DS3DLISTENER *p, DWORD apply)
+HRESULT WINAPI TT_NOSP Listener3D::SetAllParameters(const DS3DLISTENER *p, DWORD apply)
 {
-    if (!p || p->dwSize != sizeof(DS3DLISTENER) || !listener_ok(*p)) return DSERR_INVALIDPARAM;
+    if (!p || p->dwSize != sizeof(DS3DLISTENER)) return DSERR_INVALIDPARAM;
     DS3DLISTENER v = *p;
+    __asm__ volatile("" : "+m"(v));
+    if (!listener_ok(v)) return DSERR_INVALIDPARAM;
     return set(apply, [&](DS3DLISTENER &l) { l = v; });
 }
 HRESULT WINAPI Listener3D::SetDistanceFactor(float f, DWORD apply)
@@ -195,6 +207,7 @@ HRESULT WINAPI Listener3D::SetDopplerFactor(float f, DWORD apply)
 HRESULT WINAPI TT_NOSP Listener3D::SetOrientation(float xf, float yf, float zf, float xt, float yt, float zt, DWORD apply)
 {
     D3DVECTOR f = { xf, yf, zf }, t = { xt, yt, zt };
+    __asm__ volatile("" : "+m"(f), "+m"(t));
     if (!orient_ok(f, t)) return DSERR_INVALIDPARAM;
     return set(apply, [&](DS3DLISTENER &l) { l.vOrientFront = f; l.vOrientTop = t; });
 }
