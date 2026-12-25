@@ -24,6 +24,7 @@
  */
 #include "titania.h"
 #include "util/call_refs.h"
+#include "util/code_ptr.h"
 #include "util/unwind_undo.h"
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
@@ -296,14 +297,23 @@ static void *g_std_id_tearoff_vtbl = nullptr;
 static void *g_agg_id_vtbl = nullptr;
 static void *g_agg_id_tearoff_vtbl = nullptr;
 
-static bool is_own_id_vtbl(const void *p)
+static bool is_own_vtbl_ptr(const void *vt)
+{
+    return vt && (vt == __atomic_load_n(&g_std_id_vtbl, __ATOMIC_ACQUIRE) ||
+                  vt == __atomic_load_n(&g_std_id_tearoff_vtbl, __ATOMIC_ACQUIRE) ||
+                  vt == __atomic_load_n(&g_agg_id_vtbl, __ATOMIC_ACQUIRE) ||
+                  vt == __atomic_load_n(&g_agg_id_tearoff_vtbl, __ATOMIC_ACQUIRE));
+}
+static void *foreign_com_slot(const void *obj, size_t slot)
 {
     void *vt = nullptr;
-    if (!p || !tt_peek_ptr(p, &vt) || !vt) return false;
-    return vt == __atomic_load_n(&g_std_id_vtbl, __ATOMIC_ACQUIRE) ||
-           vt == __atomic_load_n(&g_std_id_tearoff_vtbl, __ATOMIC_ACQUIRE) ||
-           vt == __atomic_load_n(&g_agg_id_vtbl, __ATOMIC_ACQUIRE) ||
-           vt == __atomic_load_n(&g_agg_id_tearoff_vtbl, __ATOMIC_ACQUIRE);
+    if (!obj || !tt_peek_ptr(obj, &vt) || !vt || is_own_vtbl_ptr(vt)) return nullptr;
+    size_t need = (slot < 3 ? 3 : slot + 1) * sizeof(void *);
+    if (!tt_mem_readable(vt, need)) return nullptr;
+    void *fn = nullptr;
+    if (!tt_peek_ptr(static_cast<const uint8_t *>(vt) + slot * sizeof(void *), &fn) || !tt_code_callable(fn))
+        return nullptr;
+    return fn;
 }
 
 struct StdIdentityHandler final : tt::IUnknown {
@@ -534,6 +544,8 @@ struct AggIdMarshalTearOff final : IMarshal_ {
 
 struct AggIdHandler final : tt::IUnknown {
     LONG refs = 1;
+    LONG pins = 0;   /* internal pins guarded by g_live_id_lock; delete waits for dead && pins == 0 */
+    bool dead = false;
     GUID clsid{};
     DWORD flags = 0;
     tt::IUnknown *outer = nullptr;   /* Non-owning when aggregated */
@@ -618,22 +630,19 @@ struct AggIdHandler final : tt::IUnknown {
         return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL);
     }
 
-    bool try_addref()
-    {
-        LONG cur = __atomic_load_n(&refs, __ATOMIC_ACQUIRE);
-        while (cur > 0) {
-            if (__atomic_compare_exchange_n(&refs, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-                return true;
-        }
-        return false;
-    }
-
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
         if (r == 0) {
-            unpublish();
-            delete this;
+            bool del = false;
+            {
+                tt::ScopedLock l(g_live_id_lock);
+                g_live_agg_ids.erase(static_cast<const void *>(static_cast<tt::IUnknown *>(this)));
+                g_live_agg_ids.erase(static_cast<const void *>(static_cast<IMarshal_ *>(&marshal_tearoff)));
+                dead = true;
+                del = (pins == 0);
+            }
+            if (del) delete this;
         }
         return (ULONG)r;
     }
@@ -644,9 +653,23 @@ static AggIdHandler *acquire_agg_id(tt::IUnknown *pAggId)
     if (!pAggId) return nullptr;
     tt::ScopedLock l(g_live_id_lock);
     auto it = g_live_agg_ids.find(static_cast<const void *>(pAggId));
-    if (it != g_live_agg_ids.end() && it->second->try_addref())
+    if (it != g_live_agg_ids.end() && __atomic_load_n(&it->second->refs, __ATOMIC_ACQUIRE) > 0) {
+        it->second->pins++;
         return it->second;
+    }
     return nullptr;
+}
+
+static void unpin_agg_id(AggIdHandler *agg)
+{
+    if (!agg) return;
+    bool del = false;
+    {
+        tt::ScopedLock l(g_live_id_lock);
+        if (--agg->pins == 0 && agg->dead)
+            del = true;
+    }
+    if (del) delete agg;
 }
 
 HRESULT WINAPI AggIdMarshalTearOff::QueryInterface(const GUID &iid, void **out)
@@ -2056,28 +2079,66 @@ static WINAPI void tt_InternalSetOleThunkWowPtr(void *pOleThunkWow)
 
 static WINAPI ULONG tt_InternalCAggIdRelease(tt::IUnknown *pAggId)
 {
-    if (!pAggId || !probe_com_obj(pAggId, 3)) return 0;
-    if (AggIdHandler *agg = acquire_agg_id(pAggId)) {
-        bool is_primary = (static_cast<const void *>(pAggId) == static_cast<const void *>(static_cast<tt::IUnknown *>(agg)));
-        agg->Release(); /* drop temporary pin before releasing caller's ref */
-        if (is_primary) return agg->Release();
-        tt::AppCall app;
-        return pAggId->Release();
+    if (!pAggId) return 0;
+    AggIdHandler *to_delete = nullptr;
+    AggIdHandler *pinned = nullptr;
+    ULONG direct_res = 0;
+    bool handled_direct = false;
+    {
+        tt::ScopedLock l(g_live_id_lock);
+        auto it = g_live_agg_ids.find(static_cast<const void *>(pAggId));
+        if (it != g_live_agg_ids.end()) {
+            AggIdHandler *agg = it->second;
+            bool is_primary = (static_cast<const void *>(pAggId) == static_cast<const void *>(static_cast<tt::IUnknown *>(agg)));
+            if (is_primary || !agg->outer) {
+                LONG cur = __atomic_load_n(&agg->refs, __ATOMIC_ACQUIRE);
+                while (cur > 0) {
+                    if (__atomic_compare_exchange_n(&agg->refs, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                        direct_res = (ULONG)(cur - 1);
+                        if (cur == 1) {
+                            g_live_agg_ids.erase(static_cast<const void *>(static_cast<tt::IUnknown *>(agg)));
+                            g_live_agg_ids.erase(static_cast<const void *>(static_cast<IMarshal_ *>(&agg->marshal_tearoff)));
+                            agg->dead = true;
+                            if (agg->pins == 0) to_delete = agg;
+                        }
+                        break;
+                    }
+                }
+                handled_direct = true;
+            } else if (__atomic_load_n(&agg->refs, __ATOMIC_ACQUIRE) > 0) {
+                agg->pins++;
+                pinned = agg;
+            }
+        }
     }
-    if (is_own_id_vtbl(pAggId)) return 0;
+    if (to_delete) { delete to_delete; return 0; }
+    if (handled_direct) return direct_res;
+    if (pinned) {
+        tt::UnwindUndo agg_undo(pinned, [](void *p) { unpin_agg_id(static_cast<AggIdHandler *>(p)); });
+        ULONG r = 0;
+        if (tt::com_outer_slot_ok(pinned->outer, 2)) { tt::AppCall app; r = pinned->outer->Release(); }
+        agg_undo.end();
+        unpin_agg_id(pinned);
+        return r;
+    }
+    typedef ULONG (WINAPI *rel_fn_t)(tt::IUnknown *);
+    auto fn = (rel_fn_t)foreign_com_slot(pAggId, 2);
+    if (!fn) return 0;
     tt::AppCall app;
-    return pAggId->Release();
+    return fn(pAggId);
 }
 
 static WINAPI HRESULT tt_InternalCAggIdSetHandler(tt::IUnknown *pAggId, tt::IUnknown *pHandler)
 {
-    if (!pAggId || !probe_com_obj(pAggId, 3)) return E_INVALIDARG;
+    if (!pAggId) return E_INVALIDARG;
     if (pHandler && !probe_com_obj(pHandler, 3)) return E_INVALIDARG;
     AggIdHandler *agg = acquire_agg_id(pAggId);
     if (!agg) return E_INVALIDARG;
+    tt::UnwindUndo agg_undo(agg, [](void *p) { unpin_agg_id(static_cast<AggIdHandler *>(p)); });
     if (pHandler) { tt::AppCall app; pHandler->AddRef(); }
     tt::IUnknown *old = __atomic_exchange_n(&agg->handler, pHandler, __ATOMIC_ACQ_REL);
-    agg->Release();
+    agg_undo.end();
+    unpin_agg_id(agg);
     if (old && tt::com_outer_slot_ok(old, 2)) { tt::AppCall app; old->Release(); }
     return S_OK;
 }
@@ -2092,15 +2153,19 @@ static WINAPI HRESULT tt_InternalCStdIdentityGetIProxyManager(tt::IUnknown *pStd
     NTSTATUS st = 0;
     if (!ppProxyMgr || !tt_probe_write_range(ppProxyMgr, sizeof(void *), &st)) return E_POINTER;
     *ppProxyMgr = nullptr;
-    if (!pStdId || !probe_com_obj(pStdId, 3)) return E_INVALIDARG;
+    if (!pStdId) return E_INVALIDARG;
     if (StdIdentityHandler *h = acquire_std_id(pStdId)) {
+        tt::UnwindUndo h_undo(h, [](void *p) { static_cast<StdIdentityHandler *>(p)->Release(); });
         HRESULT hr = h->QueryInterface(IID_IMarshal_, ppProxyMgr);
+        h_undo.end();
         h->Release();
         return hr;
     }
-    if (is_own_id_vtbl(pStdId)) return E_INVALIDARG;
+    typedef HRESULT (WINAPI *qi_fn_t)(tt::IUnknown *, const GUID &, void **);
+    auto fn = (qi_fn_t)foreign_com_slot(pStdId, 0);
+    if (!fn) return E_INVALIDARG;
     tt::AppCall app;
-    return pStdId->QueryInterface(IID_IMarshal_, ppProxyMgr);
+    return fn(pStdId, IID_IMarshal_, ppProxyMgr);
 }
 
 static WINAPI HRESULT tt_InternalCStdIdentityGetInternalUnk(tt::IUnknown *pStdId, tt::IUnknown **ppUnk)
@@ -2108,14 +2173,16 @@ static WINAPI HRESULT tt_InternalCStdIdentityGetInternalUnk(tt::IUnknown *pStdId
     NTSTATUS st = 0;
     if (!ppUnk || !tt_probe_write_range(ppUnk, sizeof(void *), &st)) return E_POINTER;
     *ppUnk = nullptr;
-    if (!pStdId || !probe_com_obj(pStdId, 3)) return E_INVALIDARG;
+    if (!pStdId) return E_INVALIDARG;
     if (StdIdentityHandler *h = acquire_std_id(pStdId)) {
         *ppUnk = static_cast<tt::IUnknown *>(h);
         return S_OK;
     }
-    if (is_own_id_vtbl(pStdId)) return E_INVALIDARG;
+    typedef HRESULT (WINAPI *qi_fn_t)(tt::IUnknown *, const GUID &, void **);
+    auto fn = (qi_fn_t)foreign_com_slot(pStdId, 0);
+    if (!fn) return E_INVALIDARG;
     tt::AppCall app;
-    return pStdId->QueryInterface(IID_IUnknown, (void **)ppUnk);
+    return fn(pStdId, IID_IUnknown, (void **)ppUnk);
 }
 
 static WINAPI HRESULT tt_InternalCStdIdentityUpdateFlags(tt::IUnknown *pStdId, DWORD dwFlags)

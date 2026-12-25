@@ -13526,3 +13526,9 @@ src/rpcproxy.cpp                     ^test_h13_w7d_rpc_1440\b
 src/rpcrt4_ext.cpp                   ^test_h13_w7d_rpc_1440\b
 src/rpc_rt.cpp                       ^test_h13_w7d_rpc_1440\b
 tests/test_h13_w7d_rpc_1440.c        ^test_h13_w7d_rpc_1440\b
+# test_h13_w8a_com_mar_1440: Hunt-13 Wave 8A (H13O-3, H13O-7, H13O-11, H13O-14)
+src/marshal.cpp                      ^test_h13_w8a_com_mar_1440\b
+src/com_runtime.cpp                  ^test_h13_w8a_com_mar_1440\b
+src/combase_internal_ext.cpp         ^test_h13_w8a_com_mar_1440\b
+src/combase_winrt_co_ext.cpp         ^test_h13_w8a_com_mar_1440\b
+tests/test_h13_w8a_com_mar_1440.c    ^test_h13_w8a_com_mar_1440\b

@@ -29,8 +29,12 @@
 #include "com_server.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/call_refs.h"
+#include "util/code_ptr.h"
+#include "util/com_slots.h"
 #include "util/guest_probe.h"
 #include "util/memory_fault.h"
+#include "util/unwind_undo.h"
 #include "util/ascii.h"
 #include "util/guid_hash.h"
 #include "util/reg_internal.h"
@@ -115,10 +119,8 @@ void classes_erase_locked(std::unordered_map<DWORD, reg_class>::iterator it)
 
 static void com_release_thunk(void *arg)
 {
-    if (!tt_mem_readable(arg, sizeof(void *))) return;
-    void *vtbl = nullptr;
-    memcpy(&vtbl, arg, sizeof(void *));
-    if (!vtbl || !tt_mem_readable(vtbl, sizeof(void *) * 3)) return;
+    if (!tt_probe_com_slots(arg, { 2 }, false)) return;
+    tt::AppCall app;
     static_cast<tt::IUnknown *>(arg)->Release();
 }
 static void com_disconnect_obj_thunk(void *arg)
@@ -591,10 +593,13 @@ HRESULT server_class_object(WCHAR *path, const GUID &clsid, const GUID &iid, voi
     if (!m) { DWORD e = api<gle_t>("kernel32", "GetLastError")(); return hresult_from_win32(e ? e : 126); }
     typedef HRESULT (WINAPI *dgco_t)(const GUID &, const GUID &, void **);
     dgco_t dgco = (dgco_t)api<getproc_t>("kernel32", "GetProcAddress")(m, "DllGetClassObject");
-    if (!dgco) { api<BOOL (WINAPI *)(HMODULE)>("kernel32", "FreeLibrary")(m); return CO_E_ERRORINDLL; }
+    if (!dgco || !tt_code_callable((const void *)dgco)) { api<BOOL (WINAPI *)(HMODULE)>("kernel32", "FreeLibrary")(m); return CO_E_ERRORINDLL; }
     /* Hold our LoadLibraryExW ref across dgco() so a concurrent CoFreeUnusedLibrariesEx cannot
      * unload the DLL mid-call; register/deduplicate in servers only after dgco() returns. */
-    HRESULT hr = dgco(clsid, iid, out);
+    tt::UnwindUndo mod_undo((void *)m, [](void *mp) { api<BOOL (WINAPI *)(HMODULE)>("kernel32", "FreeLibrary")((HMODULE)mp); });
+    HRESULT hr;
+    { tt::AppCall app; hr = dgco(clsid, iid, out); }
+    mod_undo.end();
     bool dup = false;
     pthread_mutex_lock(&servers_lock);
     for (server_dll &s : servers) if (s.mod == m) { s.used = true; s.models |= model; s.ok_since_100ns = 0; dup = true; break; }
@@ -684,14 +689,19 @@ HRESULT tt_co_get_class_object(const GUID &clsid_in, DWORD ctx, const GUID &iid,
     long reg_apt = apt;
     tt::IUnknown *reg = find_registered(clsid_in, ctx, apt, &reg_apt);
     if (reg) {
+        tt::UnwindUndo reg_undo(reg, [](void *p) { tt_com_safe_release(p); });
         HRESULT hr;
         if (reg_apt != apt) {
             extern HRESULT tt_marshal_wrap_sta_proxy(tt::IUnknown *obj, const GUID &iid, void **out);
             hr = tt_marshal_wrap_sta_proxy(reg, iid, out);
+        } else if (!tt_probe_com_slots(reg, { 0 })) {
+            hr = E_FAIL;
         } else {
+            tt::AppCall app;
             hr = reg->QueryInterface(iid, out);
         }
-        reg->Release();
+        reg_undo.end();
+        tt_com_safe_release(reg);
         return hr;
     }
     if (ctx & (CLSCTX_INPROC_SERVER | CLSCTX_INPROC_HANDLER)) {
@@ -784,14 +794,17 @@ static WINAPI __attribute__((noinline, cold)) void note_com_fail(const char *kin
 static WINAPI HRESULT tt_CoGetClassObject(const GUID *clsid, DWORD ctx, void *server, const GUID *iid, void **out)
 {
     (void)server;
-    if (!out) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
     *out = nullptr;
-    if (!clsid || !iid) return E_INVALIDARG;
+    if (!clsid || !iid || !tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_readable(iid, sizeof(GUID))) return E_INVALIDARG;
     if (ctx & 0x400000u /* CLSCTX_APPCONTAINER */) return E_INVALIDARG;
     if (tt_com_apartment() < 0) return CO_E_NOTINITIALIZED;
-    HRESULT hr = tt_co_get_class_object(*clsid, ctx, *iid, out);
+    GUID local_clsid, local_iid;
+    memcpy(&local_clsid, clsid, sizeof(GUID));
+    memcpy(&local_iid, iid, sizeof(GUID));
+    HRESULT hr = tt_co_get_class_object(local_clsid, ctx, local_iid, out);
     if (__builtin_expect(tt_debug && hr < 0, 0))
-        note_com_fail("com", *clsid, hr, __builtin_return_address(0));
+        note_com_fail("com", local_clsid, hr, __builtin_return_address(0));
     return hr;
 }
 namespace tt_co {
@@ -812,14 +825,15 @@ public:
     HRESULT WINAPI Set(DWORD p, ULONG_PTR v) override { if (!p || p > 6) return E_INVALIDARG; __atomic_store_n(&global_options[p - 1], v, __ATOMIC_RELAXED); return S_OK; }
     HRESULT WINAPI Query(DWORD p, ULONG_PTR *v) override
     {
-        if (!p || p > 6 || !v) return E_INVALIDARG;
+        if (!p || p > 6 || !v || !tt_mem_writable(v, sizeof(*v))) return E_INVALIDARG;
         *v = __atomic_load_n(&global_options[p - 1], __ATOMIC_RELAXED);
         return S_OK;
     }
 };
 HRESULT create_global_options(const GUID &iid, void **out)
 {
-    GlobalOptions *o = new GlobalOptions;
+    GlobalOptions *o = new (std::nothrow) GlobalOptions;
+    if (!o) return E_OUTOFMEMORY;
     HRESULT hr = o->QueryInterface(iid, out);
     o->Release();
     return hr;
@@ -1254,8 +1268,16 @@ static HRESULT create_instance(const GUID &clsid, tt::IUnknown *outer, DWORD ctx
     IClassFactory *cf = nullptr;
     HRESULT hr = tt_co_get_class_object(clsid, ctx, IID_IClassFactory, (void **)&cf);
     if (hr < 0 || !cf) return hr < 0 ? hr : E_NOINTERFACE;
-    hr = cf->CreateInstance(outer, iid, out);
-    cf->Release();
+    if (!tt_probe_com_slots(cf, { 3 })) {
+        tt_com_safe_release(cf);
+        return E_FAIL;
+    }
+    {
+        tt::UnwindUndo cf_undo(cf, [](void *p) { tt_com_safe_release(p); });
+        { tt::AppCall app; hr = cf->CreateInstance(outer, iid, out); }
+        cf_undo.end();
+        tt_com_safe_release(cf);
+    }
     /* a success code (S_FALSE) with an object is success (bug: the object was dropped unreleased and S_FALSE returned
      * with a NULL pointer; a factory's S_FALSE leaked the factory); a success without one fails instead of crashing */
     if (hr >= 0 && *out) return S_OK;
@@ -1285,8 +1307,10 @@ static WINAPI HRESULT tt_CoCreateInstance(const GUID *clsid, tt::IUnknown *outer
                 note_com_fail("com", local_clsid, hr, __builtin_return_address(0));
             return hr;
         }
+        tt::UnwindUndo raw_undo(raw, [](void *p) { tt_com_safe_release(p); });
         hr = tt_marshal_wrap_sta_proxy(raw, local_iid, out);
-        raw->Release();
+        raw_undo.end();
+        tt_com_safe_release(raw);
         if (__builtin_expect(tt_debug && hr < 0, 0))
             note_com_fail("com", local_clsid, hr, __builtin_return_address(0));
         return hr;
@@ -1313,29 +1337,42 @@ static WINAPI HRESULT tt_CoCreateInstanceEx(const GUID *clsid, tt::IUnknown *out
     GUID local_clsid;
     memcpy(&local_clsid, clsid, sizeof(GUID));
     if (local_clsid == CLSID_GlobalOptions && outer) return E_INVALIDARG;
+    struct MqiSnap { GUID iid; void *itf; };
+    MqiSnap stack_snaps[16];
+    MqiSnap *snaps = stack_snaps;
+    tt::CallRefs refs;
+    if (n > 16) {
+        snaps = (MqiSnap *)malloc((size_t)n * sizeof(MqiSnap));
+        if (!snaps) return E_OUTOFMEMORY;
+        refs.hold(snaps, free);
+    }
     for (DWORD i = 0; i < n; i++) {
-        if (!r[i].iid || !tt_mem_readable(r[i].iid, sizeof(GUID))) return E_INVALIDARG;
+        const GUID *piid = r[i].iid;
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        memcpy(&snaps[i].iid, piid, sizeof(GUID));
+        snaps[i].itf = nullptr;
     }
     for (DWORD i = 0; i < n; i++) { r[i].itf = nullptr; r[i].hr = E_NOINTERFACE; }
-    if (n == 1 && !outer && r[0].iid && tt_mem_readable(r[0].iid, sizeof(GUID))) {
-        GUID req_iid;
-        memcpy(&req_iid, r[0].iid, sizeof(GUID));
+    if (n == 1 && !outer) {
         tt::IUnknown *obj = nullptr;
-        HRESULT hr = create_instance(local_clsid, nullptr, ctx, req_iid, (void **)&obj);
+        HRESULT hr = create_instance(local_clsid, nullptr, ctx, snaps[0].iid, (void **)&obj);
         if (hr) {
             if (__builtin_expect(tt_debug && hr < 0, 0))
                 note_com_fail("com", local_clsid, hr, __builtin_return_address(0));
             r[0].hr = hr;
             return hr;
         }
+        refs.hold(obj, tt_com_safe_release);
         if (apt == 0 && (ctx & (CLSCTX_INPROC_SERVER | CLSCTX_INPROC_HANDLER)) &&
-            is_sta_proxy_iid(req_iid) && !is_registered_in_mta(local_clsid, ctx) && is_sta_only_class(local_clsid)) {
+            is_sta_proxy_iid(snaps[0].iid) && !is_registered_in_mta(local_clsid, ctx) && is_sta_only_class(local_clsid)) {
             tt::IUnknown *wrapped = nullptr;
-            if (tt_marshal_wrap_sta_proxy(obj, req_iid, (void **)&wrapped) >= 0 && wrapped) {
-                obj->Release();
+            if (tt_marshal_wrap_sta_proxy(obj, snaps[0].iid, (void **)&wrapped) >= 0 && wrapped) {
+                refs.hold(wrapped, tt_com_safe_release);
+                refs.undo(obj);
                 obj = wrapped;
             }
         }
+        refs.give(obj);
         r[0].itf = obj;
         r[0].hr = S_OK;
         return S_OK;
@@ -1348,20 +1385,37 @@ static WINAPI HRESULT tt_CoCreateInstanceEx(const GUID *clsid, tt::IUnknown *out
         for (DWORD i = 0; i < n; i++) r[i].hr = hr;
         return hr;
     }
+    refs.hold(obj, tt_com_safe_release);
     if (apt == 0 && !outer && (ctx & (CLSCTX_INPROC_SERVER | CLSCTX_INPROC_HANDLER)) &&
         !is_registered_in_mta(local_clsid, ctx) && is_sta_only_class(local_clsid)) {
         tt::IUnknown *wrapped = nullptr;
         if (tt_marshal_wrap_sta_proxy(obj, IID_IUnknown, (void **)&wrapped) >= 0 && wrapped) {
-            obj->Release();
+            refs.hold(wrapped, tt_com_safe_release);
+            refs.undo(obj);
             obj = wrapped;
         }
     }
     DWORD got = 0;
     for (DWORD i = 0; i < n; i++) {
-        r[i].hr = obj->QueryInterface(*r[i].iid, &r[i].itf);
-        if (!r[i].hr) got++;
+        void *itf = nullptr;
+        HRESULT qhr;
+        if (!tt_probe_com_slots(obj, { 0 })) {
+            qhr = E_FAIL;
+        } else {
+            tt::AppCall app;
+            qhr = obj->QueryInterface(snaps[i].iid, &itf);
+        }
+        r[i].hr = qhr;
+        r[i].itf = itf;
+        if (qhr >= 0 && itf) {
+            snaps[i].itf = itf;
+            refs.hold(itf, tt_com_safe_release);
+        }
+        if (!qhr) got++;
     }
-    obj->Release();
+    for (DWORD i = n; i-- > 0;) {
+        if (snaps[i].itf) refs.give(snaps[i].itf);
+    }
     return got == n ? S_OK : got ? (HRESULT)0x00080012 /* CO_S_NOTALLINTERFACES */ : E_NOINTERFACE;
 }
 static void com_unload_all_servers(void)

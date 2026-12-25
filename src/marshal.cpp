@@ -18,11 +18,14 @@
 #include "rpc_server_flag.h"
 #include "ndr.h"
 #include "com_server.h"
+#include "util/code_ptr.h"
+#include "util/com_slots.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/com_alloc.h"
 #include "util/com_identity.h"
 #include "util/disp_result.h"
+#include "util/unwind_undo.h"
 #include <deque>
 #include <memory>
 #include <new>
@@ -47,7 +50,12 @@ extern void tt_orpc_disconnect_object(tt::IUnknown *identity, long apt);
 static constexpr long kSyntheticHostStaApt = 0x7FFFFFFFl;
 
 namespace {
-void marshal_release_thunk(void *arg) { static_cast<tt::IUnknown *>(arg)->Release(); }
+void marshal_release_thunk(void *arg)
+{
+    if (!tt_probe_com_slots(arg, { 2 }, false)) return;
+    tt::AppCall app;
+    static_cast<tt::IUnknown *>(arg)->Release();
+}
 void safe_release(tt::IUnknown *u)
 {
     if (!u) return;
@@ -305,62 +313,82 @@ public:
         if (pei) memset(pei, 0, sizeof(*pei));
 
         DISPPARAMS local_dp = {};
-        std::vector<VARIANT> args_copy;
-        std::vector<VARTYPE> orig_vts;
-        std::vector<uint8_t> owned_copy;
-        auto cleanup_args = [&]() {
-            for (size_t i = 0; i < args_copy.size(); i++) {
-                if (owned_copy[i]) (void)tt_VariantClear(&args_copy[i]);
+        struct ArgsCopyState {
+            std::vector<VARIANT> args;
+            std::vector<VARTYPE> orig_vts;
+            std::vector<uint8_t> owned;
+            void clear()
+            {
+                for (size_t i = 0; i < args.size(); i++) {
+                    if (owned[i]) { owned[i] = 0; (void)tt_VariantClear(&args[i]); }
+                }
             }
         };
+        ArgsCopyState *ac = nullptr;
         if (pdp) {
             local_dp = *pdp;
             if (local_dp.cArgs > 0) {
                 if (local_dp.cArgs > 0x10000u || !local_dp.rgvarg ||
                     !tt_mem_readable(local_dp.rgvarg, (size_t)local_dp.cArgs * sizeof(VARIANT)))
                     return E_INVALIDARG;
-                args_copy.resize(local_dp.cArgs);
-                orig_vts.resize(local_dp.cArgs);
-                owned_copy.assign(local_dp.cArgs, 0);
-                for (UINT i = 0; i < local_dp.cArgs; i++) {
-                    tt_VariantInit(&args_copy[i]);
-                    orig_vts[i] = local_dp.rgvarg[i].vt;
-                    if (orig_vts[i] & 0x4000u /* VT_BYREF */) {
-                        args_copy[i] = local_dp.rgvarg[i];
-                    } else {
-                        HRESULT chr = tt_VariantCopy(&args_copy[i], &local_dp.rgvarg[i]);
-                        if (chr < 0) {
-                            cleanup_args();
-                            return chr;
-                        }
-                        owned_copy[i] = 1;
-                    }
-                }
-                local_dp.rgvarg = args_copy.data();
+                ac = new (std::nothrow) ArgsCopyState;
+                if (!ac) return E_OUTOFMEMORY;
             }
+        }
+        tt::UnwindUndo ac_undo(ac, [](void *p) {
+            if (!p) return;
+            auto *s = static_cast<ArgsCopyState *>(p);
+            s->clear();
+            delete s;
+        });
+        if (ac) {
+            ac->args.resize(local_dp.cArgs);
+            ac->orig_vts.resize(local_dp.cArgs);
+            ac->owned.assign(local_dp.cArgs, 0);
+            for (UINT i = 0; i < local_dp.cArgs; i++) {
+                tt_VariantInit(&ac->args[i]);
+                ac->orig_vts[i] = local_dp.rgvarg[i].vt;
+                if (ac->orig_vts[i] & 0x4000u /* VT_BYREF */) {
+                    ac->args[i] = local_dp.rgvarg[i];
+                } else {
+                    HRESULT chr = tt_VariantCopy(&ac->args[i], &local_dp.rgvarg[i]);
+                    if (chr < 0) {
+                        ac->clear();
+                        ac_undo.end();
+                        delete ac;
+                        return chr;
+                    }
+                    ac->owned[i] = 1;
+                }
+            }
+            local_dp.rgvarg = ac->args.data();
         }
         HRESULT hr = marshal_apt_invoke(src_apt_, [&]() {
             return target_->InvokeEx(id, lcid, (WORD)(wFlags & 0x0Fu),
                                      pdp ? &local_dp : nullptr, pvarRes, pei, pspCaller);
         });
         bool bad_callee = false;
-        if (pdp && !orig_vts.empty()) {
-            for (size_t i = 0; i < orig_vts.size(); i++) {
-                if (args_copy[i].vt != orig_vts[i]) {
+        if (ac) {
+            for (size_t i = 0; i < ac->orig_vts.size(); i++) {
+                if (ac->args[i].vt != ac->orig_vts[i]) {
                     bad_callee = true;
                     break;
                 }
             }
+            ac->clear();
+            ac_undo.end();
+            delete ac;
         }
-        cleanup_args();
         if (bad_callee) {
             if (hr >= 0 && pvarRes) (void)tt_VariantClear(pvarRes);
             return (HRESULT)0x80020010; /* DISP_E_BADCALLEE */
         }
-        if (hr == (HRESULT)0x80020009 /* DISP_E_EXCEPTION */ && pei && pei->pfnDeferredFillIn &&
-            tt_mem_readable((const void *)pei->pfnDeferredFillIn, 1)) {
-            pei->pfnDeferredFillIn(pei);
-            pei->pfnDeferredFillIn = nullptr;
+        if (hr == (HRESULT)0x80020009 /* DISP_E_EXCEPTION */ && pei) {
+            auto fill = pei->pfnDeferredFillIn;
+            if (fill && tt_code_callable((const void *)fill)) {
+                { tt::AppCall app; fill(pei); }
+                pei->pfnDeferredFillIn = nullptr;
+            }
         }
         return hr;
     }
@@ -435,15 +463,23 @@ public:
     HRESULT WINAPI GetData(FORMATETC_m *f, STGMEDIUM_m *m) override { return marshal_apt_invoke(src_apt_, [&]() { return target_->GetData(f, m); }); }
     HRESULT WINAPI GetDataHere(FORMATETC_m *f, STGMEDIUM_m *m) override
     {
-        if (!f || !m) return E_INVALIDARG;
-        DWORD ty = m->tymed;
+        if (!f || !m || !tt_mem_readable(f, sizeof(*f)) || !tt_mem_readable(m, sizeof(*m))) return E_INVALIDARG;
+        STGMEDIUM_m local = *m;
+        DWORD ty = local.tymed;
         if (!(ty & (1u | 2u | 4u | 8u)) || (ty & (ty - 1u)) != 0 || !(f->tymed & ty))
             return (HRESULT)0x80040069; /* DV_E_TYMED */
-        STGMEDIUM_m local = *m;
         local.pUnkForRelease = nullptr;
-        if ((ty == 4u || ty == 8u) && local.u) local.u->AddRef();
+        tt::IUnknown *kept = nullptr;
+        if ((ty == 4u || ty == 8u) && local.u) {
+            if (!tt_probe_com_slots(local.u, {})) return E_INVALIDARG;
+            kept = local.u;
+            tt::AppCall app;
+            kept->AddRef();
+        }
+        tt::UnwindUndo u_undo(kept, [](void *p) { if (p) safe_release(static_cast<tt::IUnknown *>(p)); });
         HRESULT hr = marshal_apt_invoke(src_apt_, [&]() { return target_->GetDataHere(f, &local); });
-        if ((ty == 4u || ty == 8u) && local.u) local.u->Release();
+        u_undo.end();
+        if (kept) safe_release(kept);
         return hr;
     }
     HRESULT WINAPI QueryGetData(FORMATETC_m *f) override { return marshal_apt_invoke(src_apt_, [&]() { return target_->QueryGetData(f); }); }
@@ -485,15 +521,19 @@ static_assert(sizeof(ObjrefCustom) == 48, "OBJREF header with u_custom");
 
 HRESULT read_all(IStream_ *st, void *p, ULONG n)
 {
+    if (!tt_probe_com_slots(st, { 3 }, false)) return E_INVALIDARG;
     ULONG got = 0;
-    HRESULT hr = st->Read(p, n, &got);
+    HRESULT hr;
+    { tt::AppCall app; hr = st->Read(p, n, &got); }
     if (hr < 0) return hr;
     return got == n ? S_OK : STG_E_READFAULT;
 }
 HRESULT write_all(IStream_ *st, const void *p, ULONG n)
 {
+    if (!tt_probe_com_slots(st, { 4 }, false)) return E_INVALIDARG;
     ULONG put = 0;
-    HRESULT hr = st->Write(p, n, &put);
+    HRESULT hr;
+    { tt::AppCall app; hr = st->Write(p, n, &put); }
     if (hr < 0) return hr;
     return put == n ? S_OK : (HRESULT)0x8003001D /* STG_E_WRITEFAULT */;
 }
@@ -1825,7 +1865,7 @@ struct InprocProxyManager {
             *out = nullptr;
         }
         if (rpc_disconnected) {
-            if (local_iid == IID_IClassFactory_m) { *out = &cf; addref(); return S_OK; }
+            if (local_iid == IID_IClassFactory_m) { addref(); *out = &cf; return S_OK; }
             return RPC_E_DISCONNECTED_M;
         }
         if (__atomic_load_n(&disconnected, __ATOMIC_ACQUIRE)) return CO_E_OBJNOTCONNECTED;
@@ -1834,22 +1874,26 @@ struct InprocProxyManager {
             HRESULT hr = stub_ensure_iface(stub, IID_IClassFactory_m, &raw);
             if (hr < 0 || !raw) return hr < 0 ? hr : E_NOINTERFACE;
             safe_release(raw);
-            *out = &cf;
             addref();
+            *out = &cf;
             return S_OK;
         }
         /* Check cached or registered custom IPSFactoryBuffer proxy/stub pair */
         {
+            void *found = nullptr;
             pthread_mutex_lock(&lock);
             for (const auto &b : ps_bindings) {
                 if (b.iid == local_iid) {
-                    *out = b.iface_ptr;
-                    pthread_mutex_unlock(&lock);
-                    addref();
-                    return S_OK;
+                    found = b.iface_ptr;
+                    break;
                 }
             }
             pthread_mutex_unlock(&lock);
+            if (found) {
+                addref();
+                *out = found;
+                return S_OK;
+            }
             GUID ps_clsid{};
             if (::tt_marshal_lookup_registered_ps(local_iid, &ps_clsid) && stub) {
                 tt::IUnknown *raw = nullptr;
@@ -1901,7 +1945,7 @@ struct InprocProxyManager {
                             release();
                             safe_release(id_ref);
                             safe_release(raw);
-                            if (existing_iface) { *out = existing_iface; addref(); return S_OK; }
+                            if (existing_iface) { addref(); *out = existing_iface; return S_OK; }
                             return CO_E_OBJNOTCONNECTED;
                         }
                         safe_release(id_ref);
@@ -2450,25 +2494,42 @@ public:
 
 Ftm *new_ftm(tt::IUnknown *outer)
 {
-    Ftm *f = new Ftm;
+    Ftm *f = new (std::nothrow) Ftm;
+    if (!f) return nullptr;
     f->inner.ftm = f; f->marshal.ftm = f; f->agile.ftm = f;
     f->outer = outer ? outer : &f->inner;
     return f;
 }
-HRESULT create_ftm(const GUID &iid, void **out) { Ftm *f = new_ftm(nullptr); HRESULT hr = f->inner.QueryInterface(iid, out); f->inner.Release(); return hr; }
+HRESULT create_ftm(const GUID &iid, void **out)
+{
+    Ftm *f = new_ftm(nullptr);
+    if (!f) return E_OUTOFMEMORY;
+    HRESULT hr = f->inner.QueryInterface(iid, out);
+    f->inner.Release();
+    return hr;
+}
 
 /* the IMarshal that marshals `unk`: its own, else the standard one */
 IMarshal_ *marshaller_for(tt::IUnknown *unk)
 {
     IMarshal_ *m = nullptr;
-    if (unk->QueryInterface(IID_IMarshal_, (void **)&m) >= 0 && m) return m;
-    return new StdMarshal(unk);
+    if (tt_probe_com_slots(unk, { 0 })) {
+        HRESULT hr;
+        { tt::AppCall app; hr = unk->QueryInterface(IID_IMarshal_, (void **)&m); }
+        if (hr >= 0 && m) return m;
+    }
+    return new (std::nothrow) StdMarshal(unk);
 }
 /* the IMarshal that unmarshals data of class `clsid` */
 HRESULT unmarshaller(const GUID &clsid, IMarshal_ **out)
 {
     *out = nullptr;
-    if (clsid == CLSID_StdMarshal_ || clsid == CLSID_FtmStdMarshal_) { *out = new StdMarshal(nullptr); return S_OK; }
+    if (clsid == CLSID_StdMarshal_ || clsid == CLSID_FtmStdMarshal_) {
+        StdMarshal *sm = new (std::nothrow) StdMarshal(nullptr);
+        if (!sm) return E_OUTOFMEMORY;
+        *out = sm;
+        return S_OK;
+    }
     if (clsid == CLSID_InProcFreeMarshaler_) return create_ftm(IID_IMarshal_, (void **)out);
     typedef HRESULT (WINAPI *cci_t)(const GUID &, tt::IUnknown *, DWORD, const GUID &, void **);
     cci_t cci = (cci_t)tt_builtin_lookup("ole32", "CoCreateInstance");
@@ -3008,12 +3069,12 @@ class Ole32PSFactoryBuffer final : public IPSFactoryBuffer_m {
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
         if (*piid == IID_IUnknown || *piid == IID_IPSFactoryBuffer_m) { *out = this; AddRef(); return S_OK; }
         if (*piid == IID_IClassFactory_m) { *out = static_cast<IClassFactory_m *>(&cf_); AddRef(); return S_OK; }
-        *out = nullptr;
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -3060,7 +3121,8 @@ public:
 
 HRESULT create_ole32_psfactory(const GUID &iid, void **out)
 {
-    Ole32PSFactoryBuffer *f = new Ole32PSFactoryBuffer();
+    Ole32PSFactoryBuffer *f = new (std::nothrow) Ole32PSFactoryBuffer();
+    if (!f) return E_OUTOFMEMORY;
     HRESULT hr = f->QueryInterface(iid, out);
     f->Release();
     return hr;
@@ -3081,17 +3143,22 @@ static WINAPI HRESULT tt_CoGetMarshalSizeMax(ULONG *size, const GUID *iid, tt::I
     GUID local_iid;
     memcpy(&local_iid, iid, sizeof(local_iid));
     IMarshal_ *custom = nullptr;
-    if (unk->QueryInterface(IID_IMarshal_, (void **)&custom) >= 0 && custom) {
-        if (!tt_probe_com_iface(custom, 5, true)) return E_INVALIDARG;
+    HRESULT qhr;
+    { tt::AppCall app; qhr = unk->QueryInterface(IID_IMarshal_, (void **)&custom); }
+    if (qhr >= 0 && custom) {
+        tt::UnwindUndo custom_undo(custom, [](void *p) { safe_release(static_cast<tt::IUnknown *>(p)); });
+        if (!tt_probe_com_slots(custom, { 4 })) { custom_undo.end(); safe_release(custom); return E_INVALIDARG; }
         void *vt = nullptr;
-        if (!tt_peek_ptr(custom, &vt)) return E_INVALIDARG;
+        if (!tt_peek_ptr(custom, &vt)) { custom_undo.end(); safe_release(custom); return E_INVALIDARG; }
         bool is_std = vt && (vt == __atomic_load_n(&g_stdmarshal_vtbl, __ATOMIC_ACQUIRE) ||
                              vt == __atomic_load_n(&g_proxymarshal_vtbl, __ATOMIC_ACQUIRE) ||
                              (vt == __atomic_load_n(&g_ftm_vtbl, __ATOMIC_ACQUIRE) &&
                               ctx != MSHCTX_INPROC && ctx != MSHCTX_CROSSCTX));
         DWORD n = 0;
-        HRESULT hr = custom->GetMarshalSizeMax(local_iid, unk, ctx, pvctx, flags, &n);
-        custom->Release();
+        HRESULT hr;
+        { tt::AppCall app; hr = custom->GetMarshalSizeMax(local_iid, unk, ctx, pvctx, flags, &n); }
+        custom_undo.end();
+        safe_release(custom);
         if (hr >= 0) {
             if (is_std) {
                 *size = n;
@@ -3115,30 +3182,50 @@ static WINAPI HRESULT tt_CoMarshalInterface(IStream_ *st, const GUID *iid, tt::I
     GUID local_iid;
     memcpy(&local_iid, iid, sizeof(local_iid));
     tt::IUnknown *probe = nullptr;
-    HRESULT hr = unk->QueryInterface(local_iid, (void **)&probe);   /* E_NOINTERFACE before anything is written */
+    HRESULT hr;
+    { tt::AppCall app; hr = unk->QueryInterface(local_iid, (void **)&probe); }   /* E_NOINTERFACE before anything is written */
     if (hr < 0) return hr;
+    tt::UnwindUndo probe_undo(probe, [](void *p) { if (p) safe_release(static_cast<tt::IUnknown *>(p)); });
     IMarshal_ *m = marshaller_for(unk);
+    if (!m) {
+        probe_undo.end();
+        if (probe) safe_release(probe);
+        return E_OUTOFMEMORY;
+    }
+    tt::UnwindUndo m_undo(m, [](void *p) { safe_release(static_cast<tt::IUnknown *>(p)); });
     GUID unm_clsid{};
-    hr = m->GetUnmarshalClass(local_iid, unk, ctx, pvctx, flags, &unm_clsid);
+    if (!tt_probe_com_slots(m, { 3 })) {
+        hr = E_INVALIDARG;
+    } else {
+        tt::AppCall app;
+        hr = m->GetUnmarshalClass(local_iid, unk, ctx, pvctx, flags, &unm_clsid);
+    }
     if (hr >= 0) {
         if (unm_clsid == CLSID_StdMarshal_ || unm_clsid == CLSID_FtmStdMarshal_) {
             /* Standard marshaler writes its own OBJREF_STANDARD/OBJREF_HANDLER directly (no custom header, no GetMarshalSizeMax). */
-            hr = m->MarshalInterface(st, local_iid, unk, ctx, pvctx, flags);
+            if (!tt_probe_com_slots(m, { 5 })) hr = E_INVALIDARG;
+            else { tt::AppCall app; hr = m->MarshalInterface(st, local_iid, unk, ctx, pvctx, flags); }
         } else {
             ObjrefCustom h = { OBJREF_SIGNATURE, OBJREF_CUSTOM, local_iid, unm_clsid, 0, 0 };
-            hr = m->GetMarshalSizeMax(local_iid, unk, ctx, pvctx, flags, &h.size);
-            if (hr >= 0) hr = write_all(st, &h, sizeof h);
-            if (hr >= 0) hr = m->MarshalInterface(st, local_iid, unk, ctx, pvctx, flags);
+            if (!tt_probe_com_slots(m, { 4, 5 })) {
+                hr = E_INVALIDARG;
+            } else {
+                { tt::AppCall app; hr = m->GetMarshalSizeMax(local_iid, unk, ctx, pvctx, flags, &h.size); }
+                if (hr >= 0) hr = write_all(st, &h, sizeof h);
+                if (hr >= 0) { tt::AppCall app; hr = m->MarshalInterface(st, local_iid, unk, ctx, pvctx, flags); }
+            }
         }
     }
-    m->Release();
-    probe->Release();
+    m_undo.end();
+    safe_release(m);
+    probe_undo.end();
+    if (probe) safe_release(probe);
     if (hr >= 0) tt_rpc_server_start();
     return hr;
 }
 static WINAPI HRESULT tt_CoUnmarshalInterface(IStream_ *st, const GUID *iid, void **out)
 {
-    if (!out) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = nullptr;
     if (!st || !iid || !tt_mem_readable(iid, sizeof(GUID))) return E_INVALIDARG;
     GUID local_iid;
@@ -3159,15 +3246,22 @@ static WINAPI HRESULT tt_CoUnmarshalInterface(IStream_ *st, const GUID *iid, voi
     if (hr < 0) return hr;
     IMarshal_ *m = nullptr;
     hr = unmarshaller(tail.clsid, &m);
-    if (hr < 0) return hr;
+    if (hr < 0 || !m) return hr < 0 ? hr : E_NOINTERFACE;
+    tt::UnwindUndo m_undo(m, [](void *p) { safe_release(static_cast<tt::IUnknown *>(p)); });
     static const GUID null = {};
-    hr = m->UnmarshalInterface(st, local_iid == null ? hdr.iid : local_iid, out);   /* IID_NULL: the marshalled interface */
-    m->Release();
+    if (!tt_probe_com_slots(m, { 6 })) {
+        hr = E_INVALIDARG;
+    } else {
+        tt::AppCall app;
+        hr = m->UnmarshalInterface(st, local_iid == null ? hdr.iid : local_iid, out);   /* IID_NULL: the marshalled interface */
+    }
+    m_undo.end();
+    safe_release(m);
     return hr;
 }
 static WINAPI HRESULT tt_CoReleaseMarshalData(IStream_ *st)
 {
-    if (!st) return E_INVALIDARG;
+    if (!st || !valid_com_iface_ptr(st)) return E_INVALIDARG;
     ObjrefHeader hdr{};
     HRESULT hr = read_all(st, &hdr, sizeof hdr);
     if (hr < 0) return hr;
@@ -3182,9 +3276,12 @@ static WINAPI HRESULT tt_CoReleaseMarshalData(IStream_ *st)
     if (hr < 0) return hr;
     IMarshal_ *m = nullptr;
     hr = unmarshaller(tail.clsid, &m);
-    if (hr < 0) return hr;
-    hr = m->ReleaseMarshalData(st);
-    m->Release();
+    if (hr < 0 || !m) return hr < 0 ? hr : E_NOINTERFACE;
+    tt::UnwindUndo m_undo(m, [](void *p) { safe_release(static_cast<tt::IUnknown *>(p)); });
+    if (!tt_probe_com_slots(m, { 7 })) hr = E_INVALIDARG;
+    else { tt::AppCall app; hr = m->ReleaseMarshalData(st); }
+    m_undo.end();
+    safe_release(m);
     return hr;
 }
 static WINAPI HRESULT tt_CoGetStandardMarshal(const GUID *iid, tt::IUnknown *unk, DWORD ctx, void *pvctx, DWORD flags, IMarshal_ **out)
@@ -3200,8 +3297,11 @@ static WINAPI HRESULT tt_CoGetStandardMarshal(const GUID *iid, tt::IUnknown *unk
 }
 static WINAPI HRESULT tt_CoCreateFreeThreadedMarshaler(tt::IUnknown *outer, tt::IUnknown **out)
 {
-    if (!out) return E_INVALIDARG;
-    *out = &new_ftm(outer)->inner;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+    *out = nullptr;
+    Ftm *f = new_ftm(outer);
+    if (!f) return E_OUTOFMEMORY;
+    *out = &f->inner;
     return S_OK;
 }
 static WINAPI HRESULT tt_CoDisconnectObject(tt::IUnknown *unk, DWORD reserved)
@@ -3210,31 +3310,45 @@ static WINAPI HRESULT tt_CoDisconnectObject(tt::IUnknown *unk, DWORD reserved)
     if (tt_com_apartment() < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
     if (!valid_com_iface_ptr(unk)) return E_INVALIDARG;
     IMarshal_ *m = nullptr;
-    if (unk->QueryInterface(IID_IMarshal_, (void **)&m) >= 0 && m) { HRESULT hr = m->DisconnectObject(0); m->Release(); return hr; }
+    HRESULT qhr;
+    { tt::AppCall app; qhr = unk->QueryInterface(IID_IMarshal_, (void **)&m); }
+    if (qhr >= 0 && m) {
+        tt::UnwindUndo m_undo(m, [](void *p) { safe_release(static_cast<tt::IUnknown *>(p)); });
+        HRESULT hr;
+        if (!tt_probe_com_slots(m, { 8 })) hr = E_INVALIDARG;
+        else { tt::AppCall app; hr = m->DisconnectObject(0); }
+        m_undo.end();
+        safe_release(m);
+        return hr;
+    }
     if (tt::IUnknown *id = tt::com_identity(unk)) disconnect(id);
     return S_OK;
 }
 static WINAPI HRESULT tt_CoMarshalInterThreadInterfaceInStream(const GUID *iid, tt::IUnknown *unk, IStream_ **out)
 {
-    if (!out) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = nullptr;
     if (!iid || !tt_mem_readable(iid, sizeof(GUID)) || !unk) return E_INVALIDARG;
     IStream_ *s = tt_create_memory_stream();
     if (!s) return E_OUTOFMEMORY;
+    tt::UnwindUndo s_undo(s, [](void *p) { safe_release(static_cast<tt::IUnknown *>(p)); });
     HRESULT hr = tt_CoMarshalInterface(s, iid, unk, MSHCTX_INPROC, nullptr, MSHLFLAGS_NORMAL);
-    if (hr < 0) { s->Release(); return hr; }
+    if (hr < 0) { s_undo.end(); s->Release(); return hr; }
     s->Seek(0, 0, nullptr);
+    s_undo.end();
     *out = s;
     return S_OK;
 }
 static WINAPI HRESULT tt_CoGetInterfaceAndReleaseStream(IStream_ *st, const GUID *iid, void **out)
 {
-    if (!st) {
-        if (out) *out = nullptr;
+    if (!st || !valid_com_iface_ptr(st)) {
+        if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
         return E_INVALIDARG;
     }
+    tt::UnwindUndo st_undo(st, [](void *p) { safe_release(static_cast<tt::IUnknown *>(p)); });
     HRESULT hr = tt_CoUnmarshalInterface(st, iid, out);
-    st->Release();
+    st_undo.end();
+    safe_release(st);
     return hr;
 }
 

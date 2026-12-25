@@ -1588,6 +1588,7 @@ static WINAPI HRESULT tt_RoGetMatchingRestrictedErrorInfo(HRESULT hrIn, void **p
             if (!tt_probe_com_iface(cur, 5, true)) {
                 tt_com_safe_release(cur);
             } else {
+                tt::UnwindUndo cur_undo(cur, [](void *p) { tt_com_safe_release(p); });
                 BSTR d = nullptr, r = nullptr, sid = nullptr;
                 HRESULT cur_hr = S_OK;
                 HRESULT qh;
@@ -1596,9 +1597,11 @@ static WINAPI HRESULT tt_RoGetMatchingRestrictedErrorInfo(HRESULT hrIn, void **p
                 if (qh >= 0 && cur_hr == hrIn) {
                     /* Preserve the matching error info in the thread slot (SetRestrictedErrorInfo AddRefs) */
                     if (set_rei) set_rei(cur);
+                    cur_undo.end();
                     *ppRestrictedErrorInfo = cur;
                     return S_OK;
                 }
+                cur_undo.end();
                 tt_com_safe_release(cur);
             }
         }
@@ -1638,9 +1641,11 @@ static WINAPI HRESULT tt_RoInspectCapturedStackBackTrace(UINT_PTR targetErrorInf
 
     CapturedErrorHeader *hdr = (CapturedErrorHeader *)tt_heap_alloc(sizeof(CapturedErrorHeader), true);
     if (!hdr) return E_OUTOFMEMORY;
+    tt::UnwindUndo hdr_undo(hdr, [](void *p) { tt_heap_free(p); });
     HRESULT hr;
     { tt::AppCall app; hr = readMemoryCallback(context, targetErrorInfoAddress, (UINT32)sizeof(*hdr), (BYTE *)hdr); }
     CapturedErrorHeader local_hdr = *hdr;
+    hdr_undo.end();
     tt_heap_free(hdr);
     if (hr < 0) return hr;
     if (local_hdr.magic != CAPTURED_ERR_MAGIC || local_hdr.frame_count > 32u) return E_INVALIDARG;
@@ -1672,9 +1677,10 @@ static WINAPI HRESULT tt_RoInspectThreadErrorInfo(UINT_PTR targetTebAddress, USH
 
     BYTE *scratch = (BYTE *)tt_heap_alloc(16, true);
     if (!scratch) return E_OUTOFMEMORY;
+    tt::UnwindUndo scratch_undo(scratch, [](void *p) { tt_heap_free(p); });
     HRESULT hr;
     { tt::AppCall app; hr = readMemoryCallback(context, targetTebAddress + ole_off, ptr_sz, scratch); }
-    if (hr < 0) { tt_heap_free(scratch); return hr; }
+    if (hr < 0) { scratch_undo.end(); tt_heap_free(scratch); return hr; }
 
     uint64_t target_serial = serial_for_teb((uintptr_t)targetTebAddress);
     CapturedErrorBlock *blk = nullptr;
@@ -1683,11 +1689,12 @@ static WINAPI HRESULT tt_RoInspectThreadErrorInfo(UINT_PTR targetTebAddress, USH
         auto it = g_thread_err_ctx.find(target_serial);
         if (it != g_thread_err_ctx.end()) blk = it->second;
     }
-    if (!blk) { tt_heap_free(scratch); return E_FAIL; }
+    if (!blk) { scratch_undo.end(); tt_heap_free(scratch); return E_FAIL; }
 
     { tt::AppCall app; hr = readMemoryCallback(context, (UINT_PTR)blk, sizeof(uint32_t), scratch); }
     uint32_t magic = 0;
     if (hr >= 0) memcpy(&magic, scratch, sizeof(magic));
+    scratch_undo.end();
     tt_heap_free(scratch);
     if (hr < 0) return hr;
     if (magic != CAPTURED_ERR_MAGIC) return E_FAIL;
@@ -2731,16 +2738,37 @@ static WINAPI HRESULT tt_GetFuncDescs(ITypeInfo *pTypeInfo, FUNCDESC ***pppFuncD
     if (!arr) return E_OUTOFMEMORY;
     memset(arr, 0, (size_t)nfuncs * sizeof(FUNCDESC *));
 
+    struct FuncDescGuard { ITypeInfo *ti; FUNCDESC **arr; ULONG count; };
+    FuncDescGuard *guard = new (std::nothrow) FuncDescGuard{ pTypeInfo, arr, 0 };
+    if (!guard) { tt_CoTaskMemFree(arr); return E_OUTOFMEMORY; }
+    tt::UnwindUndo fd_undo(guard, [](void *p) {
+        auto *g = static_cast<FuncDescGuard *>(p);
+        for (ULONG j = 0; j < g->count; j++) {
+            FUNCDESC *fd = g->arr[j];
+            g->arr[j] = nullptr;
+            if (fd && tt_probe_com_iface(g->ti, 21, true)) { tt::AppCall app; g->ti->ReleaseFuncDesc(fd); }
+        }
+        tt_CoTaskMemFree(g->arr);
+        delete g;
+    });
+
     for (ULONG i = 0; i < nfuncs; i++) {
         { tt::AppCall app; hr = pTypeInfo->GetFuncDesc((UINT)i, &arr[i]); }
         if (hr < 0) {
             for (ULONG j = 0; j < i; j++) {
-                if (arr[j]) { tt::AppCall app; pTypeInfo->ReleaseFuncDesc(arr[j]); }
+                FUNCDESC *fd = arr[j];
+                arr[j] = nullptr;
+                if (fd) { tt::AppCall app; pTypeInfo->ReleaseFuncDesc(fd); }
             }
+            fd_undo.end();
             tt_CoTaskMemFree(arr);
+            delete guard;
             return hr;
         }
+        guard->count = i + 1;
     }
+    fd_undo.end();
+    delete guard;
 
     {
         tt::ScopedLock l(g_state_lock);
@@ -2770,6 +2798,7 @@ static WINAPI HRESULT tt_ReleaseFuncDescs(ITypeInfo *pTypeInfo, FUNCDESC **ppFun
             }
         }
     }
+    tt::UnwindUndo arr_undo(found ? (void *)ppFuncDescs : nullptr, [](void *p) { if (p) tt_CoTaskMemFree(p); });
     if (!found) {
         TYPEATTR *ta = nullptr;
         HRESULT thr;
@@ -2781,14 +2810,17 @@ static WINAPI HRESULT tt_ReleaseFuncDescs(ITypeInfo *pTypeInfo, FUNCDESC **ppFun
         }
     }
     if (count > 0) {
-        if ((size_t)count > SIZE_MAX / sizeof(FUNCDESC *)) return E_INVALIDARG;
-        if (!tt_probe_read_range(ppFuncDescs, (size_t)count * sizeof(FUNCDESC *), &st))
+        if ((size_t)count > SIZE_MAX / sizeof(FUNCDESC *)) { arr_undo.end(); return E_INVALIDARG; }
+        if (!tt_probe_read_range(ppFuncDescs, (size_t)count * sizeof(FUNCDESC *), &st)) {
+            arr_undo.end();
             return E_INVALIDARG;
+        }
         for (ULONG i = 0; i < count; i++) {
             if (ppFuncDescs[i]) { tt::AppCall app; pTypeInfo->ReleaseFuncDesc(ppFuncDescs[i]); }
         }
     }
     /* Only CoTaskMemFree arrays tracked from GetFuncDescs (never free untrusted guest pointers) */
+    arr_undo.end();
     if (found) tt_CoTaskMemFree(ppFuncDescs);
     return S_OK;
 }
