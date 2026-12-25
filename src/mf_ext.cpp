@@ -3992,12 +3992,35 @@ static WINAPI HRESULT tt_MFCreateMemoryBufferFromRawBuffer(void *raw_buf, DWORD 
     if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
     *out = nullptr;
     if (!raw_buf || (cur_len > max_len)) return E_INVALIDARG;
+    if (cur_len && !tt_mem_readable(raw_buf, cur_len)) return E_POINTER;
     static void *s_fn;
     auto fn = (HRESULT (WINAPI *)(DWORD, void **))tt_cached_builtin(&s_fn, "mfplat", "MFCreateMemoryBuffer");
     if (!fn) return E_NOTIMPL;
     void *mb = nullptr;
     HRESULT hr = fn(max_len, &mb);
     if (hr < 0 || !mb) return hr;
+    if (cur_len) {
+        auto *buf = static_cast<IMFMediaBuffer_ *>(mb);
+        BYTE *dst = nullptr;
+        DWORD dmax = 0, dcur = 0;
+        hr = buf->Lock(&dst, &dmax, &dcur);
+        if (hr < 0 || !dst || dmax < cur_len) {
+            if (hr >= 0) buf->Unlock();
+            buf->Release();
+            return hr < 0 ? hr : E_FAIL;
+        }
+        bool ok = tt_peek_copy(dst, raw_buf, cur_len);
+        buf->Unlock();
+        if (!ok) {
+            buf->Release();
+            return E_POINTER;
+        }
+        hr = buf->SetCurrentLength(cur_len);
+        if (hr < 0) {
+            buf->Release();
+            return hr;
+        }
+    }
     *out = mb;
     return S_OK;
 }

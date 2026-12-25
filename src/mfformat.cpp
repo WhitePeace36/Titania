@@ -9,6 +9,7 @@
 #include "util/com_alloc.h"
 #include "util/dib.h"
 #include "util/guest_probe.h"
+#include <memory>
 #include <pthread.h>
 #include <vector>
 
@@ -2587,8 +2588,10 @@ public:
                             UINT bpp = (desc.Format == 21u || desc.Format == 22u) ? 4u : 1u;
                             size_t row_bytes = (size_t)desc.Width * bpp;
                             if (row_bytes > (size_t)(UINT)lr.Pitch) row_bytes = (size_t)(UINT)lr.Pitch;
-                            size_t fill_bytes = (size_t)(desc.Height - 1) * (size_t)(UINT)lr.Pitch + row_bytes;
-                            if (tt_mem_writable(lr.pBits, fill_bytes)) {
+                            size_t stride_span = 0, fill_bytes = 0;
+                            if (tt::checked_mul<size_t>((size_t)(desc.Height - 1), (size_t)(UINT)lr.Pitch, &stride_span) &&
+                                tt::checked_add<size_t>(stride_span, row_bytes, &fill_bytes) &&
+                                tt_mem_writable(lr.pBits, fill_bytes)) {
                                 for (UINT y = 0; y < desc.Height; y++)
                                     memset((BYTE *)lr.pBits + (size_t)y * (UINT)lr.Pitch, 0, row_bytes);
                             }
@@ -2636,18 +2639,23 @@ public:
                                     if (guid_eq(in_sub, MFVideoFormat_NV12) || idesc.Format == fcc('N','V','1','2')) {
                                         size_t uv_min = (size_t)((iw + 1u) & ~1u);
                                         size_t pitch = (size_t)(UINT)ilr.Pitch;
-                                        size_t src_bytes = pitch * ((size_t)ih + ((size_t)(ih + 1u) >> 1));
-                                        if (pitch >= uv_min && tt_mem_readable(ilr.pBits, src_bytes)) {
+                                        size_t y_bytes = 0, src_bytes = 0;
+                                        if (pitch >= uv_min &&
+                                            tt::checked_mul<size_t>(pitch, (size_t)ih, &y_bytes) &&
+                                            tt::checked_mul<size_t>(pitch, (size_t)ih + ((size_t)(ih + 1u) >> 1), &src_bytes) &&
+                                            tt_mem_readable(ilr.pBits, src_bytes)) {
                                             const BYTE *yp = (const BYTE *)ilr.pBits;
-                                            const BYTE *uvp = yp + pitch * ih;
+                                            const BYTE *uvp = yp + y_bytes;
                                             nv12_to_rgb32(dp, iw * 4, yp, (UINT)pitch, uvp, (UINT)pitch, iw, ih);
                                             { tt::AppCall app; dst_buf->SetCurrentLength((DWORD)need); }
                                         }
                                     } else if ((size_t)(UINT)ilr.Pitch >= (size_t)iw * 4) {
                                         size_t pitch = (size_t)(UINT)ilr.Pitch;
                                         size_t row = (size_t)iw * 4;
-                                        size_t src_bytes = (size_t)(ih - 1) * pitch + row;
-                                        if (tt_mem_readable(ilr.pBits, src_bytes)) {
+                                        size_t stride_span = 0, src_bytes = 0;
+                                        if (tt::checked_mul<size_t>((size_t)(ih - 1), pitch, &stride_span) &&
+                                            tt::checked_add<size_t>(stride_span, row, &src_bytes) &&
+                                            tt_mem_readable(ilr.pBits, src_bytes)) {
                                             for (UINT y = 0; y < ih; y++)
                                                 memcpy(dp + (size_t)y * row, (const BYTE *)ilr.pBits + (size_t)y * pitch, row);
                                             { tt::AppCall app; dst_buf->SetCurrentLength((DWORD)need); }
@@ -3212,7 +3220,8 @@ public:
     UINT w_ = 0, h_ = 0, par_n_ = 1, par_d_ = 1;
     UINT frame_w_ = 0, frame_h_ = 0;
     LONGLONG frame_ts_ = 0;
-    std::vector<BYTE> frame_rgb32_;
+    std::unique_ptr<BYTE, decltype(&free)> frame_rgb32_{ nullptr, &free };
+    size_t frame_rgb32_len_ = 0;
     DWORD ar_mode_ = 3 /* MFVideoARMode_PreservePicture | MFVideoARMode_PreservePixel */, border_ = 0, prefs_ = 0;
     DWORD surface_type_ = 1;
     DWORD clock_state_ = MFCLOCK_STATE_STOPPED;
@@ -3462,6 +3471,7 @@ public:
                         }
                     }
                 }
+                HRESULT res = S_OK;
                 w = in_w; h = in_h;
                 if (m && tt_probe_com_iface(m, 26, true) && w > 0 && h > 0 && w <= 16384 && h <= 16384) {
                     if (!aw || aw > w) aw = w;
@@ -3484,32 +3494,47 @@ public:
                                     out_sample->GetSampleTime(&ts);
                                     BYTE *src = nullptr;
                                     DWORD max_l = 0, cur_l = 0;
-                                    std::vector<BYTE> rgb((size_t)aw * ah * 4, 0);
-                                    if (out_buf->Lock(&src, &max_l, &cur_l) >= 0 && src) {
-                                        size_t src_stride = (size_t)w * 4;
-                                        size_t dst_stride = (size_t)aw * 4;
-                                        if (cur_l >= src_stride * ah) {
-                                            for (UINT y = 0; y < ah; y++) {
-                                                memcpy(rgb.data() + (size_t)(ah - 1 - y) * dst_stride,
-                                                       src + (size_t)y * src_stride, dst_stride);
+                                    size_t rgb_len = (size_t)aw * ah * 4;
+                                    std::unique_ptr<BYTE, decltype(&free)> rgb((BYTE *)calloc(1, rgb_len), &free);
+                                    if (!rgb) {
+                                        res = E_OUTOFMEMORY;
+                                    } else {
+                                        if (out_buf->Lock(&src, &max_l, &cur_l) >= 0 && src) {
+                                            size_t src_stride = (size_t)w * 4;
+                                            size_t dst_stride = (size_t)aw * 4;
+                                            if (cur_l >= src_stride * ah) {
+                                                for (UINT y = 0; y < ah; y++) {
+                                                    memcpy(rgb.get() + (size_t)(ah - 1 - y) * dst_stride,
+                                                           src + (size_t)y * src_stride, dst_stride);
+                                                }
                                             }
+                                            out_buf->Unlock();
                                         }
-                                        out_buf->Unlock();
+                                        std::unique_ptr<BYTE, decltype(&free)> old_rgb(nullptr, &free);
+                                        {
+                                            tt::ScopedLock l(lock_);
+                                            frame_w_ = aw;
+                                            frame_h_ = ah;
+                                            frame_ts_ = ts;
+                                            old_rgb.swap(frame_rgb32_);
+                                            frame_rgb32_.swap(rgb);
+                                            frame_rgb32_len_ = rgb_len;
+                                        }
                                     }
-                                    tt::ScopedLock l(lock_);
-                                    frame_w_ = aw;
-                                    frame_h_ = ah;
-                                    frame_ts_ = ts;
-                                    frame_rgb32_.swap(rgb);
                                 }
-                                if (odb.pEvents) odb.pEvents->Release();
+                                if (odb.pEvents && tt_probe_com_iface(odb.pEvents, 3, true)) { tt::AppCall app; odb.pEvents->Release(); }
                                 out_buf->Release();
+                            } else {
+                                res = E_OUTOFMEMORY;
                             }
                             out_sample->Release();
+                        } else {
+                            res = E_OUTOFMEMORY;
                         }
                     }
                 }
                 mb->unpin();
+                return res;
             }
         }
         return S_OK;
@@ -3680,20 +3705,25 @@ HRESULT WINAPI PresenterDisplay::GetCurrentImage(BITMAPINFOHEADER_ *bih, BYTE **
     *dib = nullptr;
     *size = 0;
     if (bih->biSize != sizeof *bih) return E_INVALIDARG;
-    std::vector<BYTE> copy;
+    std::unique_ptr<BYTE, decltype(&free)> copy(nullptr, &free);
+    size_t copy_len = 0;
     UINT w = 0, h = 0;
     LONGLONG ts = 0;
     {
         tt::ScopedLock l(p_->lock_);
-        if (p_->frame_rgb32_.empty() || !p_->frame_w_ || !p_->frame_h_) return MF_E_NO_VIDEO_SAMPLE_AVAILABLE;
+        if (!p_->frame_rgb32_ || !p_->frame_rgb32_len_ || !p_->frame_w_ || !p_->frame_h_)
+            return MF_E_NO_VIDEO_SAMPLE_AVAILABLE;
         w = p_->frame_w_;
         h = p_->frame_h_;
         ts = p_->frame_ts_;
-        copy = p_->frame_rgb32_;
+        copy_len = p_->frame_rgb32_len_;
+        copy.reset((BYTE *)malloc(copy_len));
+        if (!copy) return E_OUTOFMEMORY;
+        memcpy(copy.get(), p_->frame_rgb32_.get(), copy_len);
     }
-    BYTE *mem = (BYTE *)tt_CoTaskMemAlloc(copy.size());
+    BYTE *mem = (BYTE *)tt_CoTaskMemAlloc(copy_len);
     if (!mem) return E_OUTOFMEMORY;
-    memcpy(mem, copy.data(), copy.size());
+    memcpy(mem, copy.get(), copy_len);
     memset(bih, 0, sizeof *bih);
     bih->biSize = sizeof *bih;
     bih->biWidth = (LONG)w;
@@ -3701,9 +3731,9 @@ HRESULT WINAPI PresenterDisplay::GetCurrentImage(BITMAPINFOHEADER_ *bih, BYTE **
     bih->biPlanes = 1;
     bih->biBitCount = 32;
     bih->biCompression = 0 /* BI_RGB */;
-    bih->biSizeImage = (DWORD)copy.size();
+    bih->biSizeImage = (DWORD)copy_len;
     *dib = mem;
-    *size = (DWORD)copy.size();
+    *size = (DWORD)copy_len;
     if (time) *time = ts;
     return S_OK;
 }
@@ -3813,13 +3843,15 @@ HRESULT WINAPI PresenterLookupClient::ReleaseServicePointers()
     EvrComBox<IMFTransform_> *old_m = nullptr;
     IMFPresentationClock_ *old_c = nullptr;
     EvrComBox<IMFFormatMediaType_> *old_t = nullptr;
+    std::unique_ptr<BYTE, decltype(&free)> old_rgb(nullptr, &free);
     {
         tt::ScopedLock l(p_->lock_);
         p_->shutdown_ = true;
         old_m = p_->mixer_; p_->mixer_ = nullptr;
         old_c = p_->clock_; p_->clock_ = nullptr;
         old_t = p_->media_type_; p_->media_type_ = nullptr;
-        p_->frame_rgb32_.clear();
+        old_rgb.swap(p_->frame_rgb32_);
+        p_->frame_rgb32_len_ = 0;
         p_->frame_w_ = 0;
         p_->frame_h_ = 0;
     }

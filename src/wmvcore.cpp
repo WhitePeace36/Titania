@@ -23,6 +23,7 @@
 #include "mf_ffmpeg.h"
 #include "istream.h"
 #include "util/asf_bitrate.h"
+#include "util/call_refs.h"
 #include "util/close_error.h"
 #include "util/com_box.h"
 #include "util/fd_io.h"
@@ -784,33 +785,41 @@ class StreamBytes final : public tt::Com<StreamBytes, IMFByteStream_> {
     QWORD pos_ = 0;
 public:
     std::vector<BYTE> head;
-    explicit StreamBytes(IStream_ *s) : s_(s) { s->AddRef(); }
-    ~StreamBytes() { s_->Release(); }
+    explicit StreamBytes(IStream_ *s) : s_(s) { tt::AppCall app; s->AddRef(); }
+    ~StreamBytes() { tt::com_release_safe(s_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, {}); }
     HRESULT WINAPI GetCapabilities(DWORD *caps) override { if (!caps || !tt_mem_writable(caps, sizeof(*caps))) return E_POINTER; *caps = 1 | 2 | 4; return S_OK; }
     HRESULT WINAPI GetLength(QWORD *len) override
     {
         if (!len || !tt_mem_writable(len, sizeof(*len))) return E_POINTER;
         STATSTG_ st{};
-        if (s_->Stat(&st, 1 /* STATFLAG_NONAME */) >= 0) { *len = st.cbSize; return S_OK; }
+        HRESULT shr;
+        { tt::AppCall app; shr = s_->Stat(&st, 1 /* STATFLAG_NONAME */); }
+        if (shr >= 0) { *len = st.cbSize; return S_OK; }
         uint64_t pos, end;
-        if (s_->Seek(0, 1, &pos) < 0 || s_->Seek(0, 2, &end) < 0) return E_FAIL;
-        s_->Seek((int64_t)pos, 0, nullptr);
+        HRESULT h1, h2;
+        { tt::AppCall app; h1 = s_->Seek(0, 1, &pos); }
+        if (h1 < 0) return E_FAIL;
+        { tt::AppCall app; h2 = s_->Seek(0, 2, &end); }
+        if (h2 < 0) return E_FAIL;
+        { tt::AppCall app; s_->Seek((int64_t)pos, 0, nullptr); }
         *len = end;
         return S_OK;
     }
-    HRESULT WINAPI SetLength(QWORD len) override { return s_->SetSize(len); }
+    HRESULT WINAPI SetLength(QWORD len) override { tt::AppCall app; return s_->SetSize(len); }
     HRESULT WINAPI GetCurrentPosition(QWORD *pos) override
     {
         if (!pos || !tt_mem_writable(pos, sizeof(*pos))) return E_POINTER;
         uint64_t p = 0;
-        HRESULT hr = s_->Seek(0, 1, &p);
+        HRESULT hr;
+        { tt::AppCall app; hr = s_->Seek(0, 1, &p); }
         *pos = p;
         return hr;
     }
     HRESULT WINAPI SetCurrentPosition(QWORD pos) override
     {
-        HRESULT hr = s_->Seek((int64_t)pos, 0, nullptr);
+        HRESULT hr;
+        { tt::AppCall app; hr = s_->Seek((int64_t)pos, 0, nullptr); }
         if (hr >= 0) pos_ = pos;
         return hr;
     }
@@ -827,7 +836,8 @@ public:
         if (got && !tt_mem_writable(got, sizeof(*got))) return E_POINTER;
         if (n && (!buf || !tt_mem_writable(buf, n))) return E_POINTER;
         ULONG g = 0;
-        HRESULT hr = s_->Read(buf, n, &g);
+        HRESULT hr;
+        { tt::AppCall app; hr = s_->Read(buf, n, &g); }
         if (g > n) g = n;
         if (hr >= 0 && g > 0 && pos_ < 65536) {
             size_t end = (size_t)std::min<QWORD>(pos_ + g, 65536);
@@ -881,7 +891,8 @@ public:
         if (written && !tt_mem_writable(written, sizeof(*written))) return E_POINTER;
         if (n && (!buf || !tt_mem_readable(buf, n))) return E_POINTER;
         ULONG w = 0;
-        HRESULT hr = s_->Write(buf, n, &w);
+        HRESULT hr;
+        { tt::AppCall app; hr = s_->Write(buf, n, &w); }
         if (w > n) w = n;
         if (hr >= 0) pos_ += w;
         if (written) *written = w;
@@ -912,7 +923,8 @@ public:
     {
         if (pos && !tt_mem_writable(pos, sizeof(*pos))) return E_POINTER;
         uint64_t p = 0;
-        HRESULT hr = s_->Seek(off, origin ? 1 : 0, &p);
+        HRESULT hr;
+        { tt::AppCall app; hr = s_->Seek(off, origin ? 1 : 0, &p); }
         if (hr >= 0) pos_ = p;
         if (pos) *pos = p;
         return hr;
@@ -1288,13 +1300,27 @@ public:
         }
         BYTE *src = nullptr; DWORD max = 0, cur = 0;
         if (mb->Lock(&src, &max, &cur) < 0 || !src) { mb->Release(); return E_OUTOFMEMORY; }
+        tt::CallRefs refs;
+        refs.hold(mb);
+        refs.locked(mb);
         DWORD size = f.rgb ? f.out_size : cur;
         INSSBuffer_ *b = nullptr;
         HRESULT hr;
         if (a) hr = a->fn(a->ctx, f, r, size, &b);
         else { Buffer *own = new Buffer(size); hr = own->ok() ? S_OK : E_OUTOFMEMORY; b = own; }
+        if (b) refs.hold(b, [](void *p) { tt::com_release_safe(static_cast<INSSBuffer_ *>(p)); });
         BYTE *dst = nullptr; DWORD cap = 0;
-        if (hr >= 0 && (!b || b->GetBuffer(&dst) < 0 || !dst || b->GetMaxLength(&cap) < 0 || cap < size)) hr = E_INVALIDARG;
+        if (hr >= 0) {
+            if (!b || (a && !tt_probe_com_iface(b, 8, true))) {
+                hr = E_INVALIDARG;
+            } else {
+                HRESULT h1, h2;
+                if (a) { tt::AppCall app; h1 = b->GetBuffer(&dst); h2 = h1 >= 0 ? b->GetMaxLength(&cap) : h1; }
+                else { h1 = b->GetBuffer(&dst); h2 = h1 >= 0 ? b->GetMaxLength(&cap) : h1; }
+                if (h1 < 0 || h2 < 0 || !dst || cap < size || (a && size && !tt_mem_writable(dst, size)))
+                    hr = E_INVALIDARG;
+            }
+        }
         if (hr >= 0) {
             if (f.rgb) {
                 DWORD sstride = (DWORD)((uint64_t)f.width * (unsigned)f.bits / 8), dstride = rgb_stride(f.width, f.bits);
@@ -1305,11 +1331,11 @@ public:
                     if (dstride > sstride) memset(d + sstride, 0, dstride - sstride);
                 }
             } else memcpy(dst, src, size);
-            b->SetLength(size);
+            if (a) { tt::AppCall app; b->SetLength(size); }
+            else b->SetLength(size);
+            refs.give(b);
             *out = b;
-        } else if (b) b->Release();
-        mb->Unlock();
-        mb->Release();
+        }
         return hr;
     }
 
@@ -3535,14 +3561,28 @@ struct AsyncState {
         AsyncState *owner = nullptr;
 
         ~RpcWorker() { stop(); pthread_cond_destroy(&cv); pthread_mutex_destroy(&mu); }
+        static void entry_unwound(void *p)
+        {
+            RpcWorker *w = (RpcWorker *)p;
+            if (!w) return;
+            pthread_mutex_lock(&w->mu);
+            w->fn = nullptr;
+            w->arg = nullptr;
+            w->has_work = false;
+            w->running = false;
+            pthread_cond_broadcast(&w->cv);
+            pthread_mutex_unlock(&w->mu);
+        }
         static void entry(void *p)
         {
             RpcWorker *w = (RpcWorker *)p;
+            tt::UnwindUndo worker_guard(w, entry_unwound, /*at_end=*/true);
+            tt::UnwindUndo tl_guard(w, [](void *) { AsyncState::tl_state = nullptr; }, /*at_end=*/false);
             AsyncState::tl_state = w->owner;
             pthread_mutex_lock(&w->mu);
             for (;;) {
-                while (!w->has_work && !w->stop_req) pthread_cond_wait(&w->cv, &w->mu);
-                if (!w->has_work && w->stop_req) break;
+                while (!w->has_work && !w->stop_req && !tt_process_only_exiter()) pthread_cond_wait(&w->cv, &w->mu);
+                if (!w->has_work && (w->stop_req || tt_process_only_exiter())) break;
                 auto f = w->fn; void *a = w->arg;
                 pthread_mutex_unlock(&w->mu);
                 f(a);
@@ -3550,9 +3590,11 @@ struct AsyncState {
                 w->fn = nullptr; w->arg = nullptr; w->has_work = false;
                 pthread_cond_broadcast(&w->cv);
             }
+            worker_guard.end();
             w->running = false;
             pthread_cond_broadcast(&w->cv);
             pthread_mutex_unlock(&w->mu);
+            tl_guard.end();
             AsyncState::tl_state = nullptr;
         }
         bool start(AsyncState *o)
@@ -3567,12 +3609,12 @@ struct AsyncState {
         {
             using Fn = typename std::remove_reference<F>::type;
             tt::ScopedLock l(mu);
-            while (has_work && running && !stop_req) pthread_cond_wait(&cv, &mu);
-            if (!running || stop_req) return false;
+            while (has_work && running && !stop_req && !tt_process_only_exiter()) pthread_cond_wait(&cv, &mu);
+            if (!running || stop_req || tt_process_only_exiter()) return false;
             auto thunk = [](void *p) { (*static_cast<Fn *>(p))(); };
             fn = thunk; arg = &f; has_work = true;
             pthread_cond_broadcast(&cv);
-            while (has_work) pthread_cond_wait(&cv, &mu);
+            while (has_work && running && !tt_process_only_exiter()) pthread_cond_wait(&cv, &mu);
             return true;
         }
         void stop()
@@ -3621,6 +3663,8 @@ struct AsyncState {
     ~AsyncState()
     {
         stop_out_workers();
+        if (cba) { IWMReaderCallbackAdvanced_ *c2 = cba; cba = nullptr; tt::com_release_safe(c2); }
+        if (cb) { IWMReaderCallback_ *c1 = cb; cb = nullptr; tt::com_release_safe(c1); }
         io_worker.stop();
         drop_pending();
         pthread_cond_destroy(&cond);
@@ -3652,13 +3696,14 @@ struct AsyncState {
     static HRESULT alloc(void *p, const OutFmt &f, const RawSample &, DWORD size, INSSBuffer_ **out)
     {
         AsyncState *st = (AsyncState *)p;
+        tt::AppCall app;
         if (f.compressed) return st->cba->AllocateForStream(f.number, size, out, nullptr);
         return st->cba->AllocateForOutput(f.out_num, size, out, nullptr);
     }
     void status(int st, void *c)
     {
         DWORD zero = 0;
-        cb->OnStatus(st, S_OK, T_DWORD, (BYTE *)&zero, c);
+        if (cb) { tt::AppCall app; cb->OnStatus(st, S_OK, T_DWORD, (BYTE *)&zero, c); }
     }
     /* runs one operation (lock not held); false: the thread ends */
     bool handle(const Op &op)
@@ -3716,6 +3761,9 @@ struct AsyncState {
      * from any thread, as on Windows) */
     void deliver(RawSample &r)
     {
+        tt::CallRefs refs;
+        IMFSample_ *smp = r.smp;
+        if (smp) refs.hold(smp);
         INSSBuffer_ *b = nullptr;
         OutFmt f;
         bool app, stale, dedicated;
@@ -3733,20 +3781,20 @@ struct AsyncState {
             auto do_alloc = [&]() { hr = WmCore::make_buffer(r, f, app ? &a : nullptr, &b); };
             if (!app || !io_worker.call(do_alloc)) do_alloc();
         }
-        if (hr >= 0) {
+        if (hr >= 0 && b) {
+            refs.hold(b, [](void *p) { tt::com_release_safe(static_cast<INSSBuffer_ *>(p)); });
             QWORD dur = (QWORD)std::max<LONGLONG>(r.dur, 0);
             auto do_cb = [&]() {
-                if (f.compressed) cba->OnStreamSample(f.number, (QWORD)r.ts, dur, r.flags, b, ctx);
-                else cb->OnSample(f.out_num, (QWORD)r.ts, dur, r.flags, b, ctx);
+                tt::AppCall ac;
+                if (f.compressed) { if (cba) cba->OnStreamSample(f.number, (QWORD)r.ts, dur, r.flags, b, ctx); }
+                else if (cb) cb->OnSample(f.out_num, (QWORD)r.ts, dur, r.flags, b, ctx);
             };
             RpcWorker *ow = dedicated ? get_out_worker(f.out_num) : nullptr;
             if (!ow || !ow->call(do_cb)) do_cb();
-            b->Release();
         }
-        r.smp->Release();
         r = RawSample();
     }
-    void run()
+    void run(tt::UnwindUndo &host_guard, tt::UnwindUndo &guest_guard)
     {
         pthread_mutex_lock(&lock);
         for (;;) {
@@ -3817,13 +3865,20 @@ struct AsyncState {
         IWMReaderCallbackAdvanced_ *c2 = cba;
         cba = nullptr; cb = nullptr;
         pthread_mutex_unlock(&lock);
-        stop_out_workers();
-        if (c2) c2->Release();
-        c1->Release();
+        {
+            tt::CallRefs cbrels;
+            if (c1) cbrels.hold(c1, [](void *p) { tt::com_release_safe(static_cast<IWMReaderCallback_ *>(p)); });
+            if (c2) cbrels.hold(c2, [](void *p) { tt::com_release_safe(static_cast<IWMReaderCallbackAdvanced_ *>(p)); });
+            stop_out_workers();
+            if (c2) cbrels.undo(c2);
+            if (c1) cbrels.undo(c1);
+        }
         auto do_close = [&]() { tt::UnwindLock c(core.lock); core.close(); };
         if (!io_worker.call(do_close)) do_close();
         io_worker.stop();
         pthread_mutex_lock(&lock);
+        guest_guard.end();
+        host_guard.end();
         thread = closing = false;
         pthread_cond_broadcast(&cond);
         pthread_mutex_unlock(&lock);
@@ -3836,15 +3891,50 @@ struct AsyncState {
         LONGLONG t = user_time;
         void *c = ctx;
         pthread_mutex_unlock(&lock);
-        if (cba) cba->OnTime((QWORD)t, c);
+        if (cba) { tt::AppCall app; cba->OnTime((QWORD)t, c); }
         pthread_mutex_lock(&lock);
         return true;
+    }
+    static void thread_end_host(void *p)
+    {
+        AsyncState *s = (AsyncState *)p;
+        if (!s) return;
+        pthread_mutex_lock(&s->lock);
+        s->thread = s->closing = false;
+        LONG cur = __atomic_load_n(&s->refs, __ATOMIC_ACQUIRE);
+        while (cur > 1 && !__atomic_compare_exchange_n(&s->refs, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+        pthread_cond_broadcast(&s->cond);
+        pthread_mutex_unlock(&s->lock);
+    }
+    static void thread_unwind_guest(void *p)
+    {
+        AsyncState *s = (AsyncState *)p;
+        if (!s) return;
+        IWMReaderCallback_ *c1 = nullptr;
+        IWMReaderCallbackAdvanced_ *c2 = nullptr;
+        {
+            tt::ScopedLock l(s->lock);
+            c1 = s->cb; c2 = s->cba;
+            s->cb = nullptr; s->cba = nullptr;
+        }
+        s->drop_pending();
+        s->stop_out_workers();
+        if (c2) tt::com_release_safe(c2);
+        if (c1) tt::com_release_safe(c1);
+        auto do_close = [&]() { tt::UnwindLock c(s->core.lock); s->core.close(); };
+        if (!s->io_worker.call(do_close)) do_close();
+        s->io_worker.stop();
+        tl_state = nullptr;
     }
     static void thread_main(void *p)
     {
         AsyncState *s = (AsyncState *)p;
+        tt::UnwindUndo host_guard(s, thread_end_host, /*at_end=*/true);
+        tt::UnwindUndo guest_guard(s, thread_unwind_guest, /*at_end=*/false);
         tl_state = s;
-        s->run();
+        s->run(host_guard, guest_guard);
+        guest_guard.end();
+        host_guard.end();
         tl_state = nullptr;
         s->unref();
     }
@@ -4122,6 +4212,32 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
     TypeNegStub type_neg_{ this, &st_->core };
     NetConfigStub net_cfg_{ this };
 
+    static void open_end_host(void *p)
+    {
+        AsyncState *s = (AsyncState *)p;
+        if (!s) return;
+        pthread_mutex_lock(&s->lock);
+        s->opening = false;
+        pthread_cond_broadcast(&s->cond);
+        pthread_mutex_unlock(&s->lock);
+    }
+    static void open_fail_host(void *p)
+    {
+        AsyncState *s = (AsyncState *)p;
+        if (!s) return;
+        pthread_mutex_lock(&s->lock);
+        s->thread = s->closing = s->opening = false;
+        pthread_cond_broadcast(&s->cond);
+        pthread_mutex_unlock(&s->lock);
+    }
+    static void open_unwind_guest(void *p)
+    {
+        AsyncState *s = (AsyncState *)p;
+        if (!s) return;
+        auto do_close = [&]() { tt::UnwindLock c(s->core.lock); s->core.close(); };
+        if (!s->io_worker.call(do_close)) do_close();
+        s->io_worker.stop();
+    }
 public:
     HRESULT open(const WCHAR *url, IStream_ *stm, IWMReaderCallback_ *cb, void *ctx)
     {
@@ -4133,6 +4249,11 @@ public:
         }
         if (!tt_probe_com_iface(cb, 5, true)) return E_INVALIDARG;
         if (stm && !tt_probe_com_iface(stm, 14, true)) return E_INVALIDARG;
+        tt::UnwindUndo host_guard((void *)nullptr, open_end_host, /*at_end=*/true);
+        tt::UnwindUndo guest_guard((void *)nullptr, open_unwind_guest, /*at_end=*/false);
+        tt::CallRefs refs;
+        IWMReaderCallback_ *stale_cb = nullptr;
+        IWMReaderCallbackAdvanced_ *stale_cba = nullptr;
         {
             /* after a Close from a callback the thread is still ending: wait for it (not on that thread) */
             tt::ScopedLock l(st_->lock);
@@ -4140,32 +4261,69 @@ public:
             while (st_->thread && !tt_process_only_exiter()) pthread_cond_wait(&st_->cond, &st_->lock);
             if (st_->opening || st_->thread) return E_UNEXPECTED_;
             st_->opening = true;
+            host_guard.held(st_);
+            stale_cb = st_->cb; st_->cb = nullptr;
+            stale_cba = st_->cba; st_->cba = nullptr;
         }
+        if (stale_cb) refs.hold(stale_cb, [](void *p) { tt::com_release_safe(static_cast<IWMReaderCallback_ *>(p)); });
+        if (stale_cba) refs.hold(stale_cba, [](void *p) { tt::com_release_safe(static_cast<IWMReaderCallbackAdvanced_ *>(p)); });
+        if (stale_cba) refs.undo(stale_cba);
+        if (stale_cb) refs.undo(stale_cb);
+        st_->drop_pending();
+        st_->stop_out_workers();
+        if (st_->core.is_open()) {
+            auto do_close = [&]() { tt::UnwindLock c(st_->core.lock); st_->core.close(); };
+            if (!st_->io_worker.call(do_close)) do_close();
+        }
+        st_->io_worker.stop();
+
+        guest_guard.held(st_);
         std::string saved_url = url ? tt::U8(url).c_str() : "";
         std::string saved_path;
+        if (url) {
+            char *u = tt_mf_unix_url(url);
+            if (u) { saved_path = u; free(u); }
+        }
         HRESULT hr = E_OUTOFMEMORY;
         if (st_->io_worker.start(st_)) {
-            char *u = url ? tt_mf_unix_url(url) : nullptr;
-            if (u) saved_path = u;
+            const char *u = saved_path.empty() ? nullptr : saved_path.c_str();
             auto do_open = [&]() {
                 tt::UnwindLock c(st_->core.lock);
                 if (st_->core.is_open()) { hr = E_UNEXPECTED_; return; }
                 hr = st_->core.open(u, stm, true);
             };
             if (!st_->io_worker.call(do_open)) do_open();
-            free(u);
         }
         if (hr < 0) {
+            guest_guard.end();
             st_->io_worker.stop();
             tt::ScopedLock l(st_->lock);
+            host_guard.end();
             st_->opening = false;
+            pthread_cond_broadcast(&st_->cond);
             return hr;
         }
         IWMReaderCallbackAdvanced_ *cba = nullptr;
-        if (cb->QueryInterface(IID_IWMReaderCallbackAdvanced, (void **)&cba) < 0) cba = nullptr;
-        cb->AddRef();
+        {
+            tt::AppCall app;
+            if (cb->QueryInterface(IID_IWMReaderCallbackAdvanced, (void **)&cba) < 0) cba = nullptr;
+        }
+        if (cba) {
+            if (!tt_probe_com_iface(cba, 9, true)) {
+                tt::com_release_safe(cba);
+                cba = nullptr;
+            } else {
+                refs.hold(cba, [](void *p) { tt::com_release_safe(static_cast<IWMReaderCallbackAdvanced_ *>(p)); });
+            }
+        }
+        { tt::AppCall app; cb->AddRef(); }
+        refs.hold(cb, [](void *p) { tt::com_release_safe(static_cast<IWMReaderCallback_ *>(p)); });
         {
             tt::ScopedLock l(st_->lock);
+            guest_guard.end();
+            host_guard.end();
+            refs.give(cb);
+            if (cba) refs.give(cba);
             st_->cb = cb; st_->cba = cba; st_->open_ctx = ctx; st_->ctx = nullptr;
             st_->open_url = std::move(saved_url);
             st_->open_path = std::move(saved_path);
@@ -4175,21 +4333,29 @@ public:
             st_->ops.push_back({ OP_OPENED });
             st_->thread = true;
             st_->opening = false;
+            pthread_cond_broadcast(&st_->cond);
         }
         st_->ref();
         if (!tt_mf_thread(AsyncState::thread_main, st_)) {
             st_->unref();
+            tt::UnwindUndo fail_host((void *)nullptr, open_fail_host, /*at_end=*/true);
+            tt::UnwindUndo fail_guest(st_, open_unwind_guest, /*at_end=*/false);
             {
                 tt::ScopedLock l(st_->lock);
                 st_->opening = true; st_->cb = nullptr; st_->cba = nullptr;
+                fail_host.held(st_);
             }
-            if (cba) cba->Release();
-            cb->Release();
+            if (cb) refs.hold(cb, [](void *p) { tt::com_release_safe(static_cast<IWMReaderCallback_ *>(p)); });
+            if (cba) refs.hold(cba, [](void *p) { tt::com_release_safe(static_cast<IWMReaderCallbackAdvanced_ *>(p)); });
+            if (cba) refs.undo(cba);
+            if (cb) refs.undo(cb);
+            fail_guest.end();
             auto do_close = [&]() { tt::UnwindLock c(st_->core.lock); st_->core.close(); };
             if (!st_->io_worker.call(do_close)) do_close();
             st_->io_worker.stop();
             {
                 tt::ScopedLock l(st_->lock);
+                fail_host.end();
                 st_->thread = st_->closing = st_->opening = false;
                 pthread_cond_broadcast(&st_->cond);
             }
@@ -4816,14 +4982,18 @@ class Writer final : public tt::Com<Writer, IWMWriter_> {
         IWMMediaProps_ *mp = nullptr;
         HRESULT hr = E_NOINTERFACE;
         { tt::AppCall app; hr = sc->QueryInterface(IID_IWMMediaProps, (void **)&mp); }
-        if (hr >= 0 && mp && tt_probe_com_iface(mp, 6, true)) {
-            DWORD sz = 0;
-            { tt::AppCall app; hr = mp->GetMediaType(nullptr, &sz); }
-            if (hr >= 0 && sz >= sizeof(WM_MEDIA_TYPE_) && sz <= 1048576u) {
-                std::vector<BYTE> raw(sz, 0);
-                { tt::AppCall app; hr = mp->GetMediaType((WM_MEDIA_TYPE_ *)raw.data(), &sz); }
-                if (hr >= 0) safe_copy_media_type(*(const WM_MEDIA_TYPE_ *)raw.data(), out);
+        if (hr >= 0 && mp) {
+            tt::UnwindUndo mp_guard(mp, [](void *p) { if (p) tt::com_release_safe(static_cast<IWMMediaProps_ *>(p)); }, /*at_end=*/false);
+            if (tt_probe_com_iface(mp, 6, true)) {
+                DWORD sz = 0;
+                { tt::AppCall app; hr = mp->GetMediaType(nullptr, &sz); }
+                if (hr >= 0 && sz >= sizeof(WM_MEDIA_TYPE_) && sz <= 1048576u) {
+                    std::vector<BYTE> raw(sz, 0);
+                    { tt::AppCall app; hr = mp->GetMediaType((WM_MEDIA_TYPE_ *)raw.data(), &sz); }
+                    if (hr >= 0) safe_copy_media_type(*(const WM_MEDIA_TYPE_ *)raw.data(), out);
+                }
             }
+            mp_guard.end();
             tt::com_release_safe(mp);
         }
         return true;
@@ -5083,18 +5253,29 @@ public:
         output_path_.assign(fn, fn + len);
         return S_OK;
     }
+    static void unpin_prof_unwind(void *p) { if (p) static_cast<tt::ComBoxNode<IWMProfile_> *>(p)->unpin(); }
+    static void release_sc_unwind(void *p) { if (p) tt::com_release_safe(static_cast<IWMStreamConfig_ *>(p)); }
+    static void writer_start_undo(void *p)
+    {
+        Writer *w = (Writer *)p;
+        if (!w) return;
+        tt::ScopedLock l(w->core_.lock);
+        w->starting_ = false;
+    }
     HRESULT WINAPI GetInputCount(DWORD *pc) override
     {
         if (!pc || !tt_mem_writable(pc, sizeof(*pc))) return E_POINTER;
+        tt::UnwindUndo prof_guard((void *)nullptr, unpin_prof_unwind, /*at_end=*/false);
         tt::ComBoxNode<IWMProfile_> *p = nullptr;
         {
             tt::ScopedLock l(core_.lock);
             p = profile_;
-            if (p) p->pin();
+            if (p) { p->pin(); prof_guard.held(p); }
         }
         if (!p) return NS_E_INVALID_REQUEST;
         DWORD cnt = 0;
         { tt::AppCall app; p->ptr->GetStreamCount(&cnt); }
+        prof_guard.end();
         p->unpin();
         *pc = cnt;
         return S_OK;
@@ -5103,13 +5284,14 @@ public:
     {
         if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
         *pp = nullptr;
+        tt::UnwindUndo prof_guard((void *)nullptr, unpin_prof_unwind, /*at_end=*/false);
         tt::ComBoxNode<IWMProfile_> *p = nullptr;
         MediaType cached;
         bool has_cached = false;
         {
             tt::ScopedLock l(core_.lock);
             p = profile_;
-            if (p) p->pin();
+            if (p) { p->pin(); prof_guard.held(p); }
             if (idx < input_types_.size() && !(input_types_[idx].mt.majortype == GUID{})) {
                 cached = input_types_[idx];
                 has_cached = true;
@@ -5118,17 +5300,21 @@ public:
         if (!p) return NS_E_INVALID_REQUEST;
         DWORD cnt = 0;
         { tt::AppCall app; p->ptr->GetStreamCount(&cnt); }
-        if (idx >= cnt) { p->unpin(); return E_INVALIDARG; }
+        if (idx >= cnt) { prof_guard.end(); p->unpin(); return E_INVALIDARG; }
         WORD snum = (WORD)(idx + 1);
         if (!has_cached) {
             IWMStreamConfig_ *sc = nullptr;
             HRESULT hr = E_FAIL;
             { tt::AppCall app; hr = p->ptr->GetStream(idx, &sc); }
-            if (hr >= 0 && sc && tt_probe_com_iface(sc, 14, true)) {
-                read_stream_media_type(sc, cached, nullptr, &snum);
+            if (hr >= 0 && sc) {
+                tt::UnwindUndo sc_guard(sc, release_sc_unwind, /*at_end=*/false);
+                if (tt_probe_com_iface(sc, 14, true))
+                    read_stream_media_type(sc, cached, nullptr, &snum);
+                sc_guard.end();
                 tt::com_release_safe(sc);
             }
         }
+        prof_guard.end();
         p->unpin();
         auto *op = new (std::nothrow) OutputProps(cached, snum);
         if (!op) return E_OUTOFMEMORY;
@@ -5137,15 +5323,17 @@ public:
     }
     HRESULT WINAPI SetInputProps(DWORD idx, IWMMediaProps_ *props) override
     {
+        tt::UnwindUndo prof_guard((void *)nullptr, unpin_prof_unwind, /*at_end=*/false);
         tt::ComBoxNode<IWMProfile_> *p = nullptr;
         {
             tt::ScopedLock l(core_.lock);
             p = profile_;
-            if (p) p->pin();
+            if (p) { p->pin(); prof_guard.held(p); }
         }
         if (!p) return NS_E_INVALID_REQUEST;
         DWORD cnt = 0;
         { tt::AppCall app; p->ptr->GetStreamCount(&cnt); }
+        prof_guard.end();
         p->unpin();
         cnt = std::min<DWORD>(cnt, 63u);
         if (idx >= cnt) return E_INVALIDARG;
@@ -5185,6 +5373,8 @@ public:
     }
     HRESULT WINAPI BeginWriting() override
     {
+        tt::UnwindUndo prof_guard((void *)nullptr, unpin_prof_unwind, /*at_end=*/false);
+        tt::UnwindUndo start_guard((void *)nullptr, writer_start_undo, /*at_end=*/true);
         std::u16string out_path;
         tt::ComBoxNode<IWMProfile_> *prof = nullptr;
         std::vector<MediaType> overrides;
@@ -5192,12 +5382,13 @@ public:
             tt::ScopedLock l(core_.lock);
             if (writing_ || starting_) return NS_E_INVALID_REQUEST;
             starting_ = true;
+            start_guard.held(this);
             out_path = output_path_;
             prof = profile_;
-            if (prof) prof->pin();
+            if (prof) { prof->pin(); prof_guard.held(prof); }
             overrides = input_types_;
         }
-        auto cancel_start = [&] { tt::ScopedLock l(core_.lock); starting_ = false; };
+        auto cancel_start = [&] { tt::ScopedLock l(core_.lock); start_guard.end(); starting_ = false; };
         struct StreamDesc { MediaType mt; DWORD bitrate = 0; WORD snum = 0; };
         std::vector<StreamDesc> descs;
         if (prof) {
@@ -5209,8 +5400,11 @@ public:
                 IWMStreamConfig_ *sc = nullptr;
                 HRESULT hr = E_FAIL;
                 { tt::AppCall app; hr = prof->ptr->GetStream(i, &sc); }
-                if (hr >= 0 && sc && tt_probe_com_iface(sc, 14, true)) {
-                    read_stream_media_type(sc, sd.mt, &sd.bitrate, &sd.snum);
+                if (hr >= 0 && sc) {
+                    tt::UnwindUndo sc_guard(sc, release_sc_unwind, /*at_end=*/false);
+                    if (tt_probe_com_iface(sc, 14, true))
+                        read_stream_media_type(sc, sd.mt, &sd.bitrate, &sd.snum);
+                    sc_guard.end();
                     tt::com_release_safe(sc);
                 }
                 if (i < overrides.size() && !(overrides[i].mt.majortype == GUID{}))
@@ -5218,6 +5412,7 @@ public:
                 if (sd.mt.mt.majortype == GUID{}) sd.mt.mt.majortype = MFMediaType_Audio;
                 descs.push_back(std::move(sd));
             }
+            prof_guard.end();
             prof->unpin();
         }
         if (!out_path.empty()) {
@@ -5276,6 +5471,7 @@ public:
 #endif
         }
         tt::ScopedLock l(core_.lock);
+        start_guard.end();
         starting_ = false;
         writing_ = true;
         sample_count_ = byte_count_ = last_ts_ = 0;

@@ -13315,3 +13315,8 @@ tests/test_h12_w5a_gaming_1440.c     ^test_h12_w5a_gaming_1440\b
 src/shcore_ext.cpp                   ^test_h12_w5b2_shcore_1440\b
 src/security_objects.cpp             ^test_h12_w5b2_shcore_1440\b
 tests/test_h12_w5b2_shcore_1440.c    ^test_h12_w5b2_shcore_1440\b
+# test_h12_w3b_mf_wmv_1440: Hunt-12 Wave 3B (H12M-1, H12M-2, H12M-8, H12M-10, H12M-12)
+src/mfformat.cpp                     ^test_h12_w3b_mf_wmv_1440\b
+src/mf_ext.cpp                       ^test_h12_w3b_mf_wmv_1440\b
+src/wmvcore.cpp                      ^test_h12_w3b_mf_wmv_1440\b
+tests/test_h12_w3b_mf_wmv_1440.c     ^test_h12_w3b_mf_wmv_1440\b
