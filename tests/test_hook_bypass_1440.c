@@ -214,20 +214,44 @@ static int child_wpm(HMODULE k32, HMODULE kb)
     if (g_hits != 1 || t != 0xC0FFEE) { printf("kernel32!GetTickCount bypassed a hook written by WriteProcessMemory (hits=%d t=%#lx)\n", g_hits, t); return 3; }
     return 0;
 }
-static void test_wpm_child(void)
+/* "second", run with TITANIA_TEST_HOOKS=1 TITANIA_TEST_SLOW_K32_CHAIN=1: while another thread's VirtualProtect of ntdll chains kernel32 (slowly),
+ * this thread's VirtualProtect of kernelbase waits for it, so its hook fires (bug: it returned before kernel32 was chained) */
+static HANDLE g_started;
+static DWORD WINAPI first_writer(void *nt)
+{
+    DWORD old;
+    BYTE *at = (BYTE *)GetProcAddress((HMODULE)nt, "RtlFreeHeap");
+    SetEvent(g_started);
+    return !VirtualProtect(at, 1, PAGE_EXECUTE_READWRITE, &old);   /* the first write to ntdll: chains kernel32 */
+}
+static int child_second_writer(HMODULE k32, HMODULE kb, HMODULE nt)
+{
+    g_started = CreateEventA(NULL, TRUE, FALSE, NULL);
+    HANDLE th = CreateThread(NULL, 0, first_writer, nt, 0, NULL);
+    WaitForSingleObject(g_started, INFINITE);
+    Sleep(100);   /* (the first writer is inside its 300 ms of chaining by now) */
+    DWORD t = 0;
+    HOOKED(GetProcAddress(kb, "GetTickCount"), hk_tick, t = ((DWORD (WINAPI *)(void))GetProcAddress(k32, "GetTickCount"))());
+    WaitForSingleObject(th, INFINITE);
+    if (g_hits != 1 || t != 0xC0FFEE) { printf("kernel32!GetTickCount bypassed a hook set during another thread's chaining (hits=%d t=%#lx)\n", g_hits, t); return 3; }
+    if (g_fail) return 4;
+    printf("TEST_HOOK_BYPASS_1440 SECOND OK\n");
+    return 0;
+}
+static void run_child(const char *arg)
 {
     char self[MAX_PATH], cmd[MAX_PATH + 16];
     STARTUPINFOA si = { sizeof si };
     PROCESS_INFORMATION pi = { 0 };
     DWORD code = 1;
     GetModuleFileNameA(NULL, self, sizeof self);
-    snprintf(cmd, sizeof cmd, "\"%s\" wpm", self);
+    snprintf(cmd, sizeof cmd, "\"%s\" %s", self, arg);
     CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi), "CreateProcess %lu", GetLastError());
     if (!pi.hProcess) return;
     WaitForSingleObject(pi.hProcess, 30000);
     GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
-    CHECK(code == 0, "child (hook by WriteProcessMemory) exit %lu", code);
+    CHECK(code == 0, "child %s exit %lu", arg, code);
 }
 
 int main(int argc, char **argv)
@@ -236,7 +260,8 @@ int main(int argc, char **argv)
     CHECK(k32 && kb && nt, "base DLLs");
     if (!k32 || !kb || !nt) return 1;
     if (argc > 1 && !strcmp(argv[1], "wpm")) return child_wpm(k32, kb);
-    test_wpm_child();
+    if (argc > 1 && !strcmp(argv[1], "second")) return child_second_writer(k32, kb, nt);
+    run_child("wpm");
     test_kernelbase_hooks(k32, kb);
     test_ntdll_tails(k32, nt);
     test_gpa(k32, kb);

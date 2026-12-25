@@ -349,13 +349,22 @@ void copy_exception(void *obj, void **dest, UINT catch_flags, const cxx_type_inf
 
 typedef void (WINAPI *unwind_ex_t)(void *, void *, EXCEPTION_RECORD *, void *, CONTEXT *, void *);
 typedef RUNTIME_FUNCTION *(WINAPI *lookup_t)(DWORD64, DWORD64 *, void *);
-/* a program's inline hook on ntdll's export runs, as kernel32's stubs jump there (zero cost while ntdll is unpatched) */
-unwind_ex_t unwind_ex()
+unwind_ex_t unwind_ex() { static unwind_ex_t f; if (!f) f = api<unwind_ex_t>("kernel32", "RtlUnwindEx"); return f; }
+/* a program's hook on ntdll!RtlUnwindEx gets a CONTEXT, as from Microsoft's frame handlers (ours passes none) */
+static __attribute__((noinline, cold)) void unwind_hooked(void *h, void *frame, void *ip, EXCEPTION_RECORD *rec, CONTEXT *ctx)
+{
+    CONTEXT scratch;
+    ((unwind_ex_t)h)(frame, ip, rec, nullptr, ctx ? ctx : &scratch, nullptr);
+}
+/* RtlUnwindEx: a program's inline hook on ntdll's export runs, as kernel32's stubs jump there (zero cost while ntdll is
+ * unpatched) */
+static void call_unwind_ex(void *frame, void *ip, EXCEPTION_RECORD *rec, CONTEXT *ctx)
 {
     static void *s_hk;
-    if (void *h = tt_ntdll_hooked(&s_hk, "RtlUnwindEx")) return (unwind_ex_t)h;
-    static unwind_ex_t f; if (!f) f = api<unwind_ex_t>("kernel32", "RtlUnwindEx"); return f;
+    if (void *h = tt_ntdll_hooked(&s_hk, "RtlUnwindEx")) unwind_hooked(h, frame, ip, rec, ctx);
+    else unwind_ex()(frame, ip, rec, nullptr, ctx, nullptr);
 }
+/* a program's inline hook on ntdll's export runs, as kernel32's stubs jump there */
 lookup_t lookup_fn()
 {
     static void *s_hk;
@@ -530,7 +539,7 @@ void find_catch3(EXCEPTION_RECORD *rec, CONTEXT *ctx, ULONG64 frame, DISPATCHER_
             cr.ExceptionInformation[9] = frame;
             cr.ExceptionInformation[10] = CB_FH3;
             *tt_eh_low() = 1;   /* no more calls into the program from here */
-            unwind_ex()((void *)frame, (void *)dc->ControlPc, &cr, nullptr, nullptr /* our own RtlUnwindEx: 1.2 KB of stack less */, nullptr);
+            call_unwind_ex((void *)frame, (void *)dc->ControlPc, &cr, nullptr /* our own RtlUnwindEx: 1.2 KB of stack less */);
         }
     }
     eh_tls.processing_throw--;
@@ -817,7 +826,7 @@ void find_catch4(EXCEPTION_RECORD *rec, CONTEXT *ctx, ULONG64 frame, DISPATCHER_
             cr.ExceptionInformation[9] = frame;
             cr.ExceptionInformation[10] = CB_FH4;
             *tt_eh_low() = 1;   /* no more calls into the program from here */
-            unwind_ex()((void *)frame, (void *)dc->ControlPc, &cr, nullptr, nullptr /* our own RtlUnwindEx: 1.2 KB of stack less */, nullptr);
+            call_unwind_ex((void *)frame, (void *)dc->ControlPc, &cr, nullptr /* our own RtlUnwindEx: 1.2 KB of stack less */);
         }
     }
     eh_tls.processing_throw--;
@@ -1118,7 +1127,7 @@ static CDECL void tt___NLG_Return2(void) {}
 static CDECL void tt__local_unwind(void *frame, void *target)
 {
     CONTEXT scratch;
-    unwind_ex()(frame, target, nullptr, nullptr, &scratch, nullptr);
+    call_unwind_ex(frame, target, nullptr, &scratch);
 }
 
 TT_EXPORTS("msvcrt", cxx_eh64,

@@ -397,6 +397,7 @@ run "oleaut32 (BSTR, VARIANT, SAFEARRAY, dates)" "OLEAUT32 OK" env TITANIA_STRIC
 for f in fh3 fh4 fh4sep; do
     [ -f "$T/cxxeh64/b-$f/cxxeh64.exe" ] || continue
     run "cxxeh64 $f (builtin frame handler: catch matching, rethrow, unwinding, partial construction, many states, continuations, DLLs, collided unwinds)" "CXXEH64 OK" env TITANIA_STRICT=1 ../titania cxxeh64/b-$f/cxxeh64.exe
+    run "cxxeh64 $f unwindhook (a program's inline hook on ntdll!RtlUnwindEx runs for a catch and gets a CONTEXT)" "CXXEH64 UNWINDHOOK OK" env TITANIA_STRICT=1 ../titania cxxeh64/b-$f/cxxeh64.exe unwindhook
     run "cxxeh64 $f noexcept (a throw leaving a noexcept function terminates before unwinding)" "CXXEH64 TERMINATE 0" rc=3 env TITANIA_STRICT=1 ../titania cxxeh64/b-$f/cxxeh64.exe noexcept
     run "cxxeh64 $f dtorthrow (a C++ exception leaving a destructor during unwinding terminates)" "CXXEH64 TERMINATE 1" rc=3 env TITANIA_STRICT=1 ../titania cxxeh64/b-$f/cxxeh64.exe dtorthrow
     run "cxxeh64 $f sehdtorthrow (also with an __except below the frame)" "CXXEH64 TERMINATE 0" rc=3 env TITANIA_STRICT=1 ../titania cxxeh64/b-$f/cxxeh64.exe sehdtorthrow
@@ -6206,6 +6207,7 @@ run "test_crt_tp_pipe_1440 wmem (PAN-1 small net.core.wmem_max=212992 hook)" "TE
 run "test_mem_isolation_1440 (SDV-3 i386 CFI + #634 RtlCaptureContext hook, MLI-1 host stack/hidden range isolation, MLI-2 cross-process RPM clamp, VWC-1 cross-process SEC_IMAGE/datafile/imgres share locks)" "TEST_MEM_ISOLATION_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TT_STOPME=1 sh -c '../titania test_mem_isolation_1440.exe | while IFS= read -r l; do printf "%s\n" "$l"; set -- $l; case "$1" in STOPME) kill -STOP $2 ;; CONTME) kill -CONT $2 ;; esac; done'
 run "test_hook_bypass_1440 (Wave 1440: kernelbase / ntdll inline hooks fire through kernel32's stubs, GetProcAddress keeps its caller, the runtime's callers run ntdll hooks)" "TEST_HOOK_BYPASS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_hook_bypass_1440.exe
 run "test_hook_bypass_1440 relay (Wave 1440: the same with TITANIA_RELAY=1, kernel32 built at load before kernelbase)" "TEST_HOOK_BYPASS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_RELAY=1 TITANIA_STRICT=1 ../titania test_hook_bypass_1440.exe
+run "test_hook_bypass_1440 second (Wave 1440: a VirtualProtect of kernelbase while another thread's of ntdll still chains kernel32 waits for it: its hook fires)" "TEST_HOOK_BYPASS_1440 SECOND OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_SLOW_K32_CHAIN=1 ../titania test_hook_bypass_1440.exe second
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

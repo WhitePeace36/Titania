@@ -1710,11 +1710,11 @@ static inline bool is_builtin_thunk_head(const uint8_t *b)
 bool tt_ntdll_patched = false;
 /* the program made ntdll or kernelbase writable (to hook them): kernel32's stubs go through their thunks from now on,
  * as Windows' do always (k32_tail_thunk); until then they keep the direct jump of the runtime's function */
-static bool k32_chain_on = false;
+static bool k32_chain_on = false, k32_chain_done = false;
 static void k32_chain_built(void);
 void tt_note_ntdll_write(const void *addr, size_t size)
 {
-    if (__builtin_expect(__atomic_load_n(&tt_ntdll_patched, __ATOMIC_RELAXED) && __atomic_load_n(&k32_chain_on, __ATOMIC_RELAXED), 0)) return;
+    if (__builtin_expect(__atomic_load_n(&tt_ntdll_patched, __ATOMIC_RELAXED) && __atomic_load_n(&k32_chain_done, __ATOMIC_ACQUIRE), 0)) return;
     if (!addr || !size) return;
     uintptr_t a = (uintptr_t)addr, e = a + size;
     if (e < a) e = ~(uintptr_t)0;
@@ -1725,10 +1725,22 @@ void tt_note_ntdll_write(const void *addr, size_t size)
             return a < hi && e > lo;
         });
     };
-    const bool chained = __atomic_load_n(&k32_chain_on, __ATOMIC_RELAXED);
+    const bool done = __atomic_load_n(&k32_chain_done, __ATOMIC_ACQUIRE);
     bool nt = in("ntdll");
     if (nt) __atomic_store_n(&tt_ntdll_patched, true, __ATOMIC_RELEASE);
-    if (!chained && (nt || in("kernelbase")) && !__atomic_exchange_n(&k32_chain_on, true, __ATOMIC_SEQ_CST)) k32_chain_built();
+    if (!done && (nt || in("kernelbase"))) {
+        /* every writer returns only once kernel32 is chained: its hook goes in right after */
+        static pthread_mutex_t chain_lock = PTHREAD_MUTEX_INITIALIZER;
+        tt_nosuspend_enter();
+        pthread_mutex_lock(&chain_lock);
+        if (!__atomic_load_n(&k32_chain_done, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&k32_chain_on, true, __ATOMIC_SEQ_CST);
+            k32_chain_built();
+            __atomic_store_n(&k32_chain_done, true, __ATOMIC_RELEASE);
+        }
+        pthread_mutex_unlock(&chain_lock);
+        tt_nosuspend_leave();
+    }
 }
 static void *builtin_export_in_image(void **slot, const char *dll, const char *name)
 {
@@ -3867,12 +3879,13 @@ static void lazy_dir_build(lazy_dir &d, bool relay = false)
         if (L.reloc_span != 0) mprotect(d.base + L.reloc_rva, L.reloc_span, PROT_READ);
     }
 }
-/* d was just built: when k32_chain_on came while kernel32's table was being built, chain what emit_thunk did not */
-static void k32_chain_late(const lazy_dir &d)
+static void k32_chain_table(lazy_dir &k, bool relay);
+/* d is built, its state not 2 yet: when k32_chain_on came meanwhile, chain what emit_thunk did not */
+static void k32_chain_late(lazy_dir &d)
 {
     if (strcmp(d.lname, "kernel32")) return;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* against tt_note_ntdll_write: its flag, then this state */
-    if (__builtin_expect(__atomic_load_n(&k32_chain_on, __ATOMIC_RELAXED), 0)) k32_chain_built();
+    if (__builtin_expect(__atomic_load_n(&k32_chain_on, __ATOMIC_RELAXED), 0)) k32_chain_table(d, relay_enabled());
 }
 static void lazy_dir_ensure(lazy_dir &d, bool relay)
 {
@@ -3882,8 +3895,8 @@ static void lazy_dir_ensure(lazy_dir &d, bool relay)
     tt_nosuspend_enter();   /* before the exchange: no suspend between winning it and building (re-check N6) */
     if (__atomic_compare_exchange_n(&d.state, &zero, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         lazy_dir_build(d, relay);
-        __atomic_store_n(&d.state, 2, __ATOMIC_RELEASE);
         k32_chain_late(d);
+        __atomic_store_n(&d.state, 2, __ATOMIC_RELEASE);
         __atomic_sub_fetch(&lazy_unbuilt_count, 1, __ATOMIC_ACQ_REL);
         syscall(SYS_futex, &d.state, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
         tt_nosuspend_leave();
@@ -5190,8 +5203,8 @@ void tt_builtin_file_back_base_dlls(void)
                         }
                     }
                     if (!ok) lazy_dir_build(*ld, false);
-                    __atomic_store_n(&ld->state, 2, __ATOMIC_RELEASE);
                     k32_chain_late(*ld);
+                    __atomic_store_n(&ld->state, 2, __ATOMIC_RELEASE);
                     __atomic_sub_fetch(&lazy_unbuilt_count, 1, __ATOMIC_ACQ_REL);
                     syscall(SYS_futex, &ld->state, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
                     tt_nosuspend_leave();
@@ -5738,39 +5751,49 @@ extern "C" bool tt_manual_builtin_fault(void *ucv, uintptr_t pc)
 }
 #endif
 
-/* k32_chain_on was just set: kernel32's GetProcAddress body (x86-64), and its table when it is built already
- * (TITANIA_RELAY=1 builds it at load), go through kernelbase's and ntdll's in-image thunks now (k32_tail_thunk); an
- * unbuilt table gets them at its build (emit_thunk), one built meanwhile right after (k32_chain_late) */
-static void k32_chain_built(void)
+/* kernel32's slot (export en) through k32_tail_thunk, from the runtime's function in it */
+static void k32_chain_slot(void **slot, const char *en, bool relay)
 {
-    const bool relay = relay_enabled();
-    lazy_dir *k = nullptr;
-    for (int i = 0, ldc = __atomic_load_n(&lazy_dir_count, __ATOMIC_ACQUIRE); i < ldc && !k; i++)
-        if (!strcmp(lazy_dirs[i].lname, "kernel32")) k = &lazy_dirs[i];
-    if (!k) return;
-    auto chain = [relay](void **slot, const char *en) {
-        void *cur = __atomic_load_n(slot, __ATOMIC_ACQUIRE), *real = nullptr;
-        const char *dll = nullptr;
-        if (relay && relay_lookup(cur, &dll, &real) && real) cur = real;
-        if (void *to = k32_tail_thunk(en, cur, relay)) __atomic_store_n(slot, to, __ATOMIC_RELEASE);
-    };
-#ifdef __x86_64__
-    if (uint8_t *ptrs = __atomic_load_n(&k32_body_ptrs, __ATOMIC_ACQUIRE)) chain((void **)(void *)ptrs, "GetProcAddress");
-#endif
-    if (__atomic_load_n(&k->state, __ATOMIC_ACQUIRE) != 2) return;
-    const builtin_layout &L = k->layout;
-    const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)(const void *)(k->base + L.dir_rva);
-    const DWORD *funcs = (const DWORD *)(const void *)(k->base + ed->AddressOfFunctions);
-    const DWORD *names = (const DWORD *)(const void *)(k->base + ed->AddressOfNames);
-    const WORD *ords = (const WORD *)(const void *)(k->base + ed->AddressOfNameOrdinals);
+    void *cur = __atomic_load_n(slot, __ATOMIC_ACQUIRE), *real = nullptr;
+    const char *dll = nullptr;
+    if (relay && relay_lookup(cur, &dll, &real) && real) cur = real;
+    if (void *to = k32_tail_thunk(en, cur, relay)) __atomic_store_n(slot, to, __ATOMIC_RELEASE);
+}
+/* every export slot of kernel32's built table k (async-signal-safe without relay: k32_chain_late) */
+static void k32_chain_table(lazy_dir &k, bool relay)
+{
+    const builtin_layout &L = k.layout;
+    const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)(const void *)(k.base + L.dir_rva);
+    const DWORD *funcs = (const DWORD *)(const void *)(k.base + ed->AddressOfFunctions);
+    const DWORD *names = (const DWORD *)(const void *)(k.base + ed->AddressOfNames);
+    const WORD *ords = (const WORD *)(const void *)(k.base + ed->AddressOfNameOrdinals);
     for (DWORD i = 0; i < ed->NumberOfNames; i++) {
         if (ords[i] >= ed->NumberOfFunctions) continue;
         DWORD f = funcs[ords[i]];
         if (f < L.thunk_rva || f >= L.thunk_end || (f - L.thunk_rva) % LAZY_THUNK) continue;
         size_t ti = (f - L.thunk_rva) / LAZY_THUNK;
         if (ti * sizeof(void *) + sizeof(void *) <= L.table_span)
-            chain((void **)(void *)(k->table + ti * sizeof(void *)), (const char *)(k->base + names[i]));
+            k32_chain_slot((void **)(void *)(k.table + ti * sizeof(void *)), (const char *)(k.base + names[i]), relay);
     }
+}
+/* k32_chain_on was just set: kernel32's GetProcAddress body (x86-64), and its table when it is built (TITANIA_RELAY=1
+ * builds it at load; one being built is waited for), go through kernelbase's and ntdll's in-image thunks now
+ * (k32_tail_thunk); an unbuilt table gets them at its build (emit_thunk, k32_chain_late) */
+static void k32_chain_built(void)
+{
+    /* test hook: a second writer meanwhile (it must wait for the chaining, not hook a slot not yet chained) */
+    if (getenv("TITANIA_TEST_HOOKS") && getenv("TITANIA_TEST_SLOW_K32_CHAIN")) usleep(300000);
+    const bool relay = relay_enabled();
+    lazy_dir *k = nullptr;
+    for (int i = 0, ldc = __atomic_load_n(&lazy_dir_count, __ATOMIC_ACQUIRE); i < ldc && !k; i++)
+        if (!strcmp(lazy_dirs[i].lname, "kernel32")) k = &lazy_dirs[i];
+    if (!k) return;
+#ifdef __x86_64__
+    if (uint8_t *ptrs = __atomic_load_n(&k32_body_ptrs, __ATOMIC_ACQUIRE)) k32_chain_slot((void **)(void *)ptrs, "GetProcAddress", relay);
+#endif
+    int st = __atomic_load_n(&k->state, __ATOMIC_SEQ_CST);
+    if (st == 1) { lazy_dir_ensure(*k, relay); st = 2; }   /* its builder may have passed emit_thunk already */
+    if (st == 2) k32_chain_table(*k, relay);
 }
 
 /* A builtin module gets a small fake image (valid MZ/PE headers; the base DLLs an export

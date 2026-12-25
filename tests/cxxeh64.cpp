@@ -16,7 +16,9 @@
  *   cxxeh64.exe used      what a throw and its catch use of the stack (x64, prints CXXEH64 USED OK)
  *   cxxeh64.exe jumps     destructors and copy constructors left without a return, stacks switched in them (prints CXXEH64 JUMPS OK)
  *   cxxeh64.exe ends      what ends the process, each in a process of its own (prints CXXEH64 ENDS OK)
- *   cxxeh64.exe stacks    catch blocks on several fibers and on stacks switched by hand (prints CXXEH64 STACKS OK) */
+ *   cxxeh64.exe stacks    catch blocks on several fibers and on stacks switched by hand (prints CXXEH64 STACKS OK)
+ *   cxxeh64.exe unwindhook  a program's inline hook on ntdll!RtlUnwindEx runs for a catch and gets a CONTEXT (x64,
+ *                           prints CXXEH64 UNWINDHOOK OK) */
 extern "C" {
 int __cdecl printf(const char *, ...);
 void __cdecl free(void *);
@@ -761,6 +763,34 @@ static void ends()
         if (code != (c[1] ? HANDLER_RAN : 3)) printf("FAIL ends %s: exit code %#lx\n", c, code), fails++;
     }
 }
+#ifdef _WIN64
+/* a one-shot jmp over ntdll!RtlUnwindEx: the frame handler's unwind for a catch runs it, with a CONTEXT as Microsoft's
+ * handlers pass (bug: the builtin handler called the runtime's function past it, then passed none) */
+extern "C" __declspec(dllimport) int __stdcall VirtualProtect(void *, decltype(sizeof 0), unsigned long, unsigned long *);
+static unsigned char *uw_at, uw_orig[14];
+static int uw_ctx = -1;
+typedef void (__stdcall *uw_t)(void *, void *, void *, void *, void *, void *);
+static void __stdcall uw_hook(void *frame, void *ip, void *rec, void *val, void *ctx, void *hist)
+{
+    uw_ctx = ctx != nullptr;
+    for (int i = 0; i < 14; i++) uw_at[i] = uw_orig[i];   /* unhooked again, then the real one (it does not return) */
+    ((uw_t)(void *)uw_at)(frame, ip, rec, val, ctx, hist);
+}
+static void unwind_hook()
+{
+    unsigned long old = 0;
+    uw_at = (unsigned char *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlUnwindEx");
+    CHECK(uw_at && VirtualProtect(uw_at, 14, 0x40 /* PAGE_EXECUTE_READWRITE */, &old));
+    if (!uw_at) return;
+    unsigned char jmp[14] = { 0xFF, 0x25 };
+    void (__stdcall *d)(void *, void *, void *, void *, void *, void *) = uw_hook;
+    for (int i = 0; i < 8; i++) jmp[6 + i] = (unsigned char)((unsigned long long)d >> (8 * i));
+    for (int i = 0; i < 14; i++) { uw_orig[i] = uw_at[i]; uw_at[i] = jmp[i]; }
+    int v = 0;
+    try { thrower(1); } catch (int i) { v = i; }
+    CHECK(v == 42 && uw_ctx == 1);
+}
+#endif
 int main()
 {
     const char *cmd = GetCommandLineA();
@@ -797,6 +827,13 @@ int main()
         return fails != 0;
     }
 #endif
+    if (strstr(cmd, " unwindhook")) {
+#ifdef _WIN64
+        unwind_hook();
+#endif
+        if (!fails) printf("CXXEH64 UNWINDHOOK OK\n");   /* (x86 has no RtlUnwindEx) */
+        return fails != 0;
+    }
     if (strstr(cmd, " left")) {
         left();
         if (!fails) printf("CXXEH64 LEFT OK\n");
