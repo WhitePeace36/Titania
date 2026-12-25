@@ -400,6 +400,7 @@ static void test_adsldpc_all(void)
     void (WINAPI *pFreeAdsObjs)(T_ADSVALUE *, DWORD) = (void *)GetProcAddress(ha, "AdsTypeFreeAdsObjects");
     void (WINAPI *pFreeLdapObjs)(T_LDAPOBJECTARRAY *) = (void *)GetProcAddress(ha, "LdapTypeFreeLdapObjects");
     void (WINAPI *pFreeLdapMod)(T_LDAPMODW *) = (void *)GetProcAddress(ha, "LdapTypeFreeLdapModObject");
+    void *(WINAPI *pAllocMem)(DWORD) = (void *)GetProcAddress(ha, "AllocADsMem");
     BOOL (WINAPI *pFreeMem)(void *) = (void *)GetProcAddress(ha, "FreeADsMem");
     BOOL (WINAPI *pFreeStr)(WCHAR *) = (void *)GetProcAddress(ha, "FreeADsStr");
     HRESULT (WINAPI *pSidToStr)(const BYTE *, WCHAR *, DWORD *) = (void *)GetProcAddress(ha, "ConvertSidToString");
@@ -697,6 +698,25 @@ static void test_adsldpc_all(void)
         T_LDAPOBJECTARRAY bad_oa = { TRUE, 0x40000001u, (T_LDAPOBJECT *)(uintptr_t)0x1000 };
         pFreeLdapObjs(&bad_oa);
         CHECK(bad_oa.pLdapObjects == NULL && bad_oa.dwCount == 0, "H13Z-22 FreeLdapObjects failed");
+
+        CHECK(pAllocMem != NULL, "H13Z-22 AllocADsMem missing");
+        if (pAllocMem) {
+            T_LDAPMODW *m_str = (T_LDAPMODW *)pAllocMem((DWORD)sizeof(T_LDAPMODW));
+            if (m_str) {
+                m_str->mod_op = 0;
+                m_str->mod_type = NULL;
+                m_str->mod_vals.modv_strvals = (WCHAR **)(uintptr_t)0x1000;
+                pFreeLdapMod(m_str);
+            }
+            T_LDAPMODW *m_bin = (T_LDAPMODW *)pAllocMem((DWORD)sizeof(T_LDAPMODW));
+            if (m_bin) {
+                m_bin->mod_op = 0x80u;
+                m_bin->mod_type = NULL;
+                m_bin->mod_vals.modv_bvals = (T_BERVAL **)(uintptr_t)0x1000;
+                pFreeLdapMod(m_bin);
+            }
+            CHECK(m_str != NULL && m_bin != NULL, "H13Z-22 FreeLdapModObject invalid array survived");
+        }
     }
 
     /* --- H13Z-54 [P2]: AdsSearchHandle weak_ptr session liveness --- */
@@ -794,6 +814,24 @@ static void test_adsldpc_all(void)
         CHECK(hr == E_OUTOFMEMORY, "H13Z-67 CopyDNWithBinary(40000) expected E_OUTOFMEMORY got %#lx", hr);
         if (out_o.strVal) pFreeStr(out_o.strVal);
         free(big);
+
+        /* Exact 32768-byte boundary must preserve all 65536 hex WCHARs (R1 review catch) */
+        BYTE *exact32k = (BYTE *)calloc(1, 32768);
+        if (exact32k) {
+            exact32k[0] = 0xAB;
+            exact32k[32767] = 0xCD;
+            T_ADS_DN_WITH_BINARY dwb32 = { 32768u, exact32k, (WCHAR *)L"CN=x" };
+            av.pDNWithBinary = &dwb32;
+            memset(&out_o, 0, sizeof(out_o));
+            hr = pAdsDnBinToLdap(&av, &out_o, &st);
+            CHECK(hr == S_OK && out_o.strVal && wcsncmp(out_o.strVal, L"B:65536:AB", 10) == 0 &&
+                  wcslen(out_o.strVal) == 8u + 65536u + 1u + 4u &&
+                  wcscmp(out_o.strVal + 8u + 65534u, L"CD:CN=x") == 0,
+                  "H13Z-67 CopyDNWithBinary(32768) boundary failed hr=%#lx len=%u",
+                  hr, out_o.strVal ? (unsigned)wcslen(out_o.strVal) : 0u);
+            if (out_o.strVal) pFreeStr(out_o.strVal);
+            free(exact32k);
+        }
 
         BYTE b3[3] = { 0x01, 0x02, 0x03 };
         T_ADS_DN_WITH_BINARY dwb_ok = { 3, b3, (WCHAR *)L"CN=x" };

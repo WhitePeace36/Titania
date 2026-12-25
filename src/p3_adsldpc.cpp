@@ -1303,6 +1303,19 @@ static WINAPI HRESULT tt_AdsTypeToLdapTypeCopyGeneralizedTime(const ADSVALUE_ *p
     return hr;
 }
 
+static std::u16string bytes_to_hex_u16(const BYTE *data, DWORD len)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    DWORD n = std::min<DWORD>(len, 32768u);
+    std::u16string out;
+    out.reserve((size_t)n * 2u);
+    for (DWORD i = 0; i < n; i++) {
+        out.push_back((char16_t)hex[data[i] >> 4]);
+        out.push_back((char16_t)hex[data[i] & 0xF]);
+    }
+    return out;
+}
+
 static WINAPI HRESULT tt_AdsTypeToLdapTypeCopyDNWithBinary(const ADSVALUE_ *pAdsSrc, LDAPOBJECT_ *pLdapDest, DWORD *pdwStatus)
 {
     if (!pAdsSrc || !pLdapDest ||
@@ -1314,14 +1327,11 @@ static WINAPI HRESULT tt_AdsTypeToLdapTypeCopyDNWithBinary(const ADSVALUE_ *pAds
     ADS_DN_WITH_BINARY_ dwb{};
     memcpy(&dwb, dwb_p, sizeof(dwb));
     if (dwb.dwLength > 32768u) return E_OUTOFMEMORY_;
+    if (dwb.dwLength && (!dwb.lpBinaryValue || !tt_mem_readable(dwb.lpBinaryValue, dwb.dwLength)))
+        return E_INVALIDARG_;
     std::u16string dn;
     if (dwb.pszDNString && !read_wstr(dwb.pszDNString, dn, 16384)) return E_INVALIDARG_;
-    WCHAR *hex_w = nullptr;
-    HRESULT hr = tt_LdapTypeBinaryToString(dwb.lpBinaryValue, dwb.dwLength, &hex_w);
-    if (hr != S_OK_) return hr;
-    std::u16string hex_u;
-    read_wstr(hex_w, hex_u, 65536);
-    tt_FreeADsStr(hex_w);
+    std::u16string hex_u = dwb.dwLength ? bytes_to_hex_u16(dwb.lpBinaryValue, dwb.dwLength) : std::u16string{};
     char hdr[32];
     snprintf(hdr, sizeof(hdr), "B:%u:", (unsigned)hex_u.size());
     std::u16string full = tt_ascii_to_u16(hdr) + hex_u + u":" + dn;
@@ -2378,19 +2388,6 @@ static WINAPI HRESULT tt_LdapcSetStickyServer(const WCHAR *szDomain, const WCHAR
 static WINAPI void tt_LdapMemFree(void *pMem)
 {
     if (pMem) tt_FreeADsMem(pMem);
-}
-
-static std::u16string bytes_to_hex_u16(const BYTE *data, DWORD len)
-{
-    static const char hex[] = "0123456789ABCDEF";
-    DWORD n = std::min<DWORD>(len, 32768u);
-    std::u16string out;
-    out.reserve((size_t)n * 2u);
-    for (DWORD i = 0; i < n; i++) {
-        out.push_back((char16_t)hex[data[i] >> 4]);
-        out.push_back((char16_t)hex[data[i] & 0xF]);
-    }
-    return out;
 }
 
 struct LdapModSnap {

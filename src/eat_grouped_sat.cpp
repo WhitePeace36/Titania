@@ -4142,16 +4142,6 @@ static WINAPI HRESULT tt_DoPrivacyDlg(HWND owner, const WCHAR *url, void *priv_e
     return S_OK;
 }
 
-/* IHlink as far as HlinkFrameNavigate calls it on the program's object (external linkage: CLAUDE.md) */
-struct IHlink_sat : tt::IUnknown {
-    virtual HRESULT WINAPI SetHlinkSite(void *site, DWORD data) = 0;
-    virtual HRESULT WINAPI GetHlinkSite(void **site, DWORD *data) = 0;
-    virtual HRESULT WINAPI SetMonikerReference(DWORD flags, void *mk, const WCHAR *loc) = 0;
-    virtual HRESULT WINAPI GetMonikerReference(DWORD which, void **mk, WCHAR **loc) = 0;
-    virtual HRESULT WINAPI SetStringReference(DWORD flags, const WCHAR *target, const WCHAR *loc) = 0;
-    virtual HRESULT WINAPI GetStringReference(DWORD which, WCHAR **target, WCHAR **loc) = 0;
-};
-
 /* HlinkFrameNavigate*: navigate in a new browser frame. Windows 11 retired the Internet Explorer frame and hands
  * the navigation to the default browser, which is what opening the URL with the shell does. */
 static HRESULT sat_open_in_browser(std::u16string url, const std::u16string *loc)
