@@ -230,9 +230,13 @@ typedef struct {
     LONG refs;
     LONG addref_calls;
     LONG rel_calls;
+    LONG read_calls;
     int throw_on_addref;
     int throw_on_caps;
     int throw_on_read;
+    const BYTE *data;
+    ULONG data_len;
+    ULONG pos;
 } TestByteStream;
 
 static HRESULT STDMETHODCALLTYPE tbs_qi(TestByteStream *s, REFIID iid, void **out)
@@ -260,18 +264,29 @@ static HRESULT STDMETHODCALLTYPE tbs_get_caps(TestByteStream *s, DWORD *caps)
 }
 static HRESULT STDMETHODCALLTYPE tbs_get_len(TestByteStream *s, ULONGLONG *len)
 {
-    (void)s;
-    if (len) *len = 4096;
+    if (len) *len = s->data ? (ULONGLONG)s->data_len : 4096u;
     return S_OK;
 }
 static HRESULT STDMETHODCALLTYPE tbs_set_len(TestByteStream *s, ULONGLONG len) { (void)s; (void)len; return E_NOTIMPL; }
-static HRESULT STDMETHODCALLTYPE tbs_get_pos(TestByteStream *s, ULONGLONG *pos) { (void)s; if (pos) *pos = 0; return S_OK; }
-static HRESULT STDMETHODCALLTYPE tbs_set_pos(TestByteStream *s, ULONGLONG pos) { (void)s; (void)pos; return S_OK; }
-static HRESULT STDMETHODCALLTYPE tbs_is_eos(TestByteStream *s, BOOL *eos) { (void)s; if (eos) *eos = FALSE; return S_OK; }
+static HRESULT STDMETHODCALLTYPE tbs_get_pos(TestByteStream *s, ULONGLONG *pos) { if (pos) *pos = s->pos; return S_OK; }
+static HRESULT STDMETHODCALLTYPE tbs_set_pos(TestByteStream *s, ULONGLONG pos) { s->pos = (ULONG)pos; return S_OK; }
+static HRESULT STDMETHODCALLTYPE tbs_is_eos(TestByteStream *s, BOOL *eos)
+{
+    if (eos) *eos = (s->data && s->pos >= s->data_len) ? TRUE : FALSE;
+    return S_OK;
+}
 static HRESULT STDMETHODCALLTYPE tbs_read(TestByteStream *s, BYTE *buf, ULONG cb, ULONG *got)
 {
-    (void)buf; (void)cb;
+    InterlockedIncrement(&s->read_calls);
     if (s->throw_on_read) RaiseException(TEST_SEH_CODE, 0, 0, NULL);
+    if (s->data) {
+        ULONG rem = s->pos < s->data_len ? s->data_len - s->pos : 0;
+        ULONG n = cb < rem ? cb : rem;
+        if (n && buf) memcpy(buf, s->data + s->pos, n);
+        s->pos += n;
+        if (got) *got = n;
+        return S_OK;
+    }
     if (got) *got = 0;
     return S_OK;
 }
@@ -328,6 +343,46 @@ static void *g_ta_vtbl[33] = {
 typedef HRESULT (WINAPI *PFN_MFStartup)(ULONG, DWORD);
 typedef HRESULT (WINAPI *PFN_MFShutdown)(void);
 typedef HRESULT (WINAPI *PFN_MFCreateSRFromBS)(void *, void *, void **);
+typedef HRESULT (WINAPI *PFN_MFCreateSRFromMS)(void *, void *, void **);
+typedef HRESULT (WINAPI *PFN_MFCreateSourceResolver)(void **);
+typedef HRESULT (WINAPI *PFN_SRCreateObjFromBS)(void *, void *, LPCWSTR, DWORD, void *, DWORD *, IUnknown **);
+
+/* Minimal valid 48-byte 16-bit mono 8kHz PCM WAV (4 bytes of silence) */
+static const BYTE g_min_wav[48] = {
+    'R','I','F','F', 40,0,0,0, 'W','A','V','E',
+    'f','m','t',' ', 16,0,0,0, 1,0, 1,0, 0x40,0x1f,0,0, 0x80,0x3e,0,0, 2,0, 16,0,
+    'd','a','t','a', 4,0,0,0, 0,0,0,0
+};
+
+static void test_h12m2_wav_child(void)
+{
+    HMODULE mfp = LoadLibraryA("mfplat.dll");
+    HMODULE mfrw = LoadLibraryA("mfreadwrite.dll");
+    PFN_MFStartup pStartup = mfp ? (PFN_MFStartup)(void *)GetProcAddress(mfp, "MFStartup") : NULL;
+    PFN_MFShutdown pShutdown = mfp ? (PFN_MFShutdown)(void *)GetProcAddress(mfp, "MFShutdown") : NULL;
+    PFN_MFCreateSRFromBS pCreateBS = mfrw ? (PFN_MFCreateSRFromBS)(void *)GetProcAddress(mfrw, "MFCreateSourceReaderFromByteStream") : NULL;
+    CHECK(pStartup && pShutdown && pCreateBS, "H12M-2-SIB1 wav-child MF entry points");
+    if (!pStartup || !pShutdown || !pCreateBS) return;
+    if (FAILED(pStartup(0x00020070u, 0))) { CHECK(0, "wav-child MFStartup"); return; }
+
+    /* 3e. WavSourceReader::open bs->AddRef() SEH unwind under TITANIA_FFMPEG=0:
+     * WavSourceReader reads the WAV BEFORE calling bs->AddRef(), so read_calls > 0 proves we
+     * hit WavSourceReader::open (not FFmpeg SourceReader::open) and must NOT double-Release bs. */
+    TestByteStream bs = { g_tbs_vtbl, 1, 0, 0, 0, 1, 0, 0, g_min_wav, (ULONG)sizeof(g_min_wav), 0 };
+    void *reader = NULL;
+    g_veh_code = 0;
+    g_veh_armed = 1;
+    if (setjmp(g_veh_jmp) == 0) {
+        pCreateBS(&bs, NULL, &reader);
+    }
+    g_veh_armed = 0;
+    CHECK(g_veh_code == TEST_SEH_CODE && bs.read_calls > 0 && bs.addref_calls == 1 &&
+          bs.rel_calls == 0 && bs.refs == 1 && reader == NULL,
+          "H12M-2-SIB1 WavSourceReader::open unwind in bs->AddRef: code=%#lx rd=%ld ar=%ld rel=%ld refs=%ld",
+          (unsigned long)g_veh_code, (long)bs.read_calls, (long)bs.addref_calls, (long)bs.rel_calls, (long)bs.refs);
+
+    pShutdown();
+}
 
 static void test_h12m2_sib1(void)
 {
@@ -336,8 +391,10 @@ static void test_h12m2_sib1(void)
     PFN_MFStartup pStartup = mfp ? (PFN_MFStartup)(void *)GetProcAddress(mfp, "MFStartup") : NULL;
     PFN_MFShutdown pShutdown = mfp ? (PFN_MFShutdown)(void *)GetProcAddress(mfp, "MFShutdown") : NULL;
     PFN_MFCreateSRFromBS pCreateBS = mfrw ? (PFN_MFCreateSRFromBS)(void *)GetProcAddress(mfrw, "MFCreateSourceReaderFromByteStream") : NULL;
-    CHECK(pStartup && pShutdown && pCreateBS, "H12M-2-SIB1 MF entry points");
-    if (!pStartup || !pShutdown || !pCreateBS) return;
+    PFN_MFCreateSRFromMS pCreateMS = mfrw ? (PFN_MFCreateSRFromMS)(void *)GetProcAddress(mfrw, "MFCreateSourceReaderFromMediaSource") : NULL;
+    PFN_MFCreateSourceResolver pCreateRes = mfp ? (PFN_MFCreateSourceResolver)(void *)GetProcAddress(mfp, "MFCreateSourceResolver") : NULL;
+    CHECK(pStartup && pShutdown && pCreateBS && pCreateMS && pCreateRes, "H12M-2-SIB1 MF entry points");
+    if (!pStartup || !pShutdown || !pCreateBS || !pCreateMS || !pCreateRes) return;
 
     HRESULT hr = pStartup(0x00020070u, 0);
     CHECK(SUCCEEDED(hr), "H12M-2-SIB1 MFStartup: hr=%#lx", (unsigned long)hr);
@@ -345,7 +402,7 @@ static void test_h12m2_sib1(void)
 
     /* 3a. SEH unwind inside bs->GetCapabilities / tt_av_open -> SourceReader & bs/attrs refs must not leak */
     {
-        TestByteStream bs = { g_tbs_vtbl, 1, 0, 0, 0, 1, 0 };
+        TestByteStream bs = { g_tbs_vtbl, 1, 0, 0, 0, 0, 1, 0, NULL, 0, 0 };
         TestAttrs ta = { g_ta_vtbl, 1, 0, 0, 0 };
         void *reader = NULL;
         g_veh_code = 0;
@@ -363,7 +420,7 @@ static void test_h12m2_sib1(void)
 
     /* 3b. SEH unwind inside bs->Read (deeper in avformat_open_input) */
     {
-        TestByteStream bs = { g_tbs_vtbl, 1, 0, 0, 0, 0, 1 };
+        TestByteStream bs = { g_tbs_vtbl, 1, 0, 0, 0, 0, 0, 1, NULL, 0, 0 };
         TestAttrs ta = { g_ta_vtbl, 1, 0, 0, 0 };
         void *reader = NULL;
         g_veh_code = 0;
@@ -381,7 +438,7 @@ static void test_h12m2_sib1(void)
 
     /* 3c. SEH unwind inside bs->AddRef itself: must NOT double-Release bs, MUST release attrs */
     {
-        TestByteStream bs = { g_tbs_vtbl, 1, 0, 0, 1, 0, 0 };
+        TestByteStream bs = { g_tbs_vtbl, 1, 0, 0, 0, 1, 0, 0, NULL, 0, 0 };
         TestAttrs ta = { g_ta_vtbl, 1, 0, 0, 0 };
         void *reader = NULL;
         g_veh_code = 0;
@@ -398,7 +455,7 @@ static void test_h12m2_sib1(void)
 
     /* 3d. SEH unwind inside attrs->GetUnknown: attrs must not leak */
     {
-        TestByteStream bs = { g_tbs_vtbl, 1, 0, 0, 0, 0, 0 };
+        TestByteStream bs = { g_tbs_vtbl, 1, 0, 0, 0, 0, 0, 0, NULL, 0, 0 };
         TestAttrs ta = { g_ta_vtbl, 1, 0, 0, 1 };
         void *reader = NULL;
         g_veh_code = 0;
@@ -410,6 +467,38 @@ static void test_h12m2_sib1(void)
         CHECK(g_veh_code == TEST_SEH_CODE && ta.addref_calls == 1 && ta.refs == 1 && bs.refs == 1,
               "H12M-2-SIB1 unwind in attrs->GetUnknown: code=%#lx ta(rel=%ld,refs=%ld) bs(refs=%ld)",
               (unsigned long)g_veh_code, (long)ta.rel_calls, (long)ta.refs, (long)bs.refs);
+    }
+
+    /* 3f. MFCreateSourceReaderFromMediaSource on Titania media source: url & bs must not leak on attrs SEH unwind */
+    {
+        void *sr = NULL;
+        HRESULT rhr = pCreateRes(&sr);
+        CHECK(SUCCEEDED(rhr) && sr != NULL, "H12M-2-SIB1 MFCreateSourceResolver: hr=%#lx", (unsigned long)rhr);
+        if (sr) {
+            TestByteStream bs = { g_tbs_vtbl, 1, 0, 0, 0, 0, 0, 0, g_min_wav, (ULONG)sizeof(g_min_wav), 0 };
+            DWORD obj_type = 0;
+            IUnknown *ms = NULL;
+            PFN_SRCreateObjFromBS pFromBS = (PFN_SRCreateObjFromBS)SLOT(sr, 4);
+            rhr = pFromBS(sr, &bs, L"test.wav", 1 /* MF_RESOLUTION_MEDIASOURCE */, NULL, &obj_type, &ms);
+            CHECK(SUCCEEDED(rhr) && ms != NULL, "H12M-2-SIB1 CreateObjectFromByteStream(wav): hr=%#lx", (unsigned long)rhr);
+            if (ms) {
+                LONG refs_before = bs.refs;
+                TestAttrs ta = { g_ta_vtbl, 1, 0, 0, 1 };
+                void *reader = NULL;
+                g_veh_code = 0;
+                g_veh_armed = 1;
+                if (setjmp(g_veh_jmp) == 0) {
+                    pCreateMS(ms, &ta, &reader);
+                }
+                g_veh_armed = 0;
+                CHECK(g_veh_code == TEST_SEH_CODE && bs.refs == refs_before && ta.addref_calls == 1 && ta.refs == 1 && reader == NULL,
+                      "H12M-2-SIB1 MFCreateSourceReaderFromMediaSource unwind: code=%#lx bs_refs=%ld/%ld ta(ar=%ld,refs=%ld)",
+                      (unsigned long)g_veh_code, (long)bs.refs, (long)refs_before, (long)ta.addref_calls, (long)ta.refs);
+                REL(ms);
+            }
+            REL(sr);
+            CHECK(bs.refs == 1, "H12M-2-SIB1 wav bs final refs=%ld", (long)bs.refs);
+        }
     }
 
     pShutdown();
@@ -610,10 +699,14 @@ int main(int argc, char **argv)
     g_veh_tid = GetCurrentThreadId();
     PVOID vh = AddVectoredExceptionHandler(1, test_veh);
 
-    if (!only || !strcmp(only, "h13c3")) test_h13c3_sib();
-    if (!only || !strcmp(only, "h13e4")) test_h13e4_sib();
-    if (!only || !strcmp(only, "h12m2")) test_h12m2_sib1();
-    if (!only || !strcmp(only, "h13u3")) test_h13u3_sib();
+    if (only && !strcmp(only, "wav")) {
+        test_h12m2_wav_child();
+    } else {
+        if (!only || !strcmp(only, "h13c3")) test_h13c3_sib();
+        if (!only || !strcmp(only, "h13e4")) test_h13e4_sib();
+        if (!only || !strcmp(only, "h12m2")) test_h12m2_sib1();
+        if (!only || !strcmp(only, "h13u3")) test_h13u3_sib();
+    }
 
     if (vh) RemoveVectoredExceptionHandler(vh);
     if (g_fail) {

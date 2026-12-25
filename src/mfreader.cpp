@@ -1012,7 +1012,7 @@ public:
         native_->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
         native_->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, 1);
         native_->CopyAllItems(current_);
-        if (bs) { bs_ = bs; bs_->AddRef(); }
+        if (bs) { { tt::AppCall app; bs->AddRef(); } bs_ = bs; }
         return true;
     }
     bool match_stream(DWORD idx) const { return idx == 0 || idx == FIRST_AUDIO; }
@@ -2624,10 +2624,10 @@ static WINAPI HRESULT tt_MFCreateSourceReaderFromMediaSource(tt::IUnknown *sourc
         *out = static_cast<IMFSourceReader_ *>(r);
         return S_OK;
     }
-    HRESULT hr = create_reader(url ? url : "", bs, attrs, out);
-    free(url);
-    if (bs) bs->Release();
-    return hr;
+    tt::CallRefs refs;
+    if (url) refs.hold(url, free);
+    if (bs) refs.hold(bs, [](void *p) { tt::com_release_safe((IMFByteStream_ *)p); });
+    return create_reader(url ? url : "", bs, attrs, out);
 }
 
 TT_EXPORTS("mfreadwrite", mfreadwrite,
