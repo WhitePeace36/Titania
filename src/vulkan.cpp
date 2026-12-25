@@ -4921,6 +4921,7 @@ static __attribute__((noinline, cold)) void wsi_extent_cache_fill(VkSwapchainKHR
 /* wsi_ext_cache for sc, filled again when it holds another chain or the chains changed; false: no chain of ours */
 static inline bool wsi_cache_of(VkSwapchainKHR sc)
 {
+    if (!sc) return false;
     if (__builtin_expect(wsi_ext_cache.sc != sc || wsi_ext_cache.gen != __atomic_load_n(&wsi_chains_gen, __ATOMIC_ACQUIRE), 0))
         wsi_extent_cache_fill(sc, VK_NULL_HANDLE);
     return wsi_ext_cache.slot >= 0;
@@ -5300,8 +5301,9 @@ static VkResult wsi_swapchain_time_domains(VkDevice dev, VkSwapchainKHR s, VkSwa
             tt::ScopedLock l(wsi_lock);
             for (auto &c : wsi_chains)
                 if (c.sc == s && c.dev == dev) {
-                    if (!c.has_qpc_dom || c.qpc_dom_id != ids[i]) __atomic_add_fetch(&wsi_chains_gen, 1, __ATOMIC_RELEASE);   /* wsi_ext_cache holds them */
+                    bool changed = !c.has_qpc_dom || c.qpc_dom_id != ids[i];
                     c.has_qpc_dom = true; c.qpc_dom_id = ids[i];
+                    if (changed) __atomic_add_fetch(&wsi_chains_gen, 1, __ATOMIC_RELEASE);   /* wsi_ext_cache holds them */
                     break;
                 }
         }

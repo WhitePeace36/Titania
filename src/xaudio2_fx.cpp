@@ -784,7 +784,8 @@ double sqrtd(double v) { return _mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_
 void sincos_(float x, float *s, float *c)
 {
     double q = x * 0.63661977236758134, aq = q < 0 ? -q : q;   /* quadrants: x / (pi / 2) */
-    int k = aq < 1e9 ? (int)(q + (q < 0 ? -0.5 : 0.5)) : 0;    /* NaN and infinities stay NaN below */
+    if (__builtin_expect(!(aq < 1e9), 0)) { *s = sinf(x); *c = cosf(x); return; }   /* NaN, infinities, no audio angle */
+    int k = (int)(q + (q < 0 ? -0.5 : 0.5));
     double r = (x - k * 1.5707963267948966) - k * 6.123233995736766e-17, r2 = r * r;
     double sn = r * (1 + r2 * (-1.0 / 6 + r2 * (1.0 / 120 + r2 * (-1.0 / 5040 + r2 * (1.0 / 362880 + r2 * (-1.0 / 39916800))))));
     double cs = 1 + r2 * (-0.5 + r2 * (1.0 / 24 + r2 * (-1.0 / 720 + r2 * (1.0 / 40320 + r2 * (-1.0 / 3628800 + r2 * (1.0 / 479001600))))));
@@ -807,7 +808,7 @@ double atan_pos(double t)
 float atan2_(double y, double x)
 {
     double ay = y < 0 ? -y : y, ax = x < 0 ? -x : x;
-    double a = ax == 0 && ay == 0 ? 0 : atan_pos(ay / ax);
+    double a = ax == ay ? (ax == 0 ? 0 : 0.7853981633974483) : atan_pos(ay / ax);   /* (inf, inf): pi/4 */
     if (__builtin_signbit(x)) a = 3.141592653589793 - a;
     return (float)(__builtin_signbit(y) ? -a : a);
 }

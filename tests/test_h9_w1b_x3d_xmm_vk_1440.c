@@ -92,9 +92,9 @@ static void test_x3d_accuracy(void)
     CHECK(worst < 2e-5, "H9A-11: emitter angle off by %g", worst);
 
     /* channels of a multichannel emitter on a circle (sin/cos of any azimuth, wrapped) */
-    static const float az[][2] = { { 0.3f, -0.5f }, { 0.3f + 6.2831853f, -0.5f - 12.566371f }, { 628.5f, -0.1f } };
+    static const float az[][2] = { { 0.3f, -0.5f }, { 0.3f + 6.2831853f, -0.5f - 12.566371f }, { 628.5f, -0.1f }, { 2000000256.0f, -2999999232.0f } };   /* wrapped into the front arc */
     worst = 0;
-    for (int k = 0; k < 3; k++) {
+    for (int k = 0; k < 4; k++) {   /* (review: beyond 1e9 quadrants the polynomial overflowed) */
         float azk[2] = { az[k][0], az[k][1] };
         x3d_emitter(&e, 0, 0, 0);
         e.ChannelCount = 2;
@@ -109,8 +109,13 @@ static void test_x3d_accuracy(void)
             if (er > worst) worst = er;
         }
     }
-    dsp.SrcChannelCount = 1;
     CHECK(worst < 1e-5, "H9A-11: channel azimuths off by %g", worst);
+    /* an infinite azimuth: sin/cos NaN, the channel is spread over both speakers (review: it was +-inf, then panned) */
+    float azi[2] = { INFINITY, 0.3f };
+    e.pChannelAzimuths = azi;
+    calc(h2, &lis, &e, X3DAUDIO_CALCULATE_MATRIX, &dsp);
+    CHECK(fabsf(mat[0] - 0.70710678f) < 1e-6f && fabsf(mat[2] - 0.70710678f) < 1e-6f, "H9A-11: infinite azimuth %g %g", mat[0], mat[2]);
+    dsp.SrcChannelCount = 1;
 
     /* the program's curves, between their points */
     X3DAUDIO_DISTANCE_CURVE_POINT vp[3] = { { 0, 1 }, { 1, 0.5f }, { 2, 0.25f } }, lp[2] = { { 0, 0.2f }, { 4, 0.6f } };

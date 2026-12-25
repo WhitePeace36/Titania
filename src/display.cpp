@@ -1211,11 +1211,14 @@ void tt_display_primary_luid(DWORD *low, LONG *high)
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     uint64_t topo = (uint64_t)tt_user_monitor_topology() + 1;
     if (__builtin_expect(__atomic_load_n(&luid_topo, __ATOMIC_ACQUIRE) != topo, 0)) {
-        tt_display_adapter a;
-        tt_display_adapter_info(&a);
-        tt::ScopedLock l(mu);
-        __atomic_store_n(&luid, (uint64_t)a.luid_low | (uint64_t)(uint32_t)a.luid_high << 32, __ATOMIC_RELAXED);
-        __atomic_store_n(&luid_topo, topo, __ATOMIC_RELEASE);
+        tt::ScopedLock l(mu);   /* one looks up at a time, for the topology of now: a slow one cannot store an older LUID */
+        topo = (uint64_t)tt_user_monitor_topology() + 1;
+        if (luid_topo != topo) {
+            tt_display_adapter a;
+            tt_display_adapter_info(&a);
+            __atomic_store_n(&luid, (uint64_t)a.luid_low | (uint64_t)(uint32_t)a.luid_high << 32, __ATOMIC_RELAXED);
+            __atomic_store_n(&luid_topo, topo, __ATOMIC_RELEASE);
+        }
     }
     uint64_t v = __atomic_load_n(&luid, __ATOMIC_RELAXED);
     *low = (DWORD)v;

@@ -103,7 +103,7 @@ static WINAPI HRESULT tt_DCompositionGetStatistics(uint64_t id, FrameStats *stat
     const UINT64 start = (UINT64)(f.start + bias) / 100, period = (UINT64)f.period / 100;
     FrameStats s = { start, start + period, period };
     memcpy(stats, &s, sizeof s);
-    TargetId t = target_of(0);
+    TargetId t = fill ? target_of(0) : TargetId{};
     for (UINT i = 0; i < fill; i++) { t.source = t.target = i; t.unique = i + 1; memcpy(targets + i, &t, sizeof t); }
     if (total) memcpy(total, &mons, sizeof mons);
     return S_OK;

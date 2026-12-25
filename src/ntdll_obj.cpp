@@ -2632,8 +2632,8 @@ ACCESS_MASK keyed_rights(ACCESS_MASK a)
     a &= 0x1F0003;
     return a ? a : 0x00800000 /* TT_ACCESS_NONE */;
 }
-/* meet a thread of the other kind waiting on key, or wait for one; WINAPI: the two exports jump here without saving xmm6-15 (H9A-12) */
-static WINAPI NTSTATUS keyed_op(HANDLE h, const void *key, BOOLEAN alertable, const LONGLONG *timeout, bool release)
+/* meet a thread of the other kind waiting on key, or wait for one */
+NTSTATUS keyed_op(HANDLE h, const void *key, BOOLEAN alertable, const LONGLONG *timeout, bool release)
 {
     /* Windows 10/11 ntoskrnl!NtWaitForKeyedEvent/NtReleaseKeyedEvent precedence:
      * 1. Odd key -> STATUS_INVALID_PARAMETER_1

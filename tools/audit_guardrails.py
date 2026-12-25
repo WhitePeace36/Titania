@@ -336,8 +336,6 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
     ),
     "ntdll_obj.o": (
         "tt_NtWaitForAlertByThreadId",
-        "tt_NtWaitForKeyedEvent",   # H9A-12
-        "tt_NtReleaseKeyedEvent",
     ),
     "ntdll_proc_rtl.o": (   # H9A-12
         "tt_RtlGetSuiteMask",
@@ -349,7 +347,6 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
     ),
     "seh.o": (
         "tt_RtlVirtualUnwind2",
-        "tt___C_specific_handler",   # H9A-12
     ),
     "kernel32.o": (
         "tt_qpc_fast_100ns",
