@@ -16,6 +16,8 @@
 #include "util/stdcall_takes.h"
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
+#include "util/com_slots.h"
+#include "util/guest_copy.h"
 #include "util/com_box.h"
 #include "util/call_refs.h"
 #include "util/stream_copy.h"
@@ -1363,34 +1365,50 @@ struct SyncCompletedWaiter final : IAsyncCompletedHandler_ {
     }
 };
 
+static void sh_com_rel(void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
+
 template <class OpT>
 HRESULT wait_winrt_op(OpT *op)
 {
+    constexpr size_t put_completed_slot = std::is_same_v<OpT, IAsyncOpBool_> ? 6u : 8u;
+    if (!op || !tt_probe_com_slots(op, {})) return (HRESULT)0x8000FFFF;
+    tt::CallRefs refs;
     void *ai_p = nullptr;
     int st = ASYNC_COMPLETED_;
     HRESULT err_code = S_OK;
-    if (op->QueryInterface(IID_IAsyncInfo, &ai_p) >= 0 && ai_p) {
+    HRESULT qhr = E_NOINTERFACE;
+    { tt::AppCall app; qhr = op->QueryInterface(IID_IAsyncInfo, &ai_p); }
+    if (qhr >= 0 && ai_p) {
+        refs.hold(ai_p, sh_com_rel);
+        if (!tt_probe_com_slots(ai_p, { 7 })) return (HRESULT)0x8000FFFF;
         auto *ai = static_cast<IAsyncInfo_ *>(ai_p);
-        ai->get_Status(&st);
+        { tt::AppCall app; ai->get_Status(&st); }
         if (st == ASYNC_STARTED_) {
+            if (!tt_probe_com_slots(op, { put_completed_slot })) return (HRESULT)0x8000FFFF;
             HANDLE ev = K32(CreateEventW, HANDLE, void *, BOOL, BOOL, const WCHAR *)(nullptr, TRUE, FALSE, nullptr);
             if (ev) {
                 auto *waiter = new (std::nothrow) SyncCompletedWaiter(ev);
                 if (!waiter) {
                     K32(CloseHandle, BOOL, HANDLE)(ev);
-                    ai->Release();
                     return E_OUTOFMEMORY;
                 }
-                if (op->put_Completed(waiter) >= 0) {
+                refs.hold(waiter);
+                HRESULT phr = E_FAIL;
+                { tt::AppCall app; phr = op->put_Completed(waiter); }
+                if (phr >= 0) {
                     K32(WaitForSingleObject, DWORD, HANDLE, DWORD)(ev, 30000u);
                     st = waiter->status.load(std::memory_order_acquire);
                 }
-                waiter->Release();
+                refs.undo(waiter);
             }
-            ai->get_Status(&st);
+            if (!tt_probe_com_slots(ai, { 7 })) return (HRESULT)0x8000FFFF;
+            { tt::AppCall app; ai->get_Status(&st); }
         }
-        if (st == ASYNC_ERROR_) ai->get_ErrorCode(&err_code);
-        ai->Release();
+        if (st == ASYNC_ERROR_) {
+            if (!tt_probe_com_slots(ai, { 8 })) return (HRESULT)0x8000FFFF;
+            { tt::AppCall app; ai->get_ErrorCode(&err_code); }
+        }
+        refs.undo(ai_p);
     }
     if (st == ASYNC_ERROR_) return err_code < 0 ? err_code : E_FAIL;
     if (st == ASYNC_CANCELED_) return (HRESULT)0x800704C7 /* E_ABORT / ERROR_CANCELLED */;
@@ -1411,12 +1429,12 @@ struct StreamOverRas final : IStream_ {
     IRandomAccessStream_ *ras;
     const void *origin;   /* the ras of the first of these clones, all on the same bytes: only compared (a chance match costs seeks) */
 
+    /* Adopts caller's already-owned reference to r (no guest AddRef inside new). */
     explicit StreamOverRas(IRandomAccessStream_ *r, const void *from = nullptr) : ras(r), origin(from ? from : r)
     {
         g_over_ras_vtbl.store(*(void **)static_cast<IStream_ *>(this), std::memory_order_relaxed);
-        if (ras) { tt::AppCall app; ras->AddRef(); }
     }
-    ~StreamOverRas() { if (ras && tt_probe_com_iface(ras, 3, true)) { tt::AppCall app; ras->Release(); } }
+    ~StreamOverRas() { tt::com_release_safe(ras); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1446,44 +1464,74 @@ struct StreamOverRas final : IStream_ {
         }
         if (cb && (!pv || !tt_mem_writable(pv, cb))) return STG_E_INVALIDPOINTER_;
         if (!cb) return S_OK;
+        if (!tt_probe_com_slots(ras, {})) return (HRESULT)0x8000FFFF;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         void *in_p = nullptr;
-        HRESULT hr = ras->QueryInterface(IID_IInputStream, &in_p);
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = ras->QueryInterface(IID_IInputStream, &in_p); }
         if (hr < 0 || !in_p) return hr < 0 ? hr : E_NOINTERFACE;
+        refs.hold(in_p, sh_com_rel);
         auto *inp = static_cast<IInputStream_ *>(in_p);
         ULONG total = 0;
         while (total < cb) {
+            if (!tt_probe_com_slots(inp, { 6 })) { hr = (HRESULT)0x8000FFFF; break; }
             uint32_t step = (uint32_t)std::min<ULONG>(cb - total, 65536u);
             auto *buf = new (std::nothrow) MemWinRtBuffer(step);
             if (!buf) { hr = E_OUTOFMEMORY; break; }
+            refs.hold(buf);
             IAsyncOpProgBuf_ *op = nullptr;
-            hr = inp->ReadAsync(buf, step, 0, &op);
-            if (hr < 0 || !op) { buf->Release(); break; }
+            { tt::AppCall app; hr = inp->ReadAsync(buf, step, 0, &op); }
+            if (hr < 0 || !op) { refs.undo(buf); break; }
+            refs.hold(op, sh_com_rel);
             hr = wait_winrt_op(op);
             IBuffer_ *res = nullptr;
-            if (hr >= 0) hr = op->GetResults(&res);
-            op->Release();
+            if (hr >= 0) {
+                if (!tt_probe_com_slots(op, { 10 })) hr = (HRESULT)0x8000FFFF;
+                else { tt::AppCall app; hr = op->GetResults(&res); }
+            }
+            if (hr >= 0 && res) refs.hold(res, sh_com_rel);
+            refs.undo(op);
             uint32_t got = 0;
             if (hr >= 0 && res) {
-                res->get_Length(&got);
-                if (got > step) got = step;
-                if (got > 0) {
-                    void *ba_p = nullptr;
-                    BYTE *src = nullptr;
-                    if (res->QueryInterface(IID_IBufferByteAccess, &ba_p) >= 0 && ba_p) {
-                        if (static_cast<IBufferByteAccess_ *>(ba_p)->Buffer(&src) >= 0 && src && tt_mem_readable(src, got))
-                            memcpy((BYTE *)pv + total, src, got);
-                        static_cast<tt::IUnknown *>(ba_p)->Release();
+                if (!tt_probe_com_slots(res, { 7 })) {
+                    hr = (HRESULT)0x8000FFFF;
+                } else {
+                    HRESULT lhr = S_OK;
+                    { tt::AppCall app; lhr = res->get_Length(&got); }
+                    if (lhr < 0) got = 0;
+                    if (got > step) got = step;
+                    if (got > 0) {
+                        void *ba_p = nullptr;
+                        BYTE *src = nullptr;
+                        HRESULT qhr = E_NOINTERFACE;
+                        if (!tt_probe_com_slots(res, {})) hr = (HRESULT)0x8000FFFF;
+                        else { tt::AppCall app; qhr = res->QueryInterface(IID_IBufferByteAccess, &ba_p); }
+                        if (hr >= 0 && qhr >= 0 && ba_p) {
+                            refs.hold(ba_p, sh_com_rel);
+                            if (!tt_probe_com_slots(ba_p, { 3 })) {
+                                hr = (HRESULT)0x8000FFFF;
+                            } else {
+                                HRESULT bhr = E_FAIL;
+                                { tt::AppCall app; bhr = static_cast<IBufferByteAccess_ *>(ba_p)->Buffer(&src); }
+                                if (bhr >= 0 && src && tt_mem_readable(src, got)) {
+                                    if (!tt_poke_copy((BYTE *)pv + total, src, got)) hr = STG_E_INVALIDPOINTER_;
+                                }
+                            }
+                            refs.undo(ba_p);
+                        }
                     }
                 }
-                res->Release();
+                refs.undo(res);
             }
-            buf->Release();
+            refs.undo(buf);
             if (hr < 0 || got == 0) break;
             total += got;
             if (got < step) break;
         }
-        inp->Release();
-        if (pcbRead) *pcbRead = total;
+        refs.undo(in_p);
+        if (pcbRead && !tt_poke(pcbRead, total)) return STG_E_INVALIDPOINTER_;
         if (hr < 0) return hr;
         return total < cb ? S_FALSE : S_OK;
     }
@@ -1496,31 +1544,48 @@ struct StreamOverRas final : IStream_ {
         }
         if (cb && (!pv || !tt_mem_readable(pv, cb))) return STG_E_INVALIDPOINTER_;
         if (!cb) return S_OK;
+        if (!tt_probe_com_slots(ras, {})) return (HRESULT)0x8000FFFF;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         void *out_p = nullptr;
-        HRESULT hr = ras->QueryInterface(IID_IOutputStream, &out_p);
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = ras->QueryInterface(IID_IOutputStream, &out_p); }
         if (hr < 0 || !out_p) return hr < 0 ? hr : E_NOINTERFACE;
+        refs.hold(out_p, sh_com_rel);
         auto *outp = static_cast<IOutputStream_ *>(out_p);
         ULONG total = 0;
         while (total < cb) {
+            if (!tt_probe_com_slots(outp, { 6 })) { hr = (HRESULT)0x8000FFFF; break; }
             uint32_t step = (uint32_t)std::min<ULONG>(cb - total, 65536u);
             auto *buf = new (std::nothrow) MemWinRtBuffer(step);
             if (!buf) { hr = E_OUTOFMEMORY; break; }
-            memcpy(buf->data.data(), (const BYTE *)pv + total, step);
+            refs.hold(buf);
+            if (!tt_peek_copy(buf->data.data(), (const BYTE *)pv + total, step)) {
+                hr = STG_E_INVALIDPOINTER_;
+                refs.undo(buf);
+                break;
+            }
             buf->len = step;
             IAsyncOpProgU32_ *op = nullptr;
-            hr = outp->WriteAsync(buf, &op);
-            buf->Release();
+            { tt::AppCall app; hr = outp->WriteAsync(buf, &op); }
+            if (hr >= 0 && op) refs.hold(op, sh_com_rel);
+            refs.undo(buf);
             if (hr < 0 || !op) break;
             hr = wait_winrt_op(op);
             uint32_t wr = 0;
-            if (hr >= 0) hr = op->GetResults(&wr);
-            op->Release();
+            if (hr >= 0) {
+                if (!tt_probe_com_slots(op, { 10 })) hr = (HRESULT)0x8000FFFF;
+                else { tt::AppCall app; hr = op->GetResults(&wr); }
+            }
+            refs.undo(op);
             if (hr < 0) break;
+            if (wr > step) wr = step;
             total += wr;
             if (wr < step) break;
         }
-        outp->Release();
-        if (pcbWritten) *pcbWritten = total;
+        refs.undo(out_p);
+        if (pcbWritten && !tt_poke(pcbWritten, total)) return STG_E_INVALIDPOINTER_;
         return hr < 0 ? hr : S_OK;
     }
 
@@ -1528,21 +1593,46 @@ struct StreamOverRas final : IStream_ {
     {
         if (plibNewPosition && !tt_mem_writable(plibNewPosition, sizeof(uint64_t)))
             return STG_E_INVALIDPOINTER_;
+        if (dwOrigin > 2u) return STG_E_INVALIDFUNCTION_;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         uint64_t base_u = 0;
-        if (dwOrigin == 0) base_u = 0;
-        else if (dwOrigin == 1) { HRESULT hr = ras->get_Position(&base_u); if (hr < 0) return hr; }
-        else if (dwOrigin == 2) { HRESULT hr = ras->get_Size(&base_u); if (hr < 0) return hr; }
-        else return STG_E_INVALIDFUNCTION_;
+        if (dwOrigin == 1) {
+            if (!tt_probe_com_slots(ras, { 10 })) return (HRESULT)0x8000FFFF;
+            HRESULT hr = E_FAIL;
+            { tt::AppCall app; hr = ras->get_Position(&base_u); }
+            if (hr < 0) return hr;
+        } else if (dwOrigin == 2) {
+            if (!tt_probe_com_slots(ras, { 6 })) return (HRESULT)0x8000FFFF;
+            HRESULT hr = E_FAIL;
+            { tt::AppCall app; hr = ras->get_Size(&base_u); }
+            if (hr < 0) return hr;
+        }
         if (base_u > (uint64_t)INT64_MAX) return STG_E_INVALIDFUNCTION_;
         int64_t target = 0;
         if (__builtin_add_overflow((int64_t)base_u, dlibMove, &target) || target < 0)
             return STG_E_INVALIDFUNCTION_;
-        HRESULT hr = ras->Seek((uint64_t)target);
-        if (hr >= 0 && plibNewPosition) *plibNewPosition = (uint64_t)target;
+        if (!tt_probe_com_slots(ras, { 11 })) return (HRESULT)0x8000FFFF;
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = ras->Seek((uint64_t)target); }
+        if (hr >= 0 && plibNewPosition) {
+            uint64_t pos = (uint64_t)target;
+            if (!tt_poke_copy(plibNewPosition, &pos, sizeof pos)) return STG_E_INVALIDPOINTER_;
+        }
         return hr;
     }
 
-    HRESULT WINAPI SetSize(uint64_t libNewSize) override { return ras->put_Size(libNewSize); }
+    HRESULT WINAPI SetSize(uint64_t libNewSize) override
+    {
+        if (!tt_probe_com_slots(ras, { 7 })) return (HRESULT)0x8000FFFF;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = ras->put_Size(libNewSize); }
+        return hr;
+    }
 
     HRESULT WINAPI CopyTo(IStream_ *pstm, uint64_t cb, uint64_t *pcbRead, uint64_t *pcbWritten) override
     {
@@ -1558,15 +1648,26 @@ struct StreamOverRas final : IStream_ {
         const bool inside = to && to->origin == origin;
         bool twin = false;   /* another class of stream, or one over the program's own clone of ras, on the same bytes */
         if (!inside) if (IStream_ *mine = tt_stream_inside(this)) {
+            refs.hold(mine, sh_com_rel);
             IStream_ *its = tt_stream_inside(pstm);
+            if (its) refs.hold(its, sh_com_rel);
             twin = tt_same_memory(mine, its ? its : pstm);
-            { tt::AppCall app; mine->Release(); if (its) its->Release(); }
+            if (its) refs.undo(its);
+            refs.undo(mine);
         }
         if (inside && to->ras == ras) {   /* moves behind both the bytes read and those written, but changes none (Win11 26100) */
             uint64_t at = 0, end = 0;
-            if ((hr = ras->get_Position(&at)) >= 0 && (hr = ras->get_Size(&end)) >= 0) {
-                cb = std::min(cb, end > at ? end - at : 0);
-                if ((hr = ras->Seek(at + 2 * cb)) >= 0) total_rd = total_wr = cb;
+            if (!tt_probe_com_slots(ras, { 6, 10, 11 })) {
+                hr = (HRESULT)0x8000FFFF;
+            } else {
+                { tt::AppCall app; hr = ras->get_Position(&at); }
+                if (hr >= 0) { tt::AppCall app; hr = ras->get_Size(&end); }
+                if (hr >= 0) {
+                    cb = std::min(cb, end > at ? end - at : 0);
+                    if (!tt_probe_com_slots(ras, { 11 })) hr = (HRESULT)0x8000FFFF;
+                    else { tt::AppCall app; hr = ras->Seek(at + 2 * cb); }
+                    if (hr >= 0) total_rd = total_wr = cb;
+                }
             }
         } else if (inside || twin) hr = tt_copy_in_stream<IStream_>(this, pstm, cb, &total_rd, &total_wr);
         while (!inside && !twin && total_rd < cb) {
@@ -1575,26 +1676,37 @@ struct StreamOverRas final : IStream_ {
             hr = Read(tmp, want, &got);
             if (hr < 0 || got == 0) break;
             total_rd += got;
-            hr = pstm->Write(tmp, got, &wr);
+            if (!tt_probe_com_slots(pstm, { 4 })) { hr = (HRESULT)0x8000FFFF; break; }
+            { tt::AppCall app; hr = pstm->Write(tmp, got, &wr); }
             total_wr += wr;
             if (hr < 0 || wr < got) break;
         }
-        if (pcbRead) *pcbRead = total_rd;
-        if (pcbWritten) *pcbWritten = total_wr;
+        if (pcbRead && !tt_poke_copy(pcbRead, &total_rd, sizeof total_rd)) return STG_E_INVALIDPOINTER_;
+        if (pcbWritten && !tt_poke_copy(pcbWritten, &total_wr, sizeof total_wr)) return STG_E_INVALIDPOINTER_;
         return hr < 0 ? hr : S_OK;
     }
 
     HRESULT WINAPI Commit(DWORD) override
     {
+        if (!tt_probe_com_slots(ras, {})) return (HRESULT)0x8000FFFF;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         void *out_p = nullptr;
-        if (ras->QueryInterface(IID_IOutputStream, &out_p) < 0 || !out_p) return S_OK;
+        HRESULT qhr = E_NOINTERFACE;
+        { tt::AppCall app; qhr = ras->QueryInterface(IID_IOutputStream, &out_p); }
+        if (qhr < 0 || !out_p) return S_OK;
+        refs.hold(out_p, sh_com_rel);
+        if (!tt_probe_com_slots(out_p, { 7 })) return (HRESULT)0x8000FFFF;
         auto *outp = static_cast<IOutputStream_ *>(out_p);
         IAsyncOpBool_ *op = nullptr;
-        HRESULT hr = outp->FlushAsync(&op);
-        outp->Release();
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = outp->FlushAsync(&op); }
+        if (hr >= 0 && op) refs.hold(op, sh_com_rel);
+        refs.undo(out_p);
         if (hr >= 0 && op) {
             hr = wait_winrt_op(op);
-            op->Release();
+            refs.undo(op);
         }
         return hr;
     }
@@ -1605,18 +1717,26 @@ struct StreamOverRas final : IStream_ {
     HRESULT WINAPI Stat(STATSTG_ *st, DWORD) override
     {
         if (!st || !tt_mem_writable(st, sizeof(STATSTG_))) return STG_E_INVALIDPOINTER_;
-        memset(st, 0, sizeof(STATSTG_));
-        st->type = 2 /* STGTY_STREAM */;
+        if (!tt_probe_com_slots(ras, { 6 })) return (HRESULT)0x8000FFFF;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
+        STATSTG_ local = {};
+        local.type = 2 /* STGTY_STREAM */;
         uint64_t sz = 0;
-        HRESULT hr = ras->get_Size(&sz);
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = ras->get_Size(&sz); }
         if (hr < 0) return hr;
-        st->cbSize = sz;
+        local.cbSize = sz;
         BYTE cr = 1, cw = 0;
-        ras->get_CanRead(&cr);
-        ras->get_CanWrite(&cw);
-        if (cr && cw) st->grfMode = 2u /* STGM_READWRITE */;
-        else if (cw) st->grfMode = 1u /* STGM_WRITE */;
-        else st->grfMode = 0u /* STGM_READ */;
+        if (!tt_probe_com_slots(ras, { 13 })) return (HRESULT)0x8000FFFF;
+        { tt::AppCall app; ras->get_CanRead(&cr); }
+        if (!tt_probe_com_slots(ras, { 14 })) return (HRESULT)0x8000FFFF;
+        { tt::AppCall app; ras->get_CanWrite(&cw); }
+        if (cr && cw) local.grfMode = 2u /* STGM_READWRITE */;
+        else if (cw) local.grfMode = 1u /* STGM_WRITE */;
+        else local.grfMode = 0u /* STGM_READ */;
+        if (!tt_poke_copy(st, &local, sizeof local)) return STG_E_INVALIDPOINTER_;
         return S_OK;
     }
 
@@ -1624,12 +1744,24 @@ struct StreamOverRas final : IStream_ {
     {
         if (!ppstm || !tt_mem_writable(ppstm, sizeof(void *))) return STG_E_INVALIDPOINTER_;
         *ppstm = nullptr;
+        if (!tt_probe_com_slots(ras, { 12 })) return (HRESULT)0x8000FFFF;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         IRandomAccessStream_ *cloned = nullptr;
-        HRESULT hr = ras->CloneStream(&cloned);
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = ras->CloneStream(&cloned); }
         if (hr < 0 || !cloned) return hr < 0 ? hr : E_FAIL;
-        *ppstm = new (std::nothrow) StreamOverRas(cloned, origin);
-        cloned->Release();
-        return *ppstm ? S_OK : E_OUTOFMEMORY;
+        refs.hold(cloned, sh_com_rel);
+        if (!tt_probe_com_iface(cloned, 15, true)) return (HRESULT)0x8000FFFF;
+        auto *s = new (std::nothrow) StreamOverRas(cloned, origin);
+        if (!s) return E_OUTOFMEMORY;
+        refs.give(cloned);
+        if (!tt_poke_copy(ppstm, &s, sizeof s)) {
+            s->Release();
+            return STG_E_INVALIDPOINTER_;
+        }
+        return S_OK;
     }
 };
 
@@ -1836,32 +1968,34 @@ static WINAPI HRESULT tt_CreateStreamOverRandomAccessStream(tt::IUnknown *ras, c
     *ppv = nullptr;
     if (!ras) return E_INVALIDARG;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+    GUID iid;
+    memcpy(&iid, riid, sizeof iid);
 
     RandomAccessStreamObj *own = find_own_ras(ras);
     if (own) {
         IStream_ *stm = own->acquire_stream();
         own->Release();
         if (!stm) return RO_E_CLOSED_;
-        if (!tt_probe_com_iface(stm, 3, true)) return (HRESULT)0x8000FFFF;
+        if (!tt_probe_com_slots(stm, {})) { tt::com_release_safe(stm); return (HRESULT)0x8000FFFF; }
+        tt::CallRefs refs;
+        refs.hold(stm, sh_com_rel);
         HRESULT hr = E_FAIL;
-        { tt::AppCall app; hr = stm->QueryInterface(*riid, ppv); }
-        { tt::AppCall app; stm->Release(); }
+        { tt::AppCall app; hr = stm->QueryInterface(iid, ppv); }
         return hr;
     }
     /* Wrap any external/guest IRandomAccessStream in a real IStream adapter */
-    if (!tt_probe_com_iface(ras, 3, true)) return E_INVALIDARG;
+    if (!tt_probe_com_slots(ras, {})) return E_INVALIDARG;
+    tt::CallRefs refs;
     void *ras_p = nullptr;
     HRESULT hr = E_FAIL;
     { tt::AppCall app; hr = ras->QueryInterface(IID_IRandomAccessStream, &ras_p); }
     if (hr < 0 || !ras_p) return E_NOINTERFACE;
-    if (!tt_probe_com_iface(ras_p, 15, true)) {
-        if (tt_probe_com_iface(ras_p, 3, true)) { tt::AppCall app; static_cast<tt::IUnknown *>(ras_p)->Release(); }
-        return (HRESULT)0x8000FFFF;
-    }
+    refs.hold(ras_p, sh_com_rel);
+    if (!tt_probe_com_iface(ras_p, 15, true)) return (HRESULT)0x8000FFFF;
     auto *adapter = new (std::nothrow) StreamOverRas(static_cast<IRandomAccessStream_ *>(ras_p));
-    { tt::AppCall app; static_cast<tt::IUnknown *>(ras_p)->Release(); }
     if (!adapter) return E_OUTOFMEMORY;
-    hr = adapter->QueryInterface(*riid, ppv);
+    refs.give(ras_p);
+    hr = adapter->QueryInterface(iid, ppv);
     adapter->Release();
     return hr;
 }

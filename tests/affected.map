@@ -13311,3 +13311,7 @@ src/video_device_handles.cpp         ^test_h12_w5a_gaming_1440\b
 src/d3d10.cpp                        ^test_h12_w5a_gaming_1440\b
 src/etw.cpp                          ^test_h12_w5a_gaming_1440\b
 tests/test_h12_w5a_gaming_1440.c     ^test_h12_w5a_gaming_1440\b
+# test_h12_w5b2_shcore_1440: Hunt-12 Wave 5B2 (H12T-10, H11S-1-P4)
+src/shcore_ext.cpp                   ^test_h12_w5b2_shcore_1440\b
+src/security_objects.cpp             ^test_h12_w5b2_shcore_1440\b
+tests/test_h12_w5b2_shcore_1440.c    ^test_h12_w5b2_shcore_1440\b

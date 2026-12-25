@@ -2,6 +2,7 @@
 #include "security_internal.h"
 #include "console_session.h"
 #include "util/base64.h"
+#include "util/guest_copy.h"
 #include "util/guest_raise.h"
 #include "util/handle_rights.h"
 #include "ktm_internal.h"
@@ -659,9 +660,7 @@ static DWORD kobj_store(tt_object *o, DWORD what, const SD_ *sd, HANDLE pseudo_h
 struct SA_ { DWORD nLength; SD_ *sd; BOOL inherit; };
 static bool sa_read(const void *sa, SA_ &snap)
 {
-    if (!tt_mem_readable(sa, sizeof(SA_))) return false;
-    tt_read_once(snap, sa);
-    return true;
+    return sa && tt_peek_copy(&snap, sa, sizeof snap);
 }
 /* true when sa names a custom descriptor, or became unreadable (creation_sd then fails closed to empty DACL) */
 static bool sa_has_sd(const void *sa)
