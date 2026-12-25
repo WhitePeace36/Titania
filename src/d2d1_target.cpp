@@ -3412,9 +3412,9 @@ Bitmap *RT::image_tile(const BrushCore &c, const Mat &m, Mat *to_brush)
 
 HRESULT WINAPI DCRTObj::BindDC(HDC dc, const RECT *rc)
 {
-    if (!dc || !rc || !tt_mem_readable(rc, sizeof *rc)) return E_INVALIDARG;
+    if (!dc || !rc) return E_INVALIDARG;
     RECT r;
-    memcpy(&r, rc, sizeof r);
+    memcpy(&r, rc, sizeof r);   /* Win11 26100 faults on bad rc before FLock */
     FLock l(core.factory);
     const auto &gu = gdi_user();
     if (gu.GetObjectType) { DWORD ot = gu.GetObjectType(dc); if (ot != 3 /* OBJ_DC */ && ot != 10 /* OBJ_MEMDC */ && ot != 12 /* OBJ_ENHMETADC */) return E_INVALIDARG; }

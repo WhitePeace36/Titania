@@ -24,6 +24,7 @@
 #include <dwrite.h>
 #include <wincodec.h>
 #include <limits.h>
+#include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -56,6 +57,22 @@ DEFINE_GUID(IID_ID2D1GdiInteropRT_L, 0xe0db51c3, 0x6f77, 0x4bae, 0xb3, 0xd5, 0xe
 DEFINE_GUID(CLSID_D2D12DAffine_L,   0x6aa97485, 0x6354, 0x4cfc, 0x90, 0x8c, 0xe4, 0xa7, 0x4f, 0x62, 0xc9, 0x6c);
 DEFINE_GUID(CLSID_TestEff_L,        0x99887766, 0x5544, 0x3322, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88);
 DEFINE_GUID(IID_ID2D1EffectImpl_L,  0xa248fd3f, 0x3e6c, 0x4e63, 0x9f, 0x03, 0x7f, 0x68, 0xec, 0xc9, 0x1d, 0xb9);
+
+static DWORD g_veh_tid = 0;
+static volatile LONG g_veh_armed = 0;
+static volatile DWORD g_veh_code = 0;
+static jmp_buf g_veh_jmp;
+
+static LONG CALLBACK binddc_veh(PEXCEPTION_POINTERS ep)
+{
+    if (g_veh_armed && GetCurrentThreadId() == g_veh_tid &&
+        ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
+        g_veh_code = ep->ExceptionRecord->ExceptionCode;
+        g_veh_armed = 0;
+        longjmp(g_veh_jmp, 1);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
 
 /* ID2D1Multithread helper */
 typedef void (WINAPI *pMtEnter)(void *);
@@ -1027,7 +1044,7 @@ static void test_h9g13(void)
     }
     REL(tg); REL(eg); REL(rrg); REL(rg);
 
-    /* 4c. BindDC: unprobed rc + int64 overflow */
+    /* 4c. BindDC: Win11 AV on bad rc off-lock before FLock + NULL + int64 overflow */
     D2D1_RENDER_TARGET_PROPERTIES props = {
         D2D1_RENDER_TARGET_TYPE_DEFAULT,
         { DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE },
@@ -1039,19 +1056,46 @@ static void test_h9g13(void)
     hr = ID2D1Factory_CreateDCRenderTarget((ID2D1Factory *)fac, &props, (ID2D1DCRenderTarget **)BAD_PTR);
     CHECK(hr == E_POINTER, "H9G-13 CreateDCRenderTarget(bad out) hr=%#lx", (unsigned long)hr);
 
-    hr = ID2D1Factory_CreateDCRenderTarget((ID2D1Factory *)fac, &props, &dcrt);
+    ID2D1Factory1 *mt_fac = NULL;
+    void *mt_bind = NULL;
+    hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, &IID_ID2D1Factory1, NULL, (void **)&mt_fac);
+    CHECK(hr == S_OK && mt_fac != NULL, "H9G-13 CreateFactory(MT) for BindDC hr=%#lx", (unsigned long)hr);
+    if (mt_fac) IUnknown_QueryInterface((IUnknown *)mt_fac, &IID_ID2D1Multithread_L, &mt_bind);
+    CHECK(mt_bind != NULL, "H9G-13 QI ID2D1Multithread for BindDC");
+    hr = mt_fac ? ID2D1Factory_CreateDCRenderTarget((ID2D1Factory *)mt_fac, &props, &dcrt) : E_FAIL;
     CHECK(hr == S_OK && dcrt != NULL, "H9G-13 CreateDCRenderTarget hr=%#lx", (unsigned long)hr);
     if (dcrt) {
         HDC mdc = CreateCompatibleDC(NULL);
-        hr = ID2D1DCRenderTarget_BindDC(dcrt, mdc, (const RECT *)BAD_PTR);
-        CHECK(hr == E_INVALIDARG, "H9G-13 BindDC(BAD_PTR) hr=%#lx", (unsigned long)hr);
+        CHECK(ID2D1DCRenderTarget_BindDC(dcrt, mdc, NULL) == E_INVALIDARG, "H9G-13 BindDC(NULL) -> E_INVALIDARG");
+        /* Win11 26100: BindDC(BAD_PTR) faults with ACCESS_VIOLATION off-lock before FLock */
+        PVOID veh = AddVectoredExceptionHandler(1, binddc_veh);
+        g_veh_tid = GetCurrentThreadId();
+        g_veh_code = 0;
+        if (setjmp(g_veh_jmp) == 0) {
+            g_veh_armed = 1;
+            (void)ID2D1DCRenderTarget_BindDC(dcrt, mdc, (const RECT *)BAD_PTR);
+            g_veh_armed = 0;
+        }
+        if (veh) RemoveVectoredExceptionHandler(veh);
+        CHECK(g_veh_code == EXCEPTION_ACCESS_VIOLATION,
+              "H9G-13 BindDC(BAD_PTR) AV off-lock code=%#lx", (unsigned long)g_veh_code);
+        if (mt_bind)
+            CHECK(check_mt_unlocked(mt_bind) == 1, "H9G-13 BindDC(BAD_PTR) leaves MT FLock unlocked");
         /* Signed 32-bit wrap: (INT_MIN + 10) - INT_MAX wraps to +11 in 32-bit int! */
         RECT ovf = { INT_MAX, 0, INT_MIN + 10, 10 };
         hr = ID2D1DCRenderTarget_BindDC(dcrt, mdc, &ovf);
         CHECK(hr == E_INVALIDARG, "H9G-13 BindDC int64 overflow hr=%#lx", (unsigned long)hr);
+        RECT ovf_h = { 0, INT_MAX, 10, INT_MIN + 10 };
+        hr = ID2D1DCRenderTarget_BindDC(dcrt, mdc, &ovf_h);
+        CHECK(hr == E_INVALIDARG, "H9G-13 BindDC int64 height overflow hr=%#lx", (unsigned long)hr);
+        RECT ok_rc = { 0, 0, 8, 8 };
+        hr = ID2D1DCRenderTarget_BindDC(dcrt, mdc, &ok_rc);
+        CHECK(hr == S_OK, "H9G-13 BindDC valid rect after AV hr=%#lx", (unsigned long)hr);
         DeleteDC(mdc);
         REL(dcrt);
     }
+    REL(mt_bind);
+    REL(mt_fac);
 
     /* 4d. CreateDrawingStateBlock probes */
     ID2D1DrawingStateBlock *sb = NULL;
