@@ -13199,3 +13199,9 @@ src/msasn1.cpp                       ^test_h12_w1e_msvcirt_asn_1440\b
 src/eat_grouped_sat.cpp              ^test_h12_w1e_msvcirt_asn_1440\b
 src/wmiutils.cpp                     ^test_h12_w1e_msvcirt_asn_1440\b
 tests/test_h12_w1e_msvcirt_asn_1440.c ^test_h12_w1e_msvcirt_asn_1440\b
+# test_h12_w1f_shell_prop_1440: Hunt-12 Wave 1F (H12S-2/3/5/6/7/9/10/11/12)
+src/p123_com_classes.cpp             ^test_h12_w1f_shell_prop_1440\b
+src/shell_ext.cpp                    ^test_h12_w1f_shell_prop_1440\b
+src/propsys.cpp                      ^test_h12_w1f_shell_prop_1440\b
+src/windows_storage.cpp              ^test_h12_w1f_shell_prop_1440\b
+tests/test_h12_w1f_shell_prop_1440.c ^test_h12_w1f_shell_prop_1440\b

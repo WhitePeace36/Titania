@@ -19,6 +19,8 @@
 #include "titania.h"
 #include "util/ascii.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
+#include "util/unwind_undo.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
 #include "util/locked_copy.h"
@@ -235,7 +237,12 @@ template <class T>
 struct LiveComMap {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     std::unordered_map<const void *, T *> map;
-    static LiveComMap &instance() { static LiveComMap *m = new LiveComMap(); return *m; }
+    static LiveComMap &instance()
+    {
+        alignas(LiveComMap) static unsigned char buf[sizeof(LiveComMap)];
+        static LiveComMap *m = new (buf) LiveComMap();
+        return *m;
+    }
     void add(const void *k, T *o) { tt::ScopedLock l(mu); map[k] = o; }
     void remove(const void *k) { tt::ScopedLock l(mu); map.erase(k); }
     T *acquire(const void *k)
@@ -323,9 +330,43 @@ struct GuestRef {
         if (__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL) == 0) {
             T *p = ptr_;
             delete this;
-            if (p) { tt::AppCall app; p->Release(); }
+            tt::com_release_safe(p);
         }
     }
+};
+
+/* Pin this/owner_ across guest COM callbacks so re-entrant Release or SEH unwind cannot cause UAF or ref leak */
+template <class T>
+struct SelfPin {
+    T *obj_;
+    tt::UnwindUndo undo_;
+    __attribute__((always_inline)) explicit SelfPin(T *o)
+        : obj_(o), undo_(static_cast<void *>(o), [](void *p) { static_cast<T *>(p)->Release(); })
+    {
+        obj_->AddRef();
+    }
+    __attribute__((always_inline)) ~SelfPin()
+    {
+        undo_.end();
+        obj_->Release();
+    }
+    SelfPin(const SelfPin &) = delete;
+    SelfPin &operator=(const SelfPin &) = delete;
+};
+
+template <class T>
+struct GuestRefPin {
+    GuestRef<T> *ref_;
+    tt::UnwindUndo undo_;
+    __attribute__((always_inline)) explicit GuestRefPin(GuestRef<T> *r)
+        : ref_(r), undo_(static_cast<void *>(r), [](void *p) { if (p) static_cast<GuestRef<T> *>(p)->drop(); }) {}
+    __attribute__((always_inline)) ~GuestRefPin()
+    {
+        undo_.end();
+        if (ref_) ref_->drop();
+    }
+    GuestRefPin(const GuestRefPin &) = delete;
+    GuestRefPin &operator=(const GuestRefPin &) = delete;
 };
 
 /* ================================================================== Utility Helpers */
@@ -3027,23 +3068,25 @@ class XmlElemObj final : public IXMLElement_ {
         HRESULT WINAPI addChild(IXMLElement2_ *c, LONG idx, LONG res) override
         {
             if (!tt_probe_com_iface(c, 3, true)) return E_INVALIDARG;
+            SelfPin pin(o_);
             IXMLElement_ *c1 = nullptr;
             HRESULT qhr = E_NOINTERFACE;
             { tt::AppCall app; qhr = c->QueryInterface(IID_IXMLElement_, reinterpret_cast<void **>(&c1)); }
             if (qhr < 0 || !c1 || !tt_probe_com_iface(c1, 3, true)) return E_INVALIDARG;
             HRESULT hr = o_->addChild(c1, idx, res);
-            { tt::AppCall app; c1->Release(); }
+            tt::com_release_safe(c1);
             return hr;
         }
         HRESULT WINAPI removeChild(IXMLElement2_ *c) override
         {
             if (!tt_probe_com_iface(c, 3, true)) return E_INVALIDARG;
+            SelfPin pin(o_);
             IXMLElement_ *c1 = nullptr;
             HRESULT qhr = E_NOINTERFACE;
             { tt::AppCall app; qhr = c->QueryInterface(IID_IXMLElement_, reinterpret_cast<void **>(&c1)); }
             if (qhr < 0 || !c1 || !tt_probe_com_iface(c1, 3, true)) return E_INVALIDARG;
             HRESULT hr = o_->removeChild(c1);
-            { tt::AppCall app; c1->Release(); }
+            tt::com_release_safe(c1);
             return hr;
         }
         HRESULT WINAPI get_attributes(IXMLElementCollection_ **pp) override;
@@ -3652,8 +3695,7 @@ class XmlDocumentObj final : public IXMLDocument_ {
         {
             if (!pimkName || !tt_probe_com_iface(pimkName, 3, true)) return E_INVALIDARG;
             if (pibc && !tt_probe_com_iface(pibc, 3, true)) return E_INVALIDARG;
-            o_->AddRef();
-            tt::ComPtr<XmlDocumentObj> pin(o_);
+            SelfPin pin(o_);
             IMonikerBind_p123_ *mk = nullptr;
             HRESULT hr = E_NOINTERFACE;
             { tt::AppCall app; hr = pimkName->QueryInterface(IID_IMoniker_, reinterpret_cast<void **>(&mk)); }
@@ -3674,8 +3716,7 @@ class XmlDocumentObj final : public IXMLDocument_ {
         HRESULT WINAPI Save(IUnknown *pimkName, IUnknown *pbc, BOOL fRemember) override
         {
             if (pbc && !tt_probe_com_iface(pbc, 3, true)) return E_INVALIDARG;
-            o_->AddRef();
-            tt::ComPtr<XmlDocumentObj> pin(o_);
+            SelfPin pin(o_);
             GuestRef<IUnknown> *held = nullptr;
             IUnknown *target = pimkName;
             if (target) {
@@ -3845,6 +3886,7 @@ public:
 
     void set_cur_moniker(IUnknown *mk)
     {
+        SelfPin pin(this);
         GuestRef<IUnknown> *nb = nullptr;
         if (mk) {
             { tt::AppCall app; mk->AddRef(); }
@@ -3947,6 +3989,7 @@ public:
     HRESULT load_from_stream(IUnknown *pStm)
     {
         if (!tt_probe_com_iface(pStm, 3, true)) return E_INVALIDARG;
+        SelfPin pin(this);
         std::string xml;
         HRESULT hr = read_stream_capped(pStm, &xml, kMaxXmlBytes);
         if (hr < 0) return hr;
@@ -7194,14 +7237,16 @@ class StdOleLinkObj final : public IOleObject_ {
         HRESULT WINAPI SetSourceMoniker(IUnknown *pmk, const GUID &rclsid) override
         {
             if (pmk && !tt_probe_com_iface(pmk, 3, true)) return E_INVALIDARG;
-            if (!tt_mem_readable(&rclsid, sizeof(GUID))) return E_INVALIDARG;
+            const GUID *pclsid = tt_refiid_ptr(rclsid);
+            if (!pclsid || !tt_mem_readable(pclsid, sizeof(GUID))) return E_INVALIDARG;
+            SelfPin pin(owner_);
             GUID clsid = {};
-            memcpy(&clsid, &rclsid, sizeof(GUID));
+            memcpy(&clsid, pclsid, sizeof(GUID));
             GuestRef<IUnknown> *nb = nullptr;
             if (pmk) {
                 { tt::AppCall app; pmk->AddRef(); }
                 nb = new (std::nothrow) GuestRef<IUnknown>(pmk);
-                if (!nb) { { tt::AppCall app; pmk->Release(); } return E_OUTOFMEMORY; }
+                if (!nb) { tt::com_release_safe(pmk); return E_OUTOFMEMORY; }
             }
             GuestRef<IUnknown> *old = nullptr;
             {
@@ -7347,11 +7392,12 @@ public:
     HRESULT WINAPI SetClientSite(IUnknown *s) override
     {
         if (s && !tt_probe_com_iface(s, 3, true)) return E_INVALIDARG;
+        SelfPin pin(this);
         GuestRef<IUnknown> *nb = nullptr;
         if (s) {
             { tt::AppCall app; s->AddRef(); }
             nb = new (std::nothrow) GuestRef<IUnknown>(s);
-            if (!nb) { { tt::AppCall app; s->Release(); } return E_OUTOFMEMORY; }
+            if (!nb) { tt::com_release_safe(s); return E_OUTOFMEMORY; }
         }
         GuestRef<IUnknown> *old = nullptr;
         { tt::ScopedLock lk(mu_); old = site_; site_ = nb; }
@@ -7618,6 +7664,7 @@ public:
     {
         if (!resid || !tt_mem_writable(resid, sizeof(DWORD_PTR))) return E_POINTER;
         *resid = 0;
+        SelfPin pin(this);
         GuestRef<IDispenserDriver_> *drv = nullptr;
         std::vector<DWORD_PTR> cands;
         {
@@ -7628,6 +7675,7 @@ public:
             drv->grab();
             cands.assign(res_pool_.rbegin(), res_pool_.rend());
         }
+        GuestRefPin drv_pin(drv);
         /* Rate pooled resources LIFO; stop early on a perfect rating (100) */
         DWORD best_rating = 0;
         DWORD_PTR best_res = 0;
@@ -7655,22 +7703,16 @@ public:
                     }
                 }
             }
-            if (was_closed) { drv->drop(); return (HRESULT)0x8000FFFFu; }
+            if (was_closed) return (HRESULT)0x8000FFFFu;
             if (hit) {
                 *resid = best_res;
-                drv->drop();
                 return S_OK;
             }
         }
         LONG destroy_sec = 0;
         DWORD_PTR created = 0;
         HRESULT hr = E_FAIL;
-        {
-            tt::AppCall app;
-            drv->ptr_->AddRef();
-            hr = drv->ptr_->CreateResource(typeid_, &created, &destroy_sec);
-            drv->ptr_->Release();
-        }
+        { tt::AppCall app; hr = drv->ptr_->CreateResource(typeid_, &created, &destroy_sec); }
         if (hr >= 0) {
             bool destroy_now = false;
             {
@@ -7685,11 +7727,11 @@ public:
                 *resid = created;
             }
         }
-        drv->drop();
         return hr;
     }
     HRESULT WINAPI FreeResource(DWORD_PTR resid) override
     {
+        SelfPin pin(this);
         GuestRef<IDispenserDriver_> *drv = nullptr;
         {
             tt::ScopedLock lk(mu_);
@@ -7701,6 +7743,7 @@ public:
             if (drv) drv->grab();
         }
         if (!drv) return S_OK;
+        GuestRefPin drv_pin(drv);
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = drv->ptr_->ResetResource(resid); }
         if (hr >= 0) {
@@ -7714,7 +7757,6 @@ public:
         } else {
             { tt::AppCall app; drv->ptr_->DestroyResource(resid); }
         }
-        drv->drop();
         return S_OK;
     }
     HRESULT WINAPI TrackResource(DWORD_PTR resid) override
@@ -7990,6 +8032,7 @@ public:
     HRESULT WINAPI Load(IUnknown *pStm) override
     {
         if (!tt_probe_com_iface(pStm, 5, true)) return E_INVALIDARG;
+        SelfPin pin(this);
         auto *ss = reinterpret_cast<ISequentialStream_ *>(pStm);
         GUID g = CLSID_NULL_;
         ULONG got = 0;
@@ -8575,12 +8618,12 @@ public:
 
 /* Process-wide shared property group registry */
 static pthread_mutex_t g_spm_mu = PTHREAD_MUTEX_INITIALIZER;
-static std::map<std::u16string, SharedPropertyGroupObj *> *g_spm_groups = nullptr;
 
 static std::map<std::u16string, SharedPropertyGroupObj *> &spm_map()
 {
-    if (!g_spm_groups) g_spm_groups = new std::map<std::u16string, SharedPropertyGroupObj *>();
-    return *g_spm_groups;
+    alignas(std::map<std::u16string, SharedPropertyGroupObj *>) static unsigned char buf[sizeof(std::map<std::u16string, SharedPropertyGroupObj *>)];
+    static auto *m = new (buf) std::map<std::u16string, SharedPropertyGroupObj *>();
+    return *m;
 }
 
 class SharedPropertyGroupManagerObj;
@@ -8775,28 +8818,31 @@ class PackageObj final : public IOleObject_ {
         {
             if (!pStg) return E_INVALIDARG;
             if (!tt_probe_com_iface(pStg, 5, true)) return E_INVALIDARG;
+            SelfPin pin(owner_);
             auto *stg = reinterpret_cast<IStorage_Pkg_ *>(pStg);
             void *stm_raw = nullptr;
             static const WCHAR kStreamName[] = { 1, 'O','l','e','1','0','N','a','t','i','v','e', 0 };
             HRESULT hr = E_FAIL;
             { tt::AppCall app; hr = stg->OpenStream(kStreamName, nullptr, 0x10 /* STGM_READ | STGM_SHARE_EXCLUSIVE */, 0, &stm_raw); }
             if (hr < 0 || !stm_raw) return S_OK;
-            if (!tt_probe_com_iface(stm_raw, 5, true)) { if (tt_probe_com_iface(stm_raw, 3, true)) { tt::AppCall app; reinterpret_cast<IUnknown *>(stm_raw)->Release(); } return E_INVALIDARG; }
+            if (!tt_probe_com_iface(stm_raw, 5, true)) { tt::com_release_safe(reinterpret_cast<IUnknown *>(stm_raw)); return E_INVALIDARG; }
             auto *stm = reinterpret_cast<ISequentialStream_ *>(stm_raw);
+            tt::UnwindUndo stm_undo(static_cast<void *>(stm), [](void *p) { tt::com_release_safe(static_cast<ISequentialStream_ *>(p)); });
             std::vector<uint8_t> buf;
             uint8_t chunk[4096];
             constexpr size_t kMaxPkg = 16u * 1024u * 1024u;
             for (;;) {
                 ULONG got = 0;
                 { tt::AppCall app; hr = stm->Read(chunk, (ULONG)sizeof(chunk), &got); }
-                if (hr < 0) { { tt::AppCall app; stm->Release(); } return hr; }
+                if (hr < 0) { stm_undo.end(); tt::com_release_safe(stm); return hr; }
                 if (got > (ULONG)sizeof(chunk)) got = (ULONG)sizeof(chunk);
                 if (got == 0) break;
-                if (got > kMaxPkg - buf.size()) { { tt::AppCall app; stm->Release(); } return E_OUTOFMEMORY; }
+                if (got > kMaxPkg - buf.size()) { stm_undo.end(); tt::com_release_safe(stm); return E_OUTOFMEMORY; }
                 buf.insert(buf.end(), chunk, chunk + got);
                 if (hr == S_FALSE) break;
             }
-            { tt::AppCall app; stm->Release(); }
+            stm_undo.end();
+            tt::com_release_safe(stm);
 
             /* Parse OLE 1.0 Native embedded file header with explicit bounds checks */
             size_t pos = 0;
@@ -9013,11 +9059,12 @@ public:
     HRESULT WINAPI SetClientSite(IUnknown *s) override
     {
         if (s && !tt_probe_com_iface(s, 3, true)) return E_INVALIDARG;
+        SelfPin pin(this);
         GuestRef<IUnknown> *nb = nullptr;
         if (s) {
             { tt::AppCall app; s->AddRef(); }
             nb = new (std::nothrow) GuestRef<IUnknown>(s);
-            if (!nb) { { tt::AppCall app; s->Release(); } return E_OUTOFMEMORY; }
+            if (!nb) { tt::com_release_safe(s); return E_OUTOFMEMORY; }
         }
         GuestRef<IUnknown> *old = nullptr;
         { tt::ScopedLock lk(mu_); old = site_; site_ = nb; }
