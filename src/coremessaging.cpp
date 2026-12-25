@@ -1766,6 +1766,7 @@ HRESULT create_dq_controller_impl(DispatcherQueueOptions_ options, IDispatcherQu
     }
 
     /* DQTYPE_THREAD_DEDICATED: load coremessaging.dll on caller thread before spawning worker */
+    if (tt_process_only_exiter()) return E_FAIL;
     ensure_coremessaging_dll();
     typedef HANDLE (WINAPI *ce_t)(void *, BOOL, BOOL, const WCHAR *);
     typedef DWORD (WINAPI *wfso_t)(HANDLE, DWORD);

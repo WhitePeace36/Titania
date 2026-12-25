@@ -1922,8 +1922,10 @@ static void thread_attach_calls(void *p)
     const bool need_proc_init = !own && !(sf & TEB_STF_SKIP_LOADER_INIT) &&
                                 __atomic_load_n(&proc_init_state, __ATOMIC_ACQUIRE) != 2u;
     /* Win11 26100: SKIP_THREAD_ATTACH skips both static .tls allocation (TEB->ThreadLocalStoragePointer stays NULL)
-     * and DLL_THREAD_ATTACH notifications, unless this thread runs initial process init (RUN27 IZ 2). */
-    if (!(sf & (TEB_STF_SKIP_THREAD_ATTACH | TEB_STF_SKIP_LOADER_INIT)) || need_proc_init) {
+     * and DLL_THREAD_ATTACH notifications, unless this thread runs initial process init (RUN27 IZ 2).
+     * Titania's own internal worker threads (own == true, e.g. tt_thread_create_native) still invoke guest
+     * callbacks that may use PE static .tls / FLS, and tls_lock/fls_list_lock never take tt_loader_lock. */
+    if (own || !(sf & (TEB_STF_SKIP_THREAD_ATTACH | TEB_STF_SKIP_LOADER_INIT)) || need_proc_init) {
         tt_tls_alloc_for_thread(t);
         tt_fls_thread_init(t);
     }

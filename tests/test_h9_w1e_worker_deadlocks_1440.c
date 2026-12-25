@@ -39,6 +39,46 @@ typedef LONG (WINAPI *fn_LdrUnlockLoaderLock)(ULONG, ULONG_PTR);
 static fn_LdrLockLoaderLock pLdrLock = NULL;
 static fn_LdrUnlockLoaderLock pLdrUnlock = NULL;
 
+static void *read_teb_tls_ptr(void)
+{
+#if defined(__x86_64__)
+    void *p;
+    __asm__ volatile("movq %%gs:0x58, %0" : "=r"(p));
+    return p;
+#else
+    void *p;
+    __asm__ volatile("movl %%fs:0x2c, %0" : "=r"(p));
+    return p;
+#endif
+}
+
+typedef struct {
+    DWORD dwSize;
+    int threadType;
+    int apartmentType;
+} T_DQ_OPTIONS;
+
+static volatile LONG g_test_dq_on_exit = 0;
+static HRESULT (WINAPI *g_pCreateDQ)(T_DQ_OPTIONS, IUnknown **) = NULL;
+
+static void WINAPI h9_tls_callback(PVOID dll, DWORD reason, PVOID res)
+{
+    (void)dll; (void)res;
+    if (reason == DLL_PROCESS_DETACH && g_test_dq_on_exit && g_pCreateDQ) {
+        T_DQ_OPTIONS opts = { sizeof(opts), 1 /* DQTYPE_THREAD_DEDICATED */, 0 /* DQTAT_COM_NONE */ };
+        IUnknown *ctrl = NULL;
+        HRESULT hr = g_pCreateDQ(opts, &ctrl);
+        if (ctrl) ctrl->lpVtbl->Release(ctrl);
+        /* Must fail cleanly under tt_process_only_exiter() without spawning stack-UAF worker */
+        if (SUCCEEDED(hr)) TerminateProcess(GetCurrentProcess(), 201);
+    }
+}
+
+#if defined(__MINGW32__) || defined(__GNUC__)
+__attribute__((used, section(".CRT$XLB")))
+static const PIMAGE_TLS_CALLBACK g_h9_tls_cb = h9_tls_callback;
+#endif
+
 static void init_ldr_lock(void)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
@@ -159,12 +199,7 @@ typedef struct {
 } T_IMFMediaSinkVtbl;
 struct T_IMFMediaSink { T_IMFMediaSinkVtbl *v; };
 
-/* CoreMessaging */
-typedef struct {
-    DWORD dwSize;
-    int threadType;
-    int apartmentType;
-} T_DQ_OPTIONS;
+/* CoreMessaging (T_DQ_OPTIONS declared above for TLS detach callback) */
 
 /* SAPI SpVoice / ISpObjectToken / ISpTTSEngine */
 DEFINE_GUID(T_CLSID_SpVoice,       0x96749377, 0x3391, 0x11d2, 0x9e, 0xe3, 0x00, 0xc0, 0x4f, 0x79, 0x73, 0x96);
@@ -228,6 +263,7 @@ typedef struct {
     volatile LONG reenter_wait_hr;
     volatile LONG reenter_speak_hr;
     volatile LONG speak_count;
+    volatile LONG tls_ok;
 } MockTtsEngine;
 
 static HRESULT WINAPI mock_eng_qi(IUnknown *s, REFIID riid, void **ppv)
@@ -244,6 +280,10 @@ static HRESULT WINAPI mock_eng_speak(IUnknown *s, DWORD flags, const GUID *fmt, 
 {
     MockTtsEngine *e = (MockTtsEngine *)s;
     (void)flags; (void)fmt; (void)wfx; (void)frags;
+    {
+        void **tp = (void **)read_teb_tls_ptr();
+        if (tp && tp[0]) InterlockedExchange(&e->tls_ok, 1);
+    }
     InterlockedIncrement(&e->speak_count);
     if (e->ev_in) SetEvent(e->ev_in);
     if (e->mode == TTS_MODE_BLOCK_UNTIL_ABORT) {
@@ -431,6 +471,7 @@ typedef struct {
     LONG refs;
     T_IWgcPool *drop_pool;
     HANDLE ev_fired;
+    volatile LONG tls_ok;
 } MockWgcHandler;
 static HRESULT WINAPI mwgch_qi(IUnknown *s, REFIID r, void **p)
 {
@@ -442,6 +483,10 @@ static HRESULT WINAPI mwgch_invoke(IUnknown *s, void *sender, void *args)
 {
     MockWgcHandler *h = (MockWgcHandler *)s;
     (void)sender; (void)args;
+    {
+        void **tp = (void **)read_teb_tls_ptr();
+        if (tp && tp[0]) InterlockedExchange(&h->tls_ok, 1);
+    }
     T_IWgcPool *p = (T_IWgcPool *)InterlockedExchangePointer((PVOID *)&h->drop_pool, NULL);
     if (p) p->v->Release(p);
     if (h->ev_fired) SetEvent(h->ev_fired);
@@ -507,24 +552,32 @@ static void *g_mock_bindinfo_vtbl[5] = {
     (void *)mbi_get_bind_info, (void *)mbi_get_bind_string
 };
 
-/* Custom non-IMarshal IPersist object for ORPC STA->MTA call */
-typedef struct { void **vtbl; LONG refs; } MockMtaPersist;
-static HRESULT WINAPI mmp_qi(IUnknown *s, REFIID r, void **p)
+/* Custom non-IMarshal IClassFactory object for ORPC STA->MTA call (routes via orpc::call_sta(0, ...)) */
+typedef struct { void **vtbl; LONG refs; volatile LONG called; volatile LONG tls_ok; } MockMtaCF;
+static HRESULT WINAPI mmcf_qi(IUnknown *s, REFIID r, void **p)
 {
-    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IPersist)) { s->lpVtbl->AddRef(s); *p = s; return S_OK; }
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IClassFactory)) { s->lpVtbl->AddRef(s); *p = s; return S_OK; }
     *p = NULL; return E_NOINTERFACE;
 }
-static ULONG WINAPI mmp_ar(IUnknown *s) { return (ULONG)InterlockedIncrement(&((MockMtaPersist *)s)->refs); }
-static ULONG WINAPI mmp_rel(IUnknown *s) { return (ULONG)InterlockedDecrement(&((MockMtaPersist *)s)->refs); }
-static HRESULT WINAPI mmp_get_clsid(IUnknown *s, CLSID *out)
+static ULONG WINAPI mmcf_ar(IUnknown *s) { return (ULONG)InterlockedIncrement(&((MockMtaCF *)s)->refs); }
+static ULONG WINAPI mmcf_rel(IUnknown *s) { return (ULONG)InterlockedDecrement(&((MockMtaCF *)s)->refs); }
+static HRESULT WINAPI mmcf_create(IUnknown *s, IUnknown *outer, REFIID r, void **p)
 {
-    (void)s;
-    if (!out) return E_POINTER;
-    *out = IID_IPersist;
+    (void)s; (void)outer; (void)r;
+    if (p) *p = NULL;
+    return E_NOINTERFACE;
+}
+static HRESULT WINAPI mmcf_lock(IUnknown *s, BOOL fLock)
+{
+    MockMtaCF *cf = (MockMtaCF *)s;
+    (void)fLock;
+    InterlockedIncrement(&cf->called);
+    void **tp = (void **)read_teb_tls_ptr();
+    if (tp && tp[0]) InterlockedExchange(&cf->tls_ok, 1);
     return S_OK;
 }
-static void *g_mock_mta_persist_vtbl[4] = {
-    (void *)mmp_qi, (void *)mmp_ar, (void *)mmp_rel, (void *)mmp_get_clsid
+static void *g_mock_mta_cf_vtbl[5] = {
+    (void *)mmcf_qi, (void *)mmcf_ar, (void *)mmcf_rel, (void *)mmcf_create, (void *)mmcf_lock
 };
 
 /* =========================================================================
@@ -602,11 +655,12 @@ static int sub_ldr_sapi(void)
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     T_ISpVoice *voice = NULL;
     if (CoCreateInstance(&T_CLSID_SpVoice, NULL, CLSCTX_INPROC_SERVER, &T_IID_ISpVoice, (void **)&voice) < 0 || !voice) return 40;
-    MockTtsEngine eng = { g_mock_eng_vtbl, 1, TTS_MODE_BLOCK_UNTIL_ABORT, NULL, CreateEventA(NULL, TRUE, FALSE, NULL), NULL, NULL, 0, 0, 0 };
+    MockTtsEngine eng = { g_mock_eng_vtbl, 1, TTS_MODE_BLOCK_UNTIL_ABORT, NULL, CreateEventA(NULL, TRUE, FALSE, NULL), NULL, NULL, 0, 0, 0, 0 };
     MockSpToken tok = { g_mock_tok_vtbl, 1, &eng };
     if (voice->v->SetVoice(voice, &tok) < 0) return 41;
     if (voice->v->Speak(voice, L"hello", 1 /* SPF_ASYNC */, NULL) < 0) return 42;
     if (WaitForSingleObject(eng.ev_in, 2000) != WAIT_OBJECT_0) return 43;
+    if (!eng.tls_ok) return 45;
     ULONG_PTR cookie = 0;
     if (pLdrLock(0, NULL, &cookie) != 0) return 44;
     voice->v->Release(voice);
@@ -713,14 +767,14 @@ typedef struct {
     IStream *stm;
     HANDLE ev_ready;
     HANDLE ev_done;
+    MockMtaCF obj;
 } OrpcMtaCtx;
 
 static DWORD WINAPI orpc_mta_thread(void *arg)
 {
     OrpcMtaCtx *c = (OrpcMtaCtx *)arg;
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    MockMtaPersist obj = { g_mock_mta_persist_vtbl, 1 };
-    CoMarshalInterThreadInterfaceInStream(&IID_IPersist, (IUnknown *)&obj, &c->stm);
+    CoMarshalInterThreadInterfaceInStream(&IID_IClassFactory, (IUnknown *)&c->obj, &c->stm);
     SetEvent(c->ev_ready);
     WaitForSingleObject(c->ev_done, 5000);
     CoUninitialize();
@@ -730,19 +784,20 @@ static DWORD WINAPI orpc_mta_thread(void *arg)
 static int sub_ldr_orpc(void)
 {
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
-    OrpcMtaCtx ctx = { NULL, CreateEventA(NULL, TRUE, FALSE, NULL), CreateEventA(NULL, TRUE, FALSE, NULL) };
+    OrpcMtaCtx ctx = {
+        NULL, CreateEventA(NULL, TRUE, FALSE, NULL), CreateEventA(NULL, TRUE, FALSE, NULL),
+        { g_mock_mta_cf_vtbl, 1, 0, 0 }
+    };
     HANDLE th = CreateThread(NULL, 0, orpc_mta_thread, &ctx, 0, NULL);
     if (!th) return 80;
     WaitForSingleObject(ctx.ev_ready, 2000);
     if (!ctx.stm) { SetEvent(ctx.ev_done); WaitForSingleObject(th, 2000); CloseHandle(th); return 81; }
-    IPersist *proxy = NULL;
-    HRESULT hr = CoGetInterfaceAndReleaseStream(ctx.stm, &IID_IPersist, (void **)&proxy);
+    IClassFactory *proxy = NULL;
+    HRESULT hr = CoGetInterfaceAndReleaseStream(ctx.stm, &IID_IClassFactory, (void **)&proxy);
     if (hr < 0 || !proxy) { SetEvent(ctx.ev_done); WaitForSingleObject(th, 2000); CloseHandle(th); return 82; }
     ULONG_PTR cookie = 0;
     if (pLdrLock(0, NULL, &cookie) != 0) return 83;
-    CLSID cid;
-    memset(&cid, 0, sizeof cid);
-    hr = proxy->lpVtbl->GetClassID(proxy, &cid);
+    hr = proxy->lpVtbl->LockServer(proxy, TRUE);
     pLdrUnlock(0, cookie);
     proxy->lpVtbl->Release(proxy);
     SetEvent(ctx.ev_done);
@@ -751,7 +806,7 @@ static int sub_ldr_orpc(void)
     CloseHandle(ctx.ev_ready);
     CloseHandle(ctx.ev_done);
     CoUninitialize();
-    return (hr == S_OK && IsEqualCLSID(&cid, &IID_IPersist)) ? 0 : 84;
+    return (hr == S_OK && ctx.obj.called == 1 && ctx.obj.tls_ok == 1) ? 0 : 84;
 }
 
 static int sub_ldr_urlmon(void)
@@ -762,16 +817,26 @@ static int sub_ldr_urlmon(void)
         return 90;
     MockProtoSink sink = { g_mock_proto_sink_vtbl, 1 };
     MockBindInfo bi = { g_mock_bindinfo_vtbl, 1 };
-    HRESULT hr = proto->v->Start(proto, L"http://127.0.0.1:1/test", (IUnknown *)&sink, (IUnknown *)&bi, 0x00000001u /* PI_FORCE_ASYNC */, 0);
-    if (hr < 0) { proto->v->Release(proto); CoUninitialize(); return 91; }
-    Sleep(10);
     ULONG_PTR cookie = 0;
     if (pLdrLock(0, NULL, &cookie) != 0) return 92;
+    HRESULT hr = proto->v->Start(proto, L"http://127.0.0.1:1/test", (IUnknown *)&sink, (IUnknown *)&bi, 0x00000004u /* PI_FORCE_ASYNC */, 0);
+    if (hr < 0) { proto->v->Release(proto); pLdrUnlock(0, cookie); CoUninitialize(); return 91; }
     proto->v->Abort(proto, E_ABORT, 0);
+    proto->v->Terminate(proto, 0);
     proto->v->Release(proto);
     pLdrUnlock(0, cookie);
     CoUninitialize();
     return 0;
+}
+
+static int sub_coremsg_exit(void)
+{
+    HMODULE hm = LoadLibraryA("coremessaging.dll");
+    if (!hm) return 95;
+    g_pCreateDQ = (HRESULT (WINAPI *)(T_DQ_OPTIONS, IUnknown **))GetProcAddress(hm, "CreateDispatcherQueueController");
+    if (!g_pCreateDQ) return 96;
+    g_test_dq_on_exit = 1;
+    ExitProcess(0);
 }
 
 /* =========================================================================
@@ -817,7 +882,7 @@ static int sub_wgc_race(void)
         T_IWgcPool *pool = NULL;
         T_WgcSize sz = { 64, 64 };
         if (st->v->Create(st, NULL, 87, 2, sz, &pool) < 0 || !pool) return 103;
-        MockWgcHandler handler = { g_mock_wgc_handler_vtbl, 1, pool, CreateEventA(NULL, TRUE, FALSE, NULL) };
+        MockWgcHandler handler = { g_mock_wgc_handler_vtbl, 1, pool, CreateEventA(NULL, TRUE, FALSE, NULL), 0 };
         T_EvtToken tok = { 0 };
         if (pool->v->add_FrameArrived(pool, (IUnknown *)&handler, &tok) < 0) return 104;
         MockWgcItem item = { g_mock_wgc_item_vtbl, 1 };
@@ -826,6 +891,7 @@ static int sub_wgc_race(void)
         sess->v->StartCapture(sess);
         sess->v->Release(sess); /* pool now only owned by handler.drop_pool */
         if (WaitForSingleObject(handler.ev_fired, 2000) != WAIT_OBJECT_0) return 106;
+        if (!handler.tls_ok) return 109;
         Sleep(15); /* let worker finish drop_life_ref() */
         CloseHandle(handler.ev_fired);
     }
@@ -874,7 +940,7 @@ static int sub_sapi_self_rel(void)
     MockTtsEngine eng = {
         g_mock_eng_vtbl, 1, TTS_MODE_SELF_RELEASE, voice,
         CreateEventA(NULL, TRUE, FALSE, NULL), CreateEventA(NULL, TRUE, FALSE, NULL),
-        CreateEventA(NULL, TRUE, FALSE, NULL), 0, 0, 0
+        CreateEventA(NULL, TRUE, FALSE, NULL), 0, 0, 0, 0
     };
     MockSpToken tok = { g_mock_tok_vtbl, 1, &eng };
     voice->v->AddRef(voice); /* extra ref held by mock_eng_speak for worker-thread final Release */
@@ -897,7 +963,7 @@ static int sub_sapi_reenter(void)
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     T_ISpVoice *voice = NULL;
     if (CoCreateInstance(&T_CLSID_SpVoice, NULL, CLSCTX_INPROC_SERVER, &T_IID_ISpVoice, (void **)&voice) < 0 || !voice) return 120;
-    MockTtsEngine eng = { g_mock_eng_vtbl, 1, TTS_MODE_REENTER, voice, NULL, NULL, NULL, 0x1234, 0x1234, 0 };
+    MockTtsEngine eng = { g_mock_eng_vtbl, 1, TTS_MODE_REENTER, voice, NULL, NULL, NULL, 0x1234, 0x1234, 0, 0 };
     MockSpToken tok = { g_mock_tok_vtbl, 1, &eng };
     if (voice->v->SetVoice(voice, &tok) < 0) return 121;
     if (voice->v->Speak(voice, L"outer", 1 /* SPF_ASYNC */, NULL) < 0) return 122;
@@ -925,7 +991,7 @@ static int sub_sapi_seh(void)
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     T_ISpVoice *voice = NULL;
     if (CoCreateInstance(&T_CLSID_SpVoice, NULL, CLSCTX_INPROC_SERVER, &T_IID_ISpVoice, (void **)&voice) < 0 || !voice) return 130;
-    MockTtsEngine eng = { g_mock_eng_vtbl, 1, TTS_MODE_RAISE_SEH, NULL, NULL, NULL, NULL, 0, 0, 0 };
+    MockTtsEngine eng = { g_mock_eng_vtbl, 1, TTS_MODE_RAISE_SEH, NULL, NULL, NULL, NULL, 0, 0, 0, 0 };
     MockSpToken tok = { g_mock_tok_vtbl, 1, &eng };
     if (voice->v->SetVoice(voice, &tok) < 0) return 131;
 
@@ -972,6 +1038,7 @@ int main(int argc, char **argv)
         if (!strcmp(argv[1], "ldr_wgc"))        return sub_ldr_wgc();
         if (!strcmp(argv[1], "ldr_orpc"))       return sub_ldr_orpc();
         if (!strcmp(argv[1], "ldr_urlmon"))     return sub_ldr_urlmon();
+        if (!strcmp(argv[1], "coremsg_exit"))   return sub_coremsg_exit();
         if (!strcmp(argv[1], "wgc_race"))       return sub_wgc_race();
         if (!strcmp(argv[1], "sapi_self_rel"))  return sub_sapi_self_rel();
         if (!strcmp(argv[1], "sapi_reenter"))   return sub_sapi_reenter();
@@ -991,6 +1058,7 @@ int main(int argc, char **argv)
         { "ldr_wgc",        2000 },
         { "ldr_orpc",       2000 },
         { "ldr_urlmon",     2000 },
+        { "coremsg_exit",   2000 },
         { "wgc_race",       3000 },
         { "sapi_self_rel",  2000 },
         { "sapi_reenter",   2000 },

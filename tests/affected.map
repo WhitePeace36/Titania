@@ -12494,4 +12494,5 @@ src/winrt_classes_ext.cpp            ^test_h9_w1e_worker_deadlocks_1440\b
 src/p2_web_mshtml_classes.cpp        ^test_h9_w1e_worker_deadlocks_1440\b
 src/coremessaging.cpp                ^test_h9_w1e_worker_deadlocks_1440\b
 src/orpc.cpp                         ^test_h9_w1e_worker_deadlocks_1440\b
+src/process.cpp                      ^test_h9_w1e_worker_deadlocks_1440\b
 tests/test_h9_w1e_worker_deadlocks_1440.c ^test_h9_w1e_worker_deadlocks_1440\b
