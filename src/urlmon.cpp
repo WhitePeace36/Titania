@@ -36,7 +36,9 @@
 #include "util/url_pct.h"
 #include "util/as_process.h"
 #include "util/com_alloc.h"
+#include "util/com_slots.h"
 #include "util/guest_probe.h"
+#include "util/unwind_undo.h"
 #include "util/k32_alloc.h"
 #include "util/reg_list.h"
 #include "util/token_serial.h"
@@ -2372,29 +2374,27 @@ class UriObj final : public tt::Com<UriObj, IUriPriv_> {
         HRESULT WINAPI Load(void *stm) override
         {
             auto *s = (IStream_um *)stm;
-            if (!s || !tt_mem_readable(s, sizeof(void *))) return E_POINTER;
-            void *vtbl = nullptr;
-            memcpy(&vtbl, s, sizeof(void *));
-            if (!vtbl || !tt_mem_readable(vtbl, 5 * sizeof(void *))) return E_POINTER;
+            if (!tt_probe_com_slots(s, { 3 }, false)) return E_POINTER;
             DWORD hdr[7] = {};
             ULONG rd = 0;
-            HRESULT hr = s->Read(hdr, sizeof(hdr), &rd);
+            HRESULT hr;
+            { tt::AppCall app; hr = s->Read(hdr, sizeof(hdr), &rd); }
             if (FAILED(hr) || rd != sizeof(hdr)) return FAILED(hr) ? hr : E_FAIL_;
             DWORD prop_count = 0;
-            hr = s->Read(&prop_count, sizeof(prop_count), &rd);
+            { tt::AppCall app; hr = s->Read(&prop_count, sizeof(prop_count), &rd); }
             if (FAILED(hr) || rd != sizeof(prop_count) || prop_count > 32) return FAILED(hr) ? hr : E_FAIL_;
             std::u16string raw;
             bool have_raw = false;
             for (DWORD i = 0; i < prop_count; i++) {
                 DWORD ph[2] = {};
-                hr = s->Read(ph, sizeof(ph), &rd);
+                { tt::AppCall app; hr = s->Read(ph, sizeof(ph), &rd); }
                 if (FAILED(hr) || rd != sizeof(ph)) return FAILED(hr) ? hr : E_FAIL_;
                 DWORD prop_id = ph[0], prop_bytes = ph[1];
                 if (prop_bytes > 4u * 1024u * 1024u) return E_FAIL_;
                 if (prop_id == Uri_PROPERTY_RAW_URI_ && prop_bytes >= sizeof(WCHAR) && (prop_bytes % sizeof(WCHAR)) == 0) {
                     size_t n = prop_bytes / sizeof(WCHAR);
                     raw.resize(n);
-                    hr = s->Read(raw.data(), prop_bytes, &rd);
+                    { tt::AppCall app; hr = s->Read(raw.data(), prop_bytes, &rd); }
                     if (FAILED(hr) || rd != prop_bytes) return FAILED(hr) ? hr : E_FAIL_;
                     while (!raw.empty() && raw.back() == 0) raw.pop_back();
                     have_raw = true;
@@ -2403,7 +2403,7 @@ class UriObj final : public tt::Com<UriObj, IUriPriv_> {
                     DWORD rem = prop_bytes;
                     while (rem > 0) {
                         DWORD chunk = rem < sizeof(skip) ? rem : (DWORD)sizeof(skip);
-                        hr = s->Read(skip, chunk, &rd);
+                        { tt::AppCall app; hr = s->Read(skip, chunk, &rd); }
                         if (FAILED(hr) || rd != chunk) return FAILED(hr) ? hr : E_FAIL_;
                         rem -= chunk;
                     }
@@ -2435,10 +2435,7 @@ class UriObj final : public tt::Com<UriObj, IUriPriv_> {
         HRESULT save_impl(void *stm, bool for_marshal)
         {
             auto *s = (IStream_um *)stm;
-            if (!s || !tt_mem_readable(s, sizeof(void *))) return E_POINTER;
-            void *vtbl = nullptr;
-            memcpy(&vtbl, s, sizeof(void *));
-            if (!vtbl || !tt_mem_readable(vtbl, 5 * sizeof(void *))) return E_POINTER;
+            if (!tt_probe_com_slots(s, { 4 }, false)) return E_POINTER;
             std::vector<DWORD> props;
             collect_save_props(props);
             DWORD scheme = owner_->u_.has(Uri_PROPERTY_SCHEME_) ? owner_->u_.dw[Uri_PROPERTY_SCHEME_ - 15] : URL_SCHEME_UNKNOWN_;
@@ -2459,31 +2456,32 @@ class UriObj final : public tt::Com<UriObj, IUriPriv_> {
             DWORD hdr[7] = { (DWORD)total + 2, 0, 0, owner_->u_.flags, 0, 0, 0 };
             DWORD count = (DWORD)props.size() + (extra_empty_path ? 1u : 0u);
             ULONG wr = 0;
-            HRESULT hr = s->Write(hdr, sizeof(hdr), &wr);
+            HRESULT hr;
+            { tt::AppCall app; hr = s->Write(hdr, sizeof(hdr), &wr); }
             if (hr < 0) return hr;
-            hr = s->Write(&count, sizeof(count), &wr);
+            { tt::AppCall app; hr = s->Write(&count, sizeof(count), &wr); }
             if (hr < 0) return hr;
             for (DWORD p : props) {
                 if (p <= Uri_PROPERTY_USER_NAME_) {
                     const auto &sv = owner_->u_.str[p];
                     DWORD pb = (DWORD)((sv.size() + 1) * sizeof(WCHAR));
                     DWORD ph[2] = { p, pb };
-                    hr = s->Write(ph, sizeof(ph), &wr);
+                    { tt::AppCall app; hr = s->Write(ph, sizeof(ph), &wr); }
                     if (hr < 0) return hr;
-                    hr = s->Write(sv.c_str(), pb, &wr);
+                    { tt::AppCall app; hr = s->Write(sv.c_str(), pb, &wr); }
                     if (hr < 0) return hr;
                 } else {
                     DWORD ph[3] = { p, sizeof(DWORD), owner_->u_.dw[p - 15] };
-                    hr = s->Write(ph, sizeof(ph), &wr);
+                    { tt::AppCall app; hr = s->Write(ph, sizeof(ph), &wr); }
                     if (hr < 0) return hr;
                 }
             }
             if (extra_empty_path) {
                 static const WCHAR kSlash[2] = { '/', 0 };
                 DWORD ph[2] = { Uri_PROPERTY_PATH_, (DWORD)sizeof(kSlash) };
-                hr = s->Write(ph, sizeof(ph), &wr);
+                { tt::AppCall app; hr = s->Write(ph, sizeof(ph), &wr); }
                 if (hr < 0) return hr;
-                hr = s->Write(kSlash, (DWORD)sizeof(kSlash), &wr);
+                { tt::AppCall app; hr = s->Write(kSlash, (DWORD)sizeof(kSlash), &wr); }
                 if (hr < 0) return hr;
             }
             return S_OK;
@@ -2547,16 +2545,14 @@ class UriObj final : public tt::Com<UriObj, IUriPriv_> {
         {
             (void)riid; (void)pv; (void)pvDestContext;
             auto *s = (IStream_um *)pStm;
-            if (!s || !tt_mem_readable(s, sizeof(void *))) return E_POINTER;
-            void *vtbl = nullptr;
-            memcpy(&vtbl, s, sizeof(void *));
-            if (!vtbl || !tt_mem_readable(vtbl, 5 * sizeof(void *))) return E_POINTER;
+            if (!tt_probe_com_slots(s, { 4 }, false)) return E_POINTER;
             if (!valid_ctx(dwDestContext, mshlflags)) return E_INVALIDARG_;
             uint64_t psize = owner_->pstm_.size_max_impl(true);
             if (psize > 0x7fffffffu - 2 * sizeof(DWORD)) return E_OUTOFMEMORY_;
             DWORD mhdr[2] = { (DWORD)(psize + 2 * sizeof(DWORD)), dwDestContext };
             ULONG wr = 0;
-            HRESULT hr = s->Write(mhdr, sizeof(mhdr), &wr);
+            HRESULT hr;
+            { tt::AppCall app; hr = s->Write(mhdr, sizeof(mhdr), &wr); }
             if (FAILED(hr)) return hr;
             return owner_->pstm_.save_impl(pStm, true);
         }
@@ -2565,13 +2561,11 @@ class UriObj final : public tt::Com<UriObj, IUriPriv_> {
             if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
             *ppv = nullptr;
             auto *s = (IStream_um *)pStm;
-            if (!s || !tt_mem_readable(s, sizeof(void *))) return E_POINTER;
-            void *vtbl = nullptr;
-            memcpy(&vtbl, s, sizeof(void *));
-            if (!vtbl || !tt_mem_readable(vtbl, 5 * sizeof(void *))) return E_POINTER;
+            if (!tt_probe_com_slots(s, { 3 }, false)) return E_POINTER;
             DWORD mhdr[2] = {};
             ULONG rd = 0;
-            HRESULT hr = s->Read(mhdr, sizeof(mhdr), &rd);
+            HRESULT hr;
+            { tt::AppCall app; hr = s->Read(mhdr, sizeof(mhdr), &rd); }
             if (FAILED(hr) || rd != sizeof(mhdr)) return FAILED(hr) ? hr : E_FAIL_;
             hr = owner_->pstm_.Load(pStm);
             if (FAILED(hr)) return hr;
@@ -3038,11 +3032,15 @@ class UriBuilderObj final : public tt::Com<UriBuilderObj, IUriBuilder_> {
             f.has_query = iuri_get_str(uri, Uri_PROPERTY_QUERY_, f.query);
             f.has_frag = iuri_get_str(uri, Uri_PROPERTY_FRAGMENT_, f.frag);
             BOOL bport = FALSE;
-            if (SUCCEEDED(uri->HasProperty(Uri_PROPERTY_PORT_, &bport)) && bport) {
+            HRESULT hphr;
+            { tt::AppCall app; hphr = uri->HasProperty(Uri_PROPERTY_PORT_, &bport); }
+            if (SUCCEEDED(hphr) && bport) {
                 DWORD p = 0;
-                if (uri->GetPort(&p) == S_OK) {
+                HRESULT gphr;
+                { tt::AppCall app; gphr = uri->GetPort(&p); }
+                if (gphr == S_OK) {
                     DWORD sid = URL_SCHEME_UNKNOWN_, def_p = 0;
-                    uri->GetScheme(&sid);
+                    { tt::AppCall app; uri->GetScheme(&sid); }
                     bool explicit_p = true;
                     if (default_port_for_scheme(sid, &def_p) && p == def_p) {
                         std::u16string auth;
@@ -3061,10 +3059,16 @@ class UriBuilderObj final : public tt::Com<UriBuilderObj, IUriBuilder_> {
                 }
             }
             IUriPriv_ *priv = nullptr;
-            if (SUCCEEDED(uri->QueryInterface(IID_IUriPriv_, (void **)&priv)) && priv) {
+            HRESULT qhr;
+            { tt::AppCall app; qhr = uri->QueryInterface(IID_IUriPriv_, (void **)&priv); }
+            if (SUCCEEDED(qhr) && priv) {
                 DWORD cf = 0;
-                if (SUCCEEDED(priv->GetCreateFlags(&cf))) { f.has_orig_flags = true; f.orig_flags = cf; }
-                priv->Release();
+                if (tt_probe_com_slots(priv, { 31 }, false)) {
+                    HRESULT cfhr;
+                    { tt::AppCall app; cfhr = priv->GetCreateFlags(&cf); }
+                    if (SUCCEEDED(cfhr)) { f.has_orig_flags = true; f.orig_flags = cf; }
+                }
+                if (tt_probe_com_slots(priv, { 2 }, false)) { tt::AppCall app; priv->Release(); }
             }
         }
         return f;
@@ -6831,12 +6835,14 @@ static IBindStatusCallback_ *snapshot_bsc_holder(tt::IUnknown *unk);
 
 IBindStatusCallback_ *get_bsc_from_bc(ttcom::IBindCtx *pbc)
 {
-    if (!pbc) return nullptr;
+    if (!tt_probe_com_slots(pbc, { 10 }, false)) return nullptr;
     tt::IUnknown *unk = nullptr;
     char16_t key[] = u"_BSCB_Holder_";
-    if (FAILED(pbc->GetObjectParam((WCHAR *)key, &unk)) || !unk) return nullptr;
+    HRESULT hr;
+    { tt::AppCall app; hr = pbc->GetObjectParam((WCHAR *)key, &unk); }
+    if (FAILED(hr) || !unk) return nullptr;
     IBindStatusCallback_ *bsc = snapshot_bsc_holder(unk);
-    unk->Release();
+    if (tt_probe_com_slots(unk, { 2 }, false)) { tt::AppCall app; unk->Release(); }
     return bsc;
 }
 
@@ -8228,14 +8234,15 @@ public:
     HRESULT WINAPI Load(void *stm) override
     {
         IStream_um *s = (IStream_um *)stm;
-        if (!s) return E_POINTER;
+        if (!tt_probe_com_slots(s, { 3 }, false)) return E_POINTER;
         DWORD cb = 0;
         ULONG rd = 0;
-        HRESULT hr = s->Read(&cb, sizeof cb, &rd);
+        HRESULT hr;
+        { tt::AppCall app; hr = s->Read(&cb, sizeof cb, &rd); }
         if (hr < 0 || rd != sizeof cb) return hr < 0 ? hr : STG_E_READFAULT_;
         if (cb < 2 || cb > 0x40000 || (cb & 1)) return E_FAIL_;
         std::u16string buf(cb / 2, 0);
-        hr = s->Read(buf.data(), cb, &rd);
+        { tt::AppCall app; hr = s->Read(buf.data(), cb, &rd); }
         if (hr < 0 || rd != cb) return hr < 0 ? hr : STG_E_READFAULT_;
         while (!buf.empty() && buf.back() == 0) buf.pop_back();
         IUri_ *new_uri = nullptr;
@@ -8254,13 +8261,14 @@ public:
     {
         (void)fClearDirty;
         IStream_um *s = (IStream_um *)stm;
-        if (!s) return E_POINTER;
+        if (!tt_probe_com_slots(s, { 4 }, false)) return E_POINTER;
         std::u16string u = get_url_string();
         DWORD cb = (DWORD)((u.size() + 1) * sizeof(WCHAR));
         ULONG wr = 0;
-        HRESULT hr = s->Write(&cb, sizeof cb, &wr);
+        HRESULT hr;
+        { tt::AppCall app; hr = s->Write(&cb, sizeof cb, &wr); }
         if (hr < 0 || wr != sizeof cb) return hr < 0 ? hr : STG_E_READFAULT_;
-        hr = s->Write(u.c_str(), cb, &wr);
+        { tt::AppCall app; hr = s->Write(u.c_str(), cb, &wr); }
         if (hr < 0 || wr != cb) return hr < 0 ? hr : STG_E_READFAULT_;
         return S_OK;
     }
@@ -10688,9 +10696,10 @@ static WINAPI HRESULT tt_CopyStgMedium(const STGMEDIUM_ *pcstgmedSrc, STGMEDIUM_
     /* When pUnkForRelease owns the storage medium, share src.h and only AddRef pUnkForRelease so
      * ole32!ReleaseStgMedium frees the shared medium cleanly with zero handle or refcount leaks. */
     if (src.pUnkForRelease) {
+        if (!tt_probe_com_slots(src.pUnkForRelease, { 1 }, false)) return E_INVALIDARG_;
         dst.h = src.h;
         dst.pUnkForRelease = src.pUnkForRelease;
-        dst.pUnkForRelease->AddRef();
+        { tt::AppCall app; dst.pUnkForRelease->AddRef(); }
         memcpy(pstgmedDest, &dst, sizeof dst);
         return S_OK;
     }
@@ -10732,7 +10741,11 @@ static WINAPI HRESULT tt_CopyStgMedium(const STGMEDIUM_ *pcstgmedSrc, STGMEDIUM_
     case TYMED_ISTREAM_:
     case TYMED_ISTORAGE_:
         dst.h = src.h;
-        if (dst.h) ((tt::IUnknown *)dst.h)->AddRef();
+        if (dst.h) {
+            if (!tt_probe_com_slots(dst.h, { 1 }, false)) return E_INVALIDARG_;
+            tt::AppCall app;
+            ((tt::IUnknown *)dst.h)->AddRef();
+        }
         break;
     case TYMED_GDI_:
     case TYMED_MFPICT_:
@@ -10750,17 +10763,6 @@ static WINAPI HRESULT tt_CopyStgMedium(const STGMEDIUM_ *pcstgmedSrc, STGMEDIUM_
 
     memcpy(pstgmedDest, &dst, sizeof dst);
     return S_OK;
-}
-
-static bool probe_unk_slot(const void *unk, size_t slot)
-{
-    if (!unk || !tt_mem_readable(unk, sizeof(void *))) return false;
-    void *vt = nullptr;
-    memcpy(&vt, unk, sizeof vt);
-    if (!vt || !tt_mem_readable(vt, (slot + 1) * sizeof(void *))) return false;
-    void *fn = nullptr;
-    memcpy(&fn, (const uint8_t *)vt + slot * sizeof(void *), sizeof fn);
-    return fn != nullptr && tt_mem_readable(fn, 1);
 }
 
 extern bool tt_ole32_malloc_spy_is_spied(void *);
@@ -10792,7 +10794,7 @@ static WINAPI void tt_ReleaseBindInfo(BINDINFO_ *pbindinfo)
     if (sz >= offsetof(BINDINFO_, pUnk) + sizeof(tt::IUnknown *)) {
         tt::IUnknown *unk = nullptr;
         memcpy(&unk, &pbindinfo->pUnk, sizeof unk);
-        if (probe_unk_slot(unk, 2)) unk->Release();
+        if (tt_probe_com_slots(unk, { 2 }, false)) { tt::AppCall app; unk->Release(); }
     }
     memset(pbindinfo, 0, sz);
     memcpy(&pbindinfo->cbSize, &sz, sizeof sz);
@@ -10875,8 +10877,8 @@ static WINAPI HRESULT tt_CopyBindInfo(const BINDINFO_ *pcbiSrc, BINDINFO_ *pbiDe
         tt::IUnknown *src_unk = nullptr;
         memcpy(&src_unk, sb + offsetof(BINDINFO_, pUnk), sizeof src_unk);
         if (src_unk) {
-            if (!probe_unk_slot(src_unk, 1)) { tt_ReleaseBindInfo(pbiDest); return E_INVALIDARG_; }
-            src_unk->AddRef();
+            if (!tt_probe_com_slots(src_unk, { 1 }, false)) { tt_ReleaseBindInfo(pbiDest); return E_INVALIDARG_; }
+            { tt::AppCall app; src_unk->AddRef(); }
             memcpy(&pbiDest->pUnk, &src_unk, sizeof src_unk);
         }
     }
@@ -10904,11 +10906,12 @@ class BindStatusCallbackHolder final : public IBindStatusCallbackHolder_um {
         sp = sp_;
         pthread_mutex_unlock(&mu_);
         if (!cb) return E_NOINTERFACE;
-        HRESULT hr = cb->QueryInterface(iid, ppv);
+        HRESULT hr;
+        { tt::AppCall app; hr = cb->QueryInterface(iid, ppv); }
         if (SUCCEEDED(hr) && *ppv) return hr;
         *ppv = nullptr;
-        if (sp) {
-            hr = sp->QueryService(&sid, &iid, ppv);
+        if (sp && tt_probe_com_slots(sp.get(), { 3 }, false)) {
+            { tt::AppCall app; hr = sp->QueryService(&sid, &iid, ppv); }
             if (SUCCEEDED(hr) && *ppv) return hr;
             *ppv = nullptr;
         }
@@ -10948,8 +10951,8 @@ class BindStatusCallbackHolder final : public IBindStatusCallbackHolder_um {
             HRESULT hr = S_OK;
             IHttpNegotiate_um *hn = nullptr;
             if (SUCCEEDED(p->query_target(IID_IHttpNegotiate_um, IID_IHttpNegotiate_um, (void **)&hn)) && hn) {
-                hr = hn->BeginningTransaction(szURL, szHeaders, dwReserved, &local_hdrs);
-                hn->Release();
+                if (tt_probe_com_slots(hn, { 3 }, false)) { tt::AppCall app; hr = hn->BeginningTransaction(szURL, szHeaders, dwReserved, &local_hdrs); }
+                if (tt_probe_com_slots(hn, { 2 }, false)) { tt::AppCall app; hn->Release(); }
             }
             if (pszAdditionalHeaders && tt_mem_writable(pszAdditionalHeaders, sizeof(WCHAR *)))
                 *pszAdditionalHeaders = local_hdrs;
@@ -10963,8 +10966,8 @@ class BindStatusCallbackHolder final : public IBindStatusCallbackHolder_um {
             HRESULT hr = S_OK;
             IHttpNegotiate_um *hn = nullptr;
             if (SUCCEEDED(p->query_target(IID_IHttpNegotiate_um, IID_IHttpNegotiate_um, (void **)&hn)) && hn) {
-                hr = hn->OnResponse(dwResponseCode, szResponseHeaders, szRequestHeaders, &local_hdrs);
-                hn->Release();
+                if (tt_probe_com_slots(hn, { 4 }, false)) { tt::AppCall app; hr = hn->OnResponse(dwResponseCode, szResponseHeaders, szRequestHeaders, &local_hdrs); }
+                if (tt_probe_com_slots(hn, { 2 }, false)) { tt::AppCall app; hn->Release(); }
             }
             if (pszAdditionalRequestHeaders && tt_mem_writable(pszAdditionalRequestHeaders, sizeof(WCHAR *)))
                 *pszAdditionalRequestHeaders = local_hdrs;
@@ -10976,8 +10979,9 @@ class BindStatusCallbackHolder final : public IBindStatusCallbackHolder_um {
         {
             IHttpNegotiate2_um *hn2 = nullptr;
             if (SUCCEEDED(p->query_target(IID_IHttpNegotiate2_um, IID_IHttpNegotiate2_um, (void **)&hn2)) && hn2) {
-                HRESULT hr = hn2->GetRootSecurityId(pbSecurityId, pcbSecurityId, dwReserved);
-                hn2->Release();
+                HRESULT hr = E_NOTIMPL;
+                if (tt_probe_com_slots(hn2, { 5 }, false)) { tt::AppCall app; hr = hn2->GetRootSecurityId(pbSecurityId, pcbSecurityId, dwReserved); }
+                if (tt_probe_com_slots(hn2, { 2 }, false)) { tt::AppCall app; hn2->Release(); }
                 return hr;
             }
             return E_NOTIMPL;
@@ -10994,8 +10998,9 @@ class BindStatusCallbackHolder final : public IBindStatusCallbackHolder_um {
         {
             IAuthenticate_um *au = nullptr;
             if (SUCCEEDED(p->query_target(IID_IAuthenticate_um, IID_IAuthenticate_um, (void **)&au)) && au) {
-                HRESULT hr = au->Authenticate(phwnd, pszUsername, pszPassword);
-                au->Release();
+                HRESULT hr = E_FAIL_;
+                if (tt_probe_com_slots(au, { 3 }, false)) { tt::AppCall app; hr = au->Authenticate(phwnd, pszUsername, pszPassword); }
+                if (tt_probe_com_slots(au, { 2 }, false)) { tt::AppCall app; au->Release(); }
                 return hr;
             }
             return E_FAIL_;
@@ -11013,9 +11018,12 @@ class BindStatusCallbackHolder final : public IBindStatusCallbackHolder_um {
         {
             auto cb = p->get_cb();
             IInternetBindInfo_um *bi = nullptr;
-            if (cb && SUCCEEDED(cb->QueryInterface(IID_IInternetBindInfo_um, (void **)&bi)) && bi) {
-                HRESULT hr = bi->GetBindString(ulStringType, ppwzStr, cEl, pcElFetched);
-                bi->Release();
+            HRESULT qhr = E_NOINTERFACE;
+            if (cb) { tt::AppCall app; qhr = cb->QueryInterface(IID_IInternetBindInfo_um, (void **)&bi); }
+            if (SUCCEEDED(qhr) && bi) {
+                HRESULT hr = E_NOINTERFACE;
+                if (tt_probe_com_slots(bi, { 4 }, false)) { tt::AppCall app; hr = bi->GetBindString(ulStringType, ppwzStr, cEl, pcElFetched); }
+                if (tt_probe_com_slots(bi, { 2 }, false)) { tt::AppCall app; bi->Release(); }
                 return hr;
             }
             return E_NOINTERFACE;
@@ -11102,7 +11110,9 @@ public:
         std::shared_ptr<IServiceProvider_um> new_sp;
         if (new_cb) {
             IServiceProvider_um *sp = nullptr;
-            if (SUCCEEDED(new_cb->QueryInterface(IID_IServiceProvider_um, (void **)&sp)) && sp)
+            HRESULT qhr;
+            { tt::AppCall app; qhr = new_cb->QueryInterface(IID_IServiceProvider_um, (void **)&sp); }
+            if (SUCCEEDED(qhr) && sp)
                 new_sp = make_com_ref(sp, false);
         }
         std::shared_ptr<IBindStatusCallback_> old_cb;
@@ -11115,7 +11125,7 @@ public:
         pthread_mutex_unlock(&mu_);
         old_sp.reset();
         IBindStatusCallback_ *ret = old_cb.get();
-        if (ret) ret->AddRef();
+        if (ret && tt_probe_com_slots(ret, { 1 }, false)) { tt::AppCall app; ret->AddRef(); }
         old_cb.reset();
         return ret;
     }
@@ -11140,48 +11150,62 @@ public:
         return E_NOINTERFACE;
     }
 
-    HRESULT WINAPI OnStartBinding(DWORD dwReserved, IBinding_ *pib) override { (void)dwReserved; auto cb = get_cb(); return cb ? cb->OnStartBinding(0xff, pib) : S_OK; }
-    HRESULT WINAPI GetPriority(LONG *pnPriority) override { auto cb = get_cb(); return cb ? cb->GetPriority(pnPriority) : S_OK; }
-    HRESULT WINAPI OnLowResource(DWORD reserved) override { auto cb = get_cb(); return cb ? cb->OnLowResource(reserved) : S_OK; }
+    HRESULT WINAPI OnStartBinding(DWORD dwReserved, IBinding_ *pib) override { (void)dwReserved; auto cb = get_cb(); if (!cb) return S_OK; tt::AppCall app; return cb->OnStartBinding(0xff, pib); }
+    HRESULT WINAPI GetPriority(LONG *pnPriority) override { auto cb = get_cb(); if (!cb) return S_OK; tt::AppCall app; return cb->GetPriority(pnPriority); }
+    HRESULT WINAPI OnLowResource(DWORD reserved) override { auto cb = get_cb(); if (!cb) return S_OK; tt::AppCall app; return cb->OnLowResource(reserved); }
     HRESULT WINAPI OnProgress(ULONG ulProgress, ULONG ulProgressMax, ULONG ulStatusCode, const WCHAR *szStatusText) override
     {
         auto cb = get_cb();
-        return cb ? cb->OnProgress(ulProgress, ulProgressMax, ulStatusCode, szStatusText) : S_OK;
+        if (!cb) return S_OK;
+        tt::AppCall app;
+        return cb->OnProgress(ulProgress, ulProgressMax, ulStatusCode, szStatusText);
     }
-    HRESULT WINAPI OnStopBinding(HRESULT hresult, const WCHAR *szError) override { auto cb = get_cb(); return cb ? cb->OnStopBinding(hresult, szError) : S_OK; }
+    HRESULT WINAPI OnStopBinding(HRESULT hresult, const WCHAR *szError) override { auto cb = get_cb(); if (!cb) return S_OK; tt::AppCall app; return cb->OnStopBinding(hresult, szError); }
     HRESULT WINAPI GetBindInfo(DWORD *grfBINDF, BINDINFO_ *pbindinfo) override
     {
         auto cb = get_cb();
         if (!cb) return S_OK;
         IBindStatusCallbackEx_ *ex = nullptr;
-        if (SUCCEEDED(cb->QueryInterface(IID_IBindStatusCallbackEx_, (void **)&ex)) && ex) {
+        HRESULT qhr;
+        { tt::AppCall app; qhr = cb->QueryInterface(IID_IBindStatusCallbackEx_, (void **)&ex); }
+        if (SUCCEEDED(qhr) && ex) {
             DWORD bindf2 = 0, res = 0;
-            HRESULT hr = ex->GetBindInfoEx(grfBINDF, pbindinfo, &bindf2, &res);
-            ex->Release();
+            HRESULT hr = E_NOTIMPL;
+            if (tt_probe_com_slots(ex, { 11 }, false)) { tt::AppCall app; hr = ex->GetBindInfoEx(grfBINDF, pbindinfo, &bindf2, &res); }
+            if (tt_probe_com_slots(ex, { 2 }, false)) { tt::AppCall app; ex->Release(); }
             return hr;
         }
+        tt::AppCall app;
         return cb->GetBindInfo(grfBINDF, pbindinfo);
     }
     HRESULT WINAPI OnDataAvailable(DWORD grfBSCF, DWORD dwSize, FORMATETC_ *pformatetc, STGMEDIUM_ *pstgmed) override
     {
         auto cb = get_cb();
-        return cb ? cb->OnDataAvailable(grfBSCF, dwSize, pformatetc, pstgmed) : S_OK;
+        if (!cb) return S_OK;
+        tt::AppCall app;
+        return cb->OnDataAvailable(grfBSCF, dwSize, pformatetc, pstgmed);
     }
     HRESULT WINAPI OnObjectAvailable(const GUID *riid, tt::IUnknown *punk) override
     {
         auto cb = get_cb();
-        return cb ? cb->OnObjectAvailable(riid, punk) : S_OK;
+        if (!cb) return S_OK;
+        tt::AppCall app;
+        return cb->OnObjectAvailable(riid, punk);
     }
     HRESULT WINAPI GetBindInfoEx(DWORD *grfBINDF, BINDINFO_ *pbindinfo, DWORD *grfBINDF2, DWORD *pdwReserved) override
     {
         auto cb = get_cb();
         if (!cb) return S_OK;
         IBindStatusCallbackEx_ *ex = nullptr;
-        if (SUCCEEDED(cb->QueryInterface(IID_IBindStatusCallbackEx_, (void **)&ex)) && ex) {
-            HRESULT hr = ex->GetBindInfoEx(grfBINDF, pbindinfo, grfBINDF2, pdwReserved);
-            ex->Release();
+        HRESULT qhr;
+        { tt::AppCall app; qhr = cb->QueryInterface(IID_IBindStatusCallbackEx_, (void **)&ex); }
+        if (SUCCEEDED(qhr) && ex) {
+            HRESULT hr = E_NOTIMPL;
+            if (tt_probe_com_slots(ex, { 11 }, false)) { tt::AppCall app; hr = ex->GetBindInfoEx(grfBINDF, pbindinfo, grfBINDF2, pdwReserved); }
+            if (tt_probe_com_slots(ex, { 2 }, false)) { tt::AppCall app; ex->Release(); }
             return hr;
         }
+        tt::AppCall app;
         return cb->GetBindInfo(grfBINDF, pbindinfo);
     }
 };
@@ -11191,9 +11215,9 @@ class AsyncBindCtxObj final : public tt::Com<AsyncBindCtxObj, ttcom::IBindCtx> {
 public:
     explicit AsyncBindCtxObj(ttcom::IBindCtx *inner) : inner_(inner)
     {
-        if (inner_) inner_->AddRef();
+        if (inner_) { tt::AppCall app; inner_->AddRef(); }
     }
-    ~AsyncBindCtxObj() { if (inner_) inner_->Release(); }
+    ~AsyncBindCtxObj() { if (inner_ && tt_probe_com_slots(inner_, { 2 }, false)) { tt::AppCall app; inner_->Release(); } }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -11206,16 +11230,16 @@ public:
         }
         return E_NOINTERFACE;
     }
-    HRESULT WINAPI RegisterObjectBound(tt::IUnknown *obj) override { return inner_->RegisterObjectBound(obj); }
-    HRESULT WINAPI RevokeObjectBound(tt::IUnknown *obj) override { return inner_->RevokeObjectBound(obj); }
-    HRESULT WINAPI ReleaseBoundObjects() override { return inner_->ReleaseBoundObjects(); }
-    HRESULT WINAPI SetBindOptions(ttcom::BIND_OPTS3 *opts) override { return inner_->SetBindOptions(opts); }
-    HRESULT WINAPI GetBindOptions(ttcom::BIND_OPTS3 *opts) override { return inner_->GetBindOptions(opts); }
-    HRESULT WINAPI GetRunningObjectTable(ttcom::IRunningObjectTable **out) override { return inner_->GetRunningObjectTable(out); }
-    HRESULT WINAPI RegisterObjectParam(WCHAR *key, tt::IUnknown *obj) override { return inner_->RegisterObjectParam(key, obj); }
-    HRESULT WINAPI GetObjectParam(WCHAR *key, tt::IUnknown **out) override { return inner_->GetObjectParam(key, out); }
-    HRESULT WINAPI EnumObjectParam(ttcom::IEnumString **out) override { return inner_->EnumObjectParam(out); }
-    HRESULT WINAPI RevokeObjectParam(WCHAR *key) override { return inner_->RevokeObjectParam(key); }
+    HRESULT WINAPI RegisterObjectBound(tt::IUnknown *obj) override { tt::AppCall app; return inner_->RegisterObjectBound(obj); }
+    HRESULT WINAPI RevokeObjectBound(tt::IUnknown *obj) override { tt::AppCall app; return inner_->RevokeObjectBound(obj); }
+    HRESULT WINAPI ReleaseBoundObjects() override { tt::AppCall app; return inner_->ReleaseBoundObjects(); }
+    HRESULT WINAPI SetBindOptions(ttcom::BIND_OPTS3 *opts) override { tt::AppCall app; return inner_->SetBindOptions(opts); }
+    HRESULT WINAPI GetBindOptions(ttcom::BIND_OPTS3 *opts) override { tt::AppCall app; return inner_->GetBindOptions(opts); }
+    HRESULT WINAPI GetRunningObjectTable(ttcom::IRunningObjectTable **out) override { tt::AppCall app; return inner_->GetRunningObjectTable(out); }
+    HRESULT WINAPI RegisterObjectParam(WCHAR *key, tt::IUnknown *obj) override { tt::AppCall app; return inner_->RegisterObjectParam(key, obj); }
+    HRESULT WINAPI GetObjectParam(WCHAR *key, tt::IUnknown **out) override { tt::AppCall app; return inner_->GetObjectParam(key, out); }
+    HRESULT WINAPI EnumObjectParam(ttcom::IEnumString **out) override { tt::AppCall app; return inner_->EnumObjectParam(out); }
+    HRESULT WINAPI RevokeObjectParam(WCHAR *key) override { tt::AppCall app; return inner_->RevokeObjectParam(key); }
 };
 
 static IBindStatusCallback_ *snapshot_bsc_holder(tt::IUnknown *unk)
@@ -11245,11 +11269,14 @@ static WINAPI HRESULT tt_RegisterBindStatusCallback(ttcom::IBindCtx *pBC, IBindS
         *ppBSCBPrev = nullptr;
     }
     if (!pBC || !pBSCb || dwReserved != 0) return E_INVALIDARG_;
+    if (!tt_probe_com_slots(pBC, { 9, 10 }, false)) return E_INVALIDARG_;
 
     char16_t key[] = u"_BSCB_Holder_";
     tt::IUnknown *prev = nullptr;
     IBindStatusCallback_ *prev_bsc = nullptr;
-    if (SUCCEEDED(pBC->GetObjectParam((WCHAR *)key, &prev)) && prev) {
+    HRESULT ghr;
+    { tt::AppCall app; ghr = pBC->GetObjectParam((WCHAR *)key, &prev); }
+    if (SUCCEEDED(ghr) && prev) {
         if (BindStatusCallbackHolder *h = LiveComMap<BindStatusCallbackHolder>::instance().acquire(prev)) {
             IBindStatusCallback_ *old_cb = h->replace_callback(pBSCb);
             h->Release();
@@ -11278,7 +11305,8 @@ static WINAPI HRESULT tt_RegisterBindStatusCallback(ttcom::IBindCtx *pBC, IBindS
         if (prev_bsc && com_vtbl_ok(prev_bsc, 3)) { tt::AppCall app; prev_bsc->Release(); }
         return E_OUTOFMEMORY_;
     }
-    HRESULT hr = pBC->RegisterObjectParam((WCHAR *)key, static_cast<IBindStatusCallbackHolder_um *>(holder));
+    HRESULT hr;
+    { tt::AppCall app; hr = pBC->RegisterObjectParam((WCHAR *)key, static_cast<IBindStatusCallbackHolder_um *>(holder)); }
     holder->Release();
     if (SUCCEEDED(hr)) {
         if (ppBSCBPrev) *ppBSCBPrev = prev_bsc;
@@ -11291,9 +11319,12 @@ static WINAPI HRESULT tt_RegisterBindStatusCallback(ttcom::IBindCtx *pBC, IBindS
 static WINAPI HRESULT tt_RevokeBindStatusCallback(ttcom::IBindCtx *pBC, IBindStatusCallback_ *pBSCb)
 {
     if (!pBC || !pBSCb) return E_INVALIDARG_;
+    if (!tt_probe_com_slots(pBC, { 10, 12 }, false)) return E_INVALIDARG_;
     char16_t key[] = u"_BSCB_Holder_";
     tt::IUnknown *cur = nullptr;
-    if (FAILED(pBC->GetObjectParam((WCHAR *)key, &cur)) || !cur) return S_OK;
+    HRESULT ghr;
+    { tt::AppCall app; ghr = pBC->GetObjectParam((WCHAR *)key, &cur); }
+    if (FAILED(ghr) || !cur) return S_OK;
     bool match = false;
     if (BindStatusCallbackHolder *h = LiveComMap<BindStatusCallbackHolder>::instance().acquire(cur)) {
         auto cb = h->get_cb();
@@ -11304,6 +11335,7 @@ static WINAPI HRESULT tt_RevokeBindStatusCallback(ttcom::IBindCtx *pBC, IBindSta
     }
     if (com_vtbl_ok(cur, 3)) { tt::AppCall app; cur->Release(); }
     if (!match) return E_FAIL_;
+    tt::AppCall app;
     return pBC->RevokeObjectParam((WCHAR *)key);
 }
 
@@ -11320,7 +11352,7 @@ static WINAPI HRESULT tt_CreateAsyncBindCtxEx(ttcom::IBindCtx *pbc, DWORD dwOpti
     bool owned_inner = false;
     if (pbc) {
         inner = pbc;
-        inner->AddRef();
+        { tt::AppCall app; inner->AddRef(); }
         owned_inner = true;
     } else {
         auto cbc = api<HRESULT (WINAPI *)(DWORD, ttcom::IBindCtx **)>("ole32", "CreateBindCtx");
@@ -11336,7 +11368,7 @@ static WINAPI HRESULT tt_CreateAsyncBindCtxEx(ttcom::IBindCtx *pbc, DWORD dwOpti
     }
 
     auto *async_bc = new (std::nothrow) AsyncBindCtxObj(inner);
-    if (owned_inner) inner->Release();
+    if (owned_inner) { tt::AppCall app; inner->Release(); }
     if (!async_bc) return E_OUTOFMEMORY_;
 
     if (pBSCb) {
@@ -11828,22 +11860,31 @@ static WINAPI HRESULT tt_RegisterMediaTypeClass(ttcom::IBindCtx *pBC, UINT ctype
         items.emplace_back(to_lower_ascii_str(s), g);
     }
     if (pBC) {
+        if (!tt_probe_com_slots(pBC, { 9, 10 }, false)) return E_POINTER;
         static const char16_t kBagKey[] = u"_TT_MEDIA_TYPE_CLASSES_";
         tt::IUnknown *unk = nullptr;
         IMediaTypeClassBag_ *bag = nullptr;
-        if (SUCCEEDED(pBC->GetObjectParam((WCHAR *)kBagKey, &unk)) && unk) {
-            unk->QueryInterface(IID_IMediaTypeClassBag_, (void **)&bag);
-            unk->Release();
+        HRESULT ghr;
+        { tt::AppCall app; ghr = pBC->GetObjectParam((WCHAR *)kBagKey, &unk); }
+        if (SUCCEEDED(ghr) && unk) {
+            if (tt_probe_com_slots(unk, { 0 }, false)) { tt::AppCall app; unk->QueryInterface(IID_IMediaTypeClassBag_, (void **)&bag); }
+            if (tt_probe_com_slots(unk, { 2 }, false)) { tt::AppCall app; unk->Release(); }
         }
         if (!bag) {
             MediaTypeClassBagImpl *nb = new (std::nothrow) MediaTypeClassBagImpl();
             if (!nb) return E_OUTOFMEMORY_;
-            HRESULT hr = pBC->RegisterObjectParam((WCHAR *)kBagKey, nb);
+            tt::UnwindUndo drop_nb(nb, [](void *p) { ((MediaTypeClassBagImpl *)p)->Release(); }, true);
+            HRESULT hr;
+            { tt::AppCall app; hr = pBC->RegisterObjectParam((WCHAR *)kBagKey, nb); }
+            drop_nb.end();
             if (FAILED(hr)) { nb->Release(); return hr; }
             bag = nb;
         }
-        for (const auto &it : items) bag->SetClass(it.first.c_str(), &it.second);
-        bag->Release();
+        if (tt_probe_com_slots(bag, { 3 }, false)) {
+            tt::AppCall app;
+            for (const auto &it : items) bag->SetClass(it.first.c_str(), &it.second);
+        }
+        if (tt_probe_com_slots(bag, { 2 }, false)) { tt::AppCall app; bag->Release(); }
         return S_OK;
     }
     pthread_mutex_lock(&g_urlmon_ext_lock);
@@ -11866,21 +11907,27 @@ static WINAPI HRESULT tt_FindMediaTypeClass(ttcom::IBindCtx *pBC, const char *sz
     if (!read_guest_astr(szType, type_s) || type_s.empty()) return E_INVALIDARG_;
     std::string low = to_lower_ascii_str(type_s);
     if (pBC) {
+        if (!tt_probe_com_slots(pBC, { 10 }, false)) return E_POINTER;
         static const char16_t kBagKey[] = u"_TT_MEDIA_TYPE_CLASSES_";
         tt::IUnknown *unk = nullptr;
-        if (SUCCEEDED(pBC->GetObjectParam((WCHAR *)kBagKey, &unk)) && unk) {
+        HRESULT ghr;
+        { tt::AppCall app; ghr = pBC->GetObjectParam((WCHAR *)kBagKey, &unk); }
+        if (SUCCEEDED(ghr) && unk) {
             IMediaTypeClassBag_ *bag = nullptr;
-            if (SUCCEEDED(unk->QueryInterface(IID_IMediaTypeClassBag_, (void **)&bag)) && bag) {
+            HRESULT qhr = E_NOINTERFACE;
+            if (tt_probe_com_slots(unk, { 0 }, false)) { tt::AppCall app; qhr = unk->QueryInterface(IID_IMediaTypeClassBag_, (void **)&bag); }
+            if (SUCCEEDED(qhr) && bag) {
                 GUID g = {};
-                HRESULT hr = bag->GetClass(low.c_str(), &g);
-                bag->Release();
+                HRESULT hr = E_FAIL_;
+                if (tt_probe_com_slots(bag, { 4 }, false)) { tt::AppCall app; hr = bag->GetClass(low.c_str(), &g); }
+                if (tt_probe_com_slots(bag, { 2 }, false)) { tt::AppCall app; bag->Release(); }
                 if (SUCCEEDED(hr)) {
-                    unk->Release();
+                    if (tt_probe_com_slots(unk, { 2 }, false)) { tt::AppCall app; unk->Release(); }
                     memcpy(pclsID, &g, sizeof g);
                     return S_OK;
                 }
             }
-            unk->Release();
+            if (tt_probe_com_slots(unk, { 2 }, false)) { tt::AppCall app; unk->Release(); }
         }
     }
     {
@@ -13264,8 +13311,12 @@ class BscMarshalProxy final : public IBindStatusCallbackEx_ {
         stub_bi.szCustomVerb = has_verb ? dup_co_wstr_safe(orig.szCustomVerb) : nullptr;
         stub_bi.cbstgmedData = orig.cbstgmedData;
 
-        HRESULT hr = is_ex ? target_ex_->GetBindInfoEx(grfBINDF, &stub_bi, grfBINDF2, pdwReserved)
-                           : target_->GetBindInfo(grfBINDF, &stub_bi);
+        HRESULT hr;
+        {
+            tt::AppCall app;
+            hr = is_ex ? target_ex_->GetBindInfoEx(grfBINDF, &stub_bi, grfBINDF2, pdwReserved)
+                       : target_->GetBindInfo(grfBINDF, &stub_bi);
+        }
 
         auto rsm  = api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium");
         if (SUCCEEDED(hr)) {
@@ -13309,7 +13360,7 @@ class BscMarshalProxy final : public IBindStatusCallbackEx_ {
         pthread_mutex_lock(&lock_);
         drop.swap(held_unks_);
         pthread_mutex_unlock(&lock_);
-        for (tt::IUnknown *u : drop) if (u) u->Release();
+        for (tt::IUnknown *u : drop) if (u && tt_probe_com_slots(u, { 2 }, false)) { tt::AppCall app; u->Release(); }
     }
 
 public:
@@ -13317,15 +13368,17 @@ public:
     {
         if (target_) {
             IBindStatusCallbackEx_ *ex = nullptr;
-            if (SUCCEEDED(target_->QueryInterface(IID_IBindStatusCallbackEx_, (void **)&ex)) && ex)
+            HRESULT qhr;
+            { tt::AppCall app; qhr = target_->QueryInterface(IID_IBindStatusCallbackEx_, (void **)&ex); }
+            if (SUCCEEDED(qhr) && ex)
                 target_ex_ = ex;
         }
     }
     ~BscMarshalProxy()
     {
         release_held_unks();
-        if (target_ex_) target_ex_->Release();
-        if (target_) target_->Release();
+        if (target_ex_ && tt_probe_com_slots(target_ex_, { 2 }, false)) { tt::AppCall app; target_ex_->Release(); }
+        if (target_ && tt_probe_com_slots(target_, { 2 }, false)) { tt::AppCall app; target_->Release(); }
         pthread_mutex_destroy(&lock_);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -13345,7 +13398,9 @@ public:
             AddRef();
             return S_OK;
         }
-        return target_ ? target_->QueryInterface(*piid, out) : E_NOINTERFACE;
+        if (!target_) return E_NOINTERFACE;
+        tt::AppCall app;
+        return target_->QueryInterface(*piid, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -13354,13 +13409,14 @@ public:
         if (!r) delete this;
         return (ULONG)r;
     }
-    HRESULT WINAPI OnStartBinding(DWORD dwReserved, IBinding_ *pib) override { return target_->OnStartBinding(dwReserved, pib); }
-    HRESULT WINAPI GetPriority(LONG *pnPriority) override { return target_->GetPriority(pnPriority); }
-    HRESULT WINAPI OnLowResource(DWORD reserved) override { return target_->OnLowResource(reserved); }
-    HRESULT WINAPI OnProgress(ULONG p, ULONG pm, ULONG sc, const WCHAR *st) override { return target_->OnProgress(p, pm, sc, st); }
+    HRESULT WINAPI OnStartBinding(DWORD dwReserved, IBinding_ *pib) override { tt::AppCall app; return target_->OnStartBinding(dwReserved, pib); }
+    HRESULT WINAPI GetPriority(LONG *pnPriority) override { tt::AppCall app; return target_->GetPriority(pnPriority); }
+    HRESULT WINAPI OnLowResource(DWORD reserved) override { tt::AppCall app; return target_->OnLowResource(reserved); }
+    HRESULT WINAPI OnProgress(ULONG p, ULONG pm, ULONG sc, const WCHAR *st) override { tt::AppCall app; return target_->OnProgress(p, pm, sc, st); }
     HRESULT WINAPI OnStopBinding(HRESULT hr, const WCHAR *err) override
     {
-        HRESULT r = target_->OnStopBinding(hr, err);
+        HRESULT r;
+        { tt::AppCall app; r = target_->OnStopBinding(hr, err); }
         release_held_unks();
         return r;
     }
@@ -13370,8 +13426,10 @@ public:
     }
     HRESULT WINAPI OnDataAvailable(DWORD grfBSCF, DWORD dwSize, FORMATETC_ *pformatetc, STGMEDIUM_ *pstgmed) override
     {
-        if (!pstgmed || !tt_mem_readable(pstgmed, sizeof(STGMEDIUM_)))
+        if (!pstgmed || !tt_mem_readable(pstgmed, sizeof(STGMEDIUM_))) {
+            tt::AppCall app;
             return target_->OnDataAvailable(grfBSCF, dwSize, pformatetc, pstgmed);
+        }
         STGMEDIUM_ in_m = {};
         memcpy(&in_m, pstgmed, sizeof in_m);
         STGMEDIUM_ m = {};
@@ -13379,25 +13437,26 @@ public:
         m.pUnkForRelease = in_m.pUnkForRelease;
         if (in_m.tymed != TYMED_NULL_) {
             m.h = in_m.h;
-            if (in_m.pUnkForRelease && probe_unk_slot(in_m.pUnkForRelease, 1)) {
+            if (in_m.pUnkForRelease && tt_probe_com_slots(in_m.pUnkForRelease, { 1 }, false)) {
                 pthread_mutex_lock(&lock_);
                 bool seen = false;
                 for (tt::IUnknown *u : held_unks_) if (u == in_m.pUnkForRelease) { seen = true; break; }
                 pthread_mutex_unlock(&lock_);
                 if (!seen) {
-                    in_m.pUnkForRelease->AddRef();
+                    { tt::AppCall app; in_m.pUnkForRelease->AddRef(); }
                     bool undo = false;
                     pthread_mutex_lock(&lock_);
                     for (tt::IUnknown *u : held_unks_) if (u == in_m.pUnkForRelease) { undo = true; break; }
                     if (!undo) held_unks_.push_back(in_m.pUnkForRelease);
                     pthread_mutex_unlock(&lock_);
-                    if (undo) in_m.pUnkForRelease->Release();
+                    if (undo && tt_probe_com_slots(in_m.pUnkForRelease, { 2 }, false)) { tt::AppCall app; in_m.pUnkForRelease->Release(); }
                 }
             }
         }
+        tt::AppCall app;
         return target_->OnDataAvailable(grfBSCF, dwSize, pformatetc, &m);
     }
-    HRESULT WINAPI OnObjectAvailable(const GUID *riid, tt::IUnknown *punk) override { return target_->OnObjectAvailable(riid, punk); }
+    HRESULT WINAPI OnObjectAvailable(const GUID *riid, tt::IUnknown *punk) override { tt::AppCall app; return target_->OnObjectAvailable(riid, punk); }
     HRESULT WINAPI GetBindInfoEx(DWORD *grfBINDF, BINDINFO_ *pbindinfo, DWORD *grfBINDF2, DWORD *pdwReserved) override
     {
         if (!target_ex_) return E_NOINTERFACE;
@@ -13409,11 +13468,13 @@ HRESULT tt_urlmon_wrap_bsc_proxy(tt::IUnknown *itf, const GUID &iid, void **out)
 {
     if (!itf || !out) return E_INVALIDARG_;
     if (iid != IID_IBindStatusCallback_ && iid != IID_IBindStatusCallbackEx_) return E_NOINTERFACE;
+    if (!tt_probe_com_slots(itf, { 0 }, false)) return E_INVALIDARG_;
     IBindStatusCallback_ *got = nullptr;
-    HRESULT hr = itf->QueryInterface(IID_IBindStatusCallback_, (void **)&got);
+    HRESULT hr;
+    { tt::AppCall app; hr = itf->QueryInterface(IID_IBindStatusCallback_, (void **)&got); }
     if (FAILED(hr) || !got) return FAILED(hr) ? hr : E_NOINTERFACE;
     auto *px = new (std::nothrow) BscMarshalProxy(got);
-    if (!px) { got->Release(); return E_OUTOFMEMORY_; }
+    if (!px) { if (tt_probe_com_slots(got, { 2 }, false)) { tt::AppCall app; got->Release(); } return E_OUTOFMEMORY_; }
     hr = px->QueryInterface(iid, out);
     px->Release();
     return hr;

@@ -1909,6 +1909,7 @@ static void reader_reset_read_offsets(WS_XML_READER *r) {
 static HRESULT reader_emit_canon_chunk(WS_XML_READER *r, const std::string &s, WS_ERROR *error) {
     if (!r->canonActive || s.empty() || !r->canonCb) return S_OK;
     WS_BYTES b{ (ULONG)s.size(), (BYTE *)s.data() };
+    tt::AppCall app;
     return r->canonCb(r->canonState, &b, 1, nullptr, error);
 }
 
@@ -2202,7 +2203,8 @@ static HRESULT reader_fill_stream(WS_XML_READER *r, ULONG minSize, bool drainAll
                           (minSize == 0 && !r->rawInputBytes.empty())))
             break;
         ULONG got = 0;
-        HRESULT hr = r->streamReadCb(r->streamReadState, tmp.data(), bufSz, &got, nullptr, error);
+        HRESULT hr;
+        { tt::AppCall app; hr = r->streamReadCb(r->streamReadState, tmp.data(), bufSz, &got, nullptr, error); }
         if (FAILED(hr)) return hr;
         if (got == 0) {
             r->streamEof = true;
@@ -3727,8 +3729,9 @@ static void resolve_writer_xml_str_dict(const WS_XML_WRITER *w, const WS_XML_STR
     if (w->dynStringCb) {
         BOOL found = FALSE;
         ULONG id = 0;
-        if (SUCCEEDED(w->dynStringCb(w->dynStringState, own, &found, &id, nullptr)) &&
-            found && id < 0x40000000u) {
+        HRESULT hr;
+        { tt::AppCall app; hr = w->dynStringCb(w->dynStringState, own, &found, &id, nullptr); }
+        if (SUCCEEDED(hr) && found && id < 0x40000000u) {
             *hasRaw = true;
             *rawOut = (id << 1) | 1u;
         }
@@ -4360,7 +4363,7 @@ HRESULT WINAPI WsFlushWriter(WS_XML_WRITER *writer, ULONG minSize, const WS_ASYN
     if (writer->outputType == WS_XML_WRITER_OUTPUT_TYPE_STREAM && writer->streamWriteCb) {
         if (!writer->outBytes.empty() && writer->outBytes.size() >= minSize) {
             WS_BYTES b{ (ULONG)writer->outBytes.size(), writer->outBytes.data() };
-            hr = writer->streamWriteCb(writer->streamWriteState, &b, 1, nullptr, error);
+            { tt::AppCall app; hr = writer->streamWriteCb(writer->streamWriteState, &b, 1, nullptr, error); }
             if (SUCCEEDED(hr)) {
                 writer->outBytes.clear();
                 xmlnode_free_subtree(writer->ownedBof);
@@ -4584,7 +4587,7 @@ HRESULT WINAPI WsWriteEndElement(WS_XML_WRITER *writer, WS_ERROR *error) {
         HRESULT chr = serialize_node_text(writer->curElem, c14n, 0, 0, false, kMaxXmlInputBytes);
         if (FAILED(chr)) return chr;
         WS_BYTES b{ (ULONG)c14n.size(), (BYTE *)c14n.data() };
-        chr = writer->canonCb(writer->canonState, &b, 1, nullptr, error);
+        { tt::AppCall app; chr = writer->canonCb(writer->canonState, &b, 1, nullptr, error); }
         if (FAILED(chr)) return chr;
     }
 
@@ -5084,7 +5087,8 @@ HRESULT WINAPI WsPullBytes(WS_XML_WRITER *writer, WS_PULL_BYTES_CALLBACK callbac
     std::vector<uint8_t> chunk(4096);
     while (true) {
         ULONG got = 0;
-        HRESULT hr = callback(callbackState, chunk.data(), (ULONG)chunk.size(), &got, nullptr, error);
+        HRESULT hr;
+        { tt::AppCall app; hr = callback(callbackState, chunk.data(), (ULONG)chunk.size(), &got, nullptr, error); }
         if (FAILED(hr)) return hr;
         if (got == 0) break;
         if (got > chunk.size()) got = (ULONG)chunk.size();
@@ -5120,7 +5124,8 @@ HRESULT WINAPI WsPushBytes(WS_XML_WRITER *writer, WS_PUSH_BYTES_CALLBACK callbac
     if (!writer->hasOutput) return WS_E_INVALID_OPERATION;
 
     PushBytesCtx ctx;
-    HRESULT hr = callback(callbackState, push_bytes_write_cb, &ctx, nullptr, error);
+    HRESULT hr;
+    { tt::AppCall app; hr = callback(callbackState, push_bytes_write_cb, &ctx, nullptr, error); }
     if (FAILED(hr)) return hr;
     return WsWriteBytes(writer, ctx.data.empty() ? nullptr : ctx.data.data(), (ULONG)ctx.data.size(), error);
 }
@@ -6292,6 +6297,7 @@ static HRESULT read_content_value(WS_XML_READER *reader, WS_TYPE type, const voi
         case WS_CUSTOM_TYPE: {
             WS_CUSTOM_TYPE_DESCRIPTION cd;
             if (!ws_take((const WS_CUSTOM_TYPE_DESCRIPTION *)typeDesc, &cd) || !cd.readCallback || dstSize != cd.size) return E_INVALIDARG;
+            tt::AppCall app;
             return cd.readCallback(reader, WS_ELEMENT_CONTENT_TYPE_MAPPING, cd.descriptionData, heap, dst, dstSize, error);
         }
         default:
@@ -6672,6 +6678,7 @@ static HRESULT write_content_value(WS_XML_WRITER *writer, WS_TYPE type, const vo
         case WS_CUSTOM_TYPE: {
             WS_CUSTOM_TYPE_DESCRIPTION cd;
             if (!ws_take((const WS_CUSTOM_TYPE_DESCRIPTION *)typeDesc, &cd) || !cd.writeCallback || srcSize != cd.size) return E_INVALIDARG;
+            tt::AppCall app;
             return cd.writeCallback(writer, WS_ELEMENT_CONTENT_TYPE_MAPPING, cd.descriptionData, src, srcSize, error);
         }
         default:

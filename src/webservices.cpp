@@ -62,6 +62,7 @@ void invoke_async_callback(const WS_ASYNC_CONTEXT *ctx, HRESULT hr, WS_CALLBACK_
     if (!probe_read_t(ctx)) return;
     copy = *ctx;
     if (copy.callback) {
+        tt::AppCall app;
         copy.callback(hr, model, copy.callbackState);
     }
 }

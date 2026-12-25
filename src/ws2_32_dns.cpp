@@ -1291,9 +1291,11 @@ static WINAPI DWORD gai_thread(void *p)
     }
     __atomic_store_n(&q->ov->Internal, (ULONG_PTR)r, __ATOMIC_SEQ_CST);
     tt_ov_wake_if_needed(q->ov);
+    gai_cb cb = q->cb;
+    WSAOV *ov = q->ov;
     if (ev) tt_event_set(ev.get());
-    if (q->cb) q->cb((DWORD)r, 0, q->ov);
     gai_unref(q);
+    if (cb) { tt::AppCall app; cb((DWORD)r, 0, ov); }
     return 0;
 }
 typedef struct { LONG tv_sec, tv_usec; } WS_GAI_TIMEVAL;

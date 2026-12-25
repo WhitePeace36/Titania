@@ -8,6 +8,7 @@
 #include "util/ascii.h"
 #include "util/base64.h"
 #include "util/call_refs.h"
+#include "util/unwind_undo.h"
 #include "util/guid.h"
 #include "util/io_threads.h"
 #include "util/poll_eintr.h"
@@ -159,6 +160,22 @@ static void message_gone_locked(WS_MESSAGE *m) {   /* nobody finds it any more: 
 struct MessageUse {
     WS_MESSAGE *m = nullptr;
     pid_t tid = 0;
+    tt::UnwindUndo undo;
+
+    static void unwind_release(void *p) {
+        if (!p) return;
+        WS_MESSAGE *msg = (WS_MESSAGE *)p;
+        WS_MESSAGE *gone = nullptr;
+        {
+            tt::ScopedLock l(g_links);
+            const pid_t me = tt_current()->tid;
+            if (msg->busyTid == me && msg->busyDepth > 0 && --msg->busyDepth == 0) {
+                msg->busyTid = 0;
+                gone = message_reclaim_if_freed_locked(msg);
+            }
+        }
+        delete gone;
+    }
 
     HRESULT enter(WS_MESSAGE *msg) {
         WS_MESSAGE *gone = nullptr;
@@ -182,6 +199,7 @@ struct MessageUse {
             } else {
                 msg->busyTid = me;
                 msg->busyDepth++;
+                undo.held(msg);
                 m = msg;
                 tid = me;
             }
@@ -195,6 +213,7 @@ struct MessageUse {
         WS_MESSAGE *gone = nullptr;
         {
             tt::ScopedLock l(g_links);
+            undo.end();
             if (m->busyTid == tid && m->busyDepth > 0 && --m->busyDepth == 0) {
                 m->busyTid = 0;
                 gone = message_reclaim_if_freed_locked(m);
@@ -205,7 +224,7 @@ struct MessageUse {
     }
 
     ~MessageUse() { release(); }
-    MessageUse() = default;
+    __attribute__((always_inline)) MessageUse() : undo((void *)nullptr, unwind_release, false) {}
     MessageUse(const MessageUse &) = delete;
     MessageUse &operator=(const MessageUse &) = delete;
 };
@@ -1230,7 +1249,7 @@ HRESULT WINAPI WsWriteEnvelopeEnd(WS_MESSAGE *message, WS_ERROR *error) {
     message->doneCallback = nullptr;
     message->doneCallbackState = nullptr;
     use.release();
-    if (cb) cb(cbState);
+    if (cb) { tt::AppCall app; cb(cbState); }
     return hr;
 }
 
@@ -1359,7 +1378,7 @@ HRESULT WINAPI WsReadEnvelopeEnd(WS_MESSAGE *message, WS_ERROR *error) {
     message->doneCallback = nullptr;
     message->doneCallbackState = nullptr;
     use.release();
-    if (cb) cb(cbState);
+    if (cb) { tt::AppCall app; cb(cbState); }
     return hr;
 }
 
@@ -2174,10 +2193,11 @@ static void channel_abort_native(WS_CHANNEL *ch) {
 }
 
 static void channel_delete(WS_CHANNEL *ch) {
-    if (!tt_unwind_ending && ch->isCustom && ch->customCbs.freeChannelCallback && ch->customInstance)
-        ch->customCbs.freeChannelCallback(ch->customInstance);
+    auto freeCb = (!tt_unwind_ending && ch->isCustom) ? ch->customCbs.freeChannelCallback : nullptr;
+    void *inst = ch->customInstance;
     ch->magic = 0;
     delete ch;
+    if (freeCb && inst) { tt::AppCall app; freeCb(inst); }
 }
 /* A call has left the channel, whose lock it gives back here */
 static void channel_left_locked(WS_CHANNEL *ch) {
@@ -2545,8 +2565,13 @@ HRESULT WINAPI WsCreateChannel(WS_CHANNEL_TYPE channelType, WS_CHANNEL_BINDING c
     if (FAILED(hr)) { delete ch; return hr; }
 
     if (channelBinding == WS_CUSTOM_CHANNEL_BINDING && ch->customCbs.createChannelCallback) {
-        hr = ch->customCbs.createChannelCallback(channelType, ch->customParams, ch->customParamsSize,
-                                                 &ch->customInstance, error);
+        tt::UnwindUndo drop(ch, [](void *p) { delete (WS_CHANNEL *)p; }, true);
+        {
+            tt::AppCall app;
+            hr = ch->customCbs.createChannelCallback(channelType, ch->customParams, ch->customParamsSize,
+                                                     &ch->customInstance, error);
+        }
+        drop.end();
         if (FAILED(hr)) { delete ch; return hr; }
     }
 
@@ -2568,8 +2593,13 @@ HRESULT WINAPI WsCreateChannelForListener(WS_LISTENER *listener, const WS_CHANNE
     HRESULT hr = apply_channel_properties(ch, properties, propertyCount, true);
     if (FAILED(hr)) { delete ch; return hr; }
     if (listener->isCustom && listener->customCbs.createChannelForListenerCallback) {
-        hr = listener->customCbs.createChannelForListenerCallback(
-            listener->customInstance, ch->customParams, ch->customParamsSize, &ch->customInstance, error);
+        tt::UnwindUndo drop(ch, [](void *p) { delete (WS_CHANNEL *)p; }, true);
+        {
+            tt::AppCall app;
+            hr = listener->customCbs.createChannelForListenerCallback(
+                listener->customInstance, ch->customParams, ch->customParamsSize, &ch->customInstance, error);
+        }
+        drop.end();
         if (FAILED(hr)) { delete ch; return hr; }
         ch->isCustom = true;
     }
@@ -2622,16 +2652,20 @@ HRESULT WINAPI WsResetChannel(WS_CHANNEL *channel, WS_ERROR *error) {
     channel->sessionDict = {};
     channel->sessionDictBytes = 0;
     pthread_mutex_unlock(&channel->lock);
-    if (channel->isCustom && channel->customCbs.resetChannelCallback && channel->customInstance)
+    if (channel->isCustom && channel->customCbs.resetChannelCallback && channel->customInstance) {
+        tt::AppCall app;
         return channel->customCbs.resetChannelCallback(channel->customInstance, error);
+    }
     return S_OK;
 }
 
 HRESULT WINAPI WsAbortChannel(WS_CHANNEL *channel, WS_ERROR *error) {
     if (!valid_channel(channel)) return E_INVALIDARG;
     channel_abort_native(channel);
-    if (channel->isCustom && channel->customCbs.abortChannelCallback && channel->customInstance)
+    if (channel->isCustom && channel->customCbs.abortChannelCallback && channel->customInstance) {
+        tt::AppCall app;
         return channel->customCbs.abortChannelCallback(channel->customInstance, error);
+    }
     return S_OK;
 }
 
@@ -2681,8 +2715,10 @@ HRESULT WINAPI WsGetChannelProperty(WS_CHANNEL *channel, WS_CHANNEL_PROPERTY_ID 
             return S_OK;
         }
         default:
-            if (channel->isCustom && channel->customCbs.getChannelPropertyCallback && channel->customInstance)
+            if (channel->isCustom && channel->customCbs.getChannelPropertyCallback && channel->customInstance) {
+                tt::AppCall app;
                 return channel->customCbs.getChannelPropertyCallback(channel->customInstance, id, value, valueSize, error);
+            }
             return E_INVALIDARG;
     }
 }
@@ -2692,8 +2728,10 @@ HRESULT WINAPI WsSetChannelProperty(WS_CHANNEL *channel, WS_CHANNEL_PROPERTY_ID 
     if (!valid_channel(channel) || !value || !probe_read(value, valueSize)) return E_INVALIDARG;
     WS_CHANNEL_PROPERTY prop{ id, (void *)value, valueSize };
     HRESULT hr = apply_channel_properties(channel, &prop, 1, false);
-    if (SUCCEEDED(hr) && channel->isCustom && channel->customCbs.setChannelPropertyCallback && channel->customInstance)
+    if (SUCCEEDED(hr) && channel->isCustom && channel->customCbs.setChannelPropertyCallback && channel->customInstance) {
+        tt::AppCall app;
         return channel->customCbs.setChannelPropertyCallback(channel->customInstance, id, value, valueSize, error);
+    }
     return hr;
 }
 
@@ -3049,7 +3087,8 @@ HRESULT WINAPI WsOpenChannel(WS_CHANNEL *channel, const WS_ENDPOINT_ADDRESS *end
     if (channel->state != WS_CHANNEL_STATE_CREATED) return WS_E_INVALID_OPERATION;
 
     if (channel->isCustom && channel->customCbs.openChannelCallback && channel->customInstance) {
-        HRESULT hr = channel->customCbs.openChannelCallback(channel->customInstance, endpointAddress, asyncContext, error);
+        HRESULT hr;
+        { tt::AppCall app; hr = channel->customCbs.openChannelCallback(channel->customInstance, endpointAddress, asyncContext, error); }
         if (SUCCEEDED(hr)) channel->state = WS_CHANNEL_STATE_OPEN;
         return hr;
     }
@@ -3115,7 +3154,8 @@ HRESULT WINAPI WsOpenChannel(WS_CHANNEL *channel, const WS_ENDPOINT_ADDRESS *end
 HRESULT WINAPI WsCloseChannel(WS_CHANNEL *channel, const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
     if (!valid_channel(channel)) return E_INVALIDARG;
     if (channel->isCustom && channel->customCbs.closeChannelCallback && channel->customInstance) {
-        HRESULT hr = channel->customCbs.closeChannelCallback(channel->customInstance, asyncContext, error);
+        HRESULT hr;
+        { tt::AppCall app; hr = channel->customCbs.closeChannelCallback(channel->customInstance, asyncContext, error); }
         channel->state = WS_CHANNEL_STATE_CLOSED;
         return hr;
     }
@@ -3140,7 +3180,8 @@ HRESULT WINAPI WsShutdownSessionChannel(WS_CHANNEL *channel, const WS_ASYNC_CONT
     if (channel->state != WS_CHANNEL_STATE_OPEN) return WS_E_INVALID_OPERATION;
     if (!is_session_channel_type(channel->type) || channel->isSessionShutDown) return WS_E_INVALID_OPERATION;
     if (channel->isCustom && channel->customCbs.shutdownSessionChannelCallback && channel->customInstance) {
-        HRESULT hr = channel->customCbs.shutdownSessionChannelCallback(channel->customInstance, asyncContext, error);
+        HRESULT hr;
+        { tt::AppCall app; hr = channel->customCbs.shutdownSessionChannelCallback(channel->customInstance, asyncContext, error); }
         if (SUCCEEDED(hr)) channel->isSessionShutDown = TRUE;
         return hr;
     }
@@ -3222,6 +3263,7 @@ HRESULT WINAPI WsWriteMessageStart(WS_CHANNEL *channel, WS_MESSAGE *message,
     if (channel_is_foreign(channel, (const void *)channel->customCbs.writeMessageStartCallback)) {
         if (channel->state == WS_CHANNEL_STATE_FAULTED) return WS_E_OBJECT_FAULTED;
         if (channel->state != WS_CHANNEL_STATE_OPEN) return WS_E_INVALID_OPERATION;
+        tt::AppCall app;
         return channel->customCbs.writeMessageStartCallback(channel->customInstance, message, asyncContext, error);
     }
     ChannelIoScope call;
@@ -4059,6 +4101,7 @@ HRESULT WINAPI WsWriteMessageEnd(WS_CHANNEL *channel, WS_MESSAGE *message,
     if (!valid_channel(channel) || !valid_message(message)) return E_INVALIDARG;
     if (channel_is_foreign(channel, (const void *)channel->customCbs.writeMessageEndCallback)) {
         if (channel->state != WS_CHANNEL_STATE_OPEN) return WS_E_INVALID_OPERATION;
+        tt::AppCall app;
         return channel->customCbs.writeMessageEndCallback(channel->customInstance, message, asyncContext, error);
     }
     ChannelIoScope call;
@@ -4198,6 +4241,7 @@ HRESULT WINAPI WsReadMessageStart(WS_CHANNEL *channel, WS_MESSAGE *message,
     if (channel_is_foreign(channel, (const void *)channel->customCbs.readMessageStartCallback)) {
         if (channel->state == WS_CHANNEL_STATE_FAULTED) return WS_E_OBJECT_FAULTED;
         if (channel->state != WS_CHANNEL_STATE_OPEN) return WS_E_INVALID_OPERATION;
+        tt::AppCall app;
         return channel->customCbs.readMessageStartCallback(channel->customInstance, message, asyncContext, error);
     }
     ChannelIoScope call;
@@ -4217,8 +4261,10 @@ static bool message_body_unread(WS_MESSAGE *m) {
 HRESULT WINAPI WsReadMessageEnd(WS_CHANNEL *channel, WS_MESSAGE *message,
                                 const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
     if (!valid_channel(channel) || !valid_message(message)) return E_INVALIDARG;
-    if (channel_is_foreign(channel, (const void *)channel->customCbs.readMessageEndCallback))
+    if (channel_is_foreign(channel, (const void *)channel->customCbs.readMessageEndCallback)) {
+        tt::AppCall app;
         return channel->customCbs.readMessageEndCallback(channel->customInstance, message, asyncContext, error);
+    }
     ChannelIoScope call;
     HRESULT hr = call->claim(channel, ChannelCall::READ, ChannelCall::END, message);
     if (FAILED(hr)) return hr;
@@ -4231,8 +4277,10 @@ HRESULT WINAPI WsReadMessageEnd(WS_CHANNEL *channel, WS_MESSAGE *message,
 
 HRESULT WINAPI WsAbandonMessage(WS_CHANNEL *channel, WS_MESSAGE *message, WS_ERROR *error) {
     if (!valid_channel(channel) || !valid_message(message)) return E_INVALIDARG;
-    if (channel_is_foreign(channel, (const void *)channel->customCbs.abandonMessageCallback))
+    if (channel_is_foreign(channel, (const void *)channel->customCbs.abandonMessageCallback)) {
+        tt::AppCall app;
         return channel->customCbs.abandonMessageCallback(channel->customInstance, message, error);
+    }
     WS_MESSAGE *gone = nullptr;
     HRESULT hr = S_OK;
     {
@@ -4547,8 +4595,13 @@ HRESULT WINAPI WsCreateListener(WS_CHANNEL_TYPE channelType, WS_CHANNEL_BINDING 
     if (SUCCEEDED(hr)) hr = read_security(securityDescription, channelBinding, true, &l->security);
     if (FAILED(hr)) { delete l; return hr; }
     if (channelBinding == WS_CUSTOM_CHANNEL_BINDING && l->customCbs.createListenerCallback) {
-        hr = l->customCbs.createListenerCallback(channelType, l->customParams, l->customParamsSize,
-                                                 &l->customInstance, error);
+        tt::UnwindUndo drop(l, [](void *p) { delete (WS_LISTENER *)p; }, true);
+        {
+            tt::AppCall app;
+            hr = l->customCbs.createListenerCallback(channelType, l->customParams, l->customParamsSize,
+                                                     &l->customInstance, error);
+        }
+        drop.end();
         if (FAILED(hr)) { delete l; return hr; }
     }
     ws_obj_register(l, MAGIC_LIST);
@@ -4579,10 +4632,11 @@ void WINAPI WsFreeListener(WS_LISTENER *listener) {
     listener_wake(listener);
     listener_wait_idle_locked(listener);   /* freed without a close: an acceptor still uses it */
     pthread_mutex_unlock(&listener->lock);
-    if (listener->isCustom && listener->customCbs.freeListenerCallback && listener->customInstance)
-        listener->customCbs.freeListenerCallback(listener->customInstance);
+    auto freeCb = listener->isCustom ? listener->customCbs.freeListenerCallback : nullptr;
+    void *inst = listener->customInstance;
     listener->magic = 0;
     delete listener;
+    if (freeCb && inst) { tt::AppCall app; freeCb(inst); }
 }
 
 HRESULT WINAPI WsGetListenerProperty(WS_LISTENER *listener, WS_LISTENER_PROPERTY_ID id,
@@ -4609,8 +4663,10 @@ HRESULT WINAPI WsGetListenerProperty(WS_LISTENER *listener, WS_LISTENER_PROPERTY
             memcpy(value, &listener->customInstance, sizeof(void *));
             return S_OK;
         default:
-            if (listener->isCustom && listener->customCbs.getListenerPropertyCallback && listener->customInstance)
+            if (listener->isCustom && listener->customCbs.getListenerPropertyCallback && listener->customInstance) {
+                tt::AppCall app;
                 return listener->customCbs.getListenerPropertyCallback(listener->customInstance, id, value, valueSize, error);
+            }
             return E_INVALIDARG;
     }
 }
@@ -4620,8 +4676,10 @@ HRESULT WINAPI WsSetListenerProperty(WS_LISTENER *listener, WS_LISTENER_PROPERTY
     if (!valid_listener(listener) || !value || !probe_read(value, valueSize)) return E_INVALIDARG;
     WS_LISTENER_PROPERTY prop{ id, (void *)value, valueSize };
     HRESULT hr = apply_listener_properties(listener, &prop, 1, false);
-    if (SUCCEEDED(hr) && listener->isCustom && listener->customCbs.setListenerPropertyCallback && listener->customInstance)
+    if (SUCCEEDED(hr) && listener->isCustom && listener->customCbs.setListenerPropertyCallback && listener->customInstance) {
+        tt::AppCall app;
         return listener->customCbs.setListenerPropertyCallback(listener->customInstance, id, value, valueSize, error);
+    }
     return hr;
 }
 
@@ -4631,7 +4689,8 @@ HRESULT WINAPI WsOpenListener(WS_LISTENER *listener, const WS_STRING *url,
     if (listener->state != WS_LISTENER_STATE_CREATED) return WS_E_INVALID_OPERATION;
 
     if (listener->isCustom && listener->customCbs.openListenerCallback && listener->customInstance) {
-        HRESULT hr = listener->customCbs.openListenerCallback(listener->customInstance, url, asyncContext, error);
+        HRESULT hr;
+        { tt::AppCall app; hr = listener->customCbs.openListenerCallback(listener->customInstance, url, asyncContext, error); }
         if (SUCCEEDED(hr)) listener->state = WS_LISTENER_STATE_OPEN;
         return hr;
     }
@@ -4707,7 +4766,8 @@ HRESULT WINAPI WsCloseListener(WS_LISTENER *listener, const WS_ASYNC_CONTEXT *as
     if (!valid_listener(listener)) return E_INVALIDARG;
     if (listener->isCustom && listener->customCbs.closeListenerCallback && listener->customInstance) {
         listener_wake(listener);
-        HRESULT hr = listener->customCbs.closeListenerCallback(listener->customInstance, asyncContext, error);
+        HRESULT hr;
+        { tt::AppCall app; hr = listener->customCbs.closeListenerCallback(listener->customInstance, asyncContext, error); }
         listener->state = WS_LISTENER_STATE_CLOSED;
         return hr;
     }
@@ -4725,7 +4785,8 @@ HRESULT WINAPI WsAbortListener(WS_LISTENER *listener, WS_ERROR *error) {
     if (!valid_listener(listener)) return E_INVALIDARG;
     if (listener->isCustom && listener->customCbs.abortListenerCallback && listener->customInstance) {
         listener_wake(listener);
-        HRESULT hr = listener->customCbs.abortListenerCallback(listener->customInstance, error);
+        HRESULT hr;
+        { tt::AppCall app; hr = listener->customCbs.abortListenerCallback(listener->customInstance, error); }
         listener->state = WS_LISTENER_STATE_FAULTED;
         return hr;
     }
@@ -4755,8 +4816,10 @@ HRESULT WINAPI WsResetListener(WS_LISTENER *listener, WS_ERROR *error) {
     listener->closing = false;
     listener->state = WS_LISTENER_STATE_CREATED;
     pthread_mutex_unlock(&listener->lock);
-    if (listener->isCustom && listener->customCbs.resetListenerCallback && listener->customInstance)
+    if (listener->isCustom && listener->customCbs.resetListenerCallback && listener->customInstance) {
+        tt::AppCall app;
         return listener->customCbs.resetListenerCallback(listener->customInstance, error);
+    }
     return S_OK;
 }
 
@@ -4807,7 +4870,8 @@ HRESULT WINAPI WsAcceptChannel(WS_LISTENER *listener, WS_CHANNEL *channel,
 
     if (listener->isCustom && listener->customCbs.acceptChannelCallback && listener->customInstance) {
         if (listener->state != WS_LISTENER_STATE_OPEN) return WS_E_INVALID_OPERATION;
-        HRESULT hr = listener->customCbs.acceptChannelCallback(listener->customInstance, channel->customInstance, asyncContext, error);
+        HRESULT hr;
+        { tt::AppCall app; hr = listener->customCbs.acceptChannelCallback(listener->customInstance, channel->customInstance, asyncContext, error); }
         if (SUCCEEDED(hr)) channel->state = WS_CHANNEL_STATE_OPEN;
         return hr;
     }
@@ -5276,6 +5340,7 @@ HRESULT WINAPI WsCall(WS_SERVICE_PROXY *serviceProxy, const WS_OPERATION_DESCRIP
                          operation->inputMessageDescription->action, sizeof(WS_XML_STRING), error);
     }
     if (SUCCEEDED(hr) && sendCb.callback) {
+        tt::AppCall app;
         hr = sendCb.callback(reqMsg, heap ? heap : reqMsg->heap, sendCb.state, error);
     }
 
@@ -5407,6 +5472,7 @@ HRESULT WINAPI WsCall(WS_SERVICE_PROXY *serviceProxy, const WS_OPERATION_DESCRIP
                              heap ? heap : repMsg->heap, outBodyPtr, (ULONG)outBodyBuf.size(), nullptr, error, true);
         if (SUCCEEDED(hr) && checkMu) hr = WsCheckMustUnderstandHeaders(repMsg, error);
         if (SUCCEEDED(hr) && recvCb.callback) {
+            tt::AppCall app;
             hr = recvCb.callback(repMsg, heap ? heap : repMsg->heap, recvCb.state, error);
         }
         if (SUCCEEDED(hr) && hasOutSd && operation->parameterDescription &&
@@ -5883,7 +5949,11 @@ static void *service_host_accept_thread(void *arg) {
 
             /* asked for every message, and only S_OK with TRUE lets it through; else the client gets a fault (question 268) */
             BOOL authorized = !entry->ep.authorizationCallback;
-            if (!authorized && entry->ep.authorizationCallback(&ctx, &authorized, nullptr) != S_OK) authorized = FALSE;
+            if (!authorized) {
+                HRESULT ahr;
+                { tt::AppCall app; ahr = entry->ep.authorizationCallback(&ctx, &authorized, nullptr); }
+                if (ahr != S_OK) authorized = FALSE;
+            }
             if (!authorized) {
                 if (inMsg->state == WS_MESSAGE_STATE_READING) WsReadMessageEnd(ch, inMsg, nullptr, nullptr);
                 WsSendFaultMessageForError(ch, outMsg, nullptr, (HRESULT)0x80070005 /* E_ACCESSDENIED */, WS_MINIMAL_FAULT_DISCLOSURE, inMsg, nullptr, nullptr);
@@ -5891,13 +5961,14 @@ static void *service_host_accept_thread(void *arg) {
                 bool handled = false;
                 service_host_dispatch_contract(host, entry, ch, inMsg, outMsg, opHeap, &ctx, &handled);
                 if (!handled && entry->hasContract && entry->contractCopy.defaultMessageHandlerCallback) {
+                    tt::AppCall app;
                     entry->contractCopy.defaultMessageHandlerCallback(&ctx, nullptr, nullptr);
                 } else if (!handled) {
                     if (inMsg->state == WS_MESSAGE_STATE_READING) WsReadMessageEnd(ch, inMsg, nullptr, nullptr);
                     WsSendFaultMessageForError(ch, outMsg, nullptr, WS_E_ENDPOINT_ACTION_NOT_SUPPORTED, host->faultDisclosure, inMsg, nullptr, nullptr);
                 }
             }
-            if (ctx.freeStateCb) ctx.freeStateCb(ctx.cancelUserState);
+            if (ctx.freeStateCb) { tt::AppCall app; ctx.freeStateCb(ctx.cancelUserState); }
             pthread_mutex_destroy(&ctx.cancelLock);
 
             if (inMsg->state == WS_MESSAGE_STATE_READING) WsReadMessageEnd(ch, inMsg, nullptr, nullptr);
@@ -6741,7 +6812,7 @@ HRESULT WINAPI WsAsyncExecute(WS_ASYNC_STATE *asyncState, WS_ASYNC_FUNCTION oper
     while (cur) {
         WS_ASYNC_OPERATION next{ nullptr };
         asyncState->internal0 = (void *)cur;
-        hr = cur(hr, model, callbackState, &next, asyncContext, error);
+        { tt::AppCall app; hr = cur(hr, model, callbackState, &next, asyncContext, error); }
         if (hr == WS_S_ASYNC) return WS_S_ASYNC;
         cur = next.function;
         model = WS_SHORT_CALLBACK;

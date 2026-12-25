@@ -13003,3 +13003,10 @@ src/crypt32_ext.cpp                  ^test_h10_w3h_crypt_1440\b
 src/msisip.cpp                       ^test_h10_w3h_crypt_1440\b
 src/crypt_cmsg_param.cpp             ^test_h10_w3h_crypt_1440\b
 tests/test_h10_w3h_crypt_1440.c      ^test_h10_w3h_crypt_1440\b
+src/webservices_channel.cpp          ^test_h10_w3f_web_cb_1440\b
+src/webservices_xml.cpp              ^test_h10_w3f_web_cb_1440\b
+src/webservices.cpp                  ^test_h10_w3f_web_cb_1440\b
+src/urlmon.cpp                       ^test_h10_w3f_web_cb_1440\b
+src/ws2_32_dns.cpp                   ^test_h10_w3f_web_cb_1440\b
+src/ws2_32_ext.cpp                   ^test_h10_w3f_web_cb_1440\b
+tests/test_h10_w3f_web_cb_1440.c     ^test_h10_w3f_web_cb_1440\b

@@ -1,5 +1,6 @@
 /* ws2_32_ext.cpp: extension functions (AcceptEx & co, WSAIoctl), WSAEventSelect, the catalog (split from ws2_32.cpp) */
 #include "ws2_32_internal.h"
+#include "util/unwind_undo.h"
 #include "util/win_id.h"
 #include "netlist.h"
 #include <new>
@@ -1657,14 +1658,30 @@ static WINAPI BOOL tt_WahEnumerateHandleContexts(void *table, BOOL (WINAPI *proc
     if (!proc) return FALSE;
     WahContextTable *wt = wah_table_get(table);
     if (!wt) return FALSE;
-    std::vector<WahHandleContext_ *> snap;
+    WahHandleContext_ *stk[16];
+    WahHandleContext_ **snap = stk;
+    size_t n = 0;
     pthread_mutex_lock(&wt->mu);
-    snap.reserve(wt->entries.size());
-    for (auto &kv : wt->entries) snap.push_back(kv.second);
+    n = wt->entries.size();
+    if (n > 16) snap = (WahHandleContext_ **)malloc(n * sizeof(*snap));
+    if (snap) {
+        size_t i = 0;
+        for (auto &kv : wt->entries) snap[i++] = kv.second;
+    }
     pthread_mutex_unlock(&wt->mu);
     wah_table_release(wt);
-    for (WahHandleContext_ *c : snap) if (!proc(arg, c)) return FALSE;
-    return TRUE;
+    if (!snap) return FALSE;
+    BOOL ret = TRUE;
+    {
+        tt::UnwindUndo free_snap(snap == stk ? nullptr : (void *)snap, [](void *p) { free(p); }, true);
+        for (size_t i = 0; i < n; i++) {
+            BOOL keep;
+            { tt::AppCall app; keep = proc(arg, snap[i]); }
+            if (!keep) { ret = FALSE; break; }
+        }
+    }
+    if (snap != stk) free(snap);
+    return ret;
 }
 static WINAPI DWORD tt_WahOpenApcHelper(HANDLE *out) { return wah_open_helper(out, 1); }
 static WINAPI DWORD tt_WahCloseApcHelper(HANDLE h) { return wah_close_helper(h, 1); }
